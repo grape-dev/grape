@@ -1,12 +1,3 @@
-"""Issue #6771：无 PR 派发卡的基线解析出口与运行环境就绪区分。
-
-覆盖：
-1. `pr_number=0`/`"0"`/`"#0"` 归一为「无 PR」，纯逻辑不产 `invalid_pr_number`；
-2. 构建 sha 权威时按分支 tip 解析目标 base；
-3. 派发入口对字符串 `"0"` 与数字 `0` 行为一致（非建 PR 卡仍不写快照）；
-4. 解析端点接受 `pr_number=0` 并回写快照；
-5. 携 `task_id` 时 `spec_ready` 与 `environment_ready` 独立，且回读 commit binding。
-"""
 from __future__ import annotations
 
 import pytest
@@ -25,7 +16,6 @@ def _tip_resolver(monkeypatch):
             "sha": SHA_TIP, "ref": branch, "source": "api:branch_tip", "error": ""})
 
 
-# ---------------------------------------------------------------- normalization
 
 
 def test_normalize_pr_ref_no_pr():
@@ -35,7 +25,6 @@ def test_normalize_pr_ref_no_pr():
         assert normalize_pr_ref(value) == ""
     assert normalize_pr_ref(12) == "12"
     assert normalize_pr_ref("#257") == "257"
-    # 非法非数字保持原值，交由下游显式拒绝，不静默当成无 PR。
     assert normalize_pr_ref("abc") == "abc"
     assert normalize_pr_ref(-1) == "-1"
 
@@ -61,7 +50,6 @@ def test_dispatch_string_zero_behaves_like_int_zero(monkeypatch):
     monkeypatch.setattr(
         "src.domains.runtime.a2a_dispatch._target_branch_for_base_sha",
         lambda *a, **k: BRANCH)
-    # 非建 PR 卡（qa）pr_number="0"：不解析 base，Issue #7177 起显式标 not_applicable。
     payload = {"issue_number": "6771", "context": "QA 审查", "pr_number": "0"}
     evt = {"payload": payload, "issue_id": "#6771"}
     fields = apply_a2a_sha_authority(RK, 0, "qa", evt, payload)
@@ -72,7 +60,6 @@ def test_dispatch_string_zero_behaves_like_int_zero(monkeypatch):
     assert "GRAPE_TARGET_BASE_SHA" not in evt.get("_env_extra", {})
 
 
-# ---------------------------------------------------------------- endpoint
 
 
 class _Scope:
@@ -158,7 +145,6 @@ def test_endpoint_task_readiness_separate_from_base(monkeypatch):
         repository="owner/repo", task_id="t_1", target_branch=BRANCH)
     out = webhook.a2a_base_sha_resolve_endpoint(None, body, user=None)
 
-    # 基线可解析（spec_ready）不代表运行环境就绪（environment_ready）。
     assert out["spec_ready"] is True
     assert out["environment_ready"] is False
     assert out["runtime_binding"] == "unverified"

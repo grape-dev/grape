@@ -1,4 +1,3 @@
-"""遗留 security_keyring 搬运脚本的运行分支与只读 dry-run 约束。"""
 from __future__ import annotations
 
 import importlib.util
@@ -62,12 +61,10 @@ def test_main_branches(monkeypatch, capsys):
     audited = []
     monkeypatch.setattr(mod, "_audit_legacy_move", lambda: audited.append(True))
 
-    # 已有目标行：跳过读取/写入
     monkeypatch.setattr(mod, "_target_has_row", lambda **kw: True)
     assert mod.main([]) == 0
     assert "已有" in capsys.readouterr().out
 
-    # dry-run：只读分支不写入、不审计
     monkeypatch.setattr(mod, "_target_has_row", lambda **kw: False)
     monkeypatch.setattr(mod, "_read_legacy", lambda: "secenc1:abc")
     writes = []
@@ -75,21 +72,17 @@ def test_main_branches(monkeypatch, capsys):
     assert mod.main([]) == 0
     assert writes == [] and audited == []
 
-    # 无遗留行
     monkeypatch.setattr(mod, "_read_legacy", lambda: "")
     assert mod.main([]) == 0
 
-    # 非 secenc1 拒绝
     monkeypatch.setattr(mod, "_read_legacy", lambda: "plain-text")
     assert mod.main([]) == 2
     assert writes == []
 
-    # --apply 写入 + 审计
     monkeypatch.setattr(mod, "_read_legacy", lambda: "secenc1:abc")
     assert mod.main(["--apply"]) == 0
     assert writes == ["secenc1:abc"] and audited == [True]
 
-    # 写入异常 exit 2
     def _boom(raw):
         raise RuntimeError("db down")
     monkeypatch.setattr(mod, "_write_target", _boom)
@@ -106,7 +99,6 @@ def test_is_missing_table_error_uses_structured_code_not_bare_substring():
     assert mod._is_missing_table_error(RuntimeError("error 1146 unrelated")) is False
 
 def test_cli_entry_runs_without_pythonpath(tmp_path):
-    """架构 A11 附注：从仓库根直接执行脚本不应报 ModuleNotFoundError。"""
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     env.update({
         "DEVOPS_DB_BACKEND": "sqlite",

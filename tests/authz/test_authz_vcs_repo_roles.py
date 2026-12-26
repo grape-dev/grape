@@ -1,4 +1,3 @@
-"""VCS 角色分层的系统角色包：repo-developer / repo-maintainer 与读基线。"""
 
 import pytest
 

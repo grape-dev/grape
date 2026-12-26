@@ -1,17 +1,3 @@
-"""插件市场 manifest.json 模式与校验（Issue #1094，总纲 #1078 D3）。
-
-设计依据：docs/issue-1094/plugin-market-import-design.md §2
-对齐 B1 #1084 plugin 表：name/version/display_name/description/category/author，
-分类对齐 B1 种子 plugin_category（slug），object_key 规约
-{PREFIX}/plugins/{scope}/{owner}/{name}/{name}-{version}.zip。
-
-公开 seam：
-- build_manifest(**fields) -> dict：填充默认值并校验，非法抛 ManifestValidationError
-- validate_manifest(manifest) -> list[str]：返回错误列表（空列表 = 通过）
-- first_version_warnings(manifest) -> list[str]：新插件首版非 0.0.1 的软提示
-  （Issue #1795 规约：不阻断上传、不进 errors，仅建议语义）
-- manifest_hash(manifest) -> str：canonical JSON sha256（对齐 plugin.manifest_hash）
-"""
 from __future__ import annotations
 
 import hashlib
@@ -20,9 +6,8 @@ import re
 
 MANIFEST_SCHEMA_VERSION = "1.0"
 DEFAULT_CATEGORY = "other"
-FIRST_PLUGIN_VERSION = "0.0.1"  # Issue #1795 规约：新插件初始版本从 0.0.1 起
+FIRST_PLUGIN_VERSION = "0.0.1"
 
-# B1 #1084 plugin_category 种子 slug（docs：src/api/db_setup.py _PLUGIN_DEFAULT_CATEGORIES）
 KNOWN_CATEGORIES = (
     "dev-tools",
     "deploy-ops",
@@ -38,7 +23,6 @@ _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 
 
 class ManifestValidationError(ValueError):
-    """manifest 校验失败；errors 为逐条错误描述。"""
 
     def __init__(self, errors):
         self.errors = list(errors)
@@ -46,7 +30,6 @@ class ManifestValidationError(ValueError):
 
 
 def validate_manifest(manifest) -> list:
-    """校验 manifest dict，返回错误列表（空列表 = 合法）。"""
     errors = []
     if not isinstance(manifest, dict):
         return ["manifest: 必须是 JSON 对象"]
@@ -105,7 +88,6 @@ def validate_manifest(manifest) -> list:
 
 
 def build_manifest(**fields) -> dict:
-    """按 schema 组装 manifest：填默认值，非法抛 ManifestValidationError。"""
     manifest = {
         "schema_version": MANIFEST_SCHEMA_VERSION,
         "name": fields.get("name", ""),
@@ -119,7 +101,6 @@ def build_manifest(**fields) -> dict:
         "entry": fields.get("entry"),
         "capabilities": {"tools": [], **(fields.get("capabilities") or {})},
     }
-    # None 值字段不落盘（source/entry 可选）
     manifest = {k: v for k, v in manifest.items() if v is not None}
 
     errors = validate_manifest(manifest)
@@ -129,12 +110,6 @@ def build_manifest(**fields) -> dict:
 
 
 def first_version_warnings(manifest) -> list:
-    """新插件首版规约软提示（Issue #1795）：version != 0.0.1 → 建议提示。
-
-    - 纯建议语义：不阻断上传、不进 validate_manifest 的 errors；
-    - 缺失/非法 version 属 schema 硬校验错误（400 路径），此处不重复报；
-    - 存量插件版本升级可忽略（软提示，L0 静态层不判插件新旧）。
-    """
     if not isinstance(manifest, dict):
         return []
     version = manifest.get("version")
@@ -149,6 +124,5 @@ def first_version_warnings(manifest) -> list:
 
 
 def manifest_hash(manifest: dict) -> str:
-    """canonical JSON（排序键、紧凑分隔符）sha256，对齐 B1 变更检测口径。"""
     canonical = json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()

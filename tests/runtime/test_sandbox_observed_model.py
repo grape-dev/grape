@@ -17,7 +17,6 @@ def test_freshness_thresholds():
 
 def test_status_report_has_generation_and_server_worker_identity():
     from src.domains.runtime.routes import runtime
-    # 写台账逻辑收敛到 task/probe 共用核心；任务路由自身只剩授权与派生。
     src = (inspect.getsource(runtime.runtime_sandbox_status)
            + inspect.getsource(runtime._apply_sandbox_status_write))
     assert "generation" in src

@@ -18,9 +18,6 @@ REQUIRED_A2A_FIELDS = (
     REQUIRED_CONTEXT,
 )
 
-# A13 观测接入（架构守护终审 2026-12-08）：入口校验缺字段计数。
-# 注册失败降级 None 不阻断校验路径；重导入经 registry 锚点复用同一实例（模式对齐
-# a2a_sha_authority.py / stale_uid.py 的 _obs_counter，避免 DuplicateTimeseries）。
 _A2A_ENTRY_VALIDATION_ANCHOR = "_grape_runtime_a2a_entry_validation_total"
 
 
@@ -34,19 +31,19 @@ def _obs_counter(anchor: str, name: str, doc: str, labels=None):
     _counter = Counter(name, doc, labels or [], registry=_reg)
     try:
         setattr(_reg, anchor, _counter)
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
     return _counter
 
 
 _a2a_entry_validation_total = None
-try:  # pragma: no cover - 主控环境必有 prometheus_client，降级分支难在单测覆盖
+try:
     _a2a_entry_validation_total = _obs_counter(
         _A2A_ENTRY_VALIDATION_ANCHOR,
         "grape_runtime_a2a_entry_validation_total",
         "a2a entry validation missing required fields by field (issue #6003)",
         ["field"])
-except Exception as _e:  # noqa: BLE001
+except Exception as _e:
     _a2a_entry_validation_total = None
     from src.kernel.config import log as _cfg_log
     _cfg_log.warning(f"a2a entry validation counter unavailable: "
@@ -57,7 +54,7 @@ def _metrics_validation_inc(field: str) -> None:
     if _a2a_entry_validation_total is not None:
         try:
             _a2a_entry_validation_total.labels(field=field).inc()
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
 
@@ -79,9 +76,6 @@ def missing_required_fields(agent: str = "", payload: dict | None = None,
     if REQUIRED_REPOSITORY in wanted and not str(body.get("repository") or "").strip():
         missing.append(_missing(REQUIRED_REPOSITORY,
                                 "缺失 repository：需为完整 'owner/repo' 格式"))
-    # account 兼容既有 #1668/#1819 语义：payload 显式提供 account 键（含空串/非法值）
-    # 时保留原「解析链 + ACCOUNT_MISSING 告警」行为；只有**完全未声明** account 且
-    # 解析链也没得到账号时才按缺字段拒绝，避免历史合法 payload 被一刀切拦死。
     _declared = (("account" in body) if account_declared is None else bool(account_declared))
     if REQUIRED_ACCOUNT in wanted and not _declared and not str(account or "").strip():
         missing.append(_missing(REQUIRED_ACCOUNT,

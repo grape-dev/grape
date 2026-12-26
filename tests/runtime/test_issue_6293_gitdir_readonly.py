@@ -1,20 +1,3 @@
-"""Issue #6293（reland #2701）：只读 codebase 卷上 worktree gitdir 写不进去。
-
-反馈现场错误面：
-- `could not lock config file ...: Read-only file system`（git config 写 common config）
-- `cannot open FETCH_HEAD: Read-only file system`（git fetch 写 per-worktree FETCH_HEAD）
-
-覆盖：
-- 探测面显式包含 config.lock / FETCH_HEAD，失败理由可与反馈原文对齐（证据面）；
-  整卷只读时聚合 `surfaces=... errno=EROFS`；
-- 只读降级状态结构化（reason_code / gitdir_mode / degraded）且日志可按字段检索；
-- 复用 worktree 迁移失败时就地重建 gitdir（保留工作区文件），不直接降级复用；
-  swap 前校验 update-ref/symbolic-ref rc 与 HEAD 对象可达（alternates 保留未推送
-  提交），swap 后失败分支回写原 `.git` 指针；reason_code 细分
-  rebuilt_head_preserved / rebuilt_head_from_base 且日志带 head_source/head_sha/base_branch；
-- 只读 baseline 跳过 `fetch --prune`，仍作为只读对象库源返回；
-- 只读 baseline 建树走会话可写 gitdir 降级路径，config/commit/push rc=0。
-"""
 import errno
 import os
 import subprocess
@@ -32,7 +15,6 @@ def _git(args, cwd):
 
 
 def _mock_readonly_prefix(monkeypatch, prefixes):
-    """prefixes 下路径的 os.open 返回 EROFS（模拟只读挂载，仅影响 python 侧探测）。"""
     real_open = os.open
     if isinstance(prefixes, (str, bytes, os.PathLike)):
         prefixes = [prefixes]
@@ -48,7 +30,6 @@ def _mock_readonly_prefix(monkeypatch, prefixes):
 
 
 def _mock_readonly_path(monkeypatch, path):
-    """仅指定 path 的 os.open 返回 EROFS（精确命中单个探测点）。"""
     real_open = os.open
     target = os.path.abspath(str(path))
 
@@ -101,7 +82,6 @@ class TestProbeEvidenceSurface:
         ok, why = repogit.probe_git_write(gitdir)
         assert ok is False
         assert "FETCH_HEAD" in why, why
-        # 探测不截断既有内容
         assert os.path.getsize(fetch_head) == 0
 
     def test_common_config_lock_readonly_is_named(self, worktree, monkeypatch):
@@ -114,7 +94,6 @@ class TestProbeEvidenceSurface:
         assert "Read-only" in why
 
     def test_index_lock_readonly_is_named(self, worktree, monkeypatch):
-        # 单一写入面只读：失败理由带 index.lock 名称（不再回裸 strerror）。
         gitdir = repogit.resolve_gitdir(worktree)
         _mock_readonly_prefix(monkeypatch, gitdir)
         ok, why = repogit.probe_git_write(gitdir)
@@ -123,7 +102,6 @@ class TestProbeEvidenceSurface:
         assert "Read-only" in why
 
     def test_full_volume_readonly_aggregates_surfaces(self, worktree, monkeypatch):
-        # 整卷只读（反馈现场）时 index.lock 先失败，探测对其余写入面再做带名探测并聚合。
         gitdir = repogit.resolve_gitdir(worktree)
         with open(os.path.join(gitdir, "FETCH_HEAD"), "w", encoding="utf-8") as f:
             f.write("a4b5c6 branch 'main' of upstream\n")
@@ -150,7 +128,6 @@ class TestStructuredDegrade:
         assert status["degraded"] is True
         assert status["reason_code"] == "worktree_readonly", status
         assert "READ-ONLY" in status["hint"]
-        # 状态可按 worktree 读取（ensure_issue_worktree 返回路径字符串不变）。
         assert repogit.gitdir_status_for(worktree)["reason_code"] == "worktree_readonly"
         joined = "\n".join(r.getMessage() for r in caplog.records)
         assert "reason_code=worktree_readonly" in joined
@@ -275,7 +252,6 @@ class TestReuseRebuild:
         assert status["head_source"] == "preserved"
         assert status["head_sha"]
         assert status["base_branch"]
-        # 重建后 git 写链路可用：add/commit/fetch/push 全 rc=0。
         with open(os.path.join(wt, "after-rebuild.txt"), "w", encoding="utf-8") as f:
             f.write("ok")
         assert _git(["add", "after-rebuild.txt"], wt).returncode == 0
@@ -358,8 +334,5 @@ class TestSessionContext:
             {"repo_key": REPO_KEY, "agent_type": "coding", "issue_id": "6293",
              "worktree_dir": worktree}, env, "base")
         assert status["writable"] is True
-        # #6148 proactive session-relocation：preset gitdir 落在共享基座内会被
-        # 前置搬运会话 git 目录（mode=relocated，仍可写）——native 仅指未被搬
-        # 动的直挂 gitdir，此处不再是可观察终态。
         assert env["GRAPE_GIT_DIR_MODE"] == "relocated"
         assert env["GRAPE_GIT_WRITABLE"] == "true"

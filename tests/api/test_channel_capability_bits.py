@@ -1,14 +1,3 @@
-"""通道能力位（checks / statuses / PR↔Issue 关联 / gitlab 子路径）验收用例。
-
-覆盖上一轮 clone 收口（commit 3ec48ae53）之外的第二刀：
-  · checks/status 通道由平台模块能力位决定，不再 `if p == "github" else gitcode`
-  · gitee 用原生 /commits/{ref}/check-runs（平台 swagger 实测存在），不再错打 gitcode Actions
-  · gitee / gitlab 无 combined status → 显式 404 statuses_unavailable，且**零上游调用**
-  · PR↔Issue 关联解除按 PR_ISSUE_LINK_NATIVE 分派（不再比较平台名）
-  · gitlab 的评论/MR 文件子路径由模块 rewrite_path 收口（/comments→/notes、/files→/changes）
-
-本机无 DB：平台卡用内存卡替换，上游调用用假 _vcs_req 捕获（只看 URL 与 provider）。
-"""
 from __future__ import annotations
 
 import sys
@@ -33,7 +22,6 @@ USER = {"id": 1, "username": "probe", "agent_type": "coding", "auth_type": "sess
 
 @pytest.fixture()
 def api(monkeypatch):
-    """import 代理模块 + 替换平台卡 + 捕获上游调用。"""
     import src.api.git_repo_api as mod
     import src.domains.runtime.vcs.platform_card as pc
 
@@ -57,7 +45,6 @@ def api(monkeypatch):
     return mod
 
 
-# ------------------------------------------------------------------ checks
 def test_checks_gitee_uses_gitee_native_endpoint(api):
     api.list_check_runs("foo", "bar", "main", user=USER, p="gitee")
     assert api._calls, "必须发生上游调用"
@@ -84,7 +71,6 @@ def test_checks_github_unchanged(api):
     assert api._calls[-1][2] == "https://api.github.com/repos/foo/bar/commits/main/check-runs"
 
 
-# ------------------------------------------------------------------ statuses
 @pytest.mark.parametrize("provider", ["gitee", "gitlab"])
 def test_statuses_without_channel_are_404_and_never_call_upstream(api, provider):
     with pytest.raises(HTTPException) as ei:
@@ -107,7 +93,6 @@ def test_statuses_gitcode_resolves_sha_on_same_provider(api):
     assert all("github.com" not in u and "gitee.com" not in u for u in urls)
 
 
-# ------------------------------------------------------------------ unlink
 def test_unlink_gitee_is_idempotent_noop(api):
     out = api.unlink_pull_issue("foo", "bar", 1, 2, user=USER, p="gitee")
     assert out["unlinked"] is False
@@ -120,7 +105,6 @@ def test_unlink_gitcode_still_writes(api):
     assert any(m == "GET" for _, m, _ in api._calls)
 
 
-# ------------------------------------------------------------------ gitlab 子路径
 def test_gitlab_issue_comments_map_to_notes(api):
     api.list_issue_comments("foo", "bar", 3, user=USER, p="gitlab")
     assert api._calls[-1][2] == "https://gitlab.com/api/v4/projects/foo%2Fbar/issues/3/notes"

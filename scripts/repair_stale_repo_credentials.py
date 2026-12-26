@@ -1,24 +1,4 @@
 #!/usr/bin/env python3
-"""Issue #5472：存量残留仓库级 bot 凭据的 dry-run 审计 / 分批修复。
-
-托管 → 解除 → 再托管 403 的根因之一是解除托管未清理 ``grape_t_repo_credentials``。
-本脚本扫描仓库级 bot 凭据，逐个向 VCS 校验机器人是否仍具备可写权限：
-
-- valid   ：仍可写，保留；
-- invalid ：401/403/404 或权限不足 → 默认只报告；``--execute`` 才清理并写审计；
-- unknown ：限流/网络/5xx → 不动（避免误删仍有效凭据），下次再扫。
-
-默认 dry-run、零写入；按 ``--limit`` 限批、``--batch-size`` 分批节流，幂等可重跑。
-数据库由 ``DEVOPS_DB_PATH`` / MySQL 环境变量决定，与主程序同源。
-
-用法::
-
-    python scripts/repair_stale_repo_credentials.py                 # dry-run 全量
-    python scripts/repair_stale_repo_credentials.py --limit 36      # 只报告前 36 个
-    python scripts/repair_stale_repo_credentials.py --execute --batch-size 10
-
-退出码：0=成功；2=环境/参数错误。
-"""
 import argparse
 import json
 import os
@@ -47,7 +27,6 @@ def _parser() -> argparse.ArgumentParser:
 def scan_stale_credentials(*, dry_run: bool = True, limit: int = 0,
                            provider: str = "", batch_size: int = 0,
                            sleep_seconds: float = 0.0) -> dict:
-    """扫描/修复存量 bot 凭据；返回可审计报告（不含明文 token）。"""
     from src.kernel.repo_key import parse_repo_key
     from src.domains.insight import public as _insight
     from src.domains.mgmt.public import repo_secret_decrypt
@@ -60,12 +39,11 @@ def scan_stale_credentials(*, dry_run: bool = True, limit: int = 0,
     rows = []
     try:
         rows = _insight.list_repo_credential_rows() or []
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         return {"ok": False, "error": f"读取凭据表失败: {e}", "items": []}
 
     candidates = []
     for row in rows:
-        # list_repo_credential_rows: (id, repo_key, cred_type, value, updated_at)
         if len(row) < 4:
             continue
         rk = str(row[1] or "")
@@ -89,7 +67,7 @@ def scan_stale_credentials(*, dry_run: bool = True, limit: int = 0,
         token = ""
         try:
             token = repo_secret_decrypt(cand["value"] or "") or ""
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             report["items"].append({
                 "repo_key": cand["repo_key"], "state": "unknown",
                 "reason": f"decrypt_failed:{type(e).__name__}",
@@ -103,7 +81,7 @@ def scan_stale_credentials(*, dry_run: bool = True, limit: int = 0,
         try:
             val = validate_repo_bot_credential(
                 cand["provider"], token, cand["owner"], cand["repo"], username)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             val = {"usable": False, "state": "unknown",
                    "reason": f"validate_failed:{type(e).__name__}", "http_code": 0}
         report["scanned"] += 1
@@ -122,7 +100,7 @@ def scan_stale_credentials(*, dry_run: bool = True, limit: int = 0,
                         reason=str(val.get("reason") or "credential_invalid"),
                         token=token)
                     report["repaired"] += 1
-                except Exception as e:  # noqa: BLE001
+                except Exception as e:
                     item["repair_error"] = f"{type(e).__name__}: {e}"
         else:
             report["unknown"] += 1
@@ -141,7 +119,7 @@ def main(argv=None) -> int:
             provider=(args.provider or "").strip(),
             batch_size=max(0, args.batch_size),
             sleep_seconds=max(0.0, args.sleep))
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         print(json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}"},
                          ensure_ascii=False, indent=2))
         return 2

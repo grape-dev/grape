@@ -1,8 +1,3 @@
-"""飞书 chat 动态回复统一流式（feishu-chat-stream-unified-design.md Step 1~3）测试。
-
-对齐 tests/test_chat_handler.py 风格：AsyncMock 驱动 _process_chat_inner_async，
-patch 隔离 DB/引擎/consume_stream_async；断言 task_id 写入、ChatTask 缓冲、飞书 update_message 节流。
-"""
 import pytest
 import os
 import sys
@@ -16,7 +11,6 @@ os.environ["DEVOPS_DB_PATH"] = os.path.join(SRC_DIR, "data", "test_sessions.db")
 
 @pytest.fixture(autouse=True)
 def _clear_chat_caches():
-    """清除 ChatTaskManager 任务表 + 引擎缓存，防跨测试污染。"""
     try:
         from src.api.chat_task_manager import ChatTaskManager
         with ChatTaskManager._lock:
@@ -43,7 +37,6 @@ def _make_ctx(app_id="cli_chat"):
 
 
 def _drive_inner(api=None, ctx=None, text="测试执行", monkeypatch=None, **kwargs):
-    """驱动 _process_chat_inner_async 到直接执行，返回 (api, session_manager 可查用的 conv_id)。"""
     from src.domains.runtime.im.handler_async import _process_chat_inner_async
     ctx = ctx or _make_ctx()
     api = api or AsyncMock()
@@ -63,7 +56,6 @@ def _drive_inner(api=None, ctx=None, text="测试执行", monkeypatch=None, **kw
     return api
 
 
-# ===================== helpers =====================
 
 def _last_user_msg(task_id_key="task_id"):
     from src.kernel.session_manager import db, db_lock
@@ -84,7 +76,6 @@ def _last_agent_msg():
 
 
 def _fake_consume_done(final="LOCAL_OK", exit_code=0, with_segments=True):
-    """构造 consume_stream_async 的 fake：yield step_start/text/step_finish → done。"""
     async def _fake(*a, **k):
         if with_segments:
             yield ("step_start", "Step 1 started")
@@ -96,7 +87,6 @@ def _fake_consume_done(final="LOCAL_OK", exit_code=0, with_segments=True):
     return _fake
 
 
-# ===================== Step 1 =====================
 
 class TestStep1TaskId:
     def test_direct_writes_user_and_agent_task_id(self, monkeypatch):
@@ -117,8 +107,6 @@ class TestStep1TaskId:
         assert "LOCAL_OK" in a["content"]
 
     def test_direct_failed_sets_generate_status_3(self, monkeypatch):
-        """失败且无文本产出：不写 agent 消息（与现有 SKIP/空回复语义一致）；
-        有文本但 exit≠0 时应 gen_status=3。"""
         monkeypatch.setenv("DEVOPS_EXECUTION_MODE", "direct")
         with patch("src.domains.runtime.engine.engine_select.resolve_local_engine", return_value=1), \
              patch("src.domains.runtime.engine.engine_select.engine_name", return_value="opencode"), \
@@ -147,7 +135,6 @@ class TestStep1TaskId:
         assert "HELLO_QUEUE" in a["content"]
 
 
-# ===================== Step 2 =====================
 
 class TestStep2ChatTaskBuffer:
     def test_direct_events_land_in_chattask(self, monkeypatch):
@@ -162,20 +149,17 @@ class TestStep2ChatTaskBuffer:
         with ChatTaskManager._lock:
             task = ChatTaskManager._tasks.get(tid)
         assert task is not None, "ChatTask 应已注册"
-        # 缓冲应含 text 增量事件与 done 终态（final_text）
         texts = [json.loads(ev) for ev in task.events if json.loads(ev).get("type") == "text"]
         assert any(("答" in t.get("text", "")) for t in texts), "text 事件应进缓冲"
         assert task.final_text == "LOCAL_OK", "done 应写入 final_text"
         assert task.status == "done", "外部驱动结束应为 done"
 
     def test_direct_no_duplicate_reply(self, monkeypatch):
-        """direct 默认关闭 Step3：不发送占位卡、无增量更新，仅终态卡一次 + OK 表情受理。"""
         monkeypatch.setenv("DEVOPS_EXECUTION_MODE", "direct")
         with patch("src.domains.runtime.engine.engine_select.resolve_local_engine", return_value=1), \
              patch("src.domains.runtime.engine.engine_select.engine_name", return_value="opencode"), \
              patch("src.domains.runtime.im.handler_async.consume_stream_async", side_effect=_fake_consume_done()):
             api = _drive_inner(monkeypatch=monkeypatch)
-        # Step3 默认关闭 → 无占位 / 无增量，仅终态卡 1 次（绝无重复）
         assert api.send_card_to_user.call_count == 0, "默认不应发送占位卡"
         assert api.update_message.call_count == 0, "默认不应有增量更新"
         assert api.send_card_to_chat.call_count == 1
@@ -183,7 +167,6 @@ class TestStep2ChatTaskBuffer:
         assert "LOCAL_OK" in args[2]
 
 
-# ===================== Step 3（默认关闭；env FEISHU_CHAT_DYNAMIC_CARD=1 可开）=====================
 
 def _enable_dynamic(monkeypatch):
     monkeypatch.setenv("FEISHU_CHAT_DYNAMIC_CARD", "1")
@@ -191,7 +174,6 @@ def _enable_dynamic(monkeypatch):
 
 class TestStep3FeishuDynamicCardDisabledByDefault:
     def test_default_off_no_placeholder_no_update(self, monkeypatch):
-        """默认关闭：direct 不发占位卡、不 update_message；仅终态单卡 + OK 表情受理恰一次。"""
         monkeypatch.delenv("FEISHU_CHAT_DYNAMIC_CARD", raising=False)
         monkeypatch.setenv("DEVOPS_EXECUTION_MODE", "direct")
         with patch("src.domains.runtime.engine.engine_select.resolve_local_engine", return_value=1), \
@@ -207,7 +189,6 @@ class TestStep3FeishuDynamicCardDisabledByDefault:
         assert api.add_reaction.call_args[0][2] == "OK"
 
     def test_no_ack_bubble_in_source(self):
-        """不再有独立「⏳」受理气泡（reply_text(msg_id,'⏳')）——与 OK 表情重复；也不残留未撤回的占位。"""
         import inspect
         import src.domains.runtime.im.handler_async as h
         src = inspect.getsource(h)
@@ -223,13 +204,10 @@ class TestStep3FeishuDynamicCardEnabled:
              patch("src.domains.runtime.engine.engine_select.engine_name", return_value="opencode"), \
              patch("src.domains.runtime.im.handler_async.consume_stream_async", side_effect=_fake_consume_done()):
             api = _drive_inner(monkeypatch=monkeypatch)
-        # 占位卡片发送给 open_id（send_card_to_user(ctx, open_id, text)）
         assert api.send_card_to_user.call_count >= 1
         cast = api.send_card_to_user.call_args
         assert cast.args and len(cast.args) >= 2 and cast.args[1] == "ou_1"
-        # text 增量 → update_message 至少被调用（step/text 事件）
         assert api.update_message.call_count >= 1, "应有节流增量 update_message"
-        # 终态仍落 send_card_to_chat
         args = api.send_card_to_chat.call_args[0]
         assert "LOCAL_OK" in args[2]
 
@@ -237,18 +215,16 @@ class TestStep3FeishuDynamicCardEnabled:
         _enable_dynamic(monkeypatch)
         monkeypatch.setenv("DEVOPS_EXECUTION_MODE", "direct")
         api = AsyncMock()
-        api.update_message.return_value = False  # 更新失败
+        api.update_message.return_value = False
         with patch("src.domains.runtime.engine.engine_select.resolve_local_engine", return_value=1), \
              patch("src.domains.runtime.engine.engine_select.engine_name", return_value="opencode"), \
              patch("src.domains.runtime.im.handler_async.consume_stream_async", side_effect=_fake_consume_done()):
             _drive_inner(api=api, monkeypatch=monkeypatch)
-        # 失败不中断：终态卡片照常
         assert api.send_card_to_chat.call_count == 1
         args = api.send_card_to_chat.call_args[0]
         assert "LOCAL_OK" in args[2]
 
     def test_long_inline_caps_and_terminal(self, monkeypatch):
-        """超长增量达上限后不再 update_message，终态卡片含全文（开关下）。"""
         _enable_dynamic(monkeypatch)
         monkeypatch.setenv("DEVOPS_EXECUTION_MODE", "direct")
         big = "x" * 2000
@@ -268,11 +244,10 @@ class TestStep3FeishuDynamicCardEnabled:
         assert "x" in args[2]
 
     def test_no_update_when_no_placeholder_id(self, monkeypatch):
-        """send_card_to_user 未拿到 message_id → 跳过增量更新，只落终态卡片（开关下）。"""
         _enable_dynamic(monkeypatch)
         monkeypatch.setenv("DEVOPS_EXECUTION_MODE", "direct")
         api = AsyncMock()
-        api.send_card_to_user.return_value = ""  # 拿不到 message_id
+        api.send_card_to_user.return_value = ""
         with patch("src.domains.runtime.engine.engine_select.resolve_local_engine", return_value=1), \
              patch("src.domains.runtime.engine.engine_select.engine_name", return_value="opencode"), \
              patch("src.domains.runtime.im.handler_async.consume_stream_async", side_effect=_fake_consume_done()):

@@ -1,13 +1,3 @@
-"""Issue #372 §19: get_user_identities_with_tokens 查询条件一致性测试
-
-get_user_identities 已改为 status IN (1, 4)（R10 过期 token 也返回）。
-get_user_identities_with_tokens 应同步对齐，否则 status=4 的绑定查不到。
-
-测试覆盖：
-- T9-01: status=1 的绑定正常返回
-- T9-02: status=4（过期）的绑定也返回
-- T9-03: status=0（已解绑）的绑定不返回
-"""
 import os
 import sys
 
@@ -42,7 +32,6 @@ def teardown_function():
 
 
 def test_status_1_identity_returned():
-    """T9-01: status=1 的绑定正常返回。"""
     import uuid as _uuid
     _ext = "ext_" + _uuid.uuid4().hex[:8]
     username = "test_giwt_s1_" + _uuid.uuid4().hex[:6]
@@ -60,11 +49,6 @@ def test_status_1_identity_returned():
 
 
 def test_status_4_identity_returned():
-    """T9-02: status=4（过期）的绑定也返回。
-
-    修复前：get_user_identities_with_tokens 只查 status=1 → 过期绑定查不到。
-    修复后：status IN (1, 4) → 过期绑定也返回，调用方用 token 时 API 返回 401。
-    """
     import uuid as _uuid
     _ext = "ext_" + _uuid.uuid4().hex[:8]
     username = "test_giwt_s4_" + _uuid.uuid4().hex[:6]
@@ -72,7 +56,6 @@ def test_status_4_identity_returned():
     try:
         create_external_identity(account["id"], "gitcode", _ext, "gcuser2",
                                  access_token="tok_expired", refresh_token="ref_expired")
-        # 标记过期
         assert mark_identity_expired(account["id"], "gitcode")
         identities = get_user_identities_with_tokens(account["id"])
         assert len(identities) == 1, "status=4 的绑定应返回（修复后 status IN (1,4)）"
@@ -84,7 +67,6 @@ def test_status_4_identity_returned():
 
 
 def test_status_0_identity_not_returned():
-    """T9-03: status=0（已解绑）的绑定不返回。"""
     import uuid as _uuid
     _ext = "ext_" + _uuid.uuid4().hex[:8]
     username = "test_giwt_s0_" + _uuid.uuid4().hex[:6]
@@ -92,7 +74,6 @@ def test_status_0_identity_not_returned():
     try:
         create_external_identity(account["id"], "gitcode", _ext, "gcuser3",
                                  access_token="tok_unbound", refresh_token="ref_unbound")
-        # 软删除（status → 0）
         assert delete_external_identity(account["id"], "gitcode")
         identities = get_user_identities_with_tokens(account["id"])
         assert len(identities) == 0, "status=0 的绑定不应返回"

@@ -1,8 +1,3 @@
-"""011 迁移的未登记表列扫描回归。
-
-MANIFEST/JSON_MANIFEST 是手工清单：清单外的表列若仍存历史信封，dry-run 不能报「0 遗留」。
-覆盖未登记命中闸门、显式接受/跳过开关、清单表未登记列、备份/内部表排除与无命中路径。
-"""
 from __future__ import annotations
 
 import base64
@@ -84,7 +79,6 @@ def _seal(key: bytes, kid: str, plain: str) -> str:
 
 def test_unknown_table_envelopes_block_dry_run_and_report_sites_without_values(
         monkeypatch, capsys):
-    """未知表含派生/hkdf2/dev/enc:v1/JSON 内嵌信封：exit 2，只报 table.column=count。"""
     conn = sqlite3.connect(":memory:")
     conn.execute("CREATE TABLE rogue_vault "
                  "(id INTEGER PRIMARY KEY, token TEXT, payload TEXT)")
@@ -111,7 +105,6 @@ def test_unknown_table_envelopes_block_dry_run_and_report_sites_without_values(
 
 
 def test_accept_unlisted_continues_apply_and_keeps_unlisted_untouched(monkeypatch, capsys):
-    """--accept-unlisted 允许继续；apply 只重封 MANIFEST 列，未登记列原样保留。"""
     monkeypatch.setenv("JWT_SECRET", JWT_SECRET)
     conn = sqlite3.connect(":memory:")
     conn.execute("CREATE TABLE user_credentials "
@@ -153,7 +146,6 @@ def test_accept_unlisted_continues_apply_and_keeps_unlisted_untouched(monkeypatc
 
 
 def test_no_scan_unlisted_flag_skips_gate(monkeypatch, capsys):
-    """--no-scan-unlisted 跳过未登记闸门，保留原有 dry-run 行为。"""
     conn = sqlite3.connect(":memory:")
     conn.execute("CREATE TABLE rogue_vault (id INTEGER PRIMARY KEY, token TEXT)")
     conn.execute("INSERT INTO rogue_vault (token) VALUES (?)", (_DERIVED_V,))
@@ -171,7 +163,6 @@ def test_no_scan_unlisted_flag_skips_gate(monkeypatch, capsys):
 
 
 def test_manifest_table_unlisted_column_is_scanned(monkeypatch, capsys):
-    """MANIFEST 表里未登记的列同样进入扫描；已登记列不重复报未登记。"""
     conn = sqlite3.connect(":memory:")
     conn.execute("CREATE TABLE user_credentials "
                  "(id INTEGER PRIMARY KEY, config_json TEXT, note TEXT)")
@@ -188,14 +179,12 @@ def test_manifest_table_unlisted_column_is_scanned(monkeypatch, capsys):
 
 
 def test_backup_and_internal_tables_are_not_scanned(monkeypatch, capsys):
-    """备份表与内部表即使含信封形态也不参与未登记扫描。"""
     conn = sqlite3.connect(":memory:")
     conn.execute("CREATE TABLE grape_t_rewrap_011_bak_20261219T000000Z_1 "
                  "(table_name TEXT, old_value TEXT)")
     conn.execute("INSERT INTO grape_t_rewrap_011_bak_20261219T000000Z_1 "
                  "(table_name, old_value) VALUES (?, ?)",
                  ("user_credentials", _DERIVED_V))
-    # 旧版本/演练备份表前缀同样应被排除，不能被当成未登记业务列
     conn.execute("CREATE TABLE grape_rewrap_011_bak_20261219t095520z "
                  "(table_name TEXT, column_name TEXT, old_value TEXT, new_value TEXT)")
     conn.execute("INSERT INTO grape_rewrap_011_bak_20261219t095520z "
@@ -220,7 +209,6 @@ def test_backup_and_internal_tables_are_not_scanned(monkeypatch, capsys):
 
 
 def test_no_unlisted_hits_keep_exit_zero_with_scan_evidence(monkeypatch, capsys):
-    """未登记列只有普通文本/JSON：不误报、不改退出码，并在 dry-run 里给出扫描证据。"""
     conn = sqlite3.connect(":memory:")
     conn.execute("CREATE TABLE note_store "
                  "(id INTEGER PRIMARY KEY, note TEXT, data_json TEXT)")
@@ -238,7 +226,6 @@ def test_no_unlisted_hits_keep_exit_zero_with_scan_evidence(monkeypatch, capsys)
 
 
 def test_unlisted_scan_failure_blocks_instead_of_reporting_clean(monkeypatch, capsys):
-    """扫描本身失败（元数据/查询异常）不得降级成「0 命中」放行。"""
     mod = _migration_module()
     import src.kernel.session_manager as sm
     monkeypatch.setattr(sm, "db", sqlite3.connect(":memory:"))
@@ -252,7 +239,6 @@ def test_unlisted_scan_failure_blocks_instead_of_reporting_clean(monkeypatch, ca
 
 
 def test_no_scan_unlisted_final_summary_does_not_claim_full_clean(monkeypatch, capsys):
-    """R-12：跳过未登记扫描后，末行不得声称完全“自检通过”。"""
     monkeypatch.setenv("JWT_SECRET", JWT_SECRET)
     legacy = hashlib.sha256(JWT_SECRET.encode()).digest()
     conn = sqlite3.connect(":memory:")
@@ -272,14 +258,12 @@ def test_no_scan_unlisted_final_summary_does_not_claim_full_clean(monkeypatch, c
     rogue = conn.execute("SELECT token FROM rogue_vault WHERE id=1").fetchone()[0]
     assert rogue == _DERIVED_V, "跳过扫描时不得改写未登记列"
 
-    # 已无 ready 的第二次运行：无变更汇总同样限定 MANIFEST 范围
     assert _run_migration(monkeypatch, conn, "--apply", "--no-scan-unlisted") == 0
     out = capsys.readouterr().out
     assert "覆盖未证明" in out and "自检通过" not in out, out
 
 
 def test_db_connection_failure_exits_2(monkeypatch, capsys):
-    """R-16：DB 驱动/连接初始化失败归入退出 2，不裸 traceback 退出 1。"""
     mod = _migration_module()
     monkeypatch.setattr(
         mod, "_db_connection",
@@ -290,7 +274,6 @@ def test_db_connection_failure_exits_2(monkeypatch, capsys):
 
 
 def test_topology_db_error_exits_2(monkeypatch, capsys):
-    """R-16：拓扑/元数据查询的 DB 异常同样映射退出 2。"""
     mod = _migration_module()
     monkeypatch.setattr(mod, "_db_connection", lambda: (object(), ""))
     monkeypatch.setattr(mod, "_probe_mysql_topology",
@@ -301,7 +284,6 @@ def test_topology_db_error_exits_2(monkeypatch, capsys):
 
 
 def test_apply_batch_size_streams_backup_and_is_idempotent(monkeypatch, capsys):
-    """--batch-size 分批备份+更新：多值分多批提交，备份完整，重跑幂等。"""
     monkeypatch.setenv("JWT_SECRET", JWT_SECRET)
     conn = sqlite3.connect(":memory:")
     conn.execute("CREATE TABLE user_credentials (id INTEGER PRIMARY KEY, config_json TEXT)")
@@ -323,7 +305,6 @@ def test_apply_batch_size_streams_backup_and_is_idempotent(monkeypatch, capsys):
     assert len(baks) == 1
     assert conn.execute(f"SELECT COUNT(*) FROM {baks[0]}").fetchone()[0] == 3
 
-    # 幂等重跑：没有可迁移项，不新建备份表
     assert _run_migration(monkeypatch, conn, "--apply", "--batch-size", "1") == 0
     out2 = capsys.readouterr().out
     assert "无需变更" in out2 or "MANIFEST 范围无需变更" in out2, out2
@@ -333,7 +314,6 @@ def test_apply_batch_size_streams_backup_and_is_idempotent(monkeypatch, capsys):
 
 def test_apply_keyed_by_primary_key_backup_row_pk_and_duplicate_values(
         monkeypatch, capsys):
-    """大表优化：有单列主键时 UPDATE 按主键定位，不走旧值全表扫描；备份存 row_pk。"""
     monkeypatch.setenv("JWT_SECRET", JWT_SECRET)
     conn = sqlite3.connect(":memory:")
     conn.execute("CREATE TABLE agent_tasks "
@@ -341,7 +321,6 @@ def test_apply_keyed_by_primary_key_backup_row_pk_and_duplicate_values(
     legacy = hashlib.sha256(JWT_SECRET.encode()).digest()
     env = "enc:v1:" + _seal(legacy, "derived-" + legacy.hex()[:8],
                             '{"token":"t"}')
-    # 两行重复旧密文（都应按主键命中）+ 多行普通 env 模拟大表
     conn.executemany(
         "INSERT INTO agent_tasks (id, env_extra, payload) VALUES (?, ?, ?)",
         [(1, env, "x"), (2, env, "y")] +
@@ -367,7 +346,6 @@ def test_apply_keyed_by_primary_key_backup_row_pk_and_duplicate_values(
         f"SELECT row_pk FROM {baks[0]} ORDER BY row_pk").fetchall()
     assert bak_rows == [("1",), ("2",)], bak_rows
 
-    # --rollback 按 row_pk 主键恢复回旧密文
     assert _run_migration(monkeypatch, conn, "--rollback", baks[0],
                           "--batch-size", "1") == 0
     out_rb = capsys.readouterr().out
@@ -378,7 +356,6 @@ def test_apply_keyed_by_primary_key_backup_row_pk_and_duplicate_values(
 
 
 def test_apply_without_single_pk_falls_back_to_value_match(monkeypatch, capsys):
-    """无单列主键的表保留旧值匹配回退，功能不回退（备份 row_pk 为空）。"""
     monkeypatch.setenv("JWT_SECRET", JWT_SECRET)
     conn = sqlite3.connect(":memory:")
     conn.execute("CREATE TABLE user_credentials (config_json TEXT)")
@@ -398,7 +375,6 @@ def test_apply_without_single_pk_falls_back_to_value_match(monkeypatch, capsys):
 
 def test_rollback_old_backup_without_row_pk_falls_back_and_bad_table_rejected(
         monkeypatch, capsys):
-    """旧版备份表无 row_pk 时按值匹配回退；非法/缺失备份表返回 2。"""
     monkeypatch.setenv("JWT_SECRET", JWT_SECRET)
     conn = sqlite3.connect(":memory:")
     conn.execute("CREATE TABLE user_credentials (id INTEGER PRIMARY KEY, config_json TEXT)")
@@ -426,12 +402,10 @@ def test_rollback_old_backup_without_row_pk_falls_back_and_bad_table_rejected(
 
 def test_rollback_rejects_incomplete_unsafe_backup_and_conflicting_flags(
         monkeypatch, capsys):
-    """CS8-02：备份表缺列、含非受管表列、与 apply/dry-run 互斥均返回 2。"""
     monkeypatch.setenv("JWT_SECRET", JWT_SECRET)
     conn = sqlite3.connect(":memory:")
     conn.execute("CREATE TABLE user_credentials (id INTEGER PRIMARY KEY, config_json TEXT)")
     conn.commit()
-    # 缺 row_pk 是旧格式兼容，但缺 old_value 必须拒绝
     bak_missing = "grape_t_rewrap_011_bak_20261220T000001Z_1"
     conn.execute(f"CREATE TABLE {bak_missing} (table_name TEXT, column_name TEXT, "
                  "new_value TEXT, backed_up_at TEXT)")
@@ -448,7 +422,6 @@ def test_rollback_rejects_incomplete_unsafe_backup_and_conflicting_flags(
     assert _run_migration(monkeypatch, conn, "--rollback", bak_unsafe) == 2
     assert "非受管表列" in capsys.readouterr().err
 
-    # 互斥校验在连接前返回 2
     assert _run_migration(monkeypatch, conn, "--rollback", bak_unsafe, "--apply") == 2
     assert "不能与 --apply/--dry-run" in capsys.readouterr().err
     assert _run_migration(monkeypatch, conn, "--rollback", bak_unsafe, "--dry-run") == 2

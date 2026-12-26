@@ -1,10 +1,3 @@
-"""Sandbox desired/observed read model columns.
-
-Adds worker-observed fields to grape_t_cloud_sandboxes:
-desired_state / observed_state / observed_at / worker_id /
-generation / tombstone. The platform remains the source of truth;
-this table is the Grape read model with freshness semantics.
-"""
 from __future__ import annotations
 import logging
 
@@ -33,7 +26,7 @@ def add_sandbox_observed_view(conn=None) -> None:
         for col, ddl in COLUMNS:
             try:
                 c.execute(f"ALTER TABLE {TABLE} ADD COLUMN {col} {ddl}")
-            except Exception as _e:  # 幂等迁移：duplicate column = 目标形态已达成
+            except Exception as _e:
                 log.debug(f"{TABLE}.{col} add skipped (already present): {_e}")
 
 

@@ -1,12 +1,3 @@
-"""Telegram 卡片测试（Issue #1613 批 3/4）——文本 + InlineKeyboardMarkup 与 64B 短码。
-
-覆盖：
-  - Card IR → `{text, reply_markup}`（标题/文本/字段/分隔线/按钮/页脚）；
-  - callback_data ≤64 字节；短码往返（`b:2` → `/bind 2`）；
-  - 超长参数走 `c:<cid>` 台账回查；
-  - >25 按钮降级为「回复 `/cmd`」文本并计 `card_action_unsupported`；
-  - egress 空载荷护栏认识 `{text, reply_markup}` 形态。
-"""
 from src.domains.runtime.im.adapters.telegram.cards import (
     MAX_BUTTONS,
     MAX_CALLBACK_BYTES,
@@ -122,14 +113,11 @@ def test_empty_guard_accepts_text_reply_markup_payload():
 
 
 def test_empty_guard_accepts_text_only_card_without_buttons():
-    # 无按钮的纯文本卡片：渲染结果只有 {text, parse_mode}，不含 reply_markup，
-    # 旧实现只在 text+reply_markup 同时存在时识别 Telegram → 会误判为空并拦截。
     rendered = RENDERER.render(Card(title="通知", blocks=(text_block("任务已完成"),)))
     payload = rendered.payload
     assert "reply_markup" not in payload
     assert payload["parse_mode"] == "HTML"
     assert _card_payload_empty(payload) is False
-    # 正文为空时仍算空载荷
     assert _card_payload_empty({"text": "  ", "parse_mode": "HTML"}) is True
 
 def test_builtin_wiring_and_capability_self_check():

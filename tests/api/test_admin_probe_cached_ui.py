@@ -1,6 +1,3 @@
-"""Static guards for the “click Probe → nothing happens / waiting worker → timeout” fix.
-
-并入 executor_ui_g1_g4：G1 inline 阻断原因 / G2 刷新循环 / G3 legacy 徽标 / G4 unclaimed 提示。"""
 import json
 from pathlib import Path
 
@@ -8,8 +5,6 @@ REPO = Path(__file__).resolve().parents[2]
 VUE = REPO / "src" / "api" / "frontend" / "app" / "src" / "views" / "AdminGlobalWorkersTabs.vue"
 LOCALES = REPO / "src" / "api" / "frontend" / "shell" / "locales"
 
-# Global Workers 页面已拆分为页面 + 展示子组件 + display.js + composables；探测/轮询
-# 逻辑分布在页面、useGlobalWorkersActions.js 与 display.js，守卫按「整页源集合」断言。
 APP = VUE.parent.parent
 VIEW_COMPONENTS = VUE.parent / "components"
 GW_SPLIT = VIEW_COMPONENTS / "AdminGlobalWorkers"
@@ -35,23 +30,14 @@ SPLIT_SOURCES = (
 
 
 def _gw(lang: str) -> dict:
-    """Global Workers 文案的载体：shell/locales/{zh,en}/admin.json 的
-    admin.global_workers.*（PR #4478 复审要求的「迁进语言包」，后续单已迁完）。
-    守卫直接读真实语言包，不再解析已删除的 lib/adminGlobalWorkersText.js。"""
     return json.loads((LOCALES / lang / "admin.json").read_text(encoding="utf-8"))["global_workers"]
 
 
 def _gw_text(lang: str) -> str:
-    """该语言 global_workers 的全部文案（给「某串不得出现」这类断言用）。"""
     return "\n".join(_gw(lang).values())
 
 
 def _locale_text() -> str:
-    """zh+en 的 admin.global_workers 词条原文（JSON 形态）。
-
-    只取本页命名空间：整包原文会把其它模块既有的符号（如 admin.page 里的 ⚠）
-    带进 emoji 守卫的扫描面，造成与本页无关的假红。
-    """
     return "\n".join(json.dumps(_gw(lang), ensure_ascii=False) for lang in ("zh", "en"))
 
 
@@ -93,9 +79,6 @@ def test_409_wording_path_kept():
     assert "tr('probe_no_capability')" in src
 
 
-# ----------------------------------------------------------------------------
-# 合并自 tests/api/test_admin_probe_executor_ui_g1_g4.py（同族用例；函数体未改动）。
-# ----------------------------------------------------------------------------
 
 STATE = REPO / "src" / "api" / "frontend" / "app" / "src" / "composables" / "useGlobalWorkersState.js"
 
@@ -117,27 +100,20 @@ def test_g2_refresh_loop_lifecycle():
     state = _state_src()
     assert "EXECUTOR_REFRESH_MS" in src and "15000" in src
     assert "ensureExecutorRefresh()" in src and "clearExecutorRefresh()" in src
-    # 列表刷新实现已收敛到 useGlobalWorkersState.refresh()，页面只保留别名接线
-    # （refresh: refreshProviders）和调用点，不要求恢复旧函数名。
     assert "refresh: refreshProviders" in src
     assert "pview.value = 'templates'; ensureExecutorRefresh(); refreshProviders(); loadTemplates()" in src
-    # 语言切换重渲染已交给 useI18n（composable 内部监听 grape:langchange），
-    # 页面不再自建 syncLang；卸载钩子只需要停止定时器。
     assert "function syncLang(" not in src
     assert "addEventListener('grape:langchange'" not in src
     assert "removeEventListener('grape:langchange'" not in src
 
-    # 启动：单实例定时器；已有定时器直接返回（不允许多个刷新循环叠加）。
     start = src.split("function ensureExecutorRefresh()", 1)[1].split("function clearExecutorRefresh()", 1)[0]
     assert "if (executorTimer) return" in start
     assert "executorTimer = setInterval(" in start
     assert "EXECUTOR_REFRESH_MS" in start
     assert "refreshProviders()" in start
-    # 离开 Templates 视图即自停，不允许在别的视图后台空转。
     assert "pview.value !== 'templates'" in start
     assert "clearExecutorRefresh(); return" in start
 
-    # 停止：清定时器并复位句柄；卸载钩子必须调用停止函数（不能只解绑语言事件）。
     stop = src.split("function clearExecutorRefresh()", 1)[1].split("\n}\n", 1)[0]
     assert "clearInterval(executorTimer)" in stop
     assert "executorTimer = null" in stop
@@ -145,7 +121,6 @@ def test_g2_refresh_loop_lifecycle():
     assert "clearProbePolling()" in unmount
     assert "clearExecutorRefresh()" in unmount
 
-    # 周期刷新只重绑 provider_id / provider 行，不重置搜索分页；并发重入不叠加。
     seg = state.split("async function refresh()", 1)[1].split("function providerWorkerCount", 1)[0]
     assert "selected.value = rows.find((p) => p.provider_id === pid) || selected.value" in seg
     assert "templatePage" not in seg and "templateSearch" not in seg
@@ -169,5 +144,4 @@ def test_g3_legacy_badge_and_publish_warning():
     assert "probe_legacy_synthetic" in src
     assert "probe_legacy_status" in src and "probe_legacy_tip" in src
     assert "publishTitle(t)" in src and "probe_legacy_publish_warn" in src
-    # 不改模板 ok 语义：前端不写 probe_status
     assert not any(line.strip().startswith("t.probe_status =") for line in src.splitlines())

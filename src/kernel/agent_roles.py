@@ -1,4 +1,3 @@
-"""流水线角色注册表：全系统角色唯一权威。"""
 
 import logging
 import threading
@@ -35,6 +34,7 @@ CONTEXT_CONSUMERS = frozenset({ROLE_ALIGNER, ROLE_PLANNER, ROLE_GENERATOR})
 REVIEW_OWNERS = frozenset(ROLES)
 ENTRY_ROLE = ROLE_ALIGNER
 RELEASE_EVIDENCE = ROLE_RELEASER
+REMEDIATION_ROLE = ROLE_GENERATOR
 NON_ROLE_AGENTS = ("chat", "auto", "org")
 
 _alias_hit_counts: dict[str, int] = {}
@@ -52,7 +52,6 @@ def alias_hit_total() -> int:
 
 
 def reset_alias_hits_for_tests() -> None:
-    """测试用（生产不调用）；仅清内存快照，不回退 Prometheus Counter 累计值。"""
     with _alias_hits_lock:
         _alias_hit_counts.clear()
 
@@ -73,7 +72,6 @@ def _record_alias_hit(value: str, role: str) -> None:
 
 
 def to_role(value):
-    """已知别名归一到角色；未知值原样透传。"""
     if not isinstance(value, str):
         return value
     role = _ROLE_ALIASES.get(value)
@@ -85,8 +83,29 @@ def to_role(value):
 
 
 def role_to_legacy(role):
-    """角色反查开发域旧名；未知值原样透传。"""
     if not isinstance(role, str):
         return role
     canonical = _ROLE_ALIASES.get(role, role)
     return _LEGACY_ROLES.get(canonical, canonical)
+
+
+def resolve_agent_meta(data, agent_type):
+    if not isinstance(data, dict) or not isinstance(agent_type, str):
+        return {}
+    role = to_role(agent_type)
+    for key in (agent_type, role, role_to_legacy(role)):
+        meta = data.get(key)
+        if isinstance(meta, dict):
+            return meta
+    return {}
+
+
+def is_deploy_target_node(node) -> bool:
+    if not isinstance(node, dict):
+        return False
+    tokens = " ".join(str(node.get(k) or "").lower()
+                      for k in ("id", "tag", "skill", "name"))
+    if "sre" in tokens or "deploy" in tokens:
+        return True
+    return any(to_role(str(node.get(k) or "").strip().lower()) in DEPLOY_TARGET
+               for k in ("id", "tag", "skill", "name"))

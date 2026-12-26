@@ -1,14 +1,3 @@
-"""Issue #6706: PR 订阅卡片节点重派的有界重试（连续失败计数 + 指数退避 + 上限熔断）。
-
-覆盖验收（docs/issue-6706/spec.md）：
-- 同卡片同节点同因连败累计（异因断链、成功终态复位）；
-- 退避窗口内不放行、过了窗口放行，退避序列递增封顶；
-- 连败达上限即熔断，上限可配置，`<=0` 整体关闭；
-- 扫描窗口只由真实节点终止行占用（拦截行/回执行不挤占）；
-- 派发漏斗：被拦下的派发不建任务、事件收口带诊断；退避未到的那次排到点重派，
-  重派前校验是否已被更晚的事件取代；
-- 熔断的真实卡片落 awaiting_input。
-"""
 import json
 import os
 import sys
@@ -33,7 +22,6 @@ NOW = datetime(2026, 12, 16, 6, 0, 0, tzinfo=timezone.utc)
 
 @pytest.fixture(autouse=True)
 def _stub_delayed_retry(monkeypatch):
-    """真实 timer 会在其它用例中途触发并重派：默认桩掉，需要断言的用例自行覆盖。"""
     monkeypatch.setattr(EP, "_schedule_card_node_backoff_retry", lambda params, delay: False)
     EP._card_node_retry_pending.clear()
     yield
@@ -119,7 +107,6 @@ def _clean():
 
 
 def _seed(status, code="", age_seconds=0, card_id=CARD_ID, event_type="a2a_event"):
-    """播种一条同卡片同节点的终态事件；返回 seq。"""
     from src.domains.runtime.event_store import append_event
     _at = (datetime.now(timezone.utc) - timedelta(seconds=age_seconds)).isoformat()
     seq = append_event(repo_key=REPO_KEY, event_type=event_type, title="t",
@@ -176,7 +163,6 @@ def _evt(card_id=CARD_ID):
 
 
 def _dispatch(seq, card_id=CARD_ID):
-    """走唯一派发漏斗（被拦下时不会走到引擎选择/建任务）。"""
     return EP._enqueue_pipeline_task(
         REPO_KEY, seq, NODE, "opencode", "qa-skill", _evt(card_id),
         0, "", 1, card_id)
@@ -221,7 +207,6 @@ def test_backoff_blocks_dispatch_and_records_retry_after():
 
 
 def test_scan_window_keeps_real_failures_despite_gate_rows():
-    """拦截行与回执行写在同一维度但要占满窗口时，连败仍须算得出来（熔断不得自噬）。"""
     _clean()
     _seed("failed", "EXEC_FAILED", age_seconds=5)
     for _i in range(45):
@@ -236,7 +221,6 @@ def test_scan_window_keeps_real_failures_despite_gate_rows():
 
 
 def test_scan_window_covers_configured_limit(monkeypatch):
-    """窗口随上限走：上限大于窗口常量时熔断仍可达。"""
     _clean()
     monkeypatch.setenv("GRAPE_CARD_NODE_RETRY_LIMIT", "45")
     for _age in range(45):
@@ -258,7 +242,6 @@ def test_success_resets_so_dispatch_passes():
 
 
 def test_gate_rows_do_not_grow_the_chain():
-    """被拦下的派发行不计入连败：连拦两次也不得把卡片推进熔断。"""
     _clean()
     _seed("failed", "EXEC_FAILED", age_seconds=5)
     for _i in range(2):
@@ -290,7 +273,6 @@ def test_gate_disabled_by_zero_limit(monkeypatch):
 
 
 def test_human_redispatch_bypasses_circuit():
-    """熔断后必须留人工重开的路：重派入口以 bypass 调漏斗，不被本策略拦下。"""
     _clean()
     for _age in (600, 360, 120):
         _seed("failed", "EXEC_FAILED", age_seconds=_age)
@@ -304,7 +286,6 @@ def test_human_redispatch_bypasses_circuit():
 
 
 def test_non_pr_subscription_dispatch_is_not_gated():
-    """非 PR 订阅卡片（普通 Issue 节点）不叠加本策略，保持既有派发语义。"""
     _clean()
     for _age in (600, 300, 120):
         _seed("failed", "EXEC_FAILED", age_seconds=_age)
@@ -316,7 +297,6 @@ def test_non_pr_subscription_dispatch_is_not_gated():
 
 
 def test_backoff_rejection_schedules_retry_with_original_params(monkeypatch):
-    """退避未到 → 按原始派发参数排到点重派，重派前把事件抢回 running。"""
     _clean()
     _seed("failed", "EXEC_FAILED", age_seconds=5)
     captured = {}
@@ -343,7 +323,6 @@ def test_backoff_rejection_schedules_retry_with_original_params(monkeypatch):
 
 
 def test_backoff_retry_skips_when_superseded(monkeypatch):
-    """已有更晚的同卡片同节点事件 → 本次到点重派已被取代，不得再派。"""
     _clean()
     _seed("failed", "EXEC_FAILED", age_seconds=5)
     seq = _pending_card_event()
@@ -361,7 +340,6 @@ def test_backoff_retry_skips_when_superseded(monkeypatch):
 
 
 def test_circuit_real_card_lands_awaiting_input(monkeypatch):
-    """真实卡片熔断 → awaiting_input（事件收口不得把需求再压回 failed）。"""
     _clean()
     monkeypatch.setattr(
         "src.domains.runtime.issues_center.maybe_notify_review_point_status",

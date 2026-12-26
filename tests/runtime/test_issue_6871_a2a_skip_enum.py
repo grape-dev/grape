@@ -1,12 +1,3 @@
-"""Issue #6871：A2A 状态门拒绝统一为 HTTP 200 + 结构化 skipped，且 skipped 白名单。
-
-验收覆盖：
-- ``issue_closed`` / ``task_cancelled`` / ``issue_closed_prematurely`` 同构：HTTP 200、
-  ``ok=false``、``skipped=<reason>``、``handoff_result=rejected``、``retryable=false``；
-- 派发前状态预检命中即不建事件（event_skipped 留痕）；
-- ``skipped`` 为封闭枚举：直接构造 / 动态取值 / 排队回执都必须落在 schema enum，
-  未登记取值按失败信封收口（HTTP 500 + failed），原始值只出现在 ``detail.skipped_raw``。
-"""
 import ast
 import json
 import pathlib
@@ -143,12 +134,10 @@ class TestSkipEnum:
         assert data["reason_code"] == A2A_UNREGISTERED_SKIP_REASON
         assert data["skipped"] == A2A_UNREGISTERED_SKIP_REASON
         assert data["detail"]["skipped_raw"] == "not_a_registered_skip"
-        # 原始取值不得作为 skipped 透传（否则下游会当成「无需派发」永久丢单）。
         assert "not_a_registered_skip" not in json.dumps(data["skipped"])
 
 
 class TestDirectConstructionEnum:
-    """直接构造 / 动态取值的响应出口同样收敛进封闭枚举。"""
 
     def test_dispatch_result_unknown_skip_fails_closed(self):
         resp = wh._augment_a2a_dispatch_response(

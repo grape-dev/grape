@@ -1,24 +1,3 @@
-"""通用审计注解 `@audited`：所有写接口一行接入；六要素 + trace 由上下文自动补齐。
-
-社区同构做法（借鉴点）：
-- Kubernetes audit：在 **response 阶段** 落记录，带 status/结果（本注解在 handler
-  返回后写，抛 HTTPException 也写）；
-- AWS CloudTrail：principal / sourceIPAddress / userAgent / requestID / errorCode
-  （本注解落 actor / ip / user_agent / request_id / error_code）；
-- OTel audit 语义：trace_id/span_id 关联（本注解落 trace 三元组）；
-- django-auditlog / audited(gem)：声明式注解 + 显式 action/target（本装饰器参数同形）。
-
-用法：
-    @router.post("/x", operation_id="x")
-    @audited
-    def handler(...): ...
-
-    @audited(event_type="scene_pin", target_type="scene", target_id="from_path")
-
-不改变函数调用方式；wrapper 带 `__signature__`（已求值的真实签名），使 FastAPI
-依赖注入在 `from __future__ import annotations` 模块里仍把 `Request` 识别为注入参数
-（不依赖 FastAPI 版本对 `__wrapped__.__globals__` 的跟随方式）；同步函数仍走线程池；未装 writer 时是零成本透传。
-"""
 from __future__ import annotations
 
 import functools
@@ -49,7 +28,6 @@ def configure(writer: Any, *, actor_resolver: Callable[[dict], Actor] | None = N
               domain_resolver: Callable[[dict], str] | None = None,
               route_map: dict | None = None,
               on_error: Callable[[str, Exception], None] | None = None) -> None:
-    """由 install() 调用：注入写入器与身份解析。"""
     global _WRITER, _ACTOR_RESOLVER, _REPO_RESOLVER, _DOMAIN_RESOLVER, _ROUTE_MAP, _ON_ERROR
     _WRITER = writer
     _ACTOR_RESOLVER = actor_resolver
@@ -145,7 +123,6 @@ def _should_skip_method(scope: dict, event_type: str, sensitive: bool) -> bool:
 def audited(func: Callable | None = None, *, event_type: str = "",
             target_type: str = "", target_id: str = "", detail: Any = None,
             subject_id: str = "", sensitive: bool = False, force: bool = False):
-    """装饰器/装饰器工厂；不传参也可直接 `@audited`。"""
 
     def finalize(scope: dict, started: float, rv: Any, exc: BaseException | None) -> None:
         try:
@@ -168,10 +145,6 @@ def audited(func: Callable | None = None, *, event_type: str = "",
                     pass
 
     def decorate(fn: Callable) -> Callable:
-        # 显式落已求值的真实签名：路由模块常带 `from __future__ import annotations`，
-        # 注解为字符串；FastAPI 旧版按 wrapper.__globals__（本模块，无 Request 等路由类型）
-        # 求值失败，会把 request 当必填 query 参数（422）。__signature__ 让
-        # inspect.signature 直接给出解析后的注解对象，不依赖调用方版本。
         try:
             sig = inspect.signature(fn, eval_str=True)
         except (NameError, TypeError, ValueError):

@@ -1,7 +1,3 @@
-"""ADMIN-01：/admin 权限管理只读接口。
-
-只做观测：不写 auth 表、不改 mode/enforce、不触发判定变更。
-"""
 
 from __future__ import annotations
 
@@ -29,11 +25,8 @@ def _env_positive_int(name: str) -> int | None:
     return value if value > 0 else None
 
 
-# <undecided: 需要绑定规模实测>；未配置时不设默认上限（None）。
 ADMIN_BINDINGS_LIMIT = _env_positive_int("GRAPE_AUTHZ_ADMIN_BINDINGS_LIMIT")
-# <undecided: 需要拒收原因分布实测>；未配置时不设 Top-N 截断。
 ADMIN_DENY_REASON_TOP_N = _env_positive_int("GRAPE_AUTHZ_ADMIN_DENY_REASON_TOP_N")
-# <undecided: 需要判定流水查询规模实测>；未配置时不设上限。
 ADMIN_DECISIONS_MAX_LIMIT = _env_positive_int("GRAPE_AUTHZ_ADMIN_DECISIONS_MAX_LIMIT")
 
 
@@ -50,8 +43,6 @@ def _mgmt_rows(sql: str, params: tuple = ()) -> list[dict]:
         cur = db.execute(sql, params)
         rows = cur.fetchall()
         cols = [str(d[0]) for d in (getattr(cur, "description", None) or [])]
-    # SQLite with row_factory yields sqlite3.Row/dicts; MySQL yields plain tuples
-    # whose cursor description carries the column names.
     out = []
     for row in rows:
         if isinstance(row, dict):
@@ -66,7 +57,6 @@ def _mgmt_rows(sql: str, params: tuple = ()) -> list[dict]:
 
 
 def _binding_labels(items: list[dict]) -> list[dict]:
-    """给绑定补用户可读的主体名与业务场景（组织/仓库），保留原始 ref 供排查。"""
     uids: set[str] = set()
     kids: set[str] = set()
     oids: set[str] = set()
@@ -89,14 +79,14 @@ def _binding_labels(items: list[dict]) -> list[dict]:
                     f"SELECT id, username, nickname FROM grape_accounts WHERE id IN ({ph})",
                     tuple(uids)):
                 users[str(r.get("id"))] = r
-    except Exception:  # noqa: BLE001
+    except Exception:
         users = {}
     if kids:
         ph = ",".join("?" * len(kids))
         try:
             for r in _mgmt_rows(f"SELECT id, name, user_id FROM api_tokens WHERE id IN ({ph})", tuple(kids)):
                 keys[str(r.get("id"))] = r
-        except Exception:  # noqa: BLE001
+        except Exception:
             keys = {}
     try:
         if oids:
@@ -104,7 +94,7 @@ def _binding_labels(items: list[dict]) -> list[dict]:
             for r in _mgmt_rows(
                     f"SELECT id, name FROM organization WHERE id IN ({ph})", tuple(oids)):
                 orgs[str(r.get("id"))] = str(r.get("name") or "")
-    except Exception:  # noqa: BLE001
+    except Exception:
         orgs = {}
     for b in items:
         sub = str(b.get("subject_ref") or "")
@@ -198,7 +188,7 @@ def config(user: dict = Depends(require_admin)):
     try:
         if _ALLOWLIST.exists():
             allowlist = (json.loads(_ALLOWLIST.read_text(encoding="utf-8")) or {}).get("modules") or []
-    except Exception:  # noqa: BLE001 - 只读端点不能因坏文件 500
+    except Exception:
         allowlist = []
     return {
         "mode": os.environ.get("GRAPE_AUTHZ_MODE", "off"),

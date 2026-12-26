@@ -1,4 +1,3 @@
-"""M0 project-info 服务端化测试（见 multi-issue-isolation-design.md §7.1）"""
 import json
 from pathlib import Path
 import pytest
@@ -19,8 +18,6 @@ def _clean_tasks():
 
 
 def _write_project_info(tmp_path, repo="gitcode:org/test", graph="graph", caps="caps", meta=None):
-    """在 tmp 工作区写入服务端权威 project-info，返回 project-info 目录。
-    repo 参数接受 repo_key（含 provider 前缀），路径用 workspace_repo_dir 构造。"""
     from src.kernel.repo_key import workspace_repo_dir
     pi = Path(workspace_repo_dir(repo)) / "project-info"
     pi.mkdir(parents=True, exist_ok=True)
@@ -53,7 +50,6 @@ class TestLoadProjectInfo:
         _write_project_info(tmp_path)
         from src.domains.runtime.engine import service
         files, _ = service.load_project_info("gitcode:org/test")
-        # 删除 capabilities 后只打包存在的文件
         import os
         from src.kernel.repo_key import workspace_repo_dir
         os.remove(os.path.join(workspace_repo_dir("gitcode:org/test"), "project-info", "project-capabilities.md"))
@@ -111,8 +107,6 @@ class TestEnqueueProjectInfo:
 
 
 class TestPromptProjectInfoSection:
-    """Option B（issue-219）：prompt 不再内联项目知识基线，由技能通过 grape-cli/API 获取。
-    本节直接测 _build_project_info_section，验证其仍产出一致段落（供技能/管理侧复用）。"""
 
     def test_section_injects_baseline(self, tmp_path, monkeypatch):
         monkeypatch.setattr("src.kernel.config.WORKSPACE_DIR", str(tmp_path))
@@ -131,7 +125,6 @@ class TestPromptProjectInfoSection:
         assert "降级" in sec
 
     def test_devops_prompt_not_injecting_baseline(self, tmp_path, monkeypatch):
-        """Option B 主验收：build_devops_agent_prompt 输出不再含知识基线段。"""
         monkeypatch.setattr("src.kernel.config.WORKSPACE_DIR", str(tmp_path))
         _write_project_info(tmp_path, graph="# Graph", caps="# Caps")
         from src.kernel import prompt_builder

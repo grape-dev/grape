@@ -1,8 +1,3 @@
-"""Community API routes for grape-website community page.
-
-Posts CRUD + comments + likes + file upload. Auth via get_current_user (JWT).
-Tables created in db_setup.py init_database().
-"""
 from src.kernel.audit.decorators import audited
 import os, uuid
 from fastapi import APIRouter, Depends, Query, UploadFile, File, HTTPException
@@ -16,8 +11,8 @@ router = APIRouter(prefix='/api/community', tags=['community'])
 _UPLOAD_DIR = os.path.join(os.path.dirname(__file__), '..', '..', '..', '..', 'api', 'data', 'community_uploads')
 _ALLOWED_IMAGE = {'.png', '.jpg', '.jpeg', '.gif', '.webp'}
 _ALLOWED_MD = {'.md', '.markdown'}
-_MAX_IMG_SIZE = 5 * 1024 * 1024  # 5MB
-_MAX_MD_SIZE = 2 * 1024 * 1024    # 2MB
+_MAX_IMG_SIZE = 5 * 1024 * 1024
+_MAX_MD_SIZE = 2 * 1024 * 1024
 
 _CAT_LABELS = {
     'tech': 'Tech',
@@ -41,7 +36,6 @@ class CreateCommentBody(BaseModel):
 def list_posts(page: int = Query(0, ge=0), size: int = Query(15, ge=1, le=100),
                category: str = Query(''), search: str = Query(''),
                sort: str = Query('recent')):
-    """List posts with pagination, category filter, search, and sort."""
     try:
         with db_lock:
             c = db.cursor()
@@ -84,7 +78,6 @@ def list_posts(page: int = Query(0, ge=0), size: int = Query(15, ge=1, le=100),
 
 @router.get('/stats')
 def get_stats():
-    """Get community statistics: total posts, total likes, total comments, hot posts."""
     try:
         with db_lock:
             c = db.cursor()
@@ -113,7 +106,6 @@ def get_stats():
 @router.post('/posts')
 @audited
 def create_post(body: CreatePostBody, user: dict = Depends(get_current_user)):
-    """Create a new post. Requires login."""
     if not body.title.strip():
         return {"error": "Title required"}
     if body.category not in _CAT_LABELS:
@@ -137,7 +129,6 @@ def create_post(body: CreatePostBody, user: dict = Depends(get_current_user)):
 
 @router.get('/posts/{pid}')
 def get_post(pid: int):
-    """Get a single post with comments. Increments view count."""
     try:
         with db_lock:
             c = db.cursor()
@@ -179,7 +170,6 @@ def get_post(pid: int):
 @router.post('/posts/{pid}/like')
 @audited
 def toggle_like(pid: int, user: dict = Depends(get_current_user)):
-    """Toggle like on a post. Requires login."""
     uid = user.get('id', 0)
     try:
         with db_lock:
@@ -212,7 +202,6 @@ def toggle_like(pid: int, user: dict = Depends(get_current_user)):
 @router.post('/posts/{pid}/comments')
 @audited
 def add_comment(pid: int, body: CreateCommentBody, user: dict = Depends(get_current_user)):
-    """Add a comment to a post. Requires login."""
     if not body.content.strip():
         return {"error": "Comment content required"}
     try:
@@ -240,7 +229,6 @@ def add_comment(pid: int, body: CreateCommentBody, user: dict = Depends(get_curr
 @router.post('/upload/image')
 @audited
 async def upload_image(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
-    """Upload an image for community posts. Returns URL for Markdown embedding."""
     ext = os.path.splitext(file.filename or '')[1].lower()
     if ext not in _ALLOWED_IMAGE:
         raise HTTPException(400, detail=f"Only {', '.join(_ALLOWED_IMAGE)} files allowed")
@@ -260,7 +248,6 @@ async def upload_image(file: UploadFile = File(...), user: dict = Depends(get_cu
 @router.post('/upload/md')
 @audited
 async def upload_md(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
-    """Upload a .md file and return its text content for the post editor."""
     ext = os.path.splitext(file.filename or '')[1].lower()
     if ext not in _ALLOWED_MD:
         raise HTTPException(400, detail="Only .md files allowed")

@@ -1,13 +1,3 @@
-"""Issue #6537: events detail/list 补齐引擎归因结构化字段（runtime_id / engine_type）。
-
-Seam（公开接口）：
-- `GET /api/events/detail/{seq}`（operation_id=events_detail）：runtime_id 非 null、
-  engine_type 为 descriptor canonical（atomcode/codearts/codearts-acp）、顶层 task_id
-  与 list 一致；历史无任务事件为 null 且不报错。
-- `GET /api/events/{owner}/{repo}`（operation_id=events_list）：行回显 runtime_id /
-  engine_type，支持 engine_type / runtime_id 过滤，codearts 与 codearts-acp 前缀相同
-  仍可区分（不靠字符串前缀推断）。
-"""
 import os
 import sys
 
@@ -287,8 +277,6 @@ class TestListEngineAttribution:
         seq = _event("#14")
         _task(seq, rid, "t-esc")
 
-        # 未注册值原样进 LIKE 模式：`%`/`_` 必须按字面量匹配（ESCAPE '|'），
-        # 否则 % 变成通配符、匹配到带冒号的云四段名。
         for probe in ("%", "code%", "_", "hermes%:"):
             d = client.get(LIST_URL, params={"engine_type": probe}, headers=_headers).json()
             assert d["total"] == 0, probe
@@ -303,6 +291,5 @@ class TestListEngineAttribution:
 
         d = client.get(DETAIL_URL.format(seq), headers=_headers).json()
         row = next(e for e in client.get(LIST_URL, headers=_headers).json()["events"] if e["seq"] == seq)
-        # 同秒多任务：detail 与 list 同用 created_at DESC, id DESC，均取 id 最大的 task-b
         assert row["task_id"] == "task-b"
         assert d["task_id"] == row["task_id"]

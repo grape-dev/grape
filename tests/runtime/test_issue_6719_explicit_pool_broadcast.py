@@ -1,13 +1,3 @@
-"""Issue #6719：显式池广播关闭的认领、归因、回收、派发统一口径。
-
-覆盖：
-- 认领侧：`pool_engine_ids` 非空即可被集合内引擎认领（不再依赖 `pool_explicit`）；
-  空集合/集合外引擎仍不认领；打开广播后同样可认领。
-- 归因侧：显式池全关广播 → `broadcast_disabled`；广播关闭但引擎满载 → `all_busy`。
-- 回收侧：`probe_claim_candidates(engine_ids=...)` 只探测集合成员；queued sweeper 与
-  900s 安全网使用同一 reason_code。
-- 派发侧：`get_scene_pool_engine_ids` 排除广播关闭引擎；仅剩关闭广播引擎时单元素定向。
-"""
 import datetime
 import json
 
@@ -94,10 +84,8 @@ def _row(tid: str):
             (tid,)).fetchone()
 
 
-# ── 认领侧 ──────────────────────────────────────────────────────────────────
 
 def test_claim_by_tag_claims_nonempty_pool_without_explicit_marker():
-    """集合非空即可认领：广播关闭 + pool_explicit=0 仍在集合内放行。"""
     _mk_engine(67190, broadcast=0)
     tid = _mk_task("t_i6719_claim", pool=[67190], explicit=0)
 
@@ -108,7 +96,6 @@ def test_claim_by_tag_claims_nonempty_pool_without_explicit_marker():
 
 
 def test_claim_by_tag_skips_empty_pool_when_broadcast_off():
-    """空集合 = 无约束广播：关闭广播的引擎仍不认领。"""
     _mk_engine(67191, broadcast=0)
     tid = _mk_task("t_i6719_empty", pool=None, explicit=0)
 
@@ -117,7 +104,6 @@ def test_claim_by_tag_skips_empty_pool_when_broadcast_off():
 
 
 def test_claim_by_tag_skips_empty_json_pool_when_broadcast_off():
-    """历史/旁路写入的 '[]' 与空串同属无集合：关闭广播的引擎不得认领。"""
     _mk_engine(67191, broadcast=0)
     tid = _mk_task("t_i6719_empty_json", pool_raw="[]", explicit=0)
 
@@ -126,7 +112,6 @@ def test_claim_by_tag_skips_empty_json_pool_when_broadcast_off():
 
 
 def test_claim_by_tag_skips_engine_outside_pool():
-    """集合成员校验仍在：集合外引擎不得认领。"""
     _mk_engine(67192, broadcast=0)
     _mk_engine(67193, broadcast=0)
     tid = _mk_task("t_i6719_outside", pool=[67193])
@@ -136,7 +121,6 @@ def test_claim_by_tag_skips_engine_outside_pool():
 
 
 def test_claim_by_tag_claims_after_broadcast_enabled():
-    """打开广播后同一用例可被认领执行。"""
     _mk_engine(67194, broadcast=1)
     tid = _mk_task("t_i6719_on", pool=[67194])
 
@@ -146,7 +130,6 @@ def test_claim_by_tag_claims_after_broadcast_enabled():
     assert _row(tid)[0] == "running"
 
 
-# ── 归因侧 ──────────────────────────────────────────────────────────────────
 
 def test_classify_explicit_pool_broadcast_off_is_broadcast_disabled():
     _mk_engine(67195, broadcast=0)
@@ -157,7 +140,6 @@ def test_classify_explicit_pool_broadcast_off_is_broadcast_disabled():
 
 
 def test_classify_broadcast_off_busy_stays_all_busy():
-    """广播关闭但引擎满载 → 满载优先，不误报广播关闭。"""
     _mk_engine(67196, broadcast=0, max_concurrent=1)
     _mk_task("t_i6719_busy", pool=[67196], runtime_id=67196, status="running")
     with db_lock:
@@ -167,7 +149,6 @@ def test_classify_broadcast_off_busy_stays_all_busy():
 
 
 def test_classify_unclaimed_engine_reason_per_engine_mixed_pool():
-    """混合池逐引擎归因：满载与广播关闭各有各的桶，聚合仍取整池首个命中桶。"""
     _mk_engine(67195, broadcast=0, max_concurrent=1)
     _mk_engine(67196, broadcast=0)
     _mk_task("t_i6719_mixed_holder", pool=[67195], runtime_id=67195, status="running")
@@ -185,7 +166,6 @@ def test_classify_unclaimed_engine_reason_per_engine_mixed_pool():
 
 
 def test_probe_broadcast_off_busy_reports_all_busy():
-    """回收探针同样先判容量：广播关闭候选全部满载归 all_busy，与 900s 分类器一致。"""
     _mk_engine(67196, broadcast=0, max_concurrent=1)
     _mk_task("t_i6719_probe_busy", pool=[67196], runtime_id=67196, status="running")
     with db_lock:
@@ -196,7 +176,6 @@ def test_probe_broadcast_off_busy_reports_all_busy():
 
 
 def test_stale_broadcast_off_full_waits_before_hard_window(monkeypatch):
-    """广播关闭但满载：硬窗口前只排队等容量，不在 120s 门槛提前判 all_busy 失败。"""
     import src.domains.runtime.engine.health_scorer as hs
     monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
     _mk_engine(67196, broadcast=0, max_concurrent=1)
@@ -209,8 +188,6 @@ def test_stale_broadcast_off_full_waits_before_hard_window(monkeypatch):
 
 
 def test_stale_auto_broadcast_off_full_fails_with_binding_kept(monkeypatch):
-    """Issue #6990：广播关闭且满载的 auto 任务不再降级放行全局池——按 all_busy 归因
-    诚实失败，绑定保持、source 保持 auto。"""
     import src.domains.runtime.engine.health_scorer as hs
     monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
     _mk_engine(67196, broadcast=0, max_concurrent=1)
@@ -234,8 +211,6 @@ def test_stale_auto_broadcast_off_full_fails_with_binding_kept(monkeypatch):
 
 
 def test_stale_nonempty_pool_without_marker_stays_claimable(monkeypatch):
-    """非空集合 + source='' + pool_explicit=0：认领侧可被集合内关闭广播引擎认领，
-    120s 陈旧窗口不得按纯广播提前判 broadcast_disabled（与认领准入同判据）。"""
     import src.domains.runtime.engine.health_scorer as hs
     monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
     _mk_engine(67197, broadcast=0)
@@ -248,7 +223,6 @@ def test_stale_nonempty_pool_without_marker_stays_claimable(monkeypatch):
 
 
 def test_stale_explicit_pool_reports_broadcast_disabled(monkeypatch):
-    """900s 安全网：显式池全关广播不再报 unclaimed，文案指明引擎与开关。"""
     import src.domains.runtime.engine.health_scorer as hs
     monkeypatch.setattr(hs, "is_healthy", lambda eid, **kw: True, raising=False)
     _mk_engine(67197, broadcast=0)
@@ -266,10 +240,8 @@ def test_stale_explicit_pool_reports_broadcast_disabled(monkeypatch):
     assert "broadcast_enabled=1" in msg, "文案须给出打开广播的指引"
 
 
-# ── 回收侧 ──────────────────────────────────────────────────────────────────
 
 def test_probe_scopes_to_explicit_pool_members():
-    """集合外存在广播开启引擎，不得掩盖集合内全关广播。"""
     _mk_engine(67198, broadcast=0)
     _mk_engine(67199, broadcast=1)
     with db_lock:
@@ -284,7 +256,6 @@ def test_probe_scopes_to_explicit_pool_members():
 
 
 def test_queued_sweeper_uses_broadcast_disabled_reason_code():
-    """queued sweeper 与 900s 安全网/入队闸门输出同一 reason_code。"""
     _mk_engine(67190, broadcast=0)
     _mk_task("t_i6719_sweep", pool=[67190], source="scene", explicit=1, ago=4200,
              errors=f"x\n{qs._WARN_MARKER}{_now()}")
@@ -300,7 +271,6 @@ def test_queued_sweeper_uses_broadcast_disabled_reason_code():
 
 
 def test_queued_sweeper_reports_all_busy_when_broadcast_on_full():
-    """广播开启但候选全部满载：sweeper 与 900s 分类器同归 all_busy，不落 queue_wait_timeout。"""
     _mk_engine(67196, broadcast=1, max_concurrent=1)
     _mk_task("t_i6719_on_busy_holder", pool=[67196], runtime_id=67196, status="running")
     _mk_task("t_i6719_on_busy", pool=[67196], source="scene", explicit=1, ago=4200,
@@ -315,7 +285,6 @@ def test_queued_sweeper_reports_all_busy_when_broadcast_on_full():
     assert "queue_wait_timeout" not in (errors or "")
 
 
-# ── 派发侧 ──────────────────────────────────────────────────────────────────
 
 def _mk_dispatch_engine(rid: int, *, broadcast: int):
     with db_lock:
@@ -376,7 +345,6 @@ def test_dispatch_only_broadcast_off_falls_back_to_directed_single():
 
 
 def test_dispatch_only_broadcast_off_picks_min_runtime_id_deterministically():
-    """多台关闭广播引擎时单元素定向取最小 runtime_id，不依赖 SQL 无序返回。"""
     _mk_dispatch_engine(67199, broadcast=0)
     _mk_dispatch_engine(67198, broadcast=0)
     _mk_scene("t6719-off-multi", [67199, 67198])

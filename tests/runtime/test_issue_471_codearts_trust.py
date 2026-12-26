@@ -1,13 +1,3 @@
-"""Issue #471 C2：codearts 目录信任闸门修复（无 TTY 不再致命退出）。
-
-根因（codearts 二进制逆向实证）：folder-trust-middleware 在
-settings.json（$KERNEL_DATA_DIR/settings.json）的
-security.folderTrust.enabled=true 且 cwd ∉ security.trustedFolders
-且 stdin 非 TTY 时 exit 1。
-
-修复：per-task / 探测数据目录预写 settings.json，把任务 cwd 加入
-trustedFolders（保留用户已有 enabled 标志与信任列表，只做合并）。
-"""
 import json
 import os
 import sys
@@ -43,7 +33,6 @@ class TestWriteTrustSettings:
         assert settings["other"] == 1
 
     def test_enabled_flag_not_forced_true(self, tmp_path):
-        """已显式 enabled=false 的配置不被强制打开（闸门关闭本身就没有致命退出）。"""
         data_dir = tmp_path / "cli-data"
         data_dir.mkdir()
         (data_dir / "settings.json").write_text(json.dumps({
@@ -63,7 +52,6 @@ class TestPrepareCodeartsDataDir:
         assert cli_data.startswith(str(tmp_path / "tasks"))
         settings = json.loads(open(os.path.join(cli_data, "settings.json")).read())
         assert cwd in settings["security"]["trustedFolders"]
-        # 既有权限预写不回归
         perm = os.path.join(cli_data, "storage", "permission", "global.json")
         assert os.path.exists(perm)
         sandbox = os.path.join(cli_data, "storage", "sandbox", "config.json")
@@ -85,6 +73,6 @@ class TestCodeartsProbeEnv:
         with patch.dict(os.environ, {}, clear=False):
             env = rc.probe_env(str(tmp_path))
         data_dir = env["KERNEL_DATA_DIR"]
-        assert data_dir  # 指向专用探测数据目录，不污染宿主配置
+        assert data_dir
         settings = json.loads(open(os.path.join(data_dir, "settings.json")).read())
         assert str(tmp_path) in settings["security"]["trustedFolders"]

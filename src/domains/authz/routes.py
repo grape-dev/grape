@@ -1,18 +1,3 @@
-"""authz 域 · HTTP 路由（第 5 进程 :38085）。
-
-16 个端点：
-- 判定 2：check / check_batch（热路径）
-- 目录 2：capabilities / registry/sync
-- 主体 2：subjects / subjects/upsert
-- 包 3：roles GET / PUT / DELETE
-- 绑定 2：bindings GET / POST
-- 默认档 2：org-default GET / PUT
-- 解释 2：effective / decisions
-- 运维 1：health（公开）
-
-守卫：/v1/* 一律要求服务身份（X-Authz-Token）与契约版本（X-Contract-Version）；
-两者未配置时按本地开发放行（生产必须配 env）。
-"""
 
 from __future__ import annotations
 
@@ -74,7 +59,7 @@ def _run(fn):
         raise
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"error_code": str(exc)[:120]})
-    except Exception as exc:  # noqa: BLE001 —— 判定/存储不可用 = 503，fail-closed
+    except Exception as exc:
         return JSONResponse(
             status_code=503,
             content={"error_code": "SERVICE_UNAVAILABLE", "message": str(exc)[:200],
@@ -82,7 +67,6 @@ def _run(fn):
         )
 
 
-# ---------------------------------------------------------------- 模型
 
 class CheckRequest(BaseModel):
     subject: str
@@ -93,7 +77,6 @@ class CheckRequest(BaseModel):
     task_id: str | None = None
 
 
-# <undecided: 需要单次判定批大小分布实测>；未配置时不设批大小上限。
 def _env_positive_int(name: str) -> int | None:
     raw = os.environ.get(name, "").strip()
     if not raw:
@@ -106,7 +89,6 @@ def _env_positive_int(name: str) -> int | None:
 
 
 CHECK_BATCH_MAX_ITEMS = _env_positive_int("GRAPE_AUTHZ_CHECK_BATCH_MAX_ITEMS")
-# <undecided: 需要单页规模实测>；未配置时不设默认上限（None）。
 LIST_DEFAULT_LIMIT = _env_positive_int("GRAPE_AUTHZ_LIST_LIMIT")
 
 
@@ -117,7 +99,7 @@ class CheckBatchRequest(BaseModel):
 class SubjectUpsert(BaseModel):
     external_ref: str
     kind: str = "human"
-    op: str = "upsert"          # upsert | enable | disable
+    op: str = "upsert"
     accountable: str = ""
     origin: str = "system"
 
@@ -130,7 +112,7 @@ class BundleUpsert(BaseModel):
 
 
 class BindingOp(BaseModel):
-    op: str                     # grant | revoke | update
+    op: str
     subject: str
     bundle: str
     scope: str
@@ -142,23 +124,21 @@ class BindingOp(BaseModel):
 
 class OrgDefault(BaseModel):
     org_id: str
-    mode: str                   # none | selected | all
+    mode: str
 
 
-# ---------------------------------------------------------------- 运维
 
 @public.get("/health")
 def health():
     try:
         body = db.health()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return JSONResponse(status_code=503,
                             content={"ok": False, "service": "authz", "error": str(exc)[:200]})
     body["contract_version"] = CONTRACT_VERSION
     return body
 
 
-# ---------------------------------------------------------------- 判定
 
 def _check(req: CheckRequest) -> dict:
     payload = req.model_dump()
@@ -181,7 +161,6 @@ def check_batch(req: CheckBatchRequest):
     })
 
 
-# ---------------------------------------------------------------- 目录
 
 @secure.get("/v1/capabilities")
 def capabilities(domain: str = ""):
@@ -200,7 +179,6 @@ def registry_sync(req: RegistrySync):
                          "contract_version": CONTRACT_VERSION})
 
 
-# ---------------------------------------------------------------- 主体
 
 @secure.get("/v1/subjects")
 def subjects(kind: str = "", q: str = "", limit: int | None = LIST_DEFAULT_LIMIT):
@@ -222,7 +200,6 @@ def subjects_upsert(req: SubjectUpsert):
     return _run(run)
 
 
-# ---------------------------------------------------------------- 包
 
 @secure.get("/v1/roles")
 def roles(org_id: str = ""):
@@ -256,7 +233,6 @@ def role_delete(role_id: str, org_id: str = ""):
                          "contract_version": CONTRACT_VERSION})
 
 
-# ---------------------------------------------------------------- 绑定
 
 @secure.get("/v1/bindings")
 def bindings(scope_ref: str = "", subject_ref: str = "", limit: int | None = LIST_DEFAULT_LIMIT):
@@ -278,7 +254,6 @@ def bindings_op(req: BindingOp):
     return _run(run)
 
 
-# ---------------------------------------------------------------- 默认档
 
 @secure.get("/v1/org-default")
 def org_default_get(org_id: str):
@@ -294,7 +269,6 @@ def org_default_put(req: OrgDefault):
     })[1])
 
 
-# ---------------------------------------------------------------- 解释
 
 @secure.get("/v1/effective")
 def effective(subject: str, capability: str, scope: str, actor: str = "",
@@ -314,7 +288,6 @@ def decisions(scope: str = "", reason: str = "", since: float = 0.0,
                          "contract_version": CONTRACT_VERSION})
 
 
-# ---------------------------------------------------------------- 聚合
 
 router = APIRouter()
 router.include_router(public)

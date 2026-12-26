@@ -1,12 +1,3 @@
-"""Issue #5165：活跃度双轨（进程存活 + 结构化心跳）与分档超时策略回归。
-
-覆盖 Spec Acceptance Criteria：
-1. 进程存活 + 周期心跳 → 不判静默终止（心跳事件被上报）；
-2. 完全无输出且无心跳 → 仍按 -9 口径终止；
-3. 分档超时倍率表与 timeout_policy 单一来源；
-4. 旧 worker（无心跳字段）回退 stdout 口径，不误杀；
-5. 超时收尾 progress_snapshot（worktree diff / todo）可落盘续跑。
-"""
 import io
 import os
 import sys
@@ -24,7 +15,6 @@ from src.domains.runtime.engine import task_activity
 from src.domains.runtime.engine.checkpoint import TaskCheckpoint
 
 
-# ── 档位与倍率 ────────────────────────────────────────────────
 
 class TestTierResolution:
     def test_skill_coding_is_max(self):
@@ -45,7 +35,6 @@ class TestTierResolution:
         assert src == "default"
 
     def test_custom_skill_inherits_agent_type_qa(self):
-        """自定义 QA skill（如 atomic-pr-qa）未命中映射表 → agent_type 兜底 long(3600)。"""
         tier, src = tp.resolve_tier(
             {"skill": "atomic-pr-qa", "agent_type": "qa"}, cfg={}, env={})
         assert tier == "long"
@@ -71,7 +60,6 @@ class TestTierResolution:
         assert src == "scene:s-1"
 
     def test_process_env_does_not_override_skill_or_agent(self):
-        """部署级进程 env 是兜底，不得旁路 skill 映射与 agent_type 兜底。"""
         tier, src = tp.resolve_tier(
             {"skill": "coding", "agent_type": "coding"},
             cfg={}, env={"RUNTIME_TIMEOUT_TIER": "long"})
@@ -88,7 +76,6 @@ class TestTierResolution:
         assert (tier, src) == ("xlong", "env")
 
     def test_autopilot_task_gets_max_tier_7200(self):
-        """自动化任务（scheduler 注入 RUNTIME_TIMEOUT_TIER=max）→ 7200s。"""
         p = tp.resolve_policy(
             {"agent_type": "issue", "skill": "autopilot-report",
              "env": {"RUNTIME_TIMEOUT_TIER": "max"}},
@@ -98,11 +85,6 @@ class TestTierResolution:
         assert p["silent_window"] == 2400.0
 
     def test_autopilot_dispatch_injects_max_tier(self):
-        """源级守卫：setdefault 参数为常量，且位于 custom_fields 合并之后。
-
-        用 AST 而非字符串匹配，避免重构/引号变化造成假红；顺序断言保证运维用
-        同名 custom_field 显式降档/升档时不会被默认值抢占。
-        """
         import ast
         import inspect
         from src.domains.runtime.engine import scheduler as sch
@@ -142,7 +124,6 @@ class TestTierResolution:
         assert m == tp.TIER_MULTIPLIERS[tier]
 
 
-# ── 心跳周期 / stale 阈值 ─────────────────────────────────────
 
 class TestHeartbeatInterval:
     def test_default_30s(self):
@@ -152,7 +133,6 @@ class TestHeartbeatInterval:
         assert tp.derive_heartbeat_interval(600, requested=5) == 10.0
 
     def test_upper_bound_and_window_cap(self):
-        # 请求 500 → 上限 120；silent 600/10=60 → 进一步压到 60。
         assert tp.derive_heartbeat_interval(600, requested=500) == 60.0
 
     def test_stale_is_3x(self):
@@ -172,15 +152,12 @@ class TestHeartbeatInterval:
         assert p["silent_window_source"] == "task-env"
 
     def test_explicit_stale_env_wins(self, monkeypatch):
-        # S2：scheduler 直接取 resolve_policy 的 stale_window，须让显式
-        # RUNTIME_STALE_WINDOW 生效（不被 derive_stale_window 重算覆盖）。
         monkeypatch.setenv("RUNTIME_STALE_WINDOW", "150")
         p = tp.resolve_policy({"skill": "coding"}, cfg={})
         assert p["stale_window"] == 150.0
         assert p["stale_window_source"] == "env"
 
 
-# ── 双轨静默判定 ──────────────────────────────────────────────
 
 class TestSilenceVerdict:
     def test_fresh_heartbeat_keeps_alive(self):
@@ -209,7 +186,6 @@ class TestSilenceVerdict:
         assert v["reason"] == "no_output_stale_heartbeat"
 
     def test_extension_exhausted_terminates_even_with_heartbeat(self):
-        """复审 AC2：心跳/存活只能有界续期，硬上限耗尽后仍须终止（-9）。"""
         v = tp.silence_verdict(silent_elapsed=700, silent_window=600,
                                last_heartbeat_age=1, heartbeat_interval=30,
                                process_alive=True, extension_exhausted=True)
@@ -217,7 +193,6 @@ class TestSilenceVerdict:
         assert v["reason"] == "silence_extend_cap_exhausted"
 
 
-# ── 旧 worker 兼容 / 任务心跳读取 ─────────────────────────────
 
 class _HeartbeatCursor:
     def __init__(self, row):
@@ -244,10 +219,8 @@ class TestTaskHeartbeatRead:
         assert tp.heartbeat_enforce_after({"HEARTBEAT_ENFORCE_AFTER": "true"}) is True
 
 
-# ── AC1：进程存活 + 周期心跳 → 产出 heartbeat 事件、不被静默杀 ──
 
 class _OneLineThenBlockStdout:
-    """首个 readline 返回一行文本，之后阻塞 ~3.2s 再返回 EOF。"""
 
     def __init__(self, line=b""):
         self._line = line
@@ -304,7 +277,6 @@ class TestExecutorHeartbeatEmission:
 
 
 class _BlockingStdout:
-    """持续无输出的 stdout：readline 阻塞到进程被终止（release）后返回 EOF。"""
 
     def __init__(self, release):
         self._release = release
@@ -324,7 +296,6 @@ class _BlockingStdout:
 
 
 class _NoOutputProc:
-    """进程存活但恒无 stdout 的假进程；terminate/wait 时释放 reader。"""
 
     def __init__(self):
         import threading
@@ -353,14 +324,12 @@ class _NoOutputProc:
 
 
 class TestExecutorSilentKill:
-    """复审 AC2：真实 executor 级 -9 路径（此前只测未被生产调用的 silence_verdict）。"""
 
     def test_no_output_no_heartbeat_records_minus9(self, monkeypatch):
         import subprocess
         from src.domains.runtime.engine.executor import stream_agent
 
         monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: _NoOutputProc())
-        # 亚秒窗口 → 心跳被禁用（非生产量级），扩展额度 0 → 首个超窗即终止。
         monkeypatch.setenv("AGENT_SILENT_EXTEND_CAP", "0")
 
         events = list(stream_agent(
@@ -372,13 +341,11 @@ class TestExecutorSilentKill:
         assert dones and dones[0]["exit_code"] == -9
 
     def test_heartbeat_does_not_bypass_extend_cap(self, monkeypatch):
-        """复审 AC2：心跳周期不得无限重置静默计时，扩展额度耗尽后仍 -9。"""
         import subprocess
         import src.domains.runtime.agents.executor as ex
 
         monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: _NoOutputProc())
         monkeypatch.setenv("AGENT_SILENT_EXTEND_CAP", "5")
-        # 虚拟时钟：心跳窗口 20s → 周期 2s（≥1 → 启用），加速推进到额度耗尽。
         clock = [1000.0]
         monkeypatch.setattr(ex.time, "time", lambda: clock[0])
         monkeypatch.setattr(ex.time, "sleep", lambda sec: clock.__setitem__(
@@ -393,7 +360,6 @@ class TestExecutorSilentKill:
         assert dones and dones[0]["exit_code"] == -9
 
 
-# ── AC3：分档超时 fail 文案归因 ───────────────────────────────
 
 class TestTimeoutAttribution:
     @pytest.mark.parametrize("tier,silent", [
@@ -422,8 +388,6 @@ class TestTimeoutAttribution:
         assert "last_step:" in msg
 
     def test_failure_message_marks_explicit_env_override(self):
-        """M-1：显式 RUNTIME_TASK_TIMEOUT/AGENT_SILENT_WINDOW 优先且不乘档位，
-        归因串必须标出这个前提，避免「tier=max + timed out after 3600」误导。"""
         msg = tp.build_timeout_failure_message(
             {"skill": "coding", "agent_type": "coding"}, 3600,
             env={"RUNTIME_TASK_TIMEOUT": "3600", "AGENT_SILENT_WINDOW": "1200"})
@@ -434,8 +398,6 @@ class TestTimeoutAttribution:
         assert "overridden_by_env" not in clean
 
     def test_failure_message_env_none_reads_process_env(self, monkeypatch):
-        """生产调用形态 env=None：os.environ 是 os._Environ 而非 dict，
-        必须按 Mapping 判断，否则 overridden_by_env 永不输出（QA CS3-08）。"""
         monkeypatch.setenv("RUNTIME_TASK_TIMEOUT", "3600")
         monkeypatch.setenv("AGENT_SILENT_WINDOW", "1200")
         msg = tp.build_timeout_failure_message(
@@ -444,7 +406,6 @@ class TestTimeoutAttribution:
         assert "overridden_by_env=RUNTIME_TASK_TIMEOUT,AGENT_SILENT_WINDOW" in msg
 
     def test_failure_message_no_env_tag_when_config_wins(self):
-        """M-1（第4轮）：配置段优先于部署 env 时不得标 overridden_by_env。"""
         msg = tp.build_timeout_failure_message(
             {"skill": "custom-x", "agent_type": "coding"}, 7200,
             cfg={"agent_defaults": {"coding": 7200}},
@@ -453,7 +414,6 @@ class TestTimeoutAttribution:
         assert "overridden_by_env" not in msg
 
     def test_failure_message_no_tag_when_config_equals_env_value(self):
-        """第6轮 CS1-14：配置胜出且数值恰等于部署 env 时也不得误标。"""
         msg = tp.build_timeout_failure_message(
             {"skill": "custom-x", "agent_type": "coding"}, 3600,
             cfg={"per_skill": {"custom-x": 3600}},
@@ -461,7 +421,6 @@ class TestTimeoutAttribution:
         assert "overridden_by_env" not in msg
 
     def test_failure_message_tags_env_when_task_env_invalid(self):
-        """第6轮 CS1-14：任务 env 非法、进程 env 实际胜出时仍要标出。"""
         msg = tp.build_timeout_failure_message(
             {"skill": "custom-x", "agent_type": "coding",
              "env": {"RUNTIME_TASK_TIMEOUT": "abc"}}, 3600,
@@ -469,7 +428,6 @@ class TestTimeoutAttribution:
         assert "overridden_by_env=RUNTIME_TASK_TIMEOUT" in msg
 
 
-# ── AC5：超时收尾 progress_snapshot ───────────────────────────
 
 class TestProgressSnapshot:
     def test_build_snapshot_contains_fields(self, tmp_path):
@@ -495,10 +453,8 @@ class TestProgressSnapshot:
         assert loaded and loaded.get("progress_snapshot", {}).get(
             "worktree_diff_stat") == " 1 file changed"
 
-# ── 三轮复审：分档超时真实接入运行时 ─────────────────────────
 
 class TestPolicyDrivesRuntimeTimeouts:
-    """Spec 最差项：档位倍率必须真实驱动静默窗口与任务超时，且与归因同源。"""
 
     @pytest.mark.parametrize("tier,silent,task_timeout", [
         ("standard", 600.0, 1800.0),
@@ -531,14 +487,12 @@ class TestPolicyDrivesRuntimeTimeouts:
         assert p["task_timeout_source"] == "per_repo:o/r"
 
     def test_attribution_uses_actual_task_timeout(self):
-        """fail 文案的 task_timeout 必须等于实际看门狗值（同源，不分叉）。"""
         task = {"skill": "coding", "agent_type": "coding"}
         msg = tp.build_timeout_failure_message(task, 3600, env={})
         assert "task timed out after 3600s" in msg
         assert "tier=max" in msg
 
 
-# ── 三轮复审：AC5 续跑消费 progress_snapshot ─────────────────
 
 class TestResumeUsesProgressSnapshot:
     def test_resume_context_renders_worktree_and_todo(self, tmp_path):
@@ -573,7 +527,6 @@ class TestResumeUsesProgressSnapshot:
         assert len(ckpt.recent_events()) == 2
 
 
-# ── 三轮复审：git diff 采集不阻塞事件循环 ─────────────────────
 
 class TestSnapshotNonBlocking:
     def test_git_diff_stat_returns_immediately(self, monkeypatch, tmp_path):
@@ -594,10 +547,8 @@ class TestSnapshotNonBlocking:
         assert elapsed < 0.2, "同步 subprocess 不应阻塞调用方（应走后台线程）"
 
 
-# ── 四轮复审 S1：enqueue 注入不得钉死档位 ─────────────────────
 
 class TestEnqueueDoesNotPinTiers:
-    """QA S1：enqueue 注入值不得作为任务级显式覆盖，四档任务超时必须不同。"""
 
     @pytest.mark.parametrize("tier,expected", [
         ("standard", 1800.0),
@@ -607,7 +558,6 @@ class TestEnqueueDoesNotPinTiers:
     ])
     def test_four_tiers_distinct_with_enqueue_env(self, monkeypatch, tier, expected):
         from src.domains.runtime.engine import service as _svc
-        # 模拟真实链路：全局配置值 7200（修复前会 setdefault 成任务级覆盖）。
         monkeypatch.setenv("RUNTIME_TASK_TIMEOUT", "7200")
         enqueue_env = _svc._runtime_timeout_env_kv()
         assert "RUNTIME_TASK_TIMEOUT" not in enqueue_env, (
@@ -619,10 +569,8 @@ class TestEnqueueDoesNotPinTiers:
         assert p["task_timeout"] == expected
 
 
-# ── 四轮复审 S2：cfg 缺省时自动加载配置文件 ───────────────────
 
 class TestResolvePolicyLoadsConfig:
-    """QA S2：cfg=None（worker 全链路调用点）时必须加载 per_skill/per_repo。"""
 
     def _write_cfg(self, tmp_path):
         import json
@@ -681,10 +629,8 @@ class TestResolvePolicyLoadsConfig:
                 {"path": None, "mtime": None, "data": {}, "loaded_at": 0.0})
 
 
-# ── 后续复审 S1：注入路径读取 os.environ ─────────────────────
 
 class TestInjectionPathProcEnv:
-    """S1：注入点以 os.environ 为底叠加任务 env，避免与看门狗两套值。"""
 
     def test_os_environ_effective_on_injection_path(self, monkeypatch):
         monkeypatch.setenv("RUNTIME_TASK_TIMEOUT", "3600")
@@ -704,7 +650,7 @@ class TestInjectionPathProcEnv:
         monkeypatch.delenv("RUNTIME_STALE_WINDOW", raising=False)
         task = {"skill": "coding"}
         injected = tp.resolve_policy_for_injection(task=task, task_env={}, cfg={})
-        watchdog = tp.resolve_policy(task=task, cfg={})  # env=None -> os.environ
+        watchdog = tp.resolve_policy(task=task, cfg={})
         assert injected["task_timeout"] == watchdog["task_timeout"] == 3600.0
         assert injected["silent_window"] == watchdog["silent_window"] == 2000.0
 
@@ -716,7 +662,6 @@ class TestInjectionPathProcEnv:
         assert pol["task_timeout"] == 5000.0
 
     def test_attribution_reads_os_environ(self, monkeypatch):
-        """QA 五轮 AC3：归因不得以 env={} 忽略部署级 os.environ。"""
         monkeypatch.setenv("RUNTIME_TASK_TIMEOUT", "7200")
         monkeypatch.setenv("AGENT_SILENT_WINDOW", "2000")
         monkeypatch.delenv("RUNTIME_STALE_WINDOW", raising=False)
@@ -739,7 +684,6 @@ class TestInjectionPathProcEnv:
         assert watchdog["silent_window"] == 2000.0
 
     def test_apply_policy_env_single_source(self, monkeypatch):
-        """QA 五轮 S2：注入块抽到 apply_policy_env，显式 env 不被覆盖。"""
         monkeypatch.delenv("RUNTIME_TASK_TIMEOUT", raising=False)
         monkeypatch.delenv("AGENT_SILENT_WINDOW", raising=False)
         env = {"AGENT_SILENT_WINDOW": "700"}
@@ -751,10 +695,8 @@ class TestInjectionPathProcEnv:
         assert env["RUNTIME_TIMEOUT_TIER"] == pol["tier"]
 
 
-# ── 四轮复审 S4：git diff 缓存有界 ────────────────────────────
 
 class TestDiffCacheBounded:
-    """QA S4：_DIFF_CACHE 按 cwd 只增不减，需上限回收。"""
 
     def test_prune_keeps_cache_bounded(self, monkeypatch):
         monkeypatch.setattr(tp, "_DIFF_CACHE_MAX", 4)

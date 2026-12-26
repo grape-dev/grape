@@ -1,12 +1,3 @@
-"""派发/执行前 token 注入：#990 快照复用口径 + #2790 诊断口径回归。
-
-锁四件事：
-  1. 快照里有有效 token 时，派发链**只复用**，不调用 issue_session_token（旧实现每次都新签）；
-  2. 快照同步返回空（有效 token 拿不到）时记 SESSION_TOKEN_ISSUE_FAILED 并留空，
-     绝不新签一枚未回写快照的 token；
-  3. 派发上下文缺失（repo_key/agent_type 空）记 SESSION_TOKEN_CONTEXT_MISSING；
-  4. 同步钩子自身抛错时由 safe 封装兜底，不阻断派发。
-"""
 from __future__ import annotations
 
 import pytest
@@ -16,7 +7,6 @@ from src.domains.runtime.engine import service as svc
 
 @pytest.fixture()
 def snapshot_token(monkeypatch):
-    """快照路径可控：session_token_for_execution 返回固定 token，并统计新签次数。"""
     calls = {"issue": 0}
 
     def _fake_for_execution(task_id, *, session_key_fallback, repo_key, agent_type, user_id=0):

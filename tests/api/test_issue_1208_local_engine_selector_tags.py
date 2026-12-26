@@ -1,12 +1,3 @@
-"""Issue #1208 回归：本机直连引擎（credential_id=0）必须带 engine:/scope:/scene: 派生标签。
-
-缺陷现场：本机直连引擎只带平铺 'all' 能力行，没有 engine:<name> —— 场景按 engine:<name>
-圈池时命中预览把它判成 reason=selector（标签不匹配），而远端 worker 注册的同名引擎却能命中。
-
-根因：本机直连引擎不走 worker 注册链，也没有 worker 心跳（心跳链派生刷新按
-`r.credential_id=?` 过滤，0 恒不匹配）。upsert_local_runtimes 是这些行唯一写入口，
-本测试锁定它必须在 INSERT/UPDATE 两条分支都补齐派生标签。
-"""
 import datetime as _dt
 import sqlite3
 import threading
@@ -73,7 +64,7 @@ def test_new_local_engine_gets_derived_tags_and_hits_selector(local_db):
     tags = {r[0] for r in local_db.execute(
         "SELECT tag FROM engine_capabilities WHERE runtime_id=?", (rid,)).fetchall()}
     assert {"engine:hermes", "scope:global", "scene:default"} <= tags
-    assert "all" in tags  # 平铺能力行不被派生逻辑吞掉
+    assert "all" in tags
 
     snapshot = local_db.execute("SELECT agent_tags FROM agent_runtimes WHERE id=?", (rid,)).fetchone()[0]
     assert "engine:hermes" in snapshot
@@ -84,7 +75,6 @@ def test_new_local_engine_gets_derived_tags_and_hits_selector(local_db):
 
 
 def test_existing_local_engine_without_derived_tags_is_backfilled(local_db):
-    """缺陷现场复刻：行已存在且只有 'all'（旧版 upsert 的产物）。"""
     from src.domains.runtime.engine.engine_select import selector_candidate_engines
 
     seen = _now()

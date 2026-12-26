@@ -1,11 +1,3 @@
-"""hermes ACP 依赖自举测试（hermes-acp-auto-bootstrap-design.md §6 / Issue #613）。
-
-覆盖三断点修复场景（mock subprocess / Popen）：
-1. 真实 ACP 握手探测替代 `acp --check`（含失败原因分类）；
-2. venv 解析兼容 bash shim / 软链 realpath / console-script shebang 反推；
-3. 只诊断不自动补装（Issue #1982/#2134：补装 helper 已删除，源码零引用断言
-   + 行为断言双层守住，防止被接回自动补装）。
-"""
 import json
 import os
 import sys
@@ -26,7 +18,6 @@ def _run_ok(returncode=0, stdout="ok", stderr=""):
 
 
 class _FakeProc:
-    """模拟 `hermes acp` 子进程：可选首行 stdout 响应与退出 stderr。"""
 
     def __init__(self, first_line="", stderr="", delay=0.0):
         self.stdin = MagicMock()
@@ -51,20 +42,16 @@ class TestAcpProbe:
             ok, reason = ab._acp_probe("/bin/hermes")
         assert ok is True and reason == ab.ACP_OK
         assert m.call_args.args[0] == ["/bin/hermes", "acp"]
-        # 握手请求包含 initialize + session/new 两条 JSON-RPC
         sent = m.return_value.stdin.write.call_args.args[0]
         assert "initialize" in sent and "session/new" in sent
 
     def test_stdin_kept_open_until_response_read(self):
-        # Issue #741：写入块不得提前 proc.stdin.close()——hermes 0.20.6 把 stdin EOF
-        # 当客户端退出、进程退出不写响应。读到响应那一刻 stdin 必须仍处于打开状态。
         resp = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}) + "\n"
         proc = _FakeProc(first_line=resp)
         closed_before_read = []
         orig_close = proc.stdin.close
 
         def _tracking_close():
-            # 仅记录发生在 readline 之前的 close → 写入块过早关闭 stdin
             if not proc.stdout.readline.called:
                 closed_before_read.append(True)
             orig_close()
@@ -117,15 +104,13 @@ class TestHermesVenvBin:
     def test_parses_launcher_exec_line(self, tmp_path):
         launcher = tmp_path / "hermes"
         launcher.write_text('#!/usr/bin/env bash\nexec "/opt/x/.hermes/venv/bin/hermes" "$@"\n')
-        # 让 os.path.isfile 对 venv/bin/hermes 返回 True
         with patch("os.path.isfile", side_effect=lambda p: str(p) == str(launcher) or p.endswith("/venv/bin/hermes")):
             assert ab._hermes_venv_bin(str(launcher)) == "/opt/x/.hermes/venv/bin"
 
     def test_symlink_realpath_console_script(self, tmp_path):
-        """软链 → venv/bin/hermes console-script：realpath + shebang 反推 venv/bin。"""
         venv_bin = tmp_path / "venv" / "bin"
         venv_bin.mkdir(parents=True)
-        (venv_bin / "python").write_text("")          # 占位解释器
+        (venv_bin / "python").write_text("")
         launcher = venv_bin / "hermes"
         launcher.write_text(f"#!{venv_bin}/python\n# EASY-INSTALL-ENTRY-SCRIPT\nprint('x')\n")
         link = tmp_path / "hermes-link"
@@ -143,11 +128,6 @@ class TestHermesVenvBin:
             assert ab._hermes_venv_bin(str(launcher)) == str(venv_bin)
 
     def test_env_shebang_not_resolved(self, tmp_path, monkeypatch):
-        """`#!/usr/bin/env python` 形态 shebang：env 解析不出 python（which 失败）→ 空串。
-
-        Issue #700 Linux 跟进：env 形态现已解析（which 命中即返回目录）；
-        which 解析不到目标时保持旧契约（空串 → 落人工修复指引）。
-        """
         launcher = tmp_path / "hermes"
         launcher.write_text("#!/usr/bin/env python\nimport sys\n")
         monkeypatch.setattr(ab.shutil, "which", lambda name: None)
@@ -163,18 +143,12 @@ class TestHermesVenvBin:
 
 
 class TestEnsureHermesAcp:
-    """Issue #1982：只诊断、不自动补装；失败时带 error 文本。
-
-    Issue #2134：补装 helper 已删除，「不自动补装」由 patch("subprocess.run")
-    零调用行为断言 + TestAutoInstallRemoved 源码零引用断言共同承载。
-    """
 
     def _detail(self, status, error=""):
         return {"healthy": status == ab.ACP_OK, "status": status,
                 "reason": status, "error": error}
 
     def test_probe_ok_no_install(self):
-        """握手通过 → 不做任何安装（subprocess.run 零调用）。"""
         with patch.object(ab, "_acp_probe_detailed", return_value=self._detail(ab.ACP_OK)) as chk, \
              patch("subprocess.run") as run:
             assert ab._ensure_hermes_acp("/bin/hermes") is True
@@ -182,7 +156,6 @@ class TestEnsureHermesAcp:
         run.assert_not_called()
 
     def test_deps_missing_no_autopip(self):
-        """依赖缺失 → 仅输出人工诊断，不再自动补装。"""
         with patch.object(ab, "_acp_probe_detailed",
                           return_value=self._detail(ab.ACP_DEPS_MISSING, "No module named 'agent_client_protocol'")), \
              patch.object(ab, "_hermes_venv_bin", return_value="/opt/x/venv/bin"), \
@@ -191,7 +164,6 @@ class TestEnsureHermesAcp:
         run.assert_not_called()
 
     def test_no_subcommand_no_autopip(self):
-        """hermes 版本过旧无 acp 子命令 → False，不误报依赖缺失、不补装。"""
         with patch.object(ab, "_acp_probe_detailed",
                           return_value=self._detail(ab.ACP_NO_SUBCOMMAND, "unrecognized arguments")) as probe, \
              patch("subprocess.run") as run:
@@ -200,7 +172,6 @@ class TestEnsureHermesAcp:
         run.assert_not_called()
 
     def test_spawn_failed_no_autopip(self):
-        """Popen EMFILE → spawn_failed 诊断，不归因为依赖缺失、不补装。"""
         with patch.object(ab, "_acp_probe_detailed",
                           return_value=self._detail(ab.ACP_SPAWN_FAILED,
                                                     "OSError: [Errno 24] Too many open files")), \
@@ -209,7 +180,6 @@ class TestEnsureHermesAcp:
         run.assert_not_called()
 
     def test_model_unreachable_no_autopip(self):
-        """模型/协议不可达 → model_unreachable 诊断，不补装。"""
         with patch.object(ab, "_acp_probe_detailed",
                           return_value=self._detail(ab.ACP_MODEL_UNREACHABLE, "no JSON-RPC response")), \
              patch("subprocess.run") as run:
@@ -225,7 +195,6 @@ class TestEnsureHermesAcp:
 
 
 class TestAcpProbeTriState:
-    """Issue #1982：spawn_failed / model_unreachable 三态与 error 文本。"""
 
     def test_popen_emfile_is_spawn_failed(self):
         import errno as _errno
@@ -251,12 +220,7 @@ class TestAcpProbeTriState:
 
 
 class TestAutoInstallRemoved:
-    """Issue #2134：补装链路死代码已删除——模块内四符号不存在、生产源码零引用。
 
-    源断言防止被后续读者接回自动补装（Issue #1982 起只诊断，人工修复指引除外）。
-    """
-
-    # Issue #2134 删除的四个符号：安装函数 / 版本查询函数 / 安装超时 / 包名常量
     REMOVED_SYMBOLS = ("_pip_install_into", "_installed_acp_version",
                        "PIP_INSTALL_TIMEOUT", "ACP_PACKAGE")
 
@@ -265,7 +229,6 @@ class TestAutoInstallRemoved:
             assert not hasattr(ab, sym), f"补装符号 {sym} 不应存在于 acp_bootstrap"
 
     def test_no_production_references(self):
-        """生产路径（src/ 全部 .py）对四符号名零引用（grep 级断言）。"""
         src_root = os.path.join(ROOT, "src")
         for dirpath, _dirnames, filenames in os.walk(src_root):
             for fn in filenames:
@@ -282,7 +245,6 @@ class TestAutoInstallRemoved:
 
 class TestDiscoverLocalRuntimesIntegration:
     def test_hermes_acp_fail_marks_unhealthy(self):
-        """hermes --version 通过但 ACP 失败 → healthy=False；其他引擎不受影响。"""
         with patch("src.domains.runtime.engine.registry.discover_runtimes", return_value=[
                 {"name": "hermes", "cli_path": "/bin/hermes", "installed": True},
                 {"name": "opencode", "cli_path": "/bin/opencode", "installed": True}]), \
@@ -302,7 +264,6 @@ class TestDiscoverLocalRuntimesIntegration:
         ens.assert_called_once_with("/bin/hermes")
 
     def test_non_hermes_engine_skips_acp(self):
-        """opencode 引擎不触发 ACP 自举。"""
         with patch("src.domains.runtime.engine.registry.discover_runtimes", return_value=[
                 {"name": "opencode", "cli_path": "/bin/opencode", "installed": True}]), \
              patch("subprocess.run", return_value=_run_ok(0, stdout="1.0")), \
@@ -311,7 +272,6 @@ class TestDiscoverLocalRuntimesIntegration:
         ens.assert_not_called()
 
     def test_uninstalled_hermes_skips_acp(self):
-        """--version 都失败的 hermes（healthy 已 False）不再做 ACP 检查。"""
         with patch("src.domains.runtime.engine.registry.discover_runtimes", return_value=[
                 {"name": "hermes", "cli_path": "/bin/hermes", "installed": True}]), \
              patch("subprocess.run", side_effect=FileNotFoundError), \
@@ -333,14 +293,6 @@ class TestLocalProbeHermesArgs:
         assert "acp_probe" not in seen["opencode"]
 
     def test_probe_one_hermes_uses_handshake(self):
-        """hermes 探测：版本走 --version，健康走真实 ACP 握手。
-
-        2026-12-03（8050 实例 probe timeout (5s) 误报）口径修订：ACP 握手型
-        浅探的超时/预算与 acp_bootstrap.ACP_CHECK_TIMEOUT 同源（默认 20s，
-        RUNTIME_ACP_CHECK_TIMEOUT env 可覆盖）——不再按 --version 的 5s 扣减
-        （冷启动 import 吃满 5s 后剩余预算 <1s 必炸）。守卫：握手 timeout
-        落在 (0, ACP_CHECK_TIMEOUT] 且与浅探超时同口径。
-        """
         from src.domains.runtime.engine.local_probe import _probe_one
         from src.domains.runtime.engine.acp_bootstrap import ACP_CHECK_TIMEOUT
         with patch("subprocess.run", return_value=_run_ok(0, stdout="0.9.0")), \

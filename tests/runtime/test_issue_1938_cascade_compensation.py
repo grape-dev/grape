@@ -1,16 +1,3 @@
-"""Issue #1938 回归用例：级联收敛补偿不得伪造 Agent 结论。
-
-覆盖验收（Issue 评论 199800704 / 199801303）：
-- 三条补偿路径（update_task_status 兜底 / sweeper / converge-event 端点）各可归因（triggered_by）；
-- 补偿结论结构化落库（cascade_reason / report_missing / triggered_by / 原始任务终态 / 最后已知事件状态）；
-- 文案由字段生成，不再有「任务已完成：级联收敛」硬编码与「级联收敛：任务{status}」拼串兜底；
-- `timeout_failed` 变体映射为事件 failed + 非零 exit_code（不得记成 completed/0），且补偿端点不再
-  `task_not_terminal`；
-- 能取到真实结论（agent_tasks.result_text）时优先回填，取不到才写补偿文案；
-- 展示层标注/过滤：合成补偿不计入「Agent 答复结论」口径；
-- 按 agent/场景的补偿计数指标 + 阈值告警规则；
-- 幂等性与 event_active_guard 释放语义不退化。
-"""
 import json
 from datetime import datetime, timezone
 
@@ -83,7 +70,6 @@ def _guard_count(seq):
 
 
 class TestTriggerAttribution:
-    """三条触发路径都能区分补偿来源（triggered_by）。"""
 
     def test_update_task_status_trigger(self):
         _insert_event(19381, status="running")
@@ -125,7 +111,6 @@ class TestTriggerAttribution:
 
 
 class TestStructuredAttribution:
-    """补偿结论结构化落库：可归因、可统计，文案由字段渲染。"""
 
     def test_fields_written(self):
         _insert_event(19385, status="running")
@@ -148,7 +133,6 @@ class TestStructuredAttribution:
         assert "最后已知事件状态=pending" in text
 
     def test_no_legacy_hardcoded_or_concatenated_text(self):
-        """不得再出现「任务已完成：级联收敛」「级联收敛：任务{status}」这类伪装/拼串文案。"""
         for i, st in enumerate(("completed", "failed", "cancelled", "timeout_failed")):
             seq = 19390 + i
             _insert_event(seq, status="running")
@@ -160,7 +144,6 @@ class TestStructuredAttribution:
 
 
 class TestTimeoutFailedMapping:
-    """`timeout_failed`：不得把超时失败记成 completed/0（数据失真纠正）。"""
 
     def test_event_status_failed_and_nonzero_exit(self):
         _insert_event(19395, status="running")
@@ -186,7 +169,6 @@ class TestTimeoutFailedMapping:
 
 
 class TestRealResultBackfill:
-    """能取到真实结论时优先回填，取不到才写补偿文案。"""
 
     def test_backfill_from_task_result_text(self):
         _insert_event(19400, status="running")
@@ -217,7 +199,6 @@ class TestRealResultBackfill:
         assert json.loads(row[9])["conclusion"] == "已修复"
 
     def test_cascade_text_not_backfilled_as_real_result(self):
-        """任务是补偿文案时不得把它当作真实结论自我复制。"""
         _insert_event(19403, status="running")
         _insert_task("task-1938-j", 19403, status="running",
                      result_text=cascade.build_cascade_result(
@@ -228,7 +209,6 @@ class TestRealResultBackfill:
         assert row[4] == cascade.REASON_SYNTHESIZED
 
     def test_backfill_limited_to_own_task(self):
-        """同一 event_seq 多条重试任务时，不得把另一条任务的结论回填到本事件。"""
         _insert_event(19404, status="running")
         _insert_task("task-1938-other", 19404, status="failed", exit_code=1,
                      result_text="另一条重试任务的结论（不得本事件使用）")
@@ -242,7 +222,6 @@ class TestRealResultBackfill:
 
 
 class TestIdempotencyAndGuard:
-    """幂等 + event_active_guard 释放语义不退化。"""
 
     def test_second_converge_is_noop(self):
         _insert_event(19410, status="running")
@@ -274,7 +253,6 @@ class TestIdempotencyAndGuard:
 
 
 class TestDisplayLayer:
-    """展示层标注/过滤：合成补偿不计入 Agent 答复结论口径。"""
 
     def test_display_meta_synthesized_excluded(self):
         m = cascade.display_meta(cascade_reason=cascade.REASON_SYNTHESIZED, report_missing=1,
@@ -326,7 +304,6 @@ class TestDisplayLayer:
         assert item["cascade"]["cascade_triggered_by"] == cascade.TRIGGER_UPDATE_TASK_STATUS
 
     def test_issue_group_view_recognizes_legacy_compensation(self):
-        """Issue 分组视图（处理记录/流水线）对存量补偿文案须与事件列表同口径识别。"""
         from src.domains.runtime.routes.issues import _group_events_by_issue
         _insert_event(19423, status="completed")
         with db_lock:
@@ -361,13 +338,12 @@ class TestDisplayLayer:
 
 
 class TestObservability:
-    """按 agent/场景的补偿计数指标 + 阈值告警。"""
 
     def test_counter_increments(self):
         from src.domains.insight import observability as obs
         try:
-            from prometheus_client import generate_latest  # noqa: F401
-        except Exception:  # pragma: no cover - worker 包无 prometheus
+            from prometheus_client import generate_latest
+        except Exception:
             pytest.skip("prometheus_client 不可用")
         _labels = {"agent_type": "coding", "scene_id": "scene-1938",
                    "trigger": cascade.TRIGGER_UPDATE_TASK_STATUS, "task_status": "completed"}

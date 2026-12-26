@@ -1,8 +1,3 @@
-"""GitLab 登录名归一：/user 返回 username，跨平台调用方读 login。
-
-回归背景：身份识别只看 login → GitLab 得到空登录名 → 解除托管 502
-「无法获取当前用户 GitLab 身份」，仓主自己也无法解除托管。
-"""
 from __future__ import annotations
 
 import pytest
@@ -43,7 +38,6 @@ def test_vcs_user_login_reads_gitlab_identity(monkeypatch):
             return {"username": "account-a"}
 
     monkeypatch.setattr("src.domains.mgmt.vcs.create_provider", lambda provider: _P(), raising=False)
-    # 兼容层：即使适配器没归一，login 缺失也要回落到 username
     assert repo_manager.vcs_user_login("gitlab", "tok") == "account-a"
 
 

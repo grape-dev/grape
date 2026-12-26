@@ -1,16 +1,3 @@
-"""Issue #5198：消除「声明可写、实际 EROFS」的半可用态。
-
-同族回归：#4675/#5176/#4800 均为「可写性信号与底层实写不一致」的现象，
-本文件用真实 gitdir/FETCH_HEAD 实写探针 + 真实 push 路径覆盖同一根因面。
-
-覆盖：
-- 底层写探针同时探测 index/refs/FETCH_HEAD——只有 index.lock 可写而 refs 只读时
-  也必须判不可写（信号不得由「工作区可写」推断）；
-- 「工作区可写 + gitdir 只读」错配：就地迁移到会话可写 gitdir，迁移后
-  GRAPE_GIT_WRITABLE=true 且 add/commit 真实可用；
-- 就地迁移失败（worktree 本身不可写）时，注入 GRAPE_GIT_WRITABLE=false /
-  GRAPE_GIT_READONLY=true，并自动提供任务私有可写 clone 兜底（origin 指真实远端）。
-"""
 import errno
 import os
 import subprocess
@@ -71,7 +58,6 @@ class TestSignalFromGitdirProbe:
 
         def _fake_open(path, flags, *args, **kwargs):
             target = os.path.abspath(str(path))
-            # 只让 refs/ 下的写入 EROFS；index.lock / FETCH_HEAD 探针仍可写。
             if target == refs_root or target.startswith(refs_root + os.sep):
                 raise OSError(errno.EROFS, "Read-only file system")
             return real_open(path, flags, *args, **kwargs)
@@ -90,7 +76,6 @@ class TestSignalFromGitdirProbe:
         real_open = os.open
 
         def _fake_open(path, flags, *args, **kwargs):
-            # 只让 FETCH_HEAD 落点（同目录临时探针）EROFS；index.lock 与 refs/ 仍可写。
             if os.path.basename(str(path)).startswith(".grape-fetch-probe"):
                 raise OSError(errno.EROFS, "Read-only file system")
             return real_open(path, flags, *args, **kwargs)
@@ -104,7 +89,6 @@ class TestSignalFromGitdirProbe:
     def test_workspace_writable_gitdir_readonly_relocates_and_signal_true(
             self, worktree, monkeypatch):
         gitdir = repogit.resolve_gitdir(worktree)
-        # 工作区可写、gitdir 只读的错配态。
         _mock_readonly_prefix(monkeypatch, gitdir)
         env = {}
         _prompt, status = repogit.inject_git_write_context(
@@ -114,7 +98,6 @@ class TestSignalFromGitdirProbe:
         assert status["mode"] == "relocated"
         assert env["GRAPE_GIT_WRITABLE"] == "true"
         assert "GRAPE_GIT_READONLY" not in env
-        # 信号必须与实测一致：迁移后 add/commit 真实可用。
         with open(os.path.join(worktree, "mismatch.txt"), "w", encoding="utf-8") as f:
             f.write("ok")
         assert _git(["add", "mismatch.txt"], worktree).returncode == 0
@@ -126,7 +109,6 @@ class TestReadonlyFallbackClone:
             self, worktree, monkeypatch):
         gitdir = repogit.resolve_gitdir(worktree)
         _mock_readonly_prefix(monkeypatch, gitdir)
-        # worktree 本身无法就地迁移（.git 位于不可改名的只读子挂载）。
         monkeypatch.setattr(
             repogit, "_relocate_gitdir_to_session",
             lambda *a, **kw: {"ok": False, "error": "simulated un-renamable read-only mount"})
@@ -137,16 +119,13 @@ class TestReadonlyFallbackClone:
         assert status["writable"] is False
         assert env["GRAPE_GIT_WRITABLE"] == "false"
         assert env["GRAPE_GIT_READONLY"] == "true"
-        # 兜底交付通道：任务私有可写 clone。
         clone_dir = env.get(repogit.DELIVERY_CLONE_ENV)
         assert clone_dir and os.path.isdir(clone_dir), env
         assert clone_dir == repogit.delivery_clone_dir_for(worktree)
         assert repogit.probe_git_write(os.path.join(clone_dir, ".git"))[0]
         assert "FALLBACK DELIVERY CLONE" in prompt
-        # clone 的 origin 指向真实远端（这里 monkeypatch 为本地 src），push 走既有凭据注入。
         origin = _git(["remote", "get-url", "origin"], clone_dir)
         assert origin.returncode == 0 and origin.stdout.strip().endswith("src")
-        # 在私有 clone 内可 add/commit，交付链路真实可用。
         with open(os.path.join(clone_dir, "deliver.txt"), "w", encoding="utf-8") as f:
             f.write("deliver")
         assert _git(["add", "deliver.txt"], clone_dir).returncode == 0
@@ -160,7 +139,6 @@ class TestReadonlyFallbackClone:
         marker = os.path.join(first["dir"], "marker.txt")
         with open(marker, "w", encoding="utf-8") as f:
             f.write("keep")
-        # 复用路径也必须重新校验/修复 origin：先植入一个失效 origin。
         stale = str(tmp_path / "stale-origin")
         assert _git(["remote", "set-url", "origin", stale], first["dir"]).returncode == 0
         second = repogit.create_task_private_clone(
@@ -224,7 +202,6 @@ class TestReadonlyFallbackClone:
 class TestProbeSemanticsPreserved:
     def test_probe_path_writable_fails_when_residual_cannot_be_removed(
             self, tmp_path, monkeypatch):
-        """既有 probe_path_writable 语义：建文件成功但 unlink 失败仍判不可写（#5198 复审）。"""
         target = tmp_path / "dir"
         target.mkdir()
         real_unlink = os.unlink
@@ -240,7 +217,6 @@ class TestProbeSemanticsPreserved:
         assert "Permission" in why or "EACCES" in why
 
     def test_detached_head_fallback_uses_base_branch(self, tmp_path, monkeypatch):
-        """detached HEAD 时兜底 clone 回退到 base_branch，不停在默认分支（#5198 复审）。"""
         src = tmp_path / "src"
         src.mkdir()
         _git(["init", "-b", "main"], str(src))

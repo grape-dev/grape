@@ -1,11 +1,3 @@
-"""钉钉工厂注册 + 双安装会话隔离测试（Issue #936 P2，设计文档 §7.7/§8-P2 验收）。
-
-验收项：
-  - engine_wiring 注册 Type.DINGTALK 工厂（im_engine 核心 src/im/engine、
-    src/im/channel 一行不改——第三平台零改核心）；
-  - 同一用户飞书（user 轨）+ 钉钉（user 轨）双安装，会话绑定按
-    (installation_id, channel_chat_id) 隔离，binding 行 channel_type 真实。
-"""
 import asyncio
 import importlib.util
 import os
@@ -60,7 +52,6 @@ class FakeApi:
 
 
 class FakeChannel:
-    """connect 挂起（不触网）；暴露 cfg.inbound_handler 供测试驱动 Router。"""
 
     def __init__(self, cfg, sender):
         self.cfg = cfg
@@ -100,7 +91,6 @@ def _feishu_msg(mid, text="hello feishu"):
 
 
 def _backfill_001(path: str) -> None:
-    """A2 Phase B 后启动迁移不再回填：测试里显式跑一次 001 回填。"""
     _mig = os.path.join(os.path.dirname(__file__), "..", "..", "..", "scripts",
                         "migrations", "001_channel_tables.py")
     spec = importlib.util.spec_from_file_location("migrations_001_ding", _mig)
@@ -110,7 +100,7 @@ def _backfill_001(path: str) -> None:
     module.ensure_channel_tables(conn)
     module.backfill_installations(conn)
     conn.close()
-    run_startup_migration(path)     # 其余渠道表（消息/去重等）
+    run_startup_migration(path)
 
 
 def _dingtalk_msg(mid, text="hello dingtalk"):
@@ -127,13 +117,11 @@ def dual_db(tmp_path):
     path = str(tmp_path / "dual.db")
     conn = sqlite3.connect(path)
     _legacy_tables(conn)
-    # 同一用户 101 的飞书 user 轨安装（legacy 回填来源）
     conn.execute(
         "INSERT INTO chat_agent_session (user_id, repo_key, im_app_id, im_app_secret) "
         "VALUES (101, '', 'app_feishu_1', 'secf')")
     conn.commit()
     conn.close()
-    # 回填飞书安装后，手工插入钉钉安装（P2：grape_t_channel_installation 主写）
     _backfill_001(path)
     conn = sqlite3.connect(path)
     conn.execute(
@@ -142,7 +130,6 @@ def dual_db(tmp_path):
         "('inst-dt-1', 'dingtalk', 'user', '101', '', "
         "'{\"app_id\": \"ding_app_1\", \"app_secret\": \"secd\"}', "
         "'active', 'ding_app_1')")
-    # 双安装身份绑定（grape_t_channel_sender_identity 视图）
     feishu_inst = conn.execute(
         "SELECT id FROM grape_t_channel_installation WHERE channel_type='feishu'").fetchone()[0]
     conn.execute(
@@ -180,7 +167,6 @@ def _build_engine(db_path, rec):
 
 
 def test_dingtalk_factory_registered():
-    """工厂注册：Type.DINGTALK 可 build（注册成功 = 钉钉可用）。"""
     from src.domains.runtime.im.adapters.dingtalk.channel import DingtalkChannel
     from src.domains.runtime.im.adapters.dingtalk.outbound import DingtalkSender
     engine = ImEngine("unused.db", registry=ChannelRegistry(), lease_store=NoopLease(),
@@ -195,8 +181,6 @@ def test_dingtalk_factory_registered():
 
 
 async def test_dual_install_session_isolation(dual_db):
-    """双安装隔离（P2 验收）：同一用户 101 飞书 + 钉钉双安装，
-    两个会话绑定行各自独立、channel_type 真实、互不串线。"""
     rec = []
     engine = _build_engine(dual_db, rec)
     await engine.start()
@@ -212,13 +196,11 @@ async def test_dual_install_session_isolation(dual_db):
         exc = await by_type[Type.DINGTALK].cfg.inbound_handler(
             CancelContext(), _dingtalk_msg("mid_d1", "hello dingtalk"))
         assert exc is None
-        await asyncio.sleep(0.8)      # debounce 窗口
+        await asyncio.sleep(0.8)
 
-        # 双轨派发都走 chat handler，且 app/chat 各自正确
         assert ("chat", "app_feishu_1", "oc-feishu-1", "hello feishu") in rec
         assert ("chat", "ding_app_1", "cid-ding-1", "hello dingtalk") in rec
 
-        # 会话绑定行隔离：两条独立绑定，channel_type 与渠道一致
         conn = sqlite3.connect(dual_db)
         rows = conn.execute(
             "SELECT installation_id, channel_chat_id, channel_type "
@@ -234,7 +216,6 @@ async def test_dual_install_session_isolation(dual_db):
 
 
 async def test_typed_binding_store_writes_channel_type(dual_db):
-    """_TypedBindingStore：dingtalk upsert 落真实 channel_type。"""
     from src.domains.runtime.im.engine.session import SessionBinding
     store = SqliteBindingStore(dual_db)
     typed = engine_wiring._TypedBindingStore(store, "dingtalk")
@@ -252,7 +233,6 @@ async def test_typed_binding_store_writes_channel_type(dual_db):
 
 
 def test_binding_store_default_stays_feishu(dual_db):
-    """默认 channel_type=feishu：旧调用路径（飞书工厂）行为不变。"""
     from src.domains.runtime.im.engine.session import SessionBinding
     store = SqliteBindingStore(dual_db)
     store.upsert(SessionBinding(installation_id="i", binding_key="oc-x"))

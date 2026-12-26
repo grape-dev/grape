@@ -1,4 +1,3 @@
-"""Shared corpus and fake policy fixtures for prompt-policy tests."""
 
 CORPUS_FALSE_POSITIVE_SNIPPETS = (
     "安全问题：任务执行环境可读取并解密 sessions.db 明文。",
@@ -16,7 +15,6 @@ CORPUS_FALSE_POSITIVE_SNIPPETS = (
 
 
 class DenyPolicy:
-    """Deterministic fake policy that denies every prompt."""
 
     def check_input(self, prompt, task_id=""):
         from src.domains.runtime.agents.policy.guard.prompt_injection import InjectionResult
@@ -25,7 +23,6 @@ class DenyPolicy:
 
 
 class BrokenPolicy:
-    """Fake policy whose check_input raises a runtime error."""
 
     def check_input(self, prompt, task_id=""):
         raise RuntimeError("policy unavailable")

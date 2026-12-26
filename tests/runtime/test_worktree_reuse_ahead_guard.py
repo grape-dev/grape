@@ -1,18 +1,3 @@
-"""sre/qa 复用「既 ahead 又 behind」的本地 feat 分支导致基线闸门 diverged 的回归。
-
-现场（#92017）：qa 完成后 sre 被派发，sre 工作区复用共享 base 里的
-`refs/heads/feat/issue-N`（coding 建树时 -b 建的），该分支带着未合并提交；
-基线 `lidongsheng` 同时前进了 1 个提交 → ahead>0 且 behind>0 → 闸门判
-diverged，任务 2 秒 failed，agent 从未启动。
-
-约定：
-- 检测/发布类（qa/sre）与「提交已推远端」的场景：复用前先把旧 tip 存进
-  refs/grape-preserved/issue-N-<sha12>，再把分支对齐 origin/<base>，用干净树建树；
-- 作者类 coding 且提交未推（Issue #4410 起）：先落同一个 preserved ref，再 `git rebase`
-  到最新 origin/<base>，对齐成功后 agent 正常启动；rebase 冲突才回退旧树并结构化阻断
-  （reason=diverged_unaligned，错误带 expected 基线 tip sha / 生成时间）。
-- 分支基线闸门 fail-closed 的总原则不变：真冲突仍然阻断任务（只是先尝试自愈）。
-"""
 import os
 import subprocess
 
@@ -98,7 +83,6 @@ def _repo_base():
 
 
 def test_sre_rebuilds_clean_when_local_branch_diverged(git_src):
-    """coding 本地提交未推 + 基线前进 → sre 建树不再被 diverged 拦死。"""
     cwt = _wt("coding")
     csha = _commit(cwt, "coding-work.txt", "wip")
     base_tip = _advance_base(git_src, "v2")
@@ -112,7 +96,6 @@ def test_sre_rebuilds_clean_when_local_branch_diverged(git_src):
 
 
 def test_existing_publisher_worktree_diverged_is_refused_and_rebuilt(git_src):
-    """已存在的 sre 工作区停在分叉分支上 → 拒绝复用并按基线重建。"""
     swt = _wt("sre")
     ssha = _commit(swt, "sre-wip.txt", "wip")
     base_tip = _advance_base(git_src, "v3")
@@ -125,12 +108,6 @@ def test_existing_publisher_worktree_diverged_is_refused_and_rebuilt(git_src):
 
 
 def test_coding_diverged_with_unpushed_commits_self_heals(git_src):
-    """Issue #4410：作者类 coding 未推提交 + 基线前进 → 保存旧 tip 后 rebase 对齐，不阻断。
-
-    旧契约（#2514）是「作者类未推提交一律阻断」，在「分支冻结 + 基线前进」下必然形成
-    「同一 Issue 逐轮重派」的死循环（24h 220 次 baseline mismatch）。#4410 改为：
-    先落 preserved ref，再 rebase 到最新基线；对齐成功后 agent 正常启动。
-    """
     repogit._reset_workspace_metrics_for_tests()
     cwt = _wt("coding")
     csha = _commit(cwt, "coding-work.txt", "wip")
@@ -150,7 +127,6 @@ def test_coding_diverged_with_unpushed_commits_self_heals(git_src):
 
 
 def test_coding_diverged_rebase_conflict_keeps_old_tree_and_blocks(git_src):
-    """rebase 冲突 → rebase --abort 回退旧树（保留未推送工作）+ 闸门结构化阻断。"""
     cwt = _wt("coding")
     cwt_path = os.path.join(cwt, "a.txt")
     with open(cwt_path, "w", encoding="utf-8") as f:
@@ -173,7 +149,6 @@ def test_coding_diverged_rebase_conflict_keeps_old_tree_and_blocks(git_src):
 
 
 def test_coding_diverged_but_pushed_aligned_clean(git_src):
-    """提交已推远端（origin/feat/issue-N 含 tip）→ 允许对齐重建，不丢东西。"""
     cwt = _wt("coding")
     csha = _commit(cwt, "coding-work.txt", "wip")
     push = _git(["push", "origin", "feat/issue-92017:feat/issue-92017"], cwt)

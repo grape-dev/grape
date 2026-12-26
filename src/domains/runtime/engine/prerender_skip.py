@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import os
 
-# Issue #7358：跳过前端预渲染的显式降级开关。默认关闭；开启时任务输出必须带降级
-# 标注，避免把「产物缺失」误判成构建成功。
 
 SKIP_ENV = "GRAPE_SKIP_PRERENDER"
 DEGRADED_ENV = "GRAPE_DEGRADED_PRERENDER"
@@ -41,7 +39,6 @@ def degradation_note(env: dict | None = None) -> str:
 
 
 def annotate_result_text(env: dict | None, text: str) -> str:
-    """Prefix the degrade marker so every reported result carries the skip reason."""
     note = degradation_note(env)
     if not note:
         return text or ""
@@ -52,7 +49,6 @@ def annotate_result_text(env: dict | None, text: str) -> str:
 
 
 def apply_skip_prerender(env: dict | None, prompt: str = "") -> dict:
-    """Mark the task env/prompt when prerender is explicitly skipped."""
     env = env if isinstance(env, dict) else {}
     out = {"enabled": False, "reason": "", "prompt": prompt, "note": ""}
     if not skip_enabled(env):
@@ -74,12 +70,6 @@ _DEGRADE_KEYS = (SKIP_ENV, DEGRADED_ENV, DEGRADED_REASON_ENV, DEGRADED_STEPS_ENV
 
 
 def apply_skip_prerender_to_task(task, env: dict | None, prompt: str = "") -> dict:
-    """Apply the skip marker and keep the degrade env on the task for reporting.
-
-    The worker reports completion and failure from a different scope than the one
-    that assembles the task env, so the degrade fields must ride on the task dict
-    for ``annotate_task_result_text`` to find them.
-    """
     out = apply_skip_prerender(env, prompt)
     if isinstance(task, dict):
         task[TASK_ENV_KEY] = {key: (env or {}).get(key) for key in _DEGRADE_KEYS}
@@ -87,14 +77,12 @@ def apply_skip_prerender_to_task(task, env: dict | None, prompt: str = "") -> di
 
 
 def annotate_task_result_text(task, text: str) -> str:
-    """Prefix the degrade marker on a terminal report using the task's stored env."""
     env = task.get(TASK_ENV_KEY) if isinstance(task, dict) else None
     return annotate_result_text(env if isinstance(env, dict) else None, text)
 
 
 def apply_skip_prerender_logged(task, env: dict | None, prompt: str,
                                 log, tag: str) -> str:
-    """Wire the skip marker into a task with one log line, never raising."""
     try:
         out = apply_skip_prerender_to_task(task, env, prompt)
         if out["enabled"]:

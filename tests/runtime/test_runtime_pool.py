@@ -1,8 +1,3 @@
-"""Runtime 确定路由 claim / 兜底回收 / 槽位测试（engine-selection-design.md v2）。
-
-claim-based 引擎池已弃用（agent_type_runtime_pool / pool_agent_type），
-本文件仅覆盖仍有效的确定路由（runtime_id>0）行为：claim、超时回收、busy_slots。
-"""
 import threading
 import pytest
 
@@ -27,7 +22,6 @@ def _clean_cluster_tables():
 
 def _mk_runtime(name=None, *, status="online", healthy=1, credential_id=None,
                 busy_slots=0, max_concurrent=4, last_seen=None) -> int:
-    """模拟引擎实例行（agent_runtimes），返回 id。"""
     import datetime
     _RUNTIME_SEQ[0] += 1
     n = _RUNTIME_SEQ[0]
@@ -49,7 +43,6 @@ _RUNTIME_SEQ = [0]
 
 
 def _enqueue_own(runtime_id, session_id="sess-x", seq=10):
-    """入队确定路由任务（绑死引擎）。"""
     return service.enqueue_task(
         agent_session_id=session_id, runtime_id=runtime_id, prompt="own task",
         event_seq=seq, issue_id="#9", repo_key="gitcode:test/repo",
@@ -57,15 +50,11 @@ def _enqueue_own(runtime_id, session_id="sess-x", seq=10):
     )
 
 
-# ===== M1 兜底回收（dispatched 超时自动重排 + attempts 上限）=====
 
 class TestStaleRecovery:
-    """M1 兜底回收：dispatched 超时自动重排 + attempts 上限（防 worker 丢弃死循环）。"""
 
     @staticmethod
     def _stale_dispatched(attempts=0, age_minutes=11):
-        # 11min > claim 兜底窗口 600s（2026-08-28 起 300→600）：原 5min 参数在 600s
-        # 窗口下不满足 started_at < now-600s，回收永不触发（用例与现状语义对齐）。
         from datetime import datetime, timezone, timedelta
         eng = _mk_runtime()
         with db_lock:
@@ -77,7 +66,6 @@ class TestStaleRecovery:
         return eng
 
     def test_stale_dispatched_recovered_on_claim(self):
-        """超时 dispatched（5min 前未 start）→ claim 时回收回 queued，attempts+1，槽位归还。"""
         eng = self._stale_dispatched(attempts=0)
         with db_lock:
             c = db.cursor()
@@ -91,13 +79,9 @@ class TestStaleRecovery:
             c = db.cursor()
             c.execute("SELECT busy_slots FROM agent_runtimes WHERE id=?", (eng,))
             bs = c.fetchone()[0]
-        # 回收归还槽位(1→0)；若 claim 随即领走回池任务则 +1(→1)，二者均合法
         assert bs in (0, 1), f"busy_slots={bs}"
 
     def test_stale_dispatched_attempts_limit_fails(self):
-        """attempts=49 的超时 dispatched → 回收时直接 failed（回收超限封顶 50）。
-
-        封顶自 #253 起为 50（原 3）：attempts=2 回收后 3 < 50 → queued（对齐现状）。"""
         eng = self._stale_dispatched(attempts=49)
         with db_lock:
             c = db.cursor()
@@ -109,7 +93,6 @@ class TestStaleRecovery:
         assert t["attempts"] == 50, t["attempts"]
 
     def test_fresh_dispatched_not_recovered(self):
-        """新鲜 dispatched（10s 前）→ 不被回收。"""
         eng = _mk_runtime()
         with db_lock:
             c = db.cursor()
@@ -123,7 +106,6 @@ class TestStaleRecovery:
         assert t["status"] == "dispatched", t["status"]
 
 
-# ===== 确定路由 claim =====
 
 class TestDeterministicClaim:
     def test_claim_own_task(self):
@@ -138,7 +120,7 @@ class TestDeterministicClaim:
         t1 = _enqueue_own(eng_a, session_id="s-a", seq=1)
         t2 = _enqueue_own(eng_b, session_id="s-b", seq=2)
         assert service.claim(eng_a)["id"] == t1
-        assert service.claim(eng_a) is None   # 队列已空
+        assert service.claim(eng_a) is None
         assert service.claim(eng_b)["id"] == t2
 
     def test_claim_serial_by_issue_session(self):
@@ -152,10 +134,9 @@ class TestDeterministicClaim:
             issue_id="#5", repo_key="gitcode:test/repo", agent_type="issue",
             skill="", issue_session_id="is-1")
         assert service.claim(eng)["id"] == t1
-        assert service.claim(eng) is None   # 同 Issue 串行
+        assert service.claim(eng) is None
 
 
-# ===== T3 槽位计数 =====
 
 class TestBusySlots:
     def test_increment_on_claim(self):
@@ -199,7 +180,6 @@ class TestBusySlots:
             assert c.fetchone()[0] == 0
 
 
-# ===== 入队校验 =====
 
 class TestEnqueueValidation:
     def test_enqueue_requires_session(self):
@@ -211,11 +191,9 @@ class TestEnqueueValidation:
             service.enqueue_task(agent_session_id="s", runtime_id=0, prompt="p")
 
 
-# ===== C1 并发原子性（确定路由）=====
 
 class TestConcurrentClaim:
     def test_concurrent_claim_no_dup_no_loss(self):
-        """10 线程同时 claim 池内 10 个任务 → 每任务恰被领取一次。"""
         eng = _mk_runtime()
         tids = set()
         for i in range(10):

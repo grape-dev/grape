@@ -1,11 +1,3 @@
-"""Issue #6260：后台化命令结果可判读。
-
-覆盖：
-- 回读结果状态分类（running / success / failure / unknown，空输出不算成功）；
-- 装饰层把状态写入结构化字段与工具结果，运行中带进程标识；
-- 超大输出摘要优先级（branch-guard 原因 > 失败错误行 > 成功 refs 行）；
-- 同一 toolCallId 后到终态覆盖 process_results 中先前的 running 快照。
-"""
 import json
 import os
 import subprocess
@@ -13,11 +5,11 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-import src.domains.runtime.engine.registry  # noqa: E402,F401
-from src.domains.runtime.agents.hwcloud_acp import (  # noqa: E402
+import src.domains.runtime.engine.registry
+from src.domains.runtime.agents.hwcloud_acp import (
     _HwcloudACPSimpleClient,
 )
-from src.domains.runtime.engine.resource_stack import (  # noqa: E402
+from src.domains.runtime.engine.resource_stack import (
     PROCESS_STATUS_FAILURE,
     PROCESS_STATUS_RUNNING,
     PROCESS_STATUS_SUCCESS,

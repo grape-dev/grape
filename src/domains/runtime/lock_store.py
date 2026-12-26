@@ -1,18 +1,3 @@
-"""分支守卫锁库只读判定与 worker 本地可写降级库。
-
-本模块承担两件事：
-
-1. 只读异常判定（SQLite READONLY / 只读挂载 / 只读事务），与「缺表」
-   （#7196 的 schema 类故障）区分开，避免两个根因混用同一原因；
-2. worker 本地可写降级库：主锁库只读时，租约与守卫状态落到一个**不依赖挂载
-   可写**的本地 SQLite 文件（默认 ``$TMPDIR/grape-branch-guard/locks-<uid>.db``，
-   可用 ``GRAPE_BRANCH_GUARD_LOCK_DB`` 覆盖）。该路径在工作树/数据卷之外，
-   configs 挂载只读时仍可用。
-
-降级库只承载 guard 租约与 ``branch_guard_state`` 两表，不替代共享平台库；
-跨 worker 互斥在降级期内退化为 worker 本地互斥，因此调用方必须把降级原因码
-（``lock_store_readonly``）显式写入推送结果与审计事件，不得静默。
-"""
 from __future__ import annotations
 
 import contextlib
@@ -31,7 +16,6 @@ _degraded_exception_type = ""
 
 
 def is_readonly_error(exc: BaseException | None) -> bool:
-    """是否「锁库只读」类异常（SQLite READONLY / 只读事务 / 只读权限）。"""
     if exc is None:
         return False
     code = getattr(exc, "sqlite_errorcode", None)
@@ -51,7 +35,6 @@ def is_readonly_error(exc: BaseException | None) -> bool:
 
 
 def _native_temp_root() -> str:
-    """原生可读临时根（Issue #7595）：跳过 MSYS `/tmp` 等本机 python3 读不到的路径。"""
     explicit = (os.environ.get("TASK_TMPDIR") or "").strip()
     for cand in (explicit, os.environ.get("TMPDIR"), os.environ.get("TEMP"),
                  os.environ.get("TMP")):
@@ -62,7 +45,6 @@ def _native_temp_root() -> str:
 
 
 def fallback_path() -> str:
-    """worker 本地可写降级库路径（不依赖平台数据卷/工作树挂载可写）。"""
     explicit = (os.environ.get(LOCK_STORE_PATH_ENV) or "").strip()
     if explicit:
         return os.path.abspath(explicit)
@@ -94,7 +76,6 @@ def degraded_state() -> dict:
 
 
 def reset_degraded_state() -> None:
-    """重置进程内降级态（每次 hook_main / 租约获取入口调用，防跨调用/测试泄漏）。"""
     global _degraded, _degraded_path, _degraded_reason, _degraded_exception_type
     with _state_lock:
         _degraded = False
@@ -113,7 +94,6 @@ def _ensure_tables(conn: sqlite3.Connection) -> None:
 
 @contextlib.contextmanager
 def fallback_tx():
-    """降级库事务游标（建表幂等，WAL + busy_timeout 与主库同口径）。"""
     path = fallback_path()
     parent = os.path.dirname(path)
     if parent:

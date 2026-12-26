@@ -1,11 +1,3 @@
-"""Issue #6419：派发声明开发基线 → 运行时 GRAPE_WORK_BRANCH 注入链路。
-
-覆盖：
-1. 派发侧场景环境组装以场景配置 work_branch 为唯一数据源注入 GRAPE_WORK_BRANCH；
-2. 运行时读取处对注入值与场景声明做一致性校验：缺失/不一致显式告警并以声明为准，
-   不回退仓库默认分支；双方均缺失时显式提示将回退默认分支；
-3. 派发 → 运行时链路断言 GRAPE_WORK_BRANCH 等于声明基线。
-"""
 import os
 import sys
 from unittest import mock
@@ -43,7 +35,6 @@ class TestDispatchInjectsDeclaredBaseline:
         assert "GRAPE_WORK_BRANCH" not in env
 
     def test_pr_subscription_override_uses_subscription_scene_baseline(self):
-        """PR 订阅派发以 override 订阅场景为单一数据源，不用 Issue 场景基线。"""
         opts_by_scene = {
             "issue-scene": {"work_branch": "main"},
             "sub-scene": {"work_branch": "feature-branch"},
@@ -60,7 +51,6 @@ class TestDispatchInjectsDeclaredBaseline:
         assert env["GRAPE_WORK_BRANCH"] == "feature-branch"
 
     def test_scene_baseline_clears_stale_dispatch_markers(self):
-        """场景声明出实际基线后，先前解析留下的缺失标记不得残留。"""
         env = {"GRAPE_WORK_BRANCH_MISSING": "1",
                "GRAPE_WORK_BRANCH_RESOLVE_FAILED": "1"}
         with mock.patch.object(pipe, "_resolve_scene_id", return_value="scene-6419"), \
@@ -111,7 +101,6 @@ class TestRuntimeConsistency:
         assert "fall back to repo default" in text
 
     def test_pr_subscription_override_validates_against_subscription_scene(self):
-        """PR 订阅任务按 GRAPE_SCENE_ID 的订阅场景复核，不用 Issue 场景基线。"""
         env = {"GRAPE_SCENE_ID": "sub-scene", "ISSUE_NUMBER": "6419",
                "GRAPE_WORK_BRANCH": "feature-branch"}
         with mock.patch(

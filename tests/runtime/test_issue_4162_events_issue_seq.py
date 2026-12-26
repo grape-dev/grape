@@ -1,12 +1,3 @@
-"""Issue #4162: events list 增加 issue/seq 过滤，seq 作为跨视图稳定锚点。
-
-Seam（公开接口）：
-- `GET /api/events/{owner}/{repo}`（operation_id=events_list）
-  覆盖：issue 归一化（n/#n/##n → #n）、#pr_<n> 原样透传、空/#0 空结果、
-  与 status 组合、COUNT 与列表同源；seq 精确匹配（0/1 条）、issue+seq AND 组合、
-  seq 精确取回跳过分页偏移、响应 seq_scope=live。
-- `GET /api/events/detail/{seq}`（operation_id=events_detail）：seq_scope=live。
-"""
 import os
 import sys
 
@@ -57,7 +48,6 @@ def setup_module():
             _uid = {"id": acct["id"], "username": acct["username"]}
     _token = _jwt_access_token(_uid["id"], _uid["username"])
     _headers["Authorization"] = f"Bearer {_token}"
-    # check_repo_access 需要 managed_repos + user_repos 关联
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -128,7 +118,6 @@ LIST_URL = f"/api/events/{OWNER}/{REPO}"
 
 
 class TestEventsListIssueFilter:
-    """issue 过滤：n/#n/##n 归一化为 #n；#pr_<n> 透传；空/#0 空结果。"""
 
     def test_issue_hash_form(self, _seed_events):
         r = client.get(LIST_URL, params={"issue": "#101"}, headers=_headers)
@@ -148,7 +137,6 @@ class TestEventsListIssueFilter:
         assert r.json()["total"] == 2
 
     def test_issue_bare_storage_form_matched(self, _seed_events):
-        # 历史行可能存裸 "123"（与 #n 同语义）——归一化后两种形态都应命中
         r = client.get(LIST_URL, params={"issue": "123"}, headers=_headers)
         assert r.status_code == 200
         d = r.json()
@@ -156,7 +144,6 @@ class TestEventsListIssueFilter:
         assert d["events"][0]["issue_id"] == "123"
 
     def test_issue_pr_passthrough(self, _seed_events):
-        # #pr_<n> 原样透传：命中 #pr_7，不混入 #7
         r = client.get(LIST_URL, params={"issue": "#pr_7"}, headers=_headers)
         assert r.status_code == 200
         d = r.json()
@@ -171,7 +158,6 @@ class TestEventsListIssueFilter:
         assert d["events"][0]["issue_id"] == "#pr_7"
 
     def test_issue_empty_returns_empty(self, _seed_events):
-        # 显式传空 → 空结果（而非全量）
         r = client.get(LIST_URL, params={"issue": ""}, headers=_headers)
         assert r.status_code == 200
         d = r.json()
@@ -206,7 +192,6 @@ class TestEventsListIssueFilter:
 
 
 class TestEventsListSeqFilter:
-    """seq 过滤：精确 0/1 条；issue+seq AND 组合；跳过分页偏移；seq_scope=live。"""
 
     def test_seq_exact_hit(self, _seed_events):
         target = _seed_events["i101_done"]
@@ -232,7 +217,6 @@ class TestEventsListSeqFilter:
         assert d["events"][0]["seq"] == target
 
     def test_seq_with_issue_inconsistent_returns_empty(self, _seed_events):
-        # seq 属于 #101，但 issue 给 #7 → AND 不一致 → 空结果
         target = _seed_events["i101_done"]
         r = client.get(LIST_URL, params={"seq": target, "issue": "#7"}, headers=_headers)
         assert r.status_code == 200
@@ -241,7 +225,6 @@ class TestEventsListSeqFilter:
         assert d["events"] == []
 
     def test_seq_ignores_page_offset(self, _seed_events):
-        # seq 精确取回时跳过分页偏移：page=2 也取得到
         target = _seed_events["i7"]
         r = client.get(LIST_URL, params={"seq": target, "page": 2}, headers=_headers)
         assert r.status_code == 200
@@ -268,14 +251,6 @@ class TestEventsListSeqFilter:
 
 
 class TestIssueFilterAlignsWithIssuesView:
-    """QA P2-1：`--issue` 与 issues 视图同口径（排除 entity_type='pull_request'）。
-
-    PR 类事件以「关联 issue 的 `#N` + entity_type='pull_request'` 落库
-    （event_pipeline.py:2880、2940-2945）；issues 视图 `_group_events_by_issue`
-    显式排除它们（Issue #252）。events list `--issue` 若只按 issue_id 匹配，
-    同一 Issue 的事件数与 issues detail.events_count / issues events.total
-    就不相等（文档「与 issues 视图计数一致」随之失真）。
-    """
 
     def _issues_events_total(self, num):
         r = client.get(f"/api/issues/{OWNER}/{REPO}/{num}/events", headers=_headers)
@@ -287,7 +262,6 @@ class TestIssueFilterAlignsWithIssuesView:
         r = client.get(LIST_URL, params={"issue": "#101"}, headers=_headers)
         assert r.status_code == 200
         d = r.json()
-        # 该 #101 共有 3 行，其中 1 行是 PR 关联事件 → 仅 2 行属于该 Issue
         assert d["total"] == 2
         assert all(e.get("entity_type") != "pull_request" for e in d["events"])
 
@@ -295,7 +269,6 @@ class TestIssueFilterAlignsWithIssuesView:
         _insert_event("#101", "completed", entity_type="pull_request")
         r = client.get(LIST_URL, params={"issue": "101"}, headers=_headers)
         assert r.status_code == 200
-        # 同一 Issue 在 events list --issue 与 issues events 的 total 必须一致
         assert r.json()["total"] == self._issues_events_total("101")
 
     def test_pr_typed_row_of_other_number_excluded(self, _seed_events):
@@ -305,7 +278,6 @@ class TestIssueFilterAlignsWithIssuesView:
         assert r.json()["total"] == 1
 
     def test_pr_subscription_ref_passthrough_unaffected(self, _seed_events):
-        # `#pr_<n>` 伪 id 只命中伪 id 行；PR 关联事件（#N + pull_request）不因该规则消失
         _insert_event("#7", "completed", entity_type="pull_request")
         r = client.get(LIST_URL, params={"issue": "#pr_7"}, headers=_headers)
         assert r.status_code == 200
@@ -314,14 +286,12 @@ class TestIssueFilterAlignsWithIssuesView:
         assert d["events"][0]["issue_id"] == "#pr_7"
 
     def test_legacy_rows_without_entity_type_kept(self, _seed_events):
-        # 旧事件 entity_type 可能为空串/NULL——不得被 SQL `!=` 的 NULL 语义误杀
         _insert_event("#101", "completed", entity_type="")
         r = client.get(LIST_URL, params={"issue": "#101"}, headers=_headers)
         assert r.status_code == 200
         assert r.json()["total"] == 3
 
     def test_unfiltered_list_still_returns_pr_typed_events(self, _seed_events):
-        # 不带 issue 过滤时全量视图不受影响（PR 关联事件仍在）
         _insert_event("#101", "completed", entity_type="pull_request")
         r = client.get(LIST_URL, headers=_headers)
         assert r.status_code == 200

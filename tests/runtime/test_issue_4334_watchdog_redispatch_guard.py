@@ -1,10 +1,3 @@
-"""Issue #4334：watchdog 重派终态预检 / 频次上限 / context 非空保护。
-
-覆盖：
-- 纯判定：qa-passed / 已完成 / external-block 标记 / 正常在途单据放行；
-- 综合守卫：终态跳过留痕、重派 context 回填/空 context 拦截、上限拦截留痕；
-- 与 A2A 终态门禁集成：coding 重派命中终态即短路。
-"""
 import json
 from datetime import datetime, timezone
 
@@ -50,7 +43,6 @@ class TestEvaluatePipelineTerminal:
         assert state["terminal"] is False
 
     def test_qa_rejection_text_is_not_terminal(self):
-        # QA 打回同样是 completed，但结论「不通过」必须允许 coding 返工重派。
         segments = [(10, "coding", "completed", "", None, ""),
                     (11, "qa", "completed", "审查不通过，需返工", None, "")]
         state = guard.evaluate_pipeline_terminal(segments=segments)
@@ -215,7 +207,6 @@ class TestGuardWatchdogRedispatch:
             {"compensated_by": "patrol:t:1", "context": "ctx"}) == {}
 
     def test_normal_coding_dispatch_not_terminal_guarded(self, monkeypatch):
-        # Spec 范围：终态判定只作用于 watchdog 自动重派，普通 coding 派发放行。
         recorded = self._patch(monkeypatch, terminal={
             "terminal": True, "reason": "qa_passed",
             "criteria_source": "pipeline.segment.seq=11"})
@@ -228,7 +219,6 @@ class TestGuardWatchdogRedispatch:
 
 class TestRecordSkipPersistence:
     def test_skip_writes_single_hash_issue_id_and_detail(self):
-        """留痕真实写入 event_skipped：issue_id 不得出现双井号 ##。"""
         from src.kernel.session_manager import db, db_lock
         rk = "gitcode:test/issue4334"
         with db_lock:
@@ -311,7 +301,6 @@ class TestTerminalGuardIntegration:
 
 class TestWatchdogSourceScope:
     def test_manual_redispatch_of_is_not_watchdog(self):
-        """人工重派（events.py mark_event_redispatch_of）只写 redispatch_of，不算 watchdog。"""
         assert guard.is_redispatch_payload({"redispatch_of": 12}) is True
         assert guard.is_watchdog_redispatch_payload({"redispatch_of": 12}) is False
         assert guard.is_watchdog_redispatch_payload(

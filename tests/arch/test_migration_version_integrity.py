@@ -1,17 +1,3 @@
-"""迁移版本号完整性守卫（静态，无需数据库/环境变量）。
-
-背景（2026-11-12 dev 事故，详见 docs）：两条并行开发线各自占用 202611120001~120005，
-合并后同一版本号出现两个不同名字。库表 `grape_t_schema_migrations` 只按"版本号"判是否执行过，
-于是其中一条线的迁移被判定"已执行"而**永不落地**（UUID 主键、trace_context 列、autopilot 列
-全都没建），且日志只有一条 ERROR、不阻断启动 → 静默故障。
-
-本守卫守住三条规则（编译期即可发现，不依赖数据库）：
-  R1 版本号唯一：同一版本号不得注册两条迁移（本 PR 内撞号）
-  R2 已发布版本号稳定：基线快照里出现过的版本号，名字不得变化（跨线合并撞号的典型形态）
-  R3 新号只能往后：基线之后新增的迁移号必须大于基线最大值（防止往历史区间塞号）
-
-刷新基线：`python3 scripts/gen-migration-baseline.py --write`（仅发布评审时执行并单独提交）。
-"""
 import json
 import pathlib
 import re
@@ -25,7 +11,7 @@ VERSION_RE = re.compile(r"^\d{12}$")
 
 def _registry() -> list[tuple[str, str]]:
     sys.path.insert(0, str(REPO))
-    import src.api.db_setup as db_setup  # noqa: E402
+    import src.api.db_setup as db_setup
 
     return [(m.version, m.name) for m in db_setup._MIGRATIONS]
 
@@ -49,7 +35,6 @@ def test_migration_versions_unique_and_well_formed():
 
 
 def test_released_migration_versions_are_stable():
-    """R2/R3：已发布版本不得改名/改号，新号必须更大。"""
     pairs = _registry()
     current = {v: n for v, n in pairs}
 

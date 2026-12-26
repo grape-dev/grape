@@ -1,23 +1,4 @@
 #!/usr/bin/env python3
-"""自建 GitLab 实例接入自检（Issue #3580）。
-
-用途：把一个 `gitlab-corp` 一类的实例卡接进来之后，用**一条命令**确认六件事：
-  1) 凭据可用（`GET /user`）
-  2) 能列仓（`GET /projects?membership=true`）
-  3) 子组 namespace 可达（`GET /projects/{owner%2Frepo}/repository/tree`）
-  4) 文件可读（`GET .../repository/files/{path}`，内容 base64）
-  5) 建钩请求形态正确（dry-run：只构造 URL/body，不发上游）
-  6) 卡上的私有 CA 能加载（`ca_bundle`）
-
-跑法：
-    python scripts/probe_gitlab_instance.py gitlab-corp \
-        --token <PAT> --repo grp/sub/proj --path README.md
-    # 无 --token 时读环境变量 GRAPE_PROBE_TOKEN；缺 token 的项记为 SKIP 而不是 FAIL
-    python scripts/probe_gitlab_instance.py gitlab-corp --self-test   # 内置假上游，离线自测
-
-上游 HTTP 一律走 `src.kernel.upstream_http`（卡 `ca_bundle` + GitLab 方言族不跟随重定向），
-与产品链路同一个入口——探针绿＝产品链路该段也绿。
-"""
 from __future__ import annotations
 
 import argparse
@@ -45,7 +26,6 @@ def _project_seg(owner: str, repo: str) -> str:
 
 
 def real_fetch(card, path: str, token: str, params: dict | None = None):
-    """真实上游请求：返回 (status, payload_or_text)。"""
     from src.kernel.upstream_http import open_with_policy
 
     url = f"{card.api_base.rstrip('/')}{path}"
@@ -62,12 +42,11 @@ def real_fetch(card, path: str, token: str, params: dict | None = None):
                 return resp.status, body[:400]
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode("utf-8", errors="replace")[:400]
-    except Exception as e:  # noqa: BLE001  连接/TLS 失败也要给结论，不能抛栈
+    except Exception as e:
         return 0, f"{type(e).__name__}: {e}"
 
 
 def stub_fetch(card, path: str, token: str, params: dict | None = None):
-    """离线自测用假上游（--self-test）：只覆盖探针会打的几个端点。"""
     if path == "/user":
         return 200, {"username": "probe-bot", "id": 7}
     if path == "/projects":
@@ -89,7 +68,6 @@ def _r(name: str, status: str, detail: str) -> dict:
 def probe(card, token: str, owner: str, repo: str, file_path: str, fetch) -> list[dict]:
     out: list[dict] = []
 
-    # 6) CA 先查：CA 坏掉后面全 FAIL 且原因难辨
     ca_status, ca_detail = check_ca(card)
     out.append(_r("ca", ca_status, ca_detail))
 
@@ -121,12 +99,11 @@ def probe(card, token: str, owner: str, repo: str, file_path: str, fetch) -> lis
         out.append(_r("repos", FAIL, f"HTTP {st}: {payload}"))
 
     owner_repo = f"{owner}/{repo}" if owner and repo else ""
-    _ref = _default_branch or "main"      # GitLab 不接受 ref=HEAD（实测 404）
+    _ref = _default_branch or "main"
     if not owner_repo:
         out.append(_r("tree", SKIP, "未给 --repo"))
         out.append(_r("file", SKIP, "未给 --repo"))
     elif _empty_repo:
-        # 空仓库（无任何提交）上游对 tree/files 一律 404，是正确语义，不是接入故障
         out.append(_r("tree", SKIP, f"{owner_repo} 是空仓库（无提交）；先推一次提交再测"))
         out.append(_r("file", SKIP, f"{owner_repo} 是空仓库（无提交）；先推一次提交再测"))
     else:
@@ -146,7 +123,6 @@ def probe(card, token: str, owner: str, repo: str, file_path: str, fetch) -> lis
         else:
             out.append(_r("file", FAIL, f"HTTP {st}: {payload}"))
 
-    # 5) 建钩 dry-run：只验证 URL/body 形态，不发上游（避免在实例上留下钩子）
     try:
         from src.kernel.vcs_gitlab_hooks import _hooks_url
 
@@ -154,7 +130,7 @@ def probe(card, token: str, owner: str, repo: str, file_path: str, fetch) -> lis
         ok = hook_url.endswith("/hooks") and "%2F" in hook_url
         out.append(_r("hook", PASS if ok else FAIL,
                       f"dry-run POST {hook_url} body={{url, token, *_events}}（未发送）"))
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         out.append(_r("hook", FAIL, f"构造失败: {e}"))
     return out
 

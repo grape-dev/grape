@@ -1,15 +1,14 @@
-"""Issue #6274 问题 4：Autopilot 定时任务技能候选支持 repo 级技能。"""
 import os
 import sys
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, ROOT)
 
-import pytest  # noqa: E402
+import pytest
 
-from src.domains.runtime import public as rt  # noqa: E402
-from src.domains.mgmt.user.db import resolve_skill_id  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.domains.runtime import public as rt
+from src.domains.mgmt.user.db import resolve_skill_id
+from src.kernel.session_manager import db, db_lock
 
 RK = "gitcode:org/cand6274"
 RK_OTHER = "gitcode:org/cand6274-other"
@@ -49,7 +48,7 @@ def _insert(name, scope, owner_id, agent_type):
 def test_candidates_include_repo_level_skill_any_agent_type():
     rid = _insert("cand-repo-only", "repo", RK, "coding")
     _insert("cand-generic-official", "official", "", "")
-    _insert("cand-typed-official", "official", "", "coding")   # 非 auto 的 typed 官方技能不入候选
+    _insert("cand-typed-official", "official", "", "coding")
     _insert("cand-user-auto", "user", UID, "auto")
     _insert("cand-other-repo", "repo", RK_OTHER, "coding")
     _insert("cand-other-user", "user", "someone-else", "")
@@ -62,11 +61,9 @@ def test_candidates_include_repo_level_skill_any_agent_type():
     assert "cand-typed-official" not in names
     assert "cand-other-repo" not in names
     assert "cand-other-user" not in names
-    # repo 级排在最前（作用域优先级）
     assert rows[0]["skill_name"] == "cand-repo-only"
     assert rows[0]["id"] == rid
 
-    # 作用域过滤可用
     only_repo = rt.autopilot_skill_candidates(UID, RK, scope="repo")
     assert {r["skill_name"] for r in only_repo} == {"cand-repo-only"}
 
@@ -77,6 +74,5 @@ def test_candidates_empty_without_repo():
 
 def test_repo_level_skill_resolves_by_name_for_dispatch():
     rid = _insert("cand-repo-only", "repo", RK, "coding")
-    # 调度器入队前解析（repo → official，禁个人档）必须命中 repo 级技能
     assert resolve_skill_id("cand-repo-only", repo_key=RK, allow_user=False) == rid
     assert resolve_skill_id("cand-repo-only", repo_key=RK_OTHER, allow_user=False) == 0

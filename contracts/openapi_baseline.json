@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 520,
-  "min_endpoint_count": 468,
+  "endpoint_count": 540,
+  "min_endpoint_count": 486,
   "groups": [
     "a2a",
     "agents",
@@ -9,6 +9,7 @@
     "authz",
     "categories",
     "chat",
+    "context",
     "dashboard",
     "devbox",
     "devstage",
@@ -21,6 +22,7 @@
     "im",
     "issues",
     "knowledge",
+    "latency",
     "obs",
     "org",
     "orgs",
@@ -44,6 +46,6 @@
     "track",
     "version"
   ],
-  "change_reason": "merge #4547 llm-broker admin/control/dataplane endpoints and node fingerprint fields with #7901 notify-prefs 5 operations",
-  "source_commit": "f55d3465033aee57c7955ec52fd8774b5c7f8f66"
+  "change_reason": "Issue #8093: expose CLI-parseable operation ids for latency report and serial-pr release",
+  "source_commit": "5869cdd24c"
 }

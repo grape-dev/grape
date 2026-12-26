@@ -1,10 +1,3 @@
-"""技能列表的 org 隔离哨兵值（''/ '0' / NULL 都算全局可见）。
-
-回归背景：官方技能在库里存的是 org_id='0'，而可见性条件只认 org_id=''
-（`org_id='' OR org_id=?`）。已归属组织的用户（org_id 非空且非 '0'）打开
-「技能 → 全部技能」时列表接口返回 total=0、skills=[]，前端显示「无技能」，
-而分类/统计仍显示数量 —— 表现就是「只有数量，看不到技能」。
-"""
 from src.domains.runtime.public import _skill_scope_conditions
 
 

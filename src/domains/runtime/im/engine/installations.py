@@ -31,7 +31,7 @@ def _list_installations_with_factory(conn_factory: Callable) -> list:
     finally:
         try:
             conn.close()
-        except Exception as exc:  # noqa: BLE001 - 关闭失败不掩盖正常返回（共享连接 close 为空操作）
+        except Exception as exc:
             log.debug("im installations: close skipped: %s", exc)
 
 

@@ -1,10 +1,3 @@
-"""Issue #7455 R5 部署缺口回归：legacy_env 通道计数列必须走注册式迁移。
-
-心跳 ``UPDATE runtime_credentials`` 把 ``vcs_legacy_auth_failures_401/403`` 写进
-SET 列表；已盖 legacy-stamp 的存量库启动时老轨整段不执行，若两列未由注册式迁移
-补齐，则每条心跳 1054 ``Unknown column`` 被吞，心跳与全部指标断掉。本文件把
-「已盖章存量库补列」钉住（同 #3731/#3773/#4374）。
-"""
 import sqlite3
 
 import pytest

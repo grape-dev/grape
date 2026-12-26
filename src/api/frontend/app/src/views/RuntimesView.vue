@@ -59,6 +59,11 @@
     </div>
 
     <!-- ═══ 加载/错误/空态 ═══ -->
+    <div v-if="archivePolicy" class="rtv-archive-policy" role="status">
+      <span>{{ t('archive_policy.title') }}</span>
+      <strong>{{ archivePolicyText }}</strong>
+      <span v-if="archivedTotal" class="rtv-archive-count">{{ t('archive_policy.archived_count', { n: archivedTotal }) }}</span>
+    </div>
     <div v-if="loadError" class="error">{{ loadError }}</div>
     <TinyLoadingTip v-else-if="!loaded" :text="tc('loading')" />
     <EmptyState v-else-if="isEmpty" :title="t('empty.no_engines_title')" :desc="t('empty.no_engines_sub')">
@@ -322,6 +327,12 @@
                 <span class="rtv-k">{{ t('label.model') }}</span>
                 <span class="rtv-vellipsis">{{ engineModelDisplay(rt) }}</span>
               </div>
+              <details v-if="(rt.sources || []).length > 1" class="rtv-sources rtv-kv-full" @click.stop>
+                <summary>{{ t('label.merged_sources', { n: rt.sources.length }) }}</summary>
+                <div v-for="s in rt.sources" :key="'src' + rt.id + '-' + s.id" class="rtv-source-item">
+                  {{ sourceItemText(s) }}
+                </div>
+              </details>
             </div>
           </div>
         </div>
@@ -525,16 +536,38 @@
               <span class="rtv-wcard-clis">
                 <template v-if="(d.runtimes || []).length">
                   <span
-                    v-for="rt in d.runtimes"
+                    v-for="rt in hostedOnlineEngines(d)"
                     :key="rt.id"
                     class="rtv-cli"
                     @click.stop="openEngineDetail(rt.id)"
                     >{{ rt.alias || rt.name }} v{{ rt.version || ''
-                    }}{{ rt.healthy ? ' ✓' : ' ✗' }}</span
+                    }}{{ _runtimeEffective(rt) ? ' ✓' : ' ✗' }}</span
                   >
+                  <details
+                    v-if="hostedOfflineEngines(d).length"
+                    class="rtv-cli-offline"
+                  >
+                    <summary class="rtv-cli rtv-cli-off">
+                      {{ t('label.offline_engines') }} {{ hostedOfflineEngines(d).length }}
+                    </summary>
+                    <span
+                      v-for="rt in hostedOfflineEngines(d)"
+                      :key="rt.id"
+                      class="rtv-cli rtv-cli-off"
+                      @click.stop="openEngineDetail(rt.id)"
+                      >{{ rt.alias || rt.name }} v{{ rt.version || ''
+                      }}{{ healthLabel(rt.health || rt.status || 'offline') }}</span
+                    >
+                  </details>
                 </template>
                 <template v-else>—</template>
               </span>
+              <details v-if="deviceSourceRows(d).length > 1" class="rtv-cli-offline" @click.stop>
+                <summary class="rtv-cli rtv-cli-off">{{ t('label.merged_sources', { n: deviceSourceRows(d).length }) }}</summary>
+                <span v-for="s in deviceSourceRows(d)" :key="'ds' + d.credential_id + '-' + s.id" class="rtv-cli rtv-cli-off">
+                  {{ sourceItemText(s) }}
+                </span>
+              </details>
             </div>
           </div>
         </div>
@@ -1933,6 +1966,8 @@ const devTotal = ref(0)
 // Issue #4952：统计口径改用服务端匹配结果集的健康分布（与分页解耦）
 const rtHealthStats = ref(null)
 const devHealthStats = ref(null)
+const archivePolicy = ref(null)
+const archivedTotal = ref(0)
 // Issue #4952：筛选档位改为服务端 facets（q/scope/range 后全量去重，翻页/选中不漂移）
 const rtFacets = ref(null)
 const devFacets = ref(null)
@@ -2308,6 +2343,8 @@ function loadRuntimesData() {
       rtTotal.value = d.total || 0
       rtHealthStats.value = d.health_stats || null
       rtFacets.value = d.facets || null
+      if (d.archive_policy) archivePolicy.value = d.archive_policy
+      archivedTotal.value = d.archived_total || 0
       runtimes.value = (d && d.runtimes) || []
       devices.value = (d && d.devices) || devices.value
       loaded.value = true
@@ -2357,6 +2394,7 @@ function loadRuntimeDevices() {
       devTotal.value = d.total || 0
       devHealthStats.value = d.health_stats || null
       devFacets.value = d.facets || null
+      if (d.archive_policy) archivePolicy.value = d.archive_policy
       devAvailScopes.value = d.avail_scopes || []
       devAvailTypes.value = d.avail_types || []
       devices.value = d.devices || []
@@ -2679,6 +2717,50 @@ function refreshRuntimes() {
 }
 
 // ═══ 引擎详情 ═══
+function _runtimeEffective(rt) {
+  if (!rt) return false
+  if (typeof rt.effective === 'boolean') return rt.effective
+  return rt.health === 'online'
+}
+
+function hostedOnlineEngines(d) {
+  const list = (d && d.runtimes) || []
+  return list.filter(_runtimeEffective)
+}
+
+function hostedOfflineEngines(d) {
+  const list = (d && d.runtimes) || []
+  return list.filter((rt) => !_runtimeEffective(rt))
+}
+function deviceSourceRows(d) {
+  const out = []
+  const seen = new Set()
+  ;((d && d.runtimes) || []).forEach((rt) => {
+    ;(rt.sources || []).forEach((s) => {
+      if (s.id === undefined || seen.has(s.id)) return
+      seen.add(s.id)
+      out.push(s)
+    })
+  })
+  return out
+}
+function sourceItemText(s) {
+  const parts = []
+  if (s.credential_name) parts.push(s.credential_name)
+  if (s.device_name && s.device_name !== s.credential_name) parts.push(s.device_name)
+  if (s.health || s.status) parts.push(healthLabel(s.health || s.status))
+  return parts.join(' · ') || ('#' + (s.id || ''))
+}
+function archivePolicyText(p) {
+  const policy = p || archivePolicy.value
+  if (!policy) return ''
+  const secs = policy.enabled ? policy.after_seconds : policy.suggested_after_seconds
+  const hours = Math.max(1, Math.round((Number(secs) || 0) / 3600))
+  return policy.enabled
+    ? t('archive_policy.on', { hours: hours })
+    : t('archive_policy.off', { hours: hours })
+}
+
 function openEngineDetail(runtimeId) {
   let rt = runtimes.value.find((r) => r.id === runtimeId)
   if (!rt) rt = engineIndex[runtimeId]
@@ -4967,6 +5049,25 @@ onBeforeUnmount(function () {
 .rtv-cli:hover {
   background: color-mix(in srgb, var(--a) 14%, transparent);
   border-color: color-mix(in srgb, var(--a) 30%, transparent);
+}
+.rtv-cli-offline {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-width: 100%;
+}
+.rtv-cli-offline > summary {
+  list-style: none;
+  cursor: pointer;
+}
+.rtv-cli-offline > summary::-webkit-details-marker {
+  display: none;
+}
+.rtv-cli-off {
+  border-color: color-mix(in srgb, var(--t3) 22%, transparent);
+  background: color-mix(in srgb, var(--t3) 8%, transparent);
+  color: var(--t3);
 }
 
 /* 图例 */

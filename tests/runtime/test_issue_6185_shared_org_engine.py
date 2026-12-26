@@ -1,17 +1,3 @@
-"""Issue #6185: 团队组织「选择引擎」公共引擎被字符串 org_id="0" 过滤剔除。
-
-哨兵族归一由 ``src.kernel.org_scope`` 单点提供，已由
-``tests/api/test_org_id_sentinel_normalization.py`` 在单元层锁定。本用例走
-``dashboard.get_dashboard`` 与场景复制 ``_scene_copy_allowed_engines`` 的真实
-路径，证明公共引擎（None / "" / 0 / "0"）在团队组织视角下不会被静默剔除，
-其它组织私有引擎仍被隔离。
-
-覆盖：
-1. 团队组织视角保留「公共引擎 + 本组织私有引擎」，其它组织私有引擎仍隔离；
-2. vod / issue / coding / qa / sre 五角色口径一致；
-3. 个人组织视角公共引擎照常出现（不隔离公共池）；
-4. 场景复制 ``_scene_copy_allowed_engines`` 不静默清洗 "0" 公共引擎。
-"""
 import os
 import datetime
 
@@ -20,7 +6,7 @@ os.environ["DEVOPS_DB_PATH"] = os.path.join(
 
 import pytest
 
-from src.api.main import app  # noqa: F401 - 触发路由注册
+from src.api.main import app
 from src.kernel.session_manager import db, db_lock
 from src.domains.insight.routes import dashboard as dash
 from src.domains.runtime import public as rt_public
@@ -61,7 +47,7 @@ def _mk_engine(runtime_id, org_id):
     }
 
 
-_SHARED_IDS = [618500, 618501, 618502, 618503]  # None / "" / 0 / "0"
+_SHARED_IDS = [618500, 618501, 618502, 618503]
 _OWN_ID = 618510
 _OTHER_ID = 618520
 

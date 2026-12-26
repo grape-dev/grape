@@ -1,10 +1,3 @@
-"""Issue #6424：会话 token 调 labels/milestones create 的 403 必须可操作。
-
-上游对无标签/里程碑写权限的会话返回 403（如 `CH.00000403 apig token has not
-permission`）。端点把这类业务权限 403 补成结构化返回：`required_permission` +
-`upgrade_path` + `auth_type`，并保留原 `code` / `message` / `error_code`，使调用方
-能直接换用户级凭据，而不是盲试。凭据失效类 403 的正确处置是刷新，不附升级指引。
-"""
 from __future__ import annotations
 
 import pytest
@@ -78,7 +71,6 @@ def test_create_milestone_403_has_required_permission_and_upgrade_path(monkeypat
 
 
 def test_update_milestone_403_has_required_permission_and_upgrade_path(monkeypatch):
-    """PR #3462 审查 CS1-11：update（PATCH）与 create 同口径补结构化 403。"""
     _wire_failure(monkeypatch, _MILESTONE_DENIED_TEXT)
     with pytest.raises(HTTPException) as ei:
         gra.update_milestone("grape-dev", "grape", 3,
@@ -105,7 +97,6 @@ def test_milestone_create_403_apig_keeps_error_code_with_upgrade(monkeypatch):
 
 
 def test_write_403_token_expired_has_no_upgrade_path(monkeypatch):
-    """凭据失效类 403 的正确处置是刷新，不附换凭据级别的升级指引。"""
     _wire_failure(monkeypatch, "token expired, please refresh")
     with pytest.raises(HTTPException) as ei:
         gra.create_label("grape-dev", "grape",
@@ -148,7 +139,6 @@ def _request(method, path):
     ("PATCH", "/api/git-repo/grape-dev/grape/milestones/1", gra.CAP_MILESTONES_WRITE),
 ])
 def test_session_token_governance_403_is_structured(method, path, capability):
-    """会话 token 在治理门被拒的标签/里程碑写，必须带缺失权限 + 升级路径 + 身份类型。"""
     with pytest.raises(HTTPException) as ei:
         gra._deny_takeover_mutations(_request(method, path), dict(_USER))
     exc = ei.value
@@ -159,7 +149,6 @@ def test_session_token_governance_403_is_structured(method, path, capability):
 
 
 def test_session_token_governance_403_other_mutations_keep_shape():
-    """非标签/里程碑写（如合入）仍用原拒绝形状，不附标签/里程碑升级指引。"""
     with pytest.raises(HTTPException) as ei:
         gra._deny_takeover_mutations(
             _request("DELETE", "/api/git-repo/grape-dev/grape/issues/1/comments/1"), dict(_USER))

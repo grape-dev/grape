@@ -1,4 +1,3 @@
-"""MediaWorkQueue 测试（Issue #760 P1——P4 修正：VLM 挪 worker 侧）。"""
 import asyncio
 
 import pytest
@@ -40,7 +39,6 @@ def _router(media_worker):
 
 
 async def _test_enqueue_does_not_block_pipeline_impl():
-    """P4 回归：入队即时返回，流水线不等 VLM。"""
     started = asyncio.Event()
 
     async def describe(ref, ctx):
@@ -62,7 +60,6 @@ async def _test_enqueue_does_not_block_pipeline_impl():
 
 
 async def _test_worker_describes_and_delivers_result_impl():
-    """describe → on_result 链路：描述补进会话上下文（回调收到）。"""
     results = []
 
     async def describe(ref, ctx):
@@ -81,7 +78,6 @@ async def _test_worker_describes_and_delivers_result_impl():
 
 
 async def _test_worker_failure_isolated_impl():
-    """单个 MediaRef 理解失败不扩散、不移位后续附件。"""
     results = []
 
     async def describe(ref, ctx):
@@ -100,12 +96,10 @@ async def _test_worker_failure_isolated_impl():
     ])
     await asyncio.wait_for(q.drain(), timeout=2)
     await q.stop()
-    # 失败项不产生 result；后续附件不受影响（不移位）
     assert results == [("img1", "ok:img1")]
 
 
 async def _test_router_enqueues_to_queue_impl():
-    """Router 流水线 ⑦ 前置步接通：media_enqueued 观察哨 + 队列收到引用。"""
     results = []
 
     async def describe(ref, ctx):
@@ -127,9 +121,6 @@ async def _test_router_enqueues_to_queue_impl():
 
 
 async def _test_worker_cancel_calls_task_done_once_impl():
-    """取消路径 task_done 仅一次（finally 唯一调用点）：
-    worker 被取消后以 CancelledError 终止（不抛 ValueError），
-    drain()/queue.join() 仍能完成。"""
     started = asyncio.Event()
 
     async def describe(ref, ctx):
@@ -152,7 +143,6 @@ async def _test_worker_cancel_calls_task_done_once_impl():
 
 
 async def _test_processed_sentry_is_bounded_impl():
-    """processed 观察哨有上限裁剪（防生产实例无限增长）。"""
     from src.domains.runtime.im.engine.media import PROCESSED_MAX
 
     async def describe(ref, ctx):

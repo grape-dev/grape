@@ -1,15 +1,3 @@
-"""Issue #4442 回归测试：重派 plugin 事件（pipeline/node/requeued）可靠投递 + 失败可观测。
-
-覆盖 spec 验收标准：
-- AC-1 无 running loop（threading.Thread 模拟 AnyIO 线程池）+ plugin 模式 → 事件**恰好
-  emit 一次**，且不再出现 `plugin event emit failed` WARNING；
-- AC-2 有 running loop（create_task 路径）同样只 emit 一次；
-- AC-3 有主 loop 引用（run_coroutine_threadsafe 路径）同样只 emit 一次，且投递落在主 loop；
-- AC-4 `_bus.emit` 抛异常 → WARNING 含 seq/task_id/repo_key/issue_id/agent_type，
-  `grape_pipeline_event_emit_fail_total{reason=emit_error}` +1，重派回执语义不变；
-- AC-5 失败路径不漏报：loop 侧异步异常（create_task / Future）经 done 回调同口径打点；
-- AC-6 改动文件无残留 `asyncio.get_event_loop()`（源级守卫）。
-"""
 import asyncio
 import os
 import sys
@@ -24,7 +12,6 @@ RK = "gitcode:test/i4442"
 _EMIT_WARN = "plugin event emit failed"
 
 
-# ===== 数据夹具（同 tests/runtime/test_issue_521_redispatch_queued.py 口径）=====
 
 
 @pytest.fixture()
@@ -87,7 +74,6 @@ def setup_db(monkeypatch):
     monkeypatch.setattr(_es, "db_lock", _lock, raising=False)
     monkeypatch.setattr(svc, "db", test_db, raising=False)
     monkeypatch.setattr(svc, "db_lock", _lock, raising=False)
-    # _DomainDbProxy 在测试环境会走 uses_own_dsn 分支连真库 —— 直接钉死本用例内存库
     import src.domains.runtime.routes.events as _ev
     monkeypatch.setattr(_ev, "_rt_db", test_db, raising=False)
     yield test_db
@@ -111,7 +97,6 @@ _EVT = {"seq": 9401, "repo_key": RK, "issue_id": "5", "event_type": "push",
 
 
 class _FakeBus:
-    """最小事件总线替身：记录每次 emit 的事件与执行 loop（可注入异常）。"""
 
     def __init__(self, exc=None):
         self.calls = []
@@ -150,27 +135,23 @@ def _common_patches(monkeypatch, bus, plugin=True):
     monkeypatch.setattr(svc, "requeue_task", MagicMock())
     monkeypatch.setattr(svc, "_remote_runtime_ready", lambda rid: True)
     monkeypatch.setattr(ebus, "get_event_bus", lambda: bus)
-    # 主 loop 引用默认清空（避免跨用例串味）；需要投递主 loop 的用例自行注入
     monkeypatch.setattr(ev, "_PLUGIN_MAIN_LOOP", None, raising=False)
     return ev, svc
 
 
 def _fail_count(ev, reason):
-    # tests/conftest.py 逐用例清 sys.modules → 本模块会被重复执行，模块级句柄可能因
-    # 重复注册而落 None；_ensure_emit_fail_counter() 幂等复用 registry 在册实例。
     counter = getattr(ev, "pipeline_event_emit_fail_total", None) or ev._ensure_emit_fail_counter()
     assert counter is not None, "grape_pipeline_event_emit_fail_total 未注册，失败不可观测"
     return counter.labels(reason=reason)._value.get()
 
 
-# ===== AC-1：无 running loop（AnyIO 线程池线程）→ 恰好 emit 一次、无失败告警 =====
 
 
 def test_thread_without_loop_emits_exactly_once(setup_db, monkeypatch, caplog):
     import logging as _logging
     bus = _FakeBus()
     ev, svc = _common_patches(monkeypatch, bus)
-    monkeypatch.setattr(ev, "_plugin_main_loop", lambda: None)  # 强制走本线程 asyncio.run
+    monkeypatch.setattr(ev, "_plugin_main_loop", lambda: None)
     _mk_task(setup_db, "t_run1", "running", runtime_id=0)
 
     out = {}
@@ -201,7 +182,6 @@ def test_thread_without_loop_emits_exactly_once(setup_db, monkeypatch, caplog):
         "无 loop 线程必须投递成功，不得出现 plugin event emit failed"
 
 
-# ===== AC-2：有 running loop → create_task 路径同样只 emit 一次 =====
 
 
 def test_running_loop_emits_exactly_once():
@@ -216,7 +196,7 @@ def test_running_loop_emits_exactly_once():
             bus, GrapeEvent(domain=EventDomain.PIPELINE, type="pipeline/node/requeued",
                             repo_key=RK, issue_id="5", agent_type="coding", seq=7),
             seq=7, task_id="t_x", repo_key=RK, issue_id="5", agent_type="coding")
-        await asyncio.sleep(0)      # 让 create_task 派生的 emit 跑完
+        await asyncio.sleep(0)
         await asyncio.sleep(0)
         return loop, ok
 
@@ -227,7 +207,6 @@ def test_running_loop_emits_exactly_once():
     assert bus.loops == [loop], "emit 必须在调用方 loop 上执行（不新建 loop）"
 
 
-# ===== AC-3：无 running loop 但持有主 loop 引用 → 投递回主 loop，恰好一次 =====
 
 
 def test_no_loop_thread_delivers_to_captured_main_loop(setup_db, monkeypatch):
@@ -252,7 +231,6 @@ def test_no_loop_thread_delivers_to_captured_main_loop(setup_db, monkeypatch):
 
     def _run():
         out["res"] = ev.redispatch_event(9401, user={"username": "admin"})
-        # 等主 loop 把 emit 跑完（run_coroutine_threadsafe 是异步的）
         for _ in range(200):
             if bus.calls:
                 break
@@ -271,7 +249,6 @@ def test_no_loop_thread_delivers_to_captured_main_loop(setup_db, monkeypatch):
     assert bus.loops == [main_loop], "emit 必须落在主 loop（不得新建 loop）"
 
 
-# ===== AC-4：emit 抛异常 → 五字段 WARNING + 指标 +1，回执语义不变 =====
 
 
 def test_emit_exception_warns_with_fields_and_counts(setup_db, monkeypatch, caplog):
@@ -298,7 +275,6 @@ def test_emit_exception_warns_with_fields_and_counts(setup_db, monkeypatch, capl
     assert _fail_count(ev, "no_running_loop") == 0, "不得串到 no_running_loop 口径"
 
 
-# ===== AC-5：loop 侧异步异常同样打点（create_task 路径不漏报）=====
 
 
 def test_async_emit_failure_is_reaped(caplog):
@@ -328,7 +304,6 @@ def test_async_emit_failure_is_reaped(caplog):
     assert _fail_count(ev, "emit_error") - before == 1
 
 
-# ===== AC-6：主 loop 引用解析 + 源级守卫 =====
 
 
 def test_capture_and_resolve_main_loop():
@@ -342,7 +317,6 @@ def test_capture_and_resolve_main_loop():
 
     loop = asyncio.run(_main())
     assert ev._PLUGIN_MAIN_LOOP is loop, "异步端点应记下当前 loop"
-    # loop 已随 asyncio.run 关闭 → 解析结果必须为 None（回退 asyncio.run，不复用死 loop）
     assert ev._plugin_main_loop() is None
     ev._PLUGIN_MAIN_LOOP = None
 

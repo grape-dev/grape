@@ -1,14 +1,3 @@
-"""多渠并存回归（2026-11-10 主人反馈驱动）。
-
-背景：GET /api/chat/config 原先只回显「最近更新的那一条」active 安装，导致微信 + 企微同时
-连着时，前端只有最后绑的那个渠道显示已接入，其余恒为「未接入」；更危险的是
-PUT /chat/config 保存企微时会拿微信当「旧值」，误删微信会话并 revoke 微信安装。
-
-本文件锁三件事：
-1. GET /config 按渠道分别回显（互不干扰）；provider 仍给出最近绑定的渠道。
-2. 保存 B 渠道不影响 A 渠道的安装状态与配置。
-3. 解绑 B 渠道只吊销 B，A 照旧 active。
-"""
 import uuid
 
 import pytest
@@ -100,7 +89,6 @@ def _uid():
 
 class TestPerChannelEcho:
     def test_both_channels_echoed(self, _client):
-        """微信 + 企微同时 active → 两个渠道都要回显 app_id（不是只有最新的那个）。"""
         wx, wc = _uid(), _uid()
         _seed("wechat", wx)
         _seed("wecom", wc)
@@ -111,7 +99,6 @@ class TestPerChannelEcho:
         assert im["wechat"]["app_secret_exists"] is True
 
     def test_slack_token_masked_per_channel(self, _client):
-        """Slack 的 Bot Token 存在 app_id 位：回显必须是 ********（与其他渠道并存时也要脱敏）。"""
         wx, sk = _uid(), _uid()
         _seed("wechat", wx)
         _seed("slack", sk, secret="xapp-secret")
@@ -123,7 +110,6 @@ class TestPerChannelEcho:
 
 class TestSaveIsolation:
     def test_save_wecom_does_not_touch_wechat(self, _client):
-        """保存企微不得把微信当旧值（原缺陷：误删微信会话 + revoke 微信安装）。"""
         wx, wc = _uid(), _uid()
         _seed("wechat", wx)
         _seed("wecom", wc)
@@ -139,7 +125,6 @@ class TestSaveIsolation:
         assert im["wecom"]["app_id"] == new_wc
 
     def test_unbind_wecom_keeps_wechat(self, _client):
-        """解绑企微只吊销企微，微信照旧 active 并继续回显。"""
         wx, wc = _uid(), _uid()
         _seed("wechat", wx)
         _seed("wecom", wc)
@@ -155,7 +140,6 @@ class TestSaveIsolation:
 
 class TestInstallationStatusField:
     def test_disabled_channel_still_echoes_with_status(self, _client):
-        """已停用（disabled）的渠道仍要回显凭证 + installation_status，前端才能显示「已配置·已停用」。"""
         from src.domains.runtime.im.engine_wiring import _connect, default_db_path
         dk = _uid()
         _seed("dingtalk", dk)
@@ -170,7 +154,6 @@ class TestInstallationStatusField:
         assert im["dingtalk"]["installation_status"] == "disabled"
 
     def test_revoked_channel_not_echoed(self, _client):
-        """revoked = 用户主动解绑，不能再回显（否则前端会把已解绑的渠道显示成已配置）。"""
         from src.domains.runtime.im.engine_wiring import _connect, default_db_path
         fe = _uid()
         _seed("feishu", fe)

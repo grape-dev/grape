@@ -1,8 +1,3 @@
-"""Issue #6971：组织角色对账从 only-add 改为收敛与差异报告（REQ-02）。
-
-覆盖 AC-01~06：重复/漂移绑定收敛、自定义与 repo scope 保留、幂等、
-last-owner 保护、备份前置与恢复、回归。
-"""
 
 from __future__ import annotations
 

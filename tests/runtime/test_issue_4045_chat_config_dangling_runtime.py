@@ -1,15 +1,3 @@
-"""Issue #4045 契约测试：引擎 revoke 后 chat 配置 runtime_id 悬空。
-
-覆盖 Spec 验收标准的可测子集（真实 SQLite 测试库，不连 MySQL）：
-
-- S1 删除侧：`purge_runtime_credential` 同事务摘绑 `chat_agent_session`（`runtime_id=0`）且
-  **保留 `engine_uid`**，报告含 chat 摘绑行数；
-- S2 读路径：悬空行 `engine_uid` 可解析 → 重解析到可用引擎并**回写 `runtime_id`**（DB 可见）；
-- S3 出参三态：悬空且 uid 不可解析 → `bound=False, reason=engine_missing`；
-  真未配置（`runtime_id=0` 且无 uid）→ `bound=False, reason=unbound`；
-- S4 WARNING 收敛：同一 `runtime_id` 仅首次 `warning`，其后 `debug`；
-- S5 迁移 009：dry-run 不改、apply 置 0 并保留 uid、二次执行 0 变更（幂等）。
-"""
 from __future__ import annotations
 
 import importlib.util
@@ -22,11 +10,11 @@ from src.kernel.session_manager import db, db_lock, get_chat_config
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 
-R_LIVE = 9501          # 现存可用引擎
-R_LIVE2 = 9504         # 另一台现存引擎（uid 重解析目标）
-R_GONE = 9599          # 已删引擎 id（悬空引用）
-CID = 9503             # 待吊销凭据（与引擎行同批删除）
-UID = 94045            # 隔离用 user_id
+R_LIVE = 9501
+R_LIVE2 = 9504
+R_GONE = 9599
+CID = 9503
+UID = 94045
 UID_UID_RESOLVE = 94046
 UID_DANGLING = 94047
 UID_UNBOUND = 94048
@@ -35,7 +23,6 @@ UID_A = "uid-4045-engine-a"
 UID_B = "uid-4045-engine-b"
 
 
-# ----------------------------------------------------------------- 基础设施
 def _exec(sql: str, params=()):
     with db_lock:
         c = db.cursor()
@@ -54,7 +41,7 @@ def _reset_engine_cache():
     try:
         from src.domains.runtime.engine import engine_select
         engine_select._resolve_local_cache.clear()
-    except Exception:  # noqa: BLE001  # 缓存清理失败不影响断言（用例自种引擎）
+    except Exception:
         pass
 
 
@@ -82,9 +69,7 @@ def _clean_engines(*rids: int):
         _exec("DELETE FROM agent_runtimes WHERE id=?", (rid,))
 
 
-# --------------------------------------------------------- S1 删除侧同事务摘绑
 def test_revoke_detaches_chat_config_and_keeps_engine_uid():
-    """吊销凭据删除引擎行时，chat 配置引用同事务置 0，且 engine_uid 保留（可重绑定线索）。"""
     from src.domains.runtime.public import purge_runtime_credential
 
     _clean(UID)
@@ -113,9 +98,7 @@ def test_revoke_detaches_chat_config_and_keeps_engine_uid():
         _exec("DELETE FROM runtime_credentials WHERE id=?", (CID,))
 
 
-# ------------------------------------------------------- S2 uid 重解析 + 回写
 def test_uid_reresolve_backfills_runtime_id():
-    """悬空 runtime_id + 有效 engine_uid → 按 uid 重解析到现存引擎，并把 runtime_id 回写。"""
     _clean(UID_UID_RESOLVE)
     _clean_engines(R_LIVE2)
     _seed_engine(R_LIVE2, "hermes", UID_B)
@@ -134,9 +117,7 @@ def test_uid_reresolve_backfills_runtime_id():
         _reset_engine_cache()
 
 
-# ----------------------------------------------------------- S3 出参三态
 def test_dangling_without_uid_is_engine_missing():
-    """悬空且无 engine_uid 可重解析 → bound=False / reason=engine_missing（不再静默）。"""
     _clean(UID_DANGLING)
     _seed_row(f"sess-cfg-{UID_DANGLING}", UID_DANGLING, runtime_id=R_GONE, engine_uid="")
     try:
@@ -150,7 +131,6 @@ def test_dangling_without_uid_is_engine_missing():
 
 
 def test_unbound_row_reason():
-    """真未配置（runtime_id=0 且无 uid）→ bound=False / reason=unbound，与 engine_missing 可区分。"""
     _clean(UID_UNBOUND)
     _seed_row(f"sess-cfg-{UID_UNBOUND}", UID_UNBOUND, runtime_id=0, engine_uid="")
     try:
@@ -162,9 +142,7 @@ def test_unbound_row_reason():
         _reset_engine_cache()
 
 
-# ------------------------------------------------------- S4 WARNING 去重
 def test_dangling_warning_deduped(caplog):
-    """同一 runtime_id 只首条 WARNING，其后 debug（避免每请求刷屏）。"""
     from src.kernel import session_manager
 
     getattr(session_manager, "_DANGLING_WARN_SEEN", {}).clear()
@@ -180,7 +158,6 @@ def test_dangling_warning_deduped(caplog):
     assert len(debug) == 2, f"其后应降级为 debug，实际 {[(r.levelname, r.getMessage()) for r in hits]}"
 
 
-# ------------------------------------------------------- S5 迁移 009 幂等
 def _load_migration():
     path = os.path.join(ROOT, "scripts", "migrations", "009_chat_config_dangling_runtime.py")
     spec = importlib.util.spec_from_file_location("mig009_probe", path)
@@ -202,17 +179,16 @@ def _mig_db(tmp_path):
     conn.execute("INSERT INTO chat_agent_session (id, user_id, repo_key, runtime_id, engine_uid) "
                  "VALUES ('sess-cfg-3', 3, '', 1202, '')")
     conn.execute("INSERT INTO chat_agent_session (id, user_id, repo_key, runtime_id, engine_uid) "
-                 "VALUES ('sess-cfg-4', 4, '', 1, 'uid-1')")      # 正常行：不动
+                 "VALUES ('sess-cfg-4', 4, '', 1, 'uid-1')")
     conn.execute("INSERT INTO chat_agent_session (id, user_id, repo_key, runtime_id, engine_uid) "
-                 "VALUES ('sess-cfg-5', 5, '', 0, '')")          # 已置 0：不动
+                 "VALUES ('sess-cfg-5', 5, '', 0, '')")
     conn.execute("INSERT INTO chat_agent_session (id, user_id, repo_key, runtime_id, engine_uid) "
-                 "VALUES ('repo-sess-6', 6, 'o/r', 1302, 'uid-1302')")   # repo 级会话悬空行
+                 "VALUES ('repo-sess-6', 6, 'o/r', 1302, 'uid-1302')")
     conn.commit()
     return conn
 
 
 def test_migration_009_idempotent(tmp_path):
-    """dry-run 不改数据；apply 置 0 且保留 uid；二次 apply 0 变更。"""
     mod = _load_migration()
     conn = _mig_db(tmp_path)
     try:
@@ -247,12 +223,10 @@ def _query_mig(conn, sql: str):
     row = conn.execute(sql).fetchone()
     return row[0] if row else None
 
-# ------------------------------------------------ 复审补充：uid 分支去重 / 对账保留 uid
 UID_ZERO_UID = 94049
 
 
 def test_zero_runtime_dangling_uid_usable_false(caplog):
-    """删除侧新形态（runtime_id=0 + 悬空 uid）→ usable=False/engine_missing，且告警同样去重。"""
     from src.kernel import session_manager
 
     session_manager._DANGLING_WARN_SEEN.clear()
@@ -269,7 +243,6 @@ def test_zero_runtime_dangling_uid_usable_false(caplog):
 
 
 def test_revoked_canonical_does_not_shadow_usable_legacy():
-    """canonical 行被 revoke（runtime_id=0 + 悬空 uid）时仍应下探到可用的遗留行（契约②）。"""
     _clean(UID_ZERO_UID)
     _clean_engines(R_LIVE)
     _seed_engine(R_LIVE, "hermes")
@@ -287,7 +260,6 @@ def test_revoked_canonical_does_not_shadow_usable_legacy():
 
 
 def test_reconcile_does_not_null_uid_on_detached_row():
-    """任何一次引用对账都不得把 runtime_id=0 行保留的 engine_uid 抹成 NULL。"""
     from src.domains.runtime.engine.refs_reconcile import RuntimeRefReconciler
 
     _clean(UID_ZERO_UID)
@@ -311,7 +283,6 @@ def test_reconcile_does_not_null_uid_on_detached_row():
 
 
 def test_backfill_runtime_id_is_cas_protected():
-    """回写带旧值守卫：并发 upsert 改了 runtime_id 后，旧观测值不得覆盖新值。"""
     from src.kernel import session_manager
 
     _clean(UID_ZERO_UID)
@@ -330,7 +301,6 @@ def test_backfill_runtime_id_is_cas_protected():
 
 
 def test_migration_009_refuses_wrong_or_empty_db(tmp_path, monkeypatch):
-    """连错库（表不存在）或 0 行时必须非 0 退出，不输出「0 行悬空」假绿。"""
     import src.kernel.session_manager as _sm
 
     mod = _load_migration()

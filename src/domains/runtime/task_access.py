@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import threading
+import time
+from datetime import datetime, timezone
 from typing import NoReturn
 
 from fastapi import HTTPException
@@ -14,8 +16,13 @@ DENY_REASONS = ("cross_account", "cross_runtime", "task_not_found", "credential_
 DENIED_METRIC = "grape_runtime_task_access_denied_total"
 LEGACY_METRIC = "grape_runtime_task_access_legacy_runtime_total"
 
+DENY_LOG_WINDOW_SEC = 60.0
+DENY_LOG_MAX_KEYS = 1024
+DENY_LOG_FLUSH_COUNT = 1000
+
 _LOCK = threading.Lock()
 _INSTALLS: list[dict] = []
+_DENY_LOG: dict[tuple[str, int, str], dict] = {}
 
 
 def _api_access_deps():
@@ -75,11 +82,68 @@ def _inc_legacy() -> None:
             inst["legacy"].inc()
 
 
+def _mono() -> float:
+    """窗口计时时钟：单调时钟，墙钟跳变（校时/漂移）不会缩短或拉长窗口。"""
+    return time.monotonic()
+
+
+def _deny_log_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _deny_log_summary(key: tuple[str, int, str], ent: dict) -> str:
+    """已收口窗口的聚合行：计数 + 窗口长度 + 首末时间，保留 task/credential/reason 取证。"""
+    return (f"runtime task access denied (aggregated): task={key[0]} "
+            f"credential_id={key[1]} reason={key[2]} count={int(ent['count'])} "
+            f"window={int(DENY_LOG_WINDOW_SEC)}s first={ent['first']} last={ent['last']}")
+
+
+def _log_denied(task_id: str, credential_id: int, reason: str) -> None:
+    """同一 (task_id, credential_id, reason) 在窗口内只落首条原文，其余折叠成计数。
+
+    收尾行只在窗口翻转、计数达 ``DENY_LOG_FLUSH_COUNT``、状态被淘汰三个时点补发；
+    三个时点都要求 ``count > 1``——每窗只被拒一次的稀疏键保持「一次拒绝一行原文」，
+    聚合不给它们翻倍。状态更新在模块既有 ``_LOCK`` 内完成，日志在锁外发出：日志
+    handler 的 I/O 不进拒绝路径的临界区。
+    """
+    key = (str(task_id or ""), int(credential_id or 0), str(reason or ""))
+    now = _mono()
+    iso = _deny_log_iso()
+    lines: list[str] = []
+    with _LOCK:
+        ent = _DENY_LOG.get(key)
+        if ent is not None and (now - float(ent["start"])) >= DENY_LOG_WINDOW_SEC:
+            if int(ent["count"]) > 1:
+                lines.append(_deny_log_summary(key, ent))
+            ent = None
+            _DENY_LOG.pop(key, None)
+        if ent is None:
+            _DENY_LOG[key] = {"start": now, "count": 1, "first": iso, "last": iso,
+                              "touch": now}
+            lines.append(f"runtime task access denied: task={key[0]} "
+                         f"credential_id={key[1]} reason={key[2]}")
+        else:
+            ent["count"] = int(ent["count"]) + 1
+            ent["last"] = iso
+            ent["touch"] = now
+            if int(ent["count"]) >= DENY_LOG_FLUSH_COUNT:
+                lines.append(_deny_log_summary(key, ent))
+                _DENY_LOG.pop(key, None)
+        overflow = len(_DENY_LOG) - DENY_LOG_MAX_KEYS
+        if overflow > 0:
+            _stale = sorted(_DENY_LOG, key=lambda k: float(_DENY_LOG[k]["touch"]))[:overflow]
+            for stale_key in _stale:
+                stale_ent = _DENY_LOG.pop(stale_key)
+                if int(stale_ent["count"]) > 1:
+                    lines.append(_deny_log_summary(stale_key, stale_ent))
+    for line in lines:
+        log.warning(line)
+
+
 def _deny(task_id: str, credential_id: int, reason: str) -> NoReturn:
     _ensure_install()
     _inc_denied(reason)
-    log.warning(f"runtime task access denied: task={task_id} "
-                f"credential_id={credential_id} reason={reason}")
+    _log_denied(task_id, credential_id, reason)
     raise HTTPException(status_code=404, detail="not found")
 
 
@@ -100,15 +164,6 @@ def _owner_matches(task_user_id: str, task_account: str,
 
 
 def _event_engine_anchor(cursor, event_seq: int):
-    """Resolve the runtime behind a runtime_id=0 task's event-side engine.
-
-    The device and credential list views attribute runtime_id=0 terminal tasks by
-    the engine name recorded on their event (`_terminal_task_ids_by_event_engine`).
-    Detail guards must resolve that same engine via `resolve_instance_id`, so a
-    device/credential owner can read every task the list attributes to them.
-    Returns (credential_id, host_name) of that runtime, or None when the event
-    carries no resolvable engine.
-    """
     if not event_seq:
         return None
     try:
@@ -138,9 +193,6 @@ def _event_engine_anchor(cursor, event_seq: int):
 
 
 def _load_task_read_anchors(task_id: str):
-    """Load a task's read anchors, resolving the event-side engine for the
-    runtime_id=0 terminal subset so detail/status agree with the list views.
-    """
     from src.kernel import db_registry as _dbreg
     from src.kernel.task_states import TERMINAL_TASK_STATUSES
     if _dbreg.db_lock_held():
@@ -166,8 +218,6 @@ def _load_task_read_anchors(task_id: str):
             "runtime_credential_id": row[3],
             "host_name": row[4] or "",
         }
-        # Mirror the list fallback subset exactly (`COALESCE(runtime_id,0)=0`,
-        # terminal, event_seq>0) so detail never grants more than the list shows.
         if (not task["has_runtime"] and int(row[8] or 0) == 0
                 and int(row[6] or 0) > 0
                 and (row[7] or "") in TERMINAL_TASK_STATUSES):
@@ -185,7 +235,6 @@ def is_platform_admin(user: dict) -> bool:
 
 
 def _member_repo_keys(user_id: str) -> set[str]:
-    """Candidate repo keys of the repos the user manages, casefolded for matching."""
     if not user_id:
         return set()
     try:
@@ -201,7 +250,6 @@ def _member_repo_keys(user_id: str) -> set[str]:
 
 
 def _load_owned_credentials(vis: dict) -> None:
-    """Collect the caller's credential ids and device names for the engine anchor."""
     from src.kernel import db_registry as _dbreg
     if _dbreg.db_lock_held():
         _ctx = _dbreg.cursor_for("runtime")
@@ -224,12 +272,6 @@ def _load_owned_credentials(vis: dict) -> None:
 
 
 def load_user_visibility(user: dict) -> dict:
-    """Precompute the caller's task-read anchors once per request.
-
-    Detail guards and list filtering share this context so they evaluate the same
-    four anchors: platform admin, task owner, task-repo member, and owning engine
-    credential / device.
-    """
     user = user or {}
     vis = {
         "admin": is_platform_admin(user),
@@ -247,10 +289,6 @@ def load_user_visibility(user: dict) -> dict:
 
 
 def engine_visible(credential_id, host_name, vis: dict) -> bool:
-    """Engine anchor: the caller owns the credential or the local-engine device.
-
-    Single source for both per-task visibility and the whole-device view check.
-    """
     if vis.get("admin"):
         return True
     try:
@@ -266,12 +304,6 @@ def engine_visible(credential_id, host_name, vis: dict) -> bool:
 
 
 def task_visible(task: dict, vis: dict) -> bool:
-    """Task-read predicate shared by detail guards and list filtering.
-
-    `task` carries user_id / account / repo_key / runtime_credential_id / host_name.
-    Keeping list filtering and detail guarding on this predicate guarantees
-    list visible ⇒ detail readable.
-    """
     if vis.get("admin"):
         return True
     if _owner_matches(str(task.get("user_id") or ""), str(task.get("account") or ""),
@@ -289,13 +321,6 @@ def task_visible(task: dict, vis: dict) -> bool:
 
 
 def session_task_runtime_binding(user: dict) -> tuple[bool, int, str]:
-    """Worker session 的任务归属锚（token.session_key 即 agent_tasks.id）。
-
-    返回 `(is_worker, runtime_id, state)`：非 worker → `(False, 0, "not_worker")`；
-    worker 但会话未携带任务、任务行缺失、查询异常或任务尚未被设备认领 →
-    `(True, 0, <具体状态>)`，让拒绝路径能区分「未绑定」的成因；正常认领 →
-    `(True, rid, "ok")`。这是巡检在 worker 会话下读取任务/健康视图的归属锚。
-    """
     _api_auth_caps, _api_deps = _api_access_deps()
     if not _api_auth_caps.is_worker_session(user):
         return (False, 0, "not_worker")
@@ -320,14 +345,6 @@ def session_task_runtime_binding(user: dict) -> tuple[bool, int, str]:
 
 
 def ensure_session_runtime_read(user: dict, runtime_id: int) -> bool:
-    """把 worker 会话的只读视图收窄到其自身任务所在的 runtime。
-
-    返回 True 表示调用方是 worker 会话且目标 runtime 与会话一致（路由按整机视图
-    返回、跳过逐任务账户过滤）；非 worker 调用方返回 False，交由账户级可见性谓词
-    处理。worker 会话指向别的 runtime（或任务尚未被认领）→ 结构化 403，避免会话
-    token 读到他机任务；错误码区分「未绑定 runtime」与「跨 runtime」，并计入
-    模块既有的任务访问拒绝计数。
-    """
     is_worker, rid, state = session_task_runtime_binding(user)
     if not is_worker:
         return False
@@ -388,12 +405,6 @@ def ensure_task_access(task_id: str, credential_id: int) -> None:
             (task_id,),
         )
         trow = c.fetchone()
-        # [架构守护 3.0 · M6 整改] trow[4]（r.id IS NULL）区分「任务无 runtime 绑定」
-        # （无主池任务 runtime_id=0 / stale 回收 / runtime 行被删的悬空引用）与「真
-        # legacy 行（runtime 行在但 credential_id 空/0）」。owner 退化放行两态同口径
-        # （同账号均放行，跨账号均拒绝），但 legacy 指标只对后者计数——前者是状态
-        # 变迁噪声（任务多半是 queued 待领，正常上报不会走到这），计入会污染
-        # 「credential_id 空行回填清点」信号。
         _no_runtime_row = bool(trow[4]) if trow else False
         crow = None
         if trow:
@@ -403,16 +414,8 @@ def ensure_task_access(task_id: str, credential_id: int) -> None:
     if not trow:
         _deny(task_id, credential_id, "task_not_found")
     if crow is None:
-        # _require_credential 已保证 active 凭据；此分支为竞态/异常兜底，fail-closed
         _deny(task_id, credential_id, "credential_not_found")
     scope = (crow[0] or "").strip().lower() or "global"
-    # owner 对齐判定（与 scope 解耦计算，两条规则按需取用）：
-    # - 规则 4（legacy runtime owner 退化）：所有 scope 都可作归属锚；
-    # - 规则 3（同账号多设备）：Spec 明确仅 scope=user 才走 owner 锚。
-    # [PR #2326 审查修复 · Spec-3] 此前 same_owner 被收窄为 scope==user 才计算，
-    # 导致 global/repo scope 的 legacy 行无法走 owner 退化（按 cross_runtime 整体拒绝，
-    # 且 register upsert 键为 (credential_id,name)、legacy 行不会回填自愈）。
-    # 凭据 owner_name 由服务端派生自创建者登录名（create 不可选），不可伪造。
     owner_match = _owner_matches(trow[0] or "", trow[1] or "", crow[2] or "", crow[1] or "")
     same_owner = (scope == "user" and owner_match)
     runtime_cred_id = 0
@@ -421,22 +424,15 @@ def ensure_task_access(task_id: str, credential_id: int) -> None:
             runtime_cred_id = int(trow[3])
         except (ValueError, TypeError):
             runtime_cred_id = 0
-    # 2) runtime 锚：任务引擎绑定凭据 == 调用凭据
     if runtime_cred_id and runtime_cred_id == int(credential_id):
         return
-    # 4) 历史 runtime 无 credential_id（本机直连引擎 credential_id=0 / 历史空值行）
-    #    → owner 退化（同账号放行并计数，供回填；跨账号拒绝）。Spec 规则 4 不限定 scope。
     if not runtime_cred_id:
         if owner_match:
             _ensure_install()
-            # M6：真 legacy 行（credential_id 空且 runtime 行存在）才计数；
-            # 无 runtime 绑定行（r.id IS NULL）不计——那是状态变迁噪声不是回填信号。
             if not _no_runtime_row:
                 _inc_legacy()
             return
         _deny(task_id, credential_id, "cross_account")
-    # 3) 同账号多设备（scope=user）：本账号任一凭据可读本账号任务
     if same_owner:
         return
-    # 5) 其余拒绝：user scope 跨账号 / 非 user scope 跨 runtime
     _deny(task_id, credential_id, "cross_account" if scope == "user" else "cross_runtime")

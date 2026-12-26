@@ -1,11 +1,3 @@
-"""Issue #605：engine_select 派发决策可观测性测试。
-
-覆盖：
-- get_scene_pool_engine_ids 过滤留痕（dropped 引擎 + 原因进结构化日志）
-- pick_engine 决策日志（候选全集 + 每候选过滤原因 + 选中理由）
-- explain_engine_selection 取证口径（candidates[].reasons / selected / pool）
-- claim_by_tag 池名单不匹配跳过日志（Issue #605 取证关键缺口）
-"""
 import datetime
 import json
 import logging
@@ -20,7 +12,6 @@ from src.domains.runtime.engine import service
 
 @pytest.fixture(autouse=True)
 def _clean_tables(monkeypatch):
-    # pick_engine/explain 默认 plugin 模式会短路返回 0；legacy 断言需强制 legacy
     monkeypatch.setenv("GRAPE_PIPELINE_MODE", "legacy")
     with db_lock:
         c = db.cursor()
@@ -41,7 +32,6 @@ def _clean_tables(monkeypatch):
         c.execute("DELETE FROM user_repos")
         c.execute("DELETE FROM runtime_health_scores")
         db.commit()
-    # 清 claim 跳过日志去重缓存，避免跨用例污染
     service._pool_skip_log_cache.clear()
 
 
@@ -99,21 +89,17 @@ def _mk_scene(scene_id, agent_type, engine_ids, repo_key="owner/repo", user_id=1
 
 
 def _decision_records(caplog):
-    """收集 engine_select_decision 结构化日志记录。"""
     return [r.getMessage() for r in caplog.records
             if "engine_select_decision" in r.getMessage()]
 
 
 class TestPoolEngineIdsDecisionLog:
     def test_stale_heartbeat_engine_dropped_with_reason(self, caplog):
-        """Issue #605 场景：hermes 心跳过期 → 被过滤出广播名单且原因落日志。"""
         caplog.set_level(logging.INFO, logger="devops-bot")
         cid = _mk_cred("c-605")
-        # Issue #658 角色硬过滤后：健康引擎须与 vod 角色匹配（hermes），
-        # 心跳过期的换成不限角色的 codex（未知类型，零配置兼容）
         oc = _mk_engine("hermes", credential_id=cid)
         hermes = _mk_engine("codex", credential_id=cid,
-                            last_seen=_stale_ts(10000))  # 远古心跳（超 _RUNTIME_STALE_SECONDS）
+                            last_seen=_stale_ts(10000))
         _mk_scene("test-605-pool", "vod", [oc, hermes])
 
         pool = es.get_scene_pool_engine_ids("test-605-pool", "vod", repo_key="owner/repo", user_id=1)
@@ -145,10 +131,8 @@ class TestPoolEngineIdsDecisionLog:
 
 class TestPickEngineDecisionLog:
     def test_selected_logs_candidates_and_reason(self, caplog):
-        """健康引擎被选中 → 日志含候选全集、选中理由（scope/rule）。"""
         caplog.set_level(logging.INFO, logger="devops-bot")
         cid = _mk_cred("c-605c")
-        # Issue #658：agent_type 用 coding（opencode 默认角色集含 coding；vod 已不可派 opencode）
         oc = _mk_engine("opencode", credential_id=cid)
         hermes = _mk_engine("hermes", credential_id=cid,
                             last_seen=_stale_ts(10000))
@@ -165,7 +149,6 @@ class TestPickEngineDecisionLog:
         assert payload["result"] == "selected"
         assert payload["selected"] == oc
         assert "scope=" in payload["reason"]
-        # 候选全集必须含 hermes 且带过滤原因（否则 0 派发不可解释）
         cand = {c["rid"]: c for c in payload["candidates"]}
         assert hermes in cand
         assert cand[hermes]["reasons"], "hermes 被过滤但无原因 = 观测缺口回归"
@@ -182,9 +165,7 @@ class TestPickEngineDecisionLog:
 
 class TestExplainEngineSelection:
     def test_explain_returns_forensic_view(self):
-        """主控取证口径：candidates[].reasons / selected / pool 一应俱全。"""
         cid = _mk_cred("c-605d")
-        # Issue #658：agent_type 用 coding（vod 已不可派 opencode/codearts）
         oc = _mk_engine("opencode", credential_id=cid)
         hermes = _mk_engine("hermes", credential_id=cid,
                             last_seen=_stale_ts(10000))
@@ -208,11 +189,10 @@ class TestExplainEngineSelection:
 
 class TestClaimPoolSkipLog:
     def test_claim_by_tag_pool_mismatch_logged(self, caplog):
-        """Issue #605 关键缺口：引擎不在 pool 名单 → 跳过必须留痕（否则 hermes 0 派发无从解释）。"""
         caplog.set_level(logging.INFO, logger="devops-bot")
         cid = _mk_cred("c-605e")
         oc = _mk_engine("opencode", credential_id=cid)
-        hermes = _mk_engine("codex", credential_id=cid)  # Issue #658：名单外引擎用不限角色类型
+        hermes = _mk_engine("codex", credential_id=cid)
         with db_lock:
             c = db.cursor()
             c.execute(
@@ -227,12 +207,10 @@ class TestClaimPoolSkipLog:
         msgs = [r.getMessage() for r in caplog.records]
         assert any("claim pool filter" in m and "t-605" in m and str(hermes) in m for m in msgs), \
             f"pool 名单跳过未留痕: {msgs[-5:]}"
-        # 去重：重复 claim 轮询不刷屏
         caplog.clear()
         service.claim_by_tag("vod", hermes)
         again = [r.getMessage() for r in caplog.records if "claim pool filter" in r.getMessage()]
         assert again == []
 
-        # opencode 在名单内 → 正常认领（回归：观测改动不影响派发语义）
         task = service.claim_by_tag("coding", oc)
         assert task and task["id"] == "t-605"

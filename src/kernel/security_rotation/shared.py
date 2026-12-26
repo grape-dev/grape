@@ -1,4 +1,3 @@
-"""security_rotation.shared — split module (facade: src.kernel.security_rotation)."""
 from __future__ import annotations
 
 import copy
@@ -16,7 +15,6 @@ from . import hooks as _hooks
 
 
 def _leader_lock_key(config_path: str) -> str:
-    """leader 锁 key：DB 密钥环模式用固定 key；文件模式用配置真实路径 sha256。"""
     if _hooks.storage_is_db():
         return _LEADER_LOCK_PREFIX + "db"
     real = os.path.realpath(os.path.abspath(config_path))
@@ -24,13 +22,6 @@ def _leader_lock_key(config_path: str) -> str:
 
 
 def _leader_lock_ttl(policy: dict) -> int:
-    """leader 锁 TTL：覆盖本轮所有启用域的串行传播等待，下限 120s。
-
-    ``run_due_rotations`` 在 shared 模式下逐域 stage → 等待 → finalize，总等待约
-    ``启用域数 × propagation_seconds``；TTL 必须把该等待纳入，否则多域且传播时间
-    较长时锁会在本轮结束前过期，另一个实例可能并发进入。按启用域数保守放大；
-    额外 60s 覆盖读写/DB 抖动。
-    """
     propagation = max(0.0, float(policy.get("propagation_seconds", 0) or 0))
     domains = policy.get("domains") or {}
     enabled = sum(1 for name in DOMAINS
@@ -51,17 +42,15 @@ def _get_leader_local_lock(key: str) -> threading.Lock:
 
 
 def _is_port_not_bound(exc: Exception) -> bool:
-    """识别 kernel port 未绑定/装配不完整（含被包装成 RuntimeError/AttributeError 的文案）。"""
     try:
         from src.kernel.ports._base import PortNotBound
-    except Exception:  # noqa: BLE001 - 端口类型不可用时退回文案判断
-        PortNotBound = None  # type: ignore[assignment]
+    except Exception:
+        PortNotBound = None
     if PortNotBound is not None and isinstance(exc, PortNotBound):
         return True
     text = str(exc or "")
     if "kernel port" in text and "is not bound" in text:
         return True
-    # contracts_wiring Aggregate 解析不到符号：端口候选未装配/依赖缺失，同属装配错误
     return "not found in any port candidate" in text
 
 
@@ -82,11 +71,6 @@ def _no_leader_meta(*, required: bool = False, key: str | None = None,
 
 @contextmanager
 def _leader_lease(config_path: str, policy: dict):
-    """shared 模式 leader 会话：本机线程锁 + 跨实例 DB 锁。
-
-    抢不到/DB 异常按 fail-safe 跳过（只告警）；但 kernel port 未绑定属于装配
-    /调用路径错误，必须抛 RotationError（不得伪装成 leader busy 静默成功）。
-    """
     key = _leader_lock_key(config_path)
     ttl = _leader_lock_ttl(policy)
     meta = _no_leader_meta(required=True, key=key, ttl=ttl)
@@ -103,7 +87,7 @@ def _leader_lease(config_path: str, policy: dict):
         acquired = False
         try:
             acquired = bool(_hooks.acquire_lock(key, ttl=ttl))
-        except Exception as e:  # noqa: BLE001 - DB 故障 fail-safe；PortNotBound 属装配错误
+        except Exception as e:
             if _is_port_not_bound(e):
                 meta["error"] = f"kernel port unbound: {e}"
                 log.error(
@@ -127,7 +111,7 @@ def _leader_lease(config_path: str, policy: dict):
             try:
                 _hooks.release_lock(key)
                 meta["released"] = True
-            except Exception as e:  # noqa: BLE001 - 锁到期自动释放
+            except Exception as e:
                 meta["error"] = f"release failed: {type(e).__name__}: {e}"
                 log.warning(f"security rotation: leader lock release failed for {key}: {e}")
     finally:
@@ -136,10 +120,6 @@ def _leader_lease(config_path: str, policy: dict):
 
 def _shared_execute_domain(path: str, domain: str, now: datetime, policy: dict,
                            op: str, *, dry_run: bool = False) -> dict:
-    """在 leader 已持有（非 dry-run）前提下执行单域 shared 自动/手动/prune。
-
-    dry_run 不写、不等待、不加锁；仅读文件并输出阶段计划。
-    """
     propagation = float(policy["propagation_seconds"])
     if dry_run:
         cfg, exists = _hooks.read_config(path)
@@ -205,7 +185,6 @@ def _shared_execute_domain(path: str, domain: str, now: datetime, policy: dict,
         stage_info = dict(info)
         _validate_write_config(work, [domain])
         _stage_backup, stage_reload = _write_config_atomic(path, work)
-    # 阶段1 已落盘；释放文件锁、继续持有 leader，等待传播。
     _hooks.sleep(propagation)
     finalize_at = now + timedelta(seconds=propagation)
     with _file_lock(path):

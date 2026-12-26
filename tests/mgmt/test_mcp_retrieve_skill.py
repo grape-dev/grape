@@ -1,11 +1,3 @@
-"""端到端验证华为云技能包 MCP retrieveSkill 修复。
-
-验证修改的文件：/opt/grape/.codeartsdoer/huaweicloud-plugins/src/tools.mjs
-修改内容：retrieveSkill 函数支持子技能包结构（references/<name>/SKILL.md）。
-
-测试通过 subprocess 调用 MCP server 的 JSON-RPC stdio 接口，
-不依赖任何 JS 测试框架。
-"""
 import json
 import subprocess
 import os
@@ -23,7 +15,6 @@ INIT_MSG = json.dumps({
 
 
 def _mcp_call(skill_name: str) -> dict:
-    """Call huaweicloud_retrieve_skill via raw MCP stdio JSON-RPC."""
     call_msg = json.dumps({
         "jsonrpc": "2.0", "id": 2, "method": "tools/call",
         "params": {
@@ -51,7 +42,6 @@ def _mcp_call(skill_name: str) -> dict:
 
 
 class TestRetrieveSkillPack:
-    """父技能包 huawei-cloud 必须可检索。"""
 
     def test_parent_pack_retrievable(self):
         result = _mcp_call("huawei-cloud")
@@ -61,7 +51,6 @@ class TestRetrieveSkillPack:
 
 
 class TestRetrieveSubSkill:
-    """子技能（在 references/<name>/SKILL.md 下）必须可检索。"""
 
     def test_huawei_ecs(self):
         result = _mcp_call("huawei-ecs")
@@ -93,7 +82,6 @@ class TestRetrieveSubSkill:
 
 
 class TestRetrieveNonexistent:
-    """不存在的技能应该报错并列出可用技能。"""
 
     def test_nonexistent_returns_error_with_available(self):
         result = _mcp_call("nonexistent-skill")
@@ -103,12 +91,8 @@ class TestRetrieveNonexistent:
 
 
 class TestNoEISDIR:
-    """父技能包的 references/ 含子目录时不能报 EISDIR（回归保护）。"""
 
     def test_parent_pack_no_eisdir(self):
-        """修复前 retrieveSkill('huawei-cloud') 会 EISDIR 报错，因为
-        references/ 下全是子目录，readFileSync 读不了目录。"""
         result = _mcp_call("huawei-cloud")
-        # 不应该有 error 字段（ok=True 即可证明没有 EISDIR）
         assert result["ok"] is True
         assert "EISDIR" not in result.get("error", "")

@@ -1,10 +1,3 @@
-"""P1 验收：QA 门禁（#1739）落到 arch 布局后的行为契约。
-
-只驱动真实函数（classify_qa_conclusion / qa_gate_check / _review_pass /
-finalize_issue_to_pending_review），造数走真实表结构与 session_store 接口。
-
-跑法（仓库根目录）：PYTHONPATH=. python -m pytest -q tests/runtime/test_port_qa_gate_p1_acceptance.py
-"""
 import os
 
 import pytest
@@ -12,8 +5,8 @@ import pytest
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.api.db_setup import init_database  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.api.db_setup import init_database
+from src.kernel.session_manager import db, db_lock
 
 REPO = "gitcode:acme/port-p1"
 NUM = 3001
@@ -76,7 +69,6 @@ QA_PASS_TEXT = "报告 QA 8/8 通过放行（13-20 全 PASS；LLM 叙事复核�
 
 class TestQaGatePorted:
     def test_classification_contract(self):
-        """判定契约：本批 #1963 修的正/反向样本在 arch 树上同样成立。"""
         from src.domains.runtime.qa_gate import classify_qa_conclusion
         assert classify_qa_conclusion("completed", QA_PASS_TEXT) == "pass"
         assert classify_qa_conclusion("completed", QA_FAIL_TEXT) == "fail"
@@ -99,7 +91,6 @@ class TestQaGatePorted:
         assert info["blocked"] is False and info["conclusion"] == "pass", info
 
     def test_review_pass_refuses_done_for_agents(self):
-        """人工闸：agent 的 target=done 一律拒绝（不论 QA 结论），issue 不得 completed。"""
         _reset(stage="pending_review")
         _seed_events(ALL_COMPLETED, qa_result=QA_FAIL_TEXT)
         from src.domains.runtime.issues_center import _review_pass
@@ -109,16 +100,10 @@ class TestQaGatePorted:
         assert (row[0] or "") != "completed", row
 
     def test_complete_issue_done_removed_from_surface(self):
-        """人工闸：`_complete_issue_done` 已下线（无终态调用方），模块里不应再有它。"""
         from src.domains.runtime import issues_center as ic
         assert not hasattr(ic, "_complete_issue_done")
 
     def test_auto_finalize_blocked_moves_to_pending_review(self):
-        """接线点 finalize：#1739 拦截后必须落 pending_review（#1963 层 3）。
-
-        前提：完成的 agent 必须是自己所在流水线的末节点（arch 默认场景末节点 = sre），
-        否则会先返回 noop:not_last_node 到不了门禁。
-        """
         _reset(stage="sre")
         _seed_events(ALL_COMPLETED, qa_result=QA_FAIL_TEXT)
         from src.domains.runtime.issues_center import finalize_issue_to_pending_review
@@ -128,7 +113,6 @@ class TestQaGatePorted:
         assert (row[0] or "") != "completed", row
 
     def test_gate_open_when_no_qa_event(self):
-        """场景有 qa 节点但没有 qa 事件 → 门禁不阻断（fail-open，不误伤存量卡）。"""
         _reset(stage="sre")
         _seed_events({"vod": "completed", "issue": "completed", "coding": "completed"})
         from src.domains.runtime.qa_gate import qa_gate_check

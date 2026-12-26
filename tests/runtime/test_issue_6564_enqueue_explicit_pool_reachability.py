@@ -1,16 +1,3 @@
-"""Issue #6564：显式引擎集合入队前的物理可达性预检短路。
-
-事故形状：`runtime_id=0` + `pool_engine_ids` 非空的显式集合任务绕开 #4443 的 broadcast
-池闸门（`queue_starve.should_gate` 只认 runtime_id=0 + pool_tag，从不校验集合成员）。
-集合内全部引擎物理不可达时任务仍落 queued，靠 claimer sweep 的 120s/900s 窗口收敛，
-生产实测同一 sweep tick 批量终态（183s~2333s）。
-
-覆盖 Spec W6 验收：
-1. 健康分达标但物理不可达（心跳过期）→ 秒级离开无限空转（瞬时桶停放退避），不等 120s/900s；
-2. 健康分不达标且物理不可达（无对应标签能力=永久桶）→ 秒级判死；
-3. 集合内任一可达 → 不误判全部不可用，保持 queued 由 claim 派发；
-4. 预检探测异常 → fail-open，保持 queued，不因探测故障判死。
-"""
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -110,12 +97,11 @@ def _records(errors_text: str) -> list:
     try:
         v = json.loads(errors_text or "")
         return v if isinstance(v, list) else []
-    except Exception:  # noqa: BLE001 - 非 JSON errors 视为无结构化记录
+    except Exception:
         return []
 
 
 def test_stale_heartbeat_parks_instead_of_long_queued(monkeypatch):
-    """健康分达标（healthy=1）但心跳过期=物理不可达（瞬时桶）→ 入队即停放退避。"""
     monkeypatch.setenv("GRAPE_DISPATCH_TRANSIENT_RETRY_MAX", "3")
     _mk_cred()
     _mk_engine(RT, healthy=1, tag="sre", seen_seconds_ago=600)
@@ -132,7 +118,6 @@ def test_stale_heartbeat_parks_instead_of_long_queued(monkeypatch):
 
 
 def test_no_tag_physical_unreachable_fails_immediately():
-    """永久桶（无对应标签能力）→ 入队即判死，文案复用显式集合逐引擎桶。"""
     _mk_cred()
     _mk_engine(RT, healthy=1, tag="other")
     _mk_event(656402)
@@ -157,7 +142,6 @@ def test_no_tag_physical_unreachable_fails_immediately():
 
 
 def test_offline_unhealthy_all_dead_parks(monkeypatch):
-    """status=offline 且 healthy=0（全灭）→ 离线瞬时桶，秒级停放退避而非长期空转。"""
     monkeypatch.setenv("GRAPE_DISPATCH_TRANSIENT_RETRY_MAX", "3")
     _mk_cred()
     _mk_engine(RT, status="offline", healthy=0, tag="sre", seen_seconds_ago=600)
@@ -174,7 +158,6 @@ def test_offline_unhealthy_all_dead_parks(monkeypatch):
 
 
 def test_any_reachable_is_not_misjudged():
-    """集合内任一可达 → 不误判全部不可用，任务保持 queued 等 claim。"""
     _mk_cred()
     _mk_engine(RT, status="offline", healthy=0, tag="sre", seen_seconds_ago=600)
     _mk_engine(RT + 1, healthy=1, tag="sre", seen_seconds_ago=5)
@@ -188,7 +171,6 @@ def test_any_reachable_is_not_misjudged():
 
 
 def test_unhealthy_no_tag_keeps_original_transient_path(monkeypatch):
-    """健康分不达标且物理不可达（无对应标签能力）→ 原 #5098 瞬时桶不变，不得判死。"""
     monkeypatch.setenv("GRAPE_DISPATCH_TRANSIENT_RETRY_MAX", "3")
     _mk_cred()
     _mk_engine(RT, status="online", healthy=0, tag="other", seen_seconds_ago=5)
@@ -205,7 +187,6 @@ def test_unhealthy_no_tag_keeps_original_transient_path(monkeypatch):
 
 
 def test_probe_exception_is_fail_open(monkeypatch):
-    """预检整体抛错 → fail-open，跳过下游广播池闸门保持 queued（不因探测故障判死）。"""
     from src.domains.runtime.engine import service as svc
 
     def _boom(*a, **kw):
@@ -213,7 +194,6 @@ def test_probe_exception_is_fail_open(monkeypatch):
 
     monkeypatch.setattr(svc, "_check_pool_engines_reachable", _boom)
     _mk_cred()
-    # broadcast_enabled=0：若误走广播池闸门，该引擎对该池不可用会被判死/停放。
     _mk_engine(RT, healthy=1, tag="sre", seen_seconds_ago=5, broadcast_enabled=0)
     _mk_event(656404)
 
@@ -226,7 +206,6 @@ def test_probe_exception_is_fail_open(monkeypatch):
 
 
 def test_engine_facts_none_is_fail_open(monkeypatch):
-    """行存在但取数失败（_engine_facts 返回 None）→ fail-open，不写停放、不消耗重试。"""
     from src.domains.runtime.engine import service as svc
 
     monkeypatch.setattr(svc, "_engine_facts", lambda *a, **kw: None)
@@ -243,7 +222,6 @@ def test_engine_facts_none_is_fail_open(monkeypatch):
 
 
 def test_engine_facts_none_and_missing_row_still_kills(monkeypatch):
-    """行确实缺失（_engine_facts 返回 None 且查无行）→ 维持 engine_missing 永久判死。"""
     from src.domains.runtime.engine import service as svc
 
     monkeypatch.setattr(svc, "_engine_facts", lambda *a, **kw: None)
@@ -258,7 +236,6 @@ def test_engine_facts_none_and_missing_row_still_kills(monkeypatch):
 
 
 def test_engine_facts_probe_error_is_fail_open(monkeypatch):
-    """逐引擎事实探测抛错 → 不可断言全灭，skip 闸门保持 queued 且不记 offline。"""
     from src.domains.runtime.engine import service as svc
     from src.domains.runtime.engine import queue_starve as qs
 

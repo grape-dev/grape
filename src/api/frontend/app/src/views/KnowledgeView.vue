@@ -700,16 +700,17 @@ import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import { toRole, toLegacy, agentText } from '../lib/roles.js'
 
 const G = globalThis
 
 const AGENT_TYPES = [
   { value: '', label_key: 'agent_all', desc_key: '' },
-  { value: 'vod', label: 'VOD', desc_key: 'agent_desc_vod' },
-  { value: 'issue', label: 'Issue', desc_key: 'agent_desc_issue' },
-  { value: 'coding', label: 'Coding', desc_key: 'agent_desc_coding' },
-  { value: 'qa', label: 'QA', desc_key: 'agent_desc_qa' },
-  { value: 'sre', label: 'SRE', desc_key: 'agent_desc_sre' },
+  { value: 'aligner', label: 'VOD', desc_key: 'agent_desc_vod' },
+  { value: 'planner', label: 'Issue', desc_key: 'agent_desc_issue' },
+  { value: 'generator', label: 'Coding', desc_key: 'agent_desc_coding' },
+  { value: 'validator', label: 'QA', desc_key: 'agent_desc_qa' },
+  { value: 'releaser', label: 'SRE', desc_key: 'agent_desc_sre' },
   { value: 'chat', label: 'Chat', desc_key: 'agent_desc_chat' },
 ]
 
@@ -738,10 +739,17 @@ const total = ref(0)
 const detail = ref(null)
 const agentTypes = computed(function () {
   return AGENT_TYPES.map(function (a) {
+    if (!a.value) {
+      return { value: '', label: t(a.label_key), desc: '' }
+    }
+    const role = toRole(a.value)
+    const translate = function (key) {
+      return G.I18N.t(key)
+    }
     return {
-      value: a.value,
-      label: a.label_key ? t(a.label_key) : a.label || a.value,
-      desc: a.desc_key ? t(a.desc_key) : '',
+      value: role,
+      label: agentText(translate, role, 'name') || a.label || role,
+      desc: agentText(translate, role, 'desc') || (a.desc_key ? t(a.desc_key) : ''),
     }
   })
 })
@@ -954,8 +962,9 @@ function agentNames(k) {
   return k.refs
     .filter((r) => r.agent_type !== '' && r.scene_id === '' && r.enabled)
     .map((r) => {
-      const at = AGENT_TYPES.find((a) => a.value === r.agent_type)
-      return at ? at.label : r.agent_type
+      const role = toRole(r.agent_type)
+      const at = agentTypes.value.find((a) => a.value === role)
+      return at ? at.label : role
     })
 }
 function sceneNames(k) {
@@ -1019,17 +1028,21 @@ async function refreshDetailFull() {
 // ── agent ref ops ──
 function isAgentSelected(agentType) {
   if (!detail.value || !detail.value.refs) return false
-  return detail.value.refs.some((r) => r.agent_type === agentType && r.scene_id === '' && r.enabled)
+  const role = toRole(agentType)
+  return detail.value.refs.some(
+    (r) => toRole(r.agent_type) === role && r.scene_id === '' && r.enabled
+  )
 }
 async function toggleAgentRef(agentType) {
   if (submitting.value) return
   submitting.value = true
-  pendingAgentType.value = agentType
+  pendingAgentType.value = toRole(agentType)
   try {
     const kid = detail.value.id
-    if (isAgentSelected(agentType)) {
+    const role = toRole(agentType)
+    if (isAgentSelected(role)) {
       const r = detail.value.refs.find(
-        (x) => x.agent_type === agentType && x.scene_id === '' && x.enabled
+        (x) => toRole(x.agent_type) === role && x.scene_id === '' && x.enabled
       )
       if (r) {
         await G.API.del('/knowledge/ref/' + r.id, 15000)
@@ -1039,7 +1052,7 @@ async function toggleAgentRef(agentType) {
     } else {
       await G.API.post(
         '/knowledge/' + kid + '/refs/batch',
-        { scene_ids: [], agent_types: [agentType] },
+        { scene_ids: [], agent_types: [toLegacy(role)] },
         15000
       )
       await refreshDetailFull()
@@ -1400,7 +1413,7 @@ async function saveCreate() {
         description: createForm.value.description || '',
         name: createForm.value.name.trim(),
         scene_ids: createForm.value.sceneSelected,
-        agent_types: createForm.value.agentSelected,
+        agent_types: createForm.value.agentSelected.map(toLegacy),
       },
       15000
     )

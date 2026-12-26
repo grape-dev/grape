@@ -1,14 +1,3 @@
-"""Issue #5981：PR 审查派发锚点与 pulls head 竞态。
-
-覆盖验收口径：
-1. 执行前以 `pulls get` 的 head 为准核对 env/worktree 锚点，不一致时刷新 worktree
-   并同步 env 锚点后继续（锚点 = 执行时 pulls head）；
-2. head 漂移自动重派一次（上限一次，防活锁）；
-3. 兜底无法对齐时不产出 finding，PR 回帖注明期望锚点 sha 与实际 pulls head sha；
-4. 入队/执行/重派链路记录锚点与漂移事件（可观测）。
-
-跑法：``python3 -m pytest -q tests/runtime/test_issue_5981_review_anchor_drift.py``
-"""
 from __future__ import annotations
 
 import subprocess
@@ -56,7 +45,6 @@ def _head(wt):
     return repogit.worktree_head_sha(wt)
 
 
-# ---------------------------------------------------------------- 纯函数判定
 
 
 def test_evaluate_anchor_detects_drift():
@@ -84,17 +72,14 @@ def test_sync_env_anchor_updates_review_head_sha():
     assert env["GRAPE_REVIEW_HEAD_SHA"] == "b" * 40
     assert env["GRAPE_REVIEW_HEAD_REF"] == "feat/issue-5981"
     assert changed == {"previous": "a" * 40, "live": "b" * 40}
-    # 未对齐的 delivery_info 不得写进 env（避免 env 声称 X、工作区实际 Y）
     env2 = {"GRAPE_REVIEW_HEAD_SHA": "a" * 40}
     assert review_anchor.sync_env_anchor(env2, {"aligned": False, "sha": "b" * 40}) == {}
     assert env2["GRAPE_REVIEW_HEAD_SHA"] == "a" * 40
 
 
-# ---------------------------------------------------------------- 执行前刷新锚点
 
 
 def test_execution_refreshes_anchor_to_live_head(src_repo, monkeypatch):
-    """入队锚点落后于执行时 pulls head → 工作区/交付 env 刷新到 live head 并记录漂移。"""
     init_sha = _git(["rev-parse", "HEAD"], str(src_repo)).stdout.strip()
     _state = {"sha": init_sha}
     monkeypatch.setattr(repogit, "resolve_pr_head_from_api",
@@ -150,11 +135,9 @@ def test_aligned_anchor_does_not_record_drift(src_repo, monkeypatch):
     assert review_anchor.OBS_KEY_ANCHOR_DRIFT not in recorded
 
 
-# ---------------------------------------------------------------- 自动重派一次 + 兜底
 
 
 def test_drift_retry_second_live_head_realigns_successfully(src_repo, monkeypatch):
-    """首次取到不可达 sha、重试时取到新的 live head → 重试对齐成功并记录观测。"""
     init_sha = _git(["rev-parse", "HEAD"], str(src_repo)).stdout.strip()
     repogit.ensure_issue_worktree(RK, "qa", ISSUE, delivery_sha=init_sha)
     live_sha = _commit(src_repo, "b.txt", "v2\n")
@@ -222,11 +205,9 @@ def test_drift_unrecoverable_retries_once_then_raises_fallback(
     assert redispatch and redispatch["attempt"] == 1
 
 
-# ---------------------------------------------------------------- 序列化同构 / 兜底回帖
 
 
 def test_baseline_error_anchor_round_trips_to_dict():
-    """#4023：带锚点信息的 str(err) 与 to_dict() 必须可往返同构。"""
     err = repogit.WorkspaceBaselineError(
         "5981", "/w", "init-sha", "live-sha", None, None,
         "delivery_head_unrefreshable",
@@ -286,7 +267,6 @@ def test_fallback_comment_resolves_bot_token_when_empty(monkeypatch):
 
 
 def test_post_result_to_pr_resolves_bot_token_before_empty_check(monkeypatch):
-    """real _post_result_to_pr：token 为空但可解析 bot 身份 → 仍须回帖。"""
     from src.domains.runtime.pipeline import event_pipeline as ep
 
     monkeypatch.setattr("src.kernel.token_service.get_bot_identity_token",

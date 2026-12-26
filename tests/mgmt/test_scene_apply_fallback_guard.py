@@ -1,16 +1,3 @@
-"""回归测试：场景标识/默认场景两个写路径不得静默错配。
-
-背景（grape-kit × 宿主测试报告 P3/P4/P5）：
-- `POST /api/scenes/apply/{owner}/{repo}` 在 scene_id 未命中时，get_pipeline_config 会回落到
-  pipelines.json 的 default（带 fallback=True）。此前 apply_scene 不看这个标记，于是传市场
-  数字 id（如 "41"）或拼错的名字都会 200「场景 '通用开发' 已应用」，把 default 的节点技能与
-  引擎绑定写进仓库——调用方以为切了 A 场景，实际被改成 default，且响应体毫无提示。
-- 平台此前没有任何通用端点能写 managed_repos.dev_scene（只有模板建仓/组织供给/悬空清理写）。
-  「应用市场场景」只创建副本，「scenes/apply」只写节点绑定，于是 WebUI 与各宿主工具都无法
-  完成「切换仓库默认场景」，新单仍走旧场景。新增 PUT /api/repos/{owner}/{repo}/default-scene。
-
-本测试只覆盖契约判定，不触碰真实 DB：DB 访问点全部 monkeypatch。
-"""
 import pytest
 from fastapi import HTTPException
 
@@ -19,18 +6,14 @@ from src.domains.mgmt.routes import scenes as scenes_route
 from src.domains.mgmt.routes.scenes import ApplySceneRequest
 
 
-# ── apply_scene：拒绝静默回退 ────────────────────────────────────────────────
 
 
 @pytest.fixture(autouse=True)
 def _repo_access_allowed(monkeypatch):
-    """QA round-7 F1：新写端点已挂 check_repo_access 仓库鉴权——测试用户非仓库托管人，
-    真实实现会抛 unhosted 403。mock 为「鉴权通过」，各用例专注场景语义本身。"""
     monkeypatch.setattr("src.api.deps.check_repo_access", lambda user, repo_key: None)
 
 
 def test_apply_scene_rejects_silent_default_fallback(monkeypatch):
-    """未命中的 scene_id 必须 404，且把仓内可用 scene_id 一并返回。"""
     monkeypatch.setattr(
         "src.domains.mgmt.pipeline_config.get_pipeline_config",
         lambda sid, repo_key="", **kw: {
@@ -53,7 +36,6 @@ def test_apply_scene_rejects_silent_default_fallback(monkeypatch):
 
 
 def test_apply_scene_allows_exact_match(monkeypatch):
-    """精确命中的场景（fallback 缺省）继续走应用流程，不被新护栏误伤。"""
     applied = {}
 
     monkeypatch.setattr(
@@ -82,7 +64,6 @@ def test_apply_scene_allows_exact_match(monkeypatch):
         def __enter__(self): return self
         def __exit__(self, *a): return False
 
-    # 函数体内的 import 走这些模块属性，必须打在源模块上
     monkeypatch.setattr("src.kernel.session_manager.db", _FakeDb())
     monkeypatch.setattr("src.kernel.session_manager.db_lock", _FakeLock())
     monkeypatch.setattr("src.api.session_store.upsert_agent_session",
@@ -100,7 +81,6 @@ def test_apply_scene_allows_exact_match(monkeypatch):
     assert out.get("updated") == 1
 
 
-# ── default-scene：写 dev_scene 的显式入口 ──────────────────────────────────
 
 def _stub_default_scene(monkeypatch, *, exists, readback):
     import src.domains.mgmt.pipeline_config as pc
@@ -118,7 +98,6 @@ def _stub_default_scene(monkeypatch, *, exists, readback):
 
 
 def test_default_scene_rejects_foreign_scene(monkeypatch):
-    """不属于本仓库的场景（含市场数字 id）→ 404 + 可用 scene_ids，不落库。"""
     writes = _stub_default_scene(monkeypatch, exists=lambda sid: False, readback="")
 
     with pytest.raises(HTTPException) as ei:
@@ -143,7 +122,6 @@ def test_default_scene_writes_and_reads_back(monkeypatch):
 
 
 def test_default_scene_readback_mismatch_is_error(monkeypatch):
-    """写后回读不一致（仓库行缺失等）→ 500，不谎报成功。"""
     _stub_default_scene(monkeypatch, exists=lambda sid: True, readback="")
 
     with pytest.raises(HTTPException) as ei:
@@ -155,7 +133,6 @@ def test_default_scene_readback_mismatch_is_error(monkeypatch):
 
 
 def test_default_scene_empty_clears(monkeypatch):
-    """空串 = 清空默认场景（回落智能推荐）。"""
     writes = _stub_default_scene(monkeypatch, exists=lambda sid: False, readback="")
 
     out = repos_route.set_default_scene("o", "r", repos_route.SetDefaultSceneBody(scene_id=""), {"id": 1})
@@ -163,10 +140,6 @@ def test_default_scene_empty_clears(monkeypatch):
     assert writes == [("gitcode:o/r", "")]
     assert "已清空" in out["message"]
 
-# ── 场景复制：不得把 create_custom_scene 不接受的入参传进去（宿主实测 C5） ──────────
-# 现象：复制场景必 500（"create_custom_scene() got an unexpected keyword argument
-# 'advanced_options'"）；TypeError 被 copy 路由的 except 捕获后包成 500。
-# 这里用静态检查守住「调用参数 ⊆ 函数签名」，成本低且能拦住同类回归。
 
 def _create_custom_scene_params() -> set:
     import ast
@@ -192,14 +165,12 @@ def test_create_custom_scene_calls_pass_only_real_params():
 
 
 def test_copy_scene_route_reports_advanced_options_not_copied():
-    """复制响应必须显式说明高级选项未复制（避免副本「看起来一样、变量没带过来」）。"""
     src = open("src/domains/mgmt/routes/scenes.py", encoding="utf-8").read()
     assert "advanced_options_copied" in src
     assert "advanced_options_not_copied" in src
     assert "高级选项未随副本复制" in src
 
 
-# ── C3 定案（评审）：高级选项只挂仓库级场景副本，404 文案必须给出可执行路径 ──────
 
 def test_advanced_options_404_explains_scope(monkeypatch):
     from src.domains.mgmt.routes import scenes as sr
@@ -219,20 +190,17 @@ def test_advanced_options_404_explains_scope(monkeypatch):
     assert ei.value.detail["scene_ids"] == ["custom-abc123"]
 
 
-# ── C4：创建场景接受 body.repo（query 优先，body 兜底） ──────────────────────
 
 def test_create_scene_body_accepts_repo_field():
     from src.domains.mgmt.routes.scenes import CreateSceneRequest
     body = CreateSceneRequest(name="x", repo="o/r")
     assert body.repo == "o/r", "repo 必须能从 body 传（宿主实测：放 body 被忽略则报「需要先选择仓库」）"
-    # query 为空时才用 body 兜底：函数里顺序是 repo → body.repo → app_current_repo
     src = open("src/domains/mgmt/routes/scenes.py", encoding="utf-8").read()
     idx_repo = src.index("def create_scene(")
     seg = src[idx_repo: idx_repo + 2000]
     assert "getattr(body, \"repo\", \"\")" in seg, "create_scene 必须读 body.repo 兜底"
 
 
-# ── D5：节点级换技能（只动目标节点 + 三条校验 + 写后回读） ──────────────────
 
 def test_set_scene_node_skill_updates_only_target_node(monkeypatch):
     from src.domains.mgmt.routes import scenes as sr
@@ -287,12 +255,10 @@ def test_set_scene_node_skill_rejects_unknown_scene_node_and_skill(monkeypatch):
                         lambda repo_key="": [{"id": "custom-abc"}])
     monkeypatch.setattr(sr._rt_scenes, "skills_by_ids", lambda ids: [])
 
-    # 节点不存在 → 404 + 可用节点 id
     with pytest.raises(HTTPException) as e1:
         sr.set_scene_node_skill("custom-abc", "sre", sr.SceneNodeSkillBody(skill_id=1), {"id": 1}, repo="o/r")
     assert e1.value.status_code == 404 and e1.value.detail["node_ids"] == ["vod"]
 
-    # 技能不存在 → 404
     with pytest.raises(HTTPException) as e2:
         sr.set_scene_node_skill("custom-abc", "vod", sr.SceneNodeSkillBody(skill_id=99999), {"id": 1}, repo="o/r")
     assert e2.value.status_code == 404 and "不存在或已停用" in e2.value.detail["message"]

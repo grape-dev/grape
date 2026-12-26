@@ -1,11 +1,3 @@
-"""P2 服务接口补齐（N1–N13）契约与行为测试。
-
-覆盖：
-  · 契约面：RuntimeService / MgmtService 的 N1–N10 方法在 Local/Remote 两侧都已实现；
-  · 挂载面：mgmt 只挂**只读白名单 + xwrite/apply**（方案 §D5，取代"mgmt 完全不开放"）；
-  · 行为面：端点函数直调（绕过服务令牌）返回稳定结构；N5 拒绝未登记 namespace；
-    N13 拒绝未登记 action 与缺失幂等键。
-"""
 from __future__ import annotations
 
 import asyncio
@@ -15,17 +7,16 @@ import sys
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 
-from fastapi import FastAPI  # noqa: E402
+from fastapi import FastAPI
 
-from src.api.server_common import attach_internal_routes  # noqa: E402
-from src.domains.contracts.local.mgmt_local import MgmtServiceLocal  # noqa: E402
-from src.domains.contracts.local.runtime_local import RuntimeServiceLocal  # noqa: E402
-from src.domains.contracts.mgmt_service import MgmtService  # noqa: E402
-from src.domains.contracts.remote.mgmt_remote import MgmtServiceRemote  # noqa: E402
-from src.domains.contracts.remote.runtime_remote import RuntimeServiceRemote  # noqa: E402
-from src.domains.contracts.runtime_service import RuntimeService  # noqa: E402
+from src.api.server_common import attach_internal_routes
+from src.domains.contracts.local.mgmt_local import MgmtServiceLocal
+from src.domains.contracts.local.runtime_local import RuntimeServiceLocal
+from src.domains.contracts.mgmt_service import MgmtService
+from src.domains.contracts.remote.mgmt_remote import MgmtServiceRemote
+from src.domains.contracts.remote.runtime_remote import RuntimeServiceRemote
+from src.domains.contracts.runtime_service import RuntimeService
 
-# mgmt 只读白名单（新增条目必须改这里 + 评审；路径已归一化 {x:path} → {x}）
 MGMT_READONLY_WHITELIST = {
     ("/internal/repos/{repo_key}/webhook-config", "GET"),
     ("/internal/repos/{repo_key}/bot-config", "GET"),
@@ -148,7 +139,6 @@ def test_xwrite_apply_is_idempotent_for_registered_action():
     if first["status"] == "applied":
         assert second["status"] == "duplicate"
     else:
-        # sqlite 测试库无 runtime 自有 DSN 时必须是可解释的失败/拒绝，而非静默成功
         assert first["status"] in ("rejected", "failed"), first
 
 

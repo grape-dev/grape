@@ -1,8 +1,3 @@
-"""Issue #6727：错误族修复 PR 滞留巡检（只读）+ 复发判定。
-
-夹具复刻生产 5 PR 家族：#3451（dev←dev-ljt 出口）与四个 base=dev-ljt 的子 PR，
-覆盖父/子归并、晋升单列、阻塞码、复发命中、幂等重跑一致、无写副作用。
-"""
 import json
 import os
 import sys
@@ -65,7 +60,6 @@ def _insert(pr, event_type, payload, created_at, issue_id):
 
 
 def _family():
-    """生产族夹具：#3451 出口 + 四个子 PR + 一个终态 PR + 一个新鲜无阻塞 PR。"""
     _insert(3451, "pull_request_opened", {
         "pr_number": 3451,
         "base": {"ref": "dev"}, "head": {"ref": "dev-ljt"},
@@ -219,7 +213,6 @@ def test_routes_end_to_end():
 
 
 def test_standalone_pr_without_exit_alerts_individually():
-    """base 分支没有在途出口 PR → 回退逐 PR 告警（超阈值且带非年龄阻塞码）。"""
     _insert(3800, "pull_request_opened", {
         "pr_number": 3800,
         "base": {"ref": "weekly-999"}, "head": {"ref": "feat/issue-3800"},
@@ -235,7 +228,6 @@ def test_standalone_pr_without_exit_alerts_individually():
 
 
 def test_long_stuck_pr_keeps_full_age_and_recurrence():
-    """只有 opened 事件的长期滞留 PR 仍在表内：年龄按首见算满，复发判定命中。"""
     from src.domains.insight.observability import pr_family
     _insert(3820, "pull_request_opened", {
         "pr_number": 3820,
@@ -253,7 +245,6 @@ def test_long_stuck_pr_keeps_full_age_and_recurrence():
 
 
 def test_scan_failure_surfaces_instead_of_empty_table(monkeypatch):
-    """取数失败不能被吞成健康空表：巡检上抛，路由 500。"""
     from fastapi.testclient import TestClient
     from src.api.deps import require_org_member
     from src.api.main import app
@@ -275,7 +266,6 @@ def test_scan_failure_surfaces_instead_of_empty_table(monkeypatch):
 
 
 def test_lifecycle_scan_keeps_global_newest_across_chunks(monkeypatch):
-    """分块各自 LIMIT 后必须合并重排再截断：limit=2 时返回全局最新两条而非每块两条。"""
     from src.domains.runtime import public as runtime_public
     RK2 = "gitcode:org/prfam6727-second"
     monkeypatch.setattr(runtime_public, "_PR_LIFECYCLE_KEY_CHUNK", 1)
@@ -299,7 +289,6 @@ def test_lifecycle_scan_keeps_global_newest_across_chunks(monkeypatch):
 
 
 def test_promotion_requires_dev_base():
-    """晋升 = dev-* → dev：堆叠特性栈顶（base 非 dev）不单列，无子 PR 的同步 PR 单列。"""
     _insert(3990, "pull_request_opened", {
         "pr_number": 3990, "base": {"ref": "feat/stack"}, "head": {"ref": "feat/leaf"},
         "mergeable": True, "approval_reviewers": ["r1"],

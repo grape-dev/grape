@@ -1,4 +1,3 @@
-"""security_rotation.engine — split module (facade: src.kernel.security_rotation)."""
 from __future__ import annotations
 
 import copy
@@ -16,11 +15,6 @@ from . import hooks as _hooks
 
 
 def _metrics_outcome(result: dict, info: dict | None = None) -> str:
-    """按单域明细与顶层结果合并判定指标 outcome。
-
-    single_host 文件存储自动轮换的 `applied` 只在顶层结果，逐域明细没有该字段；
-    必须合并顶层 `applied`/`dry_run`，否则默认路径永远记成 planned。
-    """
     top = result if isinstance(result, dict) else {}
     detail = info if isinstance(info, dict) and info else top
     action = str(detail.get("action") or top.get("action") or "noop")
@@ -37,7 +31,6 @@ def _metrics_outcome(result: dict, info: dict | None = None) -> str:
 
 
 def _instrument_rotation(operation: str):
-    """统一接入 Metrics / Tempo span / Feature profile / 审计（不含密钥材料）。"""
     from src.kernel import security_audit as _audit
     from src.kernel import security_rotation_metrics as _rot_metrics
     from src.kernel.otel import feature_span
@@ -129,7 +122,6 @@ def _validate_domain(domain: str) -> None:
 
 
 def _validate_rotate_target(cfg: dict, domain: str) -> None:
-    """手动轮换前置校验：未配池/非法 state 在抢 leader 前报错（shared 也适用）。"""
     block = cfg.get(domain)
     if block is None:
         raise RotationError(
@@ -150,7 +142,6 @@ def _validate_rotate_target(cfg: dict, domain: str) -> None:
 @_instrument_rotation("rotate")
 def rotate_domain(domain: str, now=None, dry_run: bool = False,
                   config_path=None, trigger: str = "manual") -> dict:
-    """显式轮换：shared 走 leader+两阶段；single_host/未声明(manual) 走本地原子。"""
     _validate_domain(domain)
     path = _resolve_config_path(config_path)
     now_dt = _coerce_now(now)
@@ -217,7 +208,6 @@ def rotate_domain(domain: str, now=None, dry_run: bool = False,
 @_instrument_rotation("prune")
 def prune_domain(domain: str, now=None, dry_run: bool = False,
                  config_path=None, trigger: str = "manual") -> dict:
-    """删除 retire_after<=now 且非 current 的 key；shared 下先抢 leader。"""
     _validate_domain(domain)
     path = _resolve_config_path(config_path)
     now_dt = _coerce_now(now)
@@ -241,7 +231,6 @@ def prune_domain(domain: str, now=None, dry_run: bool = False,
                 path, domain, now_dt, True, info, applied=False,
                 backup_path=None, reload_error="", mode=mode, leader=leader,
                 propagation_seconds=propagation)
-        # R-17：只读预检无变更（无到期 key / 未配置池）时直接 no-op，不抢 leader、不建锁文件。
         pre_work = copy.deepcopy(cfg)
         pre_kind, pre_info, _pre_err = _shared_plan(
             pre_work, domain, now_dt, policy, "prune")
@@ -339,7 +328,6 @@ def _run_due_shared(path: str, cfg: dict, now_dt: datetime, dry_run: bool,
             return _run_due_result(
                 path, now_dt, False, details, changed, exists, mode=mode,
                 propagation_seconds=propagation, leader=leader)
-        # 预检后配置被其他写者改成有到期动作：落入 leader 路径重新规划/执行。
     with _leader_lease(path, policy) as meta:
         if not meta["acquired"]:
             details = _shared_leader_skip_details(cfg, policy)
@@ -354,7 +342,7 @@ def _run_due_shared(path: str, cfg: dict, now_dt: datetime, dry_run: bool,
             try:
                 info = _shared_execute_domain(
                     path, domain, now_dt, policy, "auto", dry_run=False)
-            except Exception as e:  # noqa: BLE001 - 单域失败不阻断其它域，收尾统一报错
+            except Exception as e:
                 msg = f"{type(e).__name__}: {e}"
                 domain_errors.append(f"{domain}: {msg}")
                 details[domain] = _base_domain_info(
@@ -366,7 +354,6 @@ def _run_due_shared(path: str, cfg: dict, now_dt: datetime, dry_run: bool,
             changed = changed or bool(info.get("changed"))
             applied = applied or bool(info.get("applied"))
         if domain_errors:
-            # 其它域已在本轮完成；错误合并上抛保持 fail-loud（CLI 非 0 / 调度告警）
             raise RotationError("; ".join(domain_errors))
     backups = [details[d].get("backup_path") for d in DOMAINS
                if details[d].get("backup_path")]
@@ -383,14 +370,6 @@ def _run_due_shared(path: str, cfg: dict, now_dt: datetime, dry_run: bool,
 @_instrument_rotation("run_due")
 def run_due_rotations(now=None, dry_run: bool = False, config_path=None,
                       trigger: str = "manual") -> dict:
-    """执行到期轮换 + prune（仅全局+域 enabled 且已配置 config 池的域）。
-
-    - 首轮无 last_rotated_at：只写基线，不立即轮换；
-    - 到期：single_host 原子轮换；shared 先 stage pending，传播等待后 finalize；
-    - 未到期/无到期旧 key：不改文件（不写备份、不建锁文件）；
-    - enabled=true 但 mode 未声明/非法：报错不写；enabled=false：全跳过；
-    - dry_run：返回将要发生的变更/阶段计划，不写文件、不加锁、不等待。
-    """
     path = _resolve_config_path(config_path)
     now_dt = _coerce_now(now)
     cfg, exists = _hooks.read_config(path)

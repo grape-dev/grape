@@ -1,11 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #2524 现场回归（二）：域代理的 commit/rollback 必须与 cursor() 的取连接分支一致。
-
-runtime 域进程里 `cursor()` 走 `session_manager.db`（autocommit=False 的线程级连接），
-但 `commit()` 先判 `uses_own_dsn("runtime")`，命中就 `return None`。DSN 存在时分库部署
-三个代理全部变成“假提交”：enqueue 写入的任务行一直悬在事务里，UI 看到“排队中”
-却在 `agent_tasks` 查不到任何行，随后的任何 rollback 还会把它直接回滚掉。
-"""
 import importlib
 import pytest
 
@@ -40,7 +32,6 @@ def test_commit_reaches_thread_local_connection_in_runtime_process(monkeypatch, 
 
     rec = _RecordingMain()
     monkeypatch.setattr(db_registry, "current_domain", lambda: "runtime")
-    # DSN 存在（分库部署的常态）：旧实现会在这一步 return None
     monkeypatch.setattr(db_registry, "uses_own_dsn", lambda _d: True)
     monkeypatch.setattr(session_manager, "db", rec)
 

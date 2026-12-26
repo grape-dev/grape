@@ -1,14 +1,4 @@
 #!/usr/bin/env python3
-"""Inventory dependencies, lockfiles and pinning discipline.
-
-Read-only. Standard library only. No network access: this reports what the
-repository declares, not which CVEs are known. Vulnerability data must come from
-a scanner or an advisory database, and this script deliberately does not guess
-at it, because an invented CVE claim is worse than none.
-
-Usage:
-    python dependency_inventory.py [path] [--json]
-"""
 
 import argparse
 import json
@@ -35,13 +25,11 @@ LOCK_FOR = {
     "go.mod": ["go.sum"],
 }
 
-# Ecosystem-specific notions of "not pinned".
 FLOATING_NPM = re.compile(r"^\s*(\^|~|>|>=|<|<=|\*|latest|x$|\d+\.x|\d+\.\d+\.x)")
 GIT_DEP = re.compile(r"(git\+|github:|gitlab:|bitbucket:|file:|link:|https?://)", re.I)
 
 
 def walk_shallow(root: Path, max_depth: int = 3):
-    """Walk, but not into vendored trees, and not arbitrarily deep."""
     root = root.resolve()
     for dirpath, dirnames, filenames in os.walk(root):
         depth = len(Path(dirpath).resolve().relative_to(root).parts)
@@ -127,7 +115,6 @@ def analyse_python_requirements(path: Path, rel: str, out: dict) -> None:
 
 
 def analyse_generic(path: Path, rel: str, out: dict, ecosystem: str) -> None:
-    """Count declared dependencies for ecosystems without a dedicated parser."""
     text = read_text(path)
     patterns = {
         "go": r"^\s+([a-zA-Z0-9./\-]+)\s+v([0-9][^\s]*)",
@@ -160,7 +147,6 @@ def analyse_generic(path: Path, rel: str, out: dict, ecosystem: str) -> None:
 
 
 def analyse_ci_pinning(root: Path, out: dict) -> None:
-    """CI actions referenced by mutable tag can be repointed at new code."""
     wf_dir = root / ".github" / "workflows"
     if not wf_dir.is_dir():
         return
@@ -237,7 +223,6 @@ def scan(root: Path) -> dict:
         if (root / manifest).is_file() and not (all_locks & set(accepted)):
             out["missing_lockfiles"].append({"manifest": manifest, "expected_one_of": accepted})
 
-    # A lockfile that exists locally but is ignored by git gives no reproducibility.
     gitignore = read_text(root / ".gitignore")
     if gitignore:
         for lock in out["lockfiles"]:
@@ -389,12 +374,10 @@ def _self_check() -> None:
         assert any(h["hook"] == "postinstall" for h in r["install_hooks"])
         assert any(m["manifest"] == "package.json" for m in r["missing_lockfiles"])
 
-        # Only the tag-referenced action is unpinned; the SHA one is fine.
         assert len(r["ci_actions"]) == 2, r["ci_actions"]
         assert len(r["ci_unpinned"]) == 1, r["ci_unpinned"]
         assert r["ci_unpinned"][0]["action"] == "actions/checkout"
 
-        # Missing engines must be reported, since it lets environments drift.
         assert any("engines" in n for n in r["notes"]), r["notes"]
 
     print("dependency_inventory self-check: OK")

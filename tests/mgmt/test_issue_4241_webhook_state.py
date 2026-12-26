@@ -1,21 +1,11 @@
-"""Issue #4241: webhook_ok 不能只判 bool(webhook_id) —— 地址漂移三态回归。
-
-覆盖验收口径：
-- 落盘注册地址 == 当前权威 webhook_url 前缀 → ok，webhook_ok=true
-- 权威地址改成另一域名 → stale，webhook_ok=false / webhook_stale=true
-- webhook_id=0 → absent（webhook_ok=false，与既有行为一致）
-- 存量行落盘地址为空 → unknown（不误报 stale）
-- get_webhook_url 以 DB meta 为权威，server-config.json 仅一次性种子
-- 仪表盘 _check_host_status 同口径输出 webhook_stale，并在修复回写后自动恢复
-"""
 import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-import pytest  # noqa: E402
+import pytest
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 RK = "gitcode:wh4241/test"
 AUTHORITY = "https://grape.example.com"
@@ -38,7 +28,6 @@ def _clean_repo():
         except Exception:
             pass
         db.commit()
-    # 权威地址统一到本用例固定值；用例结束清空，避免污染其它用例
     set_meta_value("webhook_url", AUTHORITY)
     yield
     set_meta_value("webhook_url", "")
@@ -60,7 +49,6 @@ def test_add_managed_repo_persists_and_preserves_registered_url():
     from src.domains.mgmt.user.db import add_managed_repo, get_managed_webhook_url
     _add_row()
     assert get_managed_webhook_url(RK) == AUTHORITY + "/webhook/gitcode"
-    # 后续不带地址的写入（如仅更新 webhook_id）不得冲掉已落盘地址
     add_managed_repo(RK, "wh4241", "test", webhook_id=424101)
     assert get_managed_webhook_url(RK) == AUTHORITY + "/webhook/gitcode"
 
@@ -76,7 +64,6 @@ class TestWebhookState:
         assert webhook_state_for_row(1, AUTHORITY + "/", AUTHORITY) == "ok"
 
     def test_stale_when_authority_domain_changed(self):
-        """验收 1：meta 的 webhook_url 改成另一域名 → stale。"""
         from src.domains.mgmt.user.db import webhook_state
         _add_row(webhook_url="https://old-tunnel.example.net/webhook/gitcode")
         assert webhook_state(RK) == "stale"
@@ -87,7 +74,6 @@ class TestWebhookState:
         assert webhook_state(RK) == "absent"
 
     def test_unknown_for_legacy_row_without_registered_url(self):
-        """存量行无落盘地址 → unknown，不误报 stale。"""
         from src.domains.mgmt.user.db import webhook_state
         _add_row(webhook_url="")
         assert webhook_state(RK) == "unknown"
@@ -107,7 +93,6 @@ class TestWebhookState:
 
 class TestAuthoritySource:
     def test_meta_wins_over_server_config(self, monkeypatch):
-        """权威 = DB meta；server-config 的旧值不参与运行时判定。"""
         from src.domains.mgmt.user.db import get_webhook_url
         monkeypatch.setattr(
             "src.kernel.config.read_server_config",
@@ -125,7 +110,6 @@ class TestAuthoritySource:
         assert get_meta_value("webhook_url") == "https://seed.example.com"
 
     def test_divergence_between_meta_and_server_config_warns_once(self, monkeypatch, caplog):
-        """QA Notice：meta 与 server-config 并存且不同 → 只告警一次，仍以 meta 为准。"""
         import logging
         from src.domains.mgmt.user.db import get_webhook_url
         monkeypatch.setattr("src.domains.mgmt.user.db._WEBHOOK_URL_DIVERGENCE_CHECKED", False)
@@ -168,7 +152,6 @@ class TestManagedReposListOutput:
         assert row["webhook_state"] == "ok"
 
     def test_legacy_row_keeps_webhook_ok_true(self):
-        """存量行（无落盘地址）不因新增判据变成 false —— 不误报。"""
         from src.domains.mgmt.routes.repos import list_managed_repos
         from src.domains.mgmt.user.db import add_managed_repo, mark_user_repo_join
         uid = 940243
@@ -182,14 +165,6 @@ class TestManagedReposListOutput:
 
 
 def test_member_filter_repos_exposes_state_value_domain():
-    """`_filter_repos`（`/repos/member`，ReposView 数据源）值域契约固化。
-
-    QA R1：前端按 `webhook_state` 渲染徽标/修复入口，值域必须固定为
-    ok/stale/absent/unknown（托管行）与 ""（未托管行），且 stale 行必须
-    同时 is_hosted=true —— 否则「需修复托管」入口在列表路径不可达。
-    Issue #6425：托管行需凭据完整（webhook + 密钥 + 推送凭据）才 is_hosted；
-    这里给托管行补 host_user_id/webhook_secret，使断言聚焦 webhook 三态。
-    """
     from src.domains.mgmt.routes.repos import _filter_repos
     from src.domains.mgmt.user.db import add_managed_repo
     ok_rk, stale_rk, legacy_rk, plain_rk = (
@@ -216,17 +191,11 @@ def test_member_filter_repos_exposes_state_value_domain():
     assert rows[legacy_rk]["webhook_state"] == "unknown"
     assert rows[plain_rk]["webhook_state"] == ""
     assert rows[plain_rk]["is_hosted"] is False
-    # 值域封闭：新增状态必须同步前端（ReposView 只认 stale）
     assert {r["webhook_state"] for r in rows.values()} <= {
         "ok", "stale", "absent", "unknown", ""}
 
 
 def test_repos_view_consumes_bare_stale_literal():
-    """前端字面量与后端值域一致（R1 回归守卫）。
-
-    后端 `webhook_state` 从不输出 `webhook_stale`（那是 dashboard 的
-    `host_status` 值），ReposView 若误用该字面量，徽标与修复按钮恒不渲染。
-    """
     _root = os.path.join(os.path.dirname(__file__), "..", "..")
     _vue = os.path.join(_root, "src", "api", "frontend", "app", "src",
                         "views", "ReposView.vue")
@@ -238,13 +207,11 @@ def test_repos_view_consumes_bare_stale_literal():
 
 class TestDashboardHostStatus:
     def test_drift_reports_webhook_stale_and_recovers_after_repair(self):
-        """验收 3：健康检查同口径 —— 漂移报 stale；地址回写后自动恢复。"""
         from src.domains.insight.routes.dashboard import _check_host_status
         from src.domains.mgmt.user.db import add_managed_repo, get_host_status
         _add_row(webhook_url="https://old-tunnel.example.net/webhook/gitcode")
         assert _check_host_status("wh4241", "test", RK) == "webhook_stale"
         assert get_host_status(RK) == "webhook_stale"
-        # 模拟 repair-host 成功回写实际注册地址 → 状态自愈
         add_managed_repo(RK, "wh4241", "test", webhook_id=424100,
                          webhook_url=AUTHORITY + "/webhook/gitcode")
         assert _check_host_status("wh4241", "test", RK) == ""

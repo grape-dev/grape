@@ -1,4 +1,3 @@
-"""Issue #49 补充：Merge Request 事件归一化细分 + L1 commit 门控测试。"""
 import json
 
 from src.api.event_rule import evaluate_event_action
@@ -6,7 +5,6 @@ from src.domains.runtime.vcs.gitcode import GitCodeBackend
 
 BACKEND = GitCodeBackend()
 
-# 注入规则（不依赖 event_action_filter seed，避免环境旧库复用导致 no_rule）
 def _inject_rules(monkeypatch):
     import src.api.event_rule as er
     _base = {
@@ -63,7 +61,6 @@ def test_update_to_pull_request_updated_with_signal():
 
 
 def test_close_review_reopen_taxonomy():
-    # 通过审查/审查类 → 独立 PR_REVIEW（不再并成 opened）；close → PR_CLOSED；reopen → opened
     assert _merge_request_hook(_payload("approve"))["type"] == "pull_request_review"
     assert _merge_request_hook(_payload("review"))["type"] == "pull_request_review"
     assert _merge_request_hook(_payload("close"))["type"] == "pull_request_closed"
@@ -73,13 +70,10 @@ def test_close_review_reopen_taxonomy():
 def test_pr_update_commit_gate(monkeypatch):
     _inject_rules(monkeypatch)
     monkeypatch.setattr("src.domains.mgmt.user.db.get_all_bot_usernames", lambda: {"grape_bot"})
-    # user + 有 commit → allow（重新审查）
     r = evaluate_event_action("pull_request_updated", _payload("update", with_commits=True, username="dev"))
     assert r["decision"] == "allow"
-    # user + 无 commit（通过审查/元数据）→ skip
     r0 = evaluate_event_action("pull_request_updated", _payload("update", with_commits=False, username="dev"))
     assert r0["decision"] == "skip" and "commit" in r0["reason"]
-    # bot + 有 commit → actor 过滤（规则 actor=user）
     rb = evaluate_event_action("pull_request_updated", _payload("update", with_commits=True, username="grape_bot"))
     assert rb["decision"] == "skip"
 

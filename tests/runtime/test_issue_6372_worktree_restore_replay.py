@@ -1,12 +1,3 @@
-"""Issue #6372：worktree 重置恢复回放 dirty.patch + untracked 快照。
-
-覆盖：
-- untracked 快照还原：重建后被删的未跟踪文件从 archive 还原；
-- untracked 冲突：目标已存在且内容不同 → 保留现场并登记冲突（不静默丢弃）；
-- 恢复核验：快照声明 dirty/untracked 而工作区 clean → 判恢复失败并给可执行步骤；
-- 无快照的干净 worktree：行为不变（skipped，无副作用）；
-- 端到端：cleanup 归档 dirty+untracked → ensure 重建后两者自动回放。
-"""
 import json
 import os
 import subprocess
@@ -75,14 +66,11 @@ def _archive_with_untracked(repo, num, rel="pkg/new.py", content="impl\n"):
     return wt, rec
 
 
-# ===================== untracked 还原 =====================
 
 def test_untracked_restored_after_rebuild(repo):
-    """模拟重建后工作区缺失 untracked 文件，从 archive 快照还原。"""
     wt, rec = _archive_with_untracked(repo, "6372a")
     target = os.path.join(wt, "pkg/new.py")
     os.remove(target)
-    # 模拟红线回放把 tracked dirty 也还原：只关心 untracked 回放结果
     assert _git(["checkout", "--", "a.txt"], wt).returncode == 0
 
     receipt = wg.reconcile_archived_untracked(wt, repo, "6372a", "coding")
@@ -99,7 +87,6 @@ def test_untracked_restored_after_rebuild(repo):
 
 
 def test_untracked_conflict_keeps_current(repo):
-    """目标已存在且内容不同 → conflict，保留当前内容并登记冲突路径。"""
     wt, _ = _archive_with_untracked(repo, "6372b", content="archived\n")
     target = os.path.join(wt, "pkg/new.py")
     with open(target, "w", encoding="utf-8") as f:
@@ -115,17 +102,14 @@ def test_untracked_conflict_keeps_current(repo):
 
 def test_untracked_already_present_is_idempotent(repo):
     wt, _ = _archive_with_untracked(repo, "6372c")
-    # 文件仍在工作区 → 第二次回放不再复制，登记 already_present
     receipt = wg.reconcile_archived_untracked(wt, repo, "6372c", "coding")
     assert receipt["status"] == "skipped", receipt
     assert receipt["reason"] == "already_present"
     assert "pkg/new.py" in receipt["already_present"]
 
 
-# ===================== 恢复核验 =====================
 
 def test_verify_fails_when_snapshot_declared_but_clean(repo):
-    """快照声明 dirty 但工作区 clean → 恢复失败 + 可执行恢复步骤（含实际路径）。"""
     wt, rec = _archive_with_untracked(repo, "6372d")
     assert _git(["checkout", "--", "a.txt"], wt).returncode == 0
     os.remove(os.path.join(wt, "pkg/new.py"))
@@ -145,10 +129,8 @@ def test_verify_fails_when_snapshot_declared_but_clean(repo):
 
 
 def test_verify_fails_when_declared_dirty_missing(repo):
-    """dirty.patch 丢失而仅 untracked 还原 → 声明的 dirty 文件逐个缺席即判失败。"""
     wt, _ = _archive_with_untracked(repo, "6372h")
     assert _git(["checkout", "--", "a.txt"], wt).returncode == 0
-    # untracked 仍在工作区（有变更），但 tracked dirty 内容未回放
     assert os.path.isfile(os.path.join(wt, "pkg/new.py"))
 
     verify = wg.verify_reset_restore(wt, repo, "6372h", "coding")
@@ -159,22 +141,18 @@ def test_verify_fails_when_declared_dirty_missing(repo):
 
 
 def test_verify_ok_without_snapshot(repo):
-    """无快照声明的干净 worktree：核验通过、行为不变。"""
     wt = _wt(repo, "6372e")
     verify = wg.verify_reset_restore(wt, repo, "6372e", "coding")
     assert verify["ok"] is True
     assert verify["reason"] == "no_record"
-    # 无归档时回放链路全部 skipped，不改动工作区
     receipt = wg.reconcile_archived_worktree_changes(wt, repo, "6372e", "coding")
     assert receipt["dirty_patch"]["status"] == "skipped"
     assert receipt["untracked"]["status"] == "skipped"
     assert _git(["status", "--porcelain"], wt).stdout.strip() == ""
 
 
-# ===================== 上下文注入 =====================
 
 def test_inject_surfaces_untracked_and_verify_failure(repo):
-    """回执是否成功 / 文件清单 / 恢复步骤进 env+prompt（会话重启可确认）。"""
     record = {
         "worktree_reset": True, "lost_commits": [], "unpushed_count": 0,
         "bundle_path": "/ws/x/worktree.bundle", "dirty": ["a.txt"],
@@ -209,7 +187,6 @@ def test_inject_surfaces_untracked_and_verify_failure(repo):
     assert full["restore_verify"]["ok"] is False
 
 
-# ===================== 3way 回放 =====================
 
 def _commit_a(wt, content, msg):
     with open(os.path.join(wt, "a.txt"), "w", encoding="utf-8") as f:
@@ -226,31 +203,25 @@ def _archive_multiline_dirty(repo, num):
     res = wg.archive_worktree_before_reset(
         wt, repo, num, "coding", reason="task_terminal")
     assert res["ok"] is True, res
-    # 模拟红线回放把工作区恢复成基线内容（dirty 改动不在工作区）
     assert _git(["checkout", "--", "a.txt"], wt).returncode == 0
     return wt
 
 
 def test_reconcile_3way_success_unstages(repo):
-    """plain apply 上下文未命中但 3way 可合并 → clean，解除暂存对齐工作区语义。"""
     wt = _archive_multiline_dirty(repo, "6373a")
-    # 红线在另一行推进基线：plain apply 失败、3way 干净合并
     _commit_a(wt, "one\ntwo\nTHREE\n", "redline")
 
     receipt = wg.reconcile_archived_dirty_patch(wt, repo, "6373a", "coding")
     assert receipt["status"] == "clean", receipt
     assert receipt["reason"] == "applied_3way"
     assert _read(os.path.join(wt, "a.txt")) == "ONE\ntwo\nTHREE\n"
-    # --3way 隐含 --index；成功后解除暂存，`git diff` 才能看到改动
     status = _git(["status", "--porcelain"], wt).stdout
     assert " M a.txt" in status and "M  a.txt" not in status
     assert _git(["diff", "--name-only"], wt).stdout.strip() == "a.txt"
 
 
 def test_reconcile_3way_conflict_keeps_worktree(repo):
-    """3way 同处冲突 → 回滚到 apply 前状态再 --reject，工作区无冲突标记 / index 无 UU。"""
     wt = _archive_multiline_dirty(repo, "6373b")
-    # 红线改同一行：3way 必然冲突
     _commit_a(wt, "RED\ntwo\nthree\n", "redline")
 
     receipt = wg.reconcile_archived_dirty_patch(wt, repo, "6373b", "coding")
@@ -264,7 +235,6 @@ def test_reconcile_3way_conflict_keeps_worktree(repo):
     assert os.path.isfile(os.path.join(wt, "a.txt.rej")), "冲突现场须保留 .rej"
 
 
-# ===================== 端到端 =====================
 
 def test_ensure_replays_dirty_and_untracked_after_reset(repo):
     wt = _wt(repo, "6372f")

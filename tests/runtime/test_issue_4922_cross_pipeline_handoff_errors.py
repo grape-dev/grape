@@ -1,13 +1,3 @@
-"""Issue #4922：跨流水线交办错误可读性 + 路由对齐 + 必填字段前置校验。
-
-覆盖 Spec 的三条验收路径：
-1. 409 结构化错误体：not_in_scene 与跨流水线跳过均透出 error_code / error_message /
-   missing_fields / hint / example，调用方无需解析 body 长度或哈希；
-2. 405 可执行替代提示：mgmt 进程对 POST /api/pipeline/handoff 兜底返回结构化 405；
-   全部部署网关把该路径显式指向 event 进程（不再落 mgmt 裸 405）；
-3. 400 必填校验：cross_pipeline 缺 target_scene_id / target_node 在入口即被拒绝，
-   错误信息指明缺失字段并附可复制样例。
-"""
 import asyncio
 import json
 import os
@@ -25,13 +15,13 @@ for _k in ("DEVOPS_DB_HOST", "DEVOPS_DB_USER", "DEVOPS_DB_PASSWORD",
            "DEVOPS_DB_NAME", "DEVOPS_DB_PORT"):
     os.environ.pop(_k, None)
 
-from src.api.db_setup import init_database  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.domains.runtime.routes.webhook import (  # noqa: E402
+from src.api.db_setup import init_database
+from src.kernel.session_manager import db, db_lock
+from src.domains.runtime.routes.webhook import (
     A2AHandoffBody,
     pipeline_handoff_endpoint,
 )
-from src.kernel.repo_key import (  # noqa: E402
+from src.kernel.repo_key import (
     A2A_AGENT_NOT_IN_SCENE,
     A2A_MISSING_CROSS_PIPELINE_FIELDS,
     A2A_TARGET_SCENE_NOT_FOUND,
@@ -89,10 +79,8 @@ def _fresh():
     _clean()
 
 
-# ─────────────── 路径 1：409 结构化错误体 ───────────────
 
 def test_not_in_scene_409_exposes_structured_error_body():
-    """场景无 coding 节点 → 409 必须可直接读出缺什么、如何改。"""
     _set_issue(4922)
     _ck = {"in_scene": False, "scene_id": "scene-default",
            "nodes": [{"id": "vod", "tag": "vod"}, {"id": "issue", "tag": "issue"}]}
@@ -117,7 +105,6 @@ def test_not_in_scene_409_exposes_structured_error_body():
 
 
 def test_cross_pipeline_skip_exposes_structured_error_body():
-    """目标场景不存在 → 跳过响应也带 error_code / missing_fields / example。"""
     _set_issue(4923)
     body = _body(issue_number="4923")
     body["payload"]["target_scene_id"] = "missing-scene"
@@ -141,10 +128,8 @@ def test_cross_pipeline_skip_exposes_structured_error_body():
     assert data["example"]["payload"]["target_scene_id"]
 
 
-# ─────────────── 路径 2：mgmt 代理失败可改道提示 + 网关路由 ───────────────
 
 def test_mgmt_pipeline_handoff_fallback_exposes_reachable_endpoint():
-    """Issue #6986：mgmt 不再回裸 405，代理失败时给出 event 可直达端点。"""
     from src.kernel.a2a_handoff_hint import build_mgmt_pipeline_handoff_unavailable
 
     body = build_mgmt_pipeline_handoff_unavailable(
@@ -170,24 +155,20 @@ def test_deploy_gateways_route_pipeline_handoff_to_event(name):
         f"{name}: /api/pipeline/handoff must proxy to the event upstream"
 
 
-# ─────────────── 路径 3：400 必填字段前置校验 ───────────────
 
 def _call_pipeline(body):
     return asyncio.run(pipeline_handoff_endpoint(None, body, None))
 
 
 def test_pipeline_handoff_missing_target_node_defaults_to_vod():
-    """oracle: 原「缺 target_node → 400」断言依据架构守护 A14 裁决（2026-11-28
-    平台审查报告，MR !2523）重写为兼容口径：缺省 vod 不再 400。"""
     body = _body()
     body["payload"]["target_scene_id"] = "custom-abc"
-    # 缺 target_node 不再 400：入口放行并交给 a2a_endpoint（其恢复缺省 vod）。
     with patch("src.domains.runtime.routes.webhook._cross_pipeline_handoff",
                return_value={"ok": False, "reason": "scene_not_found"}), \
             patch("src.domains.runtime.routes.webhook._authorize_a2a",
                   return_value={"session_key": "s", "user_id": 0, "username": ""}):
         resp = _client().post("/api/pipeline/handoff", json=body)
-    assert resp.status_code != 400, resp.text  # 入口放行，缺省由 a2a 侧处理
+    assert resp.status_code != 400, resp.text
 
 
 def test_pipeline_handoff_missing_both_fields_lists_both():
@@ -202,8 +183,6 @@ def test_pipeline_handoff_missing_both_fields_lists_both():
 
 
 def test_a2a_cross_pipeline_without_target_node_deprecated_default():
-    """oracle: 原「缺 target_node → 400」断言依据架构守护 A14 裁决重写：显式
-    target_scene_id 但缺 target_node 时恢复缺省 vod，不再 400。"""
     body = _body()
     body["payload"]["target_scene_id"] = "custom-abc"
     with patch("src.domains.runtime.routes.webhook._cross_pipeline_handoff",
@@ -211,5 +190,4 @@ def test_a2a_cross_pipeline_without_target_node_deprecated_default():
             patch("src.domains.runtime.routes.webhook._authorize_a2a",
                   return_value={"session_key": "s", "user_id": 0, "username": ""}):
         resp = _client().post("/api/a2a", json=body)
-    # 不再 400：入口放行并恢复缺省 vod（A14 兼容口径），后续语义照常
     assert resp.status_code != 400, resp.text

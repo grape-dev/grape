@@ -1,8 +1,3 @@
-"""Issue #4239：调用方 i18n key 差集门禁（scripts/check-i18n-usage.py）单测。
-
-覆盖三类缺口：命名空间前缀错位导致 t() 返回 key 原文、语言包缺词条只能靠
-组件 DEFAULTS 兜底（英文环境显示中文）、以及正常命中词条不误报。
-"""
 import importlib.util
 import json
 import sys
@@ -135,7 +130,6 @@ const a = t('missing_key')
 
 
 def test_arrow_wrapper_block_body_flagged(tmp_path):
-    """箭头函数包装（块体）也必须解析出前缀，否则整文件静默跳过。"""
     src = tmp_path / "src"
     locales = tmp_path / "locales"
     _write_src(src, _ARROW_BLOCK)
@@ -146,7 +140,6 @@ def test_arrow_wrapper_block_body_flagged(tmp_path):
 
 
 def test_arrow_wrapper_expression_body_flagged(tmp_path):
-    """`const t = key => G.I18N.t('ns.' + key)` 这种单表达式体同样要被识别。"""
     src = tmp_path / "src"
     locales = tmp_path / "locales"
     _write_src(src, _ARROW_EXPR)
@@ -157,7 +150,6 @@ def test_arrow_wrapper_expression_body_flagged(tmp_path):
 
 
 def test_module_list_derived_from_locale_dir(tmp_path):
-    """模块清单必须从 locales/<lang>/*.json 派生：旧硬编码表漏掉的 beta_apply 也要纳入。"""
     src = tmp_path / "src"
     locales = tmp_path / "locales"
     for lang in ("zh", "en"):

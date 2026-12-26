@@ -1,8 +1,3 @@
-"""RuntimeAgent HTTP 客户端单元测试（src/domains/domains/runtime/engine/engine/client.py，agent-runtime-design.md §7.4）。
-
-用 mock aiohttp session/response 覆盖：请求状态码分支、指数退避重试、
-runtime_gone(404)、RetryableError、异常兜底、各业务方法、连接池生命周期。
-"""
 import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -36,7 +31,6 @@ class _Ctx:
 
 
 class _RaiseCtx:
-    """在 __aenter__ 时抛出指定异常，模拟请求阶段被取消/连接中断。"""
 
     def __init__(self, exc):
         self._exc = exc
@@ -49,11 +43,8 @@ class _RaiseCtx:
 
 
 def _client(responses):
-    """构造 client，session.request 按序返回给定响应（或 raise）。"""
     c = RuntimeClient("https://srv", "tok", timeout=1)
     c._session = AsyncMock()
-    # 关键：AsyncMock 的 .closed 自动属性是 truthy，会让 _ensure_session 重建真实会话；
-    # request 必须是"同步返回 async 上下文管理器"的 MagicMock（AsyncMock 返回协程，async with 会挂起）。
     c._session.closed = False
     req = MagicMock()
     if isinstance(responses, list):
@@ -88,7 +79,6 @@ class TestRequestStatusPaths:
         assert _run(c._request("GET", "/api/x")) == {}
 
     def test_404_runtime_path_raises_runtime_gone_internally(self):
-        """404 且 path 含 runtime → RuntimeGoneError，_request 返回 None（调用方重注册）。"""
         c = _client(_Ctx(_FakeResp(404)))
         assert _run(c._request("GET", "/api/runtime/runtimes/1/tasks/claim")) is None
 
@@ -135,7 +125,6 @@ class TestRetry:
                 _run(c._request("GET", "/api/x"))
 
     def test_runtime_gone_error_returns_none(self):
-        """__aenter__ 阶段抛 RuntimeGoneError（模拟 404 runtime）→ _request 捕获并返回 None（调用方重注册）。"""
         c = _client(_RaiseCtx(RuntimeGoneError("gone")))
         with patch.object(asyncio, "sleep", new=AsyncMock()):
             assert _run(c._request("GET", "/api/runtime/x")) is None
@@ -143,7 +132,6 @@ class TestRetry:
 
 class TestBusinessMethods:
     def test_register_returns_ids(self):
-        # v3.0 契约：register 返回 (runtime_ids, probe_url)
         c = _client(_Ctx(_FakeResp(200, {"runtimes": [{"id": 1}, {"id": 2}], "probe_url": "https://p/probe"})))
         ids, probe = _run(c.register([{"name": "opencode"}], "dev1", "1.0"))
         assert ids == [1, 2]
@@ -199,12 +187,9 @@ class TestBusinessMethods:
     ])
     def test_simple_post_methods(self, method, args, kwargs, path):
         c = _client(_Ctx(_FakeResp(200, {})))
-        # task_start/report_messages/recover_orphans return _request result ({} on success);
-        # other methods are fire-and-forget (return None). Issue #1750：recover_orphans
-        # 返回契约由 None 改为 dict（含 recovered/skipped_active），便于观测白名单生效。
         result = _run(getattr(c, method)(*args, **kwargs))
         if method in ("task_start", "report_messages", "recover_orphans"):
-            assert result == {}  # {} on success
+            assert result == {}
         else:
             assert result is None
         req = c._session.request.call_args
@@ -231,7 +216,6 @@ class TestSessionLifecycle:
         c._session = None
         with patch("aiohttp.ClientSession") as m_sess, patch("aiohttp.TCPConnector") as m_conn:
             _run(c._ensure_session())
-        # 连接池优化后的实际参数（keepalive 复用 + CLOSE-WAIT 清理 + 内网 IP ssl 跳过验证）
         m_conn.assert_called_once_with(limit=10, force_close=False,
                                        enable_cleanup_closed=True,
                                        keepalive_timeout=30, ssl=False)
@@ -272,4 +256,4 @@ class TestSessionLifecycle:
     def test_close_no_session(self):
         c = RuntimeClient("https://srv", "tok")
         c._session = None
-        _run(c.close())  # 不应抛错
+        _run(c.close())

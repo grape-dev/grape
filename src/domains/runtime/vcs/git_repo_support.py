@@ -88,7 +88,6 @@ def _repo_case_mismatch_hint() -> str:
         _key = _repo_key_for(provider, owner, repo)
         resolved = resolve_repo_key_ci(_key)
         if not resolved:
-            # Issue #3397：歧义（仅大小写不同的多仓）不得静默裸 404——给出可操作诊断。
             _keys = repo_keys_ci(_key)
             if len(_keys) > 1:
                 _names = ", ".join(
@@ -150,7 +149,6 @@ def _repo_404_note(ident: str, upstream_url: str) -> None:
             "repo_identity.project_not_found_alert "
             f"repo={ident} hits={len(st['hits'])} window={_REPO_404_BREAKER_WINDOW_S:.0f}s "
             f"cooldown={_REPO_404_BREAKER_COOLDOWN_S:.0f}s upstream={upstream_url}")
-    # 防状态表无界增长：清理窗口外且未熔断的陈旧条目。
     if len(_repo_404_state) > _REPO_404_STATE_MAX:
         for _k in [k for k, v in _repo_404_state.items()
                    if v.get("open_until", 0.0) <= now]:
@@ -168,7 +166,7 @@ def _observe_archived(payload: dict, *, source: str, repo_key: str = "",
         observe_repo_archived(
             repo_key or payload.get("repo") or "",
             source=source, payload=payload, evidence=evidence)
-    except Exception as e:  # noqa: BLE001 - 观测链故障不得阻断代理错误返回
+    except Exception as e:
         log.warning(f"repo_archive observe failed source={source} "
                     f"repo={repo_key or payload.get('repo')}: {e}")
 
@@ -195,23 +193,18 @@ def _vcs_url(owner: str, repo: str, subpath: str, params: dict | None = None,
         _repo_seg = f"repos/{_o}/{_r}"
     base = f"{mod.API_BASE}/{_repo_seg}"
     _sub = subpath or ""
-    # PATH_MAP 首段映射：'/pulls' → '/merge_requests'（映射值自带前导 /）
     _path_map = dict(getattr(mod, "PATH_MAP", None) or {})
     if _path_map and _sub.startswith("/"):
         _head, _slash, _rest = _sub[1:].partition("/")
         _mapped = _path_map.get("/" + _head)
         if _mapped:
             _sub = str(_mapped) + (("/" + _rest) if _rest else "")
-    # 模块级子路径重写钩子（可选）：PATH_MAP 只映首段，尾段方言差异（gitlab 的
-    # /comments→/notes、/files→/changes）由 provider 模块自己收口，代理层零平台分支。
     _rewrite = getattr(mod, "rewrite_path", None)
     if callable(_rewrite):
         try:
             _sub = _rewrite(_sub) or _sub
-        except Exception as e:  # noqa: BLE001 - 钩子异常不阻断 URL 构造
+        except Exception as e:
             log.warning(f"vcs_url rewrite_path failed ({provider}, {_sub}): {e}")
-    # Issue #714：subpath 以 / 为分隔逐段 percent-encode（+→%2B、中文→UTF-8、空格→%20），
-    # / 保留路径分隔语义；纯 ASCII 段（/branches、issue 编号等）编码后不变，存量行为零变更。
     url = base + "/".join(urllib.parse.quote(seg, safe="") for seg in _sub.split("/"))
     if params:
         q = urllib.parse.urlencode({k: v for k, v in params.items() if v not in (None, "", [])})
@@ -265,7 +258,6 @@ def _upstream_log_key(provider: str, url: str, status_code: Any) -> str:
     if m:
         scope = f"{m.group(1)}/{m.group(2)}"
     else:
-        # gitlab 走 /projects/{urlencoded}：整段作为 scope，仍按资源+错误码聚合。
         scope = norm.split("://")[-1] if "://" in norm else norm
     return f"{provider}:{scope}:{status_code}"
 
@@ -291,7 +283,7 @@ def _log_upstream_failure(method: str, provider: str, url: str, status_code: Any
     try:
         key = _upstream_log_key(provider, url, status_code)
         decision = _upstream_deduper().note(key)
-    except Exception:  # noqa: BLE001 - 降噪层故障不得影响上游调用语义
+    except Exception:
         log.warning(f"Git repo API {method} {url} {kind}: {detail}")
         return
     if not decision.emit_full:
@@ -310,11 +302,11 @@ def _log_upstream_failure(method: str, provider: str, url: str, status_code: Any
 
 
 _LABELS_WRITE_CREDENTIAL_HINTS = ("apig token", "ch.00000403", "token has not permission",
-                                  "no permission to use token")  # 凭据/通道类（APIG 网关文案）
+                                  "no permission to use token")
 
 
 _LABELS_WRITE_PERMISSION_HINTS = ("permission", "forbidden", "denied", "not allowed",
-                                  "not authorized", "insufficient scope", "权限", "无权")  # 上游权限拒绝类
+                                  "not authorized", "insufficient scope", "权限", "无权")
 
 
 _LABELS_WRITE_ACTION_HINT = (
@@ -375,19 +367,9 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
     except HTTPException:
         raise
     except UpstreamAPIError as e:
-        # Issue #4343 / PR #2245 C2：读路径 404 属「资源不存在」而非运行故障，但降噪
-        # 不能降成零留痕——负缓存只收口 issue 单条读路径，get_repo_info / branches /
-        # tree / contents / labels / milestones 仍需要可归因记录。统一走
-        # _log_upstream_failure 的「provider+资源+错误码」窗口聚合：窗口内首条完整
-        # WARNING（含 permanent/hint），后续折叠为 debug 计数。
         _log_upstream_failure(method, provider, url, e.status_code, str(e))
-        # Issue #4087：只对「Project not found」这类身份错位 404 记熔断，ref/文件级 404 不误伤。
-        # 归属取自本次 token 携带的 ident（显式传递，不读进程内 ContextVar）。
         if e.status_code == 404 and "project not found" in (e.message or "").lower():
             _repo_404_note(_ident_of(token), url)
-        # Issue #6045：archived 特征响应（403 CH.00905403 / 404 Project not found）
-        # 归一为结构化错误码 repo_archived，携带 request-id + 恢复指引 + 失败层；
-        # 保留上游 HTTP 状态码语义（不把仓库状态故障伪装成代码交付失败）。
         from src.kernel.repo_archive import (build_error_payload, classify as _archive_reason,
                                              FAILURE_LAYER_GIT_REPO_API)
         _arch_reason = _archive_reason(e.status_code, e.message or str(e))
@@ -397,7 +379,7 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
             try:
                 from src.kernel.repo_key import parse_repo_key
                 _pr, _o, _r = parse_repo_key(_ident)
-            except Exception:  # noqa: BLE001 - 身份解析失败不阻断结构化错误
+            except Exception:
                 pass
             _arch_payload = build_error_payload(
                 status_code=e.status_code, text=e.message or str(e), headers=e.headers,
@@ -408,18 +390,12 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
             _observe_archived(_arch_payload, source="git_repo_api",
                               repo_key=_ident, evidence=url)
             raise HTTPException(status_code=e.status_code, detail=_arch_payload)
-        # Issue #7347：写请求的回落重试以 5xx/超时/网络异常告终 —— 这次写**可能已在上游落地**。
-        # 首个 403「未被受理」不代表最终状态，若仍按 403 透出会诱导客户端重复提交（重复标签/
-        # 重复评论）。按仓库既有写超时契约（Issue #1940/#2084）转 504 + uncertain + request_id
-        # + 回读指引；读请求不带该标记、维持原 403（读无副作用）。
         if e.status_code == 403 and getattr(e, "retry_uncertain", False) and method != "GET":
             from src.kernel.config import request_id_var
             _rid = request_id_var.get()
             log.warning(f"git-repo write fallback uncertain: {method} {url.split('?', 1)[0]} "
                         f"retry_error={getattr(e, 'retry_error', '')} "
                         f"retry_status={getattr(e, 'retry_status', 0)}")
-            # 归因字段与 403 读路径同源同义（纯增量）：这条是写请求的最坏路径，
-            # 若只给「先回读核对」，客户端不知道是谁的凭据出的问题、该去修哪一个。
             _u_ident = _ident_of(token)
             _u_source = _cred_source_of(token)
             _u_detail = {
@@ -445,27 +421,17 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
                         "provider": provider,
                         "repo_key": _u_ident,
                         "upstream_excerpt": _excerpt_of(e.message or ""),
-                        # 用独立键名：本响应主 action 仍是「先回读核对」，
-                        # 不能被「补仓库权限」覆盖。
                         "fallback_recovery": _u_fields.get("recovery") or "",
                     })
-                except Exception as _ue:  # noqa: BLE001 - 归因失败不改变 504 契约
+                except Exception as _ue:
                     log.debug(f"write fallback uncertain attribution skipped: {_ue}")
             raise HTTPException(status_code=504, detail=_u_detail)
         msg = e.message or f"{provider} API 上游错误 ({e.status_code})"
-        # Issue #3397：仓库级 404 且仓登记显示写法不同 → 返回可诊断文案而非裸 404。
         if e.status_code == 404:
             _hint = _repo_case_mismatch_hint()
             if _hint:
                 msg = f"{msg}；{_hint}"
         _detail = {"code": e.status_code, "message": msg}
-        # Issue #4411：401 按**凭据来源**分流（不是按平台，也不是按仓库归属）。
-        # `_repo_token` 的 bot 分支返回仓库维度凭据（Bot Token/PAT）→ 失效后正确
-        # 处置是去控制台「仓库设置」更新该仓库凭据；
-        # USER_SCOPE／接管／chat 分支返回的是**用户本人凭据**（同样带仓库归属，
-        # 但 401 说明本人登录已过期）→ 正确处置是重新登录/重新绑定本人账号，
-        # 说成「仓库凭据失效」会把人带向仓库设置里并不存在的配置项。
-        # 无来源标注的普通 token（会话/平台库路径）语义保持原样（#4351/#4992 契约）。
         _cred_ident = _ident_of(token)
         _cred_source = _cred_source_of(token)
         if e.status_code == 401 and _cred_source == "user":
@@ -492,11 +458,6 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
                 "message": _rc_detail["message"],
             })
         elif e.status_code == 403 and _cred_ident and _cred_source in ("user", "bot"):
-            # Issue #7347：403 与上面的 401 同构按**凭据来源**归因。chat 会话（及 USER_SCOPE /
-            # 接管分支）带的是用户本人凭据，403 只说明本人账号对该仓无权限；此前 403 止步于
-            # TOKEN_PERMISSION_INSUFFICIENT + 仓库凭据恢复指引，把「本人账号无该仓权限」
-            # 说成了「机器人令牌无读权限」，用户去仓库设置配 bot token 也修不好。
-            # 字段纯增量：status_code 与 message 主体（上游原文）零变更（#549/#558/#4351）。
             from src.kernel.account_security import upstream_excerpt as _excerpt_of
             _endpoint = str(url or "").split("?", 1)[0]
             _detail.update({
@@ -508,13 +469,7 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
                 "upstream_excerpt": _excerpt_of(e.message or ""),
             })
         elif e.status_code in (401, 403):
-            # Issue #4351：写失败必须可归因——401/403 是「凭据在但无权限/已过期」，
-            # 与 424 CREDENTIAL_NOT_CONFIGURED（根本没有凭据）区分开。
-            # 纯增量字段：上游状态码与 message 语义零变更（#549/#558 契约保持）。
             _detail["error_code"] = "TOKEN_PERMISSION_INSUFFICIENT"
-        # Issue #6026：账号安全策略拦截优先于通用 4xx 分类——上游文案命中
-        # 「安全策略 / 两步验证 / 第三方绑定 / 邮箱未验证」时给出结构化错误码、
-        # 不重试标记、可执行动作与受影响账号，客户端/任务收尾可编程判别。
         _security_blocked = False
         try:
             from src.kernel.account_security import (
@@ -533,11 +488,8 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
                     "upstream_excerpt": _asb["upstream_excerpt"],
                 })
                 _security_blocked = True
-        except Exception as _ase:  # noqa: BLE001 - 分类失败保持原 4xx 语义
+        except Exception as _ase:
             log.debug(f"_vcs_req: account security classify skipped: {_ase}")
-        # Issue #4992：仅 labels 写路径的 403 再二分原因码（凭据/通道类 vs 身份无写权限），
-        # 后者追加可行动提示；非 labels 写 403 与 401 语义保持原样（#4351 契约不回归）。
-        # 账号安全策略已归因时不覆盖其 error_code（#6026 优先）。
         if _detail.get("error_code") == "TOKEN_PERMISSION_INSUFFICIENT":
             _error_code = "TOKEN_PERMISSION_INSUFFICIENT"
             if e.status_code == 403 and _is_labels_write(method, url, body):
@@ -545,15 +497,7 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
                 if _error_code == "REPO_WRITE_PERMISSION_REQUIRED":
                     _detail["message"] = f"{msg}；{_LABELS_WRITE_ACTION_HINT}"
             _detail["error_code"] = _error_code
-        # Issue #6006：401/403 统一挂失败层 + 可执行恢复指引；裸上游报文（如
-        # ``UN_KNOW 403 Forbidden - Unauthorized access``）不得无归因透出——原文保留为
-        # 子串（排障/既有断言可读），状态码与 error_code 语义零变更（#549/#558/#4351）。
-        # #6026 账号安全拦截已自带 action/retryable，不再叠加 token_resolve recovery。
         if e.status_code in (401, 403) and not _security_blocked:
-            # 恢复指引**只有一条生成路径**：auth_failure_recovery 按 credential_source 分流
-            # （403×user → 「补本人账号的仓库读权限 / 换绑有权限的本人账号」；401×user 由下面
-            # 的既有分支复用 message），不再在本层单独覆盖 recovery（#7347 复审 CS1-18）。
-            # provider 前缀统一取用户可见的平台名，与 token_error 的文案口径同源。
             from src.domains.runtime.vcs.token_error import platform_display_name
             _auth_fields = auth_failure_fields(
                 e.status_code, e.message or str(e),
@@ -561,8 +505,6 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
                 credential_source=_cred_source)
             _detail.update(_auth_fields)
             if e.status_code == 401 and _cred_source == "user":
-                # 用户本人凭据 401 的处置是重新登录/绑定本人账号（#4411）；token_resolve
-                # 的通用 recovery 指向「仓库凭据被上游拒绝」，不能套用到用户凭据上。
                 _detail["recovery"] = _detail.get("message") or ""
             else:
                 _detail["message"] = attribute_message(
@@ -571,8 +513,6 @@ def _vcs_req(provider: str, method: str, url: str, token: str, body: dict | None
     except UpstreamTimeoutError as e:
         _log_upstream_failure(method, provider, url, 504, str(e), kind="upstream timeout")
         if method != "GET":
-            # 写超时（Issue #1940，#2084 移植）：落地状态不确定 → 504 + uncertain + request_id
-            # + 回读核对指引；读超时维持 502（读操作落地态无副作用）。
             from src.kernel.config import request_id_var
             rid = request_id_var.get()
             raise HTTPException(status_code=504, detail={
@@ -660,16 +600,13 @@ def _branch_tip_single(owner: str, repo: str, ref: str, token: str, p: str, repo
     try:
         branch = _vcs_req(p, "GET", _url, token)
     except HTTPException as e:
-        # 404 = 该分支不存在，属正常路径（是否 stale 交给下面的列表 + commits 兜底判定），
-        # 保持低级别；其余状态码是真实故障，必须留痕——与同文件回退分支的 warning 口径
-        # 一致（MR 3108 CS3-02、NR 建议 5）。
         if e.status_code == 404:
             log.debug(f"branch tip single 404 {owner}/{repo}@{ref} provider={p}")
         else:
             log.warning(f"branch tip single lookup failed {owner}/{repo}@{ref} "
                         f"provider={p} status={e.status_code}")
         return None
-    except Exception as e:  # noqa: BLE001 - 回退列表路径，不阻断
+    except Exception as e:
         log.warning(f"branch tip single lookup degraded {owner}/{repo}@{ref} "
                     f"provider={p}: {e!r}")
         return None
@@ -705,7 +642,7 @@ def _provider_branch_tip(owner: str, repo: str, ref: str, token: str, p: str,
         try:
             from src.domains.runtime.vcs.pr_resync import cached_branch_tip, push_tip
             pushed = push_tip(_rk, ref)
-        except Exception:  # noqa: BLE001 - 缓存失败不影响主路径
+        except Exception:
             pushed = ""
         if pushed:
             return {"exists": True, "sha": pushed, "source": "push"}
@@ -713,7 +650,7 @@ def _provider_branch_tip(owner: str, repo: str, ref: str, token: str, p: str,
             from src.domains.runtime.vcs.pr_resync import (
                 SNAPSHOT_TIP_SOURCE, cached_branch_tip)
             cached = cached_branch_tip(_rk, ref)
-        except Exception:  # noqa: BLE001 - 缓存失败不影响主路径
+        except Exception:
             cached = ""
         if cached:
             return {"exists": True, "sha": cached, "source": SNAPSHOT_TIP_SOURCE}
@@ -727,7 +664,7 @@ def _provider_branch_tip(owner: str, repo: str, ref: str, token: str, p: str,
         if e.status_code == 404:
             return {"exists": False, "sha": "", "source": "branches"}
         return None
-    except Exception as e:  # noqa: BLE001 - fail-open，但留痕避免静默降级（MR 3108 CS3-02）
+    except Exception as e:
         log.warning(f"branch tip lookup degraded {owner}/{repo}@{ref}: {e!r}")
         return None
     if isinstance(branches, list):
@@ -740,7 +677,6 @@ def _provider_branch_tip(owner: str, repo: str, ref: str, token: str, p: str,
             sha = str(commit.get("sha") or commit.get("id") or b.get("sha") or "").strip()
             _remember_branch_tip(_rk, ref, sha)
             return {"exists": True, "sha": sha, "source": "branches"}
-        # 分支不在首批列表：用 commits?sha 精确兜底（GitCode/GitHub 支持按分支名过滤）
         try:
             commits = _vcs_req(p, "GET",
                                _vcs_url(owner, repo, "/commits",
@@ -748,13 +684,11 @@ def _provider_branch_tip(owner: str, repo: str, ref: str, token: str, p: str,
         except HTTPException as e:
             if e.status_code == 404 and p in ("gitcode", "github"):
                 return {"exists": False, "sha": "", "source": "commits"}
-            # CS3-02（MR !3108 架构复审）：commits 兜底查询失败此前完全静默，
-            # 排障不可见 → 落 warning（不阻断主路径，返回 None 保持 fail-open）。
             log.warning(f"pr_resync: branch tip commits fallback failed "
                         f"owner={owner} repo={repo} ref={ref} provider={p} "
                         f"status={e.status_code}")
             return None
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             log.warning(f"pr_resync: branch tip commits fallback error "
                         f"owner={owner} repo={repo} ref={ref} provider={p} "
                         f"{e!r}")
@@ -784,7 +718,7 @@ def _remember_branch_tip(repo_key: str, ref: str, sha: str) -> None:
     try:
         from src.domains.runtime.vcs.pr_resync import remember_branch_tip
         remember_branch_tip(repo_key, ref, sha)
-    except Exception as _e:  # noqa: BLE001
+    except Exception as _e:
         log.debug(f"pr_resync: cache branch tip skipped: {_e}")
 
 
@@ -800,7 +734,7 @@ def resolve_live_pr_head_tip(repo_key: str, pr_number, token: str = "") -> dict:
     try:
         from src.kernel.repo_key import parse_repo_key
         p, owner, repo = parse_repo_key(repo_key)
-    except Exception as _e:  # noqa: BLE001 - 非法 repo_key 不阻断去重闸
+    except Exception as _e:
         log.warning(f"pr_resync: live head tip parse repo_key failed {repo_key}: {_e}")
         return out
     try:
@@ -814,11 +748,11 @@ def resolve_live_pr_head_tip(repo_key: str, pr_number, token: str = "") -> dict:
         try:
             from src.domains.mgmt.public import get_gitcode_token
             _token = get_gitcode_token(repo_key=repo_key) or ""
-        except Exception:  # noqa: BLE001 - 无内部 token 时仍尝试匿名查询
+        except Exception:
             _token = ""
     try:
         detail = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{n}", None, p), _token)
-    except Exception as _e:  # noqa: BLE001 - 详情不可取不阻断（fail-open）
+    except Exception as _e:
         log.warning(f"pr_resync: live head tip pull detail failed {repo_key}#{n}: {_e}")
         return out
     if not isinstance(detail, dict):
@@ -837,7 +771,7 @@ def resolve_live_pr_head_tip(repo_key: str, pr_number, token: str = "") -> dict:
 _PULL_FILES_PAGE_SIZE = 100
 
 
-_PULL_FILES_MAX_PAGES = 20   # 20 × 100 = 2000 文件封顶（与 merge_gate 同口径，防无限翻页）
+_PULL_FILES_MAX_PAGES = 20
 
 
 def _pull_stat_is_int(value) -> bool:
@@ -873,7 +807,7 @@ def _pull_files_payload(resp, provider: str):
     if hook is not None:
         try:
             resp = hook(resp)
-        except Exception as e:  # noqa: BLE001 - 归一失败按「未知形态」显式 null，不阻断端点
+        except Exception as e:
             log.warning(f"pulls files: provider normalize hook failed ({provider}): {e}")
             return None, {}, False
     if isinstance(resp, list):
@@ -921,21 +855,15 @@ def _pull_files_fetch_all(owner: str, repo: str, number: int | str, p: str, toke
                         token)
         batch, pagination, truncated = _pull_files_payload(resp, provider=p)
         if batch is None:
-            # 形态不可识别 → 统计未知（显式 null），不再继续翻页碰运气
             break
         if truncated:
-            # 上游自报变更集被截断（钩子已归一为中性 truncated）：单次全量不成立，
-            # 翻页也补不齐 → complete 保持 False（总数与逐文件汇总均显式 null）
             break
         batch = _normalize_pull_files_diff(batch, warn=False)
-        # Issue #6112：分页全量出口与路由侧共用同一 status 投影，避免 files_enrich/
-        # 合并闸门读到未回填的文件列表（同一上游的两个消费路径不能再分叉）。
         batch = _project_pull_files_status(batch)
         if hint is None and _pull_stat_is_int(pagination.get("changed_files")):
             hint = pagination["changed_files"]
         added = 0
         for item in batch:
-            # 去重键只认平台无关字段（filename 由 provider 钩子保证）；无 filename 时按整条内容
             key = (item.get("filename") or json.dumps(item, sort_keys=True, default=str))
             if key in seen:
                 continue
@@ -945,9 +873,6 @@ def _pull_files_fetch_all(owner: str, repo: str, number: int | str, p: str, toke
         if hint is not None and len(files) >= hint:
             complete = True
             break
-        # 结束判据（顺序敏感）：
-        #   ① 本页无新增 → 上游对任何 page 返回同一份数据（GitCode 实测），已收全；
-        #   ② 本页条数 != 请求页大小 → 数据流结束（短页），或上游无视分页返回全量（超长页）。
         if added == 0 or len(batch) != _PULL_FILES_PAGE_SIZE:
             if len(batch) > _PULL_FILES_PAGE_SIZE:
                 log.debug(f"pulls files: upstream ignores pagination "
@@ -1011,8 +936,6 @@ _PULL_FILE_STATUS_ALIASES = {
     "edit": "modified", "modify": "modified", "m": "modified",
     "removed": "removed", "deleted": "removed", "delete": "removed", "d": "removed",
     "renamed": "renamed", "rename": "renamed", "r": "renamed",
-    # 上游显式值原样保留：不把 unchanged 改写成 modified（同端点 diff_unavailable_reason
-    # 的 empty_file 判定依赖该值），也不把 copied 改写成 added 丢掉「复制」语义。
     "unchanged": "unchanged", "copied": "copied", "copy": "copied",
 }
 
@@ -1155,8 +1078,6 @@ def _project_pull_files_status(resp):
         if inferred:
             item["status"] = inferred
             continue
-        # 无 diff 可判：二进制/too_large 或行数证明内容变化 → modified；行数均零/缺失
-        # （无法证明）也不得标 unchanged，列表内条目默认按 modified 处理。
         item["status"] = "modified"
     return resp
 

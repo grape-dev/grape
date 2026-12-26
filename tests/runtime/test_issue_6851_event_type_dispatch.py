@@ -1,14 +1,3 @@
-"""Issue #6851：派发层按真实事件来源统一注入 DEVOPS_EVENT_TYPE。
-
-覆盖：
-- ``resolve_dispatch_event_type``：evt 的 type / event_type、events 行按 seq 回查、
-  chat 会话内在来源兜底、无法确定时返回空串（不臆造）；
-- ``_apply_runtime_env_contract``：worker 传参为空时以 env 快照为真值、快照也为空时按
-  event_seq 回查，并把结果回写 env（direct 与 worker 同源同口径）；
-- 缺值时输出可检索的结构化告警 ``DEVOPS_EVENT_TYPE_MISSING``；
-- 任务启动日志记录 env 键集合，且只留键名、不含敏感值；
-- chat 会话 env（``chat_session_env_extra``）携带 ``DEVOPS_EVENT_TYPE=chat``。
-"""
 import os
 import sys
 from unittest import mock
@@ -17,9 +6,9 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.domains.runtime.agents import executor as ex  # noqa: E402
-from src.domains.runtime.pipeline import event_pipeline as ep  # noqa: E402
-from src.api.chat_session_env import chat_session_env_extra  # noqa: E402
+from src.domains.runtime.agents import executor as ex
+from src.domains.runtime.pipeline import event_pipeline as ep
+from src.api.chat_session_env import chat_session_env_extra
 
 REPO = "gitcode:owner/test-6851"
 

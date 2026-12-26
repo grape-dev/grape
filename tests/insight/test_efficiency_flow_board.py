@@ -1,18 +1,3 @@
-"""能效看板 2.0（flow efficiency）P1 聚合测试。
-
-钉死六条容易回归的口径（对应 docs/weekly-10/efficiency-board-redesign-2026-11-09.md）：
-
-1. **周边界**：ISO 周、周一起算、CST——周日 23:59 与周一 00:00 必须落在不同桶。
-2. **累计积压回算**：周末积压 = created<周末 − completed<周末，不依赖历史快照表；
-   最新一周的积压必须等于当前未关闭数（与 ③ 同源，两处能交叉验证）。
-3. **超龄口径**：50 天 < 阈值，本周未关闭的全部按龄期计数；阈值是"龄期"不是"期限"
-   （grape 无 due date，payload 里 due_date 实测全空且未落库）。
-4. **周期时间样本**：只认 completed 且有 completed_at；completed_at < created_at 的脏数据
-   进 dirty_skipped 而不是负数分位数；全部 <1 天时 unit 自动切 hours（"P50 0.0 天"没有信息量）。
-5. **子任务不计**：is_subtask_mode=1 的行不进任何口径（归属父需求，防重复计）。
-6. **端点契约**：注册在 /api/dashboard/efficiency/board、仓库隔离、空 repo 空态、
-   匿名 401。
-"""
 import os
 import sqlite3
 import sys
@@ -22,13 +7,12 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.domains.insight.observability import efficiency as eff  # noqa: E402
+from src.domains.insight.observability import efficiency as eff
 
-NOW = datetime(2026, 11, 9, 12, 0, 0)   # 2026-11-09 是周一，ISO 2026-W46
+NOW = datetime(2026, 11, 9, 12, 0, 0)
 
 
 def _cursor():
-    """内存 SQLite + 最小 issue 表（只建本模块用到的列）。"""
     conn = sqlite3.connect(":memory:")
     conn.execute(
         "CREATE TABLE issue (status TEXT, created_at TEXT, completed_at TEXT,"
@@ -49,10 +33,8 @@ def _seed(c, rows, repo_key="gitcode:org/repo"):
     c.connection.commit()
 
 
-# ------------------------------------------------------------- 周边界
 
 def test_week_boundary_monday_start():
-    """周日 23:59 与周一 00:00 分属两周；2026-11-09 周一属 W46。"""
     assert eff.iso_week_label(NOW) == "2026-W46"
     sun = datetime(2026, 11, 8, 23, 59, 0)
     mon = datetime(2026, 11, 9, 0, 0, 0)
@@ -65,9 +47,9 @@ def test_week_boundary_monday_start():
 def test_created_split_across_weeks():
     conn, c = _cursor()
     _seed(c, [
-        {"created_at": "2026-11-08 23:59:00"},   # W45 周日
-        {"created_at": "2026-11-09 00:00:00"},   # W46 周一
-        {"created_at": "2026-11-09 08:00:00"},   # W46
+        {"created_at": "2026-11-08 23:59:00"},
+        {"created_at": "2026-11-09 00:00:00"},
+        {"created_at": "2026-11-09 08:00:00"},
     ])
     rows = c.execute(
         "SELECT status, created_at, completed_at, created_by, assignee, user_id"
@@ -77,18 +59,13 @@ def test_created_split_across_weeks():
     assert tp["created"] == [1, 2], tp
 
 
-# ------------------------------------------------------------- 累计积压
 
 def test_backlog_recalc_and_matches_open_total():
-    """积压回算：第 N 周末积压 = 之前创建 − 之前完成；最新一周 = 当前未关闭数。"""
     conn, c = _cursor()
     _seed(c, [
-        # 上周创建未完成
         {"created_at": "2026-11-03 10:00:00", "status": "processing"},
-        # 上周创建、本周一完成
         {"created_at": "2026-11-03 10:00:00", "status": "completed",
          "completed_at": "2026-11-09 09:00:00"},
-        # 本周创建已取消（不算完成，也不算在制）
         {"created_at": "2026-11-09 08:00:00", "status": "cancelled",
          "completed_at": "2026-11-09 09:30:00"},
     ])
@@ -97,12 +74,11 @@ def test_backlog_recalc_and_matches_open_total():
         " FROM issue").fetchall()
     tp = eff.build_throughput(rows, NOW, weeks=2)
     summary = eff.build_summary(rows, NOW)
-    # W45 末：创建 2，完成 0 → 积压 2；W46 末：创建 3，完成 1 → 积压 2（cancelled 不进 completed）
     assert tp["backlog"] == [2, 2], tp
     assert tp["created"] == [2, 1], tp
     assert tp["completed"] == [0, 1], tp
-    assert summary["open_total"] == 1, summary   # 只有 processing 那条算在制
-    assert tp["backlog"][-1] == summary["open_total"] + 1  # +1 = cancelled 也算"关闭"
+    assert summary["open_total"] == 1, summary
+    assert tp["backlog"][-1] == summary["open_total"] + 1
 
 
 def test_net_flow_week_math_and_trend():
@@ -122,10 +98,9 @@ def test_net_flow_week_math_and_trend():
     assert nf["week_created"] == 2
     assert nf["week_completed"] == 1
     assert nf["week_net"] == 1
-    assert nf["backlog_trend"] == "up", nf   # 积压从 1 涨到 2
+    assert nf["backlog_trend"] == "up", nf
 
 
-# ------------------------------------------------------------- 超龄
 
 def test_aging_threshold_7_days_is_by_age_not_due_date():
     conn, c = _cursor()
@@ -133,7 +108,6 @@ def test_aging_threshold_7_days_is_by_age_not_due_date():
         {"created_at": (NOW - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")},
         {"created_at": (NOW - timedelta(days=8)).strftime("%Y-%m-%d %H:%M:%S")},
         {"created_at": (NOW - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")},
-        # 已关闭的不进龄期
         {"created_at": (NOW - timedelta(days=40)).strftime("%Y-%m-%d %H:%M:%S"),
          "status": "completed",
          "completed_at": (NOW - timedelta(days=38)).strftime("%Y-%m-%d %H:%M:%S")},
@@ -144,30 +118,25 @@ def test_aging_threshold_7_days_is_by_age_not_due_date():
     ag = eff.build_aging(rows, NOW, threshold_days=7)
     assert ag["open"] == 3
     assert ag["threshold_days"] == 7
-    assert ag["over_threshold"] == 2, ag       # 8 天 + 30 天
+    assert ag["over_threshold"] == 2, ag
     assert ag["sample"] == 3
     assert sum(b["count"] for b in ag["buckets"]) == 3
-    # 桶边界：1 天 → "8-24小时"；8 天 → "1-2周"；30 天 → ">2周"
     by_label = {b["label"]: b["count"] for b in ag["buckets"]}
     assert by_label["8-24小时"] == 1
     assert by_label["1-2周"] == 1
     assert by_label[">2周"] == 1
 
 
-# ------------------------------------------------------------- 周期时间
 
 def test_cycle_time_skips_dirty_and_switches_to_hours():
     conn, c = _cursor()
     _seed(c, [
-        # 2 分钟 / 4 分钟：分钟级 → unit=hours
         {"created_at": "2026-11-09 09:00:00", "status": "completed",
          "completed_at": "2026-11-09 09:02:00"},
         {"created_at": "2026-11-09 09:00:00", "status": "completed",
          "completed_at": "2026-11-09 09:04:00"},
-        # 脏数据：完成早于创建 → 只进 dirty_skipped
         {"created_at": "2026-11-09 09:00:00", "status": "completed",
          "completed_at": "2026-11-09 08:00:00"},
-        # 未完成不进样本
         {"created_at": "2026-11-09 09:00:00", "status": "processing"},
     ])
     rows = c.execute(
@@ -176,12 +145,11 @@ def test_cycle_time_skips_dirty_and_switches_to_hours():
     ct = eff.build_cycle_time(rows)
     assert ct["sample"] == 2, ct
     assert ct["dirty_skipped"] == 1, ct
-    assert ct["unit"] == "minutes", ct   # P90 < 1 小时 → 分钟级出数
-    assert ct["p50"] == 2.0, ct          # [2,4] 分钟的 nearest-rank 中位取到 2
+    assert ct["unit"] == "minutes", ct
+    assert ct["p50"] == 2.0, ct
     assert sum(b["count"] for b in ct["buckets"]) == 2
 
 
-# ------------------------------------------------------------- 子任务 / 空态
 
 def test_subtask_rows_excluded():
     conn, c = _cursor()
@@ -213,7 +181,6 @@ def test_no_rows_sets_empty_flag():
     assert out["cycle_time"]["p50"] is None
 
 
-# ------------------------------------------------------------- 端点契约
 
 def _client():
     from fastapi.testclient import TestClient
@@ -232,7 +199,6 @@ def test_endpoint_registered_and_empty_repo_state():
         r = cli.get("/api/dashboard/efficiency/board")
         assert r.status_code == 200, r.text[:300]
         body = r.json()
-        # 未指定仓库 → 空态，不做全库聚合
         assert body.get("empty") is True
         assert body.get("message") == "no_repo_selected"
     finally:
@@ -246,22 +212,17 @@ def test_endpoint_requires_auth():
     r = cli.get("/api/dashboard/efficiency/board", params={"repo": "org/repo"})
     assert r.status_code in (401, 403), r.status_code
 
-# ------------------------------------------------------------- ⑨ 在办分布（P2）
 
 def test_bot_name_rule_matches_dashboard_1337():
-    """bot 规则：`bot` / `*_bot` / `*-bot`；abbot / robot / talbot 是真人不能误杀。"""
     for name in ("grape_bot", "svc-bot", "bot", "Grape_BOT"):
         assert eff.is_bot_name(name), name
     for name in ("abbot", "robot", "talbot", "botanist"):
         assert not eff.is_bot_name(name), name
-    # 名单命中（非 bot 形态的机器人靠名单）
     assert eff.is_bot_name("svc-account", ["svc-account"])
     assert not eff.is_bot_name("", ["svc-account"])
 
 
 def test_wip_distribution_grouping_order_and_total():
-    """归属 created_by 优先→assignee→user_id；人类降序 → bot 灰行 → 未分配垫底；
-    合计必须等于 ③ 在制工作项数（同源同口径）。"""
     conn, c = _cursor()
     _seed(c, [
         {"created_at": "2026-11-01 09:00:00", "created_by": "alice"},
@@ -270,10 +231,8 @@ def test_wip_distribution_grouping_order_and_total():
         {"created_at": "2026-11-01 09:00:00", "created_by": "", "assignee": "bob"},
         {"created_at": "2026-11-01 09:00:00", "created_by": "grape_bot"},
         {"created_at": "2026-11-01 09:00:00", "created_by": "", "assignee": ""},
-        # 已关闭不进在办
         {"created_at": "2026-11-01 09:00:00", "created_by": "alice",
          "status": "completed", "completed_at": "2026-11-02 09:00:00"},
-        # 子任务不进（build_board 的 SQL 已过滤，这里模拟过滤后的行）
     ])
     rows = c.execute(
         "SELECT status, created_at, completed_at, created_by, assignee, user_id"
@@ -284,7 +243,6 @@ def test_wip_distribution_grouping_order_and_total():
     assert [i["count"] for i in wip["items"]] == [3, 1, 1, 1], wip
     assert [i["kind"] for i in wip["items"]] == ["human", "human", "bot", "unassigned"], wip
     assert wip["human_total"] == 4 and wip["bot_total"] == 1 and wip["unassigned_total"] == 1
-    # 已完成按同一归属链计数：alice 那 1 条 completed 要出现在 alice 行上
     assert wip["items"][0]["completed"] == 1, wip["items"]
     assert wip["items"][1]["completed"] == 0
     assert wip["completed_total"] == 1
@@ -309,7 +267,6 @@ def test_wip_falls_back_to_uid_mapping():
 
 
 def test_wip_total_equals_aging_open_in_board():
-    """⑨ 与 ③ 必须同源同数——两处口径漂移是最容易被用户发现的那类 bug。"""
     conn, c = _cursor()
     _seed(c, [
         {"created_at": "2026-10-01 09:00:00", "created_by": "alice"},
@@ -321,7 +278,6 @@ def test_wip_total_equals_aging_open_in_board():
     assert out["wip_by_assignee"]["total"] == out["aging"]["open"] == \
         out["summary"]["open_total"] == 3, out["wip_by_assignee"]
 
-# ------------------------------------------------------------- ⑩ 任务交付时长（P3）
 
 def _seed_task(c, status, started, completed, agent_type="coding", repo="gitcode:org/repo"):
     c.execute(
@@ -331,11 +287,9 @@ def _seed_task(c, status, started, completed, agent_type="coding", repo="gitcode
 
 
 def test_task_delivery_grouping_and_units():
-    """all 组 = 全集；failed 组独立出数（失败任务几乎立即失败，混在一起会被压平）。"""
     conn, c = _cursor()
     c.execute("CREATE TABLE agent_tasks (status TEXT, started_at TEXT, completed_at TEXT,"
               " agent_type TEXT, repo_key TEXT)")
-    # 2 分钟 / 4 分钟 completed；10 秒 failed；无 completed_at 的 queued 不计
     _seed_task(c, "completed", "2026-11-09T01:00:00+00:00", "2026-11-09T01:02:00+00:00", "coding")
     _seed_task(c, "completed", "2026-11-09T01:00:00+00:00", "2026-11-09T01:04:00+00:00", "qa")
     _seed_task(c, "failed", "2026-11-09T01:00:00+00:00", "2026-11-09T01:00:10+00:00", "coding")
@@ -344,9 +298,9 @@ def test_task_delivery_grouping_and_units():
 
     allg = eff.build_task_delivery(rows)
     assert allg["group_by"] == "all"
-    assert allg["sample"] == 3, allg           # queued 无 completed_at 不进样本
-    assert allg["total_tasks"] == 4, allg      # 但任务总数如实反映
-    assert allg["p50_min"] == 2.0, allg        # [2, 4, 0.167] 分钟的 nearest-rank 中位
+    assert allg["sample"] == 3, allg
+    assert allg["total_tasks"] == 4, allg
+    assert allg["p50_min"] == 2.0, allg
     assert allg["p90_min"] == 4.0, allg
     assert set(allg["by_status"]) == {"completed", "failed"}
     assert allg["by_status"]["completed"]["sample"] == 2
@@ -357,17 +311,16 @@ def test_task_delivery_grouping_and_units():
     failed = eff.build_task_delivery(rows, group_by="failed")
     assert failed["sample"] == 1
     assert failed["p50_min"] == round(10 / 60.0, 2), failed
-    assert failed["by_status"]["completed"]["sample"] == 2   # 拆分不受 group_by 影响
+    assert failed["by_status"]["completed"]["sample"] == 2
 
 
 def test_task_delivery_skips_dirty_and_timezone_neutral():
-    """completed_at < started_at 进 dirty_skipped；UTC 时间相减不受时区影响。"""
     conn, c = _cursor()
     c.execute("CREATE TABLE agent_tasks (status TEXT, started_at TEXT, completed_at TEXT,"
               " agent_type TEXT, repo_key TEXT)")
     _seed_task(c, "completed", "2026-11-09T01:00:00+00:00", "2026-11-09T00:00:00+00:00")
     _seed_task(c, "completed", "2026-11-09T01:00:00+00:00",
-               "2026-11-09T03:00:00+00:00")   # 2 小时
+               "2026-11-09T03:00:00+00:00")
     rows = c.execute("SELECT status, started_at, completed_at, agent_type FROM agent_tasks").fetchall()
     td = eff.build_task_delivery(rows)
     assert td["sample"] == 1, td
@@ -387,10 +340,8 @@ def test_board_includes_task_delivery_section():
     assert td["by_status"]["completed"]["sample"] == 1
     assert "p50_min" in td and "buckets" in td
 
-# ------------------------------------------------------------- 下钻：周→日 / 桶→issue（第三轮）
 
 def _detail_cursor():
-    """带 issue 详情列 + 场景表的内存库。"""
     conn = sqlite3.connect(":memory:")
     conn.execute(
         "CREATE TABLE issue (issue_number INTEGER, title TEXT, status TEXT, stage TEXT,"
@@ -424,13 +375,12 @@ def test_parse_week_label():
 
 
 def test_daily_week_sum_equals_weekly_bucket():
-    """周→日下钻必须与周桶对得上：该周 7 天之和 == 该周的周值。"""
     conn, c = _detail_cursor()
     _seed_detail(c, [
-        {"number": 1, "created_at": "2026-11-03 10:00:00"},                       # 周二
-        {"number": 2, "created_at": "2026-11-09 10:00:00"},                       # 下周一
+        {"number": 1, "created_at": "2026-11-03 10:00:00"},
+        {"number": 2, "created_at": "2026-11-09 10:00:00"},
         {"number": 3, "created_at": "2026-11-06 10:00:00", "status": "completed",
-         "completed_at": "2026-11-08 10:00:00"},                                  # 周日完成
+         "completed_at": "2026-11-08 10:00:00"},
     ])
     rows = c.execute(
         "SELECT status, created_at, completed_at, created_by, assignee, user_id"
@@ -447,7 +397,6 @@ def test_daily_week_sum_equals_weekly_bucket():
 
 
 def test_issue_list_buckets_match_aging_and_cycle():
-    """桶下钻的条数必须等于卡片上该桶的数字（同源同桶边界）。"""
     conn, c = _detail_cursor()
     _seed_detail(c, [
         {"number": 1, "created_at": (NOW - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")},
@@ -491,7 +440,7 @@ def test_issue_list_reports_scene_and_falls_back_to_raw_id():
     out = eff.build_issue_list(c, ["gitcode:org/repo"], kind="aging", bucket=">2周", now=NOW)
     scenes = {i["number"]: i["scene"] for i in out["items"]}
     assert scenes[1] == "通用开发"
-    assert scenes[2] == "unknown-scene"      # 场景表查不到时回退原始 id，不静默编造
+    assert scenes[2] == "unknown-scene"
 
 
 def test_issue_list_unknown_kind_and_empty_repo():
@@ -503,11 +452,8 @@ def test_issue_list_unknown_kind_and_empty_repo():
     assert empty["empty"] is True and empty["total"] == 0
 
 def test_wip_sorted_by_total_and_bar_length_variable():
-    """排序口径 = 总条数（未关闭+已完成），与条形长度一致；
-    只有未关闭多但完成少的人不应排在总条数更少的人前面。"""
     conn, c = _cursor()
     _seed(c, [
-        # alice: 1 未关闭 + 3 已完成 = 4
         {"created_at": "2026-11-01 09:00:00", "created_by": "alice"},
         {"created_at": "2026-11-01 09:00:00", "created_by": "alice", "status": "completed",
          "completed_at": "2026-11-02 09:00:00"},
@@ -515,11 +461,9 @@ def test_wip_sorted_by_total_and_bar_length_variable():
          "completed_at": "2026-11-02 09:00:00"},
         {"created_at": "2026-11-01 09:00:00", "created_by": "alice", "status": "completed",
          "completed_at": "2026-11-02 09:00:00"},
-        # bob: 3 未关闭 + 0 已完成 = 3
         {"created_at": "2026-11-01 09:00:00", "created_by": "bob"},
         {"created_at": "2026-11-01 09:00:00", "created_by": "bob"},
         {"created_at": "2026-11-01 09:00:00", "created_by": "bob"},
-        # carol: 0 未关闭 + 1 已完成 → 不进在办分布（WIP 口径只看有在办的人）
         {"created_at": "2026-11-01 09:00:00", "created_by": "carol", "status": "completed",
          "completed_at": "2026-11-02 09:00:00"},
     ])
@@ -529,12 +473,10 @@ def test_wip_sorted_by_total_and_bar_length_variable():
     wip = eff.build_wip_distribution(rows)
     assert [i["name"] for i in wip["items"]] == ["alice", "bob"], wip["items"]
     assert [i["total"] for i in wip["items"]] == [4, 3]
-    assert all(i["name"] != "carol" for i in wip["items"])   # 无在办的人不进 WIP 分布
-    # 未关闭数仍然单独给：bob 的 unfixed 数更高但总条数更低
+    assert all(i["name"] != "carol" for i in wip["items"])
     assert [i["open"] for i in wip["items"]] == [1, 3]
 
 def test_issue_list_pagination_offsets_without_overlap():
-    """分页：total 恒定、页间不重不漏、越界页返回空但 total 仍在。"""
     conn, c = _detail_cursor()
     _seed_detail(c, [
         {"number": i, "created_at": (NOW - timedelta(days=20 + i)).strftime("%Y-%m-%d %H:%M:%S")}
@@ -550,8 +492,7 @@ def test_issue_list_pagination_offsets_without_overlap():
     nums2 = [i["number"] for i in p2["items"]]
     nums3 = [i["number"] for i in p3["items"]]
     assert not (set(nums1) & set(nums2)) and not (set(nums2) & set(nums3))
-    assert set(nums1 + nums2 + nums3) == set(range(1, 46))     # 不重不漏
-    # 稳定排序：同一页两次取结果一致
+    assert set(nums1 + nums2 + nums3) == set(range(1, 46))
     again = eff.build_issue_list(c, keys, kind="aging", bucket=">2周", limit=20, offset=20, now=NOW)
     assert [i["number"] for i in again["items"]] == nums2
     beyond = eff.build_issue_list(c, keys, kind="aging", bucket=">2周", limit=20, offset=200, now=NOW)

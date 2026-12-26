@@ -1,12 +1,3 @@
-"""Issue #6864 热修迁移回归：零交付列 + agent_tasks(repo_key, issue_id) 组合索引。
-
-覆盖（生产同款执行器 `_run_migrations_with_conn`，sqlite 内存库即可）：
-1. 两条迁移已注册（kind=safe + post_check），zero_delivery_tasks 已从冻结老轨
-   常量撤出；
-2. 已盖章存量库补列/建索引并盖章，重跑幂等；
-3. 列没补齐 → post_check 拦住不盖章（禁止「版本号盖死、列缺着」）；
-4. 索引 fn 幂等（已在位跳过 / 1061 视为建成）。
-"""
 import sqlite3
 
 import pytest
@@ -47,7 +38,6 @@ CREATE TABLE agent_tasks (
 
 @pytest.fixture
 def stamped_db(monkeypatch):
-    """存量库模拟：legacy 盖帽，runtime_health_scores 旧 schema、agent_tasks 无索引。"""
     conn = sqlite3.connect(":memory:")
     conn.execute(_OLD_SCORES_DDL)
     conn.execute(
@@ -112,7 +102,6 @@ def test_repo_issue_index_registered():
 
 
 def test_stamped_db_gets_column_and_index(stamped_db):
-    """已盖章存量库：老轨不执行也能补列 + 建索引，各盖一行章。"""
     assert COLUMN not in _columns(stamped_db)
     assert INDEX_NAME not in _indexes(stamped_db)
     ds._run_migrations_with_conn(
@@ -135,7 +124,6 @@ def test_second_run_is_idempotent(stamped_db):
 
 
 def test_no_stamp_when_column_missing(stamped_db, monkeypatch):
-    """列没补上 → post_check 拦住，不盖章（下次启动重试）。"""
     real = ds._ensure_column
 
     def _never(c, tbl, col, ddl, **kw):
@@ -148,11 +136,10 @@ def test_no_stamp_when_column_missing(stamped_db, monkeypatch):
 
 
 def test_index_fn_idempotent_when_present(stamped_db):
-    """索引已在位 → fn 跳过不报错（幂等路径）。"""
     from src.domains.runtime.migrations.agent_tasks_repo_issue_index import (
         ensure_agent_tasks_repo_issue_index, verify_agent_tasks_repo_issue_index)
     ensure_agent_tasks_repo_issue_index()
     first = _indexes(stamped_db)
     ensure_agent_tasks_repo_issue_index()
     assert first == _indexes(stamped_db)
-    verify_agent_tasks_repo_issue_index()  # 在位即通过
+    verify_agent_tasks_repo_issue_index()

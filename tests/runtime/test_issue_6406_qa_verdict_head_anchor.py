@@ -1,13 +1,3 @@
-"""Issue #6406：qa_verdict 守卫对齐锚点重写为 worktree HEAD ↔ pulls head.sha。
-
-覆盖：
-- 显式 head 锚点（worktree HEAD）与远端 PR head 一致 → 放行；
-- adopted tip / pushed commit 分叉但 worktree HEAD 已对齐 → 合规交办；
-- 仅传 pushed_commit / adopted tip 不驱动对齐判定；
-- 显式锚点与远端 head 不一致 → fail-open 放行并输出断言日志；
-- verdict=fail 时显式锚点不越过同轮去重与最新 Required 清单注入；
-- 无显式锚点时拒绝响应仍携带两枚比对 sha 与 head_sha 重锚自愈路径。
-"""
 from src.domains.runtime.event_store import append_event
 from src.kernel.session_manager import db, db_lock
 from tests.runtime._a2a_guard_support import REPO_KEY, A2AGuardTestBase
@@ -95,8 +85,6 @@ class TestQAverdictHeadAnchor(A2AGuardTestBase):
         assert len(self._coding_events()) == 1
 
     def test_transfer_drift_with_aligned_worktree_head_dispatches(self, monkeypatch):
-        """rebase/force-push 让 adopted tip 与 pushed commit 分叉，但 worktree HEAD
-        与远端 PR head 一致 → 合规交办不得被 transfer mismatch 误拒。"""
         client = self._setup()
         self._patch_live_head(monkeypatch)
         self._seed_qa_pass()
@@ -183,7 +171,6 @@ class TestQAverdictHeadAnchor(A2AGuardTestBase):
         reanchor = data["reanchor"]
         assert "head_sha" in reanchor["switch"], reanchor
         assert reanchor["placement"] and reanchor["usage"], reanchor
-        # #5270 可读文案回归：force/procedure 仍在 error 中。
         assert "force=true" in data["error"], data
         assert "procedure" in data["error"], data
 

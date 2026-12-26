@@ -1,12 +1,3 @@
-"""Issue #2095（上游 #14）回归：存量库补齐 event_action_filter 默认规则。
-
-验收：
-- 空表 → 补满全部默认规则；
-- 表里已有**部分**行（老版本只灌一半 / 用户先加了自定义规则）→ 补齐缺项，不能整表跳过
-  （整表跳过 = 缺的规则命中 no_rule 按放行，webhook 事件行为与全新安装不一致且不报错）；
-- 已有行（含用户改过的 allow/actor）原样保留，不被覆盖；
-- 写入后仍缺 → 抛错让迁移不盖章（不假绿）。
-"""
 import os
 import sys
 from pathlib import Path
@@ -83,7 +74,6 @@ def test_idempotent_when_rules_already_present(dbs):
 
 
 def test_backfills_missing_defaults_next_to_custom_rule(dbs):
-    """自定义规则存在时，缺的默认项必须补上（旧实现整表跳过 → 这里会失败）。"""
     _reset(dbs)
     _insert(dbs, "custom_event", "custom_action", 1)
     dbs._fn_seed_event_action_filter_once()
@@ -94,7 +84,6 @@ def test_backfills_missing_defaults_next_to_custom_rule(dbs):
 
 
 def test_backfills_partial_legacy_seed(dbs):
-    """模拟老版本只灌了 2 条：其余 14 条必须补上。"""
     _reset(dbs)
     _insert(dbs, "issue_updated", "close", 2, side="close_issue_tasks")
     _insert(dbs, "pull_request_opened", "open", 1)
@@ -106,7 +95,6 @@ def test_backfills_partial_legacy_seed(dbs):
 
 
 def test_does_not_overwrite_user_modified_default_row(dbs):
-    """用户把某条默认规则的 allow 改过 → 补种不得覆盖。"""
     _reset(dbs)
     _insert(dbs, "issue_updated", "update", 0, actor="user")
     dbs._fn_seed_event_action_filter_once()
@@ -115,7 +103,6 @@ def test_does_not_overwrite_user_modified_default_row(dbs):
 
 
 def test_raises_when_backfill_incomplete(dbs, monkeypatch):
-    """写入没生效时必须抛错（否则迁移照样盖章 = 假绿）。"""
     _reset(dbs)
     monkeypatch.setattr(dbs, "_seed_event_action_filter", lambda: None)
     with pytest.raises(RuntimeError):
@@ -125,11 +112,10 @@ def test_raises_when_backfill_incomplete(dbs, monkeypatch):
 def test_postcheck_passes_when_all_defaults_present(dbs):
     _reset(dbs)
     dbs._fn_backfill_event_action_filter_defaults()
-    dbs._postcheck_backfill_event_action_filter_defaults()  # 不抛即通过
+    dbs._postcheck_backfill_event_action_filter_defaults()
 
 
 def test_postcheck_raises_when_a_default_is_missing(dbs):
-    """盖章前校验：缺一条默认规则就不许盖章（缺项会被当 no_rule 放行）。"""
     _reset(dbs)
     dbs._fn_backfill_event_action_filter_defaults()
     with dbs.db_lock:

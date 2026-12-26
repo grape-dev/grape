@@ -1,11 +1,4 @@
 #!/usr/bin/env python3
-"""Grape 特有架构约束检查脚本。
-
-只读。标准库。检查 Grape 项目的核心架构约束是否被违反。
-
-Usage:
-    python grape_constraint_check.py [path] [--json]
-"""
 
 import argparse
 import json
@@ -36,7 +29,6 @@ def walk(root: Path):
 
 
 def check_uvicorn_workers(root: Path):
-    """Gate 1-1: 检查 uvicorn 启动参数是否为单 worker。"""
     findings = []
     patterns = [
         (r'--workers\s+[2-9]\d*', "uvicorn 多 worker 启动参数"),
@@ -63,7 +55,6 @@ def check_uvicorn_workers(root: Path):
 
 
 def check_conftest_setdefault(root: Path):
-    """Gate 1-6: conftest.py 是否用 setdefault 而非强制覆盖。"""
     findings = []
     conftest = root / "tests" / "conftest.py"
     if not conftest.exists():
@@ -83,7 +74,6 @@ def check_conftest_setdefault(root: Path):
                 "evidence": line.strip()[:200],
                 "risk": ".env 已设置 mysql 时 setdefault 无效，测试可能连生产库",
             })
-    # Gate 1-7: 检查是否清除 MySQL 参数
     has_clear = bool(re.search(r'DEVOPS_DB_HOST.*pop|DEVOPS_DB_HOST.*del', text))
     if not has_clear:
         findings.append({
@@ -99,7 +89,6 @@ def check_conftest_setdefault(root: Path):
 
 
 def check_bare_delete(root: Path):
-    """Gate 1-8: DELETE 语句是否带 WHERE 子句。"""
     findings = []
     delete_re = re.compile(r'DELETE\s+FROM\s+\w+', re.I)
     where_re = re.compile(r'\bWHERE\b', re.I)
@@ -113,7 +102,6 @@ def check_bare_delete(root: Path):
         lines = text.splitlines()
         for i, line in enumerate(lines, 1):
             if delete_re.search(line) and not where_re.search(line):
-                # Check next few lines for WHERE
                 context = "\n".join(lines[i-1:min(i+3, len(lines))])
                 if not where_re.search(context):
                     findings.append({
@@ -129,7 +117,6 @@ def check_bare_delete(root: Path):
 
 
 def check_worker_manifest(root: Path):
-    """Gate 1-5: Worker MANIFEST 是否包含必要文件。"""
     findings = []
     wp = root / "src" / "kernel" / "worker_package.py"
     if not wp.exists():
@@ -138,9 +125,6 @@ def check_worker_manifest(root: Path):
         text = wp.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return findings
-    # Issue #2010: 原顶层模块的 canonical 实现都在 src/kernel/，MANIFEST 以目录条目覆盖
-    # MED-3：必检面回补——原三条（src/auth/、src/token_service.py、src/token_resolver.py）
-    # 在 #2010 收拢后 canonical 落在 src/kernel/；另两条是 worker 启动强依赖的目录。
     required = ["src/kernel/", "src/domains/", "src/domains/runtime/vcs/"]
     for req in required:
         if req not in text:
@@ -157,7 +141,6 @@ def check_worker_manifest(root: Path):
 
 
 def check_threading_lock_cross_process(root: Path):
-    """Gate 1-2: 检查是否用 threading.Lock 处理跨进程数据（应走 db_lock）。"""
     findings = []
     for f in walk(root):
         if f.suffix != ".py":
@@ -166,14 +149,12 @@ def check_threading_lock_cross_process(root: Path):
             text = f.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        # Skip lock.py itself and test files
         rel = str(f.relative_to(root))
         if rel.endswith("lock.py") or "/test" in rel:
             continue
         lines = text.splitlines()
         for i, line in enumerate(lines, 1):
             if re.search(r'threading\.Lock\(\)|threading\.RLock\(\)', line):
-                # Check if it's used for cross-process data (heuristic: nearby DB access)
                 context = "\n".join(lines[max(0,i-5):min(i+5,len(lines))])
                 if re.search(r'db\.|cursor|execute|commit', context):
                     findings.append({
@@ -190,7 +171,6 @@ def check_threading_lock_cross_process(root: Path):
 
 
 def check_frontend_version_bump(root: Path, changed_files=None):
-    """Gate 3-1: 检查前端 JS 改动后是否 bump 版本号。"""
     findings = []
     index_html = root / "src" / "api" / "static" / "index.html"
     if not index_html.exists():
@@ -199,16 +179,13 @@ def check_frontend_version_bump(root: Path, changed_files=None):
         text = index_html.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return findings
-    # Extract current version numbers
     versions = {}
     for m in re.finditer(r'(app|issues|runtimes)\.js\?v=(\d+)', text):
         versions[m.group(1) + ".js"] = int(m.group(2))
-    # If changed_files includes JS files, check if version was bumped
     if changed_files:
         for cf in changed_files:
             basename = os.path.basename(cf)
             if basename in versions:
-                # Version exists in index.html, OK
                 pass
             elif basename.endswith('.js') and basename in ('app.js', 'issues.js', 'runtimes.js'):
                 findings.append({
@@ -224,7 +201,6 @@ def check_frontend_version_bump(root: Path, changed_files=None):
 
 
 def check_credentials_in_diff(root: Path, changed_files=None):
-    """Gate 2-3: 检查 PR 是否引入真实凭据。"""
     findings = []
     patterns = [
         (r'AKIA[A-Z0-9]{16}', "AWS 密钥"),
@@ -247,7 +223,6 @@ def check_credentials_in_diff(root: Path, changed_files=None):
         for i, line in enumerate(text.splitlines(), 1):
             for pat, desc in patterns:
                 if re.search(pat, line):
-                    # Mask the value
                     masked = re.sub(pat, lambda m: m.group(0)[:4] + '****', line)
                     findings.append({
                         "gate": "2-3",
@@ -261,11 +236,7 @@ def check_credentials_in_diff(root: Path, changed_files=None):
     return findings
 
 
-# ---------------------------------------------------------------------------
-# 规则 2.0 静态可检项（Issue #467）：A6 表名 / B1 SQL 双模式 / D1 i18n
-# ---------------------------------------------------------------------------
 
-# A6: 存量表名白名单（grape 主仓既有表，规则 2.0 只约束新增表）
 LEGACY_TABLES = {
     "admin_accounts", "agent_runtimes", "agent_runtimes_new", "agent_shared_knowledge",
     "agent_tasks", "agent_type", "agent_type_config", "agent_type_runtime_pool",
@@ -291,16 +262,10 @@ LEGACY_TABLES = {
     "user_repos", "verification_codes", "vod_conversations",
 }
 
-# A6: 合法新表名前缀（主控系统 / 运营管理台）
 TABLE_PREFIX_RULE = re.compile(r"^(grape_t_|grape_admin_t_)[a-z][a-z0-9_]*$")
 
 
 def check_table_naming(root: Path, changed_files=None):
-    """规则 2.0 A6【Critical】: 新增数据库表名规则（grape_t_xxx / grape_admin_t_xxx）。
-
-    只检查 PR 变更文件（或全仓 py/sql 文件）中的 CREATE TABLE 语句；
-    存量表名（LEGACY_TABLES 白名单）不报。
-    """
     findings = []
     create_re = re.compile(r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"\\[]?([A-Za-z_][A-Za-z0-9_]*)", re.I)
     if changed_files:
@@ -313,7 +278,6 @@ def check_table_naming(root: Path, changed_files=None):
         files = [f for f in walk(root) if f.suffix.lower() in (".py", ".sql")]
     for f in files:
         rel = str(f.relative_to(root)) if f.is_relative_to(root) else str(f)
-        # 测试夹具表（临时 fixture）、翻译层内部语句与技能自身脚本不参与生产表名规则
         if "/test" in rel or rel.startswith("test") or ".grape/" in rel or "conftest" in rel or rel.endswith("mysql_compat.py"):
             continue
         try:
@@ -326,7 +290,6 @@ def check_table_naming(root: Path, changed_files=None):
             if not m:
                 continue
             table = m.group(1)
-            # 误报过滤：IF 为 "CREATE TABLE IF NOT EXISTS" 字面量碎片；含 <占位符>/... 的为文档示例 DDL
             if table.lower() == "if":
                 continue
             if "<" in line[m.end():m.end() + 40] or "..." in line:
@@ -347,17 +310,11 @@ def check_table_naming(root: Path, changed_files=None):
     return findings
 
 
-# B1: 单边方言标记（翻译层 src/mysql_compat.py 未覆盖时需人工复核）
 SQLITE_ONLY = re.compile(r"\bON\s+CONFLICT\b", re.I)
 MYSQL_ONLY = re.compile(r"\bON\s+DUPLICATE\s+KEY\b|\bENGINE\s*=\s*InnoDB\b|\bAUTO_INCREMENT\b", re.I)
 
 
 def check_sql_dialect_compat(root: Path, changed_files=None):
-    """规则 2.0 B1【BLOCKED】: 新增 SQL 需同时支持 sqlite 和 mysql 两种模式。
-
-    静态可检部分：新增 SQL 语句使用单边方言且未走翻译层（非 mysql_compat.py 内部）。
-    输出为候选，需人工复核（翻译层覆盖情况以 src/mysql_compat.py 为准）。
-    """
     findings = []
     if changed_files:
         files = []
@@ -373,7 +330,6 @@ def check_sql_dialect_compat(root: Path, changed_files=None):
         except OSError:
             continue
         rel = str(f.relative_to(root)) if f.is_relative_to(root) else str(f)
-        # 翻译层自身、测试文件与技能自身脚本跳过
         if rel.endswith("mysql_compat.py") or "/test" in rel or "conftest" in rel or ".grape/" in rel:
             continue
         for i, line in enumerate(text.splitlines(), 1):
@@ -403,14 +359,7 @@ def check_sql_dialect_compat(root: Path, changed_files=None):
 
 
 def check_i18n_keys(root: Path, changed_files=None):
-    """规则 2.0 D1【BLOCKED】: 前端新增用户可见文案需中英双语 key 化。
-
-    静态可检部分：1) 变更 JS 文件中的疑似硬编码中文文案（未走 i18n key）；
-    2) locales/zh 与 locales/en 语言包 key 集合不一致。
-    输出为候选，需人工复核。
-    """
     findings = []
-    # --- part 1: 变更 JS 中的硬编码中文文案 ---
     if changed_files:
         zh_re = re.compile(r"[\u4e00-\u9fff]{2,}")
         for cf in changed_files:
@@ -427,9 +376,8 @@ def check_i18n_keys(root: Path, changed_files=None):
             for i, line in enumerate(text.splitlines(), 1):
                 s = line.strip()
                 if s.startswith(("//", "*", "/*")):
-                    continue  # 注释不检查
+                    continue
                 for m in zh_re.finditer(line):
-                    # 排除 i18n key 定义（data-i18n / t('key') / I18N 等）
                     ctx = line[max(0, m.start() - 30):min(len(line), m.end() + 10)]
                     if re.search(r"data-i18n|i18n\.|I18N|t\(['\"]", ctx):
                         continue
@@ -444,8 +392,6 @@ def check_i18n_keys(root: Path, changed_files=None):
                         "note": "需人工复核：确认文案是否用户可见；数据/调试字符串为误报",
                     })
                     break
-    # --- part 2: zh/en 语言包 key 集合一致性（对齐仓库 scripts/check-i18n-keys.py 机制）---
-    # 实际结构：locales/zh/{mod}.json + locales/en/{mod}.json
     locales_dir = root / "src" / "api" / "static" / "locales"
     if locales_dir.is_dir():
         def flat_keys(obj, prefix=""):
@@ -492,7 +438,6 @@ def check_i18n_keys(root: Path, changed_files=None):
 
 
 def run_all_checks(root: Path, changed_files=None):
-    """运行所有检查，返回发现列表。"""
     all_findings = []
     all_findings.extend(check_uvicorn_workers(root))
     all_findings.extend(check_worker_manifest(root))

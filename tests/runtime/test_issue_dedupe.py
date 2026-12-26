@@ -1,8 +1,3 @@
-"""issue 卡片去重测试（2026-10-06）
-
-ensure_issue_task / _ensure_assignee_task_card 改为按 (repo_key, issue_number) 复用任何状态卡，
-避免 awaiting_input/completed/cancelled 时后续事件另建新卡 → 同一平台 issue 多卡。
-"""
 import os
 import sys
 
@@ -51,7 +46,7 @@ def test_ensure_issue_task_reuses_awaiting_card():
     task_id = ensure_issue_task(REPO, NUM, title="新标题", assignee="alice")
     assert task_id == cid
     assert _count() == 1
-    assert _row()[1] == "active"  # 复用终态/待澄清卡 → 重新武装为 active
+    assert _row()[1] == "active"
 
 
 def test_ensure_issue_task_reuses_completed_card():
@@ -67,11 +62,11 @@ def test_ensure_issue_task_reuses_processing_card_without_flip():
     task_id = ensure_issue_task(REPO, NUM, title="同名", assignee="alice")
     assert task_id == cid
     assert _count() == 1
-    assert _row()[1] == "processing"  # 进行中卡不动
+    assert _row()[1] == "processing"
 
 
 def test_ensure_issue_task_creates_when_absent():
-    _seed("active")  # 清掉后重新从零（测试库已建唯一索引，无法插重复）
+    _seed("active")
     with db_lock:
         db.cursor().execute("DELETE FROM issue WHERE repo_key=? AND issue_number=?", (REPO, NUM))
         db.commit()

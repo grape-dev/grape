@@ -1,4 +1,3 @@
-"""`kernel.domain_db.cursor` 语义：own DSN 优先，否则回落进程库；未知域直接报错。"""
 import pytest
 
 from src.kernel import db_registry, domain_db
@@ -7,7 +6,7 @@ from src.kernel import db_registry, domain_db
 def test_unknown_domain_rejected():
     with pytest.raises(ValueError):
         with domain_db.cursor("other"):
-            pass  # pragma: no cover - 上下文未建立
+            pass
 
 
 def test_own_dsn_uses_domain_cursor(monkeypatch):
@@ -41,7 +40,6 @@ def test_own_dsn_uses_domain_cursor(monkeypatch):
 
 
 def test_fallback_uses_process_db(monkeypatch):
-    """无自有 DSN（单库/视图期）时回到 session_manager.db，行为与改动前一致。"""
     monkeypatch.setattr(db_registry, "uses_own_dsn", lambda d: False)
     from src.kernel import session_manager
 

@@ -1,19 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #418：webhook A2A 早退分支统一走 _fail_event（完整诊断回写）。
-
-验证点（对应 Spec Acceptance Criteria）：
-1. pick_engine=None 早退：事件 result 非空、exit_code=1、completed_at 非空
-2. auto-select 空集早退：三字段完整，reason 含「auto-select 空集」
-3. auto-select 异常早退：reason 含「auto-select 异常」而非裸 failed
-4. try 兜底异常早退：reason 含「A2A 派发启动异常」
-5. 幂等：重复触发同一 seq 早退，终态诊断字段不被二次覆盖
-6. #369 任务侧判死（runtime/service.py）：_fail_task_pool_unreachable →
-   事件三字段完整（_sync_event_failed 通路回归）
-
-背景：原 4 处早退调裸 update_event_status(seq,"failed")，事件
-exit_code=NULL / result 空 / 无 completed_at（无头失败，排障只能倒查日志）。
-修统一走 event_pipeline._fail_event（#368 已验证模式）。
-"""
 import os
 import uuid
 from datetime import datetime, timezone
@@ -43,7 +27,6 @@ def _clean():
         except Exception:
             pass
         c.execute("DELETE FROM runtime_credentials WHERE name LIKE 'issue418-cred-%'")
-        # 模式配置以 env 为准（防其它用例残留 meta 行干扰 plugin/legacy 判定）
         try:
             c.execute("DELETE FROM meta WHERE key IN ('pipeline_mode', 'execution_mode')")
         except Exception:
@@ -52,7 +35,6 @@ def _clean():
 
 
 def _seed_managed_repo():
-    """托管记录种子（无 bot token → A2A 鉴权走 defer 通道，与 test_a2a_queue 一致）。"""
     with db_lock:
         c = db.cursor()
         try:
@@ -66,8 +48,6 @@ def _seed_managed_repo():
 
 
 def _a2a_body(agent="coding", issue_number="7"):
-    # Issue #6586：早退用例需保留即时失败语义，显式声明 queue=false，
-    # 否则未声明 queue 的直投遇引擎不可达会与原断言相反地转持久排队。
     return {
         "agent": agent,
         "payload": {
@@ -82,7 +62,6 @@ def _a2a_body(agent="coding", issue_number="7"):
 
 
 def _latest_a2a_event():
-    """取该仓库最新 a2a_event 行： (seq, status, exit_code, completed_at, result)。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -108,7 +87,6 @@ def _post(client, body):
 
 
 class _BoomCursor:
-    """对命中特征 SQL 的 execute 抛错（模拟 auto-select 查询异常），其余透传。"""
 
     def __init__(self, inner):
         self._inner = inner
@@ -134,13 +112,6 @@ class _BoomDb:
 
 
 def _force_engines_offline():
-    """把 agent_runtimes 全量压成 offline，返回原状态供恢复。
-
-    早退用例的隐含前提是「本机无可用引擎」；但同进程里其它用例（如
-    test_a2a_dedup_queue_1667）会种下 online 引擎行，而 a2a_dispatch 的
-    auto-select 是**直查 agent_runtimes**（不走 pick_engine），会挑到残留引擎，
-    导致早退分支不再触发、事件留 running。故按用例粒度隔离，跑完恢复。
-    """
     with db_lock:
         c = db.cursor()
         rows = c.execute("SELECT id, status, healthy FROM agent_runtimes").fetchall()
@@ -159,13 +130,11 @@ def _restore_engines(rows):
 
 
 class TestA2AEarlyExitFailEvent:
-    """webhook.py 4 处 A2A 早退分支 → _fail_event 完整诊断回写。"""
 
     @pytest.fixture(autouse=True)
     def _setup(self, monkeypatch):
         _clean()
         _seed_managed_repo()
-        # legacy 模式：绕开 plugin event-driven 路径，直达 4 处早退分支
         monkeypatch.setenv("GRAPE_PIPELINE_MODE", "legacy")
         monkeypatch.delenv("DEVOPS_EXECUTION_MODE", raising=False)
         _prev_engines = _force_engines_offline()
@@ -174,7 +143,6 @@ class TestA2AEarlyExitFailEvent:
         _clean()
 
     def test_pick_engine_none_writes_reason(self):
-        """早退① pick_engine=None → 三字段完整（无头失败修复核心）。"""
         from fastapi.testclient import TestClient
         from src.api.main import app
         with patch("src.domains.runtime.engine.engine_select.pick_engine", return_value=None):
@@ -188,13 +156,10 @@ class TestA2AEarlyExitFailEvent:
         assert status == "failed", f"status 应 failed，实际 {status}"
         assert exit_code == 1, f"exit_code 应 1，实际 {exit_code}"
         assert completed_at, f"completed_at 应非空，实际 {completed_at!r}"
-        # 仓内无 default 场景副本时派发侧以 scene_missing 覆盖无引擎文案，
-        # 两种具体原因都属 #418 要求的可诊断失败，不落裸 failed。
         assert result and ("无可用引擎" in result or "原因码：scene_missing" in result), \
             f"result 应含具体失败原因（无可用引擎 / scene_missing），实际 {result!r}"
 
     def test_auto_select_empty_writes_reason(self):
-        """早退② auto-select 空集（无在线本机引擎）→ 三字段完整。"""
         from fastapi.testclient import TestClient
         from src.api.main import app
         with patch("src.domains.runtime.engine.engine_select.pick_engine", return_value=0):
@@ -210,7 +175,6 @@ class TestA2AEarlyExitFailEvent:
         assert result and "auto-select 空集" in result, f"result 应含空集原因，实际 {result!r}"
 
     def test_auto_select_exception_writes_reason(self):
-        """早退③ auto-select 查询异常 → reason 含「auto-select 异常」而非裸 failed。"""
         from fastapi.testclient import TestClient
         from src.api.main import app
         with patch("src.domains.runtime.engine.engine_select.pick_engine", return_value=0), \
@@ -227,7 +191,6 @@ class TestA2AEarlyExitFailEvent:
         assert result and "auto-select 异常" in result, f"result 应含异常原因，实际 {result!r}"
 
     def test_dispatch_fallback_exception_writes_reason(self):
-        """早退④ try 兜底异常（pick_engine 抛错）→ reason 含「A2A 派发启动异常」。"""
         from fastapi.testclient import TestClient
         from src.api.main import app
         with patch("src.domains.runtime.engine.engine_select.pick_engine",
@@ -249,7 +212,6 @@ class TestA2AEarlyExitFailEvent:
 
 
 class TestFailEventIdempotent:
-    """终态幂等：重复触发同一 seq 早退，诊断字段不被二次覆盖。"""
 
     @pytest.fixture(autouse=True)
     def _setup(self):
@@ -258,7 +220,6 @@ class TestFailEventIdempotent:
         _clean()
 
     def test_terminal_not_overwritten(self):
-        """同一 seq 两次 _fail_event：第二次不覆盖第一次的 result/completed_at。"""
         from src.domains.runtime.pipeline.event_pipeline import _fail_event
         seq = _mk_event(status="running")
         _fail_event(seq, "第一次原因：无可用引擎")
@@ -279,7 +240,6 @@ class TestFailEventIdempotent:
 
 
 class TestTaskSideFailWriteback369:
-    """#369 任务侧判死路径：_fail_task_pool_unreachable → 事件三字段完整。"""
 
     @pytest.fixture(autouse=True)
     def _setup(self):
@@ -288,7 +248,6 @@ class TestTaskSideFailWriteback369:
         _clean()
 
     def test_pool_unreachable_syncs_event(self):
-        """绑定引擎全部不可达判死 → 任务 failed 且关联事件三字段完整。"""
         from src.domains.runtime.engine import service
         seq = _mk_event(status="running")
         tid = f"t-issue418-{uuid.uuid4().hex[:8]}"

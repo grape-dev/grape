@@ -1,9 +1,3 @@
-"""Issue #5974：知识写通道审计必须真实落库（QA 架构 C3 整改断言）。
-
-背景：`create_knowledge_entry`（任务会话登记）与 `delete_knowledge_by_id`（托管者撤销
-agent 条目）两条非查询写通道补了 `log_audit`，但事件类型未登记进 `EVENT_TYPES` 时
-`log_audit` 会 warning 后直接 return —— 审计链为空，等于没修。本用例把「登记 + 落库」绑死。
-"""
 import re
 import sqlite3
 import threading
@@ -33,7 +27,6 @@ def _sqlite_audit_db(tmp_path):
 
 
 def test_audit_rows_are_written(tmp_path, monkeypatch):
-    """端到端：两个事件经 log_audit 后能在 audit_logs 表读回（哈希链不断）。"""
     conn = _sqlite_audit_db(tmp_path)
     monkeypatch.setattr(audit_mod, "db", conn, raising=False)
     monkeypatch.setattr(audit_mod, "db_lock", threading.RLock(), raising=False)
@@ -50,7 +43,6 @@ def test_audit_rows_are_written(tmp_path, monkeypatch):
     types = [r[0] for r in rows]
     assert types == list(EVENTS), f"审计行未按预期落库: {types}"
     assert "knowledge_id" in rows[0][1] and "repo_key" in rows[0][1]
-    # 哈希链：第二条必须记录前一条哈希
     chained = conn.execute(
         "SELECT prev_hash FROM audit_logs WHERE seq=(SELECT MAX(seq) FROM audit_logs)").fetchone()
     assert chained and chained[0], "审计哈希链断开（prev_hash 为空）"

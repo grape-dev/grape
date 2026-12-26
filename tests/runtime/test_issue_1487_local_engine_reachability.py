@@ -1,11 +1,3 @@
-"""Issue #1487：本机直连引擎（credential_id=0）认领侧可达性口径对齐。
-
-覆盖 Spec 验收标准：
-- A：cred0 引擎心跳过期/为空仍判可达（对齐 engine_select._health_ok 的 installed+healthy 口径）；
-     cred0 installed=0 / healthy=0 仍不可达；cred>0 心跳过期仍不可达（Issue #253 不变）。
-- C：claim 认领时池内全不可达 → 保持 queued，交 _check_stale_queued_tasks 120s 窗口裁决。
-- D：_fail_task_pool_unreachable 文案区分 离线/心跳过期/无对应标签能力/scope 不匹配。
-"""
 import os, sys, json, threading, datetime
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
@@ -16,7 +8,6 @@ import pytest
 
 @pytest.fixture()
 def setup_db(monkeypatch):
-    """独立测试库（同 test_issue_253 布局）。"""
     import sqlite3
     from src.domains.runtime.engine import service as svc
 
@@ -99,10 +90,8 @@ def _mk_engine(c, rid, name, *, status="online", healthy=1, installed=1, cred=0,
                   "VALUES (?,?,4,1)", (rid, cap_tag if cap_tag is not None else tag))
 
 
-# ===== A：cred0 心跳豁免（对齐 engine_select._health_ok）=====
 
 def test_a_cred0_stale_heartbeat_still_reachable(setup_db):
-    """cred0 引擎 last_seen_at 超 100s 阈值 → 仍可达（Issue #1487 验收 1）。"""
     from src.domains.runtime.engine import service as svc
     c = setup_db
     _mk_engine(c, 1, "local-opencode", cred=0, seen=_ts(400))
@@ -112,7 +101,6 @@ def test_a_cred0_stale_heartbeat_still_reachable(setup_db):
 
 
 def test_a_cred0_empty_heartbeat_still_reachable(setup_db):
-    """cred0 引擎 last_seen_at 为空（启动 600s 窗口）→ 仍可达。"""
     from src.domains.runtime.engine import service as svc
     c = setup_db
     _mk_engine(c, 1, "local-opencode", cred=0, seen=None)
@@ -122,7 +110,6 @@ def test_a_cred0_empty_heartbeat_still_reachable(setup_db):
 
 
 def test_a_cred0_not_installed_unreachable(setup_db):
-    """cred0 installed=0 → 不可达（_health_ok 口径：installed+healthy）。"""
     from src.domains.runtime.engine import service as svc
     c = setup_db
     _mk_engine(c, 1, "local-opencode", cred=0, installed=0)
@@ -132,7 +119,6 @@ def test_a_cred0_not_installed_unreachable(setup_db):
 
 
 def test_a_cred0_unhealthy_unreachable(setup_db):
-    """cred0 healthy=0 → 不可达。"""
     from src.domains.runtime.engine import service as svc
     c = setup_db
     _mk_engine(c, 1, "local-opencode", cred=0, healthy=0)
@@ -142,12 +128,6 @@ def test_a_cred0_unhealthy_unreachable(setup_db):
 
 
 def test_a_cred0_status_is_not_part_of_yardstick(setup_db):
-    """cred0 的 status 不进入可达性尺子（与 engine_select._health_ok 完全一致）。
-
-    Issue #1487 返工：原实现 cred0 仍要求 status=='online'，而派发侧 _health_ok 只看
-    installed+healthy → 两把尺子在 status 维度继续打架（实测 claim=False / dispatch=True）。
-    统一到 src.domains.runtime.engine.health.engine_health_ok 后两侧一致：本机引擎行 status 只是探测副产物。
-    """
     from src.domains.runtime.engine import service as svc
     from src.domains.runtime.engine.engine_select import _health_ok
     c = setup_db
@@ -164,7 +144,6 @@ def test_a_cred0_status_is_not_part_of_yardstick(setup_db):
 
 
 def test_a_remote_stale_heartbeat_still_unreachable(setup_db):
-    """cred>0 远端引擎心跳过期 → 仍不可达（Issue #253 行为不变，验收 3）。"""
     from src.domains.runtime.engine import service as svc
     c = setup_db
     _mk_engine(c, 2, "remote-worker", cred=63, seen=_ts(400))
@@ -173,15 +152,11 @@ def test_a_remote_stale_heartbeat_still_unreachable(setup_db):
         assert svc._check_pool_engines_reachable([2], "coding") is False
 
 
-# ===== C：claim 侧全不可达 → 保持 queued，交 stale-queued 裁决 =====
 
 def test_c_claim_pool_all_unreachable_keeps_queued(setup_db):
-    """池外引擎认领时池内全不可达 → 任务保持 queued（不再直接 failed）。"""
     from src.domains.runtime.engine import service as svc
     c = setup_db
-    # 池内：远端 codex 心跳过期（cred>0，不可达）
     _mk_engine(c, 10907, "codex", cred=63, seen=_ts(400), tag="coding", cap_tag="coding")
-    # 池外：hermes 在线带 all 标签
     _mk_engine(c, 1129, "hermes", cred=0, tag="all")
     c.execute("INSERT INTO agent_tasks (id, status, runtime_id, pool_tag, pool_engine_ids, "
               "agent_session_id, issue_session_id, created_at, agent_type, event_seq) "
@@ -199,11 +174,8 @@ def test_c_claim_pool_all_unreachable_keeps_queued(setup_db):
     assert ev[0] == "running", "事件不应在 claim 阶段被判死"
 
 
-# ===== D：失败文案四分类 =====
 
 def test_d_fail_message_classifies_four_reasons(setup_db, monkeypatch):
-    """离线/心跳过期/无对应标签能力/scope 不匹配 → 文案分别含对应关键字。"""
-    # Issue #5098：瞬时桶默认会退避重试；本用例只验证四分类文案 → 关闭派发期瞬时重试。
     monkeypatch.setenv("GRAPE_DISPATCH_TRANSIENT_RETRY_MAX", "0")
     from src.domains.runtime.engine import service as svc
     c = setup_db
@@ -228,7 +200,6 @@ def test_d_fail_message_classifies_four_reasons(setup_db, monkeypatch):
 
 
 def test_d_cred0_uninstalled_classified_offline(setup_db, monkeypatch):
-    """cred0 installed=0 归入离线类（心跳豁免口径下唯一可能的本机不可达形态）。"""
     monkeypatch.setenv("GRAPE_DISPATCH_TRANSIENT_RETRY_MAX", "0")
     from src.domains.runtime.engine import service as svc
     c = setup_db
@@ -243,10 +214,8 @@ def test_d_cred0_uninstalled_classified_offline(setup_db, monkeypatch):
     assert "离线" in msg and "心跳过期" not in msg.split("离线")[0]
 
 
-# ===== A 返工：认领侧与派发侧口径一致性矩阵 =====
 
 PARITY_CASES = [
-    # (说明, cred, status, healthy, installed, seen_seconds_ago, 期望)
     ("cred0 心跳过期", 0, "online", 1, 1, 400, True),
     ("cred0 无心跳", 0, "online", 1, 1, None, True),
     ("cred0 status=offline", 0, "offline", 1, 1, 400, True),
@@ -261,7 +230,6 @@ PARITY_CASES = [
 
 
 def test_a_claim_and_dispatch_share_one_yardstick(setup_db):
-    """认领侧 _check_pool_engines_reachable 与派发侧 _health_ok 必须逐例一致（Issue #1487 返工）。"""
     from src.domains.runtime.engine import service as svc
     from src.domains.runtime.engine.engine_select import _health_ok
     from src.domains.runtime.engine.health import parse_dt
@@ -291,7 +259,6 @@ def test_a_claim_and_dispatch_share_one_yardstick(setup_db):
 
 
 def test_a_remote_probe_gate_is_claim_only(setup_db):
-    """文档化差异：probe 异常只在认领侧生效（既有口径，Issue #1487 未改），不是回归。"""
     from src.domains.runtime.engine import service as svc
     from src.domains.runtime.engine.engine_select import _health_ok
     c = setup_db
@@ -306,7 +273,6 @@ def test_a_remote_probe_gate_is_claim_only(setup_db):
     assert claim is False and dispatch is True, f"probe 关应只在认领侧：claim={claim} dispatch={dispatch}"
 
 
-# ===== C 闭环：claim 不再判死后，stale-queued 必须真能裁决 =====
 
 def _mk_task(c, tid, pool, *, tag="coding", ago=600, source="scene", repo="gitcode:x/r"):
     c.execute("INSERT INTO agent_tasks (id, status, runtime_id, pool_tag, pool_engine_ids, "
@@ -316,11 +282,6 @@ def _mk_task(c, tid, pool, *, tag="coding", ago=600, source="scene", repo="gitco
 
 
 def test_c_stale_queued_healthy_by_score_but_unreachable_fails(setup_db, monkeypatch):
-    """健康分健康但物理不可达（无 tag 能力）→ 超窗口后必须判失败，不能永久排队。
-
-    实测缺陷复现（2026-11-08 真机）：claim 侧不再判死后，本分支被
-    _check_pool_has_healthy 提前 continue，任务永远停在 queued。
-    """
     from src.domains.runtime.engine import service as svc
     import src.domains.runtime.engine.health_scorer as hs
     monkeypatch.setattr(hs, "is_healthy", lambda eid: True, raising=False)
@@ -338,7 +299,6 @@ def test_c_stale_queued_healthy_by_score_but_unreachable_fails(setup_db, monkeyp
 
 
 def test_c_stale_queued_hard_window_fails_unclaimed_task(setup_db, monkeypatch):
-    """健康且可达，但超过硬窗口仍无人认领 → 先一次宽限，用尽后诚实失败（防永久挂单）。"""
     from src.domains.runtime.engine import service as svc
     import src.domains.runtime.engine.health_scorer as hs
     monkeypatch.setattr(hs, "is_healthy", lambda eid: True, raising=False)
@@ -349,14 +309,12 @@ def test_c_stale_queued_hard_window_fails_unclaimed_task(setup_db, monkeypatch):
              ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60)
     setup_db.commit()
 
-    # Issue #5360：硬窗口命中 unclaimed 时先给一次宽限（空闲引擎存在），不立即判死。
     svc._check_stale_queued_tasks()
     row = c.execute("SELECT status, errors FROM agent_tasks WHERE id='t_c2'").fetchone()
     assert row[0] == "queued", f"硬窗口命中 unclaimed 应先给一次宽限，实际 {row[0]}"
     assert svc._UNCLAIMED_GRACE_MARKER in (row[1] or ""), (
         f"授予宽限必须留下持久化标记，实际: {row[1]}")
 
-    # 宽限用尽仍无人认领 → 才判死，文案明确且不误报不可达。
     monkeypatch.setattr(svc, "_UNCLAIMED_GRACE_SECONDS", 0)
     svc._check_stale_queued_tasks()
 
@@ -365,13 +323,11 @@ def test_c_stale_queued_hard_window_fails_unclaimed_task(setup_db, monkeypatch):
     msg = row[1] or ""
     assert "未被认领" in msg, f"文案应说明排队超时，实际: {msg}"
     assert "排队超时" in msg or "Issue #1487" in msg, f"应可归因到排队超时口径，实际: {msg}"
-    # 关键：引擎是可达的，绝不能把它误报成「全部不可达/离线」（实测曾出现）
     assert "全部不可达" not in msg, f"可达引擎不应被报成不可达，实际: {msg}"
     assert "离线" not in msg, f"可达引擎不应被报成离线，实际: {msg}"
 
 
 def test_c_stale_queued_reachable_within_hard_window_waits(setup_db, monkeypatch):
-    """健康且可达、仍在硬窗口内 → 保持 queued（正常等待引擎认领，不误杀）。"""
     from src.domains.runtime.engine import service as svc
     import src.domains.runtime.engine.health_scorer as hs
     monkeypatch.setattr(hs, "is_healthy", lambda eid: True, raising=False)

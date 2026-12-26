@@ -1,14 +1,3 @@
-"""看板 Worker 卡片：仓库级（scope=repo）设备按候选 repo_key 可见。
-
-线上 repo_key 存储形态是带平台前缀的 ``gitcode:owner/repo``，而 UI/URL 传给
-``/ops/overview`` 的是裸 ``owner/repo``。旧实现直接拿裸键做等值比较，
-导致所有仓库级 worker 在 Worker 卡片里永远不可见（设备管理页做了去前缀，
-所以那边能看到同一台设备）。本文件锁住三条口径：
-
-1. 选中该仓库时，仓库级设备出现在 worker 列表；
-2. 选别的仓库时不出现（不越权串仓）；
-3. 无仓库上下文（个人空间全局）时不出现——这是既有可见性口径，不是回退。
-"""
 import os
 import sys
 

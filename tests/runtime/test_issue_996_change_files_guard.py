@@ -1,12 +1,3 @@
-"""Issue #996：变更事件文件清单 + 产物清理守卫影响预检。
-
-覆盖五类场景：
-1. payload 自带 files：push / pull_request_merged / pull_request_updated 归一；
-2. API 兜底补齐（fetcher 注入模拟 provider files 接口）；
-3. 超阈值截断：truncated=true 且 deleted 全量保留；
-4. 守卫脚本引用待删路径：清理跳过删除并标注 guard_impact{breaking=true}；
-5. 无守卫引用：清理照常、不产生 guard_impact 字段。
-"""
 import json
 
 from src.domains.runtime.vcs.gitcode import GitCodeBackend
@@ -49,7 +40,6 @@ def test_push_payload_carries_files():
 
 
 def test_pr_merged_updated_payload_and_platform_normalize():
-    # GitCode merge hook：object_attributes + files
     gc = GitCodeBackend().normalize(
         _raw({
             "project": {"path_with_namespace": "owner/repo"},
@@ -65,7 +55,6 @@ def test_pr_merged_updated_payload_and_platform_normalize():
     assert [f["path"] for f in gc["payload"]["files"]["deleted"]] == ["docs/issue-996/plan.md"]
     assert [f["path"] for f in gc["payload"]["files"]["modified"]] == ["src/b.py"]
 
-    # GitHub pull_request synchronize：commits 自带 removed
     gh = GitHubBackend().normalize(
         _raw({
             "action": "synchronize",
@@ -79,7 +68,6 @@ def test_pr_merged_updated_payload_and_platform_normalize():
     assert gh["type"] == "pull_request_updated"
     assert [f["path"] for f in gh["payload"]["files"]["deleted"]] == ["docs/issue-996/task.md"]
 
-    # GitLab merge_request update：changes 列表
     gl = GitLabBackend().normalize(
         _raw({
             "object_kind": "merge_request",

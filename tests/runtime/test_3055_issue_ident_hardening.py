@@ -1,14 +1,3 @@
-"""Issue #3055 A/C 项回归：ident 判定/强转统一 + 仓库解析与越仓反查作用域。
-
-覆盖（对应交付验收）：
-- 内核唯一入口语义（纯数字 = int 契约；平台 ident = str；垃圾形态拒绝）；
-- A2A 入口（POST /api/a2a、GET /api/a2a/status）字符串 ident 不再 400，垃圾仍 400；
-- 判定/强转收口后的写/读路径：stage/status 落库、awaiting_input 恢复、
-  /done /cancel /resume 对应函数、关单关任务、cancelled 读取；
-- event_store 兜底 issue_id=`#<ident>`；
-- C 项：裸 owner/repo 按全 provider 候选解析为 gitee；越仓 mismatch 不跨 provider；
-- 守卫：AST 扫描本次收口点，任何 `int(issue...)` / `issue*.isdigit()` 回潮即红。
-"""
 import ast
 import os
 
@@ -16,11 +5,11 @@ import pytest
 
 os.environ.setdefault("GRAPE_CREDENTIAL_KEYS", "dev:test")
 
-from src.kernel.issue_ident import (  # noqa: E402
+from src.kernel.issue_ident import (
     is_native_issue_ident, is_actionable_issue_number, is_valid_issue_number_input,
     native_issue_number, normalize_issue_ident,
 )
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 REPO_KEY = "gitee:acme/ident3055"
 OTHER_GITEE = "gitee:other/ident3055"
@@ -69,21 +58,18 @@ def _issue_row(repo_key=REPO_KEY, number=IDENT):
             "WHERE repo_key=? AND issue_number=?", (repo_key, number)).fetchone()
 
 
-# ------------------------------------------------------------------ 内核谓词
 
 def test_kernel_ident_predicate_and_coercion():
     assert is_native_issue_ident(30) and is_native_issue_ident("30")
     assert is_native_issue_ident(IDENT) and is_native_issue_ident(f"#{IDENT}")
-    # Issue #3055 QA 回归：gitee 真实单号是 I + 5 位 base36，第二位常为数字；
-    # 旧文法 [A-Z]{2,}[A-Z0-9]* 会把它们判非法（入口比基线还窄）。
     assert is_native_issue_ident("I1J8U4")
     assert is_native_issue_ident("#I1J8U4")
     assert is_native_issue_ident("I5")
     assert not is_native_issue_ident("")
     assert not is_native_issue_ident(None)
-    assert not is_native_issue_ident("pr_123")     # PR 订阅伪 id
-    assert not is_native_issue_ident("abc123")     # 小写随机文本非平台 ident
-    assert not is_native_issue_ident("x" * 64)     # 超长
+    assert not is_native_issue_ident("pr_123")
+    assert not is_native_issue_ident("abc123")
+    assert not is_native_issue_ident("x" * 64)
     assert not is_native_issue_ident("issue-12")
 
     assert native_issue_number("30") == 30 and isinstance(native_issue_number("30"), int)
@@ -102,12 +88,10 @@ def test_a2a_input_shape_rejects_garbage():
         assert not is_valid_issue_number_input(bad), bad
 
 
-# ------------------------------------------------------------------ A2A 入口
 
 def test_a2a_entry_accepts_ident_rejects_garbage():
     from fastapi.testclient import TestClient
     from src.api.main import app
-    # 托管记录种子：入口通过形态校验后才校验仓库真实性
     with db_lock:
         c = db.cursor()
         c.execute("INSERT OR REPLACE INTO managed_repos (repo_key, repo_owner, repo_name, full_name) "
@@ -133,7 +117,6 @@ def test_a2a_entry_accepts_ident_rejects_garbage():
     assert status_resp.status_code == 400
 
 
-# ------------------------------------------------------------------ 写/读路径
 
 def test_session_store_accepts_ident():
     from src.api.session_store import (
@@ -146,7 +129,6 @@ def test_session_store_accepts_ident():
     assert row and row[3] == "done", row
     assert get_issue_stage(REPO_KEY, IDENT)["stage"] == "done"
     assert get_issue_status(REPO_KEY, IDENT) in ("done", "completed", "processing")
-    # ident 原样落库（SQLite 亲和保留文本，未被截断成 0）
     assert str(row[1]) == IDENT
 
 
@@ -183,13 +165,11 @@ def test_close_issue_closes_tasks_with_ident():
             (f"#{IDENT}", REPO_KEY))
         db.commit()
     affected = close_issue_tasks(REPO_KEY, native_issue_number(IDENT))
-    # 关单链按 ident 命中 issue 行（原 isdigit 门禁下 ident 永不进入此链）
     assert affected >= 1
     assert _issue_row()[2] == "pending_review"
 
 
 def test_cancelled_check_reads_ident_row():
-    """event_pipeline/webhook 的 cancelled 门禁 = is_native_issue_ident + native 参数。"""
     from src.domains.runtime.issues_center import cancel_issue_task
     _seed_issue()
     assert cancel_issue_task(REPO_KEY, native_issue_number(IDENT)) == 1
@@ -211,10 +191,9 @@ def test_event_store_fallback_issue_id_keeps_ident():
     assert row and row[0] == f"#{IDENT}"
 
 
-# ------------------------------------------------------------------ C 项
 
 def test_bare_repo_key_resolves_to_gitee():
-    from src.domains.runtime.a2a_repo_scope import (  # Issue #4091：路由 wrapper 已合并进单点
+    from src.domains.runtime.a2a_repo_scope import (
         RepoKeyResolution,
     )
     with db_lock:
@@ -228,11 +207,9 @@ def test_bare_repo_key_resolves_to_gitee():
 
 
 def test_repo_resolution_failure_is_structured():
-    """Issue #4091：未注册仓库不再 default 属主——失败必须结构化（错误码 + 尝试键）。"""
     from src.domains.runtime.a2a_repo_scope import RepoKeyResolution
     res = RepoKeyResolution.resolve("nowhere/unmanaged3055")
     assert res.resolved is False
-    # 派发键不得给出猜键（事故根因就是该键被复用为属主）；猜键只经 probe_key 暴露
     assert res.repo_key == ""
     assert res.probe_key == "gitcode:nowhere/unmanaged3055"
     err = res.error()
@@ -256,7 +233,6 @@ def test_mismatch_scoped_by_provider():
 
 
 def test_other_repo_lookup_uses_runtime_read_port(monkeypatch):
-    """Issue #7399：归属反查走 runtime 域读口；读口异常必须上抛，不得吞成「无他仓同号」。"""
     from src.domains.runtime import public as rt
     from src.domains.runtime.a2a_repo_scope import IssueRepoLookupError, IssueRepoScope
 
@@ -273,7 +249,6 @@ def test_other_repo_lookup_uses_runtime_read_port(monkeypatch):
                      (77, REPO_KEY, len("gitee") + 1, "gitee:"))]
 
 
-# ------------------------------------------------------------------ 守卫
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -300,14 +275,10 @@ _CLOSURE_MODULES = [
     "src/domains/mgmt/public/__init__.py",
 ]
 
-# 允许的既有例外：PR 号 / 路径参数归一（设计口径明确「不改」）
-# Issue #4341 审查（Nit）：`src/domains/runtime/routes/issues.py` 已无 int()/isdigit
-# 命中（编号解析转发 normalize_issue_ident），原 `issues.py:174` 白名单条目失效，
-# 删除以免行号漂移后误导（条目为空不代表放开判据，扫描命中仍会变红）。
 _ALLOWED_LINES = {
-    ("src/domains/runtime/pipeline/event_pipeline.py", 1016),   # PR 号 _numeric_value
-    ("src/domains/runtime/pipeline/event_pipeline.py", 5358),   # PR 号 exclude
-    ("src/domains/runtime/qa_gate.py", 656),                                # PR 号
+    ("src/domains/runtime/pipeline/event_pipeline.py", 1016),
+    ("src/domains/runtime/pipeline/event_pipeline.py", 5358),
+    ("src/domains/runtime/qa_gate.py", 656),
 }
 
 
@@ -324,7 +295,6 @@ def _dotted(node) -> str:
 
 
 def _scan_coercions(path: str):
-    """返回 int(issue*) / issue*.isdigit() 形态的行号列表（Issue #3055 收口点）。"""
     src = open(os.path.join(_ROOT, path), encoding="utf-8").read()
     tree = ast.parse(src)
     hits = []
@@ -352,7 +322,6 @@ def test_guard_no_issue_int_or_isdigit_left():
 
 
 def test_guard_single_predicate_source():
-    """判据唯一来源：内核以外不得再有 ident 正则/第二判据实现。"""
     import re as _re
     for path in _CLOSURE_MODULES:
         src = open(os.path.join(_ROOT, path), encoding="utf-8").read()

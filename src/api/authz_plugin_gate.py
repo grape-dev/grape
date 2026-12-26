@@ -1,8 +1,3 @@
-"""插件 authz_capabilities 启动期扫描（advisory）。
-
-安装前 `/api/plugin-market/validate` 已对声明做强制校验；启动期只扫描已落盘
-manifest，发现非法/未知能力码写 warning，供插件作者与管理员定位，不阻断启动。
-"""
 
 from __future__ import annotations
 
@@ -21,7 +16,7 @@ def check_caps(caps) -> dict:
 
     try:
         catalog = catalog_codes()
-    except Exception:  # noqa: BLE001
+    except Exception:
         catalog = set()
     errors: list[str] = []
     seen: set[str] = set()
@@ -47,7 +42,7 @@ def scan(root: Path) -> dict:
             files += 1
             try:
                 data = json.loads(path.read_text(encoding="utf-8-sig"))
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 errors.append({"file": str(path), "errors": [f"MANIFEST_INVALID:{exc}"]})
                 continue
             result = check_caps(data.get("authz_capabilities"))

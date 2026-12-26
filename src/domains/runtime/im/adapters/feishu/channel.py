@@ -26,36 +26,21 @@ from .outbound import FeishuSender
 
 log = logging.getLogger(__name__)
 
-# Issue #6203：websockets 15.x 在「握手未完成即断开」时会对未初始化的
-# ClientConnection 调 connection_lost 并访问缺失的 recv_messages。守卫幂等，
-# 导入即装，覆盖本通道全部 ws_connect 入口（12.x 无该类时静默跳过）。
 _install_ws_lost_guard()
 
 PERMANENT_WS_ERROR_CODES = ("10002", "10003", "10014")
 
-# 空闲超时：原设计 5 分钟无用户消息就主动断开换新 URL（"飞书停推事件"检测）。
-# 但十几个 app 全量每 5 分钟断一次 = 全天候自造断连窗口，而飞书只在长连接在线时
-# 投递事件、断连期间的留在它侧队列里等重连补推（实测补推够晚约 65 分钟才落地）。
-# 默认放宽到 30 分钟，且保留 env 覆盖用于回滚。
 PING_INTERVAL = 120.0
 
 IDLE_RECONNECT_SECS = float(os.getenv("FEISHU_IDLE_RECONNECT_SECS", "1800"))
 
 REPLY_ON_MENTION_ALL = os.getenv("FEISHU_REPLY_ON_MENTION_ALL", "0").strip() == "1"
-# 迟到事件丢弃阈值（秒）：飞书断连期间的群消息会在重连后补推，迟到几十秒正常，
-# 迟到几分钟以上的群广播再回一句"收到"就是噪声。0 = 关闭该策略。
 LATE_DROP_SECS = float(os.getenv("FEISHU_LATE_DROP_SECS", "300"))
 
-# 飞书 WS 关闭码 3001（registered too many connections）：飞书侧对该 app 的并发
-# 长连接注册数已到上限，拒绝本次注册。属可重试但需长退避的并发注册冲突，
-# 与普通断连（1006/1001 等）区分归因（Issue #3698）。
 WS_CLOSE_REGISTER_CONFLICT = 3001
 REGISTER_CONFLICT_CLOSE_CODES = frozenset({WS_CLOSE_REGISTER_CONFLICT})
 
 
-# WS 关闭码的合法来源类型：websockets 的 ConnectionClosed（含 Error/OK 子类）与 Close 帧。
-# 只认这两类对象的 .code —— 任意异常自带的同名 .code（HTTP 状态码、业务错误码）不得被
-# 误判为 WS 关闭码（PR #1947 审查意见 Optional：原实现沿 cause 链宽匹配任意 .code int）。
 _WS_CLOSE_SOURCES = (ConnectionClosed, WsCloseFrame)
 
 
@@ -87,8 +72,8 @@ def _ws_failure(app_id: str, exc: BaseException) -> ChannelError:
 
 
 from .wire import (_build_ack_frame, _get_header, _parse_card_action, _parse_event,
-                    apply_card_chat_type)  # noqa: E402
-from ...seen_store import (  # noqa: E402
+                    apply_card_chat_type)
+from ...seen_store import (
     SEEN_FLUSH_INTERVAL_SECS, check_and_mark_seen, cleanup_seen_msg_ids,
     flush_seen_msg_ids,
 )
@@ -116,7 +101,7 @@ async def _default_bot_info_fetcher(app_id: str, app_secret: str) -> tuple:
     finally:
         try:
             await api.close()
-        except Exception as e:   # noqa: BLE001 - 关闭失败只告警，不得吞掉身份解析结果
+        except Exception as e:
             log.warning("[feishu:%s] bot-info client close failed: %r", app_id, e)
 
 
@@ -126,8 +111,6 @@ async def _default_endpoint_fetcher(app_id: str, app_secret: str) -> tuple:
     try:
         return await api.get_ws_endpoint(BotContext(app_id=app_id, app_secret=app_secret))
     finally:
-        # Issue #3735：关闭失败只 WARNING（带 app_id），不得覆盖 endpoint 返回值/原异常
-        # ——收尾动作不能反向影响建连主流程。
         try:
             await api.close()
         except Exception as e:
@@ -165,7 +148,6 @@ class FeishuChannel(Channel):
         self._seen_flush_interval = seen_flush_interval
         self._bot_info_fetcher = bot_info_fetcher
         self._chat_kind_fetcher = chat_kind_fetcher
-        # 本 app 的 bot 身份（open_id/user_id）：@ 判定用，建连后解析一次并缓存
         self._bot_open_id = ""
         self._bot_user_id = ""
         self._bot_identity_resolved = False
@@ -201,8 +183,6 @@ class FeishuChannel(Channel):
         except ChannelError:
             raise
         except Exception as e:
-            # 契约：链路断开/基础设施异常一律归一为 ChannelError，
-            # 供 Supervisor 退避重连分类（不让原生网络异常绕过分类）
             raise ChannelError(f"ws endpoint fetch failed: {e!r}") from e
         if not ws_url:
             if str(err_code) in PERMANENT_WS_ERROR_CODES:
@@ -217,12 +197,10 @@ class FeishuChannel(Channel):
         except Exception:
             pass
 
-        # 协议级 ping 禁用（飞书不回协议级 pong）；保活由应用层 PING 负责
         try:
             async with self._ws_connect(
                 ws_url, ping_interval=None, close_timeout=5,
             ) as ws:
-                # @ 判定依赖本 app 的 bot open_id；解析失败不阻断收消息（退化为旧口径）
                 self._last_user_message_at = time.time()
                 await self._resolve_bot_identity(app_id, app_secret)
                 log.info("[feishu:%s] ws connected (bot_open_id=%s, idle_threshold=%.0fs)",
@@ -278,14 +256,9 @@ class FeishuChannel(Channel):
                         if parsed.get("_action_token"):
                             parsed = await apply_card_chat_type(parsed, self._chat_kind_fetcher)
 
-                        # @ 判定：群消息只有 mentions 命中本 bot 才算点名；
-                        # @所有人 默认不算（FEISHU_REPLY_ON_MENTION_ALL=1 可放开）。
                         is_group = str(parsed.get("chat_type") or "") == "group"
                         parsed["mentioned_bot"] = self._mention_hit(parsed)
                         if not (parsed.get("text") or "").strip() and not parsed["mentioned_bot"]:
-                            # 空正文且没 @ 本 bot：解析失败/系统通知，照旧丢。
-                            # 反向保留：只 @ 了机器人但没写正文（纯"点名"）要走下去，
-                            # 否则连绑定引导卡/帮助都不会回（修复前的漏判）。
                             continue
                         lag = _inbound_lag_secs(parsed.get("create_time"))
                         log.info(
@@ -308,8 +281,6 @@ class FeishuChannel(Channel):
                             continue
 
                         msg_id = parsed.get("message_id", "")
-                        # 热路径只查进程内去重集（与 HTTP 卡片回调共用），不逐条写库；
-                        # 落库交给后台批量 flush。
                         if msg_id and not self._seen_check(app_id, msg_id):
                             continue
 
@@ -330,7 +301,6 @@ class FeishuChannel(Channel):
                     except (asyncio.CancelledError, Exception):
                         pass
         except asyncio.CancelledError:
-            # 停机/租约让渡取消：原样放行（不得包成 ChannelError，否则会被误判为重连）
             raise
         except (ChannelError, PermanentChannelError):
             raise
@@ -340,7 +310,6 @@ class FeishuChannel(Channel):
         if ctx.cancelled:
             await asyncio.to_thread(self._seen_flush, app_id)
             return
-        # 链路断开 → Supervisor 按退避重连（含空闲超时主动断开场景）
         self._seen_cleanup(app_id)
         raise ChannelError(f"ws closed: {self._cfg.raw.get('app_id', '')}")
 
@@ -350,7 +319,7 @@ class FeishuChannel(Channel):
         fetcher = self._bot_info_fetcher or _default_bot_info_fetcher
         try:
             open_id, user_id = await fetcher(app_id, app_secret)
-        except Exception as e:   # noqa: BLE001 - 身份解析失败只降级，不阻断收消息
+        except Exception as e:
             log.warning("[feishu:%s] bot identity fetch failed: %r", app_id, e)
             return
         self._bot_open_id = str(open_id or "")
@@ -382,7 +351,6 @@ class FeishuChannel(Channel):
         return not (parsed.get("text") or "").strip().startswith("/")
 
     async def _flush_seen_periodically(self, ctx: CancelContext, app_id: str) -> None:
-        # 后台把热路径入队的去重消息批量落库；写库放线程池，不阻塞事件循环。
         while not ctx.cancelled:
             try:
                 await asyncio.sleep(self._seen_flush_interval)
@@ -459,7 +427,6 @@ class FeishuChannel(Channel):
             t.cancel()
         self._handler_tasks.clear()
         app_id = str(self._cfg.raw.get("app_id", ""))
-        # 停机落一次待写，避免内存里已记下、尚未批量落库的消息丢失。
         await asyncio.to_thread(self._seen_flush, app_id)
 
     async def send(self, out: OutboundMessage) -> SendResult:

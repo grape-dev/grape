@@ -1,8 +1,3 @@
-"""全接口能力覆盖：扫描 mgmt 路由，输出推导出的能力、未登记码与无法推导的路由。
-
-用法：`python scripts/authz_route_coverage.py`（读取当前 mgmt 应用，不监听端口）。
-退出码 0=所有可推导路由的能力都在目录；1=存在缺口。
-"""
 
 from __future__ import annotations
 

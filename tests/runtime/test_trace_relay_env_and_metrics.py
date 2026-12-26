@@ -1,14 +1,3 @@
-"""trace 中继两个坑的回归用例（2026-11-23 生产实锤）。
-
-坑 1：OTLP_RELAY_TARGET 曾在模块导入时被快照成常量，运维改了 env 但没重启进程时
-      端点一直回 503「trace relay disabled」，nginx 日志里只有一行 503，分不清
-      「没配」还是「配了没重启」。现改为按请求现读 env。
-坑 2：同名 Counter 在 runtime.py 里被定义两次，第二次重复注册抛 ValueError 被
-      except 吞掉，把 _relay_total 置成 None —— 中继一直转发成功，指标却只有
-      HELP/TYPE 零样本。现只保留一处定义且失败要留痕。
-
-这两个用例都不依赖外部 LGTM：上游用 127.0.0.1 的临时 HTTP server 模拟。
-"""
 import http.server
 import threading
 
@@ -23,7 +12,7 @@ class _Upstream(http.server.BaseHTTPRequestHandler):
     body = b"\x00\x00"
     requests: list = []
 
-    def do_POST(self):  # noqa: N802
+    def do_POST(self):
         n = int(self.headers.get("content-length") or 0)
         _Upstream.requests.append((self.path, self.rfile.read(n),
                                    self.headers.get("content-type")))
@@ -33,7 +22,7 @@ class _Upstream(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(_Upstream.body)
 
-    def log_message(self, *a):  # 静默
+    def log_message(self, *a):
         pass
 
 
@@ -59,7 +48,6 @@ def _app():
 
 
 def test_relay_target_env_is_read_per_request(monkeypatch, upstream):
-    """import 之后改 env 立刻生效：不再需要重启进程，也不会残留 503。"""
     from src.domains.runtime.routes import runtime as rt
 
     monkeypatch.delenv("OTLP_RELAY_TARGET", raising=False)
@@ -71,13 +59,12 @@ def test_relay_target_env_is_read_per_request(monkeypatch, upstream):
                     headers={"content-type": "application/x-protobuf"})
 
     assert r.status_code == 200
-    assert _Upstream.requests[-1][0] == "/v1/traces"  # 尾部斜杠已规整
-    assert _Upstream.requests[-1][1] == b"\x08\x01"   # body 原样透传
+    assert _Upstream.requests[-1][0] == "/v1/traces"
+    assert _Upstream.requests[-1][1] == b"\x08\x01"
     assert _Upstream.requests[-1][2] == "application/x-protobuf"
 
 
 def test_relay_counter_has_samples_after_forward(monkeypatch, upstream):
-    """成功转发必须落在 grape_trace_relay_requests_total 上（坑 2 的判据）。"""
     from src.domains.insight import public as obs_public
     from src.domains.runtime.routes import runtime as rt
 
@@ -94,11 +81,10 @@ def test_relay_counter_has_samples_after_forward(monkeypatch, upstream):
 
 
 def test_relay_unreachable_counts_and_returns_502(monkeypatch):
-    """上游不可达：502 + status="relay_unreachable" 计数（与 503 区分得开）。"""
     from src.domains.insight import public as obs_public
     from src.domains.runtime.routes import runtime as rt
 
-    monkeypatch.setenv("OTLP_RELAY_TARGET", "http://127.0.0.1:9")  # 不可达
+    monkeypatch.setenv("OTLP_RELAY_TARGET", "http://127.0.0.1:9")
     client = TestClient(_app())
     r = client.post("/api/runtime/traces", content=b"\x08\x01",
                     headers={"content-type": "application/x-protobuf"})
@@ -109,7 +95,6 @@ def test_relay_unreachable_counts_and_returns_502(monkeypatch):
 
 
 def test_disabled_503_warns_but_is_throttled(monkeypatch):
-    """未配置时 503 有告警，但 10 分钟内不重复刷屏。"""
     from src.domains.runtime.routes import runtime as rt
 
     calls = []

@@ -1,13 +1,3 @@
-"""Issue #2793：running 无新日志/无进展超时自愈（配置链 + 活跃度判据 + 调度巡检）。
-
-验收对齐 Spec（评论 201191006）：
-- 阈值默认见 DEFAULT_NO_PROGRESS_TIMEOUT_SEC（当前 660s）、重派上限默认 1、开关默认开启；per_skill/per_repo 覆盖生效；
-- 非法值静默回退默认，坏配置不拖垮主链路；
-- 命中后写 NO_PROGRESS_REQUEUE 诊断（task_id/静默时长/阈值/第 N 次）、先标旧执行
-  superseded（started_at 置空 → 旧 run_token 失效）再重派一次；
-- 达到上限不再重派并留 NO_PROGRESS_EXHAUSTED 诊断；
-- no_progress_enabled=false 整体回滚（误杀可回滚）。
-"""
 import json
 import os
 import sys
@@ -114,7 +104,6 @@ def _error_codes(raw):
         return []
 
 
-# ── 配置链 ─────────────────────────────────────────────────────
 
 class TestNoProgressConfig:
     def test_defaults(self):
@@ -135,7 +124,7 @@ class TestNoProgressConfig:
         cfg = {"per_skill": {"vod-cli": {"timeout": 7200,
                                          "no_progress_timeout_sec": 240,
                                          "no_progress_retries": 2}}}
-        t = {"skill": "VOD-CLI", "repo_key": "r"}  # 大小写不敏感
+        t = {"skill": "VOD-CLI", "repo_key": "r"}
         v, src = tt.no_progress_timeout_sec(t, cfg=cfg)
         assert (v, src) == (240.0, "per-skill:VOD-CLI")
         assert tt.no_progress_retries(t, cfg=cfg) == 2
@@ -175,7 +164,6 @@ class TestNoProgressConfig:
         assert tt.no_progress_timeout_sec(t, cfg=cfg)[0] == 450.0
 
 
-# ── 活跃度判据 ─────────────────────────────────────────────────
 
 class TestNoProgressActivity:
     def test_old_message_is_no_activity(self):
@@ -202,7 +190,6 @@ class TestNoProgressActivity:
                                              now_epoch=time.time()) is True
 
 
-# ── 调度巡检 / 重派 ────────────────────────────────────────────
 
 class TestNoProgressSweep:
     def test_requeue_once_with_diagnostic(self):
@@ -216,9 +203,7 @@ class TestNoProgressSweep:
         row = _task_row(tid)
         status, started_at, errors = row[0], row[1], row[2]
         assert status == "queued"
-        assert started_at is None  # 旧执行 superseded（run_token 失效）
-        # 对齐 transient_retry._do_requeue 的重派复位惯例：runtime 归零、attempts+1、
-        # 信号/产物字段复位、pool_tag/pool_agent_type 回填（否则定向任务永久 queued）
+        assert started_at is None
         assert row[3] == 0
         assert row[4] == 3
         assert row[5] == 0 and row[6] == 0
@@ -244,14 +229,12 @@ class TestNoProgressSweep:
         scheduler._sweep_no_progress_tasks(now_epoch=time.time())
         row = _task_row(tid)
         status, started_at, errors = row[0], row[1], row[2]
-        # Issue #3741：重派上限耗尽后收口 failed(reason=no_progress)，不再长期留 running
         assert status == "failed"
         assert started_at is not None
         codes = _error_codes(errors)
         assert codes.count("NO_PROGRESS_REQUEUE") == 1
         assert codes.count("NO_PROGRESS_EXHAUSTED") == 1
         assert codes.count("NO_PROGRESS_FAILED") == 1
-        # 再跑一轮：任务已终态，不再被扫描、不重复写诊断
         scheduler._sweep_no_progress_tasks(now_epoch=time.time())
         assert _error_codes(_task_row(tid)[2]).count("NO_PROGRESS_EXHAUSTED") == 1
         assert _error_codes(_task_row(tid)[2]).count("NO_PROGRESS_FAILED") == 1
@@ -281,13 +264,11 @@ class TestNoProgressSweep:
         assert started_at is not None
         codes = _error_codes(errors)
         assert "NO_PROGRESS_REQUEUE" not in codes
-        # Spec-1：开关关闭时仍留诊断（只诊断、不重派），且不重复刷屏
         assert codes.count("NO_PROGRESS_DISABLED") == 1
         scheduler._sweep_no_progress_tasks(now_epoch=time.time())
         assert _error_codes(_task_row(tid)[2]).count("NO_PROGRESS_DISABLED") == 1
 
     def test_requeue_limit_clamped_to_error_slots(self, monkeypatch):
-        """重派计数存于 errors 槽位，配置上限超过槽位数时按槽位截断防无限重派。"""
         monkeypatch.setenv("RUNTIME_NO_PROGRESS_RETRIES", "99")
         tid, seq = "t_i2793_np_clamp", SEQ_BASE + 17
         prior = [{"error_code": "NO_PROGRESS_REQUEUE", "task_id": tid, "attempt": i + 1}
@@ -295,18 +276,12 @@ class TestNoProgressSweep:
         _seed_task(tid, seq, started_secs_ago=900, errors=prior)
         _seed_message(tid, 1, 900)
         scheduler._sweep_no_progress_tasks(now_epoch=time.time())
-        # Issue #3741：上限耗尽即收口 failed；槽位截断后仍保留 EXHAUSTED + FAILED 诊断
         assert _task_row(tid)[0] == "failed"
         codes = _error_codes(_task_row(tid)[2])
         assert codes.count("NO_PROGRESS_EXHAUSTED") == 1
         assert codes.count("NO_PROGRESS_FAILED") == 1
 
     def test_stale_heartbeat_alone_does_not_requeue_active_task(self, monkeypatch):
-        """Issue #5165 双轨 AND 口径：心跳缺失但执行流仍有进展 → 不回炉。
-
-        旧口径（#4902）心跳缺失即 stalled；本单收敛为「进程存活/心跳/stdout
-        皆无才判无进展」，避免健康长任务因单信号抖动被误杀。
-        """
         tid, seq = "t_i2793_np_hbstall_recent", SEQ_BASE + 18
         _seed_task(tid, seq, started_secs_ago=900, runtime_id=7)
         _seed_message(tid, 1, 5)
@@ -322,7 +297,6 @@ class TestNoProgressSweep:
         assert _task_row(tid)[0] == "running"
 
     def test_no_progress_and_stale_heartbeat_drives_requeue(self, monkeypatch):
-        """Issue #5165 双轨 AND 口径：无 stdout 进展且无新心跳 → 回炉。"""
         tid, seq = "t_i2793_np_hbstall", SEQ_BASE + 28
         _seed_task(tid, seq, started_secs_ago=900, runtime_id=7)
         _seed_message(tid, 1, 900)
@@ -342,7 +316,6 @@ class TestNoProgressSweep:
         assert diag and diag[0]["stall_reason"] == "heartbeat_missing"
 
     def test_finalize_err_text_uses_diagnostic_reason(self, monkeypatch):
-        """Issue #4902 复审：收口 exec 文案必须与真实触发判据一致。"""
         tid, seq = "t_i2793_np_hbtext", SEQ_BASE + 19
         _seed_task(tid, seq, started_secs_ago=900)
         captured = {}
@@ -380,12 +353,6 @@ class TestNoProgressSweep:
         assert _task_row(fast_id)[0] == "queued"
 
 def test_sweep_logs_instead_of_silently_skipping_on_judge_error(monkeypatch, caplog):
-    """架构守护 F1 复盘：判据抛错不得静默吞成「本任务无需回炉」。
-
-    复现基线：`_task_stall_verdict` 新增 `ts` 参数后，旧测试桩签名不匹配 →
-    TypeError 被 `except Exception: continue` 吞掉 → `_sweep_no_progress_tasks`
-    整批返回 0，看不出任何痕迹。现在必须落 warning。
-    """
     tid, seq = "t_i2793_np_sigerr", SEQ_BASE + 29
     _seed_task(tid, seq, started_secs_ago=900, runtime_id=7)
     _seed_message(tid, 1, 900)

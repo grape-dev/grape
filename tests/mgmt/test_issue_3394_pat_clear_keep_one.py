@@ -1,16 +1,3 @@
-"""Issue #3394-A 回归：无 Grape 密码账号清 PAT 不得被「至少保留一种登录方式」误拦。
-
-复现形态（beta 实测）：
-  - 账号无 password_hash，只有 1 条身份行 + 1 个平台 PAT；
-  - 设置页清该平台 PAT → 400「至少保留一种登录方式，请先设置 Grape 密码」，
-    而同一请求里凭据已被清空（接口报错、数据已变）。
-
-口径：清 PAT 不是登录方式变更——
-  - 有 OAuth：身份行原样保留（只清凭据域），登录方式一条没少；
-  - 无 OAuth：删的是 PAT 归属行（access_token 恒空），同样不是登录凭据。
-真正的登录保底在身份解绑路径（grape_auth.unbind_provider → UnbindGuard /
-KeepOnePredicate 原子裁决），本用例不改那条语义。
-"""
 from __future__ import annotations
 
 import os
@@ -24,15 +11,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 os.environ["DEVOPS_DB_PATH"] = os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "test_sessions.db")
 
-from src.api.main import app  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.api.main import app
+from src.kernel.session_manager import db, db_lock
 
 client = TestClient(app)
 
 
 @pytest.fixture()
 def no_password_user():
-    """无 Grape 密码账号 + JWT 头（复现 #3394 的真实账号形态）。"""
     from src.domains.mgmt.auth.grape_account_db import create_grape_account
     from src.kernel.auth_sdk.jwt_utils import create_access_token
 
@@ -64,7 +50,6 @@ def _clear_pat(user: dict, provider: str = "gitcode"):
 
 
 def test_clear_pat_keeps_oauth_identity_and_clears_credential(no_password_user):
-    """有 OAuth + 无密码：200，身份行保留（OAuth token 不动），凭据域清空。"""
     from src.domains.mgmt.auth.grape_account_db import (
         create_external_identity, get_user_identities)
     from src.domains.mgmt.user.db import get_credentials, set_credential
@@ -74,7 +59,6 @@ def test_clear_pat_keeps_oauth_identity_and_clears_credential(no_password_user):
                                     access_token="oauth-access-token")
     assert set_credential(uid, "gitcode", {"token": "pat-value", "login": "gclogin"},
                           kind="pat")
-    # OAuth 刷新 fallback（kind='oauth' 凭据行）不得被清 PAT 连带撤掉
     assert set_credential(uid, "gitcode", {"access_token": "oauth-cred"},
                           kind="oauth")
 
@@ -92,11 +76,6 @@ def test_clear_pat_keeps_oauth_identity_and_clears_credential(no_password_user):
 
 
 def test_clear_pat_without_oauth_removes_pat_owner_row(no_password_user):
-    """无 OAuth + 无密码 + 仅一条 PAT 归属行：200，且归属行被软删（status=0）。
-
-    keep-one 判据会把这一行本身数成最后一种登录方式而恒拒绝（原子 UPDATE
-    rowcount=0 → 静默不删），所以该分支必须显式 require_keep_one=False。
-    """
     from src.domains.mgmt.auth.grape_account_db import create_external_identity
     from src.domains.mgmt.user.db import set_credential
 
@@ -118,11 +97,6 @@ def test_clear_pat_without_oauth_removes_pat_owner_row(no_password_user):
 
 
 def test_clear_pat_aborts_when_identity_read_fails(no_password_user, monkeypatch):
-    """身份读失败（degraded read）时不得删除身份行——「没读到」≠「没有」。
-
-    非 strict 读会把异常吞成空列表 → has_oauth 判假 → 误删真 OAuth 行并清 token，
-    无密码账号变成 0 种登录方式而接口仍报成功。破坏性写前必须 strict 读并整体放弃。
-    """
     from src.domains.mgmt.auth.grape_account_db import create_external_identity
     from src.domains.mgmt.user.db import set_credential
     from src.kernel.persistence.repositories import identity_admin_repository as iar
@@ -152,7 +126,6 @@ def test_clear_pat_aborts_when_identity_read_fails(no_password_user, monkeypatch
 
 
 def test_clear_pat_does_not_unlock_identity_unbind(no_password_user):
-    """登录保底未被放开：真实身份解绑路径仍按 keep-one 拒绝最后一种方式。"""
     from src.domains.mgmt.auth.grape_account_db import (
         create_external_identity, delete_external_identity)
 

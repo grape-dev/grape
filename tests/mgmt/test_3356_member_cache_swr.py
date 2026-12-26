@@ -1,13 +1,3 @@
-"""Issue #3356: /api/repos/member stale-while-revalidate + 多 provider 并行回源。
-
-覆盖三条验收路径：
-1. 缓存命中（未过期）→ 不回源；
-2. 缓存过期 → 立即返回旧缓存 + 后台刷新；
-3. refresh=1 → 同步等待回源完成（已发布契约「写后立刻要准」）。
-
-附加：首次无缓存并行回源、后台失败保留旧值、singleflight 防重复回源。
-运行：python3 -m pytest tests/mgmt/test_3356_member_cache_swr.py -q
-"""
 import os
 import sys
 import threading
@@ -43,10 +33,6 @@ def _old_ts():
 
 
 def _install_route_stubs(monkeypatch, cached, synced_at, fetch_impl):
-    """Patch member 路由的外部依赖，返回调用记录。
-
-    fetch_impl(user, provider) -> list[dict] 或抛异常；模拟 with_oauth_token 结果。
-    """
     from src.domains.mgmt.routes import repos as repos_route
     from src.domains.mgmt.auth import grape_account_db as acct_db
     from src.domains.platform import visibility
@@ -58,7 +44,6 @@ def _install_route_stubs(monkeypatch, cached, synced_at, fetch_impl):
     monkeypatch.setattr(acct_db, "list_platform_links", lambda uid: [
         {"provider": p, "token_usable": True, "source": "pat"} for p in PROVIDERS
     ])
-    # 缓存视图随落库更新：refresh=1 同步等待后重读缓存能看到刚回源的行
     state = {"rows": list(cached)}
     monkeypatch.setattr(repos_route.user_db, "get_user_repos", lambda uid: list(state["rows"]))
     monkeypatch.setattr(repos_route.user_db, "get_user_repos_synced_at", lambda uid: synced_at)
@@ -123,7 +108,6 @@ def test_member_expired_cache_returns_stale_then_refreshes(monkeypatch):
 
     result = repos_route.list_member_repos(USER, provider="", refresh=0)
 
-    # 回源仍被 gate 阻塞时请求就已返回旧缓存，证明未同步等待后台刷新。
     assert started_fetch.wait(5), "后台刷新未启动"
     assert not gate.is_set()
     assert result["_cached"] is True
@@ -153,7 +137,6 @@ def test_member_refresh_one_waits_for_vcs(monkeypatch):
 
     result = repos_route.list_member_repos(USER, provider="", refresh=1)
 
-    # 已发布契约：refresh=1 同步等待回源并落库，返回的是回源后的新列表。
     assert started_fetch.is_set(), "refresh=1 应同步回源"
     assert result["_cached"] is False
     assert result["_refresh_requested"] is True
@@ -169,7 +152,6 @@ def test_member_refresh_one_waits_for_vcs(monkeypatch):
 def test_member_first_load_fetches_providers_in_parallel(monkeypatch):
     from src.domains.mgmt.routes import repos as repos_route
 
-    # Barrier：两个平台都必须到达屏障才放行；若未并行，wait 超时炸 BrokenBarrierError
     barrier = threading.Barrier(2, timeout=5)
 
     def _fetch(user, provider):
@@ -231,7 +213,6 @@ def test_member_background_partial_failure_keeps_failed_provider_cache(monkeypat
 
 
 def test_member_background_non_401_failure_still_saves_healthy_provider(monkeypatch):
-    """单个平台非 401 硬错误不得冻结全平台：健康平台照常落库，失败平台保留旧缓存。"""
     from fastapi import HTTPException
 
     from src.domains.mgmt.routes import repos as repos_route
@@ -258,7 +239,6 @@ def test_member_background_non_401_failure_still_saves_healthy_provider(monkeypa
 
 
 def test_member_refresh_deadline_treats_hung_provider_as_failed(monkeypatch):
-    """整轮回源超时：挂起平台按失败处理，事件释放、健康平台正常落库。"""
     from src.domains.mgmt.routes import repos as repos_route
 
     gate = threading.Event()
@@ -311,7 +291,6 @@ def test_member_singleflight_deduplicates_refresh(monkeypatch):
 
 
 def test_member_refresh_deadline_env_parsing_boundaries():
-    """MEMBER_REFRESH_DEADLINE env 解析边界：空/非法回退 20s，<=0 = None（无 deadline）。"""
     from src.domains.mgmt.routes import repos as repos_route
 
     parse = repos_route._parse_member_refresh_deadline
@@ -329,7 +308,6 @@ def test_member_refresh_deadline_env_parsing_boundaries():
 
 
 def test_member_deadline_all_providers_timeout_skips_save(monkeypatch):
-    """整轮回源全平台超时 → 按全失败处理：不写库（synced_at 不提前变新鲜），保留旧缓存。"""
     from src.domains.mgmt.routes import repos as repos_route
 
     gate = threading.Event()
@@ -354,7 +332,6 @@ def test_member_deadline_all_providers_timeout_skips_save(monkeypatch):
 
 
 def test_member_first_load_non_401_error_raises(monkeypatch):
-    """首次无缓存回源遇到非 401 HTTPException → 保持原语义直接抛出（不吞成空列表）。"""
     from fastapi import HTTPException
 
     from src.domains.mgmt.routes import repos as repos_route

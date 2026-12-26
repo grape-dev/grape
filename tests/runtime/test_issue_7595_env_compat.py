@@ -1,4 +1,3 @@
-"""Issue #7595：Windows/MSYS 环境兼容（临时目录/解释器/jq-free JSON 配方）。"""
 import json
 import os
 import pathlib
@@ -31,7 +30,6 @@ GUARD_ENV = SCRIPTS / "_guard_env.sh"
 
 
 def test_guard_scripts_source_shared_env_and_have_no_hardcoded_home():
-    """AC「脚本无写死 home 路径」：发现链只在共享库，两份脚本都 source 它。"""
     lib = GUARD_ENV.read_text(encoding="utf-8")
     assert "GRAPE_GUARD_PY" in lib
     assert "VIRTUAL_ENV/Scripts/python.exe" in lib
@@ -49,7 +47,6 @@ def test_guard_scripts_source_shared_env_and_have_no_hardcoded_home():
 
 
 def test_pre_commit_guard_sources_shared_env_from_relative_subdir(tmp_path):
-    """从子目录以相对路径调用时，共享库仍按脚本自身目录解析（Issue #7595）。"""
     import shutil
     repo = tmp_path / "repo"
     (repo / "scripts").mkdir(parents=True)
@@ -151,7 +148,6 @@ def test_pick_py_chain_grape_py_virtualenv_and_windows_py(tmp_path):
 
 
 def test_guard_temp_dir_stays_posix_under_msys(tmp_path):
-    """MSYS 下临时目录只交给 shell：必须转回 POSIX，原生 ``C:\\`` 只用于解释器参数。"""
     text = GUARD_ENV.read_text(encoding="utf-8")
     fns = (_extract_function(text, "_shell_path") + "\n"
            + _extract_function(text, "_py_path"))
@@ -175,7 +171,6 @@ printf '%s|%s' "$(_shell_path C:/tmp)" "$(_py_path /c/tmp)"
 
 
 def test_install_worker_temp_dir_stays_posix_under_msys(tmp_path):
-    """install-worker.sh 的临时目录只交给 shell：MSYS 下必须 cygpath -u 转回 POSIX。"""
     text = (SCRIPTS / "install-worker.sh").read_text(encoding="utf-8")
     fn = _extract_function(text, "_shell_path")
     block = text.split("# Issue #7595")[-1].split("TMP_BASE=")[0]
@@ -207,14 +202,22 @@ def test_hook_template_temp_dir_cygpath_and_interpreter_chain(tmp_path):
     subprocess.run(["git", "init"], cwd=repo, capture_output=True, check=True, env=env)
     assert bg.install_pre_push_hook(str(repo), "gitcode:owner/repo") is True
     hook = (repo / ".git" / "hooks" / "pre-push").read_text(encoding="utf-8")
-    assert "${TMPDIR:-${TEMP:-${TMP:-${TASK_TMPDIR:-/tmp}}}}" in hook
-    assert "cygpath -u" in hook
-    assert "Scripts/python.exe" in hook
+    assert "_grape_select_tmpdir" in hook
+    assert '_grape_try_tmpdir "$TMPDIR"' in hook
+    assert '_grape_try_tmpdir "$TEMP"' in hook
+    assert '_grape_try_tmpdir "$TMP"' in hook
     assert "command -v python3" in hook
     assert "command -v python" in hook
-    assert "command -v py" in hook and 'PYARGS="-3"' in hook
+    assert "command -v py" in hook and '_probe_py "$_P" "-3" "py -3"' in hook
+    assert 'PYARG=""' in hook
+    assert "_is_shim" in hook and "WindowsApps-shim" in hook
     assert "reason_code=dependency-unavailable" in hook
-    assert "exit 0" not in hook.split("if [ -z \"$PY\" ]")[1].split("fi")[0]
+    no_candidate = hook.split('if [ -n "$HAD_CANDIDATE" ]; then', 1)[1].split(
+        "\n    fi\n", 1)[1]
+    blocked_branch = no_candidate.split(
+        'echo "[branch-guard] BLOCKED', 1)[1].split("\nfi\n", 1)[0]
+    assert "exit 1" in blocked_branch
+    assert "exit 0" not in blocked_branch
 
 
 def test_hook_without_python_blocks_nonzero_with_reason_code(tmp_path):
@@ -231,7 +234,7 @@ def test_hook_without_python_blocks_nonzero_with_reason_code(tmp_path):
 
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    for name in ("git", "mktemp", "dirname", "rm", "cat", "uname"):
+    for name in ("git", "mktemp", "dirname", "rm", "cat", "uname", "mkdir", "tr"):
         src = subprocess.run(["which", name], capture_output=True, text=True).stdout.strip()
         if src:
             os.symlink(src, bindir / name)
@@ -249,12 +252,8 @@ def test_hook_without_python_blocks_nonzero_with_reason_code(tmp_path):
 def test_os_adapter_windows_temp_converts_msys_path(monkeypatch):
     from src.domains.runtime.engine import os_adapter
     monkeypatch.setattr(os_adapter, "_IS_WINDOWS", True)
-    monkeypatch.setenv("TEMP", "/msys/tmp")
-    monkeypatch.setenv("TMP", "/msys/tmp")
+    monkeypatch.setattr(os_adapter, "_win32_temp_path", lambda: "")
+    monkeypatch.setenv("TEMP", "/c/msys/tmp")
+    monkeypatch.setenv("TMP", "/c/msys/tmp")
 
-    class _R:
-        returncode = 0
-        stdout = "C:\\msys\\tmp\n"
-
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _R())
     assert os_adapter.temp_dir() == "C:\\msys\\tmp"

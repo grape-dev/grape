@@ -1,20 +1,3 @@
-"""MR !3108 Issue #5204: push→tip 可见性滞后——真实 provider 往返轮询口径。
-
-背景：本地文件系统 ls-remote 只能给传播下界（毫秒级）；平台事件流推导样本量
-不足（见 push_tip_ttl_measurement.md「方法与局限」）。本脚本用真实 provider
-（GitCode API）轮询：push 自己的新 head 后，每 30s 一次
-1) GET pulls/{n} 的 head.sha（MR 记录视角）
-2) GET branches/{branch} 的 commit sha（分支 tip 视角）
-测量「push 完成 → provider API 返回新 head」的可见性滞后（分辨率=轮询间隔）。
-
-凭据：GitCode access token 从环境变量 ``GITCODE_TOKEN`` 读取（不接受命令行/
-文件明文）。输出路径 CLI 可选，缺省写脚本同目录（tempfile 兜底）。
-
-用法：
-    GITCODE_TOKEN=... python push_tip_ttl_provider_poll.py \
-        --repo grape-dev/grape --pr 3108 --branch feat/weekly-mys-1207-to-dev \
-        --rounds 3 --interval 30 --window 300
-"""
 from __future__ import annotations
 
 import argparse

@@ -1,4 +1,3 @@
-"""Issue #4553：A2A 终态放行与结构化未派发回执回归。"""
 from __future__ import annotations
 
 import json
@@ -52,7 +51,6 @@ class TestA2ATerminalRelease4553(A2AGuardTestBase):
         assert len(self._events_for("coding")) == 1
 
     def test_successful_dispatch_carries_dispatched_true(self):
-        """正向回归：成功派发路径的响应携带 dispatched=True（#4553）。"""
         client = self._setup()
         self._seed_event(agent="coding", status="completed")
         with patch("src.domains.runtime.a2a_dispatch._enforce_dispatch_pre_gates",
@@ -70,7 +68,6 @@ class TestA2ATerminalRelease4553(A2AGuardTestBase):
         assert data.get("dispatched") is True, data
 
     def test_explicit_key_completed_replays_with_force(self):
-        """A14 兼容：completed 默认不重派，需 force=true 放行。"""
         client = self._setup()
         from src.domains.runtime.event_store import append_event, update_event_complete
         key = "issue-5-a2a-coding"
@@ -83,7 +80,6 @@ class TestA2ATerminalRelease4553(A2AGuardTestBase):
         assert old_seq > 0
         update_event_complete(old_seq, "completed", result="上一轮完成")
 
-        # A14: completed without force → idempotent hit (no new event)
         resp = client.post(
             "/api/a2a", json=self._body(context="用户新评论追加诉求",
                                        idempotency_key=key))
@@ -91,7 +87,6 @@ class TestA2ATerminalRelease4553(A2AGuardTestBase):
         data = resp.json()
         assert data.get("idempotent"), data
 
-        # A14: completed with force=true → replay and supersede old event
         resp = client.post(
             "/api/a2a", json=self._body(context="用户新评论追加诉求",
                                        idempotency_key=key, force=True))

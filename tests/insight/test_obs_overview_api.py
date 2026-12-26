@@ -1,13 +1,3 @@
-"""可观测性总览 API 测试：聚合正确性 + 可见性边界（/api/obs/overview）。
-
-设计：docs/weekly-07/observability-overview-page-design.md §6
-      docs/weekly-07/observability-redesign-design.md §5.3（可见性边界）
-
-钉死三件容易回归的事：
-1. **越权仓库 404**（不是 403 —— 不区分"不存在"与"无权限"，避免探测存在性）
-2. **可见范围为空时返回空聚合，绝不降级为"全部可见"**（否则等于没有边界）
-3. **只返回用户自己的资产**：他人仓库的任务/用量不得出现在结果里
-"""
 import json
 import os
 import sys
@@ -17,10 +7,9 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.domains.insight.observability import overview as ov  # noqa: E402
+from src.domains.insight.observability import overview as ov
 
 
-# ------------------------------------------------------------------ 夹具
 
 def _reset(uid=4242):
     from src.kernel.session_manager import db, db_lock
@@ -77,23 +66,19 @@ def _iso(dt):
     return dt.isoformat()
 
 
-# ------------------------------------------------------------------ 可见性边界
 
 def test_out_of_scope_repo_is_404():
-    """越权仓库 → 404（不给 403，避免探测存在性）。"""
     uid = 4242
     _reset(uid)
     _grant_repo(uid, "gitcode:org/mine")
     user = {"id": uid, "username": "u4242", "org_id": 0}
     with pytest.raises(ov.RepoNotVisible):
         ov.build_overview(user, repo="org/someone-elses-repo", range_str="24h")
-    # 自己可见的仓库正常返回
     got = ov.build_overview(user, repo="org/mine", range_str="24h")
     assert got["scope"]["repos"] == 1
 
 
 def test_empty_scope_returns_empty_not_everything():
-    """可见仓库为空 → 空聚合；不能因为"查不到仓库"就退化成全量。"""
     user = {"id": 987654, "username": "nobody", "org_id": 0}
     got = ov.build_overview(user, repo="", range_str="24h")
     assert got["scope"]["repos"] == 0
@@ -103,7 +88,6 @@ def test_empty_scope_returns_empty_not_everything():
 
 
 def test_other_users_tasks_are_not_visible():
-    """他人仓库的任务与用量不得出现在结果里（可见范围只含自己的仓库）。"""
     uid = 4242
     _reset(uid)
     _grant_repo(uid, "gitcode:org/mine")
@@ -126,7 +110,6 @@ def test_other_users_tasks_are_not_visible():
     _reset(uid)
 
 
-# ------------------------------------------------------------------ 聚合正确性
 
 def test_kpis_and_charts_are_computed():
     uid = 4242
@@ -134,7 +117,6 @@ def test_kpis_and_charts_are_computed():
     _grant_repo(uid, "gitcode:org/mine")
     user = {"id": uid, "username": "u4242", "org_id": 0}
     now = datetime.now(timezone.utc)
-    # 2 完成 + 1 失败 → 成功率 66.7；1 个排队中 → 队列深度 1
     for i, (st, dur) in enumerate([("completed", 10), ("completed", 20), ("failed", 30)]):
         _make_task(uid, f"t_obsov_{i}", "gitcode:org/mine", st,
                    _iso(now - timedelta(hours=2)), _iso(now - timedelta(minutes=5 * i + 1)),
@@ -148,7 +130,6 @@ def test_kpis_and_charts_are_computed():
     assert k["queue_depth"] == 1, k
     assert k["success_rate"] == pytest.approx(66.7, abs=0.1), k
     assert k["p95_duration_s"] is not None and k["p95_duration_s"] >= 10
-    # token 总量 = 1000+100+500+20 + 300+30
     assert k["tokens"] == 1950, k
     ms = got["charts"]["model_share"]
     assert [m["model"] for m in ms] == ["glm-5.3", "deepseek-v4-flash-0731"], ms
@@ -160,7 +141,6 @@ def test_kpis_and_charts_are_computed():
 
 
 def test_response_has_no_platform_infrastructure_fields():
-    """面向用户的响应不得带平台基础设施信息（DB/连接池/主机拓扑）。"""
     uid = 4242
     _reset(uid)
     _grant_repo(uid, "gitcode:org/mine")
@@ -172,21 +152,13 @@ def test_response_has_no_platform_infrastructure_fields():
     _reset(uid)
 
 
-# ------------------------------------------------------------------ 时间窗（2026-12-03 Token 卡片）
 
 def test_tokens_and_model_share_follow_range_window():
-    """Token 卡片 / 模型占比必须按选择的窗口算，不是「建库以来累计」。
-
-    事故（2026-12-03）：`tokens_total` 与 `model_agg` 的累加写在 `if start <= cdt <= now`
-    之外，SQL 也没有时间条件 —— 切 1h/6h/24h 时卡片纹丝不动（dev 实测全量 2310 亿 vs 24h 79 亿），
-    并且每次刷新都把整张 20 万行的表捞进 Python 再过滤。
-    """
     uid = 4242
     _reset(uid)
     _grant_repo(uid, "gitcode:org/mine")
     user = {"id": uid, "username": "u4242", "org_id": 0}
     now = datetime.now(timezone.utc)
-    # 窗口内一条（30 分钟前，110 token）+ 窗口外一条（3 天前，9999 token）
     _make_usage("t_obsov_recent", "gitcode:org/mine", "glm-5.3", 100, 10,
                 created=_iso(now - timedelta(minutes=30)))
     _make_usage("t_obsov_old", "gitcode:org/mine", "deepseek-v4-flash-0731", 9000, 999,
@@ -200,7 +172,6 @@ def test_tokens_and_model_share_follow_range_window():
     assert got_24h["kpis"]["tokens"] == 110, got_24h["kpis"]
     assert got_7d["kpis"]["tokens"] == 10109, got_7d["kpis"]
 
-    # 模型占比同窗口口径：24h 只该出现近模型，7d 两个都在
     ms_24h = got_24h["charts"]["model_share"]
     assert [m["model"] for m in ms_24h] == ["glm-5.3"], ms_24h
     assert ms_24h[0]["share"] == 100.0, ms_24h
@@ -211,9 +182,6 @@ def test_tokens_and_model_share_follow_range_window():
 
 
 def test_model_share_normalizes_rows_without_effective_model():
-    """Issue #6456 口径调整：空 model_key 行折算到 unknown 行进模型占比（空值在页面上
-    不显示内容、感知不到缺数据）；model_key 空而 model_raw 有真名时回落 raw（同
-    task_model_summary/引擎面板口径）。"""
     uid = 4242
     _reset(uid)
     _grant_repo(uid, "gitcode:org/mine")
@@ -234,7 +202,6 @@ def test_model_share_normalizes_rows_without_effective_model():
     got = ov.build_overview({"id": uid, "username": "u4242", "org_id": 0}, range_str="24h")
     assert got["kpis"]["tokens"] == 770, got["kpis"]
     ms = got["charts"]["model_share"]
-    # 空键行归一 unknown 进占比（440），raw 有真名的回落 raw（220），真名行 110
     assert {m["model"]: m["tokens"] for m in ms} == {
         "unknown": 440, "deepseek-v4": 220, "glm-5.3": 110}, ms
     assert round(sum(m["share"] for m in ms), 1) == 100.0
@@ -243,10 +210,8 @@ def test_model_share_normalizes_rows_without_effective_model():
     _reset(uid)
 
 
-# ------------------------------------------------------------------ 路由层
 
 def test_route_maps_out_of_scope_to_404_and_returns_json():
-    """路由层：越权 → 404；正常 → 200 且可 JSON 序列化（Decimal 等已在服务层拍平）。"""
     from fastapi.testclient import TestClient
     from src.api.deps import require_org_member
     from src.api.main import app
@@ -265,7 +230,6 @@ def test_route_maps_out_of_scope_to_404_and_returns_json():
             body = r.json()
             assert set(body) >= {"range", "bucket_seconds", "kpis", "charts", "scope"}
             assert body["range"] == "24h"
-            # 非法 range 回落默认值，不报错
             r = cli.get("/api/obs/overview", params={"range": "99y"})
             assert r.status_code == 200 and r.json()["range"] == ov.DEFAULT_RANGE
     finally:
@@ -273,11 +237,6 @@ def test_route_maps_out_of_scope_to_404_and_returns_json():
         _reset(uid)
 
 def test_issue_6742_build_overview_stale_reason(monkeypatch):
-    """Issue #6742：rollup 回退 live 时，写歧义把 stale 归到 event_write_failure。
-
-    走 build_overview 真实出口，而不是只测 helper——helper 通不保证 total 字段
-    真的落到 charts 上。
-    """
     import src.domains.insight.observability.metric_rollup as mr
     from src.kernel.gsb import metrics as gm
 
@@ -303,7 +262,6 @@ def test_issue_6742_build_overview_stale_reason(monkeypatch):
 
 
 def test_issue_6742_empty_scope_is_not_stale(monkeypatch):
-    """可见仓库为空是正常空结果，不能标 stale（否则空页面也报滞后）。"""
     import src.domains.insight.observability.metric_rollup as mr
 
     monkeypatch.setattr(mr, "overview_trends", lambda *a, **k: None)

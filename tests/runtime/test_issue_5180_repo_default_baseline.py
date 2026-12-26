@@ -1,10 +1,3 @@
-"""Issue #5180：工作区基线按仓库默认分支解析（不再硬编码 origin/main）。
-
-覆盖三条验收：
-1. 默认分支非 main（origin/HEAD 缺失）时经 VCS default_branch 兜底成功建树；
-2. origin/HEAD 的 symbolic-ref 优先于 VCS default_branch；
-3. 全部候选不可校验时，失败面携带仓库默认候选与镜像可见分支清单。
-"""
 from __future__ import annotations
 
 import os

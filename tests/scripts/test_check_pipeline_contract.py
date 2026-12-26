@@ -1,4 +1,3 @@
-"""Issue #7688：脚本级状态契约门禁的正反用例。"""
 from __future__ import annotations
 
 import ast

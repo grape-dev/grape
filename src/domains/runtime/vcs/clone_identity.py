@@ -7,7 +7,6 @@ import time
 
 from src.kernel.config import log
 
-#: 缓存有效期（秒）。令牌轮换/换人后即使未过期，也会因指纹变化自动重解析。
 _TTL_DEFAULT = 3600
 
 _cache: dict = {}
@@ -28,7 +27,7 @@ class CloneIdentityError(RuntimeError):
 def _ttl() -> int:
     try:
         return max(0, int(os.environ.get("GRAPE_CLONE_LOGIN_TTL_S", _TTL_DEFAULT)))
-    except Exception:  # noqa: BLE001 - 配置写错不该影响 clone
+    except Exception:
         return _TTL_DEFAULT
 
 
@@ -55,7 +54,7 @@ def _fetch_login(provider: str, token: str) -> str:
     _calls += 1
     try:
         info = create_provider(provider).verify_token(token)
-    except Exception as exc:  # noqa: BLE001 - 上游异常一律归为 token_rejected/lookup_failed
+    except Exception as exc:
         text = str(exc or "")
         reason = ("token_rejected"
                   if any(s in text for s in ("401", "403", "Unauthorized", "Forbidden", "invalid"))

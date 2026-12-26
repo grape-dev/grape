@@ -1,15 +1,3 @@
-"""Slack 入站翻译测试（Issue #1309 §8.1）——一律用真实 envelope 形态。
-
-覆盖（钉钉/企微两次事故的教训：单测 fixture 全用 dict 抓不到真实形态）：
-  - envelope.payload 是 **JSON 字符串**（Socket Mode 实测形态）；
-  - `event_id` 重复（Slack 重投）→ 同一幂等键；
-  - `bot_message` / `message_changed` / `message_deleted` 显式忽略；
-  - 群消息带 `<@Uxxx>` 前缀（app_mention / message 两条路径）；
-  - 私聊（D 开头 channel / channel_type=im）自动 addressed；
-  - 附件 → MediaRef（只存 url_private_download 引用）；
-  - block_actions（value 为 JSON 串 / 纯数字）→ `/bind 2` / `1` 命令，raw 带
-    action_value + token（chat.update 原地更新用）。
-"""
 import json
 
 import pytest
@@ -43,7 +31,6 @@ def _message_event(**kw):
     return base
 
 
-# ── 真实 envelope / 字符串 payload ──────────────────────────
 
 def test_app_mention_from_string_payload():
     env = _envelope({"type": "app_mention", "channel": "C0CHAN", "user": "U0USER",
@@ -57,8 +44,8 @@ def test_app_mention_from_string_payload():
     assert msg.text == "帮我看看构建"
     assert msg.command_text == "帮我看看构建"
     assert msg.addressed_to_bot is True
-    assert msg.event_id == "Ev123"          # 幂等键 = event_id（不是 ts）
-    assert msg.message_id == "1710000000.000100"   # ts 只作线程根/回复目标
+    assert msg.event_id == "Ev123"
+    assert msg.message_id == "1710000000.000100"
     assert msg.type == MsgType.TEXT
 
 
@@ -97,7 +84,6 @@ def test_chat_type_of_dm_prefix():
     assert chat_type_of({}, "C123") == ChatType.GROUP
 
 
-# ── 必须忽略的事件 ─────────────────────────────────────────
 
 @pytest.mark.parametrize("subtype", ["bot_message", "message_changed", "message_deleted"])
 def test_bot_and_edit_events_ignored(subtype):
@@ -125,7 +111,6 @@ def test_payload_that_is_not_json_returns_none():
     assert event_to_inbound(None) is None
 
 
-# ── 附件（只存引用，下载在适配器 api 侧）────────────────────
 
 def test_file_share_builds_media_refs_without_download():
     env = _envelope(_message_event(
@@ -140,10 +125,9 @@ def test_file_share_builds_media_refs_without_download():
     assert [r.type for r in msg.media_refs] == [MsgType.IMAGE, MsgType.FILE]
     assert msg.media_refs[0].storage_key.endswith("x.png")
     assert msg.media_refs[1].inline_index == 1
-    assert not hasattr(msg.media_refs[0], "data")   # 引用而非内联字节
+    assert not hasattr(msg.media_refs[0], "data")
 
 
-# ── 卡片回调 ───────────────────────────────────────────────
 
 def _block_actions_payload(action_value, action_id="bind"):
     return {"type": "block_actions",
@@ -164,7 +148,6 @@ def test_block_actions_json_value_becomes_command():
     assert msg.source.chat_id == "C0CHAN"
     assert msg.source.sender_id == "U0USER"
     assert msg.reply_to is not None and msg.reply_to.message_id == "1710000000.000500"
-    # 装配层契约：raw 带 action_value + token（chat.update 用 channel|ts）
     assert msg.raw["action_value"] == {"cmd": "/bind 2"}
     assert msg.raw["token"] == "C0CHAN|1710000000.000500"
 
@@ -187,7 +170,6 @@ def test_block_actions_without_message_ts_returns_none():
     assert block_actions_to_inbound(payload) is None
 
 
-# ── 去重键语义 ─────────────────────────────────────────────
 
 def test_duplicate_event_id_maps_to_same_dedup_key():
     env = _envelope(_message_event(), event_id="Ev-dup", envelope_id="e-a")
@@ -198,7 +180,6 @@ def test_duplicate_event_id_maps_to_same_dedup_key():
 
 
 def test_block_actions_dedup_distinguishes_command_and_user():
-    """同一张卡上不同按钮 / 不同点击人不得共享 message_id（否则二次点击被去重吞掉）。"""
     a = block_actions_to_inbound(_block_actions_payload(json.dumps({"cmd": "/bind 1"})))
     b = block_actions_to_inbound(_block_actions_payload(json.dumps({"cmd": "/bind 2"})))
     assert a.message_id != b.message_id

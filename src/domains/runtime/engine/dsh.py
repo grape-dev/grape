@@ -13,13 +13,7 @@ log = logging.getLogger(__name__)
 class DshRuntime(AgentRuntime):
     name = "dsh"
     binary = "dsh"
-    # 对齐 codex / issue #351：prompt 经 stdin 传入（dsh headless "-" 从 stdin 读任务），
-    # 规避 Windows cmd 壳把 argv 中的换行当作命令分隔符截断多行提示词。
     prompt_via_stdin = True
-    # Issue #6562：dsh 子进程 scrub 掉 env 里的 token，凭据只能经 GRAPE_AUTH_FILE 到达
-    # → executor 以此为判据，在 prepare_env 落盘成功后发布 GRAPE_AUTH_READY。
-    # scrubs_parent_env 是能力位契约：会 scrub 的引擎必须自报 auth_file_channel，
-    # 由 tests/runtime/test_issue_6562_auth_ready.py 的注册表守卫静态钉住。
     scrubs_parent_env = True
     auth_file_channel = True
 
@@ -57,7 +51,6 @@ class DshRuntime(AgentRuntime):
                     err = reason.get("error") or {}
                     msg = err.get("message") if isinstance(err, dict) else str(err)
                     out = {"type": "error", "message": msg or str(reason)}
-                    # 保留 code：MISSING_CREDENTIAL / 认证失败等，供平台侧归因（D2）
                     if isinstance(err, dict) and err.get("code"):
                         out["code"] = err["code"]
                     return out
@@ -75,7 +68,6 @@ class DshRuntime(AgentRuntime):
         if et == "tool_call":
             inp = event.get("input")
             if not isinstance(inp, dict):
-                # emitter 约定：input 解析失败时保留原始字符串 → 包一层，避免消费端按 dict 取键报错
                 inp = {"raw": inp} if inp is not None else {}
             return {"type": "tool_use", "tool": event.get("tool", ""),
                     "input": inp, "sessionID": ""}
@@ -88,11 +80,9 @@ class DshRuntime(AgentRuntime):
             text = result if status != "error" else f"Error: {result}"
             return {"type": "tool_result", "text": text, "sessionID": ""}
 
-        # ── final：与最后一个 text 事件内容重复（实测两者皆为最终答案）→ 不再作为 text 投喂 ──
         if et == "final":
             return {"type": "other", "raw": "final"}
 
-        # ── 框架/提供方级错误 ──
         if et == "error":
             err = event.get("error")
             if isinstance(err, dict):
@@ -103,7 +93,6 @@ class DshRuntime(AgentRuntime):
                 return out
             return {"type": "error", "message": str(event.get("message") or event)}
 
-        # ── 独立 usage 事件（实现里有此分支，未在实测流中出现）──
         if et == "usage":
             return self._step_finish(event.get("usage") or event)
 
@@ -150,8 +139,6 @@ class DshRuntime(AgentRuntime):
         try:
             if cwd:
                 os.makedirs(cwd, exist_ok=True)
-                # Issue #6562（评审 F6）：.git/info/exclude 注册复用 task_env_file 的
-                # 单一实现，别再在引擎里内联一份——否则下次新增敏感临时文件会漏改一处。
                 try:
                     from src.domains.runtime.engine.task_env_file import register_git_exclude
                     if not register_git_exclude(cwd, [".grape-sess-*.tok"]):

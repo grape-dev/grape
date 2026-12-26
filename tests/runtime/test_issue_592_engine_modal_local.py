@@ -1,12 +1,3 @@
-"""Issue #592: 场景详情页编辑模式引擎选择弹窗本机直连引擎显示修复测试
-
-验证点：
-1. 本机直连（credential_id=0）引擎状态按探活口径派生（installed+healthy → online），
-   不误用远端心跳口径（last_seen 超 100s 不再误判 recently_lost/失联）。
-2. 无 engine_capabilities 标签的历史本机直连行仍出现在弹窗 agent_engines 列表
-   （数量与实际注册一致，默认按 'all' 广播语义兜底）。
-3. 远端引擎（credential_id>0）心跳口径不变（last_seen 过期仍 recently_lost）。
-"""
 import os
 import datetime
 
@@ -41,7 +32,6 @@ def _stale_iso(minutes=30):
 
 
 def _mk_local_engine(name, *, healthy=1, installed=1, tags=None, last_seen=None):
-    """插入本机直连引擎行（credential_id=0）；tags=None 表示不建 capabilities 行（历史遗留）。"""
     ls = last_seen if last_seen is not None else _stale_iso(30)
     with db_lock:
         c = db.cursor()
@@ -151,10 +141,8 @@ def _coding_engines():
 
 
 class TestLocalEngineStatusByProbe:
-    """Issue #592 根因 A：本机直连引擎状态误用远端心跳口径 → 全显失联。"""
 
     def test_local_engine_probe_stale_last_seen_shows_online(self):
-        """本机直连引擎 installed+healthy、last_seen 超 30min（>100s 心跳阈值）→ online，非失联。"""
         rid = _mk_local_engine("test592_local_ok", healthy=1, installed=1, tags=["all"])
         eng = next((e for e in _coding_engines() if e["id"] == rid), None)
         assert eng is not None, "local engine missing from modal engine list"
@@ -162,7 +150,6 @@ class TestLocalEngineStatusByProbe:
             f"local engine with probe-fresh installed/healthy should be online, got {eng['status']}")
 
     def test_local_engine_unhealthy_shows_offline(self):
-        """本机直连引擎探活不健康 → offline（探活真实结果，非心跳口径）。"""
         rid = _mk_local_engine("test592_local_bad", healthy=0, installed=1, tags=["all"])
         eng = next((e for e in _coding_engines() if e["id"] == rid), None)
         assert eng is not None
@@ -176,10 +163,8 @@ class TestLocalEngineStatusByProbe:
 
 
 class TestLocalEngineWithoutTagsVisible:
-    """Issue #592 根因 B：无 capabilities 标签的历史本机直连行被 agent_type 过滤 → 数量偏少。"""
 
     def test_local_engine_without_tags_counted(self):
-        """无 engine_capabilities 行的本机直连引擎应出现在弹窗列表（默认 'all' 语义）。"""
         rid = _mk_local_engine("test592_local_notag", healthy=1, installed=1, tags=None)
         engines = _coding_engines()
         ids = [e["id"] for e in engines]
@@ -192,7 +177,6 @@ class TestLocalEngineWithoutTagsVisible:
         assert rid in ids
 
     def test_local_count_matches_registered(self):
-        """弹窗本机直连数量与插入的注册行数量一致（含无标签历史行）。"""
         rids = [_mk_local_engine(f"test592_local_cnt{i}", healthy=1, installed=1,
                                  tags=None if i % 2 else ["all"])
                 for i in range(3)]
@@ -202,7 +186,6 @@ class TestLocalEngineWithoutTagsVisible:
 
 
 class TestRemoteEngineHeartbeatUnchanged:
-    """远端引擎（credential_id>0）心跳口径不受本修复影响。"""
 
     def test_remote_stale_shows_recently_lost(self):
         cid = _mk_cred("test592_rem")
@@ -220,7 +203,6 @@ class TestRemoteEngineHeartbeatUnchanged:
 
 
 class TestQueryEnginesLocalDefaultAll:
-    """query_engines local 档无标签行默认 'all' 的单元级验证。"""
 
     def test_query_local_no_tags_returns_engine(self):
         from src.domains.runtime.engine import engine_select as es

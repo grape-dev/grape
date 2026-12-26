@@ -1,7 +1,3 @@
-"""Issue #827: 回填脚本 created_by 回退源测试。
-
-覆盖：assignee 不可映射但 created_by 可映射的行出现在候选列表。
-"""
 import os, sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -48,7 +44,6 @@ def teardown_module():
 
 
 class TestBackfillCreatedByFallback:
-    """assignee 不可映射但 created_by 可映射 → 列入候选。"""
 
     def test_candidate_lists_row_with_mappable_created_by(self):
         from scripts.backfill_issue_user_id import candidates
@@ -81,7 +76,6 @@ class TestBackfillCreatedByFallback:
 
 
 class TestBackfillApplyCreatedByFallback:
-    """apply() 回填 created_by 可映射的行。"""
 
     def test_apply_backfills_created_by_source(self):
         from scripts.backfill_issue_user_id import candidates, apply
@@ -100,6 +94,5 @@ class TestBackfillApplyCreatedByFallback:
             row = c.execute(
                 "SELECT user_id FROM issue WHERE repo_key=? AND issue_number=?",
                 (REPO, 302)).fetchone()
-        # D105：issue.user_id 为 TEXT 口径，按 str 归一比较
         assert row and str(row[0]) == "8271", \
             f"user_id should be backfilled to 8271, got {row[0] if row else 'None'}"

@@ -1,10 +1,3 @@
-"""MR !4348 A9 整改回归：PUT /settings/runtime-credentials/{cid}/max-concurrent。
-
-架构守护 3.0 复审 BLOCKED 项：该新增端点曾仅 ``require_no_session_token``、无归属
-校验——任意已认证用户可改他人凭据并发上限（设 1 满载 / 设 0 解除限额 OOM）。
-整改后鉴权链与 scope/revoke 端点同口径：``require_org_member`` + owner 校验。
-模式仿 tests/mgmt/test_authz_sweep9.py（dependency_overrides 注入 JWT 身份）。
-"""
 import hashlib
 import secrets
 
@@ -107,7 +100,6 @@ class TestMaxConcurrentAuthz:
         assert r.status_code == 404, r.text
 
     def test_owner_set_writes_audit(self, client):
-        """C3 整改：写操作必须落 runtime_credential_max_concurrent_set 审计。"""
         cid = _mk_cred("i6734z_alice", max_concurrent=1)
         _current["user"] = ALICE
         r = client.put(f"/api/settings/runtime-credentials/{cid}/max-concurrent",
@@ -122,13 +114,9 @@ class TestMaxConcurrentAuthz:
 
 
 class TestMaxConcurrentA11CrossDomainRead:
-    """MR !4348 A11 整改回归：审计旧值取数必须走 runtime 具名查询，禁止 mgmt
-    路由 ``db.cursor()`` 直连 runtime_credentials 表（三库拓扑下 mgmt 连接读不
-    到该表，异常被吞后 old 值静默失真为 0，且形成 mgmt→runtime 跨域通道）。"""
 
     def test_old_value_read_via_named_query_not_raw_cursor(self, client, monkeypatch):
-        """旧值取数必须调用具名查询 runtime_credential_max_concurrent。"""
-        from src.domains.mgmt import routes as _routes_pkg  # noqa: F401
+        from src.domains.mgmt import routes as _routes_pkg
         import src.domains.mgmt.routes.settings as _settings_mod
         calls = {"names": []}
         _orig = _settings_mod._rt.read_one_any
@@ -147,7 +135,6 @@ class TestMaxConcurrentA11CrossDomainRead:
             "A11: 审计旧值必须经 runtime 具名查询取数，不得 db.cursor() 直连")
 
     def test_audit_records_real_old_and_new(self, client):
-        """三库拓扑口径：审计 old/new 必须是真实旧值/新值（非静默 0）。"""
         import json as _json
         cid = _mk_cred("i6734z_alice", max_concurrent=2)
         _current["user"] = ALICE

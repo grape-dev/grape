@@ -1,14 +1,3 @@
-"""Issue #2010：src/ 顶层布局收敛到 api|domains|kernel + 旧路径兼容回归。
-
-验收点（#2010 收敛阶段，取代首轮的四子包布局）：
-- src/ 顶层只剩 ``__init__.py`` 与 ``api/``、``domains/``、``kernel/`` 三个职责包；
-- 首轮的中间子包 ``repos/`` / ``authn/`` / ``help/`` / ``infra/`` 已移除，
-  也不可通过 import 复活；
-- 19 个原顶层模块的 canonical 实现全部落在 ``src/kernel/``，旧路径经
-  ``src/__init__.py`` 别名**一跳**解析到同一模块对象；
-- worker 打包清单以 ``src/kernel/`` 目录条目覆盖全部历史路径；
-- 仓库内不再残留 ``src.infra`` / ``src.repos`` / ``src.authn`` / ``src.help`` 引用。
-"""
 import importlib
 import os
 import re
@@ -19,7 +8,6 @@ SRC = os.path.join(REPO_ROOT, "src")
 sys.path.insert(0, REPO_ROOT)
 
 TOP_LEVEL_PACKAGES = ("api", "domains", "kernel")
-# 首轮引入、收敛阶段删除的中间子包（不再存在，也不得被 import）。
 REMOVED_SUBPACKAGES = ("repos", "authn", "help", "infra")
 
 CANONICAL_MODULES = (
@@ -108,7 +96,6 @@ def test_worker_manifest_covers_kernel_and_drops_removed_dirs():
 
 
 def test_no_residual_references_to_removed_subpackages():
-    """仓库内不得再引用 src.infra / src.repos / src.authn / src.help（点号或路径形式）。"""
     pattern = re.compile(r"src\.(?:infra|repos|authn|help)\b|src/(?:infra|repos|authn)/|src/help/")
     scanned_roots = ("src", "scripts", "tests", ".grape", "apps")
     this_file = os.path.abspath(__file__)

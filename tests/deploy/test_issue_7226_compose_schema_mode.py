@@ -1,8 +1,3 @@
-"""Issue #7226：默认 compose 不得把 GRAPE_SCHEMA_MODE 硬性默认成 1。
-
-SQLite 单机开前缀模式时，建索引 DDL 会指向裸表导致空库首启失败；compose 默认必须
-留给进程按 DEVOPS_DB_BACKEND 取默认（SQLite 关闭、MySQL 开启）。
-"""
 import os
 
 import yaml

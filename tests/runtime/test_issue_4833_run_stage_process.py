@@ -1,10 +1,3 @@
-"""Issue #4833：stage 子进程随 API 重启被杀且无落盘、静默丢产物。
-
-本文件锁「独立进程组启动 / run.json pid 判活复用与重发 / 异常收敛终态 /
-可轮询 meta 路径 / 旧格式兼容」。共享组件实现见
-``src/domains/runtime/engine/run_stage_process.py``；vod 侧接入清单见
-``docs/issue-4833/integration.md``。
-"""
 from __future__ import annotations
 
 import json
@@ -22,7 +15,6 @@ from src.domains.runtime.engine import run_stage_process as rsp
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 
-# ── 真实子进程夹具 ────────────────────────────────────────────────────────
 
 def _spawn_sleeper(seconds: int = 30):
     return rsp.spawn_detached(
@@ -36,7 +28,7 @@ def _stop(sp) -> None:
         pass
     try:
         sp.process.wait(timeout=5)
-    except Exception:  # noqa: BLE001 - 清理不应让用例失败
+    except Exception:
         pass
 
 
@@ -79,10 +71,8 @@ def _read_state(path) -> dict:
         return json.load(f)
 
 
-# ── T1 独立进程组：父进程退出后子进程继续 ─────────────────────────────────
 
 def test_spawn_detached_survives_parent_exit(tmp_path):
-    """由一次性父进程启动的子进程在父进程退出后仍完成工作。"""
     marker = tmp_path / "artifact.txt"
     spawner = tmp_path / "spawner.py"
     spawner.write_text(
@@ -113,7 +103,6 @@ def test_spawn_detached_survives_parent_exit(tmp_path):
             pass
 
 
-# ── T2/T3 判活与身份校验 ──────────────────────────────────────────────────
 
 def test_is_pid_alive_live_and_dead():
     sp = _spawn_sleeper()
@@ -127,7 +116,6 @@ def test_is_pid_alive_live_and_dead():
 
 
 def test_is_pid_alive_treats_zombie_as_dead():
-    """已退出但未被回收的僵尸（Z）不得被判为存活。"""
     proc = subprocess.Popen([sys.executable, "-c", "pass"])
     try:
         assert _wait_until(lambda: _proc_stat_state(proc.pid) == "Z", timeout=10), \
@@ -142,7 +130,6 @@ def test_is_pid_alive_treats_zombie_as_dead():
 
 
 def test_spawn_detached_reaps_exited_child():
-    """短命 detached 子进程退出后由后台回收，不残留僵尸。"""
     sp = rsp.spawn_detached([sys.executable, "-c", "pass"])
     assert _wait_until(lambda: sp.process.returncode is not None, timeout=10), \
         "子进程退出后未被回收（returncode 未设置）"
@@ -172,7 +159,6 @@ def test_verify_process_identity_uses_pgid_and_cmdline():
 
 
 def test_verify_tolerates_empty_cmdline_in_fork_exec_window(monkeypatch):
-    """刚拉起时 /proc/<pid>/cmdline 可能暂空，不得据此判 stale 并重复拉起。"""
     sp = _spawn_sleeper()
     try:
         monkeypatch.setattr(rsp, "read_proc_cmdline", lambda pid: [])
@@ -214,7 +200,6 @@ def test_inspect_phases_alive_stale_dead_terminal_legacy():
     assert legacy["phase"] == "legacy"
 
 
-# ── T3 复用 / 重发判定 ────────────────────────────────────────────────────
 
 def test_plan_terminal_returns_meta_without_dispatch():
     plan = rsp.plan_stage_dispatch({"status": "success", "pid": 123})
@@ -267,7 +252,6 @@ def test_plan_respects_custom_redispatch_limit():
     assert plan["redispatch"] is True
 
 
-# ── T2 run.json 状态写回 ──────────────────────────────────────────────────
 
 def test_record_start_writes_pid_and_preserves_legacy_fields(tmp_path):
     path = str(tmp_path / "A_classify" / "run.json")
@@ -310,7 +294,6 @@ def test_record_start_leaves_no_tmp_files(tmp_path):
     assert leftovers == []
 
 
-# ── T4 异常收敛：先落盘再写终态，失败仍是终态 ─────────────────────────────
 
 def test_finish_flushes_artifacts_before_terminal_state(tmp_path):
     path = str(tmp_path / "run.json")
@@ -360,7 +343,6 @@ def test_finish_derives_failed_from_nonzero_exit(tmp_path):
     assert final["status"] == rsp.STATUS_FAILED
 
 
-# ── T4 重启/清理路径：死进程收敛，活进程与终态不动 ─────────────────────
 
 def test_converge_dead_running_process_writes_failed_terminal(tmp_path):
     path = str(tmp_path / "run.json")
@@ -426,7 +408,6 @@ def test_converge_flush_error_still_writes_terminal(tmp_path):
     assert "disk full" in result["state"]["error"]
 
 
-# ── T3/T4 派发编排：一次重发、终态不重发、并发不重复拉起 ─────────────────
 
 def test_dispatch_reuses_alive_and_never_calls_spawn(tmp_path):
     path = str(tmp_path / "run.json")
@@ -520,7 +501,6 @@ def test_dispatch_is_serialized_single_spawn(tmp_path):
             _stop(sp)
 
 
-# ── T5 可轮询 meta 路径 ──────────────────────────────────────────────────
 
 def test_stage_paths_and_payload_expose_meta_path(tmp_path):
     paths = rsp.stage_paths(str(tmp_path), "A_classify")
@@ -549,7 +529,6 @@ def test_stage_paths_reject_traversal():
         rsp.stage_paths("", "A_classify")
 
 
-# ── T6 旧格式兼容 ────────────────────────────────────────────────────────
 
 def test_legacy_run_state_with_string_pid_is_readable_and_dispatches_once(tmp_path):
     path = str(tmp_path / "run.json")
@@ -589,7 +568,6 @@ def test_stage_process_file_wraps_state_machine(tmp_path):
         _stop(sp)
 
 def test_spawn_detached_strips_keyring_local_admin_env(tmp_path):
-    """CS5-16：派生子进程不得继承密钥环本地运维权限标记。"""
     from src.kernel.security_audit import KEYRING_LOCAL_ADMIN_ENV
     out = tmp_path / "child_env.txt"
     old = os.environ.get(KEYRING_LOCAL_ADMIN_ENV)

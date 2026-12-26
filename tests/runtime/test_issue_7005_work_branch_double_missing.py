@@ -1,14 +1,3 @@
-"""Issue #7005：场景未声明 work_branch 且未注入时的静默回落治理。
-
-覆盖：
-1. 双缺失 + Issue 域 coding/qa：结构化留痕 ``GRAPE_WORK_BRANCH_SOURCE=repo_default``，
-   保留 WARNING（基线敏感域不静默）；
-2. 双缺失 + vod 等无基线需求域：降级 info、不再产生 WARNING 噪声（留痕不变）；
-3. #6419 两支（已声明未注入 / 声明与注入不一致）行为不回归，且建立基线时清除
-   回落标记，避免「有基线」与「repo_default」矛盾信号并存；
-4. 场景注册期：场景含 coding/qa 节点而 advanced_options 无 work_branch → 注册期
-   WARNING（不阻断注册）；有 work_branch → 无告警。
-"""
 import json
 import os
 import sqlite3
@@ -64,7 +53,6 @@ class TestDoubleMissingRuntime:
 
 
 class TestBaselineEstablishedRegression:
-    """#6419 两支不回归 + 标记清理（不留矛盾信号）。"""
 
     def test_declared_fills_missing_injection_clears_marker(self):
         env = {"ISSUE_NUMBER": "7005", "GRAPE_WORK_BRANCH_SOURCE": "repo_default"}

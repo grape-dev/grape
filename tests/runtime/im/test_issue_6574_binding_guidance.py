@@ -1,11 +1,3 @@
-"""Issue #6574：未绑定引导与绑定失败回显的可读性/自助性。
-
-覆盖：
-  - 微信（纯文本渠道）未绑定引导为多行文本，含绑定对象、入口 /绑定、两步确认、示例、/help；
-  - identity_bind 真正发文案的端到端路径：绑定失败按原因回显、no_platform_user、
-    连续 db_error 到 2 次触发 /help 兜底；失败计数按发送者维度、预检不自增；
-  - 命令被未绑定用户触发时的一句话提示含入口与示例。
-"""
 from __future__ import annotations
 
 import asyncio
@@ -48,7 +40,6 @@ def _wechat_msg(text="hi", chat_type=ChatType.P2P):
     )
 
 
-# ---------------------------------------------------------------- 文案构造
 
 def test_wechat_unbound_guide_is_multiline_and_actionable():
     sender = RecordingSender()
@@ -100,7 +91,6 @@ def test_help_and_guide_share_steps_no_drift():
         assert step in help_text, f"帮助文案漂移：缺少共用步骤 {step!r}"
 
 
-# ---------------------------------------------------------------- 端到端（identity_bind 真实发文案）
 
 @pytest.fixture()
 def db_path(tmp_path):

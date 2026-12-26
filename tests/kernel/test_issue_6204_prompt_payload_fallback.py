@@ -1,21 +1,3 @@
-"""Issue #6204 回归：prompt 构建的 payload 缺省容错 + 入队失败日志可定位字段。
-
-背景（Spec: Issue #6204）：devops 类事件（A2A 交办、队列补派等合成事件）可能不带
-``payload`` 键，或 ``payload`` 为 ``None`` / 非 dict。``build_devops_agent_prompt()``
-此前以裸键读取 ``evt['payload']`` / ``evt['repository']``，缺键即抛
-``KeyError('payload')``，被 ``_enqueue_pipeline_task()`` 的 prompt 构建 try/except
-捕获后 ``return ""``——任务行不建、静默丢失；日志只剩裸异常文本 ``'payload'``，
-无法定位到具体仓库 / 任务。
-
-本用例覆盖：
-1. 无 payload / 无 repository / 无 source 的事件调用 builder 不抛 KeyError；
-2. payload 为 None / 非 dict 时不抛 AttributeError；
-3. 空 payload 时 prompt 显式标注 payload 缺失（不静默）；
-4. 入队失败日志字段（repo_key / issue_id / seq / event_type / agent_type /
-   缺失键名）由 `_prompt_build_failure_fields` 提供，且失败分支确实打点输出。
-
-跑法：``python3 -m pytest -q tests/kernel/test_issue_6204_prompt_payload_fallback.py``
-"""
 from __future__ import annotations
 
 import inspect
@@ -34,26 +16,21 @@ A2A_EVT = {
 }
 
 
-# --------------------------------------------------------------------- builder
 
 def test_missing_payload_builds_prompt_without_keyerror():
-    """无 payload 键的 A2A 事件：旧实现抛 KeyError('payload')（任务静默丢失）。"""
     from src.kernel.prompt_builder import build_devops_agent_prompt
 
     evt = {k: v for k, v in A2A_EVT.items() if k != "payload"}
     prompt = build_devops_agent_prompt(evt, [], "", ["coding"], agent_type="coding")
 
     assert prompt
-    # A2A 段落仍在（Issue 定位信息不因 payload 缺失丢失）
     assert "## Task Issue: 6204" in prompt
     assert "## Prior Agent Processing Summary" in prompt
-    # 缺失显式标注，不静默
     assert "## Event Payload Missing" in prompt
 
 
 @pytest.mark.parametrize("bad_payload", [None, "not-a-dict", ["x"], 0])
 def test_non_dict_payload_does_not_raise_attributeerror(bad_payload):
-    """payload 为 None / 非 dict：此前 `evt.get("payload", {}).get(...)` 抛 AttributeError。"""
     from src.kernel.prompt_builder import build_devops_agent_prompt
 
     evt = dict(A2A_EVT, payload=bad_payload)
@@ -65,7 +42,6 @@ def test_non_dict_payload_does_not_raise_attributeerror(bad_payload):
 
 
 def test_missing_repository_and_source_do_not_raise_keyerror():
-    """repository / source 缺键：同函数内 `evt['source']:evt['repository']` 拼接曾裸读。"""
     from src.kernel.prompt_builder import build_devops_agent_prompt
 
     evt = {k: v for k, v in A2A_EVT.items() if k not in ("repository", "source", "repo_key")}
@@ -76,7 +52,6 @@ def test_missing_repository_and_source_do_not_raise_keyerror():
 
 
 def test_missing_repository_without_repo_key_keeps_prompt_buildable():
-    """无 repository 且无 repo_key（repo_key 落空串）：下游段降级但不抛异常。"""
     from src.kernel.prompt_builder import build_devops_agent_prompt
 
     evt = {k: v for k, v in A2A_EVT.items() if k not in ("repository", "source", "repo_key")}
@@ -86,7 +61,6 @@ def test_missing_repository_without_repo_key_keeps_prompt_buildable():
 
 
 def test_payload_present_behavior_unchanged():
-    """payload 存在时语义不变：Issue 段落无「payload 缺失」标注，标题/正文照常注入。"""
     from src.kernel.prompt_builder import build_devops_agent_prompt
 
     evt = {
@@ -104,24 +78,16 @@ def test_payload_present_behavior_unchanged():
 
 
 def test_pr_number_helper_tolerates_missing_payload():
-    """`_pr_number_from_event` 同源兜底：payload 缺失/None/非 dict 时返回空值。
-
-    该 helper 无命中时以隐式 ``None`` 收尾（既有语义），此处只断言「不抛异常且
-    无 PR 号」，不改变其返回类型。
-    """
     from src.kernel.prompt_builder import _pr_number_from_event
 
     assert not _pr_number_from_event({"type": "a2a_event"})
     assert not _pr_number_from_event({"type": "a2a_event", "payload": None})
     assert not _pr_number_from_event({"type": "a2a_event", "payload": "x"})
-    # 正常路径不回退
     assert _pr_number_from_event({"payload": {"pr_number": 12}}) == "12"
 
 
-# ------------------------------------------------------- enqueue failure fields
 
 def test_failure_fields_carry_all_locator_dimensions():
-    """入队失败字段：repo_key/issue_id/seq/event_type/agent_type + 缺失键名。"""
     from src.domains.runtime.pipeline.event_pipeline import _prompt_build_failure_fields
 
     fields = _prompt_build_failure_fields(
@@ -140,7 +106,6 @@ def test_failure_fields_carry_all_locator_dimensions():
 
 
 def test_failure_fields_non_keyerror_marks_missing_key_absent():
-    """非 KeyError（如 AttributeError）不伪造缺失键名，记 `-`。"""
     from src.domains.runtime.pipeline.event_pipeline import _prompt_build_failure_fields
 
     fields = _prompt_build_failure_fields(
@@ -154,7 +119,6 @@ def test_failure_fields_non_keyerror_marks_missing_key_absent():
 
 
 def test_enqueue_failure_log_statement_carries_all_placeholders():
-    """源级守卫：入队失败分支的日志必须带全部定位字段，防止回退为裸异常文本。"""
     from src.domains.runtime.pipeline import event_pipeline as ep
 
     src = inspect.getsource(ep._enqueue_pipeline_task)
@@ -165,7 +129,6 @@ def test_enqueue_failure_log_statement_carries_all_placeholders():
 
 
 def test_enqueue_prompt_failure_logs_locator_and_fails_event(monkeypatch):
-    """行为级：prompt 构建抛 KeyError 时，日志含定位字段且任务显式失败（不静默丢失）。"""
     from src.domains.runtime.pipeline import event_pipeline as ep
 
     logged: list[str] = []

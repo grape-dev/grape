@@ -1,15 +1,3 @@
-"""Issue #3800: 绑定引擎永久离线 → ENGINE_OFFLINE 退避 + 同因熔断 + 一次性结构化告警。
-
-覆盖验收（Spec/AC）：
-- 环境性失败分类：引擎健康过滤为空 → `error_code=ENGINE_OFFLINE`（uid 池 / legacy id 池同构）；
-  绑定 uid 在 `agent_runtimes` 查无此行 → `error_code=BINDING_STALE`（重绑指引）；
-- 退避：`_compute_backoff_next_run` 走 60/120/240/480/960 → 封顶 1800s，`backoff_until` 落库；
-- 熔断：连续 3 次同因 + 离线 ≥ 5min → `circuit_paused=1`，同因告警恰好 1 次；
-- 假时钟 1 小时：60s cron + 引擎持续离线 → 新建 exec ≤ 4 条（修复前 60 条）；
-- 自愈：引擎恢复健康 → 自动解除暂停、`consecutive_failures` 归零并续跑。
-
-全部走 sqlite 测试库（tests/conftest.py 初始化），远端执行全部打桩，不连生产库、不起 agent。
-"""
 import asyncio
 import json
 import os
@@ -26,16 +14,13 @@ from src.domains.runtime.engine import scheduler as S
 
 RK = "gitcode:autopilot/test3800"
 TID_BASE = 3800001
-TID_OFFLINE = TID_BASE          # 1h 退避 + 熔断 + 自愈
-TID_STALE = TID_BASE + 1        # 绑定 uid 悬空（BINDING_STALE）
-TID_IDS = TID_BASE + 2          # legacy id 池
-# 起点取 :30 —— 60s cron 的「无 last_run」首轮判定要求距上次触发 < 60s，
-# 整分起点会让首轮被判 not-due（边界值 60 不满足 <），掩盖首派路径。
+TID_OFFLINE = TID_BASE
+TID_STALE = TID_BASE + 1
+TID_IDS = TID_BASE + 2
 CLOCK_START = datetime(2026, 11, 23, 3, 5, 30, tzinfo=timezone(timedelta(hours=8)))
 
 
 class FakeClock:
-    """假时钟（只驱动调度器时钟 seam，不碰系统时间）。"""
 
     def __init__(self, start=CLOCK_START):
         self.now = start
@@ -48,7 +33,6 @@ class FakeClock:
         return self.now
 
 
-# ---------------------------------------------------------------- 夹具与播种
 
 
 def _clean():
@@ -72,7 +56,6 @@ def _clean():
 
 
 def _mk_engine(name, engine_uid, healthy):
-    """本机直连引擎行（credential_id=0 → 健康判定只取 installed+healthy，不依赖真实时钟）。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -131,7 +114,6 @@ def _exec_rows(tid):
 
 
 def _fake_agent_offline(calls):
-    """模拟 REMOTE 派发遇到「绑定引擎全灭」：写 failed + error_code 后返回。"""
 
     def _fake(repo_key, task, exec_id):
         calls.append(exec_id)
@@ -154,11 +136,9 @@ def _fake_agent_stale(calls):
     return _fake
 
 
-# ---------------------------------------------------------------- 纯函数 seam
 
 
 def test_compute_backoff_sequence_caps_at_30min():
-    """退避序列 60/120/240/480/960 → 封顶 1800s（60s cron 周期为基数）。"""
     clock = FakeClock()
     delays = []
     for n in range(1, 8):
@@ -171,7 +151,6 @@ def test_compute_backoff_sequence_caps_at_30min():
 
 
 def test_probe_task_binding_three_states():
-    """绑定探测三态：无绑定 / 悬空（查无此行）/ 存在但全离线。"""
     _clean()
     rid = _mk_engine("i3800_probe", "i3800-probe-uid", healthy=False)
     _mk_task(TID_STALE, uids=["i3800-missing-uid"])
@@ -196,11 +175,9 @@ def test_probe_task_binding_three_states():
     _clean()
 
 
-# ---------------------------------------------------------------- 派发侧写入 error_code
 
 
 def test_remote_dispatch_marks_engine_offline(monkeypatch):
-    """uid 池健康过滤为空 → exec 落 error_code=ENGINE_OFFLINE（不再只写一句中文）。"""
     _clean()
     rid = _mk_engine("i3800_dispatch", "i3800-dispatch-uid", healthy=False)
     _mk_task(TID_IDS, uids=["i3800-dispatch-uid"])
@@ -223,11 +200,9 @@ def test_remote_dispatch_marks_engine_offline(monkeypatch):
     _clean()
 
 
-# ---------------------------------------------------------------- 假时钟 1h 回归
 
 
 def test_engine_offline_hour_backoff_and_circuit(monkeypatch):
-    """60s cron + 引擎持续离线 1 小时：exec ≤ 4 条、退避序列可见、告警恰好 1 次。"""
     _clean()
     rid = _mk_engine("i3800_offline", "i3800-offline-uid", healthy=False)
     _mk_task(TID_OFFLINE, uids=["i3800-offline-uid"])
@@ -253,13 +228,12 @@ def test_engine_offline_hour_backoff_and_circuit(monkeypatch):
             asyncio.run(S._execute_task(task))
         return decision
 
-    _tick()                                  # t0：首次派发
+    _tick()
     delays = []
-    for _ in range(60):                      # 跑满 1 小时（60 个 60s tick）
+    for _ in range(60):
         clock.advance(60)
         before = _exec_count(TID_OFFLINE)
         if _tick() == "dispatch":
-            # 本次派发对应的退避时长（next_run_at - now）
             nxt = _task_row(TID_OFFLINE)[5]
             delays.append(int(round((datetime.fromisoformat(nxt) - clock()).total_seconds())))
 
@@ -279,11 +253,9 @@ def test_engine_offline_hour_backoff_and_circuit(monkeypatch):
     assert S.ERROR_ENGINE_OFFLINE in summary, summary
     assert "i3800-offline-uid" in summary, f"告警须带绑定引擎信息: {summary}"
     assert "离线时长" in summary, f"Issue #3823：告警须带离线时长: {summary}"
-    # 熔断后不再派发（剩余 tick 全被暂停闸门拦住）
     assert decisions.count("dispatch") == len(calls), (decisions, calls)
     assert "paused" in decisions, decisions[-5:]
 
-    # 引擎恢复健康 → 自动解除暂停并续跑，失败计数归零
     _set_engine_healthy(rid, True)
 
     def _fake_agent_success(repo_key, task, exec_id):
@@ -299,8 +271,6 @@ def test_engine_offline_hour_backoff_and_circuit(monkeypatch):
 
 
 def test_legacy_ids_hour_backoff_and_circuit(monkeypatch):
-    """Issue #3827：legacy id 池（task 83 的 17877 路径）与 uid 池同构——60s cron 离线
-    1 小时同样 ≤4 条 exec、退避序列 120/240/480s、熔断告警恰好 1 次。"""
     _clean()
     rid = _mk_engine("i3827_legacy", "i3827-legacy-uid", healthy=False)
     _mk_task(TID_IDS, ids=[rid])
@@ -360,8 +330,6 @@ def test_legacy_ids_hour_backoff_and_circuit(monkeypatch):
 
 
 def test_missing_error_code_column_falls_back_to_text_classification(monkeypatch):
-    """Issue #3827：`autopilot_executions.error_code` 缺列/旧写入方未落码时，
-    从稳定指纹回推 ENGINE_OFFLINE，退避链路照常生效（不再每 60s 新建 exec）。"""
     _clean()
     rid = _mk_engine("i3827_nocode", "i3827-nocode-uid", healthy=False)
     _mk_task(TID_BASE + 3, uids=["i3827-nocode-uid"])
@@ -372,7 +340,6 @@ def test_missing_error_code_column_falls_back_to_text_classification(monkeypatch
 
     def _fake_agent_no_code(repo_key, task, exec_id):
         calls.append(exec_id)
-        # 模拟缺列写入方：只落 error 文案，不写 error_code
         S._update_execution_result(
             exec_id, "failed",
             error=f"task engines ['i3827-nocode-uid'] {S._OFFLINE_LOG_FINGERPRINT}")
@@ -401,7 +368,6 @@ def test_missing_error_code_column_falls_back_to_text_classification(monkeypatch
 
 
 def test_binding_stale_alerts_on_first_dispatch(monkeypatch):
-    """绑定 uid 在 agent_runtimes 中不存在：首派即告警（重绑指引）+ 进退避通道。"""
     _clean()
     _mk_task(TID_STALE, uids=["i3800-ghost-uid"])
     clock = FakeClock()
@@ -422,14 +388,12 @@ def test_binding_stale_alerts_on_first_dispatch(monkeypatch):
     assert len(alerts) == 1, alerts
     assert S.ERROR_BINDING_STALE in alerts[0], alerts
     assert "重新绑定" in alerts[0] or "rebind" in alerts[0].lower(), alerts
-    # Issue #3823 复审 Optional：悬空绑定无在线时长 → 显式「未知」，不得伪报 0s
     assert "未知" in alerts[0], f"悬空绑定须标注无在线时长: {alerts[0]}"
     assert "离线时长 0s" not in alerts[0], f"不得让值守读成刚掉线: {alerts[0]}"
     consecutive, code, offline_since, backoff_until, paused, next_run = _task_row(TID_STALE)
     assert code == S.ERROR_BINDING_STALE and consecutive == 1, (code, consecutive)
     assert backoff_until, "BINDING_STALE 也要进退避通道"
 
-    # 退避窗口内不再建 exec
     clock.advance(30)
     tasks = {t["id"]: t for t in S._get_enabled_tasks()}
     row = mgmt_public.autopilot_task_last_run_any(TID_STALE)
@@ -438,11 +402,9 @@ def test_binding_stale_alerts_on_first_dispatch(monkeypatch):
     _clean()
 
 
-# ---------------------------------------------------------------- DDL / 迁移
 
 
 def test_failure_state_columns_and_migrations_registered():
-    """两表新列在位 + 两条登记式迁移可按版本号查到（存量库会自动补列）。"""
     with db_lock:
         c = db.cursor()
         task_cols = [r[1] for r in c.execute("PRAGMA table_info(autopilot_tasks)").fetchall()]

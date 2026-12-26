@@ -1,15 +1,3 @@
-"""User-level IM notification preference resolution and storage facade (Issue #7901).
-
-Storage lives in the mgmt-owned table ``grape_t_notify_pref``; this module is the
-runtime notify path's read/write facade. Every switch column is a nullable
-tri-state: ``NULL`` means unspecified, so the repository override row inherits
-each field from the global row and finally falls back to default receive.
-
-``allow`` is the single decision function shared by the fan-out gates
-(``notify_user`` / ``enqueue_user_notify`` / outbox relay). Lookup failures fail
-open (default receive) so a preference-table problem never silences existing
-notifications.
-"""
 from __future__ import annotations
 
 import logging
@@ -115,7 +103,7 @@ def _load_two_rows(user_id: Any, repo_key: str = "") -> tuple[dict, dict]:
         from src.domains.mgmt import public as mgmt_public
 
         rows = mgmt_public.notify_pref_rows_any(user_id, rk)
-    except Exception as exc:  # noqa: BLE001 - fail open to default receive
+    except Exception as exc:
         metrics.record_lookup_failure("rows")
         log.warning("[im-notify] preference lookup failed user=%s repo=%s: %s",
                     user_id, rk, exc)
@@ -130,7 +118,7 @@ def _load_all_rows(user_id: Any) -> list[dict]:
         from src.domains.mgmt import public as mgmt_public
 
         return list(mgmt_public.notify_pref_list_by_user_any(user_id) or [])
-    except Exception as exc:  # noqa: BLE001 - fail open to default view
+    except Exception as exc:
         metrics.record_lookup_failure("list")
         log.warning("[im-notify] preference list failed user=%s: %s", user_id, exc)
         return []
@@ -214,7 +202,7 @@ def decide_many(entries: list[tuple[Any, str, str]]) -> list[tuple[bool, str]]:
             for row in rows or []:
                 rows_by_uid.setdefault(
                     norm_uid(row.get("user_id") or 0), []).append(row)
-        except Exception as exc:  # noqa: BLE001 - fail open to default receive
+        except Exception as exc:
             metrics.record_lookup_failure("batch")
             log.warning("[im-notify] preference batch lookup failed users=%d: %s",
                         len(uids), exc)

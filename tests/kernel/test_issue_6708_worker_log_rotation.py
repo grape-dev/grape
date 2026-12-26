@@ -1,8 +1,3 @@
-"""Issue #6708：worker.log 轮转（maxBytes/backupCount，超限滚动并清理旧备份）。
-
-进程内直写日志走 ``DailySizeRotatingFileHandler``：按大小滚动 + 备份名带日期时间
-（时间维度不丢），backupCount 限制总量；重定向日志走 copytruncate。
-"""
 import logging
 import os
 import re

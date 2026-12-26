@@ -1,21 +1,3 @@
-"""审计层运行参数：集中登记默认值与 env 覆盖入口。
-
-每一项按 B2 数值五源登记：项目已记录值（primary_source）/ 实测
-（measured）/ 推导或未定（<undecided>，policy bound）/ env 覆盖。
-
-Primary source rationale:
-- request capture 8192 bytes from src/domains/insight/observability/process_memory.py:29
-- response capture 16384 bytes from src/domains/runtime/engine/agent.py:364
-- retention/queue batch 200 from docs/track-ingest-budget.md
-- mask/query value 6000 from src/domains/runtime/im/feishu_async.py:52
-- write retries 5 from src/kernel/cross_write.py:23
-- queue drain 60 seconds from src/kernel/chat_queue_metrics.py:70
-- query value items 100 from src/api/git_repo_api.py
-- audit ip defaults to full address: IPv4 /32 and IPv6 /128; masked prefixes remain configurable
-- audit sensitive columns (actor_id/user_id/operator_id/subject_id/ip/target_id) are encrypted with AES-256-GCM using GRAPE_AUDIT_ENCRYPTION_KEY; writes fail-closed without the key
-- audit retention default 90 days from product/operations decision 2026-12-24; env GRAPE_AUDIT_RETENTION_DAYS overrides
-- mask max depth 16 from measured max audit detail nesting 7 in local audit_logs on 2026-12-24, about 2x headroom
-"""
 from __future__ import annotations
 
 import os

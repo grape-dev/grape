@@ -34,8 +34,6 @@ def test_metric_module_registers_and_counts_by_channel_and_status():
 
 
 def test_legacy_snapshot_counts_without_prometheus_install():
-    # Worker package never calls install() and has no /metrics; the heartbeat still needs
-    # the legacy_env totals, so the in-process counter must advance without a registry.
     from src.kernel import vcs_token_metrics as m
 
     m.reset_for_tests()

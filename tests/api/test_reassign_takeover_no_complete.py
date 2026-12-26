@@ -1,8 +1,3 @@
-"""换人 / bot 接管不再把需求置为已完成（docs/weekly-06/reassign-takeover-no-complete-design.md）。
-
-覆盖：_close_other_assignee_tasks（换人，降级 no-op）、_close_issue_tasks_bot_takeover
-（bot 接管，stage='done' 不再置 completed）。
-"""
 import os
 import sys
 
@@ -49,7 +44,7 @@ class TestReassignNoComplete:
         _seed(61, status="processing")
         assert _close_other_assignee_tasks(_RK, 61, "new_owner") == 0
         row = _row(61)
-        assert row[0] == "processing"  # 不被标完成
+        assert row[0] == "processing"
         assert row[2] is None
         _clean(61)
 
@@ -62,7 +57,6 @@ class TestReassignNoComplete:
 
 class TestBotTakeoverNoComplete:
     def test_takeover_done_keeps_completed(self):
-        """stage=done 且已 completed → 接管不改变（保持已完成，不翻回不重标）。"""
         _seed(63, status="completed", stage="done", completed_reason="review_passed")
         _close_issue_tasks_bot_takeover(_RK, 63)
         row = _row(63)
@@ -71,7 +65,6 @@ class TestBotTakeoverNoComplete:
         _clean(63)
 
     def test_takeover_done_processing_not_completed(self):
-        """stage=done 但 status=processing（异常态）→ 接管不置 completed。"""
         _seed(64, status="processing", stage="done")
         _close_issue_tasks_bot_takeover(_RK, 64)
         row = _row(64)
@@ -80,7 +73,6 @@ class TestBotTakeoverNoComplete:
         _clean(64)
 
     def test_takeover_active_no_running_pending_review(self):
-        """活跃态且无 running agent → 仍置 pending_review（原语义保留，等开发者确认）。"""
         _seed(65, status="active", stage="vod")
         _close_issue_tasks_bot_takeover(_RK, 65)
         row = _row(65)

@@ -8,13 +8,8 @@ cli.cmd.exec 5 vs 7）。这里锁住：预置旧 schema 行 → seed → DB 行
 import json
 import sqlite3
 
-from src.domains.insight.track import catalog
+from src.domains.insight.track import catalog, ddl as _ddl
 
-_DDL = (
-    "CREATE TABLE grape_t_obs_track_event_catalog ("
-    "name TEXT PRIMARY KEY, type TEXT, owner TEXT, schema_json TEXT, "
-    "status TEXT, since TEXT, description TEXT)"
-)
 
 # #7962 扩展前的存量行：sys.heartbeat 3 props、cli.cmd.exec 5 props
 _STALE_SCHEMA = {
@@ -36,7 +31,7 @@ _STALE_SCHEMA = {
 
 def _conn() -> sqlite3.Connection:
     conn = sqlite3.connect(":memory:")
-    conn.execute(_DDL)
+    conn.execute(dict(_ddl.OBS_TRACK_DDL_LIST)[_ddl.TABLE_CATALOG])
     return conn
 
 

@@ -1,4 +1,3 @@
-"""Issue #7040 R3c：worker_package 缺口分类行为（kernel 侧用例落 tests/kernel）。"""
 from __future__ import annotations
 
 import src.kernel.worker_package as wp

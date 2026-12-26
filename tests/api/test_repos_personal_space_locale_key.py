@@ -1,4 +1,3 @@
-"""ReposView 的个人空间标题必须走可解析的 zh/en 词条，不再用中文兜底。"""
 import json
 from pathlib import Path
 

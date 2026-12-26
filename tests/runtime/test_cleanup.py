@@ -1,4 +1,3 @@
-"""M3 sweeper 清理测试（见 multi-issue-isolation-design.md §7.4）"""
 import json
 import os
 import time
@@ -12,17 +11,10 @@ from src.domains.runtime.engine import cleanup
 
 @pytest.fixture(autouse=True)
 def _past_restart_window(monkeypatch):
-    """Issue #4303：sweep_stuck_events_once 有以进程启动时刻为参照的重启恢复
-    窗口护栏；本文件测回收/清理逻辑本身，把窗口钉到已过期。"""
     monkeypatch.setattr(cleanup, "_PROCESS_STARTED_AT", time.time() - 3600)
 
 
 def test_sweep_once_purges_stale_im_instances():
-    """sweep_once 必须清理 24h 前的 IM 实例心跳行（bot_lease.purge_stale_instances）。
-
-    回归背景：该钩子最初被放进 `if _has_db_tables:` 块里，而那个判断查的是 SQLite 的
-    `sqlite_master` —— MySQL 后端恒为 False → 整块被跳过，清理永不执行（实测发现）。
-    """
     _old = (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=48)).strftime("%Y-%m-%d %H:%M:%S")
     _fresh = (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=5)).strftime("%Y-%m-%d %H:%M:%S")
     with db_lock:
@@ -121,7 +113,6 @@ def repogit_dir(repo_key, agent_type, num):
 
 
 class TestStuckEventText:
-    """sweeper 文案区分「创建任务失败」与「running 超时」——agent-tasks-direct-create-binding-fix-design.md §5.4"""
 
     def _mk_running_event(self, seq, repo_key, started_at):
         with db_lock:
@@ -174,11 +165,6 @@ def _mk_event(seq, repo_key, started_at=""):
 
 
 class TestStuckAgentTasks:
-    """sweeper 回收悬空 agent_tasks —— 需求中心「运行中/雷达扫描」亮灯根因（#210 佐证）。
-
-    现状缺口：sweep_stuck_events_once 只回收 events 不碰 agent_tasks；
-    广播 queued 无 worker 认领、runtime 已死的 running/dispatched 永远悬空。
-    """
 
     @pytest.fixture(autouse=True)
     def _clean(self):
@@ -212,8 +198,6 @@ class TestStuckAgentTasks:
             db.commit()
 
     def _mk_runtime(self, rid, status, last_seen_at=None):
-        # repo_key 与任务一致，便于 _clean fixture 同口径删除，避免跨用例残留行触发
-        # agent_runtimes 唯一约束（name/credential/scope/owner/host 组合）误失败。
         with db_lock:
             db.cursor().execute(
                 "INSERT INTO agent_runtimes (id, name, status, last_seen_at, "
@@ -261,8 +245,6 @@ class TestStuckAgentTasks:
         assert ev[0] == "completed", "已完成事件不得被回写"
 
     def test_running_dead_runtime_recycled(self):
-        # dead-runtime 判据：runtime 二次复核仍 offline 且心跳也超阈值 → failed。
-        # started_at 只用 60min（远未达 6h 长超时），确保命中 dead-runtime 分支而非长超时兜底。
         self._mk_runtime(999, "offline", last_seen_at=_OLD)
         self._mk_task("t-dead", "running", runtime_id=999,
                       started_at=(datetime.now(timezone.utc) - timedelta(minutes=60)).isoformat())
@@ -271,13 +253,11 @@ class TestStuckAgentTasks:
         assert self._status("t-dead") == "failed"
 
     def test_running_runtime_id_zero_kept(self):
-        # 本机 direct 自执行：runtime_id=0 + status=running（started_at 常为空）→ 绝不判死
         self._mk_task("t-zero", "running", runtime_id=0, started_at=None, created_at=_OLD)
         cleanup.sweep_stuck_agent_tasks_once(queued_stale_minutes=10, dead_runtime_minutes=10)
         assert self._status("t-zero") == "running"
 
     def test_running_online_runtime_kept(self):
-        # runtime 在线且 started_at 仅 60min 前（>30min runtime 死亡阈值但远未达 6h 长超时）→ 不回收
         self._mk_runtime(24, "online")
         self._mk_task("t-online", "running", runtime_id=24,
                       started_at=(datetime.now(timezone.utc) - timedelta(minutes=60)).isoformat())
@@ -286,8 +266,6 @@ class TestStuckAgentTasks:
         assert self._status("t-online") == "running"
 
     def test_running_offline_runtime_recycled(self):
-        # runtime 二次复核仍 offline，且 last_seen_at 与 started_at 均超阈值 → 回收。
-        # started_at 仅 60min，避免误命中 6h 长超时兜底分支（Issue #5469 QA 反馈）。
         self._mk_runtime(25, "offline", last_seen_at=_OLD)
         self._mk_task("t-offline", "running", runtime_id=25,
                       started_at=(datetime.now(timezone.utc) - timedelta(minutes=60)).isoformat())
@@ -296,7 +274,6 @@ class TestStuckAgentTasks:
         assert self._status("t-offline") == "failed"
 
     def test_running_long_stale_recycled_even_online(self):
-        # runtime 在线但 running 超长未收敛（>6h，worker 任务超时 1h）也判死（AgentLens #37-39 情形）
         self._mk_runtime(24, "online")
         self._mk_task("t-long", "running", runtime_id=24, started_at=_OLD)
         cleanup.sweep_stuck_agent_tasks_once(queued_stale_minutes=10, dead_runtime_minutes=10,
@@ -304,7 +281,6 @@ class TestStuckAgentTasks:
         assert self._status("t-long") == "failed"
 
     def test_running_online_recent_kept(self):
-        # started_at 新鲜（在线 runtime）→ 不回收
         self._mk_runtime(24, "online")
         self._mk_task("t-recent", "running", runtime_id=24,
                       started_at=datetime.now(timezone.utc).isoformat())
@@ -313,14 +289,11 @@ class TestStuckAgentTasks:
         assert self._status("t-recent") == "running"
 
     def test_running_no_started_at_kept(self):
-        # started_at 为空（无法按年龄判定，保守跳过）不误杀
         self._mk_task("t-nostart", "running", runtime_id=999, started_at=None, created_at=_OLD)
         cleanup.sweep_stuck_agent_tasks_once(queued_stale_minutes=10, dead_runtime_minutes=10)
         assert self._status("t-nostart") == "running"
 
     def test_dual_signal_stuck_recycled_even_fresh(self):
-        # 双信号齐（stream_ended+self_reported）但任务仍非终态 → 收敛失败残留，无年龄要求直接回收
-        # 实例：#214（issue #10）QA 任务 t_<task>：事件 2219 已 completed、output 齐全，任务恒 running
         self._mk_task("t-dual", "running", runtime_id=0, started_at=None,
                       created_at=datetime.now(timezone.utc).isoformat(),
                       stream_ended=1, self_reported=1)
@@ -339,7 +312,6 @@ class TestStuckAgentTasks:
         assert self._status("t-dual-q") == "failed"
 
     def test_running_single_signal_kept(self):
-        # 仅一个信号（self_reported=1 但 stream_ended=0，或反之）→ 仍在等另一信号，不回收
         self._mk_task("t-one", "running", runtime_id=0, started_at=None,
                       created_at=_OLD, stream_ended=1, self_reported=0)
         cleanup.sweep_stuck_agent_tasks_once(queued_stale_minutes=10, dead_runtime_minutes=10)
@@ -356,13 +328,6 @@ class TestStuckAgentTasks:
 
 
 class TestTimelineEventsNotSwept:
-    """系统时间线留痕事件（重派/停摆/阻塞）不得被「无任务 ⇒ 创建任务失败」判死。
-
-    回归背景（现网实测）：人工重派写入的 runtime_retry 留痕事件
-    自身 seq 无 agent_tasks 关联（任务挂在 payload 引用的原事件上），创建满
-    10 分钟即被 sweep_stuck_events_once 改写成「疑似创建任务失败（enqueue
-    未落行）」并置 failed，而对应任务当时仍在执行——留痕行给出假结论。
-    """
 
     def _mk_timeline_event(self, repo_key, event_type, payload, seq=None,
                            created_at="2020-01-01 00:00:00"):
@@ -446,7 +411,6 @@ class TestTimelineEventsNotSwept:
         assert "静默停摆" in row[1], "既有诊断正文不得被覆盖"
 
     def test_real_event_still_recovered(self):
-        """对照：真执行事件（无任务行）仍按原语义判创建失败，排除规则不漏收。"""
         repo = "gitcode:org/sweep-tl-5"
         seq = self._mk_timeline_event(repo, "issue_opened", {})
         cleanup.sweep_stuck_events_once(no_start_minutes=10, stale_minutes=30)
@@ -455,11 +419,9 @@ class TestTimelineEventsNotSwept:
         assert "创建任务失败" in row[1]
 
     def test_converged_count_survives_empty_dead_set(self):
-        """收敛条数不能被「本轮无其它死事件」吞掉（只影响 cleaned 计数，不影响结果）。"""
         repo = "gitcode:org/sweep-tl-6"
         with db_lock:
             c = db.cursor()
-            # 清掉其它用例遗留的 running/pending 事件，保证本轮没有别的待回收 seq
             c.execute("UPDATE events SET status='completed' WHERE status IN ('running','pending')")
             db.commit()
         self._mk_task("t-tl-count", "completed", event_seq=990006)
@@ -470,7 +432,6 @@ class TestTimelineEventsNotSwept:
         assert ret >= 1, "只有留痕事件被收敛时返回值也不能是 0"
 
     def test_task_timeout_failed_converges_to_event_timeout(self):
-        """任务侧 timeout_failed 折算成事件侧终态 timeout 收敛。"""
         repo = "gitcode:org/sweep-tl-7"
         self._mk_task("t-tl-to", "timeout_failed", event_seq=990007)
         seq = self._mk_timeline_event(

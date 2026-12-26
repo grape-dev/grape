@@ -1,17 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #3771：「我的需求」分页 COUNT 必须走 runtime 域连接。
-
-背景（生产实测）：`GET /api/issues/mine` 由 mgmt 进程服务，`issue` 表归 runtime 域
-（`configs/table_ownership.json`）。`issues.py:2327` 曾裸用 `session_manager.db.cursor()`
-执行 `SELECT COUNT(*) FROM issue`，三库拓扑下打到 mgmt 库同名视图 → 恒 1146；异常被吞后
-`total` 落成 0，`has_more` 因 `_total=0` 恒为 false（1,693 条/小时 WARNING）。
-
-本用例锁四件事：
-1. mgmt 上下文（runtime 域有自有 DSN）下 COUNT 取 runtime 域连接，`total` 与真实条数一致；
-2. COUNT 异常按 `issues_list` 既有降级口径返回 `total=None` + 满页推断 `has_more`（不再回 0）；
-3. `per_page=0`（legacy 全量）不产生任何跨域连接，响应形态不变；
-4. 静态守门：`issue` 表 COUNT 在 `issues.py` 只剩一处（`_count_issues`），无 `db.cursor()` 裸调用。
-"""
 import ast
 import inspect
 from pathlib import Path
@@ -58,7 +44,6 @@ class _FakeConn:
 
 
 def _stub_queries(monkeypatch, items):
-    """打桩行数据查询与登录名反查（本用例只验证 COUNT 的连接域与分页元数据）。"""
     import src.domains.runtime.issues_center as ic
     monkeypatch.setattr(ic, "_query_tasks",
                         lambda *a, **k: [dict(it) for it in items])
@@ -67,12 +52,6 @@ def _stub_queries(monkeypatch, items):
 
 
 def _patch_mgmt_topology(monkeypatch, cursor):
-    """模拟三库拓扑：进程域=mgmt，runtime 域有自有 DSN（每次取独立连接）。
-
-    Issue #3826：路由判定收敛到内核 `db_registry.route_of()` 单一事实源后，本 seam 由
-    `uses_own_dsn` 迁到 `route_of` 的依赖面（`lib_enabled` / `current_domain` / `dsn_of`），
-    让用例走真实路由逻辑而不是绕开它。
-    """
     conn = _FakeConn(cursor)
     created = []
 
@@ -97,13 +76,11 @@ _MINE_DEFAULTS = dict(status="", repo_key="", sort_order="desc", mode="default",
 
 
 def _call_mine(**overrides):
-    """直接调用端点（绕开 FastAPI Query 默认值）：字符串过滤参数显式给空串。"""
     kwargs = dict(_MINE_DEFAULTS)
     kwargs.update(overrides)
     return rt.my_issues(**kwargs)
 
 
-# ── ① mgmt 上下文：COUNT 走 runtime 域 ────────────────────────────────────
 def test_mine_paged_count_uses_runtime_domain(monkeypatch):
     items = _items(20)
     _stub_queries(monkeypatch, items)
@@ -117,7 +94,6 @@ def test_mine_paged_count_uses_runtime_domain(monkeypatch):
     sql, args = cur.executed[0]
     assert sql.startswith("SELECT COUNT(*) FROM issue WHERE"), sql
     assert isinstance(args, list), f"COUNT 参数应为列表，实际={type(args)}"
-    # 真实条数（runtime 域）而非 mgmt 库同名视图的 1146，也不是异常吞掉后的 0
     assert out["total"] == 1693, f"total 未取域连接真实值: {out['total']}"
     assert out["total"] not in (0, 1146)
     assert out["has_more"] is True, "首页 20 条 + total=1693 应还有下一页"
@@ -126,7 +102,6 @@ def test_mine_paged_count_uses_runtime_domain(monkeypatch):
 
 
 def test_mine_last_page_has_more_false(monkeypatch):
-    """末页（offset 1680 + 20 条 ≥ total 1693）has_more 必须为 false。"""
     _stub_queries(monkeypatch, _items(13))
     cur = _FakeCursor(row=(1693,))
     _patch_mgmt_topology(monkeypatch, cur)
@@ -138,7 +113,6 @@ def test_mine_last_page_has_more_false(monkeypatch):
 
 
 def test_mine_count_keeps_q_filter_in_where(monkeypatch):
-    """q 过滤口径不变：COUNT 的 where/params 仍带 LIKE 条件，total 仍为精确值。"""
     _stub_queries(monkeypatch, _items(3))
     cur = _FakeCursor(row=(17,))
     _patch_mgmt_topology(monkeypatch, cur)
@@ -150,7 +124,6 @@ def test_mine_count_keeps_q_filter_in_where(monkeypatch):
     assert out["total"] == 17
 
 
-# ── ② COUNT 异常：total=None + 满页推断 dict ──────────────────────────────
 def test_mine_count_failure_degrades_to_null_total(monkeypatch):
     _stub_queries(monkeypatch, _items(20))
     cur = _FakeCursor(error=RuntimeError("runtime db down"))
@@ -174,7 +147,6 @@ def test_mine_count_failure_partial_page_has_more_false(monkeypatch):
     assert out["has_more"] is False, "未满页应推断已到末页"
 
 
-# ── ③ per_page=0：无跨域读，legacy 形态不变 ──────────────────────────────
 def test_mine_per_page_zero_no_domain_read(monkeypatch):
     items = _items(3)
     _stub_queries(monkeypatch, items)
@@ -189,13 +161,11 @@ def test_mine_per_page_zero_no_domain_read(monkeypatch):
     assert out["issues"] == items
 
 
-# ── ④ 静态守门：COUNT 单点收口 ───────────────────────────────────────────
 def _module_source() -> str:
     return Path(rt.__file__).read_text(encoding="utf-8")
 
 
 def _bare_db_cursor_lines(src: str):
-    """返回源码里 `xxx = db.cursor(...)` 形态的调用行号（绕过 docstring 误报）。"""
     hits = []
     for node in ast.walk(ast.parse(src)):
         if (isinstance(node, ast.Call)
@@ -229,7 +199,6 @@ def test_no_bare_process_db_cursor_in_issues_routes():
 
 
 def test_count_helper_returns_none_on_failure(monkeypatch):
-    """辅助函数契约：失败返回 None（由调用方决定降级），不抛也不回 0。"""
     cur = _FakeCursor(error=RuntimeError("boom"))
     _patch_mgmt_topology(monkeypatch, cur)
     assert rt._count_issues("1=1", [], label="issues mine") is None
@@ -237,7 +206,6 @@ def test_count_helper_returns_none_on_failure(monkeypatch):
 
 @pytest.mark.parametrize("label", ["issues", "issues mine"])
 def test_count_helper_keeps_existing_warning_text(monkeypatch, caplog, label):
-    """监控口径不变：两条路径仍分别记录 `issues: count failed` / `issues mine: count failed`。"""
     cur = _FakeCursor(error=RuntimeError("boom"))
     _patch_mgmt_topology(monkeypatch, cur)
     with caplog.at_level("WARNING"):

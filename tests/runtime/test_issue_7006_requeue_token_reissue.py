@@ -1,11 +1,3 @@
-"""Issue #7006：自动 requeue 后重签任务级 token，失败无废 token 起跑，runtime_blocked 可归因。
-
-三条路径：
-- 重签成功：terminate 吊销旧 tk_ 后换发新 tk_ 并回写快照；
-- 重签失败：清空快照 token，token_reissued=False；执行侧上下文完整则自愈，缺失则不带
-  废 token 起跑，首个平台调用失败即归因；
-- runtime_blocked 归因：实际出现的平台错误码/CLI 子命令 + HTTP 状态（不合成）。
-"""
 import json
 import os
 import sys
@@ -96,11 +88,9 @@ class TestReissueFailureClearsAndReports:
         out = svc.terminate_for_requeue(TASK, reason="no_progress_requeue", actor="test")
 
         assert out["token_reissued"] is False
-        # 清空结果如实回报，不再固定按「已清空」记账
         assert out["token_snapshot"] == "cleared"
         env = _snapshot_env()
         assert not env.get("GRAPE_SESSION_TOKEN"), "重签失败必须清空快照 token"
-        # 其它环境变量不得被抹平
         assert env.get("GRAPE_WORK_BRANCH") == "weekly-mys"
         with db_lock:
             row = db.cursor().execute(
@@ -133,7 +123,6 @@ class TestReissueFailureClearsAndReports:
         assert out["token_reissued"] is False
         assert not _snapshot_env().get("GRAPE_SESSION_TOKEN")
 
-        # 执行前同步上下文完整 → 补签有效 token 并回写，任务自愈继续执行
         monkeypatch.setattr(service, "sync_task_session_token", real_sync)
         tk = service.sync_task_session_token(TASK)
         assert tk and verify_session_token(tk) is not None
@@ -150,7 +139,6 @@ class TestManualRedispatchKeepsSnapshot:
 
         assert out["ok"] is False
         assert out["snapshot"] == "skipped_clear"
-        # 人工重派保持原有语义：失败不改动快照
         assert _snapshot_env().get("GRAPE_SESSION_TOKEN") == old
 
 
@@ -164,7 +152,6 @@ class TestNoTokenRunAndAttribution:
         assert out["token_reissued"] is False
         assert not _snapshot_env().get("GRAPE_SESSION_TOKEN")
 
-        # 执行侧上下文缺失 / 同步持续失败 → 不注入 token（不带废 token 起跑）
         env = {}
         diag = service.reuse_or_issue_session_token(
             env, session_key=TASK, repo_key="", agent_type="", task_id=TASK,
@@ -172,7 +159,6 @@ class TestNoTokenRunAndAttribution:
         assert diag and diag["error_code"] == service.SESSION_TOKEN_CONTEXT_MISSING
         assert "GRAPE_SESSION_TOKEN" not in env
 
-        # 首个平台调用失败即归因；错误码文本没有 HTTP 状态，不得合成 401
         reason = so.classify_blocking_error(
             "grape issues detail failed: error_code=SNAPSHOT_EXPIRED")
         assert reason["kind"] == so.BLOCK_KIND_CREDENTIAL
@@ -203,7 +189,6 @@ class TestRuntimeBlockedAttribution:
         reason = so.classify_blocking_error(text)
         assert reason and reason["kind"] == so.BLOCK_KIND_CREDENTIAL
         assert reason["platform_error_code"] in text
-        # 文本里没有 HTTP 状态，不得合成 401；detail 只写实际错误码
         assert reason["http_status"] == 0
         assert "HTTP" not in reason.get("detail", "")
 

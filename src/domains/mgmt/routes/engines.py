@@ -1,9 +1,3 @@
-"""引擎元数据只读路由（P0b B3/B6，D-P0-3 拍板：新建只读路由，不进 settings.py）。
-
-前端（agents.js 徽标颜色、引擎类型判定）自此从 /api/engines/meta 读取
-descriptor 派生数据——显示层不再硬编码引擎名/颜色，新增引擎=落一份
-descriptor JSON，前端零改动（spec 验收 A8/B6）。
-"""
 from fastapi import APIRouter, Depends
 
 from src.api.deps import require_org_member
@@ -29,8 +23,6 @@ def engines_meta(user: dict = Depends(require_org_member)):
             "display": {
                 "name": d.get("display", {}).get("name", canonical),
                 "dot_color": d.get("display", {}).get("dot_color", ""),
-                # [B6 尾] 页面引擎图标资产（Runtimes 水印等）；键粒度=page_type
-                #（hwcloud 与 aishell 共用 AIShell.svg、aishell-dsh 独立资产）
                 "icon": d.get("display", {}).get("icon", ""),
             },
             "discover": {"cli": d.get("discover", {}).get("cli", "")},

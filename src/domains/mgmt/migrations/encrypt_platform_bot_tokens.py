@@ -1,11 +1,3 @@
-"""把 grape_t_repo_platforms.bot_token_enc 里仍是明文的 token 就地加密（迁移 202611170039，幂等）。
-
-为什么需要：202611170035 从 meta 兜底搬 token，而 meta 的 global_bot_*_token 是历史明文值
-（列名 bot_token_enc 是承诺，不是事实）。密文形态判定见 credential_crypto.is_ciphertext；
-已加密的行原样不动。
-
-表归 mgmt，所以迁移连同 SQL 一起住在本域；注册仍由 api 层引导器做。
-"""
 from __future__ import annotations
 
 

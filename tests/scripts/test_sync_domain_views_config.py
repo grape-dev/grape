@@ -1,4 +1,3 @@
-"""跨域视图同步脚本的参数解析/校验单测（QA #1324 #4 要求；无需连库）。"""
 import importlib.util
 import pathlib
 
@@ -32,7 +31,7 @@ def test_env_overrides_defaults_and_filters_blanks():
     }
     owner, targets, tables = mod.resolve_config(env=env)
     assert owner == "grape_dev_runtime"
-    assert targets == ("grape_dev_mgmt", "grape_dev_insight")  # 空白/空项过滤 + 去重保序
+    assert targets == ("grape_dev_mgmt", "grape_dev_insight")
     assert tables == ("grape_t_system_credentials", "grape_t_repo_credentials")
 
 
@@ -56,7 +55,6 @@ def test_invalid_table_identifier_rejected(bad):
 
 
 def test_empty_tables_rejected():
-    # 显式空值报错；而 "a,,b" 这类空项只是被过滤（不算错误）
     with pytest.raises(ValueError):
         mod.resolve_config(tables="", env={})
     owner, targets, tables = mod.resolve_config(tables="agent_tasks, ,grape_t_repo_credentials", env={})

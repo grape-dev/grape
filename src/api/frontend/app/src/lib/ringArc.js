@@ -5,7 +5,9 @@ export const RING_ARCS = [
 ]
 
 const RING_SPAN = 103.3
-const RING_STEPS = 36
+const RING_STEPS = 44
+const RING_START_HALF = 1.95
+const RING_END_HALF = 3.95
 
 export function taperedArcPath(startDeg) {
   const R = 47
@@ -21,14 +23,27 @@ export function taperedArcPath(startDeg) {
   for (let k = 0; k <= RING_STEPS; k++) {
     const t = k / RING_STEPS
     const ang = startDeg + RING_SPAN * t
-    const half = 2 + 2 * t
+    const half = RING_START_HALF + (RING_END_HALF - RING_START_HALF) * t
     outer.push(pt(ang, R + half))
     inner.push(pt(ang, R - half))
   }
   let d = 'M' + fmt(outer[0])
   for (let k = 1; k <= RING_STEPS; k++) d += 'L' + fmt(outer[k])
-  d += 'A4 4 0 0 1 ' + fmt(inner[RING_STEPS])
+  d +=
+    'A' +
+    RING_END_HALF +
+    ' ' +
+    RING_END_HALF +
+    ' 0 0 1 ' +
+    fmt(inner[RING_STEPS])
   for (let k = RING_STEPS - 1; k >= 0; k--) d += 'L' + fmt(inner[k])
-  d += 'A2 2 0 0 1 ' + fmt(outer[0]) + 'Z'
+  d +=
+    'A' +
+    RING_START_HALF +
+    ' ' +
+    RING_START_HALF +
+    ' 0 0 1 ' +
+    fmt(outer[0]) +
+    'Z'
   return d
 }

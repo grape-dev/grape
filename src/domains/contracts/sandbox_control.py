@@ -1,9 +1,3 @@
-"""Sandbox control-plane 跨域契约（本需求范围）。
-
-Runtime 侧只依赖本模块：Provider 绑定/owner、Probe job 生命周期、Provider 配置读写。
-Local adapter 在调用时懒加载 `src.domains.mgmt.public`（不在 import 期依赖，避免循环）。
-全仓其余历史跨域 import 不在本次范围，见文档“待收敛债务”。
-"""
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
@@ -108,7 +102,6 @@ class SandboxControlPort(ABC):
 class SandboxControlLocal(SandboxControlPort):
     @staticmethod
     def _mg():
-        # 懒加载：contract 不参与 mgmt import 期的依赖图，避免循环。
         from src.domains.mgmt import public as mg
         return mg
 
@@ -208,7 +201,6 @@ def get_sandbox_control_port() -> SandboxControlPort:
     return _PORT
 
 
-# Drop-in wrappers: runtime call sites keep their existing names/shapes.
 def sandbox_provider_ids_by_credential(credential_id):
     return get_sandbox_control_port().provider_ids_by_credential(credential_id)
 
@@ -286,12 +278,10 @@ def claim_sandbox_probe_job(provider_ids, **kw):
 
 
 def queued_sandbox_worker_job_types(provider_ids):
-    """Queued job types for the provider set (claim reason derivation)."""
     return get_sandbox_control_port().queued_job_types(provider_ids)
 
 
 def has_pending_sandbox_worker_jobs(provider_ids) -> bool:
-    """Whether any queued/running worker job exists for the provider set."""
     return get_sandbox_control_port().has_pending_jobs(provider_ids)
 
 

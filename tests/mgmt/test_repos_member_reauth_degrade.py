@@ -1,14 +1,3 @@
-"""场景用例：PAT 全部失效/清理后，工作区必须降级成引导页而不是报 401。
-
-实弹背景（2026-11-16）：用户清掉 PAT（平台侧也吊销了），回到工作区看到
-「加载失败: gitcode 授权已过期，请重新登录授权」——纯 PAT 账号根本不存在"重新登录授权"
-这个动作，页面还整块被 401 打死，没有任何处置入口。
-
-口径（FR-33 R5）：
-  - 合并列表请求（默认工作区入口）：全部可列仓平台都 token 失效且无缓存 → 200 +
-    `_no_vcs_binding=true` + 来源感知 hint（PAT → 重新配置 PAT；OAuth → 重新授权）；
-  - 显式 `?provider=<p>` 的定向请求：仍抛 401（调用方明确要该平台数据）。
-"""
 from __future__ import annotations
 
 import pytest
@@ -22,7 +11,6 @@ from src.domains.mgmt.routes import repos as repos_route
 
 @pytest.fixture()
 def client(monkeypatch):
-    """登录用户 + 只配了一个 PAT 的平台 + 该 token 被平台判 401 + 无缓存。"""
     from src.domains.mgmt.auth import grape_account_db as gad
     from src.domains.mgmt.user import db as user_db
 
@@ -55,7 +43,6 @@ def test_member_degrades_to_guide_when_all_pat_dead(client):
     body = r.json()
     assert body.get("_no_vcs_binding") is True, body
     assert body.get("_reauth_provider") == "gitcode", body
-    # 纯 PAT 账号不得被引导去"重新登录授权"
     assert "PAT" in body.get("hint", ""), body
     assert "重新登录" not in body.get("hint", ""), body
 

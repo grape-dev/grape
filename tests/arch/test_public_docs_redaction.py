@@ -1,10 +1,3 @@
-"""脱敏红线棘轮（R10 / S17）。
-
-只扫**本分支变更的文件**：基线历史里的真实账号/库名不归本 PR 负责（登记为既有），
-但本分支新增或修改的文件里不允许再出现个人路径、真实账号、真实库名、备份实路径。
-
-没有 git 或找不到基线 ref 时跳过（CI 的 shallow clone 场景），不制造假红。
-"""
 from __future__ import annotations
 
 import pathlib
@@ -15,7 +8,7 @@ import pytest
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BASES = ("grape-dev/arch-weekly-11", "arch-weekly-11", "origin/arch-weekly-11")
 
-SELF = "tests/arch/test_public_docs_redaction.py"   # 黑名单字面量就在本文件里，跳过自身
+SELF = "tests/arch/test_public_docs_redaction.py"
 
 FORBIDDEN = {
     "个人账号名": "yang-aiwu-new",

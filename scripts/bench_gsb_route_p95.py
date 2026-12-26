@@ -1,29 +1,4 @@
 #!/usr/bin/env python3
-"""Issue #2479 — GSB 按方法路由逐接口 P95 压测（lib vs remote 增量表）.
-
-测法（Spec 固化口径）：**同进程、同参数、同数据量**，lib 与 remote 各采样
-≥200 次取 P95；remote 侧含服务发现（缓存命中态）+ HMAC + 序列化开销。
-
-- lib 侧：Local 契约实现直调（同一条 sqlite 测试库，生产单机/共库同路径）。
-- remote 侧：真实 loopback HTTP（FastAPI + uvicorn 挂载生产 /internal/* 路由，
-  InternalAuthMiddleware 全程校验 HMAC 服务令牌），经 GsbClient（HMAC 头生成 +
-  JSON 序列化/反序列化 + 传输重试栈）。remote 客户端按「代理持有句柄」口径池化
-  （get_service() 每次新建连接的既有构造成本另行单独度量）。
-- public 原语：本期无 remote 传输通道，报告标注 lib-locked 并实测 lib P95；
-  原语 SQL 为 MySQL 方言（%s / NOW() / ON DUPLICATE KEY），压测进程内置
-  方言适配器（%s→? / NOW()→datetime('now') / ON DUPLICATE→INSERT OR IGNORE），
-  生产三库三机拓扑在 MySQL 上直跑（语义以生产为准，本表度量的是每次调用的
-  Python + SQL 执行成本形态）。
-
-判定阈值（验收）：remote 候选须同时满足 P95 增量 ≤10ms 且相对增幅 ≤20%；
-热路径四项（verify_session_token / log_obs / log_api_latency / log_llm_usage）
-基线锁 lib。
-
-用法：
-    python3 scripts/bench_gsb_route_p95.py                     # 控制台输出
-    python3 scripts/bench_gsb_route_p95.py --out docs/issue-2479/bench-report.md
-    python3 scripts/bench_gsb_route_p95.py --samples 500 --skip-primitives
-"""
 from __future__ import annotations
 
 import argparse
@@ -41,7 +16,6 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-# ---------------- 环境预置（必须在 import src.* 之前） ----------------
 
 BENCH_PORT = int(os.environ.get("BENCH_GSB_PORT", "38997"))
 BENCH_DB = str(REPO_ROOT / "data" / "bench_gsb_route.db")
@@ -53,15 +27,12 @@ for _k in ("DEVOPS_DB_HOST", "DEVOPS_DB_PORT", "DEVOPS_DB_USER",
     os.environ.pop(_k, None)
 os.environ["OBS_LOG_DB"] = "0"
 os.environ["DEVOPS_WORKSPACE_DIR"] = str(REPO_ROOT / "data" / "bench_workspaces")
-# ⚠️ 压测库清理必须在任何 src.* import 之前完成——session_manager 在 import 期
-# 就绑定 DB 文件连接，之后 unlink 会把全部写入打进孤儿 inode（conftest S106 同款坑）。
 os.makedirs(os.path.dirname(BENCH_DB), exist_ok=True)
 for _suffix in ("", "-wal", "-shm"):
     try:
         os.remove(BENCH_DB + _suffix)
     except OSError:
         pass
-# remote 制式 + 集群内部认证（服务令牌 HMAC 全程参与）
 os.environ["GRAPE_PROVIDER_MODE"] = "remote"
 os.environ["GRAPE_MODE"] = "cluster"
 os.environ["GRAPE_SERVICE_SECRET"] = "bench-gsb-secret"
@@ -75,34 +46,25 @@ for _k in ("GRAPE_PROCESS_ROLE", "GRAPE_SERVICE_NAME", "DEVOPS_DB_NAME",
 
 sys.path.insert(0, str(REPO_ROOT))
 
-from fastapi import FastAPI  # noqa: E402
+from fastapi import FastAPI
 
-from src.kernel import session_manager  # noqa: E402
-from src.kernel import db_registry  # noqa: E402
-from src.kernel.gsb import route_config  # noqa: E402
-from src.kernel.gsb.provider import (  # noqa: E402
+from src.kernel import session_manager
+from src.kernel import db_registry
+from src.kernel.gsb import route_config
+from src.kernel.gsb.provider import (
     decide_mode, get_local_service, get_service,
 )
-from src.domains.contracts.remote.mgmt_remote import MgmtServiceRemote  # noqa: E402
-from src.domains.contracts.remote.runtime_remote import RuntimeServiceRemote  # noqa: E402
-from src.domains.contracts.remote.insight_remote import InsightServiceRemote  # noqa: E402
-from src.kernel.auth_sdk.internal_middleware import InternalAuthMiddleware  # noqa: E402
+from src.domains.contracts.remote.mgmt_remote import MgmtServiceRemote
+from src.domains.contracts.remote.runtime_remote import RuntimeServiceRemote
+from src.domains.contracts.remote.insight_remote import InsightServiceRemote
+from src.kernel.auth_sdk.internal_middleware import InternalAuthMiddleware
 
 SAMPLES_DEFAULT = 200
 WARMUP = 20
 
-# ---------------- MySQL → sqlite 方言适配（仅压测进程内，public 原语用） ----------------
 
 
 def _translate_mysql_to_sqlite(sql: str) -> str:
-    """public 原语 MySQL 方言 → sqlite（压测专用，语义以生产 MySQL 为准）。
-
-    - 单引号字符串字面量原样保护（内部 % 不改写）；
-    - %s → ?（字面量外）；
-    - NOW() → datetime('now')；
-    - INSERT ... ON DUPLICATE KEY UPDATE ... → INSERT OR IGNORE（冲突路径计费，
-      VALUES(col) 赋值在 sqlite 无对应语法，忽略后二跳成本与冲突更新同级）。
-    """
     out: list[str] = []
     i, n = 0, len(sql)
     in_str = False
@@ -121,7 +83,6 @@ def _translate_mysql_to_sqlite(sql: str) -> str:
         i += 1
     translated = "".join(out)
     translated = re.sub(r"\bNOW\(\)", "datetime('now')", translated, flags=re.I)
-    # MySQL「INSERT IGNORE INTO」→ sqlite「INSERT OR IGNORE INTO」
     translated = re.sub(r"^(\s*INSERT)\s+IGNORE(\s+INTO\b)", r"\1 OR IGNORE\2",
                         translated, count=1, flags=re.I)
     if re.search(r"\bON\s+DUPLICATE\s+KEY\s+UPDATE\b", translated, flags=re.I):
@@ -133,7 +94,6 @@ def _translate_mysql_to_sqlite(sql: str) -> str:
 
 
 class _AdaptedCursor:
-    """sqlite 游标 + 方言翻译（public 原语压测通道）。"""
 
     def __init__(self, raw):
         self._raw = raw
@@ -155,20 +115,18 @@ class _AdaptedCursor:
 
 @contextmanager
 def _bench_cursor(domain: str):
-    """db_registry.cursor 压测替身：任何域 → 会话库 + 方言适配游标。"""
     c = _AdaptedCursor(session_manager.db.cursor())
     try:
         yield c
     finally:
         try:
             c.close()
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
 
 @contextmanager
 def _bench_transaction(domain: str):
-    """db_registry.transaction 压测替身：会话库 + commit/rollback。"""
     c = _AdaptedCursor(session_manager.db.cursor())
     try:
         yield c
@@ -176,31 +134,22 @@ def _bench_transaction(domain: str):
     except Exception:
         try:
             session_manager.db.rollback()
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
         raise
     finally:
         try:
             c.close()
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
 
 def _install_primitive_adapter() -> None:
-    """原语压测通道接线（仅本进程；契约 lib 路径保持生产原样不受影响）。"""
     db_registry.cursor = _bench_cursor
     db_registry.transaction = _bench_transaction
     db_registry.domain_lock = lambda domain: session_manager.db_lock
 
 
-# ---------------- 数据种子（best-effort；两侧共享同一体积） ----------------
-# 注：路径参数型 repo_key 用扁平值（"bench-repo"）——FastAPI 非 :path 路由段
-# 不接受含 "/" 的值（mgmt 路由用 {repo_key:path} 可带斜杠）。
-# 已知**存量** schema 漂移（非本 Issue 引入，压测如实报 ERROR 行）：
-#   - runtime.get_issue_state/update_issue_state：issue_state 表已被 Phase C5
-#     迁移收编进 issue 单表后 DROP，契约 Local 实现仍查旧表；
-#   - runtime.get_chat_conversations：chat_conversations 无 backend_session_id 列；
-#   - insight.query_metrics/query_slo：obs_metric_rollup/obs_slo 列名漂移。
 
 SEEDS: list[tuple[str, tuple]] = [
     ("INSERT OR IGNORE INTO managed_repos (repo_key, repo_owner, repo_name, full_name, bot_username, org_id, dev_scene, created_at) VALUES (?,?,?,?,?,?,?,datetime('now'))",
@@ -250,12 +199,11 @@ def seed() -> None:
         for sql, params in SEEDS:
             try:
                 c.execute(sql, params)
-            except Exception as exc:  # noqa: BLE001 - 种子缺失不阻断，报告两侧同体积
+            except Exception as exc:
                 print(f"[seed-skip] {sql[:48]}...: {exc}")
         session_manager.db.commit()
 
 
-#: 批量种子规模（行/表）——让 lib 侧查询成本贴近生产量级（同数据量两侧一致）
 BULK = {
     "events": 60000,
     "agent_tasks": 6000,
@@ -273,7 +221,6 @@ BULK = {
 
 
 def bulk_seed() -> None:
-    """批量种子：行数到生产量级（indexed list / aggregate 查询成本真实化）。"""
     ts = "2026-11-14 00:00:00"
     with session_manager.db_lock:
         c = session_manager.db.cursor()
@@ -354,7 +301,6 @@ def bulk_seed() -> None:
     print(f"[bench] bulk seed done: {sum(BULK.values())} rows")
 
 
-# ---------------- 契约方法压测参数 ----------------
 
 OBS_ENTRY = {
     "dedup_key": "bench-obs-1", "ts": "2026-11-14 00:00:00", "level": "INFO",
@@ -412,7 +358,6 @@ HOT_PATH_KEYS = {
 }
 
 
-# ---------------- public 原语压测参数 ----------------
 
 _TS = "2026-11-14 00:00:00"
 _SCENE_PAYLOAD = {
@@ -429,7 +374,6 @@ _AGENTS = [{
     "scene_tags": "[]", "worker_version": "", "credential_id": 0, "spec": "",
 }]
 
-#: 参数名 → 压测值（按签名逐参取值；未覆盖名字按注解类型兜底）
 _BY_NAME = {
     "repo_key": "bench/repo", "task_id": "bench-task", "user_id": "u1",
     "open_id": "open-1", "scene_id": "bench-scene", "scene_name": "scene-a",
@@ -465,7 +409,6 @@ _BY_NAME = {
     "table": "managed_repos", "timeout_s": 45.0, "after_id": 0,
 }
 
-#: 显式调用表（复杂签名；其余按签名 + _BY_NAME 生成）
 _PRIM_CALLS: dict[str, dict[str, tuple]] = {
     "mgmt": {
         "fetch_rows": ("managed_repos", ["repo_key", "bot_username"], "repo_key=%s",
@@ -525,7 +468,6 @@ _PRIM_CALLS: dict[str, dict[str, tuple]] = {
 
 
 def _fallback_args(func) -> tuple:
-    """按签名生成压测参数（required 参数逐个取 _BY_NAME / 类型兜底）。"""
     import inspect
 
     args: list = []
@@ -534,7 +476,7 @@ def _fallback_args(func) -> tuple:
         if param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
             continue
         if param.default is not inspect.Parameter.empty:
-            break  # 有默认值的参数（及之后）不显式传
+            break
         if name in _BY_NAME:
             args.append(_BY_NAME[name])
             continue
@@ -554,7 +496,6 @@ def _prim_args(domain: str, name: str, func) -> tuple:
     return _PRIM_CALLS.get(domain, {}).get(name) or _fallback_args(func)
 
 
-# ---------------- 压测执行 ----------------
 
 
 def p95(samples: list[float]) -> float:
@@ -565,25 +506,23 @@ def p95(samples: list[float]) -> float:
 
 
 def _sample(fn, args, n, warmup=WARMUP) -> tuple[list[float], str | None]:
-    """采样 n 次；返回（耗时列表, 失败原因或 None）。"""
     for _ in range(min(warmup, 5)):
         try:
             fn(*args)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             return [], f"{type(exc).__name__}: {str(exc)[:120]}"
     samples: list[float] = []
     for _ in range(n):
         started = time.perf_counter()
         try:
             fn(*args)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             return [], f"{type(exc).__name__}: {str(exc)[:120]}"
         samples.append((time.perf_counter() - started) * 1000.0)
     return samples, None
 
 
 def start_server():
-    """loopback HTTP 服务：生产 /internal/* 路由 + HMAC 认证中间件。"""
     import uvicorn
 
     from src.domains.insight.routes.internal import router as insight_router
@@ -602,7 +541,6 @@ def start_server():
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
 
-    # 就绪探测：任意 HTTP 响应（含 404）即视为已监听
     import httpx
 
     deadline = time.time() + 30
@@ -610,13 +548,12 @@ def start_server():
         try:
             httpx.get(f"http://127.0.0.1:{BENCH_PORT}/", timeout=1.0)
             return server
-        except Exception:  # noqa: BLE001
+        except Exception:
             time.sleep(0.1)
     raise RuntimeError("bench server failed to start within 30s")
 
 
 def bench_contracts(samples: int) -> list[dict]:
-    """23 契约方法 lib/remote 双侧采样。"""
     remotes = {"mgmt": MgmtServiceRemote(), "runtime": RuntimeServiceRemote(),
                "insight": InsightServiceRemote()}
     rows: list[dict] = []
@@ -640,7 +577,6 @@ def bench_contracts(samples: int) -> list[dict]:
 
 
 def bench_primitives(samples: int) -> list[dict]:
-    """mgmt/runtime public 数据原语 lib 侧采样（remote 无传输通道 → N/A）。"""
     rows: list[dict] = []
     for domain in ("mgmt", "runtime"):
         import importlib
@@ -655,7 +591,6 @@ def bench_primitives(samples: int) -> list[dict]:
             prim_samples, err = _sample(func, _prim_args(domain, name, func),
                                         samples, warmup=3)
             if err and "UNIQUE constraint" in err:
-                # 唯一写原语：同参重复调用天然不可重放（单次写语义），压测口径不适用
                 err = "unique write: repeated calls with identical parameters " \
                       "are not replayable (one-shot semantics)"
             rows.append({
@@ -668,13 +603,6 @@ def bench_primitives(samples: int) -> list[dict]:
 
 
 def bench_provider_construction(samples: int) -> dict:
-    """get_service() 句柄构造成本 A/B（Issue #2479 QA 审查修复 Required#2）.
-
-    - uncached：每次调用新建 ``_RoutedService`` 代理 + Local/Remote 实例
-      （修复前的 per-call 口径）；
-    - cached：``get_service()`` 进程级代理句柄复用（修复后口径）。
-    两者均含一次 remote get_bot_config 真实调用（同方法 A/B 对比）。
-    """
     entry = {
         "local": (lambda: get_local_service("mgmt")),
         "remote": MgmtServiceRemote,
@@ -697,7 +625,6 @@ def bench_provider_construction(samples: int) -> dict:
 
 
 class _RoutedServiceBench:
-    """修复前口径替身：每次调用新建代理（等价 pre-fix get_service 行为）。"""
 
     def __init__(self, name: str, entry: dict):
         self._svc_name = name
@@ -705,7 +632,6 @@ class _RoutedServiceBench:
         self._remote_factory = entry["remote"]
 
     def __getattr__(self, method: str):
-        # 修复前口径：每次派发先构造 Local（契约面校验）再构造 Remote
         self._local_factory()
         remote = self._remote_factory()
 
@@ -715,7 +641,6 @@ class _RoutedServiceBench:
         return _call
 
 
-# ---------------- 报告 ----------------
 
 
 def render_report(tract_rows, prim_rows, construction, samples, started_at) -> str:
@@ -816,14 +741,13 @@ def main() -> int:
 
     started = time.time()
 
-    # 独立压测库已在模块头部（src import 前）删除重建（孤儿 inode 防坑，见上）
     from src.api.db_setup import init_database
 
     init_database()
     seed()
     if not args.no_bulk:
         bulk_seed()
-    route_config.ensure_table()  # 空表 → 内置基线生效
+    route_config.ensure_table()
     _install_primitive_adapter()
 
     server = start_server()

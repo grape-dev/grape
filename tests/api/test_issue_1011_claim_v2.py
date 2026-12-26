@@ -1,21 +1,3 @@
-"""Issue #1011 原子契约测试：claim-by-uid v2 端点（协议层语义）。
-
-覆盖（Issue 正文 UC-A / §2.3 失效语义 / In Scope 1）：
-- A1  v2 claim uid 命中 → 按该引擎行认领（service.claim 收到解析后的 runtime_id）
-- A2  v2 claim uid 失效 + body.runtime_id 命中 → 回退 id 认领
-- A3  v2 claim 双失效 → 404 UNKNOWN_ENGINE_UID（不造行、不静默 200）
-- A7  uid 命中但 body.runtime_id 也在 → uid 优先
-- A9  v2 claim-by-tag uid 寻址 + 服务层复用（claim_by_tag 收到同一参数）
-- A10 v2 claim-bound 归属校验：uid 不属于该凭据 → 403
-- A11 v2 capabilities：uid_claim 能力位 True
-- A5/A6 heartbeat-v2：engine_uids 优先解析、失效回退 runtime_ids、全失效不造行
-- A12 上报 v2（complete/fail/progress）：任务行 engine_uid 与上报 uid 不一致 → 403
-- A4  v1 claim 并存期行为不变（委托路径即 v1 函数，参数逐字段透传）
-
-测试 seam：路由函数直调（绕过 HTTP/鉴权），monkeypatch 路由模块与 service 层的
-db/db_lock 为临时 SQLite；service.claim / claim_by_tag / complete_task / fail_task /
-enqueue_async_report 打桩（路由层只做寻址键转换的契约）。
-"""
 import sqlite3
 import threading
 
@@ -57,14 +39,11 @@ def env(tmp_path, monkeypatch):
         status TEXT DEFAULT 'active'
     );
     """)
-    # 凭据 7 拥有 uid 命中的引擎行（rid=1）；rid=2 供 id 回退；rid=9 属他人凭据
     conn.execute("INSERT INTO agent_runtimes (id, credential_id, name, engine_uid) VALUES (1, 7, 'eng-a', '11111111-1111-5111-8111-111111111111')")
     conn.execute("INSERT INTO agent_runtimes (id, credential_id, name, engine_uid) VALUES (2, 7, 'eng-b', '22222222-2222-5222-8222-222222222222')")
     conn.execute("INSERT INTO agent_runtimes (id, credential_id, name, engine_uid) VALUES (9, 8, 'eng-x', '99999999-9999-5999-8999-999999999999')")
     conn.execute("INSERT INTO agent_tasks (id, engine_uid, runtime_id) VALUES ('t-owned', '11111111-1111-5111-8111-111111111111', 1)")
     conn.execute("INSERT INTO agent_tasks (id, engine_uid, runtime_id) VALUES ('t-legacy', NULL, 2)")
-    # [PR #2326 审查修复 Spec-1] v2 上报端点先走 ensure_task_access（runtime 锚放行需凭据行）：
-    # 凭据 7/8 global scope；凭据 7 锚定 rid=1（t-owned 的 runtime），凭据 8 无锚。
     conn.execute("INSERT INTO runtime_credentials (id, scope, owner_name, owner_id) VALUES (7, 'global', 'owner-a', '')")
     conn.execute("INSERT INTO runtime_credentials (id, scope, owner_name, owner_id) VALUES (8, 'global', 'owner-b', '')")
     conn.commit()
@@ -73,7 +52,6 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(rt, "db_lock", lock, raising=True)
     monkeypatch.setattr(service_mod, "db", conn, raising=True)
     monkeypatch.setattr(service_mod, "db_lock", lock, raising=True)
-    # ensure_task_access 内部经 session_manager 取 db/db_lock —— 测试 seam 对齐到同一临时库
     monkeypatch.setattr(session_manager_mod, "db", conn, raising=True)
     monkeypatch.setattr(session_manager_mod, "db_lock", lock, raising=True)
     calls = []
@@ -96,9 +74,6 @@ UID_B = "22222222-2222-5222-8222-222222222222"
 UID_STALE = "deadbeef-dead-5dea-8dea-deaddeaddead"
 
 
-# ---------------------------------------------------------------------------
-# A1/A2/A3/A7 · v2 claim 主端点
-# ---------------------------------------------------------------------------
 
 class TestClaimV2:
     def test_uid_hit(self, env):
@@ -129,7 +104,6 @@ class TestClaimV2:
         assert calls[0][1] == 1, "uid 命中时应优先于 body.runtime_id"
 
     def test_uid_of_other_credential_stale(self, env):
-        # 他人凭据的 uid 在本凭据视角 = 失效（不跨凭据解析）
         conn, calls = env
         with pytest.raises(HTTPException) as ei:
             rt.runtime_claim_v2("99999999-9999-5999-8999-999999999999",
@@ -143,14 +117,9 @@ class TestClaimV2:
         assert calls[0][2] == "t9" and calls[0][3] == 42, "expected 字段未透传服务层"
 
 
-# ---------------------------------------------------------------------------
-# A9/A10/A11 · v2 变体端点
-# ---------------------------------------------------------------------------
 
 class TestClaimVariantsV2:
     async def test_claim_by_tag_uid(self, env):
-        # async + await 契约（同 heartbeat-v2 家族 bugfix）：v1 claim_by_tag 是 async，
-        # v2 裸调返回 coroutine、服务层不被触达（线上 500 / 测试侧 calls 空）。
         import inspect
         assert inspect.iscoroutinefunction(rt.runtime_claim_by_tag), \
             "v1 runtime_claim_by_tag must stay async (to_thread wrapper)"
@@ -193,15 +162,6 @@ class TestClaimVariantsV2:
         assert ei.value.status_code == 403
 
 
-# ---------------------------------------------------------------------------
-# A5/A6 · heartbeat-v2
-#
-# Bugfix 回归守卫（2026-11-16 E2E 实测）：v1 runtime_heartbeat 是 async def，v2
-# 曾以 sync def 裸调 → 返回 coroutine → 500（worker.log 6884/6884 全 500）。
-# 契约：v2 必须 await v1；fake_hb 与生产同形态为 async（fake sync 会掩盖缺陷，
-# 正是本 bug 漏网原因——故 test await 契约用 inspect.iscoroutinefunction 锚死
-# 生产函数形态，而非只信 fake）。
-# ---------------------------------------------------------------------------
 
 class _FakeRequest:
     def __init__(self):
@@ -212,7 +172,6 @@ class _FakeRequest:
 
 class TestHeartbeatV2:
     def test_v1_heartbeat_is_async_and_v2_awaits(self, env):
-        # 生产契约锚：v1 必须是 async def（to_thread 包装），v2 调用必须 await。
         import inspect
         assert inspect.iscoroutinefunction(rt.runtime_heartbeat), \
             "v1 runtime_heartbeat must stay async (to_thread wrapper)"
@@ -254,9 +213,6 @@ class TestHeartbeatV2:
         assert after == before, "全失效 uid 不得造行"
 
 
-# ---------------------------------------------------------------------------
-# A12 · 上报 v2（complete/fail/progress 按 uid 校验归属）
-# ---------------------------------------------------------------------------
 
 class TestReportV2:
     @pytest.fixture()

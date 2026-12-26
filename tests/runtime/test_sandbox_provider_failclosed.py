@@ -1,15 +1,3 @@
-"""沙箱 provider fail-closed + set_llm_env 鸭子判定（E2E 现场缺陷回归）。
-
-缺陷 1（安全核心）：任务带 provider 锚（provider_id / platform / sandbox_provider）
-时，云 provider 不可用（未注册 / 未配置 / health 失败 / endpoint 被守卫拒绝）曾静默
-回落 worker 本机 bwrap —— 隔离、egress 策略与配额全部失效。现在必须 fail-closed
-抛 ``SandboxProviderUnavailable(code=provider_unavailable)``；只有「任务本身无
-provider」（本地任务）才允许 bwrap。
-
-缺陷 2（防御）：``manager.prepare`` 曾无条件调用 ``sandbox.set_llm_env``，而
-Sandbox Protocol 不声明该方法（仅云沙箱实现），bwrap 回落路径会 AttributeError。
-现在鸭子判定 callable 才调用，否则 debug 跳过。
-"""
 from __future__ import annotations
 
 import logging
@@ -27,7 +15,6 @@ _DETECT = "src.domains.runtime.agents.sandbox.detect.detect_capabilities"
 
 
 def _cloud_provider(*, configured=True, healthy=True, available=True) -> MagicMock:
-    """云 provider 桩：同时声明 is_configured/health（云路径）与 is_available。"""
     provider = MagicMock()
     provider.is_configured.return_value = configured
     provider.health.return_value = MagicMock(healthy=healthy)
@@ -51,9 +38,6 @@ class _RecordingAudit:
         self.events.append(event)
 
 
-# ---------------------------------------------------------------------------
-# 缺陷 1a：云任务 + provider health 失败 -> provider_unavailable（不再返回 bwrap）
-# ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("configured,healthy,reason", [
     (True, False, "health_failed"),
@@ -88,13 +72,10 @@ def test_cloud_task_health_failure_fails_closed(monkeypatch, caplog, configured,
     assert err.provider_id == "5"
     assert err.platform == "devbox"
     assert err.reason == reason
-    # 不泄露密钥/endpoint；消息可读且带 provider/reason
     assert "sk-live-secret" not in str(err)
     assert "devbox.example.com" not in str(err)
     assert "provider_id=5" in str(err) and f"reason={reason}" in str(err)
-    # 绝不回落本机 bwrap
     assert bwrap_calls == []
-    # 日志 + 审计各留一条 deny 痕迹
     assert any("[provider-unavailable]" in r.getMessage() and f"reason={reason}" in r.getMessage()
                for r in caplog.records)
     assert len(audit.events) == 1
@@ -102,9 +83,6 @@ def test_cloud_task_health_failure_fails_closed(monkeypatch, caplog, configured,
     assert audit.events[0].detail["reason"] == "provider_unavailable"
 
 
-# ---------------------------------------------------------------------------
-# 缺陷 1b：云任务 + provider 不在 registry -> 同样 fail-closed
-# ---------------------------------------------------------------------------
 
 def test_cloud_task_provider_missing_from_registry_fails_closed(monkeypatch, caplog):
     caplog.set_level(logging.INFO)
@@ -128,9 +106,6 @@ def test_cloud_task_provider_missing_from_registry_fails_closed(monkeypatch, cap
                for r in caplog.records)
 
 
-# ---------------------------------------------------------------------------
-# 缺陷 1c：本地任务（无 provider/platform）-> 仍然返回 bwrap
-# ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("ctx_kwargs", [
     {},
@@ -154,9 +129,6 @@ def test_local_task_still_uses_bwrap(monkeypatch, ctx_kwargs):
     assert len(bwrap_calls) == 1
 
 
-# ---------------------------------------------------------------------------
-# 缺陷 2：set_llm_env —— 云沙箱调用一次；bwrap 不抛异常且不调用
-# ---------------------------------------------------------------------------
 
 class _FakeConfigSync:
     def get(self, key: str) -> str:
@@ -167,7 +139,6 @@ class _FakeConfigSync:
 
 
 def _patch_prepare_env(monkeypatch, mgr: SandboxManager) -> None:
-    """隔离 prepare 的全局配置依赖（不读环境/远端配置）。"""
     monkeypatch.setattr(
         "src.domains.runtime.agents.sandbox.config_sync.get_config_sync",
         lambda: _FakeConfigSync())
@@ -201,7 +172,7 @@ def test_prepare_calls_set_llm_env_once_for_cloud_sandbox(monkeypatch):
 
 def test_prepare_skips_set_llm_env_for_bwrap(monkeypatch, caplog):
     caplog.set_level(logging.DEBUG)
-    sandbox = types.SimpleNamespace()  # bwrap 形态：没有 set_llm_env
+    sandbox = types.SimpleNamespace()
     provider = _cloud_provider()
     provider.create_sandbox.return_value = sandbox
     mgr = SandboxManager(registry={"bwrap": _factory(provider)})
@@ -209,7 +180,7 @@ def test_prepare_skips_set_llm_env_for_bwrap(monkeypatch, caplog):
     monkeypatch.setattr(_DETECT, lambda *a, **k: {"bwrap_available": True})
     ctx = SandboxContext(task_id="t-llm-2", engine_type="hermes")
 
-    out = mgr.prepare("hermes", "", ctx, llm_env={"A": "1"})  # 不抛 AttributeError
+    out = mgr.prepare("hermes", "", ctx, llm_env={"A": "1"})
 
     assert out is sandbox
     assert not hasattr(out, "set_llm_env")

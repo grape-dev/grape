@@ -18,22 +18,11 @@ log = logging.getLogger(__name__)
 
 _PARTITION_MAX = SEEN_MAX
 _PENDING_MAX = SEEN_MAX
-# 已装载分区刷新周期：后台线程按该周期重建活跃分区，跨进程 release/claim 变更最迟
-# 在该周期后可见（最终一致，默认与落库节拍 3s 相同）；热路径 seen() 只读内存。
 _LOAD_REFRESH_SECS = SEEN_FLUSH_INTERVAL_SECS
-# 分区空闲阈值：超过该时长未触达的分区停止刷新并从内存/已装载集淘汰，下次触达
-# 重新冷启动装载，使后台刷新只覆盖近期活跃分区。
-# 值待决策：<undecided: 需要分区活跃间隔分布与淘汰后冷启动重装成本测量>；
-# 登记见 docs/issue-7728/pending-values.md。
 _PARTITION_IDLE_SECS = env_positive_float(
     "GRAPE_IM_DEDUP_PARTITION_IDLE_SECS", 60.0)
-# 分区锁按固定条带分桶，避免每个历史 installation 永久占用一把锁。
-# 值待决策：<undecided: 需要活跃 installation 并发分布与哈希条带碰撞等待测量>；
-# 登记见 docs/issue-7728/pending-values.md。
 _PARTITION_LOCK_STRIPES = env_positive_int(
     "GRAPE_IM_DEDUP_PARTITION_LOCK_STRIPES", 64)
-# 装载窗口内并发写入/淘汰导致快照代次失效时的装载尝试次数（首次 + 一次重读）；rationale:
-# 冲突只存在于极短装载窗口，多试一次即可避开；持续冲突由下次触达重新冷启动。
 _COLD_LOAD_ATTEMPTS = 2
 
 
@@ -54,12 +43,6 @@ class DedupStore(Protocol):
 
 
 class InMemoryDedupStore:
-    """In-process dedup store retained only for unit tests / embedded Router use.
-
-    Production wiring uses ``SqliteDedupStore`` (memory hot path + batch flush).
-    Do not wire this class into engine_wiring; state is intentionally not shared
-    across processes and has no bound.
-    """
 
     def __init__(self) -> None:
         self._rows: dict[tuple, tuple] = {}
@@ -91,16 +74,6 @@ class InMemoryDedupStore:
 
 
 class SqliteDedupStore:
-    """Unified engine dedup store: bounded memory hot path + background batch flush.
-
-    Key semantics match seen_store: (installation/app identity, message_id).
-    Installed partitions are loaded from ``grape_t_channel_inbound_dedup``;
-    the background worker rebuilds them on a short interval so cross-process
-    claim/release changes become visible, while ``seen()`` reads memory only.
-    Claim is an atomic DB insert shared across processes; mark/release mutate
-    memory, queue bounded batch mutations, and serialize with flush so a stale
-    snapshot cannot resurrect a released row.
-    """
 
     def __init__(self) -> None:
         self._memory: dict[str, OrderedDict] = {}
@@ -132,8 +105,6 @@ class SqliteDedupStore:
         return self._generation_seq
 
     def _bump_generation_locked(self, installation_id: str) -> None:
-        # 代次取自单调不复用的进程内序号：分区淘汰 pop 后重新装载也不会
-        # 回到旧代次，避免在途旧快照因代次相等而被接受。
         self._partition_generation[installation_id] = self._next_generation_locked()
 
     def _existing_or_empty_locked(self, installation_id: str) -> OrderedDict:
@@ -145,11 +116,8 @@ class SqliteDedupStore:
         self._memory[installation_id] = empty
         return empty
 
-    # ---- memory / cold start ----
 
     def _ensure_loaded(self, installation_id: str, channel: str = "") -> OrderedDict:
-        # 代次变化说明装载窗口内发生了并发写入/淘汰：有内存直接用（本地变更更新），
-        # 无内存则重读一次 DB，避免把空 setdefault 当成已装载快照。
         for _attempt in range(_COLD_LOAD_ATTEMPTS):
             with self._state_lock:
                 if channel:
@@ -192,7 +160,6 @@ class SqliteDedupStore:
                         (self._pending.get(installation_id) or {}).items())
                     inflight = list(
                         (self._inflight.get(installation_id) or {}).items())
-                # DB 是跨进程权威，本地未落库/在途变更叠加其上；已释放的行不因旧快照复活。
                 merged: OrderedDict = OrderedDict()
                 for mid, state, token in reversed(rows):
                     merged[mid] = (state or "marked", token or "")
@@ -210,7 +177,6 @@ class SqliteDedupStore:
                 return merged
 
     def refresh_loaded(self) -> int:
-        """Reload active loaded partitions from DB; DB reads stay outside locks."""
         now = time.monotonic()
         self._evict_idle(now)
         with self._state_lock:
@@ -269,7 +235,7 @@ class SqliteDedupStore:
                 from src.domains.mgmt import public as _mgmt_public
                 rows = _mgmt_public.inbound_dedup_load(
                     installation_id, limit=_PARTITION_MAX)
-            except Exception as exc:  # noqa: BLE001 - DB 读失败不置 loaded，下条重试
+            except Exception as exc:
                 log.warning("dedup %s failed inst=%s: %r",
                             op, installation_id, exc)
                 return None
@@ -283,7 +249,6 @@ class SqliteDedupStore:
         while len(st) > _PARTITION_MAX:
             st.popitem(last=False)
 
-    # ---- bounded pending batch ----
 
     def _enqueue(self, installation_id: str, message_id: str, state: str,
                  token: str, channel: str) -> None:
@@ -343,17 +308,16 @@ class SqliteDedupStore:
                 last_refresh = time.monotonic()
                 try:
                     self.refresh_loaded()
-                except Exception as exc:  # noqa: BLE001 - 后台线程不得退出
+                except Exception as exc:
                     log.warning("im dedup refresh loop failed: %r", exc)
             if now - last_flush >= SEEN_FLUSH_INTERVAL_SECS:
                 last_flush = time.monotonic()
                 try:
                     self.flush()
-                except Exception as exc:  # noqa: BLE001 - 后台线程不得退出
+                except Exception as exc:
                     log.warning("im dedup flush loop failed: %r", exc)
 
     def flush(self) -> int:
-        """Persist all queued mutations per partition; requeue on failure."""
         with self._state_lock:
             with self._pending_lock:
                 batches = {inst: list(q.items())
@@ -383,7 +347,7 @@ class SqliteDedupStore:
                                              "operation": "flush"}):
                         from src.domains.mgmt import public as _mgmt_public
                         applied = _mgmt_public.inbound_dedup_apply_batch(ops)
-                except Exception as exc:  # noqa: BLE001 - 落库失败保留待写下轮重试
+                except Exception as exc:
                     log.warning("im dedup batch flush failed ops=%d: %r",
                                 len(ops), exc)
                     self._requeue({installation_id: items})
@@ -421,7 +385,6 @@ class SqliteDedupStore:
             log.warning("im dedup requeue dropped=%d", dropped)
 
     def close(self) -> None:
-        """Stop the background worker and flush remaining mutations within a bound."""
         self._stop.set()
         t = self._thread
         if t is not None and t.is_alive() and t is not threading.current_thread():
@@ -436,10 +399,9 @@ class SqliteDedupStore:
     def _flush_for_close(self) -> None:
         try:
             self.flush()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             log.warning("im dedup close flush failed: %r", exc)
 
-    # ---- DedupStore protocol ----
 
     def seen(self, installation_id: str, message_id: str,
              *, channel: str = "") -> bool:
@@ -470,7 +432,7 @@ class SqliteDedupStore:
                 from src.domains.mgmt import public as _mgmt_public
                 claimed = _mgmt_public.inbound_dedup_claim(
                     installation_id, message_id, token)
-            except Exception as exc:  # noqa: BLE001 - DB 不可用时不重复处理
+            except Exception as exc:
                 log.warning("im dedup claim failed inst=%s: %r",
                             installation_id, exc)
                 return False
@@ -497,8 +459,6 @@ class SqliteDedupStore:
                     return False
                 _state, token = st[message_id]
                 self._remember(st, message_id, "marked", token)
-            # persisted=True: append_message 已在同事务把 dedup 位推进到 marked；
-            # 正常路径不再额外写库（热路径 DB 往返保持 ≤1）；未落库时保留待写。
             if persisted:
                 self._discard_pending(installation_id, message_id)
             else:
@@ -520,7 +480,7 @@ class SqliteDedupStore:
                 from src.domains.mgmt import public as _mgmt_public
                 _mgmt_public.inbound_dedup_release(installation_id, message_id)
                 dedup_metrics.roundtrip_inc(ch, "release")
-            except Exception as exc:  # noqa: BLE001 - 删除失败暂存待下轮重试
+            except Exception as exc:
                 log.warning("im dedup release failed inst=%s: %r",
                             installation_id, exc)
                 self._enqueue(installation_id, message_id, "deleted", "", channel)

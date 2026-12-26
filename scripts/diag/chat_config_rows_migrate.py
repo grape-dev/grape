@@ -1,40 +1,4 @@
 #!/usr/bin/env python3
-"""chat_agent_session 配置行迁移 —— 「rename 代替搬数据」版（方案 §12.3 路子 1）
-
-只做三步（其余一律跳过、交人工裁决）：
-
-  A 类  用户的 canonical 行（`sess-cfg-{user_id}`）**就是**当前被读到的那行，且还有其他行
-        → 把多余行的"独有非空字段"并进 canonical（保住 IM 绑定等），再删多余行
-  B1 类 没有 canonical 行、且该用户只有 1 行
-        → 直接把这行 **id 改名**成 canonical（零数据搬移）
-  D 类  canonical 行存在但**引擎已不可用**（指向已删引擎/未知引擎），且该用户只有另一行且它在被读
-        → 先并字段（若有独有非空）→ 删掉死 canonical → 把在读那行改名为 canonical
-        （严格校验：死行必须属于本人 user_id；目标行必须存在且引擎可用）
-  其余  多行且 canonical 缺失 / 归属存疑
-        → **跳过**，打印到"待裁决"清单（配 decisions 文件才处理，本次不实现）
-
-安全设计
---------
-* 默认 `--dry-run`：只读，打印动作清单与预计影响，不写任何数据
-* `--apply --yes` 才写；先建备份表 `bak_chat_cfg_migrate_<date>`（整表快照），每步一个事务
-* 复用**生产同一份逻辑**（`src.kernel.session_manager._pick_chat_config_row`），不另写一套判定
-* 已核实：`sess-cfg-*` id 不被任何其他表引用（0 处）→ 改名安全；失败即中止，备份可回滚
-
-注意
-----
-本脚本会 `import src.kernel.session_manager` 以复用读取逻辑；该模块有 import 期自检（如清理废弃列），
-**作用在主服务配置指向的那个库**（configs/db-backend.json / 环境变量），不是本脚本的 --db 目标。
-建议在仓库根用 `.venv/bin/python` 运行，并确认两者指向同一库后再 --apply。
-
-用法
-----
-    # 只读预演（本地/云端都可）
-    .venv/bin/python scripts/diag/chat_config_rows_migrate.py \
-        --host <dbhost> --port 3306 --user <u> --password <p> --db <db>
-
-    # 真跑（会先备份）
-    .venv/bin/python scripts/diag/chat_config_rows_migrate.py ... --apply --yes
-"""
 from __future__ import annotations
 
 import argparse
@@ -48,13 +12,11 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 CANON = "sess-cfg-"
-# 需要"并进 canonical"的独有字段（REPLACE/UPDATE 时列全，避免抹掉未列出的列）
 MERGE_COLS = ("im_app_id", "im_app_secret", "im_provider", "skill", "skill_id",
               "runtime", "runtime_session_id", "status", "event_history", "source", "repository")
 
 
 class CompatCursor:
-    """把 `?` 占位符翻成 `%s` 的游标包装（主服务内部 SQL 用 SQLite 风格占位符）。"""
 
     def __init__(self, cur):
         self._c = cur
@@ -81,10 +43,6 @@ class CompatCursor:
 
 
 def classify(c, user_id):
-    """返回 (picked_id, picked_row, backend, canonical_exists)。
-
-    复用主服务真实逻辑：候选序 = canonical 优先 + 遗留行按 last_active DESC。
-    """
     from src.kernel.session_manager import _pick_chat_config_row
     picked_id, row, backend, _reason = _pick_chat_config_row(user_id)
     c.execute("SELECT COUNT(*) FROM chat_agent_session WHERE id=? AND (repo_key='' OR repo_key IS NULL)",
@@ -106,7 +64,6 @@ def rows_of(c, user_id):
 
 
 def plan(c, users):
-    """生成动作清单。返回 (actions, skipped)。"""
     actions, skipped = [], []
     for uid in users:
         picked_id, row, backend, canon_exists = classify(c, uid)
@@ -115,7 +72,7 @@ def plan(c, users):
         if not rows:
             continue
         if picked_id == canon_id and len(rows) == 1:
-            continue          # 已对齐（单行且就是 canonical）→ 无需动作
+            continue
         if picked_id == canon_id and len(rows) > 1:
             zoms = [r for r in rows if r[0] != canon_id]
             actions.append(dict(kind="A", uid=uid, canon_id=canon_id, keep=canon_id,
@@ -125,7 +82,6 @@ def plan(c, users):
             actions.append(dict(kind="B1", uid=uid, canon_id=canon_id, keep=rows[0][0],
                                 rename=(rows[0][0], canon_id), rows=rows, backend=backend))
         elif canon_exists and picked_id != canon_id and len(rows) == 2:
-            # D 类：canonical 是与本人同 user_id 的"死行"（引擎不可用），另一行在读 → 删死行 + 把在读行改名
             from src.kernel.session_manager import _chat_config_row_engine
             dead = [r for r in rows if r[0] == canon_id]
             good = [r for r in rows if r[0] != canon_id]
@@ -274,19 +230,16 @@ def main():
     conn = pymysql.connect(host=args.host, port=args.port, user=args.user, password=args.password,
                            database=args.db, charset="utf8mb4")
     c = CompatCursor(conn.cursor())
-    # `classify()` 复用主服务 session_manager 的读取逻辑，读的是主服务配置指向的库；
-    # 若 --db 指向另一个库，判定（classify）与实际写入（本连接）来自两个库，必须先拦。
     try:
         from src.kernel import session_manager as _sm
         _main_n = _sm.db.execute(
             "SELECT COUNT(*) FROM chat_agent_session").fetchone()[0]
-    except Exception as e:  # noqa: BLE001 - 主服务库不可读则无法校验一致性
+    except Exception as e:
         print(f"[guard] 无法读取主服务库用于一致性校验：{e}", file=sys.stderr)
         conn.close()
         return 2
     c.execute("SELECT COUNT(*) FROM chat_agent_session")
     _target_n = (c.fetchone() or [0])[0]
-    # 恢复游标（上面 c.fetchone 已消费，后面 load_users 会重新 execute，无影响）
     if int(_target_n) != int(_main_n) and not args.allow_cross_db:
         print(f"[guard] --db 目标库 {args.db} 的 chat_agent_session 行数 ({_target_n}) "
               f"与主服务库 ({_main_n}) 不一致：classify 会跨库判定。"
@@ -297,7 +250,6 @@ def main():
         print(f"[guard] 已按 --allow-cross-db 继续（主服务库 {_main_n} 行 vs 目标 {_target_n} 行）",
               file=sys.stderr)
     if not args.apply:
-        # 预演模式：把会话设成只读，物理上杜绝任何写入（写模式当然不能设，否则 CREATE 备份表都会失败）
         try:
             c.execute("SET SESSION TRANSACTION READ ONLY")
         except Exception:

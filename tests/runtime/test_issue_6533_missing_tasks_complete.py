@@ -1,8 +1,3 @@
-"""coding 失败事件缺少 tasks complete 收尾的结构化归因。
-
-覆盖：缺收尾的失败轮次归因、已收尾/成功/无消息/非 coding 不误报、grep 等
-文本不误计调用、具体死因保留为 upstream、failure_info 往返、两个失败入口。
-"""
 import json
 import os
 import sys
@@ -20,8 +15,6 @@ RK = "gitcode:org/issue6533"
 
 @pytest.fixture(autouse=True)
 def _cleanup_seeded_rows():
-    # events 列表存在性缓存是进程级全局量：其它用例可能换成最小表结构；本文件用真实
-    # 库，前后都重置，避免与相邻套件互相污染列探测结果。
     from src.domains.runtime import event_store as _event_store
     _event_store._EVENTS_COLUMNS_CACHE = None
     yield

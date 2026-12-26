@@ -1,12 +1,3 @@
-"""Issue #4240: Agent 事件统计卡与总量口径对齐。
-
-覆盖：
-1. `metrics.event_stats` 固定下发五状态键（缺省 0，含 cancelled）；
-2. `total_events == sum(event_stats)`，状态卡之和等于总量；
-3. `total_events_raw` 为该 repo 集合 + agent_type 的全量事件数，不受 keyword 影响；
-4. 未知状态不进状态卡字典（只计入原始总数），不再出现加不平组合；
-5. `events_total` / `events_page` / `events_page_size` 语义保持不变。
-"""
 import uuid
 
 import pytest
@@ -106,7 +97,6 @@ def test_only_failed_and_cancelled_adds_up(_client):
 
 
 def test_failure_receipt_not_counted_as_completed(_client):
-    """失败回执自身 status=completed 只代表留痕写入完成，不计入「已完成」。"""
     _seed_session()
     _seed_events(["completed"])
     _seed_failure_receipt()
@@ -119,7 +109,6 @@ def test_failure_receipt_not_counted_as_completed(_client):
 
 
 def test_failure_receipt_row_carries_outcome_on_agent_events(_client):
-    """Agent 事件列表行必须投影 receipt_kind/origin_event_seq，才不按 completed 显示成功。"""
     _seed_session()
     _seed_events(["failed"])
     with db_lock:

@@ -1,12 +1,3 @@
-"""Issue #683: 422 校验错误响应携带字段级详情（字段名 + 合法值枚举）。
-
-覆盖：
-- GET /api/issues/{owner}/{repo} 非法 status（all/open）→ 422 {code, message}，
-  message 含 'status' 与全部合法值枚举
-- 其他 pattern 参数（sort_order）同样携带合法值枚举
-- 合法 status 值（processing 等）行为不回归
-- extract_allowed_values / validation_error_response 单元级行为
-"""
 import os, sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))

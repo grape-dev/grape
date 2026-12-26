@@ -1,4 +1,3 @@
-"""安全密钥轮换的接线锚测试：mgmt 两个入口的 lifespan + 示例配置默认值。"""
 from __future__ import annotations
 
 import json

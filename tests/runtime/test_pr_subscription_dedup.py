@@ -1,7 +1,3 @@
-"""Issue #318: PR 订阅同一条 Merge Request Hook 双重派发去重测试
-
-验证方案 B：1.5 预匹配仅 bot actor 时预派发，人类用户只走主路由单次派发。
-"""
 import json
 import os
 import uuid
@@ -89,7 +85,6 @@ def _make_pr_opened_raw(actor_username, target_branch="mys-local", pr_num=42):
 
 
 class TestPRSubscriptionDedup:
-    """Issue #318: PR 订阅双重派发去重（方案 B）"""
 
     @pytest.fixture(autouse=True)
     def _setup(self):
@@ -101,7 +96,6 @@ class TestPRSubscriptionDedup:
         _clean()
 
     def test_non_bot_actor_no_early_dispatch(self):
-        """人类用户 PR：1.5 预匹配不预派发"""
         import src.domains.runtime.pipeline.event_pipeline as ep
         raw = _make_pr_opened_raw("human_user", target_branch="mys-local")
         headers = {"X-GitCode-Event": "Merge Request Hook"}
@@ -114,7 +108,6 @@ class TestPRSubscriptionDedup:
             "非 bot actor 不应走 1.5 预派发（应延迟到主路由单次派发）"
 
     def test_bot_actor_early_dispatch(self):
-        """bot 用户 PR：1.5 预匹配仍预派发（不回归 f06732b14）"""
         import src.domains.runtime.pipeline.event_pipeline as ep
         raw = _make_pr_opened_raw("grape_bot", target_branch="mys-local")
         headers = {"X-GitCode-Event": "Merge Request Hook"}
@@ -125,7 +118,6 @@ class TestPRSubscriptionDedup:
             "bot actor 应走 1.5 预派发（绕过自循环检测触发 QA）"
 
     def test_non_bot_actor_single_event(self):
-        """人类用户 PR：仅产生一条事件（主路由单次派发，无双重）"""
         import src.domains.runtime.pipeline.event_pipeline as ep
         raw = _make_pr_opened_raw("human_user", target_branch="mys-local")
         headers = {"X-GitCode-Event": "Merge Request Hook"}
@@ -142,7 +134,6 @@ class TestPRSubscriptionDedup:
         assert mock_dispatch.call_count == 0
 
     def test_bot_actor_no_main_route_event(self):
-        """bot 用户 PR：主路由不执行（自循环检测 return），无 pull_request_opened 主事件"""
         import src.domains.runtime.pipeline.event_pipeline as ep
         raw = _make_pr_opened_raw("grape_bot", target_branch="mys-local")
         headers = {"X-GitCode-Event": "Merge Request Hook"}
@@ -157,7 +148,6 @@ class TestPRSubscriptionDedup:
         assert mock_dispatch.call_count >= 1
 
     def test_non_bot_actor_pr_updated_with_commit(self):
-        """人类用户 PR updated（有新 commit）：同样仅主路由单次派发"""
         import src.domains.runtime.pipeline.event_pipeline as ep
         raw = json.dumps({
             "object_attributes": {

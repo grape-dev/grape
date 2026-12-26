@@ -1,13 +1,3 @@
-"""组织仓库地图（MD-first）。
-
-数据流：
-- 对组织关联仓库读取 README / project-info / 组织上下文镜像，生成可路由摘要；
-- DB 保存机器索引与 UI 快照；组织仓库 `org-context/repo-map/` 保存权威 MD（异步同步）；
-- 下派时可按 purpose/domains/keywords/interfaces 召回候选仓库。
-
-当前实现是确定性摘要（不依赖外部 LLM），先跑通地图数据、镜像与 UI 闭环；
-后续可在 `_build_summary` 前接入模型润色，不改变存储/接口契约。
-"""
 from __future__ import annotations
 
 import json
@@ -34,8 +24,6 @@ from src.domains.mgmt.org_repo_map_routing import score_candidate
 
 _ORG_LOCKS: dict[str, threading.Lock] = {}
 
-# 表结构只随 migration 变化：同一进程/同一目标库只做一次建表 + 索引。
-# key 含目标库标识，测试切 DEVOPS_DB_PATH / 三库 DSN 时会重新建表。
 _ENSURE_LOCK = threading.Lock()
 _ENSURED_DB_KEYS: set[tuple] = set()
 _AI_ENSURED_DB_KEYS: set[tuple] = set()
@@ -51,8 +39,6 @@ _GUARD = threading.Lock()
 _MAX_README = int(__import__("os").environ.get("ORG_REPO_MAP_README_CAP", "20000") or 20000)
 DEFAULT_RECALL_LIMIT = int(__import__("os").environ.get("ORG_REPO_MAP_RECALL_LIMIT", "3") or 3)
 _MIN_RECALL_SCORE = float(__import__("os").environ.get("ORG_REPO_MAP_MIN_SCORE", "3") or 3)
-# none：没有命中就返回空，交人工/显式 targets；top1：只回落最高置信度的一个仓；
-# all：兼容旧行为（回落全部关联仓库，扩散风险最大）。
 _RECALL_FALLBACK = str(
     __import__("os").environ.get("ORG_REPO_MAP_FALLBACK", "none") or "none"
 ).strip().lower()
@@ -73,7 +59,6 @@ _STOPWORDS = {
     "仓库上下文", "项目能力摘要", "架构概览摘要", "workflows", "workflow", "n/a",
 }
 
-# 需求描述里的连接词/泛化词：参与中文 n-gram 会产生大量噪音，召回前先剔除。
 _QUERY_NOISE = {
     "组织", "增加", "新增", "要求", "需要", "实现", "支持", "以及", "进行",
     "用于", "相关", "当前", "这个", "一个", "不同", "多个", "本次", "改造",
@@ -136,7 +121,7 @@ def ensure_table() -> None:
         if _own.should_skip("grape_t_org_repo_map"):
             _ENSURED_DB_KEYS.add(key)
             return
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log.debug(f"org_repo_map ownership guard unavailable: {exc}")
     with _ENSURE_LOCK:
         if key in _ENSURED_DB_KEYS:
@@ -152,12 +137,11 @@ def ensure_table() -> None:
         _ENSURED_DB_KEYS.add(key)
     try:
         ensure_ai_table()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log.debug(f"org_repo_map ensure_ai_table skipped: {exc}")
 
 
 def ensure_ai_table() -> None:
-    """AI 分析台账表（与确定性地图分表；幂等；同库同进程只建一次）。"""
     from src.domains.mgmt.schema_ddl import _ORG_REPO_AI_DDL
 
     key = _db_identity()
@@ -169,7 +153,7 @@ def ensure_ai_table() -> None:
         if _own.should_skip("grape_t_org_repo_ai"):
             _AI_ENSURED_DB_KEYS.add(key)
             return
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         log.debug(f"org_repo_ai ownership guard unavailable: {exc}")
     with _ENSURE_LOCK:
         if key in _AI_ENSURED_DB_KEYS:
@@ -182,7 +166,6 @@ def ensure_ai_table() -> None:
 
 
 def get_ai_status(org_id: str, repo_key: str) -> dict:
-    """读取某仓最近一次 AI 分析的台账（无记录返回空 dict）。"""
     ensure_ai_table()
     with db_lock:
         c = db.cursor()
@@ -205,61 +188,41 @@ def get_ai_status(org_id: str, repo_key: str) -> dict:
     return out
 
 
-# 落库/接口只携带错误码，文案由前端按当前语言映射（code -> i18n key）。
 NO_ENGINE_ANALYSIS_ERROR = "analysis_no_engine"
 
 ANALYSIS_STALLED_ERROR = "analysis_stalled"
 
 
 def _window_seconds(env_name: str, default: int) -> int:
-    """可被环境变量覆盖的窗口值（正整数，非法值回落默认）。"""
     try:
         return max(1, int(os.environ.get(env_name, "") or default))
     except (TypeError, ValueError):
         return default
 
 
-# 刚触发时执行记录由调度器异步创建，留出窗口避免把「正在派发」误判成停滞。
-# 60s = 15 × 实测派发→首条消息 P95（3.8s）；口径与复测见
-# docs/org-pipeline/analysis-status-windows.md，可用环境变量覆盖。
 ANALYSIS_DISPATCH_GRACE_SECONDS = _window_seconds(
     "GRAPE_ANALYSIS_DISPATCH_GRACE_SECONDS", 60)
 
-# worker 心跳/步骤消息的静默上限：超过即视为执行已死（进程被杀/重启遗留 running 行）。
-# 消息由事件驱动，长工具调用在单步内不产生消息：480s = 2.3 × 实测单步耗时 max
-# （210.1s），同时覆盖 8 × 实测消息间隔 max（15.2s）；同文档可复测。
 ANALYSIS_HEARTBEAT_STALE_SECONDS = _window_seconds(
     "GRAPE_ANALYSIS_HEARTBEAT_STALE_SECONDS", 480)
 
-# 任务还在队列里等机器（尚无执行记录）时的宽限：队列时长分布尚未测量，默认回落到
-# 已实测的派发宽限（60s，见 ANALYSIS_DISPATCH_GRACE_SECONDS），不固化猜测值；
-# GRAPE_ANALYSIS_QUEUE_GRACE_SECONDS 可按部署负载覆盖，测量口径见
-# docs/org-pipeline/analysis-status-windows.md。
 ANALYSIS_QUEUE_GRACE_SECONDS = _window_seconds(
     "GRAPE_ANALYSIS_QUEUE_GRACE_SECONDS", ANALYSIS_DISPATCH_GRACE_SECONDS)
 
 def analysis_engine_ready() -> bool | None:
-    """分析任务只能由已配置凭据的在线引擎认领；探测故障返回 None（未知）。"""
     try:
         from src.domains.runtime import public as _rt
 
         counts = _rt.count_online_engines_by_credential()
         if not counts:
-            # 原语把聚合失败吞成空 dict，与「确证 0 台」不可区分，按未知处理。
             return None
-        # credential_id=0 是本机直连引擎，也在线；只按在线数判活，不按凭据号过滤。
         return any(int(v or 0) > 0 for v in counts.values())
-    except Exception as exc:  # noqa: BLE001 - 探测失败与「确有引擎」必须区分
+    except Exception as exc:
         log.warning(f"analysis engine probe failed: {exc}")
         return None
 
 
 def analysis_execution_state(org_id: str, repo_key: str = "") -> str | None:
-    """某仓分析任务的执行事实：live / dispatched / stale / none；探测失败 None。
-
-    台账按**仓库**记，执行信号也必须按仓库探：组织主仓的 autopilot task 不能
-    代表同组织其它仓库在跑（也不会把排队中的仓库说成执行中）。
-    """
     try:
         from src.domains.mgmt.user.org_db import get_org
         from src.domains.runtime import public as _rt
@@ -269,7 +232,6 @@ def analysis_execution_state(org_id: str, repo_key: str = "") -> str | None:
         key = str(repo_key or "").strip() or str(org.get("org_repo_key") or "")
         if not key:
             return "none"
-        # 读路径走免锁通道：锁内查询会与心跳/claim 的写路径串行。
         with reader("mgmt") as c:
             rows = c.execute(
                 "SELECT id FROM autopilot_tasks WHERE repo_key=? AND skill_name=?",
@@ -278,8 +240,6 @@ def analysis_execution_state(org_id: str, repo_key: str = "") -> str | None:
         task_ids = [int(r[0]) for r in rows]
         if not task_ids:
             return "none"
-        # 执行记录可能停在 running，但它的 agent 任务已终结（进程被重启/杀掉）：
-        # 只有消息仍在心跳窗口内才算「分析中」。
         activity = _rt.autopilot_execution_activity(task_ids) or {}
         states: list[str] = []
         for exec_rows in activity.values():
@@ -295,17 +255,12 @@ def analysis_execution_state(org_id: str, repo_key: str = "") -> str | None:
         if "dispatched" in states:
             return "dispatched"
         return "stale" if states else "none"
-    except Exception as exc:  # noqa: BLE001 - 探测失败与「确实没在跑」必须区分
+    except Exception as exc:
         log.warning(f"analysis execution probe failed org={org_id} repo={repo_key}: {exc}")
         return None
 
 
 def analysis_execution_states(org_id: str, repo_keys) -> dict[str, str] | None:
-    """一次取回多个仓库的执行事实（live/dispatched/stale/none）；探测失败 None。
-
-    与 ``analysis_execution_state`` 同口径，但台账与执行行按组织各取一次：
-    地图逐仓探测会变成每仓两条查询。
-    """
     keys = [str(k or "").strip() for k in (repo_keys or [])]
     keys = [k for k in dict.fromkeys(keys) if k]
     if not keys:
@@ -351,13 +306,12 @@ def analysis_execution_states(org_id: str, repo_keys) -> dict[str, str] | None:
                            "dispatched" if "dispatched" in states else
                            "stale" if states else "none")
         return {k: by_key.get(v, "none") for k, v in resolved.items()}
-    except Exception as exc:  # noqa: BLE001 - 探测失败与「确实没在跑」必须区分
+    except Exception as exc:
         log.warning(f"analysis execution probe failed org={org_id} repos={len(keys)}: {exc}")
         return None
 
 
 def _age_seconds(stamp: str) -> float:
-    """时间戳距今秒数（无时区按本机时区解释，否则会被当成未来时刻）。"""
     seen = datetime.fromisoformat(str(stamp or "").strip().replace("Z", "+00:00"))
     if seen.tzinfo is None:
         seen = seen.replace(tzinfo=datetime.now().astimezone().tzinfo)
@@ -365,25 +319,22 @@ def _age_seconds(stamp: str) -> float:
 
 
 def _within_window(stamp: str, seconds: int) -> bool:
-    """时间戳是否仍在窗口内；不可解析时不判死（保持分析中）。"""
     try:
         return _age_seconds(stamp) <= seconds
-    except Exception:  # noqa: BLE001 - 时间格式不可解析时不判死
+    except Exception:
         return True
 
 
 def _heartbeat_fresh(stamp: str) -> bool:
-    """执行心跳时间是否仍在窗口内（进程被杀后 running 行会静默）。"""
     try:
         return _age_seconds(stamp) <= ANALYSIS_HEARTBEAT_STALE_SECONDS
-    except Exception:  # noqa: BLE001 - 无心跳时间时不判活
+    except Exception:
         return False
 
 
 def mark_ai_status(org_id: str, repo_key: str, status: str, *,
                    error: str = "", triggered_by: str = "",
                    engine_id: int = 0) -> None:
-    """只更新运行状态，不清空上次成功结果。"""
     ensure_ai_table()
     now = datetime.now(timezone.utc).isoformat()
     with db_lock:
@@ -415,16 +366,10 @@ def mark_ai_status(org_id: str, repo_key: str, status: str, *,
 def _display_ai_meta(meta: dict, *, engine_ready: bool | None,
                      execution_state: str | None,
                      has_result: bool) -> None:
-    """把台账状态投影成可见状态：running / succeeded / failed，不写库。
-
-    读路径只做展示映射，不得写库：GET 上执行 UPDATE 会把只读复用放大成写。
-
-    """
     status = str(meta.get("status") or "")
     if status not in ("queued", "running"):
         return
     if engine_ready is None:
-        # 探测故障时按未知处理：仍显示分析中，并把降级事实带给上层，不误判失败。
         meta["status"] = "running"
         meta["engine_probe_degraded"] = True
         return
@@ -438,19 +383,16 @@ def _display_ai_meta(meta: dict, *, engine_ready: bool | None,
         return
     stamp = meta.get("updated_at") or meta.get("analyzed_at")
     if execution_state == "live":
-        # 执行仍在心跳：分析中。
         meta["status"] = "running"
         meta["error"] = ""
         return
     if execution_state == "dispatched" and _within_window(
             stamp, ANALYSIS_DISPATCH_GRACE_SECONDS):
-        # 已派发、调度器还没落 agent 任务：宽限内按分析中。
         meta["status"] = "running"
         meta["error"] = ""
         return
     if execution_state == "none" and _within_window(
             stamp, ANALYSIS_QUEUE_GRACE_SECONDS):
-        # 还在队列里等机器：排队宽限内按分析中，超过才判停滞。
         meta["status"] = "running"
         meta["error"] = ""
         return
@@ -463,11 +405,6 @@ def _display_ai_meta(meta: dict, *, engine_ready: bool | None,
 
 
 def _render_ai_summary(result: dict) -> str:
-    """把 AI 结构化结果渲染成组织仓库分支上的 Markdown。
-
-    展示顺序固定为：一句话定位 → 核心功能 → 核心职责 → 其他能力。
-    接口、依赖清单、文件路径属于机器/审计信息，不进入人类可读正文。
-    """
     def _list(name: str) -> list:
         raw = result.get(name)
         if isinstance(raw, str):
@@ -532,7 +469,6 @@ def _render_ai_summary(result: dict) -> str:
 def save_ai_result(org_id: str, repo_key: str, result: dict, *,
                    engine_id: int = 0, source_commit: str = "",
                    triggered_by: str = "", result_hash: str = "") -> dict | None:
-    """保存 AI 分析结果：更新地图主字段（供召回/UI）+ 记录台账 + 触发分支同步。"""
     if not isinstance(result, dict):
         raise ValueError("result must be a JSON object")
     ensure_table()
@@ -598,7 +534,6 @@ def save_ai_result(org_id: str, repo_key: str, result: dict, *,
 
 
 def analysis_context(org_id: str, repo_key: str, *, max_chars: int = 60000) -> dict:
-    """构建给 AI 分析引擎的上下文包（不暴露平台 token）。"""
     org = get_org(str(org_id)) or {}
     row = None
     for r in list_org_repos(str(org_id)) or []:
@@ -622,7 +557,6 @@ def analysis_context(org_id: str, repo_key: str, *, max_chars: int = 60000) -> d
         "source_commit": str(sources.get("source_commit") or ""),
         "branch": str(sources.get("branch") or ""),
     }
-    # 总体截断，避免 prompt 爆炸（B2：预算值保持 base 60000，调整需独立测量）
     total = 0
     for k in ("description", "readme", "repo_map_doc", "capabilities", "graph", "org_context"):
         val = str(bundle.get(k) or "")
@@ -661,12 +595,10 @@ def _row_to_map(row) -> dict:
 def _cursor_description():
     from src.domains.mgmt.user import org_db as _org_db
 
-    # 兼容 SQLite / MySQL 驱动：统一从游标 description 取列名
     return _org_db.db.cursor().description or []
 
 
 def _ai_result_for(org_id: str, repo_key: str) -> dict:
-    """读取最近一次 AI 原始结果（用于展示字段归一，不用于地图主字段）。"""
     try:
         ensure_ai_table()
         with db_lock:
@@ -680,7 +612,7 @@ def _ai_result_for(org_id: str, repo_key: str) -> dict:
             return {}
         data = json.loads(row[0])
         return data if isinstance(data, dict) else {}
-    except Exception as exc:  # noqa: BLE001 - 缺表/历史脏数据时退回地图字段
+    except Exception as exc:
         log.debug(f"org_repo_map ai result unavailable org={org_id} repo={repo_key}: {exc}")
         return {}
 
@@ -744,12 +676,6 @@ def list_maps(org_id: str) -> list[dict]:
 
 
 def list_map_identities(org_id: str) -> list[dict]:
-    """地图行的展示身份字段（Issue #5231 复审 Optional）。
-
-    只取清单/可关联接口需要的 4 列。``list_maps`` 会 SELECT ``summary_md`` /
-    ``domains_json`` 等大字段，组织仓库上限 4000 时每次打开 picker 整份读取
-    太贵；调用方只关心 repo_key/full_name/status/is_org_repo 时走本函数。
-    """
     ensure_table()
     out: list[dict] = []
     with db_lock:
@@ -758,7 +684,6 @@ def list_map_identities(org_id: str) -> list[dict]:
             "FROM grape_t_org_repo_map WHERE org_id=?",
             (str(org_id),),
         )
-        # 逐行流式消费（不 fetchall）：清单上限 4000 时避免整份结果驻留。
         for row in rows:
             if not str(row[0] or ""):
                 continue
@@ -810,20 +735,6 @@ def _upsert(org_id: str, repo_key: str, *, full_name: str = "", is_org_repo: boo
 
 def ensure_repo_entries(org_id: str, rows: "list[dict] | list[str]",
                         *, is_org_repo: bool = False) -> dict:
-    """幂等登记「组织可见仓库」到地图（Issue #5231 组织仓库枚举）。
-
-    与 ``_upsert`` 的差别（关键）：``_upsert`` 是 DELETE + INSERT 的**整体重写**，
-    只用于「重新分析」；本函数用于**发现/同步**，必须对已有地图行零破坏：
-
-    - 已存在：只在 ``full_name`` 非空且变化时刷新它（顺带 ``updated_at``），
-      **不动** ``purpose/domains/keywords/interfaces/depends_on/not_owns/
-      confidence/source_commit/summary_md/analyzed_at/status`` —— 重复同步
-      不能把已有能力摘要清空，也不能把 ``ready`` 退回 ``none``；
-    - 不存在：插入 ``status='none'`` 的空地图行（等关联后由 ``analyze_repo`` 补齐）。
-
-    返回 ``{"created": n, "existing": n, "total": n}``（``total`` = 去重后的输入行数）。
-    唯一性由 ``idx_org_repo_map_org_repo(org_id, repo_key)`` 保证。
-    """
     ensure_table()
     entries: list[tuple[str, str]] = []
     seen: set[str] = set()
@@ -842,9 +753,6 @@ def ensure_repo_entries(org_id: str, rows: "list[dict] | list[str]",
     existing = 0
     if not entries:
         return {"created": 0, "existing": 0, "total": 0}
-    # CS4-13：组织仓库上限 4000（org_repo_inventory 的分页上限），逐行 SELECT 再写
-    # 最坏约 8000 次往返且全程持写锁。改为「分块 IN 取现有行 → 内存比对 → 批量写」：
-    # 块大小按 SQLite 999 变量上限留余量（200 键 + org_id 参数）。
     chunk = 200
     _org = str(org_id)
     _flag = 1 if is_org_repo else 0
@@ -912,11 +820,6 @@ def _owner_identity(org: dict) -> tuple[str, str]:
 
 
 def _repo_sources(org: dict, row: dict) -> dict:
-    """汇总摘要来源：README、project-info、组织上下文镜像、仓库元信息。
-
-    ``analysis_branch`` 非空时，只读取该分支的远端 README / CAPABILITIES 等文件，
-    不再混入本地默认分支的 project-info，避免分析结果与选择的分支不一致。
-    """
     repo_key = str(row.get("repo_key") or "")
     provider, owner, name = parse_repo_key(repo_key)
     branch = str(row.get("analysis_branch") or "").strip()
@@ -926,7 +829,6 @@ def _repo_sources(org: dict, row: dict) -> dict:
         "description": str(row.get("description") or ""), "source_commit": "",
         "branch": branch,
         "provider": provider, "owner": owner, "name": name,
-        # None = 未读到 .metadata.json，降级状态未知；False/True = 生成器实测结果。
         "degraded": None,
     }
     repo_root = workspace_repo_dir(repo_key)
@@ -934,7 +836,6 @@ def _repo_sources(org: dict, row: dict) -> dict:
     if not branch:
         sources["capabilities"] = _read(os.path.join(pi_dir, "project-capabilities.md"))
         sources["graph"] = _read(os.path.join(pi_dir, "project-graph.md"))
-        # 仓库自己维护的能力清单/地图（优先级高于自动生成的能力基线）。
         for rel in ("REPO_MAP.md", "CAPABILITIES.md", "docs/repo-capabilities.md",
                     "docs/capabilities.md", ".grape/repo-map.md"):
             doc = _read(os.path.join(repo_root, rel))
@@ -956,7 +857,6 @@ def _repo_sources(org: dict, row: dict) -> dict:
             except Exception:
                 pass
 
-    # 组织仓库 org-context 镜像中的仓库条目（如果本地工作副本存在）
     org_repo_key = str(org.get("org_repo_key") or "")
     if org_repo_key:
         sync_dir = os.path.join(
@@ -964,7 +864,6 @@ def _repo_sources(org: dict, row: dict) -> dict:
             provider or "", owner or "", name or "", "context.md")
         sources["org_context"] = _read(sync_dir)
 
-    # README / 能力清单（平台 API；失败不影响本地 project-info 摘要）
     try:
         owner_id, username = _owner_identity(org)
         if username:
@@ -1018,8 +917,6 @@ def _extract_section(text: str, names: tuple[str, ...]) -> str:
             candidates.append((i + 1, len(m.group(1))))
     if not candidates:
         return ""
-    # 取最深层级的匹配标题：文档 H1「仓库能力地图」和 H2「能力」都含“能力”时，
-    # 应该从 H2 开始截取，否则会把后面的「不负责」章节也吞进能力列表。
     start, level = max(candidates, key=lambda x: x[1])
     out = []
     for line in lines[start:]:
@@ -1104,8 +1001,6 @@ def _first_paragraph(text: str) -> str:
     body = re.sub(r"\[[^\]]*\]\([^)]*\)", "", body)
     for para in re.split(r"\n\s*\n", body):
         raw_lines = [x.strip() for x in para.splitlines() if x.strip()]
-        # 组织上下文 mirror 的首段通常是 "> 作用域：仓库 | 适用范围：..." 元信息，
-        # 不能当成仓库定位；跳过 blockquote/元信息段，继续找真正的介绍段。
         if not raw_lines or raw_lines[0].startswith(">"):
             continue
         if raw_lines[0].startswith(("- ", "* ", "+ ")):
@@ -1151,7 +1046,6 @@ def _build_summary(org: dict, row: dict, sources: dict) -> dict:
     if not purpose:
         purpose = f"{name}（{sources.get('owner') or ''}）仓库，暂无 README/能力基线，待补充职责说明。"
 
-    # 能力/职责章节优先从仓库自维护文档取，其次 README/project-info。
     features = _bullets(_extract_section(doc, ("能力", "职责", "功能", "feature", "capabilit", "scope", "服务")))
     if not features:
         features = _bullets(_extract_section(combined, ("能力", "职责", "功能", "feature", "capabilit", "scope", "服务")))
@@ -1167,7 +1061,6 @@ def _build_summary(org: dict, row: dict, sources: dict) -> dict:
         str(row.get("repo_key") or "").lower(),
     }
     _noise.discard("")
-    # 能力条目本身是最强的路由关键词：保留完整短语，同时补分词结果。
     feature_terms = []
     for item in features:
         term = re.sub(r"[`*_#>|]", "", str(item or "")).strip(" -:：")
@@ -1196,8 +1089,6 @@ def _build_summary(org: dict, row: dict, sources: dict) -> dict:
         confidence += 0.25
     if doc:
         confidence += 0.15
-    # 能力基线的可信度由生成器实测的降级状态决定：占位文案（N/A / 「本节未生成」）
-    # 会随渲染措辞变化，不能作为降级代理；只有 meta 明确非降级才计入。
     if caps and sources.get("degraded") is False:
         confidence += 0.2
     if features:
@@ -1268,7 +1159,6 @@ def analyze_repo(org_id: str, repo_key: str, *, actor_id: str = "") -> dict:
     if not row:
         raise ValueError("REPO_NOT_IN_ORG")
     if bool(row.get("is_org_repo")):
-        # 组织仓库只承载组织编排/镜像，不参与产品需求路由，不需要生成能力摘要。
         return {
             "repo_key": repo_key,
             "full_name": str(row.get("full_name") or ""),
@@ -1312,7 +1202,6 @@ def analyze_repo(org_id: str, repo_key: str, *, actor_id: str = "") -> dict:
         from src.domains.mgmt.org_context_repo import schedule_analysis_sync, schedule_sync
 
         schedule_sync(org_id)
-        # 地图（手动/批量）刷新后同样刷新 grape-org 与总结文件。
         schedule_analysis_sync(org_id)
     except Exception:
         pass
@@ -1320,13 +1209,11 @@ def analyze_repo(org_id: str, repo_key: str, *, actor_id: str = "") -> dict:
 
 
 def analyze_all(org_id: str, *, actor_id: str = "") -> dict:
-    """后台分析组织全部关联仓库；返回本次入队数量。"""
     rows = [r for r in (list_org_repos(org_id) or [])
             if r.get("repo_key") and not r.get("is_org_repo")]
     repo_keys = [str(r.get("repo_key") or "") for r in rows]
     if not repo_keys:
         return {"queued": 0}
-    # 先落 queued，前端轮询能立刻看到进度（已有摘要不清空）。
     ensure_table()
     with db_lock:
         c = db.cursor()
@@ -1371,7 +1258,6 @@ def analyze_all(org_id: str, *, actor_id: str = "") -> dict:
 
 
 def _ai_status_map(org_id: str) -> dict[str, dict]:
-    """repo_key -> AI 台账（状态/错误/时间/展示字段），供组织详情页与汇总使用。"""
     try:
         ensure_ai_table()
         with db_lock:
@@ -1392,11 +1278,10 @@ def _ai_status_map(org_id: str) -> dict[str, dict]:
                 parsed = json.loads(r[4] or "{}")
                 if isinstance(parsed, dict):
                     meta.update(_presentation_fields(parsed))
-            except Exception as exc:  # noqa: BLE001 - 历史脏 JSON 不阻断地图列表
+            except Exception as exc:
                 log.debug(f"org_repo_map ai json parse failed org={org_id} repo={r[0]}: {exc}")
             out[str(r[0])] = meta
         engine_ready = analysis_engine_ready()
-        # 只有 queued/running 需要执行事实；其余台账状态在 _display_ai_meta 直接返回。
         pending = {repo_key: meta for repo_key, meta in out.items()
                    if str(meta.get("status") or "").strip().lower() in ("queued", "running")}
         states = analysis_execution_states(str(org_id), list(pending)) if pending else {}
@@ -1406,7 +1291,7 @@ def _ai_status_map(org_id: str) -> dict[str, dict]:
                                               else states.get(repo_key)),
                              has_result=has_result.get(repo_key, False))
         return out
-    except Exception as exc:  # noqa: BLE001 - 缺表/分库时退回纯地图视图
+    except Exception as exc:
         log.debug(f"org_repo_map ai status unavailable org={org_id}: {exc}")
         return {}
 
@@ -1419,14 +1304,12 @@ def _repo_summary_path(repo_key: str) -> str:
 
 
 def _repo_file_url(repo_key: str, path: str, ref: str) -> str:
-    """仓库内文件的浏览器可访问地址（平台卡 host/dialect 驱动，见 repo_web_urls）。"""
     from src.domains.mgmt import repo_web_urls
 
     return repo_web_urls.file_url(repo_key, path, ref)
 
 
 def _summary_file_meta(org_id: str) -> dict:
-    """汇总文件的分支/路径/URL（前端按钮直接可用）。"""
     from src.domains.mgmt.org_context_repo import ORG_REPO_COMBINED_BRANCH
 
     org = get_org(str(org_id)) or {}
@@ -1452,7 +1335,6 @@ _SUMMARY_STATUS_LABELS = {
 
 
 def _build_repo_map_summary(org_id: str, data: dict) -> dict:
-    """基于已加载的地图数据渲染汇总总结（避免重复读库）。"""
     org = get_org(str(org_id)) or {}
     repos = data.get("repos") or []
     counts = data.get("summary") or {}
@@ -1533,12 +1415,10 @@ def _build_repo_map_summary(org_id: str, data: dict) -> dict:
 
 
 def repo_map_summary(org_id: str) -> dict:
-    """所有关联仓库的汇总总结（UI 卡片与组织仓库 MD 共用同一份渲染）。"""
     return _build_repo_map_summary(str(org_id), list_repo_map(str(org_id)))
 
 
 def list_repo_map(org_id: str) -> dict:
-    """全量视图：组织关联仓库 + 地图状态（未分析的也返回）。"""
     from src.domains.mgmt.org_context_repo import ORG_REPO_COMBINED_BRANCH
 
     maps = {m["repo_key"]: m for m in list_maps(org_id)}
@@ -1548,7 +1428,6 @@ def list_repo_map(org_id: str) -> dict:
     out = []
     for row in list_org_repos(org_id) or []:
         if row.get("is_org_repo"):
-            # 组织仓库不进入仓库地图（只做编排/镜像，不接收产品下派）。
             continue
         key = str(row.get("repo_key") or "")
         m = maps.get(key) or {}
@@ -1592,7 +1471,6 @@ def list_repo_map(org_id: str) -> dict:
 
 
 def repo_map_markdown_files(org_id: str) -> dict[str, str]:
-    """给 org-context 同步使用的 repo-map 镜像文件。"""
     data = list_repo_map(org_id)
     files: dict[str, str] = {}
     summary = _build_repo_map_summary(org_id, data)
@@ -1653,11 +1531,6 @@ def repo_map_markdown_files(org_id: str) -> dict[str, str]:
 
 
 def _query_tokens(query: str) -> list[str]:
-    """需求文本 -> 召回 token。
-
-    中文按 2/3/4 字滑窗生成 n-gram（解决「用户登录接口」匹配不到 keyword
-    「登录」的问题），英文按单词；同时保留完整中文短语。输出做去重和噪音过滤。
-    """
     text = str(query or "")
     result: list[str] = []
     seen: set[str] = set()
@@ -1685,13 +1558,6 @@ def _query_tokens(query: str) -> list[str]:
 
 
 def recall_targets(org_id: str, query: str, *, limit: int = 3) -> dict:
-    """按仓库地图召回目标仓库（全自动派发用）。
-
-    规则：purpose/domains/keywords/interfaces 命中打分，取 top-N；组织仓库本身不参与
-    产品任务召回。低于 ``ORG_REPO_MAP_MIN_SCORE`` 的候选不返回；无命中时按
-    ``ORG_REPO_MAP_FALLBACK`` 决定：none（默认，返回空并标记 needs_review）/
-    top1（只回落最高置信度仓库）/ all（旧行为，回落全部关联仓库）。
-    """
     try:
         limit = max(1, min(int(limit or DEFAULT_RECALL_LIMIT), 20))
     except (TypeError, ValueError):
@@ -1700,8 +1566,6 @@ def recall_targets(org_id: str, query: str, *, limit: int = 3) -> dict:
     ai_profiles = _ai_status_map(org_id)
     repos = [r for r in (list_org_repos(org_id) or []) if r.get("repo_key")]
     candidates = []
-    # “不涉及/不负责/排除”后面的是负向约束：不参与正向命中，也不触发 not_owns 排除，
-    # 否则「不涉及 CSV 报表」会把所有 not_owns 含 CSV 的仓库全部误伤。
     _neg_phrases = re.findall(
         r"(?:不涉及|不负责|不需要|不含|排除)([^。；;\n]*)", str(query or ""))
     _neg_tokens = set(_query_tokens(" ".join(_neg_phrases)))

@@ -10,7 +10,7 @@ groups:
     rules:
       # 任务卡住：running 超 30 分钟
       - alert: GrapeTaskStuck
-        expr: grape_task_stuck > 0
+        expr: max by (source)(grape_task_stuck) > 0
         for: 5m
         labels:
           severity: warning
@@ -177,7 +177,7 @@ groups:
       # Issue #7799 C-tier guard: overview list route p95 and materialized summary scan rows.
       # The list route used to scan all PR subscription events (with payload) per cold miss;
       # these alerts surface latency or full-scan regression before the P1 repeats.
-      # Threshold rationale: docs/issue-7789/numeric-basis.md (B2).
+      # Threshold rationale: B2.
       - alert: GrapeIssueListP95High
         expr: |
           histogram_quantile(0.95,
@@ -238,13 +238,13 @@ groups:
 
       # 队列积压
       - alert: GrapeTaskQueueBacklog
-        expr: grape_task_queued > 10
+        expr: sum(max by (source)(grape_task_queued)) > 10
         for: 10m
         labels:
           severity: warning
         annotations:
           summary: "Task queue backlog"
-          description: "{{ $value }} tasks queued for more than 10 minutes."
+          description: "{{ $value }} tasks queued in total across all agent types (sources) for more than 10 minutes."
 
       # Issue #4449：云沙箱建箱失败 5 分钟内同 reason+provider ≥2 次（与应用内
       # seed 规则 sandbox_setup_failed 同阈值/同窗口）。容量类失败会被退避重试吸收，
@@ -928,6 +928,15 @@ groups:
           summary: "Background db_lock hold exceeded budget (owner={{ $labels.owner }})"
           description: "A background task has exceeded DB_LOCK_HOLD_MAX_S in the last 10 minutes. The owner label is now bg:<job>#<slot> (Issue #4458); correlate the `db_lock hold max exceeded` / `db_lock watchdog` ERROR logs for owner_kind/holder_stack, and check whether the task should use segmented locking (segmented_hold). See Issue #4458."
 
+      - alert: GrapeDbLockHeldOverSLO
+        expr: sum by (owner) (increase(grape_db_lock_watchdog_events_total[10m])) >= 6
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "db_lock held beyond the 5-minute SLO (owner={{ $labels.owner }})"
+          description: "The db_lock watchdog has reported owner={{ $labels.owner }} for roughly 6+ minutes (dedup window 60s per owner). Correlate `db_lock watchdog` ERROR logs — the report carries locks/waiting_on so a holder that is also a waiter means a likely deadlock participant; deadlocks require a controlled process restart (they do not self-heal). See Issue #6711."
+
       # Issue #4458 C 组：/webhook/gitcode 5xx 率（重启窗口 20 次 500 的入口）。
       # 5xx 现在必带 exc_type/repr/request_id/截断堆栈，并写 inbox last_error/attempts。
       - alert: GrapeWebhookGitcode5xx
@@ -997,6 +1006,15 @@ groups:
           summary: "obs_trace_stamp background loop is failing"
           description: "The obs_trace_stamp loop has been incrementing grape_obs_loop_failures_total for 5 minutes; historical tasks are not getting trace ids backfilled. Check /api/admin/obs/loops for loop=obs_trace_stamp."
 
+      - alert: GrapeObsLogPatrolLoopFailing
+        expr: sum(increase(grape_obs_loop_failures_total{loop="obs_log_patrol"}[15m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "obs_log_patrol loop is failing"
+          description: "The obs_log_patrol loop has been incrementing grape_obs_loop_failures_total for 5 minutes; log signature snapshots are not being recorded. Check /api/admin/obs/loops for loop=obs_log_patrol and grape_obs_log_signature_patrol_runs_total{result=\"error\"}."
+
       # Issue #4336：rollup 读侧不可用（跨域进程缺 DSN，或 owner 连接失败）。
       # 此时读侧必须显式降级/告警，而不是返回静默空序列。
       - alert: GrapeObsRollupUnavailable
@@ -1048,7 +1066,7 @@ groups:
           severity: warning
         annotations:
           summary: "Task completed without handoff (compensation failed or disabled)"
-          description: "At least one task in the last hour completed without handing off and the automatic compensation did not succeed (result=failed), found no managed identity (no_identity), or was switched off (disabled, meta handoff:auto_compensate=0). Successful compensation/idempotent hits are not counted here; use the in-app completed_no_handoff rule for repo-level attribution. See Issue #5484."
+          description: "Completion-time automatic downstream compensation is NOT implemented on the current mainline (no writer feeds this metric); the actual fallback is a one-shot resume of the original session. Self-healed tasks (HANDOFF_RECOVERED written by complete_task) are excluded from the in-app completed_no_handoff rule, which remains the authoritative repo-level signal for true broken chains (resume skipped/failed or no managed identity). See Issues #5484 and #7026."
 
       # Issue #6742：非幂等写读相位超时 → 写结果不可判定（不是普通读超时）。
       # remote_timeout 只说明没读到响应；本指标说明请求可能已落库，需回读目标表对账。
@@ -1262,40 +1280,6 @@ groups:
           summary: "GSB selftest failing for {{ $labels.service }}"
           description: "The GSB selftest probe for service {{ $labels.service }} keeps failing, so the service bus cannot reach it. Look for `GSB candidates exhausted` / `GSB candidates suppressed` events for service={{ $labels.service }}, check the service registry (grape_t_gsb_service_registry) for live instances, and read the gsb_selftest field of /health on each instance. See Issue #7535."
 
-  - name: grape-context
-    # Thresholds are zero-tolerance (>0) because any scan error or publish failure is
-    # actionable; the 10m evaluation window is a placeholder <undecided: production
-    # error-rate baseline and alert-noise measurement>.
-    rules:
-      - alert: GrapeContextDueScanError
-        expr: increase(grape_context_due_scan_total{result="error"}[10m]) > 0
-        labels:
-          severity: warning
-        annotations:
-          summary: "grape-context due scan errors"
-          description: "{{ $value }} grape-context due scan rounds failed in the last 10 minutes. Check mgmt logs for 'grape-context due scan failed' (sanitized error) and queue/DB availability."
-      - alert: GrapeContextPublishFailure
-        expr: sum by (outcome) (increase(grape_context_publish_total{outcome=~"failure|conflict"}[10m])) > 0
-        labels:
-          severity: warning
-        annotations:
-          summary: "grape-context publish failure ({{ $labels.outcome }})"
-          description: "{{ $value }} grape-context publish attempts ended with outcome={{ $labels.outcome }} in the last 10 minutes. Check target publish_state/last_error, VCS merge/API availability, and rolling branch lock contention."
-      - alert: GrapeContextScanTimeLimited
-        expr: increase(grape_context_due_scan_total{result="time_limited"}[10m]) > 0
-        labels:
-          severity: info
-        annotations:
-          summary: "grape-context due scan hit its time budget"
-          description: "A due scan stopped claiming new work after scan_time_limit_seconds. Raise the limit or inspect queue backlog and extractor latency."
-      - alert: GrapeContextWebhookPurgeFailed
-        expr: increase(grape_context_webhook_purge_total{result="failed"}[10m]) > 0
-        labels:
-          severity: warning
-        annotations:
-          summary: "grape-context webhook inbox purge failed"
-          description: "Consumed webhook inbox rows could not be purged in the last 10 minutes. Check mgmt logs for 'grape-context webhook inbox purge failed' and database delete permissions/locks; failed purges let the dedupe table grow."
-
   - name: grape-authz
     # A13：authz 判定链路可观测告警。阈值均为零容忍/占位，生产基线测量后按实测调整。
     rules:
@@ -1307,3 +1291,66 @@ groups:
         annotations:
           summary: "authz decision log writes failed (result={{ $labels.result }})"
           description: "{{ $value }} authz decision log insert(s) failed in the last 10 minutes. Check grape_t_auth_decision_log table availability and mgmt DB connectivity; failures break the append-only decision audit trail."
+
+  - name: grape-context
+    rules:
+      - alert: GrapeContextDueScanErrors
+        expr: increase(grape_context_due_scan_total{result="error"}[10m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "context scheduler due scans failing"
+          description: "{{ $value }} context due scan round(s) failed in the last 10 minutes. Check mgmt logs for 'context due scan failed' and the t_context_* tables plus mgmt DB connectivity; failed scans stall webhook delivery and issue context production."
+      - alert: GrapeContextPublishFailures
+        expr: sum by (outcome) (increase(grape_context_publish_total{outcome=~"conflict|invalid|denied"}[10m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "context publish failed (outcome={{ $labels.outcome }})"
+          description: "{{ $value }} context publish attempt(s) ended with outcome={{ $labels.outcome }} in the last 10 minutes. Check t_context_audit for refused/conflicted/invalid entries, approval state on gated operations, and concurrent writers on the same scope."
+      - alert: GrapeContextJobBacklog
+        expr: max by (queue) (grape_context_queue_depth{queue="job"}) > 100
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "context job backlog growing (queue={{ $labels.queue }})"
+          description: "{{ $value }} context jobs are waiting in the scheduling queue for 15 minutes or more. Check webhook volume, extractor latency, scheduler loop health, and lease reclaim; inspect t_context_job states and last_error."
+      - alert: GrapeContextDeliveryBacklog
+        expr: max by (queue) (grape_context_queue_depth{queue="delivery"}) > 100
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "context webhook delivery backlog growing (queue={{ $labels.queue }})"
+          description: "{{ $value }} context webhook deliveries are waiting in the inbox for 15 minutes or more. Check event-to-mgmt ingress, scheduler deliveries consumption, and t_context_delivery last_error."
+      - alert: GrapeContextPurgeFailures
+        expr: increase(grape_context_purge_total{result="failed"}[1h]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "context maintenance purge failed"
+          description: "Context maintenance purge failed in the last hour. Terminal t_context_job/t_context_delivery rows and orphaned content will accumulate; check mgmt logs for purge errors and table locks."
+
+  - name: grape-node-memory
+    rules:
+      - alert: GrapeNodeMemAvailableLow
+        expr: (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) < 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Node {{ $labels.instance }} MemAvailable below 5%"
+          description: "Available memory on {{ $labels.instance }} stayed below 5% of MemTotal for 10 minutes. Check the worker concurrency (agent_runtimes.max_concurrent vs host MemTotal) and any OOM kills via `dmesg -T | grep -i -E 'oom|killed process'`. See Issue #4515."
+
+      - alert: GrapeNodeExporterScrapeSlow
+        expr: scrape_duration_seconds{job=~".*node.*"} >= 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Node exporter scrape on {{ $labels.instance }} is slow ({{ $value }}s)"
+          description: "node_exporter scrape duration on {{ $labels.instance }} has been at or above 10s for 5 minutes, which usually means the host is thrashing under memory pressure and monitoring is about to lose the node (up=0). Free memory or lower worker concurrency. See Issue #4515."

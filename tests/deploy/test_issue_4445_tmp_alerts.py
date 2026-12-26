@@ -1,9 +1,3 @@
-"""Issue #4445：/tmp 水位告警的数据通路门禁。
-
-远端 worker 上没有 prometheus_client、agent 进程也没有 /metrics —— 节点序列只能由心跳
-落库后由控制面采样（grape_node_tmp_*）。若告警继续只写 grape_tmpfs_used_ratio，
-远端节点会「永远不触发」，因此这里钉住两条通路各自的规则。
-"""
 from pathlib import Path
 
 import yaml

@@ -1,4 +1,3 @@
-"""飞书出站测试 —— update_multi 坑断言（Issue #742 §7.6 / multica 陷阱 1）。"""
 import asyncio
 
 from src.domains.runtime.im.adapters.feishu.outbound import FeishuSender, _wants_card
@@ -26,7 +25,6 @@ def test_markdown_goes_card_plain_goes_text():
 
 
 def test_update_multi_always_true_for_card():
-    """流式/多段更新必须 update_multi=True，否则静默 no-op（陷阱守卫）。"""
     seen = {}
 
     def reply_card(chat_id, content, update_multi=False):

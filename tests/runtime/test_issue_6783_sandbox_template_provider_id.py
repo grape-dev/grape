@@ -1,10 +1,3 @@
-"""Issue #6783 回归：模板候选返回的平台名必须经 provider_id 解析。
-
-``sandbox_template_candidates`` 改取 ``provider_id`` 后，元组第二列不再是平台名。
-消费方若继续把它当平台名返回，``manager._select_cloud_provider`` 会拿 provider_id
-去 registry 查找而判不可用——本用例锁住「经 sandbox_provider_platform 解析后返回
-platform」这一点。
-"""
 from __future__ import annotations
 
 import contextlib

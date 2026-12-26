@@ -1,14 +1,4 @@
 #!/usr/bin/env python3
-"""Issue #5430 证据链②（C1/B1 回归）：存量口径行为不变。
-
-运行：`python3 evidence/p02/repro2.py`（退出码 0 = 全绿）
-
-断言（修复前后都应通过 = 零回退）：
-1. 仅含 B1 `manifest.json` 的包上传 200，`manifest_derived=false`；
-2. A1+B1 双清单包上传 200，**显式 B1 优先**（version/category/display_name/capabilities 取自 B1）；
-3. 注册表/C1 形态 install（`{key,label,required}` / `{skill_name,...}`）200，读回原样；
-4. 两种清单均缺 → 仍 400 `PLUGIN_MANIFEST_MISSING`（不因兼容层放宽）。
-"""
 import json
 import sys
 
@@ -53,7 +43,6 @@ def main() -> int:
     ev = Evidence("Issue #5430 证据②：B1/C1 存量口径回归不破")
     client, headers, _fake, ctx = make_client()
     try:
-        # 1) 仅 B1
         r1 = upload(client, headers, "ev5430-b1-only", zip_package("ev5430-b1-only", {
             "manifest.json": json.dumps(B1_MANIFEST, ensure_ascii=False)}))
         ev.check("仅 B1 上传 200", r1.status_code == 200,
@@ -67,7 +56,6 @@ def main() -> int:
                  f"{m1.get('version')} / {m1.get('category')}")
         ev.check("仅 B1 详情无 entry（不凭空派生）", "entry" not in m1, f"entry={m1.get('entry')!r}")
 
-        # 2) A1 + B1 双清单 → B1 优先
         r2 = upload(client, headers, "ev5430-both", zip_package("ev5430-both", {
             "plugin.json": json.dumps(A1_SIDE, ensure_ascii=False),
             "manifest.json": json.dumps(B1_SIDE, ensure_ascii=False)}))
@@ -87,7 +75,6 @@ def main() -> int:
                  and m2.get("capabilities", {}).get("tools") == ["b1_cmd"],
                  f"entry={m2.get('entry')!r} tools={m2.get('capabilities', {}).get('tools')!r}")
 
-        # 3) C1/注册表形态 install 原样
         body = {
             "name": "ev5430-c1-install",
             "version": "1.0.0",
@@ -109,7 +96,6 @@ def main() -> int:
                       "description": "d", "agent_type": "coding"}],
                  f"bundled_skills={d3.get('bundled_skills')!r}")
 
-        # 4) 两种清单均缺 → 仍 400
         r4 = upload(client, headers, "ev5430-none", zip_package("ev5430-none", {
             "README.md": "# none"}))
         code = (r4.json().get("detail") or {}).get("error_code") if r4.status_code == 400 else ""

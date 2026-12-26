@@ -1,13 +1,3 @@
-"""Issue #2508：终态 a2a 事件投递去重、重派 token 重签、认证错误三类细分。
-
-覆盖验收标准：
-- completed/cancelled 事件再次投递时静默跳过并写 terminal_event_replay 审计；
-- 关联任务终态（事件仍 running）同样命中双检；
-- failed 事件保持现有重试语义（不被终态去重复核拦截）；
-- 人工重派 reissue 标记可放行；
-- 人工重派后任务 token 失效时经 sync 重签新 tk_；
-- 401 认证失败可区分 TOKEN_REVOKED_OR_TASK_FINISHED / SNAPSHOT_EXPIRED / MISSING_TOKEN。
-"""
 import json
 import uuid
 
@@ -167,7 +157,6 @@ def test_redispatch_reissues_expired_task_token():
 
 
 def test_timeout_failed_task_keeps_retry_semantics():
-    """Spec A：timeout_failed 属可重试失败终态，不得被终态去重拦截。"""
     _clean()
     seq = _seed_event(status="running")
     _seed_task("t_i2508timeout", seq, "timeout_failed")
@@ -175,7 +164,6 @@ def test_timeout_failed_task_keeps_retry_semantics():
 
 
 def test_blocked_task_keeps_retry_semantics():
-    """Issue #4412：blocked 属「修复后重试」终态，不得被终态去重拦截重投。"""
     _clean()
     seq = _seed_event(status="running")
     _seed_task("t_i2508blocked", seq, "blocked")
@@ -183,7 +171,6 @@ def test_blocked_task_keeps_retry_semantics():
 
 
 def test_queue_drain_not_cancelled_by_unrelated_terminal_event():
-    """Spec C：排队 drain 不再做恒不命中的终态判定；同 repo 更早终态事件不影响补派。"""
     _clean()
     _seed_event(status="completed", payload={
         "issue_number": "6401", "fingerprint": "fp-earlier",
@@ -208,7 +195,6 @@ def test_queue_drain_not_cancelled_by_unrelated_terminal_event():
 
 
 def test_failed_redispatch_does_not_leave_reissue_marker():
-    """Spec B：重派在校验阶段失败（如自循环拦截 409）不得残留 __reissue。"""
     _clean()
     from src.domains.runtime.event_store import append_skipped_event
     seq = _seed_event(status="failed", payload={"issue_number": "6401"})
@@ -227,7 +213,6 @@ def test_failed_redispatch_does_not_leave_reissue_marker():
 
 
 def test_guarded_creation_then_terminal_idempotency_lookup():
-    """Spec D/Standards 7：guarded 创建路径落库的幂等键可被终态双检命中。"""
     _clean()
     from src.api.a2a_dispatch_guard import append_guarded_a2a_event
     kind, seq = append_guarded_a2a_event(

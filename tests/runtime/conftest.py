@@ -1,9 +1,3 @@
-"""tests/runtime 共享 fixture。
-
-Issue #4347：runtime 鉴权失败预算是进程级单例，TestClient 默认来源 IP 均为
-"testclient"——整套件同 IP 失败会跨用例累计、误触发 429/封禁殃及无关用例。
-每条用例前后重置计数器，保证既有 401 语义用例不受影响。
-"""
 import pytest
 
 from src.domains.runtime.routes.auth_failure_budget import auth_failure_gate
@@ -18,17 +12,9 @@ def _reset_auth_failure_budget():
 
 @pytest.fixture(autouse=True)
 def _never_drive_real_systemd(monkeypatch):
-    """测试不得执行真实 systemctl。
-
-    worker 的退役路径按 /proc/self/cgroup 解析自己的 unit；在 systemd 下跑 pytest
-    时解析到的是**跑测试的那个 unit**（实测把 hermes-gateway 自己 disable --now
-    了）。漏 mock 的用例应该在这里失败，而不是把宿主服务停掉——除了 systemctl
-    其余 subprocess 调用原样放行。
-    """
 
     class _RealSystemdForbidden(BaseException):
-        """BaseException：retire_unit 对 subprocess 失败只 catch Exception（best-effort），
-        用 Exception 会被它吞成「self-retire failed」日志，测试静默绿灯。"""
+        pass
 
     import subprocess as _subprocess
     from src.domains.runtime.engine import worker_retire
@@ -48,13 +34,6 @@ def _never_drive_real_systemd(monkeypatch):
 
 @pytest.fixture
 def patch_dispatch(monkeypatch):
-    """把 ``run_a2a_dispatch`` 的引擎/入队重活替换为可控假派发。
-
-    817/6227/6671/7290 的派发用例共用同一脚手架，避免每个文件各抄一份。默认把
-    ``apply_a2a_sha_authority`` 也替换为 no-op；``stub_apply=False`` 保留真实 apply，
-    用于 Issue #7290「解析失败→unresolved 阻断、重新解析→放行」的集成路径（用例只需
-    替换其内部解析器，让 apply 真正把快照/标记写回 payload）。
-    """
 
     def _patch(*, enqueued=None, stub_apply=True, task_id="t_fake_dispatch"):
         import src.domains.runtime.a2a_dispatch as ad
@@ -103,12 +82,6 @@ def patch_dispatch(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _ample_session_tmpdir_space(monkeypatch):
-    """声明目录空间预检默认视为充足。
-
-    `ensure_session_tmpdir` 按剩余空间/占用率判定候选目录，真实 `disk_usage` 在容量小
-    或水位高的 CI 上会把用例推进回退链而误红。验证空间回退的用例自行覆盖
-    `_disk_usage`。
-    """
     from types import SimpleNamespace
 
     from src.domains.runtime.engine import session_tmpdir

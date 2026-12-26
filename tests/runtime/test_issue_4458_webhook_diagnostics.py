@@ -1,4 +1,3 @@
-"""Issue #4458 C 组：500 可诊断 + webhook inbox last_error/attempts。"""
 from __future__ import annotations
 
 import logging
@@ -11,7 +10,6 @@ from src.api.exception_handlers import exception_log_fields, install_exception_h
 
 
 class EmptyTextError(Exception):
-    """``str(exc) == ""`` 的异常形态（事故现场空文本 500 的回归样本）。"""
 
     def __str__(self):
         return ""
@@ -97,7 +95,6 @@ def test_record_webhook_failure_writes_last_error_and_increments_attempts(inbox)
     assert row is not None
     assert row[0] and "db_lock timeout" in row[0]
     assert int(row[1]) == 1
-    # 不改终态：调用方重试仍走原 claim/finish 流程
     assert row[2] == "pending"
 
 
@@ -113,10 +110,6 @@ def test_record_webhook_failure_truncates_long_error(inbox):
 
 
 def test_record_webhook_failure_inserts_placeholder_row_for_missing_delivery(inbox):
-    """复审 Required-3：行不存在（enqueue 已 rollback / 仓删不入队）也必须落 last_error。
-
-    旧实现是纯 UPDATE → rowcount=0，last_error/attempts 全丢（两条 500 路径的现场）。
-    """
     wi, db = inbox
     res = wi.record_webhook_failure(
         repo_key="gitcode:acme/unknown", provider="gitcode",
@@ -131,7 +124,6 @@ def test_record_webhook_failure_inserts_placeholder_row_for_missing_delivery(inb
 
 
 def test_failure_placeholder_is_not_claimable(inbox):
-    """占位行不是真实投递：不得进入 claim 的可消费状态集合。"""
     import inspect
 
     wi, _db = inbox
@@ -147,7 +139,6 @@ def test_failure_placeholder_is_not_claimable(inbox):
 
 
 def test_upstream_retry_promotes_failure_placeholder_instead_of_swallowing(inbox):
-    """上游重投同一 delivery 时必须入队（旧实现 duplicate=True 会静默吞事件）。"""
     wi, db = inbox
     headers = {"X-GitCode-Delivery": "delivery-promote-1"}
     wi.record_webhook_failure(repo_key="gitcode:acme/promote", provider="gitcode",
@@ -183,7 +174,6 @@ def _read_payload(db, inbox_id):
 
 @pytest.fixture()
 def client(inbox, monkeypatch):
-    """挂载 /webhook/gitcode 的测试应用（托管 token 与 DB 均打桩）。"""
     from src.api.exception_handlers import install_exception_handlers
     from src.domains.runtime.routes import webhook as wh
 
@@ -191,9 +181,6 @@ def client(inbox, monkeypatch):
     app = FastAPI()
     install_exception_handlers(app)
     app.include_router(wh.router)
-    # Issue #3906 起 token 读链由 `_expected_webhook_token` 收敛为 `_webhook_config`
-    # （一次 GSB 读同时取 token 与平台 hook id），mock 目标随读链更新，
-    # 避免基线用例在 #3906 合入后确定性 AttributeError。
     monkeypatch.setattr(wh, "_webhook_config",
                         lambda repo, provider: {"webhook_token": "tok-4458"})
     return TestClient(app, raise_server_exceptions=False), wi, db, wh
@@ -208,7 +195,6 @@ def _gitcode_headers(delivery: str, request_id: str = "") -> dict:
 
 
 def test_enqueue_failure_logs_four_fields_and_records_last_error(client, monkeypatch, caplog):
-    """复审 Required-3：enqueue 失败 500 必须有四项 ERROR 且落库。"""
     caplog.set_level(logging.ERROR)
     c, wi, db, wh = client
 
@@ -237,7 +223,6 @@ def test_enqueue_failure_logs_four_fields_and_records_last_error(client, monkeyp
 
 
 def test_repo_delete_failure_logs_four_fields_and_records_last_error(client, monkeypatch, caplog):
-    """复审 Required-3：仓删失败 500 同样落四项 ERROR 与 last_error/attempts。"""
     caplog.set_level(logging.ERROR)
     c, wi, db, wh = client
     monkeypatch.setattr(wh, "_is_repo_delete_event", lambda header, payload: True)
@@ -263,7 +248,6 @@ def test_repo_delete_failure_logs_four_fields_and_records_last_error(client, mon
 
 
 def test_unhandled_exception_still_reaches_global_handler(client, monkeypatch, caplog):
-    """外层兜底：异常照旧抛给全局处理器（唯一 ERROR 日志来源），同时落库。"""
     caplog.set_level(logging.ERROR)
     c, wi, db, wh = client
 

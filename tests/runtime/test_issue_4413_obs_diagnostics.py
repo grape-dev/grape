@@ -1,13 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #4413 S1/S2/S3：OBS 失败可诊断性（结构化日志 + 分档 + 读三态）。
-
-验证点：
-  1. `classify_storage_status`：401/403→denied，404/NoSuchKey→missing，5xx/超时→upstream；
-  2. `StorageError` 携带 op/key/status/errorCode/errorMessage/requestId/kind 且 `diagnostics()` 白名单；
-  3. put/get 遇 403/404/500/网络异常：ERROR 日志含 `obs_op_failed op=… key=… status=… errorCode=… requestId=…`；
-  4. `read_object` 三态 + `read_bytes` 兼容签名（None 且不抛）；
-  5. `sanitize_error_text` 剔除 AK/SK/Signature/securityToken 并截断。
-"""
 import logging
 import os
 import sys
@@ -17,21 +7,20 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "test_sessions.db"))
 os.environ.setdefault("OBS_PREFIX", "grape/test")
 
-import pytest  # noqa: E402
+import pytest
 
-from src.domains.runtime.storage import (  # noqa: E402
+from src.domains.runtime.storage import (
     StorageError,
     STORAGE_KIND_DENIED, STORAGE_KIND_ERROR, STORAGE_KIND_MISSING,
     STORAGE_KIND_OK, STORAGE_KIND_UPSTREAM,
     classify_storage_status, sanitize_error_text, storage_error_payload,
 )
-import src.domains.runtime.storage.obs as obs_mod  # noqa: E402
+import src.domains.runtime.storage.obs as obs_mod
 
 LOGGER = "devops-bot"
 
 
 class FakeResp:
-    """esdk-obs-python 响应对象的等价形状（属性 + 响应头）。"""
 
     def __init__(self, status, error_code="", error_message="", request_id="",
                  header=None, body=None):
@@ -73,7 +62,6 @@ class FakeClient:
 
 @pytest.fixture
 def obs_storage(monkeypatch):
-    """构造 ObsStorage，客户端换成 FakeClient（按用例注入响应/异常）。"""
     import src.kernel.config as _cfg
     monkeypatch.setattr(_cfg, "OBS_PREFIX", "grape/test")
 
@@ -93,11 +81,11 @@ class TestClassify:
         (403, "", STORAGE_KIND_DENIED),
         (403, "AccessDenied", STORAGE_KIND_DENIED),
         (404, "", STORAGE_KIND_MISSING),
-        (403, "NoSuchKey", STORAGE_KIND_DENIED),   # 状态码优先：403 不是缺包
+        (403, "NoSuchKey", STORAGE_KIND_DENIED),
         (200, "NoSuchKey", STORAGE_KIND_MISSING),
         (500, "", STORAGE_KIND_UPSTREAM),
         (503, "ServiceUnavailable", STORAGE_KIND_UPSTREAM),
-        (0, "", STORAGE_KIND_UPSTREAM),            # 无 HTTP 响应 = 网络/超时
+        (0, "", STORAGE_KIND_UPSTREAM),
         (None, "", STORAGE_KIND_UPSTREAM),
         (409, "", STORAGE_KIND_ERROR),
         (200, "", STORAGE_KIND_ERROR),
@@ -120,7 +108,6 @@ class TestStorageErrorContract:
                         "requestId": "rid-1"}
 
     def test_legacy_positional_construction_still_works(self):
-        """存量 `StorageError("…")` 调用不改：首参仍是 message。"""
         err = StorageError("legacy message")
         assert str(err) == "legacy message"
         assert err.status == 0 and err.kind == ""
@@ -153,7 +140,6 @@ class TestWriteFailureDiagnostics:
         for token in ("op=put", "key=skills/custom/8/demo/demo.zip", "status=403",
                       "kind=denied", "errorCode=AccessDenied", "requestId=rid-403"):
             assert token in line, f"{token} missing in: {line}"
-        # ERROR 级（denied 属非预期失败）
         assert any(r.levelno == logging.ERROR and "obs_op_failed" in r.getMessage()
                    for r in caplog.records)
 
@@ -195,9 +181,7 @@ class TestReadTriState:
         data, kind, detail = s.read_object("k")
         assert data is None and kind == STORAGE_KIND_MISSING
         assert detail["status"] == 404 and detail["requestId"] == "rid-404"
-        # 兼容签名：bytes | None，不抛
         assert s.read_bytes("k") is None
-        # 404 是存在性探针常态：不升 ERROR（避免刷屏），但字段仍可查
         assert not any(r.levelno == logging.ERROR and "obs_op_failed" in r.getMessage()
                        for r in caplog.records)
 
@@ -217,7 +201,6 @@ class TestReadTriState:
         assert detail["status"] == 503
 
     def test_2xx_without_body_is_upstream_not_missing(self, obs_storage):
-        """2xx 但无可读 body 不得当 missing（否则会误报缺包诱导重传）。"""
         s = obs_storage(FakeResp(200, body={}))
         data, kind, _detail = s.read_object("k")
         assert data is None and kind == STORAGE_KIND_UPSTREAM

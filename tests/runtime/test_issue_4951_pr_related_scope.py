@@ -1,5 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #4951：PR 正文提及无关 #N 不得静默越界关联，也不得进入合入关闭集合。"""
 from __future__ import annotations
 
 from src.domains.runtime import pr_issue_auto_close as pac
@@ -66,7 +64,6 @@ def test_close_scope_keeps_explicit_related_only(monkeypatch):
         auto_close_issues=True)
     api.create_pull(owner="test", repo="i4951", body=body,
                     user={"id": "u", "username": "bot"}, p="gitcode")
-    # 关联全集仍含正文提及，但关闭集合只登记显式关联。
     assert captured["payload"]["inner_issue_nums"] == "test/i4951#325"
     assert captured["payload"]["close_related_issue"] is False
     assert _pending(8) == ["325"]

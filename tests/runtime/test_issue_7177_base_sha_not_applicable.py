@@ -1,13 +1,3 @@
-"""Issue #7177：派发卡片对文档/非代码类单写 target_base_sha_not_applicable。
-
-覆盖：
-1. 适用判据以卡片目标 agent 为主、真实 PR 锚点为辅；
-2. 非代码卡派发写 not_applicable 并清空继承的 unresolved/error；
-3. not_applicable 解析入口短路，不进入 open PR / 分支 tip 查询；
-4. 代码卡解析零回退；
-5. 卡片文案三态渲染与事件回显；
-6. 契约：not_applicable 与 unresolved/error 互斥。
-"""
 from __future__ import annotations
 
 import json
@@ -62,7 +52,6 @@ def test_apply_document_card_writes_not_applicable_and_clears_inherited(monkeypa
     assert fields["target_base_sha_unresolved"] is False
     assert fields["target_base_sha_error"] == ""
     assert fields["target_base_sha"] == ""
-    # 继承标记在卡片 payload 上被显式清除
     assert payload["target_base_sha_unresolved"] is False
     assert payload["target_base_sha_error"] == ""
     assert payload["target_base_sha"] == ""

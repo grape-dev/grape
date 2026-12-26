@@ -1,13 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #7247：a2a handoff 派发异常分支回显已创建事件的 seq 与 failure_info。
-
-验收点：
-- 派发阶段抛异常时响应保留 event_seq（不再退化为 seq=0）；
-- 回显 events.failure_info 六字段：error_type / error_code / retryable /
-  manual_redispatch_required / failed_node / suggested_command；
-- dispatch_outcome 区分 dispatched_failed 与 not_dispatched；
-- suggested_command 是可直接执行的重派入口。
-"""
 import json
 from unittest.mock import patch
 
@@ -100,7 +90,6 @@ def _setup(monkeypatch):
 
 
 def test_dispatch_exception_echoes_event_seq_and_failure_info():
-    """派发启动异常：响应带 event_seq + failure_info 六字段 + 可执行重派命令。"""
     from fastapi.testclient import TestClient
     from src.api.main import app
 
@@ -138,7 +127,6 @@ def test_dispatch_exception_echoes_event_seq_and_failure_info():
 
 
 def test_no_created_event_reports_not_dispatched():
-    """未创建事件（派发结果 seq=0）→ dispatch_outcome=not_dispatched，无 event_seq。"""
     from src.domains.runtime.routes.webhook import _augment_a2a_dispatch_response
 
     out = _augment_a2a_dispatch_response(
@@ -150,7 +138,6 @@ def test_no_created_event_reports_not_dispatched():
 
 
 def test_startup_exception_before_event_returns_failed_not_dispatched():
-    """事件创建前抛启动异常（seq=0）仍回 failed + not_dispatched，不得退化为 ok。"""
     from fastapi.testclient import TestClient
     from src.api.main import app
 
@@ -167,7 +154,6 @@ def test_startup_exception_before_event_returns_failed_not_dispatched():
     assert "event_seq" not in body and "event" not in body, body
 
 def test_no_engine_failure_echoes_failure_info_with_redispatch_command():
-    """非启动异常路径（no-engine，走 _dispatch_fail_diag）：failure_info 六字段齐全。"""
     from fastapi.testclient import TestClient
     from src.api.main import app
 

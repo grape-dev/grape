@@ -1,12 +1,3 @@
-"""authz 能力覆盖门禁：PEP 里用到的能力码必须在目录种子里存在。
-
-只扫「守卫调用」出现的字面量，不做语义猜测：
-- guard_repo(... "repo.x.y") / guard_scope(... "self.x.y")
-- _capability_guard(... "repo.x.y")
-- capability_v2="repo.x.y"
-
-退出码 0=全绿；1=有码没登记（上线会 UNKNOWN_CAPABILITY）。
-"""
 
 from __future__ import annotations
 

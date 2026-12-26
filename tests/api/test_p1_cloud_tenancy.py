@@ -1,13 +1,9 @@
-"""P1-4 2026-12-19：cloud sandboxes 租户隔离 + check_repo_access 收窄。
-
-并入 p1_round1_b：用户模板列表 published/owner 白名单 + provider configs owner 过滤与掩码。"""
 import pytest
 from fastapi import HTTPException
 
 from src.api import deps
 from src.domains.runtime.routes import runtime as rr
 
-# 合并导入（来自并入的同族测试文件）
 import json
 
 from datetime import datetime, timezone
@@ -29,9 +25,6 @@ def _api_key_user():
             "token_type": "grape_", "is_admin": 0}
 
 
-# ---------------------------------------------------------------------------
-# check_repo_access：API Key 必须走 managed_repos
-# ---------------------------------------------------------------------------
 
 def test_api_key_cross_repo_denied(monkeypatch):
     monkeypatch.setattr(deps, "is_worker_session", lambda u: False)
@@ -42,12 +35,10 @@ def test_api_key_cross_repo_denied(monkeypatch):
     with pytest.raises(HTTPException) as ei:
         deps.check_repo_access(_api_key_user(), "gitcode:bob/victim")
     assert ei.value.status_code == 403
-    # 稳定错误码：客户端据此区分「API Key 未被托管到该仓」与能力/托管态问题。
     assert ei.value.detail.get("error_code") == "API_KEY_REPO_NOT_MANAGED"
 
 
 def test_api_key_cross_repo_denied_in_shadow_mode(monkeypatch):
-    """off/shadow 档位同样不放行：缺能力绑定不再是 fail-open 的理由。"""
     monkeypatch.setenv("GRAPE_AUTHZ_MODE", "shadow")
     monkeypatch.setattr(deps, "is_worker_session", lambda u: False)
     monkeypatch.setattr(deps.user_db, "get_managed_repos",
@@ -61,7 +52,6 @@ def test_api_key_cross_repo_denied_in_shadow_mode(monkeypatch):
 
 
 def test_api_key_capability_does_not_bypass_managed_repos(monkeypatch):
-    """有路由能力绑定也不能越过 managed_repos：归属是读闸门的第一层。"""
     from src.api.authz_context import set_current, reset_current
     monkeypatch.setattr(deps, "is_worker_session", lambda u: False)
     monkeypatch.setattr(deps.user_db, "get_managed_repos",
@@ -79,7 +69,6 @@ def test_api_key_capability_does_not_bypass_managed_repos(monkeypatch):
 
 
 def test_login_user_cross_repo_keeps_generic_403(monkeypatch):
-    """登录用户通道保持原口径：403 不带 API Key 的错误码。"""
     monkeypatch.setattr(deps, "is_worker_session", lambda u: False)
     monkeypatch.setattr(deps.user_db, "get_managed_repos", lambda uid: [])
     monkeypatch.setattr(deps._mgmt_pub, "repo_readable_by_membership",
@@ -104,16 +93,10 @@ def test_worker_session_still_exempt(monkeypatch):
     assert deps.check_repo_access({"auth_type": "session_token"}, "gitcode:bob/x") is None
 
 
-# ---------------------------------------------------------------------------
-# 列表：无 repo_key 按 managed_repos 过滤
-# ---------------------------------------------------------------------------
 
 def test_visible_repo_keys_admin_vs_user(monkeypatch):
     assert rr._cloud_sandbox_visible_repo_keys(
         {"id": "a1", "username": "root", "token_type": "admin"}) is None
-    # 认领路径经 src.domains.mgmt.public.get_managed_repos 转发三参到 user.db，
-    # 只 patch 实现层会让 1 参 lambda 在转发处 TypeError 并被 fail-closed 成 []；
-    # 这里 patch 转发入口本身（契约不变，断言不放宽）。
     import src.domains.mgmt.public as mgmt_public
     monkeypatch.setattr(mgmt_public, "get_managed_repos",
                         lambda *a, **k: [{"repo_key": "gitcode:alice/a"},
@@ -154,9 +137,6 @@ def test_list_admin_not_filtered(monkeypatch):
     assert "s.repo_key IN" not in where
 
 
-# ---------------------------------------------------------------------------
-# kill：空 repo_key 非 admin 403；非 provider owner 403；admin 放行
-# ---------------------------------------------------------------------------
 
 def _patch_kill_row(monkeypatch, repo_key="", provider_id="prov-a", state="running"):
     monkeypatch.setattr(
@@ -174,8 +154,6 @@ def test_kill_empty_repo_key_non_admin_denied(monkeypatch):
 
 def test_kill_non_provider_owner_denied(monkeypatch):
     _patch_kill_row(monkeypatch, repo_key="gitcode:alice/a")
-    # kill 是写操作：handler 内 import 的闸门是 check_repo_write_access。
-    # mock 打错成读版本时，真实实现会先抛 403 REPO_* 掩盖 provider 归属判定。
     monkeypatch.setattr(deps, "check_repo_write_access",
                         lambda u, r, *a, **k: None)
     monkeypatch.setattr(rr, "_user_may_manage_provider", lambda user, pid: False)
@@ -192,16 +170,12 @@ def test_kill_admin_empty_repo_key_allowed(monkeypatch):
     assert out["status"] == "already_killed"
 
 def test_cloud_sandbox_routes_registered_on_handlers():
-    """回归：helper 不得插在装饰器与 handler 之间（会把 handler 变成 query/body 参数）。"""
     routes = {getattr(r, "path", ""): getattr(getattr(r, "endpoint", None), "__name__", "")
               for r in rr.router.routes}
     assert routes.get("/api/runtime/cloud-sandboxes") == "runtime_list_cloud_sandboxes"
     assert routes.get("/api/runtime/cloud-sandboxes/{sandbox_id}") == "runtime_kill_cloud_sandbox"
 
 
-# ----------------------------------------------------------------------------
-# 合并自 tests/api/test_p1_round1_b.py（同族用例；函数体未改动）。
-# ----------------------------------------------------------------------------
 
 NOW = datetime.now(timezone.utc).isoformat()
 

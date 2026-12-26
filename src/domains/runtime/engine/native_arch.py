@@ -10,10 +10,6 @@ from collections.abc import Iterable
 
 log = logging.getLogger("devops-bot")
 
-# Issue #7358：原生二进制的架构事实校验。
-# 目录名（linux64 / linux_arm 等）只表达分发意图，不能证明文件本体。运行期一旦
-# 执行到架构不符的二进制，只能拿到退出码 126，看不出是哪一层分发写错了缓存。
-# 校验以 ELF 头 e_machine 为唯一事实依据，不信任路径声明。
 
 ELF_MAGIC = b"\x7fELF"
 ELF_E_MACHINE_OFFSET = 18
@@ -42,7 +38,6 @@ _ARCH_ALIASES = {
     "linux-aarch64": "aarch64",
 }
 
-# 只按名字定点探测浏览器类原生产物，不对 workspace/node_modules 做全树 ELF 扫描。
 NATIVE_BINARY_NAMES = frozenset({
     "chrome",
     "chrome-headless-shell",
@@ -65,41 +60,15 @@ _CACHE_SUBDIRS = (
     "node_modules/puppeteer-core/.local-chromium",
 )
 
-# ---- B2 数值五源（架构守护 MR !4448）：Issue #7358 预检扫描的 3 个上限均为
-# 临时工作值，待决策登记：docs/issue-7358/pending-values.md。 ----
 
-# 目录遍历最大深度。
-# 五源注释（pending-values 登记：docs/issue-7358/pending-values.md）：
-#   1. 取值来源：本批 native_arch.py 新增，非既有配置迁移
-#   2. 上游约束：无——本模块自管
-#   3. 影响面：深于该层数的缓存目录不再被扫描（漏检窗口）
-#   4. 回退路径：env GRAPE_NATIVE_ARCH_SCAN_MAX_DEPTH 可覆盖
-#   5. 定案证据：<undecided: 需要 puppeteer/playwright 缓存目录实际深度分布实测
-#      来收敛（过大扫描耗时放大，过小深嵌套缓存漏检）>
 _SCAN_MAX_DEPTH = int(
-    os.environ.get("GRAPE_NATIVE_ARCH_SCAN_MAX_DEPTH", "8") or 8)  # <undecided: pending-values>
+    os.environ.get("GRAPE_NATIVE_ARCH_SCAN_MAX_DEPTH", "8") or 8)
 
-# 单根遍历的最大目录数（防大依赖树全扫拖垮预检）。
-# 五源注释（pending-values 登记：docs/issue-7358/pending-values.md）：
-#   1. 取值来源：本批 native_arch.py 新增，非既有配置迁移
-#   2. 上游约束：无——本模块自管
-#   3. 影响面：超过该目录数后中止遍历（漏检窗口与预检耗时的权衡）
-#   4. 回退路径：env GRAPE_NATIVE_ARCH_SCAN_MAX_DIRS 可覆盖
-#   5. 定案证据：<undecided: 需要 node_modules 剪枝后实际目录规模分布实测来
-#      收敛（过大预检耗时失控，过小剪枝后仍超限漏检）>
 _SCAN_MAX_DIRS = int(
-    os.environ.get("GRAPE_NATIVE_ARCH_SCAN_MAX_DIRS", "4000") or 4000)  # <undecided: pending-values>
+    os.environ.get("GRAPE_NATIVE_ARCH_SCAN_MAX_DIRS", "4000") or 4000)
 
-# 单轮收集的最大命中文件数。
-# 五源注释（pending-values 登记：docs/issue-7358/pending-values.md）：
-#   1. 取值来源：本批 native_arch.py 新增，非既有配置迁移
-#   2. 上游约束：无——本模块自管
-#   3. 影响面：命中数达上限即停止（极端缓存目录下尾部文件漏检）
-#   4. 回退路径：env GRAPE_NATIVE_ARCH_SCAN_MAX_FILES 可覆盖
-#   5. 定案证据：<undecided: 需要真实缓存中浏览器类二进制数量分布实测来收敛
-#      （过大校验耗时放大，过小多版本缓存尾部漏检）>
 _SCAN_MAX_FILES = int(
-    os.environ.get("GRAPE_NATIVE_ARCH_SCAN_MAX_FILES", "256") or 256)  # <undecided: pending-values>
+    os.environ.get("GRAPE_NATIVE_ARCH_SCAN_MAX_FILES", "256") or 256)
 
 _RELEVANT_DIR_TOKENS = (
     "puppeteer",
@@ -113,7 +82,6 @@ _RELEVANT_DIR_TOKENS = (
 
 
 def normalize_arch(value: str) -> str:
-    """Return the canonical platform name for a ``uname -m`` / directory token."""
     token = str(value or "").strip().lower()
     if not token:
         return ""
@@ -133,7 +101,6 @@ def host_arch() -> str:
 
 
 def cache_arch_tag(arch: str | None = None) -> str:
-    """Cache/distribution directory segment for an architecture."""
     canonical = normalize_arch(arch or "") if arch else host_arch()
     return canonical or "unknown"
 
@@ -155,7 +122,6 @@ def native_framework_cache_dirs(workdir: str, arch: str | None = None) -> dict:
 
 
 def read_elf_arch(path: str) -> str:
-    """Return the ELF architecture declared by ``e_machine`` or ``""`` when unknown."""
     try:
         with open(path, "rb") as fh:
             header = fh.read(ELF_E_MACHINE_OFFSET + 2)
@@ -175,7 +141,6 @@ def read_elf_arch(path: str) -> str:
 
 
 def declared_arch_from_path(path: str) -> str:
-    """Infer the architecture a distribution directory claims from its path tokens."""
     for part in reversed(str(path or "").replace("\\", "/").split("/")):
         canonical = normalize_arch(part)
         if canonical:
@@ -229,16 +194,6 @@ def iter_native_binaries(workdir: str, extra_targets: Iterable[str] | None = Non
                          max_depth: int = _SCAN_MAX_DEPTH,
                          max_dirs: int = _SCAN_MAX_DIRS,
                          max_files: int = _SCAN_MAX_FILES) -> list:
-    """Collect browser binaries from cache roots plus explicit targets.
-
-    ``cache_dirs`` are the roots the browser tooling actually writes to
-    (``PUPPETEER_CACHE_DIR`` / ``PLAYWRIGHT_BROWSERS_PATH``); they are scanned in
-    addition to the default workspace cache locations, so legacy caches are never
-    skipped once the framework roots are redirected. Explicit targets may be files
-    or directories and are resolved relative to ``workdir`` when not absolute.
-    ``node_modules`` is walked with top-level pruning so a large dependency tree is
-    not traversed in full.
-    """
     roots: list = []
     if workdir:
         roots.extend(os.path.join(workdir, sub) for sub in _CACHE_SUBDIRS)
@@ -294,13 +249,6 @@ def scan_native_arch(workdir: str, host: str | None = None,
                      extra_targets: Iterable[str] | None = None,
                      home: str | None = None,
                      cache_dirs: Iterable[str] | None = None) -> dict:
-    """Classify browser binaries by ELF architecture against the host.
-
-    ``mismatches`` are binaries whose ELF arch is not the host arch: they cannot
-    execute and must block. ``declared_anomalies`` are binaries that run on the
-    host but sit in a directory claiming another arch; the directory name is
-    wrong, execution is not, so the caller only warns.
-    """
     out = {"mismatches": [], "declared_anomalies": []}
     expected = normalize_arch(host or "") or host_arch()
     if not expected:
@@ -325,7 +273,6 @@ def scan_native_arch(workdir: str, host: str | None = None,
 
 
 def cleanup_hint(path: str, workdir: str | None = None) -> str:
-    """Shell command that removes the mismatched cache/distribution directory."""
     normalized = str(path or "").replace("\\", "/")
     native_marker = f"/{NATIVE_CACHE_DIRNAME}/"
     if native_marker not in normalized and normalized.startswith(f"{NATIVE_CACHE_DIRNAME}/"):
@@ -350,14 +297,6 @@ def cleanup_hint(path: str, workdir: str | None = None) -> str:
 
 def cleanup_mismatched_cache(cache_root: str, host: str | None = None,
                              remove: bool = True) -> dict:
-    """Remove arch-tagged cache subdirectories that do not match the host arch.
-
-    Cache identity is the directory name (``<arch>`` is the cache contract), so a
-    subdirectory is deleted when its name is a known architecture other than the
-    host. Whether the files inside a correctly-named directory match that tag is
-    the preflight's concern: ``scan_native_arch`` blocks a foreign-ELF binary
-    before execution, so cleanup never has to re-read cache contents.
-    """
     out = {"root": cache_root or "", "hits": [], "removed": []}
     expected = normalize_arch(host or "") or host_arch()
     if not cache_root or not expected or not os.path.isdir(cache_root):

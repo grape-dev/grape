@@ -1,15 +1,3 @@
-"""Issue #6784: terminal task write survives a SQLite write lock.
-
-The direct executor's terminal write retries briefly and, when the lock outlasts
-the retries, is journaled beside the DB file; the sweeper replays it idempotently
-once the lock is gone. Verified here:
-
-1. lock retries then commits without leaving the task running;
-2. a journaled write replays to converge task status, event status and busy slot,
-   and replaying again is a no-op;
-3. a record that keeps failing for a non-lock reason is rewritten as an explicit
-   `blocked` (terminal, not auto-rerun) instead of staying `running`.
-"""
 import sqlite3
 
 import pytest
@@ -126,7 +114,6 @@ def test_locked_write_is_journaled_and_replayed_idempotently(monkeypatch):
     assert _busy() == 0
     assert terminal_writeback.pending() == []
 
-    # Replaying again must not double-release the slot or re-cascade the event.
     again = service.flush_deferred_terminal_writes()
     assert again["replayed"] == 0
     assert _busy() == 0

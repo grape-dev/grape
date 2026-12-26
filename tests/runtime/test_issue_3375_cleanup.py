@@ -1,13 +1,3 @@
-"""Issue #3375 复审补充：PR 维度清扫 / 会话键还原 / 真实 Note Hook 预取 / 常量一致性。
-
-覆盖审查指出的测试缺口：
-1. `cleanup._zombie_issue_dirs` 扫描 `prs/<p>/<agent>` 与 `issues/<n>/pr-<p>/<agent>`；
-2. `cleanup._active_issue_sessions` 把 `::pr<n>` 会话键还原真实 Issue 号；
-3. done-issue 清扫按 `issues/<n>/pr-<p>` 逐个传 pr_number（`_issue_pr_numbers`）；
-4. 真实 GitCode Note Hook（仅 `noteable_iid`/`url`）下 diff 清单预取走 API；
-5. `prompt_builder._PR_EVENT_TYPES` 与 `event_types.ALL_PR_EVENTS` 一致；
-6. `agent._cleanup_task_workdir` 对缺 issue_session_id 的关联 Issue PR 任务按 PR 清理。
-"""
 import os
 import sys
 import time

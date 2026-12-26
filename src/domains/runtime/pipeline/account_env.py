@@ -20,9 +20,6 @@ def task_creator_account(user_id) -> str:
     if not uid:
         return ""
     try:
-        # user_accounts 归 mgmt：语句只留 mgmt public 一份（`user_accounts_*` 这个
-        # 本地兜底句已下线）。失败保留原 fail-open 口径 —— 派生不出创建者就留空并告警，
-        # 不让一次跨域读失败打断 autopilot 任务本身。
         from src.domains.mgmt import public as _mgmt_public_account
         return normalize_account(_mgmt_public_account.user_account_username_by_id_any(uid))
     except Exception as e:
@@ -37,7 +34,7 @@ def owner_account_for_repo(repo_key: str) -> str:
         from src.kernel.repo_key import derive_repo_identity, from_repo_key
         _full, _owner, _name = derive_repo_identity(from_repo_key(repo_key), repo_key)
         return normalize_account(_owner)
-    except Exception as e:  # noqa: BLE001 - 兜底派生失败不得打断派发
+    except Exception as e:
         log.warning(f"ACCOUNT_OWNER_FALLBACK_LOOKUP_FAILED repo_key={repo_key}: {e}")
         return ""
 

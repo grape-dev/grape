@@ -1,9 +1,3 @@
-"""Issue #2270 E2E：需求下派在 coding 节点暂停，子任务全部收口后才触发 QA 聚合。
-
-只读编排层验证：真实 DB + 真实 dispatch 状态机；VCS adapter mock。
-- stream_end 自动交办到 org_dispatch：必须返回 wait_for_dispatch，不落聚合事件；
-- 子任务全部 completed 后 sweep：生成且只生成一条 org_agg 事件（qa 真正出发）。
-"""
 from __future__ import annotations
 
 import pytest
@@ -65,7 +59,6 @@ def test_dispatch_pauses_at_coding_until_all_children_closed(
     dispatch_id = body["dispatch_id"]
     by_repo = {t["repo_key"]: t for t in body["targets"]}
 
-    # 1) 子任务仍在跑：dispatch 节点无交接义务，不建 qa 事件
     from src.domains.runtime import handoff_guard
 
     res = handoff_guard.check_task_handoff({
@@ -79,7 +72,6 @@ def test_dispatch_pauses_at_coding_until_all_children_closed(
     assert res["reason"] == "wait_for_dispatch", res
     assert _aggregate_events(dispatch_id) == [], "子任务未收口不得触发 QA"
 
-    # 2) 所有下派需求收口后 sweep：qa 聚合事件才真正出发，且只发一次
     for key in (TARGET_A_KEY, TARGET_B_KEY):
         e2e.complete_child_issue(key, by_repo[key]["child_issue_number"])
     e2e.sweep()

@@ -1,10 +1,3 @@
-"""Issue #5430 证据脚本公共脚手架（in-process TestClient + 内存存储 + 临时库）。
-
-证据脚本（repro.py / repro2.py）用同一套脚手架做事实测：
-- 进程内 FastAPI TestClient（真实路由/依赖/DB 链路，不走网络）；
-- 内存 StorageBackend 替换对象存储（不触真实 OBS，包内容可回读校验）；
-- 临时 SQLite 库（启动期自动建表），脚本结束清理，不污染仓库 data/。
-"""
 import io
 import os
 import sys
@@ -19,15 +12,14 @@ _TMP_DB_DIR = tempfile.mkdtemp(prefix="issue5430-evidence-")
 os.environ["DEVOPS_DB_PATH"] = os.environ.get(
     "ISSUE5430_DB", os.path.join(_TMP_DB_DIR, "evidence.db"))
 
-from fastapi.testclient import TestClient  # noqa: E402
+from fastapi.testclient import TestClient
 
-from src.api.main import app  # noqa: E402
-from src.domains.runtime.storage import StorageBackend  # noqa: E402
-import src.domains.runtime.storage as storage_mod  # noqa: E402
+from src.api.main import app
+from src.domains.runtime.storage import StorageBackend
+import src.domains.runtime.storage as storage_mod
 
 
 class FakeStorage(StorageBackend):
-    """内存对象存储（与 tests/mgmt/test_plugin_upload.py 同构）。"""
 
     def __init__(self):
         self.objects = {}
@@ -76,7 +68,6 @@ class FakeStorage(StorageBackend):
 
 
 def make_client():
-    """返回 (client, headers, fake_storage)：独立测试账号 + 内存存储。"""
     fake = FakeStorage()
     storage_mod._plugin_test_fake = fake
     storage_mod.get_storage = lambda: fake
@@ -132,7 +123,6 @@ def detail(client, headers, plugin_id):
 
 
 class Evidence:
-    """逐条打印 PASS/FAIL，并在结尾以退出码体现整体结论。"""
 
     def __init__(self, title):
         self.title = title

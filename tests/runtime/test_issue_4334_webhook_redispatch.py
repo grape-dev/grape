@@ -1,10 +1,3 @@
-"""Issue #4334：A2A 入口接入 watchdog 重派守卫的集成测试。
-
-覆盖：
-- qa 通过后的 watchdog 重派被 pipeline 终态短路，并在 event_skipped 真实留痕
-  （issue_id 单井号、reason/detail 可追溯）；
-- qa 打回（completed 但结论不通过）不得被误判终态，coding 返工重派必须放行。
-"""
 from src.kernel.session_manager import db, db_lock
 
 from src.api import watchdog_redispatch_guard as guard
@@ -62,7 +55,6 @@ class TestWebhookRedispatchGuard(A2AGuardTestBase):
         assert data["seq"] > 0
 
     def test_redispatch_mode_only_limit_blocks_nth_and_audits(self):
-        """webhook 落库保留 redispatch_mode 标记：连续重派第 N+1 次被上限拦截留痕。"""
         from src.domains.runtime.event_store import update_event_status
         client = self._setup()
         limit = guard.DEFAULT_REDISPATCH_LIMIT

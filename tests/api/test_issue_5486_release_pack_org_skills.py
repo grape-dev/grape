@@ -1,8 +1,3 @@
-"""Issue #5486 ①：组织技能包必须随 skills 子包进入发布产物。
-
-release_pack 此前只打包 grape-skills 的 skills/，仓库内 .grape/skills/org 未下发，
-部署实例技能目录停在旧快照。锁定 org 三包随 skills 子包一起打包。
-"""
 from __future__ import annotations
 
 import importlib.util

@@ -1,10 +1,3 @@
-"""Issue #7064：GRAPE_GIT_DIR 指向 gitdir 而非 worktree 根，检出校验易误判。
-
-修复口径：装配层把 `GRAPE_GIT_DIR` 与新增的 `GRAPE_WORKTREE_DIR` 都注入为
-worktree 根，并在装配后用 `git -C <工作区> rev-parse --is-inside-work-tree`
-自检；探针 false 但 case 目录仍是有效 worktree 时标 recovered（不判 absent），
-真正不可用才降级为工作区缺失。
-"""
 import os
 import subprocess
 
@@ -68,7 +61,6 @@ def test_writable_session_injects_worktree_root_and_selfcheck_passes(workspace):
     r = _git(["rev-parse", "--is-inside-work-tree"], env["GRAPE_GIT_DIR"])
     assert r.stdout.strip() == "true"
     assert env["GRAPE_GIT_WORKTREE_CHECK"] == "ok"
-    # 真实 gitdir（会话迁移后的 .git-session）仍在 status 中，不与检出根混同。
     assert status["gitdir"] != root
 
 
@@ -79,7 +71,6 @@ def test_selfcheck_recovers_rev_parse_false_but_valid_worktree(workspace):
 
     check = repogit.worktree_checkout_selfcheck(wt, injected_dir=gitdir)
 
-    # 注入 admin gitdir 时探针为 false，但 case 目录本身是有效 worktree → recovered。
     assert check["inside"] is False
     assert check["state"] == "recovered"
     assert check["ok"] is True

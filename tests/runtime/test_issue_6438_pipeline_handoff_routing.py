@@ -1,14 +1,3 @@
-"""Issue #6438：pipeline handoff 服务端路由与跨场景交办一致性。
-
-覆盖 Spec 的三条验收路径：
-1. event 进程部署下 ``POST /api/pipeline/handoff`` 不再裸 405：event app 真实挂载该
-   POST，且入口把 ``target_scene_id`` / ``target_node`` / ``carried_context`` 原样交给
-   a2a handoff（与 ``POST /api/a2a`` 等价，不丢跨场景上下文）；
-2. mgmt 命中时返回结构化、可直接改道的 a2a 指引：405 保留语义，但带字段名
-   （target_scene_id/target_node）、可复制样例（含 carried_context）与替代入口；
-3. mgmt live /openapi.json 与静态落盘契约对齐：``pipeline_handoff`` 命令不再只存在于
-   静态契约、live 契约缺失（否则 CLI ``grape refresh`` 拿不到该命令）。
-"""
 import asyncio
 import json
 import os
@@ -42,7 +31,6 @@ _EVENT_ROUTES_TPL = (
 
 
 def _event_route_pairs():
-    """event 进程真实路由表（子进程装配，避免与 mgmt app 同进程串味角色/库）。"""
     proc = subprocess.run(
         [sys.executable, "-c", _EVENT_ROUTES_TPL, "src.api.grape_event_server"],
         cwd=ROOT, capture_output=True, timeout=120, check=False,
@@ -54,15 +42,12 @@ def _event_route_pairs():
     return {(str(p), str(m).upper()) for p, m in json.loads(proc.stdout or "[]")}
 
 
-# ─────────────── 路径 1：event 进程承载 + 等价 a2a handoff ───────────────
 
 def test_event_process_mounts_pipeline_handoff_post():
-    """event 进程必须真实挂载 POST /api/pipeline/handoff（权威承载侧）。"""
     assert ("/api/pipeline/handoff", "POST") in _event_route_pairs()
 
 
 def test_event_pipeline_handoff_forwards_target_fields_and_carried_context(monkeypatch):
-    """pipeline handoff 与 a2a 等价：目标场景/节点/携带上下文原样透传，不改写。"""
     seen = {}
 
     async def fake_a2a(request, body, user):
@@ -85,10 +70,8 @@ def test_event_pipeline_handoff_forwards_target_fields_and_carried_context(monke
     assert payload["carried_context"] == {"spec_ref": "spec-6438", "rating": "ready"}
 
 
-# ─────────────── 路径 2：mgmt 命中改为反代 event；失败给出可改道端点 ───────────────
 
 def test_mgmt_pipeline_handoff_reverse_proxies_to_event():
-    """Issue #6986：mgmt 路由不再返回 405，而是反代 event 并回传上游结果。"""
     import httpx
     from src.api import pipeline_handoff_proxy as proxy
 
@@ -127,10 +110,8 @@ def test_mgmt_pipeline_handoff_reverse_proxies_to_event():
         proxy._UPSTREAM_TRANSPORT = None
 
 
-# ─────────────── 路径 3：mgmt live 契约与静态契约对齐 ───────────────
 
 def test_mgmt_live_contract_exposes_pipeline_handoff():
-    """live /openapi.json 必须含 pipeline_handoff —— 否则 CLI 刷新后命令缺失。"""
     from src.api import grape_server
 
     schema = grape_server.app.openapi()

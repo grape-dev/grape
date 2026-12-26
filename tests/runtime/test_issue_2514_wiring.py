@@ -1,4 +1,3 @@
-"""Issue #2514 复审补测：direct_executor 基线阻断分支 + agent 巡检接线（§7）。"""
 import asyncio
 
 from unittest.mock import AsyncMock
@@ -14,7 +13,6 @@ def _baseline_error():
 
 
 class TestDirectExecutorBaselineBlock:
-    """direct_executor: WorkspaceBaselineError → event/task failed（Agent 不启动）。"""
 
     def _patch_side_effects(self, monkeypatch):
         calls = {}
@@ -73,7 +71,6 @@ class TestDirectExecutorBaselineBlock:
 
 
 class TestAgentPatrolWiring:
-    """agent: 启动巡检 + 派发前巡检接线可执行且有单测覆盖。"""
 
     @staticmethod
     async def _drive(loop_coro, duration=0.2):

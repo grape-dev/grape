@@ -1,12 +1,3 @@
-"""Issue #6409：事件结果归档 issue/task 绑定校验与告警。
-
-Seam（写入路径）：
-- ``update_event_complete`` / ``update_event_status``：调用方声明期望 (repo_key,
-  issue_id) 时，事件行归属不符 → rowcount=0 且拒绝写入（状态/结果不变），并落
-  WARN 告警；归属一致或未声明期望时保持既有行为。
-- ``_set_task_late_result``：task.event_seq 指向的事件行归属与 task 的
-  (repo_key, issue_id) 不一致 → 拒绝补挂（事件与任务行都不改）。
-"""
 import logging
 import os
 import sqlite3
@@ -49,7 +40,6 @@ def es_db(monkeypatch):
     conn.executescript(_EVENT_DDL)
     conn.commit()
     monkeypatch.setattr("src.domains.runtime.event_store.db", conn)
-    # 列探测缓存全局共享，换库后必须重探，否则读到上一个库的列集合。
     monkeypatch.setattr("src.domains.runtime.event_store._EVENTS_COLUMNS_CACHE", None)
     yield conn
     conn.close()

@@ -1,4 +1,3 @@
-"""Issue #5453：形态②提问启发式 + 停滞通知携带卡片四要素 + episode 幂等键。"""
 from __future__ import annotations
 
 import json
@@ -66,8 +65,6 @@ def test_dispatch_forwards_episode_and_card_fields(monkeypatch):
     def _owner(repo_key, issue_number, kind, text, *, event_key="", event_url="",
                issue_title="", stage="", stalled_minutes=0, reason="",
                question_text="", retry_url=""):
-        # 显式签名（不用 **kw）：dispatch 传了生产契约不存在的参数会 TypeError，
-        # 从而让下方 issue_owner 断言失败，避免旧桩吞掉真实契约错误。
         captured["owner"] = dict(
             repo_key=repo_key, issue_number=issue_number, kind=kind, text=text,
             event_key=event_key, event_url=event_url, issue_title=issue_title,
@@ -103,7 +100,6 @@ def test_build_retry_url_empty_without_public_base(monkeypatch):
     assert so.build_retry_url(task) == ""
 
 def test_notify_issue_event_accepts_issue_title_contract(monkeypatch):
-    """真实契约：dispatch 传 issue_title 时 notify_issue_event 必须接收（不再 TypeError）。"""
     from src.domains.runtime.im import notify as _notify
     captured = {}
 
@@ -128,7 +124,6 @@ def test_notify_issue_event_accepts_issue_title_contract(monkeypatch):
 
 
 def test_sweep_long_running_tier_keeps_sre_window(monkeypatch):
-    """Issue #6792：无显式观测配置时 sre/iac 观测基值取分档 2400s，900s 静默不报停摆。"""
     snapshot = {
         "status": "running",
         "effective_silent_sec": 900,

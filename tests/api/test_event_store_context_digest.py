@@ -1,8 +1,3 @@
-"""项目级 prompt 上下文必须消费结构化任务产出（Issue #2269 质量整改）。
-
-历史问题：events.result 在流结束兜底时可能被写成「任务已完成」，项目级
-get_issue_summary 只读它，于是上下文只剩完成状态，丢失结论/验证/产物。
-"""
 from __future__ import annotations
 
 import json
@@ -13,12 +8,12 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.domains.runtime.event_store import (  # noqa: E402
+from src.domains.runtime.event_store import (
     append_event,
     get_issue_summary,
     get_latest_task_digest,
 )
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 REPO = "gitcode:test/context-digest"
 TASK_ID = "t_context_digest"
@@ -49,7 +44,6 @@ def _cleanup() -> None:
 
 
 def _mark_org_repo() -> None:
-    """把测试仓库标记为团队组织关联仓库。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -186,7 +180,6 @@ def test_issue_summary_keeps_qa_conclusion_when_coding_is_latest():
 
 
 def test_non_org_repo_keeps_legacy_result_summary():
-    """普通仓库必须保持原逻辑：即使有结构化 task，也只读 events.result。"""
     append_event(REPO, "push", "PR #10", issue_id="#10", agent_type="coding",
                  status="completed", result="原有占位结论：任务已完成")
     _insert_task("t_coding_10", json.dumps({
@@ -201,7 +194,6 @@ def test_non_org_repo_keeps_legacy_result_summary():
 
 
 def test_task_digest_selection_prefers_implementation_over_later_noop():
-    """后续 PR 打开/无变更事件不能把真正的实现卡片挤掉。"""
     from src.domains.runtime.event_store import get_issue_task_digests
 
     _mark_org_repo()

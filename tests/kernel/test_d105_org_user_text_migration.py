@@ -1,14 +1,3 @@
-"""D105 第四批用户引用列 TEXT 化迁移锁（202611150015）。
-
-背景：org_context.owner_id/created_by/updated_by、org_dispatch.created_by、
-agent_shared_knowledge.owner_id、managed_repos.linked_by 均存 user id；D105 后
-用户主键为 uuid7 字符串，INTEGER 亲和会混型不命中（SQLite）/严格模式写崩（MySQL）。
-
-口径：
-- 存量 int 值 CAST 保值（5 → '5'）；
-- 哨兵 0 → ''（''=未指定，前端显示 —）；
-- 二次执行零改动（幂等）；表/列不存在逐项跳过。
-"""
 from __future__ import annotations
 
 import os
@@ -17,7 +6,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.api.db_setup import (  # noqa: E402
+from src.api.db_setup import (
     _ORG_USER_TEXT_COLS,
     _normalize_org_user_text_sqlite,
 )

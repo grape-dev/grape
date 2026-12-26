@@ -1,13 +1,3 @@
-"""Issue #521 回归测试：重派 queued 任务副本原子收敛 + 回执 task_id 一致性。
-
-覆盖 spec 验收标准：
-- UT-1 plugin 模式 queued→重派：复用原任务行（task_id 不变、runtime_id 重选）、
-       同一事件仅一个可领取（queued）任务、enqueue_task 不被调用、回执=原 task_id
-- UT-2 终态重建回执一致性：返回新任务 ID（旧实现返回旧终态 task_id）
-- UT-3 local_only + queued：同事务复用原行，不新建副本，回执=原 task_id
-- UT-4 dispatched/running 回归：仍走 requeue（不进入 queued 复用分支），回执=原 task_id
-- UT-5 领取竞态守卫：UPDATE ... WHERE status='queued' rowcount=0 → 409，无半状态
-"""
 import os
 import sys
 import threading
@@ -22,8 +12,6 @@ RK = "gitcode:test/i521r"
 
 @pytest.fixture()
 def setup_db(monkeypatch):
-    """独立内存库：agent_tasks / agent_runtimes / runtime_credentials /
-    engine_capabilities / events / devops_agent_session。"""
     import sqlite3
     from src.domains.runtime.engine import service as svc
 
@@ -74,7 +62,6 @@ def setup_db(monkeypatch):
     );
     """)
     _lock = threading.RLock()
-    # redispatch_event 内部均为函数级 import：patch 模块属性即可全部生效
     import src.kernel.session_manager as _sm
     import src.domains.runtime.event_store as _es
     monkeypatch.setattr(_sm, "db", test_db, raising=False)
@@ -135,7 +122,6 @@ def _common_patches(monkeypatch, plugin):
     return ev, svc
 
 
-# ===== UT-1：plugin 模式 queued→重派 → 复用原行，仅一个可领取任务，回执=原 task_id =====
 
 def test_ut1_plugin_queued_redispatch_reuses_row(setup_db, monkeypatch):
     c = setup_db
@@ -158,7 +144,6 @@ def test_ut1_plugin_queued_redispatch_reuses_row(setup_db, monkeypatch):
     assert n_claimable == 1, f"可领取（queued）任务应仅 1 个，实际 {n_claimable}"
 
 
-# ===== UT-2：终态重建回执一致性 → 返回新任务 ID（非旧终态 task_id） =====
 
 def test_ut2_terminal_rebuild_receipt_returns_new_task_id(setup_db, monkeypatch):
     from unittest.mock import MagicMock
@@ -182,7 +167,6 @@ def test_ut2_terminal_rebuild_receipt_returns_new_task_id(setup_db, monkeypatch)
     assert old_row[0] == "failed", "旧终态行不被复活为可领取副本"
 
 
-# ===== UT-3：local_only + queued → 同事务复用原行，不新建副本 =====
 
 def test_ut3_local_only_queued_reuses_row(setup_db, monkeypatch):
     c = setup_db
@@ -201,7 +185,6 @@ def test_ut3_local_only_queued_reuses_row(setup_db, monkeypatch):
     assert rows[0][2] == 77
 
 
-# ===== UT-4：dispatched/running 回归 → 仍走 requeue，回执=原 task_id =====
 
 def test_ut4_running_redispatch_still_requeues(setup_db, monkeypatch):
     c = setup_db
@@ -217,15 +200,12 @@ def test_ut4_running_redispatch_still_requeues(setup_db, monkeypatch):
     svc.enqueue_task.assert_not_called()
 
 
-# ===== UT-5：领取竞态守卫 → 快照读为 queued 但行已被领取 → 409 无半状态 =====
 
 def test_ut5_race_claimed_during_redispatch_409(setup_db, monkeypatch):
     from fastapi import HTTPException
     from unittest.mock import MagicMock
     c = setup_db
     _mk_engine(c, 301, "codex-w", tag="coding")
-    # DB 行初始为 queued（进入 queued 复用分支）；get_task 读取快照时模拟窗口期内被引擎领取
-    # （领取 = UPDATE status='running'），随后原子收敛 UPDATE ... WHERE status='queued' 落空
     _mk_task(c, "t_q5", "queued", runtime_id=0, pool_tag="coding", pool_eids="[301]")
     setup_db.commit()
     ev, svc = _common_patches(monkeypatch, plugin=True)
@@ -248,5 +228,4 @@ def test_ut5_race_claimed_during_redispatch_409(setup_db, monkeypatch):
         ev.redispatch_event(9401, user={"username": "admin"})
     assert ei.value.status_code == 409, "竞态窗口被领取 → 409 拒绝，无半状态"
     svc.enqueue_task.assert_not_called()
-    # 行状态未被半改动（仍为领取后的 running）
     assert c.execute("SELECT status FROM agent_tasks WHERE id='t_q5'").fetchone()[0] == "running"

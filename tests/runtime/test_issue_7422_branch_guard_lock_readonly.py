@@ -1,12 +1,3 @@
-"""Issue #7422：分支守卫锁库只读 —— 装配可写降级 + 出口显式化。
-
-覆盖 Spec R4 三变体：
-- 只读锁库：push 结果可判定（DEGRADED + reason_code=lock_store_readonly 进 stderr /
-  任务日志 / 审计事件 branch_guard_fail_open），不再是无标记 fail-open；
-- 表缺失（#7196 出口）：保持 fail-open 但 reason_code=schema-missing，事件名与 #7196 同通道；
-- 正常可写：租约获取/续期/互斥/漂移判定 PASS，不标降级、不写 fail-open 审计。
-另验证 R1：主锁库只读时 runtime 锁原语切 worker 本地可写降级库（不依赖挂载可写）。
-"""
 import contextlib
 import io
 import sqlite3
@@ -58,7 +49,6 @@ class _ReadonlyLock:
 
 
 def _make_readonly_db(path):
-    """主锁库 mode=ro 实测形态：连接/游标可用，INSERT 级抛 SQLite READONLY。"""
     from src.domains.runtime.schema_ddl import (
         BRANCH_GUARD_STATE_DDL, DISTRIBUTED_LOCKS_DDL)
     conn = sqlite3.connect(str(path))
@@ -118,7 +108,6 @@ def test_hook_main_readonly_lease_emits_degraded_marker_and_audit(monkeypatch, c
 
 def test_hook_main_fallback_store_failure_keeps_degraded_marker(
         monkeypatch, capsys, tmp_path):
-    """R2：主库只读后降级库自身抛非只读异常，仍保留 [DEGRADED]/lock_store_readonly。"""
     from src.api import contracts_wiring
     from src.kernel import session_manager as sm
 
@@ -157,7 +146,6 @@ def test_hook_main_fallback_store_failure_keeps_degraded_marker(
 
 
 def test_hook_main_missing_lock_table_is_schema_missing_variant(monkeypatch, capsys):
-    """#7196 表缺失变体：fail-open 保留，但用同一事件通道 + schema-missing 原因码。"""
     def _boom(*a, **k):
         raise sqlite3.OperationalError("no such table: distributed_locks")
 
@@ -182,7 +170,6 @@ def test_hook_main_missing_lock_table_is_schema_missing_variant(monkeypatch, cap
 
 def test_readonly_lock_store_switches_to_worker_local_writable_store(
         monkeypatch, tmp_path):
-    """R1：INSERT 级只读主库（mode=ro）时切 worker 本地可写降级库，租约照常生效。"""
     from src.api import contracts_wiring
     from src.kernel import session_manager as sm
 
@@ -211,7 +198,6 @@ def test_readonly_lock_store_switches_to_worker_local_writable_store(
 
 
 def test_normal_writable_store_lease_and_drift_pass_no_degrade(monkeypatch):
-    """R4 正常可写变体：租约获取/续期/互斥/漂移 PASS，不标降级、不写 fail-open 审计。"""
     from src.api import contracts_wiring
     from src.kernel import session_manager as sm
     from src.domains.runtime.schema_ddl import (

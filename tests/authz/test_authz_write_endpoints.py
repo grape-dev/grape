@@ -1,5 +1,3 @@
-# -*- coding: utf-8 -*-
-"""authz 配置面写端点行为测试：副作用、权限与 dry_run 语义。"""
 
 from __future__ import annotations
 
@@ -194,5 +192,4 @@ def test_simulate_key_reports_delta_against_existing_binding(client):
     body = res.json()
     assert body["allow"] is True and body["dry_run"] is True
     assert "repo.code.push" in body["added"]
-    # 既有绑定仍在（只读模拟不写库）
     assert len(_active_bindings("key:77")) == 1

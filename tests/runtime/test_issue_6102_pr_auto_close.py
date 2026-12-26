@@ -1,12 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #6102：pulls create auto_close_issues=true 合并时关闭 + 误关可区分原因。
-
-覆盖：
-- GitCode（AUTO_CLOSE_ISSUES_AT_CREATE）建 PR 阶段不上传关闭开关，只登记 pending；
-- pull_request_merged 事件认领并关闭登记 Issue，且不重复关闭；
-- A2A 生命周期门禁在「已关闭但 PR 未合入」时返回 issue_closed_prematurely，
-  真实收口仍返回 issue_closed。
-"""
 from __future__ import annotations
 
 import json
@@ -57,7 +48,6 @@ def test_register_and_close_pending_on_merge(monkeypatch):
     result = pac.close_pending_on_merge(RK, 7)
     assert sorted(result["closed"]) == ["55", "56"]
     assert sorted(fake.closed) == ["55", "56"]
-    # 已关闭后不再重复执行
     assert pac.close_pending_on_merge(RK, 7)["closed"] == []
     assert pac.has_pending_close_for_issue(RK, 55) is False
 
@@ -92,9 +82,7 @@ def test_create_pull_defers_gitcode_auto_close_and_registers(monkeypatch):
     api.create_pull(owner="test", repo="i6102", body=body,
                     user={"id": "u", "username": "bot"}, p="gitcode")
 
-    # 建 PR 阶段不得把关闭开关传到上游
     assert captured["payload"].get("close_related_issue") is False, captured["payload"]
-    # 关联关系仍保留（inner_issue_nums）
     assert "inner_issue_nums" in captured["payload"], captured["payload"]
 
     with pac.db_lock:
@@ -115,7 +103,6 @@ def test_lifecycle_reports_prematurely_when_pending_close(monkeypatch):
     assert out["code"] == aid.A2A_ISSUE_CLOSED_PREMATURELY_REASON
     assert out.get("premature") is True
 
-    # 无 pending 登记 → 维持真实收口 issue_closed
     out2 = aid.check_issue_lifecycle(RK, 78, state_reader=lambda *_: "closed")
     assert out2["code"] == aid.A2A_ISSUE_CLOSED_REASON
     assert not out2.get("premature")
@@ -194,7 +181,6 @@ def _merge_payload(pr_num: int = 42) -> bytes:
 
 
 def test_run_pipeline_merge_closes_before_ledger_early_return(monkeypatch):
-    """RUN_PIPELINE 集成：合入事件在台账/路由早退前即触发 pending 关闭。"""
     with pac.db_lock:
         c = pac.db.cursor()
         c.execute("DELETE FROM grape_t_pr_issue_auto_close WHERE repo_key=?", (PIPE_RK,))
@@ -222,7 +208,6 @@ def test_run_pipeline_merge_closes_before_ledger_early_return(monkeypatch):
 
 
 class TestA2APrematureClosedEndpoint:
-    """A2A 端点集成：误提前关闭返回 issue_closed_prematurely 且回填 issue 编号。"""
 
     def _clean_issue_rows(self):
         from src.kernel.session_manager import db, db_lock
@@ -337,7 +322,6 @@ def _gate_row(issue_number: int):
 
 
 class TestDownstreamSreCloseGate:
-    """Issue #6543：下游 sre 未派发/待发布时不得提前关闭关联 Issue。"""
 
     def setup_method(self, method):
         _clean_gate()

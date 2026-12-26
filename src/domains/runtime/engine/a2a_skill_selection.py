@@ -7,18 +7,11 @@ ORIGIN_EXPLICIT = "explicit"
 ORIGIN_CONTEXT_NAMED = "context_named"
 ORIGIN_BOUND = "bound"
 
-# 交办正文只承载业务描述（这一单要改/要看哪个技能、变更卡点名的目标技能、引用的
-# 文档路径），把它当下一棒的技能来源等于让自由文本决定绑定：正文提到谁就绑谁，
-# 而下一棒真正该跑什么由场景节点决定。Issue #6233 引入的正文点名在真实链路里只
-# 命中过自身验收，其余命中都是「变更卡点了别的技能」这类误读，随后落成
-# 节点名 + 别的技能 id 的错档任务（Issue #887 门禁拒执行）。因此默认关闭正文点名，
-# 指定技能一律走 payload.skill / payload.skill_id（origin=explicit，由 #6820 校验错档）。
 CONTEXT_NAMED_ENV = "GRAPE_A2A_CONTEXT_NAMED_SKILL"
 _TRUTHY = ("1", "true", "yes", "on", "y")
 
 
 def context_named_enabled() -> bool:
-    """正文点名技能是否生效（默认关闭，仅在复盘旧行为时打开）。"""
     return str(os.environ.get(CONTEXT_NAMED_ENV, "") or "").strip().lower() in _TRUTHY
 
 _SKILL_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{2,}")
@@ -41,7 +34,6 @@ def _norm(value) -> str:
 
 
 def _mismatch_policy_allows_user() -> bool:
-    """Issue #6499：scope 不匹配经平台 owner 显式降级后才允许显式引用 user 技能。"""
     try:
         from src.api.scene_skill_scope import scope_mismatch_policy
         return scope_mismatch_policy() in ("warn", "allow")
@@ -50,7 +42,6 @@ def _mismatch_policy_allows_user() -> bool:
 
 
 def _explicit_user_id(payload) -> str:
-    """随单显式 owner id（user 档技能 owner 授权依据），缺省空串。"""
     payload = payload if isinstance(payload, dict) else {}
     for key in ("user_id", "target_user_id"):
         val = _norm(payload.get(key))
@@ -160,8 +151,6 @@ def select_target_skill(payload, context, repo_key: str) -> dict:
              "origin": "", "reason": ""}
     name, skill_id = parse_explicit_skill(payload)
     if name or skill_id:
-        # Issue #6499：显式携带 owner id 且平台已降级放行时，user 档技能按 owner 授权解析；
-        # 默认 deny 时 allow_user=False，维持 repo→official 口径。
         _uid = _explicit_user_id(payload)
         _allow_user = bool(_uid) and _mismatch_policy_allows_user()
         try:
@@ -170,9 +159,6 @@ def select_target_skill(payload, context, repo_key: str) -> dict:
                 name, skill_id, repo_key=repo_key, user_id=_uid,
                 allow_user=_allow_user)
         except Exception as _re:
-            # Issue #6820 A：显式/点名技能路径曾吞掉所有解析异常，把 name 与 skill_id
-            # 错档原样下发。绑定的 name/id 分属不同技能是不可恢复的派发错误，必须
-            # 上抛，由 A2A 入口按可重试拒绝处理，不能降级入队。
             from src.domains.mgmt.public import skill_dispatch_binding_error
             if isinstance(_re, skill_dispatch_binding_error()):
                 raise
@@ -190,11 +176,9 @@ def select_target_skill(payload, context, repo_key: str) -> dict:
     if context_named_enabled():
         named = context_named_skill(context, repo_key)
     else:
-        # 关闭时不做活跃名解析（不为一句提示付一次 DB 查询），只按标记正则留痕，
-        # 让「正文点了技能却没生效」在事件日志里可查。
         named = ""
         if _NAMED_MARKER_RE.search(_norm(context)):
-            from src.kernel.config import log  # noqa: PLC0415
+            from src.kernel.config import log
             log.info(f"A2A: handoff context mentions a skill target but "
                      f"{CONTEXT_NAMED_ENV}=off; keeping node binding "
                      f"(payload.skill/skill_id still honoured)")
@@ -205,8 +189,6 @@ def select_target_skill(payload, context, repo_key: str) -> dict:
                 named, 0, repo_key=repo_key, allow_user=False)
         except Exception:
             res = {}
-        # 本仓解析不到（如跨仓同名 repo 技能在活跃名集合里被误判）→ 不下发，
-        # 回落调用方既有绑定，避免 context_named 指向本仓不存在的技能物化失败。
         if not int((res or {}).get("skill_id") or 0):
             return empty
         return {
@@ -224,7 +206,6 @@ def apply_target_skill(payload, context, repo_key: str, skill_name: str = "",
     try:
         result = select_target_skill(payload, context, repo_key)
     except Exception as _ae:
-        # Issue #6820 A：select 已对错档上抛，这里不能再吞回调用方旧绑定。
         from src.domains.mgmt.public import skill_dispatch_binding_error
         if isinstance(_ae, skill_dispatch_binding_error()):
             raise

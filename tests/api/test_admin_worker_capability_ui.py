@@ -1,6 +1,3 @@
-"""Static guards for the simplified Global Workers UX (list / edit / upgrade / menu).
-
-并入 apple_layout：六列固定栅格 / 窄屏卡片 / 无横向滚动 / 编辑页只改名的布局守卫。"""
 from __future__ import annotations
 
 import json
@@ -15,10 +12,7 @@ PROVIDER = APP / "views" / "components" / "ProviderTable.vue"
 
 JOB_TYPES = ("check_template", "kill_sandbox", "validate_cred")
 
-# Global Workers 页面已拆分为页面 + 展示子组件 + display.js + composables；静态守卫
-# 仍按「整页源集合」断言（同一套行为不变），否则表格/菜单/表单抽走后会误报。
 GW_SPLIT = APP / "views" / "components" / "AdminGlobalWorkers"
-# 子组件按页面渲染分支顺序排列，与拆分前单文件的文档顺序一致。
 SPLIT_ORDER = (
     "OverviewLanding.vue",
     "ProviderList.vue",
@@ -44,15 +38,12 @@ SPLIT_SOURCES = (
 )
 
 NEW_KEYS = [
-    # 业务语言
     "cap_name_check_template", "cap_name_kill_sandbox", "cap_name_validate_cred",
     "cap_summary_ok", "cap_summary_pending", "cap_summary_missing", "cap_summary_mixed",
     "cap_item", "cap_tip_supported", "cap_tip_unknown", "cap_tip_missing", "cap_tip_ok",
-    # 版本
     "worker_version", "worker_version_build", "worker_version_build_tip",
     "worker_version_unreported", "worker_version_stale", "worker_version_stale_tip",
     "worker_version_expected", "worker_version_low", "worker_version_low_tip",
-    # 状态
     "status_primary_available", "status_primary_blocked", "status_primary_pending",
     "status_primary_disabled", "status_primary_broken", "status_reason_no_worker",
     "status_reason_worker_unknown", "status_reason_validation_invalid",
@@ -62,7 +53,6 @@ NEW_KEYS = [
     "status_cred_unreported", "status_cred_missing",
     "status_worker_online", "status_worker_offline", "status_worker_unknown",
     "status_data_ok", "status_data_broken",
-    # 列表列名 / Provider 汇总
     "col_provider_platform",
     "cap_source_claims", "cap_source_baseline", "cap_source_declaration",
     "cap_source_legacy", "cap_source_contract", "cap_source_unknown",
@@ -70,14 +60,12 @@ NEW_KEYS = [
 
 
 def _page_surface() -> str:
-    """整页源集合：页面本体 + 全部拆分产物（子组件 / display.js / 样式 / composables）。"""
     return "\n".join(
         path.read_text(encoding="utf-8") for path in (VUE,) + SPLIT_SOURCES
     )
 
 
 def _read(path: Path) -> str:
-    # 页面级读取一律走整页源集合；表格/徽标等共享文件仍按各自路径读。
     if path == VUE:
         return _page_surface()
     return path.read_text(encoding="utf-8")
@@ -91,18 +79,13 @@ LOCALES = REPO / "src" / "api" / "frontend" / "shell" / "locales"
 
 
 def _gw(lang: str) -> dict:
-    """Global Workers 文案的载体：shell/locales/{zh,en}/admin.json 的
-    admin.global_workers.*（PR #4478 复审要求的「迁进语言包」，后续单已迁完）。
-    守卫直接读真实语言包，不再解析已删除的 lib/adminGlobalWorkersText.js。"""
     return json.loads((LOCALES / lang / "admin.json").read_text(encoding="utf-8"))["global_workers"]
 
 
 def _gw_text(lang: str) -> str:
-    """该语言 global_workers 的全部文案（给「某串不得出现」这类断言用）。"""
     return "\n".join(_gw(lang).values())
 
 
-# ── 1. 业务语言 ──────────────────────────────────────────────────────────────
 def test_capability_names_are_business_language():
     zh, en = _gw("zh"), _gw("en")
     assert zh["cap_name_check_template"] == "模板校验"
@@ -134,14 +117,12 @@ def test_unknown_is_not_rendered_as_unsupported():
     assert "return workerMissingTypes(w).includes(jobType) ? 'off' : 'unknown'" in page
 
 
-# ── 2. 列表精简：明细只进 tooltip ─────────────────────────────────────────────
 def test_list_drops_version_and_capability_columns():
     src = _read(WORKER)
     for gone in ("gw-worker-ver", "gw-cap-chip", "gw-cap-summary", "gw-cap-item",
                  "workerVersionLabel(", "workerCapabilitySummary(", "gw-status-badge",
                  "gw-eff-chip", "gw-val-chip"):
         assert gone not in src, f"列表不得再渲染 {gone}"
-    # 明细仍可从行内 tooltip 拿到
     page = _read(VUE)
     tip = page.split("function workerStatusTip(w)", 1)[1].split("\n}", 1)[0]
     assert "workerVersionLabel(w)" in tip, "版本必须可从 tooltip 获得"
@@ -170,11 +151,9 @@ def test_status_copy_has_no_concatenated_strings():
         assert text not in zh, f"不得再出现「{text}」"
 
 
-# ── 3. 升级只读：有新版本提示，控制面不发起升级 ─────────────────────────────
 def test_stale_hint_is_read_only_and_never_an_action():
     page = _read(VUE)
     worker = _read(WORKER)
-    # 只读徽标 + 落后基线判定；没有任何升级请求/轮询/弹层。
     assert "helpers.workerVersionStale(w)" in worker
     assert "gw-ver-stale" in worker
     assert "tr('worker_version_stale')" in worker
@@ -195,7 +174,6 @@ def test_stale_hint_only_when_behind_baseline():
     assert 'v-if="helpers.workerVersionStale(w)"' in worker
     assert _gw("zh")["worker_version_stale_tip"].startswith("已落后于控制面基线")
     assert "agent.py" in _gw_text("zh")
-    # 已是最新（worker_version_stale=false）时不渲染任何升级控件。
     assert "upgrade_auto_unsupported" not in page
     assert "gw-action-upgrade" not in worker
 
@@ -210,13 +188,10 @@ def test_no_upgrade_control_survives_in_worker_list():
         assert gone not in zh, f"zh 词表仍保留 {gone}"
 
 
-# ── 4. 编辑页只改名 ───────────────────────────────────────────────────────────
-# ── 5. 行菜单：portal + fixed + 翻转/贴边 ─────────────────────────────────────
 def test_row_menu_is_a_portal_with_fixed_position():
     page = _read(VUE)
     worker = _read(WORKER)
     assert "<Teleport to=\"body\">" in page, "行菜单必须 Teleport 到 body"
-    # 拆分后菜单是 RowMenu.vue：测量 ref 由子组件回传给页面（:ref="setRowMenuEl"）。
     assert ':ref="setRowMenuEl"' in page, "行菜单必须把测量 ref 回传给页面"
     menu = page.split(".gw-pop{", 1)[1].split("}", 1)[0]
     assert "position:fixed" in menu
@@ -256,7 +231,6 @@ def test_provider_and_worker_share_one_menu_implementation():
     assert "onProviderRowMenu(p, ev)" in page and "onWorkerRowMenu(w, ev)" in page
 
 
-# ── 6. i18n / 主题令牌 ────────────────────────────────────────────────────────
 def test_i18n_zh_en_keys_are_aligned():
     zh, en = set(_gw("zh")), set(_gw("en"))
     assert zh == en, f"仅 zh={sorted(zh - en)} 仅 en={sorted(en - zh)}"
@@ -284,16 +258,12 @@ def test_new_copy_uses_gw_theme_tokens_for_dark_mode():
             assert token in src, f"缺少主题令牌 {token}"
     assert not re.search(r"#[0-9a-fA-F]{3,8}",
                          worker.split("<style scoped>", 1)[1]), "WorkerTable 写死裸色值"
-    # 拆分后深色档样式迁到 global-workers.css（全局样式，不再包 :global()）。
     dark = page.split(":root[data-theme-mode='dark']", 1)[1].split(
         ":root[data-theme-mode='auto']", 1)[0]
     for token in ("--gw-soft-2", "--gw-warn-bg-3", "--gw-bad-bg-2", "--gw-amber"):
         assert token in dark, f"深色档缺少 {token} 覆盖"
 
 
-# ----------------------------------------------------------------------------
-# 合并自 tests/api/test_admin_workers_apple_layout.py（同族用例；函数体未改动）。
-# ----------------------------------------------------------------------------
 
 PAGE = APP / "views" / "AdminGlobalWorkersTabs.vue"
 
@@ -320,12 +290,10 @@ def test_worker_table_is_a_fixed_six_column_grid():
 
 def test_list_only_keeps_judging_and_acting_information():
     src = _read(WORKER)
-    # 版本哈希 / 能力 / 校验明细不铺在列表
     for gone in ("gw-worker-ver", "gw-cap-chip", "gw-cap-summary", "gw-cap-item",
                  "workerVersionLabel(", "workerCapabilitySummary(",
                  "workerCapabilityItems(", "validationLabel(", "effectiveLabel("):
         assert gone not in src, f"列表不得再渲染 {gone}"
-    # 名称 + ID、Provider/平台、状态、设备、引擎/沙箱、操作
     assert "helpers.providerLabel(w.provider_id)" in src
     assert "helpers.workerStatusView(w).text" in src
     assert "w.device_name" in src
@@ -381,7 +349,6 @@ def test_below_960_switches_to_cards_without_horizontal_scroll():
 
 def test_worker_edit_page_only_renames():
     page = _read(PAGE)
-    # 拆分后编辑页是 WorkerForm.vue 的 gw-worker-edit 分支：以该组件模板结束为界。
     edit = page.split('class="gw-card gw-form-page gw-worker-edit"', 1)[1].split(
         "</template>", 1)[0]
     assert edit.count("<input") == 1, "编辑页只允许一个可编辑输入"
@@ -456,7 +423,6 @@ def test_layout_colors_only_use_gw_tokens():
                   "--gw-red", "--gw-blue-bg-2"):
         assert token in worker_css, f"WorkerTable 样式缺少主题令牌 {token}"
     page = _read(PAGE)
-    # 拆分后深色档样式迁到 global-workers.css（全局样式，不再包 :global()）。
     dark = page.split(":root[data-theme-mode='dark']", 1)[1].split(
         ":root[data-theme-mode='auto']", 1)[0]
     for token in ("--gw-line-5", "--gw-soft-2", "--gw-soft-hover", "--gw-bad-bg-2"):

@@ -1,16 +1,3 @@
-"""Dedicated node-metric table for worker prompt-policy counters (migration 202612210001).
-
-Worker 进程最小依赖不含 prometheus_client，也没有 /metrics 端点；policy_metrics 的
-累计量通过 ``/api/runtime/heartbeat`` 上报。指标属于观测数据，不写进
-``runtime_credentials``（凭据/身份/会话表），单独建通用键值表：
-
-- ``grape_t_node_metrics``：``(credential_id, metric_key)`` 唯一，存累计量 + 更新时间。
-
-心跳侧按 ``credential_id`` 对每个 metric_key upsert；insight scrape 时 join
-``runtime_credentials`` 取 device_name/name/last_seen_at，并按 host 导出
-``grape_node_policy_*`` 节点序列。以后新增节点指标只需新增 metric_key，不再给
-凭据表加列。
-"""
 from __future__ import annotations
 
 from src.kernel.policy_metrics import POLICY_METRIC_KEYS
@@ -27,8 +14,6 @@ _DDL = (
     ")"
 )
 
-#: 当前 worker 上报的 prompt policy metric keys（后续可扩展，无需改表结构）。
-#: 单一清单来自 src.kernel.policy_metrics.POLICY_METRIC_KEYS，此处保留名称兼容既有引用。
 __all__ = ["POLICY_METRIC_KEYS", "MIGRATION", "ensure_node_metrics_table",
            "verify_node_metrics_table"]
 

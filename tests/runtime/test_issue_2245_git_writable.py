@@ -1,10 +1,3 @@
-"""Issue #2245：coding worktree 的 .git 只读 → 写型回合无法同步/提交/推送。
-
-覆盖：
-- M1：只读 gitdir（预置 worktree 指向只读基线卷）自动迁移到会话可写 gitdir，
-  迁移后 config/fetch/commit/push 可用，且对象库通过 alternates 共享（不重复 clone）。
-- M2：会话启动自检（探测 .git/index.lock 写入），只读时 env 标注 + prompt 降级提示。
-"""
 import errno
 import os
 import subprocess
@@ -19,10 +12,6 @@ def _git(args, cwd):
 
 
 def _mock_readonly_prefix(monkeypatch, prefixes):
-    """让 python 侧 os.open 对 prefixes 下的路径返回 EROFS（模拟只读挂载）。
-
-    仅影响 repogit 的显式 os.open 探测；git 子进程不受影响（迁移目标在可写卷）。
-    """
     real_open = os.open
     if isinstance(prefixes, (str, bytes, os.PathLike)):
         prefixes = [prefixes]
@@ -82,7 +71,6 @@ class TestRelocate:
     def test_readonly_gitdir_relocates_and_enables_git_writes(self, worktree, monkeypatch, tmp_path):
         gitdir = repogit.resolve_gitdir(worktree)
         common = repogit.git_common_dir(gitdir)
-        # 迁移前存在未提交改动：迁移不得丢工作区内容（reset --mixed 不碰工作区）
         (tmp_path / "local-change.txt").write_text("keep-me", encoding="utf-8")
         with open(os.path.join(worktree, "local-change.txt"), "w", encoding="utf-8") as f:
             f.write("keep-me")
@@ -97,11 +85,9 @@ class TestRelocate:
         with open(os.path.join(worktree, ".git"), encoding="utf-8") as f:
             assert session in f.read()
         assert os.path.isfile(os.path.join(worktree, "local-change.txt"))
-        # objects 共享：alternates 指向只读基线，不复制整库
         with open(os.path.join(session, "objects", "info", "alternates"), encoding="utf-8") as f:
             assert os.path.join(common, "objects") in f.read()
 
-        # config / add / commit / fetch / push 全部可用
         assert _git(["config", "user.name"], worktree).returncode == 0
         assert _git(["add", "a.txt"], worktree).returncode == 0
         with open(os.path.join(worktree, "a.txt"), "w", encoding="utf-8") as f:
@@ -160,8 +146,6 @@ class TestStartupSelfCheck:
         assert env["GRAPE_GIT_READONLY"] == "true"
         assert env["GRAPE_GIT_READONLY_REASON"]
         assert "READ-ONLY git session" in new_prompt
-        # Issue #4972 复审：只读分支必须给出迁移/受控目录克隆/显式 lease 降级路径，
-        # 不再保留与新路径冲突的「禁止 clone 到其它目录」旧措辞。
         assert "controlled writable directory" in new_prompt
         assert "--force-with-lease=refs/heads/" in new_prompt
         assert "deliver a read-only conclusion" not in new_prompt.lower()
@@ -194,7 +178,6 @@ class TestCommonDirReadOnly:
         gitdir = repogit.resolve_gitdir(worktree)
         common = repogit.git_common_dir(gitdir)
         assert os.path.abspath(common) != os.path.abspath(gitdir)
-        # admin gitdir 可写，但共享 common（objects/refs）只读 → commit 仍会失败
         _mock_readonly_prefix(monkeypatch, common)
         status = repogit.ensure_worktree_git_writable("gitcode:owner/repo", worktree)
         assert status["writable"] is True, status
@@ -211,7 +194,6 @@ class TestCommonDirReadOnly:
 
 class TestHeadPreservation:
     def test_detached_head_preserved_after_relocate(self, worktree, monkeypatch):
-        # 构造 detached HEAD：新 commit 不属于任何分支，clone 的默认分支会指向旧基线
         assert _git(["checkout", "--detach", "HEAD"], worktree).returncode == 0
         with open(os.path.join(worktree, "a.txt"), "w", encoding="utf-8") as f:
             f.write("detached-v2")
@@ -259,9 +241,6 @@ class TestWorktreeAddFailureGate:
 
 
 class TestReadonlyBaselineDegrade:
-    """Issue #3482 复审 Required：#2245 明确支持的「共享基线在只读卷、目标目录可写」
-    场景必须降级到会话级 gitdir 建树成功，不得退化为 workspace_unavailable 整任务失败
-    （`ensure_issue_worktree` 返回 None）。只读判据同时探测目标目录与共享基线。"""
 
     def _src_repo(self, tmp_path):
         src = tmp_path / "src"
@@ -278,14 +257,10 @@ class TestReadonlyBaselineDegrade:
         src = self._src_repo(tmp_path)
         monkeypatch.setattr("src.kernel.config.WORKSPACE_DIR", str(tmp_path / "ws"))
         monkeypatch.setattr(repogit, "clone_url_for", lambda repo_key: str(src))
-        # 先正常物化共享基线（mirror），随后模拟基线卷只读
         repogit.ensure_repo_base("gitcode:owner/repo")
         base = repogit.repo_base_dir("gitcode:owner/repo")
         assert repogit._is_git_dir(base)
-        # 只读基线：python 侧 os.open 探测在 base 下命中 EROFS（git 子进程不受影响，
-        # 与真实只读挂载一致——git 读 base 可用、写 base 失败）
         _mock_readonly_prefix(monkeypatch, base)
-        # `git worktree add` 因基线只读失败（写不进 base 的 .git/worktrees）
         real_run = repogit._run_git
 
         def fake_run(args, *a, **kw):
@@ -298,13 +273,11 @@ class TestReadonlyBaselineDegrade:
         monkeypatch.setattr(repogit, "_run_git", fake_run)
 
         wt = repogit.ensure_issue_worktree("gitcode:owner/repo", "coding", "2247")
-        # 关键断言：不得退化为整任务失败（workspace_unavailable 由返回 None 触发）
         assert wt and os.path.isdir(wt), \
             "只读基线 + 可写目标应降级会话级 gitdir 建树成功，而非 refuse degrade"
         assert os.path.isfile(os.path.join(wt, ".git"))
         with open(os.path.join(wt, ".git"), encoding="utf-8") as f:
             assert repogit._SESSION_GITDIR_NAME in f.read(), "应指向会话级 gitdir"
-        # 会话级 gitdir 可写可用：config/add/commit 全通
         _git(["config", "user.email", "agent@example.com"], wt)
         _git(["config", "user.name", "Agent"], wt)
         with open(os.path.join(wt, "b.txt"), "w", encoding="utf-8") as f:
@@ -315,7 +288,6 @@ class TestReadonlyBaselineDegrade:
 
 
 class TestAuthorPrHeadReadonlyDegrade:
-    """Issue #6038：PR 维度 coding 工位按 head sha 对齐遇只读 gitdir → 走 #2245 降级。"""
 
     def test_readonly_unrefreshable_pr_head_degrades_not_fails(self, worktree, monkeypatch):
         import subprocess as _sp

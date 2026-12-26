@@ -1,11 +1,3 @@
-"""Issue #6696：unknown_termination（SIGTERM/SIGHUP）信号终止归因与幂等重派。
-
-覆盖验收：
-- 归因字段（termination_signal / termination_source / worker 上下文）可查询；
-- 可恢复来源（silent_timeout_sigterm）默认重派一次；
-- upgrade_restart 仅归因/统计，升级窗口内跳过重派并记录原因；
-- 去重靠任务状态（回队后 queued）与 attempts 上限，迟到重复上报不再回队。
-"""
 import json
 import os
 import sys
@@ -87,14 +79,13 @@ def _errors():
 
 
 def _attr(source="silent_timeout_sigterm"):
-    """用真实分类器构造 attribution，避免手写分类器产不出的来源/窗口组合。"""
     if source == "upgrade_restart":
         returncode, had_output, elapsed, upgrade_window = -15, False, None, True
     elif source == "silent_timeout_sigterm":
         returncode, had_output, elapsed, upgrade_window = -15, False, 900, False
     elif source == "external_kill":
         returncode, had_output, elapsed, upgrade_window = -9, False, None, False
-    else:  # unknown（有产出/非静默的普通 SIGTERM）
+    else:
         returncode, had_output, elapsed, upgrade_window = -15, True, 900, False
     ctx = {
         "worker_version": "git-abc123", "upgrade_window": upgrade_window,
@@ -108,7 +99,6 @@ def _frames(attr):
     return [ta.attribution_entry(attr)]
 
 
-# ── 归因分类 ──────────────────────────────────────────────────
 
 def test_source_classification_and_recoverability(monkeypatch):
     upgrade = {"upgrade_window": True, "worker_version": "v1"}
@@ -120,7 +110,6 @@ def test_source_classification_and_recoverability(monkeypatch):
         silent_timeout_seconds=600) == "silent_timeout_sigterm"
     assert ta.classify_termination_source(
         -9, context=normal) == "external_kill"
-    # SIGKILL 先于升级窗口判定：窗口内被强杀不得污染 upgrade_restart 统计。
     assert ta.classify_termination_source(-9, context=upgrade) == "external_kill"
     assert ta.classify_termination_source(
         -15, context=normal, had_output=True, elapsed_seconds=900) == "unknown"
@@ -139,7 +128,6 @@ def test_upgrade_window_env_and_marker(monkeypatch, tmp_path):
     assert ta.upgrade_window_active(["python3"]) is False
     marker.write_text("1")
     assert ta.upgrade_window_active(["python3"]) is True
-    # 标记过期（遗留于上次重启）不再抑制，避免永久关闭重派。
     stale = 3600 * 4
     os.utime(marker, (time.time() - stale, time.time() - stale))
     assert ta.upgrade_window_active(["python3"]) is False
@@ -156,7 +144,6 @@ def test_failure_info_surfaces_attribution():
     assert info["termination_source"] == "silent_timeout_sigterm"
     assert info["termination_signal"] == "SIGTERM"
     assert info["recoverable"] is True
-    # 环境可恢复标记不得升级成自动重派结论：retryable 与 suggested_action 同源。
     assert not (info.get("retryable") and info.get("suggested_action") == "manual_intervention")
     assert info["worker_context"]["worker_version"] == "git-abc123"
     assert "termination_source=silent_timeout_sigterm" in info["message"]
@@ -165,7 +152,6 @@ def test_failure_info_surfaces_attribution():
     assert parsed["worker_context"]["oom_score"] == 42
 
 
-# ── 重派编排（真实任务/事件行） ────────────────────────────────
 
 def test_recoverable_redispatch_once():
     _seed()
@@ -224,7 +210,6 @@ def test_old_worker_without_attribution_keeps_existing_path():
         exit_code=-15, task_errors=[]) is None
     assert _task()[0] == "running"
 
-# ── 端到端：complete_task / fail_task 接线 ─────────────────────
 
 _E2E_SEED = "DELETE FROM agent_tasks WHERE id=?"
 _E2E_EVENT = "DELETE FROM events WHERE seq=?"
@@ -315,7 +300,6 @@ def test_complete_task_requeues_recoverable_once(_iso):
 
 
 def test_complete_task_late_duplicate_after_requeue(_iso):
-    """已回队后迟到的重复 complete 上报：不再重派、不推进 attempts、不写终态。"""
     tid, seq = "t_6696_e2e_dup", 6696015
     _seed_e2e(tid, seq)
     try:
@@ -337,7 +321,6 @@ def test_complete_task_late_duplicate_after_requeue(_iso):
 
 
 def test_complete_task_structured_output_kept_on_signal(_iso):
-    """信号终止但已产出结构化结论：不得被后缀破坏，任务应复活为 completed。"""
     tid, seq = "t_6696_e2e_b", 6696012
     structured = json.dumps({"actions": ["opened PR"], "conclusion": "done"})
     _seed_e2e(tid, seq, result_text=structured)
@@ -379,7 +362,6 @@ def test_fail_task_redispatch_idempotent(_iso):
                        task_errors=_frames(_attr("silent_timeout_sigterm")))
         assert _row(tid)[0] == "queued"
         assert _row(tid)[1] == 1
-        # 同一次失败重复上报：任务已在队列，第二次不得再回队、不得推进 attempts。
         _iso.fail_task(tid, "engine exit_code=-15", exit_code=-15,
                        task_errors=_frames(_attr("silent_timeout_sigterm")))
         status, attempts, errors, _ = _row(tid)

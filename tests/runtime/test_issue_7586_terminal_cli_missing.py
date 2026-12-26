@@ -1,12 +1,3 @@
-"""Issue #7586：引擎 CLI 缺失终态识别与注册/调度状态收敛。
-
-切片覆盖（与 docs/issue-7586/task.md 对应）：
-- 解析器收敛：探针默认走 os_adapter.find_cli，systemd 窄 PATH 下 fallback 目录可命中；
-- 终态分类：cli_missing 归因、终态窗口不按 300s 续期、终态审计幂等、恢复通知；
-- 脱敏：credential 只出前缀+hash，任何分支无令牌明文；
-- installed 收敛：engine_health_ok 远端分支增 installed，写入侧派生 offline；
-- 软归档：僵尸 runtime 幂等 soft_archive，不 DELETE。
-"""
 import os
 import sys
 
@@ -148,7 +139,6 @@ def _cleanup_7586(cid):
 
 
 def _insert_worker_instance(cred_uid, device_name):
-    """登记一条 worker 实例租约（告警/审计的 instance_name 来源）。"""
     now = datetime.now(timezone.utc).isoformat()
     with db_lock:
         c = db.cursor()
@@ -478,7 +468,6 @@ class TestRuntimeListInstallState:
 
 
 class TestAgentRuntimesApiInstallState:
-    """UI 实际消费的 /api/settings/agent-runtimes 必须带 install_state/reason。"""
 
     def test_endpoint_derives_install_state_and_reason(self):
         from src.domains.mgmt.routes.settings import get_agent_runtimes

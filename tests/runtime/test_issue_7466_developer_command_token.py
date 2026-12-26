@@ -1,4 +1,3 @@
-"""Issue #7466：开发者指令只认独立成行的显式 token，中文状态描述不再是指令。"""
 import json
 import sqlite3
 import sys
@@ -61,7 +60,7 @@ def _mock_db(monkeypatch):
     _conn.close()
 
 
-from src.domains.runtime.pipeline import event_pipeline as ep  # noqa: E402
+from src.domains.runtime.pipeline import event_pipeline as ep
 
 RK = "gitcode:test/issue7466"
 NUM = 7466

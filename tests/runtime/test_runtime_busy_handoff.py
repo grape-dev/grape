@@ -1,4 +1,3 @@
-"""Issue 306: a full bound worker is reachable; next-stage work must queue."""
 import concurrent.futures
 from datetime import datetime, timedelta, timezone
 import json
@@ -97,8 +96,6 @@ def test_concurrent_polls_do_not_exceed_bound_capacity(engines):
 
 @pytest.mark.parametrize('failure',['offline','stale','unhealthy','probe','tag','scope'])
 def test_physically_unreachable_bound_engine_kept_queued_for_stale_verdict(engines,failure):
-    # Issue #1487 改动C：claim 阶段池全不可达只是单次瞬时快照，不判死——
-    # 保持 queued 交 _check_stale_queued_tasks 的 120s 窗口统一裁决。
     bound, outside = engines
     with db_lock:
         if failure == 'offline': db.execute("UPDATE agent_runtimes SET status='offline' WHERE id=?",(bound,))

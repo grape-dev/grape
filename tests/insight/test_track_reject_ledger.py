@@ -1,12 +1,3 @@
-"""拒收台账写入路径（store.record_rejects）的两条分支。
-
-锁的不是"计数对不对"，而是**连接选择**：
-1. 本域有自有 DSN（三库拓扑）→ 走 cursor_for 的域连接，**不拿进程级 db_lock**；
-2. 单库/测试拓扑 → 回落进程主库 + db_lock，并由 cursor_for 负责 commit。
-
-为什么值得锁：拒收台账是拒收风暴时的热路径，挂全局锁会和写路径串行
-（历史上有批扫描占进程锁导致 504 的事故）。
-"""
 import sqlite3
 from contextlib import contextmanager
 
@@ -34,12 +25,11 @@ def conn():
 
 
 class _ForbiddenLock:
-    """进程级 db_lock 的替身：一旦被 with 进入就说明走了慢路径。"""
 
     def __enter__(self):
         raise AssertionError("自有 DSN 分支不应拿进程级 db_lock")
 
-    def __exit__(self, *exc):  # pragma: no cover - 进不来
+    def __exit__(self, *exc):
         return False
 
 

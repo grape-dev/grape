@@ -1,15 +1,3 @@
-"""embedded 门在 external 形态下必须 410（严格形态，2026-12-13 真机定案）。
-
-背景（真机 .207 实证）：worker 侧 `rebase_broker_url` 早期实现把 `/llm-gw` 前缀
-吃掉，沙箱请求落到 `/api/llm-proxy/`（embedded 门）。两扇门都 200、任务都
-completed —— 数据面零请求、审计零行，验收看不出来。改为严格形态后：
-external 时业务进程上的 embedded 门 410（响亮失败），只有数据面进程放行。
-
-三条断言：
-1. external + 业务进程 → 410 + code=wrong_door（并落一条 wrong_door 审计）
-2. external + 数据面进程（GRAPE_LLM_BROKER_DATAPLANE=1）→ 不拦（走到票校验 → 401）
-3. embedded + 业务进程 → 不拦（老形态照常可用）
-"""
 from __future__ import annotations
 
 import pytest
@@ -69,7 +57,6 @@ async def test_dataplane_process_is_exempt(monkeypatch, audited):
     async with AsyncClient(transport=ASGITransport(app=_app()), base_url="http://t") as c:
         r = await c.post("/api/llm-proxy/t1/t_wd/chat/completions",
                          headers={"Authorization": "Bearer tkh1.forged.sig"}, json={})
-    # 数据面放行 → 走到票校验（伪造票 401），但绝不是 wrong_door
     assert r.status_code == 401, r.text
 
 

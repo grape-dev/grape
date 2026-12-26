@@ -1,8 +1,3 @@
-"""Issue #6780：场景概览用户评论读写与建表。
-
-覆盖验收：发表评论（登录、纯文本、≤1000 字、写审计）、列表分页默认 20 上限 50、
-存量库幂等建评论表。
-"""
 from __future__ import annotations
 
 import sqlite3
@@ -40,7 +35,6 @@ def _cleanup(sid: int) -> None:
 
 
 def _force_same_created_at(sid: int, ts: str = "2026-01-01 00:00:00") -> None:
-    """把本场景评论的 created_at 压成同一秒，复现秒级时间+随机 id 的排序失效场景。"""
     with user_db.db_lock:
         c = user_db._mg_db.cursor()
         c.execute("UPDATE grape_t_scene_comment SET created_at=? WHERE scene_id=?",
@@ -76,7 +70,6 @@ def test_scene_comment_pagination():
 
 
 def test_scene_comment_order_stable_within_same_second():
-    """同一秒发布的多条评论仍严格按发布先后出列，分页拼接不重复不丢条。"""
     sid = _scene_id("issue6780-comment-same-second")
     try:
         contents = [f"同秒第{i}条" for i in range(5)]
@@ -156,7 +149,6 @@ def test_comment_table_ddl_is_idempotent():
 
 
 def test_scene_comment_migration_uses_fresh_version():
-    """202612140003 早已盖章，修复必须换新号，否则存量库按 version 跳过、seq 永不补。"""
     from src.api import db_setup as ds
 
     versions = {m.version: m.name for m in ds._MIGRATIONS}
@@ -165,7 +157,6 @@ def test_scene_comment_migration_uses_fresh_version():
 
 
 def test_migration_backfills_duplicate_legacy_seq():
-    """同场景多条无 seq 旧行在唯一索引前按 (created_at, id) 消重编号。"""
     from src.domains.mgmt.migrations import scene_comment_table as mig
     from src.domains.mgmt.scene_market_detail_schema import COMMENT_INDEXES
 
@@ -196,7 +187,6 @@ def test_migration_backfills_duplicate_legacy_seq():
 
 
 def test_scene_comment_seq_unique_constraint():
-    """(scene_id, seq) 唯一约束存在：跨进程撞号必须被库拒绝而不是静默重序。"""
     sid = _scene_id("issue6780-comment-unique")
     try:
         user_db.create_scene_comment(sid, "u-6780", "tester", "第一条")
@@ -215,7 +205,6 @@ def test_scene_comment_seq_unique_constraint():
 
 
 def test_migration_adds_seq_column_to_legacy_table():
-    """早期已建（无 seq）的单行评论由迁移幂等补列，旧行 seq 落默认 0。"""
     from src.domains.mgmt.migrations import scene_comment_table as mig
 
     conn = sqlite3.connect(":memory:")
