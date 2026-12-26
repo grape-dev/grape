@@ -1585,17 +1585,37 @@ def _normalize_task_event_seq_for_write(repo_key, seq, evt, runtime_id,
         log.warning(f"task write: event_seq domain check failed repo={repo_key}: {e}")
         return seq, None, ""
 
-def _select_online_engine_for_org(rows, repo_org_id, is_personal_org):
+def _select_online_engine_for_org(rows, repo_org_id, is_personal_org, org_index: int = 2):
     from src.kernel.org_scope import normalize_org_id as _org_key
     self_key = _org_key(repo_org_id)
     strict = bool(repo_org_id) and not is_personal_org
     for row in rows or []:
-        row_key = _org_key(row[2] if len(row) > 2 else None)
+        row_key = _org_key(row[org_index] if len(row) > org_index else None)
         if strict:
             if row_key == self_key:
                 return row
         elif row_key in ("", self_key):
             return row
+    return None
+
+
+def _capacity_runtime_rows(c, where_sql: str, params: tuple, order_sql: str | None = None):
+    from src.domains.runtime.public import capacity_candidate_rows
+
+    return capacity_candidate_rows(c, where_sql, params, order_sql=order_sql)
+
+
+def _pick_capacity_runtime(c, where_sql: str, params: tuple, order_sql: str | None = None):
+    from src.domains.runtime.public import runtime_capacity_ok
+
+    for row in _capacity_runtime_rows(c, where_sql, params, order_sql=order_sql):
+        if len(row) < 6:
+            return row
+        ok, reason = runtime_capacity_ok(row)
+        if ok:
+            return row
+        log.info(f"Pipeline: engine {row[0]}({row[1]}) skipped"
+                 f" by capacity guard (reason={reason})")
     return None
 
 
@@ -6748,12 +6768,11 @@ def _stage_dispatch_4(state):
                 with _dbl:
                     state._c = _rt_db.cursor()
                     state._ph253 = ",".join("?" * len(state._pool_ids_253))
-                    state._c.execute(
-                        f"SELECT id, name FROM agent_runtimes WHERE status='online' AND healthy=1 "
-                        f"AND id IN ({state._ph253}){state._excl_local_5294} "
-                        f"ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END LIMIT 1",
+                    _excl253 = state._excl_local_5294.replace("credential_id", "ar.credential_id")
+                    state._row = _pick_capacity_runtime(
+                        state._c,
+                        f"ar.status='online' AND ar.healthy=1 AND ar.id IN ({state._ph253}){_excl253}",
                         tuple(state._pool_ids_253))
-                    state._row = state._c.fetchone()
                 if state._row:
                     state._picked_253 = state._row[0]
                     state.engine_id = state._row[0]
@@ -6789,8 +6808,24 @@ def _stage_dispatch_4(state):
                     state._mr = (state._mr_org,) if state._mr_org else None
                     state._mr_org_id = (state._mr[0] if state._mr and state._mr[0] else 0)
                     state._is_personal = is_org_personal(state._mr_org_id) if state._mr_org_id else True
-                    state._c.execute(f"SELECT id, name, org_id FROM agent_runtimes WHERE status='online' AND healthy=1{state._excl_local_5294} ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END")
-                    state._row = _select_online_engine_for_org(state._c.fetchall(), state._mr_org_id, state._is_personal)
+                    _excl_org = state._excl_local_5294.replace("credential_id", "ar.credential_id")
+                    _rows_org = _capacity_runtime_rows(
+                        state._c,
+                        f"ar.status='online' AND ar.healthy=1{_excl_org}", ())
+                    from src.domains.runtime.public import runtime_capacity_ok
+                    _rows_org_ok = []
+                    for _cand in _rows_org:
+                        if len(_cand) < 6:
+                            _rows_org_ok.append(_cand)
+                            continue
+                        _ok, _reason = runtime_capacity_ok(_cand)
+                        if _ok:
+                            _rows_org_ok.append(_cand)
+                        else:
+                            log.info(f"Pipeline: engine {_cand[0]}({_cand[1]}) skipped"
+                                     f" by capacity guard (reason={_reason})")
+                    state._row = _select_online_engine_for_org(_rows_org_ok, state._mr_org_id,
+                                                             state._is_personal, org_index=7)
                 log.info(f"Pipeline: engine query done, row={state._row}, seq={state.seq}")
                 if state._row:
                     state.engine_id = state._row[0]

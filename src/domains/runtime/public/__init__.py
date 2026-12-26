@@ -2,6 +2,7 @@ from __future__ import annotations
 from src.kernel.config import log
 
 import json
+import os
 import time
 import threading
 from contextlib import contextmanager
@@ -8659,16 +8660,121 @@ def event_issue_id_by_seq(repo_key: str, seq):
         return c.fetchone()
 
 
+_DEFAULT_CAPACITY_STALE_SECONDS = 60
+_CAPACITY_CREDENTIAL_COLUMNS = frozenset({
+    "load_avg",
+    "spec",
+    "mem_available_mb",
+    "mem_reported_at",
+    "last_seen_at",
+})
+_DEFAULT_CAPACITY_ORDER = (
+    "CASE ar.name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END, ar.id ASC"
+)
+
+
+def _capacity_stale_seconds() -> int:
+    raw = (os.environ.get("RUNTIME_CAPACITY_STALE_SECONDS") or "").strip()
+    if raw:
+        try:
+            value = int(raw)
+            if value > 0:
+                return value
+        except (TypeError, ValueError):
+            pass
+    return _DEFAULT_CAPACITY_STALE_SECONDS
+
+
+def _parse_spec(spec) -> tuple[int | None, int | None]:
+    import re
+
+    match = re.match(r"^\s*(\d+)\s*C\s*(\d+)\s*G\s*$", str(spec or ""), re.IGNORECASE)
+    if not match:
+        return (None, None)
+    return (int(match.group(1)), int(match.group(2)))
+
+
+def _parse_iso_ts(raw) -> float | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        from datetime import datetime, timezone
+
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def runtime_capacity_ok(row) -> tuple[bool, str]:
+    if not row or len(row) < 6:
+        return (True, "fail_open_missing")
+    _id, _name, load_avg, spec, mem_available_mb, mem_reported_at = row[:6]
+    last_seen_at = row[6] if len(row) > 6 else None
+    reported_ts = _parse_iso_ts(mem_reported_at)
+    if reported_ts is None:
+        reported_ts = _parse_iso_ts(last_seen_at)
+    if reported_ts is None or (time.time() - reported_ts) > _capacity_stale_seconds():
+        return (True, "fail_open_stale")
+    cores, mem_gb = _parse_spec(spec)
+    if cores is not None and load_avg not in (None, ""):
+        try:
+            load1 = float(str(load_avg).split(",")[0])
+        except (TypeError, ValueError):
+            load1 = None
+        if load1 is not None and load1 > cores * 2:
+            return (False, f"overloaded_load1_{load1:g}_cores_{cores}")
+    if cores is not None and mem_gb is not None and mem_available_mb is not None:
+        try:
+            avail = int(mem_available_mb)
+        except (TypeError, ValueError):
+            avail = None
+        if avail is not None and avail * 10 < mem_gb * 1024:
+            return (False, f"low_memory_avail_{avail}mb_of_{mem_gb}g")
+    return (True, "")
+
+
+def capacity_candidate_rows(c, where_sql: str, params: tuple, order_sql: str | None = None):
+    from src.kernel.ddl_safety import table_columns_probe
+
+    order = order_sql or _DEFAULT_CAPACITY_ORDER
+    cols, err = table_columns_probe(c, "runtime_credentials")
+    if not err and _CAPACITY_CREDENTIAL_COLUMNS <= cols:
+        c.execute(
+            "SELECT ar.id, ar.name, rc.load_avg, rc.spec, rc.mem_available_mb,"
+            " rc.mem_reported_at, rc.last_seen_at, ar.org_id FROM agent_runtimes ar"
+            " LEFT JOIN runtime_credentials rc ON rc.id=ar.credential_id"
+            f" WHERE {where_sql} ORDER BY {order}", params)
+        return list(c.fetchall() or [])
+    if err:
+        log.debug(f"capacity_candidate_rows probe degraded: {err}")
+    plain_where = where_sql.replace("ar.", "")
+    plain_order = order.replace("ar.", "")
+    c.execute(
+        f"SELECT id, name, org_id FROM agent_runtimes WHERE {plain_where}"
+        f" ORDER BY {plain_order}", params)
+    return [(row[0], row[1], None, None, None, None, None, row[2])
+            for row in (c.fetchall() or [])]
+
+
 def first_online_runtime():
     from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
-    _excl = " AND credential_id<>0" if disable_recognize_local_engine() else ""
+
+    excl = " AND ar.credential_id<>0" if disable_recognize_local_engine() else ""
     with _any_cursor() as c:
-        c.execute(
-            "SELECT id, name FROM agent_runtimes WHERE status='online' AND healthy=1"
-            f"{_excl} "
-            "ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END "
-            "LIMIT 1")
-        return c.fetchone()
+        rows = capacity_candidate_rows(c, f"ar.status='online' AND ar.healthy=1{excl}", ())
+    for row in rows:
+        if len(row) < 6:
+            return (row[0], row[1])
+        ok, reason = runtime_capacity_ok(row)
+        if ok:
+            return (row[0], row[1])
+        log.info(f"first_online_runtime: engine {row[0]}({row[1]}) skipped"
+                 f" (capacity reason={reason})")
+    return None
 
 
 def terminal_task_statuses() -> tuple[str, ...]:

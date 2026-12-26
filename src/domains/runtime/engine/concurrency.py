@@ -1,8 +1,7 @@
-"""Worker 并发上限按宿主机内存推导（Issue #4515）。
+"""Worker 并发上限按宿主机规格推导（Issue #4515 / #4516）。
 
-单任务引擎实测约 0.6GiB，按每 1.5GiB 一个并发槽留余量；上限 20 防止大内存节点
-把内存压力集中到一个 worker。``RUNTIME_MAX_CONCURRENT_TASKS`` 显式设置时原样采用，
-运维覆盖优先于推导。
+取 CPU 与内存双约束的较小值：min(cores*2, MemTotal//1.5GiB, 20)，下限 2。
+``RUNTIME_MAX_CONCURRENT_TASKS`` 显式设置在 1-100 合法域内原样采用，域外回退推导。
 """
 
 from __future__ import annotations
@@ -13,14 +12,28 @@ log = logging.getLogger(__name__)
 import os
 
 MAX_CONCURRENT_CAP = 20
+MIN_CONCURRENT = 2
 BYTES_PER_SLOT = int(1.5 * 1024 ** 3)
 
 
-def derive_max_concurrent(mem_total_bytes: int | None) -> int:
-    """按总内存推导默认并发；内存未知时回落上限，避免误把大节点压到 1。"""
+def derive_max_concurrent(mem_total_bytes: int | None, cores: int | None = None) -> int:
     if not mem_total_bytes or mem_total_bytes <= 0:
         return MAX_CONCURRENT_CAP
-    return max(1, min(MAX_CONCURRENT_CAP, int(mem_total_bytes // BYTES_PER_SLOT)))
+    if cores is None:
+        cores = host_cpu_count()
+    if not cores or cores <= 0:
+        return MAX_CONCURRENT_CAP
+    by_cpu = cores * 2
+    by_mem = int(mem_total_bytes // BYTES_PER_SLOT)
+    return max(MIN_CONCURRENT, min(by_cpu, by_mem, MAX_CONCURRENT_CAP))
+
+
+def host_cpu_count() -> int | None:
+    try:
+        count = os.cpu_count()
+    except Exception:
+        return None
+    return count if count and count > 0 else None
 
 
 def host_mem_total_bytes() -> int | None:
@@ -68,8 +81,8 @@ def resolve_max_concurrent(env_value: str | None = None) -> int:
     if raw:
         try:
             value = int(raw)
-            if value > 0:
+            if 1 <= value <= 100:
                 return value
         except ValueError:
             log.debug("suppressed exception")
-    return derive_max_concurrent(host_mem_total_bytes())
+    return derive_max_concurrent(host_mem_total_bytes(), host_cpu_count())

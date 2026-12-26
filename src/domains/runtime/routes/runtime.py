@@ -722,6 +722,7 @@ class _HeartbeatBodyBase(BaseModel):
     bandwidth_mbps: float | None = None
     load_avg: str | None = None
     spec: str = ""
+    mem_available_mb: int | None = None
     acp_state_db_bytes: float = 0.0
     acp_state_db_cleanup_counts: str = ""
     acp_state_db_bytes_freed_total: float = 0.0
@@ -1335,6 +1336,11 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                     _disk_reported = True
         if _disk_reported:
             _set.append("disk_reported_at=?")
+            _vals.append(now)
+        if body.mem_available_mb is not None:
+            _set.append("mem_available_mb=?")
+            _vals.append(body.mem_available_mb)
+            _set.append("mem_reported_at=?")
             _vals.append(now)
         if body.spec:
             _set.append("spec=?")
