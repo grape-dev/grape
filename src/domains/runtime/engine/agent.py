@@ -5108,11 +5108,14 @@ async def _startup_liveness():
 
 
 async def _presence_heartbeat_loop(client, runtime_ids, interval: float,
-                                   on_heartbeat=None) -> None:
+                                   on_heartbeat=None, busy_slots_fn=None) -> None:
     while True:
         _touch_liveness_heartbeat()
         try:
-            _resp = await client.heartbeat(runtime_ids)
+            _metrics = None
+            if busy_slots_fn is not None:
+                _metrics = {"busy_slots": int(busy_slots_fn())}
+            _resp = await client.heartbeat(runtime_ids, metrics=_metrics)
             if on_heartbeat is not None:
                 on_heartbeat(_resp)
         except Exception as _e:
@@ -5263,9 +5266,11 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
         asyncio.create_task(_report_replay_loop(client), name="worker-report-replay")
     except Exception as e:
         log.warning(f"start report replay loop failed: {e}")
-    asyncio.create_task(_presence_heartbeat_loop(client, runtime_ids, heartbeat_interval,
-                                                 on_heartbeat=_absorb_wake_claims),
-                        name="worker-presence-heartbeat")
+    asyncio.create_task(_presence_heartbeat_loop(
+        client, runtime_ids, heartbeat_interval,
+        on_heartbeat=_absorb_wake_claims,
+        busy_slots_fn=lambda: min(len(active_sessions), int(max_concurrent))),
+        name="worker-presence-heartbeat")
     heartbeat_fail_streak = 0
     HEARTBEAT_FAIL_THRESHOLD = 3
     RE_REGISTER_INTERVAL = _REREGISTER_INTERVAL
@@ -5854,6 +5859,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
         if now - last_heartbeat >= heartbeat_interval:
             _recent_logs = _collect_recent_logs()
             _metrics = _collect_worker_metrics()
+            _metrics["busy_slots"] = min(len(active_sessions), int(max_concurrent))
             _probe_results = _collect_worker_probe_results()
             ok = await client.heartbeat(runtime_ids, log_lines=_recent_logs, metrics=_metrics, probe_results=_probe_results)
             _absorb_wake_claims(ok)

@@ -723,6 +723,7 @@ class _HeartbeatBodyBase(BaseModel):
     load_avg: str | None = None
     spec: str = ""
     mem_available_mb: int | None = None
+    busy_slots: int | None = None
     acp_state_db_bytes: float = 0.0
     acp_state_db_cleanup_counts: str = ""
     acp_state_db_bytes_freed_total: float = 0.0
@@ -1593,19 +1594,27 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
             cancelled_tasks = [r[0] for r in rows]
 
             try:
-                for _rid in body.runtime_ids:
-                    c.execute(
-                        "SELECT COUNT(*) FROM agent_tasks "
-                        "WHERE runtime_id=? AND status IN ('dispatched','running')",
-                        (_rid,))
-                    _actual = c.fetchone()[0] or 0
-                    c.execute("SELECT busy_slots FROM agent_runtimes WHERE id=?", (_rid,))
-                    _busy = c.fetchone()[0] or 0
-                    if _busy != _actual:
-                        log.info(f"heartbeat busy_slots reconcile: runtime={_rid} "
-                                 f"busy={_busy} actual={_actual} -> reset")
-                        c.execute("UPDATE agent_runtimes SET busy_slots=? WHERE id=?",
-                                  (_actual, _rid))
+                if body.busy_slots is not None:
+                    _reported_busy = max(0, int(body.busy_slots))
+                    for _rid in body.runtime_ids:
+                        c.execute(
+                            "UPDATE agent_runtimes SET busy_slots=? "
+                            "WHERE id=? AND credential_id=?",
+                            (_reported_busy, _rid, credential_id))
+                else:
+                    for _rid in body.runtime_ids:
+                        c.execute(
+                            "SELECT COUNT(*) FROM agent_tasks "
+                            "WHERE runtime_id=? AND status IN ('dispatched','running')",
+                            (_rid,))
+                        _actual = c.fetchone()[0] or 0
+                        c.execute("SELECT busy_slots FROM agent_runtimes WHERE id=?", (_rid,))
+                        _busy = c.fetchone()[0] or 0
+                        if _busy != _actual:
+                            log.info(f"heartbeat busy_slots reconcile: runtime={_rid} "
+                                     f"busy={_busy} actual={_actual} -> reset")
+                            c.execute("UPDATE agent_runtimes SET busy_slots=? WHERE id=?",
+                                      (_actual, _rid))
             except Exception as _bre:
                 log.warning(f"heartbeat busy_slots reconcile failed: {_bre}")
             try:
