@@ -13,6 +13,7 @@ from src.kernel.prompt_untrusted import (
     POLICY_BLOCKED_ERROR_CODE,
 )
 from .base import AgentBackend
+from .npm_global_path import finalize_agent_path
 from .opencode import OpencodeBackend
 from .codearts import CodeArtsBackend
 from .hermes import HermesBackend
@@ -1605,6 +1606,10 @@ def _auth_file_usable(path: str, cwd: str = "") -> bool:
 def _publish_auth_ready(env: dict, *, cwd: str = "", file_channel: bool = False,
                         auth_file: str | None = None, label: str = "",
                         backend_name: str = "") -> bool:
+    try:
+        finalize_agent_path(env, cwd=cwd, label=label)
+    except Exception as _np_e:  # noqa: BLE001 - PATH 收口失败不得中断凭据发布
+        log.warning(f"{label}agent PATH finalize skipped: {type(_np_e).__name__}: {_np_e}")
     env.pop("GRAPE_AUTH_READY", None)
     env.pop("GRAPE_AUTH_FILE", None)
     if file_channel:
