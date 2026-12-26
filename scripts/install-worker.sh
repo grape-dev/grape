@@ -1703,17 +1703,42 @@ fi
 # 两处各写一份判据时，探针输入或期望值一改就只剩一处生效（PR #3427 F2 / REQ-D14）。
 # 都不看 `command -v jq`：exit-3 占位桩同样命中 which，只查存在性测不出桩。
 _jq_probe_py() {
-  # 退出码：0=可用、10=不可用、其它=无法复用包内探针（调用方据此退回内联判据）
   [ -x "$VENV/bin/python" ] || return 2
   "$VENV/bin/python" -c '
 import sys
 sys.path.insert(0, sys.argv[1])
 try:
-    from src.domains.runtime.engine.jq_guard import STATUS_OK, probe
+    from src.domains.runtime.engine.jq_guard import STATUS_OK, contract_probe
 except ImportError:
     raise SystemExit(2)
-raise SystemExit(0 if probe().get("status") == STATUS_OK else 10)
+raise SystemExit(0 if contract_probe().get("status") == STATUS_OK else 10)
 ' "$INSTALL_DIR" >/dev/null 2>&1
+}
+_jq_bin_contract() {
+  _exe="$1"
+  [ -n "$_exe" ] && [ -x "$_exe" ] || return 1
+  "$_exe" --version >/dev/null 2>&1 || return 1
+  [ "$(printf '{"a":1}' | "$_exe" -r .a 2>/dev/null)" = "1" ] || return 1
+  _jq_dir="${TMPDIR:-/tmp}/grape-jq-contract-$$"
+  mkdir -p "$_jq_dir" || return 1
+  printf '%s\n' '{"number": 1, "title": "demo", "labels": ["auto-pr"]}' > "$_jq_dir/want.json"
+  printf '%s\n' '{"number": 1, "title": "demo", "labels": ["auto-pr"]}' > "$_jq_dir/target.json"
+  printf '%s\n' '{"number": 1, "title": "other", "labels": ["auto-pr"]}' > "$_jq_dir/neg.json"
+  _jq_expr='has("number") and .title == $want[0].title and .labels == $want[0].labels'
+  _jq_rc_pos=0
+  "$_exe" -e --slurpfile want "$_jq_dir/want.json" "$_jq_expr" "$_jq_dir/target.json" >/dev/null 2>&1 || _jq_rc_pos=$?
+  _jq_rc_neg=0
+  "$_exe" -e --slurpfile want "$_jq_dir/want.json" "$_jq_expr" "$_jq_dir/neg.json" >/dev/null 2>&1 || _jq_rc_neg=$?
+  _jq_rc_arg=0
+  "$_exe" -n -e --argjson want '{"a": 1}' '$want.a == 1' >/dev/null 2>&1 || _jq_rc_arg=$?
+  _jq_rc_unk=0
+  _jq_unk_out="$("$_exe" --grape-unsupported-jq-option -n . 2>&1)" || _jq_rc_unk=$?
+  rm -f "$_jq_dir/want.json" "$_jq_dir/target.json" "$_jq_dir/neg.json"
+  rmdir "$_jq_dir" 2>/dev/null || true
+  [ "$_jq_rc_pos" = "0" ] && [ "$_jq_rc_neg" = "1" ] && [ "$_jq_rc_arg" = "0" ] || return 1
+  [ "$_jq_rc_unk" != "0" ] || return 1
+  case "$_jq_unk_out" in *Traceback*) return 1 ;; esac
+  return 0
 }
 _jq_ok() {
   _jq_rc=0
@@ -1721,10 +1746,27 @@ _jq_ok() {
   case "$_jq_rc" in
     0|10) return "$_jq_rc" ;;
   esac
-  # 内联兜底与包内探针同口径：`--version` 成功 + 最小取值还原 1。
-  command -v jq >/dev/null 2>&1 \
-    && jq --version >/dev/null 2>&1 \
-    && [ "$(echo '{"a":1}' | jq -r .a 2>/dev/null)" = "1" ]
+  _jq_bin_contract "$(command -v jq 2>/dev/null || true)"
+}
+_real_jq_path() {
+  for _cand in "$INSTALL_DIR/bin/jq" /usr/local/bin/jq /usr/bin/jq /bin/jq; do
+    if [ -x "$_cand" ] && _jq_bin_contract "$_cand"; then echo "$_cand"; return 0; fi
+  done
+  return 1
+}
+_clean_jq_shim() {
+  _real="$(_real_jq_path 2>/dev/null || true)"
+  [ -n "$_real" ] || return 0
+  for _shim in "$HOME/.local/bin/jq" /root/.local/bin/jq; do
+    [ -e "$_shim" ] || continue
+    [ "$_shim" = "$_real" ] && continue
+    if _jq_bin_contract "$_shim"; then continue; fi
+    if ln -sf "$_real" "$_shim" 2>/dev/null || rm -f "$_shim" 2>/dev/null; then
+      log "Replaced unusable jq shim at $_shim -> $_real"
+    else
+      log "Warning: unusable jq shim at $_shim could not be replaced"
+    fi
+  done
 }
 # 受限网络兜底：安装包按架构携带静态 jq（jq-<arch>/jq，沿用 python-<arch>/ 布局）。
 # 在线包管理器路径被镜像不可达阻断时，主控下发的包本身仍可完成升级。
@@ -1750,6 +1792,7 @@ _install_bundled_jq() {
   log "jq installed from bundled binary ($TARGET_ARCH -> $INSTALL_DIR/bin/jq)"
 }
 install_jq() {
+  _clean_jq_shim
   if _jq_ok; then
     log "jq already usable ($(jq --version 2>/dev/null))"
     return 0
@@ -1760,13 +1803,14 @@ install_jq() {
     if ! _jq_ok; then
       _install_bundled_jq || true
     fi
+    _clean_jq_shim
     if _jq_ok; then
       log "jq installed ($(jq --version 2>/dev/null))"
     else
       log "Warning: jq still unusable after install -- skill pipelines will warn at worker startup (Issue #6422)"
     fi
   else
-    if _install_bundled_jq && _jq_ok; then
+    if _install_bundled_jq && _clean_jq_shim && _jq_ok; then
       log "Hint: bundled jq installed at $INSTALL_DIR/bin/jq; add it to PATH for skill pipelines:"
       log "  export PATH=\"$INSTALL_DIR/bin:\$PATH\""
     else
