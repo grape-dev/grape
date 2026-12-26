@@ -12,6 +12,7 @@
 ## Acceptance
 
 - Vault 写入后数据库 `secret` 列为密文；归属不匹配调用 `get_secret` 返回 `None`。
-- PUT/GET config 不落明文、不回显明文；提交他人句柄返回 400/403。
+- 存量明文凭据经幂等迁移重加密，overlay 明文凭据转为 Vault 句柄；上线验收包含受影响 `ov_api_key`/插件 API Key 轮换，以及历史备份/只读副本的隔离或失效。
+- PUT/GET config 不落明文、不回显明文；GET 返回的掩码值原样回写 PUT 不覆盖已有 Vault 句柄与真实密钥；提交他人句柄返回 400/403，跨租户 `org_cell` 句柄注入被拒绝。
 - `_child_env` 输出不含平台密钥与数据库密码类变量。
 - pip 安装使用 `--only-binary=:all:`、禁止 extra-index/VCS 并在隔离环境执行。
