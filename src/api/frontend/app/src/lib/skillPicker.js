@@ -146,6 +146,35 @@ function escapeHtml(text) {
     .replace(/'/g, '&#39;')
 }
 
+function stripInlineYamlComment(val) {
+  let quote = ''
+  for (let i = 0; i < val.length; i += 1) {
+    const ch = val[i]
+    if (quote) {
+      if (ch === '\\' && quote === '"') {
+        i += 1
+      } else if (ch === quote) {
+        quote = ''
+      }
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      continue
+    }
+    if (ch === '#' && i > 0 && /\s/.test(val[i - 1])) {
+      return val.slice(0, i).trim()
+    }
+  }
+  return val.trim()
+}
+
+/**
+ * Parse the common SKILL.md YAML frontmatter subset:
+ * - top-level scalar values (inline ` # comment` stripped outside quotes),
+ * - block scalars (`|`, `>`, `|-`, `>-`) where indented `#` lines remain literal,
+ * - `- ` sequence items (nested mapping lines stop collection instead of flattening).
+ */
 function parseYAMLFrontMatter(text) {
   const lines = String(text || '').split(/\r?\n/)
   const entries = []
@@ -186,16 +215,13 @@ function parseYAMLFrontMatter(text) {
       while (i < lines.length) {
         const li = lines[i]
         if (/^\s+-\s+/.test(li)) {
-          listItems.push(li.replace(/^\s+-\s+/, '').trim())
-          i += 1
-        } else if (/^\s{2,}\w/.test(li) && !/^\s+-\s/.test(li)) {
-          listItems.push(li.trim())
+          listItems.push(stripInlineYamlComment(li.replace(/^\s+-\s+/, '').trim()))
           i += 1
         } else break
       }
       value = listItems.length > 0 ? listItems.join(', ') : ''
     } else {
-      value = valPart
+      value = stripInlineYamlComment(valPart)
       i += 1
     }
     entries.push({ key, value })

@@ -162,6 +162,33 @@ async function run() {
   assert.strictEqual(fallbackRendered, '<pre class="skm-pv-md-raw">&lt;b&gt;raw&lt;/b&gt;</pre>')
   assert.strictEqual(renderSkillPreviewHtml('', () => '<p>x</p>'), '')
 
+  // 8. YAML frontmatter edge cases: inline comments, nested mappings, block scalar '#' lines
+  const edgeSkill = [
+    '---',
+    'name: demo-skill  # inline note',
+    'label: "keep # inside quotes"',
+    'meta:',
+    '  owner: team-a',
+    '  tier: p0',
+    'tags:',
+    '  - alpha',
+    '  - beta  # tag note',
+    'notes: |',
+    '  line 1',
+    '  # literal heading inside block',
+    '---',
+    'Body text',
+  ].join('\n')
+  const edgeHtml = renderSkillPreviewHtml(edgeSkill, (body) => '<p>' + body.trim() + '</p>')
+  assert.ok(edgeHtml.includes('<tr><th>name</th><td>demo-skill</td></tr>'))
+  assert.ok(!edgeHtml.includes('inline note'))
+  assert.ok(edgeHtml.includes('<tr><th>label</th><td>&quot;keep # inside quotes&quot;</td></tr>'))
+  assert.ok(edgeHtml.includes('<tr><th>meta</th><td></td></tr>'))
+  assert.ok(!edgeHtml.includes('owner: team-a'))
+  assert.ok(edgeHtml.includes('<tr><th>tags</th><td>alpha, beta</td></tr>'))
+  assert.ok(!edgeHtml.includes('tag note'))
+  assert.ok(edgeHtml.includes('# literal heading inside block'))
+
   console.log('PASS: test_issue_8021_skill_picker_preview')
 }
 
