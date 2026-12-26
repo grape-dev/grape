@@ -95,11 +95,17 @@ def test_verify_rejects_wrong_shape(conn):
 
 def test_mysql_indexes_keep_prefix_lengths():
     decls = {spec["name"]: spec for spec in mig._INDEXES}
-    assert "repo_key(191)" in decls["idx_event_skipped_repo_issue_reason"]["mysql"]
-    assert "reason(96)" in decls["idx_event_skipped_repo_issue_reason"]["mysql"]
-    assert "event_type(48)" in decls["idx_event_skipped_repo_issue_event_type"]["mysql"]
-    assert decls["idx_event_skipped_repo_issue_reason"]["mysql_shape"][-1] == ("id", None)
-    assert decls["idx_event_skipped_repo_issue_event_type"]["mysql_shape"][-1] == ("id", None)
+    p = mig.TEXT_INDEX_PREFIX
+    for name, spec in decls.items():
+        for col in ("repo_key", "issue_id"):
+            assert f"{col}({p})" in spec["mysql"]
+        assert spec["mysql_shape"][-1] == ("id", None)
+    assert f"reason({p})" in decls["idx_event_skipped_repo_issue_reason"]["mysql"]
+    assert f"event_type({p})" in decls["idx_event_skipped_repo_issue_event_type"]["mysql"]
+    assert decls["idx_event_skipped_repo_issue_reason"]["mysql_shape"] == (
+        ("repo_key", p), ("issue_id", p), ("reason", p), ("id", None))
+    assert decls["idx_event_skipped_repo_issue_event_type"]["mysql_shape"] == (
+        ("repo_key", p), ("issue_id", p), ("event_type", p), ("id", None))
 
 
 def test_registered_and_stamped_through_executor(conn):

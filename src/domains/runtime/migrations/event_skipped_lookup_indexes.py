@@ -1,22 +1,24 @@
 from __future__ import annotations
 
 TABLE = "event_skipped"
+TEXT_INDEX_PREFIX = 191
 
 _INDEXES = (
     {
         "name": "idx_event_skipped_repo_issue_reason",
         "mysql": (
             "CREATE INDEX idx_event_skipped_repo_issue_reason "
-            "ON event_skipped(repo_key(191), issue_id(96), reason(96), id)"
+            f"ON event_skipped(repo_key({TEXT_INDEX_PREFIX}), "
+            f"issue_id({TEXT_INDEX_PREFIX}), reason({TEXT_INDEX_PREFIX}), id)"
         ),
         "sqlite": (
             "CREATE INDEX IF NOT EXISTS idx_event_skipped_repo_issue_reason "
             "ON event_skipped(repo_key, issue_id, reason, id)"
         ),
         "mysql_shape": (
-            ("repo_key", 191),
-            ("issue_id", 96),
-            ("reason", 96),
+            ("repo_key", TEXT_INDEX_PREFIX),
+            ("issue_id", TEXT_INDEX_PREFIX),
+            ("reason", TEXT_INDEX_PREFIX),
             ("id", None),
         ),
         "sqlite_shape": ("repo_key", "issue_id", "reason", "id"),
@@ -25,16 +27,18 @@ _INDEXES = (
         "name": "idx_event_skipped_repo_issue_event_type",
         "mysql": (
             "CREATE INDEX idx_event_skipped_repo_issue_event_type "
-            "ON event_skipped(repo_key(191), issue_id(96), event_type(48), id)"
+            f"ON event_skipped(repo_key({TEXT_INDEX_PREFIX}), "
+            f"issue_id({TEXT_INDEX_PREFIX}), "
+            f"event_type({TEXT_INDEX_PREFIX}), id)"
         ),
         "sqlite": (
             "CREATE INDEX IF NOT EXISTS idx_event_skipped_repo_issue_event_type "
             "ON event_skipped(repo_key, issue_id, event_type, id)"
         ),
         "mysql_shape": (
-            ("repo_key", 191),
-            ("issue_id", 96),
-            ("event_type", 48),
+            ("repo_key", TEXT_INDEX_PREFIX),
+            ("issue_id", TEXT_INDEX_PREFIX),
+            ("event_type", TEXT_INDEX_PREFIX),
             ("id", None),
         ),
         "sqlite_shape": ("repo_key", "issue_id", "event_type", "id"),
@@ -122,8 +126,8 @@ def ensure_event_skipped_lookup_indexes() -> None:
 
 
 def verify_event_skipped_lookup_indexes() -> None:
-    from src.kernel.session_manager import db as conn
     from src.api.db_setup import _mysql_backend
+    from src.kernel.session_manager import db as conn
 
     is_mysql = _mysql_backend()
     cur = conn.cursor()
