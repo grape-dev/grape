@@ -261,25 +261,42 @@ def record_window(counts: Dict[str, int], *, window_key: str,
     fetched = 0
 
     with cursor_for("insight", write=True) as c:
+        entries = []
         for sig, raw_count in sorted((counts or {}).items()):
             sig = str(sig or "").strip()
             if not sig:
                 continue
             count = max(0, int(raw_count or 0))
             fetched += count
-            c.execute(f"SELECT {_SELECT_COLS} FROM {TABLE} WHERE signature=?", (sig,))
-            row = c.fetchone()
-            if not row:
+            entries.append((sig, count))
+        existing: Dict[str, Dict[str, Any]] = {}
+        sigs = list(dict.fromkeys(sig for sig, _ in entries))
+        for i in range(0, len(sigs), 200):
+            chunk = sigs[i:i + 200]
+            marks = ",".join("?" for _ in chunk)
+            c.execute(
+                f"SELECT {_SELECT_COLS} FROM {TABLE} WHERE signature IN ({marks})",
+                tuple(chunk))
+            for row in c.fetchall() or []:
+                _prev = _row_dict(row)
+                existing[_prev["signature"]] = _prev
+        inserts = []
+        updates = []
+        for sig, count in entries:
+            prev = existing.get(sig)
+            if prev is None:
                 baseline = float(count)
                 windows = 1
-                c.execute(
-                    f"INSERT INTO {TABLE} ({_SELECT_COLS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (sig, 0, stamp, stamp, 0, baseline, windows, count, key,
-                     source, updated_by, stamp))
+                inserts.append((sig, 0, stamp, stamp, 0, baseline, windows, count, key,
+                                source, updated_by, stamp))
+                existing[sig] = {
+                    "signature": sig, "issue_number": 0, "first_seen": stamp,
+                    "last_seen": stamp, "recur_count": 0, "baseline_rate": baseline,
+                    "windows_seen": windows, "last_count": count, "last_window": key,
+                    "source": source, "updated_by": updated_by, "updated_at": stamp}
                 created.append({"signature": sig, "count": count})
                 continue
 
-            prev = _row_dict(row)
             same_window = prev["last_window"] == key
             new_state = dict(prev)
             new_state["last_seen"] = stamp
@@ -294,15 +311,13 @@ def record_window(counts: Dict[str, int], *, window_key: str,
                     prev["baseline_rate"], prev["windows_seen"], count)
                 if prev["issue_number"] > 0:
                     new_state["recur_count"] = prev["recur_count"] + 1
-            c.execute(
-                f"UPDATE {TABLE} SET issue_number=?, first_seen=?, last_seen=?,"
-                f" recur_count=?, baseline_rate=?, windows_seen=?, last_count=?,"
-                f" last_window=?, source=?, updated_by=?, updated_at=? WHERE signature=?",
+            updates.append(
                 (new_state["issue_number"], new_state["first_seen"], new_state["last_seen"],
                  new_state["recur_count"], new_state["baseline_rate"],
                  new_state["windows_seen"], new_state["last_count"],
                  new_state["last_window"], new_state["source"], new_state["updated_by"],
                  new_state["updated_at"], sig))
+            existing[sig] = new_state
 
             spike = not same_window and _is_spike(count, prev)
             if spike:
@@ -320,6 +335,16 @@ def record_window(counts: Dict[str, int], *, window_key: str,
                 created.append({"signature": sig, "count": count})
             else:
                 pending.append(item)
+        if inserts:
+            c.executemany(
+                f"INSERT INTO {TABLE} ({_SELECT_COLS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                inserts)
+        if updates:
+            c.executemany(
+                f"UPDATE {TABLE} SET issue_number=?, first_seen=?, last_seen=?,"
+                f" recur_count=?, baseline_rate=?, windows_seen=?, last_count=?,"
+                f" last_window=?, source=?, updated_by=?, updated_at=? WHERE signature=?",
+                updates)
 
     stats = {
         "families": len(skipped) + len(created) + len(pending),

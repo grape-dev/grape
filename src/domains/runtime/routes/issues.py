@@ -378,9 +378,11 @@ def _enforce_session_repo_scope(user: dict, repo_keys: list[str], *, detail: dic
                 _allowed = []
             if _allowed and any(same_repo_key(_t, k) for k in repo_keys for _t in _allowed):
                 return
-            if detail is not None:
-                raise HTTPException(status_code=403, detail=detail)
-            raise _session_scope_denied(repo_keys)
+    if detail is not None:
+        raise HTTPException(status_code=403, detail=detail)
+    raise _session_scope_denied(repo_keys)
+
+
 def _pr_card_review_map(rows: list) -> dict:
     out: dict = {}
     for r in rows or []:

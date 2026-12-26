@@ -747,9 +747,16 @@ def _probe_stale_signals(stale_hits):
                 with _platform_api_get(provider, bot_token,
                                        _platform_api_root(provider, owner, repo_name)):
                     pass
+                log.info(
+                    f"probe: platform api check ok provider={provider} repo={repo_key} "
+                    f"owner={owner} repo_name={repo_name} status=200 outcome=ok")
             except urllib.error.HTTPError as e:
                 if e.code == 404:
                     bot_token_404 = True
+                log.info(
+                    f"probe: platform api check provider={provider} repo={repo_key} "
+                    f"owner={owner} repo_name={repo_name} status={e.code} "
+                    f"outcome={'not_found' if e.code == 404 else 'http_error'}")
             except Exception as e:
                 log.warning(
                     f"probe: bot token check failed repo={repo_key} provider={provider}: "
