@@ -5947,7 +5947,7 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
             raise HTTPException(status_code=503, detail={
                 "code": 503, "error_code": "GIT_PROXY_NOT_CONFIGURED",
                 "message": "接管 token 只能走 Git 代理；未配置 GRAPE_GIT_PROXY_BASE，"
-                           "已拒绝下发 bot PAT"})
+                           "已拒绝下发 bot PAT。请联系运维在主控进程配置 GRAPE_GIT_PROXY_BASE 后重试"})
         from src.domains.runtime import public as _rt_proxy
         _wf_req_tko, _wf_state_tko, _wf_extra_tko = _workflow_gate_exchange(
             _rk_t, p, "bot", request)
@@ -5992,7 +5992,8 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
             raise HTTPException(status_code=503, detail={
                 "code": 503, "error_code": "GIT_PROXY_NOT_CONFIGURED",
                 "message": "一次性券只能由 Git 代理校验 TTL；未配置 GRAPE_GIT_PROXY_BASE，"
-                           "已拒绝签发无法在鉴权层失效的券"})
+                           "已拒绝签发无法在鉴权层失效的券。请联系运维在主控进程配置 "
+                           "GRAPE_GIT_PROXY_BASE，或改用非一次性直取模式"})
 
     from src.domains.mgmt import git_credential_cache
     from src.domains.mgmt import repo_bot_status as _rbs

@@ -1,5 +1,36 @@
 from __future__ import annotations
 
+import os
+
+GIT_PROXY_BASE_ENV = "GRAPE_GIT_PROXY_BASE"
+GIT_PROXY_FAIL_FAST_ENV = "GRAPE_GIT_PROXY_FAIL_FAST"
+GIT_PROXY_NOT_CONFIGURED = "GIT_PROXY_NOT_CONFIGURED"
+
+
+def git_proxy_configured() -> bool:
+    return bool(str(os.environ.get(GIT_PROXY_BASE_ENV) or "").strip())
+
+
+def startup_git_proxy_config_check(log) -> bool:
+    if git_proxy_configured():
+        log.info("startup config check: %s configured", GIT_PROXY_BASE_ENV)
+        return True
+    log.error(
+        "startup config missing: %s not set; git-credential one_shot/tko takeover "
+        "will return 503 %s",
+        GIT_PROXY_BASE_ENV, GIT_PROXY_NOT_CONFIGURED,
+        extra={
+            "event": "startup_config_missing",
+            "env_var": GIT_PROXY_BASE_ENV,
+            "error_code": GIT_PROXY_NOT_CONFIGURED,
+        },
+    )
+    fail_fast = str(os.environ.get(GIT_PROXY_FAIL_FAST_ENV) or "").strip().lower()
+    if fail_fast in ("1", "true", "yes", "on"):
+        raise SystemExit(
+            f"{GIT_PROXY_BASE_ENV} is required ({GIT_PROXY_FAIL_FAST_ENV} enabled)")
+    return False
+
 
 def reconcile_missing_columns(conn, log, only_tables: "set[str] | None" = None) -> "list[str]":
     from sqlalchemy.schema import CreateColumn

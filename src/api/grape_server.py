@@ -174,6 +174,14 @@ async def lifespan(app: FastAPI):
     from src.domains.mgmt.auth.credential_crypto import startup_audit
     startup_audit()
 
+    try:
+        from src.api.d109_startup import startup_git_proxy_config_check
+        startup_git_proxy_config_check(log)
+    except SystemExit:
+        raise
+    except Exception as _git_proxy_err:
+        log.warning(f"git proxy startup config check skipped (non-fatal): {_git_proxy_err}")
+
     _gsb = getattr(app.state, "gsb", None)
     if _gsb is not None:
         try:
