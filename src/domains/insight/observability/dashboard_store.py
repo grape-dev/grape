@@ -29,6 +29,8 @@ _TABLE = "grape_t_obs_dashboard_layouts"
 MAX_COMPONENTS = 12          # §6.2 查询放大防护
 MAX_TITLE_LEN = 128
 GRID_COLS = 12
+# SQLite default SQL_VARIABLE limit is 999; keep headroom for uid + other params.
+_SQL_REPO_KEY_CHUNK = 400
 _BINDING_KEYS = {"metric", "range", "dims", "split_by", "reduce", "source"}
 _LEGAL_EXTRA_KEYS = {"link", "params"}   # 预留键位（§3.4-5）：保存时忽略内容
 _RANGE_VALUES = {"1h", "6h", "24h", "7d"}
@@ -344,8 +346,9 @@ def _visible_repo_sql_keys(user: Dict[str, Any]) -> set:
         variants = [rk, from_repo_key(rk)]
         try:
             variants.extend(repo_key_candidates(to_repo_key(rk)))
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning("dashboard_store: repo_key candidate expansion failed for %s: %s",
+                        rk, type(exc).__name__, exc_info=True)
         for v in variants:
             if v:
                 out.add(v.lower())
@@ -356,21 +359,33 @@ def list_dashboards(user: Dict[str, Any], repo_key: str = "") -> List[Dict[str, 
     """列出调用者可见看板（个人级 + 平台预置 + 可见仓库级）。软删行排除。"""
     uid = str(user.get("id") or "")
     visible_sql_keys = _visible_repo_sql_keys(user)
-    where = "deleted_at IS NULL AND (owner_user_id=? OR is_default=1"
-    params: list = [uid]
-    if visible_sql_keys:
-        ordered = sorted(visible_sql_keys)
-        where += " OR LOWER(repo_key) IN (" + ",".join("?" * len(ordered)) + ")"
-        params.extend(ordered)
-    where += ")"
-    sql = (
+    ordered = sorted(visible_sql_keys)
+    select = (
         f"SELECT id, owner_user_id, repo_key, layout_json, schema_version, is_default,"
-        f" name, created_at, updated_at FROM {_TABLE} WHERE {where}"
+        f" name, created_at, updated_at FROM {_TABLE} WHERE deleted_at IS NULL AND "
+        f"(owner_user_id=? OR is_default=1"
     )
+    rows = []
     with db_lock:
         c = db.cursor()
-        c.execute(sql, params)
-        rows = c.fetchall()
+        if ordered:
+            for offset in range(0, len(ordered), _SQL_REPO_KEY_CHUNK):
+                chunk = ordered[offset:offset + _SQL_REPO_KEY_CHUNK]
+                sql = select + " OR LOWER(repo_key) IN (" + ",".join("?" * len(chunk)) + "))"
+                c.execute(sql, [uid, *chunk])
+                rows.extend(c.fetchall() or [])
+        else:
+            c.execute(select + ")", [uid])
+            rows = c.fetchall() or []
+    seen_ids = set()
+    unique_rows = []
+    for r in rows:
+        rid = r[0] if r else None
+        if rid in seen_ids:
+            continue
+        seen_ids.add(rid)
+        unique_rows.append(r)
+    rows = unique_rows
     out = []
     for r in rows or []:
         d = _row_to_dict(r)
