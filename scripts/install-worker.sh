@@ -663,6 +663,10 @@ modules = (
     "src.domains.runtime.engine.branch_guard",
     "src.domains.runtime.vcs.api_client",    # PR 查询依赖（Issue #2923）
     "src.kernel.otel",                       # worker 侧埋点依赖（零第三方依赖，canonical 入口）
+    "src.api.deps",
+    "src.api.auth_caps",
+    "opentelemetry.sdk",
+    "lark_oapi",
 )
 missing = []
 for name in modules:
@@ -687,7 +691,7 @@ PY
     # Issue #2292：告警给出可执行修复动作，而不是只留裸栈让运维/Agent 猜。
     log "!!! New code import smoke check failed: $_smoke_err"
     log "!!! Upgrade rejected (old code untouched, worker keeps running the current version) -- please report this log to the controller maintainer"
-    log "!!! Fix: the downloaded package is incomplete (missing src/kernel/lock.py, src/domains/runtime/engine/branch_guard.py or src/kernel/otel.py). Re-run install-worker.sh to fetch a rebuilt package, and report the missing module above to the controller maintainer."
+    log "!!! Fix: the downloaded package is incomplete (missing src/kernel/lock.py, src/domains/runtime/engine/branch_guard.py, src/kernel/otel.py, src/api/deps.py, src/api/auth_caps.py) or the worker venv is missing a required capability package (opentelemetry.sdk, lark_oapi). Re-run install-worker.sh to fetch a rebuilt package, verify the pip mirror carries the missing packages, and report the missing module above to the controller maintainer."
     return 1
   fi
 }
@@ -1069,7 +1073,7 @@ fi
 # 缺 SDK 时模板扫描静默跳过（"platform 'devbox' SDK not installed"）→ 引擎
 # 永远注册不上（离线包装了 wheel 但这份 bash 清单漏了它，实测 venv 仍缺——
 # 两份清单须同步改）。wheel 已在离线包 wheels/（py3-none-any 全平台通用）。
-WORKER_DEPS="aiohttp bcrypt click httpx cubesandbox devbox-sdk requests cryptography fastapi pyyaml pymysql dbutils prometheus-client ruff pytest pytest-asyncio pytest-timeout sqlalchemy"
+WORKER_DEPS="aiohttp bcrypt click httpx cubesandbox devbox-sdk requests cryptography fastapi pyyaml pymysql dbutils prometheus-client ruff pytest pytest-asyncio pytest-timeout sqlalchemy opentelemetry-sdk opentelemetry-exporter-otlp-proto-http lark-oapi"
 if [ -f "$INSTALL_DIR/pyproject.toml" ]; then
   # pip 镜像：默认清华（国内网络 pypi.org 直连常超时），可用 PIP_INDEX_URL 或 --pip-index 覆盖
   PIP_INDEX="${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
