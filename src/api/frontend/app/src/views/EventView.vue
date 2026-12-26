@@ -324,7 +324,7 @@
           </div>
           <div class="ev__a2a-list">
             <div
-              v-for="a in ['vod', 'issue', 'coding', 'qa', 'sre']"
+              v-for="a in STAGE_ORDER"
               :key="a"
               :class="[
                 'ev__a2a-item',
@@ -335,8 +335,8 @@
               ]"
               @click="pickA2aRedo(a)"
             >
-              <span class="ev__a2a-ic">{{ A2A_ICONS[a] }}</span>
-              <span class="ev__a2a-name">{{ A2A_NAMES[a] }}</span>
+              <span class="ev__a2a-ic">{{ a2aIcon(a) }}</span>
+              <span class="ev__a2a-name">{{ a2aName(a) }}</span>
               <span v-if="a2aRedo.hasSceneInfo && !a2aRedo.inScene.includes(a)" class="ev__a2a-hint"
                 >{{ t('a2a_not_in_loop') }}</span
               >
@@ -449,7 +449,8 @@ import { createSessionPoller } from '../lib/pollGuard.js'
 // Issue #6693：事件所属需求号解析（PR 订阅伪 id / #0 不当作 Issue）
 import { eventIssueNumber, parseIssueNumber } from '../lib/event-issue-nav.js'
 // Issue #5415：阶段顺序/配色/节点状态与流水线页共用同一常量，避免双维护
-import { normalizeStage, stageLabel } from '../lib/stage-meta.js'
+import { normalizeStage, stageLabel, STAGE_ORDER } from '../lib/stage-meta.js'
+import { ROLES, toRole, toLegacy, agentText } from '../lib/roles.js'
 import { POPOVER_READY_DELAY_MS } from '../lib/constants.js'
 // Issue #7421：失败/挂起/阻塞回执与普通事件共用同一展示映射（列表/详情/看板）
 import { eventDisplay, traceOutcomeKind } from '../lib/event-receipt-status.js'
@@ -607,14 +608,28 @@ const scopeLabels = computed(() => ({
   issue_agent: t('scope_agent_solo'),
 }))
 const scopeIcons = { project: '📦', issue: '📋', issue_agent: '🤖' }
-const A2A_NAMES = {
-  vod: 'VOD Agent',
-  issue: 'Issue Agent',
-  coding: 'Coding Agent',
-  qa: 'QA Agent',
-  sre: 'SRE Agent',
+const A2A_NAME_FALLBACK = {
+  aligner: 'VOD Agent',
+  planner: 'Issue Agent',
+  generator: 'Coding Agent',
+  validator: 'QA Agent',
+  releaser: 'SRE Agent',
 }
-const A2A_ICONS = { vod: '🔍', issue: '📝', coding: '🤖', qa: '✅', sre: '🔧' }
+const A2A_ICONS = { aligner: '🔍', planner: '📝', generator: '🤖', validator: '✅', releaser: '🔧' }
+function a2aName(value) {
+  const role = toRole(value)
+  return agentText(
+    function (key) {
+      return G.I18N.t(key)
+    },
+    role,
+    'name',
+    A2A_NAME_FALLBACK[role] || role
+  )
+}
+function a2aIcon(value) {
+  return A2A_ICONS[toRole(value)] || ''
+}
 
 // ── helpers ──
 function fmtLocalTime(utcStr) {
@@ -636,17 +651,21 @@ function esc(s) {
 // ── props & 数据 ──
 const props = defineProps({ initialData: { type: Object, default: null } })
 const data = ref(props.initialData || {})
-const agentType = computed(() => data.value.agent_type || 'vod')
+const agentType = computed(() => toRole(data.value.agent_type || ROLES[0]))
 const agentName = computed(() => {
-  const at = data.value.agent_type
-  return (
-    (G.window._AGENT_TYPES &&
-      at &&
-      G.window._AGENT_TYPES[at] &&
-      G.window._AGENT_TYPES[at].display_name) ||
-    at ||
-    'vod'
+  const raw = data.value.agent_type || ROLES[0]
+  const localized = agentText(
+    function (key) {
+      return G.I18N.t(key)
+    },
+    raw,
+    'name'
   )
+  if (localized) return localized
+  const meta =
+    G.window._AGENT_TYPES &&
+    (G.window._AGENT_TYPES[raw] || G.window._AGENT_TYPES[toLegacy(toRole(raw))])
+  return (meta && meta.display_name) || toRole(raw)
 })
 const backToTask = computed(() => G.window._eventFromTask && G.window._eventFromTask.taskId)
 // 「返回需求详情」打开事件所属 Issue 的具体详情，而不是回落需求列表。
@@ -2010,11 +2029,11 @@ function openA2aRedo(seq) {
     })
 }
 function showA2aRedo(seq, sceneInfo) {
-  const agents = ['vod', 'issue', 'coding', 'qa', 'sre']
+  const agents = STAGE_ORDER
   a2aRedo.seq = seq
-  a2aRedo.inScene = sceneInfo.agents_in_scene || []
-  a2aRedo.doneAgents = sceneInfo.upstream_agents || []
-  a2aRedo.next = sceneInfo.next_agent || ''
+  a2aRedo.inScene = (sceneInfo.agents_in_scene || []).map(toRole)
+  a2aRedo.doneAgents = (sceneInfo.upstream_agents || []).map(toRole)
+  a2aRedo.next = toRole(sceneInfo.next_agent || '')
   a2aRedo.hasSceneInfo = a2aRedo.inScene.length > 0
   a2aRedo.sel = a2aRedo.next && agents.includes(a2aRedo.next) ? a2aRedo.next : ''
   a2aRedo.open = true
@@ -2029,7 +2048,7 @@ function doA2aRedo() {
   if (!agent) return
   const fire = function () {
     a2aRedo.open = false
-    G.API.post('/events/' + seq + '/a2a-redo', { agent: agent })
+    G.API.post('/events/' + seq + '/a2a-redo', { agent: toLegacy(agent) })
       .then(function (d) {
         if (d && d.skipped) G.app.showToast(t('a2a_redo_skipped', { reason: d.skipped }))
         else if (d && d.seq) {
@@ -2671,11 +2690,11 @@ onMounted(function () {
   line-height: 1.55;
   white-space: nowrap;
 }
-.ev__stagebadge--vod { color: #1d5db3; background: #e8f1fd; }
-.ev__stagebadge--issue { color: #c53030; background: #fdecec; }
-.ev__stagebadge--coding { color: #b26a00; background: #fff4e3; }
-.ev__stagebadge--qa { color: #8b3fbf; background: #f6ecfc; }
-.ev__stagebadge--sre { color: #1f8a3b; background: #e6f6ec; }
+.ev__stagebadge--aligner { color: #1d5db3; background: #e8f1fd; }
+.ev__stagebadge--planner { color: #c53030; background: #fdecec; }
+.ev__stagebadge--generator { color: #b26a00; background: #fff4e3; }
+.ev__stagebadge--validator { color: #8b3fbf; background: #f6ecfc; }
+.ev__stagebadge--releaser { color: #1f8a3b; background: #e6f6ec; }
 .ev__nonpipeline {
   font-size: 11px;
   color: var(--t3);

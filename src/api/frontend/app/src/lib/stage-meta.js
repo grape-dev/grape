@@ -1,43 +1,40 @@
-// Shared pipeline stage metadata (Issue #5415).
-// Single source of truth for stage order, colors, display names and node status
-// semantics so EventView / Pipeline / AgentView do not drift apart (and stays
-// aligned with #5394 / PR #2877 which previously kept a private copy).
+import { ROLES, toRole } from './roles.js'
 
-export const STAGE_ORDER = ['vod', 'issue', 'coding', 'qa', 'sre']
+export const STAGE_ORDER = ROLES.slice()
 
 export const TAG_COLORS = {
-  vod: '#e86aa8',
-  issue: '#ff7a70',
-  coding: '#6fb4ff',
-  qa: '#b39bf2',
-  sre: '#ffc66e',
+  aligner: '#e86aa8',
+  planner: '#ff7a70',
+  generator: '#6fb4ff',
+  validator: '#b39bf2',
+  releaser: '#ffc66e',
   chat: '#67cbe8',
 }
 
 export const TAG_CLASSES = {
-  vod: 'tg-v',
-  issue: 'tg-i',
-  coding: 'tg-c',
-  qa: 'tg-q',
-  sre: 'tg-s',
+  aligner: 'tg-v',
+  planner: 'tg-i',
+  generator: 'tg-c',
+  validator: 'tg-q',
+  releaser: 'tg-s',
   chat: 'tg-ch',
 }
 
 export const STAGE_I18N_KEYS = {
-  vod: 'pipeline.agent_vod',
-  issue: 'pipeline.agent_issue',
-  coding: 'pipeline.agent_coding',
-  qa: 'pipeline.agent_qa',
-  sre: 'pipeline.agent_sre',
+  aligner: 'pipeline.agent_vod',
+  planner: 'pipeline.agent_issue',
+  generator: 'pipeline.agent_coding',
+  validator: 'pipeline.agent_qa',
+  releaser: 'pipeline.agent_sre',
   done: 'pipeline.stage_done',
 }
 
 export const STAGE_LABELS = {
-  vod: 'VOD',
-  issue: 'Issue',
-  coding: 'Coding',
-  qa: 'QA',
-  sre: 'SRE',
+  aligner: 'VOD',
+  planner: 'Issue',
+  generator: 'Coding',
+  validator: 'QA',
+  releaser: 'SRE',
   done: 'Done',
 }
 
@@ -50,10 +47,15 @@ export const STATUS_KIND = {
   5: 'skipped',
 }
 
-export function normalizeStage(value) {
+function roleToken(value) {
   const id = String(value == null ? '' : value)
     .toLowerCase()
     .trim()
+  return toRole(id)
+}
+
+export function normalizeStage(value) {
+  const id = roleToken(value)
   return STAGE_ORDER.indexOf(id) >= 0 ? id : ''
 }
 
@@ -63,21 +65,21 @@ export function isPipelineStage(value) {
 
 export function nodeTag(node) {
   const n = node || {}
-  return String(n.tag || n.id || '')
-    .toLowerCase()
-    .trim()
+  return roleToken(n.tag || n.id || '')
 }
 
 export function stageColor(stage) {
-  return TAG_COLORS[normalizeStage(stage)] || TAG_COLORS[String(stage || '').toLowerCase()] || ''
+  const id = normalizeStage(stage) || roleToken(stage)
+  return TAG_COLORS[id] || ''
 }
 
 export function stageClass(stage) {
-  return TAG_CLASSES[normalizeStage(stage)] || TAG_CLASSES[String(stage || '').toLowerCase()] || ''
+  const id = normalizeStage(stage) || roleToken(stage)
+  return TAG_CLASSES[id] || ''
 }
 
 export function stageLabel(stage, translate) {
-  const id = normalizeStage(stage) || String(stage || '').toLowerCase()
+  const id = normalizeStage(stage) || roleToken(stage)
   const key = STAGE_I18N_KEYS[id]
   if (key && typeof translate === 'function') {
     const text = translate(key)
@@ -95,7 +97,7 @@ export function nodeStatusKind(statuses, index) {
 }
 
 export function stageIndexOf(nodes, stage) {
-  const target = normalizeStage(stage) || String(stage || '').toLowerCase()
+  const target = normalizeStage(stage) || roleToken(stage)
   if (!target) return -1
   return (nodes || []).findIndex(function (node) {
     return nodeTag(node) === target
