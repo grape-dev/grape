@@ -1525,9 +1525,6 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
     now = __import__("time").time()
     visible_runtimes = []
     for rt in cached:
-        # 组织隔离：非个人组织只显示 org_id 匹配（或 repo scope）的引擎；个人组织
-        # 显示全局 + 自己名下的 user scope + 其它个人组织，隔离判定见 _org_visible。
-        # 注册链把无组织写成 int 0 → TEXT 列落 '0'（与本机引擎行的 '' 同语义）；
         # Issue #3167：_org_key 统一归一（哨兵族 ''/'0'/'None'/0/None 一律折叠 ''），
         # 不归一时个人组织视图把 '0' 当「别的组织」跳过 → 沙箱云引擎全部不可见
         # （aw11 E-02 实测：个人组织视图下 13-18 行全被 org 过滤吃掉）。
@@ -1800,9 +1797,6 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
     for rt in visible_runtimes:
         rt["page_type"] = _engine_type_of(rt)
     total_runtimes = len(visible_runtimes)
-    # Issue #7375：「需重新签发」待办——墓碑命中且近窗口仍有拒绝活动（风暴未收口）的
-    # 已吊销凭据。墓碑是全局表，必须按当前登录身份收窄到与引擎列表同一可见性，
-    # 否则任一组织成员都能看到其他组织的设备名/归属人/凭据 id。
     needs_reissue: list = []
     try:
         from src.domains.insight.public import runtime_credential_reissue_todos as _reissue
@@ -1818,7 +1812,7 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
                                        from_repo_key(str(_td.get("repo_key") or ""))):
                 continue
             needs_reissue.append(_td)
-    except Exception as _re_e:  # noqa: BLE001 - 待办缺失不影响列表主响应
+    except Exception as _re_e:
         log.debug(f"agent-runtimes reissue todos skipped: {_re_e}")
     if page_size and page_size > 0:
         _page = max(page, 1)
@@ -3314,13 +3308,10 @@ def _revoke_runtime_credential_impl(cid: int, *, confirm: bool = False, user: di
         # [次序修复 12-02] purge 会删掉凭据行：owner 先捕获，供沙箱级联里 relay Key
         # 回收反查 AK/SK 用（凭据行删除后反查必空）。
         _row_owner_name = (_row[0] or "") if _row else ""
-        # [Issue #7375] 墓碑快照必须在删行前捕获（吊销=物理删除，行没了 401 归因即断链），
-        # 写入推迟到删行提交之后——删除回滚不得留下「活跃凭据的墓碑」。读取失败只降级
-        # 不阻断——墓碑是观测，吊销是主链路。
         _revoke_tb_snap = None
         try:
             _revoke_tb_snap = _rt.runtime_credential_revoke_snapshot(cid)
-        except Exception as _tbf_e:  # noqa: BLE001
+        except Exception as _tbf_e:
             log.warning(f"revoke {cid}: tombstone snapshot fields unreadable: {_tbf_e}")
         # [沙箱迁移 i7] cred_type 归运行域：具名查询取凭据形态（沙箱 409 门禁/吊销文案用）
         _cred_type = "worker"
@@ -3427,9 +3418,6 @@ def _revoke_runtime_credential_impl(cid: int, *, confirm: bool = False, user: di
             log.info(f"revoke {cid}: engines={_purged.get('engines')} "
                      f"sessions={_purged.get('sessions')} chat_sessions={_purged.get('chat_sessions')} "
                      f"caps={_purged.get('caps')}")
-    # [Issue #7375] 删行已提交后再写 insight 墓碑（best-effort）：hash 快照落库后，401
-    # not_found 反查 → diag=revoked_deleted 带出凭据/设备，残留 worker 的 burst 告警同
-    # hash 跨 master 只一条。放在临界区外，写入失败只告警，绝不阻断吊销。
     if _revoke_tb_snap and _revoke_tb_snap.get("token_hash"):
         try:
             from src.domains.insight.public import write_tombstone as _write_tb
@@ -3442,7 +3430,7 @@ def _revoke_runtime_credential_impl(cid: int, *, confirm: bool = False, user: di
                          owner_id=_revoke_tb_snap["owner_id"],
                          repo_key=_revoke_tb_snap["repo_key"]):
                 log.info(f"revoke {cid}: credential tombstone recorded")
-        except Exception as _tb_e:  # noqa: BLE001 - 墓碑失败不阻断吊销
+        except Exception as _tb_e:
             log.warning(f"revoke {cid}: tombstone write failed (non-blocking): {_tb_e}")
     # 沙箱链级联（模板/绑定/Provider 删除 + 沙箱记录置 orphaned + 孤儿兜底）连同 relay Key
     # 回收（devbox urlopen 外呼）——必须在 db_lock 之外执行，否则吊销链持锁跨网络 IO。

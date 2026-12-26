@@ -755,10 +755,6 @@ _NEW_TABLES.extend([
     ("grape_t_obs_runtime_credential_rejects", _OBS_RUNTIME_CREDENTIAL_REJECTS_DDL),
 ])
 
-# ===== runtime 凭据撤销墓碑（Issue #7375）=====
-# 吊销=物理删除凭据行：删行前写一行 hash 快照（归 insight），401 not_found 反查归因
-# diag=revoked_deleted，last_burst_alarm_at 行内 CAS 做同 hash 跨 master 24h burst 抑制。
-# 存量库建表由注册式迁移 202612170003 补齐（_NEW_TABLES 只在新装库首跑，同理 #3751）。
 _NEW_TABLES.extend([
     ("grape_t_obs_runtime_credential_tombstones", _OBS_RUNTIME_CREDENTIAL_TOMBSTONES_DDL),
 ])
@@ -15357,12 +15353,7 @@ register_migration(
 )
 
 
-# ===== Issue #7375：grape_t_obs_runtime_credential_tombstones 建表 =====
-# 与 202611260008（#3751 rejects 表）同一形态：`_NEW_TABLES` 只在新装库首跑，
-# 存量库不跑老轨 → 墓碑表由注册式迁移自己建（fn 幂等：缺失才建），post_check 复核。
-# SQL 住属主域（insight）：`runtime_credential_tombstones.ensure_table / verify_table`。
-# 取号：本树既有最大号 202612170002 已占用，顺延取 202612170003。
-from src.domains.insight.observability.runtime_credential_tombstones import (  # noqa: E402
+from src.domains.insight.observability.runtime_credential_tombstones import (
     ensure_table as _fn_grape_t_obs_runtime_credential_tombstones_table,
     verify_table as _postcheck_grape_t_obs_runtime_credential_tombstones_table,
 )
@@ -15375,11 +15366,7 @@ register_migration(
     post_check=_postcheck_grape_t_obs_runtime_credential_tombstones_table,
 )
 
-# ===== Issue #7375：墓碑补租户可见性快照列 =====
-# 「需重新签发」待办必须按当前登录身份收窄，墓碑因此要记录吊销时的 org/scope/owner/
-# 仓库归属。新装库由 DDL 直接带列，存量库靠本条登记式迁移补列（幂等）。
-# 取号：本树既有最大号 202612170003 已占用，顺延取 202612180001。
-from src.domains.insight.public import (  # noqa: E402
+from src.domains.insight.public import (
     ensure_runtime_credential_tombstone_scope_columns as _fn_tombstone_scope_columns,
     verify_runtime_credential_tombstone_scope_columns as _post_tombstone_scope_columns,
 )

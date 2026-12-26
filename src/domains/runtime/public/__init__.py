@@ -3599,8 +3599,6 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT id, scope FROM runtime_credentials WHERE token_hash=? AND status='active'"),
     'runtime_credential_row_by_hash': (
         "SELECT id, name, device_name, status FROM runtime_credentials WHERE token_hash=?"),
-    # Issue #7375：吊销删行前的墓碑快照读（mgmt 吊销链 / install 删 host 捕获后写 insight 墓碑）。
-    # 租户维度（org_id/scope/owner_id/repo_key）随快照落库，「需重新签发」待办据此收窄。
     'runtime_credential_revoke_fields': (
         "SELECT token_hash, name, device_name, owner_name, org_id, scope, owner_id, repo_key "
         "FROM runtime_credentials WHERE id=?"),

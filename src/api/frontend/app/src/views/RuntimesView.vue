@@ -333,7 +333,6 @@
 
       <!-- Workers 卡片网格 -->
       <template v-else>
-        <!-- Issue #7375：已吊销凭据仍有拒绝风暴 → 「需重新签发」待办 -->
         <div v-if="needsReissue.length" class="rtv-reissue">
           <div class="rtv-reissue-title">{{ t('reissue.title') }}</div>
           <div
@@ -1764,7 +1763,6 @@ const loaded = ref(false)
 const loadError = ref('')
 const runtimes = ref([])
 const devices = ref([])
-// Issue #7375：墓碑命中且仍有拒绝风暴的已吊销凭据（需重新签发待办）
 const needsReissue = ref([])
 const rtTotal = ref(0)
 const devTotal = ref(0)
@@ -4505,7 +4503,6 @@ onBeforeUnmount(function () {
   border-radius: 50%;
   display: inline-block;
 }
-/* Issue #7375：「需重新签发」待办条 */
 .rtv-reissue {
   border: 1px solid var(--r, #e5484d);
   border-radius: 8px;

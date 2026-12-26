@@ -530,17 +530,13 @@ def _record_credential_rejection(ip: str, hash8: str, diag: str, now_ts: float |
         except Exception as _me:
             log.debug(f"credential reject metric inc failed: {_me}")
     if _due and diag == "revoked_deleted" and token_hash:
-        # 第二层持久抑制（Issue #7375）：三台 master 各自过内存窗口时的跨 master 去重。
-        # 失败按放行——观测层失明比偶发多一条更危险。
         try:
             from src.domains.insight.public import burst_alarm_accept as _burst_accept
             if not _burst_accept(token_hash):
                 _due = False
-        except Exception as _se:  # noqa: BLE001 - 抑制失败不吞告警
+        except Exception as _se:
             log.debug(f"credential reject burst suppress skipped: {_se}")
     if _due:
-        # 归因字段（Issue #7375）：一条 ERROR 可定位到凭据与 worker，
-        # 不再只靠来源 IP 猜。
         _attr = ""
         if credential_id:
             _attr += f" credential={credential_id}"
@@ -736,12 +732,10 @@ def _reject_credential(request: Request, ip: str, token: str, row, hash8: str,
     """
     _tombstone = None
     if row is None and diag_override is None and token_hash:
-        # 一次查询两处消费（diag + detail 信号 + 台账归因）；锁外只读连接（insight 侧），
-        # 失败静默回落 unknown——红线：墓碑缺位不改变 401。
         try:
             from src.domains.insight.public import lookup_tombstone as _lookup_tb
             _tombstone = _lookup_tb(token_hash)
-        except Exception as _te:  # noqa: BLE001
+        except Exception as _te:
             log.debug(f"credential reject tombstone lookup skipped: {_te}")
     if diag_override == "bad_prefix":
         reason = "bad_prefix"
@@ -753,8 +747,6 @@ def _reject_credential(request: Request, ip: str, token: str, row, hash8: str,
     credential_status = (str(row[3] or "") if row
                          else ("deleted" if _tombstone else ""))
     if _tombstone and isinstance(detail_401, dict) and "credential_signal" not in detail_401:
-        # 结构化撤销信号（Issue #7375）：增量键，不覆盖 code/message——旧 worker
-        # 不识别即忽略（5 轮兜底仍在），新版 worker 识别后立即 retire。
         detail_401 = {**detail_401,
                       "credential_signal": {"code": "credential_revoked_deleted",
                                             "credential_id": credential_id}}

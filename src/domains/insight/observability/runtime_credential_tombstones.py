@@ -29,21 +29,16 @@ from typing import Any, Dict, List, Optional
 from src.kernel.config import log
 from src.kernel.id_gen import uuid7_str
 
-#: 跨 master burst 聚合抑制窗口（秒）：同 hash 全局一条聚合 ERROR。
 BURST_ALARM_WINDOW_SEC = 86400.0
 
-#: 「需重新签发」待办的拒绝活动窗口（秒）：墓碑命中且窗口内仍有拒绝 = 风暴未收口。
 REISSUE_WINDOW_SEC = 3600.0
 
-#: 待办单次下发上限（墓碑无留存清理，LIMIT 让查询与响应都不随表增长）。
 REISSUE_TODOS_MAX = 50
 
 TABLE = "grape_t_obs_runtime_credential_tombstones"
 
-#: token_hash / device_name 等文本列截断上限（防异常长值撑爆行）
 _MAX_TEXT = 191
 
-#: 存量库补列：吊销时的租户可见性快照（新装库由 DDL 直接带列）。
 _SCOPE_COLUMNS = (
     ("org_id", "TEXT NOT NULL DEFAULT ''"),
     ("scope", "TEXT NOT NULL DEFAULT ''"),
@@ -65,7 +60,6 @@ _BURST_CAS_SQL = ("UPDATE grape_t_obs_runtime_credential_tombstones "
                   "AND (last_burst_alarm_at='' OR last_burst_alarm_at IS NULL "
                   "OR last_burst_alarm_at<?)")
 
-#: 待办查询：拒绝活动按窗口聚合后再 JOIN 墓碑（不把墓碑 hash 拼进 IN 列表，变量数有界）。
 _REISSUE_SQL = (
     "SELECT t.credential_id, t.token_hash, t.name, t.device_name, t.owner_name, "
     "t.revoked_at, t.org_id, t.scope, t.owner_id, t.repo_key, a.n, a.last_at "
@@ -133,7 +127,7 @@ def write_tombstone(credential_id: int, token_hash: str, *, name: str = "",
             if int(getattr(cur, "rowcount", 0) or 0) == 0:
                 c.execute(_INSERT_SQL, (uuid7_str(), values[0], th, *values[1:], _now, ""))
         return True
-    except Exception as e:  # noqa: BLE001 - 墓碑失败绝不阻断吊销
+    except Exception as e:
         log.warning(f"obs runtime credential tombstone write failed "
                     f"(credential_id={credential_id}): {e}")
         return False
@@ -159,7 +153,7 @@ def lookup_tombstone(token_hash: str) -> Optional[Dict[str, Any]]:
                       "FROM grape_t_obs_runtime_credential_tombstones WHERE token_hash=?",
                       (th,))
             row = c.fetchone()
-    except Exception as e:  # noqa: BLE001 - 反查失败 = 无墓碑，401 照常
+    except Exception as e:
         log.debug(f"obs runtime credential tombstone lookup skipped: {e}")
         return None
     if not row:
@@ -189,7 +183,7 @@ def burst_alarm_accept(token_hash: str,
         with cursor_for("insight", write=True) as c:
             cur = c.execute(_BURST_CAS_SQL, (now, th, cutoff))
             return int(getattr(cur, "rowcount", 0) or 0) > 0 or not _row_exists(c, th)
-    except Exception as e:  # noqa: BLE001 - 抑制失败不得吞告警
+    except Exception as e:
         log.debug(f"obs runtime credential tombstone burst accept skipped: {e}")
         return True
 
@@ -214,7 +208,7 @@ def reissue_todos(window_sec: float = REISSUE_WINDOW_SEC,
         with cursor_for("insight") as c:
             c.execute(_REISSUE_SQL, (_iso_before(float(window_sec)), int(limit)))
             rows = c.fetchall() or []
-    except Exception as e:  # noqa: BLE001 - 待办缺失不影响列表主响应
+    except Exception as e:
         log.debug(f"obs runtime credential reissue todos skipped: {e}")
         return []
     todos: List[Dict[str, Any]] = []
@@ -236,10 +230,6 @@ def reissue_todos(window_sec: float = REISSUE_WINDOW_SEC,
     return todos
 
 
-# ===== 迁移实现（Issue #7375）：存量库建表 / 补列 =====
-# 与 runtime_credential_rejects（#3751）同一形态：`_NEW_TABLES` 只在新装库首跑，
-# 存量库（已盖 legacy-stamp）不跑老轨 → 表与列必须由注册式迁移自己补齐（幂等），
-# 注册（register_migration）在 src/api/db_setup.py 的版本号处。
 
 def ensure_table(conn: Any = None) -> bool:
     """建表（缺失才建；幂等）。返回 True=本次新建，False=已在位。"""
@@ -275,7 +265,6 @@ def ensure_scope_columns(conn: Any = None) -> None:
         log.info(f"202612180001: {TABLE} 在本库非基表，快照列由 insight owner 库补齐")
         return
     for _col, _ddl in _SCOPE_COLUMNS:
-        # force：本迁移显式在 insight owner 连接上操作，绕过「进程域」守卫
         ds._ensure_column(c, TABLE, _col, _ddl, strict=True, force=True)
     target.commit()
 

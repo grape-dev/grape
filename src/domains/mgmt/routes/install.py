@@ -875,12 +875,10 @@ def delete_install_host(hid: str, user: dict = Depends(require_admin)):
     cred_id = row[2]
     from src.kernel.session_manager import db, db_lock
     from src.domains.runtime import public as _rt_pub
-    # Issue #7375：删 host 联动删凭据行，等同于吊销——墓碑快照必须在删行前取
-    # （行没了 401 归因即断链）；写入在删除成功后，回滚不留活跃凭据墓碑。
     _revoke_snap = None
     try:
         _revoke_snap = _rt_pub.runtime_credential_revoke_snapshot(cred_id)
-    except Exception as e:  # noqa: BLE001 - 快照失败只降级为无墓碑
+    except Exception as e:
         log.warning(f"install: host delete tombstone snapshot failed (host={hid} cred={cred_id}): {e}")
     revoked = False
     try:
@@ -896,7 +894,7 @@ def delete_install_host(hid: str, user: dict = Depends(require_admin)):
                       owner_name=_revoke_snap["owner_name"], org_id=_revoke_snap["org_id"],
                       scope=_revoke_snap["scope"], owner_id=_revoke_snap["owner_id"],
                       repo_key=_revoke_snap["repo_key"])
-        except Exception as _tb_e:  # noqa: BLE001 - 墓碑失败不阻断删 host
+        except Exception as _tb_e:
             log.warning(f"install: host delete tombstone write failed "
                         f"(host={hid} cred={cred_id}): {_tb_e}")
     with db_lock:

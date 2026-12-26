@@ -2507,8 +2507,6 @@ async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed,
                     except RuntimeError:
                         raise
                     except _CRE as _we:
-                        # Issue #7375：401 明示撤销（credential_revoked_deleted 信号）→
-                        # 服务端已删行，立即落终态退役，不等 5 轮 streak。
                         if getattr(_we, "revoked_deleted", False):
                             _retire_and_exit(
                                 f"credential revoked-deleted (credential id="
@@ -2551,7 +2549,6 @@ async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed,
                         _installed_live[:] = [r for r in _installed_live if r.get("name") != _dn]
                         log.info(f"runtime {_dn} (rid={_rid}) removed from heartbeat list")
             except _CRE as _we_sig:
-                # Issue #7375：确定性撤销信号 → 立即落终态退役（同 whoami 路径口径）。
                 if getattr(_we_sig, "revoked_deleted", False):
                     _retire_and_exit(
                         f"credential revoked-deleted (credential id="

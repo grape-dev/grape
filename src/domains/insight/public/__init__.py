@@ -968,10 +968,6 @@ def clean_runtime_credential_path(path: str = "") -> str:
     return _impl(path)
 
 
-# ---------- runtime 凭据撤销墓碑（grape_t_obs_runtime_credential_tombstones 归 insight）----------
-# Issue #7375：吊销=物理删除凭据行，删除后归因与跨 master 抑制都断链。
-# 跨域入口（revoke 写 / 401 反查 / burst 行内 CAS 抑制 / 管理台待办）与迁移补列
-# 全部 best-effort：任何失败不上抛、绝不改变吊销或 401 主链路。
 
 
 def write_tombstone(credential_id: int, token_hash: str, *, name: str = "",

@@ -17,7 +17,6 @@ log = logging.getLogger("devops-bot")
 _DEFAULT_RETRY_JITTER = 0.2
 _DEFAULT_RETRY_BUDGET_SECONDS = 90.0
 
-#: 401 响应体解析上限：撤销信号嵌在 detail 尾部，截断后无法解析；日志仍只取前段。
 _ERR_BODY_PARSE_LIMIT = 4096
 
 
@@ -99,7 +98,7 @@ def _revoked_deleted_signal(text: str) -> tuple[bool, int]:
                 return True, 0
         if str(_sig.get("code") or "") == "credential_revoked_deleted":
             return True, 0
-    except Exception:  # noqa: BLE001 - 信号解析失败按无信号处理
+    except Exception:
         return False, 0
     return False, 0
 
@@ -519,8 +518,6 @@ class RuntimeClient:
                     if resp.status == 401:
                         txt = (await resp.text())[:_ERR_BODY_PARSE_LIMIT]
                         log.warning(f"RuntimeClient {method} {path} -> 401 (credential revoked): {txt[:200]}")
-                        # Issue #7375：携带完整响应文本 → revoked_deleted 信号可解析，
-                        # 撤销（吊销=删除）场景 worker 立即 retire 不等 5 轮。日志只取前段。
                         raise CredentialRevokedError(path, txt)
                     if resp.status >= 400:
                         txt = (await resp.text())[:200]
