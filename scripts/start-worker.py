@@ -58,7 +58,7 @@ def _run(sock: socket.socket, workers: int, limit_concurrency: int = 0) -> None:
     """
     import uvicorn
     config = uvicorn.Config(os.environ.get("GRAPE_WORKER_APP") or _APP_IMPORT,
-                            workers=workers,
+                            workers=workers, proxy_headers=False,
                             limit_concurrency=limit_concurrency or None)
     if workers > 1:
         build_multiprocess(config, sock).run()

@@ -137,7 +137,7 @@ start_one() {
   GRAPE_MIGRATION_OWNER="$_mig_owner" GRAPE_DOMAIN_LIB="1" \
   GRAPE_OTLP_ENDPOINT="http://127.0.0.1:4317" GRAPE_TRACE_SERVICE="grape-$role" \
   GRAPE_TRACE_RATIO="0.5" \
-  nohup "$PY" -m uvicorn "$module:app" --host 0.0.0.0 --port "$port" --workers 1 \
+  nohup "$PY" -m uvicorn "$module:app" --host 0.0.0.0 --port "$port" --workers 1 --no-proxy-headers \
     >> "$LOGS/$role.log" 2>&1 &
   echo $! > "/home/grape/$role.pid"
 }

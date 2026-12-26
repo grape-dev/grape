@@ -758,4 +758,5 @@ server_common.assert_route_registry_unique(app)
 if __name__ == "__main__":
     import uvicorn
     _port = int(os.environ.get("GRAPE_PORT", "38080"))
-    uvicorn.run("src.api.grape_server:app", host="0.0.0.0", port=_port, workers=1)
+    uvicorn.run("src.api.grape_server:app", host="0.0.0.0", port=_port, workers=1,
+                proxy_headers=False)
