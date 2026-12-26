@@ -1368,6 +1368,7 @@ def get_health_score(runtime_id: int, force_refresh: bool = False,
     Issue-P2: 读路径改为读 runtime_health_scores 表（表即缓存）——
     双主天然一致，写路径（任务终态触发 / 5min 定时扫描）负责现算落表。
     force_refresh=True 仍强制现算（管理端详情查询用）。
+    allow_compute=False 时忽略 force_refresh，仅读档不现算。
     表中无记录（全新引擎 / 服务刚迁移）→ 现算一条落表。
     allow_compute=False：只读查询路径（如 GET engine-status）——无档时返回 None，
     不触发 _compute_and_persist 的现算落表副作用（Issue #3508 复审）。
@@ -1379,7 +1380,7 @@ def get_health_score(runtime_id: int, force_refresh: bool = False,
     """
     if not runtime_id:
         return _empty_score(0)
-    if not force_refresh:
+    if not force_refresh or not allow_compute:
         _use_legacy = _legacy_read_active()
         _cols = _SCORE_READ_COLS_LEGACY if _use_legacy else _SCORE_READ_COLS
         try:
@@ -1430,7 +1431,8 @@ def get_health_scores(runtime_ids: list[int], force_refresh: bool = False,
     get_health_score 会把 N 次 runtime_health_scores 读 + N 次 session 态读
     全排进全局 db_lock（实测 340 台 → 340 次/请求）。这里一次 IN 取档、
     一次 session_states 批量取 session 态；无行/读失败的 id 回落单条路径，
-    返回口径与逐台调用完全一致。force_refresh 维持逐台现算。
+    返回口径与逐台调用完全一致。force_refresh 维持逐台现算（allow_compute=False
+    时忽略，仅批量读档）。
     allow_compute=False：只读消费路径（如 ops/overview）——无档返回 None，
     不触发现算落表。
     """
@@ -1441,7 +1443,7 @@ def get_health_scores(runtime_ids: list[int], force_refresh: bool = False,
     ids = normalize_runtime_ids(runtime_ids)
     if not ids:
         return {}
-    if force_refresh:
+    if force_refresh and allow_compute:
         return {rid: get_health_score(rid, force_refresh=True) for rid in ids}
     session_map = {}
     try:
