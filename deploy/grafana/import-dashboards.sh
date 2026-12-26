@@ -29,6 +29,7 @@ set -u
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 DASH_DIR="$REPO/deploy/grafana/dashboards"
 GRAFANA_URL="${GRAFANA_URL:-http://127.0.0.1:3000}"
+GRAFANA_URL="${GRAFANA_URL%/}"
 GRAFANA_AUTH="${GRAFANA_AUTH:-admin:admin}"
 PROM_URL="${PROM_URL:-http://127.0.0.1:9090}"
 LOKI_URL="${LOKI_URL:-http://127.0.0.1:3100}"
