@@ -150,6 +150,35 @@ class TestProbeAdminGate:
         assert "probe.args_invalid" in codes or "probe.exec_not_allowed" in codes
 
 
+class TestStaticPathForNonAdmin:
+
+    @pytest.mark.parametrize("kind", ["jwt", "api_key"])
+    @pytest.mark.parametrize("endpoint", ["validate", "validate_package"])
+    @pytest.mark.parametrize("probe_field", ["omitted", "false"])
+    def test_static_validation_allowed_without_probe(
+            self, endpoint, kind, probe_field, probe_spy, cli_manifest_factory):
+        manifest = cli_manifest_factory()
+        headers = _auth_headers(kind)
+        if endpoint == "validate":
+            body = {"manifest": manifest}
+            if probe_field == "false":
+                body["probe"] = False
+            r = client.post("/api/plugin-market/validate", json=body, headers=headers)
+        else:
+            data = {} if probe_field == "omitted" else {"probe": "false"}
+            r = client.post(
+                "/api/plugin-market/validate-package",
+                data=data,
+                files={"file": ("plugin.zip", _package_bytes(manifest), "application/zip")},
+                headers=headers)
+        assert r.status_code == 200, (
+            f"{kind} {endpoint} probe={probe_field}: {r.status_code} {r.text}")
+        payload = r.json()
+        assert payload["valid"] is True, payload
+        assert not any(e["check"] == "probe" for e in payload.get("errors") or [])
+        assert len(probe_spy) == 0, f"{kind} 静态校验不得进入探测子进程: {probe_spy}"
+
+
 class TestStaticDefaultFailClosed:
 
     def test_validate_for_publish_defaults_to_static_only(
