@@ -3024,6 +3024,25 @@ def _kill_stale_engine(task: dict, backend: str = "opencode",
         log.info(f"_kill_stale_engine({backend}): no matching process found for cwd={cwd}")
 
 
+def _sweep_orphans_bg(workspace_root: str, label: str, active_cwds=None):
+    """Issue #5048 B：后台 daemon 线程执行孤儿进程兜底回收。"""
+    if not workspace_root:
+        return
+    import threading as _threading
+
+    def _run():
+        try:
+            from src.domains.runtime.agents.executor import sweep_orphan_processes
+            _counts = sweep_orphan_processes(workspace_root, active_cwds)
+            if any(_counts.values()):
+                log.info(f"sweep_orphan_processes[{label}]: {_counts} "
+                          f"(root={workspace_root})")
+        except Exception as _e:
+            log.warning(f"sweep_orphan_processes[{label}] failed: {_e}")
+
+    _threading.Thread(target=_run, name=f"orphan-sweep-{label}", daemon=True).start()
+
+
 def _select_obs_ref_key(skill_files, skill: str) -> str:
     """引用单写格式按绑定技能名取 ``__obs_key__``（与 local_claimer 同源判定）。
 
@@ -3240,8 +3259,17 @@ def _cleanup_task_workdir(task: dict, env: dict | None = None):
         cleanup_session_tmpdir(env or {})
     except Exception as _tmp_e:
         log.warning(f"session tmpdir cleanup failed for task {task.get('id')}: {_tmp_e}")
+    try:
+        from src.domains.runtime.agents.executor import note_task_done
+        note_task_done(task.get("id") or "")
+    except Exception:
+        pass
     cwd = task.get("cwd") or ""
     if not cwd or not _os.path.isdir(cwd):
+        try:
+            _sweep_orphans_bg(cwd, f"task-finalize-{task.get('id') or '?'}")
+        except Exception:
+            pass
         return
     # 同一 cwd 仍有其它未终态任务（共享工位/后继会话）→ 不删 .skills 等物化目录：
     # 运行中任务的技能与脚本必须持续可读，清理只在该目录引用归零后执行。
@@ -3288,6 +3316,10 @@ def _cleanup_task_workdir(task: dict, env: dict | None = None):
     try:
         if _os.path.isdir(cwd) and not _os.listdir(cwd):
             _shutil.rmtree(cwd, ignore_errors=True)
+    except Exception:
+        pass
+    try:
+        _sweep_orphans_bg(cwd, f"task-finalize-{task.get('id') or '?'}")
     except Exception:
         pass
 
@@ -4225,6 +4257,15 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
         log.warning(f"task {tid}: cwd derived from {_cwd_src} "
                     f"(repo={(task.get('repo_key') or '') or '-'}) -> {cwd}")
     task["cwd"] = cwd
+    try:
+        _sweep_orphans_bg(cwd, f"task-start-{tid}")
+    except Exception:
+        pass
+    try:
+        from src.domains.runtime.agents.executor import note_task_active
+        note_task_active(tid, cwd)
+    except Exception as _mne:
+        log.warning(f"note_task_active({tid}) failed: {_mne}")
     _engine_tag = f"|engine:{engine_name}" if engine_name else ""
 
     _exec_span = None
@@ -6687,6 +6728,12 @@ def main():
             log.info("Worker sweeper loop started")
         except Exception as e:
             log.warning(f"Worker sweeper loop start failed: {e}")
+
+        try:
+            from src.kernel.config import WORKSPACE_DIR as _ws_dir
+            _sweep_orphans_bg(_ws_dir, "worker-startup")
+        except Exception as _oe:
+            log.warning(f"worker startup orphan sweep dispatch failed: {_oe}")
 
         try:
             await _run_loop(client, ids, poll, heartbeat, max_concurrent, engine_by_rid,
