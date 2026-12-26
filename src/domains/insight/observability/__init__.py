@@ -83,6 +83,7 @@ from src.kernel.comment_metrics import install as _install_comment_metrics
 from src.kernel.release_guard_metrics import install as _install_release_guard_metrics
 from src.kernel.task_conversation_metrics import install as _install_task_conversation_metrics
 from src.kernel.gsb.issue_card_metrics import install as _install_issue_card_metrics
+from src.kernel.issue_id_resolve_metrics import install as _install_issue_id_resolve_metrics
 from src.kernel.cascade_converge_metrics import install as _install_cascade_converge_metrics
 from src.kernel.runtime_swallow_metrics import install as _install_runtime_swallow_metrics
 from src.kernel.create_task_metrics import install as _install_create_task_metrics
@@ -141,6 +142,7 @@ _install_business_api_probe_metrics(registry)
 _install_sandbox_status_metrics(registry)
 _install_sandbox_orphan_metrics(registry)
 _install_issue_card_metrics(registry)
+_install_issue_id_resolve_metrics(registry)
 from src.kernel.handoff_metrics import install as _install_handoff_metrics
 
 _install_handoff_metrics(registry)
@@ -195,6 +197,17 @@ from src.domains.insight.observability.process_memory import (
 )
 
 _install_process_memory(registry)
+
+from src.domains.insight.observability.process_fd import (
+    install as _install_process_fd,
+    collect_process_fd,
+)
+from src.domains.insight.observability.accept_guard import (
+    install as _install_accept_guard_metrics,
+)
+
+_install_process_fd(registry)
+_install_accept_guard_metrics(registry)
 
 from src.domains.insight.observability.obs_trace_metrics import install as _install_trace_metrics
 
@@ -1340,6 +1353,20 @@ OBS_ROLLUP_AVAILABLE = Gauge(
     registry=registry,
 )
 
+OBS_ROLLUP_USAGE_FETCH_SECONDS = Histogram(
+    "obs_rollup_usage_fetch_duration_seconds",
+    "Time spent reading obs_llm_usage rows for one rollup fetch, by resolution.",
+    ["resolution"],
+    registry=registry,
+)
+
+OBS_ROLLUP_USAGE_FETCH_ROWS = Counter(
+    "obs_rollup_usage_fetch_rows",
+    "Rows returned by rollup fetches of obs_llm_usage, by resolution.",
+    ["resolution"],
+    registry=registry,
+)
+
 
 def collect_rollup_metrics():
     try:
@@ -1385,6 +1412,7 @@ def on_metrics_scrape():
     collect_acp_state_db_metrics()
     collect_rollup_metrics()
     collect_process_memory()
+    collect_process_fd()
     collect_tmp_usage()
     collect_codearts_tasks_metrics()
     collect_proc_orphan_metrics()

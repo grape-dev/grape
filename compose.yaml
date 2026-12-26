@@ -50,6 +50,8 @@ services:
       GRAPE_DDL_OWNER_GUARD: "0"
       GRAPE_PROCESS: mgmt
       GRAPE_MIGRATION_OWNER: mgmt
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-172.31.240.0/24}
+      TRUSTED_PROXY_MARK: ${TRUSTED_PROXY_MARK:?TRUSTED_PROXY_MARK required}
     volumes:
       - grape-data:/app/data
       - grape-configs:/app/configs
@@ -86,6 +88,8 @@ services:
       GRAPE_DDL_OWNER_GUARD: "0"
       GRAPE_PROCESS: event
       GRAPE_MIGRATION_OWNER: runtime
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-172.31.240.0/24}
+      TRUSTED_PROXY_MARK: ${TRUSTED_PROXY_MARK:?TRUSTED_PROXY_MARK required}
     volumes:
       - grape-data:/app/data
       - grape-configs:/app/configs
@@ -122,6 +126,8 @@ services:
       GRAPE_PROCESS: worker
       # worker 与 event 共库，迁移只由 event 执行，避免并发下发同一 DDL。
       GRAPE_MIGRATION_OWNER: ""
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-172.31.240.0/24}
+      TRUSTED_PROXY_MARK: ${TRUSTED_PROXY_MARK:?TRUSTED_PROXY_MARK required}
       # 并发由执行池调节，entrypoint 固定单 uvicorn worker 以避免重复认领。
       RUNTIME_MAX_CONCURRENT_TASKS: ${RUNTIME_MAX_CONCURRENT_TASKS:-20}
     volumes:
@@ -167,6 +173,8 @@ services:
       GRAPE_DDL_OWNER_GUARD: "0"
       GRAPE_PROCESS: insight
       GRAPE_MIGRATION_OWNER: insight
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-172.31.240.0/24}
+      TRUSTED_PROXY_MARK: ${TRUSTED_PROXY_MARK:?TRUSTED_PROXY_MARK required}
     volumes:
       - grape-data:/app/data
       - grape-configs:/app/configs
@@ -193,6 +201,8 @@ services:
 
   gateway:
     image: nginx:1.29-alpine
+    environment:
+      TRUSTED_PROXY_MARK: ${TRUSTED_PROXY_MARK:?TRUSTED_PROXY_MARK required}
     depends_on:
       mgmt:    { condition: service_healthy }
       event:   { condition: service_healthy }
@@ -203,12 +213,14 @@ services:
     volumes:
       - ./docker/nginx.conf:/etc/nginx/nginx.conf:ro
       - ./docker/nginx-site.conf:/etc/nginx/grape/site.conf:ro
+      - ./deploy/nginx-grape-proxy-mark.inc.template:/etc/nginx/templates/nginx-grape-proxy-mark.inc.template:ro
     restart: unless-stopped
     stop_grace_period: 45s
     read_only: true
     tmpfs:
       - /tmp:size=64m
       - /var/cache/nginx:size=128m
+      - /etc/nginx/conf.d:size=1m
       # 日志目录可写：站点配置的扫描拦截分支写入 scanner.log。
       # 根文件系统只读，不挂 tmpfs 时 nginx 启动即 [emerg] open() failed。
       - /var/log/nginx:size=64m
@@ -226,6 +238,13 @@ services:
       timeout: 5s
       retries: 3
       start_period: 30s
+
+networks:
+  default:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.31.240.0/24
 
 volumes:
   # 镜像内的 configs 是种子，卷初始化时复制过来；运维修改保存在卷上。

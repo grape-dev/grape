@@ -543,7 +543,7 @@ bash deploy/grafana/import-dashboards.sh --check
    - **原生部署用脚本下发**（幂等，含 `nginx -t` 守卫，失败自动回滚）：
      ```bash
      sudo bash deploy/install-nginx-grape-gateway.sh --dry-run   # 预演
-     sudo bash deploy/install-nginx-grape-gateway.sh             # 拷贝 3 个片段 + 补 main include + nginx -t + reload
+     sudo bash deploy/install-nginx-grape-gateway.sh             # 拷贝 4 个片段 + 补 main include + nginx -t + reload
      ```
      重复执行不会改动内容；`nginx -t` 失败会恢复原主配置并删除本次新拷入的片段。
    - **Compose 部署**：容器内是 nginx 官方镜像，`worker_shutdown_timeout` 属 main 上下文、
@@ -662,15 +662,19 @@ promtool check rules deploy/alerts.yml
 ## 鉴权失败预算与 XFF 覆盖式部署次序（Issue #4347）
 
 runtime 鉴权失败预算/封禁以**来源 IP** 为键，默认取 TCP 对端
-（`request.client.host`），仅 `TRUSTED_PROXY_IPS` 内的代理才采信
-`X-Forwarded-For`。这要求网关把 XFF 写成**覆盖式**：
+（`request.client.host`）。`X-Forwarded-For` 仅在「对端落在
+`TRUSTED_PROXY_IPS` 内 **且** 请求携带与 `TRUSTED_PROXY_MARK` 匹配的
+`X-Grape-Proxy-Mark` 头」时才被采信；未显式配置 `TRUSTED_PROXY_IPS` 或标记头
+为空/不匹配时一律只认 TCP 对端（fail-closed）。这要求网关把 XFF 写成**覆盖式**：
 
 ```nginx
 proxy_set_header X-Forwarded-For $remote_addr;   # 覆盖，不要用 $proxy_add_x_forwarded_for
+include conf.d/nginx-grape-proxy-mark.inc;        # proxy_set_header X-Grape-Proxy-Mark "<secret>";
 ```
 
 四份模板（`nginx-grape.conf` / `nginx-grape-cluster.conf` /
-`nginx-grape-four-process.conf` / `nginx-grape-compose.conf`）已统一为覆盖式。
+`nginx-grape-four-process.conf` / `nginx-grape-compose.conf`）与
+`docker/nginx-site.conf` 已统一为覆盖式并为每个 `proxy_pass` location 接入标记头片段。
 
 **部署次序（不可颠倒）**：先刷新上述 nginx 配置并 `nginx -t && nginx -s reload`，
 **再**发布应用。反序发布期间，旧配置的 `$proxy_add_x_forwarded_for` 配合
@@ -680,9 +684,61 @@ XFF 首段，C1 的伪造面在短窗口内回归。
 **SRE 发布检查项**：
 - `grep -n 'X-Forwarded-For' /etc/nginx/conf.d/grape*.conf` 结果均为 `$remote_addr`
   （无 `$proxy_add_x_forwarded_for`）；
-- 同机 nginx + worker 为默认安全形态；分容器/跨机部署须在 `.env` 显式设置
-  `TRUSTED_PROXY_IPS=<代理地址,...>`，否则应用只信 TCP 对端（容器网关地址），
-  预算键退化为网关 IP（限流仍生效但会按出口聚合）。
+- 同机 nginx + worker 形态由 systemd 单元下发 `TRUSTED_PROXY_IPS=127.0.0.0/8,::1`；
+  `TRUSTED_PROXY_MARK` 须由 `deploy/install-nginx-grape-gateway.sh` 写入
+  `/etc/grape/grape.env`（systemd `EnvironmentFile` 读取），未写入/为空时不采信 XFF，
+  预算键退化为代理对端 IP（限流仍生效但按代理出口聚合，单个坏客户端可影响全量）；
+- `deploy/docker-compose.yml` 按固定 `grape-net` 网段（`172.31.240.0/24`）下发默认可信
+  网段，并要求 `TRUSTED_PROXY_MARK` 非空；跨机/外部反代须在 `.env` 显式设置
+  `TRUSTED_PROXY_IPS=<代理地址,...>` 与 `TRUSTED_PROXY_MARK=<同一密钥>`，否则只信 TCP 对端。
+
+## 封禁键默认 fail-closed 与反代身份标记头（Issue #6992）
+
+`TRUSTED_PROXY_IPS` **未显式配置时应用不再隐式信任回环网段**：回环可被同机任意进程与
+测试 harness 使用，隐式信任会把封禁键交给请求方（伪造 `X-Forwarded-For` 即可把任意受害
+IP 拖入封禁）。systemd 同机形态由 `deploy/systemd/grape-*.service` 显式下发
+`TRUSTED_PROXY_IPS=127.0.0.0/8,::1`，并从 `EnvironmentFile=/etc/grape/grape.env`
+读取 `TRUSTED_PROXY_MARK`；**compose 拓扑不同**——应用看到的对端是网关容器地址而非回环，
+回环网段永远匹配不上，返回的封禁键会回落为网关容器地址（全站共享）。
+`deploy/docker-compose.yml` 因此为全部服务固定 `grape-net`（`172.31.240.0/24`）并把
+`TRUSTED_PROXY_IPS` 默认值取该网段；宿主既有网段冲突时改 subnet 并同步
+`TRUSTED_PROXY_IPS`。跨机/外部反代仍以 `.env` 显式覆盖为准。
+
+网段无法区分「同机 nginx 反代」与「同机直连」，故网关额外下发**覆写式**标记头
+`X-Grape-Proxy-Mark`（片段 `/etc/nginx/conf.d/nginx-grape-proxy-mark.inc`），应用配置同名 env
+`TRUSTED_PROXY_MARK` 后仅在对端在可信网段**且**标记头匹配时才解析 XFF；**标记头为空或
+不匹配时一律不采信 XFF，封禁键回落为对端 IP**：
+
+```nginx
+include conf.d/nginx-grape-proxy-mark.inc;   # proxy_set_header X-Grape-Proxy-Mark "<secret>";
+```
+
+密钥由 `deploy/install-nginx-grape-gateway.sh` 生成并写入片段与 `/etc/grape/grape.env`；
+**env 是两处唯一权威**：env 已有值即按现值重建片段（重装不轮换），片段被清理或残留旧值时
+也不会另生成一份。compose 路径把 `deploy/nginx-grape-proxy-mark.inc.template` 挂进
+`/etc/nginx/templates/`，由 nginx 官方 envsubst 入口按 `TRUSTED_PROXY_MARK` 渲染成片段，
+因此 nginx 与 app 两侧同源、不会残留 `CHANGE_ME`；两套 compose 均对
+`TRUSTED_PROXY_MARK` 用 `:?` 显式必填（`.env.docker.example` 留空，复制为 `.env` 后须用
+`openssl rand -base64 32` 生成填入，未填即拒绝启动）。systemd 单元未写死密钥，由安装
+脚本写入 `grape.env` 供 `EnvironmentFile` 读取；未跑安装脚本时 mark 为空，所有经 nginx
+请求按代理对端 IP 计数，须补跑脚本后重启。
+
+**对账**：429 响应 `detail.ban_key` / `detail.peer` 与封禁摘要
+`ip=<ban_key> ban_key=<ban_key> peer=<真实对端>` 并列输出，可区分实际封禁键与真实 peer。
+
+### 存量主机迁移清单（升级到 fail-closed 后必做）
+
+升级包本身**不会**替存量部署生成标记头或补 env，两项都要人工落位：
+
+1. **重跑网关安装脚本**（生成 `TRUSTED_PROXY_MARK` 并同步写片段与 `/etc/grape/grape.env`）：
+   `bash deploy/install-nginx-grape-gateway.sh`。跳过这步的存量主机 `TRUSTED_PROXY_MARK`
+   为空，应用不采信 XFF，所有经 nginx 客户端折叠为代理对端单一封禁键（单个坏客户端可
+   封禁全量），须补跑后重启进程。
+2. **自查 env 两键**：`TRUSTED_PROXY_IPS`（非本仓 systemd/compose 管理的部署，升级后
+   env 为空即不采信 XFF，全站客户端折叠为单一封禁键）与 `TRUSTED_PROXY_MARK`（为空时
+   同不采信 XFF，见上）。
+3. **部署次序**：先刷新网关模板并 `nginx -t && nginx -s reload`（每个 `proxy_pass`
+   location 均覆写 XFF 并带标记头片段），再发布应用；升级安装脚本写入 mark 后重启应用。
 
 ## 网关通用防护：per-IP 限流 + 扫描特征直拦 + 4xx 降噪（Issue #4181）
 

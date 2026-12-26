@@ -12658,3 +12658,8 @@ from src.domains.runtime.migrations.event_skipped_lookup_indexes import (
 )
 register_migration(**_M_EVENT_SKIPPED_LOOKUP_INDEXES)
 
+from src.domains.mgmt.migrations.audit_logs_v2_schema import (
+    MIGRATION as _M_AUDIT_LOGS_V2_SCHEMA,
+)
+register_migration(**_M_AUDIT_LOGS_V2_SCHEMA)
+

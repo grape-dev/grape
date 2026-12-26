@@ -4011,7 +4011,7 @@ async def handoff_issue(issue_id: int, body: IssueHandoffBody,
     if _recent:
         raise HTTPException(status_code=409, detail={"code": 409, "message": "该需求刚发起过移交，请 30s 后再试"})
 
-    from src.api.session_store import get_carried_context
+    from src.api.session_store import get_carried_context, get_scene_work_branch
     from src.domains.mgmt.pipeline_config import get_pipeline_config
     from src.kernel.handoff_instruction import resolve_issue_handoff_instruction
     _carried = get_carried_context(repo_key, issue_number) or {}
@@ -4019,6 +4019,10 @@ async def handoff_issue(issue_id: int, body: IssueHandoffBody,
     _carried.setdefault("source_scene_id", current_scene_id)
     _src_cfg = get_pipeline_config(current_scene_id, repo_key=repo_key) or {}
     _carried.setdefault("source_scene_name", _src_cfg.get("display_name") or _src_cfg.get("name") or current_scene_id)
+    _carried.setdefault(
+        "work_branch",
+        str(get_scene_work_branch(repo_key, scene_id=current_scene_id)
+            or (_src_cfg.get("advanced_options") or {}).get("work_branch") or "").strip())
 
     _repository, _account = _a2a_identity(repo_key, user)
     _target_cfg = get_pipeline_config(target_scene_id, repo_key=repo_key) or {}

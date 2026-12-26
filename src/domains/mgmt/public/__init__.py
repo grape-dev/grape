@@ -8683,3 +8683,9 @@ except (ImportError, AttributeError, RuntimeError, TypeError) as _exc:
     import logging as _logging
     _logging.getLogger(__name__).warning(
         "managed repo keys projection loader registration failed: %s", _exc)
+
+
+def get_client_ip(request) -> str:
+    from src.domains.mgmt.auth.client_ip import get_client_ip as _impl
+
+    return _impl(request)

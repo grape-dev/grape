@@ -13,6 +13,7 @@ from src.kernel.prompt_untrusted import (
     POLICY_BLOCKED_ERROR_CODE,
 )
 from .base import AgentBackend
+from .npm_global_path import finalize_agent_path
 from .opencode import OpencodeBackend
 from .codearts import CodeArtsBackend
 from .hermes import HermesBackend
@@ -896,6 +897,12 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                                 repo_key=repo_key, label=label,
                                 backend_name=(getattr(backend, "name", "") or ""),
                                 event_seq=event_seq)
+    _wb_block = _work_branch_missing_block_payload(
+        env, label=label, backend_name=(getattr(backend, "name", "") or ""),
+        event_type=event_type, event_seq=event_seq, repo_key=repo_key)
+    if _wb_block:
+        yield ("done", _wb_block)
+        return
 
     _auth_file = None
     _task_env_file = None
@@ -1338,6 +1345,123 @@ def _log_task_env_keys(env: dict, label: str = "", backend_name: str = "") -> No
         log.debug(f"{label}task env keys log skipped: {type(exc).__name__}: {exc}")
 
 
+_WORK_BRANCH_MISSING_ERROR_CODE = "WORK_BRANCH_MISSING"
+
+
+def _work_branch_missing_custom_field(env: dict, repo_key: str, name: str) -> str:
+    _val = str((env or {}).get(name) or "").strip()
+    if _val:
+        return _val
+    _scene_id = str((env or {}).get("GRAPE_SCENE_ID") or "").strip()
+    if _scene_id and repo_key:
+        try:
+            from src.api.session_store import get_scene_advanced_options
+            from src.kernel.scene_custom_env import normalize_scope
+            _opts = get_scene_advanced_options(repo_key, _scene_id) or {}
+            for _f in (_opts.get("custom_fields") or []):
+                if not isinstance(_f, dict):
+                    continue
+                if str(_f.get("name") or "").strip() != name:
+                    continue
+                _scope = normalize_scope(_f.get("scope"))
+                if "coding" not in _scope and "all" not in _scope:
+                    continue
+                return str(_f.get("value") or "").strip()
+        except Exception as _ce:
+            log.debug(f"work branch missing override lookup skipped ({name}): {_ce}")
+    return str(os.environ.get(name) or "").strip()
+
+
+def _work_branch_missing_exempt(env: dict, repo_key: str = "") -> str:
+    _allow = _work_branch_missing_custom_field(
+        env, repo_key, "GRAPE_WORK_BRANCH_MISSING_ALLOW")
+    if _allow == "1":
+        return "GRAPE_WORK_BRANCH_MISSING_ALLOW"
+    _exempt = _work_branch_missing_custom_field(
+        env, repo_key, "GRAPE_WORK_BRANCH_EXEMPT_REPOS")
+    if not _exempt:
+        return ""
+    _names = set()
+    if repo_key:
+        _names.add(str(repo_key).strip().lower())
+        try:
+            from src.kernel.repo_key import from_repo_key
+            _full = str(from_repo_key(repo_key) or "").strip().lower()
+            if _full:
+                _names.add(_full)
+        except Exception:
+            pass
+    _full_env = str((env or {}).get("REPO_FULL_NAME") or "").strip().lower()
+    if _full_env:
+        _names.add(_full_env)
+    _entries = {x.strip().lower() for x in _exempt.split(",") if x.strip()}
+    if _names & _entries:
+        return "repo_allowlist"
+    return ""
+
+
+def _work_branch_missing_block_payload(env: dict, *, label: str = "",
+                                       backend_name: str = "",
+                                       event_type: str = "",
+                                       event_seq: int = 0,
+                                       repo_key: str = "") -> dict:
+    if str((env or {}).get("GRAPE_WORK_BRANCH_BLOCKED") or "").strip() != "1":
+        return {}
+    _agent_type = _runtime_agent_type(label)
+    _declared = str((env or {}).get("GRAPE_WORK_BRANCH_DECLARED") or "").strip()
+    _injected = str((env or {}).get("GRAPE_WORK_BRANCH_INJECTED") or "").strip()
+    _event_type = str(event_type or (env or {}).get("DEVOPS_EVENT_TYPE") or "").strip()
+    _repo = str((env or {}).get("REPO_FULL_NAME") or repo_key or "").strip()
+    _msg = (
+        f"{_WORK_BRANCH_MISSING_ERROR_CODE}: coding node blocked before execution; "
+        f"no declared scene baseline and no GRAPE_WORK_BRANCH injected; "
+        f"refusing to fall back to repo default branch "
+        f"(work_branch_source=missing, declared='{_declared}', injected='{_injected}', "
+        f"event_type={_event_type or '-'}, backend={backend_name or '-'}, "
+        f"agent_type={_agent_type or '-'}, repo={_repo or '-'})"
+    )
+    _entry = {
+        "error_code": _WORK_BRANCH_MISSING_ERROR_CODE,
+        "phase": "dispatch",
+        "error_type": "WorkBranchMissing",
+        "message": _msg,
+        "work_branch_source": "missing",
+        "work_branch_declared": _declared,
+        "work_branch_injected": _injected,
+        "event_type": _event_type,
+        "backend": backend_name or "",
+        "agent_type": _agent_type or "",
+        "repo": _repo,
+    }
+    _issue_num = str((env or {}).get("ISSUE_NUMBER") or "").strip().lstrip("#")
+    if not _issue_num or not _issue_num.isdigit():
+        _issue_num = ""
+    if _issue_num and repo_key:
+        try:
+            from src.domains.runtime.issues_center import declare_issue_awaiting_input
+            _aw = declare_issue_awaiting_input(
+                repo_key, int(_issue_num), questions=_msg, notify=True)
+            log.info(f"{label}issue #{_issue_num} awaiting_input declared "
+                     f"changed={_aw.get('changed')} reason={_aw.get('reason') or 'ok'}")
+        except Exception as _ae:
+            log.warning(f"{label}declare awaiting_input for work branch missing failed: {_ae}")
+    log.info(
+        f"{label}runtime env contract: GRAPE_WORK_BRANCH missing blocked coding "
+        f"(task_id={(env or {}).get('GRAPE_TASK_ID') or '-'}, "
+        f"issue_id={(env or {}).get('GRAPE_ISSUE_ID') or _issue_num or '-'}, "
+        f"seq={event_seq or '-'}, repo={_repo or '-'}, "
+        f"backend={backend_name or '-'}, event_type={_event_type or '-'})")
+    return {
+        "exit_code": 1,
+        "text": _msg,
+        "error_code": _WORK_BRANCH_MISSING_ERROR_CODE,
+        "oc_session_id": "",
+        "errors": [_entry],
+        "error_frames": [_entry],
+        "stderr": "",
+    }
+
+
 def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str = "",
                                 repo_key: str = "", label: str = "",
                                 backend_name: str = "", event_seq: int = 0) -> dict:
@@ -1359,14 +1483,23 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
                         where=f"{label}runtime env contract", strict=True):
                     _not_applicable.add("GRAPE_ISSUE_ID")
             except Exception as exc:
-                log.warning(f"{label}runtime env contract: GRAPE_ISSUE_ID resolve failed "
-                            f"(backend={backend_name or '-'}): {exc}")
+                from src.kernel import issue_id_resolve_metrics as _issue_id_metrics
+                _msg = (f"{label}runtime env contract: GRAPE_ISSUE_ID resolve failed "
+                        f"(backend={backend_name or '-'} repo={repo_key or '-'} "
+                        f"issue_number={issue_number}): {exc}")
+                _issue_id_metrics.report_exception(log, exc, _msg)
         elif str(env.get("PR_NUMBER") or "").strip():
             _not_applicable.add("GRAPE_ISSUE_ID")
     _injected_wb = (env.get("GRAPE_WORK_BRANCH") or "").strip()
+    _payload_wb = str(env.get("GRAPE_WORK_BRANCH_PAYLOAD") or "").strip()
+    if not _injected_wb and _payload_wb:
+        _injected_wb = _payload_wb
+        env["GRAPE_WORK_BRANCH"] = _payload_wb
+        env["GRAPE_WORK_BRANCH_SOURCE"] = "payload"
     _issue_ctx = bool(str(env.get("ISSUE_NUMBER") or "").strip()) or \
         bool(str(env.get("GRAPE_ISSUE_ID") or "").strip())
     _declared_wb = ""
+    _declared_lookup_failed = False
     if repo_key:
         try:
             from src.domains.runtime.engine.repogit import _read_scene_work_branch
@@ -1379,6 +1512,7 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
                 _declared_wb = (_read_scene_work_branch(
                     repo_key, env.get("ISSUE_NUMBER") or "") or "").strip()
         except Exception as exc:
+            _declared_lookup_failed = True
             log.warning(f"{label}runtime env contract: GRAPE_WORK_BRANCH declared lookup failed "
                         f"(backend={backend_name or '-'}): {exc}")
     _agent_type = _runtime_agent_type(label)
@@ -1396,18 +1530,65 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
             env["GRAPE_WORK_BRANCH"] = _declared_wb
             env.pop("GRAPE_WORK_BRANCH_SOURCE", None)
         elif not _declared_wb and not _injected_wb:
-            env["GRAPE_WORK_BRANCH_SOURCE"] = "repo_default"
-            _fallback_note = (f"{label}runtime env contract: no declared scene baseline and no "
-                             f"GRAPE_WORK_BRANCH injected; worktree will fall back to repo "
-                             f"default branch (work_branch_source=repo_default, "
-                             f"backend={backend_name or '-'})")
-            if _agent_type in ("coding", "qa"):
+            _agent_is_coding = _agent_type.strip().lower() == "coding"
+            _exempt_reason = (_work_branch_missing_exempt(env, repo_key)
+                              if _agent_is_coding else "")
+            if _declared_lookup_failed or str(
+                    env.get("GRAPE_WORK_BRANCH_RESOLVE_FAILED") or "").strip() == "1":
+                env["GRAPE_WORK_BRANCH_SOURCE"] = "repo_default"
+                _fallback_note = (
+                    f"{label}runtime env contract: no declared scene baseline and no "
+                    f"GRAPE_WORK_BRANCH injected; worktree will fall back to repo "
+                    f"default branch (work_branch_source=repo_default, "
+                    f"backend={backend_name or '-'})")
+                if _agent_type in ("coding", "qa"):
+                    log.warning(_fallback_note)
+                else:
+                    log.info(_fallback_note)
+            elif _agent_type.strip().lower() == "coding" and not _exempt_reason:
+                env["GRAPE_WORK_BRANCH_MISSING"] = "1"
+                env["GRAPE_WORK_BRANCH_SOURCE"] = "missing"
+                env["GRAPE_WORK_BRANCH_DECLARED"] = _declared_wb
+                env["GRAPE_WORK_BRANCH_INJECTED"] = _injected_wb
+                env["GRAPE_WORK_BRANCH_BLOCKED"] = "1"
+                _fallback_note = (
+                    f"{label}runtime env contract: no declared scene baseline and no "
+                    f"GRAPE_WORK_BRANCH injected; worktree will not fall back to repo "
+                    f"default branch (work_branch_source=missing, coding blocked, "
+                    f"backend={backend_name or '-'}, event_type={event_type or '-'})")
                 log.warning(_fallback_note)
             else:
-                log.info(_fallback_note)
+                _code_note = (f"exempt={_exempt_reason}" if _exempt_reason
+                              else "baseline_unknown=1")
+                env["GRAPE_WORK_BRANCH_MISSING"] = "1"
+                env["GRAPE_BASELINE_UNKNOWN"] = "1"
+                env["GRAPE_WORK_BRANCH_SOURCE"] = "repo_default"
+                env["GRAPE_WORK_BRANCH_DECLARED"] = _declared_wb
+                env["GRAPE_WORK_BRANCH_INJECTED"] = _injected_wb
+                if _exempt_reason:
+                    env["GRAPE_WORK_BRANCH_EXEMPT"] = _exempt_reason
+                _fallback_note = (
+                    f"{label}runtime env contract: no declared scene baseline and no "
+                    f"GRAPE_WORK_BRANCH injected; worktree will fall back to repo "
+                    f"default branch (work_branch_source=repo_default, "
+                    f"backend={backend_name or '-'}); {_code_note}")
+                if _agent_type in ("coding", "qa"):
+                    log.warning(_fallback_note)
+                else:
+                    log.info(_fallback_note)
+        else:
+            env.pop("GRAPE_WORK_BRANCH_MISSING", None)
+            env.pop("GRAPE_BASELINE_UNKNOWN", None)
+            env.pop("GRAPE_WORK_BRANCH_BLOCKED", None)
+            if _declared_lookup_failed:
+                env.pop("GRAPE_WORK_BRANCH_RESOLVE_FAILED", None)
     elif _declared_wb and not _injected_wb:
         env["GRAPE_WORK_BRANCH"] = _declared_wb
         env.pop("GRAPE_WORK_BRANCH_SOURCE", None)
+    elif _injected_wb:
+        env.pop("GRAPE_WORK_BRANCH_MISSING", None)
+        env.pop("GRAPE_BASELINE_UNKNOWN", None)
+        env.pop("GRAPE_WORK_BRANCH_BLOCKED", None)
     _agent_type = _runtime_agent_type(label)
     if _agent_type.strip().lower() == "qa":
         try:
@@ -1427,6 +1608,8 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
                                      label_kind=_runtime_label_kind(label))
     _missing, _skipped = _grade_contract_vars(env, _scope, _not_applicable,
                                               repo_key=repo_key)
+    if _missing and str(env.get("GRAPE_WORK_BRANCH_MISSING") or "").strip() == "1":
+        _missing = [n for n in _missing if n != "GRAPE_WORK_BRANCH"]
     _alert_task_id = str(env.get("GRAPE_TASK_ID") or "").strip()
     _alert_issue_id = str(env.get("GRAPE_ISSUE_ID") or "").strip()
     _alert_repo = str(env.get("REPO_FULL_NAME") or repo_key or "").strip()
@@ -1605,6 +1788,10 @@ def _auth_file_usable(path: str, cwd: str = "") -> bool:
 def _publish_auth_ready(env: dict, *, cwd: str = "", file_channel: bool = False,
                         auth_file: str | None = None, label: str = "",
                         backend_name: str = "") -> bool:
+    try:
+        finalize_agent_path(env, cwd=cwd, label=label)
+    except Exception as _np_e:  # noqa: BLE001 - PATH 收口失败不得中断凭据发布
+        log.warning(f"{label}agent PATH finalize skipped: {type(_np_e).__name__}: {_np_e}")
     env.pop("GRAPE_AUTH_READY", None)
     env.pop("GRAPE_AUTH_FILE", None)
     if file_channel:
@@ -1811,6 +1998,12 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                                 repo_key=repo_key, label=label,
                                 backend_name=(getattr(backend, "name", "") or ""),
                                 event_seq=event_seq)
+    _wb_block = _work_branch_missing_block_payload(
+        env, label=label, backend_name=(getattr(backend, "name", "") or ""),
+        event_type=event_type, event_seq=event_seq, repo_key=repo_key)
+    if _wb_block:
+        yield ("done", _wb_block)
+        return
 
     _auth_file = None
     try:

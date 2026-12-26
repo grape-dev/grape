@@ -243,9 +243,34 @@ def _claim_allowed_cursor(c, runtime_id: int, row, now: float | None = None):
     active = _active_task_count(c, rid)
     if active is None or active > 0:
         return False, False
-    _release_half_open(c, rid, "orphaned_probe_no_active_task",
-                       {"session_circuit_half_open": int(half or 0)})
     return True, True
+
+
+def _release_half_open_write(runtime_id: int, now: float | None = None) -> bool:
+    rid = int(runtime_id or 0)
+    if not rid:
+        return True
+    try:
+        with _lock():
+            d = _db()
+            c = d.cursor()
+            try:
+                row = _session_row(c, rid)
+                ok, released = _claim_allowed_cursor(c, rid, row, now)
+                if not ok:
+                    return False
+                if released:
+                    _release_half_open(c, rid, "orphaned_probe_no_active_task",
+                                       {"session_circuit_half_open": int(row[3] or 0)})
+                    d.commit()
+                return True
+            finally:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+    except Exception:
+        return True
 
 
 def session_claim_allowed(runtime_id: int, now: float | None = None, cursor=None) -> bool:
@@ -257,16 +282,26 @@ def session_claim_allowed(runtime_id: int, now: float | None = None, cursor=None
             row = _session_row(cursor, rid)
         except Exception:
             return True
-        ok, _released = _claim_allowed_cursor(cursor, rid, row, now)
+        ok, released = _claim_allowed_cursor(cursor, rid, row, now)
+        if released:
+            return _release_half_open_write(rid, now)
         return ok
     try:
         with _lock():
             d = _db()
             c = d.cursor()
-            row = _session_row(c, rid)
-            ok, released = _claim_allowed_cursor(c, rid, row, now)
-            if released:
-                d.commit()
+            try:
+                row = _session_row(c, rid)
+                ok, released = _claim_allowed_cursor(c, rid, row, now)
+                if released:
+                    _release_half_open(c, rid, "orphaned_probe_no_active_task",
+                                       {"session_circuit_half_open": int(row[3] or 0)})
+                    d.commit()
+            finally:
+                try:
+                    c.close()
+                except Exception:
+                    pass
         return ok
     except Exception:
         return True

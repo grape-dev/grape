@@ -15,7 +15,7 @@ from src.kernel.audit.metrics import inc as _inc
 from src.kernel.audit.middleware import AuditMiddleware, build_route_map
 from src.kernel.audit.model import Actor, AuditEvent, Target
 from src.kernel.audit.queue import SpoolAuditStore
-from src.domains.mgmt.audit.store import AuditStore, ensure_schema
+from src.domains.mgmt.audit.store import AuditStore, missing_v2_columns
 
 log = logging.getLogger("devops-bot")
 _STORE: Any | None = None
@@ -211,7 +211,11 @@ def _build_store(*, store: Any | None = None, hmac_secret: bytes | None = None,
             on_error=_on_audit_error,
         )
         if ensure:
-            ensure_schema(mgmt_audit.db, _dialect())
+            missing = missing_v2_columns(mgmt_audit.db, _dialect())
+            if missing:
+                log.warning(
+                    f"audit_logs v2 columns missing ({len(missing)}): {','.join(missing)}; "
+                    "schema DDL is owned by mgmt migration audit-logs-v2-schema")
             store.refresh()
             store.replay_spool()
         return store

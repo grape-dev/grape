@@ -663,6 +663,10 @@ modules = (
     "src.domains.runtime.engine.branch_guard",
     "src.domains.runtime.vcs.api_client",    # PR 查询依赖（Issue #2923）
     "src.kernel.otel",                       # worker 侧埋点依赖（零第三方依赖，canonical 入口）
+    "src.api.deps",
+    "src.api.auth_caps",
+    "opentelemetry.sdk",
+    "lark_oapi",
 )
 missing = []
 for name in modules:
@@ -687,7 +691,7 @@ PY
     # Issue #2292：告警给出可执行修复动作，而不是只留裸栈让运维/Agent 猜。
     log "!!! New code import smoke check failed: $_smoke_err"
     log "!!! Upgrade rejected (old code untouched, worker keeps running the current version) -- please report this log to the controller maintainer"
-    log "!!! Fix: the downloaded package is incomplete (missing src/kernel/lock.py, src/domains/runtime/engine/branch_guard.py or src/kernel/otel.py). Re-run install-worker.sh to fetch a rebuilt package, and report the missing module above to the controller maintainer."
+    log "!!! Fix: the downloaded package is incomplete (missing src/kernel/lock.py, src/domains/runtime/engine/branch_guard.py, src/kernel/otel.py, src/api/deps.py, src/api/auth_caps.py) or the worker venv is missing a required capability package (opentelemetry.sdk, lark_oapi). Re-run install-worker.sh to fetch a rebuilt package, verify the pip mirror carries the missing packages, and report the missing module above to the controller maintainer."
     return 1
   fi
 }
@@ -719,8 +723,33 @@ PY
 # 函数）→ AttributeError 秒退 → daemon 重试 10 次后退出 → 设备升级完就离线。
 # 这里跑与真实启动相同的入口（--self-check 在 root 守卫之后立刻退出，不连服务端）：
 # 失败则拒绝升级，旧进程仍在跑，零中断。
+_runtime_mode_env_selfcheck() {
+  [ "${CRED_TYPE:-}" = "sandbox" ] || return 0
+  _rme_mode=""
+  _rme_provider=""
+  if [ -n "${ENV_FILE:-}" ] && [ -f "$ENV_FILE" ]; then
+    _rme_mode="$(sed -n 's/^[[:space:]]*GRAPE_RUNTIME_MODE=//p' "$ENV_FILE" 2>/dev/null | tail -1 | tr -d "\"' \t\r")"
+    _rme_provider="$(sed -n 's/^[[:space:]]*CLOUD_WORKER_PROVIDER=//p' "$ENV_FILE" 2>/dev/null | tail -1 | tr -d "\"' \t\r")"
+  fi
+  if [ -z "${_rme_mode:-}" ] && [ -z "${GRAPE_RUNTIME_MODE:-}" ]; then
+    _rme_mode=""
+  else
+    _rme_mode="${_rme_mode:-${GRAPE_RUNTIME_MODE:-}}"
+  fi
+  if [ -z "${_rme_provider:-}" ] && [ -z "${CLOUD_WORKER_PROVIDER:-}" ]; then
+    _rme_provider=""
+  else
+    _rme_provider="${_rme_provider:-${CLOUD_WORKER_PROVIDER:-}}"
+  fi
+  if [ -z "$_rme_mode" ] && [ -z "$_rme_provider" ]; then
+    log "WARN: startup self-check: managed worker missing GRAPE_RUNTIME_MODE / CLOUD_WORKER_PROVIDER (provider-check falls back to local validation; not blocking)"
+  fi
+  return 0
+}
+
 _start_check() {
   [ -x "$VENV/bin/python" ] || return 0   # venv 未建（首次安装）：由第 6 步启动验证兜底
+  _runtime_mode_env_selfcheck
   ( cd "$INSTALL_DIR" && { if [ -f "$ENV_FILE" ]; then set -a; . "$ENV_FILE" >/dev/null 2>&1 || true; set +a; fi; "$VENV/bin/python" -m src.domains.runtime.engine.agent --self-check; } >/tmp/.grape-self-check.$$ 2>&1 )
   _sc_rc=$?
   if [ "$_sc_rc" -eq 0 ]; then
@@ -1069,7 +1098,7 @@ fi
 # 缺 SDK 时模板扫描静默跳过（"platform 'devbox' SDK not installed"）→ 引擎
 # 永远注册不上（离线包装了 wheel 但这份 bash 清单漏了它，实测 venv 仍缺——
 # 两份清单须同步改）。wheel 已在离线包 wheels/（py3-none-any 全平台通用）。
-WORKER_DEPS="aiohttp bcrypt click httpx cubesandbox devbox-sdk requests cryptography fastapi pyyaml pymysql dbutils prometheus-client ruff pytest pytest-asyncio pytest-timeout sqlalchemy"
+WORKER_DEPS="aiohttp bcrypt click httpx cubesandbox devbox-sdk requests cryptography fastapi pyyaml pymysql dbutils prometheus-client ruff pytest pytest-asyncio pytest-timeout sqlalchemy opentelemetry-sdk opentelemetry-exporter-otlp-proto-http lark-oapi"
 if [ -f "$INSTALL_DIR/pyproject.toml" ]; then
   # pip 镜像：默认清华（国内网络 pypi.org 直连常超时），可用 PIP_INDEX_URL 或 --pip-index 覆盖
   PIP_INDEX="${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
@@ -1323,7 +1352,7 @@ fi
 umask 077
 _PRESERVED_KEYS=""
 # 受管键清单（受管块整段重写；未带入键告警用全表）。
-_MANAGED_KEYS_RE='^(RUNTIME_TOKEN|RUNTIME_SERVER_URL|RUNTIME_DEVICE_NAME|RUNTIME_MAX_CONCURRENT_TASKS|RUNTIME_MAX_CONCURRENT_SOURCE|RUNTIME_POLL_INTERVAL|RUNTIME_HEARTBEAT_INTERVAL|CLOUD_WORKER_PROVIDER|CLOUD_WORKER_SERVER_URL|CLOUD_WORKER_TOKEN|CLOUD_WORKER_DEVICE_NAME|CLOUD_WORKER_POLL_INTERVAL|CLOUD_WORKER_HEARTBEAT_INTERVAL|CLOUD_WORKER_CREDENTIAL_ID|CLOUD_WORKER_CREDENTIAL_UID|GRAPESANDBOX_DISABLED_PLATFORMS|GRAPE_ALLOW_ROOT_ENGINE|GRAPE_WORKER_CONFIG_DIR|GRAPE_WORKER_SERVICE_UNIT_NAME|PUPPETEER_CACHE_DIR|PLAYWRIGHT_BROWSERS_PATH)='
+_MANAGED_KEYS_RE='^(RUNTIME_TOKEN|RUNTIME_SERVER_URL|RUNTIME_DEVICE_NAME|RUNTIME_MAX_CONCURRENT_TASKS|RUNTIME_MAX_CONCURRENT_SOURCE|RUNTIME_POLL_INTERVAL|RUNTIME_HEARTBEAT_INTERVAL|GRAPE_RUNTIME_MODE|CLOUD_WORKER_PROVIDER|CLOUD_WORKER_SERVER_URL|CLOUD_WORKER_TOKEN|CLOUD_WORKER_DEVICE_NAME|CLOUD_WORKER_POLL_INTERVAL|CLOUD_WORKER_HEARTBEAT_INTERVAL|CLOUD_WORKER_CREDENTIAL_ID|CLOUD_WORKER_CREDENTIAL_UID|GRAPESANDBOX_DISABLED_PLATFORMS|GRAPE_ALLOW_ROOT_ENGINE|GRAPE_WORKER_CONFIG_DIR|GRAPE_WORKER_SERVICE_UNIT_NAME|PUPPETEER_CACHE_DIR|PLAYWRIGHT_BROWSERS_PATH)='
 # [配置目录实例化 · 用户裁定 2026-12-10] 不做共享→实例的迁移（错误配置也会被
 # 带过来）；保证的是「重写不丢键」：非受管键由下方 _PRESERVED_KEYS 从实例
 # ENV_FILE 保留（实例文件在=升级/重装场景，键在文件里），全新首装（实例文件
@@ -1363,6 +1392,7 @@ if [ "$CRED_TYPE" = "sandbox" ]; then
   # [沙箱迁移] 沙箱 worker：cloud_worker 配置（rta_ token 直用 Bearer 鉴权；
   # platform 决定 Provider 适配器；引擎注册从服务端模板拉取）
   cat > "$ENV_FILE" <<EOF
+GRAPE_RUNTIME_MODE=cloud_worker
 CLOUD_WORKER_PROVIDER=$PLATFORM
 CLOUD_WORKER_SERVER_URL=$SERVER
 CLOUD_WORKER_TOKEN=$TOKEN

@@ -1,0 +1,261 @@
+from __future__ import annotations
+
+import logging
+from contextlib import nullcontext
+from typing import Any
+
+log = logging.getLogger("devops-bot")
+
+TABLE = "audit_logs"
+MIGRATION_VERSION = "202612270001"
+MIGRATION_NAME = "audit-logs-v2-schema"
+
+V2_COLUMNS = {
+    "ts_utc": "CHAR(24) DEFAULT ''",
+    "trace_id": "CHAR(32) DEFAULT ''",
+    "span_id": "CHAR(16) DEFAULT ''",
+    "request_id": "VARCHAR(64) DEFAULT ''",
+    "method": "VARCHAR(8) DEFAULT ''",
+    "route": "VARCHAR(255) DEFAULT ''",
+    "operation_id": "VARCHAR(128) DEFAULT ''",
+    "status": "SMALLINT DEFAULT 0",
+    "result": "VARCHAR(16) DEFAULT ''",
+    "duration_ms": "INTEGER DEFAULT 0",
+    "actor_type": "VARCHAR(16) DEFAULT ''",
+    "actor_id": "TEXT DEFAULT ''",
+    "subject_id": "TEXT DEFAULT ''",
+    "target_type": "VARCHAR(32) DEFAULT ''",
+    "target_id": "VARCHAR(512) DEFAULT ''",
+    "repo_key": "VARCHAR(191) DEFAULT ''",
+    "error_code": "VARCHAR(64) DEFAULT ''",
+    "source": "VARCHAR(32) DEFAULT ''",
+    "event_uid": "CHAR(32) DEFAULT ''",
+    "user_agent": "VARCHAR(191) DEFAULT ''",
+    "domain": "VARCHAR(16) DEFAULT ''",
+    "op_type": "VARCHAR(16) DEFAULT ''",
+    "hash_version": "SMALLINT DEFAULT 1",
+}
+
+ADMIN_VIEW = "audit_logs_admin_v"
+ADMIN_VIEW_SQL = """
+SELECT
+    id, seq, event_uid, event_type, domain, actor_id, actor_type,
+    operator_id, subject_id, op_type, target_type, target_id, repo_key,
+    ip, method, route, operation_id, status, result, duration_ms,
+    error_code, source, user_agent, trace_id, span_id, request_id,
+    ts_utc, created_at, hash_version, detail, prev_hash, curr_hash
+FROM audit_logs
+"""
+
+INDEX_COLUMNS = {
+    "seq": ("seq",),
+    "trace_id": ("trace_id",),
+    "request_id": ("request_id",),
+    "created_at": ("created_at",),
+    "event_uid": ("event_uid",),
+    "target_id": ("target_id",),
+    "target": ("target_type", "target_id"),
+    "domain": ("domain", "created_at"),
+    "event_type": ("event_type",),
+    "operation_id": ("operation_id",),
+    "route": ("route",),
+}
+
+
+def _is_mysql(dialect: str | None = None) -> bool:
+    if dialect:
+        return dialect == "mysql"
+    from src.api import db_setup as ds
+
+    return ds._mysql_backend()
+
+
+def _target_conn(conn: Any = None):
+    if conn is not None:
+        return conn, False
+    from src.api import db_setup as ds
+    from src.kernel.session_manager import db as _db
+
+    return ds._migration_conn("mgmt", default=_db), True
+
+
+def _columns(conn) -> set[str]:
+    cur = conn.cursor()
+    try:
+        cur.execute(f"SELECT * FROM {TABLE} LIMIT 1")
+        return {d[0] for d in (cur.description or [])}
+    finally:
+        cur.close()
+
+
+def _index_names(conn, is_mysql: bool) -> set[str]:
+    cur = conn.cursor()
+    try:
+        if is_mysql:
+            cur.execute(
+                "SELECT DISTINCT INDEX_NAME FROM information_schema.statistics "
+                "WHERE table_schema=DATABASE() AND table_name=?", (TABLE,))
+        else:
+            cur.execute(
+                f"SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='{TABLE}'")
+        return {r[0] for r in cur.fetchall()}
+    finally:
+        cur.close()
+
+
+def _view_present(conn, is_mysql: bool) -> bool:
+    cur = conn.cursor()
+    try:
+        if is_mysql:
+            cur.execute(
+                "SELECT 1 FROM information_schema.views "
+                "WHERE table_schema=DATABASE() AND table_name=?", (ADMIN_VIEW,))
+            return cur.fetchone() is not None
+        cur.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='view' AND name=?", (ADMIN_VIEW,))
+        return cur.fetchone() is not None
+    finally:
+        cur.close()
+
+
+def _is_duplicate(exc: Exception) -> bool:
+    code = getattr(exc, "args", (None,))[0]
+    if code in (1050, 1060, 1061):
+        return True
+    text = str(exc).lower()
+    return "duplicate column" in text or "already exists" in text or "duplicate key name" in text
+
+
+def migrate_audit_logs_v2_schema(conn: Any = None, dialect: str | None = None) -> dict:
+    from src.kernel.session_manager import db_lock
+
+    target, own = _target_conn(conn)
+    is_mysql = _is_mysql(dialect)
+    stats = {"engine": "mysql" if is_mysql else "sqlite",
+             "added": [], "indexes_created": [], "view_created": False}
+    with (db_lock if own else nullcontext()):
+        cur = target.cursor()
+        try:
+            if is_mysql:
+                cur.execute(f"""
+                CREATE TABLE IF NOT EXISTS {TABLE} (
+                    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                    seq BIGINT NOT NULL UNIQUE,
+                    event_type VARCHAR(64) NOT NULL,
+                    user_id TEXT,
+                    operator_id VARCHAR(512) NOT NULL DEFAULT '0',
+                    ip VARCHAR(255) DEFAULT '',
+                    detail TEXT,
+                    prev_hash VARCHAR(64) DEFAULT '',
+                    curr_hash VARCHAR(64) DEFAULT '',
+                    created_at VARCHAR(32) DEFAULT '',
+                    hash_version SMALLINT DEFAULT 1
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""")
+            else:
+                cur.execute(f"""
+                CREATE TABLE IF NOT EXISTS {TABLE} (
+                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                    seq          INTEGER NOT NULL UNIQUE,
+                    event_type   VARCHAR(64) NOT NULL,
+                    user_id      TEXT DEFAULT 0,
+                    operator_id  VARCHAR(512) NOT NULL DEFAULT '0',
+                    ip           VARCHAR(255) DEFAULT '',
+                    detail       TEXT DEFAULT '{{}}',
+                    prev_hash    VARCHAR(64) DEFAULT '',
+                    curr_hash    VARCHAR(64) DEFAULT '',
+                    created_at   TEXT DEFAULT (datetime('now'))
+                )""")
+            existing = _columns(target)
+            for name, ddl in V2_COLUMNS.items():
+                if name in existing:
+                    continue
+                try:
+                    cur.execute(f"ALTER TABLE {TABLE} ADD COLUMN {name} {ddl}")
+                    stats["added"].append(name)
+                except Exception as exc:
+                    if not _is_duplicate(exc):
+                        raise
+            indexes = _index_names(target, is_mysql)
+            created_at_col = "created_at(24)" if is_mysql else "created_at"
+            for suffix, cols in INDEX_COLUMNS.items():
+                name = f"idx_{TABLE}_{suffix}"
+                if name in indexes:
+                    continue
+                resolved = tuple(created_at_col if c == "created_at" else c for c in cols)
+                try:
+                    cur.execute(f"CREATE INDEX {name} ON {TABLE} ({', '.join(resolved)})")
+                    stats["indexes_created"].append(name)
+                except Exception as exc:
+                    if not _is_duplicate(exc):
+                        raise
+            if is_mysql:
+                if not _view_present(target, True):
+                    try:
+                        cur.execute(f"CREATE VIEW {ADMIN_VIEW} AS {ADMIN_VIEW_SQL}")
+                        stats["view_created"] = True
+                    except Exception as exc:
+                        if not _is_duplicate(exc):
+                            raise
+            else:
+                exists = _view_present(target, False)
+                cur.execute(f"CREATE VIEW IF NOT EXISTS {ADMIN_VIEW} AS {ADMIN_VIEW_SQL}")
+                stats["view_created"] = not exists
+            target.commit()
+        finally:
+            cur.close()
+    if stats["added"] or stats["indexes_created"] or stats["view_created"]:
+        log.info(
+            f"{MIGRATION_VERSION} {MIGRATION_NAME}: added={len(stats['added'])} "
+            f"indexes={len(stats['indexes_created'])} view={stats['view_created']}")
+    return stats
+
+
+def verify_audit_logs_v2_schema(conn: Any = None, dialect: str | None = None) -> None:
+    target, _own = _target_conn(conn)
+    is_mysql = _is_mysql(dialect)
+    try:
+        cols = _columns(target)
+    except Exception as exc:
+        raise RuntimeError(
+            f"{MIGRATION_VERSION} post_check 未收敛：{TABLE} 不可读取: {exc}"
+            "（不盖章，下次启动重试）") from exc
+    missing_cols = [name for name in V2_COLUMNS if name not in cols]
+    if missing_cols:
+        raise RuntimeError(
+            f"{MIGRATION_VERSION} post_check 未收敛：{TABLE} 缺列 {missing_cols}"
+            "（不盖章，下次启动重试）")
+    indexes = _index_names(target, is_mysql)
+    missing_idx = [f"idx_{TABLE}_{suffix}" for suffix in INDEX_COLUMNS
+                   if f"idx_{TABLE}_{suffix}" not in indexes]
+    if missing_idx:
+        raise RuntimeError(
+            f"{MIGRATION_VERSION} post_check 未收敛：{TABLE} 缺索引 {missing_idx}"
+            "（不盖章，下次启动重试）")
+    cur = target.cursor()
+    try:
+        if is_mysql:
+            cur.execute(
+                "SELECT 1 FROM information_schema.views "
+                "WHERE table_schema=DATABASE() AND table_name=?", (ADMIN_VIEW,))
+        else:
+            cur.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='view' AND name=?", (ADMIN_VIEW,))
+        if cur.fetchone() is None:
+            raise RuntimeError(
+                f"{MIGRATION_VERSION} post_check 未收敛：视图 {ADMIN_VIEW} 不存在"
+                "（不盖章，下次启动重试）")
+        cur.execute(f"SELECT 1 FROM {ADMIN_VIEW} LIMIT 1")
+        cur.fetchone()
+    finally:
+        cur.close()
+    log.info(f"{MIGRATION_VERSION} post_check 通过：{TABLE} 23 列 / 11 索引 / {ADMIN_VIEW} 视图在位")
+
+
+MIGRATION = {
+    "version": MIGRATION_VERSION,
+    "name": MIGRATION_NAME,
+    "kind": "safe",
+    "fn": migrate_audit_logs_v2_schema,
+    "domains": ("mgmt",),
+    "post_check": verify_audit_logs_v2_schema,
+}

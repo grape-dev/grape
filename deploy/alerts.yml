@@ -30,6 +30,15 @@ groups:
           summary: "Task failure rate > 50%"
           description: "More than half of terminal tasks are failing in the last 5 minutes."
 
+      - alert: GrapeRedispatch409Storm
+        expr: sum by (error_code) (increase(grape_redispatch_409_total[15m])) >= 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Redispatch 409 storm (error_code={{ $labels.error_code }})"
+          description: "{{ $value }} redispatch 409 response(s) with error_code={{ $labels.error_code }} in the last 15 minutes. Correlate with [redispatch] 409-storm warnings (seq-level window 60s, threshold 3). See Issue #7407."
+
       # Issue #6849：CloudWAF 内容拦截（HTTP 418）——此前被上报降级层拆批后静默 dropped，
       # 任务「完成不充分却无人察觉」。计数落在主控落库路径（worker 侧不暴露 /metrics），
       # source=messages 表示工具结果上报被拦。处置：用环境阻断占位里的 hint
@@ -1354,3 +1363,31 @@ groups:
         annotations:
           summary: "Node exporter scrape on {{ $labels.instance }} is slow ({{ $value }}s)"
           description: "node_exporter scrape duration on {{ $labels.instance }} has been at or above 10s for 5 minutes, which usually means the host is thrashing under memory pressure and monitoring is about to lose the node (up=0). Free memory or lower worker concurrency. See Issue #4515."
+  - name: grape-worker-fd
+    rules:
+      - alert: GrapeWorkerFdUsageHigh
+        expr: max by (process) (grape_process_fd_ratio) > 0.8
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "worker fd usage > 80% (process={{ $labels.process }})"
+          description: "Open descriptors reached 80% of RLIMIT_NOFILE soft limit for 10m. Check `grape_process_fd_open/_soft_limit` and sample fd types on the host with `scripts/diag/fd_snapshot.py --pid <worker-pid> --interval 10 --count 60`; a steady rise points at a descriptor leak, a sawtooth at a connection burst. See Issue #6868."
+
+      - alert: GrapeWorkerFdExhausted
+        expr: max by (process) (grape_process_fd_ratio) >= 0.95
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "worker fd usage >= 95% (process={{ $labels.process }})"
+          description: "Open descriptors are within 5% of the soft limit; the next accept burst fails with EMFILE/ENFILE and heartbeat/claim/complete calls turn 5xx. Check whether the process inode soft limit reached the hard limit (`/proc/<pid>/limits`: soft should equal hard) and drain incoming connections. See Issue #6868."
+
+      - alert: GrapeWorkerAcceptEmfile
+        expr: sum by (process) (increase(grape_accept_emfile_total[5m])) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "worker accept() failed on fd exhaustion (process={{ $labels.process }})"
+          description: "The asyncio accept loop hit EMFILE/ENFILE in the last 5m, so inbound connections were dropped by the worker itself instead of being served. Log lines are throttled to one per window and carry a `suppressed` count; the counter is not throttled. See Issue #6868."

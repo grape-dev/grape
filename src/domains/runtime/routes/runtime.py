@@ -40,6 +40,7 @@ from src.domains.runtime.task_access import (
     ensure_task_user_access, load_user_visibility, task_visible,
 )
 from src.domains.runtime.engine.health import apply_runtime_state, parse_dt
+from src.domains.runtime.db_read import runtime_read
 
 _PROBE_SPAWN_FAIL_TRIP = max(1, int(os.environ.get("RUNTIME_PROBE_SPAWN_FAIL_TRIP", "50")))
 
@@ -505,7 +506,8 @@ def _reject_credential(request: Request, ip: str, token: str, row, hash8: str,
     except Exception as _ie:
         log.debug(f"runtime credential reject diagnostics unavailable: {_ie}")
     fields = _credential_reject_fields(request, token, hash8, row, diag_override)
-    outcome = auth_failure_gate.record_failure(ip, fp, request.url.path)
+    outcome = auth_failure_gate.record_failure(ip, fp, request.url.path,
+                                             peer=_peer_ip(request))
     if outcome.log_line:
         log.warning(outcome.log_line + fields)
     if _record is not None:
@@ -515,7 +517,8 @@ def _reject_credential(request: Request, ip: str, token: str, row, hash8: str,
         except Exception as _le:
             log.debug(f"runtime credential reject ledger skipped: {_le}")
     if outcome.retry_after:
-        raise _auth_throttled_exc(outcome.retry_after)
+        raise _auth_throttled_exc(outcome.retry_after, ban_key=ip,
+                                  peer=_peer_ip(request))
     raise HTTPException(status_code=401, detail=detail_401)
 
 
@@ -524,7 +527,7 @@ def _auth_credential(request: Request) -> int:
     ip = _auth_failure_key(request)
     _banned = auth_failure_gate.check_banned(ip)
     if _banned:
-        raise _auth_throttled_exc(_banned)
+        raise _auth_throttled_exc(_banned, ban_key=ip, peer=_peer_ip(request))
     if not token:
         try:
             log.debug(f"runtime credential rejected: anonymous request ip={_client_ip(request)}")
@@ -557,7 +560,7 @@ def _require_credential_ctx(request: Request) -> CredentialContext:
     ip = _auth_failure_key(request)
     _banned = auth_failure_gate.check_banned(ip)
     if _banned:
-        raise _auth_throttled_exc(_banned)
+        raise _auth_throttled_exc(_banned, ban_key=ip, peer=_peer_ip(request))
     if not token:
         try:
             log.debug(f"runtime credential rejected: anonymous request ip={_client_ip(request)}")
@@ -611,74 +614,44 @@ def _valid_ip_literal(value: str) -> str:
 
 
 def _cred_trusted_proxies() -> list:
-    try:
-        import ipaddress
-        _nets = []
-        for _item in (os.environ.get("TRUSTED_PROXY_IPS", "127.0.0.0/8,::1")
-                      or "").split(","):
-            _s = _item.strip()
-            if not _s:
-                continue
-            try:
-                _nets.append(ipaddress.ip_network(_s, strict=False))
-            except (ValueError, TypeError):
-                continue
-        return _nets
-    except Exception as _pe:
-        log.debug(f"trusted proxy list skipped: {_pe}")
-        return []
+    from src.domains.mgmt.auth.client_ip import trusted_proxies
 
-
-def _is_trusted_proxy(ip: str, nets: list) -> bool:
-    try:
-        import ipaddress
-        _a = ipaddress.ip_address(ip)
-    except (ValueError, TypeError):
-        return False
-    return any(_a in _n for _n in nets)
+    return trusted_proxies()
 
 
 def _client_ip(request: Request) -> str:
-    _peer = _valid_ip_literal(request.client.host if request.client else "")
-    xff = (request.headers.get("X-Forwarded-For", "") or "").strip()
-    if not _peer:
-        return "unknown"
-    if not xff:
-        return _peer
-    _nets = _cred_trusted_proxies()
-    if not _nets or not _is_trusted_proxy(_peer, _nets):
-        return _peer
-    _hops = [_h for _h in (_valid_ip_literal(_p) for _p in xff.split(",")) if _h]
-    for _hop in reversed(_hops):
-        if not _is_trusted_proxy(_hop, _nets):
-            return _hop
-    return _peer
+    from src.domains.mgmt.public import get_client_ip
+
+    return _valid_ip_literal(get_client_ip(request)) or "unknown"
+
+
+def _peer_ip(request: Request) -> str:
+    host = request.client.host if request.client else ""
+    return _valid_ip_literal(host) or host
 
 
 def _auth_failure_key(request: Request) -> str:
+    from src.domains.mgmt.public import get_client_ip
+
     peer = request.client.host if request.client else ""
     if not peer:
         return ""
-    _peer = _valid_ip_literal(peer)
-    if not _peer:
+    if not _valid_ip_literal(peer):
         return peer
-    xff = (request.headers.get("X-Forwarded-For", "") or "").strip()
-    _nets = _cred_trusted_proxies()
-    if not xff or not _nets or not _is_trusted_proxy(_peer, _nets):
-        return _peer
-    _hops = [_h for _h in (_valid_ip_literal(_p) for _p in xff.split(",")) if _h]
-    for _hop in reversed(_hops):
-        if not _is_trusted_proxy(_hop, _nets):
-            return _hop
-    return _peer
+    return _valid_ip_literal(get_client_ip(request)) or _valid_ip_literal(peer)
 
 
-def _auth_throttled_exc(retry_after: int) -> HTTPException:
+def _auth_throttled_exc(retry_after: int, ban_key: str = "", peer: str = "") -> HTTPException:
+    detail = {"code": 429,
+              "message": "too many runtime auth failures from this address, retry later",
+              "retry_after": retry_after}
+    if ban_key:
+        detail["ban_key"] = ban_key
+    if peer:
+        detail["peer"] = peer
     return HTTPException(
         status_code=429,
-        detail={"code": 429,
-                "message": "too many runtime auth failures from this address, retry later",
-                "retry_after": retry_after},
+        detail=detail,
         headers={"Retry-After": str(retry_after)})
 
 
@@ -895,6 +868,40 @@ def _parse_ri_platform(ri_raw) -> str:
     from src.domains.runtime.public import runtime_info_platform
     return runtime_info_platform(ri_raw)
 
+
+def _credential_runtime_type(c, credential_id: int) -> tuple[str, str]:
+    row = c.execute(
+        "SELECT cred_type, platform FROM runtime_credentials WHERE id=?",
+        (credential_id,)).fetchone()
+    cred_type = (str(row[0] or "").strip().lower() if row else "") or "worker"
+    platform = (str(row[1] or "").strip().lower() if row else "")
+    if cred_type == "sandbox":
+        return "cloud", "credential.cred_type"
+    if platform:
+        return "cloud", "credential.platform"
+    try:
+        from src.domains.contracts.sandbox_control import sandbox_provider_ids_by_credential
+        if sandbox_provider_ids_by_credential(int(credential_id)):
+            return "cloud", "provider_binding"
+    except Exception as _pb_e:
+        log.warning(f"runtime_register: provider binding lookup failed "
+                    f"credential={credential_id}: {_pb_e}")
+    return "local", "credential"
+
+
+def _provider_health_only_failure(rt: dict) -> bool:
+    if bool(rt.get("healthy", True)):
+        return False
+    llm = rt.get("llm_provider")
+    if not isinstance(llm, dict) or "ok" not in llm or bool(llm.get("ok")):
+        return False
+    alignment = rt.get("model_alignment")
+    if isinstance(alignment, dict) and str(alignment.get("status") or "").strip().lower() == "misaligned":
+        return False
+    if "healthy_without_provider" in rt:
+        return bool(rt.get("healthy_without_provider"))
+    return bool(str(rt.get("version") or "").strip())
+
 def _sanitize_ri_provider_id(ri_val, credential_id: int):
     try:
         obj = (json.loads(ri_val) if isinstance(ri_val, str) and ri_val.strip()
@@ -998,6 +1005,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 log.debug(f"register owner_id align by username skipped ({cred_row[1]}): {_acc_e}")
         from src.domains.runtime.public import ensure_credential_uid, rebase_engine_uid_references
         from src.kernel.engine_uid import derive_engine_uid, cloud_anchor_from_runtime_info
+        _auth_runtime_type, _auth_runtime_source = _credential_runtime_type(c, credential_id)
         if not _cred_uid:
             _cred_uid = ensure_credential_uid(credential_id, c)
         skills_by_name = {}
@@ -1080,7 +1088,18 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
             _model_name = str(rt.get("model") or "").strip()[:120]
             _ri_val = _ri_sanitized
             _ri_platform = (rt.get("provider") or "").strip() or _parse_ri_platform(_ri_val)
-            _ri_type = (rt.get("runtime_type") or "").strip() or ("cloud" if _ri_platform else "local")
+            _payload_rt_raw = str(rt.get("runtime_type") or "").strip().lower()
+            if _payload_rt_raw:
+                from src.domains.runtime.engine.provider_check import normalize_runtime_type
+                if normalize_runtime_type(_payload_rt_raw) != _auth_runtime_type:
+                    log.warning(f"runtime_register: runtime_type mismatch engine={name} "
+                                f"credential={credential_id} payload={_payload_rt_raw} "
+                                f"server={_auth_runtime_type} source={_auth_runtime_source}; "
+                                f"using server value")
+            _ri_type = _auth_runtime_type
+            _reported_healthy = bool(rt.get("healthy", True))
+            if _auth_runtime_type == "cloud" and _provider_health_only_failure(rt):
+                _reported_healthy = True
             _prior_cloud = False
             if row:
                 rid = row[0]
@@ -1093,7 +1112,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                               + (", role_tags=?" if _role_tags_json else "")
                               + (", model_name=?, model_source='worker_report', model_reported_at=?" if _model_name else "")
                               + " WHERE id=?",
-                              (name, rt.get("version", ""), _register_healthy_guard(c, rid, bool(rt.get("healthy", True))),
+                              (name, rt.get("version", ""), _register_healthy_guard(c, rid, _reported_healthy),
                                rt.get("cli_path", ""), _ls_json, body.cli_version,
                                _engine_uid, _cred_uid,
                                _ri_val if isinstance(_ri_val, str) and _ri_val.strip() else "{}",
@@ -1108,7 +1127,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                               + (", role_tags=?" if _role_tags_json else "")
                               + (", model_name=?, model_source='worker_report', model_reported_at=?" if _model_name else "")
                               + " WHERE id=?",
-                              (name, rt.get("version", ""), _register_healthy_guard(c, rid, bool(rt.get("healthy", True))),
+                              (name, rt.get("version", ""), _register_healthy_guard(c, rid, _reported_healthy),
                                rt.get("cli_path", ""), _ls_json, body.cli_version)
                               + ((_role_tags_json,) if _role_tags_json else ())
                               + (( _model_name, datetime.now(timezone.utc).isoformat()) if _model_name else ())
@@ -1141,7 +1160,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
 
                         "INSERT INTO agent_runtimes (credential_id, name, display_name, `binary`, version, healthy, installed, status, last_seen_at, cli_path, scope, owner_id, local_skills, repo_key, worker_version, org_id, role_tags, engine_uid, credential_uid, runtime_info, provider, runtime_type, model_name, model_source, model_reported_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (credential_id, name, rt.get("display_name") or _display_fallback, name, rt.get("version", ""),
-                         1 if rt.get("healthy", True) else 0, 1, "online",
+                         _reported_healthy, 1, "online",
                          datetime.now(timezone.utc).isoformat(), rt.get("cli_path", ""), cred_scope, owner_id, _ls_json, cred_repo_key, body.cli_version, cred_org_id, _role_tags_json, _engine_uid, _cred_uid,
                          _ri_val if isinstance(_ri_val, str) and _ri_val.strip() else "{}",
                          _ri_platform, _ri_type,
@@ -1151,7 +1170,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                     c.execute(
                         "INSERT INTO agent_runtimes (credential_id, name, display_name, `binary`, version, healthy, installed, status, last_seen_at, cli_path, scope, owner_id, local_skills, repo_key, worker_version, org_id, role_tags, model_name, model_source, model_reported_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (credential_id, name, rt.get("display_name") or _display_fallback, name, rt.get("version", ""),
-                         1 if rt.get("healthy", True) else 0, 1, "online",
+                         _reported_healthy, 1, "online",
                          datetime.now(timezone.utc).isoformat(), rt.get("cli_path", ""), cred_scope, owner_id, _ls_json, cred_repo_key, body.cli_version, cred_org_id, _role_tags_json,
                          _model_name, "worker_report" if _model_name else "",
                          datetime.now(timezone.utc).isoformat() if _model_name else ""))
@@ -1184,7 +1203,9 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
             try:
                 from src.domains.runtime.engine import provider_check as _pc_reg
                 _pc_reg.apply_registration_state(
-                    c, rid, name, rt.get("llm_provider") if isinstance(rt.get("llm_provider"), dict) else None)
+                    c, rid, name,
+                    rt.get("llm_provider") if isinstance(rt.get("llm_provider"), dict) else None,
+                    runtime_type=_auth_runtime_type)
             except Exception as _pc_e:
                 log.warning(f"register: llm provider check failed for {name}: {_pc_e}")
             try:
@@ -5109,8 +5130,7 @@ def _task_provider_context(task_id: str) -> dict:
     if not str(task_id or "").strip():
         return {}
     try:
-        with db_lock:
-            c = db.cursor()
+        with runtime_read(db) as c:
             c.execute("SELECT t.issue_id, t.repo_key, t.runtime_id, r.provider_id "
                       "FROM agent_tasks t LEFT JOIN agent_runtimes r ON r.id=t.runtime_id "
                       "WHERE t.id=?", (str(task_id),))
