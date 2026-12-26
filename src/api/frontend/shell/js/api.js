@@ -398,9 +398,9 @@ const API = (() => {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'X-Requested-With': 'XMLHttpRequest',  // CSRF 保护——跨站伪造无法加自定义 header
+          'X-Requested-With': 'XMLHttpRequest',
         },
-        credentials: 'same-origin',  // 自动带 HttpOnly cookie 里的 refresh_token
+        credentials: 'same-origin',
         signal: controller.signal,
       });
     }).then(r => {
