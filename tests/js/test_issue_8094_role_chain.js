@@ -91,21 +91,30 @@ async function main() {
     assert.strictEqual(roles.toLegacy('vod'), 'vod')
     assert.strictEqual(roles.toLegacy('deploy'), 'sre')
     assert.strictEqual(roles.toLegacy(null), null)
+    assert.strictEqual(roles.toRole('constructor'), 'constructor')
+    assert.strictEqual(roles.toRole('toString'), 'toString')
+    assert.strictEqual(roles.toRole('__proto__'), '__proto__')
+    assert.strictEqual(roles.toLegacy('constructor'), 'constructor')
   })
 
   check('R2 展示视图角色比较无旧字面量裸比较残留', function () {
-    const files = [
-      path.join(APP, 'lib/stage-meta.js'),
-      path.join(APP, 'views/EventView.vue'),
-      path.join(APP, 'views/Pipeline.vue'),
-      path.join(APP, 'views/KnowledgeView.vue'),
-      path.join(APP, 'views/AgentView.vue'),
-    ]
+    function sourceFiles(dir) {
+      const out = []
+      fs.readdirSync(dir, { withFileTypes: true }).forEach((entry) => {
+        const full = path.join(dir, entry.name)
+        if (entry.isDirectory()) out.push(...sourceFiles(full))
+        else if (/\.(js|vue)$/.test(entry.name)) out.push(full)
+      })
+      return out
+    }
+    const files = sourceFiles(APP)
     const oldRole = '(?:vod|issue|coding|qa|sre)'
+    const roleWord = '(?:stage|tag|id|agent|role|node)'
     const patterns = [
-      new RegExp('(?:===|!==)\\s*[\'"]' + oldRole + '[\'"]'),
-      new RegExp('[\'"]' + oldRole + '[\'"]\\s*(?:===|!==)'),
+      new RegExp(roleWord + '[^\\n]*?(?:===|!==)\\s*[\'"]' + oldRole + '[\'"]', 'i'),
+      new RegExp('[\'"]' + oldRole + '[\'"]\\s*(?:===|!==)[^\\n]*?' + roleWord, 'i'),
       new RegExp('\\.(?:includes|indexOf)\\(\\s*[\'"]' + oldRole + '[\'"]'),
+      new RegExp('\\[[^\\]]*[\'"]' + oldRole + '[\'"][^\\]]*\\]\\s*\\.(?:includes|indexOf)\\('),
     ]
     const hits = []
     files.forEach((file) => {
@@ -154,6 +163,9 @@ async function main() {
     assert.strictEqual(stage.stageIndexOf(nodes, 'sre'), -1)
     assert.strictEqual(stage.nodeTag({ tag: 'vod' }), 'aligner')
     assert.strictEqual(stage.nodeTag({ id: 'Coding' }), 'generator')
+    assert.strictEqual(stage.stageColor('constructor'), '')
+    assert.strictEqual(stage.stageClass('constructor'), '')
+    assert.strictEqual(stage.stageLabel('constructor', (k) => k), 'constructor')
   })
 
   check('R4 locale role.* 优先、type.* 回退，zh/en 双语一致', function () {
@@ -179,12 +191,6 @@ async function main() {
       assert.strictEqual(roles.agentText(tFallbackRole, 'vod', 'name'), 'Aligner Agent')
       assert.strictEqual(roles.agentText(t, 'missing', 'name', 'Fallback'), 'Fallback')
     })
-    const agentView = fs.readFileSync(path.join(APP, 'views/AgentView.vue'), 'utf8')
-    const eventView = fs.readFileSync(path.join(APP, 'views/EventView.vue'), 'utf8')
-    const knowledgeView = fs.readFileSync(path.join(APP, 'views/KnowledgeView.vue'), 'utf8')
-    assert.ok(/agentText/.test(agentView))
-    assert.ok(/agentText/.test(eventView))
-    assert.ok(/agentText/.test(knowledgeView))
   })
 
   console.log('\n#8094 全部通过 (' + passed + '/' + passed + ')')

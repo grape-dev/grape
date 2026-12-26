@@ -1045,6 +1045,7 @@ import { nextPollAction, pollIntervalFor, POLL_INTERVAL_MS } from '../lib/pollGu
 import { qaVerdict, qaStatusLabel, qaConclusionLabel } from '../lib/qaVerdict.js'
 // Issue #7421：失败/挂起/阻塞回执与详情/列表共用同一展示映射
 import { eventDisplay, receiptOriginSeq } from '../lib/event-receipt-status.js'
+import { ROLES, toRole } from '../lib/roles.js'
 
 const G = globalThis
 
@@ -1535,7 +1536,7 @@ function mapStatusL(tk) {
   if (tk.status === 'completed' || tk.stage === 'done') return 'done'
   if (tk.status === 'pending_review' || tk.stage === 'pending_review') return 'pending_review'
   if (tk.status === 'awaiting_input') return 'awaiting_input'
-  if (['vod', 'issue', 'coding', 'qa', 'sre'].includes(tk.stage)) return 'in_progress'
+  if (ROLES.includes(toRole(tk.stage))) return 'in_progress'
   if (tk.status === 'processing') return 'in_progress'
   return 'pending'
 }
@@ -2389,7 +2390,7 @@ function isRunning(tk) {
   return (
     mapStatusL(tk) === 'in_progress' &&
     tk.is_running &&
-    ['vod', 'issue', 'coding', 'qa', 'sre'].includes(tk.stage || '')
+    ROLES.includes(toRole(tk.stage || ''))
   )
 }
 // created 是待处理占位哨兵，需求尚未进入流水线，卡片不展示 Stage 胶囊。

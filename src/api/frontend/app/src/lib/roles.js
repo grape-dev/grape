@@ -36,17 +36,19 @@ export const ROLE_ALIASES = {
   release: 'releaser',
 }
 
+function hasOwn(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key)
+}
+
 export function toRole(value) {
   if (typeof value !== 'string') return value
-  const role = ROLE_ALIASES[value]
-  return role === undefined ? value : role
+  return hasOwn(ROLE_ALIASES, value) ? ROLE_ALIASES[value] : value
 }
 
 export function toLegacy(value) {
   if (typeof value !== 'string') return value
-  const canonical = ROLE_ALIASES[value] === undefined ? value : ROLE_ALIASES[value]
-  const legacy = ROLE_TO_LEGACY[canonical]
-  return legacy === undefined ? canonical : legacy
+  const canonical = hasOwn(ROLE_ALIASES, value) ? ROLE_ALIASES[value] : value
+  return hasOwn(ROLE_TO_LEGACY, canonical) ? ROLE_TO_LEGACY[canonical] : canonical
 }
 
 export function agentLocaleKeys(value, field) {

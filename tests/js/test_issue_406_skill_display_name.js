@@ -51,7 +51,7 @@ check('选中技能后触发 SRE 联动', function () {
 
 check('联动只对 vod 节点、按技能名判定、带恢复标记', function () {
   const b = fnBody('applySreLockForVodSkill');
-  assert.ok(/tag !== 'vod'/.test(b), '只对 vod 节点生效');
+  assert.ok(/toRole\(tag\) !== 'aligner'/.test(b), '只对 vod/aligner 节点生效');
   assert.ok(/VOD_SKILL_LOCKS_SRE\.test/.test(b), '应按技能名正则判定');
   assert.ok(/sre\.enabled = false/.test(b), '命中应关闭 SRE');
   assert.ok(/lockedByVodSkill/.test(b), '应记录锁定来源以便恢复');

@@ -225,6 +225,7 @@ import {
   stageColor,
   stageLabel as sharedStageLabel,
 } from '../lib/stage-meta.js'
+import { toLegacy } from '../lib/roles.js'
 
 const G = globalThis
 
@@ -484,7 +485,7 @@ function nodeClick(node, i) {
   const num = String(displayPipe.value.issue_id || '').replace(/^#/, '')
   const stage = (displayPipe.value.stages || [])[i] || {}
   const seq = stage.latest_event && stage.latest_event.seq
-  G.app.nav(node.tag || node.id, num, seq ? { seq: seq } : undefined)
+  G.app.nav(toLegacy(node.tag || node.id), num, seq ? { seq: seq } : undefined)
 }
 
 function selPipe(idx) {

@@ -87,7 +87,7 @@
                   <span class="ev__lbl">Seq:</span> <b>#{{ data.seq || '—' }}</b>
                 </div>
                 <div id="evEngineRow" v-html="engineText"></div>
-                <div><span class="ev__lbl">Skill:</span> {{ data.skill || agentType }}</div>
+                <div><span class="ev__lbl">Skill:</span> {{ data.skill || agentName }}</div>
                 <div id="evDurationRow" v-html="durationText"></div>
                 <div id="evStatusRow" @click="onInfoClick($event)" v-html="statusText"></div>
                 <div id="evFailReason" @click="onInfoClick($event)" v-html="failReasonText"></div>
@@ -196,7 +196,7 @@
             </div>
           </div>
           <div v-if="!convMessages.length" class="ev__convhint">
-            {{ t('conv_start_hint', { name: agentType }) }}
+            {{ t('conv_start_hint', { name: agentName }) }}
           </div>
         </div>
         <div v-if="gateOpen" id="convInputRow" class="ev__convinput">
@@ -651,7 +651,6 @@ function esc(s) {
 // ── props & 数据 ──
 const props = defineProps({ initialData: { type: Object, default: null } })
 const data = ref(props.initialData || {})
-const agentType = computed(() => toRole(data.value.agent_type || ROLES[0]))
 const agentName = computed(() => {
   const raw = data.value.agent_type || ROLES[0]
   const localized = agentText(

@@ -51,7 +51,7 @@ test('Pipeline 灰节点点击拦截且传 seq', () => {
   assert.ok(guard > -1, 'nodeClick 缺少灰节点判断');
   assert.ok(nav > guard, '灰节点判断必须在跳转之前');
   assert.match(body, /stage\.latest_event\.seq/, '未读取阶段最新事件 seq');
-  assert.match(body, /G\.app\.nav\(node\.tag \|\| node\.id, num, seq \? \{ seq: seq \} : undefined\)/, '跳转未传 seq');
+  assert.match(body, /G\.app\.nav\(toLegacy\(node\.tag \|\| node\.id\), num, seq \? \{ seq: seq \} : undefined\)/, '跳转未传 seq');
   assert.match(PIPELINE, /\.pl__nd\.dim\s*\{[\s\S]*?cursor:\s*default/, '.dim 缺 cursor:default');
 });
 

@@ -54,6 +54,10 @@ function roleToken(value) {
   return toRole(id)
 }
 
+function hasOwn(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key)
+}
+
 export function normalizeStage(value) {
   const id = roleToken(value)
   return STAGE_ORDER.indexOf(id) >= 0 ? id : ''
@@ -70,22 +74,22 @@ export function nodeTag(node) {
 
 export function stageColor(stage) {
   const id = normalizeStage(stage) || roleToken(stage)
-  return TAG_COLORS[id] || ''
+  return hasOwn(TAG_COLORS, id) ? TAG_COLORS[id] : ''
 }
 
 export function stageClass(stage) {
   const id = normalizeStage(stage) || roleToken(stage)
-  return TAG_CLASSES[id] || ''
+  return hasOwn(TAG_CLASSES, id) ? TAG_CLASSES[id] : ''
 }
 
 export function stageLabel(stage, translate) {
   const id = normalizeStage(stage) || roleToken(stage)
-  const key = STAGE_I18N_KEYS[id]
+  const key = hasOwn(STAGE_I18N_KEYS, id) ? STAGE_I18N_KEYS[id] : ''
   if (key && typeof translate === 'function') {
     const text = translate(key)
     if (text && text !== key) return text
   }
-  return STAGE_LABELS[id] || id
+  return hasOwn(STAGE_LABELS, id) ? STAGE_LABELS[id] : id
 }
 
 // statuses[i] follows the backend node status codes (0 pending, 1 running,
@@ -93,7 +97,7 @@ export function stageLabel(stage, translate) {
 // as Pipeline.nodeStatus.
 export function nodeStatusKind(statuses, index) {
   const status = (statuses || [])[index] || 0
-  return STATUS_KIND[status] || 'dim'
+  return hasOwn(STATUS_KIND, status) ? STATUS_KIND[status] : 'dim'
 }
 
 export function stageIndexOf(nodes, stage) {
