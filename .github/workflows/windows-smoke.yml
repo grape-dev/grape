@@ -460,8 +460,8 @@ jobs:
         env:
           GITCODE_API_TOKEN: test_token
         run: |
-          python -m pytest tests/test_issue_3822_engine_model_prefix.py \
-            tests/test_issue_3822_hermes_fallback.py \
+          python -m pytest tests/runtime/test_issue_3822_engine_model_prefix.py \
+            tests/runtime/test_issue_3822_hermes_fallback.py \
             tests/runtime/test_issue_3822_model_config_alert.py \
             tests/insight/test_issue_3822_obs_model_config_alert.py -v
       - name: Deploy gateway upstream guard (issue #3764)

@@ -1,3 +1,10 @@
+"""Grape 独立账号体系路由——注册/登录/忘记密码/修改密码/设置密码/邮箱变更/注销/绑定/解绑。
+
+与现有 auth.py 共存：
+- auth.py 保留现有 OAuth 登录（gitcode/github）+ 密码登录 + refresh + profile + logout
+- grape_auth.py 新增 Grape 独立账号体系路由
+- 前端按需调用新旧路由，迁移完成后逐步废弃旧路由
+"""
 from src.kernel.audit.decorators import audited
 
 import re
@@ -62,6 +69,11 @@ from src.kernel.auth_sdk.cookie_utils import (
 router = APIRouter(prefix="/api/auth", tags=["grape-auth"])
 
 def _rate_limit_detail(verdict: dict) -> dict:
+    """限流/发码失败 → HTTP detail（Issue #3469：错误码必须可区分，别只剩 message）。
+
+    `send_code` / `check_rate_limit` 现在会给出 `error_code`（RATE_LIMITED / IP_LIMITED /
+    CODE_SEND_FAILED / CODE_STORE_FAILED）与 `retry_after`；这里原样带到响应。
+    """
     detail = {"code": 429, "error_code": (verdict or {}).get("error_code") or "CODE_SEND_FAILED",
               "message": (verdict or {}).get("message") or "请求过于频繁，请稍后再试"}
     retry_after = (verdict or {}).get("retry_after")
@@ -71,6 +83,11 @@ def _rate_limit_detail(verdict: dict) -> dict:
 
 
 def _email_not_configured(scene: str) -> HTTPException:
+    """Issue #6292：邮件 provider 未配置 → 503 EMAIL_NOT_CONFIGURED + 结构化日志。
+
+    与「上游邮件服务不可用」（``CODE_SEND_FAILED``）同状态码但不同错误码/日志 reason，
+    运维可从响应 error_code 与日志 ``reason=provider_unconfigured`` 直接区分。
+    """
     log.warning("auth send-code provider unconfigured: scene=%s reason=provider_unconfigured", scene)
     return HTTPException(status_code=503, detail={
         "code": 503, "error_code": "EMAIL_NOT_CONFIGURED",
@@ -78,24 +95,37 @@ def _email_not_configured(scene: str) -> HTTPException:
 
 
 def _raise_send_code_failure(verdict: dict, scene: str) -> None:
+    """Issue #6292：发码失败按原因分流（限流 429 / 服务端故障 503）+ 结构化日志。
+
+    旧实现一律 ``_rate_limit_detail`` → 429，把 SMTP/Resend 故障伪装成「被限流」，
+    客户端无意义退避、运维无法从状态码区分「provider 未配置」与「上游不可用」。
+
+    Issue #7042：状态码 / detail / 响应头全部取自 ``send_failure_response``，5xx 带
+    ``Retry-After``，与内测申请入口同错误码同状态码。
+    """
     verdict = verdict or {}
-    status = auth_verification.send_failure_status(verdict)
-    if status == 429:
-        raise HTTPException(status_code=429, detail=_rate_limit_detail(verdict))
-    error_code = verdict.get("error_code") or "CODE_SEND_FAILED"
-    reason = auth_verification.send_failure_reason(verdict)
-    log.warning("auth send-code failed: scene=%s reason=%s error_code=%s", scene, reason, error_code)
-    raise HTTPException(status_code=status, detail={
-        "code": status, "error_code": error_code,
-        "message": verdict.get("message") or "验证码服务暂不可用，请稍后重试"})
+    status, detail, headers = auth_verification.send_failure_response(verdict)
+    if status != 429:
+        log.warning("auth send-code failed: scene=%s reason=%s error_code=%s",
+                    scene, auth_verification.send_failure_reason(verdict),
+                    verdict.get("error_code") or "CODE_SEND_FAILED")
+    raise HTTPException(status_code=status, detail=detail, headers=headers or None)
 
 
 def _get_client_ip(request: Request) -> str:
+    """客户端 IP（P2-1 口径：仅在配置了可信代理时才信任 X-Forwarded-For）。
+
+    Issue #4481 复审（PR #2378 Required）：唯一实现收敛到
+    `auth/client_ip.get_client_ip`，内测申请入口（`settings.beta_apply_*`）与本模块
+    共用一份——此前是逐行复制，信任策略收紧时两处必须同时改，漏一处就等于没收紧。
+    本函数保留为薄委托：既有调用点与测试的 patch 点不受影响。
+    """
     from src.domains.mgmt.auth.client_ip import get_client_ip
 
     return get_client_ip(request)
 
 def _get_request_lang(request: Request, body_lang: str = "") -> str:
+    """Extract user's language preference from request body or Accept-Language header."""
     lang = (body_lang or "").strip().lower()
     if not lang:
         al = (request.headers.get("Accept-Language", "") or "").split(",")[0].strip().lower()
@@ -106,6 +136,10 @@ def _get_request_lang(request: Request, body_lang: str = "") -> str:
     return "zh"
 
 def _safe_decrypt_state_token(state_data: dict) -> str:
+    """P2 加固：从 state_data 解密 access_token（加密存储，安全消费）。
+
+    解密失败时返回空字符串——调用方通过 _get_state_access_token 包装检查。
+    """
     enc = state_data.get("oauth_access_token_enc", "")
     if not enc:
         return ""
@@ -117,6 +151,13 @@ def _safe_decrypt_state_token(state_data: dict) -> str:
         return ""
 
 def _get_state_access_token(state_data: dict):
+    """从 state_data 获取 access_token，解密失败时返回 None 标记失败。
+
+    返回 (token_str, ok_bool)：
+    - 无加密值 → ("", True)  旧 state 兼容
+    - 解密成功 → (token, True)
+    - 解密失败 → ("", False)  调用方应走失败路径
+    """
     enc = state_data.get("oauth_access_token_enc", "")
     if not enc:
         return "", True
@@ -126,6 +167,19 @@ def _get_state_access_token(state_data: dict):
     return token, True
 
 def _clear_user_repos_cache(user_id: str, purge: bool = False):
+    """D43: user_repos 缓存失效——绑定/解绑新平台后旧缓存不完整，必须重新拉取。
+
+    统一入口，所有绑定/解绑路径调用此函数（失效语义复用
+    `user_db.invalidate_user_repos`，与托管/模板建仓/关系变更钩子同一实现）。
+
+    **不得整表 DELETE**：工作台/事件/流水线/Agent 各端点的权限闸 check_repo_access()
+    以「user_repos 行存在」为成员事实。整表删掉后到 /repos/member 重建前的窗口里，
+    该用户所有仓库一律 403；前端 dashboard 的 403 分支又会逐个切换下一仓库重试，
+    表现为「绑定/重新登录回到工作台后项目不停刷新，最后报无权限」。
+    正确语义是「缓存过期」（synced_at 置 NULL）：/repos/member 判过期即重拉，
+    而权限判定仍能看到旧行，不会把合法成员误判成无权限。
+    purge=True 仅用于账号注销等确需物理清除的收尾路径。
+    """
     try:
         from src.domains.mgmt.user import db as _user_db
         if purge:
@@ -138,6 +192,7 @@ def _clear_user_repos_cache(user_id: str, purge: bool = False):
 
 def _issue_jwt(user_id: str, username: str, token_version: int,
                login_provider: str = "grape"):
+    """签发 JWT 双 token。"""
     from src.kernel.auth_sdk.jwt_utils import create_access_token, create_refresh_token
     access = create_access_token(user_id, username, token_version,
                                   login_provider=login_provider)
@@ -193,6 +248,7 @@ class ChangeEmailBody(BaseModel):
 
 
 def _email_change_error_detail(exc) -> dict:
+    """领域错误 → HTTP detail（字段顺序与历史一致；retry_after 有值才带）。"""
     detail = {"code": exc.status, "error_code": exc.error_code, "message": exc.message}
     retry_after = getattr(exc, "retry_after", 0)
     if retry_after:
@@ -200,7 +256,28 @@ def _email_change_error_detail(exc) -> dict:
     return detail
 
 
+def _email_change_http_error(exc) -> HTTPException:
+    """领域错误 → HTTPException（Issue #7042：发码 5xx 带 ``Retry-After``）。
+
+    5xx 只由发码失败产生，领域服务已按 ``send_failure_retry_after`` 填好等待秒数；
+    4xx 的 ``retry_after`` 保持在 detail 里（限流语义），不加响应头以免改变既有契约。
+    """
+    detail = _email_change_error_detail(exc)
+    if exc.require_factor is not None:
+        detail["require_factor"] = exc.require_factor.value
+    headers = None
+    retry_after = int(getattr(exc, "retry_after", 0) or 0)
+    if exc.status >= 500 and retry_after > 0:
+        headers = {"Retry-After": str(retry_after)}
+    return HTTPException(status_code=exc.status, detail=detail, headers=headers)
+
+
 def _email_deliverable(account: dict | None) -> bool:
+    """账号当前邮箱是否可作为收件地址（Issue #3469 D）。
+
+    薄委托：判定单一来源在 auth/email_change.EmailChangePolicy（它再委托
+    identity_email.ProviderEmailPolicy）——路由里只留一行接线。
+    """
     from src.domains.mgmt.auth.email_change import EmailChangePolicy
 
     return EmailChangePolicy.is_deliverable(account)
@@ -227,6 +304,7 @@ _RESERVED_USERNAMES = frozenset({
 })
 
 def _validate_username(username: str) -> str | None:
+    """校验用户名规则，返回错误信息或 None。"""
     if len(username) < 3:
         return "用户名至少 3 个字符"
     if len(username) > 32:
@@ -240,6 +318,7 @@ def _validate_username(username: str) -> str | None:
 @router.post("/register/send-code")
 @audited
 def register_send_code(body: RegisterSendCodeBody, request: Request):
+    """发送注册验证码。"""
     email = body.email.lower().strip()
     ip = _get_client_ip(request)
 
@@ -290,6 +369,7 @@ def register_send_code(body: RegisterSendCodeBody, request: Request):
 @router.post("/register/verify")
 @audited
 def register_verify(body: RegisterVerifyBody, request: Request, response: Response):
+    """验证注册验证码并创建账号。"""
     email = body.email.lower().strip()
     ip = _get_client_ip(request)
 
@@ -337,6 +417,11 @@ def register_verify(body: RegisterVerifyBody, request: Request, response: Respon
 @router.post("/login")
 @audited
 def login(body: LoginBody, request: Request, response: Response):
+    """统一密码登录（identifier + password）。
+
+    identifier 自动识别：包含 @ 为邮箱，否则为用户名。
+    兼容旧客户端发送 username 字段。
+    """
     identifier = (body.identifier or body.username).strip().lower()
     ip = _get_client_ip(request)
 
@@ -391,6 +476,11 @@ def login(body: LoginBody, request: Request, response: Response):
 @router.post("/forgot-password/send-code")
 @audited
 def forgot_password_send_code(body: ForgotPasswordSendCodeBody, request: Request):
+    """发送密码重置验证码。
+
+    安全：统一返回 200 "验证码已发送"，不管邮箱是否已注册。
+    邮箱不存在时不实际发送邮件，但返回相同响应，防用户枚举。
+    """
     from src.domains.mgmt.auth.email_service import is_email_configured
     if not is_email_configured():
         raise _email_not_configured("reset_password")
@@ -414,6 +504,7 @@ def forgot_password_send_code(body: ForgotPasswordSendCodeBody, request: Request
 @router.post("/forgot-password/reset")
 @audited
 def forgot_password_reset(body: ForgotPasswordResetBody, request: Request):
+    """验证码重置密码。"""
     email = body.email.lower().strip()
     ip = _get_client_ip(request)
 
@@ -445,6 +536,7 @@ def forgot_password_reset(body: ForgotPasswordResetBody, request: Request):
 @audited
 def change_password(body: ChangePasswordBody, user: dict = Depends(require_jwt_only),
                     request: Request = None, response: Response = None):
+    """修改密码（需登录态）。"""
     ip = _get_client_ip(request) if request else ""
 
     account = get_grape_account_by_id(user["id"])
@@ -475,6 +567,7 @@ def change_password(body: ChangePasswordBody, user: dict = Depends(require_jwt_o
 @router.post("/set-password/send-code")
 @audited
 def set_password_send_code(user: dict = Depends(require_jwt_only), request: Request = None):
+    """发送设置密码验证码（无密码用户）。"""
     from src.domains.mgmt.auth.email_service import is_email_configured
     if not is_email_configured():
         raise _email_not_configured("set_password")
@@ -501,6 +594,7 @@ def set_password_send_code(user: dict = Depends(require_jwt_only), request: Requ
 @audited
 def set_password(body: SetPasswordBody, user: dict = Depends(require_jwt_only),
                  request: Request = None, response: Response = None):
+    """设置密码（无密码用户）。"""
     ip = _get_client_ip(request) if request else ""
 
     account = get_grape_account_by_id(user["id"])
@@ -539,6 +633,7 @@ def set_password(body: SetPasswordBody, user: dict = Depends(require_jwt_only),
 @audited
 def change_email_send_code(body: ChangeEmailSendCodeBody, user: dict = Depends(require_jwt_only),
                            request: Request = None):
+    """发送邮箱变更验证码。"""
     from src.domains.mgmt.auth.email_service import is_email_configured
     if not is_email_configured():
         raise _email_not_configured("change_email")
@@ -552,10 +647,7 @@ def change_email_send_code(body: ChangeEmailSendCodeBody, user: dict = Depends(r
         result = EmailChangeService().request_code(
             EmailChangeRequest(user_id=str(user["id"]), new_email=body.new_email, ip=ip))
     except EmailChangeError as exc:
-        detail = _email_change_error_detail(exc)
-        if exc.require_factor is not None:
-            detail["require_factor"] = exc.require_factor.value
-        raise HTTPException(status_code=exc.status, detail=detail)
+        raise _email_change_http_error(exc)
 
     return {"message": result.message, "require_factor": result.require_factor.value}
 
@@ -563,6 +655,7 @@ def change_email_send_code(body: ChangeEmailSendCodeBody, user: dict = Depends(r
 @audited
 def change_email(body: ChangeEmailBody, user: dict = Depends(require_jwt_only),
                  request: Request = None):
+    """邮箱变更（或首次设置邮箱）。"""
     ip = _get_client_ip(request) if request else ""
     from src.domains.mgmt.auth.email_change import (
         EmailChangeCommand, EmailChangeError, EmailChangeService,
@@ -573,10 +666,7 @@ def change_email(body: ChangeEmailBody, user: dict = Depends(require_jwt_only),
             user_id=str(user["id"]), new_email=body.new_email, code=body.code, ip=ip,
             password=body.password, old_email_code=body.old_email_code))
     except EmailChangeError as exc:
-        detail = _email_change_error_detail(exc)
-        if exc.require_factor is not None:
-            detail["require_factor"] = exc.require_factor.value
-        raise HTTPException(status_code=exc.status, detail=detail)
+        raise _email_change_http_error(exc)
 
     auth_audit.log_audit("email_change", user_id=user["id"], ip=ip,
                          detail={"old_email": auth_audit.mask_email(changed.old_email),
@@ -587,6 +677,7 @@ def change_email(body: ChangeEmailBody, user: dict = Depends(require_jwt_only),
 @router.post("/delete-account/send-code")
 @audited
 def delete_account_send_code(user: dict = Depends(require_jwt_only), request: Request = None):
+    """发送账号注销验证码。"""
     from src.domains.mgmt.auth.email_service import is_email_configured
     if not is_email_configured():
         raise _email_not_configured("delete_account")
@@ -610,6 +701,13 @@ def delete_account_send_code(user: dict = Depends(require_jwt_only), request: Re
 def delete_account_via_oauth(provider: str, popup: bool = False, prompt: str = "",
                              user: dict = Depends(require_jwt_only),
                              request: Request = None):
+    """需求 14 修正：无密码无邮箱用户通过 OAuth 重新授权发起注销认证。
+
+    发起 OAuth 授权，state 携带 delete_account_user_id。
+    回调后校验 external_id 与用户已有绑定匹配 → 认证通过 → 完成注销。
+    popup=True 时 state 携带 popup 标记，回调重定向到中间页走 postMessage。
+    prompt=login 时强制第三方平台重新认证（高危操作不允许复用浏览器会话）。
+    """
     from src.domains.mgmt.auth.providers import get_provider, build_auth_url, get_redirect_uri
     import hashlib as _hashlib
     import os as _os
@@ -643,6 +741,7 @@ def delete_account_via_oauth(provider: str, popup: bool = False, prompt: str = "
 @audited
 def delete_account(body: DeleteAccountBody, user: dict = Depends(require_jwt_only),
                    request: Request = None):
+    """账号注销（软删除，进入 30 天冷静期）。"""
     ip = _get_client_ip(request) if request else ""
 
     account = get_grape_account_by_id(user["id"])
@@ -748,6 +847,7 @@ def delete_account(body: DeleteAccountBody, user: dict = Depends(require_jwt_onl
 @router.post("/unlock/send-code")
 @audited
 def unlock_send_code(body: UnlockSendCodeBody, request: Request):
+    """发送账号解锁验证码。"""
     ip = _get_client_ip(request)
 
     from src.domains.mgmt.auth.email_service import is_email_configured
@@ -772,6 +872,7 @@ def unlock_send_code(body: UnlockSendCodeBody, request: Request):
 @router.post("/unlock")
 @audited
 def unlock(body: UnlockBody, request: Request):
+    """验证码解锁账号。"""
     ip = _get_client_ip(request)
 
     account = get_grape_account_by_identifier(body.identifier)
@@ -792,6 +893,13 @@ def unlock(body: UnlockBody, request: Request):
 @router.get("/bind/{provider}")
 def bind_provider(provider: str, popup: bool = False, prompt: str = "",
                  user: dict = Depends(require_jwt_only), request: Request = None):
+    """发起第三方绑定 OAuth。
+
+    redirect_uri 使用分路径回调地址 /api/auth/callback/{provider}（需求 3）。
+    state 携带 binding_user_id，回调时通过 state 分流走绑定逻辑。
+    popup=True 时 state 携带 popup 标记，回调重定向到中间页走 postMessage。
+    prompt=login 时强制第三方平台重新认证（用于已绑定场景切换账号，避免复用浏览器会话）。
+    """
     from src.domains.mgmt.auth.providers import get_provider, build_auth_url, get_redirect_uri
     import hashlib as _hashlib
     import os as _os
@@ -818,6 +926,7 @@ def bind_provider(provider: str, popup: bool = False, prompt: str = "",
 @router.delete("/bind/{provider}")
 @audited
 def unbind_provider(provider: str, confirm: bool = False, user: dict = Depends(require_jwt_only), request: Request = None):
+    """解绑第三方平台。"""
     ip = _get_client_ip(request) if request else ""
 
     try:
@@ -944,6 +1053,7 @@ def unbind_provider(provider: str, confirm: bool = False, user: dict = Depends(r
 
 @router.get("/identities")
 def get_identities(user: dict = Depends(require_no_session_token)):
+    """获取已绑定的第三方列表。"""
     identities = get_user_identities(user["id"])
     return {"identities": identities}
 
@@ -964,6 +1074,7 @@ def beta_apply_verified_identities(user: dict = Depends(require_no_session_token
 
 @router.get("/me", operation_id="grape_auth_me")
 def get_me(user: dict = Depends(require_no_session_token)):
+    """获取当前 Grape 账号信息（含绑定状态、是否有密码、token 是否过期）。"""
     account = get_grape_account_by_id(user["id"])
     if not account:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "账号不存在"})
@@ -1014,6 +1125,7 @@ class UpdateProfileBody(BaseModel):
 @router.put("/profile", operation_id="grape_auth_update_profile")
 @audited
 def update_profile(body: UpdateProfileBody, user: dict = Depends(require_no_session_token)):
+    """更新昵称/头像。"""
     fields = body.model_dump(exclude_unset=True)
     ok = grape_account_db.update_profile(
         user["id"],
@@ -1025,11 +1137,13 @@ def update_profile(body: UpdateProfileBody, user: dict = Depends(require_no_sess
     return {"message": "更新成功"}
 
 def _personal_org_name(username: str, lang: str = "zh") -> str:
+    """Return localized personal org name based on user's language preference."""
     if lang and lang.startswith("en"):
         return f"{username}'s Workspace"
     return f"{username}的个人空间"
 
 def _ensure_personal_org(user_id: str, username: str, lang: str = "zh"):
+    """P1-3: 幂等补建个人组织——提取公共函数，消除 3 处重复代码。"""
     from src.domains.mgmt.user.org_db import get_personal_org_id, create_org, get_org_by_slug
     if not get_personal_org_id(user_id):
         slug = f"personal-{user_id}"
@@ -1042,12 +1156,25 @@ def _ensure_personal_org(user_id: str, username: str, lang: str = "zh"):
         log.info(f"Created personal org for user {user_id} ({username}, lang={lang})")
 
 def _check_whitelist(provider: str, external_login: str) -> bool:
+    """P1-4: OAuth 白名单校验——提取公共函数，消除重复。
+    2026-11-12 行式化（weekly-11）：直接按渠道 key 行查（is_user_allowed
+    行式双读：新行优先→老列兜底），不再读渠道卡 whitelist_column（字段已退役）。
+    返回 True 表示通过。
+    """
     from src.kernel.config import is_user_allowed
     return is_user_allowed(provider, external_login)
 
 
 def _oauth_auto_create_allowed(provider: str, external_login: str,
                                oauth_email: str, email_verified: bool) -> bool:
+    """OAuth 首次自动建号是否放行（#4468）。
+
+    白名单即审批：login_whitelist 启用且 `(provider, external_login)` 命中，说明运营
+    已明确批准此人进门，直接放行——否则审批通过但还没建号的人会卡在注册策略上报
+    `signup_closed`（白名单管"谁能进"，注册策略管"能不能自助注册"，语义不同）。
+    未命中才回落原注册策略 `check_oauth_signup_allowed`；白名单查询异常不改变原语义
+    （继续走注册策略，由它 fail-closed）。
+    """
     if external_login:
         try:
             from src.kernel.config import is_user_allowed, _is_login_whitelist_enabled
@@ -1062,6 +1189,26 @@ def _oauth_auto_create_allowed(provider: str, external_login: str,
 
 def _bind_whitelist_allows(provider: str, external_id: str, external_login: str,
                            binding_user_id) -> bool:
+    """绑定侧白名单闸的放行判定（Issue #4254 收口）。
+
+    Issue #4254 在绑定回调最前面加的白名单闸只比对「本次要绑的第三方登录名」，
+    与登录侧口径不一致，导致两类正常用户被挡住：
+    1. token 过期（status=4）后重新授权——登录路径对 status IN (1, 4) 的既有
+       绑定本就不查白名单，绑定路径却查，而重新授权正是过期后唯一的自愈路径；
+    2. 已通过其它绑定平台命中白名单的账号（/api/auth/beta-eligibility 认为其
+       有资格），绑定第二个平台却被拒。
+
+    放行条件（任一命中）：
+    a. 本次身份自身命中 login_whitelist——原有行为；
+    b. 该 external_id 已在本账号名下（status 0/1/4）——这是续期/恢复，不是新绑定；
+    c. 本账号任一已绑定身份命中白名单——与 /api/auth/beta-eligibility 同口径。
+
+    读取失败一律 **fail-closed（拒绝）**：`get_external_identity_any_status` 与
+    `get_grape_account_by_id` 自身吞异常并返回 None，调用方无法区分「确实没有」
+    与「读不出来」，因此这里以「未知即拒绝」收口——与 `is_user_allowed` 对 DB
+    不可用的既有口径（拒绝）一致。本闸是产品门禁而非安全边界，但 DB 抖动时本次
+    绑定写入本身也会失败，不需要为一条执行不了的放行改写真值语义。
+    """
     if _check_whitelist(provider, external_login):
         return True
     try:
@@ -1089,6 +1236,12 @@ def _bind_whitelist_allows(provider: str, external_id: str, external_login: str,
 
 def _build_redirect_url(request: Request, path: str = "/", params: dict | None = None,
                         hash_frag: str = "", popup: bool = False) -> str:
+    """P1-5: 统一构造重定向 URL——消除 scheme/host/lang/app_base 重复拼装。
+
+    所有 OAuth 回调重定向统一用此函数，保证 URL 构造一致。
+    popup=True 时重定向到轻量中间页 /oauth-popup-callback.html，
+    由中间页通过 postMessage 通知父窗口再关闭弹窗。
+    """
     from src.domains.mgmt.auth.providers import _get_trusted_host
     from src.domains.mgmt.auth.email_service import is_production_env
 
@@ -1132,6 +1285,11 @@ def _build_redirect_url(request: Request, path: str = "/", params: dict | None =
 
 
 def _oauth_error_redirect(request: Request, message: str, popup: bool = False):
+    """OAuth 回调失败 → 重定向到前端登录页并带错误信息。
+
+    P0-3（Issue #3054）：只做一次编码——_build_redirect_url 里的 urlencode 已经负责
+    转义，这里再 quote 一遍会变成双重编码（前端被迫二次 decode，遇裸 % 就抛 URIError）。
+    """
     from fastapi.responses import RedirectResponse
     url = _build_redirect_url(request, "/", {"oauth_error": message}, popup=popup)
     return RedirectResponse(url=url, status_code=302)
@@ -1157,6 +1315,7 @@ def beta_apply_prefill(ticket: str = Query("", max_length=64,
 
 
 def _bind_error_redirect(request: Request, message: str, popup: bool = False):
+    """绑定流程失败 → 重定向到用户中心并带错误提示。（P0-3：编码口径同 _oauth_error_redirect）"""
     from fastapi.responses import RedirectResponse
     url = _build_redirect_url(request, "/", {"bind_error": message}, hash_frag="account", popup=popup)
     return RedirectResponse(url=url, status_code=302)
@@ -1188,6 +1347,16 @@ def _consume_beta_prefill_ticket(ticket: str) -> "tuple[str, str] | None":
 _USERNAME_RESERVED = {"admin", "root", "system", "default", "api", "auth", "grape"}
 
 def _generate_username(base: str, provider: str = "") -> str:
+    """从第三方平台用户名自动生成 Grape 用户名。
+
+    规则：
+    - 清理非 [a-zA-Z0-9_] 字符
+    - P2: 中文/非拉丁用户名清洗后为空时，用 provider 前缀 + 原始用户名 hash 生成可读用户名
+    - 截断到 32 字符
+    - 不足 3 字符用 "user" 兜底
+    - 保留字加 _user 后缀
+    - 冲突加数字后缀（_2, _3, ...）
+    """
     import re
     name = re.sub(r'[^a-zA-Z0-9_]', '', base or "")[:32]
     if not name and base:
@@ -1211,6 +1380,14 @@ def _oauth_login_redirect(request: Request, access_token: str, first_login: bool
                           refresh_token: str = "", user_id: str = "",
                           username: str = "", provider: str = "",
                           token_version: int = 0, popup: bool = False):
+    """P0-3: OAuth 登录成功 → 生成一次性 exchange code → 重定向到前端。
+
+    不再通过 URL 传递 access_token，改为生成 60 秒过期的 exchange code（#535 UC14，
+    原 10s 与 SPA 首载耗时冲突），
+    前端用 POST /auth/exchange 换取 JWT。
+    refresh_token 仍通过 HttpOnly cookie 传递（调用方设置）。
+    popup=True 时重定向到中间页，由中间页 postMessage 通知父窗口。
+    """
     import hashlib as _h, os as _os
     from fastapi.responses import RedirectResponse
     from src.domains.mgmt.user import db as user_db
@@ -1224,6 +1401,12 @@ def _oauth_associate_redirect(request: Request, provider: str, external_id: str,
                                external_login: str, external_name: str,
                                external_avatar: str, oauth_token: str,
                                email: str = "", popup: bool = False):
+    """OAuth 未绑定 → 重定向到前端关联页面。
+
+    supp-1: 删除 associate_token（user_id=0 JWT）——关联 API 认 state+密码，不需要 JWT。
+    OAuth 用户信息存入 oauth_states，关联时通过 state 取出。
+    popup=True 时重定向到中间页，由中间页 postMessage 通知父窗口展示关联页。
+    """
     import urllib.parse as _up
     from fastapi.responses import RedirectResponse
     import hashlib as _h, os as _os, time as _t
@@ -1252,6 +1435,16 @@ def _oauth_associate_redirect(request: Request, provider: str, external_id: str,
 
 @router.get("/login/{provider}")
 def oauth_login(provider: str, popup: bool = False, request: Request = None, lang: str = "", mode: str = ""):
+    """统一 OAuth 登录入口——跳转到第三方平台授权页。
+
+    P0-2: 已登录态保护——如果请求携带有效 JWT，自动转为绑定流程，
+    state 里带 binding_user_id，回调时走绑定逻辑而非登录逻辑。
+    未登录或 JWT 无效时走正常登录流程。
+    popup=True 时 state 携带 popup 标记，回调重定向到中间页走 postMessage。
+
+    需求 1（login CSRF 防护）：login flow 生成 nonce 存入 state + Set-Cookie，
+    回调时校验 cookie nonce 与 state nonce 一致。绑定/注销流程不需要此机制。
+    """
     from src.domains.mgmt.auth.providers import get_provider, build_auth_url, get_redirect_uri, _get_client_id
     import hashlib as _h, os as _os, secrets as _secrets
     from fastapi.responses import JSONResponse
@@ -1333,6 +1526,19 @@ def oauth_login(provider: str, popup: bool = False, request: Request = None, lan
     return resp
 
 def _handle_oauth_verify(request, provider, user_info, popup=False):
+    """Issue #6300 A 档：verify 流程回调处理——只取身份，签发核验凭据。
+
+    与登录/绑定/注销共用了 OAuth 前置（state 校验、换 token、取 userinfo），
+    但到这一步即分流短路：**不建号、不绑定、不写登录会话、不落身份表、
+    不消耗 refresh_token**——申请人完成一次第三方授权，只为了向服务端证明
+    「我是这个 login 的主人」。
+
+    回页重定向到申请页并带 ``verify_token`` 与 ``verify_login``（后者展示
+    「已核验的账号名」用）。**注意口径**：与 #3054 的「第三方用户名不进 URL」
+    不同——这里 login 由服务端从第三方 userinfo 取回（非用户可控输入，不
+    构成反射型 XSS 面），凭据短 TTL + 单次性收敛暴露窗口。凭据本身是无状态
+    签名（beta_apply_verify），四台主控任一台提交都能验。
+    """
     from fastapi.responses import RedirectResponse
     from src.domains.mgmt.auth.beta_apply_verify import issue_verify_credential
 
@@ -1368,6 +1574,7 @@ def _handle_oauth_verify(request, provider, user_info, popup=False):
 
 
 def _handle_oauth_delete(request, provider, external_id, user_info, delete_account_user_id, popup=False):
+    """注销 OAuth 认证流程（需求 14 修正）。"""
     from src.domains.mgmt.auth.grape_account_db import get_external_identity
     existing = get_external_identity(provider, external_id, statuses=(1, 4))
     if not existing or str(existing["grape_user_id"] or "") != str(delete_account_user_id or ""):
@@ -1383,6 +1590,20 @@ def _handle_oauth_delete(request, provider, external_id, user_info, delete_accou
     return RedirectResponse(url=url, status_code=302)
 
 def _handle_oauth_bind(request, provider, external_id, user_info, access_token, refresh_token, binding_user_id, popup=False, expires_in=0):
+    """绑定流程——白名单闸 → 检查重复绑定 → 写入 external_identities → 重定向回用户中心。
+
+    需求 6：占位账号合并与新绑定创建在同一个 with db_lock 事务内执行。
+    执行顺序：unbind 旧绑定 → create 新绑定 → mark 占位账号 status=4。
+
+    Issue #4254（负责人拍板）：绑定与登录同源白名单闸。未命中 login_whitelist 的
+    第三方身份不建立绑定——否则会出现「绑得上却登不进、资格也不增加」的尴尬态。
+    拦截形态与登录侧完全一致（oauth_error=WHITELIST:<provider>:<ticket>），前端复用
+    同一套「申请内测」引导与预填票据。
+
+    闸的放行口径见 `_bind_whitelist_allows`：既有身份续期、以及账号任一已绑身份
+    命中白名单（与 /api/auth/beta-eligibility 同口径）都不拦——登录侧对这些用户
+    本就不查白名单，绑定侧拦住只会让 token 过期用户无路恢复。
+    """
     _external_login = (user_info or {}).get("external_login", "")
     if not _bind_whitelist_allows(provider, external_id, _external_login, binding_user_id):
         _wl_code = "WHITELIST:" + provider if _WL_PROVIDER_KEY_RE.match(provider or "") else "WHITELIST"
@@ -1533,6 +1754,18 @@ def _handle_oauth_bind(request, provider, external_id, user_info, access_token, 
 
 def _sync_beta_apply_email_safe(user_id, provider: str, external_login: str,
                                 provider_email: str = "") -> None:
+    """Issue #4481：OAuth 建号/登录成功后把已验证的申请邮箱同步到账号安全邮箱。
+
+    fail-safe：任何异常只记日志，绝不阻断登录（同步只是账号安全体验补全）。
+    仅在账号当前没有真实邮箱（空/占位/中转）时写入，冲突保留并留痕。
+
+    复审（PR #2378 Critical）：`provider_email` 是**平台自己的接口**回传的该账号邮箱，
+    是「这个平台账号拥有这个邮箱」的唯一可信凭据。申请入口是匿名的，`accountName`
+    由申请人自填——没有它就只能靠申请人自报身份，他人可提交「受害者平台账号名 +
+    攻击者邮箱」并通过验证码，等受害者 OAuth 登录时把攻击者邮箱写成受害者账号安全
+    邮箱，进而经邮箱登录/找回密码接管账号。因此同步一律以本参数为准，且只认
+    `user_info`/`state_data`（平台下发）的值，**不认用户在注册表单里自填的邮箱**。
+    """
     try:
         from src.domains.mgmt.auth.beta_apply_email import sync_beta_apply_email
 
@@ -1546,6 +1779,7 @@ def _sync_beta_apply_email_safe(user_id, provider: str, external_login: str,
 
 
 def _handle_oauth_login(request, provider, external_id, user_info, access_token, refresh_token, popup=False, state_data=None, expires_in=0):
+    """登录流程——已绑定直接登录 / 未绑定自动创建或跳关联页。"""
     from src.domains.mgmt.auth.grape_account_db import get_external_identity
     binding = get_external_identity(provider, external_id, statuses=(1, 4))
 
@@ -1826,6 +2060,7 @@ def _handle_oauth_login(request, provider, external_id, user_info, access_token,
     return resp
 
 def _hook_platform_link(user_id, provider: str) -> None:
+    """D109：登录成功 → 写 user_platform_link（fail-safe，绝不阻断登录）。"""
     try:
         from src.domains.platform.public import on_oauth_login
 
@@ -1836,6 +2071,22 @@ def _hook_platform_link(user_id, provider: str) -> None:
 
 @router.get("/callback/{provider}")
 def oauth_callback(request: Request, provider: str, code: str = "", state: str = "", error: str = ""):
+    """OAuth 回调——分路径，所有平台 + 登录/绑定共用。
+
+    需求 3：回调从统一 /api/auth/oauth/callback 改为分路径 /api/auth/callback/{provider}。
+    provider 从 URL 路径参数获取，同时与 state 中的 provider 二次校验。
+
+    P1-2: 拆分为公共前置 + 三个分支函数（delete/bind/login）。
+
+    流程：
+    1. 校验 state（原子消费）+ provider 一致 + nonce（D28 提取为 _validate_channel_callback）
+    2. 用 code 换 access_token
+    3. 获取第三方用户信息
+    4. 分流：delete_account_user_id → 注销 / binding_user_id → 绑定 / login_flow → 登录
+
+    popup 模式：state_data 中 popup=True 时，回调重定向到轻量中间页，
+    由中间页通过 postMessage 通知父窗口再关闭弹窗。
+    """
     state_data, popup, is_login_flow, err_resp = _validate_channel_callback(
         request, state, provider, error=error)
     if err_resp is not None:
@@ -1940,11 +2191,17 @@ def oauth_callback(request: Request, provider: str, code: str = "", state: str =
     return login_resp
 
 class ExchangeCodeBody(BaseModel):
+    """P0-3: 一次性交换码换 JWT。"""
     code: str
 
 @router.post("/exchange")
 @audited
 def exchange_token(body: ExchangeCodeBody, request: Request, response: Response):
+    """P0-3: 用一次性 exchange_code 换取 JWT access_token。
+
+    exchange_code 由 OAuth 回调生成，60 秒过期（#535 UC14），一次性消费（查+删）。
+    防止 access_token 泄露到 URL/日志/Referer。
+    """
     ip = _get_client_ip(request)
     if not login_throttle.check_oauth_rate_limit(ip, login_throttle.OAUTH_EXCHANGE_LIMIT, login_throttle.OAUTH_EXCHANGE_WINDOW):
         raise HTTPException(status_code=429, detail={"code": 429, "message": "请求过于频繁，请稍后再试"})
@@ -1979,11 +2236,17 @@ def exchange_token(body: ExchangeCodeBody, request: Request, response: Response)
     }
 
 class OAuthAssociateSendCodeBody(BaseModel):
+    """关联页发送邮箱验证码。"""
     email: str
 
 @router.post("/login/{provider}/associate/send-code")
 @audited
 def oauth_associate_send_code(provider: str, body: OAuthAssociateSendCodeBody, request: Request):
+    """关联页发送邮箱验证码——用于 OAuth 关联时验证所有权。
+
+    安全：统一返回"验证码已发送"，不暴露邮箱是否已注册。
+    邮箱不存在时不实际发送，但返回相同响应。
+    """
     email = body.email.lower().strip()
     ip = _get_client_ip(request)
 
@@ -2003,6 +2266,7 @@ def oauth_associate_send_code(provider: str, body: OAuthAssociateSendCodeBody, r
     return {"message": "验证码已发送"}
 
 class OAuthAssociateBody(BaseModel):
+    """OAuth 关联已有 Grape 账号。支持密码或邮箱验证码验证。"""
     state: str
     identifier: str = ""
     password: str = ""
@@ -2011,6 +2275,14 @@ class OAuthAssociateBody(BaseModel):
 @router.post("/login/{provider}/associate")
 @audited
 def oauth_associate(provider: str, body: OAuthAssociateBody, request: Request, response: Response):
+    """OAuth 未绑定用户关联已有 Grape 账号。
+
+    支持两种验证方式（任选其一）：
+    1. 密码验证：identifier + password
+    2. 邮箱验证码验证：identifier（邮箱）+ code
+
+    验证通过 → 写入 external_identities → 登录。
+    """
 
     ip = _get_client_ip(request)
     identifier = (body.identifier or "").strip().lower()
@@ -2121,6 +2393,7 @@ def oauth_associate(provider: str, body: OAuthAssociateBody, request: Request, r
     }
 
 class OAuthRegisterBody(BaseModel):
+    """OAuth 未绑定用户注册新 Grape 账号。"""
     state: str
     username: str
     email: str = ""
@@ -2130,6 +2403,10 @@ class OAuthRegisterBody(BaseModel):
 @router.post("/login/{provider}/register")
 @audited
 def oauth_register(provider: str, body: OAuthRegisterBody, request: Request, response: Response):
+    """OAuth 未绑定用户注册新 Grape 账号并绑定。
+
+    有密码（邮箱注册）或无密码（纯 OAuth 注册）。
+    """
 
     ChannelGate.raise_if_disabled(provider)
 
@@ -2247,12 +2524,20 @@ def oauth_register(provider: str, body: OAuthRegisterBody, request: Request, res
 
 @router.get("/providers")
 def list_oauth_providers():
+    """列出已配置的 OAuth provider（供前端动态渲染登录按钮）。"""
     from src.domains.mgmt.auth.providers import providers_catalog
     from src.domains.mgmt.auth.email_service import is_email_configured
     return {"providers": providers_catalog(), "email_configured": is_email_configured()}
 
 @router.get("/transfer-context", operation_id="grape_auth_transfer_context")
 def get_transfer_context(user: dict = Depends(require_jwt_only)):
+    """获取当前用户的待转移绑定信息（popup 模式专用）。
+
+    popup 模式下 binding_ticket 不通过 URL 传递，
+    父窗口收到 postMessage {need_transfer: true} 后调用此接口，
+    用 JWT 从服务端获取待转移信息展示确认页。
+    票据留在服务端，与用户 JWT 绑定，不暴露到 URL/Referer/浏览器历史。
+    """
     from src.domains.mgmt.auth.grape_account_db import get_pending_transfer_context
     ctx = get_pending_transfer_context(user["id"])
     if not ctx:
@@ -2273,6 +2558,13 @@ def get_transfer_context(user: dict = Depends(require_jwt_only)):
     }
 
 class TransferBindBody(BaseModel):
+    """绑定转移确认请求体。
+
+    access_token/refresh_token 可选：票据按设计不携带平台令牌（凭据不出库），
+    因此正常的"确认转移"请求里它们是空的——此时服务端把新绑定落成
+    status=4（已绑定、待重新授权）并在响应里回 needs_reauth，前端据此直接把
+    用户送去再授权一次；不再产出"status=1 但没有 token"的僵尸绑定。
+    """
     binding_ticket: str
     confirm: bool = False
     access_token: str = ""
@@ -2282,6 +2574,19 @@ class TransferBindBody(BaseModel):
 @router.post("/transfer-bind")
 @audited
 def transfer_bind(body: TransferBindBody, user: dict = Depends(require_jwt_only), request: Request = None):
+    """转移第三方绑定到当前登录账号。
+
+    前置条件：前端已通过 token 绑定 / oauth_associate 路径收到 409 + binding_ticket，
+    用户确认后携带票据调用此接口完成转移。
+
+    流程：
+    1. 校验 binding_ticket（校验 initiating_user_id == 当前用户；票据在业务事务成功后才消费）
+    2. 用户未确认 → 400
+    3. 检查原账号是否还有其他登录方式（密码或其他第三方绑定）
+    4. 原账号无其他登录方式 → 400（防止原账号无法访问）
+    5. transfer_external_identity 原子转移
+    6. 审计日志 + 清理缓存
+    """
     ip = _get_client_ip(request) if request else ""
 
     ticket_data = validate_binding_ticket(body.binding_ticket, user["id"], consume=False)
@@ -2420,6 +2725,17 @@ from src.domains.mgmt.auth import grape_account_db
 
 def _validate_channel_callback(request: Request, state: str, provider: str,
                                error: str = ""):
+    """D28/S48：回调公共前置——GET(OAuth) 与 POST(SAML ACS) 两入口共用。
+
+    职责（消灭两入口各自手写一遍的重复校验链）：
+    1. state 原子消费（查+删，validate_oauth_state）
+    2. URL provider 与 state _provider 一致性
+    3. login flow 的 nonce cookie 校验（防 login CSRF）
+
+    返回 (state_data, popup, is_login_flow, err_resp)：
+    err_resp 非 None 时调用方直接 return err_resp（state_data 为 None）。
+    GET 入口的 error 参数语义保留：state 无效且带 error → auth_failed。
+    """
     from src.domains.mgmt.user import db as user_db
 
     state_data = user_db.validate_oauth_state(state, "", consume=False)
@@ -2455,6 +2771,16 @@ def _validate_channel_callback(request: Request, state: str, provider: str,
 @audited
 def saml_callback(request: Request, provider: str,
                   SAMLResponse: str = Form(""), RelayState: str = Form("")):
+    """D28/S48：SAML ACS 回调（POST binding）——仅 type=saml 渠道走此入口。
+
+    校验链与 OAuth GET 回调同源：state（RelayState）原子消费 →
+    URL provider 与 state provider 一致 → login flow nonce 校验 →
+    策略层 handle_callback（断言验签 + 属性归一）→ 复用
+    delete/bind/login 三分支（S43：不新发明绑定逻辑）。
+
+    断言验签未装配（真实 IdP 元数据，S38/S41 实弹件）时策略层安全默认
+    拒绝——本入口对未验签断言不可用于登录。
+    """
     from src.domains.mgmt.auth.providers import get_provider
     from src.kernel.auth_sdk.channel_strategy import build_channel_strategy, ChannelAuthError
 

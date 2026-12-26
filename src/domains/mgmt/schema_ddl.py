@@ -180,6 +180,7 @@ CREATE TABLE IF NOT EXISTS devops_pipeline_scene (
     scene_type  TEXT DEFAULT 'standard',  -- standard | pr_subscription | org
     is_pinned   INTEGER NOT NULL DEFAULT 0,
     pinned_at   VARCHAR(32) DEFAULT NULL,
+    naming      TEXT DEFAULT '{}',
     UNIQUE (scene_id, repo_key)
 )
 """
@@ -1116,13 +1117,14 @@ CREATE TABLE IF NOT EXISTS grape_t_org_repo_sync (
 """
 
 INSTALL_HOST_DEFAULT_MAX_INSTANCES = 1
+INSTALL_HOST_DEFAULT_PLATFORM = "devbox"
 _INSTALL_HOSTS_DDL = f"""
 CREATE TABLE IF NOT EXISTS grape_t_install_hosts (
     id                 TEXT PRIMARY KEY,   -- uuid7（Python 侧生成，禁自增——同 patrol_findings 等新表硬性要求）
     name               TEXT NOT NULL DEFAULT '',
     credential_id      INTEGER NOT NULL DEFAULT 0,  -- uid-guard: allow machine-pool local FK to runtime_credentials.id (same column convention as agent_runtimes.credential_id; not a cross-process uid carrier)
     max_instances      INTEGER NOT NULL DEFAULT {INSTALL_HOST_DEFAULT_MAX_INSTANCES},
-    platform           TEXT NOT NULL DEFAULT 'devbox',
+    platform           TEXT NOT NULL DEFAULT '{INSTALL_HOST_DEFAULT_PLATFORM}',
     enabled            INTEGER NOT NULL DEFAULT 1,
     current_instances  INTEGER NOT NULL DEFAULT 0,
     last_install_at    TEXT NOT NULL DEFAULT '',
@@ -1205,10 +1207,25 @@ CREATE TABLE IF NOT EXISTS t_context_content (
 )
 """,
     """
+CREATE TABLE IF NOT EXISTS t_context_search_term (
+    content_hash VARCHAR(128) NOT NULL,
+    term VARCHAR(64) NOT NULL,
+    tf INTEGER NOT NULL,
+    PRIMARY KEY (content_hash, term)
+)
+""",
+    """
+CREATE TABLE IF NOT EXISTS t_context_search_doc (
+    content_hash VARCHAR(128) PRIMARY KEY,
+    doc_len INTEGER NOT NULL
+)
+""",
+    """
 CREATE TABLE IF NOT EXISTS t_context_claim (
     scope VARCHAR(191) NOT NULL,
     version INTEGER NOT NULL,
     claim_id VARCHAR(191) NOT NULL,
+    unit_key VARCHAR(191) NOT NULL DEFAULT '',
     state VARCHAR(32) NOT NULL,
     evidence_json TEXT NOT NULL,
     PRIMARY KEY (scope, version, claim_id)
@@ -1363,6 +1380,9 @@ CREATE TABLE IF NOT EXISTS t_context_delivery (
 
 _CONTEXT_INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_context_artifact_lookup ON t_context_artifact (scope, version, unit_key)",
+    "CREATE INDEX IF NOT EXISTS idx_context_artifact_content ON t_context_artifact (scope, version, content_hash)",
+    "CREATE INDEX IF NOT EXISTS idx_context_claim_unit ON t_context_claim (scope, version, unit_key)",
+    "CREATE INDEX IF NOT EXISTS idx_context_search_term ON t_context_search_term (term, content_hash)",
     "CREATE INDEX IF NOT EXISTS idx_context_edge_src ON t_context_edge (scope, version, src)",
     "CREATE INDEX IF NOT EXISTS idx_context_audit_scope ON t_context_audit (scope, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_context_access_scope ON t_context_access (scope, created_at)",

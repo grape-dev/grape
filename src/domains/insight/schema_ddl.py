@@ -336,3 +336,22 @@ _OBS_BROKER_CTRL_TASK_INDEX = (
     "CREATE INDEX IF NOT EXISTS idx_grape_t_obs_broker_ctrl_task "
     "ON grape_t_obs_broker_ctrl (task_id, ts)"
 )
+
+
+_OBS_LOG_SIGNATURES_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_obs_log_signatures (
+    signature     VARCHAR(191) NOT NULL PRIMARY KEY,
+    issue_number  INTEGER NOT NULL DEFAULT 0,
+    first_seen    TEXT NOT NULL DEFAULT '',
+    last_seen     TEXT NOT NULL DEFAULT '',
+    recur_count   INTEGER NOT NULL DEFAULT 0,
+    baseline_rate REAL NOT NULL DEFAULT 0,
+    windows_seen  INTEGER NOT NULL DEFAULT 0,
+    last_count    INTEGER NOT NULL DEFAULT 0,
+    last_window   TEXT NOT NULL DEFAULT '',
+    source        TEXT NOT NULL DEFAULT '',
+    updated_by    TEXT NOT NULL DEFAULT '',
+    updated_at    TEXT NOT NULL DEFAULT ''
+)
+"""
+

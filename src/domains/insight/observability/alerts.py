@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import os
 import time
+import threading
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from src.kernel.config import log
+from src.kernel.env_values import env_positive_float, env_positive_int
 
 from src.domains.runtime import public as _rt_alerts
 from src.domains.mgmt import public as _mgmt_alerts
@@ -20,6 +22,48 @@ JOINT_RULE_NAME = "db_lock_5xx_joint"
 JOINT_LEDGER_TABLE = "grape_t_obs_incident_issues"
 JOINT_FAMILY_LOOKBACK_SEC = 6 * 3600
 _joint_fallback_last_hour: str = ""
+
+SERIAL_PR_AGE_WARNING_HOURS = 24.0
+SERIAL_PR_AGE_SEVERE_HOURS = 72.0
+SERIAL_PR_AGE_CRITICAL_HOURS = 168.0
+SERIAL_PR_AGE_TIERS = (SERIAL_PR_AGE_WARNING_HOURS,
+                       SERIAL_PR_AGE_SEVERE_HOURS,
+                       SERIAL_PR_AGE_CRITICAL_HOURS)
+
+_SHORT_CACHE_LOCK = threading.RLock()
+_SHORT_CACHE_TTL: float = env_positive_float("OBS_ALERT_SHORT_CACHE_TTL", 10.0)
+_SHORT_CACHE_MAX: int = env_positive_int("OBS_ALERT_SHORT_CACHE_MAX", 512)
+_SHORT_CACHE: Dict[str, Dict[Any, Tuple[float, Any]]] = {"rules": {}, "firing": {}}
+
+
+def _short_cache_get(bucket: str, key: Any) -> Tuple[Any, bool]:
+    with _SHORT_CACHE_LOCK:
+        hit = _SHORT_CACHE[bucket].get(key)
+        if hit is None:
+            return None, False
+        if (time.monotonic() - hit[0]) > _SHORT_CACHE_TTL:
+            _SHORT_CACHE[bucket].pop(key, None)
+            return None, False
+        return hit[1], True
+
+
+def _short_cache_put(bucket: str, key: Any, val: Any) -> Any:
+    now = time.monotonic()
+    with _SHORT_CACHE_LOCK:
+        table = _SHORT_CACHE[bucket]
+        table[key] = (now, val)
+        stale = [k for k, (ts, _) in list(table.items()) if (now - ts) > _SHORT_CACHE_TTL]
+        for k in stale:
+            table.pop(k, None)
+        while len(table) > _SHORT_CACHE_MAX:
+            table.pop(next(iter(table)))
+    return val
+
+
+def _short_cache_clear(bucket: str) -> None:
+    with _SHORT_CACHE_LOCK:
+        _SHORT_CACHE[bucket].clear()
+
 
 SEED_RULES: List[Dict[str, Any]] = [
     {
@@ -94,7 +138,35 @@ SEED_RULES: List[Dict[str, Any]] = [
         "comparator": "gt", "threshold": 0, "window_sec": 1800, "for_sec": 1800,
         "severity": "warning", "seed_source": "GrapeSerialPRBlocked",
         "description": "同仓库存在超过阈值（默认 4h）仍未合入/关闭的在途 PR，后序 issue 被串行阻塞；"
-                       "可开启 GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT 超时解除串行",
+                       "可开启 GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT 超时解除串行，或调人工放行端点"
+                       "（POST /api/obs/alerts/serial-pr/release）",
+    },
+    {
+        "name": "serial_pr_max_age_24h", "kind": "metric", "level": "user",
+        "metric": "serial_pr_max_age_hours",
+        "comparator": "gte", "threshold": SERIAL_PR_AGE_WARNING_HOURS,
+        "window_sec": 1800, "for_sec": 0,
+        "severity": "warning", "seed_source": "GrapeSerialPRMaxAge24h",
+        "description": "串行 PR 最长阻塞超过 24 小时（分级第一档）——待 review 的在途 PR 已拖过一天，"
+                       "需仓库责任人跟进",
+    },
+    {
+        "name": "serial_pr_max_age_72h", "kind": "metric", "level": "user",
+        "metric": "serial_pr_max_age_hours",
+        "comparator": "gte", "threshold": SERIAL_PR_AGE_SEVERE_HOURS,
+        "window_sec": 1800, "for_sec": 0,
+        "severity": "severe", "seed_source": "GrapeSerialPRMaxAge72h",
+        "description": "串行 PR 最长阻塞超过 72 小时（分级第二档）——后序 issue 已被串行卡住三天，"
+                       "需责任人升级处理",
+    },
+    {
+        "name": "serial_pr_max_age_168h", "kind": "metric", "level": "user",
+        "metric": "serial_pr_max_age_hours",
+        "comparator": "gte", "threshold": SERIAL_PR_AGE_CRITICAL_HOURS,
+        "window_sec": 1800, "for_sec": 0,
+        "severity": "critical", "seed_source": "GrapeSerialPRMaxAge168h",
+        "description": "串行 PR 最长阻塞超过 7 天（分级第三档）——串行发布门形同卡死，"
+                       "需人工放行或关闭该 PR",
     },
     {
         "name": "task_queue_backlog", "kind": "metric", "level": "user", "metric": "task_queued",
@@ -165,6 +237,8 @@ SEED_RULES: List[Dict[str, Any]] = [
         "name": "runtime_silent", "kind": "gap", "level": "user", "metric": "gap_runtime",
         "comparator": "gt", "threshold": 900, "window_sec": 0, "for_sec": 0,
         "severity": "warning", "seed_source": "GrapeGapRuntimeSilent",
+        "notify_channels": "feishu",
+        "escalate_json": '{"after_sec": 86400, "severity": "critical", "channels": "feishu"}',
         "description": "引擎/设备超过 15 分钟没有心跳上报（可能是 worker 掉线或网络被挡）；"
                        "从未上报过的凭证不算缺失，超过 7 天没上报视为已退役不再报",
     },
@@ -220,8 +294,9 @@ SEED_RULES: List[Dict[str, Any]] = [
         "metric": "completed_no_handoff",
         "comparator": "gt", "threshold": 0, "window_sec": 3600, "for_sec": 0,
         "severity": "warning", "seed_source": "GrapeCompletedNoHandoff",
-        "description": "近 1 小时同仓库有任务自报完成但既没交下一棒、也没挂待审核/待澄清"
-                       "（平台默认已自动补派下游；计数持续升高说明补派失败或无托管身份，需人工核查）",
+        "description": "近 1 小时同仓库有任务自报完成但既没交下一棒、也没挂待审核/待澄清，"
+                       "且没有被原会话续跑兜底自愈（已自愈不计入）；持续升高说明续跑"
+                       "不可用/被跳过或补派失败，需人工核查",
     },
     {
         "name": "gsb_write_ambiguous_repeat", "kind": "metric", "level": "platform",
@@ -247,6 +322,10 @@ SEED_RULES: List[Dict[str, Any]] = [
                        "（联合事故：全局锁长持有把多上游一起拖成 5xx，需按事故建档处理）",
     },
 ]
+
+COMPLETED_NO_HANDOFF_LEGACY_DESC = (
+    "近 1 小时同仓库有任务自报完成但既没交下一棒、也没挂待审核/待澄清"
+    "（平台默认已自动补派下游；计数持续升高说明补派失败或无托管身份，需人工核查）")
 
 _COMPARATORS = {
     "gt": lambda v, t: v > t,
@@ -297,6 +376,23 @@ def _event_source(rule: Dict[str, Any]) -> str:
     if (rule.get("kind") or "metric") == "gap":
         return "gap"
     return "mutation" if str(rule.get("metric") or "").endswith("_mutation") else "monitor"
+
+
+_SERIAL_PR_LOG_STATE: Dict[str, Tuple[frozenset, int]] = {}
+
+
+def _serial_pr_age_tier(max_age_hours: float) -> int:
+    """Issue #6704：阻塞年龄落入的分级档位（0=未过 24h；1/2/3=24h/72h/7d）。"""
+    tier = 0
+    for t in SERIAL_PR_AGE_TIERS:
+        if float(max_age_hours or 0) >= t:
+            tier += 1
+    return tier
+
+
+SERIAL_PR_RULE_NAMES = frozenset({
+    "serial_pr_blocked", "serial_pr_max_age_24h", "serial_pr_max_age_72h",
+    "serial_pr_max_age_168h"})
 
 
 def _serial_pr_detail_text(repo_m: Dict[str, Dict], repo_key: str) -> str:
@@ -385,6 +481,35 @@ def seed_rules() -> int:
                     n += 1
         except Exception as e:
             log.warning(f"obs seed rule legacy migrate failed: {e}")
+        try:
+            c.execute("SELECT id, description FROM obs_alert_rules "
+                      "WHERE name='completed_no_handoff'")
+            stale = c.fetchone()
+            current = next((r["description"] for r in SEED_RULES
+                            if r["name"] == "completed_no_handoff"), "")
+            if stale and current and stale[1] == COMPLETED_NO_HANDOFF_LEGACY_DESC:
+                c.execute("UPDATE obs_alert_rules SET description=? WHERE id=?",
+                          (current, stale[0]))
+                if c.rowcount:
+                    log.warning("obs alert rule completed_no_handoff description migrated")
+                    n += 1
+        except Exception as e:
+            log.warning(f"obs seed rule completed_no_handoff migrate failed: {e}")
+        try:
+            c.execute("SELECT id, notify_channels, escalate_json FROM obs_alert_rules"
+                      " WHERE seed_source='GrapeGapRuntimeSilent'")
+            _seed = next((r for r in SEED_RULES if r["name"] == "runtime_silent"), {})
+            for _rid, _chans, _esc in c.fetchall():
+                _new_chans = (_chans or "").strip() or (_seed.get("notify_channels") or "")
+                _new_esc = (_esc or "").strip() or (_seed.get("escalate_json") or "")
+                if _new_chans != (_chans or "") or _new_esc != (_esc or ""):
+                    c.execute("UPDATE obs_alert_rules SET notify_channels=?, escalate_json=?"
+                              " WHERE id=?", (_new_chans, _new_esc, _rid))
+                    if c.rowcount:
+                        log.warning("obs alert rule runtime_silent notify/escalation backfilled")
+                        n += 1
+        except Exception as e:
+            log.warning(f"obs seed rule runtime_silent backfill failed: {e}")
         for r in SEED_RULES:
             try:
                 c.execute("SELECT id FROM obs_alert_rules WHERE name=?", (r["name"],))
@@ -393,10 +518,13 @@ def seed_rules() -> int:
                 c.execute(
                     "INSERT INTO obs_alert_rules (name, kind, level, metric, comparator, threshold,"
                     " window_sec, for_sec, severity, dim_filter, enabled, notify_channels,"
-                    " description, seed_source) VALUES (?,?,?,?,?,?,?,?,?,'',?,'',?,?)",
+                    " description, seed_source, escalate_json)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,'',?,?,?,?,?)",
                     (r["name"], r.get("kind") or "metric", r["level"], r["metric"],
                      r["comparator"], r["threshold"], r["window_sec"], r["for_sec"],
-                     r["severity"], int(r.get("enabled", 1)), r["description"], r["seed_source"]))
+                     r["severity"], int(r.get("enabled", 1)),
+                     r.get("notify_channels") or "", r["description"], r["seed_source"],
+                     r.get("escalate_json") or ""))
                 n += 1
             except Exception as e:
                 log.warning(f"obs seed rule {r['name']} failed: {e}")
@@ -405,6 +533,9 @@ def seed_rules() -> int:
 
 
 def list_rules(level: str = "") -> List[Dict[str, Any]]:
+    cached, hit = _short_cache_get("rules", level)
+    if hit:
+        return [dict(r) for r in cached]
     from src.kernel.owner_db import db_pair
     db, db_lock = db_pair("insight")
     out: List[Dict[str, Any]] = []
@@ -425,7 +556,9 @@ def list_rules(level: str = "") -> List[Dict[str, Any]]:
             out = [dict(zip(cols, r)) for r in c.fetchall()]
     except Exception as e:
         log.warning(f"obs list_rules failed: {e}")
-    return out
+        return out
+    _short_cache_put("rules", level, out)
+    return [dict(r) for r in out]
 
 
 def set_rule_enabled(rule_id: int, enabled: bool) -> bool:
@@ -437,6 +570,7 @@ def set_rule_enabled(rule_id: int, enabled: bool) -> bool:
             c.execute("UPDATE obs_alert_rules SET enabled=?, updated_at=? WHERE id=?",
                       (1 if enabled else 0, _iso(_now()), int(rule_id)))
             db.commit()
+        _short_cache_clear("rules")
         return True
     except Exception as e:
         log.warning(f"obs set_rule_enabled failed: {e}")
@@ -452,6 +586,7 @@ def set_rule_threshold(rule_id: int, threshold: float) -> bool:
             c.execute("UPDATE obs_alert_rules SET threshold=?, updated_at=? WHERE id=?",
                       (float(threshold), _iso(_now()), int(rule_id)))
             db.commit()
+        _short_cache_clear("rules")
         return True
     except Exception as e:
         log.warning(f"obs set_rule_threshold failed: {e}")
@@ -467,6 +602,7 @@ def set_rule_notify(rule_id: int, channels: str) -> bool:
             c.execute("UPDATE obs_alert_rules SET notify_channels=?, updated_at=? WHERE id=?",
                       (channels or "", _iso(_now()), int(rule_id)))
             db.commit()
+        _short_cache_clear("rules")
         return True
     except Exception as e:
         log.warning(f"obs set_rule_notify failed: {e}")
@@ -499,6 +635,7 @@ def set_rule_policy(rule_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
             c.execute(f"UPDATE obs_alert_rules SET {sets}, updated_at=? WHERE id=?",
                       tuple(clean.values()) + (_iso(_now()), int(rule_id)))
             db.commit()
+        _short_cache_clear("rules")
         log.info(f"obs alert policy updated: rule={rule_id} {clean}")
         return {"ok": True, "errors": [], "applied": clean}
     except Exception as e:
@@ -645,25 +782,57 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
     try:
         _serial_metrics = _rt_alerts.serial_pr_block_metrics()
         if _serial_metrics is not None:
+            _sum_repos = 0
+            _sum_prs = 0
+            _oldest_repo = ""
+            _oldest_age = 0.0
             for _rk, _sm in _serial_metrics.items():
                 m = out.setdefault(_rk, {"task_stuck": 0.0, "task_queued": 0.0,
                                          "_done": 0.0, "_bad": 0.0,
                                          "_mut0_tot": 0.0, "_mut0_bad": 0.0,
                                          "_mut1_tot": 0.0, "_mut1_bad": 0.0})
                 m["serial_pr_blocked"] = float(_sm.get("serial_pr_blocked") or 0)
+                m["serial_pr_max_age_hours"] = float(_sm.get("max_age_hours") or 0)
                 m["_serial_pr_detail"] = _sm.get("blocked_items") or []
                 if m["serial_pr_blocked"] > 0:
                     _items = m["_serial_pr_detail"]
-                    log.info(
-                        f"serial_pr_blocked: repo={_rk} count={int(m['serial_pr_blocked'])} "
-                        f"prs={_sm.get('pr_numbers') or []} "
-                        f"issues={[it.get('issue_id') for it in _items if it.get('issue_id')]} "
-                        f"reasons={sorted({it.get('reason') for it in _items if it.get('reason')})} "
-                        f"oldest_pr={_sm.get('oldest_pr') or 0} "
-                        f"oldest_age_hours={_sm.get('max_age_hours') or 0} "
-                        f"release_on_timeout={_rt_alerts.serial_pr_release_allowed()}")
+                    _age = float(_sm.get("max_age_hours") or 0)
+                    _sum_repos += 1
+                    _sum_prs += int(m["serial_pr_blocked"])
+                    if _age > _oldest_age:
+                        _oldest_age = _age
+                        _oldest_repo = _rk
+                    _fp = frozenset(
+                        (it.get("pr_number"), it.get("reason")) for it in _items)
+                    _tier = _serial_pr_age_tier(_age)
+                    _prev = _SERIAL_PR_LOG_STATE.get(_rk)
+                    _line = (f"serial_pr_blocked: repo={_rk} "
+                             f"count={int(m['serial_pr_blocked'])} "
+                             f"prs={_sm.get('pr_numbers') or []} "
+                             f"issues={[it.get('issue_id') for it in _items if it.get('issue_id')]} "
+                             f"reasons={sorted({it.get('reason') for it in _items if it.get('reason')})} "
+                             f"oldest_pr={_sm.get('oldest_pr') or 0} "
+                             f"oldest_age_hours={_age} "
+                             f"release_on_timeout={_rt_alerts.serial_pr_release_allowed()}")
+                    if _prev is not None and _tier > _prev[1]:
+                        log.warning(_line)
+                    elif _prev is None or _fp != _prev[0]:
+                        log.info(_line)
+                    _SERIAL_PR_LOG_STATE[_rk] = (_fp, _tier)
+                else:
+                    _SERIAL_PR_LOG_STATE.pop(_rk, None)
+            if _sum_repos:
+                log.info(
+                    f"serial_pr_blocked_summary: blocked_repos={_sum_repos} "
+                    f"blocked_prs={_sum_prs} oldest_repo={_oldest_repo} "
+                    f"oldest_age_hours={_oldest_age} "
+                    f"release_on_timeout={_rt_alerts.serial_pr_release_allowed()}")
+            _seen = set(_serial_metrics.keys())
+            for _stale_rk in [k for k in _SERIAL_PR_LOG_STATE if k not in _seen]:
+                _SERIAL_PR_LOG_STATE.pop(_stale_rk, None)
             for _m in out.values():
                 _m.setdefault("serial_pr_blocked", 0.0)
+                _m.setdefault("serial_pr_max_age_hours", 0.0)
                 _m.setdefault("_serial_pr_detail", [])
     except Exception as _e:
         log.warning(f"obs serial pr block metric skipped: {_e}")
@@ -1020,6 +1189,45 @@ def _resolve_open(c, rule_id: int, dim_key: str, now: datetime,
     return True
 
 
+def _scan_open_event_policy(rule: Dict[str, Any], open_evs: Dict[str, Dict[str, Any]],
+                            new_events: List[Dict[str, Any]], seen_ids: set,
+                            now: datetime, detail_fn=None) -> None:
+    name = rule["name"]
+    metric = rule["metric"]
+    thr = float(rule["threshold"])
+    for _cached in list(open_evs.values()):
+        open_ev = dict(_cached)
+        open_ev.update({"rule_name": name, "level": rule.get("level") or "user",
+                        "metric": metric, "threshold": thr,
+                        "severity": rule.get("severity") or "warning"})
+        if int(open_ev["id"]) in seen_ids:
+            continue
+        esc = _policy.escalation_due(rule, open_ev, now)
+        if esc:
+            open_ev["escalated"] = True
+            open_ev["severity"] = esc["severity"]
+            open_ev["_escalate_channels"] = esc.get("channels") or ""
+            if detail_fn:
+                open_ev["detail"] = detail_fn(open_ev.get("repo_key") or "")
+            seen_ids.add(int(open_ev["id"]))
+            new_events.append(open_ev)
+            log.info(f"obs alert escalated: rule={name} dim={open_ev['dim_key']} "
+                     f"after={esc['after_sec']}s → {esc['severity']}")
+            continue
+        renominate = False
+        if int(open_ev.get("notify_deferred") or 0) == 1:
+            renominate = (not open_ev.get("last_notified_at")) and \
+                _policy.in_notify_window(
+                    _policy.parse_notify_window(rule.get("notify_window_json")), now)
+        elif _policy.repeat_due(rule, open_ev, now):
+            renominate = True
+        if renominate:
+            if detail_fn:
+                open_ev["detail"] = detail_fn(open_ev.get("repo_key") or "")
+            seen_ids.add(int(open_ev["id"]))
+            new_events.append(open_ev)
+
+
 
 def _joint_rule_row() -> Optional[Dict[str, Any]]:
     try:
@@ -1321,6 +1529,20 @@ def fallback_scan_6h(now: Optional[datetime] = None) -> Dict[str, Any]:
     return out
 
 
+def _scan_gap_open_events(rules: List[Dict[str, Any]],
+                          open_cache: Dict[Tuple[int, str], Dict[str, Any]],
+                          new_events: List[Dict[str, Any]], seen_ids: set,
+                          now: datetime) -> None:
+    by_rule: Dict[int, Dict[str, Dict[str, Any]]] = {}
+    for (_rid, _dim), _ev in open_cache.items():
+        by_rule.setdefault(_rid, {})[_dim] = _ev
+    for r in rules:
+        if (r.get("kind") or "metric") != "gap":
+            continue
+        _scan_open_event_policy(
+            r, by_rule.get(int(r["id"]), {}), new_events, seen_ids, now)
+
+
 def evaluate_rules() -> Dict[str, Any]:
     global _joint_fallback_last_hour
     from src.kernel.owner_db import db_pair
@@ -1518,6 +1740,15 @@ def evaluate_rules() -> Dict[str, Any]:
         gap_stats = _gap.probe_all(_open_cache)
     except Exception as e:
         log.warning(f"obs gap probe failed: {e}")
+    _gap_events = gap_stats.get("events") or []
+    for _ge in _gap_events:
+        if int(_ge.get("id") or 0):
+            _seen_ids.add(int(_ge["id"]))
+    new_events.extend(_gap_events)
+    try:
+        _scan_gap_open_events(rules, _open_cache, new_events, _seen_ids, now)
+    except Exception as e:
+        log.warning(f"obs alert policy scan failed (gap): {e}")
 
     joint_stats: Dict[str, Any] = {"bucket": "", "http_5xx": 0, "lock_over": 0, "hit": False,
                                     "alert_new": 0, "ledger_new": 0, "replay": 0}
@@ -1586,16 +1817,19 @@ def _recipients_for_event(event: Dict[str, Any]) -> List[tuple]:
                     uids = _mgmt_alerts.mapped_feishu_user_ids()
     except Exception as e:
         log.warning(f"obs alert recipients lookup failed: {e}")
-        return []
+        return [], True
     out: List[tuple] = []
+    lookup_failed = False
     for uid in uids[:20]:
         try:
             oid = _get_feishu_open_id_by_user_id(uid)
-        except Exception:
-            oid = ""
+        except Exception as e:
+            lookup_failed = True
+            log.warning(f"obs alert feishu open_id lookup failed for user={uid}: {e}")
+            continue
         if oid:
             out.append((uid, oid))
-    return out
+    return out, lookup_failed
 
 
 def _mark_notified(event_ids: List[int], now_iso: str) -> None:
@@ -1615,6 +1849,22 @@ def _mark_notified(event_ids: List[int], now_iso: str) -> None:
         log.warning(f"obs mark notified failed: {e}")
 
 
+def _mark_escalated(event_ids: List[int], now_iso: str) -> None:
+    if not event_ids:
+        return
+    from src.kernel.owner_db import db_pair
+    db, db_lock = db_pair("insight")
+    try:
+        with db_lock:
+            c = db.cursor()
+            for eid in event_ids:
+                c.execute("UPDATE obs_alert_events SET escalated_at=?, updated_at=? WHERE id=?",
+                          (now_iso, now_iso, int(eid)))
+            db.commit()
+    except Exception as e:
+        log.warning(f"obs mark escalated failed: {e}")
+
+
 def _mark_deferred(event_id: int, now_iso: str) -> None:
     from src.kernel.owner_db import db_pair
     db, db_lock = db_pair("insight")
@@ -1628,16 +1878,29 @@ def _mark_deferred(event_id: int, now_iso: str) -> None:
         log.warning(f"obs mark deferred failed: {e}")
 
 
+def _mark_escalation_undeliverable(event_ids: List[int], rule_name: Any,
+                                   dim_key: Any, now_iso: str) -> None:
+    _mark_escalated(event_ids, now_iso)
+    log.info(f"obs alert escalation undeliverable: {rule_name} {dim_key}")
+
+
+def escalation_pending(rule: Dict[str, Any], ev: Dict[str, Any], now: Optional[datetime] = None) -> bool:
+    return _policy.escalation_pending(rule, ev, now)
+
+
 async def _send_event_text(rule: Dict[str, Any], ev: Dict[str, Any], text: str,
                            stats: Dict[str, int]) -> bool:
     chans = (rule.get("notify_channels") or "").strip()
     did_send = False
     if "feishu" in chans:
-        recipients = _recipients_for_event(ev)
+        recipients, lookup_failed = _recipients_for_event(ev)
+        if lookup_failed:
+            stats["failed"] += 1
         if not recipients:
-            stats["no_recipient"] += 1
-            log.info(f"obs alert feishu: 无可用收件人（仓库 {ev.get('repo_key') or 'global'} "
-                     f"无成员绑定飞书），仅记录: {text}")
+            if not lookup_failed:
+                stats["no_recipient"] += 1
+                log.info(f"obs alert feishu: 无可用收件人（仓库 {ev.get('repo_key') or 'global'} "
+                         f"无成员绑定飞书），仅记录: {text}")
         for uid, open_id in recipients:
             try:
                 from src.domains.runtime.issues_center import _resolve_user_chat_bot
@@ -1694,6 +1957,9 @@ async def notify_fired_events(events: List[Dict[str, Any]]) -> Dict[str, int]:
                         _db.commit()
                 except Exception:
                     pass
+                if ev.get("escalated"):
+                    _mark_escalation_undeliverable([int(ev["id"])], ev.get("rule_name"),
+                                                    ev.get("dim_key"), now_iso)
             continue
         if action == "defer":
             stats["deferred"] += 1
@@ -1708,11 +1974,18 @@ async def notify_fired_events(events: List[Dict[str, Any]]) -> Dict[str, int]:
             continue
 
         text = _event_text(ev, rule)
+        before_failed = int(stats.get("failed") or 0)
         did_send = await _send_event_text(rule, ev, text, stats)
         if did_send:
             log.info(f"obs alert notified: {text}")
             if int(ev.get("id") or 0):
                 _mark_notified([int(ev["id"])], now_iso)
+                if ev.get("escalated"):
+                    _mark_escalated([int(ev["id"])], now_iso)
+        elif (ev.get("escalated") and int(ev.get("id") or 0)
+              and int(stats.get("failed") or 0) <= before_failed):
+            _mark_escalation_undeliverable([int(ev["id"])], ev.get("rule_name"),
+                                            ev.get("dim_key"), now_iso)
     return stats
 
 
@@ -1728,18 +2001,30 @@ async def flush_aggregates() -> Dict[str, int]:
     now_iso = _iso(_now())
     for g in due:
         rule = _rule_by_name(g.get("rule_name") or "") or {}
+        if g.get("escalated") and g.get("escalate_channels"):
+            rule = {**rule, "notify_channels": g["escalate_channels"]}
         if not (rule.get("notify_channels") or "").strip():
-            stats["failed"] += 0
             log.info(f"obs aggregate summary (无渠道，仅记录): {_aggregate_text(g)}")
+            _mark_notified([int(x) for x in (g.get("event_ids") or [])], now_iso)
+            if g.get("escalated_ids"):
+                _mark_escalation_undeliverable([int(x) for x in g["escalated_ids"]],
+                                                g.get("rule_name"), "", now_iso)
             continue
         text = _aggregate_text(g)
         ev_like = {"repo_key": "", "repo_keys": g.get("repos") or [],
                    "rule_name": g.get("rule_name"), "level": g.get("level")}
+        before_failed = int(stats.get("failed") or 0)
         did_send = await _send_event_text(rule, ev_like, text, stats)
         stats["summaries"] += 1
         if did_send:
             log.info(f"obs aggregate notified: {text}")
         _mark_notified([int(x) for x in (g.get("event_ids") or [])], now_iso)
+        if g.get("escalated_ids"):
+            if did_send:
+                _mark_escalated([int(x) for x in g["escalated_ids"]], now_iso)
+            elif int(stats.get("failed") or 0) <= before_failed:
+                _mark_escalation_undeliverable([int(x) for x in g["escalated_ids"]],
+                                                g.get("rule_name"), "", now_iso)
     return stats
 
 
@@ -1985,6 +2270,33 @@ def list_events_all(status: str = "", limit: int = 100, repo: str = "",
     except Exception as e:
         log.warning(f"obs list_events_all failed: {e}")
     return out
+
+
+def resolve_serial_pr_events(repo_key: str) -> int:
+    """人工放行后收口该仓库的串行 PR firing 事件（Issue #6704）。返回收口条数。
+
+    覆盖 SERIAL_PR_RULE_NAMES 家族规则（明细 + 年龄分级三档）。下一轮求值指标归 0
+    也会自然 resolved，这里显式收口让放行动作立即生效（接口返回值可回显）。
+    """
+    from src.kernel.owner_db import db_pair
+    db, db_lock = db_pair("insight")
+    now_iso = _iso(_now())
+    try:
+        with db_lock:
+            c = db.cursor()
+            ph = ",".join("?" * len(SERIAL_PR_RULE_NAMES))
+            c.execute(
+                "UPDATE obs_alert_events SET status='resolved', resolved_at=?, last_seen_at=?,"
+                f" updated_at=? WHERE status='firing' AND rule_name IN ({ph}) AND repo_key=?",
+                (now_iso, now_iso, now_iso, *sorted(SERIAL_PR_RULE_NAMES), str(repo_key or "")))
+            n = int(getattr(c, "rowcount", 0) or 0)
+            db.commit()
+        if n:
+            log.info(f"serial pr release: resolved {n} firing events repo={repo_key}")
+        return n
+    except Exception as e:
+        log.warning(f"serial pr release: resolve events failed repo={repo_key}: {e}")
+        return 0
 
 
 def silence_event(event_id: int, minutes: int, user: Dict[str, Any]) -> bool:

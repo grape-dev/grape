@@ -86,15 +86,28 @@ def default_is_base_table(c, tbl: str) -> bool:
         return True
 
 
+def _fetch_all(cursor, stmt: str, params=None) -> list:
+    """执行并取全部行。
+
+    sqlite3 / mysql_compat 的 ``execute`` 返回游标本身，pymysql 返回受影响行数——
+    两者都要支持，否则裸 MySQL 游标上 ``execute(...).fetchall()`` 抛 AttributeError
+    被上层吞掉，表被误判为「不存在」。
+    """
+    ret = cursor.execute(stmt) if params is None else cursor.execute(stmt, params)
+    owner = ret if hasattr(ret, "fetchall") else cursor
+    return list(owner.fetchall() or [])
+
+
 def table_info_rows(c, table: str) -> list:
     try:
-        rows = c.execute(f"PRAGMA table_info({table})").fetchall() or []
+        rows = _fetch_all(c, f"PRAGMA table_info({table})")
         if rows:
             return list(rows)
     except Exception:
         pass
     try:
-        rows = c.execute(
+        return _fetch_all(
+            c,
             "SELECT ORDINAL_POSITION-1, COLUMN_NAME, COLUMN_TYPE, "
             "IF(IS_NULLABLE='NO',1,0), COLUMN_DEFAULT, IF(COLUMN_KEY='PRI',1,0) "
             "FROM information_schema.columns WHERE TABLE_SCHEMA=DATABASE() "
@@ -110,8 +123,79 @@ def table_columns(c, table: str) -> list:
     return [str(r[1]) for r in table_info_rows(c, table)]
 
 
+_TABLE_IDENT_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+
+
+def table_columns_probe(c, table: str) -> "tuple[set[str], str]":
+    """表的列集合探测（双方言；``(columns, error)``）。
+
+    与 ``table_columns`` 的区别：探测自身失败（驱动/权限/方言异常）返回
+    ``error != ""``——调用方必须与「真无列」区分，不得把探不到伪装成缺列
+    （Issue #6605 口径：域读路径守卫与 db_setup 的探列先例同语义）。
+    ``columns`` 为空集且 ``error == ""`` = 表/列确实不存在（1146 类漂移）。
+    """
+    if not _TABLE_IDENT_RE.match(str(table or "")):
+        return set(), f"illegal table identifier: {table!r}"
+    try:
+        rows = None
+        try:
+            rows = c.execute(f"PRAGMA table_info({table})").fetchall()
+        except Exception:
+            rows = None
+        if rows is not None:
+            return {str(r[1]) for r in (rows or [])}, ""
+        rows = c.execute(
+            "SELECT COLUMN_NAME FROM information_schema.columns "
+            f"WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='{table}'").fetchall() or []
+        return {str(r[0]) for r in rows}, ""
+    except Exception as e:
+        return set(), str(e)
+
+
 def table_exists(c, table: str) -> bool:
     return bool(table_info_rows(c, table))
+
+
+_DECLARED_DEFAULT_RE = re.compile(r"^\s*([`\"\w]+)\s+\w[\w()]*.*?\bDEFAULT\b", re.I)
+
+
+def declared_default_columns(ddl: str) -> list:
+    """源 DDL 中声明了 DEFAULT 的列名（逐行解析列定义，剥掉行尾 `--` 注释）。"""
+    names = []
+    for raw in (ddl or "").splitlines():
+        line = raw.split("--", 1)[0]
+        m = _DECLARED_DEFAULT_RE.match(line)
+        if m:
+            names.append(m.group(1).strip("`\""))
+    return names
+
+
+def warn_missing_declared_defaults(c, table: str, ddl: str, remediation: str = "",
+                                   mysql_backend: Optional[bool] = None) -> list:
+    """自检：源 DDL 声明了默认值的 NOT NULL 列，在 MySQL 上 COLUMN_DEFAULT 为 NULL。
+
+    这种漂移让省略该列的 INSERT 在严格模式报 1364，业务侧只看到 500；建表 DDL 是
+    `CREATE TABLE IF NOT EXISTS`，表已存在时不会自愈，只有迁移能补。SQLite 默认值随建表
+    落库、列上不可能「声明了却丢失」，故只对 MySQL 检查。探测失败（表/列不在本库）不报。
+
+    返回缺失列名（便于调用方/CI 断言）。
+    """
+    if not (default_mysql_backend() if mysql_backend is None else mysql_backend):
+        return []
+    rows = table_info_rows(c, table) or []
+    if not rows:
+        return []
+    by_name = {row[1]: row for row in rows}
+    missing = [
+        col for col in declared_default_columns(ddl)
+        if col in by_name and by_name[col][3] and by_name[col][4] is None
+    ]
+    if missing:
+        log.warning(
+            "schema self-check: %s 列在 MySQL 上有 NOT NULL 但无默认值（源 DDL 有默认值）：%s"
+            " → 省略该列的 INSERT 会 1364；修复：%s",
+            table, ",".join(missing), remediation or "执行对应迁移回填默认值")
+    return missing
 
 
 def ensure_column(

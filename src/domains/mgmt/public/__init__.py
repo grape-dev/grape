@@ -22,6 +22,7 @@ from src.domains.mgmt.autopilot_state import (
 from typing import Any
 
 from src.kernel import db_registry
+from src.kernel.ddl_safety import table_columns_probe as _table_columns_probe
 
 from src.domains.mgmt.sandbox_templates import (  # noqa: E402
     bind_manual_sandbox_template_binding,
@@ -2535,8 +2536,40 @@ _ANY_QUERIES: dict[str, str] = {
         "UPDATE user_feedback SET issue_url='', conversion_state='throttled', "
         "handler_name=?, handler_remark=?, handled_at=? "
         "WHERE id=? AND (issue_url='' OR issue_url LIKE ?)"),
+    # Issue #7518：单已落地上游但回读内容被字符集降级（CJK → '?'）。写回单号阻止下轮
+    # 重复建单，标 conversion_state='integrity_failed' 使该行退出待转换队列并留库可查，
+    # handler_remark 记录回读证据。
+    "feedback_mark_integrity_failed": (
+        "UPDATE user_feedback SET issue_url=?, issue_number=?, converted_at=?, "
+        "conversion_state='integrity_failed', handler_name=?, handler_remark=?, handled_at=? "
+        "WHERE id=? AND (issue_url='' OR issue_url LIKE ?)"),
+    # 指纹落库（排障/统计用；不影响入选口径）。
     "feedback_set_defect_fp": (
         "UPDATE user_feedback SET defect_fp=? WHERE id=?"),
+    # ── Issue #7527：历史/批量反馈 issue_url 回填 ─────────────────────────
+    # 只挑「有单号、无链接」的历史行；读取清单供回填脚本生成审计计划。
+    "feedback_issue_url_backfill_rows": (
+        "SELECT id, repo_key, issue_number, issue_url FROM user_feedback "
+        "WHERE is_deleted=0 AND COALESCE(issue_url,'')='' "
+        "AND COALESCE(issue_number,'')!='' ORDER BY id"),
+    # 按 fid 取行：`--feedback-link` 可按 id 回填无单号的历史行（Issue #7527 P1）。
+    "feedback_issue_url_backfill_row_by_id": (
+        "SELECT id, repo_key, issue_number, issue_url FROM user_feedback "
+        "WHERE id=? AND is_deleted=0"),
+    # 回填写入口：守卫 `issue_url=''`，已填写的行不被覆盖（幂等/可重跑）。
+    "feedback_set_issue_url_locked": (
+        "UPDATE user_feedback SET issue_url=?, issue_number=? "
+        "WHERE id=? AND is_deleted=0 AND COALESCE(issue_url,'')=''"),
+    # 回滚取旧值 / 回滚写入（审计脚本用）。
+    "feedback_issue_link_pair_row": (
+        "SELECT issue_url, issue_number FROM user_feedback WHERE id=?"),
+    "feedback_restore_issue_link": (
+        "UPDATE user_feedback SET issue_url=?, issue_number=? WHERE id=?"),
+    # ── 登录白名单（kernel/config.py 的登录判定；login_whitelist 归 mgmt）────────
+    # 原实现在 kernel 里用进程主库游标直发：三库拓扑下进程库没有 login_whitelist
+    # （无视图 → 1146），被 `_is_login_whitelist_enabled` / `is_user_allowed` 的
+    # except 吞成「默认关闭」/「降级文件」，白名单开关在独立部署下整体失效。
+    # 列序（COUNT(*) / 常量 1）、谓词、LOWER() 大小写口径逐字照抄。
     "login_whitelist_count": "SELECT COUNT(*) FROM login_whitelist",
     "login_whitelist_row_match": (
         "SELECT 1 FROM login_whitelist WHERE provider=? AND LOWER(username)=LOWER(?)"),
@@ -2906,10 +2939,49 @@ def clear_autopilot_failure_state_any(task_id, next_run_at, updated_at) -> int:
 
 
 
+_legacy_column_state: dict = {}
+_legacy_column_warned: set = set()
+
+
+def reset_legacy_column_probe() -> None:
+    """清空 legacy 列探测缓存与告警去重状态（测试/运维复检用；无外部副作用）。"""
+    _legacy_column_state.clear()
+    _legacy_column_warned.clear()
+
+
+def _legacy_column_present(column: str) -> bool:
+    """managed_repos 是否有该物理列（每进程每列探测一次；探测失败 fail-open）。
+
+    漂移库上视图快照过期/新装库无列时，legacy 回落 SQL 是必然报错/必然空的噪声
+    （rc miss 后逐请求刷 ``historical column fallback hit``）——列不在位即不发 SQL。
+    探列自身失败返回 True（不拦截，保持既有行为）。
+    """
+    if column in _legacy_column_state:
+        return _legacy_column_state[column]
+    present = True
+    try:
+        with _any_cursor() as c:
+            cols, probe_error = _table_columns_probe(c, "managed_repos")
+            present = True if probe_error else column in cols
+    except Exception:
+        present = True
+    _legacy_column_state[column] = present
+    return present
+
+
 def repo_bot_token_from_legacy_column_any(repo_key: str, column: str) -> str:
     name = _REPO_TOKEN_COLUMN_QUERIES.get(column)
     if name is None:
         raise KeyError(f"unsupported managed_repos token column: {column}")
+    if not _legacy_column_present(column):
+        if column not in _legacy_column_warned:
+            _legacy_column_warned.add(column)
+            log.warning(
+                "mgmt: managed_repos 缺物理列 %s——legacy bot token 回落分支跳过"
+                "（不发 SQL，返回空）；修复：确认 owner 库列在位后执行 "
+                "python3 scripts/domain_view_freshness.py --repair 重建跨域视图并重启进程",
+                column)
+        return ""
     row = read_one_any(name, (repo_key,))
     return str(row[0]) if row and row[0] else ""
 
@@ -3144,6 +3216,54 @@ def plugin_registry_readable() -> bool:
     return True
 
 
+def plugin_call_logs_insert(rows: list) -> int:
+    from src.domains.mgmt.plugins import audit as _impl
+
+    return _impl.insert_call_logs(rows)
+
+
+def plugin_call_logs_page(where_sql: str, params: list, limit: int, offset: int) -> tuple:
+    from src.domains.mgmt.plugins import audit as _impl
+
+    return _impl.page_call_logs(where_sql, params, limit, offset)
+
+
+def plugin_call_log_facets(where_sql: str, params: list) -> dict:
+    from src.domains.mgmt.plugins import audit as _impl
+
+    return _impl.call_log_facets(where_sql, params)
+
+
+def plugin_call_logs_aggregate(where_sql: str, params: list, want_last_called: bool) -> list:
+    from src.domains.mgmt.plugins import audit as _impl
+
+    return _impl.aggregate_call_logs(where_sql, params, want_last_called)
+
+
+def plugin_call_log_series(where_sql: str, params: list) -> list:
+    from src.domains.mgmt.plugins import audit as _impl
+
+    return _impl.call_log_series_rows(where_sql, params)
+
+
+def plugin_call_runtime_counts(runtime_id: int, start: str) -> tuple:
+    from src.domains.mgmt.plugins import audit as _impl
+
+    return _impl.runtime_call_counts(runtime_id, start)
+
+
+def plugin_call_logs_cleanup(cutoff: str) -> int:
+    from src.domains.mgmt.plugins import audit as _impl
+
+    return _impl.cleanup_call_logs(cutoff)
+
+
+def plugin_registry_rows() -> list:
+    from src.domains.mgmt.plugins import audit as _impl
+
+    return _impl.plugin_registry_rows()
+
+
 def sandbox_provider_by_id(provider_id: str) -> dict:
     pid = str(provider_id or "").strip()
     if not pid:
@@ -3164,32 +3284,18 @@ def sandbox_provider_by_id(provider_id: str) -> dict:
 
 
 def sandbox_provider_by_credential(credential_id: int) -> tuple:
-    with db_registry.cursor_for("mgmt") as c:
-        try:
-            c.execute("SELECT provider_id FROM grape_t_sandbox_provider_workers "
-                      "WHERE credential_id=? LIMIT 1", (credential_id,))
-            _m = c.fetchone()
-        except Exception:
-            _m = None
-        _pid = str(_m[0]) if _m else ""
-        if _pid:
-            c.execute("SELECT id, api_key_enc, extra_config FROM grape_t_sandbox_provider_config "
-                      "WHERE id=?", (_pid,))
-        else:
-            c.execute("SELECT id, api_key_enc, extra_config FROM grape_t_sandbox_provider_config "
-                      "WHERE runtime_credential_id=?", (credential_id,))
+    """按 runtime_credential_id 取 (id, api_key_enc, extra_config)；无行返回 ()。"""
+    with _any_cursor() as c:
+        c.execute("SELECT id, api_key_enc, extra_config FROM grape_t_sandbox_provider_config "
+                  "WHERE runtime_credential_id=?", (credential_id,))
         row = c.fetchone()
         return tuple(row) if row else ()
 
 
 def sandbox_provider_ids_by_credential(credential_id: int) -> list[str]:
-    with db_registry.cursor_for("mgmt") as c:
-        try:
-            c.execute("SELECT provider_id FROM grape_t_sandbox_provider_workers "
-                      "WHERE credential_id=?", (credential_id,))
-            ids = [str(r[0]) for r in c.fetchall()]
-        except Exception:
-            ids = []
+    """该凭据关联的 provider id 列表（吊销前的在制动静检查用）。"""
+    ids: list[str] = []
+    with _any_cursor() as c:
         c.execute("SELECT id FROM grape_t_sandbox_provider_config WHERE runtime_credential_id=?",
                   (credential_id,))
         for r in c.fetchall():
@@ -3256,6 +3362,18 @@ def sandbox_providers_by_credential(credential_id: int) -> list[tuple]:
         return [tuple(r) for r in c.fetchall()]
 
 
+def sandbox_provider_credential_config(credential_id) -> list[tuple]:
+    """查启用中的沙箱 provider 配置行（凭据侧列由调用方本域再查）。
+
+    原 SQL 把它和 runtime_credentials LEFT JOIN 在一起（跨库）；凭据侧列由调用方本域再查。
+    """
+    with _any_cursor() as c:
+        c.execute("SELECT id, platform, endpoint, api_key_enc, extra_config, max_sandboxes "
+                  "FROM grape_t_sandbox_provider_config "
+                  "WHERE enabled=1 AND runtime_credential_id=?", (credential_id,))
+        return [tuple(r) for r in c.fetchall()]
+
+
 def usernames_by_ids(user_ids) -> dict:
     keys = [str(x) for x in (user_ids or []) if str(x or "").strip()]
     if not keys:
@@ -3299,7 +3417,7 @@ def sandbox_provider_credential_ids(provider_ids) -> dict:
     if not keys:
         return {}
     ph = ",".join(["?"] * len(keys))
-    with db_registry.cursor_for("mgmt") as c:
+    with _any_cursor() as c:
         c.execute(f"SELECT id, runtime_credential_id FROM grape_t_sandbox_provider_config "
                   f"WHERE id IN ({ph})", tuple(keys))
         return {r[0]: (r[1] or 0) for r in c.fetchall()}
@@ -3332,7 +3450,8 @@ def runtime_credential_external_references(credential_ids) -> dict:
 
 
 def sandbox_providers_all() -> list[tuple]:
-    with db_registry.cursor_for("mgmt") as c:
+    """(id, platform, max_sandboxes) —— 全部启用 Provider（看板展示 active/max）。"""
+    with _any_cursor() as c:
         c.execute("SELECT id, platform, max_sandboxes FROM grape_t_sandbox_provider_config "
                   "WHERE enabled=1")
         return [tuple(r) for r in c.fetchall()]
@@ -3348,18 +3467,25 @@ def sandbox_provider_id_by_platform(platform: str) -> str:
 
 
 def sandbox_provider_platform(provider_id: str) -> str:
-    with db_registry.cursor_for("mgmt") as c:
+    """provider 的 platform 键（沙箱杀灭时用来查后端工厂）。"""
+    with _any_cursor() as c:
         c.execute("SELECT platform FROM grape_t_sandbox_provider_config WHERE id=?", (provider_id,))
         row = c.fetchone()
         return str(row[0] or "") if row else ""
 
 
 def sandbox_provider_uid(provider_id: str) -> str:
-    with db_registry.cursor_for("mgmt") as c:
+    """provider 的终身稳定键 provider_uid（Issue #5432 生命周期事件跨库对账用）。
+
+    入参是行内 provider_id（A12 主键），只作本行锚定；返回 provider_uid
+    （UUIDv4 创建时一次性生成、终身不变）。旧库缺 provider_uid 列时回退空串——
+    调用侧按空 uid 落库，不阻断事件采集。
+    """
+    with _any_cursor() as c:
         try:
             c.execute("SELECT provider_uid FROM grape_t_sandbox_provider_config "
                       "WHERE id=?", (provider_id,))
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - 迁移前旧库缺列，回退空 uid
             _msg = str(e).lower()
             if "unknown column" in _msg or "no such column" in _msg:
                 return ""
@@ -3370,7 +3496,11 @@ def sandbox_provider_uid(provider_id: str) -> str:
 
 
 def sandbox_provider_credential_id(provider_id: str) -> int:
-    with db_registry.cursor_for("mgmt") as c:
+    """provider 关联的 runtime_credential_id（0 = 未关联）。
+
+    LLM 凭据路由要按 provider 的凭据 scope 决定走仓库级还是用户级凭据。
+    """
+    with _any_cursor() as c:
         c.execute("SELECT runtime_credential_id FROM grape_t_sandbox_provider_config WHERE id=?",
                   (provider_id,))
         row = c.fetchone()
@@ -3378,7 +3508,8 @@ def sandbox_provider_credential_id(provider_id: str) -> int:
 
 
 def sandbox_provider_endpoint(provider_id: str) -> str:
-    with db_registry.cursor_for("mgmt") as c:
+    """provider 当前 endpoint（空值不覆盖语义要用它）。"""
+    with _any_cursor() as c:
         c.execute("SELECT endpoint FROM grape_t_sandbox_provider_config WHERE id=?", (provider_id,))
         row = c.fetchone()
         return str(row[0] or "") if row else ""
@@ -3387,7 +3518,7 @@ def sandbox_provider_endpoint(provider_id: str) -> str:
 def sandbox_provider_kill_config(provider_id: str) -> dict:
     import json as _json
 
-    with db_registry.cursor_for("mgmt") as c:
+    with _any_cursor() as c:
         c.execute("SELECT platform, endpoint, api_key_enc, extra_config, id, max_sandboxes "
                   "FROM grape_t_sandbox_provider_config WHERE id=?", (provider_id,))
         row = c.fetchone()
@@ -3499,7 +3630,7 @@ def requeue_provider_validation(provider_id: str, credential_id: int = 0,
 def insert_sandbox_provider(provider_id: str, platform: str, endpoint: str, api_key_enc: str,
                             extra_config: str, enabled: int, max_sandboxes: int,
                             updated_by: str, runtime_credential_id: int) -> int:
-    with db_registry.cursor_for("mgmt", write=True) as c:
+    with _any_cursor(write=True) as c:
         c.execute("INSERT INTO grape_t_sandbox_provider_config (id, platform, endpoint, api_key_enc, "
                   "extra_config, enabled, max_sandboxes, updated_by, runtime_credential_id) "
                   "VALUES (?,?,?,?,?,?,?,?,?)",
@@ -3509,7 +3640,8 @@ def insert_sandbox_provider(provider_id: str, platform: str, endpoint: str, api_
 
 
 def sandbox_template_id(provider_id: str, template_id: str) -> str:
-    with db_registry.cursor_for("mgmt") as c:
+    """(provider, template_id) 对应的行 id；不存在返回空串。"""
+    with _any_cursor() as c:
         c.execute("SELECT id FROM grape_t_sandbox_templates WHERE provider_id=? AND template_id=?",
                   (provider_id, template_id))
         row = c.fetchone()
@@ -3518,21 +3650,19 @@ def sandbox_template_id(provider_id: str, template_id: str) -> str:
 
 def insert_sandbox_template(row_id: str, name: str, provider_id: str, template_id: str,
                             alias: str, description: str, enabled: int,
-                            created_by: str, now_iso: str, template_uid: str = "",
-                            review_status: str = "draft",
+                            created_by: str, now_iso: str,
+                            review_status: str = "published",
                             source_status: str = "unknown",
                             source: str = "manual",
-                            visibility: str = "global") -> int:
-    if not template_uid:
-        from src.kernel.sandbox_uid import new_row_uid
-        template_uid = new_row_uid()
-    with db_registry.cursor_for("mgmt", write=True) as c:
+                            visibility: str = "global",
+                            template_uid: str = "") -> int:
+    with _any_cursor(write=True) as c:
         c.execute("INSERT INTO grape_t_sandbox_templates (id, name, provider_id, template_id, alias, "
                   "description, enabled, source, review_status, visibility, source_status, "
                   "template_uid, created_by, created_at, updated_at) "
                   "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                   (row_id, name, provider_id, template_id, alias, description, enabled,
-                   source, review_status, visibility, source_status, template_uid,
+                   source, review_status, visibility, source_status, template_uid or None,
                    created_by, now_iso, now_iso))
         return int(c.rowcount or 0)
 
@@ -3574,11 +3704,126 @@ def update_sandbox_template_scan(provider_id: str, template_id: str, *, name: st
 
 
 def sandbox_template_row(provider_id: str, template_id: str) -> tuple:
-    with db_registry.cursor_for("mgmt") as c:
+    """(id, enabled) —— 探测上报要按启用态决定 binding 走向。"""
+    with _any_cursor() as c:
         c.execute("SELECT id, enabled FROM grape_t_sandbox_templates "
                   "WHERE provider_id=? AND template_id=?", (provider_id, template_id))
         row = c.fetchone()
         return tuple(row) if row else ()
+
+
+def sandbox_templates_for_backfill() -> list[tuple]:
+    with db_registry.cursor_for("mgmt") as c:
+        c.execute("SELECT provider_id, template_id, name FROM grape_t_sandbox_templates")
+        return [tuple(r) for r in (c.fetchall() or [])]
+
+
+def sandbox_template_ready(provider_id: str, engine_type: str = "",
+                           template_id: str = "") -> tuple:
+    _pid = str(provider_id or "").strip()
+    _tid = str(template_id or "").strip()
+    _engine = str(engine_type or "").strip()
+    if not _pid or not _tid:
+        return (True, "no_template_scope")
+    try:
+        with db_registry.cursor_for("mgmt") as c:
+            try:
+                c.execute("SELECT id, enabled, COALESCE(last_check_status,''), "
+                          "COALESCE(missing_since,'') FROM grape_t_sandbox_templates "
+                          "WHERE provider_id=? AND template_id=?", (_pid, _tid))
+                row = c.fetchone()
+            except Exception:
+                c.execute("SELECT id, enabled, COALESCE(last_check_status,'') "
+                          "FROM grape_t_sandbox_templates "
+                          "WHERE provider_id=? AND template_id=?", (_pid, _tid))
+                _r = c.fetchone()
+                row = (_r[0], _r[1], _r[2], "") if _r else None
+            if not row:
+                return (False, "template_not_registered")
+            _row_id, _enabled, _status, _missing = (
+                str(row[0] or ""), row[1], str(row[2] or "").lower(), str(row[3] or ""))
+            if not int(_enabled or 0):
+                return (False, "template_disabled")
+            if _status not in ("", "ok", "ready"):
+                return (False, f"template_{_status or 'unverified'}")
+            if _missing:
+                return (False, "template_missing")
+            try:
+                c.execute("SELECT template_id, status FROM grape_t_engine_template_binding "
+                          "WHERE provider_id=? AND engine_type=?", (_pid, _engine))
+                _bindings = c.fetchall() or []
+            except Exception as _be:
+                _bindings = []
+                log.warning(f"sandbox_template_ready: binding probe failed "
+                            f"(provider={_pid} engine={_engine or '-'}): {_be}")
+            if _bindings:
+                _active = [b for b in _bindings
+                           if str(b[1] or "").strip().lower() in (
+                               "active", "enabled", "1", "detected", "manual")]
+                if not any(str(b[0] or "") == _row_id for b in _active):
+                    return (False, "binding_disabled")
+            return (True, "ready")
+    except Exception as e:
+        log.warning(f"sandbox_template_ready probe failed "
+                    f"(provider={_pid} template={_tid}): {e}")
+        return (True, "probe_failed")
+
+
+def sandbox_template_unavailable(provider_id: str, template_id: str, error: str = "") -> int:
+    from datetime import datetime, timezone
+    _pid = str(provider_id or "").strip()
+    _tid = str(template_id or "").strip()
+    if not _pid or not _tid:
+        return 0
+    _now = datetime.now(timezone.utc).isoformat()
+    _n = 0
+    try:
+        with db_registry.cursor_for("mgmt", write=True) as c:
+            _row = None
+            try:
+                c.execute("SELECT id FROM grape_t_sandbox_templates "
+                          "WHERE provider_id=%s AND template_id=%s", (_pid, _tid))
+                _row = c.fetchone()
+            except Exception:
+                _row = None
+            try:
+                c.execute(
+                    "UPDATE grape_t_sandbox_templates SET enabled=0, "
+                    "last_check_status='not_found', last_check_error=%s, "
+                    "last_check_at=%s, missing_since=%s, updated_at=%s "
+                    "WHERE provider_id=%s AND template_id=%s",
+                    (str(error or "template not found on platform")[:500], _now, _now,
+                     _now, _pid, _tid))
+            except Exception:
+                c.execute(
+                    "UPDATE grape_t_sandbox_templates SET enabled=0, "
+                    "last_check_status='not_found', last_check_error=%s, "
+                    "last_check_at=%s, updated_at=%s "
+                    "WHERE provider_id=%s AND template_id=%s",
+                    (str(error or "template not found on platform")[:500], _now, _now,
+                     _pid, _tid))
+            _n += int(c.rowcount or 0)
+            if _row and _row[0]:
+                c.execute(
+                    "UPDATE grape_t_engine_template_binding SET status='disabled', "
+                    "updated_at=%s WHERE provider_id=%s AND template_id=%s "
+                    "AND status<>'disabled'", (_now, _pid, str(_row[0])))
+                _n += int(c.rowcount or 0)
+    except Exception as e:
+        log.warning(f"sandbox_template_unavailable converge failed "
+                    f"(provider={_pid} template={_tid}): {e}")
+        return 0
+    log.warning(f"sandbox_template_unavailable: provider={_pid} template={_tid} "
+                f"rows={_n} error={(str(error or ''))[:200]}")
+    return _n
+
+
+def sandbox_template_candidates(engine_like: str) -> list[tuple]:
+    with db_registry.cursor("mgmt") as c:
+        c.execute("SELECT template_id, provider_id, engines, updated_at FROM grape_t_sandbox_templates "
+                  "WHERE engines LIKE %s AND enabled=1 AND last_check_status='ok'",
+                  (engine_like,))
+        return [tuple(r) for r in c.fetchall()]
 
 
 def channel_access_token(grape_user_id: str, provider: str) -> str:
@@ -3711,6 +3956,14 @@ def purge_task_proxy_tokens(task_id: str) -> int:
 
 
 def active_account_id_by_username(username: str) -> str:
+    """status=1 的账号 id（D105 后 id 域为 UUID 字符串，按字符串返回）；无行返回空串。
+
+    [D105 修复 2026-12-02] 原实现 `int((row or [0])[0] or 0)` 在 uuid 主键下抛
+    ValueError("invalid literal for int()")——whoami（routes/runtime.py:755）的
+    owner 解析每次都走 except，控制台日志被 "owner id resolution failed" 刷屏。
+    调用方（runtime.py:752）只做 `or None` 真值判定 + `str()` 落 owner_id，空串
+    语义与原 0 哨兵等价。
+    """
     with _any_cursor() as c:
         c.execute("SELECT id FROM grape_accounts WHERE username=? AND status=1 LIMIT 1", (username,))
         row = c.fetchone()
@@ -3719,9 +3972,10 @@ def active_account_id_by_username(username: str) -> str:
 
 
 def sandbox_provider_owned_by(provider_id: str, credential_id: int) -> bool:
-    with db_registry.cursor("mgmt") as c:
+    """provider 是否属于该凭据（worker 上报越权校验）。"""
+    with _any_cursor() as c:
         c.execute("SELECT 1 FROM grape_t_sandbox_provider_config "
-                  "WHERE id=%s AND runtime_credential_id=%s", (provider_id, credential_id))
+                  "WHERE id=? AND runtime_credential_id=?", (provider_id, credential_id))
         return c.fetchone() is not None
 
 
@@ -3729,7 +3983,7 @@ def sandbox_provider_capacity_config(provider_id: str) -> dict:
     pid = str(provider_id or "").strip()
     if not pid:
         return {"max": 0, "enabled": False, "configured": False}
-    with db_registry.cursor("mgmt") as c:
+    with _any_cursor() as c:
         c.execute("SELECT max_sandboxes, enabled FROM grape_t_sandbox_provider_config "
                   "WHERE id=?", (pid,))
         row = c.fetchone()
@@ -3747,7 +4001,7 @@ def sandbox_provider_max_sandboxes(provider_id: str) -> int:
 
 def sandbox_provider_capacity_rows(provider_ids=None) -> list[tuple]:
     keys = [str(x) for x in (provider_ids or []) if str(x or "").strip()]
-    with db_registry.cursor("mgmt") as c:
+    with _any_cursor() as c:
         if keys:
             ph = ",".join(["?"] * len(keys))
             c.execute("SELECT id, platform, max_sandboxes FROM grape_t_sandbox_provider_config "
@@ -3763,129 +4017,24 @@ def sandbox_provider_validation_states(provider_ids) -> dict:
     return read_states(provider_ids)
 
 
-def sandbox_templates_for_backfill() -> list[tuple]:
-    with db_registry.cursor_for("mgmt") as c:
-        c.execute("SELECT provider_id, template_id, name FROM grape_t_sandbox_templates")
-        return [tuple(r) for r in (c.fetchall() or [])]
+def sandbox_templates_for_engine(engine_like: str) -> list[tuple]:
+    """查引擎可用的沙箱模板（按优先级排序）。
 
-
-def sandbox_template_ready(provider_id: str, engine_type: str = "",
-                           template_id: str = "") -> tuple:
-    _pid = str(provider_id or "").strip()
-    _tid = str(template_id or "").strip()
-    _engine = str(engine_type or "").strip()
-    if not _pid or not _tid:
-        return (True, "no_template_scope")
-    try:
-        with db_registry.cursor_for("mgmt") as c:
-            try:
-                c.execute("SELECT id, enabled, COALESCE(last_check_status,''), "
-                          "COALESCE(missing_since,'') FROM grape_t_sandbox_templates "
-                          "WHERE provider_id=? AND template_id=?", (_pid, _tid))
-                row = c.fetchone()
-            except Exception:
-                c.execute("SELECT id, enabled, COALESCE(last_check_status,'') "
-                          "FROM grape_t_sandbox_templates "
-                          "WHERE provider_id=? AND template_id=?", (_pid, _tid))
-                _r = c.fetchone()
-                row = (_r[0], _r[1], _r[2], "") if _r else None
-            if not row:
-                return (False, "template_not_registered")
-            _row_id, _enabled, _status, _missing = (
-                str(row[0] or ""), row[1], str(row[2] or "").lower(), str(row[3] or ""))
-            if not int(_enabled or 0):
-                return (False, "template_disabled")
-            if _status not in ("", "ok", "ready"):
-                return (False, f"template_{_status or 'unverified'}")
-            if _missing:
-                return (False, "template_missing")
-            try:
-                c.execute("SELECT template_id, status FROM grape_t_engine_template_binding "
-                          "WHERE provider_id=? AND engine_type=?", (_pid, _engine))
-                _bindings = c.fetchall() or []
-            except Exception as _be:
-                _bindings = []
-                log.warning(f"sandbox_template_ready: binding probe failed "
-                            f"(provider={_pid} engine={_engine or '-'}): {_be}")
-            if _bindings:
-                _active = [b for b in _bindings
-                           if str(b[1] or "").strip().lower() in (
-                               "active", "enabled", "1", "detected", "manual")]
-                if not any(str(b[0] or "") == _row_id for b in _active):
-                    return (False, "binding_disabled")
-            return (True, "ready")
-    except Exception as e:
-        log.warning(f"sandbox_template_ready probe failed "
-                    f"(provider={_pid} template={_tid}): {e}")
-        return (True, "probe_failed")
-
-
-def sandbox_template_unavailable(provider_id: str, template_id: str, error: str = "") -> int:
-    from datetime import datetime, timezone
-    _pid = str(provider_id or "").strip()
-    _tid = str(template_id or "").strip()
-    if not _pid or not _tid:
-        return 0
-    _now = datetime.now(timezone.utc).isoformat()
-    _n = 0
-    try:
-        with db_registry.cursor_for("mgmt", write=True) as c:
-            _row = None
-            try:
-                c.execute("SELECT id FROM grape_t_sandbox_templates "
-                          "WHERE provider_id=%s AND template_id=%s", (_pid, _tid))
-                _row = c.fetchone()
-            except Exception:
-                _row = None
-            try:
-                c.execute(
-                    "UPDATE grape_t_sandbox_templates SET enabled=0, "
-                    "last_check_status='not_found', last_check_error=%s, "
-                    "last_check_at=%s, missing_since=%s, updated_at=%s "
-                    "WHERE provider_id=%s AND template_id=%s",
-                    (str(error or "template not found on platform")[:500], _now, _now,
-                     _now, _pid, _tid))
-            except Exception:
-                c.execute(
-                    "UPDATE grape_t_sandbox_templates SET enabled=0, "
-                    "last_check_status='not_found', last_check_error=%s, "
-                    "last_check_at=%s, updated_at=%s "
-                    "WHERE provider_id=%s AND template_id=%s",
-                    (str(error or "template not found on platform")[:500], _now, _now,
-                     _pid, _tid))
-            _n += int(c.rowcount or 0)
-            if _row and _row[0]:
-                c.execute(
-                    "UPDATE grape_t_engine_template_binding SET status='disabled', "
-                    "updated_at=%s WHERE provider_id=%s AND template_id=%s "
-                    "AND status<>'disabled'", (_now, _pid, str(_row[0])))
-                _n += int(c.rowcount or 0)
-    except Exception as e:
-        log.warning(f"sandbox_template_unavailable converge failed "
-                    f"(provider={_pid} template={_tid}): {e}")
-        return 0
-    log.warning(f"sandbox_template_unavailable: provider={_pid} template={_tid} "
-                f"rows={_n} error={(str(error or ''))[:200]}")
-    return _n
-
-
-def engine_provider_template(runtime_id) -> tuple:
-    from src.domains.contracts.sandbox_jobs_contract import engine_provider_template as _impl
-
-    return tuple(_impl(runtime_id) or ("", "", ""))
-
-
-def sandbox_template_candidates(engine_like: str) -> list[tuple]:
-    with db_registry.cursor("mgmt") as c:
+    原 SQL 在库里用 ORDER BY CASE provider ... 做优先级排序（依赖调用方传入的
+    platform 顺序）。跨库后排序挪到调用方 Python 侧做，这里只取候选集。
+    平台名由调用方经 ``sandbox_provider_platform(provider_id)`` 解析。
+    """
+    with _any_cursor() as c:
         c.execute("SELECT template_id, provider_id, engines, updated_at FROM grape_t_sandbox_templates "
-                  "WHERE engines LIKE %s AND enabled=1 AND last_check_status='ok'",
+                  "WHERE engines LIKE ? AND enabled=1 AND last_check_status='ok'",
                   (engine_like,))
         return [tuple(r) for r in c.fetchall()]
 
 
 def sandbox_template_provider_of(template_id: str) -> tuple:
-    with db_registry.cursor("mgmt") as c:
-        c.execute("SELECT template_id, provider_id FROM grape_t_sandbox_templates WHERE template_id=%s",
+    """template_id → (template_id, provider_id)，执行链解析模板归属用。"""
+    with _any_cursor() as c:
+        c.execute("SELECT template_id, provider_id FROM grape_t_sandbox_templates WHERE template_id=?",
                   (template_id,))
         row = c.fetchone()
         return tuple(row) if row else ()
@@ -6080,6 +6229,30 @@ def feedback_mark_throttled(row_ids, claim_prefix: str, handler: str = "feedback
     return done
 
 
+def feedback_mark_integrity_failed(items, claim_prefix: str,
+                                   handler: str = "utf8-integrity",
+                                   remark: str = "") -> int:
+    """单已落地但回读内容被降级：回写单号并标记 `conversion_state='integrity_failed'`。
+
+    `items` 为 `[(issue_url, issue_number, converted_at, id)]`。写回单号是必需的——
+    单已经建出来，只标失败不写回会让下一轮再建一条重复单；标记状态使其退出待转换
+    队列，行留库可查（原文仍在 title/description，供人工恢复）。
+    """
+    todo = [tuple(it) for it in (items or [])]
+    if not todo:
+        return 0
+    now = _now_utc_text()
+    done = 0
+    with _any_tx() as c:
+        for url, number, converted_at, rid in todo:
+            c.execute(_any_sql("feedback_mark_integrity_failed"),
+                      (str(url or ""), str(number or ""), str(converted_at or ""),
+                       str(handler or ""), str(remark or ""), now, rid,
+                       f"{claim_prefix}%"))
+            done += int(getattr(c, "rowcount", 0) or 0)
+    return done
+
+
 def feedback_set_defect_fingerprint(row_ids, fingerprint: str) -> int:
     fp = str(fingerprint or "")
     if not fp:
@@ -6496,6 +6669,23 @@ def get_host_detail(repo_key: str) -> Any:
     from src.domains.mgmt.user.db import get_host_detail as _impl
 
     return _impl(repo_key)
+
+
+def dashboard_host_health_any(repo_key: str) -> dict:
+    out: dict = {"webhook_state": None, "host_detail": None, "push_health": None}
+    try:
+        out["webhook_state"] = webhook_state(repo_key)
+    except Exception as _e:
+        log.warning(f"dashboard: webhook state unavailable ({repo_key}): {_e}")
+    try:
+        out["host_detail"] = get_host_detail(repo_key)
+    except Exception as _e:
+        log.warning(f"dashboard: host detail unavailable ({repo_key}): {_e}")
+    try:
+        out["push_health"] = push_credential_health_any(repo_key)
+    except Exception as _e:
+        log.warning(f"dashboard: push credential health unavailable ({repo_key}): {_e}")
+    return out
 
 
 def get_host_failure(repo_key: str) -> Any:

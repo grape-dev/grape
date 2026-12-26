@@ -38,6 +38,7 @@ from src.domains.runtime.engine.metrics_collect import (
 from src.domains.runtime.engine.runtime_id_guard import RuntimeIdMissingError, RUNTIME_ID_MISSING
 from src.domains.runtime.engine.acp_bootstrap import _is_spawn_failure
 from src.domains.runtime.engine.probe_defaults import resolve_probe_interval_seconds
+from src.domains.runtime.engine.skill_materialize import skill_recovery_hint_text
 from src.domains.runtime.engine import obs_counter as _obs_counter_mod
 from src.domains.runtime.engine.repogit import (
     QA_DELIVERY_ENV_BUILD_FAILED_METRIC,
@@ -2135,6 +2136,8 @@ class _WorkerLogHandler(_logging_mod.Handler):
                     "ts": _time_mod.strftime("%Y-%m-%d %H:%M:%S", _time_mod.localtime(record.created)),
                     "level": record.levelname,
                     "message": self.format(record)[:500],
+                    "task_id": str(getattr(record, "task_id", "") or ""),
+                    "runtime_id": int(getattr(record, "runtime_id", 0) or 0),
                 })
         except Exception:
             pass
@@ -2392,6 +2395,7 @@ def _discover_local_runtimes() -> list[dict]:
     from src.domains.runtime.engine.registry import discover_runtimes
     from src.domains.runtime.agents.executor import local_discovery_bypass
     from src.domains.runtime.engine.acp_bootstrap import _ensure_hermes_acp
+    from src.domains.runtime.engine.concurrency import resolve_max_concurrent as _resolve_max_concurrent
     out = []
     with local_discovery_bypass():
         rows = discover_runtimes() or []
@@ -2450,11 +2454,12 @@ def _discover_local_runtimes() -> list[dict]:
             _logging_mod.getLogger("engine.agent").debug(
                 "model detect failed for %s: %s", r["name"], _e)
             _model = ""
+        _engine_mc = _resolve_max_concurrent()
         out.append({"name": r["name"], "display_name": (_dn.capitalize() if _dn else r["name"]),
                     "version": version, "healthy": healthy, "cli_path": cli,
                     "installed": r.get("installed", False), "backend_capability": _cap,
                     "llm_provider": _llm_state, "model_alignment": _model_alignment,
-                    "model": _model})
+                    "model": _model, "max_concurrent": _engine_mc})
     return out
 
 
@@ -3119,13 +3124,12 @@ def _cleanup_task_workdir(task: dict, env: dict | None = None):
     cwd = task.get("cwd") or ""
     if not cwd or not _os.path.isdir(cwd):
         return
-    for _sub in (".skills", ".project-info", ".knowledge", ".org-context", "attachments"):
-        _p = _os.path.join(cwd, _sub)
-        try:
-            if _os.path.isdir(_p):
-                _shutil.rmtree(_p, ignore_errors=True)
-        except Exception:
-            pass
+    # 同一 cwd 仍有其它未终态任务（共享工位/后继会话）→ 不删 .skills 等物化目录：
+    # 运行中任务的技能与脚本必须持续可读，清理只在该目录引用归零后执行。
+    from src.domains.runtime.engine.cleanup import drop_task_materialized_dirs
+    _mat_kept = drop_task_materialized_dirs(cwd, exclude_task_id=task.get("id") or "")
+    if _mat_kept:
+        return
     try:
         from src.domains.runtime.engine import repogit
         _num = repogit.issue_num_from(task.get("issue_id") or "")
@@ -3489,8 +3493,8 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
                     f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir} "
                     f"({_fb_status.get('status')}): zip materialize failed ({_reason}); "
                     f"{_fb_status.get('detail', '')}. If skill files under this path are "
-                    f"missing, fetch the skill via `grape skills detail` or the platform "
-                    f"skills API before proceeding.")
+                    f"missing, recover the full skill package using the steps below. "
+                    f"{skill_recovery_hint_text(_target_skill, skill_dir)}")
                 if _fb_status.get("status") == "degraded":
                     write_skill_fallback(skill_dir, _target_skill,
                                          f"zip materialize failed: {_reason}",
@@ -3541,8 +3545,8 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
                     f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir} "
                     f"({_fb_status.get('status')}): skill_files materialize failed ({_reason}); "
                     f"{_fb_status.get('detail', '')}. If skill files under this path are "
-                    f"missing, fetch the skill via `grape skills detail` or the platform "
-                    f"skills API before proceeding.")
+                    f"missing, recover the full skill package using the steps below. "
+                    f"{skill_recovery_hint_text(task.get('skill') or '', skill_dir)}")
                 if _fb_status.get("status") == "degraded":
                     write_skill_fallback(skill_dir, task.get("skill") or "",
                                          _reason, stage="skill_files")
@@ -3684,8 +3688,8 @@ def _normalize_prompt_skill_path(task: dict, env: dict, prompt: str,
             f"(degraded): skill '{_skill_name}' SKILL.md is not readable under the "
             f"injected skill path or DEVOPS_SKILLS_DIR on this worker; the injected "
             f"path may point to a directory that was never materialized here. "
-            f"Fetch the skill via `grape skills detail` or the platform skills API "
-            f"before proceeding.")
+            f"Recover the full skill package using the steps below. "
+            f"{skill_recovery_hint_text(_skill_name, _fallback_dir)}")
         log.warning(f"[skill] #4186 no readable SKILL.md for '{_skill_name}' "
                     f"(skill_dir={skill_dir}, DEVOPS_SKILLS_DIR={_env_dir or 'unset'})")
         return prompt
@@ -3695,12 +3699,16 @@ def _normalize_prompt_skill_path(task: dict, env: dict, prompt: str,
             _exc_dir = str((env or {}).get("DEVOPS_SKILLS_DIR") or "").strip() \
                 or skill_dir
             if "[Skill Materialization Notice]" not in prompt:
+                try:
+                    _exc_skill = str(task.get("skill") or "").strip()
+                except Exception:
+                    _exc_skill = ""
                 prompt += (
                     f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={_exc_dir} "
                     f"(degraded): prompt skill path normalization failed "
                     f"({_e}); the injected skill path may be unreadable. "
-                    f"Fetch the skill via `grape skills detail` or the platform "
-                    f"skills API before proceeding.")
+                    f"Recover the full skill package using the steps below. "
+                    f"{skill_recovery_hint_text(_exc_skill, _exc_dir)}")
         except Exception as _e2:
             log.warning(f"[skill] #4186 degraded note append failed: {_e2}")
         return prompt
@@ -3997,12 +4005,27 @@ def _task_span(task: dict, engine_name: str = ""):
 
 
 async def _execute_task(client, task, engine_name: str = ""):
+    """执行单个任务的外层包装：把 repo / issue / seq 绑进日志上下文。
+
+    绑定后，任务执行期间的所有日志行都会带上 repo_key / issue_id / seq 三个字段，
+    Grafana(Loki) 可以直接按仓库名、Issue 号或事件 seq 过滤排障。
+
+    Issue #6492：task_id / runtime_id 一并绑定——worker 侧 WARNING/ERROR 行经
+    _WorkerLogHandler → 心跳 log_lines 落 obs_log 时逐行带出归属键，`obs logs
+    --task_id` 下钻不再恒空。runtime_id 取 task 行值（claim 响应携带）。
+    """
     _seq = task.get("event_seq")
+    try:
+        _rid = int(task.get("runtime_id") or 0)
+    except (TypeError, ValueError):
+        _rid = 0
     with log_context(
         repo_key=task.get("repo_key") or "",
         issue_id=task.get("issue_id") or "",
         seq="" if _seq is None else _seq,
         user_id=task.get("user_id") if task.get("user_id") is not None else None,
+        task_id=task.get("id") or "",
+        runtime_id=_rid,
     ):
         with _task_span(task, engine_name):
             return await _execute_task_impl(client, task, engine_name)
@@ -4538,6 +4561,14 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
             log.info(f"task {tid}: maven workspace cache wired "
                      f"repo={_mvn.get('repo_local') or '-'} "
                      f"seeded={(_mvn.get('preseed') or {}).get('copied') or []}")
+            if _mvn.get("jdk17_home"):
+                log.info(f"task {tid}: jdk17 available: "
+                         f"JAVA_HOME={_mvn.get('jdk17_home')} "
+                         f"candidates={_mvn.get('jdk_candidates')}")
+            elif _mvn.get("jdk_candidates") is not None and not _mvn.get("jdk_java_home_respected"):
+                log.warning(f"task {tid}: no JDK>=17 candidate found on this host "
+                            f"(jvm root scan empty); target>=17 mvn builds will fail "
+                            f"with 'invalid target release' (Issue #6568)")
     except Exception as _mv_e:
         log.warning(f"task {tid}: maven workspace env inject failed: {_mv_e}")
     try:
@@ -6146,6 +6177,7 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
             _upgrade_env["SSL_CERT_FILE"] = _ca
         elif _insecure:
             _upgrade_env["CURL_CA_BUNDLE"] = ""
+        _upgrade_env.pop("RUNTIME_MAX_CONCURRENT_TASKS", None)
 
         if is_win:
             log.info(f"Auto-upgrade: running install-worker.ps1 (dir={_install_dir})")
@@ -6269,7 +6301,8 @@ def _start_cli_version_check(log_sink=None):
     def _run():
         try:
             from src.domains.runtime.engine.cli_version_guard import check as _cli_version_check
-            out = _cli_version_check(log=say)
+            _py = "%d.%d.%d" % sys.version_info[:3]
+            out = _cli_version_check(log=say, python_version=_py)
             if out.get("status") == "ok":
                 log.info(f"grape CLI version check ok: {out.get('version')}")
         except Exception as e:
@@ -6365,7 +6398,8 @@ def main():
     server = os.environ.get("RUNTIME_SERVER_URL", "http://localhost:3000")
     poll = _env_float("RUNTIME_POLL_INTERVAL", 3)
     heartbeat = _env_float("RUNTIME_HEARTBEAT_INTERVAL", 15)
-    max_concurrent = _env_int("RUNTIME_MAX_CONCURRENT_TASKS", 20)
+    from src.domains.runtime.engine.concurrency import resolve_max_concurrent as _resolve_mc
+    max_concurrent = _resolve_mc()
 
     if not token:
         print("RUNTIME_TOKEN not set", file=sys.stderr)
@@ -6546,8 +6580,23 @@ if __name__ == "__main__":
             for _line in _missing:
                 print(f"  - {_line}", file=sys.stderr)
             raise SystemExit(_EXIT_PREFLIGHT_FAILED)
+        try:
+            from src.kernel.session_manager import db as _schema_db
+            from src.domains.runtime.distributed_locks_schema import (
+                REPAIR_HINT as _schema_hint, startup_selfcheck)
+            startup_selfcheck(_schema_db)
+        except Exception as _schema_e:
+            print("self-check FAILED: branch guard runtime schema not ready:", file=sys.stderr)
+            print(f"  - {_schema_e.__class__.__name__}: {_schema_e}", file=sys.stderr)
+            try:
+                print(f"  fix: {_schema_hint}", file=sys.stderr)
+            except Exception:
+                print("  fix: reinstall/upgrade the worker package and run "
+                      "python -m src.domains.runtime.distributed_locks_schema --ensure "
+                      "in the worker install root", file=sys.stderr)
+            raise SystemExit(_EXIT_PREFLIGHT_FAILED)
         print(f"self-check ok: platform={sys.platform} euid_guard={'root' if _euid_is_root else 'nonroot'} "
-              f"task_path_imports=5")
+              f"task_path_imports=5 schema=ok")
         raise SystemExit(0)
     if _euid_is_root and os.environ.get("GRAPE_ALLOW_ROOT_ENGINE") != "1":
         print("refusing to run the engine as root: workspace files would be root-owned and "

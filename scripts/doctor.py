@@ -72,7 +72,7 @@ def check_core_deps():
         return CheckResult(
             "核心依赖", "error",
             f"缺失: {', '.join(missing)}",
-            f"pip install -e '.[all]'"
+            fix
         )
     return CheckResult("核心依赖", "ok", "全部已安装")
 

@@ -414,13 +414,10 @@ def _compose_structured_result(body: TaskSelfCompleteBody, fallback: str) -> str
 def _resolve_issue_task_id(repo_key: str, issue_number: str | int,
                            title: str = "") -> int:
     try:
-        with db_lock:
-            c = db.cursor()
-            c.execute("SELECT id FROM issue WHERE repo_key=? AND issue_number=? "
-                      "ORDER BY id DESC LIMIT 1", (repo_key, issue_number))
-            row = c.fetchone()
-        if row and row[0]:
-            return int(row[0])
+        from src.domains.runtime.issues_center import resolve_issue_card_ids
+        _info = resolve_issue_card_ids(repo_key, issue_number)
+        if _info.get("issue_id") is not None and _info["issue_id"]:
+            return int(_info["issue_id"])
     except Exception as e:
         log.warning(f"external complete #2792: issue task lookup failed "
                     f"repo={repo_key} issue=#{issue_number}: {e}")

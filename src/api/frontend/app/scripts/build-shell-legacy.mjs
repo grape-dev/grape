@@ -75,6 +75,18 @@ for (const file of walk(SRC_DIR)) {
   translated += 1
 }
 
+const shellIndex = readFileSync(join(FRONTEND_DIR, 'shell', 'index.html'), 'utf8')
+const verMatch = shellIndex.match(/\/static\/js\/app\.js\?v=(\d+)/)
+const cacheMatch = shellIndex.match(/__I18N_CACHE_VER__\s*=\s*['"]([^'"]+)['"]/)
+if (!verMatch || !cacheMatch) {
+  console.error('[build-shell-legacy] FATAL: shell/index.html 缺少 app.js?v= 或 __I18N_CACHE_VER__ 标记')
+  process.exit(1)
+}
+writeFileSync(join(OUT_DIR, 'build-stamp.json'), JSON.stringify({
+  app_js_version: verMatch[1],
+  i18n_cache_ver: cacheMatch[1],
+}, null, 2) + '\n')
+
 console.log(
   `[build-shell-legacy] target=${TARGET} 转译 ${translated} 个文件，原样复制 ${copied} 个（vendor/非 js）-> ${OUT_DIR}`
 )

@@ -314,6 +314,20 @@ class TestTranslateCreateTable:
         assert "payload TEXT DEFAULT" not in out
         assert "payload TEXT, id INT" in out, out
 
+    def test_create_table_pins_utf8mb4(self):
+        """Issue #7518：建表不得继承库默认字符集——SQLite TEXT 恒 UTF-8，MySQL 按库默认。
+
+        连接 utf8mb4 + 表 latin1 时服端把 CJK 转成 0x3F 落库（反馈原文变 '?'）。
+        """
+        out = mc.translate_sql("CREATE TABLE t (title TEXT, description TEXT, id INT)")
+        assert "CHARSET=utf8mb4" in out, out
+        assert "COLLATE=utf8mb4_unicode_ci" in out, out
+
+    def test_explicit_charset_preserved(self):
+        """DDL 自带字符集时不追加（合法尾缀无法解析 → 原样返回，不得改写）。"""
+        sql = "CREATE TABLE t (name TEXT) ENGINE=InnoDB DEFAULT CHARSET=latin1"
+        assert mc.translate_sql(sql) == sql
+
 
 
 

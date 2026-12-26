@@ -83,7 +83,7 @@ def _repo_bot_cache_get(key: tuple):
     return entry
 
 
-_UNCACHEABLE_SOURCES = frozenset({"error", "legacy_rc_error"})
+_UNCACHEABLE_SOURCES = frozenset({"error", "legacy_rc_error", "rc_schema_missing", "legacy_rc_schema_missing"})
 
 
 def _repo_bot_cache_put(key: tuple, source: str, value: str, cred_id: str = "") -> None:
@@ -332,6 +332,64 @@ def _legacy_fallback_log(repo_key: str, field: str) -> None:
         log.debug(_msg)
 
 
+_rc_schema_guard_state: "dict | None" = None
+_rc_schema_guard_resolved: bool = False
+_rc_schema_guard_warned: bool = False
+_RC_SCHEMA_MIGRATION = "202611220001"
+_RC_SCHEMA_REMEDIATION = (
+    "确认 owner(insight) 库 grape_t_repo_credentials 基表在位后，执行 "
+    "python3 scripts/domain_view_freshness.py --repair 重建非 owner 库跨域视图，"
+    "再按 scripts/backfill_repo_bot_credentials.py（dry-run→备份→apply→verify→stamp）"
+    "完成回填并重启进程")
+
+
+def reset_rc_schema_guard() -> None:
+    """清空 rc 契约守卫状态（测试/运维复检用；纯进程内状态，无外部副作用）。"""
+    global _rc_schema_guard_state, _rc_schema_guard_resolved, _rc_schema_guard_warned
+    _rc_schema_guard_state = None
+    _rc_schema_guard_resolved = False
+    _rc_schema_guard_warned = False
+
+
+def _rc_schema_probe_impl() -> dict:
+    """rc 契约探测（tokens 端口转发 insight public 的实现；旧绑定无该符号则抛错）。"""
+    return _tokens.repo_credential_schema_ready()
+
+
+def _rc_schema_state() -> "dict | None":
+    """rc 契约列状态，每进程探测一次；探测不可用 → None（不拦截，现行为）。
+
+    ``probe_ok=False``（探测自身失败：连接/方言异常）同样返回 None——探测失败
+    绝不能伪装成「rc 关系缺失」把读路径拦掉（#3897 同口径）。
+    """
+    global _rc_schema_guard_state, _rc_schema_guard_resolved
+    if _rc_schema_guard_resolved:
+        return _rc_schema_guard_state
+    _rc_schema_guard_resolved = True
+    _rc_schema_guard_state = None
+    try:
+        probed = _rc_schema_probe_impl()
+    except Exception:
+        return None
+    if isinstance(probed, dict) and probed.get("probe_ok"):
+        _rc_schema_guard_state = probed
+    return _rc_schema_guard_state
+
+
+def _warn_rc_schema_missing(missing) -> None:
+    """rc 契约列缺失的一次性 ERROR（含表/缺列/期望迁移/修复命令；每进程一条）。"""
+    global _rc_schema_guard_warned
+    if _rc_schema_guard_warned:
+        return
+    _rc_schema_guard_warned = True
+    log.error(
+        "RepoBotToken: grape_t_repo_credentials 契约列缺失（missing=%s）——"
+        "rc 读取停用（本进程跳过 rc 查询，rc miss 每次解析回落 legacy 列）；"
+        "期望迁移 %s；remediation: %s",
+        ",".join(str(m) for m in (missing or [])) or "unknown",
+        _RC_SCHEMA_MIGRATION, _RC_SCHEMA_REMEDIATION)
+
+
 class RepoBotToken(TokenStrategy):
 
     error_code = "REPO_TOKEN_EXPIRED"
@@ -361,22 +419,29 @@ class RepoBotToken(TokenStrategy):
 
     def _resolve_bot_token(self, repo_key: str, field: str) -> "tuple[str, str, str]":
         _rc_error = False
-        try:
-            _rc = _tokens.get_repo_credential_meta(repo_key, "bot")
-            if _rc and _rc.get("value"):
-                try:
-                    from src.kernel.persistence.credential_usage_log import log_usage
-                    log_usage(_rc.get("id") or "", 0,
-                              credential_kind="repo_credentials",
-                              executor_context="token_resolve",
-                              operation="repo_bot_hit", repo_key=repo_key)
-                except Exception:
-                    pass
-                return _rc["value"], "rc", str(_rc.get("id") or "")
-        except Exception as _rc_err:
-            _rc_error = True
-            log.warning(f"RepoBotToken: grape_t_repo_credentials read failed: {_rc_err}")
+        _state = _rc_schema_state()
+        _rc_schema_missing = bool(_state is not None and not _state.get("ready", True))
+        if _rc_schema_missing:
+            _warn_rc_schema_missing(_state.get("missing"))
+        if not _rc_schema_missing:
+            try:
+                _rc = _tokens.get_repo_credential_meta(repo_key, "bot")
+                if _rc and _rc.get("value"):
+                    try:
+                        from src.kernel.persistence.credential_usage_log import log_usage
+                        log_usage(_rc.get("id") or "", 0,
+                                  credential_kind="repo_credentials",
+                                  executor_context="token_resolve",
+                                  operation="repo_bot_hit", repo_key=repo_key)
+                    except Exception:
+                        pass
+                    return _rc["value"], "rc", str(_rc.get("id") or "")
+            except Exception as _rc_err:
+                _rc_error = True
+                log.warning(f"RepoBotToken: grape_t_repo_credentials read failed: {_rc_err}")
         if not field:
+            if _rc_schema_missing:
+                return "", "rc_schema_missing", ""
             return "", ("error" if _rc_error else "none"), ""
         try:
             raw = _repos.repo_bot_token_from_legacy_column_any(repo_key, field)
@@ -392,8 +457,13 @@ class RepoBotToken(TokenStrategy):
                               repo_key=repo_key)
                 except Exception:
                     pass
+                if _rc_schema_missing:
+                    return (_tokens.repo_secret_decrypt(raw),
+                            "legacy_rc_schema_missing", "")
                 return (_tokens.repo_secret_decrypt(raw),
                         ("legacy_rc_error" if _rc_error else "legacy"), "")
+            if _rc_schema_missing:
+                return "", "rc_schema_missing", ""
             return "", ("error" if _rc_error else "none"), ""
         except Exception as e:
             log.warning(f"RepoBotToken._fetch: {e}")

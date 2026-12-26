@@ -33,3 +33,13 @@ export function uiConfig() {
     pageSizes: sizes,
   }
 }
+// PR #4659 B2：Loop「AI 快速编辑」的轮询节奏由服务端 window.__FEATURES__.scene_ai 下发。
+// 未配置（占位串）时返回 null → 调用方必须把该能力置灰，不得回落到任何字面量默认值。
+export function sceneAiConfig() {
+  const raw = featureFlags().scene_ai
+  const cfg = raw && typeof raw === 'object' ? raw : {}
+  return {
+    pollIntervalMs: configuredNumber(cfg.poll_interval_ms),
+    pollMaxMs: configuredNumber(cfg.poll_max_ms),
+  }
+}

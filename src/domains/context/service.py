@@ -13,6 +13,7 @@ from .aci import (
     ClaimState,
     Citation,
     CitedClaim,
+    ContextKind,
     Edge,
     Envelope,
     Lifecycle,
@@ -34,7 +35,15 @@ from .aci import (
     text_hash,
 )
 from .core.engine import ContextEngine, Invalid
-from .core.ports import BlobStore, ContextStore, Extractor, Policy, SourceAdapter, WorkQueue
+from .core.ports import (
+    BlobStore,
+    ContextStore,
+    Extractor,
+    ExtractorNotConfigured,
+    Policy,
+    SourceAdapter,
+    WorkQueue,
+)
 from .domain.scope import repo_key_from_scope, scope_for_repo
 
 
@@ -48,10 +57,16 @@ class ContextService:
         *,
         queue: Optional[WorkQueue] = None,
         blobs: Optional[BlobStore] = None,
-        kinds: Optional[dict[str, object]] = None,
+        kinds: Optional[dict[str, ContextKind]] = None,
         hcap: int = 2,
         max_budget: int = 32,
         max_search_limit: int = 64,
+        search_key_overfetch: int = 2,
+        search_content_overfetch: int = 4,
+        search_expand_hops: int = 1,
+        search_expand_terms: int = 8,
+        search_term_limit: int = 16,
+        search_expand_seed_artifacts: int = 4,
     ) -> None:
         self.store = store
         self.queue = queue or store
@@ -66,6 +81,12 @@ class ContextService:
             hcap=hcap,
             max_budget=max_budget,
             max_search_limit=max_search_limit,
+            search_key_overfetch=search_key_overfetch,
+            search_content_overfetch=search_content_overfetch,
+            search_expand_hops=search_expand_hops,
+            search_expand_terms=search_expand_terms,
+            search_term_limit=search_term_limit,
+            search_expand_seed_artifacts=search_expand_seed_artifacts,
         )
 
     def scope_for_repo(self, repo_key: str) -> str:
@@ -85,6 +106,11 @@ class ContextService:
 
     def read(self, env: Envelope, version: int, unit_key: str, role: str) -> Optional[Artifact]:
         return self.engine.read(env, version, unit_key, role)
+
+    def read_with_content(
+        self, env: Envelope, version: int, unit_key: str, role: str,
+    ) -> Optional[tuple[Artifact, bytes]]:
+        return self.engine.read_with_content(env, version, unit_key, role)
 
     def search(self, env: Envelope, version: int, query: str, limit: int = 32) -> list[Artifact]:
         return self.engine.search(env, version, query, limit)
@@ -181,6 +207,9 @@ class ContextService:
         *,
         idem_key: Optional[str] = None,
     ) -> WriteResult:
+        unit = str(unit_key or "").strip()
+        if any(kind.owns(unit) for kind in self.kinds.values()):
+            raise Invalid("unit_key is owned by a registered context kind")
         return self._observed_publish(
             lambda: self.engine.upload(
                 env, data, unit_key, title, visibility, idem_key=idem_key)
@@ -286,10 +315,7 @@ class ContextService:
         matched: list[tuple[str, str]] = []
         seen: set[tuple[str, str]] = set()
         for kind_name, kind_impl in self.kinds.items():
-            matcher = getattr(kind_impl, "unit_keys_from_event", None)
-            if not callable(matcher):
-                continue
-            for unit_key in matcher(event_header, payload) or ():
+            for unit_key in kind_impl.unit_keys_from_event(event_header, payload) or ():
                 pair = (kind_name, str(unit_key))
                 if unit_key and pair not in seen:
                     seen.add(pair)
@@ -312,7 +338,11 @@ class ContextService:
         with feature_span("context.fetch", {"scope": scope, "unit": unit_key}), feature_profile(
                 {"feature": "context", "op": "fetch"}):
             status, snapshot = self.source.fetch_result(scope, unit_key)
-        if status in ("missing", "invalid"):
+        if status == "missing":
+            metrics.observe_evaluate("missing")
+            self._retire_missing_unit(scope, kind, unit_key, job_id, int(job.get("attempts") or 1))
+            return
+        if status == "invalid":
             metrics.observe_evaluate("missing")
             self.queue.job_complete(job_id, 0)
             return
@@ -336,7 +366,14 @@ class ContextService:
         )
         with feature_span("context.extract", {"scope": scope, "kind": kind}), feature_profile(
                 {"feature": "context", "op": "extract"}):
-            extracted = self.extractor.extract(kind, snapshot)
+            try:
+                extracted = self.extractor.extract(kind, snapshot)
+            except ExtractorNotConfigured as exc:
+                metrics.observe_evaluate("extract_unconfigured")
+                self.queue.job_fail(job_id, str(exc), int(job.get("attempts") or 1),
+                                    self._retry_at(int(job.get("attempts") or 1)),
+                                    permanent=True)
+                return
         if extracted is None:
             metrics.observe_evaluate("extract_failed")
             attempts = int(job.get("attempts") or 1)
@@ -396,7 +433,8 @@ class ContextService:
                 for a in contribution.artifacts
             ],
             "claims": [
-                {"id": c.id, "state": c.state.value, "evidence": list(c.evidence)}
+                {"id": c.id, "state": c.state.value, "evidence": list(c.evidence),
+                 "unit_key": c.unit_key}
                 for c in contribution.claims
             ],
             "citations": [
@@ -425,33 +463,65 @@ class ContextService:
                                   "result_json": result_json,
                                   "attempts": job.get("attempts")})
 
+    def _retire_missing_unit(self, scope: str, kind: str, unit_key: str, job_id: str,
+                             attempts: int) -> None:
+        marker = "missing"
+        previous = self.queue.source_hash_get(scope, unit_key)
+        if previous == marker:
+            self.queue.job_complete(job_id, 0)
+            return
+        env = Envelope(
+            principal="service:context-producer",
+            scope=scope,
+            purpose=f"ingest:{kind}",
+            clearance=Visibility.ORG,
+        )
+        meta = self.store.get_scope_meta(scope)
+        current = meta[1] if meta is not None else None
+        active = []
+        if current is not None:
+            artifacts = self.store.artifacts_for_units(scope, current, [unit_key])
+            active = [a for a in artifacts if a.status == Lifecycle.ACTIVE]
+        if active:
+            contribution = ProductionContribution(retire=(unit_key,))
+            result = self.produce(
+                env,
+                contribution,
+                idem_key=operation_payload_hash({
+                    "op": "retire_missing",
+                    "scope": scope,
+                    "unit_key": unit_key,
+                }),
+            )
+            if result.outcome != WriteOutcome.OK:
+                permanent = attempts >= self._max_attempts()
+                self.queue.job_fail(job_id, result.detail or result.outcome.value,
+                                    attempts, self._retry_at(attempts), permanent=permanent)
+                return
+        self.queue.source_hash_set(scope, unit_key, marker)
+        self.queue.job_complete(job_id, 0)
+
     def _owned_units(self, kind_impl, scope: str) -> tuple[str, ...]:
         meta = self.store.get_scope_meta(scope)
         if meta is None or meta[1] is None:
             return ()
-        owns = getattr(kind_impl, "owns", None)
         units = {
             artifact.unit_key
             for artifact in self.store.artifacts_for(scope, meta[1])
-            if artifact.status == Lifecycle.ACTIVE
+            if artifact.status == Lifecycle.ACTIVE and kind_impl.owns(artifact.unit_key)
         }
-        if callable(owns):
-            units = {unit for unit in units if owns(unit)}
         return tuple(sorted(units))
 
     @staticmethod
     def _plan_owned(kind_impl, plan: ProductionPlan) -> bool:
-        owns = getattr(kind_impl, "owns", None)
-        if not callable(owns):
-            return True
         for record in plan.records:
-            if not owns(record.unit_key):
+            if not kind_impl.owns(record.unit_key):
                 return False
         for unit in plan.retire:
-            if not owns(unit):
+            if not kind_impl.owns(unit):
                 return False
         for src, dst in plan.drop_edges:
-            if not owns(src) and not owns(dst):
+            if not kind_impl.owns(src) and not kind_impl.owns(dst):
                 return False
         return True
 
@@ -468,6 +538,14 @@ class ContextService:
             return max(1, int(os.environ.get("GRAPE_CONTEXT_DELIVERY_MAX_ATTEMPTS", "5")))
         except ValueError:
             return 5
+
+    @staticmethod
+    def _scan_budget_seconds() -> float:
+        import os
+        try:
+            return max(0.0, float(os.environ.get("GRAPE_CONTEXT_SCAN_BUDGET_SECONDS", "30") or 0))
+        except ValueError:
+            return 30.0
 
     def lease_seconds_default(self) -> float:
         try:
@@ -562,15 +640,22 @@ class ContextService:
         return processed
 
     def due_scan(self, limit: int = 16, lease_seconds: float = 60.0) -> int:
+        import time
         from src.kernel import context_metrics as metrics
 
         try:
             self.queue.job_reclaim_expired(max_attempts=self._max_attempts())
             self.queue.delivery_reclaim_expired(max_attempts=self._delivery_max_attempts())
-            jobs = self.queue.job_claim_due(limit, lease_seconds)
+            budget = self._scan_budget_seconds()
+            deadline = time.monotonic() + budget if budget > 0 else None
             processed = 0
-            for job in jobs:
-                self._process_job(job)
+            while processed < int(limit):
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                jobs = self.queue.job_claim_due(1, lease_seconds)
+                if not jobs:
+                    break
+                self._process_job(jobs[0])
                 processed += 1
         except Exception:
             metrics.observe_due_scan("error")
@@ -589,6 +674,9 @@ class ContextService:
 
         try:
             result = self.queue.purge_terminal(retention_seconds)
+            hashes = result.pop("content_hashes", []) if isinstance(result, dict) else []
+            if hashes and self.engine.blobs is not None:
+                self.engine.blobs.delete_contents(hashes)
         except Exception:
             metrics.observe_purge("failed")
             raise
@@ -611,4 +699,5 @@ def _claim_payload(data: dict) -> dict:
         "id": data["id"],
         "state": ClaimState(data["state"]),
         "evidence": tuple(data.get("evidence") or ()),
+        "unit_key": str(data.get("unit_key") or ""),
     }

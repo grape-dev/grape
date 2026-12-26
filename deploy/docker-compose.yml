@@ -176,6 +176,12 @@ services:
       # Issue #3749：worker trace 中继上游（LGTM OTLP/HTTP 基址，不含 /v1/traces）。
       # 仅本容器承接 POST /api/runtime/traces；留空 = 中继禁用（恒 503）。
       - OTLP_RELAY_TARGET=${OTLP_RELAY_TARGET:-}
+      - GRADLE_USER_HOME=${GRADLE_USER_HOME:-/opt/gradle-user-home}
+      - ANDROID_HOME=${ANDROID_HOME:-/opt/android-sdk}
+      - ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-/opt/android-sdk}
+      - GRADLE_VERSION=${GRADLE_VERSION:-8.13}
+      - ANDROID_COMPILE_SDK=${ANDROID_COMPILE_SDK:-35}
+      - ANDROID_BUILD_TOOLS=${ANDROID_BUILD_TOOLS:-35.0.0}
     env_file:
       - path: ../.env
         required: false
@@ -183,6 +189,7 @@ services:
       - grape-data:/app/data
       # 审计 JSONL 与路径事实同卷：写侧在 worker、读侧在 mgmt（见文件头）
       - grape-audit:/var/log/grape
+      - grape-gradle-cache:/opt/gradle-user-home
       # Issue #7417（C5 灰度阶段一）：worker 跑 agent 执行环境，只读消费 configs。
       # `:ro` 只收口写入面，容器内仍可 read 到凭据文件；读取面归 C5 第二阶段。
       # entrypoint 对 worker 跳过写盘。
@@ -267,6 +274,28 @@ services:
       retries: 3
       start_period: 30s
 
+  alloy:
+    image: grafana/alloy:v1.5.1
+    container_name: grape-alloy
+    depends_on:
+      - grape-server
+      - grape-event-server
+      - grape-worker-server
+      - grape-insight-server
+      - nginx
+    env_file:
+      - path: ../.env
+        required: false
+    volumes:
+      - ./alloy-config.compose.alloy:/etc/alloy/config.alloy:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+    restart: unless-stopped
+    logging: *default-logging
+    command:
+      ["run", "--storage.path=/var/lib/alloy/data", "/etc/alloy/config.alloy"]
+
 volumes:
   grape-data:
   grape-audit:
+  grape-gradle-cache:

@@ -7,6 +7,8 @@ import math
 
 import re
 
+import shlex
+
 import shutil
 
 import threading
@@ -310,6 +312,96 @@ def materialize_skill_dir_atomic(skills_root: str, skill_name: str, src_dir: str
     except Exception as e:
         return _fail(f"local skill materialize failed: {e}")
 
+# `skills detail` 返回 SKILL.md 正文（content）与 `files` 清单（路径+大小，
+# 不含脚本/references 正文）；`--skill_id` 支持数字 id 或技能名。脚本/references
+# 只能从同一响应的 `zip_url` 整包下载解压恢复。
+SKILL_DETAIL_CONTRACT_TEXT = (
+    "`grape skills detail` returns the SKILL.md body in `content` and a `files` "
+    "manifest (paths and sizes) that does not include script or reference file "
+    "bodies; `--skill_id` accepts a numeric skill id or a skill name. Recover "
+    "scripts and references from the `zip_url` package in that detail response "
+    "(the archive has a top-level `<skill>/` directory)."
+)
+
+# 恢复脚本从这里读 `zip_url`：指引必须把 detail 输出重定向到同一路径，
+# 否则脚本找不到文件。
+SKILL_DETAIL_FILE = "/tmp/skill-detail.json"
+
+
+def _skill_recovery_target(skill_name: str, skill_dir: str) -> tuple[str, str]:
+    """返回 (skills_root, 技能目录)：只用任务注入根，不以环境变量或 '.' 兜底。"""
+    root = (skill_dir or "").strip()
+    name = (skill_name or "").strip()
+    if root:
+        return root, (os.path.join(root, name) if name else root)
+    placeholder = "<task-injected skills root>"
+    return placeholder, (os.path.join(placeholder, name) if name else placeholder)
+
+
+def _skill_zip_extract_script(skill_name: str = "", skill_dir: str = "") -> str:
+    root, _dst = _skill_recovery_target(skill_name, skill_dir)
+    return (
+        "python3 - <<'PY'\n"
+        "import io, json, os, urllib.request, zipfile\n"
+        f"d = json.load(open({SKILL_DETAIL_FILE!r}))\n"
+        f"skills_root = {root!r}\n"
+        "data = urllib.request.urlopen(d['zip_url']).read()\n"
+        "with zipfile.ZipFile(io.BytesIO(data)) as zf:\n"
+        "    zf.extractall(skills_root)\n"
+        "    for info in zf.infolist():\n"
+        "        mode = info.external_attr >> 16\n"
+        "        if mode and not info.is_dir():\n"
+        "            p = os.path.join(skills_root, info.filename)\n"
+        "            if os.path.isfile(p):\n"
+        "                os.chmod(p, mode & 0o777)\n"
+        "PY"
+    )
+
+
+def skill_recovery_steps_text(skill_name: str = "", skill_dir: str = "") -> str:
+    """降级恢复步骤（FALLBACK.md 与 prompt 降级说明共用的单一来源）。"""
+    name = skill_name or "<skill>"
+    root, dst = _skill_recovery_target(skill_name, skill_dir)
+    q_name = shlex.quote(skill_name) if skill_name else "<skill>"
+    detail_arg = shlex.quote(skill_name) if skill_name else "<skill_id>"
+    script = "\n".join("    " + line
+                       for line in _skill_zip_extract_script(skill_name, skill_dir)
+                       .splitlines())
+    return (
+        "## How to recover\n\n"
+        f"{SKILL_DETAIL_CONTRACT_TEXT}\n\n"
+        "1. Look the skill up by name to resolve `skill_id` (or pass the skill name\n"
+        "   directly to `--skill_id`, which resolves non-numeric names):\n\n"
+        f"    grape skills search --q {q_name} --json-out      # -> skill_id\n\n"
+        "2. Fetch the detail response (SKILL.md `content`, `files` manifest, `zip_url`):\n\n"
+        f"    grape skills detail --skill_id {detail_arg} --json-out > {SKILL_DETAIL_FILE}\n\n"
+        f"3. Download the `zip_url` archive and extract it into the task-injected skills\n"
+        f"   root `{root}` (restores `{dst}`; archive root is `{name}/`), preserving\n"
+        "   Unix permission bits:\n\n"
+        f"{script}\n\n"
+        "Then follow the recovered SKILL.md instructions. This matches the [Skill\n"
+        "Materialization Notice] in the task prompt, which names the same recovery path.\n"
+    )
+
+
+def skill_recovery_hint_text(skill_name: str = "", skill_dir: str = "") -> str:
+    """prompt 降级说明用的紧凑恢复指引（与 FALLBACK.md 同源事实）。"""
+    name = skill_name or "<skill>"
+    root, dst = _skill_recovery_target(skill_name, skill_dir)
+    q_name = shlex.quote(skill_name) if skill_name else "<skill>"
+    detail_arg = shlex.quote(skill_name) if skill_name else "<skill_id>"
+    script = _skill_zip_extract_script(skill_name, skill_dir)
+    return (
+        f"{SKILL_DETAIL_CONTRACT_TEXT} Steps: `grape skills search --q {q_name} "
+        f"--json-out` -> `grape skills detail --skill_id {detail_arg} --json-out "
+        f"> {SKILL_DETAIL_FILE}` "
+        f"(a skill name also works; SKILL.md is in `content`; the extractor below "
+        f"reads this file) -> extract the "
+        f"`zip_url` archive into `{root}` to restore `{dst}` with Unix permission "
+        f"bits preserved:\n{script}"
+    )
+
+
 def skill_fallback_notice_text(skill_name: str, reason: str = "", stage: str = "",
                                skill_dir: str = "") -> str:
     dst = os.path.join(skill_dir, skill_name) if skill_dir and skill_name else skill_dir
@@ -321,14 +413,7 @@ def skill_fallback_notice_text(skill_name: str, reason: str = "", stage: str = "
         f"- Failed stage: {stage or 'unknown'}\n"
         f"- Failure reason: {reason or 'unknown'}\n"
         f"- Local directory: {dst or 'unknown'}\n\n"
-        "## How to recover\n\n"
-        "Look the skill up by name, then read it by the id the lookup returns:\n\n"
-        f"    grape skills search --q {skill_name} --json-out      # -> skill_id\n"
-        "    grape skills detail --skill_id <skill_id> --json-out # -> SKILL.md content\n\n"
-        "(`--skill` on `skills detail` is an alias of `--skill_id`, so a name passed\n"
-        "there returns 404; the search step resolves the name to the id.) Then follow\n"
-        "the retrieved SKILL.md instructions. This matches the [Skill Materialization\n"
-        "Notice] in the task prompt, which names the same lookup path.\n"
+        + skill_recovery_steps_text(skill_name, skill_dir)
     )
 
 
@@ -915,8 +1000,9 @@ def _verify_skill_execution_consistency_core(skill_name: str, skill_dir: str,
     if os.path.isfile(os.path.join(skill_dir, bound, FALLBACK_FILENAME)):
         result.update({"source": "degraded_recovery",
                        "reason": ("bound skill not materialized; FALLBACK.md instructs "
-                                  "authoritative fetch via `grape skills detail` "
-                                  "(Issue #607 recovery, actual stays bound)"),
+                                  "authoritative fetch via `grape skills detail` + "
+                                  "`zip_url` package recovery "
+                                  "(Issue #607/#7638 recovery, actual stays bound)"),
                        "local_cache": _extra_others[:10]})
         return result
     if any(os.path.isfile(os.path.join(_d, bound, "SKILL.md")) for _d in _extra):

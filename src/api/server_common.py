@@ -20,6 +20,7 @@ from src.api.startup_selfcheck import (
     mark_request_log_installed as _mark_request_log_installed,
 )
 from src.api.frontend_flags import apply_feature_flags, apply_faro_toggle, faro_enabled
+from src.api.frontend_rum import app_version, apply_rum_env
 from src.api.contract_versioning import CONTRACT_VERSION
 from src.kernel.config import log
 from src.kernel.config import (issue_var, path_var, request_id_var, repo_var, seq_var,
@@ -535,17 +536,20 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
             _readiness_cache["expires_at"] = now + _READINESS_CACHE_TTL
             return resp
 
-        from src.kernel.session_manager import db, db_lock
+        from src.kernel.bulk_read import reader
         checks = {"db": "ok", "tables": "ok"}
         if drain_file:
             checks["draining"] = "false"
         status = "ok"
         http_status = 200
-        try:
-            with db_lock:
-                c = db.cursor()
+
+        def _probe_db():
+            with reader() as c:
                 c.execute("SELECT 1")
                 c.fetchone()
+
+        try:
+            await _asyncio.to_thread(_probe_db)
         except Exception as e:
             checks["db"] = f"error: {e}"
             checks["tables"] = "unknown"
@@ -886,7 +890,7 @@ document.documentElement.classList.remove('i18n-loading');})();
 })();
 </script>'''
 
-        def _inject_email_configured(html: str) -> str:
+        def _inject_email_configured(html: str, request_host: str = "") -> str:
             from src.domains.mgmt.auth.providers import get_provider, list_providers
             from src.domains.mgmt.user.db import get_meta_value
             configured = _is_email_configured()
@@ -921,12 +925,13 @@ document.documentElement.classList.remove('i18n-loading');})();
             html = html.replace('</head>', _EARLY_EXCHANGE_SCRIPT + '</head>', 1)
             html = apply_feature_flags(html)
             html = apply_faro_toggle(html)
+            html = apply_rum_env(html, request_host)
             return html
 
-        def _serve_auth_page(filename: str) -> HTMLResponse:
+        def _serve_auth_page(filename: str, request_host: str = "") -> HTMLResponse:
             with open(os.path.join(STATIC_DIR, filename), 'r', encoding='utf-8') as f:
                 html = f.read()
-            html = _inject_email_configured(html)
+            html = _inject_email_configured(html, request_host)
             return HTMLResponse(html, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
 
         _LANDING_DIR = os.environ.get("GRAPE_LANDING_DIR", "")
@@ -954,31 +959,31 @@ document.documentElement.classList.remove('i18n-loading');})();
                 full = os.path.join(full, "index.html")
             return full if os.path.isfile(full) else None
 
-        def _spa_response():
+        def _spa_response(request_host: str = ""):
             with open(os.path.join(STATIC_DIR, "index.html"), 'r', encoding='utf-8') as f:
                 html = f.read()
-            html = _inject_email_configured(html)
+            html = _inject_email_configured(html, request_host)
             return HTMLResponse(html, headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache", "Expires": "0"})
 
         @app.get("/")
-        async def serve_spa():
+        async def serve_spa(request: Request):
             _lf = _landing_file("index.html")
             if _lf:
                 from fastapi.responses import FileResponse as _LFR
                 return _LFR(_lf)
-            return _spa_response()
+            return _spa_response(request.url.hostname or "")
 
         @app.get("/register")
-        async def serve_register():
-            return _serve_auth_page("register.html")
+        async def serve_register(request: Request):
+            return _serve_auth_page("register.html", request.url.hostname or "")
 
         @app.get("/forgot")
-        async def serve_forgot():
-            return _serve_auth_page("forgot.html")
+        async def serve_forgot(request: Request):
+            return _serve_auth_page("forgot.html", request.url.hostname or "")
 
         @app.get("/en")
         @app.get("/en/{path:path}")
-        async def serve_spa_en(path: str = ""):
+        async def serve_spa_en(request: Request, path: str = ""):
             from fastapi import HTTPException
             if path.startswith("api/") or path.startswith("static/"):
                 raise HTTPException(status_code=404)
@@ -987,15 +992,15 @@ document.documentElement.classList.remove('i18n-loading');})();
                 from fastapi.responses import FileResponse as _LFR
                 return _LFR(_lf)
             if path == "register":
-                return _serve_auth_page("register.html")
+                return _serve_auth_page("register.html", request.url.hostname or "")
             if path == "forgot":
-                return _serve_auth_page("forgot.html")
+                return _serve_auth_page("forgot.html", request.url.hostname or "")
             if path == "admin" or path.startswith("admin/"):
                 _admin_html = os.path.join(STATIC_DIR, "admin.html")
                 if os.path.isfile(_admin_html):
                     return FileResponse(_admin_html,
                                         headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
-            return _spa_response()
+            return _spa_response(request.url.hostname or "")
 
     from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
     from fastapi import HTTPException
@@ -1051,7 +1056,7 @@ document.documentElement.classList.remove('i18n-loading');})();
         return full if os.path.isfile(full) else None
 
     @app.get("/{path:path}")
-    async def spa_catch_all(path: str):
+    async def spa_catch_all(request: Request, path: str):
         if path.startswith("api/") or path.startswith("static/"):
             raise HTTPException(status_code=404)
         _lf = _landing_candidate(path)
@@ -1062,7 +1067,7 @@ document.documentElement.classList.remove('i18n-loading');})();
             raise HTTPException(status_code=404)
         with open(os.path.join(STATIC_DIR, "index.html"), 'r', encoding='utf-8') as f:
             html = f.read()
-        html = _inject_email_configured(html)
+        html = _inject_email_configured(html, request.url.hostname or "")
         return HTMLResponse(html, headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache", "Expires": "0"})
 
 

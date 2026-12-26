@@ -648,6 +648,129 @@ class EventEngineAttribution:
         return state
 
 
+_AUTOPILOT_EXECUTION_PAYLOAD_KEYS = (
+    "id", "task_id", "status", "retry_count", "error", "error_code",
+    "started_at", "completed_at", "created_at", "agent_type", "agent_task_id",
+)
+
+
+def _load_autopilot_execution_detail(seq: int = 0, agent_task_id: str = "") -> dict | None:
+    """autopilot 合成 seq 的域路由详情（Issue #7546）。
+
+    autopilot 任务的 ``agent_tasks.event_seq`` 落在 ``AUTOPILOT_EVENT_SEQ_BASE``
+    高位域，只记 ``autopilot_executions``、不写 events 表，events detail 直查
+    live 表恒无行。本函数按 ``seq - BASE = execution.id`` 或任务关联
+    ``agent_task_id`` 回读执行记录，合成与 live detail 同形的只读视图，供
+    ``--seq`` / ``--task_id`` 两条审计路径定位；不写入、不改写历史 seq。
+    """
+    from src.kernel.issue_ident import AUTOPILOT_EVENT_SEQ_BASE, event_seq_domain
+
+    seq_int = int(seq or 0)
+    exec_id = (seq_int - AUTOPILOT_EVENT_SEQ_BASE
+               if seq_int and event_seq_domain(seq_int) == "autopilot" else 0)
+    _atid = str(agent_task_id or "").strip()
+    if exec_id <= 0 and not _atid:
+        return None
+
+    execution: dict = {}
+    linked_task: dict = {}
+    from src.kernel.session_manager import db_lock
+    with db_lock:
+        c = _rt_db.cursor()
+        try:
+            c.execute("SELECT * FROM autopilot_executions LIMIT 0")
+            cols = [str(d[0]) for d in (c.description or [])]
+            if not cols:
+                return None
+            if exec_id > 0:
+                c.execute("SELECT * FROM autopilot_executions WHERE id=? LIMIT 1",
+                          (exec_id,))
+            else:
+                c.execute("SELECT * FROM autopilot_executions WHERE agent_task_id=? "
+                          "ORDER BY id DESC LIMIT 1", (_atid,))
+            row = c.fetchone()
+            if not row:
+                return None
+            execution = dict(zip(cols, tuple(row)))
+            _linked_id = str(execution.get("agent_task_id") or _atid or "").strip()
+            if _linked_id:
+                try:
+                    _t = c.execute(
+                        "SELECT issue_id, repo_key FROM agent_tasks WHERE id=?",
+                        (_linked_id,)).fetchone()
+                    if _t:
+                        linked_task = {"issue_id": _t[0] or "", "repo_key": _t[1] or ""}
+                except Exception as _te:  # noqa: BLE001 - 任务回链缺失不阻断执行记录回读
+                    log.debug(f"autopilot detail linked task lookup failed id={_linked_id}: {_te}")
+        except Exception as _e:  # noqa: BLE001 - 域路由失败按未找到降级，不改变 404 语义
+            log.debug(f"autopilot detail execution lookup failed seq={seq_int} "
+                      f"task={_atid}: {_e}")
+            return None
+
+    autopilot_task_id = int(execution.get("task_id") or 0)
+    repo_key = linked_task.get("repo_key") or ""
+    task_name = ""
+    try:
+        from src.domains.mgmt.public import autopilot_task_brief_any
+        brief = autopilot_task_brief_any(autopilot_task_id) if autopilot_task_id else None
+        if brief:
+            repo_key = repo_key or (brief[0] or "")
+            task_name = brief[1] or ""
+    except Exception as _te:  # noqa: BLE001 - 任务简报缺失只影响标题，不阻断域路由
+        log.debug(f"autopilot detail task brief failed id={autopilot_task_id}: {_te}")
+
+    _status = str(execution.get("status") or "")
+    _result_text = execution.get("result") or ""
+    _error_text = execution.get("error") or ""
+    _resolved_seq = (seq_int if seq_int
+                     else AUTOPILOT_EVENT_SEQ_BASE + int(execution.get("id") or 0))
+    return {
+        "seq": _resolved_seq,
+        "seq_scope": "autopilot",
+        "seq_domain": "autopilot",
+        "repo_key": repo_key,
+        "issue_id": linked_task.get("issue_id") or "",
+        "event_type": "autopilot_event",
+        "source": "autopilot",
+        "agent_type": execution.get("agent_type") or "",
+        "title": task_name or "autopilot",
+        "actor": "",
+        "summary": _result_text or _error_text,
+        "payload": {"autopilot_execution": {
+            k: execution.get(k) for k in _AUTOPILOT_EXECUTION_PAYLOAD_KEYS if k in execution
+        }},
+        "status": _status,
+        "created_at": normalize_event_time(execution.get("created_at") or ""),
+        "runtime": "",
+        "skill": "",
+        "exit_code": None,
+        "duration": None,
+        "agent_logs": [],
+        "agent_logs_truncated": False,
+        "started_at": normalize_event_time(execution.get("started_at") or ""),
+        "completed_at": normalize_event_time(execution.get("completed_at") or ""),
+        "result": _result_text,
+        "error": _error_text,
+        "scene_id": "",
+        "task_id": execution.get("agent_task_id") or _atid,
+        "autopilot": {
+            "execution_id": execution.get("id"),
+            "task_id": autopilot_task_id,
+            "name": task_name,
+            "retry_count": execution.get("retry_count"),
+            "error_code": execution.get("error_code") or "",
+        },
+        "failure_info": None,
+        "completion_reason": "",
+        "prev_seq": 0,
+        "next_seq": 0,
+        "prev_agent": "",
+        "next_agent": "",
+        "nav_scope": "autopilot",
+        "nav_issue_id": "",
+    }
+
+
 @router.get("/detail/{seq}", operation_id="events_detail", summary="Event detail (result/log)", description="Event detail with payload/agent_logs/result for a seq.")
 def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key),
                      task_id: str = ""):
@@ -664,7 +787,22 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         row = c.fetchone()
         _col_names = [d[0] for d in (c.description or [])]
 
-    from src.api.deps import guard_repo_read
+    from src.api.deps import check_repo_access, guard_repo_read
+    from src.kernel.issue_ident import event_seq_domain
+
+    # Issue #7546：autopilot 合成 seq 不落 live events 表，按其高位域路由到
+    # autopilot_executions 回读执行记录；命中即返回同形只读详情，不裸 404。
+    if not row and event_seq_domain(seq) == "autopilot":
+        _ap_detail = _load_autopilot_execution_detail(seq=seq)
+        if _ap_detail:
+            check_repo_access(user, _ap_detail.get("repo_key") or "")
+            return _ap_detail
+
+    # Issue #6617：任务行可能保留了非 live 域的 event_seq（历史脏数据），按该 seq
+    # 定位恒 404。请求带 task_id 时按其实际 event_seq 反查 live 事件，闭合审计链；
+    # 仍查不到则在 404 里回带 task_id_fallback 结构化提示，不静默丢失定位线索。
+    # 回退数据与成功分支同口径：写入 detail 前先按任务所属仓库校验访问权，未授权
+    # 随 403 收口，不把 repo_key/resolved_seq 暴露给无权用户。
     _task_id_fallback = None
     if not row and task_id:
         _task_id_fallback = {"requested_seq": seq, "task_id": task_id,
@@ -680,14 +818,31 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
                         _enforce_repo_session_read_scope(user, [_fb_repo])
                         guard_repo_read(user, "repo.pipeline.read", _fb_repo)
                     _task_id_fallback.update({"repo_key": _fb_repo, "resolved_seq": _fb_seq})
+                    _fb_domain = event_seq_domain(_fb_seq)
                     if _fb_seq > 0:
                         c.execute(f"SELECT {_select_cols} FROM events WHERE seq=?", (_fb_seq,))
                         row = c.fetchone()
                         _col_names = [d[0] for d in (c.description or [])]
                         _task_id_fallback["status"] = (
                             "resolved" if row else "event_not_found")
+                        _task_id_fallback["event_seq_domain"] = _fb_domain
                     else:
                         _task_id_fallback["status"] = "task_event_seq_missing"
+                    if not row and (_fb_domain == "autopilot" or _fb_seq <= 0):
+                        # Issue #7546：任务行的 seq 属 autopilot 高位域（或已缺 seq）时，
+                        # 按 seq 域路由/agent_task_id 回链读执行记录，而不是二次查 live 表。
+                        _ap_detail = _load_autopilot_execution_detail(
+                            seq=_fb_seq if _fb_domain == "autopilot" else 0,
+                            agent_task_id=task_id if _fb_seq <= 0 else "")
+                        if _ap_detail:
+                            _task_id_fallback["status"] = "resolved"
+                            _task_id_fallback["event_seq_domain"] = "autopilot"
+                            _task_id_fallback["resolved_seq"] = _ap_detail.get("seq") or _fb_seq
+                            _ap_detail["task_id_fallback"] = _task_id_fallback
+                            check_repo_access(user, _ap_detail.get("repo_key") or _fb_repo)
+                            return _ap_detail
+                        if _fb_domain == "autopilot":
+                            _task_id_fallback["event_seq_domain"] = "autopilot"
         except HTTPException:
             raise
         except Exception as _fb_e:
@@ -3241,7 +3396,6 @@ def list_events(owner: str, repo: str,
     _cand = set(repo_key_candidates_ci(f"{owner}/{repo}"))
 
     _enforce_repo_session_read_scope(user, _cand)
-
     from src.api.deps import guard_repo_read
     guard_repo_read(user, "repo.pipeline.read", repo_key)
 

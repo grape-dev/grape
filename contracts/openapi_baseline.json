@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 538,
-  "min_endpoint_count": 484,
+  "endpoint_count": 542,
+  "min_endpoint_count": 487,
   "groups": [
     "a2a",
     "agents",
@@ -22,6 +22,7 @@
     "im",
     "issues",
     "knowledge",
+    "latency",
     "obs",
     "org",
     "orgs",
@@ -29,7 +30,9 @@
     "pipeline",
     "plugin",
     "plugins",
+    "pre",
     "project",
+    "proxy",
     "repos",
     "runs",
     "runtime",
@@ -45,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "add context interface endpoints (/api/context)",
-  "source_commit": "unknown"
+  "change_reason": "absorb dev round 11: merge origin/dev into feat/weekly-mys-1221d-to-dev",
+  "source_commit": "b6c4798a6f"
 }

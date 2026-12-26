@@ -195,6 +195,19 @@ def _resolve_org_id_before_lock(repo_key: str) -> str | None:
     except Exception as e:
         log.warning(f"resolve org_id before event lock failed repo={repo_key}: {e}")
         return None
+def _repo_org_id(repo_key: str) -> str:
+    """事件落库的 org 归属；必须在 runtime 域锁外调用（Issue #6711 锁序）。
+
+    managed_repos 读在 mgmt 侧持进程级 session db_lock，在 runtime 域锁内取即
+    跨锁族嵌套（锁序护栏禁止的形态）。读取失败按未归属处理——事件写入不因
+    mgmt 读抖动失败。
+    """
+    try:
+        from src.domains.mgmt.public import get_org_id_by_repo_key
+        return str(get_org_id_by_repo_key(repo_key) or "")
+    except Exception as e:
+        log.warning(f"event org prefetch failed repo={repo_key}: {e}")
+        return ""
 
 
 def _insert_event_row(c, repo_key: str, event_type: str, title: str, issue_id: str,
@@ -893,6 +906,8 @@ def append_event(repo_key: str, event_type: str, title: str = "",
     _org_id_pre = _resolve_org_id_before_lock(repo_key)
     if _org_id_pre is None:
         return 0
+    _org_id = str(_org_id_pre)
+
     with db_lock:
         _replay_round = 0
         while True:
@@ -901,8 +916,9 @@ def append_event(repo_key: str, event_type: str, title: str = "",
                 _seq = _insert_event_row(
                     c, repo_key, event_type, title, issue_id, agent_type, source, actor,
                     summary, payload, status, result, scene_id, entity_type,
-                    idempotency_key, completed_at, org_id=_org_id_pre,
+                    idempotency_key, completed_at, org_id=_org_id,
                     skill=skill)
+
                 if _seq:
                     if (event_type in ("a2a_event", "cross_scene_handoff")
                             and isinstance(payload, dict)):
@@ -964,6 +980,8 @@ def append_queued_a2a_event(repo_key: str, *, issue_id: str, agent_type: str,
     _org_id_pre = _resolve_org_id_before_lock(repo_key)
     if _org_id_pre is None:
         return 0
+    _org_id = str(_org_id_pre)
+
     with db_lock:
         _replay_round = 0
         while True:
@@ -991,7 +1009,8 @@ def append_queued_a2a_event(repo_key: str, *, issue_id: str, agent_type: str,
                 _seq = _insert_event_row(
                     c, repo_key, "a2a_event", title, issue_id, agent_type, "a2a", "",
                     summary, _payload, "queued", "", "", "", idempotency_key, "",
-                    org_id=_org_id_pre, skill=skill)
+                    org_id=_org_id, skill=skill)
+
                 if _seq:
                     from src.domains.runtime.pipeline.dispatch_closure import (
                         RECEIPT_ACCEPTED)
@@ -2280,13 +2299,16 @@ def append_comment_dedup_event(repo_key: str, *, event_type: str, title: str, is
     _org_id_pre = _resolve_org_id_before_lock(repo_key)
     if _org_id_pre is None:
         return 0
+    _org_id = str(_org_id_pre)
+
     with db_lock:
         try:
             c = db.cursor()
             _seq = _insert_event_row(
                 c, repo_key, event_type, title, issue_id, agent_type, source, actor,
                 evidence, payload, "skipped", DUPLICATE_COMMENT_CONTENT_REASON, scene_id,
-                entity_type, "", "", org_id=_org_id_pre)
+                entity_type, "", "", org_id=_org_id)
+
             db.commit()
         except Exception as e:
             log.warning(f"append_comment_dedup_event failed: {e}")
@@ -3407,7 +3429,7 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                                     if not isinstance(_pv, dict):
                                         _pv = {}
                                     from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
-                                        derive_reviewed_head_sha as _derive_reviewed,
+                                        derive_completion_reviewed_head_sha as _derive_reviewed,
                                     )
                                     _reviewed = _derive_reviewed(_pv, result, "")
                                     _prev_reviewed = str(
