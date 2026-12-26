@@ -218,8 +218,11 @@ def _can_write_scene_repo(user: dict, repo_key: str) -> bool:
         _require_scene_repo_read(user, repo_key)
         _require_scene_repo_write(user, repo_key, "repo.scene.update")
         return True
-    except Exception:
-        return False
+    except HTTPException as exc:
+        if exc.status_code in (401, 403, 404):
+            log.info(f"scene repo write denied: repo={repo_key} status={exc.status_code}")
+            return False
+        raise
 
 
 def _require_market_scene_owner(user: dict, scene: dict, action: str) -> None:
@@ -2492,11 +2495,11 @@ def update_market_scene(market_id: int, body: UpdateMarketSceneRequest,
     if scene.get("source") == "official":
         raise HTTPException(status_code=403, detail={"code": 403, "message": "官方/系统场景不可编辑"})
 
+    _require_market_scene_owner(user, scene, "编辑")
+
     if body.nodes:
         _validate_scene_node_roles(body.nodes)
         _validate_scene_node_artifacts(body.nodes)
-
-    _require_market_scene_owner(user, scene, "编辑")
 
     if body.nodes:
         _validate_scene_skill_scope(body.nodes, scene.get("repo_key", ""))
@@ -3909,6 +3912,11 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
         except Exception:
             pass
 
+    if not repo_key:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "需要选择仓库"})
+    _require_scene_repo_read(user, repo_key)
+    _require_scene_repo_write(user, repo_key, "repo.scene.update")
+
     existing = _query_scene_by_id(scene_id, repo_key=repo_key)
     if not existing:
         raise HTTPException(status_code=404, detail={"code": 404, "message": f"场景 '{scene_id}' 不存在"})
@@ -3968,8 +3976,6 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
         _validate_scene_skill_scope(_update_nodes, repo_key, scene_id=scene_id,
                                     operator_id=_operator_id)
         _validate_scene_plugin_scope(_update_nodes, repo_key, user_id=user.get("id") or "")
-    _require_scene_repo_read(user, repo_key)
-    _require_scene_repo_write(user, repo_key, "repo.scene.update")
     if repo_key and body.nodes:
         _persist_scene_skill_ids(_update_nodes, repo_key, scene_id,
                                  operator_id=_operator_id)
@@ -4002,6 +4008,8 @@ def delete_scene(scene_id: str, user: dict = Depends(require_no_session_token), 
         except Exception:
             pass
 
+    if not repo_key:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "需要选择仓库"})
     _require_scene_repo_read(user, repo_key)
     _require_scene_repo_write(user, repo_key, "repo.scene.delete")
 
@@ -5077,6 +5085,8 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
         repo_key = _resolve_repo_key(repo)
     if not repo_key:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "需要选择仓库"})
+    _require_scene_repo_read(user, repo_key)
+    _require_scene_repo_write(user, repo_key, "repo.scene.update")
 
     if not body.work_branch or not body.work_branch.strip():
         raise HTTPException(status_code=400, detail={"code": 400, "message": "工作分支不能为空"})
@@ -5208,8 +5218,6 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
         if _f.get("name") not in _preset_decl_map:
             _f["preset"] = False
 
-    _require_scene_repo_read(user, repo_key)
-    _require_scene_repo_write(user, repo_key, "repo.scene.update")
     from src.kernel.scene_custom_env import encrypt_custom_fields as _encrypt_custom_fields
     _custom_fields = _encrypt_custom_fields(_custom_fields)
     _a2a_tail_template = _normalize_handoff_declaration(

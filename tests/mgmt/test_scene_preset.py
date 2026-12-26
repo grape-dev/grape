@@ -4,6 +4,7 @@ import pytest
 from src.kernel.session_manager import db, db_lock
 
 RK = "gitcode:org/presetenv"
+UID = "9148"
 
 
 @pytest.fixture(autouse=True)
@@ -12,6 +13,7 @@ def _clean():
         c = db.cursor()
         c.execute("DELETE FROM issue WHERE repo_key=?", (RK,))
         c.execute("DELETE FROM managed_repos WHERE repo_key=?", (RK,))
+        c.execute("DELETE FROM user_repos WHERE repo_key=?", (RK,))
         c.execute("DELETE FROM devops_pipeline_scene WHERE repo_key=?", (RK,))
         db.commit()
     yield
@@ -19,7 +21,20 @@ def _clean():
         c = db.cursor()
         c.execute("DELETE FROM issue WHERE repo_key=?", (RK,))
         c.execute("DELETE FROM managed_repos WHERE repo_key=?", (RK,))
+        c.execute("DELETE FROM user_repos WHERE repo_key=?", (RK,))
         c.execute("DELETE FROM devops_pipeline_scene WHERE repo_key=?", (RK,))
+        db.commit()
+
+
+def _seed_member(user_id=UID):
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT OR IGNORE INTO managed_repos (repo_key, repo_owner, repo_name, full_name) "
+            "VALUES (?,?,?,?)", (RK, "org", "presetenv", "presetenv"))
+        c.execute(
+            "INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, is_admin, is_join) "
+            "VALUES (?,?,?,?,1,1)", (user_id, RK, "org", "presetenv"))
         db.commit()
 
 
@@ -48,6 +63,8 @@ class _Body:
     def __init__(self, work_branch="main", custom_fields=None):
         self.work_branch = work_branch
         self.custom_fields = custom_fields or []
+        self.a2a_tail_template = None
+        self.evaluation_type = None
 
 
 _PRESET_JSON = json.dumps([
@@ -87,19 +104,8 @@ def test_get_advanced_options_returns_preset_flag():
             {"name": "MY_OWN", "value": "v", "is_secret": False, "scope": ["all"], "preset": False},
         ],
     }))
-    with db_lock:
-        c = db.cursor()
-        c.execute(
-            "INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, is_admin, is_join) "
-            "VALUES (?,?,?,?,1,1)", ("9148", RK, "org", "presetenv"))
-        db.commit()
-    try:
-        d = get_advanced_options("s1", user={"id": "9148"}, repo="org/presetenv")
-    finally:
-        with db_lock:
-            c = db.cursor()
-            c.execute("DELETE FROM user_repos WHERE repo_key=? AND user_id=?", (RK, "9148"))
-            db.commit()
+    _seed_member()
+    d = get_advanced_options("s1", user={"id": UID}, repo="org/presetenv")
     by_name = {x["name"]: x for x in d["custom_fields"]}
     assert by_name["AI_MODEL"]["preset"] is True
     assert by_name["MY_OWN"]["preset"] is False
@@ -114,15 +120,16 @@ def test_save_preset_protected_fields():
         ],
         "preset_custom_fields": json.loads(_PRESET_JSON),
     }))
+    _seed_member()
     save_advanced_options(
         "s1",
         _Body("main", [
             {"name": "AI_MODEL", "value": "gpt4", "is_secret": False, "scope": ["sre"], "preset": True},
             {"name": "HACKED", "value": "x", "is_secret": False, "scope": ["all"], "preset": False},
         ]),
-        user={"user_id": 0}, repo="org/presetenv")
+        user={"id": UID}, repo="org/presetenv")
 
-    d = get_advanced_options("s1", user={"user_id": 0}, repo="org/presetenv")
+    d = get_advanced_options("s1", user={"id": UID}, repo="org/presetenv")
     names = {x["name"] for x in d["custom_fields"]}
     by_name = {x["name"]: x for x in d["custom_fields"]}
     assert "AI_MODEL" in names and "AI_API_KEY" in names and "HACKED" in names
@@ -142,11 +149,12 @@ def test_save_preset_cannot_be_deleted():
         ],
         "preset_custom_fields": json.loads(_PRESET_JSON),
     }))
+    _seed_member()
     save_advanced_options(
         "s1",
         _Body("main", [{"name": "NEW_VAR", "value": "n", "is_secret": False, "scope": ["all"], "preset": False}]),
-        user={"user_id": 0}, repo="org/presetenv")
-    d = get_advanced_options("s1", user={"user_id": 0}, repo="org/presetenv")
+        user={"id": UID}, repo="org/presetenv")
+    d = get_advanced_options("s1", user={"id": UID}, repo="org/presetenv")
     names = {x["name"] for x in d["custom_fields"]}
     assert "AI_API_KEY" in names
     assert names >= {"AI_API_KEY", "NEW_VAR"}
@@ -169,15 +177,16 @@ def test_description_persisted_and_locked():
     preset = json.dumps([
         {"name": "AI_MODEL", "is_secret": False, "scope": ["all"], "default_value": "", "description": "模型名称，如 gpt-4o"},
     ])
+    _seed_member()
     _seed_scene("s1")
     _merge_preset_custom_fields("s1", RK, preset)
-    d1 = get_advanced_options("s1", user={"user_id": 0}, repo="org/presetenv")
+    d1 = get_advanced_options("s1", user={"id": UID}, repo="org/presetenv")
     item1 = [x for x in d1["custom_fields"] if x["name"] == "AI_MODEL"][0]
     assert item1["description"] == "模型名称，如 gpt-4o"
     save_advanced_options(
         "s1",
         _Body("main", [{"name": "AI_MODEL", "value": "gpt-4o", "is_secret": False, "scope": ["all"], "preset": True, "description": "HACKED"}]),
-        user={"user_id": 0}, repo="org/presetenv")
-    d2 = get_advanced_options("s1", user={"user_id": 0}, repo="org/presetenv")
+        user={"id": UID}, repo="org/presetenv")
+    d2 = get_advanced_options("s1", user={"id": UID}, repo="org/presetenv")
     item2 = [x for x in d2["custom_fields"] if x["name"] == "AI_MODEL"][0]
     assert item2["description"] == "模型名称，如 gpt-4o"

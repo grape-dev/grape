@@ -183,9 +183,9 @@ def decrypt_secret_value(value: str) -> str:
     try:
         return crypto.decrypt(value[len(_SECRET_ENC_PREFIX):])
     except Exception as exc:
-        log.warning("scene custom field decrypt failed, treating stored value as plaintext: %s",
+        log.warning("scene custom field decrypt failed, clearing stored value: %s",
                     type(exc).__name__)
-        return value
+        return ""
 
 
 def encrypt_custom_field(field: dict) -> dict:

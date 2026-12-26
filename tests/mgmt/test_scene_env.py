@@ -4,6 +4,7 @@ import pytest
 from src.kernel.session_manager import db, db_lock
 
 RK = "gitcode:org/sceneenv"
+UID = "5100"
 
 
 @pytest.fixture(autouse=True)
@@ -12,6 +13,7 @@ def _clean():
         c = db.cursor()
         c.execute("DELETE FROM issue WHERE repo_key=?", (RK,))
         c.execute("DELETE FROM managed_repos WHERE repo_key=?", (RK,))
+        c.execute("DELETE FROM user_repos WHERE repo_key=?", (RK,))
         c.execute("DELETE FROM devops_pipeline_scene WHERE repo_key=?", (RK,))
         db.commit()
     yield
@@ -19,6 +21,7 @@ def _clean():
         c = db.cursor()
         c.execute("DELETE FROM issue WHERE repo_key=?", (RK,))
         c.execute("DELETE FROM managed_repos WHERE repo_key=?", (RK,))
+        c.execute("DELETE FROM user_repos WHERE repo_key=?", (RK,))
         c.execute("DELETE FROM devops_pipeline_scene WHERE repo_key=?", (RK,))
         db.commit()
 
@@ -42,6 +45,18 @@ def _seed_issue(issue_number, scene_id):
         db.commit()
 
 
+def _seed_member():
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT OR IGNORE INTO managed_repos (repo_key, repo_owner, repo_name, full_name) "
+            "VALUES (?,?,?,?)", (RK, "org", "sceneenv", "sceneenv"))
+        c.execute(
+            "INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, is_admin, is_join) "
+            "VALUES (?,?,?,?,1,1)", (UID, RK, "org", "sceneenv"))
+        db.commit()
+
+
 def _seed_scene(scene_id, advanced_options=None):
     with db_lock:
         c = db.cursor()
@@ -50,6 +65,7 @@ def _seed_scene(scene_id, advanced_options=None):
             "VALUES (?,?,?,?,?,?)",
             (scene_id, "DevOps Scene", RK, "[]", 1, advanced_options or "{}"))
         db.commit()
+    _seed_member()
 
 
 def _inject(issue_id="5", agent_type="", scene_id_override=""):
@@ -120,12 +136,14 @@ def test_save_advanced_options_validates_uppercase_and_reserved():
     def _save(fields):
         return save_advanced_options("devops-scene",
                                      _Body(work_branch="main", custom_fields=fields),
-                                     user={"user_id": 0}, repo="org/sceneenv")
+                                     user={"id": UID}, repo="org/sceneenv")
 
     class _Body:
         def __init__(self, work_branch="", custom_fields=None):
             self.work_branch = work_branch
             self.custom_fields = custom_fields or []
+            self.a2a_tail_template = None
+            self.evaluation_type = None
 
     try:
         _save([{"name": "bad_key", "value": "1"}])
@@ -138,7 +156,7 @@ def test_save_advanced_options_validates_uppercase_and_reserved():
     except HTTPException as e:
         assert e.status_code == 400
     _save([{"name": "GOOD_KEY", "value": "1", "is_secret": True}])
-    d = get_advanced_options("devops-scene", user={"user_id": 0}, repo="org/sceneenv")
+    d = get_advanced_options("devops-scene", user={"id": UID}, repo="org/sceneenv")
     assert d["custom_fields"][0]["name"] == "GOOD_KEY"
     assert d["custom_fields"][0]["is_secret"] is True
     assert d["custom_fields"][0]["value"] == ""
@@ -155,14 +173,16 @@ def test_secret_blank_value_preserves_old_value():
         def __init__(self, work_branch="", custom_fields=None):
             self.work_branch = work_branch
             self.custom_fields = custom_fields or []
+            self.a2a_tail_template = None
+            self.evaluation_type = None
 
     save_advanced_options("devops-scene",
                           _Body(work_branch="main", custom_fields=[{"name": "DEPLOY_SECRET", "value": "orig", "is_secret": True}]),
-                          user={"user_id": 0}, repo="org/sceneenv")
+                          user={"id": UID}, repo="org/sceneenv")
     save_advanced_options("devops-scene",
                           _Body(work_branch="main", custom_fields=[{"name": "DEPLOY_SECRET", "value": "", "is_secret": True}]),
-                          user={"user_id": 0}, repo="org/sceneenv")
-    d = get_advanced_options("devops-scene", user={"user_id": 0}, repo="org/sceneenv")
+                          user={"id": UID}, repo="org/sceneenv")
+    d = get_advanced_options("devops-scene", user={"id": UID}, repo="org/sceneenv")
     assert d["custom_fields"][0]["name"] == "DEPLOY_SECRET"
     assert d["custom_fields"][0]["value"] == ""
     assert d["custom_fields"][0]["has_value"] is True
@@ -177,14 +197,16 @@ def test_unchecking_secret_keeps_value_and_returns_plaintext():
         def __init__(self, work_branch="", custom_fields=None):
             self.work_branch = work_branch
             self.custom_fields = custom_fields or []
+            self.a2a_tail_template = None
+            self.evaluation_type = None
 
     save_advanced_options("devops-scene",
                           _Body(work_branch="main", custom_fields=[{"name": "MY_KEY", "value": "real-value", "is_secret": True}]),
-                          user={"user_id": 0}, repo="org/sceneenv")
+                          user={"id": UID}, repo="org/sceneenv")
     save_advanced_options("devops-scene",
                           _Body(work_branch="main", custom_fields=[{"name": "MY_KEY", "value": "real-value", "is_secret": False}]),
-                          user={"user_id": 0}, repo="org/sceneenv")
-    d = get_advanced_options("devops-scene", user={"user_id": 0}, repo="org/sceneenv")
+                          user={"id": UID}, repo="org/sceneenv")
+    d = get_advanced_options("devops-scene", user={"id": UID}, repo="org/sceneenv")
     item = d["custom_fields"][0]
     assert item["name"] == "MY_KEY"
     assert item["is_secret"] is False
@@ -201,6 +223,8 @@ def test_secret_suffix_name_explicit_false_stays_plain():
         def __init__(self, work_branch="", custom_fields=None):
             self.work_branch = work_branch
             self.custom_fields = custom_fields or []
+            self.a2a_tail_template = None
+            self.evaluation_type = None
 
     f = normalize_custom_field({"name": "AUTH_KEY", "value": "v", "is_secret": False})
     assert f["is_secret"] is False
@@ -208,12 +232,12 @@ def test_secret_suffix_name_explicit_false_stays_plain():
     save_advanced_options("devops-scene",
                           _Body(work_branch="main", custom_fields=[
                               {"name": "AUTH_KEY", "value": "v", "is_secret": False},
-                              {"name": "BOT_TOKEN", "value": "t"}]),
-                          user={"user_id": 0}, repo="org/sceneenv")
-    d = get_advanced_options("devops-scene", user={"user_id": 0}, repo="org/sceneenv")
+                              {"name": "MY_TOKEN", "value": "t"}]),
+                          user={"id": UID}, repo="org/sceneenv")
+    d = get_advanced_options("devops-scene", user={"id": UID}, repo="org/sceneenv")
     by_name = {x["name"]: x for x in d["custom_fields"]}
     assert by_name["AUTH_KEY"]["is_secret"] is False
-    assert by_name["BOT_TOKEN"]["is_secret"] is True
+    assert by_name["MY_TOKEN"]["is_secret"] is True
 
 
 def test_fallback_to_repo_dev_scene():
@@ -294,11 +318,13 @@ def test_scope_invalid_all_400():
         def __init__(self, work_branch="", custom_fields=None):
             self.work_branch = work_branch
             self.custom_fields = custom_fields or []
+            self.a2a_tail_template = None
+            self.evaluation_type = None
 
     try:
         save_advanced_options("devops-scene",
                               _Body(work_branch="main", custom_fields=[{"name": "X", "value": "1", "scope": ["hacker"]}]),
-                              user={"user_id": 0}, repo="org/sceneenv")
+                              user={"id": UID}, repo="org/sceneenv")
         assert False, "invalid scope should be rejected"
     except HTTPException as e:
         assert e.status_code == 400
@@ -313,14 +339,16 @@ def test_scope_persisted_through_get_for_refill():
         def __init__(self, work_branch="", custom_fields=None):
             self.work_branch = work_branch
             self.custom_fields = custom_fields or []
+            self.a2a_tail_template = None
+            self.evaluation_type = None
 
     save_advanced_options("devops-scene",
                           _Body(work_branch="main", custom_fields=[
                               {"name": "HUAWEI_AK", "value": "ak", "is_secret": True, "scope": ["sre"]},
                               {"name": "CICD_ENV", "value": "v", "scope": ["coding", "qa"]},
                           ]),
-                          user={"user_id": 0}, repo="org/sceneenv")
-    d = get_advanced_options("devops-scene", user={"user_id": 0}, repo="org/sceneenv")
+                          user={"id": UID}, repo="org/sceneenv")
+    d = get_advanced_options("devops-scene", user={"id": UID}, repo="org/sceneenv")
     by_name = {x["name"]: x for x in d["custom_fields"]}
     assert by_name["HUAWEI_AK"]["scope"] == ["sre"]
     assert by_name["CICD_ENV"]["scope"] == ["coding", "qa"]
@@ -489,10 +517,12 @@ def test_5221_preset_bind_repo_backfilled_on_update():
         def __init__(self, work_branch="", custom_fields=None):
             self.work_branch = work_branch
             self.custom_fields = custom_fields or []
+            self.a2a_tail_template = None
+            self.evaluation_type = None
 
     save_advanced_options("devops-scene",
                           _Body(work_branch="main", custom_fields=[{"name": "BLOG_HOST", "value": "new"}]),
-                          user={"user_id": 0}, repo="org/sceneenv")
-    d = get_advanced_options("devops-scene", user={"user_id": 0}, repo="org/sceneenv")
+                          user={"id": UID}, repo="org/sceneenv")
+    d = get_advanced_options("devops-scene", user={"id": UID}, repo="org/sceneenv")
     by_name = {x["name"]: x for x in d["custom_fields"]}
     assert by_name["BLOG_HOST"]["bind_repo"] == "org/fork"

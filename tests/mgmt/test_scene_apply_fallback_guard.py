@@ -174,20 +174,39 @@ def test_copy_scene_route_reports_advanced_options_not_copied():
 
 def test_advanced_options_404_explains_scope(monkeypatch):
     from src.domains.mgmt.routes import scenes as sr
+    from src.kernel.session_manager import db, db_lock
 
+    rk = "gitcode:o8148/r8148"
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT OR IGNORE INTO managed_repos (repo_key, repo_owner, repo_name, full_name) "
+            "VALUES (?,?,?,?)", (rk, "o8148", "r8148", "r8148"))
+        c.execute(
+            "INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, is_admin, is_join) "
+            "VALUES (?,?,?,?,1,1)", ("8148", rk, "o8148", "r8148"))
+        db.commit()
     monkeypatch.setattr("src.domains.mgmt.pipeline_config._query_scene_by_id", lambda sid, repo_key="": None)
     monkeypatch.setattr("src.domains.mgmt.pipeline_config.get_scenes", lambda repo_key="": [{"id": "custom-abc123"}])
-    monkeypatch.setattr(sr, "_resolve_repo_key", lambda r: "gitcode:o/r")
+    monkeypatch.setattr(sr, "_resolve_repo_key", lambda r: rk)
 
-    with pytest.raises(HTTPException) as ei:
-        sr.save_advanced_options(
-            "default", sr.AdvancedOptionsRequest(work_branch="main"), {"id": 1, "username": "u"}, repo="o/r")
+    try:
+        with pytest.raises(HTTPException) as ei:
+            sr.save_advanced_options(
+                "default", sr.AdvancedOptionsRequest(work_branch="main"),
+                {"id": "8148", "username": "u"}, repo="o8148/r8148")
 
-    assert ei.value.status_code == 404
-    msg = ei.value.detail["message"]
-    assert "仓库级场景副本" in msg, "必须说清只接受仓库副本（作用域语义），而不是含糊的「场景不存在」"
-    assert "custom-xxxxxxxx" in msg, "必须给出副本 id 形状，用户才知道下一步去哪拿"
-    assert ei.value.detail["scene_ids"] == ["custom-abc123"]
+        assert ei.value.status_code == 404
+        msg = ei.value.detail["message"]
+        assert "仓库级场景副本" in msg, "必须说清只接受仓库副本（作用域语义），而不是含糊的「场景不存在」"
+        assert "custom-xxxxxxxx" in msg, "必须给出副本 id 形状，用户才知道下一步去哪拿"
+        assert ei.value.detail["scene_ids"] == ["custom-abc123"]
+    finally:
+        with db_lock:
+            c = db.cursor()
+            c.execute("DELETE FROM managed_repos WHERE repo_key=?", (rk,))
+            c.execute("DELETE FROM user_repos WHERE repo_key=?", (rk,))
+            db.commit()
 
 
 

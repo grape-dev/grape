@@ -54,6 +54,7 @@ def _cleanup(repo_key: str, scene_id: str):
         c.execute("DELETE FROM events WHERE repo_key=?", (repo_key,))
         c.execute("DELETE FROM agent_tasks WHERE repo_key=?", (repo_key,))
         c.execute("DELETE FROM managed_repos WHERE repo_key=?", (repo_key,))
+        c.execute("DELETE FROM user_repos WHERE repo_key=?", (repo_key,))
         db.commit()
     invalidate_scene_cache(scene_id, repo_key)
 
@@ -237,13 +238,23 @@ class TestCreateUpdateSceneScopeMismatch:
         scene_id = f"sc-{uuid.uuid4().hex[:8]}"
         sname = f"usk657_{uuid.uuid4().hex[:6]}"
         try:
+            with db_lock:
+                c = db.cursor()
+                c.execute(
+                    "INSERT OR IGNORE INTO managed_repos (repo_key, repo_owner, repo_name, full_name) "
+                    "VALUES (?,?,?,?)", (repo_key, owner, repo, repo))
+                c.execute(
+                    "INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, is_admin, is_join) "
+                    "VALUES (?,?,?,?,1,1)", ("1", repo_key, owner, repo))
+                db.commit()
             _mk_skill_row(scope="user", owner="42", sname=sname)
             _create_scene(scene_id, repo_key, [
                 {"id": "issue", "tag": "issue", "skill": "issue-cli", "enabled": True}])
             body = UpdateSceneRequest(
                 nodes=[SceneNodeInput(id="issue", tag="issue", skill=sname)])
             with pytest.raises(HTTPException) as ei:
-                update_scene(scene_id, body, user={}, repo=f"{owner}/{repo}")
+                update_scene(scene_id, body,
+                             user={"id": 1, "username": "me657"}, repo=f"{owner}/{repo}")
             assert ei.value.status_code == 400
             msg = ei.value.detail["message"]
             assert "scope 不匹配" in msg and sname in msg

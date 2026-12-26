@@ -9,6 +9,7 @@ from src.kernel.session_manager import db, db_lock
 RK = "gitcode:org/scene8148"
 REPO_PARAM = "org/scene8148"
 SCENE = "scene-8148"
+EMPTY_SCENE = "scene-8148-empty"
 OWNER_ID = "8148001"
 OTHER_ID = "8148002"
 
@@ -18,6 +19,7 @@ def _clean():
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM devops_pipeline_scene WHERE repo_key=?", (RK,))
+        c.execute("DELETE FROM devops_pipeline_scene WHERE scene_id=?", (EMPTY_SCENE,))
         c.execute("DELETE FROM managed_repos WHERE repo_key=?", (RK,))
         c.execute("DELETE FROM user_repos WHERE repo_key=?", (RK,))
         c.execute("DELETE FROM issue WHERE repo_key=?", (RK,))
@@ -31,6 +33,7 @@ def _clean():
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM devops_pipeline_scene WHERE repo_key=?", (RK,))
+        c.execute("DELETE FROM devops_pipeline_scene WHERE scene_id=?", (EMPTY_SCENE,))
         c.execute("DELETE FROM managed_repos WHERE repo_key=?", (RK,))
         c.execute("DELETE FROM user_repos WHERE repo_key=?", (RK,))
         c.execute("DELETE FROM issue WHERE repo_key=?", (RK,))
@@ -133,6 +136,105 @@ def test_scene_update_delete_and_advanced_options_reject_non_member():
     assert ei.value.status_code == 403
 
     assert _raw_ao() == {}
+
+
+def test_empty_repo_key_update_and_delete_rejected():
+    from src.domains.mgmt.routes.scenes import (
+        UpdateSceneRequest, delete_scene, update_scene,
+    )
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT OR REPLACE INTO devops_pipeline_scene "
+            "(scene_id, name, repo_key, nodes_json, is_active, advanced_options) "
+            "VALUES (?,?,?,?,?,?)",
+            (EMPTY_SCENE, "Empty", "", "[]", 1, "{}"))
+        db.commit()
+    other = _user(OTHER_ID)
+    with pytest.raises(HTTPException) as ei:
+        update_scene(EMPTY_SCENE, UpdateSceneRequest(nodes=[], name="HACKED"),
+                     user=other, repo="")
+    assert ei.value.status_code == 400
+    with pytest.raises(HTTPException) as ei:
+        delete_scene(EMPTY_SCENE, user=other, repo="")
+    assert ei.value.status_code == 400
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "SELECT name, is_active FROM devops_pipeline_scene WHERE scene_id=?",
+            (EMPTY_SCENE,))
+        row = c.fetchone()
+    assert row == ("Empty", 1)
+
+
+def test_non_member_gets_403_before_input_validation():
+    from src.domains.mgmt.routes.scenes import (
+        SceneNodeInput, UpdateMarketSceneRequest, UpdateSceneRequest,
+        save_advanced_options, update_market_scene, update_scene,
+    )
+    _seed_repo()
+    _seed_scene()
+    mid = _seed_market(owner_id=OWNER_ID, repo_key=RK)
+    other = _user(OTHER_ID)
+
+    with pytest.raises(HTTPException) as ei:
+        update_scene(SCENE, UpdateSceneRequest(
+            nodes=[SceneNodeInput(id="bad_role", tag="阶段", skill="vod")]),
+            user=other, repo=REPO_PARAM)
+    assert ei.value.status_code == 403
+
+    with pytest.raises(HTTPException) as ei:
+        save_advanced_options(SCENE, _body(work_branch="", custom_fields=[
+            {"name": "bad_key", "value": "1"}]), user=other, repo=REPO_PARAM)
+    assert ei.value.status_code == 403
+
+    with pytest.raises(HTTPException) as ei:
+        update_market_scene(mid, UpdateMarketSceneRequest(
+            nodes=[{"id": "bad_role", "tag": "阶段", "skill": "vod"}]),
+            user=other)
+    assert ei.value.status_code == 403
+
+
+def test_corrupt_secret_value_not_returned_as_ciphertext():
+    from src.domains.mgmt.routes.scenes import (
+        SceneAdvancedOptionsRevealBody, reveal_advanced_options_secret,
+    )
+    from src.domains.mgmt.auth.password import hash_password
+    _seed_repo()
+    corrupt = "enc:not-a-valid-ciphertext"
+    _seed_scene(json.dumps({
+        "work_branch": "main",
+        "custom_fields": [{"name": "DEPLOY_SECRET", "value": corrupt,
+                           "is_secret": True, "scope": ["all"]}],
+    }))
+    uid = f"8148{uuid.uuid4().hex[:8]}"
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO grape_accounts (id, username, email, password_hash, nickname, status, token_version) "
+            "VALUES (?,?,?,?,?,1,0)", (uid, uid, None, hash_password("pw8148"), uid))
+        c.execute("INSERT OR REPLACE INTO issue (user_id, assignee, repo_key, issue_number, scene_id) "
+                  "VALUES (?,?,?,?,?)", (OWNER_ID, "", RK, 8148, SCENE))
+        db.commit()
+    _seed_repo(uid)
+    try:
+        member = _user(uid)
+        with pytest.raises(HTTPException) as ei:
+            reveal_advanced_options_secret(
+                SCENE, SceneAdvancedOptionsRevealBody(name="DEPLOY_SECRET", password="pw8148"),
+                user=member, repo=REPO_PARAM)
+        assert ei.value.status_code == 404
+        from src.domains.runtime.pipeline.event_pipeline import _inject_scene_env
+        env = {}
+        _inject_scene_env(env, RK, "8148", "coding")
+        assert env.get("DEPLOY_SECRET", "") == ""
+        assert corrupt not in env.values()
+    finally:
+        with db_lock:
+            c = db.cursor()
+            c.execute("DELETE FROM issue WHERE repo_key=?", (RK,))
+            c.execute("DELETE FROM grape_accounts WHERE id=?", (uid,))
+            db.commit()
 
 
 def test_member_can_update_scene_and_advanced_options():
