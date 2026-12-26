@@ -202,3 +202,65 @@ def test_repo_writer_post_allowed(client, monkeypatch):
     assert r.json().get("enabled") is False
     cfg = _config_of(inst)
     assert cfg.get("cards_enabled") is False
+
+
+def _patch_runtime_install(monkeypatch, cfg: dict):
+    writes = []
+    mode_writes = []
+    monkeypatch.setattr(
+        "src.domains.mgmt.public.installation_detail_by_id_any",
+        lambda rid: ("dingtalk", "repo", "", REPO_KEY, json.dumps(cfg)))
+    monkeypatch.setattr(
+        "src.domains.mgmt.public.installation_set_config_and_fingerprint_any",
+        lambda cfg_json, fp, rid: writes.append(json.loads(cfg_json)) or 1)
+    monkeypatch.setattr(
+        "src.domains.mgmt.public.installation_active_configs_by_type_any",
+        lambda channel_type: [])
+    monkeypatch.setattr("src.domains.mgmt.public.log_audit", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "src.domains.runtime.im.adapters.dingtalk.cards.set_card_mode_file",
+        lambda enabled: mode_writes.append(enabled))
+    return writes, mode_writes
+
+
+def _runtime_request():
+    from types import SimpleNamespace
+    return SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"))
+
+
+def test_runtime_route_readonly_post_denied_without_side_effects(monkeypatch):
+    import asyncio
+    from fastapi import HTTPException
+    from src.domains.runtime.routes import im as rt
+
+    cfg = {"app_id": REPO_APP_ID, "app_secret": "sec_repo",
+           "dingtalk_cards": {"card": "tpl-existing"}, "cards_enabled": True}
+    writes, mode_writes = _patch_runtime_install(monkeypatch, cfg)
+    _patch_repo_identity(monkeypatch, readable=True, writable=False)
+
+    with pytest.raises(HTTPException) as ei:
+        asyncio.run(rt.im_dingtalk_card_setup_save(
+            rt.DingtalkCardSetupBody(installation_id="inst-readonly", template_id=""),
+            _runtime_request(), user={"id": UID, "username": USERNAME}))
+    assert ei.value.status_code == 403
+    assert writes == [], "403 不得改写安装配置"
+    assert mode_writes == [], "403 不得写入卡片模式开关文件"
+
+
+def test_runtime_route_writer_post_allowed(monkeypatch):
+    import asyncio
+    from src.domains.runtime.routes import im as rt
+
+    cfg = {"app_id": REPO_APP_ID, "app_secret": "sec_repo",
+           "dingtalk_cards": {"card": "tpl-existing"}, "cards_enabled": True}
+    writes, mode_writes = _patch_runtime_install(monkeypatch, cfg)
+    _patch_repo_identity(monkeypatch, readable=True, writable=True)
+
+    out = asyncio.run(rt.im_dingtalk_card_setup_save(
+        rt.DingtalkCardSetupBody(installation_id="inst-writer", template_id=""),
+        _runtime_request(), user={"id": UID, "username": USERNAME}))
+    assert out.get("enabled") is False
+    assert out.get("installation_id") == "inst-writer"
+    assert len(writes) == 1 and writes[0].get("cards_enabled") is False
+    assert writes[0].get("dingtalk_cards", {}).get("card") == "tpl-existing"
+    assert mode_writes == [False]
