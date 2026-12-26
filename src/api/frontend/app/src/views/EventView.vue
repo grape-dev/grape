@@ -683,11 +683,11 @@ const PREV_VIEW_CRUMB_KEYS = {
   tasks: 'app.crumb.requirements',
   pipe: 'app.nav.pipeline',
   dash: 'dashboard.scene_detail',
-  coding: 'agents.event.history_title',
-  qa: 'agents.event.history_title',
-  sre: 'agents.event.history_title',
-  vod: 'agents.event.history_title',
-  issue: 'agents.event.history_title',
+  aligner: 'agents.event.history_title',
+  planner: 'agents.event.history_title',
+  generator: 'agents.event.history_title',
+  validator: 'agents.event.history_title',
+  releaser: 'agents.event.history_title',
 }
 function goTaskBoard() {
   G.window._eventFromTask = null
@@ -706,7 +706,7 @@ const eventCrumbs = computed(function () {
     for (let i = trail.length - 1; i >= 0; i--) {
       const v = String((trail[i] && trail[i].view) || '')
       if (v === 'event') continue
-      const k = PREV_VIEW_CRUMB_KEYS[v]
+      const k = PREV_VIEW_CRUMB_KEYS[toRole(v)]
       if (k) { idx = i; key = k; break }
     }
     if (key) {
