@@ -1515,6 +1515,96 @@ def _is_cloud_worker_mode() -> bool:
     return bool((os.environ.get("CLOUD_WORKER_PROVIDER", "") or "").strip())
 
 
+_PROVIDER_CHECK_STATE: dict = {}
+_PROVIDER_CHECK_STATE_MAX = 128
+_PROVIDER_CHECK_ERROR_INTERVAL_S = 3600.0
+
+
+def _provider_check_redact(value) -> str:
+    import re
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if "://" in text:
+        try:
+            from urllib.parse import urlsplit, urlunsplit
+            parts = urlsplit(text)
+            host = parts.hostname or ""
+            try:
+                port = parts.port
+            except ValueError:
+                port = None
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            if port:
+                host = f"{host}:{port}"
+            text = urlunsplit((parts.scheme, host, parts.path, "", ""))
+        except Exception:
+            pass
+    text = re.sub(r"(?i)(api[_-]?key|token|secret|authorization|password)\s*[:=]\s*\S+",
+                  r"\1=***", text)
+    text = re.sub(r"(?i)sk-[a-z0-9_-]{6,}", "sk-***", text)
+    return text[:160]
+
+
+def _provider_check_target(engine_name: str, state: dict) -> tuple:
+    state = state if isinstance(state, dict) else {}
+    engine = str(engine_name or "").strip().lower()
+    gateway = _provider_check_redact(state.get("provider") or "")
+    source = _provider_check_redact(state.get("source") or "")
+    return engine, gateway, source
+
+
+def _provider_check_evict(now: float) -> None:
+    ttl = _PROVIDER_CHECK_ERROR_INTERVAL_S * 24
+    for stale_key, stale in list(_PROVIDER_CHECK_STATE.items()):
+        if now - float(stale.get("seen_at") or 0.0) > ttl:
+            _PROVIDER_CHECK_STATE.pop(stale_key, None)
+    while len(_PROVIDER_CHECK_STATE) > _PROVIDER_CHECK_STATE_MAX:
+        oldest = min(_PROVIDER_CHECK_STATE,
+                     key=lambda k: float(_PROVIDER_CHECK_STATE[k].get("seen_at") or 0.0))
+        _PROVIDER_CHECK_STATE.pop(oldest, None)
+
+
+def _provider_check_log_failure(engine_name: str, state: dict) -> None:
+    now = _time_mod.monotonic()
+    _provider_check_evict(now)
+    engine, gateway, source = _provider_check_target(engine_name, state)
+    key = (engine, gateway, source)
+    engine_key = ("engine", engine)
+    engine_entry = _PROVIDER_CHECK_STATE.get(engine_key)
+    flipped = engine_entry is None or bool(engine_entry.get("ok"))
+    entry = _PROVIDER_CHECK_STATE.get(key)
+    same_cause_recent = bool(
+        entry is not None and not entry.get("ok")
+        and now - float(entry.get("error_at") or 0.0) < _PROVIDER_CHECK_ERROR_INTERVAL_S)
+    reason = _provider_check_redact((state or {}).get("reason") or "")
+    if flipped or not same_cause_recent:
+        log.error(f"[provider-check] {engine} rejected healthy registration: "
+                  f"gateway={gateway or '-'} source={source or '-'} {reason[:240]}")
+        error_at = now
+    else:
+        log.warning(f"[provider-check] {engine} provider still unusable: "
+                    f"gateway={gateway or '-'} source={source or '-'} {reason[:240]}")
+        error_at = float(entry.get("error_at") or now)
+    _PROVIDER_CHECK_STATE[key] = {"ok": False, "error_at": error_at, "seen_at": now}
+    _PROVIDER_CHECK_STATE[engine_key] = {"ok": False, "seen_at": now}
+    _provider_check_evict(now)
+
+
+def _provider_check_log_available(engine_name: str, state: dict) -> None:
+    now = _time_mod.monotonic()
+    engine, gateway, source = _provider_check_target(engine_name, state)
+    engine_key = ("engine", engine)
+    engine_entry = _PROVIDER_CHECK_STATE.get(engine_key)
+    if engine_entry is not None and not engine_entry.get("ok"):
+        log.info(f"[provider-check] {engine} provider recovered: "
+                 f"gateway={gateway or '-'} source={source or '-'}")
+    _PROVIDER_CHECK_STATE[(engine, gateway, source)] = {"ok": True, "seen_at": now}
+    _PROVIDER_CHECK_STATE[engine_key] = {"ok": True, "seen_at": now}
+    _provider_check_evict(now)
+
+
 EMPTY_IDS_WARN_INTERVAL_DEFAULT = 60.0
 
 
@@ -2427,13 +2517,16 @@ def _discover_local_runtimes() -> list[dict]:
             _model_alignment = _model_alignment_payload(_reg_status, _reg_msg)
         _llm_state = None
         try:
-            from src.domains.runtime.engine.provider_check import validate_engine_llm_provider
-            _runtime_type = r.get("runtime_type") or ("cloud" if _is_cloud_worker_mode() else "")
+            from src.domains.runtime.engine.provider_check import (
+                resolve_runtime_type, validate_engine_llm_provider,
+            )
+            _runtime_type = resolve_runtime_type(r.get("runtime_type"))
             _llm_state = validate_engine_llm_provider(r["name"], runtime_type=_runtime_type)
             if not _llm_state.get("ok"):
                 healthy = False
-                log.error(f"[provider-check] {r['name']} rejected healthy registration: "
-                          f"{str(_llm_state.get('reason') or '')[:240]}")
+                _provider_check_log_failure(r["name"], _llm_state)
+            else:
+                _provider_check_log_available(r["name"], _llm_state)
         except Exception as _pe:
             log.warning(f"[provider-check] {r.get('name')} validation skipped: {_pe}")
             _llm_state = None

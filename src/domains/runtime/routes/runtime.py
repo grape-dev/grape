@@ -895,6 +895,26 @@ def _parse_ri_platform(ri_raw) -> str:
     from src.domains.runtime.public import runtime_info_platform
     return runtime_info_platform(ri_raw)
 
+
+def _credential_runtime_type(c, credential_id: int) -> tuple[str, str]:
+    row = c.execute(
+        "SELECT cred_type, platform FROM runtime_credentials WHERE id=?",
+        (credential_id,)).fetchone()
+    cred_type = (str(row[0] or "").strip().lower() if row else "") or "worker"
+    platform = (str(row[1] or "").strip().lower() if row else "")
+    if cred_type == "sandbox":
+        return "cloud", "credential.cred_type"
+    if platform:
+        return "cloud", "credential.platform"
+    try:
+        from src.domains.contracts.sandbox_control import sandbox_provider_ids_by_credential
+        if sandbox_provider_ids_by_credential(int(credential_id)):
+            return "cloud", "provider_binding"
+    except Exception as _pb_e:
+        log.warning(f"runtime_register: provider binding lookup failed "
+                    f"credential={credential_id}: {_pb_e}")
+    return "local", "credential"
+
 def _sanitize_ri_provider_id(ri_val, credential_id: int):
     try:
         obj = (json.loads(ri_val) if isinstance(ri_val, str) and ri_val.strip()
@@ -998,6 +1018,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 log.debug(f"register owner_id align by username skipped ({cred_row[1]}): {_acc_e}")
         from src.domains.runtime.public import ensure_credential_uid, rebase_engine_uid_references
         from src.kernel.engine_uid import derive_engine_uid, cloud_anchor_from_runtime_info
+        _auth_runtime_type, _auth_runtime_source = _credential_runtime_type(c, credential_id)
         if not _cred_uid:
             _cred_uid = ensure_credential_uid(credential_id, c)
         skills_by_name = {}
@@ -1080,7 +1101,20 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
             _model_name = str(rt.get("model") or "").strip()[:120]
             _ri_val = _ri_sanitized
             _ri_platform = (rt.get("provider") or "").strip() or _parse_ri_platform(_ri_val)
-            _ri_type = (rt.get("runtime_type") or "").strip() or ("cloud" if _ri_platform else "local")
+            _payload_rt_raw = str(rt.get("runtime_type") or "").strip().lower()
+            if _payload_rt_raw:
+                from src.domains.runtime.engine.provider_check import normalize_runtime_type
+                if normalize_runtime_type(_payload_rt_raw) != _auth_runtime_type:
+                    log.warning(f"runtime_register: runtime_type mismatch engine={name} "
+                                f"credential={credential_id} payload={_payload_rt_raw} "
+                                f"server={_auth_runtime_type} source={_auth_runtime_source}; "
+                                f"using server value")
+            _ri_type = _auth_runtime_type
+            _reported_healthy = bool(rt.get("healthy", True))
+            _llm_reported = rt.get("llm_provider") if isinstance(rt.get("llm_provider"), dict) else None
+            if (_auth_runtime_type == "cloud" and not _reported_healthy
+                    and _llm_reported is not None and not bool(_llm_reported.get("ok"))):
+                _reported_healthy = True
             _prior_cloud = False
             if row:
                 rid = row[0]
@@ -1093,7 +1127,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                               + (", role_tags=?" if _role_tags_json else "")
                               + (", model_name=?, model_source='worker_report', model_reported_at=?" if _model_name else "")
                               + " WHERE id=?",
-                              (name, rt.get("version", ""), _register_healthy_guard(c, rid, bool(rt.get("healthy", True))),
+                              (name, rt.get("version", ""), _register_healthy_guard(c, rid, _reported_healthy),
                                rt.get("cli_path", ""), _ls_json, body.cli_version,
                                _engine_uid, _cred_uid,
                                _ri_val if isinstance(_ri_val, str) and _ri_val.strip() else "{}",
@@ -1108,7 +1142,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                               + (", role_tags=?" if _role_tags_json else "")
                               + (", model_name=?, model_source='worker_report', model_reported_at=?" if _model_name else "")
                               + " WHERE id=?",
-                              (name, rt.get("version", ""), _register_healthy_guard(c, rid, bool(rt.get("healthy", True))),
+                              (name, rt.get("version", ""), _register_healthy_guard(c, rid, _reported_healthy),
                                rt.get("cli_path", ""), _ls_json, body.cli_version)
                               + ((_role_tags_json,) if _role_tags_json else ())
                               + (( _model_name, datetime.now(timezone.utc).isoformat()) if _model_name else ())
@@ -1141,7 +1175,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
 
                         "INSERT INTO agent_runtimes (credential_id, name, display_name, `binary`, version, healthy, installed, status, last_seen_at, cli_path, scope, owner_id, local_skills, repo_key, worker_version, org_id, role_tags, engine_uid, credential_uid, runtime_info, provider, runtime_type, model_name, model_source, model_reported_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (credential_id, name, rt.get("display_name") or _display_fallback, name, rt.get("version", ""),
-                         1 if rt.get("healthy", True) else 0, 1, "online",
+                         _reported_healthy, 1, "online",
                          datetime.now(timezone.utc).isoformat(), rt.get("cli_path", ""), cred_scope, owner_id, _ls_json, cred_repo_key, body.cli_version, cred_org_id, _role_tags_json, _engine_uid, _cred_uid,
                          _ri_val if isinstance(_ri_val, str) and _ri_val.strip() else "{}",
                          _ri_platform, _ri_type,
@@ -1151,7 +1185,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                     c.execute(
                         "INSERT INTO agent_runtimes (credential_id, name, display_name, `binary`, version, healthy, installed, status, last_seen_at, cli_path, scope, owner_id, local_skills, repo_key, worker_version, org_id, role_tags, model_name, model_source, model_reported_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (credential_id, name, rt.get("display_name") or _display_fallback, name, rt.get("version", ""),
-                         1 if rt.get("healthy", True) else 0, 1, "online",
+                         _reported_healthy, 1, "online",
                          datetime.now(timezone.utc).isoformat(), rt.get("cli_path", ""), cred_scope, owner_id, _ls_json, cred_repo_key, body.cli_version, cred_org_id, _role_tags_json,
                          _model_name, "worker_report" if _model_name else "",
                          datetime.now(timezone.utc).isoformat() if _model_name else ""))
@@ -1184,7 +1218,9 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
             try:
                 from src.domains.runtime.engine import provider_check as _pc_reg
                 _pc_reg.apply_registration_state(
-                    c, rid, name, rt.get("llm_provider") if isinstance(rt.get("llm_provider"), dict) else None)
+                    c, rid, name,
+                    rt.get("llm_provider") if isinstance(rt.get("llm_provider"), dict) else None,
+                    runtime_type=_auth_runtime_type)
             except Exception as _pc_e:
                 log.warning(f"register: llm provider check failed for {name}: {_pc_e}")
             try:
