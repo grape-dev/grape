@@ -3976,7 +3976,6 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
         _validate_scene_skill_scope(_update_nodes, repo_key, scene_id=scene_id,
                                     operator_id=_operator_id)
         _validate_scene_plugin_scope(_update_nodes, repo_key, user_id=user.get("id") or "")
-    if repo_key and body.nodes:
         _persist_scene_skill_ids(_update_nodes, repo_key, scene_id,
                                  operator_id=_operator_id)
         _audit_scene_user_skill_bindings(_update_nodes, repo_key, scene_id, user, request)
