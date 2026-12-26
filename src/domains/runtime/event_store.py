@@ -1132,7 +1132,7 @@ def requeue_a2a_event_engine_unreachable(
             row = c.execute(
                 "SELECT repo_key, issue_id, agent_type, payload, status, idempotency_key, "
                 "skill FROM events WHERE seq=?", (seq,)).fetchone()
-            if not row or str(row[4] or "") not in ("running", "dispatched"):
+            if not row or str(row[4] or "") not in ("pending", "running", "dispatched"):
                 return {}
             _repo_key, _issue_id, _agent_type, _raw, _status, _ik, _skill = row
             try:
@@ -1185,7 +1185,7 @@ def requeue_a2a_event_engine_unreachable(
             c.execute(
                 "UPDATE events SET status='queued', payload=?, result=?, skill=?, "
                 "started_at='', completed_at='', exit_code=NULL "
-                "WHERE seq=? AND status IN ('running','dispatched')",
+                "WHERE seq=? AND status IN ('pending','running','dispatched')",
                 (json.dumps(payload, ensure_ascii=False), result,
                  _effective_skill, seq))
             ok = c.rowcount == 1

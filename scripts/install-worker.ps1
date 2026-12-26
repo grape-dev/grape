@@ -826,6 +826,7 @@ if (Test-Path $EnvFile) {
 
 $LegacyMaxConcurrentDefault = 20
 $MaxConcurrentCap = 20
+$MinConcurrent = 2
 function Resolve-WorkerMaxConcurrent {
     param(
         [string]$EnvValue = $null,
@@ -835,11 +836,11 @@ function Resolve-WorkerMaxConcurrent {
     )
     $max = $null
     $envNum = 0L
-    if ($EnvValue -and [long]::TryParse("$EnvValue".Trim(), [ref]$envNum) -and $envNum -ge 1) {
+    if ($EnvValue -and [long]::TryParse("$EnvValue".Trim(), [ref]$envNum) -and $envNum -ge 1 -and $envNum -le 100) {
         $max = $envNum
     } else {
         $oldNum = 0L
-        if ($OldValue -and [long]::TryParse("$OldValue".Trim(), [ref]$oldNum) -and $oldNum -ge 1 `
+        if ($OldValue -and [long]::TryParse("$OldValue".Trim(), [ref]$oldNum) -and $oldNum -ge 1 -and $oldNum -le 100 `
                 -and ($OldSource -eq 'explicit' -or ((-not $OldSource) -and $oldNum -ne $LegacyMaxConcurrentDefault))) {
             $max = $oldNum
         }
@@ -847,10 +848,14 @@ function Resolve-WorkerMaxConcurrent {
     if ($null -ne $max) {
         return [pscustomobject]@{ Value = $max; Source = 'explicit' }
     }
-    if ($TotalMemoryBytes -gt 0) {
-        $max = [long][math]::Floor($TotalMemoryBytes / 1.5GB)
-        if ($max -lt 1) { $max = 1 }
+    $cpuCount = [Environment]::ProcessorCount
+    if ($TotalMemoryBytes -gt 0 -and $cpuCount -gt 0) {
+        $byMem = [long][math]::Floor($TotalMemoryBytes / 1.5GB)
+        $byCpu = [long]$cpuCount * 2
+        $max = $byMem
+        if ($byCpu -lt $max) { $max = $byCpu }
         if ($max -gt $MaxConcurrentCap) { $max = $MaxConcurrentCap }
+        if ($max -lt $MinConcurrent) { $max = $MinConcurrent }
     } else {
         $max = $MaxConcurrentCap
     }

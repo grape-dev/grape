@@ -75,7 +75,7 @@ def host_mem_total_bytes() -> int | None:
 
 
 def resolve_max_concurrent(env_value: str | None = None) -> int:
-    """显式 env 优先，否则按本机内存推导。"""
+    """显式 env 优先，否则按本机 CPU 与内存规格推导。"""
     raw = os.environ.get("RUNTIME_MAX_CONCURRENT_TASKS", "") if env_value is None else env_value
     raw = str(raw or "").strip()
     if raw:

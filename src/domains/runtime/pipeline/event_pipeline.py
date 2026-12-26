@@ -1585,12 +1585,13 @@ def _normalize_task_event_seq_for_write(repo_key, seq, evt, runtime_id,
         log.warning(f"task write: event_seq domain check failed repo={repo_key}: {e}")
         return seq, None, ""
 
-def _select_online_engine_for_org(rows, repo_org_id, is_personal_org, org_index: int = 2):
+def _select_online_engine_for_org(rows, repo_org_id, is_personal_org, org_of=None):
     from src.kernel.org_scope import normalize_org_id as _org_key
     self_key = _org_key(repo_org_id)
     strict = bool(repo_org_id) and not is_personal_org
     for row in rows or []:
-        row_key = _org_key(row[org_index] if len(row) > org_index else None)
+        raw_org = org_of(row) if org_of else (row[2] if len(row) > 2 else None)
+        row_key = _org_key(raw_org)
         if strict:
             if row_key == self_key:
                 return row
@@ -1599,24 +1600,51 @@ def _select_online_engine_for_org(rows, repo_org_id, is_personal_org, org_index:
     return None
 
 
+def _capacity_row_org_id(row):
+    return row[7] if len(row) > 7 else None
+
+
 def _capacity_runtime_rows(c, where_sql: str, params: tuple, order_sql: str | None = None):
     from src.domains.runtime.public import capacity_candidate_rows
 
     return capacity_candidate_rows(c, where_sql, params, order_sql=order_sql)
 
 
-def _pick_capacity_runtime(c, where_sql: str, params: tuple, order_sql: str | None = None):
+def _filter_capacity_rows(rows):
     from src.domains.runtime.public import runtime_capacity_ok
 
-    for row in _capacity_runtime_rows(c, where_sql, params, order_sql=order_sql):
-        if len(row) < 6:
-            return row
-        ok, reason = runtime_capacity_ok(row)
+    ok_rows = []
+    for cand in rows or []:
+        if len(cand) < 6:
+            ok_rows.append(cand)
+            continue
+        ok, reason = runtime_capacity_ok(cand)
         if ok:
-            return row
-        log.info(f"Pipeline: engine {row[0]}({row[1]}) skipped"
-                 f" by capacity guard (reason={reason})")
-    return None
+            ok_rows.append(cand)
+        else:
+            log.info(f"Pipeline: engine {cand[0]}({cand[1]}) skipped"
+                     f" by capacity guard (reason={reason})")
+    return ok_rows
+
+
+def _defer_capacity_busy(state, reason: str = "engine_capacity_busy"):
+    log.info(f"Pipeline: all online engines capacity busy, skip dispatch round, "
+             f"seq={state.seq}, reason={reason}")
+    state.result["skipped"] = "engine_capacity_busy"
+    if state.seq and state.event_type == "a2a_event":
+        try:
+            from src.domains.runtime.event_store import requeue_a2a_event_engine_unreachable
+            info = requeue_a2a_event_engine_unreachable(
+                int(state.seq), reason=reason, queue_kind="engine_unreachable",
+                dispatch_evt=state.evt if isinstance(state.evt, dict) else None,
+                runtime_id=state.runtime_id or 0, backend=state.backend or "",
+                skill_name=state.skill_name or "", skill_id=state.skill_id or 0,
+                skill_path=state.skill_path or "", defer_seconds=30)
+            if info:
+                log.info(f"Pipeline: capacity busy event queued seq={state.seq}")
+        except Exception as _qe:
+            log.warning(f"Pipeline: capacity busy requeue failed seq={state.seq}: {_qe}")
+    return _PIPELINE_STOP, state
 
 
 def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
@@ -6763,16 +6791,20 @@ def _stage_dispatch_4(state):
             except Exception:
                 state._bind_names_253 = [str(x) for x in state._pool_ids_253]
             state._picked_253 = 0
+            _cap_busy_253 = False
             try:
                 from src.kernel.session_manager import db as _db, db_lock as _dbl
                 with _dbl:
                     state._c = _rt_db.cursor()
                     state._ph253 = ",".join("?" * len(state._pool_ids_253))
                     _excl253 = state._excl_local_5294.replace("credential_id", "ar.credential_id")
-                    state._row = _pick_capacity_runtime(
+                    _rows_253 = _capacity_runtime_rows(
                         state._c,
                         f"ar.status='online' AND ar.healthy=1 AND ar.id IN ({state._ph253}){_excl253}",
                         tuple(state._pool_ids_253))
+                    _ok_253 = _filter_capacity_rows(_rows_253)
+                    _cap_busy_253 = bool(_rows_253) and not _ok_253
+                    state._row = _ok_253[0] if _ok_253 else None
                 if state._row:
                     state._picked_253 = state._row[0]
                     state.engine_id = state._row[0]
@@ -6781,6 +6813,8 @@ def _stage_dispatch_4(state):
                              f"-> id={state.engine_id} name={state._be}, seq={state.seq} (grape#253)")
             except Exception as _e:
                 log.warning(f"Pipeline: binding-constrained engine query failed: {_e}, seq={state.seq}")
+            if _cap_busy_253:
+                return _defer_capacity_busy(state)
             if not state._picked_253:
                 log.info(f"Pipeline: scene binding {list(set(state._bind_names_253))} all offline for direct "
                          f"auto-select, seq={state.seq}, skip (grape#253)")
@@ -6802,6 +6836,7 @@ def _stage_dispatch_4(state):
                 from src.domains.mgmt.public import is_org_personal
                 log.info(f"Pipeline: acquiring db_lock for engine query, seq={state.seq}")
                 from src.domains.mgmt import public as _mgmt_public_org
+                _cap_busy_org = False
                 with _dbl:
                     state._c = _rt_db.cursor()
                     state._mr_org = _mgmt_public_org.repo_org_id_any(state.repo_key)
@@ -6812,21 +6847,14 @@ def _stage_dispatch_4(state):
                     _rows_org = _capacity_runtime_rows(
                         state._c,
                         f"ar.status='online' AND ar.healthy=1{_excl_org}", ())
-                    from src.domains.runtime.public import runtime_capacity_ok
-                    _rows_org_ok = []
-                    for _cand in _rows_org:
-                        if len(_cand) < 6:
-                            _rows_org_ok.append(_cand)
-                            continue
-                        _ok, _reason = runtime_capacity_ok(_cand)
-                        if _ok:
-                            _rows_org_ok.append(_cand)
-                        else:
-                            log.info(f"Pipeline: engine {_cand[0]}({_cand[1]}) skipped"
-                                     f" by capacity guard (reason={_reason})")
-                    state._row = _select_online_engine_for_org(_rows_org_ok, state._mr_org_id,
-                                                             state._is_personal, org_index=7)
+                    _rows_org_ok = _filter_capacity_rows(_rows_org)
+                    _cap_busy_org = bool(_rows_org) and not _rows_org_ok
+                    state._row = _select_online_engine_for_org(
+                        _rows_org_ok, state._mr_org_id, state._is_personal,
+                        org_of=_capacity_row_org_id)
                 log.info(f"Pipeline: engine query done, row={state._row}, seq={state.seq}")
+                if _cap_busy_org:
+                    return _defer_capacity_busy(state)
                 if state._row:
                     state.engine_id = state._row[0]
                     state._be = state._row[1] or state._be

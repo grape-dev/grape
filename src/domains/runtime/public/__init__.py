@@ -8681,17 +8681,26 @@ def _capacity_stale_seconds() -> int:
             if value > 0:
                 return value
         except (TypeError, ValueError):
-            pass
+            log.debug("invalid RUNTIME_CAPACITY_STALE_SECONDS: %r", raw)
     return _DEFAULT_CAPACITY_STALE_SECONDS
 
 
-def _parse_spec(spec) -> tuple[int | None, int | None]:
+def _parse_spec(spec) -> tuple[int | None, float | None]:
     import re
 
-    match = re.match(r"^\s*(\d+)\s*C\s*(\d+)\s*G\s*$", str(spec or ""), re.IGNORECASE)
+    match = re.match(r"^\s*(\d+)\s*C\s*(.*?)\s*$", str(spec or ""), re.IGNORECASE)
     if not match:
         return (None, None)
-    return (int(match.group(1)), int(match.group(2)))
+    cores = int(match.group(1))
+    mem = match.group(2)
+    mem_match = re.match(r"^(\d+(?:\.\d+)?)\s*(G|MB|M)$", mem, re.IGNORECASE)
+    if not mem_match:
+        return (cores, None)
+    value = float(mem_match.group(1))
+    unit = mem_match.group(2).upper()
+    if unit == "G":
+        return (cores, value)
+    return (cores, value / 1024.0)
 
 
 def _parse_iso_ts(raw) -> float | None:
@@ -8715,8 +8724,11 @@ def runtime_capacity_ok(row) -> tuple[bool, str]:
     _id, _name, load_avg, spec, mem_available_mb, mem_reported_at = row[:6]
     last_seen_at = row[6] if len(row) > 6 else None
     reported_ts = _parse_iso_ts(mem_reported_at)
+    last_seen_ts = _parse_iso_ts(last_seen_at)
     if reported_ts is None:
-        reported_ts = _parse_iso_ts(last_seen_at)
+        reported_ts = last_seen_ts
+    elif last_seen_ts is not None and last_seen_ts > reported_ts:
+        reported_ts = last_seen_ts
     if reported_ts is None or (time.time() - reported_ts) > _capacity_stale_seconds():
         return (True, "fail_open_stale")
     cores, mem_gb = _parse_spec(spec)
@@ -8760,7 +8772,7 @@ def capacity_candidate_rows(c, where_sql: str, params: tuple, order_sql: str | N
             for row in (c.fetchall() or [])]
 
 
-def first_online_runtime():
+def first_online_runtime(include_capacity_busy: bool = False):
     from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
 
     excl = " AND ar.credential_id<>0" if disable_recognize_local_engine() else ""
@@ -8768,6 +8780,8 @@ def first_online_runtime():
         rows = capacity_candidate_rows(c, f"ar.status='online' AND ar.healthy=1{excl}", ())
     for row in rows:
         if len(row) < 6:
+            return (row[0], row[1])
+        if include_capacity_busy:
             return (row[0], row[1])
         ok, reason = runtime_capacity_ok(row)
         if ok:

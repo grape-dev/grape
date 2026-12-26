@@ -1774,6 +1774,22 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                 log.info(f"A2A: auto-selected local engine id={engine_id} name={_be}, seq={seq}")
             else:
                 log.info(f"A2A: engine_id=0 no online engine for {agent_name}, seq={seq}, skip")
+                _busy_row = _rt_eng.first_online_runtime(include_capacity_busy=True)
+                if _busy_row:
+                    _busy_reason = (f"所有在线引擎容量超阈值（满载/低内存，agent={agent_name}），"
+                                    f"跳过本轮派发等待下一周期")
+                    log.info(f"A2A #4516: {_busy_reason}, seq={seq}")
+                    _busy_q = requeue_a2a_on_engine_unreachable(
+                        repo_key, seq, agent_name, evt, issue_number,
+                        _busy_reason,
+                        runtime_id=runtime_id, backend=backend,
+                        skill_name=skill_name, skill_id=skill_id,
+                        skill_path=skill_path)
+                    if _busy_q:
+                        return _busy_q
+                    return {"status": "queued", "seq": int(seq or 0),
+                            "agent": agent_name, "queued": True,
+                            "skipped": "queued", "reason": _busy_reason}
                 if _requeue_on_engine_unreachable(queue_requested, queue_explicit, from_queue_drain):
                     _q_resp = requeue_a2a_on_engine_unreachable(
                         repo_key, seq, agent_name, evt, issue_number,
