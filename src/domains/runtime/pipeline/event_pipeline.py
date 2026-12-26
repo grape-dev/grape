@@ -2109,7 +2109,20 @@ def resolve_issue_card_id(repo_key: str, issue_number, *, strict: bool = False) 
         _info = resolve_issue_card_ids(repo_key, _native_issue_number(_n))
         _cid = _info.get("issue_id")
         return str(_cid) if _cid is not None else ""
-    except Exception:
+    except Exception as e:
+        if not getattr(e, "_issue_id_resolve_reported", False):
+            from src.kernel import issue_id_resolve_metrics as _issue_id_metrics
+            _kind = _issue_id_metrics.record(_issue_id_metrics.classify_exception(e))
+            _msg = (f"Pipeline env: GRAPE_ISSUE_ID resolve failed "
+                    f"(repo={repo_key or '-'} issue_number={issue_number}): {e}")
+            if _kind == _issue_id_metrics.KIND_TABLE_MISSING:
+                log.error(_msg)
+            else:
+                log.warning(_msg)
+            try:
+                setattr(e, "_issue_id_resolve_reported", True)
+            except Exception:
+                pass
         if strict:
             raise
         return ""
