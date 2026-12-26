@@ -1,3 +1,4 @@
+{"event":"session tmpdir switched","class":"tmpfs_nonpersistent","component":"worker","task_id":"t_bf9b5db9a762","task_key":"t_bf9b5db9a762","original":"/tmp/opencode/t_bf9b5db9a762","new":"/root/grape-workspaces/gitcode/grape-dev/grape/issues/8105/pr-4822/coding/.tmp/t_bf9b5db9a762","reason":"sandbox-tmpfs","scope":"workspace","fallback":"1","engine":"hermes-worker-ecs-grape-wo-0002","worker_version":"h-ca0162d1b099","issue":7320}
 # Grape Server（Mgmt 进程 :38081）— Issue #699 Phase 4 四进程拆分
 # [端口已对齐事实源 Issue #3764] 本单元端口与 scripts/deploy_preflight.py::UPSTREAM_ROLE_PORT
 # 一致（mgmt/event/worker/insight = 38081/38082/38083/38084）；新部署推荐
@@ -13,6 +14,7 @@ Environment=PYTHONUNBUFFERED=1
 Environment=GRAPE_PROCESS_ROLE=server
 Environment=GRAPE_PORT=38081
 EnvironmentFile=/etc/grape/grape.env
+# /etc/grape/grape.env 需配置 GRAPE_AUTHZ_TOKEN（/v1/* 默认 fail-closed，未配置返回 503）
 # 跨库视图体检（只检查）：迁移发生在进程 import 期，启动前无法修复本次发布的漂移。
 # 修复请用 scripts/deploy-after-migrate.sh（迁移 → 修复 → 复核 → 重启）；
 # 该脚本非 0 时不得重启进程。前缀 - 表示体检失败不阻断启动。

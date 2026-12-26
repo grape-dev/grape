@@ -39,7 +39,9 @@
 #     last-good 时缺失按空配置、坏 JSON 返回空并重试，生产判据需同时设 GRAPE_HOST_ENV/prod DB 标记兜底。
 #   - 仓库根目录 .env 经下面每个服务的 env_file: ../.env 注入容器：ADMIN_JWT_SECRET /
 #     GRAPE_LLM_TOKEN_SECRET（均为可选兼容回退：单密钥无 kid 轮换；首次上线直接用池时可省略；仅已上过
-#     env-only 版本或分支前已有旧 env 时用于兼容旧 token/旧票据）、GRAPE_HOST_ENV、DEVOPS_DB_*、OBS_* 等
+#     env-only 版本或分支前已有旧 env 时用于兼容旧 token/旧票据）、GRAPE_AUTHZ_TOKEN（/v1/* 服务令牌，
+#     未配置默认 fail-closed 503；本地开发可显式 GRAPE_AUTHZ_ALLOW_LOOPBACK=1）、GRAPE_HOST_ENV、
+#     DEVOPS_DB_*、OBS_* 等
 #     写在这里；environment 列表中的同名变量会覆盖 env_file。
 #   - 四个容器均不再由 environment 注入 JWT_SECRET（生产只认 security.json jwt 池）；开发/单机
 #     quickstart 由仓库根 .env 的 JWT_SECRET 兼容回退，经 env_file 注入，生产部署不要把 JWT_SECRET

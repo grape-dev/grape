@@ -1,3 +1,6 @@
+{"event":"session tmpdir switched","class":"tmpfs_nonpersistent","component":"worker","task_id":"t_bf9b5db9a762","task_key":"t_bf9b5db9a762","original":"/tmp/opencode/t_bf9b5db9a762","new":"/root/grape-workspaces/gitcode/grape-dev/grape/issues/8105/pr-4822/coding/.tmp/t_bf9b5db9a762","reason":"sandbox-tmpfs","scope":"workspace","fallback":"1","engine":"hermes-worker-ecs-grape-wo-0002","worker_version":"h-ca0162d1b099","issue":7320}
+{"event":"session tmpdir switched","class":"tmpfs_nonpersistent","component":"worker","task_id":"t_bf9b5db9a762","task_key":"t_bf9b5db9a762","original":"/tmp/opencode/t_bf9b5db9a762","new":"/root/grape-workspaces/gitcode/grape-dev/grape/issues/8105/pr-4822/coding/.tmp/t_bf9b5db9a762","reason":"sandbox-tmpfs","scope":"workspace","fallback":"1","engine":"hermes-worker-ecs-grape-wo-0002","worker_version":"h-ca0162d1b099","issue":7320}
+{"event":"session tmpdir switched","class":"tmpfs_nonpersistent","component":"worker","task_id":"t_bf9b5db9a762","task_key":"t_bf9b5db9a762","original":"/tmp/opencode/t_bf9b5db9a762","new":"/root/grape-workspaces/gitcode/grape-dev/grape/issues/8105/pr-4822/coding/.tmp/t_bf9b5db9a762","reason":"sandbox-tmpfs","scope":"workspace","fallback":"1","engine":"hermes-worker-ecs-grape-wo-0002","worker_version":"h-ca0162d1b099","issue":7320}
 # 部署（四进程 / 分域库）
 
 ## 网关端口事实源与上游归属（Issue #3764）
@@ -580,7 +583,9 @@ proxy_set_header X-Forwarded-For $remote_addr;   # 覆盖，不要用 $proxy_add
 
 四份模板（`nginx-grape.conf` / `nginx-grape-cluster.conf` /
 `nginx-grape-four-process.conf` / `nginx-grape-compose.conf`）的**每个** `proxy_pass`
-location 都显式写了覆盖式 `X-Forwarded-For $remote_addr` 与 `X-Real-IP $remote_addr`。
+location 都显式写了覆盖式 `X-Forwarded-For $remote_addr`、`X-Real-IP $remote_addr`、
+`X-Forwarded-Proto $scheme` 与 `X-Forwarded-Host $host`（uvicorn 代理头与
+`X-Forwarded-Proto` 消费面同受这些头影响，不能用客户端原值）。
 nginx 的 `proxy_set_header` 按层级整体覆盖：location 内只要出现任意一条
 `proxy_set_header`，server 级设置就整体失效，缺行的 location 会变成不带转发头直达
 环回后端（`is_loopback()` 判真），因此必须逐 location 写全，不能只靠 server 级兜底。
@@ -594,8 +599,8 @@ XFF 首段，C1 的伪造面在短窗口内回归。
 - 逐模板、逐 `proxy_pass` location 校验覆盖式转发头（不能只 grep 文件里有没有
   `X-Forwarded-For`，缺行的 location 单看 grep 照样命中）：
   `pytest tests/contracts/test_issue_3847_gateway_graceful.py -k forwarded_headers`
-  枚举四份模板的全部反代 location，任一缺 `X-Forwarded-For $remote_addr` 或
-  `X-Real-IP $remote_addr` 即失败；
+  枚举四份模板的全部反代 location，任一缺 `X-Forwarded-For $remote_addr`、
+  `X-Real-IP $remote_addr`、`X-Forwarded-Proto $scheme` 或 `X-Forwarded-Host $host` 即失败；
 - 线上 `/etc/nginx/conf.d/grape.conf` 与所选仓库模板（`deploy/nginx-grape-<拓扑>.conf`）
   逐字节一致（`diff -q`），且不含 `$proxy_add_x_forwarded_for`；
 - 同机 nginx + worker 为默认安全形态；分容器/跨机部署须在 `.env` 显式设置
@@ -606,6 +611,18 @@ XFF 首段，C1 的伪造面在短窗口内回归。
   `172.28.250.10`，四个应用服务默认只信任该代理地址；单容器 `deploy/Dockerfile`
   不写通配，由 `deploy/hosted/entrypoint.sh` 按 `GRAPE_FORWARDED_ALLOW_IPS` 展开
   （默认 `127.0.0.1`）。
+
+### authz `/v1/*` fail-closed 的部署配置（Issue #8105）
+
+authz `/v1/*` 管理端点在未配置 `GRAPE_AUTHZ_TOKEN` 时默认拒绝（503），令牌比较使用
+`hmac.compare_digest`。上线前在仓库根 `.env`（Compose 经 `env_file` 注入；systemd 经
+`/etc/grape/grape.env`）配置强随机 `GRAPE_AUTHZ_TOKEN`，调用方以 `X-Authz-Token` 携带同一值；
+`.env.example` 已列出变量说明。本地开发需要免令牌时仅显式设 `GRAPE_AUTHZ_ALLOW_LOOPBACK=1`，
+且只对真实直连环回（不带 `X-Forwarded-For`/`X-Real-IP`）生效。
+
+未配置令牌时健康面保持可用：authz `GET /health` 不经过 `require_service`，返回 200；
+应用侧 `/health` `/healthz` `/readyz` 只接受**直连环回**，经 nginx 携带转发头的请求返回 403，
+因此容器/主机健康检查必须直连后端端口（如 `http://127.0.0.1:38080/api/health`），不得走网关入口。
 
 ## 网关通用防护：per-IP 限流 + 扫描特征直拦 + 4xx 降噪（Issue #4181）
 
