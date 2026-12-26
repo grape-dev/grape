@@ -1459,6 +1459,22 @@ def _iter_reset_archives(workspace: str | None = None):
             yield issue_dir, [os.path.join(issue_dir, d) for d in _subdirs(issue_dir)]
 
 
+def _enforce_archive_repo_total_caps(workspace: str | None = None) -> tuple[int, int]:
+    from src.domains.runtime.engine import worktree_guard
+    roots: dict = {}
+    for issue_dir, _dirs in _iter_reset_archives(workspace):
+        roots[os.path.dirname(issue_dir)] = True
+    cleaned = failed = 0
+    for archive_root in roots:
+        try:
+            stats = worktree_guard._enforce_archive_capacity(archive_root)
+            cleaned += int(stats.get("removed") or 0)
+        except Exception as e:
+            failed += 1
+            log.warning(f"sweeper archive total-capacity failed {archive_root}: {e}")
+    return cleaned, failed
+
+
 def _prune_bundle_retention(workspace: str | None = None) -> tuple[int, int]:
     """归档 bundle 保留上限：三层淘汰交回 worktree_guard，这里只做全局字节回收。
 
@@ -1822,8 +1838,9 @@ def _sweep_worker_logs() -> None:
 def sweep_disk_retention_once() -> dict:
     cleaned = failed = 0
     for name, fn in (("bundle", _prune_bundle_retention),
-                      ("build_cache", _prune_build_cache_retention),
-                      ("archive_gc", _archive_gc_retention)):
+                     ("archive_total", _enforce_archive_repo_total_caps),
+                     ("build_cache", _prune_build_cache_retention),
+                     ("archive_gc", _archive_gc_retention)):
         try:
             _c, _f = fn()
             cleaned += _c
