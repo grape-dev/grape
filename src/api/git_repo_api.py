@@ -1014,6 +1014,7 @@ class _IdentToken(str):
     credential_kind: str
     pat_fallback: object
     user_id: str
+    provider: str
 
     def __new__(cls, token: str, ident: str = "", source: str = ""):
         _obj = super().__new__(cls, token)
@@ -1022,6 +1023,7 @@ class _IdentToken(str):
         _obj.credential_kind = str(getattr(token, "credential_kind", "") or "")
         _obj.pat_fallback = getattr(token, "pat_fallback", None)
         _obj.user_id = str(getattr(token, "user_id", "") or "")
+        _obj.provider = str(getattr(token, "provider", "") or "")
         return _obj
 
 

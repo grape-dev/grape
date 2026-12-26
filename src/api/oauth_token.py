@@ -75,9 +75,13 @@ def with_oauth_token(user: dict, provider: str, api_call_fn, *args, **kwargs):
     except Exception as e:
         if not _is_token_error(e):
             raise
-
-        log.info(f"with_oauth_token: token error for user={user_id}, provider={provider}, attempting refresh: {str(e)[:100]}")
-        new_token = refresh_oauth_token(user_id, provider)
+        new_token = None
+        if getattr(token, "_pat_fb_attempted", False):
+            log.info(f"with_oauth_token: PAT->OAuth fallback already failed for "
+                     f"user={user_id}, provider={provider}; skip duplicate refresh")
+        else:
+            log.info(f"with_oauth_token: token error for user={user_id}, provider={provider}, attempting refresh: {str(e)[:100]}")
+            new_token = refresh_oauth_token(user_id, provider)
         if not new_token:
             raise_reauth_required(provider)
 

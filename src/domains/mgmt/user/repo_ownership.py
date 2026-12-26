@@ -26,48 +26,57 @@ def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
     _uid = str((user or {}).get("id") or "")
 
     def _attempt(token: str) -> dict:
-        res = {"state": _VCS_UNKNOWN, "role": "", "reason": "", "exc": None}
+        res = {"state": _VCS_UNKNOWN, "role": "", "reason": "", "exc": None,
+               "credential_used": ""}
+
+        def _done():
+            if getattr(token, "_pat_fb_ok", False):
+                res["credential_used"] = "oauth_fallback"
+            else:
+                res["credential_used"] = str(getattr(token, "credential_kind", "") or "oauth")
+            return res
+
         try:
             _login = vcs_user_login(provider, token)
         except _RateLimitedError:
             res["reason"] = "rate_limited"
-            return res
+            return _done()
         except HTTPException as _he:
             res["reason"] = ("no_credential" if _he.status_code in (401, 403)
                              else "upstream_error")
             res["exc"] = _he
-            return res
+            return _done()
         except Exception as _e:
             if _is_token_error(_e):
                 raise
             res["reason"] = "upstream_error"
             log.debug(f"vcs maintainer probe: login failed ({provider}): {_e}")
-            return res
+            return _done()
         if not _login:
             res["reason"] = "no_identity"
-            return res
+            return _done()
         if _login == owner:
             res["state"], res["role"] = _VCS_PASS, "owner"
-            return res
+            return _done()
         try:
             _perm = vcs_user_permission(provider, token, owner, repo_name, _login)
         except _RateLimitedError:
             res["reason"] = "rate_limited"
-            return res
+            return _done()
         except HTTPException as _he:
             res["reason"] = ("no_credential" if _he.status_code in (401, 403)
                              else "upstream_error")
             res["exc"] = _he
-            return res
+            return _done()
         except Exception as _e:
             if _is_token_error(_e):
                 raise
             res["reason"] = "upstream_error"
             log.debug(f"vcs maintainer probe: permission failed ({provider}): {_e}")
-            return res
+            return _done()
         if not _perm:
             res["reason"] = "no_permission_data"
-            return res
+            return _done()
         res["role"] = str(_perm.get("role") or "")
         _role = res["role"].lower()
         try:
@@ -77,10 +86,10 @@ def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
         _is_admin = _role in ("admin", "owner") or _lvl >= 50
         _ok = _is_admin if require_admin else bool(_perm.get("is_maintainer"))
         res["state"] = _VCS_PASS if _ok else _VCS_DENY
-        return res
+        return _done()
 
     out = {"state": _VCS_UNKNOWN, "role": "", "reason": "no_credential",
-           "provider_name": _pname, "exc": None}
+           "provider_name": _pname, "exc": None, "credential_used": ""}
     _source = "-"
     _tokens: list[tuple[str, str]] = []
 
@@ -110,7 +119,7 @@ def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
         if _r:
             out.update({k: v for k, v in _r.items()})
             out["provider_name"] = _pname
-            _source = "oauth"
+            _source = str(out.get("credential_used") or "oauth")
             if out["state"] != _VCS_UNKNOWN or out["reason"] == "rate_limited":
                 _log_probe()
                 return out
@@ -119,7 +128,7 @@ def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
         _pat = get_user_token_for(str((user or {}).get("username") or ""),
                                   user_id=_uid, provider=provider)
         if _pat:
-            _tokens.append(("pat", str(_pat)))
+            _tokens.append((str(getattr(_pat, "credential_kind", "") or "pat"), _pat))
     except Exception as _e:
         log.debug(f"vcs maintainer probe: pat unavailable ({provider}): {_e}")
 
@@ -138,7 +147,7 @@ def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
                 break
         out.update({k: v for k, v in _r.items()})
         out["provider_name"] = _pname
-        _source = _src
+        _source = str(out.get("credential_used") or _src)
         if _r["state"] != _VCS_UNKNOWN or _r["reason"] == "rate_limited":
             break
     _log_probe()

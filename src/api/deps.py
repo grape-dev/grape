@@ -946,14 +946,17 @@ class UserToken(str):
     pat_fallback: object
     identifier: str
     user_id: str
+    provider: str
 
     def __new__(cls, token: str, *, credential_kind: str = "",
-                pat_fallback=None, identifier: str = "", user_id: str = ""):
+                pat_fallback=None, identifier: str = "", user_id: str = "",
+                provider: str = ""):
         obj = super().__new__(cls, token or "")
         obj.credential_kind = credential_kind
         obj.pat_fallback = pat_fallback
         obj.identifier = identifier
         obj.user_id = str(user_id or "")
+        obj.provider = str(provider or "")
         return obj
 
 
@@ -1018,12 +1021,13 @@ def get_user_token_for(username: str, user_id: str = "", provider: str = "gitcod
 
                 return UserToken(_pat, credential_kind="pat",
                                  pat_fallback=_pat_403_fallback, identifier=username,
-                                 user_id=user_id)
+                                 user_id=user_id, provider=provider)
         except Exception as e:
             log.warning(f"get_user_token_for: credential-domain PAT lookup failed "
                         f"(user={user_id}, provider={provider}): {e}")
     return UserToken(_resolve_oauth_token(username, user_id, provider),
-                     credential_kind="oauth", identifier=username, user_id=user_id)
+                     credential_kind="oauth", identifier=username, user_id=user_id,
+                     provider=provider)
 
 def get_user_token_with_refresh(username: str, user_id: int = 0) -> str:
     return get_user_token_for(username, user_id=str(user_id or ""), provider="gitcode")

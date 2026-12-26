@@ -17,6 +17,14 @@ class GitCodeProvider(GenericVcsProvider):
     def __init__(self):
         super().__init__(_require_card("gitcode"))
 
+    def verify_token(self, token: str) -> dict:
+        from src.domains.mgmt.user import repo_manager as _rm
+
+        info = _rm._req("GET", f"{_rm.API_BASE}/user", token)
+        if not isinstance(info, dict) or not info:
+            raise RuntimeError("GitCode token verify: empty user info")
+        return info
+
     def fetch_archive(self, owner, repo, branch="", token=""):
         from src.domains.mgmt.plugin_market.source_consistency import _gitcode_snapshot
 

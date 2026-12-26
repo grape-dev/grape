@@ -2125,13 +2125,66 @@ def _v5_host_precheck(provider: str, owner: str, repo_name: str, api_token: str,
         raise HTTPException(status_code=502, detail=_host_502_detail("gitcode_user", e))
 
 
-def _gitcode_webhook_502_detail(code: int, owner: str = "", repo_name: str = "") -> dict:
+def _credential_subject_for(token, *, use_path_b: bool = False,
+                            vcs_source: str = "") -> str:
+    kind = str(getattr(token, "credential_kind", "") or "")
+    if kind in ("pat", "oauth"):
+        return "user_token"
+    if use_path_b:
+        return "user_token"
+    if (vcs_source or "").strip() == "rc":
+        return "repo_bot"
+    return "global_bot"
+
+
+def _pat_fallback_state_for(token) -> str:
+    outcome = str(getattr(token, "_pat_fb_outcome", "") or "")
+    if outcome in ("ok", "failed", "unavailable"):
+        return {"ok": "succeeded", "failed": "failed",
+                "unavailable": "unavailable"}[outcome]
+    if getattr(token, "_pat_fb_attempted", False):
+        return "succeeded" if getattr(token, "_pat_fb_ok", False) else "failed"
+    return "not_attempted"
+
+
+def _token_401_rejected(token, message: str = "") -> bool:
+    if str(getattr(token, "_pat_fb_status", "") or "") == "401" \
+            and getattr(token, "_pat_fb_attempted", False) \
+            and not getattr(token, "_pat_fb_ok", False):
+        return True
+    text = str(message or "")
+    return "Token 已过期" in text or "凭据已失效" in text
+
+
+_GITCODE_401_MESSAGES = {
+    "user_token": ("用户 GitCode 凭据/PAT 已失效，请更新或删除该 PAT，"
+                   "或重新登录/授权 GitCode 后重试"),
+    "repo_bot": "仓库级机器人凭据已失效，请重新托管以重建机器人凭据后重试",
+    "global_bot": "全局 bot 不可用（令牌失效或无权限），请检查平台全局 bot 配置后重试",
+}
+
+
+def _credential_401_message(token, *, use_path_b: bool = False,
+                            vcs_source: str = "") -> str:
+    subject = _credential_subject_for(token, use_path_b=use_path_b,
+                                      vcs_source=vcs_source)
+    return _GITCODE_401_MESSAGES.get(subject, _GITCODE_401_MESSAGES["user_token"])
+
+
+def _gitcode_webhook_502_detail(code: int, owner: str = "", repo_name: str = "",
+                                *, credential: str = "",
+                                fallback_state: str = "") -> dict:
     if code == 401:
-        return {
+        subject = credential or "user_token"
+        detail = {
             "code": 502, "error_code": "WEBHOOK_TOKEN_INVALID",
-            "message": "GitCode 登录已失效，请重新绑定/登录 GitCode 后重试",
+            "message": _GITCODE_401_MESSAGES.get(subject, _GITCODE_401_MESSAGES["user_token"]),
             "host_status": "webhook_missing", "missing": ["webhook"], "step": "create_webhook",
+            "failed_credential": subject,
         }
+        if fallback_state:
+            detail["oauth_fallback"] = fallback_state
+        return detail
     _target = f"{owner}/{repo_name}" if owner and repo_name else "该仓库"
     return {
         "code": 502, "error_code": "REPO_NOT_FOUND",
@@ -3372,7 +3425,17 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             if ok:
                 _bot_usable = True
             if not ok:
-                
+                if _token_401_rejected(_owner_token, add_err):
+                    _mark("partial", "invite_bot",
+                          _GITCODE_401_MESSAGES["user_token"])
+                    raise HTTPException(
+                        status_code=502,
+                        detail=_gitcode_webhook_502_detail(
+                            401, owner, repo_name,
+                            credential=_credential_subject_for(
+                                _owner_token, use_path_b=_use_path_b,
+                                vcs_source=_vcs_source),
+                            fallback_state=_pat_fallback_state_for(_owner_token)))
                 try:
                     bot_perm = get_member_permission(global_bot_token, owner, repo_name, global_bot_username)
                     access_level = (bot_perm or {}).get("access_level", 0) or 0
@@ -3454,9 +3517,12 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             log.warning(f"host: query existing webhook failed: {_fe}")
             _fe_code = _classify_host_failure(
                 _fe, _hcfg.get("webhook_dialect", ""), use_path_b=_use_path_b)
+            _fe_status = _upstream_status_code(_fe)
             from src.domains.mgmt.user.db import set_host_status as _shs
             _shs(repo_key, "webhook_missing", "query_webhook",
-                 _host_error_text_for(_fe_code, _fe))
+                 _credential_401_message(webhook_token, use_path_b=_use_path_b,
+                                         vcs_source=_vcs_source)
+                 if _fe_status == 401 else _host_error_text_for(_fe_code, _fe))
             
             
             _post_failure_reconcile(repo_key, provider, owner, repo_name,
@@ -3464,12 +3530,16 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             
             
             
-            _fe_status = _upstream_status_code(_fe)
-            
-            
             if _hcfg.get("webhook_query_40x_detail") and _fe_status in (401, 404):
-                raise HTTPException(status_code=502,
-                                    detail=_gitcode_webhook_502_detail(_fe_status, owner, repo_name))
+                raise HTTPException(
+                    status_code=502,
+                    detail=_gitcode_webhook_502_detail(
+                        _fe_status, owner, repo_name,
+                        credential=_credential_subject_for(
+                            webhook_token, use_path_b=_use_path_b,
+                            vcs_source=_vcs_source),
+                        fallback_state=(_pat_fallback_state_for(webhook_token)
+                                        if _fe_status == 401 else "")))
             if _fe_code in _HOST_PERMISSION_CODES or _fe_code == "rate_limited":
                 raise _host_failure_exception("query_webhook", _fe, _fe_code)
             raise HTTPException(status_code=502, detail={
@@ -3528,13 +3598,25 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             _codes = _re.findall(r"\((\d{3})\)", _msg)
             _code = int(_codes[0]) if _codes else 0
             _mark("webhook_missing", "create_webhook",
-                  _host_error_text("permission_denied" if _code in (401, 403) else "repo_not_found" if _code == 404 else "webhook_failed"))
+                  _credential_401_message(webhook_token, use_path_b=_use_path_b,
+                                          vcs_source=_vcs_source)
+                  if _code == 401 else _host_error_text(
+                      "permission_denied" if _code == 403 else
+                      "repo_not_found" if _code == 404 else "webhook_failed"))
             
             
             _post_failure_reconcile(repo_key, provider, owner, repo_name,
                                     webhook_token, webhook_url, _msg[:_ERR_TEXT_MAX])
             if _code in (401, 404):
-                raise HTTPException(status_code=502, detail=_gitcode_webhook_502_detail(_code, owner, repo_name))
+                raise HTTPException(
+                    status_code=502,
+                    detail=_gitcode_webhook_502_detail(
+                        _code, owner, repo_name,
+                        credential=_credential_subject_for(
+                            webhook_token, use_path_b=_use_path_b,
+                            vcs_source=_vcs_source),
+                        fallback_state=(_pat_fallback_state_for(webhook_token)
+                                        if _code == 401 else "")))
             raise
         
         from src.domains.runtime.onboarding import cleanup_stale_repo_data
