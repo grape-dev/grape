@@ -1522,13 +1522,19 @@ _PROVIDER_CHECK_ERROR_INTERVAL_S = 3600.0
 
 def _provider_check_redact(value) -> str:
     import re
+    from urllib.parse import urlsplit, urlunsplit
     text = str(value or "").strip()
     if not text:
         return ""
-    if "://" in text:
+
+    def _clean_url(match) -> str:
+        raw = match.group(0)
+        trailing = ""
+        while raw and raw[-1] in ").,;'\"<>]":
+            trailing = raw[-1] + trailing
+            raw = raw[:-1]
         try:
-            from urllib.parse import urlsplit, urlunsplit
-            parts = urlsplit(text)
+            parts = urlsplit(raw)
             host = parts.hostname or ""
             try:
                 port = parts.port
@@ -1538,11 +1544,17 @@ def _provider_check_redact(value) -> str:
                 host = f"[{host}]"
             if port:
                 host = f"{host}:{port}"
-            text = urlunsplit((parts.scheme, host, parts.path, "", ""))
+            cleaned = urlunsplit((parts.scheme, host, parts.path, "", ""))
+            return cleaned + trailing
         except Exception:
-            pass
-    text = re.sub(r"(?i)(api[_-]?key|token|secret|authorization|password)\s*[:=]\s*\S+",
+            return "***" + trailing
+
+    text = re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s<>'\"]+", _clean_url, text)
+    text = re.sub(r"(?i)\bauthorization\b\s*[:=]\s*(?:(?:bearer|basic|token)\s+)?(?:\"[^\"]*\"|'[^']*'|\S+)",
+                  "authorization=***", text)
+    text = re.sub(r"(?i)\b(api[_-]?key|access[_-]?key|secret|token|password|passwd)\b\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|\S+)",
                   r"\1=***", text)
+    text = re.sub(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+", "Bearer ***", text)
     text = re.sub(r"(?i)sk-[a-z0-9_-]{6,}", "sk-***", text)
     return text[:160]
 
@@ -2515,6 +2527,7 @@ def _discover_local_runtimes() -> list[dict]:
             if _reg_status == "misaligned":
                 healthy = False
             _model_alignment = _model_alignment_payload(_reg_status, _reg_msg)
+        _healthy_without_provider = healthy
         _llm_state = None
         try:
             from src.domains.runtime.engine.provider_check import (
@@ -2550,6 +2563,7 @@ def _discover_local_runtimes() -> list[dict]:
         _engine_mc = _resolve_max_concurrent()
         out.append({"name": r["name"], "display_name": (_dn.capitalize() if _dn else r["name"]),
                     "version": version, "healthy": healthy, "cli_path": cli,
+                    "healthy_without_provider": _healthy_without_provider,
                     "installed": r.get("installed", False), "backend_capability": _cap,
                     "llm_provider": _llm_state, "model_alignment": _model_alignment,
                     "model": _model, "max_concurrent": _engine_mc})

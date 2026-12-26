@@ -915,6 +915,20 @@ def _credential_runtime_type(c, credential_id: int) -> tuple[str, str]:
                     f"credential={credential_id}: {_pb_e}")
     return "local", "credential"
 
+
+def _provider_health_only_failure(rt: dict) -> bool:
+    if bool(rt.get("healthy", True)):
+        return False
+    llm = rt.get("llm_provider")
+    if not isinstance(llm, dict) or "ok" not in llm or bool(llm.get("ok")):
+        return False
+    alignment = rt.get("model_alignment")
+    if isinstance(alignment, dict) and str(alignment.get("status") or "").strip().lower() == "misaligned":
+        return False
+    if "healthy_without_provider" in rt:
+        return bool(rt.get("healthy_without_provider"))
+    return bool(str(rt.get("version") or "").strip())
+
 def _sanitize_ri_provider_id(ri_val, credential_id: int):
     try:
         obj = (json.loads(ri_val) if isinstance(ri_val, str) and ri_val.strip()
@@ -1111,9 +1125,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                                 f"using server value")
             _ri_type = _auth_runtime_type
             _reported_healthy = bool(rt.get("healthy", True))
-            _llm_reported = rt.get("llm_provider") if isinstance(rt.get("llm_provider"), dict) else None
-            if (_auth_runtime_type == "cloud" and not _reported_healthy
-                    and _llm_reported is not None and not bool(_llm_reported.get("ok"))):
+            if _auth_runtime_type == "cloud" and _provider_health_only_failure(rt):
                 _reported_healthy = True
             _prior_cloud = False
             if row:
