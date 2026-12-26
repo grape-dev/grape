@@ -1,6 +1,3 @@
-{"event":"session tmpdir switched","class":"tmpfs_nonpersistent","component":"worker","task_id":"t_bf9b5db9a762","task_key":"t_bf9b5db9a762","original":"/tmp/opencode/t_bf9b5db9a762","new":"/root/grape-workspaces/gitcode/grape-dev/grape/issues/8105/pr-4822/coding/.tmp/t_bf9b5db9a762","reason":"sandbox-tmpfs","scope":"workspace","fallback":"1","engine":"hermes-worker-ecs-grape-wo-0002","worker_version":"h-ca0162d1b099","issue":7320}
-{"event":"session tmpdir switched","class":"tmpfs_nonpersistent","component":"worker","task_id":"t_bf9b5db9a762","task_key":"t_bf9b5db9a762","original":"/tmp/opencode/t_bf9b5db9a762","new":"/root/grape-workspaces/gitcode/grape-dev/grape/issues/8105/pr-4822/coding/.tmp/t_bf9b5db9a762","reason":"sandbox-tmpfs","scope":"workspace","fallback":"1","engine":"hermes-worker-ecs-grape-wo-0002","worker_version":"h-ca0162d1b099","issue":7320}
-{"event":"session tmpdir switched","class":"tmpfs_nonpersistent","component":"worker","task_id":"t_bf9b5db9a762","task_key":"t_bf9b5db9a762","original":"/tmp/opencode/t_bf9b5db9a762","new":"/root/grape-workspaces/gitcode/grape-dev/grape/issues/8105/pr-4822/coding/.tmp/t_bf9b5db9a762","reason":"sandbox-tmpfs","scope":"workspace","fallback":"1","engine":"hermes-worker-ecs-grape-wo-0002","worker_version":"h-ca0162d1b099","issue":7320}
 # 部署（四进程 / 分域库）
 
 ## 网关端口事实源与上游归属（Issue #3764）
