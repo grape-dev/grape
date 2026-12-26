@@ -88,6 +88,69 @@ class LoopCopySkillAccessTest(unittest.TestCase):
         self.assertEqual(calls["ensure"], 0)
 
 
+class CopyJudgeBoundaryTest(unittest.TestCase):
+    """CS3-08：`_may_copy_skill` 的 repo 分支必须 fail-closed（空属主不可放行）。"""
+
+    def test_repo_skill_with_empty_owner_is_rejected(self):
+        self.assertFalse(S._may_copy_skill("repo", "", "owner/repo", "user-1", {"id": "user-1"}))
+
+    def test_repo_skill_of_source_repo_is_allowed(self):
+        self.assertTrue(S._may_copy_skill("repo", "owner/repo", "owner/repo", "user-1",
+                                          {"id": "user-1"}))
+
+    def test_foreign_user_skill_is_rejected(self):
+        self.assertFalse(S._may_copy_skill("user", "user-2", "owner/repo", "user-1",
+                                           {"id": "user-1"}))
+
+    def test_unknown_scope_is_rejected(self):
+        self.assertFalse(S._may_copy_skill("weird", "x", "owner/repo", "user-1", {"id": "user-1"}))
+
+
+class MarketSyncSkillAccessTest(unittest.TestCase):
+    """A9：市场应用 sync_skills 分支与个人 Loop 复制共用同一归属判定。"""
+
+    def _run(self, row, *, ensure=None, repo_key="owner/repo", uid="user-1"):
+        node = {"skill": "s1", "skill_id": int((row or {}).get("id") or 0)}
+        calls = {"ensure": 0}
+
+        def _ensure(skill_id, target_repo, user):
+            calls["ensure"] += 1
+            if ensure is not None:
+                return ensure(skill_id, target_repo, user)
+            return {"skill_id": int(skill_id) + 100, "copied": True}
+
+        with mock.patch.object(user_db, "get_skill_by_id", return_value=row), \
+                mock.patch.object(user_db, "resolve_skill_id", return_value=0), \
+                mock.patch.object(skill_personal, "ensure_repo_skill", side_effect=_ensure):
+            out = S._sync_market_skills([node], repo_key, uid, {"id": uid})
+        return node, out, calls
+
+    def test_foreign_personal_skill_is_not_synced(self):
+        node, out, calls = self._run({"id": 7, "scope": "user", "owner_id": "user-2"})
+        self.assertEqual(calls["ensure"], 0, "不得把他人个人技能复制成仓库技能")
+        self.assertEqual(node["skill_id"], 0)
+        self.assertEqual(out, [{"skill": "s1", "from_scope": "user", "skill_id": 0,
+                                "copied": False, "reason": "no_access"}])
+
+    def test_own_personal_skill_is_synced(self):
+        node, out, calls = self._run({"id": 7, "scope": "user", "owner_id": "user-1"})
+        self.assertEqual(calls["ensure"], 1)
+        self.assertEqual(node["skill_id"], 107)
+        self.assertTrue(out[0]["copied"])
+
+    def test_official_skill_is_synced(self):
+        node, out, calls = self._run({"id": 7, "scope": "official", "owner_id": ""})
+        self.assertEqual(calls["ensure"], 1)
+        self.assertEqual(node["skill_id"], 107)
+
+    def test_repo_skill_is_left_alone_by_the_sync_branch(self):
+        """仓库档技能不参与 sync（`_rebase_scene_skill_ids` 负责跨仓失效清理）。"""
+        node, out, calls = self._run({"id": 7, "scope": "repo", "owner_id": ""})
+        self.assertEqual(calls["ensure"], 0)
+        self.assertEqual(node["skill_id"], 7)
+        self.assertEqual(out, [])
+
+
 class EnvKnobsBoundaryTest(unittest.TestCase):
     """CS3-08：数值配置解析必须拒绝非有限值，不得让导入期崩溃或静默关掉过期。"""
 

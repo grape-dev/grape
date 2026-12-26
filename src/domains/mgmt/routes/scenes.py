@@ -2143,30 +2143,8 @@ def apply_market_scene(market_id: int, user: dict = Depends(require_no_session_t
     # 才按原口径剥离为 skill_pending。
     _synced_skills: list[dict] = []
     if (body.sync_skills if body else False):
-        from src.domains.mgmt import skill_personal
-        from src.domains.mgmt.user.db import get_skill_by_id, resolve_skill_id
-        _uid = str(user.get("id") or "")
-        for _node in nodes:
-            if not isinstance(_node, dict):
-                continue
-            _name = str(_node.get("skill") or "").strip()
-            if not _name:
-                continue
-            _sid = int(_node.get("skill_id") or 0)
-            _row = get_skill_by_id(_sid) if _sid else None
-            if not _row:
-                _resolved = resolve_skill_id(_name, repo_key=repo_key, user_id=_uid,
-                                             allow_user=True)
-                _row = get_skill_by_id(_resolved) if _resolved else None
-            # 只处理非仓库档：官方（市场）与个人档都要落成仓库技能；仓库档本身不动
-            if not _row or str(_row.get("scope") or "") not in ("user", "official"):
-                continue
-            _out = skill_personal.ensure_repo_skill(int(_row.get("id") or 0), repo_key, user)
-            if _out.get("skill_id"):
-                _node["skill_id"] = int(_out["skill_id"])
-                _synced_skills.append({"skill": _name, "from_scope": _row.get("scope"),
-                                       "skill_id": int(_out["skill_id"]),
-                                       "copied": bool(_out.get("copied"))})
+        _synced_skills = _sync_market_skills(
+            nodes, repo_key, str(user.get("id") or ""), user)
 
     # Issue #4041：市场模板里的个人技能不跨仓携带——剥离为 skill_pending 并在回执列出。
     _stripped_personal = _strip_personal_skills(
@@ -4983,18 +4961,27 @@ def _loop_source_meta(scene_id: str, repo_key: str) -> "tuple[str, int]":
 
 def _may_copy_skill(scope: str, owner_id: str, repo_key: str, uid: str,
                     user: dict) -> bool:
-    """调用者是否有权把该来源技能复制进自己的个人技能仓库（A9）。
+    """调用者是否有权把该来源技能**整包复制**进自己的个人技能仓库或目标仓库（A9）。
 
-    与技能写入口 `skills._require_skill_write_access` 同一口径：
+    技能复制链路共用同一判定（个人 Loop 复制 `_loop_copy_skills` 与市场应用
+    `_sync_market_skills`），避免只堵住一条入口。与技能写入口
+    `skills._require_skill_write_access` 同一口径：
+
+    - `official`：随平台下发的官方技能，允许落成仓库技能（个人复制链路只保留引用）；
     - `user`：只有本人；
-    - `repo`：源仓库就是本次来源仓库（调用方已通过 check_repo_access）→ 允许；
-      跨仓库引用则再校验对那个仓库的读权限，失败即拒绝；
+    - `repo`：`owner_id` 必须已知（空属主 / 脏数据 → fail-closed 拒绝）；
+      源仓库就是本次来源仓库（调用方已通过 check_repo_access）→ 允许；
+      跨仓库引用再校验对那个仓库的读权限，失败即拒绝；
     - 其它 / 未知 scope：拒绝（fail-closed）。
     """
+    if scope == "official":
+        return True
     if scope == "user":
         return owner_id == uid
     if scope == "repo":
-        if not owner_id or owner_id == repo_key:
+        if not owner_id:
+            return False
+        if owner_id == repo_key:
             return True
         from src.api.deps import check_repo_access
         try:
@@ -5003,6 +4990,46 @@ def _may_copy_skill(scope: str, owner_id: str, repo_key: str, uid: str,
             return False
         return True
     return False
+
+
+def _sync_market_skills(nodes: list, repo_key: str, uid: str, user: dict) -> list[dict]:
+    """市场应用（`sync_skills=true`）把非仓库档技能落成目标仓库技能。
+
+    A9（Gate 2）：与个人 Loop 复制共用 `_may_copy_skill`——他人个人技能、空属主或
+    调用者无权读取的仓库技能一律不复制，节点剥离成按名引用并记 `no_access`。
+    """
+    from src.domains.mgmt import skill_personal
+    from src.domains.mgmt.user.db import get_skill_by_id, resolve_skill_id
+
+    out: list[dict] = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        name = str(node.get("skill") or "").strip()
+        if not name:
+            continue
+        sid = int(node.get("skill_id") or 0)
+        row = get_skill_by_id(sid) if sid else None
+        if not row:
+            resolved = resolve_skill_id(name, repo_key=repo_key, user_id=uid, allow_user=True)
+            row = get_skill_by_id(resolved) if resolved else None
+        # 只处理非仓库档：官方（市场）与个人档都要落成仓库技能；仓库档本身不动
+        scope = str((row or {}).get("scope") or "")
+        if not row or scope not in ("user", "official"):
+            continue
+        owner_id = str((row or {}).get("owner_id") or "")
+        if not _may_copy_skill(scope, owner_id, repo_key, uid, user):
+            node["skill_id"] = 0
+            out.append({"skill": name, "from_scope": scope, "skill_id": 0,
+                        "copied": False, "reason": "no_access"})
+            continue
+        res = skill_personal.ensure_repo_skill(int(row.get("id") or 0), repo_key, user)
+        if res.get("skill_id"):
+            node["skill_id"] = int(res["skill_id"])
+            out.append({"skill": name, "from_scope": scope,
+                        "skill_id": int(res["skill_id"]),
+                        "copied": bool(res.get("copied"))})
+    return out
 
 
 def _loop_copy_skills(nodes: list, repo_key: str, uid: str, user: dict,
