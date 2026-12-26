@@ -65,9 +65,10 @@ def _parse_line_timestamp(line: str) -> tuple[float, str] | None:
 def _iter_log_files(paths: list[str], skipped: list[dict]) -> list[str]:
     files: list[str] = []
     for raw in paths:
-        path = os.path.abspath(os.path.expanduser(str(raw)))
-        if not path:
+        raw_text = str(raw or "").strip()
+        if not raw_text:
             continue
+        path = os.path.abspath(os.path.expanduser(raw_text))
         if os.path.isdir(path):
             for root, _dirs, names in os.walk(path):
                 for name in sorted(names):
@@ -77,112 +78,113 @@ def _iter_log_files(paths: list[str], skipped: list[dict]) -> list[str]:
         elif os.path.isfile(path):
             files.append(path)
         else:
-            skipped.append({"domain": "log", "table": str(raw), "reason": "log_path_missing",
-                            "error": f"path not found: {raw}"})
+            skipped.append({"domain": "log", "table": raw_text, "reason": "log_path_missing",
+                            "error": f"path not found: {raw_text}"})
     return sorted(dict.fromkeys(files))
+
+
+def _match_log_line(line: str) -> tuple[str, int, bool, str, int] | None:
+    summary_m = _SUMMARY_RE.search(line)
+    if summary_m:
+        return (summary_m.group("key"), int(summary_m.group("folded")),
+                summary_m.group("permanent") == "True", "summary", 0)
+    first_m = _FIRST_RE.search(line)
+    if first_m:
+        return (first_m.group("key"), 0,
+                first_m.group("permanent") == "True", "first", 1)
+    return None
+
+
+def _new_state(key_text: str, parsed: tuple[str, str, str, int]) -> dict:
+    provider, repo_key, scope, status_code = parsed
+    return {
+        "key": key_text,
+        "provider": provider,
+        "repo_key": repo_key,
+        "scope": scope,
+        "status_code": status_code,
+        "first_starts": [],
+        "summary_starts": [],
+        "folded_total": 0,
+        "timestamps": [],
+    }
+
+
+def _scan_log_file(path: str, window_seconds: int, states: dict[str, dict],
+                   counters: dict, skipped: list[dict]) -> None:
+    counters["log_files"] += 1
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                counters["lines_scanned"] += 1
+                matched = _match_log_line(line)
+                if matched is None:
+                    continue
+                key_text, folded, permanent_flag, kind, fold_adder = matched
+                if not permanent_flag:
+                    continue
+                parsed = _parse_upstream_key(key_text)
+                if parsed is None:
+                    continue
+                st = states.get(key_text)
+                if st is None:
+                    st = _new_state(key_text, parsed)
+                    states[key_text] = st
+                st["folded_total"] += max(0, folded) + max(0, fold_adder)
+                if kind == "summary":
+                    counters["summary_lines"] += 1
+                else:
+                    counters["first_error_lines"] += 1
+                parsed_ts = _parse_line_timestamp(line)
+                if parsed_ts is None:
+                    continue
+                ts_value, ts_text = parsed_ts
+                bucket = int(ts_value // max(1, int(window_seconds)))
+                if kind == "summary":
+                    st["summary_starts"].append(ts_value)
+                else:
+                    st["first_starts"].append(ts_value)
+                if len(st["timestamps"]) < 200:
+                    st["timestamps"].append({"at": ts_text, "window_bucket": bucket, "kind": kind})
+    except Exception as exc:
+        skipped.append({"domain": "log", "table": path, "reason": "log_read_failed",
+                        "error": str(exc)[:200]})
+
+
+def _finalize_states(states: dict[str, dict]) -> None:
+    for st in states.values():
+        first_starts = sorted(set(st.pop("first_starts")))
+        summary_starts = sorted(set(st.pop("summary_starts")))
+        st["window_starts"] = first_starts or summary_starts
+        st["timestamps"].sort(key=lambda x: (x["window_bucket"], x["at"], x["kind"]))
 
 
 def _aggregate_logs(paths: list[str], window_seconds: int,
                     skipped: list[dict]) -> tuple[dict[str, dict], dict]:
     states: dict[str, dict] = {}
     counters = {"log_files": 0, "lines_scanned": 0, "summary_lines": 0, "first_error_lines": 0}
-
-    def _record(key_text: str, folded: int, permanent_flag: bool, fold_adder: int) -> None:
-        parsed = _parse_upstream_key(key_text)
-        if parsed is None:
-            return
-        provider, repo_key, scope, status_code = parsed
-        if not permanent_flag:
-            return
-        st = states.get(key_text)
-        if st is None:
-            st = {
-                "key": key_text,
-                "provider": provider,
-                "repo_key": repo_key,
-                "scope": scope,
-                "status_code": status_code,
-                "buckets": set(),
-                "folded_total": 0,
-                "timestamps": [],
-            }
-            states[key_text] = st
-        st["folded_total"] += max(0, int(folded))
-        st["_pending_add"] = st.get("_pending_add", 0) + max(0, int(fold_adder))
-
     for path in _iter_log_files(paths, skipped):
-        try:
-            stat = os.stat(path)
-            base_ts = float(getattr(stat, "st_mtime", 0.0) or 0.0)
-        except OSError:
-            base_ts = 0.0
-        counters["log_files"] += 1
-        synthetic_slot = 0
-        try:
-            with open(path, "r", encoding="utf-8", errors="ignore") as fh:
-                for line in fh:
-                    counters["lines_scanned"] += 1
-                    summary_m = _SUMMARY_RE.search(line)
-                    first_m = None if summary_m else _FIRST_RE.search(line)
-                    if not summary_m and not first_m:
-                        continue
-                    if summary_m:
-                        key_text = summary_m.group("key")
-                        folded = int(summary_m.group("folded"))
-                        permanent_flag = summary_m.group("permanent") == "True"
-                        kind = "summary"
-                        fold_adder = 0
-                    else:
-                        key_text = first_m.group("key")
-                        folded = 0
-                        permanent_flag = first_m.group("permanent") == "True"
-                        kind = "first"
-                        fold_adder = 1
-                    parsed_ts = _parse_line_timestamp(line)
-                    if parsed_ts is not None:
-                        ts_value, ts_text = parsed_ts
-                    else:
-                        synthetic_slot += 1
-                        ts_value = base_ts + synthetic_slot * max(1, int(window_seconds))
-                        ts_text = datetime.fromtimestamp(ts_value, tz=timezone.utc).isoformat()
-                    bucket = int(ts_value // max(1, int(window_seconds)))
-                    parsed = _parse_upstream_key(key_text)
-                    if parsed is None:
-                        continue
-                    _record(key_text, folded, permanent_flag, fold_adder)
-                    st = states.get(key_text)
-                    if st is None:
-                        continue
-                    st["buckets"].add(bucket)
-                    if len(st["timestamps"]) < 200:
-                        st["timestamps"].append({"at": ts_text, "window_bucket": bucket, "kind": kind})
-                    if kind == "summary":
-                        counters["summary_lines"] += 1
-                    else:
-                        counters["first_error_lines"] += 1
-        except Exception as exc:
-            skipped.append({"domain": "log", "table": path, "reason": "log_read_failed",
-                            "error": str(exc)[:200]})
-
-    for st in states.values():
-        st["folded_total"] += int(st.pop("_pending_add", 0))
-        st["timestamps"].sort(key=lambda x: (x["window_bucket"], x["kind"]))
+        _scan_log_file(path, window_seconds, states, counters, skipped)
+    _finalize_states(states)
     return states, counters
 
 
-def _consecutive_window_streak(buckets: set[int]) -> int:
-    ordered = sorted(buckets)
-    longest = 0
-    current = 0
-    previous = None
-    for bucket in ordered:
-        if previous is not None and bucket == previous + 1:
+def _consecutive_window_streak(window_starts: list[float], window_seconds: float) -> int:
+    ordered = sorted(set(window_starts))
+    if not ordered:
+        return 0
+    max_gap = max(1.0, float(window_seconds)) * 2
+    longest = 1
+    current = 1
+    previous = ordered[0]
+    for start in ordered[1:]:
+        if start - previous <= max_gap:
             current += 1
         else:
             current = 1
         if current > longest:
             longest = current
-        previous = bucket
+        previous = start
     return longest
 
 
@@ -262,8 +264,13 @@ def _load_domain_tables(domain: str, db_path: str, queries: dict[str, str],
 
 
 _MGMT_TABLES = {
-    "autopilot_tasks": "SELECT id, COALESCE(name, ''), COALESCE(repo_key, ''), COALESCE(enabled, 0) FROM autopilot_tasks",
-    "autopilot_subscriptions": "SELECT task_id, COALESCE(user_id, '') FROM autopilot_subscriptions",
+    "autopilot_tasks": (
+        "SELECT id, COALESCE(name, ''), COALESCE(repo_key, ''), COALESCE(enabled, 0) "
+        "FROM autopilot_tasks"
+    ),
+    "autopilot_subscriptions": (
+        "SELECT task_id, COALESCE(user_id, '') FROM autopilot_subscriptions"
+    ),
     "managed_repos": "SELECT COALESCE(repo_key, '') FROM managed_repos",
     "user_repos": "SELECT user_id, COALESCE(repo_key, '') FROM user_repos",
 }
@@ -333,7 +340,8 @@ def _classify_item(st: dict, indexes: dict[str, Any], available: set[str]) -> di
     tasks_known = "mgmt.autopilot_tasks" in available
     managed_known = "mgmt.managed_repos" in available
     user_repos_known = "mgmt.user_repos" in available
-    runtime_known = any(f"runtime.{t}" in available for t in ("issue", "issue_state", "events", "agent_tasks"))
+    runtime_tables = ("issue", "issue_state", "events", "agent_tasks")
+    runtime_known = any(f"runtime.{t}" in available for t in runtime_tables)
     managed = repo_key in indexes["managed"]
     user_repos = list(indexes["user_repos_by_key"].get(repo_key, []))
     counts = indexes["runtime_counts"].get(repo_key, {})
@@ -345,7 +353,7 @@ def _classify_item(st: dict, indexes: dict[str, Any], available: set[str]) -> di
         "user_repos": len(user_repos),
         "managed_repo": bool(managed) if managed_known else None,
     }
-    has_binding = any(int(counts.get(t, 0)) > 0 for t in ("issue", "issue_state", "events", "agent_tasks"))
+    has_binding = any(int(counts.get(t, 0)) > 0 for t in runtime_tables)
     has_subscription = bool(tasks)
     enabled_tasks = [t for t in tasks if t.get("enabled")]
 
@@ -368,7 +376,7 @@ def _classify_item(st: dict, indexes: dict[str, Any], available: set[str]) -> di
     if runtime_known and has_binding and managed_known and not managed:
         inconsistencies.append("unmanaged_binding")
 
-    if runtime_known and has_binding and tasks_known and not has_subscription:
+    if runtime_known and has_binding and tasks_known and not enabled_tasks:
         inconsistencies.append("stale_binding")
 
     if (tasks_known and not has_subscription and runtime_known and not has_binding
@@ -392,7 +400,7 @@ def _classify_item(st: dict, indexes: dict[str, Any], available: set[str]) -> di
         "repo_key": repo_key,
         "provider": st["provider"],
         "status_code": st["status_code"],
-        "folded_windows": len(st["buckets"]),
+        "folded_windows": len(st["window_starts"]),
         "consecutive_windows": st["_consecutive_windows"],
         "folded_total": st["folded_total"],
         "permanent": True,
@@ -414,6 +422,7 @@ def inspect(paths: list[str], window_seconds: int = 60, consecutive_windows: int
     rt_rows, rt_available = _load_domain_tables("runtime", db_path, _RUNTIME_TABLES, skipped)
     available = mgmt_available | rt_available
     indexes = _build_indexes(mgmt_rows, rt_rows)
+    effective_window = max(1, int(window_seconds))
 
     selected: list[dict] = []
     permanent_keys = 0
@@ -421,7 +430,7 @@ def inspect(paths: list[str], window_seconds: int = 60, consecutive_windows: int
         if not _is_permanent_upstream_status(st["status_code"]):
             continue
         permanent_keys += 1
-        streak = _consecutive_window_streak(st["buckets"])
+        streak = _consecutive_window_streak(st["window_starts"], effective_window)
         st["_consecutive_windows"] = streak
         if streak >= max(1, int(consecutive_windows)):
             selected.append(st)
@@ -445,7 +454,7 @@ def inspect(paths: list[str], window_seconds: int = 60, consecutive_windows: int
     }
     result = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "window_seconds": max(1, int(window_seconds)),
+        "window_seconds": effective_window,
         "consecutive_windows": max(1, int(consecutive_windows)),
         "summary": summary,
         "items": items,
@@ -462,7 +471,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--window-seconds", type=int, default=60, help="日志窗口秒数，默认 60")
     parser.add_argument("--consecutive-windows", "--threshold", "-n", dest="consecutive_windows",
                         type=int, default=3, help="连续窗口阈值 N，默认 3")
-    parser.add_argument("--json", action="store_true", help="输出 JSON 到 stdout")
+    parser.add_argument("--json", action="store_true", help="输出 JSON 到 stdout（默认行为）")
+    parser.add_argument("--text", action="store_true", help="输出人读文本摘要")
     parser.add_argument("--output", default="", help="写入 JSON 文件路径")
     parser.add_argument("--fail-on-inconsistent", action="store_true",
                         help="存在不一致项时返回退出码 1（仍只读）")
@@ -487,15 +497,15 @@ def main(argv: list[str] | None = None) -> int:
         with open(out_path, "w", encoding="utf-8") as fh:
             json.dump(result, fh, ensure_ascii=False, indent=2, sort_keys=True)
 
-    if args.json:
-        print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
-    elif not args.output:
+    if args.text:
         print(f"keys={summary['keys']} inconsistent={summary['inconsistent']} "
               f"skipped={summary['skipped']} log_files={summary['log_files']}")
         for item in result["items"]:
             print(json.dumps(item, ensure_ascii=False, sort_keys=True))
         for entry in result["skipped"]:
             print("SKIP " + json.dumps(entry, ensure_ascii=False, sort_keys=True))
+    elif not args.output or args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
 
     if args.fail_on_inconsistent and summary["inconsistent"] > 0:
         return 1
