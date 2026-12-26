@@ -5456,23 +5456,179 @@ def task_attribution_row_any(task_id: str):
     return row
 
 
+def _bounded_read_timeout(c, seconds: int = 30):
+    """只读统计查询的超时兜底（Issue #6084 C 档，MySQL only）。
+
+    生产实测：agent_tasks 报表口径长查询执行 569s+ 仍无上限
+    （实例 max_execution_time=0）→ 长期占用连接与临时表空间，触发
+    P2「数据库长查询」告警。报表/归属链这类**只读聚合**查询挂上会话级
+    上限后，最坏退化成一次失败重试，而不是拖死整条连接。
+
+    降级约定（与 event_store._bounded_lock_wait 同款）：
+    - SET 被拒（权限/方言/连接异常）不抛、不吞掉整条查询——退化成无上限
+      继续跑（报表可用性优先，索引才是本 Issue 的主修复）；
+    - 还原失败升 WARNING：连接随后可能被复用，残留超时会误伤后续语句；
+    - SQLite 短路（无该会话变量）；MySQL 还原值取执行 SET 前读到的
+      @@SESSION.max_execution_time（读不到按 0 恢复）。
+    """
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _guard():
+        try:
+            from src.kernel.session_manager import _is_mysql_backend
+            if not _is_mysql_backend():
+                yield
+                return
+        except Exception:
+            yield
+            return
+        prev = None
+        try:
+            row = c.execute("SELECT @@SESSION.max_execution_time").fetchone()
+            prev = int(row[0]) if row and row[0] is not None else None
+        except Exception as e:
+            log.debug(f"read max_execution_time failed: {e}")
+        try:
+            c.execute(f"SET SESSION max_execution_time={int(seconds)}")
+        except Exception as e:
+            log.warning(f"bound max_execution_time skipped (degrade to unbounded): {e}")
+            yield
+            return
+        try:
+            yield
+        finally:
+            restore_to = int(prev if prev is not None else 0)
+            try:
+                c.execute(f"SET SESSION max_execution_time={restore_to}")
+            except Exception as e:
+                log.warning(
+                    f"restore max_execution_time={restore_to} failed, this connection "
+                    f"keeps the bounded timeout until reconnect: {e}")
+
+    return _guard()
+
+
+_PROBE_TASK_ID_CHUNK = 500
+_PROBE_KEY_CHUNK = 250
+
+
+def _issue_number_from_task_issue_id(iid):
+    """agent_tasks.issue_id（'#123'）→ issue.issue_number（int）；非规范形态返回 None。
+
+    改写前 SQL 用 ``CAST(SUBSTR(t.issue_id,2) AS INTEGER)``，MySQL/SQLite 都会
+    取**前导数字前缀**：'#123x'→123、'123'→23、'#-5'→-5。本实现改为严格
+    ``'#' + 纯 ASCII 数字`` 口径：任务行 issue_id 写入侧恒为 '#<issue_number>'，
+    非规范形态按「无归属」处理（None），不再像 CAST 那样把 '123' 误算成
+    23 号 issue、把 '#-5' 当成负数编号去错配别的行。差异面见
+    tests/runtime/test_issue_6084_repo_issue_batch_probe.py
+    ``test_issue_id_parse_contract_and_cast_substr_divergence``。
+    """
+    if not iid:
+        return None
+    s = str(iid)
+    if not s.startswith("#"):
+        return None
+    digits = s[1:]
+    if not (digits.isascii() and digits.isdigit()):
+        return None
+    return int(digits)
+
+
+def _probe_issue_rows_by_repo_issue(c, keys):
+    """Issue #6084 B：按 (repo_key, issue_number) 批量探测 issue 归属行。
+
+    Spec B 口径——跨表统计查询**禁止在 join 条件里做跨类型换算**
+    （原 CAST(SUBSTR(t.issue_id,2)) 让 issue.issue_number（整型）×
+    agent_tasks.issue_id（"#123" 字符串）的关联无法命中两侧索引，agent_tasks
+    侧 type=ALL + Using temporary）。改由 Python 侧把任务行的 issue_id 规范成
+    '#'+issue_number 组键，对 issue 表按唯一索引 idx_tasks_repo_issue
+    (repo_key, issue_number) 等值批量探测，分块 _PROBE_KEY_CHUNK/批
+    （每键 2 占位符 → 500 变量，老 SQLite 999 上限内）。
+
+    返回 {(repo_key, issue_number): (created_by, assignee, user_id,
+    is_subtask_mode, issue.id)}；未命中的键不出现在结果里（LEFT JOIN 语义：
+    调用方对缺失键取 NULL 行）。
+    """
+    out: dict[tuple, tuple] = {}
+    if not keys:
+        return out
+    for i in range(0, len(keys), _PROBE_KEY_CHUNK):
+        part = keys[i:i + _PROBE_KEY_CHUNK]
+        params: list = []
+        for rk, num in part:
+            params.extend((rk, num))
+        pairs = " OR ".join("(repo_key=? AND issue_number=?)" for _ in part)
+        c.execute(
+            "SELECT repo_key, issue_number, created_by, assignee, user_id, "
+            f"is_subtask_mode, id FROM issue WHERE {pairs}", params)
+        for rk, num, created_by, assignee, uid, is_sub, iid in (c.fetchall() or []):
+            out[(str(rk), int(num))] = (created_by, assignee, uid, is_sub, iid)
+    return out
+
+
+def _task_issue_rows_by_id(c, task_ids) -> list[tuple]:
+    """agent_tasks 轻量行 (id, repo_key, issue_id)——id 集合定位（索引 friendly）。
+
+    WHERE id IN (...)：id 是主键，等值集合查找不扫全表；行集与原 JOIN 驱动侧
+    完全一致（原先也是 t.id IN (...) 驱动）。分块 _PROBE_TASK_ID_CHUNK/批。
+    """
+    out: list[tuple] = []
+    for i in range(0, len(task_ids), _PROBE_TASK_ID_CHUNK):
+        part = [t for t in task_ids[i:i + _PROBE_TASK_ID_CHUNK]]
+        ph = ",".join(["?"] * len(part))
+        c.execute(
+            f"SELECT id, repo_key, issue_id FROM agent_tasks WHERE id IN ({ph})",
+            tuple(part))
+        out.extend(tuple(r) for r in (c.fetchall() or []))
+    return out
+
+
+def _task_issue_attribution_rows(c, task_rows) -> list[tuple]:
+    """两步探测的第二步：把 agent_tasks 轻量行回填成归属链行。
+
+    组键与回填共用 ``_issue_number_from_task_issue_id``（单一解析口径，避免
+    「组键用一套、回填用另一套」的错配）。issue 探测段包只读超时兜底。
+    列序与原 LEFT JOIN 查询逐字一致：孤儿任务 issue 侧列全 None、
+    user_id 列 COALESCE(...,0) 保持 0 口径。
+    """
+    keys = set()
+    for _tid, rk, iid in task_rows:
+        num = _issue_number_from_task_issue_id(iid)
+        if num is not None:
+            keys.add((str(rk), num))
+    with _bounded_read_timeout(c):
+        issue_map = _probe_issue_rows_by_repo_issue(c, sorted(keys))
+    out: list[tuple] = []
+    for tid, rk, iid in task_rows:
+        num = _issue_number_from_task_issue_id(iid)
+        hit = issue_map.get((str(rk), num)) if num is not None else None
+        if hit is None:
+            out.append((tid, None, None, 0, None, None))
+        else:
+            created_by, assignee, uid, is_sub, iid_col = hit
+            out.append((tid, created_by, assignee,
+                        uid if uid is not None else 0, is_sub, iid_col))
+    return out
+
+
 def task_issue_attribution(task_ids) -> list[tuple]:
+    """任务 → 需求归属链 (task_id, created_by, assignee, user_id, is_subtask_mode, issue_id)。
+
+    Issue #6084 B：改两步探测（先按 id 取任务轻量行，再按 (repo_key,
+    issue_number) 批量探测 issue），消除 SQL 里 CAST(SUBSTR(...)) 跨类型
+    换算 join；分块见 _PROBE_TASK_ID_CHUNK / _PROBE_KEY_CHUNK（SQLite 变量
+    上限），返回顺序与入参一致。
+    列序与原 LEFT JOIN 查询逐字一致（调用方按下标解包）：孤儿任务（issue
+    无行）issue 侧列全 NULL、user_id 列 COALESCE(...,0) 保持 0 口径。
+    """
     ids = [int(t) for t in (task_ids or [])]
     if not ids:
         return []
-    out: list[tuple] = []
     with _any_cursor() as c:
-        for i in range(0, len(ids), 500):
-            part = ids[i:i + 500]
-            ph = ",".join(["?"] * len(part))
-            c.execute(
-                "SELECT t.id, i.created_by, i.assignee, COALESCE(i.user_id, 0), "
-                "i.is_subtask_mode, i.id FROM agent_tasks t LEFT JOIN issue i "
-                "ON i.repo_key = t.repo_key AND i.issue_number = "
-                f"CAST(SUBSTR(t.issue_id, 2) AS INTEGER) WHERE t.id IN ({ph})",
-                tuple(part))
-            out.extend(tuple(r) for r in (c.fetchall() or []))
-    return out
+        with _bounded_read_timeout(c):
+            task_rows = _task_issue_rows_by_id(c, ids)
+        return _task_issue_attribution_rows(c, task_rows)
 
 
 
@@ -6505,18 +6661,25 @@ def dashboard_issue_contrib(repo_keys) -> list[tuple]:
 
 
 def dashboard_task_issue_rows(task_ids, chunk: int = 500) -> list[tuple]:
+    """token 归属链回链：[(task_id, created_by, assignee, user_id, is_subtask_mode, issue_id)]。
+
+    agent_tasks ⋈ issue（都在本域），分块避免 SQLite 变量上限。
+
+    Issue #6084 B：改两步探测（先按 id 取任务轻量行，再按 (repo_key,
+    issue_number) 批量探测 issue 唯一索引），消除 SQL 里 CAST(SUBSTR(...))
+    跨类型换算 join（原写法 issue_number 整型 × issue_id "#123" 字符串无法
+    命中两侧索引，agent_tasks 侧 type=ALL + Using temporary）。列序与原查询
+    逐字一致（调用方按下标解包）：孤儿任务 issue 侧列全 NULL、user_id 列
+    COALESCE(...,0) 保持 0 口径；只读统计路径包 _bounded_read_timeout 兜底。
+    """
     ids = [t for t in (task_ids or []) if t]
     out: list[tuple] = []
     for i in range(0, len(ids), chunk):
         part = ids[i:i + chunk]
-        ph = ",".join(["?"] * len(part))
         with _any_cursor() as c:
-            c.execute(
-                "SELECT t.id, i.created_by, i.assignee, COALESCE(i.user_id, 0), "
-                "i.is_subtask_mode, i.id FROM agent_tasks t LEFT JOIN issue i "
-                "ON i.repo_key = t.repo_key AND i.issue_number = "
-                f"CAST(SUBSTR(t.issue_id, 2) AS INTEGER) WHERE t.id IN ({ph})", part)
-            out.extend(tuple(r) for r in (c.fetchall() or []))
+            with _bounded_read_timeout(c):
+                task_rows = _task_issue_rows_by_id(c, part)
+            out.extend(_task_issue_attribution_rows(c, task_rows))
     return out
 
 

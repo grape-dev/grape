@@ -12596,3 +12596,16 @@ register_migration(
     domains=("mgmt",),
     fn=migrate_audit_operator_width,
 )
+
+from src.domains.runtime.migrations.agent_tasks_repo_indexes import (
+    ensure_agent_tasks_repo_indexes as _fn_agent_tasks_repo_indexes,
+    verify_agent_tasks_repo_indexes as _agent_tasks_repo_indexes_post_check,
+)
+register_migration(
+    version="202612260001",
+    name="agent-tasks-repo-composite-indexes",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_agent_tasks_repo_indexes,
+    post_check=_agent_tasks_repo_indexes_post_check,
+)
