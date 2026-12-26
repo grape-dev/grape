@@ -204,7 +204,7 @@ def test_voice_sensitive_forms_redacted_and_idempotent():
         "grape_abcdef123456 tk_abcdef123456 "
         "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U "
         "password=hunter2 clone https://u:pw@gitcode.com/o/r.git "
-        "path /root/deploy/.env ip 192.168.1.100"
+        "path /root/deploy/.env ip 203.0.113.100"
     )
     out = redact_issue_text(sample)
     for secret in (
@@ -212,7 +212,7 @@ def test_voice_sensitive_forms_redacted_and_idempotent():
         "6222020200001234567", "abcdef1234567890", "AbCdEf1234567890",
         "1234567890abcdef", "abcdef123456", "eyJhbGciOiJIUzI1NiJ9",
         "dozjgNryP4J3jVmNHl0w5N", "hunter2", "u:pw@",
-        "/root/deploy", "192.168.1.100",
+        "/root/deploy", "203.0.113.100",
     ):
         assert secret not in out, secret
     assert "[REDACTED]" in out
