@@ -12490,3 +12490,8 @@ register_migration(
     domains=("mgmt",),
     fn=migrate_audit_operator_width,
 )
+
+from src.domains.runtime.migrations.event_skipped_lookup_indexes import (
+    MIGRATION as _M_EVENT_SKIPPED_LOOKUP_INDEXES,
+)
+register_migration(**_M_EVENT_SKIPPED_LOOKUP_INDEXES)

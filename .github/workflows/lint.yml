@@ -1791,6 +1791,9 @@ jobs:
                             tests/kernel/test_mysql_compat.py \
                             tests/kernel/test_db_registry_compat_cursor.py \
                             tests/api/test_issue_3794_event_seq_status_index.py
+      - name: "event_skipped lookup index migration regression"
+        run: |
+          python -m pytest -q tests/runtime/test_event_skipped_lookup_indexes.py
       - name: "Plugin regression guards from PR #3129 (A1 manifest / credentials repo context / dangling identifiers)"
         # CS8-04（PR #3129 双轨 Required）：三组防回归守护此前只在本地跑（make test-js /
         # check-all 的 glob），CI lint 只跑 AST 门禁不跑用例——合入后守卫回潮只能靠人工
