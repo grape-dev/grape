@@ -1468,14 +1468,17 @@ def _check_host_status(owner: str, repo: str, repo_key: str,
 
 @router.get("/{owner}/{repo}", operation_id="dashboard_repo", summary="Repository dashboard", description="Repository-scoped dashboard panel data for the current user.")
 def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member)):
-    from src.kernel.repo_key import to_repo_key
+    from src.kernel.repo_key import to_repo_key, repo_key_candidates
     repo_key = to_repo_key(f"{owner}/{repo}")
+    _owner_repo = f"{owner}/{repo}"
+    _repo_keys = repo_key_candidates(_owner_repo)
+
+    from src.domains.runtime.routes.issues import _enforce_session_repo_scope
+    _enforce_session_repo_scope(user, _repo_keys)
 
     from src.api.deps import check_repo_access
     _access_repo = check_repo_access(user, repo_key)
 
-    _owner_repo = f"{owner}/{repo}"
-    _repo_keys = repo_key_candidates(_owner_repo)
     _rk_placeholders = ",".join("?" * len(_repo_keys))
 
     from src.domains.runtime import public as runtime_public
