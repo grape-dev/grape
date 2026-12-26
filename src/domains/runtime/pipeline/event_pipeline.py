@@ -2102,16 +2102,24 @@ def _is_pr_payload(payload: dict) -> bool:
     return False
 
 
-def resolve_issue_card_id(repo_key: str, issue_number, *, strict: bool = False) -> str:
+def resolve_issue_card_id(repo_key: str, issue_number, *, strict: bool = False,
+                          status: dict | None = None) -> str:
     try:
         _n = str(issue_number or "").lstrip("#")
         if not _n:
             return ""
         from src.domains.runtime.issues_center import resolve_issue_card_ids
-        _info = resolve_issue_card_ids(repo_key, _native_issue_number(_n))
+        _info = resolve_issue_card_ids(repo_key, _native_issue_number(_n),
+                                       propagate_errors=True)
         _cid = _info.get("issue_id")
         return str(_cid) if _cid is not None else ""
-    except Exception:
+    except Exception as e:
+        from src.kernel import issue_id_resolve_metrics as _issue_id_metrics
+        _msg = (f"Pipeline env: GRAPE_ISSUE_ID resolve failed "
+                f"(repo={repo_key or '-'} issue_number={issue_number}): {e}")
+        _issue_id_metrics.report_exception(log, e, _msg)
+        if status is not None:
+            status["failed"] = True
         if strict:
             raise
         return ""
@@ -2120,12 +2128,19 @@ def resolve_issue_card_id(repo_key: str, issue_number, *, strict: bool = False) 
 ISSUE_ID_SOURCE_DB_NUMBER = "db:number"
 ISSUE_ID_SOURCE_DB_CARD = "db:card"
 ISSUE_ID_SOURCE_DB_BACKFILL = "db:backfill"
+ISSUE_ID_SOURCE_RESOLVE_FAILED = "resolve_failed"
 
 
 def resolve_issue_card_id_traced(repo_key: str, issue_number,
                                  *, strict: bool = False) -> tuple[str, str]:
-    _card_id = resolve_issue_card_id(repo_key, issue_number, strict=strict)
-    return (_card_id, ISSUE_ID_SOURCE_DB_NUMBER if _card_id else "")
+    _status: dict = {}
+    _card_id = resolve_issue_card_id(repo_key, issue_number, strict=strict,
+                                     status=_status)
+    if _card_id:
+        return (_card_id, ISSUE_ID_SOURCE_DB_NUMBER)
+    if _status.get("failed"):
+        return ("", ISSUE_ID_SOURCE_RESOLVE_FAILED)
+    return ("", "")
 
 
 def read_issue_number_by_card_id(repo_key: str, card_id) -> str:
@@ -2208,8 +2223,9 @@ def emit_issue_id_env(env: dict, repo_key: str, card_id: str, source: str,
     if issue_number:
         env.pop("GRAPE_ISSUE_ID", None)
         env["GRAPE_ISSUE_ID_RESOLVE_FAILED"] = "1"
-        log.warning(f"{where or 'Issue id'}: GRAPE_ISSUE_ID resolve failed "
-                    f"(repo={repo_key or '-'} issue_number={issue_number})")
+        if source != ISSUE_ID_SOURCE_RESOLVE_FAILED:
+            log.warning(f"{where or 'Issue id'}: GRAPE_ISSUE_ID resolve failed "
+                        f"(repo={repo_key or '-'} issue_number={issue_number})")
     return False
 
 
