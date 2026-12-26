@@ -380,7 +380,7 @@ def test_l1_and_l2_series_routes():
         mr.DIM_GLOBAL: {"task_done": (11.0, 11)}})
     user = {"id": UID, "username": "roll-tester", "org_id": 0, "org_role": "owner"}
     app.dependency_overrides[require_org_member] = lambda: user
-    app.dependency_overrides[require_admin] = lambda: {"id": 1, "username": "admin"}
+    app.dependency_overrides[require_admin] = lambda: user
     try:
         with TestClient(app) as cli:
             r = cli.get("/api/obs/metrics/series", params={"metric": "task_done", "hours": 1})

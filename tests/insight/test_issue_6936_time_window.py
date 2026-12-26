@@ -199,11 +199,12 @@ def test_plugin_calls_invalid_window_raises():
 
 def test_routes_invalid_window_returns_400():
     from fastapi.testclient import TestClient
-    from src.api.deps import require_org_member
+    from src.api.deps import require_admin, require_org_member
     from src.api.main import app
 
     _grant(REPO)
     app.dependency_overrides[require_org_member] = _user
+    app.dependency_overrides[require_admin] = _user
     try:
         with TestClient(app) as cli:
             for path, params in (
@@ -221,3 +222,4 @@ def test_routes_invalid_window_returns_400():
             assert r.json()["since"].endswith("+00:00")
     finally:
         app.dependency_overrides.pop(require_org_member, None)
+        app.dependency_overrides.pop(require_admin, None)

@@ -213,7 +213,7 @@ def test_model_share_normalizes_rows_without_effective_model():
 
 def test_route_maps_out_of_scope_to_404_and_returns_json():
     from fastapi.testclient import TestClient
-    from src.api.deps import require_org_member
+    from src.api.deps import require_admin, require_org_member
     from src.api.main import app
 
     uid = 4242
@@ -221,6 +221,7 @@ def test_route_maps_out_of_scope_to_404_and_returns_json():
     _grant_repo(uid, "gitcode:org/mine")
     user = {"id": uid, "username": "u4242", "org_id": 0, "org_role": "owner"}
     app.dependency_overrides[require_org_member] = lambda: user
+    app.dependency_overrides[require_admin] = lambda: user
     try:
         with TestClient(app) as cli:
             r = cli.get("/api/obs/overview", params={"repo": "org/others", "range": "24h"})
@@ -234,6 +235,7 @@ def test_route_maps_out_of_scope_to_404_and_returns_json():
             assert r.status_code == 200 and r.json()["range"] == ov.DEFAULT_RANGE
     finally:
         app.dependency_overrides.pop(require_org_member, None)
+        app.dependency_overrides.pop(require_admin, None)
         _reset(uid)
 
 def test_issue_6742_build_overview_stale_reason(monkeypatch):

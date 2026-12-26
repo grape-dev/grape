@@ -141,16 +141,18 @@ def test_stats_empty_scope_returns_empty_structure():
 
 def _client(user):
     from fastapi.testclient import TestClient
-    from src.api.deps import require_org_member
+    from src.api.deps import require_admin, require_org_member
     from src.api.main import app
     app.dependency_overrides[require_org_member] = lambda: user
+    app.dependency_overrides[require_admin] = lambda: user
     return TestClient(app)
 
 
 def _drop_override():
-    from src.api.deps import require_org_member
+    from src.api.deps import require_admin, require_org_member
     from src.api.main import app
     app.dependency_overrides.pop(require_org_member, None)
+    app.dependency_overrides.pop(require_admin, None)
 
 
 def test_route_summary_empty_scope_returns_empty_not_5xx():

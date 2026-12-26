@@ -196,7 +196,7 @@ def test_cleanup_removes_expired_rows_only():
 
 def test_routes_logs_query_ingest_and_auth():
     from fastapi.testclient import TestClient
-    from src.api.deps import require_org_member
+    from src.api.deps import require_admin, require_org_member
     from src.api.main import app
 
     _grant(REPO)
@@ -206,6 +206,7 @@ def test_routes_logs_query_ingest_and_auth():
 
     user = {"id": UID, "username": "u", "org_id": 0, "org_role": "owner"}
     app.dependency_overrides[require_org_member] = lambda: user
+    app.dependency_overrides[require_admin] = lambda: user
     try:
         with TestClient(app) as cli:
             r = cli.get("/api/obs/logs")
@@ -218,6 +219,7 @@ def test_routes_logs_query_ingest_and_auth():
             assert r.status_code == 200 and isinstance(r.json()["sources"], list)
     finally:
         app.dependency_overrides.pop(require_org_member, None)
+        app.dependency_overrides.pop(require_admin, None)
 
     with TestClient(app) as cli:
         r = cli.post("/api/obs/logs/ingest", json={"records": [{"level": "ERROR", "msg": "x"}]})

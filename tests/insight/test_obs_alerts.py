@@ -501,11 +501,12 @@ def test_test_notification_reports_reason():
 
 def test_notify_route_sets_channels_and_rejects_unknown():
     from fastapi.testclient import TestClient
-    from src.api.deps import require_org_member
+    from src.api.deps import require_admin, require_org_member
     from src.api.main import app
 
     user = {"id": UID, "username": "u", "org_id": 0, "org_role": "owner"}
     app.dependency_overrides[require_org_member] = lambda: user
+    app.dependency_overrides[require_admin] = lambda: user
     try:
         with TestClient(app) as cli:
             rid = [r for r in al.list_rules(level="user") if r["name"] == "task_stuck"][0]["id"]
@@ -521,6 +522,7 @@ def test_notify_route_sets_channels_and_rejects_unknown():
             assert r.status_code == 404, r.text
     finally:
         app.dependency_overrides.pop(require_org_member, None)
+        app.dependency_overrides.pop(require_admin, None)
 
 def test_pool_usage_uses_configured_limit_not_high_water_mark():
     from src.domains.insight.observability import alerts as al2
@@ -572,13 +574,14 @@ def test_mysql_metrics_collector_sets_gauge_when_available():
 
 def test_routes_banner_panel_and_rule_ops():
     from fastapi.testclient import TestClient
-    from src.api.deps import require_org_member
+    from src.api.deps import require_admin, require_org_member
     from src.api.main import app
 
     _task("t_alrt_route", REPO, "running", started_min_ago=40)
     al.evaluate_rules()
     user = {"id": UID, "username": "u", "org_id": 0, "org_role": "owner"}
     app.dependency_overrides[require_org_member] = lambda: user
+    app.dependency_overrides[require_admin] = lambda: user
     try:
         with TestClient(app) as cli:
             r = cli.get("/api/obs/alerts")
@@ -607,6 +610,7 @@ def test_routes_banner_panel_and_rule_ops():
             assert r.status_code == 404, r.text
     finally:
         app.dependency_overrides.pop(require_org_member, None)
+        app.dependency_overrides.pop(require_admin, None)
 
 def _insert_event(rule_id, rule_name, repo_key, first_iso=None, deferred=0, last_notified=""):
     from src.kernel.session_manager import db, db_lock

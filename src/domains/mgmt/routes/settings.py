@@ -20,7 +20,7 @@ from pydantic import BaseModel
 from src.kernel.host_identity import engine_host
 from src.domains.mgmt.user import db as user_db
 
-from src.api.deps import (require_no_session_token, require_org_member,
+from src.api.deps import (require_admin, require_no_session_token, require_org_member,
                           require_org_member_or_admin,
                           require_org_member_or_platform_admin,
                           require_settings_runtime_owner_or_admin,
@@ -3308,7 +3308,7 @@ class EventActionFilterUpdateBody(BaseModel):
     enabled: int | None = None
 
 @router.get("/event-action-filters", operation_id="settings_event_action_filters", summary="List event action filter rules", description="Lists all event action filter rules (hot-reloadable).")
-def list_event_action_filters(user: dict = Depends(require_no_session_token)):
+def list_event_action_filters(user: dict = Depends(require_admin)):
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         c = db.cursor()
@@ -3333,7 +3333,7 @@ def list_event_action_filters(user: dict = Depends(require_no_session_token)):
 
 @router.post("/event-action-filters", operation_id="settings_event_action_rule_create", summary="Add event action filter rule", description="Adds an event action filter rule (idempotent: skips an existing event_type x action combo).")
 @audited
-def add_event_action_rule(body: EventActionFilterBody, user: dict = Depends(require_no_session_token)):
+def add_event_action_rule(body: EventActionFilterBody, user: dict = Depends(require_admin)):
     from src.kernel.session_manager import db, db_lock
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).isoformat()
@@ -3378,7 +3378,7 @@ def add_event_action_rule(body: EventActionFilterBody, user: dict = Depends(requ
 @router.put("/event-action-filters/{rule_id}", operation_id="settings_event_action_rule_update", summary="Update event action filter rule", description="Updates an event action filter rule (allow/actor/changes/side-effect/priority/enabled; hot within 30s).")
 @audited
 def update_event_action_rule(rule_id: int, body: EventActionFilterUpdateBody,
-                             user: dict = Depends(require_no_session_token)):
+                             user: dict = Depends(require_admin)):
     from src.kernel.session_manager import db, db_lock
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).isoformat()
@@ -3438,7 +3438,7 @@ def update_event_action_rule(rule_id: int, body: EventActionFilterUpdateBody,
 
 @router.delete("/event-action-filters/{rule_id}", operation_id="settings_event_action_rule_delete", summary="Delete event action filter rule", description="Deletes an event action filter rule (no rules = allow all).")
 @audited
-def delete_event_action_rule(rule_id: int, user: dict = Depends(require_no_session_token)):
+def delete_event_action_rule(rule_id: int, user: dict = Depends(require_admin)):
     from src.kernel.session_manager import db, db_lock
     from src.kernel.domain_read import mgmt_lib as _rt_lib_dr
     from src.kernel import cross_write as _xw_dr
