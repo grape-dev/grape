@@ -505,7 +505,8 @@ def _reject_credential(request: Request, ip: str, token: str, row, hash8: str,
     except Exception as _ie:
         log.debug(f"runtime credential reject diagnostics unavailable: {_ie}")
     fields = _credential_reject_fields(request, token, hash8, row, diag_override)
-    outcome = auth_failure_gate.record_failure(ip, fp, request.url.path)
+    outcome = auth_failure_gate.record_failure(ip, fp, request.url.path,
+                                             peer=_peer_ip(request))
     if outcome.log_line:
         log.warning(outcome.log_line + fields)
     if _record is not None:
@@ -515,7 +516,8 @@ def _reject_credential(request: Request, ip: str, token: str, row, hash8: str,
         except Exception as _le:
             log.debug(f"runtime credential reject ledger skipped: {_le}")
     if outcome.retry_after:
-        raise _auth_throttled_exc(outcome.retry_after)
+        raise _auth_throttled_exc(outcome.retry_after, ban_key=ip,
+                                  peer=_peer_ip(request))
     raise HTTPException(status_code=401, detail=detail_401)
 
 
@@ -524,7 +526,7 @@ def _auth_credential(request: Request) -> int:
     ip = _auth_failure_key(request)
     _banned = auth_failure_gate.check_banned(ip)
     if _banned:
-        raise _auth_throttled_exc(_banned)
+        raise _auth_throttled_exc(_banned, ban_key=ip, peer=_peer_ip(request))
     if not token:
         try:
             log.debug(f"runtime credential rejected: anonymous request ip={_client_ip(request)}")
@@ -557,7 +559,7 @@ def _require_credential_ctx(request: Request) -> CredentialContext:
     ip = _auth_failure_key(request)
     _banned = auth_failure_gate.check_banned(ip)
     if _banned:
-        raise _auth_throttled_exc(_banned)
+        raise _auth_throttled_exc(_banned, ban_key=ip, peer=_peer_ip(request))
     if not token:
         try:
             log.debug(f"runtime credential rejected: anonymous request ip={_client_ip(request)}")
@@ -611,74 +613,44 @@ def _valid_ip_literal(value: str) -> str:
 
 
 def _cred_trusted_proxies() -> list:
-    try:
-        import ipaddress
-        _nets = []
-        for _item in (os.environ.get("TRUSTED_PROXY_IPS", "127.0.0.0/8,::1")
-                      or "").split(","):
-            _s = _item.strip()
-            if not _s:
-                continue
-            try:
-                _nets.append(ipaddress.ip_network(_s, strict=False))
-            except (ValueError, TypeError):
-                continue
-        return _nets
-    except Exception as _pe:
-        log.debug(f"trusted proxy list skipped: {_pe}")
-        return []
+    from src.domains.mgmt.auth.client_ip import trusted_proxies
 
-
-def _is_trusted_proxy(ip: str, nets: list) -> bool:
-    try:
-        import ipaddress
-        _a = ipaddress.ip_address(ip)
-    except (ValueError, TypeError):
-        return False
-    return any(_a in _n for _n in nets)
+    return trusted_proxies()
 
 
 def _client_ip(request: Request) -> str:
-    _peer = _valid_ip_literal(request.client.host if request.client else "")
-    xff = (request.headers.get("X-Forwarded-For", "") or "").strip()
-    if not _peer:
-        return "unknown"
-    if not xff:
-        return _peer
-    _nets = _cred_trusted_proxies()
-    if not _nets or not _is_trusted_proxy(_peer, _nets):
-        return _peer
-    _hops = [_h for _h in (_valid_ip_literal(_p) for _p in xff.split(",")) if _h]
-    for _hop in reversed(_hops):
-        if not _is_trusted_proxy(_hop, _nets):
-            return _hop
-    return _peer
+    from src.domains.mgmt.public import get_client_ip
+
+    return _valid_ip_literal(get_client_ip(request)) or "unknown"
+
+
+def _peer_ip(request: Request) -> str:
+    host = request.client.host if request.client else ""
+    return _valid_ip_literal(host) or host
 
 
 def _auth_failure_key(request: Request) -> str:
+    from src.domains.mgmt.public import get_client_ip
+
     peer = request.client.host if request.client else ""
     if not peer:
         return ""
-    _peer = _valid_ip_literal(peer)
-    if not _peer:
+    if not _valid_ip_literal(peer):
         return peer
-    xff = (request.headers.get("X-Forwarded-For", "") or "").strip()
-    _nets = _cred_trusted_proxies()
-    if not xff or not _nets or not _is_trusted_proxy(_peer, _nets):
-        return _peer
-    _hops = [_h for _h in (_valid_ip_literal(_p) for _p in xff.split(",")) if _h]
-    for _hop in reversed(_hops):
-        if not _is_trusted_proxy(_hop, _nets):
-            return _hop
-    return _peer
+    return _valid_ip_literal(get_client_ip(request)) or _valid_ip_literal(peer)
 
 
-def _auth_throttled_exc(retry_after: int) -> HTTPException:
+def _auth_throttled_exc(retry_after: int, ban_key: str = "", peer: str = "") -> HTTPException:
+    detail = {"code": 429,
+              "message": "too many runtime auth failures from this address, retry later",
+              "retry_after": retry_after}
+    if ban_key:
+        detail["ban_key"] = ban_key
+    if peer:
+        detail["peer"] = peer
     return HTTPException(
         status_code=429,
-        detail={"code": 429,
-                "message": "too many runtime auth failures from this address, retry later",
-                "retry_after": retry_after},
+        detail=detail,
         headers={"Retry-After": str(retry_after)})
 
 
