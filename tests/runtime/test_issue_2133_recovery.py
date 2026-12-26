@@ -397,3 +397,45 @@ def test_readd_endpoint_route_level():
             app.dependency_overrides.pop(require_org_member, None)
     finally:
         _cleanup(cid, scene_row_id)
+
+
+def test_archived_runtime_detail_and_actions_visible_after_8062_filter():
+    """Archived runtimes stay hidden from the default list but remain addressable
+    by id for detail, desired-plugins, health-reset and readd actions."""
+    from fastapi.testclient import TestClient
+    from src.api.deps import require_org_member, require_org_member_or_platform_admin
+    from src.api.main import app
+    cid = _insert_credential()
+    name = f"engine-2133-{uuid.uuid4().hex[:8]}"
+    try:
+        rid = _insert_runtime(cid, name, healthy=1, scope="user",
+                              detached_from_scenes_at="2026-11-12T00:00:00+00:00")
+        USER = {"id": 0, "username": "route-user-2133", "org_id": 0, "org_role": "owner"}
+        app.dependency_overrides[require_org_member] = lambda: USER
+        app.dependency_overrides[require_org_member_or_platform_admin] = lambda: USER
+        try:
+            with TestClient(app) as cli:
+                hidden = cli.get("/api/settings/agent-runtimes")
+                assert hidden.status_code == 200, hidden.text
+                assert all(x.get("id") != rid for x in hidden.json().get("runtimes", []))
+                shown = cli.get("/api/settings/agent-runtimes?include_archived=1")
+                assert shown.status_code == 200, shown.text
+                assert any(x.get("id") == rid for x in shown.json().get("runtimes", []))
+
+                detail = cli.get(f"/api/settings/agent-runtimes/{rid}")
+                assert detail.status_code == 200, detail.text
+                assert detail.json().get("id") == rid
+
+                plugins = cli.put(f"/api/settings/agent-runtimes/{rid}/desired-plugins",
+                                  json={"plugins": []})
+                assert plugins.status_code == 200, plugins.text
+                assert plugins.json().get("runtime_id") == rid
+
+                reset = cli.post(f"/api/settings/agent-runtimes/{rid}/health-reset")
+                assert reset.status_code == 200, reset.text
+                assert reset.json().get("runtime_id") == rid
+        finally:
+            app.dependency_overrides.pop(require_org_member, None)
+            app.dependency_overrides.pop(require_org_member_or_platform_admin, None)
+    finally:
+        _cleanup(cid)

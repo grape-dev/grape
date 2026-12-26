@@ -27797,7 +27797,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "user_or_admin"
       }
     },
     "/api/runtime/pr-review-anchor": {
@@ -49784,8 +49784,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "fd43cf675e",
+  "x-source-commit": "4e2f03c6f",
   "x-generated-at": "2026-12-25T14:40:45.345078+00:00",
-  "change_reason": "settings agent-runtimes and runtime-devices add optional include_archived query parameter",
+  "change_reason": "runtime_sandbox_engines accepts admin console JWT (x-token-scope user_only -> user_or_admin)",
   "updated_at": "2026-12-25T14:41:16.102116+00:00"
 }

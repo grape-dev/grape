@@ -3705,8 +3705,8 @@ def purge_task_proxy_tokens(task_id: str) -> int:
 
 
 def active_account_id_by_username(username: str) -> str:
-    with db_registry.cursor("mgmt") as c:
-        c.execute("SELECT id FROM grape_accounts WHERE username=%s AND status=1 LIMIT 1", (username,))
+    with _any_cursor() as c:
+        c.execute("SELECT id FROM grape_accounts WHERE username=? AND status=1 LIMIT 1", (username,))
         row = c.fetchone()
         _id = (row or [None])[0]
         return str(_id) if _id not in (None, "") else ""
@@ -8561,6 +8561,11 @@ def managed_repo_keys_lookup(keys) -> frozenset[str] | None:
         _logging.getLogger(__name__).warning(
             "managed_repo_keys_lookup projection query failed", exc_info=True)
         return None
+
+
+def is_platform_admin_user(user: dict) -> bool:
+    from src.domains.mgmt.auth.platform_admin import is_platform_admin_user as _impl
+    return _impl(user)
 
 
 try:

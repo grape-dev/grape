@@ -4536,18 +4536,15 @@ async def runtime_traces_relay(request: Request,
 def runtime_whoami(cred: CredentialContext = Depends(_require_credential_ctx)):
     with _domain_cursor("runtime") as c:
         c.execute(
-            "SELECT name, cred_type, platform, credential_uid FROM runtime_credentials WHERE id=? AND status='active'",
+            "SELECT name, cred_type, platform, credential_uid, last_seen_at FROM runtime_credentials WHERE id=? AND status='active'",
             (cred.id,))
         row = c.fetchone()
         _cred_max = _credential_max_concurrent(c, cred.id)
     if not row:
         raise HTTPException(status_code=401, detail={"code": 401, "message": "runtime credential revoked or not found"})
     name, cred_type, platform = row[0] or "", (row[1] or "worker").lower(), (row[2] or "").lower()
-    _cred_uid = ""
-    try:
-        _cred_uid = row[3] or ""
-    except IndexError:
-        _cred_uid = ""
+    _cred_uid = (row[3] if len(row) > 3 else "") or ""
+    _last_seen = (row[4] if len(row) > 4 else "") or ""
     return {
         "credential_id": cred.id,
         "name": name,
@@ -4556,6 +4553,7 @@ def runtime_whoami(cred: CredentialContext = Depends(_require_credential_ctx)):
         "scope": cred.scope,
         "credential_uid": _cred_uid,
         "max_concurrent": _cred_max,
+        "last_seen_at": _last_seen,
     }
 
 
@@ -5518,8 +5516,12 @@ def _write_kill_failed_runtime_only(sandbox_id: str, now_iso: str, error: str = 
 
 
 def _is_platform_admin_user(user: dict) -> bool:
-    u = user or {}
-    return str(u.get("token_type") or "") == "admin" or bool(u.get("is_admin"))
+    try:
+        from src.domains.mgmt import public as _mg_pa
+        return _mg_pa.is_platform_admin_user(user)
+    except ImportError as _e:
+        log.warning(f"platform admin check unavailable: {_e}")
+        return False
 
 
 def _cloud_sandbox_visible_repo_keys(user: dict):
@@ -6319,7 +6321,7 @@ def runtime_skill_egress(skill_name: str = "", skill_id: int = 0,
 
 @router.get("/admin/sandbox/engines", operation_id="runtime_sandbox_engines",
             summary="查询引擎维度沙箱开关")
-def get_engine_sandbox_config(user: dict = Depends(require_no_session_token)):
+def get_engine_sandbox_config(user: dict = Depends(require_no_session_token_or_admin)):
     if not _is_platform_admin_user(user):
         raise HTTPException(status_code=403, detail={
             "code": 403, "error_code": "ADMIN_ONLY",

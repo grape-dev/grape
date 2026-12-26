@@ -177,11 +177,18 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_4848_sandbox_health_selfheal.py
       - name: "Issue #6666 sandbox template provider filter regression (pytest)"
-        # 守卫不变式：模板 INSERT 的列/占位符/实参三者同序对齐，`?provider=` 查询参数
-        # 归一为 provider_id 过滤。任一退化（列错位、实参对不上、provider 维度被
-        # 凭据名/平台名顶替）时本 step 变红。
+        # 守卫不变式：模板 INSERT 的列/占位符/实参三者同序对齐，退役的 `?provider=`
+        # 查询参数忽略、模板按 provider_id 过滤；普通用户跨凭据 403
+        # PROVIDER_NOT_VISIBLE、未知 provider_id 404 PROVIDER_NOT_FOUND，平台管理员
+        # 可见全部模板。任一退化（列错位、实参对不上、退役参数重新拦截）时本 step 变红。
         run: |
           python -m pytest -q tests/api/test_sandbox_template_provider_filter.py
+      - name: "Issue #8073 platform admin sandbox read surfaces regression (pytest)"
+        # 守卫不变式：管理台 JWT / 平台管理员账号读 sandbox 管理面与模板列表不得 403，
+        # 统一平台管理员判定覆盖管理台 JWT、依赖标记与 admin_accounts.is_super 回退；
+        # 普通用户跨凭据拒绝面与匿名拒绝面保持成立，任一判定分叉都会变红。
+        run: |
+          python -m pytest -q tests/api/test_issue_8073_platform_admin.py
       - name: "Issue #7991 sandbox template probe chain regression (pytest)"
         run: |
           python -m pytest -q tests/mgmt/test_runtime_display_truth_convergence.py \

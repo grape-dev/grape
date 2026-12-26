@@ -2077,7 +2077,8 @@ def _runtime_desired_plugins(rt: dict) -> list[str]:
 
 @router.get("/agent-runtimes/{rid}", operation_id="settings_agent_runtime_detail", summary="Get agent runtime detail", description="Returns a single agent runtime by id with full engine-modal fields (health/health_score/tags/local_skills/alias/worker_name/worker_ip/scope/owner/desired_plugins). Visibility check reuses the agent-runtimes list logic (credential scope + org isolation + repo filter); invisible or missing ids return 404. Issue #364: frontend fallback for engines visible in the Workers device view but not in the Engines list page.")
 def get_agent_runtime_detail(rid: int, user: dict = Depends(require_org_member_or_platform_admin), repo: str = ""):
-    result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo)
+    result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo,
+                                include_archived=1)
     for rt in result.get("runtimes", []):
         if rt.get("id") == rid:
             rt["desired_plugins_seed"] = _runtime_seed_desired_plugins(rt)
@@ -2124,7 +2125,8 @@ def put_agent_runtime_desired_plugins(rid: int, body: AgentRuntimeDesiredPlugins
                                      user: dict = Depends(require_org_member_or_platform_admin),
                                      repo: str = ""):
     names = _normalize_desired_plugin_names(body.plugins)
-    result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo)
+    result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo,
+                                include_archived=1)
     if not any(rt.get("id") == rid for rt in result.get("runtimes", [])):
         raise HTTPException(status_code=404, detail={"code": 404, "message": "引擎不存在或不可见"})
     try:
@@ -2140,7 +2142,8 @@ def put_agent_runtime_desired_plugins(rid: int, body: AgentRuntimeDesiredPlugins
 @router.post("/agent-runtimes/{rid}/health-reset", operation_id="settings_agent_runtime_health_reset", summary="Reset runtime health score", description="Resets a single runtime engine's health score (Issue #394). Writes agent_runtimes.health_reset_at as the pardon point so the health-score window restarts from the reset moment; previously accumulated failures are pardoned. Only repo-scope (repo members) and personal-scope (owner) worker engines are resettable; global engines return 403. Invisible or missing ids return 404.")
 @audited
 def reset_agent_runtime_health(rid: int, user: dict = Depends(require_org_member), repo: str = ""):
-    result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo)
+    result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo,
+                                include_archived=1)
     rt = None
     for item in result.get("runtimes", []):
         if item.get("id") == rid:
@@ -2164,7 +2167,8 @@ def reset_agent_runtime_health(rid: int, user: dict = Depends(require_org_member
 @router.post("/agent-runtimes/{rid}/readd", operation_id="settings_agent_runtime_readd", summary="Re-add runtime engine to its scenes", description="Issue #2133 front-end one-click fallback for engine auto-recovery: rebuilds scene node bindings from the detach audit log, reconciles task bindings (terminalizes cancelled tasks, releases dangling dispatched bindings, converges busy slots) and clears spawn_failed degraded/alarm state. Idempotent; visibility reuses the engine list filter (invisible ids return 404).")
 @audited
 def readd_agent_runtime(rid: int, user: dict = Depends(require_org_member), repo: str = ""):
-    result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo)
+    result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo,
+                                include_archived=1)
     rt = None
     for item in result.get("runtimes", []):
         if item.get("id") == rid:
@@ -2237,9 +2241,8 @@ def _normalize_scope(scope: str) -> str:
     return s
 
 def _is_platform_admin(user: dict) -> bool:
-    _u = user or {}
-    return (str(_u.get("token_type") or "") == "admin"
-            or bool(_u.get("is_platform_admin")))
+    from src.domains.mgmt.auth.platform_admin import is_platform_admin_user
+    return is_platform_admin_user(user)
 
 
 def _sb_cred_id_int(value) -> int:
@@ -3961,22 +3964,6 @@ def _sb_cred_brief_map() -> dict:
         return {}
 
 
-def _sb_provider_ids_by_name(name: str) -> list[str]:
-    from src.kernel.bulk_read import reader
-    _sb_brief = _sb_cred_brief_map()
-    out: list[str] = []
-    with reader() as c:
-        _rows = _provider_repo.provider_id_platform_rows(c)
-    _cred_map = _sb_provider_credential_ids([str(r[0]) for r in _rows])
-    for r in _rows:
-        _cid = _sb_cred_id_int(_cred_map.get(str(r[0]), 0))
-        b = _sb_brief.get(_cid) if _cid else None
-        nm = (b[0] if b else "") or ""
-        if nm == name or (r[1] or "") == name:
-            out.append(str(r[0]))
-    return out
-
-
 def _sb_cred_report_owner(cred_id: int, user) -> bool:
     if (user.get("is_admin") or 0):
         return True
@@ -4211,7 +4198,7 @@ def _build_template_bound_engines(rows: list, user: dict, is_admin: bool,
 def list_sandbox_templates(request: Request, provider: str = "", provider_id: str = "",
                            q: str = "", page: int = 1, page_size: int = 20,
                            runtime: int = 0, published_only: int = 0):
-    from src.api.deps import get_current_user_or_api_key, _extract_api_token
+    from src.api.deps import get_current_user_or_api_key_or_admin, _extract_api_token
     from src.kernel.auth_sdk.auth_token import SESSION_TOKEN_PREFIX, API_KEY_PREFIX
     from src.kernel.session_manager import db, db_lock
     import hashlib
@@ -4231,7 +4218,7 @@ def list_sandbox_templates(request: Request, provider: str = "", provider_id: st
         _is_cloud_worker = True
         _rt_cred_id = row[0]
     else:
-        _user = get_current_user_or_api_key(request) or {}
+        _user = get_current_user_or_api_key_or_admin(request) or {}
         _is_admin = _is_platform_admin(_user)
         _rt_cred_id = 0
     q = (q or "").strip()
@@ -4245,6 +4232,13 @@ def list_sandbox_templates(request: Request, provider: str = "", provider_id: st
         search_conditions.append("provider_id=?")
         search_params.append(provider_id)
     if provider_id and not _is_cloud_worker and not _is_admin:
+        from src.kernel.bulk_read import reader as _reader
+        with _reader() as _c:
+            _provider_exists = bool(_provider_repo.provider_row(_c, provider_id, ("id",)))
+        if not _provider_exists:
+            raise HTTPException(status_code=404, detail={
+                "code": 404, "error_code": "PROVIDER_NOT_FOUND",
+                "message": "provider not found"})
         if not _provider_visible_to_user(provider_id, _user):
             raise HTTPException(status_code=403, detail={
                 "code": 403, "error_code": "PROVIDER_NOT_VISIBLE",
@@ -4327,20 +4321,8 @@ def list_sandbox_templates(request: Request, provider: str = "", provider_id: st
                     f"{full_where} ORDER BY t.id",
                     tuple(full_params))
         else:
-            if provider:
-                _pids = _sb_provider_ids_by_name(provider)
-                if _pids:
-                    _ph = ",".join("?" * len(_pids))
-                    base_where = f"WHERE provider_id IN ({_ph})"
-                    base_params = _pids
-                else:
-                    base_where = "WHERE 1=0"
-                    base_params = []
-            else:
-                base_where = ""
-                base_params = []
-            full_where = base_where + search_where if base_where else (search_where.replace(" AND ", "WHERE ", 1) if search_where else "")
-            full_params = base_params + search_params
+            full_where = search_where.replace(" AND ", "WHERE ", 1) if search_where else ""
+            full_params = list(search_params)
             
             if use_paging:
                 c.execute(f"SELECT COUNT(*) FROM grape_t_sandbox_templates {full_where}", tuple(full_params))
@@ -4540,6 +4522,7 @@ def list_sandbox_providers(q: str = "", page: int = 1, page_size: int = 20,
     if use_paging:
         offset = (page - 1) * page_size
         rows = _filt[offset:offset + int(page_size)]
+    _is_admin = _is_platform_admin(user)
     result = []
     for r in rows:
         extra = json.loads(r[4]) if r[4] else {}
@@ -4549,7 +4532,7 @@ def list_sandbox_providers(q: str = "", page: int = 1, page_size: int = 20,
         _cred_missing = bool(cid and b is None)
         _scope = ((b[1] if b else "") or ("global" if (_is_system or _cred_missing) else ""))
         _mask_global = ((_scope == "global" or _cred_missing)
-                        and not _is_platform_admin(user))
+                        and not _is_admin)
         result.append({
             "id": r[0], "name": ((r[9] or "") or (b[0] if b else "")),
             "platform": r[1], "endpoint": ("" if _mask_global else r[2]),
@@ -4559,7 +4542,7 @@ def list_sandbox_providers(q: str = "", page: int = 1, page_size: int = 20,
             "user_id": (b[3] if b else ""),
             "repo_key": (b[4] if b else ""), "max_sandboxes": r[6] or 10,
             "updated_at": str(r[7]) if r[7] else "",
-            "runtime_credential_id": (0 if (_cred_missing or not _is_platform_admin(user))
+            "runtime_credential_id": (0 if (_cred_missing or not _is_admin)
                                       else (cid or 0)),
             "credential_ref_state": ("none" if not cid
                                     else ("missing" if _cred_missing else "ok")),

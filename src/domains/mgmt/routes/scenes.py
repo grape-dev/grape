@@ -4957,8 +4957,8 @@ def reveal_advanced_options_secret(scene_id: str, body: SceneAdvancedOptionsReve
     if not name:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "变量名不能为空"})
 
-    from src.domains.mgmt.auth.password import verify_password
     from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
+    from src.domains.mgmt.auth.password import verify_password
     account = get_grape_account_by_id(user["id"]) or {}
     password_hash = account.get("password_hash") or ""
     if not password_hash:

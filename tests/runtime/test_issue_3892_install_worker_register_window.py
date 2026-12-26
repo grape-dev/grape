@@ -10,6 +10,8 @@ PS1 = os.path.join(REPO, "scripts", "install-worker.ps1")
 
 REGION_START = "# Issue #3892：注册等待窗口"
 END_MESSAGE_MARK = "# ===== 7. 结束提示"
+# 区域内调用、但定义在区域之外的实现辅助函数（由 harness 从源脚本原样注入，避免与实现漂移）
+HARNESS_HELPERS = ("Test-InstallDaemonProcess", "Get-InstallDaemonProcesses")
 
 
 def _ps1() -> str:
@@ -347,7 +349,33 @@ function restore_upgrade_backup {
     $script:rolledBackVersion = "0.9.9-old"
     return [bool]::Parse($env:HARNESS_ROLLBACK_OK)
 }
+# 启动计划任务注册与本套件（注册等待窗口）无关：桩掉避免依赖 ScheduledTasks / 管理员权限
+function Register-WorkerStartup-OnInstall { Log "stub: startup task registration skipped" }
 """
+
+# prelude 里已用桩替代（或与窗口逻辑无关）的源脚本函数
+PRELUDE_FUNCTIONS = {"Log", "Test-GrapeAgentProcess", "Get-CimInstance", "Invoke-RestMethod",
+                     "Start-Sleep", "restore_upgrade_backup", "Register-WorkerStartup-OnInstall"}
+
+
+def _extract_function(text: str, name: str) -> str:
+    start = text.find("function " + name)
+    assert start != -1, f"install-worker.ps1 缺少函数 {name}"
+    brace = text.index("{", start)
+    depth = 0
+    for idx in range(brace, len(text)):
+        if text[idx] == "{":
+            depth += 1
+        elif text[idx] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:idx + 1]
+    raise AssertionError(f"函数 {name} 大括号不平衡")
+
+
+def _harness_helpers(text=None) -> str:
+    text = text if text is not None else _ps1()
+    return "\n".join(_extract_function(text, name) for name in HARNESS_HELPERS)
 
 
 def _build_harness(tmp_path, region: str) -> str:
@@ -365,9 +393,31 @@ def _build_harness(tmp_path, region: str) -> str:
         "$installOutcome = 'installed'\n"
         "$agentLogOffset = if (Test-Path $env:HARNESS_LOG) { [long](Get-Item $env:HARNESS_LOG).Length } else { [long]0 }\n"
     )
-    body = prefix + HARNESS_PRELUDE + "\n" + region + "\n"
+    body = prefix + HARNESS_PRELUDE + "\n" + _harness_helpers() + "\n" + region + "\n"
     body += 'Write-Output ("RESULT regOk=$regOk elapsed=$regElapsed outcome=$installOutcome version=$rolledBackVer")\n'
     return body
+
+
+def test_harness_injects_install_scoped_daemon_helpers(tmp_path):
+    script = _build_harness(tmp_path, _region())
+    for name in HARNESS_HELPERS:
+        assert script.count("function " + name) == 1, \
+            f"harness 必须从 install-worker.ps1 原样注入区域外依赖函数 {name}"
+
+
+def test_region_external_helpers_are_defined_by_harness(tmp_path):
+    text = _ps1()
+    start = text.find(REGION_START)
+    assert start != -1
+    region = text[start:]
+    script = _build_harness(tmp_path, region)
+    for m in re.finditer(r"^function\s+([A-Za-z0-9_\-]+)", text[:start], re.M):
+        name = m.group(1)
+        if not re.search(r"(?<![A-Za-z0-9_\-])" + re.escape(name) + r"(?![A-Za-z0-9_\-])", region):
+            continue
+        assert name in HARNESS_HELPERS or name in PRELUDE_FUNCTIONS, \
+            f"区域引用了区域外函数 {name}，但 harness 既未注入也未在 prelude 提供定义"
+        assert ("function " + name) in script, f"harness 缺少函数 {name} 定义"
 
 
 def _run_harness(tmp_path, env_overrides: dict, pre_log=None):

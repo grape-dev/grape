@@ -13,25 +13,9 @@ router = APIRouter(prefix="/admin/sandbox", tags=["sandbox-admin"])
 
 
 def _require_admin(user: dict):
-    if (user.get("is_admin") or user.get("is_platform_admin")
-            or str(user.get("token_type") or "") == "admin"):
+    from src.domains.mgmt.auth.platform_admin import is_platform_admin_user
+    if is_platform_admin_user(user):
         return
-    if not user.get("id") and not user.get("username"):
-        raise HTTPException(status_code=403, detail={"code": 403, "message": "admin only"})
-    from src.kernel.session_manager import db, db_lock
-    try:
-        with db_lock:
-            c = db.cursor()
-            if user.get("username"):
-                c.execute("SELECT is_super FROM admin_accounts WHERE username=?", (user["username"],))
-            else:
-                c.execute("SELECT a.is_super FROM admin_accounts a JOIN grape_accounts u ON a.username=u.username WHERE u.id=?",
-                          (user["id"],))
-            row = c.fetchone()
-        if row and row[0]:
-            return
-    except Exception:
-        pass
     raise HTTPException(status_code=403, detail={"code": 403, "message": "admin only"})
 
 _TASK_ID_PATTERN = re.compile(r'^[a-zA-Z0-9_-]{1,64}$')
