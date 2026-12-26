@@ -5158,11 +5158,43 @@ def list_repo_llm_credentials(repo_key: str = "", user: dict = Depends(require_n
         for r in rows]}
 
 
+
+
+def _settings_write_error_response(request: Request, exc: BaseException, *, default_message: str,
+                                    status_code: int = 500) -> HTTPException:
+    """settings 域写路径异常按类型映射为结构化错误体，并就地落 log_api_error 的 ERROR 日志。
+
+    ``EncryptionKeyUnavailable`` 属服务端配置缺失（配置后即恢复），映射 503 + Retry-After；
+    其余异常映射 5xx，响应只带 error_code 与通用 message，异常原文仅进服务端日志。
+    """
+    from src.api.exception_handlers import log_api_error, _retry_after_s
+    from src.kernel.crypto import EncryptionKeyUnavailable
+    rid = log_api_error(request, exc)
+    if isinstance(exc, EncryptionKeyUnavailable):
+        retry_after = _retry_after_s()
+        return HTTPException(status_code=503, headers={"Retry-After": str(retry_after)}, detail={
+            "code": 503,
+            "error_code": "ENCRYPTION_KEY_UNAVAILABLE",
+            "retry_after_s": retry_after,
+            "request_id": rid,
+            "message": "LLM 凭据加密密钥未配置（GRAPE_DB_ENCRYPTION_KEY 环境变量或 "
+                       "configs/crypto.json），无法保存凭据；请配置后重试。"
+        })
+    return HTTPException(status_code=status_code, detail={
+        "code": status_code,
+        "error_code": type(exc).__name__,
+        "request_id": rid,
+        "message": default_message,
+    })
+
+
 @router.post("/llm-credentials/repo", operation_id="settings_repo_llm_credential_upsert",
              summary="Create or update repo LLM credential")
 @audited
-def upsert_repo_llm_credential(body: RepoLLMCredentialBody, user: dict = Depends(require_no_session_token)):
+def upsert_repo_llm_credential(body: RepoLLMCredentialBody, request: Request,
+                               user: dict = Depends(require_no_session_token)):
     from src.kernel.crypto import encrypt
+    from src.kernel.db_lock_metrics import LockAcquireTimeout
     from src.kernel.session_manager import db, db_lock
     from datetime import datetime, timezone
     repo_key = (body.repo_key or "").strip()
@@ -5176,30 +5208,37 @@ def upsert_repo_llm_credential(body: RepoLLMCredentialBody, user: dict = Depends
     if body.provider not in VALID_PROVIDERS:
         raise HTTPException(400, detail={"code": 400, "message": f"unsupported provider: {body.provider}"})
     _now = datetime.now(timezone.utc).isoformat()
-    with db_lock:
-        c = db.cursor()
-        row = c.execute("SELECT id, api_key_enc FROM grape_t_repo_llm_credentials WHERE repo_key=? AND engine_type=?",
-                        (repo_key, body.engine_type)).fetchone()
-        if body.api_key.strip():
-            _enc = encrypt(body.api_key.strip())
-        elif row and row[1]:
-            _enc = row[1]
-        else:
-            raise HTTPException(status_code=400, detail={"code": 400, "message": "首次配置必须提供 API key"})
-        if row:
-            c.execute("UPDATE grape_t_repo_llm_credentials SET provider=?, api_key_enc=?, base_url=?, model=?, "
-                      "enabled=?, updated_by=?, updated_at=? WHERE id=?",
-                      (body.provider, _enc, body.base_url, body.model, 1 if body.enabled else 0,
-                       user["username"], _now, row[0]))
-            rid = row[0]
-        else:
-            from src.kernel.sandbox_uid import new_row_uid as _nru_rc
-            rid = _nru_rc()
-            c.execute("INSERT INTO grape_t_repo_llm_credentials (id, repo_key, engine_type, provider, api_key_enc, "
-                      "base_url, model, enabled, updated_by, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                      (rid, repo_key, body.engine_type, body.provider, _enc, body.base_url, body.model,
-                       1 if body.enabled else 0, user["username"], _now))
-        db.commit()
+    try:
+        with db_lock:
+            c = db.cursor()
+            row = c.execute("SELECT id, api_key_enc FROM grape_t_repo_llm_credentials WHERE repo_key=? AND engine_type=?",
+                            (repo_key, body.engine_type)).fetchone()
+            if body.api_key.strip():
+                _enc = encrypt(body.api_key.strip())
+            elif row and row[1]:
+                _enc = row[1]
+            else:
+                raise HTTPException(status_code=400, detail={"code": 400, "message": "首次配置必须提供 API key"})
+            if row:
+                c.execute("UPDATE grape_t_repo_llm_credentials SET provider=?, api_key_enc=?, base_url=?, model=?, "
+                          "enabled=?, updated_by=?, updated_at=? WHERE id=?",
+                          (body.provider, _enc, body.base_url, body.model, 1 if body.enabled else 0,
+                           user["username"], _now, row[0]))
+                rid = row[0]
+            else:
+                from src.kernel.sandbox_uid import new_row_uid as _nru_rc
+                rid = _nru_rc()
+                c.execute("INSERT INTO grape_t_repo_llm_credentials (id, repo_key, engine_type, provider, api_key_enc, "
+                          "base_url, model, enabled, updated_by, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                          (rid, repo_key, body.engine_type, body.provider, _enc, body.base_url, body.model,
+                           1 if body.enabled else 0, user["username"], _now))
+            db.commit()
+    except HTTPException:
+        raise
+    except LockAcquireTimeout:
+        raise
+    except Exception as e:
+        raise _settings_write_error_response(request, e, default_message="保存仓库 LLM 凭据失败") from e
     return {"id": rid, "message": "仓库 LLM 凭据已保存"}
 
 
@@ -5247,8 +5286,10 @@ def delete_repo_llm_credential(cred_id: str, user: dict = Depends(require_no_ses
 
 @router.post("/llm-credentials", operation_id="settings_llm_credential_create", summary="Create LLM credential", description="Save LLM API key (encrypted). One credential per engine_type per user.")
 @audited
-def create_llm_credential(body: LLMCredentialBody, user: dict = Depends(require_no_session_token)):
+def create_llm_credential(body: LLMCredentialBody, request: Request,
+                          user: dict = Depends(require_no_session_token)):
     from src.kernel.crypto import encrypt
+    from src.kernel.db_lock_metrics import LockAcquireTimeout
     from src.kernel.session_manager import db, db_lock
     from datetime import datetime, timezone
 
@@ -5264,9 +5305,8 @@ def create_llm_credential(body: LLMCredentialBody, user: dict = Depends(require_
         raise HTTPException(400, detail={"code": 400, "message": f"unsupported provider: {body.provider}, must be one of: {', '.join(sorted(VALID_PROVIDERS))}"})
 
     _now = datetime.now(timezone.utc).isoformat()
-    _enc = encrypt(body.api_key.strip())
-
     try:
+        _enc = encrypt(body.api_key.strip())
         with db_lock:
             c = db.cursor()
             c.execute("SELECT id FROM grape_t_user_llm_credentials WHERE user_id=? AND engine_type=?", (user["id"], body.engine_type))
@@ -5284,8 +5324,12 @@ def create_llm_credential(body: LLMCredentialBody, user: dict = Depends(require_
                     (_nru_uc(), user["id"], body.provider, _enc, body.base_url, body.model, body.engine_type, _now, _now)
                 )
             db.commit()
+    except HTTPException:
+        raise
+    except LockAcquireTimeout:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail={"code": 500, "message": f"保存 LLM 凭据失败: {e}"})
+        raise _settings_write_error_response(request, e, default_message="保存 LLM 凭据失败") from e
 
     log.info(f"LLM credential saved: user={user['username']} provider={body.provider} engine_type={body.engine_type}")
     return {"status": "ok", "message": "LLM 凭据已保存（加密存储）"}
