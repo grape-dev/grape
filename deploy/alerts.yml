@@ -846,6 +846,24 @@ groups:
           summary: "Worker watchdog heartbeat stale for {{ $labels.unit }} on {{ $labels.instance }}"
           description: "grape-worker-watchdog has not written a probe timestamp for more than 60s (3× default 20s interval). The process may be hung without exiting (Restart=on-failure cannot recover it), so worker protection is silently disabled. Check `systemctl status grape-worker-watchdog` and `journalctl -u grape-worker-watchdog`. See Issue #4438."
 
+      - alert: GrapeWorkerWatchdogRestartUnrecovered
+        expr: sum by (instance, reason) (increase(grape_worker_watchdog_restarts_total{restored="0"}[15m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Worker watchdog restart did NOT recover on {{ $labels.instance }} (reason={{ $labels.reason }})"
+          description: "grape-worker-watchdog restarted the worker on {{ $labels.instance }} after repeated probe failures (reason={{ $labels.reason }}) and the service did NOT recover within the ready-timeout after the restart (restored=0) — this is a real outage signal, not a self-healing restart. Check `journalctl -u grape-worker-watchdog -n 100`, `journalctl -u grape@worker.service`, and correlate GrapeWorkerWatchdogGiveup (backoff exhausted) / GrapeWorkerWatchdogRestartStorm (1h chronic window) / GrapeWorkerWatchdogRestartRepeated (15m repeated-restart window). See Issue #4503."
+
+      - alert: GrapeWorkerWatchdogRestartRepeated
+        expr: sum by (instance) (increase(grape_worker_watchdog_restarts_total[15m])) >= 2
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Worker watchdog restarted the worker >=2 times in 15m on {{ $labels.instance }}"
+          description: "grape-worker-watchdog issued 2 or more restarts within 15 minutes on {{ $labels.instance }} — even when each restart self-heals, repeated restarts indicate an unstable service (e.g. db lock storms or OOM loops). Correlate GrapeWorkerWatchdogRestartUnrecovered for the per-reason breakdown and GrapeWorkerWatchdogRestartStorm for the 1h window. A single self-healing restart stays Normal by design. See Issue #4503."
+
       # Issue #3750：同仓库 webhook 验签 token 不匹配速率 > 10/min 且持续 5 分钟。
       # 被 403 丢弃的 webhook **不会重放**（Push Hook 丢失 → PR 关联 / push 触发 / 巡检 pipeline
       # 漏事件且无补偿），典型成因是该仓库残留旧 secret / 测试 hook / 镜像 hook 仍在投递。
