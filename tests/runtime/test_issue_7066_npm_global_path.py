@@ -6,7 +6,7 @@ PATH 不含该目录 → 装成功却 `command -v` not found → 新 worktree �
 
 守卫四条验收：
   · 幂等：连续两次装配、会话重入后 PATH 中该目录仅一条，原有顺序不变；
-  · 降级：npm 缺失/探测失败时会话照常装配，只记 debug、不注入、不抛错；
+  · 降级：npm 缺失/探测失败时会话照常装配，只记 warning、不注入、不抛错；
   · 四入口：本机 ACP / 旧 CLI 直连 / 云沙箱 ACP / 云沙箱 NDJSON 都经唯一发布点
     （``_publish_auth_ready``）交出最终 env，不得逐入口各拼一段；
   · 自检：声明的全局命令不可执行时告警「PATH 缺 npm 全局 bin」，不阻断任务。
@@ -82,6 +82,25 @@ def test_probe_failure_degrades_without_raising(monkeypatch):
     assert npm.ensure_npm_global_bin_on_path(env) == ""
     assert env["PATH"] == "/usr/bin"
     assert calls["n"] == 2, "探测失败被固化，后续装配不再重试"
+
+
+def test_probe_runs_outside_lock_and_caches_once(monkeypatch):
+    """子进程探测不持有 _probe_lock（并发装配不串行）；成功结果锁内双检写入只探一次。"""
+    monkeypatch.setattr(npm, "_probe_cache", {"resolved": False, "bin_dir": ""})
+    seen = {"lock_held": None, "calls": 0}
+
+    def _fake_probe():
+        seen["lock_held"] = npm._probe_lock.locked()
+        seen["calls"] += 1
+        return "/opt/npm-global/bin"
+
+    monkeypatch.setattr(npm, "_probe_npm_global_bin_dir", _fake_probe)
+    assert npm._npm_global_bin_dir() == "/opt/npm-global/bin"
+    assert seen["lock_held"] is False, "探测在锁内执行会串行化并发装配"
+    assert seen["calls"] == 1
+    assert npm._probe_cache["resolved"] is True
+    assert npm._npm_global_bin_dir() == "/opt/npm-global/bin"
+    assert seen["calls"] == 1, "成功结果应缓存复用"
 
 
 def test_self_check_warns_on_missing_declared_cli(tmp_path, monkeypatch, caplog):

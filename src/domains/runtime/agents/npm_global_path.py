@@ -49,42 +49,52 @@ _CLI_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _SCRIPT_FILE_SUFFIXES = (".js", ".mjs", ".cjs", ".ts", ".mts", ".json", ".sh", ".ps1")
 
 
+def _probe_npm_global_bin_dir() -> str:
+    """在锁外执行一次 npm 全局前缀探测；失败返回空串（调用方降级跳过）。"""
+    try:
+        if os.name == "nt":
+            cmd = ["cmd", "/c", "npm", "prefix", "-g"]
+        else:
+            cmd = ["npm", "prefix", "-g"]
+        proc = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=_PROBE_TIMEOUT_SECONDS, check=False, text=True,
+        )
+        lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+        if proc.returncode != 0 or not lines:
+            log.warning(
+                f"npm global bin probe failed: returncode={proc.returncode}, "
+                f"stdout_empty={not lines}（下次装配重试）"
+            )
+            return ""
+        prefix = lines[-1]
+        return prefix if os.name == "nt" else os.path.join(prefix, "bin")
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.warning(
+            f"npm global bin probe skipped: {type(exc).__name__}: {exc}（下次装配重试）"
+        )
+        return ""
+
+
 def _npm_global_bin_dir() -> str:
     """探测 npm 全局 bin 目录；探测失败返回空串（调用方降级跳过）。
 
     探测只读：不安装 npm、不改 npm 前缀。stdout 取最后一个非空行以防 npm 在
     stdout 前置提示；stderr 丢弃（npm 自身告警不淹没装配日志）。
 
-    只缓存成功结果：worker 长驻，一次瞬时失败（npm 暂不可用、PATH 未就绪）若与
-    「成功」共用 resolved 位，会让注入在整个进程生命周期内静默失效，正是本单要
-    修的那类故障。
+    锁只保护缓存双检写入，子进程探测在锁外进行：并发装配不再因一次最长 5s 的
+    探测互相串行。只缓存成功结果：worker 长驻，一次瞬时失败（npm 暂不可用、
+    PATH 未就绪）若与「成功」共用 resolved 位，会让注入在整个进程生命周期内
+    静默失效，正是本单要修的那类故障。
     """
+    if _probe_cache["resolved"]:
+        return _probe_cache["bin_dir"]
+    candidate = _probe_npm_global_bin_dir()
+    if not candidate:
+        return ""
     with _probe_lock:
         if _probe_cache["resolved"]:
             return _probe_cache["bin_dir"]
-        try:
-            if os.name == "nt":
-                cmd = ["cmd", "/c", "npm", "prefix", "-g"]
-            else:
-                cmd = ["npm", "prefix", "-g"]
-            proc = subprocess.run(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                timeout=_PROBE_TIMEOUT_SECONDS, check=False, text=True,
-            )
-            lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
-            if proc.returncode != 0 or not lines:
-                log.warning(
-                    f"npm global bin probe failed: returncode={proc.returncode}, "
-                    f"stdout_empty={not lines}（下次装配重试）"
-                )
-                return ""
-            prefix = lines[-1]
-            candidate = prefix if os.name == "nt" else os.path.join(prefix, "bin")
-        except (OSError, subprocess.SubprocessError) as exc:
-            log.warning(
-                f"npm global bin probe skipped: {type(exc).__name__}: {exc}（下次装配重试）"
-            )
-            return ""
         _probe_cache["bin_dir"] = candidate
         _probe_cache["resolved"] = True
         return candidate
