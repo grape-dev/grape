@@ -22,6 +22,19 @@ async def lifespan(app: FastAPI):
     drain_state.clear_drain()
 
     try:
+        from src.kernel.rlimit import raise_nofile_to_hard
+        raise_nofile_to_hard()
+    except Exception as _nofile_err:
+        log.warning(f"[rlimit] nofile selfcheck skipped: {_nofile_err}")
+
+    try:
+        import asyncio
+        from src.domains.insight.observability.accept_guard import install_accept_guard
+        install_accept_guard(asyncio.get_running_loop())
+    except Exception as _accept_guard_err:
+        log.warning(f"[accept-guard] install skipped: {_accept_guard_err}")
+
+    try:
         from src.kernel.profiling import configure_from_env as _configure_profile
         _configure_profile("grape-worker")
     except Exception as _pe:

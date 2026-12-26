@@ -178,3 +178,14 @@ groups:
         annotations:
           summary: "db_lock global/domain nesting observed (lock-order hazard)"
           description: "Some thread acquired the global session db_lock while holding a domain owner lock (or the reverse). This is the ABBA precondition behind Issue #6711; find the nesting pair in the log (from/to) and move the cross-domain read out of the lock section. See Issue #6711."
+  - name: grape-worker-fd
+    rules:
+      - alert: GrapeWorkerAcceptEmfileLogs
+        expr: |
+          sum(count_over_time({job=~"grape-.*"} |~ "out of system resource|Too many open files" [5m])) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "worker accept failures caused by fd exhaustion (EMFILE/ENFILE)"
+          description: "The worker logged `socket.accept() out of system resource` / `Too many open files` within the last 5m: the process ran out of file descriptors and rejected inbound connections, so heartbeat/claim/complete calls return 5xx. Check `grape_process_fd_ratio` and `/proc/<pid>/limits`; sample fd types with scripts/diag/fd_snapshot.py to tell a slow leak (socket/pipe growth) from a connection burst. See Issue #6868."
