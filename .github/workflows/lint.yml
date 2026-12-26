@@ -1474,6 +1474,14 @@ jobs:
         run: |
           python scripts/check_jq_contract.py
 
+      - name: "Plugin-market probe admin gate + #6470 probe sandbox regression (issue #8110)"
+        # lint.yml 为逐文件清单式 pytest，无目录级兜底：#6470 探测白名单收缩 / args 结构化 /
+        # 沙箱 fail-closed 与 #8110 普通用户 probe=true 管理员门任一回归，不登记即 CI 零命中。
+        # 两套件互为回归锁：发布主干漏合入 #6470 同类防护时，合流前即可拦截。
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_6470_probe_sandbox.py \
+                            tests/mgmt/test_issue_8110_probe_admin_gate.py
+
 
   frontend-browser-baseline:
     runs-on: ubuntu-latest
