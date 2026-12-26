@@ -821,7 +821,7 @@ groups:
           severity: critical
         annotations:
           summary: "Worker watchdog gave up restarting {{ $labels.unit }} on {{ $labels.instance }}"
-          description: "grape-worker-watchdog exhausted its backoff restart rounds within the last hour and STOPPED INTERVENING for {{ $labels.unit }}. systemd Restart=always may still be relaunching the process, but the watchdog breaker will not issue further restarts until probes recover or an operator acts. Check `journalctl -u grape-worker-watchdog -n 100`, `journalctl -u {{ $labels.unit }}` and `systemctl show {{ $labels.unit }} -p NRestarts`. See Issue #4438."
+          description: "grape-worker-watchdog exhausted its backoff restart rounds within the last hour and STOPPED INTERVENING for {{ $labels.unit }}. systemd Restart=always may still be relaunching the process, but the watchdog breaker will not issue further restarts until probes recover or an operator acts. Check `journalctl -u grape-worker-watchdog -n 100`, `journalctl -u {{ $labels.unit }}` and `systemctl show {{ $labels.unit }} -p NRestarts`. Correlate GrapeWorkerWatchdogRestartUnrecovered (restarts that did not recover) and GrapeWorkerWatchdogRestartRepeated (15m repeated-restart window). See Issue #4438."
 
       # Issue #4438：看门狗重启风暴看护——单机 1 小时总重启增量 > 2 即预警。
       # 总重启 = systemd NRestarts，已含看门狗发起的 restart 与 Restart=always 自愈重启，
@@ -834,7 +834,7 @@ groups:
           severity: warning
         annotations:
           summary: "Worker restart storm on {{ $labels.instance }}"
-          description: "systemd restarted {{ $labels.unit }} more than 2 times in the last hour (NRestarts includes watchdog-issued and Restart=always self-healing restarts) — the worker keeps failing probes/starting after restarts. Correlate with GrapeRuntime502Burst / GrapeRuntime502RateHigh, `journalctl -u grape-worker-watchdog` and `journalctl -u {{ $labels.unit }}`. See Issue #4438."
+          description: "systemd restarted {{ $labels.unit }} more than 2 times in the last hour (NRestarts includes watchdog-issued and Restart=always self-healing restarts) — the worker keeps failing probes/starting after restarts. Correlate with GrapeRuntime502Burst / GrapeRuntime502RateHigh, GrapeWorkerWatchdogRestartUnrecovered (restarts that did not recover) / GrapeWorkerWatchdogRestartRepeated (15m repeated-restart window), `journalctl -u grape-worker-watchdog` and `journalctl -u {{ $labels.unit }}`. See Issue #4438."
 
       # Issue #4438：看门狗存活心跳——hang（非 exit，Restart=on-failure 不会拉起）时
       # 没有任何指标可告，保护静默失效。超过 3 个探活周期未见心跳即预警。
@@ -844,7 +844,7 @@ groups:
           severity: warning
         annotations:
           summary: "Worker watchdog heartbeat stale for {{ $labels.unit }} on {{ $labels.instance }}"
-          description: "grape-worker-watchdog has not written a probe timestamp for more than 60s (3× default 20s interval). The process may be hung without exiting (Restart=on-failure cannot recover it), so worker protection is silently disabled. Check `systemctl status grape-worker-watchdog` and `journalctl -u grape-worker-watchdog`. See Issue #4438."
+          description: "grape-worker-watchdog has not written a probe timestamp for more than 60s (3× default 20s interval). The process may be hung without exiting (Restart=on-failure cannot recover it), so worker protection is silently disabled. Check `systemctl status grape-worker-watchdog` and `journalctl -u grape-worker-watchdog`. Correlate GrapeWorkerWatchdogRestartUnrecovered / GrapeWorkerWatchdogRestartRepeated for recent watchdog-issued restarts before the heartbeat stopped. See Issue #4438."
 
       - alert: GrapeWorkerWatchdogRestartUnrecovered
         expr: sum by (instance, reason) (increase(grape_worker_watchdog_restarts_total{restored="0"}[15m])) > 0
