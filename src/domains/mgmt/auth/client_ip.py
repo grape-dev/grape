@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import hmac
 import ipaddress
+import logging
 import os
 
 TRUSTED_PROXY_ENV = "TRUSTED_PROXY_IPS"
+PROXY_MARK_ENV = "TRUSTED_PROXY_MARK"
+PROXY_MARK_HEADER = "X-Grape-Proxy-Mark"
+
+log = logging.getLogger(__name__)
 
 
 def trusted_proxies() -> list[str]:
@@ -38,6 +44,14 @@ def get_client_ip(request) -> str:
     peer = (getattr(client, "host", "") or "").strip()
     nets = _trusted_networks()
     if not peer or not nets or not _is_trusted(peer, nets):
+        return peer
+
+    mark = (os.environ.get(PROXY_MARK_ENV, "") or "").strip()
+    if not mark:
+        return peer
+    got = (request.headers.get(PROXY_MARK_HEADER, "") or "").strip()
+    if not hmac.compare_digest(got.encode("utf-8", "surrogateescape"),
+                               mark.encode("utf-8", "surrogateescape")):
         return peer
 
     forwarded = (request.headers.get("X-Forwarded-For", "") or "")

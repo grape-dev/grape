@@ -105,10 +105,10 @@ class AuthFailureBudget:
             return int(st.banned_until - now) + 1
 
     def record_failure(self, ip: str, prefix: str, endpoint: str,
-                       now: float = None) -> FailureOutcome:
+                       now: float = None, peer: str = "") -> FailureOutcome:
         now = time.time() if now is None else now
         if not ip:
-            return self._record_unknown_failure(prefix, endpoint, now)
+            return self._record_unknown_failure(prefix, endpoint, now, peer=peer)
         with self._lock:
             st = self._states.get(ip)
             if st and st.banned_until and now < st.banned_until:
@@ -135,20 +135,22 @@ class AuthFailureBudget:
                 action, retry_after = "reject", 0
 
             log_line = self._aggregate_summary(
-                st, ip, prefix, endpoint, now, action, minute_n, hour_n)
+                st, ip, prefix, endpoint, now, action, minute_n, hour_n, peer=peer)
             return FailureOutcome(action, retry_after, log_line)
 
-    def _record_unknown_failure(self, prefix: str, endpoint: str, now: float) -> "FailureOutcome":
+    def _record_unknown_failure(self, prefix: str, endpoint: str, now: float,
+                                peer: str = "") -> "FailureOutcome":
         with self._lock:
             if self._unknown_state is None:
                 self._unknown_state = _IpFailState(now)
             log_line = self._aggregate_summary(
-                self._unknown_state, "unknown", prefix, endpoint, now, "reject", 0, 0)
+                self._unknown_state, "unknown", prefix, endpoint, now, "reject", 0, 0,
+                peer=peer)
             return FailureOutcome("reject", 0, log_line)
 
     def _aggregate_summary(self, st: "_IpFailState", ip: str, prefix: str,
                            endpoint: str, now: float, action: str,
-                           minute_n: int, hour_n: int) -> str:
+                           minute_n: int, hour_n: int, peer: str = "") -> str:
         win = int(now // MINUTE_WINDOW_S)
         if st.win != win:
             st.win = win
@@ -163,7 +165,8 @@ class AuthFailureBudget:
             return ""
         st.logged_in_win = True
         log_line = (
-            f"runtime credential rejected: ip={ip} window_count={st.agg_count}"
+            f"runtime credential rejected: ip={ip} ban_key={ip} peer={peer or ip}"
+            f" window_count={st.agg_count}"
             f" first={_iso(st.agg_first)} last={_iso(st.agg_last)}"
             f" prefixes={','.join(sorted(st.agg_prefixes))}"
             f" endpoints={','.join(sorted(st.agg_endpoints))}"

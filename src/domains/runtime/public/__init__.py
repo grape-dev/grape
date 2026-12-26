@@ -58,11 +58,11 @@ def reject_pull_credential(request, token: str, reason: str,
         raise _HX(status_code=401, detail=_d)
     from src.domains.runtime.routes.auth_failure_budget import auth_failure_gate as _gate
     from src.domains.runtime.routes.runtime import (
-        _auth_failure_key, _auth_throttled_exc, _client_ip)
+        _auth_failure_key, _auth_throttled_exc, _client_ip, _peer_ip)
     ip = _auth_failure_key(request)
     _banned = _gate.check_banned(ip)
     if _banned:
-        raise _auth_throttled_exc(_banned)
+        raise _auth_throttled_exc(_banned, ban_key=ip, peer=_peer_ip(request))
     import hashlib as _hl
     row = None
     hash8 = "badprefix"
@@ -94,7 +94,7 @@ def reject_pull_credential(request, token: str, reason: str,
         log.debug(f"pull credential reject diagnostics unavailable: {_ie}")
     credential_id = int(row[0]) if row else 0
     credential_status = str(row[3] or "") if row else ""
-    outcome = _gate.record_failure(ip, fp, _path)
+    outcome = _gate.record_failure(ip, fp, _path, peer=_peer_ip(request))
     if outcome.log_line:
         log.warning(outcome.log_line + f" pull reason={reason} hash8={hash8}"
                     f" cred_id={credential_id} status={credential_status}")
@@ -106,7 +106,8 @@ def reject_pull_credential(request, token: str, reason: str,
         except Exception as _le:
             log.debug(f"pull credential reject ledger skipped: {_le}")
     if outcome.retry_after:
-        raise _auth_throttled_exc(outcome.retry_after)
+        raise _auth_throttled_exc(outcome.retry_after, ban_key=ip,
+                                  peer=_peer_ip(request))
     raise _HX(status_code=401, detail=_d)
 
 

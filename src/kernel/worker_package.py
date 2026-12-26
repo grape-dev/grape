@@ -1,4 +1,4 @@
-import contextlib, errno, hashlib, io, os, re, shutil, subprocess, sys, tarfile, threading, urllib.request
+import ast, contextlib, errno, hashlib, io, os, re, shutil, subprocess, sys, tarfile, threading, urllib.request
 
 try:
     import fcntl
@@ -67,6 +67,24 @@ MANIFEST = [
     "src/domains/mgmt/knowledge.py",
     "src/api/merge_gate.py",
     "src/api/contracts_wiring.py",
+    "src/api/deps.py",
+    "src/api/auth_caps.py",
+    "src/api/a2a_dispatch_idempotency.py",
+    "src/api/a2a_skip_nodes.py",
+    "src/api/authz_local.py",
+    "src/api/chat_session_env.py",
+    "src/api/code_version.py",
+    "src/api/contract_versioning.py",
+    "src/api/errors.py",
+    "src/api/event_rule.py",
+    "src/api/exception_handlers.py",
+    "src/api/feedback_status.py",
+    "src/api/health_capabilities.py",
+    "src/api/oauth_token.py",
+    "src/api/patrol.py",
+    "src/api/scene_targets.py",
+    "src/api/session_repo_scope.py",
+    "src/api/startup_selfcheck.py",
     "src/domains/runtime/agents/",
     "src/domains/runtime/engine/",
     "src/domains/runtime/vcs/",
@@ -833,7 +851,10 @@ WORKER_DEPS = ["aiohttp>=3.9", "bcrypt>=4.0", "click>=8.0", "httpx>=0.24",
                "devbox-sdk>=0.1",
                "DBUtils>=3.0",
                "prometheus_client>=0.20",
-               "ruff>=0.6,<0.18"]
+               "ruff>=0.6,<0.18",
+               "opentelemetry-sdk>=1.27,<2",
+               "opentelemetry-exporter-otlp-proto-http>=1.27,<2",
+               "lark-oapi>=1.0"]
 
 _GIT_WHEEL_SOURCES: dict[str, str] = {
     "devbox-sdk":
@@ -1334,9 +1355,14 @@ def _cached_pkg_code_version(pkg_path: str = PKG_PATH) -> str:
         return ""
 
 
+WORKER_ENTRY_MODULE = "src.domains.runtime.engine.agent"
+
 WORKER_REQUIRED_IMPORTS = (
     "src.domains.runtime.pipeline_status",
     "src.api.contracts_wiring",
+    "src.api.event_rule",
+    "src.api.deps",
+    "src.api.auth_caps",
     *HOOK_DEP_MODULES,
 )
 
@@ -1359,6 +1385,207 @@ def assert_worker_import_coverage(manifest=None) -> None:
     if missing:
         raise RuntimeError(
             "worker_package: MANIFEST 未覆盖运行期必需模块：" + ", ".join(missing)
+            + "（仓库有文件≠运行进程可 import；补齐 MANIFEST 后再打包）")
+
+
+def _worker_module_file(dotted: str) -> str | None:
+    base = os.path.join(ROOT, *dotted.split("."))
+    for cand in (base + ".py", os.path.join(base, "__init__.py")):
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _api_modules_from_import(node, api_dir: str) -> list[str]:
+    out: list[str] = []
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            if alias.name == "src.api" or alias.name.startswith("src.api."):
+                out.append(alias.name)
+        return out
+    if not isinstance(node, ast.ImportFrom) or node.level != 0 or not node.module:
+        return out
+    module = node.module
+    if module == "src.api":
+        for alias in node.names:
+            cand = "src.api." + alias.name
+            pkg = os.path.join(api_dir, alias.name)
+            if os.path.isfile(pkg + ".py") or os.path.isfile(os.path.join(pkg, "__init__.py")):
+                out.append(cand)
+        return out
+    if module.startswith("src.api."):
+        out.append(module)
+    return out
+
+
+def _worker_api_import_edges(path: str) -> tuple[list[str], list[str]]:
+    strict: list[str] = []
+    lazy: list[str] = []
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        tree = ast.parse(fh.read())
+    api_dir = os.path.join(ROOT, "src", "api")
+
+    def _collect(stmts, bucket: list[str]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.Try):
+                for handler in stmt.handlers:
+                    _collect(handler.body, lazy)
+                _collect(stmt.orelse, lazy)
+                _collect(stmt.finalbody, lazy)
+                _collect(stmt.body, lazy)
+                continue
+            if isinstance(stmt, ast.If):
+                if "TYPE_CHECKING" in ast.unparse(stmt.test):
+                    continue
+                _collect(stmt.body, bucket)
+                _collect(stmt.orelse, bucket)
+                continue
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                for node in ast.walk(stmt):
+                    lazy.extend(_api_modules_from_import(node, api_dir))
+                continue
+            for node in ast.walk(stmt):
+                bucket.extend(_api_modules_from_import(node, api_dir))
+
+    _collect(tree.body, strict)
+    return sorted(set(strict)), sorted(set(lazy))
+
+
+def _worker_api_import_graph() -> tuple[list[str], list[str]]:
+    seen: set[str] = set()
+    queue: list[str] = [WORKER_ENTRY_MODULE, *WORKER_REQUIRED_IMPORTS]
+    api_mods: list[str] = []
+    lazy_mods: set[str] = set()
+    while queue:
+        dotted = queue.pop(0)
+        if dotted in seen:
+            continue
+        seen.add(dotted)
+        fp = _worker_module_file(dotted)
+        if not fp:
+            continue
+        strict, lazy = _worker_api_import_edges(fp)
+        lazy_mods.update(lazy)
+        if dotted.startswith("src.api.") or dotted == "src.api":
+            api_mods.append(dotted)
+        for child in strict:
+            if child not in seen:
+                queue.append(child)
+    return sorted(api_mods), sorted(lazy_mods)
+
+
+def worker_api_import_closure(manifest=None) -> list[tuple[str, str]]:
+    api_mods, _lazy = _worker_api_import_graph()
+    missing: list[tuple[str, str]] = []
+    for dotted in api_mods:
+        fp = _worker_module_file(dotted)
+        if not fp:
+            continue
+        rel = os.path.relpath(fp, ROOT).replace(os.sep, "/")
+        if not _manifest_covers(rel, manifest):
+            missing.append((dotted, rel))
+    return sorted(missing)
+
+
+def worker_api_lazy_imports() -> list[str]:
+    _api_mods, lazy = _worker_api_import_graph()
+    return lazy
+
+
+def assert_worker_api_import_closure(manifest=None) -> None:
+    missing = worker_api_import_closure(manifest)
+    if missing:
+        raise RuntimeError(
+            "worker_package: MANIFEST 未覆盖运行期必需模块："
+            + ", ".join(f"{dotted} -> {rel}" for dotted, rel in missing)
+            + "（仓库有文件≠运行进程可 import；补齐 MANIFEST 后再打包）")
+    lazy = worker_api_lazy_imports()
+    if lazy:
+        log.info(f"worker_package: src.api lazy imports (not fail-fast): {lazy}")
+
+
+WORKER_MANIFEST_IMPORT_PREFIXES = ("src.api", "src.kernel")
+
+
+def _worker_manifest_py_files(manifest=None) -> list[str]:
+    items = manifest if manifest is not None else MANIFEST
+    files: set[str] = set()
+    for item in items:
+        path = os.path.join(ROOT, item)
+        if os.path.isdir(path):
+            for root, dirs, names in os.walk(path):
+                dirs[:] = sorted(d for d in dirs if d not in _EXCLUDE_DIR_NAMES)
+                for name in sorted(names):
+                    if name.endswith(".py"):
+                        files.add(os.path.join(root, name))
+        elif item.endswith(".py") and os.path.isfile(path):
+            files.add(path)
+    return sorted(files)
+
+
+def _worker_manifest_top_level_imports(path: str) -> list[str]:
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        tree = ast.parse(fh.read())
+    found: set[str] = set()
+
+    def _matches(name: str) -> bool:
+        return any(name == p or name.startswith(p + ".")
+                   for p in WORKER_MANIFEST_IMPORT_PREFIXES)
+
+    def _collect(stmts) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.Try):
+                continue
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(stmt, ast.If):
+                if "TYPE_CHECKING" in ast.unparse(stmt.test):
+                    continue
+                _collect(stmt.body)
+                _collect(stmt.orelse)
+                continue
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    if _matches(alias.name):
+                        found.add(alias.name)
+                continue
+            if isinstance(stmt, ast.ImportFrom):
+                if stmt.level != 0 or not stmt.module:
+                    continue
+                module = stmt.module
+                if module in WORKER_MANIFEST_IMPORT_PREFIXES:
+                    for alias in stmt.names:
+                        cand = module + "." + alias.name
+                        if _worker_module_file(cand):
+                            found.add(cand)
+                elif _matches(module):
+                    found.add(module)
+
+    _collect(tree.body)
+    return sorted(found)
+
+
+def worker_manifest_import_closure(manifest=None) -> list[tuple[str, str, str]]:
+    missing: list[tuple[str, str, str]] = []
+    for fp in _worker_manifest_py_files(manifest):
+        rel = os.path.relpath(fp, ROOT).replace(os.sep, "/")
+        for dotted in _worker_manifest_top_level_imports(fp):
+            target = _worker_module_file(dotted)
+            if not target:
+                continue
+            target_rel = os.path.relpath(target, ROOT).replace(os.sep, "/")
+            if not _manifest_covers(target_rel, manifest):
+                missing.append((rel, dotted, target_rel))
+    return sorted(missing)
+
+
+def assert_worker_manifest_import_closure(manifest=None) -> None:
+    missing = worker_manifest_import_closure(manifest)
+    if missing:
+        raise RuntimeError(
+            "worker_package: MANIFEST 未覆盖顶层依赖模块："
+            + ", ".join(f"{src} -> {dotted} -> {rel}"
+                        for src, dotted, rel in missing)
             + "（仓库有文件≠运行进程可 import；补齐 MANIFEST 后再打包）")
 
 
@@ -1462,6 +1689,8 @@ def build_package(*, validate_manifest: bool = True, platform: str | None = None
     pkg_path, version_path = _variant_artifact(variant)
     if validate_manifest and MANIFEST is _DEFAULT_MANIFEST:
         assert_worker_import_coverage()
+        assert_worker_api_import_closure()
+        assert_worker_manifest_import_closure()
     os.makedirs(CACHE_DIR, exist_ok=True)
     if variant == _VARIANT_DEFAULT and _cache_is_current():
         return PKG_PATH

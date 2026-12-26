@@ -45,6 +45,7 @@ CRITICAL_IMPORTS: dict[str, tuple[CriticalImport, ...]] = {
                        ("engine_health_ok", "derive_runtime_health", "parse_dt")),
         CriticalImport("src.domains.runtime.public",
                        ("get_health_score", "engine_health_ok", "derive_runtime_health")),
+        CriticalImport("jsonschema", ("Draft202012Validator",)),
     ),
     "runtime": (
         CriticalImport("src.domains.runtime.engine.health_scorer",
@@ -178,8 +179,9 @@ def check_critical_imports(role: str, probe=None) -> Check:
         (passed if ok else failed).append(detail)
     if failed:
         return c.fail(
-            f"关键模块不可导入（{len(failed)}/{len(targets)}）: " + "; ".join(failed),
-            "部署包不完整（半部署状态）：先确认 src/ 整树已完整解包（缺件时重解包/重新同步），"
+            f"组件 {domain} 关键模块不可导入（{len(failed)}/{len(targets)}）: " + "; ".join(failed),
+            "部署包不完整或运行时依赖缺失（半部署状态）：先确认 src/ 整树已完整解包"
+            "（缺件时重解包/重新同步），并确认运行时依赖已按 requirements.txt 安装；"
             "再重跑预检；本项 FAIL 时不要切流、不要重启。")
     c.detail = f"{len(passed)} 个模块: " + ", ".join(passed)
     return c

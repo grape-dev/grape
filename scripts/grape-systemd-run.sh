@@ -207,4 +207,4 @@ if [ "$role" = "worker" ]; then
     fi
     exec "$PY" "$REPO_ROOT/scripts/start-worker.py"
 fi
-exec "$PY" -m uvicorn "${module}:app" --host 0.0.0.0 --port "$port" --log-level info
+exec "$PY" -m uvicorn "${module}:app" --host 0.0.0.0 --port "$port" --log-level info --no-proxy-headers

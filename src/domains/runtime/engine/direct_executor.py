@@ -448,10 +448,11 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
 
     from src.domains.runtime.pipeline.event_pipeline import (
         _fail_event, _inject_bot_agent_env, _inject_issue_pr_env, _inject_linked_repo_tokens,
-        _inject_scene_env, _inject_task_python_env, _issue_num_from, _post_all_subtasks_done,
+        _inject_scene_env, _inject_work_branch_env, _inject_task_python_env,
+        _issue_num_from, _post_all_subtasks_done,
         _post_result_to_issue, _post_result_to_pr, _post_subtask_completion_to_parent,
         _read_scene_linked_repos, _redispatch_vod_after_recommend, _submit_direct_linked_prs,
-        _sync_issue_comments_to_conversation, _update_direct_task, get_agent_display_name,
+        _persist_event_a2a_baseline_payload, _sync_issue_comments_to_conversation, _update_direct_task, get_agent_display_name,
         resolve_actor_account,
         get_agent_workdir, register_scene_deploy_url, register_sre_deploy_url,
         _pr_num_for_evt,
@@ -600,8 +601,11 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     env_extra["REPO_IDENTITY_SOURCE"] = _identity_source_env(repository, repo_key)
     env_extra["REPO_KEY"] = repo_key or repository
 
+    _scene_override_direct = str(evt.get("_pr_sub_scene_id", "") or "").strip()
+    _inject_work_branch_env(env_extra, repo_key, issue_id, where="direct",
+                            scene_id_override=_scene_override_direct, evt=evt)
     _inject_scene_env(env_extra, repo_key, issue_id, agent_type,
-                      scene_id_override=evt.get("_pr_sub_scene_id", ""),
+                      scene_id_override=_scene_override_direct,
                       target_scene_id=str(evt.get("_pr_target_scene_id", "") or ""),
                       target_scene_name=str(evt.get("_pr_target_scene_name", "") or ""))
     if evt.get("_pr_target_scene_id") and not env_extra.get("TARGET_SCENE_ID"):
@@ -636,6 +640,46 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
         log.debug(f"Exec agent: workspace_strict resolve failed: {_ws_e}")
     _inject_issue_pr_env(env_extra, evt, repo_key, agent_type)
     _inject_task_python_env(env_extra, agent_type)
+    _persist_event_a2a_baseline_payload(env_extra, evt, seq, repo_key)
+
+    _wb_early_block = {}
+    if str(agent_type or "").strip().lower() == "coding" and \
+            not str(env_extra.get("GRAPE_WORK_BRANCH") or "").strip():
+        try:
+            from src.domains.runtime.agents import executor as _agents_executor
+            _ag_label = f"[Agent:{agent_type}|repo:{repo_name}|engine:{inst_name}] "
+            _direct_et = str(evt.get("type") or evt.get("event_type") or "")
+            _agents_executor._apply_runtime_env_contract(
+                env_extra, event_type=_direct_et, account=exec_account,
+                repo_key=repo_key, label=_ag_label,
+                backend_name=backend or "", event_seq=seq)
+            _wb_early_block = _agents_executor._work_branch_missing_block_payload(
+                env_extra, label=_ag_label, backend_name=backend or "",
+                event_type=_direct_et, event_seq=seq, repo_key=repo_key) or {}
+        except Exception as _wb_check_e:
+            log.warning(f"Exec agent: work branch contract check failed: {_wb_check_e}")
+    if _wb_early_block:
+        _wb_msg = str(_wb_early_block.get("text") or "")
+        _wb_entries = [e for e in (_wb_early_block.get("errors") or []) if isinstance(e, dict)]
+        _wb_entry = _wb_entries[0] if _wb_entries else {}
+        log.warning(f"Exec agent: [Agent:{agent_type}|repo:{repo_name}] {_wb_msg}")
+        if task_id:
+            try:
+                from src.domains.runtime.engine.service import fail_task as _fail_wb
+                _fail_wb(task_id, _wb_msg, exit_code=1,
+                         error_code=str(_wb_early_block.get("error_code") or "WORK_BRANCH_MISSING"),
+                         task_errors=_wb_entries)
+            except Exception as _fwb_e:
+                log.warning(f"Exec agent: fail_task for work branch missing failed: {_fwb_e}")
+        _fail_event(seq, _wb_msg, diag={
+            "code": "WORK_BRANCH_MISSING", "agent_type": agent_type,
+            "repo_key": repo_key, "issue_number": str(issue_id or ""),
+            "work_branch_source": _wb_entry.get("work_branch_source") or "missing",
+            "work_branch_declared": _wb_entry.get("work_branch_declared", ""),
+            "work_branch_injected": _wb_entry.get("work_branch_injected", ""),
+            "event_type": _wb_entry.get("event_type") or str(evt.get("type") or evt.get("event_type") or ""),
+            "backend": _wb_entry.get("backend") or (backend or "")})
+        return
 
     _is_inspector = False
     _wt = ""

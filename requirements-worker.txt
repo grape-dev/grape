@@ -41,6 +41,7 @@ requests>=2.31
 # compatible minor band: the otel python ecosystem ships breaking changes monthly.
 opentelemetry-sdk>=1.27,<2
 opentelemetry-exporter-otlp-proto-http>=1.27,<2
+lark-oapi>=1.0
 
 # Issue #2092 / upstream #11: MANIFEST ships src/kernel/mysql_compat.py, which does a
 # module-level `import pymysql`, and the MySQL backend connection pool lazily does

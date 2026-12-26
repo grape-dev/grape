@@ -129,7 +129,8 @@ from src.kernel.session_manager import db, db_lock, get_chat_config, create_conv
 from src.kernel.db_lock_metrics import foreground_lock_budget
 
 
-def resolve_issue_card_ids(repo_key: str, issue_number) -> dict:
+def resolve_issue_card_ids(repo_key: str, issue_number, *,
+                           propagate_errors: bool = False) -> dict:
     """Issue #3944：`(repo_key, issue_number)` → 内部需求卡片 id 的稳定唯一选取口径。
 
     背景：历史版本（2026-10-06 幂等修复前）同一 `(repo_key, issue_number)` 可能
@@ -151,8 +152,9 @@ def resolve_issue_card_ids(repo_key: str, issue_number) -> dict:
     issue_number 允许 str（D105 字符串 ident 透传口径，由调用方负责归一）。
 
     查询异常口径（#3944 复审 Standards#4，刻意吞掉、与仓库惯例一致）：异常时
-    log.warning 留痕并返回与「无行」相同的三态空结果——重复行检测信号仅在查询
-    成功时成立，DB 故障不会升级为调用方 500（读侧诊断路径 fail-open）。
+    按异常分类留痕（结构缺失 ERROR、其它查询异常 WARNING）并返回与「无行」相同的
+    三态空结果——重复行检测信号仅在查询成功时成立，DB 故障不会升级为调用方 500
+    （读侧诊断路径 fail-open）。
     """
     from src.kernel.repo_key import to_repo_key
     rk = to_repo_key(repo_key)
@@ -165,7 +167,11 @@ def resolve_issue_card_ids(repo_key: str, issue_number) -> dict:
             )
             rows = [r[0] for r in c.fetchall()]
     except Exception as e:
-        log.warning(f"resolve_issue_card_ids: query failed repo={rk} issue_number={issue_number}: {e}")
+        from src.kernel import issue_id_resolve_metrics as _issue_id_metrics
+        _msg = f"resolve_issue_card_ids: query failed repo={rk} issue_number={issue_number}: {e}"
+        _issue_id_metrics.report_exception(log, e, _msg)
+        if propagate_errors:
+            raise
         return {"issue_id": None, "duplicate_card_count": 0, "duplicate_card_ids": []}
     if not rows:
         return {"issue_id": None, "duplicate_card_count": 0, "duplicate_card_ids": []}

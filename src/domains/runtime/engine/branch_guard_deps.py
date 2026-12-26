@@ -272,6 +272,13 @@ def precheck_guard_deps(missing_deps_fn, queryable_fn, port_status_fn) -> dict:
 
 def ensure_local_guard_tables(debug=None) -> bool:
     try:
+        schema = importlib.import_module(
+            "src.domains.runtime.distributed_locks_schema")
+        from src.kernel.session_manager import db as _process_db
+        state = schema.ensure_distributed_locks(_process_db)
+        if state == schema.SKIPPED:
+            return True
+        schema.verify_branch_guard_tables(_process_db)
         repair_lock = importlib.import_module("src.kernel.lock")
         repair_lock.cleanup_expired_locks()
         return True

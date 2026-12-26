@@ -85,13 +85,17 @@ services:
       dockerfile: deploy/Dockerfile
     command:
       ["uvicorn", "src.api.grape_server:app", "--host", "0.0.0.0", "--port", "38080",
-       "--proxy-headers", "--forwarded-allow-ips=*"]
+       "--no-proxy-headers"]
     container_name: grape-server
+    networks:
+      - grape-net
     environment:
       - TZ=Asia/Shanghai
       - JWT_SECRET=${JWT_SECRET:?JWT_SECRET required}
       - GRAPE_AUTO_DETECT_URL=false
       - GRAPE_PROCESS_ROLE=server
+      - TRUSTED_PROXY_IPS=${TRUSTED_PROXY_IPS:-172.31.240.0/24}
+      - TRUSTED_PROXY_MARK=${TRUSTED_PROXY_MARK:?TRUSTED_PROXY_MARK required (generate with deploy/install-nginx-grape-gateway.sh or set it in .env)}
       - GRAPE_MODE=${GRAPE_MODE:-single}
       - DEVOPS_DB_BACKEND=${DEVOPS_DB_BACKEND:-sqlite}
       # 留空 = 由 db.schema_mode_enabled() 按后端默认决定（SQLite 关闭前缀、MySQL 开启）。
@@ -127,13 +131,17 @@ services:
       dockerfile: deploy/Dockerfile
     command:
       ["uvicorn", "src.api.grape_event_server:app", "--host", "0.0.0.0", "--port", "38081",
-       "--proxy-headers", "--forwarded-allow-ips=*"]
+       "--no-proxy-headers"]
     container_name: grape-event-server
+    networks:
+      - grape-net
     environment:
       - TZ=Asia/Shanghai
       - JWT_SECRET=${JWT_SECRET:?JWT_SECRET required}
       - GRAPE_AUTO_DETECT_URL=false
       - GRAPE_PROCESS_ROLE=event
+      - TRUSTED_PROXY_IPS=${TRUSTED_PROXY_IPS:-172.31.240.0/24}
+      - TRUSTED_PROXY_MARK=${TRUSTED_PROXY_MARK:?TRUSTED_PROXY_MARK required (generate with deploy/install-nginx-grape-gateway.sh or set it in .env)}
       - GRAPE_MODE=${GRAPE_MODE:-single}
       - DEVOPS_DB_BACKEND=${DEVOPS_DB_BACKEND:-sqlite}
       # 留空 = 由 db.schema_mode_enabled() 按后端默认决定（SQLite 关闭前缀、MySQL 开启）。
@@ -162,13 +170,17 @@ services:
       dockerfile: deploy/Dockerfile
     command:
       ["uvicorn", "src.api.grape_worker_server:app", "--host", "0.0.0.0", "--port", "38082",
-       "--proxy-headers", "--forwarded-allow-ips=*"]
+       "--no-proxy-headers"]
     container_name: grape-worker-server
+    networks:
+      - grape-net
     environment:
       - TZ=Asia/Shanghai
       - JWT_SECRET=${JWT_SECRET:?JWT_SECRET required}
       - GRAPE_AUTO_DETECT_URL=false
       - GRAPE_PROCESS_ROLE=worker
+      - TRUSTED_PROXY_IPS=${TRUSTED_PROXY_IPS:-172.31.240.0/24}
+      - TRUSTED_PROXY_MARK=${TRUSTED_PROXY_MARK:?TRUSTED_PROXY_MARK required (generate with deploy/install-nginx-grape-gateway.sh or set it in .env)}
       - GRAPE_MODE=${GRAPE_MODE:-single}
       - DEVOPS_DB_BACKEND=${DEVOPS_DB_BACKEND:-sqlite}
       # 留空 = 由 db.schema_mode_enabled() 按后端默认决定（SQLite 关闭前缀、MySQL 开启）。
@@ -210,13 +222,17 @@ services:
       dockerfile: deploy/Dockerfile
     command:
       ["uvicorn", "src.api.grape_insight_server:app", "--host", "0.0.0.0", "--port", "38083",
-       "--proxy-headers", "--forwarded-allow-ips=*"]
+       "--no-proxy-headers"]
     container_name: grape-insight-server
+    networks:
+      - grape-net
     environment:
       - TZ=Asia/Shanghai
       - JWT_SECRET=${JWT_SECRET:?JWT_SECRET required}
       - GRAPE_AUTO_DETECT_URL=false
       - GRAPE_PROCESS_ROLE=insight
+      - TRUSTED_PROXY_IPS=${TRUSTED_PROXY_IPS:-172.31.240.0/24}
+      - TRUSTED_PROXY_MARK=${TRUSTED_PROXY_MARK:?TRUSTED_PROXY_MARK required (generate with deploy/install-nginx-grape-gateway.sh or set it in .env)}
       - GRAPE_MODE=${GRAPE_MODE:-single}
       - DEVOPS_DB_BACKEND=${DEVOPS_DB_BACKEND:-sqlite}
       # 留空 = 由 db.schema_mode_enabled() 按后端默认决定（SQLite 关闭前缀、MySQL 开启）。
@@ -241,6 +257,10 @@ services:
   nginx:
     image: nginx:1.27-alpine
     container_name: grape-nginx
+    networks:
+      - grape-net
+    environment:
+      - TRUSTED_PROXY_MARK=${TRUSTED_PROXY_MARK:?TRUSTED_PROXY_MARK required (generate with deploy/install-nginx-grape-gateway.sh or set it in .env)}
     depends_on:
       - grape-server
       - grape-event-server
@@ -263,6 +283,7 @@ services:
       # 的自动 include，产生重复 upstream / 重复 listen 冲突。
       - ./nginx-grape-upstream.inc:/etc/nginx/conf.d/nginx-grape-upstream.inc:ro
       - ./nginx-grape-upstream-keepalive.inc:/etc/nginx/conf.d/nginx-grape-upstream-keepalive.inc:ro
+      - ./nginx-grape-proxy-mark.inc.template:/etc/nginx/templates/nginx-grape-proxy-mark.inc.template:ro
     restart: unless-stopped
     # Issue #3847：给 SIGTERM 排空留出窗口（与 systemd TimeoutStopSec=45 对齐）
     stop_grace_period: 45s
@@ -294,6 +315,13 @@ services:
     logging: *default-logging
     command:
       ["run", "--storage.path=/var/lib/alloy/data", "/etc/alloy/config.alloy"]
+
+networks:
+  grape-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.31.240.0/24
 
 volumes:
   grape-data:
