@@ -40,6 +40,7 @@ from src.domains.runtime.task_access import (
     ensure_task_user_access, load_user_visibility, task_visible,
 )
 from src.domains.runtime.engine.health import apply_runtime_state, parse_dt
+from src.domains.runtime.db_read import runtime_read
 
 _PROBE_SPAWN_FAIL_TRIP = max(1, int(os.environ.get("RUNTIME_PROBE_SPAWN_FAIL_TRIP", "50")))
 
@@ -5109,8 +5110,7 @@ def _task_provider_context(task_id: str) -> dict:
     if not str(task_id or "").strip():
         return {}
     try:
-        with db_lock:
-            c = db.cursor()
+        with runtime_read(db) as c:
             c.execute("SELECT t.issue_id, t.repo_key, t.runtime_id, r.provider_id "
                       "FROM agent_tasks t LEFT JOIN agent_runtimes r ON r.id=t.runtime_id "
                       "WHERE t.id=?", (str(task_id),))
