@@ -1,6 +1,11 @@
 import hmac
+import ipaddress
+import os
+import subprocess
+from pathlib import Path
 
 import pytest
+import yaml
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import PlainTextResponse
 from fastapi.testclient import TestClient
@@ -144,3 +149,95 @@ class TestAuthzFailClosed:
         require_service(_req("127.0.0.1"))
         with pytest.raises(HTTPException):
             require_service(_req("198.51.100.7", {"X-Forwarded-For": "127.0.0.1"}))
+
+ROOT = Path(__file__).resolve().parents[2]
+APP_SERVICES = (
+    "grape-server",
+    "grape-event-server",
+    "grape-worker-server",
+    "grape-insight-server",
+)
+
+
+class TestComposeProxyTrustDefaults:
+    def _compose(self):
+        return yaml.safe_load((ROOT / "deploy" / "docker-compose.yml").read_text(encoding="utf-8"))
+
+    def test_compose_fixes_subnet_and_nginx_address_outside_loopback(self):
+        compose = self._compose()
+        subnet = compose["networks"]["grape"]["ipam"]["config"][0]["subnet"]
+        nginx_ip = compose["services"]["nginx"]["networks"]["grape"]["ipv4_address"]
+        network = ipaddress.ip_network(subnet)
+        assert ipaddress.ip_address(nginx_ip) in network
+        assert not ipaddress.ip_address(nginx_ip).is_loopback
+
+    def test_app_services_default_trust_only_fixed_nginx_proxy(self):
+        compose = self._compose()
+        nginx_ip = compose["services"]["nginx"]["networks"]["grape"]["ipv4_address"]
+        for svc in APP_SERVICES:
+            service = compose["services"][svc]
+            assert "grape" in service["networks"]
+            cmd = " ".join(service["command"])
+            assert f"--forwarded-allow-ips=${{GRAPE_FORWARDED_ALLOW_IPS:-{nginx_ip}}}" in cmd
+            assert "--forwarded-allow-ips=${GRAPE_FORWARDED_ALLOW_IPS:-127.0.0.1}" not in cmd
+
+
+class TestSingleContainerProxyTrustDefaults:
+    def _dockerfile(self):
+        return (ROOT / "deploy" / "Dockerfile").read_text(encoding="utf-8")
+
+    def test_dockerfile_has_no_wildcard_forwarded_allow_ips(self):
+        text = self._dockerfile()
+        cmd_line = next(line for line in text.splitlines() if line.startswith("CMD "))
+        assert "--proxy-headers" in cmd_line
+        assert "--forwarded-allow-ips" not in cmd_line
+        assert "--forwarded-allow-ips=*" not in text
+
+    def _run_entrypoint(self, tmp_path, extra_args=(), env_overrides=None):
+        env = {
+            "PATH": os.environ["PATH"],
+            "HOME": str(tmp_path / "home"),
+            "GRAPE_HOSTED_BOOTSTRAP": "0",
+        }
+        env.update({k: str(v) for k, v in (env_overrides or {}).items()})
+        entrypoint = ROOT / "deploy" / "hosted" / "entrypoint.sh"
+        return subprocess.run(
+            [
+                "bash",
+                str(entrypoint),
+                "bash",
+                "-c",
+                'printf "%s\\n" "$@"',
+                "_",
+                "uvicorn",
+                "src.api.main:app",
+                "--proxy-headers",
+                *extra_args,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def test_entrypoint_expands_default_proxy_source(self, tmp_path):
+        proc = self._run_entrypoint(tmp_path)
+        assert proc.returncode == 0, proc.stderr
+        args = proc.stdout.split()
+        assert args[args.index("--forwarded-allow-ips") + 1] == "127.0.0.1"
+
+    def test_entrypoint_honors_controlled_env_override(self, tmp_path):
+        proc = self._run_entrypoint(tmp_path, env_overrides={"GRAPE_FORWARDED_ALLOW_IPS": "172.28.250.10"})
+        assert proc.returncode == 0, proc.stderr
+        args = proc.stdout.split()
+        assert args[args.index("--forwarded-allow-ips") + 1] == "172.28.250.10"
+
+    def test_entrypoint_does_not_duplicate_explicit_proxy_source(self, tmp_path):
+        proc = self._run_entrypoint(
+            tmp_path,
+            extra_args=("--forwarded-allow-ips=198.51.100.5",),
+        )
+        assert proc.returncode == 0, proc.stderr
+        args = proc.stdout.split()
+        assert sum(a.startswith("--forwarded-allow-ips") for a in args) == 1
+        assert "--forwarded-allow-ips=198.51.100.5" in args

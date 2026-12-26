@@ -10,6 +10,18 @@
 # 然后交回原始 CMD。
 set -eu
 
+_HAS_PROXY_HEADERS=0
+_HAS_FORWARDED_ALLOW_IPS=0
+for _arg in "$@"; do
+  case "$_arg" in
+    --proxy-headers) _HAS_PROXY_HEADERS=1 ;;
+    --forwarded-allow-ips|--forwarded-allow-ips=*) _HAS_FORWARDED_ALLOW_IPS=1 ;;
+  esac
+done
+if [ "$_HAS_PROXY_HEADERS" = "1" ] && [ "$_HAS_FORWARDED_ALLOW_IPS" = "0" ]; then
+  set -- "$@" --forwarded-allow-ips "${GRAPE_FORWARDED_ALLOW_IPS:-127.0.0.1}"
+fi
+
 # 托管引导默认惰性：1 = 总是执行，0 = 从不，未设置 = 自动探测。
 # 自动探测只看「平台信号」（平台注入的域名 / PUBLIC_DOMAIN / SERVER_BASE_URL），
 # **不看 LLM_API_KEY**：自建用户为了跑任务必然要设 LLM_API_KEY，若据此判定托管，

@@ -582,7 +582,7 @@ proxy_set_header X-Forwarded-For $remote_addr;   # 覆盖，不要用 $proxy_add
 `nginx-grape-four-process.conf` / `nginx-grape-compose.conf`）已统一为覆盖式。
 
 **部署次序（不可颠倒）**：先刷新上述 nginx 配置并 `nginx -t && nginx -s reload`，
-**再**发布应用。反序发布期间，旧配置的 `$proxy_add_x_forwarded_for` 配合
+**再**发布应用。反序发布期间，旧配置的 `$proxy_add_x_forwarded_for` 配合旧镜像
 uvicorn `--forwarded-allow-ips=*` 会让 `request.client.host` 仍取客户端可伪造的
 XFF 首段，C1 的伪造面在短窗口内回归。
 
@@ -590,8 +590,13 @@ XFF 首段，C1 的伪造面在短窗口内回归。
 - `grep -n 'X-Forwarded-For' /etc/nginx/conf.d/grape*.conf` 结果均为 `$remote_addr`
   （无 `$proxy_add_x_forwarded_for`）；
 - 同机 nginx + worker 为默认安全形态；分容器/跨机部署须在 `.env` 显式设置
-  `TRUSTED_PROXY_IPS=<代理地址,...>`，否则应用只信 TCP 对端（容器网关地址），
+  `TRUSTED_PROXY_IPS=<代理地址,...>` 与 `GRAPE_FORWARDED_ALLOW_IPS=<代理地址,网段,...>`，
+  否则应用只信 TCP 对端（容器网关地址），
   预算键退化为网关 IP（限流仍生效但会按出口聚合）。
+- `deploy/docker-compose.yml` 已固定编排子网 `172.28.250.0/24` 并把 nginx 固定为
+  `172.28.250.10`，四个应用服务默认只信任该代理地址；单容器 `deploy/Dockerfile`
+  不写通配，由 `deploy/hosted/entrypoint.sh` 按 `GRAPE_FORWARDED_ALLOW_IPS` 展开
+  （默认 `127.0.0.1`）。
 
 ## 网关通用防护：per-IP 限流 + 扫描特征直拦 + 4xx 降噪（Issue #4181）
 
