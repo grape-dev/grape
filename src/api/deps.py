@@ -661,6 +661,25 @@ def _api_key_must_own_repo(user: dict, repo_key: str) -> None:
     raise _api_key_repo_denied()
 
 
+def user_manages_repo(uid: str, repo_key: str) -> bool:
+    """该用户是否托管/可操作指定仓库（`managed_repos` 归属判定，单一事实源）。
+
+    归属比对（平台前缀候选集、大小写不敏感）只在这里实现一次；用户级凭据入口
+    与 `check_repo_access` 共用。查询异常 fail-closed 返回 False（宁拒勿放）。
+    """
+    uid = str(uid or "").strip()
+    if not uid or not repo_key:
+        return False
+    try:
+        from src.kernel.repo_key import to_repo_key, repo_key_candidates, repo_key_casefold
+        rk = to_repo_key(repo_key)
+        candidates = {repo_key_casefold(c) for c in repo_key_candidates(rk)}
+        return any(repo_key_casefold(r["repo_key"]) in candidates
+                   for r in user_db.get_managed_repos(uid))
+    except Exception:  # noqa: BLE001 - 安全门 A：归属查询异常按无归属处理（宁拒勿放）
+        return False
+
+
 def check_repo_access(user: dict, repo_key: str) -> None:
     auth_type = user.get("auth_type", "jwt")
     if is_worker_session(user):

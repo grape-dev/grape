@@ -1,4 +1,5 @@
 from src.kernel.audit.decorators import audited
+from src.kernel.subgroup_routing import add_subgroup_routes
 
 import os
 
@@ -24,8 +25,8 @@ from src.api.auth_caps import (REPO_SESSION, REVIEW_ACTION, TAKEOVER,
                                 session_can_write_repo)
 
 from src.api.deps import (get_current_user_or_api_key, get_user_or_none,
-                          guard_repo_read, check_repo_write_access,
-                          require_no_session_token, require_org_member)
+                          require_no_session_token, require_no_session_token_or_admin, require_org_member,
+                          guard_repo_read, check_repo_write_access)
 from src.api.pipeline_constants import DISPATCHABLE_AGENTS as _DEV_OPS_AGENTS
 
 from src.kernel.config import log
@@ -36,8 +37,8 @@ from src.kernel.id_gen import uuid7_str
 from src.kernel.issue_ident import (
     native_issue_number, normalize_issue_ident, is_actionable_issue_number,
     is_synthetic_card_ident, synthetic_card_kind,
-)
-from src.kernel.subgroup_routing import add_subgroup_routes
+)  # Issue #3055
+from src.domains.runtime.text_integrity import assert_text_integrity
 
 
 _issues_write_total = None
@@ -3907,6 +3908,7 @@ def get_issue_pipeline_by_id(issue_id: int, user: dict = Depends(require_no_sess
         "issue_task_status": _biz_status,
         "review_status": derive_review_status(_biz_stage, _biz_status),
         "sre_result": _sre_result,
+        "segments": _pipeline_readout([repo_key], str(issue_number), events)["segments"],
     }
     _issue_state = _issue_native_state(repo_key, issue_number)
     attach_stall_state(_out, events, _biz_stage, _biz_status, issue_state=_issue_state)
@@ -4205,12 +4207,10 @@ def get_issue_clarifications(issue_id: int, user: dict = Depends(require_no_sess
 
 @router.post("/{issue_id}/awaiting-input", operation_id="issues_awaiting-input",
              summary="Agent declares issue awaiting-input (待澄清)",
-             description="vod/issue agent (or any agent_type in the issue's bound scene nodes, Issue #655) explicitly declares this issue needs user input: atomically moves active/processing/pending_review -> awaiting-input, writes the clarification questions to the task conversation and sends a static Feishu card. Session-only (tk_), repo scope must match the issue. Colocated with issues clarify (user reply) / issues clarifications (history). Idempotent when already awaiting_input: 200 ok:true changed:false reason=already_awaiting_input. Non-transitionable states fail distinguishably with 409 ok:false: reason=terminal_status for completed/cancelled, reason=not_transitionable for other states (e.g. failed). The failing branch echoes current_status, lists allowed_transitions derived from the transition matrix (including the processing landing of the terminal reopen/resume channel), and gives a reason-specific next_action (failed->`grape issues reactivate`, completed->`grape issues reopen`, cancelled->`grape issues resume`) with no side effects (status unchanged, no conversation write, no card). reopen/resume are user/maintainer-only and cannot be called by a session token. Parameter/data failures never report success: missing repo/issue -> 400, unknown issue -> 404, internal error -> 500.",
+             description="vod/issue agent (or any agent_type in the issue's bound scene nodes, Issue #655) explicitly declares this issue needs user input: atomically moves active/processing/failed -> awaiting-input (failed -> awaiting_input per Issue #7539), writes the clarification questions to the task conversation and sends a static Feishu card. Session-only (tk_), repo scope must match the issue. Colocated with issues clarify (user reply) / issues clarifications (history). Idempotent when already awaiting_input: 200 ok:true changed:false reason=already_awaiting_input. Non-transitionable states fail distinguishably with 409 ok:false: reason=terminal_status for completed/cancelled, reason=not_transitionable for other states (e.g. pending_review); detail echoes current_status, includes an executable suggestion with command and args plus required_scope (session_only for tk_-usable commands, user_only for reopen/resume); the failing branch has no side effects (status unchanged, no conversation write, no card). Internal transition errors return 500 with ok:false and never report success.",
              responses={
-                 200: {"description": "ok:true; changed:true status=awaiting_input on real transition, or changed:false reason=already_awaiting_input when idempotently already waiting."},
-                 400: {"description": "missing repo scope/issue number, no transition attempted"},
-                 404: {"description": "issue card or VCS issue does not exist"},
-                 409: {"description": "ok:false; reason=terminal_status|not_transitionable, current_status echoes the real status; allowed_transitions lists the target statuses reachable from current_status, derived from the transition matrix plus the processing landing of the terminal reopen/resume channel; next_action gives the reason-specific command (reactivate for session callers, reopen/resume for user/maintainer); no side effects (status unchanged, no conversation write, no card).",
+                 200: {"description": "ok:true; changed:true status=awaiting_input on real transition (including failed -> awaiting_input), or changed:false reason=already_awaiting_input when idempotently already waiting."},
+                 409: {"description": "ok:false; reason=terminal_status|not_transitionable, current_status echoes the real status; detail includes an executable suggestion and required_scope (session_only for tk_-usable commands, user_only for reopen/resume); no side effects (status unchanged, no conversation write, no card).",
                        "content": {"application/json": {"schema": {
                            "type": "object",
                            "properties": {"detail": {
@@ -4237,25 +4237,14 @@ async def issue_awaiting_input(issue_id: int, body: TaskAwaitingInputBody,
 
     questions = str(body.questions or "").strip()
     if not questions:
-        raise HTTPException(status_code=400, detail={
-            "code": 400,
-            "message": "questions 必填（本次需澄清的问题）",
-            "example": {"questions": ["问题1", "问题2"]},
-            "example_string": {"questions": "问题1；问题2"},
-        })
-    if not is_worker_session(user):
-        raise HTTPException(status_code=403, detail={"code": 403, "message": "仅会话 token（tk_）可调用（Agent 执行期声明待澄清）"})
-    session_repo = user.get("repo_key") or ""
-    session_agent = user.get("agent_type") or ""
-    if not session_repo:
-        raise HTTPException(status_code=403, detail={"code": 403, "message": "会话 token 缺少仓库作用域"})
-    if session_agent not in ("vod", "issue"):
-        raise HTTPException(status_code=403, detail={"code": 403, "message": f"agent_type={session_agent} 不在本接口范围（仅 vod/issue 可声明待澄清）"})
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "questions 必填（本次需澄清的问题）"})
+    session_repo, session_agent = _require_worker_session_scope(
+        user, action_label="声明待澄清")
 
     with _dl:
         c = _rt_db.cursor()
-        c.execute("SELECT id, repo_key, issue_number, assignee, user_id, title, status FROM issue WHERE id=?",
-                  (issue_id,))
+        c.execute("SELECT id, repo_key, issue_number, assignee, user_id, title, status, scene_id "
+                  "FROM issue WHERE id=?", (issue_id,))
         irow = c.fetchone()
     if not irow:
         _fb_num = native_issue_number(getattr(body, "issue_number", 0) or 0)
@@ -4295,33 +4284,175 @@ async def issue_awaiting_input(issue_id: int, body: TaskAwaitingInputBody,
                         "卡片缺行时可在 body 附 issue_number（GitCode 侧编号）触发兜底补建（Issue #667）"})
     issue_card_id, repo_key, issue_number = irow[0], irow[1] or "", irow[2] or 0
     cur_status = irow[6] or ""
-    from src.kernel.repo_key import to_repo_key
-    if to_repo_key(repo_key) != to_repo_key(session_repo):
-        raise HTTPException(status_code=403, detail={"code": 403, "message": "仓库作用域不匹配"})
+    scene_id = irow[7] or ""
+    _require_issue_agent_scope(session_repo, session_agent, repo_key, scene_id,
+                               action_label="声明待澄清")
 
-    result = declare_issue_awaiting_input(repo_key, issue_number, questions, notify=True,
-                                          issue_id=issue_card_id)
+    # Issue #5454 复审：等待态迁移只保留一份实现，路由与流水线失败收口
+    # 共用 issues_center.declare_issue_awaiting_input（含会话 id 补齐与卡片通知）。
+    result = declare_issue_awaiting_input(
+        repo_key, issue_number, questions, notify=True, issue_id=issue_card_id,
+        actor=session_agent, reason=(getattr(body, "reason", "") or "").strip())
     reason = result.get("reason") or ""
     current_status = result.get("current_status") or (result.get("status") or cur_status)
-    _raise_transition_reason_error(reason, "声明待澄清")
+    _raise_transition_failure(reason, issue_card_id=issue_card_id,
+                              message_prefix="不可置 awaiting-input")
     if reason in ("terminal_status", "not_transitionable"):
-        if "processing" in issue_transition_targets(current_status):
-            _next = f"grape issues reactivate --issue_id {issue_card_id}"
-            _message = (f"当前状态 {current_status or '未知'} 不可置 awaiting-input；"
-                        "需先重新激活任务后再声明待澄清")
-            _suggestion = ("failed 等可先经 `grape issues reactivate` 或流水线重派"
-                           "重新激活任务")
-        else:
-            _next = ""
-            _message = f"当前状态 {current_status or '未知'} 不可置 awaiting-input"
-            _suggestion = "该状态没有可用的迁移通道，请确认 Issue 当前状态后再处理"
-        raise _issue_transition_conflict(
-            reason, current_status, issue_card_id, _next, _message, _suggestion)
+        # 不可迁移态：无副作用（状态不变、未写会话、未发卡片），显式 409 供调用方判别。
+        suggestion, required_scope = _issue_recovery_guidance(issue_card_id, current_status)
+        from src.domains.runtime.issues_center import issue_transition_targets
+        raise HTTPException(status_code=409, detail={
+            "code": 409,
+            "ok": False,
+            "reason": reason,
+            "current_status": current_status,
+            "allowed_transitions": list(issue_transition_targets(current_status)),
+            "next_action": suggestion,
+            "required_scope": required_scope,
+            "message": _transition_rejected_message(
+                current_status, "不可置 awaiting-input", required_scope),
+            "suggestion": suggestion,
+        })
     log.info(f"Issue awaiting-input: {repo_key}/#{issue_number} -> {result.get('status') or 'awaiting_input'} "
              f"issue={issue_card_id} changed={result.get('changed')} reason={reason or 'ok'} "
              f"(agent={session_agent}, questions={questions[:60]})")
     return {"ok": True, "issue_id": issue_card_id,
             "status": result.get("status") or "awaiting_input",
+            "changed": bool(result.get("changed")),
+            "reason": reason}
+
+
+def _require_worker_session_scope(user: dict, *, action_label: str) -> tuple[str, str]:
+    """校验会话 token（tk_）与仓库作用域，返回 (repo_key, agent_type)。"""
+    if not is_worker_session(user):
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "message": f"仅会话 token（tk_）可调用（{action_label}）"})
+    session_repo = user.get("repo_key") or ""
+    if not session_repo:
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "message": "会话 token 缺少仓库作用域"})
+    return session_repo, user.get("agent_type") or ""
+
+
+def _require_issue_agent_scope(session_repo: str, session_agent: str,
+                               repo_key: str, scene_id: str, *,
+                               action_label: str) -> None:
+    """需求仓库作用域与绑定场景节点 agent_type 放行校验（awaiting-input/reactivate 共用）。"""
+    from src.kernel.repo_key import to_repo_key
+    if to_repo_key(repo_key) != to_repo_key(session_repo):
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "message": "仓库作用域不匹配"})
+    if session_agent not in ("vod", "issue") and session_agent not in _scene_agent_allowlist(repo_key, scene_id):
+        raise HTTPException(status_code=403, detail={
+            "code": 403,
+            "message": f"agent_type={session_agent} 不在该需求绑定场景节点（仅 vod/issue 或场景节点可{action_label}）"})
+
+
+def _issue_recovery_guidance(issue_card_id: int, current_status: str) -> tuple[str, str]:
+    """409 恢复指引：返回（可直接执行的纯命令参数, 所需调用身份）。"""
+    if current_status == "failed":
+        return (f"grape issues reactivate --issue_id {issue_card_id} "
+                f"--json '{{\"reason\":\"retry awaiting-input after reactivate\"}}'",
+                "session_only")
+    if current_status == "pending_review":
+        return (f"grape issues review-reject --issue_id {issue_card_id} "
+                f"--json '{{\"target\":\"awaiting_input\",\"reason\":\"move to awaiting_input\"}}'",
+                "session_only")
+    if current_status == "completed":
+        return f"grape issues reopen --issue_id {issue_card_id}", "user_only"
+    if current_status == "cancelled":
+        return f"grape issues resume --issue_id {issue_card_id}", "user_only"
+    return f"grape issues status get --issue_id {issue_card_id}", "dual"
+
+
+def _transition_rejected_message(current_status: str, action: str, required_scope: str) -> str:
+    """构造不可迁移 409 的 message，明确会话 token 是否可执行恢复命令。"""
+    base = f"当前状态 {current_status or '未知'} {action}"
+    if "awaiting-input" in action:
+        base += "；需先重新激活/恢复后再声明待澄清"
+    if required_scope == "user_only":
+        return f"{base}；恢复命令需用户/维护者 token（grape_/JWT），tk_ 会话不可执行"
+    return f"{base}；可在会话内按 suggestion 执行恢复"
+
+
+def _raise_transition_failure(reason: str, *, issue_card_id: int, message_prefix: str) -> None:
+    """把状态迁移的异常/缺失分支收口为非成功 HTTP 响应（Issue #7539）。"""
+    if reason == "error":
+        raise HTTPException(status_code=500, detail={
+            "code": 500,
+            "ok": False,
+            "reason": "error",
+            "message": f"需求状态迁移内部错误，未改变状态（{message_prefix}）",
+        })
+    if reason == "issue_not_found":
+        raise HTTPException(status_code=404, detail={
+            "code": 404,
+            "reason": "issue_not_found",
+            "message": f"需求不存在（issue_id={issue_card_id}）",
+        })
+    if reason == "missing_repo_or_issue":
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "ok": False,
+            "reason": "missing_repo_or_issue",
+            "message": "缺少 repo/issue 标识，未执行状态迁移",
+        })
+
+
+class _IssueReactivateBody(BaseModel):
+    reason: str = ""
+
+
+@router.post("/{issue_id}/recover-failed", operation_id="issues_recover_failed",
+             summary="Agent reactivates failed issue (失败自动恢复为处理中)",
+             description="Issue #7539: session-only (tk_) recovery entry for a failed requirement: atomically moves failed -> processing without dispatching, clearing stage/owner_agent and completed_* fields, reusing awaiting-input's session scope check (repo must match the issue, agent_type is vod/issue or belongs to the issue's bound scene nodes). Writes an admin_action audit event with prev_status/actor/reason. Idempotent: already active/processing returns ok:true changed:false with reason=already_processing|already_active and no duplicate event; completed/cancelled return 409 reason=terminal_status; other states return 409 reason=not_transitionable, both with an executable suggestion and required_scope (user_only for reopen/resume, session_only for session-usable commands). Internal transition errors return 500 with ok:false and never report success.")
+async def issue_reactivate(issue_id: int, body: _IssueReactivateBody | None = None,
+                           user: dict = Depends(get_current_user_or_api_key)):
+    from src.domains.runtime.issues_center import reactivate_issue_from_failed
+    from src.kernel.session_manager import db_lock as _dl
+
+    session_repo, session_agent = _require_worker_session_scope(
+        user, action_label="恢复失败任务")
+
+    with _dl:
+        c = _rt_db.cursor()
+        c.execute("SELECT id, repo_key, issue_number, status, scene_id FROM issue WHERE id=?",
+                  (issue_id,))
+        irow = c.fetchone()
+    if not irow:
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "reason": "issue_not_found",
+            "message": f"需求不存在（issue_id={issue_id}）",
+            "suggestion": "确认需求卡片 id（GRAPE_ISSUE_ID）；可用 grape issues detail --json-out 取 id"})
+    issue_card_id, repo_key, issue_number = irow[0], irow[1] or "", irow[2] or 0
+    cur_status, scene_id = irow[3] or "", irow[4] or ""
+    _require_issue_agent_scope(session_repo, session_agent, repo_key, scene_id,
+                               action_label="调用 reactivate")
+
+    result = reactivate_issue_from_failed(
+        repo_key, issue_number, issue_id=issue_card_id,
+        actor=session_agent, reason=((body.reason if body else "") or "").strip())
+    reason = result.get("reason") or ""
+    current_status = result.get("current_status") or (result.get("status") or cur_status)
+    _raise_transition_failure(reason, issue_card_id=issue_card_id,
+                              message_prefix="不可 reactivate（仅 failed 可恢复为 processing）")
+    if reason in ("terminal_status", "not_transitionable"):
+        suggestion, required_scope = _issue_recovery_guidance(issue_card_id, current_status)
+        raise HTTPException(status_code=409, detail={
+            "code": 409,
+            "ok": False,
+            "reason": reason,
+            "current_status": current_status,
+            "required_scope": required_scope,
+            "message": _transition_rejected_message(
+                current_status, "不可 reactivate（仅 failed 可恢复为 processing）", required_scope),
+            "suggestion": suggestion,
+        })
+    log.info(f"Issue reactivate: {repo_key}/#{issue_number} issue={issue_card_id} "
+             f"changed={result.get('changed')} status={result.get('status')} "
+             f"reason={reason or 'ok'} (agent={session_agent})")
+    return {"ok": True, "issue_id": issue_card_id,
+            "status": result.get("status") or current_status,
             "changed": bool(result.get("changed")),
             "reason": reason}
 
@@ -5045,10 +5176,22 @@ def list_issue_attachments(issue_id: int, user: dict = Depends(get_current_user_
         attachments.extend(_attach_list(owner, rname, dir_name))
     return {"attachments": attachments}
 
-@router.get("/{owner}/{repo}/comment-attachments/proxy", include_in_schema=False)
+@router.get("/{owner}/{repo}/comment-attachments/proxy",
+            operation_id="proxy_comment_attachment",
+            summary="Proxy a comment attachment",
+            description="Read-only proxy for GitCode user attachments referenced in issue comments. "
+                        "Allowed with a valid short-TTL signature for the URL, or with an "
+                        "authenticated user who can access the repository. Responses force an "
+                        "attachment download with nosniff and no-store.")
 def proxy_comment_attachment(owner: str, repo: str, url: str = "",
                              exp: str = "", sig: str = "",
                              user: dict | None = Depends(get_user_or_none)):
+    """Issue #5316：评论附件转存失败时的平台只读代理（白名单域名）。
+
+    访问控制（Issue #5316 QA Standards#1）：短 TTL 签名（Agent 侧只读临时地址）**或**
+    已认证用户 + 该 repo 访问权限（用户侧）。响应强制 attachment + nosniff + 固定
+    ``application/octet-stream``，杜绝跨仓 IDOR 与平台域 XSS。
+    """
     from fastapi.responses import Response
     from src.domains.runtime.vcs.api_client import (
         _USER_ATTACHMENT_URL_PREFIX, _download_user_attachment_file,
@@ -5106,16 +5249,24 @@ def delete_issue_attachment(issue_id: int, filename: str, user: dict = Depends(r
         return {"ok": True, "message": "已删除"}
     raise HTTPException(status_code=404, detail={"code": 404, "message": "附件不存在"})
 
-@router.post("/attachments/pre-upload", include_in_schema=False)
+@router.post("/attachments/pre-upload",
+             operation_id="pre_upload_attachment",
+             summary="Pre-upload an issue attachment",
+             description="Uploads a temporary attachment into the repository pending directory "
+                         "before an issue is created. Requires a user-level credential and access "
+                         "to the target repository; return safe_name when creating the issue.")
 @audited
 async def pre_upload_attachment(file: UploadFile = File(...),
                                 repo_key: str = "",
                                 user: dict = Depends(require_no_session_token)):
+    """创建 Issue 前的临时附件上传。文件存到 pending 目录，创建时按 safe_name 列表精确关联。"""
+    from src.domains.runtime.routes.repo_access import require_repo_access
     from src.domains.runtime.routes.tasks import _attach_save, _ATTACH_ALL_EXTS, _ATTACH_MAX_SIZE
     from src.kernel.repo_key import to_repo_key, split_owner_repo
     rk = to_repo_key(repo_key)
     if not rk:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "repo_key 必填"})
+    require_repo_access(user, rk)
     owner, rname = split_owner_repo(rk)
     original_name = file.filename or "unnamed"
     ext = os.path.splitext(original_name)[1].lower()
@@ -5128,20 +5279,42 @@ async def pre_upload_attachment(file: UploadFile = File(...),
     safe_name = f"{uuid.uuid4().hex}{ext}"
     url = _attach_save(owner, rname, "pending", safe_name, content)
     log.info(f"Pre-upload attachment: file={original_name} -> {safe_name} ({len(content)} bytes)")
+    try:
+        from src.domains.mgmt.public import log_audit
+        log_audit("issue_attachment_pre_uploaded", operator_id=user.get("id") or 0,
+                  detail={"repo_key": rk, "safe_name": safe_name,
+                          "original_name": original_name, "size": len(content)})
+    except Exception as _ae:
+        log.warning(f"issue_attachment_pre_uploaded audit failed: {_ae}")
     return {"url": url, "filename": original_name, "safe_name": safe_name, "size": len(content)}
 
-@router.delete("/attachments/pre-upload/{filename}", include_in_schema=False)
+@router.delete("/attachments/pre-upload/{filename}",
+               operation_id="pre_delete_attachment",
+               summary="Delete a pre-uploaded issue attachment",
+               description="Deletes a temporary attachment from the repository pending directory. "
+                           "Requires a user-level credential and access to the target repository.")
 @audited
 def pre_delete_attachment(filename: str, repo_key: str = "",
                           user: dict = Depends(require_no_session_token)):
+    """删除 pending 里的临时附件。"""
+    from src.domains.runtime.routes.repo_access import require_repo_access
     from src.domains.runtime.routes.tasks import _attach_delete
     from src.kernel.repo_key import to_repo_key, split_owner_repo
     import re
     if not re.match(r'^[0-9a-f]{32}\.\w+$', filename):
         raise HTTPException(status_code=400, detail={"code": 400, "message": "非法文件名"})
     rk = to_repo_key(repo_key)
+    if not rk:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": "repo_key 必填"})
+    require_repo_access(user, rk)
     owner, rname = split_owner_repo(rk)
     if _attach_delete(owner, rname, "pending", filename):
+        try:
+            from src.domains.mgmt.public import log_audit
+            log_audit("issue_attachment_pre_deleted", operator_id=user.get("id") or 0,
+                      detail={"repo_key": rk, "filename": filename})
+        except Exception as _ae:
+            log.warning(f"issue_attachment_pre_deleted audit failed: {_ae}")
         return {"ok": True, "message": "已删除"}
     raise HTTPException(status_code=404, detail={"code": 404, "message": "附件不存在"})
 
@@ -5506,6 +5679,117 @@ def _cached_repo_list(ttl: float = 5.0):
         return wrapper
     return deco
 
+
+# ── Issue #627：已完成需求的生产续接（发布）子单 ──────────────────────────────
+# 依赖 issues_center.create_release_subissue 与 session_store.list_release_subissues。
+from pydantic import Field as _Field
+
+def _ensure_repo_visibility(user: dict, repo_key: str, owner_uid="") -> None:
+    """发布子单读写前的可见性门（Issue #5251-SEC）。
+
+    平台管理员、需求本人、目标仓托管成员放行；user_id=0 行不得只凭登录态被非成员读写。
+    """
+    if (user or {}).get("is_platform_admin"):
+        return
+    if str(owner_uid or "") not in ("", "0") and str(owner_uid) == str(user.get("id")):
+        return
+    from src.domains.runtime.routes.repo_access import require_repo_access
+    require_repo_access(user, repo_key)
+
+
+class _ProductionReleaseBody(BaseModel):
+    candidate_sha: str = ""
+    target_env: str = ""
+    # PR #799 R3：与 target_env（≤64）宽严一致，验收证据引用限长（防超大 payload 直接落库）
+    evidence_ref: str = _Field(default="", max_length=512)
+    approved_at: str = ""
+
+@router.post("/{issue_id}/production-release", operation_id="issues_production_release",
+             summary="Create production release task for a completed issue (Issue #627)",
+             description="User-authorized production continuation (release) entry for done/completed "
+                         "issues: creates a unique release task bound to (issue, repo, full candidate "
+                         "SHA, acceptance evidence, target env, approval source), then dispatches a "
+                         "controlled sre a2a_event carrying the binding context. Validation chain: "
+                         "auth -> terminal-state -> SRE acceptance -> candidate consistency -> target "
+                         "env -> approval TTL -> uniqueness. Rejections preserve original acceptance "
+                         "evidence (zero writes on reject paths). Result is backfilled separately "
+                         "(deployed_success / deploy_failed / not_executed) — stage completed never "
+                         "implies release success. Does NOT modify _TASK_STATUS_FLOWS terminal "
+                         "semantics (bypass model). User-only: session token (tk_) -> 403.")
+@audited
+def create_production_release_endpoint(issue_id: int, body: _ProductionReleaseBody,
+                                       user: dict = Depends(require_no_session_token_or_admin)):
+    """Issue #627: 已完成需求的生产续接（发布）子单入口（用户身份授权，方案 C）。
+
+    创建「发布子单」（复用现有子任务机制：parent_issue_id + is_subtask_mode=1，绑定
+    repo/候选SHA/目标环境/验收引用，parent=本需求），子单 stage=sre 直通标准流水线
+    到 sre 执行部署，子单终态 release_result 即发布结果三分支；零状态机改动、零平行表。
+
+    PR #799 R4 保留：本端点为同步 def（FastAPI 自动调度线程池执行）——派发链路
+    （a2a_endpoint，60s 超时）不再阻塞事件循环，派发慢时全站 API 不受影响。
+    """
+    from src.domains.runtime.issues_center import create_release_subissue, ProductionReleaseError
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = _rt_db.cursor()
+        c.execute("SELECT repo_key, issue_number, user_id, status FROM issue WHERE id=? "
+                  "AND (user_id=? OR user_id=0)", (issue_id, user["id"]))
+        row = c.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
+    _repo_key, _issue_num, _owner_uid, _status = row[0], row[1], row[2], row[3]
+    _ensure_repo_visibility(user, _repo_key, _owner_uid)
+    # 平台建单 token：优先仓库 bot token，其次用户 GitCode token（测试环境可为空，由建单失败兜底）
+    _api_token = ""
+    try:
+        from src.domains.mgmt.public import get_repo_token_with_refresh  # 跨域走 owner public
+        _api_token = get_repo_token_with_refresh(_repo_key) or ""
+    except Exception:
+        _api_token = ""
+    if not _api_token:
+        try:
+            # D37/S57：repo 上下文必须按 repo_key 前缀派生 provider，禁止折叠 gitcode
+            from src.api.deps import get_user_token_for_repo
+            _api_token = get_user_token_for_repo(_repo_key, user.get("username") or "",
+                                                 user_id=user.get("id") or "") or ""
+        except Exception:
+            _api_token = ""
+    try:
+        out = create_release_subissue(
+            repo_key=_repo_key, issue_number=_issue_num,
+            candidate_sha=body.candidate_sha or "",
+            target_env=body.target_env or "",
+            evidence_ref=body.evidence_ref or "",
+            approved_by=str(user.get("id") or ""),  # D105：账号 id 已 UUID 字符串化（原 int() 崩溃）
+            approved_at=body.approved_at or "",
+            api_token=_api_token)
+    except ProductionReleaseError as _e:
+        raise HTTPException(status_code=_e.status, detail={"code": _e.status, "message": _e.message,
+                                                           "error_code": _e.code})
+    out["issue_id"] = issue_id
+    return out
+
+@router.get("/{issue_id}/production-release", operation_id="issues_production_release_list",
+            summary="Query production release tasks of an issue (Issue #627)",
+            description="Lists production release tasks for the issue with status, result branch "
+                        "(deployed_success/deploy_failed/not_executed), failure reason and binding "
+                        "elements (candidate SHA / target env / evidence / approval source).")
+def list_production_releases(issue_id: int, user: dict = Depends(require_no_session_token_or_admin)):
+    """Issue #627: 查询发布子单列表（状态/结果三分支/失败原因/绑定要素随行返回）。"""
+    from src.api.session_store import list_release_subissues
+    from src.kernel.session_manager import db, db_lock
+    with db_lock:
+        c = _rt_db.cursor()
+        c.execute("SELECT repo_key, issue_number, user_id FROM issue WHERE id=? "
+                  "AND (user_id=? OR user_id=0)", (issue_id, user["id"]))
+        row = c.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
+    _repo_key, _issue_num, _owner_uid = row[0], row[1], row[2]
+    _ensure_repo_visibility(user, _repo_key, _owner_uid)
+    releases = list_release_subissues(_repo_key, _issue_num)
+    return {"issue_id": issue_id, "issue_number": _issue_num, "repo_key": _repo_key,
+            "releases": releases, "total": len(releases)}
 
 @router.get("/{owner}/{repo}", operation_id="issues_list", summary="Repo issue list (stage/status enriched)", description="Repo issue list (unified all view) enriched with stage/status/events. Issue #2082 paging (semantics unified with issues_mine/gitrepo_milestones): page is 1-based; per_page defaults to 20 when omitted (env ISSUES_DEFAULT_PER_PAGE, set 0 to restore the legacy full-list default), clamped to max 100 (over-limit clamped, not rejected), 0 means explicit full list; `per_page>0` enables true server-side paging (LIMIT/OFFSET, response carries total/page/per_page/has_more); default `per_page=0` returns the full list with terminal statuses (completed/cancelled) capped to the `recent_terminal` (default 30) most recent (pass `recent_terminal=0` or an explicit `status` filter for the full set). Issue #926: PR pseudo-cards merge into the same LIMIT/OFFSET paging window (counted in total); `q` (title/number substring) and `statuses` (comma-separated multi-status) add server-side filtering; paged responses slim attachments to `attachments_count`. Issue #4923: `status` is an exact match on issue.status with no terminal bucket (completed/failed/cancelled are not merged), and the same single-status filter applies to PR pseudo-cards; `statuses` takes precedence when both `status` and `statuses` are given, so `status=<x>` and `statuses=<x>` return the same set. Issue #6550: synthetic subscription cards (`is_synthetic=true`, empty/zero issue_number) are excluded by default; pass `include_synthetic=1` to return them with `is_synthetic`/`synthetic_kind` marked; PR subscription pseudo-cards (`is_pr_event`) are unaffected.")
 @_cached_repo_list(5.0)
@@ -6032,6 +6316,7 @@ async def create_issue(owner: str, repo: str, body: dict = None,
         _body.get("trigger_pipeline"), "trigger_pipeline", True)
     _title = _body.get("title", "") or ""
     _description = _issue_description_from_body(_body)
+    assert_text_integrity(_title, _description)
     _pr_ctx = _pr_intervention_context(_body)
     _pr_num = _pr_seq = 0
     _pr_action = ""
@@ -6271,6 +6556,7 @@ def get_issue_detail(owner: str, repo: str, number: str,
         return _fb_out
     if _resolved["state"] != "exists":
         if _external_sync is not None and _external_sync.get("status") != "synced":
+            _pending_pipeline = _pipeline_readout(repo_keys, num, [], seq_domain=seq_domain)
             return {
                 "number": num,
                 "issue_id": None,
@@ -6292,7 +6578,7 @@ def get_issue_detail(owner: str, repo: str, number: str,
                 "attachments_count": 0,
                 "latest_event": None,
                 "events": [],
-                "pipeline": {},
+                "pipeline": _pending_pipeline,
                 "source": "external_sync",
                 "external_sync": _external_sync,
                 "review_point": {"status": "", "references": ""},
@@ -6474,87 +6760,6 @@ def get_issue_pipeline(owner: str, repo: str, number: str,
     except Exception as _obs_e:
         log.warning(f"repo pipeline observability attach failed: {_obs_e}")
     return pipeline
-
-from pydantic import Field as _Field
-
-class _ProductionReleaseBody(BaseModel):
-    candidate_sha: str = ""
-    target_env: str = ""
-    evidence_ref: str = _Field(default="", max_length=512)
-    approved_at: str = ""
-
-@router.post("/{issue_id}/production-release", operation_id="issues_production_release",
-             summary="Create production release task for a completed issue (Issue #627)",
-             description="User-authorized production continuation (release) entry for done/completed "
-                         "issues: creates a unique release task bound to (issue, repo, full candidate "
-                         "SHA, acceptance evidence, target env, approval source), then dispatches a "
-                         "controlled sre a2a_event carrying the binding context. Validation chain: "
-                         "auth -> terminal-state -> SRE acceptance -> candidate consistency -> target "
-                         "env -> approval TTL -> uniqueness. Rejections preserve original acceptance "
-                         "evidence (zero writes on reject paths). Result is backfilled separately "
-                         "(deployed_success / deploy_failed / not_executed) — stage completed never "
-                         "implies release success. Does NOT modify _TASK_STATUS_FLOWS terminal "
-                         "semantics (bypass model). User-only: session token (tk_) -> 403.")
-@audited
-def create_production_release_endpoint(issue_id: int, body: _ProductionReleaseBody,
-                                       user: dict = Depends(require_no_session_token)):
-    from src.domains.runtime.issues_center import create_release_subissue, ProductionReleaseError
-    from src.kernel.session_manager import db, db_lock
-    with db_lock:
-        c = _rt_db.cursor()
-        c.execute("SELECT repo_key, issue_number, user_id, status FROM issue WHERE id=? "
-                  "AND (user_id=? OR user_id=0)", (issue_id, user["id"]))
-        row = c.fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
-    _repo_key, _issue_num, _owner_uid, _status = row[0], row[1], row[2], row[3]
-    _api_token = ""
-    try:
-        from src.domains.mgmt.public import get_repo_token_with_refresh
-        _api_token = get_repo_token_with_refresh(_repo_key) or ""
-    except Exception:
-        _api_token = ""
-    if not _api_token:
-        try:
-            from src.api.deps import get_user_token_for_repo
-            _api_token = get_user_token_for_repo(_repo_key, user.get("username") or "",
-                                                 user_id=user.get("id") or "") or ""
-        except Exception:
-            _api_token = ""
-    try:
-        out = create_release_subissue(
-            repo_key=_repo_key, issue_number=_issue_num,
-            candidate_sha=body.candidate_sha or "",
-            target_env=body.target_env or "",
-            evidence_ref=body.evidence_ref or "",
-            approved_by=str(user.get("id") or ""),
-            approved_at=body.approved_at or "",
-            api_token=_api_token)
-    except ProductionReleaseError as _e:
-        raise HTTPException(status_code=_e.status, detail={"code": _e.status, "message": _e.message,
-                                                           "error_code": _e.code})
-    out["issue_id"] = issue_id
-    return out
-
-@router.get("/{issue_id}/production-release", operation_id="issues_production_release_list",
-            summary="Query production release tasks of an issue (Issue #627)",
-            description="Lists production release tasks for the issue with status, result branch "
-                        "(deployed_success/deploy_failed/not_executed), failure reason and binding "
-                        "elements (candidate SHA / target env / evidence / approval source).")
-def list_production_releases(issue_id: int, user: dict = Depends(require_no_session_token)):
-    from src.api.session_store import list_release_subissues
-    from src.kernel.session_manager import db, db_lock
-    with db_lock:
-        c = _rt_db.cursor()
-        c.execute("SELECT repo_key, issue_number, user_id FROM issue WHERE id=? "
-                  "AND (user_id=? OR user_id=0)", (issue_id, user["id"]))
-        row = c.fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
-    _repo_key, _issue_num = row[0], row[1]
-    releases = list_release_subissues(_repo_key, _issue_num)
-    return {"issue_id": issue_id, "issue_number": _issue_num, "repo_key": _repo_key,
-            "releases": releases, "total": len(releases)}
 
 from src.domains.runtime.issues_center import cancel_issue_rows
 

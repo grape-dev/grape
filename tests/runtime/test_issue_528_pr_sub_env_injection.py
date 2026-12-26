@@ -40,6 +40,27 @@ class TestInjectIssuePrEnv:
         _inject_issue_pr_env(env, _pr_sub_evt(payload_pr_number=99), _TEST_REPO)
         assert env.get("PR_NUMBER") == "99"
 
+    def test_pr_sub_pr_number_from_pseudo_issue_id(self):
+        """#7498(45759)：_pr_sub_pr_number/payload 均缺失时，从伪 id 反解 PR 号兜底"""
+        env = {}
+        _inject_issue_pr_env(
+            env,
+            {"type": "a2a_event", "issue_id": "#pr_257_scene-1", "payload": {}},
+            _TEST_REPO)
+        assert env.get("PR_NUMBER") == "257"
+        assert "PR_NUMBER_MISSING" not in env
+
+    def test_pr_sub_unresolved_marks_missing(self):
+        """#7498(45759)：PR 订阅上下文连伪 id 都反解不到号 → 显式缺号标记"""
+        env = {}
+        _inject_issue_pr_env(
+            env,
+            {"type": "a2a_event", "issue_id": "#pr_bad_scene", "payload": {}},
+            _TEST_REPO)
+        assert "PR_NUMBER" not in env
+        assert env.get("PR_NUMBER_MISSING") == "1"
+        assert env.get("PR_NUMBER_MISSING_REASON") == "pr_sub_unresolved"
+
     def test_numeric_issue_id_still_injected(self):
         env = {}
         _inject_issue_pr_env(env, _pr_sub_evt(issue_id="#528", payload_pr_number=257), _TEST_REPO)

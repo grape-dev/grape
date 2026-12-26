@@ -3501,6 +3501,7 @@ def _handoff_source_scene(state):
     state.source_scene_6892 = _source_scene_6892
 
 
+
 def _handoff_duplicate_guard(state):
     from src.kernel.config import log
     _existing_seq = (0 if (state.force and state.issue_sync_anchor) else
@@ -3512,6 +3513,7 @@ def _handoff_duplicate_guard(state):
     _handoff_release_claim(state)
     return {
         "ok": False, "error": "duplicate_handoff",
+        "existing_seq": int(_existing_seq or 0),
         "original_event": _duplicate_a2a_original_refs(state.repo_key, _existing_seq),
     }
 

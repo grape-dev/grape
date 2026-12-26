@@ -59,8 +59,64 @@ def _repo_bot_token(repo_key: str):
     except Exception:
         return ""
 
+class FeedbackIssueContentCorrupted(RuntimeError):
+    """建单已落地上游，但回读的 title/body 与提交内容不是逐字符一致。
+
+    携带已落地的单号/链接：调用方据此回写（避免下一轮重复建单）并把该行标成
+    可见的完整性失败，而不是当作建单失败释放占位重试。
+    """
+
+    def __init__(self, message: str, number=0, url: str = ""):
+        super().__init__(message)
+        self.number = number
+        self.url = url
+
+
+def _has_non_ascii(text) -> bool:
+    return any(ord(ch) > 127 for ch in str(text or ""))
+
+
+def _content_is_lossless(sent, got) -> bool:
+    """提交内容与回读内容是否逐字符一致（忽略首尾空白）。
+
+    上游可能对正文做尾部规范化（换行/空白），但不得替换任何字符。原文含非 ASCII
+    而回读多了 0x3F，就是服端/上游发生了字符集降级（#7518 的落库形态）。
+    """
+    return str(sent or "").strip() == str(got or "").strip()
+
+
+def _readback_issue(provider: str, owner: str, repo: str, token: str, number) -> dict:
+    """回读刚创建的 Issue（不可读/形态不符时返回空 dict，不阻断主流程）。"""
+    import urllib.parse
+    if not number:
+        return {}
+    mod = _provider_module(provider)
+    url = (f"{mod.API_BASE}/repos/{urllib.parse.quote(owner, safe='')}/"
+           f"{urllib.parse.quote(repo, safe='')}/issues/{number}")
+    try:
+        data = mod.request("GET", url, token, None)
+    except Exception as e:  # noqa: BLE001 - 回读是校验，网络/权限失败不否定已建单
+        log.warning(f"feedback→issue: readback failed {provider}:{owner}/{repo}#{number}: "
+                    f"{redact_text(e)}")
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def _create_provider_issue(provider: str, owner: str, repo: str, token: str,
                            title: str, body: str) -> dict:
+    """调用 git provider 创建 Issue，返回 {number, url}。
+
+    provider 调用方式与 git_repo_api 一致（provider 中性翻译 + 原生 URL + bot token），
+    但走服务端身份（bot token），不走 session_only 透传端点。
+
+    Issue #3731：平台标题上限 200 字符（超限直接 400 `out of max length`，
+    该反馈随之每轮必败永久卡死），投递前统一按 `_clip_title()` 截断。
+
+    Issue #7518：建单后回读 title/body，逐字符比对。上游/服端若把 CJK 降级成 `?`
+    （字符集转码、代理清洗），这里必须可见地失败：抛出携带单号的
+    `FeedbackIssueContentCorrupted`，调用方回写单号并标记完整性失败，绝不把损坏的
+    内容当成功静默回写。
+    """
     import urllib.parse
     from src.domains.runtime.vcs.providers import translate_inbound
     mod = _provider_module(provider)
@@ -68,9 +124,29 @@ def _create_provider_issue(provider: str, owner: str, repo: str, token: str,
     neutral = {"title": _clip_title(title), "body": body, "assignee": ""}
     payload = translate_inbound(provider, "issues", "create", neutral,
                                 {"owner_repo": f"{owner}/{repo}"})
+    # 中性载荷 → 原生载荷只换字段名，值必须逐字符不变。翻译层若做了字符集降级
+    # （如 encode('ascii','replace')），在出网前就失败，绝不把损坏内容发出去。
+    for _k in ("title", "body"):
+        if _k in payload and payload[_k] != neutral[_k]:
+            raise ValueError(
+                f"feedback→issue: payload {_k} changed in provider translation "
+                f"({provider}); refusing to send lossy content")
     resp = mod.request("POST", url, token, payload)
     number = resp.get("number") or resp.get("iid") or 0
     issue_url = _issue_url(provider, owner, repo, number)
+    sent_title = neutral["title"]
+    got = _readback_issue(provider, owner, repo, token, number)
+    got_title, got_body = got.get("title"), got.get("body")
+    if isinstance(got_title, str) and isinstance(got_body, str):
+        if not (_content_is_lossless(sent_title, got_title)
+                and _content_is_lossless(body, got_body)):
+            _q = str(got_body).count("?")
+            raise FeedbackIssueContentCorrupted(
+                f"create readback mismatch #{number}: "
+                f"title_lossless={_content_is_lossless(sent_title, got_title)} "
+                f"body_lossless={_content_is_lossless(body, got_body)} "
+                f"returned_question_marks={_q}",
+                number=number, url=issue_url)
     return {"number": number, "url": issue_url}
 
 def _issue_url(provider: str, owner: str, repo: str, number) -> str:
@@ -78,6 +154,14 @@ def _issue_url(provider: str, owner: str, repo: str, number) -> str:
         return ""
     from src.kernel.repo_key import issue_web_url
     return issue_web_url(f"{provider}:{owner}/{repo}", number)
+
+
+def _issue_link_consistent(url: str, number) -> bool:
+    """回写的 issue_url 必须与 issue_number 同源：URL 尾号与单号相等。"""
+    if not number:
+        return False
+    from src.api.feedback_status import _issue_number_from_issue_url
+    return _issue_number_from_issue_url(url) == str(number)
 
 _CLAIM_PREFIX = "pending:"
 _CLAIM_TTL = 600
@@ -406,6 +490,11 @@ def convert_pending_feedback(limit: int = 20) -> dict:
         body = _build_issue_body(first)
         try:
             issue = _create_provider_issue(provider, owner, repo, token, first["title"], body)
+            _number = issue.get("number")
+            _url = issue.get("url") or _issue_url(provider, owner, repo, _number)
+            if not _issue_link_consistent(_url, _number):
+                raise ValueError(
+                    f"create returned inconsistent issue link: number={_number!r} url={_url!r}")
         except Exception as e:
             for key_ in reserved:
                 _best_effort("quota release",

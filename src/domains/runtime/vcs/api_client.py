@@ -550,9 +550,12 @@ class VcsApiClient:
 
     def list_pr_comments(self, pr_number: int, per_page: int = 100,
                          max_pages: int = 20, timeout: int = 30) -> list:
+        if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
+            raise ValueError(f"PR number must be a positive integer: {pr_number!r}")
         card = self._platform_card()
         if card is None:
-            return []
+            raise RuntimeError(
+                f"PR comments unavailable: provider {self.provider!r} has no platform card")
         if card.dialect == "gitlab":
             _base = f"/projects/{self._project_path}/merge_requests/{pr_number}/notes"
         elif (getattr(card, "pr_comment_endpoint", "") or "pulls") == "issues":
@@ -564,7 +567,11 @@ class VcsApiClient:
         for _page in range(1, max_pages + 1):
             _resp = self._request(
                 "GET", f"{_base}?per_page={per_page}&page={_page}", timeout=timeout)
-            if not isinstance(_resp, list) or not _resp:
+            if not isinstance(_resp, list):
+                raise RuntimeError(
+                    f"PR comments unavailable: provider {self.provider!r} "
+                    f"returned {type(_resp).__name__} for PR #{pr_number} page {_page}")
+            if not _resp:
                 break
             if _resp == _prev:
                 break

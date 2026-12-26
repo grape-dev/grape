@@ -31,6 +31,15 @@ def _janitor_env(monkeypatch):
 def _age(path, seconds=10800):
     old = 1_600_000_000
     os.utime(path, (old, old))
+    # Issue #7580：占用判定连带看子项 mtime，残留目录的子项也必须一并做旧，否则会被
+    # 视为仍在写入而保留（测试用固定 now 更早于真实文件 mtime）。
+    if os.path.isdir(path):
+        for root, dirs, files in os.walk(path):
+            for name in dirs + files:
+                try:
+                    os.utime(os.path.join(root, name), (old, old))
+                except OSError:
+                    pass
     return old
 
 
