@@ -114,14 +114,16 @@ def verify_materialized_dir(target: str, *, repo_dir: str = "", log_tag: str = "
     非空时只清理 `written`（本次写入清单，相对 target 的路径）里的未跟踪产物——
     不在清单内的一律不删（那是用户/他人内容，记入 dirty）；已跟踪文件的改动**不**
     清理（那是用户/任务内容，交由上层裁决），并记 WARNING。返回
-    `{"checked", "clean", "dirty", "cleaned", "skipped"}` 供调用方记录；自检本身
-    失败按「未检查」返回，不阻断任务。
+    `{"checked", "clean", "dirty", "cleaned", "skipped"}` 供调用方记录；自检未执行
+    或失败时按「未检查」返回（`checked=False, clean=False` 且 `skipped` 标明原因），
+    不得误报干净，也不阻断任务。
 
     `probe` 缺省用本机探测；传 None 时显式记「自检跳过（远端不可见）」并返回。
     远端 probe（`sandbox_probe`）不执行本地删除——清理只针对本机可见产物。
     """
-    out = {"checked": False, "clean": True, "dirty": [], "cleaned": [], "skipped": ""}
+    out = {"checked": False, "clean": False, "dirty": [], "cleaned": [], "skipped": ""}
     if not target:
+        out["skipped"] = "no_target"
         return out
     try:
         if probe is _DEFAULT_PROBE:
@@ -133,6 +135,7 @@ def verify_materialized_dir(target: str, *, repo_dir: str = "", log_tag: str = "
         remote = bool(getattr(probe, "remote", False))
         worktree = _worktree_root(target, repo_dir, probe)
         if not worktree or not _is_inside(target, worktree):
+            out["skipped"] = "not_in_worktree"
             return out
         rel = os.path.relpath(os.path.normpath(target), worktree).replace(os.sep, "/")
         if rel in ("", "."):
@@ -149,6 +152,7 @@ def verify_materialized_dir(target: str, *, repo_dir: str = "", log_tag: str = "
         entries = _parse_porcelain_z(status)
         out["checked"] = True
         if not entries:
+            out["clean"] = True
             return out
         out["clean"] = False
         allowed = None
@@ -178,8 +182,11 @@ def verify_materialized_dir(target: str, *, repo_dir: str = "", log_tag: str = "
         _warn(log_tag, f"skill dir self-check dirty={out['dirty']} cleaned={out['cleaned']}"
                        f" skipped={out['skipped'] or '-'} target={target}")
         return out
-    except Exception as e:  # noqa: BLE001 - 自检失败只记日志
-        _warn(log_tag, f"skill dir self-check skipped target={target}: {e}")
+    except Exception as e:  # noqa: BLE001 - 自检失败只记日志, 按未检查返回
+        out["checked"] = False
+        out["clean"] = False
+        out["skipped"] = "probe_error"
+        _warn(log_tag, f"skill dir self-check skipped (probe error) target={target}: {e}")
         return out
 
 

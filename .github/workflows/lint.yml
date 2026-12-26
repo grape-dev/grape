@@ -219,6 +219,12 @@ jobs:
         # 大小写分叉、探针名精确匹配漏落库都会静默回归。
         run: |
           python -m pytest -q tests/runtime/test_issue_7041_runtime_name_canonical.py
+      - name: "Issue #7035 skill dir guard regression (pytest)"
+        # 守卫不变式：受跟踪/将被跟踪的物化目标改道 .grape/runtime-skills 并登记
+        # info/exclude；物化后自检只清本次写入清单内未跟踪产物、探针失败/异常按
+        # 未检查返回（clean=False, checked=False），不得误报干净。任一退化本 step 变红。
+        run: |
+          python -m pytest -q tests/runtime/agents/test_issue_7035_skill_dir_guard.py
       - name: "Issue #7638 skill materialization lifecycle and recovery guidance (pytest)"
         # 守卫不变式：活跃任务仍引用工位时不得清理 .skills 等物化目录；探测失败
         # fail-closed；降级指引与 skills detail 实际出参对齐（content / files /

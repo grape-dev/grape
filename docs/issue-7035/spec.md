@@ -10,7 +10,7 @@
 
 - 物化目标目录的解析与落盘裁决（`agents/materializer/skill.py`、`sink_cloud.py`）。
 - 目标位于工作树内且会被跟踪时的改道（`.grape/runtime-skills`）+ `info/exclude` 登记。
-- 物化后自检：`git status --porcelain -- <物化目录>` 为空；非空只清理本次未跟踪产物并记 WARNING。
+- 物化后自检：`git status --porcelain -- <物化目录>` 为空；非空时仅清理本次写入清单内的未跟踪产物，其余未跟踪条目与已跟踪改动保留并记 WARNING；未检查/异常按 `clean=False, checked=False` 返回。
 - 仓库根 `.gitignore` 与会话工作区 `info/exclude` 的 `.grape/skills` 白名单口径一致（复用既有 `.gitignore`，本 PR 不修改该文件）。
 
 不在范围：技能内容/版本/场景绑定的分发逻辑；物化失败与缺 references 的既有缺陷。

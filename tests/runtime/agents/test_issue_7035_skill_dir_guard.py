@@ -327,6 +327,8 @@ def test_cloud_sandbox_sink_without_run_cmd_logs_remote_not_visible(tmp_path, ca
         res = verify_materialized_dir(sink.skill_dir, repo_dir=sink.repo_dir,
                                       probe=sink.git_probe, log_tag="|cloud")
     assert res["skipped"] == "remote_not_visible"
+    assert res["checked"] is False
+    assert res["clean"] is False
     assert "remote not visible" in caplog.text
 
 
@@ -398,6 +400,34 @@ def test_self_check_git_status_failure_is_not_reported_clean(tmp_path, caplog):
     assert "git status failed" in caplog.text
 
 
+def test_self_check_probe_exception_is_not_reported_clean(tmp_path, caplog):
+    """探测抛异常时自检必须按未检查返回（clean=False, skipped=probe_error），不得假干净。"""
+    repo = _repo(tmp_path)
+
+    def probe(worktree, args):
+        raise OSError("probe boom")
+
+    with caplog.at_level("WARNING"):
+        res = verify_materialized_dir(str(repo / ".skills"), repo_dir=str(repo),
+                                      probe=probe, log_tag="|pe")
+
+    assert res["checked"] is False
+    assert res["clean"] is False
+    assert res["skipped"] == "probe_error"
+    assert "probe error" in caplog.text
+
+
+def test_self_check_probe_none_is_unchecked_not_clean(tmp_path, caplog):
+    """通道无探测能力（probe=None）同样是未检查，不得报 clean=True。"""
+    repo = _repo(tmp_path)
+    with caplog.at_level("WARNING"):
+        res = verify_materialized_dir(str(repo / ".skills"), repo_dir=str(repo),
+                                      probe=None, log_tag="|none")
+    assert res["checked"] is False
+    assert res["clean"] is False
+    assert res["skipped"] == "remote_not_visible"
+
+
 def test_resolve_ls_files_failure_degrades_not_assumed_untracked(tmp_path, caplog):
     """ls-files 返回非零时显式降级为原目标，不得当成「无已跟踪文件」继续裁决。"""
     repo = _repo(tmp_path, gitignore=".grape/*\n")
@@ -454,3 +484,124 @@ def test_materialize_prewarms_skill_dir_off_event_loop_without_placeholder(tmp_p
     assert "DEVOPS_SKILLS_DIR=" in out2
     assert "plain prompt" in out2
     assert sink2.writes and sink2.writes[0][0] == str(repo / RUNTIME_SKILLS_REL)
+
+
+def test_scheduler_requeue_preflight_ready_with_bypassed_skill_dir(tmp_path, monkeypatch):
+    """scheduler requeue 预检必须按裁决后的旁路目录判就绪，不得因仍查 .skills 判 not_ready。"""
+    from src.domains.runtime.engine import repogit, scheduler
+
+    ws = _repo(tmp_path)
+    (ws / "AGENTS.md").write_text("# repo agents", encoding="utf-8")
+    bypass = ws / RUNTIME_SKILLS_REL / "sre-check"
+    bypass.mkdir(parents=True)
+    (bypass / "SKILL.md").write_text("# skill", encoding="utf-8")
+    base = tmp_path / "codebase"
+    base.mkdir()
+    monkeypatch.setattr(repogit, "repo_base_dir", lambda rk: str(base))
+
+    res = scheduler._requeue_workspace_preflight(
+        task_id="t_7035_pf", repo_key="gitcode:o/r", agent_type="sre",
+        issue_id="#7035", skill="sre-check", skill_id=1, skill_files="{}",
+        cwd=str(ws), env_extra="{}")
+
+    assert res["status"] == "ready", res
+    assert res["missing"] == []
+    assert scheduler._skill_materialized_ready(
+        str(ws / RUNTIME_SKILLS_REL), "sre-check") is True
+
+
+def test_scheduler_requeue_preflight_rebuilt_workspace_uses_bypass_skill_dir(
+        tmp_path, monkeypatch):
+    """worktree 重建后 ws 变更：预检须用新 ws 的裁决目录判定就绪。"""
+    from src.domains.runtime.engine import repogit, scheduler
+    from src.domains.runtime.pipeline import event_pipeline
+
+    base = tmp_path / "codebase"
+    base.mkdir()
+    old_ws = tmp_path / "issues" / "7035" / "sre"
+    new_ws = tmp_path / "rebuilt" / "sre"
+    monkeypatch.setattr(repogit, "repo_base_dir", lambda rk: str(base))
+    monkeypatch.setattr(scheduler, "_requeue_task_token", lambda rk, tid: "")
+
+    def _ensure(repo_key, agent_type, num, **kw):
+        new_ws.mkdir(parents=True)
+        _git(new_ws, "init", "-q", ".")
+        (new_ws / "AGENTS.md").write_text("# repo agents", encoding="utf-8")
+        return str(new_ws)
+
+    def _materialize(ws_arg, repo_key, agent_type, skill, evt, issue_id, prompt,
+                     engine_name=""):
+        d = resolve_skill_dir(os.path.join(ws_arg, ".skills"), repo_dir=ws_arg)
+        sk = os.path.join(d, skill)
+        os.makedirs(sk, exist_ok=True)
+        with open(os.path.join(sk, "SKILL.md"), "w", encoding="utf-8") as f:
+            f.write("# skill")
+        evt["_skill_materialize"] = {"status": "ok"}
+        evt["_skill_consistency"] = {"ok": True, "source": "declared"}
+        return prompt
+
+    monkeypatch.setattr(repogit, "ensure_issue_worktree", _ensure)
+    monkeypatch.setattr(event_pipeline, "_materialize_direct_workdir", _materialize)
+
+    res = scheduler._requeue_workspace_preflight(
+        task_id="t_7035_rb", repo_key="gitcode:o/r", agent_type="sre",
+        issue_id="#7035", skill="sre-check", skill_id=1, skill_files="{}",
+        cwd=str(old_ws), env_extra="{}")
+
+    assert res["status"] == "rebuilt", res
+    assert res["missing"] == []
+    assert (new_ws / RUNTIME_SKILLS_REL / "sre-check" / "SKILL.md").is_file()
+
+
+def test_policy_load_skill_egress_reads_bypassed_dir(tmp_path, monkeypatch):
+    """egress 策略按 cwd 找 SKILL.md 时须经裁决读旁路目录。"""
+    repo = _repo(tmp_path)
+    skill_md = repo / RUNTIME_SKILLS_REL / "demo" / "SKILL.md"
+    skill_md.parent.mkdir(parents=True)
+    skill_md.write_text("---\negress:\n  - host: example.com\n---\nbody\n",
+                        encoding="utf-8")
+    monkeypatch.setenv("SANDBOX_EGRESS_ENABLED", "1")
+    import src.kernel.config as cfg
+    monkeypatch.setattr(cfg, "resolve_official_skill_path", lambda name: "")
+    import src.domains.mgmt.public as pub
+    monkeypatch.setattr(pub, "get_skill_path", lambda sid: "")
+    from src.domains.runtime.agents.sandbox.isolation import policy
+    captured = {}
+
+    class _FakeEngine:
+        def apply(self, **kw):
+            captured.update(kw)
+            return "POLICY"
+
+    monkeypatch.setattr(policy, "PolicyEngine", _FakeEngine)
+    assert policy.load_skill_egress("demo", skill_id=0, cwd=str(repo)) == "POLICY"
+    assert captured["skill_dir"] == str(repo / RUNTIME_SKILLS_REL / "demo")
+
+
+def test_devbox_upload_skill_unzips_into_bypassed_dir():
+    """devbox OBS 整包解压目的地须经同一裁决改道旁路目录。"""
+    from src.domains.runtime.agents.sandbox.backends.devbox import DevBoxSandbox
+
+    inst = DevBoxSandbox(issue_id="1", repo_key="gitcode:o/r", devbox_client=object())
+    inst._sandbox = object()
+    calls = []
+
+    def _run_cmd(cmd, timeout=60, envs=None):
+        calls.append(cmd)
+        if "rev-parse" in cmd:
+            return 0, "/home/devbox/repo"
+        if "ls-files" in cmd:
+            return 0, ""
+        if "check-ignore" in cmd:
+            return 1, ""
+        if "status" in cmd:
+            return 0, ""
+        return 0, ""
+
+    inst.run_cmd = _run_cmd
+    inst.upload_skill("https://obs.test/skill.zip")
+    uploads = [c for c in calls if "curl" in c]
+    assert uploads, calls
+    assert "unzip" in uploads[0]
+    assert "/home/devbox/repo/.grape/runtime-skills" in uploads[0]
+    assert "-d /home/devbox/repo/.skills " not in uploads[0]

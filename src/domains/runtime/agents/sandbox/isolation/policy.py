@@ -446,7 +446,15 @@ def load_skill_egress(skill_name: str, skill_id: int = 0,
             pass
 
     if not skill_md_path and cwd:
-        _candidate = os.path.join(cwd, ".skills", skill_name, "SKILL.md")
+        # Issue #7035：物化目录可能已改道到运行时旁路目录，先经共用裁决解析。
+        _skill_root = os.path.join(cwd, ".skills")
+        try:
+            from src.domains.runtime.agents.materializer.skill_dir_guard import (
+                resolve_skill_dir)
+            _skill_root = resolve_skill_dir(_skill_root, repo_dir=cwd, log_tag="policy")
+        except Exception:
+            pass
+        _candidate = os.path.join(_skill_root, skill_name, "SKILL.md")
         if os.path.isfile(_candidate):
             skill_md_path = _candidate
 
