@@ -3,11 +3,11 @@ import hashlib
 import threading
 from collections import OrderedDict
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 
 from src.kernel.host_identity import engine_host
 
-from src.api.deps import require_no_session_token, require_org_member
+from src.api.deps import check_repo_access, require_admin, require_no_session_token, require_org_member
 
 from src.kernel.time_utils import normalize_event_time, db_now_str
 from src.domains.insight.observability.engine_probe import get_probe_results
@@ -48,6 +48,31 @@ def _local_hostname() -> str:
 
 
 router = APIRouter(prefix="/api/dashboard", tags=["dashboard"])
+
+def _ops_repo_scope(user: dict, repo: str, require_repo: bool = False):
+    from src.domains.mgmt.auth.platform_admin import is_platform_admin_user
+    from src.kernel.repo_key import to_repo_key
+    rk = to_repo_key(str(repo or "").strip()) if str(repo or "").strip() else ""
+    if is_platform_admin_user(user):
+        return rk, True
+    if rk:
+        check_repo_access(user, rk)
+        return rk, False
+    if require_repo:
+        raise HTTPException(status_code=403, detail={"code": 403, "message": "repo is required"})
+    return "", False
+
+
+def _ops_repo_keys(user: dict, repo: str, is_admin: bool) -> list:
+    if repo:
+        _base = repo.split(":", 1)[1] if ":" in repo else repo
+        return repo_key_candidates(_base)
+    if is_admin:
+        return []
+    from src.domains.insight.observability.overview import visible_repo_keys
+    _vis = sorted(visible_repo_keys(user))
+    return _vis if _vis else ["__no_visible_repo__"]
+
 
 def _stuck_minutes() -> int:
     from src.kernel.config import get_stuck_threshold_minutes
@@ -302,6 +327,7 @@ def get_efficiency_board(repo: str = "", limit: int = 50,
             "broadcast pool and legacy selection result. Read-only.")
 def get_engine_select_explain(repo: str = "", agent_type: str = "vod", scene_id: str = "",
                               user: dict = Depends(require_org_member)):
+    repo, _ = _ops_repo_scope(user, repo, require_repo=True)
     from src.domains.runtime.public import explain_engine_selection
     try:
         return {"ok": True, **explain_engine_selection(repo, agent_type, scene_id=scene_id)}
@@ -481,6 +507,7 @@ def _spec_cpu_mem(spec) -> tuple[int | None, int | None]:
 
 @router.get("/ops/overview", operation_id="dashboard_ops_overview", summary="Ops overview", description="Real-time ops overview: task queue depth, running count, stuck detection and runtime online status.")
 def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
+    repo, _is_admin = _ops_repo_scope(user, repo)
     from src.kernel.session_manager import db, db_lock
     from src.domains.runtime.public import derive_runtime_health
     from datetime import datetime, timezone, timedelta
@@ -489,15 +516,9 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
     now_ts = _time.time()
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    _repo_filter = ""
-    _repo_params = []
-    repo_key = ""
-    if repo:
-        _base = repo.split(":", 1)[1] if ":" in repo else repo
-        _repo_keys = repo_key_candidates(_base)
-        repo_key = _repo_keys[0]
-        _repo_filter = f" AND repo_key IN ({','.join('?' * len(_repo_keys))})"
-        _repo_params = _repo_keys
+    _repo_keys = _ops_repo_keys(user, repo, _is_admin)
+    repo_key = _repo_keys[0] if repo and _repo_keys else ""
+    _repo_params = _repo_keys
     stuck_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=_stuck_minutes())).isoformat()
 
     from src.domains.mgmt.public import is_org_personal
@@ -580,11 +601,11 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
         except Exception as _e:
             _note("workers", _e)
         try:
-            _running_count_rows = list(_rt_dash.dashboard_running_counts(_filter_org_id))
+            _running_count_rows = list(_rt_dash.dashboard_running_counts(_filter_org_id, _repo_params))
         except Exception as _e:
             _note("runtimes", _e)
         try:
-            _avg_duration_rows = list(_rt_dash.dashboard_avg_durations(_filter_org_id))
+            _avg_duration_rows = list(_rt_dash.dashboard_avg_durations(_filter_org_id, _repo_params))
         except Exception as _e:
             _note("runtimes", _e)
         try:
@@ -979,7 +1000,7 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
 
 
 @router.get("/ops/probe-now", operation_id="dashboard_ops_probe_now")
-def probe_engines_now(user: dict = Depends(require_org_member)):
+def probe_engines_now(user: dict = Depends(require_admin)):
     from src.domains.insight.observability.engine_probe import get_probe_results, _last_probe_time
     import time, threading
     now = time.time()
@@ -997,7 +1018,7 @@ def probe_engines_now(user: dict = Depends(require_org_member)):
     return {"status": "accepted", "results": get_probe_results()}
 
 @router.get("/ops/error-logs/sources", operation_id="dashboard_ops_error_log_sources")
-def get_error_log_sources(user: dict = Depends(require_org_member)):
+def get_error_log_sources(user: dict = Depends(require_admin)):
     import os as _os, glob as _glob2
     from src.kernel.config import LOG_DIR
     from src.kernel.session_manager import db, db_lock
@@ -1140,7 +1161,7 @@ def _group_error_log_entries(entries: list) -> list:
     return grouped
 
 @router.get("/ops/error-logs", operation_id="dashboard_ops_error_logs")
-async def get_error_logs(limit: int = 100, level: str = "", repo: str = "", user_id: str = "", source: str = "", user: dict = Depends(require_org_member)):
+async def get_error_logs(limit: int = 100, level: str = "", repo: str = "", user_id: str = "", source: str = "", user: dict = Depends(require_admin)):
     import asyncio
     return await asyncio.to_thread(
         _collect_error_logs, limit=limit, level=level, repo=repo,
@@ -1332,14 +1353,11 @@ def _collect_error_logs(limit: int = 100, level: str = "", repo: str = "", user_
 
 @router.get("/ops/timeline", operation_id="dashboard_ops_timeline")
 async def get_ops_timeline(repo: str = "", user: dict = Depends(require_org_member)):
+    repo, _is_admin = _ops_repo_scope(user, repo)
     import json as _json
 
-    repo_key = ""
-    _repo_keys = []
-    if repo:
-        _base = repo.split(":", 1)[1] if ":" in repo else repo
-        _repo_keys = repo_key_candidates(_base)
-        repo_key = _repo_keys[0]
+    _repo_keys = _ops_repo_keys(user, repo, _is_admin)
+    repo_key = _repo_keys[0] if repo and _repo_keys else ""
 
     from src.domains.runtime import public as runtime_public
     from src.kernel.system_trace_events import SYSTEM_TRACE_EVENT_TYPES
@@ -1425,7 +1443,7 @@ _A2A_PROBE_CACHE: dict = {"ts": 0.0, "payload": None}
 
 
 @router.get("/ops/a2a-health", operation_id="dashboard_ops_a2a_health")
-async def get_a2a_health(user: dict = Depends(require_org_member)):
+async def get_a2a_health(user: dict = Depends(require_admin)):
     import asyncio as _asyncio
     import time as _time
     import requests as _requests

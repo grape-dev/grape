@@ -6659,24 +6659,17 @@ def dashboard_local_runtimes(org_id=None) -> list[tuple]:
         return [tuple(r) for r in (c.fetchall() or [])]
 
 
-def dashboard_running_counts(org_id=None) -> list[tuple]:
-    sql = "SELECT runtime_id, COUNT(*) FROM agent_tasks WHERE status='running'"
-    params: list = []
-    if org_id:
-        sql += " AND org_id=?"
-        params.append(org_id)
-    sql += " GROUP BY runtime_id"
+def dashboard_running_counts(org_id=None, repo_keys=None) -> list[tuple]:
+    where, params = _dash_where(repo_keys, org_id, prefix="WHERE status='running'")
     with _any_cursor() as c:
-        c.execute(sql, params)
+        c.execute(f"SELECT runtime_id, COUNT(*) FROM agent_tasks {where} GROUP BY runtime_id", params)
         return [tuple(r) for r in (c.fetchall() or [])]
 
 
-def dashboard_avg_durations(org_id=None) -> list[tuple]:
-    where = "WHERE status IN ('completed','failed') AND runtime_id > 0"
-    params: list = []
-    if org_id:
-        where += " AND org_id=?"
-        params.append(org_id)
+def dashboard_avg_durations(org_id=None, repo_keys=None) -> list[tuple]:
+    where, params = _dash_where(
+        repo_keys, org_id,
+        prefix="WHERE status IN ('completed','failed') AND runtime_id > 0")
     with _any_cursor() as c:
         try:
             c.execute(
@@ -6692,22 +6685,32 @@ def dashboard_avg_durations(org_id=None) -> list[tuple]:
             return [tuple(r) for r in (c.fetchall() or [])]
 
 
-def dashboard_runtime_rows(org_id=None, uname=None, repo="") -> list[tuple]:
+def dashboard_runtime_rows(org_id=None, uname=None, repo="", repo_keys=None) -> list[tuple]:
     sql = ("SELECT ar.id, ar.name, ar.credential_id, ar.status, ar.last_seen_at, ar.provider, "
            "ar.healthy, ar.busy_slots, ar.max_concurrent, ar.version, rc.name AS rc_name, "
            "rc.device_name, rc.status AS cred_status, rc.id AS cred_pk, ar.host_name, "
            "ar.probe_status, ar.probe_latency, ar.probe_last, ar.probe_error, ar.org_id, "
            "ar.installed, ar.probe_reason "
            "FROM agent_runtimes ar LEFT JOIN runtime_credentials rc ON ar.credential_id = rc.id")
+    conds: list = []
     params: list = []
     if org_id:
-        sql += " WHERE ar.org_id=?"
+        conds.append("ar.org_id=?")
         params.append(org_id)
     elif uname is not None:
-        clause, params = _personal_visibility_clause(
+        clause, vis_params = _personal_visibility_clause(
             uname, repo, scope_col="rc.scope", owner_col="rc.owner_name",
             repo_col="rc.repo_key", local_col="ar.credential_id")
-        sql += f" WHERE ({clause})"
+        conds.append(f"({clause})")
+        params.extend(vis_params)
+    keys = [str(k) for k in (repo_keys or []) if k]
+    if keys and not org_id:
+        ph = ",".join("?" * len(keys))
+        conds.append(f"(COALESCE(ar.credential_id, 0)=0 OR rc.repo_key IN ({ph}) OR ar.repo_key IN ({ph}))")
+        params.extend(keys)
+        params.extend(keys)
+    if conds:
+        sql += " WHERE " + " AND ".join(conds)
     sql += " ORDER BY ar.id"
     with _any_cursor() as c:
         c.execute(sql, params)
