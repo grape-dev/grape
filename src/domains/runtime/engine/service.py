@@ -8480,6 +8480,10 @@ def _complete_task_event_complete(state):
         from src.kernel.account_security import block_failure_info
         _failure_info = block_failure_info(state.asb_reason, state.exit_code)
     _failure_info = _merge_engine_anomaly_summary(_failure_info, state.task_errors)
+    if isinstance(state.term_rd, dict) and state.term_rd.get("attribution"):
+        from src.domains.runtime.agents.failure_info import apply_termination_attribution
+        _failure_info = apply_termination_attribution(
+            _failure_info, state.term_rd["attribution"])
     update_event_complete(state.task["event_seq"], state.status, exit_code=state.exit_code,
                           duration=state.duration,
                           completed_at=datetime.now(timezone.utc).isoformat(),
@@ -8554,6 +8558,8 @@ def _complete_task_build_errors(state):
         from src.domains.runtime.agents.termination_attribution import (
             attribution_entry, extract_attribution)
         _term_attr = extract_attribution(state.task_errors)
+        if not _term_attr and isinstance(state.term_rd, dict):
+            _term_attr = state.term_rd.get("attribution")
         if _term_attr:
             _te = attribution_entry(_term_attr)
             if _te:
@@ -10492,6 +10498,10 @@ def _fail_task_event_finalize(state):
                                                _fail_full, state.exit_code,
                                                error_class=state.fail_error_class,
                                                error_frames=state.task_errors)
+            if isinstance(state.term_rd, dict) and state.term_rd.get("attribution"):
+                from src.domains.runtime.agents.failure_info import apply_termination_attribution
+                _fail_info = apply_termination_attribution(
+                    _fail_info, state.term_rd["attribution"])
             if state.error_code and not state.archived_hint:
                 _fail_info["error_code"] = str(state.error_code)[:120]
             if state.archived_hint:
@@ -10563,6 +10573,8 @@ def _fail_task_errors_and_status_update(state):
         from src.domains.runtime.agents.termination_attribution import (
             attribution_entry, extract_attribution)
         _term_attr = extract_attribution(state.task_errors)
+        if not _term_attr and isinstance(state.term_rd, dict):
+            _term_attr = state.term_rd.get("attribution")
         if _term_attr:
             _entry = attribution_entry(_term_attr)
             if _entry:

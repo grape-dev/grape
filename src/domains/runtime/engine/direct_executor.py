@@ -1477,6 +1477,8 @@ if (_delivery_ctx or _pr_num) else "",
             _term_rd_direct = _trd.handle_task_failure(
                 task_id, _gt_task(task_id) or {}, exit_code=exit_code,
                 task_errors=_exec_done_error_frames)
+            if _term_rd_direct and _term_rd_direct.get("attribution"):
+                _exec_term_attr = _term_rd_direct.get("attribution")
             if _term_rd_direct and _term_rd_direct.get("action") in (
                     _trd.ACTION_REQUEUED, _trd.ACTION_ALREADY):
                 log.info(f"Exec agent: seq={seq} termination redispatch "
@@ -1608,6 +1610,10 @@ if (_delivery_ctx or _pr_num) else "",
         new_status, _fi_errors, result_text, exit_code,
         fake_completion=_fake_completion, error_frames=_exec_done_error_frames,
         error_class=_retry_info.get("error_class", ""))
+    if new_status == "failed" and isinstance(_exec_term_attr, dict) and _exec_term_attr:
+        from src.domains.runtime.agents.failure_info import apply_termination_attribution
+        _failure_info_arg = apply_termination_attribution(
+            _failure_info_arg, _exec_term_attr)
     if (_completion_verdict and new_status == "completed"
             and int(exit_code or 0) == 0):
         from src.domains.runtime.engine.completion_evidence import (

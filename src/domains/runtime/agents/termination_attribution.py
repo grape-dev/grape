@@ -7,7 +7,9 @@ ATTRIBUTION_ERROR_CODE = "TERMINATION_ATTRIBUTION"
 
 PARENT_CHAIN_DEPTH = 8
 
-RECOVERABLE_SOURCES = frozenset({"silent_timeout_sigterm"})
+RECOVERABLE_SOURCES = frozenset({"silent_timeout_sigterm", "upgrade_restart", "startup_kill"})
+
+STARTUP_GRACE_DEFAULT_SECONDS = 30.0
 
 _UPGRADE_ENV_FLAGS = ("GRAPE_UPGRADE_WINDOW", "GRAPE_UPGRADE_IN_PROGRESS",
                       "GRAPE_WORKER_UPGRADING")
@@ -139,6 +141,80 @@ def upgrade_window_active(chain: "list[str] | None" = None) -> bool:
     return any(hint in joined for hint in _UPGRADE_PARENT_HINTS)
 
 
+def startup_grace_seconds() -> float:
+    try:
+        return max(0.0, float(os.environ.get("GRAPE_STARTUP_GRACE_SECONDS", "30")))
+    except (TypeError, ValueError):
+        return STARTUP_GRACE_DEFAULT_SECONDS
+
+
+def _cgroup_dirs() -> list[str]:
+    dirs: list[str] = []
+    try:
+        with open("/proc/self/cgroup", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                parts = line.strip().split(":", 2)
+                if len(parts) != 3:
+                    continue
+                _hier, controllers, path = parts
+                rel = path.lstrip("/")
+                if not controllers:
+                    dirs.append(os.path.join("/sys/fs/cgroup", rel))
+                elif "memory" in controllers.split(","):
+                    dirs.append(os.path.join("/sys/fs/cgroup", rel))
+                    dirs.append(os.path.join("/sys/fs/cgroup/memory", rel))
+    except OSError:
+        pass
+    dirs.extend(("/sys/fs/cgroup", "/sys/fs/cgroup/memory"))
+    out: list[str] = []
+    for d in dirs:
+        if d and d not in out:
+            out.append(d)
+    return out
+
+
+def _read_cgroup_text(name: str) -> "str | None":
+    for d in _cgroup_dirs():
+        try:
+            with open(os.path.join(d, name), encoding="utf-8", errors="replace") as fh:
+                return fh.read()
+        except OSError:
+            continue
+    return None
+
+
+def _parse_memory_events(raw: "str | None") -> "dict | None":
+    if raw is None:
+        return None
+    out: dict = {}
+    for line in raw.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        try:
+            out[parts[0]] = int(parts[1])
+        except ValueError:
+            continue
+    return out or None
+
+
+def _parse_cgroup_int(raw: "str | None") -> "int | None":
+    if raw is None:
+        return None
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return None
+
+
+def collect_cgroup_evidence() -> dict:
+    return {
+        "memory_events": _parse_memory_events(_read_cgroup_text("memory.events")),
+        "memory_peak": _parse_cgroup_int(_read_cgroup_text("memory.peak")),
+        "memory_max": _parse_cgroup_int(_read_cgroup_text("memory.max")),
+    }
+
+
 def worker_code_version() -> str:
     try:
         from src.kernel.worker_package import worker_code_version as _wcv
@@ -156,6 +232,7 @@ def collect_worker_context(pid: "int | None" = None,
         "upgrade_window": upgrade_window_active(_chain),
         "oom_score": _read_proc_int(_pid, "oom_score"),
         "parent_chain": _chain,
+        "cgroup": collect_cgroup_evidence(),
     }
 
 
@@ -177,11 +254,14 @@ def classify_termination_source(returncode, *, context: "dict | None" = None,
         return "unknown"
     if code >= 0:
         return "unknown"
-    if code == -9:
-        return "external_kill"
     ctx = context or {}
     if ctx.get("upgrade_window"):
         return "upgrade_restart"
+    if (not had_output and elapsed_seconds is not None
+            and 0 <= float(elapsed_seconds) <= startup_grace_seconds()):
+        return "startup_kill"
+    if code == -9:
+        return "external_kill"
     threshold = silent_timeout_seconds
     if threshold is None:
         try:
@@ -207,6 +287,46 @@ def build_termination_attribution(returncode, *, context: "dict | None" = None,
         "termination_source": source,
         "recoverable": source in RECOVERABLE_SOURCES,
         "worker_context": ctx,
+    }
+
+
+def _elapsed_since_started_at(started_at, now=None) -> "float | None":
+    text = str(started_at or "").strip()
+    if not text:
+        return None
+    from datetime import datetime, timezone
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    base = now or datetime.now(timezone.utc)
+    elapsed = (base - parsed).total_seconds()
+    return elapsed if elapsed >= 0 else None
+
+
+def build_server_fallback_attribution(exit_code, *, started_at=None,
+                                      had_output: bool = False,
+                                      now=None) -> "dict | None":
+    try:
+        code = int(exit_code)
+    except (TypeError, ValueError):
+        return None
+    if code == 143:
+        code = -15
+    if code >= 0:
+        return None
+    elapsed = _elapsed_since_started_at(started_at, now=now)
+    source = "unknown"
+    if (not had_output and elapsed is not None
+            and 0.0 <= elapsed <= startup_grace_seconds()):
+        source = "startup_kill"
+    sig = _signal_name(code) or f"signal({code})"
+    return {
+        "termination_signal": sig,
+        "termination_source": source,
+        "recoverable": source in RECOVERABLE_SOURCES,
     }
 
 

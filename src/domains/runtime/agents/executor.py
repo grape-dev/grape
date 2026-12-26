@@ -613,7 +613,6 @@ def _safe_terminate(proc, label: str = "", grace_seconds: float | None = None) -
 
 _LOG_TAIL_MAX_LINES = 50
 _LOG_TAIL_MAX_BYTES = 4096
-_OOM_KEYWORDS = ("out of memory", "oom-killer", "oom_reaper", "killed process")
 
 STDERR_TAIL_BYTES_DEFAULT = 2000
 
@@ -728,29 +727,24 @@ def _push_exit_tail(tail: list, line: str):
     cap_stdout_tail(tail)
 
 
-def _oom_kill_evidence() -> bool:
-    if not hasattr(os, "getpgid"):
-        return False
-    for cmd in (["dmesg"], ["journalctl", "-k", "--no-pager", "-n", "200"]):
-        try:
-            _out = subprocess.run(cmd, capture_output=True, timeout=5).stdout
-            _txt = _out.decode("utf-8", "replace").lower()
-            if any(k in _txt for k in _OOM_KEYWORDS):
-                return True
-        except Exception:
-            continue
-    for _path in ("/var/log/syslog", "/var/log/messages", "/var/log/kern.log"):
-        try:
-            with open(_path, "rb") as _f:
-                _f.seek(0, 2)
-                _size = _f.tell()
-                _f.seek(max(0, _size - _LOG_TAIL_MAX_BYTES))
-                _txt = _f.read().decode("utf-8", "replace").lower()
-            if any(k in _txt for k in _OOM_KEYWORDS):
-                return True
-        except Exception:
-            continue
-    return False
+def _verifiable_oom_evidence(termination_attr) -> "dict | None":
+    if not isinstance(termination_attr, dict):
+        return None
+    ctx = termination_attr.get("worker_context")
+    if not isinstance(ctx, dict):
+        return None
+    cg = ctx.get("cgroup")
+    if not isinstance(cg, dict):
+        return None
+    events = cg.get("memory_events")
+    if not isinstance(events, dict):
+        return None
+    oom_kill = events.get("oom_kill")
+    if isinstance(oom_kill, bool) or not isinstance(oom_kill, int):
+        return None
+    if oom_kill > 0:
+        return {"oom_kill": oom_kill}
+    return None
 
 
 def _attach_session_tmpdir_guard(env: dict, cwd: str, label: str) -> str:
@@ -1989,7 +1983,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 yield (evt_type, data)
         if done_ar is not None:
             _abrupt_notes = [e for e in (done.get("errors") or [])
-                             if e.startswith(("suspected OOM", "killed by SIGKILL"))]
+                             if e.startswith(("OOM kill (", "killed by SIGKILL"))]
             done = done_ar
             _retry_outcome = ("recovered" if done.get("exit_code", 0) == 0
                               else "still_failed")
@@ -2860,12 +2854,13 @@ def _run_once_terminal(ctx):
             _diag(f"{ctx.backend.name} exited rc={ctx._exit_code}")
         if ctx._exit_code != 0:
             if ctx._exit_code == -9:
-                if _oom_kill_evidence():
+                _oom_ev = _verifiable_oom_evidence(ctx._termination_attr)
+                if _oom_ev:
                     _diag(
-                        "suspected OOM (SIGKILL, kernel oom-killer evidence in system logs)")
+                        f"OOM kill (cgroup memory.events oom_kill={_oom_ev['oom_kill']})")
                 else:
                     _diag(
-                        "killed by SIGKILL (no oom-killer evidence in system logs)")
+                        "killed by SIGKILL (cgroup oom_kill evidence unavailable)")
             if not ctx.stderr_output.strip():
                 _tail_text = _redact("\n".join(ctx._log_tail), ctx._tokens)
                 if ctx._log_tail:

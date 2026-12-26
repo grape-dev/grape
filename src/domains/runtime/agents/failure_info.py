@@ -864,6 +864,84 @@ def _retry_fields(error_class: str = "", message: str = "", exit_code=None,
     return out
 
 
+def _sanitize_cgroup(raw) -> dict:
+    raw = raw if isinstance(raw, dict) else {}
+    events = raw.get("memory_events")
+    ev_out = None
+    if isinstance(events, dict) and events:
+        parsed = {}
+        for key, val in events.items():
+            if isinstance(val, bool):
+                continue
+            if isinstance(val, int):
+                parsed[str(key)] = val
+            elif isinstance(val, str):
+                try:
+                    parsed[str(key)] = int(val.strip())
+                except ValueError:
+                    continue
+        ev_out = parsed or None
+    out: dict = {"memory_events": ev_out}
+    for key in ("memory_peak", "memory_max"):
+        val = raw.get(key)
+        num = None
+        if isinstance(val, int) and not isinstance(val, bool):
+            num = val
+        elif isinstance(val, str):
+            try:
+                num = int(val.strip())
+            except ValueError:
+                num = None
+        out[key] = num
+    return out
+
+
+def _sanitize_worker_context(worker_context) -> dict:
+    if not isinstance(worker_context, dict) or not worker_context:
+        return {}
+    ctx = {}
+    _ver = _clip(worker_context.get("worker_version"), MAX_ACTOR)
+    if _ver:
+        ctx["worker_version"] = _ver
+    if worker_context.get("upgrade_window") is not None:
+        ctx["upgrade_window"] = bool(worker_context.get("upgrade_window"))
+    _oom_val = worker_context.get("oom_score")
+    if _oom_val is not None:
+        try:
+            ctx["oom_score"] = int(_oom_val)
+        except (TypeError, ValueError):
+            pass
+    chain = worker_context.get("parent_chain")
+    if isinstance(chain, list):
+        from src.domains.runtime.agents.termination_attribution import (
+            PARENT_CHAIN_DEPTH,
+        )
+        ctx["parent_chain"] = [_clip(c, MAX_ACTOR) for c in chain[:PARENT_CHAIN_DEPTH] if str(c or "").strip()]
+    if "cgroup" in worker_context or isinstance(worker_context.get("cgroup"), dict):
+        ctx["cgroup"] = _sanitize_cgroup(worker_context.get("cgroup"))
+    return ctx
+
+
+def apply_termination_attribution(info, attribution) -> dict:
+    if not isinstance(info, dict) or not isinstance(attribution, dict):
+        return info
+    if not info.get("termination_signal"):
+        _sig = _clip(attribution.get("termination_signal"), MAX_ERROR_TYPE)
+        if _sig:
+            info["termination_signal"] = _sig
+    if not info.get("termination_source"):
+        _src = _clip(attribution.get("termination_source"), MAX_PHASE)
+        if _src:
+            info["termination_source"] = _src
+    if info.get("recoverable") is None and attribution.get("recoverable") is not None:
+        info["recoverable"] = bool(attribution.get("recoverable"))
+    if not info.get("worker_context"):
+        _ctx = _sanitize_worker_context(attribution.get("worker_context"))
+        if _ctx:
+            info["worker_context"] = _ctx
+    return info
+
+
 def build_failure_info(*, error_type: str = "", phase: str = "", message: str = "",
                        runtime: str = "", agent: str = "", exit_code=None,
                        phase_label: str = "", module: str = "", port: str = "",
@@ -1017,23 +1095,7 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
     if _src:
         info["termination_source"] = _src
     if isinstance(worker_context, dict) and worker_context:
-        ctx = {}
-        _ver = _clip(worker_context.get("worker_version"), MAX_ACTOR)
-        if _ver:
-            ctx["worker_version"] = _ver
-        if worker_context.get("upgrade_window") is not None:
-            ctx["upgrade_window"] = bool(worker_context.get("upgrade_window"))
-        if worker_context.get("oom_score") is not None:
-            try:
-                ctx["oom_score"] = int(worker_context.get("oom_score"))
-            except (TypeError, ValueError):
-                pass
-        chain = worker_context.get("parent_chain")
-        if isinstance(chain, list):
-            from src.domains.runtime.agents.termination_attribution import (
-                PARENT_CHAIN_DEPTH,
-            )
-            ctx["parent_chain"] = [_clip(c, MAX_ACTOR) for c in chain[:PARENT_CHAIN_DEPTH] if str(c or "").strip()]
+        ctx = _sanitize_worker_context(worker_context)
         if ctx:
             info["worker_context"] = ctx
     if recoverable is not None:
@@ -1342,6 +1404,10 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
         upstream_message=info.get("upstream_message", ""),
         sandbox_id=info.get("sandbox_id"),
         engines=info.get("engines"),
+        termination_signal=info.get("termination_signal", ""),
+        termination_source=info.get("termination_source", ""),
+        worker_context=info.get("worker_context"),
+        recoverable=info.get("recoverable"),
     )
     # Issue #6511：收尾兜底重建时必须保留补偿路径附加的原始 task/event 关联与最后
     # 已知事件；否则 update_event_complete 会把它们从 failure_info 里洗掉。
