@@ -2304,9 +2304,10 @@ def _issue_attachments_batch_uncached(repo_keys: list[str]) -> dict[str, list[di
     result: dict[str, list[dict]] = {}
     for owner, rname in _issue_attachment_targets(repo_keys):
         try:
-            from src.domains.runtime.storage import get_storage
-            from src.domains.runtime.issues_center import _ATTACH_IMAGE_EXTS, _attach_filename
             import os as _os
+
+            from src.domains.runtime.issues_center import _ATTACH_IMAGE_EXTS, _attach_filename
+            from src.domains.runtime.storage import get_storage
             storage = get_storage()
             if storage:
                 from src.domains.runtime.issues_center import _attach_obs_key, _attach_url
