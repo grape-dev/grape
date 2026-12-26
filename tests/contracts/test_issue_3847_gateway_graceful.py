@@ -1,3 +1,4 @@
+{"event":"session tmpdir switched","class":"tmpfs_nonpersistent","component":"worker","task_id":"t_bf9b5db9a762","task_key":"t_bf9b5db9a762","original":"/tmp/opencode/t_bf9b5db9a762","new":"/root/grape-workspaces/gitcode/grape-dev/grape/issues/8105/pr-4822/coding/.tmp/t_bf9b5db9a762","reason":"sandbox-tmpfs","scope":"workspace","fallback":"1","engine":"hermes-worker-ecs-grape-wo-0002","worker_version":"h-ca0162d1b099","issue":7320}
 import http.server
 import os
 import re
@@ -174,12 +175,18 @@ def test_every_proxy_location_overrides_forwarded_headers(tpl):
     conf = _read(tpl)
     locs = _proxy_locations(conf)
     assert len(locs) >= 8, f"{tpl}: 反代 location 数量异常（{len(locs)}）"
+    expected = {
+        "X-Forwarded-For": "$remote_addr",
+        "X-Real-IP": "$remote_addr",
+        "X-Forwarded-Proto": "$scheme",
+        "X-Forwarded-Host": "$host",
+    }
     for header, body in locs:
-        for name in ("X-Forwarded-For", "X-Real-IP"):
+        for name, value_expected in expected.items():
             m = re.search(rf"^\s*proxy_set_header\s+{name}\s+(\S+);", body, re.M)
             assert m, f"{tpl}: {header} 缺少 {name}（location 覆盖 server 级，缺行即无转发头）"
-            assert m.group(1) == "$remote_addr", (
-                f"{tpl}: {header} 的 {name} 必须为覆盖式 $remote_addr，实际 {m.group(1)}"
+            assert m.group(1) == value_expected, (
+                f"{tpl}: {header} 的 {name} 必须为覆盖式 {value_expected}，实际 {m.group(1)}"
             )
 
 
