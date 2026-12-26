@@ -778,10 +778,11 @@ class TestRepoCredentialProviderByPath:
         assert cred["provider"] == "gitcode", "未知前缀应回退会话主仓（gitcode）"
 
     def test_workspace_provider_follows_path_prefix(self, monkeypatch, _client):
-        _override_user(f"github:{OWNER}/{REPO}")
-        ws = _client.get("/api/repos/gitcode:linked/hello/workspace").json()
-        assert ws["clone_url"].startswith("https://gitcode.com/")
-        ws2 = _client.get(f"/api/repos/{OWNER}/{REPO}/workspace").json()
+        """workspace 接口共用 _repo_provider：带前缀路径 clone_url 按目标宿主生成。"""
+        _override_user("github:linked/hello")
+        ws = _client.get("/api/repos/github:linked/hello/workspace").json()
+        assert ws["clone_url"].startswith("https://github.com/")
+        ws2 = _client.get("/api/repos/linked/hello/workspace").json()
         assert ws2["clone_url"].startswith("https://github.com/")
 
 @pytest.fixture

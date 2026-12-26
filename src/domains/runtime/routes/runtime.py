@@ -419,8 +419,7 @@ def _credential_reject_diag(row) -> tuple[str, str, list]:
         _status = (row[3] or "").strip().lower() or "unknown"
         _hint = (f"cred id={row[0]} name={row[1]!r} device={_log_safe(row[2], 80) or '-'} "
                  f"status={row[3]}")
-        with db_lock:
-            c = db.cursor()
+        with _dbreg.read_cursor_for("runtime") as c:
             c.execute("SELECT id, name FROM agent_runtimes WHERE credential_id=? "
                       "ORDER BY id LIMIT 8", (row[0],))
             _engines = [[e[0], e[1]] for e in c.fetchall()]
@@ -570,21 +569,21 @@ def _require_credential_ctx(request: Request) -> CredentialContext:
         _reject_credential(request, ip, token, None, "badprefix", "bad_prefix",
                            {"code": 401, "message": "invalid runtime credential"})
     h = hashlib.sha256(token.encode()).hexdigest()
-    with db_lock:
-        c = db.cursor()
+    # runtime_credentials 归运行域：走域感知只读游标（单库/测试回落主库，三库走 runtime 连接）。
+    with _dbreg.read_cursor_for("runtime") as c:
         c.execute(
             "SELECT id, scope, owner_name, owner_id, repo_key "
             "FROM runtime_credentials WHERE token_hash=? AND status='active'", (h,))
         row = c.fetchone()
-        _ua_id = None
-        if row and (row[1] or "").strip().lower() == "user" and (row[2] or ""):
-            try:
-                from src.domains.mgmt import public as _mg_ua
-                _ua_id = _mg_ua.active_account_id_by_username(row[2]) or None
-            except Exception as _e_ua:
-                log.warning(f"whoami ctx: owner id resolution failed ({_e_ua})")
-        if row:
-            row = (row[0], row[1], row[2], row[3], row[4], _ua_id)
+    _ua_id = None
+    if row and (row[1] or "").strip().lower() == "user" and (row[2] or ""):
+        try:
+            from src.domains.mgmt import public as _mg_ua
+            _ua_id = _mg_ua.active_account_id_by_username(row[2]) or None
+        except Exception as _e_ua:  # noqa: BLE001
+            log.warning(f"whoami ctx: owner id resolution failed ({_e_ua})")
+    if row:
+        row = (row[0], row[1], row[2], row[3], row[4], _ua_id)
     if not row:
         _diag_row = _credential_row_by_hash(h)
         _reject_credential(request, ip, token, _diag_row, h[:8], None,

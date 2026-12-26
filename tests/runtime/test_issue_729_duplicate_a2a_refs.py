@@ -12,12 +12,14 @@ def _clean():
         c = db.cursor()
         c.execute("DELETE FROM agent_tasks WHERE repo_key LIKE 'gitcode:test729/%'")
         c.execute("DELETE FROM events WHERE repo_key LIKE 'gitcode:test729/%'")
+        c.execute("DELETE FROM devops_pipeline_scene WHERE repo_key LIKE 'gitcode:test729/%'")
         db.commit()
     yield
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM agent_tasks WHERE repo_key LIKE 'gitcode:test729/%'")
         c.execute("DELETE FROM events WHERE repo_key LIKE 'gitcode:test729/%'")
+        c.execute("DELETE FROM devops_pipeline_scene WHERE repo_key LIKE 'gitcode:test729/%'")
         db.commit()
 
 
@@ -130,6 +132,14 @@ class TestCrossPipelineDedup:
 
     def test_duplicate_handoff_returns_original_event(self):
         from src.domains.runtime.routes.webhook import _cross_pipeline_handoff
+        # 目标场景须在本仓库已应用（A2A scene gate），否则在去重前即被拦截。
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT INTO devops_pipeline_scene (scene_id, name, repo_key, "
+                "nodes_json, is_active) VALUES (?,?,?,?,1)",
+                ("default", "default", REPO, json.dumps([{"id": "vod"}])))
+            db.commit()
         _insert_event(7306, status="running", agent_type="issue", scene_id="default")
         _insert_task("task-729-cross", 7306, status="completed",
                      result_text=json.dumps({"conclusion": "Spec 已确认，交办 coding"}))
@@ -138,6 +148,8 @@ class TestCrossPipelineDedup:
             {}, "", None, "ctx", "test729/repo", "actor")
         assert res["ok"] is False
         assert res["error"] == "duplicate_handoff"
+        # #7498(45748)：既有记录 seq 同时出现在顶层与 original_event。
+        assert res["existing_seq"] == 7306
         oe = res["original_event"]
         assert oe["seq"] == 7306
         assert oe["agent"] == "issue"

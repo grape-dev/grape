@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from src.api.a2a_dispatch_idempotency import detect_comment_only_rectification
 from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
-    _event_head_sha, _sha_aligned, derive_reviewed_head_sha,
+    _sha_aligned, derive_reviewed_head_sha,
     event_idempotency_key, event_round, normalize_round, resolve_live_pr_head,
 )
 from src.kernel.config import log
@@ -42,8 +42,8 @@ def _candidate_dedupe(candidate: dict, cur_key: str, live_sha: str,
     if exclude_seq and seq == exclude_seq:
         return False, 0, "", 0, ""
     payload = candidate.get("payload") or {}
-    head = _event_head_sha(payload, candidate.get("result") or "",
-                           candidate.get("summary") or "")
+    head = derive_reviewed_head_sha(payload, candidate.get("result") or "",
+                                    candidate.get("summary") or "")
     if not head and fallback_head:
         head = str(fallback_head).strip().lower()
     cand_key = str(candidate.get("idempotency_key") or "").strip()
@@ -171,11 +171,19 @@ def evaluate_qa_review_dispatch(repo_key: str, pr_number, issue_number=None,
 
         live_sha, live_reason = resolve_live_pr_head(repo_key, _pr)
         out["head_sha"] = live_sha
+        if not live_sha:
+            # 解析失败不得退回历史/请求 head 判重，否则返工复测被误折叠；
+            # fail-open 放行并落 reason 供审计。
+            log.warning(f"qa review guard: live head unresolved "
+                        f"(repo={repo_key} pr=#{_pr} reason={live_reason or '-'}); "
+                        f"fail-open dispatch")
+            out["reason"] = REASON_LIVE_HEAD_UNRESOLVED
+            return out
 
         latest = find_latest_qa_event_by_pr(repo_key, _pr)
         if latest:
             out["last_qa_seq"] = int(latest.get("seq") or 0)
-            out["last_qa_head_sha"] = _event_head_sha(
+            out["last_qa_head_sha"] = derive_reviewed_head_sha(
                 latest.get("payload") or {}, latest.get("result") or "",
                 latest.get("summary") or "")
             out["last_qa_round"] = normalize_round(
@@ -278,13 +286,6 @@ def evaluate_qa_review_dispatch(repo_key: str, pr_number, issue_number=None,
             _cur_round and out["last_qa_round"]
             and _cur_round > out["last_qa_round"])
 
-        if not live_sha and not _cur_key:
-            log.warning(f"qa review guard: live head unresolved "
-                        f"(repo={repo_key} pr=#{_pr} reason={live_reason or '-'}); "
-                        f"fail-open dispatch")
-            out["reason"] = REASON_LIVE_HEAD_UNRESOLVED
-            return out
-
         downstream = find_active_coding_event_by_pr(
             repo_key, _pr, issue_number, exclude_seq=exclude_seq)
         if downstream:
@@ -297,13 +298,6 @@ def evaluate_qa_review_dispatch(repo_key: str, pr_number, issue_number=None,
                        downstream_seq=_primary,
                        downstream_status=str(downstream.get("status") or ""),
                        blocking_seqs=sorted(_blocking))
-            return out
-
-        if not live_sha:
-            log.warning(f"qa review guard: live head unresolved "
-                        f"(repo={repo_key} pr=#{_pr} reason={live_reason or '-'}); "
-                        f"fail-open dispatch")
-            out["reason"] = REASON_LIVE_HEAD_UNRESOLVED
             return out
 
         if _rect_source:

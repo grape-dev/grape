@@ -148,12 +148,12 @@ def _assert_caller_owns_repos(user: dict, repo_keys) -> None:
 
     username = (user.get("username") or "").strip()
     visible_bare: list[str] = []
-    if username:
+    if str(user.get("id") or "").strip():
         try:
             from src.domains.mgmt.user import db as user_db
             visible_bare = [from_repo_key(r["repo_key"]) for r in (user_db.get_user_repos(user["id"]) or [])]
-        except Exception as _e_vis:
-            log.warning(f"_assert_caller_owns_repos: resolve visible repos failed user={username}: {_e_vis}")
+        except Exception as _e_vis:  # noqa: BLE001 - 读不到可见集合时 fail-closed（下面 403）
+            log.warning(f"_assert_caller_owns_repos: resolve visible repos failed user={username or user.get('id')}: {_e_vis}")
             visible_bare = []
     for rk in repo_keys or ():
         if not any(bare_matches(rk, vb) for vb in visible_bare):
@@ -2710,8 +2710,18 @@ def change_credential_scope(cid: str, body: CredScopeBody, user: dict = Depends(
         [*(body.repo_keys or []), raw_key])
     if scope == "repo" and not _scope_keys:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "仓库 scope 需填写 repo_key"})
+    # Issue #5237 授权边界：切换 scope 时绑定集合同样必须都在调用方可见仓库内；
+    # 同集合重写是幂等操作（授权边界未变化），不因调用方可见缓存缺失而拒绝。
+    _same_scope_keys = False
     if scope == "repo":
-        _assert_caller_owns_repos(user, _scope_keys)
+        try:
+            _cur_keys = [from_repo_key(k) for k in _rt.credential_repo_keys(int(cid or 0)) or []]
+            _same_scope_keys = ({k.lower() for k in _cur_keys}
+                                == {from_repo_key(k).lower() for k in _scope_keys})
+        except Exception:
+            _same_scope_keys = False
+        if not _same_scope_keys:
+            _assert_caller_owns_repos(user, _scope_keys)
     repo_key = _scope_keys[0] if _scope_keys else ""
     _new_org_id = ""
     if scope == "repo" and repo_key:
@@ -2788,7 +2798,6 @@ def update_credential_repos(cid: str, body: CredReposBody, user: dict = Depends(
     _keys: list[str] = _norm_repo_key_list(body.repo_keys or [])
     if not _keys:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "至少需要绑定一个仓库"})
-    _assert_caller_owns_repos(user, _keys)
     row = _rt.read_one_any("runtime_credential_scope_owner_status", (_cid,))
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "凭据不存在"})
@@ -2800,7 +2809,15 @@ def update_credential_repos(cid: str, body: CredReposBody, user: dict = Depends(
                           "message": "仅仓库作用域凭据支持绑定仓库（个人/全局作用域不适用）"})
     if _cowner != (user.get("username") or ""):
         raise HTTPException(status_code=403, detail={"code": 403, "message": "仅凭据 owner 可修改绑定仓库"})
-    _old_keys = [from_repo_key(k) for k in _rt.credential_repo_keys(_cid)]
+    # Issue #5237 授权边界：全量替换后的绑定集合必须都在调用方可见仓库内。
+    # 同集合重写是幂等全量替换（授权集合未变化）：跳过可见性缓存门禁，避免缓存
+    # 缺行把无变更的重写打成 403；新增/替换仓库仍必须过归属校验。
+    _cur_keys = _rt.credential_repo_keys(_cid) or []
+    _old_keys = [from_repo_key(k) for k in _cur_keys]
+    _cur_bare = {from_repo_key(k).lower() for k in _cur_keys}
+    _new_bare = {from_repo_key(k).lower() for k in _keys}
+    if _new_bare != _cur_bare:
+        _assert_caller_owns_repos(user, _keys)
     _applied = _apply_credential_repo_keys(_cid, _keys, "repo")
     log.info(f"Credential repo bindings updated: cid={_cid} repo_keys={_applied} "
              f"by={user.get('username') or ''}")

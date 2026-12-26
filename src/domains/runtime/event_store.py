@@ -3407,7 +3407,7 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                                     if not isinstance(_pv, dict):
                                         _pv = {}
                                     from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
-                                        derive_reviewed_head_sha as _derive_reviewed,
+                                        derive_completion_reviewed_head_sha as _derive_reviewed,
                                     )
                                     _reviewed = _derive_reviewed(_pv, result, "")
                                     _prev_reviewed = str(

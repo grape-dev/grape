@@ -99,7 +99,8 @@ grape feedback submit --json '{"category":"suggestion","title":"CLI 不友好","
 | 端点 | 说明 |
 |------|------|
 | `GET /api/feedback/list?status=&category=&search=&source=user|agent&channel=&os=&plugin_version=&page=&size=` | 管理列表（含 source 筛选、skill/issue 列、客户端上下文三过滤；出参回传 `client_channel`/`plugin_version`/`client_os`）；分页 **0-based**（`page` 默认 0，合法范围 `0..ceil(total/size)-1`），与本文件其余 1-based 列表不同，迁移管理台时注意 |
-| `PUT /api/feedback/{fid}/status` | 状态流转（handler_name 取 admin token username）；Issue #5216：置 `resolved` 时校验关联 Issue 终态，非终态返回 **409** `{detail:{code,message,issue_stage,issue_status,needs_confirmation:true}}`，请求体带 `confirm=true` 二次确认后放行；admin 手工 resolved/closed 不被自动对账覆盖 |
+| `PUT /api/feedback/{fid}/status` | 状态流转（handler_name 取 admin token username）；Issue #5216：置 `resolved` 时校验关联 Issue 终态，非终态返回 **409** `{detail:{code,message,issue_stage,issue_status,needs_confirmation:true}}`，请求体带 `confirm=true` 二次确认后放行；admin 手工 resolved/closed 不被自动对账覆盖；Issue #7527：技能类反馈置 `resolved` 前必须有关联 Issue（`issue_url` 非空），仅凭 `handler_remark` 直接 resolved 返回 `{success:false,code:"ISSUE_LINK_REQUIRED"}`；请求可带 `issue_url`，或 `issue_number` + `issue_repo_key`（缺省行 `repo_key`）挂接既有单，同条 UPDATE 写入同源 `issue_url`/`issue_number`；`issue_url` 尾号与 `issue_number` 不一致返回 `ISSUE_LINK_MISMATCH` |
+| `POST /api/feedback/link-issue` | Issue #7527 批量挂接：Body `{feedback_ids:[...], issue_url}` 或 `{feedback_ids:[...], issue_number, issue_repo_key}`；每条反馈在同一 UPDATE 写入同源 `issue_url`/`issue_number`（URL 尾号必须与单号一致），返回 `{success,updated,issue_url,issue_number,items}` |
 | `GET /api/feedback/stats` | 统计（byStatus / byCategory / bySource / byChannel / byOs / byPluginVersion） |
 
 客户端上下文三过滤口径（Issue #4588）：
@@ -125,4 +126,7 @@ grape feedback submit --json '{"category":"suggestion","title":"CLI 不友好","
 - 路由：`skill.scope='official'` → 官方技能仓库（`GRAPE_SKILLS_REPO` 配置，全局 bot 身份）；
   `repo`/`user` → 反馈所属仓库（仓库 bot token 身份）；
 - 幂等：同 `(task_id, skill_name, title)` 只建一个 Issue，组内全部回写；
-- 成功回写 `issue_url`/`issue_number`/`converted_at`；失败/仓库不可达/配置缺失 → 下轮重试，admin 列表可见。
+- 成功回写 `issue_url`/`issue_number`/`converted_at`（二者同源，URL 尾号与单号一致）；失败/仓库不可达/配置缺失 → 下轮重试，admin 列表可见。
+- 历史批量单（来源仓 `repo_key` 与批量单目标仓不同，如反馈 46005/46013/46016 → `grape-dev/grape#7515`）不回填时按显式映射回填：
+  `python3 scripts/backfill_feedback_issue_url.py --issue-repo 7515=gitcode:grape-dev/grape`（dry-run 输出审计清单）加 `--apply` 落库并生成备份、可 `--rollback <backup>`；
+  未提供映射的历史行不猜测目标仓，保留在 unmapped 清单待人工确认。

@@ -10,6 +10,9 @@ from src.api.session_store import get_issue_scene, set_issue_stage
 from src.domains.runtime.engine.terminal_replay import replay_terminal_comments
 from src.kernel.config import log
 from src.kernel.owner_db import db_pair
+from src.kernel.prompt_builder import format_base_url_candidates, resolve_a2a_base
+from src.api.pipeline_constants import NON_PIPELINE_EVENT_TYPES
+from src.kernel.system_trace_events import SYSTEM_TRACE_EVENT_TYPES
 
 
 def issue_resume_core(repo_key: str, issue_number, *, issue_id: int | None = None,
@@ -53,8 +56,12 @@ def issue_resume_core(repo_key: str, issue_number, *, issue_id: int | None = Non
         return out
 
     _events = get_events(repo_key, issue_id=_issue_id, limit=50)
+    # 审计/元数据与系统留痕事件不是执行载体，不能顶替最后完成节点（Issue #7539）。
+    _non_execution = set(NON_PIPELINE_EVENT_TYPES) | set(SYSTEM_TRACE_EVENT_TYPES)
     _last_completed_agent = ""
-    for _e in _events:
+    for _e in reversed(_events):
+        if str(_e.get("event_type") or "") in _non_execution:
+            continue
         if _e.get("status") == "completed" and _e.get("agent_type"):
             _last_completed_agent = _e["agent_type"]
             break

@@ -88,7 +88,11 @@ _SESSION_ONLY_OPERATIONS = frozenset({
     "repos_git_credential", "repos_workspace",
     "tasks_current", "tasks_notify",
     "issues_awaiting-input", "issues_pending-review", "issues_review-pass", "issues_review-reject",
+    # Issue #7539：失败任务会话恢复入口（tk_ 会话作用域校验），session_only。
     "issues_reactivate",
+    "issues_recover_failed",
+    # QA 结论重登记/解除（Issue #6530）：体内 _session_devops_issue 强制 session（qa/sre），
+    # 用户级 grape_/JWT 403——与 review-pass/reject 同口径，未登记会被 token_scope 误标 dual。
     "issues_qa-conclusion",
 })
 

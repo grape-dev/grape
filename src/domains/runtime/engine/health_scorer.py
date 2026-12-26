@@ -98,10 +98,11 @@ def _effective_window_start(runtime_id: int) -> str:
     if not reset_at:
         return window
     try:
-        ts = datetime.fromisoformat(reset_at)
+        from src.domains.runtime.engine.health import parse_iso_datetime
+        ts = parse_iso_datetime(reset_at)
         if ts.tzinfo is None:
             ts = ts.replace(tzinfo=timezone.utc)
-        win_dt = datetime.fromisoformat(window)
+        win_dt = parse_iso_datetime(window)
         if win_dt.tzinfo is None:
             win_dt = win_dt.replace(tzinfo=timezone.utc)
         return ts.isoformat() if ts > win_dt else window
@@ -128,7 +129,8 @@ def _to_sql_utc(ts) -> str:
             tail = body[19:]
             if tail == "" or tail.startswith("."):
                 return body[:19]
-        dt = datetime.fromisoformat(s)
+        from src.domains.runtime.engine.health import parse_iso_datetime
+        dt = parse_iso_datetime(s)
     if dt.tzinfo is not None:
         dt = dt.astimezone(timezone.utc)
     return dt.strftime(_SQL_DT_FMT)
