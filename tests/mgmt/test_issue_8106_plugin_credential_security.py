@@ -116,19 +116,39 @@ def test_put_and_get_config_use_handles_and_mask():
     assert r.json()["config"]["API_KEY"] == "***"
     with db_lock:
         row = db.execute(
-            "SELECT config_json FROM grape_t_plugin_config_overlays"
+            "SELECT id, config_json FROM grape_t_plugin_config_overlays"
             " WHERE scope='personal' AND scope_key=? AND plugin_id=?",
             (str(user["id"]), plugin)).fetchone()
     assert row
-    stored = json.loads(row[0])
+    assert row[0] and uuid.UUID(row[0])
+    stored = json.loads(row[1])
     assert stored["API_KEY"].startswith("vault://cred/")
-    assert "sk-config-8106" not in row[0]
+    assert "sk-config-8106" not in row[1]
     assert stored["mode"] == "fast"
 
     r2 = client.get(f"/api/plugins/{plugin}/config", headers=_headers(user))
     assert r2.status_code == 200, r2.text
     assert "sk-config-8106" not in r2.text
     assert r2.json()["config"]["API_KEY"] == "***"
+
+    handle_before = stored["API_KEY"]
+    r_echo = client.put(
+        f"/api/plugins/{plugin}/config",
+        json={"config": {**r2.json()["config"], "mode": "stable"}},
+        headers=_headers(user))
+    assert r_echo.status_code == 200, r_echo.text
+    with db_lock:
+        erow = db.execute(
+            "SELECT config_json FROM grape_t_plugin_config_overlays"
+            " WHERE scope='personal' AND scope_key=? AND plugin_id=?",
+            (str(user["id"]), plugin)).fetchone()
+    echoed = json.loads(erow[0])
+    assert echoed["API_KEY"] == handle_before
+    assert echoed["mode"] == "stable"
+    from src.domains.mgmt.auth.vault import CredentialVault
+    assert CredentialVault().get_secret(
+        handle_before, expected_owner_id=f"personal:{user['id']}",
+        expected_plugin_id=plugin) == "sk-config-8106"
 
     other_handle = None
     r_other = client.put(
@@ -148,6 +168,65 @@ def test_put_and_get_config_use_handles_and_mask():
         json={"config": {"API_KEY": other_handle}},
         headers=_headers(user))
     assert r3.status_code in (400, 403), r3.text
+
+
+def test_overlay_plaintext_migration_encrypts_credentials():
+    from src.domains.mgmt.auth.vault import CredentialVault
+    from src.domains.mgmt.plugin_config.engine import migrate_plaintext_overlay_secrets
+    from src.kernel.id_gen import uuid7_str
+
+    row_id = uuid7_str()
+    scope_key = f"legacy-{uuid.uuid4().hex[:8]}"
+    plugin = f"plugin-{uuid.uuid4().hex[:8]}"
+    legacy = {"API_KEY": "legacy-overlay-8106", "mode": "fast"}
+    try:
+        with db_lock:
+            db.execute(
+                "INSERT INTO grape_t_plugin_config_overlays"
+                " (id, scope, scope_key, plugin_id, config_json, updated_by)"
+                " VALUES (?,?,?,?,?,?)",
+                (row_id, "personal", scope_key, plugin,
+                 json.dumps(legacy), "legacy"))
+            db.commit()
+
+        dry = migrate_plaintext_overlay_secrets(dry_run=True)
+        assert dry["dry_run"] is True
+        assert dry["pending"] >= 1
+        with db_lock:
+            unchanged = db.execute(
+                "SELECT config_json FROM grape_t_plugin_config_overlays WHERE id=?",
+                (row_id,)).fetchone()
+        assert "legacy-overlay-8106" in unchanged[0]
+
+        report = migrate_plaintext_overlay_secrets()
+        assert report["encrypted"] >= 1
+        with db_lock:
+            row = db.execute(
+                "SELECT config_json FROM grape_t_plugin_config_overlays WHERE id=?",
+                (row_id,)).fetchone()
+        migrated = json.loads(row[0])
+        assert "legacy-overlay-8106" not in row[0]
+        assert migrated["mode"] == "fast"
+        assert migrated["API_KEY"].startswith("vault://cred/")
+        assert CredentialVault().get_secret(
+            migrated["API_KEY"], expected_owner_id=f"personal:{scope_key}",
+            expected_plugin_id=plugin) == "legacy-overlay-8106"
+
+        again = migrate_plaintext_overlay_secrets()
+        assert again["encrypted"] == 0
+        with db_lock:
+            row2 = db.execute(
+                "SELECT config_json FROM grape_t_plugin_config_overlays WHERE id=?",
+                (row_id,)).fetchone()
+        assert json.loads(row2[0])["API_KEY"] == migrated["API_KEY"]
+    finally:
+        with db_lock:
+            db.execute(
+                "DELETE FROM grape_t_plugin_config_overlays WHERE id=?", (row_id,))
+            db.execute(
+                "DELETE FROM grape_t_plugin_credential_vault WHERE owner_id=?",
+                (f"personal:{scope_key}",))
+            db.commit()
 
 
 def test_child_env_is_whitelisted(monkeypatch):

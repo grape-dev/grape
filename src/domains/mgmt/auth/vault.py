@@ -120,8 +120,10 @@ def migrate_plaintext_secrets(dry_run: bool = False) -> dict:
     report = {
         "dry_run": bool(dry_run),
         "scanned": 0,
+        "pending": 0,
         "encrypted": 0,
         "skipped": 0,
+        "errors": 0,
     }
     try:
         with db_lock:
@@ -139,24 +141,39 @@ def migrate_plaintext_secrets(dry_run: bool = False) -> dict:
             report["skipped"] += 1
             continue
         pending.append((ref, value))
+    report["pending"] = len(pending)
     if dry_run:
-        report["encrypted"] = 0
         return report
     with db_lock:
         for ref, value in pending:
-            sealed = credential_crypto.encrypt(value)
+            try:
+                sealed = credential_crypto.encrypt(value)
+            except Exception as e:
+                report["errors"] += 1
+                log.warning(
+                    f"credential_vault: batch migration row failed ref={ref}"
+                    f" error={type(e).__name__}")
+                continue
             if not credential_crypto.is_ciphertext(sealed):
                 report["skipped"] += 1
                 continue
-            db.execute(
-                "UPDATE grape_t_plugin_credential_vault SET secret=? WHERE ref=?",
-                (sealed, ref))
+            try:
+                db.execute(
+                    "UPDATE grape_t_plugin_credential_vault SET secret=? WHERE ref=?",
+                    (sealed, ref))
+            except Exception as e:
+                report["errors"] += 1
+                log.warning(
+                    f"credential_vault: batch migration update failed ref={ref}"
+                    f" error={type(e).__name__}")
+                continue
             report["encrypted"] += 1
         if pending:
             db.commit()
     log.info(
         f"plugin_credential_vault migration scanned={report['scanned']}"
-        f" encrypted={report['encrypted']} skipped={report['skipped']}")
+        f" pending={report['pending']} encrypted={report['encrypted']}"
+        f" skipped={report['skipped']} errors={report['errors']}")
     return report
 
 

@@ -1516,7 +1516,7 @@ def get_plugin_config(name: str, user: dict = Depends(get_current_user_or_api_ke
 @audited
 def put_plugin_config(name: str, body: dict, user: dict = Depends(get_current_user_or_api_key)):
     from src.domains.mgmt.plugin_config.engine import ConfigInheritanceEngine
-    from src.domains.mgmt.plugin_config.mask import mask_config
+    from src.domains.mgmt.plugin_config.mask import drop_mask_placeholders, mask_config
     config = (body or {}).get("config")
     if not isinstance(config, dict):
         raise HTTPException(status_code=400, detail={"code": 400, "message": "config 必须是对象（{参数名: 默认值}）"})
@@ -1524,7 +1524,7 @@ def put_plugin_config(name: str, body: dict, user: dict = Depends(get_current_us
     engine = ConfigInheritanceEngine()
     scope_key = str(user.get("id", 0))
     existing = engine.get_layer_overlay("personal", scope_key, name)
-    merged = {**existing, **cleaned}
+    merged = {**existing, **drop_mask_placeholders(cleaned, existing)}
     try:
         stored = engine.set_layer_overlay(
             "personal", scope_key, name, merged,
