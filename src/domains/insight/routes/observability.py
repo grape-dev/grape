@@ -646,12 +646,14 @@ def obs_incident_issue_register(
         "Pagination uses an opaque cursor: pass the `next_cursor` of the previous page back as "
         "`before` (null `next_cursor` means the end). `truncated_sources` lists sources whose "
         "fetch window was saturated, i.e. older items may exist beyond the returned cursor. "
-        "Per-source freshness/coverage metadata are in `source_meta` (basis = this fetch "
-        "window): `max_last_seen_at`/`lag_sec`/`covered_repos` per source; the task source "
-        "additionally reports `dropped_unregistered`/`dropped_repos` — task incidents from "
-        "repos outside the caller's registered visible set that were silently dropped before "
-        "(Issue #7548), now explicit. `scope` states the visibility basis (visible_repos vs "
-        "global) and differs from the dashboard ops overview org-level scope by design."
+        "Per-source freshness/coverage metadata are in `source_meta` (every requested "
+        "source is listed, computed over the fetch window before cursor paging, with "
+        "`max_last_seen_at`/`lag_sec`/`covered_repos`/`coverage_basis`): the task source "
+        "additionally reports `dropped_unregistered` and structured `dropped_repos` "
+        "(`{source, repo_key}`) — task incidents from repos outside the caller's "
+        "registered visible set that were silently dropped before (Issue #7548), now "
+        "explicit. `scope` states the visibility basis (visible_repos vs global) and "
+        "differs from the dashboard ops overview org-level scope by design."
     ),
 )
 def obs_events(

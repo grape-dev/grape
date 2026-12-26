@@ -239,20 +239,17 @@ def _task_events(user: Dict[str, Any], state: str, repo: str, limit: int,
         out = [x for x in out if ql in _task_hay(x)]
     return out
 
-def _visible_filter(items: List[Dict[str, Any]], repo_keys: Set[str]) -> List[Dict[str, Any]]:
-    if not repo_keys:
-        return []
-    return [x for x in items if (x.get("repo_key") or "") in repo_keys]
-
 def _source_meta(items: List[Dict[str, Any]], as_of: datetime,
+                 sources: Optional[List[str]] = None,
                  extras: Optional[Dict[str, Dict[str, Any]]] = None
                  ) -> Dict[str, Dict[str, Any]]:
     """源级新鲜度/覆盖元数据（Issue #7548）。**只描述本次取数窗口**，不是全量口径：
     `max_last_seen_at` 优先 `last_seen_at`、其次 `started_at`；`lag_sec` 相对 `as_of`；
-    `covered_repos` 为窗口内实际出现事件的仓库键。消费方据此区分「无新事件」与
-    「滞后/未覆盖」，不得当全量新鲜度读。`extras` 按源附加结构化缺口字段（如 task
-    源的 `dropped_unregistered`/`dropped_repos`）。"""
-    per: Dict[str, List[Dict[str, Any]]] = {}
+    `covered_repos` 为窗口内实际出现事件的仓库键；`coverage_basis` 固定为取数窗口。
+    `sources` 中的每个源都会产出条目（窗口内无事件时为空覆盖/空滞后），消费方据此
+    区分「无新事件」与「滞后/未覆盖」；条目在游标过滤前计算，翻页时保持稳定。
+    `extras` 按源附加结构化缺口字段（如 task 源的 `dropped_unregistered`/`dropped_repos`）。"""
+    per: Dict[str, List[Dict[str, Any]]] = {str(s): [] for s in (sources or [])}
     for x in items:
         per.setdefault(str(x.get("source") or ""), []).append(x)
     meta: Dict[str, Dict[str, Any]] = {}
@@ -271,6 +268,7 @@ def _source_meta(items: List[Dict[str, Any]], as_of: datetime,
             "lag_sec": max(0, int((as_of - best).total_seconds())) if best else None,
             "covered_repos": sorted(repos),
             "covered_repo_count": len(repos),
+            "coverage_basis": "fetch_window",
         }
         if extras and src in extras:
             entry.update(extras[src])
@@ -390,14 +388,23 @@ def unified_events(user: Dict[str, Any], sources: Optional[List[str]] = None, st
     if any(s in want for s in ("monitor", "gap", "mutation", "slo")):
         items.extend(_alert_events(user, state, repo, fetch_n, global_scope=global_scope, q=kw))
     task_dropped_unregistered = 0
-    task_dropped_repos: List[str] = []
+    task_dropped_repos: List[Dict[str, str]] = []
     if "task" in want:
         got = _task_events(user, state, repo, fetch_n, q=kw)
         if not global_scope:
-            dropped = [x for x in got if (x.get("repo_key") or "") not in repo_keys]
-            task_dropped_unregistered = len(dropped)
-            task_dropped_repos = sorted({x["repo_key"] for x in dropped if x.get("repo_key")})
-            got = _visible_filter(got, repo_keys)
+            kept: List[Dict[str, Any]] = []
+            dropped_repo_keys: Set[str] = set()
+            for x in got:
+                rk = str(x.get("repo_key") or "")
+                if rk in repo_keys:
+                    kept.append(x)
+                else:
+                    task_dropped_unregistered += 1
+                    if rk:
+                        dropped_repo_keys.add(rk)
+            task_dropped_repos = [{"source": "task", "repo_key": rk}
+                                  for rk in sorted(dropped_repo_keys)]
+            got = kept
         items.extend(got)
     if "change" in want:
         items.extend(_change_events(user, state, repo, fetch_n, repo_keys,
@@ -407,6 +414,10 @@ def unified_events(user: Dict[str, Any], sources: Optional[List[str]] = None, st
 
     items = [x for x in items if x["source"] in want and _state_ok(x, state)]
     items = [_finalize(x) for x in items]
+    source_meta = _source_meta(items, as_of, sources=want, extras={
+        "task": {"dropped_unregistered": task_dropped_unregistered,
+                 "dropped_repos": task_dropped_repos},
+    })
     cur = parse_cursor(before)
     if cur:
         items = [x for x in items
@@ -423,11 +434,6 @@ def unified_events(user: Dict[str, Any], sources: Optional[List[str]] = None, st
     next_cursor = None
     if len(items) > n_limit and page:
         next_cursor = f"{page[-1].get('started_at') or ''}|{page[-1].get('key') or ''}"
-    source_meta = _source_meta(items, as_of, extras={
-        "task": {"dropped_unregistered": task_dropped_unregistered,
-                 "dropped_repos": task_dropped_repos,
-                 "coverage_basis": "fetch_window"},
-    })
     return {"events": page, "total": len(page), "next_cursor": next_cursor,
             "truncated_sources": truncated,
             "by_source": counts, "q": kw, "state": str(state or ""),
