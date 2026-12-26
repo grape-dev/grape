@@ -461,6 +461,11 @@ EXPECTED_PUBLIC = {
     "scenes_list": ("get", "/api/scenes"),
     "scenes_market_applied": ("get", "/api/scenes/market/{market_id}/applied"),
     "scenes_market_apply": ("post", "/api/scenes/market/{market_id}/apply"),
+    # personal Loop PR：复制到个人 Loop / 技能复制到个人仓 / 市场 AI 填充（分支自建端点，
+    # 此前未登记导致本门禁在分支上即红）
+    "scenes_copy_to_personal": ("post", "/api/scenes/{scene_id}/copy-to-personal"),
+    "scenes_market_ai_fill": ("post", "/api/scenes/market/ai-fill"),
+    "scenes_market_ai_fill_result": ("get", "/api/scenes/market/ai-fill/{job_id}"),
     "issues_trigger_pending_pipeline": ("post", "/api/issues/{issue_id}/pipeline/trigger"),
     "categories_tree": ("get", "/api/categories/tree"),
     "issues_terminal_disposition": ("post", "/api/issues/{issue_id}/terminal-disposition"),
@@ -534,6 +539,7 @@ EXPECTED_PUBLIC = {
     "skills_ai_fill": ("post", "/api/skills/by-id/{skill_id}/ai-fill"),
     "skills_convert": ("post", "/api/skills/convert"),
     "skills_convert_scope": ("post", "/api/skills/by-id/{skill_id}/convert"),
+    "skills_copy_to_user": ("post", "/api/skills/by-id/{skill_id}/copy-to-user"),
     "skills_delete": ("delete", "/api/skills/by-id/{skill_id}"),
     "skills_detail": ("get", "/api/skills/by-id/{skill_id}"),
     "skills_download": ("get", "/api/skills/by-id/{skill_id}/download"),
@@ -687,6 +693,8 @@ EXPECTED_PUBLIC = {
     "unsubscribe_task_api_autopilot_tasks__task_id__subscribe_delete": ("delete", "/api/autopilot/tasks/{task_id}/subscribe"),
     "get_subscription_api_autopilot_tasks__task_id__subscription_get": ("get", "/api/autopilot/tasks/{task_id}/subscription"),
     "polish_instruction_api_autopilot_polish_post": ("post", "/api/autopilot/polish"),
+    # dev 周更（weekly-mys / #8029 系列）新增的对外端点此前只进了 schema、未登记在本表，
+    # 本 PR 并入 dev 时同步补登，避免「契约门禁」在并集树上红（与 #4659 功能无关的既有缺口）。
     "context_access_list": ("get", "/api/context/access"),
     "context_approval_approve": ("post", "/api/context/approvals/approve"),
     "context_approval_expire": ("post", "/api/context/approvals/expire"),

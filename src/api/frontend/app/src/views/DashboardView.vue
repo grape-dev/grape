@@ -329,6 +329,14 @@
                 </button>
               </template>
             </div>
+            <button
+              class="ap-btn"
+              style="margin-top: 4px"
+              :disabled="copyPersonal.busy"
+              @click="copyToPersonal()"
+            >
+              {{ t('copy_to_personal') }}
+            </button>
             <button class="ap-btn" style="margin-top: 4px" @click="copySceneFromDetail()">
               {{ t('copy_scene') }}
             </button>
@@ -2799,6 +2807,8 @@ const engineDetachHint = ref('')
 const sceneTagsCache = ref(null)
 // 复制/删除/推荐弹窗
 const copyDlg = reactive({ open: false, name: '' })
+// 复制到个人 Loop 仓库：官方市场技能保持引用，非官方技能补同名个人技能（幂等）
+const copyPersonal = reactive({ busy: false })
 const deleteDlg = reactive({ open: false, id: '', name: '' })
 // Issue #4041：选中个人（user 档）技能落库前二次确认（全仓共享个人资产风险）
 const skillConfirm = reactive({ open: false, name: '', owner: '', key: '' })
@@ -5808,6 +5818,37 @@ function cancelSceneEdit() {
   clearDashDraft(dashOwner.value, dashName.value, 'edit', detail.value.id)
 }
 // 复制场景（Issue #402）
+function copyToPersonal() {
+  const d = detail.value || {}
+  if (!d.id || copyPersonal.busy) return
+  const rk = (currentRepo() || {}).repoKey || ''
+  const repo = rk.indexOf(':') >= 0 ? rk.split(':').slice(1).join('/') : rk
+  copyPersonal.busy = true
+  G.API.post('/scenes/' + encodeURIComponent(d.id) + '/copy-to-personal', { repo: repo })
+    .then(function (r) {
+      const sk = (r && r.skills) || {}
+      // 重名时后端返回 renamed + suffix_key，后缀由当前语言拼装（不落中文进展示名）
+      let copiedName = (r && r.display_name) || ''
+      if (r && r.renamed) {
+        const sfx = G.I18N.t('skills.apply_scene_copy_suffix')
+        if (sfx && sfx.indexOf('skills.') !== 0) copiedName += sfx
+      }
+      G.app.showToast(
+        t('copy_to_personal_ok', {
+          name: copiedName,
+          copied: (sk.copied || []).length,
+          skipped: (sk.skipped || []).length,
+          official: (sk.official || []).length,
+        })
+      )
+    })
+    .catch(function (e) {
+      G.app.showToast((e && e.message) || t('copy_to_personal_failed'))
+    })
+    .finally(function () {
+      copyPersonal.busy = false
+    })
+}
 function copySceneFromDetail() {
   const sn = detail.value.display_name || detail.value.name || ''
   copyDlg.name = (sn + '-copy').slice(0, 40)

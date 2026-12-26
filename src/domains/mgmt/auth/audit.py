@@ -46,6 +46,11 @@ ADMIN_ACTION_EVENT_TYPES = frozenset({
 ADMIN_CONFIG_LEGACY_EVENT_TYPES = frozenset({"admin_config_saved"}) | ADMIN_ACTION_EVENT_TYPES
 
 EVENT_TYPES = frozenset({
+    # 个人 Loop / 技能复制（PR #4659）：三条业务事件若未登记会被 audit 层静默丢弃
+    "scene_copied_to_personal",
+    "skill_copied_to_personal",
+    "skill_copied_to_repo",
+    "skill_copied_to_user",
     "authz_grant",
     "authz_revoke",
     "authz_bundle_created",

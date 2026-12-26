@@ -18348,6 +18348,59 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/skills/by-id/{skill_id}/copy-to-user": {
+      "post": {
+        "tags": [
+          "skills"
+        ],
+        "summary": "Copy a repo skill to the personal skill repo",
+        "description": "Internal UI channel: called by the web app only; no grape CLI command is exposed in this change. Copies a repo-scope skill into the caller's personal skill repo (scope=user). The source repo skill is kept; idempotent: returns the existing personal skill when one with the same name already exists.",
+        "operationId": "skills_copy_to_user",
+        "parameters": [
+          {
+            "name": "skill_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Skill Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/skills/by-id/{skill_id}/copy-to-repo": {
       "post": {
         "tags": [
@@ -22042,6 +22095,191 @@
             }
           }
         },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/scenes/{scene_id}/copy-to-personal": {
+      "post": {
+        "tags": [
+          "scenes"
+        ],
+        "summary": "Copy a loop into the personal loop repo",
+        "description": "Internal UI channel: the web app calls this endpoint directly; no grape CLI command is exposed in this change. Copies the current repo loop into the caller's personal loop repo (scene_market scope=user, source_user_id=caller). Skills coming from the official grape skill market stay referenced; repo/user-scope skills are copied into the personal skill repo unless a personal skill with the same name already exists (idempotent). Name collisions inside the personal repo get a -copy suffix.",
+        "operationId": "scenes_copy_to_personal",
+        "parameters": [
+          {
+            "name": "scene_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Scene Id"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CopySceneToPersonalRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/scenes/market/ai-fill": {
+      "post": {
+        "tags": [
+          "scenes"
+        ],
+        "summary": "Submit loop AI fill job",
+        "description": "Internal UI channel: the web app calls this endpoint directly; no grape CLI command is exposed in this change. Submits an async job that generates personal-loop metadata (display_name/description/tags/intro) from the current node skills and an optional instruction. Returns 202 with a job id; poll `GET /scenes/market/ai-fill/{job_id}` for the result. Async keeps the new endpoint well under the <200ms budget (one LLM round trip; latency is not measured).",
+        "operationId": "scenes_market_ai_fill",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SceneAiFillRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/scenes/market/ai-fill/{job_id}": {
+      "get": {
+        "tags": [
+          "scenes"
+        ],
+        "summary": "Poll loop AI fill job",
+        "description": "Internal UI channel: the web app calls this endpoint directly; no grape CLI command is exposed in this change. Returns the async AI-fill job status: running / done (with result) / failed (with error). Unknown or expired job ids return 404 and the caller should resubmit.",
+        "operationId": "scenes_market_ai_fill_result",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -44149,6 +44387,32 @@
         "type": "object",
         "title": "CopySceneRequest"
       },
+      "CopySceneToPersonalRequest": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "default": ""
+          },
+          "display_name": {
+            "type": "string",
+            "title": "Display Name",
+            "default": ""
+          },
+          "repo": {
+            "type": "string",
+            "title": "Repo",
+            "default": ""
+          },
+          "copy_skills": {
+            "type": "boolean",
+            "title": "Copy Skills",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "CopySceneToPersonalRequest"
+      },
       "CopySkillToRepoRequest": {
         "properties": {
           "repo": {
@@ -44194,7 +44458,8 @@
         "required": [
           "branch_name"
         ],
-        "title": "CreateBranchRequest"
+        "title": "CreateBranchRequest",
+        "description": "建分支入参（Issue #3922）。\n\n- ``branch_name``：只收**分支名**（不收 ``refs/heads/x`` 全 ref）；非法即\n  400 ``INVALID_BRANCH_NAME``（field=branch_name）。\n- ``refs``：来源分支名**或提交 SHA**（commit-ish），默认 ``main``；非法即\n  400 ``INVALID_SOURCE_REF``（field=refs）。"
       },
       "CreateCommentBody": {
         "properties": {
@@ -47329,6 +47594,11 @@
             "type": "string",
             "title": "Display Name",
             "default": ""
+          },
+          "sync_skills": {
+            "type": "boolean",
+            "title": "Sync Skills",
+            "default": false
           }
         },
         "type": "object",
@@ -49838,6 +50108,43 @@
         "type": "object",
         "title": "SceneAdvancedOptionsRevealBody"
       },
+      "SceneAiFillRequest": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name",
+            "default": ""
+          },
+          "display_name": {
+            "type": "string",
+            "title": "Display Name",
+            "default": ""
+          },
+          "description": {
+            "type": "string",
+            "title": "Description",
+            "default": ""
+          },
+          "nodes": {
+            "items": {},
+            "type": "array",
+            "title": "Nodes",
+            "default": []
+          },
+          "instruction": {
+            "type": "string",
+            "title": "Instruction",
+            "default": ""
+          },
+          "target": {
+            "type": "string",
+            "title": "Target",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "SceneAiFillRequest"
+      },
       "SceneCommentRequest": {
         "properties": {
           "content": {
@@ -49847,7 +50154,8 @@
           }
         },
         "type": "object",
-        "title": "SceneCommentRequest"
+        "title": "SceneCommentRequest",
+        "description": "场景评论入参（Issue #6780，纯文本）。"
       },
       "SceneDeployUrlBody": {
         "properties": {
@@ -50025,7 +50333,8 @@
           }
         },
         "type": "object",
-        "title": "SceneNodePluginsBody"
+        "title": "SceneNodePluginsBody",
+        "description": "节点级插件改绑：只改一个节点的插件清单，其余节点与字段原样保留。"
       },
       "SceneNodeSkillBody": {
         "properties": {
@@ -50048,7 +50357,8 @@
         "required": [
           "skill_id"
         ],
-        "title": "SceneNodeSkillBody"
+        "title": "SceneNodeSkillBody",
+        "description": "节点级换技能：只改一个节点的 skill_id/skill，其余节点与字段原样保留。"
       },
       "ScenePracticeRequest": {
         "properties": {
@@ -50074,7 +50384,8 @@
           }
         },
         "type": "object",
-        "title": "ScenePracticeRequest"
+        "title": "ScenePracticeRequest",
+        "description": "分享实践入参（Issue #6577，仅四项）。"
       },
       "SceneReactionRequest": {
         "properties": {
@@ -50087,7 +50398,8 @@
         "required": [
           "value"
         ],
-        "title": "SceneReactionRequest"
+        "title": "SceneReactionRequest",
+        "description": "场景赞/踩入参（Issue #6577）：1=赞 / -1=踩 / 0=取消。"
       },
       "SceneRecommendConfigBody": {
         "properties": {
@@ -50151,7 +50463,8 @@
           }
         },
         "type": "object",
-        "title": "SceneWishRequest"
+        "title": "SceneWishRequest",
+        "description": "市场留言入参（Issue #6577）。"
       },
       "SerialPRReleaseBody": {
         "properties": {
@@ -50965,6 +51278,18 @@
             "type": "string",
             "title": "Description",
             "default": ""
+          },
+          "intro": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Intro"
           },
           "nodes": {
             "items": {},
@@ -52989,7 +53314,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 549,
+  "x-endpoint-count": 553,
   "x-groups": [
     "a2a",
     "agents",
@@ -53036,7 +53361,7 @@
     "track",
     "version"
   ],
-  "x-source-commit": "74cff5e684c97c741833cd7835819759168b4009",
+  "x-source-commit": "e998c871240af24c6ffdf39fdb0401166d44b7e0",
   "x-generated-at": "2026-12-26T09:46:50.713338+00:00",
   "change_reason": "add user-defined observability dashboards and task event stream",
   "updated_at": "2026-12-26T09:47:29.410467+00:00"

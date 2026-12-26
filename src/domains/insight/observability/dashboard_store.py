@@ -335,17 +335,42 @@ def _repo_key_or_sentinel(repo_key: str) -> str:
     return (repo_key or "").strip()
 
 
+def _visible_repo_sql_keys(user: Dict[str, Any]) -> set:
+    from src.kernel.repo_key import from_repo_key, repo_key_candidates, to_repo_key
+    out = set()
+    for rk in _visible_repo_keys(user):
+        if not rk:
+            continue
+        variants = [rk, from_repo_key(rk)]
+        try:
+            variants.extend(repo_key_candidates(to_repo_key(rk)))
+        except Exception:
+            pass
+        for v in variants:
+            if v:
+                out.add(v.lower())
+    return out
+
+
 def list_dashboards(user: Dict[str, Any], repo_key: str = "") -> List[Dict[str, Any]]:
     """列出调用者可见看板（个人级 + 平台预置 + 可见仓库级）。软删行排除。"""
     uid = str(user.get("id") or "")
+    visible_sql_keys = _visible_repo_sql_keys(user)
+    where = "deleted_at IS NULL AND (owner_user_id=? OR is_default=1"
+    params: list = [uid]
+    if visible_sql_keys:
+        ordered = sorted(visible_sql_keys)
+        where += " OR LOWER(repo_key) IN (" + ",".join("?" * len(ordered)) + ")"
+        params.extend(ordered)
+    where += ")"
+    sql = (
+        f"SELECT id, owner_user_id, repo_key, layout_json, schema_version, is_default,"
+        f" name, created_at, updated_at FROM {_TABLE} WHERE {where}"
+    )
     with db_lock:
         c = db.cursor()
-        c.execute(
-            f"SELECT id, owner_user_id, repo_key, layout_json, schema_version, is_default,"
-            f" name, created_at, updated_at FROM {_TABLE}"
-            f" WHERE deleted_at IS NULL")
+        c.execute(sql, params)
         rows = c.fetchall()
-    visible_repos = _visible_repo_keys(user)
     out = []
     for r in rows or []:
         d = _row_to_dict(r)
@@ -353,10 +378,7 @@ def list_dashboards(user: Dict[str, Any], repo_key: str = "") -> List[Dict[str, 
             continue
         if repo_key and d["repo_key"] != _repo_key_or_sentinel(repo_key):
             continue
-        if d["is_default"] or d["owner_user_id"] == uid:
-            out.append(d)
-        elif d["repo_key"] and _repo_visible_in_set(d["repo_key"], visible_repos):
-            out.append(d)
+        out.append(d)
     out.sort(key=lambda d: (not d["is_default"], d["repo_key"], d["name"]))
     return out
 
