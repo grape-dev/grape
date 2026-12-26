@@ -5,6 +5,7 @@ import json
 import socket
 import platform
 import shutil
+import subprocess
 
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _PROJECT_ROOT)
@@ -369,6 +370,63 @@ def check_frontend_assets(project_root=None, base_url=None):
     )
 
 
+def _pre_push_hook_path(root):
+    try:
+        r = subprocess.run(
+            ["git", "-C", root, "rev-parse", "--git-path", "hooks"],
+            check=False, capture_output=True, text=True, timeout=5)
+        if r.returncode == 0 and r.stdout.strip():
+            hooks_dir = r.stdout.strip()
+            if not os.path.isabs(hooks_dir):
+                hooks_dir = os.path.join(root, hooks_dir)
+            return os.path.join(hooks_dir, "pre-push")
+    except Exception:
+        pass
+    return os.path.join(root, ".git", "hooks", "pre-push")
+
+
+def check_pre_push_hook(root=None):
+    root = root or _PROJECT_ROOT
+    try:
+        from src.domains.runtime.engine.branch_guard import HOOK_DEP_MODULES, HOOK_MARKER
+        guard_dep_modules = tuple(HOOK_DEP_MODULES) + ("src.api.contracts_wiring",)
+    except Exception as e:
+        return CheckResult(
+            "pre-push 钩子", "warn",
+            f"守卫模块不可导入: src.domains.runtime.engine.branch_guard "
+            f"({e.__class__.__name__})",
+            "请重装/升级 worker 发行包（scripts/install-worker.sh）补齐守卫模块后重试"
+        )
+    hook_path = _pre_push_hook_path(root)
+    issues = []
+    if not os.path.exists(hook_path):
+        issues.append("未安装 grape 分支守卫钩子（首次建 issue worktree 时自动安装）")
+    else:
+        try:
+            if not os.access(hook_path, os.X_OK):
+                issues.append("钩子存在但不可执行（缺 +x）")
+            with open(hook_path, "r", encoding="utf-8", errors="replace") as f:
+                if HOOK_MARKER not in f.read():
+                    issues.append("pre-push 非 grape 分支守卫钩子（存在其它钩子）")
+        except OSError as e:
+            issues.append(f"钩子读取失败 ({e.__class__.__name__})")
+    missing = []
+    for name in guard_dep_modules:
+        ok, _err = _try_import(name)
+        if not ok:
+            missing.append(name)
+    if missing:
+        return CheckResult(
+            "pre-push 钩子", "warn",
+            f"守卫依赖缺失: {', '.join(missing)}",
+            "请重装/升级 worker 发行包（scripts/install-worker.sh）补齐上述模块后重试"
+        )
+    if issues:
+        return CheckResult("pre-push 钩子", "warn", "; ".join(issues),
+                            "在任意 issue worktree 内执行一次 grape git push 触发钩子自愈安装")
+    return CheckResult("pre-push 钩子", "ok", "钩子可执行，守卫依赖闭包完整")
+
+
 def run_all_checks():
     checks = [
         check_python_version(),
@@ -382,6 +440,7 @@ def run_all_checks():
         check_data_dir(),
         check_auto_detect_url(),
         check_frontend_assets(),
+        check_pre_push_hook(),
     ]
 
     has_error = any(c.status == "error" for c in checks)

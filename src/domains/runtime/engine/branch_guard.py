@@ -44,6 +44,25 @@ def _mark_guard_checked() -> None:
         _outcome["checked"] = True
 
 
+def _set_guard_status(status: str, reason: str, extra: str = "") -> None:
+    _outcome = _guard_outcome_ctx.get()
+    if isinstance(_outcome, dict):
+        _outcome["status"] = status
+        _outcome["reason"] = reason
+        _outcome["extra"] = extra
+
+
+def _emit_status_line(status: str, reason: str, extra: str = "") -> None:
+    line = f"[branch-guard] STATUS={status} reason={reason}"
+    if extra:
+        line += f" {extra}"
+    try:
+        sys.stderr.write(line + "\n")
+        sys.stderr.flush()
+    except Exception:
+        return
+
+
 def _safe_debug(message: str) -> None:
     try:
         log.debug(message)
@@ -102,6 +121,9 @@ UNVERIFIED_REPAIR_HINT = ("请重装/升级 worker 发行包补齐 src/api/contr
                           "；守卫无法完成校验时推送一律阻断，没有放行开关。")
 
 REASON_CODE_LEASE_REJECTED = "guard_lease_rejected"
+STATUS_PASS = "PASS"
+STATUS_BLOCKED = "BLOCKED"
+STATUS_GUARD_DEGRADED = "GUARD_DEGRADED"
 REASON_CODE_PR_MERGED = "guard_pr_merged"
 REASON_CODE_PR_CLOSED = "guard_pr_closed"
 REASON_CODE_REMOTE_DRIFT = "guard_remote_drift"
@@ -1960,6 +1982,7 @@ def _fail_open(reason: str, user_hint: str = "分支守卫降级运行，推送�
                      f"reason={reason_code} {user_hint}；如需跳过本钩子可加 --no-verify\n")
     sys.stderr.write(f"[branch-guard] 修复指引: {HOOK_REPAIR_HINT}\n")
     _mark_guard_fail_open()
+    _set_guard_status(STATUS_GUARD_DEGRADED, reason_code)
     try:
         log.warning(f"branch guard fail-open: {reason}；修复指引: {HOOK_REPAIR_HINT}")
     except Exception:
@@ -2009,6 +2032,9 @@ def _fail_closed(reason: str, user_hint: str,
     except Exception:
         _safe_debug("branch guard blocked log write failed")
     _audit_fail_open(alert)
+    _set_guard_status(STATUS_BLOCKED, alert["reason_code"],
+                      f"exception_type={alert['exception_type']}"
+                      if alert["exception_type"] else "")
     return alert
 
 
@@ -2412,6 +2438,21 @@ def hook_main(argv: list | None = None) -> int:
                                  f"{repo_key}: {_stages} ({e.__class__.__name__}: {e})\n")
     elif rc == 0 and outcome.get("checked") and not outcome.get("fail_open"):
         sys.stderr.write("[branch-guard] guard=passed\n")
+    if outcome.get("status"):
+        _emit_status_line(outcome["status"], outcome.get("reason") or "ok",
+                          outcome.get("extra", ""))
+    elif rc == 0:
+        if issues:
+            _stages = ",".join(sorted(
+                {str((i or {}).get("stage") or "") for i in issues} - {""}))
+            _emit_status_line(STATUS_GUARD_DEGRADED, "guard_degraded_stages",
+                              f"stages={_stages}" if _stages else "")
+        elif outcome.get("fail_open"):
+            _emit_status_line(STATUS_GUARD_DEGRADED, "guard_fail_open")
+        else:
+            _emit_status_line(STATUS_PASS, "ok")
+    else:
+        _emit_status_line(STATUS_BLOCKED, "push_blocked")
     return rc
 
 
@@ -2528,7 +2569,8 @@ def _hook_main(argv: list | None = None) -> int:
             _block(f"branch guard blocked push {repo_key}:{pushed}: "
                    f"reason={_mismatch.get('reason')} head_ref={_mismatch.get('head_ref') or '-'}",
                    _mismatch.get("message") or "branch head.ref mismatch",
-                   code=ERR_CODE_HEAD_REF_MISMATCH)
+                   code=ERR_CODE_HEAD_REF_MISMATCH,
+                   reason=str(_mismatch.get("reason") or "head_ref_mismatch"))
             return 1
     try:
         for pushed, local_sha, remote_sha in refs:
@@ -2540,6 +2582,7 @@ def _hook_main(argv: list | None = None) -> int:
                 _emit_lock_store_degraded_alert(
                     repo_key, pushed, lease.get("reason", ""),
                     lease.get("exception_type", ""))
+                _set_guard_status(STATUS_BLOCKED, REASON_CODE_LOCK_STORE_READONLY)
                 return 1
             if not lease.get("ok"):
                 reason_code = lease.get("reason_code", "")
@@ -2563,7 +2606,8 @@ def _hook_main(argv: list | None = None) -> int:
                        f"cause={lease.get('reason', 'branch_locked')} "
                        f"{lease.get('message', 'branch locked')}",
                        lease.get("message", "branch locked"),
-                       code=lease.get("code") or ERR_CODE_VERIFICATION_FAILED)
+                       code=lease.get("code") or ERR_CODE_VERIFICATION_FAILED,
+                       reason=str(lease.get("reason") or "branch_locked"))
                 return 1
             held.append(pushed)
         for pushed, local_sha, remote_sha in refs:
@@ -2576,7 +2620,8 @@ def _hook_main(argv: list | None = None) -> int:
                            f"{_wf.get('reason')}",
                            _wf.get("message") or "workflow scope missing",
                            code=_wf.get("error_code") or _wf.get("code")
-                           or ERR_CODE_VERIFICATION_FAILED)
+                           or ERR_CODE_VERIFICATION_FAILED,
+                           reason=str(_wf.get("reason") or "workflow_scope_missing"))
                     return 1
                 _advise_workflow_scope_unknown(_wf, repo_key, pushed)
             except Exception as _wf_e:
@@ -2609,7 +2654,8 @@ def _hook_main(argv: list | None = None) -> int:
                                  missing_tables=verdict.get("missing_tables"))
                 else:
                     _block(log_msg, verdict.get("message") or "push blocked",
-                           code=verdict.get("code") or ERR_CODE_VERIFICATION_FAILED)
+                           code=verdict.get("code") or ERR_CODE_VERIFICATION_FAILED,
+                           reason=str(verdict.get("reason") or "push_blocked"))
                 return 1
             _snap = check_target_base_snapshot(
                 repo_key, pushed, local_sha, repo_dir)
@@ -2619,7 +2665,8 @@ def _hook_main(argv: list | None = None) -> int:
                     f"reason={_snap.get('reason')} "
                     f"snapshot={str(_snap.get('snapshot') or '')[:12]}",
                     _snap.get("message") or "base snapshot mismatch",
-                    code=_snap.get("code") or ERR_CODE_VERIFICATION_FAILED)
+                    code=_snap.get("code") or ERR_CODE_VERIFICATION_FAILED,
+                    reason=str(_snap.get("reason") or "base_snapshot_mismatch"))
                 return 1
             if _snap.get("reason") == "cannot_verify":
                 log.warning(f"branch guard base snapshot cannot verify "
@@ -2636,7 +2683,8 @@ def _hook_main(argv: list | None = None) -> int:
                        _bp.get("message") or
                        f"[{ERR_CODE_BASELINE_PUSH_FAILED}] 交付基线补推失败（{_reason}），"
                        f"本次 push 已阻断，避免远端只剩 feat/* 而后续任务无法建树",
-                       code=ERR_CODE_BASELINE_PUSH_FAILED)
+                       code=ERR_CODE_BASELINE_PUSH_FAILED,
+                       reason=str(_reason))
                 return 1
         for pushed, local_sha, remote_sha in refs:
             _set_current_guard_branch(pushed)
@@ -2654,7 +2702,8 @@ def _hook_main(argv: list | None = None) -> int:
                                  f"{pushed}: {e}\n")
 
 
-def _block(log_message: str, user_message: str, code: str = "") -> None:
+def _block(log_message: str, user_message: str, code: str = "", reason: str = "") -> None:
+    _set_guard_status(STATUS_BLOCKED, reason or code or "push_blocked")
     tag = f"[{code}] " if code else ""
     with contextlib.suppress(Exception):
         log.warning(f"{tag}{log_message}" if tag else log_message)

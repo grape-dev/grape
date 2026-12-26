@@ -665,6 +665,7 @@ modules = (
     "src.kernel.otel",                       # worker 侧埋点依赖（零第三方依赖，canonical 入口）
     "src.api.deps",
     "src.api.auth_caps",
+    "src.api.contracts_wiring",
     "opentelemetry.sdk",
     "lark_oapi",
 )
