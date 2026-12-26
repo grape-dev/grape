@@ -135,7 +135,11 @@ def ensure_schema(conn, dialect: str = "sqlite") -> list[str]:
             cur.execute("SELECT 1 FROM information_schema.views "
                         "WHERE table_schema=DATABASE() AND table_name=?", (_ADMIN_VIEW,))
             if cur.fetchone() is None:
-                cur.execute(f"CREATE VIEW {_ADMIN_VIEW} AS {_ADMIN_VIEW_SQL}")
+                try:
+                    cur.execute(f"CREATE VIEW {_ADMIN_VIEW} AS {_ADMIN_VIEW_SQL}")
+                except Exception as exc:
+                    if not _is_duplicate(exc):
+                        raise
         else:
             cur.execute(f"CREATE VIEW IF NOT EXISTS {_ADMIN_VIEW} AS {_ADMIN_VIEW_SQL}")
         conn.commit()
@@ -146,7 +150,7 @@ def ensure_schema(conn, dialect: str = "sqlite") -> list[str]:
 
 def _is_duplicate(exc: Exception) -> bool:
     code = getattr(exc, "args", (None,))[0]
-    if code in (1060, 1061):
+    if code in (1050, 1060, 1061):
         return True
     text = str(exc).lower()
     return "duplicate column" in text or "already exists" in text or "duplicate key name" in text

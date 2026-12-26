@@ -2061,22 +2061,18 @@ def get_issue_visible_skipped(repo_key: str, issue_id: str, limit: int = 50) -> 
     if not repo_key or not issue_id:
         return []
     reasons = ISSUE_DETAIL_VISIBLE_SKIP_REASONS
-    _rph = ",".join("?" for _ in reasons)
-    _raw_id = str(issue_id).lstrip("#")
-    try:
-        with db_lock:
-            c = db.cursor()
-            c.execute(
-                "SELECT reason, event_type, detail, created_at FROM event_skipped "
-                "WHERE repo_key=? AND issue_id IN (?,?) AND reason IN ("
-                + _rph + ") ORDER BY id DESC LIMIT ?",
-                (repo_key, str(issue_id), _raw_id, *reasons, int(limit)))
-            rows = c.fetchall()
-        return [{"reason": r[0] or "", "event_type": r[1] or "",
-                 "detail": r[2] or "", "created_at": r[3] or ""} for r in rows]
-    except Exception as e:  # noqa: BLE001
-        log.warning(f"get_issue_visible_skipped failed repo={repo_key} issue={issue_id}: {e}")
-        return []
+    reason_placeholders = ",".join("?" for _ in reasons)
+    normalized_issue_id = str(issue_id).lstrip("#")
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "SELECT reason, event_type, detail, created_at FROM event_skipped "
+            "WHERE repo_key=? AND issue_id IN (?,?) AND reason IN ("
+            + reason_placeholders + ") ORDER BY id DESC LIMIT ?",
+            (repo_key, str(issue_id), normalized_issue_id, *reasons, int(limit)))
+        rows = c.fetchall()
+    return [{"reason": r[0] or "", "event_type": r[1] or "",
+             "detail": r[2] or "", "created_at": r[3] or ""} for r in rows]
 
 
 def merge_event_payload(seq: int, extra: dict) -> bool:
