@@ -110,6 +110,22 @@ function renderMarkdown(text) {
 const API = (() => {
   const BASE = '/api';
   let _refreshPromise = null;  // 并发 refresh 时所有请求等待同一个 Promise
+  const _MAX_REFRESH_ATTEMPTS = 3;
+  const _REFRESH_BACKOFF_BASE_MS = 1000;
+  const _REFRESH_BACKOFF_MAX_MS = 30000;
+  const _REFRESH_GATE_WINDOW_MS = 60000;
+  let _refreshAttempts = 0;
+  let _refreshGateStartedAt = 0;
+  function _resetRefreshGate() {
+    _refreshAttempts = 0;
+    _refreshGateStartedAt = 0;
+  }
+  function _expireSession() {
+    localStorage.removeItem('token');
+    localStorage.removeItem('user');
+    if (typeof app !== 'undefined' && app.showLogin) app.showLogin();
+    _notifySessionExpired();
+  }
   // Issue #3734: 会话失效广播去重——5 列看板并发 401 只广播一次，避免重复停机/重复提示。
   // 任一成功响应即复位（重新登录后再次失效仍能通知）。
   let _sessionExpiredNotified = false;
@@ -359,16 +375,34 @@ const API = (() => {
   // 并发 401 时所有请求等待同一个 Promise——避免重复 refresh
   function doRefresh() {
     if (_refreshPromise) return _refreshPromise;
+    const now = Date.now();
+    if (!_refreshGateStartedAt || now - _refreshGateStartedAt > _REFRESH_GATE_WINDOW_MS) {
+      _refreshAttempts = 0;
+      _refreshGateStartedAt = now;
+    }
+    if (_refreshAttempts >= _MAX_REFRESH_ATTEMPTS) {
+      _expireSession();
+      const limitErr = new Error(I18N.t('common.session_expired'));
+      limitErr.sessionExpired = true;
+      return Promise.reject(limitErr);
+    }
+    const delay = _refreshAttempts === 0
+      ? 0
+      : Math.min(_REFRESH_BACKOFF_BASE_MS * Math.pow(2, _refreshAttempts - 1), _REFRESH_BACKOFF_MAX_MS);
+    _refreshAttempts += 1;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 10000);
-    _refreshPromise = fetch(BASE + '/auth/refresh', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Requested-With': 'XMLHttpRequest',  // CSRF 保护——跨站伪造无法加自定义 header
-      },
-      credentials: 'same-origin',  // 自动带 HttpOnly cookie 里的 refresh_token
-      signal: controller.signal,
+    let timer = null;
+    _refreshPromise = new Promise(resolve => setTimeout(resolve, delay)).then(() => {
+      timer = setTimeout(() => controller.abort(), 10000);
+      return fetch(BASE + '/auth/refresh', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        credentials: 'same-origin',
+        signal: controller.signal,
+      });
     }).then(r => {
       if (!r.ok) throw new Error('refresh failed');
       return r.json();
@@ -384,16 +418,11 @@ const API = (() => {
       if (e.name === 'AbortError') throw e;  // 浏览器 abort/超时——不清 token
       if (e instanceof TypeError) throw e;   // 网络错误——不清 token
       // refresh 真的失败（HTTP 401/403）——清 token 跳登录
-      localStorage.removeItem('token');
-      localStorage.removeItem('user');
-      // R11-2: Unified to app.showLogin() (DOM switch) instead of location.href='/login'
-      // (整页刷新). This also resolves R7's language prefix issue — showLogin doesn't
-      // involve URL navigation.
-      if (typeof app !== 'undefined' && app.showLogin) app.showLogin();
-      _notifySessionExpired();
+      _expireSession();
+      if (e && typeof e === 'object') e.sessionExpired = true;
       throw e;
     }).finally(() => {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       _refreshPromise = null;
     });
     return _refreshPromise;
@@ -437,11 +466,13 @@ const API = (() => {
       // fail and 401兜底 handles it.
       if (e instanceof TypeError) return token;
       if (e.name === 'AbortError') return token;
+      if (e && e.sessionExpired) return null;
       // HTTP error (refresh_token rejected) — retry once after short delay
       await new Promise(r => setTimeout(r, 500));
       try {
         return await doRefresh();
       } catch (e2) {
+        if (e2 && e2.sessionExpired) return null;
         return token;  // 重试仍失败——返回原 token，交给 401 兜底
       }
     }
@@ -473,7 +504,9 @@ const API = (() => {
       if (e.name === 'AbortError' || e instanceof TypeError) throw e;
       // R11-2: doRefresh already cleared token + called showLogin.
       // No need to duplicate here — just throw the session_expired error.
-      throw new Error(I18N.t('common.session_expired'));
+      const expired = new Error(I18N.t('common.session_expired'));
+      if (e && (e.sessionExpired || e.status === 401)) expired.sessionExpired = true;
+      throw expired;
     });
   }
 
@@ -618,6 +651,7 @@ const API = (() => {
       _sessionExpiredNotified = false;
       _notifySessionRestored();
     }
+    _resetRefreshGate();
     // Issue #63: 响应是 HTML（如 nginx 502 页面或登录页重定向）时，不报 "Unexpected token"
     var ct = r.headers.get('content-type') || '';
     if (ct.indexOf('text/html') !== -1) {
@@ -974,6 +1008,7 @@ const API = (() => {
     setToken: (t) => {
       if (t) localStorage.setItem('token', t); else localStorage.removeItem('token');
       _refreshPromise = null;
+      _resetRefreshGate();
       scheduleProactiveRefresh();
     },
     upload: (path, formData, onUploadProgress) => {
