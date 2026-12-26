@@ -34,6 +34,7 @@ def test_live_contract_exposes_voice_fields_and_retired_track_voice():
     voice = schema["paths"]["/api/track/voice"]["post"]
     assert "已下线" in voice.get("summary", "")
     assert "410" in voice.get("responses", {})
+    assert "202" not in voice.get("responses", {})
     assert "413" not in voice.get("responses", {})
     assert "503" not in voice.get("responses", {})
 

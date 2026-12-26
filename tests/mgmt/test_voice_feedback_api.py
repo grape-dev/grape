@@ -177,17 +177,28 @@ class TestVoiceSubmit:
         r = self._submit(hdr, title="normal-over-limit")
         assert r.status_code == 429, r.text
 
-    def test_agent_voice_requires_repo_key_and_keeps_agent_source(self):
-        tk = _session_token(repo_key="gitcode:o/r")
+    def test_agent_voice_explicit_repo_key_overrides_token_repo(self):
+        tk = _session_token(repo_key="gitcode:token-repo/a")
         hdr = {"Authorization": f"Bearer {tk}"}
         r = self._submit(hdr, app_id="grape-kit", origin="conversation",
-                         repo_key="gitcode:o/r")
+                         repo_key="gitcode:explicit-repo/b")
         assert r.status_code == 200, r.text
         fid = r.json()["id"]
         self.fids.append(fid)
         row = _row(fid)
         assert row[2] == "agent"
-        assert row[3] == "gitcode:o/r"
+        assert row[3] == "gitcode:explicit-repo/b"
+        import src.api.feedback_issue_converter as conv
+        from unittest import mock
+        with mock.patch.object(conv, "_create_provider_issue",
+                               return_value={"number": 7, "url": "u7"}) as m, \
+             mock.patch.object(conv, "_repo_bot_token", return_value="B"), \
+             mock.patch.object(conv, "_repo_target",
+                               return_value=("gitcode", "explicit-repo", "b")) as rt, \
+             mock.patch.object(conv, "_find_existing_open_issue", return_value=None):
+            conv.convert_pending_feedback(limit=100)
+        rt.assert_called_once_with("gitcode:explicit-repo/b")
+        assert m.call_count == 1
         r2 = self._submit(hdr, app_id="grape-kit", origin="conversation")
         assert r2.status_code == 400, r2.text
 
