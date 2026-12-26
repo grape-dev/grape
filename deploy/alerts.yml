@@ -928,6 +928,15 @@ groups:
           summary: "Background db_lock hold exceeded budget (owner={{ $labels.owner }})"
           description: "A background task has exceeded DB_LOCK_HOLD_MAX_S in the last 10 minutes. The owner label is now bg:<job>#<slot> (Issue #4458); correlate the `db_lock hold max exceeded` / `db_lock watchdog` ERROR logs for owner_kind/holder_stack, and check whether the task should use segmented locking (segmented_hold). See Issue #4458."
 
+      - alert: GrapeDbLockOpsOverviewHoldExceeded
+        expr: sum by (owner) (increase(grape_db_lock_hold_max_exceeded_total{owner=~"/api/dashboard/ops/overview.*"}[10m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "ops/overview db_lock hold exceeded its 3s budget (owner={{ $labels.owner }})"
+          description: "GET /api/dashboard/ops/overview held the global db_lock past its 3s budget in the last 10 minutes. Correlate the `db_lock hold max exceeded` ERROR lines for owner={{ $labels.owner }} and holder_stack; the overview path must only snapshot SQL inside the lock and read health scores in one batch outside it. See Issue #6829."
+
       - alert: GrapeDbLockHeldOverSLO
         expr: sum by (owner) (increase(grape_db_lock_watchdog_events_total[10m])) >= 6
         for: 2m
