@@ -87,7 +87,7 @@ class TTLCache:
             return hit
         ttl = int(self._ttl())
         if ttl <= 0:
-            return copy.deepcopy(compute())
+            return compute()
         value = compute()
         self.set(key, value)
         return copy.deepcopy(value)

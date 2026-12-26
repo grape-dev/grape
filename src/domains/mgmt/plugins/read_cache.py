@@ -61,9 +61,13 @@ def _build_plugin_usage_map() -> dict:
                     if _pn:
                         usage_map[_pn] = usage_map.get(_pn, 0) + 1
     except Exception as _ue:
-        log.warning(f"plugins usage_map build failed: {_ue}")
+        log.warning("plugins usage_map build failed: %s", _ue)
+        raise
     return usage_map
 
 
 def plugin_usage_map() -> dict:
-    return PLUGIN_USAGE_CACHE.get_or_compute("all", _build_plugin_usage_map)
+    try:
+        return PLUGIN_USAGE_CACHE.get_or_compute("all", _build_plugin_usage_map)
+    except Exception:
+        return {}
