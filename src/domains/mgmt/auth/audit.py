@@ -569,12 +569,6 @@ EVENT_TYPES = frozenset(set(EVENT_TYPES) | {
     "security_keyring_import",
     "security_plaintext_scrub",
     "pr_review_anchor_set",
-    "grape_context_target_update",
-    "grape_context_unit_refresh",
-    "grape_context_due_scan",
-    "grape_context_consolidate",
-    "grape_context_governance_inspect",
-    "grape_context_evolution_decide",
 })
 
 try:

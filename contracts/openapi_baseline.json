@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 521,
-  "min_endpoint_count": 468,
+  "endpoint_count": 538,
+  "min_endpoint_count": 484,
   "groups": [
     "a2a",
     "agents",
@@ -9,6 +9,7 @@
     "authz",
     "categories",
     "chat",
+    "context",
     "dashboard",
     "devbox",
     "devstage",
@@ -44,6 +45,6 @@
     "track",
     "version"
   ],
-  "change_reason": "runtime_sandbox_engines accepts admin console JWT (x-token-scope user_only -> user_or_admin)",
-  "source_commit": "4e2f03c6f"
+  "change_reason": "add context interface endpoints (/api/context)",
+  "source_commit": "unknown"
 }

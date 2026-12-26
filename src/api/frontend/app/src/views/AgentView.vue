@@ -17,7 +17,7 @@
     </div>
 
     <!-- VOD IM 已绑定卡片（Issue #294） -->
-    <div v-if="name === 'vod' && im.im_app_id" class="ag__imcard">
+    <div v-if="roleName === 'aligner' && im.im_app_id" class="ag__imcard">
       <div class="ag__imhead">
         <h3>{{ t('agents.config.im_title') }}</h3>
         <span class="ag__immeta">{{ im.connected ? t('agents.config.im_configured') : '' }}</span>
@@ -144,6 +144,7 @@ import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
 import { loadEngineMeta } from '@/lib/engineMeta.js'
 // Issue #5415：阶段顺序与流水线/事件页共用同一常量（仅引用，不改既有高亮逻辑）
 import { STAGE_ORDER } from '@/lib/stage-meta.js'
+import { toLegacy, toRole, agentText } from '@/lib/roles.js'
 // Issue #7421：事件列表与详情/看板共用回执展示映射，失败回执不得显示成功
 import { eventDisplay } from '@/lib/event-receipt-status.js'
 
@@ -213,19 +214,22 @@ function restoreEventSearch() {
 function t(key, params) {
   return G.I18N.t(key, params)
 }
+const roleName = computed(function () {
+  return toRole(props.name)
+})
 const HUE_VARS = {
-  vod: 'var(--pk)',
-  issue: 'var(--r)',
-  coding: 'var(--a)',
-  qa: 'var(--pu)',
-  sre: 'var(--or)',
+  aligner: 'var(--pk)',
+  planner: 'var(--r)',
+  generator: 'var(--a)',
+  validator: 'var(--pu)',
+  releaser: 'var(--or)',
 }
 const HUES = {}
 STAGE_ORDER.forEach(function (id) {
   if (HUE_VARS[id]) HUES[id] = HUE_VARS[id]
 })
 function hueOf(n) {
-  return HUES[n] || 'var(--a)'
+  return HUES[toRole(n)] || 'var(--a)'
 }
 
 const meta = computed(function () {
@@ -239,23 +243,8 @@ const meta = computed(function () {
     }
   )
 })
-const ROLE_ALIAS = {
-  vod: 'aligner',
-  issue: 'planner',
-  coding: 'generator',
-  qa: 'validator',
-  sre: 'releaser',
-}
-function roleOf(n) {
-  return ROLE_ALIAS[n] || n
-}
 function lookupAgentText(field) {
-  const role = roleOf(props.name)
-  for (const key of ['agents.role.' + role + '.' + field, 'agents.type.' + props.name + '.' + field]) {
-    const val = t(key)
-    if (val !== key) return val
-  }
-  return ''
+  return agentText(t, props.name, field)
 }
 const typeDisplay = computed(function () {
   const val = lookupAgentText('name')
@@ -440,7 +429,8 @@ function unbindVodIm() {
           G.app.showToast(t('agents.config.unbind_success'))
           G.API.get('/agents/vod/' + repo.owner + '/' + repo.name)
             .then(function (d) {
-              if (G._currentView === 'vod') G.renderAgent('vod', d)
+              const legacy = toLegacy(roleName.value)
+              if (G._currentView === legacy) G.renderAgent(legacy, d)
             })
             .catch(function () {})
         })

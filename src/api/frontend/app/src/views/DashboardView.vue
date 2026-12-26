@@ -1830,6 +1830,7 @@ import { pluginsEnabled, uiConfig } from '../lib/features.js'
 import { CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
 import { isRepoManaged } from '../lib/repos-managed.js'
 import { stashCurrentRepo, stashReposBind } from '../lib/repos-bind-handoff.js'
+import { toRole } from '../lib/roles.js'
 import {
   linkedRepoDisplayName,
   linkedRepoOptionFor as findLinkedRepoOption,
@@ -4624,8 +4625,8 @@ function toggleAgent(agentType) {
     // Issue #3564：禁用时同清孤儿优先级，防启用后未重开引擎弹窗带旧键保存触发 strict 400
     node.engine_priorities = {}
     // 停掉 VOD 时解除它给 SRE 打的「技能已内置」锁，避免 SRE 被永久留在关闭态
-    if ((node.tag || node.id) === 'vod') {
-      const sreNode = editNodes.value.find((n) => (n.tag || n.id) === 'sre')
+    if (toRole(node.tag || node.id) === 'aligner') {
+      const sreNode = editNodes.value.find((n) => toRole(n.tag || n.id) === 'releaser')
       if (sreNode) sreNode.lockedByVodSkill = false
     }
   }
@@ -4720,9 +4721,9 @@ const skillGroups = computed(() => {
 const VOD_SKILL_LOCKS_SRE = /开发者声音分析|sound[-_ ]?analysis.*cli|cli.*sound[-_ ]?analysis/i
 function applySreLockForVodSkill(node, skillName) {
   const tag = node && (node.tag || node.id)
-  if (tag !== 'vod') return
+  if (toRole(tag) !== 'aligner') return
   const sre = editNodes.value.find(function (n) {
-    return (n.tag || n.id) === 'sre'
+    return toRole(n.tag || n.id) === 'releaser'
   })
   if (!sre) return
   const lock = VOD_SKILL_LOCKS_SRE.test(skillName || '')

@@ -281,7 +281,6 @@ def test_collision_renumber_20261224_pinned():
     expected = {
         "202612210003": ["issue7074-review-pass-record-column"],
         "202612210004": ["issue7146-session-tmpdir-metrics-columns"],
-        "202612240001": ["issue7716-grape-context-target-base-branch"],
         "202612240002": ["issue6708-opencode-probe-metrics-columns"],
         "202612240010": ["issue7401-fill-org-scene-template-nodes"],
         "202612240011": ["issue6734-runtime-credential-max-concurrent"],
