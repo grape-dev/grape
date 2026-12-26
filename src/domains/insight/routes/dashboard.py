@@ -877,18 +877,13 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
         except Exception as _e:
             _note("tasks", _e)
 
-    _tasks_degraded = "tasks" in _degraded
-    if _tasks_degraded:
-        task_status_counts = issue_stats = today_stats = task_by_source = None
-        in_progress = None
-
     return {
         "timestamp": now_iso,
         "tasks": {
             "status_counts": task_status_counts,
             "issue_stats": issue_stats,
             "in_progress": in_progress,
-            "stuck_count": None if _tasks_degraded else len(stuck_tasks),
+            "stuck_count": len(stuck_tasks),
             "stuck_tasks": stuck_tasks,
             "failed_tasks": failed_tasks,
             "error_code_counts": error_code_counts,
@@ -953,6 +948,8 @@ def get_error_log_sources(user: dict = Depends(require_org_member)):
     return {"sources": sources}
 
 
+# 来源=五源登记：<undecided: 需要错误日志窗口条数、采集上限与分组上限的内存/响应预算测量>。
+# INSUFFICIENT DATA TO VERIFY。登记见 docs/10-design/observability/pending-values.md。
 _ERRLOG_COLLECT_FACTOR = 8
 _ERRLOG_COLLECT_MAX = 5000
 _ERRLOG_MAX_GROUPS = 200
@@ -1416,11 +1413,15 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
         _f_sess = pool.submit(runtime_public.agent_sessions_with_runtime, _repo_keys)
         try:
             _ev_batch = _f_ev.result()
-        except Exception:
+        except Exception as _e:
+            log.warning(f"dashboard ops overview recent events failed repo={_owner_repo}: "
+                        f"{type(_e).__name__}: {_e}")
             _ev_batch = None
         try:
             _sess_rows = _f_sess.result()
-        except Exception:
+        except Exception as _e:
+            log.warning(f"dashboard ops overview agent sessions failed repo={_owner_repo}: "
+                        f"{type(_e).__name__}: {_e}")
             _sess_rows = []
     if _ev_batch:
         _rows_d1 = _ev_batch.get("overall") or []
@@ -1508,7 +1509,9 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
                 if r["repo_owner"] == owner and r["repo_name"] == repo:
                     role = "Maintainer" if r.get("is_admin") else "Member"
                     break
-        except Exception:
+        except Exception as _e:
+            log.warning(f"dashboard ops overview role lookup failed user={user.get('id')} "
+                        f"repo={owner}/{repo}: {type(_e).__name__}: {_e}")
             pass
         try:
             from src.kernel.domain_read import mgmt_lib
@@ -1520,7 +1523,9 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
                 _hit_key = _mgmt_dash.repo_key_in_candidates(_repo_keys)
                 if _hit_key:
                     _actual_repo_key = _hit_key
-        except Exception:
+        except Exception as _e:
+            log.warning(f"dashboard ops overview repo key resolve failed user={user.get('id')} "
+                        f"repo={owner}/{repo}: {type(_e).__name__}: {_e}")
             pass
 
     event_counts = {"pending": 0, "running": 0, "completed": 0, "failed": 0}

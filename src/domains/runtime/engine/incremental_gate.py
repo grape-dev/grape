@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import shlex
 import sys
 from dataclasses import dataclass, field
 from typing import Iterable
@@ -219,7 +220,7 @@ def build_gate_commands(plan: GatePlan) -> list[str]:
         if target not in targets:
             targets.append(target)
     for target in targets:
-        commands.append(f"{pytest_cmd} {target}")
+        commands.append(f"{pytest_cmd} {shlex.quote(target)}")
     if plan.run_test_js:
         commands.append("make test-js")
     if plan.run_deploy_preflight:

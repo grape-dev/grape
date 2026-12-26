@@ -143,10 +143,10 @@ insight 观测模块分库后进程库里无此表（读/写恒 1146 被吞成�
 - **建视图入口** = `scripts/domain_view_freshness.py --repair`。缺视图默认**不补建**，
   只有列入 `--create-missing-tables`（仓内清单 `scripts/view_create_missing_allowlist.txt`，
   本表已登记）才补建；且补建仍受实例本地 `docs/weekly-11/view-allowlist.txt`
-  （P0 只减不增，仓内被 gitignore）约束——实例未放行 `grape_prod_insight.grape_t_plugin_call_logs`
+  （P0 只减不增，仓内被 gitignore）约束——实例未放行 `<prod_insight_db>.grape_t_plugin_call_logs`
   时 `--repair` 记 `DENY` 只报告。部署前须在实例清单里放行，否则 insight 库上不会出现该视图。
 - **`scripts/sync_domain_views.py` 不读 `views` 段**：它的表清单是硬编码
-  `DEFAULT_SYNC_TABLES` + `GRAPE_SYNC_TABLES`/`--tables`，owner 默认 `grape_runtime_db`；
+  `DEFAULT_SYNC_TABLES` + `GRAPE_SYNC_TABLES`/`--tables`，owner 默认 `<runtime_owner_db>`；
   它是手工应急工具（`docs/weekly-11/domain-view-and-ignore-pitfalls.md`），不是本表的部署入口。
 - **代码不依赖视图**：五处访问点都走域路由连接，视图只为 insight 库上的直连 SQL
   （运维查询 / 报表）兜底；视图缺失不影响审计读/写，只影响这类直连 SQL。

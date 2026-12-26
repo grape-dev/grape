@@ -734,7 +734,10 @@ def _probe_stale_signals(stale_hits):
         bot_token = ""
         try:
             bot_token = TokenResolver(create_provider(provider)).read_stored_token(repo_key)
-        except Exception:
+        except Exception as e:
+            log.warning(
+                f"probe: bot token read failed repo={repo_key} provider={provider}: "
+                f"{type(e).__name__}: {e}")
             bot_token = ""
         bot_token_404 = False
         if bot_token:
@@ -746,8 +749,10 @@ def _probe_stale_signals(stale_hits):
             except urllib.error.HTTPError as e:
                 if e.code == 404:
                     bot_token_404 = True
-            except Exception:
-                pass
+            except Exception as e:
+                log.warning(
+                    f"probe: bot token check failed repo={repo_key} provider={provider}: "
+                    f"{type(e).__name__}: {e}")
         signals.append({
             "repo_key": repo_key,
             "user_token_404": True,

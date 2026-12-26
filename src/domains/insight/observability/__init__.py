@@ -204,6 +204,13 @@ from src.domains.insight.observability.obs_trace_metrics import install as _inst
 
 _install_trace_metrics(registry)
 
+from src.domains.insight.observability.engine_exit_metrics import (
+    install as _install_engine_exit_metrics,
+    record_engine_exit_metric,
+)
+
+_install_engine_exit_metrics(registry)
+
 from src.domains.insight.observability.tmp_usage import (
     install as _install_tmp_usage,
     collect_tmp_usage,

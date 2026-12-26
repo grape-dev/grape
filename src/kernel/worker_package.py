@@ -6,7 +6,8 @@ except Exception:
     fcntl = None
 
 from src.kernel.config import log
-from src.kernel.cli_version import GRAPE_CLI_MIN_VERSION
+from src.kernel.cli_version import (
+    GRAPE_CLI_MIN_VERSION, parse_version, version_below)
 from src.kernel.hook_deps import HOOK_DEP_MODULES
 
 ROOT = os.path.abspath(os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
@@ -1237,7 +1238,7 @@ def _build_async():
             f"worker_package: background build failed: {e}"
             f" (code={_compute_worker_code_version()})")
         _finish_bg_build(gen, "failed", str(e)[:200])
-    except BaseException as e:
+    except BaseException as e:  # noqa: BLE001
         log.error(f"worker_package: background build aborted: {type(e).__name__}: {e}")
         _finish_bg_build(gen, "failed", f"{type(e).__name__}: {e}"[:200])
         raise

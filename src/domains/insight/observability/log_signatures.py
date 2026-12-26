@@ -12,17 +12,54 @@ from __future__ import annotations
 
 import hashlib
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.kernel.config import log
 
 TABLE = "grape_t_obs_log_signatures"
+# 来源=五源登记：<undecided: 需要 obs_log 长消息实际长度分布与索引列宽上限测量>。
+# INSUFFICIENT DATA TO VERIFY。登记见 docs/10-design/observability/pending-values.md。
 MAX_SIGNATURE_LEN = 191
 _LEVELS = ("WARNING", "ERROR", "CRITICAL")
+# 来源=五源登记：<undecided: 需要错误日志族按窗计数分布与突增误报/漏报率测量>。
+# INSUFFICIENT DATA TO VERIFY。登记见 docs/10-design/observability/pending-values.md。
 SPIKE_MULTIPLIER = 3.0
+# 来源=五源登记：<undecided: 需要巡检窗口基线与故障复发周期测量>。
+# INSUFFICIENT DATA TO VERIFY。登记见 docs/10-design/observability/pending-values.md。
 BASELINE_WINDOW = 12
+# 来源=五源登记：<undecided: 需要首窗噪声分布与最少成熟窗口数测量>。
+# INSUFFICIENT DATA TO VERIFY。登记见 docs/10-design/observability/pending-values.md。
 MIN_BASELINE_WINDOWS = 1
+
+_METRICS: Optional[Dict[str, Any]] = None
+
+
+def _metrics() -> Dict[str, Any]:
+    global _METRICS
+    if _METRICS is None:
+        try:
+            from prometheus_client import Counter, Gauge, Histogram
+            from src.domains.insight.observability import registry
+            _METRICS = {
+                "runs": Counter(
+                    "grape_obs_log_signature_patrol_runs_total",
+                    "Log signature patrol runs by result", ["result"], registry=registry),
+                "duration": Histogram(
+                    "grape_obs_log_signature_patrol_duration_seconds",
+                    "Log signature patrol run duration in seconds", registry=registry),
+                "families": Counter(
+                    "grape_obs_log_signature_families_total",
+                    "Log signature families classified by kind", ["kind"], registry=registry),
+                "last_ok": Gauge(
+                    "grape_obs_log_signature_patrol_last_success_unixtime",
+                    "Last successful log signature patrol unix timestamp", registry=registry),
+            }
+        except Exception as e:
+            log.debug(f"obs log signatures metrics wiring skipped: {e}")
+            _METRICS = {}
+    return _METRICS
 
 _COLUMNS = ("signature", "issue_number", "first_seen", "last_seen", "recur_count",
             "baseline_rate", "windows_seen", "last_count", "last_window",
@@ -338,15 +375,44 @@ def patrol_once(interval_sec: int = 3600, *, now: Optional[datetime] = None,
     `window_key` 取窗口结束时间按 `interval_sec` 对齐的桶号，重复调用同一桶不会重复
     累计复发次数与基线。
     """
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+
     interval = max(1, int(interval_sec))
-    moment = now or datetime.now(timezone.utc)
-    bucket = int(moment.timestamp()) // interval
-    end = datetime.fromtimestamp(bucket * interval, tz=timezone.utc)
-    start = end - timedelta(seconds=interval)
-    window_key = f"bucket:{bucket}"
-    counts = aggregate_window(start.isoformat(), end.isoformat())
-    return record_window(counts, window_key=window_key, source=source,
-                         updated_by=updated_by, now=end.isoformat())
+    started = time.monotonic()
+    with feature_span("obs.log_signatures.patrol", {"interval_sec": interval}), \
+            feature_profile({"feature": "obs_log_signatures", "operation": "patrol_once"}):
+        try:
+            moment = now or datetime.now(timezone.utc)
+            bucket = int(moment.timestamp()) // interval
+            end = datetime.fromtimestamp(bucket * interval, tz=timezone.utc)
+            start = end - timedelta(seconds=interval)
+            window_key = f"bucket:{bucket}"
+            counts = aggregate_window(start.isoformat(), end.isoformat())
+            result = record_window(counts, window_key=window_key, source=source,
+                                   updated_by=updated_by, now=end.isoformat())
+        except Exception:
+            p = _metrics()
+            if p:
+                try:
+                    p["runs"].labels(result="error").inc()
+                    p["duration"].observe(time.monotonic() - started)
+                except Exception:
+                    pass
+            raise
+        p = _metrics()
+        if p:
+            try:
+                stats = result.get("stats") or {}
+                p["runs"].labels(result="ok").inc()
+                p["duration"].observe(time.monotonic() - started)
+                p["families"].labels(kind="created").inc(int(stats.get("created") or 0))
+                p["families"].labels(kind="pending").inc(int(stats.get("pending") or 0))
+                p["families"].labels(kind="spikes").inc(int(stats.get("spike_alerts") or 0))
+                p["last_ok"].set(datetime.now(timezone.utc).timestamp())
+            except Exception:
+                pass
+        return result
 
 
 __all__ = [

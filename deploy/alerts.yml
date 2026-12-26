@@ -1006,6 +1006,15 @@ groups:
           summary: "obs_trace_stamp background loop is failing"
           description: "The obs_trace_stamp loop has been incrementing grape_obs_loop_failures_total for 5 minutes; historical tasks are not getting trace ids backfilled. Check /api/admin/obs/loops for loop=obs_trace_stamp."
 
+      - alert: GrapeObsLogPatrolLoopFailing
+        expr: sum(increase(grape_obs_loop_failures_total{loop="obs_log_patrol"}[15m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "obs_log_patrol loop is failing"
+          description: "The obs_log_patrol loop has been incrementing grape_obs_loop_failures_total for 5 minutes; log signature snapshots are not being recorded. Check /api/admin/obs/loops for loop=obs_log_patrol and grape_obs_log_signature_patrol_runs_total{result=\"error\"}."
+
       # Issue #4336：rollup 读侧不可用（跨域进程缺 DSN，或 owner 连接失败）。
       # 此时读侧必须显式降级/告警，而不是返回静默空序列。
       - alert: GrapeObsRollupUnavailable

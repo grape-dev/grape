@@ -41,9 +41,9 @@ def _bucket_start(ts: datetime, start: datetime, bucket: int) -> datetime:
     delta = int((ts - start).total_seconds())
     return start + timedelta(seconds=(delta // bucket) * bucket)
 
-def _p95(values: List[float]) -> Optional[float]:
+def _p95(values: List[float]) -> float:
     if not values:
-        return None
+        return 0.0
     vs = sorted(values)
     idx = max(0, min(len(vs) - 1, int(round(0.95 * (len(vs) - 1)))))
     return round(vs[idx], 1)
@@ -146,7 +146,7 @@ def _cred_visibility(user: Dict[str, Any], repo_keys: List[str]) -> Tuple[str, L
 _TASK_COLUMNS = ("id", "status", "repo_key", "agent_type", "created_at", "started_at", "completed_at")
 
 
-def _fetch_tasks(repo_keys: List[str], since: str = "") -> List[Dict[str, Any]]:
+def _fetch_tasks(repo_keys: List[str], since: str = "") -> Tuple[List[Dict[str, Any]], bool]:
     if not repo_keys:
         return [], True
     from src.domains.runtime.public import obs_overview_task_rows_any
@@ -157,7 +157,7 @@ def _fetch_tasks(repo_keys: List[str], since: str = "") -> List[Dict[str, Any]]:
         return [], False
     return [dict(zip(_TASK_COLUMNS, r)) for r in rows], True
 
-def _fetch_usage(repo_keys: List[str], since: str = "") -> List[Dict[str, Any]]:
+def _fetch_usage(repo_keys: List[str], since: str = "") -> Tuple[List[Dict[str, Any]], bool]:
     if not repo_keys:
         return [], True
     out: List[Dict[str, Any]] = []
@@ -196,7 +196,7 @@ def _fetch_usage(repo_keys: List[str], since: str = "") -> List[Dict[str, Any]]:
         })
     return out, True
 
-def _fetch_engines(user: Dict[str, Any], repo_keys: List[str]) -> Tuple[int, int]:
+def _fetch_engines(user: Dict[str, Any], repo_keys: List[str]) -> Tuple[int, int, bool]:
     org_id = str(user.get("org_id") or "")
     _is_personal = is_personal_scope(org_id)
     from src.domains.runtime.public import obs_overview_credential_status_rows_any
@@ -252,9 +252,17 @@ def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAUL
     repo_keys = _scope_keys(user, repo)
     from src.kernel.time_utils import db_now_str
     _since = db_now_str(-(span + _COARSE_WINDOW_MARGIN_SECONDS))
-    tasks = _fetch_tasks(repo_keys, _since)
-    usage = _fetch_usage(repo_keys, since=_since)
-    engines_online, engines_total = _fetch_engines(user, repo_keys)
+    tasks, tasks_ok = _fetch_tasks(repo_keys, _since)
+    usage, usage_ok = _fetch_usage(repo_keys, since=_since)
+    engines_online, engines_total, engines_ok = _fetch_engines(user, repo_keys)
+
+    degraded: List[str] = []
+    if not tasks_ok:
+        degraded.append("tasks")
+    if not usage_ok:
+        degraded.append("tokens")
+    if not engines_ok:
+        degraded.append("engines")
 
     nbuckets = max(1, span // bucket)
     buckets = [start + timedelta(seconds=i * bucket) for i in range(nbuckets)]
@@ -290,7 +298,7 @@ def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAUL
     done = sum(1 for t in finished_in_window if (t.get("status") or "").lower() == "completed")
     bad = sum(1 for t in finished_in_window
               if (t.get("status") or "").lower() in ("failed", "cancelled"))
-    success_rate = round(done * 100.0 / (done + bad), 1) if (done + bad) else None
+    success_rate = round(done * 100.0 / (done + bad), 1) if (done + bad) else 0.0
 
     rate = []
     for i in range(nbuckets):
@@ -357,13 +365,6 @@ def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAUL
     if _rollup_considered and repo_keys and not _rollup_used:
         charts["stale_reason"] = _stale_reason()
 
-    if not tasks_ok and not _rollup_used:
-        charts["task_outcome"] = None
-    if not usage_ok:
-        charts["model_share"] = None
-        if not _rollup_used:
-            charts["token_trend"] = None
-
     return {
         "range": range_str,
         "bucket_seconds": bucket,
@@ -374,12 +375,12 @@ def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAUL
             "restricted": True,
         },
         "kpis": {
-            "queue_depth": queue_depth if tasks_ok else None,
-            "success_rate": success_rate if tasks_ok else None,
-            "p95_duration_s": _p95(durations) if tasks_ok else None,
-            "engines_online": engines_online if engines_ok else None,
-            "engines_total": engines_total if engines_ok else None,
-            "tokens": tokens_total if usage_ok else None,
+            "queue_depth": queue_depth,
+            "success_rate": success_rate,
+            "p95_duration_s": _p95(durations),
+            "engines_online": engines_online,
+            "engines_total": engines_total,
+            "tokens": tokens_total,
         },
         "degraded": degraded,
         "charts": charts,

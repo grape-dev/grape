@@ -11,7 +11,9 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from src.kernel.cli_version import resolve_cli_binary as _resolve_binary
+from src.kernel.cli_version import (
+    GRAPE_CLI_MIN_VERSION, format_version, parse_version, resolve_cli_binary as _resolve_binary,
+    version_below)
 
 PREFIX = "[grape-cli-drift]"
 REQUIRED_OPTION = "--sha"

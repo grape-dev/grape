@@ -145,6 +145,7 @@ def main() -> int:
             print("docs-redaction: FAILED (cannot compute diff; check base ref / shallow clone)",
                   file=sys.stderr)
             return 2
+        print(f"docs-redaction: 扫描范围 diff {base}..HEAD 扫 {stats['files']} 个文件 / {stats['added']} 行新增")
     elif args and args[0] == "--files":
         files = args[1:]
         if not files:

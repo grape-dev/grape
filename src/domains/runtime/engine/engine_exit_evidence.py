@@ -52,17 +52,27 @@ KILLED_EXIT_CODES = (-9, -15)
 EXIT_KIND_KILLED = "killed"
 EXIT_KIND_CRASH = "crash"
 
+# 来源=五源登记：<undecided: 需要引擎崩溃现场 stdout 尾部所需的行数与字节数测量>。
+# INSUFFICIENT DATA TO VERIFY。登记见 docs/10-design/observability/pending-values.md。
 STDOUT_TAIL_LINES = 200
 STDOUT_TAIL_MAX_BYTES = 64 * 1024
 
 ENGINE_EXIT_NO_STDERR_LOG_TAG = "engine_exit_no_stderr"
 
+# 来源=五源登记：<undecided: 需要同仓连续空 stderr 崩溃升级阈值测量>。
+# INSUFFICIENT DATA TO VERIFY。登记见 docs/10-design/observability/pending-values.md。
 _ENGINE_EXIT_STREAK_ALERT_DEFAULT = 2
 
+# 来源=五源登记：<undecided: 需要引擎 --version 启动探活的耗时分布测量>。
+# INSUFFICIENT DATA TO VERIFY。登记见 docs/10-design/observability/pending-values.md。
 _ENGINE_STARTUP_CHECK_TIMEOUT_DEFAULT = 5.0
 
+# 来源=五源登记：<undecided: 需要启动探活失败重试在任务生命周期内的命中率测量>。
+# INSUFFICIENT DATA TO VERIFY。登记见 docs/10-design/observability/pending-values.md。
 _ENGINE_STARTUP_RETRY_TTL_DEFAULT = 60.0
 
+# 来源=五源登记：<undecided: 需要引擎退出 artifacts 磁盘预算与保留窗口测量>。
+# INSUFFICIENT DATA TO VERIFY。登记见 docs/10-design/observability/pending-values.md。
 _ARTIFACTS_MAX_FILES_DEFAULT = 500
 _ARTIFACTS_MAX_AGE_HOURS_DEFAULT = 72
 
@@ -257,41 +267,48 @@ def record_engine_exit(exit_code, *, backend: str = "", repo: str = "",
     否则空告警会把「不回传」误报成「引擎无遗言」。
     返回 ``{"kind":…, "artifact":…, "escalated":…}``。
     """
-    out = {"kind": None, "artifact": "", "escalated": False}
-    kind = classify_engine_exit(exit_code)
-    if kind is None:
-        with _exit_streak_lock:
-            _exit_streak.pop((str(repo or ""), str(backend or "")), None)
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+
+    with feature_span("runtime.engine_exit.record",
+                      {"backend": backend or "", "agent_type": agent_type or ""}), \
+            feature_profile({"feature": "engine_exit_evidence",
+                             "operation": "record_engine_exit"}):
+        out = {"kind": None, "artifact": "", "escalated": False}
+        kind = classify_engine_exit(exit_code)
+        if kind is None:
+            with _exit_streak_lock:
+                _exit_streak.pop((str(repo or ""), str(backend or "")), None)
+            return out
+        out["kind"] = kind
+        stderr_text = str(stderr or "")
+        stderr_empty = (not stderr_text.strip()
+                        and not _protocol_stderr_unobservable(capture_basis))
+        engine_version = cached_engine_version(binary) or ""
+        artifact = write_engine_exit_artifact(
+            exit_code, backend=backend, repo=repo, task_id=task_id,
+            session_id=session_id, stderr=stderr_text,
+            stdout_tail=stdout_tail, argv=argv, binary=binary,
+            engine_version=engine_version, capture_basis=capture_basis,
+            stderr_truncated=stderr_truncated)
+        out["artifact"] = artifact
+        _forward_metric(kind, backend, agent_type, stderr_empty)
+        _dims = (f"exit={exit_code} backend={backend or '-'} repo={repo or '-'} "
+                 f"task_id={task_id or '-'} agent_type={agent_type or '-'} "
+                 f"session_id={session_id or '-'}")
+        _artifact_note = f" artifact={artifact}" if artifact else ""
+        if kind == EXIT_KIND_KILLED:
+            log.info(f"engine_exit_killed: {_dims}{_artifact_note} "
+                      f"(platform kill, #6674 scope)")
+        else:
+            log.warning(f"engine_exit_crash: {_dims}{_artifact_note}")
+        if kind == EXIT_KIND_CRASH and stderr_empty:
+            log.warning(f"{ENGINE_EXIT_NO_STDERR_LOG_TAG}: {_dims} "
+                        f"stdout_tail_lines={len(stdout_tail or [])} — engine died "
+                        f"without last words; reproduce via session {session_id or '-'}")
+        escalated = _bump_crash_streak(kind, repo, backend, stderr_empty)
+        out["escalated"] = escalated
         return out
-    out["kind"] = kind
-    stderr_text = str(stderr or "")
-    stderr_empty = (not stderr_text.strip()
-                    and not _protocol_stderr_unobservable(capture_basis))
-    engine_version = cached_engine_version(binary) or ""
-    artifact = write_engine_exit_artifact(
-        exit_code, backend=backend, repo=repo, task_id=task_id,
-        session_id=session_id, stderr=stderr_text,
-        stdout_tail=stdout_tail, argv=argv, binary=binary,
-        engine_version=engine_version, capture_basis=capture_basis,
-        stderr_truncated=stderr_truncated)
-    out["artifact"] = artifact
-    _forward_metric(kind, backend, agent_type, stderr_empty)
-    _dims = (f"exit={exit_code} backend={backend or '-'} repo={repo or '-'} "
-             f"task_id={task_id or '-'} agent_type={agent_type or '-'} "
-             f"session_id={session_id or '-'}")
-    _artifact_note = f" artifact={artifact}" if artifact else ""
-    if kind == EXIT_KIND_KILLED:
-        log.info(f"engine_exit_killed: {_dims}{_artifact_note} "
-                  f"(platform kill, #6674 scope)")
-    else:
-        log.warning(f"engine_exit_crash: {_dims}{_artifact_note}")
-    if kind == EXIT_KIND_CRASH and stderr_empty:
-        log.warning(f"{ENGINE_EXIT_NO_STDERR_LOG_TAG}: {_dims} "
-                    f"stdout_tail_lines={len(stdout_tail or [])} — engine died "
-                    f"without last words; reproduce via session {session_id or '-'}")
-    escalated = _bump_crash_streak(kind, repo, backend, stderr_empty)
-    out["escalated"] = escalated
-    return out
 
 
 def _bump_crash_streak(kind: str, repo: str, backend: str,

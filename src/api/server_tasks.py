@@ -1223,6 +1223,31 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
         log.warning(f"Observability runtime sampler start failed: {e}")
 
     try:
+        from src.domains.insight.observability import log_signatures as _obs_log_sig
+        from src.domains.insight.observability import loops as _obs_loops_sig
+
+        _patrol_interval = int(os.environ.get("OBS_LOG_PATROL_INTERVAL_SEC", "3600") or 0)
+
+        async def _obs_log_patrol_loop():
+            while True:
+                await asyncio.sleep(max(1, _patrol_interval))
+                try:
+                    r = await asyncio.to_thread(
+                        _obs_log_sig.patrol_once, _patrol_interval)
+                    if (r.get("stats") or {}).get("families"):
+                        log.info(f"Observability log patrol: {r.get('summary')}")
+                    _obs_loops_sig.beat("obs_log_patrol")
+                except Exception as e:
+                    _obs_loops_sig.fail("obs_log_patrol", e)
+                    log.warning(f"Observability log patrol failed: {e}")
+
+        if _patrol_interval > 0:
+            h["obs_log_patrol_task"] = asyncio.create_task(_obs_log_patrol_loop())
+            log.info(f"Observability log patrol started ({_patrol_interval}s)")
+    except Exception as e:
+        log.warning(f"Observability log patrol start failed: {e}")
+
+    try:
         from src.domains.insight.observability import logs as _obs_logs_install
         _st = _obs_logs_install.install_master_logging()
         log.info(f"Observability log sink: {_st}")

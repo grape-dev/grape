@@ -22,14 +22,21 @@ JOINT_LEDGER_TABLE = "grape_t_obs_incident_issues"
 JOINT_FAMILY_LOOKBACK_SEC = 6 * 3600
 _joint_fallback_last_hour: str = ""
 
+# 来源=五源登记：<undecided: 需要生产串行 PR 阻塞时长分布与业务可接受升级时效测量>。
+# INSUFFICIENT DATA TO VERIFY。登记见 docs/10-design/observability/pending-values.md。
 SERIAL_PR_AGE_WARNING_HOURS = 24.0
 SERIAL_PR_AGE_SEVERE_HOURS = 72.0
 SERIAL_PR_AGE_CRITICAL_HOURS = 168.0
 SERIAL_PR_AGE_TIERS = (SERIAL_PR_AGE_WARNING_HOURS,
-                       SERIAL_PR_AGE_SEVERE_HOURS, SERIAL_PR_AGE_CRITICAL_HOURS)
+                       SERIAL_PR_AGE_SEVERE_HOURS,
+                       SERIAL_PR_AGE_CRITICAL_HOURS)
 
 _SHORT_CACHE_LOCK = threading.RLock()
+# 来源=五源登记：<undecided: 需要告警求值并发时延与规则变更传播时延测量>。
+# INSUFFICIENT DATA TO VERIFY。登记见 docs/10-design/observability/pending-values.md。
 _SHORT_CACHE_TTL = 10.0
+# 来源=五源登记：<undecided: 需要单实例可见仓库/规则数量分布与内存预算测量>。
+# INSUFFICIENT DATA TO VERIFY。登记见 docs/10-design/observability/pending-values.md。
 _SHORT_CACHE_MAX = 512
 _SHORT_CACHE: Dict[str, Dict[Any, Tuple[float, Any]]] = {"rules": {}, "firing": {}}
 
@@ -335,6 +342,8 @@ _COMPARATORS = {
 _pending: Dict[str, float] = {}
 _baseline: Dict[str, Any] = {}
 
+# 来源=五源登记：<undecided: 需要告警事件生产增长量与合规留存要求测量>。
+# INSUFFICIENT DATA TO VERIFY。登记见 docs/10-design/observability/pending-values.md。
 EVENT_RETENTION_DAYS = 90
 def _stale_window_default() -> int:
     raw = str(os.environ.get("GRAPE_OBS_ALERT_STALE_SECONDS") or "").strip()
@@ -787,17 +796,44 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
                                          "_mut0_tot": 0.0, "_mut0_bad": 0.0,
                                          "_mut1_tot": 0.0, "_mut1_bad": 0.0})
                 m["serial_pr_blocked"] = float(_sm.get("serial_pr_blocked") or 0)
+                m["serial_pr_max_age_hours"] = float(_sm.get("max_age_hours") or 0)
                 m["_serial_pr_detail"] = _sm.get("blocked_items") or []
                 if m["serial_pr_blocked"] > 0:
                     _items = m["_serial_pr_detail"]
-                    log.info(
-                        f"serial_pr_blocked: repo={_rk} count={int(m['serial_pr_blocked'])} "
-                        f"prs={_sm.get('pr_numbers') or []} "
-                        f"issues={[it.get('issue_id') for it in _items if it.get('issue_id')]} "
-                        f"reasons={sorted({it.get('reason') for it in _items if it.get('reason')})} "
-                        f"oldest_pr={_sm.get('oldest_pr') or 0} "
-                        f"oldest_age_hours={_sm.get('max_age_hours') or 0} "
-                        f"release_on_timeout={_rt_alerts.serial_pr_release_allowed()}")
+                    _age = float(_sm.get("max_age_hours") or 0)
+                    _sum_repos += 1
+                    _sum_prs += int(m["serial_pr_blocked"])
+                    if _age > _oldest_age:
+                        _oldest_age = _age
+                        _oldest_repo = _rk
+                    _fp = frozenset(
+                        (it.get("pr_number"), it.get("reason")) for it in _items)
+                    _tier = _serial_pr_age_tier(_age)
+                    _prev = _SERIAL_PR_LOG_STATE.get(_rk)
+                    _line = (f"serial_pr_blocked: repo={_rk} "
+                             f"count={int(m['serial_pr_blocked'])} "
+                             f"prs={_sm.get('pr_numbers') or []} "
+                             f"issues={[it.get('issue_id') for it in _items if it.get('issue_id')]} "
+                             f"reasons={sorted({it.get('reason') for it in _items if it.get('reason')})} "
+                             f"oldest_pr={_sm.get('oldest_pr') or 0} "
+                             f"oldest_age_hours={_age} "
+                             f"release_on_timeout={_rt_alerts.serial_pr_release_allowed()}")
+                    if _prev is not None and _tier > _prev[1]:
+                        log.warning(_line)
+                    elif _prev is None or _fp != _prev[0]:
+                        log.info(_line)
+                    _SERIAL_PR_LOG_STATE[_rk] = (_fp, _tier)
+                else:
+                    _SERIAL_PR_LOG_STATE.pop(_rk, None)
+            if _sum_repos:
+                log.info(
+                    f"serial_pr_blocked_summary: blocked_repos={_sum_repos} "
+                    f"blocked_prs={_sum_prs} oldest_repo={_oldest_repo} "
+                    f"oldest_age_hours={_oldest_age} "
+                    f"release_on_timeout={_rt_alerts.serial_pr_release_allowed()}")
+            _seen = set(_serial_metrics.keys())
+            for _stale_rk in [k for k in _SERIAL_PR_LOG_STATE if k not in _seen]:
+                _SERIAL_PR_LOG_STATE.pop(_stale_rk, None)
             for _m in out.values():
                 _m.setdefault("serial_pr_blocked", 0.0)
                 _m.setdefault("serial_pr_max_age_hours", 0.0)

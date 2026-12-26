@@ -2979,12 +2979,21 @@ const ovStale = computed(() => !!ovStaleAt.value || ovDegraded.value.length > 0)
 const ovStaleText = computed(() =>
   ovStaleAt.value ? t('obs_stale_since', { time: ovStaleAt.value }) : t('obs_partial')
 )
-const ovKpiQueue = computed(() => kpiVal(ovKpis.value.queue_depth))
+const ovSectionDegraded = (name) => ovDegraded.value.indexOf(name) >= 0
+const ovKpiQueue = computed(() =>
+  ovSectionDegraded('tasks') ? '—' : kpiVal(ovKpis.value.queue_depth)
+)
 const ovKpiTokens = computed(() =>
-  kpiVal(ovKpis.value.tokens, (v) => Number(v).toLocaleString())
+  ovSectionDegraded('tokens')
+    ? '—'
+    : kpiVal(ovKpis.value.tokens, (v) => Number(v).toLocaleString())
 )
 const ovScopeRepos = computed(() => kpiVal((ovScope.value || {}).repos))
 function ovChartEmpty(name) {
+  const chartSource = (ovCharts.value || {}).source
+  if (name === 'task_outcome' && ovSectionDegraded('tasks') && chartSource !== 'rollup') return true
+  if (name === 'token_trend' && ovSectionDegraded('tokens') && chartSource !== 'rollup') return true
+  if (name === 'model_share' && ovSectionDegraded('tokens')) return true
   const v = (ovCharts.value || {})[name]
   return v === null || v === undefined || (Array.isArray(v) && !v.length)
 }
@@ -3513,7 +3522,12 @@ function kpiVal(v, fmt) {
   if (v === null || v === undefined) return '—'
   return fmt ? fmt(v) : v
 }
-const taskStats = computed(() => ((realOps.value || {}).tasks || {}).issue_stats || {})
+const taskStats = computed(() => {
+  if (opsDegraded.value.indexOf('tasks') >= 0) {
+    return { total: null, completed: null, in_progress: null, failed: null, blocked: null }
+  }
+  return ((realOps.value || {}).tasks || {}).issue_stats || {}
+})
 const sortedWorkers = computed(() =>
   (opsWorkers.value.list || [] || []).slice().sort((a, b) => {
     const na = workerDisplayName(a).toLowerCase()
@@ -5124,10 +5138,12 @@ function testNotify() {
 
 // ═══ 总览 KPI 格式化 ═══
 const ovKpiSuccess = computed(() => {
+  if (ovSectionDegraded('tasks')) return '—'
   const k = ovKpis.value
   return k.success_rate === null || k.success_rate === undefined ? '—' : k.success_rate + '%'
 })
 const ovKpiP95 = computed(() => {
+  if (ovSectionDegraded('tasks')) return '—'
   const k = ovKpis.value
   if (k.p95_duration_s === null || k.p95_duration_s === undefined) return '—'
   return k.p95_duration_s >= 60
@@ -5135,6 +5151,7 @@ const ovKpiP95 = computed(() => {
     : Math.round(k.p95_duration_s) + 's'
 })
 const ovKpiEngines = computed(() => {
+  if (ovSectionDegraded('engines')) return '—'
   const k = ovKpis.value
   if (k.engines_total === null || k.engines_total === undefined) return '—'
   return k.engines_online + ' / ' + k.engines_total

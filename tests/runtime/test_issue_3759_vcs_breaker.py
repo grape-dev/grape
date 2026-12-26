@@ -225,13 +225,33 @@ class TestReadPathShortCircuit:
 
 class TestCredentialDecoupling:
 
-    @pytest.mark.parametrize("code", [400, 401, 403, 422, 451])
+    """Issue #7405 起：平台仓储凭据的 403 允许一次 `/repos` 探测，但**只有探测确认仓库
+    不存在**才写仓级不可达台账；401/422/451 与调用方凭据的 403 仍只做调用方级退避。
+    """
+
+    @pytest.mark.parametrize("code", [400, 401, 422, 451])
     def test_caller_scoped_4xx_never_probes_or_fuses(self, store, probe_calls, code):
         st = br.note_permanent_failure(RK, code, operation="issues/62", now=T0)
         assert probe_calls == []
         assert store.writes == []
         assert st.get("vcs_status") != "vcs_missing"
         assert not st.get("vcs_next_probe_at")
+
+    def test_platform_403_probes_and_fuses_only_on_confirmed_absence(self, store, probe_calls):
+        st = br.note_permanent_failure(RK, 403, operation="issues/62", now=T0)
+        assert probe_calls == [RK]
+        assert st["vcs_status"] == br.VCS_STATUS_UNREACHABLE
+        assert st["vcs_fail_count"] < br.unreachable_disable_threshold()
+        assert br.repo_unreachable(RK) is True
+
+    def test_platform_403_with_uncertain_probe_keeps_ledger_untouched(self, store, monkeypatch):
+        calls = []
+        monkeypatch.setattr(br, "probe_repo",
+                            lambda repo_key, *, client=None: calls.append(repo_key) or "unknown")
+        st = br.note_permanent_failure(RK, 403, operation="issues/62", now=T0)
+        assert calls == [RK]
+        assert store.writes == []
+        assert not st.get("vcs_status")
 
     def test_caller_credential_404_does_not_fuse_repo(self, store, probe_calls):
         st = br.note_permanent_failure(RK, 404, operation="issues/62", now=T0,
@@ -387,7 +407,7 @@ class TestApiClientLogDedupe:
 class TestCallerErrorLogDedupe:
 
     def test_same_repo_and_status_logs_once_per_window(self, store, caplog):
-        with caplog.at_level("DEBUG"):
+        with caplog.at_level("DEBUG", logger="devops-bot"):
             for _ in range(5):
                 br.note_caller_error(RK, 404, operation="issue_read")
         infos = [r for r in caplog.records if r.levelname == "INFO"
@@ -411,14 +431,15 @@ class TestCallerErrorLogDedupe:
 class TestUpstreamReqDedupe:
     def test_repeated_404_logs_once_per_window(self, monkeypatch, caplog):
         from src.api import git_repo_api as api
+        from src.domains.runtime.vcs import git_repo_support as vcs_support
         from src.domains.mgmt.user.repo_manager import UpstreamAPIError
 
         def _raise(*a, **kw):
             raise UpstreamAPIError("GET", "https://gitcode.com/api/v5/repos/o/r/issues/62",
                                    404, "Project not found", provider="GitCode")
 
-        monkeypatch.setattr(api, "_provider_module", lambda p: type("M", (), {"request": staticmethod(_raise)})())
-        api._UPSTREAM_LOG_DEDUPER = None
+        monkeypatch.setattr(vcs_support, "_provider_module", lambda p: type("M", (), {"request": staticmethod(_raise)})())
+        vcs_support._UPSTREAM_LOG_DEDUPER = None
         url = "https://gitcode.com/api/v5/repos/o/r/issues/{}"
 
         with caplog.at_level("WARNING"):
@@ -434,13 +455,14 @@ class TestUpstreamReqDedupe:
 
     def test_status_code_passthrough_preserved(self, monkeypatch):
         from src.api import git_repo_api as api
+        from src.domains.runtime.vcs import git_repo_support as vcs_support
         from src.domains.mgmt.user.repo_manager import UpstreamAPIError
         from fastapi import HTTPException
 
         def _raise(*a, **kw):
             raise UpstreamAPIError("GET", "https://gitcode.com/api/v5/repos/o/r", 403, "nope")
 
-        monkeypatch.setattr(api, "_provider_module", lambda p: type("M", (), {"request": staticmethod(_raise)})())
+        monkeypatch.setattr(vcs_support, "_provider_module", lambda p: type("M", (), {"request": staticmethod(_raise)})())
         with pytest.raises(HTTPException) as exc:
             api._vcs_req("gitcode", "GET", "https://gitcode.com/api/v5/repos/o/r", "tk")
         assert exc.value.status_code == 403
@@ -448,14 +470,15 @@ class TestUpstreamReqDedupe:
 
     def test_429_is_not_flagged_permanent(self, monkeypatch, caplog):
         from src.api import git_repo_api as api
+        from src.domains.runtime.vcs import git_repo_support as vcs_support
         from src.domains.mgmt.user.repo_manager import UpstreamAPIError
         import re
 
         def _raise(*a, **kw):
             raise UpstreamAPIError("GET", "https://gitcode.com/api/v5/repos/o/r/issues/1", 429, "rate")
 
-        monkeypatch.setattr(api, "_provider_module", lambda p: type("M", (), {"request": staticmethod(_raise)})())
-        api._UPSTREAM_LOG_DEDUPER = None
+        monkeypatch.setattr(vcs_support, "_provider_module", lambda p: type("M", (), {"request": staticmethod(_raise)})())
+        vcs_support._UPSTREAM_LOG_DEDUPER = None
         with caplog.at_level("WARNING"):
             with pytest.raises(Exception):
                 api._vcs_req("gitcode", "GET", "https://gitcode.com/api/v5/repos/o/r/issues/1", "tk")

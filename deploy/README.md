@@ -441,14 +441,14 @@ LOKI_URL=http://<loki-host>:3100 bash deploy/grafana/import-dashboards.sh --chec
 
 | 拓扑 | 配置 | 应用日志来源 | Loki 标签口径 |
 |---|---|---|---|
-| compose（beta，master-005-x） | `alloy-config.compose.alloy`（栈内 alloy 容器） | `discovery.docker` + `loki.source.docker` 经 docker socket 直读五容器 json-file | `env`/`job` 由 `GRAPE_ENV`/`GRAPE_JOB` 注入（默认 beta/grape-beta，未设时配置内 coalesce 回落），`service_name` 按容器名映射 |
+| compose（beta，<compose-host>） | `alloy-config.compose.alloy`（栈内 alloy 容器） | `discovery.docker` + `loki.source.docker` 经 docker socket 直读五容器 json-file | `env`/`job` 由 `GRAPE_ENV`/`GRAPE_JOB` 注入（默认 beta/grape-beta，未设时配置内 coalesce 回落），`service_name` 按容器名映射 |
 | 四进程（宿主机 systemd） | `alloy-config.alloy` | `/tmp/grape-{mgmt,event,worker,insight}.log` + `/var/log/nginx/*.log`（`local.file_match` + `loki.source.file`） | `job`/`host`；断流告警依赖部署侧注入的 `env`/`service_name` |
 | cluster | 同四进程（端口整体 +1） | 同上 | 同上 |
 
 - compose 拓扑的 alloy 服务在 `docker-compose.yml` 内（挂 docker socket 与
   `/var/lib/docker/containers` 均 `:ro`）。`GRAPE_ENV`/`GRAPE_JOB`/`GRAPE_LOKI_URL`
   经栈级 `../.env` 注入（与四个应用服务同一 `env_file` 口径；beta 网段默认
-  `http://172.16.12.78:3100/loki/api/v1/push`，在 alloy 配置内 coalesce 回落）——
+  `http://127.0.0.1:3100/loki/api/v1/push`，在 alloy 配置内 coalesce 回落）——
   prod 网段等覆盖值写在栈级 `../.env`，不要写 compose 文件旁的 `deploy/.env`：
   后者只参与 compose 插值，alloy 的覆盖路径是前者。
 - 两份 alloy 配置互不通用：compose 版不要挂到宿主机、宿主机版不要挂进容器栈。
@@ -458,7 +458,7 @@ LOKI_URL=http://<loki-host>:3100 bash deploy/grafana/import-dashboards.sh --chec
 ### curl 自检（部署后必须逐条跑，非 0 流才算过）
 
 ```bash
-LOKI=http://172.16.12.78:3100   # 按环境替换；beta 网段即此默认
+LOKI=http://127.0.0.1:3100   # 按环境替换
 
 # 1) 应用日志最近 1h 每服务新增行数——四个 service_name 均应为正数
 curl -sG "$LOKI/loki/api/v1/query" --data-urlencode \

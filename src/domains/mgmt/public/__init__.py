@@ -3178,6 +3178,54 @@ def plugin_registry_readable() -> bool:
     return True
 
 
+def plugin_call_logs_insert(rows: list) -> int:
+    from src.domains.mgmt.plugins import audit as _impl
+
+    return _impl.insert_call_logs(rows)
+
+
+def plugin_call_logs_page(where_sql: str, params: list, limit: int, offset: int) -> tuple:
+    from src.domains.mgmt.plugins import audit as _impl
+
+    return _impl.page_call_logs(where_sql, params, limit, offset)
+
+
+def plugin_call_log_facets(where_sql: str, params: list) -> dict:
+    from src.domains.mgmt.plugins import audit as _impl
+
+    return _impl.call_log_facets(where_sql, params)
+
+
+def plugin_call_logs_aggregate(where_sql: str, params: list, want_last_called: bool) -> list:
+    from src.domains.mgmt.plugins import audit as _impl
+
+    return _impl.aggregate_call_logs(where_sql, params, want_last_called)
+
+
+def plugin_call_log_series(where_sql: str, params: list) -> list:
+    from src.domains.mgmt.plugins import audit as _impl
+
+    return _impl.call_log_series_rows(where_sql, params)
+
+
+def plugin_call_runtime_counts(runtime_id: int, start: str) -> tuple:
+    from src.domains.mgmt.plugins import audit as _impl
+
+    return _impl.runtime_call_counts(runtime_id, start)
+
+
+def plugin_call_logs_cleanup(cutoff: str) -> int:
+    from src.domains.mgmt.plugins import audit as _impl
+
+    return _impl.cleanup_call_logs(cutoff)
+
+
+def plugin_registry_rows() -> list:
+    from src.domains.mgmt.plugins import audit as _impl
+
+    return _impl.plugin_registry_rows()
+
+
 def sandbox_provider_by_id(provider_id: str) -> dict:
     pid = str(provider_id or "").strip()
     if not pid:

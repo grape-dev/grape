@@ -5,14 +5,16 @@ import hashlib
 import json
 import threading
 import time
-from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Tuple
 
+from src.domains.mgmt import public as _mgmt_public
 from src.kernel import db_registry
 from src.kernel.config import log
 from src.kernel.id_gen import uuid7_str
 
+# 来源=五源登记：<undecided: 需要插件调用审计生产增长量与查询留存要求测量>。
+# INSUFFICIENT DATA TO VERIFY。登记见 docs/10-design/observability/pending-values.md。
 RETENTION_DAYS = 14
 CLEANUP_INTERVAL_SEC = 3600
 MAX_LIMIT = 500
@@ -27,39 +29,12 @@ _mgmt_route_warned = False
 
 
 def _warn_mgmt_unavailable(e: Exception) -> None:
-    """mgmt 域连接不可用：告警一次（附 conn_facts 的 route/target_db），由调用点短路本次访问。
-
-    读路径是高频入口（上报 / 控制台轮询），逐次告警会把真实连接告警淹掉。
-    """
     global _mgmt_route_warned
     if _mgmt_route_warned:
         return
     _mgmt_route_warned = True
     log.warning(f"grape_t_plugin_call_logs mgmt connection unavailable: {e}; "
                 f"{db_registry.conn_facts('mgmt')}")
-
-
-@contextmanager
-def _mgmt_table(write: bool = False):
-    """审计表的访问通道：mgmt 域路由连接，表名一律裸写常量 `_TABLE`。
-
-    表归 mgmt（`configs/table_ownership.json` 的 tables 段，views 段登记 insight 只读视图），
-    insight 进程库里没有它——读/写只能经 kernel.db_registry 取 mgmt 的游标
-    （单库/本域 → 进程主库；跨域有 DSN → 域连接，连接已绑定该库，故表名不带库前缀）。
-
-    mgmt 连接取不到 → 统一抛 DomainUnavailable 交调用点短路：缺 DSN 时 route_of 直接抛该异常，
-    域连接建不起来（配置/鉴权错误被停用、临时失败在退避）时 cursor_for 抛 RuntimeError，
-    两者是同一件事的两种报法。禁止回落进程库——回落会把「表不存在」吞成空统计。
-    SQL 错误不在本函数内捕获，随调用点各自的 except 处理。
-    """
-    with ExitStack() as stack:
-        try:
-            c = stack.enter_context(db_registry.cursor_for("mgmt", write=write))
-        except db_registry.DomainUnavailable:
-            raise
-        except RuntimeError as e:
-            raise db_registry.DomainUnavailable("mgmt", str(e)) from e
-        yield c
 
 
 def redact(text: str) -> str:
@@ -112,8 +87,6 @@ def _to_int(v: Any, default: int = 0) -> int:
 def ingest(records: List[Dict[str, Any]], default_runtime_id: int = 0) -> int:
     if not records:
         return 0
-    from src.kernel.session_manager import _is_mysql_backend
-
     rows: List[Tuple[Any, ...]] = []
     seen = set()
     for r in records:
@@ -146,27 +119,14 @@ def ingest(records: List[Dict[str, Any]], default_runtime_id: int = 0) -> int:
 
     if not rows:
         return 0
-    n = 0
     try:
-        with _mgmt_table(write=True) as c:
-            ins = (f"INSERT INTO {_TABLE} (id, dedup_key, ts, plugin, command, adapter,"
-                   " duration_ms, exit_code, outcome, runtime_id, task_id, repo_key, error_json)"
-                   " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
-            if _is_mysql_backend():
-                ins = ins.replace("INSERT INTO", "INSERT IGNORE INTO")
-            else:
-                ins = ins.replace("INSERT INTO", "INSERT OR IGNORE INTO")
-            for row in rows:
-                try:
-                    c.execute(ins, row)
-                    n += int(c.rowcount if c.rowcount is not None else 1)
-                except Exception:
-                    pass
-            db.commit()
+        return _mgmt_public.plugin_call_logs_insert(rows)
+    except db_registry.DomainUnavailable as e:
+        _warn_mgmt_unavailable(e)
+        return 0
     except Exception as e:
         log.warning(f"grape_t_plugin_call_logs ingest failed ({len(rows)} rows): {e}")
         return 0
-    return n
 
 
 
@@ -242,19 +202,11 @@ def query(user: Dict[str, Any], plugin: str = "", command: str = "", adapter: st
     items: List[Dict[str, Any]] = []
     total = 0
     try:
-        with _mgmt_table() as c:
-            c.execute(f"SELECT COUNT(*) FROM {_TABLE} WHERE {wsql}", tuple(params))
-            total = int(c.fetchone()[0])
-            c.execute(
-                "SELECT id, ts, plugin, command, adapter, duration_ms, exit_code, outcome,"
-                " runtime_id, task_id, repo_key, error_json"
-                f" FROM {_TABLE} WHERE {wsql} ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?",
-                tuple(params + [limit, offset]))
-            cols = [d[0] for d in c.description]
-            for r in c.fetchall():
-                d = dict(zip(cols, r))
-                d["error_json"] = redact(d.get("error_json") or "")
-                items.append(d)
+        total, raw_items = _mgmt_public.plugin_call_logs_page(
+            wsql, list(params), limit, offset)
+        for d in raw_items:
+            d["error_json"] = redact(d.get("error_json") or "")
+            items.append(d)
     except db_registry.DomainUnavailable as e:
         _warn_mgmt_unavailable(e)
         return {"total": 0, "items": [], "facets": {"plugins": [], "adapters": [], "outcomes": {}},
@@ -264,29 +216,15 @@ def query(user: Dict[str, Any], plugin: str = "", command: str = "", adapter: st
 
     facets = {"plugins": [], "adapters": [], "outcomes": {}}
     try:
-        with _mgmt_table() as c:
-            c.execute(f"SELECT plugin, COUNT(*) FROM {_TABLE} WHERE {wsql}"
-                      " GROUP BY plugin ORDER BY 2 DESC LIMIT 100", tuple(params))
-            facets["plugins"] = [r[0] for r in c.fetchall() if r[0]]
-            c.execute(f"SELECT DISTINCT adapter FROM {_TABLE} WHERE {wsql}"
-                      " LIMIT 50", tuple(params))
-            facets["adapters"] = sorted([r[0] for r in c.fetchall() if r[0]])
-            c.execute(f"SELECT outcome, COUNT(*) FROM {_TABLE} WHERE {wsql}"
-                      " GROUP BY outcome", tuple(params))
-            facets["outcomes"] = {r[0]: int(r[1]) for r in c.fetchall()}
+        facets = _mgmt_public.plugin_call_log_facets(wsql, list(params))
     except db_registry.DomainUnavailable as e:
         _warn_mgmt_unavailable(e)
-    except Exception:
-        pass
+    except Exception as e:
+        log.warning(f"grape_t_plugin_call_logs facets failed: {e}")
     return {"total": total, "items": items, "facets": facets,
             "limit": limit, "offset": offset, "scoped_repos": len(visible),
             "since": since, "until": until}
 
-
-
-def _failed_sum_sql() -> str:
-    ph = ",".join("?" * len(FAILED_OUTCOMES))
-    return f"SUM(CASE WHEN outcome IN ({ph}) THEN 1 ELSE 0 END)", list(FAILED_OUTCOMES)
 
 
 MAX_RANGE_HOURS = 24 * 30
@@ -330,34 +268,25 @@ def stats(user: Dict[str, Any], range_hours: int = 24, ts_end: str = "",
     if not visible:
         return empty
     ph = ",".join("?" * len(visible))
-    fail_sql, fail_params = _failed_sum_sql()
-    sql = ("SELECT plugin, COUNT(*), " + fail_sql + ", AVG(duration_ms)"
-           + (", MAX(ts)" if want_last_called else "")
-           + " FROM grape_t_plugin_call_logs WHERE repo_key IN (" + ph + ") AND ts >= ? AND ts <= ?"
-           " GROUP BY plugin ORDER BY 2 DESC")
-    params = fail_params + sorted(visible) + [start, end_dt.isoformat()]
+    where_sql = f"repo_key IN ({ph}) AND ts >= ? AND ts <= ?"
+    params = sorted(visible) + [start, end_dt.isoformat()]
     plugins: List[Dict[str, Any]] = []
     try:
-        with _mgmt_table() as c:
-            sql = ("SELECT plugin, COUNT(*), " + fail_sql + ", AVG(duration_ms)"
-                   + (", MAX(ts)" if want_last_called else "")
-                   + f" FROM {_TABLE} WHERE repo_key IN (" + ph + ") AND ts >= ? AND ts <= ?"
-                   " GROUP BY plugin ORDER BY 2 DESC")
-            params = fail_params + sorted(visible) + [start, end_dt.isoformat()]
-            c.execute(sql, tuple(params))
-            for row in c.fetchall():
-                name, calls, failed, avg_ms = row[:4]
-                calls_i, failed_i = int(calls or 0), int(failed or 0)
-                entry = {
-                    "plugin": name,
-                    "calls": calls_i,
-                    "failed": failed_i,
-                    "failure_rate": round(failed_i / calls_i, 4) if calls_i else 0.0,
-                    "avg_duration_ms": int(avg_ms or 0),
-                }
-                if want_last_called:
-                    entry["last_called_at"] = str(row[4] or "") or None
-                plugins.append(entry)
+        rows = _mgmt_public.plugin_call_logs_aggregate(
+            where_sql, params, want_last_called)
+        for row in rows:
+            name, calls, failed, avg_ms = row[:4]
+            calls_i, failed_i = int(calls or 0), int(failed or 0)
+            entry = {
+                "plugin": name,
+                "calls": calls_i,
+                "failed": failed_i,
+                "failure_rate": round(failed_i / calls_i, 4) if calls_i else 0.0,
+                "avg_duration_ms": int(avg_ms or 0),
+            }
+            if want_last_called:
+                entry["last_called_at"] = str(row[4] or "") or None
+            plugins.append(entry)
     except db_registry.DomainUnavailable as e:
         _warn_mgmt_unavailable(e)
         return empty
@@ -372,33 +301,30 @@ def stats(user: Dict[str, Any], range_hours: int = 24, ts_end: str = "",
                            "calls": 0, "failed": 0} for i in range(n)]
             for p in plugins
         }
+        rows = []
         try:
-            with _mgmt_table() as c:
-                c.execute(f"SELECT plugin, ts, outcome FROM {_TABLE}"
-                          f" WHERE repo_key IN ({ph}) AND ts >= ? AND ts <= ?",
-                          tuple(sorted(visible) + [start, end_dt.isoformat()]))
-                rows = c.fetchall()
-            for name, ts, outcome in rows or []:
-                pl = series_map.get(str(name))
-                if pl is None:
-                    continue
-                try:
-                    dt = datetime.fromisoformat(str(ts))
-                except (TypeError, ValueError):
-                    continue
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
-                delta = (dt - start_dt).total_seconds()
-                if delta < 0 or delta > int((end_dt - start_dt).total_seconds()):
-                    continue
-                idx = min(int(delta // width), n - 1)
-                pl[idx]["calls"] += 1
-                if str(outcome) in FAILED_OUTCOMES:
-                    pl[idx]["failed"] += 1
+            rows = _mgmt_public.plugin_call_log_series(where_sql, params)
         except db_registry.DomainUnavailable as e:
             _warn_mgmt_unavailable(e)
         except Exception as e:
             log.warning(f"grape_t_plugin_call_logs stats series failed: {e}")
+        for name, ts, outcome in rows or []:
+            pl = series_map.get(str(name))
+            if pl is None:
+                continue
+            try:
+                dt = datetime.fromisoformat(str(ts))
+            except (TypeError, ValueError):
+                continue
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            delta = (dt - start_dt).total_seconds()
+            if delta < 0 or delta > int((end_dt - start_dt).total_seconds()):
+                continue
+            idx = min(int(delta // width), n - 1)
+            pl[idx]["calls"] += 1
+            if str(outcome) in FAILED_OUTCOMES:
+                pl[idx]["failed"] += 1
         for p in plugins:
             p["series"] = series_map.get(p["plugin"], [])
     return {"range_hours": _range, "plugins": plugins,
@@ -470,37 +396,34 @@ def coverage(user: Dict[str, Any], repo: str = "",
 
     rows: List[Dict[str, Any]] = []
     try:
-        from src.kernel.session_manager import db, db_lock
-        with db_lock:
-            c = db.cursor()
-            c.execute("SELECT name, version, display_name, status FROM grape_t_plugin_registry"
-                      " ORDER BY name")
-            for name, version, display_name, status in c.fetchall():
-                pname = str(name or "")
-                if not pname or (not include_disabled and pname in disabled):
-                    continue
-                cells: Dict[str, Dict[str, str]] = {}
-                for eng in engines:
-                    reported = (eng["_report"] or {}).get(pname)
-                    if reported is not None:
-                        cells[str(eng["runtime_id"])] = {
-                            "presence": "present",
-                            "version": reported.get("version") or "",
-                            "source": SELF_REPORT_SOURCE,
-                        }
-                    else:
-                        cells[str(eng["runtime_id"])] = {
-                            "presence": "missing",
-                            "version": "",
-                            "source": SELF_REPORT_SOURCE,
-                        }
-                rows.append({
-                    "plugin": pname,
-                    "display_name": str(display_name or ""),
-                    "version": str(version or ""),
-                    "status": str(status or "installed"),
-                    "cells": cells,
-                })
+        for name, version, display_name, status in _mgmt_public.plugin_registry_rows():
+            pname = str(name or "")
+            if not pname or (not include_disabled and pname in disabled):
+                continue
+            cells: Dict[str, Dict[str, str]] = {}
+            for eng in engines:
+                reported = (eng["_report"] or {}).get(pname)
+                if reported is not None:
+                    cells[str(eng["runtime_id"])] = {
+                        "presence": "present",
+                        "version": reported.get("version") or "",
+                        "source": SELF_REPORT_SOURCE,
+                    }
+                else:
+                    cells[str(eng["runtime_id"])] = {
+                        "presence": "missing",
+                        "version": "",
+                        "source": SELF_REPORT_SOURCE,
+                    }
+            rows.append({
+                "plugin": pname,
+                "display_name": str(display_name or ""),
+                "version": str(version or ""),
+                "status": str(status or "installed"),
+                "cells": cells,
+            })
+    except db_registry.DomainUnavailable as e:
+        _warn_mgmt_unavailable(e)
     except Exception as e:
         log.warning(f"plugin coverage registry rows failed: {e}")
 
@@ -515,17 +438,10 @@ def runtime_stats(runtime_id: int, window_hours: int = 1) -> Dict[str, Any]:
         return {"calls": 0, "failed": 0, "failure_rate": 0.0}
     _range = max(1, min(int(window_hours or 1), 24 * 30))
     start = (datetime.now(timezone.utc) - timedelta(hours=_range)).isoformat()
-    fail_sql, fail_params = _failed_sum_sql()
     try:
-        from src.kernel.session_manager import db, db_lock
-        with db_lock:
-            c = db.cursor()
-            c.execute(sql, tuple(fail_params + [int(runtime_id), start]))
-            row = c.fetchone()
-            calls = int(row[0] or 0) if row else 0
-            failed = int(row[1] or 0) if row else 0
-            return {"calls": calls, "failed": failed,
-                    "failure_rate": round(failed / calls, 4) if calls else 0.0}
+        calls, failed = _mgmt_public.plugin_call_runtime_counts(runtime_id, start)
+        return {"calls": calls, "failed": failed,
+                "failure_rate": round(failed / calls, 4) if calls else 0.0}
     except db_registry.DomainUnavailable as e:
         _warn_mgmt_unavailable(e)
         return {"calls": 0, "failed": 0, "failure_rate": 0.0}
@@ -539,13 +455,9 @@ _last_cleanup = 0.0
 
 
 def cleanup(days: int = RETENTION_DAYS) -> int:
-    from src.kernel.session_manager import db, db_lock
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     try:
-        with _mgmt_table(write=True) as c:
-            c.execute(f"DELETE FROM {_TABLE} WHERE ts < ?", (cutoff,))
-            n = int(c.rowcount or 0)
-        return n
+        return _mgmt_public.plugin_call_logs_cleanup(cutoff)
     except db_registry.DomainUnavailable as e:
         _warn_mgmt_unavailable(e)
         return 0
