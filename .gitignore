@@ -127,6 +127,7 @@ scripts/check_*.py
 !scripts/check_declared_deps.py
 !scripts/check_gradle_android_env.py
 !scripts/check_table_ownership_residency.py
+!scripts/check_jq_contract.py
 scripts/clean_*.py
 !scripts/clean_empty_strings_to_null.py
 scripts/batch_*.py
