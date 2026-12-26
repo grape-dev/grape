@@ -96,6 +96,15 @@ def _package_bytes(manifest):
     return buf.getvalue()
 
 
+def _manifest_for(factory, transport):
+    m = factory()
+    if transport == "mcp-stdio":
+        m["adapters"][0].update({"transport": "mcp-stdio", "command": "demo-mcp"})
+        m["adapters"][0]["compat"]["engines"] = ["codex"]
+        m["permissions"]["exec"] = ["demo-mcp"]
+    return m
+
+
 def _post(endpoint, manifest, headers, probe=True):
     if endpoint == "validate":
         return client.post(
@@ -112,12 +121,14 @@ def _post(endpoint, manifest, headers, probe=True):
 class TestProbeAdminGate:
 
     @pytest.mark.parametrize("kind", ["jwt", "api_key", "session_token", "takeover"])
+    @pytest.mark.parametrize("transport", ["cli", "mcp-stdio"])
     @pytest.mark.parametrize("endpoint", ["validate", "validate_package"])
     def test_non_admin_probe_true_refused_without_probe(
-            self, endpoint, kind, probe_spy, cli_manifest_factory):
-        r = _post(endpoint, cli_manifest_factory(), _auth_headers(kind), probe=True)
+            self, endpoint, transport, kind, probe_spy, cli_manifest_factory):
+        manifest = _manifest_for(cli_manifest_factory, transport)
+        r = _post(endpoint, manifest, _auth_headers(kind), probe=True)
         assert r.status_code == 403, f"{kind} probe=true 应被拒: {r.status_code} {r.text}"
-        assert probe_spy == [], f"{kind} 不得进入探测子进程: {probe_spy}"
+        assert len(probe_spy) == 0, f"{kind} 不得进入探测子进程: {probe_spy}"
         assert "stdout" not in r.text.lower()
         assert "stderr" not in r.text.lower()
 
@@ -151,6 +162,17 @@ class TestStaticDefaultFailClosed:
         (tmp_path / "plugin.json").write_text(
             json.dumps(cli_manifest_factory()), encoding="utf-8")
         result = validator.validate_for_publish(str(tmp_path))
+        assert result["valid"] is True
+        assert not any(e["check"] == "probe" for e in result["errors"])
+
+    def test_validate_manifest_defaults_to_static_only(
+            self, cli_manifest_factory, monkeypatch):
+        def _never(*args, **kwargs):
+            raise AssertionError("validate_manifest 默认路径不得启动探测子进程")
+
+        monkeypatch.setattr(validator, "probe_cli", _never)
+        monkeypatch.setattr(validator, "probe_mcp_stdio", _never)
+        result = validator.validate_manifest(cli_manifest_factory())
         assert result["valid"] is True
         assert not any(e["check"] == "probe" for e in result["errors"])
 
