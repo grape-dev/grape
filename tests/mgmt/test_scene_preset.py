@@ -87,7 +87,19 @@ def test_get_advanced_options_returns_preset_flag():
             {"name": "MY_OWN", "value": "v", "is_secret": False, "scope": ["all"], "preset": False},
         ],
     }))
-    d = get_advanced_options("s1", user={"user_id": 0}, repo="org/presetenv")
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, is_admin, is_join) "
+            "VALUES (?,?,?,?,1,1)", ("9148", RK, "org", "presetenv"))
+        db.commit()
+    try:
+        d = get_advanced_options("s1", user={"id": "9148"}, repo="org/presetenv")
+    finally:
+        with db_lock:
+            c = db.cursor()
+            c.execute("DELETE FROM user_repos WHERE repo_key=? AND user_id=?", (RK, "9148"))
+            db.commit()
     by_name = {x["name"]: x for x in d["custom_fields"]}
     assert by_name["AI_MODEL"]["preset"] is True
     assert by_name["MY_OWN"]["preset"] is False

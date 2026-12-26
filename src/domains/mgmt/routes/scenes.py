@@ -204,6 +204,40 @@ def _require_scene_repo_write(user: dict, repo_key: str, capability: str = "repo
     check_repo_write_access(user, repo_key, capability)
 
 
+def _is_platform_admin_scene_user(user: dict) -> bool:
+    u = user or {}
+    return (str(u.get("token_type") or "") == "admin"
+            or str(u.get("role") or "") == "admin"
+            or bool(u.get("is_platform_admin")))
+
+
+def _can_write_scene_repo(user: dict, repo_key: str) -> bool:
+    if not repo_key:
+        return False
+    try:
+        _require_scene_repo_read(user, repo_key)
+        _require_scene_repo_write(user, repo_key, "repo.scene.update")
+        return True
+    except Exception:
+        return False
+
+
+def _require_market_scene_owner(user: dict, scene: dict, action: str) -> None:
+    if _is_platform_admin_scene_user(user):
+        return
+    u = user or {}
+    uid = str(u.get("id") or u.get("user_id") or "").strip()
+    owner = str((scene or {}).get("source_user_id") or "").strip()
+    if uid and uid != "0" and owner and owner not in ("0", "None") and uid == owner:
+        return
+    repo_key = str((scene or {}).get("repo_key") or "").strip()
+    if repo_key and _can_write_scene_repo(user, repo_key):
+        return
+    raise HTTPException(status_code=403, detail={
+        "code": 403, "error_code": "PERMISSION_DENIED",
+        "message": f"无权{action}他人的场景市场模板"})
+
+
 def _scene_row_exists(scene_id: str, repo_key: str) -> bool:
     if not scene_id:
         return False
@@ -2462,6 +2496,8 @@ def update_market_scene(market_id: int, body: UpdateMarketSceneRequest,
         _validate_scene_node_roles(body.nodes)
         _validate_scene_node_artifacts(body.nodes)
 
+    _require_market_scene_owner(user, scene, "编辑")
+
     if body.nodes:
         _validate_scene_skill_scope(body.nodes, scene.get("repo_key", ""))
         _persist_scene_skill_ids(body.nodes, scene.get("repo_key", ""),
@@ -2543,6 +2579,7 @@ def delete_market_scene(market_id: int, user: dict = Depends(require_no_session_
         raise HTTPException(status_code=404, detail={"code": 404, "message": "场景不存在"})
     if scene.get("source") == "official":
         raise HTTPException(status_code=403, detail={"code": 403, "message": "官方/系统场景不可删除"})
+    _require_market_scene_owner(user, scene, "删除")
 
     old_files = get_uploaded_files_by_ref("scene_market", market_id)
     for old_f in old_files:
@@ -3926,11 +3963,14 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
 
     _update_nodes = nodes_json if body.nodes else existing.get("nodes", [])
     _linked_repos = None if body.linked_repos is None else _normalize_linked_repos(user, body.linked_repos)
+    _operator_id = str(user.get("id") or "")
     if repo_key and body.nodes:
-        _operator_id = user.get("id") or 0
         _validate_scene_skill_scope(_update_nodes, repo_key, scene_id=scene_id,
                                     operator_id=_operator_id)
         _validate_scene_plugin_scope(_update_nodes, repo_key, user_id=user.get("id") or "")
+    _require_scene_repo_read(user, repo_key)
+    _require_scene_repo_write(user, repo_key, "repo.scene.update")
+    if repo_key and body.nodes:
         _persist_scene_skill_ids(_update_nodes, repo_key, scene_id,
                                  operator_id=_operator_id)
         _audit_scene_user_skill_bindings(_update_nodes, repo_key, scene_id, user, request)
@@ -3962,6 +4002,7 @@ def delete_scene(scene_id: str, user: dict = Depends(require_no_session_token), 
         except Exception:
             pass
 
+    _require_scene_repo_read(user, repo_key)
     _require_scene_repo_write(user, repo_key, "repo.scene.delete")
 
     existing = _query_scene_by_id(scene_id, repo_key=repo_key)
@@ -4552,6 +4593,8 @@ def _merge_preset_custom_fields(scene_id: str, repo_key: str, preset_json: str =
         existing.add(_pf["name"])
         appended += 1
     opts["preset_custom_fields"] = preset_decls
+    from src.kernel.scene_custom_env import encrypt_custom_fields as _encrypt_custom_fields
+    opts["custom_fields"] = _encrypt_custom_fields(opts.get("custom_fields", []) or [])
 
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).isoformat()
@@ -4879,6 +4922,8 @@ def get_advanced_options(scene_id: str, user: dict = Depends(require_no_session_
     if not repo_key:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "需要选择仓库"})
 
+    _require_scene_repo_read(user, repo_key)
+
     try:
         with db_lock:
             c = db.cursor()
@@ -4940,7 +4985,7 @@ def reveal_advanced_options_secret(scene_id: str, body: SceneAdvancedOptionsReve
                                    user: dict = Depends(require_no_session_token),
                                    repo: str = "", request: Request = None, response: Response = None):
     from src.kernel.session_manager import db, db_lock
-    from src.kernel.scene_custom_env import normalize_custom_field
+    from src.kernel.scene_custom_env import normalize_custom_field, decrypt_secret_value
     from src.domains.mgmt.routes.settings import (
         _count_reveals_in_window, _record_reveal, _REVEAL_MAX_PER_WINDOW)
     import json as _json
@@ -4994,7 +5039,7 @@ def reveal_advanced_options_secret(scene_id: str, body: SceneAdvancedOptionsReve
         raise HTTPException(status_code=404, detail={"code": 404, "message": f"配置项 '{name}' 不存在"})
     if not target.get("is_secret"):
         raise HTTPException(status_code=400, detail={"code": 400, "message": "非密钥字段无需按需取回"})
-    value = target.get("value") or ""
+    value = decrypt_secret_value(target.get("value") or "")
     if not value:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "该配置项未配置值"})
 
@@ -5163,6 +5208,10 @@ def save_advanced_options(scene_id: str, body: AdvancedOptionsRequest,
         if _f.get("name") not in _preset_decl_map:
             _f["preset"] = False
 
+    _require_scene_repo_read(user, repo_key)
+    _require_scene_repo_write(user, repo_key, "repo.scene.update")
+    from src.kernel.scene_custom_env import encrypt_custom_fields as _encrypt_custom_fields
+    _custom_fields = _encrypt_custom_fields(_custom_fields)
     _a2a_tail_template = _normalize_handoff_declaration(
         "a2a_tail_template", body.a2a_tail_template,
         HANDOFF_TEMPLATE_VALUES, str(_old_ao.get("a2a_tail_template") or ""))

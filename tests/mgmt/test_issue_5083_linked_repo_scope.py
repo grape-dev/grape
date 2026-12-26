@@ -80,6 +80,7 @@ def _clean():
 
 
 def _seed_scene():
+    _seed_managed(RK, name="linked5083")
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -241,6 +242,7 @@ def test_cross_org_isolation_enforced():
 
 def test_route_cross_org_isolation_enforced(route_user):
     _seed_scene()
+    _seed_user_repo(RK, name="linked5083", user_id=route_user["id"])
     _seed_org(ORG_A)
     _seed_org(ORG_B)
     _seed_member(ORG_A, route_user["id"])
@@ -294,6 +296,7 @@ def test_route_create_scene_cross_org_isolation(route_user):
 
 def test_route_update_scene_cross_org_isolation(route_user):
     _seed_scene()
+    _seed_user_repo(RK, name="linked5083", user_id=route_user["id"])
     _seed_cross_org(route_user)
 
     r = _put_scene_route(route_user["headers"],

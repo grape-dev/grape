@@ -8885,6 +8885,7 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
             return
         from src.kernel.scene_custom_env import (
             audit_custom_field_injection,
+            decrypt_custom_fields,
             is_upper_name,
             is_reserved_name,
             log_injection_audit,
@@ -8906,7 +8907,8 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
                 env_extra, repo_key=repo_key, issue_id=issue_id,
                 agent_type=agent_type, scene_id=scene_id, fields=[])
             return
-        fields = [f for f in (opts.get("custom_fields", []) or []) if f.get("name")]
+        fields = decrypt_custom_fields(
+            [f for f in (opts.get("custom_fields", []) or []) if f.get("name")])
         _audited_fields = []
         _injected_custom = []
         bound_repos = {}
