@@ -54,7 +54,7 @@ function loadLocale(lang, mod) {
   return JSON.parse(fs.readFileSync(path.join(LOCALES, lang, mod + '.json'), 'utf8'))
 }
 
-function makeTranslator(pack, missingRoleKeys) {
+function translatorFor(pack, missingRoleKeys) {
   return function (key) {
     if (missingRoleKeys && missingRoleKeys.some((x) => key.startsWith(x))) return key
     const parts = key.replace(/^agents\./, '').split('.')
@@ -164,14 +164,14 @@ async function main() {
         assert.ok(pack.role[role] && pack.role[role].name && pack.role[role].desc, lang + ' 缺 role.' + role)
         assert.ok(pack.type[legacy] && pack.type[legacy].name && pack.type[legacy].desc, lang + ' 缺 type.' + legacy)
       })
-      const t = makeTranslator(pack)
+      const t = translatorFor(pack)
       assert.strictEqual(roles.agentText(t, 'vod', 'name'), pack.role.aligner.name)
       assert.strictEqual(roles.agentText(t, 'aligner', 'desc'), pack.role.aligner.desc)
       assert.notStrictEqual(pack.role.aligner.desc, pack.type.vod.desc)
-      const tFallback = makeTranslator(pack, ['agents.role.aligner'])
+      const tFallback = translatorFor(pack, ['agents.role.aligner'])
       assert.strictEqual(roles.agentText(tFallback, 'vod', 'name'), pack.type.vod.name)
       assert.strictEqual(roles.agentText(tFallback, 'vod', 'desc'), pack.type.vod.desc)
-      const base = makeTranslator(pack, ['agents.role.', 'agents.type.vod'])
+      const base = translatorFor(pack, ['agents.role.', 'agents.type.vod'])
       const tFallbackRole = function (key) {
         if (key === 'agents.type.aligner.name') return 'Aligner Agent'
         return base(key)
