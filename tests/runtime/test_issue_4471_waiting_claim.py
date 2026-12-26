@@ -420,7 +420,7 @@ def test_queue_triage_empty_repo_keys_returns_empty():
 
 def test_obs_queue_triage_route_echoes_repo_keys_truncation(monkeypatch):
     from fastapi.testclient import TestClient
-    from src.api.deps import require_admin, require_org_member
+    from src.api.deps import require_org_member
     from src.api.main import app
     from src.domains.insight.observability import overview as ovw
     from src.domains.insight.observability.overview import _scope_keys
@@ -429,7 +429,6 @@ def test_obs_queue_triage_route_echoes_repo_keys_truncation(monkeypatch):
     user = {"id": "u-4471", "username": "u", "org_id": 0, "org_role": "owner"}
     many = [f"gitcode:org/repo-{i}" for i in range(wc.REPO_KEYS_CAP + 3)]
     app.dependency_overrides[require_org_member] = lambda: user
-    app.dependency_overrides[require_admin] = lambda: user
     try:
         monkeypatch.setattr(ovw, "_scope_keys", lambda u, r: many)
         with TestClient(app) as cli:
@@ -446,7 +445,6 @@ def test_obs_queue_triage_route_echoes_repo_keys_truncation(monkeypatch):
             assert body["repo_keys_total"] == wc.REPO_KEYS_CAP
     finally:
         app.dependency_overrides.pop(require_org_member, None)
-        app.dependency_overrides.pop(require_admin, None)
         monkeypatch.setattr(ovw, "_scope_keys", _scope_keys)
 
 

@@ -362,8 +362,7 @@ def test_slo_routes_l1_and_l2():
     _mk_hours(20, done=99, failed=1)
     app.dependency_overrides[require_org_member] = lambda: {
         "id": 1, "username": "u1", "org_id": 0, "org_role": "owner"}
-    app.dependency_overrides[require_admin] = lambda: {
-        "id": 1, "username": "u1", "org_id": 0, "org_role": "owner"}
+    app.dependency_overrides[require_admin] = lambda: {"id": 1, "username": "admin"}
     try:
         with TestClient(app) as cli:
             r = cli.get("/api/obs/slo")

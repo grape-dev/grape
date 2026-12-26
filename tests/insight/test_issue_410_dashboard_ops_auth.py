@@ -41,13 +41,12 @@ def test_authed_ops_endpoints_behavior_unchanged():
     from unittest.mock import patch
 
     from fastapi.testclient import TestClient
-    from src.api.deps import require_admin, require_org_member
+    from src.api.deps import require_org_member
     from src.api.main import app
     import src.domains.insight.observability.engine_probe as _ep
 
-    user = {"id": 41001, "username": "ops-user", "org_id": 0, "org_role": "owner", "is_admin": 1}
+    user = {"id": 41001, "username": "ops-user", "org_id": 0, "org_role": "owner"}
     app.dependency_overrides[require_org_member] = lambda: user
-    app.dependency_overrides[require_admin] = lambda: user
 
     try:
         with TestClient(app) as cli:
@@ -76,4 +75,3 @@ def test_authed_ops_endpoints_behavior_unchanged():
                 assert "reachable" in body and "recent_a2a" in body
     finally:
         app.dependency_overrides.pop(require_org_member, None)
-        app.dependency_overrides.pop(require_admin, None)

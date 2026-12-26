@@ -271,7 +271,7 @@ def test_list_events_fields():
 
 def test_failed_result_gap_route():
     _clean()
-    from src.api.deps import require_admin, require_org_member
+    from src.api.deps import require_org_member
     from src.api.main import app
     from src.domains.insight.observability.overview import visible_repo_keys
     UID = 47601
@@ -287,7 +287,6 @@ def test_failed_result_gap_route():
     _mk_event(status="failed", result="无可用引擎（engine_unavailable）", issue_id="#4")
     _mk_event(status="completed", result="", issue_id="#5")
     app.dependency_overrides[require_org_member] = lambda: USER
-    app.dependency_overrides[require_admin] = lambda: USER
     try:
         with TestClient(app) as cli:
             r = cli.get("/api/obs/events/failed-result-gap")

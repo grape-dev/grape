@@ -208,7 +208,7 @@ def test_unknown_trace_returns_empty():
 
 def test_routes_trace_and_404_for_out_of_scope():
     from fastapi.testclient import TestClient
-    from src.api.deps import require_admin, require_org_member
+    from src.api.deps import require_org_member
     from src.api.main import app
 
     _grant(REPO)
@@ -216,7 +216,6 @@ def test_routes_trace_and_404_for_out_of_scope():
     _task(T2, OTHER, issue_id="#9")
     user = {"id": UID, "username": "u", "org_id": 0, "org_role": "owner"}
     app.dependency_overrides[require_org_member] = lambda: user
-    app.dependency_overrides[require_admin] = lambda: user
     try:
         with TestClient(app) as cli:
             r = cli.get(f"/api/obs/trace/{tr.task_trace_id(T1)}")
@@ -234,4 +233,3 @@ def test_routes_trace_and_404_for_out_of_scope():
             assert r.status_code == 200 and "stamped" in r.json(), r.text
     finally:
         app.dependency_overrides.pop(require_org_member, None)
-        app.dependency_overrides.pop(require_admin, None)

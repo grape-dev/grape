@@ -275,10 +275,9 @@ def test_failed_task_errors_dict_entries_do_not_500():
             assert failed[0]["detail"] in ("conn refused", "网络中断"), failed[0]["detail"]
 
     from fastapi.testclient import TestClient
-    from src.api.deps import require_admin, require_org_member
+    from src.api.deps import require_org_member
     from src.api.main import app
     app.dependency_overrides[require_org_member] = lambda: USER
-    app.dependency_overrides[require_admin] = lambda: USER
     try:
         with TestClient(app) as cli:
             for lim in (1, 5, 50):
@@ -288,7 +287,6 @@ def test_failed_task_errors_dict_entries_do_not_500():
             assert r.status_code == 200, r.text
     finally:
         app.dependency_overrides.pop(require_org_member, None)
-        app.dependency_overrides.pop(require_admin, None)
 
 
 def test_l1_and_l2_routes():
@@ -299,7 +297,7 @@ def test_l1_and_l2_routes():
     _mk_alert("task_stuck", REPO)
     _mk_audit()
     app.dependency_overrides[require_org_member] = lambda: USER
-    app.dependency_overrides[require_admin] = lambda: USER
+    app.dependency_overrides[require_admin] = lambda: {"id": 1, "username": "admin"}
     try:
         with TestClient(app) as cli:
             r = cli.get("/api/obs/events")

@@ -62,6 +62,18 @@ def _ops_repo_scope(user: dict, repo: str, require_repo: bool = False):
         raise HTTPException(status_code=403, detail={"code": 403, "message": "repo is required"})
     return "", False
 
+
+def _ops_repo_keys(user: dict, repo: str, is_admin: bool) -> list:
+    if repo:
+        _base = repo.split(":", 1)[1] if ":" in repo else repo
+        return repo_key_candidates(_base)
+    if is_admin:
+        return []
+    from src.domains.insight.observability.overview import visible_repo_keys
+    _vis = sorted(visible_repo_keys(user))
+    return _vis if _vis else ["__no_visible_repo__"]
+
+
 def _stuck_minutes() -> int:
     from src.kernel.config import get_stuck_threshold_minutes
     return get_stuck_threshold_minutes()
@@ -506,21 +518,9 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
     now_ts = _time.time()
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    _repo_filter = ""
-    _repo_params = []
-    repo_key = ""
-    if repo:
-        _base = repo.split(":", 1)[1] if ":" in repo else repo
-        _repo_keys = repo_key_candidates(_base)
-        repo_key = _repo_keys[0]
-        _repo_filter = f" AND repo_key IN ({','.join('?' * len(_repo_keys))})"
-        _repo_params = _repo_keys
-    elif not _is_admin:
-        from src.domains.insight.observability.overview import visible_repo_keys
-        _vis = sorted(visible_repo_keys(user))
-        _repo_keys = _vis if _vis else ["__no_visible_repo__"]
-        _repo_filter = f" AND repo_key IN ({','.join('?' * len(_repo_keys))})"
-        _repo_params = _repo_keys
+    _repo_keys = _ops_repo_keys(user, repo, _is_admin)
+    repo_key = _repo_keys[0] if repo and _repo_keys else ""
+    _repo_params = _repo_keys
     stuck_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=_stuck_minutes())).isoformat()
 
     from src.domains.mgmt.public import is_org_personal
@@ -790,19 +790,19 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
         runtime_list = []
         _running_counts = {}
         try:
-            for row in _rt_dash.dashboard_running_counts(_filter_org_id):
+            for row in _rt_dash.dashboard_running_counts(_filter_org_id, _repo_params):
                 _running_counts[row[0]] = row[1]
         except Exception as _e:
             _note("runtimes", _e)
         _avg_durations = {}
         _probe_results = get_probe_results()
         try:
-            for row in _rt_dash.dashboard_avg_durations(_filter_org_id):
+            for row in _rt_dash.dashboard_avg_durations(_filter_org_id, _repo_params):
                 _avg_durations[row[0]] = round(row[1] or 0, 1) if row[1] else 0
         except Exception as _e:
             _note("runtimes", _e)
         try:
-            for r in _rt_dash.dashboard_runtime_rows(_filter_org_id, _uname, repo):
+            for r in _rt_dash.dashboard_runtime_rows(_filter_org_id, _uname, repo, _repo_params):
                 rid, rname, cid, rstatus, rlast_seen, rprovider, rhealthy, rbusy, rmax, rver, rc_name, rdev, rcred_status, cred_pk, rhost, rprobe_status, rprobe_latency, rprobe_last, rprobe_error, _rt_org_id, rinstalled, rprobe_reason = r
                 if (cid or 0) > 0 and (rcred_status == 'revoked' or cred_pk is None):
                     continue
@@ -1290,16 +1290,8 @@ async def get_ops_timeline(repo: str = "", user: dict = Depends(require_org_memb
     repo, _is_admin = _ops_repo_scope(user, repo)
     import json as _json
 
-    repo_key = ""
-    _repo_keys = []
-    if repo:
-        _base = repo.split(":", 1)[1] if ":" in repo else repo
-        _repo_keys = repo_key_candidates(_base)
-        repo_key = _repo_keys[0]
-    elif not _is_admin:
-        from src.domains.insight.observability.overview import visible_repo_keys
-        _vis = sorted(visible_repo_keys(user))
-        _repo_keys = _vis if _vis else ["__no_visible_repo__"]
+    _repo_keys = _ops_repo_keys(user, repo, _is_admin)
+    repo_key = _repo_keys[0] if repo and _repo_keys else ""
 
     from src.domains.runtime import public as runtime_public
     from src.kernel.system_trace_events import SYSTEM_TRACE_EVENT_TYPES

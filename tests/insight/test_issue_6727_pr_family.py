@@ -188,12 +188,11 @@ def test_recurrence_check_backfills_existing_issue():
 
 
 def test_routes_end_to_end():
-    from src.api.deps import require_admin, require_org_member
+    from src.api.deps import require_org_member
     from src.api.main import app
     from fastapi.testclient import TestClient
     _family()
     app.dependency_overrides[require_org_member] = lambda: USER
-    app.dependency_overrides[require_admin] = lambda: USER
     try:
         with TestClient(app) as cli:
             r = cli.get("/api/obs/pr-family")
@@ -211,7 +210,6 @@ def test_routes_end_to_end():
             assert r404.status_code == 404
     finally:
         app.dependency_overrides.pop(require_org_member, None)
-        app.dependency_overrides.pop(require_admin, None)
 
 
 def test_standalone_pr_without_exit_alerts_individually():
@@ -248,7 +246,7 @@ def test_long_stuck_pr_keeps_full_age_and_recurrence():
 
 def test_scan_failure_surfaces_instead_of_empty_table(monkeypatch):
     from fastapi.testclient import TestClient
-    from src.api.deps import require_admin, require_org_member
+    from src.api.deps import require_org_member
     from src.api.main import app
     from src.domains.insight.observability import pr_family
     from src.domains.runtime import public as runtime_public
@@ -260,13 +258,11 @@ def test_scan_failure_surfaces_instead_of_empty_table(monkeypatch):
     with pytest.raises(RuntimeError):
         pr_family.patrol(USER)
     app.dependency_overrides[require_org_member] = lambda: USER
-    app.dependency_overrides[require_admin] = lambda: USER
     try:
         with TestClient(app) as cli:
             assert cli.get("/api/obs/pr-family").status_code == 500
     finally:
         app.dependency_overrides.pop(require_org_member, None)
-        app.dependency_overrides.pop(require_admin, None)
 
 
 def test_lifecycle_scan_keeps_global_newest_across_chunks(monkeypatch):

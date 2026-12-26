@@ -130,7 +130,7 @@ def test_unknown_range_falls_back():
 
 def test_route_lists_only_visible_runtimes_and_404s_others():
     from fastapi.testclient import TestClient
-    from src.api.deps import require_admin, require_org_member
+    from src.api.deps import require_org_member
     from src.api.main import app
 
     mine = _mk_cred("mine", scope="global")
@@ -140,7 +140,6 @@ def test_route_lists_only_visible_runtimes_and_404s_others():
 
     user = {"id": 5566, "username": "me", "org_id": 0, "org_role": "owner"}
     app.dependency_overrides[require_org_member] = lambda: user
-    app.dependency_overrides[require_admin] = lambda: user
     try:
         with TestClient(app) as cli:
             r = cli.get("/api/obs/runtimes/history", params={"range": "6h"})
