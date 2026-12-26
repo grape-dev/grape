@@ -1,42 +1,42 @@
+import os
 import sqlite3
 import sys
-import os
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 import pytest
 
 _MGMT_DDL = [
-    "CREATE TABLE managed_repos (repo_key TEXT PRIMARY KEY, repo_owner TEXT,"
+    ("CREATE TABLE managed_repos (repo_key TEXT PRIMARY KEY, repo_owner TEXT,"
     " repo_name TEXT, full_name TEXT, webhook_id INTEGER, bot_gitcode_token TEXT,"
     " gitcode_webhook_token TEXT, bot_username TEXT, created_at TEXT,"
     " host_status TEXT DEFAULT '', org_id TEXT DEFAULT '', is_org_repo INTEGER DEFAULT 0,"
     " webhook_url TEXT DEFAULT '', vcs_status TEXT DEFAULT '',"
     " vcs_missing_since TEXT DEFAULT '', vcs_last_error_code TEXT DEFAULT '',"
     " vcs_next_probe_at TEXT DEFAULT '', host_user_id TEXT DEFAULT '',"
-    " webhook_secret TEXT DEFAULT '')",
+    " webhook_secret TEXT DEFAULT '')"),
     "CREATE TABLE organization (id TEXT PRIMARY KEY, name TEXT)",
     "CREATE TABLE org_member (org_id TEXT, user_id TEXT)",
-    "CREATE TABLE user_repos (user_id TEXT, repo_key TEXT, owner TEXT, name TEXT,"
+    ("CREATE TABLE user_repos (user_id TEXT, repo_key TEXT, owner TEXT, name TEXT,"
     " description TEXT, role TEXT, is_admin INTEGER, is_join INTEGER,"
-    " synced_at TEXT, created_at TEXT)",
+    " synced_at TEXT, created_at TEXT)"),
     "CREATE TABLE repo_credential (repo_key TEXT PRIMARY KEY, bot_gitcode_token TEXT)",
     "CREATE TABLE grape_t_user_repo_favorites (user_id TEXT, repo_key TEXT, favorite_at TEXT)",
     "INSERT INTO organization VALUES ('org-1','team-a')",
     "INSERT INTO org_member VALUES ('org-1','42')",
-    "INSERT INTO managed_repos VALUES ('gitcode:o/r','o','r','o/r',7,'','','',"
-    "'2026-12-10','','org-1',0,'','','','','','','')",
+    ("INSERT INTO managed_repos VALUES ('gitcode:o/r','o','r','o/r',7,'','','',"
+    "'2026-12-10','','org-1',0,'','','','','','','')"),
     "INSERT INTO user_repos VALUES ('42','gitcode:o/r','o','r','','Admin',1,1,'','')",
 ]
 
 _LOCAL_DDL = [
-    "CREATE TABLE managed_repos (repo_key TEXT PRIMARY KEY, repo_owner TEXT,"
+    ("CREATE TABLE managed_repos (repo_key TEXT PRIMARY KEY, repo_owner TEXT,"
     " repo_name TEXT, full_name TEXT, webhook_id INTEGER, bot_gitcode_token TEXT,"
     " gitcode_webhook_token TEXT, bot_username TEXT, created_at TEXT,"
     " host_status TEXT DEFAULT '', org_id TEXT DEFAULT '', is_org_repo INTEGER DEFAULT 0,"
     " webhook_url TEXT DEFAULT '', vcs_status TEXT DEFAULT '',"
     " vcs_missing_since TEXT DEFAULT '', vcs_last_error_code TEXT DEFAULT '',"
-    " vcs_next_probe_at TEXT DEFAULT '')",
+    " vcs_next_probe_at TEXT DEFAULT '')"),
 ]
 
 
@@ -97,8 +97,7 @@ def split_topology(monkeypatch):
         local.execute(stmt)
     local.commit()
 
-    from src.kernel import db_registry
-    from src.kernel import session_manager
+    from src.kernel import db_registry, session_manager
 
     opened = {"mgmt": 0}
 
@@ -134,8 +133,8 @@ def test_topology_is_insight_shaped(split_topology):
 
 
 def test_filter_repos_reads_managed_via_mgmt_domain(split_topology):
-    from src.domains.mgmt.user.db import get_user_repos
     from src.domains.mgmt.routes.repos import _filter_repos
+    from src.domains.mgmt.user.db import get_user_repos
 
     rows = get_user_repos("42")
     assert [r["repo_key"] for r in rows] == ["gitcode:o/r"], "fixture 拓扑坏了"
