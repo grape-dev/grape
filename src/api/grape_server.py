@@ -721,10 +721,6 @@ from src.api import authz_global
 authz_global.install(app)
 server_common.attach_frontend(app)
 
-from fastapi.middleware.cors import CORSMiddleware
-
-from src.domains.insight.observability import metrics_middleware, start_metrics_server, metrics_enabled
-
 from src.api.middleware import install_request_middleware
 
 from src.api.db_setup import init_database
@@ -743,20 +739,6 @@ def _check_and_sync_templates() -> bool:
 
 
 im_engine = None
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
-metrics_middleware(app)
-
-if metrics_enabled():
-    start_metrics_server()
 
 try:
     from src.domains.insight.observability.otel import instrument_fastapi

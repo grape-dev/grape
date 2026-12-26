@@ -862,8 +862,6 @@ app.include_router(version_gate_api.router)
 
 server_common.attach_frontend(app)
 
-from fastapi.middleware.cors import CORSMiddleware
-
 from src.api.json_safe import SafeJSONResponse
 
 from src.domains.mgmt.routes import auth, grape_auth, repos, agents, settings, skills, scenes, templates, feishu_onboard, feishu_card, knowledge, devstage, feedback, autopilot, orgs, community, patrol
@@ -872,8 +870,6 @@ from src.domains.insight.routes import dashboard, search, health, latency, obser
 
 from src.domains.runtime.routes import events, chat, pipeline, webhook, tasks, runtime, task_logs, issues
 
-
-from src.domains.insight.observability import metrics_middleware, start_metrics_server, metrics_endpoint, metrics_enabled
 
 from src.api.middleware import install_request_middleware
 
@@ -915,19 +911,6 @@ def _start_vcs_exists_backfill_task():
     return asyncio.create_task(_worker(), name="vcs-exists-backfill")
 
 im_engine = None
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-metrics_middleware(app)
-
-if metrics_enabled():
-    start_metrics_server()
 
 install_request_middleware(app)
 
