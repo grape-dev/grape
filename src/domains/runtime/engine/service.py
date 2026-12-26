@@ -121,6 +121,7 @@ def _stale_read_cursor():
         yield c
 
 
+@contextlib.contextmanager
 def _messages_write_db():
     if _rt_db is not _DEFAULT_RT_DB:
         yield _rt_db
