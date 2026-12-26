@@ -1,3 +1,4 @@
+{"event":"session tmpdir switched","class":"tmpfs_nonpersistent","component":"worker","task_id":"t_bf9b5db9a762","task_key":"t_bf9b5db9a762","original":"/tmp/opencode/t_bf9b5db9a762","new":"/root/grape-workspaces/gitcode/grape-dev/grape/issues/8105/pr-4822/coding/.tmp/t_bf9b5db9a762","reason":"sandbox-tmpfs","scope":"workspace","fallback":"1","engine":"hermes-worker-ecs-grape-wo-0002","worker_version":"h-ca0162d1b099","issue":7320}
 import hmac
 import ipaddress
 import os
@@ -116,6 +117,15 @@ class TestAuthzFailClosed:
         with TestClient(app, client=("198.51.100.7", 50000)) as client:
             for path in ("/v1/roles", "/v1/bindings"):
                 assert client.get(path).status_code in (401, 503)
+
+    def test_health_stays_available_without_token_while_v1_denied(self, monkeypatch):
+        self._clear_env(monkeypatch)
+        monkeypatch.setattr(authz_routes.db, "health", lambda: {"ok": True, "service": "authz"})
+        app = FastAPI()
+        app.include_router(authz_router)
+        with TestClient(app, client=("198.51.100.7", 50000)) as client:
+            assert client.get("/health").status_code == 200
+            assert client.get("/v1/roles").status_code == 503
 
     def test_missing_token_denied_even_on_loopback(self, monkeypatch):
         self._clear_env(monkeypatch)
