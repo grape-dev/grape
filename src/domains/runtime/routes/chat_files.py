@@ -66,6 +66,7 @@ _ENC_LOCK = threading.Lock()
 _enc_key = None
 _enc_key_state = "unset"
 _enc_key_reason = ""
+_enc_key_error = None
 _enc_selfcheck_logged = False
 _enc_reject_logged = False
 _ENC_KEY_ENV = "GRAPE_CHAT_FILE_ENC_KEY"
@@ -92,6 +93,8 @@ def _enc_key_guidance(reason: str) -> str:
 
 
 def _parse_enc_key(raw: str) -> tuple[bytes | None, str]:
+    if "-" in raw or "_" in raw:
+        return None, "illegal_char"
     if len(raw) == 64:
         try:
             key = bytes.fromhex(raw)
@@ -100,8 +103,6 @@ def _parse_enc_key(raw: str) -> tuple[bytes | None, str]:
         if len(key) != 32:
             return None, f"length_mismatch:{len(key)}"
         return key, ""
-    if "-" in raw or "_" in raw:
-        return None, "illegal_char"
     try:
         key = base64.b64decode(raw, validate=True)
     except Exception:
@@ -112,7 +113,7 @@ def _parse_enc_key(raw: str) -> tuple[bytes | None, str]:
 
 
 def _ensure_enc_key_loaded() -> str:
-    global _enc_key, _enc_key_state, _enc_key_reason
+    global _enc_key, _enc_key_state, _enc_key_reason, _enc_key_error
     if _enc_key_state != "unset":
         return _enc_key_state
     with _ENC_LOCK:
@@ -125,16 +126,19 @@ def _ensure_enc_key_loaded() -> str:
                 _enc_key = None
                 _enc_key_state = "invalid"
                 _enc_key_reason = reason
+                _enc_key_error = None
                 return _enc_key_state
             _enc_key = key
             _enc_key_state = "ok"
             _enc_key_reason = ""
+            _enc_key_error = None
             return _enc_key_state
         from src.domains.runtime.storage import get_storage as _get_obs
         if _get_obs() is not None:
             _enc_key = None
             _enc_key_state = "missing"
             _enc_key_reason = "env_missing"
+            _enc_key_error = None
             return _enc_key_state
         key_path = os.path.join(CHAT_FILE_STORAGE_DIR, ".enc_key")
         key = None
@@ -159,22 +163,36 @@ def _ensure_enc_key_loaded() -> str:
                 os.chmod(key_path, 0o600)
                 log.info("chat file encryption: generated local .enc_key "
                          f"(set {_ENC_KEY_ENV} for multi-instance deployments)")
-        except EncryptionUnavailable:
+        except EncryptionUnavailable as e:
+            _enc_key = None
+            _enc_key_state = "invalid"
+            _enc_key_reason = e.reason or "local_key_corrupt"
+            _enc_key_error = e
             raise
         except OSError as e:
-            raise EncryptionUnavailable(
+            err = EncryptionUnavailable(
                 f"chat file enc key persist failed: {e}",
                 missing_env=_ENC_KEY_ENV,
-                reason="local_key_persist_failed") from e
+                reason="local_key_persist_failed")
+            _enc_key = None
+            _enc_key_state = "invalid"
+            _enc_key_reason = err.reason
+            _enc_key_error = err
+            raise err from e
         _enc_key = key
         _enc_key_state = "ok"
         _enc_key_reason = ""
+        _enc_key_error = None
         return _enc_key_state
 
 
 def _load_enc_key() -> bytes | None:
     state = _ensure_enc_key_loaded()
-    return _enc_key if state == "ok" else None
+    if state == "ok":
+        return _enc_key
+    if _enc_key_error is not None:
+        raise _enc_key_error
+    return None
 
 
 def chat_file_enc_status() -> str:
@@ -188,9 +206,9 @@ def chat_file_enc_selfcheck() -> str:
     global _enc_selfcheck_logged
     try:
         state = _ensure_enc_key_loaded()
-    except EncryptionUnavailable:
+    except EncryptionUnavailable as e:
         state = "invalid"
-        reason = "local_key_corrupt"
+        reason = e.reason or "local_key_corrupt"
     else:
         reason = _enc_key_reason
     if state == "ok":
@@ -206,10 +224,11 @@ def chat_file_enc_selfcheck() -> str:
 
 
 def reset_chat_file_enc_key() -> None:
-    global _enc_key, _enc_key_state, _enc_key_reason, _enc_selfcheck_logged, _enc_reject_logged
+    global _enc_key, _enc_key_state, _enc_key_reason, _enc_key_error, _enc_selfcheck_logged, _enc_reject_logged
     _enc_key = None
     _enc_key_state = "unset"
     _enc_key_reason = ""
+    _enc_key_error = None
     _enc_selfcheck_logged = False
     _enc_reject_logged = False
 
@@ -332,7 +351,9 @@ def _save_chat_files(file_data: str, conv_id: str) -> list:
                     if e.reason and e.reason != "env_missing"
                     else "file_encryption_unavailable")
             missing_env = e.missing_env or _ENC_KEY_ENV
-            detail = f"{e} (MissingEnv={missing_env})"
+            detail = str(e)
+            if f"MissingEnv={missing_env}" not in detail:
+                detail = f"{detail} (MissingEnv={missing_env})"
             if not _enc_reject_logged:
                 _enc_reject_logged = True
                 log.warning(f"Chat: save file rejected key={key} code={code} {detail}")
