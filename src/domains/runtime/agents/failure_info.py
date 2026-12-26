@@ -885,7 +885,10 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
                        sandbox_id=None, engines=None,
                        termination_signal: str = "", termination_source: str = "",
                        worker_context=None, recoverable=None,
-                       root_cause: str = "") -> dict:
+                       root_cause: str = "",
+                       work_branch_source=None, work_branch_declared=None,
+                       work_branch_injected=None, event_type=None,
+                       backend=None) -> dict:
     """构造结构化失败原因；字段统一截断，便于落库与前端分字段展示。
 
     Issue #4887：message 若带 PortNotBound / ModuleNotFoundError 特征，自动补齐
@@ -1042,6 +1045,14 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
     _rc = _normalize_root_cause(root_cause)
     if _rc:
         info["root_cause"] = _rc
+    for _wb_key, _wb_val in (("work_branch_source", work_branch_source),
+                             ("work_branch_declared", work_branch_declared),
+                             ("work_branch_injected", work_branch_injected),
+                             ("event_type", event_type),
+                             ("backend", backend)):
+        if _wb_val is None:
+            continue
+        info[_wb_key] = _clip(_wb_val, MAX_ACTOR)
     return info
 
 
@@ -1236,6 +1247,9 @@ def parse_failure_info(raw) -> dict:
         _engines = _sanitize_engines(data.get("engines"))
         if _engines:
             out["engines"] = _engines
+    for key in _WORK_BRANCH_FAILURE_KEYS:
+        if key in data:
+            out[key] = _clip(data.get(key), MAX_ACTOR)
     return out
 
 
@@ -1548,6 +1562,21 @@ def _stage_evidence(errors, result: str = ""):
             or _delivery_stage_text(list(errors or []) + [result]))
 
 
+_WORK_BRANCH_FAILURE_KEYS = ("work_branch_source", "work_branch_declared",
+                             "work_branch_injected", "event_type", "backend")
+
+
+def _work_branch_attribution(errors, error_frames=None) -> dict:
+    for entry in list(error_frames or []) + list(errors or []):
+        if not isinstance(entry, dict):
+            continue
+        if "work_branch_source" not in entry and "work_branch_declared" not in entry:
+            continue
+        return {key: _clip(entry.get(key), MAX_ACTOR)
+                for key in _WORK_BRANCH_FAILURE_KEYS}
+    return {}
+
+
 def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
                           fake_completion: bool = False, cause: str = "",
                           error_class: str = "", error_frames=None,
@@ -1635,7 +1664,7 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
                 message = f"{message} | {_summ}" if message else _summ
     except Exception:  # noqa: BLE001 - 归因提取失败不得阻断失败落库
         _term_attr = None
-    return build_failure_info(
+    _info = build_failure_info(
         error_type=error_type,
         phase=phase,
         message=message or f"任务失败（exit_code={exit_code}）",
@@ -1666,6 +1695,10 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
         termination_source=str((_term_attr or {}).get("termination_source") or ""),
         worker_context=(_term_attr or {}).get("worker_context"),
         recoverable=(_term_attr or {}).get("recoverable"))
+    _wb_attr = _work_branch_attribution(errors, error_frames)
+    if _wb_attr:
+        _info.update(_wb_attr)
+    return _info
 
 
 def failure_info_for_stream(status: str, errors=None, result: str = "",

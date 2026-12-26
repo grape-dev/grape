@@ -1674,7 +1674,7 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
             repo_key, agent_type, issue_id, runtime_id=engine_id or 0,
             account=_dispatch_acct, suppress_account_alerts=True,
             workspace_strict=_ws_from_evt(evt) or "",
-            event_type=_direct_event_type,
+            event_type=_direct_event_type, evt=evt,
         )
         _ext_env = evt.get("_env_extra") or {}
         if isinstance(_ext_env, dict):
@@ -1682,6 +1682,7 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
         if repo_key:
             _snapshot_env.setdefault("REPO_KEY", repo_key)
         _inject_issue_pr_env(_snapshot_env, evt, repo_key, agent_type)
+        _persist_event_a2a_baseline_payload(_snapshot_env, evt, seq, repo_key)
         _inject_qa_action_env(_snapshot_env, agent_type, _direct_event_type, evt)
         if str(evt.get("_soul") or "").strip() and not str(skill_name or "").strip():
             _snapshot_env["GRAPE_SOUL_NODE"] = "1"
@@ -1887,7 +1888,8 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
                                    account=_resolved_account,
                                    suppress_account_alerts=True,
                                    workspace_strict=_ws_from_evt(evt) or "",
-                                   event_type=event_type_from_evt(evt))
+                                   event_type=event_type_from_evt(evt),
+                                   evt=evt)
         if repo_key:
             env_extra.setdefault("REPO_KEY", repo_key)
         _inject_issue_pr_env(env_extra, evt, repo_key, agent_type)
@@ -2914,23 +2916,179 @@ def _set_work_branch_env(env_extra: dict, work_branch: str) -> None:
     env_extra.pop("GRAPE_WORK_BRANCH_RESOLVE_FAILED", None)
 
 
+def _resolve_dispatch_scene_id(repo_key: str, issue_id: str = "",
+                               explicit: str = "", evt: dict | None = None) -> tuple:
+    _cand = str(explicit or "").strip()
+    if not _cand and isinstance(evt, dict):
+        for _k in ("_pr_sub_scene_id", "scene_id", "_scene_id"):
+            _cand = str(evt.get(_k) or "").strip()
+            if _cand:
+                break
+    if _cand:
+        try:
+            from src.domains.mgmt.pipeline_config import resolve_registered_scene_id
+            _resolved = resolve_registered_scene_id(_cand, repo_key)
+        except Exception:
+            _resolved = ""
+        if _resolved:
+            return _resolved, "scene_override"
+    if repo_key:
+        _bound = ""
+        if issue_id:
+            try:
+                _bound = _issue_authoritative_scene(repo_key, issue_id) or ""
+            except Exception:
+                _bound = ""
+        try:
+            from src.api.session_store import resolve_scene_id as _resolve_scene
+            _resolved = _resolve_scene(repo_key, issue_id) or ""
+        except Exception:
+            _resolved = ""
+        if _resolved:
+            return _resolved, ("issue_scene" if _bound else "scene_declared")
+        if _cand:
+            try:
+                from src.api.session_store import get_scene_work_branch
+                if str(get_scene_work_branch(repo_key, scene_id=_cand) or "").strip():
+                    return _cand, "scene_override"
+            except Exception:
+                pass
+        try:
+            from src.domains.mgmt.user.db import get_default_fallback_scene, get_repo_scene
+            _dev = get_repo_scene(repo_key) or ""
+            if not _dev:
+                _dev = get_default_fallback_scene(repo_key) or ""
+        except Exception:
+            _dev = ""
+        if _dev:
+            return _dev, "scene_declared"
+    return "", ""
+
+
+def _event_a2a_payload(evt: dict | None) -> dict:
+    if not isinstance(evt, dict):
+        return {}
+    _event_type = str(evt.get("type") or evt.get("event_type") or "").strip().lower()
+    if _event_type not in ("a2a_event", "cross_scene_handoff"):
+        return {}
+    _payload = evt.get("payload")
+    return _payload if isinstance(_payload, dict) else {}
+
+
+def _event_payload_work_branch(evt: dict | None) -> str:
+    _payload = _event_a2a_payload(evt)
+    if not _payload:
+        return ""
+    _wb = str(_payload.get("work_branch") or "").strip()
+    if _wb:
+        return _wb
+    _cc = _payload.get("carried_context")
+    if isinstance(_cc, dict):
+        return str(_cc.get("work_branch") or "").strip()
+    return ""
+
+
+def _event_payload_source_scene(evt: dict | None) -> str:
+    _payload = _event_a2a_payload(evt)
+    if not _payload:
+        return ""
+    _sid = str(_payload.get("source_scene_id") or "").strip()
+    if _sid:
+        return _sid
+    _cc = _payload.get("carried_context")
+    if isinstance(_cc, dict):
+        return str(_cc.get("source_scene_id") or "").strip()
+    return ""
+
+
+def _persist_event_a2a_baseline_payload(env_extra: dict, evt: dict | None,
+                                     seq, repo_key: str = "") -> None:
+    if not seq:
+        return
+    _payload = _event_a2a_payload(evt)
+    if not _payload:
+        return
+    _updates = {}
+    _sid = str(_payload.get("source_scene_id") or "").strip() or str(
+        (env_extra or {}).get("GRAPE_WORK_BRANCH_SOURCE_SCENE_ID") or "").strip() or str(
+        (env_extra or {}).get("GRAPE_SCENE_ID") or "").strip()
+    _wb = str(_payload.get("work_branch") or "").strip() or str(
+        (env_extra or {}).get("GRAPE_WORK_BRANCH") or "").strip()
+    if _sid and not str(_payload.get("source_scene_id") or "").strip():
+        _payload["source_scene_id"] = _sid
+        _updates["source_scene_id"] = _sid
+    if _wb and not str(_payload.get("work_branch") or "").strip():
+        _payload["work_branch"] = _wb
+        _updates["work_branch"] = _wb
+    if _updates:
+        try:
+            from src.domains.runtime.event_store import merge_event_payload
+            merge_event_payload(int(seq), _updates)
+        except Exception as _pe:
+            log.warning(f"Pipeline: a2a baseline payload sync failed seq={seq} "
+                        f"repo={repo_key or '-'}: {_pe}")
+
+
 def _inject_work_branch_env(env_extra: dict, repo_key: str, issue_id: str = "",
-                            where: str = "") -> None:
+                            where: str = "", scene_id: str = "",
+                            scene_id_override: str = "",
+                            evt: dict | None = None) -> None:
     _where = f" ({where})" if where else ""
+    _payload_wb = _event_payload_work_branch(evt)
+    _payload_scene = _event_payload_source_scene(evt)
+    if _payload_wb:
+        env_extra["GRAPE_WORK_BRANCH_PAYLOAD"] = _payload_wb
+    if _payload_scene:
+        env_extra["GRAPE_WORK_BRANCH_SOURCE_SCENE_ID"] = _payload_scene
+    _declared_wb = ""
+    _declared_source = ""
     try:
-        from src.domains.runtime.engine.repogit import _read_scene_work_branch
-        _wb = _read_scene_work_branch(repo_key, issue_id)
+        if repo_key:
+            _sid, _src = _resolve_dispatch_scene_id(
+                repo_key, issue_id,
+                explicit=(scene_id or scene_id_override or _payload_scene), evt=evt)
+            if _sid:
+                try:
+                    from src.api.session_store import get_scene_work_branch
+                    _declared_wb = str(get_scene_work_branch(repo_key, scene_id=_sid) or "").strip()
+                except Exception:
+                    _declared_wb = ""
+                if _declared_wb:
+                    _declared_source = _src or "scene_declared"
+        if not _declared_wb:
+            from src.domains.runtime.engine.repogit import _read_scene_work_branch
+            _declared_wb = str(_read_scene_work_branch(repo_key, issue_id) or "").strip()
+            if _declared_wb:
+                _declared_source = _declared_source or "issue_scene"
     except Exception as _wb_e:
+        if _payload_wb:
+            _set_work_branch_env(env_extra, _payload_wb)
+            env_extra["GRAPE_WORK_BRANCH_SOURCE"] = "payload"
+            env_extra.pop("GRAPE_WORK_BRANCH_MISSING", None)
+            env_extra.pop("GRAPE_WORK_BRANCH_RESOLVE_FAILED", None)
+            log.warning(f"Pipeline env{_where}: GRAPE_WORK_BRANCH declared resolve failed "
+                        f"(repo={repo_key or '-'}, issue={issue_id or '-'}): {_wb_e}; "
+                        f"using payload baseline '{_payload_wb}'")
+            return
         env_extra["GRAPE_WORK_BRANCH_RESOLVE_FAILED"] = "1"
         env_extra.pop("GRAPE_WORK_BRANCH_MISSING", None)
         log.warning(f"Pipeline env{_where}: GRAPE_WORK_BRANCH resolve failed "
                     f"(repo={repo_key or '-'}, issue={issue_id or '-'}): {_wb_e}")
         return
-    if _wb:
-        _set_work_branch_env(env_extra, _wb)
+    if _declared_wb:
+        if _payload_wb and _payload_wb != _declared_wb:
+            log.warning(f"Pipeline env{_where}: GRAPE_WORK_BRANCH inconsistent "
+                        f"(payload='{_payload_wb}', declared='{_declared_wb}'); "
+                        f"using declared scene baseline")
+        _set_work_branch_env(env_extra, _declared_wb)
+        env_extra["GRAPE_WORK_BRANCH_SOURCE"] = _declared_source or "scene_declared"
+    elif _payload_wb:
+        _set_work_branch_env(env_extra, _payload_wb)
+        env_extra["GRAPE_WORK_BRANCH_SOURCE"] = "payload"
     else:
         env_extra["GRAPE_WORK_BRANCH_MISSING"] = "1"
         env_extra.pop("GRAPE_WORK_BRANCH_RESOLVE_FAILED", None)
+        env_extra.pop("GRAPE_WORK_BRANCH_SOURCE", None)
 
 
 def _inject_baseline_resolution_env(env_extra: dict, evt: dict, repo_key: str,
@@ -3848,6 +4006,15 @@ def _dispatch_pr_subscription_extra(repo_key: str, evt: dict, event_type: str, m
             _payload_with_account(evt.get("payload"), _a2a_actor))
         if _linked_issue:
             _qa_payload["_pr_sub_linked_issue"] = _linked_issue
+        _sub_wb = ""
+        try:
+            from src.api.session_store import get_scene_work_branch
+            _sub_wb = str(get_scene_work_branch(repo_key, scene_id=scene_id) or "").strip()
+        except Exception:
+            _sub_wb = ""
+        _qa_payload.setdefault("source_scene_id", scene_id)
+        if _sub_wb:
+            _qa_payload.setdefault("work_branch", _sub_wb)
         seq = append_event(
             repo_key=repo_key, event_type="a2a_event",
             title=_title, issue_id=_pseudo_id, source="a2a",
@@ -4094,6 +4261,19 @@ def _dispatch_subscription_agent(repo_key: str, evt: dict, event_type: str,
         if agent_type == "qa":
             from src.domains.runtime.engine.qa_verdict_dispatch_guard import ensure_pr_review_meta
             _sub_payload = ensure_pr_review_meta(_sub_payload)
+        _sub_scene_id, _ = _resolve_dispatch_scene_id(repo_key, issue_id)
+        _sub_wb = ""
+        if _sub_scene_id:
+            try:
+                from src.api.session_store import get_scene_work_branch
+                _sub_wb = str(get_scene_work_branch(
+                    repo_key, scene_id=_sub_scene_id) or "").strip()
+            except Exception:
+                _sub_wb = ""
+        if _sub_scene_id:
+            _sub_payload.setdefault("source_scene_id", _sub_scene_id)
+        if _sub_wb:
+            _sub_payload.setdefault("work_branch", _sub_wb)
         seq = append_event(
             repo_key=repo_key, event_type="a2a_event",
             title=_sub_title, issue_id=issue_id, source="a2a",
@@ -7205,7 +7385,12 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
             compensation_attempted=_comp_attempted,
             compensation_exhausted=_comp_exhausted,
             suggested_command=_suggested_command,
-            failure_category=str((diag or {}).get("root_cause") or ""))
+            failure_category=str((diag or {}).get("root_cause") or ""),
+            work_branch_source=diag.get("work_branch_source"),
+            work_branch_declared=diag.get("work_branch_declared"),
+            work_branch_injected=diag.get("work_branch_injected"),
+            event_type=diag.get("event_type"),
+            backend=diag.get("backend"))
         if _has_diag and diag.get("retryable") is None and "retryable" in _fi:
             diag["retryable"] = _fi["retryable"]
         _now = datetime.now(timezone.utc).isoformat()
@@ -8667,7 +8852,6 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
         "ACCOUNT": _resolved_account,
         **resolve_task_server_env(runtime_id),
     }
-    _inject_work_branch_env(env_extra, repo_key, issue_id, where="enqueue")
     _pr_sub_scene_id = str(evt.get("_pr_sub_scene_id", "") or "")
     _pr_target_scene_id = ""
     _pr_target_scene_name = ""
@@ -8680,10 +8864,15 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             evt["_pr_target_scene_id"] = _pr_target_scene_id
             evt["_pr_target_scene_name"] = _pr_target_scene_name
             evt["_pr_target_scene_resolved"] = True
+    _inject_work_branch_env(env_extra, repo_key, issue_id, where="enqueue",
+                            scene_id=scene_id,
+                            scene_id_override=_pr_sub_scene_id or scene_id,
+                            evt=evt)
     _inject_scene_env(env_extra, repo_key, issue_id, agent_type,
-                      scene_id_override=_pr_sub_scene_id,
+                      scene_id_override=(_pr_sub_scene_id or scene_id),
                       target_scene_id=_pr_target_scene_id,
                       target_scene_name=_pr_target_scene_name)
+    _persist_event_a2a_baseline_payload(env_extra, evt, seq, repo_key)
     try:
         _payload_in = evt.get("payload") if isinstance(evt.get("payload"), dict) else evt
         _disp_id = (evt.get("dispatch_id") or (_payload_in.get("dispatch_id") if isinstance(_payload_in, dict) else 0))
@@ -8946,6 +9135,11 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
             env_extra["GRAPE_WORK_BRANCH"] = _declared_wb
             env_extra.pop("GRAPE_WORK_BRANCH_MISSING", None)
             env_extra.pop("GRAPE_WORK_BRANCH_RESOLVE_FAILED", None)
+            if not str(env_extra.get("GRAPE_WORK_BRANCH_SOURCE") or "").strip() or \
+                    env_extra.get("GRAPE_WORK_BRANCH_SOURCE") == "payload":
+                env_extra["GRAPE_WORK_BRANCH_SOURCE"] = (
+                    "scene_override" if scene_id_override else "scene_declared")
+            env_extra.pop("GRAPE_WORK_BRANCH_PAYLOAD", None)
         opts = get_scene_advanced_options(repo_key, scene_id)
         if not opts:
             _apply_dispatch_declaration_tail(
@@ -9151,7 +9345,8 @@ def _issue_implementation_repo_from_evt(evt: dict) -> dict:
 def build_task_env(repo_key: str, agent_type: str, issue_id: str, runtime_id: int = 0,
                    account: str = "", issue_number: str = "", pr_number: str = "",
                    scene_id_override: str = "", suppress_account_alerts: bool = False,
-                   workspace_strict: str = "", event_type: str = "") -> dict:
+                   workspace_strict: str = "", event_type: str = "",
+                   evt: dict | None = None) -> dict:
     import json as _json
     env = {}
     from src.kernel.repo_key import derive_repo_identity as _derive_env
@@ -9178,9 +9373,14 @@ def build_task_env(repo_key: str, agent_type: str, issue_id: str, runtime_id: in
     from src.kernel.prompt_builder import resolve_task_server_env
     env.update(resolve_task_server_env(runtime_id))
 
-    _inject_work_branch_env(env, repo_key, issue_id, where="build_task_env")
+    _scene_override = str(scene_id_override or "").strip()
+    if not _scene_override and isinstance(evt, dict):
+        _scene_override = str(evt.get("_pr_sub_scene_id") or evt.get("scene_id")
+                              or evt.get("_scene_id") or "").strip()
+    _inject_work_branch_env(env, repo_key, issue_id, where="build_task_env",
+                            scene_id_override=_scene_override, evt=evt)
     _inject_scene_env(env, repo_key, issue_id, agent_type,
-                      scene_id_override=scene_id_override)
+                      scene_id_override=_scene_override)
     _inject_baseline_resolution_env(env, {}, repo_key, issue_id, agent_type,
                                     where="build_task_env")
     try:
@@ -10605,6 +10805,18 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
         _title = f"{_role} redispatch: {_entry_skill}"
 
     _a2a_actor = _a2a_actor_for(evt, issue_id, repo_key)
+    _redispatch_wb = ""
+    try:
+        from src.api.session_store import get_scene_work_branch as _gswb_red
+        _redispatch_wb = str(_gswb_red(repo_key, scene_id=_scene_id) or "").strip()
+    except Exception:
+        _redispatch_wb = ""
+    _redispatch_payload = {"repository": evt.get("repository", ""), "issue_number": _issue_num,
+                           "account": _a2a_actor,
+                           "source_scene_id": _scene_id,
+                           "context": "智能推荐完成，重派执行完整工作流"}
+    if _redispatch_wb:
+        _redispatch_payload["work_branch"] = _redispatch_wb
     seq = append_event(
         repo_key=repo_key,
         event_type="a2a_event",
@@ -10614,9 +10826,7 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
         agent_type=_role,
         actor=_a2a_actor,
         summary=f"智能推荐完成 → {_role.upper()} ({_entry_skill})",
-        payload={"repository": evt.get("repository", ""), "issue_number": _issue_num,
-                 "account": _a2a_actor,
-                 "context": "智能推荐完成，重派执行完整工作流"},
+        payload=_redispatch_payload,
         status="pending",
         entity_type="issue",
         skill=_entry_skill,
