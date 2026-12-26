@@ -17,6 +17,12 @@ from src.kernel.archive_limits import PLUGIN_MAX_EXTRACT_BYTES
 from src.kernel.config import log
 from src.kernel.id_gen import uuid7_str
 from src.kernel.plugin_scope import MARKET_SCOPE_BY_INSTALL
+from src.kernel.safe_zip import (
+    UnsafeZipEntryError,
+    ZipEntryLimitError,
+    ZipExtractLimitError,
+    safe_extract_zip,
+)
 from src.domains.mgmt.plugin_market.l0_adapter import validate_plugin_l0, l0_degraded_hint
 from src.domains.mgmt.plugin_market.security import certification_projection as _certification_projection
 from src.domains.mgmt.plugin_market.source_consistency import is_commit_sha40 as _is_commit_sha40
@@ -887,23 +893,35 @@ def _extract_plugin_package(content: bytes, filename: str) -> tuple:
             "code": 400,
             "message": f"插件包不能超过 {MAX_UPLOAD_BYTES // (1024 * 1024)}MB"})
     tmp_dir = tempfile.mkdtemp()
-    zip_path = os.path.join(tmp_dir, filename or "plugin.zip")
-    with open(zip_path, "wb") as f:
-        f.write(content)
-    extract_dir = os.path.join(tmp_dir, "extracted")
     try:
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            total = sum((i.file_size or 0) for i in zf.infolist())
-            if total > MAX_EXTRACT_BYTES:
-                raise HTTPException(status_code=400, detail={
-                    "code": 400,
-                    "message": f"ZIP 解压后总大小超过 {MAX_EXTRACT_BYTES // (1024 * 1024)}MB 上限"})
-            zf.extractall(extract_dir)
-    except HTTPException:
+        zip_path = os.path.join(tmp_dir, "upload.zip")
+        with open(zip_path, "wb") as f:
+            f.write(content)
+        extract_dir = os.path.join(tmp_dir, "extracted")
+        try:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                safe_extract_zip(zf, extract_dir, max_bytes=MAX_EXTRACT_BYTES)
+        except HTTPException:
+            raise
+        except UnsafeZipEntryError as e:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "error_code": "ZIP_UNSAFE_ENTRY",
+                "message": f"ZIP 含不安全条目（{e.reason}）：{e.entry}"})
+        except ZipEntryLimitError as e:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "error_code": "ZIP_ENTRY_LIMIT",
+                "message": f"ZIP 条目数超过 {e.limit_entries} 上限"})
+        except ZipExtractLimitError:
+            raise HTTPException(status_code=400, detail={
+                "code": 400,
+                "message": f"ZIP 解压后总大小超过 {MAX_EXTRACT_BYTES // (1024 * 1024)}MB 上限"})
+        except zipfile.BadZipFile:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": "不是有效的 ZIP 文件，请上传 .zip 格式"})
+    except Exception:
+        import shutil
+        shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
-    except zipfile.BadZipFile:
-        raise HTTPException(status_code=400, detail={
-            "code": 400, "message": "不是有效的 ZIP 文件，请上传 .zip 格式"})
 
     entries = os.listdir(extract_dir)
     if not entries:

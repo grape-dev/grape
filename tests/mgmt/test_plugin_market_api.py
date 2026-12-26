@@ -212,6 +212,26 @@ class TestPackageGate:
         assert r.status_code == 200
         assert r.json()["valid"] is True
 
+    def test_same_malicious_zip_rejected_by_market_and_plugin_upload(self):
+        manifest = self._manifest_factory()
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("plugin.json", json.dumps(manifest))
+            zf.writestr("evil-plugin/manifest.json", json.dumps(manifest))
+            zf.writestr("../evil.txt", "junk")
+        payload = buf.getvalue()
+        files = {"file": ("evil.zip", payload, "application/zip")}
+        headers = {"Authorization": f"Bearer {_token()}"}
+        r_market = client.post(
+            "/api/plugin-market/validate-package", files=files, headers=headers)
+        r_upload = client.post(
+            "/api/plugins/upload", files=files,
+            data={"scope": "repo", "repo": "org/u-repo"}, headers=headers)
+        assert r_market.status_code == 400
+        assert r_upload.status_code == 400, r_upload.text
+        assert r_market.json()["detail"]["error_code"] == "ZIP_UNSAFE_ENTRY"
+        assert r_upload.json()["detail"]["error_code"] == "ZIP_UNSAFE_ENTRY"
+
 
 class TestRouteContract:
     def test_validate_package_route_is_sync_for_threadpool(self):

@@ -3,7 +3,6 @@ import base64
 import io
 import json
 import os
-import re
 import tempfile
 import zipfile
 from typing import Literal
@@ -15,6 +14,12 @@ from src.api.deps import get_current_user_or_api_key
 from src.kernel.archive_limits import (
     PLUGIN_MAX_EXTRACT_BYTES,
     PLUGIN_MAX_PACKAGE_ENTRIES,
+)
+from src.kernel.safe_zip import (
+    UnsafeZipEntryError,
+    ZipEntryLimitError,
+    ZipExtractLimitError,
+    safe_extract_zip,
 )
 from src.domains.mgmt.plugin_market.manifest import (
     DEFAULT_CATEGORY,
@@ -39,10 +44,6 @@ MAX_PACKAGE_BYTES = int(os.environ.get("PLUGIN_MAX_PACKAGE_BYTES", str(50 * 1024
 MAX_EXTRACT_BYTES = PLUGIN_MAX_EXTRACT_BYTES
 _UPLOAD_CHUNK_BYTES = 1024 * 1024
 MAX_PACKAGE_ENTRIES = PLUGIN_MAX_PACKAGE_ENTRIES
-# 流式解压块大小（字节）：沿用 plugin_market.source_fetch._READ_CHUNK_BYTES 64KB 流式口径
-_ZIP_READ_CHUNK_BYTES = 64 * 1024
-_ZIP_DRIVE_RE = re.compile(r"^[A-Za-z]:")
-_ZIP_ALLOWED_TYPE_BITS = (0, 0o100000, 0o040000)
 
 
 class ManifestValidateBody(BaseModel):
@@ -120,59 +121,6 @@ def _read_upload_limited(file: UploadFile, limit: int) -> bytes:
     return b"".join(chunks)
 
 
-def _validate_zip_entries(infos: list[zipfile.ZipInfo]) -> None:
-    if len(infos) > MAX_PACKAGE_ENTRIES:
-        raise HTTPException(status_code=400, detail={
-            "code": 400,
-            "message": f"ZIP 条目数超过 {MAX_PACKAGE_ENTRIES} 上限"})
-    for info in infos:
-        name = info.filename
-        if not name or not name.strip() or "\x00" in name:
-            raise HTTPException(status_code=400, detail={
-                "code": 400, "message": "非法 zip 包：包含非法条目名"})
-        if name.startswith(("/", "\\")) or _ZIP_DRIVE_RE.match(name):
-            raise HTTPException(status_code=400, detail={
-                "code": 400, "message": "非法 zip 包：包含绝对路径条目"})
-        if ".." in re.split(r"[/\\]", name) or name == ".":
-            raise HTTPException(status_code=400, detail={
-                "code": 400, "message": "非法 zip 包：包含路径穿越条目"})
-        type_bits = (info.external_attr >> 16) & 0o170000
-        if type_bits not in _ZIP_ALLOWED_TYPE_BITS:
-            raise HTTPException(status_code=400, detail={
-                "code": 400, "message": "非法 zip 包：包含符号链接或特殊文件条目"})
-
-
-def _extract_zip_checked(zf: zipfile.ZipFile, infos: list[zipfile.ZipInfo],
-                         dest_dir: str) -> None:
-    real_root = os.path.realpath(dest_dir)
-    os.makedirs(real_root, exist_ok=True)
-    for info in infos:
-        target = os.path.realpath(os.path.join(real_root, info.filename))
-        if target != real_root and not target.startswith(real_root + os.sep):
-            raise HTTPException(status_code=400, detail={
-                "code": 400, "message": "非法 zip 包：条目逃逸解压目录"})
-    total = 0
-    for info in infos:
-        target = os.path.join(real_root, info.filename)
-        if info.is_dir():
-            os.makedirs(target, exist_ok=True)
-            continue
-        parent = os.path.dirname(target)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        with zf.open(info, "r") as src, open(target, "wb") as dst:
-            while True:
-                chunk = src.read(_ZIP_READ_CHUNK_BYTES)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > MAX_EXTRACT_BYTES:
-                    raise HTTPException(status_code=400, detail={
-                        "code": 400,
-                        "message": f"ZIP 解压后总大小超过 {MAX_EXTRACT_BYTES // (1024 * 1024)}MB 上限"})
-                dst.write(chunk)
-
-
 @router.post("/validate-package", operation_id="plugin_market_validate_package")
 @audited
 def validate_plugin_package(
@@ -188,7 +136,6 @@ def validate_plugin_package(
             "code": 400, "message": "非法 zip 包：无法解压，请检查打包产物"})
     with zf:
         infos = zf.infolist()
-        _validate_zip_entries(infos)
         total = sum((info.file_size or 0) for info in infos)
         if total > MAX_EXTRACT_BYTES:
             raise HTTPException(status_code=400, detail={
@@ -201,7 +148,24 @@ def validate_plugin_package(
             raise HTTPException(status_code=400, detail={
                 "code": 400, "message": "非法 zip 包：无法解压，请检查打包产物"})
         with tempfile.TemporaryDirectory(prefix="plugin-validate-") as td:
-            _extract_zip_checked(zf, infos, td)
+            try:
+                safe_extract_zip(
+                    zf, td,
+                    max_bytes=MAX_EXTRACT_BYTES,
+                    max_entries=MAX_PACKAGE_ENTRIES)
+            except UnsafeZipEntryError as e:
+                raise HTTPException(status_code=400, detail={
+                    "code": 400,
+                    "error_code": "ZIP_UNSAFE_ENTRY",
+                    "message": f"非法 zip 包：{e.reason}（{e.entry}）"})
+            except ZipEntryLimitError:
+                raise HTTPException(status_code=400, detail={
+                    "code": 400,
+                    "message": f"ZIP 条目数超过 {MAX_PACKAGE_ENTRIES} 上限"})
+            except ZipExtractLimitError:
+                raise HTTPException(status_code=400, detail={
+                    "code": 400,
+                    "message": f"ZIP 解压后总大小超过 {MAX_EXTRACT_BYTES // (1024 * 1024)}MB 上限"})
             return validate_for_publish(_locate_plugin_dir(td), probe=probe)
 
 
