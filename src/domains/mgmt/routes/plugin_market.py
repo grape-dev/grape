@@ -23,6 +23,7 @@ from src.domains.mgmt.plugin_market.openapi_converter import (
 from src.domains.mgmt.plugin_market.package import pack_files, verify_package
 from src.domains.mgmt.plugin_market.validator import (
     SEVERITY_ERROR,
+    SchemaDependencyUnavailable,
     check_schema,
     validate_for_publish,
     validate_manifest,
@@ -77,7 +78,10 @@ def validate_plugin(body: ManifestValidateBody, _user: dict = Depends(get_curren
             "code": 400, "error_code": "AUTHZ_MANIFEST_INVALID",
             "message": "authz_capabilities invalid", "errors": authz["errors"],
         })
-    result = validate_manifest(body.manifest, probe=body.probe)
+    try:
+        result = validate_manifest(body.manifest, probe=body.probe)
+    except SchemaDependencyUnavailable as e:
+        raise HTTPException(status_code=503, detail={"code": 503, **e.as_detail()})
     if isinstance(result, dict):
         result["authz"] = authz
     return result
@@ -132,7 +136,10 @@ def validate_plugin_package(
                 "code": 400,
                 "message": f"ZIP 解压后总大小超过 {MAX_EXTRACT_BYTES // (1024 * 1024)}MB 上限"})
         zf.extractall(td)
-        return validate_for_publish(_locate_plugin_dir(td), probe=probe)
+        try:
+            return validate_for_publish(_locate_plugin_dir(td), probe=probe)
+        except SchemaDependencyUnavailable as e:
+            raise HTTPException(status_code=503, detail={"code": 503, **e.as_detail()})
 
 
 
@@ -272,6 +279,9 @@ def convert_plugin_source(body: ConvertBody, user: dict = Depends(get_current_us
 
     try:
         package = _convert_source(body, user)
+        return _preview_payload(body, package)
+    except SchemaDependencyUnavailable as e:
+        raise HTTPException(status_code=503, detail={"code": 503, **e.as_detail()})
     except PluginGenerationError as e:
         raise HTTPException(status_code=400, detail={
             "code": 400,
@@ -290,4 +300,3 @@ def convert_plugin_source(body: ConvertBody, user: dict = Depends(get_current_us
                 "severity": SEVERITY_ERROR,
             } for message in e.errors],
         })
-    return _preview_payload(body, package)
