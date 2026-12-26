@@ -19,6 +19,12 @@ from src.api.contract_versioning import CONTRACT_VERSION
 async def lifespan(app: FastAPI):
     from src.kernel.config import log
 
+    try:
+        from src.api.diagnostics import install as _diag_install
+        _diag_install(log)
+    except Exception as _diag_err:
+        log.warning(f"[diag] install failed: {_diag_err}")
+
     drain_state.clear_drain()
 
     try:
