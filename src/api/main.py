@@ -801,6 +801,9 @@ app.include_router(feishu_card.router)
 app.include_router(task_logs.router)
 
 app.include_router(knowledge.router)
+from src.domains.context import routes as context_routes
+
+app.include_router(context_routes.router)
 
 app.include_router(health.router)
 

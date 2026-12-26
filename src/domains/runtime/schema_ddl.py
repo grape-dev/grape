@@ -385,8 +385,9 @@ CREATE TABLE IF NOT EXISTS agent_tasks (
     queue_throttle_streak INTEGER DEFAULT 0,  -- Issue #5400：连续容量预检 throttle 次数（≥3 进入停放退避）
     queue_parked_until  TEXT DEFAULT NULL,    -- Issue #5400：停放至（容量预检回池退避截止时刻；到期或槽位释放唤醒后清空）
     queue_long_alerted_at TEXT DEFAULT NULL,  -- Issue #5400：长排队（>900s）告警幂等键（每排队轮次最多 1 条）
-    sandbox_local_seq INTEGER DEFAULT NULL,  -- Issue #6617：沙箱侧回写的非 live 原始序号（event_seq 不可解析时留审计）
-    seq_domain_mismatch TEXT DEFAULT ''      -- Issue #6617：event_seq 域校验拒绝原因（空=通过）
+    sandbox_local_seq INTEGER DEFAULT NULL,
+    seq_domain_mismatch TEXT DEFAULT '',
+    context_version   INTEGER DEFAULT NULL
 )
 """
 

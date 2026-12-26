@@ -648,9 +648,9 @@ from src.domains.insight.routes import observability
 
 app.include_router(observability.router)
 
-from src.domains.grape_context.routes import admin as grape_context_admin
+from src.domains.context import routes as context_routes
 
-app.include_router(grape_context_admin.router)
+app.include_router(context_routes.router)
 
 
 from src.api.openapi import custom_openapi

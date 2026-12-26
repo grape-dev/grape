@@ -4096,6 +4096,8 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT id, repo_key, issue_id FROM agent_tasks "
         "WHERE trace_id IS NULL OR trace_id='' LIMIT ?"),
     "trace_task_stamp": "UPDATE agent_tasks SET trace_id=?, pipeline_trace_id=? WHERE id=?",
+    "task_context_version_set": "UPDATE agent_tasks SET context_version=? WHERE id=? AND context_version IS NULL",
+    "task_context_version_get": "SELECT context_version FROM agent_tasks WHERE id=?",
     "trace_task_trace_ids": "SELECT trace_id, pipeline_trace_id FROM agent_tasks WHERE id=?",
     "trace_task_messages": (
         "SELECT seq, type, tool, content, input_json, output, created_at "
@@ -5517,6 +5519,26 @@ def stamp_task_traces_any(pairs: list[tuple]) -> int:
             except Exception as exc:
                 log.debug(f"trace stamp skipped task={tid}: {exc}")
     return done
+
+
+def pin_task_context_version(task_id: str, version: int) -> bool:
+    """Persist a task's first resolved context version (write-once)."""
+    if not task_id or version is None:
+        return False
+    with _any_tx() as c:
+        cur = c.execute(_any_sql("task_context_version_set"), (int(version), str(task_id)))
+        return int(getattr(cur, "rowcount", 0) or 0) > 0
+
+
+def task_context_version(task_id: str):
+    if not task_id:
+        return None
+    try:
+        row = read_one_any("task_context_version_get", (str(task_id),))
+        return int(row[0]) if row and row[0] is not None else None
+    except Exception as exc:
+        log.debug(f"task_context_version lookup skipped task={task_id}: {exc}")
+        return None
 
 
 def trace_tasks_for_trace(trace: str) -> list[dict[str, Any]]:

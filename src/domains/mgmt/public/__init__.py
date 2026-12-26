@@ -291,6 +291,12 @@ def ensure_repo_row(repo_key: str, repo_owner: str, repo_name: str, full_name: s
         return int(c.rowcount or 0)
 
 
+def org_member_role(user_id: Any, org_id: str) -> str:
+    from src.domains.mgmt.user.org_db import get_member_role as _impl
+
+    return _impl(user_id, org_id) or ""
+
+
 def get_repo_org_id(repo_key: str) -> Any:
     row = fetch_one("managed_repos", ["org_id"], "repo_key=%s", (repo_key,), "repo_key")
     return row[0] if row else None
@@ -8399,143 +8405,55 @@ def redrive_sandbox_worker_job(job_id: str, *, operator: str = "") -> dict:
 
 
 
-def grape_context_target_get(*args, **kwargs):
-    from src.domains.mgmt.grape_context_store import grape_context_target_get as _impl
+def context_ingest_webhook(repo_key: str, provider: str, event_header: str,
+                           payload: dict, delivery_id: str = "") -> str:
+    from src.domains.contracts.local.mgmt_local import MgmtServiceLocal
 
-    return _impl(*args, **kwargs)
+    return MgmtServiceLocal().context_ingest_webhook(
+        repo_key, provider, event_header, dict(payload or {}), delivery_id)
 
-def grape_context_target_list(*args, **kwargs):
-    from src.domains.mgmt.grape_context_store import grape_context_target_list as _impl
 
-    return _impl(*args, **kwargs)
+def context_queue_snapshot() -> dict[str, dict[str, dict[str, Any]]]:
+    from datetime import datetime, timezone
 
-def grape_context_target_upsert(target_key, enabled, sources_json, base_branch=""):
-    from src.domains.mgmt.grape_context_store import grape_context_target_upsert as _impl
-
-    return _impl(target_key, enabled, sources_json, base_branch)
-
-def grape_context_target_publish_next_retry_at(*args, **kwargs):
-    from src.domains.mgmt.grape_context_store import grape_context_target_publish_next_retry_at as _impl
-
-    return _impl(*args, **kwargs)
-
-def grape_context_target_record_publish_failure(target_key, delay_seconds, error, now):
-    from src.domains.mgmt.grape_context_store import grape_context_target_record_publish_failure as _impl
-
-    return _impl(target_key, delay_seconds, error, now)
-
-def grape_context_target_record_publish_permanent_failure(target_key, error):
-    from src.domains.mgmt.grape_context_store import grape_context_target_record_publish_permanent_failure as _impl
-
-    return _impl(target_key, error)
-
-def grape_context_target_publish_blocked(target_key):
-    from src.domains.mgmt.grape_context_store import grape_context_target_publish_blocked as _impl
-
-    return _impl(target_key)
-
-def grape_context_target_clear_publish_failure(target_key):
-    from src.domains.mgmt.grape_context_store import grape_context_target_clear_publish_failure as _impl
-
-    return _impl(target_key)
-
-def grape_context_queue_upsert_pending(item, min_interval, now):
-    from src.domains.mgmt.grape_context_store import grape_context_queue_upsert_pending as _impl
-
-    return _impl(item, min_interval, now)
-
-def grape_context_queue_upsert_evolution(*args, **kwargs):
-    from src.domains.mgmt.grape_context_store import grape_context_queue_upsert_evolution as _impl
-
-    return _impl(*args, **kwargs)
-
-def grape_context_queue_claim_due(*args, **kwargs):
-    from src.domains.mgmt.grape_context_store import grape_context_queue_claim_due as _impl
-
-    return _impl(*args, **kwargs)
-
-def grape_context_queue_mark_ready(item_id, source_hash, generated_json, files_json,
-                                    aggregate_delta_json, now, lease=None):
-    from src.domains.mgmt.grape_context_store import grape_context_queue_mark_ready as _impl
-
-    return _impl(item_id, source_hash, generated_json, files_json,
-                 aggregate_delta_json, now, lease)
-
-def grape_context_queue_fail(item_id, attempts, next_retry_at, error, now, lease=None):
-    from src.domains.mgmt.grape_context_store import grape_context_queue_fail as _impl
-
-    return _impl(item_id, attempts, next_retry_at, error, now, lease)
-
-def grape_context_queue_delete(item_id, lease=None):
-    from src.domains.mgmt.grape_context_store import grape_context_queue_delete as _impl
-
-    return _impl(item_id, lease)
-
-def grape_context_queue_delete_batch(item_ids):
-    from src.domains.mgmt.grape_context_store import grape_context_queue_delete_batch as _impl
-
-    return _impl(item_ids)
-
-def grape_context_queue_list_ready(*args, **kwargs):
-    from src.domains.mgmt.grape_context_store import grape_context_queue_list_ready as _impl
-
-    return _impl(*args, **kwargs)
-
-def grape_context_queue_aggregate_due(*args, **kwargs):
-    from src.domains.mgmt.grape_context_store import grape_context_queue_aggregate_due as _impl
-
-    return _impl(*args, **kwargs)
-
-def grape_context_queue_mark_aggregate_done(target_key, kind, now, next_due_at):
-    from src.domains.mgmt.grape_context_store import grape_context_queue_mark_aggregate_done as _impl
-
-    return _impl(target_key, kind, now, next_due_at)
-
-def grape_context_queue_request_aggregate(target_key, kind, now):
-    from src.domains.mgmt.grape_context_store import grape_context_queue_request_aggregate as _impl
-
-    return _impl(target_key, kind, now)
-
-def grape_context_queue_defer_aggregate(target_key, kind, next_due_at):
-    from src.domains.mgmt.grape_context_store import grape_context_queue_defer_aggregate as _impl
-
-    return _impl(target_key, kind, next_due_at)
-
-def grape_context_queue_stats():
-    from src.domains.mgmt.grape_context_store import grape_context_queue_stats as _impl
-
-    return _impl()
-
-def grape_context_webhook_enqueue(repo_key, provider, event_header, delivery_id, payload_json):
-    from src.domains.mgmt.grape_context_store import grape_context_webhook_enqueue as _impl
-
-    return _impl(repo_key, provider, event_header, delivery_id, payload_json)
-
-def grape_context_webhook_claim(*args, **kwargs):
-    from src.domains.mgmt.grape_context_store import grape_context_webhook_claim as _impl
-
-    return _impl(*args, **kwargs)
-
-def grape_context_webhook_finish(event_id, lease):
-    from src.domains.mgmt.grape_context_store import grape_context_webhook_finish as _impl
-
-    return _impl(event_id, lease)
-
-def grape_context_webhook_fail(*args, **kwargs):
-    from src.domains.mgmt.grape_context_store import grape_context_webhook_fail as _impl
-
-    return _impl(*args, **kwargs)
-
-def grape_context_webhook_purge(cutoff):
-    from src.domains.mgmt.grape_context_store import grape_context_webhook_purge as _impl
-
-    return _impl(cutoff)
-
-def grape_context_configured_repo_keys():
-    from src.domains.mgmt.grape_context_store import grape_context_configured_repo_keys as _impl
-
-    return _impl()
-
+    states = {
+        "job": ("pending", "leased", "ready", "permanent_failure"),
+        "delivery": ("pending", "processing", "permanent_failure"),
+    }
+    out: dict[str, dict[str, dict[str, Any]]] = {
+        q: {st: {"count": 0, "oldest_updated_at": 0.0} for st in st_names}
+        for q, st_names in states.items()
+    }
+    try:
+        with db_registry.cursor_for("mgmt") as c:
+            for queue, table, st_names in (
+                ("job", "t_context_job", states["job"]),
+                ("delivery", "t_context_delivery", states["delivery"]),
+            ):
+                marks = ",".join("?" for _ in st_names)
+                c.execute(
+                    f"SELECT state, COUNT(*), MIN(updated_at) FROM {table} "
+                    f"WHERE state IN ({marks}) GROUP BY state",
+                    tuple(st_names),
+                )
+                for row in c.fetchall() or []:
+                    state = str(row[0] or "")
+                    if state not in out[queue]:
+                        continue
+                    oldest = 0.0
+                    raw = str(row[2] or "")
+                    if raw:
+                        try:
+                            oldest = datetime.strptime(
+                                raw, "%Y-%m-%dT%H:%M:%SZ").replace(
+                                tzinfo=timezone.utc).timestamp()
+                        except ValueError:
+                            oldest = 0.0
+                    out[queue][state] = {"count": int(row[1] or 0),
+                                         "oldest_updated_at": oldest}
+    except Exception:
+        return out
+    return out
 
 
 def managed_repo_keys_lookup(keys) -> frozenset[str] | None:

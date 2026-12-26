@@ -1900,6 +1900,14 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
         except Exception as _e:
             _log_safe("debug", f"prompt_builder: inject runtime engine name failed: {_e}")
 
+    if repo_key:
+        parts.append(
+            "\n## Context Interface\n"
+            f"Repository context scope: repo:{repo_key}\n"
+            "Published context is available through the HTTP context API "
+            "(POST /api/context/resolve, GET /api/context/read, GET /api/context/search, "
+            "GET /api/context/materialize). Context is read through the API, not files."
+        )
     parts.append(_build_output_contract(_rk, has_soul=bool(_soul_text)))
     if _soul_text:
         parts.append("\n## Soul Boundary (MUST FOLLOW)\n"

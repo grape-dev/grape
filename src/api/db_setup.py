@@ -618,6 +618,19 @@ _NEW_TABLES.extend([
 
 _NEW_TABLES.extend(OBS_TRACK_DDL_LIST)
 
+from src.domains.mgmt.schema_ddl import _CONTEXT_DDL, _CONTEXT_INDEXES  # noqa: E402
+_CONTEXT_TABLE_NAMES = (
+    "t_context_scope", "t_context_version", "t_context_artifact", "t_context_content",
+    "t_context_claim", "t_context_citation", "t_context_edge", "t_context_idem",
+    "t_context_approval", "t_context_redaction", "t_context_audit", "t_context_access",
+    "t_context_staged",
+    "t_context_source_hash", "t_context_job", "t_context_delivery",
+)
+_NEW_TABLES.extend(zip(_CONTEXT_TABLE_NAMES, _CONTEXT_DDL))
+_NEW_TABLES.extend(
+    (sql.split("INDEX IF NOT EXISTS ", 1)[1].split()[0], sql) for sql in _CONTEXT_INDEXES
+)
+
 _NEW_TABLES.extend([
     ("grape_t_obs_incident_windows", _OBS_INCIDENT_WINDOWS_DDL),
     ("grape_t_obs_incident_issues", _OBS_INCIDENT_ISSUES_DDL),
@@ -12360,28 +12373,6 @@ from src.domains.runtime.migrations.pr_review_anchor_table import (
 )
 register_migration(**_M_PR_REVIEW_ANCHOR)
 
-from src.domains.mgmt.migrations.grape_context_tables import (
-    ensure_grape_context_tables as _fn_grape_context_tables,
-    verify_grape_context_tables as _post_grape_context_tables,
-)
-register_migration(
-    version="202612200002",
-    name="create-grape-context-tables",
-    kind="safe",
-    domains=("mgmt",),
-    fn=_fn_grape_context_tables,
-    post_check=_post_grape_context_tables,
-)
-from src.domains.mgmt.schema_ddl import (
-    _GRAPE_CONTEXT_TARGET_DDL,
-    _GRAPE_CONTEXT_UNIT_DDL,
-    _GRAPE_CONTEXT_WEBHOOK_DDL,
-)
-_NEW_TABLES.extend([
-    ("grape_t_grape_context_target", _GRAPE_CONTEXT_TARGET_DDL),
-    ("grape_t_grape_context_unit", _GRAPE_CONTEXT_UNIT_DDL),
-    ("grape_t_grape_context_webhook", _GRAPE_CONTEXT_WEBHOOK_DDL),
-])
 from src.domains.runtime.migrations.issue_review_pass_record import (
     add_review_pass_record_column as _fn_review_pass_record,
     verify_review_pass_record_column as _post_review_pass_record,
@@ -12425,19 +12416,6 @@ from src.domains.runtime.migrations.events_pr_number_column import (
     MIGRATION as _M_EVENTS_PR_NUMBER,
 )
 register_migration(**_M_EVENTS_PR_NUMBER)
-
-from src.domains.mgmt.migrations.grape_context_target_base_branch import (
-    ensure_grape_context_target_base_branch as _fn_gc_target_base_branch,
-    verify_grape_context_target_base_branch as _post_gc_target_base_branch,
-)
-register_migration(
-    version="202612240001",
-    name="issue7716-grape-context-target-base-branch",
-    kind="safe",
-    domains=("mgmt",),
-    fn=_fn_gc_target_base_branch,
-    post_check=_post_gc_target_base_branch,
-)
 
 
 from src.domains.runtime.migrations.opencode_probe_metrics_columns import (

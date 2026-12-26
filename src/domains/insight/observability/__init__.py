@@ -186,10 +186,6 @@ from src.kernel.vcs_token_metrics import install as _install_vcs_token_metrics
 
 _install_vcs_token_metrics(registry)
 
-from src.kernel.grape_context_metrics import install as _install_grape_context_metrics
-
-_install_grape_context_metrics(registry)
-
 from src.domains.insight.observability.process_memory import (
     install as _install_process_memory,
     collect_process_memory,
@@ -257,6 +253,13 @@ _install_claim_disk_metrics(registry)
 
 _install_codearts_metrics(registry)
 _install_scene_skill_scope_metrics(registry)
+
+from src.domains.insight.observability.context_engine import (
+    install as _install_context_metrics,
+    collect_context_metrics,
+)
+
+_install_context_metrics(registry)
 
 HTTP_IN_FLIGHT = Gauge(
     "grape_http_in_flight_requests",
@@ -1374,6 +1377,7 @@ def on_metrics_scrape():
     collect_node_policy_metrics()
     collect_node_disk()
     collect_sandbox_worker_job_metrics()
+    collect_context_metrics()
     _refresh_security_rotation_pending()
 
 from src.kernel.security_rotation_metrics import install as _install_security_rotation_metrics
