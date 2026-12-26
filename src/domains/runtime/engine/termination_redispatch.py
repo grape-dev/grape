@@ -96,7 +96,7 @@ def _requeue(task_id: str, *, source: str, attribution: "dict | None") -> "dict 
 
 
 def handle_task_failure(task_id: str, task: "dict | None", *, exit_code,
-                        task_errors=None) -> "dict | None":
+                        task_errors=None, result_text=None) -> "dict | None":
     try:
         code = int(exit_code)
     except (TypeError, ValueError):
@@ -109,9 +109,12 @@ def handle_task_failure(task_id: str, task: "dict | None", *, exit_code,
     task = task or {}
     fallback = False
     if not attribution:
+        had_output = bool(
+            str(task.get("result_text") or "").strip()
+            or str(result_text or "").strip())
         attribution = build_server_fallback_attribution(
             code, started_at=task.get("started_at"),
-            had_output=bool(str(task.get("result_text") or "").strip()))
+            had_output=had_output)
         if not attribution:
             return None
         fallback = True

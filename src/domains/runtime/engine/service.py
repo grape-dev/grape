@@ -8280,7 +8280,7 @@ def _complete_task_redispatch_and_provider(state):
             from src.domains.runtime.engine import termination_redispatch as _trd
             state.term_rd = _trd.handle_task_failure(
                 state.task_id, state.task, exit_code=state.exit_code,
-                task_errors=state.task_errors)
+                task_errors=state.task_errors, result_text=state.result_text)
             if state.term_rd and state.term_rd.get("action") in (
                     _trd.ACTION_REQUEUED, _trd.ACTION_ALREADY):
                 log.info(f"Task {state.task_id}: termination redispatch "
@@ -10256,7 +10256,8 @@ def _fail_task_termination_redispatch(state):
         try:
             from src.domains.runtime.engine import termination_redispatch as _trd
             state.term_rd = _trd.handle_task_failure(
-                state.task_id, state.task, exit_code=state.exit_code, task_errors=state.task_errors)
+                state.task_id, state.task, exit_code=state.exit_code,
+                task_errors=state.task_errors, result_text=state.result_show)
             if state.term_rd and state.term_rd.get("action") in (
                     _trd.ACTION_REQUEUED, _trd.ACTION_ALREADY):
                 log.info(f"Task {state.task_id}: termination redispatch "

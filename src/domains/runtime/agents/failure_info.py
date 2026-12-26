@@ -864,6 +864,10 @@ def _retry_fields(error_class: str = "", message: str = "", exit_code=None,
     return out
 
 
+MAX_CGROUP_EVENTS = _env_int("GRAPE_FAILURE_INFO_MAX_CGROUP_EVENTS", 32)
+MAX_CGROUP_EVENT_KEY = _env_int("GRAPE_FAILURE_INFO_MAX_CGROUP_EVENT_KEY", 64)
+
+
 def _sanitize_cgroup(raw) -> dict:
     raw = raw if isinstance(raw, dict) else {}
     events = raw.get("memory_events")
@@ -871,13 +875,18 @@ def _sanitize_cgroup(raw) -> dict:
     if isinstance(events, dict) and events:
         parsed = {}
         for key, val in events.items():
+            if len(parsed) >= MAX_CGROUP_EVENTS:
+                break
             if isinstance(val, bool):
                 continue
+            _key = _clip(str(key or "").strip(), MAX_CGROUP_EVENT_KEY)
+            if not _key:
+                continue
             if isinstance(val, int):
-                parsed[str(key)] = val
+                parsed[_key] = val
             elif isinstance(val, str):
                 try:
-                    parsed[str(key)] = int(val.strip())
+                    parsed[_key] = int(val.strip())
                 except ValueError:
                     continue
         ev_out = parsed or None
@@ -885,7 +894,9 @@ def _sanitize_cgroup(raw) -> dict:
     for key in ("memory_peak", "memory_max"):
         val = raw.get(key)
         num = None
-        if isinstance(val, int) and not isinstance(val, bool):
+        if key == "memory_max" and isinstance(val, str) and val.strip().lower() == "max":
+            num = "max"
+        elif isinstance(val, int) and not isinstance(val, bool):
             num = val
         elif isinstance(val, str):
             try:
@@ -893,6 +904,11 @@ def _sanitize_cgroup(raw) -> dict:
             except ValueError:
                 num = None
         out[key] = num
+    _baseline = raw.get("oom_kill_baseline")
+    if isinstance(_baseline, int) and not isinstance(_baseline, bool):
+        out["oom_kill_baseline"] = _baseline
+    else:
+        out["oom_kill_baseline"] = None
     return out
 
 

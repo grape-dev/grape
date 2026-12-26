@@ -207,11 +207,26 @@ def _parse_cgroup_int(raw: "str | None") -> "int | None":
         return None
 
 
-def collect_cgroup_evidence() -> dict:
+def _parse_memory_max(raw: "str | None"):
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.lower() == "max":
+        return "max"
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
+def collect_cgroup_evidence(oom_kill_baseline=None) -> dict:
     return {
         "memory_events": _parse_memory_events(_read_cgroup_text("memory.events")),
         "memory_peak": _parse_cgroup_int(_read_cgroup_text("memory.peak")),
-        "memory_max": _parse_cgroup_int(_read_cgroup_text("memory.max")),
+        "memory_max": _parse_memory_max(_read_cgroup_text("memory.max")),
+        "oom_kill_baseline": oom_kill_baseline,
     }
 
 
@@ -224,7 +239,8 @@ def worker_code_version() -> str:
 
 
 def collect_worker_context(pid: "int | None" = None,
-                           chain: "list[str] | None" = None) -> dict:
+                           chain: "list[str] | None" = None,
+                           oom_kill_baseline=None) -> dict:
     _pid = int(pid or os.getpid())
     _chain = list(chain) if chain is not None else parent_chain(_pid)
     return {
@@ -232,7 +248,7 @@ def collect_worker_context(pid: "int | None" = None,
         "upgrade_window": upgrade_window_active(_chain),
         "oom_score": _read_proc_int(_pid, "oom_score"),
         "parent_chain": _chain,
-        "cgroup": collect_cgroup_evidence(),
+        "cgroup": collect_cgroup_evidence(oom_kill_baseline=oom_kill_baseline),
     }
 
 
@@ -276,8 +292,10 @@ def classify_termination_source(returncode, *, context: "dict | None" = None,
 
 def build_termination_attribution(returncode, *, context: "dict | None" = None,
                                   had_output: bool = False,
-                                  elapsed_seconds: "float | None" = None) -> dict:
-    ctx = context if context is not None else collect_worker_context()
+                                  elapsed_seconds: "float | None" = None,
+                                  oom_kill_baseline=None) -> dict:
+    ctx = context if context is not None else collect_worker_context(
+        oom_kill_baseline=oom_kill_baseline)
     source = classify_termination_source(
         returncode, context=ctx,
         had_output=had_output, elapsed_seconds=elapsed_seconds)

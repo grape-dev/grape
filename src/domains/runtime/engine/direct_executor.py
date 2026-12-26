@@ -1476,7 +1476,7 @@ if (_delivery_ctx or _pr_num) else "",
             from src.domains.runtime.engine.service import get_task as _gt_task
             _term_rd_direct = _trd.handle_task_failure(
                 task_id, _gt_task(task_id) or {}, exit_code=exit_code,
-                task_errors=_exec_done_error_frames)
+                task_errors=_exec_done_error_frames, result_text=result_text)
             if _term_rd_direct and _term_rd_direct.get("attribution"):
                 _exec_term_attr = _term_rd_direct.get("attribution")
             if _term_rd_direct and _term_rd_direct.get("action") in (

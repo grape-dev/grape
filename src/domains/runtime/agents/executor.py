@@ -742,8 +742,15 @@ def _verifiable_oom_evidence(termination_attr) -> "dict | None":
     oom_kill = events.get("oom_kill")
     if isinstance(oom_kill, bool) or not isinstance(oom_kill, int):
         return None
-    if oom_kill > 0:
-        return {"oom_kill": oom_kill}
+    baseline = cg.get("oom_kill_baseline")
+    if isinstance(baseline, bool) or not isinstance(baseline, int):
+        return None
+    if oom_kill > baseline:
+        return {
+            "oom_kill": oom_kill - baseline,
+            "oom_kill_total": oom_kill,
+            "oom_kill_baseline": baseline,
+        }
     return None
 
 
@@ -2205,6 +2212,7 @@ class ExecutionContext:
         "_line_queue_lock",
         "_log_tail",
         "_now",
+        "_oom_kill_baseline",
         "_parsed",
         "_parsed_count",
         "_pgid",
@@ -2409,6 +2417,16 @@ def _run_once_stream(ctx):
     ctx.step_count = 0
     ctx._last_output = time.time()
     ctx._run_started_at = time.time()
+    try:
+        from src.domains.runtime.agents.termination_attribution import (
+            collect_cgroup_evidence)
+        _cg_start = collect_cgroup_evidence()
+        _events_start = _cg_start.get("memory_events")
+        ctx._oom_kill_baseline = (
+            _events_start.get("oom_kill")
+            if isinstance(_events_start, dict) else None)
+    except Exception:
+        ctx._oom_kill_baseline = None
     ctx._last_tool_call = None
     ctx._last_reasoning = None
     _reader_total = 0
@@ -2834,7 +2852,8 @@ def _run_once_terminal(ctx):
         ctx._termination_attr = build_termination_attribution(
             _attr_code,
             had_output=bool(ctx.full_text.strip()),
-            elapsed_seconds=time.time() - ctx._run_started_at)
+            elapsed_seconds=time.time() - ctx._run_started_at,
+            oom_kill_baseline=ctx._oom_kill_baseline)
 
     def _diag(text: str) -> None:
         ctx._final_errors.append(text)
@@ -2857,10 +2876,11 @@ def _run_once_terminal(ctx):
                 _oom_ev = _verifiable_oom_evidence(ctx._termination_attr)
                 if _oom_ev:
                     _diag(
-                        f"OOM kill (cgroup memory.events oom_kill={_oom_ev['oom_kill']})")
+                        f"OOM kill (cgroup memory.events oom_kill={_oom_ev['oom_kill']} "
+                        f"delta, baseline={_oom_ev['oom_kill_baseline']}, "
+                        f"total={_oom_ev['oom_kill_total']})")
                 else:
-                    _diag(
-                        "killed by SIGKILL (cgroup oom_kill evidence unavailable)")
+                    _diag("killed by SIGKILL")
             if not ctx.stderr_output.strip():
                 _tail_text = _redact("\n".join(ctx._log_tail), ctx._tokens)
                 if ctx._log_tail:
