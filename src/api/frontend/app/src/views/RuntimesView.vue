@@ -418,6 +418,20 @@
 
       <!-- Workers 卡片网格 -->
       <template v-else>
+        <div v-if="needsReissue.length" class="rtv-reissue">
+          <div class="rtv-reissue-title">{{ t('reissue.title') }}</div>
+          <div
+            v-for="it in needsReissue"
+            :key="it.credential_id"
+            class="rtv-reissue-row"
+          >
+            <span class="rtv-reissue-dot">!</span>
+            <span class="rtv-reissue-name"
+              >{{ it.device_name || it.name || t('reissue.unnamed') }}</span
+            >
+          </div>
+        </div>
+
         <EmptyState
           v-if="!devices.length"
           :kind="hasActiveFilters ? 'search' : 'empty'"
@@ -431,6 +445,7 @@
             + {{ t('action.add_device') }}
           </button>
         </EmptyState>
+
         <div v-else class="rtv-grid">
           <div
             v-for="d in sortedDevices"
@@ -1961,6 +1976,7 @@ const loaded = ref(false)
 const loadError = ref('')
 const runtimes = ref([])
 const devices = ref([])
+const needsReissue = ref([])
 const rtTotal = ref(0)
 const devTotal = ref(0)
 // Issue #4952：统计口径改用服务端匹配结果集的健康分布（与分页解耦）
@@ -2341,6 +2357,7 @@ function loadRuntimesData() {
     .then(function (d) {
       if (G.window._currentView !== 'runtimes') return
       rtTotal.value = d.total || 0
+      needsReissue.value = d.needs_reissue || []
       rtHealthStats.value = d.health_stats || null
       rtFacets.value = d.facets || null
       if (d.archive_policy) archivePolicy.value = d.archive_policy
@@ -2705,6 +2722,7 @@ function refreshRuntimes() {
             if (G.window._currentView !== 'runtimes') return
             runtimes.value = d.runtimes || []
             rtTotal.value = d.total || 0
+            needsReissue.value = d.needs_reissue || []
             rebuildEngineIndex()
           })
           .catch(function () {})
@@ -4689,6 +4707,38 @@ onBeforeUnmount(function () {
   height: 7px;
   border-radius: 50%;
   display: inline-block;
+}
+.rtv-reissue {
+  border: 1px solid var(--r, #e5484d);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+.rtv-reissue-title {
+  font-weight: 600;
+  color: var(--r, #e5484d);
+}
+.rtv-reissue-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 6px;
+  font-size: 13px;
+}
+.rtv-reissue-dot {
+  color: #fff;
+  background: var(--r, #e5484d);
+  border-radius: 50%;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+}
+.rtv-reissue-name {
+  font-weight: 600;
 }
 /* 卡片网格 */
 .rtv-grid {

@@ -25,6 +25,7 @@ from src.domains.insight.schema_ddl import (
     _OBS_INCIDENT_WINDOWS_DDL,
     _OBS_INCIDENT_ISSUES_DDL,
     _OBS_BROKER_CTRL_DDL,
+    _OBS_RUNTIME_CREDENTIAL_TOMBSTONES_DDL,
 )
 
 from src.domains.insight.track.ddl import OBS_TRACK_DDL_LIST
@@ -625,6 +626,12 @@ _NEW_TABLES.extend([
     ("grape_t_obs_broker_ctrl", _OBS_BROKER_CTRL_DDL),
 ])
 
+_NEW_TABLES.extend([
+    ("grape_t_obs_runtime_credential_tombstones", _OBS_RUNTIME_CREDENTIAL_TOMBSTONES_DDL),
+])
+
+# 埋点收数表（grape-track）：8 张（7 张业务表 + 1 张域内审计表），全部归属 insight 域
+# 表名/主键口径见 src/domains/insight/track/ddl.py（A6 grape_t_ 前缀 + A12 UUID 主键）
 _NEW_TABLES.extend(OBS_TRACK_DDL_LIST)
 
 from src.domains.mgmt.schema_ddl import _CONTEXT_DDL, _CONTEXT_INDEXES  # noqa: E402
@@ -12663,3 +12670,29 @@ from src.domains.mgmt.migrations.audit_logs_v2_schema import (
 )
 register_migration(**_M_AUDIT_LOGS_V2_SCHEMA)
 
+
+from src.domains.insight.observability.runtime_credential_tombstones import (
+    ensure_table as _fn_grape_t_obs_runtime_credential_tombstones_table,
+    verify_table as _postcheck_grape_t_obs_runtime_credential_tombstones_table,
+)
+register_migration(
+    version="202612170003",
+    name="issue7375-obs-runtime-credential-tombstones-table",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_grape_t_obs_runtime_credential_tombstones_table,
+    post_check=_postcheck_grape_t_obs_runtime_credential_tombstones_table,
+)
+
+from src.domains.insight.public import (
+    ensure_runtime_credential_tombstone_scope_columns as _fn_tombstone_scope_columns,
+    verify_runtime_credential_tombstone_scope_columns as _post_tombstone_scope_columns,
+)
+register_migration(
+    version="202612180001",
+    name="issue7375-obs-runtime-credential-tombstones-scope-columns",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_tombstone_scope_columns,
+    post_check=_post_tombstone_scope_columns,
+)

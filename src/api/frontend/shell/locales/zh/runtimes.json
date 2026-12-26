@@ -459,5 +459,9 @@
   "clear": "清除",
   "health_score": "健康分",
   "health_lost": " · 失联",
-  "health_failures": "连续失败{{n}}"
+  "health_failures": "连续失败{{n}}",
+  "reissue": {
+    "title": "需重新签发",
+    "unnamed": "（未命名设备）"
+  }
 }
