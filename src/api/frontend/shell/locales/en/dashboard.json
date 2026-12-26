@@ -465,5 +465,22 @@
   "reveal_err_no_password": "Set a login password in Account settings before viewing plaintext",
   "reveal_err_failed": "Failed to retrieve plaintext",
   "unnamed_device": "Unnamed device",
-  "create_failed": "Failed to create"
+  "create_failed": "Failed to create",
+  "naming_title": "Naming pack",
+  "naming_preset_default": "Default pack",
+  "naming_preset_video": "Video production pack",
+  "naming_apply": "Apply",
+  "naming_restore_default": "Restore default",
+  "naming_display_name": "Display name",
+  "naming_duty": "Duty",
+  "naming_video_aligner_name": "Orchestrate",
+  "naming_video_aligner_duty": "Clarify the video topic, goals, assets, and style",
+  "naming_video_planner_name": "Script",
+  "naming_video_planner_duty": "Write the storyboard script and production plan",
+  "naming_video_generator_name": "Produce",
+  "naming_video_generator_duty": "Generate visuals, voice-over, and subtitles",
+  "naming_video_validator_name": "Edit",
+  "naming_video_validator_duty": "Review asset quality and finish the edit",
+  "naming_video_releaser_name": "Publish",
+  "naming_video_releaser_duty": "Publish the final video across platforms"
 }
