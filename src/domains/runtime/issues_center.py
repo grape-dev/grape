@@ -2736,6 +2736,19 @@ def _review_pass(repo_key: str, issue_number: int, target: str = "processing",
     return _out
 
 
+def _review_pass_resume_stage(c, repo_key: str, issue_number: int) -> str | None:
+    c.execute(
+        "SELECT stage, owner_agent FROM issue "
+        "WHERE repo_key=? AND issue_number=?",
+        (repo_key, issue_number))
+    _row = c.fetchone()
+    _cur_stage = ((_row[0] or "") if _row else "").strip()
+    _owner = ((_row[1] or "") if _row else "").strip()
+    if _cur_stage in _RESUME_STAGE_SENTINELS:
+        return _resume_stage(_owner)
+    return None
+
+
 def _review_pass_inner(repo_key: str, issue_number: int, target: str = "processing",
                        evidence: str = "", waiver: str = "",
                        round_number: int = 0, head_sha: str = "") -> str:
@@ -2808,19 +2821,29 @@ def _review_pass_inner(repo_key: str, issue_number: int, target: str = "processi
                         _read_review_pass_record(repo_key, issue_number, c=c),
                         _round, _head):
                     _out = "noop:already_persisted"
-                elif _persist_review_pass_record(
-                        c, repo_key, issue_number, "passed_processing",
-                        "processing", evidence, waiver, _round, _head):
-                    _rt_db.commit()
-                    _out = "passed_processing"
                 else:
-                    _out = "noop:error"
+                    from src.api.session_store import set_issue_status_and_stage
+                    _next_stage = _review_pass_resume_stage(c, repo_key, issue_number)
+                    _stage_ok = True
+                    if _next_stage:
+                        _stage_n = set_issue_status_and_stage(
+                            repo_key, f"#{issue_number}", stage=_next_stage, c=c)
+                        _stage_ok = int(_stage_n or 0) > 0
+                    if _stage_ok and _persist_review_pass_record(
+                            c, repo_key, issue_number, "passed_processing",
+                            "processing", evidence, waiver, _round, _head):
+                        _rt_db.commit()
+                        _out = "passed_processing"
+                    else:
+                        _out = "noop:error"
             elif _prior == "pending_review":
-                c.execute(
-                    "UPDATE issue SET status='processing', completed_reason=NULL, completed_at=NULL "
-                    "WHERE repo_key=? AND issue_number=? AND status='pending_review'",
-                    (repo_key, issue_number))
-                if c.rowcount > 0:
+                from src.api.session_store import set_issue_status_and_stage
+                _next_stage = _review_pass_resume_stage(c, repo_key, issue_number)
+                _n = set_issue_status_and_stage(
+                    repo_key, f"#{issue_number}", status="processing",
+                    stage=_next_stage, clear_completed=True,
+                    require_status="pending_review", c=c)
+                if _n > 0:
                     _persist_review_pass_record(
                         c, repo_key, issue_number, "passed_processing",
                         "processing", evidence, waiver, _round, _head)

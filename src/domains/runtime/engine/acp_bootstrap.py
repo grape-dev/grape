@@ -92,16 +92,16 @@ def _acp_probe_detailed(cli: str, timeout: float | None = None) -> dict:
             proc.kill()
         except Exception:
             pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
         for s in (proc.stdin, proc.stdout, proc.stderr):
             try:
                 if s:
                     s.close()
             except Exception:
                 pass
-        try:
-            proc.wait(timeout=5)
-        except Exception:
-            pass
 
     try:
         try:

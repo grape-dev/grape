@@ -2371,7 +2371,8 @@ async def _await_exec_with_progress(coro, *, task_id: str, task_timeout: float,
                 {"renewal_count": 0,
                  "renewal_cap": round(float(policy.get("renewal_cap")
                                            or task_timeout)),
-                 "renewed_task_timeout": round(float(task_timeout))})
+                 "renewed_task_timeout": round(float(task_timeout)),
+                 "elapsed_sec": 0.0})
         while True:
             now = loop.time()
             wait_until = min(now + poll, start + max(total_budget, 0.0))
@@ -2406,6 +2407,7 @@ async def _await_exec_with_progress(coro, *, task_id: str, task_timeout: float,
                 "renewal_cap": round(renewal["renewal_cap"]),
                 "renewed_task_timeout": round(renewal["renewed_task_timeout"]),
                 "last_effective_progress_at": last_effective_at,
+                "elapsed_sec": round(elapsed, 3),
             }
             silent_elapsed = now - last_progress
             progress_active = (age is not None
@@ -3095,8 +3097,10 @@ async def _stream_runtime_async(*args, **kwargs):
     sentinel = object()
 
     def _produce():
+        _yielded = False
         try:
             for evt in stream_runtime(*args, **kwargs):
+                _yielded = True
                 while True:
                     try:
                         q.put_nowait(evt)
@@ -3105,7 +3109,15 @@ async def _stream_runtime_async(*args, **kwargs):
                         import time as _t
                         _t.sleep(0.001)
         except Exception as e:
-            log.warning(f"stream_runtime producer error: {e}")
+            _prefix = "engine stream crashed" if _yielded else "engine start failed"
+            _reason = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            log.error(f"stream_runtime producer error: {_prefix}: {_reason}")
+            q.put(("done", {
+                "_error": f"{_prefix}: {_reason}",
+                "exit_code": -1,
+                "text": "",
+                "errors": [f"{_prefix}: {_reason}"],
+            }))
         finally:
             q.put(sentinel)
 

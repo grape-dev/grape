@@ -3182,7 +3182,8 @@ def repush_workspace(issue_id: int, body: _WorkspaceRepushBody | None = None,
 class _IssueStatusBody(BaseModel):
     status: str = ""
 
-def _write_issue_status(c, issue_id: int, ns: str, revert_to_review: bool) -> None:
+def _write_issue_status(c, issue_id: int, ns: str, revert_to_review: bool,
+                        repo_key: str = "", issue_number=None) -> None:
     if revert_to_review:
         c.execute(
             "UPDATE issue SET status='pending_review', stage='pending_review', "
@@ -3197,12 +3198,23 @@ def _write_issue_status(c, issue_id: int, ns: str, revert_to_review: bool) -> No
                 status_code=409,
                 detail={"code": 409, "message": "需求状态已变更，请刷新后重试"})
         return
+    from src.api.session_store import set_issue_status_and_stage
+    if repo_key and issue_number:
+        _n = set_issue_status_and_stage(
+            repo_key, f"#{issue_number}", status=ns,
+            stage="done" if ns == "completed" else None,
+            completed_reason="manual" if ns == "completed"
+            else ("cancelled" if ns == "cancelled" else None), c=c)
+        if int(_n or 0) <= 0:
+            raise RuntimeError(f"issue status update failed: #{issue_number}")
+        return
     c.execute(
         "UPDATE issue SET status=?, "
+        "stage=CASE WHEN ?='completed' THEN 'done' ELSE stage END, "
         "completed_at=CASE WHEN ? IN ('completed','cancelled') THEN datetime('now') ELSE completed_at END, "
-        "completed_reason=CASE WHEN ?='completed' THEN 'manual' WHEN ?='cancelled' THEN 'cancelled' ELSE completed_reason END "
-        "WHERE id=?",
-        (ns, ns, ns, ns, issue_id)
+        "completed_reason=CASE WHEN ?='completed' THEN 'manual' WHEN ?='cancelled' THEN 'cancelled' ELSE completed_reason END, "
+        "updated_at=datetime('now') WHERE id=?",
+        (ns, ns, ns, ns, ns, issue_id)
     )
 
 @router.put("/{issue_id}/status", operation_id="issues_status", summary="Update issue status", description="Transitions Issue status (active/processing/awaiting_input/pending_review/completed/cancelled/failed flow). User-only: user-facing status is mutable by the owner, and the completed->pending_review revert is additionally open to repository Owner/Admin members (real repo role check); session token -> 403.")
@@ -3229,7 +3241,8 @@ def change_issue_status(issue_id: int, body: _IssueStatusBody, user: dict = Depe
         if cur != ns and ns not in _TASK_STATUS_FLOWS.get(cur, ()):
             raise HTTPException(status_code=400, detail={"code": 400, "message": f"不允许从 {cur} 迁移到 {ns}"})
         if _is_owner:
-            _write_issue_status(c, issue_id, ns, _revert_to_review)
+            _write_issue_status(c, issue_id, ns, _revert_to_review,
+                                repo_key=row[2], issue_number=row[3])
             _rt_db.commit()
     _admin_ident = None
     if not _is_owner:
@@ -3241,7 +3254,8 @@ def change_issue_status(issue_id: int, body: _IssueStatusBody, user: dict = Depe
                 "code": 403,
                 "message": "无权操作该需求：仅需求本人或仓库 Owner/Admin 可撤销已完成需求"})
         with db_lock:
-            _write_issue_status(_rt_db.cursor(), issue_id, ns, _revert_to_review)
+            _write_issue_status(_rt_db.cursor(), issue_id, ns, _revert_to_review,
+                                repo_key=row[2], issue_number=row[3])
             _rt_db.commit()
     if _revert_to_review:
         _actor_role = "admin" if _admin_ident else "owner"
@@ -3390,7 +3404,7 @@ def _find_github_mirror_repo_key(repo_key: str) -> str:
 @router.post("/{issue_id}/confirm-done", operation_id="issues_confirm_done", summary="Confirm issue done", description="Developer confirms the requirement is done: status -> completed, stage -> done (idempotent in terminal state).")
 @audited
 def confirm_issue_done(issue_id: int, body: _IssueConfirmBody, user: dict = Depends(require_no_session_token)):
-    from src.api.session_store import set_issue_stage
+    from src.api.session_store import set_issue_status_and_stage
     from src.domains.runtime.issues_center import _get_gitcode_user_by_user_id
     from src.kernel.session_manager import db, db_lock
     with db_lock:
@@ -3412,6 +3426,11 @@ def confirm_issue_done(issue_id: int, body: _IssueConfirmBody, user: dict = Depe
                 "code": 403, "reason": "not_owner",
                 "message": "无权操作该需求：仅需求本人、创建人或负责人可确认完成"})
         if _status == 'completed' or _status == 'done':
+            if _issue_num:
+                _fixed = set_issue_status_and_stage(
+                    _repo_key, f"#{_issue_num}", stage="done", c=c)
+                if _fixed:
+                    _rt_db.commit()
             return {"ok": True, "already_done": True, "reason": "already_done",
                     "issue_closed": {"gitcode": "skipped", "github": "skipped"}}
         if _status == 'cancelled':
@@ -3421,11 +3440,17 @@ def confirm_issue_done(issue_id: int, body: _IssueConfirmBody, user: dict = Depe
             raise HTTPException(status_code=400, detail={
                 "code": 400, "reason": "failed",
                 "message": "失败待处置需求不可直接确认完成，请先重派或取消"})
-        c.execute(
-            "UPDATE issue SET status='completed', completed_reason=?, completed_at=datetime('now') WHERE id=?",
-            (body.confirmation, issue_id))
         if _issue_num:
-            set_issue_stage(_repo_key, f"#{_issue_num}", "done", "user")
+            _n = set_issue_status_and_stage(
+                _repo_key, f"#{_issue_num}", status='completed', stage='done',
+                owner_agent='user', completed_reason=body.confirmation, c=c)
+            if int(_n or 0) <= 0:
+                raise RuntimeError(f"confirm-done update failed: #{_issue_num}")
+        else:
+            c.execute(
+                "UPDATE issue SET status='completed', stage='done', completed_reason=?, "
+                "completed_at=datetime('now'), updated_at=datetime('now') WHERE id=?",
+                (body.confirmation, issue_id))
         _rt_db.commit()
     log.info(f"Issue #{issue_id} confirmed done by {body.confirmation}")
     _issue_closed = _close_vcs_issues(_repo_key, _issue_num, user)
@@ -3471,7 +3496,7 @@ def _sync_issue_pipeline_terminal(repo_key: str, issue_id_num) -> int:
                          "issue (degraded, non-blocking). Idempotent in terminal state; non-admin -> 403.")
 @audited
 def admin_confirm_issue_done(issue_id: int, user: dict = Depends(require_no_session_token)):
-    from src.api.session_store import set_issue_stage
+    from src.api.session_store import set_issue_status_and_stage
     from src.domains.mgmt.public import get_repo_admin_identity
     from src.kernel.session_manager import db, db_lock
 
@@ -3492,6 +3517,12 @@ def admin_confirm_issue_done(issue_id: int, user: dict = Depends(require_no_sess
             "message": "需要仓库管理员权限：仅仓库 Owner/Admin 成员可确认需求完成"})
 
     if _status == 'completed' or _status == 'done':
+        if _issue_num:
+            with db_lock:
+                _fixed = set_issue_status_and_stage(
+                    _repo_key, f"#{_issue_num}", stage="done", c=_rt_db.cursor())
+                if _fixed:
+                    _rt_db.commit()
         return {"ok": True, "already_done": True, "confirmed_by": "admin",
                 "issue_closed": {"gitcode": "skipped", "github": "skipped"}}
     if _status == 'cancelled':
@@ -3502,11 +3533,17 @@ def admin_confirm_issue_done(issue_id: int, user: dict = Depends(require_no_sess
 
     with db_lock:
         c = _rt_db.cursor()
-        c.execute(
-            "UPDATE issue SET status='completed', completed_reason='admin_confirmed', "
-            "completed_at=datetime('now') WHERE id=?", (issue_id,))
         if _issue_num:
-            set_issue_stage(_repo_key, f"#{_issue_num}", "done", "admin")
+            _n = set_issue_status_and_stage(
+                _repo_key, f"#{_issue_num}", status='completed', stage='done',
+                owner_agent='admin', completed_reason='admin_confirmed', c=c)
+            if int(_n or 0) <= 0:
+                raise RuntimeError(f"admin-confirm-done update failed: #{_issue_num}")
+        else:
+            c.execute(
+                "UPDATE issue SET status='completed', stage='done', "
+                "completed_reason='admin_confirmed', completed_at=datetime('now'), "
+                "updated_at=datetime('now') WHERE id=?", (issue_id,))
         _rt_db.commit()
     _synced_tasks = _sync_issue_pipeline_terminal(_repo_key, _issue_num)
 
