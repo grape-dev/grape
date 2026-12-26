@@ -953,7 +953,6 @@ def get_error_log_sources(user: dict = Depends(require_org_member)):
     return {"sources": sources}
 
 
-_ERRLOG_COLLECT_FACTOR = 8
 _ERRLOG_COLLECT_MAX = 5000
 _ERRLOG_MAX_GROUPS = 200
 
@@ -979,6 +978,54 @@ def _errlog_fingerprint(message: str) -> str:
     return hashlib.sha1(tpl.encode("utf-8", "replace")).hexdigest()[:12]
 
 
+_ERRLOG_NS_RE = re.compile(r"(\.\d{6})\d+")
+_ERRLOG_OFFSET_RE = re.compile(r"^(.*[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?)([+-]\d{2})(\d{2})$")
+
+
+def _errlog_ts_epoch(ts):
+    """ts 文本 → 可比较的 UTC 秒值；无时区的按本机时区解释，解析失败返回 None。"""
+    from datetime import datetime
+    s = str(ts or "").strip()
+    if not s:
+        return None
+    if s[-1] in ("Z", "z"):
+        s = s[:-1] + "+00:00"
+    s = s.replace(",", ".")
+    s = _ERRLOG_NS_RE.sub(r"\1", s)
+    s = _ERRLOG_OFFSET_RE.sub(r"\1\2:\3", s)
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
+    return dt.timestamp()
+
+
+def _errlog_ts_sort_value(entry):
+    epoch = _errlog_ts_epoch(entry.get("ts"))
+    return epoch if epoch is not None else float("-inf")
+
+
+def _iter_lines_reverse(f, block_size=65536):
+    """从文件尾部倒序产出原始行，不整文件读入。"""
+    import os
+    f.seek(0, os.SEEK_END)
+    pos = f.tell()
+    buf = b""
+    while pos > 0:
+        size = min(block_size, pos)
+        pos -= size
+        f.seek(pos)
+        buf = f.read(size) + buf
+        parts = buf.split(b"\n")
+        buf = parts[0]
+        for line in reversed(parts[1:]):
+            yield line
+    if buf:
+        yield buf
+
+
 def _group_error_log_entries(entries: list) -> list:
     """同指纹条目合并成一行，保持首次出现顺序。
 
@@ -994,18 +1041,22 @@ def _group_error_log_entries(entries: list) -> list:
                _errlog_fingerprint(entry.get("message", "")))
         group = groups.get(key)
         ts = str(entry.get("ts") or "")
+        cur_epoch = _errlog_ts_epoch(ts)
         if group is None:
             if len(groups) >= _ERRLOG_MAX_GROUPS:
                 sequence.append(entry)
                 continue
-            groups[key] = {"entry": entry, "count": 1, "first_ts": ts, "last_ts": ts}
+            groups[key] = {"entry": entry, "count": 1, "first_ts": ts, "last_ts": ts,
+                           "first_epoch": cur_epoch, "last_epoch": cur_epoch}
             sequence.append(key)
             continue
         group["count"] += 1
-        if ts:
-            if not group["first_ts"] or ts < group["first_ts"]:
+        if cur_epoch is not None:
+            if group["first_epoch"] is None or cur_epoch < group["first_epoch"]:
+                group["first_epoch"] = cur_epoch
                 group["first_ts"] = ts
-            if not group["last_ts"] or ts > group["last_ts"]:
+            if group["last_epoch"] is None or cur_epoch > group["last_epoch"]:
+                group["last_epoch"] = cur_epoch
                 group["last_ts"] = ts
     grouped = []
     for item in sequence:
@@ -1035,10 +1086,11 @@ def _collect_error_logs(limit: int = 100, level: str = "", repo: str = "", user_
     from src.kernel.config import LOG_DIR
 
     allowed_levels = {"ERROR", "WARNING"}
-    if level and level.upper() in allowed_levels:
-        allowed_levels = {level.upper()}
-
-    _collect_cap = min(max(int(limit), 1) * _ERRLOG_COLLECT_FACTOR, _ERRLOG_COLLECT_MAX)
+    _level_q = (level or "").strip().upper()
+    if _level_q == "WARN":
+        _level_q = "WARNING"
+    if _level_q in allowed_levels:
+        allowed_levels = {_level_q}
 
     _repo_filter = ""
     _repo_filter_list = []
@@ -1048,8 +1100,19 @@ def _collect_error_logs(limit: int = 100, level: str = "", repo: str = "", user_
         _repo_filter_list = repo_key_candidates(_base)
         _repo_filter = _repo_filter_list[0]
 
-    entries = []
+    sources = []
+    warnings = []
+    collected = []
     files_read = []
+
+    _re_json = _re.compile(r'^\s*\{.*\}\s*$')
+    _re_text = _re.compile(
+        r'(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}[.\dZ]*)\s*[-_]\s*'
+        r'(ERROR|WARNING|WARN)\s*[-_]\s*'
+        r'(\S+)\s*[-_]\s*(.*)',
+        _re.IGNORECASE
+    )
+    _re_simple = _re.compile(r'^(ERROR|WARNING|WARN)[:\s]+(.+)', _re.IGNORECASE)
 
     def _match_repo(entry):
         if not _repo_filter_list:
@@ -1077,29 +1140,6 @@ def _collect_error_logs(limit: int = 100, level: str = "", repo: str = "", user_
             return True
         return False
 
-    def _parse_json_log(filepath):
-        nonlocal entries
-        if not os.path.exists(filepath):
-            return
-        files_read.append(filepath)
-        try:
-            with open(filepath, "r", encoding="utf-8", errors="replace") as f:
-                lines = f.readlines()
-            for line in reversed(lines):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    entry = _json.loads(line)
-                    if entry.get("level", "") in allowed_levels and _match_repo(entry) and _match_user(entry) and not _is_http_noise(entry):
-                        entries.append(entry)
-                        if len(entries) >= _collect_cap:
-                            return
-                except (_json.JSONDecodeError, ValueError):
-                    continue
-        except Exception:
-            pass
-
     def _is_http_noise(entry):
         msg = entry.get("message", "")
         path = entry.get("path", "")
@@ -1112,92 +1152,117 @@ def _collect_error_logs(limit: int = 100, level: str = "", repo: str = "", user_
             return True
         return False
 
-    def _parse_text_log(filepath):
-        nonlocal entries
-        if not os.path.exists(filepath):
-            return
-        files_read.append(filepath)
-        _re_json = _re.compile(r'^\s*\{.*\}\s*$')
-        _re_text = _re.compile(
-            r'(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}[.\dZ]*)\s*[-_]\s*'
-            r'(ERROR|WARNING|WARN)\s*[-_]\s*'
-            r'(\S+)\s*[-_]\s*(.*)',
-            _re.IGNORECASE
-        )
-        _re_simple = _re.compile(r'^(ERROR|WARNING|WARN)[:\s]+(.+)', _re.IGNORECASE)
-        try:
-            with open(filepath, "r", encoding="utf-8", errors="replace") as f:
-                lines = f.readlines()
-            for line in reversed(lines):
-                line = line.strip()
-                if not line:
-                    continue
-                if _re_json.match(line):
-                    try:
-                        entry = _json.loads(line)
-                        if entry.get("level", "") in allowed_levels and _match_repo(entry) and _match_user(entry) and not _is_http_noise(entry):
-                            entries.append(entry)
-                            if len(entries) >= _collect_cap:
-                                return
-                    except Exception:
-                        pass
-                    continue
-                m = _re_text.match(line)
-                if m:
-                    lvl = m.group(2).upper()
-                    if lvl == "WARN":
-                        lvl = "WARNING"
-                    if lvl in allowed_levels:
-                        _e = {"ts": m.group(1), "level": lvl,
-                            "component": m.group(3), "request_id": "-",
-                            "message": m.group(4)[:500]}
-                        if _match_repo(_e) and _match_user(_e) and not _is_http_noise(_e):
-                            entries.append(_e)
-                            if len(entries) >= _collect_cap:
-                                return
-                    continue
-                m2 = _re_simple.match(line)
-                if m2:
-                    lvl = m2.group(1).upper()
-                    if lvl == "WARN":
-                        lvl = "WARNING"
-                    if lvl in allowed_levels:
-                        _e = {"ts": "", "level": lvl, "component": "",
-                            "request_id": "-", "message": m2.group(2)[:500]}
-                        if _match_repo(_e) and _match_user(_e) and not _is_http_noise(_e):
-                            entries.append(_e)
-                        if len(entries) >= _collect_cap:
-                            return
-        except Exception:
-            pass
+    def _norm_level(raw):
+        lvl = str(raw or "").strip().upper()
+        if lvl == "WARN":
+            lvl = "WARNING"
+        return lvl
 
-    _parse_json_log(os.path.join(LOG_DIR, "devops-bot.log"))
+    def _normalize_entry(entry, default_source):
+        if not isinstance(entry, dict):
+            return None
+        e = dict(entry)
+        e["level"] = _norm_level(e.get("level", ""))
+        if "source" not in e:
+            e["source"] = e.get("worker_name") or default_source
+        return e
+
+    def _parse_json_line(line, default_source):
+        try:
+            parsed = _json.loads(line)
+        except (_json.JSONDecodeError, ValueError):
+            return None
+        return _normalize_entry(parsed, default_source)
+
+    def _parse_text_line(line, default_source):
+        if _re_json.match(line):
+            return _parse_json_line(line, default_source)
+        m = _re_text.match(line)
+        if m:
+            return {"ts": m.group(1), "level": _norm_level(m.group(2)),
+                    "component": m.group(3), "request_id": "-",
+                    "message": m.group(4)[:500], "source": default_source}
+        m2 = _re_simple.match(line)
+        if m2:
+            return {"ts": "", "level": _norm_level(m2.group(1)), "component": "",
+                    "request_id": "-", "message": m2.group(2)[:500],
+                    "source": default_source}
+        return None
+
+    def _read_source(filepath, kind):
+        meta = {"path": filepath, "kind": kind, "present": False, "readable": False,
+                "entries_read": 0, "truncated": False}
+        sources.append(meta)
+        if not os.path.exists(filepath):
+            warnings.append(f"日志来源缺失: {filepath}")
+            return []
+        meta["present"] = True
+        files_read.append(filepath)
+        out = []
+        truncated = False
+        try:
+            with open(filepath, "rb") as f:
+                for raw_line in _iter_lines_reverse(f):
+                    line = raw_line.decode("utf-8", "replace").strip()
+                    if not line:
+                        continue
+                    if kind == "json":
+                        entry = _parse_json_line(line, "主控")
+                    else:
+                        entry = _parse_text_line(line, "主控")
+                    if entry is None:
+                        continue
+                    if len(out) >= _ERRLOG_COLLECT_MAX:
+                        truncated = True
+                        break
+                    out.append(entry)
+        except Exception:
+            warnings.append(f"日志来源不可读: {filepath}")
+            return []
+        meta["readable"] = True
+        meta["entries_read"] = len(out)
+        meta["truncated"] = truncated
+        if truncated:
+            warnings.append(f"日志来源触顶截断({_ERRLOG_COLLECT_MAX}): {filepath}")
+        return out
+
+    new_log = os.path.join(LOG_DIR, "devops-bot.log")
+    collected.extend(_read_source(new_log, "json"))
+    for rotated in sorted(_glob.glob(new_log + ".*"), reverse=True):
+        collected.extend(_read_source(rotated, "json"))
 
     old_log_dir = os.path.dirname(LOG_DIR)
-    _parse_text_log(os.path.join(old_log_dir, "devops-bot.log"))
-    for rotated in sorted(_glob.glob(os.path.join(old_log_dir, "devops-bot.log.*")), reverse=True):
-        if len(entries) >= _collect_cap:
-            break
-        _parse_text_log(rotated)
+    old_log = os.path.join(old_log_dir, "devops-bot.log")
+    collected.extend(_read_source(old_log, "text"))
+    for rotated in sorted(_glob.glob(old_log + ".*"), reverse=True):
+        collected.extend(_read_source(rotated, "text"))
 
     _worker_dir = os.path.join(LOG_DIR, "workers")
     for _wf in sorted(_glob.glob(os.path.join(_worker_dir, "*.log")), reverse=True):
-        if len(entries) >= _collect_cap:
-            break
-        _parse_json_log(_wf)
+        collected.extend(_read_source(_wf, "json"))
 
-    for e in entries:
-        if "source" not in e:
-            e["source"] = e.get("worker_name") or "主控"
+    filtered = []
+    for e in collected:
+        if e.get("level", "") not in allowed_levels:
+            continue
+        if not _match_repo(e) or not _match_user(e):
+            continue
+        if _is_http_noise(e):
+            continue
+        if source and e.get("source") != source and not (source == "主控" and e.get("source") == "主控"):
+            continue
+        filtered.append(e)
 
-    if source:
-        entries = [e for e in entries if e.get("source") == source or (source == "主控" and (e.get("source") == "主控"))]
+    with_ts = [e for e in filtered if str(e.get("ts") or "")]
+    without_ts = [e for e in filtered if not str(e.get("ts") or "")]
+    with_ts.sort(key=_errlog_ts_sort_value, reverse=True)
+    entries = with_ts + without_ts
 
     raw_count = len(entries)
     entries = _group_error_log_entries(entries)[:limit]
 
     return {"entries": entries, "files": files_read, "count": len(entries),
-            "raw_count": raw_count}
+            "raw_count": raw_count, "sources": sources, "warnings": warnings}
 
 @router.get("/ops/timeline", operation_id="dashboard_ops_timeline")
 async def get_ops_timeline(repo: str = "", user: dict = Depends(require_org_member)):
