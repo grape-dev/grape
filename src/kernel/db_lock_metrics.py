@@ -396,6 +396,7 @@ _HOLD_MAX_REPORTED: dict[str, float] = {}
 _HOLD_MAX_REPORTED_LOCK = threading.Lock()
 _STACK_LINE_MAX = 200
 _STACK_FRAMES = 12
+_MODULE_FILE = os.path.abspath(__file__)
 
 
 def _report_fork_under_lock() -> None:
@@ -834,6 +835,8 @@ class TrackedRLock:
                 owners.append(owner)
                 st["depth"] = len(locks)
                 first = st["depth"] == 1
+        if first and hold_max_s() > 0:
+            st["acquire_stack"] = _sampled_acquire_stack()
         if waited >= _SLOW_WAIT_S:
             try:
                 _log().warning(
@@ -1020,7 +1023,9 @@ class TrackedRLock:
                          if (now - ts) >= max(dedup_s, 60.0)]
                 for key in stale:
                     _HOLD_MAX_REPORTED.pop(key, None)
-            stack = _sampled_holder_stack(st.get("tid")) if sample else []
+            stack = ((st.get("acquire_stack")
+                      or _sampled_acquire_stack(st.get("tid")))
+                     if sample else [])
             try:
                 _log().error(
                     "db_lock hold max exceeded: held=%.2fs limit=%.2fs owner=%s "
@@ -1158,9 +1163,26 @@ def _truncate_stack(stack: list[str], *, frames: int = _STACK_FRAMES,
     return out
 
 
-def _sampled_holder_stack(tid: Any) -> list[str]:
-    """当前线程栈（截断后），供超预算 ERROR 附带持有点栈线索。"""
-    return _truncate_stack(_holder_stack(tid, limit=_STACK_FRAMES))
+def _sampled_acquire_stack(tid: Any = None) -> list[str]:
+    """指定线程（默认当前线程）的业务栈，剔除本模块自身的埋点/采样帧（Issue #7078）。
+
+    采样发生在锁获取处：此刻线程停在 ``acquire`` 链上，若不剔除本文件的帧，栈尾
+    会全是埋点函数本身；剔除后栈尾即真正调用 ``with lock:`` 的业务代码。
+    """
+    if tid is None:
+        tid = threading.get_ident()
+    try:
+        frame = sys._current_frames().get(int(tid))
+    except Exception:
+        frame = None
+    if frame is None:
+        return ["<holder-frame-unavailable>"]
+    try:
+        summaries = [s for s in traceback.extract_stack(frame)
+                     if os.path.abspath(s.filename) != _MODULE_FILE]
+        return _truncate_stack(traceback.format_list(summaries), frames=_STACK_FRAMES)
+    except Exception as _e:
+        return [f"<stack-dump-failed: {_e}>"]
 
 
 def last_hold_snapshot() -> dict | None:
