@@ -1340,6 +1340,20 @@ OBS_ROLLUP_AVAILABLE = Gauge(
     registry=registry,
 )
 
+OBS_ROLLUP_USAGE_FETCH_SECONDS = Histogram(
+    "obs_rollup_usage_fetch_duration_seconds",
+    "Time spent reading obs_llm_usage rows for one rollup fetch, by resolution.",
+    ["resolution"],
+    registry=registry,
+)
+
+OBS_ROLLUP_USAGE_FETCH_ROWS = Counter(
+    "obs_rollup_usage_fetch_rows",
+    "Rows returned by rollup fetches of obs_llm_usage, by resolution.",
+    ["resolution"],
+    registry=registry,
+)
+
 
 def collect_rollup_metrics():
     try:
