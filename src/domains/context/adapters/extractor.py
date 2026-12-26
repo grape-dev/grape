@@ -9,7 +9,18 @@ import urllib.error
 import urllib.request
 from typing import Optional
 
+from ..core.ports import ExtractorNotConfigured
+
 log = logging.getLogger("devops-bot")
+_warned_unconfigured = False
+
+
+def _warn_unconfigured_once() -> None:
+    global _warned_unconfigured
+    if _warned_unconfigured:
+        return
+    _warned_unconfigured = True
+    log.warning("context extractor is not configured: LLM_BASE_URL and LLM_MODEL are required")
 
 
 _PROMPT = (
@@ -118,7 +129,9 @@ class LLMExtractor:
         base_url = _base_url()
         model = _model()
         if not base_url or not model:
-            return None
+            _warn_unconfigured_once()
+            raise ExtractorNotConfigured(
+                "context extractor requires LLM_BASE_URL and LLM_MODEL")
         markdown = str(snapshot.get("markdown") or "")[:_max_snapshot_chars()]
         payload = {
             "model": model,

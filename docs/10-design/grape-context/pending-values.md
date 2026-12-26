@@ -30,6 +30,27 @@ measurement is recorded with it.
 | `scheduler_max_jobs` | 16 | `GRAPE_CONTEXT_MAX_JOBS` | Provisional batch cap | Due-work backlog per scan round and safe batch throughput |
 | `retry_backoff_base` / `retry_backoff_cap` | 2 s base, 300 s cap | `GRAPE_CONTEXT_RETRY_BACKOFF_CAP_SECONDS` | Provisional backoff | Failure recovery-time distribution for source/extractor retries |
 | `policy_cache_max` | 1024 entries | `GRAPE_CONTEXT_POLICY_CACHE_MAX` | Provisional cache cap | Active principal/repo decision concurrency |
+| `search_key_overfetch` | 2 | `GRAPE_CONTEXT_SEARCH_KEY_OVERFETCH` | Provisional overfetch | Ratio of filtered results needed when visibility/redaction hides hits |
+| `search_content_overfetch` | 4 | `GRAPE_CONTEXT_SEARCH_CONTENT_OVERFETCH` | Provisional overfetch | Term-match candidate ratio before readability filtering |
+| `search_expand_hops` | 1 | `GRAPE_CONTEXT_SEARCH_EXPAND_HOPS` | Provisional expansion | Token expansion depth and cost per search |
+| `search_expand_terms` | 8 | `GRAPE_CONTEXT_SEARCH_EXPAND_TERMS` | Provisional expansion | Activated term budget per expansion hop |
+| `search_term_limit` | 16 | `GRAPE_CONTEXT_SEARCH_TERM_LIMIT` | Provisional query-term cap | Query term length distribution and recall impact of truncating terms |
+| `search_expand_seed_artifacts` | 4 | `GRAPE_CONTEXT_SEARCH_EXPAND_SEED_ARTIFACTS` | Provisional seed count | Expansion recall gain and latency cost per seed artifact count |
+| `search_candidate_multiplier` / `search_candidate_floor` | 4x / 64 | `GRAPE_CONTEXT_SEARCH_CANDIDATE_MULTIPLIER` / `GRAPE_CONTEXT_SEARCH_CANDIDATE_FLOOR` | Provisional candidate cap | Recall loss from bounded SQL candidates vs. query latency at 50 tps and <200 ms |
+| `expand_candidate_multiplier` / `expand_candidate_floor` | 8x / 32 | `GRAPE_CONTEXT_SEARCH_EXPAND_CANDIDATE_MULTIPLIER` / `GRAPE_CONTEXT_SEARCH_EXPAND_CANDIDATE_FLOOR` | Provisional expansion candidate cap | Expanded-term recall vs. expansion query cost |
+| `search_term_count_limit` | 2000 | `GRAPE_CONTEXT_SEARCH_TERM_COUNT_LIMIT` | Provisional per-document term cap | Distinct term count distribution per document and index coverage |
+| `TERM_MAX_CHARS` | 64 | none | Schema-bound token cap matching `term VARCHAR(64)` | Query term length distribution; changing requires term column and reindex review |
+| `bm25_k1` | 1.2 | `GRAPE_CONTEXT_BM25_K1` | Provisional ranker | Term-frequency saturation on real context queries |
+| `bm25_b` | 0.75 | `GRAPE_CONTEXT_BM25_B` | Provisional ranker | Document-length normalization on real context queries |
+| `maintenance_interval` | 3600 s | `GRAPE_CONTEXT_MAINTENANCE_INTERVAL_SECONDS` | Provisional interval | Retention purge cadence vs. table growth |
+| `scan_budget_seconds` | 30 s | `GRAPE_CONTEXT_SCAN_BUDGET_SECONDS` | Provisional bound | Scan latency budget versus backlog drain time |
+| `sql_chunk_size` | 200 | `GRAPE_CONTEXT_SQL_CHUNK_SIZE` | Provisional chunk bound | SQLite/MySQL `IN (...)` parameter limits and batch query latency; 200 stays below the common SQLite/MySQL placeholder caps |
+
+## Pending design decisions
+
+| Item | Current state | Decision needed |
+|---|---|---|
+| `t_context_search_term` / `t_context_search_doc` partition and archival | Search index rows are content-addressed, derived data shared across versions and scopes; maintenance purges rows whose content hash has no artifact/staged/citation reference; rows can be rebuilt from content | Measure corpus row growth and search latency before choosing a partition key or archival strategy; any future move to separate storage or database FTS keeps the content-addressed rebuild path |
 
 ## Other pending values
 

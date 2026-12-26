@@ -27,12 +27,20 @@ def _lease_seconds_default() -> float:
         return 60.0
 
 
+def _maintenance_interval_default() -> float:
+    try:
+        return max(1.0, float(os.environ.get("GRAPE_CONTEXT_MAINTENANCE_INTERVAL_SECONDS", "3600") or 3600))
+    except ValueError:
+        return 3600.0
+
+
 class ContextScheduler:
     def __init__(self, service=None, *, max_jobs: int | None = None,
                  lease_seconds: float | None = None) -> None:
         self.service = service
         self.max_jobs = int(max_jobs) if max_jobs is not None else _max_jobs_default()
         self.lease_seconds = float(lease_seconds) if lease_seconds is not None else _lease_seconds_default()
+        self.maintenance_interval = _maintenance_interval_default()
         self._last_maintenance = 0.0
 
     def _service(self):
@@ -59,7 +67,7 @@ class ContextScheduler:
         published = service.publish_ready_jobs(limit=self.max_jobs)
         now = time.time()
         purged = {}
-        if now - self._last_maintenance > 3600:
+        if now - self._last_maintenance > self.maintenance_interval:
             purged = service.maintenance()
             self._last_maintenance = now
         return {

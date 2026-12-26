@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from typing import Iterable, Optional
 
 from .models import (
@@ -129,7 +130,7 @@ def allowed_claim_transition(current: ClaimState, target: ClaimState) -> bool:
 
 def update_claim_state(manifest: Manifest, claim_id: str, state: ClaimState) -> Manifest:
     claims = tuple(
-        Claim(id=claim.id, state=state, evidence=claim.evidence)
+        replace(claim, state=state)
         if claim.id == claim_id and allowed_claim_transition(claim.state, state)
         else claim
         for claim in manifest.claims
@@ -344,6 +345,7 @@ def canonical_manifest(manifest: Manifest) -> str:
                 "id": claim.id,
                 "state": claim.state.value,
                 "evidence": list(claim.evidence),
+                "unit_key": claim.unit_key,
             }
             for claim in sorted(manifest.claims, key=lambda c: c.id)
         ],
@@ -421,7 +423,7 @@ def contribution_from_plan(plan, staged: dict[tuple[str, str], str]) -> Producti
         for citation in record.citations:
             citations[citation.id] = citation
         for claim in record.claims:
-            claims[claim.id] = claim
+            claims[claim.id] = claim if claim.unit_key else replace(claim, unit_key=record.unit_key)
         for draft in record.contents:
             content_hash_value = staged.get((record.unit_key, draft.role))
             if content_hash_value is None:

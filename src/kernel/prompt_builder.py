@@ -1908,7 +1908,9 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
             f"Repository context scope: repo:{repo_key}\n"
             "Published context is available through the HTTP context API "
             "(POST /api/context/resolve, GET /api/context/read, GET /api/context/search, "
-            "GET /api/context/materialize). Context is read through the API, not files."
+            "GET /api/context/materialize). Call POST /api/context/resolve once at task start "
+            "and pass the returned current_version on subsequent read/search/materialize calls. "
+            "Context is read through the API, not files."
         )
     parts.append(_build_output_contract(_rk, has_soul=bool(_soul_text)))
     if _soul_text:

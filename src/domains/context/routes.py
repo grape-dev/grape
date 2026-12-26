@@ -78,9 +78,7 @@ def _envelope(request: Request, user: dict, scope: str, purpose: str, clearance:
     if not scope:
         raise HTTPException(400, detail={"code": 400, "error_code": "SCOPE_REQUIRED"})
     service = _service(request)
-    policy = getattr(service, "policy", None)
-    resolver = getattr(policy, "resolve_clearance", None)
-    visibility = resolver(user, scope, requested) if callable(resolver) else requested
+    visibility = service.policy.resolve_clearance(user, scope, requested)
     return Envelope(principal=principal, scope=scope, purpose=purpose or "", clearance=visibility)
 
 
@@ -243,6 +241,7 @@ def _claim_from_dict(data: dict):
         id=str(data["id"]),
         state=ClaimState(str(data.get("state", "active"))),
         evidence=tuple(str(x) for x in (data.get("evidence") or ())),
+        unit_key=str(data.get("unit_key") or ""),
     )
 
 
@@ -319,7 +318,11 @@ def ceiling(body: CeilingBody, request: Request, user: dict = Depends(get_curren
         value = Visibility(body.ceiling)
     except ValueError as exc:
         raise HTTPException(400, detail={"code": 400, "error_code": "INVALID_CEILING"}) from exc
-    if not service.set_ceiling(env, value):
+    try:
+        changed = service.set_ceiling(env, value)
+    except Exception as exc:
+        raise _error(exc) from exc
+    if not changed:
         raise HTTPException(403, detail={"code": 403, "error_code": "CONTEXT_DENIED"})
     return {"scope": body.scope, "ceiling": value.value}
 
@@ -342,12 +345,10 @@ def read(
         if state is None or state.current_version is None:
             raise HTTPException(404, detail={"code": 404, "error_code": "CONTEXT_NOT_FOUND"})
         version = state.current_version
-    artifact = service.read(env, int(version), unit_key, role)
-    if artifact is None:
+    result = service.read_with_content(env, int(version), unit_key, role)
+    if result is None:
         raise HTTPException(404, detail={"code": 404, "error_code": "CONTEXT_NOT_FOUND"})
-    data = service.materialize(env, int(version), unit_key, role, artifact.content_hash)
-    if data is None:
-        raise HTTPException(404, detail={"code": 404, "error_code": "CONTEXT_NOT_FOUND"})
+    artifact, data = result
     try:
         content = data.decode("utf-8")
     except UnicodeDecodeError:

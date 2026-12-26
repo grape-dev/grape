@@ -621,6 +621,7 @@ _NEW_TABLES.extend(OBS_TRACK_DDL_LIST)
 from src.domains.mgmt.schema_ddl import _CONTEXT_DDL, _CONTEXT_INDEXES  # noqa: E402
 _CONTEXT_TABLE_NAMES = (
     "t_context_scope", "t_context_version", "t_context_artifact", "t_context_content",
+    "t_context_search_term", "t_context_search_doc",
     "t_context_claim", "t_context_citation", "t_context_edge", "t_context_idem",
     "t_context_approval", "t_context_redaction", "t_context_audit", "t_context_access",
     "t_context_staged",
