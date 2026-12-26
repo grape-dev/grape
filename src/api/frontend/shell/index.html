@@ -456,7 +456,7 @@ function _toggleAppLang(){
 <script src="/static/js/vendor/faro-web-sdk.iife.js?v=1" defer></script><!-- Faro RUM（vendored，上报走 /faro/collect 反代，端点常量见 faro.js；线上旧产物 /api/faro/collect 由后端双前缀兼容；服务端未配 GRAPE_FARO_UPSTREAM 时整块移除，见 frontend_flags.apply_faro_toggle） -->
 <script src="/static/js/vendor/faro-web-tracing.iife.js?v=1" defer></script><!-- Faro 追踪（fetch 注入 traceparent，前后端 trace 关联） -->
 <script src="/static/js/faro.js?v=10" defer></script><!-- Faro 初始化（在 app.js 之前，尽早捕获异常/日志） -->
-<script src="/static/js/api.js?v=46" defer></script>
+<script src="/static/js/api.js?v=47" defer></script>
 <script src="/static/js/pwd-blocklist.js?v=3" defer></script><!-- 改密/设密预检消费（复核 #3） -->
 <script src="/static/js/worker-name.js?v=2" defer></script><!-- worker 显示名统一取值（Issue #701：rc.name 唯一来源 + 空名占位） -->
 <script type="module" src="/static-vue/viewjs/dashboard-view.js?v=69e025e1"></script>
@@ -483,7 +483,7 @@ function _toggleAppLang(){
 <script src="/static/js/platform-icons.js?v=3" defer></script><!-- 平台图标卡派生（D109 解耦：不写死 gitcode/github） -->
 <script src="/static/js/repo-search.js?v=1" defer></script><!-- Issue #4962：仓库名称搜索唯一匹配实现（侧边栏/工作台/服务端同口径），见 window.grapeRepoMatchesQuery -->
 <script src="/static/js/workbench-navigation.js?v=19" defer></script>
-<script src="/static/js/app.js?v=398" defer></script>
+<script src="/static/js/app.js?v=399" defer></script>
 <script type="module" src="/static-vue/viewjs/login-view.js?v=d2bee52d"></script>
 <script type="module" src="/static-vue/viewjs/onboarding-view.js?v=fee2b301"></script><script src="/static/js/auto-recovery.js?v=2" defer></script>
 <!-- Help Drawer -->

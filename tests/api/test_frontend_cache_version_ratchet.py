@@ -22,9 +22,9 @@ FROZEN = {
         '.min.css': '1',
         '.min.js': '1',
         'all-views.css': '491',
-        'api.js': '46',
+        'api.js': '47',
         'app.css': '27',
-        'app.js': '398',
+        'app.js': '399',
         'auth.css': '1',
         'auto-recovery.js': '2',
         'browser-check.js': '1',
@@ -54,14 +54,14 @@ FROZEN = {
         'tokens.css': '10',
     },
     'register.html': {
-        'api.js': '46',
+        'api.js': '47',
         'app.css': '27',
         'auth.css': '1',
         'auth.js': '8',
         'pwd-blocklist.js': '3',
     },
     'forgot.html': {
-        'api.js': '46',
+        'api.js': '47',
         'app.css': '27',
         'auth.css': '1',
         'auth.js': '8',
@@ -196,7 +196,7 @@ def _all_views_fingerprint() -> str:
 # app.js 是壳页最后一块「整数计数」键：内容一改就必须抬号，否则同号 URL 会命中旧
 # 缓存（工作台收不到切仓事件、提示不刷新）——与 #7036 要治的「同号下发两份」同一类。
 # 这里按（版本, 内容指纹）配对钉住，改内容不抬号即红。
-APP_JS = ('398', 'a33fad3422f594ec')
+APP_JS = ('399', '0a99fe7a9cc62f76')
 
 def _app_js_fingerprint() -> str:
     import hashlib
