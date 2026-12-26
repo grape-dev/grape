@@ -109,6 +109,7 @@ FAULT_CLASS_INFRA = "infra_dependency"
 FAULT_CLASS_VALIDATION = "validation_failure"
 
 REASON_CODE_SCHEMA_MISSING = "schema-missing"
+REASON_CODE_DB_UNAVAILABLE = "db-unavailable"
 REASON_CODE_DEPENDENCY_UNAVAILABLE = "dependency-unavailable"
 REASON_CODE_RUNTIME_ERROR = "runtime-error"
 REASON_CODE_LOCK_STORE_READONLY = "lock_store_readonly"
@@ -145,11 +146,25 @@ def _schema_missing_hint(tables=None) -> str:
         "修复前推送一律阻断，没有放行开关。")
 
 
+def _is_db_operational_error(exc: Exception) -> bool:
+    if _is_missing_schema(exc) or _is_lock_store_readonly(exc):
+        return False
+    return any(cls.__name__ == "OperationalError" for cls in type(exc).__mro__)
+
+
+def _db_unavailable_message() -> str:
+    return ("分支守卫无法完成校验：worker 运行库访问失败（OperationalError，非缺表）；"
+            "该故障与端口未绑定无关，请检查 worker 运行库连接/权限后重试；"
+            "本次推送默认阻断（fail-closed）。")
+
+
 def _state_error_code(exc: Exception) -> str:
     if _is_lock_store_readonly(exc):
         return REASON_CODE_LOCK_STORE_READONLY
     if _is_missing_schema(exc):
         return REASON_CODE_SCHEMA_MISSING
+    if _is_db_operational_error(exc):
+        return REASON_CODE_DB_UNAVAILABLE
     if isinstance(exc, ImportError) or _unverified_port_name(exc):
         return REASON_CODE_DEPENDENCY_UNAVAILABLE
     return REASON_CODE_RUNTIME_ERROR
@@ -630,6 +645,19 @@ def _schema_missing_lease(repo_key: str, head_branch: str, key: str,
     return res
 
 
+def _db_unavailable_lease(repo_key: str, head_branch: str, key: str,
+                          holder: str | None, exc: Exception) -> dict:
+    res = _blocked_guard_result(
+        REASON_CODE_DB_UNAVAILABLE, "guard_state_unavailable",
+        _db_unavailable_message(),
+        exception_type=exc.__class__.__name__)
+    res.update({"lock_key": key, "holder": holder})
+    _audit_guard_blocked(REASON_CODE_DB_UNAVAILABLE, str(exc),
+                         exc.__class__.__name__, stage="acquire",
+                         repo_key=repo_key, head_branch=head_branch)
+    return res
+
+
 def _acquire_exception_lease(repo_key: str, head_branch: str, key: str,
                              holder: str | None, expected_remote_sha: str | None,
                              exc: Exception) -> dict | None:
@@ -643,6 +671,10 @@ def _acquire_exception_lease(repo_key: str, head_branch: str, key: str,
         _guard_stage_failed(
             "acquire", f"branch guard lease acquire schema missing {key}: {exc}")
         return _schema_missing_lease(repo_key, head_branch, key, holder, exc)
+    if _is_db_operational_error(exc):
+        _guard_stage_failed(
+            "acquire", f"branch guard lease acquire db unavailable {key}: {exc}")
+        return _db_unavailable_lease(repo_key, head_branch, key, holder, exc)
     return None
 
 
@@ -754,6 +786,8 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
         if e.reason_code == REASON_CODE_SCHEMA_MISSING:
             _tables = _missing_schema_tables(e)
             _msg += f"；{_schema_missing_hint(_tables)}"
+        elif e.reason_code == REASON_CODE_DB_UNAVAILABLE:
+            _msg = _db_unavailable_message()
         res = _blocked_guard_result(
             e.reason_code, "guard_state_unavailable", _msg,
             exception_type=e.exception_type, degraded=bool(
@@ -875,6 +909,8 @@ def _check_state_unavailable(exc: BranchGuardStateError, repo_key: str,
            "无法完成租约/漂移校验，推送已阻断")
     if tables or exc.reason_code == REASON_CODE_SCHEMA_MISSING:
         msg += f"；{_schema_missing_hint(tables)}"
+    elif exc.reason_code == REASON_CODE_DB_UNAVAILABLE:
+        msg = _db_unavailable_message()
     verdict = _blocked_guard_result(
         exc.reason_code, "guard_state_unavailable",
         msg,
@@ -1406,7 +1442,8 @@ def guarded_push(repo_key: str, head_branch: str, wt_dir: str, token: str = "",
         _block(log_msg, pre.get("message") or "push blocked",
                code=pre.get("code") or ERR_CODE_VERIFICATION_FAILED)
         if pre.get("reason_code") in (
-                REASON_CODE_SCHEMA_MISSING, REASON_CODE_LOCK_STORE_READONLY,
+                REASON_CODE_SCHEMA_MISSING, REASON_CODE_DB_UNAVAILABLE,
+                REASON_CODE_LOCK_STORE_READONLY,
                 REASON_CODE_DEPENDENCY_UNAVAILABLE, REASON_CODE_RUNTIME_ERROR):
             _audit_guard_blocked(
                 pre.get("reason_code"), pre.get("message") or log_msg,
@@ -1955,6 +1992,8 @@ def _fail_closed(reason: str, user_hint: str,
         if tables:
             alert["missing_tables"] = tables
         repair_hint = _schema_missing_hint(tables)
+    elif alert["reason_code"] == REASON_CODE_DB_UNAVAILABLE:
+        repair_hint = _db_unavailable_message()
     exc_field = (f"，exception_type={alert['exception_type']}"
                  if alert["exception_type"] else "")
     tables_field = (f"，tables={','.join(alert['missing_tables'])}"
@@ -1980,6 +2019,8 @@ def _reason_code_for_exception(exc: Exception | None) -> str:
             return REASON_CODE_LOCK_STORE_READONLY
         if _is_missing_schema(exc):
             return REASON_CODE_SCHEMA_MISSING
+        if _is_db_operational_error(exc):
+            return REASON_CODE_DB_UNAVAILABLE
         if _unverified_port_name(exc):
             return REASON_CODE_DEPENDENCY_UNAVAILABLE
     return REASON_CODE_RUNTIME_ERROR
@@ -2345,7 +2386,9 @@ def hook_main(argv: list | None = None) -> int:
                     _ensure_guard_ports_bound()
                 port_name = _unverified_port_name(e)
                 user_hint = ("分支守卫无法完成校验（依赖/缺表/运行异常），推送已阻断")
-                if code == REASON_CODE_DEPENDENCY_UNAVAILABLE and port_name:
+                if code == REASON_CODE_DB_UNAVAILABLE:
+                    user_hint = _db_unavailable_message() + "\n推送已阻断"
+                elif code == REASON_CODE_DEPENDENCY_UNAVAILABLE and port_name:
                     user_hint = _unverified_message(port_name) + "\n推送已阻断"
                 _fail_closed(
                     f"branch guard hook failed {e.__class__.__name__}: {e}",
@@ -2501,7 +2544,8 @@ def _hook_main(argv: list | None = None) -> int:
             if not lease.get("ok"):
                 reason_code = lease.get("reason_code", "")
                 if reason_code in (
-                        REASON_CODE_SCHEMA_MISSING, REASON_CODE_DEPENDENCY_UNAVAILABLE,
+                        REASON_CODE_SCHEMA_MISSING, REASON_CODE_DB_UNAVAILABLE,
+                        REASON_CODE_DEPENDENCY_UNAVAILABLE,
                         REASON_CODE_RUNTIME_ERROR):
                     _fail_closed(
                         f"branch lease rejected {repo_key}:{pushed}: "
@@ -2554,7 +2598,8 @@ def _hook_main(argv: list | None = None) -> int:
                 if verdict.get("reason") == "remote_drift":
                     log_msg += " " + _drift_log_fields(verdict)
                 if verdict.get("reason_code") in (
-                        REASON_CODE_SCHEMA_MISSING, REASON_CODE_LOCK_STORE_READONLY,
+                        REASON_CODE_SCHEMA_MISSING, REASON_CODE_DB_UNAVAILABLE,
+                        REASON_CODE_LOCK_STORE_READONLY,
                         REASON_CODE_DEPENDENCY_UNAVAILABLE, REASON_CODE_RUNTIME_ERROR):
                     _fail_closed(log_msg,
                                  verdict.get("message") or "push blocked",
