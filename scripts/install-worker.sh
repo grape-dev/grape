@@ -2360,9 +2360,6 @@ unset PYTHONPATH
 # Issue #4479：异版本 PYTHONHOME 会让 venv 解释器加载错标准库（SRE module mismatch）。
 unset PYTHONHOME
 export PATH="$INSTALL_DIR/.venv/bin:\$HOME/.opencode/bin:\$HOME/.local/bin:\$HOME/.local/npm-global/bin:\$HOME/.local/share/pnpm:/usr/local/go/bin:\$PATH"
-if [ -d /opt/pwsh ]; then
-  export PATH="\$PATH:/opt/pwsh"
-fi
 # 容器/无 systemd 的 root 回退路径同样会撞 agent.py 的 root 引擎守卫（exit 78）：
 # 按 euid 放行；非 root 安装不受影响（守卫只在 root 下生效）。
 if [ "\$(id -u)" = "0" ]; then export GRAPE_ALLOW_ROOT_ENGINE=1; fi
@@ -2370,6 +2367,9 @@ if [ "\$(id -u)" = "0" ]; then export GRAPE_ALLOW_ROOT_ENGINE=1; fi
 # 目录实例——模板脚本本就位于安装目录内，读侧脚本位置派生口径同效，双保险）。
 ${_FACT_EXPORT_LINE}
 set -a; . "$ENV_FILE"; set +a
+if [ -d "\${PWSH_HOME:-/opt/pwsh}" ]; then
+  export PATH="\$PATH:\${PWSH_HOME:-/opt/pwsh}"
+fi
 if [ -f "$INSTALL_DIR/scripts/pwsh_toolchain_probe.sh" ]; then
   . "$INSTALL_DIR/scripts/pwsh_toolchain_probe.sh"
   pwsh_toolchain_probe
