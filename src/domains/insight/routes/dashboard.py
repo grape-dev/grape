@@ -528,356 +528,425 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
             pass
 
 
+    _uname = user.get("username") or ""
+    _stale_cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+    today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    _probe_results = get_probe_results()
+
+    _task_status_rows: list = []
+    _issue_status_rows: list = []
+    _stuck_rows: list = []
+    _failed_rows: list = []
+    _task_by_source_rows: list = []
+    _worker_rows: list = []
+    _local_rts: list = []
+    _running_count_rows: list = []
+    _avg_duration_rows: list = []
+    _runtime_rows: list = []
+    _today_rows: list = []
+
     with db_lock:
         c = db.cursor()
-
-        task_status_counts = {"queued": 0, "dispatched": 0, "running": 0,
-                              "completed": 0, "failed": 0, "blocked": 0,
-                              "cancelled": 0}
         try:
-            for status, count in _rt_dash.dashboard_task_status_counts(_repo_params, _filter_org_id):
-                if status in task_status_counts:
-                    task_status_counts[status] = count
+            _task_status_rows = list(_rt_dash.dashboard_task_status_counts(
+                _repo_params, _filter_org_id))
         except Exception as _e:
             _note("tasks", _e)
-
-        issue_stats = {"total": 0, "completed": 0, "in_progress": 0,
-                       "failed": 0, "blocked": 0}
         try:
-            _issue_status_map = {}
-            for status, count in _rt_dash.dashboard_issue_latest_status_counts(
-                    _repo_params, _filter_org_id):
-                _issue_status_map[status] = count
-            issue_stats["total"] = sum(_issue_status_map.values())
-            issue_stats["completed"] = _issue_status_map.get("completed", 0)
-            issue_stats["blocked"] = _issue_status_map.get("blocked", 0)
-            issue_stats["failed"] = (_issue_status_map.get("failed", 0) +
-                                     issue_stats["blocked"])
-            issue_stats["in_progress"] = (_issue_status_map.get("running", 0) +
-                                          _issue_status_map.get("dispatched", 0) +
-                                          _issue_status_map.get("queued", 0))
+            _issue_status_rows = list(_rt_dash.dashboard_issue_latest_status_counts(
+                _repo_params, _filter_org_id))
         except Exception as _e:
             _note("tasks", _e)
-
-        in_progress = task_status_counts["dispatched"] + task_status_counts["running"]
-
-        stuck_tasks = []
         try:
-            for r in _rt_dash.dashboard_stuck_tasks(stuck_cutoff, _repo_params, _filter_org_id):
-                stuck_tasks.append({
-                    "id": r[0], "agent_type": r[1] or "", "runtime_id": r[2],
-                    "started_at": normalize_event_time(r[3]), "repo_key": r[4] or "",
-                    "issue_id": r[5] or "", "event_seq": r[6] or 0,
-                })
+            _stuck_rows = list(_rt_dash.dashboard_stuck_tasks(
+                stuck_cutoff, _repo_params, _filter_org_id))
         except Exception as _e:
             _note("tasks", _e)
-
-        failed_tasks = []
         try:
-            for r in _rt_dash.dashboard_failed_tasks(_repo_params, _filter_org_id):
-                import json as _json
-                _errors = []
-                try:
-                    _errors = _json.loads(r[10]) if r[10] else []
-                except Exception:
-                    _errors = [r[10]] if r[10] else []
-                _errors = _resolve_error_messages(_errors[:3])
-                _failure_info = parse_failure_info(r[11]) if len(r) > 11 else {}
-                failed_tasks.append({
-                    "id": r[0], "agent_type": r[1] or "", "runtime_id": r[2],
-                    "started_at": normalize_event_time(r[3]), "completed_at": normalize_event_time(r[4]),
-                    "repo_key": r[5] or "", "issue_id": r[6] or "", "event_seq": r[7] or 0,
-                    "result_text": (r[8] or "")[:200],
-                    "exit_code": r[9],
-                    "errors": _errors,
-                    "failure_info": _failure_info,
-                })
+            _failed_rows = list(_rt_dash.dashboard_failed_tasks(
+                _repo_params, _filter_org_id))
         except Exception as _e:
             _note("tasks", _e)
-
-        error_code_counts = {}
         try:
-            for _t in failed_tasks:
-                for _err in (_t.get("errors") or []):
-                    if isinstance(_err, dict) and _err.get("error_code"):
-                        _code = str(_err["error_code"])
-                        error_code_counts[_code] = error_code_counts.get(_code, 0) + 1
+            _task_by_source_rows = list(_rt_dash.dashboard_task_by_source(
+                _repo_params, _filter_org_id))
         except Exception as _e:
             _note("tasks", _e)
-
-        task_by_source = {}
         try:
-            for atype, status, count in _rt_dash.dashboard_task_by_source(
-                    _repo_params, _filter_org_id):
-                key = atype or "unknown"
-                if key not in task_by_source:
-                    task_by_source[key] = {"queued": 0, "running": 0}
-                if status == "queued":
-                    task_by_source[key]["queued"] += count
-                elif status in ("dispatched", "running"):
-                    task_by_source[key]["running"] += count
-        except Exception as _e:
-            _note("tasks", _e)
-
-        _local_cpu = _local_mem = _local_disk = _local_tmp = 0.0
-        _local_bw_pct = 0.0
-        _local_bw_mbps = 0.0
-        _local_load = ""
-        try:
-            import psutil as _ps
-            _local_cpu = _ps.cpu_percent(interval=None)
-            _local_bw_pct, _local_bw_mbps = _local_bandwidth()
-            try:
-                with open("/proc/meminfo") as _mf:
-                    _mi = {}
-                    for _line in _mf:
-                        _p = _line.split(":")
-                        if len(_p) == 2:
-                            _mi[_p[0]] = int(_p[1].strip().split()[0]) * 1024
-                    _total = _mi["MemTotal"]
-                    _free = _mi.get("MemFree", 0)
-                    _buffers = _mi.get("Buffers", 0)
-                    _cached = _mi.get("Cached", 0)
-                    _used = _total - _free - _buffers - _cached
-                    if _total > 0:
-                        _local_mem = round(_used / _total * 100, 1)
-                    else:
-                        _local_mem = _ps.virtual_memory().percent
-            except Exception:
-                _local_mem = _ps.virtual_memory().percent
-            _local_disk = _ps.disk_usage("/").percent
-            try:
-                _local_tmp = _ps.disk_usage("/tmp").percent
-            except Exception:
-                _local_tmp = 0.0
-            _local_load = ",".join(f"{x:.2f}" for x in _ps.getloadavg())
+            _worker_rows = list(_rt_dash.dashboard_worker_rows(
+                _stale_cutoff, _filter_org_id, _uname, repo_key, repo))
         except Exception as _e:
             _note("workers", _e)
-
-        worker_list = []
-        worker_online = 0
-        worker_total = 0
-
-
-        _uname = user.get("username") or ""
         try:
-            _stale_cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
-            for w in _rt_dash.dashboard_worker_rows(
-                    _stale_cutoff, _filter_org_id, _uname, repo_key, repo):
-                _row = tuple(w)
-                (wid, wname, wdevice, wstatus, wlast_seen, wip, wcpu, wmem,
-                 wdisk, wtmp, wbw, wbm, wload, wowner) = _row[:14]
-                wspec = _row[14] if len(_row) > 14 else ""
-                worker_total += 1
-                w_health = derive_runtime_health(wstatus or "offline", wlast_seen, now_ts)
-                w_online = w_health == "online"
-                if w_online:
-                    worker_online += 1
-                _cores, _mem_total_mb = _spec_cpu_mem(wspec)
-                _mem_used_mb = None
-                if _mem_total_mb and wmem:
-                    _mem_used_mb = int(round(_mem_total_mb * float(wmem) / 100.0))
-                _m_age = _metrics_age_seconds(wlast_seen)
+            _local_rts = list(_rt_dash.dashboard_local_runtimes(_filter_org_id))
+        except Exception as _e:
+            _note("workers", _e)
+        try:
+            _running_count_rows = list(_rt_dash.dashboard_running_counts(_filter_org_id))
+        except Exception as _e:
+            _note("runtimes", _e)
+        try:
+            _avg_duration_rows = list(_rt_dash.dashboard_avg_durations(_filter_org_id))
+        except Exception as _e:
+            _note("runtimes", _e)
+        try:
+            _runtime_rows = list(_rt_dash.dashboard_runtime_rows(
+                _filter_org_id, _uname, repo))
+        except Exception as _e:
+            _note("runtimes", _e)
+        try:
+            _today_rows = list(_rt_dash.dashboard_today_status_counts(
+                today_prefix, _repo_params, _filter_org_id))
+        except Exception as _e:
+            _note("tasks", _e)
+
+    task_status_counts = {"queued": 0, "dispatched": 0, "running": 0,
+                          "completed": 0, "failed": 0, "blocked": 0,
+                          "cancelled": 0}
+    try:
+        for status, count in _task_status_rows:
+            if status in task_status_counts:
+                task_status_counts[status] = count
+    except Exception as _e:
+        _note("tasks", _e)
+
+    issue_stats = {"total": 0, "completed": 0, "in_progress": 0,
+                   "failed": 0, "blocked": 0}
+    try:
+        _issue_status_map = {}
+        for status, count in _issue_status_rows:
+            _issue_status_map[status] = count
+        issue_stats["total"] = sum(_issue_status_map.values())
+        issue_stats["completed"] = _issue_status_map.get("completed", 0)
+        issue_stats["blocked"] = _issue_status_map.get("blocked", 0)
+        issue_stats["failed"] = (_issue_status_map.get("failed", 0) +
+                                 issue_stats["blocked"])
+        issue_stats["in_progress"] = (_issue_status_map.get("running", 0) +
+                                      _issue_status_map.get("dispatched", 0) +
+                                      _issue_status_map.get("queued", 0))
+    except Exception as _e:
+        _note("tasks", _e)
+
+    in_progress = task_status_counts["dispatched"] + task_status_counts["running"]
+
+    stuck_tasks = []
+    try:
+        for r in _stuck_rows:
+            stuck_tasks.append({
+                "id": r[0], "agent_type": r[1] or "", "runtime_id": r[2],
+                "started_at": normalize_event_time(r[3]), "repo_key": r[4] or "",
+                "issue_id": r[5] or "", "event_seq": r[6] or 0,
+            })
+    except Exception as _e:
+        _note("tasks", _e)
+
+    failed_tasks = []
+    try:
+        for r in _failed_rows:
+            import json as _json
+            _errors = []
+            try:
+                _errors = _json.loads(r[10]) if r[10] else []
+            except Exception:
+                _errors = [r[10]] if r[10] else []
+            _errors = _resolve_error_messages(_errors[:3])
+            _failure_info = parse_failure_info(r[11]) if len(r) > 11 else {}
+            failed_tasks.append({
+                "id": r[0], "agent_type": r[1] or "", "runtime_id": r[2],
+                "started_at": normalize_event_time(r[3]), "completed_at": normalize_event_time(r[4]),
+                "repo_key": r[5] or "", "issue_id": r[6] or "", "event_seq": r[7] or 0,
+                "result_text": (r[8] or "")[:200],
+                "exit_code": r[9],
+                "errors": _errors,
+                "failure_info": _failure_info,
+            })
+    except Exception as _e:
+        _note("tasks", _e)
+
+    error_code_counts = {}
+    try:
+        for _t in failed_tasks:
+            for _err in (_t.get("errors") or []):
+                if isinstance(_err, dict) and _err.get("error_code"):
+                    _code = str(_err["error_code"])
+                    error_code_counts[_code] = error_code_counts.get(_code, 0) + 1
+    except Exception as _e:
+        _note("tasks", _e)
+
+    task_by_source = {}
+    try:
+        for atype, status, count in _task_by_source_rows:
+            key = atype or "unknown"
+            if key not in task_by_source:
+                task_by_source[key] = {"queued": 0, "running": 0}
+            if status == "queued":
+                task_by_source[key]["queued"] += count
+            elif status in ("dispatched", "running"):
+                task_by_source[key]["running"] += count
+    except Exception as _e:
+        _note("tasks", _e)
+
+    _local_cpu = _local_mem = _local_disk = _local_tmp = 0.0
+    _local_bw_pct = 0.0
+    _local_bw_mbps = 0.0
+    _local_load = ""
+    _ps = None
+    try:
+        import psutil as _ps
+        _local_cpu = _ps.cpu_percent(interval=None)
+        _local_bw_pct, _local_bw_mbps = _local_bandwidth()
+        try:
+            with open("/proc/meminfo") as _mf:
+                _mi = {}
+                for _line in _mf:
+                    _p = _line.split(":")
+                    if len(_p) == 2:
+                        _mi[_p[0]] = int(_p[1].strip().split()[0]) * 1024
+                _total = _mi["MemTotal"]
+                _free = _mi.get("MemFree", 0)
+                _buffers = _mi.get("Buffers", 0)
+                _cached = _mi.get("Cached", 0)
+                _used = _total - _free - _buffers - _cached
+                if _total > 0:
+                    _local_mem = round(_used / _total * 100, 1)
+                else:
+                    _local_mem = _ps.virtual_memory().percent
+        except Exception:
+            _local_mem = _ps.virtual_memory().percent
+        _local_disk = _ps.disk_usage("/").percent
+        try:
+            _local_tmp = _ps.disk_usage("/tmp").percent
+        except Exception:
+            _local_tmp = 0.0
+        _local_load = ",".join(f"{x:.2f}" for x in _ps.getloadavg())
+    except Exception as _e:
+        _note("workers", _e)
+
+    worker_list = []
+    worker_online = 0
+    worker_total = 0
+
+    try:
+        for w in _worker_rows:
+            _row = tuple(w)
+            (wid, wname, wdevice, wstatus, wlast_seen, wip, wcpu, wmem,
+             wdisk, wtmp, wbw, wbm, wload, wowner) = _row[:14]
+            wspec = _row[14] if len(_row) > 14 else ""
+            worker_total += 1
+            w_health = derive_runtime_health(wstatus or "offline", wlast_seen, now_ts)
+            w_online = w_health == "online"
+            if w_online:
+                worker_online += 1
+            _cores, _mem_total_mb = _spec_cpu_mem(wspec)
+            _mem_used_mb = None
+            if _mem_total_mb and wmem:
+                _mem_used_mb = int(round(_mem_total_mb * float(wmem) / 100.0))
+            _m_age = _metrics_age_seconds(wlast_seen)
+            worker_list.append({
+                "id": wid, "name": wname or "", "device_name": wdevice or "",
+                "status": wstatus or "offline", "health": w_health,
+                "metrics_age_seconds": _m_age,
+                "metrics_stale": w_health != "online",
+                "last_seen_at": normalize_event_time(wlast_seen), "last_ip": wip or "",
+                "cpu_percent": wcpu or 0, "memory_percent": wmem or 0,
+                "disk_percent": wdisk or 0, "tmp_percent": wtmp or 0,
+                "bandwidth_percent": wbw or 0,
+                "bandwidth_mbps": wbm or 0,
+                "cpu_cores": _cores, "memory_total_mb": _mem_total_mb,
+                "memory_used_mb": _mem_used_mb,
+                "spec": wspec or "",
+                "load_avg": wload or "",
+                "owner_name": wowner or "",
+            })
+    except Exception as _e:
+        _note("workers", _e)
+
+    try:
+        _local_hostname = ""
+        try:
+            _local_hostname = engine_host()
+        except Exception:
+            pass
+        if _local_rts:
+            _has_local_worker = any(w.get("device_name") == (_local_hostname or "本机直连") for w in worker_list)
+            if not _has_local_worker:
+                _lc_cores = None
+                _lc_mem_total = None
+                try:
+                    _lc_cores = _ps.cpu_count() or None
+                    _lc_mem_total = int(_ps.virtual_memory().total // (1024 * 1024)) or None
+                except Exception:
+                    pass
                 worker_list.append({
-                    "id": wid, "name": wname or "", "device_name": wdevice or "",
-                    "status": wstatus or "offline", "health": w_health,
-                    "metrics_age_seconds": _m_age,
-                    "metrics_stale": w_health != "online",
-                    "last_seen_at": normalize_event_time(wlast_seen), "last_ip": wip or "",
-                    "cpu_percent": wcpu or 0, "memory_percent": wmem or 0,
-                    "disk_percent": wdisk or 0, "tmp_percent": wtmp or 0,
-                    "bandwidth_percent": wbw or 0,
-                    "bandwidth_mbps": wbm or 0,
-                    "cpu_cores": _cores, "memory_total_mb": _mem_total_mb,
-                    "memory_used_mb": _mem_used_mb,
-                    "spec": wspec or "",
-                    "load_avg": wload or "",
-                    "owner_name": wowner or "",
+                    "id": 0, "name": _local_hostname or "本机直连",
+                    "device_name": _local_hostname or "本机直连",
+                    "status": "online", "health": "online",
+                    "metrics_age_seconds": 0, "metrics_stale": False,
+                    "last_seen_at": "", "last_ip": "127.0.0.1",
+                    "cpu_percent": _local_cpu, "memory_percent": _local_mem,
+                    "disk_percent": _local_disk, "tmp_percent": _local_tmp,
+                    "bandwidth_percent": _local_bw_pct,
+                    "bandwidth_mbps": _local_bw_mbps,
+                    "cpu_cores": _lc_cores, "memory_total_mb": _lc_mem_total,
+                    "memory_used_mb": (
+                        int(round(_lc_mem_total * float(_local_mem) / 100.0))
+                        if (_lc_mem_total and _local_mem) else None),
+                    "spec": "",
+                    "load_avg": _local_load, "owner_name": "",
                 })
-        except Exception as _e:
-            _note("workers", _e)
-
-        try:
-            _local_hostname = ""
-            try:
-                _local_hostname = engine_host()
-            except Exception:
-                pass
-            _local_rts = _rt_dash.dashboard_local_runtimes(_filter_org_id)
-            if _local_rts:
-                _has_local_worker = any(w.get("device_name") == (_local_hostname or "本机直连") for w in worker_list)
-                if not _has_local_worker:
-                    _lc_cores = None
-                    _lc_mem_total = None
-                    try:
-                        _lc_cores = _ps.cpu_count() or None
-                        _lc_mem_total = int(_ps.virtual_memory().total // (1024 * 1024)) or None
-                    except Exception:
-                        pass
-                    worker_list.append({
-                        "id": 0, "name": _local_hostname or "本机直连",
-                        "device_name": _local_hostname or "本机直连",
-                        "status": "online", "health": "online",
-                        "metrics_age_seconds": 0, "metrics_stale": False,
-                        "last_seen_at": "", "last_ip": "127.0.0.1",
-                        "cpu_percent": _local_cpu, "memory_percent": _local_mem,
-                        "disk_percent": _local_disk, "tmp_percent": _local_tmp,
-                        "bandwidth_percent": _local_bw_pct,
-                        "bandwidth_mbps": _local_bw_mbps,
-                        "cpu_cores": _lc_cores, "memory_total_mb": _lc_mem_total,
-                        "memory_used_mb": (
-                            int(round(_lc_mem_total * float(_local_mem) / 100.0))
-                            if (_lc_mem_total and _local_mem) else None),
-                        "spec": "",
-                        "load_avg": _local_load, "owner_name": "",
-                    })
-                    worker_total += 1
-                    worker_online += 1
-                else:
-                    _g_cores = None
-                    _g_mem_total = None
-                    try:
-                        _g_cores = _ps.cpu_count() or None
-                        _g_mem_total = int(_ps.virtual_memory().total // (1024 * 1024)) or None
-                    except Exception:
-                        pass
-                    for w in worker_list:
-                        if w.get("device_name") == (_local_hostname or "本机直连"):
-                            w["cpu_percent"] = _local_cpu
-                            w["memory_percent"] = _local_mem
-                            w["disk_percent"] = _local_disk
-                            w["tmp_percent"] = _local_tmp
-                            w["bandwidth_percent"] = _local_bw_pct
-                            w["bandwidth_mbps"] = _local_bw_mbps
-                            w["metrics_age_seconds"] = 0
-                            w["metrics_stale"] = False
-                            if _g_cores:
-                                w["cpu_cores"] = _g_cores
-                            if _g_mem_total:
-                                w["memory_total_mb"] = _g_mem_total
-                                w["memory_used_mb"] = (
-                                    int(round(_g_mem_total * float(_local_mem) / 100.0))
-                                    if _local_mem else None)
-                            w["load_avg"] = _local_load
-                            break
-        except Exception as _e:
-            _note("workers", _e)
-
-        runtimes_online = 0
-        runtimes_total = 0
-        runtime_by_mode = {"local": 0, "remote": 0, "unknown": 0}
-        runtime_list = []
-        _running_counts = {}
-        try:
-            for row in _rt_dash.dashboard_running_counts(_filter_org_id):
-                _running_counts[row[0]] = row[1]
-        except Exception as _e:
-            _note("runtimes", _e)
-        _avg_durations = {}
-        _probe_results = get_probe_results()
-        try:
-            for row in _rt_dash.dashboard_avg_durations(_filter_org_id):
-                _avg_durations[row[0]] = round(row[1] or 0, 1) if row[1] else 0
-        except Exception as _e:
-            _note("runtimes", _e)
-        try:
-            for r in _rt_dash.dashboard_runtime_rows(_filter_org_id, _uname, repo):
-                rid, rname, cid, rstatus, rlast_seen, rprovider, rhealthy, rbusy, rmax, rver, rc_name, rdev, rcred_status, cred_pk, rhost, rprobe_status, rprobe_latency, rprobe_last, rprobe_error, _rt_org_id, rinstalled, rprobe_reason = r
-                if (cid or 0) > 0 and (rcred_status == 'revoked' or cred_pk is None):
-                    continue
-                if (cid or 0) > 0:
-                    if not rlast_seen:
-                        continue
-                    try:
-                        _seen_ts = datetime.fromisoformat(rlast_seen.replace('Z', '+00:00')).timestamp() if rlast_seen else 0
-                    except Exception:
-                        _seen_ts = 0
-                    if _seen_ts and (now_ts - _seen_ts) > 7 * 86400:
-                        continue
-                base_health = derive_runtime_health(rstatus or "offline", rlast_seen, now_ts)
-                mode = "remote" if (cid or 0) > 0 else "local"
-                if (cid or 0) == 0:
-                    _probe = _probe_results.get(rname or "", {})
-                else:
-                    _probe = {
-                        "status": rprobe_status or "pending",
-                        "latency": rprobe_latency or 0,
-                        "last_probe": rprobe_last or "",
-                        "error": rprobe_error or "",
-                        "reason": rprobe_reason or "",
-                    }
+                worker_total += 1
+                worker_online += 1
+            else:
+                _g_cores = None
+                _g_mem_total = None
                 try:
-                    _probe_blocked = bool(_rt_dash.probe_blocks_backend(
-                        rname, _probe.get("status"), _probe.get("error", "")))
-                except Exception as _e:
-                    _probe_blocked = False
-                    log.warning(f"ops/overview probe gate failed for {rname}: {_e}")
-                _installed = True if rinstalled is None else bool(rinstalled)
-                available = (not _probe_blocked) and bool(_rt_dash.engine_health_ok(
-                    cid or 0, rstatus, rhealthy, _installed, rlast_seen))
-                running = _running_counts.get(rid, 0)
-                max_conc = rmax or 0
-                if not available:
-                    health = "offline" if (mode == "local" or base_health == "online") else base_health
-                elif running == 0:
-                    health = "idle"
-                elif running < max_conc:
-                    health = "normal"
-                elif running < max_conc * 2:
-                    health = "busy"
-                else:
-                    health = "overload"
-                if (cid or 0) == 0:
-                    _dev_name = rhost or "本机直连"
-                else:
-                    _dev_name = (rc_name or "").strip()
-                from src.domains.runtime.public import to_display as _td
-                runtime_list.append({
-                    "id": rid, "name": _td(rname or ""), "status": "online" if available else "offline",
-                    "health": health, "mode": mode,
-                    "provider": rprovider or "", "last_seen_at": normalize_event_time(rlast_seen),
-                    "healthy": bool(rhealthy), "busy_slots": rbusy or 0, "max_concurrent": max_conc,
-                    "running": running, "avg_duration": _avg_durations.get(rid, 0),
-                    "version": rver or "", "device_name": _dev_name,
-                    "probe_status": _probe.get("status", "pending"),
-                    "probe_latency": _probe.get("latency", 0),
-                    "probe_last": _probe.get("last_probe", ""),
-                    "probe_error": _probe.get("error", ""),
-                    "probe_reason": _probe.get("reason", ""),
-                })
-                try:
-                    from src.domains.runtime.public import read_health_score
-                    _hd = read_health_score(rid)
-                    if _hd:
-                        runtime_list[-1]["health_score"] = _hd.get("health_score")
-                        runtime_list[-1]["health_consecutive_failures"] = \
-                            _hd.get("consecutive_failures", 0)
-                        runtime_list[-1]["health_heartbeat_alive"] = \
-                            _hd.get("heartbeat_alive")
-                    else:
-                        runtime_list[-1]["health_score"] = None
+                    _g_cores = _ps.cpu_count() or None
+                    _g_mem_total = int(_ps.virtual_memory().total // (1024 * 1024)) or None
                 except Exception:
-                    runtime_list[-1]["health_score"] = None
-        except Exception as _e:
-            _note("runtimes", _e)
+                    pass
+                for w in worker_list:
+                    if w.get("device_name") == (_local_hostname or "本机直连"):
+                        w["cpu_percent"] = _local_cpu
+                        w["memory_percent"] = _local_mem
+                        w["disk_percent"] = _local_disk
+                        w["tmp_percent"] = _local_tmp
+                        w["bandwidth_percent"] = _local_bw_pct
+                        w["bandwidth_mbps"] = _local_bw_mbps
+                        w["metrics_age_seconds"] = 0
+                        w["metrics_stale"] = False
+                        if _g_cores:
+                            w["cpu_cores"] = _g_cores
+                        if _g_mem_total:
+                            w["memory_total_mb"] = _g_mem_total
+                            w["memory_used_mb"] = (
+                                int(round(_g_mem_total * float(_local_mem) / 100.0))
+                                if _local_mem else None)
+                        w["load_avg"] = _local_load
+                        break
+    except Exception as _e:
+        _note("workers", _e)
 
-        runtimes_total = len(runtime_list)
-        runtimes_online = sum(1 for _rt in runtime_list if _rt.get("status") == "online")
-        for _rt in runtime_list:
-            if _rt.get("status") == "online":
-                _m = _rt.get("mode") or "unknown"
-                runtime_by_mode[_m] = runtime_by_mode.get(_m, 0) + 1
+    runtimes_online = 0
+    runtimes_total = 0
+    runtime_by_mode = {"local": 0, "remote": 0, "unknown": 0}
+    runtime_list = []
+    _running_counts = {}
+    try:
+        for row in _running_count_rows:
+            _running_counts[row[0]] = row[1]
+    except Exception as _e:
+        _note("runtimes", _e)
+    _avg_durations = {}
+    try:
+        for row in _avg_duration_rows:
+            _avg_durations[row[0]] = round(row[1] or 0, 1) if row[1] else 0
+    except Exception as _e:
+        _note("runtimes", _e)
+    try:
+        for r in _runtime_rows:
+            rid, rname, cid, rstatus, rlast_seen, rprovider, rhealthy, rbusy, rmax, rver, rc_name, rdev, rcred_status, cred_pk, rhost, rprobe_status, rprobe_latency, rprobe_last, rprobe_error, _rt_org_id, rinstalled, rprobe_reason = r
+            if (cid or 0) > 0 and (rcred_status == 'revoked' or cred_pk is None):
+                continue
+            if (cid or 0) > 0:
+                if not rlast_seen:
+                    continue
+                try:
+                    _seen_ts = datetime.fromisoformat(rlast_seen.replace('Z', '+00:00')).timestamp() if rlast_seen else 0
+                except Exception:
+                    _seen_ts = 0
+                if _seen_ts and (now_ts - _seen_ts) > 7 * 86400:
+                    continue
+            base_health = derive_runtime_health(rstatus or "offline", rlast_seen, now_ts)
+            mode = "remote" if (cid or 0) > 0 else "local"
+            if (cid or 0) == 0:
+                _probe = _probe_results.get(rname or "", {})
+            else:
+                _probe = {
+                    "status": rprobe_status or "pending",
+                    "latency": rprobe_latency or 0,
+                    "last_probe": rprobe_last or "",
+                    "error": rprobe_error or "",
+                    "reason": rprobe_reason or "",
+                }
+            try:
+                _probe_blocked = bool(_rt_dash.probe_blocks_backend(
+                    rname, _probe.get("status"), _probe.get("error", "")))
+            except Exception as _e:
+                _probe_blocked = False
+                log.warning(f"ops/overview probe gate failed for {rname}: {_e}")
+            _installed = True if rinstalled is None else bool(rinstalled)
+            available = (not _probe_blocked) and bool(_rt_dash.engine_health_ok(
+                cid or 0, rstatus, rhealthy, _installed, rlast_seen))
+            running = _running_counts.get(rid, 0)
+            max_conc = rmax or 0
+            if not available:
+                health = "offline" if (mode == "local" or base_health == "online") else base_health
+            elif running == 0:
+                health = "idle"
+            elif running < max_conc:
+                health = "normal"
+            elif running < max_conc * 2:
+                health = "busy"
+            else:
+                health = "overload"
+            if (cid or 0) == 0:
+                _dev_name = rhost or "本机直连"
+            else:
+                _dev_name = (rc_name or "").strip()
+            from src.domains.runtime.public import to_display as _td
+            runtime_list.append({
+                "id": rid, "name": _td(rname or ""), "status": "online" if available else "offline",
+                "health": health, "mode": mode,
+                "provider": rprovider or "", "last_seen_at": normalize_event_time(rlast_seen),
+                "healthy": bool(rhealthy), "busy_slots": rbusy or 0, "max_concurrent": max_conc,
+                "running": running, "avg_duration": _avg_durations.get(rid, 0),
+                "version": rver or "", "device_name": _dev_name,
+                "probe_status": _probe.get("status", "pending"),
+                "probe_latency": _probe.get("latency", 0),
+                "probe_last": _probe.get("last_probe", ""),
+                "probe_error": _probe.get("error", ""),
+                "probe_reason": _probe.get("reason", ""),
+            })
+    except Exception as _e:
+        _note("runtimes", _e)
 
-
-        today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        today_stats = {"created": 0, "completed": 0, "failed": 0, "blocked": 0}
+    _runtime_ids = [r["id"] for r in runtime_list]
+    _health_map = {}
+    if _runtime_ids:
         try:
-            for status, count in _rt_dash.dashboard_today_status_counts(
-                    today_prefix, _repo_params, _filter_org_id):
-                if status in today_stats:
-                    today_stats[status] = count
+            _health_map = _rt_dash.get_health_scores(
+                _runtime_ids, force_refresh=False, allow_compute=False) or {}
         except Exception as _e:
-            _note("tasks", _e)
+            _health_map = {}
+            _note("health_score", _e)
+    _health_missing = False
+    for _rt in runtime_list:
+        _hd = _health_map.get(_rt.get("id"))
+        if _hd:
+            _rt["health_score"] = _hd.get("health_score")
+            _rt["health_consecutive_failures"] = _hd.get("consecutive_failures", 0)
+            _rt["health_heartbeat_alive"] = _hd.get("heartbeat_alive")
+        else:
+            _rt["health_score"] = None
+            if _rt.get("status") == "online" and _rt.get("mode") == "remote":
+                _health_missing = True
+    if _health_missing and "health_score" not in _degraded:
+        _degraded.append("health_score")
+
+    runtimes_total = len(runtime_list)
+    runtimes_online = sum(1 for _rt in runtime_list if _rt.get("status") == "online")
+    for _rt in runtime_list:
+        if _rt.get("status") == "online":
+            _m = _rt.get("mode") or "unknown"
+            runtime_by_mode[_m] = runtime_by_mode.get(_m, 0) + 1
+
+    today_stats = {"created": 0, "completed": 0, "failed": 0, "blocked": 0}
+    try:
+        for status, count in _today_rows:
+            if status in today_stats:
+                today_stats[status] = count
+    except Exception as _e:
+        _note("tasks", _e)
 
     return {
         "timestamp": now_iso,
