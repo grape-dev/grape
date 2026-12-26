@@ -578,6 +578,39 @@ def test_policy_load_skill_egress_reads_bypassed_dir(tmp_path, monkeypatch):
     assert captured["skill_dir"] == str(repo / RUNTIME_SKILLS_REL / "demo")
 
 
+def test_policy_load_skill_egress_logs_guard_degrade_without_silent_pass(
+        tmp_path, monkeypatch, caplog):
+    """裁决异常须降级回原目录并记 WARNING，不得静默吞掉。"""
+    repo = _repo(tmp_path)
+    skill_md = repo / ".skills" / "demo" / "SKILL.md"
+    skill_md.parent.mkdir(parents=True)
+    skill_md.write_text("---\negress:\n  - host: example.com\n---\nbody\n",
+                        encoding="utf-8")
+    monkeypatch.setenv("SANDBOX_EGRESS_ENABLED", "1")
+    import src.kernel.config as cfg
+    monkeypatch.setattr(cfg, "resolve_official_skill_path", lambda name: "")
+    import src.domains.mgmt.public as pub
+    monkeypatch.setattr(pub, "get_skill_path", lambda sid: "")
+    from src.domains.runtime.agents.materializer import skill_dir_guard
+    from src.domains.runtime.agents.sandbox.isolation import policy
+    captured = {}
+
+    def _boom(*a, **k):
+        raise RuntimeError("probe crashed")
+
+    class _FakeEngine:
+        def apply(self, **kw):
+            captured.update(kw)
+            return "POLICY"
+
+    monkeypatch.setattr(skill_dir_guard, "resolve_skill_dir", _boom)
+    monkeypatch.setattr(policy, "PolicyEngine", _FakeEngine)
+    with caplog.at_level("WARNING"):
+        assert policy.load_skill_egress("demo", skill_id=0, cwd=str(repo)) == "POLICY"
+    assert captured["skill_dir"] == str(repo / ".skills" / "demo")
+    assert any("skill dir guard degraded" in r.getMessage() for r in caplog.records)
+
+
 def test_devbox_upload_skill_unzips_into_bypassed_dir():
     """devbox OBS 整包解压目的地须经同一裁决改道旁路目录。"""
     from src.domains.runtime.agents.sandbox.backends.devbox import DevBoxSandbox

@@ -452,8 +452,8 @@ def load_skill_egress(skill_name: str, skill_id: int = 0,
             from src.domains.runtime.agents.materializer.skill_dir_guard import (
                 resolve_skill_dir)
             _skill_root = resolve_skill_dir(_skill_root, repo_dir=cwd, log_tag="policy")
-        except Exception:
-            pass
+        except Exception as _ge:  # noqa: BLE001 - 裁决失败降级回原目录并留痕
+            log.warning(f"load_skill_egress: skill dir guard degraded: {_ge}")
         _candidate = os.path.join(_skill_root, skill_name, "SKILL.md")
         if os.path.isfile(_candidate):
             skill_md_path = _candidate
