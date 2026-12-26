@@ -2816,11 +2816,21 @@ def _review_pass_inner(repo_key: str, issue_number: int, target: str = "processi
                 else:
                     _out = "noop:error"
             elif _prior == "pending_review":
+                from src.api.session_store import set_issue_status_and_stage
                 c.execute(
-                    "UPDATE issue SET status='processing', completed_reason=NULL, completed_at=NULL "
-                    "WHERE repo_key=? AND issue_number=? AND status='pending_review'",
+                    "SELECT stage, owner_agent FROM issue "
+                    "WHERE repo_key=? AND issue_number=?",
                     (repo_key, issue_number))
-                if c.rowcount > 0:
+                _row = c.fetchone()
+                _cur_stage = ((_row[0] or "") if _row else "").strip()
+                _owner = ((_row[1] or "") if _row else "").strip()
+                _next_stage = (_resume_stage(_owner)
+                               if _cur_stage == "pending_review" else None)
+                _n = set_issue_status_and_stage(
+                    repo_key, f"#{issue_number}", status="processing",
+                    stage=_next_stage, clear_completed=True,
+                    require_status="pending_review", c=c)
+                if _n > 0:
                     _persist_review_pass_record(
                         c, repo_key, issue_number, "passed_processing",
                         "processing", evidence, waiver, _round, _head)

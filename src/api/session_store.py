@@ -159,6 +159,35 @@ def set_issue_stage(repo_key: str, issue_id: str, stage: str, owner_agent: str,
     return True
 
 
+def set_issue_status_and_stage(repo_key: str, issue_id: str, status: str | None = None,
+                               stage: str | None = None, owner_agent: str = "",
+                               completed_reason: str | None = None,
+                               clear_completed: bool = False,
+                               require_status: str | None = None, c=None) -> int:
+    _num = _issue_num_or_ident(issue_id)
+    if not _num or (status is None and stage is None):
+        return 0
+    _clear = 1 if clear_completed else 0
+    _st = status or ""
+    _name = "issue_status_stage_write_guarded" if require_status else "issue_status_stage_write"
+    _params = [status, stage, owner_agent or "", _clear, _st, _clear, _st,
+               completed_reason, completed_reason, repo_key, _num]
+    if require_status:
+        _params.append(require_status)
+    try:
+        if c is not None:
+            _cur = c.execute(rt.named_query_sql(_name), tuple(_params))
+            _n = int(getattr(_cur, "rowcount", 0) or 0)
+        else:
+            _n = rt.exec_any(_name, tuple(_params))
+    except Exception as _e:
+        log.warning(f"set_issue_status_and_stage failed {repo_key}/#{_num}: {_e}")
+        return 0
+    log.info(f"IssueState: repo={repo_key} issue={issue_id} status={status} "
+             f"stage={stage} owner={owner_agent or '(keep)'} rows={_n}")
+    return _n
+
+
 def get_issue_owner(repo_key: str, issue_id: str) -> str:
     st = get_issue_stage(repo_key, issue_id)
     return st["owner_agent"] if st else "vod"

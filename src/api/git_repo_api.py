@@ -4917,6 +4917,11 @@ def _pre_merge_qa_gate(owner: str, repo: str, number: int, p: str, token: str,
     try:
         _pr = pr_detail if detail_loaded else _fetch_pull_detail(
             owner, repo, number, p, token)
+        if isinstance(_pr, dict) and (
+                str(_pr.get("state") or "").strip().lower() == "merged"
+                or _pr.get("merged_at")):
+            log.info(f"qa gate: pr {owner}/{repo}#{number} already merged, skip gate")
+            return
         _pr_body = ""
         _rel_nums: list[int] = []
         if isinstance(_pr, dict):

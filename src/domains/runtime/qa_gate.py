@@ -24,11 +24,17 @@ _QA_REWORK_TERMS = r"(?:" + "|".join(_QA_REWORK_WORDS) + r")"
 _QA_FAIL_TERMS = (
     "不通过", "未通过", "未达标", "不达标",
     *_QA_REWORK_WORDS,
+    "需修改", "需要修改",
     "禁止合入", "禁止合并", "不可合并", "不能合入", "无法合入",
     "需人工复核", "需要人工复核", "待人工复核",
     "失败", "❌", "✗",
     "必修改",
 )
+_QA_MODIFY_TERM_RE = re.compile(r"(?:需(?:要)?修改|(?<!等)待修改)")
+_QA_MODIFY_NEG_RE = re.compile(
+    r"(?:无|不|未|没有|没|非|不存在|未见|未发现|无需|不需要)\s*"
+    r"(?:任何|的|个|条|项|新增|新|遗留|残留|剩余|现存|当前)?\s*"
+    r"(?:需(?:要)?修改|(?<!等)待修改)")
 
 _QA_FAIL_WORDS = ("阻塞", "阻断")
 _QA_FAIL_EN_ROOTS = (
@@ -49,7 +55,7 @@ _QA_NEGATION_RE = re.compile(
     r"(?:(?:阻塞|阻断|冲突|critical|required|必修改|硬违规|失败|不通过|未通过|未达标|不达标|"
     r"问题|缺陷|违规|违反|越界|超出范围|最差|驳回|打回|"
     r"failures?|fails?|issues?|problems?|bugs?|blockers?|blocking|fixes?|"
-    r"整改|需修复|需要修复|待修复|修复|"
+    r"整改|需修复|需要修复|待修复|修复|需(?:要)?修改|待修改|"
     + _QA_FAIL_EN_ROOT_PAT + r")[\s、,，/和及:：]*)+"
     r"(?:\s*[）)])?",
     re.IGNORECASE,
@@ -1237,6 +1243,7 @@ def _qa_regex_hits(pattern, text: str) -> list[str]:
 def _qa_fail_hits(text: str) -> list[str]:
     _hits: list[str] = []
     _hits.extend(_t for _t in _QA_FAIL_TERMS if _t in text)
+    _hits.extend(_m.group(0) for _m in _QA_MODIFY_TERM_RE.finditer(text))
     _hits.extend(_w for _w in _QA_FAIL_WORDS if _w in text)
     _hits.extend(_m.group(0).lower() for _m in _QA_FAIL_EN_RE.finditer(text))
     return list(dict.fromkeys(_hits))
@@ -1608,6 +1615,8 @@ def _classify_qa_text_detail(blob: str) -> tuple[str, list[str]]:
     _summary_verdict, _summary_hits = _qa_summary_verdict(blob)
     if _summary_verdict is not None:
         return _summary_verdict, (_summary_hits if _summary_verdict == "fail" else [])
+    if _QA_MODIFY_TERM_RE.search(_QA_MODIFY_NEG_RE.sub("", blob)):
+        return "fail", ["需修改"]
     blob = _qa_strip_descriptive(blob)
     _normalized, _zero_by_trailing = _normalize_qa_text(blob)
     _early = _check_early_fail_rules(_normalized, blob)
@@ -1778,13 +1787,18 @@ def _issue_terminal_status(repo_key: str, issue_number) -> str:
     if not _tags:
         return ""
     try:
-        from src.api.session_store import get_issue_status
+        from src.api.session_store import get_issue_status, get_issue_stage
         _st = str(get_issue_status(repo_key, _tags[0]) or "").strip().lower()
+        if _st in _TERMINAL_ISSUE_STATUSES:
+            return _st
+        _card = get_issue_stage(repo_key, _tags[0]) or {}
+        if str(_card.get("stage") or "").strip().lower() == "done":
+            return "done"
     except Exception as _e:
         log.warning(f"qa gate: terminal status read failed "
                     f"{repo_key}/#{issue_number}: {_e}")
         return ""
-    return _st if _st in _TERMINAL_ISSUE_STATUSES else ""
+    return ""
 
 
 _INFRA_CAUSE_LABELS = frozenset(("sandbox_evict", "engine_crash", "daemon_shutdown"))

@@ -277,6 +277,21 @@ def _untrack_proc(proc: subprocess.Popen):
     _close_proc_pipes(proc)
 
 
+def _reap_and_close_proc(proc, label: str = "", grace_seconds: float | None = None) -> bool:
+    if proc is None:
+        return False
+    if proc.poll() is None:
+        _safe_terminate(proc, label, grace_seconds=grace_seconds)
+    if proc.poll() is None:
+        return False
+    try:
+        proc.wait(timeout=1)
+    except Exception:
+        pass
+    _untrack_proc(proc)
+    return True
+
+
 def _close_exec_scope(prev_scope):
     procs = _scope_procs()
     reader_threads = getattr(_exec_scope, "reader_threads", None)
@@ -2601,8 +2616,8 @@ def _run_once_stream(ctx):
     ctx._usage_fallback = None
     ctx._log_tail = []
     ctx.step_count = 0
-    ctx._last_output = time.time()
-    ctx._run_started_at = time.time()
+    ctx._last_output = time.monotonic()
+    ctx._run_started_at = time.monotonic()
     ctx._last_tool_call = None
     ctx._last_reasoning = None
     _reader_total = 0
@@ -2629,7 +2644,7 @@ def _run_once_stream(ctx):
         ctx._heartbeat_interval = 0.0
         ctx._timeout_tier = "standard"
     ctx._heartbeat_enabled = ctx._heartbeat_interval >= 1.0
-    ctx._last_heartbeat = time.time()
+    ctx._last_heartbeat = time.monotonic()
     ctx._silent_extend_total = 0.0
     if _tp is not None:
         ctx._silent_extend_cap = min(float(ctx._policy.get("extend_cap", ctx.max_exec_seconds)),
@@ -2703,7 +2718,7 @@ def _run_once_stream_2(ctx):
             else:
                 ctx.raw_lines = []
         if ctx.raw_lines:
-            ctx._last_output = time.time()
+            ctx._last_output = time.monotonic()
             for raw_line in ctx.raw_lines:
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line:
@@ -2731,11 +2746,11 @@ def _run_once_stream_2(ctx):
                     ctx._text_count += 1
                     yield ("text", _redact(ctx.parsed["text"], ctx._tokens))
                 elif ctx.et == "reasoning":
-                    ctx._last_reasoning = time.time()
+                    ctx._last_reasoning = time.monotonic()
                     yield ("reasoning", _redact(ctx.parsed["text"], ctx._tokens))
                 elif ctx.et == "tool_use":
                     ctx._tool_count += 1
-                    ctx._last_tool_call = time.time()
+                    ctx._last_tool_call = time.monotonic()
                     yield ("tool_use", {
                         "tool": ctx.parsed.get("tool", ""),
                         "input": _redact(json.dumps(ctx.parsed.get("input", {}), ensure_ascii=False, default=str), ctx._tokens),
@@ -2761,7 +2776,7 @@ def _run_once_stream_2(ctx):
             log.info(f"{ctx.label}{ctx.backend.name} loop break on reader EOF: raw={ctx._raw_count} parsed={ctx._parsed_count} total_lines={_reader_total}")
             break
         else:
-            ctx._now = time.time()
+            ctx._now = time.monotonic()
             ctx._proc_alive = ctx.proc.poll() is None
             ctx._heartbeat_age = (None if not ctx._heartbeat_enabled
                               else ctx._now - ctx._last_heartbeat)
@@ -2771,7 +2786,7 @@ def _run_once_stream_2(ctx):
                 ctx._last_heartbeat = ctx._now
                 ctx._heartbeat_age = 0.0
                 yield ("heartbeat", {
-                    "ts": round(ctx._now, 3),
+                    "ts": round(time.time(), 3),
                     "silent_sec": round(ctx._silent_before_hb, 3),
                     "heartbeat_interval": ctx._heartbeat_interval,
                     "tier": ctx._timeout_tier,
@@ -2824,7 +2839,7 @@ def _run_once_stream_2(ctx):
                         if not line:
                             break
                         ctx._grace_tail += line.decode("utf-8", errors="replace")
-                        ctx._last_output = time.time()
+                        ctx._last_output = time.monotonic()
                 except Exception:
                     pass
                 for _gl in ctx._grace_tail.strip().split("\n"):
@@ -2894,7 +2909,7 @@ def _run_once_stream_2(ctx):
                     "progress_snapshot": ctx._progress_snapshot,
                     "timeout_tier": ctx._timeout_tier,
                 })
-                _untrack_proc(ctx.proc)
+                _reap_and_close_proc(ctx.proc, f"{ctx.label}{ctx.backend.name}")
                 if ctx._serve_proc and ctx._serve_proc.poll() is None:
                     try:
                         if hasattr(os, "getpgid"):
@@ -2944,7 +2959,7 @@ def _run_once_terminal(ctx):
             _record_error(f"{ctx.backend.name} terminate failed", synthetic=True)
         ctx._reader_thread.join(timeout=5)
         ctx._stderr_thread.join(timeout=2)
-        _untrack_proc(ctx.proc)
+        _reap_and_close_proc(ctx.proc, f"{ctx.label}{ctx.backend.name}")
         if ctx._serve_proc and ctx._serve_proc.poll() is None:
             try:
                 os.killpg(os.getpgid(ctx._serve_proc.pid), signal.SIGTERM)
@@ -3028,7 +3043,7 @@ def _run_once_terminal(ctx):
         ctx._termination_attr = build_termination_attribution(
             _attr_code,
             had_output=bool(ctx.full_text.strip()),
-            elapsed_seconds=time.time() - ctx._run_started_at)
+            elapsed_seconds=time.monotonic() - ctx._run_started_at)
 
     def _diag(text: str) -> None:
         ctx._final_errors.append(text)
