@@ -103,18 +103,40 @@ def resolve_agent_meta(data, agent_type):
 _NON_ROLE_AGENT_NAMES = {"chat": "Chat Agent"}
 
 
+_AGENT_DESCRIPTION_CACHE: dict = {"mtime": None, "data": {}}
+
+
 def load_agent_description():
+    """agent-description.json 唯一加载入口（进程级 mtime 缓存）。
+
+    CS1-14/CS3-02（Issue #8141 双轨审查 Required）：收敛此前散落在
+    mgmt/plugins/resolver.py 与 runtime/pipeline/event_pipeline.py 的三套
+    独立加载逻辑；异常只捕获 JSON/OS 两类（损坏/缺文件返回空表，其余冒泡）。
+    resolver 与 event_pipeline 复用本入口，不再各自读盘。
+    """
     import json
     import os
     from src.kernel.config import CONFIG_DIR
 
     path = os.path.join(CONFIG_DIR, "agent-description.json")
     try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        _AGENT_DESCRIPTION_CACHE["mtime"] = None
+        _AGENT_DESCRIPTION_CACHE["data"] = {}
+        return {}
+    if _AGENT_DESCRIPTION_CACHE["mtime"] == mtime:
+        return _AGENT_DESCRIPTION_CACHE["data"]
+    try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:
+    except (json.JSONDecodeError, OSError):
         return {}
+    if not isinstance(data, dict):
+        data = {}
+    _AGENT_DESCRIPTION_CACHE["mtime"] = mtime
+    _AGENT_DESCRIPTION_CACHE["data"] = data
+    return data
 
 
 def agent_meta_name(value, data=None):

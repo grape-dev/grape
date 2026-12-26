@@ -2175,14 +2175,12 @@ def cancel_direct_task(seq: int) -> bool:
 
 
 def get_agent_display_name(agent_type: str) -> str:
+    # CS1-14（Issue #8141）：复用 kernel 唯一加载入口（mtime 缓存），不再独立读盘
     try:
-        _path = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "configs", "agent-description.json")
-        if os.path.exists(_path):
-            with open(_path, "r", encoding="utf-8") as _f:
-                _data = json.load(_f)
-            _meta = resolve_agent_meta(_data, agent_type)
-            if _meta:
-                return _meta.get("name", "") or agent_type
+        from src.kernel.agent_roles import load_agent_description
+        _meta = resolve_agent_meta(load_agent_description(), agent_type)
+        if _meta:
+            return _meta.get("name", "") or agent_type
     except Exception as e:
         log.warning(f"get_agent_display_name failed for {agent_type}: {e}")
     return agent_type
