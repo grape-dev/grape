@@ -1873,6 +1873,16 @@ def credential_id_by_name_any(name: str) -> str | None:
     return str(row[0]) if row else None
 
 
+def credential_id_by_name_owned_any(name: str, owner_name: str, scope: str = "user") -> str | None:
+    _name = name or ""
+    _owner = (owner_name or "").strip()
+    _scope = (scope or "").strip()
+    if not _name or not _owner or not _scope:
+        return None
+    row = read_one_any("credential_id_by_name_owned", (_name, _owner, _scope))
+    return str(row[0]) if row else None
+
+
 def credential_id_by_uid_any(credential_uid: str) -> int | None:
     _uid = (credential_uid or "").strip()
     if not _uid:
@@ -1913,10 +1923,24 @@ def runtime_credential_owner_name(credential_id) -> str:
     return str(row[0]) if row else ""
 
 
-def purge_env_credential_any(env_name: str) -> dict[str, Any]:
+def purge_env_credential_any(env_name: str, owner_name: str = "",
+                             credential_id=None) -> dict[str, Any]:
     out: dict[str, Any] = {"found": False, "cid": "", "rids": [], "sessions": 0,
                            "caps": 0, "engines": 0, "deleted": 0}
-    cid = credential_id_by_name_any(env_name)
+    _owner = (owner_name or "").strip()
+    if not _owner:
+        return out
+    cid = ""
+    _cid = str(credential_id).strip() if credential_id is not None else ""
+    if _cid and _cid != "0":
+        row = read_one_any("runtime_credential_owner_scope_by_id", (_cid,))
+        if not row:
+            return out
+        if str(row[0] or "").strip() != _owner or str(row[1] or "").strip() != "user":
+            return out
+        cid = _cid
+    else:
+        cid = credential_id_by_name_owned_any(env_name, _owner, "user") or ""
     if not cid:
         return out
     out["found"] = True
@@ -4081,6 +4105,10 @@ _ANY_QUERIES: dict[str, str] = {
     "credential_health_rows": (
         "SELECT name, status, last_seen_at FROM runtime_credentials WHERE status != 'revoked'"),
     "credential_id_by_name": "SELECT id FROM runtime_credentials WHERE name=?",
+    "credential_id_by_name_owned": (
+        "SELECT id FROM runtime_credentials WHERE name=? AND owner_name=? AND scope=?"),
+    "runtime_credential_owner_scope_by_id": (
+        "SELECT owner_name, scope FROM runtime_credentials WHERE id=?"),
     "rollup_task_counts_by_created": (
         "SELECT repo_key, status, COUNT(*) FROM agent_tasks"
         " WHERE created_at >= ? AND created_at < ?"
