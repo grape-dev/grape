@@ -5521,7 +5521,7 @@ def _issue_number_from_task_issue_id(iid):
     ``'#' + 纯 ASCII 数字`` 口径：任务行 issue_id 写入侧恒为 '#<issue_number>'，
     非规范形态按「无归属」处理（None），不再像 CAST 那样把 '123' 误算成
     23 号 issue、把 '#-5' 当成负数编号去错配别的行。差异面见
-    tests/runtime/test_issue_6084_repo_issue_batch_probe.py
+    独立测试仓用例
     ``test_issue_id_parse_contract_and_cast_substr_divergence``。
     """
     if not iid:
