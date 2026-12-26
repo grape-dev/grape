@@ -56,6 +56,11 @@ Issue #6686 起允许两类例外，都登记退出条件：
 | 业务进程不可达 | `min by (job,host)(up{job=~"grape-.+-(mgmt\|event\|worker\|insight)"}) < 1` | 1m | P1 | `alerts.yml` 只看业务指标，不看进程/scrape 存活 |
 | 节点指标抓取掉线 | `min by (host)(up{job=~"grape-.+-node"}) < 1` | 2m | P2 | 同上，主机层盲区 |
 | 入口 5xx 超阈值（排除 RUM 反代） | 排除 `/faro/collect` 与 `/api/faro/collect` 后 5xx 比例 ≥ 0.5% | 5m | P1 | 阈值与 `alerts.yml` 的 `GrapeHTTPErrorRateWarning`（0.5%）一致；差别只在于排除 RUM 反代双前缀（见下） |
+| 前端加载看门狗多会话聚合 | `grape-web` 的 `boot-watchdog` 事件排除无头/自动化 UA（`browser_name` 含 headless/bot 等 token）后，10m 窗口内 ≥3 个不同 `session_id` | 5m | P2 | 替代仓外规则源 `grape-stall.yaml` 的「单条事件 `for:0s` 即时派单」旧判据（24h 88 次派单噪音）；单会话单条事件恒 Normal 不派单；`for:5m` < 窗口 10m，避免旧日志滑出窗口后永不触发 |
+
+「前端加载看门狗多会话聚合」的规则源是仓外的 `grape-stall.yaml`（运维侧 provisioning 目录，未随仓库入库）；
+本目录的 `alerts/alerts-grape-sre.json` 是它在仓库内的等价导出。两者同源，**改一处必须同步另一处**，
+否则下次运维侧按 `grape-stall.yaml` 重建/手改时会把导出覆盖回旧判据（Issue #4797）。
 | `GrapeWorkerTmpUsageHigh` | `max by (host)(grape_node_tmp_used_ratio) > 0.85` | 10m | warning | 兜底（Issue #6686）：15 台 worker /tmp >85% 曾完全无告警（`alerts.yml` 未进生产 `rule_files`）。0.85 是 0.8/0.9 两档之间的兜底档；退出条件：`alerts.yml` 进入生产加载路径后删除本条 |
 | `GrapeAlertRuleSetIncomplete` | `sum(prometheus_rule_group_rules{rule_group=~"grape-(business\|gateway)"}) or vector(0) < 1` | 10m | warning | 元告警（Issue #6686）：`alerts.yml` 的两个规则组未被 Prometheus 加载（或自监控抓取缺失、无法证明已加载）时 firing，见下「必载 alertname 自检」 |
 | 应用日志断流 | beta/prod × 四服务的 Loki `absent_over_time(...[10m])` 并集，无序列=OK | 2m | P2 | 本行 `execErrState=Alerting` 为有意设计（Loki 查询失败不得读作健康），与同表其余规则的 execErrState=OK 相反；网关不纳入（有独立指标，取舍见 `deploy/README.md`）；触发/恢复验证见 `deploy/README.md`「日志采集链路与 Loki 自检」 |

@@ -229,6 +229,98 @@
     "severity": "warning",
     "team": "sre"
    }
+  },
+  {
+   "orgID": 1,
+   "ruleGroup": "grape-sre",
+   "title": "前端加载看门狗多会话聚合",
+   "condition": "C",
+   "isPaused": false,
+   "data": [
+    {
+     "refId": "A",
+     "relativeTimeRange": {
+      "from": 600,
+      "to": 0
+     },
+     "datasourceUid": "loki",
+     "model": {
+      "expr": "count(count_over_time({app_name=\"grape-web\"} |= \"boot-watchdog\" | json | browser_name!~\"(?i).*(headless|phantomjs|slurp|bot|spider|crawler).*\" [10m]))",
+      "queryType": "range",
+      "refId": "A",
+      "intervalMs": 60000,
+      "maxDataPoints": 43200
+     }
+    },
+    {
+     "refId": "B",
+     "relativeTimeRange": {
+      "from": 0,
+      "to": 0
+     },
+     "datasourceUid": "__expr__",
+     "model": {
+      "type": "reduce",
+      "expression": "A",
+      "reducer": "last",
+      "settings": {
+       "mode": "dropNN"
+      },
+      "refId": "B",
+      "intervalMs": 1000,
+      "maxDataPoints": 43200
+     }
+    },
+    {
+     "refId": "C",
+     "relativeTimeRange": {
+      "from": 0,
+      "to": 0
+     },
+     "datasourceUid": "__expr__",
+     "model": {
+      "type": "threshold",
+      "expression": "B",
+      "conditions": [
+       {
+        "evaluator": {
+         "params": [
+          3
+         ],
+         "type": "gte"
+        },
+        "operator": {
+         "type": "and"
+        },
+        "query": {
+         "params": [
+          "B"
+         ]
+        },
+        "reducer": {
+         "params": [],
+         "type": "last"
+        },
+        "type": "query"
+       }
+      ],
+      "refId": "C",
+      "intervalMs": 1000,
+      "maxDataPoints": 43200
+     }
+    }
+   ],
+   "noDataState": "OK",
+   "execErrState": "OK",
+   "for": "5m",
+   "annotations": {
+    "summary": "More than {{ $value }} sessions reported boot-watchdog in the last 10m (headless/automation UA excluded); page loading is stalled across multiple real sessions.",
+    "runbook": "Open the entry SLO dashboard and check whether server-side p95/5xx are also abnormal (deploy/alerts.yml GrapeHTTPErrorRateWarning/Critical should be firing together); sample boot-watchdog entries in Loki by session_id/browser_name to confirm real multi-session slowness before dispatching. Single-session single events are not counted."
+   },
+   "labels": {
+    "severity": "P2",
+    "team": "sre"
+   }
   }
  ]
 }
