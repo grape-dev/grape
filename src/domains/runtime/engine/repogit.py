@@ -9704,9 +9704,24 @@ def bundle_base_ref(wt_dir: str, token: str = "") -> str:
     return ""
 
 
-def bundle_create(wt_dir: str, bundle_path: str, token: str = "") -> tuple:
+def bundle_create(wt_dir: str, bundle_path: str, token: str = "",
+                  rev_args: "list | None" = None) -> tuple:
     info = {"status": "created", "mode": "incremental", "bytes": 0,
             "unpushed": 0, "base_ref": ""}
+    if rev_args is not None:
+        info["mode"] = "explicit"
+        info["base_ref"] = ""
+        r = _run_git(["-C", wt_dir, "bundle", "create", bundle_path] + list(rev_args),
+                     token=token, timeout=_BUNDLE_CREATE_TIMEOUT)
+        if r is None:
+            return False, "git exec failed", info
+        if r.returncode != 0:
+            return False, (r.stderr or "")[:300], info
+        try:
+            info["bytes"] = os.path.getsize(bundle_path)
+        except Exception:
+            info["bytes"] = 0
+        return True, "", info
     base = bundle_base_ref(wt_dir, token=token)
     info["base_ref"] = base
     rev_args = None

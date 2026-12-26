@@ -1,4 +1,4 @@
-import asyncio, contextlib, fnmatch, json, os, re, shutil, tempfile, time
+import asyncio, contextlib, fnmatch, json, math, os, re, shutil, tempfile, time
 
 from src.kernel import config, db_registry
 from src.kernel.agent_roles import ROLES, role_to_legacy
@@ -1349,13 +1349,17 @@ _DEFAULT_BUILD_CACHE_MAX_BYTES = 2 * 1024 ** 3
 
 
 def _sweeper_env_int(name: str, default: int, minimum: int = 0) -> int:
+    """env 整数（``minimum`` 下限）；非数字与非有限值（inf/nan）一律回退默认。"""
     raw = (os.environ.get(name) or "").strip()
     if not raw:
         return default
     try:
-        return max(minimum, int(float(raw)))
+        val = float(raw)
     except (TypeError, ValueError):
         return default
+    if not math.isfinite(val):
+        return default
+    return max(minimum, int(val))
 
 
 def _path_size_bytes(path: str) -> int:
@@ -1405,35 +1409,62 @@ def _iter_reset_archives(workspace: str | None = None):
 
 
 def _prune_bundle_retention(workspace: str | None = None) -> tuple[int, int]:
+    """归档 bundle 保留上限：三层淘汰交回 worktree_guard，这里只做全局字节回收。
+
+    - 年龄 / 单工作区总量 / 份数三层保留（``GRAPE_WORKTREE_ARCHIVE_KEEP_DAYS``
+      / ``_MAX_MB`` / ``_KEEP``）只存在于归档侧 canonical 实现
+      ``worktree_guard.prune_archive_retention``，本 sweeper 每个 archive root
+      直接复用，**不另立 ``SWEEPER_*`` 开关**：两个 env 控同一策略必然分叉
+      （QA #2259 Required-1）。
+    - 只处理 ``worktree_guard.archive_snapshot_dirs``（``_SNAPSHOT_NAME_RE`` 命中）的
+      时间戳快照目录；bundle/patch/manifest 文件与运维手工放在同层的目录一律不碰。
+    - 全局字节上限回收时 **每 issue 最新一份永不删除**：bundle 是 reset 后未推送
+      commit / 未提交改动 / 未跟踪文件的唯一副本，磁盘压力下宁超上限也不丢副本
+      （QA #2259 Required-2）。
+    - 删除的份随后交 ``worktree_guard.repoint_issue_records`` 重指向：记录不得
+      引用已删快照（无幸存者则清空该字段）。
+
+    返回 ``(cleaned, failed)``。
+    """
     max_bytes = _sweeper_env_int("SWEEPER_BUNDLE_MAX_BYTES",
                                  _DEFAULT_BUNDLE_MAX_BYTES)
     cleaned = 0
     failed = 0
     from src.domains.runtime.engine import worktree_guard
-    entries: list[tuple[float, str, bool]] = []
+    _roots = set()
     for issue_dir, _dirs in _iter_reset_archives(workspace):
+        _roots.add(os.path.dirname(issue_dir))
         try:
-            cleaned += worktree_guard._prune_archive_snapshots(issue_dir)
             cleaned += worktree_guard.prune_wip_snapshots(issue_dir)
         except Exception as e:
             failed += 1
-            log.warning(f"sweeper bundle keep prune failed {issue_dir}: {e}")
+            log.warning(f"sweeper wip prune failed {issue_dir}: {e}")
+    for root in sorted(_roots):
+        try:
+            cleaned += worktree_guard.prune_archive_retention(root)
+        except Exception as e:
+            failed += 1
+            log.warning(f"sweeper archive retention failed {root}: {e}")
+    entries: list[tuple[float, str, str, bool]] = []
+    deleted: dict = {}
+    for issue_dir, _dirs in _iter_reset_archives(workspace):
         snapshots = worktree_guard.archive_snapshot_dirs(issue_dir)
         if not snapshots:
             continue
-        try:
-            newest = max(snapshots, key=os.path.getmtime)
-        except OSError:
-            newest = snapshots[-1]
+        newest = ""
+        for path in reversed(snapshots):
+            if worktree_guard._dir_size_bytes(path):
+                newest = path
+                break
         for path in snapshots:
             try:
                 ts = os.path.getmtime(path)
             except OSError:
                 ts = 0.0
-            entries.append((ts, path, path == newest))
+            entries.append((ts, path, issue_dir, path == newest))
     if max_bytes > 0 and entries:
-        total = sum(_path_size_bytes(p) for _ts, p, _keep in entries)
-        for _ts, path, protected in sorted(entries, key=lambda t: t[0]):
+        total = sum(_path_size_bytes(path) for _ts, path, _i, _keep in entries)
+        for _ts, path, issue_dir, protected in sorted(entries, key=lambda t: t[0]):
             if total <= max_bytes:
                 break
             if protected:
@@ -1443,9 +1474,16 @@ def _prune_bundle_retention(workspace: str | None = None) -> tuple[int, int]:
                 shutil.rmtree(path, ignore_errors=False)
                 total -= size
                 cleaned += 1
+                deleted.setdefault(issue_dir, set()).add(os.path.abspath(path))
             except Exception as e:
                 failed += 1
                 log.warning(f"sweeper bundle max-bytes prune failed {path}: {e}")
+        for issue_dir, gone in deleted.items():
+            try:
+                worktree_guard.repoint_issue_records(issue_dir, gone)
+            except Exception as e:
+                failed += 1
+                log.warning(f"sweeper archive record repoint failed {issue_dir}: {e}")
         if total > max_bytes:
             log.info(f"sweeper bundle retention stops at per-issue floor: "
                      f"{total}B > max {max_bytes}B (newest bundle per issue is kept)")
@@ -1453,7 +1491,6 @@ def _prune_bundle_retention(workspace: str | None = None) -> tuple[int, int]:
         log.info(f"sweeper bundle retention cleaned {cleaned} archive snapshot(s) "
                  f"(max={max_bytes}B)")
     return cleaned, failed
-
 
 def _archive_gc_retention(workspace: str | None = None) -> tuple[int, int]:
     from src.domains.runtime.engine import worktree_guard
