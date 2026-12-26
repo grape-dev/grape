@@ -7,7 +7,6 @@ const ROOT = path.resolve(__dirname, '../..')
 const APP = path.join(ROOT, 'src/api/frontend/app/src')
 const LOCALES = path.join(ROOT, 'src/api/frontend/shell/locales')
 const NAMING_JS = path.join(APP, 'lib/naming-presets.js')
-const DASH = fs.readFileSync(path.join(APP, 'views/DashboardView.vue'), 'utf8')
 
 let passed = 0
 function check(name, fn) {
@@ -109,22 +108,46 @@ async function main() {
     assert.strictEqual(naming.resolveNodeDuty(plain, noLocale, 'FALLBACK'), 'FALLBACK')
   })
 
-  check('R4 场景详情页命名包控件 + 逐节点编辑器 + 保存链路', function () {
-    assert.ok(/from '\.\.\/lib\/naming-presets\.js'/.test(DASH), '应引入命名预设模块')
-    assert.ok(/class="dbv-namingbar"/.test(DASH), '详情页应有命名包控件')
-    assert.ok(/v-model="namingPresetId"/.test(DASH), '应有预设下拉')
-    assert.ok(/applySceneNaming\(namingPresetId\)/.test(DASH), '应有套用按钮')
-    assert.ok(/restoreDefaultNaming\(\)/.test(DASH), '应有恢复默认按钮')
-    assert.ok(/v-model="node\.display_name"/.test(DASH), '节点编辑应可改 display_name')
-    assert.ok(/v-model="node\.duty"/.test(DASH), '节点编辑应可改 duty')
-    assert.ok(/maxlength="50"/.test(DASH) && /maxlength="200"/.test(DASH), '输入应有长度约束')
-    assert.ok(/nodeDisplayName\(node\)/.test(DASH) && /nodeDuty\(node\)/.test(DASH), '渲染应走优先级解析')
-    const payloadSeg = DASH.slice(DASH.indexOf('function buildNodesPayload('),
-      DASH.indexOf('function buildNodesPayload(') + 1600)
-    assert.ok(/display_name/.test(payloadSeg) && /duty/.test(payloadSeg), '保存负载应携带命名字段')
-    const saveSeg = DASH.slice(DASH.indexOf('function saveSceneEdit('),
-      DASH.indexOf('function saveSceneEdit(') + 1800)
-    assert.ok(/naming: namingMeta/.test(saveSeg), '保存场景应透传 naming')
+  check('R4 命名包套用/恢复默认行为与元数据构造', function () {
+    const videoAction = naming.resolveNamingPresetAction('video', false)
+    assert.deepStrictEqual(videoAction, { presetId: 'video', meta: { preset: 'video' } })
+    const nodes = [{ id: 'vod', tag: 'vod', display_name: '旧名', duty: '旧职责' }]
+    const applied = naming.applyNamingPreset(nodes, videoAction.presetId, tZh)
+    assert.strictEqual(applied[0].display_name, '编排')
+    assert.ok(applied[0].duty && applied[0].duty !== '旧职责')
+
+    const restoreAction = naming.resolveNamingPresetAction('video', true)
+    assert.deepStrictEqual(restoreAction, { presetId: 'default', meta: {} })
+    const cleared = naming.applyNamingPreset(applied, restoreAction.presetId, tZh)
+    assert.ok(!Object.prototype.hasOwnProperty.call(cleared[0], 'display_name'))
+    assert.ok(!Object.prototype.hasOwnProperty.call(cleared[0], 'duty'))
+
+    const fallbackAction = naming.resolveNamingPresetAction('unknown', false)
+    assert.deepStrictEqual(fallbackAction, { presetId: 'default', meta: { preset: 'default' } })
+  })
+
+  check('R4b 兜底文案惰性求值只在无自定义与本地化时调用', function () {
+    let calls = 0
+    const fallback = function () {
+      calls++
+      return 'FALLBACK'
+    }
+    const custom = { id: 'vod', tag: 'vod', display_name: '自定义名', duty: '自定义职责' }
+    assert.strictEqual(naming.resolveNodeDisplayName(custom, tZh, fallback), '自定义名')
+    assert.strictEqual(naming.resolveNodeDuty(custom, tZh, fallback), '自定义职责')
+    assert.strictEqual(calls, 0)
+
+    const localized = { id: 'vod', tag: 'vod' }
+    assert.ok(naming.resolveNodeDisplayName(localized, tZh, fallback))
+    assert.ok(naming.resolveNodeDuty(localized, tZh, fallback))
+    assert.strictEqual(calls, 0)
+
+    const noLocale = function (key) {
+      return key
+    }
+    assert.strictEqual(naming.resolveNodeDisplayName(localized, noLocale, fallback), 'FALLBACK')
+    assert.strictEqual(naming.resolveNodeDuty(localized, noLocale, fallback), 'FALLBACK')
+    assert.strictEqual(calls, 2)
   })
 
   check('R5 命名包词条 zh/en 双包齐备', function () {

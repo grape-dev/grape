@@ -252,6 +252,18 @@ def _scene_search_where(q: str, cols: set[str], created_by: str = "") -> tuple[s
     return " AND " + " AND ".join(parts), params
 
 
+def _parse_scene_naming(raw) -> dict:
+    if isinstance(raw, dict):
+        return raw
+    if not raw:
+        return {}
+    try:
+        value = json.loads(raw)
+    except Exception:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 def _query_scenes_from_db(repo_key: str = "", limit: int = None, offset: int = 0,
                           q: str = "", sort: str = "id", minimal: bool = False,
                           created_by: str = "") -> list[dict]:
@@ -367,11 +379,7 @@ def _query_scenes_from_db(repo_key: str = "", limit: int = None, offset: int = 0
             col_offset += 1
         naming = {}
         if _has_naming and len(r) > col_offset:
-            try:
-                _naming = json.loads(r[col_offset] or "{}") if r[col_offset] else {}
-                naming = _naming if isinstance(_naming, dict) else {}
-            except Exception:
-                naming = {}
+            naming = _parse_scene_naming(r[col_offset])
             col_offset += 1
         is_pinned = 0
         if _has_pin and len(r) > col_offset:
@@ -455,11 +463,7 @@ def _query_scene_by_id(scene_id: str, repo_key: str = "") -> Optional[dict]:
                         _advanced_options = {}
                     _col_idx += 1
                 if _has_naming and len(row) > _col_idx:
-                    try:
-                        _nm = json.loads(row[_col_idx] or "{}") if row[_col_idx] else {}
-                        _naming = _nm if isinstance(_nm, dict) else {}
-                    except Exception:
-                        _naming = {}
+                    _naming = _parse_scene_naming(row[_col_idx])
                 return {
                     "scene_id": row[0], "name": row[1], "description": row[2],
                     "display_name": (row[5] if _has_dn and len(row) > 5 else "") or row[1],
@@ -605,11 +609,7 @@ def get_scenes_for_repos(repo_keys: list[str], *, minimal: bool = False) -> dict
             linked_repos = (json.loads(data.get("linked_repos") or "[]") or []) if "linked_repos" in data else []
         except Exception:
             linked_repos = []
-        try:
-            _nm = (json.loads(data.get("naming") or "{}") or {}) if "naming" in data else {}
-            naming = _nm if isinstance(_nm, dict) else {}
-        except Exception:
-            naming = {}
+        naming = {} if minimal else _parse_scene_naming(data.get("naming"))
         out.setdefault(repo_key, []).append({
             "id": data.get("scene_id"), "name": data.get("name"),
             "display_name": data.get("display_name") or data.get("name"),
@@ -1434,8 +1434,12 @@ def _try_set_linked_repos(c, row_id: int, linked_repos_json: str):
 def _try_set_naming(c, row_id: int, naming_json: str):
     try:
         c.execute("UPDATE devops_pipeline_scene SET naming=? WHERE id=?", (naming_json, row_id))
-    except Exception:
-        pass
+    except Exception as exc:
+        msg = str(exc).lower()
+        if "no such column" in msg or "unknown column" in msg or "has no column" in msg:
+            log.warning(f"_try_set_naming: naming column missing row_id={row_id}, skipped: {exc}")
+            return
+        raise
 
 
 def _try_set_display_name(c, row_id: int, display_name: str):

@@ -3167,6 +3167,9 @@ def _validate_scene_node_roles(nodes: list):
 
 NODE_DISPLAY_NAME_MAX_LEN = 50
 NODE_DUTY_MAX_LEN = 200
+NAMING_PRESET_MAX_LEN = 50
+NAMING_KEYS = frozenset({"preset", "nodes"})
+NAMING_NODE_KEYS = frozenset({"display_name", "duty"})
 
 
 def _validate_node_naming_fields(node: dict, tag: str):
@@ -3186,22 +3189,53 @@ def _validate_node_naming_fields(node: dict, tag: str):
                             f"上限 {max_len} 字符")})
 
 
+def _reject_unknown_keys(payload: dict, allowed, label: str):
+    unknown = sorted(str(k) for k in payload if k not in allowed)
+    if unknown:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "message": f"{label}包含未知字段：{'、'.join(unknown)}"})
+
+
 def _validate_scene_naming(naming):
     if not isinstance(naming, dict):
         raise HTTPException(status_code=400, detail={
             "code": 400, "message": "命名配置 naming 必须为对象"})
-    _validate_node_naming_fields(naming, "naming")
+    _reject_unknown_keys(naming, NAMING_KEYS, "命名配置")
+    if "preset" in naming:
+        preset = naming.get("preset")
+        if not isinstance(preset, str) or not preset.strip():
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": "命名配置 preset 必须为非空字符串"})
+        if len(preset) > NAMING_PRESET_MAX_LEN:
+            raise HTTPException(status_code=400, detail={
+                "code": 400,
+                "message": (f"命名配置 preset 超长：当前 {len(preset)} 字符，"
+                            f"上限 {NAMING_PRESET_MAX_LEN} 字符")})
     if "nodes" not in naming:
         return
     nodes_map = naming.get("nodes")
     if not isinstance(nodes_map, dict):
         raise HTTPException(status_code=400, detail={
             "code": 400, "message": "命名配置 naming.nodes 必须为对象映射"})
+    from src.domains.runtime.public import known_agent_roles
+    from src.kernel.agent_roles import ROLES as CANONICAL_ROLES
+    allowed_roles = set(known_agent_roles()) | set(CANONICAL_ROLES)
     for key, entry in nodes_map.items():
+        if key not in allowed_roles:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": f"命名配置节点 '{key}' 不是合法角色"})
         if not isinstance(entry, dict):
             raise HTTPException(status_code=400, detail={
                 "code": 400, "message": f"命名配置节点 {key} 必须为对象"})
+        _reject_unknown_keys(entry, NAMING_NODE_KEYS, f"命名配置节点 {key} ")
         _validate_node_naming_fields(entry, str(key))
+
+
+def _extract_scene_naming(body) -> dict | None:
+    if "naming" not in body.model_fields_set:
+        return None
+    _validate_scene_naming(body.naming)
+    return body.naming
 
 
 def _scene_nodes_payload(nodes: list) -> list:
@@ -3529,9 +3563,7 @@ def create_scene(body: CreateSceneRequest, user: dict = Depends(require_org_memb
     _validate_scene_node_roles(nodes_json := _scene_nodes_payload(body.nodes))
     _validate_scene_nodes(nodes_json)
     _validate_scene_node_artifacts(nodes_json)
-    _naming_given = "naming" in body.model_fields_set
-    if _naming_given:
-        _validate_scene_naming(body.naming)
+    _scene_naming = _extract_scene_naming(body)
     _validate_scene_engine_ids(nodes_json, repo_key, user.get("username") or "",
                                    user.get("org_id") or "")
     _validate_scene_pool_capability(nodes_json, is_new=True)
@@ -3562,7 +3594,7 @@ def create_scene(body: CreateSceneRequest, user: dict = Depends(require_org_memb
             icon=body.icon or "", scene_type="standard",
             pr_subscription_enabled=1 if body.pr_subscription_enabled else 0,
             linked_repos=_linked_repos, user_id=user.get("id") or 0,
-            naming=body.naming if _naming_given else None)
+            naming=_scene_naming)
     except Exception as e:
         err_upper = str(e).upper()
         if "UNIQUE" in err_upper or "DUPLICATE" in err_upper:
@@ -3935,6 +3967,7 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
         except Exception:
             pass
 
+    _require_scene_repo_write(user, repo_key, "repo.scene.update")
     existing = _query_scene_by_id(scene_id, repo_key=repo_key)
     if not existing:
         raise HTTPException(status_code=404, detail={"code": 404, "message": f"场景 '{scene_id}' 不存在"})
@@ -3943,9 +3976,7 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
     _validate_scene_node_roles(nodes_json)
     _validate_scene_nodes(nodes_json)
     _validate_scene_node_artifacts(nodes_json)
-    _naming_given = "naming" in body.model_fields_set
-    if _naming_given:
-        _validate_scene_naming(body.naming)
+    _scene_naming = _extract_scene_naming(body)
     if repo_key:
         _validate_scene_engine_ids(nodes_json, repo_key, user.get("username") or "",
                                    user.get("org_id") or "")
@@ -4005,7 +4036,7 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
         name=body.name, description=body.description, icon=body.icon,
         pr_subscription_enabled=1 if _pr_sub_on else 0 if _pr_sub_on is not None else None,
         linked_repos=_linked_repos, user_id=user.get("id") or 0,
-        naming=body.naming if _naming_given else None)
+        naming=_scene_naming)
 
     log.info(f"Scene updated: id={scene_id} by user={user.get('id')}")
     if _linked_repos is not None:

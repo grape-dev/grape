@@ -41,6 +41,14 @@ export function getNamingPreset(presetId) {
   return NAMING_PRESETS[0]
 }
 
+export function resolveNamingPresetAction(presetId, restoreDefault) {
+  const preset = restoreDefault ? NAMING_PRESETS[0] : getNamingPreset(presetId)
+  return {
+    presetId: preset.id,
+    meta: restoreDefault ? {} : { preset: preset.id },
+  }
+}
+
 function translateText(translate, key) {
   if (typeof translate !== 'function' || !key) return ''
   const text = translate(key)
@@ -65,13 +73,17 @@ export function applyNamingPreset(nodes, presetId, translate) {
   })
 }
 
+function resolveFallback(fallback) {
+  return typeof fallback === 'function' ? fallback() : fallback
+}
+
 export function resolveNodeDisplayName(node, translate, fallback) {
   const custom = node && typeof node.display_name === 'string' ? node.display_name.trim() : ''
   if (custom) return custom
   const tag = node && (node.tag || node.id) ? String(node.tag || node.id) : ''
   const localized = tag ? agentText(translate, tag, 'name') : ''
   if (localized) return localized
-  return fallback || tag
+  return resolveFallback(fallback) || tag
 }
 
 export function resolveNodeDuty(node, translate, fallback) {
@@ -80,5 +92,5 @@ export function resolveNodeDuty(node, translate, fallback) {
   const tag = node && (node.tag || node.id) ? String(node.tag || node.id) : ''
   const localized = tag ? agentText(translate, tag, 'desc') : ''
   if (localized) return localized
-  return fallback || ''
+  return resolveFallback(fallback) || ''
 }

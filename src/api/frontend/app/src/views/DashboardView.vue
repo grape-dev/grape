@@ -1863,6 +1863,7 @@ import {
   NAMING_PRESETS,
   applyNamingPreset as applyNamingPresetToNodes,
   getNamingPreset,
+  resolveNamingPresetAction,
   resolveNodeDisplayName,
   resolveNodeDuty,
 } from '../lib/naming-presets.js'
@@ -2230,6 +2231,7 @@ const detailPrSub = ref(false)
 const editNodes = ref([])
 const flowEditing = ref(false)
 const namingPresetId = ref(NAMING_PRESETS[0].id)
+const editNaming = ref({})
 // 创建
 const createName = ref('')
 const createDesc = ref('')
@@ -3044,11 +3046,15 @@ function namingPresetLabel(preset) {
 }
 function nodeDisplayName(node) {
   const tag = node && (node.tag || node.id) ? node.tag || node.id : ''
-  return resolveNodeDisplayName(node, namingT, agentLabel(tag))
+  return resolveNodeDisplayName(node, namingT, function () {
+    return agentLabel(tag)
+  })
 }
 function nodeDuty(node) {
   const tag = node && (node.tag || node.id) ? node.tag || node.id : ''
-  return resolveNodeDuty(node, namingT, agentDesc(tag))
+  return resolveNodeDuty(node, namingT, function () {
+    return agentDesc(tag)
+  })
 }
 function canToggle(tag) {
   // 2026-11-27：全放开——场景编辑/新建场景里所有角色（含 VOD、Issue）都可取消。
@@ -5072,6 +5078,7 @@ function stayEditing() {
 function discardUnsavedEdit() {
   flowEditing.value = false
   G.window._dashboardEditing = false
+  syncNamingPresetFromSaved()
   clearDashEditMode()
   clearDashDraft(dashOwner.value, dashName.value, 'edit', detail.value ? detail.value.id : '')
   editBaseline.value = ''
@@ -5373,10 +5380,7 @@ function loadSceneDetail(sceneId) {
       const pipeline = scenePipeline ? scenePipeline.pipeline : scenePipelines.value[sceneId] || {}
       detail.value = scene
       viewNodes.value = (pipeline && pipeline.nodes) || []
-      const savedPreset = scene.naming && scene.naming.preset
-      namingPresetId.value = NAMING_PRESETS.some((p) => p.id === savedPreset)
-        ? savedPreset
-        : NAMING_PRESETS[0].id
+      syncNamingPresetFromSaved()
       agents.value = dashData2.agents || []
       agentEngines.value = dashData2.agent_engines || {}
       // Issue #3508：加载场景引擎健康双指标（独立兜底，失败不阻塞详情渲染）
@@ -5605,6 +5609,7 @@ function enterFlowEdit() {
           })
           const originalNodes = (sc && sc.pipeline && sc.pipeline.nodes) || []
           buildEditNodes(originalNodes, agents.value)
+          editNaming.value = normalizeNamingMeta(detail.value && detail.value.naming)
           // 基线 = 服务端当前形态；若随后恢复了草稿，diff 自然为「有未保存改动」
           editBaseline.value = editNodesSnapshot()
           flowEditing.value = true
@@ -5618,6 +5623,7 @@ function enterFlowEdit() {
           // 流程数据取不到仍允许进编辑态（用空节点兜底），但要留痕
           console.warn('[enterFlowEdit] 流程节点加载失败，进入空编辑态', e2)
           buildEditNodes(null, agents.value)
+          editNaming.value = normalizeNamingMeta(detail.value && detail.value.naming)
           editBaseline.value = editNodesSnapshot()
           flowEditing.value = true
           G.window._dashboardEditing = true
@@ -5712,36 +5718,40 @@ function persistSceneNaming(nodes, naming, onSuccess) {
       app().showToast(t('save_failed', { msg: (e.detail && e.detail.message) || e.message }))
     })
 }
-function applySceneNaming(presetId) {
-  const preset = getNamingPreset(presetId)
-  const naming = { preset: preset.id }
+function normalizeNamingMeta(naming) {
+  return naming && typeof naming === 'object' && !Array.isArray(naming) ? naming : {}
+}
+function syncNamingPresetFromSaved() {
+  const saved =
+    detail.value && detail.value.naming && typeof detail.value.naming === 'object'
+      ? detail.value.naming.preset
+      : ''
+  namingPresetId.value = NAMING_PRESETS.some((p) => p.id === saved)
+    ? saved
+    : NAMING_PRESETS[0].id
+  editNaming.value = {}
+}
+function applyNamingPresetToSelection(presetId, restoreDefault) {
+  const action = resolveNamingPresetAction(presetId, restoreDefault)
+  namingPresetId.value = action.presetId
   if (flowEditing.value) {
-    editNodes.value = applyNamingPresetToNodes(editNodes.value, preset.id, namingT)
-    if (detail.value) detail.value.naming = naming
+    editNodes.value = applyNamingPresetToNodes(editNodes.value, action.presetId, namingT)
+    editNaming.value = restoreDefault ? {} : action.meta
     return
   }
-  const current =
-    (detail.value && detail.value.nodes) || viewNodes.value || []
-  const next = applyNamingPresetToNodes(current, preset.id, namingT)
-  persistSceneNaming(next, naming, function () {
+  const current = (detail.value && detail.value.nodes) || viewNodes.value || []
+  const next = applyNamingPresetToNodes(current, action.presetId, namingT)
+  const meta = restoreDefault ? {} : action.meta
+  persistSceneNaming(next, meta, function () {
     viewNodes.value = next
     if (detail.value) detail.value.nodes = next
   })
 }
+function applySceneNaming(presetId) {
+  applyNamingPresetToSelection(presetId, false)
+}
 function restoreDefaultNaming() {
-  namingPresetId.value = NAMING_PRESETS[0].id
-  if (flowEditing.value) {
-    editNodes.value = applyNamingPresetToNodes(editNodes.value, 'default', namingT)
-    if (detail.value) detail.value.naming = {}
-    return
-  }
-  const current =
-    (detail.value && detail.value.nodes) || viewNodes.value || []
-  const next = applyNamingPresetToNodes(current, 'default', namingT)
-  persistSceneNaming(next, {}, function () {
-    viewNodes.value = next
-    if (detail.value) detail.value.nodes = next
-  })
+  applyNamingPresetToSelection(NAMING_PRESETS[0].id, true)
 }
 function saveSceneEdit() {
   // Issue #5999：保存前 trim；启用节点必须 skill 或 Soul 至少其一
@@ -5750,10 +5760,7 @@ function saveSceneEdit() {
     app().showToast(soulErr)
     return
   }
-  const namingMeta =
-    detail.value && detail.value.naming && typeof detail.value.naming === 'object'
-      ? detail.value.naming
-      : {}
+  const namingMeta = normalizeNamingMeta(editNaming.value)
   API()
     .put(
       '/scenes/' +
@@ -5796,6 +5803,7 @@ function cancelSceneEdit() {
   G.window._dashboardEditing = false
   flowEditing.value = false
   editBaseline.value = ''
+  syncNamingPresetFromSaved()
   clearDashEditMode()
   clearDashDraft(dashOwner.value, dashName.value, 'edit', detail.value.id)
 }

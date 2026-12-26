@@ -176,3 +176,55 @@ def test_legacy_scene_without_naming_fields_round_trips_unchanged():
     assert detail["naming"] == {"preset": "video"}
     assert detail["nodes"][0]["display_name"] == "保留"
     assert detail["nodes"][0]["duty"] == "保持不变"
+
+
+def test_rejects_invalid_naming_schema():
+    from src.domains.mgmt.routes.scenes import UpdateSceneRequest, update_scene, _validate_scene_naming
+    _create("sc-8121-schema", [_node("vod")], naming={"preset": "video"})
+
+    bad_cases = [
+        {"preset": 123},
+        {"preset": ""},
+        {"preset": "x" * 51},
+        {"preset": "video", "extra": True},
+        {"nodes": {"unknown_role": {"display_name": "x"}}},
+        {"nodes": {"vod": {"display_name": "ok", "extra": "x"}}},
+        {"nodes": {"vod": {"display_name": "ok"}}, "unexpected": 1},
+    ]
+    for bad in bad_cases:
+        with pytest.raises(HTTPException) as ei:
+            update_scene("sc-8121-schema", UpdateSceneRequest(naming=bad), user=USER, repo=REPO)
+        assert ei.value.status_code == 400
+        with pytest.raises(HTTPException) as ei2:
+            _validate_scene_naming(bad)
+        assert ei2.value.status_code == 400
+
+    assert _detail("sc-8121-schema")["naming"] == {"preset": "video"}
+
+
+def test_try_set_naming_narrow_catch():
+    from src.domains.mgmt.pipeline_config import _try_set_naming
+
+    class _Cursor:
+        def __init__(self, exc):
+            self.exc = exc
+
+        def execute(self, *args, **kwargs):
+            raise self.exc
+
+    import sqlite3
+    _try_set_naming(_Cursor(sqlite3.OperationalError("no such column: naming")), 1, "{}")
+    with pytest.raises(RuntimeError):
+        _try_set_naming(_Cursor(RuntimeError("disk io error")), 1, "{}")
+
+
+def test_get_scenes_for_repos_minimal_skips_naming():
+    from src.domains.mgmt.pipeline_config import get_scenes_for_repos
+    naming = {"preset": "video", "nodes": {"vod": {"display_name": "编排"}}}
+    _create("sc-8121-minimal", [_node("vod")], naming=naming)
+
+    minimal = get_scenes_for_repos([REPO_KEY], minimal=True)
+    assert minimal[REPO_KEY][0]["naming"] == {}
+
+    full = get_scenes_for_repos([REPO_KEY])
+    assert full[REPO_KEY][0]["naming"] == naming
