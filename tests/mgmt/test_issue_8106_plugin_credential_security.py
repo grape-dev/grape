@@ -229,6 +229,41 @@ def test_overlay_plaintext_migration_encrypts_credentials():
             db.commit()
 
 
+def test_cross_tenant_org_cell_handle_rejected():
+    from src.domains.mgmt.auth.credential_cell import put_cell, revoke_cell
+
+    owner = _mk_user("cellown")
+    attacker = _mk_user("cellatk")
+    cell = put_cell(owner["id"], owner["id"], 0, "ov-key-8106")
+    handle = "vault://cred/" + cell["vault_ref"]
+    try:
+        r = client.put(
+            "/api/plugins/openviking/config",
+            json={"config": {"ov_api_key": handle}},
+            headers=_headers(attacker))
+        assert r.status_code == 403, r.text
+        with db_lock:
+            row = db.execute(
+                "SELECT config_json FROM grape_t_plugin_config_overlays"
+                " WHERE scope='personal' AND scope_key=? AND plugin_id='openviking'",
+                (str(attacker["id"]),)).fetchone()
+        assert row is None or handle not in row[0]
+    finally:
+        revoke_cell(owner["id"], 0)
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "DELETE FROM grape_t_ov_credential_cell_revocations WHERE user_id=?",
+                (owner["id"],))
+            c.execute(
+                "DELETE FROM grape_t_plugin_config_overlays"
+                " WHERE scope='personal' AND scope_key=? AND plugin_id='openviking'",
+                (str(attacker["id"]),))
+            for u in (owner, attacker):
+                c.execute("DELETE FROM grape_accounts WHERE id=?", (u["id"],))
+            db.commit()
+
+
 def test_child_env_is_whitelisted(monkeypatch):
     from src.domains.mgmt.plugin_runner.adapters import _child_env
 
