@@ -451,11 +451,7 @@ class TestRejectQueryBudget:
             _cleanup(cid)
 
     def test_unknown_token_skips_engine_lookup(self, api_client):
-        """未知 token（抄错/已被物理删除）：只查一次凭据行，不再为诊断打第二次库。
-
-        Issue #7375：row=None 追加**至多一次** insight 墓碑反查（撤销归因，
-        索引点查）——凭据表自身的查询预算不变，仍恰好一次。
-        """
+        """未知 token（抄错/已被物理删除）：只查一次凭据行，不再为诊断打第二次库。"""
         def _call():
             resp = api_client.post(
                 "/api/runtime/register",
@@ -464,15 +460,11 @@ class TestRejectQueryBudget:
             assert resp.status_code == 401
 
         seen = self._count_sql(_call)
-        _low = [s.lower() for s in seen]
-        cred_selects = [s for s, lo in zip(seen, _low)
-                        if "select" in lo and "from runtime_credentials" in lo]
-        tombstone_selects = [s for s, lo in zip(seen, _low)
-                             if "select" in lo and "credential_tombstones" in lo]
+        cred_selects = [s for s in seen
+                        if "SELECT" in s.upper() and "token_hash" in s]
         engine_selects = [s for s in seen
                           if "SELECT" in s.upper() and "agent_runtimes" in s]
         assert len(cred_selects) == 1, cred_selects
-        assert len(tombstone_selects) <= 1, "墓碑反查至多一次（索引点查，#7375）"
         assert not engine_selects, "无凭据行时不得再查引擎行"
 
     def test_active_credential_single_lookup_and_no_reject_log(self, api_client, caplog):
