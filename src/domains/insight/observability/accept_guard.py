@@ -100,6 +100,22 @@ def reset_state() -> None:
         _suppressed = 0
 
 
+def _format_exception_detail(context) -> str:
+    exc = (context or {}).get("exception")
+    message = str((context or {}).get("message") or "")
+    if exc is None:
+        return message
+    trace = getattr(exc, "__traceback__", None)
+    if trace is not None:
+        import traceback
+        detail = "".join(traceback.format_exception(type(exc), exc, trace)).rstrip()
+    else:
+        detail = repr(exc)
+    if message and message not in detail:
+        detail = f"{detail} [context] {message}"
+    return detail
+
+
 def _log_throttled(context) -> None:
     """窗口内只输出一行 ERROR，行内带窗口内被抑制的条数与首条异常。"""
     global _last_log_at, _suppressed
@@ -115,8 +131,7 @@ def _log_throttled(context) -> None:
         from src.kernel.config import log
     except Exception:
         return
-    exc = (context or {}).get("exception")
-    detail = repr(exc) if exc is not None else str((context or {}).get("message") or "")
+    detail = _format_exception_detail(context)
     log.error(
         f"[accept-guard] accept() out of fd resource: {detail} "
         f"(suppressed={suppressed} in last {log_interval_secs():.0f}s window; "
