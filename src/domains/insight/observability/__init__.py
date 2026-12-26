@@ -249,6 +249,13 @@ from src.domains.insight.observability.node_disk import (
 
 _install_node_disk(registry)
 
+from src.domains.insight.observability.orphan_processes import (
+    install as _install_orphan_processes,
+    collect_orphan_processes,
+)
+
+_install_orphan_processes(registry)
+
 from src.domains.insight.observability.worker_jobs import (
     install as _install_worker_jobs,
     collect_sandbox_worker_job_metrics,
@@ -1391,6 +1398,7 @@ def on_metrics_scrape():
     collect_vcs_legacy_auth_metrics()
     collect_node_policy_metrics()
     collect_node_disk()
+    collect_orphan_processes()
     collect_sandbox_worker_job_metrics()
     collect_context_metrics()
     _refresh_security_rotation_pending()
