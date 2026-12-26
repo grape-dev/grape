@@ -81,7 +81,7 @@ def test_untracked_restored_after_rebuild(repo):
     rec2 = wg.load_reset_record(repo, "6372a", "coding")
     assert rec2["untracked_reconcile"]["status"] == "restored"
     assert "pkg/new.py" in rec2["untracked_reconcile"]["restored"]
-    manifest = os.path.join(rec["archive_dir"], wg.MANIFEST_NAME)
+    manifest = os.path.join(os.path.dirname(rec["bundle_path"]), wg.MANIFEST_NAME)
     assert (json.load(open(manifest, encoding="utf-8"))
             ["untracked_reconcile"]["status"] == "restored")
 
@@ -120,7 +120,7 @@ def test_verify_fails_when_snapshot_declared_but_clean(repo):
     assert verify["reason"] == "snapshot_declared_but_worktree_clean"
     steps = "\n".join(verify["recovery_steps"])
     assert rec["dirty_patch"] in steps
-    assert os.path.join(rec["archive_dir"], "untracked") in steps
+    assert os.path.join(os.path.dirname(rec["bundle_path"]), "untracked") in steps
     assert "status --porcelain" in steps
 
     rec2 = wg.load_reset_record(repo, "6372d", "coding")

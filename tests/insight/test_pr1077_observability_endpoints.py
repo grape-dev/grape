@@ -18,8 +18,8 @@ def _faro_app(monkeypatch, upstream: str, max_body: int):
 def test_faro_collect_disabled_when_upstream_not_configured(monkeypatch):
     client = TestClient(_faro_app(monkeypatch, upstream="", max_body=1024))
     r = client.post("/faro/collect", json={"events": []})
-    assert r.status_code == 204
-    assert r.headers["X-Grape-Faro"] == "disabled"
+    assert r.status_code == 503
+    assert "disabled" in r.text
 
 
 def test_faro_collect_rejects_oversized_payload(monkeypatch):

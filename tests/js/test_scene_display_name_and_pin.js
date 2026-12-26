@@ -46,10 +46,9 @@ check('pipeline label prefers backend scene_name', function () {
   );
 });
 
-check('dashboard renders pinned state from is_pinned', function () {
-  assert.ok(/:class="\{ on: s\.is_pinned \}"/.test(DASHBOARD), 'pin state must be bound to s.is_pinned');
-  assert.ok(/:aria-pressed="s\.is_pinned \? 'true' : 'false'"/.test(DASHBOARD), 'pin toggle must expose pinned state');
-  assert.ok(/t\('scene_pinned'\)/.test(DASHBOARD), 'pinned toast must use the scene_pinned key');
+check('dashboard renders pinned badge from is_pinned', function () {
+  assert.ok(/v-if="s\.is_pinned"/.test(DASHBOARD), 'badge must be bound to s.is_pinned');
+  assert.ok(/t\('scene_pinned'\)/.test(DASHBOARD), 'badge text must use the scene_pinned key');
 });
 
 check('dashboard exposes a pin toggle wired to the row', function () {

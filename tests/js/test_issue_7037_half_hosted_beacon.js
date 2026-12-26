@@ -43,8 +43,6 @@ const GUARD = fs.readFileSync(
 const PIPE = fs.readFileSync(path.join(ROOT, 'src/api/pipeline_executor.py'), 'utf8');
 const WEBHOOK = fs.readFileSync(
   path.join(ROOT, 'src/domains/runtime/routes/webhook.py'), 'utf8');
-const A2A_DISPATCH = fs.readFileSync(
-  path.join(ROOT, 'src/domains/runtime/a2a_dispatch.py'), 'utf8');
 const REPOS_PY = fs.readFileSync(
   path.join(ROOT, 'src/domains/mgmt/routes/repos.py'), 'utf8');
 
@@ -237,7 +235,7 @@ check('写仓前兜底 409 REPO_CREDENTIAL_INCOMPLETE 已落地', function () {
   assert.ok(/REPO_WRITERS/.test(GUARD) && /def is_write_repo_agent/.test(GUARD),
     '只拦写仓 Agent，只读分析不拦');
   assert.ok(/require_repo_credentials_complete/.test(PIPE), '流水线派发接入守卫');
-  assert.ok(/require_repo_creds/.test(A2A_DISPATCH), 'A2A 派发接入守卫');
+  assert.ok(/require_repo_creds/.test(WEBHOOK), 'A2A 派发接入守卫');
   assert.ok(/host-request/.test(REPOS_PY), 'D3 host-request 端点已落地');
 });
 

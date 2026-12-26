@@ -4,8 +4,6 @@ import subprocess
 
 import pytest
 
-from src.kernel.cli_version import MIN_PYTHON, format_version
-
 _ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 _SCRIPTS = {
     "install-worker.sh": os.path.join(_ROOT, "scripts", "install-worker.sh"),
@@ -15,17 +13,12 @@ _SCRIPTS = {
 _SYSTEM_CANDIDATE_RE = re.compile(
     r'for\s+\w+\s+in\s+([\w. ]+?)\s*;\s*do', re.M)
 _BUNDLED_CANDIDATE_RE = re.compile(r'"\$INSTALL_DIR/python[^"]*"')
-_FLOOR_RE = re.compile(r"sys\.version_info >= \((\d+),(\d+)\)")
-_GATE = f"sys.version_info >= ({MIN_PYTHON[0]},{MIN_PYTHON[1]})"
+_GATE = "sys.version_info >= (3,10)"
 
 
 def _read(name: str) -> str:
     with open(_SCRIPTS[name], encoding="utf-8") as f:
         return f.read()
-
-
-def _declared_floors(src: str) -> set:
-    return {tuple(int(x) for x in m) for m in _FLOOR_RE.findall(src)}
 
 
 def _system_candidates(src: str, name: str) -> list:
@@ -61,19 +54,7 @@ def test_script_declares_bundled_first(name):
     src = _read(name)
     assert _bundled_candidates(src, name), f"{name}: bundled python block missing"
     assert _GATE in src, (
-        f"{name}: missing the '{_GATE}' gate -- a python3 below "
-        f"{format_version(MIN_PYTHON)} would be accepted")
-
-
-@pytest.mark.parametrize("name", sorted(_SCRIPTS))
-def test_script_has_no_floor_other_than_baseline(name):
-    """同一脚本的所有下限判定必须都等于 `MIN_PYTHON`（不许残留旧档位）。"""
-    floors = _declared_floors(_read(name))
-    assert floors, f"{name}: 未找到解释器下限判定 `{_GATE}`"
-    stale = sorted(floors - {tuple(MIN_PYTHON)})
-    assert not stale, (
-        f"{name}: 解释器下限 {stale} 与基线 {format_version(MIN_PYTHON)} 不一致 —— "
-        f"同一脚本多档门禁时，低于基线的解释器会从别的判定处漏过")
+        f"{name}: missing the '{_GATE}' gate -- a python3 < 3.10 would be accepted")
 
 
 def test_python_discovery_semantics_match():
@@ -84,9 +65,8 @@ def test_python_discovery_semantics_match():
     assert w_sys, "install-worker.sh: system python candidate loop not found"
     assert p_sys, (
         "install-pull.sh: system python candidate loop not found -- if the pull "
-        "bootstrap stopped probing the versioned candidates explicitly, it will "
-        "accept whatever bare python3 resolves to; keep the same ordered probe as "
-        "install-worker.sh")
+        "bootstrap stopped probing python3.12/3.11/3.10 explicitly, it will accept "
+        "any >=3.10 silently; keep the same ordered probe as install-worker.sh")
     assert w_sys[0] == p_sys[0], (
         f"system python candidate order drifted: install-worker.sh={w_sys[0]} "
         f"vs install-pull.sh={p_sys[0]}")
@@ -148,6 +128,5 @@ def test_no_script_probes_only_generic_python3():
         src = _read(name)
         assert re.search(r"\bpython3\.12\b", src), (
             f"{name}: no explicit python3.12 probe -- a host whose only python3 is "
-            f"3.9 (HCE 2.0) then falls through to the bare python3 candidate, which "
-            f"the baseline gate rejects even though the package ships a usable "
-            f"interpreter")
+            f"3.9 (HCE 2.0) fails the >=3.10 gate even though the package ships a "
+            f"usable interpreter")

@@ -225,34 +225,13 @@ class TestReadPathShortCircuit:
 
 class TestCredentialDecoupling:
 
-    """Issue #7405 起：平台仓储凭据的 403 允许一次 `/repos` 探测，但**只有探测确认仓库
-    不存在**才写仓级不可达台账；401/422/451 与调用方凭据的 403 仍只做调用方级退避。
-    """
-
-    @pytest.mark.parametrize("code", [400, 401, 422, 451])
+    @pytest.mark.parametrize("code", [400, 401, 403, 422, 451])
     def test_caller_scoped_4xx_never_probes_or_fuses(self, store, probe_calls, code):
         st = br.note_permanent_failure(RK, code, operation="issues/62", now=T0)
         assert probe_calls == []
         assert store.writes == []
         assert st.get("vcs_status") != "vcs_missing"
         assert not st.get("vcs_next_probe_at")
-
-    def test_platform_403_probes_and_fuses_only_on_confirmed_absence(self, store, probe_calls):
-        """平台仓储凭据的 403：探测确认 missing 才写仓级不可达台账。"""
-        st = br.note_permanent_failure(RK, 403, operation="issues/62", now=T0)
-        assert probe_calls == [RK]
-        assert st["vcs_status"] == br.VCS_STATUS_UNREACHABLE
-        assert st["vcs_fail_count"] < br.unreachable_disable_threshold()
-        assert br.repo_unreachable(RK) is True
-
-    def test_platform_403_with_uncertain_probe_keeps_ledger_untouched(self, store, monkeypatch):
-        calls = []
-        monkeypatch.setattr(br, "probe_repo",
-                            lambda repo_key, *, client=None: calls.append(repo_key) or "unknown")
-        st = br.note_permanent_failure(RK, 403, operation="issues/62", now=T0)
-        assert calls == [RK]
-        assert store.writes == []
-        assert not st.get("vcs_status")
 
     def test_caller_credential_404_does_not_fuse_repo(self, store, probe_calls):
         st = br.note_permanent_failure(RK, 404, operation="issues/62", now=T0,

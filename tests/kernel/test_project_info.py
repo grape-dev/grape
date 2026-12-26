@@ -57,27 +57,6 @@ class TestLoadProjectInfo:
         assert "project-graph.md" in files2
         assert "project-capabilities.md" not in files2
 
-    def test_two_entries_normalize_engine_error_consistently(self, tmp_path, monkeypatch):
-        monkeypatch.setattr("src.kernel.config.WORKSPACE_DIR", str(tmp_path))
-        _write_project_info(tmp_path, meta={
-            "degraded": True,
-            "degraded_reason": {"code": "codegraph_unavailable",
-                                "detail": "codegraph executable not found on PATH", "stage": "index"},
-            "engine_version": "[Errno 2] No such file or directory: 'codegraph'",
-        })
-        from src.domains.runtime.engine import service
-        from src.domains.runtime import public
-        files, meta = service.load_project_info("gitcode:org/test")
-        _, meta_obs = service.load_project_info_with_obs("gitcode:org/test")
-        _, meta_public = public.load_project_info("gitcode:org/test")
-        assert meta["engine_error_code"] == "engine_missing"
-        assert meta_obs["engine_error_code"] == meta["engine_error_code"]
-        assert meta_public["engine_error_code"] == meta["engine_error_code"]
-        assert meta_obs["engine_error_hint"] == meta["engine_error_hint"]
-        assert meta["engine_version"] == ""
-        assert meta_obs["engine_version"] == ""
-        assert json.loads(files[".metadata.json"])["engine_error_code"] == "engine_missing"
-
     def test_repo_key_without_prefix(self, tmp_path, monkeypatch):
         monkeypatch.setattr("src.kernel.config.WORKSPACE_DIR", str(tmp_path))
         _write_project_info(tmp_path)

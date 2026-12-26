@@ -104,16 +104,12 @@ def _drive_loop(client, execute_fn, active_prefill=None, max_concurrent=20,
                 active_task_objs=None):
     if active_prefill is None:
         active_prefill = set()
-    if active_task_objs is None and active_task_objs_prefill is not None:
-        active_task_objs = active_task_objs_prefill
 
     async def _run():
         await agent_mod._run_loop(client, [4], poll_interval=0.001,
                                   heartbeat_interval=999, max_concurrent=max_concurrent,
                                   _test_execute=execute_fn, _test_active=active_prefill,
-                                  _test_active_tasks=active_tasks_prefill,
-                                  _test_active_task_objs=active_task_objs,
-                                  _test_active_run_tokens=active_run_tokens_prefill)
+                                  _test_active_task_objs=active_task_objs)
     try:
         asyncio.run(asyncio.wait_for(_run(), timeout=0.8))
     except asyncio.TimeoutError:
@@ -156,10 +152,7 @@ def test_same_issue_conflict_requeued():
         await asyncio.sleep(1)
 
     client = FakeClient([task])
-    _drive_loop(client, _fake_execute, active_prefill={"isess-A"},
-                active_tasks_prefill={"occupant-A": "isess-A"},
-                active_task_objs_prefill={"occupant-A": occupant},
-                active_run_tokens_prefill={"occupant-A": "gen-1"})
+    _drive_loop(client, _fake_execute, active_prefill={"isess-A"})
     assert client.requeued == [tid], "同 Issue 冲突应 requeue 回滚，避免 dispatched 悬空"
 
 

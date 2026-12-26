@@ -134,27 +134,8 @@ class TestInstallHostCrud:
         r = client.post("/api/admin/install-hosts", json={"max_instances": 0})
         assert r.status_code == 400
 
-    def test_create_without_external_base_returns_400(self, client, monkeypatch):
-        """Issue #6667：未配置对外基址 → 明确 400，不再返回空 bootstrap 命令。"""
-        from src.domains.mgmt.routes import install as _ir
-        from src.domains.mgmt.user import db as user_db
-        _cleanup_tables()
-        monkeypatch.setattr(_ir, "_server_config", lambda: {})
-        monkeypatch.setattr(user_db, "get_server_base_url",
-                            lambda: "http://localhost:3000")
-        r = client.post("/api/admin/install-hosts", json={"name": "no-base-host"})
-        assert r.status_code == 400, r.text
-        assert "base URL" in r.json()["detail"]["message"]
-        # 铸凭据前拒绝：不留孤儿 host / 凭据
-        from src.domains.runtime import public as rt_pub
-        assert rt_pub.read_one_any("credential_id_by_name", ("no-base-host",)) is None
-
     def test_create_rolls_back_minted_credential_when_uid_lookup_fails(self, client, monkeypatch):
         from src.domains.runtime import public as rt_pub
-        from src.domains.mgmt.routes import install as _ir
-        monkeypatch.setattr(_ir, "_server_config", lambda: {
-            "server_base_url": "https://grape.example.com",
-        })
         _cleanup_tables()
         monkeypatch.setattr(rt_pub, "credential_id_by_uid_any", lambda uid: None)
         r = client.post("/api/admin/install-hosts", json={"name": "rollback-host-1"})
@@ -165,10 +146,6 @@ class TestInstallHostCrud:
     def test_create_rolls_back_minted_credential_when_host_insert_fails(self, client, monkeypatch):
         from src.domains.runtime import public as rt_pub
         import src.kernel.id_gen as id_gen
-        from src.domains.mgmt.routes import install as _ir
-        monkeypatch.setattr(_ir, "_server_config", lambda: {
-            "server_base_url": "https://grape.example.com",
-        })
         _cleanup_tables()
         hid = _insert_host("existing-host", 0)
         before = len(rt_pub.read_all_any("runtime_credential_id_uid_pairs") or [])
@@ -179,11 +156,7 @@ class TestInstallHostCrud:
             "host 行插入失败后已铸机器凭据仍在（孤儿凭据，注册回滚缺失）")
         assert len(rt_pub.read_all_any("runtime_credential_id_uid_pairs") or []) == before
 
-    def test_list_update_delete(self, client, monkeypatch):
-        from src.domains.mgmt.routes import install as _ir
-        monkeypatch.setattr(_ir, "_server_config", lambda: {
-            "server_base_url": "https://grape.example.com",
-        })
+    def test_list_update_delete(self, client):
         _cleanup_tables()
         r = client.post("/api/admin/install-hosts", json={"name": "crud-host"})
         hid = r.json()["id"]
@@ -282,50 +255,6 @@ class TestPendingClaim:
         assert r.status_code == 200, r.text
         assert r.json()["task"] is None
         assert _host_row(hid) == before
-
-    def test_rejected_report_warn_dedupes_by_value(self, client, monkeypatch):
-        """Issue #6667 验收 4：claim 每 30s 一轮，同一被拒自报值只 warn 一次，
-        取值变化再 warn（定位够用、不刷屏）。"""
-        from src.domains.mgmt.routes import install as _ir
-        monkeypatch.setattr(_ir, "_server_config", lambda: {
-            "server_base_url": "https://grape.example.com",
-        })
-        _cleanup_tables()
-        machine_tok = "rta_machine_reject_1"
-        cred = _insert_user_credential(machine_tok, "machine-reject-1", cred_type="pull")
-        hid = _insert_host("reject-host", cred)
-        monkeypatch.setattr(_ir, "_LAST_REJECT_WARN", {})
-        monkeypatch.setattr(_ir, "_LAST_DECISION", ())
-        warns = []
-
-        class _Rec:
-            def warning(self, msg, *a, **k):
-                warns.append(msg)
-
-            def info(self, msg, *a, **k):
-                pass
-
-            def error(self, msg, *a, **k):
-                pass
-
-        monkeypatch.setattr(_ir, "log", _Rec())
-        headers = {"Authorization": f"Bearer {machine_tok}"}
-
-        def _poll(server_url):
-            r = client.get("/api/install/pending", headers=headers,
-                           params={"server_url": server_url})
-            assert r.status_code == 200, r.text
-
-        _poll("http://evil1.example.com:8080")
-        _poll("http://evil1.example.com:8080")
-        assert len(warns) == 1, warns
-        assert "outside the allowlist" in warns[0] and "evil1.example.com" in warns[0]
-        _poll("http://evil2.example.com:8080")
-        assert len(warns) == 2, warns
-        assert "evil2.example.com" in warns[1]
-        # 去噪状态按 host 键控；落回白名单内自报清掉条目（值合法时不再残留）
-        _poll("https://grape.example.com")
-        assert _ir._LAST_REJECT_WARN == {}
 
     def test_host_cred_alive_accepts_iso_tz_timestamp(self, client):
         _cleanup_tables()

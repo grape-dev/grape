@@ -54,7 +54,7 @@ check('列表状态列按「已启用且指令为空」渲染 ⚠ 徽标', funct
   assert.ok(block.indexOf("dispatchReasonText(t.dispatch_state_reason, 'list')") >= 0,
     'title 应经 dispatchReasonText 按原因 code 取词条');
   // 启停圆点不能被徽标挤掉（原有语义保留）
-  assert.ok(block.indexOf('t.enabled') >= 0 && block.indexOf('apv-state-off') >= 0,
+  assert.ok(block.indexOf('t.enabled') >= 0 && block.indexOf('apv-off') >= 0,
     '徽标之外仍要显示启停圆点');
 });
 

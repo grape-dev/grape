@@ -299,9 +299,7 @@ class TestSystemdUnits:
     def test_worker_unit_sets_local_claimer(self):
         content = (REPO_ROOT / "deploy/systemd/grape-worker-server.service").read_text(encoding="utf-8")
         assert "GRAPE_LOCAL_CLAIMER=1" in content
-        # 并发上限由宿主机 MemTotal 推导（engine/concurrency.py）：单元里固定取值会
-        # 盖掉推导，小内存节点因此保留 OOM 缺陷（Issue #4515）。
-        assert "RUNTIME_MAX_CONCURRENT_TASKS" not in content
+        assert "RUNTIME_MAX_CONCURRENT_TASKS" in content
 
     def test_units_set_process_role(self):
         roles = {"grape-server.service": "server",

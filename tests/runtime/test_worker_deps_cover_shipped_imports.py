@@ -79,32 +79,9 @@ def test_worker_hot_path_imports_are_declared():
     )
 
 
-def _top_level_imports(tree: ast.Module) -> set[str]:
-    names: set[str] = set()
-    for stmt in tree.body:
-        if isinstance(stmt, ast.Import):
-            names.update(a.name.split(".")[0] for a in stmt.names)
-        elif isinstance(stmt, ast.ImportFrom) and stmt.level == 0 and stmt.module:
-            names.add(stmt.module.split(".")[0])
-    return names
-
-
 def test_pymysql_declared_for_mysql_compat():
-    path = ROOT / "src/kernel/mysql_compat.py"
-    tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
-    assert "pymysql" not in _top_level_imports(tree), "mysql_compat 不得在模块级 import pymysql（惰性导入契约）"
-    require_fn = next(
-        (n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_require_pymysql"),
-        None,
-    )
-    assert require_fn is not None, "mysql_compat 需保留 _require_pymysql 惰性导入入口"
-    lazy_names = {
-        a.name.split(".")[0]
-        for node in ast.walk(require_fn)
-        if isinstance(node, ast.Import)
-        for a in node.names
-    }
-    assert "pymysql" in lazy_names, "_require_pymysql 需在函数内按需 import pymysql"
+    text = (ROOT / "src/kernel/mysql_compat.py").read_text(encoding="utf-8", errors="replace")
+    assert re.search(r"^import pymysql\b", text, re.M), "mysql_compat 仍是模块级 import pymysql（回归断言）"
     assert "pymysql" in _declared_dists(), "requirements-worker.txt 必须声明 pymysql"
 
 

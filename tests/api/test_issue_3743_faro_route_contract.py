@@ -32,16 +32,16 @@ def test_both_prefixes_registered_on_same_endpoint(monkeypatch):
 def test_post_never_405_and_disabled_503(monkeypatch, path):
     client = TestClient(_spa_app(monkeypatch, upstream=None))
     r = client.post(path, content=b"{}", headers={"content-type": "application/json"})
-    assert r.status_code == 204, f"{path} 应 204 disabled（未配 GRAPE_FARO_UPSTREAM）"
-    assert r.headers["X-Grape-Faro"] == "disabled"
+    assert r.status_code == 503, f"{path} 应 503 disabled（未配 GRAPE_FARO_UPSTREAM）"
+    assert r.text == '{"error":"faro relay disabled"}'
 
 
 def test_disabled_bodies_identical_across_prefixes(monkeypatch):
     client = TestClient(_spa_app(monkeypatch, upstream=None))
     a = client.post("/faro/collect", content=b"{}", headers={"content-type": "application/json"})
     b = client.post("/api/faro/collect", content=b"{}", headers={"content-type": "application/json"})
-    assert a.status_code == b.status_code == 204
-    assert a.headers["X-Grape-Faro"] == b.headers["X-Grape-Faro"] == "disabled"
+    assert a.status_code == b.status_code == 503
+    assert a.text == b.text
 
 
 @pytest.mark.parametrize("path", ["/faro/collect", "/api/faro/collect"])
@@ -143,7 +143,10 @@ def test_feature_off_503_logged_debug_for_both_prefixes(install, path, monkeypat
     with caplog.at_level(logging.DEBUG, logger="devops-bot"):
         r = client.post(path, content=b"{}", headers={"content-type": "application/json"})
 
-    assert r.status_code == 204
-    bad = [rec for rec in caplog.records
-           if path in rec.getMessage() and rec.levelno >= logging.WARNING]
-    assert not bad, [(rec.levelname, rec.getMessage()) for rec in bad]
+    assert r.status_code == 503
+    records = [rec for rec in caplog.records
+               if path in rec.getMessage() and "status=503" in rec.getMessage()]
+    assert len(records) == 1, [(rec.levelname, rec.getMessage()) for rec in records]
+    assert records[0].levelno == logging.DEBUG, (records[0].levelname, records[0].getMessage())
+    assert not any(rec.levelno >= logging.ERROR for rec in caplog.records), \
+        [(rec.levelname, rec.getMessage()) for rec in caplog.records if rec.levelno >= logging.ERROR]

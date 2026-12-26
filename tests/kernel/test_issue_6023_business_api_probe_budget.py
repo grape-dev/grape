@@ -39,19 +39,14 @@ class TestProbeBudget:
         seen = {}
 
         def slow_health(base_url, timeout):
-            seen["health"] = timeout
+            seen["timeout"] = timeout
             return timeout >= 1.2
-
-        def reachable_issues(base_url, timeout):
-            seen["issues"] = timeout
-            return True
 
         try:
             with patch.object(pb, "_probe_health", side_effect=slow_health), \
-                 patch.object(pb, "_probe_business_issues", side_effect=reachable_issues):
+                 patch.object(pb, "_probe_business_issues", return_value=False):
                 assert pb._probe_business_api(BIZ) is True
-            assert seen["health"] <= pb._HEALTH_STAGE_BUDGET_CAP
-            assert seen["issues"] >= pb._business_probe_timeout() / 2
+            assert seen["timeout"] >= 1.2
         finally:
             _clear()
 

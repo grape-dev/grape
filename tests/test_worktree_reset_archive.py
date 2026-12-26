@@ -209,7 +209,6 @@ def test_dirty_tracked_archives_patch(repo):
 
 def test_archive_bundle_failure_refuses_cleanup(repo, monkeypatch):
     wt = _wt(repo)
-    _commit(wt, "unpushed work", ("b.txt", "v2\n"))
     with open(os.path.join(wt, "new.txt"), "w", encoding="utf-8") as f:
         f.write("x\n")
     monkeypatch.setattr(repogit, "bundle_create",
@@ -332,7 +331,6 @@ def test_guard_issue_workdir_removal_archives_then_allows(repo, ws):
 
 def test_guard_issue_workdir_removal_refuses_on_archive_failure(repo, ws, monkeypatch):
     wt = _wt(repo, "22")
-    _commit(wt, "unpushed work", ("b.txt", "v2\n"))
     with open(os.path.join(wt, "new.txt"), "w", encoding="utf-8") as f:
         f.write("x\n")
     monkeypatch.setattr(repogit, "bundle_create",
@@ -543,7 +541,6 @@ def test_unparsable_git_dir_kept(repo, ws):
 
 def test_archive_dir_and_artifacts_private(repo):
     wt = _wt(repo, "35")
-    _commit(wt, "unpushed work", ("b.txt", "v2\n"))
     with open(os.path.join(wt, "secret.env"), "w", encoding="utf-8") as f:
         f.write("TOKEN=placeholder\n")
     assert repogit.cleanup_issue_worktree(repo, "coding", "35") is True

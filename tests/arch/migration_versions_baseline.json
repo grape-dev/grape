@@ -198,7 +198,6 @@
     "202611280003": "ensure-a2a-dispatch-fingerprint-table",
     "202611280004": "issue4913-run-id-registry-table",
     "202611280008": "issue5326-broadcast-enabled-column",
-    "202611280009": "issue5472-repo-host-failures",
     "202611300010": "track-obs-tables",
     "202611300011": "track-node-kind-column",
     "202611300012": "track-column-comments",

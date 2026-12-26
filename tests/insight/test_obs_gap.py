@@ -49,7 +49,6 @@ def _set_rule(name, **fields):
         c = db.cursor()
         c.execute(f"UPDATE obs_alert_rules SET {sets} WHERE name=?", (*fields.values(), name))
         db.commit()
-        al._short_cache_clear("rules")
 
 
 def _rule_id(name):
@@ -254,14 +253,20 @@ def test_platform_level_gap_events_never_reach_user_face():
     from src.kernel.session_manager import db, db_lock
     rid = _mk_runtime(RT_GLOBAL, scope="global", last_seen=_now() - timedelta(minutes=30))
     _set_rule("runtime_silent", enabled=1, threshold=900)
-    _set_rule("runtime_silent", level="platform")
+    with db_lock:
+        c = db.cursor()
+        c.execute("UPDATE obs_alert_rules SET level='platform' WHERE name='runtime_silent'")
+        db.commit()
     try:
         gmod.probe_all()
         user = {"id": UID, "username": "gap-tester", "org_id": 0, "org_role": "owner"}
         dims = {e["dim_key"] for e in al.list_events(user, limit=50)}
         assert f"runtime:{rid}" not in dims, "平台级事件不该出现在用户面"
     finally:
-        _set_rule("runtime_silent", level="user")
+        with db_lock:
+            c = db.cursor()
+            c.execute("UPDATE obs_alert_rules SET level='user' WHERE name='runtime_silent'")
+            db.commit()
 
 
 def test_admin_gaps_endpoint_and_threshold_policy():

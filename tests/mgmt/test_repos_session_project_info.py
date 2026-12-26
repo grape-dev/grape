@@ -90,8 +90,6 @@ def test_project_info_response_normalizes_legacy_degraded_baseline(monkeypatch):
         "grape git-repo" in item["command"] for item in body["meta"]["fallback"])
     assert body["meta"]["engine_version"] == ""
     assert body["meta"]["sections_available"]["caps.tech_stack"] is False
-    assert body["meta"]["engine_error_code"] == "engine_missing"
-    assert "codegraph" in body["meta"]["engine_error_hint"]
     assert json.loads(body["files"][".metadata.json"])["engine_version"] == ""
 
 

@@ -96,11 +96,6 @@ A2A 事件判定用 `seq > 任务源事件 seq`，并用"事件时间晚于任�
 
 ## 完成时点自动补派（Issue #5484）
 
-> 现状更正（Issue #7026）：「完成时点自动补派下游」**未在当前主线落地**——
-> `handoff_autocompensate.py` 仅存在于已废弃的 arch-weekly-11-yaw 系谱线，
-> `grape_completed_no_handoff_total{result}` 无生产写入方。当前实际兜底 =
-> **原会话续跑一次**（#5425 的 `resume_missing_handoff`）；下文为原始设计存档。
-
 两段式只解决「提示 + 告警」；完成时点仍然缺交接时，平台**默认自己把棒交出去**，
 消除「完成即断链」（#5430 / #5431 / #5463 实证：只能人工 `a2a redo` 救活）。
 
@@ -111,7 +106,7 @@ A2A 事件判定用 `seq > 任务源事件 seq`，并用"事件时间晚于任�
   载荷带 `compensated_by=auto:{task_id}`（同时写进 `context`——a2a 端点只把 context 落进
   事件，标记不进 context 就不可审计），并在后台线程执行，不阻塞任务收尾。
 - **幂等**：复用规范交棒键 `handoff:{task_id}:{target_agent}`（端点唯一索引语义），
-  另在 `agent_tasks.errors` 预写 `HANDOFF_MISSING` + `status=dispatching` 认领标记，
+  另在 `agent_tasks.errors` 预写 `COMPLETED_NO_HANDOFF` + `status=dispatching` 认领标记，
   两条收尾路径并发命中同一任务也只派一次。
 - **开关**：meta `handoff:auto_compensate`（默认开）。写 `0/false/no` 关闭后回退为「只告警
   不补派」；关闭时仍落 `status=disabled` 标记——缺交接是事实，开关只决定是否补派。
@@ -123,12 +118,9 @@ A2A 事件判定用 `seq > 任务源事件 seq`，并用"事件时间晚于任�
 
 - 应用内规则 `completed_no_handoff`（`alerts.SEED_RULES`，user 级 / 1h 窗口 / gt 0）：
   指标由 `runtime.public.alerts_completed_no_handoff_split(window, presence)` 按仓库统计
-  `status='completed'` 且 errors 含 `HANDOFF_MISSING` 且不含 `HANDOFF_RECOVERED`
-  （Issue #7026：续跑轮成功交棒后 complete_task 写入的自愈终态标记，已自愈不计入）
-  的任务数；仓库维度按 2h 存在期保留，完成滑出 1h 统计窗口后按 0 值求值并
-  resolved（避免维度消失导致永久 firing）。命中出 `obs_alert_events`
-  （`dim_key=repo:<repo_key>`），驾驶舱/仓库视图可见。续跑被跳过 / 续跑失败 /
-  无托管身份的真断链不会带 RECOVERED 标记，仍照常计入。
+  `status='completed'` 且 errors 含 `COMPLETED_NO_HANDOFF` 的任务数；仓库维度按 2h
+  存在期保留，完成滑出 1h 统计窗口后按 0 值求值并 resolved（避免维度消失导致永久
+  firing）。命中出 `obs_alert_events`（`dim_key=repo:<repo_key>`），驾驶舱/仓库视图可见。
 - Prometheus：`grape_completed_no_handoff_total{result}`（compensated / idempotent /
   disabled / failed / skipped / no_identity）只有 result 枚举标签、无 repo 标签，故
   `deploy/alerts.yml` 的 `GrapeCompletedNoHandoff` 按全局求和；只对

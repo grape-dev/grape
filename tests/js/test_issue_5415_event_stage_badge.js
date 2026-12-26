@@ -74,12 +74,11 @@ async function main() {
   catchAll('EventView 引用共享阶段模块', function () {
     assert.ok(/from '\.\.\/lib\/stage-meta\.js'/.test(ev));
   });
-  catchAll('EventView 渲染阶段徽标', function () {
+  catchAll('EventView 渲染阶段徽标 + 迷你进度条', function () {
     assert.ok(/ev__stagebadge/.test(ev));
-    assert.ok(/isPipelineEvent/.test(ev));
-    assert.ok(/stageBadgeLabel/.test(ev));
-    assert.ok(/stageHoverTitle/.test(ev));
-    assert.ok(/pipelineStage/.test(ev));
+    assert.ok(/ev__ministage/.test(ev));
+    assert.ok(/ev__minidot/.test(ev));
+    assert.ok(/stageNodes/.test(ev));
   });
   catchAll('EventView 非流水线事件显示中性标签', function () {
     assert.ok(/ev__nonpipeline/.test(ev));

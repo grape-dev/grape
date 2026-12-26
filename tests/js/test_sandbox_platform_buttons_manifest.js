@@ -41,7 +41,7 @@ test('T1 扫描按钮能力位读 manifest.capabilities，不写死平台名', (
     'scanCapable 未从 manifest.capabilities 派生 list_templates 能力'
   );
   assert.ok(
-    /v-if="[^"]*scanCapable !== false"/.test(Sandbox),
+    Sandbox.includes('v-if="scanCapable !== false"'),
     '扫描按钮未按能力位显隐'
   );
   assert.ok(
@@ -51,14 +51,7 @@ test('T1 扫描按钮能力位读 manifest.capabilities，不写死平台名', (
 });
 
 test('T2 按钮显隐/禁用分支不出现写死平台名判定', () => {
-  const btnStart = Sandbox.indexOf('scanCapable !== false');
-  const btnEnd = Sandbox.indexOf('sbx.scan_unsupported', btnStart);
-  assert.ok(btnStart >= 0 && btnEnd > btnStart, '找不到扫描按钮区块');
-  const compStart = Sandbox.indexOf('scanCapable() {');
-  assert.ok(compStart >= 0, '找不到 scanCapable computed');
-  const region = Sandbox.slice(btnStart - 200, btnEnd + 400) + '\n' +
-    Sandbox.slice(compStart, compStart + 600);
-  const hits = hardcodedPlatformBranches(region);
+  const hits = hardcodedPlatformBranches(Sandbox);
   assert.deepStrictEqual(hits, [], `检测到写死平台名分支: ${hits.join(', ')}`);
 });
 

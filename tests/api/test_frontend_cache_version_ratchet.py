@@ -32,7 +32,7 @@ FROZEN = {
         'echarts.min.js': '1',
         'faro-web-sdk.iife.js': '1',
         'faro-web-tracing.iife.js': '1',
-        'faro.js': '10',
+        'faro.js': '9',
         'host-status.js': '1',
         'marked.min.js': '1',
         'oauth-buttons.js': '2',

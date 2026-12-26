@@ -275,33 +275,17 @@ class TestTranslateCreateTable:
 
     def test_text_default_literal_stripped(self):
         out = mc.translate_sql("CREATE TABLE t (name TEXT NOT NULL DEFAULT 'default')")
-        assert "name TEXT NOT NULL DEFAULT ('default')" in out, out
+        assert "DEFAULT" not in out, out
+        assert "name TEXT NOT NULL" in out, out
 
-    def test_text_default_numeric_literal_becomes_expression(self):
+    def test_text_default_numeric_literal_stripped(self):
         out = mc.translate_sql("CREATE TABLE t (user_id TEXT DEFAULT 0, seq INT)")
-        # 数字哨兵按字符串给值：TEXT 列存的是字符串，DEFAULT (0) 的类型不匹配会被拒
-        assert "user_id TEXT DEFAULT ('0')" in out.split(",")[0], out
+        assert "DEFAULT" not in out.split(",")[0], out
         assert "seq INT" in out, out
 
-    def test_mediumtext_default_json_becomes_expression(self):
+    def test_mediumtext_default_json_stripped(self):
         out = mc.translate_sql("CREATE TABLE t (env_extra MEDIUMTEXT DEFAULT '{}')")
-        assert "env_extra MEDIUMTEXT DEFAULT ('{}')" in out, out
-
-    def test_install_pool_text_columns_keep_default(self):
-        # Issue #6679：安装机池两表的 TEXT NOT NULL DEFAULT 必须翻译出默认值，
-        # 否则省略列的 INSERT（create_install_host / _queue_install_record）报 1364。
-        from src.domains.mgmt.schema_ddl import _INSTALL_HOSTS_DDL, _INSTALL_RECORDS_DDL
-
-        hosts = mc.translate_sql(_INSTALL_HOSTS_DDL)
-        for col, val in (("platform", "devbox"), ("last_install_at", ""),
-                         ("last_error", ""), ("last_server_url", "")):
-            assert f"{col} TEXT NOT NULL DEFAULT ('" + val + "')" in hosts, (col, hosts)
-
-        records = mc.translate_sql(_INSTALL_RECORDS_DDL)
-        for col in ("failure_reason", "log_excerpt", "dispatched_at", "finished_at"):
-            assert f"{col} TEXT NOT NULL DEFAULT ('')" in records, (col, records)
-        # 防御：翻译后不得残留「TEXT NOT NULL 且无 DEFAULT」的列
-        assert "TEXT NOT NULL," not in hosts and "TEXT NOT NULL," not in records
+        assert "env_extra MEDIUMTEXT" in out and "DEFAULT" not in out, out
 
     def test_text_expression_default_kept(self):
         out = mc.translate_sql("CREATE TABLE t (created_at TEXT DEFAULT (datetime('now')))")

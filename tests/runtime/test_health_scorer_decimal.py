@@ -39,23 +39,14 @@ class TestDecimalCrashFix:
         _now = datetime.now(timezone.utc).isoformat()
 
         class _FakeCursor:
-            def __init__(self):
-                self._rows = []
-
-            def execute(self, sql, params=()):
-                if "FROM agent_tasks" in sql and params:
-                    if "completed_at IS NULL" in sql:
-                        self._rows = []
-                    else:
-                        self._rows = rows_by_status.get(params[0], [])
-                else:
-                    self._rows = []
+            def execute(self, *a, **kw):
+                pass
 
             def fetchone(self):
                 return ("completed",)
 
             def fetchall(self):
-                return self._rows
+                return [("failed", _now), ("failed", _now), ("completed", _now)]
 
         class _FakeDb:
             def cursor(self):

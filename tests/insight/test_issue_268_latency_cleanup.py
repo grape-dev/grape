@@ -102,8 +102,8 @@ class TestMysqlDialect:
         monkeypatch.setattr(mc, "get_db_backend", lambda: "mysql")
 
         captured = []
-        monkeypatch.setattr(
-            latency, "db_pair", lambda domain: (_make_mock_db(captured), MagicMock()))
+        monkeypatch.setattr(latency, "db", _make_mock_db(captured))
+        monkeypatch.setattr(latency, "db_lock", MagicMock())
 
         latency._maybe_cleanup()
 
@@ -119,8 +119,8 @@ class TestMysqlDialect:
         monkeypatch.setattr(mc, "get_db_backend", lambda: "sqlite")
 
         captured = []
-        monkeypatch.setattr(
-            latency, "db_pair", lambda domain: (_make_mock_db(captured), MagicMock()))
+        monkeypatch.setattr(latency, "db", _make_mock_db(captured))
+        monkeypatch.setattr(latency, "db_lock", MagicMock())
 
         latency._maybe_cleanup()
 
