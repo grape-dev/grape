@@ -59,6 +59,15 @@
               @keyup.enter="doSearch"
             />
             <button class="bt bt-p bt-s" @click="doSearch">{{ tt('query') }}</button>
+            <div class="sm__scope-row">
+              <button
+                v-for="a in scopeAgents"
+                :key="a"
+                class="bt bt-ghost bt-s sm__scope-chip"
+                :class="{ 'is-active': scopeFilter === a }"
+                @click="scopeFilter = (scopeFilter === a ? 'all' : a)"
+              >{{ scopeAgentLabel(a) }}</button>
+            </div>
             <button
               :class="['bt bt-s', sort === 'latest' ? 'bt-tg' : 'bt-o']"
               @click="setSort('latest')"
@@ -954,10 +963,11 @@ function td2(key) {
 // ── Agent 图标+颜色映射（按角色键索引；旧 tag 经 toRole 归一后查询）──
 // 筛选值域保持旧 tag（后端出入参旧值域，M1 红线）；展示文案走角色解析
 const scopeAgents = ['all', 'vod', 'issue', 'coding', 'qa', 'sre']
+const scopeFilter = ref('all')
 function scopeAgentLabel(tag) {
   const roleKey = toRole(tag)
   const meta = AGENT_META[roleKey] || {}
-  return agentText(roleKey) || meta.label || tag
+  return agentText(tt, roleKey, 'name') || meta.label || tag
 }
 const AGENT_META = {
   aligner: { icon: '🔍', label: 'Aligner', color: '#B07A8B' },
@@ -979,7 +989,7 @@ const CAT_BG = {
 function agentMeta(sk) {
   const roleKey = toRole(sk.tag || sk.agent_type || '')
   const meta = AGENT_META[roleKey] || {}
-  const label = agentText(roleKey) || meta.label || roleKey
+  const label = agentText(tt, roleKey, 'name') || meta.label || roleKey
   return { ...meta, label }
 }
 function catBg(s) {
