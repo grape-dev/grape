@@ -6,12 +6,12 @@ import json
 import os
 import re
 import socket
-import ssl
 import subprocess
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
 from src.domains.mgmt.plugin_market.schema import load_plugin_schema
+from src.kernel.endpoint_guard import PinnedHTTPSConnection, default_ssl_context
 
 CHECK_SCHEMA = "schema"
 SEVERITY_ERROR = "error"
@@ -475,21 +475,6 @@ def probe_mcp_stdio(command: str, args: list | None = None, cwd: str | None = No
         hint="确认 MCP server 能启动并响应 tools/list（连接失败/无响应/非 JSON-RPC 输出视为命令无效）")
 
 
-class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-
-    def __init__(self, pinned_ip: str, hostname: str, **kwargs):
-        super().__init__(pinned_ip, **kwargs)
-        self._pinned_ip = pinned_ip
-        self._pinned_hostname = hostname
-
-    def connect(self):
-        sock = socket.create_connection((self._pinned_ip, self.port), timeout=self.timeout)
-        self.sock = self._context.wrap_socket(sock, server_hostname=self._pinned_hostname)
-
-
-PinnedHTTPSConnection = _PinnedHTTPSConnection
-
-
 @dataclass
 class RemoteTarget:
 
@@ -555,26 +540,16 @@ def _resolve_probe_target(url: str, allow_private: bool) -> RemoteTarget | Probe
         return ProbeResult(PROBE_INVALID, reason=e.error.reason, hint=e.error.hint)
 
 
-_SSL_CTX_CACHE = None
-
-
-def _probe_ssl_context():
-    global _SSL_CTX_CACHE
-    if _SSL_CTX_CACHE is None:
-        _SSL_CTX_CACHE = ssl.create_default_context()
-    return _SSL_CTX_CACHE
-
-
-probe_ssl_context = _probe_ssl_context
+probe_ssl_context = default_ssl_context
 
 
 def _probe_request_once(target: _ProbeTarget, method: str,
                         timeout: float) -> tuple[int | None, str]:
     try:
         if target.scheme == "https":
-            conn = _PinnedHTTPSConnection(
+            conn = PinnedHTTPSConnection(
                 target.pinned_ip, target.host, port=target.port, timeout=timeout,
-                context=_probe_ssl_context())
+                context=probe_ssl_context())
         else:
             conn = http.client.HTTPConnection(target.pinned_ip, port=target.port, timeout=timeout)
         try:

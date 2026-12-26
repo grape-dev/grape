@@ -2067,6 +2067,33 @@ def append_skipped_event(repo_key: str, event_type: str, reason: str, detail: st
             log.warning(f"Event skipped FAILED: {e}")
 
 
+ISSUE_DETAIL_VISIBLE_SKIP_REASONS = (
+    "user_confirm_done",
+    "user_cancel",
+    "user_resume",
+    "user_resume_noop",
+    "user_resume_dispatch_failed",
+)
+
+
+def get_issue_visible_skipped(repo_key: str, issue_id: str, limit: int = 50) -> list[dict]:
+    if not repo_key or not issue_id:
+        return []
+    reasons = ISSUE_DETAIL_VISIBLE_SKIP_REASONS
+    reason_placeholders = ",".join("?" for _ in reasons)
+    normalized_issue_id = str(issue_id).lstrip("#")
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "SELECT reason, event_type, detail, created_at FROM event_skipped "
+            "WHERE repo_key=? AND issue_id IN (?,?) AND reason IN ("
+            + reason_placeholders + ") ORDER BY id DESC LIMIT ?",
+            (repo_key, str(issue_id), normalized_issue_id, *reasons, int(limit)))
+        rows = c.fetchall()
+    return [{"reason": r[0] or "", "event_type": r[1] or "",
+             "detail": r[2] or "", "created_at": r[3] or ""} for r in rows]
+
+
 def merge_event_payload(seq: int, extra: dict) -> bool:
     if not seq or not isinstance(extra, dict) or not extra:
         return False
