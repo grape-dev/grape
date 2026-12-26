@@ -14,7 +14,6 @@ _DOMAINS = ("runtime", "insight")
 _OPERATIONS = ("apply", "revert", "status", "prepare")
 _STATUSES = ("ok", "dry_run", "degraded", "error", "unknown")
 _STATUS_BUCKETS = _STATUSES + ("other",)
-_ROW_RESULTS = ("read", "inserted", "updated", "reverted", "skipped", "failed")
 
 _LOCK = threading.Lock()
 _INSTALLS: list[dict[str, Any]] = []
@@ -59,11 +58,6 @@ def install(registry: Any) -> bool:
             return False
         _INSTALLS.append(inst)
         return True
-
-
-def reset_installs() -> None:
-    with _LOCK:
-        _INSTALLS.clear()
 
 
 def record_operation(domain: Any, operation: Any, status: Any, *,

@@ -18,10 +18,9 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "scripts"))
 
-import bootstrap_3db as bootstrap  # noqa: E402
-
 
 def main(argv=None) -> int:
+    import bootstrap_3db as bootstrap
     ap = argparse.ArgumentParser(description="grape_accounts 镜像入口")
     ap.add_argument("--env-file", default=None, help="含 GRAPE_DSN_MGMT/RUNTIME/INSIGHT 的 env 文件")
     ap.add_argument("--check", action="store_true", help="只读检查镜像状态")

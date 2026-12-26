@@ -1,3 +1,10 @@
+"""Account mirror field protection helpers.
+
+B2 numeric value-source ledger (currently undecided, tracked in Issue #8066):
+- MAX_REPORTED_ERRORS = 20 -> <undecided: 需要错误报告条数的业务或观测要求>
+- ERROR_DETAIL_MAX_CHARS = 160 -> <undecided: 需要错误明细字段长度的观测/日志要求>
+- REVERT_REASON_MAX_CHARS = 120 -> <undecided: 需要账本 revert_error 字段长度的存储/观测要求>
+"""
 from __future__ import annotations
 
 import json
@@ -24,7 +31,6 @@ MIRROR_TABLES = {
     "runtime": "grape_t_runtime_account_mirror",
     "insight": "grape_t_insight_account_mirror",
 }
-PRIVATE_FIELDS = ("email",)
 MAX_REPORTED_ERRORS = 20
 ERROR_DETAIL_MAX_CHARS = 160
 REVERT_REASON_MAX_CHARS = 120
