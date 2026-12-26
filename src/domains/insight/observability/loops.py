@@ -7,7 +7,8 @@ from typing import Any, Dict, List, Optional
 log = logging.getLogger(__name__)
 
 KNOWN = ("obs_alert", "obs_gap", "obs_rollup", "obs_sample", "obs_log_cleanup",
-         "obs_alert_retention", "obs_usage_archive", "obs_trace_stamp", "pipeline_advance")
+         "obs_alert_retention", "obs_usage_archive", "obs_trace_stamp",
+         "obs_log_patrol", "pipeline_advance")
 
 _STATE: Dict[str, Dict[str, Any]] = {}
 

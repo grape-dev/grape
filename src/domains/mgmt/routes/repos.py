@@ -7,6 +7,7 @@ import time
 from fastapi import APIRouter, HTTPException, Depends, Request, Query
 from pydantic import BaseModel, ConfigDict, Field
 from src.kernel.config import log, WORKSPACE_DIR
+from src.kernel.db_lock_metrics import LockAcquireTimeout
 from src.domains.mgmt.user import db as user_db
 from src.domains.mgmt.user.repo_manager import (
     fetch_repos_with_role, setup_webhook, find_existing_webhook, create_repo,
@@ -23,6 +24,7 @@ from src.api.oauth_token import with_oauth_token
 from src.kernel.auth_sdk.auth_token import is_takeover_session
 from src.domains.mgmt.git_credential_grant import GIT_CREDENTIAL_TTL as _CREDENTIAL_TTL
 from src.domains.mgmt.auth.audit import log_audit
+from src.kernel import probe_stale_observability as _probe_stale_obs
 from src.domains.mgmt.user.repo_ownership import (
     _HOST_PERMISSION_CODES,
     _VCS_DENY,
@@ -84,6 +86,22 @@ MEMBER_REFRESH_DEADLINE = _parse_member_refresh_deadline(
 _MEMBER_REFRESH_WAIT_GRACE = 5.0
 
 REPO_PROBE_INTERVAL = int(os.environ.get("REPO_PROBE_INTERVAL", "300") or 0)
+
+PROBE_STALE_BATCH_DEFAULT = 2
+PROBE_STALE_BATCH_MAX = 20
+
+
+def _resolve_probe_stale_batch(raw=None) -> int:
+    if raw is None:
+        raw = os.environ.get("PROBE_STALE_BATCH")
+    try:
+        value = int(raw) if raw not in (None, "") else PROBE_STALE_BATCH_DEFAULT
+    except (TypeError, ValueError):
+        value = PROBE_STALE_BATCH_DEFAULT
+    return max(1, min(PROBE_STALE_BATCH_MAX, value))
+
+
+PROBE_STALE_BATCH = _resolve_probe_stale_batch()
 
 
 from src.domains.mgmt.user.host_status import (
@@ -709,12 +727,72 @@ def _probe_repo_token(username: str, user_id, provider: str) -> str:
         return ""
 
 
+def _probe_stale_signals(stale_hits):
+    signals = []
+    from src.kernel.token_resolver import TokenResolver
+    from src.domains.mgmt.vcs import create_provider
+    for repo_key, provider, owner, repo_name in stale_hits:
+        bot_token = ""
+        try:
+            bot_token = TokenResolver(create_provider(provider)).read_stored_token(repo_key)
+        except Exception as e:
+            log.warning(
+                f"probe: bot token read failed repo={repo_key} provider={provider}: "
+                f"{type(e).__name__}: {e}")
+            bot_token = ""
+        bot_token_404 = False
+        if bot_token:
+            try:
+                import urllib.error
+                with _platform_api_get(provider, bot_token,
+                                       _platform_api_root(provider, owner, repo_name)) as resp:
+                    status = getattr(resp, "status", 200)
+                log.info(
+                    f"probe: vcs api repo={repo_key} provider={provider} "
+                    f"status={status} outcome=ok")
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    bot_token_404 = True
+                    log.info(
+                        f"probe: vcs api repo={repo_key} provider={provider} "
+                        f"status=404 outcome=not_found")
+                else:
+                    log.warning(
+                        f"probe: vcs api repo={repo_key} provider={provider} "
+                        f"status={e.code} outcome=http_error")
+            except Exception as e:
+                log.warning(
+                    f"probe: vcs api repo={repo_key} provider={provider} "
+                    f"status=error outcome=error error={type(e).__name__}")
+        signals.append({
+            "repo_key": repo_key,
+            "user_token_404": True,
+            "bot_token_404": bot_token_404,
+        })
+    return signals
+
+
+def _emit_stale_fuse(user_id, stale_repos):
+    stale_count = len(stale_repos)
+    payload = {
+        "stale_count": stale_count,
+        "batch": PROBE_STALE_BATCH,
+        "pending": stale_count,
+        "repos": stale_repos,
+    }
+    from src.domains.insight.observability.events import Event, bus
+    bus.publish(Event(type="probe_stale_fuse", payload=payload))
+    _probe_stale_obs.observe_fuse(stale_count)
+    log_audit("probe_stale_fuse", user_id=user_id, detail=dict(payload))
+
+
 def _probe_stale_repos(user_id):
     import concurrent.futures, urllib.request, urllib.error, json as _json
     from src.kernel.repo_key import repo_address
 
     all_repos = user_db.get_managed_repos(user_id)
     if not all_repos:
+        _probe_stale_obs.set_pending(0)
         return
 
     from src.domains.runtime.public import list_vcs_platforms
@@ -756,6 +834,7 @@ def _probe_stale_repos(user_id):
             if e.code == 404:
                 log.warning(f"probe: {repo_key} unreachable (404, unverifiable) — "
                             f"keep managed row, owner action required")
+                return repo_key, provider, owner, repo_name
         except Exception:
             pass
 

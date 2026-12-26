@@ -4,6 +4,7 @@
 # 探测，全不可用时打印装包指引并 exit 1，本脚本据此中止。
 PY="${PY:-$(bash "$(dirname "$0")/grape-python.sh")}" || exit 1
 echo "=== Running all contract checks ==="
+"$PY" scripts/check_declared_deps.py --check-install-scripts || exit 1
 ./scripts/check-shared-versions.sh || exit 1
 "$PY" scripts/check-i18n-keys.py || exit 1
 # Issue #4239：调用方差集卡点——静态 t('<ns>.<key>') 必须在语言包有词条，
@@ -24,11 +25,31 @@ echo "=== Running all contract checks ==="
 "$PY" scripts/check_change_size.py --warn || exit 1
 "$PY" scripts/check_metric_collectable.py --warn || exit 1
 # Issue #536：危险 DDL 卡点——db_setup.py 新增 DROP/RENAME/MODIFY COLUMN 必须收口
-"$PY" scripts/check-destructive-ddl.py || exit 1
+DDL_BASE="${GRAPE_PR_DIFF:-}"
+DDL_BASE_SOURCE=pr_metadata
+if [ -z "$DDL_BASE" ]; then
+  _pr="${PR_NUMBER:-${GRAPE_PR_NUMBER:-}}"
+  _owner="${REPO_OWNER:-${REPO_FULL_NAME%%/*}}"
+  _repo="${REPO_NAME:-${REPO_FULL_NAME#*/}}"
+  _grape="${GRAPE_CLI_BIN:-grape}"
+  if [ -n "$_pr" ] && [ -n "$_owner" ] && [ -n "$_repo" ] \
+     && command -v "$_grape" >/dev/null 2>&1; then
+    DDL_BASE="$("$_grape" git-repo pulls get --owner "$_owner" --repo "$_repo" \
+      --number "$_pr" --json-out 2>/dev/null \
+      | "$PY" -c 'import sys,json; b=json.load(sys.stdin).get("base") or {}; print((b.get("sha") or b.get("ref") or "").strip())' 2>/dev/null)"
+  fi
+  [ -n "$DDL_BASE" ] || DDL_BASE_SOURCE=default_branch
+fi
+if [ -n "$DDL_BASE" ]; then
+  "$PY" scripts/check-destructive-ddl.py --base "$DDL_BASE" --base-source "$DDL_BASE_SOURCE" || exit 1
+else
+  "$PY" scripts/check-destructive-ddl.py || exit 1
+fi
 # Issue #2227：grape CLI 能力漂移卡点——部署线必须支持 `git-repo commits --sha`
 # （按分支/SHA 核验目标分支是否已实现）。无 grape 环境显式 SKIP 不误报；存在但缺
 # `--sha` 时 FAIL 并输出实际版本与缺失项。可用 GRAPE_CLI_BIN 指定被测二进制。
 "$PY" scripts/check_grape_cli_drift.py || exit 1
+"$PY" scripts/check_runtime_baseline.py || exit 1
 # Issue #2462 A3：跨域读查询名闭包——代码引用的 lib 函数与命名查询必须都在
 # 目标域 public 模块的注册面内（lib 开关关闭时这类漂移在测试里不可见，
 # 只会在三库三机切换时以 AttributeError/KeyError 暴露，因此做成静态门禁）。

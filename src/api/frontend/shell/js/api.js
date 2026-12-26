@@ -902,12 +902,14 @@ const API = (() => {
   function _reportLatency(url, method, status, durationMs) {
     try {
       if (durationMs < _LATENCY_THRESHOLD_MS) return;  // 快请求不上报
-      var path = url.replace(BASE, '');
+      if (typeof status !== 'number' || status < 100 || status > 599) return;
+      var path = String(url || '').replace(BASE, '');
+      if (path.indexOf('/') !== 0 || path.indexOf('//') === 0 || path.length > 256) return;
       // 跳过 Worker 轮询和上报自身
       for (var i = 0; i < _LATENCY_SKIP_PREFIXES.length; i++) {
         if (path.startsWith(_LATENCY_SKIP_PREFIXES[i])) return;
       }
-      _latencyBuffer.push({ url: path, method: method, status: status, durationMs: durationMs, ts: Date.now() });
+      _latencyBuffer.push({ url: path, method: String(method || 'GET').toUpperCase(), status: status, durationMs: Math.round(durationMs), ts: Date.now() });
       if (_latencyBuffer.length >= _LATENCY_BATCH_SIZE) {
         _flushLatency();
       } else if (!_latencyTimer) {
@@ -921,9 +923,15 @@ const API = (() => {
     var batch = _latencyBuffer.splice(0);
     _latencyTimer = null;
     try {
-      // sendBeacon：异步不阻塞页面，即使页面关闭也能发出
-      var blob = new Blob([JSON.stringify({ entries: batch })], { type: 'application/json' });
-      navigator.sendBeacon(BASE + '/latency/report', blob);
+      var token = localStorage.getItem('token');
+      if (!token) return;
+      fetch(BASE + '/latency/report', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token},
+        body: JSON.stringify({ entries: batch }),
+        keepalive: true,
+        credentials: 'same-origin'
+      }).catch(function() {});
     } catch(e) { /* ignore */ }
   }
 

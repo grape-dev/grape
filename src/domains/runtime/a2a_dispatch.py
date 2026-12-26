@@ -2840,7 +2840,7 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
     _fingerprint = _hashlib.sha256(
         f"{repo_key}|{issue_number_early}|{agent_name}".encode()).hexdigest()[:16]
     from src.api.a2a_dispatch_idempotency import (
-        compute_dispatch_fingerprint, A2A_CLOSED_FOLLOWUP_PAYLOAD_KEY)
+        compute_dispatch_fingerprint, find_fingerprint_duplicate, A2A_CLOSED_FOLLOWUP_PAYLOAD_KEY)
     _dispatch_fp = compute_dispatch_fingerprint(
         repository, issue_number_early, agent_name, payload)
     from src.api.a2a_handoff_anchor import resolve_issue_sync_anchor
@@ -3284,6 +3284,15 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                     _skip_code, ("", []))
                 if _skip_code in ("target_scene_not_found", "target_scene_missing_node"):
                     _skip_detail = {"target_node": target_node or _DEFAULT_TARGET_NODE}
+                # #7498(45748)：重复交办把既有记录 seq 放进 detail 与顶层同名键，
+                # 调用方无需拆 original_event 即可核对是否已送达。
+                _skip_extra = {}
+                if _skip_code == "duplicate_handoff":
+                    _dup_seq = int(_redirect.get("existing_seq") or 0)
+                    _skip_detail = {"existing_seq": _dup_seq, "duplicate_of": _dup_seq}
+                    _skip_extra = {"existing_seq": _dup_seq, "duplicate_of": _dup_seq}
+                # A2A scene gate：仓外场景交办 → 409，并把本仓库可用场景清单回传，
+                # 调用方据此直接改对（不再去历史事件抄 target_scene_id）。
                 _avail_scenes: list = []
                 if _skip_code == "target_scene_not_in_repo":
                     _avail_scenes = _redirect.get("available_scenes") or []
@@ -3323,6 +3332,8 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                     detail=_skip_detail,
                     status_code=409 if _skip_code == "target_scene_not_in_repo" else 200,
                     original_event=_redirect.get("original_event"),
+                    # Issue #4922：跨流水线跳过同样透出结构化错误码/缺失字段/样例，
+                    # 调用方可直接修正 target_scene_id / target_node 后重试。
                     error_code=_skip_error_code,
                     error_message=_err_msg,
                     missing_fields=_skip_missing,
@@ -3331,9 +3342,9 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                     repo_key=repo_key,
                     resolution_source=_a2a_resolution_source,
                     idempotency_key=_idem_key,
-                    extra={k: v for k, v in _build_handoff_endpoint_hint(
+                    extra={**_skip_extra, **{k: v for k, v in _build_handoff_endpoint_hint(
                         available_endpoint=_PIPELINE_HANDOFF_PATH).items()
-                        if k != "reason"},
+                        if k != "reason"}},
                 ), _a2a_degraded)
 
         _issue_vcs_verdict_cache = ""
@@ -3466,6 +3477,16 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                     message=(f"issue_number '{issue_number}' not found in repository "
                              f"'{repository}' (repo_key={repo_key}): "
                              f"跨仓转交请先在目标仓完成建单，再用真实落地单号发起 A2A"))
+
+        _fp_dup = None
+        if issue_number and not _force and not _idem_key:
+            _fp_dup = find_fingerprint_duplicate(
+                repo_key, issue_number, agent_name, _dispatch_fp,
+                exclude_seq=_a2a_ref_seq, statuses=("completed",))
+            if _fp_dup and not _queue and not _issue_sync_anchor:
+                return _a2a_stamp_degraded(_a2a_guard_skip_response(
+                    repo_key, issue_number, agent_name, "",
+                    "duplicate_key", _fp_dup), _a2a_degraded)
 
         _qa_review_delay_blockers = []
         if agent_name == "coding" or (pr_number and agent_name == "qa"):

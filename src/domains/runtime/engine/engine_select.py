@@ -1931,7 +1931,23 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "", username: str
         })
     return out
 
-_ENGINE_DETACH_AFTER_SECONDS = int(os.environ.get("ENGINE_DETACH_AFTER_SECONDS", "0"))
+_ENGINE_DETACH_SUGGESTED_SECONDS = 8 * 3600
+
+
+def engine_detach_after_seconds() -> int:
+    from src.kernel.config import env_int
+    return env_int("ENGINE_DETACH_AFTER_SECONDS", 0, minimum=0,
+                   why="失联引擎软归档阈值（秒）；0 表示禁用，建议 28800（8h）；"
+                       "8h 建议值来源 docs/weekly-06/engine-binding-truth-sync-design.md")
+
+
+def engine_archive_policy() -> dict:
+    _after = engine_detach_after_seconds()
+    return {
+        "enabled": _after > 0,
+        "after_seconds": _after,
+        "suggested_after_seconds": _ENGINE_DETACH_SUGGESTED_SECONDS,
+    }
 
 def cleanup_scene_engine_bindings(rid_list: list, commit: bool = True) -> int:
     if not rid_list:
@@ -2010,46 +2026,6 @@ def merge_duplicate_engine_rows(credential_id: int, c=None) -> dict:
     return _merge_duplicate_engine_rows_locked(credential_id, c, _own_tx)
 
 
-def _find_scene_bindings_for_runtime(c, runtime_id: int) -> list:
-    import json as _json
-    hits = []
-    try:
-        from src.domains.mgmt import public as _mgmt_scene_find
-        rows = _mgmt_scene_find.list_active_scene_bindings()
-    except Exception as _e:
-        log.warning(f"_find_scene_bindings_for_runtime: query failed: {_e}")
-        return hits
-    for row_id, repo_key, scene_id, nodes_str in rows:
-        try:
-            nodes = _json.loads(nodes_str or "[]") if nodes_str else []
-        except Exception:
-            continue
-        for node in nodes:
-            eids = node.get("engine_runtime_ids") or []
-            if runtime_id in eids:
-                hits.append((row_id, repo_key or "", scene_id or "",
-                             node.get("tag") or node.get("id") or "", eids))
-    return hits
-
-def _find_autopilot_tasks_for_runtime(c, runtime_id: int) -> list:
-    import json as _json
-    out = []
-    try:
-        from src.domains.mgmt import public as _mgmt_apb
-        rows = _mgmt_apb.list_enabled_autopilot_engine_ids()
-    except Exception as _e:
-        log.warning(f"_find_autopilot_tasks_for_runtime: query failed: {_e}")
-        return out
-    for tid, tname, eids_str in rows:
-        try:
-            eids = _json.loads(eids_str) if eids_str else []
-        except Exception:
-            continue
-        if isinstance(eids, list) and runtime_id in eids:
-            out.append({"id": tid, "name": tname or f"task-{tid}"})
-    return out
-
-
 def _engine_uid_by_rid(c, runtime_id) -> str:
     try:
         row = c.execute("SELECT COALESCE(engine_uid,'') FROM agent_runtimes WHERE id=?",
@@ -2119,24 +2095,36 @@ def get_detached_engine_hints(scene_row_id: int = 0, runtime_ids: list | None = 
 
 
 def soft_archive_zombie_runtime(c, runtime_id: int, runtime_name: str = "",
-                                now_iso: str = "") -> bool:
+                                now_iso: str = "", *, reference_index=None,
+                                unfinished_ids=None, unfinished_error: str = "") -> bool:
+    from src.kernel.db_errors import DB_ERRORS
+    from src.domains.runtime.engine.archive_guard import runtime_archive_block_reason
     try:
         row = c.execute(
-            "SELECT detached_from_scenes_at FROM agent_runtimes WHERE id=?",
+            "SELECT detached_from_scenes_at, COALESCE(engine_uid,'') "
+            "FROM agent_runtimes WHERE id=?",
             (runtime_id,)).fetchone()
-    except Exception as e:
+    except DB_ERRORS as e:
         log.warning(f"soft_archive_zombie_runtime: read runtime={runtime_id} failed: {e}")
         return False
     if not row:
         return False
     if row[0]:
         return False
+    runtime_uid = str(row[1] or "") if len(row) > 1 else ""
+    block = runtime_archive_block_reason(
+        c, runtime_id, runtime_uid, index=reference_index,
+        unfinished_ids=unfinished_ids, unfinished_error=unfinished_error)
+    if block:
+        log.warning(
+            f"soft_archive_zombie_runtime: skip referenced runtime={runtime_id} reason={block}")
+        return False
     stamp = now_iso or datetime.now(timezone.utc).isoformat()
     try:
         c.execute(
             "UPDATE agent_runtimes SET status='offline', detached_from_scenes_at=? "
             "WHERE id=?", (stamp, runtime_id))
-    except Exception as e:
+    except DB_ERRORS as e:
         log.warning(f"soft_archive_zombie_runtime: mark runtime={runtime_id} failed: {e}")
         return False
     try:
@@ -2154,18 +2142,26 @@ def _detach_dead_engine_bindings() -> dict:
     from src.domains.runtime.engine.health import parse_dt
     from src.kernel.session_manager import db, db_lock
 
-    if _ENGINE_DETACH_AFTER_SECONDS <= 0:
-        return {"detached": 0, "disabled": True}
+    _detach_after = engine_detach_after_seconds()
+    if _detach_after <= 0:
+        return {"detached": 0, "disabled": True, "threshold_seconds": 0}
+
+    from src.domains.runtime.engine.archive_guard import (
+        load_archive_reference_index, find_scene_bindings, find_autopilot_tasks,
+        unfinished_task_runtime_ids,
+    )
 
     now = _time.time()
-    cutoff_ts = now - _ENGINE_DETACH_AFTER_SECONDS
+    cutoff_ts = now - _detach_after
     stats = {"detached": 0, "scenes_cleaned": 0, "audit_rows": 0}
+    reference_index = load_archive_reference_index()
 
     with db_lock:
         c = db.cursor()
         try:
             c.execute(
-                "SELECT id, name, last_seen_at FROM agent_runtimes "
+                "SELECT id, name, last_seen_at, COALESCE(engine_uid,'') "
+                "FROM agent_runtimes "
                 "WHERE (detached_from_scenes_at='' OR detached_from_scenes_at IS NULL)")
             candidates = c.fetchall()
         except Exception as e:
@@ -2173,17 +2169,20 @@ def _detach_dead_engine_bindings() -> dict:
             return stats
 
         dead = []
-        for rid, rname, last_seen in candidates:
+        for rid, rname, last_seen, ruid in candidates:
             ts = parse_dt(last_seen)
             if ts is None or ts <= cutoff_ts:
-                dead.append((rid, rname))
+                dead.append((rid, rname, ruid or ""))
         if not dead:
             return stats
 
+        unfinished_ids, unfinished_error = unfinished_task_runtime_ids(
+            c, [rid for rid, _rname, _ruid in dead])
+
         now_iso = datetime.now(timezone.utc).isoformat()
-        for rid, rname in dead:
-            bindings = _find_scene_bindings_for_runtime(c, rid)
-            affected_tasks = _find_autopilot_tasks_for_runtime(c, rid)
+        for rid, rname, ruid in dead:
+            bindings = find_scene_bindings(reference_index, rid, ruid)
+            affected_tasks = find_autopilot_tasks(reference_index, rid, ruid)
 
             try:
                 cleaned = cleanup_scene_engine_bindings([rid])
@@ -2206,14 +2205,18 @@ def _detach_dead_engine_bindings() -> dict:
                     log.warning(f"_detach_dead_engine_bindings: audit insert scene={row_id} failed: {e}")
 
             try:
-                if soft_archive_zombie_runtime(c, rid, rname or "", now_iso=now_iso):
+                if soft_archive_zombie_runtime(
+                        c, rid, rname or "", now_iso=now_iso,
+                        reference_index=reference_index,
+                        unfinished_ids=unfinished_ids,
+                        unfinished_error=unfinished_error):
                     stats["detached"] += 1
             except Exception as e:
                 log.warning(f"_detach_dead_engine_bindings: mark runtime={rid} failed: {e}")
         db.commit()
 
     if stats["detached"]:
-        log.info(f"_detach_dead_engine_bindings: {stats} (threshold={_ENGINE_DETACH_AFTER_SECONDS}s)")
+        log.info(f"_detach_dead_engine_bindings: {stats} (threshold={_detach_after}s)")
     return stats
 
 def _candidate_reject_reasons(m: dict, cfg: dict, agent_type: str = "",

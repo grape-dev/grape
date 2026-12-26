@@ -41,7 +41,7 @@ GRAFANA_URL=http://<sibling-host>:3000 LOKI_URL=http://<loki-host>:3100 \
 
 ## 告警规则
 
-`alerts/alerts-grape-sre.json` 是 Grafana 统一告警规则的导出（rule group `grape-sre`，label `severity`/`team`）。
+`alerts/alerts-grape-sre.json` 与 `alerts/alerts-grape-logstream.json`（Issue #6680 应用日志断流）是 Grafana 统一告警规则的导出（rule group `grape-sre`，label `severity`/`team`）。
 `import-dashboards.sh` 按 `(folder, title)` 幂等 upsert：缺的建、有的改。
 
 这里原则上**只放 `deploy/alerts.yml` 没覆盖的规则**，避免同一指标出现两套阈值。
@@ -56,8 +56,14 @@ Issue #6686 起允许两类例外，都登记退出条件：
 | 业务进程不可达 | `min by (job,host)(up{job=~"grape-.+-(mgmt\|event\|worker\|insight)"}) < 1` | 1m | P1 | `alerts.yml` 只看业务指标，不看进程/scrape 存活 |
 | 节点指标抓取掉线 | `min by (host)(up{job=~"grape-.+-node"}) < 1` | 2m | P2 | 同上，主机层盲区 |
 | 入口 5xx 超阈值（排除 RUM 反代） | 排除 `/faro/collect` 与 `/api/faro/collect` 后 5xx 比例 ≥ 0.5% | 5m | P1 | 阈值与 `alerts.yml` 的 `GrapeHTTPErrorRateWarning`（0.5%）一致；差别只在于排除 RUM 反代双前缀（见下） |
+| 前端加载看门狗多会话聚合 | `grape-web` 的 `boot-watchdog` 事件排除无头/自动化 UA（`browser_name` 含 headless/bot 等 token）后，10m 窗口内 ≥3 个不同 `session_id` | 5m | P2 | 替代仓外规则源 `grape-stall.yaml` 的「单条事件 `for:0s` 即时派单」旧判据（24h 88 次派单噪音）；单会话单条事件恒 Normal 不派单；`for:5m` < 窗口 10m，避免旧日志滑出窗口后永不触发 |
+
+「前端加载看门狗多会话聚合」的规则源是仓外的 `grape-stall.yaml`（运维侧 provisioning 目录，未随仓库入库）；
+本目录的 `alerts/alerts-grape-sre.json` 是它在仓库内的等价导出。两者同源，**改一处必须同步另一处**，
+否则下次运维侧按 `grape-stall.yaml` 重建/手改时会把导出覆盖回旧判据（Issue #4797）。
 | `GrapeWorkerTmpUsageHigh` | `max by (host)(grape_node_tmp_used_ratio) > 0.85` | 10m | warning | 兜底（Issue #6686）：15 台 worker /tmp >85% 曾完全无告警（`alerts.yml` 未进生产 `rule_files`）。0.85 是 0.8/0.9 两档之间的兜底档；退出条件：`alerts.yml` 进入生产加载路径后删除本条 |
 | `GrapeAlertRuleSetIncomplete` | `sum(prometheus_rule_group_rules{rule_group=~"grape-(business\|gateway)"}) or vector(0) < 1` | 10m | warning | 元告警（Issue #6686）：`alerts.yml` 的两个规则组未被 Prometheus 加载（或自监控抓取缺失、无法证明已加载）时 firing，见下「必载 alertname 自检」 |
+| 应用日志断流 | beta/prod × 四服务的 Loki `absent_over_time(...[10m])` 并集，无序列=OK | 2m | P2 | 本行 `execErrState=Alerting` 为有意设计（Loki 查询失败不得读作健康），与同表其余规则的 execErrState=OK 相反；网关不纳入（有独立指标，取舍见 `deploy/README.md`）；触发/恢复验证见 `deploy/README.md`「日志采集链路与 Loki 自检」 |
 
 任务卡死、任务队列积压、任务失败率、DB 连接池使用率、DB 中断连接这五条已经在 `deploy/alerts.yml` 里，
 **不要在这里复制一份**（同一指标两套阈值必然漂移）。`alerts.yml` 没被加载的环境，按它的头部注释启用：
@@ -104,9 +110,8 @@ LOKI_URL=http://<loki-host>:3100 \
 - `grape_db_*` 的聚合用 `max()`：这些值取自 MySQL `SHOW GLOBAL STATUS`，每个进程都会把同一份数字报一遍，
   用 `sum()` 会把真实值放大 N 倍（实测把 48/min 显示成 384/min）。
 
-注意：`/faro/collect` 与 `/api/faro/collect`（新旧前端产物）在 `GRAPE_FARO_UPSTREAM` 未配置时均固定返回 503（代码里的 feature-off 分支），属于设计行为。
-它会长期占据 5xx 的绝大部分，所以 5xx 面板与告警都用 `route!~"(/api)?/faro/collect"` 同时排除双前缀，另用「RUM 反代 503」面板（`route=~"(/api)?/faro/collect"`）单独跟踪：
-该面板为 0 表示反代已配置并在转发，持续 > 0 表示浏览器 RUM 数据在丢。
+注意：`/faro/collect` 与 `/api/faro/collect`（新旧前端产物）在 `GRAPE_FARO_UPSTREAM` 未配置时均回 204 + `X-Grape-Faro: disabled`（feature-off 分支），不再产生 5xx。
+5xx 面板与告警仍用 `route!~"(/api)?/faro/collect"` 同时排除双前缀，「RUM 反代 503」面板（`route=~"(/api)?/faro/collect"`）应为 0；持续 > 0 说明端点又回到了 5xx。
 
 ## 数据源 uid 不是固定的
 

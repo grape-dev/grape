@@ -47,6 +47,12 @@
     "unit": "页"
   },
   "search_placeholder": "搜索名称、设备、标签…",
+  "archive_policy": {
+    "title": "自动归档",
+    "on": "已开启：失联超过 {hours} 小时自动归档",
+    "off": "未开启（建议阈值 {hours} 小时）",
+    "archived_count": "已归档 {n} 条默认隐藏"
+  },
   "tab": {
     "engines": "Engines 引擎",
     "workers": "Workers 设备"
@@ -79,6 +85,7 @@
     "credential": "凭据",
     "hosted_engines": "承载引擎",
     "offline_engines": "已下线",
+    "merged_sources": "来源 {n}",
     "more_engines": "个",
     "all_engines": "全部引擎",
     "cred_name": "凭据名称",

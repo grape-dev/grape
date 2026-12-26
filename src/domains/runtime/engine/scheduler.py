@@ -361,7 +361,11 @@ def _build_autopilot_prompt(task: dict, repo_key: str, repository: str) -> str:
                      f"布局为 {skill_name}/SKILL.md（主文件）与 {skill_name}/references/ 参考文件（同目录下）。\n")
         parts.append("**必须先执行**：用 read tool 读取该 SKILL.md，并严格执行其中的指令。\n")
         parts.append("若技能目录为空或文件缺失（降级下发，见 [Skill Materialization Notice]），"
-                     "改用 `grape skills detail` 或平台 skills API 取回技能内容，禁止无技能继续执行。\n")
+                     "`grape skills detail` 在 `content` 返回 SKILL.md 正文、`files` 仅为清单"
+                     "（不含脚本/references 正文），`--skill_id` 支持技能名或 id；需用响应里的 "
+                     "`zip_url` 整包下载解压恢复脚本与 references 并保留 Unix 权限位"
+                     "（`grape skills search --q <skill>` -> `grape skills detail --skill_id "
+                     "<skill> --json-out`），禁止无技能继续执行。\n")
 
     env_lines = []
     wb = task.get("work_branch", "")
@@ -1964,11 +1968,10 @@ def _classify_poll_timeout(c, exec_id: int, task_id, status: str,
         if _probe_row:
             _tag = (_probe_row[0] or _probe_row[1] or "").strip()
             _repo = _probe_row[2] or ""
-            # Issue #6147 回归（PR 3112 followup）：user_id 可能是 UUID 字符串（D105），
-            # 裸 int() 抛 ValueError 会被下方 queue_starve 探测的整段 except 吞成
-            # warning，导致归因提前中断、_stuck_task_id 保持 None。与 queue_starve
-            # 已修口径一致：直接把原始串传给 probe_claim_candidates（其内部
-            # norm_uid 归一并经 has_user_id 拒空，UUID 原样保留供 scope=user 匹配）。
+            # user_id 可能是 UUID 字符串（D105），裸 int() 抛 ValueError 会被下方
+            # queue_starve 探测的整段 except 吞成 warning，导致归因提前中断；
+            # 原始串直接传 probe_claim_candidates，由其内部 norm_uid 归一、
+            # has_user_id 拒空并保留 UUID 供 scope=user 匹配。
             _uid = _probe_row[3] or 0
             _created2 = _parse_iso_aware(_probe_row[4])
             if _created2:

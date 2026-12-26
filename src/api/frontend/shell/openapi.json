@@ -17,6 +17,7 @@
           "grape-auth"
         ],
         "summary": "Change Password",
+        "description": "修改密码（需登录态）。",
         "operationId": "change_password_api_auth_change_password_post",
         "requestBody": {
           "content": {
@@ -68,6 +69,7 @@
           "grape-auth"
         ],
         "summary": "Set Password Send Code",
+        "description": "发送设置密码验证码（无密码用户）。",
         "operationId": "set_password_send_code_api_auth_set_password_send_code_post",
         "responses": {
           "200": {
@@ -99,6 +101,7 @@
           "grape-auth"
         ],
         "summary": "Set Password",
+        "description": "设置密码（无密码用户）。",
         "operationId": "set_password_api_auth_set_password_post",
         "requestBody": {
           "content": {
@@ -150,6 +153,7 @@
           "grape-auth"
         ],
         "summary": "Change Email Send Code",
+        "description": "发送邮箱变更验证码。",
         "operationId": "change_email_send_code_api_auth_change_email_send_code_post",
         "requestBody": {
           "content": {
@@ -201,6 +205,7 @@
           "grape-auth"
         ],
         "summary": "Change Email",
+        "description": "邮箱变更（或首次设置邮箱）。",
         "operationId": "change_email_api_auth_change_email_post",
         "requestBody": {
           "content": {
@@ -252,6 +257,7 @@
           "grape-auth"
         ],
         "summary": "Delete Account Send Code",
+        "description": "发送账号注销验证码。",
         "operationId": "delete_account_send_code_api_auth_delete_account_send_code_post",
         "responses": {
           "200": {
@@ -283,6 +289,7 @@
           "grape-auth"
         ],
         "summary": "Delete Account Via Oauth",
+        "description": "需求 14 修正：无密码无邮箱用户通过 OAuth 重新授权发起注销认证。\n\n发起 OAuth 授权，state 携带 delete_account_user_id。\n回调后校验 external_id 与用户已有绑定匹配 → 认证通过 → 完成注销。\npopup=True 时 state 携带 popup 标记，回调重定向到中间页走 postMessage。\nprompt=login 时强制第三方平台重新认证（高危操作不允许复用浏览器会话）。",
         "operationId": "delete_account_via_oauth_api_auth_delete_account_oauth__provider__get",
         "parameters": [
           {
@@ -355,6 +362,7 @@
           "grape-auth"
         ],
         "summary": "Delete Account",
+        "description": "账号注销（软删除，进入 30 天冷静期）。",
         "operationId": "delete_account_api_auth_delete_account_post",
         "requestBody": {
           "content": {
@@ -406,6 +414,7 @@
           "grape-auth"
         ],
         "summary": "Bind Provider",
+        "description": "发起第三方绑定 OAuth。\n\nredirect_uri 使用分路径回调地址 /api/auth/callback/{provider}（需求 3）。\nstate 携带 binding_user_id，回调时通过 state 分流走绑定逻辑。\npopup=True 时 state 携带 popup 标记，回调重定向到中间页走 postMessage。\nprompt=login 时强制第三方平台重新认证（用于已绑定场景切换账号，避免复用浏览器会话）。",
         "operationId": "bind_provider_api_auth_bind__provider__get",
         "parameters": [
           {
@@ -476,6 +485,7 @@
           "grape-auth"
         ],
         "summary": "Unbind Provider",
+        "description": "解绑第三方平台。",
         "operationId": "unbind_provider_api_auth_bind__provider__delete",
         "parameters": [
           {
@@ -538,6 +548,7 @@
           "grape-auth"
         ],
         "summary": "Get Identities",
+        "description": "获取已绑定的第三方列表。",
         "operationId": "get_identities_api_auth_identities_get",
         "responses": {
           "200": {
@@ -601,6 +612,7 @@
           "grape-auth"
         ],
         "summary": "Get Me",
+        "description": "获取当前 Grape 账号信息（含绑定状态、是否有密码、token 是否过期）。",
         "operationId": "grape_auth_me",
         "responses": {
           "200": {
@@ -662,6 +674,7 @@
           "grape-auth"
         ],
         "summary": "Update Profile",
+        "description": "更新昵称/头像。",
         "operationId": "grape_auth_update_profile",
         "requestBody": {
           "content": {
@@ -713,6 +726,7 @@
           "grape-auth"
         ],
         "summary": "Get Transfer Context",
+        "description": "获取当前用户的待转移绑定信息（popup 模式专用）。\n\npopup 模式下 binding_ticket 不通过 URL 传递，\n父窗口收到 postMessage {need_transfer: true} 后调用此接口，\n用 JWT 从服务端获取待转移信息展示确认页。\n票据留在服务端，与用户 JWT 绑定，不暴露到 URL/Referer/浏览器历史。",
         "operationId": "grape_auth_transfer_context",
         "responses": {
           "200": {
@@ -744,6 +758,7 @@
           "grape-auth"
         ],
         "summary": "Transfer Bind",
+        "description": "转移第三方绑定到当前登录账号。\n\n前置条件：前端已通过 token 绑定 / oauth_associate 路径收到 409 + binding_ticket，\n用户确认后携带票据调用此接口完成转移。\n\n流程：\n1. 校验 binding_ticket（校验 initiating_user_id == 当前用户；票据在业务事务成功后才消费）\n2. 用户未确认 → 400\n3. 检查原账号是否还有其他登录方式（密码或其他第三方绑定）\n4. 原账号无其他登录方式 → 400（防止原账号无法访问）\n5. transfer_external_identity 原子转移\n6. 审计日志 + 清理缓存",
         "operationId": "transfer_bind_api_auth_transfer_bind_post",
         "requestBody": {
           "content": {
@@ -6313,7 +6328,7 @@
           "git-repo"
         ],
         "summary": "List issue comments",
-        "description": "Lists comments on an issue. Issue #4092 paging (semantics unified with issues_list/issues_mine/gitrepo_milestones): page is 1-based; per_page defaults to 20, is clamped to a max of 100 and 0 means explicit full list. The server fetches all upstream pages (per_page=100 each) and slices locally, so `total`/`has_more` reflect the full set — long comment chains are no longer silently truncated. When upstream paging hits the safety cap (20 pages × 100) the envelope carries `truncated=true` (total/has_more then describe only the fetched subset). Default response is the envelope {comments, total, page, per_page, has_more, truncated}; `shape=array` keeps the legacy top-level array (full list) for one compatibility version. Item order is the upstream default (GitCode/GitHub: creation ascending), so the newest comment is the last item of the last page — stable for 'latest' determination. A non-array upstream shape is reported as 502 (never silently degraded to an empty comment list).",
+        "description": "Lists comments on an issue. Issue #4092 paging (semantics unified with issues_list/issues_mine/gitrepo_milestones): page is 1-based; per_page defaults to 20, is clamped to a max of 100 and 0 means explicit full list. The server fetches all upstream pages (per_page=100 each) and slices locally, so `total`/`has_more` reflect the full set — long comment chains are no longer silently truncated. When upstream paging hits the safety cap (20 pages × 100) the envelope carries `truncated=true` (total/has_more then describe only the fetched subset). Default response is the envelope {comments, total, page, per_page, has_more, truncated}; `shape=array` keeps the legacy top-level array (full list) for one compatibility version. Item order is the upstream default (GitCode/GitHub: creation ascending), so the newest comment is the last item of the last page — stable for 'latest' determination. A non-array upstream shape is reported as 502 (never silently degraded to an empty comment list). Issue #7497: each item's `id` is a numeric JSON integer matching `comments create`; the original hex id (if any) is kept in `id_hex`. The issue number must be a positive integer (non-positive returns 400 before any upstream call).",
         "operationId": "gitrepo_issues_comments_list",
         "parameters": [
           {
@@ -6478,7 +6493,7 @@
           "git-repo"
         ],
         "summary": "Create issue comment",
-        "description": "Creates a comment on an issue (body required).",
+        "description": "Creates a comment on an issue (body required). Issue #7497: the response `id` retains its original (hex string) form for backward compatibility; the numeric id is in `note_id` (use it for update/delete); `id_hex` is an alias for the hex id. The issue number must be a positive integer (non-positive/non-numeric returns 400 with a readable message before any upstream call).",
         "operationId": "gitrepo_issues_comments_create",
         "parameters": [
           {
@@ -7635,7 +7650,7 @@
           "git-repo"
         ],
         "summary": "List PR comments",
-        "description": "Lists PR comments (paged). Issue #3608: page/per_page (per_page clamped to 100, never 422) plus order=asc|desc. Default order=desc returns the newest page first, so a comment just created on a long (>20) PR can be read back; order=asc keeps the legacy oldest-first paging passthrough (only explicitly supplied page/per_page are sent upstream, so a bare order=asc keeps the provider's own default window).",
+        "description": "Lists PR comments (paged). Issue #3608: page/per_page (per_page clamped to 100, never 422) plus order=asc|desc. Default order=desc returns the newest page first, so a comment just created on a long (>20) PR can be read back; order=asc keeps the legacy oldest-first paging passthrough (only explicitly supplied page/per_page are sent upstream, so a bare order=asc keeps the provider's own default window). Issue #7497: listing follows the provider's create-time PR comment channel (GitHub uses the issues channel, so created PR comments are locatable); when the channel is unavailable a structured 502 pr_comments_unavailable is returned instead of a silent empty list. Each item's `id` and `note_id` are numeric JSON integers (same as comments create), with the original hex id kept in `id_hex` (and legacy `node_id`/`hex_id`). The PR number must be a positive integer (non-positive returns 400 before any upstream call).",
         "operationId": "gitrepo_pulls_comments_list",
         "parameters": [
           {
@@ -7746,7 +7761,7 @@
           "git-repo"
         ],
         "summary": "Create PR comment",
-        "description": "Creates a PR comment (body required). Issue #585: the GitHub provider routes this through POST /issues/{number}/comments (a PR is an issue; that endpoint only needs body), because GitHub's /pulls/{n}/comments is the inline review comment endpoint which requires commit_id/path/line and returns 422 for body-only payloads. GitCode keeps /pulls/{n}/comments. Issue #754: GitCode 405 (PR already merged, not reviewable) can fall back to the PR's linked Issue comments channel. Issue #7056 A14: that fallback is on by default (backward compatible); pass allow_merged_fallback=false to fail closed with 422 + error_code=pr_comment_channel_closed (explicit 'PR comment NOT written', plus the linked Issue number when resolvable). With the default (true) the response carries degraded=true / degraded_reason=pr_merged_405 and comment_target.used=true. Issue #6615: the fallback resolves the unique linked Issue from the structured signals the provider returns (issues/inner_issue_nums when present) and the issue-N source branch, plus title #N minus the PR's own number, and never uses the PR number or body #N references; unresolved/ambiguous link returns 422 pr_comment_no_linked_issue (or pr_comment_linked_issue_unresolved when the PR detail lookup itself fails) without writing to a same-number Issue. Issue #3608: the 2xx upstream response is accepted only with a verifiable numeric note_id (note_id numeric, or id numeric / digit-only string). A hex-only id is NOT proof of persistence (update/delete with it returns 422) and now fails with 502 + reason + redacted upstream snippet instead of a silent success; read back with pulls comments list before resending.",
+        "description": "Creates a PR comment (body required). Issue #585: the GitHub provider routes this through POST /issues/{number}/comments (a PR is an issue; that endpoint only needs body), because GitHub's /pulls/{n}/comments is the inline review comment endpoint which requires commit_id/path/line and returns 422 for body-only payloads. GitCode keeps /pulls/{n}/comments. Issue #754: GitCode 405 (PR already merged, not reviewable) can fall back to the PR's linked Issue comments channel. Issue #7056 A14: that fallback is on by default (backward compatible); pass allow_merged_fallback=false to fail closed with 422 + error_code=pr_comment_channel_closed (explicit 'PR comment NOT written', plus the linked Issue number when resolvable). With the default (true) the response carries degraded=true / degraded_reason=pr_merged_405 and comment_target.used=true. Issue #6615: the fallback resolves the unique linked Issue from the structured signals the provider returns (issues/inner_issue_nums when present) and the issue-N source branch, plus title #N minus the PR's own number, and never uses the PR number or body #N references; unresolved/ambiguous link returns 422 pr_comment_no_linked_issue (or pr_comment_linked_issue_unresolved when the PR detail lookup itself fails) without writing to a same-number Issue. Issue #3608: the 2xx upstream response is accepted only with a verifiable numeric note_id (note_id numeric, or id numeric / digit-only string). A hex-only id is NOT proof of persistence (update/delete with it returns 422) and now fails with 502 + reason + redacted upstream snippet instead of a silent success; read back with pulls comments list before Issue #7497: the response `id` retains its original (hex string) form for backward compatibility; the numeric id is in `note_id` (use it for update/delete); `id_hex` (plus legacy `node_id`/`hex_id`) is an alias for the hex id. The PR number must be a positive integer (non-positive returns 400 before any upstream call).",
         "operationId": "gitrepo_pulls_comments_create",
         "parameters": [
           {
@@ -12211,6 +12226,16 @@
               "default": "",
               "title": "Tag"
             }
+          },
+          {
+            "name": "include_archived",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Include Archived"
+            }
           }
         ],
         "responses": {
@@ -12340,6 +12365,16 @@
               "type": "string",
               "default": "",
               "title": "Sandbox Type"
+            }
+          },
+          {
+            "name": "include_archived",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Include Archived"
             }
           }
         ],
@@ -18313,59 +18348,6 @@
         "x-token-scope": "user_only"
       }
     },
-    "/api/skills/by-id/{skill_id}/copy-to-user": {
-      "post": {
-        "tags": [
-          "skills"
-        ],
-        "summary": "Copy a repo skill to the personal skill repo",
-        "description": "Internal UI channel: called by the web app only; no grape CLI command is exposed in this change. Copies a repo-scope skill into the caller's personal skill repo (scope=user). The source repo skill is kept; idempotent: returns the existing personal skill when one with the same name already exists.",
-        "operationId": "skills_copy_to_user",
-        "parameters": [
-          {
-            "name": "skill_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Skill Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      }
-    },
     "/api/skills/by-id/{skill_id}/copy-to-repo": {
       "post": {
         "tags": [
@@ -22094,191 +22076,6 @@
         "x-token-scope": "user_only"
       }
     },
-    "/api/scenes/{scene_id}/copy-to-personal": {
-      "post": {
-        "tags": [
-          "scenes"
-        ],
-        "summary": "Copy a loop into the personal loop repo",
-        "description": "Internal UI channel: the web app calls this endpoint directly; no grape CLI command is exposed in this change. Copies the current repo loop into the caller's personal loop repo (scene_market scope=user, source_user_id=caller). Skills coming from the official grape skill market stay referenced; repo/user-scope skills are copied into the personal skill repo unless a personal skill with the same name already exists (idempotent). Name collisions inside the personal repo get a -copy suffix.",
-        "operationId": "scenes_copy_to_personal",
-        "parameters": [
-          {
-            "name": "scene_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Scene Id"
-            }
-          },
-          {
-            "name": "repo",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Repo"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/CopySceneToPersonalRequest"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "title": "Body"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      }
-    },
-    "/api/scenes/market/ai-fill": {
-      "post": {
-        "tags": [
-          "scenes"
-        ],
-        "summary": "Submit loop AI fill job",
-        "description": "Internal UI channel: the web app calls this endpoint directly; no grape CLI command is exposed in this change. Submits an async job that generates personal-loop metadata (display_name/description/tags/intro) from the current node skills and an optional instruction. Returns 202 with a job id; poll `GET /scenes/market/ai-fill/{job_id}` for the result. Async keeps the new endpoint well under the <200ms budget (one LLM round trip; latency is not measured).",
-        "operationId": "scenes_market_ai_fill",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SceneAiFillRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "202": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      }
-    },
-    "/api/scenes/market/ai-fill/{job_id}": {
-      "get": {
-        "tags": [
-          "scenes"
-        ],
-        "summary": "Poll loop AI fill job",
-        "description": "Internal UI channel: the web app calls this endpoint directly; no grape CLI command is exposed in this change. Returns the async AI-fill job status: running / done (with result) / failed (with error). Unknown or expired job ids return 404 and the caller should resubmit.",
-        "operationId": "scenes_market_ai_fill_result",
-        "parameters": [
-          {
-            "name": "job_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Job Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      }
-    },
     "/api/scenes/apply/{owner}/{repo}": {
       "post": {
         "tags": [
@@ -24678,7 +24475,7 @@
           "issues"
         ],
         "summary": "Agent declares issue awaiting-input (待澄清)",
-        "description": "vod/issue agent (or any agent_type in the issue's bound scene nodes, Issue #655) explicitly declares this issue needs user input: atomically moves active/processing/pending_review -> awaiting-input, writes the clarification questions to the task conversation and sends a static Feishu card. Session-only (tk_), repo scope must match the issue. Colocated with issues clarify (user reply) / issues clarifications (history). Idempotent when already awaiting_input: 200 ok:true changed:false reason=already_awaiting_input. Non-transitionable states fail distinguishably with 409 ok:false: reason=terminal_status for completed/cancelled, reason=not_transitionable for other states (e.g. failed). The failing branch echoes current_status, lists allowed_transitions derived from the transition matrix (including the processing landing of the terminal reopen/resume channel), and gives a reason-specific next_action (failed->`grape issues reactivate`, completed->`grape issues reopen`, cancelled->`grape issues resume`) with no side effects (status unchanged, no conversation write, no card). reopen/resume are user/maintainer-only and cannot be called by a session token. Parameter/data failures never report success: missing repo/issue -> 400, unknown issue -> 404, internal error -> 500.",
+        "description": "vod/issue agent (or any agent_type in the issue's bound scene nodes, Issue #655) explicitly declares this issue needs user input: atomically moves active/processing/failed -> awaiting-input (failed -> awaiting_input per Issue #7539), writes the clarification questions to the task conversation and sends a static Feishu card. Session-only (tk_), repo scope must match the issue. Colocated with issues clarify (user reply) / issues clarifications (history). Idempotent when already awaiting_input: 200 ok:true changed:false reason=already_awaiting_input. Non-transitionable states fail distinguishably with 409 ok:false: reason=terminal_status for completed/cancelled, reason=not_transitionable for other states (e.g. pending_review); detail echoes current_status, includes an executable suggestion with command and args plus required_scope (session_only for tk_-usable commands, user_only for reopen/resume); the failing branch has no side effects (status unchanged, no conversation write, no card). Internal transition errors return 500 with ok:false and never report success.",
         "operationId": "issues_awaiting-input",
         "parameters": [
           {
@@ -24703,21 +24500,15 @@
         },
         "responses": {
           "200": {
-            "description": "ok:true; changed:true status=awaiting_input on real transition, or changed:false reason=already_awaiting_input when idempotently already waiting.",
+            "description": "ok:true; changed:true status=awaiting_input on real transition (including failed -> awaiting_input), or changed:false reason=already_awaiting_input when idempotently already waiting.",
             "content": {
               "application/json": {
                 "schema": {}
               }
             }
           },
-          "400": {
-            "description": "missing repo scope/issue number, no transition attempted"
-          },
-          "404": {
-            "description": "issue card or VCS issue does not exist"
-          },
           "409": {
-            "description": "ok:false; reason=terminal_status|not_transitionable, current_status echoes the real status; allowed_transitions lists the target statuses reachable from current_status, derived from the transition matrix plus the processing landing of the terminal reopen/resume channel; next_action gives the reason-specific command (reactivate for session callers, reopen/resume for user/maintainer); no side effects (status unchanged, no conversation write, no card).",
+            "description": "ok:false; reason=terminal_status|not_transitionable, current_status echoes the real status; detail includes an executable suggestion and required_scope (session_only for tk_-usable commands, user_only for reopen/resume); no side effects (status unchanged, no conversation write, no card).",
             "content": {
               "application/json": {
                 "schema": {
@@ -24768,6 +24559,76 @@
           },
           "500": {
             "description": "internal transition error; no state written, ok is never true"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "session_only"
+      }
+    },
+    "/api/issues/{issue_id}/recover-failed": {
+      "post": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Agent reactivates failed issue (失败自动恢复为处理中)",
+        "description": "Issue #7539: session-only (tk_) recovery entry for a failed requirement: atomically moves failed -> processing without dispatching, clearing stage/owner_agent and completed_* fields, reusing awaiting-input's session scope check (repo must match the issue, agent_type is vod/issue or belongs to the issue's bound scene nodes). Writes an admin_action audit event with prev_status/actor/reason. Idempotent: already active/processing returns ok:true changed:false with reason=already_processing|already_active and no duplicate event; completed/cancelled return 409 reason=terminal_status; other states return 409 reason=not_transitionable, both with an executable suggestion and required_scope (user_only for reopen/resume, session_only for session-usable commands). Internal transition errors return 500 with ok:false and never report success.",
+        "operationId": "issues_recover_failed",
+        "parameters": [
+          {
+            "name": "issue_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Issue Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/_IssueReactivateBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
           },
           "422": {
             "description": "Validation Error",
@@ -25223,6 +25084,98 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/issues/{owner}/{repo}/comment-attachments/proxy": {
+      "get": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Proxy a comment attachment",
+        "description": "Read-only proxy for GitCode user attachments referenced in issue comments. Allowed with a valid short-TTL signature for the URL, or with an authenticated user who can access the repository. Responses force an attachment download with nosniff and no-store.",
+        "operationId": "proxy_comment_attachment",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "url",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Url"
+            }
+          },
+          {
+            "name": "exp",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Exp"
+            }
+          },
+          {
+            "name": "sig",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Sig"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/issues/{issue_id}/attachments/{filename}": {
       "delete": {
         "tags": [
@@ -25248,6 +25201,133 @@
             "schema": {
               "type": "string",
               "title": "Filename"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/issues/attachments/pre-upload": {
+      "post": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Pre-upload an issue attachment",
+        "description": "Uploads a temporary attachment into the repository pending directory before an issue is created. Requires a user-level credential and access to the target repository; return safe_name when creating the issue.",
+        "operationId": "pre_upload_attachment",
+        "parameters": [
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_pre_upload_attachment"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/issues/attachments/pre-upload/{filename}": {
+      "delete": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Delete a pre-uploaded issue attachment",
+        "description": "Deletes a temporary attachment from the repository pending directory. Requires a user-level credential and access to the target repository.",
+        "operationId": "pre_delete_attachment",
+        "parameters": [
+          {
+            "name": "filename",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Filename"
+            }
+          },
+          {
+            "name": "repo_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo Key"
             }
           }
         ],
@@ -25482,6 +25562,120 @@
           }
         ],
         "x-token-scope": "dual"
+      }
+    },
+    "/api/issues/{issue_id}/production-release": {
+      "post": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Create production release task for a completed issue (Issue #627)",
+        "description": "User-authorized production continuation (release) entry for done/completed issues: creates a unique release task bound to (issue, repo, full candidate SHA, acceptance evidence, target env, approval source), then dispatches a controlled sre a2a_event carrying the binding context. Validation chain: auth -> terminal-state -> SRE acceptance -> candidate consistency -> target env -> approval TTL -> uniqueness. Rejections preserve original acceptance evidence (zero writes on reject paths). Result is backfilled separately (deployed_success / deploy_failed / not_executed) — stage completed never implies release success. Does NOT modify _TASK_STATUS_FLOWS terminal semantics (bypass model). User-only: session token (tk_) -> 403.",
+        "operationId": "issues_production_release",
+        "parameters": [
+          {
+            "name": "issue_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Issue Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_ProductionReleaseBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_or_admin"
+      },
+      "get": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Query production release tasks of an issue (Issue #627)",
+        "description": "Lists production release tasks for the issue with status, result branch (deployed_success/deploy_failed/not_executed), failure reason and binding elements (candidate SHA / target env / evidence / approval source).",
+        "operationId": "issues_production_release_list",
+        "parameters": [
+          {
+            "name": "issue_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Issue Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_or_admin"
       }
     },
     "/api/issues/{owner}/{repo}": {
@@ -26196,120 +26390,6 @@
           }
         ],
         "x-token-scope": "dual"
-      }
-    },
-    "/api/issues/{issue_id}/production-release": {
-      "post": {
-        "tags": [
-          "issues"
-        ],
-        "summary": "Create production release task for a completed issue (Issue #627)",
-        "description": "User-authorized production continuation (release) entry for done/completed issues: creates a unique release task bound to (issue, repo, full candidate SHA, acceptance evidence, target env, approval source), then dispatches a controlled sre a2a_event carrying the binding context. Validation chain: auth -> terminal-state -> SRE acceptance -> candidate consistency -> target env -> approval TTL -> uniqueness. Rejections preserve original acceptance evidence (zero writes on reject paths). Result is backfilled separately (deployed_success / deploy_failed / not_executed) — stage completed never implies release success. Does NOT modify _TASK_STATUS_FLOWS terminal semantics (bypass model). User-only: session token (tk_) -> 403.",
-        "operationId": "issues_production_release",
-        "parameters": [
-          {
-            "name": "issue_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Issue Id"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/_ProductionReleaseBody"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      },
-      "get": {
-        "tags": [
-          "issues"
-        ],
-        "summary": "Query production release tasks of an issue (Issue #627)",
-        "description": "Lists production release tasks for the issue with status, result branch (deployed_success/deploy_failed/not_executed), failure reason and binding elements (candidate SHA / target env / evidence / approval source).",
-        "operationId": "issues_production_release_list",
-        "parameters": [
-          {
-            "name": "issue_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Issue Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
       }
     },
     "/api/runtime/admin/event-bus": {
@@ -27964,7 +28044,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "user_or_admin"
       }
     },
     "/api/runtime/pr-review-anchor": {
@@ -29660,6 +29740,1945 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/context/capabilities": {
+      "get": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Context engine capabilities",
+        "operationId": "context_capabilities",
+        "parameters": [
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/resolve": {
+      "post": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Resolve current published context version",
+        "operationId": "context_resolve",
+        "parameters": [
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolveBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/ceiling": {
+      "post": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Set the scope visibility ceiling",
+        "operationId": "context_ceiling_set",
+        "parameters": [
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CeilingBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/read": {
+      "get": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Read one context artifact",
+        "operationId": "context_read",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Scope"
+            }
+          },
+          {
+            "name": "unit_key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Unit Key"
+            }
+          },
+          {
+            "name": "role",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Role"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Version"
+            }
+          },
+          {
+            "name": "purpose",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Purpose"
+            }
+          },
+          {
+            "name": "clearance",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "team",
+              "title": "Clearance"
+            }
+          },
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/search": {
+      "get": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Search readable context artifacts",
+        "operationId": "context_search",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Scope"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Version"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Q"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "purpose",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Purpose"
+            }
+          },
+          {
+            "name": "clearance",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "team",
+              "title": "Clearance"
+            }
+          },
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/assemble": {
+      "get": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Assemble bounded readable context artifacts",
+        "operationId": "context_assemble",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Scope"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Version"
+            }
+          },
+          {
+            "name": "budget",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 8,
+              "title": "Budget"
+            }
+          },
+          {
+            "name": "purpose",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Purpose"
+            }
+          },
+          {
+            "name": "clearance",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "team",
+              "title": "Clearance"
+            }
+          },
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/navigate": {
+      "get": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Navigate explicit context edges",
+        "operationId": "context_navigate",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Scope"
+            }
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Start"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Version"
+            }
+          },
+          {
+            "name": "max_hops",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 1,
+              "title": "Max Hops"
+            }
+          },
+          {
+            "name": "purpose",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Purpose"
+            }
+          },
+          {
+            "name": "clearance",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "team",
+              "title": "Clearance"
+            }
+          },
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/cite": {
+      "get": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Citations and claims for a context artifact",
+        "operationId": "context_cite",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Scope"
+            }
+          },
+          {
+            "name": "unit_key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Unit Key"
+            }
+          },
+          {
+            "name": "role",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Role"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Version"
+            }
+          },
+          {
+            "name": "purpose",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Purpose"
+            }
+          },
+          {
+            "name": "clearance",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "team",
+              "title": "Clearance"
+            }
+          },
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/materialize": {
+      "get": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Materialize artifact bytes",
+        "operationId": "context_materialize",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Scope"
+            }
+          },
+          {
+            "name": "unit_key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Unit Key"
+            }
+          },
+          {
+            "name": "role",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Role"
+            }
+          },
+          {
+            "name": "content_hash",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Content Hash"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Version"
+            }
+          },
+          {
+            "name": "purpose",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Purpose"
+            }
+          },
+          {
+            "name": "clearance",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "team",
+              "title": "Clearance"
+            }
+          },
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/changes": {
+      "get": {
+        "tags": [
+          "context"
+        ],
+        "summary": "List versions after a given version",
+        "operationId": "context_changes",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Scope"
+            }
+          },
+          {
+            "name": "since_version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Since Version"
+            }
+          },
+          {
+            "name": "purpose",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Purpose"
+            }
+          },
+          {
+            "name": "clearance",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "team",
+              "title": "Clearance"
+            }
+          },
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/stage": {
+      "post": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Stage content-addressed bytes",
+        "operationId": "context_stage",
+        "parameters": [
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StageBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/upload": {
+      "post": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Upload a document into context",
+        "operationId": "context_upload",
+        "parameters": [
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UploadBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/publish": {
+      "post": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Publish a manifest (versioned write exit)",
+        "operationId": "context_publish",
+        "parameters": [
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PublishBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/retire": {
+      "post": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Retire a context unit",
+        "operationId": "context_retire",
+        "parameters": [
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetireBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/redact": {
+      "post": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Redact a content hash across versions",
+        "operationId": "context_redact",
+        "parameters": [
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RedactBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/restore-redaction": {
+      "post": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Restore a redacted content hash",
+        "operationId": "context_restore_redaction",
+        "parameters": [
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/claim-state": {
+      "post": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Transition a claim state",
+        "operationId": "context_claim_state",
+        "parameters": [
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClaimStateBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/approvals/request": {
+      "post": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Request an approval",
+        "operationId": "context_approval_request",
+        "parameters": [
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/approvals/approve": {
+      "post": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Approve an approval",
+        "operationId": "context_approval_approve",
+        "parameters": [
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/approvals/reject": {
+      "post": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Reject an approval",
+        "operationId": "context_approval_reject",
+        "parameters": [
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/approvals/expire": {
+      "post": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Expire an approval",
+        "operationId": "context_approval_expire",
+        "parameters": [
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/audit": {
+      "get": {
+        "tags": [
+          "context"
+        ],
+        "summary": "List write-attempt audit events",
+        "operationId": "context_audit_list",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Scope"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 100,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "purpose",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Purpose"
+            }
+          },
+          {
+            "name": "clearance",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "team",
+              "title": "Clearance"
+            }
+          },
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/access": {
+      "get": {
+        "tags": [
+          "context"
+        ],
+        "summary": "List read-access ledger events",
+        "operationId": "context_access_list",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Scope"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 100,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "purpose",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Purpose"
+            }
+          },
+          {
+            "name": "clearance",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "team",
+              "title": "Clearance"
+            }
+          },
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/verify": {
+      "get": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Verify a published version (read-only)",
+        "operationId": "context_verify",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Scope"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Version"
+            }
+          },
+          {
+            "name": "purpose",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Purpose"
+            }
+          },
+          {
+            "name": "clearance",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "team",
+              "title": "Clearance"
+            }
+          },
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/devstage/config": {
       "get": {
         "tags": [
@@ -30028,6 +32047,37 @@
           }
         ],
         "x-token-scope": "user_only"
+      }
+    },
+    "/api/latency/report": {
+      "post": {
+        "tags": [
+          "latency"
+        ],
+        "summary": "Report Latency",
+        "operationId": "latency_report",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
       }
     },
     "/api/feedback/context/{event_seq}": {
@@ -30735,6 +32785,7 @@
           "autopilot"
         ],
         "summary": "List Executions",
+        "description": "查询执行日志（可按 task_id / status 筛选，分页）。\n\nIssue #258: 响应增加 agent_task_ids 字段（老流水线任务，通过 issue_number + repo_key 关联）。\nIssue #261: 响应增加 agent_task_id 字段（单 agent 定时任务，日志查看入口）。\nIssue #1546: 关联按 agent_task_id 直连优先，历史空值按 event_type + started_at 兜底，\n不再裸用 event_seq 反查。",
         "operationId": "list_executions_api_autopilot_executions_get",
         "parameters": [
           {
@@ -35966,7 +38017,7 @@
           "observability"
         ],
         "summary": "Observability overview aggregates",
-        "description": "Aggregated overview for the Observability section (KPIs, task outcome trend, token usage trend, model share). Results are always restricted to the caller's visible repositories; an out-of-scope ?repo returns 404. Platform infrastructure metrics (DB pools, host topology) are intentionally excluded.",
+        "description": "Aggregated overview for the Observability section (KPIs, task outcome trend, token usage trend, model share). Results are always restricted to the caller's visible repositories; an out-of-scope ?repo returns 404. A section whose source could not be read in this request is named in `degraded` and its aggregates are null instead of 0, so a failed read never renders as \"nothing happened\". Platform infrastructure metrics (DB pools, host topology) are intentionally excluded.",
         "operationId": "obs_overview",
         "parameters": [
           {
@@ -36499,13 +38550,65 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/obs/alerts/serial-pr/release": {
+      "post": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Manually release a blocked serial PR",
+        "description": "Issue #6704: manually release a PR stuck in the serial-PR blocked state. Only repositories visible to the caller can be released (404 otherwise), and only PRs currently in the blocked state are accepted (404); invalid arguments return 400 and a failed release write returns 5xx. The PR is excluded from the blocked metrics for the release TTL (GRAPE_SERIAL_PR_RELEASE_TTL_DAYS, default 30d), its firing serial-PR alert events are resolved immediately, and the release is audited (who/when/why). Returns the repository's blocked count before and after the release.",
+        "operationId": "obs_alert_serial_pr_release",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SerialPRReleaseBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/obs/logs": {
       "get": {
         "tags": [
           "observability"
         ],
         "summary": "Search observability logs",
-        "description": "Search WARNING/ERROR logs stored on the master (cross-machine). Results are restricted to repositories visible to the caller; rows without repository context (process/platform logs) are never returned here. Filters: level, source, repo, task_id, trace_id, keyword, time range; newest first.",
+        "description": "Search WARNING/ERROR logs stored on the master (cross-machine). Results are restricted to repositories visible to the caller; rows without repository context (process/platform logs) are never returned here. Filters: level, source, repo, task_id, runtime_id, trace_id, keyword, time range; newest first. Rows without a task/engine key carry task_id=null / runtime_id=null.",
         "operationId": "obs_logs",
         "parameters": [
           {
@@ -36546,6 +38649,16 @@
               "type": "string",
               "default": "",
               "title": "Task Id"
+            }
+          },
+          {
+            "name": "runtime_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Runtime Id"
             }
           },
           {
@@ -39148,6 +41261,7 @@
           "im"
         ],
         "summary": "Im Dingtalk Card Setup",
+        "description": "互动卡片接入状态（前端「卡片按钮」一栏读它）。",
         "operationId": "im_dingtalk_card_setup_api_im_dingtalk_card_setup_get",
         "parameters": [
           {
@@ -39200,6 +41314,7 @@
           "im"
         ],
         "summary": "Im Dingtalk Card Setup Save",
+        "description": "一键启用：校验模板 + 权限 → 写安装配置 → 引擎 ≤30s 热重建生效。\n\nA2（当前）：用户先在卡片平台导入 `docs/weekly-09/templates/im_card_v1.json` 并发布，\n把 cardTemplateId 交给这里；本接口调一次 create 探活，成功才算配置正确\n（探活只建实例不投放，用户侧无感知）。\nA1（后续增强）：template_id 传空 + `auto=true` 时改为调「卡片平台模板复制」自动开模板。",
         "operationId": "im_dingtalk_card_setup_save_api_im_dingtalk_card_setup_post",
         "requestBody": {
           "required": true,
@@ -40158,6 +42273,44 @@
         ],
         "title": "ApplySceneRequest"
       },
+      "ApprovalBody": {
+        "properties": {
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "approval_id": {
+            "type": "string",
+            "title": "Approval Id",
+            "default": ""
+          },
+          "action": {
+            "type": "string",
+            "title": "Action",
+            "default": ""
+          },
+          "target_hash": {
+            "type": "string",
+            "title": "Target Hash",
+            "default": ""
+          },
+          "purpose": {
+            "type": "string",
+            "title": "Purpose",
+            "default": ""
+          },
+          "clearance": {
+            "type": "string",
+            "title": "Clearance",
+            "default": "team"
+          }
+        },
+        "type": "object",
+        "required": [
+          "scope"
+        ],
+        "title": "ApprovalBody"
+      },
       "ArtifactCleanBody": {
         "properties": {
           "dry_run": {
@@ -40531,6 +42684,20 @@
         ],
         "title": "Body_plugins_validate_consistency"
       },
+      "Body_pre_upload_attachment": {
+        "properties": {
+          "file": {
+            "type": "string",
+            "contentMediaType": "application/octet-stream",
+            "title": "File"
+          }
+        },
+        "type": "object",
+        "required": [
+          "file"
+        ],
+        "title": "Body_pre_upload_attachment"
+      },
       "Body_saml_callback_api_auth_callback__provider__post": {
         "properties": {
           "SAMLResponse": {
@@ -40865,6 +43032,34 @@
         "type": "object",
         "title": "CancelBody"
       },
+      "CeilingBody": {
+        "properties": {
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "ceiling": {
+            "type": "string",
+            "title": "Ceiling"
+          },
+          "purpose": {
+            "type": "string",
+            "title": "Purpose",
+            "default": ""
+          },
+          "clearance": {
+            "type": "string",
+            "title": "Clearance",
+            "default": "team"
+          }
+        },
+        "type": "object",
+        "required": [
+          "scope",
+          "ceiling"
+        ],
+        "title": "CeilingBody"
+      },
       "CertificationBody": {
         "properties": {
           "certified": {
@@ -41004,6 +43199,75 @@
           "message"
         ],
         "title": "ChatMessage"
+      },
+      "ClaimStateBody": {
+        "properties": {
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "base": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base"
+          },
+          "idem_key": {
+            "type": "string",
+            "title": "Idem Key"
+          },
+          "purpose": {
+            "type": "string",
+            "title": "Purpose",
+            "default": ""
+          },
+          "clearance": {
+            "type": "string",
+            "title": "Clearance",
+            "default": "team"
+          },
+          "content_hash": {
+            "type": "string",
+            "title": "Content Hash",
+            "default": ""
+          },
+          "target_hash": {
+            "type": "string",
+            "title": "Target Hash",
+            "default": ""
+          },
+          "claim_id": {
+            "type": "string",
+            "title": "Claim Id"
+          },
+          "state": {
+            "type": "string",
+            "title": "State"
+          },
+          "approval_id": {
+            "type": "string",
+            "title": "Approval Id",
+            "default": ""
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "scope",
+          "idem_key",
+          "claim_id",
+          "state"
+        ],
+        "title": "ClaimStateBody"
       },
       "CommentBody": {
         "properties": {
@@ -41463,32 +43727,6 @@
         "type": "object",
         "title": "CopySceneRequest"
       },
-      "CopySceneToPersonalRequest": {
-        "properties": {
-          "name": {
-            "type": "string",
-            "title": "Name",
-            "default": ""
-          },
-          "display_name": {
-            "type": "string",
-            "title": "Display Name",
-            "default": ""
-          },
-          "repo": {
-            "type": "string",
-            "title": "Repo",
-            "default": ""
-          },
-          "copy_skills": {
-            "type": "boolean",
-            "title": "Copy Skills",
-            "default": true
-          }
-        },
-        "type": "object",
-        "title": "CopySceneToPersonalRequest"
-      },
       "CopySkillToRepoRequest": {
         "properties": {
           "repo": {
@@ -41534,8 +43772,7 @@
         "required": [
           "branch_name"
         ],
-        "title": "CreateBranchRequest",
-        "description": "建分支入参（Issue #3922）。\n\n- ``branch_name``：只收**分支名**（不收 ``refs/heads/x`` 全 ref）；非法即\n  400 ``INVALID_BRANCH_NAME``（field=branch_name）。\n- ``refs``：来源分支名**或提交 SHA**（commit-ish），默认 ``main``；非法即\n  400 ``INVALID_SOURCE_REF``（field=refs）。"
+        "title": "CreateBranchRequest"
       },
       "CreateCommentBody": {
         "properties": {
@@ -42511,7 +44748,8 @@
         "required": [
           "code"
         ],
-        "title": "ExchangeCodeBody"
+        "title": "ExchangeCodeBody",
+        "description": "P0-3: 一次性交换码换 JWT。"
       },
       "ExecBody": {
         "properties": {
@@ -44462,6 +46700,16 @@
             "type": "string",
             "title": "Message",
             "default": ""
+          },
+          "task_id": {
+            "type": "string",
+            "title": "Task Id",
+            "default": ""
+          },
+          "runtime_id": {
+            "type": "integer",
+            "title": "Runtime Id",
+            "default": 0
           }
         },
         "type": "object",
@@ -44605,11 +46853,6 @@
             "type": "string",
             "title": "Display Name",
             "default": ""
-          },
-          "sync_skills": {
-            "type": "boolean",
-            "title": "Sync Skills",
-            "default": false
           }
         },
         "type": "object",
@@ -44984,7 +47227,8 @@
         "required": [
           "state"
         ],
-        "title": "OAuthAssociateBody"
+        "title": "OAuthAssociateBody",
+        "description": "OAuth 关联已有 Grape 账号。支持密码或邮箱验证码验证。"
       },
       "OAuthAssociateSendCodeBody": {
         "properties": {
@@ -44997,7 +47241,8 @@
         "required": [
           "email"
         ],
-        "title": "OAuthAssociateSendCodeBody"
+        "title": "OAuthAssociateSendCodeBody",
+        "description": "关联页发送邮箱验证码。"
       },
       "OAuthConfig": {
         "properties": {
@@ -45051,7 +47296,8 @@
           "state",
           "username"
         ],
-        "title": "OAuthRegisterBody"
+        "title": "OAuthRegisterBody",
+        "description": "OAuth 未绑定用户注册新 Grape 账号。"
       },
       "OrgDefault": {
         "properties": {
@@ -45757,6 +48003,56 @@
         "type": "object",
         "title": "ProviderUpdateBody"
       },
+      "PublishBody": {
+        "properties": {
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "base": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base"
+          },
+          "idem_key": {
+            "type": "string",
+            "title": "Idem Key"
+          },
+          "content_hash": {
+            "type": "string",
+            "title": "Content Hash"
+          },
+          "manifest": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Manifest"
+          },
+          "purpose": {
+            "type": "string",
+            "title": "Purpose",
+            "default": ""
+          },
+          "clearance": {
+            "type": "string",
+            "title": "Clearance",
+            "default": "team"
+          }
+        },
+        "type": "object",
+        "required": [
+          "scope",
+          "idem_key",
+          "content_hash",
+          "manifest"
+        ],
+        "title": "PublishBody"
+      },
       "PutOVCredentialBody": {
         "properties": {
           "ov_api_key": {
@@ -45800,6 +48096,60 @@
         },
         "type": "object",
         "title": "RecoverOrphansBody"
+      },
+      "RedactBody": {
+        "properties": {
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "base": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base"
+          },
+          "idem_key": {
+            "type": "string",
+            "title": "Idem Key"
+          },
+          "purpose": {
+            "type": "string",
+            "title": "Purpose",
+            "default": ""
+          },
+          "clearance": {
+            "type": "string",
+            "title": "Clearance",
+            "default": "team"
+          },
+          "content_hash": {
+            "type": "string",
+            "title": "Content Hash"
+          },
+          "approval_id": {
+            "type": "string",
+            "title": "Approval Id",
+            "default": ""
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "scope",
+          "idem_key",
+          "content_hash"
+        ],
+        "title": "RedactBody"
       },
       "RedispatchBody": {
         "properties": {
@@ -46084,6 +48434,11 @@
             "type": "string",
             "title": "Queue Wait",
             "default": ""
+          },
+          "session_conflict": {
+            "type": "boolean",
+            "title": "Session Conflict",
+            "default": false
           }
         },
         "type": "object",
@@ -46106,6 +48461,127 @@
           "admin_password"
         ],
         "title": "ResetPasswordBody"
+      },
+      "ResolveBody": {
+        "properties": {
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "purpose": {
+            "type": "string",
+            "title": "Purpose",
+            "default": ""
+          },
+          "clearance": {
+            "type": "string",
+            "title": "Clearance",
+            "default": "team"
+          }
+        },
+        "type": "object",
+        "required": [
+          "scope"
+        ],
+        "title": "ResolveBody"
+      },
+      "RestoreBody": {
+        "properties": {
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "base": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base"
+          },
+          "idem_key": {
+            "type": "string",
+            "title": "Idem Key"
+          },
+          "purpose": {
+            "type": "string",
+            "title": "Purpose",
+            "default": ""
+          },
+          "clearance": {
+            "type": "string",
+            "title": "Clearance",
+            "default": "team"
+          },
+          "content_hash": {
+            "type": "string",
+            "title": "Content Hash"
+          },
+          "approval_id": {
+            "type": "string",
+            "title": "Approval Id",
+            "default": ""
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "scope",
+          "idem_key",
+          "content_hash"
+        ],
+        "title": "RestoreBody"
+      },
+      "RetireBody": {
+        "properties": {
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "base": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base"
+          },
+          "idem_key": {
+            "type": "string",
+            "title": "Idem Key"
+          },
+          "purpose": {
+            "type": "string",
+            "title": "Purpose",
+            "default": ""
+          },
+          "clearance": {
+            "type": "string",
+            "title": "Clearance",
+            "default": "team"
+          },
+          "unit_key": {
+            "type": "string",
+            "title": "Unit Key"
+          }
+        },
+        "type": "object",
+        "required": [
+          "scope",
+          "idem_key",
+          "unit_key"
+        ],
+        "title": "RetireBody"
       },
       "ReviewAnchorBody": {
         "properties": {
@@ -46886,43 +49362,6 @@
         "type": "object",
         "title": "SceneAdvancedOptionsRevealBody"
       },
-      "SceneAiFillRequest": {
-        "properties": {
-          "name": {
-            "type": "string",
-            "title": "Name",
-            "default": ""
-          },
-          "display_name": {
-            "type": "string",
-            "title": "Display Name",
-            "default": ""
-          },
-          "description": {
-            "type": "string",
-            "title": "Description",
-            "default": ""
-          },
-          "nodes": {
-            "items": {},
-            "type": "array",
-            "title": "Nodes",
-            "default": []
-          },
-          "instruction": {
-            "type": "string",
-            "title": "Instruction",
-            "default": ""
-          },
-          "target": {
-            "type": "string",
-            "title": "Target",
-            "default": ""
-          }
-        },
-        "type": "object",
-        "title": "SceneAiFillRequest"
-      },
       "SceneCommentRequest": {
         "properties": {
           "content": {
@@ -46932,8 +49371,7 @@
           }
         },
         "type": "object",
-        "title": "SceneCommentRequest",
-        "description": "场景评论入参（Issue #6780，纯文本）。"
+        "title": "SceneCommentRequest"
       },
       "SceneDeployUrlBody": {
         "properties": {
@@ -47089,8 +49527,7 @@
           }
         },
         "type": "object",
-        "title": "SceneNodePluginsBody",
-        "description": "节点级插件改绑：只改一个节点的插件清单，其余节点与字段原样保留。"
+        "title": "SceneNodePluginsBody"
       },
       "SceneNodeSkillBody": {
         "properties": {
@@ -47113,8 +49550,7 @@
         "required": [
           "skill_id"
         ],
-        "title": "SceneNodeSkillBody",
-        "description": "节点级换技能：只改一个节点的 skill_id/skill，其余节点与字段原样保留。"
+        "title": "SceneNodeSkillBody"
       },
       "ScenePracticeRequest": {
         "properties": {
@@ -47140,8 +49576,7 @@
           }
         },
         "type": "object",
-        "title": "ScenePracticeRequest",
-        "description": "分享实践入参（Issue #6577，仅四项）。"
+        "title": "ScenePracticeRequest"
       },
       "SceneReactionRequest": {
         "properties": {
@@ -47154,8 +49589,7 @@
         "required": [
           "value"
         ],
-        "title": "SceneReactionRequest",
-        "description": "场景赞/踩入参（Issue #6577）：1=赞 / -1=踩 / 0=取消。"
+        "title": "SceneReactionRequest"
       },
       "SceneRecommendConfigBody": {
         "properties": {
@@ -47219,8 +49653,30 @@
           }
         },
         "type": "object",
-        "title": "SceneWishRequest",
-        "description": "市场留言入参（Issue #6577）。"
+        "title": "SceneWishRequest"
+      },
+      "SerialPRReleaseBody": {
+        "properties": {
+          "repo": {
+            "type": "string",
+            "title": "Repo"
+          },
+          "pr_number": {
+            "type": "integer",
+            "title": "Pr Number"
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "repo",
+          "pr_number"
+        ],
+        "title": "SerialPRReleaseBody"
       },
       "SetDefaultSceneBody": {
         "properties": {
@@ -47498,6 +49954,39 @@
         },
         "type": "object",
         "title": "SreMergeExemptBody"
+      },
+      "StageBody": {
+        "properties": {
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "content": {
+            "type": "string",
+            "title": "Content"
+          },
+          "encoding": {
+            "type": "string",
+            "title": "Encoding",
+            "default": "text"
+          },
+          "purpose": {
+            "type": "string",
+            "title": "Purpose",
+            "default": ""
+          },
+          "clearance": {
+            "type": "string",
+            "title": "Clearance",
+            "default": "team"
+          }
+        },
+        "type": "object",
+        "required": [
+          "scope",
+          "content"
+        ],
+        "title": "StageBody"
       },
       "SubjectUpsert": {
         "properties": {
@@ -47842,7 +50331,8 @@
         "required": [
           "binding_ticket"
         ],
-        "title": "TransferBindBody"
+        "title": "TransferBindBody",
+        "description": "绑定转移确认请求体。\n\naccess_token/refresh_token 可选：票据按设计不携带平台令牌（凭据不出库），\n因此正常的\"确认转移\"请求里它们是空的——此时服务端把新绑定落成\nstatus=4（已绑定、待重新授权）并在响应里回 needs_reauth，前端据此直接把\n用户送去再授权一次；不再产出\"status=1 但没有 token\"的僵尸绑定。"
       },
       "TransferOwnerBody": {
         "properties": {
@@ -47977,18 +50467,6 @@
             "type": "string",
             "title": "Description",
             "default": ""
-          },
-          "intro": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Intro"
           },
           "nodes": {
             "items": {},
@@ -48364,6 +50842,65 @@
         "type": "object",
         "title": "UpdateTaskBody"
       },
+      "UploadBody": {
+        "properties": {
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "unit_key": {
+            "type": "string",
+            "title": "Unit Key"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title",
+            "default": ""
+          },
+          "content": {
+            "type": "string",
+            "title": "Content"
+          },
+          "encoding": {
+            "type": "string",
+            "title": "Encoding",
+            "default": "text"
+          },
+          "visibility": {
+            "type": "string",
+            "title": "Visibility",
+            "default": "team"
+          },
+          "purpose": {
+            "type": "string",
+            "title": "Purpose",
+            "default": ""
+          },
+          "clearance": {
+            "type": "string",
+            "title": "Clearance",
+            "default": "team"
+          },
+          "idem_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idem Key"
+          }
+        },
+        "type": "object",
+        "required": [
+          "scope",
+          "unit_key",
+          "content"
+        ],
+        "title": "UploadBody"
+      },
       "UsageBody": {
         "properties": {
           "provider": {
@@ -48554,6 +51091,17 @@
         },
         "type": "object",
         "title": "_IssueConfirmBody"
+      },
+      "_IssueReactivateBody": {
+        "properties": {
+          "reason": {
+            "type": "string",
+            "title": "Reason",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "_IssueReactivateBody"
       },
       "_IssueStatusBody": {
         "properties": {
@@ -49609,6 +52157,30 @@
       "/api/autopilot/tasks/{task_id}/trigger",
       "/api/chat/file/{conv_id}/{filename}",
       "/api/chat/tasks/{task_id}/cancel",
+      "/api/context/access",
+      "/api/context/approvals/approve",
+      "/api/context/approvals/expire",
+      "/api/context/approvals/reject",
+      "/api/context/approvals/request",
+      "/api/context/assemble",
+      "/api/context/audit",
+      "/api/context/capabilities",
+      "/api/context/ceiling",
+      "/api/context/changes",
+      "/api/context/cite",
+      "/api/context/claim-state",
+      "/api/context/materialize",
+      "/api/context/navigate",
+      "/api/context/publish",
+      "/api/context/read",
+      "/api/context/redact",
+      "/api/context/resolve",
+      "/api/context/restore-redaction",
+      "/api/context/retire",
+      "/api/context/search",
+      "/api/context/stage",
+      "/api/context/upload",
+      "/api/context/verify",
       "/api/devbox/credentials",
       "/api/devbox/credentials/install-status",
       "/api/devbox/credentials/revalidate",
@@ -49618,14 +52190,20 @@
       "/api/git-repo/{owner}/{repo}/review-materials",
       "/api/im/notify-prefs",
       "/api/im/notify-prefs/repos/{repo_key}",
+      "/api/issues/attachments/pre-upload",
+      "/api/issues/attachments/pre-upload/{filename}",
       "/api/issues/{issue_id}/qa-conclusion",
       "/api/issues/{issue_id}/reactivate",
+      "/api/issues/{issue_id}/recover-failed",
       "/api/issues/{issue_id}/workspace/rebuild",
       "/api/issues/{issue_id}/workspace/repush",
       "/api/issues/{issue_id}/workspace/reset",
+      "/api/issues/{owner}/{repo}/comment-attachments/proxy",
       "/api/issues/{owner}/{repo}/pr/{pr_number}/diagnosis",
       "/api/issues/{owner}/{repo}/pr/{pr_number}/disposition",
       "/api/issues/{owner}/{repo}/scene-options",
+      "/api/latency/report",
+      "/api/obs/alerts/serial-pr/release",
       "/api/obs/incident-issue",
       "/api/obs/lock-hold",
       "/api/obs/plugin-calls",
@@ -49655,15 +52233,12 @@
       "/api/runtime/pr-review-anchor",
       "/api/runtime/runtimes/{runtime_id}/broadcast",
       "/api/runtime/sandbox-lifecycle-events",
-      "/api/scenes/market/ai-fill",
-      "/api/scenes/market/ai-fill/{job_id}",
       "/api/scenes/market/wishes",
       "/api/scenes/market/{market_id}/comments",
       "/api/scenes/market/{market_id}/practices",
       "/api/scenes/market/{market_id}/reaction",
       "/api/scenes/plugins/{agent_type}",
       "/api/scenes/skill-scope-repair",
-      "/api/scenes/{scene_id}/copy-to-personal",
       "/api/scenes/{scene_id}/custom-env/detect",
       "/api/scenes/{scene_id}/custom-env/detect/jobs/{job_id}",
       "/api/scenes/{scene_id}/nodes/{node_id}/plugins",
@@ -49674,7 +52249,6 @@
       "/api/settings/runtime-credentials/{cid}/repos",
       "/api/settings/sandbox-templates/{tpl_id}/probe",
       "/api/skills/by-id/{skill_id}/copy-to-repo",
-      "/api/skills/by-id/{skill_id}/copy-to-user",
       "/api/tasks/commit-binding",
       "/api/tasks/preflight",
       "/api/track/collect",
@@ -49900,7 +52474,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 518,
+  "x-endpoint-count": 542,
   "x-groups": [
     "a2a",
     "agents",
@@ -49908,6 +52482,7 @@
     "authz",
     "categories",
     "chat",
+    "context",
     "dashboard",
     "devbox",
     "devstage",
@@ -49920,6 +52495,7 @@
     "im",
     "issues",
     "knowledge",
+    "latency",
     "obs",
     "org",
     "orgs",
@@ -49927,7 +52503,9 @@
     "pipeline",
     "plugin",
     "plugins",
+    "pre",
     "project",
+    "proxy",
     "repos",
     "runs",
     "runtime",
@@ -49943,6 +52521,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "12932ef811",
-  "x-generated-at": "2026-12-25T14:32:14.981907+00:00"
+  "x-source-commit": "b6c4798a6f",
+  "x-generated-at": "2026-12-26T04:13:24.654529+00:00"
 }

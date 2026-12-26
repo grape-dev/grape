@@ -1,11 +1,15 @@
 
+import hashlib
+import threading
+from collections import OrderedDict
+
 from fastapi import APIRouter, Depends
 
 from src.kernel.host_identity import engine_host
 
 from src.api.deps import require_no_session_token, require_org_member
 
-from src.kernel.time_utils import normalize_event_time
+from src.kernel.time_utils import normalize_event_time, db_now_str
 from src.domains.insight.observability.engine_probe import get_probe_results
 from src.kernel.config import log
 from src.domains.runtime.agents.failure_info import parse_failure_info
@@ -181,6 +185,7 @@ def get_efficiency_board(repo: str = "", limit: int = 50,
                          user: dict = Depends(require_org_member)):
     from src.kernel.repo_key import to_repo_key, repo_key_candidates
     from src.kernel.session_manager import db, db_lock
+    from src.kernel.bulk_read import reader
 
     repo_keys = []
     repo_key_out = ""
@@ -218,8 +223,7 @@ def get_efficiency_board(repo: str = "", limit: int = 50,
     load_uid_names = None
     try:
         with db_lock:
-            c = db.cursor()
-            load_uid_names = _efficiency_uid_name_loader(c)
+            load_uid_names = _efficiency_uid_name_loader()
             _rows = _rt_dash.dashboard_issue_contrib(repo_keys)
             _uid_names = load_uid_names(r[2] for r in _rows)
             for creator, assignee, uid, cnt, done in _rows:
@@ -236,8 +240,7 @@ def get_efficiency_board(repo: str = "", limit: int = 50,
         log.warning(f"Dashboard efficiency: issue aggregate failed: {e}")
 
     try:
-        with db_lock:
-            c = db.cursor()
+        with reader("insight") as c:
             if load_uid_names is None:
                 load_uid_names = _efficiency_uid_name_loader(c)
             c.execute(
@@ -843,11 +846,16 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
                     "probe_reason": _probe.get("reason", ""),
                 })
                 try:
-                    from src.domains.runtime.public import get_health_score
-                    _hd = get_health_score(rid)
-                    runtime_list[-1]["health_score"] = _hd.get("health_score")
-                    runtime_list[-1]["health_consecutive_failures"] = _hd.get("consecutive_failures", 0)
-                    runtime_list[-1]["health_heartbeat_alive"] = _hd.get("heartbeat_alive")
+                    from src.domains.runtime.public import read_health_score
+                    _hd = read_health_score(rid)
+                    if _hd:
+                        runtime_list[-1]["health_score"] = _hd.get("health_score")
+                        runtime_list[-1]["health_consecutive_failures"] = \
+                            _hd.get("consecutive_failures", 0)
+                        runtime_list[-1]["health_heartbeat_alive"] = \
+                            _hd.get("heartbeat_alive")
+                    else:
+                        runtime_list[-1]["health_score"] = None
                 except Exception:
                     runtime_list[-1]["health_score"] = None
         except Exception as _e:
@@ -941,14 +949,93 @@ def get_error_log_sources(user: dict = Depends(require_org_member)):
         sources.append({"source": _wname, "id": int(_cred_id) if _cred_id.isdigit() else 0})
     return {"sources": sources}
 
+
+_ERRLOG_COLLECT_FACTOR = 8
+_ERRLOG_COLLECT_MAX = 5000
+_ERRLOG_MAX_GROUPS = 200
+
+_ERRLOG_TS_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?")
+_ERRLOG_UUID_RE = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE)
+_ERRLOG_HEX_RE = re.compile(r"\b[0-9a-f]{7,64}\b", re.IGNORECASE)
+_ERRLOG_NUM_RE = re.compile(r"\d+")
+
+
+def _errlog_fingerprint(message: str) -> str:
+    """消息 → 12 位指纹：把时间戳/UUID/十六进制/数字折叠成占位符后取模板 sha1。
+
+    这些正是同一条消息逐次变化的部分（时间戳、task id 后缀、请求 id），折叠后同一
+    洪泛源落到同一个组键；纯数字折叠同时覆盖计数类文案里的计数上升。
+    """
+    tpl = _ERRLOG_TS_RE.sub("<ts>", message or "")
+    tpl = _ERRLOG_UUID_RE.sub("<uuid>", tpl)
+    tpl = _ERRLOG_HEX_RE.sub("<hex>", tpl)
+    tpl = _ERRLOG_NUM_RE.sub("<n>", tpl)
+    tpl = " ".join(tpl.lower().split())
+    return hashlib.sha1(tpl.encode("utf-8", "replace")).hexdigest()[:12]
+
+
+def _group_error_log_entries(entries: list) -> list:
+    """同指纹条目合并成一行，保持首次出现顺序。
+
+    样例取组内第一条被解析到的条目（尾部倒序读，即最新那条），原有字段一律不改；
+    只有确实被折叠过（count>1）的组才追加 count/first_ts/last_ts，非重复告警的响应
+    与分组前逐字段一致。组数达 ``_ERRLOG_MAX_GROUPS`` 后不再建组，后续条目原样透传——
+    封顶限的是分组状态，不是告警条数；丢条目会让面板重新读不到真实告警。
+    """
+    groups: dict[tuple, dict] = {}
+    sequence: list = []
+    for entry in entries:
+        key = (entry.get("source", ""), entry.get("level", ""),
+               _errlog_fingerprint(entry.get("message", "")))
+        group = groups.get(key)
+        ts = str(entry.get("ts") or "")
+        if group is None:
+            if len(groups) >= _ERRLOG_MAX_GROUPS:
+                sequence.append(entry)
+                continue
+            groups[key] = {"entry": entry, "count": 1, "first_ts": ts, "last_ts": ts}
+            sequence.append(key)
+            continue
+        group["count"] += 1
+        if ts:
+            if not group["first_ts"] or ts < group["first_ts"]:
+                group["first_ts"] = ts
+            if not group["last_ts"] or ts > group["last_ts"]:
+                group["last_ts"] = ts
+    grouped = []
+    for item in sequence:
+        if isinstance(item, dict):
+            grouped.append(item)
+            continue
+        group = groups[item]
+        entry = group["entry"]
+        if group["count"] > 1:
+            entry = dict(entry)
+            entry["count"] = group["count"]
+            entry["first_ts"] = group["first_ts"]
+            entry["last_ts"] = group["last_ts"]
+        grouped.append(entry)
+    return grouped
+
 @router.get("/ops/error-logs", operation_id="dashboard_ops_error_logs")
 async def get_error_logs(limit: int = 100, level: str = "", repo: str = "", user_id: str = "", source: str = "", user: dict = Depends(require_org_member)):
+    import asyncio
+    return await asyncio.to_thread(
+        _collect_error_logs, limit=limit, level=level, repo=repo,
+        user_id=user_id, source=source)
+
+
+def _collect_error_logs(limit: int = 100, level: str = "", repo: str = "", user_id: str = "", source: str = ""):
     import os, json as _json, glob as _glob, re as _re
     from src.kernel.config import LOG_DIR
 
     allowed_levels = {"ERROR", "WARNING"}
     if level and level.upper() in allowed_levels:
         allowed_levels = {level.upper()}
+
+    _collect_cap = min(max(int(limit), 1) * _ERRLOG_COLLECT_FACTOR, _ERRLOG_COLLECT_MAX)
 
     _repo_filter = ""
     _repo_filter_list = []
@@ -1003,7 +1090,7 @@ async def get_error_logs(limit: int = 100, level: str = "", repo: str = "", user
                     entry = _json.loads(line)
                     if entry.get("level", "") in allowed_levels and _match_repo(entry) and _match_user(entry) and not _is_http_noise(entry):
                         entries.append(entry)
-                        if len(entries) >= limit:
+                        if len(entries) >= _collect_cap:
                             return
                 except (_json.JSONDecodeError, ValueError):
                     continue
@@ -1047,7 +1134,7 @@ async def get_error_logs(limit: int = 100, level: str = "", repo: str = "", user
                         entry = _json.loads(line)
                         if entry.get("level", "") in allowed_levels and _match_repo(entry) and _match_user(entry) and not _is_http_noise(entry):
                             entries.append(entry)
-                            if len(entries) >= limit:
+                            if len(entries) >= _collect_cap:
                                 return
                     except Exception:
                         pass
@@ -1063,7 +1150,7 @@ async def get_error_logs(limit: int = 100, level: str = "", repo: str = "", user
                             "message": m.group(4)[:500]}
                         if _match_repo(_e) and _match_user(_e) and not _is_http_noise(_e):
                             entries.append(_e)
-                            if len(entries) >= limit:
+                            if len(entries) >= _collect_cap:
                                 return
                     continue
                 m2 = _re_simple.match(line)
@@ -1076,7 +1163,7 @@ async def get_error_logs(limit: int = 100, level: str = "", repo: str = "", user
                             "request_id": "-", "message": m2.group(2)[:500]}
                         if _match_repo(_e) and _match_user(_e) and not _is_http_noise(_e):
                             entries.append(_e)
-                        if len(entries) >= limit:
+                        if len(entries) >= _collect_cap:
                             return
         except Exception:
             pass
@@ -1086,13 +1173,13 @@ async def get_error_logs(limit: int = 100, level: str = "", repo: str = "", user
     old_log_dir = os.path.dirname(LOG_DIR)
     _parse_text_log(os.path.join(old_log_dir, "devops-bot.log"))
     for rotated in sorted(_glob.glob(os.path.join(old_log_dir, "devops-bot.log.*")), reverse=True):
-        if len(entries) >= limit:
+        if len(entries) >= _collect_cap:
             break
         _parse_text_log(rotated)
 
     _worker_dir = os.path.join(LOG_DIR, "workers")
     for _wf in sorted(_glob.glob(os.path.join(_worker_dir, "*.log")), reverse=True):
-        if len(entries) >= limit:
+        if len(entries) >= _collect_cap:
             break
         _parse_json_log(_wf)
 
@@ -1103,7 +1190,11 @@ async def get_error_logs(limit: int = 100, level: str = "", repo: str = "", user
     if source:
         entries = [e for e in entries if e.get("source") == source or (source == "主控" and (e.get("source") == "主控"))]
 
-    return {"entries": entries, "files": files_read, "count": len(entries)}
+    raw_count = len(entries)
+    entries = _group_error_log_entries(entries)[:limit]
+
+    return {"entries": entries, "files": files_read, "count": len(entries),
+            "raw_count": raw_count}
 
 @router.get("/ops/timeline", operation_id="dashboard_ops_timeline")
 async def get_ops_timeline(repo: str = "", user: dict = Depends(require_org_member)):
@@ -1255,12 +1346,13 @@ async def get_a2a_health(user: dict = Depends(require_org_member)):
     return result
 
 def _check_host_status(owner: str, repo: str, repo_key: str,
-                       webhook_state: str = None) -> str:
+                       webhook_state: str | None = None,
+                       detail: dict | None = None) -> str:
     from src.kernel.config import log as _log
     try:
         from src.domains.mgmt.public import get_host_detail, set_host_status, _get_managed_webhook_id
         webhook_id = _get_managed_webhook_id(repo_key)
-        detail = get_host_detail(repo_key)
+        detail = detail if detail is not None else get_host_detail(repo_key)
         cur = detail.get("status", "")
         if cur in ("credential_expired", "credential_denied"):
             return cur
@@ -1314,7 +1406,7 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
     repo_key = to_repo_key(f"{owner}/{repo}")
 
     from src.api.deps import check_repo_access
-    check_repo_access(user, repo_key)
+    _access_repo = check_repo_access(user, repo_key)
 
     _owner_repo = f"{owner}/{repo}"
     _repo_keys = repo_key_candidates(_owner_repo)
@@ -1323,17 +1415,47 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
     from src.domains.runtime import public as runtime_public
 
     recent_events = []
-    try:
-        _rows_d1 = runtime_public.query_events_any(
-            "seq, event_type, agent_type, title, summary, status, created_at",
-            f"repo_key IN ({_rk_placeholders})", tuple(_repo_keys), "seq DESC", 5)
+    agent_recent_events = {}
+    all_types = ["vod", "issue", "coding", "qa", "sre"]
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        _f_ev = pool.submit(runtime_public.dashboard_recent_events_any, _repo_keys, all_types, 2, 5)
+        _f_sess = pool.submit(runtime_public.agent_sessions_with_runtime, _repo_keys)
+        try:
+            _ev_batch = _f_ev.result()
+        except Exception as _e:
+            log.warning(f"dashboard ops overview recent events failed repo={_owner_repo}: "
+                        f"{type(_e).__name__}: {_e}")
+            _ev_batch = None
+        try:
+            _sess_rows = _f_sess.result()
+        except Exception as _e:
+            log.warning(f"dashboard ops overview agent sessions failed repo={_owner_repo}: "
+                        f"{type(_e).__name__}: {_e}")
+            _sess_rows = []
+    if _ev_batch:
+        _rows_d1 = _ev_batch.get("overall") or []
         recent_events = [
             {"seq": r[0], "event_type": r[1], "agent_type": r[2] or "", "title": r[3] or r[1],
              "summary": r[4] or r[3] or r[1], "status": r[5], "created_at": normalize_event_time(r[6])}
             for r in _rows_d1
         ]
-    except Exception:
-        pass
+        _grouped: dict = {t: [] for t in all_types}
+        for r in sorted(_ev_batch.get("by_type") or [], key=lambda x: x[0], reverse=True):
+            at = r[2] or ""
+            bucket = _grouped.setdefault(at, [])
+            if len(bucket) >= 2:
+                continue
+            bucket.append({
+                "seq": r[0], "event_type": r[1], "agent_type": at, "title": r[3] or r[1],
+                "summary": r[4] or r[3] or r[1], "status": r[5],
+                "created_at": normalize_event_time(r[6]),
+            })
+        for atype in all_types:
+            agent_recent_events[atype] = _grouped.get(atype) or []
+    else:
+        for atype in all_types:
+            agent_recent_events[atype] = []
 
     agent_sessions = []
     try:
@@ -1364,7 +1486,6 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
         pass
 
     agent_types_present = {a["agent_type"] for a in agent_sessions}
-    all_types = ["vod", "issue", "coding", "qa", "sre"]
     for atype in all_types:
         if atype not in agent_types_present:
             from src.api.session_store import get_agent_type_enable
@@ -1387,14 +1508,35 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
             agent_event_counts[atype] = 0
 
     role = "Member"
-    try:
-        repos = _mgmt_dash.managed_repos_for_user(user["id"])
-        for r in repos:
-            if r["repo_owner"] == owner and r["repo_name"] == repo:
-                role = "Maintainer" if r.get("is_admin") else "Member"
-                break
-    except Exception:
-        pass
+    _actual_repo_key = repo_key
+    if _access_repo:
+        _actual_repo_key = _access_repo.get("repo_key") or repo_key
+        role = "Maintainer" if _access_repo.get("is_admin") else "Member"
+    else:
+        try:
+            repos = _mgmt_dash.managed_repos_for_user(user["id"])
+            for r in repos:
+                if r["repo_owner"] == owner and r["repo_name"] == repo:
+                    role = "Maintainer" if r.get("is_admin") else "Member"
+                    break
+        except Exception as _e:
+            log.warning(f"dashboard ops overview role lookup failed user={user.get('id')} "
+                        f"repo={owner}/{repo}: {type(_e).__name__}: {_e}")
+            pass
+        try:
+            from src.kernel.domain_read import mgmt_lib
+            _mg = mgmt_lib()
+            _hit = _mg.find_repo_key_in(list(_repo_keys)) if _mg is not None else None
+            if _hit is not None:
+                _actual_repo_key = _hit
+            else:
+                _hit_key = _mgmt_dash.repo_key_in_candidates(_repo_keys)
+                if _hit_key:
+                    _actual_repo_key = _hit_key
+        except Exception as _e:
+            log.warning(f"dashboard ops overview repo key resolve failed user={user.get('id')} "
+                        f"repo={owner}/{repo}: {type(_e).__name__}: {_e}")
+            pass
 
     event_counts = {"pending": 0, "running": 0, "completed": 0, "failed": 0}
     for ev in recent_events:
@@ -1466,7 +1608,6 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
     _filter_org_id = 0 if _is_personal_org else _org_id
     agent_engines = {}
     try:
-        from src.domains.runtime.public import query_engines
         from src.domains.runtime.public import instance_name, to_display
         from src.domains.runtime.engine.instances import page_type_of_instance
         _uname = user.get("username") or ""
@@ -1486,12 +1627,19 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
                 _n = ""
             _cred_name_cache[_cid] = _n
             return _n
+        _scope_labels = {"global": "全局", "user": "个人", "repo": "仓库", "local": "本机"}
+        _eng_key = ("engines", repo_key, _uname, _filter_org_id)
+        _eng_batch, _eng_hit = _meta_cache_get(_eng_key)
+        if not _eng_hit:
+            _eng_batch = runtime_public.query_engines_batch(repo_key, username=_uname)
+            _meta_cache_put(_eng_key, _eng_batch)
         for atype in all_types:
-            engines = (query_engines(repo_key, "global", agent_type=atype)
-                       + query_engines(repo_key, "user", agent_type=atype, username=_uname)
-                       + query_engines(repo_key, "repo", agent_type=atype)
-                       + query_engines(repo_key, "local", agent_type=atype, username=_uname))
-            _scope_labels = {"global": "全局", "user": "个人", "repo": "仓库", "local": "本机"}
+            engines = []
+            for _sc in ("global", "user", "repo", "local"):
+                for _e in (_eng_batch.get(_sc) or []):
+                    _tags = _e.get("tags") or []
+                    if atype in _tags or "all" in _tags:
+                        engines.append(_e)
             from src.domains.runtime.public import derive_runtime_health, derive_local_runtime_health
             import time as _time
             _now = _time.time()
@@ -1553,30 +1701,23 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
 
     metrics["active_agents"] = sum(1 for a in agent_sessions if a["status"] == "running")
 
-    _webhook_state_value = None
-    try:
-        from src.domains.mgmt.public import webhook_state as _webhook_state_read
-        _webhook_state_value = _webhook_state_read(_actual_repo_key)
-    except Exception:
-        _webhook_state_value = None
+    _hh_key = ("host_health", _actual_repo_key)
+    _hh, _hh_hit = _meta_cache_get(_hh_key)
+    if not _hh_hit:
+        _hh = _mgmt_dash.dashboard_host_health_any(_actual_repo_key)
+        if any(_hh.get(k) is not None for k in ("webhook_state", "host_detail", "push_health")):
+            _meta_cache_put(_hh_key, _hh)
+    _hh = _hh or {}
+    _webhook_state_value = _hh.get("webhook_state")
+    _host_detail = _hh.get("host_detail")
+    _push_health = _hh.get("push_health") or {}
     host_status = _check_host_status(owner, repo, _actual_repo_key,
-                                     webhook_state=_webhook_state_value)
+                                     webhook_state=_webhook_state_value,
+                                     detail=_host_detail)
     if _webhook_state_value is None:
         _webhook_state_value = ""
-    try:
-        from src.domains.mgmt.public import get_host_detail
-        _host_detail = get_host_detail(_actual_repo_key)
-        _host_missing = _host_missing_items(host_status, _host_detail.get("step", ""))
-    except Exception as _e:
-        log.warning(f"dashboard: host detail unavailable ({_actual_repo_key}): {_e}")
-        _host_detail = {"step": "", "error": "", "updated_at": ""}
-        _host_missing = _host_missing_items(host_status)
-    try:
-        from src.domains.mgmt.public import push_credential_health_any
-        _push_health = push_credential_health_any(_actual_repo_key)
-    except Exception as _e:
-        log.warning(f"dashboard: push credential health unavailable ({_actual_repo_key}): {_e}")
-        _push_health = {}
+    _host_detail = _host_detail or {"step": "", "error": "", "updated_at": ""}
+    _host_missing = _host_missing_items(host_status, _host_detail.get("step", "") if _host_detail else "")
 
     advanced_options = {}
     try:
@@ -1653,6 +1794,40 @@ def _host_missing_items(status: str, step: str = "") -> list[str]:
         return ["bot"]
     return []
 
+
+
+_META_CACHE_LOCK = threading.RLock()
+_META_CACHE_TTL = 45.0
+_META_CACHE_MAX = 512
+_META_CACHE: OrderedDict = OrderedDict()
+
+
+def _meta_cache_get(key):
+    import time as _t
+    with _META_CACHE_LOCK:
+        hit = _META_CACHE.get(key)
+        if hit is None:
+            return None, False
+        ts, val = hit
+        if (_t.monotonic() - ts) > _META_CACHE_TTL:
+            _META_CACHE.pop(key, None)
+            return None, False
+        _META_CACHE.move_to_end(key)
+        return val, True
+
+
+def _meta_cache_put(key, val):
+    import time as _t
+    now = _t.monotonic()
+    with _META_CACHE_LOCK:
+        _META_CACHE[key] = (now, val)
+        _META_CACHE.move_to_end(key)
+        stale = [k for k, (ts, _) in list(_META_CACHE.items()) if (now - ts) > _META_CACHE_TTL]
+        for k in stale:
+            _META_CACHE.pop(k, None)
+        while len(_META_CACHE) > _META_CACHE_MAX:
+            _META_CACHE.popitem(last=False)
+    return val
 
 
 add_subgroup_routes(router)

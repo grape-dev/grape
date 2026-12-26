@@ -6,7 +6,7 @@ from src.kernel.config import log, WORKSPACE_DIR, env_int
 from src.kernel.agent_roles import (
     CONTEXT_CONSUMERS, ENTRY_ROLE, RELEASE_EVIDENCE, REVIEW_OWNERS,
     ROLE_ALIGNER, ROLE_GENERATOR, ROLE_PLANNER, ROLE_VALIDATOR,
-    role_to_legacy, to_role,
+    resolve_agent_meta, role_to_legacy, to_role,
 )
 from src.kernel.runtime_swallow_metrics import record_swallowed as _record_swallowed
 from src.kernel.log_dedupe import alert_once, alert_state
@@ -1773,7 +1773,7 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
     try:
         _create_task_metrics.observe_success(repo_key)
     except Exception:
-        pass
+        log.debug("suppressed exception")
     return task_id
 
 
@@ -2080,7 +2080,9 @@ def get_agent_display_name(agent_type: str) -> str:
         if os.path.exists(_path):
             with open(_path, "r", encoding="utf-8") as _f:
                 _data = json.load(_f)
-            return (_data.get(agent_type) or {}).get("name", "") or agent_type
+            _meta = resolve_agent_meta(_data, agent_type)
+            if _meta:
+                return _meta.get("name", "") or agent_type
     except Exception as e:
         log.warning(f"get_agent_display_name failed for {agent_type}: {e}")
     return agent_type
@@ -2100,15 +2102,13 @@ def _is_pr_payload(payload: dict) -> bool:
 
 def resolve_issue_card_id(repo_key: str, issue_number, *, strict: bool = False) -> str:
     try:
-        from src.kernel.session_manager import db as _db, db_lock as _dl
         _n = str(issue_number or "").lstrip("#")
         if not _n:
             return ""
-        with _dl:
-            _r = _rt_db.cursor().execute(
-                "SELECT id FROM issue WHERE repo_key=? AND issue_number=? LIMIT 1",
-                (repo_key, _native_issue_number(_n))).fetchone()
-        return str(_r[0]) if _r else ""
+        from src.domains.runtime.issues_center import resolve_issue_card_ids
+        _info = resolve_issue_card_ids(repo_key, _native_issue_number(_n))
+        _cid = _info.get("issue_id")
+        return str(_cid) if _cid is not None else ""
     except Exception:
         if strict:
             raise
@@ -2866,6 +2866,13 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
                 env_extra.setdefault("GRAPE_TARGET_BASE_REF", _base_ref)
         except Exception as _base_e:
             log.debug(f"Pipeline env: target base sha resolve failed: {_base_e}")
+    elif _pr_sub_ctx:
+        # #7498(45759)：PR 订阅上下文仍取不到 PR 号（伪 id 也无法反解）→ 显式标注，
+        # 消费方据 PR_NUMBER_MISSING 判定缺号，而不是把「缺失」读成「无 PR」。
+        env_extra["PR_NUMBER_MISSING"] = "1"
+        env_extra["PR_NUMBER_MISSING_REASON"] = "pr_sub_unresolved"
+        log.warning(f"Pipeline env: PR subscription PR number unresolved "
+                    f"(issue_id='{_issue_num or '-'}', repo={repo_key})")
     elif _is_pr_entity_event(_event_type, _payload):
         log.warning(f"Pipeline env: {_event_type or 'pr'} PR number parse failed "
                     f"(issue=#{_issue_num or '-'}, title={evt.get('title', '') or '-'})")
@@ -3011,6 +3018,13 @@ def _resolve_task_python() -> str:
         _val = (os.environ.get(_key) or "").strip()
         if _val:
             return _val
+    try:
+        from src.domains.runtime.engine.os_adapter import install_dir, venv_python
+        _cand = venv_python(install_dir())
+        if _cand and os.path.isfile(_cand):
+            return _cand
+    except Exception:
+        pass
     return DEFAULT_TASK_PYTHON
 
 
@@ -9409,10 +9423,12 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                 if _mat.get("skill_id"):
                     _id_hint = (f" (fallback checker: "
                                 f"`grape skills detail --skill_id {_mat.get('skill_id')}`)")
+                from src.domains.runtime.engine.skill_materialize import skill_recovery_hint_text
                 _note = (f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir} "
                          f"({_mat.get('status')}): {_mat.get('detail')}.{_id_hint} "
-                         f"If skill files under this path are missing, fetch the skill via "
-                         f"`grape skills detail` or the platform skills API before proceeding.")
+                         f"If skill files under this path are missing, recover the full "
+                         f"skill package using the steps below. "
+                         f"{skill_recovery_hint_text(skill_name, skill_dir)}")
                 prompt += _note
                 log.warning(f"direct skill materialize {skill_name}: {_mat.get('status')} "
                             f"({_mat.get('detail')})")
@@ -9625,13 +9641,11 @@ def _cleanup_direct_workdir(repo_key: str, agent_type: str, issue_id: str = "",
     try:
         ws = get_agent_workdir(repo_key, agent_type, issue_id or "", pr_number)
         import shutil as _shutil
-        for _sub in (".skills", ".project-info", ".knowledge", ".org-context", "attachments"):
-            _p = os.path.join(ws, _sub)
-            try:
-                if os.path.isdir(_p):
-                    _shutil.rmtree(_p, ignore_errors=True)
-            except Exception:
-                pass
+        # 运行中任务仍引用该工位（含共享 cwd/后继会话）→ 保留 .skills 等物化目录。
+        from src.domains.runtime.engine.cleanup import drop_task_materialized_dirs
+        _mat_kept = drop_task_materialized_dirs(ws, exclude_task_id=task_id or "")
+        if _mat_kept:
+            return
         from src.domains.runtime.engine import repogit
         _num = repogit.issue_num_from(issue_id or "")
         _pr = _numeric_value(pr_number)
@@ -11339,6 +11353,14 @@ def _vcs_get_issue(repo_key: str, num: str, client=None, timeout: float = 30.0) 
                 pass
             return ("missing", {})
         _code = d.get("status_code") if isinstance(d, dict) else None
+        _text = ""
+        if isinstance(d, dict):
+            _text = str(d.get("error") or d.get("message") or d.get("detail") or "")
+        try:
+            from src.kernel import repo_archive as _archive
+            _archive_reason = _archive.classify(_code, _text) if _text else ""
+        except Exception:
+            _archive_reason = ""
         try:
             if _breaker.is_permanent_status(_code):
                 _breaker.note_permanent_failure(_rk, _code, operation="issue_read")

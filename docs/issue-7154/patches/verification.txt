@@ -1,0 +1,38 @@
+Issue #7154 补丁验证记录
+基线：grape-dev/grape-skills 默认分支 6d89548a0f7f4f3167b692d45821a163c796008f
+验证工作区：/tmp/opencode/gs-work（可写 clone，套用 article-archive-issue-7154.diff）
+
+== 1. 编译 ==
+$ python3 -m py_compile     skills/sre/app-release/article-sre/scripts/article_common.py     skills/issue/feedback-loop/article-issue/scripts/article_common.py     skills/*/*/*/grape/scripts/_handoff_kernel/git_archive.py
+compile-ok
+
+== 2. 新增回归用例（修复后 GREEN） ==
+$ python3 skills/sre/app-release/article-sre/tests/test_archive_caliber_issue_7154.py
+test_canonical_layout ... ok
+test_extra_file_outside_manifest_fails ... ok
+test_legacy_layout_is_read_and_matched ... ok
+test_mixed_layout_matches ... ok
+test_archive_writes_canonical_rel_and_heals_remote_advance ... ok
+Ran 5 tests in 0.177s -- OK
+
+$ python3 skills/issue/feedback-loop/article-issue/tests/test_archive_caliber_issue_7154.py
+test_canonical_layout ... ok
+test_extra_file_outside_manifest_fails ... ok
+test_legacy_layout_is_read_and_matched ... ok
+test_mixed_layout_matches ... ok
+Ran 4 tests in 0.011s -- OK
+
+== 3. 既有测试 ==
+$ python3 -m unittest discover -s skills/sre/app-release/article-sre/tests -p 'test_*.py'
+Ran 88 tests in 38.755s -- OK   # 83 既有 + 5 新增
+$ python3 -m unittest discover -s skills/issue/feedback-loop/article-issue/tests -p 'test_*.py'
+Ran 4 tests in 0.010s -- OK     # 该目录仅新增用例
+
+== 4. 修复前 RED（基线代码，真实 qa/issue 读取路径） ==
+基线的 ARCHIVE_POLICY["qa"/"issue"] 已是 label=rel_dir，写入侧无需再用 label=topic 复现。
+用 article_common 真实读取/门禁函数，输入旧 {topic}/ 布局：
+  manifest=5 actual(PR)=0 expected=0 qa_required=5 match=False
+说明：artifact_manifest 回退读到旧 {topic}/ 目录，而门禁按 issue-{N}/{topic}/ 过滤 actual
+并生成 qa_required，命中数为 0 -> merge_gate_failed。修复后同一输入 match=True；
+新旧目录共存时 manifest 为两前缀并集、门禁通过（test_mixed_layout_matches）。
+远端前进的重跑用例断言一次 ff 自愈（base=新 tip、base_declared=旧快照），fetch 失败时阻断。

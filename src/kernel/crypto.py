@@ -18,11 +18,18 @@ _key = None
 _CONFIG_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "configs")
 
 
+class EncryptionKeyUnavailable(RuntimeError):
+    """加密密钥不可用：env 与 configs/crypto.json 双缺失、读取失败或格式非法。
+
+    继承 RuntimeError 保持既有消费方兼容；settings 域写路径按类型映射 503 结构化错误体。
+    """
+
+
 def _get_aesgcm():
     global _aesgcm
     if _aesgcm is None:
         if AESGCM is None:
-            raise RuntimeError("cryptography package not installed")
+            raise EncryptionKeyUnavailable("cryptography package not installed")
         key_b64 = os.environ.get("GRAPE_DB_ENCRYPTION_KEY", "")
         if not key_b64:
             try:
@@ -38,15 +45,15 @@ def _get_aesgcm():
             except PermissionError:
                 raise
             except Exception as _e:
-                raise RuntimeError(f"crypto.json unreadable ({_CONFIG_DIR}): {_e}") from _e
+                raise EncryptionKeyUnavailable(f"crypto.json unreadable ({_CONFIG_DIR}): {_e}") from _e
         if not key_b64:
-            raise RuntimeError("GRAPE_DB_ENCRYPTION_KEY not set (env or configs/crypto.json)")
+            raise EncryptionKeyUnavailable("GRAPE_DB_ENCRYPTION_KEY not set (env or configs/crypto.json)")
         try:
             key = base64.urlsafe_b64decode(key_b64)
         except Exception as _e:
-            raise RuntimeError(f"GRAPE_DB_ENCRYPTION_KEY is not valid base64url: {_e}") from _e
+            raise EncryptionKeyUnavailable(f"GRAPE_DB_ENCRYPTION_KEY is not valid base64url: {_e}") from _e
         if len(key) != 32:
-            raise RuntimeError(f"GRAPE_DB_ENCRYPTION_KEY must be 32 bytes (256-bit), got {len(key)}")
+            raise EncryptionKeyUnavailable(f"GRAPE_DB_ENCRYPTION_KEY must be 32 bytes (256-bit), got {len(key)}")
         global _key
         _key = key
         _aesgcm = AESGCM(key)
@@ -56,7 +63,7 @@ def _get_aesgcm():
 def _get_key() -> bytes:
     _get_aesgcm()
     if _key is None:
-        raise RuntimeError("encryption key unavailable")
+        raise EncryptionKeyUnavailable("encryption key unavailable")
     return _key
 
 

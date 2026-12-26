@@ -111,7 +111,7 @@ ENV TZ=Asia/Shanghai \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/app \
-    PATH=/opt/engines/bin:/home/grape/.local/bin:/usr/local/bin:/usr/bin:/bin \
+    PATH=/opt/bin:/opt/engines/bin:/usr/local/bin:/usr/bin:/bin \
     HOME=/home/grape \
     GRAPE_PROCESS_ROLE=${GRAPE_PROCESS} \
     GRAPE_REVISION=${GRAPE_REVISION} \
@@ -171,6 +171,34 @@ RUN mkdir -p /app/data/community_uploads /home/grape/.config/opencode \
     && chown grape:grape /home/grape \
     && chmod 0750 /home/grape \
     && chmod -R 0750 /app/data
+
+ARG GRADLE_VERSION=8.13
+ARG ANDROID_COMPILE_SDK=35
+ARG ANDROID_BUILD_TOOLS=35.0.0
+ARG GRADLE_DIST_URL=
+ARG ANDROID_CMDLINE_TOOLS_URL=
+ARG HTTP_TIMEOUT=120
+ARG HTTP_RETRY=3
+ARG INSTALL_ANDROID_TOOLCHAIN=true
+ENV GRADLE_USER_HOME=/opt/gradle-user-home \
+    ANDROID_HOME=/opt/android-sdk \
+    ANDROID_SDK_ROOT=/opt/android-sdk \
+    GRADLE_VERSION=${GRADLE_VERSION} \
+    ANDROID_COMPILE_SDK=${ANDROID_COMPILE_SDK} \
+    ANDROID_BUILD_TOOLS=${ANDROID_BUILD_TOOLS}
+
+RUN if [ "${GRAPE_PROCESS}" = "worker" ] && [ "${INSTALL_ANDROID_TOOLCHAIN}" = "true" ]; then \
+      apt-get update \
+      && apt-get install -y --no-install-recommends openjdk-17-jdk-headless unzip \
+      && rm -rf /var/lib/apt/lists/* \
+      && { GRADLE_DIST_URL="${GRADLE_DIST_URL}" \
+           ANDROID_CMDLINE_TOOLS_URL="${ANDROID_CMDLINE_TOOLS_URL}" \
+           HTTP_TIMEOUT="${HTTP_TIMEOUT}" HTTP_RETRY="${HTTP_RETRY}" \
+             bash /app/scripts/install-android-toolchain.sh --prefix /opt \
+           || echo "warning: android toolchain layer failed; runtime preflight will report env_missing"; } \
+      && if [ -d /opt/gradle-user-home ]; then chown -R grape:grape /opt/gradle-user-home; fi \
+      && if [ -d /opt/android-sdk ]; then chown -R grape:grape /opt/android-sdk; fi \
+    fi
 
 USER grape
 

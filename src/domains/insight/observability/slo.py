@@ -233,7 +233,8 @@ def _rollup_hour_series(metrics: List[str], dim_keys: List[str],
     from src.domains.insight.observability import metric_rollup
     return metric_rollup.series(metrics, dim_keys, start, end, _RES_HOUR)
 
-def _success_buckets(dim_keys: List[str], start: datetime, end: datetime
+def _success_buckets(dim_keys: List[str], start: datetime, end: datetime,
+                     data: Optional[Dict[str, List[Dict[str, Any]]]] = None
                      ) -> List[Tuple[str, float, float]]:
     data = _rollup_hour_series(["task_done", "task_failed", "task_cancelled"],
                                dim_keys, start, end)
@@ -247,7 +248,8 @@ def _success_buckets(dim_keys: List[str], start: datetime, end: datetime
             slot["good" if metric == "task_done" else "bad"] += float(pt.get("value") or 0)
     return [(b, v["good"], v["good"] + v["bad"]) for b, v in sorted(idx.items())]
 
-def _latency_buckets(dim_keys: List[str], start: datetime, end: datetime, max_p95_sec: float
+def _latency_buckets(dim_keys: List[str], start: datetime, end: datetime, max_p95_sec: float,
+                     data: Optional[Dict[str, List[Dict[str, Any]]]] = None
                      ) -> Tuple[List[Tuple[str, float, float]], Optional[float]]:
     data = _rollup_hour_series(["task_queue_wait_p95"], dim_keys, start, end)
     pts = [p for p in (data.get("task_queue_wait_p95") or []) if p.get("cnt")]
@@ -379,7 +381,8 @@ def window_of(slo: Dict[str, Any], now: Optional[datetime] = None) -> Tuple[date
     return end - timedelta(days=days), end
 
 def compute(slo: Dict[str, Any], dim_keys: List[str], now: Optional[datetime] = None,
-            allow_engine: bool = False, with_burn: bool = True) -> Dict[str, Any]:
+            allow_engine: bool = False, with_burn: bool = True,
+            rollup_data: Optional[Dict[str, List[Dict[str, Any]]]] = None) -> Dict[str, Any]:
     start, end = window_of(slo, now)
     sli = slo.get("sli_type") or ""
     target = float(slo.get("target") or 0)
@@ -389,10 +392,10 @@ def compute(slo: Dict[str, Any], dim_keys: List[str], now: Optional[datetime] = 
     extra: Dict[str, Any] = {}
     reason = ""
     if sli == SLI_SUCCESS:
-        buckets = _success_buckets(dim_keys, start, end)
+        buckets = _success_buckets(dim_keys, start, end, data=rollup_data)
     elif sli == SLI_LATENCY:
         max_p95 = float(thr.get("max_p95_sec") or 300)
-        buckets, wp95 = _latency_buckets(dim_keys, start, end, max_p95)
+        buckets, wp95 = _latency_buckets(dim_keys, start, end, max_p95, data=rollup_data)
         extra["max_p95_sec"] = max_p95
         extra["window_p95_sec"] = wp95
     elif sli == SLI_AVAIL:
@@ -535,6 +538,20 @@ def repo_dims(repo: str, user: Optional[Dict[str, Any]] = None,
     key = sorted(want)[0]
     return [f"repo:{key}"]
 
+
+def _scope_context(user: Optional[Dict[str, Any]], global_scope: bool,
+                   repo: str) -> Tuple[set, List[str], Optional[List[str]]]:
+    if repo:
+        if global_scope:
+            return set(), [], repo_dims(repo, check_visible=False)
+        visible = _visible_set(user)
+        return visible, [], repo_dims(repo, check_visible=True, visible=visible)
+    if global_scope:
+        return set(), ["global"], None
+    visible = _visible_set(user)
+    return visible, [f"repo:{k}" for k in sorted(visible)], None
+
+
 def scope_dims(slo: Dict[str, Any], user: Optional[Dict[str, Any]] = None,
                global_scope: bool = False, repo: str = "") -> List[str]:
     if repo:
@@ -555,23 +572,88 @@ def _visible(slo: Dict[str, Any], user: Optional[Dict[str, Any]]) -> bool:
         return True
     try:
         from src.domains.insight.observability.overview import visible_repo_keys
-        keys = set(visible_repo_keys(user or {}))
-        sk = str(slo.get("scope_key") or "")
-        return sk in keys or f"gitcode:{sk}" in keys
+        return set(visible_repo_keys(user or {}))
     except Exception:
-        return False
+        return set()
+
+def _visible_set(user: Optional[Dict[str, Any]]) -> set:
+    try:
+        from src.domains.insight.observability.overview import visible_repo_keys
+        return set(visible_repo_keys(user or {}))
+    except Exception:
+        return set()
+
+def _visible_in(slo: Dict[str, Any], keys: set) -> bool:
+    """L1 可见性：仓库范围的 SLO 只对可见该仓库的人出。"""
+    if (slo.get("scope_type") or "global") != "repo" or not slo.get("scope_key"):
+        return True
+    sk = str(slo.get("scope_key") or "")
+    return sk in keys or f"gitcode:{sk}" in keys
+
+def _dims_from(slo: Dict[str, Any], global_scope: bool, visible_dims: List[str]) -> List[str]:
+    if global_scope:
+        return ["global"]
+    if (slo.get("scope_type") or "global") == "repo" and slo.get("scope_key"):
+        return [f"repo:{slo['scope_key']}"]
+    return list(visible_dims)
+
+_SLI_METRICS = {
+    SLI_SUCCESS: ("task_done", "task_failed", "task_cancelled"),
+    SLI_LATENCY: ("task_queue_wait_p95",),
+}
 
 def list_summaries(user: Optional[Dict[str, Any]] = None, global_scope: bool = False,
                    now: Optional[datetime] = None, repo: str = "") -> List[Dict[str, Any]]:
-    out: List[Dict[str, Any]] = []
+    now_val = now or _now()
+    visible_set, visible_dims, repo_dims_fixed = _scope_context(user, global_scope, repo)
+    entries: List[Tuple[Dict[str, Any], List[str], Optional[Tuple[Any, List[str]]]]] = []
+    groups: Dict[Any, set] = {}
     for slo in list_slos(enabled_only=True):
         if not global_scope:
             if slo.get("sli_type") == SLI_AVAIL:
                 continue
-            if not _visible(slo, user):
+            if not _visible_in(slo, visible_set):
                 continue
-        dims = scope_dims(slo, user=user, global_scope=global_scope, repo=repo)
-        out.append(compute(slo, dims, now=now, allow_engine=bool(global_scope), with_burn=False))
+        if repo:
+            dims = list(repo_dims_fixed or [])
+        else:
+            dims = _dims_from(slo, global_scope, visible_dims)
+        start, end = window_of(slo, now_val)
+        mets = _SLI_METRICS.get(slo.get("sli_type") or "")
+        key: Optional[Tuple[Any, List[str]]] = None
+        if mets and dims:
+            gkey = (tuple(dims), _iso(start), _iso(end))
+            groups.setdefault(gkey, set()).update(mets)
+            key = (gkey, dims)
+        entries.append((slo, dims, key))
+
+    data_by_group: Dict[Any, Dict[str, List[Dict[str, Any]]]] = {}
+    if groups:
+        from src.domains.insight.observability import metric_rollup
+        gkeys = list(groups.keys())
+        specs: List[Dict[str, Any]] = []
+        for dims_t, s_iso, e_iso in gkeys:
+            _dt_s = _dt(s_iso)
+            _dt_e = _dt(e_iso)
+            specs.append({
+                "metrics": list(groups[(dims_t, s_iso, e_iso)]),
+                "dim_keys": list(dims_t),
+                "start": _dt_s,
+                "end": _dt_e,
+                "resolution": _RES_HOUR,
+            })
+        valid_keys = [k for k, s in zip(gkeys, specs) if s["start"] is not None and s["end"] is not None]
+        valid_specs = [s for s in specs if s["start"] is not None and s["end"] is not None]
+        if valid_specs:
+            results = metric_rollup.series_multi(valid_specs)
+            for k, data in zip(valid_keys, results):
+                data_by_group[k] = data
+
+    out: List[Dict[str, Any]] = []
+    for slo, dims, key in entries:
+        data = data_by_group.get(key[0]) if key else None
+        out.append(compute(slo, dims, now=now_val, allow_engine=bool(global_scope),
+                           with_burn=False, rollup_data=data))
     return out
 
 def detail(slo_id: int, user: Optional[Dict[str, Any]] = None, global_scope: bool = False,
@@ -581,9 +663,15 @@ def detail(slo_id: int, user: Optional[Dict[str, Any]] = None, global_scope: boo
         return None
     if not slo.get("enabled") and not global_scope:
         return None
-    if not global_scope and (not _visible(slo, user) or slo.get("sli_type") == SLI_AVAIL):
-        return None
-    dims = scope_dims(slo, user=user, global_scope=global_scope, repo=repo)
+    if not global_scope:
+        if slo.get("sli_type") == SLI_AVAIL:
+            return None
+        visible_set, visible_dims, repo_dims_fixed = _scope_context(user, False, repo)
+        if not _visible_in(slo, visible_set):
+            return None
+        dims = list(repo_dims_fixed or []) if repo else _dims_from(slo, False, visible_dims)
+    else:
+        dims = scope_dims(slo, user=user, global_scope=True, repo=repo)
     return compute(slo, dims, now=now, allow_engine=bool(global_scope), with_burn=True)
 
 def _sync_violation(slo: Dict[str, Any], summary: Dict[str, Any], now: datetime) -> str:

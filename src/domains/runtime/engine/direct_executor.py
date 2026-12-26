@@ -11,6 +11,8 @@ from src.kernel.session_manager import db, db_lock
 
 from src.kernel.token_service import is_auth_401_error
 
+from src.domains.runtime.engine.concurrency import resolve_max_concurrent as _resolve_max_concurrent
+
 from src.domains.runtime.engine.repogit import (
     QA_DELIVERY_ENV_BUILD_FAILED_METRIC,
     _build_qa_delivery_env,
@@ -43,7 +45,7 @@ def _elapsed_ms_since(started_at) -> int | None:
 
 
 _DIRECT_POOL = ThreadPoolExecutor(
-    max_workers=int(os.environ.get("RUNTIME_MAX_CONCURRENT_TASKS", "20")),
+    max_workers=_resolve_max_concurrent(),
     thread_name_prefix="ag-direct",
 )
 
@@ -82,37 +84,84 @@ def _execute_agent(repo_key: str, seq: int, agent_type: str,
         post_fallback_for_exception(
             e, repo_key, pr_number=_pr_no, token="",
             agent_type=agent_type or "qa", log_prefix="Exec agent: ")
+        from src.domains.runtime.event_store import update_event_complete
+        from src.domains.runtime.engine.cascade import (
+            detailed_terminal_begin, detailed_terminal_end)
+        from src.domains.runtime.event_terminal import TERMINAL_EVENT_STATUSES
+        _dt_marked = detailed_terminal_begin(task_id) if task_id else False
         try:
-            from src.domains.runtime.event_store import update_event_complete
+            try:
+                _terminal_side_write(update_event_complete, seq, "failed", exit_code=1,
+                                     completed_at=datetime.now(timezone.utc).isoformat(),
+                                     result=_msg)
+            except Exception as _fe:
+                log.warning(f"Exec agent: baseline block event terminal write failed #{seq}: {_fe}")
+            _event_written = False
+            try:
+                from src.domains.runtime.event_store import db as _ev_db, db_lock as _ev_lock
+                with _ev_lock:
+                    _ev_row = _ev_db.cursor().execute(
+                        "SELECT status FROM events WHERE seq=?", (seq,)).fetchone()
+                _event_written = bool(
+                    _ev_row and _ev_row[0] in TERMINAL_EVENT_STATUSES)
+            except Exception as _re:
+                log.warning(f"Exec agent: baseline block event readback failed #{seq}: {_re}")
+            if not _event_written and _dt_marked:
+                detailed_terminal_end(task_id)
+                _dt_marked = False
             if task_id:
                 from src.domains.runtime.engine.service import update_task_status
                 update_task_status(task_id, "failed", exit_code=1, result_text=_msg)
             else:
                 _update_direct_task(seq, "failed", exit_code=1, result_text=_msg)
-            _terminal_side_write(update_event_complete, seq, "failed", exit_code=1,
-                                 completed_at=datetime.now(timezone.utc).isoformat(),
-                                 result=_msg)
         except Exception as _fe:
             log.warning(f"Exec agent: report workspace baseline block failed: {_fe}")
+        finally:
+            if _dt_marked:
+                detailed_terminal_end(task_id)
     except Exception as e:
         import traceback
         _tb = traceback.format_exc()
         log.error(f"Exec agent: [Agent:{agent_type}|repo:{repo_key}] UNHANDLED CRASH: {e}\n{_tb}")
         from datetime import datetime, timezone
+        _crash_result = f"执行崩溃：{e}"
+        from src.domains.runtime.event_store import update_event_complete
+        from src.domains.runtime.engine.cascade import (
+            detailed_terminal_begin, detailed_terminal_end)
+        from src.domains.runtime.event_terminal import TERMINAL_EVENT_STATUSES
+        from src.domains.runtime.agents.failure_info import failure_info_from_exception
+        _dt_marked = detailed_terminal_begin(task_id) if task_id else False
         try:
-            from src.domains.runtime.event_store import update_event_complete
-            from src.domains.runtime.agents.failure_info import failure_info_from_exception
+            try:
+                _terminal_side_write(update_event_complete, seq, "failed", exit_code=1,
+                                     completed_at=datetime.now(timezone.utc).isoformat(),
+                                     result=_crash_result,
+                                     failure_info=failure_info_from_exception(e, _tb))
+            except Exception as _ee:
+                log.warning(f"Exec agent: crash event terminal write failed #{seq}: {_ee}")
+            _event_written = False
+            try:
+                from src.domains.runtime.event_store import db as _ev_db, db_lock as _ev_lock
+                with _ev_lock:
+                    _ev_row = _ev_db.cursor().execute(
+                        "SELECT status FROM events WHERE seq=?", (seq,)).fetchone()
+                _event_written = bool(
+                    _ev_row and _ev_row[0] in TERMINAL_EVENT_STATUSES)
+            except Exception as _re:
+                log.warning(f"Exec agent: crash event readback failed #{seq}: {_re}")
+            if not _event_written and _dt_marked:
+                detailed_terminal_end(task_id)
+                _dt_marked = False
             if task_id:
                 from src.domains.runtime.engine.service import update_task_status
-                update_task_status(task_id, "failed", exit_code=1, result_text=f"执行崩溃：{e}")
+                update_task_status(task_id, "failed", exit_code=1, result_text=_crash_result)
             else:
-                _update_direct_task(seq, "failed", exit_code=1, result_text=f"执行崩溃：{e}")
-            _terminal_side_write(update_event_complete, seq, "failed", exit_code=1,
-                                 completed_at=datetime.now(timezone.utc).isoformat(),
-                                 result=f"执行崩溃：{e}",
-                                 failure_info=failure_info_from_exception(e, _tb))
+                _update_direct_task(seq, "failed", exit_code=1, result_text=_crash_result)
         except Exception:
             pass
+        finally:
+            if _dt_marked:
+                detailed_terminal_end(task_id)
     finally:
         with _DIRECT_FUTURES_LOCK:
             _DIRECT_FUTURES.pop(seq, None)
@@ -153,7 +202,7 @@ def _refuse_skill_consistency(*, seq: int, task_id: str, agent_type: str,
         from src.domains.runtime.engine.skill_materialize import (
             SKILL_REPULL_CAUSE as _REPULL_CAUSE)
     except Exception:
-        # 原因码模块不可导入 → 不带码，落既有拒执行终态；不猜字面量（#887 fail-closed）。
+        # 原因码模块不可导入 → 不带码，落既有拒执行终态；不猜字面量（fail-closed）。
         _REPULL_CAUSE = ""
     if (task_id and _REPULL_CAUSE
             and str((verdict or {}).get("cause") or "") == _REPULL_CAUSE):
@@ -191,7 +240,7 @@ def _refuse_skill_consistency(*, seq: int, task_id: str, agent_type: str,
         "agent_type": agent_type, "repo_key": repo_key,
         "reason": ((verdict or {}).get("reason") or "")[:300],
         "source": (verdict or {}).get("source") or "",
-        # Issue #6862：失败类别与期望目录随结构化诊断落地，事件详情可直接定位现场。
+        # 失败类别与期望目录随结构化诊断落地，事件详情可直接定位现场。
         "category": (verdict or {}).get("category") or "",
         "expected_dir": (verdict or {}).get("expected_dir") or "",
         "local_cache": (verdict or {}).get("local_cache") or [],
@@ -904,6 +953,14 @@ if (_delivery_ctx or _pr_num) else "",
             log.info(f"Exec agent: maven workspace cache wired "
                      f"repo={_mvn.get('repo_local') or '-'} "
                      f"seeded={(_mvn.get('preseed') or {}).get('copied') or []}")
+            if _mvn.get("jdk17_home"):
+                log.info(f"Exec agent: jdk17 available: "
+                         f"JAVA_HOME={_mvn.get('jdk17_home')} "
+                         f"candidates={_mvn.get('jdk_candidates')}")
+            elif _mvn.get("jdk_candidates") is not None and not _mvn.get("jdk_java_home_respected"):
+                log.warning(f"Exec agent: no JDK>=17 candidate found on this host "
+                            f"(jvm root scan empty); target>=17 mvn builds will fail "
+                            f"with 'invalid target release' (Issue #6568)")
     except Exception as _mv_e:
         log.warning(f"Exec agent: maven workspace env inject failed: {_mv_e}")
     try:
@@ -919,7 +976,8 @@ if (_delivery_ctx or _pr_num) else "",
         )
         validate_workspace_execution_env(
             {"id": task_id, "agent_type": agent_type, "issue_id": issue_id,
-             "worktree_dir": ws}, env_extra)
+             "worktree_dir": ws}, env_extra,
+            cwd=str(ws or ""))
     except _WsDepError as _wsde:
         _ws_msg = (f"[workspace_unavailable] Issue #{_gnum or '?'} {agent_type} "
                    f"工作区前置检查失败：{_wsde}")

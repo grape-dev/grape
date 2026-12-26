@@ -14,6 +14,8 @@ REASON_PR_PENDING_REVIEW = "pr_pending_review"
 REASON_ISSUE_NO_PR = "issue_no_pr"
 
 
+DEFAULT_RELEASE_TTL_DAYS = 30.0
+
 def _env_float(name: str, default: float) -> float:
     raw = (os.environ.get(name) or "").strip()
     if not raw:
@@ -43,6 +45,14 @@ def serial_pr_presence_days() -> float:
 
 def serial_pr_presence_seconds() -> float:
     return serial_pr_presence_days() * 86400.0
+
+
+def serial_pr_release_ttl_days() -> float:
+    return _env_float("GRAPE_SERIAL_PR_RELEASE_TTL_DAYS", DEFAULT_RELEASE_TTL_DAYS)
+
+
+def serial_pr_release_ttl_seconds() -> float:
+    return serial_pr_release_ttl_days() * 86400.0
 
 
 def serial_pr_scan_limit() -> int:
@@ -115,10 +125,11 @@ def _append_blocked(m: dict, issue_id: str, pr_number, reason: str, age_hours: f
 
 def evaluate_serial_pr_blocks(lifecycle, now_ts: float, threshold_sec: float,
                               release_enabled: bool = False,
-                              waiting_issues=None) -> dict:
+                              waiting_issues=None, released=None) -> dict:
     out: dict = {}
     blocked_issue_refs: set = set()
     threshold = float(threshold_sec)
+    _released = released or set()
 
     for row in list(lifecycle or []):
         if not isinstance(row, (list, tuple)) or len(row) < 4:
@@ -134,6 +145,8 @@ def evaluate_serial_pr_blocks(lifecycle, now_ts: float, threshold_sec: float,
         if str(latest_type or "").strip().lower() != _OPEN_STATE:
             continue
         if opened_ts is None:
+            continue
+        if (repo, _to_int(pr_number)) in _released:
             continue
         age = float(now_ts) - float(opened_ts)
         if age < threshold:

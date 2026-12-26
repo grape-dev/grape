@@ -709,6 +709,7 @@ def _dispatch_retry_attempt(entries: list) -> int:
             try:
                 _attempts.append(int(_e.get("attempt") or 0))
             except (TypeError, ValueError):
+                log.debug("suppressed exception")
                 continue
     return max(_attempts) if _attempts else 0
 
@@ -876,7 +877,7 @@ def _handle_dispatch_transient_unreachable(c, task_id: str, reason: str,
             if _ts is not None and _ts > datetime.now(timezone.utc).timestamp():
                 return "skipped"
         except Exception:
-            pass
+            log.debug("suppressed exception")
     _entries = parse_task_errors(_state["errors_text"])
     _prior = _dispatch_retry_attempt(_entries)
     from src.domains.runtime.pipeline.dispatch_closure import plan_dispatch_retry
@@ -1030,6 +1031,7 @@ def _engines_free_slot_map(c, engine_ids) -> dict:
         try:
             v = int(eid)
         except (TypeError, ValueError):
+            log.debug("suppressed exception")
             continue
         if v > 0 and v not in ids:
             ids.append(v)
@@ -1188,7 +1190,7 @@ def _fail_task_pool_unclaimed(c, task_id: str, engine_ids: list, pool_tag: str =
                 if _r and _r[0]:
                     _name = _r[0]
             except Exception:
-                pass
+                log.debug("suppressed exception")
         if _name:
             _names.append(_name)
         try:
@@ -2276,6 +2278,7 @@ def load_project_info(repo_key: str) -> tuple[dict, dict]:
     try:
         from src.kernel.config import WORKSPACE_DIR
         from src.kernel.repo_key import split_owner_repo
+        from src.domains.runtime.project_info.builder import normalize_project_info_meta
         owner, rname = split_owner_repo(repo_key)
 
         try:
@@ -2304,6 +2307,7 @@ def load_project_info(repo_key: str) -> tuple[dict, dict]:
                         meta = json.loads(files[".metadata.json"])
                     except Exception:
                         meta = {}
+                meta = normalize_project_info_meta(meta, files)
                 files[".metadata.json"] = json.dumps(meta, ensure_ascii=False)
                 return files, meta
 
@@ -2328,6 +2332,7 @@ def load_project_info(repo_key: str) -> tuple[dict, dict]:
                     meta = json.load(f)
             except Exception:
                 meta = {}
+        meta = normalize_project_info_meta(meta, files)
         if files:
             files[".metadata.json"] = json.dumps(meta, ensure_ascii=False)
         return files, meta
@@ -2342,6 +2347,7 @@ def load_project_info_with_obs(repo_key: str) -> tuple[dict, dict]:
     try:
         from src.kernel.config import WORKSPACE_DIR
         from src.kernel.repo_key import split_owner_repo
+        from src.domains.runtime.project_info.builder import normalize_project_info_meta
         owner, rname = split_owner_repo(repo_key)
 
         try:
@@ -2370,6 +2376,7 @@ def load_project_info_with_obs(repo_key: str) -> tuple[dict, dict]:
                         meta = json.loads(files[".metadata.json"]["content"])
                     except Exception:
                         meta = {}
+                meta = normalize_project_info_meta(meta, files)
                 files[".metadata.json"] = {"content": json.dumps(meta, ensure_ascii=False), "obs_key": ""}
                 return files, meta
 
@@ -2394,6 +2401,7 @@ def load_project_info_with_obs(repo_key: str) -> tuple[dict, dict]:
                     meta = json.load(f)
             except Exception:
                 meta = {}
+        meta = normalize_project_info_meta(meta, files)
         if files:
             files[".metadata.json"] = {"content": json.dumps(meta, ensure_ascii=False), "obs_key": ""}
         return files, meta
@@ -5512,17 +5520,35 @@ def _persist_cascade_failure_phase(cursor, event_seq, *, reason: str = "") -> bo
         log.warning(f"_persist_cascade_failure_phase: no failure_info column for "
                     f"seq={event_seq}; attribution not persisted")
     return _ok
-def _event_failure_phase(cursor, event_seq) -> str:
+def _event_failure_attribution(cursor, event_seq) -> tuple[str, str]:
+    """读事件既有 failure_info 的 (phase, error_code)；不可得返回空串（不阻断收敛）。
+
+    Issue #8070：只捕获具体异常并记 warning（DB 错误 / 解析错误分开归类，不再静默吞）。
+    """
     try:
         from src.domains.runtime.event_store import _events_column_exists
         if not _events_column_exists(cursor, "failure_info"):
-            return ""
+            return "", ""
+    except DB_ERRORS as _e:
+        log.warning(f"_event_failure_attribution: column probe failed "
+                    f"seq={event_seq}: {_e}")
+        return "", ""
+    try:
         from src.domains.runtime.agents.failure_info import parse_failure_info
         row = cursor.execute("SELECT failure_info FROM events WHERE seq=?",
                              (event_seq,)).fetchone()
-        return str(parse_failure_info(row[0] if row else None).get("phase") or "")
-    except Exception:
-        return ""
+        info = parse_failure_info(row[0] if row else None) or {}
+    except DB_ERRORS as _e:
+        log.warning(f"_event_failure_attribution: read failed seq={event_seq}: {_e}")
+        return "", ""
+    except (ImportError, TypeError, ValueError, AttributeError) as _e:
+        log.warning(f"_event_failure_attribution: parse failed seq={event_seq}: {_e}")
+        return "", ""
+    return (str(info.get("phase") or ""), str(info.get("error_code") or ""))
+
+
+def _event_failure_phase(cursor, event_seq) -> str:
+    return _event_failure_attribution(cursor, event_seq)[0]
 def _persist_cascade_failure_phase_with_retry(event_seq, *, reason: str = "") -> bool:
     _attempts = _cascade.atomic_retry_attempts()
     _last_error = None
@@ -5712,6 +5738,10 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
     if not ignore_backoff and _cascade_in_backoff(event_seq):
         log.debug(f"_cascade_event_terminal: event {event_seq} in failure backoff window, skip")
         return CASCADE_SKIPPED
+    if task_id and _cascade.is_detailed_terminal_in_progress(task_id):
+        log.info(f"_cascade_event_terminal: skip cascade for event {event_seq} "
+                 f"(task {task_id} detailed terminal write in progress, Issue #4522)")
+        return CASCADE_SKIPPED
     try:
         cursor.execute("SELECT status FROM events WHERE seq=?", (event_seq,))
         row = cursor.fetchone()
@@ -5738,9 +5768,15 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
             return CASCADE_SKIPPED
         _orig_missing = (not _orig_terminal_errors
                          and not str(_orig.get("result_text") or "").strip())
-        _prev_phase = _event_failure_phase(cursor, event_seq)
-        _cascade_attr = (failure_phase == _cascade.FAILURE_PHASE_CASCADE_CONVERGE
-                         or _prev_phase == _cascade.FAILURE_PHASE_CASCADE_CONVERGE)
+        _prev_phase = ""
+        _prev_error_code = ""
+        if not _real:
+            _prev_phase, _prev_error_code = _event_failure_attribution(cursor, event_seq)
+        _prev_unconverged = (
+            _prev_phase == _cascade.FAILURE_PHASE_CASCADE_CONVERGE
+            or _prev_error_code == _cascade.ERROR_CODE_CASCADE_CONVERGE)
+        _cascade_attr = bool(_prev_unconverged
+                             or failure_phase == _cascade.FAILURE_PHASE_CASCADE_CONVERGE)
         if _cascade_attr:
             _comp_reason = _cascade.FAILURE_PHASE_CASCADE_CONVERGE
         elif failure_phase:
@@ -6106,7 +6142,8 @@ def converge_event_to_task(task_id: str) -> dict:
                 finish_reason=_terms["finish_reason"],
                 stalled=_terms["stalled"],
                 ignore_backoff=True))
-            if _event_needs_convergence(c, _seq):
+            if (_event_needs_convergence(c, _seq)
+                    and not _cascade.is_detailed_terminal_in_progress(task_id)):
                 _retry, _retry_delay, _lock_deadline = _cascade_retry_decision(
                     _seq, _attempt, _lock_deadline, _attempts)
                 if _retry:
@@ -6136,11 +6173,6 @@ def converge_event_to_task(task_id: str) -> dict:
     if _phase_pending_reason:
         _persist_cascade_failure_phase_deferred(_seq, reason=_phase_pending_reason)
     _after = (_after_row[0] if _after_row else before)
-    if _failure_phase_reason:
-        if not _persist_cascade_failure_phase_with_retry(
-                _seq, reason=_failure_phase_reason):
-            log.warning(f"converge_event_to_task: failure_phase attribution "
-                        f"not persisted for seq={_seq}")
     if converged:
         try:
             from src.domains.runtime.event_store import _drain_a2a_queue_after_terminal
@@ -6556,7 +6588,8 @@ def _update_task_status_once(task_id, status, **kw):
                                      f"(Issue #587 convergence, trigger={_cascade_trigger})")
                 except Exception as _ce:
                     log.warning(f"update_task_status: terminal cascade failed for task {task_id}: {_ce}")
-            if _event_seq and _event_needs_convergence(c, _event_seq):
+            if (_event_seq and _event_needs_convergence(c, _event_seq)
+                    and not _cascade.is_detailed_terminal_in_progress(task_id)):
                 _retry, _retry_delay, _cascade_lock_deadline = _cascade_retry_decision(
                     _event_seq, _attempt, _cascade_lock_deadline, _cascade_attempts)
                 if _retry:
@@ -6581,11 +6614,9 @@ def _update_task_status_once(task_id, status, **kw):
                 f"(attempt {_attempt}/{_cascade_attempts}), rolled back, retry in "
                 f"{_delay:.2f}s")
             time.sleep(_delay)
-    if _cascade_failure_seq and _cascade_failure_phase_reason:
-        if not _persist_cascade_failure_phase_with_retry(
-                _cascade_failure_seq, reason=_cascade_failure_phase_reason):
-            log.warning(f"update_task_status: failure_phase attribution not persisted "
-                        f"for event {_cascade_failure_seq} (task {task_id})")
+    if _cascade_phase_pending_reason:
+        _persist_cascade_failure_phase_deferred(
+            _event_seq, reason=_cascade_phase_pending_reason)
     if _cascade_retry_exhausted:
         log.error(f"update_task_status: terminal convergence retries exhausted for task "
                   f"{task_id} (event still active); committed task {status} with "
@@ -6650,6 +6681,160 @@ def cancel_task(task_id):
         log.warning(f"cancel_task: abort active takeover failed task={task_id}: {e}")
 
 
+SESSION_CONFLICT_MAX_RETRY = 3
+
+
+def _conflict_engine_candidates(c, rejecting_rid, pool_ids_raw, pool_uids_raw, tags):
+    ids = []
+    if pool_ids_raw:
+        try:
+            for x in json.loads(pool_ids_raw):
+                rid = int(x)
+                if rid > 0 and rid != rejecting_rid:
+                    ids.append(rid)
+        except Exception:
+            pass
+    if not ids and pool_uids_raw:
+        try:
+            uids = [str(u) for u in json.loads(pool_uids_raw) if str(u)]
+            if uids:
+                ph = ",".join("?" * len(uids))
+                rows = c.execute(
+                    f"SELECT id FROM agent_runtimes WHERE COALESCE(engine_uid,'') IN ({ph}) "
+                    "AND id<>?", (*uids, rejecting_rid)).fetchall()
+                ids = [int(r[0]) for r in rows if r[0] and int(r[0]) != rejecting_rid]
+        except Exception:
+            pass
+    if not ids:
+        tagset = sorted({t for t in tags if t})
+        if tagset:
+            try:
+                ph = ",".join("?" * len(tagset))
+                rows = c.execute(
+                    "SELECT DISTINCT runtime_id FROM engine_capabilities "
+                    "WHERE enabled=1 AND runtime_id<>? AND tag IN (" + ph + ")",
+                    (rejecting_rid, *tagset)).fetchall()
+                ids = [int(r[0]) for r in rows if r[0] and int(r[0]) != rejecting_rid]
+            except Exception:
+                pass
+    return sorted(set(ids))
+
+
+def _requeue_session_conflict(task_id, row, expect_started_at):
+    """会话串行槽冲突回炉：计数判死、保留排队基线、排除拒绝引擎后回队。"""
+    from src.domains.runtime.engine.transient_retry import parse_task_errors, TASK_ERROR_SLOTS
+    _now = datetime.now(timezone.utc).isoformat()
+    _rejecting_rid = int((row or (0,))[0] or 0)
+    with db_lock:
+        c = _rt_db.cursor()
+        cols = _table_columns("agent_tasks")
+        _has_cnt = (not cols) or ("session_conflict_retry_count" in cols)
+        _erow = c.execute("SELECT errors FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+        entries = parse_task_errors(_erow[0] if _erow else None)
+        used = 0
+        if _has_cnt:
+            try:
+                _rc = c.execute(
+                    "SELECT COALESCE(session_conflict_retry_count,0) FROM agent_tasks "
+                    "WHERE id=?", (task_id,)).fetchone()
+                used = int(_rc[0] or 0) if _rc else 0
+            except Exception:
+                _has_cnt = False
+        if not _has_cnt:
+            for e in entries:
+                if isinstance(e, dict) and e.get("error_code") == "SESSION_SLOT_CONFLICT":
+                    try:
+                        used = max(used, int(e.get("count") or 0))
+                    except Exception:
+                        pass
+        new_used = used + 1
+        entries.append({"error_code": "SESSION_SLOT_CONFLICT",
+                        "engine_id": _rejecting_rid, "count": new_used, "at": _now})
+        _entries_json = json.dumps(entries[-TASK_ERROR_SLOTS:], ensure_ascii=False)
+        _where = "id=? AND status IN ('dispatched','running')"
+        _where_params: list = [task_id]
+        if expect_started_at:
+            _where += " AND started_at=?"
+            _where_params.append(expect_started_at)
+
+        def _side_effects(event_status: str) -> None:
+            if _rejecting_rid:
+                try:
+                    release_busy_slot(_rejecting_rid, cursor=c)
+                except Exception as _re:
+                    log.warning(f"requeue_session_conflict: release slot {_rejecting_rid} "
+                                f"failed: {_re}")
+            try:
+                _evt = c.execute("SELECT event_seq FROM agent_tasks WHERE id=?",
+                                 (task_id,)).fetchone()
+                if _evt and _evt[0]:
+                    c.execute("UPDATE events SET status=? WHERE seq=? "
+                              "AND status IN ('running','pending')", (event_status, _evt[0]))
+            except Exception as _ee:
+                log.warning(f"requeue_session_conflict: sync event {event_status} failed: {_ee}")
+
+        if new_used >= SESSION_CONFLICT_MAX_RETRY:
+            _rt_text = ("会话槽异常：worker 会话串行槽残留占位，任务被同一会话反复退回，"
+                        f"连续 {new_used} 次回炉未解除，判定失败。")
+            if _has_cnt:
+                _set = ("status='failed', session_conflict_retry_count=?, result_text=?, "
+                        "errors=?, completed_at=?")
+                _set_params: list = [new_used, _rt_text, _entries_json, _now]
+            else:
+                _set = "status='failed', result_text=?, errors=?, completed_at=?"
+                _set_params = [_rt_text, _entries_json, _now]
+            cur = c.execute(f"UPDATE agent_tasks SET {_set} WHERE {_where}",
+                            (*_set_params, *_where_params))
+            ret = (getattr(cur, "rowcount", 0) or 0) > 0
+            if ret:
+                _side_effects("failed")
+            _rt_db.commit()
+            log.warning(f"SESSION_SLOT_CONFLICT_EXHAUSTED: task {task_id} rejected by "
+                        f"engine {_rejecting_rid}, {new_used}/{SESSION_CONFLICT_MAX_RETRY}, "
+                        f"failed as session-slot abnormal")
+            return ret
+
+        _set_parts = ["status='queued'", "started_at=NULL"]
+        _set_params = []
+        if _has_cnt:
+            _set_parts.append("session_conflict_retry_count=?")
+            _set_params.append(new_used)
+        _set_parts.append("errors=?")
+        _set_params.append(_entries_json)
+        try:
+            _par = c.execute(
+                "SELECT pool_agent_type, pool_tag, pool_engine_ids, pool_engine_uids, agent_type "
+                "FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+        except Exception:
+            _par = None
+        _pool_agent_type = (_par[0] if _par else "") or ""
+        _pool_tag = (_par[1] if _par else "") or ""
+        _pool_ids_raw = (_par[2] if _par else "") or ""
+        _pool_uids_raw = (_par[3] if _par else "") or ""
+        _agent_type = (_par[4] if _par else "") or ""
+        if _pool_agent_type and ((not cols) or ("pool_engine_ids" in cols)):
+            _candidates = _conflict_engine_candidates(
+                c, _rejecting_rid, _pool_ids_raw, _pool_uids_raw,
+                (_pool_tag, _pool_agent_type, _agent_type, "all"))
+            _set_parts.append("runtime_id=0")
+            _set_parts.append("pool_engine_ids=?")
+            _set_params.append(json.dumps(_candidates) if _candidates else "")
+            if (not cols) or ("pool_engine_uids" in cols):
+                _set_parts.append("pool_engine_uids=''")
+            if (not cols) or ("pool_engine_source" in cols):
+                _set_parts.append("pool_engine_source='degraded'")
+        cur = c.execute("UPDATE agent_tasks SET " + ", ".join(_set_parts)
+                        + f" WHERE {_where}", (*_set_params, *_where_params))
+        ret = (getattr(cur, "rowcount", 0) or 0) > 0
+        if ret:
+            _side_effects("pending")
+        _rt_db.commit()
+        log.warning(f"claim conflict requeue: task {task_id} rejected by engine "
+                    f"{_rejecting_rid}, session_conflict_retry_count={new_used}/"
+                    f"{SESSION_CONFLICT_MAX_RETRY} (baseline not refreshed)")
+        return ret
+
+
 def requeue_task(task_id, force: bool = False, expect_started_at: str | None = None,
                  resume_prompt: str | None = None,
                  resume_session_id: str | None = None,
@@ -6657,14 +6842,16 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
                  bump_attempts: bool = False,
                  clear_execution: bool = False,
                  errors_extra: "list | None" = None,
-                 event_result: str | None = None):
+                 event_result: str | None = None,
+                 session_conflict: bool = False):
     _queue_wait = str(queue_wait or "").strip()
     with db_lock:
         c = _rt_db.cursor()
         c.execute("SELECT runtime_id, status, started_at FROM agent_tasks WHERE id=?",
                   (task_id,))
         row = c.fetchone()
-    if row and (row[1] or "") == "running" and not force and task_recently_active(task_id):
+    if row and (row[1] or "") == "running" and not force and not session_conflict \
+            and task_recently_active(task_id):
         log.info(f"requeue_task skipped: task {task_id} has recent task_messages activity "
                  f"(guard={TASK_ACTIVITY_GUARD_SECONDS}s)")
         return False
@@ -6679,6 +6866,8 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
     _exp_gen = EXPECT_NO_GENERATION if row[2] in (None, "") else row[2]
     terminate_for_requeue_safe(task_id, reason="service_requeue", actor="service/requeue",
                                revoke_worker=False, expected_started_at=_exp_gen)
+    if session_conflict:
+        return _requeue_session_conflict(task_id, row, expect_started_at)
     with db_lock:
         c = _rt_db.cursor()
         c.execute("SELECT runtime_id FROM agent_tasks WHERE id=?", (task_id,))
@@ -8394,14 +8583,12 @@ def _complete_task_build_errors(state):
             result_validity_error_entry)
         _err_items.append(result_validity_error_entry(
             state.rv_result, (state.task or {}).get("skill") or ""))
+    state.err_kw = {}
     if _err_items:
-        for _mark in _task_errors_json(state.task_id):
-            if (isinstance(_mark, dict)
-                    and _mark.get("error_code") == "NO_PROGRESS_REQUEUE"
-                    and _mark not in _err_items):
-                _err_items.append(_mark)
-    state.err_kw = ({"errors": json.dumps(_err_items, ensure_ascii=False)}
-               if _err_items else {})
+        from src.domains.runtime.engine.transient_retry import _prune_task_errors
+        _prior = _task_errors_json(state.task_id)
+        _merged = _prior + [e for e in _err_items if e not in _prior]
+        state.err_kw = {"errors": json.dumps(_prune_task_errors(_merged), ensure_ascii=False)}
 
 
 def _complete_task_write_terminal(state):
@@ -8419,6 +8606,12 @@ def _complete_task_write_terminal(state):
     update_task_status(state.task_id, _task_terminal_status,
                        exit_code=state.exit_code, result_text=state.result_text or "",
                        usage_json=json.dumps(state.usage or {}), **state.err_kw, **_category_kw)
+    if _task_terminal_status == "completed" and state.task:
+        try:
+            from src.domains.runtime.handoff_guard import mark_handoff_recovered
+            mark_handoff_recovered(state.task)
+        except Exception as _hr:
+            log.warning(f"complete_task: handoff recovered mark failed task={state.task_id}: {_hr}")
     if state.exit_code == 0 and state.task:
         try:
             _reset_baseline_failure(state.task.get("issue_id"))
@@ -10992,6 +11185,8 @@ def heartbeat_consolidated(credential_id: int, runtime_ids: list[int], client_ip
             "UPDATE runtime_credentials SET last_seen_at=?, last_ip=? WHERE id=? AND status='active'",
             (now, client_ip, credential_id)
         )
+        from src.domains.runtime.public import restore_device_state_by_id_cursor
+        restore_device_state_by_id_cursor(c, credential_id, now)
         if runtime_ids:
             ph = ",".join("?" for _ in runtime_ids)
             c.execute(

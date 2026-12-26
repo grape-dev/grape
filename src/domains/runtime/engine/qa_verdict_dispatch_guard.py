@@ -85,8 +85,12 @@ _SHA_TEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _REVIEWED_HEAD_FIELDS = ("reviewed_head_sha", "_reviewed_head_sha")
-_HEAD_FIELDS = ("delivery_sha", "_review_head_sha", "review_head_sha",
-                "head_sha", "_pr_sub_head_sha")
+# ``delivery_sha`` 是派发瞬间对齐的交付 head，只登记、不参与「已审」判定：队列
+# 延迟 drain 或 head 前移会让它偏离实际检出审查的提交，据此判已审会误折叠新 head。
+_REVIEWED_HEAD_FALLBACK_FIELDS = ("_review_head_sha", "review_head_sha",
+                                  "head_sha", "_pr_sub_head_sha")
+_HEAD_FIELDS = ("delivery_sha",) + _REVIEWED_HEAD_FALLBACK_FIELDS
+# 执行侧锚点观测（review_anchor）：``actual_sha`` 是漂移切换后的最终被审 head。
 _REVIEWED_OBS_KEYS = ("_anchor_drift", "_anchor_redispatch")
 _REVIEWED_HEAD_TEXT_RE = re.compile(
     r"被审\s*head(?:\s*sha)?\s*[:=]?\s*([0-9a-f]{7,64})",
@@ -152,6 +156,17 @@ def _head_field_sha(payload: dict) -> str:
     return ""
 
 
+def _reviewed_fallback_head_sha(payload: dict) -> str:
+    """旧事件缺 ``reviewed_head_sha`` 时的已审 head 兜底；``delivery_sha`` 不参与。"""
+    if not isinstance(payload, dict):
+        return ""
+    for key in _REVIEWED_HEAD_FALLBACK_FIELDS:
+        val = _valid_sha(payload.get(key))
+        if val:
+            return val
+    return ""
+
+
 def recorded_reviewed_head_sha(payload: dict) -> str:
     if not isinstance(payload, dict):
         return ""
@@ -183,16 +198,39 @@ def _reviewed_head_from_text(*texts) -> str:
 
 def derive_reviewed_head_sha(payload: dict, result: str = "",
                              summary: str = "") -> str:
+    """推导事件实际审查的 head：回写字段/锚点观测 → 结论文本 → 旧事件 head 兜底。
+
+    Issue #6675：结论文本优先于派发锚点，覆盖「运行中漂移但未落观测」的兜底。
+    ``delivery_sha`` 只登记交付，不进入已审推导（Issue #7490）；旧事件回退到
+    非交付 head 字段，保持可读。
+    """
     recorded = recorded_reviewed_head_sha(payload)
     if recorded:
         return recorded
     text_sha = _reviewed_head_from_text(result, summary)
     if text_sha:
         return text_sha
-    return _head_field_sha(payload)
+    return _reviewed_fallback_head_sha(payload)
+
+
+def derive_completion_reviewed_head_sha(payload: dict, result: str = "",
+                                        summary: str = "") -> str:
+    """完成时回写的已审 head：只取实审锚点或结论文本。
+
+    派发锚点（``delivery_sha``/``_review_head_sha`` 等）记录的是派发瞬间 live
+    head，不是实际检出审查的提交；把它持久化为 ``reviewed_head_sha`` 会让后续
+    同一 head 的返工复测被误判「已审」，故完成回写不采用任何派发锚点。
+    """
+    return recorded_reviewed_head_sha(payload) or _reviewed_head_from_text(
+        result, summary)
 
 
 def _event_head_sha(payload: dict, result: str = "", summary: str = "") -> str:
+    """事件自身的权威 head（派发/交付锚点优先），用于 verdict 对齐等通用场景。
+
+    「实际已审 head」走 ``derive_reviewed_head_sha``；本函数保留 ``delivery_sha``
+    以覆盖 context 正文里过期的 head（Issue #6389）。
+    """
     if isinstance(payload, dict):
         recorded = recorded_reviewed_head_sha(payload)
         if recorded:

@@ -2,8 +2,8 @@ from __future__ import annotations
 from src.kernel.config import log
 
 import json
-import threading
 import time
+import threading
 from contextlib import contextmanager
 from typing import Any
 
@@ -16,6 +16,22 @@ from src.kernel import db_registry
 from src.kernel.issue_ident import card_stage_for_new_issue
 from src.kernel.log_dedupe import WindowDeduper
 from src.kernel.task_states import TERMINAL_TASK_STATUSES
+
+
+def restore_device_state_by_id_cursor(c, credential_id: int, now: str) -> int:
+    c.execute("UPDATE runtime_credentials SET device_state='active', device_state_at=?"
+              " WHERE id=? AND status='active' AND device_state!='active'",
+              (now, int(credential_id)))
+    return int(getattr(c, "rowcount", 0) or 0)
+
+
+def restore_device_state_by_device_cursor(c, hostname: str, now: str,
+                                          placeholder: str = "?") -> int:
+    c.execute("UPDATE runtime_credentials SET device_state='active', device_state_at="
+              + placeholder + " WHERE device_name=" + placeholder
+              + " AND scope='global' AND status='active' AND device_state!='active'",
+              (now, hostname))
+    return int(getattr(c, "rowcount", 0) or 0)
 
 
 CHAT_ENGINE_UNAVAILABLE_REPLY = (
@@ -1940,11 +1956,15 @@ def clear_repo_credential(repo_key: str, cred_type: str, updated_at: str) -> int
 
 def ensure_device_credential(hostname: str, token_hash: str, last_ip: str) -> dict[str, Any]:
     with db_registry.cursor("runtime") as c:
-        c.execute("SELECT id FROM runtime_credentials WHERE device_name=%s AND scope='global' LIMIT 1",
-                  (hostname,))
+        c.execute("SELECT id, status FROM runtime_credentials WHERE device_name=%s "
+                  "AND scope='global' ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END, "
+                  "id LIMIT 1", (hostname,))
         row = c.fetchone()
         if row:
-            return {"action": "exists", "id": int(row[0])}
+            status = row[1] or ""
+            if status == "active":
+                return {"action": "exists", "id": int(row[0])}
+            return {"action": "inactive", "id": int(row[0]), "status": status}
         try:
             c.execute("INSERT INTO runtime_credentials (token_hash, name, device_name, scope, status, last_ip) "
                       "VALUES (%s,%s,%s,'global','active',%s)",
@@ -1967,7 +1987,9 @@ def touch_credential_metrics(hostname: str, last_seen_at: str, last_ip: str = ""
                   "bandwidth_mbps=%s, load_avg=%s WHERE device_name=%s AND scope='global'",
                   (last_seen_at, last_ip, cpu_percent, memory_percent, disk_percent, tmp_percent,
                    bandwidth_percent, bandwidth_mbps, load_avg, hostname))
-        return int(c.rowcount or 0)
+        n = int(c.rowcount or 0)
+        restore_device_state_by_device_cursor(c, hostname, last_seen_at, "%s")
+        return n
 
 
 
@@ -1979,10 +2001,13 @@ def device_credential_id_any(hostname: str) -> int | None:
 
 def register_device_credential_any(hostname: str, token_hash: str, last_ip: str) -> dict[str, Any]:
     with _any_tx() as c:
-        c.execute(_any_sql("runtime_credential_device_id"), (hostname,))
+        c.execute(_any_sql("runtime_credential_device_any_row"), (hostname,))
         row = c.fetchone()
         if row:
-            return {"action": "exists", "id": int(row[0])}
+            status = row[1] or ""
+            if status == "active":
+                return {"action": "exists", "id": int(row[0])}
+            return {"action": "inactive", "id": int(row[0]), "status": status}
         try:
             c.execute(_any_sql("runtime_credential_register_device"),
                       (token_hash, hostname, hostname, last_ip))
@@ -2004,8 +2029,16 @@ def touch_device_credential_any(hostname: str, last_seen_at: str, last_ip: str =
         c.execute(_any_sql("runtime_credential_touch_device"),
                   (last_seen_at, last_ip, cpu_percent, memory_percent, disk_percent,
                    tmp_percent, bandwidth_percent, bandwidth_mbps, load_avg, hostname))
-        return int(getattr(c, "rowcount", 0) or 0)
+        n = int(getattr(c, "rowcount", 0) or 0)
+        restore_device_state_by_device_cursor(c, hostname, last_seen_at)
+        return n
 
+
+def merge_duplicate_worker_credentials(dry_run: bool = True) -> dict:
+    from src.domains.runtime.credential_merge import (
+        merge_duplicate_worker_credentials as _impl,
+    )
+    return _impl(dry_run=dry_run)
 
 
 def _sync_local_derived_tags(c, rid: int, name: str, scope: str,
@@ -2491,14 +2524,18 @@ def reassign_repo_org_id(repo_key: str, org_id: str) -> dict[str, int]:
     return out
 
 
+_ISSUE_ID_BY_REPO_NUMBER_SQL_S = (
+    "SELECT id FROM issue WHERE repo_key=%s AND issue_number=%s ORDER BY id LIMIT 1")
+_ISSUE_ID_BY_REPO_NUMBER_SQL_Q = _ISSUE_ID_BY_REPO_NUMBER_SQL_S.replace("%s", "?")
+
 _READ_QUERIES: dict[str, str] = {
     "runtime_name_cred": "SELECT name, credential_id FROM agent_runtimes WHERE id=%s",
     "runtime_host_name": "SELECT host_name FROM agent_runtimes WHERE id=%s",
     "runtime_exists": "SELECT 1 FROM agent_runtimes WHERE id=%s LIMIT 1",
     "runtimes_by_credential": (
         "SELECT id, name, version, healthy, installed, status, last_seen_at, local_skills, "
-        "skill_scan_result, worker_version, scene_tags, alias "
-        "FROM agent_runtimes WHERE credential_id=%s"),
+        "skill_scan_result, worker_version, scene_tags, alias, detached_from_scenes_at, "
+        "runtime_info FROM agent_runtimes WHERE credential_id=%s"),
     "runtime_ids_by_credential": "SELECT id FROM agent_runtimes WHERE credential_id=%s",
     "runtime_ages": "SELECT id, last_seen_at, updated_at FROM agent_runtimes",
     "capability_tag_hit": (
@@ -2557,7 +2594,7 @@ _READ_QUERIES: dict[str, str] = {
     "agent_tasks_b6b789": "SELECT event_seq, agent_type, skill, runtime_id, repo_key FROM agent_tasks WHERE id=%s LIMIT 1",
     "agent_tasks_6e9804": "SELECT issue_id, repo_key FROM agent_tasks WHERE id=%s LIMIT 1",
     "engine_capabilities_440c87": "SELECT id, tag, priority, enabled, created_at, updated_at FROM engine_capabilities WHERE runtime_id=%s ORDER BY tag",
-    "issue_id_by_repo_number": "SELECT id FROM issue WHERE repo_key=%s AND issue_number=%s LIMIT 1",
+    "issue_id_by_repo_number": _ISSUE_ID_BY_REPO_NUMBER_SQL_S,
     "repo_im_flags_latest": (
         "SELECT auto_impl_enabled, notify_enabled FROM repo_im_group_binding "
         "ORDER BY id DESC LIMIT 1"),
@@ -2761,6 +2798,7 @@ __all__ = ['distributed_lock', 'reconcile_pipeline_progress', 'create_task_via_i
            "upsert_repo_credential", "clear_repo_credential",
            "ensure_device_credential", "touch_credential_metrics",
            "device_credential_id_any", "register_device_credential_any",
+           "merge_duplicate_worker_credentials", "engine_archive_policy",
            "touch_device_credential_any",
            "upsert_local_runtimes", "ensure_default_runtime", "set_agent_tags", "set_desired_plugins",
            "purge_runtime_credential", "change_credential_scope", "reassign_repo_org_id",
@@ -2777,8 +2815,6 @@ __all__ = ['distributed_lock', 'reconcile_pipeline_progress', 'create_task_via_i
            "dashboard_today_status_counts", "dashboard_running_counts",
            "dashboard_avg_durations", "dashboard_workers", "dashboard_local_runtimes",
            "dashboard_runtimes_with_credential", "credential_brief", "credential_scope_owner",
-           "credential_scope_owners", "cloud_sandboxes_capacity_counts",
-           "cloud_sandbox_inflight_claims_by_provider",
            "task_event_map", "runtime_device_map", "agent_sessions_with_runtime",
            "efficiency_issue_contrib", "task_issue_attribution",
            "efficiency_issue_rows", "efficiency_issue_detail_rows", "efficiency_task_rows",
@@ -2793,8 +2829,10 @@ __all__ = ['distributed_lock', 'reconcile_pipeline_progress', 'create_task_via_i
            "task_issue_id_rows", "runtime_credential_display_names",
            "issue_business_stage_status_any", "issue_state_stage_any", "segment_task_rows_any",
            "a2a_active_event_rows", "a2a_active_dup_rows", "a2a_window_dedup_rows",
-           "a2a_previous_event_row", "a2a_storm_event_times", "a2a_storm_skip_rows",
+           "a2a_storm_event_times", "a2a_storm_skip_rows",
            "runtime_credentials_gap_rows_any", "runtime_credentials_silent_rows_any",
+           "mark_silent_devices", "restore_device_state_by_id_cursor",
+           "restore_device_state_by_device_cursor",
            "agent_task_activity_rows_any", "runtime_credentials_gap_rows",
            "runtime_credentials_silent_rows", "agent_task_activity_rows",
            "agent_runtime_health_snapshot_any",
@@ -3237,12 +3275,6 @@ def list_autopilot_executions(task_id: int | None = None, status: str = "",
     if task_id is not None:
         conds.append(_AUTOPILOT_EXEC_FILTERS["task"])
         args.append(int(task_id))
-    elif task_ids is not None:
-        _ids = sorted({int(x) for x in task_ids})
-        if not _ids:
-            return {"executions": [], "total": 0, "limit": lim, "offset": off}
-        conds.append("e.task_id IN (" + ",".join("?" * len(_ids)) + ")")
-        args.extend(_ids)
     if status:
         conds.append(_AUTOPILOT_EXEC_FILTERS["status"])
         args.append(status)
@@ -3400,12 +3432,10 @@ _ANY_QUERIES: dict[str, str] = {
         "repo_key, im_channel_id, title, user_gitcode_token, conv_type, issue_number) "
         "VALUES (?,?,?,?,?,?,?,?,?,?)"),
     'conversations_by_user_repo': (
-        f"SELECT {_CONV_COLS_SQL} FROM chat_conversations "
-        "WHERE user_id=? AND repo_key=? AND deleted_at IS NULL "
+        f"SELECT {_CONV_COLS_SQL} FROM chat_conversations WHERE user_id=? AND repo_key=? "
         "ORDER BY updated_at DESC LIMIT ?"),
     'conversations_by_user': (
-        f"SELECT {_CONV_COLS_SQL} FROM chat_conversations "
-        "WHERE user_id=? AND deleted_at IS NULL "
+        f"SELECT {_CONV_COLS_SQL} FROM chat_conversations WHERE user_id=? "
         "ORDER BY updated_at DESC LIMIT ?"),
     'conversation_by_repo_issue_type': (
         f"SELECT {_CONV_COLS_SQL} FROM chat_conversations "
@@ -3416,12 +3446,10 @@ _ANY_QUERIES: dict[str, str] = {
         "WHERE user_id=? AND repo_key=? AND issue_number=? AND deleted_at IS NOT NULL LIMIT 1"),
     'conversation_by_id': f"SELECT {_CONV_COLS_SQL} FROM chat_conversations WHERE id=?",
     'conversation_by_im_user': (
-        f"SELECT {_CONV_COLS_SQL} FROM chat_conversations "
-        "WHERE im_channel_id=? AND user_id=? AND deleted_at IS NULL "
+        f"SELECT {_CONV_COLS_SQL} FROM chat_conversations WHERE im_channel_id=? AND user_id=? "
         "ORDER BY updated_at DESC LIMIT 1"),
     'conversation_by_im': (
-        f"SELECT {_CONV_COLS_SQL} FROM chat_conversations "
-        "WHERE im_channel_id=? AND deleted_at IS NULL "
+        f"SELECT {_CONV_COLS_SQL} FROM chat_conversations WHERE im_channel_id=? "
         "ORDER BY updated_at DESC LIMIT 1"),
     'conversation_brief': (
         "SELECT user_id, repo_key, conv_type, issue_number FROM chat_conversations WHERE id=?"),
@@ -3449,13 +3477,6 @@ _ANY_QUERIES: dict[str, str] = {
     'active_sandbox_credentials_by_owner':
         "SELECT id FROM runtime_credentials WHERE owner_name=? AND cred_type='sandbox' "
         "AND platform=? AND status='active'",
-    'active_sandbox_credentials_personal':
-        "SELECT id FROM runtime_credentials WHERE owner_name=? AND cred_type='sandbox' "
-        "AND platform=? AND status='active' AND COALESCE(scope,'') IN ('user','') "
-        "ORDER BY id DESC",
-    'active_sandbox_credentials_repo':
-        "SELECT id FROM runtime_credentials WHERE owner_name=? AND cred_type='sandbox' "
-        "AND platform=? AND status='active' AND scope='repo' ORDER BY id DESC",
     'runtime_credential_owner_by_id':
         "SELECT owner_name FROM runtime_credentials WHERE id=?",
     'runtime_credential_id_by_uid':
@@ -3531,6 +3552,7 @@ _ANY_QUERIES: dict[str, str] = {
     'messages_page': (
         f"SELECT {_MSG_COLS} FROM chat_messages WHERE conversation_id=? "
         "AND deleted=0 ORDER BY id DESC LIMIT ?"),
+    'messages_delete_by_conversation': 'DELETE FROM chat_messages WHERE conversation_id=?',
     'repo_im_delete_by_app': 'DELETE FROM repo_im_group_binding WHERE im_app_id=?',
     'bot_seen_delete_by_app': 'DELETE FROM bot_seen_messages WHERE app_id=?',
     'repo_im_flags_latest': (
@@ -3555,8 +3577,6 @@ _ANY_QUERIES: dict[str, str] = {
     'issue_processing_by_number': (
         "UPDATE issue SET status='processing' WHERE repo_key=? AND issue_number=? AND user_id=? "
         "AND status='active'"),
-    'issue_clear_conversation_ref': (
-        "UPDATE issue SET conversation_id='' WHERE conversation_id=?"),
     'agent_type_enable': 'SELECT enable FROM agent_type WHERE agent_type=?',
     'devops_agent_session_row': 'SELECT id, runtime_session_id, status, last_active_at, enable, engine_uid FROM devops_agent_session WHERE repo_key=? AND agent_type=?',
     'devops_agent_session_row_legacy': 'SELECT id, runtime_session_id, status, last_active_at, enable FROM devops_agent_session WHERE repo_key=? AND agent_type=?',
@@ -3627,7 +3647,10 @@ _ANY_QUERIES: dict[str, str] = {
     "runtime_credential_exists": "SELECT id FROM runtime_credentials WHERE id=?",
     "runtime_credential_name_status": "SELECT name, status FROM runtime_credentials WHERE id=?",
     "runtime_credential_device_id": (
-        "SELECT id FROM runtime_credentials WHERE device_name=? AND scope='global'"),
+        "SELECT id FROM runtime_credentials WHERE device_name=? AND scope='global' AND status='active' ORDER BY id LIMIT 1"),
+    "runtime_credential_device_any_row": (
+        "SELECT id, status FROM runtime_credentials WHERE device_name=? AND scope='global' "
+        "ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END, id LIMIT 1"),
     "runtime_credential_register_device": (
         "INSERT INTO runtime_credentials (token_hash, name, device_name, scope, status, last_ip) "
         "VALUES (?, ?, ?, 'global', 'active', ?)"),
@@ -3635,6 +3658,13 @@ _ANY_QUERIES: dict[str, str] = {
         "UPDATE runtime_credentials SET last_seen_at=?, last_ip=?, cpu_percent=?, "
         "memory_percent=?, disk_percent=?, tmp_percent=?, bandwidth_percent=?, "
         "bandwidth_mbps=?, load_avg=? WHERE device_name=? AND scope='global'"),
+    "runtime_credential_lifecycle_rows": (
+        "SELECT id, last_seen_at, device_state FROM runtime_credentials"
+        " WHERE status != 'revoked' AND last_seen_at IS NOT NULL AND last_seen_at != ''"),
+    "runtime_credential_set_device_state": (
+        "UPDATE runtime_credentials SET device_state=?, device_state_at=?"
+        " WHERE id=? AND COALESCE(device_state, 'active')=? AND last_seen_at=?"
+        " AND status != 'revoked'"),
     "runtime_credential_owner_status": (
         "SELECT owner_name, status FROM runtime_credentials WHERE id=?"),
     "runtime_credential_max_concurrent": (
@@ -3642,10 +3672,42 @@ _ANY_QUERIES: dict[str, str] = {
     "runtime_credential_scope_owner_status": (
         "SELECT scope, owner_name, status FROM runtime_credentials WHERE id=?"),
     "runtime_credential_owner_name": "SELECT owner_name FROM runtime_credentials WHERE id=?",
+    "runtime_credentials_worker_active": (
+        "SELECT id, name, device_name, scope, owner_name, status, cred_type, platform, "
+        "last_seen_at, COALESCE(credential_uid,''), COALESCE(owner_id,'') "
+        "FROM runtime_credentials WHERE status='active' ORDER BY id"),
+    "runtime_counts_by_credential": (
+        "SELECT credential_id, COUNT(*) FROM agent_runtimes "
+        "WHERE credential_id IS NOT NULL AND credential_id > 0 GROUP BY credential_id"),
+    "runtime_credential_merge_reassign": (
+        "UPDATE agent_runtimes SET credential_id=?, scope=?, owner_id=?, "
+        "credential_uid=? WHERE credential_id=?"),
+    "runtime_credential_merge_drop_links": (
+        "DELETE FROM grape_t_runtime_credential_repos WHERE credential_id=?"),
+    "runtime_credential_merge_drop_worker": (
+        "DELETE FROM runtime_credentials WHERE id=? AND COALESCE(cred_type,'worker')='worker'"),
+    "sandbox_mark_expired_kill_failed_lost": (
+        "UPDATE grape_t_cloud_sandboxes SET state='lost' "
+        "WHERE state='kill_failed' AND "
+        "COALESCE(NULLIF(observed_at,''), NULLIF(last_refresh_at,''), created_at) < ?"),
+    "sandbox_purge_terminal": (
+        "DELETE FROM grape_t_cloud_sandboxes WHERE state IN "
+        "('killed','lost','stale','orphaned','setup_failed','kill_failed') AND "
+        "COALESCE(NULLIF(observed_at,''), NULLIF(last_refresh_at,''), created_at) < ?"),
+    "sandbox_expired_terminal_by_provider": (
+        "SELECT COALESCE(provider,''), COUNT(*) FROM grape_t_cloud_sandboxes "
+        "WHERE state IN ('killed','lost','stale','orphaned','setup_failed','kill_failed') AND "
+        "COALESCE(NULLIF(observed_at,''), NULLIF(last_refresh_at,''), created_at) < ? "
+        "GROUP BY COALESCE(provider,'')"),
+    "sandbox_expired_terminal_samples": (
+        "SELECT id, COALESCE(provider,'') FROM grape_t_cloud_sandboxes "
+        "WHERE state IN ('killed','lost','stale','orphaned','setup_failed','kill_failed') AND "
+        "COALESCE(NULLIF(observed_at,''), NULLIF(last_refresh_at,''), created_at) < ? "
+        "ORDER BY id LIMIT 5"),
     "runtimes_by_credential_full": (
         "SELECT id, name, version, healthy, installed, status, last_seen_at, local_skills, "
-        "skill_scan_result, worker_version, scene_tags, alias "
-        "FROM agent_runtimes WHERE credential_id=?"),
+        "skill_scan_result, worker_version, scene_tags, alias, detached_from_scenes_at, "
+        "runtime_info FROM agent_runtimes WHERE credential_id=?"),
     "runtime_exists_any": "SELECT 1 FROM agent_runtimes WHERE id=?",
     "runtime_credential_ref_any": "SELECT credential_id FROM agent_runtimes WHERE id=?",
     "runtime_credential_owner_org_any": (
@@ -3760,8 +3822,7 @@ _ANY_QUERIES: dict[str, str] = {
     "event_feedback_row": (
         "SELECT seq, repo_key, issue_id, agent_type, status, runtime, result "
         "FROM events WHERE seq=?"),
-    "issue_id_by_repo_number": (
-        "SELECT id FROM issue WHERE repo_key=? AND issue_number=? LIMIT 1"),
+    "issue_id_by_repo_number": _ISSUE_ID_BY_REPO_NUMBER_SQL_Q,
     "task_latest_by_event": (
         "SELECT id, status, runtime_id, exit_code, started_at, completed_at, "
         "result_text, skill FROM agent_tasks WHERE event_seq=? "
@@ -3828,10 +3889,6 @@ _ANY_QUERIES: dict[str, str] = {
         "result, summary FROM events "
         "WHERE repo_key=? AND issue_id=? AND event_type='a2a_event' "
         "AND agent_type=? ORDER BY seq DESC LIMIT 20"),
-    "a2a_previous_event_row": (
-        "SELECT seq, payload FROM events "
-        "WHERE repo_key=? AND issue_id=? AND event_type='a2a_event' "
-        "AND agent_type=? AND seq<? ORDER BY seq DESC LIMIT 1"),
     "a2a_storm_event_times": (
         "SELECT created_at FROM events WHERE repo_key=? AND issue_id=? "
         "AND event_type='a2a_event' AND agent_type=? ORDER BY seq DESC LIMIT 50"),
@@ -4047,6 +4104,8 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT id, repo_key, issue_id FROM agent_tasks "
         "WHERE trace_id IS NULL OR trace_id='' LIMIT ?"),
     "trace_task_stamp": "UPDATE agent_tasks SET trace_id=?, pipeline_trace_id=? WHERE id=?",
+    "task_context_version_set": "UPDATE agent_tasks SET context_version=? WHERE id=? AND context_version IS NULL",
+    "task_context_version_get": "SELECT context_version FROM agent_tasks WHERE id=?",
     "trace_task_trace_ids": "SELECT trace_id, pipeline_trace_id FROM agent_tasks WHERE id=?",
     "trace_task_messages": (
         "SELECT seq, type, tool, content, input_json, output, created_at "
@@ -4092,8 +4151,8 @@ _ANY_QUERIES: dict[str, str] = {
     "rollup_task_timeout_counts": (
         "SELECT repo_key, COUNT(*) FROM agent_tasks"
         " WHERE completed_at >= ? AND completed_at < ?"
-        "   AND (status='timeout_failed'"
-        "        OR (status='failed' AND (result_text LIKE ? OR errors LIKE ?)))"
+        "   AND status='failed'"
+        "   AND (result_text LIKE ? OR errors LIKE ?)"
         "   AND repo_key IS NOT NULL AND repo_key != ''"
         " GROUP BY repo_key"),
     "rollup_task_timing_rows": (
@@ -4121,7 +4180,7 @@ _ANY_QUERIES: dict[str, str] = {
     "issue_vcs_checked_count": (
         "SELECT COUNT(*) FROM issue WHERE repo_key=? AND vcs_checked_at IS NOT NULL"),
     "runtime_credentials_gap_rows": (
-        "SELECT id, device_name, name, last_seen_at, repo_key, org_id, scope"
+        "SELECT id, device_name, name, last_seen_at, repo_key, org_id, scope, device_state"
         " FROM runtime_credentials WHERE status != 'revoked'"),
     "runtime_credentials_silent_rows": (
         "SELECT id, name, device_name, scope, owner_name, org_id, last_seen_at,"
@@ -4148,6 +4207,12 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT device_name, name, vcs_legacy_auth_failures_401,"
         " vcs_legacy_auth_failures_403, last_seen_at"
         " FROM runtime_credentials WHERE status != 'revoked'"),
+    "runtime_node_policy_metrics_rows": (
+        "SELECT m.credential_id, rc.device_name, rc.name, m.metric_key,"
+        " m.metric_value, rc.last_seen_at"
+        " FROM grape_t_node_metrics m"
+        " JOIN runtime_credentials rc ON rc.id = m.credential_id"
+        " WHERE rc.status != 'revoked' AND m.metric_key LIKE 'policy_%'"),
     "agent_task_activity_rows": (
         "SELECT repo_key, created_at, started_at, completed_at FROM agent_tasks"
         " WHERE repo_key IS NOT NULL AND repo_key != ''"),
@@ -4282,6 +4347,67 @@ def named_query_sql(name: str) -> str:
     return _any_sql(name)
 
 
+def template_engine_credentials_by_ids(credential_ids: list) -> list[tuple]:
+    ids = sorted({int(x) for x in (credential_ids or []) if x})
+    if not ids:
+        return []
+    ph = ",".join("?" * len(ids))
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT id, name, device_name, status, cred_type, COALESCE(scope,''), "
+            "COALESCE(owner_name,''), COALESCE(owner_id,''), COALESCE(repo_key,'') "
+            f"FROM runtime_credentials WHERE id IN ({ph})",
+            tuple(ids))
+        return list(c.fetchall() or [])
+
+
+def template_engine_runtimes_by_credentials(credential_ids: list,
+                                            engine_names: list | None = None) -> list[tuple]:
+    ids = sorted({int(x) for x in (credential_ids or []) if x})
+    if not ids:
+        return []
+    ph = ",".join("?" * len(ids))
+    where = [f"credential_id IN ({ph})"]
+    params: list = list(ids)
+    if engine_names is not None:
+        from src.domains.runtime.engine.descriptor import get_registry
+        from src.domains.runtime.engine.instances import normalize_engine_name
+        _reg = get_registry()
+        _tokens: set = set()
+        _prefixes: set = set()
+        for _name in engine_names:
+            _raw = str(_name or "").strip().lower()
+            if not _raw:
+                continue
+            _tokens.add(_raw)
+            _norm = str(normalize_engine_name(_raw) or _raw).strip().lower()
+            _tokens.add(_norm)
+            _canon = _reg.resolve(_norm.split(":", 1)[0]) or _norm.split(":", 1)[0]
+            if _canon:
+                _tokens.add(_canon)
+                _prefixes.add(_canon)
+                for _alias in (_reg.get(_canon) or {}).get("aliases") or []:
+                    _ak = str(_alias or "").strip().lower()
+                    if _ak:
+                        _tokens.add(_ak)
+                        _prefixes.add(_ak)
+        if not _tokens:
+            return []
+        _toks = sorted(_tokens)
+        _pfxs = sorted(_prefixes)
+        _clauses = ["LOWER(name) IN (" + ",".join("?" * len(_toks)) + ")"]
+        _clauses.extend(["LOWER(name) LIKE ?"] * len(_pfxs))
+        where.append("(" + " OR ".join(_clauses) + ")")
+        params.extend(_toks)
+        params.extend(f"{p}:%" for p in _pfxs)
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT id, name, credential_id, status, healthy, installed, last_seen_at, "
+            "detached_from_scenes_at FROM agent_runtimes WHERE " + " AND ".join(where),
+            tuple(params))
+        return list(c.fetchall() or [])
+
+
 def explain_named_query(name: str, params: tuple = ()) -> list[tuple]:
     sql = _any_sql(name)
     from src.kernel.session_manager import _is_mysql_backend
@@ -4353,6 +4479,51 @@ def runtime_credentials_gap_rows_any() -> list[tuple]:
 
 def runtime_credentials_silent_rows_any() -> list[tuple]:
     return [tuple(r) for r in read_all_any("runtime_credentials_silent_rows")]
+
+
+def mark_silent_devices(offline_pending_sec: float = 24 * 3600,
+                        retired_sec: float = 7 * 24 * 3600,
+                        now: str = "") -> dict[str, int]:
+    from datetime import datetime, timezone
+
+    now_dt = datetime.now(timezone.utc)
+    if now:
+        try:
+            parsed = datetime.fromisoformat(str(now).strip().replace("Z", "+00:00"))
+            now_dt = parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        except Exception:
+            log.warning(f"mark_silent_devices: 非法 now={now!r}，回退当前时间")
+    now_iso = now_dt.isoformat()
+    out = {"checked": 0, "offline_pending": 0, "retired": 0}
+    with _any_cursor(write=True) as c:
+        c.execute(_any_sql("runtime_credential_lifecycle_rows"))
+        rows = list(c.fetchall() or [])
+        for rid, last_seen, state in rows:
+            out["checked"] += 1
+            raw = str(last_seen or "").strip().replace("Z", "+00:00")
+            if not raw:
+                continue
+            try:
+                ls = datetime.fromisoformat(raw)
+            except Exception:
+                log.warning(f"mark_silent_devices: 设备 {rid} 非法 last_seen_at={last_seen!r}，跳过")
+                continue
+            if not ls.tzinfo:
+                ls = ls.replace(tzinfo=timezone.utc)
+            silent = (now_dt - ls).total_seconds()
+            cur = str(state or "active")
+            target = ""
+            if silent > float(retired_sec) and cur in ("active", "offline_pending"):
+                target = "retired"
+            elif silent > float(offline_pending_sec) and cur == "active":
+                target = "offline_pending"
+            if not target:
+                continue
+            c.execute(_any_sql("runtime_credential_set_device_state"),
+                      (target, now_iso, rid, cur, last_seen))
+            if int(getattr(c, "rowcount", 0) or 0):
+                out[target] += 1
+    return out
 
 
 def agent_task_activity_rows_any() -> list[tuple]:
@@ -5114,24 +5285,22 @@ def event_dashboard_metrics(repo_keys, week_cutoff: str = "") -> dict[str, Any]:
     out: dict[str, Any] = {"total_issues": 0, "completed": 0, "failed": 0,
                            "events_week": 0, "avg_duration": None}
     with _any_cursor() as c:
-        c.execute(f"SELECT COUNT(DISTINCT issue_id) FROM events WHERE {where} "
-                  "AND issue_id!='' AND issue_id IS NOT NULL", args)
-        row = c.fetchone()
-        out["total_issues"] = int((row or [0])[0] or 0)
-        c.execute(f"SELECT COUNT(*) FROM events WHERE {where} AND status='completed'", args)
-        row = c.fetchone()
-        out["completed"] = int((row or [0])[0] or 0)
-        c.execute(f"SELECT COUNT(*) FROM events WHERE {where} AND status='failed'", args)
-        row = c.fetchone()
-        out["failed"] = int((row or [0])[0] or 0)
-        c.execute(f"SELECT COUNT(*) FROM events WHERE {where} AND created_at >= ?",
-                  args + (week_cutoff,))
-        row = c.fetchone()
-        out["events_week"] = int((row or [0])[0] or 0)
-        c.execute(f"SELECT AVG(duration) FROM events WHERE {where} AND status='completed' "
-                  "AND duration IS NOT NULL AND duration > 0", args)
-        row = c.fetchone()
-        out["avg_duration"] = (row or [None])[0]
+        c.execute(
+            "SELECT COUNT(DISTINCT CASE WHEN issue_id IS NOT NULL AND issue_id<>''"
+            " THEN issue_id END),"
+            " COALESCE(SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END),0),"
+            " COALESCE(SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END),0),"
+            " COALESCE(SUM(CASE WHEN created_at IS NOT NULL AND created_at >= ?"
+            " THEN 1 ELSE 0 END),0),"
+            " AVG(CASE WHEN status='completed' AND duration IS NOT NULL AND duration > 0"
+            " THEN duration END)"
+            f" FROM events WHERE {where}", (week_cutoff,) + args)
+        row = c.fetchone() or (0, 0, 0, 0, None)
+        out["total_issues"] = int(row[0] or 0)
+        out["completed"] = int(row[1] or 0)
+        out["failed"] = int(row[2] or 0)
+        out["events_week"] = int(row[3] or 0)
+        out["avg_duration"] = row[4]
     return out
 
 
@@ -5304,23 +5473,179 @@ def task_attribution_row_any(task_id: str):
     return row
 
 
+def _bounded_read_timeout(c, seconds: int = 30):
+    """只读统计查询的超时兜底（Issue #6084 C 档，MySQL only）。
+
+    生产实测：agent_tasks 报表口径长查询执行 569s+ 仍无上限
+    （实例 max_execution_time=0）→ 长期占用连接与临时表空间，触发
+    P2「数据库长查询」告警。报表/归属链这类**只读聚合**查询挂上会话级
+    上限后，最坏退化成一次失败重试，而不是拖死整条连接。
+
+    降级约定（与 event_store._bounded_lock_wait 同款）：
+    - SET 被拒（权限/方言/连接异常）不抛、不吞掉整条查询——退化成无上限
+      继续跑（报表可用性优先，索引才是本 Issue 的主修复）；
+    - 还原失败升 WARNING：连接随后可能被复用，残留超时会误伤后续语句；
+    - SQLite 短路（无该会话变量）；MySQL 还原值取执行 SET 前读到的
+      @@SESSION.max_execution_time（读不到按 0 恢复）。
+    """
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _guard():
+        try:
+            from src.kernel.session_manager import _is_mysql_backend
+            if not _is_mysql_backend():
+                yield
+                return
+        except Exception:
+            yield
+            return
+        prev = None
+        try:
+            row = c.execute("SELECT @@SESSION.max_execution_time").fetchone()
+            prev = int(row[0]) if row and row[0] is not None else None
+        except Exception as e:
+            log.debug(f"read max_execution_time failed: {e}")
+        try:
+            c.execute(f"SET SESSION max_execution_time={int(seconds)}")
+        except Exception as e:
+            log.warning(f"bound max_execution_time skipped (degrade to unbounded): {e}")
+            yield
+            return
+        try:
+            yield
+        finally:
+            restore_to = int(prev if prev is not None else 0)
+            try:
+                c.execute(f"SET SESSION max_execution_time={restore_to}")
+            except Exception as e:
+                log.warning(
+                    f"restore max_execution_time={restore_to} failed, this connection "
+                    f"keeps the bounded timeout until reconnect: {e}")
+
+    return _guard()
+
+
+_PROBE_TASK_ID_CHUNK = 500
+_PROBE_KEY_CHUNK = 250
+
+
+def _issue_number_from_task_issue_id(iid):
+    """agent_tasks.issue_id（'#123'）→ issue.issue_number（int）；非规范形态返回 None。
+
+    改写前 SQL 用 ``CAST(SUBSTR(t.issue_id,2) AS INTEGER)``，MySQL/SQLite 都会
+    取**前导数字前缀**：'#123x'→123、'123'→23、'#-5'→-5。本实现改为严格
+    ``'#' + 纯 ASCII 数字`` 口径：任务行 issue_id 写入侧恒为 '#<issue_number>'，
+    非规范形态按「无归属」处理（None），不再像 CAST 那样把 '123' 误算成
+    23 号 issue、把 '#-5' 当成负数编号去错配别的行。差异面见
+    独立测试仓用例
+    ``test_issue_id_parse_contract_and_cast_substr_divergence``。
+    """
+    if not iid:
+        return None
+    s = str(iid)
+    if not s.startswith("#"):
+        return None
+    digits = s[1:]
+    if not (digits.isascii() and digits.isdigit()):
+        return None
+    return int(digits)
+
+
+def _probe_issue_rows_by_repo_issue(c, keys):
+    """Issue #6084 B：按 (repo_key, issue_number) 批量探测 issue 归属行。
+
+    Spec B 口径——跨表统计查询**禁止在 join 条件里做跨类型换算**
+    （原 CAST(SUBSTR(t.issue_id,2)) 让 issue.issue_number（整型）×
+    agent_tasks.issue_id（"#123" 字符串）的关联无法命中两侧索引，agent_tasks
+    侧 type=ALL + Using temporary）。改由 Python 侧把任务行的 issue_id 规范成
+    '#'+issue_number 组键，对 issue 表按唯一索引 idx_tasks_repo_issue
+    (repo_key, issue_number) 等值批量探测，分块 _PROBE_KEY_CHUNK/批
+    （每键 2 占位符 → 500 变量，老 SQLite 999 上限内）。
+
+    返回 {(repo_key, issue_number): (created_by, assignee, user_id,
+    is_subtask_mode, issue.id)}；未命中的键不出现在结果里（LEFT JOIN 语义：
+    调用方对缺失键取 NULL 行）。
+    """
+    out: dict[tuple, tuple] = {}
+    if not keys:
+        return out
+    for i in range(0, len(keys), _PROBE_KEY_CHUNK):
+        part = keys[i:i + _PROBE_KEY_CHUNK]
+        params: list = []
+        for rk, num in part:
+            params.extend((rk, num))
+        pairs = " OR ".join("(repo_key=? AND issue_number=?)" for _ in part)
+        c.execute(
+            "SELECT repo_key, issue_number, created_by, assignee, user_id, "
+            f"is_subtask_mode, id FROM issue WHERE {pairs}", params)
+        for rk, num, created_by, assignee, uid, is_sub, iid in (c.fetchall() or []):
+            out[(str(rk), int(num))] = (created_by, assignee, uid, is_sub, iid)
+    return out
+
+
+def _task_issue_rows_by_id(c, task_ids) -> list[tuple]:
+    """agent_tasks 轻量行 (id, repo_key, issue_id)——id 集合定位（索引 friendly）。
+
+    WHERE id IN (...)：id 是主键，等值集合查找不扫全表；行集与原 JOIN 驱动侧
+    完全一致（原先也是 t.id IN (...) 驱动）。分块 _PROBE_TASK_ID_CHUNK/批。
+    """
+    out: list[tuple] = []
+    for i in range(0, len(task_ids), _PROBE_TASK_ID_CHUNK):
+        part = [t for t in task_ids[i:i + _PROBE_TASK_ID_CHUNK]]
+        ph = ",".join(["?"] * len(part))
+        c.execute(
+            f"SELECT id, repo_key, issue_id FROM agent_tasks WHERE id IN ({ph})",
+            tuple(part))
+        out.extend(tuple(r) for r in (c.fetchall() or []))
+    return out
+
+
+def _task_issue_attribution_rows(c, task_rows) -> list[tuple]:
+    """两步探测的第二步：把 agent_tasks 轻量行回填成归属链行。
+
+    组键与回填共用 ``_issue_number_from_task_issue_id``（单一解析口径，避免
+    「组键用一套、回填用另一套」的错配）。issue 探测段包只读超时兜底。
+    列序与原 LEFT JOIN 查询逐字一致：孤儿任务 issue 侧列全 None、
+    user_id 列 COALESCE(...,0) 保持 0 口径。
+    """
+    keys = set()
+    for _tid, rk, iid in task_rows:
+        num = _issue_number_from_task_issue_id(iid)
+        if num is not None:
+            keys.add((str(rk), num))
+    with _bounded_read_timeout(c):
+        issue_map = _probe_issue_rows_by_repo_issue(c, sorted(keys))
+    out: list[tuple] = []
+    for tid, rk, iid in task_rows:
+        num = _issue_number_from_task_issue_id(iid)
+        hit = issue_map.get((str(rk), num)) if num is not None else None
+        if hit is None:
+            out.append((tid, None, None, 0, None, None))
+        else:
+            created_by, assignee, uid, is_sub, iid_col = hit
+            out.append((tid, created_by, assignee,
+                        uid if uid is not None else 0, is_sub, iid_col))
+    return out
+
+
 def task_issue_attribution(task_ids) -> list[tuple]:
+    """任务 → 需求归属链 (task_id, created_by, assignee, user_id, is_subtask_mode, issue_id)。
+
+    Issue #6084 B：改两步探测（先按 id 取任务轻量行，再按 (repo_key,
+    issue_number) 批量探测 issue），消除 SQL 里 CAST(SUBSTR(...)) 跨类型
+    换算 join；分块见 _PROBE_TASK_ID_CHUNK / _PROBE_KEY_CHUNK（SQLite 变量
+    上限），返回顺序与入参一致。
+    列序与原 LEFT JOIN 查询逐字一致（调用方按下标解包）：孤儿任务（issue
+    无行）issue 侧列全 NULL、user_id 列 COALESCE(...,0) 保持 0 口径。
+    """
     ids = [int(t) for t in (task_ids or [])]
     if not ids:
         return []
-    out: list[tuple] = []
     with _any_cursor() as c:
-        for i in range(0, len(ids), 500):
-            part = ids[i:i + 500]
-            ph = ",".join(["?"] * len(part))
-            c.execute(
-                "SELECT t.id, i.created_by, i.assignee, COALESCE(i.user_id, 0), "
-                "i.is_subtask_mode, i.id FROM agent_tasks t LEFT JOIN issue i "
-                "ON i.repo_key = t.repo_key AND i.issue_number = "
-                f"CAST(SUBSTR(t.issue_id, 2) AS INTEGER) WHERE t.id IN ({ph})",
-                tuple(part))
-            out.extend(tuple(r) for r in (c.fetchall() or []))
-    return out
+        with _bounded_read_timeout(c):
+            task_rows = _task_issue_rows_by_id(c, ids)
+        return _task_issue_attribution_rows(c, task_rows)
 
 
 
@@ -5407,6 +5732,26 @@ def stamp_task_traces_any(pairs: list[tuple]) -> int:
             except Exception as exc:
                 log.debug(f"trace stamp skipped task={tid}: {exc}")
     return done
+
+
+def pin_task_context_version(task_id: str, version: int) -> bool:
+    """Persist a task's first resolved context version (write-once)."""
+    if not task_id or version is None:
+        return False
+    with _any_tx() as c:
+        cur = c.execute(_any_sql("task_context_version_set"), (int(version), str(task_id)))
+        return int(getattr(cur, "rowcount", 0) or 0) > 0
+
+
+def task_context_version(task_id: str):
+    if not task_id:
+        return None
+    try:
+        row = read_one_any("task_context_version_get", (str(task_id),))
+        return int(row[0]) if row and row[0] is not None else None
+    except Exception as exc:
+        log.debug(f"task_context_version lookup skipped task={task_id}: {exc}")
+        return None
 
 
 def trace_tasks_for_trace(trace: str) -> list[dict[str, Any]]:
@@ -5803,6 +6148,25 @@ def ensure_chat_session_schema(conn: Any) -> None:
         conn.commit()
     except Exception as exc:
         log.warning(f"commit chat_agent_session schema failed: {exc}")
+
+
+def ensure_distributed_locks_schema(conn: Any) -> str:
+    """在调用方本地库上确保 `distributed_locks` / `branch_guard_state` 在位（worker 启动自检入口）。
+
+    Issue #7196 / #8022：worker 独立进程不跑域迁移，存量库盖章后老轨也不再建这些表 ——
+    守卫抢锁/读写状态时 `no such table` 后只能 fail-closed。conn 必填（DDL 必须落在调用方
+    所在的库），ensure/verify 实现与 DDL 各只有一份（`distributed_locks_schema` / `schema_ddl`）。
+    """
+    if conn is None:
+        raise ValueError("ensure_distributed_locks_schema 需要调用方连接（本地库引导）")
+    from src.domains.runtime.distributed_locks_schema import ensure_distributed_locks
+    return ensure_distributed_locks(conn)
+
+
+def distributed_locks_repair_hint() -> str:
+    """distributed_locks / branch_guard_state 缺失时的修复指引（Issue #7196 / #8022）。"""
+    from src.domains.runtime.distributed_locks_schema import REPAIR_HINT
+    return REPAIR_HINT
 
 
 def ensure_repo_im_binding_schema(conn: Any) -> None:
@@ -6334,18 +6698,25 @@ def dashboard_issue_contrib(repo_keys) -> list[tuple]:
 
 
 def dashboard_task_issue_rows(task_ids, chunk: int = 500) -> list[tuple]:
+    """token 归属链回链：[(task_id, created_by, assignee, user_id, is_subtask_mode, issue_id)]。
+
+    agent_tasks ⋈ issue（都在本域），分块避免 SQLite 变量上限。
+
+    Issue #6084 B：改两步探测（先按 id 取任务轻量行，再按 (repo_key,
+    issue_number) 批量探测 issue 唯一索引），消除 SQL 里 CAST(SUBSTR(...))
+    跨类型换算 join（原写法 issue_number 整型 × issue_id "#123" 字符串无法
+    命中两侧索引，agent_tasks 侧 type=ALL + Using temporary）。列序与原查询
+    逐字一致（调用方按下标解包）：孤儿任务 issue 侧列全 NULL、user_id 列
+    COALESCE(...,0) 保持 0 口径；只读统计路径包 _bounded_read_timeout 兜底。
+    """
     ids = [t for t in (task_ids or []) if t]
     out: list[tuple] = []
     for i in range(0, len(ids), chunk):
         part = ids[i:i + chunk]
-        ph = ",".join(["?"] * len(part))
         with _any_cursor() as c:
-            c.execute(
-                "SELECT t.id, i.created_by, i.assignee, COALESCE(i.user_id, 0), "
-                "i.is_subtask_mode, i.id FROM agent_tasks t LEFT JOIN issue i "
-                "ON i.repo_key = t.repo_key AND i.issue_number = "
-                f"CAST(SUBSTR(t.issue_id, 2) AS INTEGER) WHERE t.id IN ({ph})", part)
-            out.extend(tuple(r) for r in (c.fetchall() or []))
+            with _bounded_read_timeout(c):
+                task_rows = _task_issue_rows_by_id(c, part)
+            out.extend(_task_issue_attribution_rows(c, task_rows))
     return out
 
 
@@ -6373,10 +6744,8 @@ def event_status_counts(repo_keys, agent_type: str) -> list[tuple]:
         return []
     ph = ",".join(["?"] * len(keys))
     with _any_cursor() as c:
-        c.execute(f"SELECT CASE WHEN event_type='runtime_blocked' AND status='completed' "
-                  "THEN 'receipt' ELSE status END AS bucket, COUNT(*) "
-                  f"FROM events WHERE repo_key IN ({ph}) AND agent_type=? GROUP BY bucket",
-                  (*keys, agent_type))
+        c.execute(f"SELECT status, COUNT(*) FROM events WHERE repo_key IN ({ph}) "
+                  "AND agent_type=? GROUP BY status", (*keys, agent_type))
         return [tuple(r) for r in (c.fetchall() or [])]
 
 
@@ -7145,11 +7514,15 @@ def alerts_task_timeout(fail_cutoff: str, signature: str) -> list[tuple]:
 
 HANDOFF_MISSING_SIGNATURE = "HANDOFF_MISSING"
 
+HANDOFF_RECOVERED_SIGNATURE = "HANDOFF_RECOVERED"
+
 
 def alerts_completed_no_handoff_split(
         window_cutoff: str, presence_cutoff: str,
-        signature: str = HANDOFF_MISSING_SIGNATURE) -> list[tuple]:
+        signature: str = HANDOFF_MISSING_SIGNATURE,
+        recovered_signature: str = HANDOFF_RECOVERED_SIGNATURE) -> list[tuple]:
     like = f"%{signature}%"
+    recovered_like = f"%{recovered_signature}%"
     with _any_cursor() as c:
         c.execute(
             "SELECT repo_key, SUM(CASE WHEN completed_at >= ? THEN 1 ELSE 0 END)"
@@ -7158,7 +7531,9 @@ def alerts_completed_no_handoff_split(
             "   AND status='completed'"
             "   AND completed_at IS NOT NULL AND completed_at != '' AND completed_at >= ?"
             "   AND errors LIKE ?"
-            " GROUP BY repo_key", (window_cutoff, presence_cutoff, like))
+            "   AND errors NOT LIKE ?"
+            " GROUP BY repo_key",
+            (window_cutoff, presence_cutoff, like, recovered_like))
         return [(r[0], int(r[1] or 0)) for r in (c.fetchall() or [])]
 
 
@@ -7447,15 +7822,51 @@ def obs_overview_task_rows_any(repo_keys, since: str = "") -> list[tuple]:
         seen.add(s)
         keys.append(s)
     out: list[tuple] = []
+    since = str(since or "")
     for i in range(0, len(keys), _CRED_VIS_CHUNK):
         part = keys[i:i + _CRED_VIS_CHUNK]
         ph = ", ".join(["?", ] * len(part))
-        sql = _OBS_OVERVIEW_TASK_QUERY_SINCE if since else _OBS_OVERVIEW_TASK_QUERY
-        args: tuple = tuple(part) + ((since, since) if since else ())
+        sql = _OBS_OVERVIEW_TASK_QUERY.replace("{ph}", ph)
+        args: list[Any] = list(part)
+        if since:
+            sql += (" AND (created_at >= ? OR completed_at >= ?"
+                    " OR status IN ('queued','dispatched'))")
+            args.extend([since, since])
         with _any_cursor() as c:
-            c.execute(sql.replace("{ph}", ph), args)
+            c.execute(sql, tuple(args))
             out.extend(tuple(r) for r in (c.fetchall() or []))
     return out
+
+
+def dashboard_recent_events_any(repo_keys, agent_types, per_type_limit: int = 2,
+                                overall_limit: int = 5) -> dict:
+    keys = [str(k) for k in (repo_keys or []) if k]
+    types = [str(t) for t in (agent_types or []) if t]
+    if not keys:
+        return {"overall": [], "by_type": []}
+    ph = ", ".join(["?"] * len(keys))
+    sel = "seq, event_type, agent_type, title, summary, status, created_at"
+    lim = max(1, int(per_type_limit))
+    ol = max(1, int(overall_limit))
+    parts: list[str] = [
+        "SELECT 'all' AS k, * FROM ("
+        f"SELECT {sel} FROM events WHERE repo_key IN ({ph})"
+        f" ORDER BY seq DESC LIMIT {ol}) AS overall_events"]
+    args: list[Any] = list(keys)
+    for atype in types:
+        parts.append(
+            "SELECT 'type' AS k, * FROM ("
+            f"SELECT {sel} FROM events WHERE repo_key IN ({ph}) AND agent_type=?"
+            f" ORDER BY seq DESC LIMIT {lim}) AS type_events")
+        args.extend(keys)
+        args.append(atype)
+    sql = " UNION ALL ".join(parts)
+    with _any_cursor() as c:
+        c.execute(sql, tuple(args))
+        rows = [tuple(r) for r in (c.fetchall() or [])]
+    overall = [r[1:] for r in rows if r[0] == "all"]
+    by_type = [r[1:] for r in rows if r[0] == "type"]
+    return {"overall": overall, "by_type": by_type}
 
 
 def obs_overview_credential_status_rows_any(org_id: str = "", personal_org: bool = True,
@@ -7696,9 +8107,102 @@ def serial_pr_block_metrics(scan_limit: int | None = None) -> dict | None:
             continue
         waiting.append((str(repo_key or "").strip(), str(issue_id or "").strip(), _since))
 
+    _released = _serial_pr_released_pairs_snapshot()
+
     return evaluate_serial_pr_blocks(
         list(latest.values()), now_ts, serial_pr_block_threshold_seconds(),
-        serial_pr_release_on_timeout(), waiting_issues=waiting)
+        serial_pr_release_on_timeout(), waiting_issues=waiting, released=_released)
+
+
+_serial_pr_releases_ready = False
+
+
+def serial_pr_manual_release(repo_key: str, pr_number: int, released_by: str = "",
+                             reason: str = "") -> dict:
+    """人工放行一个当前被串行门阻塞的 PR（Issue #6704）。
+
+    仅接受当前实际处于阻塞态的 PR（防审计表被任意 pr_number 污染）；未阻塞返回
+    ``pr_not_blocked``，指标查询失败返回 ``metrics_unavailable``。写一行
+    ``grape_t_serial_pr_releases``（审计：谁、何时、为何放行），TTL
+    （``GRAPE_SERIAL_PR_RELEASE_TTL_DAYS``，默认 30 天）内该 (repo, pr) 不再计入
+    serial_pr_blocked 指标、不再阻塞后序建 PR。幂等：TTL 内重复放行不重复写；
+    TTL 过期后 PR 仍 opened 会重新计阻塞，再次放行将插入新审计行。
+    返回 ``{ok, already_released, blocked_before, blocked_after, released_at}``；
+    命中的 firing 告警事件由 insight 侧 ``resolve_serial_pr_events`` 收口。
+    """
+    import uuid as _uuid
+
+    from src.domains.runtime.engine.serial_pr_guard import serial_pr_release_ttl_seconds
+    rk = str(repo_key or "").strip()
+    pr = int(pr_number or 0)
+    if not rk or pr <= 0:
+        return {"ok": False, "reason": "bad_request"}
+    before = serial_pr_block_metrics()
+    if before is None:
+        return {"ok": False, "reason": "metrics_unavailable"}
+    before_n = int((before.get(rk) or {}).get("serial_pr_blocked") or 0)
+    blocked_prs = {int(it.get("pr_number") or 0)
+                   for it in (before.get(rk) or {}).get("blocked_items") or []}
+    now_iso = _dt_now_iso()
+    try:
+        with _any_cursor(write=True) as c:
+            _ensure_serial_pr_releases_table(c)
+            ttl_cutoff = _dt_cutoff_iso(serial_pr_release_ttl_seconds())
+            c.execute("SELECT 1 FROM grape_t_serial_pr_releases WHERE repo_key=? AND pr_number=?"
+                      " AND created_at >= ? LIMIT 1", (rk, pr, ttl_cutoff))
+            if c.fetchone():
+                return {"ok": True, "already_released": True,
+                        "blocked_before": before_n, "blocked_after": before_n,
+                        "released_at": ""}
+            if pr not in blocked_prs:
+                return {"ok": False, "reason": "pr_not_blocked", "blocked_before": before_n}
+            c.execute("INSERT INTO grape_t_serial_pr_releases"
+                      " (id, repo_key, pr_number, released_by, reason, created_at)"
+                      " VALUES (?,?,?,?,?,?)",
+                      (_uuid.uuid4().hex, rk, pr, str(released_by or ""), str(reason or ""), now_iso))
+    except Exception as _e:
+        log.warning(f"serial_pr_manual_release: write failed repo={rk} pr={pr}: {_e}")
+        return {"ok": False, "reason": "write_failed", "blocked_before": before_n}
+    after = serial_pr_block_metrics() or {}
+    after_n = int((after.get(rk) or {}).get("serial_pr_blocked") or 0)
+    log.info(f"serial_pr_manual_release: repo={rk} pr={pr} by={released_by or '-'}"
+             f" reason={reason or '-'} blocked {before_n} -> {after_n}")
+    return {"ok": True, "already_released": False, "blocked_before": before_n,
+            "blocked_after": after_n, "released_at": now_iso}
+
+
+def _ensure_serial_pr_releases_table(cursor) -> None:
+    """懒建放行表（存量库不跑 _create_tables）；进程内只建一次，之后纯查询。"""
+    global _serial_pr_releases_ready
+    if _serial_pr_releases_ready:
+        return
+    from src.domains.runtime.schema_ddl import _SERIAL_PR_RELEASES_DDL
+    cursor.execute(_SERIAL_PR_RELEASES_DDL)
+    _serial_pr_releases_ready = True
+
+
+def _dt_now_iso() -> str:
+    from datetime import datetime as _d, timezone as _t
+    return _d.now(_t.utc).isoformat()
+
+
+def _dt_cutoff_iso(seconds: float) -> str:
+    from datetime import datetime as _d, timedelta as _td, timezone as _t
+    return (_d.now(_t.utc) - _td(seconds=float(seconds or 0))).isoformat()
+
+
+def _serial_pr_released_pairs_snapshot() -> set:
+    """TTL 内的 (repo_key, pr_number) 放行集合；查不到按「无放行记录」降级并留痕。"""
+    from src.domains.runtime.engine.serial_pr_guard import serial_pr_release_ttl_seconds
+    try:
+        with _any_cursor() as c:
+            _ensure_serial_pr_releases_table(c)
+            c.execute("SELECT repo_key, pr_number FROM grape_t_serial_pr_releases"
+                      " WHERE created_at >= ?", (_dt_cutoff_iso(serial_pr_release_ttl_seconds()),))
+            return {(str(r[0] or "").strip(), int(r[1] or 0)) for r in (c.fetchall() or [])}
+    except Exception as _e:
+        log.warning(f"serial_pr_released_pairs_snapshot: query failed: {_e}")
+        return set()
 
 
 def runtime_with_credential(runtime_id) -> tuple | None:
@@ -8332,7 +8836,6 @@ renew_takeover_session = _takeover_impl.renew_takeover_session
 request_finish = _takeover_impl.request_finish
 start_takeover = _takeover_impl.start_takeover
 skipped_dispatch_count = _takeover_impl.skipped_dispatch_count
-skipped_dispatch_counts = _takeover_impl.skipped_dispatch_counts
 skipped_dispatch_message = _takeover_impl.skipped_dispatch_message
 renew_takeover_lease = _takeover_impl.renew_takeover_lease
 assert_run_generation = _takeover_impl.assert_run_generation
@@ -8480,6 +8983,15 @@ def query_engines(repo_key: str, scope: str, agent_type: str = "",
     from src.domains.runtime.engine.engine_select import query_engines as _impl
 
     return _impl(repo_key, scope, agent_type, username, user_id)
+
+
+def query_engines_batch(repo_key: str, username: str = "",
+                        user_id: int | str = 0) -> dict:
+    out: dict = {}
+    for scope in ("global", "user", "repo", "local"):
+        out[scope] = query_engines(repo_key, scope, agent_type="",
+                                   username=username, user_id=user_id)
+    return out
 
 
 def query_engines_status(repo_key: str, scope: str, agent_type: str = "",
@@ -8831,6 +9343,18 @@ def get_health_score(runtime_id: int, force_refresh: bool = False,
     return _impl(runtime_id, force_refresh, allow_compute)
 
 
+def read_health_score(runtime_id: int) -> dict | None:
+    """runtime 健康分只读入口（Issue #6818）：读 runtime_health_scores 现值。
+
+    无档 / 读档失败返回 None，不触发现算落表——跨域 GET 消费（insight 可观测
+    读路径）一律走这里，保证请求锁内零计算零写入；现算落表只属于 runtime 域
+    的后台周期 scorer 与任务终态触发。
+    """
+    from src.domains.runtime.engine.health_scorer import get_health_score as _impl
+
+    return _impl(runtime_id, allow_compute=False)
+
+
 def reset_health(runtime_id: int) -> dict | None:
     from src.domains.runtime.engine.health_scorer import reset_health as _impl
 
@@ -8864,7 +9388,13 @@ def aggregate_skill_consistency(days: int = 7) -> dict:
 def recover_engine(runtime_id: int, trigger: str = "manual", force: bool = False) -> dict:
     from src.domains.runtime.engine.recovery import recover_engine as _impl
 
-    return _impl(runtime_id, trigger, force)
+    return _impl(runtime_id, trigger=trigger, force=force)
+
+
+def engine_archive_policy() -> dict:
+    from src.domains.runtime.engine.engine_select import engine_archive_policy as _impl
+
+    return _impl()
 
 
 def probe_local_engines(engines: list | None = None) -> list[dict]:
@@ -9706,12 +10236,26 @@ def admin_purge_probe_jobs(retention_days: int = 90, dry_run: bool = True) -> di
 def admin_purge_terminal_sandboxes(retention_days: int = 30) -> int:
     from datetime import datetime, timedelta, timezone
     _cut = (datetime.now(timezone.utc) - timedelta(days=max(1, int(retention_days)))).isoformat()
+    lost = 0
     with _any_cursor(write=True) as c:
-        c.execute("DELETE FROM grape_t_cloud_sandboxes WHERE state IN "
-                  "('killed','lost','stale','orphaned','setup_failed') AND "
-                  "COALESCE(NULLIF(observed_at,''), NULLIF(last_refresh_at,''), created_at) < ?",
-                  (_cut,))
-        return int(c.rowcount or 0)
+        rows = c.execute(_any_sql("sandbox_expired_terminal_by_provider"), (_cut,)).fetchall() or []
+        providers = {str(r[0] or ""): int(r[1] or 0) for r in rows}
+        sample_rows = c.execute(_any_sql("sandbox_expired_terminal_samples"), (_cut,)).fetchall() or []
+        samples = [{"id": str(r[0]), "provider": str(r[1] or "")} for r in sample_rows]
+        cur = c.execute(_any_sql("sandbox_mark_expired_kill_failed_lost"), (_cut,))
+        lost = int(getattr(cur, "rowcount", 0) or 0)
+        cur = c.execute(_any_sql("sandbox_purge_terminal"), (_cut,))
+        deleted = int(getattr(cur, "rowcount", 0) or 0)
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("sandbox_ledger_purged", user_id="system", operator_id="0",
+                  detail={"source": "admin_purge_terminal_sandboxes",
+                          "retention_days": int(retention_days),
+                          "marked_lost": lost, "deleted": deleted,
+                          "providers": providers, "samples": samples})
+    except Exception as exc:
+        log.warning(f"admin_purge_terminal_sandboxes audit failed: {exc}")
+    return deleted
 
 
 def admin_offline_provider_runtimes(provider_id: str, template_id: str, now_iso: str) -> int:

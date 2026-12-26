@@ -6,7 +6,8 @@ except Exception:
     fcntl = None
 
 from src.kernel.config import log
-from src.kernel.cli_version import GRAPE_CLI_MIN_VERSION
+from src.kernel.cli_version import (
+    GRAPE_CLI_MIN_VERSION, parse_version, version_below)
 from src.kernel.hook_deps import HOOK_DEP_MODULES
 
 ROOT = os.path.abspath(os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
@@ -75,6 +76,7 @@ MANIFEST = [
     "pyproject.toml",
     "scripts/install-codegraph.sh",
     "scripts/codearts_cli_data_provision.sh",
+    "scripts/go_toolchain_probe.py",
 ]
 
 _DEFAULT_MANIFEST = MANIFEST
@@ -263,13 +265,13 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
-def _cleanup_stale_tmp() -> None:
+def _cleanup_stale_tmp(pkg_path: str = PKG_PATH) -> None:
     try:
         names = os.listdir(CACHE_DIR)
     except OSError:
         return
     prefixes = (
-        os.path.basename(f"{PKG_PATH}.tmp."),
+        os.path.basename(f"{pkg_path}.tmp."),
         os.path.basename(f"{WHEELS_DIR}.snap."),
         os.path.basename(f"{WHEELS_DIR}.stage."),
         os.path.basename(f"{WHEELS_DIR}.grape-stage."),
@@ -348,16 +350,36 @@ def _git_retry(args: list[str], retries: int = 3, base_delay: float = 1.0) -> No
                 raise
 
 
+def _grape_wheel_files(whl_dir: str) -> list[str]:
+    """wheels/ 下的 grape CLI 轮子（发行名 `grape` 或 `grape_cli`），排除依赖轮子。"""
+    out = []
+    for f in os.listdir(whl_dir):
+        if not f.endswith(".whl"):
+            continue
+        base = f.split("-", 1)[0].lower()
+        if base in ("grape", "grape_cli"):
+            out.append(f)
+    return out
+
+
+def _wheel_version(filename: str) -> tuple:
+    """从 `grape-0.1.5-py3-none-any.whl` / `grape_cli-0.3.4-...` 取版本元组；解析失败返回 ()。"""
+    parts = filename.split("-")
+    return parse_version(parts[1]) if len(parts) >= 2 else ()
+
+
+def _below_floor_grape_wheels(whl_dir: str) -> list[str]:
+    return [f for f in _grape_wheel_files(whl_dir)
+            if version_below(_wheel_version(f), GRAPE_CLI_MIN_VERSION)]
+
+
 def _ensure_grape_cli_wheel(whl_dir: str) -> str:
     return _ensure_grape_cli_wheel_impl(whl_dir)
 
 
 def _ensure_grape_cli_wheel_impl(whl_dir: str) -> str:
     marker = os.path.join(whl_dir, ".grape-cli-built")
-    try:
-        have = any(f.startswith("grape-") and f.endswith(".whl") for f in os.listdir(whl_dir))
-    except OSError:
-        have = False
+    have = bool(_grape_wheel_files(whl_dir)) and not _below_floor_grape_wheels(whl_dir)
     if have and os.path.isfile(marker):
         return whl_dir
     src = os.path.join(CACHE_DIR, "grape-cli-src")
@@ -383,6 +405,14 @@ def _ensure_grape_cli_wheel_impl(whl_dir: str) -> str:
             _promote_wheels(stage, whl_dir)
         finally:
             shutil.rmtree(stage, ignore_errors=True)
+        for f in _below_floor_grape_wheels(whl_dir):
+            try:
+                os.remove(os.path.join(whl_dir, f))
+                log.warning(
+                    f"worker_package: removed grape wheel below deploy floor "
+                    f"{f} (< {'.'.join(map(str, GRAPE_CLI_MIN_VERSION))})")
+            except Exception as e:
+                log.warning(f"worker_package: failed to remove below-floor grape wheel {f}: {e}")
         with open(marker, "w", encoding="utf-8") as f:
             f.write("built")
         log.info(f"worker_package: grape-cli wheel built into {whl_dir}")
@@ -1079,16 +1109,63 @@ def _wheels_fingerprint() -> str:
     return h.hexdigest()[:8]
 
 
+_VARIANT_DEFAULT = "linux"
+
+
+def normalize_variant(platform: str | None) -> str:
+    """把请求平台归一为打包变体（空/未知 → 默认 Linux 双架构）。"""
+    p = (platform or "").strip().lower()
+    if p in ("windows", "win", "win32", "win64", "win_amd64", "windows_amd64"):
+        return "windows"
+    return _VARIANT_DEFAULT
+
+
+def _bundles_pythons(variant: str) -> bool:
+    """该变体是否捆绑 Linux standalone Python（仅 Windows 变体剥离）。"""
+    return variant != "windows"
+
+
+def _variant_artifact(variant: str) -> tuple[str, str]:
+    """变体对应的缓存包与 VERSION 锚点。
+
+    默认 Linux 变体沿用既有的 PKG_PATH/VERSION_PATH（存量缓存与预热链路不变）；
+    其它变体各自独立文件，防止两个变体互相覆盖缓存。
+    """
+    if variant == _VARIANT_DEFAULT:
+        return PKG_PATH, VERSION_PATH
+    return (os.path.join(CACHE_DIR, f"grape-worker-{variant}.tar.gz"),
+            os.path.join(CACHE_DIR, f"VERSION-{variant}"))
+
+
+def _bundle_py_version(pythons: dict[str, str]) -> str:
+    """包内解释器版本（取最高，如 "3.12"）；无内置解释器返回空串（按构建机版本）。"""
+    import re as _re
+    _vers = []
+    for py_root in pythons.values():
+        _m = _re.search(r"(\d+\.\d+)", os.path.basename(os.path.normpath(py_root)) or "")
+        if _m:
+            _vers.append(tuple(int(x) for x in _m.group(1).split(".")))
+    return ".".join(str(x) for x in max(_vers)) if _vers else ""
+
+
+def _package_version_for(variant: str, force: bool = False) -> str:
+    """按变体取包版本；默认变体走 ``package_version``（保持单参调用契约）。"""
+    if variant == _VARIANT_DEFAULT:
+        return package_version(force=force)
+    return package_version(force=force, variant=variant)
+
+
 _cached_package_version = ""
 _cached_package_version_ts = 0.0
 _PACKAGE_VERSION_TTL = float(os.environ.get("PACKAGE_VERSION_TTL", "60"))
 
 
-def package_version(force: bool = False) -> str:
+def package_version(force: bool = False, *, variant: str = _VARIANT_DEFAULT) -> str:
     import time
     global _cached_package_version, _cached_package_version_ts
     _now = time.monotonic()
-    if not force and _cached_package_version and (_now - _cached_package_version_ts) < _PACKAGE_VERSION_TTL:
+    if variant == _VARIANT_DEFAULT and not force and _cached_package_version \
+            and (_now - _cached_package_version_ts) < _PACKAGE_VERSION_TTL:
         return _cached_package_version
     base = ""
     try:
@@ -1103,13 +1180,15 @@ def package_version(force: bool = False) -> str:
         pass
     if not base:
         base = "h-" + _manifest_version()
-    py = _pythons_fingerprint(_scan_pythons())
-    jq = _jq_fingerprint(_scan_jq_binaries())
-    ver = f"{base}-w{_wheels_fingerprint()}-p{py}-j{jq}"
-    _cached_package_version = ver
-    _cached_package_version_ts = _now
+    if _bundles_pythons(variant):
+        py = _pythons_fingerprint(_scan_pythons())
+        ver = f"{base}-w{_wheels_fingerprint()}-p{py}"
+    else:
+        ver = f"{base}-w{_wheels_fingerprint()}-{variant}"
+    if variant == _VARIANT_DEFAULT:
+        _cached_package_version = ver
+        _cached_package_version_ts = _now
     return ver
-
 
 _cached_code_version = ""
 _cached_code_version_ts = 0.0
@@ -1153,33 +1232,100 @@ def _write_sha256sums(tar: tarfile.TarFile, members: list[tuple[str, bytes]]):
     tar.addfile(info, io.BytesIO(content))
 
 
-def _build_async():
+_BUILD_SLOW_SECONDS = float(os.environ.get("WORKER_PACKAGE_BUILD_SLOW_SECONDS", "10"))
+
+
+def _rebuild_trigger_stamp() -> str:
+    h = hashlib.sha256()
+    try:
+        with open(__file__, "rb") as fh:
+            h.update(hashlib.sha256(fh.read()).hexdigest().encode("utf-8"))
+    except Exception:
+        h.update(b"unreadable")
+    h.update(_pythons_fingerprint(_scan_pythons()).encode("utf-8"))
+    h.update(_wheels_fingerprint().encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
+def _stamp_marker_path() -> str:
+    return os.path.join(CACHE_DIR, ".rebuild-stamp")
+
+
+def _current_stamp_value() -> str:
+    return f"{_rebuild_trigger_stamp()}:{worker_code_version()}"
+
+
+def cache_stamp_stale() -> bool:
+    if not os.path.isfile(PKG_PATH):
+        return True
+    try:
+        with open(_stamp_marker_path(), encoding="utf-8") as f:
+            cur = f.read().strip()
+    except Exception:
+        return True
+    return cur != _current_stamp_value()
+
+
+_bg_build_lock = threading.Lock()
+_bg_build_state = {"state": "idle", "since": 0.0, "gen": 0, "error": ""}
+_BG_BUILD_STALE_SECONDS = float(os.environ.get("WORKER_PACKAGE_BG_BUILD_STALE_SECONDS", "900"))
+
+
+def background_build_status() -> dict:
+    with _bg_build_lock:
+        return dict(_bg_build_state)
+
+
+def _finish_bg_build(gen: int, state: str, error: str) -> None:
+    with _bg_build_lock:
+        if _bg_build_state.get("gen") == gen:
+            _bg_build_state.update(state=state, error=error)
+
+
+def _bg_build_worker(gen: int) -> None:
     try:
         build_package()
-        log.info(f"worker_package: async prebuild done -> {PKG_PATH}")
     except Exception as e:
-        log.warning(f"worker_package: async prebuild failed: {e}")
+        log.error(
+            f"worker_package: background build failed: {e}"
+            f" (code={_compute_worker_code_version()})")
+        _finish_bg_build(gen, "failed", str(e)[:200])
+    except BaseException as e:
+        log.error(f"worker_package: background build aborted: {type(e).__name__}: {e}")
+        _finish_bg_build(gen, "failed", f"{type(e).__name__}: {e}"[:200])
+        raise
+    else:
+        _finish_bg_build(gen, "ok", "")
+
+
+def start_background_build() -> dict:
+    import time as _time
+    with _bg_build_lock:
+        if _bg_build_state["state"] == "building":
+            age = _time.monotonic() - float(_bg_build_state.get("since") or 0.0)
+            if age <= _BG_BUILD_STALE_SECONDS:
+                return dict(_bg_build_state)
+            log.warning(
+                f"worker_package: background build running {age:.0f}s > "
+                f"{_BG_BUILD_STALE_SECONDS:.0f}s, treat as stuck and take over")
+        gen = int(_bg_build_state.get("gen") or 0) + 1
+        _bg_build_state.update(state="building", since=_time.monotonic(), gen=gen, error="")
+        snapshot = dict(_bg_build_state)
+    threading.Thread(target=_bg_build_worker, args=(gen,), daemon=True,
+                     name="worker-pkg-bgbuild").start()
+    return snapshot
 
 
 def ensure_package_ready():
-    if os.path.isfile(PKG_PATH):
-        try:
-            with open(VERSION_PATH, encoding="utf-8") as f:
-                cur = f.read().strip()
-        except Exception:
-            cur = ""
-        try:
-            if cur == package_version():
-                return
-        except Exception:
-            pass
-    threading.Thread(target=_build_async, daemon=True, name="worker-pkg-prebuild").start()
+    if os.path.isfile(PKG_PATH) and not cache_stamp_stale():
+        return
+    start_background_build()
 
 
-def _cached_pkg_code_version() -> str:
+def _cached_pkg_code_version(pkg_path: str = PKG_PATH) -> str:
     try:
         import gzip
-        with tarfile.open(PKG_PATH, "r:gz") as tar:
+        with tarfile.open(pkg_path, "r:gz") as tar:
             member = tar.extractfile("grape-worker/VERSION")
             if member is None:
                 return ""
@@ -1261,11 +1407,11 @@ def _verify_hook_dep_closure(pkg_path: str) -> None:
 
 def _cache_is_current() -> bool:
     try:
-        with open(VERSION_PATH, encoding="utf-8") as f:
+        with open(_stamp_marker_path(), encoding="utf-8") as f:
             cur = f.read().strip()
     except Exception:
         cur = ""
-    if not (os.path.isfile(PKG_PATH) and cur == package_version()):
+    if not (os.path.isfile(PKG_PATH) and cur == _current_stamp_value()):
         return False
     _stamp = _cached_pkg_code_version()
     _code = _compute_worker_code_version()
@@ -1310,19 +1456,24 @@ def _snapshot_dep_gaps(whl_snap: str, whl_dir: str,
     return sorted(snap_missing - shared_missing), sorted(snap_missing & shared_missing)
 
 
-def build_package(*, validate_manifest: bool = True) -> str:
+def build_package(*, validate_manifest: bool = True, platform: str | None = None) -> str:
+    variant = normalize_variant(platform)
+    bundles_py = _bundles_pythons(variant)
+    pkg_path, version_path = _variant_artifact(variant)
     if validate_manifest and MANIFEST is _DEFAULT_MANIFEST:
         assert_worker_import_coverage()
     os.makedirs(CACHE_DIR, exist_ok=True)
-    if _cache_is_current():
+    if variant == _VARIANT_DEFAULT and _cache_is_current():
         return PKG_PATH
+    import time as _time
+    _t0 = _time.monotonic()
 
-    pythons = _find_pythons()
+    pythons = _find_pythons() if bundles_py else {}
     jq_bins = _find_jq_binaries()
-    ver = package_version(force=True)
+    ver = _package_version_for(variant, force=True)
     code_ver = _compute_worker_code_version()
 
-    tmp = f"{PKG_PATH}.tmp.{os.getpid()}.{threading.get_ident()}"
+    tmp = f"{pkg_path}.tmp.{os.getpid()}.{threading.get_ident()}"
     members: list = []
     py_ver = ""
     if pythons:
@@ -1350,8 +1501,10 @@ def build_package(*, validate_manifest: bool = True) -> str:
             f"{_whl_unavailable_deps} (offline installs of these will fall back online)")
     if pythons:
         log.info(f"worker_package: bundling python per-arch: {sorted(pythons)}")
-    else:
+    elif bundles_py:
         log.warning("worker_package: no python to bundle (system python required on worker)")
+    else:
+        log.info(f"worker_package: {variant} variant bundles no python (host python + wheels)")
     try:
         with tarfile.open(tmp, "w:gz") as tar:
             _seen: set[str] = set()
@@ -1428,22 +1581,26 @@ def build_package(*, validate_manifest: bool = True) -> str:
         if _pkg_file_token(PKG_PATH) != pkg_token:
             pkg_token, pkg_stamp = None, ""
         with _build_lock, _crossproc_lock():
-            _cleanup_stale_tmp()
+            _cleanup_stale_tmp(pkg_path)
             if _cache_usable_cheap(ver, code_ver, pkg_stamp, pkg_token):
                 try:
                     os.remove(tmp)
                 except OSError:
                     pass
                 return PKG_PATH
-            os.replace(tmp, PKG_PATH)
-            with open(VERSION_PATH, "w", encoding="utf-8") as f:
+            os.replace(tmp, pkg_path)
+            with open(version_path, "w", encoding="utf-8") as f:
                 f.write(ver)
         return PKG_PATH
-    except BaseException:
+    except BaseException as e:
         try:
             os.remove(tmp)
         except OSError:
             pass
+        log.error(
+            f"worker_package: build failed after {_time.monotonic() - _t0:.1f}s: "
+            f"pkg={_cached_pkg_code_version() or 'none'} "
+            f"code={_compute_worker_code_version()} err={e}")
         raise
     finally:
         shutil.rmtree(whl_snap, ignore_errors=True)
