@@ -99,7 +99,11 @@ def _parse_enc_key(raw: str) -> tuple[bytes | None, str]:
         try:
             key = bytes.fromhex(raw)
         except ValueError:
-            return None, "decode_failed"
+            try:
+                decoded = base64.b64decode(raw, validate=True)
+            except Exception:
+                return None, "decode_failed"
+            return None, f"length_mismatch:{len(decoded)}"
         if len(key) != 32:
             return None, f"length_mismatch:{len(key)}"
         return key, ""
@@ -133,8 +137,20 @@ def _ensure_enc_key_loaded() -> str:
             _enc_key_reason = ""
             _enc_key_error = None
             return _enc_key_state
-        from src.domains.runtime.storage import get_storage as _get_obs
-        if _get_obs() is not None:
+        try:
+            from src.domains.runtime.storage import get_storage as _get_obs
+            obs_backend = _get_obs() is not None
+        except Exception as e:
+            err = EncryptionUnavailable(
+                f"chat file storage probe failed: {e}",
+                missing_env=_ENC_KEY_ENV,
+                reason="storage_probe_failed")
+            _enc_key = None
+            _enc_key_state = "invalid"
+            _enc_key_reason = err.reason
+            _enc_key_error = err
+            raise err from e
+        if obs_backend:
             _enc_key = None
             _enc_key_state = "missing"
             _enc_key_reason = "env_missing"
@@ -196,9 +212,19 @@ def _load_enc_key() -> bytes | None:
 
 
 def chat_file_enc_status() -> str:
+    if _enc_key_state != "unset":
+        return _enc_key_state
     try:
+        if not (os.environ.get(_ENC_KEY_ENV) or "").strip():
+            from src.domains.runtime.storage import get_storage as _get_obs
+            if _get_obs() is None:
+                key_path = os.path.join(CHAT_FILE_STORAGE_DIR, ".enc_key")
+                if not os.path.exists(key_path):
+                    return "ok"
         return _ensure_enc_key_loaded()
     except EncryptionUnavailable:
+        return "invalid"
+    except Exception:
         return "invalid"
 
 
@@ -206,11 +232,13 @@ def chat_file_enc_selfcheck() -> str:
     global _enc_selfcheck_logged
     try:
         state = _ensure_enc_key_loaded()
+        reason = _enc_key_reason
     except EncryptionUnavailable as e:
         state = "invalid"
         reason = e.reason or "local_key_corrupt"
-    else:
-        reason = _enc_key_reason
+    except Exception as e:
+        state = "invalid"
+        reason = f"selfcheck_failed:{e}"
     if state == "ok":
         if not _enc_selfcheck_logged:
             _enc_selfcheck_logged = True

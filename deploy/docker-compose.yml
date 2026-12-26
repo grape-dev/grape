@@ -39,7 +39,7 @@
 #   - 仓库根目录 .env 经下面每个服务的 env_file: ../.env 注入容器：ADMIN_JWT_SECRET /
 #     GRAPE_LLM_TOKEN_SECRET（均为可选兼容回退：单密钥无 kid 轮换；首次上线直接用池时可省略；仅已上过
 #     env-only 版本或分支前已有旧 env 时用于兼容旧 token/旧票据）、GRAPE_HOST_ENV、DEVOPS_DB_*、OBS_*、
-#     GRAPE_CHAT_FILE_ENC_KEY（OBS 存储时 chat 附件加密必配，四进程与多实例共享同一 key）等
+#     GRAPE_CHAT_FILE_ENC_KEY（OBS 存储时 chat 附件加密必配，四进程与多实例共享同一 key；64 位 hex 或 32 字节标准 base64，禁用 urlsafe；生成命令：python3 -c "import os,base64;print(base64.b64encode(os.urandom(32)).decode())"）等
 #     写在这里；environment 列表中的同名变量会覆盖 env_file。
 #   - JWT_SECRET 由下面 environment 的 ${JWT_SECRET:?JWT_SECRET required} 插值提供：手工执行
 #     `docker compose -f deploy/docker-compose.yml` 时必须 export 到运行 compose 的 shell（或写入

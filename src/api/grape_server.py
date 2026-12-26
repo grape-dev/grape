@@ -174,11 +174,8 @@ async def lifespan(app: FastAPI):
     from src.domains.mgmt.auth.credential_crypto import startup_audit
     startup_audit()
 
-    try:
-        from src.domains.runtime.routes.chat_files import chat_file_enc_selfcheck
-        chat_file_enc_selfcheck()
-    except Exception as _chat_enc_err:
-        log.warning(f"[chat-file-enc] startup selfcheck skipped: {_chat_enc_err}")
+    from src.domains.runtime.routes.chat_files import chat_file_enc_selfcheck
+    chat_file_enc_selfcheck()
 
     _gsb = getattr(app.state, "gsb", None)
     if _gsb is not None:
