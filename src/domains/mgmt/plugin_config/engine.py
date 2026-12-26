@@ -93,6 +93,11 @@ class ConfigInheritanceEngine:
         return self._swap_walk(config, plugin_id, provenance)
 
     def _swap_walk(self, node, plugin_id: str, provenance: str):
+        if isinstance(node, str) and is_handle(node):
+            if not self._vault.verify_handle(
+                    node, expected_owner_id=provenance, expected_plugin_id=plugin_id):
+                raise PermissionError("凭据句柄归属不匹配或不存在")
+            return node
         if isinstance(node, dict):
             out = {}
             for key, value in node.items():
