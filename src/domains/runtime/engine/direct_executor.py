@@ -171,6 +171,11 @@ def _execute_agent(repo_key: str, seq: int, agent_type: str,
         except Exception as e:
             log.warning(f"Exec agent: revoke session token failed: {e}")
         try:
+            from src.domains.runtime.agents.executor import note_task_done
+            note_task_done(task_id or f"d_{seq}")
+        except Exception:
+            pass
+        try:
             _cleanup_direct_workdir(
                 repo_key, agent_type,
                 evt.get("issue_id", "") or (evt.get("payload") or {}).get("issue_number", "") or "",
@@ -863,6 +868,12 @@ if (_delivery_ctx or _pr_num) else "",
                     "code": "target_repo_unresolved", "agent_type": agent_type,
             "issue_number": str(_gnum)})
         return
+
+    try:
+        from src.domains.runtime.agents.executor import note_task_active
+        note_task_active(task_id or f"d_{seq}", ws)
+    except Exception as _na_e:
+        log.warning(f"Exec agent: note_task_active failed: {_na_e}")
 
     try:
         from src.domains.runtime.engine.prerender_skip import apply_skip_prerender_logged

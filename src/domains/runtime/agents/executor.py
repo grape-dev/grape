@@ -257,10 +257,27 @@ def _track_reader_threads(*threads: _threading.Thread):
         threads_set.update(t for t in threads if t is not None)
 
 
+def _record_spawn_pgid(proc) -> "int | None":
+    """Issue #5048：spawn 时记录进程组 id（此时 leader 必然存活，getpgid 不会 ESRCH）。"""
+    pid = getattr(proc, "pid", None)
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    pgid = None
+    if hasattr(os, "getpgid"):
+        try:
+            pgid = os.getpgid(pid)
+        except Exception:
+            pgid = None
+    if not isinstance(pgid, int) or pgid <= 1:
+        pgid = pid
+    return pgid
+
+
 def _track_proc(proc: subprocess.Popen, backend: str = "", cwd: str = ""):
     with _active_procs_lock:
         proc._grape_backend = backend
         proc._grape_cwd = os.path.normcase(os.path.realpath(cwd)) if cwd else ""
+        proc._grape_pgid = _record_spawn_pgid(proc)
         _active_procs.add(proc)
     procs = _scope_procs()
     if procs is not None:
@@ -566,38 +583,114 @@ def _done_evidence(done_errors, identity_errors) -> dict:
 
 
 def _terminate_proc(proc, label: str = "", grace_seconds: float | None = None) -> dict:
+    """终止 agent 进程树（Issue #5048 必达回收语义）。
+
+    流程（POSIX）：killpg(SIGTERM) 整组（leader 存活与否都发）→ 宽限
+    ≤ grace_seconds → 无条件 killpg(SIGKILL) → killpg(pgid, 0) 复核清空。
+    Windows 使用 taskkill /T /F 终止整个进程树（语义保持不变，含 leader 已退出的早退）。
+    """
     facts = {"killed": [], "escaped": [], "failed": [], "escalated": False}
-    if proc.poll() is not None:
-        return facts
     from src.domains.runtime.engine.os_adapter import (
-        TERM_GRACE_SECONDS, is_windows, terminate_process_tree)
+        TERM_GRACE_SECONDS, is_windows, kill_process_tree)
     if grace_seconds is None:
         grace_seconds = TERM_GRACE_SECONDS
     if is_windows():
-        facts = terminate_process_tree(proc.pid, force=True)
-        if not facts.get("killed") and proc.poll() is None:
+        if proc.poll() is not None:
+            return facts
+        if not kill_process_tree(proc.pid, force=True) and proc.poll() is None:
             raise RuntimeError(f"{label}: failed to terminate process tree pid={proc.pid}")
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             log.warning(f"{label} process tree pid={proc.pid} still alive 5s after taskkill")
+        facts["killed"] = [proc.pid]
         return facts
-    facts = terminate_process_tree(
-        proc.pid, grace_seconds=grace_seconds,
-        workspace=getattr(proc, "_grape_cwd", "") or None)
-    try:
-        proc.wait(timeout=5)
-    except Exception:
-        pass
-    _killed = len(facts.get("killed") or ())
-    _escaped = len(facts.get("escaped") or ())
-    _failed = len(facts.get("failed") or ())
-    if facts.get("escalated"):
-        log.warning(f"{label} force killed (SIGKILL) after grace {grace_seconds}s: "
-                    f"killed={_killed} escaped={_escaped} failed={_failed}")
+    pgid = getattr(proc, "_grape_pgid", None)
+    recorded = isinstance(pgid, int) and pgid > 1
+    leader_alive = proc.poll() is None
+    if not recorded:
+        pgid = None
+        if hasattr(os, "getpgid") and leader_alive:
+            try:
+                pgid = os.getpgid(proc.pid)
+            except Exception:
+                pgid = None
+        if isinstance(pgid, int) and pgid > 1:
+            recorded = True
+    my_pgid = os.getpgrp() if hasattr(os, "getpgrp") else None
+    group_ok = recorded and pgid != my_pgid
+
+    def _kill_group(sig, stage: str) -> str:
+        if not group_ok:
+            return "denied"
+        try:
+            os.killpg(pgid, sig)
+            return "sent"
+        except ProcessLookupError:
+            return "gone"
+        except PermissionError as _pe:
+            log.warning(f"{label} killpg(pgid={pgid}, {stage}) permission denied: {_pe}; "
+                        f"falling back to proc-level signal")
+            return "denied"
+        except OSError as _oe:
+            log.warning(f"{label} killpg(pgid={pgid}, {stage}) failed: {_oe}; "
+                        f"falling back to proc-level signal")
+            return "denied"
+
+    def _group_alive() -> bool:
+        if not group_ok:
+            return False
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except Exception:
+            return False
+
+    term_state = _kill_group(signal.SIGTERM, "SIGTERM")
+    if term_state == "denied":
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    elif term_state == "gone" and leader_alive:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    if term_state == "sent":
+        facts["killed"].append(proc.pid)
+        if leader_alive:
+            try:
+                proc.wait(timeout=grace_seconds)
+            except Exception:
+                pass
+        else:
+            _deadline = time.monotonic() + min(float(grace_seconds), 3.0)
+            if group_ok:
+                _wait_group_gone(pgid, _deadline)
+    kill_state = _kill_group(signal.SIGKILL, "SIGKILL")
+    if kill_state == "denied":
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    if kill_state == "sent":
+        facts["escalated"] = True
+        if proc.pid not in facts["killed"]:
+            facts["killed"].append(proc.pid)
+    if group_ok and _group_alive():
+        log.warning(f"{label} process group pgid={pgid} still has live members "
+                    f"after SIGKILL (unreapable members or pgid reuse)")
+    if leader_alive:
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            log.warning(f"{label} process pid={proc.pid} still alive 5s after group kill")
+    if kill_state == "sent":
+        log.warning(f"{label} force killed (SIGKILL) after grace {grace_seconds}s "
+                    f"(pgid={pgid})")
     else:
-        log.info(f"{label} terminated gracefully (SIGTERM): "
-                 f"killed={_killed} escaped={_escaped} failed={_failed}")
+        log.info(f"{label} terminated gracefully (SIGTERM, pgid={pgid})")
     return facts
 
 
@@ -608,6 +701,403 @@ def _safe_terminate(proc, label: str = "", grace_seconds: float | None = None) -
     except Exception as _te:
         log.warning(f"{label} terminate failed: {_te}")
         return False
+
+
+def _proc_rss_bytes(pid: int) -> int:
+    """读 /proc/<pid>/status 的 VmRSS（字节）；不可读返回 0。"""
+    try:
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return int(parts[1]) * 1024
+                    return 0
+    except Exception:
+        return 0
+    return 0
+
+
+def _norm_cwd_key(cwd: str) -> str:
+    """归一 cwd：realpath + normcase（沙箱/软链统一形态，Issue #5048 风险表）。"""
+    try:
+        return os.path.normcase(os.path.realpath(cwd))
+    except Exception:
+        return os.path.normcase(cwd)
+
+
+def _pid_alive(pid) -> bool:
+    """pid 是否仍存活（判不了按存活处理：宁可漏报，不制造误报）。
+
+    僵尸（Z/X/x）算死——崩溃 worker 的进程等待收尸时不应继续视作存活。
+    生产（活跃工位登记校验）与 tests/runtime/issue5048_helpers.py 共用本实现。
+    """
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return True
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as f:
+            state = f.read().rsplit(") ", 1)[-1].split(" ", 1)[0]
+        return state not in ("Z", "X", "x")
+    except Exception:
+        return True
+
+
+def _wait_group_gone(pgid: int, deadline: float, step: float = 0.1) -> bool:
+    """0.1s 步进轮询进程组是否清空（killpg(pgid, 0) → ESRCH）。
+
+    返回 True=组已清空；False=到点仍存活或信号异常（EPERM 等——按存活处理，
+    交由调用方升级 SIGKILL）。_terminate_proc 宽限与 sweep 宽限共用
+    （QA 复审 Standards：两处重复轮询收敛为一个 helper）。
+    """
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(step)
+
+
+
+
+
+
+
+
+_ACTIVE_MARKER_SUBDIR = ".grape-active-tasks"
+
+
+def _active_marker_dir() -> "str | None":
+    """活跃工位登记目录（WORKSPACE_DIR/<.grape-active-tasks>）；取不到返回 None。"""
+    try:
+        from src.kernel.config import WORKSPACE_DIR
+    except Exception:
+        return None
+    if not WORKSPACE_DIR:
+        return None
+    return os.path.join(WORKSPACE_DIR, _ACTIVE_MARKER_SUBDIR)
+
+
+def _marker_name(task_id: str) -> str:
+    """登记文件名：task_id 清洗（只留字母数字 . _ -）+ 截断，防路径穿越。"""
+    import re as _re
+    safe = _re.sub(r"[^\w.-]", "_", str(task_id))[:120]
+    return f"{safe or 'task'}.json"
+
+
+def note_task_active(task_id: str, cwd: str) -> None:
+    """登记活跃任务工位（任务开始调用；QA 复审 Spec#1）。
+
+    登记内容 {task_id, pid, cwd}——pid 仍存活期间，该 cwd 子树受跨 worker 活跃
+    护栏保护（_orphan_candidates 读取）。写入失败只告警，绝不影响任务执行。
+    """
+    if not task_id or not cwd:
+        return
+    d = _active_marker_dir()
+    if not d:
+        return
+    try:
+        os.makedirs(d, exist_ok=True)
+        payload = json.dumps(
+            {"task_id": str(task_id), "pid": os.getpid(),
+             "cwd": str(cwd), "ts": time.time()})
+        final = os.path.join(d, _marker_name(task_id))
+        tmp = f"{final}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(payload)
+        os.replace(tmp, final)
+    except OSError as e:
+        log.warning(f"note_task_active({task_id}) failed: {e}")
+
+
+def note_task_done(task_id: str) -> None:
+    """注销活跃任务工位（任务终态收尾调用；幂等，缺失即 no-op）。"""
+    if not task_id:
+        return
+    d = _active_marker_dir()
+    if not d:
+        return
+    try:
+        os.unlink(os.path.join(d, _marker_name(task_id)))
+    except OSError:
+        pass
+
+
+def _marker_active_cwds() -> list:
+    """扫描活跃工位登记，返回 pid 仍存活的任务 cwd 列表（顺带清理陈旧登记）。
+
+    崩溃 worker 的登记（pid 已死/僵尸）就地剪除；坏 JSON 同样按陈旧清理。
+    """
+    d = _active_marker_dir()
+    if not d or not os.path.isdir(d):
+        return []
+    out = []
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return []
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(d, name)
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            pid = int(data.get("pid") or 0)
+            cwd = str(data.get("cwd") or "")
+        except Exception:
+            pid, cwd = 0, ""
+        if pid > 0 and cwd and _pid_alive(pid):
+            out.append(cwd)
+            continue
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return out
+
+
+def _orphan_candidates(workspace_root: str, active_cwds=None):
+    """扫描 workspace 根下同 uid 的残留进程候选（只读，不杀）。
+
+    返回 (targets, skipped)：targets={pgid: [{pid, rss_bytes, cwd}]}（同 pgid
+    去重、整组处置），skipped=被活跃护栏排除的进程数（供 skip_active 计数）。
+    """
+    from src.domains.runtime.engine.os_adapter import is_windows
+    if not workspace_root or is_windows() or not os.path.isdir("/proc"):
+        return {}, 0
+    root = _norm_cwd_key(workspace_root)
+    if not root:
+        return {}, 0
+    my_pid = os.getpid()
+    my_pgid = os.getpgrp() if hasattr(os, "getpgrp") else None
+    uid = os.getuid() if hasattr(os, "getuid") else None
+
+    active_pids: set = set()
+    active_pgids: set = set()
+    with _active_procs_lock:
+        for proc in list(_active_procs):
+            _pid = getattr(proc, "pid", None)
+            if not isinstance(_pid, int) or _pid <= 0:
+                continue
+            try:
+                if proc.poll() is not None:
+                    continue
+            except Exception:
+                continue
+            active_pids.add(_pid)
+            active_pgids.add(getattr(proc, "_grape_pgid", None) or _pid)
+    active_pids.add(my_pid)
+    if my_pgid:
+        active_pgids.add(my_pgid)
+    active_cwd_norms = {_norm_cwd_key(c) for c in (active_cwds or ()) if c}
+
+
+
+
+    for _mcwd in _marker_active_cwds():
+        _mn = _norm_cwd_key(_mcwd)
+        if _mn and _mn != root:
+            active_cwd_norms.add(_mn)
+
+    targets: dict = {}
+    skipped = 0
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return {}, 0
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == my_pid:
+            continue
+        if uid is not None:
+            try:
+                if os.stat(f"/proc/{pid}").st_uid != uid:
+                    continue
+            except OSError:
+                continue
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            continue
+
+        if cwd.endswith(" (deleted)"):
+            cwd = cwd[: -len(" (deleted)")]
+        cwd_norm = _norm_cwd_key(cwd)
+        if cwd_norm != root and not cwd_norm.startswith(root + os.sep):
+            continue
+
+
+        if pid in active_pids or any(
+                cwd_norm == _a or cwd_norm.startswith(_a + os.sep)
+                for _a in active_cwd_norms):
+            skipped += 1
+            continue
+        try:
+            pgid = os.getpgid(pid)
+        except OSError:
+            continue
+        if pgid <= 1 or pgid == my_pgid or pgid in active_pgids:
+            skipped += 1
+            continue
+        targets.setdefault(pgid, []).append(
+            {"pid": pid, "rss_bytes": _proc_rss_bytes(pid), "cwd": cwd_norm})
+    return targets, skipped
+
+
+def _pgid_live_members(pgid: int, uid) -> list:
+    """重扫 /proc：返回 pgid 组内存活成员 (pid, cwd_norm) 列表（僵尸剔除）。
+
+    cwd 不可读的存活成员 cwd=None（调用方按「不在根内」保守处置——reuse 场景
+    宁可不杀）。sweep 在 SIGKILL 升级前调用（QA 复审 Spec#3）：宽限期组身份
+    可能被复用，凭重扫结果决定是否仍发组级 SIGKILL，防误杀复用到该 pgid 的
+    无关新组。
+    """
+    if not pgid or pgid <= 1:
+        return []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return []
+    out = []
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == os.getpid():
+            continue
+        if uid is not None:
+            try:
+                if os.stat(f"/proc/{pid}").st_uid != uid:
+                    continue
+            except OSError:
+                continue
+        try:
+            if os.getpgid(pid) != pgid:
+                continue
+        except OSError:
+            continue
+        if not _pid_alive(pid):
+            continue
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            out.append((pid, None))
+            continue
+        if cwd.endswith(" (deleted)"):
+            cwd = cwd[: -len(" (deleted)")]
+        out.append((pid, _norm_cwd_key(cwd)))
+    return out
+
+
+def find_orphan_processes(workspace_root: str, active_cwds=None) -> list:
+    """只读扫描：返回 workspace 根下的残留孤儿进程列表（指标采样用，不杀）。
+
+    每项形如 {pid, rss_bytes, cwd}。
+    """
+    targets, _skipped = _orphan_candidates(workspace_root, active_cwds)
+    return [entry for procs in targets.values() for entry in procs]
+
+
+def sweep_orphan_processes(workspace_root: str, active_cwds=None,
+                           grace_seconds: float = 3.0) -> dict:
+    """Issue #5048 B：兜底回收 workspace 根下的残留孤儿进程。
+
+    对候选（同 pgid 去重后的组）依次 SIGTERM → 宽限（组清空提前结束）→ 复核
+    组内仍根内成员 → SIGKILL。返回 {sigterm, sigkill, skip_active} 计数（供 C
+    的 counter 消费）。调用点：任务收尾（后台线程）、任务开始、worker 启动
+    （engine/agent.py）。
+
+    计数口径（QA 复审 Spec#5，文档化）：
+    - **整组口径**：sigterm/sigkill 按**本轮扫描到的组内成员数**计数（deadline
+      到点升级 SIGKILL 时全组记 sigkill，含实际死于 SIGTERM 的成员）；
+    - 宽限内组清空（killpg ESRCH）或复核后组内已无存活成员（僵尸剔除）→
+      全组记 sigterm；
+    - SIGKILL 升级前复核（Spec#3）：仍有存活成员但均不在根前缀下（pgid 复用 /
+      成员移出根）→ 跳过 SIGKILL 且**不计**（处置不确定，宁缺勿滥）；
+    - SIGKILL 发出时恰逢组已消失（ESRCH）**不计**（宽限轮询未观测到清空的
+      竞态窗口）。
+    活跃护栏：_orphan_candidates 的本进程活跃集合 + 跨 worker 活跃工位登记
+    （note_task_active；含其子目录，前缀语义）。
+    """
+    counts = {"sigterm": 0, "sigkill": 0, "skip_active": 0}
+    try:
+        targets, skipped = _orphan_candidates(workspace_root, active_cwds)
+    except Exception as e:
+        log.warning(f"sweep_orphan_processes scan failed (root={workspace_root}): {e}")
+        return counts
+    counts["skip_active"] = skipped
+    if not targets:
+        return counts
+    root_norm = _norm_cwd_key(workspace_root)
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    for pgid, procs in sorted(targets.items()):
+        pids = [entry["pid"] for entry in procs]
+        rss_total = sum(entry.get("rss_bytes") or 0 for entry in procs)
+        log.info(f"sweep_orphan_processes: reaping pgid={pgid} pids={pids} "
+                 f"rss={rss_total} root={workspace_root}")
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            continue
+        except (PermissionError, OSError) as e:
+            log.warning(f"sweep_orphan_processes killpg(pgid={pgid}, SIGTERM) failed: {e}")
+            continue
+
+
+        deadline = time.monotonic() + max(float(grace_seconds), 0.0)
+        gone = _wait_group_gone(pgid, deadline)
+        if gone:
+            counts["sigterm"] += len(pids)
+            continue
+
+
+
+
+        members = _pgid_live_members(pgid, uid)
+        if not members:
+            counts["sigterm"] += len(pids)
+            continue
+        under_root = any(
+            _cwd and (_cwd == root_norm or _cwd.startswith(root_norm + os.sep))
+            for _pid, _cwd in members)
+        if not under_root:
+            log.warning(f"sweep_orphan_processes: pgid={pgid} has no live members "
+                        f"under root={workspace_root} at SIGKILL escalation "
+                        f"(group reused or members moved out); skip SIGKILL")
+            continue
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+            counts["sigkill"] += len(pids)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+    try:
+        from src.domains.insight.observability.orphan_processes import record_orphan_reaped
+        for _reason, _n in counts.items():
+            if _n:
+                record_orphan_reaped(_reason, _n)
+    except Exception:
+        pass
+    return counts
+
 
 
 _LOG_TAIL_MAX_LINES = 50
