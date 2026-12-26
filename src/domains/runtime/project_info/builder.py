@@ -98,6 +98,54 @@ _MD_SCAN_SKIP_DIRS = frozenset({
 _DOCS_MAX_FILES_DEFAULT = 200
 _DOCS_MAX_FILE_BYTES_DEFAULT = 262144
 _DOCS_MAX_HEADINGS_DEFAULT = 80
+
+_CODEGRAPH_FIX_GUIDANCE = (
+    "FIX: `scripts/install-codegraph.sh` (offline, in package) or `npm install -g "
+    "@colbymchenry/codegraph` (version baseline: deploy/Dockerfile `CODEGRAPH_VERSION`); next refresh "
+    "auto-rebuilds."
+)
+_WORKTREE_FAILED_NOTE = (
+    "analysis worktree prepare failed. "
+    "FIX: check the worker host -- the analysis mirror/worktree (workspace codebase + "
+    "project-info/codegraph-repo) could not be prepared (clone/fetch/worktree add failed); "
+    "verify git availability and credentials, then retry; the next refresh rebuilds "
+    "automatically (degraded meta triggers should_refresh)."
+)
+_LOCK_LOST_NOTE = (
+    "build aborted: distributed lock lost. "
+    "FIX: no environment change needed -- the build lock expired mid-build; the next refresh "
+    "rebuilds automatically (degraded meta triggers should_refresh)."
+)
+_INDEX_MISSING_FIX_GUIDANCE = (
+    "FIX: run `codegraph init` in the analysis worktree (project-info/codegraph-repo), "
+    "then `codegraph sync`; next refresh rebuilds automatically."
+)
+_BANNER_REASON = {
+    "unavailable_candidates": "codegraph 不可用，本文件由降级路径生成",
+    "unavailable_no_source": "codegraph 不可用，且 git tree 与 API 均未取到路径",
+    "index_missing": "codegraph 已安装但本仓库未建索引，本文件各节为引擎占位文案",
+}
+_BANNER_SCOPE_GRAPH = {
+    "unavailable_candidates": (
+        "> 可信范围：Architecture/Modules/Key Files 为 inferred 目录级候选（仅结构线索，不可推断职责/调用链）；\n"
+        "> Branch Structure 为本次构建的 API 分支列表（API 无返回时 N/A），其余各节 N/A；"
+        "结论须用 `grape git-repo contents` 或 worktree 核对。\n"
+    ),
+    "unavailable_no_source": (
+        "> 可信范围：无目录级候选——Architecture Overview 仅为占位文案，Modules/Key Files 为空；\n"
+        "> Branch Structure 为本次构建的 API 分支列表（API 无返回时 N/A），其余各节 N/A；"
+        "结论须用 `grape git-repo contents` 核对。\n"
+    ),
+    "index_missing": (
+        "> 可信范围：无目录级候选，不可作为分析依据；\n"
+        "> Branch Structure 为本次构建的 API 分支列表；禁止把 N/A 当「仓库无该能力」，结论须用 `grape git-repo contents` 核对。\n"
+    ),
+    "unknown": "> 可信范围：无目录级候选，各节不可作为分析依据；结论须用 `grape git-repo contents` 核对。\n",
+}
+_BANNER_SCOPE_CAPS = (
+    "> 可信范围：各节为 N/A 或占位文案，无目录级候选，不可作为分析依据；\n"
+    "> 禁止把 N/A 当「仓库无该能力」下结论；技术栈/能力/API 结论须用 `grape git-repo contents` 核对。\n"
+)
 _GRAPH_TEMPLATE = """# Project Graph: {owner}/{repo}
 
 > Last updated: {updated} | Branches: {branches_list} | Commit: {sha}
@@ -1082,6 +1130,22 @@ def _missing_reason(meta: dict) -> str:
     return ""
 
 
+
+
+def _degraded_banner(meta: dict, for_graph: bool) -> str:
+    """降级产物头部可信度标注；口径由 meta.degraded_kind 决定（未知 kind 按「无候选」保守兜底）。
+
+    降级路径的正文内容不同，banner 的「可信范围」随之不同：声称正文里不存在的候选会让下游
+    按 banner 信任不存在的线索；索引缺失的修复动作是 init/sync，不是重装 codegraph。
+    """
+    kind = meta.get("degraded_kind") or "unknown"
+    reason = _BANNER_REASON.get(kind, "降级路径生成的产物")
+    scope = _BANNER_SCOPE_GRAPH.get(kind, _BANNER_SCOPE_GRAPH["unknown"]) if for_graph else _BANNER_SCOPE_CAPS
+    fix = _INDEX_MISSING_FIX_GUIDANCE if kind == "index_missing" else _CODEGRAPH_FIX_GUIDANCE
+    return (f"> ⚠️ **降级产物（meta.degraded=true）**：{reason}。\n"
+            + scope + "> " + fix + "\n\n")
+
+
 def _build_graph_md(repo_key: str, meta: dict, arch: str, modules: str, chains: str, key_files: str,
                     extra: dict | None = None) -> str:
     owner, rname = split_owner_repo(repo_key)
@@ -1091,7 +1155,7 @@ def _build_graph_md(repo_key: str, meta: dict, arch: str, modules: str, chains: 
     branches_desc = "\n".join(f"- {b}" for b in _brs[:30]) if _brs else _cap("", _SECTION_CAP, _miss)
     if len(_brs) > 30:
         branches_desc += f"\n- ...（共 {len(_brs)} 个分支，仅列前 30）"
-    return _GRAPH_TEMPLATE.format(
+    content = _GRAPH_TEMPLATE.format(
         owner=owner, repo=rname,
         updated=meta.get("last_updated", ""),
         branches_list=", ".join(_brs),
@@ -1106,6 +1170,7 @@ def _build_graph_md(repo_key: str, meta: dict, arch: str, modules: str, chains: 
         branches_desc=branches_desc,
         key_files=_cap(key_files, _KEY_FILES_CAP, _miss),
     )
+    return _degraded_banner(meta, True) + content if meta.get("degraded") else content
 
 
 def _build_capabilities_md(repo_key: str, meta: dict, tech: str, features: str, api: str,
@@ -1113,7 +1178,7 @@ def _build_capabilities_md(repo_key: str, meta: dict, tech: str, features: str, 
     owner, rname = split_owner_repo(repo_key)
     extra = extra or {}
     _miss = _missing_reason(meta)
-    return _CAP_TEMPLATE.format(
+    content = _CAP_TEMPLATE.format(
         owner=owner, repo=rname,
         updated=meta.get("last_updated", ""),
         tech_stack=_cap(tech, _SECTION_CAP, _miss),
@@ -1124,6 +1189,9 @@ def _build_capabilities_md(repo_key: str, meta: dict, tech: str, features: str, 
         data_model=_cap(extra.get("data_model"), _SECTION_CAP, _miss),
         config=_cap(extra.get("config"), _SECTION_CAP, _miss),
     )
+    if meta.get("degraded"):
+        return _degraded_banner(meta, False) + content
+    return content
 
 
 def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew_fn=None) -> dict:
@@ -1172,10 +1240,13 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
         if not cand_source:
             arch_md = "codegraph 不可用，降级生成"
         note = "codegraph unavailable, generated from README + GitCode API"
+        meta["degraded_kind"] = "unavailable_candidates" if cand_source else "unavailable_no_source"
+        note = "codegraph unavailable, generated from README + GitCode API. " + _CODEGRAPH_FIX_GUIDANCE
         if cand_source:
             note += f"; module candidates from {cand_source} (inferred)"
             if _is_docs_only(paths=_git_tree_paths_full(repo_key)):
-                note = _docs_note()
+                note = _docs_note() + " " + _CODEGRAPH_FIX_GUIDANCE
+        meta["branches_analyzed"] = branches or ([default_branch] if default_branch else [])
         _mark_degraded(
             meta, "codegraph_unavailable",
             _engine_detail or "codegraph executable not found on PATH "
@@ -1200,9 +1271,11 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
     work = _ensure_analysis_worktree(repo_key, token, default_branch=default_branch)
     if not work:
         existing = _read_project_files(repo_key)
+        meta["degraded_kind"] = "worktree_failed"
         _mark_degraded(
             meta, "analysis_worktree_failed",
             "analysis worktree prepare failed", "worktree",
+            note=_WORKTREE_FAILED_NOTE,
             sections_available=(_sections_available_from_files(existing)
                                 if existing else None))
         _write_meta(repo_key, meta)
@@ -1212,35 +1285,40 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
     modules = _codegraph_explore(work, "module import dependency", 15)
     if renew_fn and not renew_fn():
         log.warning(f"project-info: lock lost during build for {repo_key}, aborting")
-        _mark_degraded(meta, "build_interrupted", "build aborted: distributed lock lost", "build")
+        meta["degraded_kind"] = "lock_lost"
+        _mark_degraded(meta, "build_interrupted", "build aborted: distributed lock lost", "build", note=_LOCK_LOST_NOTE)
         _write_local_meta(repo_key, meta)
         return {"ok": False, "degraded": True, "reason": "lock lost during build"}
     chains = _codegraph_explore(work, "API routes endpoints handlers", 10)
     files = _codegraph_files(work)
     if renew_fn and not renew_fn():
         log.warning(f"project-info: lock lost during build for {repo_key}, aborting")
-        _mark_degraded(meta, "build_interrupted", "build aborted: distributed lock lost", "build")
+        meta["degraded_kind"] = "lock_lost"
+        _mark_degraded(meta, "build_interrupted", "build aborted: distributed lock lost", "build", note=_LOCK_LOST_NOTE)
         _write_local_meta(repo_key, meta)
         return {"ok": False, "degraded": True, "reason": "lock lost during build"}
     bg = _codegraph_explore(work, "background jobs scheduled tasks cron workers queue", 8)
     errh = _codegraph_explore(work, "error handling logging observability middleware", 8)
     if renew_fn and not renew_fn():
         log.warning(f"project-info: lock lost during build for {repo_key}, aborting")
-        _mark_degraded(meta, "build_interrupted", "build aborted: distributed lock lost", "build")
+        meta["degraded_kind"] = "lock_lost"
+        _mark_degraded(meta, "build_interrupted", "build aborted: distributed lock lost", "build", note=_LOCK_LOST_NOTE)
         _write_local_meta(repo_key, meta)
         return {"ok": False, "degraded": True, "reason": "lock lost during build"}
     auth = _codegraph_explore(work, "authentication authorization security guard middleware", 8)
     deploy = _codegraph_explore(work, "deployment build ci cd dockerfile container k8s", 6)
     if renew_fn and not renew_fn():
         log.warning(f"project-info: lock lost during build for {repo_key}, aborting")
-        _mark_degraded(meta, "build_interrupted", "build aborted: distributed lock lost", "build")
+        meta["degraded_kind"] = "lock_lost"
+        _mark_degraded(meta, "build_interrupted", "build aborted: distributed lock lost", "build", note=_LOCK_LOST_NOTE)
         _write_local_meta(repo_key, meta)
         return {"ok": False, "degraded": True, "reason": "lock lost during build"}
     tech = _codegraph_explore(work, "tech stack dependencies", 8)
     features = _codegraph_explore(work, "features capabilities", 8)
     if renew_fn and not renew_fn():
         log.warning(f"project-info: lock lost during build for {repo_key}, aborting")
-        _mark_degraded(meta, "build_interrupted", "build aborted: distributed lock lost", "build")
+        meta["degraded_kind"] = "lock_lost"
+        _mark_degraded(meta, "build_interrupted", "build aborted: distributed lock lost", "build", note=_LOCK_LOST_NOTE)
         _write_local_meta(repo_key, meta)
         return {"ok": False, "degraded": True, "reason": "lock lost during build"}
     api = _codegraph_explore(work, "API endpoints", 8)
@@ -1266,6 +1344,7 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
     if docs_only:
         meta["baseline_kind"] = "docs"
         meta["degraded"] = False
+        meta["degraded_kind"] = ""
         meta["degraded_reasons"] = []
         meta["note"] = _docs_note(doc_index)
         meta["degraded_reason"] = {}
@@ -1280,7 +1359,8 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
         index_missing = "no_codegraph_index" in reasons
         log.warning(f"project-info: codegraph baseline degraded for {repo_key} ({','.join(reasons)})")
         meta["degraded"] = True
-        meta["note"] = "codegraph index missing (no files listed)"
+        meta["degraded_kind"] = "index_missing"
+        meta["note"] = "codegraph index missing (no files listed). " + _INDEX_MISSING_FIX_GUIDANCE
         meta["baseline_kind"] = "placeholder" if index_missing else "code"
         meta["degraded_reasons"] = reasons
         meta["degraded_reason_text"] = "；".join(reasons)
@@ -1292,6 +1372,7 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
         meta["fallback"] = _degraded_fallback()
     else:
         meta["degraded"] = False
+        meta["degraded_kind"] = ""
         meta["note"] = ""
         meta["baseline_kind"] = "code"
         meta["degraded_reason"] = {}
