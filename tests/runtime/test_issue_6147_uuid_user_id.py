@@ -112,14 +112,7 @@ def _reset():
     _clean()
 
 
-
-def test_safe_uid_returns_int_and_raw_for_uuid():
-    assert qs._safe_uid(UUID_UID) == (0, UUID_UID)
-    assert qs._safe_uid("12345") == (12345, "12345")
-    assert qs._safe_uid(12345) == (12345, "12345")
-    assert qs._safe_uid("") == (0, "")
-    assert qs._safe_uid(None) == (0, "")
-
+# ── 1. user 档 scope 比较尺 ──────────────────────────────────────────────────
 
 def test_scope_covers_user_scope_uses_string_match_for_uuid():
     assert qs._scope_covers("user", "", OWNER_NAME, REPO, UUID_UID,

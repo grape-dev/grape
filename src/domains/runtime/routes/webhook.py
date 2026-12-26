@@ -32,6 +32,10 @@ from src.kernel.repo_key import (
     a2a_gate_error_code,
 )
 from src.api.deps import get_user_or_none
+from src.domains.runtime.a2a_repo_scope import (
+    InvalidRepositoryError,
+    normalize_a2a_repository,
+)
 from src.api.auth_caps import is_jwt_or_api_key
 from src.domains.runtime.pipeline.event_pipeline import run_pipeline, resolve_actor_account
 from src.domains.runtime.a2a_dispatch import _on_handoff_dispatch, run_a2a_dispatch
@@ -117,10 +121,53 @@ def persist_webhook_event(repo_key: str, provider: str, event_header: str,
 
     result = enqueue_webhook(repo_key=repo_key, provider=provider,
                              event_header=event_header, body=body, headers=headers)
-    from src.domains.runtime.grape_context_handoff import deliver_webhook
-
-    deliver_webhook(repo_key, provider, event_header, body, headers)
+    _context_on_webhook(repo_key, provider, event_header, body, result)
     return result
+
+
+def _context_on_webhook(repo_key: str, provider: str, event_header: str, body: bytes, result: dict) -> None:
+    import hashlib
+    import json
+
+    if not repo_key or not event_header:
+        return
+    try:
+        payload = json.loads(body.decode("utf-8", "replace"))
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict):
+        return
+    delivery_id = str((result or {}).get("id") or "")
+    if not delivery_id:
+        delivery_id = str(payload.get("delivery_id") or payload.get("id") or "")
+    if not delivery_id:
+        return
+    try:
+        from src.kernel import cross_write
+        from src.kernel import db_registry
+        from src.domains.mgmt import public as _mgmt_public
+
+        digest = hashlib.sha256(f"{repo_key}:{delivery_id}".encode("utf-8")).hexdigest()
+        item = {"repo_key": repo_key, "provider": provider, "event_header": event_header,
+                "payload": payload, "delivery_id": delivery_id}
+
+        def _apply() -> None:
+            if db_registry.domain_route("mgmt") == "unavailable":
+                raise RuntimeError("mgmt domain unavailable for context webhook ingest")
+            _mgmt_public.context_ingest_webhook(
+                repo_key, provider, event_header, payload, delivery_id)
+
+        result = cross_write.submit(
+            "mgmt", "context_webhook_ingest", f"context-webhook:{digest}", item, _apply)
+        if result.get("status") == "failed":
+            import logging
+            logging.getLogger(__name__).warning(
+                f"context webhook ingress queued for retry repo={repo_key} delivery={delivery_id}: "
+                f"{result.get('error')}")
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).warning(
+            f"context webhook ingress failed repo={repo_key} delivery={delivery_id}: {exc}")
 
 
 def _issue_opened_number(payload: dict) -> str:
@@ -2767,6 +2814,15 @@ async def _process_github_webhook(body: bytes, headers, request: Optional[Reques
             "event_type": event_header, "message": "event persisted"}
 
 
+def _normalize_a2a_repository_or_400(repository):
+    try:
+        return normalize_a2a_repository(repository)
+    except InvalidRepositoryError as _repo_invalid:
+        raise _a2a_http_error(
+            400, reason_code="invalid_repository", retryable=True,
+            message=str(_repo_invalid))
+
+
 def _resolve_a2a_repo_scope(repository: str):
     from src.domains.runtime.a2a_repo_scope import resolve_a2a_target
     return resolve_a2a_target(repository)
@@ -3962,10 +4018,7 @@ def a2a_status_endpoint(request: Request,
             raise _a2a_http_error(
                 400, reason_code="invalid_event", retryable=True,
                 message="event must be a positive integer event seq (e.g. '2048')")
-    if not repository or repository.count("/") != 1:
-        raise _a2a_http_error(
-            400, reason_code="invalid_repository", retryable=True,
-            message="repository is required in 'owner/repo' format")
+    repository = _normalize_a2a_repository_or_400(repository)
     if not (_event_seq or idempotency_key or _issue_query):
         raise _a2a_http_error(
             400, reason_code="missing_query", retryable=True,
@@ -4408,11 +4461,8 @@ def a2a_base_sha_resolve_endpoint(request: Request,
         target_base_ref_from_payload, target_base_sha_from_payload,
     )
 
-    repository = str(body.repository or "").strip()
-    if not repository or repository.count("/") != 1:
-        raise _a2a_http_error(
-            400, reason_code="invalid_repository", retryable=True,
-            message="repository is required in 'owner/repo' format")
+    repository = _normalize_a2a_repository_or_400(
+        str(body.repository or "").strip())
     _issue_query = str(body.issue_number or "").strip().lstrip("#")
     if _issue_query and not _is_valid_issue_number(_issue_query):
         raise _a2a_http_error(

@@ -357,3 +357,20 @@ CREATE TABLE IF NOT EXISTS grape_t_obs_dashboard_layouts (
     updated_at     TEXT NOT NULL DEFAULT ''
 )
 """
+
+_OBS_LOG_SIGNATURES_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_obs_log_signatures (
+    signature     VARCHAR(191) NOT NULL PRIMARY KEY,
+    issue_number  INTEGER NOT NULL DEFAULT 0,
+    first_seen    TEXT NOT NULL DEFAULT '',
+    last_seen     TEXT NOT NULL DEFAULT '',
+    recur_count   INTEGER NOT NULL DEFAULT 0,
+    baseline_rate REAL NOT NULL DEFAULT 0,
+    windows_seen  INTEGER NOT NULL DEFAULT 0,
+    last_count    INTEGER NOT NULL DEFAULT 0,
+    last_window   TEXT NOT NULL DEFAULT '',
+    source        TEXT NOT NULL DEFAULT '',
+    updated_by    TEXT NOT NULL DEFAULT '',
+    updated_at    TEXT NOT NULL DEFAULT ''
+)
+"""

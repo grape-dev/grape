@@ -98,6 +98,7 @@ from src.kernel.db_lock_metrics import install as _install_db_lock_metrics
 from src.kernel.obs_metrics import install as _install_obs_metrics
 from src.kernel.claim_metrics import install as _install_claim_metrics
 from src.kernel.chat_queue_metrics import install as _install_chat_queue_metrics
+from src.kernel.chat_conv_index_metrics import install as _install_chat_conv_index_metrics
 from src.kernel.beta_apply_metrics import install as _install_beta_apply_metrics
 from src.kernel.runs_dedupe_metrics import install as _install_runs_dedupe_metrics
 from src.kernel.im_seen_metrics import install as _install_im_seen_metrics
@@ -127,6 +128,7 @@ _install_startup_metrics(registry)
 _install_comment_metrics(registry)
 _install_release_guard_metrics(registry)
 _install_task_conversation_metrics(registry)
+_install_chat_conv_index_metrics(registry)
 _install_cascade_converge_metrics(registry)
 _install_runtime_swallow_metrics(registry)
 _install_create_task_metrics(registry)
@@ -186,10 +188,6 @@ from src.kernel.vcs_token_metrics import install as _install_vcs_token_metrics
 
 _install_vcs_token_metrics(registry)
 
-from src.kernel.grape_context_metrics import install as _install_grape_context_metrics
-
-_install_grape_context_metrics(registry)
-
 from src.domains.insight.observability.process_memory import (
     install as _install_process_memory,
     collect_process_memory,
@@ -201,6 +199,13 @@ _install_process_memory(registry)
 from src.domains.insight.observability.obs_trace_metrics import install as _install_trace_metrics
 
 _install_trace_metrics(registry)
+
+from src.domains.insight.observability.engine_exit_metrics import (
+    install as _install_engine_exit_metrics,
+    record_engine_exit_metric,
+)
+
+_install_engine_exit_metrics(registry)
 
 from src.domains.insight.observability.tmp_usage import (
     install as _install_tmp_usage,
@@ -257,6 +262,13 @@ _install_claim_disk_metrics(registry)
 
 _install_codearts_metrics(registry)
 _install_scene_skill_scope_metrics(registry)
+
+from src.domains.insight.observability.context_engine import (
+    install as _install_context_metrics,
+    collect_context_metrics,
+)
+
+_install_context_metrics(registry)
 
 HTTP_IN_FLIGHT = Gauge(
     "grape_http_in_flight_requests",
@@ -496,6 +508,12 @@ WEBHOOK_TOKEN_MISMATCH_TOTAL = Counter(
     "grape_webhook_token_mismatch_total",
     "Webhook requests rejected because the provided token did not match the managed repo secret.",
     ["repo"],
+    registry=registry,
+)
+
+API_LATENCY_INSERT_FAILED_TOTAL = Counter(
+    "grape_api_latency_insert_failed_total",
+    "Frontend API latency report entries dropped during insert.",
     registry=registry,
 )
 
@@ -1374,8 +1392,11 @@ def on_metrics_scrape():
     collect_node_policy_metrics()
     collect_node_disk()
     collect_sandbox_worker_job_metrics()
+    collect_context_metrics()
     _refresh_security_rotation_pending()
 
 from src.kernel.security_rotation_metrics import install as _install_security_rotation_metrics
+from src.kernel.endpoint_guard_metrics import install as _install_endpoint_guard_metrics
 
 _install_security_rotation_metrics(registry)
+_install_endpoint_guard_metrics(registry)

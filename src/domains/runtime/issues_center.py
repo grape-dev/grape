@@ -127,6 +127,53 @@ _rt_db = _DomainDbProxy()
 from src.kernel.session_manager import db, db_lock, get_chat_config, create_conversation, add_message
 from src.kernel.db_lock_metrics import foreground_lock_budget
 
+
+def resolve_issue_card_ids(repo_key: str, issue_number) -> dict:
+    """Issue #3944：`(repo_key, issue_number)` → 内部需求卡片 id 的稳定唯一选取口径。
+
+    背景：历史版本（2026-10-06 幂等修复前）同一 `(repo_key, issue_number)` 可能
+    残留多行 `issue` 记录——多数据域部署下两会话各自 SELECT 无 ORDER BY，解析出
+    不同主键且互不可见（runtime A/B 5228/18827 互 404）。本函数给出**同域稳定
+    口径**：`ORDER BY id` 取最小 id（= 首次建档行为权威行），并暴露重复情况，
+    让「重复记录」从隐性漂移变成可检测信号。该函数是全仓唯一读侧选取口径：
+    event_pipeline / routes.tasks 等读点复用本函数，不得各自写 `LIMIT 1` 或
+    `ORDER BY id DESC`。
+
+    返回语义（docs/issue-3944 与 help/api/11-issues.md 同口径）：
+    - 唯一行 → `{"issue_id": <id>, "duplicate_card_count": 0, "duplicate_card_ids": []}`
+    - 多行   → 最小 id 为权威行；`duplicate_card_count = len(rows) - 1`（除权威行外的
+      重复行数）；`duplicate_card_ids = rows[1:]`（**仅重复行 id，不含权威行**，
+      故 `len(duplicate_card_ids) == duplicate_card_count`）
+    - 无行   → `{"issue_id": None, "duplicate_card_count": 0, "duplicate_card_ids": []}`
+
+    只读、不收敛数据（历史去重迁移属发布流程，sre 协同，见 Spec 风险表）。
+    issue_number 允许 str（D105 字符串 ident 透传口径，由调用方负责归一）。
+
+    查询异常口径（#3944 复审 Standards#4，刻意吞掉、与仓库惯例一致）：异常时
+    log.warning 留痕并返回与「无行」相同的三态空结果——重复行检测信号仅在查询
+    成功时成立，DB 故障不会升级为调用方 500（读侧诊断路径 fail-open）。
+    """
+    from src.kernel.repo_key import to_repo_key
+    rk = to_repo_key(repo_key)
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute(
+                "SELECT id FROM issue WHERE repo_key=? AND issue_number=? ORDER BY id",
+                (rk, issue_number),
+            )
+            rows = [r[0] for r in c.fetchall()]
+    except Exception as e:
+        log.warning(f"resolve_issue_card_ids: query failed repo={rk} issue_number={issue_number}: {e}")
+        return {"issue_id": None, "duplicate_card_count": 0, "duplicate_card_ids": []}
+    if not rows:
+        return {"issue_id": None, "duplicate_card_count": 0, "duplicate_card_ids": []}
+    return {
+        "issue_id": rows[0],
+        "duplicate_card_count": len(rows) - 1,
+        "duplicate_card_ids": list(rows[1:]),
+    }
+
 def _require_session_repo_token(request: Request, repo_key: str, *, scene=None) -> dict:
     from src.kernel.auth_sdk.auth_token import verify_session_token
     from src.kernel.scene_policy import Scene, decide
@@ -3969,10 +4016,10 @@ def _dispatch_release_sre(repo_key: str, issue_number: int, sub_issue_number: in
                           candidate_sha: str, target_env: str, evidence_ref: str,
                           approved_by: "str | int" = "") -> int:
     import json as _json
-    from src.kernel.repo_key import from_repo_key
+    from src.kernel.repo_key import account_from_repo_key, from_repo_key
     from src.domains.runtime.routes.webhook import a2a_endpoint, A2AHandoffBody
     _repository = from_repo_key(repo_key) or repo_key.split(":", 1)[-1]
-    _account = _repository.split("/", 1)[0] if "/" in _repository else ""
+    _account = account_from_repo_key(repo_key) if "/" in _repository else ""
     _context = (f"发布子单 #{sub_issue_number}：源需求 #{issue_number} 已完成 SRE 验收并经用户批准"
                 f"发布到指定环境。候选提交 {candidate_sha}，目标环境 {target_env}，"
                 f"验收证据 {evidence_ref or '（见源需求 SRE 验收事件）'}。"

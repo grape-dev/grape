@@ -134,6 +134,7 @@ services:
       - grape-config:/home/grape/.config
       - grape-cache:/home/grape/.cache
       - grape-local:/home/grape/.local
+      - grape-gradle-cache:/opt/gradle-user-home
     ports:
       - "${GRAPE_WORKER_PUBLISH:-127.0.0.1:38083}:38083"
     tmpfs:
@@ -239,6 +240,7 @@ volumes:
   grape-cache:
   # 引擎在 PATH 里查找 ~/.local/bin，该目录需存在且可写。
   grape-local:
+  grape-gradle-cache:
   # 采集栈的持久化数据。启用 observability profile 时才被创建。
   grape-prometheus:
   grape-loki:

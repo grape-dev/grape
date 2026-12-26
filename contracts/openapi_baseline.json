@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 525,
-  "min_endpoint_count": 472,
+  "endpoint_count": 545,
+  "min_endpoint_count": 490,
   "groups": [
     "a2a",
     "agents",
@@ -9,6 +9,7 @@
     "authz",
     "categories",
     "chat",
+    "context",
     "dashboard",
     "devbox",
     "devstage",
@@ -21,6 +22,7 @@
     "im",
     "issues",
     "knowledge",
+    "latency",
     "obs",
     "org",
     "orgs",
@@ -45,5 +47,5 @@
     "version"
   ],
   "change_reason": "add user-defined observability dashboard and task event endpoints",
-  "source_commit": "39a706a018ba4c254014c75b35d92c8f85370312"
+  "source_commit": "09e3d43b9c"
 }

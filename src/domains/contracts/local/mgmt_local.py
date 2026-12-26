@@ -123,6 +123,21 @@ class MgmtServiceLocal(MgmtService):
         cols = [d[0] for d in c.description] if c.description else []
         return dict(zip(cols, row)) if cols else dict(row)
 
+    def context_ingest_webhook(self, repo_key: str, provider: str, event_header: str,
+                               payload: dict, delivery_id: str = "") -> str:
+        from src.domains.context.wiring import get_service
+        from src.kernel.repo_key import to_repo_key
+
+        if not repo_key or not delivery_id:
+            return ""
+        service = get_service()
+        if not service.resolve_event(event_header, payload):
+            return ""
+        scope = f"repo:{to_repo_key(repo_key)}"
+        if not service.ingest_delivery(scope, provider or "unknown", event_header, payload, delivery_id):
+            return ""
+        return delivery_id
+
     def get_repo_webhook_config(self, repo_key: str) -> dict:
         provider = _provider_of_repo_key(repo_key)
         _, wh_col = _provider_credential_columns(provider)

@@ -176,6 +176,18 @@ def pack_backend(ts):
         print(gate.stdout.strip())
         if gate.stderr.strip():
             print(gate.stderr.strip())
+    shell_dist_app = os.path.join(ROOT, "src", "api", "frontend", "shell-dist", "js", "app.js")
+    if not os.path.isfile(shell_dist_app):
+        print("[FATAL] 缺少 legacy shell js 转译产物: src/api/frontend/shell-dist/js/app.js")
+        print("        （api.js 哨兵在场但 app.js 缺件 = 半套产物，禁止出包；请同源重建）")
+        sys.exit(1)
+    _inline_missing = collect_inline_handler_missing(ROOT)
+    if _inline_missing:
+        print(f"[FATAL] 壳页内联 handler 引用的 app.* 不在 app.js 导出表（{len(_inline_missing)} 项，发布产物错配）：")
+        for item in _inline_missing[:10]:
+            print(f"        {item}")
+        print("        html 与 app.js 产物非同批构建（Issue #5404 形态）：请同源重建"
+              "（cd src/api/frontend/app && npm ci && npm run build）后重试，禁止只发 html。")
         sys.exit(1)
     assert_contracts_ready(ROOT)
     make_subtar_gz(_backend_file_items(), out)

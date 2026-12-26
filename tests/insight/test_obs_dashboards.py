@@ -184,7 +184,7 @@ def test_validate_layout_out_of_bounds(fake_scope):
 
 
 def test_validate_invisible_repo_filter_value(fake_scope):
-    """保存自己不可见 repo 的过滤值 → 400（M4 修复的行为锁）。"""
+    """保存自己不可见 repo 的过滤值 → 422（M4 修复的行为锁）。"""
     lay = json.loads(json.dumps(VALID_LAYOUT))
     lay["components"][0]["binding"]["dims"]["repo"] = "gitcode:secret/priv"
     with pytest.raises(ds.LayoutValidationError) as e:
@@ -342,6 +342,17 @@ def test_crud_and_scope_matrix(fake_scope, mem_db):
     assert again == preset_id
 
 
+def test_repo_member_list_sees_other_created_repo_dashboard(fake_scope, mem_db):
+    """仓库级看板由他人创建时，repo 成员 list 也必须可见（只读）。"""
+    repo_layout = json.loads(json.dumps(VALID_LAYOUT))
+    repo_layout["components"][0]["binding"]["dims"]["repo"] = "gitcode:acme/web"
+    ds.create_dashboard(USER, "仓库看板", "gitcode:acme/web", repo_layout)
+    fake_scope["visible"]["u4"] = ["gitcode:acme/web"]
+    member = {"id": "u4", "username": "carol", "org_id": "o1", "org_role": "member"}
+    rows = ds.list_dashboards(member)
+    assert {d["name"] for d in rows} == {"仓库看板"}
+
+
 def test_name_uniqueness_per_scope(fake_scope, mem_db):
     """同作用域同名拒绝（M8 唯一性，应用层）。"""
     ds.create_dashboard(USER, "dup", "", VALID_LAYOUT)
@@ -422,27 +433,27 @@ def test_task_message_to_agui_events():
     logging.disable(logging.CRITICAL)
     from src.domains.insight.observability import task_events as te
 
-    evs = te._msg_to_events("t_x", "r1", {"seq": 10, "type": "step_start", "content": "Step 1 started"})
+    evs = te._msg_to_events("t_x", {"seq": 10, "type": "step_start", "content": "Step 1 started"})
     assert len(evs) == 1 and evs[0].type == "STEP_STARTED"
     assert "Step 1 started" in evs[0].step_name
 
-    evs = te._msg_to_events("t_x", "r1", {"seq": 11, "type": "text", "content": "hello"})
+    evs = te._msg_to_events("t_x", {"seq": 11, "type": "text", "content": "hello"})
     types = [e.type for e in evs]
     assert types == ["TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_END"]
     assert evs[1].delta == "hello"
 
-    evs = te._msg_to_events("t_x", "r1", {"seq": 12, "type": "tool_use", "tool": "shell",
+    evs = te._msg_to_events("t_x", {"seq": 12, "type": "tool_use", "tool": "shell",
                                            "input_json": '{"cmd": "ls"}', "output": "ok"})
     types = [e.type for e in evs]
     assert types == ["TOOL_CALL_START", "TOOL_CALL_ARGS", "TOOL_CALL_END"]
     assert evs[0].tool_call_name == "shell"
     assert json.loads(evs[1].delta) == {"cmd": "ls"}
 
-    evs = te._msg_to_events("t_x", "r1", {"seq": 13, "type": "error", "content": "boom"})
+    evs = te._msg_to_events("t_x", {"seq": 13, "type": "error", "content": "boom"})
     assert evs[0].type == "RAW" and evs[0].event["kind"] == "error"
 
     # 未知类型 → 空列表（不炸、不静默产事件）
-    assert te._msg_to_events("t_x", "r1", {"seq": 14, "type": "mystery"}) == []
+    assert te._msg_to_events("t_x", {"seq": 14, "type": "mystery"}) == []
 
 
 def test_agui_encoder_frames():
@@ -486,6 +497,16 @@ def test_generate_prompt_covers_visible_catalog(fake_scope, monkeypatch):
     assert "runtimes_online" in block_admin
 
 
+@pytest.fixture
+def generate_env(monkeypatch):
+    monkeypatch.setenv("GRAPE_OBS_DASHBOARD_GENERATE_TIMEOUT_SECONDS", "30")
+    monkeypatch.setenv("GRAPE_OBS_DASHBOARD_GENERATE_MAX_PROMPT_CHARS", "4000")
+    return {
+        "timeout": 30,
+        "max_prompt_chars": 4000,
+    }
+
+
 def test_generate_extract_json_tolerates_noise():
     import logging
     logging.disable(logging.CRITICAL)
@@ -498,7 +519,7 @@ def test_generate_extract_json_tolerates_noise():
         gen._extract_json("前置 [1,2,3] 不是对象")
 
 
-def test_generate_validates_llm_output(fake_scope, monkeypatch):
+def test_generate_validates_llm_output(fake_scope, generate_env, monkeypatch):
     """LLM 输出必须过 validate_layout 同一校验：非法 metric → GenerateError，不落库。"""
     import logging
     logging.disable(logging.CRITICAL)
@@ -511,7 +532,7 @@ def test_generate_validates_llm_output(fake_scope, monkeypatch):
     assert "保存校验" in e.value.reason
 
 
-def test_generate_ok_flow(fake_scope, monkeypatch):
+def test_generate_ok_flow(fake_scope, generate_env, monkeypatch):
     """合法生成 → 返回与 POST body 同形状（name/repo_key/layout 已规范化）。"""
     import logging
     logging.disable(logging.CRITICAL)
@@ -535,7 +556,28 @@ def test_generate_empty_request_rejected():
     assert "需求描述为空" in e.value.reason
 
 
-def test_generate_missing_id_autofilled(fake_scope, monkeypatch):
+def test_generate_missing_config_disabled(fake_scope, monkeypatch):
+    """未配置生成超时/prompt 上限环境变量时显式失败，不使用隐藏默认值。"""
+    import logging
+    logging.disable(logging.CRITICAL)
+    from src.domains.insight.observability import dashboard_generate as gen
+    monkeypatch.delenv("GRAPE_OBS_DASHBOARD_GENERATE_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("GRAPE_OBS_DASHBOARD_GENERATE_MAX_PROMPT_CHARS", raising=False)
+    with pytest.raises(gen.GenerateError) as e:
+        gen.generate_dashboard(USER, "x")
+    assert "GRAPE_OBS_DASHBOARD_GENERATE_TIMEOUT_SECONDS" in e.value.reason
+
+
+def test_generate_prompt_truncates_user_request():
+    import logging
+    logging.disable(logging.CRITICAL)
+    from src.domains.insight.observability import dashboard_generate as gen
+    p = gen._prompt("abcdef", "- metric", 3)
+    assert "【用户需求】abc\n" in p
+    assert "abcd" not in p
+
+
+def test_generate_missing_id_autofilled(fake_scope, generate_env, monkeypatch):
     """LLM 漏 id → 自动补齐后过校验。"""
     import logging
     logging.disable(logging.CRITICAL)
@@ -580,3 +622,175 @@ def test_task_events_store_unavailable_returns_500(monkeypatch):
     app.dependency_overrides[dash_routes.require_org_member] = lambda: USER
     resp = TestClient(app).get("/api/obs/tasks/t1/events")
     assert resp.status_code == 500
+
+# ---------------------------------------------------------------- 任务事件流鉴权矩阵（A9）
+
+def _task_event_test_setup(monkeypatch):
+    """建立最小 runtime/insight 测试数据（任务、runtime、凭据、仓库成员）。"""
+    import logging
+    logging.disable(logging.CRITICAL)
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from src.domains.insight.observability import task_events as te
+    from src.domains.insight.routes import dashboards as dash_routes
+    from src.kernel.session_manager import db, db_lock
+
+    repo_key = "gitcode:4774/demo"
+    prefix = "t4774-%"
+    def _clean():
+        with db_lock:
+            c = db.cursor()
+            c.execute("DELETE FROM agent_tasks WHERE id LIKE ?", (prefix,))
+            c.execute("DELETE FROM agent_runtimes WHERE name LIKE 'b4774-%'")
+            c.execute("DELETE FROM runtime_credentials WHERE name LIKE 'b4774-%'")
+            c.execute("DELETE FROM user_repos WHERE repo_key IN (?, ?)",
+                      (repo_key, "gitcode:4774/other"))
+            c.execute("DELETE FROM managed_repos WHERE repo_key IN (?, ?)",
+                      (repo_key, "gitcode:4774/other"))
+            db.commit()
+
+    _clean()
+    monkeypatch.setenv("GRAPE_OBS_TASK_EVENTS_POLL_SECONDS", "0.01")
+    monkeypatch.setenv("GRAPE_OBS_TASK_EVENTS_IDLE_CLOSE_MINUTES", "1")
+    monkeypatch.setenv("GRAPE_OBS_TASK_EVENTS_MAX_STREAM_MINUTES", "1")
+
+    async def _fake_stream(user, task_id, last_event_id=""):
+        yield "data: ok\n\n"
+
+    monkeypatch.setattr(te, "stream_task_events", _fake_stream)
+    monkeypatch.setattr(te, "ag_ui_available", lambda: True)
+
+    app = FastAPI()
+    app.include_router(dash_routes.router)
+
+    def _client(user):
+        app.dependency_overrides[dash_routes.require_org_member] = lambda: user
+        return TestClient(app)
+
+    def _cred(name, owner_id, owner_name, device_name):
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT INTO runtime_credentials (token_hash, name, device_name, scope, "
+                "owner_name, owner_id, status) VALUES (?,?,?,?,?,?, 'active')",
+                ("h-" + name, name, device_name, "user", owner_name, owner_id))
+            cid = c.lastrowid
+            db.commit()
+            return cid
+
+    def _runtime(name, credential_id):
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT INTO agent_runtimes (credential_id, name, display_name, installed, "
+                "status) VALUES (?,?,?,1,'online')",
+                (credential_id, name, name))
+            rid = c.lastrowid
+            db.commit()
+            return rid
+
+    def _task(task_id, user_id, account, repo_key="gitcode:4774/demo", runtime_id=0):
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT INTO agent_tasks (id, agent_session_id, runtime_id, prompt, status, "
+                "account, user_id, repo_key, agent_type) "
+                "VALUES (?,?,?,?, 'completed', ?,?,?, 'coding')",
+                (task_id, "s-" + task_id, runtime_id, "p", account, user_id, repo_key))
+            db.commit()
+
+    def _repo_member(user_id):
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "INSERT OR IGNORE INTO managed_repos (repo_key, repo_owner, repo_name, full_name) "
+                "VALUES (?,?,?,?)", (repo_key, "4774", "demo", "4774/demo"))
+            c.execute(
+                "INSERT INTO user_repos (repo_key, user_id, is_join, is_admin) "
+                "VALUES (?,?,1,0)", (repo_key, user_id))
+            db.commit()
+
+    return {
+        "repo_key": repo_key,
+        "cleanup": _clean,
+        "client": _client,
+        "cred": _cred,
+        "runtime": _runtime,
+        "task": _task,
+        "repo_member": _repo_member,
+    }
+
+
+class TestTaskEventsAuthMatrix:
+    def test_owner_platform_admin_repo_member_engine_credential_api_key_allowed(
+            self, monkeypatch):
+        env = _task_event_test_setup(monkeypatch)
+        try:
+            env["task"]("t4774-main", "u4774-owner", "owner4774")
+            env["repo_member"]("u4774-member")
+            env["repo_member"]("u4774-apikey")
+            cid = env["cred"]("b4774-engine", "u4774-engine", "engine4774", "dev-4774")
+            rid = env["runtime"]("b4774-runtime", cid)
+            env["task"]("t4774-engine-task", "u4774-owner", "owner4774", runtime_id=rid)
+            env["task"]("t4774-chat", "u4774-owner", "owner4774", repo_key="")
+            env["task"]("t4774-apikey-task", "u4774-owner", "owner4774")
+
+            identities = {
+                "owner": {"id": "u4774-owner", "username": "owner4774"},
+                "platform_admin": {"id": "admin-4774", "token_type": "admin"},
+                "repo_member": {"id": "u4774-member", "username": "member4774"},
+                "engine_credential": {"id": "u4774-engine", "username": "engine4774"},
+                "api_key": {"id": "u4774-apikey", "username": "apikey4774",
+                            "auth_type": "api_key"},
+            }
+            for label, user in identities.items():
+                task_id = "t4774-engine-task" if label == "engine_credential" else (
+                    "t4774-chat" if label == "owner" else "t4774-main")
+                r = env["client"](user).get(f"/api/obs/tasks/{task_id}/events")
+                assert r.status_code == 200, f"{label}: {r.status_code} {r.text}"
+
+            r = env["client"](identities["owner"]).get(
+                "/api/obs/tasks/t4774-chat/events")
+            assert r.status_code == 200, r.text
+        finally:
+            env["cleanup"]()
+
+    def test_non_owner_denied_404_and_api_key_without_repo_grant_denied(
+            self, monkeypatch):
+        env = _task_event_test_setup(monkeypatch)
+        try:
+            env["task"]("t4774-main", "u4774-owner", "owner4774")
+            denied_user = {"id": "u4774-outsider", "username": "outsider4774"}
+            r = env["client"](denied_user).get("/api/obs/tasks/t4774-main/events")
+            assert r.status_code == 404, r.text
+            missing = env["client"](denied_user).get("/api/obs/tasks/t4774-missing/events")
+            assert missing.status_code == 404, missing.text
+
+            apikey_denied = {"id": "u4774-apikey-denied", "username": "apikey_denied4774",
+                             "auth_type": "api_key"}
+            r2 = env["client"](apikey_denied).get("/api/obs/tasks/t4774-main/events")
+            assert r2.status_code == 403, r2.text
+        finally:
+            env["cleanup"]()
+
+    def test_stream_disabled_when_env_config_missing(self, monkeypatch):
+        env = _task_event_test_setup(monkeypatch)
+        try:
+            monkeypatch.delenv("GRAPE_OBS_TASK_EVENTS_POLL_SECONDS", raising=False)
+            env["task"]("t4774-owner", "u4774-owner", "owner4774")
+            user = {"id": "u4774-owner", "username": "owner4774"}
+            r = env["client"](user).get("/api/obs/tasks/t4774-owner/events")
+            assert r.status_code == 503, r.text
+            assert "GRAPE_OBS_TASK_EVENTS_POLL_SECONDS" in r.text
+        finally:
+            env["cleanup"]()
+
+    def test_stream_config_parses_explicit_env(self, monkeypatch):
+        from src.domains.insight.observability import task_events as te
+        monkeypatch.setenv("GRAPE_OBS_TASK_EVENTS_POLL_SECONDS", "0.5")
+        monkeypatch.setenv("GRAPE_OBS_TASK_EVENTS_IDLE_CLOSE_MINUTES", "2")
+        monkeypatch.setenv("GRAPE_OBS_TASK_EVENTS_MAX_STREAM_MINUTES", "3")
+        cfg = te.load_stream_config()
+        assert cfg.poll_seconds == 0.5
+        assert cfg.idle_close_minutes == 2.0
+        assert cfg.max_stream_minutes == 3.0

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from datetime import datetime, timezone
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
@@ -57,14 +58,50 @@ def ag_ui_available() -> bool:
     """ag-ui-protocol 是否可用（路由层据此 501 降级）。"""
     return _AG_UI_AVAILABLE
 
-# B2 数值来源与 rationale（详见设计文档 §5）：
-# POLL_SECONDS=2.0：事件到达延迟与 DB 轮询成本的平衡点——task_messages 由 runtime
-# 写路径毫秒级落库，2s 轮询已满足 AG-UI 流式观感；单流 DB 读上界 = 30 次/分钟 ×
-# MAX_STREAM_MINUTES（120min 硬上限）≈ 3600 次，成本可控。IDLE_CLOSE/MAX_STREAM
-# 数值口径见设计文档 §5。均为 v1 运营默认，可按实测调。
-POLL_SECONDS = 2.0
-IDLE_CLOSE_MINUTES = 15          # 无新消息且任务非运行态 → 关流
-MAX_STREAM_MINUTES = 120         # 硬上限，防挂死
+POLL_SECONDS_ENV = "GRAPE_OBS_TASK_EVENTS_POLL_SECONDS"
+IDLE_CLOSE_MINUTES_ENV = "GRAPE_OBS_TASK_EVENTS_IDLE_CLOSE_MINUTES"
+MAX_STREAM_MINUTES_ENV = "GRAPE_OBS_TASK_EVENTS_MAX_STREAM_MINUTES"
+
+
+class TaskEventsConfigError(Exception):
+    """SSE 流控参数未配置或非法（缺省时端点显式禁用，不使用隐藏默认值）。"""
+
+
+class StreamConfig:
+    def __init__(self, poll_seconds: float, idle_close_minutes: float,
+                 max_stream_minutes: float):
+        self.poll_seconds = poll_seconds
+        self.idle_close_minutes = idle_close_minutes
+        self.max_stream_minutes = max_stream_minutes
+
+
+def _positive_env(name: str, parser):
+    raw = str(os.environ.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        value = parser(raw)
+    except (TypeError, ValueError):
+        raise TaskEventsConfigError(f"{name} must be a positive number")
+    if value <= 0:
+        raise TaskEventsConfigError(f"{name} must be a positive number")
+    return value
+
+
+def load_stream_config() -> StreamConfig:
+    poll = _positive_env(POLL_SECONDS_ENV, float)
+    idle = _positive_env(IDLE_CLOSE_MINUTES_ENV, float)
+    max_stream = _positive_env(MAX_STREAM_MINUTES_ENV, float)
+    missing = [name for name, value in (
+        (POLL_SECONDS_ENV, poll),
+        (IDLE_CLOSE_MINUTES_ENV, idle),
+        (MAX_STREAM_MINUTES_ENV, max_stream),
+    ) if value is None]
+    if missing:
+        raise TaskEventsConfigError(
+            "task event stream disabled: missing configuration "
+            + ", ".join(missing))
+    return StreamConfig(poll, idle, max_stream)
 
 
 def _now_ms() -> int:
@@ -72,24 +109,14 @@ def _now_ms() -> int:
 
 
 def _task_messages_after(task_id: str, after_seq: int, limit: int = 500) -> List[Dict[str, Any]]:
-    """增量拉取 task_messages（runtime 域原语转发，seq 升序）。"""
+    """增量拉取 task_messages（runtime 域原语转发；seq>after_seq 由 SQL 保证升序）。"""
     from src.domains.runtime import public as runtime_public
     try:
         rows = runtime_public.trace_task_steps(task_id, limit, after_seq)
     except Exception as e:
         log.warning(f"obs task events fetch failed task={task_id}: {e}")
         return []
-    out = []
-    for r in rows or []:
-        try:
-            seq = int(r.get("seq") or 0)
-        except Exception as _ne:  # noqa: BLE001 - 坏 seq 行跳过（解析防御，留痕）
-            log.debug(f"obs task events: skip bad seq row task={task_id}: {_ne}")
-            continue
-        if seq > after_seq:
-            out.append(r)
-    out.sort(key=lambda r: int(r.get("seq") or 0))
-    return out
+    return list(rows or [])
 
 
 class TaskEventsStoreUnavailable(Exception):
@@ -111,14 +138,22 @@ def _task_row(task_id: str) -> Optional[Dict[str, Any]]:
 
 
 def assert_task_visible(user: Dict[str, Any], task_id: str) -> Dict[str, Any]:
-    """授权语义：任务详情同权。不可见/不存在 → 抛 TaskNotVisible（路由层 404）。"""
-    from src.domains.insight.observability.overview import visible_repo_keys
+    """授权语义：复用 runtime 统一任务访问判定（任务详情同权）。
+
+    不可见/不存在 → TaskNotVisible（路由层 404）；API Key 仓库范围等 403
+    由 runtime 既有 check_repo_access 原样透出；存储故障保持 500 语义。
+    """
+    from fastapi import HTTPException
+    from src.domains.runtime import public as runtime_public
     row = _task_row(task_id)
     if not row:
         raise TaskNotVisible(task_id)
-    rk = row.get("repo_key") or ""
-    if rk not in set(visible_repo_keys(user)):
-        raise TaskNotVisible(task_id)
+    try:
+        runtime_public.ensure_task_user_access(task_id, user)
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            raise TaskNotVisible(task_id)
+        raise
     return row
 
 
@@ -129,7 +164,7 @@ class TaskNotVisible(Exception):
 _TERMINAL_STATUSES = {"completed", "failed", "cancelled", "timeout"}
 
 
-def _msg_to_events(task_id: str, run_id: str, msg: Dict[str, Any]) -> List[Any]:
+def _msg_to_events(task_id: str, msg: Dict[str, Any]) -> List[Any]:
     """一条 task_messages 行 → 0..n 个 AG-UI 事件。"""
     mtype = str(msg.get("type") or "")
     seq = int(msg.get("seq") or 0)
@@ -175,7 +210,8 @@ async def stream_task_events(user: Dict[str, Any], task_id: str,
 
     last_event_id：客户端断线重连时传上一个 seq，从其后继续。
     """
-    task_row = assert_task_visible(user, task_id)
+    assert_task_visible(user, task_id)
+    cfg = load_stream_config()
     encoder = EventEncoder(accept="text/event-stream")
     run_id = task_id
 
@@ -195,20 +231,20 @@ async def stream_task_events(user: Dict[str, Any], task_id: str,
 
     while not finished:
         # CS3-08：时长/空闲上限统一在循环顶部判定——
-        # 有消息持续流入时也必须检查，SSE 不得超过 120 分钟硬上限。
-        if time.monotonic() - started > MAX_STREAM_MINUTES * 60:
-            log.info(f"obs task events: {task_id} hit MAX_STREAM_MINUTES "
-                      f"{MAX_STREAM_MINUTES}, closing stream")
+        # 有消息持续流入时也必须检查，SSE 不得超过配置的流时长上限。
+        if time.monotonic() - started > cfg.max_stream_minutes * 60:
+            log.info(f"obs task events: {task_id} hit {MAX_STREAM_MINUTES_ENV} "
+                      f"{cfg.max_stream_minutes}, closing stream")
             break
-        if time.monotonic() - idle_since > IDLE_CLOSE_MINUTES * 60:
-            log.info(f"obs task events: {task_id} idle {IDLE_CLOSE_MINUTES}min "
+        if time.monotonic() - idle_since > cfg.idle_close_minutes * 60:
+            log.info(f"obs task events: {task_id} idle {cfg.idle_close_minutes}min "
                       f"and not running, closing stream")
             break
         msgs = _task_messages_after(task_id, last_seq_sent)
         if msgs:
             idle_since = time.monotonic()
             for m in msgs:
-                for ev in _msg_to_events(task_id, run_id, m):
+                for ev in _msg_to_events(task_id, m):
                     frame = encoder.encode(ev)
                     yield frame
                 last_seq_sent = max(last_seq_sent, int(m.get("seq") or 0))
@@ -220,17 +256,17 @@ async def stream_task_events(user: Dict[str, Any], task_id: str,
             status = str((row or {}).get("status") or "").lower()
             if status in _TERMINAL_STATUSES:
                 # 终态且无新消息 → 再确认一轮（收尾消息可能延迟落库）后关流
-                await asyncio.sleep(POLL_SECONDS)
+                await asyncio.sleep(cfg.poll_seconds)
                 tail = _task_messages_after(task_id, last_seq_sent)
                 if tail:
                     for m in tail:
-                        for ev in _msg_to_events(task_id, run_id, m):
+                        for ev in _msg_to_events(task_id, m):
                             yield encoder.encode(ev)
                         last_seq_sent = max(last_seq_sent, int(m.get("seq") or 0))
                 finished = True
                 break
         if not finished:
-            await asyncio.sleep(POLL_SECONDS)
+            await asyncio.sleep(cfg.poll_seconds)
 
     status = ""
     try:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import threading
 from typing import Any, Dict, Optional, Tuple
 
 TRIGGER_UPDATE_TASK_STATUS = "update_task_status"
@@ -394,3 +395,39 @@ def fetch_display_meta(cursor, seqs, result_by_seq: Optional[Dict[Any, str]] = N
 def record_compensation(*, agent_type: str, scene_id: str, triggered_by: str,
                         task_status: str) -> None:
     return None
+
+
+_detailed_terminal_lock = threading.Lock()
+_detailed_terminal_tasks: Dict[str, int] = {}
+
+
+def detailed_terminal_begin(task_id: str) -> bool:
+    """登记「该 task 的详写终态正在本进程提交中」。
+
+    返回是否登记成功（空 task_id 恒 False，调用方据此跳过配对的 end）。
+    """
+    if not task_id:
+        return False
+    with _detailed_terminal_lock:
+        _detailed_terminal_tasks[task_id] = _detailed_terminal_tasks.get(task_id, 0) + 1
+    return True
+
+
+def detailed_terminal_end(task_id: str) -> None:
+    """撤销登记（与 begin 严格配对；嵌套时计数递减，减到 0 才清除）。"""
+    if not task_id:
+        return
+    with _detailed_terminal_lock:
+        _n = _detailed_terminal_tasks.get(task_id, 0) - 1
+        if _n > 0:
+            _detailed_terminal_tasks[task_id] = _n
+        else:
+            _detailed_terminal_tasks.pop(task_id, None)
+
+
+def is_detailed_terminal_in_progress(task_id: str) -> bool:
+    """该 task 的详写终态是否正在本进程提交中（无标记/空 task_id 恒 False）。"""
+    if not task_id:
+        return False
+    with _detailed_terminal_lock:
+        return _detailed_terminal_tasks.get(task_id, 0) > 0

@@ -1,3 +1,56 @@
+"""db_lock 排障：可安装指标 + 持有者/等待者跟踪（kernel 层，零域依赖）。
+
+背景（2026-11-23 现网卡顿排查）：mgmt 进程用一把进程级 ``threading.RLock``
+（``src/kernel/session_manager.py: db_lock``）串起所有数据库访问。某条重查询在
+``with db_lock:`` 里跑 100s 时，同进程其它请求全部排队，日志里只能看到「所有请求
+同一秒结束」，看不出是谁拿住了锁——因为锁本身的等待/持有完全没埋点。
+
+本模块提供：
+1. ``TrackedRLock``：行为与 ``threading.RLock`` 一致（可重入、支持 with / acquire(timeout)），
+   额外记录等待时长、持有时长、当前等待者数、当前持有者。
+2. Prometheus 收集器（由 insight 域的 registry 调 ``install(registry)`` 注入，口径与
+   ``src/kernel/gsb/metrics.py`` / ``src/kernel/org_metrics.py`` 一致）：
+      grape_db_lock_wait_seconds{owner}   Histogram  等锁时长
+      grape_db_lock_hold_seconds{owner}   Histogram  持锁时长
+      grape_db_lock_waiters               Gauge      当前等锁线程数
+      grape_db_lock_holder{owner}         Gauge      当前持锁者（1=持有中，0=已释放）
+      grape_db_lock_holds_total{owner}    Counter    持锁次数
+   ``owner`` = 请求路径归一化（数字/uuid 段 → {id}）或后台线程名，基数有界。
+3. 慢等待 / 慢持有日志（默认阈值 2s，可用 DB_LOCK_SLOW_WAIT_S / DB_LOCK_SLOW_HOLD_S 调）：
+   ``db_lock slow wait`` 由等待者打印，带 holder 的 owner/request_id；
+   ``db_lock slow hold`` 由持有者在释放时打印。两条日志都进 Loki，可按
+   ``db_lock``/``holder`` 直接检索到「谁把后续请求挡住了」。
+4. **持有中看门狗**（Issue #4295）：后台守护线程按 1s 周期读 ``snapshot()``，
+   某 owner 持有超过 ``DB_LOCK_WATCHDOG_HOLD_S``（默认 5s）时**当场**打 ERROR 并
+   dump 持锁线程栈（同 owner 60s 内只打一次）。慢持有日志只在 release 后才出现，
+   100s 级的持有过去只能事后回看；看门狗让最长持有者当场可定位。
+   看门狗随 ``session_manager`` 导入就位，并通过 ``os.register_at_fork`` 在每个
+   fork 子进程里复位状态并重启（gunicorn ``--preload`` 形态下 worker 也有看门狗）。
+   另可在 ``DB_LOCK_LEAK_AUTO_RESET=1`` 时对「持有线程已退出」的泄漏锁重建底层
+   RLock（默认关；重建只对后续 acquire 生效，已阻塞在旧锁上的等待者仍等自身超时）。
+5. **有界等锁**（Issue #4295）：``TrackedRLock.acquire()`` 在``前台请求``上下文
+   （``path_var`` 非空，即正在服务一个 HTTP 请求）里改用 ``DB_LOCK_ACQUIRE_TIMEOUT_S``
+   （默认 5s，0=关闭→回退无界等锁）作为等待预算；预算耗尽抛
+   ``LockAcquireTimeout``，由 API 层映射成 **503 + Retry-After**（区别于「上游 VCS
+   故障」的 502）。后台线程/批处理与域锁无请求预算，改用
+   ``DB_LOCK_BG_ACQUIRE_TIMEOUT_S``（默认 300s，<=0 关闭）作为等待上限；前台显式
+   ``foreground_lock_budget(0)`` 或 ``DB_LOCK_ACQUIRE_TIMEOUT_S=0`` 时全局 db_lock
+   保持无界等锁，域锁始终受该后台上限约束。
+   故障」的 502）。后台线程/批处理无请求上下文 → 保持无界，语义不变。
+6. **锁序护栏与死锁归因**（Issue #6711）：带 ``name`` 的锁分「全局 session 锁 /
+   域 owner 锁」两族，acquire 时检测跨族嵌套（ABBA 死锁的前置形态）→ 指标 +
+   WARNING（``DB_LOCK_ORDER_STRICT=1`` 时抛 ``LockOrderViolation``，供断言测试）；
+   持有记录按锁实例区分（``_STATE.locks``），阻塞中的 acquire 登记 ``_WAITING``，
+   看门狗据此区分「持有者/等待者/残留记录」并在 wait-for 图成环时报
+   ``db_lock deadlock`` ERROR（参与方 + 各自持有/等待的锁名）。
+
+   ⚠️ **派生任务的预算约定**（#2205 复审）：``asyncio.Task`` 创建时复制当前
+   ContextVars，请求线程里 ``create_task``/``run_coroutine_threadsafe`` 派生出去的后台
+   协程会继承 ``path_var`` 而拿到同一份预算——它们不会有 503 兜底（响应早已发出），
+   超预算就是**静默失败**。凡派生协程一律在任务内显式声明预算：
+   ``with foreground_lock_budget(0): await payload``（见
+   ``src/domains/runtime/issues_center.py::_notify_without_foreground_budget``）。
+"""
 from __future__ import annotations
 
 import contextlib
@@ -24,6 +77,8 @@ _TIMEOUTS: Any = None
 _WATCHDOG_HITS_METRIC: Any = None
 _HOLD_MAX_HITS: Any = None
 _COMPLETE_RETRIES: Any = None
+_ORDER_VIOLATIONS: Any = None
+_DEADLOCK_METRIC: Any = None
 
 HOLD_MAX_ENV = "DB_LOCK_HOLD_MAX_S"
 
@@ -34,6 +89,7 @@ _SLOW_HOLD_S = float(os.environ.get("DB_LOCK_SLOW_HOLD_S", "2.0") or 2.0)
 
 
 def hold_max_s() -> float:
+    """持锁上限（秒，``DB_LOCK_HOLD_MAX_S``，默认 5；<=0 关闭）。调用时现读。"""
     return _env_float(HOLD_MAX_ENV, 5.0)
 
 
@@ -45,10 +101,12 @@ _LEAK_CONFIRM_DEFAULT_S = 30.0
 
 
 def bg_acquire_timeout_s() -> float:
+    """后台/域锁等锁上限（秒，``DB_LOCK_BG_ACQUIRE_TIMEOUT_S``；<=0 关闭）。"""
     return _env_float(BG_ACQUIRE_TIMEOUT_ENV, _BG_ACQUIRE_TIMEOUT_DEFAULT_S)
 
 
 def leak_auto_reset_enabled() -> bool:
+    """看门狗是否自动重建泄漏锁（``DB_LOCK_LEAK_AUTO_RESET``，默认关）。"""
     raw = str(os.environ.get(LEAK_AUTO_RESET_ENV, "0") or "0").strip().lower()
     return raw in ("1", "true", "on", "yes")
 
@@ -62,6 +120,11 @@ _BG_OWNER: contextvars.ContextVar = contextvars.ContextVar("db_lock_bg_owner", d
 
 @contextlib.contextmanager
 def background_owner(job: str, slot: Any = 0):
+    """标注这段后台调用的 db_lock 持有者名（Issue #4458）。
+
+    ``asyncio.to_thread`` / ``run_in_executor`` 会复制当前 ContextVar，因此把本
+    上下文包在 ``await`` 外侧即可让工作线程里的 ``_owner_key`` 拿到任务名。
+    """
     name = f"bg:{(str(job) or 'job').strip()[:40]}#{slot}"
     tok = _BG_OWNER.set(name)
     try:
@@ -71,6 +134,7 @@ def background_owner(job: str, slot: Any = 0):
 
 
 def owner_kind(owner: str) -> str:
+    """owner 归类：``bg`` 后台任务 / ``fg`` 前台请求（Issue #4458 告警维度）。"""
     return "bg" if str(owner or "").startswith("bg:") else "fg"
 
 
@@ -89,6 +153,7 @@ _TIMEOUT_REPORTED_LOCK = threading.Lock()
 
 
 def _env_float(name: str, default: float) -> float:
+    """读浮点 env（缺失/非法 → default）。调用时读，不接受 import 期快照。"""
     try:
         raw = os.environ.get(name, "")
         return float(raw) if str(raw).strip() != "" else float(default)
@@ -97,6 +162,12 @@ def _env_float(name: str, default: float) -> float:
 
 
 class LockAcquireTimeout(RuntimeError):
+    """前台请求等 db_lock 超出预算（Issue #4295）。
+
+    与"上游 VCS 故障"（502）语义分离：这是**本进程内**锁等待超时，请求可重试，
+    API 层统一映射 503 + ``Retry-After``。由 ``TrackedRLock.__enter__``/``acquire``
+    在预算耗尽时抛出——抛出点在进入临界区**之前**，所以不存在"没拿到锁却执行了 DB 写"。
+    """
 
     def __init__(self, timeout: float, waited: float, holder: str = "-", owner: str = "-") -> None:
         self.timeout = float(timeout)
@@ -106,6 +177,84 @@ class LockAcquireTimeout(RuntimeError):
         super().__init__(
             f"db_lock acquire timed out after {self.timeout:.2f}s "
             f"(waited {self.waited:.2f}s, holder={self.holder}, waiter={self.owner})")
+
+
+class LockOrderViolation(RuntimeError):
+    """全局 session 锁与域 owner 锁互相嵌套（Issue #6711 锁序护栏）。
+
+    生产默认只记指标 + WARNING；``DB_LOCK_ORDER_STRICT=1``（断言测试）时在
+    acquire 处直接抛出，进入临界区之前失败，不产生半途写。
+    """
+
+
+ORDER_STRICT_ENV = "DB_LOCK_ORDER_STRICT"
+ORDER_DEDUP_ENV = "DB_LOCK_ORDER_DEDUP_S"
+_ORDER_REPORTED: dict[str, float] = {}
+_ORDER_REPORTED_LOCK = threading.Lock()
+
+_WAITING: dict[int, dict] = {}
+_WAITING_GUARD = threading.Lock()
+_DEADLOCK_REPORTED: dict[str, float] = {}
+_DEADLOCK_REPORTED_LOCK = threading.Lock()
+
+
+def _report_order_violation(held_name: str, acquiring_name: str) -> None:
+    """嵌套被检测到：指标 + 去重 WARNING；strict 模式抛 LockOrderViolation。"""
+    if _ORDER_VIOLATIONS is not None:
+        try:
+            _ORDER_VIOLATIONS.labels(**{"from": held_name, "to": acquiring_name}).inc()
+        except Exception as _me:
+            _dbg.debug("db_lock order metric failed: %s", _me)
+    now = time.perf_counter()
+    dedup_s = _env_float(ORDER_DEDUP_ENV, 60.0)
+    pair = f"{held_name}->{acquiring_name}"
+    emit = False
+    with _ORDER_REPORTED_LOCK:
+        last = _ORDER_REPORTED.get(pair)
+        emit = dedup_s <= 0 or last is None or (now - last) >= dedup_s
+        if emit:
+            _ORDER_REPORTED[pair] = now
+        stale = [k for k, ts in _ORDER_REPORTED.items()
+                if (now - ts) >= max(dedup_s, 60.0)]
+        for key in stale:
+            _ORDER_REPORTED.pop(key, None)
+    if emit:
+        try:
+            _log().warning(
+                "db_lock order violation: holding %s while acquiring %s "
+                "(global/domain nesting is a deadlock hazard, Issue #6711)",
+                held_name, acquiring_name,
+                extra={"db_lock_order_from": held_name, "db_lock_order_to": acquiring_name},
+            )
+        except Exception as _le:
+            _dbg.debug("db_lock order log failed: %s", _le)
+    if os.environ.get(ORDER_STRICT_ENV, "") == "1":
+        raise LockOrderViolation(
+            f"db_lock order violation: holding {held_name} while acquiring {acquiring_name}")
+
+
+def _order_guard(lock: "TrackedRLock") -> None:
+    """acquire 前检查本线程已持有的另一族锁（Issue #6711 锁序断言点）。"""
+    kind = getattr(lock, "_kind", "")
+    if not kind:
+        return
+    tid = threading.get_ident()
+    foreign: list[str] = []
+    with _STATE_GUARD:
+        st = _STATE.get(tid)
+        if not st:
+            return
+        for held in (st.get("locks") or []):
+            held_kind = getattr(held, "_kind", "")
+            if held_kind and held_kind != kind and held is not lock:
+                foreign.append(held._name or held_kind)
+    for name in foreign:
+        _report_order_violation(name, lock._name or kind)
+
+
+def _waiting_snapshot() -> dict[int, dict]:
+    with _WAITING_GUARD:
+        return dict(_WAITING)
 
 
 def _request_path() -> str:
@@ -121,6 +270,14 @@ _BUDGET_OVERRIDE: contextvars.ContextVar = contextvars.ContextVar(
 
 
 def acquire_budget_s() -> float:
+    """当前线程的等锁预算（秒）；0 = 无界等锁（旧语义）。
+
+    只有**HTTP 请求线程**（``path_var`` 非空，由 ``src/api/server_common.py`` 对所有
+    HTTP 请求设置，含内部触发的长任务端点）受预算约束：后台 sweeper / refresh /
+    批处理没有请求上下文，保持原来的无界行为，避免把长任务打成 503。
+    ``foreground_lock_budget()`` 可显式覆盖（测试/无请求上下文的前台入口），
+    传 0 即在该段内**关闭**预算（区分 None=继承 与 0=关闭）。
+    """
     override = _BUDGET_OVERRIDE.get()
     if override is not None:
         return max(0.0, float(override))
@@ -132,6 +289,14 @@ def acquire_budget_s() -> float:
 
 @contextlib.contextmanager
 def foreground_lock_budget(seconds: float | None = None):
+    """显式声明"这段代码属于前台路径"（无请求上下文的线程里也可用）。
+
+    - ``seconds=None``（默认）：继承当前预算，不做覆盖；
+    - 正数：在本段内用该预算；
+    - ``0``：在本段内关闭预算（长任务端点里包一层即可豁免 5s 上限）。
+
+    仅用于测试与极少数无 path_var 的前台入口；常规 HTTP 请求靠 ``path_var`` 自动判定。
+    """
     if seconds is None:
         yield acquire_budget_s()
         return
@@ -144,6 +309,14 @@ def foreground_lock_budget(seconds: float | None = None):
 
 
 def _bg_budget_allowed(lock: "TrackedRLock") -> bool:
+    """该次 acquire 是否套用后台有界等锁上限（``DB_LOCK_BG_ACQUIRE_TIMEOUT_S``）。
+
+    前台显式关闭预算（``foreground_lock_budget(0)``）与全局关闭有界等锁
+    （``DB_LOCK_ACQUIRE_TIMEOUT_S<=0``）必须保持 spec 的「无界等锁」契约：
+    - 域锁（``bound_in_request=False``）始终属于后台有界范围，不受前台预算豁免；
+    - 全局 db_lock（``bound_in_request=True``）只在真正无请求上下文的后台线程套用；
+      如果进入无界分支且存在预算覆盖，只可能是显式 <=0 关闭；env<=0 则是全局关闭。
+    """
     if not lock._bound_in_request:
         return True
     if _BUDGET_OVERRIDE.get() is not None:
@@ -154,10 +327,19 @@ def _bg_budget_allowed(lock: "TrackedRLock") -> bool:
 
 
 def _complete_retry_state() -> dict | None:
+    """当前请求的收口锁预算状态（无则 None）。"""
     return _COMPLETE_RETRY_BUDGET_OVERRIDE.get()
 
 
 def complete_retry_budget_s() -> float:
+    """``tasks complete`` 收口路径当前请求**剩余**的锁等待预算（秒）；0 = 未启用/已耗尽。
+
+    预算由 ``complete_lock_retry()`` 在入口处解析（env
+    ``DB_LOCK_COMPLETE_RETRY_BUDGET_S``，默认 30）后写入请求级状态；本函数只读该
+    状态，**不在调用时重读 env**。计入预算的是本请求各次 acquire 的实际等锁耗时
+    （``consumed``），退避 sleep 不计。返回的是**整请求剩余额度**，因此后续 acquire
+    共享同一预算，不会各段叠加。
+    """
     state = _COMPLETE_RETRY_BUDGET_OVERRIDE.get()
     if not state:
         return 0.0
@@ -166,6 +348,11 @@ def complete_retry_budget_s() -> float:
 
 
 def _complete_attempt_budget(state: dict | None, budget: float) -> float:
+    """本次 acquire 可用的等锁超时：单次预算 / 请求剩余额度 / 绝对截止三者取小。
+
+    请求额度耗尽（返回 0）时调用方仍会做一次非阻塞尝试：锁恰好空闲就成功，否则
+    立即失败，避免为已耗尽的请求再等一整个单次预算。
+    """
     if not state:
         return float(budget)
     rem = float(state.get("budget") or 0.0) - float(state.get("consumed") or 0.0)
@@ -178,6 +365,13 @@ def _complete_attempt_budget(state: dict | None, budget: float) -> float:
 
 @contextlib.contextmanager
 def complete_lock_retry(seconds: float | None = None):
+    """在 ``tasks complete`` 收口路径内启用锁等待有界退避重试（Issue #5439）。
+
+    ``seconds=None``：使用 env 预算（默认 30s，只计实际等锁时长，不含退避 sleep）；
+    正数：显式预算；``0``：关闭。预算为**整个请求共享**（``consumed`` 累计），并附
+    绝对截止 ``deadline = 入口时刻 + budget + Σ退避档``，使总耗时与 acquire 次数无关。
+    重试由 ``TrackedRLock.acquire`` 在剩余预算耗尽前执行，不重放业务分支。
+    """
     budget = (_env_float(COMPLETE_RETRY_BUDGET_ENV, _COMPLETE_RETRY_BUDGET_DEFAULT_S)
               if seconds is None else max(0.0, float(seconds)))
     state = {
@@ -205,6 +399,18 @@ _STACK_FRAMES = 12
 
 
 def _report_fork_under_lock() -> None:
+    """fork 发生在他人持锁期间：清状态**之前**先留一条证据（Issue #4295 复审 Optional）。
+
+    边界：本模块只复位**埋点状态**，不重建 ``TrackedRLock._lock``——那把 RLock 的持有
+    线程在子进程里已不存在，子进程首次 db_lock 访问可能永久阻塞。若直接把 ``_STATE``
+    清空，刚重启的看门狗看不到任何条目，这种死锁比改造前更不可见；因此清空前把继承
+    到的持有者打一条 ERROR，留下 fork-under-lock 的现场（owner#rid）。实例级
+    ``_hold_tid`` 保留，使 ``DB_LOCK_LEAK_AUTO_RESET=1`` 时看门狗能识别为
+    ``owner_thread_dead`` 并按后续 acquire 重建底层锁。
+
+    这里直接读 ``_STATE`` 而**不取** ``_STATE_GUARD``：fork 瞬间这把内部小锁可能正被
+    （子进程里已不存在的）线程持有，取它就是死锁；子进程单线程，读字典是安全的。
+    """
     try:
         holders = [f"{v.get('owner')}#{v.get('rid')}" for v in _STATE.values()
                    if v.get("depth", 0) > 0]
@@ -226,8 +432,21 @@ def _report_fork_under_lock() -> None:
 
 
 def reset_after_fork() -> None:
+    """fork 子进程复位（线程不跨 fork，父进程的线程对象/持锁状态在子进程里全是死对象）。
+
+    不清理会有两个后果：``snapshot()`` 报出没有对应线程的幽灵持有者；看门狗周期
+    线程对象仍指向父进程那个已消失的线程，``watchdog_running()``/``start_watchdog()``
+    的幂等判断失真，子进程静默无看门狗。守护锁也一并重建——fork 时若有线程正持有
+    这把内部小锁，子进程里将永远无法再获取。
+
+    **不立即复位底层 ``TrackedRLock._lock``**（边界）：它不属于埋点状态，fork 复位
+    本身不替换调用方已注入的锁对象。fork-under-lock 的现场由 ``_report_fork_under_lock``
+    先记 ERROR；实例级持有标记保留，``DB_LOCK_LEAK_AUTO_RESET=1`` 时由看门狗按
+    ``owner_thread_dead`` 重建。
+    """
     global _STATE_GUARD, _CHILD_CACHE, _WATCHDOG_THREAD, _WATCHDOG_START_LOCK
     global _WATCHDOG_REPORTED_LOCK, _TIMEOUT_REPORTED_LOCK
+    global _WAITING_GUARD, _ORDER_REPORTED_LOCK, _DEADLOCK_REPORTED_LOCK
     _report_fork_under_lock()
     _STATE.clear()
     _CHILD_CACHE = {}
@@ -236,6 +455,12 @@ def reset_after_fork() -> None:
     _TIMEOUT_REPORTED_LOCK = threading.Lock()
     _WATCHDOG_REPORTED.clear()
     _WATCHDOG_REPORTED_LOCK = threading.Lock()
+    _WAITING.clear()
+    _WAITING_GUARD = threading.Lock()
+    _ORDER_REPORTED.clear()
+    _ORDER_REPORTED_LOCK = threading.Lock()
+    _DEADLOCK_REPORTED.clear()
+    _DEADLOCK_REPORTED_LOCK = threading.Lock()
     _WATCHDOG_STOP.clear()
     _WATCHDOG_THREAD = None
     _WATCHDOG_START_LOCK = threading.Lock()
@@ -264,6 +489,7 @@ _UUID_SEG_RE = re.compile(
 
 
 def _normalize_path(path: str) -> str:
+    """把路径里的 id 段（纯数字 / 长 hex / uuid）换成 {id}，保证标签基数有界。"""
     out = []
     for seg in path.split("/"):
         if seg and (_UUID_SEG_RE.fullmatch(seg) or _HEX_SEG_RE.fullmatch(seg)
@@ -275,7 +501,14 @@ def _normalize_path(path: str) -> str:
 
 
 def install(registry: Any) -> None:
+    """把 db_lock 指标注册到 prometheus_client CollectorRegistry（幂等）。
+
+    同一 registry 重复调用保持幂等；换一个 registry（测试里常见）则重新绑定各
+    collector 并清空 `_CHILD_CACHE` —— 缓存的子 metric 属于上一个 registry，不清空
+    会让新 registry 永远读到 0。生产只有一份 registry，行为不受影响。
+    """
     global _WAIT, _HOLD, _WAITERS, _HOLDER, _HOLDS, _TIMEOUTS, _WATCHDOG_HITS_METRIC, _HOLD_MAX_HITS, _COMPLETE_RETRIES
+    global _ORDER_VIOLATIONS, _DEADLOCK_METRIC
     from prometheus_client import Counter, Gauge, Histogram
 
     try:
@@ -332,12 +565,24 @@ def install(registry: Any) -> None:
             ["owner"],
             registry=registry,
         )
+        _ORDER_VIOLATIONS = Counter(
+            "grape_db_lock_order_violations_total",
+            "db_lock acquisitions nested across the global/domain lock boundary (Issue #6711).",
+            ["from", "to"],
+            registry=registry,
+        )
+        _DEADLOCK_METRIC = Counter(
+            "grape_db_lock_deadlock_total",
+            "db_lock wait-for cycles detected by the watchdog (Issue #6711).",
+            registry=registry,
+        )
     except ValueError:
         return None
     _CHILD_CACHE.clear()
 
 
 def _owner_key() -> str:
+    """当前线程的 owner 标签：请求路径归一化 > 显式后台任务名 > 后台线程名。基数有界。"""
     try:
         from src.kernel.config import path_var
         p = path_var.get() or ""
@@ -368,15 +613,39 @@ def _log():
     return log
 
 
-def _current_holder_desc() -> str:
+def _current_holder_desc(lock: Any = None) -> str:
+    """当前持锁者描述（owner#rid），无则 '-'。
+
+    ``lock`` 给定时只认**这把锁**的持有者：等另一把锁的线程不再被算作本锁的
+    持有者，慢等待/超时日志里的 holder 归因不失真（Issue #6711）。
+    """
     with _STATE_GUARD:
         for st in _STATE.values():
-            if st.get("depth", 0) > 0:
-                return f"{st.get('owner')}#{st.get('rid')}"
+            if st.get("depth", 0) <= 0:
+                continue
+            if lock is not None:
+                locks = st.get("locks")
+                if isinstance(locks, list) and locks:
+                    try:
+                        idx = len(locks) - 1 - locks[::-1].index(lock)
+                        owners = st.get("owners")
+                        owner = (owners[idx] if isinstance(owners, list)
+                                and idx < len(owners) else st.get("owner"))
+                        return f"{owner}#{st.get('rid')}"
+                    except ValueError:
+                        _dbg.debug("suppressed exception")
+                        continue
+                else:
+                    continue
+            return f"{st.get('owner')}#{st.get('rid')}"
     return "-"
 
 
 def over_hold_budget(now: float | None = None) -> bool:
+    """当前线程是否已持有 db_lock 超过 ``DB_LOCK_HOLD_MAX_S``（Issue #4366）。
+
+    供「幂等追加写」在临界区内判断是否降级为无锁短事务。只读快照，不取锁、不 kill。
+    """
     limit = hold_max_s()
     if limit <= 0:
         return False
@@ -389,12 +658,31 @@ def over_hold_budget(now: float | None = None) -> bool:
         return (now - float(st.get("since") or now)) >= limit
 
 
+def _holder_tids_of_lock(lock: Any) -> list[int]:
+    """持有 ``lock`` 的线程 tid 列表（wait-for 图的持有侧，Issue #6711）。"""
+    out: list[int] = []
+    with _STATE_GUARD:
+        for tid, st in _STATE.items():
+            locks = st.get("locks")
+            if isinstance(locks, list) and any(l is lock for l in locks):
+                out.append(tid)
+    return out
+
+
 class TrackedRLock:
+    """threading.RLock 的埋点替身：接口兼容，额外记录等待/持有并打慢日志。"""
 
     __slots__ = ("_lock", "_bound_in_request", "_hold_tid", "_hold_depth",
-                 "_hold_since", "_wait_since", "__weakref__")
+                 "_hold_since", "_wait_since", "_name", "_kind", "__weakref__")
 
-    def __init__(self, bound_in_request: bool = False) -> None:
+    def __init__(self, bound_in_request: bool = False, name: str = "") -> None:
+        """``bound_in_request=True`` = 前台请求里改用有界等锁（Issue #4295）。
+
+        只给**进程级全局 db_lock** 打开：它是把整个进程 DB 访问串起来的单点，无界等待
+        会演成 99.9s 持有 → 502。域级 owner_lock 是跨域写的短临界区，保持旧语义。
+        ``name``（"session" / "domain:<dom>"）声明锁族身份，锁序护栏与看门狗
+        归因据此区分全局锁与域锁（Issue #6711）；缺省为无名锁，不参与断言。
+        """
         self._lock = threading.RLock()
         self._bound_in_request = bool(bound_in_request)
         self._hold_tid: int | None = None
@@ -403,12 +691,24 @@ class TrackedRLock:
         self._wait_since: dict[int, float] = {}
         with _STATE_GUARD:
             _INSTANCES.add(self)
+        self._name = str(name or "")
+        if self._name == "session":
+            self._kind = "global"
+        elif self._name.startswith("domain:"):
+            self._kind = "domain"
+        else:
+            self._kind = ""
 
 
     def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        _order_guard(self)
         t0 = time.perf_counter()
         tid = threading.get_ident()
-        holder_before = _current_holder_desc()
+        holder_before = _current_holder_desc(self)
+        tid = threading.get_ident()
+        with _WAITING_GUARD:
+            _WAITING[tid] = {"lock": self, "lock_name": self._name,
+                             "owner": _owner_key(), "since": time.perf_counter()}
         bounded = bool(timeout is None or timeout < 0)
         budget = (acquire_budget_s()
                   if (bounded and blocking and self._bound_in_request) else 0.0)
@@ -461,6 +761,8 @@ class TrackedRLock:
         finally:
             with _STATE_GUARD:
                 self._wait_since.pop(tid, None)
+            with _WAITING_GUARD:
+                _WAITING.pop(tid, None)
             if _WAITERS is not None:
                 _WAITERS.dec()
         waited = time.perf_counter() - t0
@@ -471,7 +773,7 @@ class TrackedRLock:
                 try:
                     self._lock.release()
                 except Exception:
-                    pass
+                    _dbg.debug("suppressed: %s", sys.exc_info()[1])
                 raise
             with _STATE_GUARD:
                 if self._hold_depth == 0:
@@ -509,15 +811,29 @@ class TrackedRLock:
 
     def _on_acquired(self, waited: float, holder_before: str = "-") -> None:
         tid = threading.get_ident()
+        owner = _owner_key()
         first = False
         with _STATE_GUARD:
             st = _STATE.get(tid)
             if st is None:
-                st = {"owner": _owner_key(), "rid": _request_id(), "tid": tid,
-                      "since": time.perf_counter(), "depth": 0}
+                st = {"owner": owner, "rid": _request_id(), "tid": tid,
+                      "since": time.perf_counter(), "depth": 0,
+                      "thread": threading.current_thread(),
+                      "locks": [], "owners": []}
                 _STATE[tid] = st
-            st["depth"] += 1
-            first = st["depth"] == 1
+            locks = st.get("locks")
+            if not isinstance(locks, list):
+                st["depth"] += 1
+                first = st["depth"] == 1
+            else:
+                locks.append(self)
+                owners = st.get("owners")
+                if not isinstance(owners, list):
+                    owners = []
+                    st["owners"] = owners
+                owners.append(owner)
+                st["depth"] = len(locks)
+                first = st["depth"] == 1
         if waited >= _SLOW_WAIT_S:
             try:
                 _log().warning(
@@ -546,6 +862,7 @@ class TrackedRLock:
 
     def _on_retry(self, attempt: int, delay: float, waited: float,
                   holder_before: str) -> None:
+        """收口路径等锁超预算后的一次有界退避重试（Issue #5439）。"""
         owner = _owner_key()
         if _COMPLETE_RETRIES is not None:
             try:
@@ -559,6 +876,20 @@ class TrackedRLock:
 
     def _on_budget_exhausted(self, budget: float, waited: float, holder_before: str,
                              retries: int = 0) -> None:
+        """前台请求等锁超预算：记指标 + ERROR（按 owner 去重），然后抛 LockAcquireTimeout。
+
+        ``retries`` = 本次已执行的退避重试次数，写入 ERROR 日志与 ``extra``
+        （``db_lock_retries``）——拥塞复盘时能直接看到耗尽前试过几档退避。
+
+        指标逐次累加（拥塞窗口的真实次数必须保留）；ERROR 日志按 owner
+        ``DB_LOCK_TIMEOUT_LOG_DEDUP_S``（默认 60s）去重，与看门狗口径一致——
+        648 次 499 的窗口里同一 owner 反复超时不至于把日志刷爆。
+
+        等待时长同样进 ``grape_db_lock_wait_seconds``：spec §4 用「1h 累计等待
+        ≤1,000s」做上线验收，而被改成 503 的等待（每次都 ≥预算）若只在
+        ``_on_acquired`` 里 observe，等于把最长的那些等待整体漏掉，指标会系统性
+        低估拥塞（Issue #4295 第 2 轮复审 Optional）。
+        """
         owner = _owner_key()
         if _TIMEOUTS is not None:
             try:
@@ -599,6 +930,10 @@ class TrackedRLock:
         raise LockAcquireTimeout(budget, waited, holder_before, owner)
 
     def _on_bg_timeout(self, timeout: float, waited: float, holder_before: str) -> None:
+        """后台/域锁等锁超过 ``DB_LOCK_BG_ACQUIRE_TIMEOUT_S``：记指标 + ERROR 后抛超时。
+
+        与前台 ``_on_budget_exhausted`` 同构，只是触发者是后台有界等待而非请求预算。
+        """
         owner = _owner_key()
         if _TIMEOUTS is not None:
             try:
@@ -619,12 +954,22 @@ class TrackedRLock:
         raise LockAcquireTimeout(timeout, waited, holder_before, owner)
 
     def _on_release_pre(self):
+        """释放前置：只做计数递减；真正 release 成功后再记时长。"""
         tid = threading.get_ident()
         with _STATE_GUARD:
             st = _STATE.get(tid)
             if st is None:
                 return None
-            st["depth"] -= 1
+            locks = st.get("locks")
+            if isinstance(locks, list) and self in locks:
+                idx = len(locks) - 1 - locks[::-1].index(self)
+                locks.pop(idx)
+                owners = st.get("owners")
+                if isinstance(owners, list) and idx < len(owners):
+                    owners.pop(idx)
+                st["depth"] = len(locks)
+            else:
+                st["depth"] -= 1
             if st["depth"] > 0:
                 return None
             _STATE.pop(tid, None)
@@ -696,12 +1041,18 @@ class TrackedRLock:
 
 
 def snapshot() -> list[dict]:
+    """当前持锁线程快照（调试/测试用）。"""
     with _STATE_GUARD:
         return [dict(v) for v in _STATE.values() if v.get("depth", 0) > 0]
 
 
 @contextlib.contextmanager
 def segmented_hold(lock, *, job: str, segment: int, budget_s: float | None = None):
+    """持锁执行一个分段，退出上下文即释放（Issue #4458 B 组）。
+
+    ``budget_s`` 仅为声明性记录（>0 时若本段超预算由 ``hold_max`` 护栏照常告警）；
+    分段本身保证**跨段不连续持锁**，长任务不会把前台堵满一个持有周期。
+    """
     with background_owner(job, segment):
         with lock:
             yield segment
@@ -709,6 +1060,11 @@ def segmented_hold(lock, *, job: str, segment: int, budget_s: float | None = Non
 
 def run_in_segments(lock, items, handler, *, job: str,
                     segment_size: int = 200) -> int:
+    """按 ``segment_size`` 分批持锁处理 ``items``（可迭代），返回处理条数。
+
+    每批单独 acquire/release：批间让出锁，长任务对前台的阻塞上界从「全量时长」
+    降为「单批时长」。``handler`` 收到一个批次的列表，需自身幂等（可重跑）。
+    """
     size = max(1, int(segment_size))
     batches = 0
     count = 0
@@ -739,15 +1095,18 @@ _SAMPLE_SINKS: list = []
 
 
 def register_sample_sink(fn) -> None:
+    """注册采样回调（幂等：同一函数只注册一次）。"""
     if fn not in _SAMPLE_SINKS:
         _SAMPLE_SINKS.append(fn)
 
 
 def clear_sample_sinks() -> None:
+    """清空采样回调（测试用）。"""
     _SAMPLE_SINKS.clear()
 
 
 def _sample_service() -> str:
+    """采样归属的进程标签（``GRAPE_PROCESS_ROLE``，缺省 mgmt）。"""
     return (os.environ.get("GRAPE_PROCESS_ROLE") or "").strip().lower() or "mgmt"
 
 
@@ -791,6 +1150,7 @@ def watchdog_dedup_s() -> float:
 
 def _truncate_stack(stack: list[str], *, frames: int = _STACK_FRAMES,
                     line_max: int = _STACK_LINE_MAX) -> list[str]:
+    """截断栈采样（帧数 + 单帧行宽），防止超长栈把 ERROR 日志撑爆。"""
     out = []
     for line in (stack or [])[-frames:]:
         text = str(line).rstrip("\n")
@@ -799,10 +1159,17 @@ def _truncate_stack(stack: list[str], *, frames: int = _STACK_FRAMES,
 
 
 def _sampled_holder_stack(tid: Any) -> list[str]:
+    """当前线程栈（截断后），供超预算 ERROR 附带持有点栈线索。"""
     return _truncate_stack(_holder_stack(tid, limit=_STACK_FRAMES))
 
 
 def last_hold_snapshot() -> dict | None:
+    """最近一次（或当前正在进行）的持锁快照（Issue #4458 A 组退出记录用）。
+
+    - 有线程正持有：返回持有最久的那条（``current=True``），退出时若被信号打断，
+      能记录「退出时仍持着谁的锁」；
+    - 否则返回最近一次已释放的持有（``current=False``），含 owner/held_s/rid。
+    """
     now = time.perf_counter()
     with _STATE_GUARD:
         held = [dict(v) for v in _STATE.values() if v.get("depth", 0) > 0]
@@ -817,6 +1184,7 @@ def last_hold_snapshot() -> dict | None:
 
 
 def _holder_stack(tid: Any, limit: int = _WATCHDOG_STACK_FRAMES) -> list[str]:
+    """持锁线程的栈（最后 limit 帧）。线程已退出/无 frame → 单行占位，不抛异常。"""
     try:
         frame = sys._current_frames().get(int(tid))
     except Exception:
@@ -830,6 +1198,12 @@ def _holder_stack(tid: Any, limit: int = _WATCHDOG_STACK_FRAMES) -> list[str]:
 
 
 def leaked_lock_snapshot(now: float | None = None) -> list[dict]:
+    """列出状态矛盾（锁已泄漏）的 TrackedRLock 实例。
+
+    判定依据是持有者线程已不存在（线程退出前没释放，或从 fork 之前的父进程继承），
+    或持有者自己又阻塞在等同一把锁超过 ``DB_LOCK_LEAK_CONFIRM_S``——RLock 同线程
+    重入不会阻塞，这种状态不可能成立，仅作告警线索，不触发重建。
+    """
     now = time.perf_counter() if now is None else float(now)
     alive = {t.ident for t in threading.enumerate() if t.ident is not None}
     confirm_s = leak_confirm_s()
@@ -855,6 +1229,7 @@ def leaked_lock_snapshot(now: float | None = None) -> list[dict]:
 
 
 def _reset_leaked_lock(inst: "TrackedRLock", info: dict) -> None:
+    """重建持有线程已退出的泄漏锁；存活持有者只告警不重建。"""
     reason = info.get("reason")
     tid = info.get("tid")
     if reason != "owner_thread_dead":
@@ -897,7 +1272,189 @@ def _reset_leaked_lock(inst: "TrackedRLock", info: dict) -> None:
         _dbg.debug("db_lock leak reset log failed: %s", _le)
 
 
+def _detect_deadlock_cycles(now: float) -> list[dict]:
+    """wait-for 图找环：持有者互相等待即真死锁，显式报出参与方（Issue #6711）。
+
+    等待侧来自 ``_WAITING``（acquire 阻塞中的线程），持有侧来自
+    ``_STATE.locks``；环按参与方 tid 集合去重。
+    """
+    waiting = _waiting_snapshot()
+    if not waiting:
+        return []
+    edges: dict[int, list[int]] = {}
+    for tid, w in waiting.items():
+        holders = [h for h in _holder_tids_of_lock(w.get("lock")) if h != tid]
+        if holders:
+            edges[tid] = holders
+    if not edges:
+        return []
+    found: dict[str, tuple] = {}
+    for start in list(edges):
+        path: list[int] = []
+        on_path: set[int] = set()
+
+        def _dfs(node: int) -> None:
+            on_path.add(node)
+            path.append(node)
+            for nxt in edges.get(node, ()):
+                if nxt in on_path:
+                    cyc = tuple(path[path.index(nxt):])
+                    sig = ",".join(str(t) for t in sorted(cyc))
+                    if sig not in found:
+                        found[sig] = cyc
+                elif nxt not in path:
+                    _dfs(nxt)
+            path.pop()
+            on_path.discard(node)
+
+        _dfs(start)
+    reported: list[dict] = []
+    for sig, cyc in found.items():
+        with _DEADLOCK_REPORTED_LOCK:
+            if sig in _DEADLOCK_REPORTED:
+                continue
+            _DEADLOCK_REPORTED[sig] = now
+        reported.append({"participants": list(cyc), "signature": sig})
+    return reported
+
+
+def _deadlock_metric_inc() -> None:
+    if _DEADLOCK_METRIC is not None:
+        try:
+            _DEADLOCK_METRIC.inc()
+        except Exception as _me:
+            _dbg.debug("db_lock deadlock metric failed: %s", _me)
+
+
+def _report_deadlock(cycle_participants: list[int]) -> None:
+    """死锁 ERROR：每参与方一条（持有锁名集合 + 等待锁名），签名 60s 去重由调用方负责。"""
+    lines = []
+    for tid in cycle_participants:
+        with _STATE_GUARD:
+            st = dict(_STATE.get(tid) or {})
+        with _WAITING_GUARD:
+            w = dict(_WAITING.get(tid) or {})
+        held_names = []
+        for lk in (st.get("locks") or []):
+            nm = getattr(lk, "_name", "") or repr(lk)
+            if nm not in held_names:
+                held_names.append(nm)
+        lines.append(
+            f"tid={tid} owner={st.get('owner') or w.get('owner') or '-'}"
+            f" holds=[{','.join(held_names)}]"
+            f" waiting_on={w.get('lock_name') or '-'}"
+            f" held_s={round(time.perf_counter() - float(st.get('since') or time.perf_counter()), 2)}")
+    _deadlock_metric_inc()
+    try:
+        _log().error(
+            "db_lock deadlock detected: threads mutually blocked on db locks "
+            "(Issue #6711): %s", " | ".join(lines),
+            extra={"db_lock_deadlock": True,
+                   "db_lock_deadlock_participants": len(cycle_participants)},
+        )
+    except Exception as _le:
+        _dbg.debug("db_lock deadlock log failed: %s", _le)
+
+
+def _purge_residual_holders_with_log() -> None:
+    """清掉持有者线程已退出的残留记录并对条数留 WARNING（Issue #6711）。
+
+    线程对象随 acquire 存入持有记录：线程已死而记录仍在（tid 复用前的窗口），
+    看门狗会把幽灵报成持有者。只清 thread 存在且 !is_alive() 的记录——缺
+    thread 键的旧形态记录（fork 残留/外部构造）交给 reset_after_fork。
+    """
+    removed = 0
+    with _STATE_GUARD:
+        for tid in [k for k, v in _STATE.items() if v.get("depth", 0) > 0]:
+            thread = _STATE[tid].get("thread")
+            if thread is not None and not thread.is_alive():
+                _STATE.pop(tid, None)
+                removed += 1
+    if not removed:
+        return
+    try:
+        _log().warning(
+            "db_lock watchdog: %d residual holder entry(s) removed "
+            "(holder thread exited without release, Issue #6711)", removed,
+            extra={"db_lock_residual_cleaned": removed},
+        )
+    except Exception as _le:
+        _dbg.debug("db_lock residual log failed: %s", _le)
+
+
+def _lock_names_of(st: dict) -> list[str]:
+    """持有记录 ``locks`` 里的锁名集合（去重，无名锁不列出）。"""
+    names: list[str] = []
+    for lk in (st.get("locks") or []):
+        nm = getattr(lk, "_name", "") or ""
+        if nm and nm not in names:
+            names.append(nm)
+    return names
+
+
+def _report_overhold(st: dict, held: float, now: float, dedup_s: float,
+                     waiting: dict) -> dict | None:
+    """单条超阈值持有上报：owner 去重后打 ERROR（含持锁栈与等待标注），返回 hit。
+
+    ``waiting`` 为 ``_WAITING`` 快照；命中线程同时在等锁时 hit 带 ``waiting_on``
+    ——持有者同时是等待者即死锁参与方，不会被平铺报成单纯的持有者
+    （Issue #6711）。窗口内已上报过的 owner 返回 None。
+    """
+    owner = str(st.get("owner") or "-")
+    with _WATCHDOG_REPORTED_LOCK:
+        last = _WATCHDOG_REPORTED.get(owner)
+        if last is not None and (now - last) < dedup_s:
+            return None
+        _WATCHDOG_REPORTED[owner] = now
+    stack = _holder_stack(st.get("tid"))
+    wait = waiting.get(st.get("tid")) or {}
+    lock_names = _lock_names_of(st)
+    hit = {"owner": owner, "rid": st.get("rid") or "-", "held_s": round(held, 3),
+           "depth": st.get("depth", 1), "tid": st.get("tid"), "stack": stack,
+           "locks": lock_names, "waiting_on": str(wait.get("lock_name") or ""),
+           "waiting_owner": str(wait.get("owner") or "")}
+    if _WATCHDOG_HITS_METRIC is not None:
+        try:
+            _WATCHDOG_HITS_METRIC.labels(owner=owner).inc()
+        except Exception as _me:
+            _dbg.debug("db_lock watchdog metric failed: %s", _me)
+    try:
+        _log().error(
+            "db_lock watchdog: held=%.2fs owner=%s#%s depth=%s locks=%s "
+            "waiting_on=%s holder_stack=\n%s",
+            held, owner, st.get("rid") or "-", st.get("depth", 1),
+            ",".join(lock_names) or "-", hit["waiting_on"] or "-",
+            "\n".join(stack),
+            extra={"db_lock_held_s": round(held, 3), "db_lock_owner": owner,
+                   "db_lock_holder_tid": st.get("tid"),
+                   "db_lock_holder_locks": lock_names,
+                   "db_lock_waiting_on": hit["waiting_on"]},
+        )
+    except Exception as _le:
+        _dbg.debug("db_lock watchdog log failed: %s", _le)
+    return hit
+
+
+def _prune_dedup_table(table: dict, guard: threading.Lock, now: float,
+                       dedup_s: float) -> None:
+    """裁剪去重表：窗口取 ``max(dedup_s, 60s)``（Issue #6711 与超时日志路径同口径）。
+
+    恒定裁剪而非仅 ``dedup_s > 0`` 时裁剪：``DB_LOCK_WATCHDOG_DEDUP_S=0``（关闭
+    去重）下表只增不减；owner 基数有界，影响小，但各去重路径口径必须一致。
+    """
+    with guard:
+        for key in [k for k, ts in table.items()
+                    if (now - ts) >= max(dedup_s, 60.0)]:
+            table.pop(key, None)
+
+
 def watchdog_scan(now: float | None = None) -> list[dict]:
+    """单次扫描：对持有超阈值的 owner 打 ERROR + 持锁栈，返回本次上报记录（测试用）。
+
+    每条上报携带 ``locks``（该线程持有哪些锁）与 ``waiting_on``（它此刻在等
+    谁）；扫描同时清掉线程已死的残留持有记录并做 wait-for 环检测
+    （``db_lock deadlock`` ERROR）。
+    """
     hold_s = watchdog_hold_s()
     dedup_s = watchdog_dedup_s()
     now = time.perf_counter() if now is None else float(now)
@@ -908,41 +1465,17 @@ def watchdog_scan(now: float | None = None) -> list[dict]:
         except Exception as _e:
             _dbg.debug("db_lock leak scan failed: %s", _e)
     if hold_s <= 0:
+        _purge_residual_holders_with_log()
         return []
-    hits: list[dict] = []
-    for st in snapshot():
-        held = now - float(st.get("since") or now)
-        if held < hold_s:
-            continue
-        owner = str(st.get("owner") or "-")
-        with _WATCHDOG_REPORTED_LOCK:
-            last = _WATCHDOG_REPORTED.get(owner)
-            if last is not None and (now - last) < dedup_s:
-                continue
-            _WATCHDOG_REPORTED[owner] = now
-        stack = _holder_stack(st.get("tid"))
-        hit = {"owner": owner, "rid": st.get("rid") or "-", "held_s": round(held, 3),
-               "depth": st.get("depth", 1), "tid": st.get("tid"), "stack": stack}
-        hits.append(hit)
-        _emit_hold_sample(owner, st.get("rid") or "-", held, st.get("depth", 1))
-        if _WATCHDOG_HITS_METRIC is not None:
-            try:
-                _WATCHDOG_HITS_METRIC.labels(owner=owner).inc()
-            except Exception as _me:
-                _dbg.debug("db_lock watchdog metric failed: %s", _me)
-        try:
-            _log().error(
-                "db_lock watchdog: held=%.2fs owner=%s#%s depth=%s holder_stack=\n%s",
-                held, owner, st.get("rid") or "-", st.get("depth", 1), "\n".join(stack),
-                extra={"db_lock_held_s": round(held, 3), "db_lock_owner": owner,
-                       "db_lock_holder_tid": st.get("tid")},
-            )
-        except Exception as _le:
-            _dbg.debug("db_lock watchdog log failed: %s", _le)
-    with _WATCHDOG_REPORTED_LOCK:
-        stale = [k for k, ts in _WATCHDOG_REPORTED.items() if (now - ts) >= max(dedup_s, 60.0)]
-        for key in stale:
-            _WATCHDOG_REPORTED.pop(key, None)
+    _purge_residual_holders_with_log()
+    waiting = _waiting_snapshot()
+    hits = [hit for st in snapshot()
+            if (held := now - float(st.get("since") or now)) >= hold_s
+            and (hit := _report_overhold(st, held, now, dedup_s, waiting))]
+    for cyc in _detect_deadlock_cycles(now):
+        _report_deadlock(cyc["participants"])
+    _prune_dedup_table(_WATCHDOG_REPORTED, _WATCHDOG_REPORTED_LOCK, now, dedup_s)
+    _prune_dedup_table(_DEADLOCK_REPORTED, _DEADLOCK_REPORTED_LOCK, now, dedup_s)
     return hits
 
 
@@ -964,6 +1497,11 @@ def watchdog_running() -> bool:
 
 
 def start_watchdog() -> bool:
+    """启动看门狗（幂等；``DB_LOCK_WATCHDOG_S`` <= 0 时不启动）。
+
+    ``DB_LOCK_WATCHDOG_HOLD_S`` <= 0 只关闭持有阈值告警；若泄漏自愈开启，
+    看门狗仍启动以执行自愈扫描。
+    """
     global _WATCHDOG_THREAD
     if watchdog_period_s() <= 0:
         return False
@@ -980,6 +1518,7 @@ def start_watchdog() -> bool:
 
 
 def stop_watchdog(timeout: float = 2.0) -> None:
+    """停止看门狗（测试/优雅退出用）。"""
     global _WATCHDOG_THREAD
     _WATCHDOG_STOP.set()
     t = _WATCHDOG_THREAD
@@ -991,6 +1530,13 @@ def stop_watchdog(timeout: float = 2.0) -> None:
 
 
 def _after_fork_in_child() -> None:
+    """fork 子进程：复位继承来的死状态并重新拉起看门狗（``--preload`` 形态）。
+
+    看门狗是线程、线程不跨 fork：只在 import 期启动时，gunicorn ``--preload`` 等
+    「先 import 后 fork」部署下 worker 既没有看门狗线程、``_STATE`` 也是空的，
+    看门狗会静默失效。``os.register_at_fork(after_in_child=...)`` 让每个 fork 出来的
+    子进程按幂等路径自己拉起一只。
+    """
     try:
         reset_after_fork()
         start_watchdog()

@@ -28,15 +28,15 @@ class TestAccountIdResolutionUuidAware:
     ])
     def test_active_account_id_returns_uuid_verbatim(self, monkeypatch, aid):
         from src.domains.mgmt import public as _pub
-        monkeypatch.setattr(_pub.db_registry, "cursor",
-                            lambda domain: _FakeCursor([(aid,)]))
+        monkeypatch.setattr(_pub, "_any_cursor",
+                            lambda write=False: _FakeCursor([(aid,)]))
         out = _pub.active_account_id_by_username("zjj")
         assert out == aid, "uuid 主键必须原样返回，不得 int() 崩溃"
 
     def test_active_account_id_missing_row_returns_empty(self, monkeypatch):
         from src.domains.mgmt import public as _pub
-        monkeypatch.setattr(_pub.db_registry, "cursor",
-                            lambda domain: _FakeCursor([]))
+        monkeypatch.setattr(_pub, "_any_cursor",
+                            lambda write=False: _FakeCursor([]))
         assert _pub.active_account_id_by_username("nobody") == ""
 
     def test_no_int_cast_in_resolver_source(self):

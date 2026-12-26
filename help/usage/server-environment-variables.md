@@ -154,7 +154,8 @@
 | `GRAPE_ADMIN_PASSWORD` | admin 初始化密码（首启） | 代码默认提示 | `api/db_setup.py` |
 | `ADMIN_CONSOLE_URL` / `ADMIN_BETA_APPLY_API_KEY` | 管理台地址 / 申请 API key | 空 | `config.py` |
 | `ADMIN_DB_HOST` / `PORT` / `USER` / `PASSWORD` / `NAME` | 管理台独立库（admin-db-split） | 空 | `featured_order.py` |
-| `GIT_COMMIT` | 构建时注入的提交号（监控展示） | 空 | `observability/__init__.py` |
+| `GIT_COMMIT` | 构建时注入的提交号（监控展示 / 前端 RUM 版本） | 空 | `observability/__init__.py`、`api/frontend_rum.py` |
+| `GRAPE_VERSION` | 发布标识（tag 或构建号），渲染 shell 时写入 `<html data-version>` 与 Faro `app_version`；取值优先级最高 | 空（回落 `GIT_COMMIT` > 安装包版本） | `api/frontend_rum.py` |
 | `METRICS_ADDR` | 监控指标暴露地址 | 代码默认 | `observability/__init__.py` |
 | `GRAPE_DRAIN_FILE` | worker 停机摘流标记路径（存在即 `/readyz` 503） | `/tmp/grape-worker-draining` | `api/drain_state.py` |
 | `GRAPE_MAIN_DRAIN_FILE` | main+webhook 停机摘流标记路径（与 worker 隔离） | `/tmp/grape-main-webhook-draining` | `api/drain_state.py` |
@@ -217,6 +218,12 @@
 | `GRAPE_ENV_EXTRA_PLAINTEXT_ALERT_INTERVAL_S` | env_extra 明文行告警节流窗口秒（同一 host/行类型每窗口最多 1 条） | `3600` | `runtime/engine/env_extra_security.py` |
 | `GRAPE_ENV_EXTRA_PLAINTEXT_ALERT_MAX_KEYS` | env_extra 明文告警节流表条目上界（LRU 淘汰） | `4096` | `runtime/engine/env_extra_security.py` |
 | `GRAPE_ENV_EXTRA_PLAINTEXT_ALERT_MAX_PER_HOST_KIND` | env_extra 每 (host, 行类型) 每窗口告警总量上限 | `20` | `runtime/engine/env_extra_security.py` |
+| `GRAPE_OBS_DASHBOARD_GENERATE_TIMEOUT_SECONDS` | 看板 AI 生成 hermes CLI 子进程超时秒（正整数；缺失/非法时生成端点 422 显式禁用，无隐藏默认） | 空（关闭） | `insight/observability/dashboard_generate.py` |
+| `GRAPE_OBS_DASHBOARD_GENERATE_MAX_PROMPT_CHARS` | 看板 AI 生成用户需求截断长度上限（正整数；缺失/非法时生成端点 422 显式禁用，无隐藏默认） | 空（关闭） | `insight/observability/dashboard_generate.py` |
+| `GRAPE_OBS_DASHBOARD_GENERATE_SESSION_DELETE_TIMEOUT_SECONDS` | 生成后会话清理子进程超时秒（正整数；未配置或非法时跳过清理并留痕，不阻断生成） | 空（跳过清理） | `insight/observability/dashboard_generate.py` |
+| `GRAPE_OBS_TASK_EVENTS_POLL_SECONDS` | 任务事件 SSE 轮询间隔秒（正数；缺失/非法时端点 503 显式禁用，无隐藏默认） | 空（关闭） | `insight/observability/task_events.py` |
+| `GRAPE_OBS_TASK_EVENTS_IDLE_CLOSE_MINUTES` | 任务事件 SSE 空闲关流窗口分钟（正数；缺失/非法时端点 503 显式禁用，无隐藏默认） | 空（关闭） | `insight/observability/task_events.py` |
+| `GRAPE_OBS_TASK_EVENTS_MAX_STREAM_MINUTES` | 任务事件 SSE 单流最长订阅分钟（正数；缺失/非法时端点 503 显式禁用，无隐藏默认） | 空（关闭） | `insight/observability/task_events.py` |
 
 ---
 

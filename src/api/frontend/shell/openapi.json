@@ -17,6 +17,7 @@
           "grape-auth"
         ],
         "summary": "Change Password",
+        "description": "修改密码（需登录态）。",
         "operationId": "change_password_api_auth_change_password_post",
         "requestBody": {
           "content": {
@@ -68,6 +69,7 @@
           "grape-auth"
         ],
         "summary": "Set Password Send Code",
+        "description": "发送设置密码验证码（无密码用户）。",
         "operationId": "set_password_send_code_api_auth_set_password_send_code_post",
         "responses": {
           "200": {
@@ -99,6 +101,7 @@
           "grape-auth"
         ],
         "summary": "Set Password",
+        "description": "设置密码（无密码用户）。",
         "operationId": "set_password_api_auth_set_password_post",
         "requestBody": {
           "content": {
@@ -150,6 +153,7 @@
           "grape-auth"
         ],
         "summary": "Change Email Send Code",
+        "description": "发送邮箱变更验证码。",
         "operationId": "change_email_send_code_api_auth_change_email_send_code_post",
         "requestBody": {
           "content": {
@@ -201,6 +205,7 @@
           "grape-auth"
         ],
         "summary": "Change Email",
+        "description": "邮箱变更（或首次设置邮箱）。",
         "operationId": "change_email_api_auth_change_email_post",
         "requestBody": {
           "content": {
@@ -252,6 +257,7 @@
           "grape-auth"
         ],
         "summary": "Delete Account Send Code",
+        "description": "发送账号注销验证码。",
         "operationId": "delete_account_send_code_api_auth_delete_account_send_code_post",
         "responses": {
           "200": {
@@ -283,6 +289,7 @@
           "grape-auth"
         ],
         "summary": "Delete Account Via Oauth",
+        "description": "需求 14 修正：无密码无邮箱用户通过 OAuth 重新授权发起注销认证。\n\n发起 OAuth 授权，state 携带 delete_account_user_id。\n回调后校验 external_id 与用户已有绑定匹配 → 认证通过 → 完成注销。\npopup=True 时 state 携带 popup 标记，回调重定向到中间页走 postMessage。\nprompt=login 时强制第三方平台重新认证（高危操作不允许复用浏览器会话）。",
         "operationId": "delete_account_via_oauth_api_auth_delete_account_oauth__provider__get",
         "parameters": [
           {
@@ -355,6 +362,7 @@
           "grape-auth"
         ],
         "summary": "Delete Account",
+        "description": "账号注销（软删除，进入 30 天冷静期）。",
         "operationId": "delete_account_api_auth_delete_account_post",
         "requestBody": {
           "content": {
@@ -406,6 +414,7 @@
           "grape-auth"
         ],
         "summary": "Bind Provider",
+        "description": "发起第三方绑定 OAuth。\n\nredirect_uri 使用分路径回调地址 /api/auth/callback/{provider}（需求 3）。\nstate 携带 binding_user_id，回调时通过 state 分流走绑定逻辑。\npopup=True 时 state 携带 popup 标记，回调重定向到中间页走 postMessage。\nprompt=login 时强制第三方平台重新认证（用于已绑定场景切换账号，避免复用浏览器会话）。",
         "operationId": "bind_provider_api_auth_bind__provider__get",
         "parameters": [
           {
@@ -476,6 +485,7 @@
           "grape-auth"
         ],
         "summary": "Unbind Provider",
+        "description": "解绑第三方平台。",
         "operationId": "unbind_provider_api_auth_bind__provider__delete",
         "parameters": [
           {
@@ -538,6 +548,7 @@
           "grape-auth"
         ],
         "summary": "Get Identities",
+        "description": "获取已绑定的第三方列表。",
         "operationId": "get_identities_api_auth_identities_get",
         "responses": {
           "200": {
@@ -601,6 +612,7 @@
           "grape-auth"
         ],
         "summary": "Get Me",
+        "description": "获取当前 Grape 账号信息（含绑定状态、是否有密码、token 是否过期）。",
         "operationId": "grape_auth_me",
         "responses": {
           "200": {
@@ -662,6 +674,7 @@
           "grape-auth"
         ],
         "summary": "Update Profile",
+        "description": "更新昵称/头像。",
         "operationId": "grape_auth_update_profile",
         "requestBody": {
           "content": {
@@ -713,6 +726,7 @@
           "grape-auth"
         ],
         "summary": "Get Transfer Context",
+        "description": "获取当前用户的待转移绑定信息（popup 模式专用）。\n\npopup 模式下 binding_ticket 不通过 URL 传递，\n父窗口收到 postMessage {need_transfer: true} 后调用此接口，\n用 JWT 从服务端获取待转移信息展示确认页。\n票据留在服务端，与用户 JWT 绑定，不暴露到 URL/Referer/浏览器历史。",
         "operationId": "grape_auth_transfer_context",
         "responses": {
           "200": {
@@ -744,6 +758,7 @@
           "grape-auth"
         ],
         "summary": "Transfer Bind",
+        "description": "转移第三方绑定到当前登录账号。\n\n前置条件：前端已通过 token 绑定 / oauth_associate 路径收到 409 + binding_ticket，\n用户确认后携带票据调用此接口完成转移。\n\n流程：\n1. 校验 binding_ticket（校验 initiating_user_id == 当前用户；票据在业务事务成功后才消费）\n2. 用户未确认 → 400\n3. 检查原账号是否还有其他登录方式（密码或其他第三方绑定）\n4. 原账号无其他登录方式 → 400（防止原账号无法访问）\n5. transfer_external_identity 原子转移\n6. 审计日志 + 清理缓存",
         "operationId": "transfer_bind_api_auth_transfer_bind_post",
         "requestBody": {
           "content": {
@@ -12211,6 +12226,16 @@
               "default": "",
               "title": "Tag"
             }
+          },
+          {
+            "name": "include_archived",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Include Archived"
+            }
           }
         ],
         "responses": {
@@ -12340,6 +12365,16 @@
               "type": "string",
               "default": "",
               "title": "Sandbox Type"
+            }
+          },
+          {
+            "name": "include_archived",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Include Archived"
             }
           }
         ],
@@ -14390,6 +14425,77 @@
             }
           }
         ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/settings/sandbox-templates/{tpl_id}/probe": {
+      "post": {
+        "tags": [
+          "settings",
+          "settings"
+        ],
+        "summary": "Queue an owner probe job for a sandbox template",
+        "operationId": "settings_sandbox_template_probe",
+        "parameters": [
+          {
+            "name": "tpl_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Tpl Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -27655,7 +27761,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "user_or_admin"
       }
     },
     "/api/runtime/pr-review-anchor": {
@@ -29351,6 +29457,1945 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/context/capabilities": {
+      "get": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Context engine capabilities",
+        "operationId": "context_capabilities",
+        "parameters": [
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/resolve": {
+      "post": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Resolve current published context version",
+        "operationId": "context_resolve",
+        "parameters": [
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolveBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/ceiling": {
+      "post": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Set the scope visibility ceiling",
+        "operationId": "context_ceiling_set",
+        "parameters": [
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CeilingBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/read": {
+      "get": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Read one context artifact",
+        "operationId": "context_read",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Scope"
+            }
+          },
+          {
+            "name": "unit_key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Unit Key"
+            }
+          },
+          {
+            "name": "role",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Role"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Version"
+            }
+          },
+          {
+            "name": "purpose",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Purpose"
+            }
+          },
+          {
+            "name": "clearance",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "team",
+              "title": "Clearance"
+            }
+          },
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/search": {
+      "get": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Search readable context artifacts",
+        "operationId": "context_search",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Scope"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Version"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Q"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "purpose",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Purpose"
+            }
+          },
+          {
+            "name": "clearance",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "team",
+              "title": "Clearance"
+            }
+          },
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/assemble": {
+      "get": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Assemble bounded readable context artifacts",
+        "operationId": "context_assemble",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Scope"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Version"
+            }
+          },
+          {
+            "name": "budget",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 8,
+              "title": "Budget"
+            }
+          },
+          {
+            "name": "purpose",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Purpose"
+            }
+          },
+          {
+            "name": "clearance",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "team",
+              "title": "Clearance"
+            }
+          },
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/navigate": {
+      "get": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Navigate explicit context edges",
+        "operationId": "context_navigate",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Scope"
+            }
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Start"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Version"
+            }
+          },
+          {
+            "name": "max_hops",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 1,
+              "title": "Max Hops"
+            }
+          },
+          {
+            "name": "purpose",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Purpose"
+            }
+          },
+          {
+            "name": "clearance",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "team",
+              "title": "Clearance"
+            }
+          },
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/cite": {
+      "get": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Citations and claims for a context artifact",
+        "operationId": "context_cite",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Scope"
+            }
+          },
+          {
+            "name": "unit_key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Unit Key"
+            }
+          },
+          {
+            "name": "role",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Role"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Version"
+            }
+          },
+          {
+            "name": "purpose",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Purpose"
+            }
+          },
+          {
+            "name": "clearance",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "team",
+              "title": "Clearance"
+            }
+          },
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/materialize": {
+      "get": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Materialize artifact bytes",
+        "operationId": "context_materialize",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Scope"
+            }
+          },
+          {
+            "name": "unit_key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Unit Key"
+            }
+          },
+          {
+            "name": "role",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Role"
+            }
+          },
+          {
+            "name": "content_hash",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Content Hash"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Version"
+            }
+          },
+          {
+            "name": "purpose",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Purpose"
+            }
+          },
+          {
+            "name": "clearance",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "team",
+              "title": "Clearance"
+            }
+          },
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/changes": {
+      "get": {
+        "tags": [
+          "context"
+        ],
+        "summary": "List versions after a given version",
+        "operationId": "context_changes",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Scope"
+            }
+          },
+          {
+            "name": "since_version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Since Version"
+            }
+          },
+          {
+            "name": "purpose",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Purpose"
+            }
+          },
+          {
+            "name": "clearance",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "team",
+              "title": "Clearance"
+            }
+          },
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/stage": {
+      "post": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Stage content-addressed bytes",
+        "operationId": "context_stage",
+        "parameters": [
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StageBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/upload": {
+      "post": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Upload a document into context",
+        "operationId": "context_upload",
+        "parameters": [
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UploadBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/publish": {
+      "post": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Publish a manifest (versioned write exit)",
+        "operationId": "context_publish",
+        "parameters": [
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PublishBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/retire": {
+      "post": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Retire a context unit",
+        "operationId": "context_retire",
+        "parameters": [
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetireBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/redact": {
+      "post": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Redact a content hash across versions",
+        "operationId": "context_redact",
+        "parameters": [
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RedactBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/restore-redaction": {
+      "post": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Restore a redacted content hash",
+        "operationId": "context_restore_redaction",
+        "parameters": [
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/claim-state": {
+      "post": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Transition a claim state",
+        "operationId": "context_claim_state",
+        "parameters": [
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClaimStateBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/approvals/request": {
+      "post": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Request an approval",
+        "operationId": "context_approval_request",
+        "parameters": [
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/approvals/approve": {
+      "post": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Approve an approval",
+        "operationId": "context_approval_approve",
+        "parameters": [
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/approvals/reject": {
+      "post": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Reject an approval",
+        "operationId": "context_approval_reject",
+        "parameters": [
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/approvals/expire": {
+      "post": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Expire an approval",
+        "operationId": "context_approval_expire",
+        "parameters": [
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/audit": {
+      "get": {
+        "tags": [
+          "context"
+        ],
+        "summary": "List write-attempt audit events",
+        "operationId": "context_audit_list",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Scope"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 100,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "purpose",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Purpose"
+            }
+          },
+          {
+            "name": "clearance",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "team",
+              "title": "Clearance"
+            }
+          },
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/access": {
+      "get": {
+        "tags": [
+          "context"
+        ],
+        "summary": "List read-access ledger events",
+        "operationId": "context_access_list",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Scope"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 100,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "purpose",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Purpose"
+            }
+          },
+          {
+            "name": "clearance",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "team",
+              "title": "Clearance"
+            }
+          },
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/context/verify": {
+      "get": {
+        "tags": [
+          "context"
+        ],
+        "summary": "Verify a published version (read-only)",
+        "operationId": "context_verify",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Scope"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Version"
+            }
+          },
+          {
+            "name": "purpose",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Purpose"
+            }
+          },
+          {
+            "name": "clearance",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "team",
+              "title": "Clearance"
+            }
+          },
+          {
+            "name": "required",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Required"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/devstage/config": {
       "get": {
         "tags": [
@@ -29719,6 +31764,37 @@
           }
         ],
         "x-token-scope": "user_only"
+      }
+    },
+    "/api/latency/report": {
+      "post": {
+        "tags": [
+          "latency"
+        ],
+        "summary": "Report Latency",
+        "operationId": "latency_report",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
       }
     },
     "/api/feedback/context/{event_seq}": {
@@ -35657,7 +37733,7 @@
           "observability"
         ],
         "summary": "Observability overview aggregates",
-        "description": "Aggregated overview for the Observability section (KPIs, task outcome trend, token usage trend, model share). Results are always restricted to the caller's visible repositories; an out-of-scope ?repo returns 404. Platform infrastructure metrics (DB pools, host topology) are intentionally excluded.",
+        "description": "Aggregated overview for the Observability section (KPIs, task outcome trend, token usage trend, model share). Results are always restricted to the caller's visible repositories; an out-of-scope ?repo returns 404. A section whose source could not be read in this request is named in `degraded` and its aggregates are null instead of 0, so a failed read never renders as \"nothing happened\". Platform infrastructure metrics (DB pools, host topology) are intentionally excluded.",
         "operationId": "obs_overview",
         "parameters": [
           {
@@ -36190,13 +38266,65 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/obs/alerts/serial-pr/release": {
+      "post": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Manually release a blocked serial PR",
+        "description": "Issue #6704: manually release a PR stuck in the serial-PR blocked state. Only repositories visible to the caller can be released (404 otherwise), and only PRs currently in the blocked state are accepted (404); invalid arguments return 400 and a failed release write returns 5xx. The PR is excluded from the blocked metrics for the release TTL (GRAPE_SERIAL_PR_RELEASE_TTL_DAYS, default 30d), its firing serial-PR alert events are resolved immediately, and the release is audited (who/when/why). Returns the repository's blocked count before and after the release.",
+        "operationId": "obs_alert_serial_pr_release",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SerialPRReleaseBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/obs/logs": {
       "get": {
         "tags": [
           "observability"
         ],
         "summary": "Search observability logs",
-        "description": "Search WARNING/ERROR logs stored on the master (cross-machine). Results are restricted to repositories visible to the caller; rows without repository context (process/platform logs) are never returned here. Filters: level, source, repo, task_id, trace_id, keyword, time range; newest first.",
+        "description": "Search WARNING/ERROR logs stored on the master (cross-machine). Results are restricted to repositories visible to the caller; rows without repository context (process/platform logs) are never returned here. Filters: level, source, repo, task_id, runtime_id, trace_id, keyword, time range; newest first. Rows without a task/engine key carry task_id=null / runtime_id=null.",
         "operationId": "obs_logs",
         "parameters": [
           {
@@ -36237,6 +38365,16 @@
               "type": "string",
               "default": "",
               "title": "Task Id"
+            }
+          },
+          {
+            "name": "runtime_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Runtime Id"
             }
           },
           {
@@ -38263,7 +40401,7 @@
           "observability"
         ],
         "summary": "AG-UI event stream for one task (SSE; task-detail visibility applies)",
-        "description": "Streams a task's task_messages rows as AG-UI 1.0 events over SSE. Authorization follows the task-detail page (task not visible -> 404). Reconnect with Last-Event-ID = last received seq to resume incrementally. Stream ends with RUN_FINISHED once the task reaches a terminal status.",
+        "description": "Streams a task's task_messages rows as AG-UI 1.0 events over SSE. Authorization follows the task-detail page (task not visible -> 404). Reconnect with Last-Event-ID = last received seq to resume incrementally. Stream ends with RUN_FINISHED once the task reaches a terminal status. Disabled with 503 when the required stream configuration environment variables are missing or invalid.",
         "operationId": "obs_task_events_sse",
         "parameters": [
           {
@@ -40260,6 +42398,44 @@
         ],
         "title": "ApplySceneRequest"
       },
+      "ApprovalBody": {
+        "properties": {
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "approval_id": {
+            "type": "string",
+            "title": "Approval Id",
+            "default": ""
+          },
+          "action": {
+            "type": "string",
+            "title": "Action",
+            "default": ""
+          },
+          "target_hash": {
+            "type": "string",
+            "title": "Target Hash",
+            "default": ""
+          },
+          "purpose": {
+            "type": "string",
+            "title": "Purpose",
+            "default": ""
+          },
+          "clearance": {
+            "type": "string",
+            "title": "Clearance",
+            "default": "team"
+          }
+        },
+        "type": "object",
+        "required": [
+          "scope"
+        ],
+        "title": "ApprovalBody"
+      },
       "ArtifactCleanBody": {
         "properties": {
           "dry_run": {
@@ -40977,6 +43153,34 @@
         "type": "object",
         "title": "CancelBody"
       },
+      "CeilingBody": {
+        "properties": {
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "ceiling": {
+            "type": "string",
+            "title": "Ceiling"
+          },
+          "purpose": {
+            "type": "string",
+            "title": "Purpose",
+            "default": ""
+          },
+          "clearance": {
+            "type": "string",
+            "title": "Clearance",
+            "default": "team"
+          }
+        },
+        "type": "object",
+        "required": [
+          "scope",
+          "ceiling"
+        ],
+        "title": "CeilingBody"
+      },
       "CertificationBody": {
         "properties": {
           "certified": {
@@ -41116,6 +43320,75 @@
           "message"
         ],
         "title": "ChatMessage"
+      },
+      "ClaimStateBody": {
+        "properties": {
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "base": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base"
+          },
+          "idem_key": {
+            "type": "string",
+            "title": "Idem Key"
+          },
+          "purpose": {
+            "type": "string",
+            "title": "Purpose",
+            "default": ""
+          },
+          "clearance": {
+            "type": "string",
+            "title": "Clearance",
+            "default": "team"
+          },
+          "content_hash": {
+            "type": "string",
+            "title": "Content Hash",
+            "default": ""
+          },
+          "target_hash": {
+            "type": "string",
+            "title": "Target Hash",
+            "default": ""
+          },
+          "claim_id": {
+            "type": "string",
+            "title": "Claim Id"
+          },
+          "state": {
+            "type": "string",
+            "title": "State"
+          },
+          "approval_id": {
+            "type": "string",
+            "title": "Approval Id",
+            "default": ""
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "scope",
+          "idem_key",
+          "claim_id",
+          "state"
+        ],
+        "title": "ClaimStateBody"
       },
       "CommentBody": {
         "properties": {
@@ -42620,7 +44893,8 @@
         "required": [
           "code"
         ],
-        "title": "ExchangeCodeBody"
+        "title": "ExchangeCodeBody",
+        "description": "P0-3: 一次性交换码换 JWT。"
       },
       "ExecBody": {
         "properties": {
@@ -44589,6 +46863,16 @@
             "type": "string",
             "title": "Message",
             "default": ""
+          },
+          "task_id": {
+            "type": "string",
+            "title": "Task Id",
+            "default": ""
+          },
+          "runtime_id": {
+            "type": "integer",
+            "title": "Runtime Id",
+            "default": 0
           }
         },
         "type": "object",
@@ -45106,7 +47390,8 @@
         "required": [
           "state"
         ],
-        "title": "OAuthAssociateBody"
+        "title": "OAuthAssociateBody",
+        "description": "OAuth 关联已有 Grape 账号。支持密码或邮箱验证码验证。"
       },
       "OAuthAssociateSendCodeBody": {
         "properties": {
@@ -45119,7 +47404,8 @@
         "required": [
           "email"
         ],
-        "title": "OAuthAssociateSendCodeBody"
+        "title": "OAuthAssociateSendCodeBody",
+        "description": "关联页发送邮箱验证码。"
       },
       "OAuthConfig": {
         "properties": {
@@ -45173,7 +47459,8 @@
           "state",
           "username"
         ],
-        "title": "OAuthRegisterBody"
+        "title": "OAuthRegisterBody",
+        "description": "OAuth 未绑定用户注册新 Grape 账号。"
       },
       "OrgDefault": {
         "properties": {
@@ -45879,6 +48166,56 @@
         "type": "object",
         "title": "ProviderUpdateBody"
       },
+      "PublishBody": {
+        "properties": {
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "base": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base"
+          },
+          "idem_key": {
+            "type": "string",
+            "title": "Idem Key"
+          },
+          "content_hash": {
+            "type": "string",
+            "title": "Content Hash"
+          },
+          "manifest": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Manifest"
+          },
+          "purpose": {
+            "type": "string",
+            "title": "Purpose",
+            "default": ""
+          },
+          "clearance": {
+            "type": "string",
+            "title": "Clearance",
+            "default": "team"
+          }
+        },
+        "type": "object",
+        "required": [
+          "scope",
+          "idem_key",
+          "content_hash",
+          "manifest"
+        ],
+        "title": "PublishBody"
+      },
       "PutOVCredentialBody": {
         "properties": {
           "ov_api_key": {
@@ -45922,6 +48259,60 @@
         },
         "type": "object",
         "title": "RecoverOrphansBody"
+      },
+      "RedactBody": {
+        "properties": {
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "base": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base"
+          },
+          "idem_key": {
+            "type": "string",
+            "title": "Idem Key"
+          },
+          "purpose": {
+            "type": "string",
+            "title": "Purpose",
+            "default": ""
+          },
+          "clearance": {
+            "type": "string",
+            "title": "Clearance",
+            "default": "team"
+          },
+          "content_hash": {
+            "type": "string",
+            "title": "Content Hash"
+          },
+          "approval_id": {
+            "type": "string",
+            "title": "Approval Id",
+            "default": ""
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "scope",
+          "idem_key",
+          "content_hash"
+        ],
+        "title": "RedactBody"
       },
       "RedispatchBody": {
         "properties": {
@@ -46206,6 +48597,11 @@
             "type": "string",
             "title": "Queue Wait",
             "default": ""
+          },
+          "session_conflict": {
+            "type": "boolean",
+            "title": "Session Conflict",
+            "default": false
           }
         },
         "type": "object",
@@ -46228,6 +48624,127 @@
           "admin_password"
         ],
         "title": "ResetPasswordBody"
+      },
+      "ResolveBody": {
+        "properties": {
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "purpose": {
+            "type": "string",
+            "title": "Purpose",
+            "default": ""
+          },
+          "clearance": {
+            "type": "string",
+            "title": "Clearance",
+            "default": "team"
+          }
+        },
+        "type": "object",
+        "required": [
+          "scope"
+        ],
+        "title": "ResolveBody"
+      },
+      "RestoreBody": {
+        "properties": {
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "base": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base"
+          },
+          "idem_key": {
+            "type": "string",
+            "title": "Idem Key"
+          },
+          "purpose": {
+            "type": "string",
+            "title": "Purpose",
+            "default": ""
+          },
+          "clearance": {
+            "type": "string",
+            "title": "Clearance",
+            "default": "team"
+          },
+          "content_hash": {
+            "type": "string",
+            "title": "Content Hash"
+          },
+          "approval_id": {
+            "type": "string",
+            "title": "Approval Id",
+            "default": ""
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "scope",
+          "idem_key",
+          "content_hash"
+        ],
+        "title": "RestoreBody"
+      },
+      "RetireBody": {
+        "properties": {
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "base": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Base"
+          },
+          "idem_key": {
+            "type": "string",
+            "title": "Idem Key"
+          },
+          "purpose": {
+            "type": "string",
+            "title": "Purpose",
+            "default": ""
+          },
+          "clearance": {
+            "type": "string",
+            "title": "Clearance",
+            "default": "team"
+          },
+          "unit_key": {
+            "type": "string",
+            "title": "Unit Key"
+          }
+        },
+        "type": "object",
+        "required": [
+          "scope",
+          "idem_key",
+          "unit_key"
+        ],
+        "title": "RetireBody"
       },
       "ReviewAnchorBody": {
         "properties": {
@@ -47301,6 +49818,29 @@
         "type": "object",
         "title": "SceneWishRequest"
       },
+      "SerialPRReleaseBody": {
+        "properties": {
+          "repo": {
+            "type": "string",
+            "title": "Repo"
+          },
+          "pr_number": {
+            "type": "integer",
+            "title": "Pr Number"
+          },
+          "reason": {
+            "type": "string",
+            "title": "Reason",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "repo",
+          "pr_number"
+        ],
+        "title": "SerialPRReleaseBody"
+      },
       "SetDefaultSceneBody": {
         "properties": {
           "scene_id": {
@@ -47577,6 +50117,39 @@
         },
         "type": "object",
         "title": "SreMergeExemptBody"
+      },
+      "StageBody": {
+        "properties": {
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "content": {
+            "type": "string",
+            "title": "Content"
+          },
+          "encoding": {
+            "type": "string",
+            "title": "Encoding",
+            "default": "text"
+          },
+          "purpose": {
+            "type": "string",
+            "title": "Purpose",
+            "default": ""
+          },
+          "clearance": {
+            "type": "string",
+            "title": "Clearance",
+            "default": "team"
+          }
+        },
+        "type": "object",
+        "required": [
+          "scope",
+          "content"
+        ],
+        "title": "StageBody"
       },
       "SubjectUpsert": {
         "properties": {
@@ -47921,7 +50494,8 @@
         "required": [
           "binding_ticket"
         ],
-        "title": "TransferBindBody"
+        "title": "TransferBindBody",
+        "description": "绑定转移确认请求体。\n\naccess_token/refresh_token 可选：票据按设计不携带平台令牌（凭据不出库），\n因此正常的\"确认转移\"请求里它们是空的——此时服务端把新绑定落成\nstatus=4（已绑定、待重新授权）并在响应里回 needs_reauth，前端据此直接把\n用户送去再授权一次；不再产出\"status=1 但没有 token\"的僵尸绑定。"
       },
       "TransferOwnerBody": {
         "properties": {
@@ -48430,6 +51004,65 @@
         },
         "type": "object",
         "title": "UpdateTaskBody"
+      },
+      "UploadBody": {
+        "properties": {
+          "scope": {
+            "type": "string",
+            "title": "Scope"
+          },
+          "unit_key": {
+            "type": "string",
+            "title": "Unit Key"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title",
+            "default": ""
+          },
+          "content": {
+            "type": "string",
+            "title": "Content"
+          },
+          "encoding": {
+            "type": "string",
+            "title": "Encoding",
+            "default": "text"
+          },
+          "visibility": {
+            "type": "string",
+            "title": "Visibility",
+            "default": "team"
+          },
+          "purpose": {
+            "type": "string",
+            "title": "Purpose",
+            "default": ""
+          },
+          "clearance": {
+            "type": "string",
+            "title": "Clearance",
+            "default": "team"
+          },
+          "idem_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idem Key"
+          }
+        },
+        "type": "object",
+        "required": [
+          "scope",
+          "unit_key",
+          "content"
+        ],
+        "title": "UploadBody"
       },
       "UsageBody": {
         "properties": {
@@ -49676,6 +52309,30 @@
       "/api/autopilot/tasks/{task_id}/trigger",
       "/api/chat/file/{conv_id}/{filename}",
       "/api/chat/tasks/{task_id}/cancel",
+      "/api/context/access",
+      "/api/context/approvals/approve",
+      "/api/context/approvals/expire",
+      "/api/context/approvals/reject",
+      "/api/context/approvals/request",
+      "/api/context/assemble",
+      "/api/context/audit",
+      "/api/context/capabilities",
+      "/api/context/ceiling",
+      "/api/context/changes",
+      "/api/context/cite",
+      "/api/context/claim-state",
+      "/api/context/materialize",
+      "/api/context/navigate",
+      "/api/context/publish",
+      "/api/context/read",
+      "/api/context/redact",
+      "/api/context/resolve",
+      "/api/context/restore-redaction",
+      "/api/context/retire",
+      "/api/context/search",
+      "/api/context/stage",
+      "/api/context/upload",
+      "/api/context/verify",
       "/api/devbox/credentials",
       "/api/devbox/credentials/install-status",
       "/api/devbox/credentials/revalidate",
@@ -49693,6 +52350,8 @@
       "/api/issues/{owner}/{repo}/pr/{pr_number}/diagnosis",
       "/api/issues/{owner}/{repo}/pr/{pr_number}/disposition",
       "/api/issues/{owner}/{repo}/scene-options",
+      "/api/latency/report",
+      "/api/obs/alerts/serial-pr/release",
       "/api/obs/dashboards",
       "/api/obs/dashboards/generate",
       "/api/obs/dashboards/{dashboard_id}",
@@ -49741,6 +52400,7 @@
       "/api/settings/llm-credentials/{cred_id}/toggle",
       "/api/settings/runtime-credentials/{cid}/max-concurrent",
       "/api/settings/runtime-credentials/{cid}/repos",
+      "/api/settings/sandbox-templates/{tpl_id}/probe",
       "/api/skills/by-id/{skill_id}/copy-to-repo",
       "/api/tasks/commit-binding",
       "/api/tasks/preflight",
@@ -49967,7 +52627,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 518,
+  "x-endpoint-count": 545,
   "x-groups": [
     "a2a",
     "agents",
@@ -49975,6 +52635,7 @@
     "authz",
     "categories",
     "chat",
+    "context",
     "dashboard",
     "devbox",
     "devstage",
@@ -49987,6 +52648,7 @@
     "im",
     "issues",
     "knowledge",
+    "latency",
     "obs",
     "org",
     "orgs",
@@ -50010,6 +52672,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "39a706a018ba4c254014c75b35d92c8f85370312",
-  "x-generated-at": "2026-12-25T10:02:37.103240+00:00"
+  "x-source-commit": "09e3d43b9c",
+  "x-generated-at": "2026-12-26T09:47:48.338541+00:00"
 }

@@ -4,8 +4,11 @@ import io
 import os
 from typing import TYPE_CHECKING
 
+from fastapi import HTTPException
+
 from src.kernel.host_identity import engine_host
 from src.kernel.config import log
+from src.kernel.db_errors import DB_ERRORS
 
 if TYPE_CHECKING:
     from src.api.openapi_merge import ContractDumpResult
@@ -425,6 +428,7 @@ async def start_mgmt_tasks(app) -> dict:
                             enqueue_sandbox_worker_job,
                             list_active_sandbox_worker_jobs,
                             sandbox_provider_ids_all,
+                            schedule_sandbox_template_probe_jobs,
                         )
                         from src.domains.runtime.engine.task_lock import run_with_distributed_lock
                         _pids = sandbox_provider_ids_all()
@@ -446,6 +450,20 @@ async def start_mgmt_tasks(app) -> dict:
                                     _info = (_snap or {}).get(str(_pid)) or {}
                                     if int(_info.get("executor_count") or 0) <= 0:
                                         continue
+                                    # 兜底扫描：worker 不再上报模板时，已发布且 pending/stale
+                                    # 的模板仍按同一个 probe 排程函数补建 job（容量/失败上限
+                                    # 沿用既有门禁，终态失败不重复排）。
+                                    try:
+                                        _pjob = await asyncio.to_thread(
+                                            schedule_sandbox_template_probe_jobs, _pid)
+                                        if (_pjob or {}).get("scheduled"):
+                                            log.info(
+                                                "Template probe sweep provider=%s scheduled=%s"
+                                                % (_pid, _pjob.get("scheduled")))
+                                    except (HTTPException, *DB_ERRORS) as _pje:
+                                        log.warning(
+                                            "Template probe sweep provider=%s failed: %s"
+                                            % (_pid, _pje))
                                     await asyncio.to_thread(
                                         enqueue_sandbox_worker_job, _pid, "scan",
                                         "system-template-reconcile")
@@ -539,23 +557,23 @@ async def start_mgmt_tasks(app) -> dict:
         log.warning(f"Authz decision log retention start failed: {e}")
 
     try:
-        async def _grape_context_loop():
+        async def _context_loop():
             try:
                 interval = float(os.environ.get("GRAPE_CONTEXT_SCAN_INTERVAL_SECONDS", "60") or 60)
             except ValueError:
                 interval = 60.0
+            from src.domains.context.scheduler import ContextScheduler
+            scheduler = ContextScheduler()
             while True:
                 try:
-                    from src.api.grape_context_wiring import get_service
-                    service = get_service()
-                    await asyncio.to_thread(service.due_scan)
+                    await asyncio.to_thread(scheduler.run_once)
                 except Exception as exc:
-                    log.warning(f"grape-context due scan failed: {exc}")
+                    log.warning(f"context due scan failed: {exc}")
                 await asyncio.sleep(max(1.0, interval))
 
-        h["grape_context_task"] = asyncio.create_task(_grape_context_loop())
+        h["context_task"] = asyncio.create_task(_context_loop())
     except Exception as e:
-        log.warning(f"grape-context scheduler start failed: {e}")
+        log.warning(f"context scheduler start failed: {e}")
 
     return h
 
@@ -568,11 +586,11 @@ async def stop_mgmt_tasks(app, h: dict) -> None:
             await _gsb_selftest
         except (asyncio.CancelledError, Exception):
             pass
-    _grape_context_task = h.get("grape_context_task")
-    if _grape_context_task:
-        _grape_context_task.cancel()
+    _context_task = h.get("context_task")
+    if _context_task:
+        _context_task.cancel()
         try:
-            await asyncio.wait_for(_grape_context_task, timeout=5)
+            await asyncio.wait_for(_context_task, timeout=5)
         except (asyncio.CancelledError, asyncio.TimeoutError):
             pass
     _lease_sweep_task = h.get("lease_sweep_task")
@@ -761,6 +779,14 @@ async def start_event_tasks(app, include_sweep_events: bool = True,
         start_bot_token_health()
     except Exception as e:
         log.warning(f"Bot token health check start failed: {e}")
+
+    try:
+        from src.domains.runtime.migrations.chat_conv_index_health import (
+            start_chat_conv_index_health,
+        )
+        h["chat_conv_index_health_task"] = start_chat_conv_index_health()
+    except Exception as e:
+        log.warning(f"chat_conversations index health check start failed: {e}")
     return h
 
 
@@ -793,6 +819,13 @@ async def stop_event_tasks(app, h: dict) -> None:
             await asyncio.wait_for(_h5, timeout=5)
         except (asyncio.CancelledError, asyncio.TimeoutError):
             pass
+    _ci = h.get("chat_conv_index_health_task")
+    if _ci:
+        _ci.cancel()
+        try:
+            await asyncio.wait_for(_ci, timeout=5)
+        except (asyncio.CancelledError, asyncio.TimeoutError) as _e:
+            log.debug(f"chat conv index health shutdown: {type(_e).__name__}")
 
 
 
@@ -1020,10 +1053,10 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
                                     if _bw_thr > 0:
                                         _bw_pct = round(min(_bw_mbps / _bw_thr * 100, 100.0), 1)
                             _server_metrics_loop._bw_prev = (_bw_now, _rx + _tx)
-                        except Exception:
-                            pass
-                    except Exception:
-                        pass
+                        except Exception as _bw_err:
+                            log.debug(f"server metrics bandwidth probe failed: {_bw_err}")
+                    except Exception as _bw_err:
+                        log.debug(f"server metrics bandwidth collection failed: {_bw_err}")
                     _now = datetime.now(timezone.utc).isoformat()
                     from src.domains.runtime import public as _rt_public_met
                     _rt_public_met.touch_device_credential_any(
@@ -1069,6 +1102,13 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
                     _a = await _obs_alerts.flush_aggregates()
                     if _a.get("summaries"):
                         log.info(f"Observability alert aggregates: {_a}")
+                    if _tick % 10 == 0:
+                        try:
+                            from src.domains.runtime import public as _rt_public
+                            await asyncio.to_thread(_rt_public.mark_silent_devices)
+                        except Exception as e:
+                            _obs_loops.fail("obs_alert", e)
+                            log.warning(f"Observability device lifecycle migrate failed: {e}")
                     if _tick % 120 == 0:
                         _n2 = await asyncio.to_thread(_obs_alerts.cleanup_events)
                         if _n2:
@@ -1183,6 +1223,31 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
         log.warning(f"Observability runtime sampler start failed: {e}")
 
     try:
+        from src.domains.insight.observability import log_signatures as _obs_log_sig
+        from src.domains.insight.observability import loops as _obs_loops_sig
+
+        _patrol_interval = int(os.environ.get("OBS_LOG_PATROL_INTERVAL_SEC", "3600") or 0)
+
+        async def _obs_log_patrol_loop():
+            while True:
+                await asyncio.sleep(max(1, _patrol_interval))
+                try:
+                    r = await asyncio.to_thread(
+                        _obs_log_sig.patrol_once, _patrol_interval)
+                    if (r.get("stats") or {}).get("families"):
+                        log.info(f"Observability log patrol: {r.get('summary')}")
+                    _obs_loops_sig.beat("obs_log_patrol")
+                except Exception as e:
+                    _obs_loops_sig.fail("obs_log_patrol", e)
+                    log.warning(f"Observability log patrol failed: {e}")
+
+        if _patrol_interval > 0:
+            h["obs_log_patrol_task"] = asyncio.create_task(_obs_log_patrol_loop())
+            log.info(f"Observability log patrol started ({_patrol_interval}s)")
+    except Exception as e:
+        log.warning(f"Observability log patrol start failed: {e}")
+
+    try:
         from src.domains.insight.observability import logs as _obs_logs_install
         _st = _obs_logs_install.install_master_logging()
         log.info(f"Observability log sink: {_st}")
@@ -1233,7 +1298,8 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
 
 async def stop_insight_tasks(app, h: dict) -> None:
     for _k in ("obs_alert_loop_task", "obs_rollup_task", "obs_sample_task",
-               "obs_trace_stamp_task", "server_metrics_task", "table_maintenance_task"):
+               "obs_trace_stamp_task", "obs_log_patrol_task",
+               "server_metrics_task", "table_maintenance_task"):
         _t = h.get(_k)
         if _t:
             _t.cancel()

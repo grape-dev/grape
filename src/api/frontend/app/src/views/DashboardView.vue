@@ -1830,6 +1830,7 @@ import { pluginsEnabled, uiConfig } from '../lib/features.js'
 import { CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
 import { isRepoManaged } from '../lib/repos-managed.js'
 import { stashCurrentRepo, stashReposBind } from '../lib/repos-bind-handoff.js'
+import { toRole } from '../lib/roles.js'
 import {
   linkedRepoDisplayName,
   linkedRepoOptionFor as findLinkedRepoOption,
@@ -3687,8 +3688,8 @@ function loopRingHtml(nodes) {
     const on = phases[i].nodes.length > 0
     return (
       `<linearGradient id="lp-ring-${ringUid}-${i}" gradientUnits="userSpaceOnUse" x1="${g.x1}" y1="${g.y1}" x2="${g.x2}" y2="${g.y2}">` +
-      `<stop offset="0" stop-color="${on ? 'var(--scope-user-1)' : 'var(--b)'}"/>` +
-      `<stop offset="1" stop-color="${on ? 'var(--pu)' : 'var(--b-strong)'}"/></linearGradient>`
+      `<stop offset="0" stop-color="${on ? 'var(--loop-ring-on-1)' : 'var(--loop-ring-off-1)'}"/>` +
+      `<stop offset="1" stop-color="${on ? 'var(--loop-ring-on-2)' : 'var(--loop-ring-off-2)'}"/></linearGradient>`
     )
   }).join('')
   const arcs = RING_ARCS.map(
@@ -4624,8 +4625,8 @@ function toggleAgent(agentType) {
     // Issue #3564：禁用时同清孤儿优先级，防启用后未重开引擎弹窗带旧键保存触发 strict 400
     node.engine_priorities = {}
     // 停掉 VOD 时解除它给 SRE 打的「技能已内置」锁，避免 SRE 被永久留在关闭态
-    if ((node.tag || node.id) === 'vod') {
-      const sreNode = editNodes.value.find((n) => (n.tag || n.id) === 'sre')
+    if (toRole(node.tag || node.id) === 'aligner') {
+      const sreNode = editNodes.value.find((n) => toRole(n.tag || n.id) === 'releaser')
       if (sreNode) sreNode.lockedByVodSkill = false
     }
   }
@@ -4720,9 +4721,9 @@ const skillGroups = computed(() => {
 const VOD_SKILL_LOCKS_SRE = /开发者声音分析|sound[-_ ]?analysis.*cli|cli.*sound[-_ ]?analysis/i
 function applySreLockForVodSkill(node, skillName) {
   const tag = node && (node.tag || node.id)
-  if (tag !== 'vod') return
+  if (toRole(tag) !== 'aligner') return
   const sre = editNodes.value.find(function (n) {
-    return (n.tag || n.id) === 'sre'
+    return toRole(n.tag || n.id) === 'releaser'
   })
   if (!sre) return
   const lock = VOD_SKILL_LOCKS_SRE.test(skillName || '')

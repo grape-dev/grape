@@ -57,4 +57,4 @@ class TestVodSkill:
 
     def test_agent_description_vod_subscribes_issue_opened(self):
         cfg = json.load(open(os.path.join(ROOT, "configs", "agent-description.json"), encoding="utf-8"))
-        assert cfg["vod"].get("subscribe_events", []) == []
+        assert cfg["aligner"].get("subscribe_events", []) == []

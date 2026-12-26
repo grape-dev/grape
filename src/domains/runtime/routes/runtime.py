@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, NoReturn, Union
 from fastapi import APIRouter, HTTPException, Depends, Request, Query
+from src.kernel.db_errors import DB_ERRORS
 from starlette.requests import ClientDisconnect
 from pydantic import BaseModel, create_model, field_validator, model_validator
 from src.kernel.policy_metrics import POLICY_METRIC_KEYS
@@ -703,6 +704,8 @@ class LogLineBody(BaseModel):
     ts: str = ""
     level: str = ""
     message: str = ""
+    task_id: str = ""
+    runtime_id: int = 0
 
 
 class _HeartbeatBodyBase(BaseModel):
@@ -777,6 +780,15 @@ def _merge_workspace_identity(task: dict, identity: dict | None) -> bool:
         log.warning(f"workspace identity merge failed seq={_seq}: {e}")
         return False
 
+def _log_line_rid_fallback(runtime_ids: list[int]) -> int:
+    """Issue #6492：log_lines 行内未携带 runtime_id 时的回退归属。
+
+    心跳 runtime_ids 恰为单值 → 该值即行级归属（凭据下唯一在线 runtime，
+    无歧义）；多值凭据没有行级归属线索，不猜——落 0，新 worker 行内打标
+    上线后自愈。
+    """
+    return runtime_ids[0] if len(runtime_ids) == 1 else 0
+
 
 class TaskStartBody(BaseModel):
     workspace_identity: dict | None = None
@@ -835,6 +847,7 @@ class RequeueBody(BaseModel):
     force: bool = False
     run_token: str = ""
     queue_wait: str = ""
+    session_conflict: bool = False
 
 
 
@@ -869,6 +882,14 @@ def _resolve_probe_fresh_window() -> int:
         return _default
     return _window
 
+
+
+def _positive_int(value) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return parsed if parsed > 0 else 0
 
 
 def _parse_ri_platform(ri_raw) -> str:
@@ -1061,6 +1082,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
             _ri_val = _ri_sanitized
             _ri_platform = (rt.get("provider") or "").strip() or _parse_ri_platform(_ri_val)
             _ri_type = (rt.get("runtime_type") or "").strip() or ("cloud" if _ri_platform else "local")
+            _prior_cloud = False
             if row:
                 rid = row[0]
                 _row_desired_json = row[5] or "[]"
@@ -1068,7 +1090,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 try:
                     apply_runtime_state(c, rid, "online", datetime.now(timezone.utc).isoformat())
                     _model_name = str(rt.get("model") or "").strip()[:120]
-                    c.execute("UPDATE agent_runtimes SET name=?, version=?, healthy=?, installed=1, cli_path=?, local_skills=?, worker_version=?, engine_uid=?, credential_uid=?, runtime_info=?, provider=?, runtime_type=?"
+                    c.execute("UPDATE agent_runtimes SET name=?, version=?, healthy=?, installed=1, cli_path=?, local_skills=?, worker_version=?, engine_uid=?, credential_uid=?, runtime_info=?, provider=?, runtime_type=?, detached_from_scenes_at=''"
                               + (", role_tags=?" if _role_tags_json else "")
                               + (", model_name=?, model_source='worker_report', model_reported_at=?" if _model_name else "")
                               + " WHERE id=?",
@@ -1083,7 +1105,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 except Exception:
                     apply_runtime_state(c, rid, "online", datetime.now(timezone.utc).isoformat())
                     _model_name = str(rt.get("model") or "").strip()[:120]
-                    c.execute("UPDATE agent_runtimes SET name=?, version=?, healthy=?, installed=1, cli_path=?, local_skills=?, worker_version=?"
+                    c.execute("UPDATE agent_runtimes SET name=?, version=?, healthy=?, installed=1, cli_path=?, local_skills=?, worker_version=?, detached_from_scenes_at=''"
                               + (", role_tags=?" if _role_tags_json else "")
                               + (", model_name=?, model_source='worker_report', model_reported_at=?" if _model_name else "")
                               + " WHERE id=?",
@@ -1418,8 +1440,9 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                             f"credential={credential_id}: {_wi_hb_e}")
         if body.runtime_ids:
             ph = ",".join("?" for _ in body.runtime_ids)
-            c.execute(f"UPDATE agent_runtimes SET status='online', last_seen_at=? "
-                      f"WHERE id IN ({ph}) AND credential_id=? AND COALESCE(installed,1)!=0",
+            c.execute(f"UPDATE agent_runtimes SET status='online', last_seen_at=?, "
+                      f"detached_from_scenes_at='' WHERE id IN ({ph}) AND credential_id=? "
+                      f"AND COALESCE(installed,1)!=0",
                       [now] + body.runtime_ids + [credential_id])
             if body.probe_results:
                 for _pname, _pdata in body.probe_results.items():
@@ -1648,11 +1671,35 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                     "worker_name": _wname,
                 }
                 _wf_fp.write(_json.dumps(_entry, ensure_ascii=False) + "\n")
+        _fb_rid = _log_line_rid_fallback(body.runtime_ids)
         try:
+            import re as _re
             from src.domains.insight import public as _obs_public
+            from src.domains.insight.observability.logs import extract_runtime_id as _extract_rid
+            _engine_label = _re.compile(r"engine:([A-Za-z0-9_.\-]+)")
+            _rid_by_name: dict[str, int] = {}
+
+            def _rid_for_log(_msg: str) -> int:
+                _rid = _extract_rid(_msg)
+                if _rid:
+                    return _rid
+                _m = _engine_label.search(_msg)
+                if not _m:
+                    return _fb_rid
+                _name = _m.group(1)
+                if _name not in _rid_by_name:
+                    try:
+                        from src.domains.runtime.engine.instances import resolve_instance_id
+                        _rid_by_name[_name] = int(resolve_instance_id(_name) or 0)
+                    except Exception:
+                        _rid_by_name[_name] = 0
+                return _rid_by_name[_name] or _fb_rid
+
             _recs = [{"ts": (ll.ts or now), "level": ll.level, "component": "worker",
                       "msg": ll.message, "source": _wname or f"worker-{credential_id}",
-                      "runtime_id": 0} for ll in body.log_lines]
+                      "task_id": ll.task_id or "",
+                      "runtime_id": (ll.runtime_id or 0) or _rid_for_log(ll.message or "")}
+                     for ll in body.log_lines]
             _obs_public.ingest_logs(_recs, default_source=_wname or f"worker-{credential_id}")
         except Exception as _ole:
             log.warning(f"obs_log worker ingest failed: {_ole}")
@@ -1942,8 +1989,7 @@ def _require_runtime_owned(runtime_id: int, credential_id: int) -> None:
         _cid = 0
     if _cid <= 0:
         return
-    with db_lock:
-        c = db.cursor()
+    with _domain_cursor("runtime") as c:
         c.execute("SELECT 1 FROM agent_runtimes WHERE id=? AND credential_id=?",
                   (runtime_id, _cid))
         if not c.fetchone():
@@ -2742,8 +2788,7 @@ def _resolve_runtime_by_uid(engine_uid: str, fallback_runtime_id: int,
 
 def _require_runtime_owned_uid(engine_uid: str, credential_id: int) -> int:
     uid = (engine_uid or "").strip().lower()
-    with db_lock:
-        c = db.cursor()
+    with _domain_cursor("runtime") as c:
         row = c.execute(
             "SELECT id FROM agent_runtimes WHERE engine_uid=? AND credential_id=? LIMIT 1",
             (uid, credential_id)).fetchone()
@@ -3103,7 +3148,8 @@ def runtime_task_requeue(task_id: str, body: RequeueBody = RequeueBody(),
         raise HTTPException(status_code=404, detail={"code": 404, "message": "task not found"})
     ok = service.requeue_task(task_id, force=bool(body.force),
                               expect_started_at=body.run_token or None,
-                              queue_wait=str(body.queue_wait or ""))
+                              queue_wait=str(body.queue_wait or ""),
+                              session_conflict=bool(body.session_conflict))
     return {"status": "requeued", "recycled": ok}
 
 
@@ -3864,6 +3910,56 @@ def _log_worker_package(route: str, pkg: str, *, phase: str) -> None:
     log.info("worker package download end route=%s bytes=%s", route, size)
 
 
+def _serve_cached_worker_package(*, nginx_redirect: bool):
+    """只读下发缓存中的 worker 安装包（Issue #6923），不在请求内构建。
+
+    - 缓存包存在：直接下发（失配时优先发上一版可用包，标记 stale 并登记后台
+      单飞重建——可用性优先，重建在后台收敛）；
+    - 无任何可用包（冷启动）：登记后台单飞构建后返回 503 + Retry-After，
+      错误体按后台构建状态区分「构建中/上次构建失败」。
+    """
+    from fastapi.responses import FileResponse, Response
+    from src.kernel import worker_package as wp
+    pkg = wp.PKG_PATH
+    if not os.path.isfile(pkg):
+        st = wp.background_build_status()
+        wp.start_background_build()
+        if st.get("state") == "failed":
+            raise HTTPException(
+                status_code=503,
+                detail={"code": 503, "message": "worker package build failed, retry later",
+                        "build_state": "failed", "build_error": st.get("error", "")},
+                headers={"Retry-After": "30"},
+            )
+        raise HTTPException(
+            status_code=503,
+            detail={"code": 503, "message": "worker package build in progress, retry later",
+                    "build_state": "building"},
+            headers={"Retry-After": "30"},
+        )
+    try:
+        stale = wp.cache_stamp_stale()
+    except Exception as _e:
+        log.warning(f"worker_package: cache stamp check failed: {_e}")
+        stale = False
+    if stale:
+        log.info(
+            f"worker_package: serving stale cached package (stamp mismatch), "
+            f"background rebuild scheduled: code={wp.worker_code_version()}")
+        wp.start_background_build()
+    if nginx_redirect and os.environ.get("GRAPE_WORKER_NGINX_REDIRECT", "").lower() in ("1", "true", "yes"):
+        _nginx_path = pkg[1:] if pkg.startswith("/") else pkg
+        return Response(
+            headers={
+                "Content-Type": "application/gzip",
+                "Content-Disposition": 'attachment; filename="grape-worker.tar.gz"',
+                "X-Accel-Redirect": f"/_internal/{_nginx_path}",
+            },
+            status_code=200,
+        )
+    return FileResponse(pkg, media_type="application/gzip", filename="grape-worker.tar.gz")
+
+
 @router.get("/grape-worker.tar.gz")
 def runtime_worker_package_public():
     global _pkg_download_count
@@ -3872,6 +3968,7 @@ def runtime_worker_package_public():
             raise HTTPException(status_code=429, detail={"code": 429, "message": "too many concurrent downloads, retry later"})
         _pkg_download_count += 1
     _log_worker_package("public", "", phase="start")
+    from src.kernel import worker_package as wp
     try:
         from fastapi.responses import FileResponse, Response
         from src.kernel.worker_package import build_package
@@ -3887,6 +3984,7 @@ def runtime_worker_package_public():
         if os.environ.get("GRAPE_WORKER_NGINX_REDIRECT", "").lower() in ("1", "true", "yes"):
             _nginx_path = pkg[1:] if pkg.startswith("/") else pkg
             _log_worker_package("public", pkg, phase="end")
+            from fastapi.responses import Response
             return Response(
                 headers={
                     "Content-Type": "application/gzip",
@@ -3896,6 +3994,7 @@ def runtime_worker_package_public():
                 status_code=200,
             )
         _log_worker_package("public", pkg, phase="end")
+        from fastapi.responses import FileResponse
         return FileResponse(pkg, media_type="application/gzip", filename="grape-worker.tar.gz")
     finally:
         with _pkg_download_lock:
@@ -4534,18 +4633,15 @@ async def runtime_traces_relay(request: Request,
 def runtime_whoami(cred: CredentialContext = Depends(_require_credential_ctx)):
     with _domain_cursor("runtime") as c:
         c.execute(
-            "SELECT name, cred_type, platform, credential_uid FROM runtime_credentials WHERE id=? AND status='active'",
+            "SELECT name, cred_type, platform, credential_uid, last_seen_at FROM runtime_credentials WHERE id=? AND status='active'",
             (cred.id,))
         row = c.fetchone()
         _cred_max = _credential_max_concurrent(c, cred.id)
     if not row:
         raise HTTPException(status_code=401, detail={"code": 401, "message": "runtime credential revoked or not found"})
     name, cred_type, platform = row[0] or "", (row[1] or "worker").lower(), (row[2] or "").lower()
-    _cred_uid = ""
-    try:
-        _cred_uid = row[3] or ""
-    except IndexError:
-        _cred_uid = ""
+    _cred_uid = (row[3] if len(row) > 3 else "") or ""
+    _last_seen = (row[4] if len(row) > 4 else "") or ""
     return {
         "credential_id": cred.id,
         "name": name,
@@ -4554,6 +4650,7 @@ def runtime_whoami(cred: CredentialContext = Depends(_require_credential_ctx)):
         "scope": cred.scope,
         "credential_uid": _cred_uid,
         "max_concurrent": _cred_max,
+        "last_seen_at": _last_seen,
     }
 
 
@@ -5516,8 +5613,12 @@ def _write_kill_failed_runtime_only(sandbox_id: str, now_iso: str, error: str = 
 
 
 def _is_platform_admin_user(user: dict) -> bool:
-    u = user or {}
-    return str(u.get("token_type") or "") == "admin" or bool(u.get("is_admin"))
+    try:
+        from src.domains.mgmt import public as _mg_pa
+        return _mg_pa.is_platform_admin_user(user)
+    except ImportError as _e:
+        log.warning(f"platform admin check unavailable: {_e}")
+        return False
 
 
 def _cloud_sandbox_visible_repo_keys(user: dict):
@@ -6317,7 +6418,7 @@ def runtime_skill_egress(skill_name: str = "", skill_id: int = 0,
 
 @router.get("/admin/sandbox/engines", operation_id="runtime_sandbox_engines",
             summary="查询引擎维度沙箱开关")
-def get_engine_sandbox_config(user: dict = Depends(require_no_session_token)):
+def get_engine_sandbox_config(user: dict = Depends(require_no_session_token_or_admin)):
     if not _is_platform_admin_user(user):
         raise HTTPException(status_code=403, detail={
             "code": 403, "error_code": "ADMIN_ONLY",
@@ -6415,11 +6516,17 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
             from src.domains.runtime.public import credential_scope_owner
             _scope_info = credential_scope_owner(int(credential_id))
             _cred_scope = str((_scope_info or ("", ""))[0] or "").lower()
-        except Exception:
+        except DB_ERRORS as _scope_e:
+            log.warning(f"sandbox report credential scope lookup failed: {_scope_e}")
             _cred_scope = ""
-        from src.domains.mgmt.public import template_policy_for_scope
+        from src.domains.mgmt.public import (
+            sandbox_template_visibility_for_scope,
+            template_policy_for_scope,
+        )
         _tpl_policy = template_policy_for_scope(_cred_scope)
         _user_provisioning = _tpl_policy.auto_probe
+        _tpl_source = "worker-report"
+        _tpl_visibility = sandbox_template_visibility_for_scope(_cred_scope)
         _tpl_upserted = 0
         _tpl_added = 0
         _tpl_updated = 0
@@ -6450,6 +6557,8 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
             from src.domains.mgmt import public as _mg_pub_tpl
             _exists = _mg_pub_tpl.sandbox_template_id(pid, _tid)
             if not _exists:
+                if _mg_pub_tpl.sandbox_template_tombstoned(pid, _tid):
+                    continue
                 from src.kernel.sandbox_uid import new_row_uid as _nru_tp
                 _mg_pub_tpl.insert_sandbox_template(
                     _nru_tp(), t.get("alias") or _tid, pid, _tid,
@@ -6457,7 +6566,8 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
                     _tpl_policy.initial_enabled,
                     _owner_name or "sandbox-worker", _now_tpl,
                     review_status=_tpl_policy.initial_review_status,
-                    source_status="ready")
+                    source_status="ready", source=_tpl_source,
+                    visibility=_tpl_visibility)
                 _tpl_added += 1
             else:
                 _tpl_updated += 1
@@ -6465,8 +6575,9 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
             _mg_pub_tpl.update_sandbox_template_scan(
                 pid, _tid, name=t.get("alias") or "",
                 description=t.get("description") or "", now=_now_tpl,
-                probe_done=_probe_done, probe_ok=bool(_eng_map.get(_tid)),
-                engines=_eng_map.get(_tid) or [])
+                probe_done=_probe_done, probe_ok=_probe_done,
+                engines=_eng_map.get(_tid) or [],
+                source=_tpl_source, visibility=_tpl_visibility)
             _tpl_upserted += 1
         _now_iso = datetime.now(timezone.utc).isoformat()
         _probe_engines_seen: set[str] = set()
@@ -6487,7 +6598,7 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
                 f"AND engine_type IN ({_ph})",
                 (_now_iso, str(pid), *sorted(_probe_engines_seen)))
         _engines_bound = 0
-        if _user_provisioning:
+        if _user_provisioning and _probe_engines_seen:
             c.execute(
                 "UPDATE agent_runtimes SET probe_status='ok', probe_last=?, "
                 "probe_ok_streak=COALESCE(probe_ok_streak,0)+1 "
@@ -6525,9 +6636,10 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
                 if _manual_hits:
                     continue
                 from src.domains.mgmt import public as _mg_pub_up
-                _mg_pub_up.upsert_sandbox_template_binding(
+                _ups_res = _mg_pub_up.upsert_sandbox_template_binding(
                     pid, _et, _tpl_db_id, (eng.get("version") or "")[:64], _now_iso)
-                _engines_bound += 1
+                if _ups_res in ("inserted", "updated"):
+                    _engines_bound += 1
                 try:
                     c.execute(
                         "UPDATE agent_runtimes SET probe_status='ok', probe_last=?, "
@@ -6535,15 +6647,24 @@ def sandbox_provider_report(body: SandboxProviderReportBody,
                         "WHERE runtime_type='cloud' AND provider_id=? "
                         "AND (template_id=? OR template_id=?) AND engine_type=?",
                         (_now_iso, str(pid), str(_tpl_db_id), str(_te_tid), _et))
-                except Exception as _pe:
+                except DB_ERRORS as _pe:
                     log.debug(f"sandbox provider report probe evidence update failed: {_pe}")
         db.commit()
+    _probe_jobs_scheduled = 0
+    try:
+        from src.domains.mgmt.public import schedule_sandbox_template_probe_jobs
+        _probe_jobs_scheduled = int(
+            (schedule_sandbox_template_probe_jobs(pid, scope=_cred_scope) or {})
+            .get("scheduled") or 0)
+    except (HTTPException, *DB_ERRORS) as _sch_e:  # 自动排程失败不阻断上报响应
+        log.warning(f"sandbox provider report probe schedule failed provider={pid}: {_sch_e}")
     log.info(f"sandbox provider report: cred={credential_id} platform={platform} provider_id={pid} "
              f"templates={_tpl_upserted} engines_detected={_engines_bound} owner={_owner_name}")
     return {"provider_id": pid, "templates_upserted": _tpl_upserted,
             "added": _tpl_added, "updated": _tpl_updated, "disabled": 0,
             "engines_detected": _engines_bound, "status": "ok",
-            "auto_probe": bool(_tpl_policy.auto_probe)}
+            "auto_probe": bool(_tpl_policy.auto_probe),
+            "probe_jobs_scheduled": _probe_jobs_scheduled}
 
 
 class ContractGuardSignalBody(BaseModel):

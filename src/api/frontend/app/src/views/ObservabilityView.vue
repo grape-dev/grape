@@ -3,9 +3,26 @@
     <!-- ═══ 头部：标题 + 刷新控制 ═══ -->
     <div class="cd obv-shell">
       <div class="obv-head">
-        <h2 class="obv-title">{{ t('workbench_title') }}</h2>
+        <div class="obv-headleft">
+          <h2 class="obv-title">{{ t('workbench_title') }}</h2>
+          <button
+            v-if="fbLoggedIn"
+            type="button"
+            class="bt bt-o bt-s obv-fb-entry"
+            :title="t('fb.entry')"
+            :aria-label="t('fb.entry')"
+            @click="openFeedback()"
+          >
+            <span class="obv-fb-ico" aria-hidden="true">💭</span>
+            <span class="obv-fb-full">
+              <span class="obv-fb-main">{{ t('fb.entry') }}</span>
+              <span class="obv-fb-sub">{{ t('fb.entry_sub') }}</span>
+            </span>
+          </button>
+        </div>
         <div v-if="section === 'overview'" class="obv-headtools">
           <span class="ts t3">{{ lastUpdate }}</span>
+          <span v-if="ovStale" class="ts t3 obv-stale">{{ ovStaleText }}</span>
           <span class="stabs obv-rangbar">
             <a
               v-for="r in ['1h', '6h', '24h', '7d']"
@@ -20,7 +37,7 @@
         <div v-else class="obv-headtools">
           <span class="ts t3">{{ lastUpdate }}</span>
           <button class="bt bt-o bt-s" @click="headerRefresh()">{{ t('refresh') }}</button>
-          <label class="ts t3 obv-autolbl"
+          <label v-if="section !== 'plugins'" class="ts t3 obv-autolbl"
             ><input v-model="autoOn" type="checkbox" style="margin: 0" @change="toggleAuto" />{{
               t('auto_refresh')
             }}</label
@@ -31,7 +48,7 @@
       <!-- ═══ 页内大 Tab（三视图） ═══ -->
       <div class="obv-bigtabs">
         <a
-          v-for="v in ['overview', 'devices', 'inspect', 'mine']"
+          v-for="v in ['overview', 'devices', 'inspect', 'plugins', 'mine']"
           :key="v"
           :class="{ on: section === v }"
           @click="switchSection(v)"
@@ -82,7 +99,7 @@
             <div class="obv-kpigrid">
               <div class="cd obv-kpi">
                 <div class="ts t3">{{ t('ov.kpi_queue') }}</div>
-                <div class="obv-kpi-v">{{ ovKpis.queue_depth || 0 }}</div>
+                <div class="obv-kpi-v">{{ ovKpiQueue }}</div>
               </div>
               <div class="cd obv-kpi">
                 <div class="ts t3">{{ t('ov.kpi_success') }}</div>
@@ -98,32 +115,31 @@
               </div>
               <div class="cd obv-kpi">
                 <div class="ts t3">{{ t('ov.kpi_tokens') }}</div>
-                <div class="obv-kpi-v">{{ (ovKpis.tokens || 0).toLocaleString() }}</div>
-                <div class="ts t3">{{ t('ov.scope') }}{{ (ovScope && ovScope.repos) || 0 }}</div>
+                <div class="obv-kpi-v">{{ ovKpiTokens }}</div>
+                <div class="ts t3">{{ t('ov.scope') }}{{ ovScopeRepos }}</div>
               </div>
             </div>
             <!-- 图表 -->
             <div class="obv-chartgrid">
               <div class="cd obv-chartbox">
                 <div class="ts t3 obv-chart-lbl">{{ t('ov.chart_outcome') }}</div>
-                <div :ref="(el) => setChartEl('chartOutcome', el)" class="obv-chart240"></div>
+                <div v-if="ovChartEmpty('task_outcome')" class="obv-empty">{{ t('no_data') }}</div>
+                <div v-else :ref="(el) => setChartEl('chartOutcome', el)" class="obv-chart240"></div>
               </div>
               <div class="cd obv-chartbox">
                 <div class="ts t3 obv-chart-lbl">{{ t('ov.chart_model') }}</div>
-                <div :ref="(el) => setChartEl('chartModel', el)" class="obv-chart240"></div>
+                <div v-if="ovChartEmpty('model_share')" class="obv-empty">{{ t('no_data') }}</div>
+                <div v-else :ref="(el) => setChartEl('chartModel', el)" class="obv-chart240"></div>
               </div>
               <div class="cd obv-chartbox">
                 <div class="ts t3 obv-chart-lbl">{{ t('ov.chart_token') }}</div>
-                <div :ref="(el) => setChartEl('chartToken', el)" class="obv-chart220"></div>
+                <div v-if="ovChartEmpty('token_trend')" class="obv-empty">{{ t('no_data') }}</div>
+                <div v-else :ref="(el) => setChartEl('chartToken', el)" class="obv-chart220"></div>
               </div>
             </div>
           </template>
         </template>
 
-        <!-- 用户自定义看板 -->
-        <template v-else-if="section === 'mine'">
-          <UserDashboards />
-        </template>
         <!-- 设备与引擎 -->
         <template v-else-if="section === 'devices'">
 <template v-if="tab === 'overview'">
@@ -394,7 +410,7 @@
           </select>
           <select v-model="sbx.stateFilter" class="obv-sbxsel" @change="sbxFilter()">
             <option value="">{{ t('sbx.sbx_all_states') }}</option>
-            <option v-for="st in ['running', 'killed', 'kill_failed', 'stale', 'creating', 'setup_failed']" :key="st" :value="st">{{ st }}</option>
+            <option v-for="st in ['running', 'killed', 'kill_failed', 'stale', 'creating', 'setup_failed']" :key="st" :value="st">{{ sbxStateLabel(st) }}</option>
           </select>
           <button class="bt bt-o bt-s" @click="sbxFilter()">{{ t('sbx.sbx_search_btn') }}</button>
           <button class="bt bt-o bt-s" @click="sbxLoad()">{{ t('sbx.sbx_refresh') }}</button>
@@ -443,7 +459,7 @@
                 </td>
                 <td class="mono" :title="s.engine || ''">{{ s.engine || '—' }}</td>
                 <td :style="{ color: sbxStateColor(s.state) }">
-                  {{ s.state
+                  {{ sbxStateLabel(s.state)
                   }}<span
                     v-if="s.state === 'setup_failed' && s.last_error"
                     style="cursor: pointer; margin-left: 4px"
@@ -533,6 +549,333 @@
       </template>
         </template>
 
+        <!-- 插件观测（Issue #5516：趋势 + 明细分页 + 全引擎覆盖矩阵） -->
+        <template v-else-if="section === 'plugins'">
+          <TinyLoadingTip v-if="pgLoading" :text="t('loading')" />
+          <div v-else-if="pgError" class="error">{{ pgError }}</div>
+          <template v-else>
+            <!-- 顶部工具行：覆盖矩阵开关 -->
+            <div class="obv-pgtopbar">
+              <label class="ts t3 obv-autolbl"
+                ><input
+                  v-model="pgIncludeDisabled"
+                  type="checkbox"
+                  style="margin: 0"
+                  @change="loadPgCoverage()"
+                />{{ t('pg.cov_show_disabled') }}</label
+              >
+            </div>
+            <!-- KPI -->
+            <div class="obv-kpigrid">
+              <div class="cd obv-kpi">
+                <div class="ts t3">{{ t('pg.kpi_calls') }}</div>
+                <div class="obv-kpi-v">{{ (pgSummary.total_calls || 0).toLocaleString() }}</div>
+              </div>
+              <div class="cd obv-kpi">
+                <div class="ts t3">{{ t('pg.kpi_failed') }}</div>
+                <div class="obv-kpi-v">{{ (pgSummary.total_failed || 0).toLocaleString() }}</div>
+              </div>
+              <div class="cd obv-kpi">
+                <div class="ts t3">{{ t('pg.kpi_plugins') }}</div>
+                <div class="obv-kpi-v">{{ (pgSummary.plugins || []).length }}</div>
+              </div>
+              <div class="cd obv-kpi">
+                <div class="ts t3">{{ t('pg.kpi_fail_rate') }}</div>
+                <div class="obv-kpi-v">{{ pgFailRateText }}</div>
+              </div>
+            </div>
+            <!-- 调用趋势（叠柱：调用/失败） -->
+            <div class="cd obv-chartbox">
+              <div class="obv-chart-head">
+                <span class="ts t3 obv-chart-lbl">{{ t('pg.chart_trend') }}</span>
+                <span class="stabs obv-rangbar">
+                  <a
+                    v-for="r in ['24h', '72h', '7d', '30d']"
+                    :key="r"
+                    :class="{ ac: pgRange === r }"
+                    @click="setPgRange(r)"
+                    >{{ r }}</a
+                  >
+                </span>
+              </div>
+              <div :ref="(el) => setChartEl('chartPgTrend', el)" class="obv-chart220"></div>
+            </div>
+            <!-- 按插件统计 -->
+            <div class="cd">
+              <div class="cd-h">
+                <h2 class="ts t2">{{ t('pg.stats_title') }}</h2>
+              </div>
+              <EmptyState v-if="!pgStatsRows.length" :title="t('pg.empty')" :desc="t('pg.empty_desc')" />
+              <div v-else class="tw">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>{{ t('pg.stats_plugin') }}</th>
+                      <th>{{ t('pg.stats_calls') }}</th>
+                      <th>{{ t('pg.stats_failed') }}</th>
+                      <th>{{ t('pg.stats_rate') }}</th>
+                      <th>{{ t('pg.stats_avg') }}</th>
+                      <th>{{ t('pg.stats_last') }}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="p in pgStatsRows" :key="p.plugin">
+                      <td style="font-weight: 600">{{ p.plugin }}</td>
+                      <td>{{ p.calls }}</td>
+                      <td :style="{ color: p.failed ? 'var(--r)' : 'var(--t2)' }">{{ p.failed }}</td>
+                      <td>{{ pgRateText(p) }}</td>
+                      <td class="ts t2">{{ p.avg_duration_ms }}</td>
+                      <td class="ts t2">{{ pgFmtTime(p.last_called_at) }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+            <!-- 调用明细（分页 + 组合筛选） -->
+            <div class="cd">
+              <div class="cd-h">
+                <h2 class="ts t2">{{ t('pg.detail_title') }}</h2>
+                <span class="ts t3">{{ t('pg.detail_hint') }}</span>
+              </div>
+              <div class="obv-logfilter">
+                <select v-model="pgFacetPlugin" class="obv-logsel" @change="pgApplyFilters()">
+                  <option value="">{{ t('pg.filter_plugin') }}</option>
+                  <option v-for="p in pgFacetPlugins" :key="p" :value="p">{{ p }}</option>
+                </select>
+                <select v-model="pgOutcome" class="obv-logsel" @change="pgApplyFilters()">
+                  <option value="">{{ t('pg.filter_outcome') }}</option>
+                  <option
+                    v-for="oc in ['success', 'failed', 'timeout']"
+                    :key="oc"
+                    :value="oc"
+                    >{{ t('pg.outcome_' + oc) }}</option
+                  >
+                </select>
+                <input
+                  v-model="pgQ"
+                  type="text"
+                  class="obv-logq"
+                  :placeholder="t('pg.search_ph')"
+                  @keydown.enter.exact.prevent="pgApplyFilters()"
+                />
+                <button class="bt bt-o bt-s" @click="pgApplyFilters()">{{ t('search') }}</button>
+                <span class="ts t3">{{
+                  t('pg.count_text', {
+                    page: pgPage + 1,
+                    pages: pgTotalPages,
+                    total: pgTotal,
+                  })
+                }}</span>
+              </div>
+              <TinyLoadingTip v-if="pgDetailLoading" :text="t('loading')" />
+              <EmptyState
+                v-else-if="!pgItems.length"
+                :kind="pgFilterActive ? 'search' : 'empty'"
+                :title="pgFilterActive ? t('empty_search_title') : t('pg.empty')"
+                :desc="pgFilterActive ? t('empty_search_desc') : t('pg.empty_desc')"
+              >
+                <button v-if="pgFilterActive" class="bt bt-o" @click="clearPgFilters">
+                  {{ t('empty_clear') }}
+                </button>
+              </EmptyState>
+              <div v-else class="tw">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>{{ t('pg.col_time') }}</th>
+                      <th>{{ t('pg.col_plugin') }}</th>
+                      <th>{{ t('pg.col_command') }}</th>
+                      <th>{{ t('pg.col_adapter') }}</th>
+                      <th>{{ t('pg.col_outcome') }}</th>
+                      <th>{{ t('pg.col_duration') }}</th>
+                      <th>{{ t('pg.col_exit') }}</th>
+                      <th>{{ t('pg.col_task') }}</th>
+                      <th>{{ t('pg.col_engine') }}</th>
+                      <th>{{ t('pg.col_repo') }}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <template v-for="it in pgItems" :key="it.id">
+                      <tr @click="pgToggleRow(it.id)" style="cursor: pointer">
+                        <td class="ts t2">{{ pgFmtTime(it.ts) }}</td>
+                        <td style="font-weight: 600">{{ it.plugin }}</td>
+                        <td>{{ it.command || '—' }}</td>
+                        <td class="ts t2">{{ it.adapter || '—' }}</td>
+                        <td :style="{ color: pgOutcomeColor(it.outcome), fontWeight: 'bold' }">
+                          {{ t('pg.outcome_' + (it.outcome || 'success')) }}
+                        </td>
+                        <td>{{ it.duration_ms }}</td>
+                        <td :style="{ color: it.exit_code ? 'var(--r)' : 'var(--t2)' }">
+                          {{ it.exit_code }}
+                        </td>
+                        <td class="ts t2">{{ it.task_id || '—' }}</td>
+                        <td class="ts t2">{{ it.runtime_id || '—' }}</td>
+                        <td class="ts t2" :title="it.repo_key">{{ shortRepo(it.repo_key) }}</td>
+                      </tr>
+                      <tr v-if="pgOpenRows.has(it.id)">
+                        <td :colspan="10" style="background: var(--bg)">
+                          <div class="obv-logbox">
+                            <div class="obv-logline">
+                              <span class="obv-logsrc">[{{ it.plugin }}]</span>
+                              <span class="obv-logmsg">{{ it.error_json || '—' }}</span>
+                            </div>
+                          </div>
+                        </td>
+                      </tr>
+                    </template>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+            <div
+              v-if="pgItems.length"
+              class="tiny-pager tiny-pager__number"
+              role="navigation"
+              :aria-label="t('pager.nav')"
+            >
+              <div class="tiny-pager__group tiny-pager__pull-left">
+                <div class="tiny-pager__total">
+                  <span>{{ t('pager.total') }}</span><span class="tiny-pager__total-num">{{ pgTotal }}</span>
+                </div>
+              </div>
+              <div class="tiny-pager__group tiny-pager__sizes">
+                <select
+                  :value="pgPageSize"
+                  class="tiny-pager__size-select"
+                  :aria-label="t('pager.size')"
+                  @change="pgSetPageSize"
+                >
+                  <option v-for="n in [10, 20, 50, 100]" :key="n" :value="n">{{ n }}</option>
+                </select>
+              </div>
+              <button
+                type="button"
+                class="tiny-pager__btn-prev"
+                :title="t('pager.prev')"
+                :aria-label="t('pager.prev')"
+                :disabled="pgPage <= 0"
+                @click="pgGoPage(-1)"
+              >
+                <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M5.42 7.42c-.31.32-.31.83 0 1.14l4.1 4.1c.23.23.62.23.85 0a.61.61 0 0 0 0-.85L6.56 8l3.81-3.83c.21-.2.23-.53.06-.76-.23-.24-.67-.3-.91-.08l-4.1 4.09Z"></path></svg>
+              </button>
+              <div class="tiny-pager__group">
+                <ul class="tiny-pager__pages">
+                  <li
+                    v-for="n in pgPageButtons"
+                    :key="n"
+                    role="button"
+                    tabindex="0"
+                    :class="{ 'is-active': n === pgPage + 1, 'is-ellipsis': n === '...' }"
+                    :aria-current="n === pgPage + 1 ? 'page' : undefined"
+                    @click="n !== '...' && pgGoto(n)"
+                  >
+                    {{ n }}
+                  </li>
+                </ul>
+              </div>
+              <button
+                type="button"
+                class="tiny-pager__btn-next"
+                :title="t('pager.next')"
+                :aria-label="t('pager.next')"
+                :disabled="pgPage >= pgTotalPages - 1"
+                @click="pgGoPage(1)"
+              >
+                <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><path d="M10.56 7.43c.32.31.32.82 0 1.13l-4.1 4.1c-.23.24-.61.24-.85 0a.61.61 0 0 1 0-.85L9.43 8 5.61 4.18a.607.607 0 0 1-.06-.78l.06-.07c.24-.24.62-.24.85 0l4.1 4.1Z"></path></svg>
+              </button>
+              <div class="tiny-pager__group">
+                <div class="tiny-pager__goto">
+                  <span class="tiny-pager__goto-text">{{ t('pager.goto') }}</span>
+                  <input
+                    v-model="pgGotoDraft"
+                    type="text"
+                    inputmode="numeric"
+                    :aria-label="t('pager.goto_page')"
+                    @change="pgApplyGoto"
+                    @keydown.enter.prevent="pgApplyGoto"
+                  />
+                  <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">{{ t('pager.unit') }}</span>
+                </div>
+              </div>
+            </div>
+            <!-- 覆盖矩阵 -->
+            <div class="cd">
+              <div class="cd-h">
+                <h2 class="ts t2">{{ t('pg.cov_title') }}</h2>
+                <span class="ts t3">{{ t('pg.cov_hint') }}</span>
+              </div>
+              <EmptyState v-if="!pgCovRows.length" :title="t('pg.cov_empty')" :desc="t('pg.cov_empty_desc')" />
+              <EmptyState
+                v-else-if="!pgCovEngines.length"
+                :title="t('pg.cov_no_engines_title')"
+                :desc="t('pg.cov_no_engines')"
+              />
+              <div v-else class="tw">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>{{ t('pg.cov_col_plugin') }}</th>
+                      <th>{{ t('pg.cov_col_version') }}</th>
+                      <th>{{ t('pg.cov_col_status') }}</th>
+                      <th
+                        v-for="e in pgCovEngines"
+                        :key="e.runtime_id"
+                        :title="pgEngineTitle(e)"
+                      >
+                        <span :style="{ color: e.status === 'online' ? 'var(--g)' : 'var(--t3)' }"
+                          >●</span
+                        >
+                        {{ e.engine_name || '#' + e.runtime_id }}
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr
+                      v-for="row in pgCovRows"
+                      :key="row.plugin"
+                      :style="{ opacity: row.status === 'disabled' ? 0.55 : 1 }"
+                    >
+                      <td style="font-weight: 600">
+                        {{ row.display_name || row.plugin
+                        }}<span v-if="row.status === 'disabled'" class="ts t3"> · {{ t('off') }}</span>
+                      </td>
+                      <td class="ts t2">{{ row.version || '—' }}</td>
+                      <td>
+                        <span
+                          :style="{
+                            color: row.status === 'disabled' ? 'var(--y)' : 'var(--g)',
+                            fontWeight: 500,
+                          }"
+                          >{{ row.status }}</span
+                        >
+                      </td>
+                      <td
+                        v-for="e in pgCovEngines"
+                        :key="e.runtime_id"
+                        :title="pgCellTitle(row, e.runtime_id)"
+                        style="text-align: center"
+                      >
+                        <span
+                          v-if="pgCell(row, e.runtime_id) === 'present'"
+                          style="color: var(--g); font-weight: 600"
+                          >✓</span
+                        >
+                        <span v-else style="color: var(--r); font-weight: 600">✗</span>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </template>
+        </template>
+
+        <!-- 用户自定义看板 -->
+        <template v-else-if="section === 'mine'">
+          <UserDashboards />
+        </template>
+
+        <!-- 任务与日志 -->
         <template v-else>
           <!-- tasks 子 Tab -->
           <template v-if="tab === 'tasks'">
@@ -1212,6 +1555,49 @@
       </div>
     </div>
 
+    <div v-if="fbOpen" class="obv-fb-overlay" @click.self="closeFeedback()">
+      <div class="obv-fb-panel">
+        <div class="obv-fb-title">{{ t('fb.title') }}</div>
+        <div class="obv-fb-kinds">
+          <button
+            v-for="k in fbKinds"
+            :key="k.key"
+            type="button"
+            class="obv-fb-kind-btn"
+            :class="{ active: fbKind === k.key }"
+            @click="fbKind = k.key"
+          >
+            <span class="obv-fb-kind-ico" aria-hidden="true">{{ k.icon }}</span>
+            <span>{{ k.label }}</span>
+          </button>
+        </div>
+        <textarea
+          ref="fbTextarea"
+          v-model="fbText"
+          class="obv-fb-text"
+          rows="4"
+          :maxlength="FB_MAX_LEN"
+          :placeholder="t('fb.placeholder')"
+        ></textarea>
+        <div class="obv-fb-meta">
+          <span class="ts t3">{{ t('fb.count', { n: fbText.length, max: FB_MAX_LEN }) }}</span>
+        </div>
+        <div class="obv-fb-actions">
+          <button type="button" class="bt bt-o bt-s" @click="closeFeedback()">
+            {{ t('fb.cancel') }}
+          </button>
+          <button
+            type="button"
+            class="obv-fb-submit"
+            :disabled="!canSubmitFeedback(fbText, fbPending)"
+            @click="submitFeedback()"
+          >
+            {{ fbPending ? t('fb.submitting') : t('fb.submit') }}
+          </button>
+        </div>
+      </div>
+    </div>
+
     <!-- ═══ 任务日志弹窗 ═══ -->
     <div v-if="taskLog.open" class="rtv-modal-ov" @click.self="closeTaskLog()">
       <div class="obv-logmodal">
@@ -1869,7 +2255,6 @@
 </template>
 
 <script setup>
-import UserDashboards from '../components/UserDashboards.vue'
 // D2（PR #3058 架构守护 round-3）：ECharts 系列色改读主题令牌（tokens.css
 // --chart-*，浅深两套随 data-theme 切换）；旧裸 hex 色板废弃。
 function cssToken(name, fallback) {
@@ -1894,6 +2279,7 @@ const ECHARTS_INIT_OPTS = {
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import UserDashboards from '@/components/UserDashboards.vue'
 
 const G = globalThis
 
@@ -2104,6 +2490,13 @@ function t(key, vars) {
   const v = G.I18N.t('observability.' + key, vars)
   return v && v !== 'observability.' + key ? v : key
 }
+function sbxStateLabel(state) {
+  const st = String(state || '').trim().toLowerCase()
+  if (!st) return '—'
+  const key = 'sbx.sbx_state_' + st
+  const v = t(key)
+  return v === key ? t('sbx.sbx_state_unknown') : v
+}
 const isZh = computed(function () {
   return !!(G.I18N && G.I18N.getLang && G.I18N.getLang() === 'zh')
 })
@@ -2154,6 +2547,167 @@ function currentRepo() {
 function repoFull() {
   const r = currentRepo()
   return r && r.fullName ? String(r.fullName) : ''
+}
+const FB_MAX_LEN = 500
+const fbLoggedIn = ref(false)
+const fbOpen = ref(false)
+const fbPending = ref(false)
+const fbKind = ref('missing_metric')
+const fbText = ref('')
+const fbTextarea = ref(null)
+const FB_KINDS = [
+  { key: 'missing_metric', icon: '📉' },
+  { key: 'want_content', icon: '🔍' },
+  { key: 'other', icon: '📝' },
+]
+const fbKinds = computed(function () {
+  return FB_KINDS.map(function (k) {
+    return { key: k.key, icon: k.icon, label: t('fb.kind_' + k.key) }
+  })
+})
+function isFbLoggedIn() {
+  try {
+    return !!G.localStorage.getItem('token')
+  } catch (e) {
+    return false
+  }
+}
+function trackFeedback(name, attrs) {
+  try {
+    const faro = G.__faro || (G.window && G.window.__faro)
+    if (faro && faro.api && typeof faro.api.pushEvent === 'function') {
+      faro.api.pushEvent('obs_feedback', Object.assign({ action: name }, attrs || {}))
+    } else {
+      console.info('[obs_feedback]', name, attrs || {})
+    }
+  } catch (e) {}
+}
+function buildObsFeedbackPageUrl(ctx) {
+  ctx = ctx || {}
+  const max = ctx.maxLen || FB_MAX_LEN
+  const q = ['view=observability']
+  if (ctx.section) q.push('section=' + encodeURIComponent(ctx.section))
+  if (ctx.tab) q.push('tab=' + encodeURIComponent(ctx.tab))
+  if (ctx.range) q.push('range=' + encodeURIComponent(ctx.range))
+  if (ctx.repo) q.push('repo=' + encodeURIComponent(ctx.repo))
+  if (ctx.user) q.push('user=' + encodeURIComponent(ctx.user))
+  let url = (ctx.hash || '') + '?' + q.join('&')
+  if (url.length > max) {
+    url = url.substring(0, max)
+    let m
+    while ((m = url.match(/%[0-9a-fA-F]{0,2}$/)) && m[0].length < 3) {
+      url = url.substring(0, url.length - m[0].length)
+    }
+  }
+  return url
+}
+function buildObsFeedbackPayload(description, kind, pageUrl, repoKey) {
+  return {
+    category: 'suggestion',
+    title: t('fb.title'),
+    description: description,
+    page_url: pageUrl,
+    repo_key: repoKey,
+    feedback_kind: kind,
+  }
+}
+function canSubmitFeedback(text, pending) {
+  const desc = String(text || '').trim()
+  return !pending && desc.length > 0 && desc.length <= FB_MAX_LEN
+}
+function feedbackPageUrl() {
+  let hash = ''
+  let repo = ''
+  let user = ''
+  try {
+    hash = G.location.hash || ''
+  } catch (e) {}
+  try {
+    const r = currentRepo()
+    if (r && r.fullName) repo = r.fullName
+  } catch (e) {}
+  try {
+    const u = JSON.parse(G.localStorage.getItem('user') || '{}')
+    if (u && u.username) user = u.username
+  } catch (e) {}
+  let range = ''
+  if (section.value === 'overview') range = ovRange.value
+  else if (section.value === 'devices') range = resRange.value
+  return buildObsFeedbackPageUrl({
+    hash: hash,
+    section: section.value,
+    tab: tab.value,
+    range: range,
+    repo: repo,
+    user: user,
+  })
+}
+function trackFbExposeOnce() {
+  if (!G.__obsFbExposed) {
+    G.__obsFbExposed = true
+    trackFeedback('expose', { section: section.value })
+  }
+}
+function openFeedback() {
+  if (!isFbLoggedIn()) {
+    if (G.app && G.app.showToast) G.app.showToast(t('fb.login_required'))
+    return
+  }
+  trackFeedback('click', { section: section.value })
+  fbKind.value = 'missing_metric'
+  fbText.value = ''
+  fbOpen.value = true
+  nextTick(function () {
+    const el = fbTextarea.value
+    if (el && typeof el.focus === 'function') el.focus()
+  })
+}
+function closeFeedback() {
+  fbOpen.value = false
+}
+function submitFeedback() {
+  if (fbPending.value) return Promise.resolve()
+  const desc = String(fbText.value || '').trim()
+  if (!desc) return Promise.resolve()
+  if (desc.length > FB_MAX_LEN) {
+    if (G.app && G.app.showToast) G.app.showToast(t('fb.failed'))
+    return Promise.resolve()
+  }
+  let repoKey = ''
+  try {
+    const r = currentRepo()
+    if (r) repoKey = (r.owner || '') + '/' + (r.name || '')
+  } catch (e) {}
+  fbPending.value = true
+  return API()
+    .post('/feedback', buildObsFeedbackPayload(desc, fbKind.value, feedbackPageUrl(), repoKey))
+    .then(function (resp) {
+      fbPending.value = false
+      if (resp && resp.error) {
+        if (G.app && G.app.showToast) G.app.showToast(resp.error)
+        trackFeedback('submit_fail', {
+          section: section.value,
+          kind: fbKind.value,
+          reason: String(resp.error),
+        })
+        console.error('[obs_feedback] submit failed:', resp.error)
+        return
+      }
+      fbOpen.value = false
+      if (G.app && G.app.showToast) G.app.showToast(t('fb.success'))
+      trackFeedback('submit_ok', { section: section.value, kind: fbKind.value })
+    })
+    .catch(function (err) {
+      fbPending.value = false
+      const msg = (err && err.message) || t('fb.failed')
+      if (G.app && G.app.showToast) G.app.showToast(msg)
+      trackFeedback('submit_fail', {
+        section: section.value,
+        kind: fbKind.value,
+        reason: msg,
+      })
+      console.error('[obs_feedback] submit failed:', msg)
+    })
 }
 function alertTime(iso) {
   if (!iso) return '—'
@@ -2224,6 +2778,9 @@ function switchSection(v) {
   stopAuto()
   if (v === 'overview') {
     loadOverview()
+  } else if (v === 'plugins') {
+    // 插件观测：一次性拉三端点；手动刷新（与总览一致，不进 10s 轮询）
+    loadPluginAll()
   } else if (v === 'mine') {
     // 自定义看板组件自行加载（onMounted），无需页面级刷新
   } else {
@@ -2421,6 +2978,33 @@ function _obsVisibilityHandler() {
 G.window.stopObsAuto = stopAuto
 
 // ═══ 总览 ═══
+const ovStaleAt = ref('')
+const ovDegraded = computed(() => {
+  const d = (ovData.value || {}).degraded
+  return Array.isArray(d) ? d : []
+})
+const ovStale = computed(() => !!ovStaleAt.value || ovDegraded.value.length > 0)
+const ovStaleText = computed(() =>
+  ovStaleAt.value ? t('obs_stale_since', { time: ovStaleAt.value }) : t('obs_partial')
+)
+const ovSectionDegraded = (name) => ovDegraded.value.indexOf(name) >= 0
+const ovKpiQueue = computed(() =>
+  ovSectionDegraded('tasks') ? '—' : kpiVal(ovKpis.value.queue_depth)
+)
+const ovKpiTokens = computed(() =>
+  ovSectionDegraded('tokens')
+    ? '—'
+    : kpiVal(ovKpis.value.tokens, (v) => Number(v).toLocaleString())
+)
+const ovScopeRepos = computed(() => kpiVal((ovScope.value || {}).repos))
+function ovChartEmpty(name) {
+  const chartSource = (ovCharts.value || {}).source
+  if (name === 'task_outcome' && ovSectionDegraded('tasks') && chartSource !== 'rollup') return true
+  if (name === 'token_trend' && ovSectionDegraded('tokens') && chartSource !== 'rollup') return true
+  if (name === 'model_share' && ovSectionDegraded('tokens')) return true
+  const v = (ovCharts.value || {})[name]
+  return v === null || v === undefined || (Array.isArray(v) && !v.length)
+}
 function loadOverview() {
   ovLoading.value = true
   ovError.value = ''
@@ -2439,15 +3023,21 @@ function loadOverview() {
   ])
     .then(function (results) {
       if (G.window._currentView !== 'observability' || section.value !== 'overview') return
-      const d = results[0] || {}
+      const d = results[0]
+      ovLoading.value = false
+      if (!d) {
+        ovStaleAt.value = new Date().toLocaleTimeString('zh-CN')
+        if (!ovData.value) ovError.value = t('load_failed', { msg: 'overview' })
+        return
+      }
       // 横幅读 `ovData.alerts`：必须把第二份响应（/obs/alerts）接进来，
       // 否则首屏与定时刷新恒走"当前无告警"分支，只有点开面板后才正确（T1）。
       alertsCache = results[1] || null
+      ovStaleAt.value = ''
       ovData.value = Object.assign({}, d, { alerts: alertsCache })
       ovKpis.value = d.kpis || {}
       ovScope.value = d.scope || null
       ovCharts.value = d.charts || {}
-      ovLoading.value = false
       lastUpdate.value = new Date().toLocaleTimeString('zh-CN')
       loadSlo()
       // 图表渲染（nextTick 等 DOM 就位）
@@ -2457,7 +3047,8 @@ function loadOverview() {
     })
     .catch(function (e) {
       ovLoading.value = false
-      ovError.value = t('load_failed', { msg: e.message || e })
+      ovStaleAt.value = new Date().toLocaleTimeString('zh-CN')
+      if (!ovData.value) ovError.value = t('load_failed', { msg: e.message || e })
     })
 }
 function renderOverviewCharts() {
@@ -2864,7 +3455,7 @@ function refreshObs(isAuto) {
   if (_repoKey !== lastOpsRepoKey) {
     lastOpsRepoKey = _repoKey
     workerPage.value = 0
-  }''
+  }
   if (!isAuto) {
     API()
       .get('/dashboard/ops/probe-now')
@@ -2935,10 +3526,16 @@ const opsRuntimes = computed(() => {
 })
 const opsFailedAt = ref('')
 const opsStale = computed(() => !!opsFailedAt.value || opsDegraded.value.length > 0)
-function kpiVal(v) {
-  return v === null || v === undefined ? '—' : v
+function kpiVal(v, fmt) {
+  if (v === null || v === undefined) return '—'
+  return fmt ? fmt(v) : v
 }
-const taskStats = computed(() => ((realOps.value || {}).tasks || {}).issue_stats || {})
+const taskStats = computed(() => {
+  if (opsDegraded.value.indexOf('tasks') >= 0) {
+    return { total: null, completed: null, in_progress: null, failed: null, blocked: null }
+  }
+  return ((realOps.value || {}).tasks || {}).issue_stats || {}
+})
 const sortedWorkers = computed(() =>
   (opsWorkers.value.list || [] || []).slice().sort((a, b) => {
     const na = workerDisplayName(a).toLowerCase()
@@ -3836,8 +4433,287 @@ function loadLogs() {
 function logLevelColor(level) {
   return level === 'ERROR' || level === 'CRITICAL' ? '#dc2828' : '#d49c0f'
 }
+
+// ═══ 插件观测（Issue #5516：/obs/plugin-calls summary + detail + coverage）═══
+const pgRange = ref('24h')
+const PG_RANGE_HOURS = { '24h': 24, '72h': 72, '7d': 168, '30d': 720 }
+const pgSummary = ref({})
+const pgLoading = ref(false)
+const pgError = ref('')
+const pgDetail = ref({})
+const pgDetailLoading = ref(false)
+const pgFacetPlugin = ref('')
+const pgOutcome = ref('')
+const pgQ = ref('')
+const pgPage = ref(0)
+const pgPageSize = ref(10)
+const pgOpenRows = reactive(new Set())
+const pgCoverage = ref({})
+const pgIncludeDisabled = ref(false)
+
+const pgStatsRows = computed(() => (pgSummary.value || {}).plugins || [])
+const pgItems = computed(() => (pgDetail.value || {}).items || [])
+const pgTotal = computed(() => (pgDetail.value || {}).total || 0)
+const pgFacetPlugins = computed(
+  () => ((pgDetail.value || {}).facets || {}).plugins || []
+)
+const pgTotalPages = computed(() => Math.max(1, Math.ceil(pgTotal.value / pgPageSize.value)))
+const pgCovRows = computed(() => (pgCoverage.value || {}).rows || [])
+const pgCovEngines = computed(() => (pgCoverage.value || {}).engines || [])
+const pgFailRateText = computed(() => {
+  const s = pgSummary.value || {}
+  if (!s.total_calls) return '—'
+  return Math.round((s.total_failed / s.total_calls) * 1000) / 10 + '%'
+})
+
 function headerRefresh() {
+  if (section.value === 'plugins') {
+    loadPluginAll()
+    return
+  }
   refreshObs()
+}
+function setPgRange(r) {
+  if (pgRange.value === r) return
+  pgRange.value = r
+  loadPgSummary()
+}
+function pgRepoParam() {
+  const full = repoFull()
+  return full ? 'repo=' + encodeURIComponent(full) : ''
+}
+function loadPluginAll() {
+  loadPgSummary()
+  loadPgDetail()
+  loadPgCoverage()
+  lastUpdate.value = new Date().toLocaleTimeString('zh-CN')
+}
+function loadPgSummary() {
+  const qp = ['range_hours=' + (PG_RANGE_HOURS[pgRange.value] || 24), 'buckets=24']
+  const rp = pgRepoParam()
+  if (rp) qp.push(rp)
+  pgLoading.value = true
+  API()
+    .get('/obs/plugin-calls/summary?' + qp.join('&'))
+    .then(function (d) {
+      pgSummary.value = d || {}
+      pgLoading.value = false
+      pgError.value = ''
+      nextTick(function () {
+        renderPgTrend()
+      })
+    })
+    .catch(function (e) {
+      pgLoading.value = false
+      pgError.value = t('load_failed', { msg: e.message || e })
+    })
+}
+function loadPgDetail() {
+  const qp = ['limit=' + pgPageSize.value, 'offset=' + pgPage.value * pgPageSize.value]
+  if (pgFacetPlugin.value) qp.push('plugin=' + encodeURIComponent(pgFacetPlugin.value))
+  if (pgOutcome.value) qp.push('outcome=' + encodeURIComponent(pgOutcome.value))
+  if (pgQ.value) qp.push('q=' + encodeURIComponent(pgQ.value))
+  const rp = pgRepoParam()
+  if (rp) qp.push(rp)
+  pgDetailLoading.value = true
+  API()
+    .get('/obs/plugin-calls?' + qp.join('&'))
+    .then(function (d) {
+      pgDetail.value = d || {}
+      pgDetailLoading.value = false
+    })
+    .catch(function () {
+      pgDetailLoading.value = false
+    })
+}
+function loadPgCoverage() {
+  const qp = []
+  if (pgIncludeDisabled.value) qp.push('include_disabled=true')
+  const rp = pgRepoParam()
+  if (rp) qp.push(rp)
+  API()
+    .get('/obs/plugin-coverage' + (qp.length ? '?' + qp.join('&') : ''))
+    .then(function (d) {
+      pgCoverage.value = d || {}
+    })
+    .catch(function () {})
+}
+function pgApplyFilters() {
+  pgPage.value = 0
+  loadPgDetail()
+}
+const pgFilterActive = computed(
+  () => !!pgFacetPlugin.value || !!pgOutcome.value || !!pgQ.value.trim()
+)
+function clearPgFilters() {
+  pgFacetPlugin.value = ''
+  pgOutcome.value = ''
+  pgQ.value = ''
+  pgApplyFilters()
+}
+function pgGoPage(delta) {
+  const np = pgPage.value + delta
+  if (np < 0 || np >= pgTotalPages.value) return
+  pgPage.value = np
+  loadPgDetail()
+}
+const pgPageButtons = computed(() => {
+  const pages = pgTotalPages.value
+  if (pages <= 1) return [1]
+  const cur = pgPage.value + 1
+  let start = Math.max(1, cur - 3)
+  let end = Math.min(pages, start + 6)
+  if (end - start < 6) start = Math.max(1, end - 6)
+  const out = []
+  if (start > 1) {
+    out.push(1)
+    if (start > 2) out.push('...')
+  }
+  for (let i = start; i <= end; i++) out.push(i)
+  if (end < pages) {
+    if (end < pages - 1) out.push('...')
+    out.push(pages)
+  }
+  return out
+})
+const pgGotoDraft = ref('')
+function pgGoto(n) {
+  if (n < 1 || n > pgTotalPages.value || n === pgPage.value + 1) return
+  pgPage.value = n - 1
+  loadPgDetail()
+}
+function pgSetPageSize(e) {
+  pgPageSize.value = Number(e.target.value) || 10
+  pgPage.value = 0
+  loadPgDetail()
+}
+function pgApplyGoto() {
+  const n = parseInt(pgGotoDraft.value, 10)
+  if (!Number.isFinite(n)) return
+  pgPage.value = Math.min(Math.max(1, n), pgTotalPages.value) - 1
+  pgGotoDraft.value = ''
+  loadPgDetail()
+}
+function pgToggleRow(id) {
+  if (pgOpenRows.has(id)) pgOpenRows.delete(id)
+  else pgOpenRows.add(id)
+}
+function pgRateText(p) {
+  const n = Number(p && p.failure_rate)
+  if (!isFinite(n)) return '—'
+  return Math.round(n * 1000) / 10 + '%'
+}
+function pgOutcomeColor(oc) {
+  return oc === 'success' ? 'var(--g)' : 'var(--r)'
+}
+function pgFmtTime(s) {
+  return String(s || '').replace('T', ' ').substring(0, 19) || '—'
+}
+function pgCell(row, rid) {
+  const c = (row.cells || {})[String(rid)]
+  return c ? String(c.presence) : ''
+}
+function pgCellTitle(row, rid) {
+  const c = (row.cells || {})[String(rid)]
+  if (!c) return ''
+  if (c.presence === 'present') {
+    return t('pg.cov_present') + (c.version ? ' · v' + c.version : '')
+  }
+  return t('pg.cov_missing')
+}
+function pgEngineTitle(e) {
+  if (!e) return ''
+  const st = e.status === 'online' ? '🟢' : '⚫ ' + t('pg.cov_offline')
+  return st + ' · ' + (e.engine_name || '#' + e.runtime_id)
+}
+function pgFmtAxis(iso) {
+  const d = new Date(iso)
+  if (isNaN(d.getTime())) return ''
+  const hm = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0')
+  return pgRange.value === '24h' || pgRange.value === '72h' ? hm : d.getMonth() + 1 + '/' + d.getDate() + ' ' + hm
+}
+function renderPgTrend() {
+  const echarts = G.echarts
+  const el = chartRefsEl('chartPgTrend')
+  if (!el) return
+  if (!echarts) {
+    el.innerHTML = '<div class="ts t3" style="padding: 20px 0">' + t('ov.charts_unavailable') + '</div>'
+    return
+  }
+  const plugins = pgStatsRows.value
+  const first = plugins.length ? plugins[0].series || [] : []
+  const buckets = first.map(function (b) {
+    return b.bucket
+  })
+  const calls = []
+  const failed = []
+  for (let i = 0; i < first.length; i++) {
+    let c = 0
+    let f = 0
+    plugins.forEach(function (p) {
+      const s = p.series || []
+      if (s[i]) {
+        c += Number(s[i].calls || 0)
+        f += Number(s[i].failed || 0)
+      }
+    })
+    calls.push(c)
+    failed.push(f)
+  }
+  let ch
+  try {
+    const prevInst = echarts.getInstanceByDom && echarts.getInstanceByDom(el)
+    if (prevInst) prevInst.dispose()
+    ch = echarts.init(el, null, ECHARTS_INIT_OPTS)
+    const option = {
+      animation: false,
+      tooltip: {
+        trigger: 'axis',
+        renderMode: 'richText',
+        confine: true,
+        transitionDuration: 0,
+        animation: false,
+      },
+      legend: {
+        top: 0,
+        right: 0,
+        itemWidth: 10,
+        itemHeight: 8,
+        textStyle: { fontSize: 11 },
+        data: [t('pg.chart_calls'), t('pg.chart_failed')],
+      },
+      grid: { left: 42, right: 20, top: 28, bottom: 24 },
+      xAxis: {
+        type: 'category',
+        data: buckets.map(pgFmtAxis),
+        axisLabel: { fontSize: 10 },
+        axisLine: { lineStyle: { color: '#888' } },
+      },
+      yAxis: [{ type: 'value', minInterval: 1, axisLabel: { fontSize: 10 } }],
+      series: [
+        {
+          name: t('pg.chart_calls'),
+          type: 'bar',
+          stack: 'pg',
+          barMaxWidth: 18,
+          itemStyle: { color: CHART_INFO() },
+          data: calls,
+        },
+        {
+          name: t('pg.chart_failed'),
+          type: 'bar',
+          stack: 'pg',
+          barMaxWidth: 18,
+          itemStyle: { color: CHART_DANGER() },
+          data: failed,
+        },
+      ],
+    }
+    ch.setOption(option)
+    chartRefs['pgTrend' + Math.random()] = ch
+  } catch (e) {
+    el.innerHTML = '<div class="ts t3" style="padding: 20px 0">' + t('ov.chart_failed') + '</div>'
+  }
 }
 
 // ═══ Token 卡（tasks Tab） ═══
@@ -4270,10 +5146,12 @@ function testNotify() {
 
 // ═══ 总览 KPI 格式化 ═══
 const ovKpiSuccess = computed(() => {
+  if (ovSectionDegraded('tasks')) return '—'
   const k = ovKpis.value
   return k.success_rate === null || k.success_rate === undefined ? '—' : k.success_rate + '%'
 })
 const ovKpiP95 = computed(() => {
+  if (ovSectionDegraded('tasks')) return '—'
   const k = ovKpis.value
   if (k.p95_duration_s === null || k.p95_duration_s === undefined) return '—'
   return k.p95_duration_s >= 60
@@ -4281,13 +5159,17 @@ const ovKpiP95 = computed(() => {
     : Math.round(k.p95_duration_s) + 's'
 })
 const ovKpiEngines = computed(() => {
+  if (ovSectionDegraded('engines')) return '—'
   const k = ovKpis.value
-  return k.engines_total ? k.engines_online + ' / ' + k.engines_total : '—'
+  if (k.engines_total === null || k.engines_total === undefined) return '—'
+  return k.engines_online + ' / ' + k.engines_total
 })
 
 // ═══ 生命周期 ═══
 onMounted(function () {
   G.window._currentView = 'observability'
+  fbLoggedIn.value = isFbLoggedIn()
+  if (fbLoggedIn.value) trackFbExposeOnce()
   // Issue #2132 A3：可见性启停（后台停表、回前台立即刷一次）
   G.document.addEventListener('visibilitychange', _obsVisibilityHandler)
   // [B3 深链] #observability/sandboxes?provider_id=<id> —— SandboxView「查看沙箱实例」入口
@@ -4302,7 +5184,7 @@ onMounted(function () {
   }
   const sec = deepSbx
     ? 'devices'
-    : props.initialSection && ['overview', 'devices', 'inspect'].includes(props.initialSection)
+    : props.initialSection && ['overview', 'devices', 'inspect', 'plugins', 'mine'].includes(props.initialSection)
       ? props.initialSection
       : 'overview'
   section.value = sec
@@ -4322,6 +5204,10 @@ onMounted(function () {
   }
   if (sec === 'overview') {
     loadOverview()
+  } else if (sec === 'plugins') {
+    loadPluginAll()
+  } else if (sec === 'mine') {
+    // 自定义看板组件自行加载（onMounted）
   } else {
     refreshObs()
     if (autoOn.value) startAuto()
@@ -4804,6 +5690,146 @@ onBeforeUnmount(function () {
   display: flex;
   align-items: center;
   gap: 10px;
+}
+.obv-headleft {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.obv-fb-entry {
+  white-space: nowrap;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.obv-fb-ico {
+  font-size: 14px;
+  line-height: 1;
+}
+.obv-fb-full {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  line-height: 1.25;
+}
+.obv-fb-main {
+  display: block;
+  text-align: left;
+}
+.obv-fb-sub {
+  display: block;
+  text-align: left;
+  font-weight: 400;
+  opacity: 0.65;
+  font-size: 10px;
+}
+.obv-fb-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1001;
+  background: rgba(0, 0, 0, 0.25);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.obv-fb-panel {
+  width: 440px;
+  max-width: 92vw;
+  max-height: 90vh;
+  overflow-y: auto;
+  background: var(--c, #fff);
+  border-radius: 16px;
+  padding: 20px 24px;
+  box-shadow: 0 12px 50px rgba(0, 0, 0, 0.18);
+}
+.obv-fb-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--t1, #1d1d1f);
+  margin-bottom: 12px;
+}
+.obv-fb-kinds {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.obv-fb-kind-btn {
+  flex: 1;
+  padding: 8px 4px;
+  border-radius: 10px;
+  border: 1.5px solid var(--b, rgba(0, 0, 0, 0.1));
+  background: var(--c, #fff);
+  color: var(--t2, #3a3a3c);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  font-family: inherit;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  transition: all 0.15s;
+}
+.obv-fb-kind-btn.active {
+  border-color: var(--a-text, var(--a, #0071e3));
+  background: rgba(0, 113, 227, 0.06);
+  color: var(--a-text, var(--a, #0071e3));
+}
+.obv-fb-kind-ico {
+  font-size: 16px;
+}
+.obv-fb-text {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1.5px solid var(--b, rgba(0, 0, 0, 0.12));
+  background: var(--c, #fff);
+  font-size: 13px;
+  color: var(--t1, #1d1d1f);
+  font-family: inherit;
+  outline: none;
+  resize: vertical;
+  line-height: 1.5;
+}
+.obv-fb-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin: 6px 0 12px;
+  gap: 8px;
+}
+
+.obv-fb-actions {
+  display: flex;
+  gap: 10px;
+  justify-content: flex-end;
+}
+.obv-fb-submit {
+  padding: 8px 22px;
+  border-radius: 10px;
+  border: none;
+  background: var(--a, #0071e3);
+  font-size: 13px;
+  font-weight: 600;
+  color: #fff;
+  cursor: pointer;
+  font-family: inherit;
+}
+.obv-fb-submit:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+@media (max-width: 768px) {
+  .obv-fb-entry .obv-fb-full {
+    display: none;
+  }
+  .obv-fb-entry {
+    padding: 4px 8px;
+  }
 }
 .obv-autolbl {
   display: flex;
@@ -6537,6 +7563,66 @@ onBeforeUnmount(function () {
   background: var(--c);
   color: var(--t2);
   outline: none;
+}
+.obv-empty {
+  padding: 24px 8px;
+  text-align: center;
+  color: var(--t3);
+  font-size: 12px;
+}
+.obv-stale {
+  color: var(--o);
+}
+@media (max-width: 1440px) {
+  .obv-kpigrid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 1280px) {
+  .obv-chartgrid {
+    grid-template-columns: 1fr;
+  }
+  .obv-kpirow {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .obv-wkgrid {
+    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  }
+}
+@media (max-width: 960px) {
+  .obv-head {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .obv-headtools {
+    flex-wrap: wrap;
+  }
+  .obv-bigtabs {
+    flex-wrap: wrap;
+  }
+  .obv-bigtabs a {
+    flex: 1 1 45%;
+  }
+  .obv-kpigrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .obv-kpirow {
+    grid-template-columns: 1fr;
+  }
+  .obv-wkgrid {
+    grid-template-columns: 1fr;
+  }
+  .obv-content {
+    padding: 12px;
+  }
+}
+@media (max-width: 640px) {
+  .obv-kpigrid {
+    grid-template-columns: 1fr;
+  }
+  .obv-bigtabs a {
+    flex: 1 1 100%;
+  }
 }
 @media (max-width: 1100px) {
   .eff-stats {

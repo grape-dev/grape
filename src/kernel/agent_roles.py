@@ -34,6 +34,7 @@ CONTEXT_CONSUMERS = frozenset({ROLE_ALIGNER, ROLE_PLANNER, ROLE_GENERATOR})
 REVIEW_OWNERS = frozenset(ROLES)
 ENTRY_ROLE = ROLE_ALIGNER
 RELEASE_EVIDENCE = ROLE_RELEASER
+REMEDIATION_ROLE = ROLE_GENERATOR
 NON_ROLE_AGENTS = ("chat", "auto", "org")
 
 _alias_hit_counts: dict[str, int] = {}
@@ -86,3 +87,25 @@ def role_to_legacy(role):
         return role
     canonical = _ROLE_ALIASES.get(role, role)
     return _LEGACY_ROLES.get(canonical, canonical)
+
+
+def resolve_agent_meta(data, agent_type):
+    if not isinstance(data, dict) or not isinstance(agent_type, str):
+        return {}
+    role = to_role(agent_type)
+    for key in (agent_type, role, role_to_legacy(role)):
+        meta = data.get(key)
+        if isinstance(meta, dict):
+            return meta
+    return {}
+
+
+def is_deploy_target_node(node) -> bool:
+    if not isinstance(node, dict):
+        return False
+    tokens = " ".join(str(node.get(k) or "").lower()
+                      for k in ("id", "tag", "skill", "name"))
+    if "sre" in tokens or "deploy" in tokens:
+        return True
+    return any(to_role(str(node.get(k) or "").strip().lower()) in DEPLOY_TARGET
+               for k in ("id", "tag", "skill", "name"))

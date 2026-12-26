@@ -170,6 +170,8 @@ def obs_dashboards_delete(dashboard_id: str, user: dict = Depends(require_org_me
         " Authorization follows the task-detail page (task not visible -> 404)."
         " Reconnect with Last-Event-ID = last received seq to resume incrementally."
         " Stream ends with RUN_FINISHED once the task reaches a terminal status."
+        " Disabled with 503 when the required stream configuration environment"
+        " variables are missing or invalid."
     ),
 )
 async def obs_task_events_sse(task_id: str, last_event_id: str = "",
@@ -182,6 +184,8 @@ async def obs_task_events_sse(task_id: str, last_event_id: str = "",
         te.assert_task_visible(user, task_id)
     except te.TaskNotVisible:
         raise _not_found()
+    except HTTPException:
+        raise
     except Exception as e:
         log.warning(f"obs/tasks/{task_id}/events authz failed user={user.get('id')}: {e}")
         raise HTTPException(status_code=500, detail={"code": 500, "message": "events failed"})
@@ -194,6 +198,10 @@ async def obs_task_events_sse(task_id: str, last_event_id: str = "",
                 "message": "ag-ui-protocol is not installed; task event "
                            "stream unavailable on this deployment",
             })
+    try:
+        te.load_stream_config()
+    except te.TaskEventsConfigError as e:
+        raise HTTPException(status_code=503, detail={"code": 503, "message": str(e)})
     return StreamingResponse(
         te.stream_task_events(user, task_id, last_event_id=last_event_id),
         media_type="text/event-stream",

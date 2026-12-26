@@ -41,12 +41,18 @@ def _bucket_start(ts: datetime, start: datetime, bucket: int) -> datetime:
     delta = int((ts - start).total_seconds())
     return start + timedelta(seconds=(delta // bucket) * bucket)
 
-def _p95(values: List[float]) -> Optional[float]:
+def _p95(values: List[float]) -> float:
     if not values:
-        return None
+        return 0.0
     vs = sorted(values)
     idx = max(0, min(len(vs) - 1, int(round(0.95 * (len(vs) - 1)))))
     return round(vs[idx], 1)
+
+def _raise_lock_timeout(exc: BaseException) -> None:
+    from src.kernel.db_lock_metrics import LockAcquireTimeout
+    if isinstance(exc, LockAcquireTimeout):
+        raise exc
+
 
 def is_personal_scope(org_id: str) -> bool:
     _org = str(org_id or "")
@@ -61,33 +67,57 @@ def is_personal_scope(org_id: str) -> bool:
 
 
 def visible_repo_keys(user: Dict[str, Any]) -> List[str]:
+    """调用者可见的仓库 key 列表（gitcode:/github: 前缀）。只读缓存，不触发 VCS 同步。
+
+    与 `/repos/member` 同源：user_repos 缓存 + 组织隔离（非个人组织只显示本组织已托管的）。
+    缓存为空 → 返回空列表（不降级为"全部可见"，否则等于没有边界）。
+    """
     uid = str(user.get("id") or "")
     if not uid:
         return []
     try:
         from src.domains.mgmt.public import get_user_repos
         from src.domains.mgmt.public import _filter_repos
+        from src.domains.mgmt.public import org_managed_repos
+        from src.domains.mgmt.public import list_owned_managed_repos
     except Exception:
         return []
     org_id = str(user.get("org_id") or "")
     _is_personal = is_personal_scope(org_id)
     _filt_org = 0 if _is_personal else org_id
+    keys: set[str] = set()
+    _managed_fallback = True
     try:
-        cached = get_user_repos(uid)
-        if not cached:
-            rows = []
+        cached = get_user_repos(uid) or []
+    except Exception as e:
+        _raise_lock_timeout(e)
+        log.warning(f"obs visible_repo_keys cache read failed user={uid}: {e}")
+        cached = []
+    if cached:
+        if _is_personal:
+            keys |= {str((r or {}).get("repo_key") or "") for r in cached}
         else:
-            rows = _filter_repos(uid, cached, org_id=_filt_org)
-    except Exception:
-        rows = []
-    keys = {(r or {}).get("repo_key") or "" for r in rows}
+            try:
+                rows = _filter_repos(uid, cached, org_id=_filt_org)
+                keys |= {str((r or {}).get("repo_key") or "") for r in rows}
+                _managed_fallback = False
+            except Exception as e:
+                _raise_lock_timeout(e)
+                log.warning(f"obs visible_repo_keys org filter failed user={uid}: {e}")
+    if _managed_fallback:
+        try:
+            _scope_org = "" if _is_personal else org_id
+            keys |= {str((r or {}).get("repo_key") or "") for r in org_managed_repos(uid, _scope_org)}
+        except Exception as e:
+            _raise_lock_timeout(e)
+            log.warning(f"obs visible_repo_keys org managed fallback failed user={uid}: {e}")
     if _is_personal:
         try:
-            from src.domains.mgmt.public import list_owned_managed_repos
             _names = [user.get("username") or "", user.get("gitcode_id") or ""]
             keys |= set(list_owned_managed_repos([n for n in _names if n]))
         except Exception as e:
-            _ = e
+            _raise_lock_timeout(e)
+            log.warning(f"obs visible_repo_keys owned fallback failed user={uid}: {e}")
     return sorted({k for k in keys if k})
 
 def is_repo_visible(user: Dict[str, Any], repo_key: str) -> bool:
@@ -132,44 +162,57 @@ def _cred_visibility(user: Dict[str, Any], repo_keys: List[str]) -> Tuple[str, L
 _TASK_COLUMNS = ("id", "status", "repo_key", "agent_type", "created_at", "started_at", "completed_at")
 
 
-def _fetch_tasks(repo_keys: List[str], since: str = "") -> List[Dict[str, Any]]:
+def _fetch_tasks(repo_keys: List[str], since: str = "") -> Tuple[List[Dict[str, Any]], bool]:
     if not repo_keys:
-        return []
+        return [], True
     from src.domains.runtime.public import obs_overview_task_rows_any
     try:
-        rows = obs_overview_task_rows_any(repo_keys, since)
+        rows = obs_overview_task_rows_any(repo_keys, since=since)
     except Exception as e:
         log.warning(f"obs overview: task rows failed: {e}")
-        return []
-    return [dict(zip(_TASK_COLUMNS, r)) for r in rows]
+        return [], False
+    return [dict(zip(_TASK_COLUMNS, r)) for r in rows], True
 
-def _fetch_usage(repo_keys: List[str], since: str = "") -> List[Dict[str, Any]]:
+def _fetch_usage(repo_keys: List[str], since: str = "") -> Tuple[List[Dict[str, Any]], bool]:
     if not repo_keys:
-        return []
-    from src.kernel.owner_db import db_pair
-    db, db_lock = db_pair("insight")
-    ph = ",".join("?" * len(repo_keys))
-    sql = (
-        "SELECT model_key, model_raw, source, created_at,"
-        " input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens"
-        f" FROM obs_llm_usage WHERE repo_key IN ({ph})"
-    )
-    args: List[Any] = list(repo_keys)
-    if since:
-        sql += " AND created_at >= ?"
-        args.append(since)
+        return [], True
     out: List[Dict[str, Any]] = []
     try:
+        from src.kernel.owner_db import db_pair
+        db, db_lock = db_pair("insight")
+        ph = ",".join("?" * len(repo_keys))
+        args: List[Any] = list(repo_keys)
+        sql = (
+            "SELECT substr(created_at, 1, 19) AS bk,"
+            " CASE WHEN substr(created_at, 11, 1) = 'T' THEN substr(created_at, 20) ELSE '' END AS tz,"
+            " model_key, model_raw, source,"
+            " COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),"
+            " COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0),"
+            " COALESCE(SUM(reasoning_tokens), 0)"
+            f" FROM obs_llm_usage WHERE repo_key IN ({ph})"
+        )
+        if since:
+            sql += " AND created_at >= ?"
+            args.append(since)
+        sql += " GROUP BY bk, tz, model_key, model_raw, source"
         with db_lock:
             c = db.cursor()
             c.execute(sql, tuple(args))
-            cols = [d[0] for d in c.description]
-            out = [dict(zip(cols, r)) for r in c.fetchall()]
-    except Exception:
-        return []
-    return out
+            rows = c.fetchall()
+    except Exception as e:
+        log.warning(f"obs overview: usage rows failed: {e}")
+        return [], False
+    for bk, tz, model_key, model_raw, source, i_in, i_out, i_cr, i_cw, i_rz in rows:
+        out.append({
+            "created_at": f"{bk}{tz or ''}",
+            "model_key": model_key, "model_raw": model_raw, "source": source,
+            "input_tokens": i_in, "output_tokens": i_out,
+            "cache_read_tokens": i_cr, "cache_write_tokens": i_cw,
+            "reasoning_tokens": i_rz,
+        })
+    return out, True
 
-def _fetch_engines(user: Dict[str, Any], repo_keys: List[str]) -> Tuple[int, int]:
+def _fetch_engines(user: Dict[str, Any], repo_keys: List[str]) -> Tuple[int, int, bool]:
     org_id = str(user.get("org_id") or "")
     _is_personal = is_personal_scope(org_id)
     from src.domains.runtime.public import obs_overview_credential_status_rows_any
@@ -183,7 +226,7 @@ def _fetch_engines(user: Dict[str, Any], repo_keys: List[str]) -> Tuple[int, int
             uname=user.get("username") or "", repo_keys=repo_keys)
     except Exception as e:
         log.warning(f"obs overview: credential rows failed: {e}")
-        return 0, 0
+        return 0, 0, False
     now = datetime.now(timezone.utc)
     _now_ts = now.timestamp()
     total = online = 0
@@ -197,7 +240,7 @@ def _fetch_engines(user: Dict[str, Any], repo_keys: List[str]) -> Tuple[int, int
                 pass
         elif (status or "") == "online":
             online += 1
-    return online, total
+    return online, total, True
 
 
 _STALE_ATTRIBUTION_WINDOW_SECONDS = 600.0
@@ -225,9 +268,17 @@ def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAUL
     repo_keys = _scope_keys(user, repo)
     from src.kernel.time_utils import db_now_str
     _since = db_now_str(-(span + _COARSE_WINDOW_MARGIN_SECONDS))
-    tasks = _fetch_tasks(repo_keys, _since)
-    usage = _fetch_usage(repo_keys, since=_since)
-    engines_online, engines_total = _fetch_engines(user, repo_keys)
+    tasks, tasks_ok = _fetch_tasks(repo_keys, _since)
+    usage, usage_ok = _fetch_usage(repo_keys, since=_since)
+    engines_online, engines_total, engines_ok = _fetch_engines(user, repo_keys)
+
+    degraded: List[str] = []
+    if not tasks_ok:
+        degraded.append("tasks")
+    if not usage_ok:
+        degraded.append("tokens")
+    if not engines_ok:
+        degraded.append("engines")
 
     nbuckets = max(1, span // bucket)
     buckets = [start + timedelta(seconds=i * bucket) for i in range(nbuckets)]
@@ -263,7 +314,7 @@ def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAUL
     done = sum(1 for t in finished_in_window if (t.get("status") or "").lower() == "completed")
     bad = sum(1 for t in finished_in_window
               if (t.get("status") or "").lower() in ("failed", "cancelled"))
-    success_rate = round(done * 100.0 / (done + bad), 1) if (done + bad) else None
+    success_rate = round(done * 100.0 / (done + bad), 1) if (done + bad) else 0.0
 
     rate = []
     for i in range(nbuckets):
@@ -347,6 +398,7 @@ def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAUL
             "engines_total": engines_total,
             "tokens": tokens_total,
         },
+        "degraded": degraded,
         "charts": charts,
     }
 

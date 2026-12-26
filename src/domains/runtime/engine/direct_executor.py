@@ -11,6 +11,8 @@ from src.kernel.session_manager import db, db_lock
 
 from src.kernel.token_service import is_auth_401_error
 
+from src.domains.runtime.engine.concurrency import resolve_max_concurrent as _resolve_max_concurrent
+
 from src.domains.runtime.engine.repogit import (
     QA_DELIVERY_ENV_BUILD_FAILED_METRIC,
     _build_qa_delivery_env,
@@ -43,7 +45,7 @@ def _elapsed_ms_since(started_at) -> int | None:
 
 
 _DIRECT_POOL = ThreadPoolExecutor(
-    max_workers=int(os.environ.get("RUNTIME_MAX_CONCURRENT_TASKS", "20")),
+    max_workers=_resolve_max_concurrent(),
     thread_name_prefix="ag-direct",
 )
 
@@ -82,37 +84,84 @@ def _execute_agent(repo_key: str, seq: int, agent_type: str,
         post_fallback_for_exception(
             e, repo_key, pr_number=_pr_no, token="",
             agent_type=agent_type or "qa", log_prefix="Exec agent: ")
+        from src.domains.runtime.event_store import update_event_complete
+        from src.domains.runtime.engine.cascade import (
+            detailed_terminal_begin, detailed_terminal_end)
+        from src.domains.runtime.event_terminal import TERMINAL_EVENT_STATUSES
+        _dt_marked = detailed_terminal_begin(task_id) if task_id else False
         try:
-            from src.domains.runtime.event_store import update_event_complete
+            try:
+                _terminal_side_write(update_event_complete, seq, "failed", exit_code=1,
+                                     completed_at=datetime.now(timezone.utc).isoformat(),
+                                     result=_msg)
+            except Exception as _fe:
+                log.warning(f"Exec agent: baseline block event terminal write failed #{seq}: {_fe}")
+            _event_written = False
+            try:
+                from src.domains.runtime.event_store import db as _ev_db, db_lock as _ev_lock
+                with _ev_lock:
+                    _ev_row = _ev_db.cursor().execute(
+                        "SELECT status FROM events WHERE seq=?", (seq,)).fetchone()
+                _event_written = bool(
+                    _ev_row and _ev_row[0] in TERMINAL_EVENT_STATUSES)
+            except Exception as _re:
+                log.warning(f"Exec agent: baseline block event readback failed #{seq}: {_re}")
+            if not _event_written and _dt_marked:
+                detailed_terminal_end(task_id)
+                _dt_marked = False
             if task_id:
                 from src.domains.runtime.engine.service import update_task_status
                 update_task_status(task_id, "failed", exit_code=1, result_text=_msg)
             else:
                 _update_direct_task(seq, "failed", exit_code=1, result_text=_msg)
-            _terminal_side_write(update_event_complete, seq, "failed", exit_code=1,
-                                 completed_at=datetime.now(timezone.utc).isoformat(),
-                                 result=_msg)
         except Exception as _fe:
             log.warning(f"Exec agent: report workspace baseline block failed: {_fe}")
+        finally:
+            if _dt_marked:
+                detailed_terminal_end(task_id)
     except Exception as e:
         import traceback
         _tb = traceback.format_exc()
         log.error(f"Exec agent: [Agent:{agent_type}|repo:{repo_key}] UNHANDLED CRASH: {e}\n{_tb}")
         from datetime import datetime, timezone
+        _crash_result = f"执行崩溃：{e}"
+        from src.domains.runtime.event_store import update_event_complete
+        from src.domains.runtime.engine.cascade import (
+            detailed_terminal_begin, detailed_terminal_end)
+        from src.domains.runtime.event_terminal import TERMINAL_EVENT_STATUSES
+        from src.domains.runtime.agents.failure_info import failure_info_from_exception
+        _dt_marked = detailed_terminal_begin(task_id) if task_id else False
         try:
-            from src.domains.runtime.event_store import update_event_complete
-            from src.domains.runtime.agents.failure_info import failure_info_from_exception
+            try:
+                _terminal_side_write(update_event_complete, seq, "failed", exit_code=1,
+                                     completed_at=datetime.now(timezone.utc).isoformat(),
+                                     result=_crash_result,
+                                     failure_info=failure_info_from_exception(e, _tb))
+            except Exception as _ee:
+                log.warning(f"Exec agent: crash event terminal write failed #{seq}: {_ee}")
+            _event_written = False
+            try:
+                from src.domains.runtime.event_store import db as _ev_db, db_lock as _ev_lock
+                with _ev_lock:
+                    _ev_row = _ev_db.cursor().execute(
+                        "SELECT status FROM events WHERE seq=?", (seq,)).fetchone()
+                _event_written = bool(
+                    _ev_row and _ev_row[0] in TERMINAL_EVENT_STATUSES)
+            except Exception as _re:
+                log.warning(f"Exec agent: crash event readback failed #{seq}: {_re}")
+            if not _event_written and _dt_marked:
+                detailed_terminal_end(task_id)
+                _dt_marked = False
             if task_id:
                 from src.domains.runtime.engine.service import update_task_status
-                update_task_status(task_id, "failed", exit_code=1, result_text=f"执行崩溃：{e}")
+                update_task_status(task_id, "failed", exit_code=1, result_text=_crash_result)
             else:
-                _update_direct_task(seq, "failed", exit_code=1, result_text=f"执行崩溃：{e}")
-            _terminal_side_write(update_event_complete, seq, "failed", exit_code=1,
-                                 completed_at=datetime.now(timezone.utc).isoformat(),
-                                 result=f"执行崩溃：{e}",
-                                 failure_info=failure_info_from_exception(e, _tb))
+                _update_direct_task(seq, "failed", exit_code=1, result_text=_crash_result)
         except Exception:
             pass
+        finally:
+            if _dt_marked:
+                detailed_terminal_end(task_id)
     finally:
         with _DIRECT_FUTURES_LOCK:
             _DIRECT_FUTURES.pop(seq, None)
@@ -137,6 +186,69 @@ def _execute_agent(repo_key: str, seq: int, agent_type: str,
             log.warning(f"Exec agent: session tmpdir cleanup failed: {e}")
 
 
+def _refuse_skill_consistency(*, seq: int, task_id: str, agent_type: str,
+                              repo_key: str, skill_name: str, verdict: dict,
+                              sv_err: str) -> None:
+    """技能一致性拒绝执行的收尾：可重派则回队，否则任务与事件置 failed。
+
+    提取自原嵌套分支（CS2-09）：拒绝决定只走这一条早返回路径，调用方不再在
+    判定体内继续展开回队、落库与事件写入。
+
+    Issue #6695：注册源在、本轮工位没落地（带 ``SKILL_REPULL_CAUSE``）属派发
+    途中的错误，交另一次派发（换引擎/worker 会重新下发取包通道）；重试预算耗尽
+    或绑定非法（无原因码）才落判死，保持 #887 拒执行终态。
+    """
+    try:
+        from src.domains.runtime.engine.skill_materialize import (
+            SKILL_REPULL_CAUSE as _REPULL_CAUSE)
+    except Exception:
+        # 原因码模块不可导入 → 不带码，落既有拒执行终态；不猜字面量（fail-closed）。
+        _REPULL_CAUSE = ""
+    if (task_id and _REPULL_CAUSE
+            and str((verdict or {}).get("cause") or "") == _REPULL_CAUSE):
+        try:
+            from src.domains.runtime.engine.transient_retry import retry_transient_task
+            if retry_transient_task(task_id, 1, sv_err):
+                log.warning(f"Exec agent: seq={seq} skill materialize retryable "
+                            f"({_REPULL_CAUSE}); task requeued for another "
+                            f"engine/worker dispatch")
+                return
+        except Exception as _re:
+            log.warning(f"Exec agent: seq={seq} skill re-pull retry dispatch "
+                        f"failed: {_re}")
+    log.error(f"Exec agent: [Agent:{agent_type}|repo:{repo_key}] "
+              f"skill consistency refused: {sv_err}")
+    if task_id:
+        try:
+            from src.kernel.session_manager import db as _sdb, db_lock as _sdl
+            with _sdl:
+                _sc = _sdb.cursor()
+                _sc.execute(
+                    "UPDATE agent_tasks SET status='failed', exit_code=1, "
+                    "result_text=?, errors=?, completed_at=? WHERE id=? "
+                    "AND status IN ('running','queued','dispatched')",
+                    (sv_err, sv_err,
+                     datetime.now(timezone.utc).isoformat(), task_id))
+                _sdb.commit()
+        except Exception as _se:
+            log.warning(f"Exec agent: mark task failed failed: {_se}")
+    from src.domains.runtime.pipeline.event_pipeline import _fail_event
+    _fail_event(seq, sv_err, diag={
+        "code": "skill_mismatch",
+        "skill": (verdict or {}).get("bound") or skill_name or "",
+        "actual": (verdict or {}).get("actual") or "",
+        "agent_type": agent_type, "repo_key": repo_key,
+        "reason": ((verdict or {}).get("reason") or "")[:300],
+        "source": (verdict or {}).get("source") or "",
+        # 失败类别与期望目录随结构化诊断落地，事件详情可直接定位现场。
+        "category": (verdict or {}).get("category") or "",
+        "expected_dir": (verdict or {}).get("expected_dir") or "",
+        "local_cache": (verdict or {}).get("local_cache") or [],
+        "missing_files": [f"{((verdict or {}).get('bound') or skill_name or '')}/SKILL.md（绑定技能未物化）"]
+                        if ((verdict or {}).get("bound") or skill_name) else [],
+        "recoverable": True})
+
+
 def _materialize_workdir_and_skill_gate(*, ws: str, repo_key: str, agent_type: str,
                                         skill_name: str, evt: dict, issue_id: str,
                                         prompt: str, engine_name: str, seq: int,
@@ -153,7 +265,7 @@ def _materialize_workdir_and_skill_gate(*, ws: str, repo_key: str, agent_type: s
             _sk_mat = evt.get("_skill_materialize") or {}
             if _sk_mat.get("status") in ("fallback", "degraded"):
                 agent_logs.append({
-                    "time": datetime.utcnow().isoformat(),
+                    "time": datetime.now(timezone.utc).isoformat(),
                     "type": "skill_materialize",
                     "msg": f"skill materialize {_sk_mat.get('status')}: {_sk_mat.get('detail')}",
                 })
@@ -170,7 +282,7 @@ def _materialize_workdir_and_skill_gate(*, ws: str, repo_key: str, agent_type: s
                                  source_info=_sk_mat.get("source") or None,
                                  drift=_sk_mat.get("drift") or None)
                 agent_logs.append({
-                    "time": datetime.utcnow().isoformat(),
+                    "time": datetime.now(timezone.utc).isoformat(),
                     "type": "skill_source",
                     "msg": ((_sk_line.get("data") or {}).get("text") or ""),
                 })
@@ -189,53 +301,9 @@ def _materialize_workdir_and_skill_gate(*, ws: str, repo_key: str, agent_type: s
         log.warning(f"Exec agent: seq={seq} skill consistency verdict missing "
                     f"(materialize degraded); degraded pass")
     if _sv_887.get("ok") is False:
-        _sv_err = _sme(_sv_887)
-        log.error(f"Exec agent: [Agent:{agent_type}|repo:{repo_key}] "
-                  f"skill consistency refused: {_sv_err}")
-        try:
-            from src.domains.runtime.engine.skill_materialize import (
-                SKILL_REPULL_CAUSE as _REPULL_CAUSE)
-        except Exception:
-            _REPULL_CAUSE = ""
-        if (task_id and _REPULL_CAUSE
-                and str(_sv_887.get("cause") or "") == _REPULL_CAUSE):
-            try:
-                from src.domains.runtime.engine.transient_retry import retry_transient_task
-                if retry_transient_task(task_id, 1, _sv_err):
-                    log.warning(f"Exec agent: seq={seq} skill materialize retryable "
-                                f"({_REPULL_CAUSE}); task requeued for another "
-                                f"engine/worker dispatch")
-                    return prompt, False
-            except Exception as _re:
-                log.warning(f"Exec agent: seq={seq} skill re-pull retry dispatch "
-                            f"failed: {_re}")
-        if task_id:
-            try:
-                from src.kernel.session_manager import db as _sdb, db_lock as _sdl
-                with _sdl:
-                    _sc = _sdb.cursor()
-                    _sc.execute(
-                        "UPDATE agent_tasks SET status='failed', exit_code=1, "
-                        "result_text=?, errors=?, completed_at=? WHERE id=? "
-                        "AND status IN ('running','queued','dispatched')",
-                        (_sv_err, _sv_err,
-                         datetime.utcnow().isoformat(), task_id))
-                    _sdb.commit()
-            except Exception as _se:
-                log.warning(f"Exec agent: mark task failed failed: {_se}")
-        _fail_event(seq, _sv_err, diag={
-            "code": "skill_mismatch",
-            "skill": _sv_887.get("bound") or skill_name or "",
-            "actual": _sv_887.get("actual") or "",
-            "agent_type": agent_type, "repo_key": repo_key,
-            "reason": (_sv_887.get("reason") or "")[:300],
-            "source": _sv_887.get("source") or "",
-            "category": _sv_887.get("category") or "",
-            "expected_dir": _sv_887.get("expected_dir") or "",
-            "local_cache": _sv_887.get("local_cache") or [],
-            "missing_files": [f"{_sv_887.get('bound') or skill_name or ''}/SKILL.md（绑定技能未物化）"]
-                            if (_sv_887.get("bound") or skill_name) else [],
-            "recoverable": True})
+        _refuse_skill_consistency(
+            seq=seq, task_id=task_id, agent_type=agent_type, repo_key=repo_key,
+            skill_name=skill_name, verdict=_sv_887, sv_err=_sme(_sv_887))
         return prompt, False
     from src.domains.runtime.engine.payload_guard import metadata_for_log as _payload_meta
     log.info(f"Exec agent: prompt built, {_payload_meta(prompt, skill=skill_name or agent_type)}")
@@ -289,7 +357,7 @@ def _apply_account_security_blocked(result_text, errors, stderr, seq):
         reason = detect_in_task_text(text)
     if not reason:
         return None, result_text
-    reason.setdefault("at", datetime.utcnow().isoformat())
+    reason.setdefault("at", datetime.now(timezone.utc).isoformat())
     conclusion = ""
     try:
         from src.domains.runtime.event_store import parse_agent_output_json
@@ -500,7 +568,8 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     if not repo_gitcode_token:
         log.warning(f"Exec agent: [Agent:{agent_type}|repo:{repo_name}] no bot token available, agent will fail on API calls")
 
-    started_at = datetime.utcnow().isoformat()
+    # 记录执行配置（执行完成有产出后统一写入 event）
+    started_at = datetime.now(timezone.utc).isoformat()
     log.info(f"Exec agent: [Agent:{agent_type}|repo:{repo_name}] spawning {inst_name}")
 
     exit_code = -1
@@ -832,7 +901,7 @@ if (_delivery_ctx or _pr_num) else "",
                                 "UPDATE agent_tasks SET status='failed', exit_code=1, "
                                 "result_text=?, errors=?, completed_at=? WHERE id=? "
                                 "AND status IN ('running','queued','dispatched')",
-                                (_msg, _msg, datetime.utcnow().isoformat(), task_id))
+                                (_msg, _msg, datetime.now(timezone.utc).isoformat(), task_id))
                             _gdbs.commit()
                     except Exception as _ge:
                         log.warning(f"Exec agent: mark delivery guard task failed failed: {_ge}")
@@ -884,6 +953,14 @@ if (_delivery_ctx or _pr_num) else "",
             log.info(f"Exec agent: maven workspace cache wired "
                      f"repo={_mvn.get('repo_local') or '-'} "
                      f"seeded={(_mvn.get('preseed') or {}).get('copied') or []}")
+            if _mvn.get("jdk17_home"):
+                log.info(f"Exec agent: jdk17 available: "
+                         f"JAVA_HOME={_mvn.get('jdk17_home')} "
+                         f"candidates={_mvn.get('jdk_candidates')}")
+            elif _mvn.get("jdk_candidates") is not None and not _mvn.get("jdk_java_home_respected"):
+                log.warning(f"Exec agent: no JDK>=17 candidate found on this host "
+                            f"(jvm root scan empty); target>=17 mvn builds will fail "
+                            f"with 'invalid target release' (Issue #6568)")
     except Exception as _mv_e:
         log.warning(f"Exec agent: maven workspace env inject failed: {_mv_e}")
     try:
@@ -899,7 +976,8 @@ if (_delivery_ctx or _pr_num) else "",
         )
         validate_workspace_execution_env(
             {"id": task_id, "agent_type": agent_type, "issue_id": issue_id,
-             "worktree_dir": ws}, env_extra)
+             "worktree_dir": ws}, env_extra,
+            cwd=str(ws or ""))
     except _WsDepError as _wsde:
         _ws_msg = (f"[workspace_unavailable] Issue #{_gnum or '?'} {agent_type} "
                    f"工作区前置检查失败：{_wsde}")
@@ -1059,7 +1137,8 @@ if (_delivery_ctx or _pr_num) else "",
                 _msg = _msg.replace(repo_gitcode_token, "[REDACTED]")
             if _user_token_for_redact:
                 _msg = _msg.replace(_user_token_for_redact, "[REDACTED]")
-            agent_logs.append({"time": datetime.utcnow().isoformat(), "type": evt_type, "msg": _msg})
+            agent_logs.append({"time": datetime.now(timezone.utc).isoformat(), "type": evt_type, "msg": _msg})
+            # 状态驱动取消探测：周期性查库，外部 terminate 已置终态 → 杀引擎并中断流
             if evt_type != "done":
                 _now_probe = _probe_time.monotonic()
                 if _now_probe - _last_status_probe >= _PROBE_INTERVAL:
@@ -1215,7 +1294,7 @@ if (_delivery_ctx or _pr_num) else "",
         result_text = annotate_result_text(env_extra, result_text or "")
     except Exception as _ann_e:
         log.warning(f"Exec agent: seq={seq} prerender degrade annotation failed: {_ann_e}")
-    completed_at = datetime.utcnow().isoformat()
+    completed_at = datetime.now(timezone.utc).isoformat()
     duration = None
     try:
         s = datetime.fromisoformat(started_at)

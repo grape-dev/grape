@@ -9,6 +9,11 @@ class MgmtService(ABC):
         pass
 
     @abstractmethod
+    def context_ingest_webhook(self, repo_key: str, provider: str, event_header: str,
+                               payload: dict, delivery_id: str = "") -> str:
+        """Record a verified repository webhook delivery for context production."""
+
+    @abstractmethod
     def get_repo_webhook_config(self, repo_key: str) -> dict:
         pass
 

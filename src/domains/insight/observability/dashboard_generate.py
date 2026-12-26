@@ -14,29 +14,22 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from src.kernel.config import log
 
 from src.domains.insight.observability import dashboard_catalog
 from src.domains.insight.observability import dashboard_store as store
 
-# B2 数值来源与 rationale（详见设计文档 §4.1 表）：
-# - HERMES_TIMEOUT=180s：本地 hermes CLI 冷启实测 8s+（同仓 aishell_acp 引擎启动
-#   同口径实证），12 组件以内布局 JSON 单轮生成通常 <60s；180s = 3× 余量上界，
-#   超时显式 422（客户端回落手工编辑器），不留挂死请求。v1 运营默认，可按实测上调。
-# - MAX_PROMPT_CHARS=4000：prompt = 调用者需求 + 可见 catalog 紧凑清单（§4.1 档2），
-#   18 个 metric 全量约 2.5k 字符；4k 为防长尾仓列表撑爆的截断保护，截断走显式
-#   422（GenerateError），不静默降质。
-HERMES_TIMEOUT = 180
-MAX_PROMPT_CHARS = 4000
-# B2（PR #3530 架构守护第 12 轮）：会话清理子进程超时。<undecided: 需要
-# hermes session delete 耗时实测>——当前取清理动作的保守上限（同函数
-# capture_output+text 无其它等待面，10s 内未返回即放弃，失败仅留痕不阻断）。
-# 拿到实测后按证据收紧/上调，并同步设计文档 §4.1 表。
-_SESSION_DELETE_TIMEOUT = 10
+# 生成超时、prompt 长度上限与会话清理超时均由部署环境显式配置（无隐藏默认值；
+# 缺失或非法时生成显式失败 422，端点能力等价禁用）。变量清单见
+# help/usage/server-environment-variables.md。
+GENERATE_TIMEOUT_ENV = "GRAPE_OBS_DASHBOARD_GENERATE_TIMEOUT_SECONDS"
+MAX_PROMPT_CHARS_ENV = "GRAPE_OBS_DASHBOARD_GENERATE_MAX_PROMPT_CHARS"
+SESSION_DELETE_TIMEOUT_ENV = "GRAPE_OBS_DASHBOARD_GENERATE_SESSION_DELETE_TIMEOUT_SECONDS"
 _MAX_COMPONENTS = store.MAX_COMPONENTS
 
 
@@ -46,6 +39,34 @@ class GenerateError(Exception):
     def __init__(self, reason: str):
         super().__init__(reason)
         self.reason = reason
+
+
+def _required_positive_int(name: str) -> int:
+    raw = str(os.environ.get(name) or "").strip()
+    if not raw:
+        raise GenerateError(f"生成能力未配置：缺少环境变量 {name}")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise GenerateError(f"生成能力配置非法：{name} 必须为正整数")
+    if value <= 0:
+        raise GenerateError(f"生成能力配置非法：{name} 必须为正整数")
+    return value
+
+
+def _optional_positive_int(name: str) -> Optional[int]:
+    raw = str(os.environ.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        log.warning(f"dashboard_generate: invalid {name}={raw!r}; cleanup disabled")
+        return None
+    if value <= 0:
+        log.warning(f"dashboard_generate: invalid {name}={raw!r}; cleanup disabled")
+        return None
+    return value
 
 
 def _catalog_prompt_block(user: Dict[str, Any]) -> str:
@@ -59,7 +80,7 @@ def _catalog_prompt_block(user: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _prompt(user_request: str, catalog_block: str) -> str:
+def _prompt(user_request: str, catalog_block: str, max_prompt_chars: int) -> str:
     return f"""你是可观测性看板生成器。根据指标目录和用户需求，输出一个自定义看板的 JSON 布局。
 
 【指标目录】
@@ -68,7 +89,7 @@ def _prompt(user_request: str, catalog_block: str) -> str:
 【组件类型】line（折线）、area（面积）、bar（柱状）、kpi（单值大数字）、table（明细表，source=logs|events）
 【时间范围】只能是 1h / 6h / 24h / 7d
 【网格】12 列；layout 用 {{x,y,w,h}}，x+w 不得超 12，w>=3，h 建议 4 或 8；组件数量不超过 {_MAX_COMPONENTS} 个
-【用户需求】{user_request[:MAX_PROMPT_CHARS]}
+【用户需求】{user_request[:max_prompt_chars]}
 
 【输出要求】只输出一个 JSON 对象，不要 markdown 代码块标记，不要解释文字。格式：
 {{"title": "看板标题", "components": [{{"id": "c1", "type": "line", "binding": {{"metric": "指标名", "range": "24h"}}, "layout": {{"x": 0, "y": 0, "w": 6, "h": 8}}}}]}}
@@ -96,16 +117,17 @@ def _extract_json(text: str) -> Dict[str, Any]:
 
 def _hermes_generate(prompt: str) -> str:
     """调 hermes CLI 单轮生成（-Q：session_id 走 stderr；--source 打标）。"""
+    timeout = _required_positive_int(GENERATE_TIMEOUT_ENV)
     try:
         r = subprocess.run(
             ["hermes", "chat", "-q", prompt, "--yolo", "-Q",
              "--source", "obs-dashboard-gen"],
-            capture_output=True, text=True, timeout=HERMES_TIMEOUT,
+            capture_output=True, text=True, timeout=timeout,
             stdin=subprocess.DEVNULL)
     except FileNotFoundError:
         raise GenerateError("生成引擎不可用（hermes CLI 未安装）")
     except subprocess.TimeoutExpired:
-        raise GenerateError(f"生成引擎超时（>{HERMES_TIMEOUT}s）")
+        raise GenerateError(f"生成引擎超时（>{timeout}s）")
     if r.returncode != 0:
         raise GenerateError(f"生成引擎退出码 {r.returncode}: {(r.stderr or '')[:200]}")
     out = (r.stdout or "").strip()
@@ -120,9 +142,14 @@ def _cleanup_session(stderr: str) -> None:
     m = re.search(r"^session_id:\s*(\d{8}_\d{6}_[a-f0-9]{6})", stderr, re.MULTILINE)
     if not m:
         return
+    timeout = _optional_positive_int(SESSION_DELETE_TIMEOUT_ENV)
+    if timeout is None:
+        log.debug(f"dashboard_generate: session cleanup disabled; "
+                  f"set {SESSION_DELETE_TIMEOUT_ENV} to enable")
+        return
     try:
         subprocess.run(["hermes", "sessions", "delete", m.group(1).strip(), "--yes"],
-                       capture_output=True, text=True, timeout=_SESSION_DELETE_TIMEOUT,
+                       capture_output=True, text=True, timeout=timeout,
                        stdin=subprocess.DEVNULL)
     except Exception as _de:  # noqa: BLE001 - 会话清理尽力而为（留痕）
         log.debug(f"dashboard_generate: hermes session cleanup failed: {_de}")
@@ -142,7 +169,9 @@ def generate_dashboard(user: Dict[str, Any], user_request: str,
     if not catalog_block:
         raise GenerateError("指标目录为空（无可绑定指标）")
 
-    raw = _hermes_generate(_prompt(user_request, catalog_block))
+    _required_positive_int(GENERATE_TIMEOUT_ENV)
+    max_prompt_chars = _required_positive_int(MAX_PROMPT_CHARS_ENV)
+    raw = _hermes_generate(_prompt(user_request, catalog_block, max_prompt_chars))
     obj = _extract_json(raw)
 
     title = str(obj.get("title") or "").strip() or "生成的看板"

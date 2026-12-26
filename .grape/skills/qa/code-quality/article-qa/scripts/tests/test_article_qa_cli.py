@@ -1,3 +1,13 @@
+"""article-qa CLI 回归用例（Issue #13445）。
+
+覆盖验收：
+  - 同路径（同 realpath / 同 inode）git_archive 幂等跳过，不抛 shutil.SameFileError
+  - 不同路径正常复制
+  - 重复执行不报错
+  - done --stage qa 只建 PR，无任何 merge 命令
+
+Run: python3 -m unittest discover -s skills/qa/code-quality/article-qa/scripts/tests -v
+"""
 
 import importlib.util
 import io
@@ -88,6 +98,12 @@ class GitArchiveTest(unittest.TestCase):
 
 
 class DiagnosticsFallbackTest(unittest.TestCase):
+    """异常回退分支必须留痕：不得静默吞掉 OSError/ValueError。
+
+    覆盖 Issue #13445 缺陷门 exception_swallowed：samefile/exists/内容比对/commonpath
+    探针抛错时，语义保持不变（各自回退到 realpath / 正常复制 / 判定不在内部），
+    但诊断记录必须出现在返回值与 CLI 输出中。
+    """
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -104,7 +120,7 @@ class DiagnosticsFallbackTest(unittest.TestCase):
     def test_samefile_oserror_uses_realpath_fallback_and_is_observable(self):
         src = self.root / "article.md"
         src.write_text("hello\n", encoding="utf-8")
-        alias = str(self.root / "." / "article.md")
+        alias = str(self.root / "." / "article.md")  # 不同字面路径，realpath 相同
 
         with mock.patch.object(cli.os.path, "samefile", side_effect=OSError("samefile boom")):
             result = cli.git_archive(str(src), alias)

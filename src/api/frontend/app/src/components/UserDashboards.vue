@@ -23,7 +23,7 @@
     <div v-if="loading" class="udb-loading">{{ t('loading') }}</div>
 
     <!-- ═══ 网格渲染区 ═══ -->
-    <div v-if="layout && layout.components" class="udb-grid" :style="gridStyle">
+    <div v-if="layout && layout.components" class="udb-grid">
       <div
         v-for="c in layout.components"
         :key="c.id"
@@ -88,24 +88,24 @@
                 <label><span>{{ t('f_metric') }}</span>
                   <select v-model="c.binding.metric" @change="onMetricChange(c)">
                     <option v-for="m in catalog" :key="m.metric" :value="m.metric">
-                      {{ m.metric }}（{{ metricDesc(m) }}）
+                      {{ t('metric_option', { metric: m.metric, desc: metricDesc(m) }) }}
                     </option>
                   </select>
                 </label>
                 <label><span>{{ t('f_type') }}</span>
                   <select v-model="c.type">
-                    <option v-for="tp in componentTypes" :key="tp" :value="tp">{{ tp }}</option>
+                    <option v-for="tp in componentTypes" :key="tp" :value="tp">{{ t('comp_type_' + tp) }}</option>
                   </select>
                 </label>
                 <label><span>{{ t('f_range') }}</span>
                   <select v-model="c.binding.range">
-                    <option v-for="r in ['1h','6h','24h','7d']" :key="r" :value="r">{{ r }}</option>
+                    <option v-for="r in ['1h','6h','24h','7d']" :key="r" :value="r">{{ t('range_' + r) }}</option>
                   </select>
                 </label>
                 <label v-if="c.type === 'table'"><span>{{ t('f_source') }}</span>
                   <select v-model="c.binding.source">
-                    <option value="logs">logs</option>
-                    <option value="events">events</option>
+                    <option value="logs">{{ t('source_logs') }}</option>
+                    <option value="events">{{ t('source_events') }}</option>
                   </select>
                 </label>
                 <label v-if="metricDims(c).includes('repo')"><span>{{ t('f_repo') }}</span>
@@ -174,13 +174,13 @@ const props = defineProps({ readonly: { type: Boolean, default: false } })
 // ---- state ----
 const dashboards = ref([])
 const currentId = ref(0)
+const current = computed(() => dashboards.value.find(x => x.id === currentId.value) || null)
 const loading = ref(false)
 const error = ref('')
 const layout = ref(null)
 const canEdit = ref(false)
 const chartRefs = {}
 let chartInstances = {}
-let autoTimer = null
 
 // ---- generate state (tier 2) ----
 const genOpen = ref(false)
@@ -240,7 +240,6 @@ let compSeq = 0
 
 const GRID_COLS = 12
 
-const gridStyle = computed(() => ({}))
 function cellStyle(c) {
   const rh = 28 // px per row unit
   return {
@@ -546,13 +545,8 @@ async function removeCurrent() {
 onMounted(async function () {
   await Promise.all([loadCatalog(), loadRepos()])
   await loadDashboards()
-  autoTimer = setInterval(function () {
-    if (document.hidden) return   // 页面隐藏暂停轮询（沿用 #2132 A3 约定）
-    if (!editorOpen.value) renderCurrent()
-  }, 30000)
 })
 onBeforeUnmount(function () {
-  if (autoTimer) clearInterval(autoTimer)
   destroyCharts()
 })
 
@@ -567,7 +561,7 @@ defineExpose({})
 .udb-headR { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .udb-dashsel { min-width: 180px; }
 .udb-grid { display: grid; grid-template-columns: repeat(12, 1fr); gap: 12px; }
-.udb-cell { background: var(--panel-bg, #fff); border: 1px solid var(--line, #e3e8ef); border-radius: 8px; padding: 10px 12px; overflow: hidden; }
+.udb-cell { background: var(--c-bg-elevated); border: 1px solid var(--glass-border); border-radius: 8px; padding: 10px 12px; overflow: hidden; }
 .udb-cell-h { font-size: 12px; color: var(--c-text-2); margin-bottom: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .udb-cell-body { position: relative; height: calc(100% - 24px); min-height: 60px; }
 .udb-chart { width: 100%; height: 100%; min-height: 60px; }
@@ -579,16 +573,16 @@ defineExpose({})
 .udb-error { color: var(--c-danger); font-size: 13px; margin: 8px 0; }
 /* 弹窗：垂直居中不贴顶 */
 .udb-modal-mask { position: fixed; inset: 0; background: rgba(0,0,0,.42); display: flex; align-items: center; justify-content: center; z-index: 100; }
-.udb-modal { background: var(--panel-bg, #fff); border-radius: 10px; width: min(760px, calc(100vw - 48px)); max-height: calc(100vh - 48px); display: flex; flex-direction: column; }
-.udb-modal-h { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--line, #e3e8ef); }
+.udb-modal { background: var(--c-bg-elevated); border-radius: 10px; width: min(760px, calc(100vw - 48px)); max-height: calc(100vh - 48px); display: flex; flex-direction: column; }
+.udb-modal-h { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--glass-border); }
 .udb-modal-h span { font-weight: 600; }
 .udb-modal-b { padding: 14px 16px; overflow-y: auto; }
-.udb-modal-f { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--line, #e3e8ef); }
+.udb-modal-f { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--glass-border); }
 .udb-frow { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
 .udb-frow > span { width: 90px; font-size: 12px; color: var(--c-text-2); flex-shrink: 0; }
 .udb-frow input, .udb-frow select { flex: 1; min-width: 0; }
 .udb-comps { margin-bottom: 10px; }
-.udb-comp { border: 1px solid var(--line, #e3e8ef); border-radius: 8px; padding: 10px; margin-bottom: 10px; }
+.udb-comp { border: 1px solid var(--glass-border); border-radius: 8px; padding: 10px; margin-bottom: 10px; }
 .udb-comp-h { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; font-size: 12px; color: var(--c-text-2); }
 .udb-comp-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; }
 .udb-comp-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
@@ -599,8 +593,8 @@ defineExpose({})
 .udb-genreq textarea { width: 100%; resize: vertical; }
 .udb-tablewrap { overflow: auto; max-height: 100%; }
 .udb-table { width: 100%; font-size: 11px; border-collapse: collapse; table-layout: fixed; }
-.udb-table th { text-align: left; color: var(--c-text-2); font-weight: 500; padding: 3px 6px; border-bottom: 1px solid var(--line, #e3e8ef); white-space: nowrap; }
-.udb-table td { padding: 3px 6px; border-bottom: 1px solid var(--line, #e3e8ef); word-break: break-word; vertical-align: top; }
+.udb-table th { text-align: left; color: var(--c-text-2); font-weight: 500; padding: 3px 6px; border-bottom: 1px solid var(--glass-border); white-space: nowrap; }
+.udb-table td { padding: 3px 6px; border-bottom: 1px solid var(--glass-border); word-break: break-word; vertical-align: top; }
 .udb-tablemsg { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .udb-tableempty { color: var(--c-text-3); text-align: center; }
 </style>

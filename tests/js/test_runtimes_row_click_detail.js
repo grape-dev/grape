@@ -26,11 +26,12 @@ function check(name, fn) {
 }
 
 function rowBlock() {
-  const start = VIEW.indexOf('<tr v-for="rt in filteredEngines"');
-  assert.ok(start >= 0, 'missing filteredEngines table row');
-  const end = VIEW.indexOf('</tr>', start);
-  assert.ok(end > start, 'unterminated filteredEngines table row');
-  return VIEW.slice(start, end + '</tr>'.length);
+  // Current Runtimes UI renders engines as cards (rtv-grid rtv-ecard), not a table.
+  const start = VIEW.indexOf('class="rtv-grid wb-runtime-cards"');
+  assert.ok(start >= 0, 'missing filteredEngines card grid');
+  const end = VIEW.indexOf('v-if="filteredEngines.length && PAGE_SIZE_OPTIONS.length', start);
+  assert.ok(end > start, 'unterminated filteredEngines card grid');
+  return VIEW.slice(start, end);
 }
 
 function fnBody(name) {
@@ -50,36 +51,32 @@ function fnBody(name) {
   throw new Error('unbalanced braces in ' + name);
 }
 
-check('engine list row opens detail modal on click', function () {
+check('engine list card opens detail modal on click', function () {
   const row = rowBlock();
-  const openTag = row.slice(0, row.indexOf('>') + 1);
-  assert.ok(openTag.indexOf('v-for="rt in filteredEngines"') >= 0, 'row must iterate filteredEngines');
+  assert.ok(row.includes('v-for="rt in filteredEngines"'), 'card must iterate filteredEngines');
   assert.ok(
-    openTag.indexOf('@click="openEngineDetail(rt.id)"') >= 0,
-    'row must bind @click="openEngineDetail(rt.id)"',
+    row.includes('@click="openEngineDetail(rt.id)"'),
+    'card must bind @click="openEngineDetail(rt.id)"',
   );
 });
 
-check('no inline button inside the row lacks .stop', function () {
+check('inline actions inside the card all stop propagation', function () {
   const row = rowBlock();
-  const buttons = row.match(/<button\b[^>]*>/g) || [];
-  assert.ok(buttons.length >= 3, 'expected title, copy and re-add buttons in row');
-  for (const tag of buttons) {
-    const m = tag.match(/@click(\.stop)?="([^"]*)"/);
-    assert.ok(m, 'button must have an explicit @click handler: ' + tag);
-    assert.ok(m[1] === '.stop', 'button handler must stop propagation: ' + tag);
-  }
+  const handlers = row.match(/@click(?:\.stop)?="[^"]*"/g) || [];
+  assert.ok(handlers.length >= 3, 'expected open, copy and re-add handlers in card');
+  const bubbled = handlers.filter((h) => !h.startsWith('@click.stop=') && h !== '@click="openEngineDetail(rt.id)"');
+  assert.deepStrictEqual(bubbled, [], 'non-open inline handlers must stop propagation');
 });
 
 check('copy and re-add keep their own handlers with .stop', function () {
   const row = rowBlock();
   assert.ok(
     /@click\.stop="copyEngineName\(rt\)"/.test(row),
-    'copy button must bind @click.stop="copyEngineName(rt)"',
+    'copy action must bind @click.stop="copyEngineName(rt)"',
   );
   assert.ok(
     /@click\.stop="readdEngine\(rt\)"/.test(row),
-    're-add button must bind @click.stop="readdEngine(rt)"',
+    're-add action must bind @click.stop="readdEngine(rt)"',
   );
 });
 

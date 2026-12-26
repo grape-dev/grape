@@ -343,7 +343,16 @@ def _normalize_issue_number(number) -> str:
         num = norm
     return str(int(num)) if num.isdigit() else num
 
-def _enforce_session_repo_scope(user: dict, repo_keys: list[str]):
+_SESSION_SCOPE_DENIED_DETAIL = {"code": 403, "message": "会话 token 无权访问该仓库事件"}
+
+
+def _session_scope_denied(repo_keys: list[str]) -> HTTPException:
+    from src.api.event_scope_reason import deny_fields
+    _target = next((k for k in repo_keys or [] if k), "")
+    return HTTPException(status_code=403, detail=deny_fields(_target))
+
+
+def _enforce_session_repo_scope(user: dict, repo_keys: list[str], *, detail: dict | None = None):
     if not is_repo_session(user):
         return
     _tok_repo = bound_repo_key(user)
@@ -364,10 +373,9 @@ def _enforce_session_repo_scope(user: dict, repo_keys: list[str]):
             _allowed = []
         if _allowed and any(same_repo_key(_t, k) for k in repo_keys for _t in _allowed):
             return
-    raise HTTPException(
-        status_code=403,
-        detail={"code": 403, "message": "会话 token 无权访问该仓库事件"})
-
+    if detail is not None:
+        raise HTTPException(status_code=403, detail=detail)
+    raise _session_scope_denied(repo_keys)
 def _pr_card_review_map(rows: list) -> dict:
     out: dict = {}
     for r in rows or []:
@@ -2304,9 +2312,10 @@ def _issue_attachments_batch_uncached(repo_keys: list[str]) -> dict[str, list[di
     result: dict[str, list[dict]] = {}
     for owner, rname in _issue_attachment_targets(repo_keys):
         try:
-            from src.domains.runtime.storage import get_storage
-            from src.domains.runtime.issues_center import _ATTACH_IMAGE_EXTS, _attach_filename
             import os as _os
+
+            from src.domains.runtime.issues_center import _ATTACH_IMAGE_EXTS, _attach_filename
+            from src.domains.runtime.storage import get_storage
             storage = get_storage()
             if storage:
                 from src.domains.runtime.issues_center import _attach_obs_key, _attach_url
@@ -2805,6 +2814,8 @@ def get_issue_status(issue_id: str,
         review_point=_review_point_from_row(row[1], row[7], row[9]),
         review_status=derive_review_status(_stage, _status),
     )
+    from src.kernel.data_scope import data_scope
+    _out["data_scope"] = data_scope()
     if include_consistency:
         from src.api.a2a_dispatch_idempotency import check_issue_state_consistency
         _out["state_consistency"] = check_issue_state_consistency(
@@ -3274,6 +3285,7 @@ def _close_vcs_issues(repo_key: str, issue_number, user: dict) -> dict:
     from src.kernel.repo_key import parse_repo_key
     _primary = parse_repo_key(repo_key)[0]
     result[_primary] = _try_close_issue_for_repo(repo_key, issue_number, user)
+    _attempted = {_primary}
     if _primary != "github" and _ident_is_numeric:
         from src.domains.runtime.issues_center import _mirror_repo_keys
         for _m_rk in _mirror_repo_keys(repo_key):
@@ -3283,19 +3295,25 @@ def _close_vcs_issues(repo_key: str, issue_number, user: dict) -> dict:
             result[_m_p] = _try_close_issue_for_repo(_m_rk, issue_number, user)
 
     _vals = [v for v in result.values() if isinstance(v, str)]
+    _primary_out = result.get(_primary, "skipped")
     if "bot_token_failed" in _vals:
         from src.domains.runtime.vcs.token_error import BOT_TOKEN_INVALID_MSG
         result["message"] = f"Issue 关闭失败：{BOT_TOKEN_INVALID_MSG}"
     elif "failed" in _vals and not result.get("message"):
         result["message"] = "Issue 关闭失败：仓库未配置可用凭据或上游拒绝，请检查仓库凭据与成员权限"
 
+    log.info(f"confirm-done: close result primary={_primary}:{_primary_out} "
+             f"skipped={sum(1 for _p in _attempted if result.get(_p) == 'skipped')} "
+             f"failed={sum(1 for _p in _attempted if result.get(_p) == 'failed')}")
     return result
 
 def _try_close_issue_for_repo(repo_key: str, issue_number, user: dict) -> str:
     from src.kernel.repo_key import parse_repo_key
-    from src.domains.runtime.vcs.api_client import VcsApiClient
+    from src.domains.runtime.vcs.api_client import VcsApiClient, REF_404_PERMANENT_TTL
     from src.domains.runtime.vcs.human_token import write_tokens, refresh_user_token
-    from src.domains.runtime.vcs.token_error import is_auth_error_exc, is_auth_error_result
+    from src.domains.runtime.vcs.token_error import (
+        is_auth_error_exc, is_auth_error_result,
+        extract_http_status_from_exc, extract_http_status_from_result)
     provider, owner, repo = parse_repo_key(repo_key)
     if not owner or not repo:
         return "skipped"
@@ -3931,10 +3949,13 @@ async def targets_issue(issue_id: int, user: dict = Depends(require_no_session_t
             "current_scene_id": out["current_scene_id"], "targets": out["targets"]}
 
 def _a2a_identity(repo_key: str, user: dict | None) -> tuple[str, str]:
-    repository = repo_key.split(":", 1)[1] if ":" in repo_key else repo_key
-    account = (user or {}).get("username") or ""
+    """从 repo_key / 用户派生 A2A payload 的 repository 与 account（handoff 与人工处置共用）。"""
+    from src.kernel.repo_key import account_from_repo_key, from_repo_key
+
+    repository = from_repo_key(repo_key)
+    account = str((user or {}).get("username") or "").strip()
     if not account:
-        account = (repository.split("/", 1)[0] if "/" in repository else repository)
+        account = account_from_repo_key(repo_key) or repository
     return repository, account
 
 
@@ -6205,6 +6226,7 @@ def get_issue_detail(owner: str, repo: str, number: str,
                 _ev.setdefault("seq_source", "live")
         _fb_pipeline = _pipeline_readout(repo_keys, num, _fb_events, seq_domain=seq_domain)
         _fb_latest = _fb_events[-1] if _fb_events else None
+        from src.kernel.data_scope import data_scope
         _fb_out = {
             "number": _fb_native_num,
             "issue_id": None,
@@ -6236,6 +6258,7 @@ def get_issue_detail(owner: str, repo: str, number: str,
             "state": str(_vi.get("state") or "").strip(),
             "labels": _state_labels_from_issue(_vi)[1] if _vi else [],
             "review_point": {"status": "", "references": ""},
+            "data_scope": data_scope(),
         }
         _attach_detail_readout(_fb_out, _fb_pipeline, _fb_latest)
         _attach_person_nicknames(_fb_out)

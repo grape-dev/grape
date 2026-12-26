@@ -854,6 +854,24 @@
       "sources": [
         "devbase2 feat(admin): 系统 LLM 凭据运行状态端点（AdminSystemLlm 控制台 readiness）"
       ]
+    },
+    {
+      "operationId": "latency_report",
+      "method": "post",
+      "path": "/api/latency/report",
+      "command": "grape latency report",
+      "sources": [
+        "issue:#8093 A2 expose CLI command for latency report"
+      ]
+    },
+    {
+      "operationId": "obs_alert_serial_pr_release",
+      "method": "post",
+      "path": "/api/obs/alerts/serial-pr/release",
+      "command": "grape obs alert serial pr release",
+      "sources": [
+        "issue:#8093 A2 expose CLI command for serial PR release"
+      ]
     }
   ],
   "arch_note": "ported from weekly #2081; ops not in arch11 native rendering removed: orgs_ov_credential_delete, orgs_ov_credential_put, orgs_ov_credentials_list",

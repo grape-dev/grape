@@ -343,8 +343,7 @@ def list_dashboards(user: Dict[str, Any], repo_key: str = "") -> List[Dict[str, 
         c.execute(
             f"SELECT id, owner_user_id, repo_key, layout_json, schema_version, is_default,"
             f" name, created_at, updated_at FROM {_TABLE}"
-            f" WHERE deleted_at IS NULL AND (owner_user_id=? OR is_default=1)",
-            (uid,))
+            f" WHERE deleted_at IS NULL")
         rows = c.fetchall()
     visible_repos = _visible_repo_keys(user)
     out = []
@@ -354,9 +353,9 @@ def list_dashboards(user: Dict[str, Any], repo_key: str = "") -> List[Dict[str, 
             continue
         if repo_key and d["repo_key"] != _repo_key_or_sentinel(repo_key):
             continue
-        if not d["repo_key"] or d["is_default"]:
+        if d["is_default"] or d["owner_user_id"] == uid:
             out.append(d)
-        elif _repo_visible_in_set(d["repo_key"], visible_repos):
+        elif d["repo_key"] and _repo_visible_in_set(d["repo_key"], visible_repos):
             out.append(d)
     out.sort(key=lambda d: (not d["is_default"], d["repo_key"], d["name"]))
     return out
