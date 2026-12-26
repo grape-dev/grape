@@ -258,7 +258,7 @@ OBS 对象存储模式下必须配置 `GRAPE_CHAT_FILE_ENC_KEY`，否则 chat �
 写入会被拒绝，且启动期告警 / `/readyz` / 错误响应均会指向该变量。
 
 - 生产落点：`/etc/grape/grape.env`（被 `deploy/systemd/*.service` 的 `EnvironmentFile` 引用），文件权限 `0600`；
-  docker compose 部署写入仓库根 `.env`（已通过 `env_file` 注入，`deploy/docker-compose.yml` 的 `environment` 亦显式透传）。
+  docker compose 部署写入仓库根 `.env`（四个服务均通过 `env_file: ../.env` 注入，勿依赖 shell 导出变量）。
 - 取值格式：64 位 hex，或 32 字节标准 base64；**禁止**含 `-` / `_` 的 urlsafe base64。
   生成命令：`python3 -c "import os,base64;print(base64.b64encode(os.urandom(32)).decode())"`
 - 共享要求：承载 chat 写路由的进程（mgmt / worker / legacy）以及共享同一 OBS 的**全部实例**必须配置同一把 key；

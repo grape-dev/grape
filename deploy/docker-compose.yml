@@ -101,8 +101,6 @@ services:
       - DEVOPS_DB_BACKEND=${DEVOPS_DB_BACKEND:-sqlite}
       # 留空 = 由 db.schema_mode_enabled() 按后端默认决定（SQLite 关闭前缀、MySQL 开启）。
       - GRAPE_SCHEMA_MODE=${GRAPE_SCHEMA_MODE:-}
-      # Issue #7039：chat 附件加密 key（OBS 存储时必配；所有写 chat 附件的进程与实例共享同一 key）
-      - GRAPE_CHAT_FILE_ENC_KEY=${GRAPE_CHAT_FILE_ENC_KEY:-}
     env_file:
       - path: ../.env
         required: false
@@ -197,8 +195,6 @@ services:
       - GRADLE_VERSION=${GRADLE_VERSION:-8.13}
       - ANDROID_COMPILE_SDK=${ANDROID_COMPILE_SDK:-35}
       - ANDROID_BUILD_TOOLS=${ANDROID_BUILD_TOOLS:-35.0.0}
-      # Issue #7039：chat 附件加密 key（worker 挂载 chat 写路由；与 mgmt/legacy 及多实例共享同一 key）
-      - GRAPE_CHAT_FILE_ENC_KEY=${GRAPE_CHAT_FILE_ENC_KEY:-}
     env_file:
       - path: ../.env
         required: false
