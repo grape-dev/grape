@@ -978,6 +978,54 @@ def _errlog_fingerprint(message: str) -> str:
     return hashlib.sha1(tpl.encode("utf-8", "replace")).hexdigest()[:12]
 
 
+_ERRLOG_NS_RE = re.compile(r"(\.\d{6})\d+")
+_ERRLOG_OFFSET_RE = re.compile(r"^(.*[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?)([+-]\d{2})(\d{2})$")
+
+
+def _errlog_ts_epoch(ts):
+    """ts 文本 → 可比较的 UTC 秒值；无时区的按本机时区解释，解析失败返回 None。"""
+    from datetime import datetime
+    s = str(ts or "").strip()
+    if not s:
+        return None
+    if s[-1] in ("Z", "z"):
+        s = s[:-1] + "+00:00"
+    s = s.replace(",", ".")
+    s = _ERRLOG_NS_RE.sub(r"\1", s)
+    s = _ERRLOG_OFFSET_RE.sub(r"\1\2:\3", s)
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
+    return dt.timestamp()
+
+
+def _errlog_ts_sort_value(entry):
+    epoch = _errlog_ts_epoch(entry.get("ts"))
+    return epoch if epoch is not None else float("-inf")
+
+
+def _iter_lines_reverse(f, block_size=65536):
+    """从文件尾部倒序产出原始行，不整文件读入。"""
+    import os
+    f.seek(0, os.SEEK_END)
+    pos = f.tell()
+    buf = b""
+    while pos > 0:
+        size = min(block_size, pos)
+        pos -= size
+        f.seek(pos)
+        buf = f.read(size) + buf
+        parts = buf.split(b"\n")
+        buf = parts[0]
+        for line in reversed(parts[1:]):
+            yield line
+    if buf:
+        yield buf
+
+
 def _group_error_log_entries(entries: list) -> list:
     """同指纹条目合并成一行，保持首次出现顺序。
 
@@ -993,18 +1041,22 @@ def _group_error_log_entries(entries: list) -> list:
                _errlog_fingerprint(entry.get("message", "")))
         group = groups.get(key)
         ts = str(entry.get("ts") or "")
+        cur_epoch = _errlog_ts_epoch(ts)
         if group is None:
             if len(groups) >= _ERRLOG_MAX_GROUPS:
                 sequence.append(entry)
                 continue
-            groups[key] = {"entry": entry, "count": 1, "first_ts": ts, "last_ts": ts}
+            groups[key] = {"entry": entry, "count": 1, "first_ts": ts, "last_ts": ts,
+                           "first_epoch": cur_epoch, "last_epoch": cur_epoch}
             sequence.append(key)
             continue
         group["count"] += 1
-        if ts:
-            if not group["first_ts"] or ts < group["first_ts"]:
+        if cur_epoch is not None:
+            if group["first_epoch"] is None or cur_epoch < group["first_epoch"]:
+                group["first_epoch"] = cur_epoch
                 group["first_ts"] = ts
-            if not group["last_ts"] or ts > group["last_ts"]:
+            if group["last_epoch"] is None or cur_epoch > group["last_epoch"]:
+                group["last_epoch"] = cur_epoch
                 group["last_ts"] = ts
     grouped = []
     for item in sequence:
@@ -1034,8 +1086,11 @@ def _collect_error_logs(limit: int = 100, level: str = "", repo: str = "", user_
     from src.kernel.config import LOG_DIR
 
     allowed_levels = {"ERROR", "WARNING"}
-    if level and level.upper() in allowed_levels:
-        allowed_levels = {level.upper()}
+    _level_q = (level or "").strip().upper()
+    if _level_q == "WARN":
+        _level_q = "WARNING"
+    if _level_q in allowed_levels:
+        allowed_levels = {_level_q}
 
     _repo_filter = ""
     _repo_filter_list = []
@@ -1142,30 +1197,29 @@ def _collect_error_logs(limit: int = 100, level: str = "", repo: str = "", user_
             warnings.append(f"日志来源缺失: {filepath}")
             return []
         meta["present"] = True
-        try:
-            with open(filepath, "r", encoding="utf-8", errors="replace") as f:
-                lines = f.readlines()
-        except Exception:
-            warnings.append(f"日志来源不可读: {filepath}")
-            return []
         meta["readable"] = True
         files_read.append(filepath)
         out = []
         truncated = False
-        for idx in range(len(lines) - 1, -1, -1):
-            line = lines[idx].strip()
-            if not line:
-                continue
-            if kind == "json":
-                entry = _parse_json_line(line, "主控")
-            else:
-                entry = _parse_text_line(line, "主控")
-            if entry is None:
-                continue
-            if len(out) >= _ERRLOG_COLLECT_MAX:
-                truncated = True
-                break
-            out.append(entry)
+        try:
+            with open(filepath, "rb") as f:
+                for raw_line in _iter_lines_reverse(f):
+                    line = raw_line.decode("utf-8", "replace").strip()
+                    if not line:
+                        continue
+                    if kind == "json":
+                        entry = _parse_json_line(line, "主控")
+                    else:
+                        entry = _parse_text_line(line, "主控")
+                    if entry is None:
+                        continue
+                    if len(out) >= _ERRLOG_COLLECT_MAX:
+                        truncated = True
+                        break
+                    out.append(entry)
+        except Exception:
+            warnings.append(f"日志来源不可读: {filepath}")
+            return []
         meta["entries_read"] = len(out)
         meta["truncated"] = truncated
         if truncated:
@@ -1201,7 +1255,7 @@ def _collect_error_logs(limit: int = 100, level: str = "", repo: str = "", user_
 
     with_ts = [e for e in filtered if str(e.get("ts") or "")]
     without_ts = [e for e in filtered if not str(e.get("ts") or "")]
-    with_ts.sort(key=lambda e: str(e.get("ts")), reverse=True)
+    with_ts.sort(key=_errlog_ts_sort_value, reverse=True)
     entries = with_ts + without_ts
 
     raw_count = len(entries)
