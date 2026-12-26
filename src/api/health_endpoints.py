@@ -111,6 +111,13 @@ def install_health_endpoints(app: FastAPI, service_name: str = "server") -> None
                 status = "not_ready"
                 http_status = 503
         try:
+            from src.domains.runtime.routes.chat_files import chat_file_enc_status
+            checks["chat_file_enc"] = chat_file_enc_status()
+            if checks["chat_file_enc"] in ("missing", "invalid") and status == "ok":
+                status = "degraded"
+        except Exception as _cfe:
+            checks["chat_file_enc"] = f"unknown: {_cfe}"
+        try:
             _sk_agg = _skill_consistency_agg_cached()
             checks["skill_consistency"] = _sk_agg.get("status", "unknown")
             if _sk_agg.get("status") == "warn":

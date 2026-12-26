@@ -564,6 +564,13 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
                 status = "not_ready"
                 http_status = 503
         try:
+            from src.domains.runtime.routes.chat_files import chat_file_enc_status
+            checks["chat_file_enc"] = chat_file_enc_status()
+            if checks["chat_file_enc"] in ("missing", "invalid") and status == "ok":
+                status = "degraded"
+        except Exception as _cfe:
+            checks["chat_file_enc"] = f"unknown: {_cfe}"
+        try:
             from src.domains.runtime.schema_probe import distributed_locks_present
             _dl = await _asyncio.to_thread(distributed_locks_present)
             if _dl is None:
