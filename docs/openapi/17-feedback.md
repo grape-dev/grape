@@ -32,7 +32,7 @@
 | `title` | string | 必填：标题 |
 | `description` | string | 必填：描述 |
 | `page_url` | string | 否：来源页面 URL |
-| `repo_key` | string | 否：仓库（仅 JWT/API Key 且无 event_seq 时生效） |
+| `repo_key` | string | 否：仓库（JWT/API Key 且无 event_seq 时生效；声音类反馈必填并作为落库与建单目标仓，含 `tk_` 会话） |
 | `attachment_url` / `attachment_name` | string | 否：附件（配合 `/upload`） |
 | `event_seq` | int | 否：失败事件 seq（服务端现查任务上下文落库） |
 | `feedback_kind` | string | 否：Agent 元类别（cli_ux / skill_quality / token_waste / other） |
@@ -53,7 +53,7 @@
 - `plugin_version` 的 `\r`/`\n` 等控制字符替换为空格，避免客户端伪造服务端日志行。
 
 Agent（`tk_`）提交说明：
-- 服务端从 token **权威解析**仓库/任务/agent/技能，忽略 body 的 `repo_key`/`event_seq`；
+- 服务端从 token **权威解析**任务/agent/技能，忽略 body 的 `event_seq`；普通 Agent 反馈忽略 body 的 `repo_key`，声音类反馈例外——必须显式传非空 `repo_key`，并以其作为落库与建单目标仓（`tk_` 会话同样生效）；
 - 落库 `source='agent'`；普通 Agent 反馈每任务（session_key）最多 2 条，超出返回 **429**；声音类反馈（origin 为 `manual_form`/`conversation`/`client_telemetry`）不受该上限拦截，也不占用该计数；
 - 反馈随后由后台 reconcile worker 按技能归属自动转 Issue（见「反馈 → Issue 闭环」）。
 

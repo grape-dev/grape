@@ -405,7 +405,7 @@ def get_feedback_context(event_seq: int, user: dict = Depends(require_no_session
 
 
 @router.post('/feedback', operation_id="feedback_submit",
-             summary="Submit feedback", description="Submits user feedback (FeedbackBody). Agent session token (tk_) auto-resolves repo/task/agent/skill from the token; JWT/API Key fall back to event_seq server lookup or body repo_key. Voice feedback (origin=manual_form/conversation/client_telemetry) requires an explicit non-empty repo_key and is converted to an issue by feedback_issue_converter.",
+             summary="Submit feedback", description="Submits user feedback (FeedbackBody). Agent session token (tk_) auto-resolves task/agent/skill from the token; JWT/API Key fall back to event_seq server lookup or body repo_key. Voice feedback (origin=manual_form/conversation/client_telemetry) requires an explicit non-empty repo_key, which is authoritative for tk_ session and user requests alike, and is converted to an issue by feedback_issue_converter.",
              tags=["feedback"])
 @audited
 def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or_api_key)):
@@ -437,11 +437,8 @@ def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or
 
     if is_worker_session(user):
         token_ctx = _resolve_token_task_context(user)
-        repo_key = token_ctx["repo_key"]
+        repo_key = explicit_repo_key if is_voice else token_ctx["repo_key"]
         task_id = token_ctx["task_id"] or ''
-        if is_voice and not str(repo_key or '').strip():
-            raise HTTPException(status_code=400, detail={
-                "code": 400, "message": "voice 反馈必须显式提供非空 repo_key"})
         if not is_voice and task_id and _agent_task_feedback_count(task_id) >= FEEDBACK_MAX_PER_AGENT_TASK:
             raise HTTPException(status_code=429, detail={
                 "code": 429, "message": f"每个任务最多提交 {FEEDBACK_MAX_PER_AGENT_TASK} 条反馈"})
