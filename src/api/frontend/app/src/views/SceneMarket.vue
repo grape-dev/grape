@@ -952,6 +952,13 @@ function td2(key) {
 }
 
 // ── Agent 图标+颜色映射（按角色键索引；旧 tag 经 toRole 归一后查询）──
+// 筛选值域保持旧 tag（后端出入参旧值域，M1 红线）；展示文案走角色解析
+const scopeAgents = ['all', 'vod', 'issue', 'coding', 'qa', 'sre']
+function scopeAgentLabel(tag) {
+  const roleKey = toRole(tag)
+  const meta = AGENT_META[roleKey] || {}
+  return agentText(roleKey) || meta.label || tag
+}
 const AGENT_META = {
   aligner: { icon: '🔍', label: 'Aligner', color: '#B07A8B' },
   planner: { icon: '📋', label: 'Planner', color: '#B8857A' },
