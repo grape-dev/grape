@@ -6,6 +6,10 @@ import logging
 
 log = logging.getLogger(__name__)
 
+MIRROR_ENC_PREFIX = "enc:mirror:v1:"
+MIRROR_AAD_CONTEXT = "grape-account-mirror:v1:"
+GCM_NONCE_BYTES = 12
+
 try:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 except ImportError:
@@ -73,6 +77,39 @@ def hmac_sha256(value: str, purpose: str = "") -> str:
 
     message = f"{purpose}\x00{value}" if purpose else value
     return _hmac.new(_get_key(), message.encode(), hashlib.sha256).hexdigest()
+
+
+def mirror_aad(domain: str, row_id: str, field: str, purpose: str = "field") -> str:
+    return f"{MIRROR_AAD_CONTEXT}{purpose}:{domain}:{row_id}:{field}"
+
+
+def encrypt_field(plaintext: str, *, aad: str) -> str:
+    aesgcm = _get_aesgcm()
+    nonce = os.urandom(GCM_NONCE_BYTES)
+    ciphertext = aesgcm.encrypt(nonce, str(plaintext).encode("utf-8"), str(aad).encode("utf-8"))
+    return MIRROR_ENC_PREFIX + base64.urlsafe_b64encode(nonce + ciphertext).decode("ascii")
+
+
+def decrypt_field(ciphertext: str, *, aad: str) -> str:
+    if not isinstance(ciphertext, str) or not ciphertext.startswith(MIRROR_ENC_PREFIX):
+        raise ValueError("value is not a mirror ciphertext")
+    try:
+        raw = base64.urlsafe_b64decode(ciphertext[len(MIRROR_ENC_PREFIX):].encode("ascii"))
+        if len(raw) <= GCM_NONCE_BYTES:
+            raise ValueError("mirror ciphertext too short")
+        nonce, body = raw[:GCM_NONCE_BYTES], raw[GCM_NONCE_BYTES:]
+        aesgcm = _get_aesgcm()
+        return aesgcm.decrypt(nonce, body, str(aad).encode("utf-8")).decode("utf-8")
+    except EncryptionKeyUnavailable:
+        raise
+    except ValueError:
+        raise
+    except Exception as exc:
+        from cryptography.exceptions import InvalidTag as _InvalidTag
+
+        if isinstance(exc, _InvalidTag):
+            raise ValueError("mirror ciphertext authentication failed") from exc
+        raise ValueError(f"mirror ciphertext invalid: {exc}") from exc
 
 
 def encrypt(plaintext: str) -> str:

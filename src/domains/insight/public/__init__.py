@@ -870,3 +870,47 @@ __all__ += ["list_alert_rules", "set_alert_rule_policy", "alert_severities",
             "runtime_credential_reissue_todos",
             "ensure_runtime_credential_tombstone_scope_columns",
             "verify_runtime_credential_tombstone_scope_columns"]
+
+
+def mirror_grape_accounts(source_columns, source_rows, target_db, *,
+                          dry_run: bool = False) -> dict:
+    from src.domains.insight.account_mirror_store import mirror_from_source
+    return mirror_from_source(source_columns, source_rows, target_db, dry_run=dry_run)
+
+
+def apply_mirrored_grape_accounts(prepared_rows, target_db, *,
+                                  dry_run: bool = False, read_count=None,
+                                  pre_skipped: int = 0, pre_errors=None,
+                                  emit_observability: bool = True) -> dict:
+    from src.domains.insight.account_mirror_store import apply_account_rows
+    return apply_account_rows(
+        prepared_rows, target_db, dry_run=dry_run, read_count=read_count,
+        pre_skipped=pre_skipped, pre_errors=pre_errors,
+        emit_observability=emit_observability,
+    )
+
+
+def revert_grape_accounts_mirror(target_db, *, dry_run: bool = False,
+                                 emit_observability: bool = True) -> dict:
+    from src.domains.insight.account_mirror_store import revert_mirrored_accounts
+    return revert_mirrored_accounts(
+        target_db, dry_run=dry_run, emit_observability=emit_observability
+    )
+
+
+def grape_accounts_mirror_status(source_ids, target_db, *,
+                                 emit_observability: bool = True) -> dict:
+    from src.domains.insight.account_mirror_store import mirror_status
+    return mirror_status(
+        source_ids, target_db, emit_observability=emit_observability
+    )
+
+
+def read_mirrored_account_email(account_id: str, stored_email):
+    from src.domains.insight.account_mirror_store import read_mirrored_account_email as _impl
+    return _impl(account_id, stored_email)
+
+
+__all__ += ["mirror_grape_accounts", "apply_mirrored_grape_accounts",
+            "revert_grape_accounts_mirror", "grape_accounts_mirror_status",
+            "read_mirrored_account_email"]

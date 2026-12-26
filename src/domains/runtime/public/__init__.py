@@ -10653,3 +10653,42 @@ def normalize_sandbox_provider_config(platform: str, row: dict):
 def sandbox_platform_supports(platform: str, capability: str) -> bool:
     adapter = get_adapter(platform)
     return bool(adapter is not None and getattr(adapter, capability, None) is not None)
+
+
+def mirror_grape_accounts(source_columns, source_rows, target_db, *,
+                          dry_run: bool = False) -> dict:
+    from src.domains.runtime.account_mirror_store import mirror_from_source
+    return mirror_from_source(source_columns, source_rows, target_db, dry_run=dry_run)
+
+
+def apply_mirrored_grape_accounts(prepared_rows, target_db, *,
+                                  dry_run: bool = False, read_count=None,
+                                  pre_skipped: int = 0, pre_errors=None,
+                                  emit_observability: bool = True) -> dict:
+    from src.domains.runtime.account_mirror_store import apply_account_rows
+    return apply_account_rows(
+        prepared_rows, target_db, dry_run=dry_run, read_count=read_count,
+        pre_skipped=pre_skipped, pre_errors=pre_errors,
+        emit_observability=emit_observability,
+    )
+
+
+def revert_grape_accounts_mirror(target_db, *, dry_run: bool = False,
+                                 emit_observability: bool = True) -> dict:
+    from src.domains.runtime.account_mirror_store import revert_mirrored_accounts
+    return revert_mirrored_accounts(
+        target_db, dry_run=dry_run, emit_observability=emit_observability
+    )
+
+
+def grape_accounts_mirror_status(source_ids, target_db, *,
+                                 emit_observability: bool = True) -> dict:
+    from src.domains.runtime.account_mirror_store import mirror_status
+    return mirror_status(
+        source_ids, target_db, emit_observability=emit_observability
+    )
+
+
+def read_mirrored_account_email(account_id: str, stored_email):
+    from src.domains.runtime.account_mirror_store import read_mirrored_account_email as _impl
+    return _impl(account_id, stored_email)

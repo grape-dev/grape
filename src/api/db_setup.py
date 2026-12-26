@@ -12705,3 +12705,14 @@ register_migration(
     fn=_fn_tombstone_scope_columns,
     post_check=_post_tombstone_scope_columns,
 )
+
+from src.domains.runtime.migrations.account_mirror_tables import (
+    MIGRATION as _M_RUNTIME_ACCOUNT_MIRROR_TABLES,
+)
+register_migration(**_M_RUNTIME_ACCOUNT_MIRROR_TABLES)
+
+from src.domains.insight.migrations.account_mirror_tables import (
+    MIGRATION as _M_INSIGHT_ACCOUNT_MIRROR_TABLES,
+)
+register_migration(**_M_INSIGHT_ACCOUNT_MIRROR_TABLES)
+

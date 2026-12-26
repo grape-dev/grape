@@ -8695,3 +8695,16 @@ def get_client_ip(request) -> str:
     from src.domains.mgmt.auth.client_ip import get_client_ip as _impl
 
     return _impl(request)
+
+
+def read_grape_accounts_mirror_source(source_cursor_factory) -> dict:
+    from src.domains.mgmt.auth.account_mirror import read_source_account_rows
+    return read_source_account_rows(source_cursor_factory)
+
+
+def prepare_grape_accounts_mirror_rows(source_columns, source_rows, *,
+                                       domain: str, protect: bool = True) -> dict:
+    from src.domains.mgmt.auth.account_mirror import prepare_account_mirror_rows
+    return prepare_account_mirror_rows(
+        source_columns, source_rows, domain=domain, protect=protect
+    )
