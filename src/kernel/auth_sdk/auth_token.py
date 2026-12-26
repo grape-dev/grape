@@ -170,11 +170,18 @@ def inspect_session_token(token: str) -> dict:
     except (TypeError, ValueError):
         _expires_at = 0
         expired = True
+    try:
+        _revoked_at = int(row[6] or 0)
+    except (TypeError, ValueError):
+        _revoked_at = 0
+    revoked = _revoked_at > 0
     if expired:
         return {"status": "expired", "info": info, "session_key": row[1],
-                "expires_at": _expires_at}
+                "expires_at": _expires_at, "revoked": revoked,
+                "revoked_at": _revoked_at}
     return {"status": "valid", "info": info, "session_key": row[1],
-            "expires_at": _expires_at}
+            "expires_at": _expires_at, "revoked": revoked,
+            "revoked_at": _revoked_at}
 
 
 def _is_task_finished(task_status: str) -> bool:

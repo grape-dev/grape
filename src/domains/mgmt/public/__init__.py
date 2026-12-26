@@ -5524,11 +5524,11 @@ def session_token_by_sha(token_sha256: str, kind: str | None = None) -> tuple | 
     with _any_cursor() as c:
         if kind:
             c.execute(
-                "SELECT id, session_key, repo_key, agent_type, user_id, expires_at "
+                "SELECT id, session_key, repo_key, agent_type, user_id, expires_at, revoked_at "
                 "FROM session_api_tokens WHERE token_sha256=? AND kind=?", (token_sha256, kind))
         else:
             c.execute(
-                "SELECT id, session_key, repo_key, agent_type, user_id, expires_at "
+                "SELECT id, session_key, repo_key, agent_type, user_id, expires_at, revoked_at "
                 "FROM session_api_tokens WHERE token_sha256=?", (token_sha256,))
         return c.fetchone()
 

@@ -12299,7 +12299,7 @@ def sync_task_session_token(task_id: str, force: bool = False,
             try:
                 if is_mysql:
                     row = c.execute(
-                        "SELECT repo_key, agent_type, user_id, env_extra FROM agent_tasks WHERE id=?",
+                        "SELECT repo_key, agent_type, user_id, env_extra, status FROM agent_tasks WHERE id=?",
                         (task_id,),
                     ).fetchone()
                 else:
@@ -12310,10 +12310,13 @@ def sync_task_session_token(task_id: str, force: bool = False,
                             raise _TaskTokenLockSkipped(str(e))
                         raise
                     row = c.execute(
-                        "SELECT repo_key, agent_type, user_id, env_extra FROM agent_tasks WHERE id=?",
+                        "SELECT repo_key, agent_type, user_id, env_extra, status FROM agent_tasks WHERE id=?",
                         (task_id,),
                     ).fetchone()
                 if not row:
+                    _rt_db.commit()
+                    return ""
+                if str(row[4] or "") in TASK_TERMINAL_STATUSES:
                     _rt_db.commit()
                     return ""
                 repo_key, agent_type = (row[0] or ""), (row[1] or "")
