@@ -93,18 +93,31 @@ def hold_max_s() -> float:
     return _env_float(HOLD_MAX_ENV, 5.0)
 
 
-_OWNER_HOLD_MAX_OVERRIDES = (
-    ("/api/dashboard/ops/overview", 3.0),
-)
+OWNER_HOLD_MAX_ENV = "DB_LOCK_OWNER_HOLD_MAX_S"
+OWNER_HOLD_MAX_DEFAULT = "/api/dashboard/ops/overview=3"
+
+
+def owner_hold_max_overrides() -> dict[str, float]:
+    raw = os.environ.get(OWNER_HOLD_MAX_ENV, OWNER_HOLD_MAX_DEFAULT)
+    out: dict[str, float] = {}
+    for item in str(raw or "").split(","):
+        owner, sep, value = item.rpartition("=")
+        if not sep:
+            continue
+        try:
+            out[owner.strip()] = float(value)
+        except (TypeError, ValueError):
+            continue
+    return out
 
 
 def hold_max_for_owner(owner: str) -> float:
     limit = hold_max_s()
     if limit <= 0:
         return limit
-    for prefix, override in _OWNER_HOLD_MAX_OVERRIDES:
-        if str(owner or "").startswith(prefix):
-            return min(limit, override)
+    override = owner_hold_max_overrides().get(str(owner or ""))
+    if override is not None:
+        return min(limit, override)
     return limit
 
 

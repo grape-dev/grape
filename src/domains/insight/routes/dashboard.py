@@ -928,8 +928,7 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
             _rt["health_heartbeat_alive"] = _hd.get("heartbeat_alive")
         else:
             _rt["health_score"] = None
-            if _rt.get("status") == "online" and _rt.get("mode") == "remote":
-                _health_missing = True
+            _health_missing = True
     if _health_missing and "health_score" not in _degraded:
         _degraded.append("health_score")
 
