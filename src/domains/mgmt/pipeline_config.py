@@ -264,6 +264,7 @@ def _query_scenes_from_db(repo_key: str = "", limit: int = None, offset: int = 0
     _has_st = False
     _has_pr_sub = False
     _has_linked_repos = False
+    _has_naming = False
     _has_ca = False
     _has_pin = False
     _has_pinat = False
@@ -279,6 +280,7 @@ def _query_scenes_from_db(repo_key: str = "", limit: int = None, offset: int = 0
                 _has_st = "scene_type" in _cols
                 _has_pr_sub = "pr_subscription_enabled" in _cols
                 _has_linked_repos = "linked_repos" in _cols
+                _has_naming = "naming" in _cols
                 _has_ca = "created_at" in _cols
                 _has_pin = "is_pinned" in _cols
                 _has_pinat = "pinned_at" in _cols
@@ -290,6 +292,7 @@ def _query_scenes_from_db(repo_key: str = "", limit: int = None, offset: int = 0
                 if _has_st: _extra += ", scene_type"
                 if _has_pr_sub: _extra += ", pr_subscription_enabled"
                 if _has_linked_repos: _extra += ", linked_repos"
+                if _has_naming: _extra += ", naming"
                 if _has_pin: _extra += ", is_pinned"
                 if _has_pinat: _extra += ", pinned_at"
                 if _has_ca and sort == "latest": _extra += ", created_at"
@@ -362,6 +365,14 @@ def _query_scenes_from_db(repo_key: str = "", limit: int = None, offset: int = 0
             except Exception:
                 linked_repos = []
             col_offset += 1
+        naming = {}
+        if _has_naming and len(r) > col_offset:
+            try:
+                _naming = json.loads(r[col_offset] or "{}") if r[col_offset] else {}
+                naming = _naming if isinstance(_naming, dict) else {}
+            except Exception:
+                naming = {}
+            col_offset += 1
         is_pinned = 0
         if _has_pin and len(r) > col_offset:
             is_pinned = int(r[col_offset] or 0)
@@ -378,6 +389,7 @@ def _query_scenes_from_db(repo_key: str = "", limit: int = None, offset: int = 0
             "icon": icon, "scene_type": scene_type,
             "pr_subscription_enabled": pr_subscription_enabled,
             "linked_repos": linked_repos,
+            "naming": naming,
             "is_pinned": is_pinned,
             "pinned_at": pinned_at,
         })
@@ -391,6 +403,7 @@ def _query_scene_by_id(scene_id: str, repo_key: str = "") -> Optional[dict]:
     _has_pr_sub = "pr_subscription_enabled" in _cols
     _has_linked_repos = "linked_repos" in _cols
     _has_ao = "advanced_options" in _cols
+    _has_naming = "naming" in _cols
     _extra = ", display_name" if _has_dn else ""
     if _has_st:
         _extra += ", scene_type"
@@ -400,6 +413,8 @@ def _query_scene_by_id(scene_id: str, repo_key: str = "") -> Optional[dict]:
         _extra += ", linked_repos"
     if _has_ao:
         _extra += ", advanced_options"
+    if _has_naming:
+        _extra += ", naming"
     db, lock = _db()
     with lock:
         c = db.cursor()
@@ -416,6 +431,7 @@ def _query_scene_by_id(scene_id: str, repo_key: str = "") -> Optional[dict]:
                 _pr_sub = 0
                 _linked_repos = []
                 _advanced_options: dict = {}
+                _naming: dict = {}
                 _col_idx = 5
                 if _has_dn:
                     _col_idx += 1
@@ -437,6 +453,13 @@ def _query_scene_by_id(scene_id: str, repo_key: str = "") -> Optional[dict]:
                         _advanced_options = _ao if isinstance(_ao, dict) else {}
                     except Exception:
                         _advanced_options = {}
+                    _col_idx += 1
+                if _has_naming and len(row) > _col_idx:
+                    try:
+                        _nm = json.loads(row[_col_idx] or "{}") if row[_col_idx] else {}
+                        _naming = _nm if isinstance(_nm, dict) else {}
+                    except Exception:
+                        _naming = {}
                 return {
                     "scene_id": row[0], "name": row[1], "description": row[2],
                     "display_name": (row[5] if _has_dn and len(row) > 5 else "") or row[1],
@@ -445,6 +468,7 @@ def _query_scene_by_id(scene_id: str, repo_key: str = "") -> Optional[dict]:
                     "pr_subscription_enabled": _pr_sub,
                     "linked_repos": _linked_repos,
                     "advanced_options": _advanced_options,
+                    "naming": _naming,
                 }
         except Exception as e:
             log.warning(f"_query_scene_by_id failed: {e}")
@@ -529,6 +553,7 @@ def get_scenes(repo_key: str = "", limit: int = None, offset: int = 0,
              "scene_type": s.get("scene_type") or "standard",
              "pr_subscription_enabled": s.get("pr_subscription_enabled", 0),
              "linked_repos": s.get("linked_repos") or [],
+             "naming": s.get("naming") or {},
              "is_pinned": int(s.get("is_pinned") or 0),
              "pinned_at": s.get("pinned_at") or ""} for s in db_scenes]
 
@@ -540,7 +565,7 @@ def get_scenes_for_repos(repo_keys: list[str], *, minimal: bool = False) -> dict
     cols = _get_scene_columns()
     extra = [name for name in (
         "display_name", "advanced_options", "created_by", "icon", "scene_type",
-        "pr_subscription_enabled", "linked_repos", "is_pinned", "pinned_at",
+        "pr_subscription_enabled", "linked_repos", "naming", "is_pinned", "pinned_at",
     ) if name in cols]
     select = ["scene_id", "repo_key", "name", "description", "nodes_json",
               "onboarding", *extra]
@@ -580,6 +605,11 @@ def get_scenes_for_repos(repo_keys: list[str], *, minimal: bool = False) -> dict
             linked_repos = (json.loads(data.get("linked_repos") or "[]") or []) if "linked_repos" in data else []
         except Exception:
             linked_repos = []
+        try:
+            _nm = (json.loads(data.get("naming") or "{}") or {}) if "naming" in data else {}
+            naming = _nm if isinstance(_nm, dict) else {}
+        except Exception:
+            naming = {}
         out.setdefault(repo_key, []).append({
             "id": data.get("scene_id"), "name": data.get("name"),
             "display_name": data.get("display_name") or data.get("name"),
@@ -593,6 +623,7 @@ def get_scenes_for_repos(repo_keys: list[str], *, minimal: bool = False) -> dict
             "scene_type": data.get("scene_type") or "standard",
             "pr_subscription_enabled": int(data.get("pr_subscription_enabled") or 0),
             "linked_repos": linked_repos,
+            "naming": naming,
             "is_pinned": int(data.get("is_pinned") or 0),
             "pinned_at": data.get("pinned_at") or "",
         })
@@ -660,6 +691,7 @@ def get_pipeline_config(scene_id: str = "default", repo_key: str = "",
                 "onboarding": file_scene.get("onboarding", "repo-onboarding"),
                 "scene_type": file_scene.get("scene_type", "standard"),
                 "advanced_options": file_scene.get("advanced_options") or {},
+                "naming": file_scene.get("naming") or {},
                 "scene_id": fallback_source.get("scene_id") or scene_id,
                 "fallback": fallback,
                 "fallback_source": fallback_source,
@@ -679,6 +711,7 @@ def get_pipeline_config(scene_id: str = "default", repo_key: str = "",
         "onboarding": scene.get("onboarding", "repo-onboarding"),
         "scene_type": scene.get("scene_type", "standard"),
         "advanced_options": scene.get("advanced_options") or {},
+        "naming": scene.get("naming") or {},
         "scene_id": scene.get("scene_id") or scene_id,
         "fallback": fallback,
         "fallback_source": fallback_source,
@@ -1223,12 +1256,14 @@ def create_custom_scene(scene_id: str, name: str, description: str,
                         repo_key: str, nodes: list, onboarding: str = "repo-onboarding",
                         display_name: str = "", created_by: str = "", icon: str = "",
                         scene_type: str = "standard", pr_subscription_enabled: int = 0,
-                        linked_repos: list = None, user_id: int = 0) -> int:
+                        linked_repos: list = None, user_id: int = 0,
+                        naming: dict | None = None) -> int:
     db, lock = _db()
     nodes_json = json.dumps(
         fill_scene_nodes_skill_id(nodes, repo_key, user_id, scene_id=scene_id),
         ensure_ascii=False)
     linked_repos_json = json.dumps(linked_repos or [], ensure_ascii=False)
+    naming_json = json.dumps(naming, ensure_ascii=False) if naming is not None else ""
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc).isoformat()
     with lock:
@@ -1247,6 +1282,8 @@ def create_custom_scene(scene_id: str, name: str, description: str,
             _try_set_scene_type(c, existing[0], scene_type)
             _try_set_pr_sub_enabled(c, existing[0], pr_subscription_enabled)
             _try_set_linked_repos(c, existing[0], linked_repos_json)
+            if naming is not None:
+                _try_set_naming(c, existing[0], naming_json)
             db.commit()
             invalidate_scene_cache(scene_id, repo_key)
             _warn_scene_work_branch_missing(scene_id, repo_key, nodes)
@@ -1262,6 +1299,8 @@ def create_custom_scene(scene_id: str, name: str, description: str,
         _try_set_scene_type(c, new_id, scene_type)
         _try_set_pr_sub_enabled(c, new_id, pr_subscription_enabled)
         _try_set_linked_repos(c, new_id, linked_repos_json)
+        if naming is not None:
+            _try_set_naming(c, new_id, naming_json)
         db.commit()
         invalidate_scene_cache(scene_id, repo_key)
         _warn_scene_work_branch_missing(scene_id, repo_key, nodes)
@@ -1392,6 +1431,13 @@ def _try_set_linked_repos(c, row_id: int, linked_repos_json: str):
         pass
 
 
+def _try_set_naming(c, row_id: int, naming_json: str):
+    try:
+        c.execute("UPDATE devops_pipeline_scene SET naming=? WHERE id=?", (naming_json, row_id))
+    except Exception:
+        pass
+
+
 def _try_set_display_name(c, row_id: int, display_name: str):
     try:
         c.execute("UPDATE devops_pipeline_scene SET display_name=? WHERE id=?", (display_name, row_id))
@@ -1402,7 +1448,8 @@ def _try_set_display_name(c, row_id: int, display_name: str):
 def update_custom_scene(scene_id: str, repo_key: str,
                         nodes: list, name: str | None = None, description: str | None = None,
                         icon: str | None = None, pr_subscription_enabled: int | None = None,
-                        linked_repos: list | None = None, user_id: int = 0):
+                        linked_repos: list | None = None, user_id: int = 0,
+                        naming: dict | None = None):
     db, lock = _db()
     nodes_json = json.dumps(
         fill_scene_nodes_skill_id(nodes, repo_key, user_id, scene_id=scene_id),
@@ -1430,6 +1477,9 @@ def update_custom_scene(scene_id: str, repo_key: str,
         if linked_repos is not None:
             sets.append("linked_repos=?")
             params.append(json.dumps(linked_repos, ensure_ascii=False))
+        if naming is not None:
+            sets.append("naming=?")
+            params.append(json.dumps(naming, ensure_ascii=False))
         params.extend([scene_id, repo_key])
         c.execute(
             f"UPDATE devops_pipeline_scene SET {','.join(sets)} WHERE scene_id=? AND repo_key=? AND is_active=1",
