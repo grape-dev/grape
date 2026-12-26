@@ -29,6 +29,7 @@ set -u
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 DASH_DIR="$REPO/deploy/grafana/dashboards"
 GRAFANA_URL="${GRAFANA_URL:-http://127.0.0.1:3000}"
+GRAFANA_URL="${GRAFANA_URL%/}"
 GRAFANA_AUTH="${GRAFANA_AUTH:-admin:admin}"
 PROM_URL="${PROM_URL:-http://127.0.0.1:9090}"
 LOKI_URL="${LOKI_URL:-http://127.0.0.1:3100}"
@@ -56,8 +57,8 @@ _api() {  # _api METHOD PATH [BODY_FILE]
 echo "[grafana] $GRAFANA_URL"
 
 # 1) 可达性
-if ! curl -s -m 8 -o /dev/null -w '' "$GRAFANA_URL/api/health"; then
-  echo "[grafana] FAIL: 连不上 $GRAFANA_URL —— 先确认 LGTM 容器起来了" >&2
+if ! GRAFANA_URL="$GRAFANA_URL" GRAFANA_AUTH="$GRAFANA_AUTH" GRAFANA_HEALTH_TIMEOUT=8 \
+    bash "$REPO/deploy/grafana/probe.sh" >/dev/null; then
   exit 1
 fi
 

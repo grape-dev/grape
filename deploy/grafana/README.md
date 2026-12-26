@@ -27,6 +27,46 @@ GRAFANA_URL=http://<sibling-host>:3000 LOKI_URL=http://<loki-host>:3100 \
 `grape-mysql` 带库口令，故意不写进脚本 —— 重建后手动建一次（或从 `/etc/grape/` 下取）。
 看板里如果用了它，重建时会提示数据源不存在，那时再补。
 
+## 访问口径与网络前置
+
+Grafana 有两条访问路径，通过 `GRAFANA_URL` 选择：
+
+| 路径 | GRAFANA_URL | 网络前置 | 鉴权 |
+|---|---|---|---|
+| 兄弟机直连 | `http://<sibling-host>:3000` | 执行方与 Grafana 同在 `172.16.0.0/12` 可达网段 | `GRAFANA_AUTH=<user>:<pass>` 或 Grafana 凭据 |
+| master 反代入口 | `https://<master-host>/grafana/` | 能访问业务网关即可，不依赖兄弟机网段 | 网关 `auth_basic` + Grafana 自身鉴权 |
+
+master 反代入口位于四份 `deploy/nginx-grape-*.conf` 的 `/grafana/` location：
+upstream 指向 `172.16.12.78:3000`，`/grafana/api/health` 免鉴权仅用于探活，其余路径由
+`auth_basic` 校验 `/etc/nginx/grafana-proxy.htpasswd`，并把 `Authorization` 透传给 Grafana。
+上线前在 master 创建 htpasswd（内容与 Grafana Basic 凭据一致）：
+
+```bash
+sudo htpasswd -bc /etc/nginx/grafana-proxy.htpasswd <grafana-user> '<grafana-password>'
+sudo chmod 640 /etc/nginx/grafana-proxy.htpasswd
+sudo nginx -t && sudo nginx -s reload
+```
+
+若 Grafana 同时提供界面访问，需在 Grafana 侧配置 `root_url = https://<master-host>/grafana/`
+与 `serve_from_sub_path = true`；仅 API 巡检可只配 `GRAFANA_URL`/`GRAFANA_AUTH`。
+若改用来源白名单替代或叠加鉴权，允许网段应与 `deploy/fail2ban/jail.d/grape-gateway.local`
+的 `ignoreip` 口径对齐（`127.0.0.1/8`、`::1`、`192.168.0.0/16`、`10.0.0.0/8`、`172.16.0.0/12`）。
+
+## 巡检探活与降级告警
+
+定时巡检在查询 Grafana 数据源前必须先探活，避免不可达时静默降级为 `grape obs logs` 后仍按正常收尾：
+
+```bash
+GRAFANA_URL=https://<master-host>/grafana/ GRAFANA_AUTH=<user>:<pass> \
+GRAFANA_HEALTH_TIMEOUT=30 bash deploy/grafana/probe.sh
+```
+
+- 成功：`grafana_ok url=... elapsed=...s http=200 database=ok`，退出码 0。
+- 失败：输出 `grafana_unreachable url=... elapsed=...s timeout=...s http=... database=... degraded=true`
+  并以非 0 退出。巡检任务必须把本轮标记为 `degraded`、保留该告警行，禁止当作正常巡检结果收尾；
+  降级走 `grape obs logs` 时也要同时输出不可达告警，不得静默切换。
+- `import-dashboards.sh` 的可达性检查复用同一探活脚本（超时固定 8s），不可达时同样输出上述告警并退出非 0。
+
 ## 现有看板
 
 | 文件 | uid | 说明 |
