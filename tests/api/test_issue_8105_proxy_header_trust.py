@@ -134,6 +134,9 @@ class TestAuthzFailClosed:
         with pytest.raises(HTTPException) as exc:
             require_service(_req("198.51.100.7"), "wrong")
         assert exc.value.status_code == 401
+        with pytest.raises(HTTPException) as exc:
+            require_service(_req("198.51.100.7"), "töp-sëcret")
+        assert exc.value.status_code == 401
 
     def test_dev_loopback_allow_is_explicit_and_direct_only(self, monkeypatch):
         self._clear_env(monkeypatch)

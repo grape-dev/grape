@@ -42,7 +42,7 @@ def require_service(
 ) -> None:
     expected = os.environ.get("GRAPE_AUTHZ_TOKEN", "").strip()
     if expected:
-        if not hmac.compare_digest(x_authz_token or "", expected):
+        if not hmac.compare_digest((x_authz_token or "").encode("utf-8"), expected.encode("utf-8")):
             raise HTTPException(status_code=401, detail={"code": 401, "error_code": "AUTHZ_TOKEN_INVALID"})
         return
     if _env_on("GRAPE_AUTHZ_ALLOW_LOOPBACK") and _real_loopback(request):
