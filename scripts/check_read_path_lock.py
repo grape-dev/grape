@@ -99,7 +99,7 @@ def _function_locks_and_sql(fn: ast.AST, aliases: set[str]):
 
 def _rel(path: Path) -> str:
     try:
-        return str(path.relative_to(REPO))
+        return path.relative_to(REPO).as_posix()
     except ValueError:
         return str(path)
 

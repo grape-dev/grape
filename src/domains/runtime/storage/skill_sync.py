@@ -192,9 +192,11 @@ def _log_unresolved_misses(miss_sink: dict) -> None:
         samples = ", ".join(entry["skills"])
         parts.append(f"'{slug}'×{entry['count']} skills"
                      + (f" (e.g. {samples})" if samples else ""))
-    logger.warning(
-        f"skill sync: {len(miss_sink)} sub_scene slug(s) unresolved in skill_category "
-        f"this round, category_id stays 0 (aggregated per round): " + "; ".join(parts))
+    logger.info(
+        f"skill sync: {len(miss_sink)} sub_scene slug(s) unresolved in legacy "
+        f"skill_category (is_active=0 legacy rows, not active classifications; "
+        f"category_id stays 0 as expected) this round (aggregated per round): "
+        + "; ".join(parts))
 
 
 def _load_skill_category_map() -> dict[str, int]:
