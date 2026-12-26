@@ -1454,6 +1454,10 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_6422_jq_bundle.py
 
+      - name: "jq capability contract gate (issue #7934)"
+        run: |
+          python scripts/check_jq_contract.py
+
 
   frontend-browser-baseline:
     runs-on: ubuntu-latest

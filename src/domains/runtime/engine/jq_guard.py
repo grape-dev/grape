@@ -17,15 +17,19 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
-__all__ = ["PROBE_EXPECTED", "PROBE_INPUT", "STATUS_OK", "STATUS_UNAVAILABLE",
-           "check", "main", "probe", "warning_text"]
+__all__ = ["CONTRACT_ARGJSON_EXPR", "CONTRACT_ARGJSON_VALUE", "CONTRACT_SLURPFILE_EXPR",
+           "CONTRACT_SLURPFILE_NEGATIVE", "CONTRACT_SLURPFILE_TARGET", "CONTRACT_SLURPFILE_WANT",
+           "CONTRACT_UNKNOWN_OPTION", "PROBE_EXPECTED", "PROBE_INPUT", "STATUS_OK",
+           "STATUS_UNAVAILABLE", "check", "contract_probe", "main", "probe", "warning_text"]
 
 STATUS_OK = "ok"
 STATUS_UNAVAILABLE = "unavailable"
@@ -33,6 +37,17 @@ STATUS_UNAVAILABLE = "unavailable"
 #: 最小取值探测：jq 必须把这行 JSON 的字段还原成 1。
 PROBE_INPUT = '{"a":1}'
 PROBE_EXPECTED = "1"
+
+CONTRACT_SLURPFILE_WANT = '{"number": 1, "title": "demo", "labels": ["auto-pr"]}'
+CONTRACT_SLURPFILE_TARGET = '{"number": 1, "title": "demo", "labels": ["auto-pr"]}'
+CONTRACT_SLURPFILE_NEGATIVE = '{"number": 1, "title": "other", "labels": ["auto-pr"]}'
+CONTRACT_SLURPFILE_EXPR = (
+    'has("number") and .title == $want[0].title and .number == $want[0].number'
+    ' and .labels == $want[0].labels'
+)
+CONTRACT_ARGJSON_VALUE = '{"a": 1}'
+CONTRACT_ARGJSON_EXPR = "$want.a == 1"
+CONTRACT_UNKNOWN_OPTION = "--grape-unsupported-jq-option"
 
 # 来源=五源登记：<undecided: 需要 jq --version 与 jq -r .a 在目标 worker 镜像上的 P99 耗时测量>。
 # INSUFFICIENT DATA TO VERIFY。当前值仅作安全兼容默认（防探针挂住启动），可被
@@ -139,6 +154,103 @@ def probe(which=None, run=None, timeout: float | None = None) -> dict:
     return _result(STATUS_OK, executable=executable, version=version, exit_code=0)
 
 
+def _contract_invoke(runner, args, timeout):
+    try:
+        out = runner(args, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, f"timed out after {timeout:g}s"
+    except Exception as exc:
+        return None, f"{type(exc).__name__}: {exc}"[:240]
+    return out, None
+
+
+def _python_slurp_match(want, target):
+    return bool(
+        isinstance(target, dict)
+        and "number" in target
+        and target.get("title") == want.get("title")
+        and target.get("number") == want.get("number")
+        and target.get("labels") == want.get("labels")
+    )
+
+
+def contract_probe(which=None, run=None, timeout=None) -> dict:
+    """完整 jq 能力契约探针：基础可用 + --slurpfile / --argjson / 未知选项语义。"""
+    base = probe(which=which, run=run, timeout=timeout)
+    if base.get("status") != STATUS_OK:
+        return base
+    timeout = _probe_timeout() if timeout is None else timeout
+    runner = run or subprocess.run
+    exe = base.get("executable", "")
+    version = base.get("version", "")
+
+    def _fail(reason, exit_code=None, stderr=""):
+        return _result(STATUS_UNAVAILABLE, executable=exe, version=version,
+                       reason=reason, exit_code=exit_code, stderr=stderr)
+
+    with tempfile.TemporaryDirectory(prefix="grape-jq-contract-") as tmp:
+        want_path = os.path.join(tmp, "want.json")
+        target_path = os.path.join(tmp, "target.json")
+        negative_path = os.path.join(tmp, "negative.json")
+        payloads = (
+            (want_path, CONTRACT_SLURPFILE_WANT),
+            (target_path, CONTRACT_SLURPFILE_TARGET),
+            (negative_path, CONTRACT_SLURPFILE_NEGATIVE),
+        )
+        for path, payload in payloads:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+        want = json.loads(CONTRACT_SLURPFILE_WANT)
+        cases = (
+            (target_path, CONTRACT_SLURPFILE_TARGET),
+            (negative_path, CONTRACT_SLURPFILE_NEGATIVE),
+        )
+        for target_file, target_payload in cases:
+            expected_rc = 0 if _python_slurp_match(want, json.loads(target_payload)) else 1
+            out, err = _contract_invoke(
+                runner,
+                [exe, "-e", "--slurpfile", "want", want_path, CONTRACT_SLURPFILE_EXPR, target_file],
+                timeout,
+            )
+            if err:
+                return _fail(f"jq --slurpfile {err}")
+            rc = int(getattr(out, "returncode", -1))
+            if rc != expected_rc:
+                return _fail(
+                    f"jq --slurpfile exited {rc} (python json.load expected {expected_rc})",
+                    exit_code=rc,
+                    stderr=(getattr(out, "stderr", "") or "").strip()[:240],
+                )
+
+        out, err = _contract_invoke(
+            runner,
+            [exe, "-n", "-e", "--argjson", "want", CONTRACT_ARGJSON_VALUE, CONTRACT_ARGJSON_EXPR],
+            timeout,
+        )
+        if err:
+            return _fail(f"jq --argjson {err}")
+        rc = int(getattr(out, "returncode", -1))
+        if rc != 0:
+            return _fail(f"jq --argjson exited {rc}", exit_code=rc,
+                         stderr=(getattr(out, "stderr", "") or "").strip()[:240])
+
+        out, err = _contract_invoke(
+            runner, [exe, CONTRACT_UNKNOWN_OPTION, "-n", "."], timeout)
+        if err:
+            return _fail(f"jq unknown option probe {err}")
+        rc = int(getattr(out, "returncode", -1))
+        text = ((getattr(out, "stdout", "") or "") + "\n"
+                + (getattr(out, "stderr", "") or ""))
+        stderr_text = (getattr(out, "stderr", "") or "").strip()[:240]
+        if rc == 0:
+            return _fail("jq accepted unsupported option (expected non-zero exit)",
+                         exit_code=0, stderr=stderr_text)
+        if "Traceback" in text:
+            return _fail("jq unsupported option produced Traceback",
+                         exit_code=rc, stderr=stderr_text)
+    return _result(STATUS_OK, executable=exe, version=version, exit_code=0)
+
+
 def warning_text(result: dict) -> str:
     """jq 不可用的显式告警（含探测到的退出码与可执行修复建议）。"""
     reason = result.get("reason") or "jq unavailable"
@@ -187,9 +299,10 @@ def check(log=None, probe_fn=None, force: bool = False) -> dict:
     return {**result, "detail": detail}
 
 
-def main() -> int:
-    """命令行入口：把同一份判据交给构建期与安装期复用（``python3 jq_guard.py``）。"""
-    result = probe()
+def main(argv=None) -> int:
+    """命令行入口：默认基础可用性，`--contract` 跑完整能力契约（构建期/发布门禁）。"""
+    args = list(sys.argv[1:] if argv is None else argv)
+    result = contract_probe() if "--contract" in args else probe()
     if result.get("status") == STATUS_OK:
         print(f"jq usable: {result.get('version')} ({result.get('executable')})")
         return 0

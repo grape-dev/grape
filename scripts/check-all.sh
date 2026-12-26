@@ -50,6 +50,7 @@ fi
 # `--sha` 时 FAIL 并输出实际版本与缺失项。可用 GRAPE_CLI_BIN 指定被测二进制。
 "$PY" scripts/check_grape_cli_drift.py || exit 1
 "$PY" scripts/check_runtime_baseline.py || exit 1
+"$PY" scripts/check_jq_contract.py || exit 1
 # Issue #2462 A3：跨域读查询名闭包——代码引用的 lib 函数与命名查询必须都在
 # 目标域 public 模块的注册面内（lib 开关关闭时这类漂移在测试里不可见，
 # 只会在三库三机切换时以 AttributeError/KeyError 暴露，因此做成静态门禁）。
