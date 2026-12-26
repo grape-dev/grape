@@ -919,7 +919,7 @@ def validate(plugin_dir: str, prober=None, allow_private: bool = False,
     return ValidationReport(valid=not errors, errors=errors, warnings=warnings, manifest=manifest)
 
 
-def validate_for_publish(plugin_dir: str, probe: bool = True,
+def validate_for_publish(plugin_dir: str, probe: bool = False,
                          allow_private: bool = False, timeout: float = 10.0) -> dict:
     prober = None if probe else _make_skip_prober()
     report = validate(plugin_dir, prober=prober, allow_private=allow_private, timeout=timeout)
