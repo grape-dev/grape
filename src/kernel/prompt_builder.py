@@ -216,6 +216,7 @@ def ensure_task_business_base_env(env: dict, *, fallback: str = "",
     return False, message
 
 _PROJECT_INFO_SUMMARY_CHARS = 400
+_PROJECT_INFO_SUMMARY_CHARS_DEGRADED = 900
 
 _KNOWLEDGE_INJECT_MAX_CHARS = 8000
 
@@ -379,8 +380,10 @@ def _build_project_info_section(repo_key: str, agent_type: str = "",
         content = files.get(rel, "")
         if not content:
             continue
-        truncated = len(content) > _PROJECT_INFO_SUMMARY_CHARS
-        body = content[:_PROJECT_INFO_SUMMARY_CHARS] + ("\n...(已截断)" if truncated else "")
+        _summary_chars = (_PROJECT_INFO_SUMMARY_CHARS_DEGRADED if _meta.get("degraded")
+                          else _PROJECT_INFO_SUMMARY_CHARS)
+        truncated = len(content) > _summary_chars
+        body = content[:_summary_chars] + ("\n...(已截断)" if truncated else "")
         lines.append(f"### {label}\n{body}")
     lines.append("> 全文副本已落地：{{PROJECT_INFO_DIR}}/project-graph.md 与 {{PROJECT_INFO_DIR}}/project-capabilities.md，可用 read tool 读取全文。")
     if _has_manual_ref(repo_key, agent_type, issue_num, scene_id):
