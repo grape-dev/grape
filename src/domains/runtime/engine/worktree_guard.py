@@ -791,6 +791,33 @@ def _archive_dir_deletable(name: str, path: str, mtime_seen: float,
     return True, ""
 
 
+def _archive_usage_index(paths: list) -> tuple:
+    info: dict = {}
+    path_keys: dict = {p: [] for p in paths}
+    for path in paths:
+        seen: set = set()
+        for dirpath, _dirnames, filenames in os.walk(path):
+            for name in filenames:
+                full = os.path.join(dirpath, name)
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    log.debug("suppressed exception")
+                    continue
+                key = (st.st_dev, st.st_ino)
+                if key in seen:
+                    continue
+                seen.add(key)
+                rec = info.get(key)
+                if rec is None:
+                    info[key] = [st.st_size, {path}]
+                else:
+                    rec[1].add(path)
+                path_keys[path].append(key)
+    total = sum(rec[0] for rec in info.values())
+    return total, info, path_keys
+
+
 def _enforce_archive_capacity(archive_root: str, ratio: float | None = None,
                               total_max_bytes: int | None = None,
                               active: tuple | None = None,
@@ -820,11 +847,8 @@ def _enforce_archive_capacity(archive_root: str, ratio: float | None = None,
     limit = min(limits)
     stats["limit_bytes"] = limit
     entries = _iter_repo_archive_issue_dirs(archive_root)
-    sizes: dict = {}
-    total_bytes = 0
-    for name, path, _mtime in entries:
-        sizes[path] = path_size_bytes(path)
-        total_bytes += sizes[path]
+    total_bytes, inode_info, path_keys = _archive_usage_index(
+        [path for _name, path, _mtime in entries])
     stats["total_bytes"] = total_bytes
     if total_bytes <= limit:
         return stats
@@ -841,7 +865,6 @@ def _enforce_archive_capacity(archive_root: str, ratio: float | None = None,
         if not deletable:
             stats["skipped"][reason] = stats["skipped"].get(reason, 0) + 1
             continue
-        freed = sizes.get(path, 0)
         snap_count = len(archive_snapshot_dirs(path))
         try:
             shutil.rmtree(path, ignore_errors=False)
@@ -850,6 +873,16 @@ def _enforce_archive_capacity(archive_root: str, ratio: float | None = None,
                         f"{path}: {e}")
             stats["skipped"]["failed"] = stats["skipped"].get("failed", 0) + 1
             continue
+        freed = 0
+        for key in path_keys.get(path, ()):
+            rec = inode_info.pop(key, None)
+            if rec is None:
+                continue
+            rec[1].discard(path)
+            if not rec[1]:
+                freed += rec[0]
+            else:
+                inode_info[key] = rec
         stats["removed"] += 1
         stats["bytes_freed"] += freed
         total_bytes -= freed
