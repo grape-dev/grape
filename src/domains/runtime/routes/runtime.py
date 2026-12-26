@@ -2036,16 +2036,32 @@ def _request_base_url(request) -> str:
         return ""
     try:
         host = (request.headers.get("host") or "").strip()
-        if not host:
-            return ""
-        proto = (request.headers.get("x-forwarded-proto") or "").strip()
-        if not proto:
+    except Exception:
+        return ""
+    if not host:
+        return ""
+    try:
+        from src.domains.mgmt.public import (
+            get_configured_server_base_url,
+            resolve_trusted_base_url,
+        )
+        try:
+            fwd_host = (request.headers.get("x-forwarded-host") or "").strip()
+        except Exception:
+            fwd_host = ""
+        try:
+            fwd_proto = (request.headers.get("x-forwarded-proto") or "").strip()
+        except Exception:
+            fwd_proto = ""
+        if not fwd_proto:
             try:
-                proto = request.url.scheme or "http"
+                fwd_proto = request.url.scheme or "http"
             except Exception:
-                proto = "http"
-        proto = proto.split(",")[0].strip() or "http"
-        return f"{proto}://{host}"
+                fwd_proto = "http"
+        base = resolve_trusted_base_url(host, fwd_host, fwd_proto)
+        if base:
+            return base
+        return (get_configured_server_base_url() or "").rstrip("/")
     except Exception:
         return ""
 

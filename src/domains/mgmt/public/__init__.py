@@ -6840,6 +6840,19 @@ get_skill_path = skill_path
 get_server_base_url = server_base_url
 
 
+def get_configured_server_base_url() -> str:
+    from src.domains.mgmt.user.db import get_configured_server_base_url as _impl
+
+    return _impl()
+
+
+def resolve_trusted_base_url(host: str, forwarded_host: str = "",
+                             forwarded_proto: str = "") -> str:
+    from src.domains.mgmt.user.db import resolve_trusted_base_url as _impl
+
+    return _impl(host, forwarded_host, forwarded_proto)
+
+
 
 
 
