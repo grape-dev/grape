@@ -87,6 +87,8 @@ DEFAULT_TTL = 1800
 HOOK_MARKER = "# grape-branch-guard (Issue #993)"
 
 LEASE_LOCK_MODULE = "src.kernel.lock"
+ALLOW_UNVERIFIED_ENV = "BRANCH_GUARD_ALLOW_UNVERIFIED"
+_ALLOW_UNVERIFIED_VALUES = ("1", "true", "yes", "on")
 HOOK_TEMPLATE_VERSION = "2028-16"
 HOOK_VERSION_LINE = f"# hook-template-version: {HOOK_TEMPLATE_VERSION}"
 
@@ -118,7 +120,7 @@ HOOK_REPAIR_HINT = ("请重装/升级 worker 发行包补齐 src/kernel/lock.py 
 REASON_BRANCH_LEASE_REJECTED = "branch_lease_rejected"
 UNVERIFIED_REPAIR_HINT = ("请重装/升级 worker 发行包补齐 src/api/contracts_wiring.py "
                           "与 kernel port 依赖后重试：" + WORKER_REINSTALL_HINT +
-                          "；守卫无法完成校验时推送一律阻断，没有放行开关。")
+                          "；守卫无法完成校验时默认阻断，需显式配置降级开关方可放行。")
 
 REASON_CODE_LEASE_REJECTED = "guard_lease_rejected"
 STATUS_PASS = "PASS"
@@ -165,7 +167,7 @@ def _schema_missing_hint(tables=None) -> str:
         "请重装/升级 worker 发行包，或在 worker 安装根目录执行 "
         "python -m src.domains.runtime.distributed_locks_schema --ensure"
         "（等价迁移 202612190004 / 202612240004，幂等补建两表）；"
-        "修复前推送一律阻断，没有放行开关。")
+        "修复前推送默认阻断，需显式配置降级开关方可放行。")
 
 
 def _is_db_operational_error(exc: Exception) -> bool:
@@ -1787,19 +1789,23 @@ def _existing_hook_usable(existing: str, repo_key: str) -> bool:
 
 def _hook_entry_code(root: str, module_path: str) -> str:
     return (
-        "import sys, importlib.util; "
+        "import sys, os, importlib.util; "
         f"sys.path.insert(0, {json.dumps(root)}); "
         "\ntry:\n"
         f"    _spec = importlib.util.spec_from_file_location('grape_branch_guard', {json.dumps(module_path)}); "
         "    _m = importlib.util.module_from_spec(_spec); "
         "    _spec.loader.exec_module(_m)\n"
         "    _rc = _m.hook_main()\n"
-"except Exception:\n"
-        "    sys.stderr.write('\\n[branch-guard] BLOCKED 守卫自身异常，"
-        "已阻断本次 push（reason_code=dependency-unavailable）；如需跳过本钩子可加 --no-verify\\n')\n"
-        f"    sys.stderr.write('[branch-guard] 修复指引: %s\\n' "
-        f"% {json.dumps(HOOK_REPAIR_HINT)})\n"
-        "    _rc = 1\n"
+        "except Exception:\n"
+        "    _allow = (os.environ.get('BRANCH_GUARD_ALLOW_UNVERIFIED') or '').strip().lower() in ('1','true','yes','on')\n"
+        "    if _allow:\n"
+        "        sys.stderr.write('\\n[branch-guard] WARNING 守卫自身异常，已按 BRANCH_GUARD_ALLOW_UNVERIFIED=1 显式降级放行本次 push（fail-open）\\n')\n"
+        "        sys.stderr.write('[branch-guard] STATUS=GUARD_DEGRADED reason=dependency-unavailable\\n')\n"
+        "        _rc = 0\n"
+        "    else:\n"
+        "        sys.stderr.write('\\n[branch-guard] BLOCKED 守卫自身异常，已阻断本次 push（reason_code=dependency-unavailable）；如需跳过本钩子可加 --no-verify\\n')\n"
+        f"        sys.stderr.write('[branch-guard] 修复指引: %s\\n' % {json.dumps(HOOK_REPAIR_HINT)})\n"
+        "        _rc = 1\n"
         "sys.exit(_rc)"
     )
 
@@ -1848,11 +1854,17 @@ def _hook_runtime_entry_code() -> str:
         "except Exception:\n"
         "    if _mode:\n"
         "        sys.exit(0)\n"
-        "    sys.stderr.write('\\n[branch-guard] BLOCKED 守卫自身异常，已阻断本次 push "
+        "    _allow = (os.environ.get('BRANCH_GUARD_ALLOW_UNVERIFIED') or '').strip().lower() in ('1','true','yes','on')\n"
+        "    if _allow:\n"
+        "        sys.stderr.write('\\n[branch-guard] WARNING 守卫自身异常，已按 BRANCH_GUARD_ALLOW_UNVERIFIED=1 显式降级放行本次 push（fail-open）\\n')\n"
+        "        sys.stderr.write('[branch-guard] STATUS=GUARD_DEGRADED reason=dependency-unavailable\\n')\n"
+        "        _rc = 0\n"
+        "    else:\n"
+        "        sys.stderr.write('\\n[branch-guard] BLOCKED 守卫自身异常，已阻断本次 push "
         "（reason_code=dependency-unavailable）；如需跳过本钩子可加 --no-verify\\n')\n"
-        "    sys.stderr.write('[branch-guard] 修复指引: %s\\n' "
+        "        sys.stderr.write('[branch-guard] 修复指引: %s\\n' "
         f"% {json.dumps(HOOK_REPAIR_HINT)})\n"
-        "    _rc = 1\n"
+        "        _rc = 1\n"
         "sys.exit(_rc)"
     )
 
@@ -2037,6 +2049,26 @@ def _fail_closed(reason: str, user_hint: str,
                       if alert["exception_type"] else "")
     return alert
 
+
+def _allow_unverified() -> bool:
+    return ((os.environ.get(ALLOW_UNVERIFIED_ENV) or "").strip().lower()
+            in _ALLOW_UNVERIFIED_VALUES)
+
+
+def _handle_guard_failure(reason: str, user_hint: str, *,
+                          reason_code: str = "", exc: Exception | None = None,
+                          exception_type: str = "", stage: str = "",
+                          missing_tables: list[str] | None = None) -> int:
+    if _allow_unverified():
+        _fail_open(
+            reason,
+            f"守卫无法完成校验，已按 {ALLOW_UNVERIFIED_ENV}=1 显式降级放行",
+            reason_code=reason_code or "guard_error")
+        return 0
+    _fail_closed(reason, user_hint, reason_code=reason_code, exc=exc,
+                 exception_type=exception_type, stage=stage,
+                 missing_tables=missing_tables)
+    return 1
 
 
 def _reason_code_for_exception(exc: Exception | None) -> str:
@@ -2407,6 +2439,7 @@ def hook_main(argv: list | None = None) -> int:
             if code == REASON_CODE_LOCK_STORE_READONLY:
                 _emit_lock_store_degraded_alert(
                     repo_key, _current_guard_branch, str(e), exc_type)
+                rc = 1
             else:
                 if code == REASON_CODE_DEPENDENCY_UNAVAILABLE:
                     _ensure_guard_ports_bound()
@@ -2416,43 +2449,42 @@ def hook_main(argv: list | None = None) -> int:
                     user_hint = _db_unavailable_message() + "\n推送已阻断"
                 elif code == REASON_CODE_DEPENDENCY_UNAVAILABLE and port_name:
                     user_hint = _unverified_message(port_name) + "\n推送已阻断"
-                _fail_closed(
+                rc = _handle_guard_failure(
                     f"branch guard hook failed {e.__class__.__name__}: {e}",
                     user_hint,
                     reason_code=code, exc=e, exception_type=exc_type,
                     stage="hook_fallback")
-            rc = 1
     finally:
         _guard_issue_sink.reset(token)
         _guard_outcome_ctx.reset(outcome_token)
+    stages = sorted({str((i or {}).get("stage") or "") for i in issues} - {""})
     if issues:
         if rc == 0:
             _emit_stage_degrade_alert(repo_key, list(issues))
         else:
-            _stages = ", ".join(sorted({str((i or {}).get("stage") or "") for i in issues} - {""}))
+            _joined = ", ".join(stages)
             try:
                 log.warning(f"branch guard errors aggregated (push blocked separately) "
-                            f"{repo_key}: {_stages}")
+                            f"{repo_key}: {_joined}")
             except Exception as e:
                 sys.stderr.write(f"\n[branch-guard] WARNING guard errors aggregated "
-                                 f"{repo_key}: {_stages} ({e.__class__.__name__}: {e})\n")
+                                 f"{repo_key}: {_joined} ({e.__class__.__name__}: {e})\n")
     elif rc == 0 and outcome.get("checked") and not outcome.get("fail_open"):
         sys.stderr.write("[branch-guard] guard=passed\n")
-    if outcome.get("status"):
-        _emit_status_line(outcome["status"], outcome.get("reason") or "ok",
-                          outcome.get("extra", ""))
-    elif rc == 0:
-        if issues:
-            _stages = ",".join(sorted(
-                {str((i or {}).get("stage") or "") for i in issues} - {""}))
-            _emit_status_line(STATUS_GUARD_DEGRADED, "guard_degraded_stages",
-                              f"stages={_stages}" if _stages else "")
+    status = outcome.get("status")
+    reason = outcome.get("reason") or ""
+    extra = outcome.get("extra", "")
+    if not status:
+        if rc != 0:
+            status, reason = STATUS_BLOCKED, reason or "push_blocked"
+        elif issues:
+            status, reason = STATUS_GUARD_DEGRADED, "guard_degraded_stages"
+            extra = f"stages={','.join(stages)}" if stages else ""
         elif outcome.get("fail_open"):
-            _emit_status_line(STATUS_GUARD_DEGRADED, "guard_fail_open")
+            status, reason = STATUS_GUARD_DEGRADED, "guard_fail_open"
         else:
-            _emit_status_line(STATUS_PASS, "ok")
-    else:
-        _emit_status_line(STATUS_BLOCKED, "push_blocked")
+            status, reason = STATUS_PASS, "ok"
+    _emit_status_line(status, reason, extra)
     return rc
 
 
@@ -2520,7 +2552,7 @@ def _hook_main(argv: list | None = None) -> int:
                          if _classify_branch_strength(p) == "baseline"]
         if baseline_refs:
             _record_guard_degraded(GUARD_DEP_UNAVAILABLE_REASON, "baseline")
-            _fail_closed(
+            return _handle_guard_failure(
                 f"branch guard dependency unavailable (baseline) {repo_key}: "
                 f"branches={','.join(baseline_refs)} problems={problems}",
                 "分支守卫依赖不可用（fail-closed），本次包含基线分支 "
@@ -2528,26 +2560,23 @@ def _hook_main(argv: list | None = None) -> int:
                 f"缺失项：{problems or 'unknown'}；如需跳过本钩子可加 --no-verify",
                 reason_code=REASON_CODE_DEPENDENCY_UNAVAILABLE,
                 stage="dependency_check")
-            return 1
         _record_guard_degraded(GUARD_DEP_UNAVAILABLE_REASON, "dev")
         if missing_modules:
             missing_files = "、".join(m.replace(".", "/") + ".py" for m in missing_modules)
-            _fail_closed(
+            return _handle_guard_failure(
                 "branch guard dependency missing: " + "; ".join(missing_modules),
                 f"分支守卫依赖缺失（缺失文件：{missing_files}），推送已阻断；"
                 "请在 worker 安装根目录核对这些文件并重装/升级 worker 包",
                 reason_code=REASON_CODE_DEPENDENCY_UNAVAILABLE,
                 stage="dependency_check")
-            return 1
         if ("distributed_locks" in (deps.get("problems") or [])
                 and _distributed_locks_table_missing()):
-            _fail_closed(
+            return _handle_guard_failure(
                 "branch guard dependency missing: distributed_locks table absent",
                 "分支守卫依赖缺失（distributed_locks 锁表缺失，schema-missing），推送已阻断；"
                 "请重装/升级 worker 包或在 worker 安装根目录核对锁库迁移",
                 reason_code=REASON_CODE_SCHEMA_MISSING,
                 stage="dependency_check")
-            return 1
         if ("distributed_locks" in (deps.get("problems") or [])
                 and _distributed_locks_store_readonly()):
             _reset_lock_store_degraded()
@@ -2590,7 +2619,7 @@ def _hook_main(argv: list | None = None) -> int:
                         REASON_CODE_SCHEMA_MISSING, REASON_CODE_DB_UNAVAILABLE,
                         REASON_CODE_DEPENDENCY_UNAVAILABLE,
                         REASON_CODE_RUNTIME_ERROR):
-                    _fail_closed(
+                    return _handle_guard_failure(
                         f"branch lease rejected {repo_key}:{pushed}: "
                         f"reason={REASON_BRANCH_LEASE_REJECTED} "
                         f"cause={lease.get('reason', 'guard_unavailable')} "
@@ -2600,7 +2629,6 @@ def _hook_main(argv: list | None = None) -> int:
                         exception_type=lease.get("exception_type", ""),
                         stage="acquire",
                         missing_tables=lease.get("missing_tables"))
-                    return 1
                 _block(f"branch lease rejected {repo_key}:{pushed}: "
                        f"reason={REASON_BRANCH_LEASE_REJECTED} "
                        f"cause={lease.get('reason', 'branch_locked')} "
@@ -2642,16 +2670,24 @@ def _hook_main(argv: list | None = None) -> int:
                            f"cause={verdict.get('reason')}")
                 if verdict.get("reason") == "remote_drift":
                     log_msg += " " + _drift_log_fields(verdict)
-                if verdict.get("reason_code") in (
-                        REASON_CODE_SCHEMA_MISSING, REASON_CODE_DB_UNAVAILABLE,
-                        REASON_CODE_LOCK_STORE_READONLY,
-                        REASON_CODE_DEPENDENCY_UNAVAILABLE, REASON_CODE_RUNTIME_ERROR):
+                if verdict.get("reason_code") == REASON_CODE_LOCK_STORE_READONLY:
                     _fail_closed(log_msg,
                                  verdict.get("message") or "push blocked",
                                  reason_code=verdict.get("reason_code", ""),
                                  exception_type=verdict.get("exception_type", ""),
                                  stage="check_push",
                                  missing_tables=verdict.get("missing_tables"))
+                    return 1
+                if verdict.get("reason_code") in (
+                        REASON_CODE_SCHEMA_MISSING,
+                        REASON_CODE_DEPENDENCY_UNAVAILABLE, REASON_CODE_RUNTIME_ERROR):
+                    return _handle_guard_failure(
+                        log_msg,
+                        verdict.get("message") or "push blocked",
+                        reason_code=verdict.get("reason_code", ""),
+                        exception_type=verdict.get("exception_type", ""),
+                        stage="check_push",
+                        missing_tables=verdict.get("missing_tables"))
                 else:
                     _block(log_msg, verdict.get("message") or "push blocked",
                            code=verdict.get("code") or ERR_CODE_VERIFICATION_FAILED,
