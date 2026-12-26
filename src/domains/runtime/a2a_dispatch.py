@@ -1787,9 +1787,10 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                         skill_path=skill_path)
                     if _busy_q:
                         return _busy_q
-                    return {"status": "queued", "seq": int(seq or 0),
-                            "agent": agent_name, "queued": True,
-                            "skipped": "queued", "reason": _busy_reason}
+                    log.warning(f"A2A #4516: capacity busy requeue failed seq={seq}, skip round")
+                    return {"status": "skipped", "seq": int(seq or 0),
+                            "agent": agent_name, "skipped": "engine_capacity_busy",
+                            "reason": _busy_reason}
                 if _requeue_on_engine_unreachable(queue_requested, queue_explicit, from_queue_drain):
                     _q_resp = requeue_a2a_on_engine_unreachable(
                         repo_key, seq, agent_name, evt, issue_number,

@@ -1627,6 +1627,28 @@ def _filter_capacity_rows(rows):
     return ok_rows
 
 
+def _capacity_dispatch_params(state):
+    return {
+        "repo_key": state.repo_key or "",
+        "seq": int(state.seq or 0),
+        "agent_type": state.agent_type or "",
+        "backend": state.backend or "",
+        "skill_name": state.skill_name or "",
+        "skill_id": int(state.skill_id or 0),
+        "skill_path": state.skill_path or "",
+        "evt": state.evt if isinstance(state.evt, dict) else {},
+        "issue_id": state.issue_id or "",
+        "runtime_id": int(state.runtime_id or 0),
+        "pool_engine_ids": state._pool_engine_ids,
+        "user_id": int(state._issue_scene_uid or 0),
+        "is_scene_recommend": bool(state._is_scene_recommend),
+        "pool_engine_source": state._pool_source or "",
+        "pool_selector": getattr(state, "_pool_selector", "") or "",
+        "scene_id": state._issue_scene or "",
+        "pool_explicit": state._pool_explicit,
+    }
+
+
 def _defer_capacity_busy(state, reason: str = "engine_capacity_busy"):
     log.info(f"Pipeline: all online engines capacity busy, skip dispatch round, "
              f"seq={state.seq}, reason={reason}")
@@ -1644,6 +1666,16 @@ def _defer_capacity_busy(state, reason: str = "engine_capacity_busy"):
                 log.info(f"Pipeline: capacity busy event queued seq={state.seq}")
         except Exception as _qe:
             log.warning(f"Pipeline: capacity busy requeue failed seq={state.seq}: {_qe}")
+    elif state.seq:
+        try:
+            from src.domains.runtime.event_store import defer_event_capacity_busy
+            info = defer_event_capacity_busy(
+                int(state.seq), dispatch=_capacity_dispatch_params(state),
+                reason=reason, defer_seconds=30)
+            if info:
+                log.info(f"Pipeline: capacity busy event deferred seq={state.seq}")
+        except Exception as _qe:
+            log.warning(f"Pipeline: capacity busy defer failed seq={state.seq}: {_qe}")
     return _PIPELINE_STOP, state
 
 
@@ -6848,10 +6880,13 @@ def _stage_dispatch_4(state):
                         state._c,
                         f"ar.status='online' AND ar.healthy=1{_excl_org}", ())
                     _rows_org_ok = _filter_capacity_rows(_rows_org)
-                    _cap_busy_org = bool(_rows_org) and not _rows_org_ok
                     state._row = _select_online_engine_for_org(
                         _rows_org_ok, state._mr_org_id, state._is_personal,
                         org_of=_capacity_row_org_id)
+                    _scope_org_row = _select_online_engine_for_org(
+                        _rows_org, state._mr_org_id, state._is_personal,
+                        org_of=_capacity_row_org_id)
+                    _cap_busy_org = _scope_org_row is not None and state._row is None
                 log.info(f"Pipeline: engine query done, row={state._row}, seq={state.seq}")
                 if _cap_busy_org:
                     return _defer_capacity_busy(state)
@@ -7901,6 +7936,146 @@ def drain_queued_a2a(prior_seq: int) -> list:
         _drain_reentry.active = _prev_reentry
 
 
+def _capacity_busy_expired(qinfo) -> bool:
+    raw = str((qinfo or {}).get("expires_at") or "").strip()
+    if not raw:
+        return False
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except Exception:
+        return False
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt <= datetime.now(timezone.utc)
+
+
+def _capacity_busy_retry_due(qinfo) -> bool:
+    raw = str((qinfo or {}).get("next_attempt_at") or "").strip()
+    if not raw:
+        return True
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except Exception:
+        return True
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) >= dt
+
+
+def _pick_capacity_busy_engine(params):
+    from src.domains.mgmt.public import is_org_personal
+    from src.domains.mgmt import public as _mgmt_public_org
+
+    repo_key = str((params or {}).get("repo_key") or "")
+    raw_pool = (params or {}).get("pool_engine_ids")
+    pool_ids = []
+    if isinstance(raw_pool, str) and raw_pool.strip():
+        try:
+            pool_ids = [int(x) for x in json.loads(raw_pool) if x]
+        except Exception:
+            pool_ids = []
+    elif isinstance(raw_pool, (list, tuple)):
+        for x in raw_pool:
+            try:
+                pool_ids.append(int(x))
+            except Exception as _xe:
+                log.debug(f"capacity retry: invalid pool runtime id {x!r}: {_xe}")
+    excl = _auto_pick_excl_local_sql_5294(_local_engine_hidden_5294()).replace(
+        "credential_id", "ar.credential_id")
+    with db_lock:
+        c = _rt_db.cursor()
+        if pool_ids:
+            ph = ",".join("?" * len(pool_ids))
+            rows = _capacity_runtime_rows(
+                c, f"ar.status='online' AND ar.healthy=1 AND ar.id IN ({ph}){excl}",
+                tuple(pool_ids))
+            ok_rows = _filter_capacity_rows(rows)
+            row = ok_rows[0] if ok_rows else None
+            return row, row is None
+        org = _mgmt_public_org.repo_org_id_any(repo_key)
+        org_id = int(org) if org and str(org).isdigit() else 0
+        is_personal = is_org_personal(org_id) if org_id else True
+        rows = _capacity_runtime_rows(
+            c, f"ar.status='online' AND ar.healthy=1{excl}", ())
+        ok_rows = _filter_capacity_rows(rows)
+        row = _select_online_engine_for_org(
+            ok_rows, org_id, is_personal, org_of=_capacity_row_org_id)
+        scope_row = _select_online_engine_for_org(
+            rows, org_id, is_personal, org_of=_capacity_row_org_id)
+        return row, row is None and scope_row is not None
+
+
+def _dispatch_capacity_busy_queued(qseq, repo_key, agent_type, issue_id, payload, qinfo):
+    from src.domains.runtime.event_store import defer_event_capacity_busy
+
+    if _capacity_busy_expired(qinfo):
+        reason = str((qinfo or {}).get("reason") or "engine_capacity_busy")
+        _fail_event(qseq, f"容量满载等待超时，未派发（{reason}）", diag={
+            "code": "capacity_busy_ttl_expired", "phase": "queue_expired",
+            "attempts": int((qinfo or {}).get("attempts") or 0),
+            "expires_at": (qinfo or {}).get("expires_at") or ""})
+        return False
+    params = (qinfo or {}).get("dispatch")
+    if not isinstance(params, dict) or not params:
+        params = {"repo_key": repo_key}
+    if not params.get("repo_key"):
+        params = dict(params, repo_key=repo_key)
+    row, _busy = _pick_capacity_busy_engine(params)
+    if row is None:
+        attempts = int((qinfo or {}).get("attempts") or 0) + 1
+        delay = min(30 * attempts, 300)
+        updated = defer_event_capacity_busy(
+            int(qseq), dispatch=params,
+            reason=str((qinfo or {}).get("reason") or "engine_capacity_busy"),
+            defer_seconds=delay, bump_attempts=True)
+        if updated:
+            log.info(f"Pipeline: capacity busy still waiting seq={qseq} "
+                     f"next_delay={delay}s attempts={updated.get('attempts')}")
+        return False
+    engine_id = int(row[0] or 0)
+    backend = row[1] or params.get("backend") or ""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute(
+                "UPDATE events SET status='running', started_at=? "
+                "WHERE seq=? AND status='queued'", (now_iso, int(qseq)))
+            claimed = c.rowcount == 1
+            _rt_db.commit()
+    except Exception as _ce:
+        log.warning(f"Pipeline: capacity busy claim failed seq={qseq}: {_ce}")
+        return False
+    if not claimed:
+        return False
+    try:
+        evt = params.get("evt") if isinstance(params.get("evt"), dict) else {}
+        task_id = _enqueue_pipeline_task(
+            repo_key, int(qseq), agent_type or "", backend,
+            params.get("skill_name") or "", evt,
+            params.get("skill_id") or 0, params.get("skill_path") or "",
+            engine_id, params.get("issue_id") or issue_id or "",
+            pool_engine_ids=params.get("pool_engine_ids") if params.get("pool_engine_ids") is not None else "",
+            user_id=params.get("user_id") or 0,
+            is_scene_recommend=bool(params.get("is_scene_recommend")),
+            pool_engine_source=params.get("pool_engine_source") or "",
+            pool_selector=params.get("pool_selector") or "",
+            scene_id=params.get("scene_id") or "",
+            pool_explicit=params.get("pool_explicit"))
+    except Exception as _de:
+        log.warning(f"Pipeline: capacity busy dispatch failed seq={qseq}: {_de}")
+        defer_event_capacity_busy(
+            int(qseq), dispatch=params,
+            reason=str((qinfo or {}).get("reason") or "engine_capacity_busy"),
+            defer_seconds=30, bump_attempts=True)
+        return False
+    if not task_id:
+        log.warning(f"Pipeline: capacity busy enqueue returned empty seq={qseq}")
+        return False
+    log.info(f"Pipeline: capacity busy event dispatched seq={qseq} engine={engine_id}")
+    return True
+
+
 def reconcile_queued_a2a(repo_key: str = "") -> list:
     if _in_a2a_drain():
         log.info(f"a2a queue reconcile: re-entrant call skipped repo={repo_key or '*'}")
@@ -7908,6 +8083,7 @@ def reconcile_queued_a2a(repo_key: str = "") -> list:
     if not _A2A_DRAIN_LOCK.acquire(blocking=False):
         log.info("a2a queue reconcile: another drain/reconcile in progress, skip")
         return []
+    capacity_rows = []
     try:
         with db_lock:
             c = _rt_db.cursor()
@@ -7921,6 +8097,17 @@ def reconcile_queued_a2a(repo_key: str = "") -> list:
                     "SELECT seq, repo_key, agent_type, issue_id, payload FROM events "
                     "WHERE event_type='a2a_event' AND status='queued' ORDER BY seq ASC")
             rows = c.fetchall() or []
+            if repo_key:
+                c.execute(
+                    "SELECT seq, repo_key, agent_type, issue_id, payload FROM events "
+                    "WHERE repo_key=? AND event_type<>'a2a_event' AND status='queued' "
+                    "AND payload LIKE '%\"_capacity_busy\"%' ORDER BY seq ASC", (repo_key,))
+            else:
+                c.execute(
+                    "SELECT seq, repo_key, agent_type, issue_id, payload FROM events "
+                    "WHERE event_type<>'a2a_event' AND status='queued' "
+                    "AND payload LIKE '%\"_capacity_busy\"%' ORDER BY seq ASC")
+            capacity_rows = c.fetchall() or []
     except Exception as _e:
         log.warning(f"a2a queue reconcile: query failed repo={repo_key or '*'}: {_e}")
         return []
@@ -7929,7 +8116,7 @@ def reconcile_queued_a2a(repo_key: str = "") -> list:
     _prev_reentry = getattr(_drain_reentry, "active", False)
     try:
         parsed_rows = [p for p in (_parse_queued_row(r) for r in rows) if p]
-        if not parsed_rows:
+        if not parsed_rows and not capacity_rows:
             return []
         _drain_reentry.active = True
         _prior_seqs = sorted({s for p in parsed_rows for s in p[6]})
@@ -7962,6 +8149,22 @@ def reconcile_queued_a2a(repo_key: str = "") -> list:
             _prior = _linked_seqs[0]
             if _claim_and_dispatch_queued(qseq, _repo, agent_type, issue_id,
                                           payload, qinfo, _prior):
+                dispatched.append(qseq)
+        for row in capacity_rows:
+            qseq, _repo, agent_type, issue_id, payload_raw = row
+            try:
+                payload = json.loads(payload_raw or "{}")
+            except Exception:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            qinfo = payload.get("_capacity_busy")
+            if not isinstance(qinfo, dict) or not qseq or not _repo:
+                continue
+            if not _capacity_busy_retry_due(qinfo):
+                continue
+            if _dispatch_capacity_busy_queued(
+                    qseq, _repo, agent_type or "", issue_id or "", payload, qinfo):
                 dispatched.append(qseq)
         if dispatched:
             log.info(f"a2a queue reconcile: dispatched {len(dispatched)} stranded queued "
