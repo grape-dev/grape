@@ -182,7 +182,7 @@ def set_issue_status_and_stage(repo_key: str, issue_id: str, status: str | None 
             _n = rt.exec_any(_name, tuple(_params))
     except Exception as _e:
         log.warning(f"set_issue_status_and_stage failed {repo_key}/#{_num}: {_e}")
-        return 0
+        raise
     log.info(f"IssueState: repo={repo_key} issue={issue_id} status={status} "
              f"stage={stage} owner={owner_agent or '(keep)'} rows={_n}")
     return _n

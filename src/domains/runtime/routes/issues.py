@@ -3200,18 +3200,21 @@ def _write_issue_status(c, issue_id: int, ns: str, revert_to_review: bool,
         return
     from src.api.session_store import set_issue_status_and_stage
     if repo_key and issue_number:
-        set_issue_status_and_stage(
+        _n = set_issue_status_and_stage(
             repo_key, f"#{issue_number}", status=ns,
             stage="done" if ns == "completed" else None,
             completed_reason="manual" if ns == "completed"
             else ("cancelled" if ns == "cancelled" else None), c=c)
+        if int(_n or 0) <= 0:
+            raise RuntimeError(f"issue status update failed: #{issue_number}")
         return
     c.execute(
         "UPDATE issue SET status=?, "
+        "stage=CASE WHEN ?='completed' THEN 'done' ELSE stage END, "
         "completed_at=CASE WHEN ? IN ('completed','cancelled') THEN datetime('now') ELSE completed_at END, "
-        "completed_reason=CASE WHEN ?='completed' THEN 'manual' WHEN ?='cancelled' THEN 'cancelled' ELSE completed_reason END "
-        "WHERE id=?",
-        (ns, ns, ns, ns, issue_id)
+        "completed_reason=CASE WHEN ?='completed' THEN 'manual' WHEN ?='cancelled' THEN 'cancelled' ELSE completed_reason END, "
+        "updated_at=datetime('now') WHERE id=?",
+        (ns, ns, ns, ns, ns, issue_id)
     )
 
 @router.put("/{issue_id}/status", operation_id="issues_status", summary="Update issue status", description="Transitions Issue status (active/processing/awaiting_input/pending_review/completed/cancelled/failed flow). User-only: user-facing status is mutable by the owner, and the completed->pending_review revert is additionally open to repository Owner/Admin members (real repo role check); session token -> 403.")
@@ -3438,9 +3441,11 @@ def confirm_issue_done(issue_id: int, body: _IssueConfirmBody, user: dict = Depe
                 "code": 400, "reason": "failed",
                 "message": "失败待处置需求不可直接确认完成，请先重派或取消"})
         if _issue_num:
-            set_issue_status_and_stage(
+            _n = set_issue_status_and_stage(
                 _repo_key, f"#{_issue_num}", status='completed', stage='done',
                 owner_agent='user', completed_reason=body.confirmation, c=c)
+            if int(_n or 0) <= 0:
+                raise RuntimeError(f"confirm-done update failed: #{_issue_num}")
         else:
             c.execute(
                 "UPDATE issue SET status='completed', stage='done', completed_reason=?, "
@@ -3529,9 +3534,11 @@ def admin_confirm_issue_done(issue_id: int, user: dict = Depends(require_no_sess
     with db_lock:
         c = _rt_db.cursor()
         if _issue_num:
-            set_issue_status_and_stage(
+            _n = set_issue_status_and_stage(
                 _repo_key, f"#{_issue_num}", status='completed', stage='done',
                 owner_agent='admin', completed_reason='admin_confirmed', c=c)
+            if int(_n or 0) <= 0:
+                raise RuntimeError(f"admin-confirm-done update failed: #{_issue_num}")
         else:
             c.execute(
                 "UPDATE issue SET status='completed', stage='done', "
