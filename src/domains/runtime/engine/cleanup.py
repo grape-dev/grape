@@ -445,8 +445,7 @@ def workdir_has_active_task(path: str, exclude_task_id: str = "") -> bool:
     """
     if not path:
         return False
-    ok, cwds = (_query_active_task_cwds(exclude_task_id)
-                if exclude_task_id else _query_active_task_cwds())
+    ok, cwds = _query_active_task_cwds(exclude_task_id)
     if not ok:
         return True
     return any(_paths_overlap(path, cwd) for cwd in cwds)

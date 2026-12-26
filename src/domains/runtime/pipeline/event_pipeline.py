@@ -9630,12 +9630,8 @@ def _cleanup_direct_workdir(repo_key: str, agent_type: str, issue_id: str = "",
         ws = get_agent_workdir(repo_key, agent_type, issue_id or "", pr_number)
         import shutil as _shutil
         # 运行中任务仍引用该工位（含共享 cwd/后继会话）→ 保留 .skills 等物化目录。
-        try:
-            from src.domains.runtime.engine.cleanup import drop_task_materialized_dirs
-            _mat_kept = drop_task_materialized_dirs(ws, exclude_task_id=task_id or "")
-        except Exception as _mat_e:
-            log.warning(f"direct materialized dirs kept: cleanup error path={ws}: {_mat_e}")
-            _mat_kept = True
+        from src.domains.runtime.engine.cleanup import drop_task_materialized_dirs
+        _mat_kept = drop_task_materialized_dirs(ws, exclude_task_id=task_id or "")
         if _mat_kept:
             return
         from src.domains.runtime.engine import repogit

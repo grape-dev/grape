@@ -38,6 +38,7 @@ from src.domains.runtime.engine.metrics_collect import (
 from src.domains.runtime.engine.runtime_id_guard import RuntimeIdMissingError, RUNTIME_ID_MISSING
 from src.domains.runtime.engine.acp_bootstrap import _is_spawn_failure
 from src.domains.runtime.engine.probe_defaults import resolve_probe_interval_seconds
+from src.domains.runtime.engine.skill_materialize import skill_recovery_hint_text
 from src.domains.runtime.engine import obs_counter as _obs_counter_mod
 from src.domains.runtime.engine.repogit import (
     QA_DELIVERY_ENV_BUILD_FAILED_METRIC,
@@ -3121,13 +3122,8 @@ def _cleanup_task_workdir(task: dict, env: dict | None = None):
         return
     # 同一 cwd 仍有其它未终态任务（共享工位/后继会话）→ 不删 .skills 等物化目录：
     # 运行中任务的技能与脚本必须持续可读，清理只在该目录引用归零后执行。
-    try:
-        from src.domains.runtime.engine.cleanup import drop_task_materialized_dirs
-        _mat_kept = drop_task_materialized_dirs(
-            cwd, exclude_task_id=task.get("id") or "")
-    except Exception as _mat_e:
-        log.warning(f"task materialized dirs kept: cleanup error path={cwd}: {_mat_e}")
-        _mat_kept = True
+    from src.domains.runtime.engine.cleanup import drop_task_materialized_dirs
+    _mat_kept = drop_task_materialized_dirs(cwd, exclude_task_id=task.get("id") or "")
     if _mat_kept:
         return
     try:
@@ -3362,7 +3358,6 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
     from src.domains.runtime.engine.skill_materialize import (
         emit_cli_card_pointer,
         is_soul_only_task,
-        skill_recovery_hint_text,
         write_skill_fallback,
     )
     if is_soul_only_task(task.get("skill") or "", env=env):
@@ -3684,7 +3679,6 @@ def _normalize_prompt_skill_path(task: dict, env: dict, prompt: str,
                     f"{_authoritative_root}/{_eff_name}/SKILL.md directly.")
             return prompt
         _fallback_dir = _env_dir or skill_dir
-        from src.domains.runtime.engine.skill_materialize import skill_recovery_hint_text
         prompt += (
             f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={_fallback_dir} "
             f"(degraded): skill '{_skill_name}' SKILL.md is not readable under the "
@@ -3701,7 +3695,6 @@ def _normalize_prompt_skill_path(task: dict, env: dict, prompt: str,
             _exc_dir = str((env or {}).get("DEVOPS_SKILLS_DIR") or "").strip() \
                 or skill_dir
             if "[Skill Materialization Notice]" not in prompt:
-                from src.domains.runtime.engine.skill_materialize import skill_recovery_hint_text
                 try:
                     _exc_skill = str(task.get("skill") or "").strip()
                 except Exception:
