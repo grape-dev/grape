@@ -8,6 +8,13 @@ import re
 import sys
 import urllib.error
 import urllib.request
+from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from src.kernel.runtime_claim_hint import V1_CLAIM_ROUTES
 
 DEFAULT_PORTS = {"mgmt": 8081, "event": 8082, "worker": 8083, "insight": 8084}
 DEFAULT_CONF = "/etc/nginx/conf.d/grape.conf"
@@ -16,7 +23,12 @@ UPSTREAM_ROLE = {
     "grape_server": "mgmt", "grape_backend": "mgmt",
     "grape_event_server": "event", "grape_worker_server": "worker",
     "grape_insight_server": "insight",
+    "grape_mgmt": "mgmt", "grape_event": "event",
+    "grape_worker": "worker", "grape_insight": "insight",
 }
+
+CLAIM_ROUTES = V1_CLAIM_ROUTES
+CLAIM_ROLE = "worker"
 
 
 def _ports() -> dict[str, int]:
@@ -230,6 +242,18 @@ def main() -> int:
     all_paths = sorted({p for rs in routes.values() for p in rs})
     if not all_paths:
         problems.append({"kind": "liveness", "detail": "四进程路由表全为空，探针无法判定"})
+    for path in CLAIM_ROUTES:
+        target, why = pick(concrete(path), rules, ports, upstreams)
+        if target == -1:
+            problems.append({"kind": "claim-route-drift", "path": path,
+                             "nginx_to": None, "role": "?", "expected_role": CLAIM_ROLE,
+                             "why": why})
+            continue
+        role = port_role.get(target, "?")
+        if role != CLAIM_ROLE and target != ports.get(CLAIM_ROLE):
+            problems.append({"kind": "claim-route-drift", "path": path,
+                             "nginx_to": target, "role": role,
+                             "expected_role": CLAIM_ROLE, "why": why})
     probe_cache: dict[tuple[int, str], int] = {}
 
     def exists_on(port: int, path: str) -> int:
@@ -298,6 +322,7 @@ def main() -> int:
         "nginx_rules": len(rules),
         "checked_paths": len(all_paths),
         "handoff_post": handoff_post,
+        "claim_asserts": len(CLAIM_ROUTES),
         "problems": problems,
         "public_problems": public_problems,
     }
@@ -305,7 +330,8 @@ def main() -> int:
         print(json.dumps(report, ensure_ascii=False, indent=1))
     else:
         print(f"进程路由量: {alive}   upstream: {upstreams or '(无)'}   "
-              f"nginx 规则: {len(rules)}   受检路径: {len(all_paths)}")
+              f"nginx 规则: {len(rules)}   受检路径: {len(all_paths)}   "
+              f"v1 认领断言: {len(CLAIM_ROUTES)} 条 → {CLAIM_ROLE}")
         if not problems and not public_problems:
             print("RESULT: PASS —— nginx 分流与进程路由一致")
         for p in problems:
