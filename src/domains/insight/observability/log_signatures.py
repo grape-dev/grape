@@ -11,21 +11,21 @@ URL、时间戳、数字）替换为占位符，使同族不同实例的多条�
 from __future__ import annotations
 
 import hashlib
-import os
 import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.kernel.config import log
+from src.kernel.env_values import env_positive_float, env_positive_int
 
 TABLE = "grape_t_obs_log_signatures"
 MAX_SIGNATURE_LEN = 191
 _LEVELS = ("WARNING", "ERROR", "CRITICAL")
-SPIKE_MULTIPLIER: Any = os.environ.get("OBS_LOG_SPIKE_MULTIPLIER") or "<undecided: 需要各窗族计数分布与误报/漏报率测量>"
-BASELINE_WINDOW: Any = os.environ.get("OBS_LOG_BASELINE_WINDOW") or "<undecided: 需要巡检窗口基线与复发周期测量>"
-MIN_BASELINE_WINDOWS: Any = os.environ.get("OBS_LOG_MIN_BASELINE_WINDOWS") or "<undecided: 需要首窗噪声分布与最小成熟窗数测量>"
-_SQL_PARAM_CHUNK = 500
+SPIKE_MULTIPLIER: float = env_positive_float("OBS_LOG_SPIKE_MULTIPLIER", 3.0)
+BASELINE_WINDOW: int = env_positive_int("OBS_LOG_BASELINE_WINDOW", 12)
+MIN_BASELINE_WINDOWS: int = env_positive_int("OBS_LOG_MIN_BASELINE_WINDOWS", 1)
+_SQL_PARAM_CHUNK = 999
 
 _METRICS: Optional[Dict[str, Any]] = None
 
@@ -225,39 +225,18 @@ def list_signatures(*, limit: int = 100, offset: int = 0,
         return [_row_dict(r) for r in c.fetchall() or []]
 
 
-def _config_float(raw: Any) -> Optional[float]:
-    try:
-        value = float(str(raw).strip())
-        return value if value > 0 else None
-    except (TypeError, ValueError):
-        return None
-
-
-def _config_int(raw: Any) -> Optional[int]:
-    try:
-        value = int(float(str(raw).strip()))
-        return value if value > 0 else None
-    except (TypeError, ValueError):
-        return None
-
-
 def _rolling_baseline(prev_baseline: float, prev_windows: int, count: int) -> float:
-    cap = _config_int(BASELINE_WINDOW)
-    n = min(prev_windows + 1, cap) if cap else prev_windows + 1
+    n = min(prev_windows + 1, BASELINE_WINDOW)
     if n <= 1:
         return float(count)
     return float(prev_baseline) + (float(count) - float(prev_baseline)) / n
 
 
 def _is_spike(count: int, prev: Dict[str, Any]) -> bool:
-    min_windows = _config_int(MIN_BASELINE_WINDOWS)
-    multiplier = _config_float(SPIKE_MULTIPLIER)
-    if min_windows is None or multiplier is None:
-        return False
-    if prev["windows_seen"] < min_windows:
+    if prev["windows_seen"] < MIN_BASELINE_WINDOWS:
         return False
     base = float(prev["baseline_rate"])
-    return float(count) > multiplier * base
+    return base > 0 and float(count) > SPIKE_MULTIPLIER * base
 
 
 def record_window(counts: Dict[str, int], *, window_key: str,

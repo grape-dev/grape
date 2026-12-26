@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from src.kernel.config import log
+from src.kernel.env_values import env_positive_float, env_positive_int
 
 from src.domains.runtime import public as _rt_alerts
 from src.domains.mgmt import public as _mgmt_alerts
@@ -30,56 +31,32 @@ SERIAL_PR_AGE_TIERS = (SERIAL_PR_AGE_WARNING_HOURS,
                        SERIAL_PR_AGE_CRITICAL_HOURS)
 
 _SHORT_CACHE_LOCK = threading.RLock()
-_SHORT_CACHE_TTL: Any = os.environ.get("OBS_ALERT_SHORT_CACHE_TTL") or "<undecided: 需要告警并发评估延迟与规则变更传播时延测量>"
-_SHORT_CACHE_MAX: Any = os.environ.get("OBS_ALERT_SHORT_CACHE_MAX") or "<undecided: 需要单实例可见仓/规则数分布与内存预算测量>"
+_SHORT_CACHE_TTL: float = env_positive_float("OBS_ALERT_SHORT_CACHE_TTL", 10.0)
+_SHORT_CACHE_MAX: int = env_positive_int("OBS_ALERT_SHORT_CACHE_MAX", 512)
 _SHORT_CACHE: Dict[str, Dict[Any, Tuple[float, Any]]] = {"rules": {}, "firing": {}}
 
 
-def _short_cache_ttl() -> Optional[float]:
-    try:
-        value = float(str(_SHORT_CACHE_TTL).strip())
-        return value if value > 0 else None
-    except (TypeError, ValueError):
-        return None
-
-
-def _short_cache_max() -> Optional[int]:
-    try:
-        value = int(float(str(_SHORT_CACHE_MAX).strip()))
-        return value if value > 0 else None
-    except (TypeError, ValueError):
-        return None
-
-
 def _short_cache_get(bucket: str, key: Any) -> Tuple[Any, bool]:
-    ttl = _short_cache_ttl()
-    if ttl is None:
-        return None, False
     with _SHORT_CACHE_LOCK:
         hit = _SHORT_CACHE[bucket].get(key)
         if hit is None:
             return None, False
-        if (time.monotonic() - hit[0]) > ttl:
+        if (time.monotonic() - hit[0]) > _SHORT_CACHE_TTL:
             _SHORT_CACHE[bucket].pop(key, None)
             return None, False
         return hit[1], True
 
 
 def _short_cache_put(bucket: str, key: Any, val: Any) -> Any:
-    ttl = _short_cache_ttl()
-    if ttl is None:
-        return val
     now = time.monotonic()
-    max_items = _short_cache_max()
     with _SHORT_CACHE_LOCK:
         table = _SHORT_CACHE[bucket]
         table[key] = (now, val)
-        stale = [k for k, (ts, _) in list(table.items()) if (now - ts) > ttl]
+        stale = [k for k, (ts, _) in list(table.items()) if (now - ts) > _SHORT_CACHE_TTL]
         for k in stale:
             table.pop(k, None)
-        if max_items is not None:
-            while len(table) > max_items:
-                table.pop(next(iter(table)))
+        while len(table) > _SHORT_CACHE_MAX:
+            table.pop(next(iter(table)))
     return val
 
 
@@ -556,6 +533,9 @@ def seed_rules() -> int:
 
 
 def list_rules(level: str = "") -> List[Dict[str, Any]]:
+    cached, hit = _short_cache_get("rules", level)
+    if hit:
+        return [dict(r) for r in cached]
     from src.kernel.owner_db import db_pair
     db, db_lock = db_pair("insight")
     out: List[Dict[str, Any]] = []

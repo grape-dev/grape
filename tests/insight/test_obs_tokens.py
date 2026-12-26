@@ -108,3 +108,30 @@ def test_stage_grouping_one_issue_two_stages():
         assert s["engines"] == s["tasks"] == s["stages"] == 66 and s["equal"], s
     finally:
         monkey.undo()
+
+
+def test_iter_window_caps_scanned_rows(monkeypatch):
+    from src.domains.insight import public as insight_public
+    from src.domains.runtime import public as runtime_public
+
+    cols = insight_public.USAGE_DETAIL_COLS
+    ts = NOW.isoformat()
+
+    def _rows(per_page):
+        return [
+            (i, f"t_tok_{i}", "coding", 1, REPO, "task", f"t_tok_{i}", ts,
+             10, 1, 0, 0, 0, 0.0)
+            for i in range(per_page)
+        ]
+
+    def _fake_list(lo, hi, repo_keys=None, engine_ids=None, task_id="",
+                   limit=20000, after_id=0):
+        if after_id:
+            return _rows(min(limit, 2))
+        return _rows(min(limit, 2))
+
+    monkeypatch.setattr(insight_public, "list_usage_detail_window", _fake_list)
+    monkeypatch.setattr(runtime_public, "task_issue_id_rows", lambda ids: [])
+    got = list(T._iter_window(NOW - timedelta(hours=1), NOW + timedelta(hours=1),
+                              limit=2, max_rows=3))
+    assert len(got) == 3

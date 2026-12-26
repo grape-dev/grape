@@ -45,7 +45,7 @@ def env(monkeypatch):
 @pytest.mark.parametrize("raise_exc, expect_404", [
     (None, False),
     (urllib.error.HTTPError("u", 404, "nf", {}, None), True),
-    (RuntimeError("boom"), False),
+    (RuntimeError("https://vcs.example/api?access_token=secret-bot-token boom"), False),
 ])
 def test_probe_stale_signals_logs_every_vcs_interface_outcome(
         env, monkeypatch, raise_exc, expect_404):

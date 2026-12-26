@@ -31772,7 +31772,7 @@
           "latency"
         ],
         "summary": "Report Latency",
-        "operationId": "report_latency_api_latency_report_post",
+        "operationId": "latency_report",
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -52190,6 +52190,7 @@
     "im",
     "issues",
     "knowledge",
+    "latency",
     "obs",
     "org",
     "orgs",
@@ -52213,8 +52214,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "ba93edd808",
-  "x-generated-at": "2026-12-26T07:16:22.000957+00:00",
-  "change_reason": "add /api/latency/report and /api/obs/alerts/serial-pr/release endpoints",
-  "updated_at": "2026-12-26T07:16:56.883790+00:00"
+  "x-source-commit": "5869cdd24c",
+  "x-generated-at": "2026-12-26T08:19:52.554638+00:00",
+  "change_reason": "Issue #8093: expose CLI-parseable operation ids for latency report and serial-pr release",
+  "updated_at": "2026-12-26T08:20:25.027552+00:00"
 }

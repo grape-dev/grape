@@ -31772,7 +31772,7 @@
           "latency"
         ],
         "summary": "Report Latency",
-        "operationId": "report_latency_api_latency_report_post",
+        "operationId": "latency_report",
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -52190,6 +52190,7 @@
     "im",
     "issues",
     "knowledge",
+    "latency",
     "obs",
     "org",
     "orgs",
@@ -52213,6 +52214,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "ba93edd808",
-  "x-generated-at": "2026-12-26T07:15:24.069240+00:00"
+  "x-source-commit": "5869cdd24c",
+  "x-generated-at": "2026-12-26T08:20:45.000476+00:00"
 }

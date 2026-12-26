@@ -19,7 +19,7 @@ _DETAIL_COLS: Tuple[str, ...] = ("task_id", "agent_type", "engine_id", "repo_key
 
 MAX_ROWS = 200
 
-PAGE_ROWS = 5000
+PAGE_ROWS = 20000
 
 MAX_SCAN_ROWS = 20000
 

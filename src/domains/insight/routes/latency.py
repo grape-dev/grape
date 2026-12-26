@@ -13,8 +13,6 @@ from src.kernel.owner_db import db_pair
 
 router = APIRouter(prefix="/api/latency", tags=["latency"])
 
-db, db_lock = db_pair("insight")
-
 _last_cleanup = 0
 _CLEANUP_INTERVAL = 6 * 3600
 _CLEANUP_RETENTION_DAYS = 7
@@ -120,6 +118,7 @@ def _maybe_cleanup():
     try:
         from src.kernel.mysql_compat import get_db_backend
         is_mysql = get_db_backend() == "mysql"
+        db, db_lock = db_pair("insight")
         with db_lock:
             c = db.cursor()
             time_expr = (
@@ -232,7 +231,7 @@ def _enqueue(entries: list[dict]) -> tuple[int, int]:
     return accepted, _dropped_count
 
 
-@router.post("/report")
+@router.post("/report", operation_id="latency_report")
 async def report_latency(request: Request, user: dict = Depends(get_current_user_or_api_key)):
     if not _rate_allow(_client_ip(request)):
         return JSONResponse(status_code=429, content={"ok": False, "error": "rate limited"})

@@ -34,14 +34,14 @@ def test_record_window_batches_new_and_existing_signatures():
     assert replay["created"] and replay["pending"] == []
 
 
-def test_spike_requires_configured_thresholds(monkeypatch):
+def test_default_thresholds_report_spike_through_record_window():
     ls.record_window({"test|spike": 1}, window_key="bucket:1")
     ls.record_window({"test|spike": 1}, window_key="bucket:2")
-    prev = ls.lookup("test|spike")
-    assert ls._is_spike(100, prev) is False
-    monkeypatch.setattr(ls, "SPIKE_MULTIPLIER", 3.0)
-    monkeypatch.setattr(ls, "MIN_BASELINE_WINDOWS", 1)
-    assert ls._is_spike(100, prev) is True
+    third = ls.record_window({"test|spike": 100}, window_key="bucket:3")
+    assert any(x["signature"] == "test|spike" for x in third["spikes"])
+    row = ls.lookup("test|spike")
+    assert row["windows_seen"] == 3
+    assert row["baseline_rate"] > 0
 
 
 def test_cleanup_removes_stale_signatures_only():

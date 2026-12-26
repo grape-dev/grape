@@ -1188,11 +1188,7 @@ def detect_no_handoff_tasks(lookback_cutoff_iso: str = "", known: set | None = N
     if evidence is None:
         evidence = _build_evidence(prefiltered)
     _EVIDENCE = evidence
-    _result_texts: dict = {}
-    try:
-        _result_texts = _fetch_result_texts(list({row[0] for row in prefiltered}))
-    except Exception as e:
-        log.warning(f"[patrol] no-handoff result text batch fetch failed: {e}")
+    candidates: list = []
     try:
         for (tid, repo_key, issue_id, agent_type, completed_at, age_min) in prefiltered:
             try:
@@ -1212,6 +1208,17 @@ def detect_no_handoff_tasks(lookback_cutoff_iso: str = "", known: set | None = N
                     continue
                 if has_newer_issue_event(repo_key, issue_id or "", completed_at or ""):
                     continue
+                candidates.append((tid, repo_key, issue_id, agent_type, completed_at, age_min))
+            except Exception as e:
+                log.warning(f"[patrol] no-handoff judge failed task={tid}: {e}")
+        _result_texts: dict = {}
+        if candidates:
+            try:
+                _result_texts = _fetch_result_texts(list({row[0] for row in candidates}))
+            except Exception as e:
+                log.warning(f"[patrol] no-handoff result text batch fetch failed: {e}")
+        for (tid, repo_key, issue_id, agent_type, completed_at, age_min) in candidates:
+            try:
                 _reason = "no_handoff_evidence"
                 _question = ""
                 _rt = _result_texts.get(tid, "") or ""

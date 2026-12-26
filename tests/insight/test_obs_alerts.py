@@ -857,3 +857,17 @@ def _fake_feishu(fake_api, open_id="ou_test_open_id", has_ctx=True):
         ic._resolve_user_chat_bot, ic._get_feishu_open_id_by_user_id, ew.feishu_api = orig
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+
+def test_list_rules_uses_short_cache_by_default(monkeypatch):
+    al._short_cache_clear("rules")
+    first = al.list_rules(level="user")
+    assert first
+    import src.kernel.owner_db as owner_db
+
+    def _boom(*a, **k):
+        raise AssertionError("db_pair must not be called on a cache hit")
+
+    monkeypatch.setattr(owner_db, "db_pair", _boom)
+    second = al.list_rules(level="user")
+    assert second == first
