@@ -579,7 +579,11 @@ proxy_set_header X-Forwarded-For $remote_addr;   # 覆盖，不要用 $proxy_add
 ```
 
 四份模板（`nginx-grape.conf` / `nginx-grape-cluster.conf` /
-`nginx-grape-four-process.conf` / `nginx-grape-compose.conf`）已统一为覆盖式。
+`nginx-grape-four-process.conf` / `nginx-grape-compose.conf`）的**每个** `proxy_pass`
+location 都显式写了覆盖式 `X-Forwarded-For $remote_addr` 与 `X-Real-IP $remote_addr`。
+nginx 的 `proxy_set_header` 按层级整体覆盖：location 内只要出现任意一条
+`proxy_set_header`，server 级设置就整体失效，缺行的 location 会变成不带转发头直达
+环回后端（`is_loopback()` 判真），因此必须逐 location 写全，不能只靠 server 级兜底。
 
 **部署次序（不可颠倒）**：先刷新上述 nginx 配置并 `nginx -t && nginx -s reload`，
 **再**发布应用。反序发布期间，旧配置的 `$proxy_add_x_forwarded_for` 配合旧镜像
@@ -587,8 +591,13 @@ uvicorn `--forwarded-allow-ips=*` 会让 `request.client.host` 仍取客户端�
 XFF 首段，C1 的伪造面在短窗口内回归。
 
 **SRE 发布检查项**：
-- `grep -n 'X-Forwarded-For' /etc/nginx/conf.d/grape*.conf` 结果均为 `$remote_addr`
-  （无 `$proxy_add_x_forwarded_for`）；
+- 逐模板、逐 `proxy_pass` location 校验覆盖式转发头（不能只 grep 文件里有没有
+  `X-Forwarded-For`，缺行的 location 单看 grep 照样命中）：
+  `pytest tests/contracts/test_issue_3847_gateway_graceful.py -k forwarded_headers`
+  枚举四份模板的全部反代 location，任一缺 `X-Forwarded-For $remote_addr` 或
+  `X-Real-IP $remote_addr` 即失败；
+- 线上 `/etc/nginx/conf.d/grape.conf` 与所选仓库模板（`deploy/nginx-grape-<拓扑>.conf`）
+  逐字节一致（`diff -q`），且不含 `$proxy_add_x_forwarded_for`；
 - 同机 nginx + worker 为默认安全形态；分容器/跨机部署须在 `.env` 显式设置
   `TRUSTED_PROXY_IPS=<代理地址,...>` 与 `GRAPE_FORWARDED_ALLOW_IPS=<代理地址,网段,...>`，
   否则应用只信 TCP 对端（容器网关地址），
