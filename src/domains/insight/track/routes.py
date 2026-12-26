@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from src.api.deps import get_current_user_or_api_key
 from src.kernel.config import log
 
-from . import privacy, store, token
+from . import privacy, store, token, voice
 from .validate import MAX_BODY, check_payload
 
 router = APIRouter(prefix="/api/track", tags=["track"])
@@ -99,6 +99,14 @@ def _qps_allow() -> bool:
 
 def _queue_pressure() -> float:
     q = getattr(store.writer, "q", None)
+    try:
+        return float(q.qsize()) / max(1, int(q.maxsize))
+    except Exception:
+        return 0.0
+
+
+def _voice_queue_pressure() -> float:
+    q = getattr(store.voice_writer, "q", None)
     try:
         return float(q.qsize()) / max(1, int(q.maxsize))
     except Exception:
@@ -208,6 +216,24 @@ def collect(
                           ip_hash=_ip_hash(request), pressure=pressure)
 
 
+@router.post("/voice", summary="上报声音正文（已下线，统一走 POST /api/feedback）",
+             operation_id="track_voice",
+             responses={400: {"description": "报文非法"},
+                        403: {"description": "凭证类型不允许"},
+                        410: {"description": "声音接入已下线，请改走 POST /api/feedback"}})
+def voice_submit(
+    request: Request,
+    payload: dict = Body(...),
+    user: dict = Depends(get_current_user_or_api_key),
+):
+    cred = str((user or {}).get("token") or "")
+    if cred.startswith(_TRACKED):
+        return _err(403, "TOKEN_TYPE_NOT_ALLOWED", "会话 token 不能用于埋点上报")
+    return _err(410, "VOICE_INGEST_RETIRED",
+                "声音收集已统一到 POST /api/feedback（不再经 /api/track/voice 写入）",
+                replacement="/api/feedback")
+
+
 @router.post("/device-token", summary="为设备换取上报令牌", operation_id="track_device_token",
              responses={200: {"description": "签发成功"}, 400: {"description": "参数缺失"},
                         403: {"description": "凭证类型不允许"}, 404: {"description": "通道未启用"},
@@ -312,6 +338,7 @@ def health():
         "anon_enabled": anon_enabled(),
         "device_token_configured": token.configured(),
         "queue_pressure": round(_queue_pressure(), 3),
+        "voice_queue_pressure": round(_voice_queue_pressure(), 3),
         "limit_keys": len(_buckets),
         "devices_today": len(_devices_daily),
         **store.stats(),

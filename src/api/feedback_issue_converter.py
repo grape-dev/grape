@@ -121,7 +121,7 @@ def _create_provider_issue(provider: str, owner: str, repo: str, token: str,
     from src.domains.runtime.vcs.providers import translate_inbound
     mod = _provider_module(provider)
     url = f"{mod.API_BASE}/repos/{urllib.parse.quote(owner, safe='')}/{urllib.parse.quote(repo, safe='')}/issues"
-    neutral = {"title": _clip_title(title), "body": body, "assignee": ""}
+    neutral = {"title": _safe_title(title), "body": body, "assignee": ""}
     payload = translate_inbound(provider, "issues", "create", neutral,
                                 {"owner_repo": f"{owner}/{repo}"})
     # 中性载荷 → 原生载荷只换字段名，值必须逐字符不变。翻译层若做了字符集降级
@@ -256,6 +256,11 @@ def _clip_title(title) -> str:
     return t[: _MAX_TITLE_LEN - len(_TITLE_ELLIPSIS)] + _TITLE_ELLIPSIS
 
 
+def _safe_title(title) -> str:
+    from src.domains.insight.observability.redact_issue_body import redact_issue_text
+    return _clip_title(redact_issue_text(title, None))
+
+
 def _norm_title(t):
     return "".join((t or "").split()).replace("（", "(").replace("）", ")").lower()
 
@@ -333,7 +338,7 @@ def _find_existing_open_issue(provider, owner, repo, token, title):
     import urllib.parse
     from src.domains.runtime.vcs.providers import translate_query_state
     mod = _provider_module(provider)
-    want = _norm_title(_clip_title(title))
+    want = _norm_title(_safe_title(title))
     _state = translate_query_state(provider, "open")
     for page in range(1, 11):
         url = (f"{mod.API_BASE}/repos/{urllib.parse.quote(owner, safe='')}/"
@@ -369,13 +374,14 @@ def _fetch_pending(limit: int):
         "feedback_kind": r[12] or '',
         "source": r[13] or 'agent', "username": r[14] or '',
         "convert_fail_count": int(r[15] or 0),
+        "app_id": r[16] or '', "origin": r[17] or '',
     } for r in rows]
 
 def _feedback_routeable(row, provider: str, owner: str, repo: str) -> bool:
     scope = (row.get("skill_scope") or "").lower()
     kind = (row.get("feedback_kind") or "").lower()
     to_repo = not _mgmt_public.feedback_routes_to_official(
-        row.get("source"), scope, kind)
+        row.get("source"), scope, kind, row.get("origin"))
     if to_repo:
         if not (row.get("repo_key") or "").strip():
             log.info(f"feedback→issue: fid={row.get('id')} unroutable "
@@ -388,6 +394,10 @@ def _feedback_routeable(row, provider: str, owner: str, repo: str) -> bool:
 def convert_pending_feedback(limit: int = 20) -> dict:
     result = {"converted": 0, "skipped": 0, "failed": 0, "throttled": 0,
               "deferred": 0}
+    try:
+        cleanup_expired_voice_data()
+    except Exception as e:
+        log.debug(f"feedback→issue: voice ttl cleanup failed: {e}")
     if not _mgmt_public.feedback_issue_quota_ready():
         _schema_alert("quota ledger / user_feedback.conversion_state not ready")
         result["schema_not_ready"] = 1
@@ -518,7 +528,8 @@ def convert_pending_feedback(limit: int = 20) -> dict:
 def _resolve_target(row):
     scope = (row.get("skill_scope") or "").lower()
     kind = (row.get("feedback_kind") or "").lower()
-    if not _mgmt_public.feedback_routes_to_official(row.get("source"), scope, kind):
+    if not _mgmt_public.feedback_routes_to_official(
+            row.get("source"), scope, kind, row.get("origin")):
         provider, owner, repo = _repo_target(row.get("repo_key") or "")
         token = _repo_bot_token(row.get("repo_key") or "")
         return (provider, owner, repo, token)
@@ -533,7 +544,31 @@ def _resolve_target(row):
 
 def _build_issue_body(row: dict) -> str:
     from src.domains.insight.observability.redact_issue_body import redact_issue_text
-    if (row.get("source") or "agent") == "user":
+    is_voice = _mgmt_public.feedback_is_voice(row.get("origin"))
+    source = row.get("source") or "agent"
+    if is_voice:
+        lines = [
+            "> 来源：用户声音（voice）",
+            f"- 反馈ID：{row['id']}",
+            f"- app_id：{row.get('app_id') or '-'}",
+            f"- origin：{row.get('origin') or '-'}",
+            f"- 标题：{redact_issue_text(row.get('title') or '-', 500)}",
+            f"- 提交人：{row.get('username') or '-'}",
+            f"- 仓库：{row['repo_key'] or '-'}",
+            "",
+            "## 声音内容",
+        ]
+        if source == "agent":
+            lines[1:1] = [
+                f"- 任务：{row.get('task_id') or '-'}",
+                f"- Agent：{row.get('agent_type') or '-'}",
+                f"- 技能：{row.get('skill_name') or '-'}（scope={row.get('skill_scope') or '-'}）",
+            ]
+        desc = (row.get("description") or "").strip()
+        if desc:
+            lines.append(redact_issue_text(desc, 2000))
+        return "\n".join(lines)
+    if source == "user":
         lines = [
             "> 来源：用户反馈（source=user）",
             f"- 反馈ID：{row['id']}",
@@ -548,7 +583,7 @@ def _build_issue_body(row: dict) -> str:
             lines.append(redact_issue_text(desc, 2000))
         return "\n".join(lines)
     lines = [
-        f"> 来源：Agent 自动反馈（source=agent）",
+        "> 来源：Agent 自动反馈（source=agent）",
         f"- 反馈ID：{row['id']}",
         f"- 仓库：{row['repo_key'] or '-'}",
         f"- 任务：{row['task_id'] or '-'}",
@@ -565,6 +600,28 @@ def _build_issue_body(row: dict) -> str:
     if summary:
         lines += ["", "## 失败摘要", "```", redact_issue_text(summary, 2000), "```"]
     return "\n".join(lines)
+
+VOICE_TTL_DAYS = 30
+
+
+def cleanup_expired_voice_data(days: int = VOICE_TTL_DAYS) -> dict:
+    from datetime import datetime, timedelta, timezone
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=max(int(days), 1))).strftime(
+        "%Y-%m-%d %H:%M:%S")
+    result = {"user_feedback": 0, "track_voice": 0}
+    try:
+        result["user_feedback"] = _mgmt_public.feedback_purge_voice_rows(cutoff)
+    except Exception as e:
+        log.warning(f"feedback→issue: voice user_feedback ttl purge failed: {e}")
+    try:
+        from src.domains.insight.track import store as _track_store
+        result["track_voice"] = _track_store.cleanup_voice(days=days)
+    except Exception as e:
+        log.warning(f"feedback→issue: track voice ttl purge failed: {e}")
+    if result["user_feedback"] or result["track_voice"]:
+        log.info(f"voice ttl cleanup: {result}")
+    return result
+
 
 def _sync_statuses():
     try:

@@ -16,6 +16,7 @@ CST = timezone(timedelta(hours=8))
 CLOCK_SKEW_MS = 7 * 24 * 3600 * 1000
 
 RETENTION_DAYS = 90
+VOICE_RETENTION_DAYS = 30
 
 _INSERT_SQL = (
     f"INSERT OR IGNORE INTO {ddl.TABLE_EVENT} "
@@ -32,6 +33,22 @@ writer = BoundedRowWriter(
     db_domain="insight",
     maxsize=5000,
     thread_name="obs-track-writer",
+    uuid_id=True,
+)
+
+_VOICE_INSERT_SQL = (
+    f"INSERT OR IGNORE INTO {ddl.TABLE_VOICE} "
+    "(id, app_id, kind, text, install_id, repo_ref, folded, client_ts, received_at) "
+    "VALUES (?,?,?,?,?,?,?,?,?)"
+)
+
+voice_writer = BoundedRowWriter(
+    label="obs-track-voice",
+    insert_sql=_VOICE_INSERT_SQL,
+    batch_size=100,
+    db_domain="insight",
+    maxsize=1000,
+    thread_name="obs-track-voice-writer",
     uuid_id=True,
 )
 
@@ -65,6 +82,7 @@ def _cache_put(cache, key, value) -> None:
 
 def start_writer() -> None:
     writer.start()
+    voice_writer.start()
 
 
 def local_day(ts_ms: int) -> str:
@@ -165,6 +183,19 @@ def build_row(evt: dict, meta: dict, *, user_id: str = "", org_id: str = "",
     )
 
 
+def build_voice_row(item: dict, *, now_ms: int, folded: bool) -> tuple:
+    return (
+        item["app_id"],
+        item["kind"],
+        item["text"],
+        privacy.device_ref(item.get("install_id", "")),
+        item.get("repo_ref", "")[:256],
+        1 if folded else 0,
+        int(now_ms),
+        int(now_ms),
+    )
+
+
 def record_rejects(day: str, pairs: list[tuple[str, str]]) -> None:
     if not pairs:
         return
@@ -214,20 +245,54 @@ def audit(event_type: str, *, actor_user_id: str = "", app_id: str = "",
 
 # ── B2 C5-1: cleanup retention/batch — <undecided> placeholder ──
 # <undecided: 需真实清理批量性能/保留窗口测量，env 可覆盖>
-def cleanup(days: int = RETENTION_DAYS, batch: int = 5000) -> int:
-    cutoff = (datetime.now(CST) - timedelta(days=int(days))).strftime("%Y-%m-%d")
+def cleanup_voice(days: int = VOICE_RETENTION_DAYS, batch: int = 5000) -> int:
+    _now = datetime.now(CST)
+    cutoff_ms = int((_now - timedelta(days=int(days))).timestamp() * 1000)
     removed = 0
     try:
         with cursor_for("insight", write=True) as c:
-            for table, col in ((ddl.TABLE_EVENT, "day"), (ddl.TABLE_REJECT, "day"),
-                               (ddl.TABLE_AUDIT, "created_at")):
+            while True:
+                cur = c.execute(
+                    f"DELETE FROM {ddl.TABLE_VOICE} WHERE received_at < ? "
+                    f"LIMIT {int(batch)}" if _mysql() else
+                    f"DELETE FROM {ddl.TABLE_VOICE} WHERE rowid IN "
+                    f"(SELECT rowid FROM {ddl.TABLE_VOICE} WHERE received_at < ? "
+                    f"LIMIT {int(batch)})",
+                    (cutoff_ms,),
+                )
+                n = int(getattr(cur, "rowcount", 0) or 0)
+                removed += n
+                if n < int(batch):
+                    break
+    except Exception as e:
+        log.warning(f"obs-track: 声音表过期清理失败: {e}")
+        return removed
+    if removed:
+        log.info(f"obs-track: 清理声音表保留 {days} 天的过期数据 {removed} 行")
+    return removed
+
+
+def cleanup(days: int = RETENTION_DAYS, batch: int = 5000) -> int:
+    _now = datetime.now(CST)
+    cutoff = (_now - timedelta(days=int(days))).strftime("%Y-%m-%d")
+    voice_days = min(int(days), VOICE_RETENTION_DAYS)
+    cutoff_ms = int((_now - timedelta(days=voice_days)).timestamp() * 1000)
+    removed = 0
+    try:
+        with cursor_for("insight", write=True) as c:
+            for table, col, cut in (
+                (ddl.TABLE_EVENT, "day", cutoff),
+                (ddl.TABLE_REJECT, "day", cutoff),
+                (ddl.TABLE_AUDIT, "created_at", cutoff),
+                (ddl.TABLE_VOICE, "received_at", cutoff_ms),
+            ):
                 while True:
                     cur = c.execute(
                         f"DELETE FROM {table} WHERE {col} < ? "
                         f"ORDER BY {col} LIMIT {int(batch)}" if _mysql() else
                         f"DELETE FROM {table} WHERE rowid IN "
                         f"(SELECT rowid FROM {table} WHERE {col} < ? LIMIT {int(batch)})",
-                        (cutoff,),
+                        (cut,),
                     )
                     n = int(getattr(cur, "rowcount", 0) or 0)
                     removed += n
@@ -237,7 +302,7 @@ def cleanup(days: int = RETENTION_DAYS, batch: int = 5000) -> int:
         log.warning(f"obs-track: 过期清理失败: {e}")
         return removed
     if removed:
-        log.info(f"obs-track: 清理 {cutoff} 之前的数据 {removed} 行（保留 {days} 天）")
+        log.info(f"obs-track: 清理 {cutoff} 之前的数据 {removed} 行（保留 {days} 天；声音表保留 {voice_days} 天）")
     return removed
 
 
@@ -263,5 +328,6 @@ def maybe_cleanup(interval: int = CLEANUP_INTERVAL_SEC, days: int = RETENTION_DA
 
 
 def stats() -> dict:
-    return {**writer.stats(), "dim_errors": dict(_dim_errors),
+    return {**writer.stats(), "voice": voice_writer.stats(),
+            "dim_errors": dict(_dim_errors),
             "dim_cache": {"repo": len(_repo_cache), "node": len(_node_cache)}}
