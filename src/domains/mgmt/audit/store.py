@@ -132,7 +132,10 @@ def ensure_schema(conn, dialect: str = "sqlite") -> list[str]:
                 if not _is_duplicate(exc):
                     raise
         if dialect == "mysql":
-            cur.execute(f"CREATE OR REPLACE VIEW {_ADMIN_VIEW} AS {_ADMIN_VIEW_SQL}")
+            cur.execute("SELECT 1 FROM information_schema.views "
+                        "WHERE table_schema=DATABASE() AND table_name=?", (_ADMIN_VIEW,))
+            if cur.fetchone() is None:
+                cur.execute(f"CREATE VIEW {_ADMIN_VIEW} AS {_ADMIN_VIEW_SQL}")
         else:
             cur.execute(f"CREATE VIEW IF NOT EXISTS {_ADMIN_VIEW} AS {_ADMIN_VIEW_SQL}")
         conn.commit()
