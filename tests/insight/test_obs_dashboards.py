@@ -794,3 +794,34 @@ class TestTaskEventsAuthMatrix:
         assert cfg.poll_seconds == 0.5
         assert cfg.idle_close_minutes == 2.0
         assert cfg.max_stream_minutes == 3.0
+
+def test_list_dashboards_chunks_visible_repo_keys_and_dedupes(monkeypatch, mem_db):
+    """>400 visible repo keys cross SQL chunk boundary; all repo boards visible once."""
+    from src.domains.insight.observability import dashboard_store as ds
+    visible = {f"gitcode:org{i}/repo" for i in range(450)}
+    monkeypatch.setattr(ds, "_visible_repo_keys", lambda u: set(visible))
+    insert_sql = (
+        "INSERT INTO grape_t_obs_dashboard_layouts "
+        "(id, owner_user_id, repo_key, layout_json, schema_version, is_default, name, "
+        " created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?, '', '')"
+    )
+    rows = [
+        ("personal-1", USER["id"], "", json.dumps(VALID_LAYOUT), 0, "personal"),
+        ("default-1", "other", "", json.dumps(VALID_LAYOUT), 1, "default"),
+        ("repo-first", "other", "gitcode:org0/repo", json.dumps(VALID_LAYOUT), 0, "repo-0"),
+        ("repo-chunk-edge", "other", "gitcode:org399/repo", json.dumps(VALID_LAYOUT), 0, "repo-399"),
+        ("repo-next-chunk", "other", "gitcode:org400/repo", json.dumps(VALID_LAYOUT), 0, "repo-400"),
+        ("repo-last", "other", "gitcode:org449/repo", json.dumps(VALID_LAYOUT), 0, "repo-449"),
+        ("repo-not-visible", "other", "gitcode:org999/repo", json.dumps(VALID_LAYOUT), 0, "hidden"),
+    ]
+    for row in rows:
+        mem_db.execute(insert_sql, row)
+    mem_db.commit()
+    got = ds.list_dashboards(USER)
+    ids = [d["id"] for d in got]
+    assert len(ids) == len(set(ids)), f"duplicate boards across chunks: {ids}"
+    for expected in ("personal-1", "default-1", "repo-first", "repo-chunk-edge",
+                     "repo-next-chunk", "repo-last"):
+        assert expected in ids
+    assert "repo-not-visible" not in ids
+
