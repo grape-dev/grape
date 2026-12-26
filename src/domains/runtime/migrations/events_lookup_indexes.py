@@ -14,8 +14,6 @@ TABLE = "events"
 INDEX_REPO_ISSUE_AGENT_STATUS = "idx_events_repo_issue_agent_status"
 INDEX_CREATED_AT = "idx_events_created_at"
 
-# MySQL 侧显式带前缀长度：三库拓扑下迁移走 db_registry 的兼容游标，
-# mysql_compat「TEXT 建索引自动补 (191)」的特判不生效，不带前缀会 1170。
 _DDL_SQLITE = {
     INDEX_REPO_ISSUE_AGENT_STATUS: (
         "CREATE INDEX IF NOT EXISTS idx_events_repo_issue_agent_status "
@@ -65,7 +63,7 @@ def _ensure_index(index_name: str) -> None:
             ddl = (_DDL_MYSQL if _mysql_backend() else _DDL_SQLITE)[index_name]
             try:
                 c.execute(ddl)
-            except Exception as e:  # noqa: BLE001 - 并发已建（1061）等价幂等
+            except Exception as e:
                 if "1061" in str(e) or "already exists" in str(e).lower():
                     log.info(f"{index_name} 已存在（1061），视为建成")
                 else:

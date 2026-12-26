@@ -211,7 +211,6 @@ def main(argv):
     if err:
         print(f"[check-destructive-ddl] FAIL：{err}")
         return 2
-    # 回显实际使用的 base、来源与 diff 变更集提交数：基线取错时 review 侧一眼可辨（#6575）
     count = _commit_count(base)
     print(f"[check-destructive-ddl] INFO：diff 基线 base={base}（来源 {source}），"
           f"base...HEAD 变更集提交数={count if count >= 0 else '不可计算'}")

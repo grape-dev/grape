@@ -30,9 +30,6 @@ __all__ = [
     "to_test_evidence",
 ]
 
-#: 始终必跑守卫集（不受域收敛影响）。旧入口 DOMAINS=arch contracts kernel insight api
-#: mgmt runtime 的 7 域清单**不是**全覆盖依据——architecture/engine_contract/
-#: sandbox_contract/scripts 目录与根级守卫必须在此逐项在场，缺一即降低约束面。
 ALWAYS_GUARD_PYTEST_TARGETS: tuple[str, ...] = (
     "tests/arch",
     "tests/contracts",
@@ -45,17 +42,12 @@ ALWAYS_GUARD_PYTEST_TARGETS: tuple[str, ...] = (
     "tests/test_issue_2085_contract_guard_alert.py",
 )
 
-#: make lint 原样调用（含 7 个守卫 pytest、F811/异步阻塞/db_lock ratchet、
-#: arch ratchet 基线校验等全部守卫项）——增量入口不得拆减。
 GATE_LINT_COMMAND = "make lint"
 
 UNCOVERED_ANNOTATION = "未覆盖域，存在漏检可能"
 
-#: 全量业务回退时未映射路径仍存于 uncovered_paths，必须说明其已被回退覆盖，
-#: 否则「有未覆盖路径却不标注」与安全子集回落语义不一致。
 FULL_FALLBACK_ANNOTATION = "未映射路径已由全量业务回退覆盖（--full-business-fallback）"
 
-#: 变更路径前缀 → 业务域（tests/ 目录）。tests/<domain> 同域收敛也走这张表的反查。
 _PATH_DOMAIN_RULES: tuple[tuple[str, str], ...] = (
     ("src/domains/mgmt/", "tests/mgmt"),
     ("src/domains/runtime/", "tests/runtime"),
@@ -70,14 +62,10 @@ _PATH_DOMAIN_RULES: tuple[tuple[str, str], ...] = (
     ("tests/api/", "tests/api"),
 )
 
-#: 构建/工具链变更 → tests/scripts + lint + 全量守卫集（守卫集已含 tests/scripts 与
-#: lint，映射命中即可，不属「未覆盖」）。
 _TOOLING_PATHS = frozenset({"Makefile", "pyproject.toml", "pytest.ini"})
 
-#: deploy 变更追加的部署契约守卫（并入守卫集，不属业务域收敛）。
 _DEPLOY_CONTRACT_GUARD = "tests/contracts/test_deploy_contract.py"
 
-#: 前端/静态资源后缀——命中即触发 make test-js。
 _STATIC_ASSET_SUFFIXES = (".js", ".css", ".html")
 
 _TESTJS_TRIGGERS = ("tests/js/", "tests/api/js/")
@@ -135,7 +123,7 @@ def _map_one(path: str) -> PathMapping:
     """单条变更路径 → 域映射结论（PathMapping，见字段）。"""
     if any(path == target or path.startswith(target + "/")
            for target in ALWAYS_GUARD_PYTEST_TARGETS):
-        return PathMapping([])          # 守卫集自身目录/文件——守卫集已含，不属「未覆盖」
+        return PathMapping([])
     if path.startswith("deploy/"):
         return PathMapping(["tests/deploy"], deploy_preflight=True)
     if path in _TOOLING_PATHS or path.startswith("scripts/"):
@@ -143,17 +131,15 @@ def _map_one(path: str) -> PathMapping:
     if path.startswith(_TESTJS_TRIGGERS):
         return PathMapping([], test_js=True)
     if path.startswith("src/api/") and path.endswith(_STATIC_ASSET_SUFFIXES):
-        return PathMapping(["tests/api"], test_js=True)  # 域命中 + 静态资源触发 test-js
+        return PathMapping(["tests/api"], test_js=True)
     for prefix, domain in _PATH_DOMAIN_RULES:
         if path.startswith(prefix):
             return PathMapping([domain])
     if path.startswith("src/domains/contracts/"):
-        return PathMapping([])          # 守卫集已含 tests/contracts
+        return PathMapping([])
     if _is_test_module(path):
-        # 域目录外的测试文件（根级 45 个 test_*.py、tests/e2e 等）自身即最小执行目标：
-        # 相对 make test 全量只收敛到自身，不产生「变更了却完全不执行」的静默面。
         return PathMapping([], self_test_targets=[path])
-    return PathMapping([], uncovered=True)  # 无映射（docs/、configs/、共享支撑文件）
+    return PathMapping([], uncovered=True)
 
 
 _FULL_BUSINESS_DOMAINS = (
@@ -195,7 +181,6 @@ def plan_gate(changed_paths: Iterable[str] | None, *,
             self_targets.extend(mapping.self_test_targets)
             plan.coverage_map[path] = "自身执行"
         else:
-            # 标注必须说出真实执行路径（test-js / preflight 不是守卫集）
             labels = list(mapping.domains)
             if mapping.test_js:
                 labels.append("test-js")
@@ -242,7 +227,6 @@ def build_gate_commands(plan: GatePlan) -> list[str]:
     return commands
 
 
-#: SIGKILL 面：直接负值（-9）与 shell=True 下 make/pytest 返回的 128+9=137（及 -137）。
 _OOM_SIGKILL_RCS = frozenset({-9, 137, -137})
 
 

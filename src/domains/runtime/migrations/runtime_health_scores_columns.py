@@ -37,7 +37,6 @@ from __future__ import annotations
 
 TABLE = "runtime_health_scores"
 
-#: (列名, 列定义) —— 与 read_score SELECT / _persist_score INSERT 的字段一一对应。
 COLUMNS = (
     ("failed_tasks_effective", "INTEGER NOT NULL DEFAULT 0"),
     ("last_failure_at", "VARCHAR(64) NOT NULL DEFAULT ''"),

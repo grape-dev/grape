@@ -213,12 +213,6 @@ fi
 # cryptography/config chain. Same list as install-worker.sh WORKER_DEPS to keep the
 # venv compatible with the whole shipped src closure (offline wheels first, then online).
 # Interpretation priority: bundled interpreter (python-<arch>/ shipped in the package,
-# unzipped in step 2) -> system python3.13/3.12/python3, newest first, bare python3 last.
-# Same reasoning as install-worker.sh (#515, bundled-first-2026-11-20) and the same
-# ordered probe as install-worker.sh pick_python (tests/kernel/test_install_scripts_python_sync.py
-# guards the two against drift): the bundled wheels are built for the bundled interpreter
-# (cp312), so anything below the 3.12 baseline either misses the gate or fails the offline
-# install on ABI mismatch.
 _pick_bundled_python() {
   for _cand in "$INSTALL_DIR/python-$TARGET_ARCH/bin/python3" "$INSTALL_DIR/python/bin/python3"; do
     if [ -x "$_cand" ] && "$_cand" --version >/dev/null 2>&1; then

@@ -201,7 +201,6 @@ def get_installed_plugins(repo_key: str = "", runtime_id: int = 0,
     hidden = _hidden_plugin_names(repo_key, user_id)
     filters_ok = disabled is not None and hidden is not None
     if not filters_ok:
-        # Issue #6605：降级告警每进程每原因一次（原逐请求 WARNING 在缺列场景刷屏）
         _registry_only_warn_once("filters",
                                   f"repo={repo_key or '-'}, user={user_id or '-'}, "
                                   f"disabled={'none' if disabled is None else 'ok'}, "
@@ -571,19 +570,6 @@ def collect_plugin_capabilities(repo_key: str = "", runtime_id: int = 0,
     return list(merged)
 
 
-# ── Issue #6605：grape_t_plugin_registry 可见性契约列守卫 ─────────────────────
-# 生产根因：非 owner 库只有跨域视图（建视图时刻的列快照）或没有视图，scope/owner_id
-# （迁移 202612040006）不在位 → visibility_sql 的每条读取都 1054 → except 吞掉 →
-# registry-only 降级 + 逐请求 WARNING 刷屏。守卫口径：
-#   · 每进程探测一次（列在位与否在进程生命周期内不变，修复需重启，见部署顺序）；
-#   · 缺列：一条 ERROR（表/缺列/期望迁移版本/修复命令），三个读函数不再发 SQL——
-#     disabled/hidden 返回 None（fail-closed，复用既有 registry-only 降级链），
-#     registry 返回 []；
-#   · 探测走 schema_probe 双方言（MySQL 查 information_schema，视图列也在其中；
-#     sqlite 走 PRAGMA）。探测失败口径不对称是有意的：column_exists 自身失败
-#     按缺列（fail-closed，守住安全过滤）；外层组装失败按在位（fail-open，
-#     守卫故障不拦读取）——与 token_resolver 侧「凭据读取保可用」的 fail-open
-#     互补：安全过滤宁可误降级，凭据读取宁可多试一次。
 _REGISTRY_SCOPE_COLUMNS = ("scope", "owner_id")
 _REGISTRY_SCOPE_MIGRATION = "202612040006"
 _REGISTRY_SCOPE_REMEDIATION = (
@@ -592,7 +578,6 @@ _REGISTRY_SCOPE_REMEDIATION = (
     "（scripts/view_create_missing_allowlist.txt 已登记 grape_t_plugin_registry），"
     "再重启进程")
 _registry_scope_state: "bool | None" = None
-#: registry-only 降级已告警的原因（每进程每原因一次，请求增加不新增告警）。
 _REGISTRY_ONLY_WARNED: set = set()
 
 
@@ -626,7 +611,7 @@ def _registry_scope_columns_present() -> bool:
         c = db.cursor()
         missing = [col for col in _REGISTRY_SCOPE_COLUMNS
                    if not column_exists(c, "grape_t_plugin_registry", col)]
-    except Exception as _e:  # noqa: BLE001 - 守卫自身故障不拦读取（保持原行为）
+    except Exception as _e:
         log.warning(f"plugin_state: registry scope probe failed: {_e}")
         missing = []
     if missing:

@@ -9,7 +9,6 @@ __all__ = ["GRAPE_CLI_MIN_VERSION", "GRAPE_CLI_ISSUE_ID_INTERCEPT_VERSION", "MIN
            "parse_version", "version_below", "format_version", "intercept_floor",
            "issue_id_intercept_hint", "python_floor_hint", "probe_cli_version", "check"]
 
-# 工具链告警固定关键字：安装/启动/镜像三处共用，便于日志 grep（Issue #7034）。
 WARN_TOOLCHAIN = "WARN toolchain:"
 
 

@@ -139,11 +139,9 @@ def __getattr__(name):
 def _pymysql_connect(**kwargs):
     conn = pymysql.connect(**kwargs)
     _enable_tcp_keepalive(conn)
-    # 服务端版本决定 TEXT 默认值的表达形态（见 text_default_mode）：池里每条连接都会
-    # 走这里，所以迁移/建表任何入口都拿得到真实版本，不依赖调用方先探测。
     try:
         set_server_version(conn.get_server_info())
-    except Exception as e:  # noqa: BLE001 - 版本读不到时保留现代默认形态
+    except Exception as e:
         log.debug(f"mysql_compat: read server version failed: {e}")
     return conn
 

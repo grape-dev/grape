@@ -16,21 +16,12 @@ DENY_REASONS = ("cross_account", "cross_runtime", "task_not_found", "credential_
 DENIED_METRIC = "grape_runtime_task_access_denied_total"
 LEGACY_METRIC = "grape_runtime_task_access_legacy_runtime_total"
 
-#: 拒绝日志聚合口径（Issue #5291）。洪水形态是陈旧任务指针的紧循环重试：同一
-#: (task_id, credential_id, reason) 在数分钟内被拒上万次（实测 21–75 条/秒持续 6
-#: 分钟），ops 错误日志只展示日志尾部，逐条 1:1 落盘会让单任务把其它告警挤出可见
-#: 窗口。故窗内只落首条原文，其余折叠成计数，收尾行带累计次数，取证字段不丢失。
 DENY_LOG_WINDOW_SEC = 60.0
-#: 聚合状态上限。键里的 task_id 来自请求（调用方可控），不封顶会随任务量放大内存。
 DENY_LOG_MAX_KEYS = 1024
-#: 单键计数达此值即提前收口一条聚合行，长洪水不必等窗口结束才显形。
 DENY_LOG_FLUSH_COUNT = 1000
 
 _LOCK = threading.Lock()
 _INSTALLS: list[dict] = []
-#: (task_id, credential_id, reason) → 当前窗口状态：start（monotonic 窗口起点）、
-#: count（窗内拒绝次数，含已输出的首条）、first/last（窗内首末拒绝时间）、
-#: touch（最近触达时刻，供 LRU 淘汰）。
 _DENY_LOG: dict[tuple[str, int, str], dict] = {}
 
 

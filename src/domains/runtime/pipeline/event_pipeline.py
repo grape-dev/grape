@@ -3001,10 +3001,6 @@ def _inject_baseline_resolution_env(env_extra: dict, evt: dict, repo_key: str,
             _resolution.get("target_base_sha_error") or "-")
 
 
-# Issue #5317 / #7034：qa 与 coding 任务执行的仓库脚本（如 `scripts/check-all.sh`）按
-# `GRAPE_PYTHON` → 部署 venv → 仓内 `.venv` → `$HOME/grape/.venv` → `python3` 挑选可
-# `import fastapi` 的解释器。会话默认 python3 可能低于仓库要求的 3.12，缺依赖/版本不符时会把
-# 环境问题误判成代码回归，故派发 qa/coding 任务时显式注入部署 venv 解释器路径。
 DEFAULT_TASK_PYTHON = "/opt/grape/.venv/bin/python"
 
 
@@ -11347,10 +11343,6 @@ def _vcs_get_issue(repo_key: str, num: str, client=None, timeout: float = 30.0) 
             except Exception:
                 pass
             return ("missing", {})
-        # 401/403 等同为不可自愈的归属/权限错配，仍按「未知」返回（调用方 fail-open）。
-        # 403 只说明这一方凭据没有权限，不构成「仓库不存在」的事实：先由 /repos 探测
-        # 确认仓库确实不存在才写仓级不可达台账，此后同仓读在熔断层短路（0 上游）；
-        # 探测不确定则只落调用方级 1h 键退避。归档特征只进告警文案。
         _code = d.get("status_code") if isinstance(d, dict) else None
         _text = ""
         if isinstance(d, dict):
@@ -11358,7 +11350,7 @@ def _vcs_get_issue(repo_key: str, num: str, client=None, timeout: float = 30.0) 
         try:
             from src.kernel import repo_archive as _archive
             _archive_reason = _archive.classify(_code, _text) if _text else ""
-        except Exception:  # noqa: BLE001 - 分类失败按无归档特征处理
+        except Exception:
             _archive_reason = ""
         try:
             if _breaker.is_permanent_status(_code):

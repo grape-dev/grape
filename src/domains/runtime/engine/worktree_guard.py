@@ -663,9 +663,6 @@ _SNAPSHOT_EXCLUDE_SUFFIXES = (".pyc", ".pyo", ".so", ".o", ".class")
 _ARCHIVE_KEEP_DEFAULT = 10
 _SNAPSHOT_NAME_RE = re.compile(r"^\d{8}T\d{6}Z-[0-9a-f]+$")
 
-# 单仓 archive 总量基线；有效阈值再与所在盘可用空间的 _ARCHIVE_MAX_FREE_RATIO
-# 取小，使小盘机器自动收紧。SWEEPER_BUNDLE_MAX_BYTES 设置时替换该基线（仍受可用
-# 空间比例约束），与 sweeper 复用同一开关。
 _ARCHIVE_MAX_DEFAULT_BYTES = 1024 * 1024 * 1024
 _ARCHIVE_MAX_FREE_RATIO = 0.05
 
@@ -1133,7 +1130,7 @@ def _prune_archive_snapshots_stats(issue_archive_dir: str) -> dict:
             shutil.rmtree(path, ignore_errors=True)
             stats["dirs"] += 1
             stats["bytes"] += size
-        except Exception as e:  # noqa: BLE001 - 清理失败不影响归档主流程
+        except Exception as e:
             stats["failed"] += 1
             log.warning(f"worktree reset guard: prune snapshot failed {path}: {e}")
     if stats["dirs"]:

@@ -139,10 +139,8 @@ def table_columns_probe(c, table: str) -> "tuple[set[str], str]":
     try:
         rows = None
         try:
-            # PRAGMA 成功（含空行集）即权威结果：空 = 表不存在（sqlite/兼容层均如此），
-            # 不得因空而回退 information_schema——sqlite 上会把「缺表」误报成探测失败。
             rows = c.execute(f"PRAGMA table_info({table})").fetchall()
-        except Exception:  # noqa: BLE001 - 裸 MySQL 游标无 PRAGMA（1064），走回退
+        except Exception:
             rows = None
         if rows is not None:
             return {str(r[1]) for r in (rows or [])}, ""
@@ -150,7 +148,7 @@ def table_columns_probe(c, table: str) -> "tuple[set[str], str]":
             "SELECT COLUMN_NAME FROM information_schema.columns "
             f"WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='{table}'").fetchall() or []
         return {str(r[0]) for r in rows}, ""
-    except Exception as e:  # noqa: BLE001 - 探测失败显式上报
+    except Exception as e:
         return set(), str(e)
 
 
@@ -158,7 +156,6 @@ def table_exists(c, table: str) -> bool:
     return bool(table_info_rows(c, table))
 
 
-# 列定义行里的默认值声明：`col  <TYPE...>  ... DEFAULT <...>`（约束行无此形态）
 _DECLARED_DEFAULT_RE = re.compile(r"^\s*([`\"\w]+)\s+\w[\w()]*.*?\bDEFAULT\b", re.I)
 
 

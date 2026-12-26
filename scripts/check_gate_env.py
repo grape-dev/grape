@@ -32,7 +32,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-#: 门禁直接依赖的工具链：import 名 →（发行名，用途）。用途写进清单，缺项时读者不必回查 Makefile。
 GATE_TOOLCHAIN = (
     ("pytest", "pytest", "make test / make lint 的 pytest 段"),
     ("pytest_asyncio", "pytest-asyncio", "pytest.ini asyncio_mode = auto"),
@@ -40,7 +39,6 @@ GATE_TOOLCHAIN = (
     ("ruff", "ruff", "scripts/check_f811.py 的 F811 门禁"),
 )
 
-#: 门禁前置导入检查：lint / test 都复用这一探测，不再各自重复 `import src.api.main`。
 APP_IMPORT = "src.api.main"
 
 MISSING_EXIT = 3
@@ -208,7 +206,6 @@ def _print_human(report: dict) -> None:
         print(f"导入链失败（非环境缺失）：import {APP_IMPORT} 在本机崩了，归 PR 代码，"
               "不是环境缺包")
         print(f"  错误={report['import_error']}")
-    # 依赖齐全时静默：不向门禁输出添噪声
 
 
 def main(argv: list[str] | None = None) -> int:

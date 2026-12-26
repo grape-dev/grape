@@ -48,26 +48,16 @@ _WORKSPACE_MISSING_DEGRADE_HINT = (
 ENV_NATIVE_BINARY_TARGETS = "GRAPE_NATIVE_BINARY_TARGETS"
 ENV_NATIVE_ARCH_CHECK_HOME = "GRAPE_NATIVE_ARCH_CHECK_HOME"
 
-# ===================== Issue #7697：Android 构建任务的工具链快失败 =====================
-# 容器入口的预检只写一行告警：缺工具链不是启动阻断条件。真正被浪费的是构建阶段——
-# 缺分发包/SDK 时 gradlew 要么从公网拉包、要么跑满构建超时，任务白占着执行池若干分钟
-# 才记 BLOCKED。判定只走 scripts/check_gradle_android_env.py 的退出码，本模块不复制
-# 它的判据（工具链口径只在那个脚本里变化）。
 ANDROID_TOOLCHAIN_CHECKER = "scripts/check_gradle_android_env.py"
 ANDROID_GRADLE_BUILD_FILES = (
     "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts")
-# Android 插件声明即「需要 SDK」的判据：普通 JVM Gradle 工程同样要 JDK 与分发包，
-# 但不需要 android-<sdk>/build-tools，按「是 Gradle 工程」一律要求会把它们全部拦掉。
 ANDROID_GRADLE_PLUGINS = (
     "com.android.application", "com.android.library", "com.android.test",
     "com.android.dynamic-feature")
-# 模块常见于根目录下一层（settings.gradle 的 include），再深一层覆盖嵌套模块。
 ANDROID_PROJECT_SCAN_DEPTH = 2
 ANDROID_PROJECT_SKIP_DIRS = ("build", "node_modules")
 ANDROID_BUILD_FILE_READ_LIMIT = 256 * 1024
 ANDROID_TOOLCHAIN_CHECK_TIMEOUT = 30.0
-# 插件也可经版本目录别名声明（alias(libs.plugins.android.application)）：构建脚本里
-# 没有插件 id，只有别名，判据必须落到目录里那条插件定义上。
 ANDROID_VERSION_CATALOG = "gradle/libs.versions.toml"
 ANDROID_VERSION_CATALOG_ALIAS_REF = re.compile(
     r"alias\s*\(\s*libs\s*\.\s*plugins\s*\.([A-Za-z0-9_.]+)\s*\)")
@@ -307,7 +297,6 @@ def _android_checker_path() -> str:
     app_root = str(os.environ.get("GRAPE_APP_ROOT") or "").strip()
     if app_root:
         candidates.append(Path(app_root) / marker)
-    # 源码树里 scripts/ 与本文件所在目录同级：逐级上溯查找，不依赖文件层级深度。
     candidates.extend(parent / marker for parent in Path(__file__).resolve().parents)
     for cand in candidates:
         if cand.is_file():
@@ -443,7 +432,7 @@ def android_toolchain_missing(task: dict, env: dict | None = None, cwd: str = ""
                                   check=False, env={**os.environ, **env})
     try:
         proc = run([sys.executable, checker, "--json"], ANDROID_TOOLCHAIN_CHECK_TIMEOUT)
-    except Exception as exc:  # noqa: BLE001 - 预检自身故障不阻断任务，交给构建阶段暴露
+    except Exception as exc:
         log.warning(f"android toolchain preflight failed to run (skipped, "
                     f"task={task.get('id', '')}): {exc}")
         return ""
@@ -452,7 +441,7 @@ def android_toolchain_missing(task: dict, env: dict | None = None, cwd: str = ""
     detail = {}
     try:
         detail = json.loads(getattr(proc, "stdout", "") or "{}")
-    except Exception:  # noqa: BLE001 - 非 JSON 出参只留原始首行
+    except Exception:
         detail = {}
     component = str(detail.get("component") or "toolchain")
     expected = str(detail.get("expected") or "")
@@ -504,8 +493,6 @@ def validate_workspace_execution_env(task: dict, env: dict | None = None,
     except Exception as _nae:
         log.warning(f"native arch preflight skipped (task={tid}): {_nae}")
 
-    # Issue #7697：Android 构建缺工具链时在此收口（env_missing），不让一次注定超时的
-    # 构建占住执行池；非 Android 工程不产生任何判定。
     _android_missing = android_toolchain_missing(task, env, cwd=cwd)
     if _android_missing:
         missing.append(_android_missing)

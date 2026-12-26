@@ -34,15 +34,11 @@
 #
 # 环境变量：
 #   CODEARTS_WRAPPER                wrapper 路径（默认 ~/.codeartsdoer/installers/codearts）
-#   CODEARTS_INSTALL_DIR            codearts 安装根（默认 $HOME/.codeartsdoer；Issue #6728，
-#                                   路径来源统一 $HOME 或显式配置，不写死用户 home）
 #   CODEARTS_DEFAULT_CLI_DATA       wrapper 默认数据目录（默认 $HOME/.codeartsdoer/cli-data）
 #   CODEARTS_PER_TASK_DATA          =0 时跳过本补丁（回滚开关）
 #
 # 退出码：0 = 已合规 / 已改写 / wrapper 不存在或无需处理；1 = 改写后自检仍未合规。
 #   systemd 侧用 `ExecStartPre=-...` 忽略失败（第三方文件问题不得阻断 worker 启动）。
-# Issue #6728：wrapper target 存在性自检只告警不改变退出码（回滚态同样告警），
-#   与 ExecStartPre=- 的「不阻断」语义一致。
 
 CODEARTS_PER_TASK_DATA_ENV="CODEARTS_PER_TASK_DATA"
 
@@ -113,10 +109,6 @@ _codearts_wrapper_state() {
   echo "$_cws_state"
 }
 
-# wrapper 的可执行引用行（首条 exec 行；shebang 不匹配该模式）：去引号、
-# 展开 $HOME 字面量后判 target 可执行。与 src/domains/runtime/engine/
-# codearts.py::probe_wrapper_target 同口径（ok / missing_target /
-# no_target_line / missing）。输出 "state [target]"。
 _codearts_wrapper_target_state() {
   local _cwt_path="$1"
   local _cwt_line="" _cwt_tok=""
@@ -149,8 +141,6 @@ provision_codearts_cli_data_default() {
   _pcpd_wrapper="$(_codearts_wrapper_path)"
   _pcpd_default_dir="$(_codearts_default_cli_data)"
   _pcpd_literal="$(_codearts_default_cli_data_literal)"
-  # Issue #6728：wrapper target 存在性自检——只告警不改变退出码，回滚开关下
-  # 同样执行（安装完整性与 KERNEL_DATA_DIR 改写无关，告警面不随灰度收窄）。
   _pcpd_target_state="$(_codearts_wrapper_target_state "$_pcpd_wrapper")"
   if [[ "$_pcpd_target_state" == missing_target* ]]; then
     _codearts_provision_log "warning: ENGINE_WRAPPER_TARGET_MISSING wrapper=$_pcpd_wrapper target=${_pcpd_target_state#missing_target }"

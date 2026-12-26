@@ -14,8 +14,6 @@ Environment=GRAPE_PROCESS_ROLE=worker
 Environment=PATH=/opt/grape/.venv/bin:/home/grape/.local/bin:/home/grape/.local/npm-global/bin:/home/grape/.local/share/pnpm:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 Environment=GRAPE_PORT=38083
 Environment=GRAPE_LOCAL_CLAIMER=1
-# Issue #4515：并发上限由宿主机 MemTotal 推导（engine/concurrency.py），
-# 本单元不再固定取值——固定的 20 会盖掉推导，小内存节点照旧 OOM。
 # Issue #3969：停机先摘流排空、启动 readiness 门禁（见同目录 grape-worker-*.sh）
 Environment=GRAPE_DRAIN_FILE=/tmp/grape-worker-draining
 Environment=GRAPE_DRAIN_SECONDS=5

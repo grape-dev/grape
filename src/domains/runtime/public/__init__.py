@@ -2578,7 +2578,6 @@ _READ_QUERIES: dict[str, str] = {
     "agent_tasks_b6b789": "SELECT event_seq, agent_type, skill, runtime_id, repo_key FROM agent_tasks WHERE id=%s LIMIT 1",
     "agent_tasks_6e9804": "SELECT issue_id, repo_key FROM agent_tasks WHERE id=%s LIMIT 1",
     "engine_capabilities_440c87": "SELECT id, tag, priority, enabled, created_at, updated_at FROM engine_capabilities WHERE runtime_id=%s ORDER BY tag",
-    # issue 查 id（mgmt feedback 上下文；ORDER BY id 最小 id 权威口径，Issue #3944）
     "issue_id_by_repo_number": _ISSUE_ID_BY_REPO_NUMBER_SQL_S,
     "repo_im_flags_latest": (
         "SELECT auto_impl_enabled, notify_enabled FROM repo_im_group_binding "
@@ -4191,9 +4190,6 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT device_name, name, vcs_legacy_auth_failures_401,"
         " vcs_legacy_auth_failures_403, last_seen_at"
         " FROM runtime_credentials WHERE status != 'revoked'"),
-    # ── 节点 prompt policy 门禁累计量（insight/observability/node_policy.py）──
-    # 独立指标表 grape_t_node_metrics 按 metric_key 存计数，join 凭据表取 host
-    # 与 last_seen_at（失联陈旧判定）。worker 无 /metrics → 心跳落库是唯一通路。
     "runtime_node_policy_metrics_rows": (
         "SELECT m.credential_id, rc.device_name, rc.name, m.metric_key,"
         " m.metric_value, rc.last_seen_at"
@@ -7318,7 +7314,6 @@ def alerts_task_timeout(fail_cutoff: str, signature: str) -> list[tuple]:
 
 HANDOFF_MISSING_SIGNATURE = "HANDOFF_MISSING"
 
-#: 缺交接已自愈的终态条目（`HANDOFF_RECOVERED`，complete_task 收口时写入；Issue #7026）。
 HANDOFF_RECOVERED_SIGNATURE = "HANDOFF_RECOVERED"
 
 
@@ -7912,8 +7907,6 @@ def serial_pr_block_metrics(scan_limit: int | None = None) -> dict | None:
             continue
         waiting.append((str(repo_key or "").strip(), str(issue_id or "").strip(), _since))
 
-    # 人工放行（Issue #6704）：TTL 内的 (repo, pr) 不计阻塞（也不阻塞后序建 PR）。
-    # 懒建放行表（存量库不跑 _create_tables）；建不出来按「无放行记录」降级，不影响阻塞口径。
     _released = _serial_pr_released_pairs_snapshot()
 
     return evaluate_serial_pr_blocks(
@@ -7921,7 +7914,6 @@ def serial_pr_block_metrics(scan_limit: int | None = None) -> dict | None:
         serial_pr_release_on_timeout(), waiting_issues=waiting, released=_released)
 
 
-#: Issue #6704：放行表是否已在本进程内确保在位（懒建只做一次，之后纯查询）。
 _serial_pr_releases_ready = False
 
 
@@ -7968,7 +7960,7 @@ def serial_pr_manual_release(repo_key: str, pr_number: int, released_by: str = "
                       " (id, repo_key, pr_number, released_by, reason, created_at)"
                       " VALUES (?,?,?,?,?,?)",
                       (_uuid.uuid4().hex, rk, pr, str(released_by or ""), str(reason or ""), now_iso))
-    except Exception as _e:  # noqa: BLE001 - 放行写失败只影响本动作，不抛给路由层之外的链路
+    except Exception as _e:
         log.warning(f"serial_pr_manual_release: write failed repo={rk} pr={pr}: {_e}")
         return {"ok": False, "reason": "write_failed", "blocked_before": before_n}
     after = serial_pr_block_metrics() or {}
@@ -8008,7 +8000,7 @@ def _serial_pr_released_pairs_snapshot() -> set:
             c.execute("SELECT repo_key, pr_number FROM grape_t_serial_pr_releases"
                       " WHERE created_at >= ?", (_dt_cutoff_iso(serial_pr_release_ttl_seconds()),))
             return {(str(r[0] or "").strip(), int(r[1] or 0)) for r in (c.fetchall() or [])}
-    except Exception as _e:  # noqa: BLE001 - 降级为无放行记录，不改变阻塞口径，但不得静默
+    except Exception as _e:
         log.warning(f"serial_pr_released_pairs_snapshot: query failed: {_e}")
         return set()
 

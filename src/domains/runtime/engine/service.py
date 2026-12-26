@@ -5736,7 +5736,6 @@ def _cascade_event_terminal_impl(cursor, event_seq: int, status: str, exit_code:
     if not ignore_backoff and _cascade_in_backoff(event_seq):
         log.debug(f"_cascade_event_terminal: event {event_seq} in failure backoff window, skip")
         return CASCADE_SKIPPED
-    # Issue #4522：同 task 的详写终态提交中 → 级联让位，不写回报丢失补偿。
     if task_id and _cascade.is_detailed_terminal_in_progress(task_id):
         log.info(f"_cascade_event_terminal: skip cascade for event {event_seq} "
                  f"(task {task_id} detailed terminal write in progress, Issue #4522)")
@@ -6587,8 +6586,6 @@ def _update_task_status_once(task_id, status, **kw):
                                      f"(Issue #587 convergence, trigger={_cascade_trigger})")
                 except Exception as _ce:
                     log.warning(f"update_task_status: terminal cascade failed for task {task_id}: {_ce}")
-            # Issue #5166 原子性校验：终态任务必须同时拿到终态事件（或本无事件）。
-            # 事件仍活跃 = 本次级联未成功，除最后一次外整事务回滚后重试。
             if (_event_seq and _event_needs_convergence(c, _event_seq)
                     and not _cascade.is_detailed_terminal_in_progress(task_id)):
                 _retry, _retry_delay, _cascade_lock_deadline = _cascade_retry_decision(
@@ -6850,10 +6847,6 @@ def requeue_task(task_id, force: bool = False, expect_started_at: str | None = N
         c.execute("SELECT runtime_id, status, started_at FROM agent_tasks WHERE id=?",
                   (task_id,))
         row = c.fetchone()
-    # Issue #1071（P3）：活着的任务不回炉。回炉会改写 started_at，而 started_at 就是
-    # worker 的 run_token → 老 worker 紧接着的 complete/fail 立刻被 409 stale 拒收。
-    # 只拦 running（dispatched 从未开始执行，谈不上「活着」）；窗口化见
-    # TASK_ACTIVITY_GUARD_SECONDS，超窗口仍无产出照旧回炉，不留悬空卡死。
     if row and (row[1] or "") == "running" and not force and not session_conflict \
             and task_recently_active(task_id):
         log.info(f"requeue_task skipped: task {task_id} has recent task_messages activity "
@@ -8587,17 +8580,12 @@ def _complete_task_build_errors(state):
             result_validity_error_entry)
         _err_items.append(result_validity_error_entry(
             state.rv_result, (state.task or {}).get("skill") or ""))
-    # errors 是整列替换：先把库里已写的条目读回来合并——交接闸门写下的 HANDOFF_MISSING
-    # 与重派溯源标记 NO_PROGRESS_REQUEUE 都不能被本次结构化错误项挤掉。槽位仍由同一裁剪器约束。
     state.err_kw = {}
     if _err_items:
         from src.domains.runtime.engine.transient_retry import _prune_task_errors
         _prior = _task_errors_json(state.task_id)
         _merged = _prior + [e for e in _err_items if e not in _prior]
         state.err_kw = {"errors": json.dumps(_prune_task_errors(_merged), ensure_ascii=False)}
-    # Issue #6026：账号安全策略拦截 → 终态「需人工处理」(blocked)，不得为 completed；
-    # 事件侧仍按 failed 归档（失败归因通道不变）。
-    # Issue #6405：疑似退化输出同样转 blocked 人工复核；结构损坏/零交付按 failed。
 
 
 def _complete_task_write_terminal(state):
@@ -8615,16 +8603,12 @@ def _complete_task_write_terminal(state):
     update_task_status(state.task_id, _task_terminal_status,
                        exit_code=state.exit_code, result_text=state.result_text or "",
                        usage_json=json.dumps(state.usage or {}), **state.err_kw, **_category_kw)
-    # Issue #7026：缺交接自愈终态标记——唯一收口点。errors 整列写入会覆盖本标记，
-    # 所以只在终态与 errors 都已落库之后追加；仅成功终态（completed）需要判定，
-    # 失败 / blocked / 瞬时重试回队不在此列。
     if _task_terminal_status == "completed" and state.task:
         try:
             from src.domains.runtime.handoff_guard import mark_handoff_recovered
             mark_handoff_recovered(state.task)
-        except Exception as _hr:  # noqa: BLE001 - 标记失败只影响可见性，不阻断收尾
+        except Exception as _hr:
             log.warning(f"complete_task: handoff recovered mark failed task={state.task_id}: {_hr}")
-    # Issue #4023：任务成功完成即打断「同 issue 连续失败」链（下一轮失败重新计数）。
     if state.exit_code == 0 and state.task:
         try:
             _reset_baseline_failure(state.task.get("issue_id"))

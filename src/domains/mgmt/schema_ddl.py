@@ -1174,7 +1174,6 @@ CREATE TABLE IF NOT EXISTS grape_t_org_repo_sync (
 """
 
 INSTALL_HOST_DEFAULT_MAX_INSTANCES = 1
-#: 机器池平台的默认值：DDL 默认值与 routes/install.py 显式 INSERT 共用（单源）。
 INSTALL_HOST_DEFAULT_PLATFORM = "devbox"
 _INSTALL_HOSTS_DDL = f"""
 CREATE TABLE IF NOT EXISTS grape_t_install_hosts (

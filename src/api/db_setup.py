@@ -371,7 +371,6 @@ _NEW_TABLES = [
     ("events", _EVENTS_TABLE_DDL),
     ("grape_t_webhook_inbox", _WEBHOOK_INBOX_DDL),
     ("event_skipped", _EVENT_SKIPPED_DDL),
-    # Issue #6704：串行 PR 人工放行记录（存量库由 runtime public 懒建，_NEW_TABLES 覆盖新装库）
     ("grape_t_serial_pr_releases", _SERIAL_PR_RELEASES_DDL),
     ("engine_capabilities", _ENGINE_CAPABILITIES_DDL),
     ("event_action_filter", _EVENT_ACTION_FILTER_DDL),
@@ -3810,13 +3809,11 @@ def verify_migration_targets(conn=None, domain: Optional[str] = None,
             except Exception as e:
                 failures.append(f"mgmt autopilot 状态列默认值后置校验失败: {e}")
             try:
-                # Issue #6679：202612170001 空转盖章的库不会再跑 fn；这里按源 DDL 对比
-                # 实际列结构，让「NOT NULL 却无默认值」的漂移在启动日志暴露（省略列 INSERT 1364）。
                 from src.domains.mgmt.migrations.install_pool_text_defaults import (
                     verify_install_pool_text_defaults,
                 )
                 verify_install_pool_text_defaults(conn=conn)
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 failures.append(f"mgmt install-pool TEXT 默认值后置校验失败: {e}")
         if dom in ("", "runtime"):
             try:
@@ -4582,13 +4579,6 @@ def _check_index_creation() -> list[str]:
             "remediation: 按同进程 'Create index failed' 日志定位 SQL 并手工重建缺失索引",
             len(failed), ",".join(failed))
     return failed
-# ===== Issue #6605：启动期 schema 契约自检（列级）=====
-# identity 关系自检（#3897）只答「关系在不在」；列级漂移（owner 已迁移、非 owner
-# 视图快照缺列）同样让读路径静默降级（plugin_state 1054→registry-only、RepoBotToken
-# rc miss→legacy 回落）。本自检把契约列漂移在启动那一刻变成可 grep 的 ERROR。
-#: 契约定义：表 →（契约列、期望迁移/盖章版本、探测路由）。via=main = 进程主库
-#: （plugin_state 的读取路径）；via=insight = insight 域路由（token_resolver 的
-#: rc 读取路径，非 owner 库即该路由下的跨域视图）。
 _SCHEMA_CONTRACTS = (
     {"table": "grape_t_plugin_registry", "columns": ("scope", "owner_id"),
      "migration": "202612040006", "via": "main"},
@@ -4631,7 +4621,7 @@ def _check_schema_contracts(column_exists=None, relation_kind=None) -> list:
                 with db_lock:
                     c = db.cursor()
                     _missing = _contract_columns_missing(c, contract, probe_col, probe_rel)
-        except Exception as _e:  # noqa: BLE001 - 自检自身故障只 WARN，不伪装缺列
+        except Exception as _e:
             log.warning(f"schema self-check (contracts) skipped for {table}: {_e}")
             continue
         missing.extend(_missing)

@@ -15,13 +15,10 @@ ENV_MAVEN_SEED_DEPS = "GRAPE_MAVEN_SEED_DEPS"
 ENV_MAVEN_READONLY = "GRAPE_MAVEN_REPO_READONLY"
 ENV_MAVEN_READONLY_REASON = "GRAPE_MAVEN_REPO_READONLY_REASON"
 
-# Issue #6568：JDK 候选探测与 JAVA_HOME 切换支持。
 ENV_JAVA_HOME = "JAVA_HOME"
 ENV_JDK_CANDIDATES = "GRAPE_JAVA_HOME_CANDIDATES"
 ENV_JDK17_HOME = "GRAPE_JDK17_HOME"
 
-# /usr/lib/jvm 是 Debian 系 openjdk 打包的规范安装根（java-17-openjdk-amd64/
-# java-11-openjdk-arm64 等）；单测以模块属性替换注入假根。
 JVM_ROOT = "/usr/lib/jvm"
 
 MAVEN_DIRNAME = ".m2"
@@ -239,7 +236,6 @@ def inject_jdk_env(env: dict, workdir: str) -> dict:
     out["candidates"] = [p for _, p in cands]
     if not cands:
         return out
-    # 高版本在前（17 优先于 11）：门禁场景需要的通常是不低于默认的新版本
     ordered = sorted(cands, key=lambda c: -c[0])
     env[ENV_JDK_CANDIDATES] = os.pathsep.join(p for _, p in ordered)
     for major, path in ordered:

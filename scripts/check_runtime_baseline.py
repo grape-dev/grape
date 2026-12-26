@@ -31,16 +31,13 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from src.kernel.cli_version import (  # noqa: E402
+from src.kernel.cli_version import (
     GRAPE_CLI_MIN_VERSION, MIN_PYTHON, format_version, parse_version, version_below)
 
 PREFIX = "[runtime-baseline]"
 WARN_KEYWORD = "WARN toolchain:"
 
-# 带解释器下限字面量的安装/升级脚本（脚本是单文件 HTTP 下发，无法 import Python 常量，
-# 其字面量由本脚本与 `src/kernel/cli_version.py` 双向对齐）。
 INSTALL_SCRIPTS = ("install-worker.sh", "install-pull.sh")
-# grape CLI 只由 worker 安装脚本装入；pull 引导路径不装 CLI，故只在该脚本上校验字面量。
 GRAPE_WHEEL_INSTALLER = "install-worker.sh"
 
 _SH_FLOOR_RE = re.compile(r'sys\.version_info >= \((\d+),(\d+)\)')
@@ -151,7 +148,7 @@ def _load_guard_hint():
         spec = importlib.util.spec_from_file_location("_runtime_baseline_guard_probe", path)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-    except Exception as e:  # noqa: BLE001 导入失败即闸门失败，错误原文更有用
+    except Exception as e:
         return None, f"{rel}: 加载失败 {e}"
     hint = getattr(mod, "python_floor_hint", None)
     if not callable(hint):

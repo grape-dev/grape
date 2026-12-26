@@ -19,7 +19,6 @@ _DETAIL_COLS: Tuple[str, ...] = ("task_id", "agent_type", "engine_id", "repo_key
 
 MAX_ROWS = 200
 
-#: 明细页大小：单页一次读满即翻页取尽，取数内存与它同阶、与窗口行数无关
 PAGE_ROWS = 5000
 
 def _now() -> datetime:
@@ -154,7 +153,7 @@ def _fetch(start: datetime, end: datetime, repo_keys: Optional[List[str]] = None
     from src.domains.insight import public as insight_public
     from src.domains.runtime import public as runtime_public
     cols = insight_public.USAGE_DETAIL_COLS
-    id_at = cols.index("id")                          # 键集游标列，按列名定位不按位置
+    id_at = cols.index("id")
     lo, hi = _iso(start - timedelta(days=1)), _iso(end + timedelta(days=1))
     page = max(1, int(limit))
     after = 0
@@ -166,19 +165,18 @@ def _fetch(start: datetime, end: datetime, repo_keys: Optional[List[str]] = None
         ids = sorted({str(r.get("task_id") or "") for r in raw} - {""})
         issue_of: Dict[str, Any] = {}
         if ids:
-            # 关联口径：id 与 task_id 字符串形式相等
             issue_of = {str(rid): iid for rid, iid in runtime_public.task_issue_id_rows(ids)}
         for r in raw:
             r["issue_id"] = issue_of.get(str(r.get("task_id") or ""))
             d = _dt(r.get("created_at"))
             if d is None or not (start <= d <= end):
-                continue                              # 精确窗口（不受 CST/方言影响）
+                continue
             if issue_id and str(r.get("issue_id") or "") != str(issue_id):
                 continue
             yield r
         if len(chunk) < page:
             return
-        after = int(chunk[-1][id_at])                 # 末行 id = 下一页游标
+        after = int(chunk[-1][id_at])
 
 
 def _fetch(start: datetime, end: datetime, repo_keys: Optional[List[str]] = None,

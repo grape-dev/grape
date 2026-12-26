@@ -383,8 +383,6 @@ jobs:
           # 显式清单制 CI 无入口会让「回退顶层 prometheus/insight 依赖」不被拦截
           # （PR #3055 QA F1）。同族 codearts 套件并入本步。
           python -m pytest -q tests/runtime/test_issue_6090_codearts_metrics.py
-          # Issue #6728：codearts wrapper target 缺失的可诊断探活 + 部署自检
-          # （三态判定 / dispatch 归类不误伤 / 脚本告警不阻断 / 无 home 硬编码）。
           python -m pytest -q tests/runtime/test_issue_6728_codearts_wrapper_target.py
       - name: Process tree / orphan sweep cleanup regression (issue #6887)
         # PR #3848 QA Required F2：新增的三套回归此前只在本地跑，CI 显式清单制无入口
@@ -411,8 +409,6 @@ jobs:
         # 值写错时 CI 仍绿。与前端缓存棘轮同批纳入本步骤，改了就跑。
         # PR #3173 QA F3：chunk 源指纹棘轮（源变而版本号未抬档必须红）同样只挂
         # check-all.sh，CI 无入口——chunk 输入改了、页面版本号没动时 CI 仍绿。
-        # Issue #6619：__FEATURES__.rum 与 __FARO_ENABLED__ 同源、faro.js 门控回归
-        # 未挂 CI 则回退不变红，与上述 faro 契约用例同批纳入本步骤。
         run: |
           python -m pytest -q tests/api/test_issue_3743_faro_route_contract.py \
                             tests/api/test_issue_6619_faro_rum_gate.py \
@@ -1991,10 +1987,6 @@ jobs:
           python -m pytest -q tests/deploy/test_issue_6618_audit_volume.py
 
       - name: "Worker Gradle 8.13 / Android SDK 35 toolchain wiring (issue #7697)"
-        # 本 workflow 逐文件列举 pytest step、无目录兜底，未登记即 CI 零命中：
-        # 预检的 .ok 判据、安装脚本的 wrapper 缓存目录/hash 口径、build-arg→运行期 ENV、
-        # 以及两个 worker 入口是否真的调用预检，任一处回退（回到「目录 glob 即算可用」、
-        # 用 all.zip 的 hash 配 bin.zip、预检挂在托管惰性短路之后）都会被这里判红。
         run: |
           python -m pytest -q tests/deploy/test_issue_7697_android_toolchain.py
 
@@ -2081,12 +2073,6 @@ jobs:
         run: |
           python scripts/run_runtime_tests.py tests/runtime
       - name: "Worker concurrency derived from host memory (issue #4515)"
-        # 本 workflow 逐文件列举 pytest step、无目录兜底：并发推导边界、旧安装器写死
-        # 的 20 在升级/重装时是否被按内存重推、注册落库（manual 优先、云引擎容量不被
-        # 本机推导值改写）、安装器与引擎模块的槽宽/上限同值、安装器 unit 的 cgroup
-        # 上限与两条节点告警规则——任一回归都只在开发者本机变红，而本单救援的正是
-        # 存量小内存节点。ps1 侧推导在 windows-smoke job 实跑（同一份推导段）；
-        # 升级子进程不携带继承并发值的守卫在 test_worker_auto_upgrade.py（本 job 已登记）。
         run: |
           python -m pytest -q tests/runtime/test_issue_4515_concurrency.py \
                             tests/runtime/test_issue_4515_register_max_concurrent.py \

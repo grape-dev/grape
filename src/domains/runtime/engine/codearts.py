@@ -69,8 +69,6 @@ WRAPPER_STATE_NO_LINE = "no-line"
 WRAPPER_STATE_DEFAULT = "default"
 WRAPPER_STATE_OVERRIDDEN = "unconditional"
 CODEARTS_DATA_DIR_OVERRIDDEN_REASON = "codearts_data_dir_overridden"
-# Issue #6728：wrapper target 存在性三态——PATH 上的 wrapper 指向不存在的安装
-# target 时探活恒 exit=127，须与通用 backend degraded 区分。
 WRAPPER_TARGET_STATE_OK = "ok"
 WRAPPER_TARGET_STATE_MISSING = "missing_target"
 WRAPPER_TARGET_STATE_NO_LINE = "no_target_line"

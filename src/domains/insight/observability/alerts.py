@@ -22,8 +22,6 @@ JOINT_LEDGER_TABLE = "grape_t_obs_incident_issues"
 JOINT_FAMILY_LOOKBACK_SEC = 6 * 3600
 _joint_fallback_last_hour: str = ""
 
-#: Issue #6704：串行 PR 阻塞的年龄分级阈值（小时）——单源常量：种子规则
-#: serial_pr_max_age_24h/72h/168h 的 threshold 与 SERIAL_PR_AGE_TIERS 均由此派生。
 SERIAL_PR_AGE_WARNING_HOURS = 24.0
 SERIAL_PR_AGE_SEVERE_HOURS = 72.0
 SERIAL_PR_AGE_CRITICAL_HOURS = 168.0
@@ -141,10 +139,6 @@ SEED_RULES: List[Dict[str, Any]] = [
                        "可开启 GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT 超时解除串行，或调人工放行端点"
                        "（POST /api/obs/alerts/serial-pr/release）",
     },
-    # Issue #6704：阻塞年龄分级升级——派生指标 serial_pr_max_age_hours（每仓最大阻塞年龄）
-    # 配 24h/72h/7d 三档规则，severity 逐档递增。阻塞年龄在 PR 仍 opened 时单调递增（无抖动），
-    # for_sec=0 即跨界即触发；合入/关闭/人工放行后指标归 0 → 自动 resolved。
-    # threshold 由 SERIAL_PR_AGE_*_HOURS 常量派生，与 SERIAL_PR_AGE_TIERS 单源。
     {
         "name": "serial_pr_max_age_24h", "kind": "metric", "level": "user",
         "metric": "serial_pr_max_age_hours",
@@ -327,8 +321,6 @@ SEED_RULES: List[Dict[str, Any]] = [
     },
 ]
 
-#: Issue #7026 之前的 completed_no_handoff 默认描述。只用于识别还没刷新的存量行：
-#: 与 SEED_RULES 的当前描述逐字不同，运维改过的其它文案不匹配、不覆盖。
 COMPLETED_NO_HANDOFF_LEGACY_DESC = (
     "近 1 小时同仓库有任务自报完成但既没交下一棒、也没挂待审核/待澄清"
     "（平台默认已自动补派下游；计数持续升高说明补派失败或无托管身份，需人工核查）")
@@ -384,10 +376,6 @@ def _event_source(rule: Dict[str, Any]) -> str:
     return "mutation" if str(rule.get("metric") or "").endswith("_mutation") else "monitor"
 
 
-#: Issue #6704：serial_pr_blocked 明细日志去重状态（进程内）：{repo: (阻塞指纹, 年龄档位)}。
-#: 指纹 = (pr_number, reason) 集合；档位 = max_age_hours 落入的年龄分级。指纹与档位都未变的
-#: 轮次不再打印明细（治每 42s 重复刷屏）。求值循环在单一 API 进程内跑；多实例部署时各
-#: 求值进程各打一份（按实例聚合口径），跨进程去重需把指纹落库，见 Spec 开放问题。
 _SERIAL_PR_LOG_STATE: Dict[str, Tuple[frozenset, int]] = {}
 
 
@@ -400,7 +388,6 @@ def _serial_pr_age_tier(max_age_hours: float) -> int:
     return tier
 
 
-#: Issue #6704：串行 PR 家族规则（明细 + 年龄分级三档）——人工放行时一并收口 firing 事件。
 SERIAL_PR_RULE_NAMES = frozenset({
     "serial_pr_blocked", "serial_pr_max_age_24h", "serial_pr_max_age_72h",
     "serial_pr_max_age_168h"})
@@ -492,9 +479,6 @@ def seed_rules() -> int:
                     n += 1
         except Exception as e:
             log.warning(f"obs seed rule legacy migrate failed: {e}")
-        # Issue #7026 迁移：completed_no_handoff 口径从「平台自动补派」改为「原会话续跑自愈」。
-        # seed 只插不改，已部署行仍是旧文案；仅在 description 仍等于旧默认值时刷新，
-        # 运维改过的描述不动（同 5xx 迁移的约定）。
         try:
             c.execute("SELECT id, description FROM obs_alert_rules "
                       "WHERE name='completed_no_handoff'")
@@ -793,7 +777,6 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
     try:
         _serial_metrics = _rt_alerts.serial_pr_block_metrics()
         if _serial_metrics is not None:
-            # Issue #6704：聚合摘要口径——blocked 仓库数 / blocked PR 数 / 最老仓库与其年龄。
             _sum_repos = 0
             _sum_prs = 0
             _oldest_repo = ""

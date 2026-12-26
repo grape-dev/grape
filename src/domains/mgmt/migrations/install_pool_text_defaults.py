@@ -20,15 +20,12 @@ import re
 from src.domains.mgmt.migrations.install_pool_tables import HOSTS_TABLE, RECORDS_TABLE
 from src.domains.mgmt.schema_ddl import _INSTALL_HOSTS_DDL, _INSTALL_RECORDS_DDL
 
-#: TEXT 族列的字面量/数字默认值（括号表达式默认值如 CAST(NOW() AS CHAR) 不在此列：
-#: 它们不经剥除，翻译后仍带默认值）
 _TEXT_DEFAULT_COLUMN_RE = re.compile(
     r"^\s*([`\"\w]+)\s+(?:TEXT|MEDIUMTEXT|LONGTEXT)\b[^,\n]*?\bDEFAULT\s+"
     r"(?:'((?:[^'\\]|\\.)*)'|(-?\d+))",
     re.I | re.M,
 )
 
-#: (表, DDL) —— 两表的默认值按各自 DDL 逐列解析
 TABLE_DDLS = ((HOSTS_TABLE, _INSTALL_HOSTS_DDL), (RECORDS_TABLE, _INSTALL_RECORDS_DDL))
 
 
@@ -77,9 +74,6 @@ def restore_missing_text_defaults(cursor) -> list:
                 f"install-pool TEXT defaults: server cannot hold TEXT defaults "
                 f"({table}.{column} left bare; INSERT must provide the column)")
             continue
-        # MySQL 8.0.46 实测：TEXT 列上 `ALTER COLUMN ... SET DEFAULT (...)` 报 1101，
-        # MODIFY 重述完整定义才生效 —— 类型取 information_schema 的 COLUMN_TYPE 原值，
-        # 只补 DEFAULT，不弱化 NOT NULL。列无字符集修饰，沿用表默认。
         cursor.execute(f"ALTER TABLE {table} MODIFY {column} {col_type} NOT NULL{clause}")
         restored.append(f"{table}.{column}")
     return restored
@@ -96,11 +90,10 @@ def ensure_install_pool_text_defaults() -> None:
         if _own.should_skip(HOSTS_TABLE) or _own.should_skip(RECORDS_TABLE):
             log.info("[DDL_SKIP] install-pool TEXT defaults: owned by mgmt, skipped in this domain")
             return
-    except Exception as _e:  # noqa: BLE001 - ownership list unavailable: treat as own-domain
+    except Exception as _e:
         log.warning(f"table_ownership unavailable, treating install-pool tables as own-domain: {_e}")
 
     if not default_mysql_backend():
-        # SQLite 建表即落默认值，列不可能「有 NOT NULL 却无默认值」，无需回填
         log.info("install-pool TEXT defaults: sqlite backend, nothing to backfill")
         return
 

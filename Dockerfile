@@ -172,12 +172,6 @@ RUN mkdir -p /app/data/community_uploads /home/grape/.config/opencode \
     && chmod 0750 /home/grape \
     && chmod -R 0750 /app/data
 
-# Issue #7697：worker 镜像预置 OpenJDK 17 + Gradle 8.13 分发包 + Android SDK 35。
-# 只有 GRAPE_PROCESS=worker 的镜像装这一层：其余角色不需要 JVM 与 SDK，装了白占体积。
-# 安装脚本失败只告警并落 .install-failed 标记，构建继续；运行期预检据此报 env_missing。
-# 运行用户是 grape（UID 10001），wrapper 缓存与依赖缓存都写在 GRADLE_USER_HOME 下，
-# 因此整棵树改归属；只读根文件的编排必须把 GRADLE_USER_HOME 挂成卷（compose.yaml worker）。
-# 版本口径同时落 ENV：安装层吃 build-arg，运行期预检只读 ENV，只写一半会误报 env_missing。
 ARG GRADLE_VERSION=8.13
 ARG ANDROID_COMPILE_SDK=35
 ARG ANDROID_BUILD_TOOLS=35.0.0

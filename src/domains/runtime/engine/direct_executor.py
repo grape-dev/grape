@@ -84,7 +84,6 @@ def _execute_agent(repo_key: str, seq: int, agent_type: str,
         post_fallback_for_exception(
             e, repo_key, pr_number=_pr_no, token="",
             agent_type=agent_type or "qa", log_prefix="Exec agent: ")
-        # Issue #4522：事件终态先行；详写未确认落库时撤标记，由任务终态级联兜底。
         from src.domains.runtime.event_store import update_event_complete
         from src.domains.runtime.engine.cascade import (
             detailed_terminal_begin, detailed_terminal_end)
@@ -126,7 +125,6 @@ def _execute_agent(repo_key: str, seq: int, agent_type: str,
         log.error(f"Exec agent: [Agent:{agent_type}|repo:{repo_key}] UNHANDLED CRASH: {e}\n{_tb}")
         from datetime import datetime, timezone
         _crash_result = f"执行崩溃：{e}"
-        # Issue #4522：事件终态先行；详写未确认落库时撤标记，由任务终态级联兜底。
         from src.domains.runtime.event_store import update_event_complete
         from src.domains.runtime.engine.cascade import (
             detailed_terminal_begin, detailed_terminal_end)

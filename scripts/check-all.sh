@@ -4,9 +4,6 @@
 # 探测，全不可用时打印装包指引并 exit 1，本脚本据此中止。
 PY="${PY:-$(bash "$(dirname "$0")/grape-python.sh")}" || exit 1
 echo "=== Running all contract checks ==="
-# Issue #7578：依赖清单驱动预检——审查/QA 环境只按声明装包，缺包会让 pytest 在收集阶段
-# ImportError（rc=2）整轮中断，单点缺失掩盖其余用例结果，运维也拿不到「该补哪个包」。
-# 同一条命令顺带守卫 install-worker.sh 的 WORKER_DEPS 未落后于 pyproject [worker] 声明。
 "$PY" scripts/check_declared_deps.py --check-install-scripts || exit 1
 ./scripts/check-shared-versions.sh || exit 1
 "$PY" scripts/check-i18n-keys.py || exit 1
@@ -28,8 +25,6 @@ echo "=== Running all contract checks ==="
 "$PY" scripts/check_change_size.py --warn || exit 1
 "$PY" scripts/check_metric_collectable.py --warn || exit 1
 # Issue #536：危险 DDL 卡点——db_setup.py 新增 DROP/RENAME/MODIFY COLUMN 必须收口
-# Issue #6575：diff 基线取被审 PR 的 base，不得用工位工作分支。来源优先级：
-# 显式 GRAPE_PR_DIFF > pulls get 的 base.sha（缺则 base.ref）> 脚本回退仓库默认分支。
 DDL_BASE="${GRAPE_PR_DIFF:-}"
 DDL_BASE_SOURCE=pr_metadata
 if [ -z "$DDL_BASE" ]; then
@@ -54,9 +49,6 @@ fi
 # （按分支/SHA 核验目标分支是否已实现）。无 grape 环境显式 SKIP 不误报；存在但缺
 # `--sha` 时 FAIL 并输出实际版本与缺失项。可用 GRAPE_CLI_BIN 指定被测二进制。
 "$PY" scripts/check_grape_cli_drift.py || exit 1
-# Issue #7034：预装工具链基线一致性——Python 常量 / 安装与升级脚本（install-worker.sh、
-# install-pull.sh）/ 镜像基镜像 / 随包轮子 / 启动核对的下限必须同源且不低于技能
-# Prerequisites；带下限字面量的新安装入口没登记进闸门也会报未覆盖。
 "$PY" scripts/check_runtime_baseline.py || exit 1
 # Issue #2462 A3：跨域读查询名闭包——代码引用的 lib 函数与命名查询必须都在
 # 目标域 public 模块的注册面内（lib 开关关闭时这类漂移在测试里不可见，

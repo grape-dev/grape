@@ -28,9 +28,6 @@ def is_production_env() -> bool:
     return is_production()
 
 
-# ---------------------------------------------------------------------------
-# 配置加载：configs/email.json > 环境变量 fallback
-# ---------------------------------------------------------------------------
 
 _EMAIL_CONFIG_PATH = os.path.join(CONFIG_DIR, "email.json")
 _email_config_cache = None
@@ -48,7 +45,6 @@ def _load_email_config() -> dict:
         current_mtime = os.path.getmtime(_EMAIL_CONFIG_PATH) if os.path.exists(_EMAIL_CONFIG_PATH) else 0
     except Exception:
         current_mtime = 0
-    # mtime 未变 → 返回缓存
     if _email_config_cache is not None and current_mtime == _email_config_mtime:
         return _email_config_cache
     try:
@@ -84,7 +80,6 @@ def _cfg_nested(section: str, key: str, default: str = "") -> str:
         val = section_data.get(key, "")
         if val:
             return str(val).strip()
-    # 环境变量 fallback: SMTP_{KEY}
     env_key = f"{section.upper()}_{key.upper()}"
     return os.environ.get(env_key, default).strip()
 
@@ -140,9 +135,6 @@ def is_email_configured() -> bool:
     return bool(_smtp_host() or _resend_api_key())
 
 
-# ---------------------------------------------------------------------------
-# 发信结果
-# ---------------------------------------------------------------------------
 
 class SendOutcome:
     """一次发信的结果 + 失败面（Issue #7042）。
@@ -167,15 +159,12 @@ class SendOutcome:
     def __bool__(self) -> bool:
         return self.ok
 
-    def __repr__(self) -> str:  # pragma: no cover - 仅调试输出
+    def __repr__(self) -> str:
         return (f"SendOutcome(ok={self.ok}, provider={self.provider!r}, "
                 f"downstream_status={self.downstream_status}, "
                 f"error_type={self.error_type!r})")
 
 
-# ---------------------------------------------------------------------------
-# 邮件服务
-# ---------------------------------------------------------------------------
 
 class EmailService:
     """邮件发送服务。
@@ -195,7 +184,6 @@ class EmailService:
         3. Resend API
         4. LOG_ONLY（非生产环境）
         """
-        # 1. 固定验证码（非生产环境，最高优先级）
         if not is_production_env():
             dev_code = _dev_verification_code()
             if dev_code and dev_code.isdigit() and len(dev_code) == 6:
@@ -204,21 +192,16 @@ class EmailService:
 
         body = self._build_verification_email(code)
 
-        # 2. SMTP relay
         if _smtp_host():
             return self._send_smtp(to, "您的 Grape 验证码", body)
 
-        # 3. Resend API
         if _resend_api_key():
             return self._send_resend(to, "您的 Grape 验证码", body)
 
-        # 4. LOG_ONLY（非生产环境）
         if not is_production_env():
-            # P2-11: mask 验证码，只显示前 2 位
             log.info(f"[DEV] Verification code for {to} (scene={scene}): {code[:2]}****")
             return SendOutcome(True, provider="log_only")
 
-        # 生产环境无邮件服务
         raise RuntimeError(
             "邮件服务未配置：生产环境必须配置 SMTP_HOST 或 RESEND_API_KEY"
         )
@@ -237,9 +220,6 @@ class EmailService:
 
         raise RuntimeError("邮件服务未配置")
 
-    # ------------------------------------------------------------------
-    # 内部方法
-    # ------------------------------------------------------------------
 
     def _build_verification_email(self, code: str) -> str:
         """构建验证码邮件 HTML。"""
@@ -256,7 +236,6 @@ class EmailService:
 
     def _send_smtp(self, to: str, subject: str, html_body: str) -> SendOutcome:
         """通过 SMTP 中继发送邮件。"""
-        # D46 P1-8: 过滤换行符防邮件头注入
         to = to.replace("\r", "").replace("\n", "")
         subject = subject.replace("\r", "").replace("\n", "")
         host = _smtp_host()
@@ -274,14 +253,12 @@ class EmailService:
             msg["Date"] = formatdate(localtime=True)
 
             if port == 465:
-                # SMTPS (implicit TLS) — D46 P0-2: 始终启用证书校验
                 context = ssl_module.create_default_context()
                 with smtplib.SMTP_SSL(host, port, context=context, timeout=30) as srv:
                     if username:
                         srv.login(username, password)
                     srv.sendmail(from_addr, [to], msg.as_string())
             else:
-                # STARTTLS
                 with smtplib.SMTP(host, port, timeout=30) as srv:
                     srv.ehlo()
                     if use_tls:
@@ -296,8 +273,6 @@ class EmailService:
             return SendOutcome(True, provider="smtp")
 
         except Exception as e:
-            # smtp_code 只有 SMTPResponseException 子类带（如 550 配额/认证拒绝）；
-            # 连接拒绝/超时只有异常类名，按 0 落 downstream_status。
             log.warning(f"SMTP send failed to {to}: {e}")
             return SendOutcome(False, provider="smtp",
                                downstream_status=int(getattr(e, "smtp_code", 0) or 0),
@@ -326,7 +301,6 @@ class EmailService:
                 log.info(f"Resend email sent to {to} (subject={subject})")
                 return SendOutcome(True, provider="resend",
                                    downstream_status=resp.status_code)
-            # 只留状态码：响应原文可能夹带凭据/配额细节，不进日志
             log.warning(f"Resend API error: status={resp.status_code}")
             return SendOutcome(False, provider="resend",
                                downstream_status=resp.status_code)
@@ -335,9 +309,6 @@ class EmailService:
             return SendOutcome(False, provider="resend", error_type=type(e).__name__)
 
 
-# ---------------------------------------------------------------------------
-# 单例
-# ---------------------------------------------------------------------------
 
 _email_service: EmailService | None = None
 
@@ -350,9 +321,6 @@ def get_email_service() -> EmailService:
     return _email_service
 
 
-# ---------------------------------------------------------------------------
-# 开发环境固定验证码
-# ---------------------------------------------------------------------------
 
 def get_dev_verification_code() -> str:
     """获取开发环境固定验证码（非生产环境才返回非空值）。"""
@@ -366,6 +334,5 @@ def is_dev_verification_code(code: str) -> bool:
     dev_code = get_dev_verification_code()
     if not dev_code or len(dev_code) != 6 or not dev_code.isdigit():
         return False
-    # 常量时间比较防时序攻击
     import hmac
     return hmac.compare_digest(code, dev_code)

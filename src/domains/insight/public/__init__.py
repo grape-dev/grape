@@ -157,11 +157,6 @@ def exec_any(name: str, params: tuple = ()) -> int:
 
 
 
-# ── Issue #6605：rc 读路径 schema 守卫（每进程一次探测）─────────────────────────
-# 非 owner 库只有跨域视图（列快照）或没有视图：缺列/缺关系时 RepoBotToken 的 rc
-# 查询必然 miss/报错并逐请求回落 legacy 列。kernel 的 token_resolver 经 tokens
-# 端口调本原语做读前守卫；探测走 kernel 的双方言 table_columns（探列单一入口），
-# 列缺失即「视图快照过期或关系缺失」（关系缺失表现为契约列全缺）。
 _RC_CONTRACT_COLUMNS = ("id", "repo_key", "cred_type", "value")
 _rc_schema_state: "dict | None" = None
 
@@ -192,7 +187,7 @@ def repo_credential_schema_ready() -> dict:
         else:
             missing = [col for col in _RC_CONTRACT_COLUMNS if col not in present]
             state = {"ready": not missing, "missing": missing, "probe_ok": True}
-    except Exception as _e:  # noqa: BLE001 - 探测失败不拦截读路径
+    except Exception as _e:
         state = {"ready": False, "missing": [], "probe_ok": False, "error": str(_e)}
         log.warning(f"insight: rc schema probe failed: {_e}")
     _rc_schema_state = state
@@ -456,14 +451,6 @@ def list_usage_detail_window(start_lo: str, start_hi: str, repo_keys=None, engin
         return list(c.fetchall() or [])
 
 
-# ---------- API 延迟流水（api_latency_log 归 insight）：任意拓扑薄写口 ----------
-#
-# 原实现在 api 的慢请求中间件里直发 `INSERT INTO api_latency_log ...` 到 api 进程主库，
-# 外面裹 `except: pass`。三库拆分后 api 进程库没有该表（视图 0）→ 慢请求指标整体静默丢
-# 失，且丢在 except 里看不出。表归 insight，写口只留本域。
-#
-# 列序与 source 字面量 `'backend'` 与改造前逐字一致（created_at 由列默认值
-# `datetime('now')` 给，原 SQL 也不写这一列）；`?` 占位符，sqlite / MySQL 同一文本。
 
 
 _LATENCY_INSERT_SQL = (

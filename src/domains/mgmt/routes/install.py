@@ -130,7 +130,6 @@ _DETECT_LOCAL_IPS = True
 _PROBE_LOCAL_PORTS = True
 _LAST_PROBES: list = []
 _LAST_DECISION: tuple = ()
-# host -> 最近一次被拒的自报 origin（告警去噪用）
 _LAST_REJECT_WARN: dict = {}
 
 
@@ -221,7 +220,7 @@ def _fallback_base() -> str:
     try:
         from src.domains.mgmt.user.db import get_server_base_url
         raw = (get_server_base_url() or "").strip()
-    except Exception as e:  # noqa: BLE001 - meta 不可读：回落空，决策走 unset
+    except Exception as e:
         log.warning(f"install: meta server_base_url unreadable, fallback empty: "
                     f"{type(e).__name__}: {e}")
         return ""
@@ -265,8 +264,6 @@ def _install_base_decision() -> "tuple[list, str]":
     global _LAST_DECISION
     cfg = _server_config()
     primary_raw = _primary_base(cfg)
-    # 显式配置优先：四个键任一有非空白值就不回落（不把 meta 值合并进白名单，
-    # 否则等于为同一事实维护第二配置源，显式覆盖语义被稀释）。
     explicit = _explicit_base_configured(cfg)
     fallback = "" if explicit else _fallback_base()
     if not primary_raw and fallback:
@@ -302,8 +299,6 @@ def _install_base_decision() -> "tuple[list, str]":
         default = cb or ""
     sig = (primary_raw, kind, tuple(allow), default)
     if kind == "unset":
-        # 空白名单是配置缺陷（自报值必拒、bootstrap 命令为空）：常态可见可诊断，
-        # 不等变化。其余按变化打一条。
         log.warning(f"install: base decision primary={primary_raw!r} kind=unset "
                     f"allowlist={allow} -> default={default!r}; no external base "
                     f"configured (install_host_base_urls / browser_callback_url / "
@@ -557,8 +552,6 @@ def create_install_host(body: InstallHostBody, user: dict = Depends(require_admi
                            f"install_host_base_urls first ({', '.join(_allowed)})"})
         base = _want
     if not base:
-        # 空命令会让前端回退展示裸 token（Issue #6667）：拒绝在铸凭据之前，
-        # 不留孤儿 host/凭据。
         raise HTTPException(status_code=400, detail={
             "code": 400,
             "message": "no external controller base URL configured for the install "
@@ -578,9 +571,6 @@ def create_install_host(body: InstallHostBody, user: dict = Depends(require_admi
         hid = uuid7_str()
         with db_lock:
             c = db.cursor()
-            # 显式给出 NOT NULL TEXT 列的默认值：低版本 MySQL/MariaDB 的翻译层剥除 TEXT
-            # 默认值（见 mysql_compat.text_default_mode 的 strip 形态），省略列会 1364。
-            # 取值与 schema_ddl 两表 DDL 的默认值一致，SQLite/MySQL 行为无差。
             c.execute(
                 "INSERT INTO grape_t_install_hosts "
                 "(id, name, credential_id, max_instances, platform, "
@@ -822,7 +812,6 @@ def install_pending(ctx: dict = Depends(_require_pull_credential),
         c = db.cursor()
         _store, _warn = _resolve_reported(_reported, _allowed)
         if _warn:
-            # claim 每 30s 一轮：同一被拒取值只告警一次，取值变化再告警（定位够用）。
             if _LAST_REJECT_WARN.get(hid) != _reported:
                 log.warning(f"host {hid} {_warn}")
                 _LAST_REJECT_WARN[hid] = _reported

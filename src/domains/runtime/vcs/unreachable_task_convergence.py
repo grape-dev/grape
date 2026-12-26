@@ -23,7 +23,6 @@ from datetime import datetime, timezone
 
 from src.kernel.config import log
 
-#: 任务超时阈值（小时）：低于此值不收敛，避免把刚派发的任务误杀。
 DEFAULT_FAIL_HOURS = 24.0
 
 ENV_FAIL_HOURS = "GRAPE_UNREACHABLE_TASK_FAIL_HOURS"
@@ -105,7 +104,7 @@ def sweep_unreachable_repo_tasks_once(*, now: float | None = None,
         try:
             if not breaker.repo_unreachable(repo_key):
                 continue
-        except Exception as exc:  # noqa: BLE001 - 台账读失败不放行收敛
+        except Exception as exc:
             log.debug(f"unreachable-convergence: ledger read failed for {repo_key}: {exc}")
             continue
         candidates.append((tid, repo_key, issue_id, agent_type, event_seq, status, age))
@@ -138,14 +137,12 @@ def sweep_unreachable_repo_tasks_once(*, now: float | None = None,
                   f"{age:.1f}h，超过 {hours:g}h 阈值，平台收敛为 failed")
         try:
             fail_task(tid, reason, exit_code=-1, error_code="REPO_UNREACHABLE")
-        except Exception as exc:  # noqa: BLE001 - 单任务失败不阻断整轮
+        except Exception as exc:
             log.warning(f"unreachable-convergence: fail_task {tid} failed: {exc}")
             continue
-        # 只有真正进入 failed 的任务才计数并通知：fail_task 对已回队/已取消/已被
-        # 接管的任务早退，此时通知会对外呈现一个并不存在的终态。
         try:
             after = (get_task(tid) or {}).get("status")
-        except Exception as exc:  # noqa: BLE001 - 读回失败按未确认处理
+        except Exception as exc:
             log.warning(f"unreachable-convergence: task {tid} status unverified: {exc}")
             continue
         if after != "failed":
@@ -159,7 +156,7 @@ def sweep_unreachable_repo_tasks_once(*, now: float | None = None,
                                     reason=reason)
             notify_node_failure(repo_key, issue_id, agent_type,
                                 seq=int(event_seq or 0), reason=reason)
-        except Exception as exc:  # noqa: BLE001 - 通知失败不回滚已落终态
+        except Exception as exc:
             log.warning(f"unreachable-convergence: notify {repo_key}/{issue_id} failed: {exc}")
     log.error(
         f"unreachable-convergence: failed {out['failed']} task(s) on unreachable "

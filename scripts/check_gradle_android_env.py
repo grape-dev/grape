@@ -183,7 +183,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         info = diagnose()
-    except Exception as exc:  # 内部错误独立于环境缺失，避免误报为 env_missing
+    except Exception as exc:
         if args.json:
             print(json.dumps({"status": "error", "detail": str(exc)}, ensure_ascii=False))
         else:

@@ -965,7 +965,6 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                             _pr["stderr_tail"] = _redact_text(_pr.get("stderr_tail", ""))
                             if "summary" in _pr:
                                 _pr["summary"] = _redact_text(_pr.get("summary", ""))
-                    # ACP 退出证据落盘（Issue #6743）
                     try:
                         from src.domains.runtime.engine import engine_exit_evidence as _eee
                         _acp_stderr, _acp_tail, _acp_basis = _acp_exit_evidence(data)

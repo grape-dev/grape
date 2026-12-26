@@ -2970,8 +2970,6 @@ function _obsVisibilityHandler() {
 G.window.stopObsAuto = stopAuto
 
 // ═══ 总览 ═══
-// 快照语义：一次成功之后，后续失败只标注 stale 时间，不清空卡片——
-// 刷新瞬间的 null 若直接渲染，卡片会在「有值」和「全 0」之间跳。
 const ovStaleAt = ref('')
 const ovDegraded = computed(() => {
   const d = (ovData.value || {}).degraded
@@ -2986,7 +2984,6 @@ const ovKpiTokens = computed(() =>
   kpiVal(ovKpis.value.tokens, (v) => Number(v).toLocaleString())
 )
 const ovScopeRepos = computed(() => kpiVal((ovScope.value || {}).repos))
-// 图表段 null（后端 degraded）或空数组（窗口内确实没有记录）都画空态，不画空坐标系
 function ovChartEmpty(name) {
   const v = (ovCharts.value || {})[name]
   return v === null || v === undefined || (Array.isArray(v) && !v.length)
@@ -3012,8 +3009,6 @@ function loadOverview() {
       const d = results[0]
       ovLoading.value = false
       if (!d) {
-        // 整份 overview 失败：保留上一份有效快照，只抬 stale 时间；
-        // 一次都没成功过才交给页面级错误边界，避免「有数据的页面」被错误页顶掉。
         ovStaleAt.value = new Date().toLocaleTimeString('zh-CN')
         if (!ovData.value) ovError.value = t('load_failed', { msg: 'overview' })
         return
@@ -7542,7 +7537,6 @@ onBeforeUnmount(function () {
   color: var(--t2);
   outline: none;
 }
-/* 卡片栅格随可用宽度收敛：固定 auto-fit 在 1280 以下会把 KPI 压成读不清的窄条 */
 .obv-empty {
   padding: 24px 8px;
   text-align: center;

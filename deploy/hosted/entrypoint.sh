@@ -10,18 +10,6 @@
 # 然后交回原始 CMD。
 set -eu
 
-# 角色分流（C5 灰度阶段一）：worker 执行容器对 /app/configs 是只读挂载，任何写 configs 的
-# 引导都必须跳过；其余角色维持原逻辑。角色是托管引导的必要事实源，非法值直接报错——
-# 静默继续会把只读冲突推迟到运行期才暴露。missing 归属单容器入口（见 DEFAULT_ROLE）。
-# 四服务 compose/systemd 显式声明 server|event|worker|insight。
-#
-# 单容器入口 = deploy/Dockerfile 的 main:app：它同时承载 mgmt/event/insight 全部路由，
-# 不属于四进程任一角色，但必须照常写 configs（server-config.json/模板/种子），否则模板页与
-# OAuth 回调起不来。`single` 只是托管引导的写盘口径，不改 main:app 的域/DDL/契约归属：
-# 它在 kernel 的域判定里判不出域（与未设角色一致），openapi_merge 仍按 legacy 合并四进程契约。
-#
-# 角色解析先于托管惰性短路：worker 的工具链预检与是否接管托管无关，
-# 未配置平台变量（自建/四服务 compose）时同样要执行。
 DEFAULT_ROLE="single"
 ROLE="$(printf '%s' "${GRAPE_PROCESS_ROLE:-}" | tr '[:upper:]' '[:lower:]')"
 if [ -z "$ROLE" ]; then ROLE="$DEFAULT_ROLE"; fi
@@ -32,15 +20,10 @@ case "$ROLE" in
     exit 1 ;;
 esac
 export GRAPE_PROCESS_ROLE="$ROLE"
-# worker 只读 configs → 跳过一切 configs 写盘；其余角色照旧。
 if [ "$ROLE" = "worker" ]; then WRITES_CONFIGS=0; else WRITES_CONFIGS=1; fi
 
-# ---------- 0) worker 工具链预检（Issue #7697）----------
-# 脚本位置固定为 $GRAPE_APP_ROOT/scripts（镜像内 /app/scripts）：入口在 /usr/local/bin，
-# 按入口目录相对定位会指到 /scripts。预检只告警不阻断启动。
 _ANDROID_PREFLIGHT_SH="${GRAPE_APP_ROOT:-/app}/scripts/android_preflight.sh"
 if [ -f "$_ANDROID_PREFLIGHT_SH" ]; then
-  # shellcheck source=scripts/android_preflight.sh
   . "$_ANDROID_PREFLIGHT_SH"
   android_toolchain_preflight "$ROLE"
 elif [ "$ROLE" = "worker" ]; then
@@ -75,7 +58,6 @@ if [ -d /app/data ]; then
   export HOME="${GRAPE_ENGINE_HOME:-/app/data/engine-home}"
 fi
 
-# 角色与 WRITES_CONFIGS 已在文件开头解析（预检需要先于托管惰性短路）。
 
 DATA="${DEVOPS_DATA_DIR:-/app/data}"
 # 写盘目录可注入，仅为让分流可被测试隔离；生产默认即 /app/configs、/app/examples。

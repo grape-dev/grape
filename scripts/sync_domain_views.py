@@ -43,10 +43,6 @@ def _split_list(raw: str) -> tuple[str, ...]:
     return tuple(out)
 
 
-# ── Issue #6605：per-table owner 解析 ──────────────────────────────────────────
-# 默认 owner 库（runtime）只对 runtime 归属的表成立；rc 归 insight、plugin_registry
-# 归 mgmt——按 configs/table_ownership.json（归属唯一权威）推导各域库名，否则
-# 「owner 侧不是基表」恒 SKIP，非 owner 库视图永远建不起来。
 _PROD_DOMAIN_DB = {"runtime": "grape_runtime_db", "mgmt": "grape_mgmt_db",
                   "insight": "grape_insight_db"}
 _DEV_DOMAIN_DB = {"runtime": "grape_dev_runtime", "mgmt": "grape_dev_mgmt",
@@ -59,7 +55,7 @@ def _domain_db_map(default_owner_db: str) -> dict:
         return dict(_DEV_DOMAIN_DB)
     if default_owner_db in _PROD_DOMAIN_DB.values():
         return dict(_PROD_DOMAIN_DB)
-    return {}   # 未知命名族（自定义库名）：回落默认 owner 库，由表存在性 SKIP 兜底
+    return {}
 
 
 def owner_db_for(table: str, default_owner_db: str) -> str:
@@ -72,7 +68,7 @@ def owner_db_for(table: str, default_owner_db: str) -> str:
         from src.kernel.table_ownership import owner_map
 
         owner = owner_map().get(table)
-    except Exception:  # noqa: BLE001 - 清单不可读时按默认 owner 处理
+    except Exception:
         owner = None
     if not owner:
         return default_owner_db
@@ -226,8 +222,6 @@ def main():
     changed = 0
     denied = 0
     for table in sync_tables:
-        # Issue #6605：非 runtime 归属的表按归属域推导 owner 库（rc→insight、
-        # plugin_registry→mgmt）；未登记表保持默认 owner 库不变。
         table_owner_db = owner_db_for(table, owner_db)
         if table_owner_db != owner_db:
             print(f"owner({table}) = {table_owner_db}（table_ownership.json 归属推导）")

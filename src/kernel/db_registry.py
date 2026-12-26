@@ -165,8 +165,6 @@ def warn_if_cross_domain_fallback(domain: str) -> None:
 
 _CRITICAL_SAMPLE_TABLES = ("external_identities",)
 _SAMPLE_TABLES_PER_DOMAIN = 3
-#: 启动自检告警去重的键：(域, 表) 已 log 过就不再 log。四入口各自调用一次，
-#: 同一张表在同一进程里重复刷屏没有信息增量；`problems` 返回值保持全量，调用方口径不变。
 _warned_residency: set[tuple[str, str]] = set()
 
 

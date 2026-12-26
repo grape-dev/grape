@@ -52,8 +52,6 @@ _OWNER_HINTS = {
         "或改用 git-repo 直连接口读取。"),
 }
 
-#: 托管登记的进程内缓存（与仓级台账同量级的 30s 窗口）：判定在事件循环里逐请求
-#: 执行，缓存避免每请求读一次 managed_repos。
 _HOSTED_TTL_S = 30.0
 _hosted_cache: dict[str, tuple[float, bool]] = {}
 _hosted_lock = threading.Lock()
@@ -85,7 +83,7 @@ def _unreachable(repo_key: str) -> bool:
     try:
         from src.domains.runtime.vcs import issue_poll_breaker as breaker
         return bool(breaker.repo_unreachable(repo_key))
-    except Exception:  # noqa: BLE001 - 台账不可用不得把拒绝改成终态
+    except Exception:
         return False
 
 
@@ -103,7 +101,7 @@ def _hosted(repo_key: str) -> bool | None:
     try:
         from src.domains.mgmt.repo_hosting import is_repo_hosted
         hosted = bool(is_repo_hosted(owner, repo))
-    except Exception:  # noqa: BLE001 - 等锁超预算/查询异常 = 判定不出
+    except Exception:
         return None
     with _hosted_lock:
         _hosted_cache[bare] = (now, hosted)
@@ -135,8 +133,6 @@ def deny_fields(repo_key: str, *, message: str = "") -> dict:
     }
     detail.update(auth_failure_fields(
         403, _msg, layer=CredentialFailureLayer.REPO_SCOPE.value))
-    # 终态 reason 的恢复指引必须能真正解决问题：作用域层的「换会话仓/补关联仓」
-    # 对「仓库不可达 / 未托管」是无效指引，按 reason 换成对应单一处置。
     if is_terminal_reason(reason):
         detail["recovery"] = _OWNER_HINTS[reason]
     return detail

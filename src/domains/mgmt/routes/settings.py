@@ -3501,13 +3501,6 @@ def _verification_failure(verdict: dict) -> HTTPException:
     return HTTPException(status_code=status, detail=detail, headers=headers or None)
 
 
-# 口径：进程内固定窗口计数（四进程拓扑下实际上限 = 进程数 × 限额），按 IP 与
-# 「平台 + 账号名」两个维度各自设限；验证码落库计数仍由 `verification` 承担。
-# 数值口径（架构守护 B2 policy bound）：窗口与容量为策略上界/既有值，非实测最终值。
-#   _SUBMIT_WINDOW_SECONDS=600 沿用 `verification.WINDOW_SECONDS` 的项目既有值。
-#   _SUBMIT_HITS_MAX_KEYS=4096 为进程内字典的防御性上界（内存封顶，非业务语义）。
-#   _SUBMIT_MAX_PER_IP=20 <undecided: 需线上申请提交量分布与恶意刷量基线的观测数据>
-#   _SUBMIT_MAX_PER_ACCOUNT=5 <undecided: 需正常申请人重复提交频次与刷量基线的观测数据>
 
 _SUBMIT_WINDOW_SECONDS = 600
 _SUBMIT_MAX_PER_IP = 20
@@ -3576,7 +3569,6 @@ def beta_apply_send_code(body: BetaApplySendCodeBody, request: Request = None):
     verdict = auth_verification.send_code(email, "beta_apply", get_client_ip(request))
     ba_metrics.record_send_code(ba_metrics.send_code_result_from_verdict(verdict))
     if not verdict.get("ok"):
-        # Issue #7042：失败原因维度单独计数，result 维度语义不变（避免既有查询断裂）
         ba_metrics.record_send_code_failure(auth_verification.send_failure_reason(verdict))
         raise _verification_failure(verdict)
     return {"success": True, "email_configured": True}

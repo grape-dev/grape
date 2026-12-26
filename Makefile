@@ -12,16 +12,12 @@
 #   make clean   - remove build artifacts and caches
 #   make docker  - build and run via docker-compose (from deploy/)
 
-# 解释器：优先仓库自带的 venv/，其次 .venv/，否则 python3。门禁探测、lint 首行与
-# make test 必须同一解释器——否则仅存在 .venv/ 时探测通过而 pytest 仍 ModuleNotFoundError。
 PYTHON ?= $(shell if [ -x venv/bin/python ]; then echo venv/bin/python; elif [ -x .venv/bin/python ]; then echo .venv/bin/python; else echo python3; fi)
 PORT ?= 3000
 VENV ?= .venv
 TEST_PYTHON ?= $(PYTHON)
 # 逐域测试的领域顺序（可覆盖：make test-domains DOMAINS="kernel api"）
 DOMAINS ?= arch contracts kernel insight api mgmt runtime
-# PR 增量门禁（Issue #6882）：变更对比基线必须显式传 GATE_BASE=origin/<合入分支>
-# （默认 HEAD 会造成空 diff 静默通过——D6② 禁止形态，故不给默认值）
 GATE_ARGS ?=
 
 .PHONY: help install install-dev install-all test test-fast run sync-skills lint clean docker deploy-preflight test-domains test-js test-runtime-baseline test-incremental install-worker

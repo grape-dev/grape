@@ -49,11 +49,6 @@ ARG OPENCODE_VERSION=1.19.5
 ARG CODEGRAPH_VERSION=1.6.2
 ARG TEMPLATES_REF=main
 
-# Issue #7697：worker 预置 Gradle 8.13 分发包与 Android SDK 35。版本/端点/超时重试可用
-# --build-arg 覆盖；INSTALL_ANDROID_TOOLCHAIN=false 可跳过整个预置层。
-# 工具链与 JDK/unzip 只随 worker 镜像装，角色口径与根 Dockerfile 的 GRAPE_PROCESS 一致。
-# 本镜像默认按 worker 构建：deploy/docker-compose.yml 的服务共用这一个镜像，worker 必须有
-# JDK/Gradle/SDK；确定不跑 worker 的镜像传 --build-arg GRAPE_PROCESS=server 省掉这些层。
 ARG GRAPE_PROCESS=worker
 ARG GRADLE_VERSION=8.13
 ARG GRADLE_DIST_URL=
@@ -64,9 +59,6 @@ ARG HTTP_TIMEOUT=120
 ARG HTTP_RETRY=3
 ARG INSTALL_ANDROID_TOOLCHAIN=true
 
-# 版本口径必须同时落到运行期：安装层吃 build-arg，运行期预检
-# （scripts/check_gradle_android_env.py）只读 ENV。缺这几行时用 build-arg 改了版本/SDK
-# 的镜像，预检仍按脚本默认值判定并误报 env_missing。
 ENV GRADLE_VERSION=${GRADLE_VERSION} \
     ANDROID_COMPILE_SDK=${ANDROID_COMPILE_SDK} \
     ANDROID_BUILD_TOOLS=${ANDROID_BUILD_TOOLS}

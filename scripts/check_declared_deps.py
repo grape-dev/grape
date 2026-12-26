@@ -30,8 +30,6 @@ import sys
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# 分发名 → import 名。未登记的包按 PEP 503 归一（`-` → `_`，小写）后直接探测，
-# 因此这里只登记两者**不一致**的包；漏登记会让已装包被判成缺失。
 DIST_IMPORT_NAMES = {
     "python-jose": "jose",
     "python-multipart": "multipart",
@@ -44,13 +42,8 @@ DIST_IMPORT_NAMES = {
     "opentelemetry-exporter-otlp-proto-grpc": "opentelemetry.exporter.otlp.proto.grpc",
 }
 
-# 声明里存在、但不是运行期 import 目标的包。
-# ruff 是 F811 门禁的 CLI 工具，缺席时 check-all 已按 SKIP 承接（退出码 2），
-# 把它计成缺失会让合法的降级部署 venv 直接判失败。
 NON_RUNTIME_TOOLS = {"ruff"}
 
-# 数组体止于顶格 `]` 行：条目里可能含方括号（如 ``"uvicorn[standard]>=0.23"``），
-# 按首个 `]` 截断会把后面整段依赖丢掉。
 _PYPROJECT_ARRAY_RE = re.compile(
     r"^(?P<key>[A-Za-z0-9_-]+)\s*=\s*\[(?P<body>.*?)^\]", re.DOTALL | re.MULTILINE)
 
@@ -66,7 +59,7 @@ def load_pyproject(path: str) -> dict:
     with open(path, encoding="utf-8") as f:
         text = f.read()
     try:
-        import tomllib  # type: ignore[import-not-found]
+        import tomllib
     except ImportError:
         return _pyproject_from_text(text)
     return tomllib.loads(text)
@@ -171,7 +164,7 @@ def main(argv=None, probe=probe_module) -> int:
 
     try:
         manifest = derive_manifest(args.root)
-    except (ImportError, OSError, ValueError, KeyError) as exc:  # 清单读不出 ≠ 依赖缺失，分开报
+    except (ImportError, OSError, ValueError, KeyError) as exc:
         print(f"[FATAL] 依赖清单无法解析: {exc}", file=sys.stderr)
         return 2
     if args.group != "all":

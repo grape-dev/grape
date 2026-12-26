@@ -65,7 +65,6 @@ def main() -> int:
         version[len("grape ") :] if version.lower().startswith("grape ") else version
     )
 
-    # 版本下限闸（Issue #7034）：与 --sha 能力探测并列、都执行、都输出；未知保持 SKIP 语义。
     gate = version_gate(display_version)
     floor_fail = gate == "fail"
     if floor_fail:

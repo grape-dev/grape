@@ -877,8 +877,6 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
         except Exception as _e:
             _note("tasks", _e)
 
-    # 任务段降级时计数下发 null：0 与「这次没拿到」在前端画出来的东西一样（0 vs —）。
-    # 列表字段保持 []（同一次失败下本来就是空，前端按空列表画空态）。
     _tasks_degraded = "tasks" in _degraded
     if _tasks_degraded:
         task_status_counts = issue_stats = today_stats = task_by_source = None
@@ -955,10 +953,6 @@ def get_error_log_sources(user: dict = Depends(require_org_member)):
     return {"sources": sources}
 
 
-#: ops 错误日志的指纹分组口径（Issue #5291）。面板从日志尾部倒序取数，一条消息刷屏
-#: 就把其它告警挤出可见窗口（实测 300/300 全为同一条拒绝日志）。因此分组前必须深读
-#: 超过 limit 的行——只折叠不深读，减的是行数，救不回被挤掉的告警。组数封顶，防止
-#: 大量唯一文案把内存与响应规模撑大。
 _ERRLOG_COLLECT_FACTOR = 8
 _ERRLOG_COLLECT_MAX = 5000
 _ERRLOG_MAX_GROUPS = 200
@@ -994,7 +988,7 @@ def _group_error_log_entries(entries: list) -> list:
     封顶限的是分组状态，不是告警条数；丢条目会让面板重新读不到真实告警。
     """
     groups: dict[tuple, dict] = {}
-    sequence: list = []           # 组键（tuple）或封顶后透传的原始条目（dict）
+    sequence: list = []
     for entry in entries:
         key = (entry.get("source", ""), entry.get("level", ""),
                _errlog_fingerprint(entry.get("message", "")))
@@ -1015,7 +1009,7 @@ def _group_error_log_entries(entries: list) -> list:
                 group["last_ts"] = ts
     grouped = []
     for item in sequence:
-        if isinstance(item, dict):      # 封顶后的透传条目：字段原样，不加计数字段
+        if isinstance(item, dict):
             grouped.append(item)
             continue
         group = groups[item]
@@ -1190,7 +1184,6 @@ async def get_error_logs(limit: int = 100, level: str = "", repo: str = "", user
     if source:
         entries = [e for e in entries if e.get("source") == source or (source == "主控" and (e.get("source") == "主控"))]
 
-    # 同指纹折叠：洪泛只占一行，被它挤在窗口外的告警随深读结果一并返回
     raw_count = len(entries)
     entries = _group_error_log_entries(entries)[:limit]
 

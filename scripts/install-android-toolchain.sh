@@ -1,25 +1,4 @@
 #!/usr/bin/env bash
-# 幂等预置 Gradle 分发包与 Android SDK（Issue #7697）。
-#
-# worker 镜像层与主机 systemd 安装共用：离线优先（--src 目录内有匹配归档时不走网络），
-# 缺失时按 HTTP_TIMEOUT / HTTP_RETRY 下载。失败不静默：打印 warning 并写
-# <android_home>/.install-failed 标记（含 component/expected/hint），运行期预检
-# scripts/check_gradle_android_env.py 据此报 env_missing 快速失败。
-#
-# 用法:
-#   install-android-toolchain.sh [--src <归档目录>] [--prefix /opt] [--arch auto] [--force]
-#   --src     离线归档目录（默认: 脚本所在目录）；匹配 gradle-<ver>-all.zip /
-#             gradle-<ver>-bin.zip / commandlinetools-linux-*.zip
-#   --prefix  安装前缀（默认 /opt）；ANDROID_HOME=$prefix/android-sdk、
-#             GRADLE_USER_HOME=$prefix/gradle-user-home（可用同名环境变量覆盖）
-#   --arch    auto | linux-x64 | linux-arm64：显式值必须与主机架构一致，否则拒绝安装
-#             （分发包与 cmdline-tools 都是架构无关的归档，写错只会把错误推迟到运行期）
-#   --force   已装同版本也重新安装
-#
-# 可覆盖环境变量（Dockerfile build-arg 透传）:
-#   GRADLE_VERSION, GRADLE_DIST_URL, ANDROID_COMPILE_SDK, ANDROID_BUILD_TOOLS,
-#   ANDROID_CMDLINE_TOOLS_URL, HTTP_TIMEOUT, HTTP_RETRY, JAVA_HOME,
-#   GRADLE_USER_HOME, ANDROID_HOME
 set -euo pipefail
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -100,7 +79,6 @@ case "$ARCH" in
   *) echo "不支持的 --arch: $ARCH（可用 auto/linux-x64/linux-arm64）" >&2; exit 2 ;;
 esac
 
-# ===== JDK 17 =====
 JAVA_BIN=""
 if [ -n "${JAVA_HOME:-}" ]; then
   [ -x "$JAVA_HOME/bin/java" ] && JAVA_BIN="$JAVA_HOME/bin/java"
@@ -153,7 +131,6 @@ extract_zip() {
 }
 
 gradle_url_hash() {
-  # Gradle wrapper 的缓存目录名 = 分发包 URL 的 md5 按 base36 编码。
   local url="$1"
   if command -v python3 >/dev/null 2>&1; then
     python3 - "$url" <<'PY'
@@ -171,14 +148,11 @@ PY
   fi
 }
 
-# ===== Gradle 分发包 =====
 GRADLE_BIN="$(ls "$GRADLE_USER_HOME"/wrapper/dists/gradle-"${GRADLE_VERSION}"-*/*/gradle-"${GRADLE_VERSION}"/bin/gradle 2>/dev/null | head -1 || true)"
 GRADLE_HASH_DIR=""
 if [ -n "$GRADLE_BIN" ]; then
-  # <hash>/gradle-<ver>/bin/gradle —— 往上三层才是 wrapper 的 hash 目录
   GRADLE_HASH_DIR="$(dirname "$(dirname "$(dirname "$GRADLE_BIN")")")"
 fi
-# .ok 与预检同一判据：没有标记的树是解包中断的半个缓存，必须重装而不是跳过。
 if [ -n "$GRADLE_BIN" ] && [ -x "$GRADLE_BIN" ] \
    && ls "$GRADLE_HASH_DIR"/*.ok >/dev/null 2>&1 && [ "$FORCE" != "1" ]; then
   log "Gradle ${GRADLE_VERSION} 已安装（$GRADLE_BIN），跳过"
@@ -202,9 +176,6 @@ else
     WORK_ZIP="$TMP_ZIP"
   fi
 
-  # wrapper 缓存布局 dists/<dist>/<hash>/<zip>：<dist> 取归档名、<hash> 取**同一个归档**
-  # 的下载 URL。用归档名去换一个 URL 才有意义——若拿 all.zip 的 URL 配 bin.zip 的归档，
-  # gradlew 会按自己的 distributionUrl 算出另一个 hash 目录，离线预置等于没装。
   DIST_URL="$GRADLE_DIST_URL"
   if [ "$(basename "$DIST_URL")" != "$ZIP_NAME" ]; then
     _dist_dir="$(dirname "$DIST_URL")"
@@ -241,7 +212,6 @@ _current_hint="android sdk installation failed"
 mkdir -p "$BIN_DIR"
 ln -sf "$GRADLE_BIN" "$BIN_DIR/gradle"
 
-# ===== Android SDK =====
 SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
 build_tools_present() {
   [ -d "$ANDROID_HOME/build-tools" ] && {
@@ -292,7 +262,6 @@ else
   fi
   export ANDROID_HOME ANDROID_SDK_ROOT JAVA_HOME="$JAVA_HOME_EFF"
 
-  # licenses 非交互接受（yes 触发 SIGPIPE 属正常，用子 shell 吃掉）
   if ! { { yes || true; } | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1; }; then
     warn_fail android_sdk "android-${ANDROID_COMPILE_SDK}" "sdkmanager --licenses failed"
   fi

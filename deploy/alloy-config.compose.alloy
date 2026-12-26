@@ -1,22 +1,3 @@
-// Grape Alloy 配置（compose 拓扑专用）——Issue #6680
-//
-// 适用：deploy/docker-compose.yml 起的容器栈（beta：ecs-grape-master-005-0001/-0002）。
-// 宿主机四进程拓扑用 deploy/alloy-config.alloy（/tmp/grape-*.log + nginx 文件采集），
-// 两者互不通用，勿混挂。
-//
-// 链路：discovery.docker 发现容器 → discovery.relabel 映射 service_name/env/job →
-// loki.source.docker 经 docker socket 直读 json-file 日志 → loki.write 推 LGTM Loki。
-// 环境变量经栈级 ../.env 注入（docker-compose.yml env_file，与四应用服务同一口径），
-// 未设时由下方 coalesce 回落 beta 缺省：
-//   GRAPE_ENV     标签 env（默认 beta）
-//   GRAPE_JOB     标签 job（默认 grape-beta，与现网 nginx 流的 job 口径一致）
-//   GRAPE_LOKI_URL Loki push 地址（默认 beta 可达的 LGTM Loki）
-//
-// 标签口径（与现网查询对齐）：
-//   {env="beta", service_name=~"grape-(mgmt|event|worker|insight)"} 应用日志
-//   {env="beta", service_name="nginx-gateway"}                      网关日志
-// 容器日志本身不做字段解析（uvicorn 输出为纯文本行，逐行入 Loki 即可，
-// 查询侧用 |~ 过滤；nginx 容器日志同理）。
 
 discovery.docker "grape" {
   host            = "unix:///var/run/docker.sock"
@@ -26,10 +7,6 @@ discovery.docker "grape" {
 discovery.relabel "grape" {
   targets = discovery.docker.grape.targets
 
-  // 容器名 → service_name（compose 容器名带前导斜杠，regex 按整值匹配；
-  // 不匹配的容器不落 target_label，靠最后的 keep 规则丢弃）。
-  // 三个 grape-<role>-server 容器共用一条捕获规则（新增同类容器只改此处 regex）；
-  // mgmt 与网关的容器名不规则，单独映射。
   rule {
     source_labels = ["__meta_docker_container_name"]
     regex         = "/grape-(event|worker|insight)-server"
@@ -49,8 +26,6 @@ discovery.relabel "grape" {
     replacement   = "nginx-gateway"
   }
 
-  // env / job 标签（source_labels 为空 + regex 缺省匹配空值 = 无条件写入；
-  // 变量来自 ../.env，未设时 coalesce 回落 beta 缺省）
   rule {
     target_label = "env"
     replacement  = coalesce(sys.env("GRAPE_ENV"), "beta")
@@ -60,7 +35,6 @@ discovery.relabel "grape" {
     replacement  = coalesce(sys.env("GRAPE_JOB"), "grape-beta")
   }
 
-  // 只保留映射成功的五容器：其余容器的 service_name 为空，keep 正则不匹配即丢弃
   rule {
     source_labels = ["service_name"]
     regex         = "grape-(mgmt|event|worker|insight)|nginx-gateway"

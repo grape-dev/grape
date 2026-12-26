@@ -928,9 +928,6 @@ groups:
           summary: "Background db_lock hold exceeded budget (owner={{ $labels.owner }})"
           description: "A background task has exceeded DB_LOCK_HOLD_MAX_S in the last 10 minutes. The owner label is now bg:<job>#<slot> (Issue #4458); correlate the `db_lock hold max exceeded` / `db_lock watchdog` ERROR logs for owner_kind/holder_stack, and check whether the task should use segmented locking (segmented_hold). See Issue #4458."
 
-      # Issue #6711：持锁 > 5 分钟 SLO 告警。看门狗按 owner 60s 去重上报
-      # （grape_db_lock_watchdog_events_total），持续持有 10 分钟 ≈ 10 次命中；
-      # 6 次 ≈ 持有超过约 5 分钟。#6711 现场（2.7h 持锁）零告警，此条补上缺口。
       - alert: GrapeDbLockHeldOverSLO
         expr: sum by (owner) (increase(grape_db_lock_watchdog_events_total[10m])) >= 6
         for: 2m
@@ -1320,8 +1317,6 @@ groups:
           summary: "authz decision log writes failed (result={{ $labels.result }})"
           description: "{{ $value }} authz decision log insert(s) failed in the last 10 minutes. Check grape_t_auth_decision_log table availability and mgmt DB connectivity; failures break the append-only decision audit trail."
 
-  # Issue #4515：小内存节点满负载先撞内存底、再拖死 node_exporter 抓取。
-  # 内存可用率与抓取耗时是节点级独立信号，不依赖 worker 自身心跳。
   - name: grape-node-memory
     rules:
       - alert: GrapeNodeMemAvailableLow

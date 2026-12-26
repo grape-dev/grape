@@ -21,12 +21,6 @@ DEFAULT_LIMIT = 100
 FAILED_OUTCOMES = ("failed", "timeout")
 VALID_OUTCOMES = ("success", "failed", "timeout")
 
-#: 审计表名（owner=mgmt，见 configs/table_ownership.json；views 段登记 insight 只读）
-#:
-#: 访问一律经 `_mgmt_table()` 的 mgmt 域路由连接（`db_registry.cursor_for`）：表名以本常量
-#: 拼进 SQL，`scripts/foreign_table_refs.py` 按 `FROM/JOIN <字面表名>` 统计——它看不见这张表
-#: 的跨域读/写，该检查器对本表失明，不能用来判断归属合规（见 configs/table_ownership_notes.md
-#: 的登记段）。
 _TABLE = "grape_t_plugin_call_logs"
 
 _mgmt_route_warned = False
@@ -349,7 +343,6 @@ def stats(user: Dict[str, Any], range_hours: int = 24, ts_end: str = "",
                    + (", MAX(ts)" if want_last_called else "")
                    + f" FROM {_TABLE} WHERE repo_key IN (" + ph + ") AND ts >= ? AND ts <= ?"
                    " GROUP BY plugin ORDER BY 2 DESC")
-            # 占位符顺序：IN(?,?)（SELECT 聚合里）→ 仓库 IN → 时间窗两端
             params = fail_params + sorted(visible) + [start, end_dt.isoformat()]
             c.execute(sql, tuple(params))
             for row in c.fetchall():
@@ -403,8 +396,6 @@ def stats(user: Dict[str, Any], range_hours: int = 24, ts_end: str = "",
                 if str(outcome) in FAILED_OUTCOMES:
                     pl[idx]["failed"] += 1
         except db_registry.DomainUnavailable as e:
-            # 序列与聚合走同一个域连接：不可用要按「连接不可用」归因（warn-once 带 conn_facts），
-            # 否则连接问题只剩一条 "series failed"，与真正的 SQL 失败混同
             _warn_mgmt_unavailable(e)
         except Exception as e:
             log.warning(f"grape_t_plugin_call_logs stats series failed: {e}")

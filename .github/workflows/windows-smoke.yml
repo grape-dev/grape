@@ -62,10 +62,6 @@ jobs:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_windows_worker_startup.py -v
       - name: "Worker concurrency derivation in install-worker.ps1 (issue #4515)"
-        # Issue #4515 Standards[Required]：ps1 推导段此前只有 3 处子串断言、从不执行
-        # 脚本——把旧默认 20 的判据写成 -eq（旧值永久沿用、回退本单 Blocker）仍全绿。
-        # 本步骤按标记抽取生产安装脚本里的推导段实跑：8G/7.4G/旧默认 20/手改旧值/
-        # explicit 标记/环境变量/内存不可读各一遍，判定与 shell 侧同一组场景。
         run: pwsh -NoProfile -File tests/deploy/check_issue_4515_ps1_derive.ps1
 
       - name: "Post-registration probe budget + stall watchdog (issue #5371, PR #2859)"

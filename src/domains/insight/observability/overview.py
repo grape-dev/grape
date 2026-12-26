@@ -77,13 +77,12 @@ def visible_repo_keys(user: Dict[str, Any]) -> List[str]:
         return []
     try:
         from src.domains.mgmt.public import get_user_repos
-        from src.domains.mgmt.public import _filter_repos     # 口径同源，勿另写一套
+        from src.domains.mgmt.public import _filter_repos
         from src.domains.mgmt.public import org_managed_repos
         from src.domains.mgmt.public import list_owned_managed_repos
     except Exception:
         return []
     org_id = str(user.get("org_id") or "")
-    # 个人/团队口径集中一处（仓库维度与设备维度共用，防止两条可见性分叉）
     _is_personal = is_personal_scope(org_id)
     _filt_org = 0 if _is_personal else org_id
     keys: set[str] = set()
@@ -105,8 +104,6 @@ def visible_repo_keys(user: Dict[str, Any]) -> List[str]:
             except Exception as e:
                 _raise_lock_timeout(e)
                 log.warning(f"obs visible_repo_keys org filter failed user={uid}: {e}")
-    # user_repos 是同步缓存：本人名下已托管但没进缓存的仓库，用托管关系兜底，
-    # 否则这些仓库上的告警/可观测数据对本人永远不可见（repo 视图直接 404）。
     if _managed_fallback:
         try:
             _scope_org = "" if _is_personal else org_id
@@ -165,7 +162,6 @@ def _fetch_usage(repo_keys: List[str], since: str = "") -> List[Dict[str, Any]]:
         return [], True
     out: List[Dict[str, Any]] = []
     try:
-        # 取库句柄也在 try 内：句柄拿不到是「这一段没读到」，不该让整份总览 500。
         from src.kernel.owner_db import db_pair
         db, db_lock = db_pair("insight")
         ph = ",".join("?" * len(repo_keys))
@@ -187,7 +183,7 @@ def _fetch_usage(repo_keys: List[str], since: str = "") -> List[Dict[str, Any]]:
             c = db.cursor()
             c.execute(sql, tuple(args))
             rows = c.fetchall()
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.warning(f"obs overview: usage rows failed: {e}")
         return [], False
     for bk, tz, model_key, model_raw, source, i_in, i_out, i_cr, i_cw, i_rz in rows:
@@ -361,8 +357,6 @@ def build_overview(user: Dict[str, Any], repo: str = "", range_str: str = DEFAUL
     if _rollup_considered and repo_keys and not _rollup_used:
         charts["stale_reason"] = _stale_reason()
 
-    # 降级段整段下发 null。趋势已由 rollup 供给时（另一条数据源）不算降级，
-    # 但 model_share 只来自直查，直查失败就没有可信来源。
     if not tasks_ok and not _rollup_used:
         charts["task_outcome"] = None
     if not usage_ok:

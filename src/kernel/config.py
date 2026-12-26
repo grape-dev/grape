@@ -54,7 +54,6 @@ class _RequestIdFilter(logging.Filter):
         record.user_id = user_var.get()
         record.issue_id = issue_var.get()
         record.seq = seq_var.get()
-        # Issue #6492：worker 日志上报逐行打标（agent.py _WorkerLogHandler 读取）。
         record.task_id = task_id_var.get()
         record.runtime_id = runtime_id_var.get()
         _tid, _sid = _current_span_ids()

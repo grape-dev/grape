@@ -39,7 +39,7 @@ from src.domains.insight.observability.redact_refs import (
 
 RETENTION_DAYS = 14
 
-CLEANUP_INTERVAL_SEC = 3600      # 最多每小时清一次（由采样循环调用 maybe_cleanup）
+CLEANUP_INTERVAL_SEC = 3600
 
 MAX_LIMIT = 500
 
@@ -49,13 +49,8 @@ _DB_LOG_ENABLED = os.environ.get("OBS_LOG_DB", "1").strip() not in ("0", "false"
 
 _LEVELS = ("WARNING", "ERROR", "CRITICAL")
 
-# 检索条件：SQL 片段 + 该条件自己的参数（一个条件可承载多个参数，如 repo_key IN (?,…)）
 _Cond = Tuple[str, Tuple[Any, ...]]
 
-# 只打码"凭据类"，不动 IP/主机名：设备 IP 在设备页本来就对用户可见，打掉反而没法排障
-# Issue #6379：`$TOKEN` / `${TOKEN}` / `$(...)` 等 shell 变量引用与占位符不是真实密钥，
-# 展示时原样保留，否则会把 `Authorization: Bearer $TOKEN` 篡改成 `Bearer ***`；真实
-# 密钥字面量仍打码；字面量与变量混合、无法判定的值保留原文并在行尾加 `<redacted?>`。
 _SENSITIVE_KEYS = frozenset({
     "access_token", "refresh_token", "session_token", "auth_token", "bearer_token",
     "id_token", "client_secret", "secret_key", "private_key", "access_key",
@@ -149,17 +144,12 @@ def _dedup_key(source: str, ts: str, level: str, component: str, task_id: str, m
 
 _TASK_RE = re.compile(r"\[task\s+(t_[0-9a-fA-F]{6,})\]")
 
-# 现网 worker 行不只用 `[task t_x]`：ACP/hermes 侧是 `(seq=N task_id=t_x ...)`，
-# 引擎起停行是 `task=t_x`。少认一种，任务号就进不了结构化列、`--task_id` 恒返 0。
 _TASK_RES = (
     _TASK_RE,
     re.compile(r"\btask_id[=:]\s*[\"']?(t_[0-9a-fA-F]{6,})"),
     re.compile(r"\btask[=:]\s*[\"']?(t_[0-9a-fA-F]{6,})"),
 )
 
-# 裸 `runtime=` 在现网日志里既指引擎主键（`claim_by_tag: runtime=17590 ...`、`Task enqueued: ... runtime=1(<实例名>)`），
-# 也指版本号/耗时（`runtime=3.12`、`runtime: 1.5s`）。带小数或时间单位的数字不是主键：
-# 落进 runtime_id 列会让 `?runtime_id=` 误命中，心跳里还会压掉 `engine:<实例名>` 解析出的主键。
 _RUNTIME_RE = re.compile(
     r"\b(?:runtime_id|engine_id|runtime)[=:]\s*(\d{1,10})(?![\d.])"
     r"(?!\s*(?:us|µs|ns|ms|s|sec|secs|second|seconds|min|mins|minute|minutes"
@@ -216,14 +206,12 @@ def ingest(records: List[Dict[str, Any]], default_source: str = "master") -> int
     for r in records:
         lvl = str(r.get("level") or "").strip().upper()
         if lvl not in _LEVELS:
-            continue                                    # 只落 W/E
+            continue
         msg = redact(r.get("msg") or r.get("message") or "")
         if not msg.strip():
             continue
         ts = str(r.get("ts") or "").strip()
         if ts:
-            # 统一成 ISO(UTC)：worker 上报的是本地时间字符串、主控是 ISO，混存会让
-            # ORDER BY ts / since-until 范围过滤失真（实测踩到）。解析不了就用当前时间。
             try:
                 from src.kernel.time_utils import normalize_event_time
                 _n = normalize_event_time(ts)
@@ -236,7 +224,7 @@ def ingest(records: List[Dict[str, Any]], default_source: str = "master") -> int
         comp = str(r.get("component") or "")[:64]
         task_id = str(r.get("task_id") or "")
         repo_key = str(r.get("repo_key") or "")
-        if not task_id or not repo_key:                 # 正文里能抽就抽（worker 日志靠这个挂仓库）
+        if not task_id or not repo_key:
             _t, _rk = extract_context(msg)
             task_id = task_id or _t
             repo_key = repo_key or _rk
@@ -244,7 +232,7 @@ def ingest(records: List[Dict[str, Any]], default_source: str = "master") -> int
             runtime_id = int(r.get("runtime_id") or 0)
         except (TypeError, ValueError):
             runtime_id = 0
-        if not runtime_id:                              # 正文里带 engine_id=/runtime_id= 就补上
+        if not runtime_id:
             runtime_id = extract_runtime_id(msg)
         key = _dedup_key(src, ts, lvl, comp, task_id, msg)
         if key in seen:
@@ -274,10 +262,9 @@ def ingest(records: List[Dict[str, Any]], default_source: str = "master") -> int
             for row in rows:
                 try:
                     c.execute(ins, row)
-                    # INSERT IGNORE / OR IGNORE 命中唯一键时不报错也不插行 → 用 rowcount 计真实写入
                     n += int(c.rowcount if c.rowcount is not None else 1)
                 except Exception:
-                    pass                                # 单行冲突/超长不影响整批
+                    pass
             db.commit()
     except Exception as e:
         log.warning(f"obs_log ingest failed ({len(rows)} rows): {e}")
@@ -358,7 +345,7 @@ class _LoggingBridge:
         import logging as _logging
 
         class _H(_logging.Handler):
-            def emit(_self, record):                      # noqa: N805
+            def emit(_self, record):
                 try:
                     if record.levelno < _logging.WARNING:
                         return
@@ -380,11 +367,10 @@ class _LoggingBridge:
     def attach(self) -> None:
         import logging as _logging
         root = _logging.getLogger()
-        # 避免重复挂载（uvicorn reload / 多次启动）
         for h in root.handlers:
             if getattr(h, "_obs_log_bridge", False):
                 return
-        self.handler._obs_log_bridge = True                  # type: ignore[attr-defined]
+        self.handler._obs_log_bridge = True
         root.addHandler(self.handler)
 
 def install_master_logging() -> Dict[str, Any]:
@@ -427,7 +413,7 @@ def query(user: Dict[str, Any], level: str = "", source: str = "", repo: str = "
     since, until = resolve_window(since, until)
     visible = set(_visible_repo_keys(user))
     if repo:
-        want = set(repo_key_candidates(to_repo_key(repo)))  # S94/D69：候选集统一（S25 helper）
+        want = set(repo_key_candidates(to_repo_key(repo)))
         hit = sorted(want & visible)
         if not hit:
             raise RepoNotVisible(repo)
@@ -443,8 +429,6 @@ def query(user: Dict[str, Any], level: str = "", source: str = "", repo: str = "
     limit = max(1, min(int(limit or DEFAULT_LIMIT), MAX_LIMIT))
     offset = max(0, int(offset or 0))
     ph = ",".join("?" * len(visible))
-    # 条件以 (sql, params) 成对建模：一个条件可承载多个参数（repo_key IN 一项即 N 个），
-    # coverage / untagged 要整条剔除 task_id 条件，成对建模才剔得准（见 _scope_where_params）。
     conds: List[_Cond] = [(f"repo_key IN ({ph})", tuple(sorted(visible)))]
     task_cond_idx: Optional[int] = None
     if level:
@@ -485,7 +469,7 @@ def query(user: Dict[str, Any], level: str = "", source: str = "", repo: str = "
             cols = [d[0] for d in c.description]
             for r in c.fetchall():
                 d = dict(zip(cols, r))
-                d["msg"] = redact(d.get("msg") or "")       # 兜底脱敏（老数据）
+                d["msg"] = redact(d.get("msg") or "")
                 d["task_id"] = d.get("task_id") or None
                 d["runtime_id"] = int(d.get("runtime_id") or 0) or None
                 items.append(d)
@@ -615,4 +599,4 @@ def maybe_cleanup(interval: int = CLEANUP_INTERVAL_SEC) -> int:
     _last_cleanup = now
     return cleanup()
 
-from src.kernel.repo_key import repo_key_candidates  # S94/D69：候选集统一
+from src.kernel.repo_key import repo_key_candidates

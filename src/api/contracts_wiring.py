@@ -81,8 +81,6 @@ PORT_TARGETS: dict[str, tuple[str, ...]] = {
         "src.domains.mgmt.auth.grape_account_db",
         "src.domains.runtime.public",
         "src.domains.mgmt.public",
-        # Issue #6605：rc 契约列探测原语（repo_credential_schema_ready）只在
-        # insight public（rc 表 owner 域）；排末位，前面候选先命中、既有符号解析不变。
         "src.domains.insight.public",
     ),
     "repos": (

@@ -359,7 +359,6 @@ def _enforce_session_repo_scope(user: dict, repo_keys: list[str]):
     if is_worker_session(user):
         _tok_repo = user.get("repo_key") or ""
         if _tok_repo:
-            # Issue #3397：大小写不敏感比对（token 签发仓库写法与请求路径可能不同）
             from src.kernel.repo_key import same_repo_key
             if any(same_repo_key(_tok_repo, k) for k in repo_keys):
                 return
@@ -2811,7 +2810,6 @@ def get_issue_status(issue_id: str,
         review_point=_review_point_from_row(row[1], row[7], row[9]),
         review_status=derive_review_status(_stage, _status),
     )
-    # Issue #3944：出参带 data_scope（口径同 detail；跨域部署判定依据）。
     from src.kernel.data_scope import data_scope
     _out["data_scope"] = data_scope()
     if include_consistency:
@@ -6417,8 +6415,6 @@ def get_issue_pipeline(owner: str, repo: str, number: str,
                        seq_domain: str = Query("auto", description=_SEQ_DOMAIN_QUERY_DESC),
                        user: dict = Depends(get_current_user_or_api_key)):
     repo_keys = _repo_keys_of(owner, repo)
-    # Issue #7405：与 detail/events/status 共用同一会话作用域出口——同一
-    # (token, target) 在所有读入口得到同一 decision/reason。
     _enforce_session_repo_scope(user, repo_keys)
     guard_repo_read(user, "repo.pipeline.read", repo_keys[0])
     num = _normalize_issue_number(number)

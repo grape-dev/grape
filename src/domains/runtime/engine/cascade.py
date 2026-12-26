@@ -397,11 +397,7 @@ def record_compensation(*, agent_type: str, scene_id: str, triggered_by: str,
     return None
 
 
-# Issue #4522：同一 task 的详写事件终态提交中标记（进程内）。持有期间级联与
-# 原子收敛门让位，避免任务终态先落时把仍活跃事件提前收敛成回报丢失补偿；详写
-# 未确认落库时调用方撤销标记，由任务终态级联兜底。级联与详写须同进程才有意义。
 _detailed_terminal_lock = threading.Lock()
-#: task_id -> 登记计数（嵌套登记时减到 0 才清除）
 _detailed_terminal_tasks: Dict[str, int] = {}
 
 

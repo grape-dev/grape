@@ -21,15 +21,10 @@ from __future__ import annotations
 import threading
 import time
 
-#: 连续失败多少走「下游不可用」判定。三个发码入口共用同一计数，阈值取小值以便故障期
-#: 尽早止损：一次抖动通常已连续失败多次。
 FAILURE_THRESHOLD = 3
-#: 打开后的冷却窗口（秒）。到期放行单个探测请求。
 COOLDOWN_SECONDS = 30
-#: 同时调用下游的上限；超出即快速失败，避免线程池被打满。
 MAX_INFLIGHT = 8
 
-#: ``acquire()`` 的拒绝原因（与 verification 的失败 reason 同词表）。
 REASON_CIRCUIT_OPEN = "circuit_open"
 REASON_INFLIGHT_SATURATED = "inflight_saturated"
 
@@ -54,7 +49,6 @@ class SendGuard:
         self._probing = False
         self._inflight = 0
 
-    # -- 占用 / 结算 -----------------------------------------------------
 
     def acquire(self) -> str:
         """尝试占用一次下游调用。
@@ -68,7 +62,6 @@ class SendGuard:
                 if now - self._opened_at < self._cooldown_seconds:
                     return REASON_CIRCUIT_OPEN
                 if self._probing:
-                    # 冷却已过但探测请求仍在飞：其余请求继续快速失败
                     return REASON_CIRCUIT_OPEN
                 self._probing = True
             if self._inflight >= self._max_inflight:
@@ -86,7 +79,6 @@ class SendGuard:
             in_half_open = self._probing
             self._probing = False
             if ok is None:
-                # 中性：半开探测失败于调用之外（如 provider 未配置）→ 保持 open 等下一个周期
                 return
             if ok:
                 self._failures = 0
@@ -108,7 +100,6 @@ class SendGuard:
             self._probing = False
             self._inflight = 0
 
-    # -- 观测 -----------------------------------------------------------
 
     def snapshot(self) -> dict:
         """当前状态快照（日志/测试用）。"""

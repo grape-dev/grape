@@ -2135,9 +2135,6 @@ class _WorkerLogHandler(_logging_mod.Handler):
                     "ts": _time_mod.strftime("%Y-%m-%d %H:%M:%S", _time_mod.localtime(record.created)),
                     "level": record.levelname,
                     "message": self.format(record)[:500],
-                    # Issue #6492：任务执行期间 _execute_task 经 log_context 绑定的
-                    # task_id / runtime_id 逐行带出；非任务上下文（worker 自身告警）
-                    # 落空值/0，obs_log 侧按 field_coverage 计入缺失，不阻断落库。
                     "task_id": str(getattr(record, "task_id", "") or ""),
                     "runtime_id": int(getattr(record, "runtime_id", 0) or 0),
                 })
@@ -2456,9 +2453,6 @@ def _discover_local_runtimes() -> list[dict]:
             _logging_mod.getLogger("engine.agent").debug(
                 "model detect failed for %s: %s", r["name"], _e)
             _model = ""
-        # max_concurrent 是 worker 全局认领预算，不是单引擎容量：同 worker 的每个本机
-        # 引擎行都带同一个值，实际并发由 worker 的认领闸门按全局预算截断（引擎行上的
-        # 值只用于服务端挑选未满引擎，多引擎时是容量上界而非可叠加的份额）。
         _engine_mc = _resolve_max_concurrent()
         out.append({"name": r["name"], "display_name": (_dn.capitalize() if _dn else r["name"]),
                     "version": version, "healthy": healthy, "cli_path": cli,
@@ -6179,10 +6173,6 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
             _upgrade_env["SSL_CERT_FILE"] = _ca
         elif _insecure:
             _upgrade_env["CURL_CA_BUNDLE"] = ""
-        # Issue #4515：安装器按宿主机内存推导 runtime.env 的并发上限。运行中的 worker
-        # 已把旧值（旧安装器写死的 20）读进 os.environ，原样传下去会被安装器当成显式
-        # 覆盖、存量节点升级后仍是 20——推导只认安装器读到的旧文件语义，这里摘掉本进程
-        # 继承的那一份。
         _upgrade_env.pop("RUNTIME_MAX_CONCURRENT_TASKS", None)
 
         if is_win:
@@ -6307,7 +6297,6 @@ def _start_cli_version_check(log_sink=None):
     def _run():
         try:
             from src.domains.runtime.engine.cli_version_guard import check as _cli_version_check
-            # Issue #7034：同时核对运行解释器下限（整条工具链基线），仍是 warn-only。
             _py = "%d.%d.%d" % sys.version_info[:3]
             out = _cli_version_check(log=say, python_version=_py)
             if out.get("status") == "ok":

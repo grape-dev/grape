@@ -2639,8 +2639,6 @@ def _probe_business_api(base_url: str) -> bool:
     detail["retries"] = retries
     detail["elapsed_ms"] = round((time.monotonic() - overall_start) * 1000, 1)
     _remember_probe_result(base, ok, detail)
-    # 纯预算耗尽没有发生任何真实判定：不递增连续失败次数，避免把「没测出来」
-    # 升级成「候选不可达」的 ERROR（Issue #7602）。
     budget_exhausted_only = _is_budget_exhausted_only(detail.get("stages") or [])
     with _business_probe_lock:
         if ok:
@@ -2952,8 +2950,6 @@ def _resolve_business_base(runtime_id: int = 0,
                     f"{_redact_url(origin)}({s}"
                     f"{', ' + d['attribution'] if d.get('attribution') else ''})")
             checked = ", ".join(_checked_parts)
-            # 纯预算耗尽（所有候选都没发起过判定）与「候选被拒」是两种处置路径，
-            # 混用一套文案会把排查引向网关路由（Issue #7602）。
             exhausted_only = bool(failed) and all(
                 _is_budget_exhausted_only(d.get("stages") or [])
                 for _u, _s, d in failed)
@@ -2986,8 +2982,6 @@ def _resolve_business_base(runtime_id: int = 0,
             if _should_log_probe_failure(chain_key):
                 _log_safe(_probe_log_level(chain_key, max_streak, attribution,
                                            measured=not exhausted_only), message)
-            # 全部候选都是 403 规则拒绝时用独立 reason：这类故障的修复动作在边缘
-            # 放行（#6672），与「候选不可达」不是同一处置路径（Issue #7602）。
             denied_only = all(d.get("attribution") == _ATTRIBUTION_DENIED
                               for _u, _s, d in failed)
             _probe_metrics.observe_fallback(

@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 _REPO_ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, _REPO_ROOT)
 
-from src.domains.runtime.engine.incremental_gate import (  # noqa: E402
+from src.domains.runtime.engine.incremental_gate import (
     attribute_failures,
     build_gate_commands,
     classify_exit,
@@ -128,7 +128,6 @@ def _record_batch(state: _RunState, command: str, rc: int | None, log: str) -> N
         state.resource_batches.append(command)
     elif rc != 0:
         ids = _parse_test_ids(log)
-        # 不可解析的失败批也必须留痕，否则失败被静默吞掉、退出码仍为 0
         state.failures.extend(ids or [f"{command}:rc={rc}"])
 
 
@@ -137,7 +136,6 @@ def _execute_commands(state: _RunState, *, timeout_domain: int | None,
     started = time.monotonic()
     for command in state.commands:
         if timeout_total is not None and time.monotonic() - started >= timeout_total:
-            # 总预算耗尽：该批及其后全部未执行批只登记一次，不逐批重复登记
             state.resource_batches.append(command)
             return
         try:
@@ -173,12 +171,9 @@ def _collect_changed(parser: argparse.ArgumentParser, args: argparse.Namespace) 
         if not args.base:
             parser.error("需要 --base 或 --files-from 之一提供变更清单")
         if args.base == args.head:
-            # --base HEAD --head HEAD → 空 diff 静默通过（D6② 禁止形态）
             parser.error("--base 与 --head 相同（空 diff）；传 GATE_BASE=origin/<合入分支>")
         changed = collect_changed_files(args.base, args.head)
     if not changed:
-        # base 解析到与 head 相同树 / 空 files-from 同为空变更集：只跑守卫集、
-        # 无未覆盖标注、退 0，与 D6② 禁止的空 diff 静默通过同形，必须显式失败
         parser.error("变更清单为空（空 diff）；核对 GATE_BASE=origin/<合入分支> 是否指向正确基线")
     return changed
 

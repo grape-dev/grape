@@ -176,9 +176,6 @@ services:
       # Issue #3749：worker trace 中继上游（LGTM OTLP/HTTP 基址，不含 /v1/traces）。
       # 仅本容器承接 POST /api/runtime/traces；留空 = 中继禁用（恒 503）。
       - OTLP_RELAY_TARGET=${OTLP_RELAY_TARGET:-}
-      # Issue #7697：Android/Gradle 工具链路径与版本口径。运行期只有一个消费点——
-      # worker 启动预检（scripts/check_gradle_android_env.py）按这些值判定工具链，
-      # 因此只注入它读的键；下载端点/超时重试属构建期 build-arg，不进运行期环境。
       - GRADLE_USER_HOME=${GRADLE_USER_HOME:-/opt/gradle-user-home}
       - ANDROID_HOME=${ANDROID_HOME:-/opt/android-sdk}
       - ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-/opt/android-sdk}
@@ -192,7 +189,6 @@ services:
       - grape-data:/app/data
       # 审计 JSONL 与路径事实同卷：写侧在 worker、读侧在 mgmt（见文件头）
       - grape-audit:/var/log/grape
-      # Issue #7697：Gradle 依赖/分发包缓存卷（首次创建由镜像预置层复制内容）
       - grape-gradle-cache:/opt/gradle-user-home
       # Issue #7417（C5 灰度阶段一）：worker 跑 agent 执行环境，只读消费 configs。
       # `:ro` 只收口写入面，容器内仍可 read 到凭据文件；读取面归 C5 第二阶段。
@@ -278,10 +274,6 @@ services:
       retries: 3
       start_period: 30s
 
-  # Issue #6680：栈内应用日志采集（beta 30 天零条的结构性补口）。
-  # 四容器 json-file 日志没有任何采集路径——外层 alloy 只读宿主机文件。
-  # 这里经 docker socket 直读容器日志，打 env/service_name 标签后推 LGTM Loki；
-  # 采集配置见 alloy-config.compose.alloy（与宿主机四进程版 alloy-config.alloy 互不通用）。
   alloy:
     image: grafana/alloy:v1.5.1
     container_name: grape-alloy
@@ -291,16 +283,11 @@ services:
       - grape-worker-server
       - grape-insight-server
       - nginx
-    # GRAPE_ENV/GRAPE_JOB/GRAPE_LOKI_URL 统一经栈级 ../.env 注入（与其余服务同一口径）；
-    # 不在 environment 插值——插值只读 deploy/.env 且 environment 优先级高于 env_file，
-    # 挂两处时栈级覆盖值会被插值默认覆盖（Issue #6680 复审修正）。beta 缺省由
-    # alloy-config.compose.alloy 内的 coalesce 回落。
     env_file:
       - path: ../.env
         required: false
     volumes:
       - ./alloy-config.compose.alloy:/etc/alloy/config.alloy:ro
-      # 发现与直读都走 socket；容器目录只读挂载兜底（json-file 轮转排查/未来切文件直读）
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - /var/lib/docker/containers:/var/lib/docker/containers:ro
     restart: unless-stopped

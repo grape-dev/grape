@@ -296,9 +296,6 @@ def probe_deep(engine_name: str, cli_path: str = "", deadline=None) -> dict:
         _parts = [(result.stderr or "").strip()[-_PROBE_TEXT_CHARS:],
                   (result.stdout or "").strip()[-_PROBE_TEXT_CHARS:]]
         err = "\n".join(p for p in _parts if p)
-        # Issue #6728：codearts wrapper 指向不存在的安装 target 时 127 +
-        # "No such file or directory"——归类为可诊断错误码（携带 wrapper/target
-        # 真实路径），其余引擎的 127 语义不同，保持原文案不误伤。
         if (result.returncode == 127 and "No such file or directory" in err
                 and engine_name == "codearts"):
             _wm = _codearts_wrapper_target_missing_error(cmd)

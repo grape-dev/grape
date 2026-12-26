@@ -704,8 +704,6 @@ class LogLineBody(BaseModel):
     ts: str = ""
     level: str = ""
     message: str = ""
-    # Issue #6492：worker 侧逐行打标（执行上下文 log_context 绑定的 task_id /
-    # runtime_id）。可选字段：旧 worker 不带 → 空/0，落库语义与现状一致。
     task_id: str = ""
     runtime_id: int = 0
 
@@ -1084,7 +1082,6 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
             _ri_val = _ri_sanitized
             _ri_platform = (rt.get("provider") or "").strip() or _parse_ri_platform(_ri_val)
             _ri_type = (rt.get("runtime_type") or "").strip() or ("cloud" if _ri_platform else "local")
-            # 存量行是否已由 provider 托管；UPDATE 分支在回写前读取，INSERT 分支即 False。
             _prior_cloud = False
             if row:
                 rid = row[0]
@@ -1369,8 +1366,6 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
             if _ca_val is not None:
                 _set.append(f"{_ca_col}=?")
                 _vals.append(_ca_val)
-        # Issue #6708：opencode 状态库 + 探活失败归因指标（口径同 acp：模型字段恒有
-        # 默认值，随心跳一并写回；列由注册式迁移 202612240002 补齐）。
         for _oc_col, _oc_val in (("opencode_state_db_bytes", body.opencode_state_db_bytes),
                                  ("opencode_state_db_wal_bytes", body.opencode_state_db_wal_bytes),
                                  ("opencode_state_db_total_bytes", body.opencode_state_db_total_bytes),
@@ -3927,7 +3922,6 @@ def _serve_cached_worker_package(*, nginx_redirect: bool):
     from src.kernel import worker_package as wp
     pkg = wp.PKG_PATH
     if not os.path.isfile(pkg):
-        # 先取状态再登记：刚失败的构建在错误体里可区分「构建失败」（登记后仍会重启一次构建）
         st = wp.background_build_status()
         wp.start_background_build()
         if st.get("state") == "failed":
@@ -3945,7 +3939,7 @@ def _serve_cached_worker_package(*, nginx_redirect: bool):
         )
     try:
         stale = wp.cache_stamp_stale()
-    except Exception as _e:  # noqa: BLE001
+    except Exception as _e:
         log.warning(f"worker_package: cache stamp check failed: {_e}")
         stale = False
     if stale:

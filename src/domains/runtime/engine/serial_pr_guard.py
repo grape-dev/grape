@@ -129,7 +129,6 @@ def evaluate_serial_pr_blocks(lifecycle, now_ts: float, threshold_sec: float,
     out: dict = {}
     blocked_issue_refs: set = set()
     threshold = float(threshold_sec)
-    # 人工放行集合（Issue #6704）：TTL 内的 (repo, pr_number) 不计阻塞、不阻塞后序建 PR。
     _released = released or set()
 
     for row in list(lifecycle or []):

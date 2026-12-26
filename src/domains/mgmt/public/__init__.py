@@ -2901,7 +2901,6 @@ def clear_autopilot_failure_state_any(task_id, next_run_at, updated_at) -> int:
 
 
 
-#: Issue #6605：legacy bot 列物理存在性探测缓存（列名 → 是否存在）；每进程每列一次。
 _legacy_column_state: dict = {}
 _legacy_column_warned: set = set()
 
@@ -2926,7 +2925,7 @@ def _legacy_column_present(column: str) -> bool:
         with _any_cursor() as c:
             cols, probe_error = _table_columns_probe(c, "managed_repos")
             present = True if probe_error else column in cols
-    except Exception:  # noqa: BLE001 - 探测失败不拦截回落路径
+    except Exception:
         present = True
     _legacy_column_state[column] = present
     return present

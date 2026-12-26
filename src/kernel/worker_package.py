@@ -404,9 +404,6 @@ def _ensure_grape_cli_wheel_impl(whl_dir: str) -> str:
             _promote_wheels(stage, whl_dir)
         finally:
             shutil.rmtree(stage, ignore_errors=True)
-        # Issue #7034：低于部署门的轮子不得随包下发（懒构建结果同样要过门）。
-        # 删除失败仅告警不中断；非破坏性写入下的兜底清理只针对低于门的旧轮子，
-        # 同名新内容已由 ``_promote_wheels`` 原子覆盖，其余版本由回收链处理。
         for f in _below_floor_grape_wheels(whl_dir):
             try:
                 os.remove(os.path.join(whl_dir, f))
@@ -1111,9 +1108,6 @@ def _wheels_fingerprint() -> str:
     return h.hexdigest()[:8]
 
 
-#: 安装包按目标平台裁剪的变体（Issue #4428）。Linux 默认变体保持双架构 Python
-#: 捆绑；Windows 变体剥离 python-<arch>/ 与由此产生的 symlink 成员（Windows 走
-#: 宿主 Python + wheels，Linux ELF 解释器不可用）。
 _VARIANT_DEFAULT = "linux"
 
 
@@ -1238,13 +1232,12 @@ def _write_sha256sums(tar: tarfile.TarFile, members: list[tuple[str, bytes]]):
 def _build_async():
     try:
         build_package()
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         log.error(
             f"worker_package: background build failed: {e}"
             f" (code={_compute_worker_code_version()})")
         _finish_bg_build(gen, "failed", str(e)[:200])
-    except BaseException as e:  # noqa: BLE001
-        # build_package 对 BaseException 明确 re-raise：同样要复位闩锁，否则线程退出即永久卡死
+    except BaseException as e:
         log.error(f"worker_package: background build aborted: {type(e).__name__}: {e}")
         _finish_bg_build(gen, "failed", f"{type(e).__name__}: {e}"[:200])
         raise
@@ -1556,7 +1549,6 @@ def build_package(*, validate_manifest: bool = True) -> str:
             os.remove(tmp)
         except OSError:
             pass
-        # 构建失败可观测（Issue #6923）：ERROR 带 pkg/code 戳与耗时
         log.error(
             f"worker_package: build failed after {_time.monotonic() - _t0:.1f}s: "
             f"pkg={_cached_pkg_code_version() or 'none'} "

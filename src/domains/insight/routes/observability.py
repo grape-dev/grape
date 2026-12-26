@@ -301,7 +301,6 @@ def obs_alert_serial_pr_release(body: SerialPRReleaseBody,
         if reason == "pr_not_blocked":
             raise HTTPException(status_code=404,
                                 detail={"code": 404, "message": "pr not found or not blocked"})
-        # write_failed / metrics_unavailable 属服务端故障，不是「PR 不存在」
         raise HTTPException(status_code=500, detail={"code": 500, "message": "release failed"})
     resolved_n = alerts_mod.resolve_serial_pr_events(rk)
     return {"ok": True, "repo": rk, "pr_number": int(body.pr_number or 0),

@@ -10,7 +10,6 @@
 #     [--root] \
 #     [--engine auto|opencode|hermes|none]
 #     [--service-name <unit-name>]
-#     [--with-android-toolchain]   # Issue #7697：可选预置 Gradle 8.13 / Android SDK 35
 #
 # 同机多 worker（Issue #3418）：每个安装目录是一个独立实例。systemd unit 名默认按实例
 # 派生（普通 worker: runtime-agent-<dir 哈希>，沙箱: sandbox-worker-<cred_uid8>），
@@ -515,16 +514,12 @@ esac
 
 log "Install dir: $INSTALL_DIR | Device: $DEVICE | Controller: $SERVER | Arch: $TARGET_ARCH | Mode: $([ "$ROOT_MODE" = 1 ] && echo root/systemd || echo user/nohup)"
 
-# ===== 1. 准备 Python >= 3.12 =====
 # 优先级（bundled-first-2026-11-20）：包内自带解释器（python-<arch>/ 分目录，standalone
-# 免编译）→ 系统 python3.13/python3.12（均需 >= 3.12）/python3 兜底，最新版本先试；
-# 与 scripts/install-pull.sh 的 _pick_system_python 同一候选序列（源级守卫比对两处）。
 # 理由：包内 wheels 是按捆绑解释器版本打的（当前 cp312），优先用系统 Python 时
 # ABI 对不上（3.11 装 cp312 轮子、3.14 装 cp312 轮子都失败），离线安装必回退在线。
 # 包内解释器要等第 3 步解压后才可用，故此处只做系统探测留作兜底。
 pick_python() {
   # Issue #7595：发现链 python3.x → python3 → python → Windows/MSYS py -3。
-  # Issue #7034：候选与门槛同步收紧到 >= 3.12（低于 3.12 的解释器不随包使用）。
   for py in python3.13 python3.12 python3 python; do
     if command -v "$py" >/dev/null 2>&1 && "$py" -c 'import sys; sys.exit(0 if sys.version_info >= (3,12) else 1)' 2>/dev/null; then
       echo "$py"; return 0
@@ -973,7 +968,6 @@ mkdir -p "$INSTALL_DIR/data"
 # ===== 3.5 包内解释器补探测（解压后）+ 架构校验（Issue #515）=====
 # 双保险：① 按 TARGET_ARCH 选 python-<arch>/ 目录（与包内捆绑目录对应）；
 #         ② 试运行 --version 确认可执行（免解析 ELF，交叉架构/损坏包提前暴露）。
-# 不匹配 → 跳过包内解释器并引导安装系统 Python>=3.12，确保在线安装兜底路径可达
 # （旧实现：x86_64 机选中 aarch64 解释器 → venv 创建时 Exec format error 直接退出）。
 # 注：python/ 单目录为老主控旧包格式兜底（同样过 --version 校验，防交叉架构误选）。
 _pick_bundled_python() {
@@ -1119,13 +1113,8 @@ _install_grape_online() {
     && log "grape CLI installed (online): $VENV/bin/grape" \
     || log "Warning: grape-cli online install failed, no `grape` inside agent yet; worker runs fine without it"; return 0
 }
-# 随包轮子发行名不定（`grape` 或 `grape_cli`），按文件路径安装可避开名字/glob 不匹配。
-# Issue #7034：低于部署门的随包轮子不得静默装入——低于下限只告警并回落在线。
-# 包内可能同时带多个 grape 轮子（重建残留 / 人工落轮），装入哪个不得取决于 glob 顺序。
-# 门禁值与 src/kernel/cli_version.py 同源，由 scripts/check_runtime_baseline.py 校验一致性。
 GRAPE_CLI_MIN_VERSION="0.3.4"
-# >>> bundled-grape-wheel-pick:begin（tests/kernel/test_install_worker_grape_wheel_pick.py 抽取执行，勿改标记）
-_grape_wheel_pick() {  # 输出 `PICK<TAB>path`（版本最高的过门轮子）与 `BELOW|UNPARSED<TAB>name`
+_grape_wheel_pick() {
   "$VENV/bin/python" - "$GRAPE_CLI_MIN_VERSION" "$@" <<'PY'
 import re, sys
 
@@ -1155,7 +1144,6 @@ if best:
     print("PICK\t" + best)
 PY
 }
-# <<< bundled-grape-wheel-pick:end
 _GRAPE_WHEEL=""
 _grape_wheels=()
 for _w in "$INSTALL_DIR"/wheels/grape*.whl; do
@@ -1164,7 +1152,7 @@ for _w in "$INSTALL_DIR"/wheels/grape*.whl; do
 done
 if [ ${#_grape_wheels[@]} -gt 0 ]; then
   while IFS=$'\t' read -r _kind _wpath; do
-    [ -n "$_kind" ] || continue          # 解析进程无输出（venv python 不可用）→ 空行，不算诊断
+    [ -n "$_kind" ] || continue
     case "$_kind" in
       PICK)  _GRAPE_WHEEL="$_wpath" ;;
       BELOW) log "WARN toolchain: bundled grape wheel $_wpath 低于 $GRAPE_CLI_MIN_VERSION，拒绝离线装入" ;;
@@ -1281,13 +1269,8 @@ else
 fi
 
 # ===== 5. 写入接入配置（凭据 + 主系统地址，权限 600）=====
-# >>> mc-derive:begin（tests/deploy/test_issue_4515_deploy_config.py 抽取本段执行，勿改标记）
-# Issue #4515：默认并发按宿主机内存推导（每 1.5GiB 一个并发槽，1~20）。
-# 显式覆盖只认两档：本次安装的环境变量；旧 runtime.env 标记 explicit，或旧安装器
-# 尚未写标记但值不等于它当年的默认 20（运维手改）。旧安装器写死的 20 是旧默认、
-# 不是运维选择——重装/自动升级把它当覆盖会重演本单的小内存 OOM 现场。
 _MC_LEGACY_DEFAULT=20
-_MC_BYTES_PER_SLOT_KB=1572864          # 1.5 GiB，与 engine/concurrency.py 的 BYTES_PER_SLOT 同值
+_MC_BYTES_PER_SLOT_KB=1572864
 _MC_MEMINFO="${_MC_MEMINFO:-/proc/meminfo}"
 _MC_SOURCE_KEY=RUNTIME_MAX_CONCURRENT_SOURCE
 _OLD_MAX_CONCURRENT=""
@@ -1297,7 +1280,6 @@ if [ -f "${ENV_FILE:-/nonexistent}" ]; then
   _OLD_MC_SOURCE="$(grep -m1 "^${_MC_SOURCE_KEY}=" "$ENV_FILE" 2>/dev/null | cut -d= -f2- || true)"
 fi
 _derive_max_concurrent() {
-  # 输出「<并发> <来源>」，来源 ∈ explicit|derived
   _mc_env="$(printf '%s' "${RUNTIME_MAX_CONCURRENT_TASKS:-}" | tr -d '[:space:]')"
   _mc_old="$(printf '%s' "${_OLD_MAX_CONCURRENT:-}" | tr -d '[:space:]')"
   _mc_old_src="$(printf '%s' "${_OLD_MC_SOURCE:-}" | tr -d '[:space:]')"
@@ -1326,7 +1308,6 @@ _derive_max_concurrent() {
   [ "$_mc" -gt "$_MC_LEGACY_DEFAULT" ] && _mc="$_MC_LEGACY_DEFAULT"
   printf '%s derived' "$_mc"
 }
-# <<< mc-derive:end
 _MC_RESOLVED="$(_derive_max_concurrent)"
 MAX_CONCURRENT_TASKS="${_MC_RESOLVED%% *}"
 MAX_CONCURRENT_SOURCE="${_MC_RESOLVED#* }"
@@ -1860,10 +1841,6 @@ else
   log "Warning: codegraph check FAILED ('codegraph --version' not available); worker runs fine, knowledge baseline will be degraded"
 fi
 
-# ===== 5.9b Android/Gradle 工具链（可选，Issue #7697）=====
-# 默认不安装（主机形态按需启用）；显式 --with-android-toolchain 或
-# GRAPE_INSTALL_ANDROID_TOOLCHAIN=1 时调用随包幂等安装脚本，并把结果路径写入
-# runtime.env 供 worker 进程继承。失败只告警不阻断注册，运行期预检显式报 env_missing。
 install_android_toolchain() {
   if [ "$WITH_ANDROID_TOOLCHAIN" != "1" ]; then
     log "Android/Gradle toolchain not requested (pass --with-android-toolchain to preinstall)"
@@ -2129,8 +2106,6 @@ ExecStartPre=-/bin/sh -c '"$VENV/bin/python" "$INSTALL_DIR/scripts/go_toolchain_
 # 异版本 PYTHONHOME 让 worker 与 agent 里的 grape 启动即 SRE module mismatch。
 # UnsetEnvironment 在 fork 出的进程里移除这两个变量（systemd >= 235）。
 UnsetEnvironment=PYTHONHOME PYTHONPATH
-# Issue #4515：内存压力止于业务 cgroup，不靠 global OOM 随机杀进程。用百分比随宿主
-# 内存伸缩（7.4G 节点 MemoryMax≈5.5G）；固定值在小内存节点上会大于 MemTotal，等于没有约束。
 MemoryAccounting=yes
 MemoryHigh=70%
 MemoryMax=75%

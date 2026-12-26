@@ -332,13 +332,6 @@ def _legacy_fallback_log(repo_key: str, field: str) -> None:
         log.debug(_msg)
 
 
-# ── Issue #6605：rc 读路径 schema 守卫（每进程探测一次）─────────────────────────
-# grape_t_repo_credentials 归 insight；非 owner 库只有跨域视图（列快照）或没有视图，
-# 缺列/缺关系时 rc 查询必然 miss/报错并逐请求回落 legacy 列（rc miss 刷告警）。
-# 探测原语在 owner 域（insight public.repo_credential_schema_ready），kernel 经
-# tokens 端口转发——R1 禁止 kernel import domains，探测不新增反向依赖。
-#: 决议后的 rc 契约状态：``None`` = 探测不可用（端口未提供该符号/探测自身失败），
-#: 不拦截读路径、保持原行为；dict = 可信探测结果（ready/missing/probe_ok）。
 _rc_schema_guard_state: "dict | None" = None
 _rc_schema_guard_resolved: bool = False
 _rc_schema_guard_warned: bool = False
@@ -376,7 +369,7 @@ def _rc_schema_state() -> "dict | None":
     _rc_schema_guard_state = None
     try:
         probed = _rc_schema_probe_impl()
-    except Exception:  # PortNotBound / 旧实现无该符号：不拦截
+    except Exception:
         return None
     if isinstance(probed, dict) and probed.get("probe_ok"):
         _rc_schema_guard_state = probed

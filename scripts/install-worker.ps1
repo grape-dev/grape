@@ -11,8 +11,6 @@
 # docs/deployment/windows-worker-autostart.md。
 #
 # 流程：
-#   1. 从主控公开端点下载运行包 grape-worker.tar.gz（无需鉴权，包内无敏感信息；
-#      Issue #4428：请求 ?os=windows 取 Windows 变体，剥离 Linux 双架构 Python 运行时）
 #   2. 解压到用户目录（默认 $HOME\grape，-Dir 可改）
 #   3. 建 venv + 安装最小依赖
 #   4. 写入接入配置（凭据 token + 主系统地址）
@@ -405,8 +403,6 @@ if (-not $Py) {
 }
 
 # ===== 2. 下载运行包（公开端点，无需鉴权）=====
-# Issue #4428：Windows 变体不含 python-<arch>/（Linux ELF 解释器在 Windows 不可用），
-# 下载体积显著下降，包内无 symlink 成员，避免 bsdtar 在 Windows 无符号链接特权下报错。
 $PkgUrl = "$Server/api/runtime/grape-worker.tar.gz?os=windows"
 $TmpPkg = Join-Path $env:TEMP "grape-worker-$(Get-Random).tar.gz"
 Log "Downloading package: $PkgUrl"
@@ -828,16 +824,9 @@ if (Test-Path $EnvFile) {
     }
 }
 
-# >>> mc-derive-ps1:begin（tests/deploy/check_issue_4515_ps1_derive.ps1 抽取本段执行，勿改标记）
-# Issue #4515：默认并发按宿主机内存推导（每 1.5GiB 一个并发槽，1~20）。
-# 显式覆盖只认两档：本次安装的环境变量；旧 runtime.env 标记 explicit，或旧安装器
-# 尚未写标记但值不等于它当年的默认 20（运维手改）。旧安装器写死的 20 是旧默认、
-# 不是运维选择——重装/自动升级把它当覆盖会重演本单的小内存 OOM 现场。
 $LegacyMaxConcurrentDefault = 20
 $MaxConcurrentCap = 20
 function Resolve-WorkerMaxConcurrent {
-    # 输出「并发值 + 来源（explicit|derived）」，判据与 install-worker.sh 的
-    # _derive_max_concurrent 同口径。TotalMemoryBytes 为 0 = 读不到宿主内存，回退上限。
     param(
         [string]$EnvValue = $null,
         [string]$OldValue = $null,
@@ -867,7 +856,6 @@ function Resolve-WorkerMaxConcurrent {
     }
     return [pscustomobject]@{ Value = $max; Source = 'derived' }
 }
-# <<< mc-derive-ps1:end
 
 $OldMaxValue = $null
 $OldMaxSource = $null

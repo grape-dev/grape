@@ -43,23 +43,23 @@ from src.domains.mgmt.auth.verification_store import (
     VerificationStoreError,
 )
 
-CODE_TTL = 600              # 验证码有效期 10 分钟（秒）
+CODE_TTL = 600
 
 CODE_LENGTH = _vo.CODE_LENGTH
 
-MAX_ATTEMPTS = 5            # 验证码验证失败上限
+MAX_ATTEMPTS = 5
 
-SEND_INTERVAL = 60          # 同一邮箱发送间隔（秒）
+SEND_INTERVAL = 60
 
-MAX_SEND_PER_WINDOW = 3     # 窗口内最大发送次数
+MAX_SEND_PER_WINDOW = 3
 
-MAX_IP_PER_WINDOW = 5       # IP 维度窗口内最大请求次数（需求 19）
+MAX_IP_PER_WINDOW = 5
 
-WINDOW_SECONDS = 600        # 窗口大小 10 分钟（秒）
+WINDOW_SECONDS = 600
 
-SHADOW_MAX_AGE = 3600       # 影子记录（限流占位）老化时间（秒）
+SHADOW_MAX_AGE = 3600
 
-CLEANUP_PROBABILITY = 0.1   # 过期清理触发概率（避免每次发送全表扫描）
+CLEANUP_PROBABILITY = 0.1
 
 SCENES = frozenset({
     "register",
@@ -74,9 +74,6 @@ SCENES = frozenset({
 })
 
 
-# ---------------------------------------------------------------------------
-# 仓储装配
-# ---------------------------------------------------------------------------
 
 def _connection():
     """当前连接句柄。
@@ -91,9 +88,6 @@ def _connection():
 _store = VerificationCodeStore(_connection)
 
 
-# ---------------------------------------------------------------------------
-# 值对象门面（历史私有名保留，存量测试/工具直接使用）
-# ---------------------------------------------------------------------------
 
 def generate_code() -> str:
     """生成 6 位数字验证码。"""
@@ -144,9 +138,6 @@ def _expires_str(ttl: float = CODE_TTL) -> str:
     return _vo.expires_str(ttl)
 
 
-# ---------------------------------------------------------------------------
-# 仓储访问（fail-closed 策略在这一层，仓储只报错）
-# ---------------------------------------------------------------------------
 
 def _count_recent_sends(email: str, window: int = WINDOW_SECONDS, scene: str = "") -> int:
     """统计邮箱在窗口内的发送次数。D46 P1-7: 异常时 fail-closed 返回大值。
@@ -158,7 +149,7 @@ def _count_recent_sends(email: str, window: int = WINDOW_SECONDS, scene: str = "
     try:
         return _store.count_sends_since(email, scene, since)
     except VerificationStoreError:
-        return MAX_SEND_PER_WINDOW + 1  # fail-closed
+        return MAX_SEND_PER_WINDOW + 1
 
 
 def _count_recent_ip_requests(ip: str, window: int = WINDOW_SECONDS) -> int:
@@ -169,7 +160,7 @@ def _count_recent_ip_requests(ip: str, window: int = WINDOW_SECONDS) -> int:
     try:
         return _store.count_ip_since(ip, since)
     except VerificationStoreError:
-        return MAX_IP_PER_WINDOW + 1  # fail-closed
+        return MAX_IP_PER_WINDOW + 1
 
 
 def _last_send_time(email: str, scene: str) -> float:
@@ -177,11 +168,10 @@ def _last_send_time(email: str, scene: str) -> float:
     try:
         created_at = _store.last_created_at(email, scene)
     except VerificationStoreError:
-        return time.time()  # fail-closed: 认为刚发过
+        return time.time()
     if not created_at:
         return 0.0
     try:
-        # Issue #3469 A：created_at 是 UTC 串，必须按 UTC 解析
         return _parse_utc_str(created_at)
     except Exception:
         return time.time()
@@ -248,9 +238,6 @@ def _cleanup_expired() -> None:
         pass
 
 
-# ---------------------------------------------------------------------------
-# 限流策略
-# ---------------------------------------------------------------------------
 
 def _rate_limit_rejection(rl_key: str, scene: str, ip: str = ""):
     """限流策略判定：放行返回 ``None``，否则返回拒绝响应 dict。
@@ -260,27 +247,21 @@ def _rate_limit_rejection(rl_key: str, scene: str, ip: str = ""):
     """
     now = time.time()
 
-    # 发送间隔检查（60 秒）
     last = _last_send_time(rl_key, scene)
     if last and (now - last) < SEND_INTERVAL:
         remaining = int(SEND_INTERVAL - (now - last))
-        # Issue #3469 复审（错误码小瑕疵）：60s 间隔拒绝必须与"发信失败"区分开，
-        # 带 retry_after 让前端能倒计时，而不是把它报成 CODE_SEND_FAILED。
         return {"ok": False, "error_code": "RATE_LIMITED", "retry_after": remaining,
                 "message": f"请 {remaining} 秒后再试"}
 
-    # 窗口次数检查（3 次/10 分钟）
     recent = _count_recent_sends(rl_key, scene=scene)
     if recent >= MAX_SEND_PER_WINDOW:
         return {"ok": False, "error_code": "RATE_LIMITED",
                 "retry_after": WINDOW_SECONDS,
                 "message": "请求过于频繁，请稍后再试"}
 
-    # IP 维度限流（5 次/10 分钟）
     if ip:
         ip_count = _count_recent_ip_requests(ip)
         if ip_count >= MAX_IP_PER_WINDOW:
-            # Issue #3469 复审 P2：IP 超限要说成 IP 超限，不能冒充「该邮箱被限流」
             return {"ok": False, "error_code": "IP_LIMITED",
                     "message": "当前网络请求过于频繁，请稍后再试"}
 
@@ -306,7 +287,6 @@ def check_rate_limit(rl_key: str, scene: str, ip: str = "") -> dict:
     if rejection is not None:
         return rejection
 
-    # Issue #3469 H：限流检查通过 → 落影子记录，让后续请求看到本次
     _write_shadow_record(rl_key, scene, ip)
 
     return {"ok": True, "message": "OK"}
@@ -324,31 +304,20 @@ def count_sends(key: str, scene: str, window_seconds: int = WINDOW_SECONDS) -> i
         return _store.count_sends_since(key, scene, since)
     except VerificationStoreError as e:
         log.warning(f"count_sends failed (scene={scene}): {e}")
-        return 10 ** 6  # fail-closed
+        return 10 ** 6
 
 
-# ---------------------------------------------------------------------------
-# 发送 / 校验编排
-# ---------------------------------------------------------------------------
 
-#: 限流类错误码：客户端该退避重试 → 429。
 SEND_RATE_LIMIT_CODES = frozenset({"RATE_LIMITED", "IP_LIMITED"})
 
-#: 发码失败的统一归类（Issue #6292）：其它错误码是服务端/上游故障 → 503。
-#: 两种 503 必须可区分：provider 未配置 = ``EMAIL_NOT_CONFIGURED``（路由在发码前判），
-#: 上游邮件服务不可用 = ``CODE_SEND_FAILED``；落库失败 = ``CODE_STORE_FAILED``。
-#:
-#: 失败 reason 的封闭词表（Issue #7042）：日志字段、熔断拒绝原因与
-#: ``grape_beta_apply_send_code_failure_total{reason}`` 共用一份取值，标签基数因此有界。
 SEND_FAILURE_REASONS = (
-    "rate_limited",         # 限流（429）
-    "store_unavailable",    # 验证码落库失败
-    "upstream_unavailable", # 邮件下游失败
-    "circuit_open",         # 熔断打开，未调用下游
-    "inflight_saturated",   # 并发闸满，未调用下游
+    "rate_limited",
+    "store_unavailable",
+    "upstream_unavailable",
+    "circuit_open",
+    "inflight_saturated",
 )
 
-#: 5xx 的默认重试间隔（秒）：客户端据此退避，避免故障期重试放大。
 DEFAULT_RETRY_AFTER_SECONDS = 30
 
 _DEFAULT_FAILURE_MESSAGES = {
@@ -473,17 +442,10 @@ def send_code(email: str, scene: str, ip: str = "", rate_limit_key: str = "",
     if rejection is not None:
         return rejection
 
-    # 生成验证码
     code = generate_code()
     code_hash = _stored_hash(code, target)
     expires = _expires_str()
 
-    # P1-5 修复：先发邮件，成功后再写 DB。
-    # 旧实现先写 DB 后发邮件——邮件发送失败时验证码已落库，用户收不到邮件但验证码存在。
-    # P0-2 修复：send_verification_code 返回 False 时（SMTP/Resend 发送失败）不写 DB。
-    #
-    # 发送闸（Issue #7042）：限流判定已完成（429 语义优先），真正的下游调用前过熔断与
-    # in-flight 上限——故障期快速失败，不再让排队请求占满线程池。
     guard = get_send_guard()
     blocked = guard.acquire()
     if blocked:
@@ -502,7 +464,6 @@ def send_code(email: str, scene: str, ip: str = "", rate_limit_key: str = "",
             return failed
         guard.release(True)
     except RuntimeError as e:
-        # provider 未配置属配置问题，不计入下游失败（中性结算，不推进熔断计数）
         guard.release(None)
         log.warning(f"Email service error: {e}")
         return {"ok": False, "message": str(e)}
@@ -513,21 +474,16 @@ def send_code(email: str, scene: str, ip: str = "", rate_limit_key: str = "",
         _log_send_failure(scene, failed, SendOutcome(False, error_type=type(e).__name__))
         return failed
 
-    # 邮件发送成功 → 存储验证码到 DB
     try:
         _store.insert(rl_key, code_hash, scene, ip, expires, _now_str())
     except VerificationStoreError as e:
         log.warning(f"Store verification code failed (email already sent): {e}")
-        # Issue #3469 M：邮件已发出但落库失败 → 用户拿到的码无法校验，
-        # 旧实现仍返回 ok=True（前端当成已发送，用户输码必然失败）。
-        # 明确返回失败，让前端提示重试（重新发码会走完整限流+落库流程）。
         return {
             "ok": False,
             "message": "验证码发送失败，请重试",
             "error_code": "CODE_STORE_FAILED",
         }
 
-    # 清理过期验证码（best-effort）
     _cleanup_expired()
 
     return {"ok": True, "message": "验证码已发送"}
@@ -556,45 +512,37 @@ def verify_code(email: str, scene: str, code: str, target: str = "",
     """
     email = email.lower().strip()
 
-    # 开发环境固定验证码
     if is_dev_verification_code(code):
         log.info(f"Dev verification code used for {email} (scene={scene})")
-        # 需求8/16: 固定验证码使用时记录审计日志
         from src.domains.mgmt.auth import audit as auth_audit
         auth_audit.log_audit("dev_verification_code_used",
                              detail={"email": auth_audit.mask_email(email), "scene": scene})
         return {"ok": True}
 
-    # 取该 key+scene 下全部未使用行（不再只取最新一条）
     try:
         rows = _store.active_rows(email, scene)
         if rows:
             had_any = True
         else:
-            # 区分「从没发过」与「发过但已用掉/已作废」；影子记录
-            # （code_hash='' 的限流占位）不算发过码，避免误判为已使用。
             had_any = _store.has_any_code(email, scene)
     except VerificationStoreError as e:
         log.warning(f"Query verification code failed: {e}")
         return {"ok": False, "message": "验证码校验失败，请稍后重试",
                 "error_code": "CODE_INVALID"}
 
-    # 逐行判过期（Issue #3469 A：UTC 串按 UTC 解析）
     now = time.time()
     valid, expired = [], []
     for row in rows:
         try:
             exp_ts = _parse_utc_str(row[3])
         except Exception:
-            expired.append(row)  # 时间串坏了按过期处理
+            expired.append(row)
             continue
         (valid if now <= exp_ts else expired).append(row)
 
-    # 命中任一未过期行即通过；同时作废该 key+scene 下全部未使用行
     for row in valid:
         if _match_stored_hash(row[1], code, target):
             if not consume:
-                # 只判定不消费：调用方还会校验其它前置条件（如二次因子）
                 return {"ok": True}
             if not _mark_all_used(email, scene):
                 log.warning(f"Consume verification codes failed for {email} scene={scene}")
@@ -603,13 +551,11 @@ def verify_code(email: str, scene: str, code: str, target: str = "",
             return {"ok": True}
 
     if valid:
-        # 有未过期行但都不匹配 → 错码。对所有仍有效行各 attempts+1（J）
         for row in valid:
             _increment_attempts(row[0], row[2])
         return {"ok": False, "message": "验证码错误", "error_code": "CODE_INVALID"}
 
     if expired:
-        # 只剩过期行：顺手作废，避免每次校验重复扫描
         _mark_all_used(email, scene)
         return {"ok": False, "message": "验证码已过期，请重新获取",
                 "error_code": "CODE_EXPIRED"}

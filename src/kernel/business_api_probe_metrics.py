@@ -47,7 +47,6 @@ from __future__ import annotations
 
 from typing import Any
 
-# ===== 收集器（install 前为 None，调用点全部 no-op）=====
 
 _PROBE: Any = None
 _FALLBACK: Any = None
@@ -56,7 +55,6 @@ _STAGE_PROBE: Any = None
 _STAGE_BUDGET: Any = None
 _INSTALL_REGISTRY: Any = None
 
-# outcome 枚举（控基数）
 OUTCOME_REACHABLE = "reachable"
 OUTCOME_UNREACHABLE = "unreachable"
 OUTCOME_SKIPPED = "skipped"
@@ -65,7 +63,6 @@ _OUTCOMES = frozenset({
     OUTCOME_REACHABLE, OUTCOME_UNREACHABLE, OUTCOME_SKIPPED, OUTCOME_GUARD_OFF,
 })
 
-# fallback reason 枚举（控基数）
 REASON_DEGRADED = "degraded"
 REASON_DENIED_DEGRADED = "denied_degraded"
 REASON_UNREACHABLE_FALLBACK = "unreachable_fallback"
@@ -77,7 +74,6 @@ _REASONS = frozenset({
     REASON_NO_CANDIDATE, REASON_STRICT_BLOCKED, REASON_EXCEPTION_FALLBACK,
 })
 
-# 阶段枚举（Issue #7602）：阶段数固定，标签基数由阶段 × outcome × attribution 决定。
 STAGE_HEALTH = "health"
 STAGE_ISSUES = "issues"
 _STAGES = frozenset({STAGE_HEALTH, STAGE_ISSUES})
@@ -90,7 +86,6 @@ _STAGE_OUTCOMES = frozenset({
     STAGE_OUTCOME_BUDGET_EXHAUSTED,
 })
 
-# 探测判定字面量：`prompt_builder` 的阶段明细与指标标签取自同一枚举，两处不再各写一份。
 ATTRIBUTION_DENIED = "denied"
 ATTRIBUTION_FRONTEND_TAKEOVER = "frontend_takeover"
 ATTRIBUTION_PROBE_BUDGET = "probe_budget"
@@ -113,15 +108,12 @@ _STAGE_ATTRIBUTIONS = frozenset({
     STAGE_ATTRIBUTION_OTHER,
 })
 
-# task env 注入失败 reason 枚举（控基数，Issue #6810）
 REASON_CANDIDATES_REJECTED = "candidates_rejected"
 REASON_MISSING = "missing"
 _INJECT_FAIL_REASONS = frozenset({
     REASON_NO_CANDIDATE, REASON_CANDIDATES_REJECTED, REASON_MISSING, REASON_DEGRADED,
 })
 
-# source 枚举（与 `_business_candidate_chain` / `_select_local_business_base` 来源标签
-# 保持一致，控基数）；`unreachable_fallback` 是本机选择全失败的兜底来源。
 KNOWN_SOURCES = frozenset({
     "explicit_config", "local_business_port", "server_base_url",
     "worker_connect_url", "exception_fallback", "unreachable_fallback",
@@ -167,7 +159,7 @@ def install(registry: Any) -> None:
             ["stage"],
             registry=registry,
         )
-    except ValueError:  # pragma: no cover - 同一 registry 重复注册（幂等）
+    except ValueError:
         return
     _PROBE = _new_probe
     _FALLBACK = _new_fallback
