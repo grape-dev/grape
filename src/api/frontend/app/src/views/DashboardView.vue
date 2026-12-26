@@ -368,6 +368,20 @@
               </button>
             </div>
           </div>
+          <div v-if="detail.scope !== 'official'" class="dbv-namingbar">
+            <span class="dbv-namingbar-t">{{ t('naming_title') }}</span>
+            <select v-model="namingPresetId" class="dbv-naming-select">
+              <option v-for="p in NAMING_PRESETS" :key="p.id" :value="p.id">
+                {{ namingPresetLabel(p) }}
+              </option>
+            </select>
+            <button class="ap-btn bt-mini" @click="applySceneNaming(namingPresetId)">
+              {{ t('naming_apply') }}
+            </button>
+            <button class="ap-btn bt-mini" @click="restoreDefaultNaming()">
+              {{ t('naming_restore_default') }}
+            </button>
+          </div>
           <div class="ap-grid">
             <template
               v-for="(node, i) in flowEditing ? editNodes : viewNodes"
@@ -395,7 +409,7 @@
                   >
                   <span class="ap-nd-name"
                     >{{ agentIcon(node.tag || node.id) }}
-                    {{ agentLabel(node.tag || node.id) }}</span
+                    {{ nodeDisplayName(node) }}</span
                   >
                   <span v-if="nodeSoulActive(node)" class="dbv-soul-badge"
                     :class="{ 'soul-badge-btn': flowEditing }" :title="nodeSoulTitle(node)"
@@ -410,9 +424,23 @@
                   >
                 </div>
                 <div v-if="node.enabled !== false" class="ap-nd-desc">
-                  {{ agentDesc(node.tag || node.id) }}
+                  {{ nodeDuty(node) }}
                 </div>
                 <div v-else class="ap-nd-off-lbl">{{ t('not_needed_in_scene') }}</div>
+                <div v-if="flowEditing && node.enabled !== false" class="ap-nd-naming">
+                  <input
+                    v-model="node.display_name"
+                    class="dbv-naming-input"
+                    maxlength="50"
+                    :placeholder="t('naming_display_name')"
+                  />
+                  <input
+                    v-model="node.duty"
+                    class="dbv-naming-input"
+                    maxlength="200"
+                    :placeholder="t('naming_duty')"
+                  />
+                </div>
                 <div v-if="scopeViolationOf(node)" class="ap-nd-violation">
                   {{ scopeViolationHint(scopeViolationOf(node)) }}
                 </div>
@@ -1840,6 +1868,14 @@ import { isRepoManaged } from '../lib/repos-managed.js'
 import { stashCurrentRepo, stashReposBind } from '../lib/repos-bind-handoff.js'
 import { toRole } from '../lib/roles.js'
 import {
+  NAMING_PRESETS,
+  applyNamingPreset as applyNamingPresetToNodes,
+  getNamingPreset,
+  resolveNamingPresetAction,
+  resolveNodeDisplayName,
+  resolveNodeDuty,
+} from '../lib/naming-presets.js'
+import {
   linkedRepoDisplayName,
   linkedRepoOptionFor as findLinkedRepoOption,
   linkedRepoBranchFallback,
@@ -2202,6 +2238,8 @@ const detailPrSub = ref(false)
 // 编辑/创建共用
 const editNodes = ref([])
 const flowEditing = ref(false)
+const namingPresetId = ref(NAMING_PRESETS[0].id)
+const editNaming = ref({})
 // 创建
 const createName = ref('')
 const createDesc = ref('')
@@ -3005,6 +3043,28 @@ function agentLabel(tag) {
 }
 function agentDesc(tag) {
   return t('desc_' + tag)
+}
+function namingT(key, params) {
+  if (!G.I18N || typeof G.I18N.t !== 'function') return key
+  return G.I18N.t(key, params)
+}
+function namingPresetLabel(preset) {
+  const p = typeof preset === 'string' ? getNamingPreset(preset) : preset
+  if (!p) return ''
+  const text = namingT(p.labelKey)
+  return text && text !== p.labelKey ? text : p.id
+}
+function nodeDisplayName(node) {
+  const tag = node && (node.tag || node.id) ? node.tag || node.id : ''
+  return resolveNodeDisplayName(node, namingT, function () {
+    return agentLabel(tag)
+  })
+}
+function nodeDuty(node) {
+  const tag = node && (node.tag || node.id) ? node.tag || node.id : ''
+  return resolveNodeDuty(node, namingT, function () {
+    return agentDesc(tag)
+  })
 }
 function canToggle(tag) {
   // 2026-11-27：全放开——场景编辑/新建场景里所有角色（含 VOD、Issue）都可取消。
@@ -4188,6 +4248,8 @@ function serializeNodes(nodes) {
       engine_runtime_uids: n.engine_runtime_uids || [],
       engine_selector: n.engine_selector || {},
       engine_priorities: n.engine_priorities || {},
+      display_name: n.display_name || '',
+      duty: n.duty || '',
     }
   })
 }
@@ -4213,6 +4275,8 @@ function applyDraftNodes(draft) {
       en.engine_runtime_uids = dn.engine_runtime_uids || []
       en.engine_selector = dn.engine_selector || {}
       en.engine_priorities = dn.engine_priorities || {}
+      en.display_name = dn.display_name || ''
+      en.duty = dn.duty || ''
     }
   })
   return true
@@ -4493,27 +4557,34 @@ function scopeViolationHint(v) {
 function buildNodesPayload(nodes) {
   return nodes
     .filter((n) => n.enabled && nodeConfigured(n))
-    .map((n, i, arr) => ({
-      id: n.id,
-      tag: n.tag,
-      skill: String(n.skill || '').trim(),
-      skill_id: n.skill_id || 0,
-      soul: soulText(n),
-      soul_name: String(n.soul_name || '').trim(),
-      mode: n.mode || 'emit',
-      next: i < arr.length - 1 ? arr[i + 1].id : 'done',
-      handoff: i < arr.length - 1 ? 'a2a' : 'complete',
-      skip: n.skip || [],
-      enabled: true,
-      plugins: n.plugins || [],
-      plugin_pending: n.plugin_pending || [],
-      plugin_user_confirmed: n.plugin_user_confirmed || [],
-      // uids 与 selector 互斥随 node 全量透传；已绑 ids 且全部有 uid 时按 D11 输出 uids 清 ids
-      engine_runtime_ids: (n.engine_runtime_uids || []).length ? [] : (n.engine_runtime_ids || []),
-      engine_runtime_uids: n.engine_runtime_uids || [],
-      engine_selector: n.engine_selector || {},
-      engine_priorities: n.engine_priorities || {},
-    }))
+    .map(function (n, i, arr) {
+      const row = {
+        id: n.id,
+        tag: n.tag,
+        skill: String(n.skill || '').trim(),
+        skill_id: n.skill_id || 0,
+        soul: soulText(n),
+        soul_name: String(n.soul_name || '').trim(),
+        mode: n.mode || 'emit',
+        next: i < arr.length - 1 ? arr[i + 1].id : 'done',
+        handoff: i < arr.length - 1 ? 'a2a' : 'complete',
+        skip: n.skip || [],
+        enabled: true,
+        plugins: n.plugins || [],
+        plugin_pending: n.plugin_pending || [],
+        plugin_user_confirmed: n.plugin_user_confirmed || [],
+        // uids 与 selector 互斥随 node 全量透传；已绑 ids 且全部有 uid 时按 D11 输出 uids 清 ids
+        engine_runtime_ids: (n.engine_runtime_uids || []).length ? [] : (n.engine_runtime_ids || []),
+        engine_runtime_uids: n.engine_runtime_uids || [],
+        engine_selector: n.engine_selector || {},
+        engine_priorities: n.engine_priorities || {},
+      }
+      const dn = String(n.display_name || '').trim()
+      const duty = String(n.duty || '').trim()
+      if (dn) row.display_name = dn
+      if (duty) row.duty = duty
+      return row
+    })
 }
 function collectLinkedRepos() {
   return linkedRepos.value
@@ -5017,6 +5088,7 @@ function stayEditing() {
 function discardUnsavedEdit() {
   flowEditing.value = false
   G.window._dashboardEditing = false
+  syncNamingPresetFromSaved()
   clearDashEditMode()
   clearDashDraft(dashOwner.value, dashName.value, 'edit', detail.value ? detail.value.id : '')
   editBaseline.value = ''
@@ -5318,6 +5390,7 @@ function loadSceneDetail(sceneId) {
       const pipeline = scenePipeline ? scenePipeline.pipeline : scenePipelines.value[sceneId] || {}
       detail.value = scene
       viewNodes.value = (pipeline && pipeline.nodes) || []
+      syncNamingPresetFromSaved()
       agents.value = dashData2.agents || []
       agentEngines.value = dashData2.agent_engines || {}
       // Issue #3508：加载场景引擎健康双指标（独立兜底，失败不阻塞详情渲染）
@@ -5546,6 +5619,7 @@ function enterFlowEdit() {
           })
           const originalNodes = (sc && sc.pipeline && sc.pipeline.nodes) || []
           buildEditNodes(originalNodes, agents.value)
+          editNaming.value = normalizeNamingMeta(detail.value && detail.value.naming)
           // 基线 = 服务端当前形态；若随后恢复了草稿，diff 自然为「有未保存改动」
           editBaseline.value = editNodesSnapshot()
           flowEditing.value = true
@@ -5559,6 +5633,7 @@ function enterFlowEdit() {
           // 流程数据取不到仍允许进编辑态（用空节点兜底），但要留痕
           console.warn('[enterFlowEdit] 流程节点加载失败，进入空编辑态', e2)
           buildEditNodes(null, agents.value)
+          editNaming.value = normalizeNamingMeta(detail.value && detail.value.naming)
           editBaseline.value = editNodesSnapshot()
           flowEditing.value = true
           G.window._dashboardEditing = true
@@ -5604,6 +5679,8 @@ function buildEditNodes(originalNodes, ags) {
         engine_runtime_uids: node.engine_runtime_uids || a.engine_runtime_uids || [],
         engine_selector: node.engine_selector || a.engine_selector || {},
         engine_priorities: node.engine_priorities || {},
+        display_name: node.display_name || '',
+        duty: node.duty || '',
       }
     }
     return {
@@ -5626,8 +5703,65 @@ function buildEditNodes(originalNodes, ags) {
       engine_runtime_uids: [],
       engine_selector: {},
       engine_priorities: {},
+      display_name: '',
+      duty: '',
     }
   })
+}
+function persistSceneNaming(nodes, naming, onSuccess) {
+  const sceneId = detail.value && detail.value.id
+  if (!sceneId) return
+  API()
+    .put(
+      '/scenes/' +
+        encodeURIComponent(sceneId) +
+        '?repo=' +
+        encodeURIComponent(dashOwner.value + '/' + dashName.value),
+      { nodes: nodes, naming: naming }
+    )
+    .then(function () {
+      if (detail.value) detail.value.naming = naming
+      if (typeof onSuccess === 'function') onSuccess()
+      app().showToast(t('scene_saved'))
+    })
+    .catch(function (e) {
+      app().showToast(t('save_failed', { msg: (e.detail && e.detail.message) || e.message }))
+    })
+}
+function normalizeNamingMeta(naming) {
+  return naming && typeof naming === 'object' && !Array.isArray(naming) ? naming : {}
+}
+function syncNamingPresetFromSaved() {
+  const saved =
+    detail.value && detail.value.naming && typeof detail.value.naming === 'object'
+      ? detail.value.naming.preset
+      : ''
+  namingPresetId.value = NAMING_PRESETS.some((p) => p.id === saved)
+    ? saved
+    : NAMING_PRESETS[0].id
+  editNaming.value = {}
+}
+function applyNamingPresetToSelection(presetId, restoreDefault) {
+  const action = resolveNamingPresetAction(presetId, restoreDefault)
+  namingPresetId.value = action.presetId
+  if (flowEditing.value) {
+    editNodes.value = applyNamingPresetToNodes(editNodes.value, action.presetId, namingT)
+    editNaming.value = restoreDefault ? {} : action.meta
+    return
+  }
+  const current = (detail.value && detail.value.nodes) || viewNodes.value || []
+  const next = applyNamingPresetToNodes(current, action.presetId, namingT)
+  const meta = restoreDefault ? {} : action.meta
+  persistSceneNaming(next, meta, function () {
+    viewNodes.value = next
+    if (detail.value) detail.value.nodes = next
+  })
+}
+function applySceneNaming(presetId) {
+  applyNamingPresetToSelection(presetId, false)
+}
+function restoreDefaultNaming() {
+  applyNamingPresetToSelection(NAMING_PRESETS[0].id, true)
 }
 function saveSceneEdit() {
   // Issue #5999：保存前 trim；启用节点必须 skill 或 Soul 至少其一
@@ -5636,13 +5770,14 @@ function saveSceneEdit() {
     app().showToast(soulErr)
     return
   }
+  const namingMeta = normalizeNamingMeta(editNaming.value)
   API()
     .put(
       '/scenes/' +
         encodeURIComponent(detail.value.id) +
         '?repo=' +
         encodeURIComponent(dashOwner.value + '/' + dashName.value),
-      { nodes: buildNodesPayload(editNodes.value) }
+      { nodes: buildNodesPayload(editNodes.value), naming: namingMeta }
     )
     .then(function () {
       G.window._dashboardEditing = false
@@ -5678,6 +5813,7 @@ function cancelSceneEdit() {
   G.window._dashboardEditing = false
   flowEditing.value = false
   editBaseline.value = ''
+  syncNamingPresetFromSaved()
   clearDashEditMode()
   clearDashDraft(dashOwner.value, dashName.value, 'edit', detail.value.id)
 }
@@ -9415,4 +9551,35 @@ onBeforeUnmount(function () {
   margin-top: 12px;
   padding-top: 16px;
 }
+.dbv-namingbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0 12px;
+}
+.dbv-namingbar-t {
+  font-size: 12px;
+  color: var(--t2);
+}
+.dbv-naming-select,
+.dbv-naming-input {
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: var(--bg2);
+  color: var(--t1);
+  font-size: 12px;
+  padding: 4px 8px;
+}
+.ap-nd-naming {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+.dbv-naming-input {
+  width: 100%;
+  box-sizing: border-box;
+}
+
 </style>

@@ -646,7 +646,8 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
     for s in scene_list:
         nodes = s.get("nodes")
         if nodes is not None:
-            cfg = {"name": s["name"], "nodes": nodes, "onboarding": s.get("onboarding") or "repo-onboarding"}
+            cfg = {"name": s["name"], "nodes": nodes, "onboarding": s.get("onboarding") or "repo-onboarding",
+                   "naming": s.get("naming") or {}}
         else:
             cfg = get_pipeline_config(s["id"], repo_key=repo_key) or {}
         for n in (cfg.get("nodes") or []):
@@ -689,6 +690,7 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
                        "ready": _ready,
                        "missing_skills": _missing_skills,
                        "linked_repos": s.get("linked_repos") or [],
+                       "naming": s.get("naming") or {},
                        "is_pinned": int(s.get("is_pinned") or 0),
                        "pinned_at": s.get("pinned_at") or "",
                        "pipeline": cfg})
@@ -3754,7 +3756,8 @@ def get_scene_detail(scene_id: str, repo: str = "",
             "display_name": cfg.get("display_name") or cfg["name"],
             "onboarding": cfg.get("onboarding", ""),
             "scene_type": cfg.get("scene_type", "standard"),
-            "advanced_options": _declared_options}
+            "advanced_options": _declared_options,
+            "naming": cfg.get("naming") or {}}
 @router.get("/skills/{agent_type}", operation_id="scenes_skills_for_agent", summary="List skills for agent type", description="Lists selectable skills for an agent type (search + scope filter + paging). Response contract: each skill item exposes (skill_id, scope, skill_name) which together form the unique selection key for frontend consumers — official/repo/user scoped skills may share the same skill_name, so skill_name alone MUST NOT be used as a selection/cache key.")
 def list_skills_for_agent(agent_type: str, user: dict = Depends(get_current_user_or_api_key),
                           q: str = "", scope: str = "", repo: str = "",
@@ -3932,6 +3935,8 @@ class SceneNodeInput(BaseModel):
     # Issue #4362：节点 artifacts 声明（分组 schema {enforce, required[], optional[]}）；
     # 空=未声明（不校验）。保存端只做同组重复 key 严格校验，未知键忽略（向前兼容）。
     artifacts: dict = {}
+    display_name: str | None = None
+    duty: str | None = None
 
 class CreateSceneRequest(BaseModel):
     scene_id: str = ""
@@ -3942,9 +3947,8 @@ class CreateSceneRequest(BaseModel):
     icon: str = ""
     scene_type: str = "standard"  # deprecated, 保留向后兼容
     pr_subscription_enabled: bool = False
-    linked_repos: list = []  # [{repo_key, branch}] 关联仓库（跨仓库协同开发）
-    # 可选：仓库标识（owner/repo）。query 的 repo 优先；放 body 也接受，避免
-    # 「客户端把 repo 写进 body → 被忽略 → 报仓库级场景需要先选择仓库」的坑（C4）。
+    linked_repos: list = []
+    naming: dict | None = None
     repo: str = ""
 
 class UpdateSceneRequest(BaseModel):
@@ -3953,7 +3957,8 @@ class UpdateSceneRequest(BaseModel):
     nodes: list[SceneNodeInput] = []
     icon: str | None = None
     pr_subscription_enabled: bool | None = None
-    linked_repos: list | None = None  # None=不更新；[] = 清空关联仓库
+    linked_repos: list | None = None
+    naming: dict | None = None
 
 class ApplySceneRequest(BaseModel):
     scene_id: str
@@ -3980,6 +3985,90 @@ def _validate_scene_node_roles(nodes: list):
                 "message": f"节点角色非法：'{_id}'（节点 id 必须为角色名），"
                            f"合法角色：{', '.join(sorted(_roles))}"})
 
+NODE_DISPLAY_NAME_MAX_LEN = 50
+NODE_DUTY_MAX_LEN = 200
+NAMING_PRESET_MAX_LEN = 50
+NAMING_KEYS = frozenset({"preset", "nodes"})
+NAMING_NODE_KEYS = frozenset({"display_name", "duty"})
+
+
+def _validate_node_naming_fields(node: dict, tag: str):
+    for field, max_len in (("display_name", NODE_DISPLAY_NAME_MAX_LEN),
+                           ("duty", NODE_DUTY_MAX_LEN)):
+        if field not in node:
+            continue
+        value = node.get(field)
+        if not isinstance(value, str) or not value.strip():
+            raise HTTPException(status_code=400, detail={
+                "code": 400,
+                "message": f"节点 {tag} 的 {field} 不能为空"})
+        if len(value) > max_len:
+            raise HTTPException(status_code=400, detail={
+                "code": 400,
+                "message": (f"节点 {tag} 的 {field} 超长：当前 {len(value)} 字符，"
+                            f"上限 {max_len} 字符")})
+
+
+def _reject_unknown_keys(payload: dict, allowed, label: str):
+    unknown = sorted(str(k) for k in payload if k not in allowed)
+    if unknown:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "message": f"{label}包含未知字段：{'、'.join(unknown)}"})
+
+
+def _validate_scene_naming(naming):
+    if not isinstance(naming, dict):
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "message": "命名配置 naming 必须为对象"})
+    _reject_unknown_keys(naming, NAMING_KEYS, "命名配置")
+    if "preset" in naming:
+        preset = naming.get("preset")
+        if not isinstance(preset, str) or not preset.strip():
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": "命名配置 preset 必须为非空字符串"})
+        if len(preset) > NAMING_PRESET_MAX_LEN:
+            raise HTTPException(status_code=400, detail={
+                "code": 400,
+                "message": (f"命名配置 preset 超长：当前 {len(preset)} 字符，"
+                            f"上限 {NAMING_PRESET_MAX_LEN} 字符")})
+    if "nodes" not in naming:
+        return
+    nodes_map = naming.get("nodes")
+    if not isinstance(nodes_map, dict):
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "message": "命名配置 naming.nodes 必须为对象映射"})
+    from src.domains.runtime.public import known_agent_roles
+    from src.kernel.agent_roles import ROLES as CANONICAL_ROLES
+    allowed_roles = set(known_agent_roles()) | set(CANONICAL_ROLES)
+    for key, entry in nodes_map.items():
+        if key not in allowed_roles:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": f"命名配置节点 '{key}' 不是合法角色"})
+        if not isinstance(entry, dict):
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": f"命名配置节点 {key} 必须为对象"})
+        _reject_unknown_keys(entry, NAMING_NODE_KEYS, f"命名配置节点 {key} ")
+        _validate_node_naming_fields(entry, str(key))
+
+
+def _extract_scene_naming(body) -> dict | None:
+    if "naming" not in body.model_fields_set:
+        return None
+    _validate_scene_naming(body.naming)
+    return body.naming
+
+
+def _scene_nodes_payload(nodes: list) -> list:
+    out = []
+    for node in nodes:
+        payload = node.model_dump()
+        for field in ("display_name", "duty"):
+            if field not in node.model_fields_set:
+                payload.pop(field, None)
+        out.append(payload)
+    return out
+
+
 def _validate_scene_nodes(nodes: list, *, require_configured: bool = True):
     """Issue #5999：场景节点 Soul 校验（创建/更新/复制共用同一口径）。
 
@@ -3999,6 +4088,7 @@ def _validate_scene_nodes(nodes: list, *, require_configured: bool = True):
         if not isinstance(node, dict):
             continue
         tag = str(node.get("tag") or node.get("id") or "").strip()
+        _validate_node_naming_fields(node, tag)
         enabled = node.get("enabled", True) is not False
         raw_soul = node.get("soul")
         if isinstance(raw_soul, str) and len(raw_soul) > SOUL_MAX_LEN:
@@ -4416,10 +4506,10 @@ def create_scene(body: CreateSceneRequest, user: dict = Depends(require_org_memb
 
     _require_scene_repo_write(user, repo_key, "repo.scene.create")
 
-    # 校验 engine_runtime_ids：scope=repo 的引擎必须属于当前仓库，且 tag 必须包含节点标签
-    _validate_scene_node_roles(nodes_json := [n.model_dump() for n in body.nodes])
-    _validate_scene_nodes(nodes_json)  # Issue #5999：skill 或 soul 至少其一 / soul ≤20000
-    _validate_scene_node_artifacts(nodes_json)  # Issue #4362：artifacts 声明严格校验（重复 key 400）
+    _validate_scene_node_roles(nodes_json := _scene_nodes_payload(body.nodes))
+    _validate_scene_nodes(nodes_json)
+    _validate_scene_node_artifacts(nodes_json)
+    _scene_naming = _extract_scene_naming(body)
     _validate_scene_engine_ids(nodes_json, repo_key, user.get("username") or "",
                                    user.get("org_id") or "")
     # Issue #4443：新建场景若声明了池内无引擎具备的角色 → 400（落库即注定永久 queued）
@@ -4458,7 +4548,8 @@ def create_scene(body: CreateSceneRequest, user: dict = Depends(require_org_memb
             repo_key=repo_key, nodes=nodes_json, created_by=user.get("username") or "",
             icon=body.icon or "", scene_type="standard",
             pr_subscription_enabled=1 if body.pr_subscription_enabled else 0,
-            linked_repos=_linked_repos, user_id=user.get("id") or 0)
+            linked_repos=_linked_repos, user_id=user.get("id") or 0,
+            naming=_scene_naming)
     except Exception as e:
         err_upper = str(e).upper()
         if "UNIQUE" in err_upper or "DUPLICATE" in err_upper:
@@ -4789,7 +4880,8 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
             created_by=username, icon=source_icon or "",
             scene_type=existing.get("scene_type") or "standard",
             pr_subscription_enabled=pr_sub,
-            linked_repos=linked_repos, user_id=user.get("id") or 0)
+            linked_repos=linked_repos, user_id=user.get("id") or 0,
+            naming=existing.get("naming") or None)
     except Exception as e:
         err_upper = str(e).upper()
         if "UNIQUE" in err_upper or "DUPLICATE" in err_upper:
@@ -5451,15 +5543,16 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
         except Exception:
             pass
 
+    _require_scene_repo_write(user, repo_key, "repo.scene.update")
     existing = _query_scene_by_id(scene_id, repo_key=repo_key)
     if not existing:
         raise HTTPException(status_code=404, detail={"code": 404, "message": f"场景 '{scene_id}' 不存在"})
 
-    nodes_json = [n.model_dump() for n in body.nodes]
-    # Issue #955：节点 id 角色枚举校验（非法角色 400）
+    nodes_json = _scene_nodes_payload(body.nodes)
     _validate_scene_node_roles(nodes_json)
-    _validate_scene_nodes(nodes_json)  # Issue #5999：skill 或 soul 至少其一 / soul ≤20000
-    _validate_scene_node_artifacts(nodes_json)  # Issue #4362：artifacts 声明严格校验（重复 key 400）
+    _validate_scene_nodes(nodes_json)
+    _validate_scene_node_artifacts(nodes_json)
+    _scene_naming = _extract_scene_naming(body)
     if repo_key:
         _validate_scene_engine_ids(nodes_json, repo_key, user.get("username") or "",
                                    user.get("org_id") or "")
@@ -5533,7 +5626,8 @@ def update_scene(scene_id: str, body: UpdateSceneRequest, user: dict = Depends(r
         scene_id=scene_id, repo_key=repo_key, nodes=_update_nodes,
         name=body.name, description=body.description, icon=body.icon,
         pr_subscription_enabled=1 if _pr_sub_on else 0 if _pr_sub_on is not None else None,
-        linked_repos=_linked_repos, user_id=user.get("id") or 0)
+        linked_repos=_linked_repos, user_id=user.get("id") or 0,
+        naming=_scene_naming)
 
     log.info(f"Scene updated: id={scene_id} by user={user.get('id')}")
     # MR !3108 架构复审 C-2：linked_repos 写入留痕（仅当本次请求携带该字段时记；

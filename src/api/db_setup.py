@@ -5792,6 +5792,14 @@ def _migrate_tables():
     try:
         with db_lock:
             c = db.cursor()
+            _ensure_column(c, "devops_pipeline_scene", "naming", "TEXT DEFAULT '{}'")
+            db.commit()
+            log.info("Added devops_pipeline_scene.naming column")
+    except Exception as e:
+        log.warning(f"Add devops_pipeline_scene.naming column failed: {e}")
+    try:
+        with db_lock:
+            c = db.cursor()
             _ensure_column(c, "devops_pipeline_scene", "deploy_url", "VARCHAR(512) DEFAULT ''")
             db.commit()
             log.info("Added devops_pipeline_scene.deploy_url column")

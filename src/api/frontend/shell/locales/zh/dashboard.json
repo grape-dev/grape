@@ -468,5 +468,22 @@
   "reveal_err_no_password": "请先在账户设置中设置登录密码后再取回明文",
   "reveal_err_failed": "取回明文失败",
   "unnamed_device": "未命名设备",
-  "create_failed": "创建失败"
+  "create_failed": "创建失败",
+  "naming_title": "命名包",
+  "naming_preset_default": "默认包",
+  "naming_preset_video": "视频制作包",
+  "naming_apply": "套用",
+  "naming_restore_default": "恢复默认",
+  "naming_display_name": "展示名",
+  "naming_duty": "职责描述",
+  "naming_video_aligner_name": "编排",
+  "naming_video_aligner_duty": "梳理视频选题与制作目标，确认素材与风格要求",
+  "naming_video_planner_name": "写稿",
+  "naming_video_planner_duty": "产出分镜脚本与拍摄制作计划",
+  "naming_video_generator_name": "制作",
+  "naming_video_generator_duty": "生成画面、配音与字幕等素材",
+  "naming_video_validator_name": "剪辑",
+  "naming_video_validator_duty": "审核素材质量并完成剪辑校样",
+  "naming_video_releaser_name": "发布",
+  "naming_video_releaser_duty": "发布成片并完成多平台分发"
 }
