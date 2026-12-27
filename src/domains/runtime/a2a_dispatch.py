@@ -13,6 +13,7 @@ from src.domains.runtime.a2a_repo_scope import (
     normalize_a2a_repository,
 )
 from src.domains.runtime.slotted_state import build_annotations, init_slotted
+from src.domains.runtime.engine.qa_review_dispatch_guard import ancestor_memo_scope
 
 
 _DEFAULT_DISPATCH_TIMEOUT_SECONDS = 30.0
@@ -1118,6 +1119,7 @@ def _enforce_dispatch_pre_gates(repo_key: str, seq: int, agent_name: str,
                         "session. Use force=true or reissue to override manually.")}
 
 
+@ancestor_memo_scope
 def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                      skill_name: str = "", skill_id: int = 0, skill_path: str = "",
                      runtime_id: int = 0, backend: str = "", issue_number="",

@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import os
+import threading
+from collections import OrderedDict
+from contextlib import contextmanager
+from functools import wraps
 
 from src.api.a2a_dispatch_idempotency import detect_comment_only_rectification
 from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
@@ -24,16 +28,81 @@ REASON_DEDUP_BY_REVIEWED_HEAD = "dedup_by_reviewed_head"
 
 _QA_COMPLETED_STATUS = ("completed",)
 
-_QA_DEDUPE_ANCHOR_ANCHOR = "_grape_runtime_qa_dedupe_ancestor_undetermined_total"
+_QA_DEDUPE_ANCHOR = "_grape_runtime_qa_dedupe_ancestor_undetermined_total"
 _qa_dedupe_ancestor_undetermined_total = None
 try:
     from src.domains.runtime.engine.obs_counter import register as _obs_register
     _qa_dedupe_ancestor_undetermined_total = _obs_register(
-        _QA_DEDUPE_ANCHOR_ANCHOR,
+        _QA_DEDUPE_ANCHOR,
         "grape_runtime_qa_dedupe_ancestor_undetermined_total",
         "qa reviewed-head dedupe ancestor relation undetermined (issue #6821)")
 except Exception as _e:
     log.warning(f"qa dedupe ancestor counter unavailable: {type(_e).__name__}: {_e}")
+
+
+_ANCESTOR_MEMO_LIMIT = 128
+_ancestor_memo_lock = threading.Lock()
+_ancestor_memo_entries: OrderedDict = OrderedDict()
+_ancestor_memo_token = 0
+_ancestor_memo_local = threading.local()
+
+
+def _active_memo_token() -> int:
+    stack = getattr(_ancestor_memo_local, "stack", None)
+    return int(stack[-1]) if stack else 0
+
+
+@contextmanager
+def dedupe_ancestor_memo_scope():
+    global _ancestor_memo_token
+    stack = getattr(_ancestor_memo_local, "stack", None)
+    if stack is None:
+        stack = []
+        _ancestor_memo_local.stack = stack
+    if stack:
+        stack.append(stack[-1])
+        try:
+            yield stack[-1]
+        finally:
+            stack.pop()
+        return
+    with _ancestor_memo_lock:
+        _ancestor_memo_token += 1
+        token = _ancestor_memo_token
+    stack.append(token)
+    try:
+        yield token
+    finally:
+        stack.pop()
+        with _ancestor_memo_lock:
+            stale = [key for key in _ancestor_memo_entries if key[0] == token]
+            for key in stale:
+                _ancestor_memo_entries.pop(key, None)
+
+
+def ancestor_memo_scope(func):
+    @wraps(func)
+    def _wrapped(*args, **kwargs):
+        with dedupe_ancestor_memo_scope():
+            return func(*args, **kwargs)
+    return _wrapped
+
+
+def _ancestor_memo_get(key):
+    with _ancestor_memo_lock:
+        if key not in _ancestor_memo_entries:
+            return False, None
+        _ancestor_memo_entries.move_to_end(key)
+        return True, _ancestor_memo_entries[key]
+
+
+def _ancestor_memo_put(key, value) -> None:
+    with _ancestor_memo_lock:
+        if key in _ancestor_memo_entries:
+            _ancestor_memo_entries.move_to_end(key)
+        _ancestor_memo_entries[key] = value
+        while len(_ancestor_memo_entries) > _ANCESTOR_MEMO_LIMIT:
+            _ancestor_memo_entries.popitem(last=False)
 
 
 def _bump_ancestor_undetermined() -> None:
@@ -110,15 +179,24 @@ def evaluate_reviewed_head_dedupe(repo_key: str, pr_number, anchor_sha: str,
     from src.domains.runtime.engine.branch_guard import _ancestor_relation
     _repo_dir_exists = bool(repo_dir and os.path.isdir(repo_dir))
     _rel_memo: dict[tuple[str, str], bool | None] = {}
+    _scope_token = _active_memo_token()
 
     def _ancestor_for(_head: str, _anchor_sha_source: str):
         _k = (_anchor, _head)
         if _k in _rel_memo:
             return _rel_memo[_k]
+        _memo_key = (_scope_token, repo_key, repo_dir or "", _anchor, _head)
+        if _scope_token:
+            _hit, _cached = _ancestor_memo_get(_memo_key)
+            if _hit:
+                _rel_memo[_k] = _cached
+                return _cached
         _rel = _ancestor_relation(
             _anchor, _head, repo_dir, repo_key=repo_key,
             target=f"refs/pull/{_pr}/head")
         _rel_memo[_k] = _rel
+        if _scope_token:
+            _ancestor_memo_put(_memo_key, _rel)
         if _rel is None:
             log.warning(
                 f"qa review dedupe: ancestor undetermined "

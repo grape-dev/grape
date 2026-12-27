@@ -26,6 +26,7 @@ from src.domains.runtime.engine.a2a_sha_authority import (
     DELIVERY_SHA_SOURCE_API,
     DELIVERY_SHA_SOURCE_ANCHOR,
 )
+from src.domains.runtime.engine.qa_review_dispatch_guard import ancestor_memo_scope
 
 
 def _apply_skill_dispatch_payload(evt: dict, res: dict) -> None:
@@ -8104,6 +8105,7 @@ def dispatch_delayed_recheck(seq: int) -> bool:
         return False
 
 
+@ancestor_memo_scope
 def drain_queued_a2a(prior_seq: int) -> list:
     if not prior_seq:
         return []
@@ -8371,6 +8373,7 @@ def _dispatch_capacity_busy_queued(qseq, repo_key, agent_type, issue_id, payload
     return True
 
 
+@ancestor_memo_scope
 def reconcile_queued_a2a(repo_key: str = "") -> list:
     if _in_a2a_drain():
         log.info(f"a2a queue reconcile: re-entrant call skipped repo={repo_key or '*'}")
