@@ -1813,8 +1813,8 @@ def insert_runtime_credential(token_hash: str, name: str, scope: str, owner_id: 
                       tuple(_rc_vals))
             return {"action": "inserted", "id": int(c.lastrowid or 0)}
         except Exception as exc:
-            msg = str(exc)
-            if "UNIQUE" in msg or "1062" in msg or "Duplicate" in msg:
+            from src.kernel.db_errors import duplicate_key
+            if duplicate_key(exc):
                 return {"action": "duplicate", "id": 0}
             raise
 
@@ -1994,7 +1994,8 @@ def ensure_device_credential(hostname: str, token_hash: str, last_ip: str) -> di
                       (token_hash, hostname, hostname, last_ip))
             return {"action": "inserted", "id": int(c.lastrowid or 0)}
         except Exception as exc:
-            if "UNIQUE" in str(exc) or "1062" in str(exc) or "Duplicate" in str(exc):
+            from src.kernel.db_errors import duplicate_key
+            if duplicate_key(exc):
                 return {"action": "duplicate", "id": 0}
             raise
 
@@ -2044,8 +2045,8 @@ def register_device_credential_any(hostname: str, token_hash: str, last_ip: str)
             c.execute(_any_sql("runtime_credential_register_device"),
                       (token_hash, hostname, hostname, last_ip))
         except Exception as exc:
-            _s = str(exc).upper()
-            if "UNIQUE" in _s or "1062" in _s or "DUPLICATE" in _s:
+            from src.kernel.db_errors import duplicate_key
+            if duplicate_key(exc):
                 log.debug(f"register_device_credential_any duplicate: {hostname}")
                 return {"action": "duplicate", "id": 0}
             raise

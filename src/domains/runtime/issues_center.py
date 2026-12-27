@@ -645,8 +645,10 @@ def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
                       org_id: str = "",
                       owner_user_id: str = "",
                       creator: str = "",
-                      no_dispatch: bool | None = None) -> int | None:
+                      no_dispatch: bool | None = None,
+                      return_created: bool = False) -> "int | None | tuple[int | None, bool]":
     from src.kernel.repo_key import to_repo_key, split_owner_repo
+    from src.kernel.db_errors import duplicate_key
     repo_key = to_repo_key(repo_key)
     try:
         owner = split_owner_repo(repo_key)[0] or ""
@@ -677,6 +679,7 @@ def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
         log.warning(f"ensure_issue_task: org drift rejected repo={repo_key} issue=#{issue_number} "
                     f"passed_org={org_id} → repo_org={_repo_org}")
     org_id = _repo_org
+    _created_new = False
     with db_lock:
         c = _rt_db.cursor()
         c.execute(
@@ -684,6 +687,45 @@ def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
             (repo_key, issue_number)
         )
         row = c.fetchone()
+        if not row:
+            if not title:
+                title = _get_issue_title(repo_key, issue_number)
+            if not description:
+                description = f"{event_type or 'Issue'}：请在任务中心查看并处理。"
+            _subtask_val = subtask_mode if subtask_mode >= 0 else _get_issue_subtask_mode(repo_key, issue_number)
+            _parent_val = _get_issue_parent(repo_key, issue_number)
+            _created_by_insert = (creator or "").strip() or (sender or "").strip()
+            try:
+                c.execute(
+                    "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, task_description, status, stage, is_subtask_mode, parent_issue_number, parent_issue_id, org_id, created_by, no_dispatch) "
+                    "VALUES (?,?,?,?,?,?,'active',?,?,?,?,?,?,?)",
+                    (user_id, target, repo_key, issue_number, title, description,
+                     _stage_for_new_card(repo_key, issue_number,
+                                         str((_stage_info or {}).get("stage") or "").strip()),
+                     _subtask_val, _parent_val, _get_issue_parent_id(repo_key, issue_number), org_id,
+                     _created_by_insert, 1 if no_dispatch else 0)
+                )
+            except Exception as _exc:
+                _rt_db.rollback()
+                if not duplicate_key(_exc):
+                    raise
+                c = _rt_db.cursor()
+                c.execute(
+                    "SELECT id, conversation_id, status FROM issue WHERE repo_key=? AND issue_number=? ORDER BY id LIMIT 1",
+                    (repo_key, issue_number)
+                )
+                row = c.fetchone()
+                if not row:
+                    raise HTTPException(status_code=409, detail={
+                        "code": 409, "error_code": "issue_already_exists",
+                        "issue_number": issue_number,
+                        "message": f"Issue #{issue_number} 已存在，但本地任务暂不可读，请稍后重试",
+                    })
+            else:
+                _rt_db.commit()
+                task_id = c.lastrowid
+                linked = None
+                _created_new = True
         if row:
             task_id = row[0]
             linked = row[1]
@@ -739,26 +781,6 @@ def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
                 c.execute("UPDATE issue SET no_dispatch=? WHERE id=?",
                           (1 if no_dispatch else 0, task_id))
             _rt_db.commit()
-        else:
-            if not title:
-                title = _get_issue_title(repo_key, issue_number)
-            if not description:
-                description = f"{event_type or 'Issue'}：请在任务中心查看并处理。"
-            _subtask_val = subtask_mode if subtask_mode >= 0 else _get_issue_subtask_mode(repo_key, issue_number)
-            _parent_val = _get_issue_parent(repo_key, issue_number)
-            _created_by_insert = (creator or "").strip() or (sender or "").strip()
-            c.execute(
-                "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, task_description, status, stage, is_subtask_mode, parent_issue_number, parent_issue_id, org_id, created_by, no_dispatch) "
-                "VALUES (?,?,?,?,?,?,'active',?,?,?,?,?,?,?)",
-                (user_id, target, repo_key, issue_number, title, description,
-                 _stage_for_new_card(repo_key, issue_number,
-                                     str((_stage_info or {}).get("stage") or "").strip()),
-                 _subtask_val, _parent_val, _get_issue_parent_id(repo_key, issue_number), org_id,
-                 _created_by_insert, 1 if no_dispatch else 0)
-            )
-            _rt_db.commit()
-            task_id = c.lastrowid
-            linked = None
     if str(user_id or "") not in ("", "0") and not linked:
         try:
             conv_id = _ensure_task_conversation(user_id, repo_key, issue_number, title, description)
@@ -769,7 +791,7 @@ def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
                     _rt_db.commit()
         except Exception as e:
             log.warning(f"ensure_issue_task conversation link failed: {e}")
-    return task_id
+    return (task_id, _created_new) if return_created else task_id
 
 def close_issue_tasks(repo_key: str, issue_number: int) -> int:
     from src.kernel.repo_key import to_repo_key
@@ -4177,8 +4199,8 @@ def create_release_subissue(repo_key: str, issue_number: "int | str", candidate_
         _sync_release_fields(repo_key, _sub_num, _native_issue_number(issue_number), candidate_sha, target_env,
                              evidence_ref, approved_by, _approved_at)
     except Exception as _e:
-        _err_txt = str(_e)
-        if "unique" in _err_txt.lower() or "1062" in _err_txt:
+        from src.kernel.db_errors import duplicate_key
+        if duplicate_key(_e):
             raise ProductionReleaseError(
                 "duplicate",
                 f"该绑定已存在发布子单（并发提交命中唯一约束，sub_issue_number={_sub_num}）",
@@ -6246,13 +6268,16 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
             log.warning(f"Auto multi-task detection failed: {_e}")
 
     _no_dispatch = not bool(getattr(body, "trigger_pipeline", True))
-    task_id = ensure_issue_task(repo_key, issue_num, body.title.strip(), body.description or "", assignee=assignee,
-                                subtask_mode=_auto_subtask_mode,
-                                owner_user_id=str(user.get("id") or ""),
-                                creator=_creator_login,
-                                no_dispatch=_no_dispatch)
+    task_id, _task_created = ensure_issue_task(
+        repo_key, issue_num, body.title.strip(), body.description or "", assignee=assignee,
+        subtask_mode=_auto_subtask_mode,
+        owner_user_id=str(user.get("id") or ""),
+        creator=_creator_login,
+        no_dispatch=_no_dispatch,
+        return_created=True)
     if not task_id:
         raise HTTPException(status_code=500, detail={"code": 500, "message": "任务建档失败"})
+    created = created and _task_created
     _snap_id = str(getattr(body, "org_context_snapshot_id", "") or "")
     if _snap_id:
         with db_lock:
