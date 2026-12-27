@@ -1795,6 +1795,7 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
         except Exception:
             db.commit()
 
+    _log_ingest: dict | None = None
     if body.log_lines:
         import os as _os, json as _json
         from src.kernel.config import LOG_DIR
@@ -1824,6 +1825,8 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                 }
                 _wf_fp.write(_json.dumps(_entry, ensure_ascii=False) + "\n")
         _fb_rid = _log_line_rid_fallback(body.runtime_ids)
+        _log_ingest = {"received": len(body.log_lines), "stored": 0,
+                       "failed": len(body.log_lines), "ok": False}
         try:
             import re as _re
             from src.domains.insight import public as _obs_public
@@ -1852,9 +1855,18 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                       "task_id": ll.task_id or "",
                       "runtime_id": (ll.runtime_id or 0) or _rid_for_log(ll.message or "")}
                      for ll in body.log_lines]
-            _obs_public.ingest_logs(_recs, default_source=_wname or f"worker-{credential_id}")
+            _ingested = _obs_public.ingest_logs_result(
+                _recs, default_source=_wname or f"worker-{credential_id}")
+            _log_ingest.update({
+                "stored": int(_ingested.get("stored") or 0),
+                "failed": int(_ingested.get("failed") or 0),
+                "ok": bool(_ingested.get("ok")),
+            })
+            if _ingested.get("error"):
+                _log_ingest["error"] = str(_ingested.get("error"))[:200]
         except Exception as _ole:
             log.warning(f"obs_log worker ingest failed: {_ole}")
+            _log_ingest["error"] = str(_ole)[:200]
 
     _declared_fields = getattr(body, "model_fields_set", ())
     if "capabilities" in _declared_fields or "worker_version" in _declared_fields:
@@ -1880,7 +1892,7 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
 
     return {"status": "ok", "cancelled_tasks": cancelled_tasks, "latest_version": _latest_ver,
             "wake_claim_runtimes": _wake_claim_runtimes, "wake_claims": _wake_claims,
-            "max_concurrent": _cred_max}
+            "max_concurrent": _cred_max, "log_ingest": _log_ingest}
 
 
 @router.get("/admin/event-bus", operation_id="runtime_event_bus", summary="Event bus debug")

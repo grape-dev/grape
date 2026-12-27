@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import hashlib
 
+import glob
+
 import json
 
 import os
@@ -32,6 +34,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.kernel.config import log
+from src.kernel import config as _config
 from src.domains.insight.observability.redact_refs import (
     is_reference_or_placeholder,
     is_uncertain_reference,
@@ -46,6 +49,10 @@ MAX_LIMIT = 500
 DEFAULT_LIMIT = 100
 
 _DB_LOG_ENABLED = os.environ.get("OBS_LOG_DB", "1").strip() not in ("0", "false", "no")
+
+_LOG_DIR_DEFAULT = _config.LOG_DIR
+
+LOG_DIR = _LOG_DIR_DEFAULT
 
 _LEVELS = ("WARNING", "ERROR", "CRITICAL")
 
@@ -191,16 +198,58 @@ def extract_runtime_id(msg: str) -> int:
     except (TypeError, ValueError):
         return 0
 
-def ingest(records: List[Dict[str, Any]], default_source: str = "master") -> int:
-    """批量入库（幂等：同 dedup_key 跳过）。返回**新写入**行数。
+_INGEST_STATS_LOCK = threading.Lock()
 
-    每条记录字段（缺省即空）：ts/level/component/source/trace_id/task_id/repo_key/runtime_id/msg/extra
-    """
+_INGEST_STATS = {
+    "attempts": 0,
+    "failures": 0,
+    "failed_rows": 0,
+    "written": 0,
+    "last_ok_at": "",
+    "last_error_at": "",
+    "last_error": "",
+    "last_received": 0,
+    "last_stored": 0,
+    "consecutive_failures": 0,
+}
+
+
+def _record_ingest_result(ok: bool, received: int, stored: int, failed: int,
+                          error: str = "") -> None:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with _INGEST_STATS_LOCK:
+        _INGEST_STATS["attempts"] += 1
+        _INGEST_STATS["last_received"] = int(received)
+        _INGEST_STATS["last_stored"] = int(stored)
+        _INGEST_STATS["written"] += int(stored)
+        if ok:
+            _INGEST_STATS["last_ok_at"] = now_iso
+            _INGEST_STATS["consecutive_failures"] = 0
+        else:
+            _INGEST_STATS["failures"] += 1
+            _INGEST_STATS["failed_rows"] += int(failed)
+            _INGEST_STATS["last_error_at"] = now_iso
+            _INGEST_STATS["last_error"] = str(error or "")[:300]
+            _INGEST_STATS["consecutive_failures"] += 1
+
+
+def ingest_stats() -> Dict[str, Any]:
+    with _INGEST_STATS_LOCK:
+        stats = dict(_INGEST_STATS)
+    stats["calls"] = stats["attempts"]
+    stats["failed"] = stats["failures"]
+    stats["failed_calls"] = stats["failures"]
+    stats["last_success_at"] = stats["last_ok_at"]
+    return stats
+
+
+def ingest_result(records: List[Dict[str, Any]], default_source: str = "master") -> Dict[str, Any]:
+    records = list(records or [])
+    out: Dict[str, Any] = {"received": len(records), "accepted": 0, "stored": 0,
+                           "failed": 0, "ok": True, "error": ""}
     if not records:
-        return 0
-    from src.kernel.session_manager import _is_mysql_backend
-    from src.kernel.owner_db import db_pair
-    db, db_lock = db_pair("insight")
+        return out
+
     rows: List[Tuple[Any, ...]] = []
     seen = set()
     for r in records:
@@ -247,15 +296,31 @@ def ingest(records: List[Dict[str, Any]], default_source: str = "master") -> int
         rows.append((key, ts, lvl, comp, src, str(r.get("trace_id") or ""), task_id,
                      repo_key, runtime_id, msg[:1024], extra or ""))
 
+    out["accepted"] = len(rows)
     if not rows:
-        return 0
+        _record_ingest_result(True, len(records), 0, 0)
+        return out
+
     ins = ("INSERT INTO obs_log (dedup_key, ts, level, component, source, trace_id, task_id,"
            " repo_key, runtime_id, msg, extra_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
-    if _is_mysql_backend():
-        ins = ins.replace("INSERT INTO", "INSERT IGNORE INTO")
-    else:
-        ins = ins.replace("INSERT INTO", "INSERT OR IGNORE INTO")
+    try:
+        from src.kernel.session_manager import _is_mysql_backend
+        from src.kernel.owner_db import db_pair
+        if _is_mysql_backend():
+            ins = ins.replace("INSERT INTO", "INSERT IGNORE INTO")
+        else:
+            ins = ins.replace("INSERT INTO", "INSERT OR IGNORE INTO")
+        db, db_lock = db_pair("insight")
+    except Exception as e:
+        err = str(e)
+        log.warning(f"obs_log ingest failed ({len(rows)} rows): {e}")
+        out.update(failed=len(rows), ok=False, error=err[:300])
+        _record_ingest_result(False, len(records), 0, len(rows), err)
+        return out
+
     n = 0
+    failed_rows = 0
+    last_err = ""
     try:
         with db_lock:
             c = db.cursor()
@@ -263,13 +328,113 @@ def ingest(records: List[Dict[str, Any]], default_source: str = "master") -> int
                 try:
                     c.execute(ins, row)
                     n += int(c.rowcount if c.rowcount is not None else 1)
-                except Exception:
-                    pass
+                except Exception as e:
+                    failed_rows += 1
+                    last_err = str(e)
             db.commit()
     except Exception as e:
+        last_err = str(e)
         log.warning(f"obs_log ingest failed ({len(rows)} rows): {e}")
-        return 0
-    return n
+        out.update(stored=0, failed=len(rows), ok=False, error=last_err[:300])
+        _record_ingest_result(False, len(records), 0, len(rows), last_err)
+        return out
+
+    if failed_rows:
+        log.warning(f"obs_log ingest partial failure ({failed_rows}/{len(rows)} rows): {last_err}")
+        out.update(stored=n, failed=failed_rows, ok=False, error=last_err[:300])
+        _record_ingest_result(False, len(records), n, failed_rows, last_err)
+        return out
+
+    out["stored"] = n
+    _record_ingest_result(True, len(records), n, 0)
+    return out
+
+
+def ingest(records: List[Dict[str, Any]], default_source: str = "master") -> int:
+    """批量入库（幂等：同 dedup_key 跳过）。返回**新写入**行数。
+
+    每条记录字段（缺省即空）：ts/level/component/source/trace_id/task_id/repo_key/runtime_id/msg/extra
+    """
+    return int(ingest_result(records, default_source=default_source).get("stored") or 0)
+
+
+def _worker_log_dir() -> str:
+    if LOG_DIR != _LOG_DIR_DEFAULT:
+        return LOG_DIR
+    return _config.LOG_DIR
+
+
+def backfill_from_worker_files(since: str, until: str = "") -> Dict[str, Any]:
+    """重放 data/logs/workers 心跳落盘，补齐窗口内 WARNING/ERROR 行（幂等）。"""
+    from src.domains.insight.observability.time_window import resolve_window
+    from src.kernel.time_utils import parse_event_time
+    since_iso, until_iso = resolve_window(since, until)
+    if not since_iso:
+        raise ValueError("since is required")
+    if not until_iso:
+        until_iso = datetime.now(timezone.utc).isoformat()
+    since_dt = parse_event_time(since_iso)
+    until_dt = parse_event_time(until_iso)
+
+    worker_dir = os.path.join(_worker_log_dir(), "workers")
+    files = sorted(glob.glob(os.path.join(worker_dir, "*.log")))
+    records: List[Dict[str, Any]] = []
+    for path in files:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                for raw in fh:
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    try:
+                        entry = json.loads(raw)
+                    except Exception:
+                        continue
+                    if not isinstance(entry, dict):
+                        continue
+                    ts = str(entry.get("ts") or "").strip()
+                    if not ts:
+                        continue
+                    try:
+                        ts_dt = parse_event_time(ts)
+                    except Exception:
+                        continue
+                    if ts_dt < since_dt or ts_dt > until_dt:
+                        continue
+                    msg = entry.get("message")
+                    if msg is None:
+                        msg = entry.get("msg")
+                    src = entry.get("worker_name")
+                    if not src and entry.get("worker_id") is not None:
+                        src = f"worker-{entry.get('worker_id')}"
+                    records.append({
+                        "ts": ts_dt.isoformat(),
+                        "level": entry.get("level") or "",
+                        "component": entry.get("component") or "worker",
+                        "source": str(src or ""),
+                        "msg": str(msg or ""),
+                        "task_id": str(entry.get("task_id") or ""),
+                        "runtime_id": entry.get("runtime_id") or 0,
+                    })
+        except Exception as e:
+            log.warning(f"obs_log backfill read failed ({os.path.basename(path)}): {e}")
+
+    result = ingest_result(records)
+    stored = int(result.get("stored") or 0)
+    return {
+        "ok": bool(result.get("ok")),
+        "since": since_iso,
+        "until": until_iso,
+        "files": len(files),
+        "matched": len(records),
+        "lines": len(records),
+        "received": len(records),
+        "ingested": stored,
+        "inserted": stored,
+        "stored": stored,
+        "failed": int(result.get("failed") or 0),
+        "error": str(result.get("error") or ""),
+    }
 
 class ObsLogHandler:
     """把主控进程的 WARNING/ERROR 日志异步落到 obs_log（不阻塞请求路径）。
@@ -423,7 +588,8 @@ def query(user: Dict[str, Any], level: str = "", source: str = "", repo: str = "
                 "since": since, "until": until, "scoped_repos": 0,
                 "untagged": False,
                 "field_coverage": {"task_id": {"filled": 0, "total": 0, "ratio": 0.0},
-                                   "runtime_id": {"filled": 0, "total": 0, "ratio": 0.0}}}
+                                   "runtime_id": {"filled": 0, "total": 0, "ratio": 0.0}},
+                "data_freshness": {"last_ts": None, "stale_sec": None}}
 
 
     limit = max(1, min(int(limit or DEFAULT_LIMIT), MAX_LIMIT))
@@ -454,6 +620,10 @@ def query(user: Dict[str, Any], level: str = "", source: str = "", repo: str = "
     where = [sql for sql, _ in conds]
     params: List[Any] = [p for _, ps in conds for p in ps]
     wsql = " AND ".join(where)
+    fresh_conds: List[_Cond] = [
+        c for c in conds if not (since and c == ("ts >= ?", (since,)))]
+    fresh_where = " AND ".join(sql for sql, _ in fresh_conds)
+    fresh_params = tuple(p for _, ps in fresh_conds for p in ps)
 
     items: List[Dict[str, Any]] = []
     total = 0
@@ -492,10 +662,53 @@ def query(user: Dict[str, Any], level: str = "", source: str = "", repo: str = "
     if task_id and total == 0:
         untagged = not _any_tagged_rows(db, db_lock, conds, task_cond_idx)
 
-    return {"total": total, "items": items, "facets": facets,
-            "limit": limit, "offset": offset, "scoped_repos": len(visible),
-            "since": since, "until": until,
-            "untagged": untagged, "field_coverage": field_coverage}
+    data_freshness = _data_freshness(db, db_lock, fresh_where, fresh_params)
+    note = ""
+    if since and total == 0 and data_freshness.get("last_ts"):
+        from src.kernel.time_utils import parse_event_time
+        try:
+            if parse_event_time(data_freshness["last_ts"]) < parse_event_time(since):
+                note = (
+                    "窗口内 obs_log 无日志行：最新可见行 ts="
+                    f"{data_freshness['last_ts']}，早于 since={since}。该窗口行可经运维回填入口"
+                    "尽力补齐（POST /api/admin/obs/logs/backfill，重放 data/logs/workers 心跳落盘，幂等）"
+                )
+                data_freshness["note"] = note
+        except Exception:
+            pass
+
+    result = {"total": total, "items": items, "facets": facets,
+              "limit": limit, "offset": offset, "scoped_repos": len(visible),
+              "since": since, "until": until,
+              "untagged": untagged, "field_coverage": field_coverage,
+              "data_freshness": data_freshness}
+    if note:
+        result["note"] = note
+    return result
+
+
+def _data_freshness(db, db_lock, where: str, params: Tuple[Any, ...]) -> Dict[str, Any]:
+    now = datetime.now(timezone.utc)
+    last_ts: Optional[str] = None
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                f"SELECT ts FROM obs_log WHERE {where} ORDER BY ts DESC, id DESC LIMIT 1",
+                params)
+            row = c.fetchone()
+        if row and row[0]:
+            last_ts = str(row[0])
+    except Exception as e:
+        log.warning(f"obs_log freshness probe failed: {e}")
+    stale_sec: Optional[float] = None
+    if last_ts:
+        try:
+            from src.kernel.time_utils import parse_event_time
+            stale_sec = max(0.0, round((now - parse_event_time(last_ts)).total_seconds(), 1))
+        except Exception:
+            stale_sec = None
+    return {"last_ts": last_ts, "stale_sec": stale_sec}
 
 
 def _scope_where_params(conds: List[_Cond],

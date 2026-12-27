@@ -248,6 +248,7 @@ EVENT_TYPES = frozenset({
     "repos_favorite_remove",        # 取消项目关注（Issue #4962：repos.py::remove_repo_favorite，detail 含 repo_key/is_favorite）
     "admin_auth_channels_saved",    # admin 保存登录渠道（admin/routes.py）
     "admin_obs_alert_policy_updated",  # admin 更新可观测告警策略（admin/routes.py）
+    "admin_obs_logs_backfilled",  # admin 回填 obs_log 断流窗口（admin/routes.py）
     "admin_vcs_platforms_saved",    # admin 保存 VCS 平台卡（admin/platform_cards/service.py）
     "email_change_no_secondary_factor",  # 无次要因子改邮箱（auth/email_change.py）
     "beta_apply_email_sync",            # 内测申请邮箱同步到账号安全（Issue #4481；detail 含 action/provider/脱敏邮箱，不落明文 PII）

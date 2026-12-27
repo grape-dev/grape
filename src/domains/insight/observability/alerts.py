@@ -252,6 +252,14 @@ SEED_RULES: List[Dict[str, Any]] = [
                        "（默认关闭：低活跃仓库天然长期无任务，开启前先看该仓库历史频率）",
     },
     {
+        "name": "logs_last_seen_at", "kind": "gap", "level": "platform",
+        "metric": "gap_logs_last_seen_at", "comparator": "gt", "threshold": 900,
+        "window_sec": 900, "for_sec": 0, "severity": "warning",
+        "seed_source": "GrapeLogsLastSeenAt",
+        "description": "obs_log 最新日志行距现在超过阈值且窗口内仍有任务终态"
+                       "（日志采集/入库可能断流）",
+    },
+    {
         "name": "task_success_rate_drop", "kind": "metric", "level": "user",
         "metric": "task_success_rate_mutation",
         "comparator": "lt", "threshold": -0.2, "window_sec": 1800, "for_sec": 0,

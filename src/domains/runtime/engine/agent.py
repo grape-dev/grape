@@ -2238,19 +2238,20 @@ def _collect_worker_metrics() -> dict:
 
 import logging as _logging_mod
 _worker_log_buffer = _collections.deque(maxlen=50)
-_last_sent_log_ts = 0.0
+_worker_log_lock = _threading.Lock()
 
 class _WorkerLogHandler(_logging_mod.Handler):
     def emit(self, record):
         try:
             if record.levelno >= _logging_mod.WARNING:
-                _worker_log_buffer.append({
-                    "ts": _time_mod.strftime("%Y-%m-%d %H:%M:%S", _time_mod.localtime(record.created)),
-                    "level": record.levelname,
-                    "message": self.format(record)[:500],
-                    "task_id": str(getattr(record, "task_id", "") or ""),
-                    "runtime_id": int(getattr(record, "runtime_id", 0) or 0),
-                })
+                with _worker_log_lock:
+                    _worker_log_buffer.append({
+                        "ts": _time_mod.strftime("%Y-%m-%d %H:%M:%S", _time_mod.localtime(record.created)),
+                        "level": record.levelname,
+                        "message": self.format(record)[:500],
+                        "task_id": str(getattr(record, "task_id", "") or ""),
+                        "runtime_id": int(getattr(record, "runtime_id", 0) or 0),
+                    })
         except Exception:
             pass
 
@@ -2263,16 +2264,33 @@ except Exception:
 
 
 def _collect_recent_logs():
-    global _last_sent_log_ts
-    if not _worker_log_buffer:
-        return []
-    result = []
-    max_ts = 0.0
-    for ll in _worker_log_buffer:
-        result.append(ll)
-    result = result[-20:]
-    _worker_log_buffer.clear()
-    return result
+    with _worker_log_lock:
+        if not _worker_log_buffer:
+            return []
+        return list(_worker_log_buffer)[-20:]
+
+
+def _ack_sent_logs(sent):
+    if not sent:
+        return
+    sent_ids = {id(ll) for ll in sent}
+    with _worker_log_lock:
+        remaining = list(_worker_log_buffer)
+        _worker_log_buffer.clear()
+        for ll in remaining:
+            if id(ll) in sent_ids:
+                sent_ids.discard(id(ll))
+                continue
+            _worker_log_buffer.append(ll)
+
+
+def _heartbeat_logs_accepted(ok):
+    if not isinstance(ok, dict) or ok.get("status") != "ok":
+        return False
+    state = ok.get("log_ingest")
+    if isinstance(state, dict):
+        return bool(state.get("ok"))
+    return True
 
 _OBS_SUPPORT = False
 _OBS_FALLBACK = False
@@ -6126,6 +6144,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
             ok = await client.heartbeat(runtime_ids, log_lines=_recent_logs, metrics=_metrics, probe_results=_probe_results)
             _absorb_wake_claims(ok)
             if ok is not None and ok.get("status") == "ok":
+                if _recent_logs and _heartbeat_logs_accepted(ok):
+                    _ack_sent_logs(_recent_logs)
                 heartbeat_fail_streak = 0
                 log.debug(f"heartbeat ok, ids={runtime_ids}")
                 if _probe_results:

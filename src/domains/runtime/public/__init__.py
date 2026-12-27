@@ -2868,6 +2868,7 @@ __all__ = ['distributed_lock', 'reconcile_pipeline_progress', 'create_task_via_i
            "restore_device_state_by_device_cursor",
            "agent_task_activity_rows_any", "runtime_credentials_gap_rows",
            "runtime_credentials_silent_rows", "agent_task_activity_rows",
+           "agent_tasks_terminal_any",
            "agent_runtime_health_snapshot_any",
            "runtime_credential_sample_rows_any",
            "obs_overview_task_rows_any", "obs_overview_credential_status_rows_any",
@@ -7698,6 +7699,15 @@ def alerts_issue_awaiting_input_stale(warn_hours=None, sla_hours=None,
             m["items"].append({"issue": num, "age_hours": round(age_h, 1),
                                "over_sla": over_sla})
     return out
+
+
+def agent_tasks_terminal_any(since_iso: str) -> bool:
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT 1 FROM agent_tasks WHERE status IN ('completed','failed','cancelled')"
+            " AND completed_at IS NOT NULL AND completed_at != '' AND completed_at >= ?"
+            " LIMIT 1", (since_iso,))
+        return c.fetchone() is not None
 
 
 def alerts_task_timeout(fail_cutoff: str, signature: str) -> list[tuple]:
