@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 from src.api.a2a_dispatch_idempotency import detect_comment_only_rectification
 from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
     _sha_aligned, derive_reviewed_head_sha,
@@ -21,6 +23,26 @@ REASON_READ_FAIL_OPEN = "state_read_fail_open"
 REASON_DEDUP_BY_REVIEWED_HEAD = "dedup_by_reviewed_head"
 
 _QA_COMPLETED_STATUS = ("completed",)
+
+_QA_DEDUPE_ANCHOR_ANCHOR = "_grape_runtime_qa_dedupe_ancestor_undetermined_total"
+_qa_dedupe_ancestor_undetermined_total = None
+try:
+    from src.domains.runtime.engine.obs_counter import register as _obs_register
+    _qa_dedupe_ancestor_undetermined_total = _obs_register(
+        _QA_DEDUPE_ANCHOR_ANCHOR,
+        "grape_runtime_qa_dedupe_ancestor_undetermined_total",
+        "qa reviewed-head dedupe ancestor relation undetermined (issue #6821)")
+except Exception as _e:
+    log.warning(f"qa dedupe ancestor counter unavailable: {type(_e).__name__}: {_e}")
+
+
+def _bump_ancestor_undetermined() -> None:
+    if _qa_dedupe_ancestor_undetermined_total is None:
+        return
+    try:
+        _qa_dedupe_ancestor_undetermined_total.inc()
+    except Exception as _e:
+        log.debug(f"qa dedupe ancestor metric bump failed: {type(_e).__name__}: {_e}")
 
 
 def _normalize_pr(pr_number) -> str:
@@ -86,6 +108,27 @@ def evaluate_reviewed_head_dedupe(repo_key: str, pr_number, anchor_sha: str,
                     f"(repo={repo_key} pr=#{_pr}): {e}")
         return out
     from src.domains.runtime.engine.branch_guard import _ancestor_relation
+    _repo_dir_exists = bool(repo_dir and os.path.isdir(repo_dir))
+    _rel_memo: dict[tuple[str, str], bool | None] = {}
+
+    def _ancestor_for(_head: str, _anchor_sha_source: str):
+        _k = (_anchor, _head)
+        if _k in _rel_memo:
+            return _rel_memo[_k]
+        _rel = _ancestor_relation(
+            _anchor, _head, repo_dir, repo_key=repo_key,
+            target=f"refs/pull/{_pr}/head")
+        _rel_memo[_k] = _rel
+        if _rel is None:
+            log.warning(
+                f"qa review dedupe: ancestor undetermined "
+                f"repo_key={repo_key} pr_number={_pr} "
+                f"anchor_sha_source={_anchor_sha_source} "
+                f"repo_dir_exists={_repo_dir_exists} "
+                f"anchor={_anchor[:12]} reviewed_head={_head[:12]}")
+            _bump_ancestor_undetermined()
+        return _rel
+
     for evt in events or []:
         head = derive_reviewed_head_sha(
             evt.get("payload") or {}, evt.get("result") or "",
@@ -102,9 +145,7 @@ def evaluate_reviewed_head_dedupe(repo_key: str, pr_number, anchor_sha: str,
                        reviewed_head_sha=head,
                        covered_by_seq=int(evt.get("seq") or 0))
             return out
-        if repo_dir and _ancestor_relation(
-                _anchor, head, repo_dir, repo_key=repo_key,
-                target=f"refs/pull/{_pr}/head") is True:
+        if repo_dir and _ancestor_for(head, "reviewed_event") is True:
             out.update(fold=True, reason=REASON_DEDUP_BY_REVIEWED_HEAD,
                        reviewed_head_sha=head,
                        covered_by_seq=int(evt.get("seq") or 0))
@@ -128,9 +169,9 @@ def evaluate_reviewed_head_dedupe(repo_key: str, pr_number, anchor_sha: str,
         if _pa and _pa.get("reviewed_head_sha"):
             _pa_head = str(_pa.get("reviewed_head_sha") or "").strip().lower()
             if _sha_aligned(_anchor, _pa_head) or (
-                    repo_dir and _ancestor_relation(
-                        _anchor, _pa_head, repo_dir, repo_key=repo_key,
-                        target=f"refs/pull/{_pr}/head") is True):
+                    repo_dir and _ancestor_for(
+                        _pa_head,
+                        str(_pa.get("anchor_source") or SOURCE_PLATFORM)) is True):
                 out.update(fold=True, reason=REASON_DEDUP_BY_REVIEWED_HEAD,
                            reviewed_head_sha=_pa_head, covered_by_seq=0,
                            anchor_source=str(
