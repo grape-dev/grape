@@ -97,7 +97,9 @@ def _setup():
                   aggregate_window_sec=0, notify_window_json="", escalate_json="")
     for _n in ("runtime_silent", "repo_silent", "task_success_rate_drop",
                "sandbox_setup_failed", "sandbox_setup_retry_exhausted",
-               "logs_last_seen_at"):
+               "logs_last_seen_at",
+               "issue_awaiting_input_stale_warning",
+               "issue_awaiting_input_stale_critical"):
         _set_rule(_n, enabled=0, repeat_sec=0, aggregate_mode="none", aggregate_window_sec=0,
                   notify_window_json="", escalate_json="")
     from src.domains.insight.observability.alert_policy import AGGREGATOR
@@ -151,8 +153,8 @@ def test_seed_rules_idempotent_and_levels():
                           "gsb_write_ambiguous_repeat",
                           "gsb_write_ambiguous_brownout",
                           "db_lock_5xx_joint"}
-    assert len(al.list_rules()) == 34, \
-        "种子规则应为 34 条（含 #6505 logs_last_seen_at）"
+    assert len(al.list_rules()) == 36, \
+        "种子规则应为 36 条（含 #6505 logs_last_seen_at 与 #7270 awaiting_input 两条）"
     user_rules = {r["name"] for r in al.list_rules(level="user")}
     assert user_rules == {"task_stuck", "task_failure_rate", "task_queue_backlog",
                           "runtime_silent", "repo_silent", "task_success_rate_drop",
@@ -166,7 +168,9 @@ def test_seed_rules_idempotent_and_levels():
                           "serial_pr_max_age_24h", "serial_pr_max_age_72h",
                           "serial_pr_max_age_168h",
                           "task_waiting_claim",
-                          "sandbox_capacity_inconsistent"}
+                          "sandbox_capacity_inconsistent",
+                          "issue_awaiting_input_stale_warning",
+                          "issue_awaiting_input_stale_critical"}
     for name in ("db_pool_usage", "db_aborted_connects", "http_error_rate_5xx_warning",
                  "http_error_rate_5xx_critical", "all_runtimes_offline",
                  "runtime_disk_pressure_warning", "runtime_disk_pressure_critical",
