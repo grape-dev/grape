@@ -1258,6 +1258,16 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     if (ev) ev.stopPropagation();
     rk = String(rk || '');
     if (!rk) return;
+    var _lt = function (key, vars, fallback) {
+      try {
+        if (typeof I18N !== 'undefined' && I18N && typeof I18N.t === 'function') {
+          var _v = I18N.t(key, vars, fallback);
+          if (_v !== undefined && _v !== null) return _v;
+        }
+      } catch (e) {}
+      return fallback !== undefined ? fallback : '';
+    };
+
     var repo = null;
     var all = _sidebarReposAll || [];
     for (var i = 0; i < all.length; i++) {
@@ -1271,7 +1281,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
         if (all[j] && all[j].is_favorite) favCount += 1;
       }
       if (favCount >= _REPO_PIN_LIMIT) {
-        showToast(_tSafe('app.repo.pin_limit', { limit: _REPO_PIN_LIMIT }, '置顶已达上限 ' + _REPO_PIN_LIMIT + ' 个'));
+        showToast(_lt('app.repo.pin_limit', { limit: _REPO_PIN_LIMIT }, '置顶已达上限 ' + _REPO_PIN_LIMIT + ' 个'));
         return;
       }
     }
@@ -1282,7 +1292,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       repo.favorite_at = (repo.is_favorite && d && d.favorite_at) || '';
       _paintSidebarRepoOptions();
     }).catch(function (e) {
-      showToast((_tSafe('app.repo.pin_failed', null, '置顶操作失败')) + ': ' + errMsg(e));
+      showToast((_lt('app.repo.pin_failed', null, '置顶操作失败')) + ': ' + errMsg(e));
     });
   }
 
@@ -3859,6 +3869,15 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     return null;
   }
   function _ensureRepoForNav(targetRepoKey) {
+    var _lt = function (key, vars, fallback) {
+      try {
+        if (typeof I18N !== 'undefined' && I18N && typeof I18N.t === 'function') {
+          var _v = I18N.t(key, vars, fallback);
+          if (_v !== undefined && _v !== null) return _v;
+        }
+      } catch (e) {}
+      return fallback !== undefined ? fallback : '';
+    };
     if (!targetRepoKey) return true;
     const cur = currentRepo();
     if (cur && (_sameRepoKey(cur.repoKey, targetRepoKey) || _sameRepoKey(cur.fullName, targetRepoKey))) {
@@ -3867,7 +3886,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     const bare = stripRepoPrefix(String(targetRepoKey));
     const seg = bare.split('/');
     if (!bare || seg.length < 2) {
-      showToast(_tSafe('events.cross_repo_unresolved', null, '无法定位事件所属仓库，已中止跳转'));
+      showToast(_lt('events.cross_repo_unresolved', null, '无法定位事件所属仓库，已中止跳转'));
       return false;
     }
     // Only a repo in the managed/cached list is a resolvable target; a
@@ -3875,12 +3894,12 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     // jumping into an unselected/unusable workspace).
     const match = _findManagedRepo(targetRepoKey);
     if (!match) {
-      showToast(_tSafe('events.cross_repo_unresolved', null, '无法定位事件所属仓库，已中止跳转'));
+      showToast(_lt('events.cross_repo_unresolved', null, '无法定位事件所属仓库，已中止跳转'));
       return false;
     }
     const state = _defaultRepoState(match);
     if (!state) {
-      showToast(_tSafe('events.cross_repo_unresolved', null, '无法定位事件所属仓库，已中止跳转'));
+      showToast(_lt('events.cross_repo_unresolved', null, '无法定位事件所属仓库，已中止跳转'));
       return false;
     }
     if (!state.repoKey) state.repoKey = String(targetRepoKey);
@@ -5881,11 +5900,20 @@ function submitBetaApply() {
   //   - WHITELIST:<provider>[:<username>] 走引导弹窗，provider 必须过已知 key 白名单；
   //   - 其它值按错误码走 I18N，不直接回显后端/第三方原文。
   function _handleOAuthErrorParam(params) {
+    var _lt = function (key, vars, fallback) {
+      try {
+        if (typeof I18N !== 'undefined' && I18N && typeof I18N.t === 'function') {
+          var _v = I18N.t(key, vars, fallback);
+          if (_v !== undefined && _v !== null) return _v;
+        }
+      } catch (e) {}
+      return fallback !== undefined ? fallback : '';
+    };
     var oauthError = params && typeof params.get === 'function' ? params.get('oauth_error') : null;
     if (!oauthError) return;
     var decoded = _safeDecodeParam(oauthError);
     if (decoded === null) {
-      showToast(_tSafe('app.login.oauth_error_invalid_param', null, '授权回调参数无效'), 6000);
+      showToast(_lt('app.login.oauth_error_invalid_param', null, '授权回调参数无效'), 6000);
       return;
     }
     if (decoded.indexOf('WHITELIST:') === 0) {
@@ -5900,11 +5928,20 @@ function submitBetaApply() {
       return;
     }
     var errorKey = 'app.login.oauth_error_' + decoded;
-    var translated = _tSafe(errorKey);
+    var translated = _lt(errorKey);
     showToast(translated && translated !== errorKey ? translated : decoded, 6000);
   }
 
   function _showWhitelistGuidance(platform, prefillTicket) {
+    var _lt = function (key, vars, fallback) {
+      try {
+        if (typeof I18N !== 'undefined' && I18N && typeof I18N.t === 'function') {
+          var _v = I18N.t(key, vars, fallback);
+          if (_v !== undefined && _v !== null) return _v;
+        }
+      } catch (e) {}
+      return fallback !== undefined ? fallback : '';
+    };
     // P0-1：platform 未转义时会被拼进 innerHTML 与 onclick 的 JS 字符串，未知 key 直接丢弃。
     if (!_isKnownOAuthProvider(platform)) return;
     var overlay = document.createElement('div');
@@ -5920,12 +5957,12 @@ function submitBetaApply() {
     overlay.innerHTML =
       '<div style="background:var(--c,#fff);border-radius:20px;padding:40px;text-align:center;width:400px;max-width:90vw;box-shadow:0 16px 64px rgba(0,0,0,0.25)">'
         + '<div style="font-size:48px;margin-bottom:16px">🔒</div>'
-        + '<h2 style="font-size:18px;font-weight:700;color:var(--t,#1d1d1f);margin-bottom:8px">' + _tSafe('app.login.whitelist_title') + '</h2>'
-        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:6px">' + _tSafe('app.login.whitelist_desc', {platform: _esc(platName), username: ' '}) + '</p>'
-        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:24px">' + _tSafe('app.login.whitelist_apply_hint') + '</p>'
+        + '<h2 style="font-size:18px;font-weight:700;color:var(--t,#1d1d1f);margin-bottom:8px">' + _lt('app.login.whitelist_title', null, '账号尚未开通内测权限') + '</h2>'
+        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:6px">' + _lt('app.login.whitelist_desc', {platform: _esc(platName), username: ' '}, '您的{{platform}}账号{{username}}尚未获得内测权限。') + '</p>'
+        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:24px">' + _lt('app.login.whitelist_apply_hint', null, '请先申请内测，审核通过后即可登录。') + '</p>'
         + '<div style="display:flex;gap:8px;justify-content:center">'
-          + '<button onclick="window.location.href=\'/static/beta-apply.html?platform=' + _platQ + _ticketQ + '\'" style="padding:12px 32px;border:none;border-radius:12px;background:linear-gradient(135deg,#3168e0,#4f46e5);color:#fff;font-size:14px;font-weight:600;cursor:pointer">' + _tSafe('app.login.whitelist_apply_btn') + '</button>'
-          + '<button onclick="document.getElementById(\'whitelistModal\').remove()" style="padding:12px 24px;border:1px solid var(--b,#e3e6ee);border-radius:12px;background:transparent;color:var(--t,#1d1d1f);font-size:14px;font-weight:500;cursor:pointer">' + _tSafe('common.close') + '</button>'
+          + '<button onclick="window.location.href=\'/static/beta-apply.html?platform=' + _platQ + _ticketQ + '\'" style="padding:12px 32px;border:none;border-radius:12px;background:linear-gradient(135deg,#3168e0,#4f46e5);color:#fff;font-size:14px;font-weight:600;cursor:pointer">' + _lt('app.login.whitelist_apply_btn', null, '申请内测') + '</button>'
+          + '<button onclick="document.getElementById(\'whitelistModal\').remove()" style="padding:12px 24px;border:1px solid var(--b,#e3e6ee);border-radius:12px;background:transparent;color:var(--t,#1d1d1f);font-size:14px;font-weight:500;cursor:pointer">' + _lt('common.close', null, '关闭') + '</button>'
         + '</div>'
       + '</div>';
     document.body.appendChild(overlay);
@@ -5938,17 +5975,26 @@ function submitBetaApply() {
   // 只解释真实成因（注册关闭 / 邮箱不在允许范围）并指向管理员。原实现是 6s toast + 把原因
   // 说成「域名不在白名单」，既无解释也无出口。
   function _showSignupClosedGuidance() {
+    var _lt = function (key, vars, fallback) {
+      try {
+        if (typeof I18N !== 'undefined' && I18N && typeof I18N.t === 'function') {
+          var _v = I18N.t(key, vars, fallback);
+          if (_v !== undefined && _v !== null) return _v;
+        }
+      } catch (e) {}
+      return fallback !== undefined ? fallback : '';
+    };
     var overlay = document.createElement('div');
     overlay.id = 'signupClosedModal';
     overlay.style.cssText = 'position:fixed;inset:0;z-index:10001;background:rgba(0,0,0,0.35);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center';
     overlay.innerHTML =
       '<div style="background:var(--c,#fff);border-radius:20px;padding:40px;text-align:center;width:400px;max-width:90vw;box-shadow:0 16px 64px rgba(0,0,0,0.25)">'
         + '<div style="font-size:48px;margin-bottom:16px">🔒</div>'
-        + '<h2 style="font-size:18px;font-weight:700;color:var(--t,#1d1d1f);margin-bottom:8px">' + _tSafe('app.login.signup_closed_title') + '</h2>'
-        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:6px">' + _tSafe('app.login.oauth_error_signup_closed') + '</p>'
-        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:24px">' + _tSafe('app.login.signup_closed_hint') + '</p>'
+        + '<h2 style="font-size:18px;font-weight:700;color:var(--t,#1d1d1f);margin-bottom:8px">' + _lt('app.login.signup_closed_title', null, '暂未开放自助注册') + '</h2>'
+        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:6px">' + _lt('app.login.oauth_error_signup_closed', null, '当前环境未开放第三方登录自动建号：注册通道关闭，或所用邮箱不在允许注册范围内') + '</p>'
+        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:24px">' + _lt('app.login.signup_closed_hint', null, '本环境无法自助注册，如需开通账号请联系管理员。') + '</p>'
         + '<div style="display:flex;justify-content:center">'
-          + '<button onclick="document.getElementById(\'signupClosedModal\').remove()" style="padding:12px 32px;border:1px solid var(--b,#e3e6ee);border-radius:12px;background:var(--c,#fff);color:var(--t,#1d1d1f);font-size:14px;font-weight:500;cursor:pointer">' + _tSafe('common.close') + '</button>'
+          + '<button onclick="document.getElementById(\'signupClosedModal\').remove()" style="padding:12px 32px;border:1px solid var(--b,#e3e6ee);border-radius:12px;background:var(--c,#fff);color:var(--t,#1d1d1f);font-size:14px;font-weight:500;cursor:pointer">' + _lt('common.close', null, '关闭') + '</button>'
         + '</div>'
       + '</div>';
     document.body.appendChild(overlay);
@@ -6238,6 +6284,15 @@ function submitBetaApply() {
   // 是 P0-2 的唯一实现——将来登录若改回 popup 模式，删除后必须重写（且容易只校验
   // origin 而漏掉 source，退回被同源窗口伪造 oauth_result 的洞）。
   function _onOAuthPopupMessage(event) {
+    var _lt = function (key, vars, fallback) {
+      try {
+        if (typeof I18N !== 'undefined' && I18N && typeof I18N.t === 'function') {
+          var _v = I18N.t(key, vars, fallback);
+          if (_v !== undefined && _v !== null) return _v;
+        }
+      } catch (e) {}
+      return fallback !== undefined ? fallback : '';
+    };
     // origin + source 双校验：同源任意窗口都能伪造 oauth_result（伪登录成功 /
     // 提交任意 exchange_code）。未记录 popup 引用时一律丢弃。
     if (event.origin !== window.location.origin) return;
@@ -6266,13 +6321,13 @@ function submitBetaApply() {
         sessionStorage.removeItem('currentRepo');
         // UC15g（外审发现）：保留 /en 语言前缀——硬编码 '/' 会把英文用户
         // 打回中文首页。与原 exchangeCode 分支 lang0/prefix0 同款逻辑。
-        var _lg = (typeof I18N !== 'undefined') ? _langSafe() : (localStorage.getItem('grapeLang') || 'zh');
+        var _lg = (typeof I18N !== 'undefined' && I18N && typeof I18N.getLang === 'function') ? I18N.getLang() : (localStorage.getItem('grapeLang') || 'zh');
         location.replace((_lg === 'en' ? '/en' : '') + '/');
       }).catch(function(e) {
-        showToast((e && e.message) || _tSafe('app.login.oauth_exchange_failed', null, 'OAuth login failed, please retry'), 6000);
+        showToast((e && e.message) || _lt('app.login.oauth_exchange_failed', null, 'OAuth login failed, please retry'), 6000);
       });
     } else if (d.error) {
-      showToast(_safeDecodeParam((d.error + '').replace(/\+/g, ' ')) || _tSafe('app.login.oauth_exchange_failed', null, 'OAuth login failed, please retry'), 6000);
+      showToast(_safeDecodeParam((d.error + '').replace(/\+/g, ' ')) || _lt('app.login.oauth_exchange_failed', null, 'OAuth login failed, please retry'), 6000);
     }
   }
 
