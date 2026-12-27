@@ -24,14 +24,14 @@ from src.domains.context.aci import (
 from src.domains.context.core.engine import ContextError, Denied, Invalid
 from src.domains.context.service import ContextService
 
-def negotiate_version(request: Request, required: bool = True):
+def negotiate_version(request: Request):
     requested = (
         request.headers.get("X-ACI-Version")
         or request.headers.get("X-Context-API-Version")
         or request.query_params.get("api_version")
     )
     resolved = negotiate_aci_version(requested)
-    if not resolved and required:
+    if not resolved:
         raise HTTPException(
             400,
             detail={
@@ -366,7 +366,7 @@ def search(
     request: Request,
     version: Optional[int] = Query(None),
     q: str = "",
-    limit: int = 20,
+    limit: int = Query(20, ge=0),
     purpose: str = "",
     clearance: str = "team",
     user: dict = Depends(get_current_user_or_api_key),
@@ -378,7 +378,10 @@ def search(
         if state is None or state.current_version is None:
             return {"version": None, "items": []}
         version = state.current_version
-    items = service.search(env, int(version), q, int(limit))
+    try:
+        items = service.search(env, int(version), q, int(limit))
+    except Exception as exc:
+        raise _error(exc) from exc
     return {"version": int(version), "items": [_artifact_dict(a) for a in items]}
 
 
@@ -387,7 +390,7 @@ def assemble(
     scope: str,
     request: Request,
     version: Optional[int] = Query(None),
-    budget: int = 8,
+    budget: int = Query(8, ge=0),
     purpose: str = "",
     clearance: str = "team",
     user: dict = Depends(get_current_user_or_api_key),
@@ -399,7 +402,10 @@ def assemble(
         if state is None or state.current_version is None:
             return {"version": None, "items": []}
         version = state.current_version
-    items = service.assemble(env, int(version), int(budget))
+    try:
+        items = service.assemble(env, int(version), int(budget))
+    except Exception as exc:
+        raise _error(exc) from exc
     return {"version": int(version), "items": [_artifact_dict(a) for a in items]}
 
 
@@ -409,7 +415,7 @@ def navigate(
     start: str,
     request: Request,
     version: Optional[int] = Query(None),
-    max_hops: int = 1,
+    max_hops: int = Query(1, ge=0),
     purpose: str = "",
     clearance: str = "team",
     user: dict = Depends(get_current_user_or_api_key),
@@ -421,7 +427,10 @@ def navigate(
         if state is None or state.current_version is None:
             return {"version": None, "items": []}
         version = state.current_version
-    items = service.navigate(env, int(version), start, int(max_hops))
+    try:
+        items = service.navigate(env, int(version), start, int(max_hops))
+    except Exception as exc:
+        raise _error(exc) from exc
     return {
         "version": int(version),
         "items": [{"unit_key": item.unit_key, "hops": item.hops} for item in items],

@@ -2060,7 +2060,7 @@ def _pack_skill_dir(skill_name, skill_path):
             full = _os.path.join(root, n)
             rel = _os.path.relpath(full, base).replace("\\", "/")
             try:
-                with open(full, "r", encoding="utf-8") as f:
+                with open(full, "r", encoding="utf-8", newline="") as f:
                     files[rel] = f.read()
             except Exception:
                 pass

@@ -1,6 +1,6 @@
 # Numeric Values and Pending Evidence
 
-The configuration defaults in `src/domains/grape_context/adapters/config_clock.py` and `configs/grape-context.example.json` are provisional operating values. Each value is overridable in `grape-context.json` (or the named environment variable where one exists), and the `<undecided: ...>` markers in code identify the measurement still needed before a value is treated as final. This ledger records those decisions; no value below is claimed as measured unless a measurement is named.
+Status legend: `<undecided: ...>` means no final source has been established and the default is a provisional placeholder; a `Provisional` row records an operational default whose production value still needs measurement. Each row is evaluated against the five sources (existing spec/standard, vendor/platform limit, measured data, repository precedent, or explicit project record); values below are not claimed as measured unless a measurement is named.
 
 | Setting | Default | Override | Current status | Measurement needed |
 |---|---:|---|---|---|
@@ -29,6 +29,15 @@ The configuration defaults in `src/domains/grape_context/adapters/config_clock.p
 | `published_fetch_concurrency` | 4 | config file | Provisional VCS parallel read limit | Upstream VCS API rate-limit budget and published file count per target |
 | `git_timeout_seconds` | 300 s | config file | Provisional git clone/fetch/push timeout | Git operation P99 duration over target repository sizes |
 | `GRAPE_CONTEXT_SCAN_INTERVAL_SECONDS` | 60 s | environment | Provisional scheduler loop interval | Due-work latency requirement and idle scan cost |
+| `GRAPE_CONTEXT_SEARCH_STATS_CACHE_TTL` | 60 s | environment | Provisional per-version search corpus/DF cache TTL | Query mix and acceptable recall/latency under content churn |
+| `GRAPE_CONTEXT_SEARCH_STATS_CACHE_MAX` | 256 | environment | Provisional cache entry bound | Active scope/version working set distribution |
+| `GRAPE_CONTEXT_ACCESS_FLUSH_THRESHOLD` | 64 | environment | Provisional read-access buffer flush size | Read QPS per process and acceptable access-ledger visibility delay |
+| `GRAPE_CONTEXT_ACCESS_FLUSH_INTERVAL` | 5 s | environment | Provisional read-access buffer flush interval | Acceptable access-ledger delay vs write amplification |
+| `GRAPE_CONTEXT_REDACTION_CACHE_TTL` | 5 s | environment | Provisional active-redaction set cache TTL per scope | Redaction propagation latency requirement |
+| `GRAPE_CONTEXT_ACCESS_BUFFER_MAX` | 4096 | environment | Provisional upper bound for buffered read-access rows | Memory budget under sustained access-ledger write failures |
+| `GRAPE_CONTEXT_REDACTION_CACHE_MAX` | 256 | environment | Provisional bound for active-redaction cache scopes | Number of active scopes per process |
+| `MYSQL_COMPAT_MULTIROW_MIN_ROWS` | 8 | environment | Provisional minimum row count for multi-row INSERT expansion | Measured round-trip vs packet-size tradeoff on target MySQL deployments |
+| `MYSQL_COMPAT_MAX_PARAMS` | 1000 | environment | Provisional parameter budget per expanded INSERT | MySQL deployment placeholder limit and packet-size measurements |
 | `GRAPE_CONTEXT_RELEVANCE_CACHE_SECONDS` | 5 s | environment | Event-process cache for configured target-bindings check; collapses burst webhooks to one management query per window | Target-config propagation delay requirement versus webhook query load |
 | `_CONFIRM_ATTEMPTS` / `_CONFIRM_INTERVAL_SECONDS` | 5 / 1 s | code constant | Bounded read-after-merge confirmation | VCS default-branch visibility lag after merge |
 | Linked PR pagination (`max_pages=2`) | 2 pages | code constant | Bound on upstream reads | Linked PR page distribution per issue |

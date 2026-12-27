@@ -180,13 +180,20 @@ def retire_manifest(manifest: Manifest, unit_key: str, version: int) -> Manifest
     )
 
 
-def redact_manifest(manifest: Manifest, content_hash_value: str, version: int) -> Manifest:
+def redact_manifest_many(
+    manifest: Manifest, content_hash_values: Iterable[str], version: int,
+) -> Manifest:
+    hashes = {str(value) for value in content_hash_values if value}
     artifacts = tuple(
         Artifact(
             unit_key=artifact.unit_key,
             role=artifact.role,
             visibility=artifact.visibility,
-            status=Lifecycle.REDACTED if artifact.content_hash == content_hash_value else artifact.status,
+            status=(
+                Lifecycle.REDACTED
+                if artifact.content_hash in hashes and artifact.status == Lifecycle.ACTIVE
+                else artifact.status
+            ),
             content_hash=artifact.content_hash,
         )
         for artifact in manifest.artifacts
@@ -200,6 +207,10 @@ def redact_manifest(manifest: Manifest, content_hash_value: str, version: int) -
         citations=manifest.citations,
         edges=manifest.edges,
     )
+
+
+def redact_manifest(manifest: Manifest, content_hash_value: str, version: int) -> Manifest:
+    return redact_manifest_many(manifest, (content_hash_value,), version)
 
 
 def restore_manifest(manifest: Manifest, content_hash_value: str, version: int) -> Manifest:

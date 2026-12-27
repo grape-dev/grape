@@ -673,6 +673,9 @@ class ContextService:
         from src.kernel import context_metrics as metrics
 
         try:
+            flush = getattr(self.queue, "flush_access", None)
+            if callable(flush):
+                flush()
             result = self.queue.purge_terminal(retention_seconds)
             hashes = result.pop("content_hashes", []) if isinstance(result, dict) else []
             if hashes and self.engine.blobs is not None:

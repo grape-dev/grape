@@ -65,6 +65,9 @@ class ContextScheduler:
         deliveries = service.consume_deliveries(limit=self.max_jobs)
         processed = service.due_scan(limit=self.max_jobs, lease_seconds=self.lease_seconds)
         published = service.publish_ready_jobs(limit=self.max_jobs)
+        flush = getattr(service.queue, "flush_access", None)
+        if callable(flush):
+            flush()
         now = time.time()
         purged = {}
         if now - self._last_maintenance > self.maintenance_interval:

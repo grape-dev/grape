@@ -247,10 +247,22 @@ class DevBoxSandbox(CloudSandboxBase):
         if not self._sandbox or not obs_url:
             return
         import shlex as _shlex
+        # Issue #7035：OBS 整包解压目的地经共用裁决——工作树内 `.skills` 会被跟踪时
+        # 改道运行时旁路目录；通道不可探测时 degrade 回原目录。
+        _skill_dir = self._SKILL_DIR
+        try:
+            from src.domains.runtime.agents.materializer.skill_dir_guard import (
+                resolve_skill_dir, sandbox_probe)
+        except ImportError as _ge:
+            log.warning(f"[devbox] skill dir guard unavailable: {_ge}")
+        else:
+            _skill_dir = resolve_skill_dir(
+                _skill_dir, repo_dir=self._REPO_DIR, log_tag="devbox",
+                probe=sandbox_probe(self), register=None)
         ec, out = self.run_cmd(
             f'curl -sSL {_shlex.quote(obs_url)} -o {self._TMP_SKILL_ZIP} && '
-            f'mkdir -p {self._SKILL_DIR} && '
-            f'unzip -q {self._TMP_SKILL_ZIP} -d {self._SKILL_DIR} && rm {self._TMP_SKILL_ZIP}',
+            f'mkdir -p {_shlex.quote(_skill_dir)} && '
+            f'unzip -q {self._TMP_SKILL_ZIP} -d {_shlex.quote(_skill_dir)} && rm {self._TMP_SKILL_ZIP}',
             timeout=60,
         )
         if ec != 0:

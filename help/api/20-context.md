@@ -41,7 +41,9 @@
 
 | 入参 | `{scope, ceiling, purpose?, clearance?}`；`ceiling` 取 `priv`/`team`/`org` |
 | 出参 | `{scope, ceiling}` |
-| 返回 | 200；403 `CONTEXT_DENIED`；400 `INVALID_CEILING` |
+| 返回 | 200；403 `CONTEXT_DENIED`；400 `INVALID_CEILING`（非法值）、`CONTEXT_INVALID`（低于当前版本任一制品的 visibility，状态不变） |
+
+> 只修改 scope ceiling，不改变已发布版本的 manifest ceiling；读/搜索取两者中更严格者。当前版本存在高于新 ceiling 的制品时返回 400，需先通过发布新版本、retire 或 redact 降级这些制品。
 
 ## GET /api/context/read — 读取单个上下文制品（operation_id=context_read）
 
@@ -55,25 +57,25 @@
 
 > scope：dual
 
-| 入参 | 查询参数：`scope`、`version?`、`q`、`limit`（默认 20）、`purpose?`、`clearance?` |
+| 入参 | 查询参数：`scope`、`version?`、`q`、`limit`（默认 20，须 ≥ 0；0 返回空）、`purpose?`、`clearance?` |
 | 出参 | `{version, items: [artifact, ...]}`；无版本时 `{version: null, items: []}` |
-| 返回 | 200 |
+| 返回 | 200；422（`limit` 为负） |
 
 ## GET /api/context/assemble — 按预算聚合可读制品（operation_id=context_assemble）
 
 > scope：dual
 
-| 入参 | 查询参数：`scope`、`version?`、`budget`（默认 8）、`purpose?`、`clearance?` |
+| 入参 | 查询参数：`scope`、`version?`、`budget`（默认 8，须 ≥ 0；0 返回空）、`purpose?`、`clearance?` |
 | 出参 | `{version, items: [artifact, ...]}`；按搜索顺序取至多 `budget` 条，不做排序或合成 |
-| 返回 | 200 |
+| 返回 | 200；422（`budget` 为负） |
 
 ## GET /api/context/navigate — 沿显式边遍历（operation_id=context_navigate）
 
 > scope：dual
 
-| 入参 | 查询参数：`scope`、`start`、`version?`、`max_hops`（默认 1，上限为 `Capabilities.hcap`）、`purpose?`、`clearance?` |
-| 出参 | `{version, items: [{unit_key, hops}]}` |
-| 返回 | 200 |
+| 入参 | 查询参数：`scope`、`start`、`version?`、`max_hops`（默认 1，须 ≥ 0；超过 `Capabilities.hcap` 返回空）、`purpose?`、`clearance?` |
+| 出参 | `{version, items: [{unit_key, hops}]}`；沿 manifest 显式边只经过可见 unit，返回 `0..max_hops` 每个跳数边界内可达的可见 unit，`hops` 为该边界跳数；未知版本返回空 |
+| 返回 | 200；422（`max_hops` 为负） |
 
 ## GET /api/context/cite — 制品的引用与主张（operation_id=context_cite）
 
@@ -147,8 +149,8 @@
 | 出参 | `{outcome, version, detail}` |
 | 返回 | 200；错误码同 publish |
 
-> 脱敏记入只追加台账并发布新版本，命中的制品状态置 `redacted`，该哈希在全部版本的
-> 读、搜索、导航、物化中不可见。成功时在同一事务内消费审批。
+> 脱敏记入只追加台账并发布新版本，命中的 `active` 制品状态置 `redacted`（`retired` 不变），该哈希在全部版本的
+> 读、搜索、导航、物化中不可见。当前及历史已发布 manifest 均不含该 hash 返回 400，已在脱敏集返回 409；成功时在同一事务内消费审批。
 
 ## POST /api/context/restore-redaction — 恢复脱敏（operation_id=context_restore_redaction）
 
@@ -157,6 +159,8 @@
 | 入参 | `{scope, base?, idem_key, content_hash, approval_id?, reason?, purpose?, clearance?}` |
 | 出参 | `{outcome, version, detail}` |
 | 返回 | 200；错误码同 publish |
+
+> 只把 `redacted` 制品恢复为 `active`；已 `retired` 的制品保持 `retired`，不会随恢复脱敏复活。
 
 ## POST /api/context/claim-state — 转换主张状态（operation_id=context_claim_state）
 
@@ -176,7 +180,7 @@
 | 出参 | `{approval_id, action, scope, target_hash, requester, approver, state}` |
 | 返回 | 200；403 `CONTEXT_DENIED`（无写权限）；400 非法 action |
 
-> `approval_id` 全局唯一；请求方与审批方必须是不同主体。
+> `approval_id` 全局唯一；同 id 不同 requester/scope/action/target_hash 返回 400；请求方与审批方必须是不同主体。
 
 ## POST /api/context/approvals/approve — 通过审批（operation_id=context_approval_approve）
 
