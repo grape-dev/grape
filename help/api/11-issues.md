@@ -465,25 +465,27 @@ Issue 对象字段：
 | 出参 | `{"ok": true, "issue_id": ..., "status": "processing"}`（回到取消前 stage 继续流转） |
 | 返回 | 200；400 仅已取消可恢复；403；404 |
 
-### POST /api/issues/{issue_id}/reactivate — 回迁中转/失败态（Agent）
+### POST /api/issues/{issue_id}/reactivate — 回迁中转/失败/取消态（Agent）
 
 > CLI：`grape issues reactivate --issue_id {issue_id} --json-out`（operation_id=`issues_reactivate`，Issue #6905）。
-> Agent 回迁入口：`awaiting_input` / `pending_review` / `failed → processing`；终态拒绝，重复调用幂等。
+> Agent 回迁入口：`awaiting_input` / `pending_review` / `failed` / `cancelled → processing`；`completed` 终态拒绝，重复调用幂等。
 
 | 项 | 值 |
 |----|-----|
 | scope（x-token-scope） | **session_only**（仅仓库作用域 worker 会话 `tk_`；`tko_`/`grape_`/JWT → 403） |
 | Path | `{issue_id}` int（需求卡片 id） |
 | 出参 | `{"ok": true, "issue_id": ..., "status": "processing", "changed": true, "reason": ""}`；幂等 `changed=false reason=already_active` |
-| 返回 | 200；400 缺少仓库/编号；403 非 worker 会话 token（`tko_`/`grape_`/JWT）/ 仓库作用域不匹配；404 需求不存在；409 ok:false reason=terminal_status（completed/cancelled）/ terminal_delivery_suppressed（PR 已合入且 Issue 已关闭，含 failed 状态，回迁被抑制）/ not_transitionable，detail 回带 current_status、allowed_transitions（由迁移矩阵派生，终态含 reopen/resume 实际落点 `processing`；交付终态抑制时为空）与 reason 对应的 next_action（completed→reopen、cancelled→resume，二者 user_only 需用户/维护者执行；交付终态→无需回迁），无副作用；500 回迁异常（不写状态） |
+| 返回 | 200；400 缺少仓库/编号；403 非 worker 会话 token（`tko_`/`grape_`/JWT）/ 仓库作用域不匹配；404 需求不存在；409 ok:false reason=terminal_status（completed）/ terminal_delivery_suppressed（承载 PR 已合入且 Issue 已关闭，含 cancelled/failed 状态，回迁被抑制）/ issue_closed（cancelled 且 VCS Issue 已关闭但无 merged PR，按真实关闭抑制）/ not_transitionable，detail 回带 current_status、allowed_transitions（由迁移矩阵派生，终态含 reopen/reactivate 实际落点 `processing`；交付终态/已关闭抑制时为空）与 reason 对应的 next_action（completed→`grape issues reopen`（user_only，需用户/维护者执行）、cancelled→`grape issues reactivate`（会话可执行）；交付终态→无需回迁；issue_closed→先重新打开 Issue），无副作用；500 回迁异常（不写状态） |
 
-> 状态迁移复用 `_resume_issue_rows` 单源：`pending_review` 同时把 stage 回落到 owner_agent；
-> 真实迁移写一条 `issue_reactivated` 审计事件（from/to/operator）。POST `awaiting-input` 对
+> 状态迁移复用 `_resume_issue_rows` 单源：`pending_review` / `awaiting_input` 同时把 stage
+> 回落到 owner_agent 并同步任务状态（cancelled 由这两态取消时同样回落）；真实迁移写一条
+> `issue_reactivated` 审计事件（from/to/operator）。POST `awaiting-input` 对
 > `failed` 返回 409（`awaiting_input`/`pending_review` 为合法来源，返回 200），
 > `allowed_transitions=["processing","cancelled","pending_review"]`（迁移矩阵中 failed 的目标态），
 > `next_action="grape issues reactivate --issue_id ..."` 指向本端点（会话可执行）。
-> `completed`/`cancelled` 终态同样 409：allowed 含矩阵目标与实际落点 `processing`，
-> `next_action` 指向 `grape issues reopen`/`grape issues resume`（user_only，需用户/维护者执行）。
+> `completed`/`cancelled` 终态同样 409：allowed 含矩阵目标与实际落点 `processing`；
+> `completed` 的 `next_action` 指向 `grape issues reopen`（user_only，需用户/维护者执行），
+> `cancelled` 指向 `grape issues reactivate`（会话可执行）。
 
 ### POST /api/issues/{issue_id}/workspace/reset — 重置 Issue 工作区（幂等）
 
@@ -571,7 +573,7 @@ Issue 对象字段：
 | Path | `{issue_id}` int（需求卡片 id） |
 | Body | `{"questions": <string \| string[]>, "reason": "...", "issue_number": 0?}`（questions 接受字符串或字符串数组，数组按换行拼接、去空项；空/全空白返回 400，非字符串元素返回 422，均附格式示例） |
 | 出参 | `{"ok": true, "issue_id": 210, "status": "awaiting_input", "changed": true}` |
-| 返回 | 200；400 questions 缺失；403 非会话 token / 仓库作用域不匹配 / agent 不在绑定场景节点；404 需求不存在（含语义区分，见下）；409 ok:false reason=terminal_status（completed/cancelled）/ reason=not_transitionable（pending_review 等），detail 回带 current_status、`required_scope`（session_only/user_only）与 `suggestion`（纯命令名+参数），无副作用；500 内部迁移错误（ok:false reason=error，不改状态） |
+| 返回 | 200；400 questions 缺失或缺少仓库/编号；403 非会话 token / 仓库作用域不匹配 / 非 vod·issue agent；404 需求不存在（含语义区分，见下）；409 ok:false reason=terminal_status（completed/cancelled）/ reason=not_transitionable（failed 等），detail 回带 current_status、allowed_transitions（由迁移矩阵派生，终态含 reopen/reactivate 实际落点 `processing`）与 reason 对应的 next_action（failed→`grape issues reactivate`（会话可执行）、completed→`grape issues reopen`（user_only，需用户/维护者执行）、cancelled→`grape issues reactivate`（会话可执行）），无副作用；500 声明异常（不写状态） |
 
 > **卡片缺行兜底（Issue #667）**：`{issue_id}` 无对应卡片行时，可在 Body 附 `issue_number`
 > （GitCode 侧编号，须落在会话 token 的仓库作用域内）——服务端按该编号复用既有卡行；
@@ -1159,6 +1161,363 @@ Issue 对象字段：
 > ⚠️ 操作/写类端点一律 **user_only**：`issue.status` 是需求中心用户可读状态（awaiting_input/completed/cancelled
 > 可用户直接设置，高优先级），放行 Agent（`tk_`）任意改动会与 pipeline 驱动的 `stage` 脱钩、干扰任务执行。
 > 通用错误：404 需求不存在 / 403 无权 / 401 未认证。
+
+### POST /api/issues/{issue_id}/start — 打开会话
+
+> CLI：grape issues start --issue_id {issue_id} --json-out（operation_id=issues_start）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| Path | `{issue_id}` int |
+| 出参 | `{"status": "active"}`（仅校验归属并返回当前状态，不翻转状态） |
+| 返回 | 200；403 非本人需求；404 需求不存在；401 |
+
+> 「去对话」入口：跳转 Chat 前调用，确认可访问并取当前状态。纯前端导航预检，Agent 执行期无此场景，故不对外放开 `tk_`。
+
+### GET /api/issues/{issue_id}/status — 查询状态（轮询）
+
+> **GET 轮询（issues_status_get）无独立 CLI 子命令**：grape issues status 仅暴露 PUT 迁移（issues_status）——轮询用 grape issues detail/grape issues events 的 status 段或前端。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **dual**（三通道） |
+| Path | `{issue_id}` string（数字内部 id 或 `#pr_<pr_num>_<scene_id>` 伪 id） |
+| 出参 | `{"id", "status", "repo_key", "issue_number", "title", "completed_reason", "completed_at", "review_point", "review_status", "source", "fallback_reason", "task_status", "task_issue_id", "status_source", "status_updated_at", "status_conflict"}` |
+| 返回 | 200；404 需求不存在；401 |
+
+> **缺台账回退（Issue #7048 AC-4）**：`issue` 无该卡片行时，PR 订阅伪 id 先按
+> `agent_tasks.issue_id=#pr_<pr_num>_<scene>` 精确命中请求 scene 的任务态；该键无任务行
+> 才按 PR 号前缀回退到该 PR 的任一 scene，前缀为字面锚定的 `#pr|<pr_num>|_*`（ESCAPE '|'，
+> `_` 不作通配，避免 `#pr_12_*` 命中 `#pr_123_*`）。响应 200 且
+> `source="fallback"`、`fallback_reason="issue_ledger_missing"`；`task_status`/
+> `task_issue_id`（实际命中的任务键，用于识别是否回退到其它 scene）/`status_source`/
+> `status_updated_at`/`status_conflict` 为任务行的读时投影（口径同 `events detail`）。
+> 回退分支无台账行，`title`/`stage` 为空串。
+> 数字入参是内部卡片主键，缺台账行时无法映射 Issue 编号，仍 404（不把主键当编号，避免返回同号其它 Issue）；
+> 无任务态可回退亦 404。正常台账命中时 `source=""`、`task_status=null`、`task_issue_id=""`。
+
+> 供轮询至终态（completed/cancelled）：调用 `grape issues status --issue_id {issue_id}`（GET 无 body 分支）或 `grape issues detail` 查看。
+
+### PUT /api/issues/{issue_id}/status — 状态迁移
+
+> CLI：grape issues status --issue_id {issue_id} --json '{"status":"processing"}' --json-out（operation_id=issues_status）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| Path | `{issue_id}` int |
+| Body | `{"status": "processing"}`（active/processing/awaiting_input/pending_review/completed/cancelled 按流转规则） |
+| 出参 | `{"ok": true, "issue_id": ..., "status": "processing"}` |
+| 返回 | 200；400 非法迁移；403 无权；404 需求不存在 |
+
+> 流转：active→processing→awaiting_input→pending_review→completed/cancelled；终态不可改。
+> **写状态仅限用户本人（JWT / `grape_`）**：`status` 是可被用户高优先级覆盖的「需求中心状态」，若允许 `tk_`
+> 会话 token（Agent 执行期）修改，可能与 pipeline 推进的 `stage` 冲突，造成状态不一致、干扰任务执行。
+
+### POST /api/issues/{issue_id}/confirm-done — 确认完成
+
+> CLI：grape issues confirm done --issue_id {issue_id} [--json '{"confirmation":"user_confirmed"}'] --json-out（operation_id=issues_confirm_done）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| Path | `{issue_id}` int |
+| Body | `{"confirmation": "user_confirmed"}`（可选） |
+| 出参 | `{"ok": true, "issue_id": ..., "status": "completed", "stage": "done"}`；终态幂等 `already_done: true` |
+| 返回 | 200；400 已取消；403；404 |
+
+> 任意阶段可确认完成（stage→done）；开发者确认需求完结。
+
+> **Issue #656 人工确认触发条件**：末节点完成且无阻断的 Issue 已由流水线**自动结单**（无需本接口）。
+> `confirm done` 仅用于以下显式需人工确认场景：
+> 1. issue 处于 `pending_review`（Agent 显式审核点 / 末节点 failed 阻断回退 / Issue 关闭待审核）；
+> 2. 用户侧提前收口仍处 active/processing/awaiting_input 的 Issue（如 PR 已合入、卡流转）。
+> 幂等：已 completed 再次调用返回 `already_done`，不重复关闭 VCS Issue。
+
+### POST /api/issues/{issue_id}/cancel — 取消
+
+> CLI：grape issues cancel --issue_id {issue_id} --json-out（operation_id=issues_cancel）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| Path | `{issue_id}` int |
+| 出参 | `{"ok": true, "issue_id": ..., "status": "cancelled", "agents_cancelled": n}`；终态幂等 `already_cancelled: true` |
+| 返回 | 200；400 已完成不可取消；403 存在但非本人（`无权操作该需求：仅需求本人可取消`）；404 需求不存在 |
+
+> 取消即终止运行中 agent + 停流水线。
+> **Issue #5211 口径**：先按全局主键判存（不存在才 404），再判归属（非本人 403），与 `PUT /api/issues/{issue_id}/status` 一致——404 只表示记录不存在，不再把「无权限」掩盖成「不存在」。
+
+### POST /api/issues/{issue_id}/resume — 恢复
+
+> CLI：grape issues resume --issue_id {issue_id} --json-out（operation_id=issues_resume）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| Path | `{issue_id}` int |
+| 出参 | `{"ok": true, "issue_id": ..., "status": "processing"}`（回到取消前 stage 继续流转） |
+| 返回 | 200；400 仅已取消可恢复；403；404 |
+
+### POST /api/issues/{issue_id}/reactivate — 回迁中转/失败/取消态（Agent）
+
+> CLI：`grape issues reactivate --issue_id {issue_id} --json-out`（operation_id=`issues_reactivate`，Issue #6905）。
+> Agent 回迁入口：`awaiting_input` / `pending_review` / `failed` / `cancelled → processing`；`completed` 终态拒绝，重复调用幂等。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **session_only**（仅仓库作用域 worker 会话 `tk_`；`tko_`/`grape_`/JWT → 403） |
+| Path | `{issue_id}` int（需求卡片 id） |
+| 出参 | `{"ok": true, "issue_id": ..., "status": "processing", "changed": true, "reason": ""}`；幂等 `changed=false reason=already_active` |
+| 返回 | 200；400 缺少仓库/编号；403 非 worker 会话 token（`tko_`/`grape_`/JWT）/ 仓库作用域不匹配；404 需求不存在；409 ok:false reason=terminal_status（completed）/ terminal_delivery_suppressed（承载 PR 已合入且 Issue 已关闭，含 cancelled/failed 状态，回迁被抑制）/ issue_closed（cancelled 且 VCS Issue 已关闭但无 merged PR，按真实关闭抑制）/ not_transitionable，detail 回带 current_status、allowed_transitions（由迁移矩阵派生，终态含 reopen/reactivate 实际落点 `processing`；交付终态/已关闭抑制时为空）与 reason 对应的 next_action（completed→`grape issues reopen`（user_only，需用户/维护者执行）、cancelled→`grape issues reactivate`（会话可执行）；交付终态→无需回迁；issue_closed→先重新打开 Issue），无副作用；500 回迁异常（不写状态） |
+
+> 状态迁移复用 `_resume_issue_rows` 单源：`pending_review` / `awaiting_input` 同时把 stage
+> 回落到 owner_agent 并同步任务状态（cancelled 由这两态取消时同样回落）；真实迁移写一条
+> `issue_reactivated` 审计事件（from/to/operator）。POST `awaiting-input` 对
+> `failed` 返回 409（`awaiting_input`/`pending_review` 为合法来源，返回 200），
+> `allowed_transitions=["processing","cancelled","pending_review"]`（迁移矩阵中 failed 的目标态），
+> `next_action="grape issues reactivate --issue_id ..."` 指向本端点（会话可执行）。
+> `completed`/`cancelled` 终态同样 409：allowed 含矩阵目标与实际落点 `processing`；
+> `completed` 的 `next_action` 指向 `grape issues reopen`（user_only，需用户/维护者执行），
+> `cancelled` 指向 `grape issues reactivate`（会话可执行）。
+
+### POST /api/issues/{issue_id}/workspace/reset — 重置 Issue 工作区（幂等）
+
+> Issue #4429：运维侧解除「基线换血后 coding 工作区既 ahead 又 behind」的确定性阻断，
+> 无需登录 worker 手工清理。幂等：工作区不存在时同样返回成功，可重复调用。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| 鉴权 | 需仓库访问权（真实 repo 成员；API Key 按 managed_repos 复核归属），否则 403 |
+| Path | `{issue_id}` int（需求中心 `issue.id`，非 VCS 编号） |
+| Body | `{"agent": "coding", "pr_number": ""}`（可选；`agent` ∈ coding/qa/sre，`pr_number` 用于同 Issue 多 PR 隔离） |
+| 出参 | `{"status": "ok", "issue": "#N", "agent", "workdir", "existed", "removed", "result", "idempotent": true}` |
+| 返回 | 200（`result=absent/removed`）；409 归档守卫拒绝删除（`result=kept_archive_refused`）；500 清理异常（`result=error`）；400 非法 agent；403 无仓库访问权；404 需求不存在 |
+
+> 删除前先由归档守卫保留未推送提交/补丁；拒绝删除时如实返回非 2xx（不会把恢复失败伪装成成功）。
+> 每次调用写 `admin_action` 审计事件（action=workspace_reset，含操作者/actor_id/auth_type/issue/workdir/result）。
+
+### POST /api/issues/{issue_id}/workspace/rebuild — 重建 Issue 工作区（幂等）
+
+> Issue #6472：误删后任务内可重入的 workspace 重建入口（目录 + 凭据）。
+> 与 reset 相反方向：reset 删除，rebuild 重建。幂等——目录已存在时走 ensure 的复用闸门。
+> 人工处置留痕为 `admin_action`（action=workspace_rebuild）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| 鉴权 | 需仓库访问权（真实 repo 成员；API Key 按 managed_repos 复核归属），否则 403 |
+| Path | `{issue_id}` int（需求中心 `issue.id`，非 VCS 编号） |
+| Body | `{"agent": "coding", "pr_number": "", "task_id": ""}`（可选；`agent` ∈ coding/qa/sre，`task_id` 重建时重挂执行态租约） |
+| 出参 | `{"status": "ok", "issue": "#N", "agent", "workdir", "created": bool, "restored": [...], "git_session", "idempotent": bool}` |
+| 返回 | 200；403 无仓库访问权；404 需求不存在；409 重建阻断（基线不可用）；500 重建异常 |
+
+> 从共享基线重建 worktree（含 session gitdir 凭据），恢复平台物化资产快照，并在 `task_id` 存在时重挂执行租约。
+> 每次调用写 `admin_action` 审计事件（含操作者/actor_id/auth_type/issue/workdir/created/restored）。
+
+### GET /api/issues/{issue_id}/pipeline — 流水线路线图
+
+> CLI：grape issues detail --owner {owner} --repo {repo} --number {number} 更常用；或按 op issues_pipeline_detail（无独立命令，CLI 合并到 detail/pipeline）——查 grape issues -h。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| Path | `{issue_id}` int |
+| 出参 | `{"scene_id", "scene_name", "current_stage", "nodes", "events"}` + Issue #539 可选：`{"issue_stage", "issue_task_status", "review_status", "sre_result"}`（nodes 含 `node_status` 数值码 0-5 + `latest_event`） |
+| 返回 | 200；403；404 |
+
+> 节点状态由 `compute_node_statuses` 统一计算（与流水线菜单页一致）；`node_status`：0=pending 1=running 2=completed 3=failed 4=cancelled 5=skipped。
+> Issue #539：`review_status` 为需求级业务状态（`pending_review`=待人工确认，节点全 ✓ 仅表示事件执行结束）；`sre_result` = `{task_ref, result_ref}`（SRE 最新任务的引用与脱敏结论摘要，`result_ref.status` 枚举 available/pending/unavailable），供详情页区分「阶段执行完成」与「待人工确认」。
+
+### GET /api/issues/{issue_id}/clarifications — 澄清历史
+
+> CLI：grape issues clarifications --issue_id {issue_id} --json-out（operation_id=issues_clarifications）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| Path | `{issue_id}` int |
+| 出参 | `{"messages": [...], "conversation_id": "...", "issue_url": "..."}` |
+| 返回 | 200；403；404 |
+
+### POST /api/issues/{issue_id}/clarify — 回复澄清
+
+> CLI：grape issues clarify --issue_id {issue_id} --json '{"message":"..."}' --json-out（operation_id=issues_clarify）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| Path | `{issue_id}` int |
+| Body | `{"message": "..."}` |
+| 出参 | `{"ok": true, "message": "澄清已发送到 Issue 并同步到任务会话"}` |
+| 返回 | 200；400 message 空；403；404 |
+
+> 同步发 GitCode Issue 评论（`💬 开发者澄清` 前缀）+ 写入任务会话；awaiting_input 自动恢复 processing。
+
+### POST /api/issues/{issue_id}/awaiting-input — Agent 声明需求待澄清（澄清三件套·发起）
+
+> 原 `/api/tasks/awaiting-input` 迁移而来（`issue-explicit-awaiting-input-api-design.md`）：awaiting-input 只修改
+> **issue 状态**、与任务生命周期正交（单信号），故归属 issues，与 `clarifications`（历史）、`clarify`（用户回复）同组。
+> CLI：`grape issues awaiting-input --issue_id {issue_id} --json '{"questions":["问题1","问题2"]}' --json-out`（也接受 `{"questions":"问题1；问题2"}`；operation_id=`issues_awaiting-input`）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **session_only**（仅 `tk_`；`grape_`/JWT/`BOT_GITCODE_TOKEN` → 403） |
+| Path | `{issue_id}` int（需求卡片 id） |
+| Body | `{"questions": <string \| string[]>, "reason": "...", "issue_number": 0?}`（questions 接受字符串或字符串数组，数组按换行拼接、去空项；空/全空白返回 400，非字符串元素返回 422，均附格式示例） |
+| 出参 | `{"ok": true, "issue_id": 210, "status": "awaiting_input", "changed": true}` |
+| 返回 | 200；400 questions 缺失或缺少仓库/编号；403 非会话 token / 仓库作用域不匹配 / 非 vod·issue agent；404 需求不存在（含语义区分，见下）；409 ok:false reason=terminal_status（completed/cancelled）/ reason=not_transitionable（failed 等），detail 回带 current_status、allowed_transitions（由迁移矩阵派生，终态含 reopen/reactivate 实际落点 `processing`）与 reason 对应的 next_action（failed→`grape issues reactivate`（会话可执行）、completed→`grape issues reopen`（user_only，需用户/维护者执行）、cancelled→`grape issues reactivate`（会话可执行）），无副作用；500 声明异常（不写状态） |
+
+> **卡片缺行兜底（Issue #667）**：`{issue_id}` 无对应卡片行时，可在 Body 附 `issue_number`
+> （GitCode 侧编号，须落在会话 token 的仓库作用域内）——服务端按该编号复用既有卡行；
+> 无卡行则经 VCS 核实存在后自动补建（`ensure_issue_task`）再执行状态迁移。404 detail 的 `reason`：
+> `issue_not_found`（VCS 侧无此 Issue）/ `internal_card_missing`（卡片 id 与 issue_number 兜底均未命中，
+> `hint` 给出 `grape issues detail` 解析指引）。`GRAPE_ISSUE_ID` 注入侧同步修复：事件链路注入时发现
+> 卡片行缺失会先补建再注入，消除「同步时序未到 → 空 id」缺口。
+
+> 鉴权：会话 token 的 `(repo_key, agent_type)` 作用域——须与需求的 repo_key 一致且 `agent_type∈{vod,issue}`
+> （与 `tasks notify` 同源信任模型）。效果：`active/processing/pending_review → awaiting_input` 原子迁移（`changed` 可观测）、
+> 写入澄清问题到会话（`clarifications` 可直接看到）、向本人飞书 bot 发静态卡片（无配置则跳过）；
+> 与 `clarify` 回复闭环（awaiting_input → processing）。不终态化、不钉住任务（C 单信号）。
+
+### POST /api/issues/{issue_id}/pending-review — Agent 提交阶段审核点（等用户双态·待审核）
+
+> 与 `awaiting-input` 对称：`awaiting_input`=「我要你的输入/澄清」，`pending_review`=「我交付这个决策点，请你审核/拍板」。
+> **devops 流水线 Agent**（`agent_type` ∈ `DISPATCHABLE_AGENTS`）在
+> 仓库作用域、`review:decide` 动作 scope、owner 门禁均通过后，可显式将 issue 置为待审核，不改 stage。
+> **owner 门禁**：`issue.owner_agent` 为具体 devops Agent 时，仅该 owner 的会话可置位（`vod` 作为
+> 历史哨兵不拦）；非 owner 会话（如 qa 对该节点）调用返回 403 `review_owner_mismatch`，需由 Issue
+> 流水线把节点 owner 推进后再重试。
+> CLI：`grape issues pending-review --issue_id {issue_id} --json '{"review_points":"...","references":"..."}' --json-out`（operation_id=`issues_pending-review`）。
+
+> **`--issue_id` 接受纯数字内部 id，或 PR 订阅伪 id（Issue #5246，PR-only 场景）**：数字 id 取值来自
+> `grape issues detail --json-out` 返回体的 `issue_id` 字段（首选服务端注入的 `$GRAPE_ISSUE_ID`，同源）——
+> 它是平台内部需求卡片 id，**不是 GitCode issue number**（`number`）也不是 GitCode 侧 `id`。
+> PR-only 任务（PR 无关联 Issue）的 `GRAPE_ISSUE_ID` 形如 `#pr_<pr_num>_<scene_id>`：服务端按会话 token
+> 绑定仓库校验该 PR 订阅事件存在后，建/复用最小审核点载体卡片并置位，detail/status/pipeline 均按同一
+> `issue.status` 读回。传空/畸形 id（空段、`abc`、畸形 `#pr_`）时服务端在路由入口前置返回
+> **400 `{"detail":{"code":400,"message":"invalid issue_id"}}`**（平台统一信封，见本文件「错误返回」与 `README.md`
+> 「错误响应统一格式」）；空 id 拼出的 `/api/issues//pending-review` 同口径，不再落 method-mismatch 兜底 405
+> （历史症状：`HTTP 405: request failed` 且无 detail，调用方无法自诊断）。
+>
+> **PR 维度三形态（Issue #3593，仅对 PR 订阅任务 + 同一 PR 放行）**：
+> - **PR 票据 id**：`pr_<PR号>_<场景id>`（或 URL 编码的 `#pr_...`），省略场景时取该 PR 最新订阅票据；API/非 CLI 可直接用。
+> - **纯数字 PR 号**：CLI（grape 0.3.4 只收纯数字）用 `--issue_id $PR_NUMBER`，服务端按会话任务归属解析，
+>   回执 `resolved_as=pr_number`，审核点同样落在 PR 订阅票据卡片上（`pending_review` / `review_status`）。
+> - **显式 `body.pr_number`**（API-only）：非 CLI 调用可显式声明 PR 维度，须与路径数字一致，否则 400；
+>   `body.scene_id`（API-only）用于多场景订阅同一 PR 时消歧。
+> - 派发侧为 PR 订阅任务注入 `GRAPE_PR_TICKET_ID=pr_<PR号>_<场景id>`（非 CLI 可替代 `GRAPE_ISSUE_ID`），
+>   不注入 `ISSUE_NUMBER`/`GRAPE_ISSUE_ID`。跨 PR 或真实 Issue 任务使用 PR 维度 → **403**。
+> - **无法承载（票据不存在 / 场景不符）→ 404 降级体**：`detail{reason,pr_ticket_ids,fallback}` 并给出官方
+>   降级路径——在 PR 评论中记录待人工判断项，并把 PR 链接写入 `references` 字段（与 #10730 降级分支一致）。
+>
+> **仅 POST**：上面的收敛只作用于本端点（`POST`）；`GET/PUT/DELETE` 对空路径段的行为保持不变，
+> 不会返回 `invalid issue_id`。
+> 新版 grape CLI 对非数字且非合法伪 id 的 `--issue_id` 已在本地拦截（grape-cli #1634，随 grape-cli 发版生效）；
+> worker 启动会核对 CLI 版本，版本线陈旧时提示升级（不阻断启动）。
+> **无法唯一映射时的替代入口（Issue #6197）**：伪 id 对应的 PR 在本仓库无订阅事件时，服务端返回
+> 404 降级体 `{"detail":{"code":404,"reason":"pr_ticket_not_found","message":"...","pr_ticket_ids":[],"fallback":{...},"hint":"..."}}`
+> （Issue #6197 存在性判定在前、Issue #3593 降级契约；`hint` 含 `pr_subscription_not_found` 语义与替代入口），
+> `hint` 明确指出改用 PR 评论承载审核结论（`grape git-repo pulls comments create --number <pr_num>`）。
+> 调用方按 `hint` 处置，不要把该 404 当作「无说明报错」重试。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **session_only**（仅 `tk_`；`grape_`/JWT → 403） |
+| Path | `{issue_id}` string（数字内部 id 或 `#pr_<pr_num>_<scene_id>` 伪 id） |
+| Body | `{"review_points": "...", "references": "...(可选，如 PR#/设计文档)", "scene_id": "...(API-only 可选)", "pr_number": 0(API-only 可选)}` |
+| 出参 | `{"ok": true, "issue_id": 217, "status": "pending_review", "review_status": "pending_review", "changed": true, "idempotent": false}`（PR 维度另带 `ticket_id`/`pr_number`/`scene_id`/`resolved_as`） |
+| 返回 | 200（重复调用幂等，见下）；400 review_points 缺失；403 越权（带 `error_code` + `next_step`，见下）；404 |
+
+> 鉴权：`agent_type∈DISPATCHABLE_AGENTS` 且 `issue.repo_key == token.repo_key`；
+> `issue.owner_agent` 为具体 devops Agent 时仅该 owner 会话可置位（`vod` 哨兵不拦）。效果：
+> `active/processing/awaiting_input → pending_review` 原子迁移（`changed` 可观测）、审核点写入任务会话、
+> 向本人飞书 bot 发静态卡片「需要你审核确认」（缺配置则跳过）、不改 stage、不终态化（与任务生命周期正交）。
+> 用户评论（非 bot）会自动恢复为 processing。
+> **403 `error_code` 与 `next_step`（Issue #7056，常见码非穷举）**：
+> - `takeover_review_only`：接管 token（`tko_`）不能置位；改用任务会话（`tk_`）。
+> - `repo_session_required`：非会话 token；改用 Agent 任务会话。
+> - `review_scope_denied`：缺 `review:decide` 动作 scope；改用已登记该 scope 的会话 token。
+> - `agent_not_devops`：`agent_type` 不在 devops 白名单；改用流水线 Agent 会话。
+> - `repo_scope_missing`：会话 token 未绑定仓库作用域；改用已绑定目标仓库的任务会话。
+> - `repo_scope_mismatch`：会话与目标 Issue 不同仓；改用同仓会话（detail 带 `expected_repository`/`actual_repository`）。
+> - `takeover_issue_mismatch`：接管 token 绑定的 Issue 与目标不同；对该 Issue 用其自身的接管会话（detail 带 `expected_issue_number`/`actual_issue_number`）。
+> - `review_owner_mismatch`：当前节点 owner 是其它 Agent；由 owner 会话调用，或先由 Issue 流水线推进 owner（detail 带 `expected_agent`/`actual_agent`）。
+> - `pr_review_requires_pr_subscription`：PR 维度审核点仅限 PR 订阅任务会话；改用该 PR 的订阅任务会话，或对真实 Issue 用数字 `issue_id` 调用。
+> - `pr_ticket_scope_mismatch`：会话任务属于另一 PR；改用属于目标 PR 的订阅任务会话（detail 带 `pr_number`/`session_pr_number`）。
+> **重复调用幂等（Issue #725/#4063/#6361）**：Issue 已处于 `pending_review` 且 `review_points`/`references`
+> 与库中快照**等价**（含都为空）时再次调用 → **200 幂等短路**，
+> 出参 `{"ok": true, "status": "pending_review", "changed": false, "idempotent": true}`；
+> 不重复写会话审核点、不重复发通知。`completed/cancelled` 终态重复调用同样 200 + `idempotent: true`。
+> 已处 `pending_review` 但库中快照为空、或本次内容变化时 → **在位刷新**快照并返回 `changed: true`（状态仍为 `pending_review`）。
+> CLI/Agent 重复调用处理指引：收到 `idempotent: true` 视为提交已被接受（此前审核点已生效），
+> 无需重试、无需换 `issue_id` 兜底；切勿将其当作失败走 405/重试路径。
+
+### POST /api/issues/{issue_id}/review-pass — Agent 判定审核通过
+
+> CLI：`grape issues review-pass --issue_id {issue_id} --json '{"target":"processing|done","evidence":"..."}' --json-out`（operation_id=`issues_review-pass`）。
+
+| 项 | 值 |
+|----|-----|
+| scope | **session_only**（`tk_` devops agent，或 `tko_` 接管会话 — Issue #4359） |
+| Body | `{"target":"processing", "evidence":"用户确认引用"}` |
+| 出参 | `{"ok": true, "issue_id": 217, "status": "processing"\|"pending_review", "changed": true\|false, "result": "passed_processing"\|"pending_review"\|"noop", "reason": ""}` |
+| 返回 | 200；400（`target=done`，tk_）；403 鉴权/越权；404 |
+
+> 人工闸：`target=done` 一律不可由 agent 落终态——`tk_` 返回 400、`tko_` 返回 403（`reason=agent_finalize_forbidden`），需求完成只走人工 `confirm-done`。
+> 仅 `pending_review` 可退出；`target=processing` → 继续流水线；当前 `stage` 已是流水线末节点（`next=done`）时无下游可续 → 归一为 `pending_review`（等人工确认，不写 `completed`）。幂等（重复调用 200 + `changed:false` + `reason:already_target`）。
+> **`tko_`（Issue #4359，review_decide）**：仅放行该 token 自己那条**仍 active**的接管会话，且限定**本仓库 + 本 issue**；跨仓/跨 issue/会话已结束 → 403。只承接 pass/reject，`pending-review` 等其余 session-only 端点仍只认 `tk_`。
+> **审计（`tk_` 与 `tko_` 两条路径都写）**：每次决策落 `issue_review_decided`（谁/何时/哪个 issue/pass|reject/target/result/changed/auth_type/task_id），`auth_type` 可区分决策来源；审计写失败只告警、不回滚已落地的状态（响应仍按真实变更返回 200）。
+
+### POST /api/issues/{issue_id}/review-reject — Agent 判定审核未通过
+
+> CLI：`grape issues review-reject --issue_id {issue_id} --json '{"target":"processing|awaiting_input","reason":"..."}' --json-out`（operation_id=`issues_review-reject`）。
+
+| 项 | 值 |
+|----|-----|
+| scope | **session_only**（`tk_` devops agent，或 `tko_` 接管会话 — Issue #4359） |
+| Body | `{"target":"processing"\|"awaiting_input", "reason":"打回原因"}` |
+| 出参 | `{"ok": true, "issue_id": 217, "status": "processing"\|"awaiting_input", "changed": true\|false, "result": "rejected_processing"\|"rejected_awaiting_input"\|"noop"}` |
+| 返回 | 200；403 鉴权/越权；404 |
+
+> 仅 `pending_review` 可退出；默认 `processing`（打回继续改）；`awaiting_input`（转澄清）。幂等。
+> `tko_` 的授权范围与 `review-pass` 相同（仅本仓+本 issue、仅自己那条 active 接管会话、仅 pass/reject）；每次决策（`tk_` 与 `tko_`）都写审计 `issue_review_decided`，写失败只告警不回滚状态。
+
+### POST /api/issues/{issue_id}/attachments — 上传附件
+
+> CLI：grape issues upload attachment --issue_id {issue_id} --file {path} --json-out（operation_id=issues_upload_attachment）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| Path | `{issue_id}` int |
+| Body | `multipart/form-data`，字段 `file` |
+| 出参 | `{"url": "...", "filename": "...", "size": N}` |
+| 返回 | 200；400 类型/大小超限；403；404 |
+
+### GET /api/issues/{issue_id}/attachments — 列出附件
+
+> CLI：grape issues delete attachment 同组；列出附件无独立命令（API/前端使用），或经 detail 富化字段。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **dual**（三通道） |
+| Path | `{issue_id}` int |
+| 出参 | `{"attachments": [{"filename", "url", "size", ...}]}` |
+| 返回 | 200；403；404 |
+
+### DELETE /api/issues/{issue_id}/attachments/{filename} — 删除附件
+
+> CLI：grape issues delete attachment --issue_id {issue_id} --filename {filename} --json-out（operation_id=issues_delete_attachment）。
+
+| 项 | 值 |
+|----|-----|
+| scope（x-token-scope） | **user_only**（`grape_`/JWT；`tk_` → 403） |
+| Path | `{issue_id}` int、`{filename}`（UUID 名） |
+| 出参 | `{"ok": true, "message": "已删除"}` |
+| 返回 | 200；400 非法文件名；404 附件/需求不存在；403 |
 
 ---
 

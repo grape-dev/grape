@@ -47,6 +47,7 @@ class TestDetailStateLabels4092:
         assert out["stage"] == "coding" and out["number"] == 4092
 
     def test_aggregate_path_exposes_priority_and_issue_type(self, monkeypatch):
+        """Issue #7088：detail 顶层透出 VCS 回读的 priority/issue_type。"""
         import src.domains.runtime.routes.issues as ri
         _patch_aggregate(monkeypatch, ri)
         monkeypatch.setattr(ri, "_vcs_issue_lookup", lambda o, r, n, u: {

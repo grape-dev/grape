@@ -82,6 +82,9 @@ __all__ = [
     "record_fingerprint_skip",
     "record_issue_closed_skip",
     "record_dispatch_block_skip",
+    # Issue #7521: closed-prematurely Issue rework dispatch bypass audit.
+    "A2A_PR_REWORK_BYPASS_REASON",
+    "record_closed_prematurely_pr_rework_allow",
     "is_issue_closed_state",
     "CLOSED_ISSUE_STATES",
     "check_issue_closed",
@@ -100,6 +103,7 @@ __all__ = [
     "should_allow_closed_dispatch",
     "closed_issue_alternatives",
     "A2A_REVIEW_AGENTS",
+    "A2A_PR_REWORK_AGENTS",
     "check_associated_pr_reviewable",
     "A2A_COMMENT_ONLY_RECTIFICATION_MARKERS",
     "A2A_RECTIFICATION_ONLY_QUALIFIERS",
@@ -119,6 +123,10 @@ A2A_FINGERPRINT_WINDOW_SECONDS = 1800
 A2A_FINGERPRINT_DUPLICATE_REASON = "duplicate_fingerprint"
 A2A_ISSUE_CLOSED_REASON = "issue_closed"
 A2A_ISSUE_CLOSED_PREMATURELY_REASON = "issue_closed_prematurely"
+# Issue #7521：关联 PR 仍 open 时放行提前关闭 Issue 的返工派发，响应/审计的 bypass 归因。
+A2A_PR_REWORK_BYPASS_REASON = "issue_closed_prematurely_pr_open"
+# Issue #6386：目标 PR 已合入、关联 Issue 已关闭时的派发回落留证码。与真实拒绝
+# （issue_closed）分开落 event_skipped，供巡检/消费方区分「未建任务但未静默丢失」。
 A2A_ISSUE_CLOSED_PENDING_REVIEW_REASON = "issue_closed_pending_review"
 A2A_TASK_CANCELLED_REASON = "task_cancelled"
 A2A_TASK_FAILED_REASON = "task_failed"
@@ -403,13 +411,26 @@ def _row_id(repo_key: str, fingerprint: str) -> str:
 def claim_dispatch_fingerprint(repo_key: str, issue_number, agent: str,
                                fingerprint: str, window_seconds: int | None = None,
                                bind_event_seq: int = 0,
-                               claim_timeout_seconds: int | None = None,
-                               hit_statuses=None) -> tuple:
+                               claim_timeout_seconds: int | None = None) -> tuple:
+    """尝试占位 fingerprint（A13：结果单点埋点）。
+
+    返回 ``("claimed", 0)`` 表示本路派发获得执行权；
+    ``("duplicate", {"seq": N, "status": "...", "fingerprint": ...})`` 表示窗口内
+    已有派发（同键并发只有一路成功）；``("degraded", 0)`` 表台账不可用时放行。
+
+    ``bind_event_seq`` 非 0 时把「校验 + 绑定 running」合并进同一台账事务：
+    首次 INSERT 直接用该 seq 落 ``event_seq``/``status=running``，窗口过期或失败
+    回收的 UPDATE 也一次性绑定该 seq，避免 claim 与 bind 分属两次事务期间崩溃
+    残留 ``event_seq=0`` 空占位阻塞后续合法重派（Issue #6227 复审）。
+
+    ``claim_timeout_seconds`` 非空时，未绑定事件（``event_seq=0``）的占位在超过
+    该时长后允许原子回收——覆盖「claim 后、事件落库前进程中断」留下的空占位
+    （Issue #7007 生命周期锚：TTL 是月度窗口，不能让一次崩溃阻塞整段 TTL）。
+    """
     out = _claim_dispatch_fingerprint_impl(repo_key, issue_number, agent,
                                            fingerprint, window_seconds,
                                            bind_event_seq=bind_event_seq,
-                                           claim_timeout_seconds=claim_timeout_seconds,
-                                           hit_statuses=hit_statuses)
+                                           claim_timeout_seconds=claim_timeout_seconds)
     _metrics_fingerprint_inc("claim", str(out[0] or "unknown"))
     return out
 
@@ -459,6 +480,9 @@ def _claim_dispatch_fingerprint_impl(repo_key: str, issue_number, agent: str,
                     db.rollback()
                 except Exception:
                     pass
+            # 2) 已有行：窗口过期 / 空占位超时则条件 UPDATE 抢占（原子，只有一路
+            # rowcount=1）。空占位（event_seq=0）用 claim 超时单独判定，避免 TTL
+            # 窗口内一次「claim 后崩溃」阻塞整段窗口（Issue #7007）。
             _reclaim_where = "first_seen_at < ?"
             _reclaim_params = [cutoff_s]
             if _claim_cutoff_s:
@@ -560,6 +584,12 @@ def upsert_dispatch_fingerprint(repo_key: str, fingerprint: str,
                                 issue_number, agent: str, event_seq: int,
                                 status: str = "running",
                                 window_seconds: int | None = None) -> bool:
+    """把台账行绑定到事件，缺失时新建（force 首派无占位行时不会命中 0 行）。
+
+    与 ``bind_dispatch_fingerprint`` 只 UPDATE 不同：force 跳过 claim 后可能既无
+    占位也无旧绑定，这里的插入保证锚始终建立；已有行则刷新 event_seq/status，
+    并把 first_seen_at 推进到本次，让 TTL 从最新交棒事件起算。
+    """
     if not (repo_key and fingerprint and event_seq):
         return False
     window = fingerprint_window_seconds() if window_seconds is None else int(window_seconds)
@@ -590,12 +620,12 @@ def upsert_dispatch_fingerprint(repo_key: str, fingerprint: str,
                         (_row_id(repo_key, fingerprint), repo_key, fingerprint,
                          f"#{num}", str(agent or ""), int(event_seq),
                          str(status or "running"), window, now, now))
-                except Exception:
+                except Exception:  # noqa: BLE001 - 并发插入撞唯一键 → 再 UPDATE
                     db.rollback()
                     _refresh_binding()
             db.commit()
         return True
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         log.warning(f"a2a fingerprint: upsert bind failed seq={event_seq}: {exc}")
         return False
 
@@ -667,6 +697,35 @@ def record_dispatch_block_skip(repo_key: str, issue_number, agent: str,
             issue_id=f"#{_issue_num(issue_number)}" if issue_number else "")
     except Exception as exc:
         log.warning(f"a2a fingerprint: record {_code} skip failed: {exc}")
+    return detail
+
+
+def record_closed_prematurely_pr_rework_allow(repo_key: str, issue_number,
+                                              agent: str, pr_number,
+                                              pr_state: str = "",
+                                              compared_head_sha: str = "",
+                                              live_head_sha: str = "",
+                                              reanchor: bool = False) -> str:
+    """Issue #7521：closed-prematurely Issue 放行返工派发的 bypass 审计留痕。
+
+    提前关闭属异常路径，放行后仍须可回溯：落一条 ``event_skipped`` 审计行（原因码
+    沿用 ``issue_closed_prematurely``），detail 固定记录目标 agent、关联 PR 状态与
+    两侧 head sha，供巡检按 ``bypass_reason`` 统计绕过生命周期的派发。
+    """
+    detail = (
+        f"target={agent} reason={A2A_ISSUE_CLOSED_PREMATURELY_REASON} "
+        f"bypass_reason={A2A_PR_REWORK_BYPASS_REASON} "
+        f"pr={pr_number or ''} pr_state={pr_state or 'unknown'} "
+        f"compared_head_sha={compared_head_sha or '-'} "
+        f"live_head_sha={live_head_sha or '-'} reanchor={bool(reanchor)}")
+    try:
+        from src.domains.runtime.event_store import append_skipped_event
+        append_skipped_event(
+            repo_key, "a2a_event", A2A_ISSUE_CLOSED_PREMATURELY_REASON, detail,
+            issue_id=f"#{_issue_num(issue_number)}" if issue_number else "")
+    except Exception as exc:  # noqa: BLE001
+        log.warning(
+            f"a2a #7521: record closed-prematurely rework allow failed: {exc}")
     return detail
 
 
@@ -1194,6 +1253,17 @@ def closed_issue_alternatives(repository: str = "", issue_number="",
                     repo.split("/", 1)[1] if "/" in repo else "<repo>", num)),
         },
         {
+            "kind": "new_issue",
+            "action": "create_new_issue",
+            "description": "无法重开原 Issue 时，新建 Issue 承载后续整改并交办",
+            "command": (
+                "grape git-repo issues create --owner %s --repo %s "
+                "--json '{\"title\":\"<后续整改>（承接 #%s）\","
+                "\"body\":\"承接已关闭 Issue #%s 的关联 PR %s 整改\"}'" % (
+                    repo.split("/", 1)[0] if "/" in repo else "<owner>",
+                    repo.split("/", 1)[1] if "/" in repo else "<repo>", num, num, pr)),
+        },
+        {
             "kind": "pr_level",
             "action": "handoff_via_pr_event",
             "description": ("改用 PR 级交办入口（PR 评论触发 PR 订阅可见性，"
@@ -1208,6 +1278,11 @@ def closed_issue_alternatives(repository: str = "", issue_number="",
 
 
 A2A_REVIEW_AGENTS = ("qa",)
+
+# Issue #7521：返工类交办的目标 Agent。qa 复审发现 Required 后需把整改交办回
+# coding；当 Issue 在建 PR 阶段被误提前关闭、而关联 PR 仍 open 时，返工对象是
+# PR，故对返工角色按 PR 生命周期放行，并落 bypass 审计。
+A2A_PR_REWORK_AGENTS = ("coding",)
 
 _PR_OPEN_STATES = frozenset({"open", "opened", "active"})
 _PR_CLOSED_STATES = frozenset({"closed"})
@@ -1230,7 +1305,16 @@ def _pr_lifecycle_state(pr: dict) -> str:
 
 
 def check_associated_pr_reviewable(repo_key: str, pr_number, pr_reader=None) -> dict:
-    out = {"reviewable": False, "state": "unknown", "reason": ""}
+    """判定关联 PR 是否仍可复核（处于 open）。
+
+    返回 ``{"reviewable": bool, "state": str, "reason": str, "head_sha": str}``。
+    ``state`` 是归一化生命周期（open/merged/closed/unknown），``head_sha`` 是远端
+    PR 当前 head（``pulls.get head.sha``），供调用方与请求侧 head 比对留痕。
+    ``pr_reader`` 供测试/离线注入，签名 ``(repo_key, pr_number) -> pr dict``。读取
+    失败或无法确认时 ``reviewable=False``——不能在 VCS 抖动时把「未知」当成
+    「有效」而放行派发。
+    """
+    out = {"reviewable": False, "state": "unknown", "reason": "", "head_sha": ""}
     if not repo_key:
         out["reason"] = "no_repo_key"
         return out
@@ -1263,6 +1347,9 @@ def check_associated_pr_reviewable(repo_key: str, pr_number, pr_reader=None) -> 
     state = _pr_lifecycle_state(pr)
     out["state"] = state
     out["reviewable"] = state == "open"
+    if isinstance(pr, dict):
+        _head = pr.get("head") if isinstance(pr.get("head"), dict) else {}
+        out["head_sha"] = str(_head.get("sha") or "").strip().lower()
     if not out["reviewable"]:
         out["reason"] = f"pr_{state}"
     return out

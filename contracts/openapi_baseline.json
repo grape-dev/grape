@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 552,
-  "min_endpoint_count": 496,
+  "endpoint_count": 553,
+  "min_endpoint_count": 497,
   "groups": [
     "a2a",
     "agents",
@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "sync origin/dev faa4ad7786: keep require_admin ops in public contract (restore visibility) and add dev-ch orgs personal-owner / repos vcs-role refresh endpoints",
-  "source_commit": "0599618e85"
+  "change_reason": "Issue #7521/#7692/#7665: regenerate from current tree after a2a dispatch fix, issue backfill, pr rework bypass, and patrol group restoration",
+  "source_commit": "87509d22c4"
 }

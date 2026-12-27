@@ -681,6 +681,36 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
             "backend": _wb_entry.get("backend") or (backend or "")})
         return
 
+    # Issue #7705：engine 会话启动前登记——同 task 已有活跃会话先收敛，失败则拒绝启动。
+    _engine_session_id = ""
+    if task_id:
+        try:
+            from src.domains.runtime.engine import engine_session as _es_start
+            _sess_res = _es_start.start_session_for_task(
+                task_id, runtime_id=int(runtime_id or 0),
+                runtime_session_id=str(oc_session_id or ""), cwd=ws)
+        except Exception as _sess_e:
+            _sess_res = {"ok": False, "reason": "session_register_failed",
+                         "detail": str(_sess_e)[:200]}
+        if not (_sess_res or {}).get("ok"):
+            _sess_msg = (f"[engine_session_conflict] task {task_id} 会话启动被拒绝："
+                         f"{(_sess_res or {}).get('reason') or 'old_session_active'}")
+            log.error(f"Exec agent: {_sess_msg}")
+            try:
+                from src.domains.runtime.engine.service import fail_task as _fail_sess
+                _fail_sess(task_id, _sess_msg, exit_code=1)
+            except Exception as _fs_e:
+                log.warning(f"Exec agent: fail_task for session conflict failed: {_fs_e}")
+            _fail_event(seq, _sess_msg, diag={"code": "ENGINE_SESSION_CONFLICT",
+                                            "phase": "session"})
+            return
+        _engine_session_id = str((_sess_res or {}).get("session_id") or "")
+        if _engine_session_id:
+            env_extra["GRAPE_ENGINE_SESSION_ID"] = _engine_session_id
+
+    # git worktree（coding/qa/sre，direct 模式；见 multi-issue-isolation-design.md §3.4.1）
+    # P2（vcs-env-token-boundary-audit）：不再把 GIT_ASKPASS 路径注入 agent env——
+    # agent 侧 git 操作统一走 `grape git`（服务端 git-credential 会话凭据），不依赖 askpass env。
     _is_inspector = False
     _wt = ""
     _wt_wanted = False
@@ -711,7 +741,7 @@ if (_delivery_ctx or _pr_num) else "",
                 author_pr_head=bool(agent_type == "coding" and _pr_num),
                 no_progress_task={"repo_key": repo_key, "skill": skill_name or "",
                                   "env_extra": env_extra},
-                event_seq=seq)
+                event_seq=seq, session_id=_engine_session_id)
             if _is_inspector and _wt:
                 try:
                     env_extra.update(_build_qa_delivery_env(
@@ -865,7 +895,21 @@ if (_delivery_ctx or _pr_num) else "",
 
     if _wt:
         try:
-            repogit.begin_workspace_lease(_wt, task_id=task_id, owner=agent_type)
+            _lease_ok = repogit.begin_workspace_lease(
+                _wt, task_id=task_id, owner=agent_type, session_id=_engine_session_id)
+            if not _lease_ok:
+                _lease_msg = (f"[workspace_lease_busy] task {task_id} 工作区租约被其它会话持有，"
+                              f"拒绝共用 {_wt}")
+                log.error(f"Exec agent: {_lease_msg}")
+                if task_id:
+                    try:
+                        from src.domains.runtime.engine.service import fail_task as _fail_lease
+                        _fail_lease(task_id, _lease_msg, exit_code=1)
+                    except Exception as _fl_e:
+                        log.warning(f"Exec agent: fail_task for lease busy failed: {_fl_e}")
+                _fail_event(seq, _lease_msg, diag={"code": "WORKSPACE_LEASE_BUSY",
+                                                  "phase": "workspace"})
+                return
         except Exception as _lease_e:
             log.warning(f"Exec agent: workspace lease write failed {_wt}: {_lease_e}")
     _target_wts = []

@@ -1486,3 +1486,32 @@ _install_security_rotation_metrics(registry)
 _install_endpoint_guard_metrics(registry)
 _install_account_mirror_metrics(registry)
 _install_ttl_cache_metrics(registry)
+
+# Issue #7692: issue backfill batch/item metrics.
+ISSUE_BACKFILL_BATCH = Counter(
+    "grape_issue_backfill_batch_total",
+    "Issue backfill batch lifecycle events.",
+    ["status"],
+    registry=registry,
+)
+
+ISSUE_BACKFILL_ITEM = Counter(
+    "grape_issue_backfill_item_total",
+    "Issue backfill per-item outcomes.",
+    ["status"],
+    registry=registry,
+)
+
+ISSUE_BACKFILL_STALE_RECLAIMED = Counter(
+    "grape_issue_backfill_stale_reclaimed_total",
+    "Issue backfill stale batches reclaimed (zombie heartbeat timeout).",
+    registry=registry,
+)
+
+# Issue #7705: engine session lifecycle metrics.
+ENGINE_SESSION = Counter(
+    "grape_engine_session_total",
+    "Engine session lifecycle events.",
+    ["status"],
+    registry=registry,
+)

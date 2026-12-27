@@ -141,8 +141,7 @@ def test_update_issue_guard_blocks_before_upstream_write(monkeypatch):
 def test_update_issue_guard_allows_matching_body(monkeypatch):
     calls = []
     monkeypatch.setattr(git_repo_api, "_vcs_req",
-                        lambda *a, **k: calls.append((a, k)) or {"title": "t"})
-    monkeypatch.setattr("src.domains.runtime.vcs.git_repo_support._vcs_req", lambda *a, **k: calls.append((a, k)) or {"title": "t"})
+                        lambda *a, **k: calls.append((a, k)) or {"title": "t", "body": "existing"})
     monkeypatch.setattr(git_repo_api, "_repo_token", lambda *a, **k: "tok")
     monkeypatch.setattr(release_guard, "resolve_session_task_issue", lambda user: 2225)
     app.dependency_overrides[get_current_user_or_api_key] = lambda: _user()
@@ -150,7 +149,7 @@ def test_update_issue_guard_allows_matching_body(monkeypatch):
         client = TestClient(app)
         resp = client.patch(
             "/api/git-repo/o/hello/issues/2225",
-            json={"body": "实现 Issue #2225，参考 #2080"})
+            json={"body": "existing\n\n实现 Issue #2225，参考 #2080"})
         assert resp.status_code == 200
         assert calls
     finally:

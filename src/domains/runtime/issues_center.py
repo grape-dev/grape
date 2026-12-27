@@ -211,6 +211,10 @@ class TaskNotifyBody(BaseModel):
     issue_number: int | str = 0
     task_description: str = ""
 
+# Issue #7155：clarification questions 的入口归一化——字符串与字符串数组都收，
+# 统一拼成单个字符串后落库/写会话/发卡片（下游按字符串消费，见
+# declare_issue_awaiting_input）。数组按换行拼接并丢弃空白项；空数组/全空白
+# 归一为空串，由调用方按必填拒绝；非字符串元素拒绝并给出可读格式示例。
 _AWAITING_QUESTIONS_HINT = (
     'questions 需为字符串或字符串数组，例如 {"questions": ["问题1", "问题2"]} '
     '或 {"questions": "问题1；问题2"}')
@@ -740,6 +744,11 @@ def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
             elif _cur_st == "failed":
                 log.info(f"ensure_issue_task: keep failed issue #{issue_number} repo={repo_key} "
                          f"(late event must not revive; redispatch/resume only)")
+            elif _cur_st == "awaiting_input":
+                # Issue #7658：等待人工输入的卡片不因普通事件回流被重新武装为 active；
+                # 真实回复已在接入层恢复为 processing，其余外部评论只在会话内留痕。
+                log.info(f"ensure_issue_task: keep awaiting_input issue #{issue_number} "
+                         f"repo={repo_key} (no ordinary event re-arm)")
             elif _cur_st not in ("active", "processing", "pending_review"):
                 c.execute("UPDATE issue SET status='active', completed_reason=NULL, completed_at=NULL WHERE id=?",
                           (task_id,))
@@ -900,6 +909,9 @@ def _close_issue_tasks_bot_takeover(repo_key: str, issue_number: int) -> int:
 
 
 TERMINAL_DELIVERY_SUPPRESS_REASON = "terminal_delivery_suppressed"
+# cancelled 重新激活的独立抑制理由：VCS Issue 已关闭但无 merged PR（非交付终态），
+# 与派发门禁 issue_closed 同口径拒绝，避免平台状态翻回 processing 后与仓库态漂移。
+ISSUE_CLOSED_SUPPRESS_REASON = "issue_closed"
 
 
 def _issue_has_merged_pr(repo_key: str, issue_number) -> bool:
@@ -1408,9 +1420,24 @@ def ensure_pr_subscription_card(repo_key: str, issue_number, scene_id: str = "",
         return None
 
 
-# Issue #7539：failed（失败待恢复）与常规运行态一样可进入 awaiting_input
-# （失败待澄清属合理业务状态），恢复/迁移写审计事件。
-_AWAITING_INPUT_SOURCE_STATUSES = ("active", "processing", "pending_review", FAILED_ISSUE_STATUS)
+# Issue #6905：issue 状态迁移矩阵（来源态 → 合法目标态，唯一事实源）。
+# awaiting-input 与 reactivate 的合法来源态都由本矩阵反向派生，PUT /status 也按本矩阵校验。
+# - awaiting_input：澄清属用户决策，pending_review（阶段审核点）也可回落到等用户；
+# - processing：reactivate 把中转/失败态拉回可处理态，active 已在处理中不重复迁移。
+# - cancelled（Issue #7655）：平台补偿置终态后仍可重新激活回 processing；交付终态
+#   （PR merged + Issue closed）由 reactivate 入口单独抑制，不在此矩阵一刀切。
+_TASK_STATUS_FLOWS = {
+    "active": ("processing", "awaiting_input", "pending_review", "cancelled", FAILED_ISSUE_STATUS),
+    "processing": ("awaiting_input", "pending_review", "completed", "cancelled", "active", FAILED_ISSUE_STATUS),
+    "awaiting_input": ("processing", "pending_review", "cancelled"),
+    "pending_review": ("processing", "awaiting_input", "completed", "cancelled"),
+    "completed": ("pending_review",),
+    "cancelled": ("active", "processing"),
+    # failed 为可恢复终态：可回到 processing（重派/恢复）、cancelled（人工取消）
+    # 或 pending_review（迟到审核点结算）；禁止直接 completed。
+    FAILED_ISSUE_STATUS: ("processing", "cancelled", "pending_review"),
+}
+
 
 
 def _record_issue_status_transition(repo_key: str, issue_number: int,
@@ -1523,10 +1550,15 @@ def issue_transition_targets(source_status: str) -> tuple:
     return _TASK_STATUS_FLOWS.get(str(source_status or "").strip(), ())
 
 
-def declare_issue_awaiting_input(repo_key: str, issue_number,
-                                 questions: str = "", notify: bool = True,
-                                 issue_id: int = 0, actor: str = "",
-                                 reason: str = "") -> dict:
+_AWAITING_INPUT_SOURCE_STATUSES = ("active", "processing", "pending_review", FAILED_ISSUE_STATUS)
+# reactivate 只承接真正需要回迁的态；active/processing 已在可处理态，按幂等处理。
+_REACTIVATABLE_STATUSES = ("active", "awaiting_input", "pending_review", FAILED_ISSUE_STATUS)
+_REACTIVATE_IDEMPOTENT_STATUSES = ("active", "processing")
+
+
+def declare_issue_awaiting_input(repo_key: str, issue_number: int,
+                                 questions: object = "", notify: bool = True,
+                                 issue_id: int = 0) -> dict:
     """把需要用户判断的等待显式落到既有 ``awaiting_input`` 状态（唯一实现）。
 
     「提问即进入等待确认」的服务端落点，与 ``POST /api/issues/{id}/awaiting-input``
@@ -1562,96 +1594,131 @@ def declare_issue_awaiting_input(repo_key: str, issue_number,
     if not text:
         return {"changed": False, "status": "", "current_status": "",
                 "reason": "missing_questions"}
-    result = _transition_issue_status(
-        repo_key, num, issue_id=issue_id,
-        source_statuses=_AWAITING_INPUT_SOURCE_STATUSES,
-        target_status="awaiting_input",
-        idempotent_statuses=("awaiting_input",),
-        extra_columns=("user_id", "title"),
-        log_label="Issue awaiting-input declare")
-    result_reason = result.get("reason") or ""
-    if not result.get("changed"):
-        return {"changed": False, "status": result.get("status") or "",
-                "current_status": result.get("current_status") or "",
-                "reason": result_reason}
-    row = result.get("row") or ()
-    issue_id = row[0] if row else issue_id
-    user_id = row[2] if len(row) > 2 else 0
-    title = row[3] if len(row) > 3 else ""
-    status = result.get("status") or "awaiting_input"
-    cur_status = result.get("prev_status") or ""
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            if int(issue_id or 0) > 0:
+                c.execute("SELECT id, user_id, title, status FROM issue WHERE id=?",
+                          (int(issue_id),))
+            else:
+                c.execute("SELECT id, user_id, title, status FROM issue "
+                          "WHERE repo_key=? AND issue_number=? ORDER BY id LIMIT 1",
+                          (repo_key, num))
+            row = c.fetchone()
+            if not row:
+                return {"changed": False, "status": "", "current_status": "",
+                        "reason": "issue_not_found"}
+            issue_id, user_id, title, cur_status = row[0], row[1] or 0, row[2] or "", row[3] or ""
+            if cur_status in _ISSUE_TERMINAL_STATUSES:
+                return {"changed": False, "status": cur_status,
+                        "current_status": cur_status, "reason": "terminal_status"}
+            if cur_status == "awaiting_input":
+                return {"changed": False, "status": cur_status,
+                        "current_status": cur_status, "reason": "already_awaiting_input"}
+            if cur_status not in _AWAITING_INPUT_SOURCE_STATUSES:
+                return {"changed": False, "status": cur_status,
+                        "current_status": cur_status, "reason": "not_transitionable"}
+            placeholders = ",".join("?" for _ in _AWAITING_INPUT_SOURCE_STATUSES)
+            c.execute(
+                f"UPDATE issue SET status='awaiting_input' WHERE id=? "
+                f"AND status IN ({placeholders})",
+                (issue_id,) + _AWAITING_INPUT_SOURCE_STATUSES)
+            changed = c.rowcount > 0
+            _rt_db.commit()
+            c.execute("SELECT status FROM issue WHERE id=?", (issue_id,))
+            _row = c.fetchone()
+            status = (_row[0] or "") if _row else ""
 
-    if str(user_id or "") not in ("", "0"):
-        # 复用既有通路：补齐任务会话 id（等待期「去对话」可回链该需求）。
-        try:
-            conv_id = _ensure_task_conversation(user_id, repo_key, num, title, "",
-                                                write_context_on_reuse=False)
-            if conv_id:
-                with db_lock:
-                    c = _rt_db.cursor()
-                    c.execute("UPDATE issue SET conversation_id=? WHERE id=?",
-                              (conv_id, issue_id))
-                    _rt_db.commit()
-        except Exception as e:
-            log.warning(f"Issue awaiting-input: conversation ensure failed: {e}")
+        conv_id = ""
+        if changed and str(user_id or "") not in ("", "0"):
+            # 复用既有通路：补齐任务会话 id（等待期「去对话」可回链该需求）。
+            try:
+                conv_id = _ensure_task_conversation(user_id, repo_key, num, title, "",
+                                                    write_context_on_reuse=False)
+                if conv_id:
+                    with db_lock:
+                        c = _rt_db.cursor()
+                        c.execute("UPDATE issue SET conversation_id=? WHERE id=?",
+                                  (conv_id, issue_id))
+                        _rt_db.commit()
+            except Exception as e:
+                log.warning(f"Issue awaiting-input: conversation ensure failed: {e}")
 
-    log.info(f"Issue awaiting-input declared: {repo_key}/#{num} -> awaiting_input "
-             f"issue={issue_id} (questions={text[:60]})")
-    from src.domains.runtime.awaiting_input import record_declaration
-    record_declaration(repo_key, num, text)
-    _record_issue_status_transition(
-        repo_key, num, cur_status, "awaiting_input",
-        action="awaiting_input", actor=actor, reason=reason)
-    if notify:
-        maybe_notify_review_point_status(repo_key, num, "awaiting_input", text)
-    return {"changed": True, "status": status,
-            "current_status": status, "prev_status": cur_status, "reason": ""}
+        if changed:
+            log.info(f"Issue awaiting-input declared: {repo_key}/#{num} -> awaiting_input "
+                     f"issue={issue_id} (questions={text[:60]})")
+            if notify:
+                maybe_notify_review_point_status(repo_key, num, "awaiting_input", text)
+            return {"changed": True, "status": status or "awaiting_input",
+                    "current_status": status or "awaiting_input", "reason": ""}
+        # 条件更新未命中：读回真值区分「并发已入等待态」与「其余不可迁移态」。
+        if status == "awaiting_input":
+            reason = "already_awaiting_input"
+        elif status in _ISSUE_TERMINAL_STATUSES:
+            reason = "terminal_status"
+        else:
+            reason = "not_transitionable"
+        return {"changed": False, "status": status, "current_status": status,
+                "reason": reason}
+    except Exception as e:
+        log.warning(f"Issue awaiting-input declare failed {repo_key}/#{num}: {e}")
+        return {"changed": False, "status": "", "current_status": "", "reason": "error"}
 
 
-def reactivate_issue_from_failed(repo_key: str, issue_number: int,
-                                 issue_id: int = 0, actor: str = "",
-                                 reason: str = "") -> dict:
-    """把 ``failed`` 需求重新激活为 ``processing``（Issue #7539，幂等）。
+def _reactivate_cancelled(repo_key: str, issue_number) -> tuple[bool, str]:
+    """Issue #7655：``cancelled → processing`` 重新激活（幂等，单源迁移）。
 
-    与用户向 ``issue_resume_core`` 的区别：只改状态、不自动 A2A 续派——会话侧恢复后
-    由调用方继续标准 awaiting-input / 流水线动作。真实变更同时清空 stage/owner_agent
-    （与 reopen 同口径，防旧 stage=done 被展示为已完成）并写审计事件；重复调用返回
-    ``changed:false`` + 可判别 reason，不重复写事件。
+    平台补偿置 cancelled 后任务停在终态，会话级 Agent 无从恢复。这里只翻回可处理
+    态（清 completed_reason/completed_at），不自动重派——重跑由 A2A 幂等重放承担，
+    避免一次恢复动作凭空消耗引擎。交付终态（PR merged + Issue closed）与 VCS 已
+    关闭（无 merged PR，按 issue_closed 口径）都不恢复；抑制/失败理由随返回值
+    直接带回，避免外层按终态误判成 terminal_status。
     """
-    num = int(issue_number or 0)
-    result = _transition_issue_status(
-        repo_key, num, issue_id=issue_id,
-        source_statuses=(FAILED_ISSUE_STATUS,),
-        target_status="processing",
-        idempotent_statuses=("processing", "active"),
-        update_extra_sql=", stage='', owner_agent='', completed_reason=NULL, completed_at=NULL",
-        log_label="Issue reactivate")
-    result_reason = result.get("reason") or ""
-    if not result.get("changed"):
-        return {"changed": False, "status": result.get("status") or "",
-                "current_status": result.get("current_status") or "",
-                "reason": result_reason}
-    status = result.get("status") or "processing"
-    log.info(f"Issue reactivated from failed: {repo_key}/#{num} -> processing "
-             f"issue={result.get('row')[0]} actor={actor or '-'}")
-    _record_issue_status_transition(
-        repo_key, num, FAILED_ISSUE_STATUS, "processing",
-        action="reactivate", actor=actor, reason=reason)
-    return {"changed": True, "status": status,
-            "current_status": status,
-            "prev_status": FAILED_ISSUE_STATUS, "reason": ""}
+    num = native_issue_number(issue_number)
+    if not (repo_key and num not in ("", None)):
+        return False, "missing_repo_or_issue"
+    if is_issue_delivery_terminal(repo_key, num):
+        log.info(f"Issue #{num} reactivate from cancelled suppressed: {repo_key} "
+                 f"delivery terminal (PR merged + issue closed)")
+        return False, TERMINAL_DELIVERY_SUPPRESS_REASON
+    if _issue_repo_state_closed(repo_key, num):
+        log.info(f"Issue #{num} reactivate from cancelled suppressed: {repo_key} "
+                 f"VCS issue closed")
+        return False, ISSUE_CLOSED_SUPPRESS_REASON
+    try:
+        changed, _stage, _owner = _resume_issue_rows(
+            repo_key, num, ("cancelled",),
+            fallback_pending_review_stage=True)
+        if changed and _stage in ("pending_review", "awaiting_input"):
+            try:
+                from src.api.session_store import set_issue_stage
+                set_issue_stage(repo_key, f"#{num}", _resume_stage(_owner), _owner)
+            except Exception as _se:
+                log.warning(f"reactivate cancelled: sync task status failed "
+                            f"{repo_key}/#{num}: {_se}")
+        if changed:
+            log.info(f"Issue #{num} reactivated from cancelled -> processing")
+        return changed, ""
+    except Exception as e:  # noqa: BLE001 - 与其它迁移入口一致不上抛
+        log.warning(f"reactivate issue from cancelled failed {repo_key}/#{num}: {e}")
+        return False, "error"
+
+
 def reactivate_issue(repo_key: str, issue_number, operator_id=0,
                      operator: str = "") -> dict:
-    """中转/失败态回迁可处理态 ``processing``（幂等，复用既有单一迁移实现）。
+    """中转/失败/取消态回迁可处理态 ``processing``（幂等，复用既有单一迁移实现）。
 
     合法来源态取迁移矩阵 ``issue_transition_sources("processing")``：awaiting_input /
     pending_review 复用 ``_resume_issue_waiting``（含 pending_review 的 stage 回落），
-    failed 复用 ``resume_issue_from_failed``；两者最终都落到 ``_resume_issue_rows``
-    的条件更新，不另写一份迁移 SQL。completed/cancelled 等终态拒绝且不写状态。
+    failed 复用 ``resume_issue_from_failed``，cancelled 复用 ``_reactivate_cancelled``
+    （Issue #7655）；最终都落到 ``_resume_issue_rows`` 的条件更新，不另写一份迁移 SQL。
+    completed 等不可回迁终态拒绝且不写状态；cancelled 的交付终态与 VCS 已关闭由
+    ``_reactivate_cancelled`` 单点判定并直接回落对应 reason。
 
     返回 ``{"changed", "status", "reason"}``：
     ``""`` 真实迁移、``already_active``（active/processing 幂等）、``terminal_status``、
     ``terminal_delivery_suppressed``（交付终态 PR merged + Issue closed 抑制回迁）、
+    ``issue_closed``（cancelled 且 VCS Issue 已关闭但非交付终态，按真实关闭抑制）、
     ``not_transitionable``、``issue_not_found``、``missing_repo_or_issue``、``error``。
     """
     num = native_issue_number(issue_number)
@@ -1660,21 +1727,26 @@ def reactivate_issue(repo_key: str, issue_number, operator_id=0,
     cur = _read_issue_status(repo_key, num)
     if not cur:
         return {"changed": False, "status": "", "reason": "issue_not_found"}
-    if cur in _ISSUE_TERMINAL_STATUSES:
+    if cur in _ISSUE_TERMINAL_STATUSES and cur != "cancelled":
         return {"changed": False, "status": cur, "reason": "terminal_status"}
     if cur in _REACTIVATE_IDEMPOTENT_STATUSES:
         return {"changed": False, "status": cur, "reason": "already_active"}
     if cur not in _REACTIVATABLE_STATUSES:
         return {"changed": False, "status": cur, "reason": "not_transitionable"}
+    _suppressed_reason = ""
     try:
         if cur == FAILED_ISSUE_STATUS:
             changed = resume_issue_from_failed(repo_key, num)
+        elif cur == "cancelled":
+            changed, _suppressed_reason = _reactivate_cancelled(repo_key, num)
         else:
             changed = _resume_issue_waiting(repo_key, num)
     except Exception as e:  # noqa: BLE001 - 与其它迁移入口一致不上抛
         log.warning(f"Issue reactivate failed {repo_key}/#{num}: {e}")
         return {"changed": False, "status": cur, "reason": "error"}
     status = _read_issue_status(repo_key, num) or cur
+    if not changed and _suppressed_reason:
+        return {"changed": False, "status": status, "reason": _suppressed_reason}
     if changed:
         try:
             from src.domains.mgmt.public import log_audit
@@ -2419,6 +2491,7 @@ def _decode_review_pass_record(raw) -> dict:
 
 
 def _read_review_pass_record(repo_key: str, issue_number: int, c=None) -> dict:
+    """回读 review-pass 最近一次 pass 记录（无记录/列缺失/异常 → 空 dict）。"""
     _sql = "SELECT review_pass_record FROM issue WHERE repo_key=? AND issue_number=?"
     try:
         if c is not None:
@@ -2430,12 +2503,13 @@ def _read_review_pass_record(repo_key: str, issue_number: int, c=None) -> dict:
                 _cur.execute(_sql, (repo_key, issue_number))
                 _row = _cur.fetchone()
         return _decode_review_pass_record(_row[0] if _row else "")
-    except Exception as _e:
+    except Exception as _e:  # noqa: BLE001 - 老库缺列/读失败不阻断审核决策
         log.debug(f"read review-pass record failed {repo_key}/#{issue_number}: {_e}")
         return {}
 
 
 def _latest_review_pass_payload(repo_key: str, issue_number: int) -> dict:
+    """取该 Issue 最新事件的 payload，用于推导轮次与 head；无事件返回空 dict。"""
     try:
         with db_lock:
             _cur = _rt_db.cursor()
@@ -2448,13 +2522,14 @@ def _latest_review_pass_payload(repo_key: str, issue_number: int) -> dict:
             return {}
         _payload = json.loads(_row[0]) if isinstance(_row[0], str) else _row[0]
         return _payload if isinstance(_payload, dict) else {}
-    except Exception as _e:
+    except Exception as _e:  # noqa: BLE001 - 推导失败退化为显式入参
         log.debug(f"read latest event payload failed {repo_key}/#{issue_number}: {_e}")
         return {}
 
 
 def _review_pass_identity(repo_key: str, issue_number: int, round_number=0,
                           head_sha: str = "") -> tuple[int, str]:
+    """推导 pass 记录的幂等身份 `(轮次, head)`：显式入参优先，缺失回退最新事件。"""
     _round = 0
     try:
         _round = int(round_number or 0)
@@ -2503,6 +2578,7 @@ def _review_pass_record_text(evidence: str, waiver: str) -> str:
     _text = (evidence or waiver or "").strip()
     return _text[:4000] if _text else "审核通过"
 
+# Issue #656: 自动结单完成原因（区别于 review_passed/user_confirmed 人工确认路径）
 _AUTO_FINALIZED_REASON = "auto_finalized"
 
 def _pipeline_last_node_check(repo_key: str, issue_number, agent_type: str) -> bool:
@@ -2827,6 +2903,7 @@ def finalize_issue_to_pending_review(repo_key: str, issue_id: str, agent_type: s
 def _persist_review_pass_record(c, repo_key: str, issue_number: int, result: str,
                                status: str, evidence: str, waiver: str,
                                round_number: int, head_sha: str) -> bool:
+    """在同一事务内写入可回读的 pass 快照（review_points 正文 + 结构化记录）。"""
     _payload = _review_pass_record_payload(
         result, status, evidence, waiver, round_number, head_sha)
     c.execute(
@@ -2841,6 +2918,8 @@ def _persist_review_pass_record(c, repo_key: str, issue_number: int, result: str
 def _review_pass(repo_key: str, issue_number: int, target: str = "processing",
                  evidence: str = "", pr_number: int = 0, waiver: str = "",
                  round_number: int = 0, head_sha: str = "") -> str:
+    """Agent 判定用户通过审核（幂等）。Issue #1211（#1211 移植）：passed_done 且关联
+    PR open 时挂钩「📮 有 PR 待合入」通知（evidence 即 QA 结论摘要，pr_number 显式透传）。"""
     _out = _review_pass_inner(repo_key, issue_number, target, evidence, waiver,
                               round_number, head_sha)
     if _out == "passed_done":
@@ -2868,6 +2947,18 @@ def _review_pass_resume_stage(c, repo_key: str, issue_number: int) -> str | None
 def _review_pass_inner(repo_key: str, issue_number: int, target: str = "processing",
                        evidence: str = "", waiver: str = "",
                        round_number: int = 0, head_sha: str = "") -> str:
+    """原 _review_pass 本体（#1211 拆分：外壳挂钩通知，本函数纯状态机）。
+
+    - target=done：**拒绝**。需求完成只能由人工确认（confirm-done / admin-confirm-done），
+      agent 没有任何终态通道；返回 ``noop:agent_finalize_forbidden``（路由转 400）。
+    - target=processing：pending_review → processing（继续流水线）；
+      末节点触达时无下游可续 → 归一为 pending_review（待人工确认），而不是 done。
+    - 无论状态是否已迁移，命中语义都写一条可回读 pass 记录（review_points 正文 +
+      review_pass_record JSON，含轮次/head/evidence/时间/结果）；同一 issue+轮次+head
+      重复调用返回 ``noop:already_persisted``，不产生第二条记录。
+    - 未命中 → `noop:already_target|terminal|not_pending_review|error`（Issue #1599：
+      回读真实 status 后分类，调用方据此给出 changed=false + 真实 status + 原因码）。
+    """
     try:
         if str(target or "").strip().lower() == "done":
             log.warning(f"Issue review-pass: agent tried to finalize "
@@ -2875,6 +2966,9 @@ def _review_pass_inner(repo_key: str, issue_number: int, target: str = "processi
             return "noop:agent_finalize_forbidden"
         _round, _head = _review_pass_identity(
             repo_key, issue_number, round_number, head_sha)
+        # Issue #1739：末节点走到「待确认」前仍过一次 QA 结论门禁，但只用于标注/记录——
+        # 人工闸下 AI 不再自动收尾，QA 失败不能把人挡在待确认列之外（否则卡片停在原
+        # stage，既进不了待审核也无人被通知）。人工确认时自行判断 QA 结论。
         _qa_info: dict | None = None
         if _is_last_stage_node(repo_key, issue_number):
             try:
@@ -2888,6 +2982,7 @@ def _review_pass_inner(repo_key: str, issue_number: int, target: str = "processi
                             f"{repo_key}/#{issue_number}: {_qe}")
                 _qa_info = {}
         if _is_last_stage_node(repo_key, issue_number):
+            # 末节点 + processing → 归一 pending_review（无下游可续，等人工确认；不再 done）
             _out = ""
             with db_lock:
                 c = _rt_db.cursor()
@@ -2937,29 +3032,19 @@ def _review_pass_inner(repo_key: str, issue_number: int, target: str = "processi
                         _read_review_pass_record(repo_key, issue_number, c=c),
                         _round, _head):
                     _out = "noop:already_persisted"
+                elif _persist_review_pass_record(
+                        c, repo_key, issue_number, "passed_processing",
+                        "processing", evidence, waiver, _round, _head):
+                    _rt_db.commit()
+                    _out = "passed_processing"
                 else:
-                    from src.api.session_store import set_issue_status_and_stage
-                    _next_stage = _review_pass_resume_stage(c, repo_key, issue_number)
-                    _stage_ok = True
-                    if _next_stage:
-                        _stage_n = set_issue_status_and_stage(
-                            repo_key, f"#{issue_number}", stage=_next_stage, c=c)
-                        _stage_ok = int(_stage_n or 0) > 0
-                    if _stage_ok and _persist_review_pass_record(
-                            c, repo_key, issue_number, "passed_processing",
-                            "processing", evidence, waiver, _round, _head):
-                        _rt_db.commit()
-                        _out = "passed_processing"
-                    else:
-                        _out = "noop:error"
+                    _out = "noop:error"
             elif _prior == "pending_review":
-                from src.api.session_store import set_issue_status_and_stage
-                _next_stage = _review_pass_resume_stage(c, repo_key, issue_number)
-                _n = set_issue_status_and_stage(
-                    repo_key, f"#{issue_number}", status="processing",
-                    stage=_next_stage, clear_completed=True,
-                    require_status="pending_review", c=c)
-                if _n > 0:
+                c.execute(
+                    "UPDATE issue SET status='processing', completed_reason=NULL, completed_at=NULL "
+                    "WHERE repo_key=? AND issue_number=? AND status='pending_review'",
+                    (repo_key, issue_number))
+                if c.rowcount > 0:
                     _persist_review_pass_record(
                         c, repo_key, issue_number, "passed_processing",
                         "processing", evidence, waiver, _round, _head)
@@ -3346,15 +3431,34 @@ def maybe_notify_review_point_status(repo_key: str, issue_number, new_status: st
         _num = native_issue_key(issue_number)
         if not _num or new_status not in ("pending_review", "awaiting_input"):
             return
-        from src.domains.runtime.im.notify import enqueue_user_notify
+        from src.domains.runtime.im.notify import (
+            NOTIFY_KIND_AWAITING, NotifyOutcomeState,
+            enqueue_user_notify, enqueue_user_notify_outcome)
+        # dedupe=False → INSERT OR REPLACE：状态通知的幂等守卫在调用方
+        # （cur != ns 真实变更才进来），outbox 同单号历史终态行（expired/failed）
+        # 不应吞掉新一次的真实状态变更（否则 pending_review↔processing 往返后
+        # 第二次置位永远无卡）。事件桶单号机制覆盖 handoff_alert 的跨周期场景，
+        # 普通状态通知走 replace 直发。
         if new_status == "pending_review":
             _text = (f"审核点：{text or '请审核确认交付结果'}")
             enqueue_user_notify(_resolve_notify_uid(repo_key, _num), "pending_review",
                                 _text, repo_key=repo_key, issue_number=_num, dedupe=False)
         else:
             _text = (f"Agent 需要你补充以下信息：\n\n{text or 'Agent 需要你补充信息。'}")
-            enqueue_user_notify(_resolve_notify_uid(repo_key, _num), "awaiting",
-                                _text, repo_key=repo_key, issue_number=_num, dedupe=False)
+            _uid = _resolve_notify_uid(repo_key, _num)
+            _out = enqueue_user_notify_outcome(
+                _uid, NOTIFY_KIND_AWAITING, _text, repo_key=repo_key, issue_number=_num,
+                dedupe=False)
+            if _out.state is not NotifyOutcomeState.QUEUED:
+                # 降级事实挂到 Issue 时间线（runtime_blocked），等待卡据此显示「通知未送达」；
+                # 成功入队不记录。
+                from src.domains.insight.observability.notify_degraded import (
+                    NOTIFY_DEGRADED_KIND_AWAITING_INPUT, REASON_SEND_FAILED,
+                    record_notify_degraded)
+                record_notify_degraded(
+                    repo_key=repo_key, issue_number=_num, user_id=_uid,
+                    reason=_out.reason or REASON_SEND_FAILED,
+                    kind=NOTIFY_DEGRADED_KIND_AWAITING_INPUT)
     except Exception as e:
         log.warning(f"[im-notify] review-point dispatch {repo_key}#{issue_number}->{new_status} failed: {e}")
 
@@ -3856,6 +3960,8 @@ class TaskCreateBody(BaseModel):
     title: str = ""
     description: str = ""
     assignee: str = ""
+    # Issue #7088: 企业空间优先级 ID（正整数）与 Issue 类型名；仅原生声明映射
+    # 的平台（GitCode）接受，创建后由调用链回读确认已落地。
     priority: int | None = None
     issue_type: str = ""
     scene_id: str = ""
@@ -5389,7 +5495,22 @@ _knowledge_warm_tasks: set = set()
 
 
 async def _issue_opened_pipeline_trigger(repo_key: str, owner: str, rname: str, issue_num,
-                                          title: str, creator_login: str, is_github: bool) -> dict:
+                                          title: str, creator_login: str, is_github: bool,
+                                          backfill_batch_id: str = "") -> dict:
+    """Issue #3621：issue_opened 同步触发共用路径（建单直发与挂单后续首次触发复用同一实现）。
+
+    方案 D（duplicate-issue-opened-event-fix-design.md）：按平台发原生 payload，
+    使补发事件与对应平台真实 webhook 形态一致（可读性/排查 + 去重指纹一致），
+    不再对 GitCode 也发 GitHub 格式合成 payload 造成「GitHub 事件」误判。
+    Issue #343/#649: pipeline 创建人 = 创建者 external_login（creator_login），
+    与 assignee 解耦——不传 assignee 时创建人字段仍正确，不再回填 assignee。
+    Issue #453：内部同步触发标记（跳过台账判定）——payload 为内部构造，非 webhook
+    回流；台账检查会命中并拦掉触发，_grape_internal_trigger 让读侧跳过台账判定
+    （同步触发是我们自己要开工，与 webhook 回流去重语义相反）。
+    扫雷⑩ S3：调用方多为 async 处理器，run_pipeline 同步全量执行会阻塞事件循环
+    ——to_thread 卸载到线程池，语义保持同步等待完成。
+    返回 run_pipeline 结果 dict（含 seq）。
+    """
     import json as _pipe_json
     _assign = creator_login or ""
     if is_github:
@@ -5411,6 +5532,10 @@ async def _issue_opened_pipeline_trigger(repo_key: str, owner: str, rname: str, 
         }
         _pipe_headers = {"Content-Type": "application/json", "X-Gitcode-Event": "issue_opened"}
     _pipe_payload["_grape_internal_trigger"] = True
+    # Issue #7692：历史回填补发标记（审计/统计区分真实事件与补发事件）。
+    if backfill_batch_id:
+        _pipe_payload["backfill"] = True
+        _pipe_payload["backfill_batch_id"] = backfill_batch_id
     from src.domains.runtime.pipeline.event_pipeline import run_pipeline
     return await asyncio.to_thread(
         run_pipeline, _pipe_json.dumps(_pipe_payload).encode(), _pipe_headers,
@@ -6195,6 +6320,9 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                                                          "message": f"创建 Issue 失败（响应无 issue number）: {str(resp)[:200]}"})
         from src.domains.runtime.vcs.api_client import _native_issue_number
         issue_num = _native_issue_number(n)
+        # Issue #7088：字段是否真的落地只能以回读为准（上游对不支持的字段可能
+        # 200 静默忽略）。先算出不一致，等台账入账/建档之后再抛 422——已建单
+        # 不能脱离台账与建档，否则重试有重复建单风险。
         _field_not_applied = None
         if body.priority is not None or body.issue_type:
             from src.domains.runtime.vcs.issue_create_fields import (
@@ -6213,6 +6341,7 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                 if _rb_unavailable:
                     log.warning(f"create_task: issue field readback unavailable "
                                 f"{owner}/{rname}#{issue_num}")
+        # Issue #453 代发台账（写点6/7，前端建单入口）：入账
         try:
             from src.kernel.outbound_ledger import record_outbound, content_hash_md5
             from src.kernel.repo_key import parse_repo_key
@@ -6228,6 +6357,7 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                                       title=body.title.strip(),
                                       description=body.description or "",
                                       creator=_creator_login)
+        # Issue #7088：台账/建档已落地，此时才抛回读不一致，已建单可按号对账。
         if _field_not_applied:
             try:
                 from src.kernel.repo_key import to_repo_key, um_column_for_repo
@@ -6243,6 +6373,7 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
             raise HTTPException(
                 status_code=422,
                 detail=issue_field_not_applied_detail(issue_num, _field_not_applied))
+        # Issue #3250：把新标题写回查重索引，批量造单后续不必再翻页
         try:
             from src.domains.runtime.vcs.api_client import remember_open_issue_title
             remember_open_issue_title(_provider, owner, rname, body.title.strip(), issue_num)
@@ -7470,6 +7601,17 @@ def _create_issue_unified(api_token: str, provider: str, owner: str, repo: str,
                           title: str, body_text: str = "", assignee: str = "",
                           timeout: int = CREATE_HTTP_TIMEOUT,
                           priority: int | None = None, issue_type: str = "") -> dict:
+    """D35/S55：建单统一入口——VcsApiClient.create_issue（卡驱动路径 + 方言
+    assignee 语义，gitee 自动正确）；存量平台行为由内置卡对齐（github token 头
+    + JSON、gitcode form）。供手工建单链与 onboarding 共用，_post_github_issue /
+    _post_gitcode_issue 的分派收敛至此。失败抛 RuntimeError（调用方 403/422
+    友好化与 401 刷新重试逻辑语义保持）。
+
+    Issue #3349（架构守护条件 3 整改）：``timeout`` 接线建单 POST 的 socket
+    超时（默认 ``CREATE_HTTP_TIMEOUT``，spec §4.2），经 VcsApiClient.create_issue
+    透传到统一请求入口——此前该常量仅测试引用，生产路径实际走 urllib 默认 30s，
+    与 spec 声明的 15s 不符。
+    """
     from src.domains.runtime.vcs.api_client import VcsApiClient
     try:
         resp = VcsApiClient(provider, api_token, owner, repo).create_issue(

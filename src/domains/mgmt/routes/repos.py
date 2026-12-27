@@ -1656,6 +1656,20 @@ def _webhook_password_for_entry(webhook_secret: str) -> str:
     return webhook_secret
 
 
+def _enqueue_backfill_best_effort(repo_key: str, hosted: bool = True) -> None:
+    """托管成功后异步入队一次历史 Issue 回填；失败只告警，不回滚托管。
+
+    凭据缺失（``hosted=False``）不算托管成功，不入队。
+    """
+    if hosted is False:
+        return
+    try:
+        from src.domains.runtime.public import issue_backfill_enqueue_hosting
+        issue_backfill_enqueue_hosting(repo_key)
+    except Exception as _bf_exc:  # noqa: BLE001 - 回填入队失败不影响托管结果
+        log.warning(f"issue-backfill hook skipped repo={repo_key}: {_bf_exc}")
+
+
 @router.post("/create", operation_id="repos_create", summary="Create repository (optionally auto-host)", description="Creates a repository via the VCS API; optionally auto-hosts it afterwards.")
 @audited
 def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_session_token)):
@@ -1901,6 +1915,7 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
             _fetch_and_cache(user["id"], api_token, provider)
         except Exception:
             pass
+        _enqueue_backfill_best_effort(_repo_key)
         return {"repo": repo_info, "full_name": full_name, "owner": owner, "name": repo_name, "provider": provider,
                 "hosted": True, "webhook_id": _hook_id,
                 "webhook_verified": _webhook_verified,
@@ -3023,7 +3038,9 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
         user_db.mark_user_repo_join(user["id"], _repo_key, is_join=True, is_admin=True)
         ensure_default_agent_sessions(_repo_key)
         user_db.invalidate_user_repos(user["id"])
-        
+        _enqueue_backfill_best_effort(
+            _repo_key, hosted=dict(_payload or {}).get("hosted", True))
+        # 托管进团队组织：后台确保每日分析任务并为该仓触发一次 AI 分析
         if _org_id:
             try:
                 from src.domains.mgmt.user.org_db import get_org as _get_org
@@ -4257,7 +4274,48 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
             "message": "托管已修复（webhook 已就绪）" if _use_path_b else "托管已修复（bot 已加入成员，webhook 已就绪）"}
 
 
+def _resolve_backfill_repo_key(owner: str, repo: str, provider: str) -> str:
+    """Issue #7692：按已托管前缀解析仓库 key（同名仓跨平台隔离）。"""
+    from src.kernel.repo_key import to_repo_key
+    from src.domains.mgmt.repo_key_resolve import resolve_repo_key as _resolve_rk
+    _rk, _ = _resolve_rk(f"{owner}/{repo}", provider=provider)
+    return _rk or to_repo_key(f"{owner}/{repo}", provider=provider)
 
+
+@router.post("/{owner}/{repo}/issue-backfill",
+             operation_id="repos_issue_backfill_start",
+             summary="Batch sync historical issues",
+             description="Issue #7692: enqueue (or reuse) a batch that re-emits issue_opened for open issues not yet in the pipeline. Same repo runs at most one batch at a time; re-running skips already-backfilled issues via idempotency keys.")
+@audited
+def start_repo_issue_backfill(owner: str, repo: str,
+                              provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
+                              user: dict = Depends(require_no_session_token)):
+    from src.domains.runtime.public import issue_backfill_start
+    repo_key = _resolve_backfill_repo_key(owner, repo, provider)
+    _require_repo_admin(user, repo_key, "触发历史 Issue 回填")
+    return issue_backfill_start(repo_key, trigger="manual")
+
+
+@router.get("/{owner}/{repo}/issue-backfill",
+            operation_id="repos_issue_backfill_get",
+            summary="Get historical issue backfill result",
+            description="Issue #7692: returns a batch (latest when batch_id empty) with per-issue success/failed/skipped status and reason.")
+def get_repo_issue_backfill(owner: str, repo: str,
+                            provider: str = Query("", description="平台（同名仓跨平台隔离用，可空）"),
+                            batch_id: str = Query("", description="批次 ID；空=最近一条"),
+                            user: dict = Depends(require_no_session_token)):
+    from src.domains.runtime.public import issue_backfill_get_batch, issue_backfill_list_items
+    repo_key = _resolve_backfill_repo_key(owner, repo, provider)
+    _require_repo_admin(user, repo_key, "查看历史 Issue 回填结果")
+    batch = issue_backfill_get_batch(repo_key, batch_id)
+    if not batch:
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "BACKFILL_BATCH_NOT_FOUND",
+            "message": "未找到该仓库的历史 Issue 回填批次"})
+    return {"batch": batch, "items": issue_backfill_list_items(repo_key, batch["batch_id"])}
+
+
+# 兼容入口：测试与既有调用方仍按原私有名访问（#6277 刷新链已拆出）。
 _managed_meta_refreshed_at = _managed_meta_refresh_mod.refreshed_at
 
 
@@ -4672,8 +4730,13 @@ def get_repo_bot_token(owner: str, repo_name: str, user: dict = Depends(require_
     }
 
 
-def _require_repo_bot_token_owner(user: dict, repo_key: str, verb: str = "配置") -> None:
-    from src.api.deps import check_repo_write_access
+def _require_repo_admin(user: dict, repo_key: str, action: str) -> None:
+    """仓库级管理动作鉴权：check_repo_access 之后，仅平台管理员/Worker 或该仓托管人放行。
+
+    非管理员且非本仓托管人时 403（``NOT_REPO_OWNER``），文案点名托管人并给出
+    ``host-request`` 申请入口；无托管人时仅平台管理员/Worker 可操作，不放行普通成员。
+    """
+    from src.api.deps import check_repo_access, check_repo_write_access
     from src.domains.mgmt.user.db import get_host_user_id, get_host_vcs_username
     check_repo_write_access(user, repo_key, "repo.settings.write")
     
@@ -4695,7 +4758,7 @@ def _require_repo_bot_token_owner(user: dict, repo_key: str, verb: str = "配置
             _who = _host_login or "另一账号"
             raise HTTPException(status_code=403, detail={
                 "code": 403, "error_code": "NOT_REPO_OWNER",
-                "message": f"本仓托管人为 {_who}，需其本人或平台管理员处理（{verb} Bot Token）",
+                "message": f"本仓托管人为 {_who}，需其本人或平台管理员处理（{action} Bot Token）",
                 "host_user_id": _host_uid,
                 "host_user_login": _host_login,
                 "host_request": ("POST /repos/{owner}/{repo}/host-request"
@@ -4706,6 +4769,20 @@ def _require_repo_bot_token_owner(user: dict, repo_key: str, verb: str = "配置
         
         if _host_uid in ("", "0") and not _claim_allowed(user, repo_key):
             _raise_claim_forbidden(user, repo_key)
+
+
+def _require_repo_bot_token_owner(user: dict, repo_key: str, verb: str = "配置") -> None:
+    """Issue #3427：仓库级 bot token 写接口的统一鉴权口径（防水平越权）。
+
+    与存量 set_repo_bot_token / 新 PUT /{owner}/{repo}/bot-token 共用：
+    1. check_repo_access（托管人/成员权限）；
+    2. 非 admin 只能是该仓库 host_user 本人（路径 B 防越权）。
+
+    Issue #7037 D3：403 文案分层——有托管人时点名「本仓托管人为 X，需 X 本人或平台
+    管理员处理」并回 ``host_user_login``；无托管人时说明「尚未指定托管人」。``error_code``
+    保持 ``NOT_REPO_OWNER``（下游依赖），只补面向结果的话术与申请入口 ``host-request``。
+    """
+    _require_repo_admin(user, repo_key, f"{verb} Bot Token")
 
 
 @router.put("/bot-token", operation_id="repos_bot_token_set", summary="Set repository bot token", description="Sets the repository DevOps bot token and automatically adds the repo bot as a maintainer.")

@@ -481,8 +481,7 @@ def _query_scene_by_id(scene_id: str, repo_key: str = "") -> Optional[dict]:
                 _pr_sub = 0
                 _linked_repos = []
                 _advanced_options: dict = {}
-                _naming: dict = {}
-                _col_idx = 5
+                _col_idx = 5  # after onboarding (index 4)
                 if _has_dn:
                     _col_idx += 1
                 if _has_st and len(row) > _col_idx:

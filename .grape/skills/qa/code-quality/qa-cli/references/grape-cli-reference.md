@@ -240,12 +240,8 @@ grape issues events --owner {owner} --repo {repo} --number {n} --json-out   # �
 #   可读性随会话漂移，跨轮/跨会话不互证；404 只表示「不在本后端台账」，不得推断「不属于本域/对方读数错误」（见 qa-runbook-analysis.md Step A4）
 
 # 审核点（pending_review）：审查通过需合入确认/用户拍板时；session_only；--issue_id=需求卡片内部 id（优先 $GRAPE_ISSUE_ID，未注入降级 issues detail 的 id）；changed:true=成功
-# 决策归当前待审核节点 owner；非 owner 调用返回 403 detail{error_code:"review_owner_mismatch",owner,suggested_actions}
 grape issues pending-review --issue_id ${GRAPE_ISSUE_ID:-{id}} \
   --json '{"review_points":"PR #N 审查通过，请确认是否合入","references":"PR #N"}'
-# 审查不通过分支只登记质疑（不决策、不改 stage/state/owner）：qa/sre/issue/coding 均可调用
-grape issues review-points --issue_id ${GRAPE_ISSUE_ID:-{id}} \
-  --json '{"review_points":"PR #N Critical(src/a.py:42)：...","references":"PR #N"}'
 # 审核通过（用户确认后）：target=done（最终合入）/ processing（继续）
 grape issues review-pass --issue_id ${GRAPE_ISSUE_ID:-{id}} --json '{"target":"done","evidence":"用户确认合入（评论 id）"}'
 # 审核打回（用户要求修改）：target=processing / awaiting_input

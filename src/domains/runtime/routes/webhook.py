@@ -986,10 +986,21 @@ def _qa_verdict_dispatch_markers(gate: dict) -> dict:
     if not isinstance(gate, dict):
         return {}
     from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
+        REASON_BASELINE_EVIDENCE_CHANGED,
         REASON_VERDICT_MUSTFIX_UNRESOLVED,
         REASON_VERDICT_SUPERSEDED,
     )
-    if str(gate.get("reason") or "") not in (
+    _reason = str(gate.get("reason") or "")
+    # Issue #7686：基线证据冲突同步派发——写入 _qa_dispatch_baseline_* 键，
+    # 供 find_coding_dispatch_for_baseline_evidence 读侧去重匹配。
+    if _reason == REASON_BASELINE_EVIDENCE_CHANGED:
+        return {
+            "_qa_dispatch_baseline_head_sha": str(gate.get("live_head_sha") or ""),
+            "_qa_dispatch_baseline_base_sha": str(gate.get("live_base_sha") or ""),
+            "_qa_dispatch_baseline_mergeable": gate.get("mergeable"),
+            "_qa_dispatch_baseline_conflict_passed": gate.get("conflict_passed"),
+        }
+    if _reason not in (
             "verdict_fail_dispatch", REASON_VERDICT_MUSTFIX_UNRESOLVED,
             REASON_VERDICT_SUPERSEDED):
         return {}
@@ -5285,7 +5296,7 @@ def _a2a_dispatch_deps():
 @audited
 async def a2a_endpoint(request: Request, body: A2AHandoffBody, user: dict | None = Depends(get_user_or_none)):
     from src.domains.runtime.a2a_dispatch import a2a_endpoint as _a2a_business_endpoint
-    return await _a2a_business_endpoint(request, body, user, _a2a_dispatch_deps())
+    return await _a2a_business_endpoint(request, body, user, **_a2a_dispatch_deps().as_dict())
 
 
 @router.post(

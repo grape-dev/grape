@@ -6722,6 +6722,8 @@ def _update_task_status_once(task_id, status, **kw):
     _cascade_retry_exhausted = False
     _cascade_lock_deadline = 0.0
     _cascade_phase_pending_reason = ""
+    _cascade_failure_seq = 0
+    _cascade_failure_phase_reason = ""
     row = None
     _attempt = 0
     while True:
@@ -6870,6 +6872,8 @@ def _update_task_status_once(task_id, status, **kw):
                     if not _persist_cascade_failure_phase(c, _event_seq,
                                                           reason=_phase_reason):
                         _cascade_phase_pending_reason = _phase_reason
+                    _cascade_failure_seq = _event_seq
+                    _cascade_failure_phase_reason = _phase_reason
                     _cascade_retry_exhausted = True
             if _rollback:
                 _rt_db.rollback()
@@ -6883,9 +6887,23 @@ def _update_task_status_once(task_id, status, **kw):
                 f"(attempt {_attempt}/{_cascade_attempts}), rolled back, retry in "
                 f"{_delay:.2f}s")
             time.sleep(_delay)
-    if _cascade_phase_pending_reason:
-        _persist_cascade_failure_phase_deferred(
-            _event_seq, reason=_cascade_phase_pending_reason)
+    if status in TASK_TERMINAL_STATUSES:
+        try:
+            from src.domains.runtime.engine import engine_session as _es_term
+            _es_term.finish_session(
+                task_id, generation=str(row[2] or "") if row else "",
+                status=_es_term.STATUS_FINISHED if status == "completed"
+                else _es_term.STATUS_ABORTED, reason=str(status or ""))
+        except Exception as _es_term_e:
+            log.debug(f"update_task_status: finish engine session skipped for "
+                      f"task {task_id}: {_es_term_e}")
+    # 任务终态提交后，用独立事务补写 failure_phase 归因；与失败的
+    # events 终态 UPDATE 解耦，遇 1205 行锁可短退避重试，不再把归因一起丢掉。
+    if _cascade_failure_seq and _cascade_failure_phase_reason:
+        if not _persist_cascade_failure_phase_with_retry(
+                _cascade_failure_seq, reason=_cascade_failure_phase_reason):
+            log.warning(f"update_task_status: failure_phase attribution not persisted "
+                        f"for event {_cascade_failure_seq} (task {task_id})")
     if _cascade_retry_exhausted:
         log.error(f"update_task_status: terminal convergence retries exhausted for task "
                   f"{task_id} (event still active); committed task {status} with "
@@ -8271,47 +8289,14 @@ def _create_auto_advance_a2a(task: dict, next_role: str, scene_id: str,
     if idem_suffix:
         _idem += f":{idem_suffix}"
     _idem = _idem[:128]
-
-    def _append():
-        return append_event(
-            repo_key=repo_key, event_type="a2a_event", title=_title,
-            issue_id=issue_id, source="a2a", agent_type=next_role, actor="",
-            summary=f"A2A: → {next_role} (auto)", payload=_payload,
-            status="queued" if defer and defer > 0 else "running",
-            idempotency_key=_idem, skill=_next_skill,
-        )
-
-    if dedup_round:
-        from src.kernel.session_manager import db_lock
-        from src.domains.runtime.event_store import prepare_a2a_round_dedup, supersede_a2a_round
-        from src.kernel.a2a_round_metrics import dedup_hit_inc
-        with db_lock:
-            _dd = prepare_a2a_round_dedup(repo_key, issue_id, next_role, _payload)
-            if _dd.get("reuse_seq"):
-                dedup_hit_inc("next_hop")
-                _reuse = int(_dd["reuse_seq"])
-                if round_report is not None:
-                    round_report.update({"reused_seq": _reuse,
-                                         "superseded_seqs": []})
-                log.info(f"auto-advance: same-round reuse issue={issue_id} "
-                         f"next={next_role} existing_seq={_reuse}")
-                return -_reuse
-            _supersede = [int(s) for s in (_dd.get("supersede_seqs") or [])]
-            _seq = _append()
-            _superseded = []
-            if _seq > 0:
-                _superseded = supersede_a2a_round(_supersede, int(_seq),
-                                                  reason="same_issue_agent_new_round")
-            elif _seq < 0 and _supersede:
-                _superseded = supersede_a2a_round(_supersede, abs(int(_seq)),
-                                                  reason="same_issue_agent_new_round")
-            if round_report is not None:
-                round_report.update({
-                    "reused_seq": abs(int(_seq)) if _seq else 0,
-                    "superseded_seqs": list(_superseded or []),
-                })
-    else:
-        _seq = _append()
+    _seq = append_event(
+        repo_key=repo_key, event_type="a2a_event", title=_title,
+        issue_id=issue_id, source="a2a", agent_type=next_role, actor="",
+        summary=f"A2A: → {next_role} (auto)", payload=_payload,
+        status="queued" if defer and defer > 0 else "running",
+        idempotency_key=_idem,
+        skill=_next_skill,
+    )
     if _seq <= 0:
         log.info(f"auto-advance: append_event skipped/failed issue={issue_id} "
                  f"next={next_role} seq={_seq}")
