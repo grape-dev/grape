@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 import threading
 from datetime import datetime, timedelta, timezone
@@ -358,7 +359,9 @@ STALE_FIRING_SECONDS = _stale_window_default()
 _SWEEP_UPDATE_CHUNK = 500
 
 _RULE_DESCRIPTION_ALIGNMENT = {
-    "task_stuck": ("有任务运行超过%分钟（worker 默认单任务超时 1h，提前预警）",),
+    "task_stuck": (
+        re.compile(r"^有任务运行超过\s*[0-9]+\s*分钟（worker 默认单任务超时 1h，提前预警）$"),
+    ),
 }
 
 FAILURE_WINDOW_SEC = 300
@@ -536,13 +539,17 @@ def seed_rules() -> int:
             patterns = _RULE_DESCRIPTION_ALIGNMENT.get(r["name"])
             if not patterns:
                 continue
-            for pattern in patterns:
-                try:
+            try:
+                c.execute("SELECT id, description FROM obs_alert_rules WHERE name=?",
+                          (r["name"],))
+                for rid, desc in c.fetchall():
+                    if not any(p.match(desc or "") for p in patterns):
+                        continue
                     c.execute("UPDATE obs_alert_rules SET description=?, updated_at=?"
-                              " WHERE name=? AND description LIKE ?",
-                              (r["description"], _iso(_now()), r["name"], pattern))
-                except Exception as e:
-                    log.warning(f"obs align rule {r['name']} description failed: {e}")
+                              " WHERE id=? AND description=?",
+                              (r["description"], _iso(_now()), rid, desc))
+            except Exception as e:
+                log.warning(f"obs align rule {r['name']} description failed: {e}")
         db.commit()
     return n
 
