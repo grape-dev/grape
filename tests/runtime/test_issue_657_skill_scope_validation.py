@@ -39,6 +39,21 @@ def _delete_skills(sname):
 def _unique_repo():
     return f"r657-{uuid.uuid4().hex[:10]}"
 
+def _seed_repo_access(repo_key: str, owner: str, repo: str, user_id: str = "65701"):
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT OR IGNORE INTO managed_repos (repo_key, repo_owner, repo_name, full_name) "
+            "VALUES (?,?,?,?)", (repo_key, owner, repo, repo))
+        c.execute(
+            "INSERT OR REPLACE INTO user_repos (user_id, repo_key, owner, name, is_admin, is_join) "
+            "VALUES (?,?,?,?,1,1)", (user_id, repo_key, owner, repo))
+        db.commit()
+
+
+def _access_user():
+    return {"id": "65701", "username": "me657"}
+
 def _create_scene(scene_id: str, repo_key: str, nodes: list):
     create_custom_scene(
         scene_id=scene_id, name=f"scene-{scene_id}", description="issue 657 test",
@@ -126,11 +141,12 @@ class TestApplySceneScopeMismatch:
         scene_id = f"sc-{uuid.uuid4().hex[:8]}"
         sname = f"usk657_{uuid.uuid4().hex[:6]}"
         try:
+            _seed_repo_access(repo_key, owner, repo)
             _mk_skill_row(scope="user", owner="42", sname=sname)
             _create_scene(scene_id, repo_key, [
                 {"id": "issue", "tag": "issue", "skill": sname, "enabled": True}])
             with pytest.raises(HTTPException) as ei:
-                apply_scene(owner, repo, ApplySceneRequest(scene_id=scene_id), {})
+                apply_scene(owner, repo, ApplySceneRequest(scene_id=scene_id), _access_user())
             assert ei.value.status_code == 400
             msg = ei.value.detail["message"]
             assert "scope 不匹配" in msg
@@ -147,10 +163,11 @@ class TestApplySceneScopeMismatch:
         scene_id = f"sc-{uuid.uuid4().hex[:8]}"
         sname = f"rsk657_{uuid.uuid4().hex[:6]}"
         try:
+            _seed_repo_access(repo_key, owner, repo)
             _mk_skill_row(scope="repo", owner=repo_key, sname=sname)
             _create_scene(scene_id, repo_key, [
                 {"id": "issue", "tag": "issue", "skill": sname, "enabled": True}])
-            result = apply_scene(owner, repo, ApplySceneRequest(scene_id=scene_id), {})
+            result = apply_scene(owner, repo, ApplySceneRequest(scene_id=scene_id), _access_user())
             assert "scope 不匹配" not in json.dumps(result, ensure_ascii=False)
         finally:
             _delete_skills(sname)
@@ -162,10 +179,11 @@ class TestApplySceneScopeMismatch:
         repo_key = f"gitcode:{owner}/{repo}"
         scene_id = f"sc-{uuid.uuid4().hex[:8]}"
         try:
+            _seed_repo_access(repo_key, owner, repo)
             _create_scene(scene_id, repo_key, [
                 {"id": "issue", "tag": "issue", "skill": "issue-cli-unknown-657",
                  "enabled": True}])
-            result = apply_scene(owner, repo, ApplySceneRequest(scene_id=scene_id), {})
+            result = apply_scene(owner, repo, ApplySceneRequest(scene_id=scene_id), _access_user())
             assert "nodes" in result
         finally:
             _cleanup(repo_key, scene_id)
@@ -175,13 +193,15 @@ class TestCreateUpdateSceneScopeMismatch:
     def test_create_scene_user_scope_skill_rejected(self):
         from src.domains.mgmt.routes.scenes import create_scene, CreateSceneRequest, SceneNodeInput
         owner, repo = "o657", _unique_repo()
+        repo_key = f"gitcode:{owner}/{repo}"
         sname = f"usk657_{uuid.uuid4().hex[:6]}"
         try:
+            _seed_repo_access(repo_key, owner, repo)
             _mk_skill_row(scope="user", owner="42", sname=sname)
             body = CreateSceneRequest(
                 name="t", nodes=[SceneNodeInput(id="issue", tag="issue", skill=sname)])
             with pytest.raises(HTTPException) as ei:
-                create_scene(body, user={}, repo=f"{owner}/{repo}")
+                create_scene(body, user=_access_user(), repo=f"{owner}/{repo}")
             assert ei.value.status_code == 400
             msg = ei.value.detail["message"]
             assert "scope 不匹配" in msg and sname in msg
@@ -196,12 +216,13 @@ class TestCreateUpdateSceneScopeMismatch:
         sname = f"usk657_{uuid.uuid4().hex[:6]}"
         scene_id = f"sc-{uuid.uuid4().hex[:8]}"
         try:
-            _mk_skill_row(scope="user", owner="1", sname=sname)
+            _seed_repo_access(repo_key, owner, repo)
+            _mk_skill_row(scope="user", owner="65701", sname=sname)
             body = CreateSceneRequest(
                 name="t", scene_id=scene_id,
                 nodes=[SceneNodeInput(id="issue", tag="issue", skill=sname)])
             with pytest.raises(HTTPException) as ei:
-                create_scene(body, user={"username": "me657", "id": 1},
+                create_scene(body, user=_access_user(),
                              repo=f"{owner}/{repo}")
             assert ei.value.status_code == 400
             detail = ei.value.detail
@@ -216,13 +237,15 @@ class TestCreateUpdateSceneScopeMismatch:
     def test_create_scene_other_user_scope_skill_rejected(self):
         from src.domains.mgmt.routes.scenes import create_scene, CreateSceneRequest, SceneNodeInput
         owner, repo = "o657", _unique_repo()
+        repo_key = f"gitcode:{owner}/{repo}"
         sname = f"usk657_{uuid.uuid4().hex[:6]}"
         try:
+            _seed_repo_access(repo_key, owner, repo)
             _mk_skill_row(scope="user", owner="someoneelse", sname=sname)
             body = CreateSceneRequest(
                 name="t", nodes=[SceneNodeInput(id="issue", tag="issue", skill=sname)])
             with pytest.raises(HTTPException) as ei:
-                create_scene(body, user={"username": "me657", "id": 1},
+                create_scene(body, user=_access_user(),
                              repo=f"{owner}/{repo}")
             assert ei.value.status_code == 400
             assert "user 级技能" in ei.value.detail["message"]
@@ -351,11 +374,12 @@ class TestSmokeRegression:
         sname = f"smk657_{uuid.uuid4().hex[:6]}"
         os.environ["DEVOPS_EXECUTION_MODE"] = "queue_remote"
         try:
+            _seed_repo_access(repo_key, owner, repo)
             _mk_skill_row(scope="user", owner="42", sname=sname)
             _create_scene(scene_id, repo_key, [
                 {"id": "vod", "tag": "vod", "skill": sname, "enabled": True}])
             with pytest.raises(HTTPException) as ei:
-                apply_scene(owner, repo, ApplySceneRequest(scene_id=scene_id), {})
+                apply_scene(owner, repo, ApplySceneRequest(scene_id=scene_id), _access_user())
             assert ei.value.status_code == 400
             with db_lock:
                 c = db.cursor()
@@ -389,8 +413,3 @@ class TestSmokeRegression:
             _cleanup(repo_key, scene_id)
 
 from src.kernel.session_manager import db, db_lock
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-
-os.environ["DEVOPS_DB_PATH"] = os.path.join(
-    os.path.dirname(__file__), "..", "data", "test_sessions.db")

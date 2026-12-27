@@ -11,6 +11,9 @@ from src.domains.mgmt.routes.scenes import ApplySceneRequest
 @pytest.fixture(autouse=True)
 def _repo_access_allowed(monkeypatch):
     monkeypatch.setattr("src.api.deps.check_repo_access", lambda user, repo_key: None)
+    monkeypatch.setattr("src.api.deps.guard_repo_read", lambda user, capability, repo_key: None)
+    monkeypatch.setattr("src.api.deps.check_repo_write_access",
+                        lambda user, repo_key, capability="": None)
 
 
 def test_apply_scene_rejects_silent_default_fallback(monkeypatch):
