@@ -89,7 +89,7 @@ HOOK_MARKER = "# grape-branch-guard (Issue #993)"
 LEASE_LOCK_MODULE = "src.kernel.lock"
 ALLOW_UNVERIFIED_ENV = "BRANCH_GUARD_ALLOW_UNVERIFIED"
 _ALLOW_UNVERIFIED_VALUES = ("1", "true", "yes", "on")
-HOOK_TEMPLATE_VERSION = "2028-16"
+HOOK_TEMPLATE_VERSION = "2028-17"
 HOOK_VERSION_LINE = f"# hook-template-version: {HOOK_TEMPLATE_VERSION}"
 
 HOOK_MODULE_REL_PATH = "src/domains/runtime/engine/branch_guard.py"
@@ -98,6 +98,10 @@ try:
     from src.kernel.hook_deps import HOOK_DEP_MODULES
 except ImportError:
     HOOK_DEP_MODULES = ("src.kernel.lock", "src.kernel.session_manager")
+try:
+    from src.kernel.hook_deps import HOOK_RUNTIME_MODULES
+except ImportError:
+    HOOK_RUNTIME_MODULES = (*HOOK_DEP_MODULES, "src.api.contracts_wiring")
 ERR_CODE_DEPENDENCY_NOT_ASSEMBLED = "dependency-not-assembled"
 ERR_CODE_VERIFICATION_FAILED = "verification-failed"
 ERR_CODE_BASELINE_PUSH_FAILED = "baseline-push-failed"
@@ -1805,10 +1809,12 @@ def _hook_entry_code(root: str, module_path: str) -> str:
         "    if _allow:\n"
         "        sys.stderr.write('\\n[branch-guard] WARNING 守卫自身异常，已按 BRANCH_GUARD_ALLOW_UNVERIFIED=1 显式降级放行本次 push（fail-open）\\n')\n"
         "        sys.stderr.write('[branch-guard] STATUS=GUARD_DEGRADED reason=dependency-unavailable\\n')\n"
+        f"        sys.stderr.write('[branch-guard] 修复指引: %s\\n' % {json.dumps(HOOK_DEGRADED_REPAIR_HINT)})\n"
         "        _rc = 0\n"
         "    else:\n"
-        "        sys.stderr.write('\\n[branch-guard] BLOCKED 守卫自身异常，已阻断本次 push（reason_code=dependency-unavailable）；如需跳过本钩子可加 --no-verify\\n')\n"
-        f"        sys.stderr.write('[branch-guard] 修复指引: %s\\n' % {json.dumps(HOOK_REPAIR_HINT)})\n"
+        "        sys.stderr.write('\\n[branch-guard] BLOCKED 守卫自身异常，已阻断本次 push（reason_code=dependency-unavailable）\\n')\n"
+        "        sys.stderr.write('[branch-guard] STATUS=BLOCKED reason=dependency-unavailable\\n')\n"
+        f"        sys.stderr.write('[branch-guard] 修复指引: %s\\n' % {json.dumps(HOOK_DEGRADED_REPAIR_HINT)})\n"
         "        _rc = 1\n"
         "sys.exit(_rc)"
     )
@@ -1826,6 +1832,7 @@ def _hook_runtime_entry_code() -> str:
         "_root = _args[1] if len(_args) > 1 else \"\"\n"
         "_guard_root = _args[2] if len(_args) > 2 else \"\"\n"
         f"_rel = {json.dumps(rel)}\n"
+        f"_deps = {json.dumps(list(HOOK_RUNTIME_MODULES))}\n"
         "_candidates = []\n"
         "if _guard_root:\n"
         "    _candidates.append((_guard_root, os.path.join(_guard_root, _rel)))\n"
@@ -1835,6 +1842,12 @@ def _hook_runtime_entry_code() -> str:
         "_hit = next(((r, p) for r, p in _candidates if os.path.isfile(p)), None)\n"
         "_module_root = _hit[0] if _hit else \"\"\n"
         "_module_path = _hit[1] if _hit else \"\"\n"
+        "_fail_root = _module_root or _guard_root or _root or os.getcwd()\n"
+        "_missing = [\n"
+        "    _m for _m in _deps\n"
+        "    if not os.path.isfile(os.path.join(_fail_root, _m.replace('.', '/') + '.py'))\n"
+        "]\n"
+        "_missing_text = ','.join(_missing) or 'unknown'\n"
         "try:\n"
         "    if _module_path:\n"
         "        if _module_root and _module_root not in sys.path:\n"
@@ -1861,13 +1874,13 @@ def _hook_runtime_entry_code() -> str:
         "    _allow = (os.environ.get('BRANCH_GUARD_ALLOW_UNVERIFIED') or '').strip().lower() in ('1','true','yes','on')\n"
         "    if _allow:\n"
         "        sys.stderr.write('\\n[branch-guard] WARNING 守卫自身异常，已按 BRANCH_GUARD_ALLOW_UNVERIFIED=1 显式降级放行本次 push（fail-open）\\n')\n"
-        "        sys.stderr.write('[branch-guard] STATUS=GUARD_DEGRADED reason=dependency-unavailable\\n')\n"
+        "        sys.stderr.write('[branch-guard] STATUS=GUARD_DEGRADED reason=dependency-unavailable missing_deps=%s\\n' % _missing_text)\n"
+        f"        sys.stderr.write('[branch-guard] 修复指引: %s\\n' % {json.dumps(HOOK_DEGRADED_REPAIR_HINT)})\n"
         "        _rc = 0\n"
         "    else:\n"
-        "        sys.stderr.write('\\n[branch-guard] BLOCKED 守卫自身异常，已阻断本次 push "
-        "（reason_code=dependency-unavailable）；如需跳过本钩子可加 --no-verify\\n')\n"
-        "        sys.stderr.write('[branch-guard] 修复指引: %s\\n' "
-        f"% {json.dumps(HOOK_REPAIR_HINT)})\n"
+        "        sys.stderr.write('\\n[branch-guard] BLOCKED 守卫自身异常，已阻断本次 push（reason_code=dependency-unavailable；缺失依赖：%s）\\n' % _missing_text)\n"
+        "        sys.stderr.write('[branch-guard] STATUS=BLOCKED reason=dependency-unavailable missing_deps=%s\\n' % _missing_text)\n"
+        f"        sys.stderr.write('[branch-guard] 修复指引: %s\\n' % {json.dumps(HOOK_DEGRADED_REPAIR_HINT)})\n"
         "        _rc = 1\n"
         "sys.exit(_rc)"
     )
