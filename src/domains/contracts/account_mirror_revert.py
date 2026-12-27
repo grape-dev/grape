@@ -87,6 +87,7 @@ class RevertService:
                 cur, sql=sql, items=items,
                 params_for=lambda rec: list(rec.values) + [rec.rid],
                 failure_reason="restore_write_failed",
+                require_affected=True,
             )
             ok.extend(batch_ok)
             for item in batch_failed:
@@ -102,6 +103,7 @@ class RevertService:
             cur, sql=sql, items=deletes,
             params_for=lambda rec: (rec.rid,),
             failure_reason="delete_write_failed",
+            require_affected=True,
         )
         pending: list[tuple[str, str]] = []
         for item in batch_failed:
