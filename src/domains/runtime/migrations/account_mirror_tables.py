@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-MIGRATION_VERSION = "202612270001"
+MIGRATION_VERSION = "202612270003"
 DOMAIN = "runtime"
 
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from src.domains.contracts.account_mirror_ledger import LedgerRepository, reveal_email
-from src.domains.contracts.account_mirror_sql import columns_of, ph_for
+from src.domains.contracts.account_mirror_sql import ph_for
 from src.kernel.account_mirror_fields import format_error_detail
 from src.kernel.config import log
 

@@ -1,14 +1,15 @@
 """Account mirror field protection helpers.
 
-B2 numeric value-source ledger (currently undecided, tracked in Issue #8066):
-- MAX_REPORTED_ERRORS = 20 -> <undecided: 需要错误报告条数的业务或观测要求>
-- ERROR_DETAIL_MAX_CHARS = 160 -> <undecided: 需要错误明细字段长度的观测/日志要求>
-- REVERT_REASON_MAX_CHARS = 120 -> <undecided: 需要账本 revert_error 字段长度的存储/观测要求>
+B2 numeric value-source ledger (Issue #8066):
+- MAX_REPORTED_ERRORS: 来源=五源登记：<undecided: 缺错误报告条数的业务或观测要求>；待决策占位，非最终策略值；env GRAPE_ACCOUNT_MIRROR_MAX_REPORTED_ERRORS 可覆盖；未设置时不截断错误条数。
+- ERROR_DETAIL_MAX_CHARS: 来源=五源登记：<undecided: 缺错误明细字段长度的观测/日志要求>；待决策占位，非最终策略值；env GRAPE_ACCOUNT_MIRROR_ERROR_DETAIL_MAX_CHARS 可覆盖；未设置时保留完整错误明细。
+- REVERT_REASON_MAX_CHARS: 来源=五源登记：<undecided: 缺账本 revert_error 字段长度的存储/观测要求>；待决策占位，非最终策略值；env GRAPE_ACCOUNT_MIRROR_REVERT_REASON_MAX_CHARS 可覆盖；未设置时保留完整原因文本。
 """
 from __future__ import annotations
 
 import json
 import logging
+import os
 from typing import Any
 
 from src.kernel import crypto
@@ -31,9 +32,26 @@ MIRROR_TABLES = {
     "runtime": "grape_t_runtime_account_mirror",
     "insight": "grape_t_insight_account_mirror",
 }
-MAX_REPORTED_ERRORS = 20
-ERROR_DETAIL_MAX_CHARS = 160
-REVERT_REASON_MAX_CHARS = 120
+def _env_positive_int(name: str) -> int | None:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+MAX_REPORTED_ERRORS: int | None = _env_positive_int(
+    "GRAPE_ACCOUNT_MIRROR_MAX_REPORTED_ERRORS"
+)
+ERROR_DETAIL_MAX_CHARS: int | None = _env_positive_int(
+    "GRAPE_ACCOUNT_MIRROR_ERROR_DETAIL_MAX_CHARS"
+)
+REVERT_REASON_MAX_CHARS: int | None = _env_positive_int(
+    "GRAPE_ACCOUNT_MIRROR_REVERT_REASON_MAX_CHARS"
+)
 _PRE_IMAGE_PURPOSE = "pre_image"
 
 
@@ -42,11 +60,17 @@ def _has_value(value: Any) -> bool:
 
 
 def format_error_detail(exc: BaseException) -> str:
-    return f"{type(exc).__name__}: {str(exc)[:ERROR_DETAIL_MAX_CHARS]}"
+    detail = f"{type(exc).__name__}: {exc}"
+    if ERROR_DETAIL_MAX_CHARS is None:
+        return detail
+    return detail[:ERROR_DETAIL_MAX_CHARS]
 
 
 def bound_revert_reason(reason: Any) -> str:
-    return str(reason or "")[:REVERT_REASON_MAX_CHARS]
+    text = str(reason or "")
+    if REVERT_REASON_MAX_CHARS is None:
+        return text
+    return text[:REVERT_REASON_MAX_CHARS]
 
 
 def protect_mirror_row(domain: str, row_id: str, values: dict) -> dict:

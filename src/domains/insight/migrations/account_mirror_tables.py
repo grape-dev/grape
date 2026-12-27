@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-MIGRATION_VERSION = "202612270002"
+MIGRATION_VERSION = "202612270004"
 DOMAIN = "insight"
 
 

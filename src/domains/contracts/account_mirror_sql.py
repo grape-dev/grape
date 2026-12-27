@@ -47,6 +47,9 @@ def append_errors(out: dict, extra: list[dict]) -> None:
     if not extra:
         return
     errors = out.setdefault("errors", [])
+    if MAX_REPORTED_ERRORS is None:
+        errors.extend(list(extra))
+        return
     room = MAX_REPORTED_ERRORS - len(errors)
     if room > 0:
         errors.extend(list(extra)[:room])

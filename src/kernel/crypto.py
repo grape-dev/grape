@@ -1,3 +1,8 @@
+"""Encryption primitives for stored credentials and mirrored account fields.
+
+Numeric source ledger (Issue #8066):
+- GCM_NONCE_BYTES = 12: 来源=现有规范/标准（NIST SP 800-38D 推荐 AES-GCM 使用 96-bit 随机 nonce）。
+"""
 from __future__ import annotations
 
 import os
