@@ -126,14 +126,28 @@ def _only_enable(*names):
 
 @pytest.fixture(autouse=True)
 def _setup():
+    from src.kernel.session_manager import db, db_lock
     _clean()
     al.seed_rules()
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "SELECT name, enabled, for_sec, repeat_sec, notify_channels, aggregate_mode, "
+            "aggregate_window_sec, notify_window_json, escalate_json FROM obs_alert_rules")
+        saved = c.fetchall()
     _only_enable()
     from src.domains.insight.observability.alert_policy import AGGREGATOR
     AGGREGATOR.clear()
     al._pending.clear()
-    yield
-    _clean()
+    try:
+        yield
+    finally:
+        for name, enabled, for_sec, repeat_sec, notify_channels, aggregate_mode, window_sec, window_json, escalate_json in saved:
+            _set_rule(name, enabled=enabled, for_sec=for_sec, repeat_sec=repeat_sec,
+                      notify_channels=notify_channels, aggregate_mode=aggregate_mode,
+                      aggregate_window_sec=window_sec, notify_window_json=window_json,
+                      escalate_json=escalate_json)
+        _clean()
 
 
 class TestDefaultDims:

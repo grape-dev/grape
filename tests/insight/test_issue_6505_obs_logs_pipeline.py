@@ -62,6 +62,7 @@ def _reset_logs_rule():
         c.execute("UPDATE obs_alert_rules SET enabled=1, threshold=900, window_sec=900"
                   " WHERE name='logs_last_seen_at'")
         db.commit()
+    al._short_cache_clear("rules")
 
 
 @pytest.fixture(autouse=True)
