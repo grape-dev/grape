@@ -491,8 +491,8 @@ class TestDeriveKnowledgeName:
 
     def test_project_with_agent(self):
         from src.domains.mgmt.knowledge import derive_knowledge_name
-        assert derive_knowledge_name("project", agent_type="vod") == "项目知识 - VOD"
-        assert derive_knowledge_name("project", agent_type="coding") == "项目知识 - Coding"
+        assert derive_knowledge_name("project", agent_type="vod") == "项目知识 - VOD Agent"
+        assert derive_knowledge_name("project", agent_type="coding") == "项目知识 - Coding Agent"
 
     def test_project_no_agent(self):
         from src.domains.mgmt.knowledge import derive_knowledge_name
@@ -504,7 +504,7 @@ class TestDeriveKnowledgeName:
 
     def test_issue_agent(self):
         from src.domains.mgmt.knowledge import derive_knowledge_name
-        assert derive_knowledge_name("issue_agent", agent_type="coding", issue_num=42) == "Issue #42 - Coding 知识"
+        assert derive_knowledge_name("issue_agent", agent_type="coding", issue_num=42) == "Issue #42 - Coding Agent 知识"
 
     def test_issue_agent_unknown_agent(self):
         from src.domains.mgmt.knowledge import derive_knowledge_name
@@ -647,7 +647,7 @@ class TestDeriveKnowledgeDescription:
 
     def test_project_with_agent(self):
         from src.domains.mgmt.knowledge import derive_knowledge_description
-        assert derive_knowledge_description("project", agent_type="vod") == "VOD Agent：需求分析、拆解 Issue、规划开发路径 沉淀的项目级经验"
+        assert derive_knowledge_description("project", agent_type="vod") == "VOD Agent：收集需求、引导澄清并收敛为清晰目标 沉淀的项目级经验"
 
     def test_project_no_agent(self):
         from src.domains.mgmt.knowledge import derive_knowledge_description
@@ -659,7 +659,7 @@ class TestDeriveKnowledgeDescription:
 
     def test_issue_agent(self):
         from src.domains.mgmt.knowledge import derive_knowledge_description
-        assert derive_knowledge_description("issue_agent", agent_type="coding", issue_num=5) == "Issue #5 Coding Agent：代码实现、修复缺陷、创建 PR 沉淀的经验"
+        assert derive_knowledge_description("issue_agent", agent_type="coding", issue_num=5) == "Issue #5 Coding Agent：编写代码、修改文件、运行构建与测试 沉淀的经验"
 
     def test_member(self):
         from src.domains.mgmt.knowledge import derive_knowledge_description

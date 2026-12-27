@@ -37,7 +37,7 @@ def test_stalled_card_has_title_fields_and_retry():
     assert "流水线停滞" in card.title and "#42" in card.title
     assert card.tone == Tone.WARNING
     fields = _fields(card)
-    assert fields["🧭 阶段"] == "coding"
+    assert fields["🧭 阶段"] == "Coding Agent"
     assert "12" in fields["⏱ 停滞时长"]
     assert "未交接" in fields["❗ 原因"]
     assert fields["❓ 问题原文"] == "请确认是否继续？"
@@ -61,7 +61,7 @@ def test_payload_roundtrip_keeps_stall_fields():
     card, text_card = N.build_cards_from_payload(payload)
     for c in (card, text_card):
         fields = _fields(c)
-        assert fields["🧭 阶段"] == "qa"
+        assert fields["🧭 阶段"] == "QA Agent"
         assert "结果含提问" in fields["❗ 原因"]
         assert fields["❓ 问题原文"] == "请问选 A 还是 B？"
 

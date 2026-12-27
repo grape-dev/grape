@@ -59,6 +59,15 @@
               @keyup.enter="doSearch"
             />
             <button class="bt bt-p bt-s" @click="doSearch">{{ tt('query') }}</button>
+            <div class="sm__scope-row">
+              <button
+                v-for="a in scopeAgents"
+                :key="a"
+                class="bt bt-ghost bt-s sm__scope-chip"
+                :class="{ 'is-active': scopeFilter === a }"
+                @click="scopeFilter = (scopeFilter === a ? 'all' : a)"
+              >{{ scopeAgentLabel(a) }}</button>
+            </div>
             <button
               :class="['bt bt-s', sort === 'latest' ? 'bt-tg' : 'bt-o']"
               @click="setSort('latest')"
@@ -778,6 +787,7 @@
 </template>
 
 <script setup>
+import { toRole, agentText } from '../lib/roles.js'
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import SceneCard from './SceneCard.vue'
 import AGButton from '@/components/ui/AGButton.vue'
@@ -950,13 +960,21 @@ function td2(key) {
   return v && v !== key ? v : map[key] || key
 }
 
-// ── Agent 图标+颜色映射（与老 _AGENT_META 一致；分类底色用壳里 sc-bg 渐变类）──
+// ── Agent 图标+颜色映射（按角色键索引；旧 tag 经 toRole 归一后查询）──
+// 筛选值域保持旧 tag（后端出入参旧值域，M1 红线）；展示文案走角色解析
+const scopeAgents = ['all', 'vod', 'issue', 'coding', 'qa', 'sre']
+const scopeFilter = ref('all')
+function scopeAgentLabel(tag) {
+  const roleKey = toRole(tag)
+  const meta = AGENT_META[roleKey] || {}
+  return agentText(tt, roleKey, 'name') || meta.label || tag
+}
 const AGENT_META = {
-  vod: { icon: '🔍', label: 'VOD', color: '#B07A8B' },
-  issue: { icon: '📋', label: 'Issue', color: '#B8857A' },
-  coding: { icon: '💻', label: 'Coding', color: '#7A92B0' },
-  qa: { icon: '🧪', label: 'QA', color: '#9A85A8' },
-  sre: { icon: '⚙️', label: 'SRE', color: '#B89B6A' },
+  aligner: { icon: '🔍', label: 'Aligner', color: '#B07A8B' },
+  planner: { icon: '📋', label: 'Planner', color: '#B8857A' },
+  generator: { icon: '💻', label: 'Generator', color: '#7A92B0' },
+  validator: { icon: '🧪', label: 'Validator', color: '#9A85A8' },
+  releaser: { icon: '⚙️', label: 'Releaser', color: '#B89B6A' },
   chat: { icon: '💬', label: 'Chat', color: 'var(--g)' },
   auto: { icon: '⏰', label: 'Auto', color: '#8E9BAA' },
 }
@@ -969,7 +987,10 @@ const CAT_BG = {
   6: 'bg-blog',
 }
 function agentMeta(sk) {
-  return AGENT_META[sk.tag] || AGENT_META[sk.agent_type] || {}
+  const roleKey = toRole(sk.tag || sk.agent_type || '')
+  const meta = AGENT_META[roleKey] || {}
+  const label = agentText(tt, roleKey, 'name') || meta.label || roleKey
+  return { ...meta, label }
 }
 function catBg(s) {
   return CAT_BG[s.category_id] || 'bg-default'
