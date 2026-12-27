@@ -215,7 +215,7 @@ def _build_store(*, store: Any | None = None, hmac_secret: bytes | None = None,
             if missing:
                 log.warning(
                     f"audit_logs v2 columns missing ({len(missing)}): {','.join(missing)}; "
-                    "schema DDL is owned by mgmt migration audit-logs-v2-schema")
+                    "continuing with legacy audit_logs schema")
             store.refresh()
             store.replay_spool()
         return store

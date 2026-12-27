@@ -12674,11 +12674,6 @@ from src.domains.runtime.migrations.event_skipped_lookup_indexes import (
 )
 register_migration(**_M_EVENT_SKIPPED_LOOKUP_INDEXES)
 
-from src.domains.mgmt.migrations.audit_logs_v2_schema import (
-    MIGRATION as _M_AUDIT_LOGS_V2_SCHEMA,
-)
-register_migration(**_M_AUDIT_LOGS_V2_SCHEMA)
-
 
 from src.domains.insight.observability.runtime_credential_tombstones import (
     ensure_table as _fn_grape_t_obs_runtime_credential_tombstones_table,

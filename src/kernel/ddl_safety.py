@@ -156,49 +156,6 @@ def table_exists(c, table: str) -> bool:
     return bool(table_info_rows(c, table))
 
 
-def index_names(c, table: str, *, mysql: Optional[bool] = None) -> set[str]:
-    if not _TABLE_IDENT_RE.match(str(table or "")):
-        return set()
-    _mysql = default_mysql_backend() if mysql is None else mysql
-    if _mysql:
-        try:
-            rows = _fetch_all(
-                c,
-                "SELECT DISTINCT INDEX_NAME FROM information_schema.statistics "
-                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s",
-                (table,))
-            return {str(r[0]) for r in rows if r and r[0]}
-        except Exception:
-            return set()
-    try:
-        rows = _fetch_all(c, f"PRAGMA index_list({table})")
-        return {str(r[1]) for r in rows if len(r) > 1 and r[1]}
-    except Exception:
-        return set()
-
-
-def view_exists(c, view: str, *, mysql: Optional[bool] = None) -> bool:
-    if not _TABLE_IDENT_RE.match(str(view or "")):
-        return False
-    _mysql = default_mysql_backend() if mysql is None else mysql
-    if _mysql:
-        stmt = ("SELECT 1 FROM information_schema.views "
-                "WHERE table_schema=DATABASE() AND table_name=%s")
-        params = (view,)
-    else:
-        stmt = "SELECT 1 FROM sqlite_master WHERE type='view' AND name=?"
-        params = (view,)
-    try:
-        ret = c.execute(stmt, params)
-    except Exception:
-        return False
-    owner = ret if hasattr(ret, "fetchone") else c
-    try:
-        return owner.fetchone() is not None
-    except Exception:
-        return False
-
-
 _DECLARED_DEFAULT_RE = re.compile(r"^\s*([`\"\w]+)\s+\w[\w()]*.*?\bDEFAULT\b", re.I)
 
 
