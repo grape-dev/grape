@@ -2,6 +2,17 @@
 // 需求与下派 / 下发看板 / 组织上下文 / 关联仓库 只在此页展示；
 // 组织详情页（organizations.js）保持原版，仅保留关联仓库区块与入口按钮。
 
+function _orgSafeT(key, vars, fallback) {
+  try {
+    var _i18n = (typeof window !== 'undefined' && window.I18N) || (typeof I18N !== 'undefined' ? I18N : null);
+    if (_i18n && typeof _i18n.t === 'function') {
+      var v = _i18n.t(key, vars, fallback);
+      if (v !== undefined && v !== null) return v;
+    }
+  } catch (e) {}
+  return fallback !== undefined ? fallback : '';
+}
+
 var _orgWorkbench = {
   org: null,
   members: [],
@@ -48,7 +59,7 @@ function _orgpEsc(value) {
 function _orgpProvisionErr(msg) {
   var code = String(msg || '').split(':')[0].trim();
   if (code === 'REPO_ALREADY_BOUND') {
-    return I18N.t('organizations.errors.repo_already_bound');
+    return _orgSafeT('organizations.errors.repo_already_bound');
   }
   return String(msg || '');
 }
@@ -81,7 +92,7 @@ function _orgStatusBadge(status) {
     pending: 'background:#f3f4f6;color:#5f6b7a;border-color:#d8dde5'
   };
   var labelKey = 'organizations.workbench.status.' + s;
-  var label = I18N.t(labelKey);
+  var label = _orgSafeT(labelKey);
   if (!label || label === labelKey) label = s;
   return '<span class="' + _orgStatusClass(s) + '" style="display:inline-block;padding:2px 8px;border:1px solid;border-radius:999px;font-size:11px;font-weight:600;' +
     (palette[s] || palette.pending) + '">' + _orgpEsc(label) + '</span>';
@@ -115,21 +126,21 @@ function _orgProvisionCard(org) {
   var status = org.provision_status || 'none';
   var canRetry = _orgCanWrite(org.role) && !org.is_personal && status === 'failed';
   var action = canRetry
-    ? '<button id="orgProvisionRetry" onclick="_orgRetryProvision()" style="padding:5px 10px;border:1px solid var(--b);border-radius:7px;background:var(--c);color:var(--a);cursor:pointer;font-size:11px">' + I18N.t("organizations.workbench.provision.retry") + '</button>'
+    ? '<button id="orgProvisionRetry" onclick="_orgRetryProvision()" style="padding:5px 10px;border:1px solid var(--b);border-radius:7px;background:var(--c);color:var(--a);cursor:pointer;font-size:11px">' + _orgSafeT("organizations.workbench.provision.retry") + '</button>'
     : '';
   var error = org.provision_error
     ? '<div style="font-size:11px;color:var(--r);margin-top:8px;word-break:break-word">' + _orgpEsc(_orgpProvisionErr(org.provision_error)) + '</div>' : '';
-  return _orgCardShell(I18N.t("organizations.workbench.cards.provision"), _orgStatusBadge(status) + error, action);
+  return _orgCardShell(_orgSafeT("organizations.workbench.cards.provision"), _orgStatusBadge(status) + error, action);
 }
 
 function _orgSettingsCard(org) {
   var action = _orgCanWrite(org.role)
-    ? '<button onclick="_orgOpenSettings()" style="padding:5px 10px;border:1px solid var(--b);border-radius:7px;background:var(--c);color:var(--a);cursor:pointer;font-size:11px">' + I18N.t("organizations.workbench.settings.open") + '</button>'
-    : '<span style="font-size:11px;color:var(--t3)">' + I18N.t("organizations.workbench.readonly") + '</span>';
-  return _orgCardShell(I18N.t("organizations.workbench.cards.settings"),
+    ? '<button onclick="_orgOpenSettings()" style="padding:5px 10px;border:1px solid var(--b);border-radius:7px;background:var(--c);color:var(--a);cursor:pointer;font-size:11px">' + _orgSafeT("organizations.workbench.settings.open") + '</button>'
+    : '<span style="font-size:11px;color:var(--t3)">' + _orgSafeT("organizations.workbench.readonly") + '</span>';
+  return _orgCardShell(_orgSafeT("organizations.workbench.cards.settings"),
     '<div style="font-size:12px;color:var(--t2);line-height:1.8">' +
-    I18N.t("organizations.detail.role_label") + ': <b>' + _orgpEsc(org.role || 'member') + '</b><br>' +
-    I18N.t("organizations.detail.members_title") + ': ' + _orgWorkbench.members.length + '</div>', action);
+    _orgSafeT("organizations.detail.role_label") + ': <b>' + _orgpEsc(org.role || 'member') + '</b><br>' +
+    _orgSafeT("organizations.detail.members_title") + ': ' + _orgWorkbench.members.length + '</div>', action);
 }
 
 function _orgRenderCards() {
@@ -137,19 +148,19 @@ function _orgRenderCards() {
   var repoKey = org.org_repo_key || '';
   var sceneId = org.org_scene_id || '';
   var repoBody = '<div style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--t2);word-break:break-all">' +
-    _orgpEsc(repoKey || I18N.t("organizations.workbench.not_generated")) + '</div>' +
+    _orgpEsc(repoKey || _orgSafeT("organizations.workbench.not_generated")) + '</div>' +
     '<div style="display:flex;gap:6px;margin-top:10px;flex-wrap:wrap">' +
-    (repoKey ? '<button onclick="_orgOpenOrgRepo()" style="padding:5px 9px;border:1px solid var(--b);border-radius:7px;background:var(--c);color:var(--a);cursor:pointer;font-size:11px">' + I18N.t("organizations.workbench.open_repo") + '</button>' +
-      '<button onclick="_orgCopy(&quot;org_repo_key&quot;)" style="padding:5px 9px;border:1px solid var(--b);border-radius:7px;background:var(--c);color:var(--t2);cursor:pointer;font-size:11px">' + I18N.t("organizations.workbench.copy") + '</button>' : '') +
+    (repoKey ? '<button onclick="_orgOpenOrgRepo()" style="padding:5px 9px;border:1px solid var(--b);border-radius:7px;background:var(--c);color:var(--a);cursor:pointer;font-size:11px">' + _orgSafeT("organizations.workbench.open_repo") + '</button>' +
+      '<button onclick="_orgCopy(&quot;org_repo_key&quot;)" style="padding:5px 9px;border:1px solid var(--b);border-radius:7px;background:var(--c);color:var(--t2);cursor:pointer;font-size:11px">' + _orgSafeT("organizations.workbench.copy") + '</button>' : '') +
     '</div>';
   var sceneBody = '<div style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--t2);word-break:break-all">' +
-    _orgpEsc(sceneId || I18N.t("organizations.workbench.not_generated")) + '</div>' +
+    _orgpEsc(sceneId || _orgSafeT("organizations.workbench.not_generated")) + '</div>' +
     '<div style="font-size:11px;color:var(--t3);margin-top:8px">intake → dispatch → aggregate</div>' +
-    (sceneId ? '<div style="display:flex;gap:6px;margin-top:10px"><button onclick="_orgOpenScene()" style="padding:5px 9px;border:1px solid var(--b);border-radius:7px;background:var(--c);color:var(--a);cursor:pointer;font-size:11px">' + I18N.t("organizations.workbench.open_scene") + '</button>' +
-      '<button onclick="_orgCopy(&quot;org_scene_id&quot;)" style="padding:5px 9px;border:1px solid var(--b);border-radius:7px;background:var(--c);color:var(--t2);cursor:pointer;font-size:11px">' + I18N.t("organizations.workbench.copy") + '</button></div>' : '');
+    (sceneId ? '<div style="display:flex;gap:6px;margin-top:10px"><button onclick="_orgOpenScene()" style="padding:5px 9px;border:1px solid var(--b);border-radius:7px;background:var(--c);color:var(--a);cursor:pointer;font-size:11px">' + _orgSafeT("organizations.workbench.open_scene") + '</button>' +
+      '<button onclick="_orgCopy(&quot;org_scene_id&quot;)" style="padding:5px 9px;border:1px solid var(--b);border-radius:7px;background:var(--c);color:var(--t2);cursor:pointer;font-size:11px">' + _orgSafeT("organizations.workbench.copy") + '</button></div>' : '');
   return '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px">' +
-    _orgCardShell(I18N.t("organizations.workbench.org_repo_key"), repoBody) +
-    _orgCardShell(I18N.t("organizations.workbench.org_scene_id"), sceneBody) +
+    _orgCardShell(_orgSafeT("organizations.workbench.org_repo_key"), repoBody) +
+    _orgCardShell(_orgSafeT("organizations.workbench.org_scene_id"), sceneBody) +
     _orgProvisionCard(org) + _orgSettingsCard(org) + '</div>';
 }
 
@@ -173,17 +184,17 @@ function _orgSetTab(tab, dispatchPreset) {
     var active = name === tab;
     return '<button onclick="_orgSetTab(\'' + name + '\')" style="padding:9px 14px;border:none;border-bottom:2px solid ' +
       (active ? 'var(--a)' : 'transparent') + ';background:transparent;color:' + (active ? 'var(--a)' : 'var(--t2)') +
-      ';cursor:pointer;font-size:13px;font-weight:600;white-space:nowrap">' + I18N.t(labels[name]) + '</button>';
+      ';cursor:pointer;font-size:13px;font-weight:600;white-space:nowrap">' + _orgSafeT(labels[name]) + '</button>';
   }).join('');
   if (tab === 'overview') _orgPanel(_orgOverviewPanel());
-  else if (tab === 'repos') { _orgPanel('<div style="padding:24px;color:var(--t3)">' + I18N.t("organizations.loading") + '</div>'); _orgpLoadRepos(); }
-  else if (tab === 'demands') { _orgPanel('<div style="padding:24px;color:var(--t3)">' + I18N.t("organizations.loading") + '</div>'); _loadOrgDemands(); }
+  else if (tab === 'repos') { _orgPanel('<div style="padding:24px;color:var(--t3)">' + _orgSafeT("organizations.loading") + '</div>'); _orgpLoadRepos(); }
+  else if (tab === 'demands') { _orgPanel('<div style="padding:24px;color:var(--t3)">' + _orgSafeT("organizations.loading") + '</div>'); _loadOrgDemands(); }
   else if (tab === 'dispatches') {
     if (dispatchPreset) {
       _orgWorkbench.dispatch = dispatchPreset;
       _orgPanel(_renderOrgDispatchDetail(dispatchPreset));
     } else {
-      _orgPanel('<div style="padding:24px;color:var(--t3)">' + I18N.t("organizations.loading") + '</div>');
+      _orgPanel('<div style="padding:24px;color:var(--t3)">' + _orgSafeT("organizations.loading") + '</div>');
       _loadOrgDispatches();
     }
   }
@@ -192,8 +203,8 @@ function _orgSetTab(tab, dispatchPreset) {
     _loadOrgContext();
   }
   else _orgPanel('<div style="border:1px dashed var(--b);border-radius:12px;padding:44px 20px;text-align:center;color:var(--t3)">' +
-    '<div style="font-size:15px;font-weight:600;color:var(--t2);margin-bottom:6px">' + I18N.t("organizations.workbench.context_placeholder") + '</div>' +
-    '<div style="font-size:12px">' + I18N.t("organizations.workbench.context_hint") + '</div></div>');
+    '<div style="font-size:15px;font-weight:600;color:var(--t2);margin-bottom:6px">' + _orgSafeT("organizations.workbench.context_placeholder") + '</div>' +
+    '<div style="font-size:12px">' + _orgSafeT("organizations.workbench.context_hint") + '</div></div>');
 }
 
 // ===== Issue #2236：组织上下文 + 知识库 =====
@@ -223,7 +234,7 @@ function _orgLifecycleBadge(status) {
     archived: 'background:#eef1f5;color:#5f6b7a;border-color:#d4dae2'
   };
   var key = 'organizations.lifecycle.' + s;
-  var label = I18N.t(key);
+  var label = _orgSafeT(key);
   if (!label || label === key) label = s;
   return '<span class="org-life-' + s + '" style="display:inline-block;padding:1px 8px;border:1px solid;border-radius:999px;font-size:11px;font-weight:600;' +
     palette[s] + '">' + _orgpEsc(label) + '</span>';
@@ -231,7 +242,7 @@ function _orgLifecycleBadge(status) {
 
 function _orgExpiredBadge(labelKey) {
   return '<span style="display:inline-block;margin-left:6px;padding:1px 8px;border:1px solid #f4ce8e;border-radius:999px;background:#fff4e5;color:#b45309;font-size:11px">' +
-    I18N.t(labelKey || 'organizations.knowledge.expired') + '</span>';
+    _orgSafeT(labelKey || 'organizations.knowledge.expired') + '</span>';
 }
 
 function _orgToday(date) {
@@ -322,7 +333,7 @@ function _orgSmallBtn(label, onclick, color) {
 }
 
 function _orgReadonlyHint(key) {
-  return '<span style="font-size:11px;color:var(--t3)">' + I18N.t(key) + '</span>';
+  return '<span style="font-size:11px;color:var(--t3)">' + _orgSafeT(key) + '</span>';
 }
 
 function _orgContextActions(ctx, org) {
@@ -331,13 +342,13 @@ function _orgContextActions(ctx, org) {
   var arg = "'" + id + "'";
   var html = '';
   if (_orgCanEditContent(org) && status !== 'deprecated') {
-    html += _orgSmallBtn(I18N.t('common.edit'), '_orgOpenContextEditor(' + arg + ')');
+    html += _orgSmallBtn(_orgSafeT('common.edit'), '_orgOpenContextEditor(' + arg + ')');
   }
   if (_orgCanPublish(org) && status === 'draft') {
-    html += _orgSmallBtn(I18N.t('organizations.context.publish'), '_orgConfirmPublishContext(' + arg + ')', 'var(--g)');
+    html += _orgSmallBtn(_orgSafeT('organizations.context.publish'), '_orgConfirmPublishContext(' + arg + ')', 'var(--g)');
   }
   if (_orgCanPublish(org) && status === 'active') {
-    html += _orgSmallBtn(I18N.t('organizations.context.deprecate'), '_orgConfirmDeprecateContext(' + arg + ')', 'var(--r)');
+    html += _orgSmallBtn(_orgSafeT('organizations.context.deprecate'), '_orgConfirmDeprecateContext(' + arg + ')', 'var(--r)');
   }
   return html || _orgReadonlyHint('organizations.context.readonly');
 }
@@ -348,16 +359,16 @@ function _orgKnowledgeActions(item, org) {
   var html = '';
   var editable = status !== 'deprecated' && status !== 'archived';
   if (_orgCanEditContent(org) && editable) {
-    html += _orgSmallBtn(I18N.t('common.edit'), '_orgOpenKnowledgeEditor(' + id + ')');
+    html += _orgSmallBtn(_orgSafeT('common.edit'), '_orgOpenKnowledgeEditor(' + id + ')');
   }
   if (_orgCanPublish(org) && status === 'draft') {
-    html += _orgSmallBtn(I18N.t('organizations.knowledge.publish'), '_orgConfirmPublishKnowledge(' + id + ')', 'var(--g)');
+    html += _orgSmallBtn(_orgSafeT('organizations.knowledge.publish'), '_orgConfirmPublishKnowledge(' + id + ')', 'var(--g)');
   }
   if (_orgCanPublish(org) && status === 'active') {
-    html += _orgSmallBtn(I18N.t('organizations.knowledge.deprecate'), '_orgConfirmDeprecateKnowledge(' + id + ')', 'var(--r)');
+    html += _orgSmallBtn(_orgSafeT('organizations.knowledge.deprecate'), '_orgConfirmDeprecateKnowledge(' + id + ')', 'var(--r)');
   }
   if (_orgCanPublish(org) && (status === 'draft' || status === 'active')) {
-    html += _orgSmallBtn(I18N.t('organizations.knowledge.archive'), '_orgConfirmArchiveKnowledge(' + id + ')', 'var(--t2)');
+    html += _orgSmallBtn(_orgSafeT('organizations.knowledge.archive'), '_orgConfirmArchiveKnowledge(' + id + ')', 'var(--t2)');
   }
   return html || _orgReadonlyHint('organizations.knowledge.readonly');
 }
@@ -412,11 +423,11 @@ function _orgContentShell(loading) {
     return '<button onclick="_orgSetContentTab(\'' + pair[0] + '\')" style="padding:7px 12px;border:1px solid ' +
       (active ? 'var(--a)' : 'var(--b)') + ';border-radius:8px;background:' + (active ? 'rgba(59,130,246,.08)' : 'var(--c)') +
       ';color:' + (active ? 'var(--a)' : 'var(--t2)') + ';cursor:pointer;font-size:12px;font-weight:600">' +
-      I18N.t(pair[1]) + '</button>';
+      _orgSafeT(pair[1]) + '</button>';
   }).join('');
   return '<div style="display:flex;gap:8px;margin-bottom:12px">' + buttons + '</div>' +
     '<div id="orgContentBody">' + (loading ? '<div style="padding:24px;color:var(--t3)">' +
-      I18N.t('organizations.loading') + '</div>' : '') + '</div>';
+      _orgSafeT('organizations.loading') + '</div>' : '') + '</div>';
 }
 
 function _orgSetContentTab(sub) {
@@ -456,11 +467,11 @@ function _renderContentTab() {
 function _renderContextBody() {
   var org = _orgWorkbench.org || {};
   var html = '<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:12px;flex-wrap:wrap">' +
-    '<div><div style="font-size:15px;font-weight:600;color:var(--t1)">' + I18N.t('organizations.context.title') + '</div>' +
-    '<div style="font-size:12px;color:var(--t3);margin-top:3px">' + I18N.t('organizations.context.subtitle') + '</div></div>';
+    '<div><div style="font-size:15px;font-weight:600;color:var(--t1)">' + _orgSafeT('organizations.context.title') + '</div>' +
+    '<div style="font-size:12px;color:var(--t3);margin-top:3px">' + _orgSafeT('organizations.context.subtitle') + '</div></div>';
   if (_orgCanEditContent(org)) {
     html += '<button onclick="_orgOpenContextEditor(0)" style="padding:8px 14px;border:none;border-radius:8px;background:var(--a);color:#fff;cursor:pointer;font-size:12px">' +
-      I18N.t('organizations.context.create') + '</button>';
+      _orgSafeT('organizations.context.create') + '</button>';
   }
   html += '</div>';
   if (_orgWorkbench.contextsError) {
@@ -477,19 +488,19 @@ function _orgContextSection(kind) {
   var items = (_orgWorkbench.contexts || []).filter(function(item) {
     return String(item.kind || '') === kind;
   });
-  var label = I18N.t('organizations.context.kind_' + kind);
+  var label = _orgSafeT('organizations.context.kind_' + kind);
   var html = '<div style="border:1px solid var(--b);border-radius:12px;padding:14px;margin-bottom:12px">' +
     '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">' +
     '<div style="font-size:13px;font-weight:600;color:var(--t1)">' + label +
     ' <span style="font-size:11px;color:var(--t3);font-weight:400">(' + items.length + ')</span></div>';
   if (_orgCanEditContent(org)) {
     html += '<button onclick="_orgOpenContextEditor(0,\'' + kind + '\')" style="padding:5px 10px;border:1px solid var(--b);border-radius:7px;background:var(--c);color:var(--a);cursor:pointer;font-size:11px">' +
-      I18N.t('organizations.context.create') + '</button>';
+      _orgSafeT('organizations.context.create') + '</button>';
   }
   html += '</div>';
   if (!items.length) {
     html += '<div style="padding:16px;text-align:center;color:var(--t3);font-size:12px">' +
-      I18N.t('organizations.context.empty', {kind: label}) + '</div>';
+      _orgSafeT('organizations.context.empty', {kind: label}) + '</div>';
   } else {
     html += items.map(_orgContextRow).join('');
   }
@@ -507,10 +518,10 @@ function _orgContextRow(ctx) {
     _orgpEsc(ctx.title || '') + ' ' + _orgLifecycleBadge(status) +
     (expired ? _orgExpiredBadge('organizations.context.expired') : '') + '</div>' +
     '<div style="font-size:11px;color:var(--t3);margin-top:4px;display:flex;gap:12px;flex-wrap:wrap">' +
-    '<span>' + I18N.t('organizations.context.version') + ' v' + Number(ctx.version || 1) + '</span>' +
-    '<span>' + I18N.t('organizations.context.owner') + ': ' + _orgpEsc(_orgUserName(ctx.owner_id)) + '</span>' +
-    '<span>' + I18N.t('organizations.context.updated_at') + ': ' + _orgpEsc(_orgFmtTime(ctx.updated_at)) + '</span>' +
-    (ctx.valid_until ? '<span>' + I18N.t('organizations.context.valid_until_label') + ': ' +
+    '<span>' + _orgSafeT('organizations.context.version') + ' v' + Number(ctx.version || 1) + '</span>' +
+    '<span>' + _orgSafeT('organizations.context.owner') + ': ' + _orgpEsc(_orgUserName(ctx.owner_id)) + '</span>' +
+    '<span>' + _orgSafeT('organizations.context.updated_at') + ': ' + _orgpEsc(_orgFmtTime(ctx.updated_at)) + '</span>' +
+    (ctx.valid_until ? '<span>' + _orgSafeT('organizations.context.valid_until_label') + ': ' +
       _orgpEsc(String(ctx.valid_until).slice(0, 10)) + '</span>' : '') +
     '</div></div>' +
     '<div style="display:flex;flex-wrap:wrap">' + _orgContextActions(ctx, org) + '</div>' +
@@ -522,29 +533,29 @@ function _renderKnowledgeBody() {
   var filters = _orgWorkbench.knowledgeFilters || {};
   var statusOptions = ['draft', 'active', 'deprecated', 'archived'].map(function(status) {
     return '<option value="' + status + '"' + (filters.status === status ? ' selected' : '') + '>' +
-      I18N.t('organizations.lifecycle.' + status) + '</option>';
+      _orgSafeT('organizations.lifecycle.' + status) + '</option>';
   }).join('');
   var inputStyle = 'padding:7px 9px;border:1px solid var(--b);border-radius:8px;background:var(--c);color:var(--t1);font-size:12px;box-sizing:border-box';
   var html = '<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:12px;flex-wrap:wrap">' +
-    '<div><div style="font-size:15px;font-weight:600;color:var(--t1)">' + I18N.t('organizations.knowledge.title') + '</div>' +
-    '<div style="font-size:12px;color:var(--t3);margin-top:3px">' + I18N.t('organizations.knowledge.subtitle') + '</div></div>';
+    '<div><div style="font-size:15px;font-weight:600;color:var(--t1)">' + _orgSafeT('organizations.knowledge.title') + '</div>' +
+    '<div style="font-size:12px;color:var(--t3);margin-top:3px">' + _orgSafeT('organizations.knowledge.subtitle') + '</div></div>';
   if (_orgCanEditContent(org)) {
     html += '<button onclick="_orgOpenKnowledgeEditor(0)" style="padding:8px 14px;border:none;border-radius:8px;background:var(--a);color:#fff;cursor:pointer;font-size:12px">' +
-      I18N.t('organizations.knowledge.create') + '</button>';
+      _orgSafeT('organizations.knowledge.create') + '</button>';
   }
   html += '</div>' +
     '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px">' +
     '<input id="orgKnowledgeKindFilter" type="text" value="' + _orgpEsc(filters.kind || '') + '" placeholder="' +
-    _orgpEsc(I18N.t('organizations.knowledge.filter_kind')) + '" onchange="_orgApplyKnowledgeFilters()" style="width:120px;' + inputStyle + '">' +
+    _orgpEsc(_orgSafeT('organizations.knowledge.filter_kind')) + '" onchange="_orgApplyKnowledgeFilters()" style="width:120px;' + inputStyle + '">' +
     '<select id="orgKnowledgeStatusFilter" onchange="_orgApplyKnowledgeFilters()" style="' + inputStyle + '">' +
-    '<option value=""' + (filters.status ? '' : ' selected') + '>' + I18N.t('organizations.knowledge.filter_all') + '</option>' +
+    '<option value=""' + (filters.status ? '' : ' selected') + '>' + _orgSafeT('organizations.knowledge.filter_all') + '</option>' +
     statusOptions + '</select>' +
     '<input id="orgKnowledgeTagFilter" type="text" value="' + _orgpEsc(filters.tag || '') + '" placeholder="' +
-    _orgpEsc(I18N.t('organizations.knowledge.filter_tag_placeholder')) + '" onchange="_orgApplyKnowledgeFilters()" style="width:150px;' + inputStyle + '">' +
+    _orgpEsc(_orgSafeT('organizations.knowledge.filter_tag_placeholder')) + '" onchange="_orgApplyKnowledgeFilters()" style="width:150px;' + inputStyle + '">' +
     '<input id="orgKnowledgeQueryFilter" type="text" value="' + _orgpEsc(filters.q || '') + '" placeholder="' +
-    _orgpEsc(I18N.t('organizations.knowledge.filter_q_placeholder')) + '" oninput="_orgOnKnowledgeQueryInput()" style="width:200px;' + inputStyle + '">' +
+    _orgpEsc(_orgSafeT('organizations.knowledge.filter_q_placeholder')) + '" oninput="_orgOnKnowledgeQueryInput()" style="width:200px;' + inputStyle + '">' +
     '<button onclick="_orgApplyKnowledgeFilters()" style="padding:7px 12px;border:1px solid var(--b);border-radius:8px;background:var(--c);color:var(--t1);cursor:pointer;font-size:12px">' +
-    I18N.t('common.refresh') + '</button></div>' +
+    _orgSafeT('common.refresh') + '</button></div>' +
     '<div id="orgKnowledgeList">' + _orgKnowledgeListHtml() + '</div>';
   return html;
 }
@@ -556,7 +567,7 @@ function _orgKnowledgeListHtml() {
   var items = _orgWorkbench.knowledge || [];
   if (!items.length) {
     return '<div style="border:1px dashed var(--b);border-radius:12px;padding:34px;text-align:center;color:var(--t3)">' +
-      I18N.t('organizations.knowledge.empty') + '</div>';
+      _orgSafeT('organizations.knowledge.empty') + '</div>';
   }
   return items.map(_orgKnowledgeRow).join('');
 }
@@ -577,12 +588,12 @@ function _orgKnowledgeRow(item) {
     (item.description ? '<div style="font-size:11px;color:var(--t3);margin-top:3px;word-break:break-word">' +
       _orgpEsc(item.description) + '</div>' : '') +
     '<div style="font-size:11px;color:var(--t3);margin-top:5px;display:flex;gap:12px;flex-wrap:wrap">' +
-    '<span>' + I18N.t('organizations.knowledge.kind_label') + ': ' + _orgpEsc(item.kind || '—') + '</span>' +
-    '<span>' + I18N.t('organizations.knowledge.owner') + ': ' + _orgpEsc(_orgUserName(item.owner_id)) + '</span>' +
-    '<span>' + I18N.t('organizations.knowledge.valid_until_label') + ': ' +
+    '<span>' + _orgSafeT('organizations.knowledge.kind_label') + ': ' + _orgpEsc(item.kind || '—') + '</span>' +
+    '<span>' + _orgSafeT('organizations.knowledge.owner') + ': ' + _orgpEsc(_orgUserName(item.owner_id)) + '</span>' +
+    '<span>' + _orgSafeT('organizations.knowledge.valid_until_label') + ': ' +
     _orgpEsc(String(item.valid_until || '').slice(0, 10) || '—') + '</span>' +
-    '<span>' + I18N.t('organizations.knowledge.last_reviewed_at') + ': ' + _orgpEsc(_orgFmtTime(item.last_reviewed_at)) + '</span>' +
-    '<span>' + I18N.t('organizations.context.version') + ' v' + Number(item.version || 1) + '</span>' +
+    '<span>' + _orgSafeT('organizations.knowledge.last_reviewed_at') + ': ' + _orgpEsc(_orgFmtTime(item.last_reviewed_at)) + '</span>' +
+    '<span>' + _orgSafeT('organizations.context.version') + ' v' + Number(item.version || 1) + '</span>' +
     '</div>' +
     (tags ? '<div style="margin-top:6px;display:flex;gap:5px;flex-wrap:wrap">' + tags + '</div>' : '') +
     '</div>' +
@@ -650,7 +661,7 @@ function _orgMemberOptions(selectedId) {
   var members = _orgWorkbench.members || [];
   var current = String(selectedId === null || selectedId === undefined ? '' : selectedId).trim();
   var html = '<option value=""' + (current && current !== '0' ? '' : ' selected') + '>' +
-    I18N.t('organizations.context.owner_any') + '</option>';
+    _orgSafeT('organizations.context.owner_any') + '</option>';
   members.forEach(function(member) {
     var id = String(member.user_id === null || member.user_id === undefined
       ? '' : member.user_id).trim();
@@ -666,7 +677,7 @@ function _orgUpdateContentSize(inputId, labelId) {
   var label = document.getElementById(labelId);
   if (!input || !label) return;
   var bytes = _orgUtf8Bytes(input.value || '');
-  label.textContent = I18N.t('organizations.context.content_size', {
+  label.textContent = _orgSafeT('organizations.context.content_size', {
     size: _orgFormatBytes(bytes), limit: _orgFormatBytes(ORG_CONTENT_LIMIT_BYTES)
   });
 }
@@ -674,7 +685,7 @@ function _orgUpdateContentSize(inputId, labelId) {
 function _orgOpenContextEditor(ctxId, kind) {
   var org = _orgWorkbench.org || {};
   if (!_orgCanEditContent(org)) {
-    app.showToast(I18N.t('organizations.context.readonly'));
+    app.showToast(_orgSafeT('organizations.context.readonly'));
     return;
   }
   var ctx = ctxId ? _orgFindContext(ctxId) : null;
@@ -683,35 +694,35 @@ function _orgOpenContextEditor(ctxId, kind) {
   var inputStyle = 'width:100%;padding:8px 10px;border:1px solid var(--b);border-radius:8px;background:var(--c);color:var(--t1);font-size:12px;box-sizing:border-box';
   var kindOptions = ['brief', 'policy', 'decision'].map(function(k) {
     return '<option value="' + k + '"' + (k === currentKind ? ' selected' : '') + '>' +
-      I18N.t('organizations.context.kind_' + k) + '</option>';
+      _orgSafeT('organizations.context.kind_' + k) + '</option>';
   }).join('');
   _orgModal('orgContextEditorOverlay',
     '<div style="font-size:15px;font-weight:600;color:var(--t1);margin-bottom:14px">' +
-    I18N.t(isEdit ? 'organizations.context.edit_title' : 'organizations.context.create_title') + '</div>' +
-    '<label style="display:block;font-size:12px;color:var(--t2);margin-bottom:5px">' + I18N.t('organizations.context.kind_label') + '</label>' +
+    _orgSafeT(isEdit ? 'organizations.context.edit_title' : 'organizations.context.create_title') + '</div>' +
+    '<label style="display:block;font-size:12px;color:var(--t2);margin-bottom:5px">' + _orgSafeT('organizations.context.kind_label') + '</label>' +
     '<select id="orgCtxKind" ' + (isEdit ? 'disabled' : '') + ' onchange="_orgOnContextKindChange()" style="' + inputStyle + 'margin-bottom:10px">' + kindOptions + '</select>' +
-    '<label style="display:block;font-size:12px;color:var(--t2);margin-bottom:5px">' + I18N.t('organizations.context.key_label') + '</label>' +
+    '<label style="display:block;font-size:12px;color:var(--t2);margin-bottom:5px">' + _orgSafeT('organizations.context.key_label') + '</label>' +
     '<input id="orgCtxKey" type="text" value="' + _orgpEsc(ctx ? (ctx.ctx_key || '') : '') + '" placeholder="' +
-    _orgpEsc(I18N.t('organizations.context.key_placeholder')) + '" style="' + inputStyle + 'margin-bottom:10px">' +
-    '<label style="display:block;font-size:12px;color:var(--t2);margin-bottom:5px">' + I18N.t('organizations.context.title_label') + '</label>' +
+    _orgpEsc(_orgSafeT('organizations.context.key_placeholder')) + '" style="' + inputStyle + 'margin-bottom:10px">' +
+    '<label style="display:block;font-size:12px;color:var(--t2);margin-bottom:5px">' + _orgSafeT('organizations.context.title_label') + '</label>' +
     '<input id="orgCtxTitle" type="text" value="' + _orgpEsc(ctx ? (ctx.title || '') : '') + '" style="' + inputStyle + 'margin-bottom:10px">' +
-    '<label style="display:block;font-size:12px;color:var(--t2);margin-bottom:5px">' + I18N.t('organizations.context.content_label') + '</label>' +
+    '<label style="display:block;font-size:12px;color:var(--t2);margin-bottom:5px">' + _orgSafeT('organizations.context.content_label') + '</label>' +
     '<textarea id="orgCtxContent" rows="8" oninput="_orgUpdateContentSize(\'orgCtxContent\',\'orgCtxSize\')" style="' + inputStyle + 'resize:vertical;margin-bottom:4px">' +
     _orgpEsc(ctx ? (ctx.content || '') : '') + '</textarea>' +
     '<div id="orgCtxSize" style="font-size:11px;color:var(--t3);margin-bottom:10px"></div>' +
     '<div style="display:flex;gap:10px;margin-bottom:10px">' +
     '<div style="flex:1"><label style="display:block;font-size:12px;color:var(--t2);margin-bottom:5px">' +
-    I18N.t('organizations.context.owner_label') + '</label>' +
+    _orgSafeT('organizations.context.owner_label') + '</label>' +
     '<select id="orgCtxOwner" style="' + inputStyle + '">' + _orgMemberOptions(ctx ? ctx.owner_id : 0) + '</select></div>' +
     '<div style="flex:1"><label style="display:block;font-size:12px;color:var(--t2);margin-bottom:5px">' +
-    I18N.t('organizations.context.valid_until_label') + '</label>' +
+    _orgSafeT('organizations.context.valid_until_label') + '</label>' +
     '<input id="orgCtxValidUntil" type="date" value="' + _orgpEsc(String((ctx && ctx.valid_until) || '').slice(0, 10)) + '" style="' + inputStyle + '"></div>' +
     '</div>' +
     '<div style="display:flex;justify-content:flex-end;gap:8px">' +
     '<button onclick="document.getElementById(\'orgContextEditorOverlay\').remove()" style="padding:8px 14px;border:1px solid var(--b);border-radius:8px;background:var(--c);color:var(--t1);cursor:pointer;font-size:12px">' +
-    I18N.t('common.cancel') + '</button>' +
+    _orgSafeT('common.cancel') + '</button>' +
     '<button id="orgCtxSave" onclick="_orgSaveContext(' + (isEdit ? "'" + String(ctx.id || '') + "'" : "''") + ')" style="padding:8px 14px;border:none;border-radius:8px;background:var(--a);color:#fff;cursor:pointer;font-size:12px">' +
-    I18N.t(isEdit ? 'organizations.context.save' : 'organizations.context.create_confirm') + '</button></div>',
+    _orgSafeT(isEdit ? 'organizations.context.save' : 'organizations.context.create_confirm') + '</button></div>',
     {width: 640});
   _orgUpdateContentSize('orgCtxContent', 'orgCtxSize');
   _orgOnContextKindChange();
@@ -735,7 +746,7 @@ function _orgOnContextKindChange() {
 function _orgSaveContext(ctxId) {
   var org = _orgWorkbench.org || {};
   if (!_orgCanEditContent(org)) {
-    app.showToast(I18N.t('organizations.context.readonly'));
+    app.showToast(_orgSafeT('organizations.context.readonly'));
     return;
   }
   function value(id) {
@@ -744,10 +755,10 @@ function _orgSaveContext(ctxId) {
   }
   var title = value('orgCtxTitle');
   var content = document.getElementById('orgCtxContent') ? document.getElementById('orgCtxContent').value : '';
-  if (!title) { app.showToast(I18N.t('organizations.context.title_required')); return; }
-  if (!content.trim()) { app.showToast(I18N.t('organizations.context.content_required')); return; }
+  if (!title) { app.showToast(_orgSafeT('organizations.context.title_required')); return; }
+  if (!content.trim()) { app.showToast(_orgSafeT('organizations.context.content_required')); return; }
   if (_orgUtf8Bytes(content) > ORG_CONTENT_LIMIT_BYTES) {
-    app.showToast(I18N.t('organizations.errors.content_too_large'));
+    app.showToast(_orgSafeT('organizations.errors.content_too_large'));
     return;
   }
   var payload = {
@@ -762,20 +773,20 @@ function _orgSaveContext(ctxId) {
     payload.key = value('orgCtxKey') || '';
   }
   var button = document.getElementById('orgCtxSave');
-  if (button) { button.disabled = true; button.textContent = I18N.t('organizations.context.saving'); }
+  if (button) { button.disabled = true; button.textContent = _orgSafeT('organizations.context.saving'); }
   var request = editId
     ? API.orgContext.update(org.id, editId, payload)
     : API.orgContext.create(org.id, payload);
   request.then(function() {
     var overlay = document.getElementById('orgContextEditorOverlay');
     if (overlay) overlay.remove();
-    app.showToast(I18N.t('organizations.context.save_success'));
+    app.showToast(_orgSafeT('organizations.context.save_success'));
     _orgReloadContexts().then(_renderContentTab);
   }).catch(function(e) {
     app.showToast(_orgErrorText(e));
     if (button) {
       button.disabled = false;
-      button.textContent = I18N.t(editId ? 'organizations.context.save' : 'organizations.context.create_confirm');
+      button.textContent = _orgSafeT(editId ? 'organizations.context.save' : 'organizations.context.create_confirm');
     }
   });
 }
@@ -784,40 +795,40 @@ function _orgConfirmPublishContext(ctxId) {
   var org = _orgWorkbench.org || {};
   var ctx = _orgFindContext(ctxId);
   if (!ctx || !_orgCanPublish(org)) {
-    app.showToast(I18N.t('organizations.context.readonly'));
+    app.showToast(_orgSafeT('organizations.context.readonly'));
     return;
   }
-  app.showConfirm(I18N.t('organizations.context.publish_confirm', {title: _orgpEsc(ctx.title || '')}), function() {
+  app.showConfirm(_orgSafeT('organizations.context.publish_confirm', {title: _orgpEsc(ctx.title || '')}), function() {
     API.orgContext.publish(org.id, String(ctxId)).then(function() {
-      app.showToast(I18N.t('organizations.context.publish_success'));
+      app.showToast(_orgSafeT('organizations.context.publish_success'));
       _orgReloadContexts().then(_renderContentTab);
     }).catch(function(e) {
       app.showToast(_orgErrorText(e));
     });
-  }, {confirmText: I18N.t('organizations.context.publish')});
+  }, {confirmText: _orgSafeT('organizations.context.publish')});
 }
 
 function _orgConfirmDeprecateContext(ctxId) {
   var org = _orgWorkbench.org || {};
   var ctx = _orgFindContext(ctxId);
   if (!ctx || !_orgCanPublish(org)) {
-    app.showToast(I18N.t('organizations.context.readonly'));
+    app.showToast(_orgSafeT('organizations.context.readonly'));
     return;
   }
-  app.showConfirm(I18N.t('organizations.context.deprecate_confirm', {title: _orgpEsc(ctx.title || '')}), function() {
+  app.showConfirm(_orgSafeT('organizations.context.deprecate_confirm', {title: _orgpEsc(ctx.title || '')}), function() {
     API.orgContext.deprecate(org.id, String(ctxId)).then(function() {
-      app.showToast(I18N.t('organizations.context.deprecate_success'));
+      app.showToast(_orgSafeT('organizations.context.deprecate_success'));
       _orgReloadContexts().then(_renderContentTab);
     }).catch(function(e) {
       app.showToast(_orgErrorText(e));
     });
-  }, {danger: true, confirmText: I18N.t('organizations.context.deprecate')});
+  }, {danger: true, confirmText: _orgSafeT('organizations.context.deprecate')});
 }
 
 function _orgOpenKnowledgeEditor(knowledgeId) {
   var org = _orgWorkbench.org || {};
   if (!_orgCanEditContent(org)) {
-    app.showToast(I18N.t('organizations.knowledge.readonly'));
+    app.showToast(_orgSafeT('organizations.knowledge.readonly'));
     return;
   }
   var item = knowledgeId ? _orgFindKnowledge(knowledgeId) : null;
@@ -825,41 +836,41 @@ function _orgOpenKnowledgeEditor(knowledgeId) {
   var inputStyle = 'width:100%;padding:8px 10px;border:1px solid var(--b);border-radius:8px;background:var(--c);color:var(--t1);font-size:12px;box-sizing:border-box';
   _orgModal('orgKnowledgeEditorOverlay',
     '<div style="font-size:15px;font-weight:600;color:var(--t1);margin-bottom:14px">' +
-    I18N.t(isEdit ? 'organizations.knowledge.edit_title' : 'organizations.knowledge.create_title') + '</div>' +
-    '<label style="display:block;font-size:12px;color:var(--t2);margin-bottom:5px">' + I18N.t('organizations.knowledge.name_label') + '</label>' +
+    _orgSafeT(isEdit ? 'organizations.knowledge.edit_title' : 'organizations.knowledge.create_title') + '</div>' +
+    '<label style="display:block;font-size:12px;color:var(--t2);margin-bottom:5px">' + _orgSafeT('organizations.knowledge.name_label') + '</label>' +
     '<input id="orgKnName" type="text" value="' + _orgpEsc(item ? (item.name || '') : '') + '" style="' + inputStyle + 'margin-bottom:10px">' +
-    '<label style="display:block;font-size:12px;color:var(--t2);margin-bottom:5px">' + I18N.t('organizations.knowledge.description_label') + '</label>' +
+    '<label style="display:block;font-size:12px;color:var(--t2);margin-bottom:5px">' + _orgSafeT('organizations.knowledge.description_label') + '</label>' +
     '<input id="orgKnDescription" type="text" value="' + _orgpEsc(item ? (item.description || '') : '') + '" style="' + inputStyle + 'margin-bottom:10px">' +
-    '<label style="display:block;font-size:12px;color:var(--t2);margin-bottom:5px">' + I18N.t('organizations.knowledge.content_label') + '</label>' +
+    '<label style="display:block;font-size:12px;color:var(--t2);margin-bottom:5px">' + _orgSafeT('organizations.knowledge.content_label') + '</label>' +
     '<textarea id="orgKnContent" rows="7" oninput="_orgUpdateContentSize(\'orgKnContent\',\'orgKnSize\')" style="' + inputStyle + 'resize:vertical;margin-bottom:4px">' +
     _orgpEsc(item ? (item.content || '') : '') + '</textarea>' +
     '<div id="orgKnSize" style="font-size:11px;color:var(--t3);margin-bottom:10px"></div>' +
     '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px">' +
     '<div style="flex:1;min-width:140px"><label style="display:block;font-size:12px;color:var(--t2);margin-bottom:5px">' +
-    I18N.t('organizations.knowledge.kind_label') + '</label>' +
+    _orgSafeT('organizations.knowledge.kind_label') + '</label>' +
     '<input id="orgKnKind" type="text" value="' + _orgpEsc(item ? (item.kind || '') : '') + '"' +
-    (isEdit ? ' disabled title="' + _orgpEsc(I18N.t('organizations.knowledge.kind_label')) + '"' : '') +
+    (isEdit ? ' disabled title="' + _orgpEsc(_orgSafeT('organizations.knowledge.kind_label')) + '"' : '') +
     ' style="' + inputStyle + '"></div>' +
     '<div style="flex:1;min-width:140px"><label style="display:block;font-size:12px;color:var(--t2);margin-bottom:5px">' +
-    I18N.t('organizations.knowledge.applies_to_label') + '</label>' +
+    _orgSafeT('organizations.knowledge.applies_to_label') + '</label>' +
     '<input id="orgKnAppliesTo" type="text" value="' + _orgpEsc(item ? (item.applies_to || '') : '') + '" style="' + inputStyle + '"></div>' +
     '</div>' +
-    '<label style="display:block;font-size:12px;color:var(--t2);margin-bottom:5px">' + I18N.t('organizations.knowledge.tags_label') + '</label>' +
+    '<label style="display:block;font-size:12px;color:var(--t2);margin-bottom:5px">' + _orgSafeT('organizations.knowledge.tags_label') + '</label>' +
     '<input id="orgKnTags" type="text" value="' + _orgpEsc(item ? (item.tags || []).join(', ') : '') + '" placeholder="' +
-    _orgpEsc(I18N.t('organizations.knowledge.tags_placeholder')) + '" style="' + inputStyle + 'margin-bottom:10px">' +
+    _orgpEsc(_orgSafeT('organizations.knowledge.tags_placeholder')) + '" style="' + inputStyle + 'margin-bottom:10px">' +
     '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px">' +
     '<div style="flex:1;min-width:140px"><label style="display:block;font-size:12px;color:var(--t2);margin-bottom:5px">' +
-    I18N.t('organizations.knowledge.valid_until_label') + '</label>' +
+    _orgSafeT('organizations.knowledge.valid_until_label') + '</label>' +
     '<input id="orgKnValidUntil" type="date" value="' + _orgpEsc(String((item && item.valid_until) || '').slice(0, 10)) + '" style="' + inputStyle + '"></div>' +
     '<div style="flex:1;min-width:140px"><label style="display:block;font-size:12px;color:var(--t2);margin-bottom:5px">' +
-    I18N.t('organizations.knowledge.review_interval_label') + '</label>' +
+    _orgSafeT('organizations.knowledge.review_interval_label') + '</label>' +
     '<input id="orgKnReviewInterval" type="number" min="0" value="' + Number((item && item.review_interval_days) || 0) + '" style="' + inputStyle + '"></div>' +
     '</div>' +
     '<div style="display:flex;justify-content:flex-end;gap:8px">' +
     '<button onclick="document.getElementById(\'orgKnowledgeEditorOverlay\').remove()" style="padding:8px 14px;border:1px solid var(--b);border-radius:8px;background:var(--c);color:var(--t1);cursor:pointer;font-size:12px">' +
-    I18N.t('common.cancel') + '</button>' +
+    _orgSafeT('common.cancel') + '</button>' +
     '<button id="orgKnSave" onclick="_orgSaveKnowledge(' + (isEdit ? Number(item.id) : 0) + ')" style="padding:8px 14px;border:none;border-radius:8px;background:var(--a);color:#fff;cursor:pointer;font-size:12px">' +
-    I18N.t(isEdit ? 'common.save' : 'organizations.knowledge.create') + '</button></div>',
+    _orgSafeT(isEdit ? 'common.save' : 'organizations.knowledge.create') + '</button></div>',
     {width: 640});
   _orgUpdateContentSize('orgKnContent', 'orgKnSize');
 }
@@ -867,7 +878,7 @@ function _orgOpenKnowledgeEditor(knowledgeId) {
 function _orgSaveKnowledge(knowledgeId) {
   var org = _orgWorkbench.org || {};
   if (!_orgCanEditContent(org)) {
-    app.showToast(I18N.t('organizations.knowledge.readonly'));
+    app.showToast(_orgSafeT('organizations.knowledge.readonly'));
     return;
   }
   function value(id) {
@@ -877,10 +888,10 @@ function _orgSaveKnowledge(knowledgeId) {
   var contentEl = document.getElementById('orgKnContent');
   var content = contentEl ? contentEl.value : '';
   var name = value('orgKnName');
-  if (!name) { app.showToast(I18N.t('organizations.knowledge.name_required')); return; }
-  if (!content.trim()) { app.showToast(I18N.t('organizations.knowledge.content_required')); return; }
+  if (!name) { app.showToast(_orgSafeT('organizations.knowledge.name_required')); return; }
+  if (!content.trim()) { app.showToast(_orgSafeT('organizations.knowledge.content_required')); return; }
   if (_orgUtf8Bytes(content) > ORG_CONTENT_LIMIT_BYTES) {
-    app.showToast(I18N.t('organizations.errors.content_too_large'));
+    app.showToast(_orgSafeT('organizations.errors.content_too_large'));
     return;
   }
   var tags = value('orgKnTags').split(',').map(function(tag) { return tag.trim(); }).filter(function(tag) { return !!tag; });
@@ -896,14 +907,14 @@ function _orgSaveKnowledge(knowledgeId) {
   // 后端 KnowledgeUpdateBody 不含 kind（类型不可变更），仅创建时提交
   if (!Number(knowledgeId || 0)) payload.kind = value('orgKnKind');
   var button = document.getElementById('orgKnSave');
-  if (button) { button.disabled = true; button.textContent = I18N.t('organizations.context.saving'); }
+  if (button) { button.disabled = true; button.textContent = _orgSafeT('organizations.context.saving'); }
   var request = Number(knowledgeId || 0)
     ? API.orgKnowledge.update(org.id, Number(knowledgeId), payload)
     : API.orgKnowledge.create(org.id, payload);
   request.then(function() {
     var overlay = document.getElementById('orgKnowledgeEditorOverlay');
     if (overlay) overlay.remove();
-    app.showToast(I18N.t('organizations.knowledge.save_success'));
+    app.showToast(_orgSafeT('organizations.knowledge.save_success'));
     var cached = _orgWorkbench.knowledgeContentCache || {};
     if (Number(knowledgeId || 0)) delete cached[Number(knowledgeId)];
     _orgReloadKnowledge();
@@ -911,7 +922,7 @@ function _orgSaveKnowledge(knowledgeId) {
     app.showToast(_orgErrorText(e));
     if (button) {
       button.disabled = false;
-      button.textContent = I18N.t(Number(knowledgeId || 0) ? 'common.save' : 'organizations.knowledge.create');
+      button.textContent = _orgSafeT(Number(knowledgeId || 0) ? 'common.save' : 'organizations.knowledge.create');
     }
   });
 }
@@ -920,57 +931,57 @@ function _orgConfirmPublishKnowledge(knowledgeId) {
   var org = _orgWorkbench.org || {};
   var item = _orgFindKnowledge(knowledgeId);
   if (!item || !_orgCanPublish(org)) {
-    app.showToast(I18N.t('organizations.knowledge.readonly'));
+    app.showToast(_orgSafeT('organizations.knowledge.readonly'));
     return;
   }
-  app.showConfirm(I18N.t('organizations.knowledge.publish_confirm', {name: _orgpEsc(item.name || '')}), function() {
+  app.showConfirm(_orgSafeT('organizations.knowledge.publish_confirm', {name: _orgpEsc(item.name || '')}), function() {
     API.orgKnowledge.publish(org.id, Number(knowledgeId)).then(function() {
-      app.showToast(I18N.t('organizations.knowledge.publish_success'));
+      app.showToast(_orgSafeT('organizations.knowledge.publish_success'));
       _orgReloadKnowledge();
     }).catch(function(e) {
       app.showToast(_orgErrorText(e));
     });
-  }, {confirmText: I18N.t('organizations.knowledge.publish')});
+  }, {confirmText: _orgSafeT('organizations.knowledge.publish')});
 }
 
 function _orgConfirmDeprecateKnowledge(knowledgeId) {
   var org = _orgWorkbench.org || {};
   var item = _orgFindKnowledge(knowledgeId);
   if (!item || !_orgCanPublish(org)) {
-    app.showToast(I18N.t('organizations.knowledge.readonly'));
+    app.showToast(_orgSafeT('organizations.knowledge.readonly'));
     return;
   }
-  app.showConfirm(I18N.t('organizations.knowledge.deprecate_confirm', {name: _orgpEsc(item.name || '')}), function() {
+  app.showConfirm(_orgSafeT('organizations.knowledge.deprecate_confirm', {name: _orgpEsc(item.name || '')}), function() {
     API.orgKnowledge.deprecate(org.id, Number(knowledgeId)).then(function() {
-      app.showToast(I18N.t('organizations.knowledge.deprecate_success'));
+      app.showToast(_orgSafeT('organizations.knowledge.deprecate_success'));
       _orgReloadKnowledge();
     }).catch(function(e) {
       app.showToast(_orgErrorText(e));
     });
-  }, {danger: true, confirmText: I18N.t('organizations.knowledge.deprecate')});
+  }, {danger: true, confirmText: _orgSafeT('organizations.knowledge.deprecate')});
 }
 
 function _orgConfirmArchiveKnowledge(knowledgeId) {
   var org = _orgWorkbench.org || {};
   var item = _orgFindKnowledge(knowledgeId);
   if (!item || !_orgCanPublish(org)) {
-    app.showToast(I18N.t('organizations.knowledge.readonly'));
+    app.showToast(_orgSafeT('organizations.knowledge.readonly'));
     return;
   }
-  app.showConfirm(I18N.t('organizations.knowledge.archive_confirm', {name: _orgpEsc(item.name || '')}), function() {
+  app.showConfirm(_orgSafeT('organizations.knowledge.archive_confirm', {name: _orgpEsc(item.name || '')}), function() {
     API.orgKnowledge.archive(org.id, Number(knowledgeId)).then(function() {
-      app.showToast(I18N.t('organizations.knowledge.archive_success'));
+      app.showToast(_orgSafeT('organizations.knowledge.archive_success'));
       _orgReloadKnowledge();
     }).catch(function(e) {
       app.showToast(_orgErrorText(e));
     });
-  }, {danger: true, confirmText: I18N.t('organizations.knowledge.archive')});
+  }, {danger: true, confirmText: _orgSafeT('organizations.knowledge.archive')});
 }
 
 function _orgOpenSettings() {
   var org = _orgWorkbench.org || {};
   if (!_orgCanWrite(org.role)) {
-    app.showToast(I18N.t("organizations.workbench.readonly"));
+    app.showToast(_orgSafeT("organizations.workbench.readonly"));
     return;
   }
   // 编辑组织入口收敛在组织详情页（Vue organizations 视图），这里直接跳当前组织详情
@@ -980,17 +991,17 @@ function _orgOpenSettings() {
 function _orgRetryProvision() {
   var org = _orgWorkbench.org || {};
   if (!_orgCanWrite(org.role)) {
-    app.showToast(I18N.t("organizations.workbench.readonly"));
+    app.showToast(_orgSafeT("organizations.workbench.readonly"));
     return;
   }
   var btn = document.getElementById('orgProvisionRetry');
-  if (btn) { btn.disabled = true; btn.textContent = I18N.t("organizations.workbench.provision.retrying"); }
+  if (btn) { btn.disabled = true; btn.textContent = _orgSafeT("organizations.workbench.provision.retrying"); }
   API.post('/orgs/' + org.id + '/provision/retry', {}).then(function() {
-    app.showToast(I18N.t("organizations.workbench.provision.retry_started"));
+    app.showToast(_orgSafeT("organizations.workbench.provision.retry_started"));
     _orgpLoadBase(org.id);
   }).catch(function(e) {
     app.showToast(_orgErrorText(e));
-    if (btn) { btn.disabled = false; btn.textContent = I18N.t("organizations.workbench.provision.retry"); }
+    if (btn) { btn.disabled = false; btn.textContent = _orgSafeT("organizations.workbench.provision.retry"); }
   });
 }
 
@@ -1009,9 +1020,9 @@ function _orgCopy(field) {
       document.execCommand('copy');
       input.remove();
     }
-    app.showToast(I18N.t("organizations.workbench.copied"));
+    app.showToast(_orgSafeT("organizations.workbench.copied"));
   } catch (e) {
-    app.showToast(I18N.t("organizations.workbench.copy_failed"));
+    app.showToast(_orgSafeT("organizations.workbench.copy_failed"));
   }
 }
 
@@ -1040,12 +1051,12 @@ function _orgRepoPanel() {
   var org = _orgWorkbench.org || {};
   var canWrite = _orgCanWrite(org.role);
   var html = '<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:12px;flex-wrap:wrap">' +
-    '<div><div style="font-size:15px;font-weight:600;color:var(--t1)">' + I18N.t("organizations.workbench.repos.title") + '</div>' +
-    '<div style="font-size:12px;color:var(--t3);margin-top:3px">' + I18N.t("organizations.workbench.repos.subtitle") + '</div></div>';
+    '<div><div style="font-size:15px;font-weight:600;color:var(--t1)">' + _orgSafeT("organizations.workbench.repos.title") + '</div>' +
+    '<div style="font-size:12px;color:var(--t3);margin-top:3px">' + _orgSafeT("organizations.workbench.repos.subtitle") + '</div></div>';
   if (canWrite) {
     var orgId = String(org.id == null ? '' : org.id);
     html += '<div style="display:flex;gap:8px;align-items:center">' +
-      '<button id="orgBindRepoBtn" onclick="_showOrgRepoPicker(\'' + orgId + '\', function(){ _orgpLoadRepos(); })" style="padding:8px 14px;border:none;border-radius:8px;background:var(--a);color:#fff;cursor:pointer;font-size:12px">＋ ' + I18N.t("organizations.workbench.repos.picker_add") + '</button>' +
+      '<button id="orgBindRepoBtn" onclick="_showOrgRepoPicker(\'' + orgId + '\', function(){ _orgpLoadRepos(); })" style="padding:8px 14px;border:none;border-radius:8px;background:var(--a);color:#fff;cursor:pointer;font-size:12px">＋ ' + _orgSafeT("organizations.workbench.repos.picker_add") + '</button>' +
       '</div>';
   }
   html += '</div><div id="orgRepoList"></div>';
@@ -1062,7 +1073,7 @@ function _orgpLoadRepos() {
     var list = document.getElementById('orgRepoList');
     if (!list) return;
     if (!repos.length) {
-      list.innerHTML = '<div style="border:1px dashed var(--b);border-radius:12px;padding:34px;text-align:center;color:var(--t3)">' + I18N.t("organizations.workbench.repos.empty") + '</div>';
+      list.innerHTML = '<div style="border:1px dashed var(--b);border-radius:12px;padding:34px;text-align:center;color:var(--t3)">' + _orgSafeT("organizations.workbench.repos.empty") + '</div>';
       return;
     }
     list.innerHTML = repos.map(function(repo, idx) {
@@ -1071,20 +1082,20 @@ function _orgpLoadRepos() {
       if (_orgCanWrite(org.role)) {
         if (!protectedRepo) {
           actions = '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
-            '<button onclick="_orgOpenTransferDialog(' + idx + ')" style="padding:5px 9px;border:1px solid var(--b);border-radius:7px;background:var(--c);color:var(--a);cursor:pointer;font-size:11px">' + I18N.t("organizations.workbench.repos.transfer") + '</button>' +
-            '<button onclick="_orgUnbindRepo(' + idx + ')" style="padding:5px 9px;border:1px solid var(--r);border-radius:7px;background:transparent;color:var(--r);cursor:pointer;font-size:11px">' + I18N.t("organizations.workbench.repos.unbind") + '</button></div>';
+            '<button onclick="_orgOpenTransferDialog(' + idx + ')" style="padding:5px 9px;border:1px solid var(--b);border-radius:7px;background:var(--c);color:var(--a);cursor:pointer;font-size:11px">' + _orgSafeT("organizations.workbench.repos.transfer") + '</button>' +
+            '<button onclick="_orgUnbindRepo(' + idx + ')" style="padding:5px 9px;border:1px solid var(--r);border-radius:7px;background:transparent;color:var(--r);cursor:pointer;font-size:11px">' + _orgSafeT("organizations.workbench.repos.unbind") + '</button></div>';
         } else {
-          actions = '<span title="' + _orgpEsc(I18N.t("organizations.workbench.repos.protected_hint")) + '" style="font-size:11px;color:var(--t3)">' + I18N.t("organizations.workbench.repos.protected") + '</span>';
+          actions = '<span title="' + _orgpEsc(_orgSafeT("organizations.workbench.repos.protected_hint")) + '" style="font-size:11px;color:var(--t3)">' + _orgSafeT("organizations.workbench.repos.protected") + '</span>';
         }
       } else {
-        actions = '<span style="font-size:11px;color:var(--t3)">' + I18N.t("organizations.workbench.readonly") + '</span>';
+        actions = '<span style="font-size:11px;color:var(--t3)">' + _orgSafeT("organizations.workbench.readonly") + '</span>';
       }
       return '<div style="border:1px solid var(--b);border-radius:12px;padding:14px;margin-bottom:10px;display:flex;align-items:center;gap:12px;justify-content:space-between;flex-wrap:wrap">' +
         '<div style="min-width:0;flex:1">' +
         '<div style="font-size:13px;font-weight:600;color:var(--t1);word-break:break-word">' + _orgpEsc(repo.full_name || _orgRepoParts(repo.repo_key).full || repo.repo_key || '') +
-        (repo.is_org_repo ? ' <span style="font-size:10px;padding:2px 6px;border-radius:999px;background:#e8f1ff;color:#1d5fb8">' + I18N.t("organizations.workbench.repos.org_repo") + '</span>' : '') + '</div>' +
+        (repo.is_org_repo ? ' <span style="font-size:10px;padding:2px 6px;border-radius:999px;background:#e8f1ff;color:#1d5fb8">' + _orgSafeT("organizations.workbench.repos.org_repo") + '</span>' : '') + '</div>' +
         '<div style="font-size:11px;color:var(--t3);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;margin-top:3px;word-break:break-all">' + _orgpEsc(repo.repo_key || '') + '</div>' +
-        '<div style="font-size:11px;color:var(--t3);margin-top:4px">' + I18N.t("organizations.workbench.repos.linked_at") + ': ' + _orgpEsc(repo.linked_at || '—') + '</div>' +
+        '<div style="font-size:11px;color:var(--t3);margin-top:4px">' + _orgSafeT("organizations.workbench.repos.linked_at") + ': ' + _orgpEsc(repo.linked_at || '—') + '</div>' +
         '</div>' + actions + '</div>';
     }).join('');
   }).catch(function(e) {
@@ -1099,17 +1110,17 @@ function _orgBindRepo() {
   var btn = document.getElementById('orgBindRepoBtn');
   var repoKey = input ? input.value.trim() : '';
   if (!repoKey) {
-    app.showToast(I18N.t("organizations.workbench.repos.bind_required"));
+    app.showToast(_orgSafeT("organizations.workbench.repos.bind_required"));
     return;
   }
-  if (btn) { btn.disabled = true; btn.textContent = I18N.t("organizations.workbench.repos.binding"); }
+  if (btn) { btn.disabled = true; btn.textContent = _orgSafeT("organizations.workbench.repos.binding"); }
   var request = API.orgRepos ? API.orgRepos.bind(org.id, repoKey) : API.post('/orgs/' + org.id + '/repos', {repo_key: repoKey});
   request.then(function() {
-    app.showToast(I18N.t("organizations.workbench.repos.bind_success"));
+    app.showToast(_orgSafeT("organizations.workbench.repos.bind_success"));
     _orgpLoadRepos();
   }).catch(function(e) {
     app.showToast(_orgErrorText(e));
-    if (btn) { btn.disabled = false; btn.textContent = I18N.t("organizations.workbench.repos.bind"); }
+    if (btn) { btn.disabled = false; btn.textContent = _orgSafeT("organizations.workbench.repos.bind"); }
   });
 }
 
@@ -1118,19 +1129,19 @@ function _orgUnbindRepo(index) {
   var repo = _orgWorkbench.repos[index];
   if (!repo) return;
   if (!_orgCanWrite(org.role)) {
-    app.showToast(I18N.t("organizations.workbench.readonly"));
+    app.showToast(_orgSafeT("organizations.workbench.readonly"));
     return;
   }
   var fullName = repo.full_name || _orgRepoParts(repo.repo_key).full || repo.repo_key;
-  app.showConfirm(I18N.t("organizations.workbench.repos.unbind_confirm", {name: _orgpEsc(fullName)}), function() {
+  app.showConfirm(_orgSafeT("organizations.workbench.repos.unbind_confirm", {name: _orgpEsc(fullName)}), function() {
     var request = API.orgRepos ? API.orgRepos.unbind(org.id, repo.repo_key) : API.del('/orgs/' + org.id + '/repos/' + encodeURIComponent(repo.repo_key) + '?confirm=true');
     request.then(function() {
-      app.showToast(I18N.t("organizations.workbench.repos.unbind_success"));
+      app.showToast(_orgSafeT("organizations.workbench.repos.unbind_success"));
       _orgpLoadRepos();
     }).catch(function(e) {
       app.showToast(_orgErrorText(e));
     });
-  }, {danger: true, confirmText: I18N.t("organizations.workbench.repos.unbind")});
+  }, {danger: true, confirmText: _orgSafeT("organizations.workbench.repos.unbind")});
 }
 
 function _orgOpenTransferDialog(index) {
@@ -1143,22 +1154,22 @@ function _orgOpenTransferDialog(index) {
       return !item.is_personal && String(item.id) !== String(org.id) && _orgCanWrite(item.role);
     });
     if (!candidates.length) {
-      app.showToast(I18N.t("organizations.workbench.repos.no_transfer_target"));
+      app.showToast(_orgSafeT("organizations.workbench.repos.no_transfer_target"));
       return;
     }
     var overlay = document.createElement('div');
     overlay.id = 'orgTransferOverlay';
     overlay.style.cssText = 'position:fixed;inset:0;z-index:1002;background:rgba(0,0,0,.35);display:flex;align-items:center;justify-content:center;padding:20px';
     overlay.innerHTML = '<div style="width:420px;max-width:94vw;background:var(--c);border-radius:12px;padding:20px;box-shadow:0 12px 40px rgba(0,0,0,.16)">' +
-      '<div style="font-size:15px;font-weight:600;color:var(--t1);margin-bottom:8px">' + I18N.t("organizations.workbench.repos.transfer_title") + '</div>' +
+      '<div style="font-size:15px;font-weight:600;color:var(--t1);margin-bottom:8px">' + _orgSafeT("organizations.workbench.repos.transfer_title") + '</div>' +
       '<div style="font-size:12px;color:var(--t3);margin-bottom:12px;word-break:break-all">' + _orgpEsc(repo.full_name || repo.repo_key || '') + '</div>' +
       '<select id="orgTransferTarget" style="width:100%;padding:9px 10px;border:1px solid var(--b);border-radius:8px;background:var(--c);color:var(--t1);font-size:13px;box-sizing:border-box">' +
       candidates.map(function(item) {
         return '<option value="' + Number(item.id || 0) + '">' + _orgpEsc(item.name || item.slug || item.id) + '</option>';
       }).join('') + '</select>' +
       '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px">' +
-      '<button id="orgTransferCancel" style="padding:8px 14px;border:1px solid var(--b);border-radius:8px;background:var(--c);color:var(--t1);cursor:pointer;font-size:12px">' + I18N.t("common.cancel") + '</button>' +
-      '<button id="orgTransferNext" style="padding:8px 14px;border:none;border-radius:8px;background:var(--a);color:#fff;cursor:pointer;font-size:12px">' + I18N.t("organizations.workbench.repos.transfer_next") + '</button>' +
+      '<button id="orgTransferCancel" style="padding:8px 14px;border:1px solid var(--b);border-radius:8px;background:var(--c);color:var(--t1);cursor:pointer;font-size:12px">' + _orgSafeT("common.cancel") + '</button>' +
+      '<button id="orgTransferNext" style="padding:8px 14px;border:none;border-radius:8px;background:var(--a);color:#fff;cursor:pointer;font-size:12px">' + _orgSafeT("organizations.workbench.repos.transfer_next") + '</button>' +
       '</div></div>';
     document.body.appendChild(overlay);
     document.getElementById('orgTransferCancel').onclick = function() { overlay.remove(); };
@@ -1175,29 +1186,29 @@ function _orgConfirmTransfer() {
   var select = document.getElementById('orgTransferTarget');
   var targetOrgId = select ? Number(select.value || 0) : 0;
   if (!repo || !targetOrgId) {
-    app.showToast(I18N.t("organizations.workbench.repos.transfer_target_required"));
+    app.showToast(_orgSafeT("organizations.workbench.repos.transfer_target_required"));
     return;
   }
   var fullName = repo.full_name || _orgRepoParts(repo.repo_key).full || repo.repo_key;
   var overlay = document.getElementById('orgTransferOverlay');
   if (overlay) overlay.remove();
-  app.showConfirm(I18N.t("organizations.workbench.repos.transfer_confirm", {name: _orgpEsc(fullName)}), function() {
+  app.showConfirm(_orgSafeT("organizations.workbench.repos.transfer_confirm", {name: _orgpEsc(fullName)}), function() {
     var request = API.orgRepos ? API.orgRepos.transfer(org.id, repo.repo_key, targetOrgId) :
       API.post('/orgs/' + org.id + '/repos/' + encodeURIComponent(repo.repo_key) + '/transfer', {target_org_id: targetOrgId});
     request.then(function() {
-      app.showToast(I18N.t("organizations.workbench.repos.transfer_success"));
+      app.showToast(_orgSafeT("organizations.workbench.repos.transfer_success"));
       _orgpLoadRepos();
     }).catch(function(e) {
       app.showToast(_orgErrorText(e));
     });
-  }, {danger: true, confirmText: I18N.t("organizations.workbench.repos.transfer")});
+  }, {danger: true, confirmText: _orgSafeT("organizations.workbench.repos.transfer")});
 }
 
 function _loadOrgDemands() {
   var org = _orgWorkbench.org || {};
   var parts = _orgRepoParts(org.org_repo_key || '');
   if (!parts.owner || !parts.name) {
-    _orgPanel('<div style="border:1px dashed var(--b);border-radius:12px;padding:34px;text-align:center;color:var(--t3)">' + I18N.t("organizations.workbench.demands.no_org_repo") + '</div>');
+    _orgPanel('<div style="border:1px dashed var(--b);border-radius:12px;padding:34px;text-align:center;color:var(--t3)">' + _orgSafeT("organizations.workbench.demands.no_org_repo") + '</div>');
     return;
   }
   var reposPromise = _orgWorkbench.repos.length
@@ -1248,23 +1259,23 @@ function _orgDemandProgress(issue) {
   if (String(issue.status) === 'cancelled') { intakeState = dispatchState = aggState = 'failed'; }
   function dot(state, label) {
     var color = state === 'done' ? 'var(--g,#34c759)' : state === 'running' ? 'var(--a)' : state === 'failed' ? 'var(--r)' : 'var(--t3)';
-    var text = state === 'done' ? I18N.t("organizations.workbench.progress.done")
-      : state === 'running' ? I18N.t("organizations.workbench.progress.running")
-      : state === 'failed' ? I18N.t("organizations.workbench.progress.failed")
-      : I18N.t("organizations.workbench.progress.waiting");
+    var text = state === 'done' ? _orgSafeT("organizations.workbench.progress.done")
+      : state === 'running' ? _orgSafeT("organizations.workbench.progress.running")
+      : state === 'failed' ? _orgSafeT("organizations.workbench.progress.failed")
+      : _orgSafeT("organizations.workbench.progress.waiting");
     return '<span style="display:inline-flex;align-items:center;gap:5px;font-size:11px;color:' + color + '">' +
       '<span style="width:8px;height:8px;border-radius:50%;background:' + color + ';display:inline-block"></span>' +
       label + ' · ' + text + '</span>';
   }
   var arrow = '<span style="color:var(--t3);font-size:11px">→</span>';
   var count = mine.length
-    ? I18N.t("organizations.workbench.progress.dispatches", {n: mine.length}) +
+    ? _orgSafeT("organizations.workbench.progress.dispatches", {n: mine.length}) +
       (latest ? '（' + _orgpEsc(dstatus || '-') + '）' : '')
-    : I18N.t("organizations.workbench.progress.none");
+    : _orgSafeT("organizations.workbench.progress.none");
   return '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px">' +
-    dot(intakeState, I18N.t("organizations.workbench.progress.intake")) + arrow +
-    dot(dispatchState, I18N.t("organizations.workbench.progress.dispatch")) + arrow +
-    dot(aggState, I18N.t("organizations.workbench.progress.aggregate")) +
+    dot(intakeState, _orgSafeT("organizations.workbench.progress.intake")) + arrow +
+    dot(dispatchState, _orgSafeT("organizations.workbench.progress.dispatch")) + arrow +
+    dot(aggState, _orgSafeT("organizations.workbench.progress.aggregate")) +
     '<span style="font-size:11px;color:var(--t3)">· ' + count + '</span></div>';
 }
 
@@ -1273,26 +1284,26 @@ function _orgRenderDemandList() {
   var canWrite = _orgCanWrite(org.role);
   var issues = _orgWorkbench.issues || [];
   var html = '<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:12px;flex-wrap:wrap">' +
-    '<div><div style="font-size:15px;font-weight:600;color:var(--t1)">' + I18N.t("organizations.workbench.demands.title") + '</div>' +
-    '<div style="font-size:12px;color:var(--t3);margin-top:3px">' + I18N.t("organizations.workbench.demands.subtitle") + '</div></div>';
+    '<div><div style="font-size:15px;font-weight:600;color:var(--t1)">' + _orgSafeT("organizations.workbench.demands.title") + '</div>' +
+    '<div style="font-size:12px;color:var(--t3);margin-top:3px">' + _orgSafeT("organizations.workbench.demands.subtitle") + '</div></div>';
   if (canWrite) {
-    html += '<button onclick="_orgShowCreateDemandForm()" style="padding:8px 14px;border:none;border-radius:8px;background:var(--a);color:#fff;cursor:pointer;font-size:12px">' + I18N.t("organizations.workbench.demands.create") + '</button>';
+    html += '<button onclick="_orgShowCreateDemandForm()" style="padding:8px 14px;border:none;border-radius:8px;background:var(--a);color:#fff;cursor:pointer;font-size:12px">' + _orgSafeT("organizations.workbench.demands.create") + '</button>';
   }
   html += '</div>';
   if (!issues.length) {
-    html += '<div style="border:1px dashed var(--b);border-radius:12px;padding:34px;text-align:center;color:var(--t3)">' + I18N.t("organizations.workbench.demands.empty") + '</div>';
+    html += '<div style="border:1px dashed var(--b);border-radius:12px;padding:34px;text-align:center;color:var(--t3)">' + _orgSafeT("organizations.workbench.demands.empty") + '</div>';
   } else {
     html += issues.map(function(issue, idx) {
       var status = issue.status || issue.task_status || 'active';
       var action = canWrite
-        ? '<button onclick="_orgOpenDispatchWizard(' + idx + ')" style="padding:6px 11px;border:1px solid var(--b);border-radius:7px;background:var(--c);color:var(--a);cursor:pointer;font-size:11px">' + I18N.t("organizations.workbench.demands.dispatch") + '</button>'
-        : '<span style="font-size:11px;color:var(--t3)">' + I18N.t("organizations.workbench.readonly") + '</span>';
+        ? '<button onclick="_orgOpenDispatchWizard(' + idx + ')" style="padding:6px 11px;border:1px solid var(--b);border-radius:7px;background:var(--c);color:var(--a);cursor:pointer;font-size:11px">' + _orgSafeT("organizations.workbench.demands.dispatch") + '</button>'
+        : '<span style="font-size:11px;color:var(--t3)">' + _orgSafeT("organizations.workbench.readonly") + '</span>';
       var prog = _orgDemandProgress(issue);
       return '<div style="border:1px solid var(--b);border-radius:12px;padding:14px;margin-bottom:10px;display:flex;align-items:flex-start;gap:12px;justify-content:space-between;flex-wrap:wrap">' +
         '<div style="min-width:0;flex:1"><div style="font-size:13px;font-weight:600;color:var(--t1);word-break:break-word">#' + Number(issue.issue_number || 0) + ' ' + _orgpEsc(issue.title || '') + '</div>' +
         '<div style="font-size:11px;color:var(--t3);margin-top:5px">' + _orgpEsc(issue.scene_id || org.org_scene_id || '') +
-          ' · ' + I18N.t("organizations.workbench.progress.stage") + ': ' + _orgpEsc(issue.stage || issue.owner_agent || '-') +
-          ' · ' + I18N.t("organizations.workbench.progress.task") + ': ' + _orgpEsc(issue.task_status || '-') +
+          ' · ' + _orgSafeT("organizations.workbench.progress.stage") + ': ' + _orgpEsc(issue.stage || issue.owner_agent || '-') +
+          ' · ' + _orgSafeT("organizations.workbench.progress.task") + ': ' + _orgpEsc(issue.task_status || '-') +
           ' · ' + _orgStatusBadge(status) + '</div>' +
         prog + '</div>' +
         action + '</div>';
@@ -1317,19 +1328,19 @@ function _orgModal(id, html, opts) {
 function _orgShowCreateDemandForm() {
   var org = _orgWorkbench.org || {};
   if (!_orgCanWrite(org.role)) {
-    app.showToast(I18N.t("organizations.workbench.readonly"));
+    app.showToast(_orgSafeT("organizations.workbench.readonly"));
     return;
   }
   _orgModal('orgCreateDemandOverlay',
-    '<div style="font-size:15px;font-weight:600;color:var(--t1);margin-bottom:14px">' + I18N.t("organizations.workbench.demands.create_title") + '</div>' +
-    '<label style="display:block;font-size:12px;color:var(--t2);margin-bottom:5px">' + I18N.t("organizations.workbench.demands.title_label") + '</label>' +
+    '<div style="font-size:15px;font-weight:600;color:var(--t1);margin-bottom:14px">' + _orgSafeT("organizations.workbench.demands.create_title") + '</div>' +
+    '<label style="display:block;font-size:12px;color:var(--t2);margin-bottom:5px">' + _orgSafeT("organizations.workbench.demands.title_label") + '</label>' +
     '<input id="orgDemandTitle" type="text" style="width:100%;padding:9px 10px;border:1px solid var(--b);border-radius:8px;background:var(--c);color:var(--t1);font-size:13px;box-sizing:border-box;margin-bottom:12px">' +
-    '<label style="display:block;font-size:12px;color:var(--t2);margin-bottom:5px">' + I18N.t("organizations.workbench.demands.desc_label") + '</label>' +
+    '<label style="display:block;font-size:12px;color:var(--t2);margin-bottom:5px">' + _orgSafeT("organizations.workbench.demands.desc_label") + '</label>' +
     '<textarea id="orgDemandDescription" rows="5" style="width:100%;padding:9px 10px;border:1px solid var(--b);border-radius:8px;background:var(--c);color:var(--t1);font-size:13px;box-sizing:border-box;resize:vertical;margin-bottom:12px"></textarea>' +
     '<div style="font-size:11px;color:var(--t3);margin-bottom:16px">scene_id: ' + _orgpEsc(org.org_scene_id || '—') + '</div>' +
     '<div style="display:flex;justify-content:flex-end;gap:8px">' +
-    '<button onclick="document.getElementById(\'orgCreateDemandOverlay\').remove()" style="padding:8px 14px;border:1px solid var(--b);border-radius:8px;background:var(--c);color:var(--t1);cursor:pointer;font-size:12px">' + I18N.t("common.cancel") + '</button>' +
-    '<button id="orgCreateDemandBtn" onclick="_createOrgIssue()" style="padding:8px 14px;border:none;border-radius:8px;background:var(--a);color:#fff;cursor:pointer;font-size:12px">' + I18N.t("organizations.workbench.demands.create_confirm") + '</button>' +
+    '<button onclick="document.getElementById(\'orgCreateDemandOverlay\').remove()" style="padding:8px 14px;border:1px solid var(--b);border-radius:8px;background:var(--c);color:var(--t1);cursor:pointer;font-size:12px">' + _orgSafeT("common.cancel") + '</button>' +
+    '<button id="orgCreateDemandBtn" onclick="_createOrgIssue()" style="padding:8px 14px;border:none;border-radius:8px;background:var(--a);color:#fff;cursor:pointer;font-size:12px">' + _orgSafeT("organizations.workbench.demands.create_confirm") + '</button>' +
     '</div>');
 }
 
@@ -1340,16 +1351,16 @@ function _createOrgIssue() {
   var title = titleInput ? titleInput.value.trim() : '';
   var description = descInput ? descInput.value.trim() : '';
   if (!title) {
-    app.showToast(I18N.t("organizations.workbench.demands.title_required"));
+    app.showToast(_orgSafeT("organizations.workbench.demands.title_required"));
     return;
   }
   var parts = _orgRepoParts(org.org_repo_key || '');
   if (!parts.owner || !parts.name) {
-    app.showToast(I18N.t("organizations.workbench.demands.no_org_repo"));
+    app.showToast(_orgSafeT("organizations.workbench.demands.no_org_repo"));
     return;
   }
   var btn = document.getElementById('orgCreateDemandBtn');
-  if (btn) { btn.disabled = true; btn.textContent = I18N.t("organizations.workbench.demands.creating"); }
+  if (btn) { btn.disabled = true; btn.textContent = _orgSafeT("organizations.workbench.demands.creating"); }
   API.post('/issues/' + encodeURIComponent(parts.owner) + '/' + encodeURIComponent(parts.name), {
     repo_key: org.org_repo_key || '',
     title: title,
@@ -1359,11 +1370,11 @@ function _createOrgIssue() {
   }).then(function() {
     var overlay = document.getElementById('orgCreateDemandOverlay');
     if (overlay) overlay.remove();
-    app.showToast(I18N.t("organizations.workbench.demands.create_success"));
+    app.showToast(_orgSafeT("organizations.workbench.demands.create_success"));
     _loadOrgDemands();
   }).catch(function(e) {
     app.showToast(_orgErrorText(e));
-    if (btn) { btn.disabled = false; btn.textContent = I18N.t("organizations.workbench.demands.create_confirm"); }
+    if (btn) { btn.disabled = false; btn.textContent = _orgSafeT("organizations.workbench.demands.create_confirm"); }
   });
 }
 
@@ -1372,7 +1383,7 @@ function _orgOpenDispatchWizard(index) {
   var issue = _orgWorkbench.issues[index];
   if (!issue || !_orgCanWrite(org.role)) return;
   if (!_orgWorkbench.repos.length) {
-    app.showToast(I18N.t("organizations.workbench.demands.repos_required"));
+    app.showToast(_orgSafeT("organizations.workbench.demands.repos_required"));
     return;
   }
   _orgWorkbench.pendingIssueIndex = index;
@@ -1391,7 +1402,7 @@ function _orgOpenDispatchWizard(index) {
     return String(repo.repo_key || '') !== String(org.org_repo_key || '');
   });
   if (!repoOptions.length) {
-    app.showToast(I18N.t("organizations.workbench.demands.repos_required"));
+    app.showToast(_orgSafeT("organizations.workbench.demands.repos_required"));
     return;
   }
   var targets = repoOptions.map(function(repo, repoIndex) {
@@ -1401,18 +1412,18 @@ function _orgOpenDispatchWizard(index) {
       '</label>';
   }).join('');
   _orgModal('orgDispatchWizardOverlay',
-    '<div style="font-size:15px;font-weight:600;color:var(--t1);margin-bottom:6px">' + I18N.t("organizations.workbench.demands.dispatch_title") + '</div>' +
+    '<div style="font-size:15px;font-weight:600;color:var(--t1);margin-bottom:6px">' + _orgSafeT("organizations.workbench.demands.dispatch_title") + '</div>' +
     '<div style="font-size:12px;color:var(--t3);margin-bottom:12px">#' + Number(issue.issue_number || 0) + ' ' + _orgpEsc(issue.title || '') + '</div>' +
-    '<div style="font-size:12px;font-weight:600;color:var(--t2);margin-bottom:4px">' + I18N.t("organizations.workbench.demands.targets_label") + '</div>' +
+    '<div style="font-size:12px;font-weight:600;color:var(--t2);margin-bottom:4px">' + _orgSafeT("organizations.workbench.demands.targets_label") + '</div>' +
     '<div style="max-height:160px;overflow-y:auto;border:1px solid var(--b);border-radius:8px;padding:2px 10px;margin-bottom:12px">' + targets + '</div>' +
-    '<label style="display:block;font-size:12px;color:var(--t2);margin-bottom:5px">' + I18N.t("organizations.workbench.demands.context_label") + '</label>' +
-    '<textarea id="orgDispatchContext" rows="3" oninput="_orgRefreshDispatchPreview()" placeholder="' + _orgpEsc(I18N.t("organizations.workbench.demands.context_placeholder")) + '" style="width:100%;padding:9px 10px;border:1px solid var(--b);border-radius:8px;background:var(--c);color:var(--t1);font-size:12px;box-sizing:border-box;resize:vertical;margin-bottom:12px"></textarea>' +
-    '<div id="orgDispatchContextPicker"><div style="padding:16px;color:var(--t3);font-size:12px">' + I18N.t("organizations.loading") + '</div></div>' +
-    '<div id="orgDispatchKnowledgePicker"><div style="padding:16px;color:var(--t3);font-size:12px">' + I18N.t("organizations.loading") + '</div></div>' +
+    '<label style="display:block;font-size:12px;color:var(--t2);margin-bottom:5px">' + _orgSafeT("organizations.workbench.demands.context_label") + '</label>' +
+    '<textarea id="orgDispatchContext" rows="3" oninput="_orgRefreshDispatchPreview()" placeholder="' + _orgpEsc(_orgSafeT("organizations.workbench.demands.context_placeholder")) + '" style="width:100%;padding:9px 10px;border:1px solid var(--b);border-radius:8px;background:var(--c);color:var(--t1);font-size:12px;box-sizing:border-box;resize:vertical;margin-bottom:12px"></textarea>' +
+    '<div id="orgDispatchContextPicker"><div style="padding:16px;color:var(--t3);font-size:12px">' + _orgSafeT("organizations.loading") + '</div></div>' +
+    '<div id="orgDispatchKnowledgePicker"><div style="padding:16px;color:var(--t3);font-size:12px">' + _orgSafeT("organizations.loading") + '</div></div>' +
     '<div id="orgDispatchPreview"></div>' +
     '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px">' +
-    '<button onclick="document.getElementById(\'orgDispatchWizardOverlay\').remove()" style="padding:8px 14px;border:1px solid var(--b);border-radius:8px;background:var(--c);color:var(--t1);cursor:pointer;font-size:12px">' + I18N.t("common.cancel") + '</button>' +
-    '<button id="orgDispatchCreateBtn" onclick="_createOrgDispatch()" style="padding:8px 14px;border:none;border-radius:8px;background:var(--a);color:#fff;cursor:pointer;font-size:12px">' + I18N.t("organizations.workbench.demands.dispatch_confirm") + '</button>' +
+    '<button onclick="document.getElementById(\'orgDispatchWizardOverlay\').remove()" style="padding:8px 14px;border:1px solid var(--b);border-radius:8px;background:var(--c);color:var(--t1);cursor:pointer;font-size:12px">' + _orgSafeT("common.cancel") + '</button>' +
+    '<button id="orgDispatchCreateBtn" onclick="_createOrgDispatch()" style="padding:8px 14px;border:none;border-radius:8px;background:var(--a);color:#fff;cursor:pointer;font-size:12px">' + _orgSafeT("organizations.workbench.demands.dispatch_confirm") + '</button>' +
     '</div>', {width: 640});
   _orgLoadDispatchOptions();
 }
@@ -1538,11 +1549,11 @@ function _orgRenderDispatchContextPicker() {
   var items = _orgWorkbench.dispatchContexts || [];
   var selection = _orgWorkbench.dispatchSelection || {ctxIds: [], knowledgeIds: []};
   var html = '<div style="font-size:12px;font-weight:600;color:var(--t2);margin-bottom:4px">' +
-    I18N.t('organizations.dispatch.contexts_label') +
-    ' <span style="font-weight:400;color:var(--t3)">' + I18N.t('organizations.dispatch.contexts_hint') + '</span></div>';
+    _orgSafeT('organizations.dispatch.contexts_label') +
+    ' <span style="font-weight:400;color:var(--t3)">' + _orgSafeT('organizations.dispatch.contexts_hint') + '</span></div>';
   if (!items.length) {
     html += '<div style="border:1px dashed var(--b);border-radius:8px;padding:12px;text-align:center;color:var(--t3);font-size:12px;margin-bottom:12px">' +
-      I18N.t('organizations.dispatch.no_active_context') + '</div>';
+      _orgSafeT('organizations.dispatch.no_active_context') + '</div>';
     el.innerHTML = html;
     return;
   }
@@ -1550,7 +1561,7 @@ function _orgRenderDispatchContextPicker() {
   ['brief', 'policy', 'decision'].forEach(function(kind) {
     var group = items.filter(function(item) { return String(item.kind || '') === kind; });
     if (!group.length) return;
-    html += '<div style="font-size:11px;color:var(--t3);padding:7px 0 2px">' + I18N.t('organizations.context.kind_' + kind) + '</div>';
+    html += '<div style="font-size:11px;color:var(--t3);padding:7px 0 2px">' + _orgSafeT('organizations.context.kind_' + kind) + '</div>';
     group.forEach(function(item) {
       var id = String(item.id || '');
       var checked = selection.ctxIds.indexOf(id) >= 0;
@@ -1571,15 +1582,15 @@ function _orgRenderDispatchKnowledgePicker() {
   var filters = _orgWorkbench.dispatchKnowledgeFilters || {};
   var inputStyle = 'padding:6px 8px;border:1px solid var(--b);border-radius:7px;background:var(--c);color:var(--t1);font-size:12px;box-sizing:border-box';
   var html = '<div style="font-size:12px;font-weight:600;color:var(--t2);margin-bottom:4px">' +
-    I18N.t('organizations.dispatch.knowledge_label') +
-    ' <span style="font-weight:400;color:var(--t3)">' + I18N.t('organizations.dispatch.knowledge_hint') + '</span></div>' +
+    _orgSafeT('organizations.dispatch.knowledge_label') +
+    ' <span style="font-weight:400;color:var(--t3)">' + _orgSafeT('organizations.dispatch.knowledge_hint') + '</span></div>' +
     '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px">' +
     '<input id="orgDispatchKnKind" type="text" value="' + _orgpEsc(filters.kind || '') + '" placeholder="' +
-    _orgpEsc(I18N.t('organizations.dispatch.knowledge_filter_kind')) + '" oninput="_orgOnDispatchKnowledgeFilter()" style="width:90px;' + inputStyle + '">' +
+    _orgpEsc(_orgSafeT('organizations.dispatch.knowledge_filter_kind')) + '" oninput="_orgOnDispatchKnowledgeFilter()" style="width:90px;' + inputStyle + '">' +
     '<input id="orgDispatchKnTag" type="text" value="' + _orgpEsc(filters.tag || '') + '" placeholder="' +
-    _orgpEsc(I18N.t('organizations.dispatch.knowledge_filter_tag')) + '" oninput="_orgOnDispatchKnowledgeFilter()" style="width:110px;' + inputStyle + '">' +
+    _orgpEsc(_orgSafeT('organizations.dispatch.knowledge_filter_tag')) + '" oninput="_orgOnDispatchKnowledgeFilter()" style="width:110px;' + inputStyle + '">' +
     '<input id="orgDispatchKnQ" type="text" value="' + _orgpEsc(filters.q || '') + '" placeholder="' +
-    _orgpEsc(I18N.t('organizations.dispatch.knowledge_filter_q')) + '" oninput="_orgOnDispatchKnowledgeFilter()" style="width:170px;' + inputStyle + '">' +
+    _orgpEsc(_orgSafeT('organizations.dispatch.knowledge_filter_q')) + '" oninput="_orgOnDispatchKnowledgeFilter()" style="width:170px;' + inputStyle + '">' +
     '<span id="orgDispatchKnCount" style="font-size:11px;color:var(--t3);align-self:center"></span></div>' +
     '<div id="orgDispatchKnowledgeList" style="border:1px solid var(--b);border-radius:8px;padding:2px 10px;margin-bottom:12px;max-height:160px;overflow-y:auto"></div>';
   el.innerHTML = html;
@@ -1629,11 +1640,11 @@ function _orgRenderDispatchKnowledgeList() {
   var items = _orgFilterDispatchKnowledge();
   var count = document.getElementById('orgDispatchKnCount');
   if (count) {
-    count.textContent = I18N.t('organizations.dispatch.selected_count', {n: selection.knowledgeIds.length});
+    count.textContent = _orgSafeT('organizations.dispatch.selected_count', {n: selection.knowledgeIds.length});
   }
   if (!items.length) {
     list.innerHTML = '<div style="padding:12px;text-align:center;color:var(--t3);font-size:12px">' +
-      I18N.t('organizations.dispatch.no_active_knowledge') + '</div>';
+      _orgSafeT('organizations.dispatch.no_active_knowledge') + '</div>';
     return;
   }
   list.innerHTML = items.map(function(item) {
@@ -1689,7 +1700,7 @@ function _orgOnDispatchSelectionChange() {
   };
   var count = document.getElementById('orgDispatchKnCount');
   if (count) {
-    count.textContent = I18N.t('organizations.dispatch.selected_count', {n: _orgWorkbench.dispatchSelection.knowledgeIds.length});
+    count.textContent = _orgSafeT('organizations.dispatch.selected_count', {n: _orgWorkbench.dispatchSelection.knowledgeIds.length});
   }
   _orgRefreshDispatchPreview();
 }
@@ -1788,7 +1799,7 @@ function _orgRefreshDispatchPreview() {
     var button = document.getElementById('orgDispatchCreateBtn');
     if (button) button.disabled = true;
     el.innerHTML = '<div style="padding:10px 12px;border:1px dashed var(--b);border-radius:10px;color:var(--t3);font-size:12px">' +
-      I18N.t('organizations.dispatch.preview_loading') + '</div>';
+      _orgSafeT('organizations.dispatch.preview_loading') + '</div>';
     _orgLoadKnowledgeContents(states.missing, _orgRenderDispatchPreviewHtml);
     return;
   }
@@ -1815,33 +1826,33 @@ function _orgRenderDispatchPreviewHtml() {
   });
   var refs = (preview.references || []).map(function(ref) {
     return '<li style="margin:2px 0">' + (ref.type === 'context'
-      ? I18N.t('organizations.dispatch.preview_context')
-      : I18N.t('organizations.dispatch.preview_knowledge')) + ' · ' + _orgpEsc(ref.title) +
+      ? _orgSafeT('organizations.dispatch.preview_context')
+      : _orgSafeT('organizations.dispatch.preview_knowledge')) + ' · ' + _orgpEsc(ref.title) +
       ' <span style="color:var(--t3)">(' + (ref.bytes_unknown
-        ? I18N.t('organizations.dispatch.preview_unknown_size')
+        ? _orgSafeT('organizations.dispatch.preview_unknown_size')
         : _orgFormatBytes(ref.bytes)) + ')</span></li>';
   }).join('');
   el.innerHTML = '<div style="border:1px solid ' + border + ';background:' + background + ';border-radius:10px;padding:10px 12px;margin-bottom:12px">' +
-    '<div style="font-size:12px;font-weight:600;color:var(--t1)">' + I18N.t('organizations.dispatch.preview_title') + '</div>' +
+    '<div style="font-size:12px;font-weight:600;color:var(--t1)">' + _orgSafeT('organizations.dispatch.preview_title') + '</div>' +
     '<div style="font-size:12px;color:' + (over ? 'var(--r)' : 'var(--t2)') + ';margin-top:5px">' +
-    I18N.t('organizations.dispatch.preview_total', {
+    _orgSafeT('organizations.dispatch.preview_total', {
       size: _orgFormatBytes(preview.estimated_bytes), limit: _orgFormatBytes(preview.limit)
     }) + '</div>' +
     '<div style="font-size:11px;color:var(--t3);margin-top:3px">' +
-    I18N.t('organizations.dispatch.preview_context') + ': ' + _orgFormatBytes(ctxBytes) + ' · ' +
-    I18N.t('organizations.dispatch.preview_knowledge') + ': ' + _orgFormatBytes(knBytes) + ' · ' +
-    I18N.t('organizations.dispatch.preview_text') + ': ' + _orgFormatBytes(textBytes) + ' · ' +
-    I18N.t('organizations.dispatch.preview_refs', {n: (preview.references || []).length}) + '</div>' +
+    _orgSafeT('organizations.dispatch.preview_context') + ': ' + _orgFormatBytes(ctxBytes) + ' · ' +
+    _orgSafeT('organizations.dispatch.preview_knowledge') + ': ' + _orgFormatBytes(knBytes) + ' · ' +
+    _orgSafeT('organizations.dispatch.preview_text') + ': ' + _orgFormatBytes(textBytes) + ' · ' +
+    _orgSafeT('organizations.dispatch.preview_refs', {n: (preview.references || []).length}) + '</div>' +
     (over ? '<div style="color:var(--r);font-size:12px;margin-top:6px">' +
-      I18N.t('organizations.dispatch.preview_over', {
+      _orgSafeT('organizations.dispatch.preview_over', {
         size: _orgFormatBytes(preview.estimated_bytes), limit: _orgFormatBytes(preview.limit)
       }) + '</div>' : '') +
     (preview.has_unknown ? '<div style="color:var(--r);font-size:12px;margin-top:6px">' +
-      I18N.t('organizations.dispatch.preview_unknown_hint') + '</div>' : '') +
+      _orgSafeT('organizations.dispatch.preview_unknown_hint') + '</div>' : '') +
     (refs ? '<div style="margin-top:7px"><div style="font-size:11px;color:var(--t3)">' +
-      I18N.t('organizations.dispatch.references_label') + '</div><ul style="margin:4px 0 0 18px;padding:0;font-size:11px;color:var(--t2)">' +
+      _orgSafeT('organizations.dispatch.references_label') + '</div><ul style="margin:4px 0 0 18px;padding:0;font-size:11px;color:var(--t2)">' +
       refs + '</ul></div>' : '') +
-    '<div style="font-size:10px;color:var(--t3);margin-top:7px">' + I18N.t('organizations.dispatch.limit_hint') + '</div>' +
+    '<div style="font-size:10px;color:var(--t3);margin-top:7px">' + _orgSafeT('organizations.dispatch.limit_hint') + '</div>' +
     '</div>';
 }
 
@@ -1852,23 +1863,23 @@ function _createOrgDispatch() {
   var nodes = document.querySelectorAll ? document.querySelectorAll('.org-dispatch-target:checked') : [];
   for (var i = 0; i < nodes.length; i++) selected.push(nodes[i].value);
   if (!issue || !selected.length) {
-    app.showToast(I18N.t("organizations.workbench.demands.target_required"));
+    app.showToast(_orgSafeT("organizations.workbench.demands.target_required"));
     return;
   }
   // Issue #2236：正文未就绪/读取失败时不得提交（否则大小按 0 计会绕过 64KB 阻断）
   var contentStates = _orgDispatchContentStates(_orgWorkbench.dispatchSelection || {});
   if (contentStates.missing.length) {
-    app.showToast(I18N.t('organizations.dispatch.preview_loading'));
+    app.showToast(_orgSafeT('organizations.dispatch.preview_loading'));
     return;
   }
   if (contentStates.failed.length) {
-    app.showToast(I18N.t('organizations.dispatch.preview_unknown_hint'));
+    app.showToast(_orgSafeT('organizations.dispatch.preview_unknown_hint'));
     return;
   }
   // Issue #2236：超限阻断提交；payload 使用结构化 context（无选择时保持纯字符串）
   var preview = _orgDispatchSelectionPreview();
   if (preview.over_limit || preview.has_unknown) {
-    app.showToast(I18N.t(preview.has_unknown
+    app.showToast(_orgSafeT(preview.has_unknown
       ? 'organizations.dispatch.preview_unknown_hint'
       : 'organizations.dispatch.preview_over', {
       size: _orgFormatBytes(preview.estimated_bytes), limit: _orgFormatBytes(preview.limit)
@@ -1876,7 +1887,7 @@ function _createOrgDispatch() {
     return;
   }
   var btn = document.getElementById('orgDispatchCreateBtn');
-  if (btn) { btn.disabled = true; btn.textContent = I18N.t("organizations.workbench.demands.dispatching"); }
+  if (btn) { btn.disabled = true; btn.textContent = _orgSafeT("organizations.workbench.demands.dispatching"); }
   var payload = {
     org_issue_number: Number(issue.issue_number || 0),
     targets: selected,
@@ -1891,12 +1902,12 @@ function _createOrgDispatch() {
   request.then(function(dispatch) {
     var overlay = document.getElementById('orgDispatchWizardOverlay');
     if (overlay) overlay.remove();
-    app.showToast(I18N.t("organizations.workbench.demands.dispatch_success"));
+    app.showToast(_orgSafeT("organizations.workbench.demands.dispatch_success"));
     _orgWorkbench.dispatch = dispatch || null;
     _orgSetTab('dispatches', dispatch || null);
   }).catch(function(e) {
     app.showToast(_orgErrorText(e));
-    if (btn) { btn.disabled = false; btn.textContent = I18N.t("organizations.workbench.demands.dispatch_confirm"); }
+    if (btn) { btn.disabled = false; btn.textContent = _orgSafeT("organizations.workbench.demands.dispatch_confirm"); }
   });
 }
 
@@ -1904,10 +1915,10 @@ function _orgDispatchPanel() {
   var org = _orgWorkbench.org || {};
   var canWrite = _orgCanWrite(org.role);
   return '<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:12px;flex-wrap:wrap">' +
-    '<div><div style="font-size:15px;font-weight:600;color:var(--t1)">' + I18N.t("organizations.workbench.dispatches.title") + '</div>' +
-    '<div style="font-size:12px;color:var(--t3);margin-top:3px">' + I18N.t("organizations.workbench.dispatches.subtitle") + '</div></div>' +
-    '<div style="display:flex;gap:8px"><button onclick="_loadOrgDispatches()" style="padding:8px 12px;border:1px solid var(--b);border-radius:8px;background:var(--c);color:var(--t1);cursor:pointer;font-size:12px">' + I18N.t("common.refresh") + '</button>' +
-    (canWrite ? '<button onclick="_orgSetTab(\'demands\')" style="padding:8px 12px;border:none;border-radius:8px;background:var(--a);color:#fff;cursor:pointer;font-size:12px">' + I18N.t("organizations.workbench.demands.dispatch") + '</button>' : '') +
+    '<div><div style="font-size:15px;font-weight:600;color:var(--t1)">' + _orgSafeT("organizations.workbench.dispatches.title") + '</div>' +
+    '<div style="font-size:12px;color:var(--t3);margin-top:3px">' + _orgSafeT("organizations.workbench.dispatches.subtitle") + '</div></div>' +
+    '<div style="display:flex;gap:8px"><button onclick="_loadOrgDispatches()" style="padding:8px 12px;border:1px solid var(--b);border-radius:8px;background:var(--c);color:var(--t1);cursor:pointer;font-size:12px">' + _orgSafeT("common.refresh") + '</button>' +
+    (canWrite ? '<button onclick="_orgSetTab(\'demands\')" style="padding:8px 12px;border:none;border-radius:8px;background:var(--a);color:#fff;cursor:pointer;font-size:12px">' + _orgSafeT("organizations.workbench.demands.dispatch") + '</button>' : '') +
     '</div></div><div id="orgDispatchList"></div>';
 }
 
@@ -1922,7 +1933,7 @@ function _loadOrgDispatches() {
     var list = document.getElementById('orgDispatchList');
     if (!list) return;
     if (!items.length) {
-      list.innerHTML = '<div style="border:1px dashed var(--b);border-radius:12px;padding:34px;text-align:center;color:var(--t3)">' + I18N.t("organizations.workbench.dispatches.empty") + '</div>';
+      list.innerHTML = '<div style="border:1px dashed var(--b);border-radius:12px;padding:34px;text-align:center;color:var(--t3)">' + _orgSafeT("organizations.workbench.dispatches.empty") + '</div>';
       return;
     }
     list.innerHTML = items.map(function(item, idx) {
@@ -1930,8 +1941,8 @@ function _loadOrgDispatches() {
       return '<div onclick="_orgOpenDispatch(' + idx + ')" style="border:1px solid var(--b);border-radius:12px;padding:14px;margin-bottom:10px;cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;background:' +
         (st === 'failed' ? '#fffafa' : st === 'partial_failed' ? '#fffdf7' : 'var(--c)') + '">' +
         '<div><div style="font-size:13px;font-weight:600;color:var(--t1)">Dispatch #' + String(item.dispatch_id || item.id || '') + '</div>' +
-        '<div style="font-size:11px;color:var(--t3);margin-top:4px">' + I18N.t("organizations.workbench.dispatches.org_issue") + ' #' + Number(item.org_issue_number || 0) + ' · ' +
-        Number(item.target_count || (item.targets_requested || []).length || 0) + ' ' + I18N.t("organizations.workbench.dispatches.targets") + ' · ' + _orgpEsc(item.created_at || '') + '</div></div>' +
+        '<div style="font-size:11px;color:var(--t3);margin-top:4px">' + _orgSafeT("organizations.workbench.dispatches.org_issue") + ' #' + Number(item.org_issue_number || 0) + ' · ' +
+        Number(item.target_count || (item.targets_requested || []).length || 0) + ' ' + _orgSafeT("organizations.workbench.dispatches.targets") + ' · ' + _orgpEsc(item.created_at || '') + '</div></div>' +
         '<div>' + _orgStatusBadge(st) + '</div></div>';
     }).join('');
   }).catch(function(e) {
@@ -1957,7 +1968,7 @@ function _orgTargetRow(target, index, canWrite) {
     ? '<a href="' + _orgpEsc(_vcsUrl(repoKey, '/pull/' + Number(target.pr_number))) + '" target="_blank" rel="noopener" style="color:var(--a)">#' + Number(target.pr_number) + '</a>'
     : '—';
   var retry = canWrite && failed
-    ? '<button onclick="_retryOrgDispatchTarget(' + index + ')" style="padding:5px 9px;border:1px solid var(--b);border-radius:7px;background:var(--c);color:var(--a);cursor:pointer;font-size:11px">' + I18N.t("organizations.workbench.dispatch.retry") + '</button>'
+    ? '<button onclick="_retryOrgDispatchTarget(' + index + ')" style="padding:5px 9px;border:1px solid var(--b);border-radius:7px;background:var(--c);color:var(--a);cursor:pointer;font-size:11px">' + _orgSafeT("organizations.workbench.dispatch.retry") + '</button>'
     : '';
   return '<tr class="' + _orgStatusClass(status) + '" style="background:' + (failed ? '#fffafa' : (status === 'partial_failed' ? '#fffdf7' : 'transparent')) + '">' +
     '<td style="padding:10px 8px;border-bottom:1px solid var(--b);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;word-break:break-all">' + _orgpEsc(repoKey) + '</td>' +
@@ -1971,35 +1982,35 @@ function _orgTargetRow(target, index, canWrite) {
 
 function _renderOrgDispatchDetail(dispatch) {
   var org = _orgWorkbench.org || {};
-  if (!dispatch) return '<div style="color:var(--t3);padding:20px">' + I18N.t("organizations.workbench.dispatches.not_found") + '</div>';
+  if (!dispatch) return '<div style="color:var(--t3);padding:20px">' + _orgSafeT("organizations.workbench.dispatches.not_found") + '</div>';
   var status = dispatch.status || 'pending';
   var canWrite = _orgCanWrite(org.role);
   var inFlight = ['dispatching', 'running', 'aggregating'].indexOf(status) >= 0;
   var targets = dispatch.targets || [];
   var warning = (status === 'failed' || status === 'partial_failed')
     ? '<div style="border:1px solid ' + (status === 'failed' ? '#f3b8b8' : '#f4ce8e') + ';background:' + (status === 'failed' ? '#fdecec' : '#fff4e5') + ';color:' + (status === 'failed' ? '#c62828' : '#b45309') + ';border-radius:9px;padding:10px 12px;font-size:12px;margin-bottom:12px">' +
-      I18N.t(status === 'failed' ? "organizations.workbench.dispatches.failed_hint" : "organizations.workbench.dispatches.partial_hint") + '</div>'
+      _orgSafeT(status === 'failed' ? "organizations.workbench.dispatches.failed_hint" : "organizations.workbench.dispatches.partial_hint") + '</div>'
     : '';
   var cancelBtn = canWrite && inFlight
-    ? '<button onclick="_cancelOrgDispatch()" style="padding:7px 12px;border:1px solid var(--r);border-radius:8px;background:transparent;color:var(--r);cursor:pointer;font-size:12px">' + I18N.t("organizations.workbench.dispatch.cancel") + '</button>'
+    ? '<button onclick="_cancelOrgDispatch()" style="padding:7px 12px;border:1px solid var(--r);border-radius:8px;background:transparent;color:var(--r);cursor:pointer;font-size:12px">' + _orgSafeT("organizations.workbench.dispatch.cancel") + '</button>'
     : '';
   var rows = targets.length ? targets.map(function(target, idx) {
     return _orgTargetRow(target, idx, canWrite);
-  }).join('') : '<tr><td colspan="7" style="padding:24px;text-align:center;color:var(--t3)">' + I18N.t("organizations.workbench.dispatches.no_targets") + '</td></tr>';
+  }).join('') : '<tr><td colspan="7" style="padding:24px;text-align:center;color:var(--t3)">' + _orgSafeT("organizations.workbench.dispatches.no_targets") + '</td></tr>';
   return '<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:12px;flex-wrap:wrap">' +
-    '<div><button onclick="_orgSetTab(\'dispatches\')" style="padding:0;border:none;background:transparent;color:var(--a);cursor:pointer;font-size:13px">' + I18N.t("organizations.workbench.dispatches.back") + '</button>' +
+    '<div><button onclick="_orgSetTab(\'dispatches\')" style="padding:0;border:none;background:transparent;color:var(--a);cursor:pointer;font-size:13px">' + _orgSafeT("organizations.workbench.dispatches.back") + '</button>' +
     '<div style="font-size:16px;font-weight:700;color:var(--t1);margin-top:8px">Dispatch #' + String(dispatch.dispatch_id || dispatch.id || '') + '</div>' +
-    '<div style="font-size:12px;color:var(--t3);margin-top:4px">' + I18N.t("organizations.workbench.dispatches.org_issue") + ' #' + Number(dispatch.org_issue_number || 0) + ' · ' + _orgpEsc(dispatch.created_at || '') + '</div></div>' +
+    '<div style="font-size:12px;color:var(--t3);margin-top:4px">' + _orgSafeT("organizations.workbench.dispatches.org_issue") + ' #' + Number(dispatch.org_issue_number || 0) + ' · ' + _orgpEsc(dispatch.created_at || '') + '</div></div>' +
     '<div style="display:flex;gap:8px;align-items:center">' + _orgStatusBadge(status) +
-    '<button onclick="_orgRefreshDispatch()" style="padding:7px 12px;border:1px solid var(--b);border-radius:8px;background:var(--c);color:var(--t1);cursor:pointer;font-size:12px">' + I18N.t("common.refresh") + '</button>' + cancelBtn + '</div></div>' +
+    '<button onclick="_orgRefreshDispatch()" style="padding:7px 12px;border:1px solid var(--b);border-radius:8px;background:var(--c);color:var(--t1);cursor:pointer;font-size:12px">' + _orgSafeT("common.refresh") + '</button>' + cancelBtn + '</div></div>' +
     warning +
     '<div style="overflow-x:auto;border:1px solid var(--b);border-radius:12px"><table style="width:100%;border-collapse:collapse;min-width:920px">' +
     '<thead><tr style="background:var(--bg);color:var(--t3);font-size:11px;text-align:left">' +
-    '<th style="padding:9px 8px">' + I18N.t("organizations.workbench.dispatch.repo") + '</th>' +
-    '<th style="padding:9px 8px">' + I18N.t("organizations.workbench.dispatch.child_issue") + '</th>' +
-    '<th style="padding:9px 8px">' + I18N.t("organizations.workbench.dispatch.task") + '</th>' +
-    '<th style="padding:9px 8px">PR</th><th style="padding:9px 8px">' + I18N.t("organizations.workbench.dispatch.status") + '</th>' +
-    '<th style="padding:9px 8px">' + I18N.t("organizations.workbench.dispatch.error") + '</th><th style="padding:9px 8px"></th></tr></thead>' +
+    '<th style="padding:9px 8px">' + _orgSafeT("organizations.workbench.dispatch.repo") + '</th>' +
+    '<th style="padding:9px 8px">' + _orgSafeT("organizations.workbench.dispatch.child_issue") + '</th>' +
+    '<th style="padding:9px 8px">' + _orgSafeT("organizations.workbench.dispatch.task") + '</th>' +
+    '<th style="padding:9px 8px">PR</th><th style="padding:9px 8px">' + _orgSafeT("organizations.workbench.dispatch.status") + '</th>' +
+    '<th style="padding:9px 8px">' + _orgSafeT("organizations.workbench.dispatch.error") + '</th><th style="padding:9px 8px"></th></tr></thead>' +
     '<tbody>' + rows + '</tbody></table></div>';
 }
 
@@ -2010,7 +2021,7 @@ function _showOrgDispatchDetail(dispatchId, preset) {
     _orgPanel(_renderOrgDispatchDetail(preset));
     return;
   }
-  _orgPanel('<div style="padding:24px;color:var(--t3)">' + I18N.t("organizations.loading") + '</div>');
+  _orgPanel('<div style="padding:24px;color:var(--t3)">' + _orgSafeT("organizations.loading") + '</div>');
   var request = API.orgDispatches ? API.orgDispatches.detail(org.id, dispatchId) :
     API.get('/orgs/' + org.id + '/dispatches/' + dispatchId);
   request.then(function(dispatch) {
@@ -2032,20 +2043,20 @@ function _cancelOrgDispatch() {
   var dispatch = _orgWorkbench.dispatch || {};
   var id = dispatch.dispatch_id || dispatch.id;
   if (!id || !_orgCanWrite(org.role)) return;
-  app.showConfirm(I18N.t("organizations.workbench.dispatches.cancel_confirm", {id: id}), function() {
+  app.showConfirm(_orgSafeT("organizations.workbench.dispatches.cancel_confirm", {id: id}), function() {
     var request = API.orgDispatches ? API.orgDispatches.cancel(org.id, id) :
       API.post('/orgs/' + org.id + '/dispatches/' + id + '/cancel', {});
     request.then(function(result) {
       if (result && result.ok === false) {
-        app.showToast(I18N.t("organizations.workbench.dispatches.cancel_partial"));
+        app.showToast(_orgSafeT("organizations.workbench.dispatches.cancel_partial"));
       } else {
-        app.showToast(I18N.t("organizations.workbench.dispatches.cancel_success"));
+        app.showToast(_orgSafeT("organizations.workbench.dispatches.cancel_success"));
       }
       _showOrgDispatchDetail(id);
     }).catch(function(e) {
       app.showToast(_orgErrorText(e));
     });
-  }, {danger: true, confirmText: I18N.t("organizations.workbench.dispatch.cancel")});
+  }, {danger: true, confirmText: _orgSafeT("organizations.workbench.dispatch.cancel")});
 }
 
 function _retryOrgDispatchTarget(index) {
@@ -2057,7 +2068,7 @@ function _retryOrgDispatchTarget(index) {
   var request = API.orgDispatches ? API.orgDispatches.retryTarget(org.id, id, target.repo_key) :
     API.post('/orgs/' + org.id + '/dispatches/' + id + '/targets/' + encodeURIComponent(target.repo_key) + '/retry', {});
   request.then(function() {
-    app.showToast(I18N.t("organizations.workbench.dispatches.retry_started"));
+    app.showToast(_orgSafeT("organizations.workbench.dispatches.retry_started"));
     _showOrgDispatchDetail(id);
   }).catch(function(e) {
     app.showToast(_orgErrorText(e));
@@ -2076,7 +2087,7 @@ function renderOrgPipeline(orgId) {
   _orgWorkbench.initialTab = 'overview';
   _orgWorkbench.contentTab = 'context';
   pc.innerHTML = '<div id="orgWorkbench" style="padding:20px;max-width:1240px;margin:0 auto">' +
-    '<div style="color:var(--t3);padding:32px;text-align:center">' + I18N.t("organizations.loading") + '</div></div>';
+    '<div style="color:var(--t3);padding:32px;text-align:center">' + _orgSafeT("organizations.loading") + '</div></div>';
   _orgpLoadBase(id);
 }
 
@@ -2092,7 +2103,7 @@ function _orgpLoadBase(orgId) {
   }).catch(function(e) {
     var root = document.getElementById('orgWorkbench');
     if (root) root.innerHTML = '<div style="color:var(--r);padding:24px">' +
-      I18N.t("organizations.load_failed", {msg: _orgpEsc(_orgErrorText(e))}) + '</div>';
+      _orgSafeT("organizations.load_failed", {msg: _orgpEsc(_orgErrorText(e))}) + '</div>';
   });
 }
 
@@ -2101,18 +2112,18 @@ function _orgRenderWorkspace() {
   var org = _orgWorkbench.org;
   if (!root || !org) return;
   var orgId = String(org.id == null ? '' : org.id);
-  var badge = org.is_personal ? '<span style="font-size:10px;padding:2px 6px;border-radius:4px;background:var(--c);color:var(--t2);margin-left:6px">' + I18N.t("organizations.badge_personal") + '</span>' : '';
+  var badge = org.is_personal ? '<span style="font-size:10px;padding:2px 6px;border-radius:4px;background:var(--c);color:var(--t2);margin-left:6px">' + _orgSafeT("organizations.badge_personal") + '</span>' : '';
   root.innerHTML = '<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin-bottom:16px;flex-wrap:wrap">' +
     '<div>' +
-    '<a onclick="app.nav(\'organizations\', \'' + orgId + '\')" style="cursor:pointer;color:var(--a);font-size:13px">' + I18N.t("organizations.pipeline.back_detail") + '</a>' +
+    '<a onclick="app.nav(\'organizations\', \'' + orgId + '\')" style="cursor:pointer;color:var(--a);font-size:13px">' + _orgSafeT("organizations.pipeline.back_detail") + '</a>' +
     '<div style="display:flex;align-items:center;gap:10px;margin-top:10px">' +
     '<div style="width:44px;height:44px;border-radius:12px;background:var(--c);display:flex;align-items:center;justify-content:center;font-size:20px">🏢</div>' +
     '<div><div style="font-weight:700;font-size:18px;color:var(--t1)">' + _orgpEsc(org.name || '') + badge + '</div>' +
-    '<div style="font-size:12px;color:var(--t3)">' + _orgpEsc(org.slug || '') + ' · ' + _orgWorkbench.members.length + ' ' + I18N.t("organizations.members") + '</div></div></div>' +
-    '<div style="font-size:13px;color:var(--t2);margin-top:8px;max-width:760px">' + _orgpEsc(org.description || I18N.t("organizations.detail.no_description")) + '</div>' +
+    '<div style="font-size:12px;color:var(--t3)">' + _orgpEsc(org.slug || '') + ' · ' + _orgWorkbench.members.length + ' ' + _orgSafeT("organizations.members") + '</div></div></div>' +
+    '<div style="font-size:13px;color:var(--t2);margin-top:8px;max-width:760px">' + _orgpEsc(org.description || _orgSafeT("organizations.detail.no_description")) + '</div>' +
     '</div>' +
     '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
-    '<button onclick="_orgRefresh()" style="padding:8px 14px;border:1px solid var(--b);border-radius:9px;background:var(--c);color:var(--t1);cursor:pointer;font-size:12px">' + I18N.t("common.refresh") + '</button>' +
+    '<button onclick="_orgRefresh()" style="padding:8px 14px;border:1px solid var(--b);border-radius:9px;background:var(--c);color:var(--t1);cursor:pointer;font-size:12px">' + _orgSafeT("common.refresh") + '</button>' +
     '</div></div>' +
     '<div id="orgSummaryCards">' + _orgRenderCards() + '</div>' +
     '<div id="orgTabs" style="display:flex;gap:6px;border-bottom:1px solid var(--b);margin:18px 0 14px;overflow-x:auto"></div>' +
@@ -2132,7 +2143,7 @@ function _orgRefresh() {
 function _orgOverviewPanel() {
   return '<div style="display:flex;flex-direction:column;gap:12px">' +
     '<div style="border:1px solid var(--b);border-radius:12px;padding:16px;font-size:13px;color:var(--t2);line-height:1.9">' +
-    I18N.t("organizations.pipeline.hint") + '</div></div>';
+    _orgSafeT("organizations.pipeline.hint") + '</div></div>';
 }
 
 window.renderOrgPipeline = renderOrgPipeline;
@@ -2147,17 +2158,17 @@ function _showOrgRepoPicker(orgId, onDone) {
   var dlg = document.createElement('div');
   dlg.style.cssText = 'position:fixed;left:50%;top:50%;transform:translate(-50%,-50%) scale(1.03);background:var(--c,#fff);border-radius:12px;padding:20px;max-width:560px;width:92%;box-shadow:0 8px 34px rgba(0,0,0,.16);font-family:-apple-system,BlinkMacSystemFont,sans-serif;transition:transform .2s cubic-bezier(.4,0,.2,1)';
   dlg.innerHTML =
-    '<div style="font-size:15px;font-weight:600;margin-bottom:4px">' + I18N.t("organizations.workbench.repos.picker_title") + '</div>' +
-    '<div style="font-size:12px;color:var(--t3);margin-bottom:12px">' + I18N.t("organizations.workbench.repos.picker_hint") + '</div>' +
-    '<input id="orgRepoPickerSearch" type="text" placeholder="' + I18N.t("organizations.workbench.repos.picker_search") + '" ' +
+    '<div style="font-size:15px;font-weight:600;margin-bottom:4px">' + _orgSafeT("organizations.workbench.repos.picker_title") + '</div>' +
+    '<div style="font-size:12px;color:var(--t3);margin-bottom:12px">' + _orgSafeT("organizations.workbench.repos.picker_hint") + '</div>' +
+    '<input id="orgRepoPickerSearch" type="text" placeholder="' + _orgSafeT("organizations.workbench.repos.picker_search") + '" ' +
       'style="width:100%;padding:8px 10px;border:1px solid var(--b);border-radius:8px;background:var(--c);color:var(--t1);font-size:12px;box-sizing:border-box;margin-bottom:10px" oninput="_orgRepoPickerFilter()">' +
     '<div id="orgRepoPickerList" style="max-height:320px;overflow-y:auto;border:1px solid var(--b);border-radius:8px;padding:4px">' +
-      '<div style="padding:18px;text-align:center;color:var(--t3);font-size:12px">' + I18N.t("organizations.loading") + '</div></div>' +
+      '<div style="padding:18px;text-align:center;color:var(--t3);font-size:12px">' + _orgSafeT("organizations.loading") + '</div></div>' +
     '<div style="display:flex;gap:8px;justify-content:space-between;align-items:center;margin-top:12px">' +
       '<div style="font-size:11px;color:var(--t3)" id="orgRepoPickerCount"></div>' +
       '<div style="display:flex;gap:8px">' +
-        '<button id="_orgRepoPickerCancel" style="padding:8px 14px;border:none;border-radius:8px;background:rgba(0,0,0,.06);font-size:12px;cursor:pointer;color:var(--t1)">' + I18N.t("common.cancel") + '</button>' +
-        '<button id="_orgRepoPickerOK" style="padding:8px 14px;border:none;border-radius:8px;background:var(--a);color:#fff;font-size:12px;cursor:pointer;font-weight:600">' + I18N.t("organizations.workbench.repos.picker_confirm") + '</button>' +
+        '<button id="_orgRepoPickerCancel" style="padding:8px 14px;border:none;border-radius:8px;background:rgba(0,0,0,.06);font-size:12px;cursor:pointer;color:var(--t1)">' + _orgSafeT("common.cancel") + '</button>' +
+        '<button id="_orgRepoPickerOK" style="padding:8px 14px;border:none;border-radius:8px;background:var(--a);color:#fff;font-size:12px;cursor:pointer;font-weight:600">' + _orgSafeT("organizations.workbench.repos.picker_confirm") + '</button>' +
       '</div></div>';
   overlay.appendChild(dlg);
   document.body.appendChild(overlay);
@@ -2169,26 +2180,26 @@ function _showOrgRepoPicker(orgId, onDone) {
   _orgRepoPickerState = {orgId: orgId, repos: [], selected: {}, onDone: onDone || null, inventory: {}};
   document.getElementById('_orgRepoPickerOK').onclick = function() {
     var keys = Object.keys(_orgRepoPickerState.selected).filter(function(k) { return _orgRepoPickerState.selected[k]; });
-    if (!keys.length) { app.showToast(I18N.t("organizations.workbench.repos.picker_none")); return; }
+    if (!keys.length) { app.showToast(_orgSafeT("organizations.workbench.repos.picker_none")); return; }
     var btn = document.getElementById('_orgRepoPickerOK');
     btn.disabled = true;
-    btn.textContent = I18N.t("organizations.workbench.repos.picker_binding");
+    btn.textContent = _orgSafeT("organizations.workbench.repos.picker_binding");
     API.post('/orgs/' + orgId + '/repos/batch', {repo_keys: keys}).then(function(res) {
       _close();
       var bound = (res && res.bound) || 0;
       var failed = (res && res.failed) || 0;
       if (failed) {
         var firstErr = ((res.results || []).filter(function(r) { return !r.ok; })[0] || {});
-        app.showToast(I18N.t("organizations.workbench.repos.picker_partial",
+        app.showToast(_orgSafeT("organizations.workbench.repos.picker_partial",
           {ok: bound, failed: failed, msg: firstErr.message || firstErr.error_code || ''}));
       } else {
-        app.showToast(I18N.t("organizations.workbench.repos.picker_success", {n: bound}));
+        app.showToast(_orgSafeT("organizations.workbench.repos.picker_success", {n: bound}));
       }
       if (_orgRepoPickerState.onDone) { _orgRepoPickerState.onDone(); }
       else if (typeof _orgpLoadRepos === 'function') { _orgpLoadRepos(); }
     }).catch(function(e) {
       btn.disabled = false;
-      btn.textContent = I18N.t("organizations.workbench.repos.picker_confirm");
+      btn.textContent = _orgSafeT("organizations.workbench.repos.picker_confirm");
       app.showToast((e && e.message) || String(e));
     });
   };
@@ -2217,7 +2228,7 @@ function _orgRepoPickerRender() {
   if (!repos.length) {
     var emptyText = (_orgRepoPickerState.inventory && _orgRepoPickerState.inventory.reason)
       ? String(_orgRepoPickerState.inventory.reason)
-      : I18N.t("organizations.workbench.repos.picker_empty");
+      : _orgSafeT("organizations.workbench.repos.picker_empty");
     list.innerHTML = '<div style="padding:20px;text-align:center;color:var(--t3);font-size:12px">' +
       _orgpEsc(emptyText) + '</div>';
     _orgRepoPickerUpdateCount();
@@ -2235,14 +2246,14 @@ function _orgRepoPickerRender() {
     var disabled = bound || unhosted || (r.bindable === false);
     var checked = !!_orgRepoPickerState.selected[key];
     var note = bound
-      ? '<span style="font-size:10px;padding:1px 6px;border-radius:4px;background:var(--bg);color:var(--t3);margin-left:6px">' + I18N.t("organizations.workbench.repos.picker_bound") + '</span>'
+      ? '<span style="font-size:10px;padding:1px 6px;border-radius:4px;background:var(--bg);color:var(--t3);margin-left:6px">' + _orgSafeT("organizations.workbench.repos.picker_bound") + '</span>'
       : (unhosted
-        ? '<span style="font-size:10px;padding:1px 6px;border-radius:4px;background:var(--bg);color:var(--t3);margin-left:6px">' + I18N.t("organizations.workbench.repos.picker_unhosted") + '</span>'
+        ? '<span style="font-size:10px;padding:1px 6px;border-radius:4px;background:var(--bg);color:var(--t3);margin-left:6px">' + _orgSafeT("organizations.workbench.repos.picker_unhosted") + '</span>'
         : (otherOrg
-          ? '<span style="font-size:10px;padding:1px 6px;border-radius:4px;background:var(--bg);color:var(--t3);margin-left:6px">' + I18N.t("organizations.workbench.repos.picker_hosted_other_org") + '</span>'
-          : (r.from_personal ? '<span style="font-size:10px;padding:1px 6px;border-radius:4px;background:var(--bg);color:var(--t3);margin-left:6px">' + I18N.t("organizations.workbench.repos.picker_from_personal") + '</span>' : '')));
+          ? '<span style="font-size:10px;padding:1px 6px;border-radius:4px;background:var(--bg);color:var(--t3);margin-left:6px">' + _orgSafeT("organizations.workbench.repos.picker_hosted_other_org") + '</span>'
+          : (r.from_personal ? '<span style="font-size:10px;padding:1px 6px;border-radius:4px;background:var(--bg);color:var(--t3);margin-left:6px">' + _orgSafeT("organizations.workbench.repos.picker_from_personal") + '</span>' : '')));
     var hintText = r.reason || (unhosted
-      ? I18N.t("organizations.workbench.repos.picker_unhosted_hint") : '');
+      ? _orgSafeT("organizations.workbench.repos.picker_unhosted_hint") : '');
     var hint = hintText
       ? '<div style="font-size:11px;color:var(--t3);margin-top:2px">' + _orgpEsc(hintText) + '</div>'
       : '';
@@ -2261,16 +2272,16 @@ function _orgRepoPickerBanner() {
   var parts = [];
   var status = String(inv.status || '');
   if (typeof counts.visible === 'number') {
-    parts.push(I18N.t("organizations.workbench.repos.picker_inventory_count", {
+    parts.push(_orgSafeT("organizations.workbench.repos.picker_inventory_count", {
       visible: counts.visible, bindable: counts.bindable || 0, unhosted: counts.unhosted || 0
     }));
   }
   if (inv.reason) {
     parts.push(String(inv.reason));
   } else if (inv.pending || inv.syncing) {
-    parts.push(I18N.t("organizations.workbench.repos.picker_inventory_syncing"));
+    parts.push(_orgSafeT("organizations.workbench.repos.picker_inventory_syncing"));
   } else if (status && status !== 'ok') {
-    parts.push(I18N.t("organizations.workbench.repos.picker_inventory_status", {status: status}));
+    parts.push(_orgSafeT("organizations.workbench.repos.picker_inventory_status", {status: status}));
   }
   if (!parts.length) return '';
   return '<div style="margin:0 0 8px;padding:8px 10px;border-radius:7px;background:var(--bg);color:var(--t2);font-size:11px;line-height:1.6">' +
@@ -2290,5 +2301,5 @@ function _orgRepoPickerUpdateCount() {
   var countEl = document.getElementById('orgRepoPickerCount');
   if (!countEl) return;
   var n = Object.keys(_orgRepoPickerState.selected || {}).filter(function(k) { return _orgRepoPickerState.selected[k]; }).length;
-  countEl.textContent = I18N.t("organizations.workbench.repos.picker_count", {n: n});
+  countEl.textContent = _orgSafeT("organizations.workbench.repos.picker_count", {n: n});
 }

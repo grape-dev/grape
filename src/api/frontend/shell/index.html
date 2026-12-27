@@ -603,12 +603,12 @@ function _toggleAppLang(){
     function _showResetNotice(){
       // 用 Toast 而不是错误元素（避免误导用户以为输入有错）
       if(typeof app!=='undefined' && app.showToast){
-        app.showToast(I18N.t('app.login.toast_password_reset_notice'), '', 5000);
+        app.showToast((typeof I18N !== 'undefined' && I18N && typeof I18N.t === 'function') ? I18N.t('app.login.toast_password_reset_notice') : '密码已重置，请使用新密码登录', '', 5000);
       } else {
         // app.js 尚未加载（登录页场景）— 用 inline toast 兜底
         var t=document.createElement('div');
         t.style.cssText='position:fixed;top:24px;left:50%;transform:translateX(-50%);z-index:9999;padding:12px 24px;border-radius:10px;background:rgba(0,0,0,0.8);color:#fff;font-size:14px;font-weight:500;box-shadow:0 4px 16px rgba(0,0,0,0.2);max-width:90vw;text-align:center';
-        t.textContent=I18N.t('app.login.toast_password_reset_notice');
+        t.textContent=(typeof I18N !== 'undefined' && I18N && typeof I18N.t === 'function') ? I18N.t('app.login.toast_password_reset_notice') : '密码已重置，请使用新密码登录';
         document.body.appendChild(t);
         setTimeout(function(){if(t.parentNode)t.parentNode.removeChild(t);},5000);
       }
