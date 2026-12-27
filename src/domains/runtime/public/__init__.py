@@ -7631,6 +7631,75 @@ def alerts_task_terminal(fail_cutoff: str) -> list[tuple]:
         return [tuple(r) for r in (c.fetchall() or [])]
 
 
+def issue_awaiting_input_rows(limit: int = 500) -> list[tuple]:
+    from src.domains.runtime.awaiting_input import AWAITING_INPUT_STATUS
+    from src.kernel.issue_ident import canonical_issue_ref, normalize_issue_ident
+    from src.kernel.task_states import ACTIVE_TASK_STATUSES
+    placeholders = ",".join("?" for _ in ACTIVE_TASK_STATUSES)
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT repo_key, issue_number, user_id, updated_at, assignee, created_by "
+            "FROM issue WHERE status=? ORDER BY id DESC LIMIT ?",
+            (AWAITING_INPUT_STATUS, max(1, int(limit))))
+        rows = [tuple(r) for r in (c.fetchall() or [])]
+        if not rows:
+            return []
+        c.execute(
+            f"SELECT DISTINCT repo_key, issue_id FROM agent_tasks "
+            f"WHERE status IN ({placeholders})", ACTIVE_TASK_STATUSES)
+        live = {(str(r[0] or "").strip(), str(r[1] or "").strip())
+                for r in (c.fetchall() or [])}
+    out = []
+    for r in rows:
+        ident = normalize_issue_ident(r[1])
+        if not ident:
+            continue
+        if (str(r[0] or "").strip(), canonical_issue_ref(ident)) in live:
+            continue
+        out.append(r)
+    return out
+
+
+def alerts_issue_awaiting_input_stale(warn_hours=None, sla_hours=None,
+                                      scan_limit: int = 500) -> dict | None:
+    from src.domains.runtime.awaiting_input import (
+        AWAITING_INPUT_SLA_HOURS,
+        AWAITING_INPUT_WARN_HOURS,
+        read_state,
+    )
+    warn_h = (AWAITING_INPUT_WARN_HOURS if warn_hours is None
+              else float(warn_hours))
+    sla_h = AWAITING_INPUT_SLA_HOURS if sla_hours is None else float(sla_hours)
+    try:
+        rows = issue_awaiting_input_rows(scan_limit)
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"alerts_issue_awaiting_input_stale scan failed: {e}")
+        return None
+    out: dict = {}
+    for repo_key, issue_number, _user_id, _updated_at, _assignee, _created_by in rows:
+        repo = str(repo_key or "").strip()
+        num = str(issue_number or "").strip()
+        if not repo or not num:
+            continue
+        st = read_state(repo, num)
+        if st.get("read_failed"):
+            return None
+        age_h = st.get("age_hours")
+        if age_h is None:
+            continue
+        m = out.setdefault(repo, {"over_warn": 0, "over_sla": 0, "items": []})
+        over_warn = age_h > warn_h
+        over_sla = age_h > sla_h
+        if over_warn:
+            m["over_warn"] += 1
+        if over_sla:
+            m["over_sla"] += 1
+        if over_warn:
+            m["items"].append({"issue": num, "age_hours": round(age_h, 1),
+                               "over_sla": over_sla})
+    return out
+
+
 def alerts_task_timeout(fail_cutoff: str, signature: str) -> list[tuple]:
     like = f"%{signature}%"
     with _any_cursor() as c:

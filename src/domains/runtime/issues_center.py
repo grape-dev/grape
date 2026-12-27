@@ -1408,7 +1408,8 @@ def _transition_issue_status(repo_key: str, issue_number: int, *,
     ``idempotent_statuses`` 内 → ``already_<status>``；其余 → ``not_transitionable``；
     异常不外抛，返回 ``reason=error``。``row`` 为首行查询结果（id, status, *extra_columns）。
     """
-    num = int(issue_number or 0)
+    from src.domains.runtime.awaiting_input import native_issue_key
+    num = native_issue_key(issue_number)
     base = {"changed": False, "status": "", "current_status": "",
             "prev_status": "", "reason": "", "row": None}
     if not repo_key or (not num and not int(issue_id or 0)):
@@ -1460,7 +1461,7 @@ def _transition_issue_status(repo_key: str, issue_number: int, *,
         return {**base, "reason": "error"}
 
 
-def declare_issue_awaiting_input(repo_key: str, issue_number: int,
+def declare_issue_awaiting_input(repo_key: str, issue_number,
                                  questions: str = "", notify: bool = True,
                                  issue_id: int = 0, actor: str = "",
                                  reason: str = "") -> dict:
@@ -1483,7 +1484,8 @@ def declare_issue_awaiting_input(repo_key: str, issue_number: int,
     - ``missing_repo_or_issue`` / ``missing_questions`` / ``issue_not_found`` / ``error``：
       参数或数据缺失（不改状态，不发通知）。
     """
-    num = int(issue_number or 0)
+    from src.domains.runtime.awaiting_input import native_issue_key
+    num = native_issue_key(issue_number)
     if not repo_key or not num:
         return {"changed": False, "status": "", "current_status": "",
                 "reason": "missing_repo_or_issue"}
@@ -1529,6 +1531,8 @@ def declare_issue_awaiting_input(repo_key: str, issue_number: int,
 
     log.info(f"Issue awaiting-input declared: {repo_key}/#{num} -> awaiting_input "
              f"issue={issue_id} (questions={text[:60]})")
+    from src.domains.runtime.awaiting_input import record_declaration
+    record_declaration(repo_key, num, text)
     _record_issue_status_transition(
         repo_key, num, cur_status, "awaiting_input",
         action="awaiting_input", actor=actor, reason=reason)
@@ -2900,6 +2904,9 @@ def _review_reject(repo_key: str, issue_number: int, target: str = "processing",
         if _changed:
             log.info(f"Issue review-reject({_t}): {repo_key}/#{issue_number} reason={reason[:60]}")
             _questions = (f"审核未通过，Agent 需要你补充信息后继续：{(reason or '').strip()}").rstrip("：")
+            if _t == "awaiting_input":
+                from src.domains.runtime.awaiting_input import record_declaration
+                record_declaration(repo_key, issue_number, _questions)
             maybe_notify_review_point_status(repo_key, issue_number, _t, _questions)
             return f"rejected_{_t}"
         return _review_noop_reason(repo_key, issue_number, _t)
@@ -3242,10 +3249,11 @@ def _schedule_awaiting_notify(repo_key: str, issue_number: int, questions: str):
         log.warning(f"[im-notify] schedule awaiting notify {repo_key}#{issue_number} failed: {e}")
 
 
-def maybe_notify_review_point_status(repo_key: str, issue_number: int, new_status: str,
+def maybe_notify_review_point_status(repo_key: str, issue_number, new_status: str,
                                      text: str = "") -> None:
     try:
-        _num = int(issue_number or 0)
+        from src.domains.runtime.awaiting_input import native_issue_key
+        _num = native_issue_key(issue_number)
         if not _num or new_status not in ("pending_review", "awaiting_input"):
             return
         from src.domains.runtime.im.notify import enqueue_user_notify
@@ -3874,11 +3882,15 @@ def mark_issue_manual_status(repo_key: str, issue_number: "int | str",
             "WHERE repo_key=? AND issue_number=? AND status IN ("
             + ",".join("?" for _ in MARKABLE_PAUSE_STATUSES) + ")",
             (_paused, reason, repo_key, num, *MARKABLE_PAUSE_STATUSES))
+        changed = bool(getattr(c, "rowcount", 0) or 0)
         _rt_db.commit()
         c.execute("SELECT status, stage, owner_agent FROM issue "
                   "WHERE repo_key=? AND issue_number=?", (repo_key, num))
         row = c.fetchone()
     status = (row[0] or "") if row else ""
+    if changed:
+        from src.domains.runtime.awaiting_input import record_declaration
+        record_declaration(repo_key, num, reason)
     if status == _paused:
         _owner = (row[2] or "") if row else ""
         try:

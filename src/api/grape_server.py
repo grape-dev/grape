@@ -288,6 +288,14 @@ async def lifespan(app: FastAPI):
         log.warning(f"Feedback reconcile scheduler start failed: {e}")
 
     try:
+        from src.domains.runtime.awaiting_input_sweep import (
+            start_awaiting_input_sweep_scheduler,
+        )
+        start_awaiting_input_sweep_scheduler()
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"Awaiting-input sweep scheduler start failed: {e}")
+
+    try:
         from src.domains.runtime.storage.upload_cleanup import start_upload_cleanup_scheduler
         start_upload_cleanup_scheduler()
     except Exception as e:
@@ -477,6 +485,7 @@ async def lifespan(app: FastAPI):
         await _shield(_migrate_task, timeout=10, what="knowledge_migrate")
     await _shield(_stop_skill_sync(), what="skill sync scheduler")
     await _shield(_stop_feedback_reconcile(), what="feedback reconcile scheduler")
+    await _shield(_stop_awaiting_input_sweep(), what="awaiting-input sweep scheduler")
     try:
         from src.kernel.security_rotation import stop_rotation_scheduler
         stop_rotation_scheduler()
@@ -502,6 +511,13 @@ async def _stop_skill_sync() -> None:
 async def _stop_feedback_reconcile() -> None:
     from src.api.feedback_issue_converter import stop_feedback_reconcile_scheduler
     await stop_feedback_reconcile_scheduler()
+
+
+async def _stop_awaiting_input_sweep() -> None:
+    from src.domains.runtime.awaiting_input_sweep import (
+        stop_awaiting_input_sweep_scheduler,
+    )
+    await stop_awaiting_input_sweep_scheduler()
 
 
 app = server_common.build_app(

@@ -301,6 +301,22 @@ SEED_RULES: List[Dict[str, Any]] = [
                        "不可用/被跳过或补派失败，需人工核查",
     },
     {
+        "name": "issue_awaiting_input_stale_warning", "kind": "metric", "level": "user",
+        "metric": "issue_awaiting_input_stale_24h",
+        "comparator": "gt", "threshold": 0, "window_sec": 300, "for_sec": 0,
+        "severity": "warning", "seed_source": "GrapeIssueAwaitingInputStale24h",
+        "description": "同仓库有需求停在 awaiting_input 超过 24 小时（等待用户输入超告警线，"
+                       "需核对是否真有待答问题并跟进指派人）",
+    },
+    {
+        "name": "issue_awaiting_input_stale_critical", "kind": "metric", "level": "user",
+        "metric": "issue_awaiting_input_stale_72h",
+        "comparator": "gt", "threshold": 0, "window_sec": 300, "for_sec": 0,
+        "severity": "critical", "seed_source": "GrapeIssueAwaitingInputStale72h",
+        "description": "同仓库有需求停在 awaiting_input 超过 72 小时（超过 SLA）：无待答问题的单"
+                       "由超时推进自动续办，确有待答问题的单需升级指派人/创建人处理",
+    },
+    {
         "name": "gsb_write_ambiguous_repeat", "kind": "metric", "level": "platform",
         "metric": "gsb_write_ambiguous",
         "comparator": "gt", "threshold": 10, "window_sec": 600, "for_sec": 0,
@@ -675,6 +691,8 @@ def _default_repo_dims() -> dict[str, float]:
     """
     return {"task_stuck": 0.0, "task_queued": 0.0,
             "task_timeout": 0.0, "task_model_config_alert": 0.0,
+            "issue_awaiting_input_stale_24h": 0.0,
+            "issue_awaiting_input_stale_72h": 0.0,
             "_done": 0.0, "_bad": 0.0,
             "_mut0_tot": 0.0, "_mut0_bad": 0.0,
             "_mut1_tot": 0.0, "_mut1_bad": 0.0}
@@ -686,6 +704,7 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
                                    get_task_no_progress_threshold_minutes)
     db, db_lock = db_pair("insight")
     now = _now()
+    _repo_metric_sources_ok.clear()
     stuck_bound = _iso(now - timedelta(minutes=get_stuck_threshold_minutes()))
     progress_bound = _iso(now - timedelta(minutes=get_task_no_progress_threshold_minutes()))
     fail_cutoff = _iso(now - timedelta(seconds=FAILURE_WINDOW_SEC))
@@ -853,6 +872,20 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
     except Exception as _e:
         _repo_metrics_ok = False
         log.warning(f"obs serial pr block metric skipped: {_e}")
+    try:
+        _aw_stale = _rt_alerts.alerts_issue_awaiting_input_stale()
+        if _aw_stale is not None:
+            for _metric in _REPO_DIM_METRICS:
+                _repo_metric_sources_ok[_metric] = True
+            for _rk, _aw in _aw_stale.items():
+                m = out.setdefault(_rk, _default_repo_dims())
+                m["issue_awaiting_input_stale_24h"] = float(_aw.get("over_warn") or 0)
+                m["issue_awaiting_input_stale_72h"] = float(_aw.get("over_sla") or 0)
+            for _m in out.values():
+                _m.setdefault("issue_awaiting_input_stale_24h", 0.0)
+                _m.setdefault("issue_awaiting_input_stale_72h", 0.0)
+    except Exception as _e:  # noqa: BLE001
+        log.warning(f"obs awaiting-input stale metric skipped: {_e}")
     for m in out.values():
         tot = m["_done"]
         m["task_failure_rate"] = round(m["_bad"] / tot, 4) if tot else 0.0
@@ -1020,6 +1053,9 @@ def _platform_dim_metrics() -> Dict[str, Dict[str, float]]:
 _platform_dim_metrics_ok = True
 _PLATFORM_DIM_METRICS = frozenset({"runtime_credential_rejected"})
 _SILENCE_RESOLVE_USER_METRICS = frozenset({"task_timeout", "task_model_config_alert"})
+_REPO_DIM_METRICS = frozenset({"issue_awaiting_input_stale_24h",
+                               "issue_awaiting_input_stale_72h"})
+_repo_metric_sources_ok: dict[str, bool] = {}
 
 
 def cleanup_events(days: int = EVENT_RETENTION_DAYS) -> int:
@@ -1754,6 +1790,15 @@ def evaluate_rules() -> Dict[str, Any]:
 
             if (r.get("level") != "platform" and metric in _SILENCE_RESOLVE_USER_METRICS
                     and _repo_metrics_ok):
+                for _odim, _oev in list(_open_by_rule.get(rule_id, {}).items()):
+                    if _odim in _evaluated_dim_keys:
+                        continue
+                    _resolve_open_event(c, rule_id, _odim, _oev["id"], now_iso,
+                                        _open_cache, _open_by_rule, _seen_ids)
+                    resolved += 1
+
+            if (r.get("level") != "platform" and metric in _REPO_DIM_METRICS
+                    and _repo_metric_sources_ok.get(metric)):
                 for _odim, _oev in list(_open_by_rule.get(rule_id, {}).items()):
                     if _odim in _evaluated_dim_keys:
                         continue

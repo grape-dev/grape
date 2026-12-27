@@ -592,6 +592,14 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         log.warning(f"Patrol loop start failed: {e}")
 
+    try:
+        from src.domains.runtime.awaiting_input_sweep import (
+            start_awaiting_input_sweep_scheduler,
+        )
+        start_awaiting_input_sweep_scheduler()
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"Awaiting-input sweep scheduler start failed: {e}")
+
     _knowledge_sync_task = None
     try:
         async def _knowledge_sync_wrapper():
@@ -695,6 +703,13 @@ async def lifespan(app: FastAPI):
         await stop_plugin_sync_scheduler()
     except Exception:
         pass
+    try:
+        from src.domains.runtime.awaiting_input_sweep import (
+            stop_awaiting_input_sweep_scheduler,
+        )
+        await stop_awaiting_input_sweep_scheduler()
+    except Exception as _ae:  # noqa: BLE001
+        log.warning(f"Awaiting-input sweep scheduler stop failed: {_ae}")
     try:
         from src.kernel.security_rotation import stop_rotation_scheduler
         stop_rotation_scheduler()
