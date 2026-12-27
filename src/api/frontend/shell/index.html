@@ -24,11 +24,58 @@
 (function(){var p=new URLSearchParams(location.search);if(localStorage.getItem('token')||p.get('token')||p.get('exchange_code'))document.documentElement.setAttribute('data-logged-in','1');})();
 // Early i18n loading — hide [data-i18n] elements until i18n.js applies translations.
 // Only for non-zh users (zh fallback text in HTML is already correct).
-(function(){var lang=localStorage.getItem('grapeLang')||((location.pathname.indexOf('/en')===0)?'en':'zh');if(lang!='zh')document.documentElement.classList.add('i18n-loading');window.__I18N_CACHE_VER__='295';})();
+(function(){var lang=localStorage.getItem('grapeLang')||((location.pathname.indexOf('/en')===0)?'en':'zh');if(lang!='zh')document.documentElement.classList.add('i18n-loading');window.__I18N_CACHE_VER__='296';})();
 // i18n 加载超时兜底：5 秒后强制移除隐藏状态
 setTimeout(function(){document.documentElement.classList.remove('i18n-loading');},5000);
 </script>
 <script>
+(function () {
+  try {
+    if (!window.__bootErrors) window.__bootErrors = [];
+    var _bootRec = function (info) {
+      try {
+        if (!info || typeof info !== 'object') return;
+        window.__bootErrors.push({
+          type: info.type || 'error',
+          source: info.source || '',
+          message: info.message || '',
+          ts: new Date().getTime()
+        });
+        console.error('[boot-error] 启动异常登记（type=' + (info.type || 'error') + ' source=' + (info.source || 'unknown') + '）：' + (info.message || '(no message)'));
+      } catch (e) {}
+    };
+    var BOOT_CRITICAL_SRC = /(^|\/)(i18n|browser-check|faro|api|pwd-blocklist|worker-name|deeplink|platform-icons|repo-search|app|auto-recovery|host-status)\.js(\?|$)/;
+    var _isBootCritical = function (src) {
+      try { return !!src && BOOT_CRITICAL_SRC.test(String(src)); } catch (e) { return false; }
+    };
+    window.addEventListener('error', function (ev) {
+      try {
+        if (!ev) return;
+        var t = ev.target;
+        if (t && t !== window && (t.src || t.href)) {
+          if (t.__bootErrCounted) return;
+          if (String(t.tagName || '').toLowerCase() !== 'script') return;
+          if (!_isBootCritical(t.src)) return;
+          t.__bootErrCounted = true;
+          _bootRec({ type: 'script', source: (t.src || ''), message: '启动关键脚本加载失败：' + (t.src || '') });
+          return;
+        }
+        var msg = (ev.message || (ev.error && ev.error.message) || 'unknown error');
+        _bootRec({ type: 'error', source: (ev.filename || 'inline'), message: msg });
+      } catch (e) {}
+    }, true);
+    window.addEventListener('unhandledrejection', function (ev) {
+      try {
+        var r = (ev && (ev.reason || (ev.promise && ev.promise.reason))) || null;
+        _bootRec({
+          type: 'unhandledrejection',
+          source: 'promise',
+          message: (r && (r.message || String(r))) || 'unhandled rejection'
+        });
+      } catch (e) {}
+    });
+  } catch (e) {}
+})();
 window.app = window.app || (function () {
   function _hashNav(view, param) {
     try {
@@ -362,10 +409,39 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
         if (_lv2) _target = _lv2;
       }
       var _secs = Math.round(BOOT_WATCHDOG_MS / 1000);
-      console.warn('[boot-watchdog] 页面初始化超过 ' + _secs + ' 秒，显示重试入口（不自动重载）');
+      var _bootErrs = (window.__bootErrors && window.__bootErrors.length) ? window.__bootErrors : null;
+      var _firstErrType = _bootErrs ? (_bootErrs[0].type || 'unknown') : '';
+      var _errList = '';
+      if (_bootErrs) {
+        var _list = [];
+        for (var _bi = 0; _bi < _bootErrs.length; _bi++) {
+          var _be = _bootErrs[_bi] || {};
+          _list.push(_be.message || _be.source || 'unknown');
+        }
+        _errList = _list.join(' | ');
+      }
+      var _titleKey = _bootErrs ? 'app.boot.watchdog_error_title' : 'app.boot.watchdog_title';
+      var _titleFb  = _bootErrs ? '页面加载出错' : '页面还在加载';
+      var _bodyKey  = _bootErrs ? 'app.boot.watchdog_error_body' : 'app.boot.watchdog_body';
+      var _bodyFb   = _bootErrs
+        ? '检测到页面启动异常，请重试或清除缓存后重新加载。'
+        : '服务端响应较慢，已等待 ' + _secs + ' 秒。可以再等一下，或点下方按钮重试。';
+      console.warn('[boot-watchdog] 页面初始化超过 ' + _secs + ' 秒，显示重试入口（不自动重载）' +
+        (_bootErrs ? '；启动异常存在（boot_errors_present=1，共 ' + _bootErrs.length + ' 条）：' + _errList
+                   : '；未观测到启动异常（boot_errors_present=0）'));
+      try {
+        var _faroApi = (window.faro && window.faro.api) || (window.__faro && window.__faro.api) || null;
+        if (_faroApi && typeof _faroApi.pushEvent === 'function') {
+          _faroApi.pushEvent('boot_watchdog_triggered', {
+            boot_errors_present: _bootErrs ? 1 : 0,
+            boot_error_count: _bootErrs ? _bootErrs.length : 0,
+            first_error_type: _firstErrType,
+          });
+        }
+      } catch (eFaro) {}
       _target.innerHTML = '<div style="padding:32px;max-width:520px;margin:0 auto;font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center">' +
-        '<div style="font-size:15px;font-weight:600;color:var(--t1,#1d1d1f);margin-bottom:8px">' + _t('app.boot.watchdog_title', '页面还在加载') + '</div>' +
-        '<div style="font-size:13px;color:var(--t3,#6e6e73);line-height:1.6;margin-bottom:16px">' + _t('app.boot.watchdog_body', '服务端响应较慢，已等待 ' + _secs + ' 秒。可以再等一下，或点下方按钮重试。', { secs: _secs }) + '</div>' +
+        '<div style="font-size:15px;font-weight:600;color:var(--t1,#1d1d1f);margin-bottom:8px">' + _t(_titleKey, _titleFb) + '</div>' +
+        '<div style="font-size:13px;color:var(--t3,#6e6e73);line-height:1.6;margin-bottom:16px">' + _t(_bodyKey, _bodyFb, _bootErrs ? null : { secs: _secs }) + '</div>' +
         '<button id="bwRetry" style="padding:10px 18px;border:none;border-radius:10px;background:var(--a,#0071e3);color:#fff;font-size:13px;font-weight:600;cursor:pointer;margin-right:8px">' + _t('app.boot.watchdog_retry', '重试') + '</button>' +
         '<button id="bwClear" style="padding:10px 18px;border:1px solid var(--bd,#d2d2d7);border-radius:10px;background:var(--bg,#fff);color:var(--t1,#1d1d1f);font-size:13px;font-weight:600;cursor:pointer">' + _t('app.boot.watchdog_clear', '清除缓存并重载') + '</button>' +
         '</div>';
@@ -389,10 +465,25 @@ document.addEventListener('DOMContentLoaded', function(){
 // （内部取 I18N.getLang() 已提交状态），不得用 event.detail.lang——首个派发早于
 // loadPacks，语言包全失败时状态不提交，detail.lang 会点亮未生效语言。
 window.addEventListener('grape:langchange', function(){ _updateAppLangLabel(); });
+function _i18nOk(){
+  return typeof I18N!=='undefined' && I18N && typeof I18N.getLang==='function'
+    && typeof I18N.t==='function';
+}
+function _langNoI18N(){
+  try{
+    var l=localStorage.getItem('grapeLang');
+    if(!l) l=(location.pathname.indexOf('/en')===0)?'en':'zh';
+    return l==='en'?'en':'zh';
+  }catch(e){ return 'zh'; }
+}
 // 语言切换按钮：根据当前语言显示"EN"或"中文"（与 auth.js _updateLangSwitch 逻辑一致）
 function _updateLoginLangLabel(){
   var el=document.getElementById('langSwitchLabel');
   if(!el)return;
+  if(!_i18nOk()){
+    el.textContent=_langNoI18N()==='zh'?'EN':'中文';
+    return;
+  }
   var lang=I18N.getLang();
   var key='app.login.'+(lang==='zh'?'lang_switch_en':'lang_switch_zh');
   var val=I18N.t(key);
@@ -400,6 +491,13 @@ function _updateLoginLangLabel(){
   el.textContent=val;
 }
 function _toggleLoginLang(){
+  if(!_i18nOk()){
+    var l=_langNoI18N();
+    var newLang0=l==='zh'?'en':'zh';
+    try{ localStorage.setItem('grapeLang',newLang0); }catch(e){}
+    _updateLoginLangLabel();
+    return;
+  }
   var newLang=I18N.getLang()==='zh'?'en':'zh';
   I18N.setLang(newLang).then(function(){
     _updateLoginLangLabel();
@@ -407,7 +505,7 @@ function _toggleLoginLang(){
 }
 // 应用内语言切换（双按钮模式，借鉴 grape.example.com）
 function _updateAppLangLabel(){
-  var lang = I18N.getLang();
+  var lang = _i18nOk() ? I18N.getLang() : _langNoI18N();
   // 更新所有语言切换组件的 active 状态
   ['tbLangToggle', 'lobbyLangToggle'].forEach(function(toggleId) {
     var toggle = document.getElementById(toggleId);
@@ -425,6 +523,11 @@ function _updateAppLangLabel(){
   }
 }
 function _setAppLang(lang){
+  if (!_i18nOk()) {
+    try { localStorage.setItem('grapeLang', lang === 'en' ? 'en' : 'zh'); } catch (e) {}
+    _updateAppLangLabel();
+    return;
+  }
   if (lang === I18N.getLang()) return;
   // I18N.setLang 内部调 applyI18nToDOM 更新所有 [data-i18n] 元素文本
   // 引导页动态内容已加 data-i18n 标记，不需要重新渲染
@@ -433,7 +536,7 @@ function _setAppLang(lang){
   });
 }
 function _toggleAppLang(){
-  var newLang = I18N.getLang() === 'zh' ? 'en' : 'zh';
+  var newLang = (_i18nOk() ? I18N.getLang() : _langNoI18N()) === 'zh' ? 'en' : 'zh';
   _setAppLang(newLang);
 }
 // 需求3: 重置密码成功后跳转登录页时显示提示
