@@ -8883,10 +8883,15 @@ def event_issue_id_by_seq(repo_key: str, seq):
         return c.fetchone()
 
 
-_DEFAULT_CAPACITY_STALE_SECONDS = 60
+_DEFAULT_CAPACITY_STALE_SECONDS = 90
+_DEFAULT_CAPACITY_CPU_GATE = 80.0
+_DEFAULT_PENDING_SLOT_WINDOW_SECONDS = 1800
+_DEFAULT_HUNG_TASK_SECONDS = 1800
 CAPACITY_CANDIDATE_FIELDS = (
     "runtime_id", "name", "load_avg", "spec", "mem_available_mb",
     "mem_reported_at", "last_seen_at", "org_id",
+    "device_name", "cpu_percent", "credential_id", "busy_slots", "max_slots",
+    "pending_self_report", "hung_slots",
 )
 _CAPACITY_CREDENTIAL_COLUMNS = frozenset({
     "load_avg",
@@ -8912,16 +8917,80 @@ def _freshest_ts(*raw_values) -> float | None:
     return max(stamps) if stamps else None
 
 
-def _capacity_stale_seconds() -> int:
-    raw = (os.environ.get("RUNTIME_CAPACITY_STALE_SECONDS") or "").strip()
+def _capacity_env_seconds(name: str, default: int) -> int:
+    raw = (os.environ.get(name) or "").strip()
     if raw:
         try:
             value = int(raw)
             if value > 0:
                 return value
         except (TypeError, ValueError):
-            log.debug("invalid RUNTIME_CAPACITY_STALE_SECONDS: %r", raw)
-    return _DEFAULT_CAPACITY_STALE_SECONDS
+            log.debug("invalid %s: %r", name, raw)
+    return default
+
+
+def _capacity_stale_seconds() -> int:
+    return _capacity_env_seconds("RUNTIME_CAPACITY_STALE_SECONDS",
+                                 _DEFAULT_CAPACITY_STALE_SECONDS)
+
+
+def _pending_slot_window_seconds() -> int:
+    return _capacity_env_seconds("RUNTIME_PENDING_SELF_REPORT_WINDOW_SECONDS",
+                                 _DEFAULT_PENDING_SLOT_WINDOW_SECONDS)
+
+
+def _hung_task_seconds() -> int:
+    return _capacity_env_seconds("RUNTIME_HUNG_TASK_SECONDS", _DEFAULT_HUNG_TASK_SECONDS)
+
+
+def _capacity_gate_value(name: str, default: float) -> float:
+    raw = (os.environ.get(name) or "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("0", "off", "disabled", "false", "no"):
+        return 0.0
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else 0.0
+
+
+def _cpu_gate() -> float:
+    return _capacity_gate_value("RUNTIME_CPU_GATE", _DEFAULT_CAPACITY_CPU_GATE)
+
+
+def _load_gate_ratio() -> float:
+    return _capacity_gate_value("RUNTIME_LOAD_GATE", 1.0)
+
+
+def _load1_of(load_avg) -> float | None:
+    try:
+        return float(str(load_avg or "").split(",")[0])
+    except (TypeError, ValueError):
+        return None
+
+
+def _cap_row_get(row, name: str, index: int, default=None):
+    if hasattr(row, name):
+        return getattr(row, name)
+    try:
+        if index < len(row):
+            return row[index]
+    except Exception:
+        return default
+    return default
+
+
+def capacity_device_key(device_name, credential_id) -> str:
+    name = str(device_name or "").strip()
+    if name:
+        return name
+    try:
+        cid = int(credential_id or 0)
+    except (TypeError, ValueError):
+        cid = 0
+    return f"cred-{cid}"
 
 
 def _parse_spec(spec) -> tuple[int | None, float | None]:
@@ -8954,38 +9023,330 @@ def _parse_iso_ts(raw) -> float | None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.timestamp()
     except (TypeError, ValueError):
-        return None
+        try:
+            return float(text)
+        except (TypeError, ValueError):
+            return None
 
 
 def runtime_capacity_ok(row) -> tuple[bool, str]:
-    if row is None:
-        return (True, "fail_open_missing")
-    load_avg = getattr(row, "load_avg", None)
-    spec = getattr(row, "spec", None)
-    mem_available_mb = getattr(row, "mem_available_mb", None)
-    mem_reported_at = getattr(row, "mem_reported_at", None)
-    last_seen_at = getattr(row, "last_seen_at", None)
-    mem_ts = _parse_iso_ts(mem_reported_at)
-    seen_ts = _parse_iso_ts(last_seen_at)
-    metric_ts = mem_ts if mem_available_mb is not None else seen_ts
-    if metric_ts is None or (time.time() - metric_ts) > _capacity_stale_seconds():
-        return (False, f"stale_capacity_metrics_age={mem_reported_at or last_seen_at or '-'}")
-    cores, mem_gb = _parse_spec(spec)
-    if cores is not None and load_avg not in (None, ""):
+    try:
+        if row is None:
+            return (True, "fail_open_missing")
+        load_avg = _cap_row_get(row, "load_avg", 2)
+        spec = _cap_row_get(row, "spec", 3)
+        mem_available_mb = _cap_row_get(row, "mem_available_mb", 4)
+        mem_reported_at = _cap_row_get(row, "mem_reported_at", 5)
+        cpu_percent = _cap_row_get(row, "cpu_percent", 6)
+        last_seen_at = _cap_row_get(row, "last_seen_at", 7)
+        cores, mem_gb = _parse_spec(spec)
+        metric_ts = (_parse_iso_ts(mem_reported_at) if mem_available_mb is not None
+                     else _parse_iso_ts(last_seen_at))
+        stale = metric_ts is None or (time.time() - metric_ts) > _capacity_stale_seconds()
+        reasons: list[str] = []
+        cpu_gate = _cpu_gate()
+        if cpu_gate > 0 and cpu_percent not in (None, ""):
+            try:
+                cpu_value = float(cpu_percent)
+            except (TypeError, ValueError):
+                cpu_value = None
+            if cpu_value is not None and cpu_value > cpu_gate:
+                reasons.append(f"cpu_{cpu_value:g}_over_{cpu_gate:g}")
+        load_ratio = _load_gate_ratio()
+        if cores is not None and load_ratio > 0 and load_avg not in (None, ""):
+            load1 = _load1_of(load_avg)
+            if load1 is not None and load1 > cores * load_ratio:
+                reasons.append(f"load1_{load1:g}_cores_{cores}")
+        if cores is not None and mem_gb is not None and mem_available_mb is not None:
+            try:
+                avail = int(mem_available_mb)
+            except (TypeError, ValueError):
+                avail = None
+            if avail is not None and avail * 10 < mem_gb * 1024:
+                reasons.append(f"low_memory_avail_{avail}mb_of_{mem_gb}g")
+        if stale:
+            if reasons:
+                return (False, "stale_overloaded_" + ";".join(reasons))
+            return (True, "stale_ok_fail_open")
+        if reasons:
+            return (False, ";".join(reasons))
+        return (True, "")
+    except Exception as e:
+        log.debug(f"runtime_capacity_ok guard failed: {e}, fail-open")
+        return (True, "fail_open_error")
+
+
+def _capacity_reason_code(reason: str) -> str:
+    text = str(reason or "")
+    if text.startswith("stale_overloaded"):
+        return "stale_overloaded"
+    if text.startswith("cpu_"):
+        return "cpu_gate"
+    if text.startswith("load1_"):
+        return "load_gate"
+    if text.startswith("low_memory"):
+        return "low_memory"
+    if text.startswith("device_slots_full"):
+        return "device_slots_full"
+    return text.split("_", 1)[0] or "unknown"
+
+
+_CAPACITY_SKIP_COUNTER = None
+
+
+def _capacity_skip_metric(reason_code: str) -> None:
+    global _CAPACITY_SKIP_COUNTER
+    try:
+        from src.domains.runtime.engine import obs_counter as _obs_counter
+        if _CAPACITY_SKIP_COUNTER is None:
+            _CAPACITY_SKIP_COUNTER = _obs_counter.register(
+                "_grape_runtime_dispatch_device_skipped_total",
+                "grape_runtime_dispatch_device_skipped_total",
+                "worker dispatch skipped overloaded or full devices",
+                ["reason"])
+        _obs_counter.increment(_CAPACITY_SKIP_COUNTER, reason=reason_code or "unknown")
+    except Exception as e:
+        log.debug(f"device capacity metric skipped: {type(e).__name__}: {e}")
+
+
+def log_device_capacity_skip(device: str, info: dict, source: str = "") -> None:
+    payload = {
+        "event": "device_capacity_skip",
+        "source": source,
+        "device": device,
+        "reason": (info or {}).get("capacity_reason") or "",
+        "reason_code": (info or {}).get("capacity_reason_code") or "",
+        "cpu_percent": (info or {}).get("cpu_percent"),
+        "load1": (info or {}).get("load1"),
+        "cores": (info or {}).get("cores"),
+        "mem_available_mb": (info or {}).get("mem_available_mb"),
+        "busy_slots": (info or {}).get("busy_slots"),
+        "max_slots": (info or {}).get("max_slots"),
+        "runtime_ids": (info or {}).get("runtime_ids") or [],
+    }
+    log.info("device_capacity_skip " + json.dumps(payload, ensure_ascii=False,
+                                                   sort_keys=True, default=str))
+    _capacity_skip_metric(str(payload.get("reason_code") or ""))
+
+
+def _runtime_slot_usage(c, runtime_ids) -> dict:
+    usage = {}
+    ids = [int(rid) for rid in (runtime_ids or []) if rid is not None]
+    if not ids:
+        return usage
+    from src.kernel.ddl_safety import table_columns_probe
+    try:
+        task_cols, task_err = table_columns_probe(c, "agent_tasks")
+    except Exception:
+        task_cols, task_err = set(), "probe_failed"
+    if task_err or not task_cols:
+        return usage
+    pending_expr = "pending_since" if "pending_since" in task_cols else "NULL"
+    started_expr = "started_at" if "started_at" in task_cols else "NULL"
+    now = time.time()
+    pending_window = _pending_slot_window_seconds()
+    hung_window = _hung_task_seconds()
+    for start in range(0, len(ids), 200):
+        chunk = ids[start:start + 200]
+        ph = ",".join("?" * len(chunk))
         try:
-            load1 = float(str(load_avg).split(",")[0])
-        except (TypeError, ValueError):
-            load1 = None
-        if load1 is not None and load1 > cores * 2:
-            return (False, f"overloaded_load1_{load1:g}_cores_{cores}")
-    if cores is not None and mem_gb is not None and mem_available_mb is not None:
+            c.execute(
+                f"SELECT runtime_id, status, {pending_expr}, {started_expr} "
+                "FROM agent_tasks "
+                f"WHERE runtime_id IN ({ph}) "
+                "AND status IN ('running','dispatched','pending_self_report')",
+                tuple(chunk))
+            rows = c.fetchall() or []
+        except Exception as e:
+            log.debug(f"capacity slot usage query failed: {e}")
+            return usage
+        for row in rows:
+            rid = row[0]
+            try:
+                rid = int(rid or 0)
+            except (TypeError, ValueError):
+                continue
+            slot = usage.setdefault(rid, {"task_slots": 0, "pending_self_report": 0,
+                                           "hung_slots": 0})
+            status = str(row[1] or "")
+            pending_since = row[2] if len(row) > 2 else None
+            started_at = row[3] if len(row) > 3 else None
+            slot["task_slots"] += 1
+            if status == "pending_self_report":
+                since_ts = _parse_iso_ts(pending_since) or _parse_iso_ts(started_at)
+                live = since_ts is None or (now - since_ts) < pending_window
+                if live:
+                    slot["pending_self_report"] += 1
+                else:
+                    slot["hung_slots"] += 1
+            elif started_at:
+                start_ts = _parse_iso_ts(started_at)
+                if start_ts is not None and (now - start_ts) > hung_window:
+                    slot["hung_slots"] += 1
+    return usage
+
+
+def _snapshot_from_capacity_rows(rows) -> dict:
+    out: dict = {}
+    for cand in rows or []:
         try:
-            avail = int(mem_available_mb)
+            rid = int(getattr(cand, "runtime_id", 0) or 0)
         except (TypeError, ValueError):
-            avail = None
-        if avail is not None and avail * 10 < mem_gb * 1024:
-            return (False, f"low_memory_avail_{avail}mb_of_{mem_gb}g")
-    return (True, "")
+            continue
+        device = capacity_device_key(getattr(cand, "device_name", ""),
+                                      getattr(cand, "credential_id", 0))
+        d = out.setdefault(device, {
+            "cpu_percent": None, "load1": None, "cores": None,
+            "mem_available_mb": None, "mem_total_gb": None,
+            "mem_reported_at": None, "updated_at": None,
+            "busy_slots": 0, "max_slots": 0,
+            "pending_self_report": 0, "hung_slots": 0,
+            "runtime_ids": [], "members": [],
+        })
+        d["runtime_ids"].append(rid)
+        d["members"].append(cand)
+        cpu = getattr(cand, "cpu_percent", None)
+        try:
+            cpu_value = float(cpu) if cpu not in (None, "") else None
+        except (TypeError, ValueError):
+            cpu_value = None
+        if cpu_value is not None and (d["cpu_percent"] is None
+                                      or cpu_value > d["cpu_percent"]):
+            d["cpu_percent"] = cpu_value
+        load1 = _load1_of(getattr(cand, "load_avg", None))
+        cores, mem_gb = _parse_spec(getattr(cand, "spec", None))
+        old_ratio = ((d["load1"] / d["cores"]) if d["load1"] is not None
+                     and d["cores"] else -1.0)
+        new_ratio = (load1 / cores) if load1 is not None and cores else -1.0
+        if new_ratio > old_ratio:
+            d["load1"] = load1
+            d["cores"] = cores if cores is not None else d["cores"]
+        elif d["cores"] is None and cores is not None:
+            d["cores"] = cores
+        mem = getattr(cand, "mem_available_mb", None)
+        try:
+            mem_value = int(mem) if mem is not None else None
+        except (TypeError, ValueError):
+            mem_value = None
+        if mem_value is not None and (d["mem_available_mb"] is None
+                                      or mem_value < d["mem_available_mb"]):
+            d["mem_available_mb"] = mem_value
+            d["mem_total_gb"] = mem_gb
+        elif d["mem_total_gb"] is None and mem_gb is not None:
+            d["mem_total_gb"] = mem_gb
+        try:
+            d["busy_slots"] += max(0, int(getattr(cand, "busy_slots", 0) or 0))
+            d["max_slots"] += max(0, int(getattr(cand, "max_slots", 0) or 0))
+            d["pending_self_report"] += max(
+                0, int(getattr(cand, "pending_self_report", 0) or 0))
+            d["hung_slots"] += max(0, int(getattr(cand, "hung_slots", 0) or 0))
+        except (TypeError, ValueError) as _ve:
+            log.debug(f"device capacity slot aggregate skipped: {_ve}")
+        raw_at = getattr(cand, "mem_reported_at", None)
+        raw_seen = getattr(cand, "last_seen_at", None)
+        ts = _parse_iso_ts(raw_at)
+        old_ts = _parse_iso_ts(d["mem_reported_at"])
+        if ts is not None and (old_ts is None or ts > old_ts):
+            d["mem_reported_at"] = raw_at
+        updated = _freshest_ts(raw_at, raw_seen)
+        old_updated = _parse_iso_ts(d["updated_at"])
+        if updated is not None and (old_updated is None or updated > old_updated):
+            d["updated_at"] = max(
+                [raw for raw in (raw_at, raw_seen)
+                 if _parse_iso_ts(raw) is not None],
+                key=_parse_iso_ts)
+    for device, d in out.items():
+        members = d.pop("members", [])
+        ok = True
+        reason = ""
+        stale_reason = ""
+        for member in members:
+            member_ok, member_reason = runtime_capacity_ok(member)
+            if not member_ok:
+                ok = False
+                reason = member_reason
+                break
+            if member_reason and not stale_reason:
+                stale_reason = member_reason
+        if ok and stale_reason:
+            reason = stale_reason
+        if ok and d["max_slots"] > 0 and d["busy_slots"] >= d["max_slots"]:
+            ok = False
+            reason = f"device_slots_full_{d['busy_slots']}_{d['max_slots']}"
+        d["capacity_ok"] = ok
+        d["capacity_reason"] = reason
+        d["capacity_reason_code"] = _capacity_reason_code(reason)
+        d["stale"] = bool(reason.startswith("stale"))
+        d["busy_device_slots"] = d["busy_slots"]
+        d["max_device_slots"] = d["max_slots"]
+    return out
+
+
+def device_capacity_snapshot(cursor=None) -> dict:
+    try:
+        if cursor is None:
+            with _any_cursor() as c:
+                rows = capacity_candidate_rows(c, "ar.status='online' AND ar.healthy=1", ())
+        else:
+            rows = capacity_candidate_rows(cursor, "ar.status='online' AND ar.healthy=1", ())
+    except Exception as e:
+        log.debug(f"device_capacity_snapshot failed: {e}")
+        return {}
+    return _snapshot_from_capacity_rows(rows)
+
+
+def device_capacity_verdicts_from_rows(rows) -> dict:
+    return _snapshot_from_capacity_rows(rows)
+
+
+def runtime_device_verdict(runtime_id) -> tuple[bool, str]:
+    try:
+        with _any_cursor() as c:
+            row = c.execute(
+                "SELECT COALESCE(rc.device_name,''), COALESCE(ar.credential_id,0) "
+                "FROM agent_runtimes ar LEFT JOIN runtime_credentials rc "
+                "ON rc.id=ar.credential_id WHERE ar.id=?",
+                (int(runtime_id),)).fetchone()
+            if not row:
+                return (True, "")
+            key = capacity_device_key(row[0], row[1])
+            rows = capacity_candidate_rows(c, "ar.status='online' AND ar.healthy=1", ())
+            snapshot = _snapshot_from_capacity_rows(rows)
+        info = snapshot.get(key)
+        if info is None:
+            return (True, "device_absent")
+        return (bool(info.get("capacity_ok", True)), str(info.get("capacity_reason") or ""))
+    except Exception as e:
+        log.debug(f"runtime_device_verdict failed runtime={runtime_id}: {e}")
+        return (True, "fail_open_error")
+
+
+def _device_row(conn_cursor_or_db, device: str, rid: int):
+    try:
+        cur = (conn_cursor_or_db.cursor() if hasattr(conn_cursor_or_db, "cursor")
+               else conn_cursor_or_db)
+        rows = capacity_candidate_rows(cur, "ar.status='online' AND ar.healthy=1", ())
+    except Exception:
+        return None
+    members = [row for row in rows or []
+               if capacity_device_key(getattr(row, "device_name", ""),
+                                      getattr(row, "credential_id", 0))
+               == str(device or "").strip()]
+    if not members:
+        return None
+    selected = members[0]
+    stale_candidate = None
+    for row in members:
+        ok, reason = runtime_capacity_ok(row)
+        if not ok:
+            selected = row
+            break
+        if reason and stale_candidate is None:
+            stale_candidate = row
+    else:
+        if stale_candidate is not None:
+            selected = stale_candidate
+    return selected
 
 
 def capacity_candidate_rows(c, where_sql: str, params: tuple, order_sql: str | None = None):
@@ -8994,30 +9355,68 @@ def capacity_candidate_rows(c, where_sql: str, params: tuple, order_sql: str | N
     order = order_sql or _DEFAULT_CAPACITY_ORDER
     cols, err = table_columns_probe(c, "runtime_credentials")
     if not err and _CAPACITY_CREDENTIAL_COLUMNS <= cols:
-        c.execute(
-            "SELECT ar.id, ar.name, rc.load_avg, rc.spec, rc.mem_available_mb,"
-            " rc.mem_reported_at, rc.last_seen_at, ar.org_id, ar.last_seen_at"
-            " FROM agent_runtimes ar"
+        ar_cols, ar_err = table_columns_probe(c, "agent_runtimes")
+        if ar_err:
+            ar_cols = set()
+
+        def rc_expr(name, default):
+            return f"COALESCE(rc.{name}, {default})" if name in cols else default
+
+        def ar_expr(name, default):
+            return f"COALESCE(ar.{name}, {default})" if name in ar_cols else default
+
+        select = (
+            "SELECT ar.id, ar.name, "
+            + rc_expr("load_avg", "''") + ", " + rc_expr("spec", "''") + ", "
+            + rc_expr("mem_available_mb", "NULL") + ", "
+            + rc_expr("mem_reported_at", "NULL") + ", "
+            + rc_expr("last_seen_at", "NULL") + ", " + ar_expr("org_id", "0") + ", "
+            + rc_expr("device_name", "''") + ", " + rc_expr("cpu_percent", "0") + ", "
+            + ar_expr("credential_id", "0") + ", " + ar_expr("busy_slots", "0") + ", "
+            + ar_expr("max_concurrent", "0") + ", " + ar_expr("last_seen_at", "NULL") + ", "
+            + rc_expr("worker_max_concurrent", "0")
+            + " FROM agent_runtimes ar"
             " LEFT JOIN runtime_credentials rc ON rc.id=ar.credential_id"
-            f" WHERE {where_sql} ORDER BY {order}", params)
+            + f" WHERE {where_sql} ORDER BY {order}"
+        )
+        c.execute(select, params)
+        raw_rows = list(c.fetchall() or [])
+        usage = _runtime_slot_usage(c, [row[0] for row in raw_rows])
         rows = []
-        for row in (c.fetchall() or []):
+        for row in raw_rows:
             seen_ts = None
-            raw_seen = (row[8], row[6])
+            raw_seen = (row[13], row[6])
             if _freshest_ts(*raw_seen) is not None:
                 seen_ts = max(
                     (raw for raw in raw_seen if _parse_iso_ts(raw) is not None),
                     key=_parse_iso_ts,
                 )
+            rid = row[0]
+            slot = usage.get(int(rid or 0), {})
+            try:
+                reported_busy = max(0, int(row[11] or 0))
+            except (TypeError, ValueError):
+                reported_busy = 0
+            task_slots = max(0, int(slot.get("task_slots") or 0))
+            busy_slots = max(reported_busy, task_slots)
+            try:
+                max_slots = max(0, int(row[12] or 0), int(row[14] or 0))
+            except (TypeError, ValueError):
+                max_slots = 0
             rows.append(_new_capacity_candidate(
-                row[0], row[1], row[2], row[3], row[4], row[5], seen_ts, row[7]))
+                rid, row[1], row[2], row[3], row[4], row[5], seen_ts, row[7],
+                row[8], row[9], row[10], busy_slots, max_slots,
+                max(0, int(slot.get("pending_self_report") or 0)),
+                max(0, int(slot.get("hung_slots") or 0)),
+            ))
         return rows
     if err:
         log.debug(f"capacity_candidate_rows probe degraded: {err}")
     c.execute(
         f"SELECT ar.id, ar.name, ar.org_id, ar.last_seen_at FROM agent_runtimes ar"
         f" WHERE {where_sql} ORDER BY {order}", params)
-    return [_new_capacity_candidate(row[0], row[1], None, None, None, None, row[3], row[2])
+    return [_new_capacity_candidate(row[0], row[1], None, None, None, None, row[3], row[2],
+                                    "", None, 0, 0, 0, 0, 0)
             for row in (c.fetchall() or [])]
 
 
@@ -9027,14 +9426,22 @@ def first_online_runtime(include_capacity_busy: bool = False):
     excl = " AND ar.credential_id<>0" if disable_recognize_local_engine() else ""
     with _any_cursor() as c:
         rows = capacity_candidate_rows(c, f"ar.status='online' AND ar.healthy=1{excl}", ())
+    if include_capacity_busy:
+        if rows:
+            return (rows[0].runtime_id, rows[0].name)
+        return None
+    snapshot = _snapshot_from_capacity_rows(rows)
+    skipped_devices = set()
     for row in rows or []:
-        if include_capacity_busy:
+        device = capacity_device_key(getattr(row, "device_name", ""),
+                                      getattr(row, "credential_id", 0))
+        info = snapshot.get(device)
+        if info and info.get("capacity_ok"):
             return (row.runtime_id, row.name)
-        ok, reason = runtime_capacity_ok(row)
-        if ok:
-            return (row.runtime_id, row.name)
-        log.info(f"first_online_runtime: engine {row.runtime_id}({row.name}) skipped"
-                 f" (capacity reason={reason})")
+        if device not in skipped_devices:
+            skipped_devices.add(device)
+            log_device_capacity_skip(device, info or {"capacity_reason":
+                                                      "engine_capacity_fail"}, "first_online_runtime")
     return None
 
 

@@ -822,6 +822,34 @@ def _filter_by_health(members: list[dict]) -> list[dict]:
         log.warning(f"_filter_by_health failed, skipping health filter: {e}")
         return members
 
+def _filter_by_device_capacity(members: list[dict], decision_out: dict | None = None) -> list[dict]:
+    if not members:
+        return members
+    try:
+        from src.domains.runtime.public import (
+            capacity_device_key, device_capacity_snapshot, log_device_capacity_skip)
+        snapshot = device_capacity_snapshot()
+    except Exception as e:
+        log.debug(f"_filter_by_device_capacity unavailable: {e}")
+        return members
+    if not snapshot:
+        return members
+    allowed = []
+    skipped = {}
+    for member in members:
+        key = capacity_device_key(member.get("device_name"), member.get("credential_id"))
+        info = snapshot.get(key)
+        if info is None or info.get("capacity_ok", True):
+            allowed.append(member)
+        else:
+            skipped[key] = info
+    if skipped:
+        if decision_out is not None:
+            decision_out["capacity_skipped_devices"] = sorted(skipped)
+        for key, info in skipped.items():
+            log_device_capacity_skip(key, info, "engine_select")
+    return allowed
+
 def _tmp_headroom_guard_on() -> bool:
     return (os.environ.get("DISPATCH_TMP_HEADROOM_GUARD", "on") or "on").strip().lower() != "off"
 
@@ -1043,6 +1071,20 @@ def _engine_loads(engine_ids: list[int]) -> dict[int, int]:
         return {}
     db, lock = _db()
     with lock:
+        try:
+            c = db.cursor()
+            placeholders = ",".join("?" * len(engine_ids))
+            c.execute(
+                "SELECT ar.id, COALESCE(ar.busy_slots, 0), "
+                "(SELECT COUNT(*) FROM agent_tasks t WHERE t.runtime_id=ar.id "
+                " AND t.status IN ('running','dispatched','pending_self_report')) "
+                "FROM agent_runtimes ar "
+                f"WHERE ar.id IN ({placeholders})",
+                tuple(engine_ids))
+            return {int(r[0]): max(int(r[1] or 0), int(r[2] or 0))
+                    for r in c.fetchall()}
+        except Exception as e:
+            log.debug(f"_engine_loads busy query degraded: {e}")
         try:
             c = db.cursor()
             placeholders = ",".join("?" * len(engine_ids))
@@ -1383,7 +1425,7 @@ def _select_rid_from_members(members: list[dict], cfg: dict, repo_key: str,
 
 def pick_engine(repo_key: str, agent_type: str, fallback_runtime_id: int = 0,
                 scene_id: str = "", user_id: int = 0,
-                issue_creator: str = "") -> int | None:
+                issue_creator: str = "", decision_out: dict | None = None) -> int | None:
     cfg = load_engine_selection()
 
     def _log_pick_decision(result: str, selected=None, reason: str = "",
@@ -1423,6 +1465,10 @@ def pick_engine(repo_key: str, agent_type: str, fallback_runtime_id: int = 0,
         all_members = _attach_loads(dedupe_engines(_engines_by_uids(engine_uids, repo, cfg)))
     elif engine_ids:
         all_members = _attach_loads(dedupe_engines(_engines_by_ids(engine_ids, repo, cfg, repo_sets)))
+    if all_members:
+        all_members = _filter_by_device_capacity(all_members, decision_out)
+        if not all_members and decision_out is not None:
+            decision_out["capacity_blocked"] = True
     if engine_uids or engine_ids:
         members = _filter_by_tags(all_members, agent_type)
         if members:
@@ -1440,6 +1486,18 @@ def pick_engine(repo_key: str, agent_type: str, fallback_runtime_id: int = 0,
                                reason="fallback_runtime_id_local_engine_hidden",
                                members=all_members)
             return None
+        try:
+            _fallback_members = _engines_by_ids([int(fallback_runtime_id)], repo, cfg)
+            if _fallback_members and not _filter_by_device_capacity(
+                    _fallback_members, decision_out):
+                if decision_out is not None:
+                    decision_out["capacity_blocked"] = True
+                _log_pick_decision("fallback", selected=None,
+                                   reason="device_capacity_blocked",
+                                   members=_fallback_members)
+                return None
+        except Exception as _fc_e:
+            log.debug(f"pick_engine fallback capacity check skipped: {_fc_e}")
         _log_pick_decision("fallback", selected=int(fallback_runtime_id),
                            reason="fallback_runtime_id", members=all_members)
         return int(fallback_runtime_id)

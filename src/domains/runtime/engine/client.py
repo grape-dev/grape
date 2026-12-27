@@ -564,11 +564,19 @@ class RuntimeClient:
         payload = {"device_name": device_name, "cli_version": cli_version,
                    "runtimes": attach_env_visibility(runtimes)}
         payload.update(self._worker_instance_identity())
+        _mc_report = getattr(self, "worker_max_concurrent_report", None)
+        if _mc_report:
+            payload["max_concurrent"] = int(_mc_report)
+        _spec_report = str(getattr(self, "worker_spec_report", "") or "")
+        if _spec_report:
+            payload["spec"] = _spec_report
         if local_skills is not None:
             payload["local_skills"] = local_skills
         if provider:
             payload["provider"] = provider
         data = await self._request("POST", "/api/runtime/register", payload)
+        self.last_register_correction = (
+            (data or {}).get("corrected_max_concurrent") if isinstance(data, dict) else None)
         for _conflict in ((data or {}).get("instance_conflicts") or []):
             if isinstance(_conflict, dict) and _conflict.get("message"):
                 log.warning("worker_identity_conflict: " + str(_conflict["message"]))

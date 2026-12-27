@@ -1376,8 +1376,12 @@ _derive_max_concurrent() {
   esac
   _mc_mem=$(( _mc_kb / _MC_BYTES_PER_SLOT_KB ))
   _mc_cpu2=$(( _mc_cpu * 2 ))
+  _mc_nproc=$_mc_cpu
+  [ "$_mc_nproc" -gt "$_MC_LEGACY_DEFAULT" ] && _mc_nproc="$_MC_LEGACY_DEFAULT"
+  [ "$_mc_nproc" -lt "$_MC_MIN_CONCURRENT" ] && _mc_nproc="$_MC_MIN_CONCURRENT"
   _mc="$_mc_mem"
   [ "$_mc_cpu2" -lt "$_mc" ] && _mc="$_mc_cpu2"
+  [ "$_mc_nproc" -lt "$_mc" ] && _mc="$_mc_nproc"
   [ "$_mc" -gt "$_MC_LEGACY_DEFAULT" ] && _mc="$_MC_LEGACY_DEFAULT"
   [ "$_mc" -lt "$_MC_MIN_CONCURRENT" ] && _mc="$_MC_MIN_CONCURRENT"
   printf '%s derived' "$_mc"

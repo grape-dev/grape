@@ -1643,8 +1643,18 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                  f"({_directive.get('engine_name') or '-'}) locked, "
                  f"pick_engine/scene pool skipped, seq={seq}")
     else:
+        _a2a_pick_out: dict = {}
         engine_id = pick_engine(repo_key, agent_name, fallback_runtime_id=runtime_id or 0,
-                                scene_id=_a2a_scene, user_id=_a2a_scene_uid)
+                                scene_id=_a2a_scene, user_id=_a2a_scene_uid,
+                                decision_out=_a2a_pick_out)
+        if engine_id is None and _a2a_pick_out.get("capacity_blocked"):
+            _busy_reason = (f"所有可用 device 容量超阈值（CPU/负载/内存/槽位，agent={agent_name}），"
+                            f"任务保持排队等待下一周期")
+            log.info(f"A2A #4558: {_busy_reason}, seq={seq}")
+            return _a2a_capacity_busy_response(
+                repo_key, seq, agent_name, evt, issue_number, _busy_reason,
+                runtime_id=runtime_id, backend=backend,
+                skill_name=skill_name, skill_id=skill_id, skill_path=skill_path)
     from src.domains.runtime.pipeline.event_pipeline import (
         _resolve_transient_dispatch_retry_5098 as _resolve_retry_5098)
     from src.domains.runtime.engine.engine_select import POOL_SOURCE_SCENE_MISSING as _PSM_5098

@@ -2035,6 +2035,43 @@ def _merge_state_db_and_probe_metrics(metrics: dict) -> None:
         log.debug("policy metrics heartbeat snapshot skipped: %s", type(_pm_e).__name__)
 
 
+def _derive_max_concurrent() -> int:
+    from src.domains.runtime.engine.concurrency import resolve_max_concurrent
+    return resolve_max_concurrent()
+
+
+def _shard_max_concurrent(per_engine_quota: int, engine_count: int) -> int:
+    from src.domains.runtime.engine.concurrency import shard_max_concurrent
+    return shard_max_concurrent(per_engine_quota, engine_count)
+
+
+def _reap_defunct_children() -> int:
+    from src.domains.runtime.engine.os_adapter import is_windows
+    if is_windows() or not hasattr(os, "waitpid"):
+        return 0
+    import errno as _errno
+    _wnohang = getattr(os, "WNOHANG", 1)
+    reaped = 0
+    try:
+        while True:
+            try:
+                _pid, _status = os.waitpid(-1, _wnohang)
+                if _pid == 0:
+                    break
+                reaped += 1
+            except ChildProcessError:
+                break
+            except OSError as _e:
+                if _e.errno == _errno.EINTR:
+                    continue
+                break
+    except Exception as _e:
+        log.debug(f"defunct reap failed: {_e}")
+    if reaped:
+        log.info(f"defunct reap: {reaped} child process(es) reaped")
+    return reaped
+
+
 def _collect_worker_metrics() -> dict:
     from src.domains.runtime.engine.os_adapter import is_windows, temp_dir as _os_temp
     metrics = {"cpu_percent": 0.0, "memory_percent": 0.0, "disk_percent": 0.0, "tmp_percent": 0.0, "bandwidth_percent": 0.0, "bandwidth_mbps": 0.0, "load_avg": "", "spec": "", "mem_available_mb": None}
@@ -5608,6 +5645,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
     _empty_ids_warn_at = 0.0
     _empty_ids_warn_interval_s = _empty_ids_warn_interval()
     _capacity_warn_at = -_empty_ids_warn_interval_s
+    _server_engine_cap = 0
     if claim_wait_seconds is None:
         claim_wait_seconds = _claim_wait_seconds_env()
     claim_wait_seconds = max(0.0, float(claim_wait_seconds or 0))
@@ -5635,8 +5673,26 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
         except Exception as _qe:
             log.debug(f"purge {tid}: drop pending reports skipped: {_qe}")
 
-    def _has_free_slot(engine_name: str = "") -> bool:
+    def _effective_engine_cap() -> int:
+        _count = max(1, len(runtime_ids or []))
+        _cap = _shard_max_concurrent(int(max_concurrent), _count)
+        if _server_engine_cap > 0:
+            _cap = min(_cap, _server_engine_cap)
+        return max(1, int(_cap))
+
+    def _engine_active_count(rid) -> int:
+        try:
+            _rid = int(rid)
+        except (TypeError, ValueError):
+            return 0
+        return sum(1 for _obj in active_task_objs.values()
+                   if isinstance(_obj, dict)
+                   and int(_obj.get("_runtime_id") or 0) == _rid)
+
+    def _has_free_slot(engine_name: str = "", rid=None) -> bool:
         if len(active_sessions) >= max_concurrent:
+            return False
+        if rid is not None and _engine_active_count(rid) >= _effective_engine_cap():
             return False
         if engine_name == "hermes" and hermes_active_tids:
             return False
@@ -5753,7 +5809,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                     _reregister_due = True
                 if _probe_reason == "id_missing":
                     continue
-                if not _has_free_slot(engine_by_rid.get(rid, "")):
+                if not _has_free_slot(engine_by_rid.get(rid, ""), rid):
                     _capacity_skipped = True
                     if len(active_sessions) >= max_concurrent:
                         _busy_this_round = True
@@ -5860,7 +5916,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                        run_token=_run_token)
                 continue
             _block_reason = ""
-            if len(active_sessions) >= max_concurrent:
+            if (len(active_sessions) >= max_concurrent
+                    or _engine_active_count(rid) >= _effective_engine_cap()):
                 _block_reason = "worker_capacity"
             elif e == "hermes" and hermes_active_tids:
                 _block_reason = "hermes_serial"
@@ -5886,6 +5943,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
             active_sessions.add(sid)
             active_tasks[tid] = sid
             task["_engine_name"] = e
+            task["_runtime_id"] = rid
             task["_claim_time"] = asyncio.get_running_loop().time()
             active_task_objs[tid] = task
             active_run_tokens[tid] = str((task or {}).get("started_at") or "")
@@ -6265,6 +6323,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
             _recent_logs = _collect_recent_logs()
             _metrics = _collect_worker_metrics()
             _metrics["busy_slots"] = min(len(active_sessions), int(max_concurrent))
+            _metrics["max_concurrent"] = _effective_engine_cap()
             _probe_results = _collect_worker_probe_results()
             ok = await client.heartbeat(runtime_ids, log_lines=_recent_logs, metrics=_metrics, probe_results=_probe_results)
             _absorb_wake_claims(ok)
@@ -6273,6 +6332,24 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                     _ack_sent_logs(_recent_logs)
                 heartbeat_fail_streak = 0
                 log.debug(f"heartbeat ok, ids={runtime_ids}")
+                try:
+                    _corr = ok.get("corrected_max_concurrent")
+                    if _corr is not None and int(_corr) > 0:
+                        _corr_int = max(2, int(_corr))
+                        _server_engine_cap = _corr_int
+                        _total_cap = _corr_int * max(1, len(runtime_ids or []))
+                        if _total_cap < int(max_concurrent):
+                            log.warning(
+                                f"max_concurrent corrected by server: per_engine="
+                                f"{_effective_engine_cap()} total={max_concurrent} -> "
+                                f"{_total_cap}")
+                            max_concurrent = _total_cap
+                        try:
+                            client.worker_max_concurrent_report = _effective_engine_cap()
+                        except Exception as _cre:
+                            log.debug(f"worker max_concurrent report sync skipped: {_cre}")
+                except (TypeError, ValueError) as _ce:
+                    log.debug(f"max_concurrent correction ignored: {_ce}")
                 if _probe_results:
                     _mark_probe_fingerprint_sent(_probe_results)
                 cancelled_tasks = ok.get("cancelled_tasks", [])
@@ -6479,6 +6556,10 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 else:
                     log.warning(f"sid watchdog: cleaned ghost tid={_tid} sid={_sid} (server status={_state}, no task obj for kill)")
 
+        try:
+            _reap_defunct_children()
+        except Exception as _re:
+            log.debug(f"defunct reap in poll loop failed: {_re}")
         if _busy_this_round:
             _idle_interval = max(0.0, float(poll_interval or 0)) * 2
         else:
@@ -6943,6 +7024,12 @@ def main():
         _local_skills = _scan_local_skills()
         _touch_liveness_heartbeat()
         try:
+            client.worker_spec_report = str(_collect_worker_metrics().get("spec") or "")
+            client.worker_max_concurrent_report = _shard_max_concurrent(
+                max_concurrent, max(1, len(installed)))
+        except Exception as _wcr_e:
+            log.debug(f"worker concurrency report build skipped: {_wcr_e}")
+        try:
             ids, probe_url = await client.register(installed, device_name=device,
                                                    cli_version=_read_local_worker_version(),
                                                    local_skills=_local_skills)
@@ -6956,6 +7043,18 @@ def main():
         if _register_failed(ids, installed):
             log.error("Register failed (check RUNTIME_TOKEN / server URL)")
             return
+        try:
+            _reg_corr = getattr(client, "last_register_correction", None)
+            if _reg_corr is not None and int(_reg_corr) > 0:
+                _reg_cap = max(2, int(_reg_corr))
+                _reg_total = _reg_cap * max(1, len(ids or []))
+                if _reg_total < int(max_concurrent):
+                    log.warning(
+                        f"max_concurrent corrected by server at register: "
+                        f"total={max_concurrent} -> {_reg_total}")
+                    max_concurrent = _reg_total
+        except (TypeError, ValueError) as _rce:
+            log.debug(f"register max_concurrent correction ignored: {_rce}")
         _clear_credential_terminal()
         global _OBS_SUPPORT
         if probe_url:

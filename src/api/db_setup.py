@@ -10771,6 +10771,19 @@ register_migration(
     post_check=_post_node_mem_capacity_columns,
 )
 
+from src.domains.runtime.migrations.worker_max_concurrent_column import (
+    add_worker_max_concurrent_column as _fn_worker_max_concurrent_column,
+    verify_worker_max_concurrent_column as _post_worker_max_concurrent_column,
+)
+register_migration(
+    version="202612270001",
+    name="issue4558-worker-max-concurrent-column",
+    kind="safe",
+    fn=_fn_worker_max_concurrent_column,
+    domains=("runtime",),
+    post_check=_post_worker_max_concurrent_column,
+)
+
 
 from src.domains.runtime.migrations.events_cascade_columns import (
     add_events_cascade_columns as _fn_events_cascade_columns,
@@ -12700,8 +12713,6 @@ register_migration(
     fn=_fn_tombstone_scope_columns,
     post_check=_post_tombstone_scope_columns,
 )
-
-
 def _fn_resolve_ghost_firing_events_issue4890() -> None:
     from datetime import datetime, timezone
     with db_lock:

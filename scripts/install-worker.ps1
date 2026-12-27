@@ -852,12 +852,18 @@ function Resolve-WorkerMaxConcurrent {
     if ($TotalMemoryBytes -gt 0 -and $cpuCount -gt 0) {
         $byMem = [long][math]::Floor($TotalMemoryBytes / 1.5GB)
         $byCpu = [long]$cpuCount * 2
+        $byNproc = [long][math]::Min($MaxConcurrentCap, [math]::Max($MinConcurrent, $cpuCount))
         $max = $byMem
         if ($byCpu -lt $max) { $max = $byCpu }
+        if ($byNproc -lt $max) { $max = $byNproc }
         if ($max -gt $MaxConcurrentCap) { $max = $MaxConcurrentCap }
         if ($max -lt $MinConcurrent) { $max = $MinConcurrent }
     } else {
-        $max = $MaxConcurrentCap
+        if ($cpuCount -gt 0) {
+            $max = [long][math]::Min($MaxConcurrentCap, [math]::Max($MinConcurrent, $cpuCount))
+        } else {
+            $max = $MaxConcurrentCap
+        }
     }
     return [pscustomobject]@{ Value = $max; Source = 'derived' }
 }
@@ -1381,5 +1387,3 @@ if ($installOutcome -eq "installed") {
     Log "  Manual intervention needed: inspect $workerLog, then start the daemon manually: powershell -NoProfile -ExecutionPolicy Bypass -File $startScript"
     Log "  Suggested next step: fix the cause above, then re-run the installer"
 }
-
-

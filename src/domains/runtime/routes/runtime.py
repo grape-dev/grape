@@ -781,6 +781,8 @@ class RuntimeRegBody(BaseModel):
     host_name: str = ""
     workdir: str = ""
     pid: int = 0
+    spec: str = ""
+    max_concurrent: int | None = None
 
 
 class RuntimeInfo(BaseModel):
@@ -814,6 +816,7 @@ class _HeartbeatBodyBase(BaseModel):
     spec: str = ""
     mem_available_mb: int | None = None
     busy_slots: int | None = None
+    max_concurrent: int | None = None
     acp_state_db_bytes: float = 0.0
     acp_state_db_cleanup_counts: str = ""
     acp_state_db_bytes_freed_total: float = 0.0
@@ -957,6 +960,115 @@ def _credential_max_concurrent(cursor, credential_id) -> int:
         return 0
 
 
+def _spec_cores(spec) -> int | None:
+    import re as _re
+    match = _re.match(r"^\s*(\d+)\s*C", str(spec or ""), _re.IGNORECASE)
+    return int(match.group(1)) if match else None
+
+
+def _spec_max_concurrent_quota(spec) -> int | None:
+    cores = _spec_cores(spec)
+    if cores is None or cores < 1:
+        return None
+    return min(20, max(2, cores))
+
+
+def _runtime_credential_columns(c) -> set:
+    from src.kernel.ddl_safety import table_columns_probe
+    cols, err = table_columns_probe(c, "runtime_credentials")
+    return set() if err else set(cols)
+
+
+def _device_concurrency_correction(c, credential_id: int,
+                                   reported_override: int | None = None) -> int | None:
+    try:
+        cols = _runtime_credential_columns(c)
+        if "spec" not in cols:
+            return None
+        spec_expr = "COALESCE(spec, '')"
+        if "device_name" in cols:
+            row = c.execute(
+                f"SELECT COALESCE(device_name, ''), {spec_expr} FROM runtime_credentials WHERE id=?",
+                (int(credential_id),)).fetchone()
+        else:
+            row = c.execute(
+                f"SELECT '', {spec_expr} FROM runtime_credentials WHERE id=?",
+                (int(credential_id),)).fetchone()
+        if not row:
+            return None
+        device_key = str(row[0] or "").strip()
+        spec = row[1] or ""
+        worker_expr = ("COALESCE(rc.worker_max_concurrent, 0)"
+                       if "worker_max_concurrent" in cols else "0")
+        if device_key and "device_name" in cols:
+            c.execute(
+                f"SELECT rc.id, {worker_expr}, COUNT(ar.id), COALESCE(rc.spec, '') "
+                "FROM runtime_credentials rc "
+                "LEFT JOIN agent_runtimes ar ON ar.credential_id=rc.id "
+                "WHERE TRIM(COALESCE(rc.device_name, ''))=? "
+                f"GROUP BY rc.id, COALESCE(rc.spec, ''), {worker_expr}",
+                (device_key,))
+        else:
+            c.execute(
+                f"SELECT rc.id, {worker_expr}, COUNT(ar.id), COALESCE(rc.spec, '') "
+                "FROM runtime_credentials rc "
+                "LEFT JOIN agent_runtimes ar ON ar.credential_id=rc.id "
+                "WHERE rc.id=? "
+                f"GROUP BY rc.id, COALESCE(rc.spec, ''), {worker_expr}",
+                (int(credential_id),))
+        rows = c.fetchall() or []
+    except Exception as e:
+        log.debug(f"device concurrency check query failed cred={credential_id}: {e}")
+        return None
+    engines = 0
+    reported_total = 0
+    max_reported = 0
+    fallback_spec = ""
+    for row in rows:
+        try:
+            row_cid = int(row[0] or 0)
+            engines += max(0, int(row[2] or 0))
+            if row_cid == int(credential_id) and reported_override is not None:
+                reported = max(0, int(reported_override))
+            else:
+                reported = max(0, int(row[1] or 0))
+            reported_total += reported * max(0, int(row[2] or 0))
+            max_reported = max(max_reported, reported)
+            if not fallback_spec and row[3]:
+                fallback_spec = str(row[3])
+        except (TypeError, ValueError):
+            continue
+    quota = _spec_max_concurrent_quota(spec or fallback_spec)
+    if quota is None or engines <= 0 or reported_total <= quota:
+        return None
+    correction = max(2, quota // engines)
+    if correction >= max_reported:
+        log.warning(f"max_concurrent overprovision cannot be reduced further: "
+                    f"cred={credential_id} engines={engines} reported_total={reported_total} "
+                    f"quota={quota} floor={correction}")
+        return None
+    log.warning(
+        f"max_concurrent overprovision: cred={credential_id} engines={engines} "
+        f"reported_total={reported_total} > quota={quota}, correction={correction}")
+    return correction
+
+
+def _store_worker_concurrency_report(c, credential_id: int,
+                                     reported_max_concurrent: int | None,
+                                     spec: str = "") -> None:
+    try:
+        cols = _runtime_credential_columns(c)
+        if reported_max_concurrent is not None and "worker_max_concurrent" in cols:
+            c.execute(
+                "UPDATE runtime_credentials SET worker_max_concurrent=? WHERE id=?",
+                (max(0, int(reported_max_concurrent)), int(credential_id)))
+        if spec and "spec" in cols:
+            c.execute("UPDATE runtime_credentials SET spec=? WHERE id=?",
+                      (str(spec), int(credential_id)))
+    except Exception as e:
+        log.warning(f"worker concurrency report store failed cred={credential_id}: {e}")
+
+
 def _resolve_probe_fresh_window() -> int:
     _interval = resolve_probe_interval_seconds()
     _default = 2 * _interval
@@ -1052,6 +1164,7 @@ def _sanitize_ri_provider_id(ri_val, credential_id: int):
 def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int = Depends(_require_credential)):
     registered = []
     instance_conflicts: list[dict] = []
+    registered_correction = None
     client_ip = _client_ip(request)
     _device_governance = "legacy"
     try:
@@ -1422,6 +1535,11 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 pass
             registered.append({"id": rid, "name": name,
                                "desired_plugins": _desired_plugins, "engine_uid": _engine_uid})
+        if body.max_concurrent is not None or body.spec:
+            _store_worker_concurrency_report(c, credential_id, body.max_concurrent, body.spec)
+        if body.max_concurrent is not None:
+            registered_correction = _device_concurrency_correction(
+                c, credential_id, int(body.max_concurrent))
         _cred_max = _credential_max_concurrent(c, credential_id)
         db.commit()
     probe_url = ""
@@ -1441,6 +1559,8 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
              "max_concurrent": _cred_max}
     if instance_conflicts:
         _resp["instance_conflicts"] = instance_conflicts
+    if registered_correction is not None:
+        _resp["corrected_max_concurrent"] = registered_correction
     return _resp
 
 
@@ -1453,6 +1573,7 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
     now = datetime.now(timezone.utc).isoformat()
     client_ip = _client_ip(request)
     cancelled_tasks = []
+    _corrected = None
     with _runtime_cursor() as c:
         _set = ["last_seen_at=?", "last_ip=?"]
         _vals: list = [now, client_ip]
@@ -1484,6 +1605,11 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
         if body.spec:
             _set.append("spec=?")
             _vals.append(body.spec)
+        if body.max_concurrent is not None:
+            _mc_cols = _runtime_credential_columns(c)
+            if "worker_max_concurrent" in _mc_cols:
+                _set.append("worker_max_concurrent=?")
+                _vals.append(max(0, int(body.max_concurrent)))
         for _acp_col, _acp_val in (("acp_state_db_bytes", body.acp_state_db_bytes),
                                    ("acp_state_db_cleanup_counts", body.acp_state_db_cleanup_counts),
                                    ("acp_state_db_bytes_freed_total", body.acp_state_db_bytes_freed_total),
@@ -1789,6 +1915,9 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                                  engine_type=_et_hb)
             except Exception as _at_e:
                 log.warning(f"heartbeat agent_tags derive failed: {_at_e}")
+        if body.max_concurrent is not None:
+            _corrected = _device_concurrency_correction(
+                c, credential_id, int(body.max_concurrent))
         _cred_max = _credential_max_concurrent(c, credential_id)
         try:
             c.connection.commit()
@@ -1890,9 +2019,12 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
     _wake_claim_runtimes = [int(_c.get("runtime_id") or 0) for _c in _wake_claims
                             if _c.get("task_id")]
 
-    return {"status": "ok", "cancelled_tasks": cancelled_tasks, "latest_version": _latest_ver,
-            "wake_claim_runtimes": _wake_claim_runtimes, "wake_claims": _wake_claims,
-            "max_concurrent": _cred_max, "log_ingest": _log_ingest}
+    _resp = {"status": "ok", "cancelled_tasks": cancelled_tasks, "latest_version": _latest_ver,
+             "wake_claim_runtimes": _wake_claim_runtimes, "wake_claims": _wake_claims,
+             "max_concurrent": _cred_max, "log_ingest": _log_ingest}
+    if _corrected is not None:
+        _resp["corrected_max_concurrent"] = _corrected
+    return _resp
 
 
 @router.get("/admin/event-bus", operation_id="runtime_event_bus", summary="Event bus debug")

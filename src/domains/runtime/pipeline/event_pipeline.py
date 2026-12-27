@@ -1611,36 +1611,60 @@ def _capacity_runtime_rows(c, where_sql: str, params: tuple, order_sql: str | No
     return capacity_candidate_rows(c, where_sql, params, order_sql=order_sql)
 
 
-def _filter_capacity_rows(rows):
-    from src.domains.runtime.public import runtime_capacity_ok
+def pick_online_runtime_with_capacity(c, where_sql: str, params: tuple):
+    rows = _capacity_runtime_rows(c, where_sql, params)
+    ok_rows = _filter_capacity_rows(rows)
+    if not ok_rows:
+        return None
+    return (ok_rows[0].runtime_id, ok_rows[0].name)
 
+
+def _filter_capacity_rows(rows):
+    from src.domains.runtime.public import (
+        capacity_device_key, device_capacity_snapshot, device_capacity_verdicts_from_rows,
+        log_device_capacity_skip, runtime_capacity_ok)
+    row_list = list(rows or [])
+    try:
+        snapshot = device_capacity_snapshot()
+    except Exception:
+        snapshot = {}
+    fallback_snapshot = None
     ok_rows = []
-    for cand in rows or []:
-        ok, reason = runtime_capacity_ok(cand)
+    skipped = set()
+    for cand in row_list:
+        key = capacity_device_key(getattr(cand, "device_name", ""),
+                                  getattr(cand, "credential_id", 0))
+        info = snapshot.get(key)
+        if info is None:
+            if fallback_snapshot is None:
+                fallback_snapshot = device_capacity_verdicts_from_rows(row_list)
+            info = fallback_snapshot.get(key)
+        if info is not None:
+            ok = bool(info.get("capacity_ok", True))
+            reason = str(info.get("capacity_reason") or "")
+        else:
+            ok, reason = runtime_capacity_ok(cand)
         if ok:
             ok_rows.append(cand)
         else:
+            if key not in skipped:
+                skipped.add(key)
+                log_device_capacity_skip(key, info or {"capacity_reason": reason},
+                                         "event_pipeline")
             log.info(f"Pipeline: engine {getattr(cand, 'runtime_id', None)}"
                      f"({getattr(cand, 'name', None)}) skipped"
-                     f" by capacity guard (reason={reason})")
+                     f" by device capacity guard (device={key} reason={reason})")
     return ok_rows
 
 
 def _engine_capacity_ok(engine_id: int) -> bool:
     try:
-        with db_lock:
-            c = _rt_db.cursor()
-            try:
-                rows = _capacity_runtime_rows(
-                    c, "ar.status='online' AND ar.healthy=1 AND ar.id=?", (int(engine_id),))
-            finally:
-                try:
-                    c.close()
-                except Exception:
-                    pass
-        if not rows:
-            return True
-        return bool(_filter_capacity_rows(rows))
+        from src.domains.runtime.public import runtime_device_verdict
+        ok, reason = runtime_device_verdict(int(engine_id))
+        if not ok:
+            log.info(f"Pipeline: engine {engine_id} skipped by device capacity guard "
+                     f"(reason={reason})")
+        return bool(ok)
     except Exception as _e:
         log.warning(f"Pipeline: capacity check failed engine={engine_id}: {_e}")
         return True
@@ -6885,9 +6909,11 @@ def _stage_dispatch_3(state):
     state._scene_missing = state._pool_source == POOL_SOURCE_SCENE_MISSING
     if state._scene_missing:
         _land_scene_missing_payload(state.seq, state.repo_key, state._issue_scene, state.agent_type)
+    _pick_capacity_out: dict = {}
     try:
         state.engine_id = pick_engine(state.repo_key, state.agent_type, fallback_runtime_id=state.runtime_id or 0,
-                                scene_id=state._issue_scene, user_id=state._issue_scene_uid)
+                                scene_id=state._issue_scene, user_id=state._issue_scene_uid,
+                                decision_out=_pick_capacity_out)
         log.info(f"Pipeline: pick_engine returned engine_id={state.engine_id} for repo={state.repo_key} agent={state.agent_type} seq={state.seq}")
     except Exception as _pe:
         log.warning(f"Pipeline: pick_engine exception: {_pe}")
@@ -6896,6 +6922,8 @@ def _stage_dispatch_3(state):
         state.engine_id, state._pool_engine_ids, state._issue_scene or "", state.agent_type, state.repo_key,
         state._issue_scene_uid, state._scene_missing)
     if state.engine_id is None:
+        if _pick_capacity_out.get("capacity_blocked"):
+            return _defer_capacity_busy(state, reason="device_capacity_busy")
         log.info(f"Pipeline: no available engine for repo={state.repo_key} agent={state.agent_type}, seq={state.seq}, skip")
         _create_failed_task(state.repo_key, state.seq, state.agent_type, state.backend or "", state.skill_name,
                             state.skill_path, state.skill_id, state.evt, state.issue_id, state.runtime_id or 0,
@@ -11963,5 +11991,3 @@ def _vcs_get_issue(repo_key: str, num: str, client=None, timeout: float = 30.0) 
         return ("unknown", {})
     except Exception:
         return ("unknown", {})
-
-
