@@ -1242,6 +1242,36 @@ if ! _install_grape_env_wrapper; then
 fi
 # #4479 wrapper end
 
+_verify_grape_cli_deploy_gate() {
+  _gate_bin="$VENV/bin/grape"
+  if [ ! -x "$_gate_bin" ]; then
+    log "Warning: no '$_gate_bin' installed; deploy gate $GRAPE_CLI_MIN_VERSION not verified (worker keeps running)."
+    return 0
+  fi
+  _gate_out="$("$_gate_bin" --version 2>/dev/null || true)"
+  _gate_line="$(printf '%s\n' "$_gate_out" | awk 'NF { line = $0 } END { if (line != "") print line }')"
+  _gate_actual="$(printf '%s' "$_gate_line" | grep -oE '[0-9]+(\.[0-9]+)*' | head -n 1 || true)"
+  if [ -z "$_gate_actual" ]; then
+    log "Warning: installed grape CLI version is unparsable (${_gate_line}); deploy gate $GRAPE_CLI_MIN_VERSION not verified (worker keeps running)."
+    return 0
+  fi
+  if awk -v have="$_gate_actual" -v want="$GRAPE_CLI_MIN_VERSION" 'BEGIN {
+        n = split(have, a, "."); m = split(want, b, ".")
+        k = (n > m ? n : m)
+        for (i = 1; i <= k; i++) {
+          av = (i <= n ? a[i] + 0 : 0); bv = (i <= m ? b[i] + 0 : 0)
+          if (av < bv) exit 1
+          if (av > bv) exit 0
+        }
+        exit 0
+      }'; then
+    log "grape CLI deploy gate verified: ${_gate_actual} >= $GRAPE_CLI_MIN_VERSION"
+  else
+    fail "grape CLI ${_gate_actual} is below deploy gate $GRAPE_CLI_MIN_VERSION (missing GRAPE_AUTH_FILE fallback); upgrade: pip install --upgrade git+https://gitcode.com/grape-dev/grape-cli.git (or rebuild the worker package so wheels/ carries a newer grape_cli wheel), then re-run install-worker.sh"
+  fi
+}
+_verify_grape_cli_deploy_gate
+
 # ===== 4.6 安装后 CLI smoke（#2789 P0-1，#4479 扩展）=====
 # 显式带污染环境跑一次（脚本顶部 unset 只作用于本进程，不能证明污染下可用）：
 # - PYTHONPATH=/app：容器基线污染（#2789）
