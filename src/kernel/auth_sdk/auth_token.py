@@ -195,6 +195,8 @@ def classify_session_token_failure(token: str, task_status: str = "") -> str:
         return MISSING_TOKEN
     if status == "valid":
         return ""
+    if state.get("revoked"):
+        return TOKEN_REVOKED_OR_TASK_FINISHED
     if _is_task_finished(task_status):
         return TOKEN_REVOKED_OR_TASK_FINISHED
     return SNAPSHOT_EXPIRED

@@ -130,3 +130,37 @@ def test_renew_self_heals_expired_token_of_running_task():
     assert new_tok and new_tok != old_tok
     assert verify_session_token(new_tok) is not None
     assert _snapshot_token(tid) == new_tok
+
+
+def test_classify_failure_treats_expired_revoked_token_as_revoked():
+    from src.domains.mgmt.public import session_token_set_expiry
+    from src.kernel.auth_sdk.auth_token import (
+        TOKEN_REVOKED_OR_TASK_FINISHED, classify_session_token_failure,
+        revoke_session_token)
+
+    tid, tok = _enqueue()
+    _set_status(tid, "running")
+    assert revoke_session_token(tid) is True
+    assert session_token_set_expiry(tid, int(time.time()) - 1) >= 1
+
+    assert classify_session_token_failure(tok, "running") == TOKEN_REVOKED_OR_TASK_FINISHED
+    assert classify_session_token_failure(tok, "") == TOKEN_REVOKED_OR_TASK_FINISHED
+
+
+def test_classify_failure_keeps_grace_period_revoked_token_valid():
+    from src.domains.mgmt.public import session_token_set_expiry
+    from src.kernel.auth_sdk.auth_token import (
+        TOKEN_REVOKED_OR_TASK_FINISHED, classify_session_token_failure,
+        inspect_session_token, revoke_session_token)
+
+    tid, tok = _enqueue()
+    _set_status(tid, "running")
+    assert revoke_session_token(tid) is True
+    state = inspect_session_token(tok)
+    assert state.get("status") == "valid"
+    assert state.get("revoked") is True
+    assert classify_session_token_failure(tok, "running") == ""
+    assert classify_session_token_failure(tok, "completed") == ""
+
+    assert session_token_set_expiry(tid, int(time.time()) - 1) >= 1
+    assert classify_session_token_failure(tok, "running") == TOKEN_REVOKED_OR_TASK_FINISHED
