@@ -1,5 +1,6 @@
 import os
 import sys
+import threading
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -116,35 +117,59 @@ def test_single_lock_holds_at_most_one_task(monkeypatch):
     _mk_stale_tasks(3)
     monkeypatch.setattr(svc, "_STALE_SWEEP_MAX_TASKS", 3)
 
-    state = {"serial": 0, "depth": 0}
+    state = {"depth": 0}
     judged = []
+    yields = []
 
     class _Probe:
+        def __init__(self):
+            self._lock = threading.Lock()
+            self._held = 0
+
         def __enter__(self):
-            state["serial"] += 1
+            if self._held == 0:
+                self._lock.acquire()
+            self._held += 1
             state["depth"] += 1
             return self
 
         def __exit__(self, *exc):
             state["depth"] -= 1
+            self._held -= 1
+            if self._held == 0:
+                self._lock.release()
             return False
+
+        def try_acquire(self):
+            if self._held > 0:
+                return False
+            ok = self._lock.acquire(blocking=False)
+            if ok:
+                self._lock.release()
+            return ok
+
+    probe = _Probe()
+    real_iter = svc._iter_locked_rows
+
+    def _spy_iter(ids, fetch_row):
+        for row in real_iter(ids, fetch_row):
+            yields.append((state["depth"], probe.try_acquire()))
+            yield row
 
     real_holder = svc._session_serial_holder
 
     def _spy_holder(c, tid):
-        if state["depth"] > 0:
-            judged.append((state["serial"], tid))
+        judged.append((tid, state["depth"]))
         return real_holder(c, tid)
 
-    monkeypatch.setattr(svc, "db_lock", _Probe())
+    monkeypatch.setattr(svc, "db_lock", probe)
+    monkeypatch.setattr(svc, "_iter_locked_rows", _spy_iter)
     monkeypatch.setattr(svc, "_session_serial_holder", _spy_holder)
     svc._check_stale_queued_tasks()
 
-    per_lock = {}
-    for serial, tid in judged:
-        per_lock.setdefault(serial, set()).add(tid)
     assert judged, "一轮扫描没有任何任务被判定，用例无效"
-    multi = {s: sorted(t) for s, t in per_lock.items() if len(t) > 1}
-    assert not multi, f"同一把锁内判了多个任务: {multi}"
-    assert len({s for s, _ in judged}) == len({t for _, t in judged}), \
-        "每个任务都应在各自独立的锁内判定"
+    assert all(depth == 0 for _, depth in judged), \
+        f"判定体执行时应不持有 db_lock: {judged}"
+    assert yields, "一轮扫描在 yield 处未产出任何行，用例无效"
+    assert all(depth == 0 and ok for depth, ok in yields), \
+        f"yield 处应可非阻塞 acquire 成功且不持锁: {yields}"
