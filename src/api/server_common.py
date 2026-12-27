@@ -358,6 +358,16 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
             http_status = 503
         else:
             checks["migration"] = "ok"
+        try:
+            from src.domains.runtime.im import engine_wiring as _im_wiring
+            _im_engine = _im_wiring.get_current_engine()
+            _mig_014_error = getattr(_im_engine, "migration_014_error", None) if _im_engine else None
+            if _mig_014_error:
+                checks["migration_014"] = f"error: {_mig_014_error}"
+                if status == "ok":
+                    status = "degraded"
+        except Exception as _im_err:
+            checks["migration_014"] = f"unknown: {_im_err}"
         status = git_proxy_readiness_check(checks, status)
         status, _observability_fields = _observability_readiness_fields(
             app, checks, status)
@@ -449,26 +459,19 @@ def templates_integrity(repo_root: str | None = None) -> tuple[bool, str, str]:
     data = None
     if not os.path.isfile(json_path):
         missing.append("configs/project-templates.json")
+        local_ids = []
     else:
         try:
             with open(json_path, "r", encoding="utf-8-sig") as f:
                 data = _json_mod.load(f)
         except Exception as e:
             return False, f"invalid: {e}", TEMPLATES_RECOVERY_COMMAND
-        if not isinstance(data, dict):
-            return False, "invalid: registry root must be a JSON object", TEMPLATES_RECOVERY_COMMAND
+        try:
+            from src.kernel.template_registry import extract_local_template_ids as _extract_local_ids
+            local_ids = _extract_local_ids(data)
+        except ValueError as e:
+            return False, f"invalid: {e}", TEMPLATES_RECOVERY_COMMAND
 
-    local_ids = []
-    if isinstance(data, dict):
-        for category in data.get("categories", []) or []:
-            if not isinstance(category, dict):
-                continue
-            for template in category.get("templates", []) or []:
-                if not isinstance(template, dict) or template.get("source") != "local":
-                    continue
-                template_id = template.get("id") or template.get("default_repo_name")
-                if template_id and template_id not in local_ids:
-                    local_ids.append(template_id)
     for template_id in local_ids:
         if not os.path.isdir(os.path.join(examples_dir, template_id)):
             missing.append(f"examples/{template_id}")

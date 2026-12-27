@@ -9,7 +9,6 @@ COLUMNS = (
 
 def add_owner_last_ok_columns(conn=None) -> None:
     from src.api import db_setup as ds
-    from src.kernel.config import log
     from src.kernel.ddl_safety import NonOwnerObject
     from src.kernel.session_manager import db, db_lock
 

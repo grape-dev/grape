@@ -1002,6 +1002,7 @@ class ImEngine:
         self._dedup = InboundDedup(SqliteDedupStore())
         self._bindings = SqliteBindingStore(db_path)
         self._metrics = EngineMetrics()
+        self.migration_014_error: Optional[str] = None
         from src.domains.runtime.im.channel_health import ChannelHealthStore, ChannelHealthTracker
         self.health_tracker = ChannelHealthTracker(
             store=ChannelHealthStore(),
@@ -1024,8 +1025,15 @@ class ImEngine:
         if self._running:
             return
         stats = await asyncio.to_thread(run_startup_migration, self.db_path)
-        log.info("IM engine: migration ok (user=%s repo=%s)",
-                 stats.get("user", 0), stats.get("repo", 0))
+        mig_014 = stats.get("migration_014") or {}
+        mig_014_error = mig_014.get("error")
+        if mig_014_error:
+            self.migration_014_error = str(mig_014_error)
+            log.error("IM engine: migration 014 failed: %s", mig_014_error)
+        else:
+            self.migration_014_error = None
+            log.info("IM engine: migration ok (user=%s repo=%s)",
+                     stats.get("user", 0), stats.get("repo", 0))
 
         registry = self._registry or default_registry()
         lease = self._lease_store

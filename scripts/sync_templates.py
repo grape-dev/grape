@@ -7,6 +7,12 @@ import subprocess
 import sys
 import tempfile
 
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from src.kernel.template_registry import extract_local_template_ids
+
 
 DEFAULT_REPO = "https://gitcode.com/grape-dev/grape-template.git"
 DEFAULT_REF = "main"
@@ -14,20 +20,11 @@ RECOVERY_HINT = "python scripts/sync_templates.py"
 
 
 def _local_template_ids(registry: Path) -> list[str]:
-    data = json.loads(registry.read_text(encoding="utf-8-sig"))
-    if not isinstance(data, dict):
-        raise ValueError(f"invalid registry {registry}: root must be a JSON object")
-    ids = []
-    for category in data.get("categories", []) or []:
-        if not isinstance(category, dict):
-            continue
-        for template in category.get("templates", []) or []:
-            if not isinstance(template, dict) or template.get("source") != "local":
-                continue
-            template_id = template.get("id") or template.get("default_repo_name")
-            if template_id and template_id not in ids:
-                ids.append(template_id)
-    return ids
+    try:
+        data = json.loads(registry.read_text(encoding="utf-8-sig"))
+        return extract_local_template_ids(data)
+    except ValueError as e:
+        raise ValueError(f"invalid registry {registry}: {e}") from e
 
 
 def sync_templates(root: Path) -> None:
