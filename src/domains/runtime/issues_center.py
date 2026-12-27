@@ -852,12 +852,20 @@ def _close_other_assignee_tasks(repo_key: str, issue_number: int, keep_assignee:
     return 0
 
 def _close_issue_tasks_bot_takeover(repo_key: str, issue_number: int) -> int:
+    """bot 接管收尾：活跃 issue 无 running agent 时转 pending_review。
+
+    stage 已为 pending_review 时保持；stage=done 时不修改；有 agent 在 running 时
+    不修改，等 agent 完成后再判定。锁内先提交 UPDATE 释放行锁，再退出 db_lock：
+    set_issue_stage 走 runtime/public 的另一条连接对同一 issue 行二次写，锁内未提交时
+    会等 innodb_lock_wait_timeout=50 两次且全程持进程锁；阶段推进因此在 db_lock 之外执行。
+    """
     from src.api.session_store import get_issue_stage, set_issue_stage
     _issue_id = f"#{issue_number}"
     _stage_info = get_issue_stage(repo_key, _issue_id)
     _stage = (_stage_info or {}).get("stage", "") if _stage_info else ""
 
     _promoted_review = 0
+    _promoted_stage = False
     with db_lock:
         c = _rt_db.cursor()
         c.execute(
@@ -879,9 +887,11 @@ def _close_issue_tasks_bot_takeover(repo_key: str, issue_number: int) -> int:
                 f"WHERE repo_key=? AND issue_number=? AND status IN ({_ACTIVE_OR_FAILED_SQL})",
                 (repo_key, issue_number))
             _promoted_review = c.rowcount
-            set_issue_stage(repo_key, _issue_id, "pending_review", "bot_takeover")
+            _promoted_stage = True
         _rt_db.commit()
         _affected = c.rowcount
+    if _promoted_stage:
+        set_issue_stage(repo_key, _issue_id, "pending_review", "bot_takeover")
     if _promoted_review > 0:
         maybe_notify_review_point_status(
             repo_key, issue_number, "pending_review",

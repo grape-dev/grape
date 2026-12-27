@@ -1183,6 +1183,21 @@ DB_ABORTED_CONNECTS = Counter(
     registry=registry,
 )
 
+DB_MDL_WAITING_SESSIONS = Gauge(
+    "grape_db_mdl_waiting_sessions",
+    "MySQL sessions currently in state 'Waiting for table metadata lock' "
+    "(information_schema.processlist). >0 means a DDL (or lock holder) is blocking "
+    "MDL acquisition for all new sessions on that table (Issue #4501).",
+    registry=registry,
+)
+
+DB_MDL_MAX_WAIT_SECONDS = Gauge(
+    "grape_db_mdl_max_wait_seconds",
+    "Longest time (s) among sessions waiting for table metadata lock "
+    "(MAX(processlist.time) of MDL waiters, Issue #4501).",
+    registry=registry,
+)
+
 _COUNTER_LAST: dict = {}
 
 
@@ -1195,7 +1210,30 @@ def _inc_by_delta(counter, name: str, value: int) -> None:
     _COUNTER_LAST[name] = value
 
 
+def _collect_mdl_queue_metrics():
+    """采集 processlist 中 MDL 等待会话数与最长等待时长（锁外只读连接，失败静默）。"""
+    from src.kernel import db_registry
+    try:
+        with db_registry.cursor_for("insight", hold_process_lock=False) as c:
+            c.execute(
+                "SELECT COUNT(*), COALESCE(MAX(time), 0) "
+                "FROM information_schema.processlist "
+                "WHERE state LIKE '%metadata lock%'")
+            _row = c.fetchone()
+            if _row:
+                DB_MDL_WAITING_SESSIONS.set(int(_row[0] or 0))
+                DB_MDL_MAX_WAIT_SECONDS.set(float(_row[1] or 0))
+    except Exception as _e:
+        from src.kernel.config import log as _mdl_log
+        _mdl_log.debug(f"mysql mdl queue probe skipped: {_e}")
+
+
 def collect_mysql_metrics():
+    """采集 MySQL SHOW STATUS 指标，同时采集 processlist 中 MDL 排队判据。
+
+    仅 MySQL 后端时有效；SQLite 后端跳过。MDL 判据走锁外只读连接，失败静默，
+    不影响其余 MySQL 指标。
+    """
     try:
         from src.kernel.session_manager import _is_mysql_backend
         from src.kernel.owner_db import db_pair
@@ -1228,6 +1266,7 @@ def collect_mysql_metrics():
                     DB_MAX_CONNECTIONS.set(int(_r[1]))
             except Exception:
                 pass
+        _collect_mdl_queue_metrics()
     except Exception:
         pass
 

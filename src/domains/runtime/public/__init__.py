@@ -4348,9 +4348,24 @@ _ANY_QUERIES: dict[str, str] = {
 
 
 @contextmanager
-def _any_cursor(write: bool = False):
+def _any_cursor(write: bool = False, hold_process_lock: bool = True):
+    """runtime 基表游标：统一走内核唯一路由判定（`db_registry.cursor_for("runtime")`）。
+
+    Issue #4375：原实现自带第二套判定（`uses_own_dsn("runtime") ? 域连接 : 进程主库`）。
+    现在统一听 `db_registry.route_of`：自有 DSN 或本域进程 → 域连接；`lib_enabled` 且
+    缺 DSN 的三库拓扑 → 显式 `DomainUnavailable`，绝不回落。
+
+    写/默认读路径：未持锁时走 `read_cursor_for`，已持进程 `db_lock` 时仍走带锁游标
+    （read-your-write 不得丢失）；写路径恒走带锁 `cursor_for(write=True)`。
+    `hold_process_lock=False`（仅限只读）走 `cursor_for(..., hold_process_lock=False)`，
+    供 `/metrics` 采样链等「不得持进程锁读热表」的调用方使用。
+    """
     if write:
         with db_registry.cursor_for("runtime", write=True) as c:
+            yield c
+        return
+    if not hold_process_lock:
+        with db_registry.cursor_for("runtime", hold_process_lock=False) as c:
             yield c
         return
     if db_registry.db_lock_held():
@@ -8700,37 +8715,66 @@ def _sampler_source_counts(rows) -> dict[str, int]:
 
 def task_sampler_snapshot_any(stuck_cutoff: str,
                               progress_cutoff: str = "") -> dict[str, Any]:
+    """采样取数不持进程 db_lock（`hold_process_lock=False` 锁外只读游标）。
+
+    observability 层已有 8s TTL 缓存快照（缓存优先），本函数保持无状态纯取数。
+    MySQL 采样会话在 best-effort 下压低 `lock_wait_timeout=5`，让 DDL 排他 MDL 挂起时
+    采样 SELECT 在 5s 内快速失败而非无限等；借出的连接借前读旧值、归还前 finally 恢复，
+    读旧值失败则整个 SET 跳过，会话已有更严值（<=5s）不放宽。
+    """
     if not progress_cutoff:
         progress_cutoff = stuck_cutoff
     snapshot: dict[str, Any] = {"queued": {}, "running": {}, "stuck": {}, "runtimes": []}
     plan = (("queued", "obs_sampler_task_queued"),
             ("running", "obs_sampler_task_running"))
-    with _any_cursor() as c:
-        for key, name in plan:
+    with _any_cursor(hold_process_lock=False) as c:
+        prev_lwt = None
+        lwt_applied = False
+        try:
+            from src.kernel.session_manager import _is_mysql_backend
+            if _is_mysql_backend():
+                try:
+                    _row = c.execute("SELECT @@SESSION.lock_wait_timeout").fetchone()
+                    prev_lwt = int(_row[0]) if _row and _row[0] is not None else None
+                except Exception as _e:
+                    log.debug(f"sampler lock_wait_timeout prev read skipped: {_e}")
+                if prev_lwt is not None and prev_lwt > 5:
+                    c.execute("SET SESSION lock_wait_timeout=5")
+                    lwt_applied = True
+        except Exception as _e:
+            log.debug(f"sampler lock_wait_timeout bound skipped: {_e}")
+        try:
+            for key, name in plan:
+                try:
+                    c.execute(_any_sql(name))
+                    snapshot[key] = _sampler_source_counts(c.fetchall())
+                except Exception as e:
+                    log.debug(f"obs sampler query {name} skipped: {e}")
             try:
-                c.execute(_any_sql(name))
-                snapshot[key] = _sampler_source_counts(c.fetchall())
+                c.execute(_any_sql("obs_sampler_task_stuck_candidates"))
+                candidates = [tuple(r) for r in (c.fetchall() or [])]
+                c.execute(_any_sql("obs_sampler_task_stuck_messages"))
+                progress = _last_progress_map(c.fetchall() or [])
+                counts: dict[str, int] = {}
+                for src0, tid, started_at in candidates:
+                    if _task_stuck_dual_bound(started_at, progress.get(str(tid)),
+                                              stuck_cutoff, progress_cutoff):
+                        name = src0 or "unknown"
+                        counts[name] = counts.get(name, 0) + 1
+                snapshot["stuck"] = counts
             except Exception as e:
-                log.debug(f"obs sampler query {name} skipped: {e}")
-        try:
-            c.execute(_any_sql("obs_sampler_task_stuck_candidates"))
-            candidates = [tuple(r) for r in (c.fetchall() or [])]
-            c.execute(_any_sql("obs_sampler_task_stuck_messages"))
-            progress = _last_progress_map(c.fetchall() or [])
-            counts: dict[str, int] = {}
-            for src0, tid, started_at in candidates:
-                if _task_stuck_dual_bound(started_at, progress.get(str(tid)),
-                                          stuck_cutoff, progress_cutoff):
-                    name = src0 or "unknown"
-                    counts[name] = counts.get(name, 0) + 1
-            snapshot["stuck"] = counts
-        except Exception as e:
-            log.debug(f"obs sampler query obs_sampler_task_stuck skipped: {e}")
-        try:
-            c.execute(_any_sql("health_runtime_rows"))
-            snapshot["runtimes"] = [tuple(r) for r in (c.fetchall() or [])]
-        except Exception as e:
-            log.debug(f"obs sampler runtime rows skipped: {e}")
+                log.debug(f"obs sampler query obs_sampler_task_stuck skipped: {e}")
+            try:
+                c.execute(_any_sql("health_runtime_rows"))
+                snapshot["runtimes"] = [tuple(r) for r in (c.fetchall() or [])]
+            except Exception as e:
+                log.debug(f"obs sampler runtime rows skipped: {e}")
+        finally:
+            if lwt_applied:
+                try:
+                    c.execute(f"SET SESSION lock_wait_timeout={int(prev_lwt)}")
+                except Exception as _e:
+                    log.debug(f"sampler lock_wait_timeout restore skipped: {_e}")
     return snapshot
 
 

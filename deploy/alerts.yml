@@ -845,6 +845,15 @@ groups:
           summary: "Worker watchdog heartbeat stale for {{ $labels.unit }} on {{ $labels.instance }}"
           description: "grape-worker-watchdog has not written a probe timestamp for more than 60s (3× default 20s interval). The process may be hung without exiting (Restart=on-failure cannot recover it), so worker protection is silently disabled. Check `systemctl status grape-worker-watchdog` and `journalctl -u grape-worker-watchdog`. Correlate GrapeWorkerWatchdogRestartUnrecovered / GrapeWorkerWatchdogRestartRepeated for recent watchdog-issued restarts before the heartbeat stopped. See Issue #4438."
 
+      - alert: GrapeMdlQueue
+        expr: sum(grape_db_mdl_waiting_sessions) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "MySQL metadata-lock queue building on {{ $labels.instance }}"
+          description: "Sessions waiting for table metadata lock for more than 1 minute (grape_db_mdl_waiting_sessions > 0). A DDL (schema migration) or a long-held MDL is blocking new sessions on the hot table — before this escalates to /api/ping timeouts and watchdog restarts, check `journalctl -u grape@* | grep 'skipped: mdl wait timeout'` for migration-side skip traces and the DDL window on the Grape DB-health dashboard (panel IV). See Issue #4501."
+
       - alert: GrapeWorkerWatchdogRestartUnrecovered
         expr: sum by (instance, reason) (increase(grape_worker_watchdog_restarts_total{restored="0"}[15m])) > 0
         for: 1m
