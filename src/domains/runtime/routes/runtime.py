@@ -4315,10 +4315,7 @@ def _scan_engine_skills_detail(engine_name: str) -> list[dict]:
 @router.post("/runtimes/{runtime_id}/refresh-skills", operation_id="runtime_refresh_skills", summary="Rescan runtime skills", description="Rescans an engine's local skills and returns the detail list. Local engines scan directly; remote workers set pending_skill_scan and report on the next claim.")
 @audited
 def runtime_refresh_skills(runtime_id: int, force: bool = False, user: dict = Depends(require_no_session_token)):
-    from src.kernel.session_manager import db, db_lock
-
-    with db_lock:
-        c = db.cursor()
+    with _runtime_cursor() as c:
         c.execute("SELECT name, credential_id, pending_skill_scan, skill_scan_result FROM agent_runtimes WHERE id=?", (runtime_id,))
         row = c.fetchone()
     if not row:
@@ -4328,11 +4325,11 @@ def runtime_refresh_skills(runtime_id: int, force: bool = False, user: dict = De
     if cred_id == 0:
         skill_details = _scan_engine_skills_detail(engine_name)
         _ls_json = json.dumps([s["name"] for s in skill_details], ensure_ascii=False)
-        with db_lock:
-            c = db.cursor()
+        with _runtime_cursor() as c:
             c.execute("UPDATE agent_runtimes SET local_skills=?, skill_scan_result=?, pending_skill_scan=0 WHERE id=?",
                       (_ls_json, json.dumps(skill_details, ensure_ascii=False), runtime_id))
-            db.commit()
+            if not _dbreg.uses_own_dsn("runtime"):
+                db.commit()
         return {"skills": skill_details, "count": len(skill_details), "status": "done"}
 
     if pending:
@@ -4345,19 +4342,16 @@ def runtime_refresh_skills(runtime_id: int, force: bool = False, user: dict = De
         _cached = json.loads(scan_result)
         return {"skills": _cached, "count": len(_cached), "status": "done", "cached": True}
 
-    with db_lock:
-        c = db.cursor()
+    with _runtime_cursor() as c:
         c.execute("UPDATE agent_runtimes SET pending_skill_scan=1, skill_scan_result='' WHERE id=?", (runtime_id,))
-        db.commit()
+        if not _dbreg.uses_own_dsn("runtime"):
+            db.commit()
     return {"status": "pending", "skills": [], "count": 0}
 
 
 @router.post("/runtimes/{runtime_id}/skills-report")
 def runtime_skills_report(runtime_id: int, body: dict, credential_id: int = Depends(_require_credential)):
-    from src.kernel.session_manager import db, db_lock
-
-    with db_lock:
-        c = db.cursor()
+    with _runtime_cursor() as c:
         c.execute("SELECT credential_id FROM agent_runtimes WHERE id=?", (runtime_id,))
         row = c.fetchone()
     if not row or row[0] != credential_id:
@@ -4368,11 +4362,11 @@ def runtime_skills_report(runtime_id: int, body: dict, credential_id: int = Depe
     _ls_json = json.dumps(skill_names, ensure_ascii=False)
     _result_json = json.dumps(skills, ensure_ascii=False)
 
-    with db_lock:
-        c = db.cursor()
+    with _runtime_cursor() as c:
         c.execute("UPDATE agent_runtimes SET local_skills=?, skill_scan_result=?, pending_skill_scan=0 WHERE id=?",
                   (_ls_json, _result_json, runtime_id))
-        db.commit()
+        if not _dbreg.uses_own_dsn("runtime"):
+            db.commit()
     return {"status": "ok"}
 
 
@@ -4582,8 +4576,7 @@ def set_runtime_scene_tags(runtime_id: int, body: SceneTagsBody,
         if t not in seen:
             seen.add(t)
             deduped.append(t)
-    with db_lock:
-        c = db.cursor()
+    with _runtime_cursor() as c:
         c.execute("SELECT 1 FROM agent_runtimes WHERE id=?", (runtime_id,))
         if not c.fetchone():
             raise HTTPException(status_code=404, detail={"code": 404, "message": "runtime not found"})
@@ -4603,7 +4596,8 @@ def set_runtime_scene_tags(runtime_id: int, body: SceneTagsBody,
                 _et_c = ""
             sync_derived_agent_tags(c, runtime_id, row[0], _cred_scope, deduped, row[3] or "",
                                     engine_type=_et_c)
-        db.commit()
+        if not _dbreg.uses_own_dsn("runtime"):
+            db.commit()
     log.info(f"Runtime scene_tags set: rid={runtime_id} scene_tags={deduped} (derived tags synced)")
     return {"scene_tags": deduped}
 
@@ -4621,13 +4615,13 @@ def set_runtime_alias(runtime_id: int, body: AliasBody,
     alias = (body.alias or "").strip()
     if len(alias) > 64:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "alias 最长 64 字符"})
-    with db_lock:
-        c = db.cursor()
+    with _runtime_cursor() as c:
         c.execute("SELECT 1 FROM agent_runtimes WHERE id=?", (runtime_id,))
         if not c.fetchone():
             raise HTTPException(status_code=404, detail={"code": 404, "message": "runtime not found"})
         c.execute("UPDATE agent_runtimes SET alias=? WHERE id=?", (alias, runtime_id))
-        db.commit()
+        if not _dbreg.uses_own_dsn("runtime"):
+            db.commit()
     log.info(f"Runtime alias set: rid={runtime_id} alias={alias!r}")
     return {"alias": alias}
 
