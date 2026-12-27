@@ -101,7 +101,12 @@ else
 fi
 
 
-if [ -z "${GRAPE_SKIP_DB_INIT:-}" ] && [ -n "${GRAPE_3DB_ENV:-}" ] && [ -f "${GRAPE_3DB_ENV}" ]; then
+_skip_db_init="$(printf '%s' "${GRAPE_SKIP_DB_INIT:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+case "$_skip_db_init" in
+    1|true|yes|on) _skip_db_init=1 ;;
+    *) _skip_db_init=0 ;;
+esac
+if [ "$_skip_db_init" = "0" ] && [ -n "${GRAPE_3DB_ENV:-}" ] && [ -f "${GRAPE_3DB_ENV}" ]; then
     if "$PY" scripts/mirror_accounts.py --check; then
         echo "[restart] accounts mirror consistent"
     else
