@@ -780,6 +780,55 @@ if (Test-Path $pyprojectFile) {
     }
 }
 
+$smokeCode = @'
+import importlib
+import sys
+
+install_dir = sys.argv[1]
+sys.path.insert(0, install_dir)
+modules = (
+    "src.kernel.config",
+    "src.kernel.lock",
+    "src.lock",
+    "src.kernel.session_manager",
+    "src.domains.runtime.engine.agent",
+    "src.domains.runtime.engine.branch_guard",
+    "src.domains.runtime.vcs.api_client",
+    "src.kernel.otel",
+    "src.api.deps",
+    "src.api.auth_caps",
+    "src.api.contracts_wiring",
+    "opentelemetry.sdk",
+    "lark_oapi",
+)
+missing = []
+for name in modules:
+    try:
+        importlib.import_module(name)
+    except Exception as exc:
+        missing.append("%s (%s: %s)" % (name, exc.__class__.__name__, exc))
+if missing:
+    print("; ".join(missing))
+    raise SystemExit(1)
+'@
+$prevSmokeEAP = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+$smokeOut = $null
+$smokeCodeExit = 1
+Push-Location $Dir
+try {
+    $smokeOut = & $VenvPy -c $smokeCode $Dir 2>&1
+    $smokeCodeExit = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $prevSmokeEAP
+    Pop-Location
+}
+if ($smokeCodeExit -ne 0) {
+    Log "!!! New code import smoke check failed: $($smokeOut -join ' ')"
+    Fail "New worker package import smoke check failed (bad package or missing capability dependency); install/upgrade aborted, old code untouched"
+}
+Log "New code import smoke check passed"
+
 # ===== 4.5 安装 grape CLI（离线 wheel 优先——grape wheel 为纯 Python 平台无关，回退在线）=====
 $grapeWheel = $null
 if ($useWheels) {
