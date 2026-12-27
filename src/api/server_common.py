@@ -41,6 +41,7 @@ __all__ = [
     "is_direct_loopback",
     "include_selected",
     "check_and_sync_templates",
+    "templates_integrity",
     "attach_internal_routes",
     "has_route",
     "assert_route_registry_unique",
@@ -344,14 +345,10 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
                     status = "degraded"
         except Exception as _dle:
             checks["distributed_locks"] = f"unknown: {_dle}"
-        import os as _os_mod2
-        _json_path = _os_mod2.path.join(
-            _os_mod2.path.dirname(_os_mod2.path.dirname(_os_mod2.path.dirname(_os_mod2.path.abspath(__file__)))),
-            "configs", "project-templates.json")
-        if _os_mod2.path.isfile(_json_path) and _os_mod2.path.getsize(_json_path) > 100:
-            checks["templates"] = "ok"
-        else:
-            checks["templates"] = "missing: project-templates.json"
+        _templates_ok, _templates_status, _templates_recovery = templates_integrity()
+        checks["templates"] = _templates_status
+        if not _templates_ok:
+            checks["templates_recovery"] = _templates_recovery
             if status == "ok":
                 status = "degraded"
         _d32_failed = getattr(app, "state", None)
@@ -438,30 +435,60 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
         return JSONResponse({"error": "metrics endpoint disabled"}, status_code=404)
 
 
+TEMPLATES_RECOVERY_COMMAND = "python scripts/sync_templates.py"
+
+
+def templates_integrity(repo_root: str | None = None) -> tuple[bool, str, str]:
+    import json as _json_mod
+
+    root = repo_root or os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    json_path = os.path.join(root, "configs", "project-templates.json")
+    examples_dir = os.path.join(root, "examples")
+    missing = []
+    data = None
+    if not os.path.isfile(json_path):
+        missing.append("configs/project-templates.json")
+    else:
+        try:
+            with open(json_path, "r", encoding="utf-8-sig") as f:
+                data = _json_mod.load(f)
+        except Exception as e:
+            return False, f"invalid: {e}", TEMPLATES_RECOVERY_COMMAND
+        if not isinstance(data, dict):
+            return False, "invalid: registry root must be a JSON object", TEMPLATES_RECOVERY_COMMAND
+
+    local_ids = []
+    if isinstance(data, dict):
+        for category in data.get("categories", []) or []:
+            if not isinstance(category, dict):
+                continue
+            for template in category.get("templates", []) or []:
+                if not isinstance(template, dict) or template.get("source") != "local":
+                    continue
+                template_id = template.get("id") or template.get("default_repo_name")
+                if template_id and template_id not in local_ids:
+                    local_ids.append(template_id)
+    for template_id in local_ids:
+        if not os.path.isdir(os.path.join(examples_dir, template_id)):
+            missing.append(f"examples/{template_id}")
+    if missing:
+        return False, "missing: " + ", ".join(missing), TEMPLATES_RECOVERY_COMMAND
+    return True, "ok", ""
+
+
 def check_and_sync_templates() -> bool:
     from src.kernel.config import log as _log
 
     _repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    _json_path = os.path.join(_repo_root, "configs", "project-templates.json")
-    _examples_dir = os.path.join(_repo_root, "examples")
-
-    json_ok = os.path.isfile(_json_path) and os.path.getsize(_json_path) > 100
-    examples_ok = os.path.isdir(_examples_dir) and \
-        any(os.path.isdir(os.path.join(_examples_dir, d)) for d in os.listdir(_examples_dir) if not d.startswith('.'))
-
-    if json_ok and examples_ok:
+    _ok, _status, _recovery = templates_integrity(_repo_root)
+    if _ok:
         return True
-
-    missing = []
-    if not json_ok:
-        missing.append("configs/project-templates.json")
-    if not examples_ok:
-        missing.append("examples/")
-    _log.warning(f"Templates: missing {missing}, auto-syncing from grape-template repo...")
+    _log.warning(f"Templates: {_status}; recovery: {_recovery}")
 
     _sync_script = os.path.join(_repo_root, "scripts", "sync_templates.py")
     if not os.path.isfile(_sync_script):
-        _log.error(f"Templates: sync script not found at {_sync_script}")
+        _log.error(f"Templates: sync script not found at {_sync_script}; recovery: {_recovery}")
         return False
 
     import subprocess as _sp
@@ -477,16 +504,22 @@ def check_and_sync_templates() -> bool:
         if _result.returncode == 0:
             _log.info(f"Templates: auto-sync OK\n{_result.stdout}")
         else:
-            _log.error(f"Templates: auto-sync failed (exit={_result.returncode})\n{_result.stderr}")
+            _detail = (_result.stderr or _result.stdout or "").strip()
+            _log.error(
+                f"Templates: auto-sync failed (exit={_result.returncode}): {_detail}; "
+                f"recovery: {_recovery}")
+            _ok, _status, _recovery = templates_integrity(_repo_root)
+            if not _ok:
+                _log.error(f"Templates: still incomplete: {_status}; recovery: {_recovery}")
             return False
     except Exception as e:
-        _log.error(f"Templates: auto-sync exception: {e}")
+        _log.error(f"Templates: auto-sync exception: {e}; recovery: {_recovery}")
         return False
 
-    json_ok = os.path.isfile(_json_path) and os.path.getsize(_json_path) > 100
-    examples_ok = os.path.isdir(_examples_dir) and \
-        any(os.path.isdir(os.path.join(_examples_dir, d)) for d in os.listdir(_examples_dir) if not d.startswith('.'))
-    return json_ok and examples_ok
+    _ok, _status, _recovery = templates_integrity(_repo_root)
+    if not _ok:
+        _log.error(f"Templates: incomplete after auto-sync: {_status}; recovery: {_recovery}")
+    return _ok
 
 
 def attach_internal_guard(app: FastAPI) -> None:
