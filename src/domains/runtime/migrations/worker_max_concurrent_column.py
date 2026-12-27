@@ -44,12 +44,12 @@ def verify_worker_max_concurrent_column(conn=None) -> None:
     missing = [col for col, _ddl in COLUMNS if col not in _columns_of(c)]
     if missing:
         raise RuntimeError(
-            f"202612270001 post_check 未收敛：{TABLE} 缺列 {missing}"
+            f"202612270002 post_check 未收敛：{TABLE} 缺列 {missing}"
             f"（不盖章，下次启动重试）")
 
 
 MIGRATION = {
-    "version": "202612270001",
+    "version": "202612270002",
     "name": "issue4558-worker-max-concurrent-column",
     "kind": "safe",
     "fn": add_worker_max_concurrent_column,

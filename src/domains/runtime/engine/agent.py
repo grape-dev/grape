@@ -2045,33 +2045,6 @@ def _shard_max_concurrent(per_engine_quota: int, engine_count: int) -> int:
     return shard_max_concurrent(per_engine_quota, engine_count)
 
 
-def _reap_defunct_children() -> int:
-    from src.domains.runtime.engine.os_adapter import is_windows
-    if is_windows() or not hasattr(os, "waitpid"):
-        return 0
-    import errno as _errno
-    _wnohang = getattr(os, "WNOHANG", 1)
-    reaped = 0
-    try:
-        while True:
-            try:
-                _pid, _status = os.waitpid(-1, _wnohang)
-                if _pid == 0:
-                    break
-                reaped += 1
-            except ChildProcessError:
-                break
-            except OSError as _e:
-                if _e.errno == _errno.EINTR:
-                    continue
-                break
-    except Exception as _e:
-        log.debug(f"defunct reap failed: {_e}")
-    if reaped:
-        log.info(f"defunct reap: {reaped} child process(es) reaped")
-    return reaped
-
-
 def _collect_worker_metrics() -> dict:
     from src.domains.runtime.engine.os_adapter import is_windows, temp_dir as _os_temp
     metrics = {"cpu_percent": 0.0, "memory_percent": 0.0, "disk_percent": 0.0, "tmp_percent": 0.0, "bandwidth_percent": 0.0, "bandwidth_mbps": 0.0, "load_avg": "", "spec": "", "mem_available_mb": None}
@@ -6556,10 +6529,6 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 else:
                     log.warning(f"sid watchdog: cleaned ghost tid={_tid} sid={_sid} (server status={_state}, no task obj for kill)")
 
-        try:
-            _reap_defunct_children()
-        except Exception as _re:
-            log.debug(f"defunct reap in poll loop failed: {_re}")
         if _busy_this_round:
             _idle_interval = max(0.0, float(poll_interval or 0)) * 2
         else:

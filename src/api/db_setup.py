@@ -10776,7 +10776,7 @@ from src.domains.runtime.migrations.worker_max_concurrent_column import (
     verify_worker_max_concurrent_column as _post_worker_max_concurrent_column,
 )
 register_migration(
-    version="202612270001",
+    version="202612270002",
     name="issue4558-worker-max-concurrent-column",
     kind="safe",
     fn=_fn_worker_max_concurrent_column,

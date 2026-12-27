@@ -197,22 +197,57 @@ def test_worker_concurrency_derivation_and_sharding():
     assert shard_max_concurrent(3, 2) == 2
 
 
-def test_reap_defunct_children(monkeypatch):
+def test_worker_loop_does_not_reap_popen_managed_child(monkeypatch):
+    import os
+    import subprocess
+    import sys
+
     from src.domains.runtime.engine import agent as ag
-    from src.domains.runtime.engine import os_adapter
-    calls = {"n": 0}
 
-    def _fake_waitpid(pid, flags):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            return (12345, 0)
-        raise ChildProcessError()
+    proc = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(7)"])
+    real_waitpid = getattr(os, "waitpid", None)
+    calls = []
 
-    monkeypatch.setattr(os_adapter, "is_windows", lambda: False)
-    monkeypatch.setattr(ag.os, "waitpid", _fake_waitpid)
-    assert ag._reap_defunct_children() == 1
-    monkeypatch.setattr(os_adapter, "is_windows", lambda: True)
-    assert ag._reap_defunct_children() == 0
+    def _guarded_waitpid(pid, flags):
+        calls.append((pid, flags))
+        if pid == -1:
+            raise AssertionError("worker loop must not wait for arbitrary children")
+        if real_waitpid is None:
+            raise ChildProcessError()
+        return real_waitpid(pid, flags)
+
+    class _Client:
+        heartbeat_fail_streak = 0
+        consecutive_failures = 0
+
+        async def heartbeat(self, runtime_ids, **kwargs):
+            return {"status": "ok"}
+
+        def heartbeat_offline(self, threshold=3):
+            return False
+
+        async def reset_session(self):
+            pass
+
+    monkeypatch.setattr(ag.os, "waitpid", _guarded_waitpid)
+
+    async def _run():
+        try:
+            await asyncio.wait_for(
+                ag._run_loop(_Client(), [], poll_interval=0.001,
+                             heartbeat_interval=999, max_concurrent=1),
+                timeout=0.2)
+        except asyncio.TimeoutError:
+            pass
+
+    try:
+        asyncio.run(_run())
+        assert proc.wait(timeout=5) == 7
+        assert not any(pid == -1 for pid, _flags in calls)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
 
 
 def test_heartbeat_reports_and_corrects_overprovision(monkeypatch):
@@ -276,7 +311,7 @@ def test_worker_max_concurrent_migration_is_fresh_and_idempotent():
     from src.domains.runtime.migrations import worker_max_concurrent_column as mig
     versions = [m.version for m in ds._MIGRATIONS]
     assert versions.count(mig.MIGRATION["version"]) == 1
-    assert mig.MIGRATION["version"] == "202612270001"
+    assert mig.MIGRATION["version"] == "202612270002"
     assert mig.MIGRATION["version"] > max(v for v in versions
                                           if v != mig.MIGRATION["version"])
     from unittest.mock import patch
