@@ -262,10 +262,6 @@ class AuditStore(_BaseStore):
                 pass
         return set()
 
-    def _v2_ready(self) -> bool:
-        available = self._available_columns()
-        return bool(available) and set(_V2_COLUMNS).issubset(available)
-
     def _refresh_head(self) -> bool:
         try:
             with self._lock:
