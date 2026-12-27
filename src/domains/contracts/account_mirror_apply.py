@@ -15,7 +15,7 @@ from src.kernel.account_mirror_fields import (
     MAX_REPORTED_ERRORS,
     encode_pre_image,
     format_error_detail,
-    protect_mirror_row,
+    prepare_mirror_rows,
 )
 from src.kernel.config import log
 
@@ -234,28 +234,9 @@ class ApplyService:
 
     def _prepare_source_rows(self, source_columns, source_rows, *, dry_run: bool) -> tuple[
             list[dict], int, list[dict]]:
-        src_cols = list(source_columns or [])
-        rows = list(source_rows or [])
-        prepared: list[dict] = []
-        pre_skipped = 0
-        pre_errors: list[dict] = []
-        for raw in rows:
-            values = dict(zip(src_cols, raw))
-            rid = str(values.get("id") or "")
-            if not rid:
-                continue
-            if dry_run:
-                prepared.append({c: values[c] for c in ACCOUNT_COLUMNS if c in values})
-                continue
-            try:
-                prepared.append(protect_mirror_row(self.domain, rid, values))
-            except Exception as exc:
-                pre_skipped += 1
-                pre_errors.append({"id": rid, "reason": "encryption_unavailable"})
-                log.warning(
-                    f"account_mirror apply domain={self.domain} skipped id={rid} "
-                    f"reason=encryption_unavailable error={type(exc).__name__}"
-                )
+        prepared, pre_errors, pre_skipped = prepare_mirror_rows(
+            source_columns, source_rows, domain=self.domain, protect=not dry_run
+        )
         return prepared, pre_skipped, pre_errors
 
     def mirror_from_source(self, source_columns, source_rows, target_db, *,

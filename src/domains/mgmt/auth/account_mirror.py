@@ -1,11 +1,8 @@
 from __future__ import annotations
 
-from typing import Any
-
 from src.kernel.account_mirror_fields import (
-    ACCOUNT_COLUMNS,
     MAX_REPORTED_ERRORS,
-    protect_mirror_row,
+    prepare_mirror_rows,
 )
 from src.kernel.config import log
 
@@ -82,39 +79,14 @@ def prepare_account_mirror_rows(source_columns, source_rows, *, domain: str,
 
 
 def _prepare_rows_impl(source_columns, source_rows, domain: str, protect: bool) -> dict:
-    src_cols = list(source_columns or [])
-    raw_rows = list(source_rows or [])
-    out: dict[str, Any] = {
-        "rows": [],
-        "read": len(raw_rows),
-        "skipped": 0,
-        "failed": 0,
-        "errors": [],
-        "status": "ok",
+    rows, errors, skipped = prepare_mirror_rows(
+        source_columns, source_rows, domain=domain, protect=protect
+    )
+    return {
+        "rows": rows,
+        "read": len(list(source_rows or [])),
+        "skipped": skipped,
+        "failed": skipped,
+        "errors": errors[:MAX_REPORTED_ERRORS],
+        "status": "degraded" if skipped else "ok",
     }
-    for raw in raw_rows:
-        values = dict(zip(src_cols, raw))
-        rid = str(values.get("id") or "")
-        if not rid:
-            out["skipped"] += 1
-            out["failed"] += 1
-            out["errors"].append({"id": "", "reason": "missing_id"})
-            continue
-        filtered = {c: values[c] for c in ACCOUNT_COLUMNS if c in values}
-        if not protect:
-            out["rows"].append(filtered)
-            continue
-        try:
-            out["rows"].append(protect_mirror_row(domain, rid, filtered))
-        except Exception as exc:
-            out["skipped"] += 1
-            out["failed"] += 1
-            out["errors"].append({"id": rid, "reason": "encryption_unavailable"})
-            log.warning(
-                f"account_mirror prepare skipped domain={domain} id={rid} "
-                f"reason=encryption_unavailable error={type(exc).__name__}"
-            )
-    if out["failed"] or out["skipped"]:
-        out["status"] = "degraded"
-    out["errors"] = out["errors"][:MAX_REPORTED_ERRORS]
-    return out

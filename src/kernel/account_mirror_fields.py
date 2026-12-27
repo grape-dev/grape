@@ -73,15 +73,19 @@ def bound_revert_reason(reason: Any) -> str:
     return text[:REVERT_REASON_MAX_CHARS]
 
 
-def protect_mirror_row(domain: str, row_id: str, values: dict) -> dict:
+def _protect_columns(domain: str, row_id: str, values: dict, purpose: str) -> dict:
     rid = str(row_id)
     out = {c: values[c] for c in ACCOUNT_COLUMNS if c in values}
     if "email" in out and _has_value(out["email"]):
         out["email"] = crypto.encrypt_field(
             str(out["email"]),
-            aad=crypto.mirror_aad(domain, rid, "email", "field"),
+            aad=crypto.mirror_aad(domain, rid, "email", purpose),
         )
     return out
+
+
+def protect_mirror_row(domain: str, row_id: str, values: dict) -> dict:
+    return _protect_columns(domain, row_id, values, "field")
 
 
 def reveal_mirrored_email(domain: str, row_id: str, stored_email: Any) -> Any:
@@ -94,14 +98,7 @@ def reveal_mirrored_email(domain: str, row_id: str, stored_email: Any) -> Any:
 
 
 def seal_pre_image(domain: str, row_id: str, values: dict) -> dict:
-    rid = str(row_id)
-    out = {c: values[c] for c in ACCOUNT_COLUMNS if c in values}
-    if "email" in out and _has_value(out["email"]):
-        out["email"] = crypto.encrypt_field(
-            str(out["email"]),
-            aad=crypto.mirror_aad(domain, rid, "email", _PRE_IMAGE_PURPOSE),
-        )
-    return out
+    return _protect_columns(domain, row_id, values, _PRE_IMAGE_PURPOSE)
 
 
 def open_pre_image(domain: str, row_id: str, values: dict) -> dict:
@@ -122,6 +119,36 @@ def open_pre_image(domain: str, row_id: str, values: dict) -> dict:
             aad=crypto.mirror_aad(domain, rid, "email", _PRE_IMAGE_PURPOSE),
         )
     return out
+
+
+def prepare_mirror_rows(source_columns, source_rows, *, domain: str,
+                        protect: bool = True) -> tuple[list[dict], list[dict], int]:
+    src_cols = list(source_columns or [])
+    raw_rows = list(source_rows or [])
+    prepared: list[dict] = []
+    errors: list[dict] = []
+    skipped = 0
+    for raw in raw_rows:
+        values = dict(zip(src_cols, raw))
+        rid = str(values.get("id") or "")
+        if not rid:
+            skipped += 1
+            errors.append({"id": "", "reason": "missing_id"})
+            continue
+        try:
+            prepared.append(
+                protect_mirror_row(domain, rid, values)
+                if protect
+                else {c: values[c] for c in ACCOUNT_COLUMNS if c in values}
+            )
+        except Exception as exc:
+            skipped += 1
+            errors.append({"id": rid, "reason": "encryption_unavailable"})
+            log.warning(
+                f"account_mirror prepare skipped domain={domain} id={rid} "
+                f"reason=encryption_unavailable error={type(exc).__name__}"
+            )
+    return prepared, errors, skipped
 
 
 def encode_pre_image(domain: str, row_id: str, values: dict) -> str:
