@@ -1,27 +1,3 @@
-"""Issue #4423：QA 交付环境装配契约（可导入 / 四键齐全 / 两路径同源 / 读写对称 / 降级留痕）。
-
-背景：#1954 声称的「direct 与 worker 一致」从未落地——``direct_executor`` 在函数体内
-``from ...agent import _build_qa_delivery_env``，而被导入的函数全仓不存在，100% ImportError
-被 ``except Exception`` 吞成一条 WARNING；``GRAPE_DELIVERY_SHA`` 全仓无写入点，交付基线
-门禁只剩 ``no_delivery_sha`` 的 degraded 告警。本测件把下列口径固化为 CI 契约：
-
-1. 单点实现可导入（``repogit._build_qa_delivery_env``）；
-2. 产出 ``GRAPE_CASE_DIR`` / ``GRAPE_DELIVERY_REF`` / ``GRAPE_DELIVERY_SHA`` /
-   ``GRAPE_DELIVERY_WORKSPACE`` 四键，出入参口径正确且幂等；
-3. direct 与 worker 两条路径 import 的是**同一函数对象**（顶层符号导入，
-   ``tests/test_import_symbol_integrity.py`` 可直接覆盖缺失）；
-4. ``GRAPE_DELIVERY_SHA`` 读写对称（repogit 有写入点、direct_executor 有读取点），
-   且**只在交付已对齐时写入**——``aligned=False``（dirty_skip / status_failed /
-   checkout_failed）时为空串 + 任务级降级记录（QA PR #2283 Required：worker 路径没有
-   ``check_delivery_alignment`` 兜底，不能把未检出的 sha 交付出去）；
-5. 降级记录写 ``agent_tasks.errors`` 诊断槽，走**域感知写通道**
-   ``env_extra_security.runtime_agent_tasks_write()``：单库只持 ``session_manager.db_lock``、
-   三库只持 ``owner_lock("runtime")``，按拓扑二选一不嵌套（QA #3770 锁序口径；
-   不再反向 import ``service._persist_task_diagnostic``、不再自带 ``_nested_under_db_lock``）；
-6. 装配失败走 ERROR + 结构化指标 ``grape_qa_delivery_env_build_failed_total``。
-
-跑法（仓库根目录）：``PYTHONPATH=. python -m pytest -q tests/runtime/test_qa_delivery_env_contract.py``
-"""
 import inspect
 import json
 import os
@@ -47,25 +23,18 @@ def _read(rel: str) -> str:
 
 
 def _error_lines(src: str, needle: str) -> list:
-    """返回含 needle 且以 log.error 记录的行（失败定级断言用）。"""
     return [ln for ln in src.splitlines() if needle in ln and "log.error" in ln]
 
 
-# ---------------------------------------------------------------- 单点实现
 
 
 def test_build_qa_delivery_env_is_importable():
-    """① 契约单测的第一条：函数存在且可导入（原缺陷 100% ImportError 的直接防线）。"""
     from src.domains.runtime.engine.repogit import _build_qa_delivery_env
 
     assert callable(_build_qa_delivery_env)
 
 
 def test_build_qa_delivery_env_emits_four_keys():
-    """② 四键齐全且口径正确：CASE_DIR=被检工区、REF=交付分支、SHA=被检 sha、WORKSPACE=产出方工区。
-
-    四键元组只从 repogit 引用（不在测件里另抄一份——口径双写会让常量形同虚设）。
-    """
     from src.domains.runtime.engine.repogit import QA_DELIVERY_ENV_KEYS, _build_qa_delivery_env
 
     out = _build_qa_delivery_env(
@@ -80,7 +49,6 @@ def test_build_qa_delivery_env_emits_four_keys():
 
 
 def test_build_qa_delivery_env_is_idempotent_and_respects_explicit_env():
-    """② 幂等：以自身产出再调用一次，四键不变；REF 优先级 = info.ref > env 显式 > 默认。"""
     from src.domains.runtime.engine.repogit import _build_qa_delivery_env
 
     info = {"sha": DELIVERY_SHA, "aligned": True, "reason": "aligned"}
@@ -88,13 +56,11 @@ def test_build_qa_delivery_env_is_idempotent_and_respects_explicit_env():
     second = _build_qa_delivery_env(dict(first), REPO_KEY, ISSUE, WT_DIR, delivery_info=info)
     assert second == first
 
-    # env 显式 REF 优先于默认分支名（派发侧手工指定时不被装配覆盖）
     override = _build_qa_delivery_env(
         {"GRAPE_DELIVERY_REF": "refs/heads/release"},
         REPO_KEY, ISSUE, WT_DIR, delivery_info=info)
     assert override["GRAPE_DELIVERY_REF"] == "refs/heads/release"
 
-    # 已解析的交付 ref 优先于 env 显式值（docstring 旧口径反了，QA PR #2283 Nit）
     with_ref = _build_qa_delivery_env(
         {"GRAPE_DELIVERY_REF": "refs/heads/release"},
         REPO_KEY, ISSUE, WT_DIR, delivery_info=dict(info, ref=f"feat/issue-{ISSUE}-hotfix"))
@@ -102,11 +68,6 @@ def test_build_qa_delivery_env_is_idempotent_and_respects_explicit_env():
 
 
 def test_delivery_sha_is_empty_when_alignment_failed(monkeypatch):
-    """④ 只有对齐成功才注入 SHA：dirty_skip / status_failed / checkout_failed → 空串 + 降级记录。
-
-    这是 QA PR #2283 Required 的核心验收：worker 路径没有 ``check_delivery_alignment``
-    兜底，旧实现把已解析但没检出的 sha 写进 env，消费侧会拿到「env 声称 X、工作区实际 Y」。
-    """
     from src.domains.runtime.engine import repogit
 
     calls = []
@@ -119,7 +80,7 @@ def test_delivery_sha_is_empty_when_alignment_failed(monkeypatch):
             delivery_info={"sha": DELIVERY_SHA, "aligned": False, "reason": reason},
             task_id="t_qa_unaligned")
         assert out["GRAPE_DELIVERY_SHA"] == "", f"{reason} 仍把未检出的 sha 写进 env"
-        assert out["GRAPE_CASE_DIR"] == WT_DIR  # 其余三键照常产出
+        assert out["GRAPE_CASE_DIR"] == WT_DIR
         assert out["GRAPE_DELIVERY_REF"] == f"feat/issue-{ISSUE}"
 
     assert len(calls) == 3
@@ -131,7 +92,6 @@ def test_delivery_sha_is_empty_when_alignment_failed(monkeypatch):
 
 
 def test_unverified_explicit_env_sha_is_not_forwarded(monkeypatch):
-    """④ env 里的显式 SHA 不再作为兜底：没有对齐证据就不能进 env（未校验 = 静默降级形态）。"""
     from src.domains.runtime.engine import repogit
 
     monkeypatch.setattr(repogit, "_persist_delivery_degraded_diag",
@@ -145,7 +105,6 @@ def test_unverified_explicit_env_sha_is_not_forwarded(monkeypatch):
 
 
 def test_direct_and_worker_import_the_same_implementation():
-    """③ 两条路径同源：import 到的必须是 repogit 的同一个函数对象（不是副本、不是属性访问）。"""
     from src.domains.runtime.engine import agent, direct_executor, repogit
 
     shared = repogit._build_qa_delivery_env
@@ -158,7 +117,6 @@ def test_direct_and_worker_import_the_same_implementation():
     worker_src = inspect.getsource(agent._execute_task_impl)
     for label, body in (("direct", direct_src), ("worker", worker_src)):
         assert "_build_qa_delivery_env(" in body, f"{label} 路径未调用单点装配实现"
-        # 旧缺陷形态：函数体内 from ...agent import <不存在的符号>（100% ImportError）
         assert not re.search(
             r"from\s+src\.domains\.runtime\.engine\.agent\s+import\s+_build_qa_delivery_env",
             body), f"{label} 路径仍在函数体内 import agent._build_qa_delivery_env"
@@ -167,7 +125,6 @@ def test_direct_and_worker_import_the_same_implementation():
 
 
 def test_worker_worktree_receives_delivery_context():
-    """③ worker 建树段必须与 direct 同口径传 delivery_branch/delivery_info（否则只补 env 仍是半截）。"""
     from src.domains.runtime.engine import agent
 
     worker_src = inspect.getsource(agent._execute_task_impl)
@@ -175,11 +132,9 @@ def test_worker_worktree_receives_delivery_context():
     assert "delivery_info=" in worker_src, "worker 建树未传 delivery_info"
 
 
-# ---------------------------------------------------------------- 读写对称
 
 
 def test_delivery_sha_has_write_point_and_read_point():
-    """④ 读写对称：repogit 写入 GRAPE_DELIVERY_SHA，direct_executor 读取同一键兜底门禁。"""
     repogit_src = _read(os.path.join("src", "domains", "runtime", "engine", "repogit.py"))
     direct_src = _read(os.path.join("src", "domains", "runtime", "engine", "direct_executor.py"))
 
@@ -189,11 +144,9 @@ def test_delivery_sha_has_write_point_and_read_point():
         "direct_executor 的交付基线门禁没有 GRAPE_DELIVERY_SHA 读取点"
 
 
-# ---------------------------------------------------------------- 降级留痕
 
 
 def test_no_delivery_sha_is_recorded_at_task_level(monkeypatch):
-    """⑤ no_delivery_sha 由日志告警升为任务级显式记录（agent_tasks.errors 诊断槽）。"""
     from src.domains.runtime.engine import repogit
 
     calls = []
@@ -205,7 +158,7 @@ def test_no_delivery_sha_is_recorded_at_task_level(monkeypatch):
         delivery_info={"reason": "no_delivery_sha"}, task_id="t_qa_4423")
 
     assert out["GRAPE_DELIVERY_SHA"] == ""
-    assert out["GRAPE_CASE_DIR"] == WT_DIR  # 无 sha 也必须照常产出其余三键
+    assert out["GRAPE_CASE_DIR"] == WT_DIR
     assert calls, "no_delivery_sha 必须在任务级留痕，不得只写日志"
     tid, entry = calls[0]
     assert tid == "t_qa_4423"
@@ -215,7 +168,6 @@ def test_no_delivery_sha_is_recorded_at_task_level(monkeypatch):
 
 
 def test_aligned_delivery_does_not_write_degraded_record(monkeypatch):
-    """⑤ 反向断言：已对齐时不写降级诊断（避免噪声淹没真正降级）。"""
     from src.domains.runtime.engine import repogit
 
     calls = []
@@ -231,7 +183,6 @@ def test_aligned_delivery_does_not_write_degraded_record(monkeypatch):
 
 
 def test_degraded_diag_uses_domain_aware_write_channel_not_service():
-    """⑤ 写通道收口：repogit 不得反向 import service，也不得自带第二套嵌套判定。"""
     repogit_src = _read(os.path.join("src", "domains", "runtime", "engine", "repogit.py"))
 
     assert "from src.domains.runtime.engine.service import _persist_task_diagnostic" \
@@ -277,7 +228,6 @@ def _errors_slot(task_id: str):
 
 
 class _RecordingLock:
-    """记录是否进过临界区，语义委托给真实锁。"""
 
     def __init__(self, real, events, label="db_lock"):
         self._real = real
@@ -297,7 +247,6 @@ class _RecordingLock:
 
 
 class _DoorbellLock:
-    """一进就炸：用来断言「这条路径不得持这把锁」。"""
 
     def __init__(self, label):
         self._label = label
@@ -342,7 +291,6 @@ class _FakeDB:
 
 
 def test_degraded_diag_writes_errors_slot_under_single_db_lock(monkeypatch):
-    """⑤ 单库拓扑：诊断槽真写进库，且只持进程 db_lock（不叠加 owner_lock）。"""
     from src.domains.runtime.engine import repogit
     from src.kernel import db_registry, owner_db, session_manager as sm
 
@@ -365,7 +313,6 @@ def test_degraded_diag_writes_errors_slot_under_single_db_lock(monkeypatch):
         assert slot[0].get("ts")
         assert entry["error_code"] == "no_delivery_sha"
 
-        # 同 error_code 幂等覆盖（重复降级不堆条目）
         repogit.record_qa_delivery_degraded(tid, repo_key=REPO_KEY, issue_num=ISSUE, wt_dir=WT_DIR)
         assert len([e for e in _errors_slot(tid)
                     if isinstance(e, dict) and e.get("error_code") == "no_delivery_sha"]) == 1
@@ -386,7 +333,6 @@ class _Noop:
 
 
 def test_degraded_diag_uses_owner_lock_under_three_db_topology(monkeypatch):
-    """⑤ 三库拓扑：只持 owner_lock("runtime")，不进进程 db_lock（#3770 锁序口径）。"""
     from src.domains.runtime.engine import repogit
     from src.kernel import db_registry, owner_db, session_manager as sm
 
@@ -408,7 +354,6 @@ def test_degraded_diag_uses_owner_lock_under_three_db_topology(monkeypatch):
 
 
 def test_nested_process_db_lock_skips_diag_write(monkeypatch):
-    """⑤ 嵌套在 claim 的 db_lock 段内：跳过诊断槽写（不提前提交外层事务），日志保留。"""
     from src.domains.runtime.engine import repogit
     from src.kernel import session_manager as sm
 
@@ -430,11 +375,9 @@ def test_nested_process_db_lock_skips_diag_write(monkeypatch):
         _clean_tasks()
 
 
-# ---------------------------------------------------------------- 指标与定级
 
 
 def test_build_failure_metric_exists_and_counts():
-    """⑥ 结构化指标存在、可计数，且日志里写的是导出名（按日志名去 /metrics 查得到）。"""
     from src.domains.insight import observability as obs
     from src.domains.runtime.engine import repogit
 
@@ -449,7 +392,6 @@ def test_build_failure_metric_exists_and_counts():
 
 
 def test_callers_emit_metric_on_build_failure():
-    """⑥ 两路径装配失败分支都必须打指标（只 ERROR 日志不足以做 24h 收敛对账）。"""
     from src.domains.runtime.engine import agent, direct_executor
 
     for label, body in (

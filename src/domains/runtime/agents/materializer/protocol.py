@@ -13,6 +13,18 @@ class FileSink(Protocol):
     def repo_dir(self) -> str:
         ...
 
+    @property
+    def asset_dir(self) -> str:
+        ...
+
+    @property
+    def project_info_dir(self) -> str:
+        ...
+
+    @property
+    def knowledge_dir(self) -> str:
+        ...
+
     def write_file(self, dest_dir: str, rel: str, content: str) -> None:
         ...
 

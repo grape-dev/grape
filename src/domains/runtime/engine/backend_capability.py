@@ -31,17 +31,11 @@ DEFAULT_PROBE_TTL = float(os.environ.get("RUNTIME_BACKEND_PROBE_TTL", "300"))
 _CACHE: dict[tuple[str, str], dict] = {}
 _CACHE_LOCK = threading.Lock()
 
-# QA 复审 R4（Issue #3928）：失败文案会拼接引擎 stderr 尾部（agent.py fail_task），
-# 裸 ``no such file`` / ``not installed`` 会把任务内任意命令缺失误判为「后端不可用」
-# → requeue + 给健康引擎开熔断、错误码被改写成 BACKEND_UNAVAILABLE_* 掩盖真因。
-# 这里只认「引擎命令自身解析不到」的明确形态。
 _MISSING_CLI_RE = re.compile(
     r"(cli\s+not\s+found|not\s+found\s+in\s+path)", re.I)
 _COMMAND_NOT_FOUND_RE = re.compile(
     r"\b(?:codearts|opencode|hermes|hwcloud|aishell|codex|dsh|atomcode|cursor)"
     r"(?:\s+cli)?\s*(?::\s*|\s+)(?:command\s+)?not\s+found\b", re.I)
-#: worker 探针自述「未安装」（skip 的固定 reason）：探针上下文可信，只用于探针映射，
-#: 不参与任务失败文案判定（避免「包未安装 / 命令缺失」被误判为后端不可用）。
 _PROBE_NOT_INSTALLED_RE = re.compile(r"^\s*not\s+installed\s*$", re.I)
 
 
@@ -63,6 +57,11 @@ def backend_command(engine_name: str) -> str:
 def is_missing_cli_error(text: str) -> bool:
     s = str(text or "")
     return bool(_MISSING_CLI_RE.search(s) or _COMMAND_NOT_FOUND_RE.search(s))
+
+
+def is_cli_missing_reason(text: str) -> bool:
+    s = str(text or "").strip()
+    return bool(is_missing_cli_error(s) or _PROBE_NOT_INSTALLED_RE.match(s))
 
 
 def _path_usable(path: str) -> str:
@@ -99,12 +98,16 @@ def probe_engine_capability(engine_name: str, cli_path: str = "",
             if cached and _now - float(cached.get("_cached_at") or 0) < _ttl:
                 return {k: v for k, v in cached.items() if k != "_cached_at"}
 
-    resolver = which or shutil.which
+    if which is not None:
+        resolver = which
+    else:
+        from src.domains.runtime.engine import os_adapter as _os_adapter
+        resolver = _os_adapter.find_cli
     executable = ""
     reason = ""
     try:
         executable = str(resolver(command) or "")
-    except Exception as exc:  # noqa: BLE001 - 探针自身故障记 unknown，不摘除
+    except Exception as exc:
         return {"status": STATUS_UNKNOWN, "engine": engine, "command": command,
                 "executable": "",
                 "reason": f"probe error: {type(exc).__name__}: {exc}"[:240],
@@ -131,12 +134,14 @@ def status_from_probe(engine_name: str, probe_status: str, error: str = "") -> s
         return STATUS_UNKNOWN
     ps = (probe_status or "").strip().lower()
     err = str(error or "")
+    from src.domains.runtime.engine.health import is_concurrent_occupied
+    if is_concurrent_occupied(ps, "", err):
+        return STATUS_UNKNOWN
     if ps == "ok":
         return STATUS_AVAILABLE
     if ps in ("spawn_failed", "model_unreachable"):
         return STATUS_DEGRADED
     if ps == "degraded":
-        # Issue #4219：本机探活的软失败窗口（可认领但降权），与 spawn_failed 同归 degraded
         return STATUS_DEGRADED
     if ps in ("fail", "failed"):
         return STATUS_UNAVAILABLE if is_missing_cli_error(err) else STATUS_DEGRADED

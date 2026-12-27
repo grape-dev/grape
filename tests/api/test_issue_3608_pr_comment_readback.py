@@ -1,16 +1,3 @@
-"""Issue #3608：PR 评论 create 假成功与 list 无法回验。
-
-覆盖验收（Spec Acceptance Criteria）：
-1. create 上游响应无合法数字 note_id（仅 hex id）→ 非零失败，错误详情含判定原因
-   与脱敏上游响应摘要，绝不返回假成功；
-2. create 正常创建（note_id 数字 / id 数字 / id 纯数字串）→ 仍返回可用 id；
-3. list 支持 page/per_page（>100 钳制 100）与 order，缺省按时间倒序回读最新一页，
-   order=asc 保留旧行为（升序分页透传）；
-4. 超过 20 条评论的 PR 可回读最新评论（create→list 回验链路）。
-
-seam：HTTP 端点（TestClient）+ 上游 `repo_manager._req` 替换——只测对外可见行为，
-不触碰内部实现细节。
-"""
 import json
 import urllib.parse
 from datetime import datetime, timedelta, timezone
@@ -25,7 +12,7 @@ UID = 360800
 OWNER = "o"
 REPO = "hello"
 BOT = "bot_tok_3608"
-HEX_ID = "ab" * 20          # 40 位十六进制：上游 "假成功" 响应形态
+HEX_ID = "ab" * 20
 NOTE_ID = 4242
 base = f"/api/git-repo/{OWNER}/{REPO}"
 
@@ -43,7 +30,6 @@ def _client(monkeypatch):
 
 
 def _comments(total: int) -> list[dict]:
-    """按时间升序构造 total 条上游评论（id 与时间同序，跨小时也稳定）。"""
     _base = datetime(2026, 11, 20, 10, 0, 0, tzinfo=timezone.utc)
     return [{"id": 1000 + i, "note_id": 1000 + i,
              "created_at": (_base + timedelta(seconds=i)).isoformat(),
@@ -60,10 +46,8 @@ def _query(url: str) -> dict:
     return dict(urllib.parse.parse_qsl(urllib.parse.urlparse(url).query))
 
 
-# ---------------------------------------------------------------- create 真实性
 
 def test_create_hex_only_id_is_not_success(monkeypatch, _client):
-    """上游 2xx 但只有 hex id → 非零失败（杜绝假成功）。"""
     def _fake_req(method, url, token="", body=None):
         return {"id": HEX_ID, "body": (body or {}).get("body", "")}
 
@@ -82,7 +66,6 @@ def test_create_hex_only_id_is_not_success(monkeypatch, _client):
 
 
 def test_create_hex_only_error_detail_redacts_secrets(monkeypatch, _client):
-    """错误详情带上游响应摘要，但凭证字段必须脱敏。"""
     secret = "ghp_should_never_leak_3608"
 
     def _fake_req(method, url, token="", body=None):
@@ -97,7 +80,6 @@ def test_create_hex_only_error_detail_redacts_secrets(monkeypatch, _client):
 
 
 def test_create_hex_only_error_detail_redacts_field_values_with_credentials(monkeypatch, _client):
-    """字段值里内嵌的凭证也必须打码（不只按 key 名判断）。"""
     secret = "ghp_should_never_leak_3608"
 
     def _fake_req(method, url, token="", body=None):
@@ -113,7 +95,6 @@ def test_create_hex_only_error_detail_redacts_field_values_with_credentials(monk
 
 
 def test_create_numeric_note_id_still_succeeds(monkeypatch, _client):
-    """note_id 数字形态 → 成功，数字 note_id 可用。"""
     def _fake_req(method, url, token="", body=None):
         return {"note_id": NOTE_ID, "id": HEX_ID, "body": (body or {}).get("body", "")}
 
@@ -127,7 +108,6 @@ def test_create_numeric_note_id_still_succeeds(monkeypatch, _client):
 
 @pytest.mark.parametrize("upstream_id", [NOTE_ID, str(NOTE_ID)])
 def test_create_numeric_id_still_succeeds(monkeypatch, _client, upstream_id):
-    """id 为数字/纯数字串（github 等方言）→ 成功。"""
     def _fake_req(method, url, token="", body=None):
         return {"id": upstream_id, "body": (body or {}).get("body", "")}
 
@@ -139,7 +119,6 @@ def test_create_numeric_id_still_succeeds(monkeypatch, _client, upstream_id):
     assert str(r.json()["id"]) == str(NOTE_ID)
 
 
-# ---------------------------------------------------------------- list 分页/排序
 
 def _list_fake(monkeypatch, total: int = 25, record: list | None = None):
     items = _comments(total)
@@ -157,7 +136,6 @@ def _list_fake(monkeypatch, total: int = 25, record: list | None = None):
 
 
 def test_list_default_reads_newest_first(monkeypatch, _client):
-    """>20 条的 PR：缺省回读最新一页（倒序），最后发的评论可见。"""
     _list_fake(monkeypatch, total=25)
 
     r = _client.get(f"{base}/pulls/9/comments")
@@ -170,7 +148,6 @@ def test_list_default_reads_newest_first(monkeypatch, _client):
 
 
 def test_list_desc_pages_over_the_latest_window(monkeypatch, _client):
-    """倒序下 page 语义稳定：page=2&per_page=10 取次新窗口。"""
     _list_fake(monkeypatch, total=25)
 
     r = _client.get(f"{base}/pulls/9/comments", params={"page": 2, "per_page": 10})
@@ -181,7 +158,6 @@ def test_list_desc_pages_over_the_latest_window(monkeypatch, _client):
 
 
 def test_list_order_asc_keeps_legacy_behavior(monkeypatch, _client):
-    """order=asc 保留旧行为：升序分页透传。"""
     record: list[dict] = []
     _list_fake(monkeypatch, total=25, record=record)
 
@@ -195,7 +171,6 @@ def test_list_order_asc_keeps_legacy_behavior(monkeypatch, _client):
 
 
 def test_list_order_asc_without_window_keeps_zero_paging_params(monkeypatch, _client):
-    """order=asc 且未给 page/per_page → 不额外发分页参数（保留上游缺省窗口）。"""
     record: list[dict] = []
     _list_fake(monkeypatch, total=25, record=record)
 
@@ -207,7 +182,6 @@ def test_list_order_asc_without_window_keeps_zero_paging_params(monkeypatch, _cl
 
 
 def test_list_desc_beyond_fetch_cap_returns_the_newest_window(monkeypatch, _client):
-    """>2000 条评论：倒序必须取最新窗口，而不是从 page=1 拉起的最旧窗口。"""
     _list_fake(monkeypatch, total=2500)
 
     r = _client.get(f"{base}/pulls/9/comments")
@@ -220,7 +194,6 @@ def test_list_desc_beyond_fetch_cap_returns_the_newest_window(monkeypatch, _clie
 
 
 def test_list_per_page_over_100_is_clamped(monkeypatch, _client):
-    """per_page>100 → 钳制 100（不 422，防流水线中断）。"""
     record: list[dict] = []
     _list_fake(monkeypatch, total=150, record=record)
 
@@ -240,10 +213,8 @@ def test_list_rejects_non_positive_page(monkeypatch, _client):
     assert _client.get(f"{base}/pulls/9/comments", params={"order": "sideways"}).status_code == 422
 
 
-# ---------------------------------------------------------------- 端到端回验链路
 
 def test_create_then_list_readback_chain(monkeypatch, _client):
-    """create→list 回验：长评论 PR 上新建的评论可被 list 回读到。"""
     items = _comments(25)
     posts: list[dict] = []
 

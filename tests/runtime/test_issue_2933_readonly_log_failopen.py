@@ -1,11 +1,3 @@
-"""Issue #2933：只读日志目录 / 只读 TMPDIR 下 pre-push 守卫不得阻断 push。
-
-背景：容器/沙箱把 worktree gitdir 与 data/logs 挂成只读时，``src/kernel/config.py``
-导入期构造 ``TimedRotatingFileHandler`` 抛 OSError → 钩子非零退出 → git 在鉴权前
-报 ``failed to push some refs``；钩子 shell 层 ``TMPDIR`` 不可写时同样直接 exit 1。
-本用例集覆盖：导入期日志降级、shell 层 fail-open、只读 hooks 目录可观测、
-旧模板升级，以及三类真实违规的 fail-closed 语义不变。
-"""
 import os
 import subprocess
 import sys
@@ -24,10 +16,8 @@ def _run_py(code: str) -> subprocess.CompletedProcess:
                           text=True, capture_output=True, timeout=120)
 
 
-# ===================== 导入期日志降级 =====================
 
 def test_import_survives_readonly_log_dir():
-    """日志目录 makedirs 抛 OSError：导入成功、降级标志置位、仅一条中文提示。"""
     r = _run_py(
         "import os\n"
         "_real = os.makedirs\n"
@@ -51,7 +41,6 @@ def test_import_survives_readonly_log_dir():
 
 
 def test_import_survives_file_handler_construction_failure():
-    """文件 handler 构造抛 OSError：同样降级，不阻断导入。"""
     r = _run_py(
         "import logging, logging.handlers\n"
         "class _Boom(logging.Handler):\n"
@@ -78,7 +67,6 @@ def test_log_file_not_degraded_in_normal_env():
     assert hasattr(config, "LOG_FILE_DEGRADED_REASON")
 
 
-# ===================== 钩子 shell 层 stdin 暂存 fail-open =====================
 
 def _git(*args, cwd=None):
     env = os.environ.copy()
@@ -94,8 +82,7 @@ def _init_repo(path):
     return path
 
 
-def test_hook_shell_fail_open_when_tmpdir_unwritable(tmp_path):
-    """TMPDIR 不可写（用普通文件冒充目录）：钩子 shell 层不得 exit 1。"""
+def test_hook_shell_blocks_when_all_tmpdirs_unavailable(tmp_path):
     repo = _init_repo(tmp_path / "repo")
     assert bg.install_pre_push_hook(str(repo), REPO_KEY) is True
     hook = os.path.join(bg._hooks_dir(str(repo)), "pre-push")
@@ -103,44 +90,43 @@ def test_hook_shell_fail_open_when_tmpdir_unwritable(tmp_path):
     not_a_dir = tmp_path / "not-a-dir"
     not_a_dir.write_text("file", encoding="utf-8")
     env = os.environ.copy()
-    env["TMPDIR"] = str(not_a_dir)
+    for key in ("TASK_TMPDIR", "SESSION_DIR", "TMPDIR", "TEMP", "TMP"):
+        env[key] = str(not_a_dir)
 
     payload = "refs/heads/feat/x abc123 refs/heads/feat/x 000\n"
+    outside = tmp_path / "not-a-git-tree"
+    outside.mkdir()
     r = subprocess.run(["sh", hook, "origin", "url"], input=payload, text=True,
-                       capture_output=True, env=env)
-    assert r.returncode == 0, r.stderr
-    assert "fail-open" in r.stderr
+                       capture_output=True, env=env, cwd=str(outside))
+    assert r.returncode == 1, r.stderr
+    assert "guard=blocked" in r.stderr
+    assert "reason=pre_push_tmpdir_unwritable" in r.stderr
+    assert "attempted_dirs=" in r.stderr
     assert "--no-verify" in r.stderr
-    warning_lines = [ln for ln in r.stderr.splitlines() if "[branch-guard] WARNING" in ln]
-    assert len(warning_lines) == 1, r.stderr
-    assert "无法暂存" in warning_lines[0] and "--no-verify" in warning_lines[0]
+    assert "fail-open" not in r.stderr
 
 
-def test_hook_template_fail_open_warning_mentions_no_verify():
-    """_fail_open / 钩子内联异常告警都必须给 --no-verify 指引。"""
+def test_hook_template_fail_closed_warning_mentions_no_verify():
     import io
     from unittest import mock
 
     with mock.patch.object(bg.sys, "stderr", io.StringIO()) as buf:
-        bg._fail_open("boom")
+        bg._fail_closed("boom", "分支守卫降级不可用，推送已阻断")
     assert "--no-verify" in buf.getvalue()
+    assert "BLOCKED" in buf.getvalue()
 
     code = bg._hook_entry_code(str(ROOT), os.path.join(ROOT, "no_such_module.py"))
     r = subprocess.run([sys.executable, "-c", code, REPO_KEY],
                        input="", text=True, capture_output=True)
-    assert r.returncode == 0
-    assert "fail-open" in r.stderr and "--no-verify" in r.stderr
+    assert r.returncode == 1
+    assert "BLOCKED" in r.stderr and "--no-verify" in r.stderr
 
 
 def test_hook_template_version_bumped():
-# Issue #5986：cannot-verify 由默认 fail-closed 收敛为自动装配重试路径。
-    # Issue #6075：依赖未装配降级只读校验 + 恢复指引修正，模板语义再次变化，
-    # 版本递增到 2028-11。
-    assert bg.HOOK_TEMPLATE_VERSION == "2028-11"
+    assert bg.HOOK_TEMPLATE_VERSION == "2028-16"
     assert bg.HOOK_VERSION_LINE == "# hook-template-version: " + bg.HOOK_TEMPLATE_VERSION
 
 
-# ===================== 只读 hooks 目录：安装失败可观测 =====================
 
 def _record_guard_log(monkeypatch):
     warnings = []
@@ -157,7 +143,6 @@ def _record_guard_log(monkeypatch):
 
 
 def test_install_failure_is_not_silent(tmp_path, monkeypatch):
-    """hooks 目录只读导致 makedirs 抛 OSError 时，必须留下真实原因告警。"""
     repo = _init_repo(tmp_path / "repo")
     warnings = _record_guard_log(monkeypatch)
 
@@ -173,7 +158,6 @@ def test_install_failure_is_not_silent(tmp_path, monkeypatch):
 
 
 def test_install_failure_when_hook_write_permission_denied(tmp_path, monkeypatch):
-    """hooks 目录存在但写 pre-push 权限不足：走真实 open() PermissionError 路径。"""
     repo = _init_repo(tmp_path / "repo")
     hooks = repo / ".git" / "hooks"
     hooks.mkdir(parents=True, exist_ok=True)
@@ -195,7 +179,6 @@ def test_install_failure_when_hook_write_permission_denied(tmp_path, monkeypatch
 
 
 def test_install_missing_context_reports_real_reason(tmp_path, monkeypatch):
-    """安装上下文缺失（wt_dir/repo_key 为空）同样不得静默，且带真实 reason。"""
     warnings = _record_guard_log(monkeypatch)
     assert bg.install_pre_push_hook("", REPO_KEY) is False
     assert warnings and "missing wt_dir/repo_key" in warnings[0]
@@ -207,7 +190,6 @@ def test_install_missing_context_reports_real_reason(tmp_path, monkeypatch):
 
 
 def test_repogit_does_not_double_report_install_failure(tmp_path, monkeypatch, capsys):
-    """安装失败告警由安装侧统一输出，repogit 不得重复上报覆盖真实原因。"""
     from src.domains.runtime.engine import repogit
 
     monkeypatch.setattr(bg, "install_pre_push_hook", lambda *a, **k: False)
@@ -217,7 +199,6 @@ def test_repogit_does_not_double_report_install_failure(tmp_path, monkeypatch, c
 
 
 def test_hook_not_upgraded_falls_back_to_stderr(tmp_path, monkeypatch, capsys):
-    """logger 自身失败时，_hook_not_upgraded 必须兜底写 stderr。"""
     class _BoomLog:
         def warning(self, message):
             raise RuntimeError("logger down")
@@ -234,23 +215,21 @@ def test_hook_not_upgraded_falls_back_to_stderr(tmp_path, monkeypatch, capsys):
 
 
 def test_install_upgrades_stale_2028_03_template(tmp_path):
-    """存量 2028-03 旧模板可被重写为当前版本（2028-05）。"""
     repo = _init_repo(tmp_path / "repo")
     hooks = repo / ".git" / "hooks"
     hooks.mkdir(parents=True, exist_ok=True)
     stale = hooks / "pre-push"
     stale.write_text("#!/bin/sh\n" + bg.HOOK_MARKER
-                     + "\n# hook-template-version: 2028-03\nexit 1\n",
+                     + "\n# hook-template-version: 2028-03\necho stale-2028-03\n",
                      encoding="utf-8")
 
     assert bg.install_pre_push_hook(str(repo), REPO_KEY) is True
     content = stale.read_text(encoding="utf-8")
     assert bg.HOOK_VERSION_LINE in content
     assert "2028-03" not in content
-    assert "exit 1" not in content
+    assert "echo stale-2028-03" not in content
 
 
-# ===================== fail-closed 语义保持不变 =====================
 
 @pytest.fixture(autouse=True)
 def _isolate_guard_state():
@@ -300,7 +279,6 @@ def test_fail_closed_lease_contention_unchanged(monkeypatch):
     assert "host-task-A" in second["message"]
 
 
-# ===================== hook_main 真实退出码 =====================
 
 _PUSH_INPUT = (f"refs/heads/{BRANCH} {'a' * 40} refs/heads/{BRANCH} {'b' * 40}\n")
 

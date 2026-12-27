@@ -1,18 +1,3 @@
-"""Issue #3569 —— 401 reauth_required detail 必须带结构化 provider。
-
-背景：前端按 401 `detail.provider` 选择 OAuth 授权入口（github → /api/auth/login/github，
-gitcode → /auth/login/gitcode，缺失则回退 GitCode）。`with_oauth_token` 三条 401 路径若漏带
-provider，GitHub 令牌失效会被送去 GitCode 重新授权，形成整页重载闭环。
-
-覆盖：
-1. 首次取 token 为空（已过期且无 refresh）
-2. 401 → refresh 无新 token
-3. refresh 成功但重试仍 401
-4. gitcode 入参透出 gitcode（不是硬编码）
-5. repos.py 的 401 detail 仍保留 provider（基线已带，防回归删除）
-
-运行：python3 -m pytest tests/api/test_issue_3569_reauth_provider.py -q
-"""
 import os
 import sys
 
@@ -88,7 +73,6 @@ def test_provider_is_not_hardcoded_gitcode(monkeypatch):
 
 
 def test_repos_401_detail_keeps_provider_field():
-    """基线 repos.py 的 401 detail 已带 provider —— 改动时不得丢。"""
     path = os.path.join(ROOT, "src/domains/mgmt/routes/repos.py")
     src = open(path, encoding="utf-8").read()
     idx = src.find('"action": _action,')
@@ -98,7 +82,6 @@ def test_repos_401_detail_keeps_provider_field():
 
 
 def test_frontend_uses_provider_aware_redirect():
-    """前端两个 401 分支都走 _redirectToOAuth，不再无条件跳 GitCode。"""
     path = os.path.join(ROOT, "src/api/frontend/shell/js/api.js")
     src = open(path, encoding="utf-8").read()
     assert "_redirectToGitcodeAuth" not in src

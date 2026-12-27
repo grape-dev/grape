@@ -15,7 +15,6 @@ GUARD_DIRS = ("scripts", "tests")
 
 GUARD_PATTERNS = ("check-*.sh", "check-*.py")
 
-# 一次读取守卫文件的大小上限（防止超大脚本拖垮内存）
 _MAX_SCRIPT_BYTES = 1024 * 1024
 
 _MAX_PAGES = 10
@@ -40,7 +39,6 @@ def _reference_needles(target_paths) -> list[str]:
             continue
         if path not in needles:
             needles.append(path)
-        # 目录引用（docs/issue-996/ 或 docs/issue-996）覆盖整目录删除
         if "/" in path:
             parent = path.rsplit("/", 1)[0]
             for cand in (parent + "/", parent, parent + "/*"):
@@ -99,7 +97,8 @@ def _decode_content(item: dict, path: str = "") -> str:
 
 def fetch_guard_scripts(repo_key: str, ref: str, token: str = "",
                         provider: str = "") -> dict:
-    from src.api.git_repo_api import _vcs_req, _vcs_url
+    from src.domains.runtime.vcs.git_repo_support import _vcs_req
+    from src.domains.runtime.vcs.git_repo_support import _vcs_url
 
     p, owner, repo = parse_repo_key(repo_key)
     p = provider or p
@@ -160,7 +159,8 @@ def fetch_guard_scripts(repo_key: str, ref: str, token: str = "",
 
 def delete_issue_artifacts(repo_key: str, ref: str, entries, token: str = "",
                            provider: str = "", message: str = "") -> dict:
-    from src.api.git_repo_api import _vcs_req, _vcs_url
+    from src.domains.runtime.vcs.git_repo_support import _vcs_req
+    from src.domains.runtime.vcs.git_repo_support import _vcs_url
 
     p, owner, repo = parse_repo_key(repo_key)
     p = provider or p
@@ -201,7 +201,8 @@ def assess_guard_impact(repo_key: str, ref: str, target_paths,
 
 def list_issue_artifacts(repo_key: str, ref: str, issue_number, token: str = "",
                          provider: str = "") -> list[dict]:
-    from src.api.git_repo_api import _vcs_req, _vcs_url
+    from src.domains.runtime.vcs.git_repo_support import _vcs_req
+    from src.domains.runtime.vcs.git_repo_support import _vcs_url
 
     p, owner, repo = parse_repo_key(repo_key)
     p = provider or p

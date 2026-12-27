@@ -21,11 +21,12 @@ def _engine_overlay_root(backend_name: str) -> str:
     return (d.get("sandbox", {}).get("overlay_root") or "") if d else ""
 
 
-def build_bwrap_cmd(cwd: str, backend_name: str = "") -> list[str] | None:
+def build_bwrap_cmd(cwd: str, backend_name: str = "", *,
+                    force: bool = False, extra_ro_paths=()) -> list[str] | None:
     from src.domains.runtime.engine.os_adapter import is_windows
     if is_windows():
         return None
-    if not sandbox_enabled():
+    if not force and not sandbox_enabled():
         return None
     bwrap = _bwrap_bin()
     if not bwrap:
@@ -39,11 +40,14 @@ def build_bwrap_cmd(cwd: str, backend_name: str = "") -> list[str] | None:
 
     opts = [bwrap, "--die-with-parent", "--unshare-all", "--share-net"]
 
+    _sys_ro = {os.path.expanduser(x) for x in BWRAP_RO_SYSTEM if x and os.path.isdir(x)}
     for p in BWRAP_RO_SYSTEM:
         if p and os.path.isdir(p):
             opts += ["--ro-bind", p, p]
 
     _ro = [os.path.expanduser(x) for x in BWRAP_RO_ENGINE_COMMON]
+    _ro += [p for p in (os.path.expanduser(x) for x in (extra_ro_paths or ()))
+            if p and p not in _sys_ro]
     _ro += [os.path.expanduser(x) for x in BWRAP_RO_ENGINE.get(backend_name, ())]
     _seen = set()
     for p in _ro:
@@ -51,17 +55,11 @@ def build_bwrap_cmd(cwd: str, backend_name: str = "") -> list[str] | None:
             _seen.add(p)
             opts += ["--ro-bind", p, p]
 
-    # 引擎缓存（rw）
     for x in BWRAP_RW_ENGINE.get(backend_name, ()):
         p = os.path.expanduser(x)
         if p and os.path.isdir(p):
             opts += ["--bind", p, p]
 
-    # /tmp 隔离（tmpfs）；需要宿主机会话续传的引擎单独 rw-bind 其 overlay
-    # issue #238: hermes overlay 已从 /tmp 迁移到 ~/.cache/hermes-acp-homes
-    # [B5] 挂载分派来自 descriptor sandbox.overlay_root（仅 hermes）；
-    # cwd-hash 动态子目录算法（md5[:12] + makedirs + 精确子目录 bind）是引擎
-    # quirk，留此处不描述化。
     opts += ["--tmpfs", "/tmp"]
     _overlay_root = _engine_overlay_root(backend_name)
     if _overlay_root:
@@ -81,8 +79,6 @@ def build_bwrap_cmd(cwd: str, backend_name: str = "") -> list[str] | None:
     opts += ["--bind", cwd, cwd]
     opts += ["--chdir", cwd]
 
-    # hermes 需要写临时 overlay？ACP 只写 ~/.cache/hermes-acp-homes/{hash}（已 bind）。
-    # 其余引擎的 /tmp 临时文件落沙箱 tmpfs，任务结束丢弃（更干净）。
 
     opts.append("--")
     return opts

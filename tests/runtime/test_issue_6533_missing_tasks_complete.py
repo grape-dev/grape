@@ -1,8 +1,3 @@
-"""coding 失败事件缺少 tasks complete 收尾的结构化归因。
-
-覆盖：缺收尾的失败轮次归因、已收尾/成功/无消息/非 coding 不误报、grep 等
-文本不误计调用、具体死因保留为 upstream、failure_info 往返、两个失败入口。
-"""
 import json
 import os
 import sys
@@ -20,8 +15,6 @@ RK = "gitcode:org/issue6533"
 
 @pytest.fixture(autouse=True)
 def _cleanup_seeded_rows():
-    # events 列表存在性缓存是进程级全局量：其它用例可能换成最小表结构；本文件用真实
-    # 库，前后都重置，避免与相邻套件互相污染列探测结果。
     from src.domains.runtime import event_store as _event_store
     _event_store._EVENTS_COLUMNS_CACHE = None
     yield
@@ -120,7 +113,7 @@ _WITH_COMPLETE_MESSAGES = [
 
 class TestMissingTasksComplete:
     def test_failure_without_tasks_complete_flagged(self):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
 
         seq, tid = 65330, "t6533_missing"
         _seed_event(seq)
@@ -137,7 +130,7 @@ class TestMissingTasksComplete:
         assert "MissingTasksComplete" in _event_result(seq)
 
     def test_failure_with_tasks_complete_not_flagged(self):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
 
         seq, tid = 65331, "t6533_present"
         _seed_event(seq)
@@ -150,7 +143,7 @@ class TestMissingTasksComplete:
         assert fi["error_type"] == "ProcessExitError"
 
     def test_completed_round_not_flagged(self):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
 
         seq, tid = 65332, "t6533_success"
         _seed_event(seq)
@@ -159,7 +152,7 @@ class TestMissingTasksComplete:
         assert _failure_info(seq) == {}
 
     def test_no_messages_not_judged(self):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
 
         seq, tid = 65333, "t6533_nomessage"
         _seed_event(seq)
@@ -172,7 +165,7 @@ class TestMissingTasksComplete:
         assert _failure_info(seq)["error_type"] != "MissingTasksComplete"
 
     def test_non_coding_agent_not_judged(self):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
 
         seq, tid = 65334, "t6533_qa"
         _seed_event(seq, agent_type="qa")
@@ -182,7 +175,7 @@ class TestMissingTasksComplete:
         assert _failure_info(seq)["error_type"] != "MissingTasksComplete"
 
     def test_status_entry_uses_event_seq_task(self):
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
 
         seq, tid = 65335, "t6533_eventseq"
         _seed_event(seq)
@@ -195,7 +188,7 @@ class TestMissingTasksComplete:
         assert fi["upstream_error_type"] == "ProcessExitError"
 
     def test_status_entry_falls_back_to_event_agent_logs(self):
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
 
         seq = 65336
         _seed_event(seq)
@@ -212,7 +205,7 @@ class TestMissingTasksComplete:
         assert fi["last_agent_message"] == "已完成实现，正在收尾"
 
     def test_status_entry_child_table_complete_not_flagged(self):
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
 
         seq = 65338
         _seed_event(seq)
@@ -227,7 +220,7 @@ class TestMissingTasksComplete:
         assert _failure_info(seq)["error_type"] != "MissingTasksComplete"
 
     def test_status_entry_reads_direct_msg_shape(self):
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
 
         seq = 65339
         _seed_event(seq, agent_logs=json.dumps([
@@ -242,7 +235,7 @@ class TestMissingTasksComplete:
         assert _failure_info(seq)["error_type"] != "MissingTasksComplete"
 
     def test_status_entry_unknown_exit_code_not_flagged(self):
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
 
         seq = 65340
         _seed_event(seq)
@@ -255,7 +248,7 @@ class TestMissingTasksComplete:
         assert _failure_info(seq)["error_type"] != "MissingTasksComplete"
 
     def test_user_message_not_used_as_agent_summary(self):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
 
         seq, tid = 65337, "t6533_user"
         _seed_event(seq)

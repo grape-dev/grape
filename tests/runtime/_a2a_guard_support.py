@@ -1,8 +1,3 @@
-"""Issue #1770 / #1973 A2A 派发门禁测试共享夹具。
-
-两个测试模块此前各自复制约百行 `_clean/_seed/_setup/_body/_seed_event`
-（#1973 复审 Standards 判断项），此处抽出共享基类，避免两处夹具发散。
-"""
 import os
 import shutil
 import uuid
@@ -11,9 +6,29 @@ from src.kernel.session_manager import db, db_lock
 
 REPO_KEY = "gitcode:owner/repo"
 
+QA_PR = "564"
+QA_HEAD = "708c1760aa11bb22cc33dd44ee55ff6677889900"
+
+
+def append_qa_event(result="QA 复审完成", head=QA_HEAD, status="completed",
+                    key="", extra_payload=None, pr=QA_PR):
+    from src.domains.runtime.event_store import append_event
+
+    payload = {"issue_number": "5", "pr_number": pr, "context": result}
+    if head:
+        payload["_review_head_sha"] = head
+    if key:
+        payload["idempotency_key"] = key
+    if extra_payload:
+        payload.update(extra_payload)
+    return append_event(
+        repo_key=REPO_KEY, event_type="a2a_event", title="A2A: qa",
+        issue_id="#5", source="a2a", agent_type="qa", summary="A2A: → qa",
+        payload=payload, status=status, result=result,
+        idempotency_key=(key or ""))
+
 
 class A2AGuardTestBase:
-    """提供清理、seed、客户端与事件查询等公共夹具方法。"""
 
     def _clean(self):
         with db_lock:
@@ -38,10 +53,31 @@ class A2AGuardTestBase:
             c.execute("DELETE FROM runtime_credentials WHERE name LIKE 'guard-cred-%'")
             c.execute("DELETE FROM skill WHERE skill_name='implementation' AND scope='repo'")
             try:
+                c.execute(
+                    "DELETE FROM devops_pipeline_scene "
+                    "WHERE repo_key LIKE 'gitcode:owner/repo%'")
+            except Exception:
+                pass
+            try:
+                c.execute(
+                    "DELETE FROM grape_t_a2a_dispatch_fingerprint "
+                    "WHERE repo_key LIKE 'gitcode:owner/repo%'")
+            except Exception:
+                pass
+            try:
                 c.execute("DELETE FROM managed_repos WHERE repo_key='gitcode:owner/repo'")
             except Exception:
                 pass
             db.commit()
+        try:
+            from src.domains.mgmt.pipeline_config import (
+                invalidate_scene_cache as _inv_cfg)
+            from src.domains.runtime.pipeline.scene_cache import (
+                invalidate_scene_cache as _inv_rt)
+            _inv_cfg()
+            _inv_rt()
+        except Exception:
+            pass
         try:
             from src.kernel.config import SKILLS_DIR
             shutil.rmtree(
@@ -104,7 +140,7 @@ class A2AGuardTestBase:
 
     def _seed_event(self, agent="qa", status="running", issue_id="#5",
                     scene_id=""):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         return append_event(
             repo_key=REPO_KEY, event_type="a2a_event",
             title=f"A2A: {agent}", issue_id=issue_id,
@@ -113,7 +149,6 @@ class A2AGuardTestBase:
             status=status, scene_id=scene_id)
 
     def _seed_caller_session(self, event_seq, agent="qa", session_key="task-1973"):
-        """为调用方签发会话 token，并把 agent_tasks.event_seq 指到其自身事件。"""
         from src.kernel.auth_sdk.auth_token import issue_session_token
         with db_lock:
             c = db.cursor()

@@ -1,11 +1,3 @@
-"""Issue #5444 MySQL 真库门禁：部分唯一索引 → 生成列唯一索引。
-
-需 `GRAPE_GATE_TEST=1` 且可连 MySQL 才跑（CI 默认无 MySQL）。
-本机演练：
-    GRAPE_GATE_TEST=1 GRAPE_MYSQL_HOST=<host> GRAPE_MYSQL_USER=root \\
-    GRAPE_MYSQL_PASSWORD=<pw> python -m pytest \\
-      tests/api/test_issue_5444_chat_conv_partial_unique_mysql_gate.py -q
-"""
 from __future__ import annotations
 
 import importlib.util
@@ -82,7 +74,6 @@ def scratch_db(monkeypatch):
             " conv_type VARCHAR(32) DEFAULT 'general',"
             " issue_number BIGINT DEFAULT 0"
             ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4")
-        # 旧形态：WHERE 被丢弃后的全列唯一索引
         c.execute("CREATE UNIQUE INDEX idx_chat_conv_repo_issue "
                   "ON chat_conversations (user_id, repo_key, issue_number, conv_type)")
     mig = _load_mig()
@@ -109,7 +100,6 @@ def test_migration_restores_partial_semantics_on_mysql(scratch_db):
     report = mig.apply(compat)
     assert report["changed"] is True
 
-    # general 会话可多行（旧全列唯一索引下第二行会 1062）
     with conn.cursor() as c:
         c.execute("INSERT INTO chat_conversations (id,user_id,repo_key,title) "
                   "VALUES ('g1','u1','r1','a')")
@@ -121,11 +111,9 @@ def test_migration_restores_partial_semantics_on_mysql(scratch_db):
         _insert_task(conn, "t2")
     assert "1062" in str(ei.value) or "Duplicate" in str(ei.value)
 
-    # 幂等：再跑一次零变更
     again = mig.apply(compat)
     assert again["changed"] is False
     assert mig.inspect(compat)["applied"] is True
 
-    # 回滚前置：现有两条 general → 必须拒绝
     with pytest.raises(RuntimeError, match="回滚前置条件不满足"):
         mig.rollback(compat)

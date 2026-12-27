@@ -1,8 +1,3 @@
-"""Issue #5486：skill_unresolvable 报错分层 + 场景就绪度（同源判据）。
-
-平台缺包（pipelines.json 引用）→ 明确「平台未交付」并给普通流水线替代路径；
-用户配置问题（未知技能名/scope 不匹配）→ 保留重选/上传指引。
-"""
 from __future__ import annotations
 
 import os
@@ -10,7 +5,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from src.api import scene_precheck
+from src.domains.runtime import scene_precheck
 
 
 def _node(skill: str):
@@ -20,7 +15,7 @@ def _node(skill: str):
 
 
 def _patch_scene(monkeypatch, nodes):
-    import src.api.pipeline_config as pc
+    import src.domains.mgmt.pipeline_config as pc
     cfg = {"scene_id": "scene_5486", "name": "org", "nodes": nodes}
     monkeypatch.setattr(pc, "get_pipeline_config",
                         lambda scene_id, repo_key="", use_cache=True: cfg)
@@ -35,7 +30,6 @@ def _patch_missing(monkeypatch):
 
 
 def test_platform_missing_skill_gets_alternative_path(monkeypatch):
-    # org-intake-cli 被 configs/pipelines.json 引用 = 平台负责交付
     _patch_scene(monkeypatch, [_node("org-intake-cli")])
     _patch_missing(monkeypatch)
     out = scene_precheck.precheck_scene("scene_5486", "gitcode:foo/bar",

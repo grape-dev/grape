@@ -14,11 +14,11 @@
     "mode": "cli_run",
     "command": [
       "cursor",
-      "run",
-      "hello"
-    ]
+      "--status"
+    ],
+    "expect_stdout_contains": "Version:"
   },
-  "model_config_path": "",
+  
   "usage_retry": false,
   "device_known": true,
   "capabilities": {

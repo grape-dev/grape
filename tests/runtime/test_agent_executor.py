@@ -1,4 +1,3 @@
-"""Tests for agent_executor module."""
 import pytest
 import os
 import sys
@@ -6,7 +5,7 @@ import json
 
 SRC_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "src")
 
-os.environ.setdefault("GITCODE_API_TOKEN", "test_token")  # 兼容旧测试；token 现经 prompt 注入
+os.environ.setdefault("GITCODE_API_TOKEN", "test_token")
 
 from src.domains.runtime.engine import (
     OpencodeRuntime, CodeArtsRuntime, get_runtime,
@@ -20,7 +19,6 @@ class TestOpencodeRuntime:
         self.backend = OpencodeRuntime()
 
     def test_build_args_basic(self):
-        """issue #351: prompt 不进 argv（stdin 传输），规避 cmd 壳多行截断。"""
         args = self.backend.build_args("hello world")
         assert "run" in args
         assert "--format" in args
@@ -48,25 +46,21 @@ class TestCodeArtsRuntime:
         self.backend = CodeArtsRuntime()
 
     def test_build_args_basic(self):
-        # CLI 支持 --auto 时才传（能力探测结果 mock，不依赖真实二进制）
         from unittest.mock import patch
         with patch.object(self.backend, "_probe_auto_flag", return_value=True):
             args = self.backend.build_args("hello world")
         assert "run" in args
         assert "--format" in args
         assert "json" in args
-        assert "--auto" in args               # E2: opencode --auto 批准 write/edit
-        # E2 重构后 --attach 移除（serve 改为 per-task 内部启动）
+        assert "--auto" in args
         assert "--attach" not in args
         assert "--dangerously-skip-permissions" not in args
-        assert "hello world" in args  # prompt passed as positional arg
-        # --model 仅在 CODEARTS_MODEL 环境变量设置时才传，默认不传
+        assert "hello world" in args
         import os
         if not os.environ.get("CODEARTS_MODEL"):
             assert "--model" not in args
 
     def test_build_args_cli_without_auto_flag(self):
-        """旧版 codearts CLI 不支持 --auto（如 26.6.2）：不注入，避免 usage help + exit=1。"""
         from unittest.mock import patch
         with patch.object(self.backend, "_probe_auto_flag", return_value=False):
             args = self.backend.build_args("hello world")
@@ -77,14 +71,11 @@ class TestCodeArtsRuntime:
         assert "hello world" in args
 
     def test_build_args_with_session(self):
-        """E2: codearts session_id 当前不通过命令行传递（per-task KERNEL_DATA_DIR 隔离）"""
         args = self.backend.build_args("test prompt", "sess_abc")
-        # session_id 参数被接受但不作为 --session 传递
         assert "--session" not in args
         assert "test prompt" in args
 
     def test_build_args_no_dangerous_flag(self):
-        """CodeArts should NOT have --dangerously-skip-permissions."""
         args = self.backend.build_args("test")
         assert all("dangerously" not in a for a in args)
 
@@ -102,12 +93,10 @@ class TestGetBackend:
         assert isinstance(b, CodeArtsRuntime)
 
     def test_unknown_explicit_error(self):
-        """[P0a 契约修正] 未注册引擎显式 KeyError（原 fallback opencode 暗雷已移除）。"""
         with pytest.raises(KeyError, match="unknown agent backend"):
             get_runtime("nonexistent")
 
     def test_case_sensitive(self):
-        """[P0a 契约修正] 大小写不匹配=未注册，同样显式报错（不 fallback）。"""
         with pytest.raises(KeyError, match="unknown agent backend"):
             get_runtime("CodeArts")
 
@@ -163,7 +152,6 @@ class TestBackendParseOutput:
 
 
 class TestRedact:
-    """_redact 函数：日志/事件输出中脱敏 token"""
 
     def test_redact_replaces_token(self):
         r = _redact("curl -H 'Authorization: Bearer SECRET123'", ["SECRET123"])
@@ -183,7 +171,6 @@ class TestRedact:
         assert _redact("text", []) == "text"
 
     def test_stream_agent_redacts_tool_use_token(self):
-        """stream_agent 输出（tool_use 等）不应含注入的 token，应为 [REDACTED]"""
         from unittest.mock import patch, MagicMock
 
         fake_lines = [
@@ -212,7 +199,6 @@ class TestRedact:
         fake_proc = FakeStream()
         with patch("src.domains.runtime.agents.executor.subprocess.Popen", return_value=fake_proc), \
              patch("src.domains.runtime.engine.os_adapter.find_cli", return_value="/fake/opencode"):
-            # [P0a 契约修正] backend_name 显式 "opencode"（原传 "" 走 fallback 暗雷）
             events = list(stream_runtime("prompt", os.getcwd(), "", "issue", "opencode",
                                        bot_token="BOTTOK", user_token="USERTOK"))
         combined = " ".join(str(d) for _, d in events)
@@ -222,7 +208,6 @@ class TestRedact:
 
 
 class TestStreamAgentBackwardCompat:
-    """stream_opencode() should still work (backward compat wrapper)."""
     def test_stream_opencode_yields_done_on_no_binary(self):
         gen = stream_opencode("prompt", os.getcwd(), "", "test")
         results = list(gen)
@@ -232,7 +217,6 @@ class TestStreamAgentBackwardCompat:
 
 
 class _SleepBackend(AgentRuntime):
-    """无输出的假 backend：spawn `python -c time.sleep(60)`，用于测超时终止。"""
     name = "sleepbackend"
     binary = "python3"
     prompt_via_stdin = True
@@ -245,7 +229,6 @@ class _SleepBackend(AgentRuntime):
 
 
 class _ChatterBackend(_SleepBackend):
-    """持续输出的假 backend：每 0.05s 输出一行 text，测"持续输出不超时"。"""
     name = "chatterbackend"
 
     def build_args(self, prompt, session_id=""):
@@ -254,9 +237,6 @@ class _ChatterBackend(_SleepBackend):
 
 
 class TestStreamAgentTimeout:
-    # 环境密闭性（worker 会话会继承 AGENT_SILENT_WINDOW=1200 等任务级注入，
-    # 把 1s 静默窗口放大到 20min，测试等不到超时即被 pytest-timeout 杀死）：
-    # 先例见 tests/test_agent_silent_timeouts.py 的 monkeypatch.delenv 用法。
     _ENV_KEYS = ("AGENT_SILENT_WINDOW", "AGENT_SILENT_EXTEND_CAP", "AGENT_SILENT_LIMIT")
 
     def _clear_silent_env(self, monkeypatch):
@@ -269,7 +249,6 @@ class TestStreamAgentTimeout:
         return backend.name
 
     def test_kills_silent_process_on_no_output(self, monkeypatch):
-        """完全无输出的 agent，超过 max_exec_seconds 后被优雅终止，返回 done(exit_code=-9)"""
         self._clear_silent_env(monkeypatch)
         name = self._register(_SleepBackend())
         from src.domains.runtime.agents.executor import stream_agent
@@ -277,7 +256,6 @@ class TestStreamAgentTimeout:
         done = [d for et, d in events if et == "done"][0]
         assert done["exit_code"] == -9
         assert any("no output" in e for e in done["errors"])
-        # POSIX：验证无遗留子进程；Windows 无 pgrep，跳过
         if sys.platform.startswith("win"):
             return
         import subprocess
@@ -287,21 +265,18 @@ class TestStreamAgentTimeout:
         assert leftovers == "", f"leftover agent process: {leftovers}"
 
     def test_continuous_output_no_timeout(self, monkeypatch):
-        """持续有输出的 agent 不被超时杀掉，正常走完并返回 done(exit_code=0)"""
         self._clear_silent_env(monkeypatch)
         name = self._register(_ChatterBackend())
         from src.domains.runtime.agents.executor import stream_agent
         events = list(stream_agent("p", os.getcwd(), "", backend_name=name, max_exec_seconds=0.4))
         done = [d for et, d in events if et == "done"][0]
         assert done["exit_code"] == 0, done
-        # 应产出多条 text 事件
         texts = [d for et, d in events if et == "text"]
         assert len(texts) >= 10
 
 
 class TestTerminateProc:
     def test_graceful_then_kill(self):
-        """SIGTERM 优雅失败后，SIGKILL 兜底并回收进程。仅 POSIX。"""
         import signal as _signal
         from unittest.mock import patch
         from subprocess import TimeoutExpired
@@ -323,16 +298,13 @@ class TestTerminateProc:
             def wait(self, timeout=None):
                 self._wait_count += 1
                 if self._wait_count == 1:
-                    raise TimeoutExpired  # SIGTERM 后 10s 未退出
+                    raise TimeoutExpired
                 return 0
 
         fp = FakeProc()
-        # 生产路径：agent 经 start_new_session=True 启动，getpgid 必然成功；
-        # 此处补 getpgid mock，避免 FakeProc.pid 不存在导致走 terminate/kill 兜底分支。
         with patch("src.domains.runtime.agents.executor.os.killpg") as mock_killpg, \
              patch("src.domains.runtime.agents.executor.os.getpgid", return_value=fp.pid):
             _terminate_proc(fp, "test")
-        # 第一次 SIGTERM 进程组，第二次 SIGKILL 进程组
         sigs = [c.args[1] for c in mock_killpg.call_args_list]
         assert sigs == [_signal.SIGTERM, _signal.SIGKILL]
 
@@ -342,12 +314,11 @@ class TestTerminateProc:
             pid = 1
             def poll(self):
                 return 0
-        _terminate_proc(ExitedProc(), "test")  # 不应抛异常
+        _terminate_proc(ExitedProc(), "test")
 
 
 class TestConsumeStreamAsync:
     def test_bridges_events(self):
-        """consume_stream_async 在线程池消费 stream_agent，逐事件回传。"""
         import asyncio
         from src.domains.runtime.agents.executor import consume_stream_async
         name = _register_tmp(_ChatterBackend())
@@ -371,10 +342,8 @@ def _register_tmp(backend):
 
 
 class TestStreamAgentSessionAutoRetry:
-    """会话失效自动重建：opencode 返回 'Session not found' 时，executor 应降级重跑（不带 session）。"""
 
     def _make_popen(self, calls):
-        """构造一个每次调用返回不同行为的 FakePopen（模拟进程）。calls: [dict(...), ...]。"""
         class FakePipe:
             def __init__(self, data=b""):
                 self._data = data
@@ -396,7 +365,7 @@ class TestStreamAgentSessionAutoRetry:
                 self.returncode = spec.get("returncode", 0)
                 self._stdout = spec.get("stdout", "")
                 self._stderr = spec.get("stderr", "")
-                self.__class__.last_args = args  # 记录最近一次调用参数（类级，便于断言）
+                self.__class__.last_args = args
             @property
             def stdout(self):
                 return FakePipe(self._stdout.encode("utf-8"))
@@ -410,7 +379,6 @@ class TestStreamAgentSessionAutoRetry:
         return FakePopen
 
     def test_retries_without_session_on_session_not_found(self):
-        """首次带死 session 失败（Session not found），应自动重跑并成功"""
         from unittest.mock import patch
         from src.domains.runtime.agents import stream_agent
 
@@ -431,13 +399,11 @@ class TestStreamAgentSessionAutoRetry:
         assert done["exit_code"] == 0, done
         assert "RECOVERED" in done["text"]
         assert done["oc_session_id"] == "ses_new_abc"
-        # 确认重跑：两次 Popen 调用，第二次不带 --session
         assert FakePopen.call_count == 2, f"expected 2 Popen calls, got {FakePopen.call_count}"
         second_args = FakePopen.last_args[0]
         assert "--session" not in second_args, f"second run should drop --session, got {second_args}"
 
     def test_single_done_event_when_retry(self):
-        """重跑场景下，调用方只应收到一个 done 事件（避免重复 done 破坏上层逻辑）"""
         from unittest.mock import patch
         from src.domains.runtime.agents import stream_agent
 
@@ -457,7 +423,6 @@ class TestStreamAgentSessionAutoRetry:
         assert len(done_events) == 1, f"expected exactly 1 done event, got {len(done_events)}"
 
     def test_no_retry_when_session_valid(self):
-        """会话有效（正常成功）时不触发重跑，仅一次 Popen"""
         from unittest.mock import patch
         from src.domains.runtime.agents import stream_agent
 
@@ -478,7 +443,6 @@ class TestStreamAgentSessionAutoRetry:
         assert FakePopen.call_count == 1, f"expected 1 Popen call, got {FakePopen.call_count}"
 
     def test_no_retry_on_unrelated_error(self):
-        """非会话类错误（如权限失败）不重跑，保持单次 done 且透传错误"""
         from unittest.mock import patch
         from src.domains.runtime.agents import stream_agent
 
@@ -496,12 +460,6 @@ class TestStreamAgentSessionAutoRetry:
         assert FakePopen.call_count == 1, f"expected 1 Popen call (no retry), got {FakePopen.call_count}"
 
     def test_retries_when_session_not_found_in_stdout_raw(self):
-        """远端 worker 场景：opencode 把 'Session not found' 打到 stdout 的 ANSI 原始行（非 NDJSON、非 stderr）。
-
-        回归：2026-08-09 远端 RuntimeAgent 接入后，旧检测只查 stderr/errors，
-        stdout 原始行被当作 raw 丢弃 → 不触发无 session 重跑 → 任务空回复。
-        修复点：executor 对含 'session not found' 的 raw 行计入 error_events。
-        """
         from unittest.mock import patch
         from src.domains.runtime.agents import stream_agent
 
@@ -510,7 +468,6 @@ class TestStreamAgentSessionAutoRetry:
             '{"type":"text","part":{"type":"text","text":"RAW_RECOVERED"}}\n'
         )
         calls = [
-            # stdout 为 ANSI 彩色原始错误行（opencode 1.18.x 实际输出形态）
             {"returncode": 1, "stdout": "\x1b[91m\x1b[1mError: \x1b[0mSession not found\r\n", "stderr": ""},
             {"returncode": 0, "stdout": success_stdout, "stderr": ""},
         ]
@@ -528,7 +485,6 @@ class TestStreamAgentSessionAutoRetry:
         assert "--session" not in second_args, f"second run should drop --session, got {second_args}"
 
     def test_no_retry_when_stdout_raw_unrelated_error(self):
-        """stdout 原始行不含 session not found（如权限错误）→ 不重跑，单次 Popen"""
         from unittest.mock import patch
         from src.domains.runtime.agents import stream_agent
 
@@ -546,12 +502,6 @@ class TestStreamAgentSessionAutoRetry:
 
 
 class TestExecutorPipeInvocation:
-    """守护：executor 用纯管道直接启动 agent 命令，不得引入 `script` 包装。
-
-    2026-08-09 复盘：曾误判「opencode 需控制终端」而加 script 包装，实为多余修复
-    （飞书一直走纯管道正常），且远端 worker 无 util-linux script 会退化。
-    见 docs/new-version2/web-chat-postmortem.md §四。
-    """
 
     def test_popen_uses_direct_command_and_pipe(self):
         from unittest.mock import patch
@@ -590,7 +540,6 @@ class TestExecutorPipeInvocation:
         with patch("src.domains.runtime.agents.executor.subprocess.Popen", side_effect=fake_popen), \
              patch("src.domains.runtime.engine.os_adapter.find_cli", return_value="/usr/bin/opencode"), \
              patch("src.domains.runtime.agents.sandbox.build_bwrap_cmd", return_value=None):
-            # [P0a 契约修正] backend_name 显式 "opencode"（原传 "" 走 fallback 暗雷）
             list(stream_runtime("p", os.getcwd(), "", "issue", "opencode"))
 
         assert captured["cmd"][0] == "/usr/bin/opencode", "命令应为直接 agent CLI，不得是 script 包装"
@@ -600,10 +549,8 @@ class TestExecutorPipeInvocation:
 
 
 class TestAbnormalExitRecovery:
-    """issue #317：引擎异常退出（exit!=0 且 stderr 空）遗言补采 + OOM 标记 + 自动幂等重试一次。"""
 
     def _make_popen(self, calls):
-        """与 TestStreamAgentSessionAutoRetry 同构的 FakePopen 工厂。"""
         class FakePipe:
             def __init__(self, data=b""):
                 self._data = data
@@ -639,8 +586,6 @@ class TestAbnormalExitRecovery:
         return FakePopen
 
     def test_empty_stderr_supplements_tail_without_retry(self):
-        """场景1（空 stderr 补采）：exit=1、stderr 空、stdout 仅裸行报错（parsed=0）
-        → 不重跑，但 errors 补采 stdout 尾部摘要。"""
         from unittest.mock import patch
         from src.domains.runtime.engine import stream_runtime
 
@@ -660,7 +605,6 @@ class TestAbnormalExitRecovery:
         assert "permission denied" in tail_errs[0]
 
     def test_abrupt_exit_retries_once_and_recovers(self):
-        """场景3（重试）：exit=1、stderr 空、已有解析事件（result 截断形态）→ 自动重跑一次并成功。"""
         from unittest.mock import patch
         from src.domains.runtime.engine import stream_runtime
 
@@ -690,8 +634,6 @@ class TestAbnormalExitRecovery:
         assert "--session" not in second_args, f"retry should run without session, got {second_args}"
 
     def test_abrupt_exit_retry_idempotent_single_retry_single_done(self):
-        """场景3（重试幂等）：首跑与重跑均异常退出 → 恰好重试一次（不叠加）、单一 done、
-        最终 errors 含第二次运行的遗言尾部。"""
         from unittest.mock import patch
         from src.domains.runtime.engine import stream_runtime
 
@@ -717,8 +659,6 @@ class TestAbnormalExitRecovery:
         assert tail_errs, f"final done should carry last-words tail, got {done.get('errors')}"
 
     def test_session_missing_retry_not_stacked_with_abrupt_retry(self):
-        """场景3（重试幂等）：session 失效重跑后仍异常退出 → 不再叠加第二次重试
-        （每流最多一次重试额度共享）。"""
         from unittest.mock import patch
         from src.domains.runtime.engine import stream_runtime
 
@@ -726,9 +666,7 @@ class TestAbnormalExitRecovery:
             '{"type":"step_start","sessionID":"ses_a","part":{"type":"step-start"}}\n'
         )
         calls = [
-            # 首跑：带死 session、exit 1、stderr 空、parsed>=1 且无 text → _stale_fail 重跑
             {"returncode": 1, "stdout": stale_stdout, "stderr": ""},
-            # 重跑（无 session）：仍异常退出
             {"returncode": 1, "stdout": stale_stdout, "stderr": ""},
         ]
         FakePopen = self._make_popen(calls)
@@ -743,7 +681,6 @@ class TestAbnormalExitRecovery:
             f"session retry + abrupt retry must not stack (2 total), got {FakePopen.call_count}"
 
     def test_oom_sigkill_marked_suspected_oom(self):
-        """场景2（OOM 标记）：returncode=-9 且系统日志有 oom-killer 证据 → suspected OOM。"""
         from unittest.mock import patch
         from src.domains.runtime.engine import stream_runtime
 
@@ -764,13 +701,11 @@ class TestAbnormalExitRecovery:
             events = list(stream_runtime("p", os.getcwd(), session_id="", backend_name="opencode"))
 
         done = [d for et, d in events if et == "done"][0]
-        # 重试恢复成功，但首跑 OOM 判定保留在最终事件 errors（可追溯）
         assert done["exit_code"] == 0, done
         oom_notes = [e for e in done.get("errors", []) if "suspected OOM" in e]
         assert oom_notes, f"errors should keep suspected OOM marker, got {done.get('errors')}"
 
     def test_oom_sigkill_no_evidence_marked(self):
-        """场景2（OOM 标记）：returncode=-9 但系统日志无证据 → SIGKILL 无证据标记，非 OOM。"""
         from unittest.mock import patch
         from src.domains.runtime.engine import stream_runtime
 

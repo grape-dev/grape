@@ -1,11 +1,3 @@
-"""Issue #5273：重派/接管写前显式终止旧实例 + scratch 显式交接。
-
-覆盖验收（本仓可交付部分）：
-- 非人工重派写前终止：吊销 tko_、接管会话 aborted + generation+1、吊销旧 worker tk_；
-- 广播可查询 takeover 事件（action=takeover_requeue_terminate）；
-- scratch 显式交接：checkpoint.record_handoff/load_handoff + inject_resume 显式读取；
-- 接线顺序：scheduler 先终止旧实例，再触发 #5161 工作区预检。
-"""
 import json
 import os
 import sys
@@ -119,8 +111,7 @@ class TestTerminateForRequeue:
         assert payload["action"] == svc.REQUEUE_TERMINATE_ACTION
         assert payload["takeover_session_id"] == SID
         assert payload["generation"] == 2
-        assert ev[2] == ""  # 不留空 agent_type 参与流水线最新态查询
-        # scratch 显式交接登记（来源可复盘）
+        assert ev[2] == ""
         handoff = checkpoint.load_handoff(TASK)
         assert handoff is not None
         assert handoff["source_session_id"] == SID
@@ -132,12 +123,10 @@ class TestTerminateForRequeue:
                                         revoke_worker=False)
         assert out["terminated"] is False
         assert out["takeover_session_id"] == ""
-        # 仍广播可查询事件 + 登记 scratch 交接（旧 worker 实例已被重派取代）
         ev = _row("SELECT payload FROM events WHERE repo_key=? AND event_type='takeover'", (REPO,))
         assert ev is not None
         assert json.loads(ev[0])["action"] == svc.REQUEUE_TERMINATE_ACTION
         assert checkpoint.load_handoff(TASK) is not None
-        # 幂等：再次调用不产生第二条事件
         svc.terminate_for_requeue(TASK, reason="service_requeue", actor="test",
                                   revoke_worker=False)
         cnt = _row("SELECT COUNT(*) FROM events WHERE repo_key=? AND event_type='takeover'", (REPO,))
@@ -174,7 +163,6 @@ class TestHandoffPersistence:
     def test_old_instance_flush_and_clear_keep_handoff(self):
         _seed_task()
         old_ck = checkpoint.TaskCheckpoint(TASK, interval=1e9)
-        # terminate 在旧实例构造之后登记交接（模拟真实时序：_handoff=None）
         checkpoint.record_handoff(TASK, source_task_id=TASK, source_session_id=SID,
                                   reason="no_progress_requeue")
         old_ck.feed("text", "late flush after termination")
@@ -221,8 +209,6 @@ class TestRequeueGate:
         assert cnt[0] == 0
 
     def test_no_generation_gate_skips_when_claimed_after_snapshot(self):
-        # 快照时 dispatched（started_at=NULL），窗口内已被新 worker claim 为 running
-        # → EXPECT_NO_GENERATION 闸门应判定执行代次已变，不得误终止新执行。
         _seed_task(status="running", started_at=_iso_ago(900))
         _seed_active_takeover()
         out = svc.terminate_for_requeue(TASK, reason="requeue", actor="test",
@@ -257,8 +243,6 @@ class TestRequeueGate:
 
 class TestHandoffConcurrency:
     def test_concurrent_flush_and_record_handoff_keep_handoff(self):
-        # 旧实例 flush 与终止方 record_handoff 并发写同一快照：唯一 tmp 名 + 锁内
-        # 读-改-写必须保证最终 JSON 完整且交接不丢失（Issue #5273 QA 复审）。
         _seed_task()
         ck = checkpoint.TaskCheckpoint(TASK, interval=1e9)
         errors = []
@@ -268,7 +252,7 @@ class TestHandoffConcurrency:
                 for i in range(200):
                     ck.feed("text", f"chunk-{i}")
                     ck.flush()
-            except Exception as exc:  # pragma: no cover - 仅诊断
+            except Exception as exc:
                 errors.append(exc)
 
         def _recorder():
@@ -277,7 +261,7 @@ class TestHandoffConcurrency:
                     checkpoint.record_handoff(
                         TASK, source_task_id=TASK, source_session_id=f"{SID}-{i}",
                         reason="requeue")
-            except Exception as exc:  # pragma: no cover - 仅诊断
+            except Exception as exc:
                 errors.append(exc)
 
         threads = [threading.Thread(target=_flusher), threading.Thread(target=_recorder)]
@@ -287,14 +271,11 @@ class TestHandoffConcurrency:
             t.join()
 
         assert not errors
-        # 并发结束后交接仍存在（flush 不能抹掉 record_handoff 写入的 handoff）
         assert checkpoint.load_handoff(TASK) is not None
-        # 快照始终是完整 JSON（无半截写）
         with open(checkpoint.checkpoint_path(TASK), "r", encoding="utf-8") as f:
             data = json.load(f)
         assert data["task_id"] == TASK
         assert isinstance(data.get("events"), list)
-        # 无固定 `<path>.tmp` 残留
         assert not os.path.exists(checkpoint.checkpoint_path(TASK) + ".tmp")
 
 

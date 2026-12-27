@@ -1,5 +1,3 @@
-# -*- coding: utf-8 -*-
-"""A completed event restores an issue that a failure had set to failed."""
 import os
 import sqlite3
 
@@ -22,7 +20,6 @@ def _clean():
             try:
                 c.execute(f"DELETE FROM {t} WHERE repo_key=?", (_REPO,))
             except sqlite3.OperationalError:
-                # 旧测试库 schema 可能缺该表；DELETE 的其它失败必须暴露。
                 continue
         db.commit()
 

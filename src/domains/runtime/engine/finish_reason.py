@@ -1,25 +1,3 @@
-"""运行时任务终态语义（Issue #4902）。
-
-背景：历史实现把 ``exit_code=0`` / ``status=completed`` 当作任务成功的唯一判据，
-超时截断、agent 静默挂起、写权限阻断仍可能以 ``completed`` 收口，事件没有
-``finish_reason``/``terminal``/``stalled`` 三元语义，监控与 eval 只能轮询业务步骤。
-
-本模块是终态语义的**单一来源**（写入侧 scheduler/cascade 与读取侧 pipeline/聚合共用）：
-
-- ``finish_reason`` 取值：completed / timeout / stalled / blocked_permission /
-  cancelled / failed / provider_empty_response（``failed`` 是普通非零退出/未分类
-  失败的兜底值，``provider_empty_response`` 是可重试的 provider 空内容终态，
-  其余为 Spec 明确要求的终态分类）；取值表与可重试判据见
-  :mod:`src.domains.runtime.engine.finish_reason_terms`；
-- ``terminal``：是否已终态（completed/failed/cancelled/timeout_failed/success）；
-- ``stalled``：是否为「无进展/静默挂起」或「completed 但未交付」的可见标记。
-
-设计原则：
-1. 判定为纯函数，输入来自库里已有信号（任务状态 / exit_code / errors /
-   result / failure_info），**不新增数据库列**，存量任务按读取时兼容推导；
-2. ``exit_code=0`` 只有在 ``finish_reason=completed`` 时才计成功——completed 但
-   非零退出、超时、权限阻断、无进展一律不计为成功。
-"""
 from __future__ import annotations
 
 import json
@@ -29,6 +7,7 @@ from src.domains.runtime.engine.finish_reason_terms import (
     FINISH_BLOCKED_PERMISSION,
     FINISH_CANCELLED,
     FINISH_COMPLETED,
+    FINISH_COMPLETED_WITH_ERRORS,
     FINISH_FAILED,
     FINISH_PROVIDER_EMPTY_RESPONSE,
     FINISH_REASONS,
@@ -38,8 +17,17 @@ from src.domains.runtime.engine.finish_reason_terms import (
     is_retriable_finish_reason,
 )
 from src.domains.runtime.engine.provider_check import classify_provider_response
+from src.domains.runtime.engine.result_validity import (
+    has_completion_write_error_signal,
+    error_entries as _error_entries,
+)
 
 TERMINAL_STATUSES = ("completed", "success", "failed", "cancelled", "timeout_failed")
+
+_ADVISORY_ERROR_CODES = frozenset({
+    "LINKED_WORKTREES_INJECT_FAILED",
+    "MODEL_CONFIG_ALERT",
+})
 
 _PERMISSION_HINTS = (
     "permission denied",
@@ -133,8 +121,27 @@ def _has_any(text: str, hints) -> bool:
     return False
 
 
+def _filter_advisory_errors(errors):
+    if isinstance(errors, str):
+        text = errors.strip()
+        if text[:1] in "[{":
+            try:
+                return _filter_advisory_errors(json.loads(text))
+            except (TypeError, ValueError):
+                return errors
+        return errors
+    if isinstance(errors, dict):
+        if errors.get("error_code") in _ADVISORY_ERROR_CODES:
+            return ""
+        return errors
+    if isinstance(errors, (list, tuple, set)):
+        return [_f for _f in (_filter_advisory_errors(e) for e in errors) if _f]
+    return errors
+
+
 def _signal_text(failure_info=None, errors=None, result="") -> str:
-    return " ".join(p for p in (text_of(failure_info), text_of(errors),
+    return " ".join(p for p in (text_of(failure_info),
+                                text_of(_filter_advisory_errors(errors)),
                                 str(result or "")) if p)
 
 
@@ -142,20 +149,10 @@ def _structured_signal_text(failure_info=None, errors=None) -> str:
     parts = []
     info = failure_info if isinstance(failure_info, dict) else {}
     parts.extend(str(info.get(k) or "") for k in ("phase", "error_code", "reason"))
-    entries = errors
-    if isinstance(entries, str):
-        text = entries.strip()
-        if text[:1] in "[{":
-            try:
-                entries = json.loads(text)
-            except (TypeError, ValueError):
-                pass
-    if isinstance(entries, dict):
-        entries = [entries]
-    elif not isinstance(entries, (list, tuple, set)):
-        entries = [entries] if entries is not None else []
-    for entry in entries:
+    for entry in _error_entries(errors):
         if isinstance(entry, dict):
+            if entry.get("error_code") in _ADVISORY_ERROR_CODES:
+                continue
             parts.extend(str(entry.get(k) or "")
                          for k in ("phase", "error_code", "reason"))
         elif isinstance(entry, str) and entry.strip():
@@ -163,12 +160,12 @@ def _structured_signal_text(failure_info=None, errors=None) -> str:
     return " ".join(p for p in parts if p)
 
 
-def _looks_empty_provider_response(*texts) -> bool:
-    """结构化信号/自由文本是否指向可重试的 provider 空内容失败（Issue #6445）。
+def _has_completion_write_error(result, errors=None, failure_info=None) -> bool:
+    return has_completion_write_error_signal(
+        result_text=result, errors=errors, failure_info=failure_info)
 
-    ``classify_provider_response`` 给出分类码，``is_retriable_finish_reason``
-    决定该码是否走重试通道；终态推导与恢复决策共用这一对判据。
-    """
+
+def _looks_empty_provider_response(*texts) -> bool:
     return any(
         is_retriable_finish_reason(classify_provider_response(t).get("kind"))
         for t in texts if t)
@@ -214,9 +211,10 @@ def derive_finish_reason(*, status="", exit_code=None, errors=None, result="",
             return FINISH_STALLED
         if is_retriable_finish_reason(info.get("error_kind")):
             return FINISH_PROVIDER_EMPTY_RESPONSE
-        # completed 但非零退出 → 不是成功完成。
         if code is not None and code != 0:
             return FINISH_FAILED
+        if _has_completion_write_error(result, errors, failure_info):
+            return FINISH_COMPLETED_WITH_ERRORS
         return FINISH_COMPLETED
 
     text = _signal_text(failure_info, errors, result)
@@ -230,8 +228,6 @@ def derive_finish_reason(*, status="", exit_code=None, errors=None, result="",
         return FINISH_STALLED
     if _has_any(text, _STALL_HINTS):
         return FINISH_STALLED
-    # provider 空响应的自由文本兜底只认结构化归因与 errors（引擎一手错误证据）；
-    # 任务自述 result 可能只是在讨论空响应，不参与判定（Issue #6445）。
     if is_retriable_finish_reason(info.get("error_kind")) or \
             _looks_empty_provider_response(
                 _structured_signal_text(failure_info, errors)):
@@ -249,7 +245,8 @@ def derive_stalled(*, finish_reason="", errors=None, result="",
         return True
     if finish_reason == FINISH_COMPLETED:
         explicit_text = " ".join(
-            p for p in (text_of(failure_info), text_of(errors)) if p)
+            p for p in (text_of(failure_info),
+                        text_of(_filter_advisory_errors(errors))) if p)
         return _has_any(explicit_text, _STREAM_LOST_HINTS)
     text = _signal_text(failure_info, errors, result)
     if _has_any(text, _STALL_FLAG_HINTS):
@@ -307,6 +304,7 @@ def completion_mismatch(*, pipeline_status: str, review_status: str,
 
 __all__ = [
     "FINISH_COMPLETED",
+    "FINISH_COMPLETED_WITH_ERRORS",
     "FINISH_TIMEOUT",
     "FINISH_STALLED",
     "FINISH_BLOCKED_PERMISSION",

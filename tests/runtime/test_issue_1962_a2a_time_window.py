@@ -1,11 +1,3 @@
-"""Issue #1962：a2a_dispatch_guard 时间口径修正与补发自排除通道测试。
-
-覆盖验收标准：
-- mysql / sqlite 双后端时区：MySQL CST 墙钟按 +08 解释转 UTC，SQLite 视为 UTC；
-- completed a2a_event 三档窗口：120s 内拦截，2h / 9h 放行；
-- 手动 a2a-redo 自排除源事件（exclude_event_seq），异源仍拦；下游 running 保护仍在；
-- storm event_skipped 120s / 600s 两档计数与真实时间一致。
-"""
 import asyncio
 from datetime import datetime, timezone
 
@@ -26,8 +18,8 @@ def _clean():
 
 
 def _seed_a2a(agent="coding", status="completed", offset_seconds=0):
-    from src.api.event_store import append_event
-    from src.api.time_utils import db_now_str
+    from src.domains.runtime.event_store import append_event
+    from src.kernel.time_utils import db_now_str
     seq = append_event(
         repo_key=REPO, event_type="a2a_event",
         title=f"A2A: {agent}", issue_id=f"#{ISSUE}", source="a2a",
@@ -44,7 +36,7 @@ def _seed_a2a(agent="coding", status="completed", offset_seconds=0):
 
 def _seed_skip(detail="target=coding", offset_seconds=0):
     from src.api.a2a_dispatch_guard import record_skip
-    from src.api.time_utils import db_now_str
+    from src.kernel.time_utils import db_now_str
     record_skip(REPO, ISSUE, "coding", "duplicate_key:1", detail=detail)
     with db_lock:
         c = db.cursor()
@@ -58,13 +50,13 @@ def _seed_skip(detail="target=coding", offset_seconds=0):
 class TestParseTsBackend:
     def test_mysql_cst_wallclock_to_utc(self, monkeypatch):
         from src.api import a2a_dispatch_guard as guard
-        monkeypatch.setattr("src.api.time_utils._db_backend", lambda: "mysql")
+        monkeypatch.setattr("src.kernel.time_utils._db_backend", lambda: "mysql")
         assert guard._parse_ts("2026-11-11 10:09:37") == datetime(
             2026, 11, 11, 2, 9, 37, tzinfo=timezone.utc)
 
     def test_sqlite_wallclock_kept_utc(self, monkeypatch):
         from src.api import a2a_dispatch_guard as guard
-        monkeypatch.setattr("src.api.time_utils._db_backend", lambda: "sqlite")
+        monkeypatch.setattr("src.kernel.time_utils._db_backend", lambda: "sqlite")
         assert guard._parse_ts("2026-11-11 10:09:37") == datetime(
             2026, 11, 11, 10, 9, 37, tzinfo=timezone.utc)
 
@@ -89,11 +81,10 @@ class TestWindowDuplicateWindows:
     def teardown_method(self):
         _clean()
 
-    def test_within_120s_intercepted(self):
+    def test_completed_within_120s_passes(self):
         from src.api.a2a_dispatch_guard import find_window_duplicate
-        seq = _seed_a2a(offset_seconds=60)
-        hit = find_window_duplicate(REPO, ISSUE, "coding", "default", 120)
-        assert hit.get("seq") == seq, hit
+        _seed_a2a(offset_seconds=60)
+        assert find_window_duplicate(REPO, ISSUE, "coding", "default", 120) == {}
 
     def test_two_hours_passes(self):
         from src.api.a2a_dispatch_guard import find_window_duplicate
@@ -105,15 +96,14 @@ class TestWindowDuplicateWindows:
         _seed_a2a(offset_seconds=32400)
         assert find_window_duplicate(REPO, ISSUE, "coding", "default", 120) == {}
 
-    def test_exclude_seq_skips_only_source_event(self):
+    def test_completed_events_skip_window_duplicate(self):
         from src.api.a2a_dispatch_guard import find_window_duplicate
         source = _seed_a2a(offset_seconds=30)
         assert find_window_duplicate(
             REPO, ISSUE, "coding", "default", 120, exclude_seq=source) == {}
-        other = _seed_a2a(offset_seconds=20)
-        hit = find_window_duplicate(
-            REPO, ISSUE, "coding", "default", 120, exclude_seq=source)
-        assert hit.get("seq") == other, hit
+        _seed_a2a(offset_seconds=20)
+        assert find_window_duplicate(
+            REPO, ISSUE, "coding", "default", 120, exclude_seq=source) == {}
 
     def test_active_exclude_seq(self):
         from src.api.a2a_dispatch_guard import find_active_duplicate
@@ -144,7 +134,7 @@ class TestRedoSelfExclude:
         monkeypatch.setattr("src.domains.runtime.routes.webhook.a2a_endpoint", _fake)
 
     def test_redo_passes_source_seq_by_default(self, monkeypatch):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         seq = append_event(
             repo_key=REPO, event_type="a2a_event", title="A2A: coding",
             issue_id=f"#{ISSUE}", source="a2a", agent_type="coding",
@@ -156,7 +146,7 @@ class TestRedoSelfExclude:
         assert captured["payload"]["exclude_event_seq"] == seq
 
     def test_explicit_exclude_seq_takes_priority(self, monkeypatch):
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         seq = append_event(
             repo_key=REPO, event_type="a2a_event", title="A2A: coding",
             issue_id=f"#{ISSUE}", source="a2a", agent_type="coding",
@@ -176,7 +166,6 @@ class TestRedoSelfExclude:
 
 
 class TestAppendGuardedExclude:
-    """QA 阻断项回归：原子复查（append_guarded_a2a_event）必须透传 exclude_seq。"""
 
     def setup_method(self):
         _clean()
@@ -199,15 +188,14 @@ class TestAppendGuardedExclude:
         assert kind == "ok", (kind, value)
         assert isinstance(value, int) and value != source
 
-    def test_atomic_recheck_without_exclude_still_blocks(self):
+    def test_atomic_recheck_completed_releases(self):
         source = _seed_a2a(status="completed", offset_seconds=30)
         kind, value = self._append()
-        assert kind == "duplicate_key", (kind, value)
-        assert value.get("seq") == source, value
+        assert kind == "ok", (kind, value)
+        assert isinstance(value, int) and value != source
 
 
 class TestRedoEndToEnd:
-    """同 Issue 同 agent 手动补发端到端放行（排除源事件），且下游 running 保护仍在。"""
 
     def setup_method(self):
         _clean()
@@ -254,22 +242,22 @@ class TestRedoEndToEnd:
             source = _seed_a2a(status="completed", offset_seconds=30)
             r = self._post(exclude_seq=source)
             assert r.status_code == 200, r.text
-            assert r.json().get("status") == "ok", r.text
-            assert r.json().get("seq") != source, r.text
+            body = r.json()
+            assert body.get("status") in ("ok", "queued"), r.text
+            assert body.get("skipped") != "duplicate_key", r.text
+            assert body.get("seq") != source, r.text
         finally:
             os.environ.pop("DEVOPS_EXECUTION_MODE", None)
 
-    def test_without_exclude_source_event_blocks_end_to_end(self):
+    def test_completed_source_event_dispatches_new_event(self):
         import os
         try:
             source = _seed_a2a(status="completed", offset_seconds=30)
             r = self._post(exclude_seq=0)
-            # oracle: platform A14 (MR !2638) - duplicate_key keeps HTTP 200.
             assert r.status_code == 200, r.text
             body = r.json()
-            assert body.get("skipped") == "duplicate_key", r.text
-            assert str(body.get("reason") or "").startswith("duplicate_key"), r.text
-            assert (body.get("original_event") or {}).get("seq") == source, r.text
+            assert body["seq"] > 0 and body["seq"] != source, r.text
+            assert not body.get("idempotent"), r.text
         finally:
             os.environ.pop("DEVOPS_EXECUTION_MODE", None)
 

@@ -1,17 +1,3 @@
-"""Issue #653：场景节点 engine_runtime_ids 派发硬约束（空值语义单点收口）。
-
-验证点：
-1. get_scene_engine_binding 四态：no_scene / no_node / unbound / bound
-2. get_scene_pool_engine_ids 严格模式（默认开启）：
-   - bound 且引擎行缺失 → None（显式报错，绝不广播）
-   - bound 且全部不健康 → None（原 #259 语义保持）
-   - bound 且健康 → JSON 限定名单
-   - unbound / no_node → ""（全量广播，存量行为不变）
-   - 场景查询异常 → None（fail-closed）
-3. strict_scene_engines=False：bound 解析为空回退 "" 广播 + 告警日志
-4. enqueue_task：pool_engine_ids="[]" scene 来源拒绝入队；auto 来源降级广播
-5. scene_dispatch_failure_reason：引擎注销 / 查询失败的新原因文案
-"""
 import datetime
 import json
 
@@ -104,53 +90,51 @@ def _mk_scene(scene_id, agent_type, engine_ids, user_id=1, repo_key="owner/repo"
             "mode": "emit", "next": "done", "handoff": "complete"}
     if not omit_engine_key:
         node["engine_runtime_ids"] = engine_ids
-    from src.api.pipeline_config import create_custom_scene
+    from src.domains.mgmt.pipeline_config import create_custom_scene
     _rk = repo_key.split(":")[-1] if ":" in repo_key else repo_key
     create_custom_scene(scene_id=scene_id, name=scene_id, description="",
                         repo_key=_rk, nodes=[node])
 
 
 def _strict_off(monkeypatch):
-    """关闭严格模式（engine-selection.json strict_scene_engines=False 的等价注入）。"""
     _cfg = dict(es._DEFAULT_CFG)
     _cfg["strict_scene_engines"] = False
     monkeypatch.setattr(es, "load_engine_selection", lambda: _cfg)
 
 
 class TestSceneEngineBinding:
-    """Issue #653：get_scene_engine_binding 空值语义四态区分。"""
 
     def test_bound(self):
         eng = _mk_engine("opencode-653a", credential_id=_mk_cred("c-653a"))
         _mk_scene("s653-bound", "vod", [eng])
-        from src.api.pipeline_config import get_scene_engine_binding
+        from src.domains.mgmt.pipeline_config import get_scene_engine_binding
         b = get_scene_engine_binding("s653-bound", "vod", repo_key="owner/repo", user_id=1)
         assert b["status"] == "bound"
         assert b["engine_ids"] == [eng]
 
     def test_unbound(self):
         _mk_scene("s653-unbound", "vod", [])
-        from src.api.pipeline_config import get_scene_engine_binding
+        from src.domains.mgmt.pipeline_config import get_scene_engine_binding
         b = get_scene_engine_binding("s653-unbound", "vod", repo_key="owner/repo", user_id=1)
         assert b["status"] == "unbound"
         assert b["engine_ids"] == []
 
     def test_unbound_key_missing(self):
         _mk_scene("s653-nok", "vod", [], omit_engine_key=True)
-        from src.api.pipeline_config import get_scene_engine_binding
+        from src.domains.mgmt.pipeline_config import get_scene_engine_binding
         b = get_scene_engine_binding("s653-nok", "vod", repo_key="owner/repo", user_id=1)
         assert b["status"] == "unbound"
 
     def test_no_node(self):
         eng = _mk_engine("opencode-653b", credential_id=_mk_cred("c-653b"))
         _mk_scene("s653-nonode", "vod", [eng])
-        from src.api.pipeline_config import get_scene_engine_binding
+        from src.domains.mgmt.pipeline_config import get_scene_engine_binding
         b = get_scene_engine_binding("s653-nonode", "qa", repo_key="owner/repo", user_id=1)
         assert b["status"] == "no_node"
         assert b["engine_ids"] == []
 
     def test_no_scene(self):
-        from src.api.pipeline_config import get_scene_engine_binding
+        from src.domains.mgmt.pipeline_config import get_scene_engine_binding
         b = get_scene_engine_binding("s653-nonexistent", "vod", repo_key="owner/repo", user_id=1)
         assert b["status"] == "no_scene"
         assert b["engine_ids"] == []
@@ -158,13 +142,12 @@ class TestSceneEngineBinding:
     def test_get_scene_engine_ids_wrapper_compat(self):
         eng = _mk_engine("opencode-653c", credential_id=_mk_cred("c-653c"))
         _mk_scene("s653-wrap", "vod", [eng])
-        from src.api.pipeline_config import get_scene_engine_ids
+        from src.domains.mgmt.pipeline_config import get_scene_engine_ids
         assert get_scene_engine_ids("s653-wrap", "vod", repo_key="owner/repo", user_id=1) == [eng]
         assert get_scene_engine_ids("s653-wrap", "qa", repo_key="owner/repo", user_id=1) == []
 
 
 class TestPoolStrictSemantics:
-    """Issue #653 核心：bound 空候选绝不静默回退全局池（默认严格）。"""
 
     def test_bound_healthy_pool(self):
         eng = _mk_engine("opencode-653h", credential_id=_mk_cred("c-653h"))
@@ -173,7 +156,6 @@ class TestPoolStrictSemantics:
         assert result is not None and json.loads(result) == [eng]
 
     def test_bound_engines_missing_returns_none(self):
-        """配置的引擎在 agent_runtimes 已注销 → None（显式报错，不广播）。"""
         _mk_scene("s653-missing", "vod", [987654])
         assert es.get_scene_pool_engine_ids("s653-missing", "vod", repo_key="owner/repo", user_id=1) is None
 
@@ -195,15 +177,14 @@ class TestPoolStrictSemantics:
         assert es.get_scene_pool_engine_ids("s653-nonexistent", "vod", repo_key="owner/repo", user_id=1) == ""
 
     def test_query_exception_strict_returns_none(self, monkeypatch):
-        """场景查询异常：严格模式 fail-closed → None（宁失败不跑飞）。"""
-        import src.api.pipeline_config as pc
+        import src.domains.mgmt.pipeline_config as pc
         _boom = RuntimeError("db exploded")
         monkeypatch.setattr(pc, "get_scene_engine_binding",
                             lambda *a, **k: (_ for _ in ()).throw(_boom))
         assert es.get_scene_pool_engine_ids("s653-err", "vod", repo_key="owner/repo", user_id=1) is None
 
     def test_query_exception_non_strict_broadcast(self, monkeypatch):
-        import src.api.pipeline_config as pc
+        import src.domains.mgmt.pipeline_config as pc
         _strict_off(monkeypatch)
         _boom = RuntimeError("db exploded")
         monkeypatch.setattr(pc, "get_scene_engine_binding",
@@ -212,7 +193,6 @@ class TestPoolStrictSemantics:
 
 
 class TestStrictModeSwitch:
-    """strict_scene_engines=False：bound 空候选回退广播 + 告警日志（可审计）。"""
 
     def test_bound_missing_non_strict_broadcast_with_warning(self, monkeypatch, caplog):
         _strict_off(monkeypatch)
@@ -223,20 +203,17 @@ class TestStrictModeSwitch:
         assert any("strict_scene_engines=off" in r.message for r in caplog.records)
 
     def test_bound_offline_non_strict_still_none(self, monkeypatch):
-        """关闭严格模式不影响「引擎存在但全部不健康」——#259 方案A 语义保持。"""
         _strict_off(monkeypatch)
         dead = _mk_engine("opencode-653f", credential_id=_mk_cred("c-653f"), status="offline")
         _mk_scene("s653-relax2", "vod", [dead])
         assert es.get_scene_pool_engine_ids("s653-relax2", "vod", repo_key="owner/repo", user_id=1) is None
 
     def test_strict_default_on(self):
-        """默认配置 strict_scene_engines=True（存量部署未写该键也为严格）。"""
         assert es._DEFAULT_CFG["strict_scene_engines"] is True
         assert es.load_engine_selection().get("strict_scene_engines") is True
 
 
 class TestEnqueueEmptyPoolGuard:
-    """Issue #653：入队前置空候选校验（防 "[]" 绕过 claim 守卫卡死任务）。"""
 
     def test_scene_source_empty_pool_rejected(self):
         with pytest.raises(ValueError, match="empty engine list"):
@@ -248,18 +225,12 @@ class TestEnqueueEmptyPoolGuard:
             svc.enqueue_task(agent_session_id="sess-653", runtime_id=0, pool_agent_type="vod",
                              prompt="p", pool_engine_ids="[]")
 
-    def test_auto_source_empty_pool_degrades_to_broadcast(self):
-        """auto 来源空名单 → 降级 ""（全量广播），任务正常入队。"""
-        tid = svc.enqueue_task(agent_session_id="sess-653", runtime_id=0, pool_agent_type="vod",
-                                prompt="p", pool_engine_ids="[]", pool_engine_source="auto")
-        assert tid
-        with db_lock:
-            c = db.cursor()
-            c.execute("SELECT pool_engine_ids FROM agent_tasks WHERE id=?", (tid,))
-            assert c.fetchone()[0] == ""
+    def test_auto_source_empty_pool_rejected(self):
+        with pytest.raises(ValueError, match="empty engine list"):
+            svc.enqueue_task(agent_session_id="sess-653", runtime_id=0, pool_agent_type="vod",
+                             prompt="p", pool_engine_ids="[]", pool_engine_source="auto")
 
     def test_non_json_pool_unchanged(self):
-        """非 JSON 值保持原语义（历史调用方兼容）。"""
         tid = svc.enqueue_task(agent_session_id="sess-653", runtime_id=0, pool_agent_type="vod",
                                 prompt="p", pool_engine_ids="legacy-format")
         with db_lock:
@@ -269,7 +240,6 @@ class TestEnqueueEmptyPoolGuard:
 
 
 class TestDispatchFailureReason:
-    """Issue #653：报错文案区分「引擎注销 / 查询失败」。"""
 
     def test_bound_engines_missing_reason(self):
         _mk_scene("s653-r1", "vod", [987656])
@@ -285,8 +255,8 @@ class TestDispatchFailureReason:
         assert str(dead) in reason
 
     def test_query_failure_reason(self, monkeypatch):
-        import src.api.pipeline_config as pc
-        _mk_scene("s653-r3", "vod", [987657])  # 场景仓内存在（过 #541 存在性检查）
+        import src.domains.mgmt.pipeline_config as pc
+        _mk_scene("s653-r3", "vod", [987657])
         _boom = RuntimeError("db exploded")
         monkeypatch.setattr(pc, "get_scene_engine_binding",
                             lambda *a, **k: (_ for _ in ()).throw(_boom))

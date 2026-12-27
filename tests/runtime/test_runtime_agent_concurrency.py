@@ -1,10 +1,3 @@
-"""RuntimeAgent 客户端并发槽 + 任务回滚测试（seq#622 卡死回归看护）。
-
-背景：seq#622 卡死根因——客户端 _run_loop 的 active_sessions 用 agent_session_id 做并发 key，
-与服务端 claim 的 issue_session_id 粒度不一致：不同 Issue（不同 issue_session_id）的任务被服务端放行，
-客户端却因相同 agent_session_id 误判冲突 skip → 任务 dispatched 悬空、无人执行。
-修复：① 客户端 key 改为 issue_session_id（回退 agent_session_id）；② skip 时 requeue 回滚。
-"""
 import asyncio
 import pytest
 
@@ -35,14 +28,13 @@ def _enqueue(session_id="vod:gitcode:test/repo", runtime_id=4, seq=1,
     )
 
 
-# ===================== 服务端 requeue_task =====================
 
 class TestRequeueTask:
     def test_requeue_dispatched_back_to_queued(self):
         tid = _enqueue(seq=1, issue_session_id="isess-A")
         claimed = service.claim(4)
         assert claimed and claimed["id"] == tid
-        assert service.get_task(tid)["status"] == "dispatched"
+        assert service.get_task(tid)["status"] == "running"
         ok = service.requeue_task(tid)
         assert ok
         t = service.get_task(tid)
@@ -59,19 +51,24 @@ class TestRequeueTask:
         assert service.requeue_task(tid) is False, "已完成任务不可回滚"
 
 
-# ===================== 客户端 _run_loop 并发槽 key =====================
 
 class FakeClient:
-    """模拟 RuntimeClient：记录 claim 出的任务与 requeue 调用。"""
 
-    def __init__(self, task_dicts):
+    def __init__(self, task_dicts, on_claim=None):
         self.queue = list(task_dicts)
         self.requeued = []
-        self.task_states = {}  # tid → status（sid 看门狗测试用）
+        self.requeue_kwargs = []
+        self.task_states = {}
+        self.heartbeat_fail_streak = 0
+        self.consecutive_failures = 0
+        self.on_claim = on_claim
 
     async def claim(self, rid, **kwargs):
         if self.queue:
-            return {"task": self.queue.pop(0), "scan_request": False}
+            _task = self.queue.pop(0)
+            if self.on_claim is not None:
+                self.on_claim()
+            return {"task": _task, "scan_request": False}
         return None
 
     async def get_tags(self, rid):
@@ -83,6 +80,9 @@ class FakeClient:
     async def heartbeat(self, runtime_ids, log_lines=None, metrics=None, probe_results=None):
         pass
 
+    def heartbeat_offline(self, threshold=3):
+        return False
+
     async def reset_session(self):
         pass
 
@@ -90,22 +90,26 @@ class FakeClient:
         pass
 
     async def task_start(self, task_id):
-        return {"status": "running"}  # mock success
+        return {"status": "running"}
 
-    async def requeue(self, task_id):
+    async def requeue(self, task_id, **kwargs):
         self.requeued.append(task_id)
+        self.requeue_kwargs.append(kwargs)
 
     async def get_task_state(self, task_id):
         return self.task_states.get(task_id, "")
 
 
-def _drive_loop(client, execute_fn, active_prefill=set()):
-    """单线程驱动 _run_loop 至 queue 耗尽（用 wait_for 超时兜底）。"""
+def _drive_loop(client, execute_fn, active_prefill=None, max_concurrent=20,
+                active_task_objs=None):
+    if active_prefill is None:
+        active_prefill = set()
 
     async def _run():
         await agent_mod._run_loop(client, [4], poll_interval=0.001,
-                                  heartbeat_interval=999, max_concurrent=20,
-                                  _test_execute=execute_fn, _test_active=active_prefill)
+                                  heartbeat_interval=999, max_concurrent=max_concurrent,
+                                  _test_execute=execute_fn, _test_active=active_prefill,
+                                  _test_active_task_objs=active_task_objs)
     try:
         asyncio.run(asyncio.wait_for(_run(), timeout=0.8))
     except asyncio.TimeoutError:
@@ -113,10 +117,6 @@ def _drive_loop(client, execute_fn, active_prefill=set()):
 
 
 def test_cross_issue_parallel_same_agent_session(monkeypatch):
-    """跨 Issue（不同 issue_session_id）+ 相同 agent_session_id → 客户端都执行，不误判冲突不 requeue。
-
-    回归看护 seq#622：修复前客户端用 agent_session_id 会误判两个不同 Issue 任务冲突并 skip。
-    """
     a = _enqueue(seq=1, issue_session_id="isess-A", issue_id="#1")
     b = _enqueue(seq=2, issue_session_id="isess-B", issue_id="#2")
     executed = []
@@ -131,7 +131,6 @@ def test_cross_issue_parallel_same_agent_session(monkeypatch):
 
 
 def test_same_agent_session_different_issue_no_conflict(monkeypatch):
-    """同 agent_session_id + 不同 issue_session_id → 并发 key 不同，任务不互相阻塞。"""
     a = _enqueue(seq=1, issue_session_id="isess-A", issue_id="#1")
     b = _enqueue(seq=2, issue_session_id="isess-B", issue_id="#2")
     executed = []
@@ -146,26 +145,83 @@ def test_same_agent_session_different_issue_no_conflict(monkeypatch):
 
 
 def test_same_issue_conflict_requeued():
-    """同 issue_session_id（同 Issue）已有活跃任务 → 冲突分支 requeue 回滚，不悬空。"""
     tid = _enqueue(seq=1, issue_session_id="isess-A", issue_id="#1")
     task = service.get_task(tid)
 
     async def _fake_execute(client, task, engine_name=""):
-        await asyncio.sleep(1)  # 保持活跃，使同 key 冲突分支可触发
+        await asyncio.sleep(1)
 
-    # 预置 active_sessions 已含 isess-A（模拟同 Issue 已有任务在跑）
     client = FakeClient([task])
     _drive_loop(client, _fake_execute, active_prefill={"isess-A"})
     assert client.requeued == [tid], "同 Issue 冲突应 requeue 回滚，避免 dispatched 悬空"
 
 
-# ===================== sid 看门狗（seq#1485 根因修复） =====================
+
+def test_capacity_full_does_not_claim():
+    tid = _enqueue(seq=1, issue_session_id="isess-A", issue_id="#1")
+    executed = []
+
+    async def _fake_execute(client, task, engine_name=""):
+        executed.append(task.get("id"))
+
+    client = FakeClient([service.get_task(tid)])
+    _drive_loop(client, _fake_execute, active_prefill={"isess-BUSY"}, max_concurrent=1)
+    assert executed == [], "满载时不应领取并执行任何任务"
+    assert [t["id"] for t in client.queue] == [tid], "满载时任务应留在队列未被 claim"
+    assert client.requeued == [], "未领取就不需要回队"
+
+
+def test_capacity_full_chat_parent_hint_reachable(monkeypatch):
+    tid = _enqueue(seq=1, issue_session_id="isess-CHILD", issue_id="#2")
+    child = service.get_task(tid)
+    child["event_type"] = "a2a_event"
+    executed = []
+
+    async def _fake_execute(client, task, engine_name=""):
+        executed.append(task.get("id"))
+
+    captured = []
+
+    class _RecordingLog:
+        def __getattr__(self, name):
+            def _record(msg="", *args, **kwargs):
+                captured.append(str(msg))
+            return _record
+
+    monkeypatch.setattr(agent_mod, "log", _RecordingLog())
+    monkeypatch.setenv("RUNTIME_EMPTY_IDS_WARN_INTERVAL", "0.001")
+
+    client = FakeClient([child])
+    _drive_loop(client, _fake_execute, active_prefill={"isess-PARENT"},
+                active_task_objs={"parent-x": {"id": "parent-x",
+                                               "event_type": "chat",
+                                               "issue_session_id": "isess-PARENT"}},
+                max_concurrent=1)
+    assert executed == [], "满载时子任务不应被领取执行"
+    assert [t["id"] for t in client.queue] == [tid], "子任务应留在队列"
+    assert client.requeued == [], "未领取就不需要回队"
+    assert any("a2a child" in m and "cannot be scheduled" in m for m in captured), \
+        "满载主路径必须输出父子等待提示，不能只剩通用 worker at capacity"
+
+
+def test_capacity_check_fails_after_claim_requeues():
+    tid = _enqueue(seq=1, issue_session_id="isess-B", issue_id="#1")
+    executed = []
+    active = set()
+
+    async def _fake_execute(client, task, engine_name=""):
+        executed.append(task.get("id"))
+
+    client = FakeClient([service.get_task(tid)], on_claim=lambda: active.add("isess-BUSY"))
+    _drive_loop(client, _fake_execute, active_prefill=active, max_concurrent=1)
+    assert executed == [], "二次校验失败的任务不得执行"
+    assert client.requeued == [tid], "领取后容量不足必须 requeue，不能悬空"
+    assert client.requeue_kwargs[-1].get("queue_wait") == "worker_capacity_queue"
+    assert client.requeue_kwargs[-1].get("force") is True
+
+
 
 def test_sid_watchdog_cleans_ghost_task():
-    """幽灵 sid 清理：active_tasks 里的 task 在服务端已终态（failed/cancelled），
-    但 _wrap 的 finally 没执行（opencode 进程 hang 住）→ sid 泄漏在 active_sessions →
-    看门狗查服务端状态，主动清理，后续同 sid 任务能正常执行。
-    """
     tid_a = _enqueue(seq=1, issue_session_id="isess-GHOST", issue_id="#1")
     tid_b = _enqueue(seq=2, issue_session_id="isess-GHOST", issue_id="#1")
     task_a = service.get_task(tid_a)
@@ -174,18 +230,12 @@ def test_sid_watchdog_cleans_ghost_task():
 
     async def _fake_execute(client, task, engine_name=""):
         if task.get("id") == tid_a:
-            # 模拟 opencode 进程 hang 住：不返回，但服务端已标 cancelled
-            # 看门狗会在 60s 后查到 cancelled 并清理 sid
-            # 测试里用 monkeypatch 把 60s 间隔改成 0.01s
             await asyncio.sleep(0.5)
         executed.append(task.get("id"))
 
-    # task_a claim 后挂起，task_b 会在 sid 冲突分支被 requeue
-    # 看门狗查到 task_a 在服务端已 cancelled → 清理 isess-GHOST → task_b 重跑
     client = FakeClient([task_a, task_b])
-    client.task_states[tid_a] = "cancelled"  # 模拟服务端已标 cancelled
+    client.task_states[tid_a] = "cancelled"
 
-    # monkeypatch 看门狗间隔为 0.01s（原 60s，通过环境变量 RUNTIME_SID_WATCHDOG_INTERVAL）
     import os
     os.environ["RUNTIME_SID_WATCHDOG_INTERVAL"] = "0.01"
 
@@ -196,12 +246,6 @@ def test_sid_watchdog_cleans_ghost_task():
                             heartbeat_interval=999, max_concurrent=20,
                             _test_execute=_fake_execute)
 
-    # 安全隔离（PR #1096 追加）：看门狗会对 active_task_objs 里的任务真实调用
-    # _kill_stale_engine，而该函数在 task["cwd"] 为空时兜底 os.getcwd()（= pytest 的
-    # 工作目录，通常是仓库根），再做 cwd 前缀匹配 + os.killpg(SIGTERM→SIGKILL)。
-    # 若本机正在同一仓库里跑开放引擎（opencode run / hermes acp 等），该调用会命中
-    # 真实引擎进程组并把它杀掉，连带杀掉跑 pytest 的 agent 自身（实测踩过）。
-    # 本用例只验证「幽灵 sid 被清理 + 后续任务可执行」，进程杀戮不在被测范围 → mock 掉。
     with patch.object(_am, "_kill_stale_engine") as _mkill:
         try:
             asyncio.run(asyncio.wait_for(_run(), timeout=3.0))
@@ -210,18 +254,13 @@ def test_sid_watchdog_cleans_ghost_task():
         finally:
             os.environ.pop("RUNTIME_SID_WATCHDOG_INTERVAL", None)
 
-    # 断言看门狗确实走了「清理幽灵 + 杀残留引擎」分支（mock 计数，不碰真实进程）
     assert _mkill.called, "看门狗应调用 _kill_stale_engine 清理幽灵任务的残留引擎"
 
-    # task_b 应该被执行（看门狗清理了幽灵 sid 后不再冲突）
-    # 注意：task_a 在 _fake_execute 里 sleep 0.5s 后也会返回（模拟进程最终退出）
     assert tid_b in executed, "幽灵 sid 被看门狗清理后，后续任务应能执行"
 
 
-# ===================== _reregister 解包回归看护（e5c09544 引入的 bug） =====================
 
 class FakeRegClient:
-    """模拟 RuntimeClient：register 返回 (ids, probe_url) 元组，recover_orphans 记录收到的 runtime_id。"""
 
     def __init__(self, ids):
         self.ids = ids
@@ -239,30 +278,20 @@ class FakeRegClient:
 
 
 def test_reregister_unpacks_register_tuple():
-    """_reregister 必须解包 register() 返回的 (ids, probe_url) 元组。
-
-    回归看护 e5c09544（OBS 改造把 register 签名从 list 改为 tuple）漏改 _reregister：
-    `ids = await client.register(...)` 会把整个元组当 ids，for rid in ids 时 rid 是
-    [54, 55] 列表 → recover_orphans([54, 55]) → URL /runtimes/[54, 55]/... → 422
-    （worker 全离线事故，2026-08-17 实测）。
-    """
     client = FakeRegClient([54, 55])
-    result = asyncio.run(agent_mod._reregister(client, prev_installed=[], device_name="test",
-                                               recover_orphans=True))
+    result = asyncio.run(agent_mod._reregister(client, prev_installed=[], device_name="test"))
     assert result[0] == [54, 55], "应返回真正的 ids 列表，而非 (ids, probe_url) 元组"
     assert client.recovered == [54, 55], "recover_orphans 应逐个收到单值 id，不能收到 [54, 55] 列表"
 
 
-def test_reregister_default_does_not_recover():
-    """Issue #1750 P1-B：默认不回收，只有显式 recover_orphans=True 才逐 rid 回收。"""
+def test_reregister_recovers_orphans_per_rid():
     client = FakeRegClient([54, 55])
     result = asyncio.run(agent_mod._reregister(client, prev_installed=[], device_name="test"))
-    assert result[0] == [54, 55], "元组解包不受回收开关影响"
-    assert client.recovered == []
+    assert result[0] == [54, 55], "元组解包不受回收逻辑影响"
+    assert client.recovered == [54, 55], "应按单值 rid 逐个触发 recover_orphans"
 
 
 def test_reregister_handles_empty_ids():
-    """register 返回 ([], '') 且快照无引擎 → C1 正常状态 ([], {}, [])（无 id 可恢复）。"""
     client = FakeRegClient([])
     with patch.object(agent_mod, "_discover_local_runtimes", return_value=[]):
         result = asyncio.run(agent_mod._reregister(client, prev_installed=[], device_name="test"))

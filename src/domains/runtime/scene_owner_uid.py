@@ -12,7 +12,7 @@ def _log_debug(message: str) -> None:
         from src.kernel.config import log
 
         log.debug(message)
-    except Exception:  # noqa: BLE001 - logging must not break resolution
+    except Exception:
         return
 
 
@@ -35,7 +35,7 @@ def _provider_of(repo_key: str) -> str:
         from src.kernel.repo_key import parse_repo_key
 
         return str((parse_repo_key(repo_key) or ("", "", ""))[0] or "")
-    except Exception:  # noqa: BLE001 - provider lookup is best effort
+    except Exception:
         return ""
 
 
@@ -47,7 +47,7 @@ def _uid_by_platform_login(provider: str, login: str) -> str:
 
         uid = resolve_user_id_by_platform_login(provider, login)
         return _clean(uid) if _has_uid(uid) else ""
-    except Exception:  # noqa: BLE001
+    except Exception:
         return ""
 
 
@@ -59,7 +59,7 @@ def _uid_by_account_name(name: str) -> str:
 
         uid = account_id_by_username_ci_any(name)
         return _clean(uid) if _has_uid(uid) else ""
-    except Exception:  # noqa: BLE001
+    except Exception:
         return ""
 
 
@@ -93,7 +93,7 @@ def resolve_scene_owner_uid(repo_key: str, scene_id: str,
             uid = _uid_by_account_name(creator) or _uid_by_platform_login(provider, creator)
             if uid:
                 return uid
-    except Exception as exc:  # noqa: BLE001 - scene row may be absent/unreadable
+    except Exception as exc:
         _log_debug(f"scene creator lookup failed scene={scene} repo={repo_key}: {exc}")
     try:
         from src.domains.mgmt.public import scene_owner_uid_any
@@ -101,6 +101,6 @@ def resolve_scene_owner_uid(repo_key: str, scene_id: str,
         uid = _clean(scene_owner_uid_any(scene, repo_key or ""))
         if _has_uid(uid):
             return uid
-    except Exception as exc:  # noqa: BLE001 - same source, best effort only
+    except Exception as exc:
         _log_debug(f"scene owner uid lookup failed scene={scene} repo={repo_key}: {exc}")
     return ""

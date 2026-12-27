@@ -1,10 +1,3 @@
-"""Issue #6405：收尾链路结果有效性校验的端到端回归（service.complete_task）。
-
-验收：
-- result 与本单 issue 编号无关的 JSON 终态 → blocked（不再静默 completed）；
-- 应交付角色空结果 → failed + 零有效交付；
-- 正常结构化收尾 → completed（不误杀）。
-"""
 import json
 import os
 import sys
@@ -63,7 +56,7 @@ def _event_row():
 
 @pytest.fixture()
 def _hooks(monkeypatch):
-    import src.api.issues_center as api_issues_center
+    import src.domains.runtime.issues_center as api_issues_center
     import src.domains.mgmt.vcs as mgmt_vcs
     import src.domains.runtime.engine.service as svc
     import src.domains.runtime.pipeline.event_pipeline as ep
@@ -121,7 +114,6 @@ class TestCompleteResultValidity:
         assert row[4] == ""
 
     def test_structured_output_without_issue_ref_is_blocked(self, _hooks):
-        """Issue #6405：结构化收尾字段存在但编号不匹配 → blocked。"""
         _complete(json.dumps({"actions": ["x"], "conclusion": "done"}))
         row = _task_row()
         assert row[0] == "blocked"
@@ -138,7 +130,6 @@ class TestCompleteResultValidity:
 
 
 def _seed_task_non_a2a(issue_id="#6405", agent_type="coding"):
-    """Seed a non-A2A task (event_type != a2a_event) for G-1 fix tests."""
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM agent_tasks WHERE id=?", (WTASK,))
@@ -164,11 +155,8 @@ def _complete_non_a2a(result_text, exit_code=0, agent_type="coding"):
 
 
 class TestNonA2AResultValidity:
-    """MR 3545 r7 G-1 fix: non-A2A paths keep schema + empty-delivery checks,
-    identity matching (BLOCKED) is skipped."""
 
     def test_non_a2a_empty_delivery_is_failed(self, _hooks):
-        """Non-A2A coding empty result → failed + empty_delivery (check not skipped)."""
         _complete_non_a2a("   ", agent_type="coding")
         row = _task_row()
         assert row[0] == "failed"
@@ -176,7 +164,6 @@ class TestNonA2AResultValidity:
         assert row[4] == "empty_delivery"
 
     def test_non_a2a_issue_empty_delivery_is_failed(self, _hooks):
-        """Non-A2A issue empty result → failed + empty_delivery."""
         _complete_non_a2a("   ", agent_type="issue")
         row = _task_row()
         assert row[0] == "failed"
@@ -184,7 +171,6 @@ class TestNonA2AResultValidity:
         assert row[4] == "empty_delivery"
 
     def test_non_a2a_unrelated_json_completes(self, _hooks):
-        """Non-A2A unrelated JSON → completed (identity matching skipped, not blocked)."""
         payload = json.dumps({"试卷文档": {"title": "数学期末", "questions": [1, 2, 3]}},
                              ensure_ascii=False)
         _complete_non_a2a(payload, agent_type="issue")
@@ -193,8 +179,44 @@ class TestNonA2AResultValidity:
         assert row[1] == 0
 
     def test_non_a2a_broken_json_is_failed(self, _hooks):
-        """Non-A2A broken JSON → failed (schema check not skipped)."""
         _complete_non_a2a('{"actions": [1, 2,', agent_type="coding")
         row = _task_row()
         assert row[0] == "failed"
         assert row[1] != 0
+
+
+def _seed_handoff_issue(number: int, scene_id: str, nodes: list):
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM devops_pipeline_scene WHERE scene_id=?", (scene_id,))
+        c.execute(
+            "INSERT INTO devops_pipeline_scene (scene_id, name, nodes_json, is_active, repo_key) "
+            "VALUES (?, ?, ?, 1, '')",
+            (scene_id, scene_id, json.dumps(nodes, ensure_ascii=False)))
+        c.execute("DELETE FROM issue WHERE repo_key=? AND issue_number=?",
+                  (REPO, str(number)))
+        c.execute(
+            "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, status, scene_id) "
+            "VALUES (0, 'u', ?, ?, 't', 'processing', ?)",
+            (REPO, str(number), scene_id))
+        db.commit()
+
+
+class TestIssue7140HandoffRelease:
+
+    def test_issue_gating_handoff_not_blocked(self, _hooks):
+        from src.domains.runtime.event_store import append_event
+        _seed_handoff_issue(7140, "scene-i7140-issue", [
+            {"id": "issue", "tag": "issue", "next": "coding", "handoff": "a2a"},
+            {"id": "coding", "tag": "coding", "next": "qa", "handoff": "a2a"},
+        ])
+        append_event(repo_key=REPO, event_type="a2a_event", agent_type="coding",
+                     issue_id="#7140", status="queued")
+        out = {"actions": ["A2A handoff to coding"],
+               "conclusion": "已交办 coding 继续实现", "next_step": "a2a_coding"}
+        _seed_task(issue_id="#7140")
+        from src.domains.runtime.engine.service import complete_task
+        complete_task(WTASK, json.dumps(out, ensure_ascii=False), exit_code=0)
+        row = _task_row()
+        assert row[0] == "completed", "成功交办的 issue 门控节点不得判 RESULT_UNRELATED_OUTPUT"
+        assert row[1] == 0

@@ -8,8 +8,6 @@ from src.kernel.config import log
 
 _MAX_AUDIT_CHARS = 256 * 1024
 
-# 受保护写入目标：命中即告警（不阻断）。按“路径形态”判定，不做工作区相对化换算，
-# 因此对相对/绝对路径都生效。
 _PROTECTED_PATTERNS = (
     (re.compile(r"(^|/)\.git/"), "vcs-internal"),
     (re.compile(r"(^|/)\.env(\.|$)"), "env-secret"),
@@ -49,7 +47,7 @@ def audit_tool_use(tool_use: dict, repo_key: str = "", agent_type: str = "") -> 
     if not audit_enabled():
         return {"targets": [], "protected": [], "skipped": False, "enabled": False}
     try:
-        from src.api.event_store import _extract_tool_command
+        from src.domains.runtime.event_store import _extract_tool_command
         cmd = _extract_tool_command(tool_use) or ""
     except Exception:
         cmd = ""

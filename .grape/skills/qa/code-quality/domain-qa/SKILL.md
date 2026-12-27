@@ -17,7 +17,7 @@ tools:
 ## 安全硬约束（必须遵守）
 
 1. **CLI 优先**：凡 grape CLI 能做的走 CLI，禁止绕过 CLI 直连平台 API（curl/python httpx 等）。CLI 未装/版本过低 → **自动安装/升级**（官方源/签名包优先）→ 装好继续；仅当安装失败/环境不可用时才报障说明（不降级直连）。⚠️ 安装指引见 `references/grape-cli-installation.md`。
-2. 调用仓库 API 只用 prompt 注入的 `$GRAPE_SESSION_TOKEN`，严禁从数据库/configs/日志/历史中寻找其他 token。
+2. 调用仓库 API 凭据走 grape CLI 三通道（`GRAPE_AUTH_READY` / `$GRAPE_SESSION_TOKEN` / `$GRAPE_AUTH_FILE`），严禁从数据库/configs/日志/历史中寻找其他 token。
 3. 严禁读取 data/、configs/、sessions.db、user_accounts 等 Grape 内部数据（`data/workspaces/` 项目知识文档除外）。
 4. API 返回 403/无权限时：立即停止该操作并回复用户「该操作需要管理员/维护者权限，请手动配置后重试」，严禁绕行手段。
 5. 401/凭据失效：任务级 token（tk_）短命，失效属正常机制——说明「凭据已失效」即可，不尝试替换/绕行。
@@ -51,7 +51,7 @@ tools:
 
 | 检查项 | 判定命令 | 通过标准 | 失败动作 |
 |--------|---------|---------|---------|
-| CLI 可用 | `grape --version` | ≥0.3.2 | **自愈**：按 `references/grape-cli-installation.md` 自动安装/升级（`timeout 300 pip install git+https://gitcode.com/grape-dev/grape-cli.git`）→ 装好再验证一次；仍不可用 → 输出「前置检查未通过：<原因>」并结束任务 |
+| CLI 可用 | `grape --version` | ≥0.3.4（`GRAPE_AUTH_FILE` 支持起点；低于此版本不要按三态放行） | **自愈**：按 `references/grape-cli-installation.md` 自动安装/升级（`timeout 300 pip install git+https://gitcode.com/grape-dev/grape-cli.git`）→ 装好再验证一次；仍不可用 → 输出「前置检查未通过：<原因>」并结束任务 |
 | 契约刷新 | `grape refresh` | 拉取最新契约成功 | **重试** ≤2 次；仍失败 → 继续（回退内置快照） |
 | 任务上下文 | `grape tasks current --json-out` + `grape issues detail` | 拿到 PR/交付物清单 | ISSUE/PR 缺失 → 用 `grape git-repo issues get` / `pulls list` 定位；定位不到 → STOP |
 | 项目知识基线 + 法务先例 | prompt 内联 + 本地 `jiuwenswarm` 基线仓库（`extensions/legal_platform/` 等） | 返回基线摘要 | 「无基线」→ 降级到 references + README，**不阻塞** |

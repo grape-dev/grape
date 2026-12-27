@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 from __future__ import annotations
 
 import json
@@ -10,6 +9,12 @@ from pathlib import Path
 from typing import Generator
 
 from src.domains.runtime.agents.acp_client import _ACPSimpleClient
+from src.domains.runtime.engine.child_process_ownership import (
+    spawn_popen,
+    release_popen,
+)
+
+from .sandbox import env_policy
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _DEFAULT_SCRIPT = _REPO_ROOT / "scripts" / "mock_acp_engine.py"
@@ -21,21 +26,16 @@ class MockACPBackend:
     binary = "mock-acp"
     prompt_via_stdin = False
 
-    # [P0a A3] ACP 能力钩子：executor.stream_agent 按 callable(acp_backend) 分派
-    # 统一 _stream_acp。本 backend 自身就是 ACP 后端 → 返回 self。
     def acp_backend(self):
         return self
 
     def build_args(self, prompt: str, session_id: str = "") -> list[str]:
-        # ACP 模式不用 CLI 参数传 prompt；保留接口以兼容 AgentRuntime 契约
         return ["--version"]
 
     def prepare_env(self, env: dict, cwd: str = "") -> str | None:
-        # mock 引擎无凭据穿透需求（CI 验收基线即无凭据可跑）
         return None
 
     def get_env(self, account: str = "", user_id: int = 0) -> dict:
-        # mock 引擎不消费任何凭据/模型 key
         return {}
 
     def stream_execute(
@@ -45,8 +45,9 @@ class MockACPBackend:
         label = f"{agent_label} " if agent_label else ""
         script = os.environ.get("MOCK_ACP_SCRIPT") or str(_DEFAULT_SCRIPT)
         proc_env = {k: v for k, v in (env or {}).items() if k not in ("stdin",)}
+        proc_env = env_policy.build_agent_env(proc_env)
 
-        proc = subprocess.Popen(
+        proc = spawn_popen(
             [sys.executable, script],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, cwd=cwd or None,
@@ -126,3 +127,4 @@ class MockACPBackend:
                 proc.wait(timeout=5)
             except Exception:
                 pass
+            release_popen(proc)

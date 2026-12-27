@@ -140,6 +140,25 @@ query/path 参数变成 `--<name>`，`requestBody` 变成 `--json '<JSON>'`。
   不写进 `.git/config`、不进日志。
 - 平台侧还有配套技能 `grape-cli-guidance` 与 `issue-cli`，装进 Agent 技能库后可直接调用。
 
+## 长命令后台化与结果判读
+
+`grape git push` 等长耗时命令超过执行侧等待阈值（默认 30s）会被升级为后台执行，
+工具结果返回 `[process: <id>]` 快照与 `stdout.log` / `stderr.log` / `exit.code` 路径。
+平台在回读时给出可判读状态：
+
+| `[status: ...]` | 含义 | 处理 |
+|-----------------|------|------|
+| `success` | 进程已结束且退出码为 0，输出非空 | 以结果为准，无需重试 |
+| `failure` | 进程已结束且退出码非 0 | 按输出/摘要中的错误行排查 |
+| `running` | 超过等待上限仍在运行，未取得终态 | 不要重试；稍后读取 `[log: ...]` 或核对远端 ref |
+| `unknown` | 输出为空或无法确认终态 | 不要当成成功；核对远端 ref / PR 后再决定 |
+
+- 输出过大时会额外给出 `[summary]`（优先 branch-guard 阻断原因，其次失败错误行，
+  最后成功 refs 行），避免关键行被尾部回显淹没。
+- `git push` 结果未确认时标记「勿盲目重试」：首次 push 可能已成功，重复 push 会因远端
+  ref 已更新返回 `cannot lock ref`，那是重复推送的预期结果，不代表首次失败。
+- 等待上限可经 `HWCLOUD_PROCESS_WAIT_SECONDS`（默认 120s）调整，置 0 关闭等待。
+
 ## 退出码与安全约定
 
 | 退出码 | 含义 |

@@ -1,11 +1,3 @@
-"""Issue #516 M3：超时失败（timed out after）按仓库聚合观测测试。
-
-覆盖：
-1. alerts._repo_metrics 新增 task_timeout 指标（失败窗口内超时签名计数，按仓库）
-2. SEED_RULES 含 task_timeout 告警规则 + seed_rules 幂等落库
-3. metric_rollup：task_timeout 在 SUM_METRICS；compute_bucket 按桶计数
-4. service._recover_cutoff_for_agent：回收阈值与 worker 档位看门狗同源（防双跑对齐）
-"""
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -89,9 +81,9 @@ class TestSeedRule:
             db.cursor().execute("DELETE FROM obs_alert_rules WHERE name='task_timeout'")
             db.commit()
         n1 = alerts.seed_rules()
-        assert n1 >= 1  # 至少插入了 task_timeout
+        assert n1 >= 1
         n2 = alerts.seed_rules()
-        assert n2 == 0  # 幂等
+        assert n2 == 0
         with db_lock:
             row = db.cursor().execute(
                 "SELECT metric, level, enabled FROM obs_alert_rules WHERE name='task_timeout'"
@@ -115,12 +107,8 @@ class TestMetricRollup:
 
 
 class TestRecoverCutoffAlignment:
-    """Issue #516 M1 / #5165：服务端 running 回收阈值与 worker 档位看门狗同源（防双跑）。"""
 
     def test_coding_cutoff_follows_max_tier(self, monkeypatch):
-        """Issue #5165：coding 落在 max 档（1800×4=7200s），回收阈值与 worker
-        看门狗同源（timeout_policy.resolve_policy），不再走独立 agent-default。
-        断言 >=7200 才有区分度：写 >=3600 时 long 档回退也能通过。"""
         monkeypatch.delenv("TASK_RECOVER_STALE_SECONDS", raising=False)
         monkeypatch.delenv("RUNTIME_TASK_TIMEOUT", raising=False)
         cut_iso = service._recover_cutoff_for_agent("coding")
@@ -137,10 +125,6 @@ class TestRecoverCutoffAlignment:
         assert 3600 <= age < 7200
 
     def test_task_env_tier_extends_cutoff(self, monkeypatch):
-        """C-1 回归：任务级 env（autopilot 注入 tier=max）必须参与回收阈值。
-
-        只看 agent_type 时 issue 档为 3600s，而 worker 按任务 env 跑到 7200s，
-        断连假死场景会在 3600s 回炉导致双跑。"""
         monkeypatch.delenv("TASK_RECOVER_STALE_SECONDS", raising=False)
         monkeypatch.delenv("RUNTIME_TASK_TIMEOUT", raising=False)
         base = service._recover_cutoff_for_agent("issue")
@@ -153,10 +137,6 @@ class TestRecoverCutoffAlignment:
         assert age >= 7200, f"带 tier=max 的任务回收阈值应 ≥7200s，实际 {age}"
 
     def test_encrypted_env_extra_extends_cutoff(self, monkeypatch):
-        """C-1 现网形态：env_extra 落库为 enc:v1 信封，必须解密后才能取到档位。
-
-        直接 json.loads 信封会静默失败 → 回收侧退回 agent_type 3600s，与本地
-        7200s 双跑；本用例覆盖「密文 → 解密 → 阈值」整段。"""
         from src.domains.runtime.engine.env_extra_security import encrypt_env_extra
         monkeypatch.delenv("TASK_RECOVER_STALE_SECONDS", raising=False)
         monkeypatch.delenv("RUNTIME_TASK_TIMEOUT", raising=False)
@@ -169,11 +149,6 @@ class TestRecoverCutoffAlignment:
         assert service._parse_reap_task_env("not-a-json", "t_c1_bad") is None
 
     def test_deploy_env_matches_worker_watchdog(self, monkeypatch):
-        """QA 五轮四轮 S3 回归：部署级 RUNTIME_TASK_TIMEOUT 下回收阈值须跟随看门狗。
-
-        旧实现传 env={} 会忽略部署级 os.environ，回收 cutoff 停在档位基准 3600s，
-        而 worker 看门狗按部署值 7200s 执行，旧 worker 无心跳兜底时出现双跑窗口。
-        """
         from src.domains.runtime.engine import timeout_policy as tp
         monkeypatch.setenv("RUNTIME_TASK_TIMEOUT", "7200")
         monkeypatch.delenv("RUNTIME_STALE_WINDOW", raising=False)

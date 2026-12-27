@@ -1,17 +1,3 @@
-"""Issue #3418：install-worker.sh 同机多 worker 限域回归（arch 线）。
-
-背景：某生产主机上两个 worker 互相 SIGKILL，6 秒一轮死循环。本线（arch）worker 入口为
-`src.domains.runtime.engine.agent`，沙箱 worker 为
-`src.domains.runtime.engine.cloud_worker`；此前普通 worker 的 systemd unit 名写死
-`runtime-agent`，同机第二个实例的安装/升级/回滚会直接作用到第一个实例的 unit。
-
-覆盖三条路径（Spec Acceptance Criteria）：
-1. 异构入口模块：对 A 实例执行限域停止，B 实例（含沙箱 cloud_worker）进程必须存活；
-2. 同目录重装：实例键稳定、登记可覆盖，他实例占用同 unit 名时 fail-fast；
-3. 升级失败回滚：回滚只动本实例进程，且回滚后本实例登记被重写。
-
-被测代码从脚本原样抽取（tests/install_worker_harness.py），不复制实现。
-"""
 import os
 import re
 import shlex
@@ -22,14 +8,13 @@ import time
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import install_worker_harness as harness  # noqa: E402
+import install_worker_harness as harness
 
 AGENT_MODULE = "src.domains.runtime.engine.agent"
 SANDBOX_MODULE = "src.domains.runtime.engine.cloud_worker"
 
 
 def _spawn_fake_worker(venv_dir, module):
-    """起一个假 worker：cmdline 形如 `<venv>/bin/python -m <module> ...`（真实 worker 形态）。"""
     os.makedirs(os.path.join(venv_dir, "bin"), exist_ok=True)
     argv0 = f"{venv_dir}/bin/python -m {module}"
     proc = subprocess.Popen(["bash", "-c", f"exec -a {shlex.quote(argv0)} sleep 120"])
@@ -50,7 +35,7 @@ def _kill_quietly(proc):
     try:
         proc.kill()
         proc.wait(timeout=5)
-    except Exception:  # noqa: BLE001 - 清理路径不关心失败原因
+    except Exception:
         pass
 
 
@@ -75,14 +60,11 @@ def _calls(install_dir):
     return open(os.path.join(install_dir, "_calls.log")).read()
 
 
-# --------------------------------------------------------------------------
-# 路径 1：异构入口模块 —— 停 A 不伤 B
-# --------------------------------------------------------------------------
 
 @pytest.mark.parametrize("a_module,b_module", [
     (AGENT_MODULE, SANDBOX_MODULE),
     (SANDBOX_MODULE, AGENT_MODULE),
-    (AGENT_MODULE, "src.domains.runtime.engine.agent_pool"),  # 同前缀模块，验证右边界
+    (AGENT_MODULE, "src.domains.runtime.engine.agent_pool"),
 ])
 def test_stop_own_worker_isolates_heterogeneous_instances(tmp_path, a_module, b_module):
     dir_a, dir_b, registry, lock = _sandbox(tmp_path)
@@ -103,7 +85,6 @@ def test_stop_own_worker_isolates_heterogeneous_instances(tmp_path, a_module, b_
 
 
 def test_sandbox_and_worker_instances_use_distinct_units(tmp_path):
-    """普通 worker 与沙箱 worker 的 unit 名必须天然不同（同机共存不互杀）。"""
     dir_a, dir_b, registry, lock = _sandbox(tmp_path)
     body = 'echo "SERVICE=$SERVICE_NAME KEY=$WORKER_INSTANCE_KEY" >> "$CALLS"\necho done\n'
     h_worker = harness.build_harness(body, install_dir=dir_a, module=AGENT_MODULE,
@@ -122,7 +103,6 @@ def test_sandbox_and_worker_instances_use_distinct_units(tmp_path):
 
 
 def test_no_bare_module_match_and_all_patterns_are_scoped():
-    """静态断言：不再以裸模块名匹配进程，模式必须限域到本实例。"""
     text = harness.script_text()
     assert "-m src\\\\.domains\\\\.runtime\\\\.engine\\\\.agent\"" not in text, \
         "install-worker.sh 不得再出现写死模块名的匹配模式"
@@ -140,7 +120,6 @@ def test_no_bare_module_match_and_all_patterns_are_scoped():
 
 
 def test_regex_escape_path_covers_all_metacharacters(tmp_path):
-    """$VENV 路径含正则元字符时，转义后的模式只能匹配它自己。"""
     tricky = f"{tmp_path}/grape (a)/{{b}}+c?[d].*^$|"
     install_dir = os.path.join(str(tmp_path), "grape-esc")
     os.makedirs(os.path.join(install_dir, "data"), exist_ok=True)
@@ -158,9 +137,6 @@ def test_regex_escape_path_covers_all_metacharacters(tmp_path):
     assert "OVERMATCH" not in log, f"转义后不得越界匹配: {log}"
 
 
-# --------------------------------------------------------------------------
-# 路径 2：同目录重装 / 跨实例 unit 名冲突
-# --------------------------------------------------------------------------
 
 def test_same_dir_reinstall_reuses_identity_and_overwrites_registry(tmp_path):
     dir_a, _, registry, lock = _sandbox(tmp_path)
@@ -227,12 +203,8 @@ def test_systemd_unit_owned_by_other_dir_fails_fast():
         "归属冲突应 fail-fast 并给出明确提示"
 
 
-# --------------------------------------------------------------------------
-# PIDFile 限域层：_pid_is_own / _stop_pidfile（QA 审查前零覆盖，补齐第三层）
-# --------------------------------------------------------------------------
 
 def test_stop_pidfile_spares_foreign_pid_and_clears_file(tmp_path):
-    """PIDFile 指向他实例存活 PID：只清文件、绝不 kill 他实例进程。"""
     dir_a, dir_b, registry, lock = _sandbox(tmp_path)
     proc_b = _spawn_fake_worker(os.path.join(dir_b, ".venv"), SANDBOX_MODULE)
     try:
@@ -263,7 +235,6 @@ def test_stop_pidfile_spares_foreign_pid_and_clears_file(tmp_path):
 
 
 def test_stop_pidfile_kills_own_residual_pid(tmp_path):
-    """PIDFile 指向本实例残留进程：限域停止本实例进程并清理 pidfile。"""
     dir_a, _, registry, lock = _sandbox(tmp_path)
     venv_a = os.path.join(dir_a, ".venv")
     proc_a = _spawn_fake_worker(venv_a, AGENT_MODULE)
@@ -288,7 +259,6 @@ def test_stop_pidfile_kills_own_residual_pid(tmp_path):
 
 
 def test_stop_pidfile_missing_or_garbage_is_noop(tmp_path):
-    """PIDFile 缺失 / 内容非 PID：不 kill、不报错，仅清掉垃圾文件。"""
     dir_a, _, registry, lock = _sandbox(tmp_path)
     garbage_pf = os.path.join(dir_a, "data", "worker.pid")
     with open(garbage_pf, "w") as f:
@@ -306,15 +276,11 @@ def test_stop_pidfile_missing_or_garbage_is_noop(tmp_path):
     assert not os.path.exists(garbage_pf), "垃圾 pidfile 应被清理"
 
 
-# --------------------------------------------------------------------------
-# --service-name 合法性校验（拼 root 路径 / systemctl 参数，必须 fail-fast）
-# --------------------------------------------------------------------------
 
 @pytest.mark.parametrize("bad_name", [
     "../escape", "a b", "a;b", "a|b", "a(b)", "a/b", "a`id`b", "a$b",
 ])
 def test_service_name_validation_rejects_unsafe_names(tmp_path, bad_name):
-    """非法 unit 名在构造 SERVICE_FILE 前必须 fail-fast（防穿越/注入）。"""
     dir_a, _, registry, lock = _sandbox(tmp_path)
     h = harness.build_harness(
         'echo "UNIT=$SERVICE_NAME" >> "$CALLS"\n',
@@ -323,14 +289,12 @@ def test_service_name_validation_rejects_unsafe_names(tmp_path, bad_name):
     r = harness.run(h)
     assert r.returncode != 0, f"非法 --service-name({bad_name!r}) 必须 fail-fast"
     assert "invalid --service-name" in r.stderr, f"应给出明确的非法提示: {r.stderr}"
-    # 校验在写任何调用日志之前失败（fail 只走 stderr，不落 CALLS）
     calls_path = os.path.join(dir_a, "_calls.log")
     assert not os.path.exists(calls_path) or "UNIT=" not in open(calls_path).read(), \
         "校验失败后不得继续执行"
 
 
 def test_service_name_validation_accepts_allowed_charset(tmp_path):
-    """合法字符集（字母/数字/_/./-）的 unit 名正常通过校验。"""
     dir_a, _, registry, lock = _sandbox(tmp_path)
     h = harness.build_harness(
         'echo "UNIT=$SERVICE_NAME" >> "$CALLS"\necho done\n',
@@ -341,9 +305,6 @@ def test_service_name_validation_accepts_allowed_charset(tmp_path):
     assert "UNIT=runtime-agent.custom_1-x" in _calls(dir_a)
 
 
-# --------------------------------------------------------------------------
-# 路径 3：升级失败回滚 —— 只动本实例，回滚后重写登记
-# --------------------------------------------------------------------------
 
 def test_upgrade_failure_rollback_is_scoped_to_own_instance(tmp_path):
     dir_a, dir_b, registry, lock = _sandbox(tmp_path)

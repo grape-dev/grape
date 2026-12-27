@@ -49,6 +49,19 @@ jobs:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_3892_install_worker_register_window.py -v
 
+      - name: Windows worker reinstall identity regression (pytest)
+        env:
+          GITCODE_API_TOKEN: test_token
+        run: python -m pytest tests/runtime/test_windows_worker_reinstall_identity.py -v
+
+      - name: Worker boot registration tests (issue #7690)
+        # 该用例带 skipif(win32)：Linux 恒 skip，只有本 job 能真正执行
+        # -RegisterAtStartup 的开机触发器、S4U 身份、旧任务迁移、单实例守卫，
+        # 以及真实 ScheduledTasks 注册/启动/清理（管理员 windows runner）。
+        env:
+          GITCODE_API_TOKEN: test_token
+        run: python -m pytest tests/runtime/test_windows_worker_startup.py -v
+
       - name: "Post-registration probe budget + stall watchdog (issue #5371, PR #2859)"
         # PR #2859 QA 复审 F1/F2：看门狗按 worker-heartbeat 的 mtime 判停滞，
         # 而 open('a')+close 在 Windows 同样不保证刷新 mtime——本步骤在 Windows
@@ -57,6 +70,21 @@ jobs:
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_5371_probe_budget.py -v
+
+      - name: "Windows task tmpdir native path regression (issue #7691)"
+        # Issue #7691 QA REQ-D15：归一逻辑此前只靠 Linux 下的 monkeypatch 模拟验证，
+        # 真机 Windows 的临时根/盘符形态与 MSYS 声明值无人持续复算。本步在
+        # windows-latest 上实跑同一套件（用例已钉住 GetTempPathW 查询面，不依赖 runner 的
+        # 真实临时根），让「/tmp 落到不可写路径」类回归在 CI 变红。
+        env:
+          GITCODE_API_TOKEN: test_token
+        run: python -m pytest tests/runtime/test_issue_7691_windows_tmpdir.py -v
+
+
+      - name: "Skill materialization line-ending fidelity (issue #8145)"
+        env:
+          GITCODE_API_TOKEN: test_token
+        run: python -m pytest "tests/mgmt/test_skill_materialize.py::test_materialize_files_preserves_lf_script_and_runs_bash" "tests/mgmt/test_skill_materialize.py::test_materialize_files_preserves_crlf_bytes" "tests/mgmt/test_skill_materialize.py::test_pack_skill_dir_preserves_line_endings" -v
 
 
   linux-backend:
@@ -438,8 +466,8 @@ jobs:
         env:
           GITCODE_API_TOKEN: test_token
         run: |
-          python -m pytest tests/test_issue_3822_engine_model_prefix.py \
-            tests/test_issue_3822_hermes_fallback.py \
+          python -m pytest tests/runtime/test_issue_3822_engine_model_prefix.py \
+            tests/runtime/test_issue_3822_hermes_fallback.py \
             tests/runtime/test_issue_3822_model_config_alert.py \
             tests/insight/test_issue_3822_obs_model_config_alert.py -v
       - name: Deploy gateway upstream guard (issue #3764)
@@ -548,7 +576,7 @@ jobs:
             tests/mgmt/test_issue3740_bot_cred_backfill.py \
             tests/kernel/test_issue_3897_repobot_fallback_log.py -v
 
-      - name: Gateway release-window 502 hardening tests (issues #3847, #4181)
+      - name: Gateway hardening + LLM gateway exempt tests (issues #3847, #4181, #7420)
         # Issue #3847 QA 审查修复（Required）：本用例此前未接入 linux-backend 门禁
         # （先例 #1613/#2133/#2245/#3167/#3490/#3699/#3758/#3771）。
         # 用例覆盖 compose include 挂载、upstream peer 数量、每个反代 location 的
@@ -560,6 +588,14 @@ jobs:
         # 此前未接入任何 CI job，四份模板一致性只能靠人工 pytest；与本 step
         # 同装 nginx，live 用例（444 只落 scanner.log、429 触发、业务路径透传）
         # 在此可真实执行，文本契约用例跨平台恒绿。
+        # Issue #7420 QA 审查（设备域 REQ-D15 🔴 告警）：新增用例
+        # tests/deploy/test_issue_7420_llm_gw_exempt.py 此前未注册进任何 CI 步骤
+        # （该 workflow 只跑显式列举的用例集，无全量 pytest 兜底；先例
+        # #1613/#2133/#2245/#3167/#3490/#3699/#3758/#3771/#3848 均由 QA 要求补齐）。
+        # 用例按 map 语义（书写顺序首条命中 + default 兜底）对四进程 conf 的限速
+        # 豁免求值，并校验豁免前缀集合与 location 前缀集合一致；豁免正则退回
+        # `~^/llm-gw-r?/` 会让 /llm-gw 主前缀重新落 20r/s per-IP 限速（沙箱模型探测 +
+        # 流式对话同源 IP 即 429、长流被掐），只能靠人工 pytest 发现。
         env:
           GITCODE_API_TOKEN: test_token
         run: |
@@ -567,7 +603,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends nginx
           nginx -v
           python -m pytest tests/contracts/test_issue_3847_gateway_graceful.py \
-            tests/contracts/test_issue_4181_gateway_protection.py -v
+            tests/contracts/test_issue_4181_gateway_protection.py \
+            tests/deploy/test_issue_7420_llm_gw_exempt.py -v
 
       - name: Branch guard runtime resolution tests (issue #3579)
         # Issue #3579 QA 复审（工作流审查·变更验证 Required）：pre-push 守卫钩子的
@@ -580,12 +617,14 @@ jobs:
           GITCODE_API_TOKEN: test_token
         run: |
           python -m pytest tests/runtime/test_issue_3579_branch_guard_runtime_path.py \
+            tests/runtime/test_issue_7112_prepush_env_gate.py \
             tests/runtime/test_issue_2028_branch_guard_fail_open.py \
             tests/runtime/test_issue_2292_branch_guard_canonical_lock.py \
             tests/runtime/test_issue_2314_branch_guard_fast_forward.py \
             tests/runtime/test_issue_2514_workspace_binding.py \
             tests/runtime/test_issue_2706_branch_guard_lease_fallback.py \
             tests/runtime/test_issue_2933_readonly_log_failopen.py \
+            tests/runtime/test_issue_7740_prepush_tmpdir.py \
             tests/runtime/test_issue_993_branch_guard.py -v \
             --deselect tests/runtime/test_issue_993_branch_guard.py::test_agent_linked_push_path_uses_guard \
             --deselect tests/runtime/test_issue_993_branch_guard.py::test_direct_linked_push_path_uses_guard

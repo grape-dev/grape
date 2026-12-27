@@ -1,15 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #6048：agent_tasks 创建/入队失败 fail-closed + 结构化归因回归。
-
-覆盖验收：
-1. 入队异常 → 事件 final=failed，failure_info.error_code=CREATE_TASK_FAILED；
-2. _fail_event 自身写库失败 → 重试 + 补偿直写终态，不停留 running（ERROR+指标）；
-3. sweeper 主/降级路径对已有结构化归因的事件不改写 result；result 为空时按归因码
-   补齐（终态⇔result 非空 #1503）；缺失时补 error_code=NO_TASK_ROW；
-4. create_task_failed 指标 + 连续失败告警阈值；
-5. _create_direct_task INSERT / 装配失败 fail-closed（活代码回归）；
-6. a2a direct / remote 分支入队失败回执 failed、接管跳过仍回执 skipped。
-"""
 import json
 import time
 
@@ -41,7 +29,7 @@ def _setup():
 
 
 def _append_event(status="running") -> int:
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     return append_event(
         repo_key=_REPO, event_type="a2a_event", title="issue6048",
         issue_id="#6048", source="a2a", agent_type="coding", actor="tester",
@@ -73,13 +61,6 @@ def test_fail_event_writes_create_task_failed_error_code():
 
 
 def test_fail_event_write_failure_compensates(monkeypatch):
-    """R1 复审：在 cursor 层注入写库故障（非函数边界 patch），验证 _fail_event
-    的 3 次重试 + 补偿直写路径在生产形态下真实可达，不留 running。
-
-    此前 patch ``update_event_complete`` 抛错的用例绕过了其内部 ``except`` 吞异常，
-    属伪阳性；这里让低层终态 ``UPDATE events SET status=...`` 前 3 次真实抛错，
-    第 4 次（补偿直写）放行。
-    """
     import src.domains.runtime.event_store as evs
     from src.domains.runtime.pipeline.event_pipeline import _fail_event
 
@@ -138,7 +119,8 @@ def test_enqueue_exception_marks_create_task_failed(monkeypatch, tmp_path):
     monkeypatch.setattr(ss, "guard_issue_session_pointer", lambda *a, **k: "")
     monkeypatch.setattr(evs, "update_event_config", lambda *a, **k: None)
     monkeypatch.setattr(pb, "build_devops_agent_prompt", lambda *a, **k: "prompt-6048")
-    monkeypatch.setattr(pb, "resolve_task_server_env", lambda *a, **k: {})
+    monkeypatch.setattr(pb, "resolve_task_server_env",
+                        lambda *a, **k: {"GRAPE_SERVER_URL": "http://biz.6048"})
     monkeypatch.setattr("src.api.event_archive.init_event_json", lambda *a, **k: None)
 
     def _raise(**kwargs):
@@ -159,7 +141,6 @@ def test_enqueue_exception_marks_create_task_failed(monkeypatch, tmp_path):
 
 
 def test_redispatch_enqueue_failure_marks_create_task_failed(monkeypatch):
-    """三链之一：redispatch 入队失败 → 统一收口（CREATE_TASK_FAILED + 409/500）。"""
     from fastapi import HTTPException
 
     from src.domains.runtime.routes import events as routes_events
@@ -213,12 +194,6 @@ def test_sweeper_writes_no_task_row_code_when_missing():
 
 
 def test_sweeper_fills_result_from_partial_attribution():
-    """payload._fail_diag 存在但 result 为空 → 置 failed 并按归因码补齐 result。
-
-    Issue #6048 复审：原实现只置 failed 留空 result，违反 event_store
-    「终态 ⇔ result 非空」不变量（#1503）；现按 _fail_diag.code 补可读文案，
-    且不覆盖已有非空 result。
-    """
     from src.domains.runtime.engine import cleanup
     seq = _append_event()
     with db_lock:
@@ -235,14 +210,13 @@ def test_sweeper_fills_result_from_partial_attribution():
 
 
 def test_sweeper_does_not_overwrite_concurrent_result():
-    """归因 SELECT 与兜底 UPDATE 之间的并发写入不得被兜底文案覆盖。"""
     from src.domains.runtime.engine import cleanup
     seq = _append_event()
     _real_read = cleanup._read_event_attribution
 
     def _read_then_concurrent_write(cursor, s):
         info = _real_read(cursor, s)
-        if s == seq:  # 模拟另一写者已落真实归因（SELECT 之后、UPDATE 之前）
+        if s == seq:
             with db_lock:
                 c = db.cursor()
                 c.execute("UPDATE events SET status='failed', result=?, failure_info=? "
@@ -288,12 +262,9 @@ def test_redact_summary_masks_tokens():
     assert "tk_abc123secret" not in out
     assert "Bearer" not in out or "[REDACTED]" in out
 
-# ===== R4 复审：_create_direct_task 是活代码（scheduler / pr_merged_sre_retry /
-# a2a_dispatch 三处调用），补 INSERT / 装配失败 + a2a direct 分支回归 =====
 
 
 def test_create_direct_task_insert_failure_fails_event(monkeypatch):
-    """direct 建任务 INSERT 失败 → 统一 fail-closed（事件 failed + CREATE_TASK_FAILED）。"""
     from src.api import session_store as ss
     from src.domains.runtime.pipeline import event_pipeline as ep
 
@@ -301,7 +272,7 @@ def test_create_direct_task_insert_failure_fails_event(monkeypatch):
     monkeypatch.setattr(ep, "_skip_dispatch_for_takeover", lambda *a, **k: False)
     monkeypatch.setattr(ss, "get_or_create_agent_session",
                         lambda *a, **k: {"id": "sess-6048-d"})
-    monkeypatch.setattr("src.api.event_store.update_event_config", lambda *a, **k: None)
+    monkeypatch.setattr("src.domains.runtime.event_store.update_event_config", lambda *a, **k: None)
 
     def _insert_boom(*a, **k):
         raise RuntimeError("INSERT INTO agent_tasks failed")
@@ -320,14 +291,13 @@ def test_create_direct_task_insert_failure_fails_event(monkeypatch):
 
 
 def test_create_direct_task_no_session_fails_event(monkeypatch):
-    """direct 装配失败（无 agent_session_id）→ 统一 fail-closed，不留 running。"""
     from src.api import session_store as ss
     from src.domains.runtime.pipeline import event_pipeline as ep
 
     seq = _append_event()
     monkeypatch.setattr(ep, "_skip_dispatch_for_takeover", lambda *a, **k: False)
     monkeypatch.setattr(ss, "get_or_create_agent_session", lambda *a, **k: {})
-    monkeypatch.setattr("src.api.event_store.update_event_config", lambda *a, **k: None)
+    monkeypatch.setattr("src.domains.runtime.event_store.update_event_config", lambda *a, **k: None)
 
     tid = ep._create_direct_task(
         _REPO, seq, "coding", "opencode", "implementation", "", 1,
@@ -360,8 +330,7 @@ def _mark_event_failed(seq, result="[CREATE_TASK_FAILED] 建任务失败"):
 
 
 def test_a2a_direct_create_task_failure_returns_failed(monkeypatch):
-    """a2a direct 分支：_create_direct_task 失败（事件 failed）→ 回执 failed，不是 skipped。"""
-    from src.api import a2a_dispatch as ad
+    from src.domains.runtime import a2a_dispatch as ad
 
     seq = _append_event()
     _mark_event_failed(seq)
@@ -377,8 +346,7 @@ def test_a2a_direct_create_task_failure_returns_failed(monkeypatch):
 
 
 def test_a2a_remote_enqueue_failure_returns_failed(monkeypatch):
-    """a2a remote 分支：_enqueue_pipeline_task 失败（事件 failed）→ 回执 failed。"""
-    from src.api import a2a_dispatch as ad
+    from src.domains.runtime import a2a_dispatch as ad
 
     seq = _append_event()
     _mark_event_failed(seq)
@@ -394,8 +362,7 @@ def test_a2a_remote_enqueue_failure_returns_failed(monkeypatch):
 
 
 def test_a2a_remote_takeover_still_returns_skipped(monkeypatch):
-    """对照：入队返回空串但事件非 failed（接管跳过）→ 仍按 skipped 回执。"""
-    from src.api import a2a_dispatch as ad
+    from src.domains.runtime import a2a_dispatch as ad
 
     seq = _append_event(status="skipped_takeover")
     ep = _patch_a2a_legacy(monkeypatch, "queue_remote")
@@ -408,11 +375,9 @@ def test_a2a_remote_takeover_still_returns_skipped(monkeypatch):
     assert res["status"] == "skipped", res
 
 
-# ===== R2 复审 CS-03：新行为补测试（env 回落 / 窗口过期归零 / 超限淘汰） =====
 
 
 def test_create_task_metrics_env_invalid_falls_back(monkeypatch):
-    """CS-03：env 非法值回落默认（不抛、不夹 0）。"""
     from src.kernel import create_task_metrics as m
 
     m.reset_streaks()
@@ -427,28 +392,25 @@ def test_create_task_metrics_env_invalid_falls_back(monkeypatch):
 
 
 def test_create_task_metrics_window_expiry_resets_streak(monkeypatch):
-    """CS-03：窗口过期后连续计数归零（时效语义，不是永久累计）。"""
     from src.kernel import create_task_metrics as m
 
     m.reset_streaks()
-    monkeypatch.setenv(m._STREAK_WINDOW_ENV, "1")  # 窗口 1s
+    monkeypatch.setenv(m._STREAK_WINDOW_ENV, "1")
     m.observe_failure("insert_failed", _REPO)
     m.observe_failure("insert_failed", _REPO)
     assert m.consecutive_failures(_REPO) == 2
     fake_now = [time.monotonic() + 2.0]
     monkeypatch.setattr(m.time, "monotonic", lambda: fake_now[0])
     assert m.consecutive_failures(_REPO) == 0, "窗口外计数必须归零"
-    # 窗口过期后的下一次失败从 1 重新起算
     obs = m.observe_failure("insert_failed", _REPO)
     assert obs["consecutive"] == 1
 
 
 def test_create_task_metrics_cap_force_evicts_oldest_when_all_fresh(monkeypatch):
-    """CS-03：超限时按最旧时间戳强制淘汰至 cap（窗口内全新鲜也要淘汰最旧）。"""
     from src.kernel import create_task_metrics as m
 
     m.reset_streaks()
-    cap = 16  # 与 env 下限一致，避免合法 env 值被夹紧改变测试口径
+    cap = 16
     monkeypatch.setenv(m._STREAK_STATE_CAP_ENV, str(cap))
     for i in range(cap + 5):
         m.observe_failure("insert_failed", f"{_REPO}/cap{i}")

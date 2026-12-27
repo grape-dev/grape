@@ -1,5 +1,5 @@
-"""Organization repository binding, unbinding and transfer APIs."""
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 import threading
 
@@ -18,6 +18,7 @@ from src.domains.mgmt.user.org_db import (
     is_org_personal,
     list_bindable_repos,
     list_org_repos,
+    org_exists,
     set_managed_repo_analysis_branch,
     transfer_managed_repo_to_org,
     unbind_managed_repo_from_org,
@@ -45,12 +46,6 @@ class TransferRepoBody(BaseModel):
 
 
 def _schedule_repo_map_analysis(org_id: str, repo_key: str, actor_id: str | int = 0) -> None:
-    """仓库绑定后触发组织级 AI 分析（后台去抖，不阻断绑定请求）。
-
-    不再按单仓拆任务：短去抖窗口（见 ANALYSIS_LINK_DEBOUNCE_SECONDS）把一次批量绑定合并成一次
-    mode=all 分析，AI 一次拿到全部关联仓库，逐个分析并回传。
-    """
-    # legacy 组织没有组织仓库/场景，先不排队分析；升级后再由用户触发。
     try:
         from src.domains.mgmt.org_provision import org_hub_capabilities
         from src.domains.mgmt.user.org_db import get_org
@@ -58,23 +53,24 @@ def _schedule_repo_map_analysis(org_id: str, repo_key: str, actor_id: str | int 
         _org = get_org(org_id)
         _caps = org_hub_capabilities(_org) if _org else {}
         if _caps.get("capability_probe_errors"):
-            # QA #3007（CS3-02）：探测失败不等于 legacy——显式告警后照常排队，
-            # 由分析接口自己判 409，避免把完整组织的分析静默吞掉。
             log.warning(f"org repo map capability probe degraded org={org_id}: "
                         f"{_caps.get('capability_probe_errors')}")
         elif not _org or _caps.get("upgrade_required"):
             return
-    except Exception as exc:  # noqa: BLE001 - 能力探测失败不阻断绑定
+    except Exception as exc:
         log.warning(f"org repo map capability check failed org={org_id}: {exc}")
         return
 
-    # 立即把 AI 台账写成 queued，再进入短去抖（ANALYSIS_LINK_DEBOUNCE_SECONDS）。自动分析不是同步完成，
-    # 前端若在去抖窗口内只看到旧的 ready，会误以为“没在分析”而停止轮询。
     try:
-        from src.domains.mgmt.org_repo_map import mark_ai_status
+        from src.domains.mgmt.org_repo_map import (
+            NO_ENGINE_ANALYSIS_ERROR, analysis_engine_ready, mark_ai_status)
 
-        mark_ai_status(org_id, repo_key, "queued", triggered_by="link")
-    except Exception as exc:  # noqa: BLE001 - 状态写入失败不阻断绑定
+        if analysis_engine_ready() is False:
+            mark_ai_status(org_id, repo_key, "failed", error=NO_ENGINE_ANALYSIS_ERROR,
+                           triggered_by="link")
+        else:
+            mark_ai_status(org_id, repo_key, "queued", triggered_by="link")
+    except Exception as exc:
         log.warning(f"org repo map mark queued failed org={org_id} repo={repo_key}: {exc}")
 
     def _run():
@@ -85,7 +81,7 @@ def _schedule_repo_map_analysis(org_id: str, repo_key: str, actor_id: str | int 
             org_analysis.schedule_all_analysis(
                 org_id, trigger="link", delay=org_analysis.ANALYSIS_LINK_DEBOUNCE_SECONDS,
                 fallback_repo_key=repo_key, actor_id=actor_id)
-        except Exception as exc:  # noqa: BLE001 - best-effort
+        except Exception as exc:
             from src.kernel.config import log
 
             log.warning(f"org repo map auto-analyze failed org={org_id} repo={repo_key}: {exc}")
@@ -96,7 +92,7 @@ def _schedule_repo_map_analysis(org_id: str, repo_key: str, actor_id: str | int 
                     org_id, repo_key, "failed",
                     error=f"auto analyze schedule failed: {exc}"[:500],
                     triggered_by="link")
-            except Exception as exc2:  # noqa: BLE001 - 台账写失败不能静默（QA #3007 CS3-01）
+            except Exception as exc2:
                 log.warning(f"org repo map failed-status write failed "
                             f"org={org_id} repo={repo_key}: {exc2}")
 
@@ -107,7 +103,6 @@ def _schedule_repo_map_analysis(org_id: str, repo_key: str, actor_id: str | int 
 
 def _audit_branch_set(org_id: str, repo_key: str, user: dict, old_branch: str,
                       new_branch: str, source: str) -> None:
-    """分析分支写入审计：谁在何时把哪个仓库的分析分支改成了什么。"""
     log_audit(
         "org_repo_branch_set",
         user_id=user["id"],
@@ -123,7 +118,6 @@ def _audit_branch_set(org_id: str, repo_key: str, user: dict, old_branch: str,
 
 
 def _refresh_after_branch_change(org_id: str, repo_key: str, user: dict) -> None:
-    """分支变化后的下游刷新：组织知识上下文 + 仓库地图重新分析。"""
     _schedule_context_sync(org_id)
     _schedule_repo_map_analysis(org_id, repo_key, user["id"])
 
@@ -178,7 +172,6 @@ def _require_admin(user_id: int, org_id: str) -> str:
 
 
 def _require_repo_maintainer(user: dict, repo_key: str) -> None:
-    """Require VCS maintainer/admin permission for a managed repository."""
     try:
         from src.domains.mgmt.auth.repo_roles import is_repo_admin
 
@@ -218,9 +211,17 @@ def _normalize_repo_key(body: BindRepoBody) -> str:
     return to_repo_key(raw, provider=provider)
 
 
+def _repo_web_url(repo_key: str) -> str:
+    from src.domains.mgmt.repo_web_urls import repo_url
+
+    return repo_url(repo_key)
+
+
 def _repo_payload(row: dict) -> dict:
+    _rk = row.get("repo_key", "")
     return {
-        "repo_key": row.get("repo_key", ""),
+        "repo_key": _rk,
+        "web_url": _repo_web_url(_rk),
         "repo_owner": row.get("repo_owner", ""),
         "repo_name": row.get("repo_name", ""),
         "full_name": row.get("full_name", ""),
@@ -251,32 +252,11 @@ def list_repos(org_id: str, user: dict = Depends(require_org_api_user)):
             summary="List repositories available to link")
 def list_available_repos(org_id: str, user: dict = Depends(require_no_session_token),
                          refresh: bool = False):
-    """返回「可关联仓库清单」（Issue #2263 多选列表 + Issue #5231 组织全量枚举）。
-
-    两部分合并（按 ``repo_key`` 去重，已托管优先）：
-
-    1. **可勾选**：当前用户名下已托管、未归属/属个人组织/已属本组织的仓库
-       —— 与 ``/repos/batch`` 的放行条件一致，可直接多选关联；
-    2. **组织可见**：该组织 VCS 命名空间下枚举到的仓库（``org_repo_map`` 落库，
-       Issue #5231）。未托管的不出现在旧版清单里，正是用户反馈「看不到组织下全部
-       代码仓」的直接原因；此处仍然列出，但 ``hosted``/``bindable``/``state``/
-       ``reason_code`` 按 ``managed_repos`` 的真实托管/归属派生：
-       - 真正未托管 → ``hosted=False``、``REPO_NOT_HOSTED``（先托管再关联）；
-       - 已托管到其它团队组织 → ``hosted=True``、``hosted_other_org`` /
-         ``REPO_HOSTED_OTHER_ORG``（先在源组织解绑/转移，去托管只会 conflict）；
-       - 已托管但调用者无访问权 → ``hosted=True``、``REPO_ACCESS_REQUIRED``。
-
-    顶层 ``inventory`` 给组织级同步状态与计数，用于区分「组织未同步」
-    「组织下无可见仓库」「权限不足」，避免无原因的空列表。
-    ``?refresh=1`` 同步穿透一次上游枚举（默认走后台 + 6h TTL）。
-    """
     _require_member(user["id"], org_id)
     org = _require_team_org(org_id)
     rows = list_bindable_repos(org_id, str(user["id"]))
     org_repo_key = str(org.get("org_repo_key") or "")
 
-    # Issue #5231：组织仓库清单（枚举结果）。任何失败都退化为
-    # 「带原因的空清单」，不让「拉取失败」变成「无原因空列表」。
     sync: dict = {}
     inventory_rows: list[dict] = []
     summary_fn = None
@@ -289,7 +269,7 @@ def list_available_repos(org_id: str, user: dict = Depends(require_no_session_to
 
         sync = maybe_sync_inventory(org_id, refresh=bool(refresh)) or {}
         inventory_rows = list_inventory_repos(org_id) or []
-    except Exception as exc:  # noqa: BLE001 - 清单不可用不能把接口打成 500
+    except Exception as exc:
         log.warning(f"org_repos available inventory unavailable org={org_id}: {exc}")
         sync = {"state": {}, "pending": False}
 
@@ -303,7 +283,7 @@ def list_available_repos(org_id: str, user: dict = Depends(require_no_session_to
         item["is_org_repo"] = (str(item.get("repo_key") or "") == org_repo_key
                               or item["is_org_repo"])
         item["hosted"] = True
-        item["org_visible"] = False  # 下面按枚举结果回填
+        item["org_visible"] = False
         item["bindable"] = bool(not item["bound_here"] and not item["is_org_repo"])
         item["state"] = ("bound" if item["bound_here"]
                          else ("org_repo" if item["is_org_repo"] else "bindable"))
@@ -312,10 +292,6 @@ def list_available_repos(org_id: str, user: dict = Depends(require_no_session_to
         out.append(item)
         index[str(item.get("repo_key") or "")] = item
 
-    # Issue #5231 复审 Required：``hosted`` 以 managed_repos 是否有行为准（spec
-    # §5.5），不从「调用者名下可关联」反推。一次批量查清单里出现的全部 key：
-    # 已托管到其它团队组织、或已托管但调用者没有 user_repos 行的仓库，都必须
-    # 如实标 hosted=True，并区分「被其它组织占用」与真正未托管。
     managed = get_managed_repo_bindings(
         [*(str(x.get("repo_key") or "") for x in out),
          *(str(inv.get("repo_key") or "") for inv in inventory_rows)])
@@ -334,6 +310,7 @@ def list_available_repos(org_id: str, user: dict = Depends(require_no_session_to
         bound_org = str(binding.get("org_id") or "")
         item = {
             "repo_key": key,
+            "web_url": _repo_web_url(key),
             "repo_owner": _owner,
             "repo_name": _name,
             "full_name": str(inv.get("full_name") or f"{_owner}/{_name}".strip("/")),
@@ -367,8 +344,6 @@ def list_available_repos(org_id: str, user: dict = Depends(require_no_session_to
                 item["reason"] = (f"该仓库已托管并归属组织「{other}」："
                                   "请先在源组织解绑/转移，再关联到本组织。")
             else:
-                # 已托管但未归属/属个人组织，且不在调用者可关联清单里
-                # （没有 user_repos 成员/管理员行）→ 需要先获得仓库访问权限。
                 item["state"] = "hosted"
                 item["reason_code"] = "REPO_ACCESS_REQUIRED"
                 item["reason"] = ("该仓库已托管，但当前账号不在其成员/管理员列表中："
@@ -389,7 +364,7 @@ def list_available_repos(org_id: str, user: dict = Depends(require_no_session_to
     if callable(summary_fn):
         try:
             inventory = summary_fn(org_id, state=(sync or {}).get("state"))
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             log.warning(f"org_repos available inventory summary failed org={org_id}: {exc}")
             inventory = {}
     inventory["pending"] = bool((sync or {}).get("pending"))
@@ -397,22 +372,16 @@ def list_available_repos(org_id: str, user: dict = Depends(require_no_session_to
     return {"repos": out, "org_repo_key": org_repo_key, "inventory": inventory}
 
 
-# 与 VcsApiClient.paginate_pages 的默认窗口一致：单页 100 × 20 页 = 2000 分支，
-# 覆盖当前最大仓库（VOD-Project 实测 69 分支）且有充足余量；UI 侧同窗口。
 _BRANCH_LIST_MAX_PAGES = 20
-# 与 knowledge worker pool 的 4 路并发对齐；批量落库仍串行，4 路只用于上游
-# 鉴权/分支枚举，避免 DB 锁串行时把 VCS 连接池打满。
 _BATCH_BIND_WORKERS = 4
 
 
 class _BranchNameList(list):
-    """分支名列表；truncated=True 表示上游分页被截断，列表可能不完整。"""
 
     truncated = False
 
 
 def _repo_branch_names(repo_key: str) -> list[str]:
-    """读取仓库分支名（关联时的默认分支选择/校验）。"""
     provider, owner, name = parse_repo_key(repo_key)
     if not (provider and owner and name):
         raise _error(400, "INVALID_REPO_KEY", "Invalid repository key")
@@ -425,7 +394,7 @@ def _repo_branch_names(repo_key: str) -> list[str]:
     try:
         branches = VcsApiClient(provider, token, owner, name).list_branches(
             max_pages=_BRANCH_LIST_MAX_PAGES, with_truncation=True)
-    except Exception as exc:  # noqa: BLE001 - 统一转可读 502
+    except Exception as exc:
         log.warning(f"org_repos: list branches failed repo={repo_key}: {exc}")
         raise _error(502, "BRANCH_LIST_FAILED", "查询仓库分支失败，请稍后重试") from exc
     truncated = False
@@ -443,11 +412,6 @@ def _repo_branch_names(repo_key: str) -> list[str]:
 
 
 def _resolve_analysis_branch(repo_key: str, requested: str = "") -> str:
-    """选定分析分支：显式值必须存在；否则 main → dev；都没有必须由用户选择。
-
-    truncated=True 时列表可能不完整：不能把「没翻到」当成「分支不存在」，
-    返回 BRANCH_LIST_TRUNCATED 让调用方重试/改用手动已知分支（#3758）。
-    """
     branches = _repo_branch_names(repo_key)
     truncated = bool(getattr(branches, "truncated", False))
     requested = str(requested or "").strip()
@@ -492,10 +456,6 @@ def _resolve_analysis_branch(repo_key: str, requested: str = "") -> str:
 def _bind_one(org: dict, org_id: str, user: dict, repo_key: str,
               branch: str = "", pre_resolved_branch: "str | None" = None,
               pre_authorized: bool = False) -> dict:
-    """单个仓库关联核心（单条/批量路由共用；鉴权由调用方完成）。
-
-    pre_resolved_branch：批量路由已并发解析好的分支，避免每仓再打一次上游。
-    """
     if not pre_authorized:
         _require_repo_maintainer(user, repo_key)
 
@@ -517,7 +477,7 @@ def _bind_one(org: dict, org_id: str, user: dict, repo_key: str,
         return _repo_payload(row)
     allowed_source_org_id = ""
     if current_org:
-        if is_org_personal(current_org):
+        if is_org_personal(current_org) or not org_exists(current_org):
             allowed_source_org_id = current_org
         else:
             raise _error(409, "REPO_ALREADY_BOUND", "Repository is already bound to another organization")
@@ -561,10 +521,16 @@ def _bind_one(org: dict, org_id: str, user: dict, repo_key: str,
     )
     _schedule_context_sync(org_id)
     _schedule_repo_map_analysis(org_id, repo_key, user["id"])
+    try:
+        from src.domains.authz.vcs_role_sync import sync_user_repo
+        sync_user_repo(user["id"], repo_key, trigger="org-bind")
+    except Exception as exc:
+        log.warning(f"org repo bind vcs role sync failed org={org_id} repo={repo_key}: {exc}")
     return _repo_payload(row)
 
 
 @router.post("/{org_id}/repos", operation_id="org_repos_bind", summary="Link managed repository to organization")
+@audited
 def bind_repo(org_id: str, body: BindRepoBody, user: dict = Depends(require_no_session_token)):
     org = _require_team_org(org_id)
     _require_admin(user["id"], org_id)
@@ -583,13 +549,9 @@ class RepoBranchBody(BaseModel):
 
 @router.post("/{org_id}/repos/batch", operation_id="org_repos_bind_batch",
              summary="Batch link managed repositories")
+@audited
 def bind_repos_batch(org_id: str, body: BindReposBatchBody,
                      user: dict = Depends(require_no_session_token)):
-    """批量关联（Issue #2263）：前端多选后一次提交，逐个返回结果。
-
-    分支枚举是上游网络调用，先按小并发池预取（最多 4 路），再按输入顺序
-    串行落库；避免 N 个仓库 × 上游超时 的串行放大（QA M-2）。
-    """
     from concurrent.futures import ThreadPoolExecutor
 
     org = _require_team_org(org_id)
@@ -626,8 +588,6 @@ def bind_repos_batch(org_id: str, body: BindReposBatchBody,
         with ThreadPoolExecutor(
                 max_workers=min(_BATCH_BIND_WORKERS, len(pending))) as pool:
             def _prepare(slot):
-                # 先在并发 worker 内完成 maintainer 授权，再做分支枚举；
-                # 未授权仓库不会触发额外的上游分支调用（QA M-4）。
                 _require_repo_maintainer(user, slot["repo_key"])
                 return _resolve_analysis_branch(slot["repo_key"], slot["branch"])
 
@@ -647,7 +607,7 @@ def bind_repos_batch(org_id: str, body: BindReposBatchBody,
                                 "message": detail.get("message") or str(exc.detail),
                             }
                             break
-                except Exception as exc:  # noqa: BLE001 - 单仓失败不拖垮整批
+                except Exception as exc:
                     for s in pending:
                         if s["repo_key"] == repo_key:
                             s["error"] = {
@@ -690,16 +650,15 @@ def bind_repos_batch(org_id: str, body: BindReposBatchBody,
 @router.put("/{org_id}/repos/{repo_key:path}/branch",
             operation_id="org_repos_branch_update",
             summary="Update linked repository analysis branch")
+@audited
 def update_repo_branch(org_id: str, repo_key: str, body: RepoBranchBody,
                        user: dict = Depends(require_no_session_token)):
-    """切换已关联仓库的分析分支；分支变化时触发该仓库的 AI 重新分析。"""
     _require_team_org(org_id)
     _require_admin(user["id"], org_id)
     row = _binding_or_404(_normalize_repo_key(BindRepoBody(repo_key=repo_key)), org_id)
     if bool(row.get("is_org_repo")):
         raise _error(400, "ORG_REPO_NOT_ANALYZED", "组织自动仓库不参与仓库地图分析")
     repo_key = str(row.get("repo_key") or repo_key)
-    # 与 bind/transfer/unbind 同口径：改分支也是仓库级写操作，要求 maintainer。
     _require_repo_maintainer(user, repo_key)
     resolved = _resolve_analysis_branch(repo_key, body.branch)
     old_branch = str(row.get("analysis_branch") or "")
@@ -722,6 +681,7 @@ def update_repo_branch(org_id: str, repo_key: str, body: RepoBranchBody,
 
 @router.post("/{org_id}/repos/{repo_key:path}/transfer",
              operation_id="org_repos_transfer", summary="Transfer organization repository")
+@audited
 def transfer_repo(org_id: str, repo_key: str, body: TransferRepoBody,
                   user: dict = Depends(require_no_session_token)):
     _require_team_org(org_id)
@@ -777,7 +737,7 @@ def transfer_repo(org_id: str, repo_key: str, body: TransferRepoBody,
         from src.domains.mgmt import org_analysis
 
         org_analysis.ensure_analysis_automation(target_org_id, actor_id=user["id"])
-    except Exception as ensure_exc:  # noqa: BLE001
+    except Exception as ensure_exc:
         from src.kernel.config import log as _log
 
         _log.warning(f"org analysis automation ensure failed org={target_org_id}: {ensure_exc}")
@@ -786,6 +746,7 @@ def transfer_repo(org_id: str, repo_key: str, body: TransferRepoBody,
 
 @router.delete("/{org_id}/repos/{repo_key:path}",
                operation_id="org_repos_unbind", summary="Unlink organization repository")
+@audited
 def unbind_repo(org_id: str, repo_key: str,
                 body: ConfirmBody | None = Body(default=None),
                 confirm: bool = False,
@@ -818,7 +779,6 @@ def unbind_repo(org_id: str, repo_key: str,
     return {"ok": True, "repo_key": normalized, "org_id": ""}
 
 
-# ===== 组织仓库地图（MD-first） =====
 
 @router.get("/{org_id}/repo-map", operation_id="org_repo_map_list",
             summary="List organization repository map")
@@ -832,6 +792,7 @@ def list_org_repo_map(org_id: str, user: dict = Depends(require_org_api_user)):
 
 @router.post("/{org_id}/repo-map/analyze", operation_id="org_repo_map_analyze_all",
              summary="Analyze all organization repositories")
+@audited
 def analyze_org_repo_map(org_id: str, user: dict = Depends(require_no_session_token)):
     org = _require_team_org(org_id)
     _require_admin(user["id"], org_id)
@@ -874,6 +835,7 @@ def get_org_repo_map_summary(org_id: str, user: dict = Depends(require_org_api_u
 
 @router.post("/{org_id}/repo-map/sync", operation_id="org_repo_map_sync",
              summary="Ensure repository map documents exist in the org repository")
+@audited
 def sync_org_repo_map(org_id: str, user: dict = Depends(require_org_api_user)):
     _require_member(user["id"], org_id)
     _require_team_org(org_id)
@@ -907,6 +869,7 @@ def get_org_repo_map(org_id: str, repo_key: str, user: dict = Depends(require_or
 @router.post("/{org_id}/repo-map/{repo_key:path}/analyze",
              operation_id="org_repo_map_analyze_one",
              summary="Analyze one organization repository")
+@audited
 def analyze_one_org_repo_map(org_id: str, repo_key: str,
                              user: dict = Depends(require_no_session_token)):
     org = _require_team_org(org_id)

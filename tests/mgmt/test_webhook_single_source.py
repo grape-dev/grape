@@ -1,4 +1,3 @@
-"""Issue #5993：webhook 分派/鉴权形态单一来源守卫（防调用方再写平台分支）。"""
 from __future__ import annotations
 
 
@@ -13,6 +12,8 @@ def test_webhook_family_registry_is_single_source():
 
 
 def test_setup_kwargs_derive_from_dialect_not_provider_name():
+    import pytest
+
     from src.domains.mgmt.user import repo_manager as rm
 
     gh = rm._setup_kwargs_fn("github_web")
@@ -20,4 +21,7 @@ def test_setup_kwargs_derive_from_dialect_not_provider_name():
     assert gh("secret", "tok", True) == {"webhook_secret": "secret"}
     assert gh("secret", "tok", False) == {}
     assert v5("secret", "tok", True) == {"webhook_password": "secret"}
-    assert v5("secret", "tok", False) == {"webhook_password": "tok"}
+    with pytest.raises(RuntimeError, match="secret 为空"):
+        v5("", "tok", False)
+    with pytest.raises(RuntimeError, match="secret 为空"):
+        v5("", "tok", True)

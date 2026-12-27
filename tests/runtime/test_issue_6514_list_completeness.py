@@ -1,12 +1,3 @@
-"""Issue #6514：issues list / mine 出口 number 与 state 恒非 null。
-
-覆盖：
-- 合成卡（issue_number=0）以持久化卡片主键派生稳定引用 `synthetic:<kind>:<id>`，
-  真实卡保留平台原生编号；
-- state 恒有值（真实卡 open/closed，合成卡 synthetic）；
-- 编号不可用于真实查重/关联时 incomplete=true，供 CLI 告警；
-- 列表端点不覆盖 _query_tasks 已回填的合成 number。
-"""
 import os
 import sys
 
@@ -14,7 +5,7 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.api import issues_center as ic
+from src.domains.runtime import issues_center as ic
 from src.kernel.issue_ident import synthetic_card_ref
 from src.kernel.session_manager import db, db_lock
 

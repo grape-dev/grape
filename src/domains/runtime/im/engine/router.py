@@ -144,7 +144,6 @@ class Router:
             self._dedup.mark(inst.installation_id, msg)
             return None
 
-            # P1：MediaWorkQueue.enqueue 非阻塞入队，VLM 理解在 worker 侧异步执行
         binding = self._bindings.get(inst.installation_id, binding_key(msg.source))
         route = resolve_route(inst, binding, self._explicit_agent(msg))
 
@@ -155,8 +154,8 @@ class Router:
                 enqueue(inst.installation_id, session.binding_key, msg.media_refs)
             self.calls.append(("media_enqueued", msg.event_id))
 
-        await self._append_message(session, msg)
-        self._dedup.mark(inst.installation_id, msg)
+        persisted = await self._append_message(session, msg)
+        self._dedup.mark(inst.installation_id, msg, persisted=persisted is True)
 
         command = self._parse_command(msg.command_text or msg.text)
         if command is not None:

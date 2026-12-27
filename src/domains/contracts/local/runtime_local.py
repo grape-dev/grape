@@ -1,27 +1,33 @@
-"""RuntimeService LocalProvider — 同实例跨 schema SQL 实现（Issue #699 Phase 5）.
-
-设计依据：docs/weekly-09/grape-unified-implementation-design.md §7.4.
-
-同实例模式：直接查 grape_runtime schema（SQLite 用 rt_ 前缀）。
-表名通过 t_runtime() 映射，在 GRAPE_SCHEMA_MODE 未启用时返回裸表名（存量零回归）。
-"""
 from __future__ import annotations
 
 import json
 from typing import Any
 
 from src.kernel import db_registry, session_manager
-from src.kernel.issue_ident import native_issue_number  # Issue #3055
+from src.kernel.issue_ident import native_issue_number
 from src.kernel.db import t_runtime
 from src.domains.contracts.runtime_service import RuntimeService
 
 
+def derive_install_reason_code(reason: Any) -> str:
+    text = str(reason or "").strip().lower()
+    if not text:
+        return ""
+    if any(k in text for k in ("cli not found", "not found in path", "engine not installed", "not installed", "missing")):
+        return "cli_missing"
+    if any(k in text for k in ("permission", "denied", "forbidden")):
+        return "permission_denied"
+    if any(k in text for k in ("timeout", "timed out")):
+        return "probe_timeout"
+    if any(k in text for k in ("probe", "failed", "error", "unavailable")):
+        return "probe_failed"
+    return "unavailable"
+
+
 class RuntimeServiceLocal(RuntimeService):
-    """同实例模式：直接查 grape_runtime schema（SQLite 用 rt_ 前缀）。"""
 
     @property
     def _own_dsn(self) -> bool:
-        """runtime 是否走自己的 DSN（lib 模式）。"""
         return db_registry.uses_own_dsn("runtime")
 
     @property
@@ -33,11 +39,9 @@ class RuntimeServiceLocal(RuntimeService):
         return db_registry.domain_lock("runtime") if self._own_dsn else session_manager.db_lock
 
     def _t(self, name: str) -> str:
-        """表名：自有 DSN → 裸名；跨 schema 复用进程库 → t_runtime(name)。"""
         return name if self._own_dsn else t_runtime(name)
 
     def get_events(self, repo_key: str, limit: int = 50) -> list:
-        """A 用户面事件列表——返回 events 行列表。"""
         with self._lock:
             c = self._db.cursor()
             c.execute(
@@ -55,7 +59,6 @@ class RuntimeServiceLocal(RuntimeService):
             return [dict(zip(cols, r)) for r in rows] if cols else [dict(r) for r in rows]
 
     def get_event_detail(self, seq: int) -> dict:
-        """A 事件详情。"""
         with self._lock:
             c = self._db.cursor()
             c.execute(
@@ -69,7 +72,6 @@ class RuntimeServiceLocal(RuntimeService):
             return dict(zip(cols, row)) if cols else dict(row)
 
     def get_tasks(self, repo_key: str, limit: int = 50) -> list:
-        """A 任务列表——返回 agent_tasks 行列表。"""
         with self._lock:
             c = self._db.cursor()
             c.execute(
@@ -87,7 +89,6 @@ class RuntimeServiceLocal(RuntimeService):
             return [dict(zip(cols, r)) for r in rows] if cols else [dict(r) for r in rows]
 
     def get_task_messages(self, task_id: str, after_id: int = 0) -> list:
-        """A SSE 流——返回 task_messages 增量行列表。"""
         with self._lock:
             c = self._db.cursor()
             c.execute(
@@ -104,23 +105,27 @@ class RuntimeServiceLocal(RuntimeService):
             return [dict(zip(cols, r)) for r in rows] if cols else [dict(r) for r in rows]
 
     def get_runtimes(self) -> list:
-        """A 引擎列表——返回 agent_runtimes 行列表。"""
         with self._lock:
             c = self._db.cursor()
             c.execute(
                 f"SELECT id, credential_id, name, display_name, provider, "
                 f"installed, cli_path, version, healthy, status, "
-                f"last_seen_at, scope, owner_id "
+                f"last_seen_at, scope, owner_id, backend_reason "
                 f"FROM {self._t('agent_runtimes')} ORDER BY id"
             )
             rows = c.fetchall()
             if not rows:
                 return []
             cols = [d[0] for d in c.description] if c.description else []
-            return [dict(zip(cols, r)) for r in rows] if cols else [dict(r) for r in rows]
+            out = [dict(zip(cols, r)) for r in rows] if cols else [dict(r) for r in rows]
+            from src.domains.runtime.public import derive_install_state
+            for row in out:
+                row["install_state"] = derive_install_state(row.get("installed"))
+                row["reason"] = row.get("backend_reason") or ""
+                row["reason_code"] = derive_install_reason_code(row["reason"])
+            return out
 
     def get_issue_state(self, repo_key: str, issue_number: int) -> dict:
-        """A Issue 阶段状态——返回 issue_state 当前行。"""
         issue_id = f"#{issue_number}" if not str(issue_number).startswith("#") else str(issue_number)
         with self._lock:
             c = self._db.cursor()
@@ -166,7 +171,6 @@ class RuntimeServiceLocal(RuntimeService):
         return _f(repo_keys, agent_type, seq, keyword=keyword, page_size=page_size)
 
     def get_credential_health_rows(self) -> list:
-        """复用 runtime public 的具名查询（不复制 SQL）。"""
         from src.domains.runtime.public import credential_health_rows_any
         return [list(r) for r in credential_health_rows_any()]
 
@@ -175,11 +179,6 @@ class RuntimeServiceLocal(RuntimeService):
         return int(inflight_task_count_any(repo_keys))
 
     def get_issue_card(self, repo_key: str, issue_number: "int | str") -> dict:
-        """A Issue 卡片状态——复用 runtime public 的 issue_card_row 具名查询。
-
-        不自己拼 SQL：字段顺序与过滤条件都在 owner 域里定义，这里只做形状归一，
-        保证 Local 与 Remote 两条路径返回同一结构。
-        """
         from src.domains.runtime.public import read_one_any
         _num = native_issue_number(issue_number)
         row = read_one_any("issue_card_row", (repo_key, _num))
@@ -192,11 +191,6 @@ class RuntimeServiceLocal(RuntimeService):
                 "allow_scene_override": row[9] or 0}
 
     def update_issue_state(self, repo_key: str, issue_number: int, patch: dict) -> Any:
-        """A 用户操作推进 Issue 状态。
-
-        Args:
-            patch: {"stage": "coding", "owner_agent": "coding", ...}
-        """
         issue_id = f"#{issue_number}" if not str(issue_number).startswith("#") else str(issue_number)
         with self._lock:
             c = self._db.cursor()
@@ -220,7 +214,6 @@ class RuntimeServiceLocal(RuntimeService):
             return {"ok": True, "repo_key": repo_key, "issue_id": issue_id}
 
     def get_chat_conversations(self, repo_key: str, limit: int = 50) -> list:
-        """A 用户面聊天对话列表（v2.2：chat 表归运行域，Mgmt 经本接口读）。"""
         with self._lock:
             c = self._db.cursor()
             if repo_key:
@@ -248,7 +241,6 @@ class RuntimeServiceLocal(RuntimeService):
             return [dict(zip(cols, r)) for r in rows] if cols else [dict(r) for r in rows]
 
     def get_chat_messages(self, conv_id: str, limit: int = 100, before: int = 0) -> list:
-        """A 用户面聊天消息分页（Mgmt SSE 流/历史展示）。"""
         with self._lock:
             c = self._db.cursor()
             if before > 0:
@@ -276,7 +268,6 @@ class RuntimeServiceLocal(RuntimeService):
             return [dict(zip(cols, r)) for r in rows] if cols else [dict(r) for r in rows]
 
 
-    # ---- P2 服务接口补齐（N1/N2/N3/N4/N5/N11/N12） ----
 
     @staticmethod
     def _skill_row(row, cols) -> dict:
@@ -329,7 +320,7 @@ class RuntimeServiceLocal(RuntimeService):
                 storage = get_storage()
                 if storage is not None:
                     out["content_url"] = storage.temporary_url(key, 300)
-            except Exception:  # noqa: BLE001 - 存储不可用不等于接口失败
+            except Exception:
                 out["content_url"] = ""
         return out
 
@@ -414,10 +405,8 @@ class RuntimeServiceLocal(RuntimeService):
                               "failed": by_status.get("failed", 0),
                               "completion_rate": round(done / total, 4) if total else 0.0}}
 
-    # ---- Issue #3097：占位账号业务数据判定 / 引擎引用对账 ----
 
     def user_business_table_counts(self, user_id) -> dict:
-        """N14 本域业务数据按表计数；缺表/不可读 → count=None（不抛，语义交调用方）。"""
         out: dict[str, dict] = {}
         for table in ("agent_tasks", "chat_agent_session", "chat_conversations", "issue"):
             try:
@@ -426,7 +415,7 @@ class RuntimeServiceLocal(RuntimeService):
                     c.execute(f"SELECT COUNT(*) FROM {self._t(table)} WHERE user_id=?", (user_id,))
                     row = c.fetchone()
                 out[table] = {"count": int(row[0] or 0) if row else 0}
-            except Exception as exc:  # noqa: BLE001  # 缺表/不可读：交给调用方按定稿语义处理
+            except Exception as exc:
                 code = ""
                 args = getattr(exc, "args", ())
                 if args and isinstance(args[0], int):
@@ -443,12 +432,10 @@ class RuntimeServiceLocal(RuntimeService):
 
     def reconcile_engine_references(self, runtime_ids: list, keep_id: int = 0,
                                     reason: str = "") -> dict:
-        """N15 引用对账（本域写；判定/SQL 在 engine.refs_reconcile）。"""
         from src.domains.runtime.public import reconcile_engine_references as _apply
         return _apply(list(runtime_ids or []), keep_id, reason=reason)
 
     def transfer_user_business_data(self, from_user_id, to_user_id) -> dict:
-        """N16 本域业务数据归属转移（幂等 UPDATE；失败抛异常）。"""
         done: dict[str, int] = {}
         with self._lock:
             c = self._db.cursor()

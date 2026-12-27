@@ -3,20 +3,17 @@ from __future__ import annotations
 import re
 
 from src.kernel.config import log
+from src.kernel.repo_key import normalize_scheme
 
 _DEFAULT_CLONE_AUTH = "x_access_token"
 
-#: 鉴权形态 → 缺省用户名（卡未声明 `bot_username` 时使用）。
-#: basic_password 不在此表：它要求真实账号名，必须由卡/仓库归属派生（见 clone_username）。
 _USERNAME_BY_SCHEME = {
     "x_access_token": "x-access-token",
     "oauth2": "oauth2",
 }
 
-#: 用户名派生告警去重（每个 provider 一次，避免每任务刷屏）。
 _warned_providers: set = set()
 
-#: 平台 token 键缺失、回落 gitcode 键的告警去重（每 repo_key 一次）。
 _warned_legacy_env: set = set()
 
 
@@ -49,6 +46,12 @@ def _card(provider: str):
     from src.domains.runtime.vcs.platform_card import get_platform_card
 
     return get_platform_card(provider or "")
+
+
+def clone_scheme(provider: str) -> str:
+    card = _card(provider)
+    return normalize_scheme(
+        getattr(card, "scheme", "") if card is not None else "", "https")
 
 
 def clone_host(provider: str) -> str:
@@ -108,7 +111,19 @@ def clone_url(repo_key: str) -> str:
     if not owner or not repo:
         raise CloneEndpointError(provider or "?", f"repo_key 无法解析: {repo_key!r}",
                                  code="repo_key_invalid")
-    return f"https://{clone_host(provider)}/{owner}/{repo}.git"
+    return f"{clone_scheme(provider)}://{clone_host(provider)}/{owner}/{repo}.git"
+
+
+def bootstrap_clone_command(repo_key: str, *, depth: int = 0, dest: str = ".",
+                            url: str = "") -> str:
+    target = str(url or "").strip()
+    if not target:
+        try:
+            target = clone_url(repo_key)
+        except CloneEndpointError:
+            return ""
+    depth_flag = f"--depth {int(depth)} " if depth else ""
+    return f"grape git clone {depth_flag}{target} {dest}".strip()
 
 
 def proxy_clone_url(repo_key: str, base_url: str) -> str:
@@ -124,6 +139,17 @@ def proxy_clone_url(repo_key: str, base_url: str) -> str:
     return f"{_base}/api/git-proxy/{owner}/{repo}.git"
 
 
+def resolve_clone_url(repo_key: str, proxy_base: str = "") -> str:
+    _base = str(proxy_base or "").strip()
+    if _base:
+        try:
+            return proxy_clone_url(repo_key, _base)
+        except Exception as exc:
+            log.warning(f"clone_endpoint: proxy clone url resolve failed "
+                        f"({repo_key}): {exc}")
+    return clone_url(repo_key)
+
+
 def clone_params(repo_key: str, token: str = "") -> dict:
     from src.kernel.repo_key import parse_repo_key
 
@@ -136,7 +162,7 @@ def clone_params(repo_key: str, token: str = "") -> dict:
         "provider": provider,
         "owner": owner,
         "repo": repo,
-        "clone_url": f"https://{clone_host(provider)}/{owner}/{repo}.git",
+        "clone_url": f"{clone_scheme(provider)}://{clone_host(provider)}/{owner}/{repo}.git",
         "clone_auth": clone_auth(provider),
         "username": username,
         "username_source": username_source,
@@ -149,16 +175,13 @@ def bot_token_env_name(repo_key: str) -> str:
     card = _card(provider)
     name = ""
     if card is not None:
-        # 卡字段 token_env 优先；PlatformCard.token_env_name 是**方法**（不是属性），
-        # 直接 getattr 会拿到 bound method（写死 .strip() 会 AttributeError）——
-        # 这里两种形态都吃，且方法异常不让 token 键派生整体失败。
         name = str(getattr(card, "token_env", "") or "").strip()
         if not name:
             _ten = getattr(card, "token_env_name", "")
             if callable(_ten):
                 try:
                     _ten = _ten()
-                except Exception:  # noqa: BLE001
+                except Exception:
                     _ten = ""
             name = str(_ten or "").strip()
     return name or f"BOT_{provider.upper()}_TOKEN"
@@ -171,10 +194,6 @@ def bot_token_from_env(env: dict, repo_key: str) -> str:
     if value:
         return value
     if name != "BOT_GITCODE_TOKEN":
-        # 旧 worker / 旧派发载荷只写 gitcode 键：仍取一次，避免升级期断链。
-        # 但这条回落有跨平台错用风险（多平台混跑进程里，gitee 仓会拿到 gitcode 的
-        # bot token → 上游 403 且看着像凭据配错），所以要留一条可检索的告警
-        # （QA 第 6 轮 Informational 3b）。
         legacy = str(env.get("BOT_GITCODE_TOKEN") or "")
         if legacy:
             _rk = str(repo_key or "")
@@ -188,17 +207,19 @@ def bot_token_from_env(env: dict, repo_key: str) -> str:
     return ""
 
 
-# ── VCS token 环境变量：通用判定（2026-11-22）────────────────────────────────
-# 背景：执行器（hermes ACP）的 env 转发白名单与日志脱敏列表曾把平台写死成
-# gitcode/github 两个键。后加 gitee/gitlab 后，密钥能派生、能注入，却在转发时被
-# 裁掉（沙箱里取不到 token → push 401），脱敏时也被漏掉（token 会落进日志）。
-# 这里提供单一判定源：任何 BOT_<PROVIDER>_TOKEN / USER_<PROVIDER>_TOKEN 都算
-# VCS 凭据，新增平台无需再改任何名单。
 _VCS_TOKEN_ENV_RE = re.compile(r"^(?:BOT|USER)_(?:[A-Z0-9]+_)*TOKEN$")
 
 
 def is_vcs_token_env(name: str) -> bool:
     return bool(_VCS_TOKEN_ENV_RE.match(str(name or "")))
+
+
+_ASKPASS_BOT_TOKEN_ENV = "GIT_BOT_TOKEN"
+
+
+def is_long_lived_vcs_token_env(name: str) -> bool:
+    _n = str(name or "")
+    return _n == _ASKPASS_BOT_TOKEN_ENV or is_vcs_token_env(_n)
 
 
 def vcs_token_env_names(repo_key: str) -> tuple[str, str]:

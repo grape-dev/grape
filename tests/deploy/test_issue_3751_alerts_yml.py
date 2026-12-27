@@ -1,9 +1,3 @@
-"""Issue #3751：`deploy/alerts.yml` 的 GrapeRuntimeCredentialRejectByReason 与代码侧口径一致性。
-
-两条告警通道必须同语义：应用内按 (指纹, IP) 每维一条事件（`alerts.SEED_RULES`），
-Prometheus 侧按 reason 粗粒度速率（低基数）。反向也钉死：种子规则的 `seed_source`
-必须在 alerts.yml 里真实存在（可追溯）。
-"""
 import os
 import sys
 

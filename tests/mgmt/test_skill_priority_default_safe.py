@@ -1,17 +1,3 @@
-"""技能按名解析的「默认安全」口径（allow_user 默认 False）回归看护。
-
-背景：resolve_skill_id 曾是 user → repo → official（Issue #367 个人优先）且默认
-allow_user=True。同名个人档存在时，仓库级场景的按名解析会被静默绑到某人的个人
-副本（改仓库版不生效）——危险失败。Issue #3789/#4040 之后所有场景通道显式传
-False，但「默认开着」等于给新调用点留了坑：谁忘了传，bug 就复活。
-
-本套件钉住三条：
-  1. 默认（不传 allow_user）名字解析只认 repo → official，个人档不参与；
-  2. 个人上下文（chat 会话、用户自助查自己技能）必须显式 allow_user=True 才恢复
-     个人优先——行为级用例 + AST 调用点门禁同时看护；
-  3. 展示层（src/api/skill_display.py）与派发层同口径：默认不为节点显示个人档
-     的 display_name，避免「执行绑 repo 档、列表显示个人档名字」。
-"""
 import ast
 import os
 import sys
@@ -24,7 +10,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 REPO_KEY = "gitcode:prio/repo"
 UID = "prio-uid-1"
 PERSONAL_CTX_FILES = {
-    # 个人上下文：显式 allow_user=True 是设计语义，允许（且必须）出现
     "src/kernel/session_manager.py",
     "src/domains/mgmt/routes/skills.py",
 }
@@ -38,7 +23,6 @@ def _iter_py(root):
 
 
 def _call_kwargs(path):
-    """返回 [(func_name, lineno, kwarg_names)]，只取直接调用。"""
     with open(path, encoding="utf-8") as f:
         tree = ast.parse(f.read(), filename=path)
     out = []
@@ -58,7 +42,6 @@ def _call_kwargs(path):
 
 
 class TestCallSiteGuard:
-    """AST 门禁：带了 user_id 的解析调用必须显式声明 allow_user。"""
 
     RESOLVERS: ClassVar[frozenset[str]] = frozenset({
         "resolve_skill_id",
@@ -83,7 +66,6 @@ class TestCallSiteGuard:
             + "\n".join(offenders))
 
     def test_personal_context_sites_pass_true(self):
-        """个人上下文两处必须显式 allow_user=True（否则个人优先语义丢失）。"""
         repo = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
         for rel in sorted(PERSONAL_CTX_FILES):
             hits = [kws for name, _ln, kws in _call_kwargs(os.path.join(repo, rel))
@@ -142,9 +124,7 @@ class TestResolveDefaultSafe:
     def test_personal_only_name_not_resolved_by_default(self, clean_skills):
         from src.domains.mgmt.user import db as udb
         _seed_skill(self.SN, "个人", "user", UID)
-        # 共享通道（场景/自动化/门禁）：默认不认个人档 → 解析不到
         assert udb.resolve_skill_id(self.SN, repo_key=REPO_KEY, user_id=UID) == 0
-        # 个人上下文：显式开启才命中
         assert udb.resolve_skill_id(self.SN, repo_key=REPO_KEY, user_id=UID,
                                     allow_user=True)
 
@@ -158,7 +138,6 @@ class TestDisplayParityWithDispatch:
         _seed_skill(self.SN, "仓库-名", "repo", REPO_KEY)
         _seed_skill(self.SN, "个人-名", "user", UID)
         assert build_skill_display_map(REPO_KEY, UID)[self.SN] == "仓库-名"
-        # 个人上下文显式开启 → 个人档显示名
         assert build_skill_display_map(REPO_KEY, UID, allow_user=True)[self.SN] == "个人-名"
 
     def test_display_name_without_skill_id_follows_dispatch(self, clean_skills):
@@ -172,7 +151,6 @@ class TestDisplayParityWithDispatch:
             self.SN, repo_key=REPO_KEY, user_id=UID, allow_user=True) == "个人-名"
 
 class TestTaskAllowUserDefaultSafe:
-    """任务落库口径的缺省值同样默认安全（缺列/无值 → 只认 repo→official）。"""
 
     def test_missing_task_or_column_defaults_false(self):
         from src.domains.runtime.engine.service import task_skill_allow_user

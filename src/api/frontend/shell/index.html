@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="zh-CN" data-page-title="title_login">
 <head>
 <meta charset="UTF-8">
@@ -7,12 +7,14 @@
 <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png">
 <link rel="icon" type="image/png" sizes="48x48" href="/static/favicon-48.png">
 <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon-180.png">
-<link rel="stylesheet" href="/static-vue/assets/css/tokens.css?v=3">
-<link rel="stylesheet" href="/static-vue/assets/css/app.css?v=13">
+<link rel="stylesheet" href="/static-vue/assets/css/tokens.css?v=10">
+<link rel="stylesheet" href="/static-vue/assets/css/app.css?v=27">
 <!-- view 级样式合并产物：阻塞加载，避免首帧无样式（见 vite closeBundle）-->
-<link rel="stylesheet" href="/static-vue/assets/viewcss/all-views.css?v=210">
+<link rel="stylesheet" href="/static-vue/assets/viewcss/all-views.css?v=491">
 <link rel="stylesheet" href="/static-vue/assets/css/auth.css?v=1">
 <link rel="stylesheet" href="/static-vue/vendor/select2.min.css?v=1">
+<link rel="stylesheet" href="/static/workbench.css?v=49">
+<link rel="stylesheet" href="/static/workbench-views.css?v=176">
 <script>
 // Early theme application — prevents flash of unstyled content (FOUC).
 // Reads localStorage 'grapeTheme' before DOM renders. Default: Liquid Glass (apple).
@@ -22,9 +24,82 @@
 (function(){var p=new URLSearchParams(location.search);if(localStorage.getItem('token')||p.get('token')||p.get('exchange_code'))document.documentElement.setAttribute('data-logged-in','1');})();
 // Early i18n loading — hide [data-i18n] elements until i18n.js applies translations.
 // Only for non-zh users (zh fallback text in HTML is already correct).
-(function(){var lang=localStorage.getItem('grapeLang')||((location.pathname.indexOf('/en')===0)?'en':'zh');if(lang!='zh')document.documentElement.classList.add('i18n-loading');window.__I18N_CACHE_VER__='191';})();
+(function(){var lang=localStorage.getItem('grapeLang')||((location.pathname.indexOf('/en')===0)?'en':'zh');if(lang!='zh')document.documentElement.classList.add('i18n-loading');window.__I18N_CACHE_VER__='296';})();
 // i18n 加载超时兜底：5 秒后强制移除隐藏状态
 setTimeout(function(){document.documentElement.classList.remove('i18n-loading');},5000);
+</script>
+<script>
+(function () {
+  try {
+    if (!window.__bootErrors) window.__bootErrors = [];
+    var _bootRec = function (info) {
+      try {
+        if (!info || typeof info !== 'object') return;
+        window.__bootErrors.push({
+          type: info.type || 'error',
+          source: info.source || '',
+          message: info.message || '',
+          ts: new Date().getTime()
+        });
+        console.error('[boot-error] 启动异常登记（type=' + (info.type || 'error') + ' source=' + (info.source || 'unknown') + '）：' + (info.message || '(no message)'));
+      } catch (e) {}
+    };
+    var BOOT_CRITICAL_SRC = /(^|\/)(i18n|browser-check|faro|api|pwd-blocklist|worker-name|deeplink|platform-icons|repo-search|app|auto-recovery|host-status)\.js(\?|$)/;
+    var _isBootCritical = function (src) {
+      try { return !!src && BOOT_CRITICAL_SRC.test(String(src)); } catch (e) { return false; }
+    };
+    window.addEventListener('error', function (ev) {
+      try {
+        if (!ev) return;
+        var t = ev.target;
+        if (t && t !== window && (t.src || t.href)) {
+          if (t.__bootErrCounted) return;
+          if (String(t.tagName || '').toLowerCase() !== 'script') return;
+          if (!_isBootCritical(t.src)) return;
+          t.__bootErrCounted = true;
+          _bootRec({ type: 'script', source: (t.src || ''), message: '启动关键脚本加载失败：' + (t.src || '') });
+          return;
+        }
+        var msg = (ev.message || (ev.error && ev.error.message) || 'unknown error');
+        _bootRec({ type: 'error', source: (ev.filename || 'inline'), message: msg });
+      } catch (e) {}
+    }, true);
+    window.addEventListener('unhandledrejection', function (ev) {
+      try {
+        var r = (ev && (ev.reason || (ev.promise && ev.promise.reason))) || null;
+        _bootRec({
+          type: 'unhandledrejection',
+          source: 'promise',
+          message: (r && (r.message || String(r))) || 'unhandled rejection'
+        });
+      } catch (e) {}
+    });
+  } catch (e) {}
+})();
+window.app = window.app || (function () {
+  function _hashNav(view, param) {
+    try {
+      var h = '#' + view + (param !== undefined && param !== null ? '/' + encodeURIComponent(param) : '');
+      if (window.location.hash !== h) window.location.hash = h;
+    } catch (e) {}
+  }
+  return {
+    nav: _hashNav,
+    goToRepos: function () { _hashNav('repos'); },
+    toggleSidebar: function () {},
+    toggleRepoPicker: function () {},
+    _toggleUserMenu: function () {},
+    _toggleOrgDropdown: function () {},
+    _toggleTbUserMenu: function () {},
+    clearSidebarRepoSearch: function () {},
+    switchRepo: function () {},
+    pickSidebarRepo: function () {},
+    filterSidebarRepos: function () {},
+    closeHelp: function () {},
+    openHelpNewTab: function () {},
+    toggleHelpFullscreen: function () {}
+  };
+})();
 </script>
 <style>
 /* Default: show login overlay, hide workbench (sidebar+mainView) */
@@ -49,63 +124,106 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 </style>
 <script src="/static/js/i18n.js?v=20261120-5" defer></script>
 <style>
-/* Issue #5269：工作区仓库选择改为「选择引擎」同款弹层——搜索框内嵌、来源标签多选、
-   平台分组列表。主色/背景/边框/文字走 tokens.css 主题令牌（default/apple/dark 自动适配）；
-   阴影与强调底反白字沿用既有弹层（sbUserMenu / 选择引擎）同款字面量，tokens.css 暂无
-   shadow / on-accent 令牌（架构守护 D2 观察项，不判违规）。原生 <select id="repoSelect">
-   仅作为状态/兼容存储隐藏保留（app.js 多处读 options）。 */
+/* Issue #5269：工作区仓库选择弹层沿用项目切换菜单外观——搜索框内嵌、来源标签单行筛选、
+   平台图标列表。主色/背景/边框/文字走 tokens.css 主题令牌（default/apple/dark 自动适配）；
+   阴影沿用工作台浮层字面量，tokens.css 暂无对应令牌（架构守护 D2 观察项，不判违规）。
+   原生 <select id="repoSelect"> 仅作为状态/兼容存储隐藏保留（app.js 多处读 options）。 */
 .sb-sel{position:relative}
 .sb-sel .sb-reposelect{position:absolute;width:1px;height:1px;padding:0;margin:0;border:0;
   opacity:0;pointer-events:none;clip:rect(0 0 0 0);clip-path:inset(50%);overflow:hidden}
 .sb-sel .sb-repopick-trigger{width:100%;display:flex;align-items:center;justify-content:space-between;
-  gap:6px;padding:9px 12px;border:1px solid var(--b);border-radius:10px;background:var(--c);
-  color:var(--t);font:inherit;font-size:12px;font-weight:500;line-height:1.4;cursor:pointer;
-  outline:none;transition:border-color .15s ease,box-shadow .15s ease}
-.sb-sel .sb-repopick-trigger:hover{border-color:var(--a)}
+  gap:8px;min-height:40px;padding:0 10px;border:1px solid transparent;border-radius:10px;
+  background:transparent;color:var(--t);font:inherit;font-size:13px;font-weight:600;line-height:1.4;
+  cursor:pointer;outline:none;transition:background .15s ease,border-color .15s ease,box-shadow .15s ease}
+.sb-sel .sb-repopick-trigger:hover{background:var(--wb-hover,var(--hover-row));border-color:transparent}
 .sb-sel .sb-repopick-trigger:focus-visible{border-color:var(--a);box-shadow:0 0 0 3px var(--hover-accent)}
-.sb-sel .sb-repopick-label{overflow-wrap:anywhere;word-break:break-word;white-space:normal;min-width:0;flex:1;text-align:left}
+.sb-sel .sb-repopick-label{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  min-width:0;flex:1;text-align:left}
 .sb-sel .sb-repopick-label.is-placeholder{color:var(--t3)}
-.sb-sel .sb-repopick-caret{color:var(--t3);font-size:10px;flex-shrink:0}
+.sb-sel .sb-repopick-icon{display:inline-flex;align-items:center;flex-shrink:0;color:var(--t2)}
+.sb-sel .sb-repopick-caret{width:14px;height:14px;flex-shrink:0;color:var(--t3);fill:none;
+  stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 /* 弹层尺寸单一来源（架构守护 B2/C1）：CSS 变量是唯一出处，JS 通过
-   getComputedStyle 读取，不再各自写 70vh / 420px 两套上限。
-   420px = 搜索区+来源区约 110px + 约 8 条仓库（含分组标题）；360px 保证
-   40 字符 owner/repo 在列表项完整可读；8px = 视口安全边；6px = 与触发器的绑定间隙。 */
-.sb-repopanel{--rp-max-h:420px;--rp-min-w:360px;--rp-edge:8px;--rp-gap:6px;
+   getComputedStyle 读取，不再各自写 70vh / 460px 两套上限。
+   宽度至少 280px，与项目切换菜单一致；更宽的触发器仍按触发器宽度对齐。
+   460px = 搜索区 + 来源区 + 约 8 条仓库；8px = 视口安全边；8px = 与触发器的绑定间隙。
+   浅色/深色的取值差异收在每个面板自己的 --rp-* 变量里，其余规则只引用变量。 */
+.sb-repopanel{--rp-max-h:460px;--rp-min-w:280px;--rp-edge:8px;--rp-gap:8px;
+  --rp-fg:#1d1d1f;--rp-line:#e7e7e7;--rp-sel:#f0f5ff;--rp-hover:#f5f5f7;--rp-muted:#86868b;
+  --rp-blue:#0071e3;--rp-pin:#f0b429;
   position:fixed;z-index:10001;display:flex;flex-direction:column;max-height:var(--rp-max-h);
-  box-sizing:border-box;padding:8px;border:0.5px solid var(--b);border-radius:12px;
-  background:var(--c);color:var(--t);box-shadow:0 12px 32px rgba(0,0,0,.18);overflow:hidden}
+  box-sizing:border-box;padding:16px 12px 12px;border:1px solid var(--rp-line);border-radius:14px;background:var(--c);
+  color:var(--rp-fg);box-shadow:0 1px 2px rgba(0,0,0,.04),0 8px 24px -12px rgba(0,0,0,.18);overflow:hidden}
+[data-theme-mode="dark"] .sb-repopanel{--rp-fg:var(--t);--rp-line:var(--b);--rp-hover:var(--b);
+  --rp-muted:var(--t3);--rp-sel:rgba(10,132,255,.22);--rp-blue:var(--a);
+  box-shadow:0 1px 2px rgba(0,0,0,.34),0 8px 24px -12px rgba(0,0,0,.6)}
 .sb-repopanel[hidden]{display:none}
-.sb-repopanel .sb-reposearchwrap{position:relative;display:flex;align-items:center;margin-bottom:6px;flex-shrink:0}
-.sb-repopanel .sb-reposearch{width:100%;box-sizing:border-box;padding:7px 26px 7px 10px;
-  border:1px solid var(--b);border-radius:9px;background:var(--bg);color:var(--t);
-  font:inherit;font-size:12px;line-height:1.4;outline:none;-webkit-appearance:none;appearance:none;
-  transition:border-color .15s ease,box-shadow .15s ease}
-.sb-repopanel .sb-reposearch::placeholder{color:var(--t3);font-size:12px}
-.sb-repopanel .sb-reposearch:focus{border-color:var(--a);box-shadow:0 0 0 3px var(--hover-accent)}
+.sb-repopanel .sb-reposearchwrap{position:relative;display:flex;align-items:center;margin:0 0 8px;flex-shrink:0}
+.sb-reposearch-icon{position:absolute;left:9px;top:50%;transform:translateY(-50%);width:13px;height:13px;
+  color:var(--rp-muted);fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;pointer-events:none}
+.sb-reposearch{width:100%;box-sizing:border-box;height:32px;padding:0 30px 0 28px;
+  border:1px solid var(--rp-line);border-radius:8px;background:var(--c);color:var(--rp-fg);
+  font:inherit;font-size:12.5px;line-height:1.4;outline:none;-webkit-appearance:none;appearance:none;
+  transition:border-color .15s ease}
+.sb-repopanel .sb-reposearch::placeholder{color:var(--rp-muted);font-size:12.5px}
+.sb-repopanel .sb-reposearch:focus{background:var(--c);border-color:var(--rp-blue)}
 .sb-repopanel .sb-reposearch::-webkit-search-cancel-button{-webkit-appearance:none}
-.sb-repopanel .sb-reposearchclear{position:absolute;right:6px;top:50%;transform:translateY(-50%);
-  border:none;background:transparent;color:var(--t3);cursor:pointer;font-size:11px;padding:2px 4px}
-.sb-repochips{display:flex;flex-wrap:wrap;gap:6px;padding:2px 0 8px;margin-bottom:2px;
-  border-bottom:1px solid var(--b);flex-shrink:0}
+.sb-reposearchclear{position:absolute;right:5px;top:50%;transform:translateY(-50%);
+  width:22px;height:22px;padding:0;border:none;border-radius:6px;background:transparent;
+  color:var(--rp-muted);cursor:pointer;font-size:11px;line-height:22px;text-align:center}
+.sb-reposearchclear:hover{background:var(--rp-hover);color:var(--rp-fg)}
+.sb-repochips{display:flex;flex-wrap:nowrap;gap:6px;padding:0 0 2px;flex-shrink:0;
+  overflow-x:auto;scrollbar-width:none}
+.sb-repochips::-webkit-scrollbar{display:none}
 .sb-repochips[hidden]{display:none}
-.sb-repochip{display:inline-flex;align-items:center;gap:4px;padding:4px 10px;border-radius:999px;
-  border:1px solid var(--b);background:var(--bg);color:var(--t2);font:inherit;font-size:11px;
-  line-height:1.4;cursor:pointer;transition:border-color .15s ease,background .15s ease,color .15s ease}
-.sb-repochip:hover{border-color:var(--a);color:var(--a)}
-.sb-repochip.on{border-color:var(--a);background:var(--a);color:var(--on-accent)}
+.sb-repochip{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 10px;border-radius:999px;
+  flex:none;border:1px solid var(--rp-line);background:transparent;color:var(--rp-fg);font:inherit;font-size:12px;
+  font-weight:500;line-height:1;white-space:nowrap;cursor:pointer;
+  transition:border-color .15s ease,background .15s ease,color .15s ease}
+.sb-repochip:hover{border-color:var(--rp-muted)}
+/* 选中来源用实底反白：--wb-ink 浅色是近黑、深色是近白，配色随模式自动翻转；
+   平台图形是品牌色填充，实底时反白才看得见。 */
+.sb-repochip.on{border-color:var(--wb-ink);background:var(--wb-ink);color:var(--c)}
+.sb-repochip.on .sb-repochip-icon svg{filter:brightness(0) invert(1)}
+[data-theme-mode="dark"] .sb-repochip.on .sb-repochip-icon svg{filter:none}
 .sb-repochip-icon{display:inline-flex;align-items:center}
-.sb-repolist{overflow-y:auto;min-height:0;flex:1;padding-top:2px}
-.sb-repogroup{padding:6px 8px 2px;font-size:10px;font-weight:600;letter-spacing:.04em;
-  text-transform:uppercase;color:var(--t3)}
-.sb-repoopt{display:flex;align-items:flex-start;gap:6px;width:100%;padding:6px 8px;border:none;
-  border-radius:7px;background:transparent;color:var(--t);font:inherit;font-size:12px;
-  line-height:1.4;text-align:left;cursor:pointer;white-space:normal;overflow-wrap:anywhere;word-break:break-word}
-.sb-repoopt:hover{background:var(--hover-accent)}
-.sb-repoopt.is-selected{font-weight:600}
-.sb-repoopt-add{color:var(--a);font-weight:600}
-.sb-repoopt-icon{display:inline-flex;align-items:center;flex-shrink:0;color:var(--t2)}
-.sb-repoopt-text{overflow-wrap:anywhere;word-break:break-word;white-space:normal;min-width:0;flex:1}
-.sb-repoopt-empty{padding:10px 8px;font-size:11px;color:var(--t3)}
+.sb-repolist{overflow-y:auto;min-height:0;flex:1;padding:10px 0 0}
+.sb-repoopt-row{display:flex;align-items:center;gap:8px;margin:0 0 2px;padding:6px;border-radius:8px;
+  transition:background .15s ease}
+.sb-repoopt-row:last-child{margin-bottom:0}
+.sb-repoopt-row.is-selected{background:var(--rp-sel)}
+.sb-repoopt-row:hover:not(.is-selected){background:var(--rp-hover)}
+.sb-repoopt-row .sb-repoopt{display:flex;align-items:center;gap:8px;flex:1;min-width:0;padding:0;min-height:24px;
+  border:none;border-radius:8px;background:transparent;color:var(--rp-fg);font:inherit;font-size:12.5px;
+  line-height:1.4;text-align:left;cursor:pointer;white-space:normal}
+.sb-repoopt-row.is-selected .sb-repoopt{font-weight:600}
+.sb-repoopt-icon{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;width:16px;height:16px;
+  color:var(--rp-muted)}
+.sb-repoopt-icon svg{display:block}
+.sb-repoopt-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1}
+.sb-repoopt-open{flex-shrink:0;width:24px;height:24px;display:inline-flex;align-items:center;justify-content:center;
+  border-radius:6px;color:var(--rp-fg);text-decoration:none}
+.sb-repoopt-open:hover{background:rgba(0,0,0,.06);color:var(--rp-fg)}
+.sb-repoopt-open svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:2;
+  stroke-linecap:round;stroke-linejoin:round}
+.sb-repoopt-empty{padding:12px 6px;font-size:12px;color:var(--rp-muted)}
+.sb-repoopt-pin{flex-shrink:0;width:24px;height:24px;display:inline-flex;align-items:center;justify-content:center;
+  border:none;border-radius:6px;background:transparent;color:#c7c7cc;line-height:1;cursor:pointer}
+.sb-repoopt-pin svg{width:16px;height:16px;display:block;fill:none;stroke:currentColor;
+  stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.sb-repoopt-pin:hover{background:rgba(0,0,0,.06);color:var(--rp-pin)}
+.sb-repoopt-pin.on{color:var(--rp-pin)}
+.sb-repoopt-pin.on svg{width:18px;height:18px;fill:currentColor;stroke:none}
+[data-theme-mode="dark"] .sb-repoopt-open:hover,
+[data-theme-mode="dark"] .sb-repoopt-pin:hover,
+[data-theme-mode="dark"] .sb-repofoot-item:hover{background:var(--b)}
+.sb-repofoot{margin-top:8px;padding:8px 0 0;border-top:1px solid var(--rp-line);
+  display:flex;flex-direction:column;flex-shrink:0}
+.sb-repofoot-item{display:flex;align-items:center;gap:8px;height:32px;padding:0 6px;border:none;
+  border-radius:8px;background:transparent;color:var(--rp-blue);font:inherit;font-size:12.5px;
+  font-weight:500;text-align:left;cursor:pointer;transition:background .15s ease}
+.sb-repofoot-item svg{width:15px;height:15px;flex-shrink:0;fill:none;stroke:currentColor;
+  stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
 </style>
 </head>
 <body>
@@ -132,87 +250,114 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
 <div class="logo-s" style="cursor:pointer" onclick="window.open('/','_blank')" data-i18n-title="app.back_to_website" title="返回官网"><img class="sq" src="/static/img/grape-logo.jpg?v=1" alt="A"><h1>Grape</h1></div>
 <div class="tagline">AI Native DevOps</div>
 </div>
-<div style="padding:0 12px;margin-top:8px">
+<div class="wb-repo">
 <div style="display:flex;align-items:center;gap:6px;margin-bottom:4px">
   <span style="font-size:10px;color:var(--t3);text-transform:uppercase;letter-spacing:0.5px" data-i18n="app.nav.repos">仓库</span>
   <span id="repoOrgBadge" data-i18n="app.repo.org_project" style="display:none;align-items:center;gap:3px;padding:2px 7px;border-radius:999px;background:linear-gradient(135deg,#3168e0,#7b3cf2);color:#fff;font-size:9px;font-weight:700;letter-spacing:.2px;line-height:1.5;box-shadow:0 2px 8px rgba(49,104,224,.35);white-space:nowrap">组织项目</span>
 </div>
 <div class="sb-sel">
 <button id="repoPickerBtn" type="button" class="sb-repopick-trigger" aria-haspopup="dialog" aria-expanded="false" onclick="app.toggleRepoPicker(event)" data-i18n-title="app.repo.select" title="选择仓库">
+  <span id="repoPickerIcon" class="sb-repopick-icon" aria-hidden="true"><svg class="wb-icon" viewBox="0 0 24 24"><path d="m17 2 4 4-4 4M3 11v-1a4 4 0 0 1 4-4h14M7 22l-4-4 4-4m14-1v1a4 4 0 0 1-4 4H3"/></svg></span>
   <span id="repoPickerLabel" class="sb-repopick-label is-placeholder">选择仓库...</span>
-  <span class="sb-repopick-caret" aria-hidden="true">▾</span>
+  <svg class="sb-repopick-caret" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
 </button>
 <select id="repoSelect" class="sb-reposelect" tabindex="-1" aria-hidden="true" onchange="app.switchRepo(this.value)"><option value="" data-i18n="app.repo.select">选择仓库...</option></select>
 </div>
 </div>
-<div class="sb-nav">
-<div class="grp" data-i18n="app.sidebar.workspace">工作区</div>
-<a id="nav-tasks" onclick="app.nav('tasks')"><span class="ic">📋</span><span data-i18n="app.nav.tasks">需求中心</span></a>
-<a id="nav-dash" class="act" onclick="app.nav('dash')"><span class="ic">■</span><span data-i18n="app.nav.scene_center">项目场景</span></a>
-<a id="nav-pipe" onclick="app.nav('pipe')"><span class="ic">▶</span><span data-i18n="app.nav.pipeline">流水线</span></a>
-<a id="nav-autopilot" onclick="app.nav('autopilot')"><span class="ic">⏰</span><span data-i18n="app.nav.autopilot">自动化</span></a>
-<div class="grp" data-i18n="app.sidebar.devops_agents">DevOps Agents</div>
-<a id="nav-vod" onclick="app.nav('vod')"><span class="ic" style="color:var(--pk)">●</span><span data-i18n="app.nav.vod">VOD Agent</span></a>
-<a id="nav-issue" onclick="app.nav('issue')"><span class="ic" style="color:var(--r)">●</span><span data-i18n="app.nav.issue">Issue Agent</span></a>
-<a id="nav-coding" onclick="app.nav('coding')"><span class="ic" style="color:var(--a)">●</span><span data-i18n="app.nav.coding">Coding Agent</span></a>
-<a id="nav-qa" onclick="app.nav('qa')"><span class="ic" style="color:var(--pu)">●</span><span data-i18n="app.nav.qa">QA Agent</span></a>
-<a id="nav-sre" onclick="app.nav('sre')"><span class="ic" style="color:var(--or)">●</span><span data-i18n="app.nav.sre">SRE Agent</span></a>
-<div class="grp" data-i18n="app.sidebar.devops_market">市场中心</div>
-<a id="nav-scene-market" class="act" onclick="app.nav('scene-market')"><span class="ic">◈</span><span data-i18n="app.nav.scene_skill_market">市场</span></a>
-<!-- 插件入口已并入「市场」（原独立导航，保留可恢复） -->
-<div class="grp" data-i18n="app.sidebar.knowledge">知识库</div>
-<a id="nav-knowledge" onclick="app.nav('knowledge')"><span class="ic">❖</span><span data-i18n="app.nav.knowledge">项目知识库</span></a>
-<div class="grp" data-i18n="app.sidebar.account">用户设置</div>
-<a id="nav-chat" onclick="app.nav('chat')"><span class="ic">☎</span><span data-i18n="app.nav.chat">Chat Agent</span></a>
-<a id="nav-im-channel" onclick="app.nav('im-channel')"><span class="ic"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg></span><span data-i18n="app.nav.im_channel">IM渠道</span></a>
-<a id="nav-my-feedback" style="display:none"><span class="ic">💬</span><span data-i18n="app.feedback.my_feedback">我的反馈</span></a>
-<div class="grp" data-i18n="app.sidebar.device_center">设备中心</div>
-<a id="nav-runtimes" onclick="app.nav('runtimes')"><span class="ic">⚡</span><span data-i18n="app.nav.runtimes">Agent 运行时</span></a>
-<div class="grp" data-i18n="app.sidebar.observability">可观测性</div>
-<a id="nav-obs-cockpit" onclick="app.nav('observability')"><span class="ic">🧭</span><span data-i18n="app.nav.obs_cockpit">运行驾驶舱</span></a>
-<div class="grp" data-i18n="app.sidebar.settings">设置</div>
-<a id="nav-settings-gitcode" onclick="app.nav('settings','gitcode')"><span class="ic">⎘</span><span data-i18n="app.nav.gitcode_repo">仓库设置</span></a>
+<nav class="sb-nav wb-nav" aria-label="Workspace">
+<div id="wbPrimary">
+<a id="nav-chat" href="#chat" aria-label="对话" title="对话" onclick="event.preventDefault();app.nav('chat')"><svg class="wb-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span class="wb-label"><span lang="zh">对话</span><span lang="en">Chat</span></span></a>
+<a id="nav-tasks" href="#tasks" onclick="event.preventDefault();app.nav('tasks')"><svg class="wb-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="6" height="6" rx="1"/><path d="m3 17 2 2 4-4M13 6h8m-8 6h8m-8 6h8"/></svg><span class="wb-label"><span lang="zh">需求</span><span lang="en">Requirements</span></span></a>
+<a id="nav-dash" href="#dash" onclick="event.preventDefault();app.nav('dash')"><svg class="wb-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m17 2 4 4-4 4M3 11v-1a4 4 0 0 1 4-4h14M7 22l-4-4 4-4m14-1v1a4 4 0 0 1-4 4H3"/></svg><span class="wb-label"><span lang="zh">Loop</span><span lang="en">Loop</span></span></a>
 </div>
-<div class="sb-ft" id="sbFooter" style="position:relative">
-<div class="av" id="userAvatar" onclick="app._toggleUserMenu()" style="cursor:pointer">U</div>
-<div class="by" onclick="app._toggleUserMenu()" style="cursor:pointer"><span id="userName">User</span><span id="userRole" style="font-size:10px;color:var(--t3)">Maintainer</span></div>
-<div style="margin-left:auto;display:flex;gap:6px;align-items:center">
+<div class="wb-discover" id="wbDiscover">
+<button type="button" id="wbDiscoverButton" aria-expanded="false" aria-controls="wbDiscoverPanel"><svg class="wb-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m16 8-2 6-6 2 2-6z"/></svg><span class="wb-label"><span lang="zh">发现</span><span lang="en">Discover</span></span><svg class="wb-caret" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
+<div class="wb-discover-panel" id="wbDiscoverPanel" hidden>
+<div id="wbDiscoverItems">
+<a id="nav-autopilot" href="#autopilot" onclick="event.preventDefault();app.nav('autopilot')"><svg class="wb-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="6" width="16" height="15" rx="3"/><path d="M12 6V3H9M2 13h2m16 0h2M9 12v3m6-3v3"/></svg><span class="wb-label"><span lang="zh">自动化</span><span lang="en">Automation</span></span></a>
+<a id="nav-knowledge" href="#knowledge" onclick="event.preventDefault();app.nav('knowledge')"><svg class="wb-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7v14M3 4h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5v14h-5a4 4 0 0 0-4 3 4 4 0 0 0-4-3H3z"/></svg><span class="wb-label"><span lang="zh">知识</span><span lang="en">Knowledge</span></span></a>
+<a id="nav-obs-cockpit" href="#observability" onclick="event.preventDefault();app.nav('observability')"><svg class="wb-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v16a2 2 0 0 0 2 2h16m-3-4V9m-5 8V5m-5 12v-3"/></svg><span class="wb-label"><span lang="zh">观测</span><span lang="en">Observability</span></span></a>
+<a id="nav-scene-market" href="#scene-market" onclick="event.preventDefault();app.nav('scene-market')"><svg class="wb-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8l4-5h10l4 5v2H3zm2 2v10h14V10m-10 2v8"/></svg><span class="wb-label"><span lang="zh">市场</span><span lang="en">Marketplace</span></span></a>
 </div>
-<div id="sbUserMenu" style="display:none;position:absolute;bottom:calc(100% + 6px);left:12px;right:12px;background:var(--c);border:1px solid var(--b);border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.12);z-index:10001;padding:4px"></div>
+<div class="wb-discover-group"><button type="button" id="wbCustomize" ><svg class="wb-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M4 12h16M4 17h10m4-12v4m-2-2h4"/></svg><span class="wb-label"><span lang="zh">自定义菜单</span><span lang="en">Customize menu</span></span></button></div>
+</div></div>
+<div class="wb-settings-nav"><a id="nav-settings-gitcode" href="#runtimes" onclick="event.preventDefault();app.nav('runtimes')"><svg class="wb-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg><span class="wb-label"><span lang="zh">项目设置</span><span lang="en">Project settings</span></span></a></div>
+</nav>
+<div class="sb-ft" id="sbFooter" style="position:relative;cursor:pointer" onclick="if(!event.target.closest('#sbUserMenu'))app._toggleUserMenu()">
+<div class="av" id="userAvatar">U</div>
+<div class="by"><span id="userName">User</span><span id="userRole">Maintainer</span></div>
+<div class="wb-user-end"><svg class="wb-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></div>
+<div id="sbUserMenu" style="display:none"></div>
 </div>
 </div>
 <!-- Issue #5269：仓库选择弹层（body 级，避免侧栏 collapsed/mobile transform 裁切） -->
 <div id="repoPickerPanel" class="sb-repopanel" role="dialog" aria-label="选择仓库" data-i18n-title="app.repo.select" hidden onclick="event.stopPropagation()">
   <div class="sb-reposearchwrap">
+    <svg class="sb-reposearch-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
     <input id="repoSearch" class="sb-reposearch" type="search" autocomplete="off" data-i18n-placeholder="app.repo.search_placeholder" placeholder="搜索仓库名称" oninput="app.filterSidebarRepos(this.value)">
     <button id="repoSearchClear" type="button" class="sb-reposearchclear" aria-label="清除搜索" data-i18n-title="app.repo.search_clear" hidden onclick="app.clearSidebarRepoSearch(event)">✕</button>
   </div>
   <div id="repoProviderChips" class="sb-repochips" hidden></div>
   <div id="repoPickerList" class="sb-repolist"></div>
+  <div class="sb-repofoot">
+    <button type="button" class="sb-repofoot-item" onclick="app.pickSidebarRepo('__add__')">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+      <span data-i18n="app.repo.add_new">新增仓库托管</span>
+    </button>
+  </div>
 </div>
 <div class="mn" id="mainView">
-<div class="tb" id="tb">
-<a class="sb-toggle" id="sbToggle" onclick="app.toggleSidebar()" data-i18n-title="app.sidebar.toggle" title="收起/展开侧边栏"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg></a>
+<header class="tb" id="tb">
+<div class="wb-toolbar-left">
+  <a class="wb-brand" href="#repos" aria-label="Grape" onclick="event.preventDefault();app.goToRepos()">
+    <img class="wb-brand-logo" src="/static/img/workbench-chat-logo.jpg" alt=""><b>Grape</b><span>AI NATIVE DEVOPS</span>
+  </a>
+  <button class="sb-toggle" id="sbToggle" type="button" onclick="app.toggleSidebar()" aria-controls="sidebar" aria-expanded="true" data-i18n-title="app.sidebar.toggle" title="收起/展开侧边栏">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+  </button>
+</div>
 <div class="bc"><b id="pageTitle"></b> <span id="repoTitle" style="color:var(--a);font-weight:500"></span></div>
 <div class="sp"></div>
-<a id="tbBackHome" onclick="app.goToRepos()" style="color:var(--t3);font-size:13px;text-decoration:none;cursor:pointer" data-i18n="app.back_home">← 返回仓库大厅</a>
-<div class="lang-toggle" id="tbLangToggle" style="display:flex;align-items:center;gap:2px;padding:3px;border-radius:8px;border:1px solid var(--b);background:var(--c)">
-<button onclick="_setAppLang('zh')" class="lang-btn" style="padding:3px 12px;border-radius:999px;font-size:12px;font-weight:500;border:none;cursor:pointer;background:none;color:var(--t3)">中</button>
-<button onclick="_setAppLang('en')" class="lang-btn" style="padding:3px 12px;border-radius:999px;font-size:12px;font-weight:500;border:none;cursor:pointer;background:none;color:var(--t3)">EN</button>
+<button type="button" id="tbBackHome" onclick="app.goToRepos()" data-i18n="app.back_home" data-i18n-title="app.back_home" aria-label="返回仓库大厅" title="返回仓库大厅">← 返回仓库大厅</button>
+<div class="lang-toggle" id="tbLangToggle" role="group" aria-label="Language">
+<button type="button" class="lang-btn" data-lang="zh" onclick="_setAppLang('zh')">中</button>
+<button type="button" class="lang-btn" data-lang="en" onclick="_setAppLang('en')">EN</button>
 </div>
-<a id="tbOrgBtn" onclick="app._toggleOrgDropdown()" style="display:flex;align-items:center;gap:6px;padding:5px 12px;border:0.5px solid var(--b);border-radius:10px;background:var(--c);color:var(--t1);font-size:13px;font-weight:500;cursor:pointer;white-space:nowrap;max-width:200px" title="切换组织">
-  <span style="font-size:14px">🏢</span>
-  <span id="tbOrgName" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" data-i18n="organizations.my_orgs">我的组织</span>
-  <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><polyline points="6 9 12 15 18 9"/></svg>
-</a>
-<div id="tbOrgMenu" style="display:none;position:fixed;top:52px;right:0;min-width:260px;max-height:480px;overflow-y:auto;background:var(--c);border:0.5px solid var(--b);border-radius:12px;box-shadow:0 8px 24px rgba(0,0,0,.12);z-index:10001;padding:4px"></div>
+<button type="button" id="tbOrgBtn" onclick="app._toggleOrgDropdown()" aria-controls="tbOrgMenu" aria-expanded="false" aria-label="团队空间设置" title="团队空间设置">
+  <span id="tbOrgInitials" class="wb-space-icon" aria-hidden="true">G</span>
+  <span id="tbOrgName" data-i18n="organizations.my_orgs">我的组织</span>
+  <svg class="wb-org-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+</button>
+<div id="tbOrgMenu" style="display:none"></div>
 <a id="tbUserBtn" onclick="app._toggleTbUserMenu()" style="display:flex;align-items:center;gap:6px;padding:5px 12px;border:0.5px solid var(--b);border-radius:10px;background:var(--c);color:var(--t1);font-size:13px;font-weight:500;cursor:pointer;white-space:nowrap;max-width:180px" title="用户设置">
   <span id="tbUserAvatar" style="width:20px;height:20px;border-radius:50%;background:var(--a);color:#fff;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:600;flex-shrink:0">U</span>
   <span id="tbUserName" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">User</span>
   <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><polyline points="6 9 12 15 18 9"/></svg>
 </a>
 <div id="tbUserMenu" style="display:none;position:fixed;top:52px;right:0;min-width:240px;max-height:480px;overflow-y:auto;background:var(--c);border:0.5px solid var(--b);border-radius:12px;box-shadow:0 8px 24px rgba(0,0,0,.12);z-index:10001;padding:4px"></div>
-</div>
+</header>
+<section id="wbProjectSettings" class="wb-project-settings" hidden>
+  <h1><span class="wb-label"><span lang="zh">项目设置</span><span lang="en">Project settings</span></span></h1>
+  <p><span class="wb-label"><span lang="zh">运行时、仓库托管与项目级配置</span><span lang="en">Runtimes, repository hosting and project configuration</span></span></p>
+  <nav class="wb-settings-tabs" aria-label="Project settings">
+    <a href="#runtimes" data-view="runtimes" onclick="event.preventDefault();app.nav('runtimes')"><span class="wb-label"><span lang="zh">运行时</span><span lang="en">Runtimes</span></span></a>
+    <a href="#settings/gitcode" data-view="settings" onclick="event.preventDefault();app.nav('settings','gitcode')"><span class="wb-label"><span lang="zh">仓库设置</span><span lang="en">Repository</span></span></a>
+  </nav>
+</section>
+<section id="wbLoopHeader" class="wb-project-settings" hidden>
+  <div class="wb-loop-headtext">
+    <h1>Loop</h1>
+    <p class="wb-loop-description"><span class="wb-label"><span lang="zh">Loop = 理解 + 执行 + 验证 + 反馈</span><span lang="en">Loop = Planner + Generator + Validator + Feedback</span></span><span class="wb-loop-context" hidden></span></p>
+  </div>
+</section>
+<header class="wb-feature-heading wb-knowledge-heading">
+  <h1><span class="wb-label"><span lang="zh">知识</span><span lang="en">Knowledge</span></span></h1>
+  <p><span class="wb-label"><span lang="zh">项目、Agent 与个人知识统一沉淀，供各 Agent 在各阶段复用</span><span lang="en">Project, Agent and personal knowledge in one place, reused by every Agent at every stage</span></span></p>
+</header>
+<header class="wb-feature-heading wb-market-heading">
+  <h1><span class="wb-label"><span lang="zh">市场</span><span lang="en">Marketplace</span></span></h1>
+  <p><span class="wb-label"><span lang="zh">Loop 是多个技能按研发/运营流程组合的可编排模式（如 VOD→Issue→Coding→QA→SRE）。技能是单个 Agent 的能力包。插件是可插拔扩展。</span><span lang="en">A Loop orchestrates skills along a delivery or operations flow (e.g. VOD→Issue→Coding→QA→SRE). A skill is a single Agent capability package. A plugin is a pluggable extension.</span></span></p>
+</header>
 <div class="ct" id="pageContent">
 <div class="loading" data-i18n="app.loading">加载中...</div>
 </div>
@@ -234,52 +379,141 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
   var _t = function (k, fb, vars) {
     try { return (window.I18N && I18N.t) ? I18N.t(k, vars || null, fb) : fb; } catch (e) { return fb; }
   };
-  setTimeout(function () {
+  var _timer = null;
+  function _arm(delay) {
+    if (_timer && typeof clearTimeout === 'function') { try { clearTimeout(_timer); } catch (e) {} }
+    var wait = (typeof delay === 'number' && delay > 0) ? delay : 0;
+    _timer = setTimeout(function () {
+      _timer = null;
+      _checkBoot();
+    }, wait);
+    return _timer;
+  }
+  window.__bootWatchdogRearm = function () { return _arm(BOOT_WATCHDOG_MS); };
+  function _hasLoggedInAttr() {
+    try { return !!(document.documentElement && document.documentElement.hasAttribute('data-logged-in')); } catch (e) { return false; }
+  }
+  function _mainViewVisible() {
     try {
-      // 只在应用内页（/app/...）启用；登录/注册页没有 #pageContent.loading，误报会挡住表单
-      if (location.pathname.indexOf('/app') !== 0) return;
-      // Issue #4338：低于基线的浏览器已由 browser-check.js 给出升级提示页，
-      // 不再叠加 30s「重试」入口（重试必然复现）。
-      if (window.__GRAPE_BROWSER_UNSUPPORTED__) return;
-      // 登录页不是「加载中」：showLogin() 已进入登录路径（__grapeLoginShown），
-      // 且登录卡真的渲染出了内容（#loginVueHost 由 static-vue/viewjs/login-view.js 挂载）。
-      // 只看标志不够：登录卡模块加载失败时只剩空容器，跳过就变成静默白屏（无提示、
-      // 无 [boot-watchdog] 日志、无 RUM 工单）；这时必须继续走下面的判据给出重试入口。
-      // 不用 #loginView 可见性做兜底：该节点默认没有 hid，只有 showApp() 会加，
-      // 「没有 hid」等价于「入口脚本没跑到 showApp」，会把 app.js 没执行这类故障一起放过。
-      try {
-        if (window.__grapeLoginShown) {
-          var _lh = document.getElementById('loginVueHost');
-          if (_lh && _lh.children.length) return;
-        }
-      } catch (e) {}
-      if (window._currentView) return;
-      var pc = document.getElementById('pageContent');
-      if (!pc || !pc.querySelector('.loading')) return;
-      // 登录路径上 #pageContent 在 #mainView 里，showLogin() 已把它 display:none：
-      // 重试入口必须落到可见的登录容器，否则只有日志和 RUM、用户看不到任何提示。
-      var _target = pc;
-      if (window.__grapeLoginShown) {
-        var _lv2 = document.getElementById('loginView');
-        if (_lv2) _target = _lv2;
+      var mv = document.getElementById('mainView');
+      if (!mv) return false;
+      if (!window.getComputedStyle) return true;
+      return window.getComputedStyle(mv).display !== 'none';
+    } catch (e) { return true; }
+  }
+  function _pcIsLoadingOnly(pc) {
+    if (!pc) return false;
+    if (pc.children && typeof pc.children.length === 'number') {
+      if (pc.children.length !== 1) return false;
+      var only = pc.children[0];
+      if (only && only.classList && typeof only.classList.contains === 'function') {
+        return only.classList.contains('loading') || only.classList.contains('tiny-loading-tip');
       }
-      var _secs = Math.round(BOOT_WATCHDOG_MS / 1000);
-      console.warn('[boot-watchdog] 页面初始化超过 ' + _secs + ' 秒，显示重试入口（不自动重载）');
-      _target.innerHTML = '<div style="padding:32px;max-width:520px;margin:0 auto;font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center">' +
-        '<div style="font-size:15px;font-weight:600;color:var(--t1,#1d1d1f);margin-bottom:8px">' + _t('app.boot.watchdog_title', '页面还在加载') + '</div>' +
-        '<div style="font-size:13px;color:var(--t3,#6e6e73);line-height:1.6;margin-bottom:16px">' + _t('app.boot.watchdog_body', '服务端响应较慢，已等待 ' + _secs + ' 秒。可以再等一下，或点下方按钮重试。', { secs: _secs }) + '</div>' +
-        '<button id="bwRetry" style="padding:10px 18px;border:none;border-radius:10px;background:var(--a,#0071e3);color:#fff;font-size:13px;font-weight:600;cursor:pointer;margin-right:8px">' + _t('app.boot.watchdog_retry', '重试') + '</button>' +
-        '<button id="bwClear" style="padding:10px 18px;border:1px solid var(--bd,#d2d2d7);border-radius:10px;background:var(--bg,#fff);color:var(--t1,#1d1d1f);font-size:13px;font-weight:600;cursor:pointer">' + _t('app.boot.watchdog_clear', '清除缓存并重载') + '</button>' +
-        '</div>';
-      var r = document.getElementById('bwRetry');
-      if (r) r.onclick = function () { window.location.reload(); };
-      var c = document.getElementById('bwClear');
-      if (c) c.onclick = function () {
-        try { localStorage.clear(); } catch (e) {}
-        try { sessionStorage.clear(); } catch (e) {}
-        window.location.reload();
-      };
-    } catch (e) { /* 看门狗不得影响页面 */ }
+    }
+    if (typeof pc.querySelector === 'function') {
+      return !!(pc.querySelector('.loading') || pc.querySelector('.tiny-loading-tip'));
+    }
+    return false;
+  }
+  function _bootClassify() {
+    if (location.pathname.indexOf('/app') !== 0) return null;
+    if (window.__GRAPE_BROWSER_UNSUPPORTED__) return null;
+    var loginShown = !!window.__grapeLoginShown;
+    if (loginShown) {
+      var _lh = document.getElementById('loginVueHost');
+      if (_lh && _lh.children && _lh.children.length) return null;
+    }
+    var pc = document.getElementById('pageContent');
+    var pcLoading = _pcIsLoadingOnly(pc);
+    if (window._currentView && !pcLoading) return null;
+    if (_hasLoggedInAttr()) {
+      if (!_mainViewVisible() || !pcLoading) return null;
+      return { bootState: 'app_boot', target: pc };
+    }
+    if (loginShown) {
+      return { bootState: 'login_card', target: document.getElementById('loginView') || pc };
+    }
+    if (pcLoading) {
+      var _lv2 = document.getElementById('loginView');
+      return { bootState: 'entry_script',
+               target: (_lv2 && !(_lv2.children && _lv2.children.length)) ? _lv2 : pc };
+    }
+    return null;
+  }
+  function _bootReschedule() {
+    var startedAt = window.__bootStartedAt;
+    if (typeof startedAt === 'number' && startedAt > 0) {
+      var elapsed = Date.now() - startedAt;
+      if (elapsed < BOOT_WATCHDOG_MS) { _arm(BOOT_WATCHDOG_MS - elapsed); return true; }
+    }
+    return false;
+  }
+  function _bootCollectErrors() {
+    var errs = (window.__bootErrors && window.__bootErrors.length) ? window.__bootErrors : null;
+    var firstType = errs ? (errs[0].type || 'unknown') : '';
+    var list = [];
+    if (errs) {
+      for (var i = 0; i < errs.length; i++) {
+        var be = errs[i] || {};
+        list.push(be.message || be.source || 'unknown');
+      }
+    }
+    return { errs: errs, firstType: firstType, errList: list.join(' | ') };
+  }
+  function _bootReportFaro(errs, firstErrType) {
+    try {
+      var _faroApi = (window.faro && window.faro.api) || (window.__faro && window.__faro.api) || null;
+      if (_faroApi && typeof _faroApi.pushEvent === 'function') {
+        _faroApi.pushEvent('boot_watchdog_triggered', {
+          boot_errors_present: errs ? 1 : 0,
+          boot_error_count: errs ? errs.length : 0,
+          first_error_type: firstErrType,
+        });
+      }
+    } catch (eFaro) {}
+  }
+  function _bootRender(target, bootState, info) {
+    var _secs = Math.round(BOOT_WATCHDOG_MS / 1000);
+    var _bootErrs = info.errs;
+    var _titleKey = _bootErrs ? 'app.boot.watchdog_error_title' : 'app.boot.watchdog_title';
+    var _titleFb = _bootErrs ? '页面加载出错' : '页面还在加载';
+    var _bodyKey = _bootErrs ? 'app.boot.watchdog_error_body' : 'app.boot.watchdog_body';
+    var _bodyFb = _bootErrs
+      ? '检测到页面启动异常，请重试或清除缓存后重新加载。'
+      : '服务端响应较慢，已等待 ' + _secs + ' 秒。可以再等一下，或点下方按钮重试。';
+    console.warn('[boot-watchdog] 页面初始化超过 ' + _secs + ' 秒，显示重试入口（不自动重载） boot_state=' + bootState +
+      (_bootErrs ? '；启动异常存在（boot_errors_present=1，共 ' + _bootErrs.length + ' 条）：' + info.errList
+                 : '；未观测到启动异常（boot_errors_present=0）'));
+    target.innerHTML = '<div style="padding:32px;max-width:520px;margin:0 auto;font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center">' +
+      '<div style="font-size:15px;font-weight:600;color:var(--t1,#1d1d1f);margin-bottom:8px">' + _t(_titleKey, _titleFb) + '</div>' +
+      '<div style="font-size:13px;color:var(--t3,#6e6e73);line-height:1.6;margin-bottom:16px">' + _t(_bodyKey, _bodyFb, _bootErrs ? null : { secs: _secs }) + '</div>' +
+      '<button id="bwRetry" style="padding:10px 18px;border:none;border-radius:10px;background:var(--a,#0071e3);color:#fff;font-size:13px;font-weight:600;cursor:pointer;margin-right:8px">' + _t('app.boot.watchdog_retry', '重试') + '</button>' +
+      '<button id="bwClear" style="padding:10px 18px;border:1px solid var(--bd,#d2d2d7);border-radius:10px;background:var(--bg,#fff);color:var(--t1,#1d1d1f);font-size:13px;font-weight:600;cursor:pointer">' + _t('app.boot.watchdog_clear', '清除缓存并重载') + '</button>' +
+      '</div>';
+    var r = document.getElementById('bwRetry');
+    if (r) r.onclick = function () { window.location.reload(); };
+    var c = document.getElementById('bwClear');
+    if (c) c.onclick = function () {
+      try { localStorage.clear(); } catch (e) {}
+      try { sessionStorage.clear(); } catch (e) {}
+      window.location.reload();
+    };
+  }
+  function _checkBoot() {
+    try {
+      var state = _bootClassify();
+      if (!state || !state.target) return;
+      if (_bootReschedule()) return;
+      if (window.__bootWatchdogReported) return;
+      window.__bootWatchdogReported = true;
+      var info = _bootCollectErrors();
+      _bootReportFaro(info.errs, info.firstType);
+      _bootRender(state.target, state.bootState, info);
+    } catch (e) {}
+  }
+  _timer = setTimeout(function () {
+    _timer = null;
+    _checkBoot();
   }, BOOT_WATCHDOG_MS);
 })();
 document.addEventListener('DOMContentLoaded', function(){
@@ -291,10 +525,25 @@ document.addEventListener('DOMContentLoaded', function(){
 // （内部取 I18N.getLang() 已提交状态），不得用 event.detail.lang——首个派发早于
 // loadPacks，语言包全失败时状态不提交，detail.lang 会点亮未生效语言。
 window.addEventListener('grape:langchange', function(){ _updateAppLangLabel(); });
+function _i18nOk(){
+  return typeof I18N!=='undefined' && I18N && typeof I18N.getLang==='function'
+    && typeof I18N.t==='function';
+}
+function _langNoI18N(){
+  try{
+    var l=localStorage.getItem('grapeLang');
+    if(!l) l=(location.pathname.indexOf('/en')===0)?'en':'zh';
+    return l==='en'?'en':'zh';
+  }catch(e){ return 'zh'; }
+}
 // 语言切换按钮：根据当前语言显示"EN"或"中文"（与 auth.js _updateLangSwitch 逻辑一致）
 function _updateLoginLangLabel(){
   var el=document.getElementById('langSwitchLabel');
   if(!el)return;
+  if(!_i18nOk()){
+    el.textContent=_langNoI18N()==='zh'?'EN':'中文';
+    return;
+  }
   var lang=I18N.getLang();
   var key='app.login.'+(lang==='zh'?'lang_switch_en':'lang_switch_zh');
   var val=I18N.t(key);
@@ -302,6 +551,13 @@ function _updateLoginLangLabel(){
   el.textContent=val;
 }
 function _toggleLoginLang(){
+  if(!_i18nOk()){
+    var l=_langNoI18N();
+    var newLang0=l==='zh'?'en':'zh';
+    try{ localStorage.setItem('grapeLang',newLang0); }catch(e){}
+    _updateLoginLangLabel();
+    return;
+  }
   var newLang=I18N.getLang()==='zh'?'en':'zh';
   I18N.setLang(newLang).then(function(){
     _updateLoginLangLabel();
@@ -309,23 +565,15 @@ function _toggleLoginLang(){
 }
 // 应用内语言切换（双按钮模式，借鉴 grape.example.com）
 function _updateAppLangLabel(){
-  var lang = I18N.getLang();
+  var lang = _i18nOk() ? I18N.getLang() : _langNoI18N();
   // 更新所有语言切换组件的 active 状态
   ['tbLangToggle', 'lobbyLangToggle'].forEach(function(toggleId) {
     var toggle = document.getElementById(toggleId);
     if (!toggle) return;
-    var btns = toggle.querySelectorAll('.lang-btn');
-    btns.forEach(function(btn) {
-      var btnLang = btn.textContent.trim() === '中' ? 'zh' : 'en';
-      var isActive = btnLang === lang;
+    toggle.querySelectorAll('.lang-btn').forEach(function(btn) {
+      var isActive = btn.getAttribute('data-lang') === lang;
       btn.classList.toggle('active', isActive);
-      if (isActive) {
-        btn.style.background = 'var(--a)';
-        btn.style.color = '#fff';
-      } else {
-        btn.style.background = 'none';
-        btn.style.color = 'var(--t3)';
-      }
+      btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
     });
   });
   // 兼容登录页单按钮
@@ -335,6 +583,11 @@ function _updateAppLangLabel(){
   }
 }
 function _setAppLang(lang){
+  if (!_i18nOk()) {
+    try { localStorage.setItem('grapeLang', lang === 'en' ? 'en' : 'zh'); } catch (e) {}
+    _updateAppLangLabel();
+    return;
+  }
   if (lang === I18N.getLang()) return;
   // I18N.setLang 内部调 applyI18nToDOM 更新所有 [data-i18n] 元素文本
   // 引导页动态内容已加 data-i18n 标记，不需要重新渲染
@@ -343,7 +596,7 @@ function _setAppLang(lang){
   });
 }
 function _toggleAppLang(){
-  var newLang = I18N.getLang() === 'zh' ? 'en' : 'zh';
+  var newLang = (_i18nOk() ? I18N.getLang() : _langNoI18N()) === 'zh' ? 'en' : 'zh';
   _setAppLang(newLang);
 }
 // 需求3: 重置密码成功后跳转登录页时显示提示
@@ -358,12 +611,12 @@ function _toggleAppLang(){
     function _showResetNotice(){
       // 用 Toast 而不是错误元素（避免误导用户以为输入有错）
       if(typeof app!=='undefined' && app.showToast){
-        app.showToast(I18N.t('app.login.toast_password_reset_notice'), '', 5000);
+        app.showToast((typeof I18N !== 'undefined' && I18N && typeof I18N.t === 'function') ? I18N.t('app.login.toast_password_reset_notice') : (_langNoI18N()==='zh' ? '密码已重置，请使用新密码登录' : 'Password has been reset. Please sign in with your new password.'), '', 5000);
       } else {
         // app.js 尚未加载（登录页场景）— 用 inline toast 兜底
         var t=document.createElement('div');
         t.style.cssText='position:fixed;top:24px;left:50%;transform:translateX(-50%);z-index:9999;padding:12px 24px;border-radius:10px;background:rgba(0,0,0,0.8);color:#fff;font-size:14px;font-weight:500;box-shadow:0 4px 16px rgba(0,0,0,0.2);max-width:90vw;text-align:center';
-        t.textContent=I18N.t('app.login.toast_password_reset_notice');
+        t.textContent=(typeof I18N !== 'undefined' && I18N && typeof I18N.t === 'function') ? I18N.t('app.login.toast_password_reset_notice') : (_langNoI18N()==='zh' ? '密码已重置，请使用新密码登录' : 'Password has been reset. Please sign in with your new password.');
         document.body.appendChild(t);
         setTimeout(function(){if(t.parentNode)t.parentNode.removeChild(t);},5000);
       }
@@ -391,36 +644,37 @@ function _toggleAppLang(){
 <script src="/static-vue/vendor/echarts.min.js?v=1" defer></script><!-- 可观测性图表（vendored，不走 CDN） -->
 <script src="/static/js/vendor/faro-web-sdk.iife.js?v=1" defer></script><!-- Faro RUM（vendored，上报走 /faro/collect 反代，端点常量见 faro.js；线上旧产物 /api/faro/collect 由后端双前缀兼容；服务端未配 GRAPE_FARO_UPSTREAM 时整块移除，见 frontend_flags.apply_faro_toggle） -->
 <script src="/static/js/vendor/faro-web-tracing.iife.js?v=1" defer></script><!-- Faro 追踪（fetch 注入 traceparent，前后端 trace 关联） -->
-<script src="/static/js/faro.js?v=9" defer></script><!-- Faro 初始化（在 app.js 之前，尽早捕获异常/日志） -->
-<script src="/static/js/api.js?v=46" defer></script>
+<script src="/static/js/faro.js?v=10" defer></script><!-- Faro 初始化（在 app.js 之前，尽早捕获异常/日志） -->
+<script src="/static/js/api.js?v=47" defer></script>
 <script src="/static/js/pwd-blocklist.js?v=3" defer></script><!-- 改密/设密预检消费（复核 #3） -->
 <script src="/static/js/worker-name.js?v=2" defer></script><!-- worker 显示名统一取值（Issue #701：rc.name 唯一来源 + 空名占位） -->
-<script type="module" src="/static-vue/viewjs/dashboard-view.js?v=169"></script>
-<script type="module" src="/static-vue/viewjs/pipeline.js?v=64"></script>
-<script type="module" src="/static-vue/viewjs/agent-view.js?v=56"></script>
-<script type="module" src="/static-vue/viewjs/event-view.js?v=81"></script><script type="module" src="/static-vue/viewjs/chat-view.js?v=75"></script><script type="module" src="/static-vue/viewjs/im-channel.js?v=58"></script>
-<script type="module" src="/static-vue/viewjs/repos-view.js?v=88"></script>
-<script type="module" src="/static-vue/viewjs/issues-view.js?v=114"></script>
-<script type="module" src="/static-vue/viewjs/account-view.js?v=75"></script>
-<script type="module" src="/static-vue/viewjs/scene-market.js?v=76"></script>
-<script type="module" src="/static-vue/viewjs/skills-view.js?v=110"></script>
-<script type="module" src="/static-vue/viewjs/plugins.js?v=73"></script>
-<script type="module" src="/static-vue/viewjs/knowledge-view.js?v=49"></script>
-<script type="module" src="/static-vue/viewjs/runtimes-view.js?v=121"></script>
-<script type="module" src="/static-vue/viewjs/observability-view.js?v=70"></script>
-<script type="module" src="/static-vue/viewjs/organizations.js?v=95"></script>
-<script type="module" src="/static-vue/viewjs/feedback-dialog.js?v=50"></script>
-<script type="module" src="/static-vue/viewjs/my-feedback.js?v=54"></script>
-<script type="module" src="/static-vue/viewjs/my-feedback-detail.js?v=54"></script>
-<script type="module" src="/static-vue/viewjs/autopilot-view.js?v=87"></script>
-<script type="module" src="/static-vue/viewjs/sandbox-view.js?v=20"></script>
+<script type="module" src="/static-vue/viewjs/dashboard-view.js?v=d78dd64b"></script>
+<script type="module" src="/static-vue/viewjs/pipeline.js?v=59d3f12a"></script>
+<script type="module" src="/static-vue/viewjs/agent-view.js?v=03466fc3"></script>
+<script type="module" src="/static-vue/viewjs/event-view.js?v=1ff57d84"></script><script type="module" src="/static-vue/viewjs/chat-view.js?v=ee4ed67b"></script><script type="module" src="/static-vue/viewjs/im-channel.js?v=a80d8ef4"></script>
+<script type="module" src="/static-vue/viewjs/repos-view.js?v=c113fb18"></script>
+<script type="module" src="/static-vue/viewjs/issues-view.js?v=9cc96640"></script>
+<script type="module" src="/static-vue/viewjs/account-view.js?v=e8b429fc"></script>
+<script type="module" src="/static-vue/viewjs/permissions-view.js?v=cb3daad6"></script>
+<script type="module" src="/static-vue/viewjs/scene-market.js?v=67ac100e"></script>
+<script type="module" src="/static-vue/viewjs/skills-view.js?v=50feb52a"></script>
+<script type="module" src="/static-vue/viewjs/plugins.js?v=ebc1563a"></script>
+<script type="module" src="/static-vue/viewjs/knowledge-view.js?v=12af3fe0"></script>
+<script type="module" src="/static-vue/viewjs/runtimes-view.js?v=92a364e1"></script>
+<script type="module" src="/static-vue/viewjs/observability-view.js?v=a4e6cf8f"></script>
+<script type="module" src="/static-vue/viewjs/organizations.js?v=f145b2bc"></script>
+<script type="module" src="/static-vue/viewjs/feedback-dialog.js?v=889fca0c"></script>
+<script type="module" src="/static-vue/viewjs/my-feedback.js?v=ab1be5a4"></script>
+<script type="module" src="/static-vue/viewjs/my-feedback-detail.js?v=f2bc0e2a"></script>
+<script type="module" src="/static-vue/viewjs/autopilot-view.js?v=fc22e13e"></script>
+<script type="module" src="/static-vue/viewjs/sandbox-view.js?v=009944b4"></script>
 <script src="/static/js/deeplink.js?v=1" defer></script><!-- 深链解析 /app/<owner>/<repo>/#tasks/N -->
-<script src="/static/js/platform-icons.js?v=2" defer></script><!-- 平台图标卡派生（D109 解耦：不写死 gitcode/github） -->
+<script src="/static/js/platform-icons.js?v=3" defer></script><!-- 平台图标卡派生（D109 解耦：不写死 gitcode/github） -->
 <script src="/static/js/repo-search.js?v=1" defer></script><!-- Issue #4962：仓库名称搜索唯一匹配实现（侧边栏/工作台/服务端同口径），见 window.grapeRepoMatchesQuery -->
-<script src="/static/js/app.js?v=353" defer></script>
-<script type="module" src="/static-vue/viewjs/login-view.js?v=2"></script>
-<script type="module" src="/static-vue/viewjs/onboarding-view.js?v=14"></script>
-<script src="/static/js/auto-recovery.js?v=2" defer></script>
+<script src="/static/js/workbench-navigation.js?v=19" defer></script>
+<script src="/static/js/app.js?v=399" defer></script>
+<script type="module" src="/static-vue/viewjs/login-view.js?v=d2bee52d"></script>
+<script type="module" src="/static-vue/viewjs/onboarding-view.js?v=fee2b301"></script><script src="/static/js/auto-recovery.js?v=2" defer></script>
 <!-- Help Drawer -->
 <div class="help-overlay" id="helpOverlay" onclick="app.closeHelp()"></div>
 <div class="help-drawer" id="helpDrawer">

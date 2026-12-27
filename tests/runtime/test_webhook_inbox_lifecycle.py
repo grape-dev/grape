@@ -1,10 +1,3 @@
-"""收件箱消费期语义（对齐 PR #1854）：托管复验 / 租约续期 / 完成行清理。
-
-三条不变量（都出自 PR #1854 的实现，我们在通用 inbox 上做）：
-1. 投递入队后、消费前仓库若被解除托管 → 不再执行（托管=授权，撤销要生效）；
-2. 流水线时长可能远超租约（300s）→ 消费期间必须续租，否则第二个 worker 会重复认领；
-3. 已完成（consumed）行 24h 后清理、dead 行 7 天后清理；pending/failed 永不清。
-"""
 import asyncio
 import json
 import time
@@ -64,7 +57,6 @@ def test_pipeline_failure_marks_retry(monkeypatch):
 
 
 def test_hosting_recheck_fails_open_when_contract_unavailable(monkeypatch):
-    """GSB 不可用时不能把整批投递卡死：按托管处理（fail-open）。"""
     import src.kernel.gsb.provider as gsb
 
     def _boom(_name):
@@ -141,7 +133,6 @@ def _old(days: float = 0, hours: float = 0) -> str:
 
 
 def _inbox_conn(tmp_path):
-    """临时 sqlite 库：清扫口径必须在真实 SQL 上验证（批量 select→delete 分页）。"""
     import sqlite3
     from src.domains.runtime.schema_ddl import (
         _WEBHOOK_INBOX_DDL, _WEBHOOK_INBOX_ARCHIVE_DDL,
@@ -154,7 +145,6 @@ def _inbox_conn(tmp_path):
 
 def _insert_inbox_rows(conn):
     rows = [
-        # (id, status, finished_at, created_at, updated_at)
         ("c-old", "consumed", _old(hours=48), _old(hours=48), _old(hours=48)),
         ("c-new", "consumed", _old(hours=1), _old(hours=1), _old(hours=1)),
         ("d-old", "dead", "", _old(days=10), _old(days=10)),
@@ -179,11 +169,6 @@ def _remaining(conn) -> set:
 
 
 def test_purge_only_touches_consumed_dead_and_orphans(monkeypatch, tmp_path):
-    """清扫口径（A7/#4458）：consumed/dead/超期 pending/超期 5xx 占位行才清，其余保活。
-
-    分段实现（每批 SELECT→DELETE、段间释放锁）后，原「假 DB」无法验证分页，
-    这里改用真实 sqlite：既能断言计数，也能断言「谁被留下」。
-    """
     import threading
 
     conn = _inbox_conn(tmp_path)
@@ -199,14 +184,12 @@ def test_purge_only_touches_consumed_dead_and_orphans(monkeypatch, tmp_path):
 
     left = _remaining(conn)
     assert left == {"c-new", "p-fresh", "o-fresh"}, left
-    # 归档表承接（A7：先搬再删，保留现场）
     archived = {r[0] for r in conn.execute(
         "SELECT delivery_id FROM grape_t_webhook_inbox_archive").fetchall()}
     assert {"did-d-old", "did-p-stale", "did-o-old"} <= archived, archived
 
 
 def test_finish_claim_success_keeps_note():
-    """成功路径也要把 note 落 last_error（如 unhosted: skipped），否则无从追溯。"""
     import inspect
 
     src = inspect.getsource(wi.finish_claim)

@@ -1,4 +1,3 @@
-"""Issue #2112: organization demand cross-repo dispatch tests."""
 from __future__ import annotations
 
 import os
@@ -159,7 +158,6 @@ def _seed_org_issue(org_id: int):
 
 
 def _make_fake_create():
-    """Fake create_task_via_issue that records calls and creates an issue row."""
     calls = []
     seq = {"n": 0}
 
@@ -194,7 +192,7 @@ def _make_fake_create():
 def client(monkeypatch):
     from src.domains.mgmt.user import db as user_db
     from src.domains.mgmt import org_dispatch
-    from src.api import issues_center
+    from src.domains.runtime import issues_center
 
     state = {"role_uid": UID}
     calls, fake = _make_fake_create()
@@ -245,16 +243,13 @@ def test_create_dispatch_creates_child_issues(client):
     assert all(t["status"] == "running" for t in body["targets"])
     assert all(t["child_issue_number"] > 0 for t in body["targets"])
     assert len(calls) == 2
-    # 并发创建不保证回调顺序：按 repo_key 映射断言
     _by_repo = {c["repo_key"]: c for c in calls}
     assert all(c["title"].startswith(f"[Org #{ORG_ISSUE}]") for c in calls)
     assert _by_repo[TARGET_A]["scene_id"] == SCENE_A
     assert _by_repo[TARGET_B]["scene_id"] == SCENE_B
     assert all(c["user"]["auth_type"] == "internal" for c in calls)
     assert all(c["user"]["token"] == "bot-token-ok" for c in calls)
-    # P0-4：预检容忍 SRE，但不写执行跳过标记（SRE 仍会跑）
     assert all(c["skip_terminal_sre"] is False for c in calls)
-    # 标准场景无末尾 SRE：预检也不放宽
     assert all(c["precheck_skip_terminal_sre"] is False for c in calls)
 
     with db_lock:
@@ -267,7 +262,6 @@ def test_create_dispatch_creates_child_issues(client):
 
 
 def test_dispatch_sre_scene_precheck_tolerated_but_execution_not_skipped(client):
-    """P0-4：末尾 SRE 只在预检放宽；执行跳过标记必须为 False（SRE 仍会跑）。"""
     api, _state, calls, _triggers = client
     org_id = _seed_org()
     _seed_standard(org_id)
@@ -284,7 +278,6 @@ def test_dispatch_sre_scene_precheck_tolerated_but_execution_not_skipped(client)
     call = calls[0]
     assert call["skip_terminal_sre"] is False
     assert call["precheck_skip_terminal_sre"] is True
-    # 目标行仍记录 sre_skipped=1（父收口忽略 SRE），但子 Issue 不写执行跳过标记
     with db_lock:
         c = db.cursor()
         trow = c.execute(
@@ -306,13 +299,11 @@ def test_duplicate_dispatch_is_idempotent(client):
     assert first.status_code == 201, first.text
     first_body = first.json()
 
-    # 运行中重复下派 → 409，不重复建单
     busy = _create(api, org_id, [TARGET_B, TARGET_A])
     assert busy.status_code == 409, busy.text
     assert busy.json()["detail"]["error_code"] == "DISPATCH_IN_PROGRESS"
     assert len(calls) == 2
 
-    # 终态后重复下派 → 复用既有 dispatch 与 child issue，200
     with db_lock:
         c = db.cursor()
         c.execute("UPDATE grape_t_org_dispatch SET status='completed' WHERE id=?",
@@ -355,7 +346,6 @@ def test_invalid_target_rejected(client):
     api, _state, _calls, _triggers = client
     org_id = _seed_org()
     _seed_standard(org_id)
-    # 关联到别的组织，等价于未关联该组织
     from src.domains.mgmt.user.org_db import create_org
 
     other = create_org(slug=f"{SLUG}-other", name="other", owner_id=OTHER_UID)
@@ -374,7 +364,9 @@ def test_non_admin_forbidden(client):
 
     assert add_org_member(org_id, MEMBER_UID, "member")
     state["role_uid"] = MEMBER_UID
+    assert _create(api, org_id, [TARGET_A]).status_code == 201
 
+    state["role_uid"] = OTHER_UID
     resp = _create(api, org_id, [TARGET_A])
     assert resp.status_code == 403, resp.text
     assert resp.json()["detail"]["error_code"] == "PERMISSION_DENIED"
@@ -402,7 +394,6 @@ def test_bot_token_missing_isolated(client, monkeypatch):
     assert by_repo[TARGET_A]["status"] == "running"
     assert by_repo[TARGET_B]["status"] == "failed"
     assert "BOT_TOKEN_MISSING" in by_repo[TARGET_B]["error"]
-    # 仍有 TARGET_A 在途：批次必须保持 running，不能提前终态收口（否则长尾会漏收口）
     assert body["status"] == "running"
 
 
@@ -411,7 +402,6 @@ def test_scene_resolution_failure_isolated(client):
     org_id = _seed_org()
     _seed_repo(ORG_REPO_KEY, org_id)
     _seed_repo(TARGET_A, org_id, dev_scene=SCENE_A, scene_id=SCENE_A)
-    # TARGET_B 关联组织但没有任何 active 场景，且未配置默认场景
     _seed_repo(TARGET_B, org_id)
     _seed_org_issue(org_id)
 
@@ -437,12 +427,10 @@ def test_sweep_aggregates_completion_and_timeout(client):
 
     with db_lock:
         c = db.cursor()
-        # TARGET_A 完成
         c.execute(
             "UPDATE issue SET status='completed', stage='done' WHERE repo_key=? AND issue_number=?",
             (TARGET_A, by_repo[TARGET_A]["child_issue_number"]),
         )
-        # TARGET_B 超时（2h 前开始，仍 active）
         old = (datetime.now(timezone.utc) - timedelta(hours=3)).strftime("%Y-%m-%d %H:%M:%S")
         c.execute(
             "UPDATE grape_t_org_dispatch_target SET started_at=? WHERE repo_key=? AND dispatch_id=?",
@@ -466,7 +454,6 @@ def test_sweep_aggregates_completion_and_timeout(client):
             (f"%{TARGET_A}%",)).fetchall()]
     assert "dispatch_partial_failed" in events
 
-    # 重试后完成 → dispatch completed
     resp = api.post(
         f"/api/orgs/{org_id}/dispatches/{created['dispatch_id']}"
         f"/targets/{TARGET_B}/retry"
@@ -569,7 +556,6 @@ def test_retry_reuses_child_issue(client):
 
 
 def test_concurrent_dispatch_single_batch(client):
-    """R1：并发发起同 targets 下派只落一条批次（幂等键唯一 + 同临界区查建）。"""
     api, _state, calls, _triggers = client
     org_id = _seed_org()
     _seed_standard(org_id)
@@ -585,7 +571,7 @@ def test_concurrent_dispatch_single_batch(client):
                 context={"goal": "race"}, title="并发下派", description="范围描述",
                 scene_id="", user={"id": UID, "username": USERNAME}))
             return status
-        except Exception as exc:  # HTTPException(409) 并发窗口落败
+        except Exception as exc:
             return getattr(exc, "status_code", 500)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -599,11 +585,10 @@ def test_concurrent_dispatch_single_batch(client):
     assert len(rows) == 1, statuses
     assert rows[0][1]
     assert statuses == [201, 409], statuses
-    assert len(calls) == 2  # 仅胜出线程建了两个子单
+    assert len(calls) == 2
 
 
 def test_idempotency_key_unique_index_blocks_duplicate(client):
-    """R1：批次幂等键唯一索引在 DB 层阻断重复批次（跨进程并发兜底）。"""
     api, _state, _calls, _triggers = client
     org_id = _seed_org()
     _seed_standard(org_id)
@@ -629,7 +614,6 @@ def test_idempotency_key_unique_index_blocks_duplicate(client):
 
 
 def test_sweep_recovers_stale_pending_target(client):
-    """R2：建单中途重启遗留的 pending 目标被超时回收，dispatch 收敛且可再次下派。"""
     api, _state, _calls, _triggers = client
     org_id = _seed_org()
     _seed_standard(org_id)
@@ -654,19 +638,16 @@ def test_sweep_recovers_stale_pending_target(client):
     assert detail["targets"][0]["status"] == "failed"
     assert "timeout" in detail["targets"][0]["error"]
 
-    # 终态后同 targets 再下派不再永久 409
     again = _create(api, org_id, [TARGET_A])
     assert again.status_code == 200, again.text
     assert again.json()["dispatch_id"] == did
 
 
 def test_timeout_query_uses_parameterized_utc_cutoff():
-    """R2'：MySQL 兼容层只翻译无参 datetime('now')，带修饰符方言不得进入 SQL。"""
     import inspect
 
     from src.domains.mgmt import org_dispatch
 
-    # 超时改为证据判定：_timeout_targets 委托 refresh，时间基准走参数化 helper
     source = inspect.getsource(org_dispatch._timeout_targets)
     assert "_refresh_targets_from_issues" in source
     helper = inspect.getsource(org_dispatch._target_timeout_cutoff)
@@ -675,7 +656,6 @@ def test_timeout_query_uses_parameterized_utc_cutoff():
 
 
 def test_cancel_held_when_target_already_completed(client):
-    """R3：子单已完成时取消不下发 cancelled，返回未取消目标且状态不漂移。"""
     api, _state, _calls, _triggers = client
     org_id = _seed_org()
     _seed_standard(org_id)
@@ -708,7 +688,6 @@ def test_cancel_held_when_target_already_completed(client):
 
 
 def test_retry_cancels_inflight_and_marks_trigger_failure(client, monkeypatch):
-    """R4：重试前终止原在途 agent；pipeline 跳过（ok=false）时立即置 TRIGGER_FAILED。"""
     api, _state, _calls, _triggers = client
     org_id = _seed_org()
     _seed_standard(org_id)
@@ -756,7 +735,6 @@ def test_retry_cancels_inflight_and_marks_trigger_failure(client, monkeypatch):
 
 
 def test_concurrent_retry_only_triggers_once(client, monkeypatch):
-    """R4'：并发重试只有一个请求能抢占 failed→running 并触发 pipeline。"""
     import asyncio
     import threading
     from concurrent.futures import ThreadPoolExecutor
@@ -819,7 +797,6 @@ def test_concurrent_retry_only_triggers_once(client, monkeypatch):
 
 
 def test_retry_rebuild_preserves_description(client, monkeypatch):
-    """R5：无子单目标重试重建后，子 Issue 目标范围与首次一致。"""
     api, _state, calls, _triggers = client
     org_id = _seed_org()
     _seed_standard(org_id)
@@ -845,9 +822,8 @@ def test_retry_rebuild_preserves_description(client, monkeypatch):
     by_repo = {t["repo_key"]: t for t in body["targets"]}
     assert by_repo[TARGET_B]["status"] == "failed"
     assert not by_repo[TARGET_B]["child_issue_number"]
-    assert len(calls) == 1  # 仅 TARGET_A 建成子单
+    assert len(calls) == 1
 
-    # 修复 token 后重试 → 重建子单，保留原目标范围描述
     monkeypatch.setattr(
         user_db, "get_gitcode_token", lambda repo_key="", user_id=0: "bot-token-ok",
     )
@@ -877,7 +853,6 @@ def test_retry_rebuild_preserves_description(client, monkeypatch):
 
 
 def test_org_dispatch_openapi_is_dual_scope(client):
-    """#1264 依赖：组织下派 CLI 可由 session token 调用，组织权限仍由路由显式校验。"""
     schema = app.openapi()
     operations = {
         "/api/orgs/{org_id}/dispatches": ("post", "get"),
@@ -897,7 +872,6 @@ def test_org_dispatch_openapi_is_dual_scope(client):
 
 
 def test_sweep_marks_target_failed_on_a2a_dispatch_failure(client):
-    """A2A 派发失败后子 Issue 停在 processing/issue，target 不能永久 running。"""
     api, _state, _calls, _triggers = client
     org_id = _seed_org()
     _seed_standard(org_id)
@@ -939,7 +913,6 @@ def test_sweep_marks_target_failed_on_a2a_dispatch_failure(client):
 
 
 def test_transient_a2a_failure_recovers_after_real_qa_completion(client):
-    """attempt 语义：早期 A2A 失败不得永久钉死；后续 QA completed 覆盖旧失败。"""
     api, _state, _calls, _triggers = client
     org_id = _seed_org()
     _seed_standard(org_id)
@@ -970,7 +943,6 @@ def test_transient_a2a_failure_recovers_after_real_qa_completion(client):
                                "WHERE dispatch_id=? AND repo_key=?", (dispatch_id, TARGET_A)).fetchone()
     assert status == "failed" and fc == "transient", (status, fc)
 
-    # 后续 QA 真实完成：旧 attempt 失败被覆盖
     with db_lock:
         c = db.cursor()
         c.execute("UPDATE issue SET status='pending_review', stage='qa' WHERE repo_key=? AND issue_number=?",
@@ -990,10 +962,6 @@ def test_transient_a2a_failure_recovers_after_real_qa_completion(client):
 
 
 def test_consecutive_transient_a2a_failures_exhaust_budget(client):
-    """连续瞬时 A2A 失败按失败事件计数：预算耗尽才转 needs_review。
-
-    retry_count 是「连续瞬时失败次数」：同一条失败事件不重复计数，人工重试清零。
-    """
     api, _state, _calls, _triggers = client
     org_id = _seed_org()
     _seed_standard(org_id)
@@ -1032,7 +1000,6 @@ def test_consecutive_transient_a2a_failures_exhaust_budget(client):
 
 
 def test_a2a_failure_seq_reads_event_field_not_result_text(client):
-    """失败计数读事件序号字段，而不是从 result 文案里反解 seq（QA CS5-16）。"""
     from src.domains.mgmt import org_dispatch
 
     with db_lock:
@@ -1051,7 +1018,6 @@ def test_a2a_failure_seq_reads_event_field_not_result_text(client):
 
 
 def test_terminal_same_conclusion_decision_is_evidence_only():
-    """终态同结论只刷新证据（不抬 revision）：防止聚合 recheck 每分钟重派。"""
     import json
     from src.domains.mgmt.org_dispatch import _target_decision
 
@@ -1070,7 +1036,6 @@ def test_terminal_same_conclusion_decision_is_evidence_only():
 
 
 def test_evidence_only_write_keeps_revision(client):
-    """evidence_only 写回只更新证据，不动 revision / 不触发终态收口。"""
     api, _state, _calls, _triggers = client
     org_id = _seed_org()
     _seed_standard(org_id)
@@ -1121,7 +1086,6 @@ def test_evidence_only_write_keeps_revision(client):
 
 
 def test_timeout_with_pr_evidence_is_needs_review_not_failed(client):
-    """超时但有 PR 证据：不能判失败，交人工补 QA。"""
     api, _state, _calls, _triggers = client
     org_id = _seed_org()
     _seed_standard(org_id)
@@ -1150,11 +1114,6 @@ def test_timeout_with_pr_evidence_is_needs_review_not_failed(client):
 
 
 def test_transient_failed_target_times_out_to_needs_review(client):
-    """瞬时失败后无新失败事件、又越过超时：预算视为耗尽转人工，批次可收口。
-
-    QA CS5-16 回归：此前 timeout_status 与原 failed 相同直接返回 None，
-    transient failed 被聚合视为非终态，批次永久 running。
-    """
     api, _state, _calls, _triggers = client
     org_id = _seed_org()
     _seed_standard(org_id)
@@ -1186,11 +1145,6 @@ def test_transient_failed_target_times_out_to_needs_review(client):
 
 
 def test_target_transition_writes_audit(client):
-    """证据驱动的目标级收口/重开必须写 audit_logs（QA F-1 C3）。
-
-    批次仍在 running 时 target 已终态，批次终态审计覆盖不到该判定；按 dispatch
-    过滤应恰好 2 条（有 PR → needs_review，无 PR → failed），重复 sweep 不再新增。
-    """
     api, _state, _calls, _triggers = client
     org_id = _seed_org()
     _seed_standard(org_id)
@@ -1230,16 +1184,11 @@ def test_target_transition_writes_audit(client):
     assert a["evidence"]["pr_number"] == 6, a
     assert b["to_status"] == "failed" and b["failure_class"] == "timeout", b
     assert b["outcome"] == "failed_retryable", b
-    # 重复 sweep 不再新增审计（同状态同证据不重复落库）
     org_dispatch._refresh_targets_from_issues(dispatch_id)
     assert len(_audit_rows()) == 2
 
 
 def test_repeated_refresh_on_timed_out_target_does_not_rewrite(client):
-    """连续 sweep 不重写已超时终态目标：target revision / outbox / closure 不增长。
-
-    覆盖两条超时终态：有 PR → needs_review，无 PR → failed。
-    """
     api, _state, _calls, _triggers = client
     org_id = _seed_org()
     _seed_standard(org_id)
@@ -1291,7 +1240,6 @@ def test_repeated_refresh_on_timed_out_target_does_not_rewrite(client):
 
 
 def test_batch_with_completed_and_transient_failure_stays_running(client):
-    """一个完成 + 一个瞬时失败：批次不能提前 partial_failed。"""
     api, _state, _calls, _triggers = client
     org_id = _seed_org()
     _seed_standard(org_id)
@@ -1311,7 +1259,6 @@ def test_batch_with_completed_and_transient_failure_stays_running(client):
 
 
 def test_retry_increments_attempt_and_clears_evidence(client):
-    """重试必须开启新 attempt，旧失败证据不再参与。"""
     api, _state, _calls, _triggers = client
     org_id = _seed_org()
     _seed_standard(org_id)
@@ -1362,10 +1309,6 @@ def test_join_policy_none_failed_min_one_success_completes_batch(client):
     ("needs_review", "needs_review", "needs_review"),
 ])
 def test_join_policy_all_terminal_aggregates(client, status_a, status_b, expected):
-    """all_terminal 三分支：全失败 → failed，部分失败 → partial_failed，其余 → needs_review。
-
-    QA CS8-02 回归：该分支排在 transient/默认口径之前，写错会静默错误收口。
-    """
     api, _state, _calls, _triggers = client
     org_id = _seed_org()
     _seed_standard(org_id)
@@ -1388,7 +1331,6 @@ def test_join_policy_all_terminal_aggregates(client, status_a, status_b, expecte
 
 
 def test_sweep_marks_target_failed_on_failed_task(client):
-    """issue_done 目标的最新中国任务失败且无在途重试时，不能等 2h 超时。"""
     api, _state, _calls, _triggers = client
     org_id = _seed_org()
     _seed_standard(org_id)
@@ -1431,7 +1373,6 @@ def test_sweep_marks_target_failed_on_failed_task(client):
 
 
 def test_sweep_marks_task_terminal_target_failed_on_blocked_task(client):
-    """Issue #4412：done_when=task_terminal 的 blocked 子任务须终态化，不能等 2h 超时。"""
     api, _state, _calls, _triggers = client
     org_id = _seed_org()
     _seed_standard(org_id)
@@ -1474,7 +1415,6 @@ def test_sweep_marks_task_terminal_target_failed_on_blocked_task(client):
 
 
 def test_sweep_marks_target_failed_on_blocked_task(client):
-    """Issue #4412：issue_done 目标的最新任务 blocked 时同样收口失败，不等 2h 超时。"""
     api, _state, _calls, _triggers = client
     org_id = _seed_org()
     _seed_standard(org_id)
@@ -1517,7 +1457,6 @@ def test_sweep_marks_target_failed_on_blocked_task(client):
 
 
 def test_create_dispatch_accepts_non_numeric_issue_ident(client):
-    """Gitee IK* 等非数字 issue ident 可正常下派（D105）。"""
     api, _state, _calls, _triggers = client
     org_id = _seed_org()
     _seed_standard(org_id)
@@ -1640,7 +1579,6 @@ def test_invalid_target_scene_falls_back_to_repo_default(client):
     )
     assert resp.status_code == 201, resp.text
     target = resp.json()["targets"][0]
-    # 源默认场景末尾若带 SRE，按组织下派策略派生 no-SRE 场景；否则原样回退。
     assert target["scene_id"] == calls[0]["scene_id"]
     assert target["scene_id"] == SCENE_A
     assert target["scene_requested"] == "scene-missing"
@@ -1671,8 +1609,57 @@ def test_unexecutable_target_scene_falls_back_to_repo_default(client, monkeypatc
     assert calls[0]["scene_id"] == SCENE_A
 
 
+def test_list_dispatches_filters_by_source_repo():
+    from src.domains.mgmt import org_dispatch
+
+    org_id = _seed_org()
+    other_repo = "gitcode:issue2112/svc-b"
+    cross_platform_repo = "github:issue2112/svc-a"
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO grape_t_org_dispatch "
+            "(id, org_id, org_issue_number, org_repo_key, status, plan_json) "
+            "VALUES ('disp-repo-a', ?, ?, ?, 'completed', '{}')",
+            (str(org_id), str(ORG_ISSUE), TARGET_A),
+        )
+        c.execute(
+            "INSERT INTO grape_t_org_dispatch "
+            "(id, org_id, org_issue_number, org_repo_key, status, plan_json) "
+            "VALUES ('disp-repo-b', ?, ?, ?, 'completed', '{}')",
+            (str(org_id), str(ORG_ISSUE), other_repo),
+        )
+        c.execute(
+            "INSERT INTO grape_t_org_dispatch "
+            "(id, org_id, org_issue_number, org_repo_key, status, plan_json) "
+            "VALUES ('disp-repo-cross', ?, ?, ?, 'completed', '{}')",
+            (str(org_id), str(ORG_ISSUE), cross_platform_repo),
+        )
+        db.commit()
+
+    scoped_a = org_dispatch.list_dispatches(
+        org_id, org_issue_number=ORG_ISSUE, org_repo_key=TARGET_A)
+    assert [i["id"] for i in scoped_a["items"]] == ["disp-repo-a"]
+
+    scoped_b = org_dispatch.list_dispatches(
+        org_id, org_issue_number=ORG_ISSUE, org_repo_key=other_repo)
+    assert [i["id"] for i in scoped_b["items"]] == ["disp-repo-b"]
+
+    mixed_case = org_dispatch.list_dispatches(
+        org_id, org_issue_number=ORG_ISSUE,
+        org_repo_key="GitCode:Issue2112/Svc-A")
+    assert [i["id"] for i in mixed_case["items"]] == ["disp-repo-a"]
+
+    github_same_name = org_dispatch.list_dispatches(
+        org_id, org_issue_number=ORG_ISSUE, org_repo_key=cross_platform_repo)
+    assert [i["id"] for i in github_same_name["items"]] == ["disp-repo-cross"]
+
+    unscoped = org_dispatch.list_dispatches(org_id, org_issue_number=ORG_ISSUE)
+    assert {i["id"] for i in unscoped["items"]} == {
+        "disp-repo-a", "disp-repo-b", "disp-repo-cross"}
+
+
 def test_lookup_org_issue_prefers_org_repo(monkeypatch):
-    """关联仓库与组织仓库存在同名 issue_number 时，必须命中组织仓库。"""
     from src.domains.mgmt import org_dispatch
     from src.domains.mgmt.user import org_db
 
@@ -1692,7 +1679,6 @@ def test_lookup_org_issue_prefers_org_repo(monkeypatch):
 
 
 def test_resolve_target_scene_ambiguous_without_recommendation(monkeypatch):
-    """多场景且无默认/推荐时不得随便挑一个，交给 AI 明确选择。"""
     from src.domains.mgmt import org_dispatch_scene as ods
 
     monkeypatch.setattr(ods, "get_repo_scene", lambda repo_key: "")
@@ -1710,7 +1696,6 @@ def test_resolve_target_scene_ambiguous_without_recommendation(monkeypatch):
 
 
 def test_resolve_target_scene_prefers_explicit_recommendation(monkeypatch):
-    """显式推荐（AI 选场景）优先于默认/唯一，且必须可执行。"""
     from src.domains.mgmt import org_dispatch_scene as ods
 
     monkeypatch.setattr(ods, "get_repo_scene", lambda repo_key: "s_default")
@@ -1727,11 +1712,6 @@ def test_resolve_target_scene_prefers_explicit_recommendation(monkeypatch):
 
 
 def test_child_body_org_follows_target_repo_org_after_rebind(client):
-    """#4352：建单正文内嵌 org_id 取子 Issue 所属组织（目标仓当前托管组织）。
-
-    模拟下派后仓库跨组织重绑定：重试重建子单时正文应内嵌新组织，而不是批次归属组织，
-    保证与 ``issue.org_id``（managed_repos.org_id 权威）一致。
-    """
     api, _state, calls, _triggers = client
     org_id = _seed_org()
     _seed_standard(org_id)
@@ -1771,7 +1751,6 @@ def test_child_body_org_follows_target_repo_org_after_rebind(client):
 
 
 def test_child_issue_org_falls_back_to_dispatch_org(monkeypatch):
-    """#4352：目标仓库无托管组织时，正文 org_id 回退 dispatch 归属组织。"""
     from src.domains.mgmt import org_dispatch
 
     monkeypatch.setattr("src.domains.mgmt.user.org_db.get_org_id_by_repo_key",
@@ -1796,10 +1775,6 @@ def _create_context_dispatch(api, org_id) -> str:
 
 
 def test_context_route_visible_to_child_issue_org_member(client, monkeypatch):
-    """#4352：子 Issue 所属组织成员经路由读取批次快照 → 200 且 files 非空。
-
-    调用者需为子 Issue 所属组织成员（路由先校验组织存在 + 成员身份）。
-    """
     from src.domains.mgmt.user.org_db import add_org_member, create_org
 
     api, state, _calls, _triggers = client
@@ -1828,7 +1803,6 @@ def test_context_route_visible_to_child_issue_org_member(client, monkeypatch):
 
 
 def test_context_route_forbidden_for_other_org_member(client):
-    """#4352：已存在的他组织成员读取不可见批次 → 403 ORG_DISPATCH_FORBIDDEN。"""
     from src.domains.mgmt.user.org_db import add_org_member, create_org
 
     api, state, _calls, _triggers = client
@@ -1847,7 +1821,6 @@ def test_context_route_forbidden_for_other_org_member(client):
 
 
 def test_context_route_not_found_for_missing_dispatch(client):
-    """#4352：dispatch 不存在 → 404 ORG_DISPATCH_NOT_FOUND（成员校验通过后）。"""
     api, _state, _calls, _triggers = client
     org_id = _seed_org()
     _seed_standard(org_id)
@@ -1889,16 +1862,11 @@ def _org_issue_status(issue_number: int = ORG_ISSUE) -> str:
 
 
 def test_failed_target_keeps_running_until_long_tail_completes(client, monkeypatch):
-    """一个目标失败 + 另一个仍在跑：批次必须保持 running，完成后一次收口。
-
-    旧实现会在这里提前 partial_failed 并占用收口幂等键，2h recheck 窗口
-    耗尽后长尾目标完成也不会再收口。
-    """
     api, _state, _calls, _triggers = client
     org_id = _seed_org()
     _seed_repo(ORG_REPO_KEY, org_id)
     _seed_repo(TARGET_A, org_id, dev_scene=SCENE_A, scene_id=SCENE_A)
-    _seed_repo(TARGET_B, org_id)  # 无场景 → 建单时立即失败
+    _seed_repo(TARGET_B, org_id)
     _seed_org_issue(org_id)
     posted = _patch_comment_post(monkeypatch)
 
@@ -1909,7 +1877,6 @@ def test_failed_target_keeps_running_until_long_tail_completes(client, monkeypat
     assert created["status"] == "running"
     assert not _closure_rows(created["dispatch_id"])
 
-    # 长尾目标（模拟长尾 2h 窗口内完成）完成后，下一轮 sweep 才收口。
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -1932,11 +1899,10 @@ def test_failed_target_keeps_running_until_long_tail_completes(client, monkeypat
 
 
 def test_cancel_allowed_after_one_target_failed_while_other_running(client, monkeypatch):
-    """旧实现 partial_failed 后 cancel 直接 400；新实现允许取消仍在途的目标。"""
     api, _state, _calls, _triggers = client
     org_id = _seed_org()
     _seed_repo(ORG_REPO_KEY, org_id)
-    _seed_repo(TARGET_A, org_id)  # 无场景 → 立即失败
+    _seed_repo(TARGET_A, org_id)
     _seed_repo(TARGET_B, org_id, dev_scene=SCENE_B, scene_id=SCENE_B)
     _seed_org_issue(org_id)
     _patch_comment_post(monkeypatch)
@@ -1963,7 +1929,7 @@ def test_target_terminal_comment_outbox_is_sent_once(client, monkeypatch):
     org_id = _seed_org()
     _seed_repo(ORG_REPO_KEY, org_id)
     _seed_repo(TARGET_A, org_id, dev_scene=SCENE_A, scene_id=SCENE_A)
-    _seed_repo(TARGET_B, org_id)  # 失败目标
+    _seed_repo(TARGET_B, org_id)
     _seed_org_issue(org_id)
     posted = _patch_comment_post(monkeypatch)
 
@@ -1987,7 +1953,6 @@ def test_target_terminal_comment_outbox_is_sent_once(client, monkeypatch):
 
 
 def test_retry_after_partial_failed_creates_new_closure_revision(client, monkeypatch):
-    """重试后回到同一 terminal_status 也要重新收口，不能被旧幂等键锁死。"""
     api, _state, _calls, _triggers = client
     from src.domains.mgmt.user import db as user_db
     from src.domains.mgmt import org_dispatch
@@ -1995,7 +1960,6 @@ def test_retry_after_partial_failed_creates_new_closure_revision(client, monkeyp
     org_id = _seed_org()
     _seed_standard(org_id)
     posted = _patch_comment_post(monkeypatch)
-    # A 建单失败、B 正常 running
     monkeypatch.setattr(
         user_db, "get_repo_bot_token",
         lambda repo_key="": "" if repo_key == TARGET_A else "bot-token-ok",
@@ -2004,7 +1968,6 @@ def test_retry_after_partial_failed_creates_new_closure_revision(client, monkeyp
     by_repo = {t["repo_key"]: t for t in created["targets"]}
     assert by_repo[TARGET_A]["status"] == "failed"
 
-    # 完成 B → 第一次收口（A failed + B completed = partial_failed）
     with db_lock:
         db.cursor().execute(
             "UPDATE issue SET status='completed', stage='done' "
@@ -2016,7 +1979,6 @@ def test_retry_after_partial_failed_creates_new_closure_revision(client, monkeyp
     first_rows = _closure_rows(created["dispatch_id"])
     assert first_rows and first_rows[-1][2] == "finalized"
 
-    # 重试 A，且再次失败：dispatch 仍 partial_failed，但 revision 必须前进并重新收口
     monkeypatch.setattr(
         org_dispatch, "_trigger_child_issue",
         lambda repo_key, issue_number, scene_id: {"ok": False, "seq": 0},
@@ -2032,7 +1994,6 @@ def test_retry_after_partial_failed_creates_new_closure_revision(client, monkeyp
 
 
 def test_second_different_target_batch_rejected_while_active(client):
-    """同一 org issue 只允许一个 active batch，避免跨批次互相改写父状态。"""
     api, _state, _calls, _triggers = client
     org_id = _seed_org()
     _seed_standard(org_id)
@@ -2045,11 +2006,10 @@ def test_second_different_target_batch_rejected_while_active(client):
 
 
 def test_comment_outbox_handles_multiple_rows(client, monkeypatch):
-    """一次 drain 多行时，UPDATE 会把 cursor.description 清空，不能复用列描述。"""
     api, _state, _calls, _triggers = client
     org_id = _seed_org()
     _seed_repo(ORG_REPO_KEY, org_id)
-    _seed_repo(TARGET_A, org_id)  # 两个都无场景 → 两条失败 outbox
+    _seed_repo(TARGET_A, org_id)
     _seed_repo(TARGET_B, org_id)
     _seed_org_issue(org_id)
     posted = _patch_comment_post(monkeypatch)
@@ -2071,7 +2031,6 @@ def test_comment_outbox_handles_multiple_rows(client, monkeypatch):
 
 
 def test_needs_review_target_advances_to_completed_after_human_confirm(client, monkeypatch):
-    """人审通过（child completed）必须把 needs_review target 推进到 completed。"""
     api, _state, _calls, _triggers = client
     org_id = _seed_org()
     _seed_repo(ORG_REPO_KEY, org_id)
@@ -2100,12 +2059,11 @@ def test_needs_review_target_advances_to_completed_after_human_confirm(client, m
     d = api.get(f"/api/orgs/{org_id}/dispatches/{created['dispatch_id']}").json()
     assert d["targets"][0]["status"] == "completed", d
     assert d["status"] == "completed", d
-    assert _org_issue_status() == "pending_review"
+    assert _org_issue_status() == "completed"
 
 
 
 def test_org_dispatch_skips_terminal_sre_without_copying_scene():
-    """不复制场景：源场景末尾 SRE 通过 skip 预检查放行，target 只打跳过标记。"""
     from src.domains.mgmt import org_dispatch
     from src.domains.mgmt.pipeline_config import create_custom_scene, get_pipeline_config
 
@@ -2129,28 +2087,24 @@ def test_org_dispatch_skips_terminal_sre_without_copying_scene():
     assert detail["scene_id"] == SCENE_A, detail
     cfg = get_pipeline_config(SCENE_A, repo_key=TARGET_A, use_cache=False) or {}
     assert [n.get("id") for n in cfg.get("nodes") or []] == ["vod", "issue", "coding", "qa", "sre"]
-    # QA 真正完成（最新任务=qa/completed）才收口
     status, _ = org_dispatch._terminal_status_for(
         "issue_done", issue_status="pending_review", stage="qa",
         task_status="completed", merged=False, sre_skipped=True,
         task_agent_type="qa")
     assert status == "completed"
 
-    # QA 还在跑：即使 issue pending_review 也不能提前收口
     status, _ = org_dispatch._terminal_status_for(
         "issue_done", issue_status="pending_review", stage="qa",
         task_status="running", merged=False, sre_skipped=True,
         task_agent_type="qa")
     assert status == "", status
 
-    # 非 QA 的最新任务 completed + issue pending_review：不能冒充 QA 完成
     status, _ = org_dispatch._terminal_status_for(
         "issue_done", issue_status="pending_review", stage="qa",
         task_status="completed", merged=False, sre_skipped=True,
         task_agent_type="coding")
     assert status == "", status
 
-    # QA 已过、SRE 失败/在跑：父 target 仍收口 completed（P0-1）
     for _stage, _status, _task in (("sre", "failed", "failed"),
                                    ("sre", "active", "running"),
                                    ("deploy", "failed", "failed")):
@@ -2159,8 +2113,41 @@ def test_org_dispatch_skips_terminal_sre_without_copying_scene():
             task_status=_task, merged=False, sre_skipped=True)
         assert status == "completed", (_stage, _status, status)
 
-    # QA 自身失败：不得伪装成功
     status, _ = org_dispatch._terminal_status_for(
         "issue_done", issue_status="failed", stage="qa",
         task_status="failed", merged=False, sre_skipped=True)
     assert status == "", status
+
+
+def test_org_entry_scene_is_never_a_target_pipeline(monkeypatch):
+    from src.domains.mgmt import org_dispatch_scene
+
+    monkeypatch.setattr(org_dispatch_scene, "get_scenes",
+                        lambda repo_key="": [{"id": "custom-org-1",
+                                              "scene_type": "org"}])
+    monkeypatch.setattr(org_dispatch_scene, "get_repo_scene",
+                        lambda repo_key: "custom-org-1")
+    monkeypatch.setattr(org_dispatch_scene, "scene_exists_in_repo",
+                        lambda scene_id, repo_key: True)
+
+    resolved = org_dispatch_scene.resolve_target_scene_detail("gitcode:a/b")
+    assert resolved["scene_id"] == ""
+    assert any("org entry scene" in w for w in resolved["warnings"])
+
+
+def test_sre_failure_is_reported_but_never_blocks_closure():
+    from src.domains.mgmt import org_dispatch
+
+    status, error = org_dispatch._terminal_status_for(
+        "issue_done", issue_status="pending_review", stage="sre",
+        task_status="failed", merged=False, sre_skipped=True,
+        sre_status="failed")
+    assert status == "completed"
+    assert error.startswith("sre_failed:")
+
+    status, error = org_dispatch._terminal_status_for(
+        "issue_done", issue_status="pending_review", stage="sre",
+        task_status="completed", merged=False, sre_skipped=True,
+        sre_status="completed")
+    assert status == "completed"
+    assert error == ""

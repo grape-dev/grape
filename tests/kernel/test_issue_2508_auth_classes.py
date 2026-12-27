@@ -1,10 +1,4 @@
-"""Issue #2508 session-token auth failure classes (kernel side).
-
-Split out of tests/runtime because the code under test is
-src/kernel/auth_sdk/auth_token.py + src/api/deps.py classification, and
-tests/README maps src/kernel/** to tests/kernel/**.
-"""
-import uuid  # noqa: F401
+import uuid
 
 from fastapi import FastAPI, Depends
 from fastapi.testclient import TestClient
@@ -49,7 +43,7 @@ def _probe_client():
 
 
 def _token_for_task(task_id, status):
-    from src.api.auth_token import issue_session_token, _sha256
+    from src.kernel.auth_sdk.auth_token import issue_session_token, _sha256
     _seed_task(task_id, 0, status)
     token = issue_session_token(session_key=task_id, repo_key=REPO_KEY, agent_type="coding")
     with db_lock:

@@ -1,20 +1,3 @@
-"""Issue #3317：git-repo contents 404 成因归因 + #9768 空数组形态收敛（QA 复审后重写）.
-
-公开接口 seams（一 seam 一测试，全部经 REST 端点，不测内部函数）：
-- path 不在该 ref → 404 detail.error_code=path_not_in_ref；detail.code 保持既有 int 404
-- 同一 path 在 A 分支存在、B 分支不存在 → B 归因为 path_not_in_ref（非笼统 404）
-- 类型不符（文件带尾斜杠 / 文件当目录继续下钻）→ 同一成因同一 error_code=type_mismatch
-- 目录列举带/不带尾斜杠 × 带/不带 ref 四组合均 200 且条目一致
-- #9768 空数组形态：上游 200 [] 不再丢条目（tree 校验后按目录列举返回，含根目录）
-- 空数组 + 路径确实不存在 → 可判定 404 path_not_in_ref（不再静默空数组）
-- 默认分支 ≠ main：归因用解析出的真实默认分支，不拿 main 当事实
-- 归因不可判定（默认分支解析失败 / ref 探测失败 / tree 探测失败 / 目录列举不可用）→ 原样透传上游 404
-- 成本：正常 200 列举零额外上游调用；404 归因的 ref 探测只打一次（QA 复审：commits 不重复探测）
-
-去重说明（QA 复审 P3）：ref_not_found 的根目录/子路径两例断言已在
-`tests/mgmt/test_git_repo_api.py::test_contents_nonexistent_branch_ref_404` /
-`test_contents_root_nonexistent_ref_404` 中锁定，本文件不再重复。
-"""
 import os
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -24,11 +7,11 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(
     os.path.dirname(__file__), "..", "data", "test_sessions.db"))
 os.environ.setdefault("DEVOPS_DB_BACKEND", "sqlite")
 
-from fastapi.testclient import TestClient  # noqa: E402
+from fastapi.testclient import TestClient
 
-from src.api.main import app  # noqa: E402
-from src.api.deps import get_current_user_or_api_key  # noqa: E402
-from src.domains.mgmt.user.repo_manager import UpstreamAPIError  # noqa: E402
+from src.api.main import app
+from src.api.deps import get_current_user_or_api_key
+from src.domains.mgmt.user.repo_manager import UpstreamAPIError
 
 UID = 98735
 OWNER = "o"
@@ -50,15 +33,6 @@ def _client(monkeypatch):
 
 
 class FakeRepo:
-    """最小上游仓库：branches={branch: {path: "tree"|"blob"}}。
-
-    形态开关（复现真实上游各缺陷面）：
-    - contents 只认精确路径，**带尾斜杠一律 404**（#9768 形态）
-    - `empty_dirs` 里的目录：不带尾斜杠返回 200 `[]`（#9768 条目丢失形态）
-    - `broken` 里的路径：contents 404（目录存在但列举不可用）
-    - `branches_broken`/`commits_broken`/`trees_broken`：对应探测上游 500（归因不可判定）
-    commits?sha= 解析 ref → 根 tree sha；git/trees/{sha} 返回单层条目。
-    """
 
     def __init__(self, branches, default_branch="main"):
         self.branches = {b: dict(files) for b, files in branches.items()}
@@ -157,7 +131,6 @@ def fake_repo(monkeypatch):
     return _install
 
 
-# ===================== path 不在该 ref =====================
 
 def test_path_not_in_ref_code_and_echo(_client, fake_repo):
     fake_repo({"main": {"src": "tree", "src/a.py": "blob"}})
@@ -185,7 +158,6 @@ def test_same_path_missing_in_other_branch_is_path_not_in_ref(_client, fake_repo
     assert d["path"] == "src/agent"
 
 
-# ===================== 类型不符（同因同码） =====================
 
 def test_file_with_trailing_slash_is_type_mismatch(_client, fake_repo):
     fake_repo({"main": {"README.md": "blob"}})
@@ -198,7 +170,6 @@ def test_file_with_trailing_slash_is_type_mismatch(_client, fake_repo):
 
 
 def test_file_used_as_directory_shares_type_mismatch_code(_client, fake_repo):
-    """README.md/ 与 README.md/sub 是同一成因（文件当目录），必须同一 error_code。"""
     fake_repo({"main": {"README.md": "blob"}})
     r = _client.get(f"{BASE}/contents/README.md/sub?ref=main")
     assert r.status_code == 404
@@ -209,7 +180,6 @@ def test_file_used_as_directory_shares_type_mismatch_code(_client, fake_repo):
     assert d["path"] == "README.md/sub"
 
 
-# ===================== 目录列举尾斜杠四组合一致 =====================
 
 @pytest.mark.parametrize("slash", ["", "/"])
 @pytest.mark.parametrize("ref_query", ["", "?ref=main"])
@@ -220,10 +190,8 @@ def test_dir_listing_trailing_slash_four_combinations(_client, fake_repo, slash,
     assert [e["name"] for e in r.json()] == ["a.py"]
 
 
-# ===================== #9768 空数组形态收敛 =====================
 
 def test_empty_array_listing_filled_from_tree(_client, fake_repo):
-    """上游 200 []（条目丢失）→ tree 校验后按目录列举返回，不再丢条目。"""
     repo = fake_repo({"main": {"src": "tree", "src/a.py": "blob"}})
     repo.empty_dirs = {"src"}
     for path in ("src", "src/"):
@@ -241,7 +209,6 @@ def test_empty_array_root_listing_filled_from_tree(_client, fake_repo):
 
 
 def test_empty_array_for_missing_path_is_path_not_in_ref(_client, fake_repo):
-    """空数组但 tree 确认路径不存在 → 可判定 404（不再静默返回空数组）。"""
     repo = fake_repo({"main": {"src": "tree", "src/a.py": "blob"}})
     repo.empty_dirs = {"ghost"}
     r = _client.get(f"{BASE}/contents/ghost?ref=main")
@@ -252,7 +219,6 @@ def test_empty_array_for_missing_path_is_path_not_in_ref(_client, fake_repo):
     assert d["path"] == "ghost"
 
 
-# ===================== 默认分支解析（不拿 main 当事实） =====================
 
 def test_default_branch_not_main_attribution_uses_resolved_ref(_client, fake_repo):
     fake_repo({"trunk": {"src": "tree", "src/a.py": "blob"}}, default_branch="trunk")
@@ -265,10 +231,6 @@ def test_default_branch_not_main_attribution_uses_resolved_ref(_client, fake_rep
 
 
 def test_default_branch_resolution_failure_passes_through(_client, fake_repo):
-    """默认分支解析失败 → 归因不可判定 → 原样透传（不得在猜测的 main 上归因）。
-
-    透传仍回带请求入参（ref/path），但没有 error_code（不臆造成因）。
-    """
     repo = fake_repo({"main": {"README.md": "blob"}})
     repo.branches_broken = True
     r = _client.get(f"{BASE}/contents/no/such")
@@ -280,10 +242,8 @@ def test_default_branch_resolution_failure_passes_through(_client, fake_repo):
     assert d["path"] == "no/such"
 
 
-# ===================== 归因不可判定 → 透传 =====================
 
 def test_ref_probe_failure_passes_through(_client, fake_repo):
-    """ref 探测上游 500 → 不能断言 path 不存在，原样透传。"""
     repo = fake_repo({"main": {"src": "tree", "src/a.py": "blob"}})
     repo.commits_broken = True
     r = _client.get(f"{BASE}/contents/README.md?ref=main")
@@ -295,7 +255,6 @@ def test_ref_probe_failure_passes_through(_client, fake_repo):
 
 
 def test_tree_probe_failure_passes_through(_client, fake_repo):
-    """tree 探测上游 500（结构异常同源）→ 不能断言 path 不存在，原样透传。"""
     repo = fake_repo({"main": {"src": "tree", "src/a.py": "blob"}})
     repo.trees_broken = True
     r = _client.get(f"{BASE}/contents/no/such?ref=main")
@@ -306,7 +265,6 @@ def test_tree_probe_failure_passes_through(_client, fake_repo):
 
 
 def test_dir_listing_unavailable_passes_through(_client, fake_repo):
-    """目录确实存在但上游列举不可用 → 不谎报成因（不是 type_mismatch），原样透传 404。"""
     repo = fake_repo({"main": {"src": "tree", "src/a.py": "blob"}})
     repo.broken = {"src"}
     for path in ("src", "src/"):
@@ -327,7 +285,6 @@ def test_upstream_403_still_passthrough(monkeypatch):
     assert r.json()["detail"]["code"] == 403
 
 
-# ===================== 成本与零回归 =====================
 
 def test_normal_listing_has_zero_extra_upstream_calls(_client, fake_repo):
     repo = fake_repo({"main": {"src": "tree", "src/a.py": "blob"}})
@@ -337,7 +294,6 @@ def test_normal_listing_has_zero_extra_upstream_calls(_client, fake_repo):
 
 
 def test_404_attribution_reuses_single_ref_probe(_client, fake_repo):
-    """404 归因的 ref 探测只打一次（QA 复审：commits 曾被两处各打一次）。"""
     repo = fake_repo({"main": {"src": "tree", "src/a.py": "blob"}})
     r = _client.get(f"{BASE}/contents/src/a/b?ref=main")
     assert r.status_code == 404

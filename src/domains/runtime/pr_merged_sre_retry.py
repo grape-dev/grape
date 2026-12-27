@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 
 from __future__ import annotations
 
@@ -8,7 +7,6 @@ import threading
 
 from src.kernel.config import log
 
-# 进程内调度去重（同 seq 只挂一条重试链）
 _DEFAULT_ATTEMPTS = 6
 
 _DEFAULT_BASE_DELAY = 60
@@ -47,10 +45,6 @@ def _release_seq(seq: int) -> None:
 def _normalize_params(repo_key, seq, agent_type, backend, skill_name, skill_id,
                       skill_path, evt, issue_id="", runtime_id=0,
                       scene_id="", scene_uid: "int | str" = "") -> dict:
-    # Issue #4486: user_id (formerly scene_uid) is a UUID string since D105 —
-    # int() raises on it and drops the whole retry chain. When it cannot be
-    # resolved, fall back to the scene owner so the retried task is never
-    # created with user_id=0 (a scope=user engine can never claim that).
     _scene_uid = str(scene_uid or "").strip()
     try:
         from src.kernel.user_ids import has_user_id
@@ -133,7 +127,7 @@ def _run_attempt(n: int, p: dict, attempts: int, base_delay=None) -> None:
         else:
             _schedule_attempt(n + 1, p, attempts, base_delay)
 
-def _claim_for_redispatch(seq: int) -> bool:
+def claim_for_redispatch(seq: int) -> bool:
     from src.kernel.session_manager import db, db_lock
     try:
         with db_lock:
@@ -144,7 +138,8 @@ def _claim_for_redispatch(seq: int) -> bool:
                 return False
             c.execute(
                 "UPDATE events SET status='running', exit_code=NULL, completed_at='', "
-                "structured_output=NULL, result='' WHERE seq=? AND status='failed'",
+                "structured_output=NULL, result='', failure_info='' "
+                "WHERE seq=? AND status='failed'",
                 (seq,))
             claimed = (c.rowcount or 0) > 0
             db.commit()
@@ -155,7 +150,7 @@ def _claim_for_redispatch(seq: int) -> bool:
                         "SELECT repo_key, issue_id, agent_type FROM events "
                         "WHERE seq=? LIMIT 1", (seq,)).fetchone()
                 if row:
-                    from src.api.event_store import (claim_event_guard,
+                    from src.domains.runtime.event_store import (claim_event_guard,
                                                      update_event_guard_seq)
                     claim_event_guard(row[0], row[1] or "#0", row[2] or "")
                     update_event_guard_seq(row[0], row[1] or "#0", row[2] or "", seq)
@@ -165,6 +160,9 @@ def _claim_for_redispatch(seq: int) -> bool:
     except Exception as e:
         log.warning(f"[496-retry] claim check seq={seq} failed: {e}")
         return False
+
+
+_claim_for_redispatch = claim_for_redispatch
 
 def _redispatch(p: dict, engine_id: int, pool: str) -> bool:
     seq = p["seq"]
@@ -193,30 +191,21 @@ def _dispatch_picked(p: dict, engine_id: int, pool: str) -> None:
     from src.domains.runtime.pipeline.event_pipeline import (
         is_plugin_mode, _enqueue_pipeline_task, _resolve_pool_engine_source)
     seq = p["seq"]
-    # 场景上下文以重试参数为准（本链路只在 scene_id 非空时挂链，见
-    # schedule_pr_merged_sre_retry）；evt 未必自带 scene_id，只拿 evt 推导会把
-    # 场景绑定误记成 auto。显式来源（scene_missing）仍然优先。
     _src_ctx = dict(p.get("evt") or {})
     if p.get("scene_id") and not (_src_ctx.get("scene_id") or _src_ctx.get("_scene_id")):
         _src_ctx["scene_id"] = p["scene_id"]
     _pool_src = _resolve_pool_engine_source(
         pool, p.get("_pool_engine_source", "") or "", _src_ctx)
-    # Issue #5978：pool 非空且来源为显式（scene/directed，或重试参数带场景）→ 显式集合
     try:
         from src.domains.runtime.engine.engine_select import resolve_pool_explicit as _rpe_496
         _pool_exp = _rpe_496(pool, _pool_src, scene_id=p.get("scene_id") or "")
     except Exception as _rpe_exc:
-        # QA CS3-02 整改（2026-12-05）：静默回填 pool_explicit=0 无服务端痕迹——落
-        # WARNING + 堆栈。
         log.warning(f"resolve_pool_explicit fallback failed, defaulting "
                     f"pool_explicit=0 (broadcast semantics): {_rpe_exc}",
                     exc_info=True)
         _pool_exp = 0
     _be = engine_name(engine_id) or p["backend"] or ""
     if not engine_id and is_plugin_mode():
-        # 无主池广播（plugin 模式 engine_id=0）：pool 限定认领范围，来源=scene
-        # backend 兜底先于参数校验（run_pipeline 广播分支为 backend or "opencode"，
-        # 广播路径不因 backend 为空而失败）
         _be = _be or "opencode"
         if not p["skill_name"]:
             raise RuntimeError(f"missing dispatch params backend={_be!r} "
@@ -305,7 +294,6 @@ def _mark_retry_exhausted(seq: int, attempts: int, err=None) -> None:
         except Exception as e:
             log.warning(f"[496-retry] exhausted fail-close seq={seq} error: {e}")
     if status in ("failed", "running"):
-        # Issue #544 L4：断链收口 → Issue 可见提示评论（失败留痕之外的用户面通知）
         try:
             _notify_issue_broken_chain(_bk_repo, _bk_issue, note)
         except Exception as _ne:

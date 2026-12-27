@@ -1,8 +1,3 @@
-"""双轨安装回填测试（Issue #742 §7.8 test_installation_migration_backfill）。
-
-§5.3 第 1 步：load_eligible_bots 双轨语义 → grape_t_channel_installation 行生成正确
-（app_id 去重语义、scope 判定、fingerprint、app 跨仓库共享）。
-"""
 import importlib.util
 import os
 import sqlite3
@@ -37,13 +32,11 @@ def _fresh_db():
 
 
 def test_backfill_user_track_dedup_by_app_id():
-    """user 轨：同 app_id 多用户行 → 一条安装（app_id 去重语义 L1570）。"""
     conn = _fresh_db()
     c = conn.cursor()
     c.execute("INSERT INTO chat_agent_session (user_id, repo_key, im_app_id, im_app_secret) VALUES (101,'','app_chat_1','s1')")
     c.execute("INSERT INTO chat_agent_session (user_id, repo_key, im_app_id, im_app_secret) VALUES (102,'','app_chat_1','s1dup')")
     c.execute("INSERT INTO chat_agent_session (user_id, repo_key, im_app_id, im_app_secret) VALUES (103,'','app_chat_2','s2')")
-    # repo_key 非空的行不属于用户轨（load_eligible_bots WHERE repo_key=''）
     c.execute("INSERT INTO chat_agent_session (user_id, repo_key, im_app_id, im_app_secret) VALUES (104,'iso/r','app_chat_3','s3')")
     conn.commit()
 
@@ -54,7 +47,6 @@ def test_backfill_user_track_dedup_by_app_id():
 
 
 def test_backfill_repo_track_shared_app():
-    """repo 轨：app 可跨仓库共享 → 每仓库一条安装（陷阱 11 守卫）。"""
     conn = _fresh_db()
     c = conn.cursor()
     c.execute("INSERT INTO devops_agent_session (repo_key, agent_type, im_app_id, im_app_secret) VALUES ('iso/r1','vod','app_vod','sv')")
@@ -69,7 +61,6 @@ def test_backfill_repo_track_shared_app():
 
 
 def test_backfill_repo_track_respects_im_provider():
-    """repo 轨也必须按 im_provider 落 channel_type（否则企微重启后被当飞书建连）。"""
     conn = _fresh_db()
     c = conn.cursor()
     c.execute("INSERT INTO devops_agent_session (repo_key, agent_type, im_app_id, im_app_secret, im_provider) "
@@ -93,22 +84,17 @@ def test_backfill_scope_and_fingerprint():
     backfill_installations(conn)
     inst = list_installations(conn)[0]
     assert inst["scope"] == "user" and inst["channel_type"] == "feishu"
-    assert inst["config_fingerprint"]  # 凭证轮转热重建依据（§4.2 fingerprint）
+    assert inst["config_fingerprint"]
     assert inst["status"] == "active"
 
 
 def test_backfill_is_insert_only_and_never_overwrites_ui_config():
-    """幂等：重复回填不增行；且**不覆盖**既有安装的 config。
-
-    A2 收尾后 legacy 列不再随 UI 更新（UI 只写 grape_t_channel_installation），
-    若回填还按 legacy 覆盖 config，会把新 secret 打回旧值 → 引擎用旧凭证连不上。
-    """
     conn = _fresh_db()
     c = conn.cursor()
     c.execute("INSERT INTO chat_agent_session (user_id, repo_key, im_app_id, im_app_secret) VALUES (300,'','app_y','sec_v1')")
     conn.commit()
     backfill_installations(conn)
-    backfill_installations(conn)  # 幂等重跑
+    backfill_installations(conn)
     assert len(list_installations(conn)) == 1
 
     c.execute("UPDATE chat_agent_session SET im_app_secret='sec_v2' WHERE im_app_id='app_y'")

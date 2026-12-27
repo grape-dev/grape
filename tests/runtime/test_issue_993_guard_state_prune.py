@@ -1,4 +1,3 @@
-"""Issue #993 R9/R10：branch_guard_state TTL 清理 + preflight 并发查询。"""
 import os
 import sys
 import time
@@ -79,7 +78,6 @@ def test_sweeper_helper_calls_prune(monkeypatch):
     assert cleanup._sweep_branch_guard_state() == 7
 
 
-# ===================== R10: preflight 并发 =====================
 def test_preflight_runs_two_queries_concurrently(monkeypatch):
     bg.save_lease_state(RK, "feat/pf", expected_remote_sha="sha_x")
     seen = []
@@ -104,13 +102,12 @@ def test_preflight_runs_two_queries_concurrently(monkeypatch):
     elapsed = time.perf_counter() - t0
 
     assert verdict["allowed"] is True
-    # 并发 ⇒ 总耗时 ≈ max(0.1, 0.2) 而不是 0.3
     assert elapsed < 0.28, elapsed
     starts = [t for name, t in seen if name.endswith("_start")]
     assert max(starts) - min(starts) < 0.1, "两次查询应几乎同时发起"
 
 
-def test_preflight_fail_open_when_one_query_raises(monkeypatch):
+def test_preflight_blocks_when_one_query_raises(monkeypatch):
     bg.save_lease_state(RK, "feat/pf2", expected_remote_sha="")
 
     def boom(rk, br, token=""):
@@ -119,7 +116,9 @@ def test_preflight_fail_open_when_one_query_raises(monkeypatch):
     monkeypatch.setattr(bg, "resolve_remote_head", boom)
     monkeypatch.setattr(bg, "fetch_pr_state", lambda rk, br, token="": {"state": "open", "number": 2})
     verdict = bg.preflight_push(RK, "feat/pf2", token="tk")
-    assert verdict["allowed"] is True and verdict["remote_sha"] == "" and verdict["pr"]["number"] == 2
+    assert verdict["allowed"] is False
+    assert verdict["reason_code"] == bg.REASON_CODE_RUNTIME_ERROR
+    assert verdict["reason"] == "guard_state_unavailable"
 
 
 def test_preflight_still_blocks_merged_with_concurrency(monkeypatch):

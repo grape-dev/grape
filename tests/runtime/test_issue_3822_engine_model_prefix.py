@@ -1,17 +1,3 @@
-"""Issue #3822 轨 C-3：`opengw/<id>` 与 `<id>` 前缀归一 + 本地查表类诊断。
-
-生产证据（SRE 轨 A，评论 202862302）：
-  - 网关 BYOK key 的 `/v1/models` 只有**裸 id**（`glm-5.3`、`deepseek-v4.1-flash-1017` ...）；
-  - 带 provider 前缀写法 `opengw/glm-5.3` → HTTP 404 `Model not found`；
-  - `Model not found: <provider>/<model>`（8 条）是 opencode **本地**查表失败。
-
-本用例锁定公开契约：
-  1. `split_model_prefix`：已知 provider 前缀才剥，未知前缀原样保留（不误拆含 `/` 的模型名）；
-  2. `read_opencode_model_config`：`models` 键重复 provider 前缀 → `local_issues` 的 `prefixed_key`，
-     比对口径取裸 id（不产生「网关清单里有却报缺失」的假差异）；
-  3. default 裸 id 未被 provider `models` 声明 → `local_issues` 的 `undeclared_default`；
-  4. `validate_engine_model`：本地查表诊断 → `misaligned`，文案给出可执行改写建议且附可用列表。
-"""
 import json
 import os
 import sys
@@ -51,14 +37,12 @@ class TestSplitModelPrefix:
         assert engine_model.split_model_prefix("glm-5.3", {"opengw"}) == ("", "glm-5.3")
 
     def test_unknown_prefix_not_split(self):
-        """首段不是已知 provider 时不拆——避免把自带 `/` 的模型名误归一。"""
         assert engine_model.split_model_prefix("org/model-x", {"opengw"}) == ("", "org/model-x")
 
     def test_identity_when_no_provider_ids(self):
         assert engine_model.split_model_prefix("opengw/glm-5.3", None) == ("opengw", "glm-5.3")
 
     def test_provider_prefix_case_insensitive(self):
-        """provider 段键大小写与 model 前缀不一致时仍归一（避免误判缺失）。"""
         assert engine_model.split_model_prefix("OpenGW/glm-5.3", {"opengw"}) == ("OpenGW", "glm-5.3")
 
 
@@ -69,7 +53,6 @@ class TestOpencodePrefixedModelsKey:
             "provider": {
                 "opengw": {
                     "options": {"baseURL": BASE, "apiKey": "{env:OPENCODE_API_KEY}"},
-                    # 键重复 provider 前缀 → opencode 本地按裸 id 查表会失败
                     "models": {"opengw/glm-5.3": {}, "opengw/glm-5.3-flash": {}},
                 }
             },
@@ -82,7 +65,6 @@ class TestOpencodePrefixedModelsKey:
                    and i.get("expected") == "glm-5.3" for i in issues)
 
     def test_comparison_uses_bare_ids(self, tmp_path):
-        """比对口径取裸 id：网关清单里有 `glm-5.3` → 不再误报「缺失 glm-5.3」。"""
         cfg = engine_model.read_opencode_model_config(_write(tmp_path, self._cfg()), env=_env())
         models = cfg["targets"][0]["models"]
         assert "glm-5.3" in models and "glm-5.3-flash" in models
@@ -93,9 +75,9 @@ class TestOpencodePrefixedModelsKey:
             "opencode", config_path=_write(tmp_path, self._cfg()), env=_env(),
             fetch=_fetch_available())
         assert res["status"] == "misaligned"
-        assert "opengw/glm-5.3" in res["message"]        # 配置原值
-        assert "glm-5.3" in res["message"]               # 建议的裸 id
-        assert "glm-5.3-flash" in res["message"]         # 可用列表（差异可见）
+        assert "opengw/glm-5.3" in res["message"]
+        assert "glm-5.3" in res["message"]
+        assert "glm-5.3-flash" in res["message"]
 
     def test_prefixed_key_in_list_form_models(self, tmp_path):
         cfg = self._cfg()
@@ -105,12 +87,6 @@ class TestOpencodePrefixedModelsKey:
 
 
 class TestUndeclaredProviderPrefix:
-    """default 的 provider 段未在 `provider` 块声明（opencode 内置 provider 形态）。
-
-    回归锁定：此前 `split_model_prefix` 只在首段属已声明 provider 时才剥，`deepseek/<id>`
-    （provider 段未声明 deepseek）会把带前缀的整串当 default_model 发给网关 → 404
-    "Model not found" → 探活误判引擎 unhealthy。未声明前缀时仍须以**裸 id** 比对/探活。
-    """
 
     def _cfg(self):
         return {
@@ -161,16 +137,14 @@ class TestOpencodeUndeclaredDefault:
                    and i.get("model") == "deepseek-v4.1-flash-1017" for i in issues)
 
     def test_validate_rejects_even_when_gateway_list_ok(self, tmp_path):
-        """网关清单里模型存在，但 provider 未声明 → 运行期本地查表必失败，注册期拒绝。"""
         res = engine_model.validate_engine_model(
             "opencode", config_path=_write(tmp_path, self._cfg()), env=_env(),
             fetch=_fetch_available())
         assert res["status"] == "misaligned"
         assert "deepseek-v4.1-flash-1017" in res["message"]
-        assert "models" in res["message"]                # 可执行建议指向 provider models
+        assert "models" in res["message"]
 
     def test_bare_default_single_provider_undeclared(self, tmp_path):
-        """default 无 provider 前缀且仅一个 provider：仍应按该 provider 的 models 查表。"""
         cfg = {
             "model": "deepseek-v4.1-flash-1017",
             "provider": {"opengw": {
@@ -184,7 +158,6 @@ class TestOpencodeUndeclaredDefault:
                    and i.get("model") == "deepseek-v4.1-flash-1017" for i in issues)
 
     def test_provider_without_models_map_not_rejected(self, tmp_path):
-        """provider 未声明 models（内置 provider 形态）→ 不做本地查表判定，避免误拒。"""
         cfg = {
             "model": "custom/deepseek-v4.1-flash-1017",
             "provider": {"custom": {"options": {"baseURL": BASE, "apiKey": "{env:OPENCODE_API_KEY}"}}},
@@ -206,7 +179,6 @@ class TestOpencodeUndeclaredDefault:
 
 
 class TestDualOpencodeConfig:
-    """`opencode.json` 与 `opencode.jsonc` 并存：按「有 model 的那份」校验（Issue #3822 实机形态）。"""
 
     def _home(self, tmp_path, monkeypatch, json_cfg, jsonc_cfg):
         home = tmp_path / "home"

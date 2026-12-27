@@ -1,14 +1,3 @@
-"""Issue #6678：任务视图 event_seq 域标注 + events detail 404 分域。
-
-Seam（公开接口）：
-- `GET /api/runtime/tasks/{task_id}/detail`（runtime_task_detail）
-- `GET /api/tasks/current`（tasks_current）
-- `GET /api/events/detail/{seq}`（events_detail）
-
-autopilot 任务的 event_seq 落在 9e8 合成域，与 events 表 live seq 属两套命名空间。
-任务视图须回传 seq_domain，events detail 的「无行」分支须可区分「真缺失」与「另一域」，
-且 live seq 行为不回退。
-"""
 import os
 import sys
 import uuid
@@ -23,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src.api.main import app
-from src.api import auth_token
+from src.kernel.auth_sdk import auth_token
 from src.kernel.session_manager import db, db_lock
 
 client = TestClient(app)
@@ -50,12 +39,15 @@ def _clean():
 
 @pytest.fixture
 def api_user():
-    from src.api.deps import require_no_session_token, require_no_session_token_or_admin
+    from src.api.deps import (require_no_session_token, require_no_session_token_or_admin,
+                              require_runtime_read)
     user = {"id": "u6678", "username": "tester"}
     app.dependency_overrides[require_no_session_token] = lambda: user
     app.dependency_overrides[require_no_session_token_or_admin] = lambda: user
+    app.dependency_overrides[require_runtime_read] = lambda: user
     yield user
-    for dep in (require_no_session_token, require_no_session_token_or_admin):
+    for dep in (require_no_session_token, require_no_session_token_or_admin,
+                require_runtime_read):
         app.dependency_overrides.pop(dep, None)
 
 
@@ -95,7 +87,6 @@ def _insert_live_event():
 
 
 class TestTaskViewsSeqDomain:
-    """三个任务视图共用同一 seq 域投影：detail / current / runtime tasks list。"""
 
     def _by_view(self, view, task_id):
         if view == "detail":

@@ -53,10 +53,6 @@
             :style="{
               borderColor: current === key ? p.color : undefined,
               background: current === key ? p.bg : undefined,
-              boxShadow:
-                current === key
-                  ? '0 8px 24px color-mix(in srgb, ' + p.color + ' 16%, transparent)'
-                  : undefined,
             }"
             @click="p.disabled ? null : (current = key)"
           >
@@ -127,13 +123,14 @@
 
             <!-- Issue #3799：渠道风控暂停卡片 + 三个恢复入口（PR #1983 审查 Required） -->
             <div v-if="pausedLive" class="imc__paused">
-              <div class="imc__paused-title">{{ imt('paused_title') }}</div>
-              <div class="imc__paused-meta">
+              <div class="imc__paused-title">{{ pausedLive.unbound ? imt('unbound_title') : imt('paused_title') }}</div>
+              <div v-if="!pausedLive.unbound" class="imc__paused-meta">
                 <span>{{ imt('paused_owner') }}: {{ pausedLive.owner_user_id || '-' }}</span>
                 <span>{{ imt('paused_last') }}: {{ pausedLive.last_pause_at || '-' }}</span>
                 <span>{{ imt('paused_next') }}: {{ pausedLive.next_retry_at || '-' }}</span>
               </div>
-              <div v-if="pausedLive.alert_state === 'firing'" class="imc__paused-alert">
+              <div v-else class="imc__paused-hint">{{ imt('unbound_hint') }}</div>
+              <div v-if="!pausedLive.unbound && pausedLive.alert_state === 'firing'" class="imc__paused-alert">
                 {{ imt('paused_alerting') }}
               </div>
               <div class="imc__paused-actions">
@@ -161,6 +158,7 @@
                   </AGButton>
                 </template>
                 <AGButton
+                  v-if="!pausedLive.unbound"
                   size="sm"
                   variant="plain"
                   :disabled="recoverBusy"
@@ -460,6 +458,8 @@ function badgeOf(key) {
   const cfg = platformConfig(key)
   // 过期暂停（进程崩溃遗留行）：stale 只表示无新写入，渠道不一定可用，
   // 故排在 paused 之前独立标出，避免被显示成健康。
+  // 未完成绑定（占位符 bot_token）优先于暂停态：这不是风控/会话失效，须提示重新扫码
+  if (inst && inst.unbound) return { tone: 'no', text: imt('badge_unbound') }
   if (inst && inst.stale) return { tone: 'no', text: imt('badge_stale') }
   if (inst && inst.paused) return { tone: 'no', text: imt('badge_paused') }
   if (inst && inst.connected) return { tone: 'ok', text: imt('badge_connected') }
@@ -515,15 +515,18 @@ function loadLive() {
           installation_id: it.installation_id || '',
           owner_user_id: it.owner_user_id || '',
           paused: !!it.paused,
+          unbound: !!it.unbound,
           stale: !!h.stale,
           available: !!h.available,
           last_pause_at: h.last_pause_at || it.last_pause_at || '',
           next_retry_at: h.next_retry_at || it.next_retry_at || '',
           alert_state: h.alert_state || '',
         }
-        // 同类型多安装：优先保留 paused 的那条（渠道卡片按「最坏状态」展示）
+        // 同类型多安装：按「最坏状态」保留。未完成绑定（unbound）优先于风控暂停，
+        // 与 badgeOf 的判定一致，避免后到的 connected/paused 行覆盖未绑定行。
         const prev = map[it.channel_type]
-        if (prev && prev.paused && !entry.paused) return
+        if (prev && prev.unbound) return
+        if (prev && prev.paused && !entry.paused && !entry.unbound) return
         map[it.channel_type] = entry
       })
       live.value = map
@@ -535,7 +538,7 @@ function loadLive() {
 
 const pausedLive = computed(function () {
   const st = live.value[current.value]
-  return st && st.paused ? st : null
+  return st && (st.paused || st.unbound) ? st : null
 })
 const recoverBusy = ref(false)
 const recoverHint = ref('')
@@ -1260,12 +1263,13 @@ load()
   gap: 4px;
   padding: 4px 12px;
   border: 1px solid transparent;
-  border-radius: 999px;
+  border-radius: 10px;
   background: transparent;
   /* <button> 不会继承链接的内联色，不写死就落回 UA 默认黑（暗色下等于看不见） */
   color: var(--c-text-2);
   font-family: inherit;
   font-size: 12px;
+  font-weight: 600;
   cursor: pointer;
   text-decoration: none;
 }

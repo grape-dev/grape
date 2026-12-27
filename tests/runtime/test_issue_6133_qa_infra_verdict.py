@@ -1,18 +1,6 @@
-"""Issue #6133：QA 会话因沙箱驱逐（SIGHUP）/ exit_code=-1 中断时，
-verdict 归一化为可重试的 ``infra_error``，不得落 ``verdict=fail``、
-不得触发 coding 整改式重派。
-
-覆盖：
-- classify_qa_conclusion：infra 信号（SIGHUP / cause=sandbox_evict / exit_code<0）
-  命中且无 review finding → infra_error；有 finding / 普通失败 → 维持原语义；
-- 结构化原因码与 duration 提取；
-- A2A coding 派发门禁：最新 QA 为 infra_error 时阻断整改重派并留痕；
-- watchdog 终态预检：最新 QA 段 infra_error 跳过 coding 重派、建议重试 qa；
-- gate_or_annotate 节点失败分支：infra_error 不落「QA 未通过」标注。
-"""
 import json
 
-from src.api.qa_gate import (
+from src.domains.runtime.qa_gate import (
     QA_VERDICT_INFRA_ERROR,
     classify_qa_conclusion,
     detect_qa_infra_termination,
@@ -41,7 +29,6 @@ class TestClassifyInfraSignal:
         assert verdict == QA_VERDICT_INFRA_ERROR
 
     def test_real_review_finding_wins_over_signal(self):
-        # 已有真实审查结论时优先按审查结论处理（不误吞整改需求）。
         verdict = classify_qa_conclusion(
             "failed", "审查不通过：2 条 Required 未修复，cause=sandbox_evict")
         assert verdict == "fail"
@@ -99,20 +86,34 @@ class TestCodingDispatchGateInfra(A2AGuardTestBase):
 
         monkeypatch.setattr(repogit, "resolve_pr_head_from_api", _fake)
 
-    def _seed_qa(self, result, head=HEAD, status="failed"):
-        from src.api.event_store import append_event
+    def _seed_qa(self, result, head=HEAD, status="failed", failure_info=None,
+                 exit_code=None):
+        import json as _json
+        from src.domains.runtime.event_store import append_event
         payload = {"issue_number": "5", "pr_number": PR,
                    "context": result, "_review_head_sha": head}
+
+        def _on_insert(c, seq):
+            if failure_info is not None:
+                c.execute("UPDATE events SET failure_info=? WHERE seq=?",
+                          (_json.dumps(failure_info, ensure_ascii=False), seq))
+            if exit_code is not None:
+                c.execute("UPDATE events SET exit_code=? WHERE seq=?", (exit_code, seq))
+
         return append_event(
             repo_key=REPO_KEY, event_type="a2a_event", title="A2A: qa",
             issue_id="#5", source="a2a", agent_type="qa", summary="A2A: → qa",
-            payload=payload, status=status, result=result)
+            payload=payload, status=status, result=result,
+            on_insert=_on_insert)
 
     def test_infra_error_blocks_coding_remediation(self, monkeypatch):
         client = self._setup()
         self._patch_live_head(monkeypatch)
         seq = self._seed_qa(
-            "SIGHUP(cause=sandbox_evict) exit_code=-1 duration=152.1s")
+            "QA 会话被基础设施中断",
+            failure_info={"cause": "sandbox_evict", "exit_code": -1,
+                          "duration": 152.1},
+            exit_code=-1)
 
         resp = client.post("/api/a2a", json=self._body())
         assert resp.status_code == 200, resp.text
@@ -128,14 +129,13 @@ class TestCodingDispatchGateInfra(A2AGuardTestBase):
         assert data.get("next_step") == "retry_qa"
         assert (data.get("detail") or {}).get("reason_code") == "infra.sandbox_evict"
         assert (data.get("detail") or {}).get("retry_agent") == "qa"
-        # 顶层 reason_code/message 不得被 _A2A_SKIP_RESERVED_KEYS 过滤降级。
         assert data.get("reason_code") == "infra.sandbox_evict", data
         assert "infrastructure" in (data.get("message") or ""), data
 
     def test_real_fail_still_dispatches_coding(self, monkeypatch):
         client = self._setup()
         self._patch_live_head(monkeypatch)
-        self._seed_qa("有 1 条 Critical 未处理，需整改")
+        self._seed_qa("有 1 条 Critical 未处理，需整改", status="completed")
 
         resp = client.post("/api/a2a", json=self._body())
         assert resp.status_code == 200, resp.text
@@ -177,7 +177,7 @@ class TestWatchdogInfraRetry:
 
 class TestGateAnnotateInfra:
     def test_node_failure_infra_not_annotated(self, monkeypatch):
-        import src.api.qa_gate as qg
+        import src.domains.runtime.qa_gate as qg
 
         monkeypatch.setattr(
             qg, "qa_gate_check",
@@ -194,9 +194,6 @@ class TestGateAnnotateInfra:
         assert info["conclusion"] == QA_VERDICT_INFRA_ERROR
         assert called == []
 
-# 服务端停机兜底文案（src/domains/runtime/agents/executor.py 的
-# _SHUTDOWN_EVENT_REASON）：中文停机语料必须与 infra 信号同口径剥离，
-# 否则“未完成”会命中未闭环规则被误判为 review finding。
 SHUTDOWN_TEXT = "任务被系统重启/停机中断，可能未完成，请重派"
 
 
@@ -217,7 +214,6 @@ class TestDaemonShutdownText:
             "failed", SHUTDOWN_TEXT, failure_info=info) == QA_VERDICT_INFRA_ERROR
 
     def test_short_english_finding_is_not_swallowed(self):
-        # QA 复审 item：只剥离终止语料，"2 tests failed" 仍应判真实 finding。
         assert classify_qa_conclusion(
             "failed", "2 tests failed", exit_code=-1,
             failure_info={"cause": "sandbox_evict"}) == "fail"
@@ -229,7 +225,7 @@ class TestDaemonShutdownText:
 
 class TestQaGateExtendedColumns:
     def _patch_gate(self, monkeypatch):
-        import src.api.qa_gate as qg
+        import src.domains.runtime.qa_gate as qg
         monkeypatch.setattr(qg, "_issue_tags", lambda num: ("#5", "5"))
         monkeypatch.setattr(qg, "_issue_scene_key", lambda *a, **k: "default")
         monkeypatch.setattr(qg, "pipeline_has_qa_node", lambda *a, **k: True)
@@ -241,7 +237,7 @@ class TestQaGateExtendedColumns:
             lambda *a, **k: row)
 
     def test_latest_event_reads_extended_columns(self, monkeypatch):
-        import src.api.qa_gate as qg
+        import src.domains.runtime.qa_gate as qg
         self._patch_gate(monkeypatch)
         row = (11, "failed", SHUTDOWN_TEXT, "", None, -1, 12.5,
                json.dumps({"cause": "sandbox_evict"}))
@@ -253,7 +249,7 @@ class TestQaGateExtendedColumns:
         assert evt["failure_info"] == {"cause": "sandbox_evict"}
 
     def test_qa_gate_check_uses_structured_evidence(self, monkeypatch):
-        import src.api.qa_gate as qg
+        import src.domains.runtime.qa_gate as qg
         self._patch_gate(monkeypatch)
         row = (11, "failed", SHUTDOWN_TEXT, "", None, -1, 12.5,
                json.dumps({"cause": "sandbox_evict"}))
@@ -296,7 +292,6 @@ class TestWatchdogStructuredEvidence:
 
 
 class TestSegmentFallbackShapes:
-    """回退形态的列序必须与消费端下标一致（Issue #6133 QA 复审）。"""
 
     def _patch_query(self, monkeypatch, rows_by_len):
         from src.domains.runtime import public as runtime_public
@@ -374,7 +369,7 @@ class TestQaGateLatestEventMidFallback:
 
 class TestQaGateSevenColConsumer:
     def test_latest_event_seven_col_row_keeps_exit_code(self, monkeypatch):
-        import src.api.qa_gate as qg
+        import src.domains.runtime.qa_gate as qg
 
         monkeypatch.setattr(qg, "_issue_tags", lambda num: ("#5", "5"))
         monkeypatch.setattr(qg, "_issue_scene_key", lambda *a, **k: "default")

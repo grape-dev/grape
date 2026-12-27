@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="560" viewBox="0 0 1120 560" role="img" aria-labelledby="title desc">
+  <title id="title">模板生命周期 UML 状态机</title>
+  <desc id="desc">draft、published、disabled 三态；初始伪状态进入 draft；发布、源失效、内容变更、重新出现和探测自转移。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#334155"/>
+    </marker>
+    <marker id="arrowRed" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#b91c1c"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#b45309"/>
+    </marker>
+    <filter id="shadow" x="-5%" y="-5%" width="110%" height="110%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.12"/>
+    </filter>
+  </defs>
+
+  <rect width="1120" height="560" rx="16" fill="#f8fafc"/>
+  <text x="32" y="42" fill="#0f172a" font-family="Inter, 'Noto Sans SC', sans-serif" font-size="22" font-weight="700">模板生命周期 · UML 状态机</text>
+  <text x="32" y="66" fill="#475569" font-family="Inter, 'Noto Sans SC', sans-serif" font-size="12">review_status = draft / published / disabled；probe_status = pending / ok / failed / stale</text>
+
+  <!-- initial pseudostate -->
+  <circle cx="78" cy="196" r="10" fill="#0f172a"/>
+  <path d="M 88 196 H 156" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="108" y="184" fill="#475569" font-family="Inter, 'Noto Sans SC', sans-serif" font-size="11">[source=READY]</text>
+
+  <!-- draft state -->
+  <g filter="url(#shadow)">
+    <rect x="160" y="126" width="250" height="140" rx="14" fill="#eff6ff" stroke="#2563eb" stroke-width="1.6"/>
+  </g>
+  <line x1="160" y1="170" x2="410" y2="170" stroke="#93c5fd"/>
+  <text x="176" y="154" fill="#1e3a8a" font-family="Inter, 'Noto Sans SC', sans-serif" font-size="20" font-weight="700">draft</text>
+  <text x="176" y="192" fill="#1e40af" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">entry / enabled = 0</text>
+  <text x="176" y="212" fill="#1e40af" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">do / probe: pending | ok | failed</text>
+  <text x="176" y="232" fill="#1e40af" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">description changed → stale</text>
+  <text x="176" y="252" fill="#1d4ed8" font-family="Inter, 'Noto Sans SC', sans-serif" font-size="11">待探测 / 可发布 / 待重探</text>
+
+  <!-- published state -->
+  <g filter="url(#shadow)">
+    <rect x="560" y="126" width="250" height="140" rx="14" fill="#ecfdf5" stroke="#15803d" stroke-width="1.6"/>
+  </g>
+  <line x1="560" y1="170" x2="810" y2="170" stroke="#86efac"/>
+  <text x="576" y="154" fill="#14532d" font-family="Inter, 'Noto Sans SC', sans-serif" font-size="20" font-weight="700">published</text>
+  <text x="576" y="192" fill="#166534" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">entry / enabled = 1</text>
+  <text x="576" y="212" fill="#166534" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">invariant: probe = ok</text>
+  <text x="576" y="232" fill="#166534" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">source = ready</text>
+  <text x="576" y="252" fill="#166534" font-family="Inter, 'Noto Sans SC', sans-serif" font-size="11">在线 · 可创建新沙箱</text>
+
+  <!-- disabled state -->
+  <g filter="url(#shadow)">
+    <rect x="560" y="352" width="250" height="140" rx="14" fill="#fef2f2" stroke="#b91c1c" stroke-width="1.6"/>
+  </g>
+  <line x1="560" y1="396" x2="810" y2="396" stroke="#fca5a5"/>
+  <text x="576" y="380" fill="#7f1d1d" font-family="Inter, 'Noto Sans SC', sans-serif" font-size="20" font-weight="700">disabled</text>
+  <text x="576" y="418" fill="#991b1b" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">entry / enabled = 0</text>
+  <text x="576" y="438" fill="#991b1b" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">block new tasks</text>
+  <text x="576" y="458" fill="#991b1b" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">running sandboxes continue</text>
+  <text x="576" y="478" fill="#991b1b" font-family="Inter, 'Noto Sans SC', sans-serif" font-size="11">源失效 / 人工禁用</text>
+
+  <!-- draft -> published -->
+  <path d="M 410 196 H 560" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="485" y="174" text-anchor="middle" fill="#0f172a" font-family="Inter, 'Noto Sans SC', sans-serif" font-size="11">probe = ok [source=ready]</text>
+  <text x="485" y="188" text-anchor="middle" fill="#475569" font-family="Inter, 'Noto Sans SC', sans-serif" font-size="11">/ publish</text>
+
+  <!-- published -> disabled -->
+  <path d="M 685 266 V 352" stroke="#b91c1c" stroke-width="2" marker-end="url(#arrowRed)"/>
+  <text x="697" y="300" fill="#b91c1c" font-family="Inter, 'Noto Sans SC', sans-serif" font-size="11">source missing | FAILED</text>
+  <text x="697" y="314" fill="#b91c1c" font-family="Inter, 'Noto Sans SC', sans-serif" font-size="11">/ disable</text>
+
+  <!-- draft -> disabled -->
+  <path d="M 410 244 C 490 300, 500 420, 560 420" stroke="#b91c1c" stroke-width="2" fill="none" marker-end="url(#arrowRed)"/>
+  <text x="430" y="330" fill="#b91c1c" font-family="Inter, 'Noto Sans SC', sans-serif" font-size="11">source missing | FAILED</text>
+  <text x="430" y="344" fill="#b91c1c" font-family="Inter, 'Noto Sans SC', sans-serif" font-size="11">/ disable</text>
+
+  <!-- published -> draft (description changed) -->
+  <path d="M 560 146 C 520 82, 450 82, 410 146" stroke="#b45309" stroke-width="2" fill="none" marker-end="url(#arrowAmber)"/>
+  <text x="485" y="92" text-anchor="middle" fill="#b45309" font-family="Inter, 'Noto Sans SC', sans-serif" font-size="11">description changed</text>
+  <text x="485" y="106" text-anchor="middle" fill="#b45309" font-family="Inter, 'Noto Sans SC', sans-serif" font-size="11">/ probe_status = stale</text>
+
+  <!-- disabled -> draft (source reappears) -->
+  <path d="M 560 470 C 410 470, 285 330, 285 266" stroke="#334155" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <text x="350" y="500" text-anchor="middle" fill="#334155" font-family="Inter, 'Noto Sans SC', sans-serif" font-size="11">source reappears [READY]</text>
+  <text x="350" y="514" text-anchor="middle" fill="#334155" font-family="Inter, 'Noto Sans SC', sans-serif" font-size="11">/ reset probe</text>
+
+  <!-- draft self transition -->
+  <path d="M 285 126 C 285 92, 215 92, 215 126" stroke="#334155" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <text x="250" y="86" text-anchor="middle" fill="#334155" font-family="Inter, 'Noto Sans SC', sans-serif" font-size="10">probe</text>
+  <text x="250" y="100" text-anchor="middle" fill="#475569" font-family="Inter, 'Noto Sans SC', sans-serif" font-size="10">/ update probe_status</text>
+
+  <!-- note -->
+  <g>
+    <path d="M 860 126 H 1080 V 210 H 880 L 860 190 Z" fill="#fffbeb" stroke="#d97706" stroke-width="1.2" stroke-dasharray="5 4"/>
+    <text x="872" y="148" fill="#92400e" font-family="Inter, 'Noto Sans SC', sans-serif" font-size="11" font-weight="700">UML 说明</text>
+    <text x="872" y="168" fill="#92400e" font-family="Inter, 'Noto Sans SC', sans-serif" font-size="10.5">状态框：状态名 + 内部动作</text>
+    <text x="872" y="184" fill="#92400e" font-family="Inter, 'Noto Sans SC', sans-serif" font-size="10.5">转移：event [guard] / action</text>
+    <text x="872" y="200" fill="#92400e" font-family="Inter, 'Noto Sans SC', sans-serif" font-size="10.5">初始伪状态 → draft</text>
+  </g>
+
+  <text x="32" y="542" fill="#64748b" font-family="Inter, 'Noto Sans SC', sans-serif" font-size="10.5">同步未变化 → 保持现状；Provider 不可达 / 空列表 → 本轮不迁移状态；重复同步幂等。</text>
+</svg>

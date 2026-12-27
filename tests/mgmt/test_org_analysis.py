@@ -1,4 +1,3 @@
-"""组织仓库地图构建分析编排（单仓/全量/每日任务/输出分支命名）。"""
 from __future__ import annotations
 
 import json
@@ -127,11 +126,6 @@ def test_ensure_daily_task_is_idempotent():
 
 
 def test_ensure_daily_task_writes_state_columns_as_empty():
-    """关联仓库建每日分析任务时，状态三列必须显式落空串（PR #2157 门禁复审 ④）。
-
-    同 `routes/autopilot.py::create_task`：MySQL strict 下三列 NOT NULL 且默认值未归一
-    时，这条 INSERT 不给值直接 1364 → 「关联组织仓库」500。
-    """
     from src.domains.mgmt import org_analysis
 
     org = _seed_org()
@@ -143,7 +137,6 @@ def test_ensure_daily_task_writes_state_columns_as_empty():
 
 
 def test_ensure_daily_task_insert_column_list_is_exact():
-    """列清单按逗号切分后与期望集合精确相等（子串断言会把 dispatch_state 误判为命中）。"""
     import inspect
     import re
 
@@ -201,11 +194,26 @@ def test_request_single_triggers_with_params(monkeypatch):
         return {"ok": True}
 
     monkeypatch.setattr(org_analysis, "_trigger_task", _fake_trigger)
+    monkeypatch.setattr(org_analysis, "analysis_engine_ready", lambda: True)
     out = org_analysis.request_repo_analysis(org["id"], REPO_KEY, trigger="link", actor_id=UID)
     assert out["ok"] is True
     assert captured["params"]["mode"] == "single"
     assert captured["params"]["repo_key"] == REPO_KEY
     assert captured["params"]["org_id"] == org["id"]
+
+
+def test_request_single_fails_fast_without_engine(monkeypatch):
+    from src.domains.mgmt import org_analysis, org_repo_map
+
+    org = _seed_org()
+    monkeypatch.setattr(org_analysis, "analysis_engine_ready", lambda: False)
+    monkeypatch.setattr(org_repo_map, "analysis_engine_ready", lambda: False)
+    out = org_analysis.request_repo_analysis(org["id"], REPO_KEY, trigger="link", actor_id=UID)
+    assert out["ok"] is False
+    assert out["reason"] == org_analysis.NO_ENGINE_ANALYSIS_ERROR
+    status = org_repo_map.get_ai_status(org["id"], REPO_KEY)
+    assert status["status"] == "failed"
+    assert status["error"] == org_analysis.NO_ENGINE_ANALYSIS_ERROR
 
 
 def test_managed_task_name_is_user_readable():
@@ -249,7 +257,6 @@ def test_request_all_skips_when_task_running(monkeypatch):
 
 
 def test_analysis_routes_write_audit_logs(monkeypatch):
-    """C3：AI 分析三条写路由必须落审计（结果回写 / 手动触发 / 开启每日任务）。"""
     import json as _json
 
     from src.domains.mgmt import org_analysis as service
@@ -259,14 +266,12 @@ def test_analysis_routes_write_audit_logs(monkeypatch):
     org = _seed_org()
     user = {"id": UID, "auth_type": "api_key"}
 
-    # 避免真实触发 autopilot 引擎：只验证路由的审计落点。
     monkeypatch.setattr(service, "request_all_analysis",
                         lambda *a, **k: {"skipped": True, "reason": "no_repos"})
     monkeypatch.setattr(service, "request_repo_analysis",
                         lambda *a, **k: {"ok": True, "task_id": 1})
     monkeypatch.setattr(service, "ensure_analysis_automation",
                         lambda *a, **k: {"ok": True, "task_id": 1})
-    # 本用例只验证审计落点；组织中枢能力由 provisioning 用例覆盖。
     monkeypatch.setattr(org_provision, "org_hub_capabilities",
                         lambda org: {"upgrade_required": False})
 
@@ -312,7 +317,6 @@ def test_analysis_routes_write_audit_logs(monkeypatch):
 
 
 def test_analysis_task_does_not_store_reserved_custom_fields():
-    """自动创建的分析任务不能把 GRAPE_* 写进 custom_fields（前端保存会报保留冲突）。"""
     from src.domains.mgmt import org_analysis
     from src.kernel.scene_custom_env import is_reserved_name
 
@@ -328,7 +332,6 @@ def test_analysis_task_does_not_store_reserved_custom_fields():
 
 
 def test_ensure_preserves_user_custom_fields():
-    """ensure 只校正受管字段，不能清掉用户为该自动化配置的自定义变量。"""
     from src.domains.mgmt import org_analysis
 
     org = _seed_org()
@@ -351,7 +354,6 @@ def test_ensure_preserves_user_custom_fields():
 
 
 def test_migration_strips_reserved_org_analysis_custom_fields():
-    """存量任务里的 GRAPE_MANAGED_BY/GRAPE_ORG_ID/GRAPE_ANALYSIS_MODE 应被清理。"""
     from src.api.db_setup import _fn_strip_org_analysis_reserved_fields
     from src.domains.mgmt import org_analysis
 
@@ -381,7 +383,6 @@ def test_migration_strips_reserved_org_analysis_custom_fields():
 
 
 def test_ensure_task_uses_scene_work_branch():
-    """每日分析任务的 work_branch 必须跟随组织场景（新组织=grape-org）。"""
     from src.domains.mgmt import org_analysis
     from src.kernel.session_manager import db, db_lock
 
@@ -409,7 +410,6 @@ def test_ensure_task_uses_scene_work_branch():
 
 
 def test_link_schedule_marks_ai_queued_immediately(monkeypatch):
-    """关联仓库触发自动分析时，去抖窗口内也必须先写 queued，避免前端误停轮询。"""
     from src.domains.mgmt import org_analysis, org_repo_map
     from src.domains.mgmt.routes import org_repos
 
@@ -417,12 +417,11 @@ def test_link_schedule_marks_ai_queued_immediately(monkeypatch):
     monkeypatch.setattr(org_repo_map, "mark_ai_status",
                         lambda org_id, repo_key, status, **kw: marks.append(
                             (str(org_id), str(repo_key), str(status), kw)))
+    monkeypatch.setattr(org_repo_map, "analysis_engine_ready", lambda: True)
     monkeypatch.setattr(org_analysis, "ensure_analysis_automation",
                         lambda *a, **kw: 0)
     monkeypatch.setattr(org_analysis, "schedule_all_analysis",
                         lambda *a, **kw: None)
-    # 本用例只验证「去抖窗口内先写 queued」的时序；组织能力探测（legacy 门禁）
-    # 在用例里给一个确定的能力视图，避免依赖真实组织行。
     from src.domains.mgmt import org_provision as org_provision_mod
     from src.domains.mgmt.user import org_db as org_db_mod
 
@@ -434,3 +433,184 @@ def test_link_schedule_marks_ai_queued_immediately(monkeypatch):
 
     assert marks[0][0:3] == ("org-123", REPO_KEY, "queued")
     assert marks[0][3].get("triggered_by") == "link"
+
+
+def test_link_marks_failed_when_no_engine(monkeypatch):
+    from src.domains.mgmt import org_analysis, org_repo_map
+    from src.domains.mgmt.routes import org_repos
+
+    marks = []
+    monkeypatch.setattr(org_repo_map, "mark_ai_status",
+                        lambda org_id, repo_key, status, **kw: marks.append(
+                            (str(org_id), str(repo_key), str(status), kw)))
+    monkeypatch.setattr(org_repo_map, "analysis_engine_ready", lambda: False)
+    monkeypatch.setattr(org_analysis, "ensure_analysis_automation",
+                        lambda *a, **kw: 0)
+    monkeypatch.setattr(org_analysis, "schedule_all_analysis",
+                        lambda *a, **kw: None)
+    from src.domains.mgmt import org_provision as org_provision_mod
+    from src.domains.mgmt.user import org_db as org_db_mod
+
+    monkeypatch.setattr(org_db_mod, "get_org", lambda _id: {"id": "org-123"})
+    monkeypatch.setattr(org_provision_mod, "org_hub_capabilities",
+                        lambda *a, **kw: {"upgrade_required": False})
+
+    org_repos._schedule_repo_map_analysis("org-123", REPO_KEY, UID)
+
+    assert marks[0][0:3] == ("org-123", REPO_KEY, "failed")
+    assert marks[0][3].get("error") == org_repo_map.NO_ENGINE_ANALYSIS_ERROR
+
+
+def test_request_single_marks_running_after_trigger(monkeypatch):
+    from src.domains.mgmt import org_analysis
+
+    marks = []
+    monkeypatch.setattr(org_analysis, "mark_ai_status",
+                        lambda org_id, repo_key, status, **kw: marks.append(
+                            (str(org_id), str(repo_key), str(status), kw)))
+    monkeypatch.setattr(org_analysis, "analysis_engine_ready", lambda: True)
+    monkeypatch.setattr(org_analysis, "get_org",
+                        lambda _id: {"id": "org-1", "org_repo_key": "owner/org-repo"})
+    monkeypatch.setattr(org_analysis, "list_org_repos",
+                        lambda _id: [{"repo_key": "owner/repo", "is_org_repo": False}])
+    monkeypatch.setattr(org_analysis, "ensure_analysis_task", lambda *a, **kw: 7)
+    monkeypatch.setattr(org_analysis, "_trigger_task", lambda *a, **kw: {"ok": True})
+
+    result = org_analysis.request_repo_analysis("org-1", "owner/repo", trigger="manual")
+
+    assert result["ok"] is True
+    assert marks[-1][0:3] == ("org-1", "owner/repo", "running")
+
+
+def test_stalled_running_shows_failed(monkeypatch):
+    from src.domains.mgmt import org_repo_map
+
+    written = []
+    monkeypatch.setattr(org_repo_map, "mark_ai_status",
+                        lambda *a, **kw: written.append((a, kw)))
+
+    meta = {"status": "running", "updated_at": "2020-01-01T00:00:00+00:00"}
+    org_repo_map._display_ai_meta(meta, engine_ready=True, execution_state="none",
+                                  has_result=False)
+
+    assert meta["status"] == "failed"
+    assert meta["error"] == org_repo_map.ANALYSIS_STALLED_ERROR
+    assert not written
+
+
+def test_running_with_stored_result_shows_succeeded(monkeypatch):
+    from src.domains.mgmt import org_repo_map
+
+    meta = {"status": "running", "updated_at": "2020-01-01T00:00:00+00:00"}
+    org_repo_map._display_ai_meta(meta, engine_ready=True, execution_state="none",
+                                  has_result=True)
+
+    assert meta["status"] == "succeeded"
+
+
+def test_fresh_queued_shows_running_not_queued(monkeypatch):
+    from src.domains.mgmt import org_repo_map
+
+    now = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()
+    meta = {"status": "queued", "updated_at": now}
+    org_repo_map._display_ai_meta(meta, engine_ready=True, execution_state="none",
+                                  has_result=False)
+
+    assert meta["status"] == "running"
+
+
+def test_engine_probe_failure_is_unknown_not_available():
+    from src.domains.mgmt import org_repo_map
+
+    meta = {"status": "running", "updated_at": "2020-01-01T00:00:00+00:00"}
+    org_repo_map._display_ai_meta(meta, engine_ready=None, execution_state="none",
+                                  has_result=False)
+
+    assert meta["status"] == "running"
+    assert meta["engine_probe_degraded"] is True
+
+
+def test_execution_probe_failure_is_unknown_not_stalled():
+    from src.domains.mgmt import org_repo_map
+
+    meta = {"status": "running", "updated_at": "2020-01-01T00:00:00+00:00"}
+    org_repo_map._display_ai_meta(meta, engine_ready=True, execution_state=None,
+                                  has_result=False)
+
+    assert meta["status"] == "running"
+    assert meta["execution_probe_degraded"] is True
+
+
+def test_analysis_windows_defaults_and_override(monkeypatch):
+    from src.domains.mgmt import org_repo_map
+
+    assert org_repo_map.ANALYSIS_DISPATCH_GRACE_SECONDS == 60
+    assert org_repo_map.ANALYSIS_HEARTBEAT_STALE_SECONDS == 480
+    assert org_repo_map.ANALYSIS_QUEUE_GRACE_SECONDS == org_repo_map.ANALYSIS_DISPATCH_GRACE_SECONDS
+
+    monkeypatch.setenv("GRAPE_ANALYSIS_DISPATCH_GRACE_SECONDS", "90")
+    assert org_repo_map._window_seconds(
+        "GRAPE_ANALYSIS_DISPATCH_GRACE_SECONDS", 60) == 90
+
+    monkeypatch.setenv("GRAPE_ANALYSIS_HEARTBEAT_STALE_SECONDS", "abc")
+    assert org_repo_map._window_seconds(
+        "GRAPE_ANALYSIS_HEARTBEAT_STALE_SECONDS", 480) == 480
+
+    monkeypatch.setenv("GRAPE_ANALYSIS_QUEUE_GRACE_SECONDS", "1200")
+    assert org_repo_map._window_seconds(
+        "GRAPE_ANALYSIS_QUEUE_GRACE_SECONDS", 900) == 1200
+
+
+def test_analysis_engine_ready_distinguishes_unknown_from_empty(monkeypatch):
+    from src.domains.mgmt import org_repo_map
+    from src.domains.runtime import public as runtime_public
+
+    monkeypatch.setattr(runtime_public, "count_online_engines_by_credential", lambda: {})
+    assert org_repo_map.analysis_engine_ready() is None
+
+    def _boom():
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(runtime_public, "count_online_engines_by_credential", _boom)
+    assert org_repo_map.analysis_engine_ready() is None
+
+    monkeypatch.setattr(runtime_public, "count_online_engines_by_credential",
+                        lambda: {0: 1})
+    assert org_repo_map.analysis_engine_ready() is True
+
+    monkeypatch.setattr(runtime_public, "count_online_engines_by_credential",
+                        lambda: {5: 0})
+    assert org_repo_map.analysis_engine_ready() is False
+
+
+def test_analysis_execution_states_chunks_repo_keys(monkeypatch):
+    from contextlib import contextmanager
+
+    import src.kernel.bulk_read as bulk
+    from src.domains.mgmt import org_repo_map
+    from src.domains.mgmt.user import org_db as org_db_module
+
+    batches: list[int] = []
+
+    class _Cursor:
+        def execute(self, sql, params=()):
+            batches.append(len(params))
+            return self
+
+        def fetchall(self):
+            return []
+
+    @contextmanager
+    def _reader(domain=""):
+        yield _Cursor()
+
+    monkeypatch.setattr(bulk, "reader", _reader)
+    monkeypatch.setattr(org_db_module, "get_org",
+                        lambda _org_id: {"org_repo_key": "gitcode:o/org-repo"})
+
+    keys = [f"gitcode:o/repo-{i}" for i in range(org_repo_map.SQL_IN_TERMS + 1)]
+    states = org_repo_map.analysis_execution_states("org-1", keys)
+
+    assert states is not None
+    assert set(states.values()) == {"none"}
+    assert batches == [org_repo_map.SQL_IN_TERMS + 1, 2]

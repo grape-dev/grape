@@ -1,9 +1,3 @@
-"""RuntimeService RemoteProvider — HTTP API 调用 Runtime 进程（Issue #699 Phase 5）.
-
-设计依据：docs/weekly-09/grape-unified-implementation-design.md §7.4 RemoteProvider.
-
-集群模式：通过 HTTP API 调用 Runtime 进程的 /internal/* 端点。
-"""
 from __future__ import annotations
 
 from typing import Any
@@ -13,7 +7,6 @@ from src.domains.contracts.runtime_service import RuntimeService
 
 
 class RuntimeServiceRemote(RuntimeService):
-    """集群模式：通过 HTTP API 调用 Runtime 进程的 /internal/* 端点。"""
 
     def __init__(self):
         self.client = ServiceHttpClient("runtime", base_url="${GRAPE_RUNTIME_URL}")
@@ -54,18 +47,21 @@ class RuntimeServiceRemote(RuntimeService):
 
     def get_agent_session_row(self, repo_keys: list, agent_type: str, token_field: str) -> list:
         r = self.client.post("/internal/agent-sessions/row",
+                             idempotent=True,
                              json_data={"repo_keys": list(repo_keys or []),
                                         "agent_type": agent_type, "token_field": token_field})
         return list((r or {}).get("row") or [])
 
     def get_event_status_counts(self, repo_keys: list, agent_type: str) -> list:
         r = self.client.post("/internal/events/status-counts",
+                             idempotent=True,
                              json_data={"repo_keys": list(repo_keys or []), "agent_type": agent_type})
         return list((r or {}).get("rows") or [])
 
     def search_events(self, repo_keys: list, agent_type: str, keyword: str = "",
                       page: int = 1, page_size: int = 10) -> dict:
         r = self.client.post("/internal/events/search",
+                             idempotent=True,
                              json_data={"repo_keys": list(repo_keys or []), "agent_type": agent_type,
                                         "keyword": keyword, "page": page, "page_size": page_size})
         return r or {"total": 0, "rows": []}
@@ -73,6 +69,7 @@ class RuntimeServiceRemote(RuntimeService):
     def event_seq_page(self, repo_keys: list, agent_type: str, seq: int,
                        keyword: str = "", page_size: int = 10) -> "int | None":
         r = self.client.post("/internal/events/seq-page",
+                             idempotent=True,
                              json_data={"repo_keys": list(repo_keys or []), "agent_type": agent_type,
                                         "seq": int(seq), "keyword": keyword, "page_size": page_size})
         page = (r or {}).get("page")
@@ -82,13 +79,12 @@ class RuntimeServiceRemote(RuntimeService):
         return self.client.get("/internal/credentials/health")
 
     def get_inflight_task_count(self, repo_keys: list) -> int:
-        # repo_keys 是一批 "gitcode:owner/repo"，只能走 query/body，不进路径
         r = self.client.post("/internal/tasks/inflight-count",
+                             idempotent=True,
                              json_data={"repo_keys": list(repo_keys or [])})
         return int((r or {}).get("count") or 0)
 
     def get_issue_card(self, repo_key: str, issue_number: "int | str") -> dict:
-        # repo_key 含 ':' 和 '/'，不能进路径段（会被 URL 解析切碎 → 404）
         return self.client.get(
             "/internal/issues/card",
             params={"repo_key": repo_key, "issue_number": issue_number},
@@ -111,7 +107,6 @@ class RuntimeServiceRemote(RuntimeService):
         )
 
 
-    # ---- P2 服务接口补齐（N1/N2/N3/N4/N5/N11/N12） ----
 
     def list_skills(self, repo_key: str = "", q: str = "", limit: int = 50,
                     offset: int = 0) -> list:
@@ -131,13 +126,13 @@ class RuntimeServiceRemote(RuntimeService):
         return self.client.get(f"/internal/meta/{namespace}")
 
     def get_tasks_batch(self, task_ids: list) -> list:
-        return self.client.post("/internal/tasks/batch", json_data={"task_ids": list(task_ids or [])})
+        return self.client.post("/internal/tasks/batch", idempotent=True,
+                                json_data={"task_ids": list(task_ids or [])})
 
     def get_task_stats(self, repo_key: str = "", since: str = "") -> dict:
-        return self.client.post("/internal/stats/tasks",
+        return self.client.post("/internal/stats/tasks", idempotent=True,
                                 json_data={"repo_key": repo_key, "since": since})
 
-    # ---- Issue #3097：占位账号业务数据判定 / 引擎引用对账 ----
 
     def user_business_table_counts(self, user_id) -> dict:
         return self.client.get("/internal/business-table-counts",

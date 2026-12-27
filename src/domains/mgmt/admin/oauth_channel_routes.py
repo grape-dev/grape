@@ -1,5 +1,5 @@
-"""OAuthChannel（登录渠道）：GET 集合/单条；写只走子资源 credentials / enabled。"""
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 import json
 
@@ -11,7 +11,6 @@ router = APIRouter(prefix="/oauth-channels", tags=["admin"])
 
 
 def _links_of(provider: str) -> list[dict]:
-    """该渠道的授权行（读 grape_t_channel_repo_link，单源）。读失败 → 空列表。"""
     try:
         from sqlalchemy.orm import Session
 
@@ -40,8 +39,6 @@ def _item(r) -> dict:
         "accept_header": r.accept_header,
         "enabled": bool(r.enabled), "source": r.source, "config_hash": r.config_hash,
         "credential_present": {"client_id": bool(r.client_id_enc), "client_secret": bool(r.client_secret_enc)},
-        # 授权单一真源 = grape_t_channel_repo_link（channel-repo-links.json 导入 / 管理面 manual 写）；
-        # 渠道行上的 repo_links_json 是历史副本，不再作为读源。
         "repo_links": _links_of(r.provider),
         "capability": {"login": cap["login"], "login_supported": cap["login_supported"],
                         "configured": cap["configured"], "hosting": cap["hosting"]},
@@ -60,7 +57,6 @@ def list_channels(admin: dict = Depends(require_admin)):
             rows = list(OAuthChannelRepo.list_all(s))
         if rows:
             docs = load_field_docs("oauth-providers.json")
-            # 授权字段的说明来自 channel-repo-links.json（渠道卡里已无 repo_links）
             link_docs = load_field_docs("channel-repo-links.json")
             if link_docs:
                 docs["repo_links"] = {
@@ -115,6 +111,7 @@ def get_channel(channel: str, admin: dict = Depends(require_admin)):
 
 
 @router.put("/{channel}/credentials", summary="写 OAuth 客户端凭据（加密列，未知键拒绝）")
+@audited
 def set_credentials(channel: str, body: ChannelCredentialsBody, admin: dict = Depends(require_admin)):
     from sqlalchemy import update
 
@@ -142,6 +139,7 @@ def set_credentials(channel: str, body: ChannelCredentialsBody, admin: dict = De
 
 
 @router.put("/{channel}/enabled", summary="登录渠道开关（DB 权威）")
+@audited
 def set_enabled(channel: str, body: EnabledBody, admin: dict = Depends(require_admin)):
     from src.kernel.persistence.repositories_platform_object import OAuthChannelRepo
 

@@ -11,9 +11,6 @@
 #   2. nginx-grape-upstream-keepalive.inc  → $NGINX_CONF_DIR/（upstream keepalive）
 #   3. nginx-worker-shutdown.inc           → 主配置同目录，并在主 nginx.conf 的 main
 #      上下文（events 之前）补一行 include（worker_shutdown_timeout 不能放 conf.d）
-#   4. nginx-grape-otel.conf               → $NGINX_CONF_DIR/（Issue #6709：网关 OTLP
-#      exporter 指向本机 Alloy :4318）。仅当 nginx 加载了 ngx_otel_module 时下发，
-#      避免未装模块的构建被未知指令打断；可用 NGINX_OTEL_MODULE=1/0 强制/关闭。
 #
 # 幂等：目标文件内容一致时跳过拷贝；主配置已 include 时不重复插入；重复执行不改内容。
 # dry-run 只打印计划，不写盘、不 reload（可非 root 预演）。
@@ -28,7 +25,6 @@
 #   NGINX_TEST_ARGS  追加给 `nginx -t` 的参数（测试/非标准 prefix 用）
 #   NGINX_RELOAD_ARGS 追加给 `nginx -s reload` 的参数
 #   NGINX_SKIP_RELOAD 设为 1 时只校验不 reload（测试/演练）
-#   NGINX_OTEL_MODULE  自动探测 ngx_otel_module：auto（默认）/ 1 强制下发 / 0 跳过
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -38,6 +34,8 @@ NGINX_CMD="${NGINX_CMD:-nginx}"
 TEST_ARGS="${NGINX_TEST_ARGS:-}"
 RELOAD_ARGS="${NGINX_RELOAD_ARGS:-}"
 SKIP_RELOAD="${NGINX_SKIP_RELOAD:-0}"
+GRAPE_ENV_FILE="${GRAPE_ENV_FILE:-/etc/grape/grape.env}"
+TRUSTED_PROXY_IPS_DEFAULT="${TRUSTED_PROXY_IPS_DEFAULT:-127.0.0.0/8,::1}"
 SHUTDOWN_LINE="include nginx-worker-shutdown.inc;"
 OTEL_CONF="nginx-grape-otel.conf"
 OTEL_MODULE="${NGINX_OTEL_MODULE:-auto}"
@@ -67,7 +65,21 @@ trap cleanup EXIT
 
 fail() {
   echo "[gateway] $*" >&2
+  declare -F rollback_all >/dev/null 2>&1 && rollback_all
   exit 1
+}
+
+tighten_secret_file() {
+  local path="$1" mode
+  [ -f "$path" ] || fail "密钥文件不存在：$path"
+  chmod 0640 "$path" || fail "收紧权限失败：$path"
+  mode="$(stat -c '%a' "$path" 2>/dev/null || true)"
+  [ -n "$mode" ] || fail "无法读取权限，拒绝在未核验时继续：$path"
+  case "${mode: -1}" in
+    0) ;;
+    *) fail "密钥文件仍对其他用户可访问（$path mode=$mode），拒绝继续" ;;
+  esac
+  echo "[gateway] 已收紧权限：$path（mode=$mode）" >&2
 }
 
 # 记录备份（同一文件只备份一次）
@@ -110,15 +122,12 @@ install_file() {
   echo "[gateway] 已写入 $dst"
 }
 
-# Issue #6709：只在 nginx 构建带 ngx_otel_module 时下发 OTLP 片段。
-# 未装模块的构建把 otel_* 指令当未知指令，nginx -t 会直接失败；不能盲目拷贝。
 nginx_supports_otel() {
   local build
   case "$OTEL_MODULE" in
     1|true|yes|on) return 0 ;;
     0|false|no|off) return 1 ;;
   esac
-  # 先落变量再匹配，避免 `nginx -V | grep -q` 在 pipefail 下被 SIGPIPE(141) 误判为「无模块」。
   build="$("$NGINX_CMD" -V 2>&1 || true)"
   build="$(printf '%s' "$build" | tr '[:upper:]' '[:lower:]')"
   case "$build" in
@@ -150,6 +159,78 @@ ensure_main_include() {
   echo "[gateway] 已在 main 上下文插入：$SHUTDOWN_LINE"
 }
 
+PROXY_MARK_INC="nginx-grape-proxy-mark.inc"
+PROXY_MARK_ENV="TRUSTED_PROXY_MARK"
+generate_proxy_mark() {
+  python3 -c 'import secrets;print(secrets.token_urlsafe(32))' 2>/dev/null \
+    || head -c 32 /dev/urandom | base64 | tr -d '\n=+/'
+}
+env_proxy_mark() {
+  local raw
+  [ -f "$GRAPE_ENV_FILE" ] || return 1
+  raw="$(sed -n "s/^[[:space:]]*${PROXY_MARK_ENV}=//p" "$GRAPE_ENV_FILE" | head -1 | tr -d "\"'")"
+  [ -n "$raw" ] || return 1
+  printf '%s' "$raw"
+}
+existing_proxy_mark() {
+  local dst="$CONF_DIR/$PROXY_MARK_INC" mark=""
+  [ -f "$dst" ] || return 0
+  mark="$(sed -n 's/.*proxy_set_header X-Grape-Proxy-Mark "\(.*\)";.*/\1/p' "$dst" | head -1)"
+  case "$mark" in ""|CHANGE_ME) return 0 ;; esac
+  printf '%s' "$mark"
+}
+resolve_proxy_mark() {
+  local mark
+  mark="$(env_proxy_mark)" || mark=""
+  if [ -n "$mark" ]; then
+    echo "[gateway] 按 env 现值重建 $CONF_DIR/$PROXY_MARK_INC（env 为权威，片段不另行生成）" >&2
+  else
+    mark="$(existing_proxy_mark)"
+    [ -n "$mark" ] || mark="$(generate_proxy_mark)"
+  fi
+  printf '%s' "$mark"
+}
+
+write_proxy_mark_inc() {
+  local mark="$1" dst="$CONF_DIR/$PROXY_MARK_INC"
+  if [ "$DRY_RUN" = "1" ]; then
+    echo "[dry-run] 写入 $dst（X-Grape-Proxy-Mark）" >&2
+    return 0
+  fi
+  if [ -f "$dst" ]; then backup_file "$dst"; else CREATED+=("$dst"); fi
+  cat > "$dst" <<NGINX
+proxy_set_header X-Grape-Proxy-Mark "$mark";
+NGINX
+  tighten_secret_file "$dst"
+  echo "[gateway] 已写入 $dst" >&2
+}
+
+ensure_env_entry() {
+  local key="$1" value="$2" dir tmp
+  if [ -f "$GRAPE_ENV_FILE" ] && grep -qE "^[[:space:]]*${key}=.+" "$GRAPE_ENV_FILE"; then
+    echo "[gateway] env 已有 $key，保留现值：$GRAPE_ENV_FILE"
+    return 0
+  fi
+  if [ "$DRY_RUN" = "1" ]; then
+    echo "[dry-run] 追加 $key 到 $GRAPE_ENV_FILE"
+    return 0
+  fi
+  dir="$(dirname "$GRAPE_ENV_FILE")"
+  mkdir -p "$dir" 2>/dev/null || fail "无法创建 $dir（需 root 写 $dir）"
+  [ -w "$dir" ] || fail "$dir 不可写（需 root 写 $dir）"
+  if [ -f "$GRAPE_ENV_FILE" ]; then
+    backup_file "$GRAPE_ENV_FILE"
+    tmp="$(mktemp "$BACKUP_DIR/env.XXXXXX")"
+    grep -vE "^[[:space:]]*${key}=[[:space:]]*$" "$GRAPE_ENV_FILE" > "$tmp" || true
+    cat "$tmp" > "$GRAPE_ENV_FILE" || fail "无法写入 $GRAPE_ENV_FILE（需 root 写 $dir）"
+    rm -f "$tmp"
+  else
+    CREATED+=("$GRAPE_ENV_FILE")
+  fi
+  printf '%s=%s\n' "$key" "$value" >> "$GRAPE_ENV_FILE" || fail "无法写入 $GRAPE_ENV_FILE（需 root 写 $dir）"
+  echo "[gateway] 已追加 $key → $GRAPE_ENV_FILE"
+}
+
 # ---- 前置检查 ----
 [ -f "$HERE/nginx-grape-upstream.inc" ] || fail "缺少 $HERE/nginx-grape-upstream.inc"
 [ -f "$HERE/nginx-grape-upstream-keepalive.inc" ] || fail "缺少 $HERE/nginx-grape-upstream-keepalive.inc"
@@ -167,12 +248,18 @@ echo "[gateway] 下发网关公共片段（dry_run=${DRY_RUN} conf_dir=${CONF_DI
 install_file "$HERE/nginx-grape-upstream.inc" "$CONF_DIR/nginx-grape-upstream.inc"
 install_file "$HERE/nginx-grape-upstream-keepalive.inc" "$CONF_DIR/nginx-grape-upstream-keepalive.inc"
 install_file "$HERE/nginx-worker-shutdown.inc" "$(dirname "$MAIN_CONF")/nginx-worker-shutdown.inc"
-# Issue #6709：网关 OTLP exporter → 本机 Alloy。conf.d/*.conf 会自动 include；
-# 失败与其它片段一起走下面的 nginx -t 守卫与回滚。
 if nginx_supports_otel; then
   install_file "$HERE/$OTEL_CONF" "$CONF_DIR/$OTEL_CONF"
 else
   echo "[gateway] 未检测到 ngx_otel_module（nginx -V / load_module），跳过 $OTEL_CONF；如需启用：NGINX_OTEL_MODULE=1 重新执行" >&2
+fi
+PROXY_MARK="$(resolve_proxy_mark)"
+[ -n "$PROXY_MARK" ] || fail "生成反代标记头密钥失败"
+write_proxy_mark_inc "$PROXY_MARK"
+ensure_env_entry TRUSTED_PROXY_IPS "$TRUSTED_PROXY_IPS_DEFAULT"
+ensure_env_entry TRUSTED_PROXY_MARK "$PROXY_MARK"
+if [ "$DRY_RUN" = "0" ]; then
+  tighten_secret_file "$GRAPE_ENV_FILE"
 fi
 ensure_main_include
 

@@ -1,12 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #6007: 注入的 GRAPE_SCENE_ID 失效导致 scenes detail 404。
-
-覆盖验收：
-  1. 派发/运行时注入侧按注册表实时解析：失效旧 id 不再注入，同名重建优先接续新 id，
-     无同名映射时回退仓库默认场景 / 按未绑定处理；
-  2. scenes detail 对失效 scene id 返回结构化错误码 + 同 scope/同名候选映射；
-  3. 注册表查询异常（unknown）保守按有效处理，不误清空正确 scene id。
-"""
 import json
 import os
 import sys
@@ -18,11 +9,11 @@ os.environ["DEVOPS_DB_BACKEND"] = "sqlite"
 
 sys.path.insert(0, ROOT)
 
-import pytest  # noqa: E402
+import pytest
 
-from src.api.db_setup import init_database  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
-from src.api.pipeline_config import invalidate_scene_cache  # noqa: E402
+from src.api.db_setup import init_database
+from src.kernel.session_manager import db, db_lock
+from src.domains.mgmt.pipeline_config import invalidate_scene_cache
 
 init_database()
 
@@ -105,30 +96,29 @@ def _seed_managed_repo(dev_scene):
         db.commit()
 
 
-# ===== 注册表状态与候选映射 =====
 
 def test_registration_status_missing_for_rebuilt_old_id():
-    from src.api.pipeline_config import scene_registration_status
+    from src.domains.mgmt.pipeline_config import scene_registration_status
     _seed_scene(NEW)
     assert scene_registration_status(OLD, RK) == "missing"
     assert scene_registration_status(NEW, RK) == "active"
 
 
 def test_registration_status_inactive_when_all_rows_disabled():
-    from src.api.pipeline_config import scene_registration_status
+    from src.domains.mgmt.pipeline_config import scene_registration_status
     _seed_scene(OLD, active=0)
     assert scene_registration_status(OLD, RK) == "inactive"
 
 
 def test_registration_status_builtin_pipeline_template_is_active(monkeypatch):
-    import src.api.pipeline_config as cfg
+    import src.domains.mgmt.pipeline_config as cfg
     monkeypatch.setattr(cfg, "_load_pipelines_file", lambda: {
         "scenes": {"builtin-6007": {"name": "内置场景", "nodes": []}}})
     assert cfg.scene_registration_status("builtin-6007", RK) == "active"
 
 
 def test_registration_status_unknown_on_db_error(monkeypatch):
-    import src.api.pipeline_config as cfg
+    import src.domains.mgmt.pipeline_config as cfg
 
     def _boom():
         raise RuntimeError("db down")
@@ -138,7 +128,7 @@ def test_registration_status_unknown_on_db_error(monkeypatch):
 
 
 def test_same_name_rebuild_resolves_replacement_and_candidates():
-    from src.api.pipeline_config import resolve_scene_replacement, scene_candidates
+    from src.domains.mgmt.pipeline_config import resolve_scene_replacement, scene_candidates
     _seed_scene(OLD, name="Rebuilt Scene", active=0)
     _seed_scene(NEW, name="Rebuilt Scene", active=1)
     assert resolve_scene_replacement(OLD, RK) == NEW
@@ -147,11 +137,10 @@ def test_same_name_rebuild_resolves_replacement_and_candidates():
 
 
 def test_unknown_name_candidates_fall_back_to_repo_scope():
-    from src.api.pipeline_config import (
+    from src.domains.mgmt.pipeline_config import (
         resolve_scene_replacement, resolve_unique_scene_candidate, scene_candidates)
     _seed_scene("loop-test")
     _seed_scene("loop-test-2")
-    # 多个同 scope 候选不盲目猜测
     assert resolve_scene_replacement("ghost-6007", RK) == ""
     assert resolve_unique_scene_candidate("ghost-6007", RK) == ""
     cands = scene_candidates("ghost-6007", RK)
@@ -160,12 +149,11 @@ def test_unknown_name_candidates_fall_back_to_repo_scope():
 
 
 def test_unique_repo_scene_is_used_when_old_name_unrecoverable():
-    from src.api.pipeline_config import resolve_unique_scene_candidate
+    from src.domains.mgmt.pipeline_config import resolve_unique_scene_candidate
     _seed_scene(NEW)
     assert resolve_unique_scene_candidate(OLD, RK) == NEW
 
 
-# ===== 派发 / 运行时注入 =====
 
 def test_build_task_env_does_not_inject_deleted_scene():
     from src.domains.runtime.pipeline.event_pipeline import build_task_env
@@ -189,7 +177,6 @@ def test_build_task_env_uses_same_name_replacement_after_rebuild():
 
 def test_build_task_env_unbound_when_no_replacement_or_dev_scene():
     from src.domains.runtime.pipeline.event_pipeline import build_task_env
-    # 仓库有多个在用场景 → 失效旧 id 判定 missing 且无唯一候选；无 dev_scene 时清空
     _seed_scene("loop-test")
     _seed_scene("loop-test-2")
     _seed_issue(N, OLD)
@@ -219,8 +206,7 @@ def test_reconcile_task_scene_env_replaces_deleted_snapshot():
 
 
 def test_org_market_template_excluded_from_replacement_and_candidates():
-    """非 org 仓库不得把 scope=org 同名模板当成替代/候选（否则仍 404）。"""
-    from src.api.pipeline_config import (
+    from src.domains.mgmt.pipeline_config import (
         resolve_scene_replacement, resolve_registered_scene_id, scene_candidates)
     _seed_scene(OLD, name="OrgFlow-6007", active=0)
     _seed_market("OrgFlow-6007", scope="org")
@@ -241,8 +227,7 @@ def test_build_task_env_does_not_inject_org_market_replacement():
 
 
 def test_hard_delete_multiple_scenes_no_arbitrary_guess():
-    """真实硬删除（旧行完全不存在）+ 多场景：不猜测、候选列出同 scope 全部场景。"""
-    from src.api.pipeline_config import (
+    from src.domains.mgmt.pipeline_config import (
         resolve_scene_replacement, resolve_registered_scene_id,
         resolve_unique_scene_candidate, scene_candidates)
     _seed_scene("alpha-6007")
@@ -277,7 +262,6 @@ def test_hard_delete_multiple_scenes_unbound_without_dev_scene():
 
 
 def test_inject_scene_env_recovers_stale_pr_subscription_override():
-    """PR 订阅场景重建后 override 旧 id 不再原样注入（Issue #6007）。"""
     from src.domains.runtime.pipeline.event_pipeline import _inject_scene_env
     _seed_scene(NEW)
     env = {}
@@ -286,7 +270,6 @@ def test_inject_scene_env_recovers_stale_pr_subscription_override():
 
 
 def test_reconcile_skips_pr_subscription_task_by_design():
-    """PR 订阅任务保留订阅场景语义，不按 Issue 归属改写（#6007 显式豁免）。"""
     from src.domains.runtime.pipeline.event_pipeline import reconcile_task_scene_env
     _seed_scene(NEW)
     _seed_issue(N, NEW)
@@ -298,14 +281,13 @@ def test_reconcile_skips_pr_subscription_task_by_design():
 
 
 def test_scene_binding_valid_unknown_is_conservative(monkeypatch):
-    import src.api.pipeline_config as cfg
+    import src.domains.mgmt.pipeline_config as cfg
     from src.domains.runtime.pipeline import event_pipeline as ep
     monkeypatch.setattr(cfg, "scene_registration_status",
                         lambda *a, **k: "unknown")
     assert ep._scene_binding_valid(RK, OLD) is True
 
 
-# ===== scenes detail 结构化错误 + 候选 =====
 
 def _client(monkeypatch):
     from fastapi.testclient import TestClient
@@ -330,7 +312,7 @@ def _client(monkeypatch):
 
 
 def test_scenes_detail_not_found_returns_error_code_and_candidates(monkeypatch):
-    import src.api.pipeline_config as cfg
+    import src.domains.mgmt.pipeline_config as cfg
     _seed_scene("loop-test")
     client, app = _client(monkeypatch)
     monkeypatch.setattr(cfg, "_load_official_scene_from_market", lambda *a, **k: None)
@@ -346,7 +328,7 @@ def test_scenes_detail_not_found_returns_error_code_and_candidates(monkeypatch):
 
 
 def test_scenes_detail_same_name_rebuild_candidate(monkeypatch):
-    import src.api.pipeline_config as cfg
+    import src.domains.mgmt.pipeline_config as cfg
     _seed_scene(OLD, name="Rebuilt Scene", active=0)
     _seed_scene(NEW, name="Rebuilt Scene", active=1)
     client, app = _client(monkeypatch)

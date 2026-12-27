@@ -1,15 +1,3 @@
-"""Issue #4962：/auth/login/{p} 的「显式登录 vs 自动绑定」判定回归。
-
-背景（开发期实测）：登录页点 OAuth 时若浏览器里仍留着有效 JWT，后端会把它当「绑定」
-（state 里带 binding_user_id → 回调走 bind → 回 ?bind_success=），用户表现为「点登录进不去」。
-修复方式：登录入口显式传 mode=login；后端仅在该模式下跳过「有效 JWT → 绑定」的自动转换。
-
-本测试锁定三条边界（都不依赖真实 OAuth）：
-1. 无 JWT（首次登录）→ 登录流程，不带 binding_user_id；
-2. 有效 JWT + mode=login → 登录流程（显式意图优先，不再被当绑定）；
-3. 有效 JWT、无 mode（老调用方/兼容路径）→ 保持原有绑定转换；
-4. 失效 JWT（验签失败/版本不匹配）→ 登录流程，永不转绑定。
-"""
 import importlib
 import os
 import sys
@@ -40,7 +28,6 @@ def _request(token: str = "") -> Request:
 
 @pytest.fixture()
 def captured(monkeypatch):
-    """把渠道策略与配置桩掉，只观察落到 state 里的字段。"""
     import src.domains.mgmt.routes.grape_auth as ga
     from src.domains.mgmt.auth import providers as prov_mod
     from src.kernel.auth_sdk import channel_strategy as cs_mod
@@ -100,7 +87,6 @@ def test_valid_jwt_with_mode_login_stays_login(captured, monkeypatch):
 
 
 def test_valid_jwt_without_mode_keeps_legacy_bind(captured, monkeypatch):
-    """老调用方（不带 mode）行为不变：有效 JWT → 绑定。"""
     import src.domains.mgmt.routes.grape_auth as ga
     _patch_jwt(monkeypatch, {"sub": UID, "ver": 28})
     _patch_status(monkeypatch, 28, 1)
@@ -110,18 +96,15 @@ def test_valid_jwt_without_mode_keeps_legacy_bind(captured, monkeypatch):
 
 def test_stale_or_invalid_jwt_never_binds(captured, monkeypatch):
     import src.domains.mgmt.routes.grape_auth as ga
-    # ① 验签失败
     _patch_jwt(monkeypatch, None)
     ga.oauth_login("gitcode", request=_request("expired.jwt"))
     assert "binding_user_id" not in captured, f"验签失败不得转绑定: {captured}"
     captured.clear()
-    # ② 验签通过但 token_version 陈旧
     _patch_jwt(monkeypatch, {"sub": UID, "ver": 3})
     _patch_status(monkeypatch, 28, 1)
     ga.oauth_login("gitcode", request=_request("old.jwt"))
     assert "binding_user_id" not in captured, f"版本不匹配不得转绑定: {captured}"
     captured.clear()
-    # ③ 账号非 active
     _patch_jwt(monkeypatch, {"sub": UID, "ver": 28})
     _patch_status(monkeypatch, 28, 4)
     ga.oauth_login("gitcode", request=_request("frozen.jwt"))

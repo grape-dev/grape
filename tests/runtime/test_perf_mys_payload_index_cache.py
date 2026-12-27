@@ -1,13 +1,3 @@
-"""weekly-mys 性能补丁回归（2026-11-03）
-
-覆盖：
-1. #859 payload 按需内联：每个 issue 只补最新一条，其余标记 payload_omitted、
-   且保留 output=None / logs=[] 形状（前端不会因缺键报错）
-2. #859 单条 payload 超 32KB → 截断标记 *_truncated，不再把 MB 级日志塞进响应
-3. #859 旧库（无 structured_output/agent_logs 列）不触发 payload 补查
-4. obs_llm_usage engine_id 索引迁移：建索引 + 两次调用幂等
-5. detect_engine_model 60s TTL 缓存：同窗口只解析一次，过期后重算
-"""
 import json
 import os
 import sys
@@ -20,7 +10,7 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_session
 import pytest
 from src.kernel.session_manager import db, db_lock
 
-import src.domains.runtime.engine  # 环形导入防护（src.domains.runtime.agents.* / routes 侧导入顺序）
+import src.domains.runtime.engine
 import src.domains.runtime.routes.issues as iss
 import src.domains.runtime.engine.engine_model as em
 
@@ -74,7 +64,6 @@ def test_only_latest_event_carries_payload():
 
     assert new["output"] == {"verdict": "new"} and new["logs"] == ["new-log"]
     assert other["output"] == {"verdict": "other"} and other["logs"] == ["other-log"]
-    # 非最新事件：形状保持，但不内联 payload
     assert old["output"] is None and old["logs"] == []
     assert old.get("payload_omitted") is True
     assert "payload_omitted" not in new
@@ -82,17 +71,15 @@ def test_only_latest_event_carries_payload():
 
 def test_oversized_payload_truncated():
     cap = iss._EVENT_PAYLOAD_MAX_CHARS
-    big = ["x" * 1024 for _ in range(cap // 1024 + 8)]  # > cap
+    big = ["x" * 1024 for _ in range(cap // 1024 + 8)]
     _seed(9101, "#3", so={"verdict": "big"}, logs=big)
     ev = _get(9101)
     assert ev.get("logs_truncated") is True
     assert ev["logs"] == []
-    # structured_output 很小，仍应正常解析
     assert ev["output"] == {"verdict": "big"}
 
 
 def test_legacy_db_without_payload_columns(monkeypatch):
-    """旧库无 payload 列：主查询照样可用，且不会去补查 payload。"""
     calls = {"n": 0}
     real = iss._attach_event_payloads
 
@@ -140,7 +127,7 @@ def test_index_migration_idempotent():
         c.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?",
                   ("idx_obs_llm_engine_model",))
         first = c.fetchone()[0]
-    db_setup._fn_add_obs_llm_usage_engine_index()  # 再跑一次不应报错/重复
+    db_setup._fn_add_obs_llm_usage_engine_index()
     with db_lock:
         c = db.cursor()
         c.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?",
@@ -169,7 +156,6 @@ def test_detect_engine_model_cache(monkeypatch):
 
 
 def test_detect_cache_invalidated_by_config_change(monkeypatch, tmp_path):
-    """配置文件内容一变（mtime/大小变化）→ 立刻重算，不等 TTL。"""
     home = tmp_path / "home"
     (home / ".config" / "opencode").mkdir(parents=True)
     cfg = home / ".config" / "opencode" / "opencode.json"
@@ -178,6 +164,6 @@ def test_detect_cache_invalidated_by_config_change(monkeypatch, tmp_path):
     monkeypatch.setattr(em, "_model_cache", {})
 
     assert em.detect_engine_model("opencode") == "model-a"
-    assert em.detect_engine_model("opencode") == "model-a"  # 命中缓存
+    assert em.detect_engine_model("opencode") == "model-a"
     cfg.write_text(json.dumps({"model": "model-b-longer"}))
     assert em.detect_engine_model("opencode") == "model-b-longer", "配置改动应立即生效"

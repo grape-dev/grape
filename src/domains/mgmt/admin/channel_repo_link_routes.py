@@ -1,5 +1,5 @@
-"""ChannelRepoLink（渠道↔平台授权）：GET / PUT(manual) / DELETE(仅 manual)。"""
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 from fastapi import APIRouter, HTTPException
 
@@ -47,6 +47,7 @@ def get_link(oauth_provider: str, repo_provider: str, admin: dict = Depends(requ
 
 
 @router.put("/{oauth_provider}/{repo_provider}", summary="管理面写关系（source=manual，导入不覆盖）")
+@audited
 def put_link(oauth_provider: str, repo_provider: str,
              admin: dict = Depends(require_admin)):
     from src.kernel.persistence.repositories_platform_object import (
@@ -55,14 +56,12 @@ def put_link(oauth_provider: str, repo_provider: str,
     )
 
     if oauth_provider == repo_provider:
-        # 同域不是授权：渠道自己即平台，运行时天然可驱动，配一条 c→c 只会造无意义数据
         raise HTTPException(status_code=422, detail={
             "code": "SAME_DOMAIN_PAIR", "resource": "channel-repo-links",
             "detail": "同域配对无意义：渠道自己就是该代码托管平台，登录天然可驱动；"
                       "只有跨名平台才需要显式配对"})
 
     def _do(s):
-        # 目标平台必须存在（与导入期校验一致：显式声明缺失目标 = 配置错误）
         if RepoPlatformRepo.get(s, repo_provider) is None:
             raise HTTPException(status_code=422, detail={
                 "code": "TARGET_NOT_FOUND", "resource": "repo-platforms", "id": repo_provider,
@@ -75,6 +74,7 @@ def put_link(oauth_provider: str, repo_provider: str,
 
 
 @router.delete("/{oauth_provider}/{repo_provider}", summary="删除 manual 关系（config/derived 行归导入）")
+@audited
 def delete_link(oauth_provider: str, repo_provider: str, admin: dict = Depends(require_admin)):
     from src.kernel.persistence.repositories_platform_object import ChannelRepoLinkRepo
 

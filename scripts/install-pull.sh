@@ -213,10 +213,6 @@ fi
 # cryptography/config chain. Same list as install-worker.sh WORKER_DEPS to keep the
 # venv compatible with the whole shipped src closure (offline wheels first, then online).
 # Interpretation priority: bundled interpreter (python-<arch>/ shipped in the package,
-# unzipped in step 2) -> system python3.12/3.11/3.10/python3. Same reasoning as
-# install-worker.sh (#515, bundled-first-2026-11-20): the bundled wheels are built for
-# the bundled interpreter (cp312), so a 3.9/3.14 system python either misses the
-# >=3.10 gate or fails the offline install on ABI mismatch.
 _pick_bundled_python() {
   for _cand in "$INSTALL_DIR/python-$TARGET_ARCH/bin/python3" "$INSTALL_DIR/python/bin/python3"; do
     if [ -x "$_cand" ] && "$_cand" --version >/dev/null 2>&1; then
@@ -227,8 +223,8 @@ _pick_bundled_python() {
   return 1
 }
 _pick_system_python() {
-  for _c in python3.12 python3.11 python3.10 python3; do
-    if command -v "$_c" >/dev/null 2>&1 && "$_c" -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)' 2>/dev/null; then
+  for _c in python3.13 python3.12 python3; do
+    if command -v "$_c" >/dev/null 2>&1 && "$_c" -c 'import sys; sys.exit(0 if sys.version_info >= (3,12) else 1)' 2>/dev/null; then
       command -v "$_c"
       return 0
     fi
@@ -242,11 +238,11 @@ else
   PY="$(_pick_system_python || true)"
 fi
 if [ -z "$PY" ]; then
-  fail "Python>=3.10 not found: bundled python-$TARGET_ARCH/ is missing or unusable, and no system python3.10+ on PATH; install one (apt/yum install python3.12 python3.12-venv) and retry"
+  fail "Python>=3.12 not found: bundled python-$TARGET_ARCH/ is missing or unusable, and no system python3.12+ on PATH; install one (apt/yum install python3.12 python3.12-venv) and retry"
 fi
 log "Using Python: $PY ($($PY --version 2>&1 | awk '{print $2}'))"
 
-if [ ! -x "$VENV/bin/python" ] || ! "$VENV/bin/python" -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)' 2>/dev/null; then
+if [ ! -x "$VENV/bin/python" ] || ! "$VENV/bin/python" -c 'import sys; sys.exit(0 if sys.version_info >= (3,12) else 1)' 2>/dev/null; then
   log "Creating venv ($PY)"
   rm -rf "$VENV"
   "$PY" -m venv "$VENV"
@@ -274,7 +270,7 @@ else
   PIP_CMD="$VENV/bin/pip"
 fi
 
-WORKER_DEPS="aiohttp bcrypt click httpx cubesandbox devbox-sdk requests cryptography fastapi pyyaml pymysql dbutils"
+WORKER_DEPS="aiohttp bcrypt click httpx cubesandbox devbox-sdk requests cryptography fastapi pyyaml pymysql dbutils prometheus-client ruff pytest pytest-asyncio pytest-timeout sqlalchemy opentelemetry-sdk opentelemetry-exporter-otlp-proto-http lark-oapi"
 PIP_INDEX="${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
 _deps_installed() { "$VENV/bin/python" -c 'import aiohttp' >/dev/null 2>&1; }
 if _deps_installed; then
@@ -292,6 +288,44 @@ else
   if ! "$PIP_CMD" install --quiet -i "$PIP_INDEX" --retries 3 --timeout 30 $WORKER_DEPS; then
     fail "Dependency install failed -- set PIP_INDEX_URL to a reachable pip mirror and retry"
   fi
+fi
+
+if _smoke_err="$("$VENV/bin/python" - "$INSTALL_DIR" 2>&1 <<'PY'
+import importlib
+import sys
+
+install_dir = sys.argv[1]
+sys.path.insert(0, install_dir)
+modules = (
+    "src.kernel.config",
+    "src.kernel.lock",
+    "src.lock",
+    "src.kernel.session_manager",
+    "src.domains.runtime.engine.agent",
+    "src.domains.runtime.engine.branch_guard",
+    "src.domains.runtime.vcs.api_client",
+    "src.kernel.otel",
+    "src.api.deps",
+    "src.api.auth_caps",
+    "src.api.contracts_wiring",
+    "opentelemetry.sdk",
+    "lark_oapi",
+)
+missing = []
+for name in modules:
+    try:
+        importlib.import_module(name)
+    except Exception as exc:
+        missing.append("%s (%s: %s)" % (name, exc.__class__.__name__, exc))
+if missing:
+    print("; ".join(missing))
+    raise SystemExit(1)
+PY
+)"; then
+  log "New code import smoke check passed"
+else
+  log "!!! New code import smoke check failed: $_smoke_err"
+  fail "New worker package import smoke check failed (bad package or missing capability dependency); install/upgrade aborted, old code untouched"
 fi
 
 # ===== 4. env file (whoami-derived trio; the worker never recomputes identity) =====

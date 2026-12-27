@@ -1,41 +1,37 @@
 <template>
   <!-- 单一根元素：fragment 根 + 根级 Teleport(AGModal) 组合会让 Vue unmount 遍历 anchor 撞 null -->
-  <div class="sm">
+  <div :class="['sm', { 'sm--detail': !!detailId }]">
     <!-- ═══ 市场主页 ═══ -->
     <template v-if="!detailId">
       <!-- 一级 Tab：场景 / 技能 -->
       <div class="sm__top">
         <div class="seg-bar sm__seg">
-          <a class="ac">🏪 {{ tt('scenes_tab') }}</a>
-          <a @click="G.app.nav('skills')">⚙ {{ tt('skills_tab') }}</a>
-          <a v-if="showPlugins" @click="G.app.nav('plugins')">🧩 {{ tt('plugins_tab') }}</a>
-        </div>
-        <div class="sm__intro">
-          <div class="sm__intro-line">
-            <b class="sm__intro-b">{{ tt('scenes_tab') }}</b>
-            {{ tt('market_intro_scene') }}
-          </div>
+          <a class="ac">{{ tt('scenes_tab') }}</a>
+          <a @click="G.app.nav('skills')">{{ tt('skills_tab') }}</a>
+          <a v-if="showPlugins" @click="G.app.nav('plugins')">{{ tt('plugins_tab') }}</a>
         </div>
       </div>
       <div class="sm__body">
-        <!-- 子 Tab：场景作用域（官方市场 / 当前仓库已应用场景） -->
+        <!-- 二级 Tab：Loop 市场 / 个人 Loop 仓库（样式同技能页二级 tab） -->
         <div class="sm__subtab">
           <div class="seg-bar sm__seg">
-            <a
-              :class="{ ac: activeScope === 'official' }"
-              @click="setMarketScope('official')"
-              >{{ tt('scene_scope_official') }}</a
-            >
-            <a :class="{ ac: activeScope === 'repo' }" @click="setMarketScope('repo')">{{
-              tt('scene_scope_repo')
+            <a :class="{ ac: loopTab === 'market' }" @click="switchLoopTab('market')">{{
+              tt('loop_tab_market')
+            }}</a>
+            <a :class="{ ac: loopTab === 'personal' }" @click="switchLoopTab('personal')">{{
+              tt('loop_tab_personal')
             }}</a>
           </div>
         </div>
-
-        <!-- 精选场景 -->
-        <div v-if="activeScope === 'official' && featured.length" class="apple-card">
-          <div class="cd-h">
-            <h2>🌟 {{ tt('featured_scenes') }}</h2>
+        <!-- 精选场景（仅 Loop 市场） -->
+        <section v-if="loopTab === 'market' && featured.length" class="wb-market-section">
+          <div class="sec-title">
+            {{ tt('featured_scenes') }}
+            <span class="actions">
+              <button v-show="false" type="button" class="btn btn-sm" @click="shuffleFeatured">
+                {{ tt('shuffle_featured') }}
+              </button>
+            </span>
           </div>
           <div class="feat-row">
             <SceneCard
@@ -45,16 +41,15 @@
               @open="onCardOpen(s)"
               @apply="onApply(s)"
               @experience="onExperience(s)"
-              @like="onLike(s)"
             />
           </div>
-        </div>
+        </section>
 
         <!-- 全部场景 -->
-        <div class="apple-card">
+        <section class="wb-market-section">
           <div class="cd-h apple-search sm__search">
             <h2>
-              {{ tt('all_scenes') }}
+              {{ loopTab === 'market' ? tt('all_scenes') : tt('personal_loops') }}
               <span class="sm__count">{{ total }}</span>
             </h2>
             <input
@@ -64,6 +59,15 @@
               @keyup.enter="doSearch"
             />
             <button class="bt bt-p bt-s" @click="doSearch">{{ tt('query') }}</button>
+            <div class="sm__scope-row">
+              <button
+                v-for="a in scopeAgents"
+                :key="a"
+                class="bt bt-ghost bt-s sm__scope-chip"
+                :class="{ 'is-active': scopeFilter === a }"
+                @click="scopeFilter = (scopeFilter === a ? 'all' : a)"
+              >{{ scopeAgentLabel(a) }}</button>
+            </div>
             <button
               :class="['bt bt-s', sort === 'latest' ? 'bt-tg' : 'bt-o']"
               @click="setSort('latest')"
@@ -74,39 +78,56 @@
               {{ tt('sort_hot') }}
             </button>
           </div>
-          <div class="sm__axis">
+          <div v-if="loopTab === 'market'" class="sm__axis">
             <span class="sm__axis-lbl">{{ tt('axis_l1') }}</span>
-            <a
+            <button
+              type="button"
               :class="['sm__pill', { ac: !activeL1 }]"
               @click="setL1(0)"
-              >{{ tt('all_categories') }}</a
             >
-            <a
+              {{ tt('all_categories') }}
+            </button>
+            <button
               v-for="c in catTree"
               :key="'l1-' + c.id"
+              type="button"
               :class="['sm__pill', { ac: String(activeL1) === String(c.id) }]"
               @click="setL1(c.id)"
-              >{{ c.icon ? c.icon + ' ' : '' }}{{ c.name }}</a
             >
+              {{ c.name }}
+            </button>
           </div>
-          <div v-if="activeL1 && l2Options.length" class="sm__axis">
+          <div v-if="loopTab === 'market' && activeL1 && l2Options.length" class="sm__axis">
             <span class="sm__axis-lbl">{{ tt('axis_l2') }}</span>
-            <a
+            <button
+              type="button"
               :class="['sm__pill', { ac: !activeL2 }]"
               @click="setL2(0)"
-              >{{ tt('all_categories') }}</a
             >
-            <a
+              {{ tt('all_categories') }}
+            </button>
+            <button
               v-for="c in l2Options"
               :key="'l2-' + c.id"
+              type="button"
               :class="['sm__pill', { ac: String(activeL2) === String(c.id) }]"
               @click="setL2(c.id)"
-              >{{ c.icon ? c.icon + ' ' : '' }}{{ c.name }}</a
             >
+              {{ c.name }}
+            </button>
           </div>
           <div class="sm__gridwrap">
-            <div v-if="listLoading" class="scn-loading"><span class="scn-spinner"></span></div>
-            <div v-else-if="!scenes.length" class="ts t3 sm__empty">{{ tt('no_scenes') }}</div>
+            <TinyLoadingTip v-if="listLoading" :text="tc('loading')" />
+            <EmptyState
+              v-else-if="!scenes.length"
+              :kind="marketFilterActive ? 'search' : 'empty'"
+              :title="emptyTitle"
+              :desc="emptyDesc"
+            >
+              <button v-if="marketFilterActive" class="bt bt-o" @click="clearMarketFilters">
+                {{ tt('empty.clear_filters') }}
+              </button>
+            </EmptyState>
             <div v-else class="rgrid">
               <SceneCard
                 v-for="s in scenes"
@@ -115,7 +136,6 @@
                 @open="onCardOpen(s)"
                 @apply="onApply(s)"
                 @experience="onExperience(s)"
-                @like="onLike(s)"
               />
             </div>
             <!-- 分页器 -->
@@ -140,8 +160,8 @@
               </select>
             </div>
           </div>
-        </div>
-        <div v-if="activeScope === 'official'" class="sm__cta">
+        </section>
+        <div v-if="loopTab === 'market'" class="sm__cta">
           <span class="sm__cta-ic">✦</span>
           <div class="sm__cta-body">
             <div class="sm__cta-title">{{ tt('wish_cta_title') }}</div>
@@ -154,23 +174,17 @@
 
     <!-- ═══ 场景详情页 ═══ -->
     <template v-else>
-      <div v-if="detailLoading" class="loading">{{ tc('loading') }}</div>
+      <AGBreadcrumb :items="detailCrumbs" />
+      <TinyLoadingTip v-if="detailLoading" :text="tc('loading')" />
       <div v-else-if="detailError" class="error sm__derror">
         <div class="sm__derror-msg">{{ detailErrorText }}</div>
         <div class="sm__derror-actions">
-          <AGButton size="sm" variant="plain" @click="backToMarket"
-            >← {{ tt('back_to_scene_market') }}</AGButton
-          >
           <AGButton size="sm" variant="primary" @click="retryDetail">{{
             tt('retry')
           }}</AGButton>
         </div>
       </div>
       <template v-else-if="detail">
-        <AGButton class="sm__back" size="sm" variant="plain" @click="backToMarket"
-          >← {{ tt('back_to_scene_market') }}</AGButton
-        >
-
         <!-- 头部卡片 -->
         <div class="sm__dhead">
           <div class="sm__dhead-top">
@@ -194,6 +208,7 @@
                 <span v-if="isOfficial && detail.is_featured" class="tg sm__tgfeat"
                   >🌟 {{ tt('featured_tag') }}</span
                 >
+                <span v-if="isPersonal" class="tg sm__tgfeat">👤 {{ tt('loop_personal_tag') }}</span>
                 <span v-if="detail.version" class="tg tg-d sm__tg9">v{{ detail.version }}</span>
               </div>
               <div class="sm__ddesc" :title="detail.market_description || detail.description || ''">
@@ -216,16 +231,21 @@
               <span class="sm__drepos">{{ detail.repo_count || 0 }} {{ tt('repos_in_use') }}</span>
             </template>
             <div class="sm__dactions">
-              <AGButton variant="plain" size="sm" @click="onApply(detail)">{{
+              <template v-if="isPersonal">
+                <AGButton class="sm__apply-btn" variant="plain" size="sm" @click="openEdit()">{{
+                  tt('loop_edit')
+                }}</AGButton>
+                <AGButton
+                  class="sm__apply-btn"
+                  variant="danger"
+                  size="sm"
+                  @click="delConfirm.open = true"
+                  >{{ tt('loop_delete') }}</AGButton
+                >
+              </template>
+              <AGButton v-else class="sm__apply-btn" variant="plain" size="sm" @click="onApply(detail)">{{
                 tt('apply_scene')
               }}</AGButton>
-              <AGButton
-                v-if="detail.recommended_template"
-                variant="plain"
-                size="sm"
-                @click="onExperience(detail)"
-                >{{ tt('experience') }}</AGButton
-              >
             </div>
           </div>
         </div>
@@ -248,28 +268,38 @@
         </div>
 
         <template v-if="detailTab === 'ov'">
-          <!-- 场景介绍 -->
-          <template v-if="introSlots.length">
-            <div class="cd-h sm__sech">
-              <h2>{{ tt('scene_intro') }}</h2>
-            </div>
-            <div class="sm__flow-wrap">
-              <div class="sm__intro-block">
-                <div v-for="slot in introSlots" :key="slot.key" class="sm__intro-sec">
-                  <div class="sm__intro-h">{{ slot.title }}</div>
-                  <div class="sm__intro-text">{{ slot.text }}</div>
-                </div>
+          <!-- Loop 介绍（含配置要求） -->
+          <div class="cd-h sm__sech">
+            <h2>{{ tt('loop_intro') }}</h2>
+          </div>
+          <div class="sm__flow-wrap sm__card-wrap">
+            <div class="sm__intro-block">
+              <div v-for="slot in introCardSections" :key="'ic-' + slot.key" class="sm__intro-sec">
+                <div v-if="slot.title" class="sm__intro-h">{{ slot.title }}</div>
+                <ul v-if="slot.items.length > 1" class="sm__intro-list">
+                  <li v-for="(it, ii) in slot.items" :key="'il-' + slot.key + '-' + ii">{{ it }}</li>
+                </ul>
+                <div v-else class="sm__intro-text">{{ slot.items[0] || slot.text }}</div>
               </div>
             </div>
-          </template>
+            <div v-if="!hasCustomRequirements && configRequirements.length" class="sm__reqblock">
+              <div class="sm__intro-h">{{ tt('config_requirements') }}</div>
+              <ul class="sm__reqlist">
+                <li v-for="(rq, i) in configRequirements" :key="'rq-' + i">
+                  <b>{{ rq.name }}</b>
+                  <span v-if="rq.description" class="sm__reqdesc"> — {{ rq.description }}</span>
+                  <em v-if="rq.secret" class="sm__reqsecret">{{ tt('req_secret_tag') }}</em>
+                </li>
+              </ul>
+            </div>
+          </div>
 
-        <!-- 执行流程 -->
-        <template v-if="detailSkills.length">
+          <!-- 执行流程 -->
           <div class="cd-h sm__sech">
             <h2>{{ tt('execution_flow') }}</h2>
           </div>
           <div class="sm__flow-wrap">
-            <div class="sm__flow-grid">
+            <div v-if="detailSkills.length" class="sm__flow-grid">
               <template v-for="(sk, i) in detailSkills" :key="'f' + i">
                 <div :class="['sm__fcard', { 'sm__fcard--del': sk.skill_deleted }]">
                   <div
@@ -306,8 +336,44 @@
               </template>
             </div>
           </div>
-        </template>
 
+          <!-- 用户评论 -->
+          <div class="cd-h sm__sech">
+            <h2>
+              {{ tt('user_comments') }}<span class="sm__count">{{ comments.total }}</span>
+            </h2>
+          </div>
+          <div class="sm__flow-wrap sm__comments">
+            <div class="sm__comment-form">
+              <textarea
+                v-model="commentDraft"
+                class="sm__ta"
+                rows="3"
+                maxlength="1000"
+                :placeholder="tt('comment_placeholder')"
+              ></textarea>
+              <div class="sm__comment-actions">
+                <span class="sm__hint">{{ commentDraft.length }}/1000</span>
+                <AGButton size="sm" :disabled="commentBusy" @click="submitComment">{{
+                  commentBusy ? tt('comment_submitting') : tt('comment_submit')
+                }}</AGButton>
+              </div>
+            </div>
+            <div v-if="!comments.comments.length" class="sm__prac-empty">
+              {{ tt('comment_empty') }}
+            </div>
+            <div v-for="c in comments.comments" :key="'cm-' + c.id" class="sm__comment">
+              <div class="sm__comment-head">
+                <b>{{ c.user_name || tt('anonymous') }}</b><span>{{ c.created_at }}</span>
+              </div>
+              <div class="sm__comment-body">{{ c.content }}</div>
+            </div>
+            <div v-if="comments.total > comments.comments.length" class="sm__more">
+              <AGButton size="sm" variant="plain" @click="loadMoreComments">{{
+                tt('load_more')
+              }}</AGButton>
+            </div>
+          </div>
         </template>
 
         <!-- 技能套件 -->
@@ -356,7 +422,7 @@
             <AGButton size="sm" @click="openShare">＋ {{ tt('share_my_practice') }}</AGButton>
           </div>
           <div class="sm__flow-wrap">
-            <div v-if="practiceLoading" class="loading">{{ tc('loading') }}</div>
+            <TinyLoadingTip v-if="practiceLoading" :text="tc('loading')" />
             <div v-else-if="!practices.length" class="sm__prac-empty">
               {{ tt('practice_empty') }}
             </div>
@@ -383,7 +449,7 @@
 
     <!-- ═══ 应用场景弹窗（高级选项） ═══ -->
     <AGModal :open="applyCtx.open" :title="tt('apply_scene')" @close="applyCtx.open = false">
-      <div class="sm__form">
+      <div class="sm__form sm__modal">
         <!-- 场景名称（weekly-09：每次应用可编辑，预填模板名） -->
         <div class="sm__fld">
           <label class="sm__lbl">{{ tt('apply_scene_name_label') }}</label>
@@ -403,75 +469,9 @@
           ☁ {{ td('hw_hint') }}
           <a class="sm__hwlink" @click="G.app.nav('settings')">{{ td('hw_goto_settings') }}</a>
         </div>
-        <!-- 工作分支 -->
-        <div class="sm__fld">
-          <label class="sm__lbl">{{ td2('dashboard.work_branch') }}</label>
-          <div class="sm__row">
-            <AGSelect v-model="applyCtx.workBranch" :options="branchOpts" class="sm__f1" />
-            <AGButton size="sm" @click="applyCtx.showNewBranch = !applyCtx.showNewBranch">{{
-              td2('dashboard.create_branch')
-            }}</AGButton>
-          </div>
-          <div v-if="applyCtx.showNewBranch" class="sm__newbranch">
-            <input
-              v-model="applyCtx.newBranchName"
-              class="sm__nbname"
-              :placeholder="td2('dashboard.branch_name')"
-            />
-            <AGSelect v-model="applyCtx.newBranchRef" :options="branchRefOpts" class="sm__nbref" />
-            <AGButton size="sm" @click="createBranch">{{ td2('common.create') }}</AGButton>
-          </div>
-        </div>
-        <!-- 自定义配置项 -->
-        <div class="sm__fld">
-          <label class="sm__lbl">{{ td2('dashboard.custom_config') }}</label>
-          <div class="sm__cf-list">
-            <div v-for="(f, i) in applyCtx.fields" :key="i" class="sm__cf">
-              <span v-if="f.preset" class="sm__cf-key-static">
-                <b>{{ f.name }}</b>
-                <small v-if="f.description">{{ f.description }}</small>
-              </span>
-              <AGInput v-else v-model="f.name" class="sm__f1" :invalid="cfNameError(f)" />
-              <div class="sm__cf-val">
-                <input
-                  v-model="f.value"
-                  :type="f.reveal ? 'text' : fInputType(f)"
-                  :placeholder="td('value_ph')"
-                />
-                <button
-                  v-if="fInputType(f) === 'password'"
-                  class="sm__cf-eye"
-                  type="button"
-                  @click="f.reveal = !f.reveal"
-                >
-                  {{ f.reveal ? '🙈' : '👁' }}
-                </button>
-              </div>
-              <div v-if="!f.preset && !f.readOnlyKey" class="sm__cf-scope">
-                <label v-for="a in scopeAgents" :key="a" class="sm__cf-scope-lbl">
-                  <input
-                    v-model="f.scope"
-                    type="checkbox"
-                    :value="a"
-                    @change="scopeToggle(f, a)"
-                  />{{ a }}
-                </label>
-              </div>
-              <AGButton
-                v-if="!f.preset"
-                variant="danger"
-                size="sm"
-                @click="applyCtx.fields.splice(i, 1)"
-                >×</AGButton
-              >
-            </div>
-          </div>
-          <AGButton size="sm" variant="plain" @click="addField()"
-            >+ {{ td2('dashboard.add_config') }}</AGButton
-          >
-        </div>
       </div>
       <template #footer>
+        <span class="sm__foot-hint">{{ tt('apply_branch_auto_hint') }}</span>
         <AGButton size="sm" variant="plain" @click="applyCtx.open = false">{{
           td2('common.cancel')
         }}</AGButton>
@@ -487,7 +487,7 @@
       :title="tt('scene_name_conflict_title')"
       @close="conflict.open = false"
     >
-      <div class="sm__conf">
+      <div class="sm__conf sm__modal">
         <span class="sm__warn-ic">⚠️</span>
         <div>
           <div class="sm__conf-desc">{{ conflict.message || tt('scene_name_conflict_desc') }}</div>
@@ -509,7 +509,7 @@
       "
       @close="expConfirm.open = false"
     >
-      <div class="sm__conf">
+      <div class="sm__conf sm__modal">
         <span class="sm__warn-ic">⚠️</span>
         <div class="sm__conf-desc">
           {{
@@ -533,7 +533,7 @@
 
     <!-- ═══ 体验进度弹窗 ═══ -->
     <AGModal :open="expModal.open" :title="tt('experience')" @close="cancelExperience">
-      <div class="sm__exp">
+      <div class="sm__exp sm__modal">
         <div class="sm__exp-txt">{{ expModal.text }}</div>
         <div class="sm__exp-bar">
           <div class="sm__exp-fill" :style="{ width: expModal.pct + '%' }"></div>
@@ -553,7 +553,7 @@
       :title="tt('share_my_practice')"
       @close="shareCtx.open = false"
     >
-      <div class="sm__form">
+      <div class="sm__form sm__modal">
         <div class="sm__fld">
           <label class="sm__lbl">{{ tt('share_title') }} *</label>
           <input v-model="shareCtx.title" class="sm__scenename" maxlength="60" />
@@ -587,7 +587,7 @@
       :title="tt('wish_cta_title')"
       @close="wishCtx.open = false"
     >
-      <div class="sm__form">
+      <div class="sm__form sm__modal">
         <div class="sm__fld">
           <label class="sm__lbl">{{ tt('wish_scene_name') }} *</label>
           <input v-model="wishCtx.scene_name" class="sm__scenename" maxlength="60" />
@@ -615,6 +615,167 @@
       </template>
     </AGModal>
 
+    <!-- ═══ 编辑个人 Loop：结构与技能详情页【编辑信息】一致（卡片分区 + 每节/每段 AI） ═══ -->
+    <AGDrawer
+      :open="editCtx.open"
+      :title="editDrawerTitle"
+      :subtitle="tt('loop_tab_personal')"
+      xwide
+      @close="editCtx.open = false"
+    >
+      <div class="me">
+        <!-- AI 指令条（与技能详情页同款） -->
+        <div class="me-cmd">
+          <div class="me-cmd-ic">✦</div>
+          <input
+            v-model="editCtx.aiPrompt"
+            class="me-cmd-i"
+            maxlength="200"
+            :placeholder="tt('loop_ai_prompt_ph')"
+          />
+          <button
+            class="me-cmd-run"
+            :disabled="!AI_FILL_ENABLED || aiFilling || editCtx.saving"
+            @click="aiFillMeta('all')"
+          >
+            {{ aiFilling && editCtx.aiTarget === 'all' ? tt('loop_ai_running') : tt('loop_ai_regen_all') }}
+          </button>
+        </div>
+
+        <!-- 基本信息 -->
+        <div class="me-card">
+          <div class="me-hd">
+            <span class="me-hd-t">{{ tt('loop_sec_basic') }}</span>
+            <button
+              class="me-sec-ai"
+              :disabled="!AI_FILL_ENABLED || aiFilling || editCtx.saving"
+              @click="aiFillMeta('base')"
+            >
+              {{ aiFilling && editCtx.aiTarget === 'base' ? tt('loop_ai_running') : '✦ ' + tt('loop_ai_sec') }}
+            </button>
+          </div>
+          <div class="me-row">
+            <div class="me-l">{{ tt('loop_name_label') }} <em>*</em></div>
+            <div class="me-r">
+              <input v-model="editCtx.displayName" class="me-i" maxlength="40" />
+              <span class="me-cnt">{{ (editCtx.displayName || '').length }}/40</span>
+            </div>
+          </div>
+          <div class="me-row">
+            <div class="me-l">{{ tt('loop_desc_label') }}</div>
+            <div class="me-r">
+              <textarea
+                v-model="editCtx.description"
+                class="me-i me-ta"
+                rows="3"
+                maxlength="400"
+              ></textarea>
+              <span class="me-cnt">{{ (editCtx.description || '').length }}/400</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- 分类与标签 -->
+        <div class="me-card">
+          <div class="me-hd">
+            <span class="me-hd-t">{{ tt('loop_sec_gen') }}</span>
+            <button
+              class="me-sec-ai"
+              :disabled="!AI_FILL_ENABLED || aiFilling || editCtx.saving"
+              @click="aiFillMeta('tags')"
+            >
+              {{ aiFilling && editCtx.aiTarget === 'tags' ? tt('loop_ai_running') : '✦ ' + tt('loop_ai_retag') }}
+            </button>
+          </div>
+          <div class="me-row">
+            <div class="me-l">{{ tt('loop_cat_label') }}</div>
+            <div class="me-r me-two">
+              <AGSelect v-model="editCtx.catL1" :options="editL1Opts" />
+              <AGSelect v-model="editCtx.catL2" :options="editL2Opts" />
+            </div>
+          </div>
+          <div class="me-row">
+            <div class="me-l">{{ tt('loop_tags_label') }}</div>
+            <div class="me-r">
+              <div class="sk__chip-input">
+                <span v-for="(t, i) in editCtx.tagsArr" :key="'et' + i" class="sk__chip sk__chip--edit">
+                  {{ t }}<a class="sk__chip-x" @click="removeEditTag(i)">×</a>
+                </span>
+                <input
+                  v-if="editCtx.tagsArr.length < EDIT_MAX_TAGS"
+                  v-model="editCtx.tagDraft"
+                  class="sk__chip-entry"
+                  :placeholder="tt('loop_tags_ph')"
+                  @keydown.enter.prevent="commitEditTag()"
+                  @blur="commitEditTag()"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Loop 介绍：每段可单独让 AI 改写 -->
+        <div class="me-card">
+          <div class="me-hd">
+            <span class="me-hd-t">{{ tt('loop_sec_intro') }}</span>
+            <button
+              class="me-sec-ai"
+              :disabled="!AI_FILL_ENABLED || aiFilling || editCtx.saving"
+              @click="aiFillMeta('intro')"
+            >
+              {{ aiFilling && editCtx.aiTarget === 'intro' ? tt('loop_ai_running') : '✦ ' + tt('loop_ai_rewrite_intro') }}
+            </button>
+          </div>
+          <div
+            v-for="slot in editIntroSlots"
+            :key="'is-' + slot.key"
+            class="me-row me-row--ai"
+          >
+            <div class="me-l">{{ slot.title }}</div>
+            <div class="me-r">
+              <textarea
+                v-model="editCtx.intro[slot.key]"
+                class="me-i me-ta me-ta--intro"
+                rows="2"
+              ></textarea>
+            </div>
+            <button
+              class="me-row-ai"
+              :disabled="!AI_FILL_ENABLED || aiFilling || editCtx.saving"
+              @click="aiFillMeta(slot.key)"
+            >
+              {{ aiFilling && editCtx.aiTarget === slot.key ? '…' : '✦' }}
+            </button>
+          </div>
+        </div>
+      </div>
+      <template #footer>
+        <span v-if="editCtx.aiNote" class="sm__foot-hint">{{ editCtx.aiNote }}</span>
+        <AGButton size="sm" variant="plain" @click="editCtx.open = false">{{
+          td2('common.cancel')
+        }}</AGButton>
+        <AGButton size="sm" :disabled="editCtx.saving || aiFilling" @click="doSaveEdit">{{
+          td2('common.save')
+        }}</AGButton>
+      </template>
+    </AGDrawer>
+
+    <!-- ═══ 删除个人 Loop 确认 ═══ -->
+    <AGModal :open="delConfirm.open" :title="tt('loop_delete')" @close="delConfirm.open = false">
+      <div class="sm__conf sm__modal">
+        <span class="sm__warn-ic">⚠️</span>
+        <div class="sm__conf-desc">{{ tt('loop_delete_confirm') }}</div>
+      </div>
+      <template #footer>
+        <AGButton size="sm" variant="plain" @click="delConfirm.open = false">{{
+          td2('common.cancel')
+        }}</AGButton>
+        <AGButton size="sm" variant="danger" :disabled="delConfirm.saving" @click="doDelete">{{
+          tt('loop_delete')
+        }}</AGButton>
+      </template>
+    </AGModal>
+
     <!-- ═══ 应用后凭据/缺件引导（Issue #5515）═══ -->
     <SceneApplyGuideDialog
       :open="applyGuide.open"
@@ -626,17 +787,22 @@
 </template>
 
 <script setup>
+import { toRole, agentText } from '../lib/roles.js'
 import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
 import SceneCard from './SceneCard.vue'
 import AGButton from '@/components/ui/AGButton.vue'
+import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
+import AGDrawer from '@/components/ui/AGDrawer.vue'
 import AGModal from '@/components/ui/AGModal.vue'
 import AGInput from '@/components/ui/AGInput.vue'
 import AGSelect from '@/components/ui/AGSelect.vue'
+import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
 import SceneApplyGuideDialog from './SceneApplyGuideDialog.vue'
 import { buildGuide } from './scene-apply-guide'
-import { pluginsEnabled } from '@/lib/features'
+import { pluginsEnabled, sceneAiConfig } from '@/lib/features'
 import { nextSceneName as pickSceneName } from '@/lib/scene-name'
-import { plainTextSummary } from '../lib/plainTextSummary.js'
+import { sceneSummary } from '../lib/plainTextSummary.js'
 
 const G = globalThis
 // Issue #3395：插件市场前端入口开关（服务端注入 window.__FEATURES__，默认开）
@@ -650,45 +816,105 @@ function tt(key) {
   return v && v !== full ? v : keyDefaults[key] || key
 }
 const keyDefaults = {
-  scenes_tab: '场景',
+  "loop_ai_unavailable": "AI 快速编辑未配置（等待实测或产品要求）",
+  "loop_sec_basic": "基本信息",
+  "loop_sec_gen": "分类与标签",
+  "loop_sec_intro": "Loop 介绍",
+  "loop_cat_label": "领域",
+  "loop_ai_sec": "AI 生成本节",
+  "loop_ai_retag": "AI 生成标签",
+  "loop_ai_rewrite_intro": "AI 改写介绍",
+  "loop_ai_regen_all": "全部重新生成",
+  "loop_apply_synced": "（已同步 {n} 个技能到仓库技能）",
+  "loop_ai_timeout": "AI 生成超时，请稍后重试",
+  "loop_ai_prompt_ph": "告诉 AI 这个 Loop 的侧重（可留空）",
+  "loop_intro": "Loop 介绍",
+  "config_requirements": "配置要求",
+  "req_secret_tag": "敏感",
+  "apply_branch_auto_hint": "点击应用后可到 Loop 界面查看或修改",
+  "loop_intro_label": "Loop 介绍（自定义，可留空）",
+  loop_tab_market: "Loop 市场",
+  loop_tab_personal: "个人 Loop 仓库",
+  personal_loops: "我的 Loop",
+  personal_empty_title: "个人 Loop 仓库还是空的",
+  personal_empty_desc: "在 Loop 详情里点「复制到个人仓库」，就能把仓库里的 Loop 收进这里。",
+  loop_personal_tag: "个人 Loop",
+  loop_edit: "编辑信息",
+  loop_ai_running: "生成中…",
+  loop_ai_done: "已按 AI 建议填好，可直接微调",
+  loop_ai_failed: "AI 编辑失败，请稍后重试",
+  loop_name_label: "Loop 名称",
+  loop_name_required: "请填写 Loop 名称",
+  loop_desc_label: "简介",
+  loop_tags_label: "标签",
+  loop_tags_ph: "用「、」或逗号分隔",
+  loop_edit_saved: "已保存",
+  loop_edit_failed: "保存失败",
+  loop_delete: "删除",
+  loop_delete_confirm: "删除后不可恢复，引用它的派发记录会失效。确定删除这个个人 Loop 吗？",
+  loop_deleted: "已删除",
+  loop_delete_failed: "删除失败",
+  scenes_tab: 'Loop',
+  anonymous: '用户',
   plugins_tab: '插件',
   skills_tab: '技能',
   market_intro_scene: '是多个技能按开发流程组合的开发模式',
   market_intro_skill: '是单个 Agent 的能力包',
-  scene_scope_official: '场景市场',
-  scene_scope_repo: '仓库场景',
-  featured_scenes: '精选场景',
-  all_scenes: '全部场景',
-  search_placeholder: '搜索场景名称或描述',
+  scene_scope_official: 'Loop 市场',
+  scene_scope_repo: '仓库 Loop',
+  featured_scenes: '精选 Loop',
+  shuffle_featured: '换一换',
+  featured_all_shown: '精选 Loop 已全部展示',
+  all_scenes: '全部 Loop',
+  search_placeholder: '搜索 Loop 名称或描述',
   query: '查询',
   sort_latest: '最新',
   sort_hot: '最热',
-  no_scenes: '暂无场景',
+  no_scenes: '暂无 Loop',
   items_count_suffix: '条',
   per_page_suffix: '/页',
   all_categories: '全部',
   apply_scene: '应用',
   experience: '体验',
-  back_to_scene_market: '返回场景市场',
+  back_to_scene_market: '返回 Loop 市场',
   retry: '重试',
-  error_param_missing: '场景参数缺失，已返回场景列表',
-  error_scene_not_found: '场景不存在',
+  error_param_missing: 'Loop 参数缺失，已返回 Loop 列表',
+  error_scene_not_found: 'Loop 不存在',
   execution_flow: '执行流程',
+  slot_scope: '适用范围',
+  slot_review: '人工评审点',
+  slot_depends: '前置依赖',
+  slot_products: '产出说明',
+  intro_empty: '暂无说明',
+  scene_vars_title: '变量说明',
+  scene_var_default: '默认值：',
+  scene_var_optional: '可选',
+  scene_var_secret: '敏感',
+  scene_var_undescribed: '未提供说明',
+  scene_node_fallback: '处理节点',
+  user_comments: '用户评论',
+  comment_placeholder: '写下你的使用体验…',
+  comment_submit: '发表评论',
+  comment_submitting: '发表中...',
+  comment_empty: '暂无评论，来抢沙发',
+  comment_failed: '发表失败',
+  load_more: '加载更多',
+  login_required: '请先登录后再发表评论',
   featured_tag: '精选',
-  repos_in_use: '仓库在用',
+  repos_in_use: '个仓库在用',
   apply_confirm_title: '确认覆盖应用',
-  apply_confirm_desc: '当前仓库已应用过此场景',
-  apply_confirm_warning: '再次应用将覆盖更新已有的场景配置。',
+  apply_confirm_desc: '当前仓库已应用过此 Loop',
+  apply_confirm_warning: '再次应用将覆盖更新已有的 Loop 配置。',
   apply_confirm_btn: '确认覆盖',
-  scene_name_conflict_title: '场景名称冲突',
-  scene_name_conflict_desc: '仓库中已存在同名场景，请先修改已有场景名称',
-  goto_repo_scenes: '去修改场景',
-  exp_confirm_overwrite_title: '确认覆盖场景配置',
+  scene_name_conflict_title: 'Loop 名称冲突',
+  scene_name_conflict_desc: '仓库中已存在同名 Loop，请先修改已有 Loop 名称',
+  goto_repo_scenes: '去修改 Loop',
+  exp_confirm_overwrite_title: '确认覆盖 Loop 配置',
   exp_confirm_overwrite_desc: '项目',
-  exp_confirm_overwrite_warning: '已存在且已应用过此场景，再次体验将覆盖已有的场景配置。',
+  exp_confirm_overwrite_warning: '已存在且已应用过此 Loop，再次体验将覆盖已有的 Loop 配置。',
   exp_confirm_exists_title: '项目已存在',
   exp_confirm_exists_desc: '项目',
-  exp_confirm_exists_warning: '已存在，体验将在此项目上应用场景配置。',
+  exp_confirm_exists_warning: '已存在，体验将在此项目上应用 Loop 配置。',
   exp_confirm_btn: '继续体验',
 }
 // 详情页局部文案（老代码是硬编码中文，保持一致）
@@ -699,7 +925,7 @@ const D = {
   broadcast: '广播',
   secret: '密钥',
   default: '默认',
-  hw_hint: '华为云场景需要 AK/SK 凭证。如已配置将自动填入，也可在此直接填写。',
+  hw_hint: '华为云 Loop 需要 AK/SK 凭证。如已配置将自动填入，也可在此直接填写。',
   hw_goto_settings: '前往设置',
   value_ph: 'value',
 }
@@ -734,13 +960,21 @@ function td2(key) {
   return v && v !== key ? v : map[key] || key
 }
 
-// ── Agent 图标+颜色映射（与老 _AGENT_META 一致；分类底色用壳里 sc-bg 渐变类）──
+// ── Agent 图标+颜色映射（按角色键索引；旧 tag 经 toRole 归一后查询）──
+// 筛选值域保持旧 tag（后端出入参旧值域，M1 红线）；展示文案走角色解析
+const scopeAgents = ['all', 'vod', 'issue', 'coding', 'qa', 'sre']
+const scopeFilter = ref('all')
+function scopeAgentLabel(tag) {
+  const roleKey = toRole(tag)
+  const meta = AGENT_META[roleKey] || {}
+  return agentText(tt, roleKey, 'name') || meta.label || tag
+}
 const AGENT_META = {
-  vod: { icon: '🔍', label: 'VOD', color: '#B07A8B' },
-  issue: { icon: '📋', label: 'Issue', color: '#B8857A' },
-  coding: { icon: '💻', label: 'Coding', color: '#7A92B0' },
-  qa: { icon: '🧪', label: 'QA', color: '#9A85A8' },
-  sre: { icon: '⚙️', label: 'SRE', color: '#B89B6A' },
+  aligner: { icon: '🔍', label: 'Aligner', color: '#B07A8B' },
+  planner: { icon: '📋', label: 'Planner', color: '#B8857A' },
+  generator: { icon: '💻', label: 'Generator', color: '#7A92B0' },
+  validator: { icon: '🧪', label: 'Validator', color: '#9A85A8' },
+  releaser: { icon: '⚙️', label: 'Releaser', color: '#B89B6A' },
   chat: { icon: '💬', label: 'Chat', color: 'var(--g)' },
   auto: { icon: '⏰', label: 'Auto', color: '#8E9BAA' },
 }
@@ -753,7 +987,10 @@ const CAT_BG = {
   6: 'bg-blog',
 }
 function agentMeta(sk) {
-  return AGENT_META[sk.tag] || AGENT_META[sk.agent_type] || {}
+  const roleKey = toRole(sk.tag || sk.agent_type || '')
+  const meta = AGENT_META[roleKey] || {}
+  const label = agentText(tt, roleKey, 'name') || meta.label || roleKey
+  return { ...meta, label }
 }
 function catBg(s) {
   return CAT_BG[s.category_id] || 'bg-default'
@@ -789,7 +1026,17 @@ const l2Options = computed(function () {
   const hit = catTree.value.filter(function (c) { return String(c.id) === String(activeL1.value) })[0]
   return (hit && hit.children) || []
 })
-const featured = ref([])
+const FEAT_WINDOW = 4
+const FEAT_STEP = 2
+const featuredAll = ref([])
+const featOffset = ref(0)
+const featured = computed(function () {
+  const src = featuredAll.value
+  if (src.length <= FEAT_WINDOW) return src
+  const out = []
+  for (let i = 0; i < FEAT_WINDOW; i++) out.push(src[(featOffset.value + i) % src.length])
+  return out
+})
 const scenes = ref([])
 const total = ref(0)
 const qDraft = ref('')
@@ -798,22 +1045,12 @@ const sort = ref('latest')
 const page = ref(1)
 const pageSize = ref(20)
 const listLoading = ref(false)
-// Issue #6092 C：场景市场增加「仓库场景」作用域，让已应用（scope=repo）场景及其
-// health.all_offline 徽标真正进入列表；官方模板无引擎绑定，仍按 official 读取。
-const activeScope = ref('official')
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 
+const loopTab = ref('market') // market=Loop 市场（精选+官方模板） personal=个人 Loop 仓库
 function loadList() {
-  var scope = activeScope.value
-  var repo = currentRepoFullName()
-  if (scope === 'repo' && !repo) {
-    // 无当前仓库上下文时后端会 fail-closed 返回空，避免展示跨仓场景。
-    scenes.value = []
-    total.value = 0
-    listLoading.value = false
-    return
-  }
   listLoading.value = true
+  const isPersonalTab = loopTab.value === 'personal'
   let qs =
     '?sort=' +
     sort.value +
@@ -822,11 +1059,10 @@ function loadList() {
     '&page_size=' +
     pageSize.value +
     '&scope=' +
-    scope
-  if (scope === 'repo') qs += '&repo=' + encodeURIComponent(repo)
+    (isPersonalTab ? 'user' : 'official')
   if (q.value) qs += '&q=' + encodeURIComponent(q.value)
-  if (activeL1.value) qs += '&cat_l1_id=' + activeL1.value
-  if (activeL2.value) qs += '&cat_l2_id=' + activeL2.value
+  if (!isPersonalTab && activeL1.value) qs += '&cat_l1_id=' + activeL1.value
+  if (!isPersonalTab && activeL2.value) qs += '&cat_l2_id=' + activeL2.value
   G.API.get('/scenes/market' + qs)
     .then(function (d) {
       if (stale()) return
@@ -842,21 +1078,26 @@ function loadList() {
     })
 }
 function stale() {
-  return G.window._currentView !== 'scene-market:' + activeScope.value
+  return G.window._currentView !== 'scene-market:' + loopTab.value
 }
 
 function loadFeatured() {
-  if (activeScope.value !== 'official') {
-    featured.value = []
-    return
-  }
-  G.API.get('/scenes/market?sort=latest&limit=4&featured_only=1&scope=official')
+  // limit>0 才会应用管理台的精排顺序，并一次取回全部精选供前端轮换窗口
+  G.API.get('/scenes/market?sort=latest&featured_only=1&scope=official&limit=50')
     .then(function (d) {
-      if (!stale()) featured.value = d.scenes || []
+      if (!stale()) featuredAll.value = d.scenes || []
     })
     .catch(function () {
-      if (!stale()) featured.value = []
+      if (!stale()) featuredAll.value = []
     })
+}
+function shuffleFeatured() {
+  const src = featuredAll.value
+  if (src.length <= FEAT_WINDOW) {
+    G.app.showToast(tt('featured_all_shown'))
+    return
+  }
+  featOffset.value = (featOffset.value + FEAT_STEP) % src.length
 }
 
 function loadCategories() {
@@ -874,30 +1115,48 @@ function loadCategories() {
 function loadMarket() {
   scenes.value = []
   total.value = 0
-  featured.value = []
+  featuredAll.value = []
+  featOffset.value = 0
   listLoading.value = true
-  G.window._currentView = 'scene-market:' + activeScope.value
+  loopTab.value = 'market'
+  G.window._currentView = 'scene-market:market'
   loadCategories()
   loadFeatured()
   loadList()
 }
 
-function setMarketScope(scope) {
-  if (scope === activeScope.value) return
-  activeScope.value = scope
+const marketFilterActive = computed(function () {
+  return !!(q.value.trim() || activeL1.value || activeL2.value)
+})
+const emptyTitle = computed(function () {
+  if (loopTab.value === 'personal') {
+    return marketFilterActive.value ? tt('empty.search_title') : tt('personal_empty_title')
+  }
+  return marketFilterActive.value ? tt('empty.search_title') : tt('no_scenes')
+})
+const emptyDesc = computed(function () {
+  if (loopTab.value === 'personal') {
+    return marketFilterActive.value ? tt('empty.search_desc') : tt('personal_empty_desc')
+  }
+  return marketFilterActive.value ? tt('empty.search_desc') : tt('no_scenes_desc')
+})
+function switchLoopTab(tab) {
+  if (tab === loopTab.value) return
+  loopTab.value = tab
   page.value = 1
+  scenes.value = []
+  total.value = 0
+  G.window._currentView = 'scene-market:' + tab
+  if (tab === 'market') loadFeatured()
+  else featuredAll.value = []
+  loadList()
+}
+function clearMarketFilters() {
+  qDraft.value = ''
+  q.value = ''
   activeL1.value = 0
   activeL2.value = 0
-  featured.value = []
-  G.window._currentView = 'scene-market:' + scope
-  if (scope === 'repo' && !currentRepoFullName()) {
-    scenes.value = []
-    total.value = 0
-    listLoading.value = false
-    G.app.showToast(tf('toast.select_repo_first', '请先选择仓库'))
-    return
-  }
-  loadFeatured()
+  page.value = 1
   loadList()
 }
 function doSearch() {
@@ -953,34 +1212,412 @@ const detailErrorText = computed(function () {
   if (status === 404) return tt('error_scene_not_found')
   return tc('load_failed') + ': ' + (detailError.value || tc('load_failed'))
 })
+const isPersonal = computed(function () {
+  return !!(detail.value && detail.value.scope === 'user')
+})
+
+// ── 个人 Loop 仓库：编辑信息（含 AI 快速编辑）/ 删除 ──
+// 介绍槽位注册表（与后端 scenes.INTRO_SLOTS 同序同键）：标题与渲染都由它派生，
+// 新增/下线一段只改这里，避免前后端多处硬编码（QA CS1-11）。
+const INTRO_SLOTS = [
+  { key: 'scope', titleKey: 'slot_scope' },
+  { key: 'requirements', titleKey: 'config_requirements' },
+  { key: 'products', titleKey: 'slot_products' },
+  { key: 'review', titleKey: 'slot_review' },
+]
+function freshIntro() {
+  const out = {}
+  INTRO_SLOTS.forEach(function (sl) { out[sl.key] = '' })
+  return out
+}
+function introSlotsWithTitles() {
+  return INTRO_SLOTS.map(function (sl) {
+    return { key: sl.key, title: tt(sl.titleKey) }
+  })
+}
+const aiFilling = ref(false)
+const editCtx = reactive({
+  open: false,
+  displayName: '',
+  description: '',
+  tagsArr: [],
+  tagDraft: '',
+  intro: freshIntro(),
+  catL1: '0',
+  catL2: '0',
+  aiPrompt: '',
+  aiTarget: '',
+  saving: false,
+  aiNote: '',
+})
+// 分类下拉（与技能详情页编辑信息同口径：一级/二级联动）
+// 抽屉标题：detail 可能为 null（抽屉关着也会渲染标题表达式），必须兜空
+const editDrawerTitle = computed(function () {
+  const d = detail.value || {}
+  return tt('loop_edit') + (d.name ? ' — ' + d.name : '')
+})
+const editL1Opts = computed(function () {
+  return (catTree.value || []).map(function (c) {
+    return { value: String(c.id), label: c.name }
+  })
+})
+const editL2Opts = computed(function () {
+  var hit = (catTree.value || []).filter(function (c) {
+    return String(c.id) === String(editCtx.catL1)
+  })[0]
+  return (hit && hit.children ? hit.children : []).map(function (c) {
+    return { value: String(c.id), label: c.name }
+  })
+})
+const EDIT_MAX_TAGS = 6
+// AI 填写是后台作业（POST 202 + 轮询）。B2（PR #4659）：轮询间隔与总超时都由服务端
+// 配置下发（window.__FEATURES__.scene_ai，见 src/api/frontend_flags.py）；未配置时
+// **不落默认值**，AI 快速编辑整块不可用并提示，避免按未测量的节奏硬跑。
+const sceneAi = sceneAiConfig()
+const AI_FILL_ENABLED = (typeof sceneAi.pollIntervalMs === 'number'
+  && typeof sceneAi.pollMaxMs === 'number')
+const AI_FILL_POLL_INTERVAL_MS = AI_FILL_ENABLED ? sceneAi.pollIntervalMs : 0
+const AI_FILL_POLL_MAX_MS = AI_FILL_ENABLED ? sceneAi.pollMaxMs : 0
+// 自定义 Loop 介绍的四个可编辑槽（与详情页介绍卡同口径，来自注册表）
+const editIntroSlots = computed(introSlotsWithTitles)
+function commitEditTag() {
+  var v = String(editCtx.tagDraft || '').trim()
+  editCtx.tagDraft = ''
+  if (!v || editCtx.tagsArr.length >= EDIT_MAX_TAGS) return
+  if (editCtx.tagsArr.indexOf(v) >= 0) return
+  editCtx.tagsArr.push(v)
+}
+function removeEditTag(i) {
+  editCtx.tagsArr.splice(i, 1)
+}
+const delConfirm = reactive({ open: false, saving: false })
+
+function _detailNodesForAi() {
+  const out = []
+  ;(detailSkills.value || []).forEach(function (sk) {
+    const skill = skillName(sk)
+    if (!skill) return
+    out.push({ id: sk.tag || sk.agent_type || '', skill: skill })
+  })
+  return out
+}
+function openEdit() {
+  const d = detail.value || {}
+  editCtx.displayName = d.display_name || d.name || ''
+  editCtx.description = d.description || ''
+  const tags = d.tags
+  editCtx.tagsArr = Array.isArray(tags)
+    ? tags
+        .map(function (t) {
+          return typeof t === 'string' ? t : (t && t.name) || ''
+        })
+        .filter(Boolean)
+        .slice(0, EDIT_MAX_TAGS)
+    : []
+  editCtx.tagDraft = ''
+  const intro = d.intro || {}
+  editCtx.intro = freshIntro()
+  INTRO_SLOTS.forEach(function (sl) { editCtx.intro[sl.key] = intro[sl.key] || '' })
+  editCtx.catL1 = String(d.cat_l1_id || 0)
+  editCtx.catL2 = String(d.cat_l2_id || 0)
+  editCtx.aiPrompt = ''
+  editCtx.aiTarget = ''
+  editCtx.aiNote = ''
+  editCtx.open = true
+}
+// 轮询 AI 填写作业：间隔/总超时来自服务端配置；作业过期（404）直接提示重试，不静默失败
+function pollAiFillJob(jobId, waited) {
+  return G.API.get('/scenes/market/ai-fill/' + encodeURIComponent(jobId)).then(function (r) {
+    if (!r) throw new Error(tt('loop_ai_failed'))
+    if (r.status === 'done') return r.result || {}
+    if (r.status === 'failed') throw new Error(r.error || tt('loop_ai_failed'))
+    if (waited >= AI_FILL_POLL_MAX_MS) throw new Error(tt('loop_ai_timeout'))
+    return new Promise(function (resolve) {
+      setTimeout(resolve, AI_FILL_POLL_INTERVAL_MS)
+    }).then(function () {
+      return pollAiFillJob(jobId, waited + AI_FILL_POLL_INTERVAL_MS)
+    })
+  })
+}
+
+function aiFillMeta(target) {
+  // target: all / base / tags / intro / <intro slot key>
+  if (!AI_FILL_ENABLED) {
+    G.app.showToast(tt('loop_ai_unavailable'))
+    return
+  }
+  const d = detail.value || {}
+  if (!d.id || aiFilling.value || editCtx.saving) return
+  const scope = target || 'all'
+  const extra = String(editCtx.aiPrompt || '').trim()
+  const slotTitle = (editIntroSlots.value.filter(function (x) { return x.key === scope })[0] || {}).title || ''
+  const focus = scope === 'all' ? '' : (slotTitle ? '只重写「' + slotTitle + '」这一项' : '')
+  const instruction = [extra, focus].filter(Boolean).join('；')
+  aiFilling.value = true
+  editCtx.aiTarget = scope
+  editCtx.aiNote = ''
+  const payload = {
+    name: d.name || '',
+    display_name: editCtx.displayName || d.display_name || '',
+    description: editCtx.description || '',
+    nodes: _detailNodesForAi(),
+    instruction: instruction,
+    target: scope,
+  }
+  // 异步作业：提交拿 job_id，再轮询结果（接口 <200ms，LLM 生成在后台跑）
+  G.API.post('/scenes/market/ai-fill', payload)
+    .then(function (job) {
+      if (!job || !job.job_id) throw new Error(tt('loop_ai_job_failed'))
+      return pollAiFillJob(job.job_id, 0)
+    })
+    .then(function (r) {
+      if (!r) return
+      const intro = r.intro || {}
+      if (scope === 'all' || scope === 'base') {
+        if (r.display_name) editCtx.displayName = r.display_name
+        if (r.description) editCtx.description = r.description
+      }
+      if (scope === 'all' || scope === 'tags') {
+        if (r.tags && r.tags.length) editCtx.tagsArr = r.tags.slice(0, EDIT_MAX_TAGS)
+        if (r.cat_l1_id) {
+          editCtx.catL1 = String(r.cat_l1_id)
+          editCtx.catL2 = '0'
+        }
+      }
+      if (scope === 'all' || scope === 'intro') {
+        Object.keys(editCtx.intro).forEach(function (k) {
+          if (intro[k]) editCtx.intro[k] = String(intro[k])
+        })
+      } else if (intro[scope]) {
+        // 单段改写：只落该段
+        editCtx.intro[scope] = String(intro[scope])
+      }
+      editCtx.aiNote = tt('loop_ai_done')
+    })
+    .catch(function (e) {
+      G.app.showToast((e && e.message) || tt('loop_ai_failed'))
+    })
+    .finally(function () {
+      aiFilling.value = false
+      editCtx.aiTarget = ''
+    })
+}
+function doSaveEdit() {
+  const d = detail.value || {}
+  if (!d.id) return
+  const name = (editCtx.displayName || '').trim()
+  if (!name) {
+    G.app.showToast(tt('loop_name_required'))
+    return
+  }
+  editCtx.saving = true
+  commitEditTag()
+  const body = {
+    name: d.name || '',
+    display_name: name,
+    description: editCtx.description || '',
+  }
+  if (editCtx.tagsArr.length) body.tags = editCtx.tagsArr.slice(0, EDIT_MAX_TAGS)
+  if (Number(editCtx.catL1)) body.cat_l1_id = Number(editCtx.catL1)
+  if (Number(editCtx.catL2)) body.cat_l2_id = Number(editCtx.catL2)
+  if (!Number(editCtx.catL1)) body.clear_category = true
+  // 自定义 Loop 介绍：只提交非空槽位；全空则显式清空（回市场默认介绍）
+  const introOut = {}
+  Object.keys(editCtx.intro || {}).forEach(function (k) {
+    const v = String(editCtx.intro[k] || '').trim()
+    if (v) introOut[k] = v
+  })
+  body.intro = introOut
+  G.API.put('/scenes/market/' + d.id, body)
+    .then(function () {
+      editCtx.open = false
+      editCtx.saving = false
+      G.app.showToast(tt('loop_edit_saved'))
+      loadDetailData(d.id)
+      if (loopTab.value === 'personal') loadList()
+    })
+    .catch(function (e) {
+      editCtx.saving = false
+      G.app.showToast((e && e.message) || tt('loop_edit_failed'))
+    })
+}
+function doDelete() {
+  const d = detail.value || {}
+  if (!d.id) return
+  delConfirm.saving = true
+  G.API.del('/scenes/market/' + d.id)
+    .then(function () {
+      delConfirm.saving = false
+      delConfirm.open = false
+      G.app.showToast(tt('loop_deleted'))
+      detailId.value = ''
+      detail.value = null
+      if (loopTab.value !== 'personal') {
+        loopTab.value = 'personal'
+        G.window._currentView = 'scene-market:personal'
+      }
+      loadList()
+    })
+    .catch(function (e) {
+      delConfirm.saving = false
+      G.app.showToast((e && e.message) || tt('loop_delete_failed'))
+    })
+}
+
 const isOfficial = computed(
   () => (detail.value && detail.value.scope) === 'official' || !detail.value
 )
 const detailSkills = computed(() => (detail.value && detail.value.skills) || [])
 
-// ── Issue #6577：详情页签 / 场景介绍 / 赞踩 / 实践 / 留言 ──
+// ── Issue #6577 / #6780：详情页签 / 场景介绍 / 赞踩 / 实践 / 留言 / 评论 ──
 const detailTab = ref('ov')
-const INTRO_SLOTS = [
-  ['scope', 'slot_scope'],
-  ['steps', 'slot_steps'],
-  ['review', 'slot_review'],
-  ['depends', 'slot_depends'],
-  ['products', 'slot_products'],
-]
-const introSlots = computed(function () {
-  var intro = (detail.value && detail.value.intro) || {}
-  var out = []
-  for (var i = 0; i < INTRO_SLOTS.length; i++) {
-    var key = INTRO_SLOTS[i][0]
-    var text = intro[key]
-    if (text) out.push({ key: key, title: tt(INTRO_SLOTS[i][1]), text: text })
-  }
-  return out
+
+const fullSummary = computed(function () {
+  var raw = (detail.value && (detail.value.market_description || detail.value.description)) || ''
+  return sceneSummary(raw, 0)
 })
 const bannerSummary = computed(function () {
-  var raw = (detail.value && (detail.value.market_description || detail.value.description)) || ''
-  return plainTextSummary(raw, 90)
+  return sceneSummary(fullSummary.value, 90)
 })
+// 变量来源 = scene_market.preset_custom_fields；敏感项不展示默认值。
+const sceneVariables = computed(function () {
+  var raw = (detail.value && detail.value.preset_custom_fields) || '[]'
+  var list = []
+  try {
+    list = typeof raw === 'string' ? JSON.parse(raw) : raw
+  } catch (e) {
+    list = []
+  }
+  if (!Array.isArray(list)) return []
+  return list
+    .map(function (f) {
+      if (!f || !f.name) return null
+      var secret = !!f.is_secret
+      var fallback = secret ? '' : (f.default_value || f.value || '')
+      return {
+        name: f.name,
+        description: f.description || '',
+        default: fallback,
+        secret: secret,
+      }
+    })
+    .filter(Boolean)
+})
+const variableText = computed(function () {
+  var rows = sceneVariables.value
+  if (!rows.length) return ''
+  var items = rows.map(function (v) {
+    var tail = v.default
+      ? '（' + tt('scene_var_default') + v.default + '）'
+      : '（' + tt('scene_var_optional') + '）'
+    var flag = v.secret ? ' · ' + tt('scene_var_secret') : ''
+    return v.name + flag + '：' + (v.description || tt('scene_var_undescribed')) + tail
+  })
+  return tt('scene_vars_title') + '：' + items.join('；')
+})
+// 配置要求（预设自定义字段）：华为云 AK/SK 这类需要用户预先准备的凭据/环境
+const configRequirements = computed(function () {
+  return (sceneVariables.value || []).map(function (v) {
+    return { name: v.name, description: v.description || '', secret: !!v.secret }
+  })
+})
+const hasCustomRequirements = computed(function () {
+  var intro = (detail.value && detail.value.intro) || {}
+  return !!String(intro.requirements || '').trim()
+})
+// Loop 介绍卡（在上）：概述 / 适用范围 / 配置要求 / 产出说明 / 人工评审点（四段注册表派生）
+const introCardSections = computed(function () {
+  var intro = (detail.value && detail.value.intro) || {}
+  var sections = [{ key: 'ov', title: tt('scene_intro'), text: fullSummary.value }]
+  introSlotsWithTitles().forEach(function (sl) {
+    if (String(intro[sl.key] || '').trim()) {
+      sections.push({ key: sl.key, title: sl.title, text: intro[sl.key] })
+    }
+  })
+  return sections
+    .filter(function (x) {
+      return String(x.text || '').trim()
+    })
+    .map(function (x) {
+      // 一行一点：后端按换行分隔，这里拆成条目渲染，单条时退回整段
+      const items = String(x.text || '')
+        .split(/\n+/)
+        .map(function (t) { return t.trim() })
+        .filter(Boolean)
+      return { key: x.key, title: x.title, text: x.text, items: items }
+    })
+})
+
+
+const commentDraft = ref('')
+const commentBusy = ref(false)
+const comments = reactive({ comments: [], total: 0, page: 1, pageSize: 20 })
+function resetSceneComments() {
+  commentDraft.value = ''
+  comments.comments = []
+  comments.total = 0
+  comments.page = 1
+}
+function loadSceneComments(id, reset) {
+  if (!id) return
+  var page = reset ? 1 : comments.page + 1
+  G.API.get(
+    '/scenes/market/' +
+      encodeURIComponent(id) +
+      '/comments?page=' +
+      page +
+      '&page_size=' +
+      comments.pageSize
+  )
+    .then(function (r) {
+      if (String(detailId.value) !== String(id)) return
+      var list = r.comments || []
+      comments.comments = reset ? list : comments.comments.concat(list)
+      comments.total = r.total || 0
+      comments.page = page
+    })
+    .catch(function (e) {
+      console.warn('loadSceneComments failed for scene', id, e)
+      if (reset) G.app.showToast(tt('comment_load_failed'))
+    })
+}
+function loadMoreComments() {
+  loadSceneComments(detailId.value, false)
+}
+function submitComment() {
+  if (!detailId.value || commentBusy.value) return
+  var u
+  try {
+    u = JSON.parse(G.window.localStorage.getItem('user') || 'null')
+  } catch (e) {
+    u = null
+  }
+  if (!u) {
+    G.app.showToast(tt('login_required'))
+    if (G.app.showLogin) G.app.showLogin()
+    return
+  }
+  var content = (commentDraft.value || '').trim()
+  if (!content) return
+  commentBusy.value = true
+  G.API.post('/scenes/market/' + encodeURIComponent(detailId.value) + '/comments', {
+    content: content,
+  })
+    .then(function (r) {
+      commentBusy.value = false
+      commentDraft.value = ''
+      if (r && r.comment) {
+        comments.comments.unshift(r.comment)
+        comments.total += 1
+        if (detail.value) detail.value.comment_count = (detail.value.comment_count || 0) + 1
+      }
+    })
+    .catch(function (e) {
+      commentBusy.value = false
+      G.app.showToast((e && e.message) || tt('comment_failed'))
+    })
+}
+
 const reaction = computed(function () {
   return (detail.value && detail.value.reaction) || { mine: 0, up: 0, down: 0 }
 })
@@ -1118,6 +1755,7 @@ function openDetail(id) {
   detailTab.value = 'ov'
   practices.value = []
   practiceLoaded.value = false
+  resetSceneComments()
   loadDetailData(detailId.value)
 }
 // Issue #5002：卡片点击先校验场景对象，对齐 SkillsView.openScene 的 !s || !s.id 守卫。
@@ -1130,11 +1768,13 @@ function loadDetailData(id) {
   detailTab.value = 'ov'
   practices.value = []
   practiceLoaded.value = false
+  resetSceneComments()
   G.API.get('/scenes/market/' + id)
     .then(function (d) {
       if (G.window._currentView !== 'scene-detail') return
       detail.value = d
       detailLoading.value = false
+      loadSceneComments(id, true)
     })
     .catch(function (e) {
       if (G.window._currentView !== 'scene-detail') return
@@ -1159,24 +1799,15 @@ function retryDetail() {
 function backToMarket() {
   G.app.nav('scene-market')
 }
+const detailCrumbs = computed(function () {
+  return [
+    { label: G.I18N.t('app.crumb.market'), onClick: backToMarket },
+    { label: tt('scene_detail_title') },
+  ]
+})
 
 // renderSceneDetail 全局契约由入口 entries/scene-market.js 持有（fresh mount + initialDetailId），
 // 组件内不再覆盖——旧实例闭包在 unmount 后不会更新 DOM
-
-// ── 点赞（与详情共用三态 reaction，保持一人一票/互斥）──
-function onLike(s) {
-  var value = s.liked_by_me ? 0 : 1
-  G.API.post('/scenes/market/' + s.id + '/reaction', { value: value })
-    .then(function (r) {
-      s.reaction = r
-      s.liked_by_me = r.mine === 1
-      s.like_count = r.up || 0
-      s.dislike_count = r.down || 0
-    })
-    .catch(function () {
-      G.app.showToast(tf('toast.like_failed', '操作失败'))
-    })
-}
 
 // ── 应用场景（高级选项弹窗）──
 const applyCtx = reactive({
@@ -1187,25 +1818,8 @@ const applyCtx = reactive({
   isHwCloudScene: false,
   owner: '',
   repoName: '',
-  workBranch: '',
-  branches: [],
-  showNewBranch: false,
-  newBranchName: '',
-  newBranchRef: '',
-  fields: [],
   busy: false,
 })
-const branchOpts = computed(() =>
-  applyCtx.branches.map(function (b) {
-    return { value: b.name, label: b.name + (b.protected ? ' 🔒' : '') }
-  })
-)
-const branchRefOpts = computed(() =>
-  applyCtx.branches.map(function (b) {
-    return { value: b.name, label: b.name }
-  })
-)
-const scopeAgents = ['all', 'vod', 'issue', 'coding', 'qa', 'sre']
 
 function currentRepoFullName() {
   try {
@@ -1278,12 +1892,6 @@ function showApplyModal(s, owner, repoName, sceneName, isHwCloudScene) {
   applyCtx.sceneName = sceneName || ''
   applyCtx.sceneNameError = ''
   applyCtx.isHwCloudScene = !!isHwCloudScene
-  applyCtx.workBranch = 'main' // 老代码语义：默认选中 main，分支列表回来后校正（含 catch 兜底，勿留空——select :value 空值匹配不到 option 会显示空白）
-  applyCtx.branches = [{ name: 'main' }]
-  applyCtx.showNewBranch = false
-  applyCtx.newBranchName = ''
-  applyCtx.newBranchRef = ''
-  applyCtx.fields = []
   applyCtx.busy = false
   applyCtx.repoSceneNames = []
   applyCtx.autoRenamed = false
@@ -1298,133 +1906,14 @@ function showApplyModal(s, owner, repoName, sceneName, isHwCloudScene) {
       applyCtx.sceneName = picked
     } else {
       // 阶梯用尽（QA I-3）：保持原名并亮出冲突文案，交给用户手改，不得把输入框清空
-      applyCtx.sceneNameError = tt('apply_scene_name_conflict')
+      applyCtx.sceneNameError = tt('apply_scene_name_conflict_inline')
     }
   })
-  // 加载分支列表
-  G.API.get('/scenes/branches/' + owner + '/' + repoName)
-    .then(function (b) {
-      if (!applyCtx.open) return
-      applyCtx.branches = b && b.branches && b.branches.length ? b.branches : [{ name: 'main' }]
-      applyCtx.workBranch = applyCtx.branches.some(function (x) {
-        return x.name === 'main'
-      })
-        ? 'main'
-        : applyCtx.branches[0].name
-    })
-    .catch(function () {
-      // 分支列表拉取失败（如仓库 bot token 失效 502）：保留 main 兜底且必须选中，否则下拉显示空白
-      applyCtx.branches = [{ name: 'main' }]
-      applyCtx.workBranch = 'main'
-    })
-  // 华为云场景：注入 AK/SK 只读配置项
-  if (isHwCloudScene) {
-    G.API.get('/settings/credentials')
-      .then(function (credData) {
-        var hw = (credData && credData.huawei_cloud) || {}
-        addField('HUAWEICLOUD_SDK_AK', hw.ak || '', { readOnlyKey: true })
-        addField('HUAWEICLOUD_SDK_SK', hw.sk || '', { readOnlyKey: true })
-      })
-      .catch(function () {
-        addField('HUAWEICLOUD_SDK_AK', '', { readOnlyKey: true })
-        addField('HUAWEICLOUD_SDK_SK', '', { readOnlyKey: true })
-      })
-  }
+  // 分支与自定义配置不再由弹窗维护：工作分支由系统在应用时自动生成
   // weekly-09：无覆盖语义——每次应用都是全新场景，不再回填旧高级选项
 }
-function addField(name, value, opts) {
-  opts = opts || {}
-  var isSec = cfComputeIsSecret(name, opts.isSecret)
-  applyCtx.fields.push({
-    name: name || '',
-    value: value || '',
-    readOnlyKey: !!opts.readOnlyKey,
-    preset: !!opts.preset,
-    isSecret: isSec,
-    reveal: false,
-    scope: Array.isArray(opts.scope) ? opts.scope.slice() : [opts.scope || 'all'],
-    description: opts.description || '',
-  })
-}
-function fInputType(f) {
-  return f.readOnlyKey || f.isSecret ? 'password' : 'text'
-}
-function cfNameError(f) {
-  return !f.preset && G._cfNameError ? G._cfNameError(f.name) : ''
-}
-function scopeToggle(f, a) {
-  if (a === 'all') {
-    if (f.scope.indexOf('all') >= 0) f.scope = ['all']
-  } else {
-    var i = f.scope.indexOf('all')
-    if (i >= 0) f.scope.splice(i, 1)
-  }
-}
-function cfComputeIsSecret(name, isSecret) {
-  if (isSecret === true) return true
-  if (isSecret === false) return false
-  var up = (name || '').trim().toUpperCase()
-  return ['_KEY', '_SK', '_SECRET', '_TOKEN', '_PASSWORD', '_PWD', '_CREDENTIALS'].some(
-    function (s) {
-      return up.endsWith(s)
-    }
-  )
-}
-function createBranch() {
-  var branchName = (applyCtx.newBranchName || '').trim()
-  var refs = applyCtx.newBranchRef || 'main'
-  if (!branchName) {
-    G.app.showToast(td2('dashboard.branch_name_empty') || '分支名不能为空')
-    return
-  }
-  G.API.post('/scenes/branches/' + applyCtx.owner + '/' + applyCtx.repoName, {
-    branch_name: branchName,
-    refs: refs,
-  })
-    .then(function () {
-      G.app.showToast(td2('dashboard.branch_created') || '分支已创建')
-      return G.API.get('/scenes/branches/' + applyCtx.owner + '/' + applyCtx.repoName)
-    })
-    .then(function (b) {
-      applyCtx.branches = (b && b.branches) || []
-      applyCtx.workBranch = branchName
-      applyCtx.newBranchName = ''
-      applyCtx.showNewBranch = false
-    })
-    .catch(function (e) {
-      G.app.showToast((e && e.detail && e.detail.message) || (e && e.message) || '创建失败')
-    })
-}
 function confirmApply() {
-  if (!applyCtx.workBranch) {
-    G.app.showToast(td2('dashboard.branch_required') || '工作分支不能为空')
-    return
-  }
-  // 收集校验 custom fields（复用老壳共享校验器）
-  for (var i = 0; i < applyCtx.fields.length; i++) {
-    var f = applyCtx.fields[i]
-    if (!f.name) continue
-    if (!f.preset && G._cfNameError) {
-      var err = G._cfNameError(f.name)
-      if (err) {
-        G.app.showToast(err + '（第 ' + (i + 1) + ' 行）')
-        return
-      }
-    }
-  }
-  var fields = applyCtx.fields
-    .filter(function (f) {
-      return (f.name || '').trim()
-    })
-    .map(function (f) {
-      return {
-        name: f.name.trim(),
-        value: (f.value || '').trim(),
-        is_secret: f.readOnlyKey || f.isSecret ? true : fInputType(f) === 'password',
-        scope: f.scope.length ? f.scope : ['all'],
-        preset: !!f.preset,
-      }
-    })
+  // 应用弹窗当前只收场景名称；自定义配置与工作分支不再展示（服务端保留预设声明保护）
   // weekly-09：场景名称必填（空名/撞名时弹窗保留，改名重试）
   var sceneDisplayName = (applyCtx.sceneName || '').trim()
   if (!sceneDisplayName) {
@@ -1433,14 +1922,7 @@ function confirmApply() {
   }
   applyCtx.busy = true
   applyCtx.open = false
-  doApplyScene(
-    applyCtx.sceneId,
-    applyCtx.owner,
-    applyCtx.repoName,
-    applyCtx.workBranch,
-    fields,
-    sceneDisplayName
-  )
+  doApplyScene(applyCtx.sceneId, applyCtx.owner, applyCtx.repoName, sceneDisplayName)
 }
 // ── 应用后凭据/缺件引导（Issue #5515）──
 // 有缺件弹三段引导（可关闭不阻断，关闭即走原跳转）；无缺件保持原 toast + 跳转。
@@ -1479,14 +1961,19 @@ function goPluginDetail(name) {
   applyGuideProceed = null
   if (name && G.app && typeof G.app.nav === 'function') G.app.nav('plugins', name)
 }
-function doApplyScene(sceneId, owner, repoName, workBranch, customFields, sceneDisplayName) {
+function doApplyScene(sceneId, owner, repoName, sceneDisplayName) {
   var repoFull = decodeURIComponent(owner) + '/' + decodeURIComponent(repoName)
-  var reqBody = sceneDisplayName ? { display_name: sceneDisplayName } : {}
+  // 技能同步能力保留在后端；UI 当前不展示该勾选项，按「不同步」提交
+  var reqBody = { display_name: sceneDisplayName || '', sync_skills: false }
   G.API.post('/scenes/market/' + sceneId + '/apply?owner=' + owner + '&repo=' + repoName, reqBody)
     .then(function (r) {
       var sceneIdLocal = r.scene_id
+      var _synced = (r && r.synced_skills) || []
+      var syncedMsg = _synced.length
+        ? String(tt('loop_apply_synced')).replace('{n}', String(_synced.length))
+        : ''
       var navAfter = function (extraMsg) {
-        G.app.showToast((r.message || tf('toast.apply_success', '场景已应用')) + (extraMsg || ''))
+        G.app.showToast((r.message || tf('toast.apply_success', 'Loop 已应用')) + syncedMsg + (extraMsg || ''))
         var curFull = currentRepoFullName()
         if (curFull !== repoFull) {
           selectRepoAndNav(repoFull).then(function () {
@@ -1497,31 +1984,15 @@ function doApplyScene(sceneId, owner, repoName, workBranch, customFields, sceneD
         }
       }
       if (!sceneIdLocal) {
-        G.app.showToast(r.message || tf('toast.apply_success', '场景已应用'))
+        G.app.showToast(r.message || tf('toast.apply_success', 'Loop 已应用'))
         G.app.nav('dash')
         return null
       }
-      return G.API.put(
-        '/scenes/' +
-          encodeURIComponent(sceneIdLocal) +
-          '/advanced-options?repo=' +
-          encodeURIComponent(repoFull),
-        {
-          work_branch: workBranch,
-          custom_fields: customFields,
-        }
-      )
-        .then(function () {
-          consumeApplyGuide(r, function () {
-            navAfter('')
-          })
-        })
-        .catch(function (e) {
-          console.warn('Advanced options save failed:', e)
-          consumeApplyGuide(r, function () {
-            navAfter('（高级选项保存失败）')
-          })
-        })
+      // 应用弹窗不再收集工作分支/自定义配置，应用后无需补写高级选项
+      consumeApplyGuide(r, function () {
+        navAfter('')
+      })
+      return null
     })
     .catch(function (e) {
       // weekly-09：失败时弹窗保留，用户改名重试（409 撞名直接落在名称输入框下方）
@@ -1540,7 +2011,7 @@ function doApplyScene(sceneId, owner, repoName, workBranch, customFields, sceneD
             applyCtx.autoRenamed = true
             confirmApply()
           } else {
-            applyCtx.sceneNameError = msg || tt('apply_scene_name_conflict')
+            applyCtx.sceneNameError = msg || tt('apply_scene_name_conflict_inline')
           }
         })
         return
@@ -1587,7 +2058,7 @@ const EXP_STEPS = [
   { pct: 50, text: 'templates.progress_downloading', def: '下载模板代码...' },
   { pct: 70, text: 'templates.progress_pushing', def: '推送代码到仓库...' },
   { pct: 85, text: 'templates.progress_hosting', def: '托管仓库...' },
-  { pct: 95, text: 'templates.progress_applying_scene', def: '应用场景配置...' },
+  { pct: 95, text: 'templates.progress_applying_scene', def: '应用 Loop 配置...' },
 ]
 function stepText(st) {
   var v = G.I18N.t(st.text)
@@ -1628,7 +2099,8 @@ function doExperience(sceneId) {
       step++
     }
   }, 5000)
-  G.API.post('/scenes/market/' + sceneId + '/experience', {}, 300000)
+  // 五源注释：1.来源=场景体验 API 超时 2.约束=后端场景部署可达数分钟 3.影响=体验超时后用户重试 4.回退=无env覆盖 5.定案=<undecided: 需实测场景体验 p99>
+  G.API.post('/scenes/market/' + sceneId + '/experience', {}, Number(import.meta.env.VITE_SCENE_EXPERIENCE_TIMEOUT_MS) || null)  // null=无超时 // <undecided: pending-values>
     .then(function (r) {
       clearInterval(expTimer)
       setProgress(100, G.I18N.t('templates.progress_done') || '完成')
@@ -1719,9 +2191,6 @@ onMounted(function () {
 }
 .sm__body {
   text-align: left;
-}
-.sm__subtab {
-  margin-bottom: 20px;
 }
 .sm__count {
   font-size: 10px;
@@ -2462,18 +2931,23 @@ onMounted(function () {
   display: inline-flex;
   align-items: center;
   padding: 4px 10px;
-  border-radius: 999px;
-  border: 1px solid var(--hairline, #e5e7eb);
-  background: var(--c, #fff);
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--t2);
-  font-size: 11px;
+  font-size: 11.5px;
   line-height: 1.4;
   cursor: pointer;
 }
+.sm__pill:hover {
+  background: var(--wb-side);
+  color: var(--wb-ink);
+}
 .sm__pill.ac {
-  background: color-mix(in srgb, var(--a) 12%, transparent);
-  border-color: color-mix(in srgb, var(--a) 45%, transparent);
-  color: var(--a);
+  background: var(--wb-side);
+  border-color: transparent;
+  color: var(--wb-ink);
+  font-weight: 600;
 }
 .sm__tabs {
   display: flex;
@@ -2526,6 +3000,14 @@ onMounted(function () {
   border: 1px solid var(--hairline, #e5e7eb);
   border-radius: 12px;
   background: var(--c, #fff);
+  margin-top: 12px;
+}
+.sm__intro-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--t1, #111827);
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--hairline, #e5e7eb);
 }
 .sm__intro-h {
   font-size: 12px;
@@ -2637,5 +3119,860 @@ onMounted(function () {
 .sm__ta:focus {
   border-color: var(--a-text);
   background: var(--c);
+}
+.sm__comments {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.sm__comment-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sm__comment-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+}
+.sm__hint {
+  font-size: 11px;
+  color: var(--t3);
+}
+.sm__comment {
+  padding: 10px 14px;
+  border: 1px solid var(--hairline, #e5e7eb);
+  border-radius: 10px;
+  background: var(--c, #fff);
+}
+.sm__comment-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  font-size: 11px;
+  color: var(--t3);
+}
+.sm__comment-head b {
+  font-size: 12px;
+  color: var(--t1, #111827);
+}
+.sm__comment-body {
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--t2);
+  white-space: pre-line;
+}
+.sm__more {
+  display: flex;
+  justify-content: center;
+}
+
+/* Loop 详情页对齐工作台视觉规范：扁平卡片（1px #e7e7e7 / 14px 圆角 / 无阴影）、下划线页签、13px 字阶 */
+.sm--detail .sm__dhead {
+  margin-bottom: 14px;
+  padding: 20px 24px;
+  border: 1px solid #e7e7e7;
+  border-radius: 14px;
+  background: var(--c, #fff);
+  box-shadow: none;
+}
+[data-theme-mode="dark"] .sm--detail .sm__dhead,
+[data-theme-mode="dark"] .sm--detail .sm__flow-wrap {
+  border-color: var(--wb-line, #ececee);
+}
+.sm--detail .sm__dhead-top {
+  gap: 16px;
+  margin-bottom: 16px;
+}
+.sm--detail .sm__dic {
+  width: 56px;
+  height: 56px;
+  border-radius: 12px;
+  font-size: 26px;
+}
+.sm--detail .sm__dtitle-row {
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.sm--detail .sm__dtitle-row h2 {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.3px;
+  color: var(--wb-ink, #1d1d1f);
+}
+.sm--detail .sm__dnamepill {
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--wb-ink, #1d1d1f) 7%, var(--c, #fff));
+  color: var(--wb-muted, #6e6e73);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.35;
+}
+.sm--detail .sm__dmeta-row {
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.sm--detail :is(.sm__tg10, .sm__tg9, .sm__tgfeat) {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--wb-ink, #1d1d1f) 7%, var(--c, #fff));
+  color: var(--wb-muted, #6e6e73);
+  font-size: 11px !important;
+  font-weight: 400;
+  line-height: 1.35;
+}
+.sm--detail .sm__ddesc {
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--wb-muted, #6e6e73);
+}
+.sm--detail .sm__dfoot {
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--wb-line, #ececee);
+}
+.sm--detail .sm__vote {
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--wb-muted, #6e6e73);
+}
+.sm--detail .sm__vote:hover,
+.sm--detail .sm__vote.ac {
+  background: var(--wb-hover, #ececee);
+  color: var(--wb-ink, #1d1d1f);
+}
+.sm--detail .sm__drepos {
+  font-size: 12px;
+  color: var(--wb-subtle, #86868b);
+}
+.sm--detail .sm__dactions { gap: 8px; }
+/* 详情「应用」按钮沿用市场卡片应用钮：墨色实底 28px、6px 圆角 */
+#mainView #pageContent .sm--detail .sm__dactions .sm__apply-btn {
+  height: 28px !important;
+  min-height: 28px !important;
+  padding: 0 16px !important;
+  border: 0 !important;
+  border-radius: 6px !important;
+  background: #1c1c1e !important;
+  color: #fff !important;
+  box-shadow: none !important;
+  filter: none !important;
+  font-size: 12px !important;
+  font-weight: 400 !important;
+  line-height: 1 !important;
+}
+#mainView #pageContent .sm--detail .sm__dactions .sm__apply-btn:not(:disabled):hover {
+  border-color: #000 !important;
+  background: #000 !important;
+  color: #fff !important;
+  box-shadow: none !important;
+  filter: none !important;
+}
+.sm--detail .sm__tabs {
+  gap: 26px;
+  margin: 16px 0 14px;
+  padding: 0;
+  border-bottom: 1px solid var(--wb-field-line, #ececee);
+}
+.sm--detail .sm__tab {
+  padding: 8px 2px 11px;
+  border-bottom: 2px solid transparent;
+  color: var(--wb-subtle, #86868b);
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.55;
+}
+.sm--detail .sm__tab:hover { color: var(--wb-ink, #1d1d1f); }
+.sm--detail .sm__tab.ac {
+  color: var(--wb-ink, #1d1d1f);
+  font-weight: 600;
+  border-bottom-color: var(--wb-ink, #1d1d1f);
+  margin-bottom: -1px;
+}
+.sm--detail .sm__tab-badge {
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--wb-ink, #1d1d1f) 7%, var(--c, #fff));
+  color: var(--wb-muted, #6e6e73);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.35;
+}
+.sm--detail .sm__sech { margin: 18px 0 10px; }
+.sm--detail .sm__sech h2 {
+  margin: 0;
+  font-size: 14px !important;
+  font-weight: 700 !important;
+  line-height: 1.55;
+  color: var(--wb-ink, #1d1d1f);
+}
+.sm--detail .sm__count {
+  margin-left: 6px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--wb-ink, #1d1d1f) 7%, var(--c, #fff));
+  color: var(--wb-muted, #6e6e73);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.35;
+}
+.sm--detail .sm__flow-wrap {
+  padding: 20px 24px;
+  margin-bottom: 14px;
+  border: 1px solid #e7e7e7;
+  border-radius: 14px;
+  background: var(--c, #fff);
+  box-shadow: none;
+}
+.sm--detail .sm__flow-grid {
+  gap: 12px;
+  min-height: 0;
+}
+.sm--detail .sm__fcard {
+  min-height: 220px;
+  padding: 16px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 12px;
+  background: var(--c, #fff);
+  box-shadow: none;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+.sm--detail .sm__fcard:hover {
+  background: var(--wb-side, #f7f7f8);
+  border-color: var(--wb-field-line, #d2d2d7);
+  box-shadow: none;
+  transform: none;
+}
+.sm--detail .sm__fcard-top { margin-bottom: 10px; }
+.sm--detail .sm__flabel {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--wb-ink, #1d1d1f);
+}
+.sm--detail .sm__fdesc {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--wb-muted, #6e6e73);
+}
+.sm--detail .sm__fsep {
+  background: var(--wb-line, #ececee);
+  margin: 8px 0;
+}
+.sm--detail .sm__fbox,
+.sm--detail .sm__feng {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--wb-side, #f7f7f8);
+}
+.sm--detail .sm__flbl {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--wb-muted, #6e6e73);
+}
+.sm--detail .sm__fval {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--wb-ink, #1d1d1f);
+}
+.sm--detail .sm__fval--skill { color: var(--wb-blue, #0071e3); }
+.sm--detail .sm__feng-pill {
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: color-mix(in srgb, #1a7f37 10%, var(--c, #fff));
+  color: #1a7f37;
+  font-size: 11px;
+  font-weight: 500;
+}
+.sm--detail .sm__farrow {
+  margin: 0 2px;
+  font-size: 16px;
+  color: var(--wb-subtle, #86868b);
+}
+.sm--detail .sm__intro-block {
+  margin-top: 16px;
+  padding: 16px 0 0;
+  gap: 12px;
+  border: 0;
+  border-top: 1px solid var(--wb-line, #ececee);
+  border-radius: 0;
+  background: transparent;
+}
+.sm--detail .sm__intro-h {
+  margin-bottom: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--wb-muted, #6e6e73);
+}
+.sm--detail .sm__intro-text {
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--wb-muted, #6e6e73);
+}
+.sm--detail .sm__ta {
+  min-height: 76px;
+  padding: 9px 11px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 8px;
+  background: var(--c, #fff);
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 13px;
+  line-height: 1.55;
+  outline: none;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+.sm--detail .sm__ta::placeholder { color: var(--wb-subtle, #86868b); }
+.sm--detail .sm__ta:focus {
+  border-color: var(--wb-blue, #0071e3);
+  background: var(--c, #fff);
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.12);
+}
+.sm--detail .sm__hint {
+  font-size: 11.5px;
+  color: var(--wb-subtle, #86868b);
+}
+.sm--detail .sm__prac-empty {
+  padding: 20px 0;
+  font-size: 12.5px;
+  color: var(--wb-subtle, #86868b);
+}
+.sm--detail .sm__comment {
+  padding: 12px 0;
+  border: 0;
+  border-bottom: 1px solid var(--wb-line, #ececee);
+  border-radius: 0;
+  background: transparent;
+}
+.sm--detail .sm__comment:last-child { border-bottom: 0; }
+.sm--detail .sm__comment-head {
+  font-size: 12px;
+  color: var(--wb-subtle, #86868b);
+}
+.sm--detail .sm__comment-head b {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--wb-ink, #1d1d1f);
+}
+.sm--detail .sm__comment-body {
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--wb-ink, #1d1d1f);
+}
+.sm--detail .sm__story {
+  padding: 14px 16px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 10px;
+  background: var(--c, #fff);
+}
+.sm--detail .sm__story-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--wb-ink, #1d1d1f);
+}
+.sm--detail .sm__scard {
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 12px;
+  background: var(--c, #fff);
+  box-shadow: none;
+}
+.sm--detail .sm__scard:hover {
+  background: var(--wb-side, #f7f7f8);
+  box-shadow: none;
+  transform: none;
+}
+</style>
+
+<!-- 场景市场弹窗（应用 / 留言 / 分享 / 冲突 / 体验确认 / 体验进度）对齐工作台弹窗规范
+     （原型 .modal / .modal-head / .modal-body / .modal-foot / .field）。
+     AGModal 经 teleport 挂到 body，外壳只带组件自身 scopeId，scoped 规则命中不了外壳与 AG 控件内部元素，
+     因此这些覆盖只能放在非 scoped 块；选择器按弹窗内容块的 .sm__modal 标记限定。 -->
+<style>
+body .a-modal__mask:has(.sm__modal) {
+  background: rgba(0, 0, 0, 0.28);
+}
+body .a-modal:has(.sm__modal) {
+  box-sizing: border-box;
+  width: min(520px, calc(100vw - 32px));
+  min-width: 0;
+  max-width: calc(100vw - 32px);
+  max-height: min(86vh, 720px);
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 14px;
+  background: var(--c, #fff);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: 0 24px 60px -20px rgba(0, 0, 0, 0.4);
+  color: var(--wb-ink, #1d1d1f);
+  font-family: -apple-system, huaweisans, "Helvetica Neue", Helvetica, Arial, "PingFang SC",
+    "Hiragino Sans GB", stheiti, "Microsoft YaHei", "Microsoft JhengHei", simsun, sans-serif;
+  font-size: 13px;
+  line-height: 1.55;
+}
+body .a-modal:has(.sm__modal) .a-modal__title {
+  flex-shrink: 0;
+  margin: 0;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--wb-line, #ececee);
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.55;
+}
+body .a-modal:has(.sm__modal) .a-modal__body {
+  padding: 18px 20px;
+  color: var(--wb-ink, #1d1d1f);
+  font-size: 13px;
+  line-height: 1.55;
+}
+body .a-modal:has(.sm__modal) .a-modal__footer {
+  margin: 0;
+  padding: 14px 20px;
+  border-top: 1px solid var(--wb-line, #ececee);
+  gap: 8px;
+  background: var(--c, #fff);
+}
+/* 弹窗按钮取工作台通用按钮皮肤：32px 高、0 16 内距、10px 圆角、13px/400 字阶 */
+body .a-modal:has(.sm__modal) .a-btn {
+  box-sizing: border-box;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 16px;
+  border: 1px solid var(--wb-btn-line, var(--wb-line, #ececee));
+  border-radius: 10px;
+  background: var(--c, #fff);
+  color: var(--wb-ink, #1d1d1f);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.55;
+  box-shadow: none;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.05s ease;
+}
+body .a-modal:has(.sm__modal) .a-btn--plain:not(:disabled):hover {
+  border-color: var(--wb-btn-line, var(--wb-line, #ececee));
+  background: var(--wb-hover, #ececee);
+  color: var(--wb-ink, #1d1d1f);
+}
+body .a-modal:has(.sm__modal) .a-btn--primary {
+  border-color: var(--wb-btn-fill, var(--wb-ink, #1d1d1f));
+  background: var(--wb-btn-fill, var(--wb-ink, #1d1d1f));
+  color: var(--wb-btn-on-fill, #fff);
+}
+body .a-modal:has(.sm__modal) .a-btn--primary:not(:disabled):hover {
+  border-color: var(--wb-btn-fill-hover, #000);
+  background: var(--wb-btn-fill-hover, #000);
+  color: var(--wb-btn-on-fill, #fff);
+}
+body .a-modal:has(.sm__modal) .a-btn--danger {
+  border-color: var(--wb-btn-danger-line, #f3c2c0);
+  background: var(--c, #fff);
+  color: var(--wb-btn-danger, #ff3b30);
+}
+body .a-modal:has(.sm__modal) .a-btn:not(:disabled):active {
+  transform: scale(0.98);
+}
+body .a-modal:has(.sm__modal) .a-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+body .a-modal:has(.sm__modal) .a-btn:focus-visible {
+  outline: 2px solid rgba(0, 113, 227, 0.45);
+  outline-offset: 1px;
+}
+/* 表单字段：12px/600 灰标签 + 白底描边控件（原型 .field） */
+body .a-modal:has(.sm__modal) .sm__form {
+  gap: 14px;
+}
+body .a-modal:has(.sm__modal) .sm__fld {
+  gap: 5px;
+}
+body .a-modal:has(.sm__modal) .sm__fld > .a-btn {
+  align-self: flex-start;
+  margin-top: 2px;
+}
+body .a-modal:has(.sm__modal) .sm__lbl {
+  color: var(--wb-muted, #6e6e73);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.55;
+}
+body .a-modal:has(.sm__modal) :is(.sm__scenename, .sm__nbname, .sm__cf-val input, .a-select select, .sm__ta) {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 9px 11px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 8px;
+  background: var(--c, #fff);
+  color: var(--wb-ink, #1d1d1f);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.55;
+  outline: none;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+body .a-modal:has(.sm__modal) :is(.sm__scenename, .sm__nbname, .sm__cf-val input, .a-select select, .sm__ta)::placeholder {
+  color: var(--wb-subtle, #86868b);
+}
+body .a-modal:has(.sm__modal) :is(.sm__scenename, .sm__nbname, .sm__cf-val input, .a-select select, .sm__ta):focus {
+  border-color: var(--wb-blue, #0071e3);
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.12);
+  outline: none;
+}
+body .a-modal:has(.sm__modal) :is(.sm__scenename, .sm__nbname, .sm__cf-val input, .a-select select) {
+  min-height: 38px;
+}
+body .a-modal:has(.sm__modal) .sm__ta {
+  min-height: 76px;
+  line-height: 1.55;
+  resize: vertical;
+}
+body .a-modal:has(.sm__modal) .a-input--invalid {
+  border-color: var(--wb-btn-danger, #ff3b30);
+}
+body .a-modal:has(.sm__modal) .sm__newbranch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 8px;
+}
+body .a-modal:has(.sm__modal) .sm__newbranch .sm__nbname {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+}
+body .a-modal:has(.sm__modal) .sm__nbref {
+  width: 130px;
+}
+body .a-modal:has(.sm__modal) .sm__cf-eye {
+  box-sizing: border-box;
+  width: 38px;
+  height: 38px;
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 8px;
+  background: var(--c, #fff);
+  color: var(--wb-muted, #6e6e73);
+  font-size: 14px;
+}
+body .a-modal:has(.sm__modal) .sm__cf-key-static {
+  padding: 9px 11px;
+  font-size: 13px;
+}
+body .a-modal:has(.sm__modal) .sm__cf-key-static small {
+  color: var(--wb-subtle, #86868b);
+}
+body .a-modal:has(.sm__modal) .sm__cf-scope-lbl {
+  color: var(--wb-muted, #6e6e73);
+}
+body .a-modal:has(.sm__modal) .sm__hwhint {
+  border: 1px solid var(--wb-line, #ececee);
+  border-radius: 8px;
+  background: var(--wb-side, #f7f7f8);
+  color: var(--wb-muted, #6e6e73);
+  font-size: 12px;
+}
+body .a-modal:has(.sm__modal) .sm__hwlink {
+  color: var(--wb-blue, #0071e3);
+}
+body .a-modal:has(.sm__modal) .sm__nameerr {
+  color: var(--wb-btn-danger, #ff3b30);
+  font-size: 12px;
+}
+</style>
+
+<style scoped>
+/* 二级 Tab（Loop 市场 / 个人 Loop 仓库）：与技能页 .sk__subtab 同构 */
+.sm__subtab {
+  text-align: left;
+  margin-bottom: 14px;
+}
+.sm__subtab .sm__seg {
+  margin-top: 0;
+}
+.sm__aihint {
+  margin-left: 10px;
+  font-size: 12px;
+  color: var(--t3);
+}
+</style>
+
+<style scoped>
+/* 概览两卡 + 配置要求 + 同步开关 */
+.sm__card-wrap {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--card);
+  padding: 14px 16px;
+}
+.sm__reqblock {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--hairline);
+}
+.sm__reqlist {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  color: var(--t2);
+  font-size: 13px;
+  line-height: 1.7;
+}
+.sm__reqdesc {
+  color: var(--t3);
+}
+.sm__reqsecret {
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-style: normal;
+  color: var(--c-danger);
+  background: var(--c-danger-soft);
+}
+.sm__check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--t2);
+}
+.sm__intro-input {
+  margin-top: 6px;
+}
+</style>
+
+<style scoped>
+/* 应用弹窗底部说明：左对齐，紧排在「取消」左侧 */
+.sm__foot-hint {
+  margin-right: auto;
+  align-self: center;
+  text-align: left;
+  font-size: 12px;
+  color: var(--t3);
+}
+</style>
+
+<style scoped>
+/* 编辑信息：与技能详情页同款卡片分区样式（me-* / sk__chip-*） */
+.sm__intro-list {
+  margin: 2px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--t2);
+}
+.sm__intro-list li {
+  list-style: disc;
+}
+.me {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-bottom: 4px;
+}
+.me-cmd {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--c-bg);
+  border-radius: 22px;
+  padding: 8px;
+}
+.me-cmd-ic {
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  background: var(--c-bg-elevated);
+  color: var(--a);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+  flex-shrink: 0;
+}
+.me-cmd-i {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: none;
+  font-family: inherit;
+  font-size: 14px;
+  color: var(--t);
+  padding: 0 4px;
+}
+.me-cmd-i::placeholder {
+  color: var(--c-text-3);
+}
+.me-cmd-run {
+  padding: 10px 20px;
+  border-radius: 10px;
+  border: none;
+  background: var(--t);
+  color: var(--c);
+  font-size: 13px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.me-cmd-run:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.me-card {
+  background: var(--c-bg);
+  border-radius: 24px;
+  padding: 6px 0 4px;
+}
+.me-hd {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 24px 4px;
+}
+.me-hd-t {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--c-text-3);
+  letter-spacing: 0.03em;
+}
+.me-sec-ai {
+  margin-left: auto;
+  padding: 5px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--c-border);
+  background: var(--c-bg-elevated);
+  color: var(--c-text);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+}
+.me-sec-ai:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.me-row {
+  position: relative;
+  display: flex;
+  gap: 22px;
+  padding: 12px 24px;
+  align-items: flex-start;
+}
+.me-l {
+  width: 116px;
+  flex-shrink: 0;
+  font-size: 13px;
+  color: var(--c-text-2);
+  padding-top: 11px;
+  line-height: 1.4;
+}
+.me-l em {
+  font-style: normal;
+  color: var(--c-danger);
+  margin-left: 2px;
+}
+.me-r {
+  flex: 1;
+  min-width: 0;
+}
+.me-r.me-two {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.me-i {
+  width: 100%;
+  background: var(--c-bg-elevated);
+  border: 1px solid transparent;
+  border-radius: 12px;
+  padding: 9px 13px;
+  font-size: 13px;
+  font-family: inherit;
+  color: var(--t);
+  outline: none;
+}
+.me-i:focus {
+  border-color: var(--a);
+  box-shadow: 0 0 0 4px var(--c-accent-glow);
+}
+.me-ta {
+  resize: vertical;
+  line-height: 1.65;
+}
+.me-ta--intro {
+  min-height: 74px;
+}
+.me-cnt {
+  float: right;
+  margin-top: 4px;
+  font-size: 10.5px;
+  color: var(--c-text-3);
+  font-variant-numeric: tabular-nums;
+}
+.me-row-ai {
+  position: absolute;
+  right: 16px;
+  top: 9px;
+  padding: 3px 9px;
+  border-radius: 10px;
+  border: 1px solid var(--c-border);
+  background: var(--c-bg-elevated);
+  color: var(--c-text);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  opacity: 0;
+}
+.me-row--ai:hover .me-row-ai,
+.me-row--ai:focus-within .me-row-ai {
+  opacity: 1;
+}
+.sk__chip-input {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--b);
+  border-radius: 6px;
+  background: var(--bg);
+  min-height: 34px;
+}
+.sk__chip-entry {
+  flex: 1;
+  min-width: 120px;
+  border: none;
+  background: transparent;
+  outline: none;
+  font-size: 12px;
+  color: var(--t);
+}
+.sk__chip--edit {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  background: color-mix(in srgb, var(--a) 10%, transparent);
+  border: none;
+  color: var(--a);
+}
+.sk__chip-x {
+  cursor: pointer;
 }
 </style>

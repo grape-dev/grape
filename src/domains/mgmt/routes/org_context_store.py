@@ -1,9 +1,5 @@
-"""组织上下文（brief/policy/decision）HTTP 路由（Issue #2150）。
-
-权限：成员读；写 draft = org owner/admin 或组织仓库 repo admin；
-发布/废弃 = org owner/admin。发布自动降级旧 active（非 409）。
-"""
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -47,7 +43,6 @@ def _org_or_404(org_id: str) -> dict:
 
 
 def _require_writer(user: dict, org_id: str) -> dict:
-    """写 draft 口径：org owner/admin 或组织仓库 repo admin。"""
     org = _org_or_404(org_id)
     if get_member_role(user["id"], org_id) in ("owner", "admin"):
         return org
@@ -86,7 +81,6 @@ def list_context(org_id: str, kind: str = "", status: str = "",
                  limit: int = 200, offset: int = 0,
                  user: dict = Depends(require_no_session_token)):
     _require_member(user["id"], org_id)
-    # 硬上限：历史 decision 会随批次增长，禁止 API 一次拉全量。
     limit = min(max(int(limit or 200), 1), 500)
     offset = max(0, int(offset or 0))
     return {
@@ -99,6 +93,7 @@ def list_context(org_id: str, kind: str = "", status: str = "",
 
 @router.post("/{org_id}/context", operation_id="org_context_create",
              summary="Create organization context (draft)")
+@audited
 def create_context(org_id: str, body: ContextBody,
                    user: dict = Depends(require_no_session_token)):
     _require_writer(user, org_id)
@@ -123,6 +118,7 @@ def get_context(org_id: str, ctx_id: str,
 
 @router.put("/{org_id}/context/{ctx_id}", operation_id="org_context_update",
             summary="Update organization context")
+@audited
 def update_context(org_id: str, ctx_id: str, body: ContextUpdateBody,
                    user: dict = Depends(require_no_session_token)):
     _require_writer(user, org_id)
@@ -138,6 +134,7 @@ def update_context(org_id: str, ctx_id: str, body: ContextUpdateBody,
 
 @router.post("/{org_id}/context/{ctx_id}/publish", operation_id="org_context_publish",
              summary="Publish organization context")
+@audited
 def publish_context(org_id: str, ctx_id: str,
                     user: dict = Depends(require_no_session_token)):
     _require_admin(user["id"], org_id)
@@ -150,6 +147,7 @@ def publish_context(org_id: str, ctx_id: str,
 
 @router.post("/{org_id}/context/{ctx_id}/deprecate", operation_id="org_context_deprecate",
              summary="Deprecate organization context")
+@audited
 def deprecate_context(org_id: str, ctx_id: str,
                       user: dict = Depends(require_no_session_token)):
     _require_admin(user["id"], org_id)
@@ -162,6 +160,7 @@ def deprecate_context(org_id: str, ctx_id: str,
 
 @router.delete("/{org_id}/context/{ctx_id}", operation_id="org_context_delete",
                summary="Delete organization context")
+@audited
 def delete_context(org_id: str, ctx_id: str,
                    user: dict = Depends(require_no_session_token)):
     _require_writer(user, org_id)

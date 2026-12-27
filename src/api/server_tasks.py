@@ -1,36 +1,20 @@
-"""Process-scoped background task starters for Issue #699 Phase 4 (four-process split).
-
-The four Grape processes each run only the tasks owned by their role (design §5.1~5.4):
-
-- ``start_mgmt_tasks``:    Mgmt      (user-facing loops, IM WS, knowledge/skill/feedback,
-                                      upload/cooldown, migrations, active-user tracking)
-- ``start_event_tasks``:   Event     (sweep_events_loop, bot_token_health)
-- ``start_worker_tasks``:  Worker    (local_claimer, autopilot scheduler, health_refresh,
-                                      local_probe, reap_stale, sweep_tasks_loop,
-                                      table_maintenance agent_tasks part)
-- ``start_insight_tasks``: Insight   (obs_rollup/obs_sample/obs_alert+SLO, server_metrics,
-                                      install_master_logging, trace stamp,
-                                      table_maintenance task_messages part)
-
-The legacy single-process entry (``src.api.main``) calls all four groups (union mode) plus
-its combined sweep_loop / table-maintenance, so behavior is unchanged. The four-process
-servers call only their own group. Code moved verbatim from the legacy lifespan.
-"""
 import asyncio
 import contextlib
 import io
 import os
 from typing import TYPE_CHECKING
 
-from src.kernel.host_identity import engine_host  # Issue #2094: 引擎/设备身份（GRAPE_HOSTNAME 可覆盖）
-from src.kernel.config import log
+from fastapi import HTTPException
 
-if TYPE_CHECKING:  # 仅类型标注；运行期在函数内 import，避免启动链变重
+from src.kernel.host_identity import engine_host
+from src.kernel.config import log
+from src.kernel.db_errors import DB_ERRORS
+
+if TYPE_CHECKING:
     from src.api.openapi_merge import ContractDumpResult
 
 
 def _contract_dump_retry_attempts() -> int:
-    """契约 dump 后台重试上限（Issue #4326，默认 3 次）。"""
     try:
         return max(1, int(os.environ.get("GRAPE_CONTRACT_DUMP_RETRY_ATTEMPTS") or 3))
     except (TypeError, ValueError):
@@ -38,7 +22,6 @@ def _contract_dump_retry_attempts() -> int:
 
 
 def _contract_dump_retry_delay_seconds() -> float:
-    """契约 dump 重试间隔秒数（Issue #4326，默认 20s，给 peer 进程就绪/渲染超时留窗口）。"""
     try:
         return max(0.0, float(os.environ.get("GRAPE_CONTRACT_DUMP_RETRY_DELAY_SECONDS") or 20))
     except (TypeError, ValueError):
@@ -48,16 +31,6 @@ def _contract_dump_retry_delay_seconds() -> float:
 async def dump_contract_with_retry(
     app, *, attempts: int | None = None, delay: float | None = None
 ) -> "ContractDumpResult | None":
-    """落盘对外契约并在降级时有上限重试（Issue #4326）。
-
-    背景：四进程下 peer（worker/event/insight）可能稍晚于 mgmt 就绪，或单次渲染超时；
-    `dump_contract` 是 fail-open 的（降级也落盘并标 `x-contract-missing-groups`），
-    但「一次失败 = 永久冻结」的根因是本进程内只有启动期一个调用点。这里补上有上限
-    的后台重试：`complete=True`（合并结果过门禁且已落盘）立即结束，成功后
-    `openapi_merge._DUMPED` 锁存，后续调用幂等短路。
-
-    失败只降级、不抛出（契约落盘不得阻断启动）。
-    """
     from src.api.openapi_merge import dump_contract
 
     attempts = attempts if attempts is not None else _contract_dump_retry_attempts()
@@ -90,16 +63,8 @@ async def dump_contract_with_retry(
 
 
 class _StructuredScriptOutput(io.TextIOBase):
-    """把脚本 ``print()`` 的 stdout 按行转成结构化日志。
-
-    迁移脚本（scripts.migrate_user_accounts_to_grape）在 mgmt 启动时会往 stdout 打大量
-    纯文本（[阶段 3] / [COLLISION] / [ORPHAN] ...）。Alloy 原样采集后 Loki 无法判定级别，
-    Grafana 的 grape-mgmt 面板里就出现大片 level=unknown。这里按内容分流到 INFO/WARNING，
-    保证每行都是 JSON 且带 level 字段。
-    """
 
     _WARN_HINTS = ("COLLISION", "ORPHAN", "SCAN", "WARN", "失败", "异常", "撞号")
-    # 同一类明细行每次迁移最多打 20 条，其余折叠成一条汇总，避免刷屏
     _MAX_PER_TAG = 20
 
     def __init__(self) -> None:
@@ -113,14 +78,14 @@ class _StructuredScriptOutput(io.TextIOBase):
             return bracket[: bracket.index("]") + 1]
         return message.lstrip()[:16]
 
-    def write(self, chunk: str) -> int:  # type: ignore[override]
+    def write(self, chunk: str) -> int:
         self._buf += chunk
         while "\n" in self._buf:
             line, self._buf = self._buf.split("\n", 1)
             self._emit(line)
         return len(chunk)
 
-    def flush(self) -> None:  # type: ignore[override]
+    def flush(self) -> None:
         if self._buf:
             self._emit(self._buf)
             self._buf = ""
@@ -155,15 +120,11 @@ __all__ = [
 ]
 
 
-# ===========================================================================
-# Mgmt 进程（grape_server :38080）
-# ===========================================================================
 
 async def start_mgmt_tasks(app) -> dict:
-    """Mgmt 进程定时任务/后台循环（设计 §5.1）。返回关闭句柄字典。"""
     h = {}
+    _start_http_5xx_report_task(h)
 
-    # Issue #455：对外基址未配置告警——OAuth 回调/安装命令依赖 server_base_url
     try:
         from src.domains.mgmt.user.db import get_server_base_url_warning
         _base_warn = get_server_base_url_warning()
@@ -179,21 +140,18 @@ async def start_mgmt_tasks(app) -> dict:
         from src.domains.runtime.im.handler_async import process_chat_async
         from src.domains.runtime.im.vod_handler_async import process_vod_async
 
-        # psutil CPU 基准预热：interval=None 模式需要先调一次建立基准
         try:
             import psutil as _ps_init
             _ps_init.cpu_percent(interval=None)
         except Exception:
             pass
 
-        # 启动引擎健康探测线程（每 10 分钟对引擎发起 CLI 测试对话）
         try:
             from src.domains.insight.observability.engine_probe import start_probe
             start_probe()
         except Exception as e:
             log.warning(f"Engine probe start failed: {e}")
 
-        # 模板自愈：启动时检查 project-templates.json + examples/ 是否存在
         try:
             from src.api import server_common
             _templates_ok = server_common.check_and_sync_templates()
@@ -204,8 +162,6 @@ async def start_mgmt_tasks(app) -> dict:
         except Exception as e:
             log.warning(f"Templates: startup check failed: {e}")
 
-        # help.html 生成物：内容由 help/（usage + api）渲染。
-        # 它是静态产物、不影响服务可用性，放后台跑——渲染耗时不该计入端口就绪时间。
         async def _regen_help_bg():
             try:
                 from src.kernel.help_page_gen import generate as _generate_help_page
@@ -217,28 +173,18 @@ async def start_mgmt_tasks(app) -> dict:
         if _should_refresh_artifacts():
             asyncio.create_task(_regen_help_bg())
         else:
-            # Issue #5179：测试期（TestClient(app) 触发 lifespan）不得写回受控生成物。
             log.info("Help: skip startup regeneration in test environment")
 
-        # OpenAPI 契约落盘：help/api/openapi.json（规范副本）+ static/openapi.json
-        # 4 进程拆分后由 mgmt 作为契约 owner 合并四进程 spec（tasks/patrol/pipeline-handoff
-        # 迁到 worker/insight，不合并会让契约驱动的 `grape` CLI 丢掉整组命令）
-        # 契约落盘同理：合并四进程 spec + 写 JSON 只是产出文件，不影响本进程对外服务。
-        # 之前它在启动同步路径上，每次启动都让端口晚几秒可用。
         async def _dump_contract_bg():
-            # Issue #4326：fail-open 落盘 + 有上限后台重试（peer 稍晚就绪/单次超时时再刷新），
-            # 不再「一次失败 = /static/openapi.json 永久冻结」。
             try:
                 await dump_contract_with_retry(app)
-            except Exception as e:  # 兜底：契约落盘不得影响启动
+            except Exception as e:
                 log.warning(f"OpenAPI: contract dump retry loop failed: {e}")
         if _should_refresh_artifacts():
             asyncio.create_task(_dump_contract_bg())
         else:
-            # Issue #5179：测试期不落盘契约，避免把受跟踪的 openapi.json 改成 M。
             log.info("OpenAPI: skip contract dump in test environment")
 
-        # lease 模式：默认开启（方式 A），BOT_LEASE_DISABLED=true 退回旧模式
         from src.kernel.config import BOT_LEASE_DISABLED
         lease_store = None
         if not BOT_LEASE_DISABLED:
@@ -247,8 +193,6 @@ async def start_mgmt_tasks(app) -> dict:
             lease_store = BotLeaseStore(instance_id=instance_id)
             log.info(f"IM WS: lease enabled, instance_id={instance_id}")
 
-        # weekly-11 起 legacy BotManager 已退役：引擎模式 on 时由 mgmt 侧 engine_wiring
-        # 统一启动新引擎，本进程不再装配 legacy WS（否则每次启动刷 BotManager ImportError 告警）。
         try:
             from src.domains.runtime.im import engine_wiring as _ew
             _engine_on = (_ew.engine_mode() == "on")
@@ -280,44 +224,37 @@ async def start_mgmt_tasks(app) -> dict:
 
     h["bot_manager"] = bot_manager
 
-    # lease sweep 循环（问题 J：变量名 _lease_sweep_task 区分）
     _lease_sweep_task = None
     if bot_manager and bot_manager._lease_store:
         _lease_sweep_task = asyncio.create_task(bot_manager.lease_sweep_loop())
         log.info("Lease sweep loop started")
     h["lease_sweep_task"] = _lease_sweep_task
 
-    # 知识库 OBS 同步：后台定时迁移老数据到 OBS（每小时一次）
     try:
         async def _knowledge_sync_wrapper():
             from src.domains.runtime.storage import get_storage
             if not get_storage():
-                return  # OBS 未启用，不需要同步
-            from src.api.knowledge import knowledge_sync_loop
+                return
+            from src.domains.mgmt.knowledge import knowledge_sync_loop
             await knowledge_sync_loop()
         h["knowledge_sync_task"] = asyncio.create_task(_knowledge_sync_wrapper())
         log.info("Knowledge sync loop started")
     except Exception as e:
         log.warning(f"Knowledge sync loop start failed: {e}")
 
-    # Issue #103：知识写入队列消费者——后台兜底处理 pending 任务
     try:
-        from src.api.knowledge import knowledge_write_worker
+        from src.domains.mgmt.knowledge import knowledge_write_worker
         h["knowledge_write_task"] = asyncio.create_task(knowledge_write_worker())
         log.info("Knowledge write worker started")
     except Exception as e:
         log.warning(f"Knowledge write worker start failed: {e}")
 
-    # 官方技能 OBS 自动同步：定时扫描本地技能变更，上传 OBS（每 30 分钟）
     try:
         from src.domains.runtime.storage.skill_sync import start_skill_sync_scheduler
         start_skill_sync_scheduler()
     except Exception as e:
         log.warning(f"Skill sync scheduler start failed: {e}")
 
-    # 需求巡查（patrol）：周期巡检活跃需求并补偿停滞任务（S53 复审收口：
-    # 四进程拆分后由 Mgmt 进程持有；必须是 shutdown 可 cancel 的后台任务，否则
-    # 进程退出后循环残留继续写库 → 用例成片假失败）
     _patrol_task = None
     try:
         from src.api.patrol import patrol_loop
@@ -327,7 +264,31 @@ async def start_mgmt_tasks(app) -> dict:
         log.warning(f"Patrol loop start failed: {e}")
     h["patrol_task"] = _patrol_task
 
-    # Issue #2112：组织需求跨仓下派汇总 sweeper（60s；仅 Mgmt 进程持有，避免多进程重复推进）
+    _audit_queue_task = None
+    try:
+        from src.api.audit_boot import audit_enabled
+
+        if audit_enabled():
+            from src.kernel.audit.config import QUEUE_DRAIN_INTERVAL_SECONDS as _audit_queue_interval
+
+            async def _audit_queue_loop():
+                from src.domains.mgmt.audit.bridge import drain_pending_queue
+
+                while True:
+                    try:
+                        result = await asyncio.to_thread(drain_pending_queue)
+                        if result.get("applied") or result.get("failed"):
+                            log.info(f"audit queue drain: {result}")
+                    except Exception as e:
+                        log.warning(f"audit queue drain failed: {e}")
+                    await asyncio.sleep(_audit_queue_interval)
+
+            _audit_queue_task = asyncio.create_task(_audit_queue_loop())
+            log.info("Audit queue drain loop started (Mgmt)")
+    except Exception as e:
+        log.warning(f"Audit queue drain loop start failed: {e}")
+    h["audit_queue_task"] = _audit_queue_task
+
     _org_dispatch_sweep_task = None
     try:
         from src.domains.mgmt.org_dispatch import org_dispatch_sweep_loop
@@ -337,7 +298,6 @@ async def start_mgmt_tasks(app) -> dict:
         log.warning(f"Org dispatch sweeper start failed: {e}")
     h["org_dispatch_sweep_task"] = _org_dispatch_sweep_task
 
-    # 组织下派子任务终态评论 outbox：与收口状态解耦，低延迟重试。
     _org_dispatch_comment_task = None
     try:
         from src.domains.mgmt.org_dispatch_outbox import org_dispatch_comment_loop
@@ -347,37 +307,41 @@ async def start_mgmt_tasks(app) -> dict:
         log.warning(f"Org dispatch comment outbox start failed: {e}")
     h["org_dispatch_comment_task"] = _org_dispatch_comment_task
 
-    # 反馈→Issue reconcile：Agent 自动反馈定时转官方技能仓库/所属仓库 Issue（weekly-08）
     try:
         from src.api.feedback_issue_converter import start_feedback_reconcile_scheduler
         start_feedback_reconcile_scheduler()
     except Exception as e:
         log.warning(f"Feedback reconcile scheduler start failed: {e}")
 
-    # 临时上传文件定时清理：每小时清理超过 24 小时的孤儿文件（Issue-54）
     try:
         from src.domains.runtime.storage.upload_cleanup import start_upload_cleanup_scheduler
         start_upload_cleanup_scheduler()
     except Exception as e:
         log.warning(f"Upload cleanup scheduler start failed: {e}")
 
-    # D7: 冷静期定时任务：每天执行一次，匿名化超 30 天的冷静期账号（需求 22）
     try:
         from src.domains.mgmt.admin.cooldown import start_cooldown_scheduler
         start_cooldown_scheduler()
     except Exception as e:
         log.warning(f"Cooldown scheduler start failed: {e}")
 
-    # Issue #5374：webhook 存量密钥对齐 + 拒绝台账对账（15min），存量 403 仓自愈。
-    # A8/CS7-08：全进程唯一的登记点（main / grape_server 不再各自 start），stop 与之同组
-    # 落在 `stop_mgmt_tasks`。
     try:
         from src.domains.mgmt.user.webhook_alignment import start_webhook_alignment_scheduler
         h["webhook_alignment_started"] = bool(start_webhook_alignment_scheduler())
     except Exception as e:
         log.warning(f"Webhook alignment scheduler start failed: {e}")
+    try:
+        from src.domains.runtime.engine.engine_select import disable_recognize_local_engine
+        if disable_recognize_local_engine():
+            log.info("Local direct engine recognition disabled (explicit flag or cluster/prod env/config)")
+    except Exception as _le:
+        log.warning(f"Local engine disable startup probe failed: {_le}")
+    try:
+        from src.domains.mgmt.user.webhook_secret_rotation import start_webhook_rotation_scheduler
+        h["webhook_rotation_started"] = bool(start_webhook_rotation_scheduler())
+    except Exception as e:
+        log.warning(f"Webhook rotation scheduler start failed: {e}")
 
-    # Issue #190：知识库 obs_key/file_path 归一化迁移（异步，不阻塞启动）
     try:
         async def _knowledge_migrate_wrapper():
             from src.api.db_setup import _migrate_knowledge
@@ -394,12 +358,10 @@ async def start_mgmt_tasks(app) -> dict:
         log.warning(f"knowledge_migrate start failed: {e}")
 
     
-# D32: user_accounts → grape_accounts 数据迁移（Issue #343: yield 前同步等待完成）
     try:
         from scripts.migrate_user_accounts_to_grape import run_migration
 
         def _run_d32_migration() -> None:
-            # 迁移脚本的 print() 一律走结构化日志，避免 Loki 里出现 level=unknown 的裸文本
             with contextlib.redirect_stdout(_StructuredScriptOutput()):
                 run_migration(False)
 
@@ -409,7 +371,6 @@ async def start_mgmt_tasks(app) -> dict:
         log.error(f"D32 migration failed: {e}", exc_info=e)
         app.state.d32_migration_failed = True
 
-    # 用户活跃状态追踪：每 30 秒批量更新 last_active_at
     try:
         async def _active_user_tracker():
             from src.api.deps import get_pending_active
@@ -423,21 +384,22 @@ async def start_mgmt_tasks(app) -> dict:
                         await asyncio.to_thread(user_db.batch_update_last_active, list(uids))
                 except Exception as e:
                     log.warning(f"Active user tracker flush failed: {e}")
-                # Issue-45 M2：会话级临时 token TTL 兜底清理（每 5 分钟）
                 try:
                     _purge_i += 1
                     if _purge_i >= 10:
                         _purge_i = 0
                         from src.kernel.auth_sdk.auth_token import purge_expired_session_tokens
                         await asyncio.to_thread(purge_expired_session_tokens)
-                        from src.api.event_store import (
+                        from src.domains.runtime.event_store import (
                             purge_stale_comment_dispatch_guards,
                             purge_stale_event_guards,
                             purge_stale_pr_review_dedupe_guards,
+                            purge_stale_pr_review_dedupe_keys,
                         )
                         await asyncio.to_thread(purge_stale_event_guards)
                         await asyncio.to_thread(purge_stale_comment_dispatch_guards)
                         await asyncio.to_thread(purge_stale_pr_review_dedupe_guards)
+                        await asyncio.to_thread(purge_stale_pr_review_dedupe_keys)
                 except Exception as e:
                     log.warning(f"Session token purge failed: {e}")
 
@@ -446,8 +408,6 @@ async def start_mgmt_tasks(app) -> dict:
     except Exception as e:
         log.warning(f"Active user tracker start failed: {e}")
 
-    # GSB 自检（仅 remote 模式）：周期性跨域读一次，验证总线可用，
-    # 同时给 Grafana「模块间流动」面板提供稳定信号（否则业务侧尚未迁移时该面板恒空）。
     try:
         from src.kernel.gsb.selftest import gsb_selftest_loop, selftest_enabled
 
@@ -456,11 +416,169 @@ async def start_mgmt_tasks(app) -> dict:
     except Exception as e:
         log.warning(f"GSB selftest start failed: {e}")
 
+    try:
+        import os as _os_ts
+        _ts_interval = int(_os_ts.environ.get("TEMPLATE_SOURCE_RECONCILE_INTERVAL_S", "900") or "900")
+        if _ts_interval > 0:
+            async def _template_source_reconcile_loop():
+                await asyncio.sleep(max(30, min(300, _ts_interval // 3)))
+                while True:
+                    try:
+                        from src.domains.mgmt.public import (
+                            enqueue_sandbox_worker_job,
+                            list_active_sandbox_worker_jobs,
+                            sandbox_provider_ids_all,
+                            schedule_sandbox_template_probe_jobs,
+                        )
+                        from src.domains.runtime.engine.task_lock import run_with_distributed_lock
+                        _pids = sandbox_provider_ids_all()
+                        for _pid in _pids:
+                            try:
+                                async with run_with_distributed_lock(
+                                        f"template_reconcile:{_pid}",
+                                        ttl=max(120, _ts_interval * 2)) as _acq:
+                                    if not _acq:
+                                        continue
+                                    if await asyncio.to_thread(
+                                            list_active_sandbox_worker_jobs, _pid, "scan"):
+                                        continue
+                                    from src.domains.mgmt.admin.executor_precheck import (
+                                        provider_executor_snapshots,
+                                    )
+                                    _snap = await asyncio.to_thread(
+                                        provider_executor_snapshots, [_pid])
+                                    _info = (_snap or {}).get(str(_pid)) or {}
+                                    if int(_info.get("executor_count") or 0) <= 0:
+                                        continue
+                                    # 兜底扫描：worker 不再上报模板时，已发布且 pending/stale
+                                    # 的模板仍按同一个 probe 排程函数补建 job（容量/失败上限
+                                    # 沿用既有门禁，终态失败不重复排）。
+                                    try:
+                                        _pjob = await asyncio.to_thread(
+                                            schedule_sandbox_template_probe_jobs, _pid)
+                                        if (_pjob or {}).get("scheduled"):
+                                            log.info(
+                                                "Template probe sweep provider=%s scheduled=%s"
+                                                % (_pid, _pjob.get("scheduled")))
+                                    except (HTTPException, *DB_ERRORS) as _pje:
+                                        log.warning(
+                                            "Template probe sweep provider=%s failed: %s"
+                                            % (_pid, _pje))
+                                    await asyncio.to_thread(
+                                        enqueue_sandbox_worker_job, _pid, "scan",
+                                        "system-template-reconcile")
+                            except Exception as _pe:
+                                log.warning(f"Template reconcile provider={_pid} failed: {_pe}")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as _te:
+                        log.warning(f"Template reconcile loop failed: {_te}")
+                    await asyncio.sleep(_ts_interval)
+            h["template_source_reconcile_task"] = asyncio.create_task(_template_source_reconcile_loop())
+            log.info(f"Template source reconcile enqueues scan jobs ({_ts_interval}s)")
+        else:
+            log.info("Template source reconcile disabled by env")
+    except Exception as e:
+        log.warning(f"Template source reconcile start failed: {e}")
+
+    try:
+        import os as _os_pc
+        _pc_interval = int(_os_pc.environ.get("PROBE_SANDBOX_CLEANUP_INTERVAL_S", "300") or "300")
+        if _pc_interval > 0:
+            async def _probe_cleanup_loop():
+                await asyncio.sleep(60)
+                while True:
+                    try:
+                        from src.domains.mgmt.admin.global_workers_routes import _cleanup_stale_probe_sandboxes
+                        from src.domains.mgmt.public import sandbox_provider_ids_all
+                        _pids = sandbox_provider_ids_all()
+                        from src.domains.runtime.engine.task_lock import run_with_distributed_lock
+                        try:
+                            from src.domains.runtime.public import admin_purge_terminal_sandboxes
+                            _days = int(_os_pc.environ.get("SANDBOX_LEDGER_RETENTION_DAYS", "30") or "30")
+                            _purged = await asyncio.to_thread(admin_purge_terminal_sandboxes, _days)
+                            if _purged:
+                                log.info(f"sandbox ledger retention: purged={_purged} days={_days}")
+                        except Exception as _purge_e:
+                            log.warning(f"sandbox ledger retention failed: {_purge_e}")
+                        try:
+                            from src.domains.mgmt.public import (
+                                purge_terminal_sandbox_worker_jobs,
+                            )
+                            _jdays = int(_os_pc.environ.get(
+                                "WORKER_JOB_RETENTION_DAYS", "90") or "90")
+                            _jres = await asyncio.to_thread(
+                                purge_terminal_sandbox_worker_jobs, _jdays, False)
+                            if (_jres or {}).get("deleted"):
+                                log.info("worker job ledger retention: "
+                                         f"purged={_jres.get('deleted')} days={_jdays}")
+                        except Exception as _jpe:
+                            log.warning(f"worker job ledger retention failed: {_jpe}")
+                        for _pid in _pids:
+                            try:
+                                async with run_with_distributed_lock(
+                                        f"probe_cleanup:{_pid}",
+                                        ttl=max(120, _pc_interval * 2)) as _acq:
+                                    if not _acq:
+                                        continue
+                                    await asyncio.to_thread(_cleanup_stale_probe_sandboxes, _pid)
+                            except Exception as _pe:
+                                log.warning(f"Probe cleanup provider={_pid} failed: {_pe}")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as _pce:
+                        log.warning(f"Probe cleanup loop failed: {_pce}")
+                    await asyncio.sleep(_pc_interval)
+            h["probe_sandbox_cleanup_task"] = asyncio.create_task(_probe_cleanup_loop())
+            log.info(f"Probe sandbox cleanup started ({_pc_interval}s)")
+        else:
+            log.info("Probe sandbox cleanup disabled by env")
+    except Exception as e:
+        log.warning(f"Probe sandbox cleanup start failed: {e}")
+
+    try:
+        DECISION_RETENTION_LOOP_SECONDS = 3600
+
+        async def _authz_decision_retention_loop():
+            while True:
+                await asyncio.sleep(DECISION_RETENTION_LOOP_SECONDS)
+                try:
+                    from src.domains.authz import service as _authz_service
+                    removed = await asyncio.to_thread(_authz_service.prune_decisions)
+                    if removed:
+                        log.info(f"[AUTHZ] decision log retention removed {removed} rows")
+                except Exception as e:
+                    log.warning(f"[AUTHZ] decision log retention failed: {e}")
+
+        h["authz_decision_retention_task"] = asyncio.create_task(
+            _authz_decision_retention_loop())
+        log.info("Authz decision log retention loop started (1h)")
+    except Exception as e:
+        log.warning(f"Authz decision log retention start failed: {e}")
+
+    try:
+        async def _context_loop():
+            try:
+                interval = float(os.environ.get("GRAPE_CONTEXT_SCAN_INTERVAL_SECONDS", "60") or 60)
+            except ValueError:
+                interval = 60.0
+            from src.domains.context.scheduler import ContextScheduler
+            scheduler = ContextScheduler()
+            while True:
+                try:
+                    await asyncio.to_thread(scheduler.run_once)
+                except Exception as exc:
+                    log.warning(f"context due scan failed: {exc}")
+                await asyncio.sleep(max(1.0, interval))
+
+        h["context_task"] = asyncio.create_task(_context_loop())
+    except Exception as e:
+        log.warning(f"context scheduler start failed: {e}")
+
     return h
 
 
 async def stop_mgmt_tasks(app, h: dict) -> None:
-    """Mgmt 进程关闭：lease → IM WS → 知识写入 → 活跃追踪 → 迁移等待 → 定时线程。"""
     _gsb_selftest = h.get("gsb_selftest_task")
     if _gsb_selftest:
         _gsb_selftest.cancel()
@@ -468,7 +586,21 @@ async def stop_mgmt_tasks(app, h: dict) -> None:
             await _gsb_selftest
         except (asyncio.CancelledError, Exception):
             pass
-    # 问题 H：先 cancel lease_sweep_task（不再抢新锁）→ 再 stop bot_manager（停 bot + 释放 lease）
+    _context_task = h.get("context_task")
+    if _context_task:
+        _context_task.cancel()
+        try:
+            await asyncio.wait_for(_context_task, timeout=5)
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            pass
+        try:
+            from src.domains.context.wiring import get_service
+            queue = get_service().queue
+            flush = getattr(queue, "flush_access", None)
+            if callable(flush):
+                flush()
+        except Exception as exc:
+            log.warning(f"context access ledger shutdown flush failed: {exc}")
     _lease_sweep_task = h.get("lease_sweep_task")
     if _lease_sweep_task:
         _lease_sweep_task.cancel()
@@ -488,6 +620,14 @@ async def stop_mgmt_tasks(app, h: dict) -> None:
         except (asyncio.CancelledError, asyncio.TimeoutError):
             pass
 
+    _audit_queue_task = h.get("audit_queue_task")
+    if _audit_queue_task:
+        _audit_queue_task.cancel()
+        try:
+            await asyncio.wait_for(_audit_queue_task, timeout=5)
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            pass
+
     _org_dispatch_sweep_task = h.get("org_dispatch_sweep_task")
     if _org_dispatch_sweep_task:
         _org_dispatch_sweep_task.cancel()
@@ -504,6 +644,22 @@ async def stop_mgmt_tasks(app, h: dict) -> None:
         except (asyncio.CancelledError, asyncio.TimeoutError):
             pass
 
+    _template_reconcile_task = h.get("template_source_reconcile_task")
+    if _template_reconcile_task:
+        _template_reconcile_task.cancel()
+        try:
+            await asyncio.wait_for(_template_reconcile_task, timeout=5)
+        except (asyncio.CancelledError, asyncio.TimeoutError) as _te:
+            log.debug(f"template_source_reconcile cancelled on shutdown: {type(_te).__name__}")
+
+    _probe_cleanup_task = h.get("probe_sandbox_cleanup_task")
+    if _probe_cleanup_task:
+        _probe_cleanup_task.cancel()
+        try:
+            await asyncio.wait_for(_probe_cleanup_task, timeout=5)
+        except (asyncio.CancelledError, asyncio.TimeoutError) as _pce:
+            log.debug(f"probe_sandbox_cleanup cancelled on shutdown: {type(_pce).__name__}")
+
     _active_tracker_task = h.get("active_tracker_task")
     if _active_tracker_task:
         _active_tracker_task.cancel()
@@ -511,6 +667,12 @@ async def stop_mgmt_tasks(app, h: dict) -> None:
             await asyncio.wait_for(_active_tracker_task, timeout=5)
         except (asyncio.CancelledError, asyncio.TimeoutError):
             pass
+
+    _authz_retention_task = h.get("authz_decision_retention_task")
+    if _authz_retention_task:
+        _authz_retention_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError):
+            await asyncio.wait_for(_authz_retention_task, timeout=5)
 
     _knowledge_write_task = h.get("knowledge_write_task")
     if _knowledge_write_task:
@@ -520,7 +682,6 @@ async def stop_mgmt_tasks(app, h: dict) -> None:
         except (asyncio.CancelledError, asyncio.TimeoutError):
             pass
 
-    # knowledge_migrate：shutdown 时尝试等待完成（不 cancel，迁移中断不如跑完）
     _migrate_task = getattr(app.state, "knowledge_migrate_task", None)
     if _migrate_task and not _migrate_task.done():
         try:
@@ -530,22 +691,16 @@ async def stop_mgmt_tasks(app, h: dict) -> None:
         except Exception:
             pass
 
-    # 官方技能 OBS 同步：优雅关闭定时任务
     try:
         from src.domains.runtime.storage.skill_sync import stop_skill_sync_scheduler
         await stop_skill_sync_scheduler()
     except Exception:
         pass
-    # 反馈→Issue reconcile：优雅关闭定时任务（weekly-08）
     try:
         from src.api.feedback_issue_converter import stop_feedback_reconcile_scheduler
         await stop_feedback_reconcile_scheduler()
     except Exception:
         pass
-    # R31：场景同步随 skill worker 一同优雅关闭（合并进 stop_skill_sync_scheduler）
-    # Issue #5374（CS7-08）：webhook 对齐调度与 `start_mgmt_tasks` 同组关闭。
-    # 只在这里登记一次——此前 main / grape_server 的 lifespan 各写一份，出现
-    # 「start 在 mgmt 组、stop 在 worker 组」的生命周期错位与重复取消。
     try:
         from src.domains.mgmt.user.webhook_alignment import (
             stop_webhook_alignment_scheduler,
@@ -553,25 +708,53 @@ async def stop_mgmt_tasks(app, h: dict) -> None:
         await stop_webhook_alignment_scheduler()
     except Exception as _ws:
         log.warning(f"Webhook alignment scheduler stop failed: {_ws}")
+    try:
+        from src.domains.mgmt.user.webhook_secret_rotation import (
+            stop_webhook_rotation_scheduler,
+        )
+        await stop_webhook_rotation_scheduler()
+    except Exception as _rs:
+        log.warning(f"Webhook rotation scheduler stop failed: {_rs}")
+
+    _h5 = h.get("http_5xx_report_task")
+    if _h5:
+        _h5.cancel()
+        try:
+            await asyncio.wait_for(_h5, timeout=5)
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            pass
 
 
-# ===========================================================================
-# Event 进程（grape_event_server :38081）
-# ===========================================================================
 
 class _LegacyIMRetired(Exception):
-    """legacy IM 装配已退役（引擎模式 on），非错误。"""
+    pass
+
+
+def _start_http_5xx_report_task(h: dict) -> None:
+    try:
+        from src.domains.insight.observability import metric_rollup as _mr
+        from src.kernel import db_lock_metrics as _dlm
+
+        _dlm.register_sample_sink(_mr.record_lock_hold_sample)
+
+        async def _http_5xx_report_loop():
+            while True:
+                try:
+                    await asyncio.to_thread(_mr.sample_and_flush_http_5xx)
+                except Exception as e:
+                    log.warning(f"http 5xx report failed: {e}")
+                await asyncio.sleep(30)
+
+        h["http_5xx_report_task"] = asyncio.create_task(_http_5xx_report_loop())
+        log.info("http 5xx reporter started (30s)")
+    except Exception as e:
+        log.warning(f"http 5xx reporter start failed: {e}")
 
 
 async def start_event_tasks(app, include_sweep_events: bool = True,
                             include_lease_sweep: bool = True) -> dict:
-    """Event 进程定时任务（设计 §5.2）。返回关闭句柄字典。
-
-    单进程并集模式（main.py）传 include_sweep_events=False：僵尸事件回收由
-    单进程的合并 sweep_loop 负责。takeover 租约 sweeper（Issue #4361）是独立
-    60s 循环，两种拓扑都由本函数启动（main 与 Event 进程各一份、跨副本单飞）。
-    """
     h = {}
+    _start_http_5xx_report_task(h)
     if include_sweep_events:
         try:
             from src.domains.runtime.engine.cleanup import sweep_events_loop
@@ -580,7 +763,6 @@ async def start_event_tasks(app, include_sweep_events: bool = True,
         except Exception as e:
             log.warning(f"Event sweeper loop start failed: {e}")
 
-    # Issue #4361：takeover 租约过期回收 → 事件回落 queued → 重派当前节点。
     if include_lease_sweep:
         try:
             from src.domains.runtime.engine.sweep_takeover_lease import (
@@ -592,28 +774,31 @@ async def start_event_tasks(app, include_sweep_events: bool = True,
         except Exception as e:
             log.warning(f"Takeover lease sweeper loop start failed: {e}")
 
-    # Issue #3580/P3：webhook 事件持久收件箱消费 worker（先入队、再消费、可重放）
     try:
         from src.domains.runtime.webhook_inbox import webhook_inbox_loop, ensure_webhook_inbox_table
-        # 表归 Event 进程（runtime 库）独占：共享台账是 mgmt 的跨库视图，迁移不会在
-        # 本域执行 → 起 worker 前先 IF NOT EXISTS 自建（幂等，缺失时否则入队 1146 → 全量 500）
         ensure_webhook_inbox_table()
         h["webhook_inbox_task"] = asyncio.create_task(webhook_inbox_loop())
         log.info("Webhook inbox worker started (1s poll)")
     except Exception as e:
         log.warning(f"Webhook inbox worker start failed: {e}")
 
-    # Issue #345: 全局 bot token 健康探活——每 5 分钟探活，集群下分布式锁保证单实例执行
     try:
         from src.domains.runtime.engine.bot_token_health import start_bot_token_health
         start_bot_token_health()
     except Exception as e:
         log.warning(f"Bot token health check start failed: {e}")
+
+    try:
+        from src.domains.runtime.migrations.chat_conv_index_health import (
+            start_chat_conv_index_health,
+        )
+        h["chat_conv_index_health_task"] = start_chat_conv_index_health()
+    except Exception as e:
+        log.warning(f"chat_conversations index health check start failed: {e}")
     return h
 
 
 async def stop_event_tasks(app, h: dict) -> None:
-    """Event 进程关闭。"""
     _lt = h.get("takeover_lease_sweep_task")
     if _lt:
         _lt.cancel()
@@ -634,25 +819,25 @@ async def stop_event_tasks(app, h: dict) -> None:
         try:
             await asyncio.wait_for(_wi, timeout=5)
         except (asyncio.CancelledError, asyncio.TimeoutError) as _e:
-            # Issue #3580 复审：取消/超时不静默（静默 except ratchet）
             log.debug(f"webhook inbox worker shutdown: {type(_e).__name__}")
+    _h5 = h.get("http_5xx_report_task")
+    if _h5:
+        _h5.cancel()
+        try:
+            await asyncio.wait_for(_h5, timeout=5)
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            pass
+    _ci = h.get("chat_conv_index_health_task")
+    if _ci:
+        _ci.cancel()
+        try:
+            await asyncio.wait_for(_ci, timeout=5)
+        except (asyncio.CancelledError, asyncio.TimeoutError) as _e:
+            log.debug(f"chat conv index health shutdown: {type(_e).__name__}")
 
 
-# ===========================================================================
-# Worker 进程（grape_worker_server :38082）
-# ===========================================================================
 
 def probe_local_runtimes_once() -> int:
-    """本机引擎探测一轮（10 分钟循环的执行体，供单测直接调用）。
-
-    Issue #4807：「发现 → 探测 → 扫描技能 → 完整快照落库」与手动刷新端点
-    （``mgmt/routes/settings.py::refresh_agent_runtimes``）共用
-    ``mgmt.user.local_runtimes.probe_and_persist_local_runtimes``，两处不再各写一份
-    口径（此前分叉导致已卸载引擎的 installed 不回落 0、本机直连卡片该隐藏却不隐藏）。
-
-    Returns:
-        本轮探测到的**已安装**引擎数（日志口径；落库的是完整快照）。
-    """
     from src.domains.mgmt.user.local_runtimes import probe_and_persist_local_runtimes
 
     return len(probe_and_persist_local_runtimes()["installed"])
@@ -660,38 +845,27 @@ def probe_local_runtimes_once() -> int:
 
 async def start_worker_tasks(app, include_sweep_tasks: bool = True,
                              include_table_maintenance: bool = True) -> dict:
-    """Worker 进程定时任务（设计 §5.3）。返回关闭句柄字典。
-
-    单进程并集模式（main.py）传 include_sweep_tasks=False / include_table_maintenance=False：
-    悬空任务回收与表维护由单进程的合并 sweep_loop / 组合表维护负责。
-    """
     h = {}
+    _start_http_5xx_report_task(h)
 
-    # 本机 direct 引擎一等认领器（local-claimer-first-class-broadcast-design.md）：
-    # 让本机引擎与远端 worker 同级参与广播认领（同一条 claim_by_tag 检查链）。
-    # GRAPE_LOCAL_CLAIMER=0 可关闭（回退为纯远端认领）。
     try:
         from src.domains.runtime.engine.local_claimer import start_local_claimer
         start_local_claimer()
     except Exception as e:
         log.warning(f"Local claimer start failed: {e}")
 
-    # Autopilot 定时调度器：每分钟扫描到期任务，创建 Issue 触发流水线
-    # （start_scheduler 幂等，统一在本组启动）
     try:
         from src.domains.runtime.engine.scheduler import start_scheduler
         start_scheduler()
     except Exception as e:
         log.warning(f"Autopilot scheduler start failed: {e}")
 
-    # Issue #85：引擎健康度定时刷新——每 5 分钟对所有引擎 force_refresh
     try:
         from src.domains.runtime.engine.health_scorer import start_health_refresh_scheduler
         start_health_refresh_scheduler()
     except Exception as e:
         log.warning(f"Health refresh scheduler start failed: {e}")
 
-    # 本机直连引擎周期重探（方案 C，local-direct-health-probe-design.md）：每 10 分钟探测
     try:
         async def _local_probe_loop():
             while True:
@@ -707,10 +881,6 @@ async def start_worker_tasks(app, include_sweep_tasks: bool = True,
     except Exception as e:
         log.warning(f"Local probe loop start failed: {e}")
 
-    # 流水线推进确定性兜底（runtime 域职责，5min）：任务 completed 但
-    # issue.stage 未前进 → 按场景 next/handoff 幂等推进。Worker 进程 = runtime 域，
-    # 直接读本域库；Mgmt 只保留手动契约口（POST /api/patrol/pipeline-advance），
-    # 不在 Mgmt 的 patrol 循环里执行 runtime 逻辑（四进程职责严格归位）。
     try:
         async def _pipeline_advance_loop():
             from src.domains.runtime.public import (
@@ -743,14 +913,11 @@ async def start_worker_tasks(app, include_sweep_tasks: bool = True,
     except Exception as e:
         log.warning(f"Pipeline advance loop start failed: {e}")
 
-    # 远端 runtime 僵尸清理（每 60 秒）：AI DevSpace 被删后 runtime 行残留 status=online
     try:
         def _reap_stale_runtimes_sync():
             from src.domains.runtime.engine.service import reap_stale_runtimes
             return reap_stale_runtimes()
 
-        # 扫描周期取 kernel 侧单一口径（chat_queue_metrics.STALE_SCAN_INTERVAL_S），
-        # 指标覆盖窗口用它推导：改这里而不改常量 → 用例红（见 #4742 复审条件 1）。
         from src.kernel.chat_queue_metrics import STALE_SCAN_INTERVAL_S
 
         async def _reap_stale_loop():
@@ -768,7 +935,6 @@ async def start_worker_tasks(app, include_sweep_tasks: bool = True,
     except Exception as e:
         log.warning(f"Reap stale runtimes loop start failed: {e}")
 
-    # 悬空 agent_tasks 回收（15min）——四进程模式独立 loop
     if include_sweep_tasks:
         try:
             from src.domains.runtime.engine.cleanup import sweep_tasks_loop
@@ -777,7 +943,6 @@ async def start_worker_tasks(app, include_sweep_tasks: bool = True,
         except Exception as e:
             log.warning(f"Task sweeper loop start failed: {e}")
 
-    # 表维护 agent_tasks 部分（6h，锁 table_maintenance_tasks）——四进程模式独立 loop
     if include_table_maintenance:
         try:
             from src.domains.runtime.engine.table_maintenance import table_maintenance_tasks_loop
@@ -790,9 +955,8 @@ async def start_worker_tasks(app, include_sweep_tasks: bool = True,
 
 
 async def stop_worker_tasks(app, h: dict) -> None:
-    """Worker 进程关闭。"""
     for _k in ("probe_task", "pipeline_advance_task", "reap_task",
-               "sweep_tasks_task", "table_maintenance_task"):
+               "sweep_tasks_task", "table_maintenance_task", "http_5xx_report_task"):
         _t = h.get(_k)
         if _t:
             _t.cancel()
@@ -800,20 +964,16 @@ async def stop_worker_tasks(app, h: dict) -> None:
                 await asyncio.wait_for(_t, timeout=5)
             except (asyncio.CancelledError, asyncio.TimeoutError):
                 pass
-    # Issue #85：健康度定时刷新线程优雅关闭
     try:
         from src.domains.runtime.engine.health_scorer import stop_health_refresh_scheduler
         stop_health_refresh_scheduler()
     except Exception:
         pass
-    # Issue #150: 停止 Autopilot 调度器
     try:
         from src.domains.runtime.engine.scheduler import stop_scheduler
         await stop_scheduler()
     except Exception:
         pass
-    # 终止运行中的 agent 子进程（opencode），使 executor 线程尽快结束，
-    # 避免 uvicorn 优雅停机等待超时被 systemd SIGKILL（grape-main timeout 重启根因，2026-08-18）
     try:
         from src.domains.runtime.engine.executor import terminate_active_agents
         terminate_active_agents(grace_seconds=5)
@@ -821,19 +981,10 @@ async def stop_worker_tasks(app, h: dict) -> None:
         log.warning(f"terminate_active_agents failed: {e}")
 
 
-# ===========================================================================
-# Insight 进程（grape_insight_server :38083）
-# ===========================================================================
 
 async def start_insight_tasks(app, include_table_maintenance: bool = True) -> dict:
-    """Insight 进程定时任务（设计 §5.4）。返回关闭句柄字典。
-
-    单进程并集模式（main.py）传 include_table_maintenance=False：task_messages 清理
-    由单进程的组合表维护负责。
-    """
     h = {}
 
-    # 主控机指标上报：每 15 秒采集本机 CPU/内存/磁盘/负载写入 DB
     try:
         async def _server_metrics_loop():
             import socket as _sock, hashlib as _hl
@@ -848,9 +999,6 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
             except Exception:
                 pass
             try:
-                # P3-5f-3：runtime_credentials 归 runtime 域，走任意拓扑原语
-                # （自有 DSN 优先、单库回落进程库）。**同步直连、不入意图队列**——
-                # 这是启动注册 + 15s 心跳，落成意图会每天写几千条日志；循环本身就是重试机制。
                 from src.domains.runtime import public as _rt_public_dev
                 _token_hash = _hl.sha256(_hostname.encode()).hexdigest()
                 _dev = _rt_public_dev.register_device_credential_any(
@@ -913,20 +1061,17 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
                                     if _bw_thr > 0:
                                         _bw_pct = round(min(_bw_mbps / _bw_thr * 100, 100.0), 1)
                             _server_metrics_loop._bw_prev = (_bw_now, _rx + _tx)
-                        except Exception:
-                            pass
-                    except Exception:
-                        pass
+                        except Exception as _bw_err:
+                            log.debug(f"server metrics bandwidth probe failed: {_bw_err}")
+                    except Exception as _bw_err:
+                        log.debug(f"server metrics bandwidth collection failed: {_bw_err}")
                     _now = datetime.now(timezone.utc).isoformat()
                     from src.domains.runtime import public as _rt_public_met
-                    # 同步直连：15s 心跳落成意图会淹没日志，循环即重试机制
                     _rt_public_met.touch_device_credential_any(
                         _hostname, _now, _local_ip, _cpu, _mem, _disk, _tmp,
                         _bw_pct, _bw_mbps, _load)
                 except Exception as e:
                     log.warning(f"Server metrics: upload failed: {e}")
-                # Issue #4203：进程内存 gauge 15s 刷新（无 scrape 时也保持采样节奏，
-                # 与 on_metrics_scrape 拉取时采样互补）
                 try:
                     from src.domains.insight.observability import collect_process_memory
                     await asyncio.to_thread(collect_process_memory)
@@ -938,14 +1083,13 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
     except Exception as e:
         log.warning(f"Server metrics loop start failed: {e}")
 
-    # 可观测性告警中心：种子规则 + 每 30s 求值（设计文档 §9.2），SLO 独立周期（默认 300s）
     try:
         from src.domains.insight.observability import alerts as _obs_alerts
         from src.domains.insight.observability import slo as _obs_slo
         from src.domains.insight.observability import loops as _obs_loops
 
         _obs_seeded = _obs_alerts.seed_rules()
-        _obs_slo_seeded = _obs_slo.seed_defaults()      # P2-1：三条默认 SLO（幂等）
+        _obs_slo_seeded = _obs_slo.seed_defaults()
 
         async def _obs_alert_loop():
             _tick = 0
@@ -966,11 +1110,17 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
                     _a = await _obs_alerts.flush_aggregates()
                     if _a.get("summaries"):
                         log.info(f"Observability alert aggregates: {_a}")
+                    if _tick % 10 == 0:
+                        try:
+                            from src.domains.runtime import public as _rt_public
+                            await asyncio.to_thread(_rt_public.mark_silent_devices)
+                        except Exception as e:
+                            _obs_loops.fail("obs_alert", e)
+                            log.warning(f"Observability device lifecycle migrate failed: {e}")
                     if _tick % 120 == 0:
                         _n2 = await asyncio.to_thread(_obs_alerts.cleanup_events)
                         if _n2:
                             log.info(f"Observability alert events cleaned: {_n2} rows")
-                        # 收口"不可能仍在触发"的 firing 事件（孤儿设备 / 长时间没再评估）
                         _sw = await asyncio.to_thread(_obs_alerts.resolve_stale_events)
                         if _sw.get("total"):
                             log.info(f"Observability alerts stale sweep: {_sw}")
@@ -997,9 +1147,10 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
     except Exception as e:
         log.warning(f"Observability alert evaluator start failed: {e}")
 
-    # 业务指标聚合（P1-2）：60s 追赶式补齐分钟/小时桶；每小时顺带清一次留存
     try:
         from src.domains.insight.observability import metric_rollup as _obs_mrollup
+        from src.domains.insight.observability import broker_ctrl_audit as _broker_audit
+        from src.domains.runtime import llm_broker_revocations as _revocations
         from src.domains.insight.observability import llm_usage as _obs_llm_usage
         from src.domains.insight.observability import loops as _obs_loops
 
@@ -1019,6 +1170,15 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
                         if _ar.get("archived"):
                             log.info(f"Observability usage archive: {_ar}")
                         _obs_loops.beat("obs_usage_archive")
+
+                        try:
+                            await asyncio.to_thread(_broker_audit.purge_old_rows)
+                        except Exception as _pe:
+                            log.warning(f"broker ctrl audit purge failed: {_pe}")
+                        try:
+                            await asyncio.to_thread(_revocations.purge_old_rows)
+                        except Exception as _pe2:
+                            log.warning(f"broker revocations purge failed: {_pe2}")
                     _obs_loops.beat("obs_rollup")
                 except Exception as e:
                     _obs_loops.fail("obs_rollup", e)
@@ -1029,7 +1189,6 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
     except Exception as e:
         log.warning(f"Observability metric rollup start failed: {e}")
 
-    # 设备资源采样：每 60s 留一份历史（资源曲线用），顺带清理过期采样
     try:
         from src.domains.insight.observability import rollup as _obs_rollup
         from src.domains.insight.observability import logs as _obs_logs_mod
@@ -1046,20 +1205,16 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
                     if _nc:
                         log.info(f"Observability logs cleaned: {_nc} rows")
                         _obs_loops.beat("obs_log_cleanup")
-                    # Issue #3750：webhook 验签拒绝事实留存（14 天，模块内小时级限流）
                     from src.domains.insight.observability import webhook_rejects as _obs_rejects
                     _nrc = await asyncio.to_thread(_obs_rejects.maybe_cleanup)
                     if _nrc:
                         log.info(f"Observability webhook rejects cleaned: {_nrc} rows")
-                    # Issue #3751：runtime 凭据拒绝事实留存（14 天，模块内小时级限流）
                     from src.domains.insight.observability import (
                         runtime_credential_rejects as _cred_rejects,
                     )
                     _ncc = await asyncio.to_thread(_cred_rejects.maybe_cleanup)
                     if _ncc:
                         log.info(f"Observability runtime credential rejects cleaned: {_ncc} rows")
-                    # 埋点收数保留期（A7）：事件/拒收台账/域内审计按 90 天分批清理，
-                    # 模块内 24h 限流（maybe_cleanup），不另起线程。
                     from src.domains.insight.track import store as _track_store
                     _ntc = await asyncio.to_thread(_track_store.maybe_cleanup)
                     if _ntc:
@@ -1075,7 +1230,31 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
     except Exception as e:
         log.warning(f"Observability runtime sampler start failed: {e}")
 
-    # 可观测性日志落库：主控 WARNING/ERROR → obs_log（有界队列 + 后台批量，env OBS_LOG_DB=0 关闭）
+    try:
+        from src.domains.insight.observability import log_signatures as _obs_log_sig
+        from src.domains.insight.observability import loops as _obs_loops_sig
+
+        _patrol_interval = int(os.environ.get("OBS_LOG_PATROL_INTERVAL_SEC", "3600") or 0)
+
+        async def _obs_log_patrol_loop():
+            while True:
+                await asyncio.sleep(max(1, _patrol_interval))
+                try:
+                    r = await asyncio.to_thread(
+                        _obs_log_sig.patrol_once, _patrol_interval)
+                    if (r.get("stats") or {}).get("families"):
+                        log.info(f"Observability log patrol: {r.get('summary')}")
+                    _obs_loops_sig.beat("obs_log_patrol")
+                except Exception as e:
+                    _obs_loops_sig.fail("obs_log_patrol", e)
+                    log.warning(f"Observability log patrol failed: {e}")
+
+        if _patrol_interval > 0:
+            h["obs_log_patrol_task"] = asyncio.create_task(_obs_log_patrol_loop())
+            log.info(f"Observability log patrol started ({_patrol_interval}s)")
+    except Exception as e:
+        log.warning(f"Observability log patrol start failed: {e}")
+
     try:
         from src.domains.insight.observability import logs as _obs_logs_install
         _st = _obs_logs_install.install_master_logging()
@@ -1083,15 +1262,37 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
     except Exception as e:
         log.warning(f"Observability log sink start failed: {e}")
 
-    # 追踪（§6.4）：给历史任务补 trace id（确定性生成，一次即可）
     try:
         from src.domains.insight.observability import trace as _obs_trace
-        _nstamped = await asyncio.to_thread(_obs_trace.stamp_missing)
+        from src.domains.insight.observability import loops as _obs_loops
+
+        _nstamped = await asyncio.to_thread(_obs_trace.stamp_missing, trigger="startup")
         log.info(f"Observability trace stamp: {_nstamped} legacy task(s) backfilled")
+
+        _stamp_interval = float(os.environ.get("OBS_TRACE_STAMP_INTERVAL_SEC", "30") or 30)
+        if _stamp_interval <= 0:
+            _stamp_interval = 30
+
+        async def _obs_trace_stamp_loop():
+            while True:
+                try:
+                    from src.kernel.db_lock_metrics import background_owner
+                    with background_owner("obs_trace_stamp"):
+                        n = await asyncio.to_thread(
+                            _obs_trace.stamp_missing, trigger="background", raise_on_error=True)
+                    _obs_loops.beat("obs_trace_stamp")
+                    if n:
+                        log.info(f"Observability trace background stamp: {n} task(s)")
+                except Exception as e:
+                    _obs_loops.fail("obs_trace_stamp", e)
+                    log.warning(f"Observability trace background stamp failed: {e}")
+                await asyncio.sleep(_stamp_interval)
+
+        h["obs_trace_stamp_task"] = asyncio.create_task(_obs_trace_stamp_loop())
+        log.info(f"Observability trace background stamp loop started ({_stamp_interval:g}s)")
     except Exception as e:
         log.warning(f"Observability trace stamp failed: {e}")
 
-    # 表维护 task_messages 部分（6h，锁 table_maintenance_messages）——四进程模式独立 loop
     if include_table_maintenance:
         try:
             from src.domains.runtime.engine.table_maintenance import table_maintenance_messages_loop
@@ -1104,13 +1305,8 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
 
 
 async def stop_insight_tasks(app, h: dict) -> None:
-    """Insight 进程关闭。
-
-    可观测性后台循环（告警求值 / 指标聚合 / 设备采样 / 主机指标 / 表维护）**必须收掉**：
-    任何在本进程里启动过 app 的场景（含 pytest 里的 TestClient）都会把这些循环留在后台，
-    继续对同一个库读写 → 后续用例成片假失败（真实踩到）。
-    """
     for _k in ("obs_alert_loop_task", "obs_rollup_task", "obs_sample_task",
+               "obs_trace_stamp_task", "obs_log_patrol_task",
                "server_metrics_task", "table_maintenance_task"):
         _t = h.get(_k)
         if _t:

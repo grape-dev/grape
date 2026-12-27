@@ -1,12 +1,6 @@
-# -*- coding: utf-8 -*-
-"""Issue #2118 复审：A2A 阶段推进的节点解析必须按 repo_key 走场景配置。
-
-原实现直读 configs/pipelines.json，仓库级自定义场景（如 org 组织场景）不在
-静态文件里 → 取不到节点，stage/pending_review 判断与场景不一致。
-"""
 from __future__ import annotations
 
-import src.api.pipeline_config as pipeline_config
+import src.domains.mgmt.pipeline_config as pipeline_config
 import src.api.session_store as session_store
 from src.domains.runtime.routes.webhook import _scene_node_order
 
@@ -51,7 +45,6 @@ def test_scene_node_order_default_scene_still_repo_scoped(monkeypatch):
     monkeypatch.setattr(session_store, "get_issue_scene", _boom)
 
     assert _scene_node_order("gitcode:acme/demo", 7) == {"issue": "coding"}
-    # 场景查询失败也保持 repo 作用域，避免回退到全局同号场景
     assert calls == {"scene_id": "default", "repo_key": "gitcode:acme/demo"}
 
 

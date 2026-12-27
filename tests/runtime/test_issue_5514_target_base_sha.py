@@ -1,12 +1,3 @@
-"""Issue #5514：派发卡片携带目标 base sha 快照、失配标记与重派。
-
-覆盖：
-1. `pulls get` 同一次响应返回 head/base，派发卡片写入 target_base_sha 快照；
-2. 无快照首次派发不误报失配；引入失配时标记 base_sha_mismatch 并用实时 tip 重派；
-3. 任务 env 注入 GRAPE_TARGET_BASE_SHA，下游以快照为基准；
-4. agent prompt 显式声明 non_ff/conflict 以快照为基准、失配需重派；
-5. merge readiness 对「派发快照 != 实时 base tip」判 base_sha_mismatch（not_mergeable）。
-"""
 from __future__ import annotations
 
 import pytest
@@ -29,7 +20,6 @@ def _resolver(monkeypatch, *, head=HEAD, base=BASE_NEW, base_ref="weekly-mys", r
     monkeypatch.setattr(repogit, "resolve_pr_head_from_api", _fake)
 
 
-# ---------------------------------------------------------------- resolver / 快照
 
 
 def test_resolve_head_with_base_same_response(monkeypatch):
@@ -64,7 +54,7 @@ def test_resolve_head_default_shape_unchanged(monkeypatch):
 
 
 def test_first_dispatch_snapshots_base_without_mismatch(monkeypatch):
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     _resolver(monkeypatch)
     payload = {"pr_number": "5514", "context": "审查 PR #5514"}
@@ -80,7 +70,7 @@ def test_first_dispatch_snapshots_base_without_mismatch(monkeypatch):
 
 
 def test_base_advanced_marks_mismatch_and_redispatches_with_fresh_snapshot(monkeypatch):
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     _resolver(monkeypatch)
     payload = {"pr_number": "5514", "context": "变基派发",
@@ -93,14 +83,13 @@ def test_base_advanced_marks_mismatch_and_redispatches_with_fresh_snapshot(monke
     assert fields["base_sha_live"] == BASE_NEW
     assert fields["base_sha_mismatch_reason"] == "baseline_advanced"
     assert fields["base_sha_redispatched"] is True
-    # 当前派发卡片改用新快照（旧快照保留在 base_sha_snapshot 审计）
     assert fields["target_base_sha"] == BASE_NEW
     assert payload["target_base_sha"] == BASE_NEW
     assert evt["_env_extra"]["GRAPE_TARGET_BASE_SHA"] == BASE_NEW
 
 
 def test_base_unresolved_keeps_previous_snapshot(monkeypatch):
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     _resolver(monkeypatch, base="", reason="no_base_sha")
     payload = {"pr_number": "5514", "context": "变基派发",
@@ -109,10 +98,11 @@ def test_base_unresolved_keeps_previous_snapshot(monkeypatch):
     fields = apply_a2a_sha_authority(RK, 0, "coding", evt, payload)
 
     assert fields["target_base_sha"] == BASE_OLD, "解析失败不得丢掉既有快照"
-    assert fields.get("target_base_sha_unresolved") is True
+    assert fields["target_base_sha_source"] == "existing_snapshot"
+    assert fields.get("target_base_sha_unresolved") is False
+    assert fields.get("target_base_sha_error") == ""
 
 
-# ---------------------------------------------------------------- env / prompt / merge
 
 
 def test_inject_issue_pr_env_carries_base_snapshot():
@@ -141,7 +131,7 @@ def test_prompt_declares_snapshot_basis_and_mismatch():
                     "target_base_sha": BASE_OLD, "target_base_ref": "weekly-mys"},
     }
     prompt = build_devops_agent_prompt(evt, [], "", [], agent_type="qa")
-    assert "目标 base sha（派发当刻快照" in prompt
+    assert "## Target base sha (snapshot at dispatch" in prompt
     assert BASE_OLD in prompt
     assert "base_sha_mismatch" in prompt
 
@@ -176,11 +166,9 @@ def test_merge_readiness_aligned_snapshot_stays_ready():
     assert r["verdict"] == READY
 
 
-# ---------------------------------------------------------------- 收敛/闭环回归
 
 
 def test_sha_equality_single_implementation():
-    """QA Standards 1：sha 等值全仓统一委托 kernel.sha_snapshot.same_commit。"""
     from src.kernel.sha_snapshot import same_commit
     from src.domains.runtime.engine import a2a_sha_authority, qa_verdict_dispatch_guard
     from src.api import merge_readiness
@@ -188,12 +176,10 @@ def test_sha_equality_single_implementation():
     assert a2a_sha_authority._same_commit("abcdef1", "abcdef1" + "0" * 33) is True
     assert qa_verdict_dispatch_guard._sha_aligned("abcdef1", "abcdef1" + "0" * 33) is True
     assert merge_readiness.evaluate_conflict("abcdef1", "abcdef1" + "0" * 33)["mismatch"] is False
-    # 短于 MIN_SHA_LEN 一律不可判定，四处同阈值
     assert same_commit("abc", "abc") is False
 
 
 def test_capture_base_false_preserves_structure(monkeypatch):
-    """QA Standards 7：默认 capture_base=False 不额外产出 target_base_sha 字段。"""
     import src.domains.runtime.engine.repogit as repogit
     from src.domains.runtime.engine.a2a_sha_authority import build_sha_authority_payload
 
@@ -213,8 +199,7 @@ def test_capture_base_false_preserves_structure(monkeypatch):
 
 
 def test_aligned_dispatch_clears_mismatch_keeps_audit(monkeypatch):
-    """QA Spec 3：对齐派发显式清空 mismatch/redispatch，保留 base_sha_snapshot 审计。"""
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     _resolver(monkeypatch)
     payload = {"pr_number": "5514", "context": "变基派发",
@@ -234,8 +219,7 @@ def test_aligned_dispatch_clears_mismatch_keeps_audit(monkeypatch):
 
 
 def test_first_dispatch_unresolved_is_explicit(monkeypatch):
-    """QA Spec 2：首次即解析失败 → 显式 unresolved 卡片态，不再静默派发空快照。"""
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     _resolver(monkeypatch, base="", reason="no_base_sha")
     payload = {"pr_number": "5514", "context": "变基派发"}
@@ -248,7 +232,6 @@ def test_first_dispatch_unresolved_is_explicit(monkeypatch):
 
 
 def test_evaluate_conflict_never_falls_back_to_live():
-    """QA Standards 7：无快照时 basis 为空串，绝不回落实时 tip。"""
     from src.kernel.sha_snapshot import evaluate_conflict
 
     r = evaluate_conflict("", BASE_NEW)
@@ -269,7 +252,6 @@ def test_evaluate_non_ff_uses_snapshot_basis():
 
 
 def test_merge_readiness_non_ff_blocked_by_snapshot():
-    """evaluate_non_ff 接入真实合入判定：non_ff_passed=False 且以派发快照为基准。"""
     from src.api.merge_readiness import NOT_MERGEABLE, evaluate_merge_readiness
 
     detail = {
@@ -290,7 +272,6 @@ def test_merge_readiness_non_ff_blocked_by_snapshot():
 
 
 def test_merge_pull_dispatch_snapshot_reads_ledger(monkeypatch):
-    """QA Spec 1：合入路径从事件账本自动取最近派发快照（非 opt-in）。"""
     import json
     from src.domains.runtime import public as rt_public
     from src.api.git_repo_api import _dispatch_base_snapshot

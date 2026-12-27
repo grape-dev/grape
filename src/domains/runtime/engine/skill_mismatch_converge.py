@@ -8,12 +8,9 @@ from src.kernel.owner_db import db_pair
 
 db, db_lock = db_pair("runtime")
 
-#: 显式降级开关（默认关闭 = 保持 fail-closed 语义）。
 DEGRADE_ENV = "GRAPE_SKILL_MISMATCH_DEGRADE"
-#: 事件 payload 收敛留痕键（按 event seq 可反查评论/状态）。
 CONVERGENCE_PAYLOAD_KEY = "_skill_mismatch_convergence"
 SKILL_MISMATCH_MARK = "[skill_mismatch]"
-#: 物料校验门禁拒绝标记。
 SKILL_GATE_MARK = "技能物化校验未通过"
 
 _TRUTHY = ("1", "true", "yes", "on", "y")
@@ -83,8 +80,35 @@ def build_convergence_status(diag: dict | None, reason: str = "") -> dict:
     }
 
 
+def retry_trail(seq: int) -> dict:
+    if not seq:
+        return {}
+    try:
+        from src.kernel.session_manager import db as _sdb, db_lock as _sdl
+        from src.domains.runtime.engine.transient_retry import (
+            SKILL_MATERIALIZE, parse_task_errors, resolve_failure_retry_record)
+    except Exception as _ie:
+        log.warning(f"skill_mismatch converge: retry trail imports failed: {_ie}")
+        return {}
+    try:
+        with _sdl:
+            _row = _sdb.cursor().execute(
+                "SELECT errors FROM agent_tasks WHERE event_seq=? "
+                "ORDER BY COALESCE(completed_at,'') DESC LIMIT 1",
+                (int(seq),)).fetchone()
+    except Exception as _pe_:
+        log.warning(f"skill_mismatch converge: retry trail probe failed seq={seq}: {_pe_}")
+        return {}
+    trail = resolve_failure_retry_record(parse_task_errors(_row[0] if _row else None))
+    if not trail or trail.get("error_class") != SKILL_MATERIALIZE:
+        return {}
+    trail["exhausted"] = bool(trail.get("exhausted"))
+    return trail
+
+
 def build_comment(repo_key: str, issue_number, seq: int, reason: str,
-                  diag: dict | None, status: dict, agent_type: str = "") -> str:
+                  diag: dict | None, status: dict, agent_type: str = "",
+                  trail: dict | None = None) -> str:
     diag = diag or {}
     missing = collect_missing_files(diag, reason)
     _status = status.get("status") or "failed"
@@ -100,6 +124,13 @@ def build_comment(repo_key: str, issue_number, seq: int, reason: str,
     if missing:
         lines += ["", "### 缺失文件 / mismatch 项"]
         lines += [f"- {m}" for m in missing]
+    if trail:
+        lines += ["", "### 重派轨迹（技能物化重拉）",
+                  f"- 已按可重试派发错误重派 {trail.get('attempts') or 0}/"
+                  f"{trail.get('max') or 0} 次（换引擎 / 换 worker，每次重派重新下发"
+                  f"取包通道并重新物化）"]
+        if trail.get("exhausted"):
+            lines += ["- 重派预算已耗尽：注册源与取包通道对本轮所有执行位置都未能落地"]
     if status.get("degrade_reason"):
         lines += ["", f"> {status['degrade_reason']}"]
     lines += [
@@ -166,6 +197,9 @@ def _default_set_status(repo_key: str, issue_number, target: str,
                 _row = c.fetchone()
                 db.commit()
             _owner = (_row[0] or "") if _row else ""
+            if changed:
+                from src.domains.runtime.awaiting_input import record_declaration
+                record_declaration(repo_key, num, reason or "skill_mismatch:recoverable")
             try:
                 from src.api.session_store import set_issue_stage
                 set_issue_stage(repo_key, f"#{num}", "awaiting_input", _owner)
@@ -232,7 +266,6 @@ def converge_skill_mismatch_failure(repo_key: str, issue_id, seq: int, reason: s
     if not repo_key or not num:
         out["reason"] = "missing_repo_or_issue"
         return out
-    # 幂等：同 seq 只收敛一次（重复失败上报/多路径收口）
     try:
         import json
         with db_lock:
@@ -251,8 +284,10 @@ def converge_skill_mismatch_failure(repo_key: str, issue_id, seq: int, reason: s
         log.warning(f"skill_mismatch converge: idempotency probe failed seq={seq}: {_e}")
     comment_posted = False
     status_changed = False
+    trail = retry_trail(seq)
+    out["retry_trail"] = trail
     try:
-        body = build_comment(repo_key, num, seq, reason, diag, status, agent_type)
+        body = build_comment(repo_key, num, seq, reason, diag, status, agent_type, trail=trail)
         _poster = poster or _default_post_comment
         comment_posted = bool(_poster(repo_key, num, body))
     except Exception as _pe:
@@ -273,6 +308,7 @@ def converge_skill_mismatch_failure(repo_key: str, issue_id, seq: int, reason: s
         "degrade": status["degrade"],
         "degrade_reason": status["degrade_reason"],
         "missing_files": out["missing_files"],
+        "retry_trail": trail,
         "comment_posted": comment_posted,
         "status_changed": status_changed,
         "at": datetime.now(timezone.utc).isoformat(),

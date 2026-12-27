@@ -1,11 +1,3 @@
-"""Issue #4374：worker 心跳携带节点容量（可用字节/总量/inode）与落库语义。
-
-覆盖：
-1. ``disk_capacity_snapshot`` 返回字节/inode 绝对值（POSIX），路径不存在回退祖先；
-2. ``_collect_worker_metrics`` 结果包含 4 个容量键（随心跳 payload 上报）；
-3. 心跳只更新真的上报了的容量列 —— 最小在线态心跳不得把已有真实值刷成 0；
-4. 显式上报 0 字节可用必须落库（盘满节点是最需要观测的场景）。
-"""
 import asyncio
 import os
 import sys
@@ -79,7 +71,7 @@ def test_minimal_heartbeat_does_not_overwrite_capacity(cid):
     _beat(cid, disk_avail_bytes=5 * 1024 ** 3, disk_total_bytes=40 * 1024 ** 3,
           disk_inode_avail=1000, disk_inode_total=2000)
     before = _disk(cid)
-    _beat(cid)  # 最小在线态心跳（不带 metrics）
+    _beat(cid)
     after = _disk(cid)
     assert after[:4] == before[:4], "不带容量的心跳不得覆盖已有真实值"
     assert after[4] and after[4] >= before[4], "last disk report 时间仍可刷新"

@@ -1,6 +1,6 @@
 <template>
   <div class="project-page">
-    <div v-if="!loaded" class="loading">{{ t('templates.loading') }}</div>
+    <TinyLoadingTip v-if="!loaded" :text="t('templates.loading')" />
     <template v-else-if="error">
       <div class="error">{{ t('templates.load_failed', { msg: error }) }}</div>
     </template>
@@ -32,6 +32,7 @@
               :key="x.id"
               class="tmpl-tab"
               :class="{ 'tmpl-tab-act': i === activeCat, 'tmpl-tab-fav': x.id === '_fav' }"
+              :title="catName(x.name)"
               @click="switchCat(i)"
             >
               <span class="tmpl-tab-ic">{{ x.icon || '📦' }}</span>
@@ -108,7 +109,7 @@
                     <span class="feat-item-name">{{
                       x.templates[0].name || x.templates[0].display_name || x.templates[0].id || ''
                     }}</span>
-                    <span class="feat-item-cat">{{ x.name }}</span>
+                    <span class="feat-item-cat">{{ catName(x.name) }}</span>
                   </div>
                 </template>
                 <template v-else>
@@ -335,6 +336,7 @@
 // (templates is a sub-tab of the repos lobby, one component so one vite chunk keeps the contract simple).
 import { computed, onMounted, reactive, ref } from 'vue'
 import { platformChoices, repoKeyOf } from '../lib/repo-provider.js'
+import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 
 const G = globalThis
 const emit = defineEmits(['create'])
@@ -557,17 +559,34 @@ const LOCAL_PREVIEW = {
   'hello-blog-sys':
     '<div style="background: var(--c);border-radius:8px;padding:0;overflow:hidden;position:relative;height:140px"><div style="background:#2c3e50;padding:6px 10px;display:flex;justify-content:space-between"><span style="font-size:9px;color: var(--on-accent);font-weight:600">BLOG-SYS API</span><span style="font-size:8px;color:#95a5a6">v1.0</span></div><div style="padding:8px;font-family:monospace"><div style="font-size:9px;color:#e74c3c;margin-bottom:3px">POST /api/posts</div><div style="font-size:8px;color:#888;margin-bottom:4px">{ "title": "Hello", "content": "..." }</div><div style="font-size:9px;color:#27ae60;margin-bottom:3px">GET /api/posts</div><div style="font-size:8px;color:#888;margin-bottom:4px">[ { "id": 1, ... }, { "id": 2, ... } ]</div><div style="font-size:9px;color:#f39c12;margin-bottom:3px">DELETE /api/posts/1</div><div style="font-size:8px;color:#888">{ "status": "deleted" }</div></div><div style="position:absolute;bottom:6px;right:10px;font-size:8px;color:#ccc">Flask REST</div></div>',
 }
+const LOCAL_PREVIEW_EN = {
+  'hello-flask':
+    '<div style="background:#f0f2f5;border-radius:8px;padding:12px;overflow:hidden;position:relative;height:140px"><div style="text-align:center;font-size:11px;color:#888;margin-bottom:6px">Mood Tracker preview</div><div style="display:flex;justify-content:space-around;margin-bottom:6px"><span style="font-size:18px">😀</span><span style="font-size:18px">😊</span><span style="font-size:18px">😐</span><span style="font-size:18px">😟</span><span style="font-size:18px">😢</span></div><div style="background: var(--c);border-radius:6px;padding:6px 8px;margin-bottom:4px"><div style="font-size:9px;color:#4caf50;font-weight:600">Happy · Finished a fun feature today</div></div><div style="display:flex;gap:6px;margin-top:4px"><div style="flex:1;background: var(--c);border-radius:4px;padding:4px;text-align:center"><div style="font-size:14px;font-weight:700;color:#3168e0">3</div><div style="font-size:7px;color:#888">Records</div></div><div style="flex:1;background: var(--c);border-radius:4px;padding:4px;text-align:center"><div style="font-size:14px;font-weight:700;color:#3168e0">4.3</div><div style="font-size:7px;color:#888">Avg</div></div></div></div>',
+  'hello-todo':
+    '<div style="background: var(--c);border-radius:8px;padding:12px;overflow:hidden;position:relative;height:140px;font-family:monospace"><div style="font-size:10px;color:var(--t2);font-weight:600;margin-bottom:6px">TODO CLI</div><div style="font-size:9px;color:#888;margin-bottom:3px">> add Learn Flask</div><div style="font-size:9px;color:#888;margin-bottom:3px">> add Write unit tests</div><div style="font-size:9px;color:#4caf50;margin-bottom:3px">✓ Learn Flask</div><div style="font-size:9px;color:#888;margin-bottom:3px">> list</div><div style="font-size:9px;color:#888">1. [✓] Learn Flask</div><div style="font-size:9px;color:#888">2. [ ] Write unit tests</div></div>',
+  'hello-calculator':
+    '<div style="background:#1a1a2e;border-radius:8px;padding:12px;overflow:hidden;position:relative;height:140px"><div style="text-align:center;font-size:10px;color:#888;margin-bottom:6px">Simple Calculator</div><div style="background:#16213e;border-radius:6px;padding:8px;margin-bottom:6px;text-align:right"><span style="font-size:16px;color:#4caf50;font-family:monospace">3 + 4 = 7</span></div><div style="display:grid;grid-template-columns:repeat(4,1fr);gap:3px"><div style="background:#2a2a4e;border-radius:3px;padding:3px;text-align:center;font-size:10px;color:#ccc">7</div><div style="background:#2a2a4e;border-radius:3px;padding:3px;text-align:center;font-size:10px;color:#ccc">8</div><div style="background:#2a2a4e;border-radius:3px;padding:3px;text-align:center;font-size:10px;color:#ccc">9</div><div style="background:#4caf50;border-radius:3px;padding:3px;text-align:center;font-size:10px;color: var(--on-accent)">÷</div><div style="background:#2a2a4e;border-radius:3px;padding:3px;text-align:center;font-size:10px;color:#ccc">4</div><div style="background:#2a2a4e;border-radius:3px;padding:3px;text-align:center;font-size:10px;color:#ccc">5</div><div style="background:#2a2a4e;border-radius:3px;padding:3px;text-align:center;font-size:10px;color:#ccc">6</div><div style="background:#4caf50;border-radius:3px;padding:3px;text-align:center;font-size:10px;color: var(--on-accent)">×</div></div></div>',
+  'hello-html':
+    '<div style="background: var(--c);border-radius:8px;padding:0;overflow:hidden;position:relative;height:140px"><div style="background:#3168e0;padding:6px 10px"><span style="font-size:9px;color: var(--on-accent)">Hello Static Site</span></div><div style="padding:10px"><div style="font-size:14px;font-weight:700;color:#1a1a2e;margin-bottom:4px">Hello, World!</div><div style="font-size:9px;color:#666;margin-bottom:6px">Static web template with HTML + CSS + JavaScript</div><div style="display:inline-block;background:#3168e0;color: var(--on-accent);font-size:9px;padding:3px 10px;border-radius:4px;cursor:pointer">Click me</div><div style="margin-top:6px;display:flex;gap:4px"><div style="width:24px;height:24px;background:#f0f4f8;border-radius:4px"></div><div style="width:24px;height:24px;background:#e8f5e9;border-radius:4px"></div><div style="width:24px;height:24px;background:#fff3e0;border-radius:4px"></div></div></div></div>',
+  'hello-blog':
+    '<div style="background: var(--c);border-radius:8px;padding:12px;overflow:hidden;position:relative;height:140px"><div style="font-size:12px;font-weight:700;color:var(--t2);margin-bottom:8px">🗏 Hello Mini Blog</div><div style="padding:4px 0;border-bottom:1px solid #eee"><div style="font-size:10px;color:#2563eb">My First Blog</div></div><div style="padding:4px 0;border-bottom:1px solid #eee"><div style="font-size:10px;color:#2563eb">Hello World</div></div><div style="padding:4px 0"><div style="font-size:9px;color:#888">Welcome to my mini blog! This is the first step in learning Flask.</div></div><div style="position:absolute;bottom:8px;right:10px;font-size:8px;color:#ccc">Flask</div></div>',
+  'snake-game':
+    '<div style="background:#16213e;border-radius:8px;padding:12px;overflow:hidden;position:relative;height:140px"><div style="display:flex;gap:12px;margin-bottom:6px"><span style="font-size:10px;color:#4caf50">Score: 30</span><span style="font-size:10px;color:#888">Speed: 2</span></div><div style="position:relative;width:100%;height:90px;background:#0d1117;border-radius:4px;overflow:hidden"><div style="position:absolute;top:20px;left:40px;width:14px;height:14px;background:#4caf50;border-radius:2px"></div><div style="position:absolute;top:20px;left:26px;width:14px;height:14px;background:#388e3c;border-radius:2px"></div><div style="position:absolute;top:20px;left:12px;width:14px;height:14px;background:#388e3c;border-radius:2px"></div><div style="position:absolute;top:40px;left:120px;width:12px;height:12px;background:#f44336;border-radius:50%"></div></div><div style="position:absolute;bottom:8px;right:10px;font-size:8px;color:#4caf50">↑↓←→ to control</div></div>',
+  'alien-invasion':
+    '<div style="background:#000;border-radius:8px;padding:12px;overflow:hidden;position:relative;height:140px;font-family:monospace"><div style="display:flex;justify-content:space-between;margin-bottom:6px"><span style="font-size:10px;color:#4caf50">SCORE: 1200</span><span style="font-size:10px;color:#f44336">LIVES: 3</span></div><div style="position:relative;width:100%;height:90px;background:#111;border-radius:4px;overflow:hidden"><div style="position:absolute;bottom:6px;left:40px;font-size:16px">🚀</div><div style="position:absolute;top:10px;left:30px;font-size:14px">🔥</div><div style="position:absolute;top:10px;left:60px;font-size:14px">🔥</div><div style="position:absolute;top:20px;right:30px;font-size:16px">🔥</div><div style="position:absolute;top:20px;right:60px;font-size:16px">🔥</div><div style="position:absolute;top:20px;right:90px;font-size:16px">🔥</div></div><div style="position:absolute;bottom:8px;left:12px;font-size:8px;color:#666">pygame · Arrow keys to move · Space to shoot</div></div>',
+}
 function localPreview(id) {
+  if (G.I18N.getLang() === 'en' && LOCAL_PREVIEW_EN[id]) return LOCAL_PREVIEW_EN[id]
   return LOCAL_PREVIEW[id] || ''
 }
 
 function tplUrl(x) {
-  let u = x.html_url || ''
+  let u = x.html_url || x.web_url || ''
   if (!u && x.source_repo) {
     u =
-      'https://' +
-      ((typeof window.platformHost === 'function' && window.platformHost(x.source_platform)) || 'gitcode.com') +
-      '/' + x.source_repo
+      (typeof window.platformRepoUrl === 'function' &&
+        window.platformRepoUrl(x.source_platform, x.source_repo)) ||
+      ''
   } else if (!u && x.source === 'local') {
     u = 'https://gitcode.com/grape-dev/grape-template/tree/main/' + (x.id || '')
   }
@@ -634,10 +653,10 @@ function openCreate(tp) {
   G.API.get('/project-templates/' + encodeURIComponent(tp.id) + '/readme')
     .then((data) => {
       const c = (data.content || '').trim()
-      modal.readme = c || '该模板暂无文档'
+      modal.readme = c || t('templates.readme_empty')
     })
     .catch(() => {
-      modal.readme = '文档加载失败'
+      modal.readme = t('templates.readme_failed')
     })
   if (!localPreview(tp.id)) {
     G.API.get('/project-templates/' + encodeURIComponent(tp.id) + '/preview')
@@ -743,7 +762,8 @@ function doCreate() {
         '/project-templates/create',
         { template_id: tp.id, repo_name: repoName, provider, owner: (modal.space || '').trim(),
           private: !!modal.private },
-        300000
+        // 五源注释：1.来源=模板创建 API 超时 2.约束=后端 git push + hook 触发可达数分钟 3.影响=创建超时后用户重试 4.回退=无env覆盖 5.定案=<undecided: 需实测模板创建 p99>
+        Number(import.meta.env.VITE_TEMPLATE_CREATE_TIMEOUT_MS) || null  // null=无超时 // <undecided: pending-values>
       )
         .then((r) => {
           stopProgressTimer()
@@ -813,7 +833,7 @@ function forkOne() {
   const steps = [
     { pct: 15, text: tOr('templates.progress_forking', '正在 Fork 仓库...') },
     { pct: 50, text: tOr('templates.progress_hosting', '正在配置仓库托管...') },
-    { pct: 80, text: tOr('templates.progress_applying_scene', '正在应用开发场景...') },
+    { pct: 80, text: tOr('templates.progress_applying_scene', '正在应用 Loop...') },
   ]
   let step = 0
   if (forkTimer) clearInterval(forkTimer)
@@ -826,7 +846,8 @@ function forkOne() {
   }, 6000)
   forkModal.progress.pct = 15
   forkModal.progress.text = steps[0].text
-  G.API.post('/project-templates/fork', { template_id: tp.id }, 300000)
+  // 五源注释：1.来源=模板 fork API 超时 2.约束=后端 git fork + push 可达数分钟 3.影响=fork 超时后用户重试 4.回退=无env覆盖 5.定案=<undecided: 需实测 fork p99>
+  G.API.post('/project-templates/fork', { template_id: tp.id }, Number(import.meta.env.VITE_TEMPLATE_FORK_TIMEOUT_MS) || null)  // null=无超时 // <undecided: pending-values>
     .then((r) => {
       if (forkTimer) clearInterval(forkTimer)
       forkModal.progress.pct = 100
@@ -1292,20 +1313,6 @@ select.tv-field-input {
 .tv-help:hover {
   border-color: var(--a);
   color: var(--a);
-}
-.tv-modal-foot .bt {
-  border-radius: 980px;
-  height: 34px;
-  box-sizing: border-box;
-  padding: 0 18px;
-  line-height: 32px;
-  font-size: 13px;
-  font-weight: 500;
-  letter-spacing: -0.01em;
-  transition:
-    transform 0.12s ease,
-    background 0.18s,
-    border-color 0.18s;
 }
 .tv-modal-foot .bt:active {
   transform: scale(0.98);

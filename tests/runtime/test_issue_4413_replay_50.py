@@ -1,16 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #4413 S7：本小时 50 个失败请求的等价载荷回放（离线等价回放）。
-
-事故形态（2026-11-25 17:31–18:03 CST，4 台主控）：
-  - 25 次技能上传（web）502、15 次技能 by-id update 502、10 次附件预上传 403→500；
-  - 52 次技能门禁阻断 `no readable obs object`（存储故障被说成缺包）。
-
-回放口径：用与现场等价的 **对象键形状 + 写入/读取序列** 逐条重放，断言
-  1. 50/50 条都产出可诊断字段（op/status/kind/errorCode/requestId 齐全，且 ERROR 日志可检索）；
-  2. 50/50 条都计入 `grape_obs_op_failures_total{kind="denied"}`（可告警）；
-  3. 附件路径（10 条）的 StorageError 带同一套字段（500 的日志/指标侧可定位）；
-  4. 技能路径（25 条）门禁文案为「OBS 访问失败（非缺包）」，**0 条**出现 re-upload。
-"""
 import logging
 import os
 import sys
@@ -21,21 +8,20 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "test_sessions.db"))
 os.environ.setdefault("OBS_PREFIX", "grape/test")
 
-import pytest  # noqa: E402
-from prometheus_client import CollectorRegistry  # noqa: E402
+import pytest
+from prometheus_client import CollectorRegistry
 
-from src.domains.runtime.engine.service import verify_skill_materializable  # noqa: E402
-from src.domains.runtime.storage import StorageError  # noqa: E402
-import src.domains.runtime.storage.obs as obs_mod  # noqa: E402
-import src.kernel.obs_metrics as obs_metrics  # noqa: E402
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.domains.runtime.engine.service import verify_skill_materializable
+from src.domains.runtime.storage import StorageError
+import src.domains.runtime.storage.obs as obs_mod
+import src.kernel.obs_metrics as obs_metrics
+from src.kernel.session_manager import db, db_lock
 
 LOGGER = "devops-bot"
 SUFFIX = uuid.uuid4().hex[:6]
 
 
 def _build_payloads() -> list[dict]:
-    """50 条等价载荷：25 技能上传 + 15 by-id update + 10 附件预上传。"""
     items: list[dict] = []
     for i in range(25):
         name = f"rpl4413u{i}-{SUFFIX}"
@@ -82,7 +68,6 @@ class DeniedClient:
 
 
 class DeniedStorage:
-    """门禁/附件路径用的后端替身（403 denied，字段与 ObsStorage 同形）。"""
 
     def __init__(self, request_id="rid-gate-replay"):
         self.request_id = request_id
@@ -106,7 +91,6 @@ class DeniedStorage:
 
 @pytest.fixture
 def metric_registry(monkeypatch):
-    """注册一个独立 registry，回放期间可精确读计数。"""
     reg = CollectorRegistry()
     monkeypatch.setattr(obs_metrics, "_INSTALLS", [])
     obs_metrics.install(reg)
@@ -123,7 +107,6 @@ def _obs_storage(monkeypatch, request_id):
 
 
 def test_replay_50_write_failures_are_diagnosable(metric_registry, caplog, monkeypatch):
-    """50/50 条：结构化 ERROR + 完整字段 + 指标计数。"""
     assert len(PAYLOADS) == 50
     caplog.set_level(logging.DEBUG, logger=LOGGER)
     diagnosable = 0
@@ -134,7 +117,6 @@ def test_replay_50_write_failures_are_diagnosable(metric_registry, caplog, monke
         with pytest.raises(StorageError) as ei:
             storage.save_bytes(item["key"], b"zip-bytes")
         err = ei.value
-        # 4 要素齐全 + 分档（现场形态 = 403 denied）
         assert err.op == item["op"] and err.status == 403
         assert err.kind == "denied" and err.error_code == "AccessDenied"
         assert err.request_id == request_id
@@ -145,13 +127,11 @@ def test_replay_50_write_failures_are_diagnosable(metric_registry, caplog, monke
             reupload_mentions += 1
     assert diagnosable == 50
     assert reupload_mentions == 0
-    # ERROR 日志逐条可检索（抽样校验首/末条，避免逐条字符串拼接噪声）
     lines = [r.getMessage() for r in caplog.records
              if r.levelno == logging.ERROR and "obs_op_failed" in r.getMessage()]
     assert len(lines) == 50, f"expect 50 obs_op_failed ERROR lines, got {len(lines)}"
     assert "op=put" in lines[0] and "status=403" in lines[0]
     assert "requestId=rid-att" in lines[-1]
-    # 指标：50 次 denied 全部计入（可告警）
     assert metric_registry.get_sample_value(
         obs_metrics.FAILURES_METRIC,
         {"op": "put", "status": "403", "kind": "denied"}) == 50.0
@@ -160,7 +140,6 @@ def test_replay_50_write_failures_are_diagnosable(metric_registry, caplog, monke
 
 
 def test_replay_attachment_paths_carry_diagnostics(monkeypatch):
-    """附件预上传路径（10 条）：StorageError 带同一套字段（500 的日志/指标侧可定位）。"""
     import src.domains.runtime.storage as storage_mod
     from src.domains.runtime.issues_center import _attach_save
 
@@ -177,7 +156,6 @@ def test_replay_attachment_paths_carry_diagnostics(monkeypatch):
 
 
 def test_replay_skill_gate_never_says_reupload(monkeypatch):
-    """技能路径（25 条）：门禁在 OBS 403 时输出「OBS 访问失败（非缺包）」，0 条 re-upload。"""
     import src.domains.runtime.storage as storage_mod
 
     uploads = [p for p in PAYLOADS if p["kind"] == "skill_upload"]

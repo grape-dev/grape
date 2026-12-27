@@ -1,9 +1,3 @@
-"""P0-2：tko_ 治理动作默认拒绝（架构评审 deny 表）。
-
-策略是「所有 mutating 默认 403，只 allowlist 建 PR/建 issue/评论」；本文件同时锁：
-1. 纯策略矩阵（防止后续新增 mutating 路由被漏放行）；
-2. 端点级 403（确认 router 依赖真的挂上了，而不是只测函数）。
-"""
 import os
 import sys
 
@@ -55,7 +49,6 @@ _SESSION_USER = {
     ("PATCH", "/api/git-repo/example-user/demo/milestones/1"),
 ])
 def test_takeover_governance_mutations_denied(method, path):
-    # takeover token 只登记了「建 PR/评论」；治理写动作在 tko_ 上继续默认拒绝。
     assert gra._takeover_mutation_allowed(method, path, dict(_TAKEOVER_USER)) is False
 
 
@@ -79,7 +72,6 @@ def test_takeover_work_mutations_allowed(method, path):
     ("PATCH", "/api/git-repo/example-user/demo/pulls/1"),
 ])
 def test_session_token_governance_actions_allowed_by_scope(method, path):
-    """tk_ 登记了这些动作，端点侧再绑目标/门禁或字段白名单（Issue #6025 pulls update）。"""
     assert gra._takeover_mutation_allowed(method, path, dict(_SESSION_USER)) is True
 
 
@@ -135,7 +127,6 @@ def test_non_takeover_is_not_blocked_by_governance_guard():
     app.dependency_overrides[gra.get_current_user_or_api_key] = lambda: {
         "id": "u-jwt", "auth_type": "jwt", "username": "demo"}
     app.dependency_overrides[gra._provider] = lambda: "gitcode"
-    # 只验证 guard 不因 auth_type=jwt 拒绝；端点本身的凭据/上游错误不在本用例范围。
     from starlette.requests import Request
     req = Request({"type": "http", "method": "PUT",
                    "path": "/api/git-repo/example-user/demo/pulls/1/merge",
@@ -145,7 +136,6 @@ def test_non_takeover_is_not_blocked_by_governance_guard():
 
 
 def test_session_token_merge_endpoint_denies_self_merge(monkeypatch):
-    """放行后的关键约束：同一任务不得合并自己创建的 PR（禁止自审自合）。"""
     app.dependency_overrides[gra.get_current_user_or_api_key] = lambda: dict(_SESSION_USER)
     app.dependency_overrides[gra._provider] = lambda: "gitcode"
     monkeypatch.setattr(gra, "_repo_token", lambda *a, **k: "BOT")
@@ -174,7 +164,6 @@ def test_session_token_work_mutations_are_allowed(monkeypatch):
 
 
 def test_session_token_delete_comment_is_still_denied(monkeypatch):
-    """不可逆动作（删评论/清 artifacts）对 agent 仍默认拒绝。"""
     calls = []
     monkeypatch.setattr(gra, "_audit_takeover_write", lambda *a: calls.append(a[2]))
     with pytest.raises(HTTPException) as ei:
@@ -187,7 +176,6 @@ def test_session_token_delete_comment_is_still_denied(monkeypatch):
 
 
 def test_user_merge_resolves_user_token(monkeypatch):
-    """人合入通道：USER_SCOPE 用本人 token，不回落 bot token。"""
     monkeypatch.setattr(
         "src.domains.runtime.vcs.providers.gitcode.user_token",
         lambda username, user_id: "USER_TOKEN_1",
@@ -201,7 +189,6 @@ def test_user_merge_resolves_user_token(monkeypatch):
 
 
 def test_takeover_git_uses_user_token_not_bot(monkeypatch):
-    """S-3：tko_ 的 Git 传输用本人 token，bot PAT 不参与。"""
     monkeypatch.setattr(gra, "_tk_session_status", lambda _sid: "active")
     monkeypatch.setattr(
         "src.domains.runtime.vcs.providers.gitcode.user_token",
@@ -227,7 +214,6 @@ def test_takeover_without_user_token_fails_closed(monkeypatch):
     assert ei.value.detail["error_code"] == "TAKEOVER_USER_TOKEN_REQUIRED"
 
 def test_worker_session_prefers_bot_token(monkeypatch):
-    """回退后行为：自主 worker 会话先用 bot PAT（含审计），不先取本人 token。"""
     monkeypatch.setattr(
         "src.domains.runtime.vcs.providers.gitcode.bot_token",
         lambda *_a, **_k: "BOT_TOKEN_1",
@@ -241,7 +227,6 @@ def test_worker_session_prefers_bot_token(monkeypatch):
 
 
 def test_worker_session_falls_back_to_user_token_without_bot(monkeypatch):
-    """回退后行为：bot PAT 取不到时才回落到任务用户本人 token，不 fail-closed。"""
     monkeypatch.setattr(
         "src.domains.runtime.vcs.providers.gitcode.bot_token",
         lambda *_a, **_k: "",

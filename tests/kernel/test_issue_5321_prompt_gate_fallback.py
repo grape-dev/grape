@@ -1,8 +1,3 @@
-"""Issue #5321 / #5409：QA 审查 prompt 不再携带门禁段。
-
-双轨审查只做静态合规与坏味道判定，门禁由场景/CI 独立承担；prompt 里因此
-不再出现门禁命令、复跑要求或 gate 记录格式。
-"""
 from __future__ import annotations
 
 
@@ -27,7 +22,7 @@ def _prompt():
 
 def test_prompt_has_no_gate_section():
     prompt = _prompt()
-    assert "## 被审 PR head（一致性锚点）" in prompt
+    assert "## Reviewed PR head (consistency anchor)" in prompt
     assert "## PR 审查门禁" not in prompt
     assert "gate_source:" not in prompt
     assert "在该 head 上复跑" not in prompt

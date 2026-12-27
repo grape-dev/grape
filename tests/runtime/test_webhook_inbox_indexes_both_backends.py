@@ -1,9 +1,3 @@
-"""收件箱索引必须在两个后端都真的建出来（评审 B1）。
-
-回归背景：索引 SQL 曾只按 MySQL 写（information_schema 探查 + created_at(20) 前缀），
-SQLite 下两句都执行不了、异常被降级成 warning，于是单库/SQLite 环境索引永久缺失，
-purge 与排障仍全表扫描。
-"""
 from __future__ import annotations
 
 import os
@@ -60,7 +54,6 @@ def test_sqlite_index_columns_are_as_declared(sqlite_db):
 
 
 def test_mysql_declaration_keeps_prefix_index():
-    """MySQL 侧仍要带前缀长度（TEXT 列），不能因修 SQLite 而退化。"""
     from src.domains.runtime.schema_ddl import _WEBHOOK_INBOX_INDEXES
 
     by_name = {row[1]: row for row in _WEBHOOK_INBOX_INDEXES}

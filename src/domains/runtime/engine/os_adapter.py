@@ -3,6 +3,7 @@ import sys
 import shutil
 import platform
 import logging
+import ntpath as _ntpath
 import re as _re
 
 
@@ -16,37 +17,44 @@ def is_windows() -> bool:
     return _IS_WINDOWS
 
 
+def platform_type() -> str:
+    if _IS_WINDOWS:
+        return "windows"
+    raw = (sys.platform or "").lower()
+    if raw.startswith("win"):
+        return "windows"
+    if raw.startswith("darwin"):
+        return "darwin"
+    if raw.startswith("linux"):
+        return "linux"
+    return raw or "unknown"
+
+
 def home_dir() -> str:
     return os.path.expanduser("~")
 
 
 def install_dir() -> str:
-    """安装根的公开入口：agent/cloud 状态路径等消费方一律经此取值。"""
     return _resolve_install_dir()
 
 
 def _resolve_install_dir() -> str:
-    """本进程所在 worker 安装目录：RUNTIME_INSTALL_DIR > 模块路径回推。"""
     explicit = (os.environ.get("RUNTIME_INSTALL_DIR") or "").strip()
     if explicit:
-        # 与写侧 realpath 口径对齐：相对路径按进程 cwd 解析为绝对路径
         return os.path.abspath(os.path.normpath(explicit))
     root = os.path.dirname(os.path.abspath(__file__))
-    # engine/ → runtime/ → domains/ → src/ → 安装根
     for _ in range(4):
         root = os.path.dirname(root)
     return os.path.normpath(root)
 
 
 def _legacy_default_root_install() -> str:
-    """root 模式的默认安装目录（与 install-worker.sh 同口径，跨平台）。"""
     if _IS_WINDOWS:
         return os.path.join(home_dir(), "grape")
     return "/opt/grape"
 
 
 def _is_root_execution() -> bool:
-    """root 执行形态（与写侧 install-worker.sh 的 ROOT_MODE 同口径，可注入测试）。"""
     if _IS_WINDOWS:
         return False
     if os.environ.get("RUNTIME_ROOT_MODE") == "1":
@@ -58,13 +66,6 @@ def _is_root_execution() -> bool:
 
 
 def _is_legacy_default_install(install_dir: str) -> bool:
-    """是否落在共享配置时代的默认安装目录（与写侧 ROOT_MODE 二选一同口径）。
-
-    按执行形态取单一默认目录：root 只认 /opt/grape、非 root 只认 $HOME/grape
-    （写侧 install-worker.sh 的 ROOT_MODE 判定同构）。跨形态指向（root +
-    ~/grape、非 root + /opt/grape）判为自定义目录——与写侧一致：root 安装
-    器指向 ~/grape 时 CFG_DIR 也落 <install>/etc，读侧不得读写分叉。
-    """
     d = os.path.normpath(install_dir)
     if _is_root_execution():
         return d == _legacy_default_root_install()
@@ -72,15 +73,6 @@ def _is_legacy_default_install(install_dir: str) -> bool:
 
 
 def config_dir() -> str:
-    """grape 配置目录。
-
-    显式 override（GRAPE_WORKER_CONFIG_DIR，专有键——仓内 GRAPE_CONFIG_DIR
-    已有 CLI 契约缓存 / devbox configs 根 / 仓库根三种既有语义消费者，
-    不得复用同名键）优先。实例口径（与 install-worker.sh
-    写侧同判据）：默认目录安装沿用 ~/.grape / /etc/grape；自定义 --dir
-    安装 → <install>/etc（要求安装根带 VERSION——与写侧安装包布局一致，
-    缺失时告警回落 ~/.grape）。
-    """
     override = (os.environ.get("GRAPE_WORKER_CONFIG_DIR") or "").strip()
     if override:
         return override
@@ -89,8 +81,6 @@ def config_dir() -> str:
         root_mode = _is_root_execution()
         if not _is_legacy_default_install(install_dir):
             if not os.path.isfile(os.path.join(install_dir, "VERSION")):
-                # 无 VERSION 的非默认目录 = 源码裸跑/异常包（非安装形态）：
-                # root 与否都回落家目录，不读写其它实例的共享路径。
                 _log.warning(
                     "install dir %s has no VERSION; config dir falls back to "
                     "the shared path (worker process and install script must "
@@ -99,7 +89,6 @@ def config_dir() -> str:
             else:
                 return os.path.join(install_dir, "etc")
         elif root_mode:
-            # Windows 无 root 模式（ps1 与本判据都以家目录 grape 作默认目录）
             return os.path.join(home_dir(), ".grape") if _IS_WINDOWS else "/etc/grape"
     except OSError as _e:
         _log.warning("config dir resolution failed (%s); falling back to %s",
@@ -195,8 +184,6 @@ def is_shell_wrapper(cli_path: str) -> bool:
 
 
 _ENGINE_WINDOWS_PATHS: dict[str, list[str]] = {
-    # issue #351: exe 候选排在 cmd 之前（cmd 壳会截断多行提示词），
-    # cmd 保留作旧环境兼容兜底（调用方 WARN 告警）。
     "opencode": [
         os.path.join(os.environ.get("LOCALAPPDATA", ""), "npm", "opencode.exe"),
         os.path.join(os.environ.get("APPDATA", ""), "npm", "opencode.exe"),
@@ -230,13 +217,6 @@ _ENGINE_WINDOWS_PATHS: dict[str, list[str]] = {
         os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "cursor", "cursor.exe"),
         os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "cursor", "cursor.cmd"),
     ],
-    # aishell-dsh（2026-11-06 二期 Windows 对接）：AI Shell 桌面安装的 CLI 启动器。
-    # exe 形态不存在——AI Shell.exe 是 Electron 外壳，aishell CLI 唯一入口是
-    # resources/runtime/cli/bin/aishell.cmd（ELECTRON_RUN_AS_NODE=1 + DSH_HOME=
-    # %USERPROFILE%\.aishell 钉死，对齐 Linux 启动器）。.cmd 不命中 issue #351 的
-    # 多行截断雷：ACP 模式 argv 只有 ["acp"]，prompt 走 stdin 不经 cmd 壳。
-    # 桌面端 command-path.ps1 有把该目录发布进用户 PATH 的机制，但 grape 发现链
-    # 不依赖它（未启动过桌面的机器 PATH 无此项），故落兜底路径。
     "aishell": [
         os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "AI Shell",
                      "resources", "runtime", "cli", "bin", "aishell.cmd"),
@@ -276,6 +256,37 @@ def _windows_registry_install_dirs(display_name_prefix: str) -> list[str]:
     return dirs
 
 
+def _dedupe_paths(paths) -> list[str]:
+    out: list[str] = []
+    seen: set = set()
+    for p in paths:
+        if not p or p in seen:
+            continue
+        seen.add(p)
+        out.append(p)
+    return out
+
+
+_NPM_PREFIX_CACHE: dict = {}
+
+
+def _npm_global_bin_dirs() -> list[str]:
+    prefix = (os.environ.get("npm_config_prefix")
+              or os.environ.get("NPM_CONFIG_PREFIX") or "").strip()
+    if not prefix:
+        if "prefix" in _NPM_PREFIX_CACHE:
+            prefix = _NPM_PREFIX_CACHE["prefix"]
+        else:
+            import subprocess as _sp
+            try:
+                r = _sp.run(["npm", "prefix", "-g"], capture_output=True, text=True, timeout=5)
+                prefix = (r.stdout or "").strip() if r.returncode == 0 else ""
+            except Exception:
+                prefix = ""
+            _NPM_PREFIX_CACHE["prefix"] = prefix
+    return [os.path.join(prefix, "bin")] if prefix else []
+
+
 def engine_search_paths(engine_name: str) -> list[str]:
     name = (engine_name or "").strip().lower()
     if _IS_WINDOWS:
@@ -283,25 +294,53 @@ def engine_search_paths(engine_name: str) -> list[str]:
         if name == "aishell":
             for loc in _windows_registry_install_dirs("AI Shell"):
                 paths.append(os.path.join(loc, "resources", "runtime", "cli", "bin", "aishell.cmd"))
-        seen: set = set()
-        return [p for p in paths if not (p in seen or seen.add(p))]
+        return _dedupe_paths(paths)
     cli = name
     if not cli:
         return []
-    candidates = [os.path.join(os.path.expanduser("~"), ".local", "bin", cli)]
-    # Issue #471-C2(ACP)：codearts 双版本安装位兜底——外部版 26.x 与内部版 2.x
-    # 都不走系统包管理器，PATH 未必含其安装目录（普通 worker systemd 环境实证）。
-    # 内部版 runtime 包标准解包位 ~/runtime/codearts/installers/bin/（8090 形态）
-    # 与华为包通用安装位 ~/.codeartsdoer/installers/（沙箱同路径）。两版本
-    # 的防伪由 discover 层 codearts_acp_capable 行为探测负责（acp --help 是否
-    # not supported），本函数只管"找到可执行文件"，不做版本判定。
+    home = os.path.expanduser("~")
+    candidates = [
+        os.path.join(home, ".local", "bin", cli),
+        os.path.join("/usr/local/bin", cli),
+        os.path.join(home, ".npm-global", "bin", cli),
+        os.path.join(home, ".bun", "bin", cli),
+    ]
+    candidates.extend(os.path.join(d, cli) for d in _npm_global_bin_dirs())
+    if os.geteuid() == 0:
+        candidates.append(os.path.join(os.path.expanduser("~root"), ".bun", "bin", cli))
     if cli == "codearts":
         home = os.path.expanduser("~")
         candidates.append(os.path.join(home, "runtime", "codearts",
                                       "installers", "bin", "codearts"))
         candidates.append(os.path.join(home, ".codeartsdoer", "installers",
                                        "codearts"))
-    return candidates
+    return _dedupe_paths(candidates)
+
+
+def _codearts_desktop_install_dirs() -> list[str]:
+    if not _IS_WINDOWS:
+        return []
+    dirs: list[str] = []
+    local = os.environ.get("LOCALAPPDATA", "")
+    program_files = os.environ.get("PROGRAMFILES", "")
+    if local:
+        dirs.append(os.path.join(local, "Programs", "codearts"))
+    if program_files:
+        dirs.append(os.path.join(program_files, "codearts"))
+    return dirs
+
+
+def is_gui_desktop_host(cli_name: str, cli_path: str) -> bool:
+    if not cli_path or (cli_name or "").strip().lower() != "codearts":
+        return False
+    if os.path.normcase(os.path.basename(cli_path)) != "codearts.exe":
+        return False
+    target = os.path.normcase(os.path.abspath(cli_path))
+    return any(
+        target == os.path.normcase(os.path.abspath(
+            os.path.join(d, "codearts.exe")))
+        for d in _codearts_desktop_install_dirs()
+    )
 
 
 def find_cli_candidates(cli_name: str) -> list[str]:
@@ -312,7 +351,8 @@ def find_cli_candidates(cli_name: str) -> list[str]:
     for path in engine_search_paths(cli_name):
         if path and os.path.isfile(path) and path not in candidates:
             candidates.append(path)
-    return candidates
+    return [p for p in candidates
+            if not is_gui_desktop_host(cli_name, p)]
 
 
 def find_cli(cli_name: str) -> str:
@@ -327,18 +367,8 @@ def engine_skill_dirs(engine_name: str) -> list[str]:
         "hermes": [os.path.join(home, ".hermes", "skills")],
         "opencode": [os.path.join(home, ".config", "opencode", "skills")],
         "codearts": [os.path.join(home, ".codeartsdoer", "cli-data", "system", "skills")],
-        # hwcloud(AIShell) 双路径：~/.agents/skills 是 openagent 原生全局 skill 根
-        # （acp/server.go:1846 约定，agent 任务执行时实际读取），~/.hwcloud/skills 为
-        # grape 侧自定义。多路径列表天然支持——另可用 RUNTIME_EXTRA_SKILL_DIRS
-        # env（冒号分隔）追加任意目录，扫描时合并进所有引擎。
         "hwcloud": [os.path.join(home, ".agents", "skills"),
                     os.path.join(home, ".hwcloud", "skills")],
-        # dsh(DeepSeek Harness)：用户级 skill 根为 <dshHome>/skills（默认 ~/.dsh/skills）。
-        # 依据 dsh-skill-filesystem/lib/index.js:roots() —— 它扫三处：
-        #   project-dsh  <projectRoot>/.dsh/skills      （项目级，随任务工作区走）
-        #   project-agents <projectRoot>/.agents/skills
-        #   user-dsh     <dshHome>/skills               （← 平台投送落点，本行即此）
-        # 另有 customSkillDirs 可配置，但平台按现有约定只投 user 级。
         "dsh": [os.path.join(home, ".dsh", "skills")],
         "atomcode": [os.path.join(os.path.expanduser(os.environ.get("ATOMCODE_HOME") or "~/.atomcode"), "skills")],
     }
@@ -414,10 +444,142 @@ def hostname() -> str:
     return platform.node() or "host"
 
 
+_WIN_DRIVE_RE = _re.compile(r"^[A-Za-z]:(?:[\\/]|$)")
+_WIN32_MAX_PATH_CHARS = 32768
+_MSYS_TMP_PREFIX = "/tmp"
+
+
+def _looks_like_windows_path(text: str) -> bool:
+    if not text:
+        return False
+    return bool(_WIN_DRIVE_RE.match(text)) or text.startswith("\\\\") or text.startswith("//")
+
+
+def _convert_msys_drive_path(text: str) -> str:
+    if not text:
+        return ""
+    for pattern in (r"^/cygdrive/([A-Za-z])(?:/(.*))?$",
+                    r"^/mnt/([A-Za-z])(?:/(.*))?$",
+                    r"^/([A-Za-z])(?:/(.*))?$"):
+        m = _re.match(pattern, text)
+        if not m:
+            continue
+        drive = m.group(1).upper() + ":\\"
+        rest = (m.group(2) or "").replace("/", "\\")
+        if not rest:
+            return drive
+        return _ntpath.normpath(_ntpath.join(drive, *[p for p in rest.split("\\") if p]))
+    return ""
+
+
+def _win32_temp_path() -> str:
+    if sys.platform != "win32":
+        return ""
+    try:
+        import ctypes
+    except ImportError as exc:
+        _log.warning("os_adapter: ctypes unavailable, GetTempPathW skipped: %s", exc)
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(_WIN32_MAX_PATH_CHARS)
+        n = ctypes.windll.kernel32.GetTempPathW(len(buf), buf)
+    except (AttributeError, OSError) as exc:
+        _log.warning("os_adapter: GetTempPathW failed (%s); falling back to env temp roots", exc)
+        return ""
+    cand = (buf.value or "").strip()
+    if not n or not cand:
+        _log.debug("os_adapter: GetTempPathW returned no path (rc=%s, value=%r)", n, cand)
+        return ""
+    if _looks_like_windows_path(cand):
+        return _ntpath.normpath(cand.replace("/", "\\"))
+    return _convert_msys_drive_path(cand)
+
+
+def _env_temp_root(key: str, suffix: tuple[str, ...] = ()) -> str:
+    val = (os.environ.get(key) or "").strip()
+    if not val:
+        return ""
+    native = val.replace("/", "\\") if _looks_like_windows_path(val) else _convert_msys_drive_path(val)
+    if not native:
+        return ""
+    return _ntpath.normpath(_ntpath.join(native, *suffix))
+
+
+def _windows_temp_root() -> str:
+    native = _win32_temp_path()
+    if native:
+        return native
+    for key, suffix in (("TEMP", ()), ("TMP", ()),
+                        ("LOCALAPPDATA", ("Temp",)),
+                        ("USERPROFILE", ("AppData", "Local", "Temp"))):
+        root = _env_temp_root(key, suffix)
+        if root:
+            return root
+    return "C:\\Temp"
+
+
+def normalize_windows_path(path: str) -> str:
+    if not path or not _IS_WINDOWS:
+        return path
+    text = str(path).strip()
+    if not text:
+        return text
+    if text.startswith("\\\\?\\") or text.startswith("\\\\.\\"):
+        return _ntpath.normpath(text)
+    if _looks_like_windows_path(text):
+        return _ntpath.normpath(text.replace("/", "\\"))
+    conv = _convert_msys_drive_path(text)
+    if conv:
+        return conv
+    low = text.lower()
+    if low == "/tmp" or low.startswith("/tmp/") or low.startswith("/tmp\\"):
+        root = _windows_temp_root()
+        suffix = text[len(_MSYS_TMP_PREFIX):].lstrip("/\\")
+        if not suffix:
+            return _ntpath.normpath(root)
+        parts = [p for p in suffix.replace("\\", "/").split("/") if p]
+        return _ntpath.normpath(_ntpath.join(root, *parts))
+    return text
+
+
+def normalize_temp_path(path: str) -> str:
+    return normalize_windows_path(path)
+
+
+def to_msys_path(path: str) -> str:
+    if not path or not _IS_WINDOWS:
+        return path
+    norm = normalize_windows_path(path)
+    m = _re.match(r"^([A-Za-z]):(?:[\\/](.*))?$", norm)
+    if m:
+        rest = (m.group(2) or "").replace("\\", "/").strip("/")
+        return "/%s%s" % (m.group(1).lower(), "/" + rest if rest else "")
+    if norm.startswith("\\\\"):
+        return "//" + norm.lstrip("\\").replace("\\", "/")
+    return norm.replace("\\", "/")
+
+
 def temp_dir() -> str:
     if _IS_WINDOWS:
-        return os.environ.get("TEMP", os.environ.get("TMP", "."))
+        return _windows_temp_root()
     return os.environ.get("TMPDIR", "/tmp")
+
+
+def dir_writable(path: str, *, create: bool = False, mode: int = 0o700) -> bool:
+    if not path:
+        return False
+    try:
+        if create:
+            os.makedirs(path, mode=mode, exist_ok=True)
+        if not os.path.isdir(path):
+            return False
+        probe = os.path.join(path, ".grape-write-probe-%s" % os.getpid())
+        with open(probe, "w", encoding="utf-8") as fh:
+            fh.write("ok")
+        os.remove(probe)
+        return True
+    except Exception:
+        return False
 
 
 def proc_cwd(pid: int) -> str | None:
@@ -429,29 +591,386 @@ def proc_cwd(pid: int) -> str | None:
         return None
 
 
-def kill_process_tree(pid: int, force: bool = False) -> bool:
-    if _IS_WINDOWS:
-        import subprocess as _sp
-        try:
-            flags = ["/T"]
-            if force:
-                flags.append("/F")
-            result = _sp.run(["taskkill"] + flags + ["/PID", str(pid)],
-                             capture_output=True, timeout=10)
-            return result.returncode == 0
-        except Exception:
-            return False
-    import signal as _sig
+
+
+def _env_float(name: str, default: float, *, minimum: float = 0.0) -> float:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
     try:
-        pgid = os.getpgid(pid)
-        sig = _sig.SIGKILL if force else _sig.SIGTERM
-        os.killpg(pgid, sig)
+        value = float(raw)
+    except (TypeError, ValueError):
+        _log.warning(f"os_adapter: invalid {name}={raw!r}, falling back to {default}")
+        return default
+    if value < minimum:
+        _log.warning(f"os_adapter: {name}={raw!r} below minimum {minimum}, "
+                     f"falling back to {default}")
+        return default
+    return value
+
+
+TERM_GRACE_SECONDS = _env_float("PROCESS_TERM_GRACE_SECONDS", 5.0, minimum=0.1)
+
+_TASK_CMDLINE_MARKERS = (
+    "node", "npm", "npx", "pnpm", "yarn", "vite", "jest", "vitest",
+    "pytest", "python", "opencode", "atomcode", "hermes", "codex",
+    "codearts", "dsh", "server.js",
+)
+_TASK_CMDLINE_RE = _re.compile(
+    r"(?<![A-Za-z0-9_])(?:%s)(?![A-Za-z_])"
+    % "|".join(_re.escape(m) for m in _TASK_CMDLINE_MARKERS))
+
+_STATE_FIELD, _PPID_FIELD, _PGID_FIELD, _SESSION_FIELD = 0, 1, 2, 3
+_STARTTIME_FIELD = 19
+_STAT_TAIL_MIN_FIELDS = _STARTTIME_FIELD + 1
+
+_DELETED_SUFFIX = " (deleted)"
+
+
+def dir_within(path: str, root: str) -> bool:
+    def _norm(raw) -> str:
+        text = str(raw or "")
+        if text.endswith(_DELETED_SUFFIX):
+            text = text[:-len(_DELETED_SUFFIX)]
+        return os.path.realpath(text).rstrip(os.sep) if text else ""
+
+    real_root, real = _norm(root), _norm(path)
+    if not real_root or not real:
+        return False
+    return real == real_root or real.startswith(real_root + os.sep)
+
+
+def _proc_stat_tail(pid: int) -> list | None:
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            raw = f.read()
+        return raw[raw.rindex(b")") + 2:].decode("utf-8", "replace").split()
+    except Exception:
+        return None
+
+
+def parse_proc_stat(raw: str) -> "tuple[int, int, int, int] | None":
+    try:
+        head, tail = raw.rsplit(")", 1)
+        pid = int(head.split("(", 1)[0].strip())
+        fields = tail.split()
+        return pid, int(fields[1]), int(fields[2]), int(fields[3])
+    except Exception:
+        return None
+
+
+def proc_stat_info(pid: int) -> "tuple[int, int, int, int] | None":
+    if _IS_WINDOWS or not os.path.isdir("/proc"):
+        return None
+    try:
+        with open(f"/proc/{int(pid)}/stat", "rb") as f:
+            return parse_proc_stat(f.read().decode("utf-8", "replace"))
+    except Exception:
+        return None
+
+
+def proc_ppid(pid: int) -> int:
+    tail = _proc_stat_tail(pid)
+    try:
+        return int(tail[_PPID_FIELD]) if tail else 0
+    except Exception:
+        return 0
+
+
+def proc_session(pid: int) -> int | None:
+    info = proc_stat_info(pid)
+    return info[3] if info else None
+
+
+def proc_pgrp(pid: int) -> int | None:
+    info = proc_stat_info(pid)
+    return info[2] if info else None
+
+
+def proc_pgid(pid: int) -> int | None:
+    try:
+        return os.getpgid(pid) if not _IS_WINDOWS else None
+    except Exception:
+        tail = _proc_stat_tail(pid)
+        try:
+            return int(tail[_PGID_FIELD]) if tail else None
+        except Exception:
+            return None
+
+
+def _proc_start_ticks(pid: int) -> int | None:
+    tail = _proc_stat_tail(pid)
+    try:
+        return int(tail[_STARTTIME_FIELD]) if tail and len(tail) > _STARTTIME_FIELD else None
+    except Exception:
+        return None
+
+
+def proc_alive(pid: int) -> bool:
+    if not pid or pid <= 0:
+        return False
+    tail = None if _IS_WINDOWS else _proc_stat_tail(pid)
+    if tail and tail[_STATE_FIELD] in ("Z", "X"):
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
         return True
     except Exception:
         return False
 
 
-def find_process_by_cwd(backend: str, cwd: str) -> list[int]:
+def proc_cmdline(pid: int) -> str:
+    if _IS_WINDOWS:
+        return ""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return f.read().replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+    except Exception:
+        return ""
+
+
+def ancestor_pids(pid: int, limit: int = 64) -> set:
+    seen = set()
+    cur = int(pid or 0)
+    while 0 < cur and cur not in seen and len(seen) < limit:
+        seen.add(cur)
+        cur = proc_ppid(cur)
+    return seen
+
+
+def iter_proc_pids() -> list:
+    try:
+        return [int(n) for n in os.listdir("/proc") if n.isdigit()]
+    except OSError:
+        return []
+
+
+def _live_pids() -> list:
+    return iter_proc_pids()
+
+
+def _proc_snapshot() -> list:
+    uptime = 0.0
+    hz = 0.0
+    if not _IS_WINDOWS:
+        try:
+            with open("/proc/uptime", "r") as f:
+                uptime = float(f.read().split()[0])
+            hz = float(os.sysconf("SC_CLK_TCK"))
+        except Exception:
+            uptime, hz = 0.0, 0.0
+    out = []
+    for pid in _live_pids():
+        tail = _proc_stat_tail(pid)
+        if not tail or len(tail) < _STAT_TAIL_MIN_FIELDS:
+            continue
+        try:
+            start = int(tail[_STARTTIME_FIELD])
+            age = max(0.0, uptime - start / hz) if uptime and hz else None
+            out.append({"pid": pid, "state": tail[_STATE_FIELD], "ppid": int(tail[_PPID_FIELD]),
+                        "pgid": int(tail[_PGID_FIELD]), "cwd": proc_cwd(pid),
+                        "cmdline": proc_cmdline(pid), "age": age, "start": start})
+        except Exception as e:
+            _log.debug(f"proc snapshot skip pid={pid}: {e}")
+            continue
+    return out
+
+
+def proc_snapshot() -> list:
+    return _proc_snapshot()
+
+
+def task_workspace_processes(workspace: str, exclude=None) -> dict:
+    if _IS_WINDOWS or not workspace:
+        return {}
+    skip = set(exclude or ())
+    out = {}
+    for info in _proc_snapshot():
+        pid = info["pid"]
+        if pid in skip or info["state"] in ("Z", "X") or not info["cwd"]:
+            continue
+        if not dir_within(info["cwd"], workspace):
+            continue
+        out[pid] = {k: info[k] for k in ("cwd", "cmdline", "ppid", "pgid", "age")}
+    return out
+
+
+def cmdline_has_task_marker(cmdline: str) -> bool:
+    return bool(cmdline) and bool(_TASK_CMDLINE_RE.search(cmdline.lower()))
+
+
+def escaped_process_pids(pid: int, *, workspace: str | None = None,
+                         snapshot: dict | None = None,
+                         rescan_workspace: bool = True) -> list:
+    if _IS_WINDOWS or not pid or pid <= 0:
+        return []
+    snap = snapshot or {info["pid"]: info for info in _proc_snapshot()}
+    own = snap.get(pid) or {}
+    own_pgid = own.get("pgid")
+    group_leader = bool(own_pgid) and own_pgid == pid
+    children = {}
+    for cand, info in snap.items():
+        children.setdefault(info["ppid"], []).append(cand)
+    descendants = set()
+    frontier = [pid]
+    while frontier:
+        for child in children.get(frontier.pop(), ()):
+            if child != pid and child not in descendants:
+                descendants.add(child)
+                frontier.append(child)
+    escaped = {p for p in descendants if snap.get(p, {}).get("state") not in ("Z", "X")}
+    if group_leader:
+        escaped = {p for p in escaped if snap.get(p, {}).get("pgid") != own_pgid}
+    root = workspace or own.get("cwd") or ""
+    if rescan_workspace and root:
+        mine = ancestor_pids(os.getpid())
+        for cand, info in snap.items():
+            if cand in escaped or cand == pid or cand in mine:
+                continue
+            if info.get("state") in ("Z", "X"):
+                continue
+            if group_leader and info.get("pgid") == own_pgid:
+                continue
+            if not dir_within(info.get("cwd") or "", root):
+                continue
+            ppid = info.get("ppid") or 0
+            if ppid > 1 and ppid in snap:
+                continue
+            if cmdline_has_task_marker(info.get("cmdline") or ""):
+                escaped.add(cand)
+    return sorted(escaped)
+
+
+def _signal_targets(targets, sig: int, *, group_leader: bool = False, pgid: int | None = None,
+                    snap: dict | None = None) -> tuple[set, list]:
+    sent: set = set()
+    failed: list = []
+    if group_leader and pgid is not None:
+        try:
+            os.killpg(pgid, sig)
+        except Exception as e:
+            _log.warning(f"killpg pgid={pgid} sig={sig} failed: {e}")
+        else:
+            sent.update(p for p, info in (snap or {}).items()
+                        if info.get("pgid") == pgid and info.get("state") not in ("Z", "X"))
+    for cand in targets:
+        if cand in sent:
+            continue
+        try:
+            os.kill(cand, sig)
+        except Exception as e:
+            _log.warning(f"signal pid={cand} sig={sig} failed: {e}")
+            failed.append(cand)
+        else:
+            sent.add(cand)
+    return sent, failed
+
+
+def terminate_process_tree(pid: int, force: bool = False, *,
+                           grace_seconds: float | None = None,
+                           workspace: str | None = None,
+                           snapshot: dict | None = None,
+                           rescan_workspace: bool = True) -> dict:
+    facts = {"killed": [], "escaped": [], "failed": [], "escalated": False}
+    if not pid or pid <= 0:
+        return facts
+    if _IS_WINDOWS:
+        import subprocess as _sp
+        import time as _time
+
+        def _taskkill(target: int, hard: bool) -> bool:
+            flags = ["/T", "/F"] if hard else ["/T"]
+            try:
+                return _sp.run(["taskkill"] + flags + ["/PID", str(target)],
+                               capture_output=True, timeout=10).returncode == 0
+            except Exception:
+                return False
+
+        def _alive(target: int) -> bool:
+            try:
+                out = _sp.run(["tasklist", "/FI", f"PID eq {target}", "/FO", "CSV", "/NH"],
+                              capture_output=True, text=True, timeout=10).stdout or ""
+            except Exception:
+                return True
+            return f'"{target}"' in out
+
+        if force:
+            if _taskkill(pid, True):
+                facts["killed"] = [pid]
+            else:
+                facts["failed"] = [pid]
+            return facts
+        if not _taskkill(pid, False):
+            facts["failed"] = [pid]
+            return facts
+        facts["killed"] = [pid]
+        if grace_seconds is None or grace_seconds <= 0:
+            return facts
+        deadline = _time.monotonic() + float(grace_seconds)
+        while _alive(pid) and _time.monotonic() < deadline:
+            _time.sleep(0.05)
+        if not _alive(pid):
+            return facts
+        facts["escalated"] = True
+        if _taskkill(pid, True):
+            facts["killed"] = [pid]
+        else:
+            facts["failed"] = [pid]
+        return facts
+    import signal as _sig
+    import time as _time
+    sig = _sig.SIGKILL if force else _sig.SIGTERM
+    snap = snapshot or {info["pid"]: info for info in _proc_snapshot()}
+    pgid = (snap.get(pid) or {}).get("pgid")
+    group_leader = bool(pgid) and pgid == pid
+    facts["escaped"] = escaped_process_pids(
+        pid, workspace=workspace, snapshot=snap, rescan_workspace=rescan_workspace)
+    _targets = [pid] + facts["escaped"]
+    _group_members = ({q for q in snap
+                       if pgid and (snap.get(q) or {}).get("pgid") == pgid}
+                      | set(_targets))
+    started = {p: (snap.get(p) or {}).get("start") for p in _group_members}
+    signalled, failed = _signal_targets(
+        _targets, sig, group_leader=group_leader, pgid=pgid, snap=snap)
+    facts["killed"] = sorted(signalled)
+    facts["failed"] = sorted(set(failed))
+    if force or grace_seconds is None or grace_seconds <= 0:
+        return facts
+    deadline = _time.monotonic() + float(grace_seconds)
+    survivors = [p for p in facts["killed"] if proc_alive(p)]
+    while survivors and _time.monotonic() < deadline:
+        _time.sleep(0.05)
+        survivors = [p for p in facts["killed"] if proc_alive(p)]
+    if not survivors:
+        return facts
+    escalate = [p for p in survivors if p in started and started[p] == _proc_start_ticks(p)]
+    if not escalate:
+        return facts
+    facts["escalated"] = True
+    required, escalate_failed = _signal_targets(
+        escalate, _sig.SIGKILL, group_leader=group_leader and pid in escalate,
+        pgid=pgid, snap=snap)
+    facts["killed"] = sorted(set(facts["killed"]) | required)
+    facts["failed"] = sorted(set(facts["failed"]) | set(escalate_failed))
+    return facts
+
+
+def kill_process_tree(pid: int, force: bool = False, *,
+                      grace_seconds: float | None = None,
+                      workspace: str | None = None) -> bool:
+    return bool(terminate_process_tree(pid, force=force, grace_seconds=grace_seconds,
+                                       workspace=workspace)["killed"])
+
+
+class ProcessProbeError(RuntimeError):
+    pass
+
+
+def probe_process_by_cwd(backend: str, cwd: str) -> list[int]:
     if backend == "atomcode":
         from src.domains.runtime.agents.executor import active_task_processes
         return [proc.pid for proc in active_task_processes(backend, cwd)]
@@ -471,12 +990,17 @@ def find_process_by_cwd(backend: str, cwd: str) -> list[int]:
                      "get", "ProcessId"],
                     capture_output=True, text=True, timeout=5
                 )
-                for line in (out.stdout or "").strip().split("\n"):
-                    line = line.strip()
-                    if line.isdigit():
-                        pids.append(int(line))
-            except Exception:
-                pass
+            except Exception as e:
+                raise ProcessProbeError(
+                    f"wmic probe failed backend={backend} pattern={pattern}: {e}") from e
+            _out = out.stdout or ""
+            if out.returncode != 0 and "No Instance" not in _out:
+                raise ProcessProbeError(
+                    f"wmic probe rc={out.returncode} backend={backend} pattern={pattern}")
+            for line in _out.strip().split("\n"):
+                line = line.strip()
+                if line.isdigit():
+                    pids.append(int(line))
         return pids
     import subprocess as _sp
     patterns = {
@@ -497,19 +1021,43 @@ def find_process_by_cwd(backend: str, cwd: str) -> list[int]:
                 ["pgrep", "-u", user, "-f", pattern],
                 capture_output=True, text=True, timeout=5
             )
-            for pid_str in out.stdout.strip().split():
-                if not pid_str:
-                    continue
-                try:
-                    pid = int(pid_str)
-                    proc_cwd_path = os.readlink(f"/proc/{pid}/cwd")
-                    if proc_cwd_path.startswith(cwd):
-                        pids.append(pid)
-                except Exception:
-                    pass
-        except Exception:
-            pass
+        except Exception as e:
+            raise ProcessProbeError(
+                f"pgrep probe failed backend={backend} pattern={pattern}: {e}") from e
+        if out.returncode not in (0, 1):
+            raise ProcessProbeError(
+                f"pgrep probe rc={out.returncode} backend={backend} pattern={pattern}")
+        for pid_str in out.stdout.strip().split():
+            if not pid_str:
+                continue
+            try:
+                pid = int(pid_str)
+            except ValueError:
+                continue
+            cwd_path = proc_cwd(pid)
+            if cwd_path is None:
+                tail = _proc_stat_tail(pid)
+                if tail and tail[_STATE_FIELD] not in ("Z", "X"):
+                    raise ProcessProbeError(
+                        f"pgrep probe: cwd unreadable for live pid={pid} "
+                        f"backend={backend} cwd={cwd}")
+                continue
+            if dir_within(cwd_path, cwd):
+                pids.append(pid)
     return pids
+
+
+def probe_process_snapshots_by_cwd(backend: str, cwd: str) -> list[tuple[int, int | None]]:
+    return [(pid, _proc_start_ticks(pid))
+            for pid in probe_process_by_cwd(backend, cwd)]
+
+
+def find_process_by_cwd(backend: str, cwd: str) -> list[int]:
+    try:
+        return probe_process_by_cwd(backend, cwd)
+    except ProcessProbeError as e:
+        _log.warning(f"find_process_by_cwd degraded to []: {e}")
+        return []
 
 
 def sandbox_supported() -> bool:

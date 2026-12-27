@@ -1,11 +1,3 @@
-"""Issue #4066：autopilot 执行侧注入日志收敛 + 白名单变量注入生效。
-
-契约：
-1. 一次执行只输出**一条** info 汇总（`injected=N skipped=M names=...`），不再逐条 WARNING；
-2. 白名单变量（`GRAPE_ANALYSIS_MODE` / `GRAPE_ORG_ID` / `GRAPE_MANAGED_BY`）进入 env_extra；
-3. 敏感/非法名只进 skipped，env 不变，且无逐条 WARNING；
-4. 平台已注入的键不被 custom_fields 覆盖（平台优先，含场景注入路径）。
-"""
 import json
 import logging
 
@@ -19,7 +11,6 @@ EXEC_ID = 994066
 
 
 def _patch_autopilot_deps(monkeypatch, tmp_path, *, server_env=None):
-    """屏蔽引擎/工作区/凭据依赖，捕获分流函数收到的 env_extra。"""
     import src.domains.runtime.engine.service as service
 
     captured = {}
@@ -28,10 +19,10 @@ def _patch_autopilot_deps(monkeypatch, tmp_path, *, server_env=None):
     monkeypatch.setattr("src.domains.runtime.engine.engine_select.pick_engine", lambda *a, **k: 1)
     monkeypatch.setattr("src.domains.runtime.engine.engine_select.engine_name", lambda _id: "engine-1")
     monkeypatch.setattr("src.domains.runtime.engine.instances.runtime_instance_name", lambda _id: "inst-1")
-    monkeypatch.setattr("src.api.event_pipeline.get_agent_workdir", lambda *a, **k: str(tmp_path))
-    monkeypatch.setattr("src.api.event_pipeline.get_agent_display_name", lambda _at: "Issue Agent")
-    monkeypatch.setattr("src.api.event_pipeline._resolve_bot_username", lambda _rk: "grape_bot")
-    monkeypatch.setattr("src.api.event_pipeline._materialize_direct_workdir", lambda *a, **k: "prompt")
+    monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline.get_agent_workdir", lambda *a, **k: str(tmp_path))
+    monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline.get_agent_display_name", lambda _at: "Issue Agent")
+    monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline._resolve_bot_username", lambda _rk: "grape_bot")
+    monkeypatch.setattr("src.domains.runtime.pipeline.event_pipeline._materialize_direct_workdir", lambda *a, **k: "prompt")
     monkeypatch.setattr("src.kernel.prompt_builder.resolve_task_server_env",
                         lambda *a, **k: dict(server_env or {}))
     monkeypatch.setattr("src.domains.mgmt.user.db.get_gitcode_token", lambda *a, **k: "")
@@ -95,7 +86,6 @@ def test_rejected_fields_only_in_summary_no_per_item_warning(monkeypatch, tmp_pa
     assert env["GRAPE_ANALYSIS_MODE"] == "all"
     for bad in ("GRAPE_API_TOKEN", "GRAPE_SESSION_TOKEN", "GRAPE_WORK_BRANCH", "team_flag"):
         assert bad not in env
-    # 值不外泄
     assert "secret-value" not in json.dumps(env, ensure_ascii=False)
 
     lines = _summary_lines(caplog)
@@ -111,7 +101,6 @@ def test_rejected_fields_only_in_summary_no_per_item_warning(monkeypatch, tmp_pa
 
 
 def test_platform_injected_key_not_overridden(monkeypatch, tmp_path):
-    """平台已注入的键优先：custom_fields 不得改写 GRAPE_ORG_ID。"""
     fields = [
         {"name": "GRAPE_ORG_ID", "value": "attacker-org"},
         {"name": "GRAPE_ANALYSIS_MODE", "value": "single"},
@@ -132,8 +121,7 @@ def test_empty_custom_fields_emits_no_summary(monkeypatch, tmp_path, caplog):
 
 
 def test_scene_env_platform_key_not_overridden(monkeypatch):
-    """场景注入路径同口径：平台上下文（GRAPE_ORG_ID）不被场景 custom_fields 覆盖。"""
-    import src.api.pipeline_config as pc
+    import src.domains.mgmt.pipeline_config as pc
     import src.api.session_store as store
     from src.domains.runtime.pipeline import event_pipeline as ep
 

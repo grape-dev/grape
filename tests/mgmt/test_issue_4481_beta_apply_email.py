@@ -1,19 +1,3 @@
-"""Issue #4481：内测申请邮箱验证码 + 建号/登录后同步账号安全邮箱。
-
-三层断言：
-1. **领域服务**（`auth/beta_apply_email.py`）：留痕覆盖语义、30 天 TTL 与「仅已验证」
-   认领条件、所有权闸（平台回传邮箱必须与申请邮箱一致）、同步成功/冲突（已有真实邮箱 /
-   邮箱被占用）/异常 fail-safe、状态查询。
-2. **路由接线**（`settings.py`）：发码按「系统邮件是否配置」分流、失败按错误码分流
-   429/5xx；submit 已配置时先预校验（不消费）→ 转发成功后再消费；转发失败不烧码；
-   未配置时跳过校验但留痕标未验证（不会被认领）；提交频率闸。
-3. **账号信息**（`grape_auth.get_me`）：`beta_apply_email_status` 随同步/冲突状态回传。
-
-复审（PR #2378 Critical/Required）另加：伪造 accountName 不得改写他人账号邮箱、
-共享 client_ip helper、错误码→HTTP 状态分流。
-
-使用独立测试库（同 `test_grape_auth.py` 口径），邮件与验证码全部 mock，不依赖网络。
-"""
 import os
 import uuid
 
@@ -21,7 +5,6 @@ import pytest
 
 os.environ["DEVOPS_DB_BACKEND"] = "sqlite"
 os.environ["DEVOPS_DB_PATH"] = "/tmp/test_issue_4481.db"
-# 申请邮箱按 C1 复审要求密文落库，测试用固定合成密钥（32 字节，非真实凭据）
 import base64 as _b64
 
 os.environ.setdefault("GRAPE_DB_ENCRYPTION_KEY",
@@ -65,7 +48,6 @@ def _client_deps():
 
 @pytest.fixture(autouse=True)
 def _stub_account_existence():
-    """Issue #5297：提交前新增账号存在性闸，本文件聚焦邮箱链路，统一按 unknown 放行。"""
     with patch("src.domains.mgmt.auth.providers.check_login_exists",
                return_value={"status": "unknown", "verified": False,
                              "http_status": 0, "reason": ""}):
@@ -74,7 +56,6 @@ def _stub_account_existence():
 
 @pytest.fixture(autouse=True)
 def _clean_beta_rows():
-    """逐用例清理申请表，避免用例间串记录。"""
 
     def _clear():
         with db_lock:
@@ -92,7 +73,6 @@ def _email(prefix: str = "apply") -> str:
 
 
 def _oauth_account(email: str = ""):
-    """建一个 OAuth 占位账号（email 空 → email_is_placeholder=1）。"""
     name = "t4481_" + uuid.uuid4().hex[:8]
     account = create_grape_account_oauth(name, email=email, provider="gitcode")
     assert isinstance(account, dict), account
@@ -100,7 +80,6 @@ def _oauth_account(email: str = ""):
 
 
 def _age_record(record_email: str, days: int) -> None:
-    """把记录 created_at 推到 days 天前（模拟 TTL 边界）。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -110,9 +89,6 @@ def _age_record(record_email: str, days: int) -> None:
         db.commit()
 
 
-# ===========================================================================
-# 1. 领域服务：留痕
-# ===========================================================================
 
 def test_record_application_is_claimable_and_normalized():
     email = _email()
@@ -122,7 +98,6 @@ def test_record_application_is_claimable_and_normalized():
     assert hit is not None, "已验证的申请邮箱应可被认领"
     assert hit["email"] == email.lower()
     assert hit["status"] == bae.STATUS_PENDING
-    # 关联键归一（provider 小写 + accountName 小写），与 OAuth external_login 同口径
     assert bae.find_claimable("gitcode", "ALICE_DEV") is not None
 
 
@@ -133,7 +108,6 @@ def test_unverified_application_never_claimable():
 
 
 def test_record_application_overwrites_wrong_email_on_resubmit():
-    """同一平台+用户名重新申请：覆盖此前填错的邮箱（而不是并行留两条）。"""
     first = _email("first")
     second = _email("second")
     bae.record_application("gitcode", "carol", first, email_verified=True)
@@ -158,7 +132,6 @@ def test_ttl_boundary_and_synced_state():
     assert bae.find_claimable("gitcode", "dave") is not None, "30 天内应可认领"
     assert bae.find_claimable("github", "dave") is None, "30 天外不得自动同步"
 
-    # 已 synced 的记录不重复参与认领
     hit = bae.find_claimable("gitcode", "dave")
     bae.mark_status(hit["id"], bae.STATUS_SYNCED)
     assert bae.find_claimable("gitcode", "dave") is None
@@ -169,9 +142,6 @@ def test_mark_status_rejects_unknown_state():
         bae.mark_status("any-id", "bogus")
 
 
-# ===========================================================================
-# 2. 领域服务：同步
-# ===========================================================================
 
 def test_sync_binds_verified_email_to_placeholder_account():
     email = _email("sync")
@@ -250,9 +220,6 @@ def test_sync_is_idempotent_when_email_already_bound():
     assert result and result["action"] == "synced" and result["reason"] == "already_bound"
 
 
-# ===========================================================================
-# 3. 领域服务：状态查询
-# ===========================================================================
 
 def test_status_lookup_resolves_identity_and_masks_email():
     from src.domains.mgmt.auth import grape_account_db as gad
@@ -274,9 +241,6 @@ def test_status_none_without_record():
     assert bae.get_beta_apply_email_status(account["id"]) is None
 
 
-# ===========================================================================
-# 4. 路由：发码
-# ===========================================================================
 
 def _fake_response(status_code=200, payload=None):
     class _Resp:
@@ -295,7 +259,6 @@ def test_send_code_skips_when_email_not_configured():
     assert r.status_code == 200
     body = r.json()
     assert body["email_configured"] is False
-    # 文案由前端语言包渲染（email_verify_skipped），后端不再回中文 message
     assert "message" not in body
 
 
@@ -326,12 +289,7 @@ def test_send_code_maps_rate_limit_to_429_with_error_code():
     assert detail["error_code"] == "RATE_LIMITED" and detail["retry_after"] == 30
 
 
-# ===========================================================================
-# 5. 路由：提交
-# ===========================================================================
 
-# Issue #4961：申请理由成为必填项——本文件的提交 body 统一携带理由，保持「提交链路」
-# 断言（验码/转发/配额/指标/安全）仍然走到各自被测分支。
 _REASON = "agent pipeline trial"
 
 _ADMIN_CONSOLE = patch("src.kernel.config.ADMIN_CONSOLE_URL", "http://admin.test")
@@ -415,7 +373,6 @@ def test_submit_consumes_code_and_records_verified_email_on_success():
 
 
 def test_submit_treats_upstream_business_error_as_failure():
-    """上游 200 + `error` = 业务拒绝：不消费验证码、不写可认领留痕。"""
     email = _email("rejected")
     calls = []
 
@@ -444,13 +401,9 @@ def test_submit_returns_503_without_admin_console_config():
     assert r.status_code == 503
 
 
-# ===========================================================================
-# 6. /auth/me 状态字段
-# ===========================================================================
 
 @contextlib.contextmanager
 def _acting_as(user_id: str, username: str = "tester4481"):
-    """把 `/auth/me` 的身份依赖临时指向被测账号（真实 id 才能命中申请记录）。"""
     from src.api.deps import require_no_session_token
 
     prev = app.dependency_overrides.get(require_no_session_token)
@@ -517,9 +470,6 @@ def test_me_status_failure_does_not_break_account_info():
     assert r.json()["username"], "状态读取失败不得影响账号信息返回"
 
 
-# ===========================================================================
-# 7. OAuth 登录侧接线（fail-safe 包装）
-# ===========================================================================
 
 def test_oauth_sync_wrapper_is_fail_safe(monkeypatch):
     from src.domains.mgmt.routes import grape_auth as ga
@@ -527,11 +477,10 @@ def test_oauth_sync_wrapper_is_fail_safe(monkeypatch):
     monkeypatch.setattr(
         "src.domains.mgmt.auth.beta_apply_email.sync_beta_apply_email",
         lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("boom")))
-    ga._sync_beta_apply_email_safe("u-1", "gitcode", "alice")  # 不抛 = 登录不被阻断
+    ga._sync_beta_apply_email_safe("u-1", "gitcode", "alice")
 
 
 def test_oauth_sync_wired_into_login_and_register_paths():
-    """源级守卫：建号/登录成功点必须调同步（漏一处 = 该入口申请邮箱不生效）。"""
     import inspect
 
     from src.domains.mgmt.routes import grape_auth as ga
@@ -541,9 +490,6 @@ def test_oauth_sync_wired_into_login_and_register_paths():
         "定义 1 处 + 已绑定登录/恢复绑定/自动建号/显式注册 4 处调用点")
 
 
-# ===========================================================================
-# 8. 建表迁移（202611280001）
-# ===========================================================================
 
 def test_migration_creates_table_with_indexes_and_is_idempotent():
     from src.domains.mgmt.migrations.beta_apply_email_table import (
@@ -553,9 +499,9 @@ def test_migration_creates_table_with_indexes_and_is_idempotent():
     )
 
     ensure_beta_apply_email_table()
-    verify_beta_apply_email_table()  # 缺表/缺列会 raise（post_check 口径）
+    verify_beta_apply_email_table()
 
-    ensure_beta_apply_email_table()  # 重跑零写入（存量库会反复执行）
+    ensure_beta_apply_email_table()
 
     c = db.cursor()
     present = {r[1] for r in c.execute(f"PRAGMA table_info({bae.TABLE})").fetchall()}
@@ -567,7 +513,6 @@ def test_migration_creates_table_with_indexes_and_is_idempotent():
 
 
 def test_migration_registered_with_mgmt_domain_and_post_check():
-    """AGENTS.md 口径：字面量登记 + 归属域 + 建表迁移必须带 post_check。"""
     from src.api.db_setup import _MIGRATIONS
 
     mig = next((m for m in _MIGRATIONS if m.version == "202611280001"), None)
@@ -578,12 +523,9 @@ def test_migration_registered_with_mgmt_domain_and_post_check():
 
 
 def test_migration_drop_column_failure_is_not_swallowed(monkeypatch):
-    """复审条件 2（架构守护 C1）：明文 email 列下线失败必须抛出，不得吞成
-    WARNING——否则存量库停在「密文列在位 + 明文残留」而版本号照样盖章。"""
     from src.domains.mgmt.migrations import beta_apply_email_table as mig_mod
     from src.kernel import session_manager
 
-    # 在现网测试表上人为加回明文列，制造「旧结构」形态
     with db_lock:
         c = db.cursor()
         present = {r[1] for r in c.execute(
@@ -594,7 +536,6 @@ def test_migration_drop_column_failure_is_not_swallowed(monkeypatch):
             db.commit()
 
     class _FailDropCursor:
-        """只拦 `DROP COLUMN email`，其余透传真实游标（含 db_health 包装层）。"""
 
         def __init__(self, inner):
             self._inner = inner
@@ -623,11 +564,9 @@ def test_migration_drop_column_failure_is_not_swallowed(monkeypatch):
         mig_mod.ensure_beta_apply_email_table()
     monkeypatch.undo()
 
-    # post_check 也必须拦住残留明文列（不盖章，下次启动重试）
     with pytest.raises(RuntimeError, match="明文列.*仍在"):
         mig_mod.verify_beta_apply_email_table()
 
-    # 真实重跑迁移恢复：明文列被丢掉，post_check 通过
     mig_mod.ensure_beta_apply_email_table()
     mig_mod.verify_beta_apply_email_table()
     c = db.cursor()
@@ -637,7 +576,6 @@ def test_migration_drop_column_failure_is_not_swallowed(monkeypatch):
 
 
 def test_post_check_rejects_leaked_plaintext_column():
-    """post_check 单独一侧：密文列全在位但明文列仍在 → 必须 raise 不盖章。"""
     from src.domains.mgmt.migrations import beta_apply_email_table as mig_mod
 
     with db_lock:
@@ -659,8 +597,6 @@ def test_post_check_rejects_leaked_plaintext_column():
 
 
 def test_submit_rate_limits_are_declared_as_policy_bounds():
-    """复审条件 1（架构守护 B2）：两个限值缺实测来源，必须以 <undecided: ...>
-    标注为策略上界并登记待决策——防后续凭直觉调整而无基线可回归。"""
     import inspect
     import pathlib
     from src.domains.mgmt.routes import settings as settings_mod
@@ -675,12 +611,8 @@ def test_submit_rate_limits_are_declared_as_policy_bounds():
     assert "_SUBMIT_MAX_PER_IP" in spec
 
 
-# ===========================================================================
-# 9. 复审（PR #2378）：所有权闸 / 提交滥用防护 / 状态码分流 / 共享 IP helper
-# ===========================================================================
 
 def test_sync_refuses_when_provider_email_differs_from_application():
-    """申请邮箱 ≠ 平台账号邮箱 → 拒绑（他人伪造申请的拦截点）。"""
     account = _oauth_account()
     applied = _email("applied")
     owner = _email("owner")
@@ -696,13 +628,11 @@ def test_sync_refuses_when_provider_email_differs_from_application():
     rec = bae.find_claimable("gitcode", "forge")
     assert rec["status"] == bae.STATUS_CONFLICT
     assert rec["status_reason"] == bae.REASON_OAUTH_MISMATCH
-    # 不是本人邮箱 → 不回给账号本人（避免把他人邮箱当提示展示，成为钓鱼线索）
     assert bae.get_beta_apply_email_status(account["id"], provider="gitcode",
                                            account_name="forge") is None
 
 
 def test_sync_keeps_pending_when_provider_gives_no_email():
-    """平台没回传邮箱 = 没有所有权凭据 → 保持 pending，不绑定、不猜。"""
     account = _oauth_account()
     email = _email("no_provider")
     bae.record_application("gitcode", "lena", email, email_verified=True)
@@ -729,7 +659,6 @@ def test_sync_ownership_gate_is_case_and_space_insensitive():
 
 
 def test_sync_absent_provider_email_does_not_touch_other_conflict_reasons():
-    """没有平台邮箱时只判 pending，不得顺手把已有真实邮箱的账号标成冲突。"""
     real = _email("real")
     name = "t4481_" + uuid.uuid4().hex[:8]
     account = create_grape_account(name, real, "TestPass123!")
@@ -741,10 +670,8 @@ def test_sync_absent_provider_email_does_not_touch_other_conflict_reasons():
 
 
 def test_forged_account_name_cannot_take_over_victim_account():
-    """端到端：他人提交「受害者平台账号名 + 攻击者邮箱」并通过验证码，
-    受害者 OAuth 登录时不得被改写账号邮箱。"""
     victim_login = "victim_" + uuid.uuid4().hex[:8]
-    victim = _oauth_account()                      # 受害者：占位邮箱的账号
+    victim = _oauth_account()
     attacker_email = _email("attacker")
 
     with patch("src.domains.mgmt.auth.email_service.is_email_configured", return_value=True), \
@@ -771,7 +698,6 @@ def test_forged_account_name_cannot_take_over_victim_account():
 
 
 def test_submit_is_rate_limited_per_account(monkeypatch):
-    """匿名提交端点必须有频率闸（无验证码环节时可被无限刷）。"""
     from src.domains.mgmt.routes import settings as settings_mod
 
     clock = [1000.0]
@@ -812,7 +738,6 @@ def test_submit_rate_window_recovers_after_expiry(monkeypatch):
 
 
 def test_send_code_maps_server_faults_to_5xx_not_429():
-    """复审 Required：邮件/落库故障不得伪装成限流（客户端会按限流退避）。"""
     with patch("src.domains.mgmt.auth.email_service.is_email_configured", return_value=True), \
          patch("src.domains.mgmt.auth.verification.send_code",
                return_value={"ok": False, "error_code": "CODE_SEND_FAILED",
@@ -841,7 +766,6 @@ def test_send_code_maps_ip_limit_to_429():
 
 
 def test_send_code_unknown_failure_code_defaults_to_5xx():
-    """无 error_code 的失败（如邮件服务抛 RuntimeError）按上游故障 502，不能回落 429。"""
     with patch("src.domains.mgmt.auth.email_service.is_email_configured", return_value=True), \
          patch("src.domains.mgmt.auth.verification.send_code",
                return_value={"ok": False, "message": "SMTP connect failed"}):
@@ -857,7 +781,6 @@ class _StubRequest:
 
 
 def test_client_ip_helper_is_shared_by_auth_and_beta_apply(monkeypatch):
-    """复审 Required：IP 口径只留一处实现，账号体系与申请入口共用。"""
     import inspect
 
     from src.domains.mgmt.auth.client_ip import get_client_ip
@@ -881,7 +804,6 @@ def test_client_ip_helper_is_shared_by_auth_and_beta_apply(monkeypatch):
 
 
 def test_migration_adds_status_reason_column_idempotently():
-    """status_reason 进建表口径 + 迁移幂等补列（早期构建的库也要对齐）。"""
     from src.domains.mgmt.migrations.beta_apply_email_table import (
         ADDED_COLUMNS,
         COLUMNS,
@@ -891,15 +813,12 @@ def test_migration_adds_status_reason_column_idempotently():
     assert "status_reason" in COLUMNS
     assert any(col == "status_reason" for col, _ in ADDED_COLUMNS)
     ensure_beta_apply_email_table()
-    ensure_beta_apply_email_table()  # 重跑幂等
+    ensure_beta_apply_email_table()
     present = {r[1] for r in db.cursor().execute(
         f"PRAGMA table_info({bae.TABLE})").fetchall()}
     assert "status_reason" in present
 
 
-# ── 架构闸 A13：内测申请链路必须接 Metrics 业务计数器 ────────────────────────
-# 判定口径：计数器在 install 前是 no-op（worker 包不带 prometheus_client 也能 import），
-# install 后三条链路的真实结果都要能被 Grafana 读出来。
 
 
 def _fresh_registry():
@@ -913,7 +832,6 @@ def _fresh_registry():
 
 
 def test_metrics_are_noop_before_install():
-    """install 前 record_* 必须既不抛异常也不依赖 prometheus_client。"""
     from src.kernel import beta_apply_metrics as bam
 
     saved = (bam._SEND_CODE, bam._SUBMIT, bam._SYNC, bam._INSTALL_REGISTRY)
@@ -928,7 +846,6 @@ def test_metrics_are_noop_before_install():
 
 
 def test_metrics_record_send_code_results():
-    """发码结果按 result 标签计数：未配邮箱与发码失败必须可区分。"""
     _bam, reg = _fresh_registry()
 
     with patch("src.domains.mgmt.auth.email_service.is_email_configured", return_value=False):
@@ -954,7 +871,6 @@ def test_metrics_record_send_code_results():
 
 
 def test_metrics_record_submit_and_sync_results():
-    """提交结果与同步结果都要计数：验证码被拒 / 转发失败 / 同步冲突分别可查。"""
     _bam, reg = _fresh_registry()
     token = uuid.uuid4().hex[:8]
     app_email = _email("metrics4")
@@ -973,7 +889,6 @@ def test_metrics_record_submit_and_sync_results():
     post.assert_not_called()
     assert reg.get_sample_value("grape_beta_apply_submit_total", {"result": "code_invalid"}) == 1.0
 
-    # 同步：平台邮箱与申请邮箱不一致 → conflict(oauth_email_mismatch)
     acct = create_grape_account(f"m4481u_{token}", "", "Passw0rd!m")
     uid = acct["id"] if isinstance(acct, dict) else acct
     result = bae.sync_beta_apply_email(str(uid), "gitcode", account_name,
@@ -982,18 +897,15 @@ def test_metrics_record_submit_and_sync_results():
     assert reg.get_sample_value("grape_beta_apply_sync_total",
                                 {"action": "conflict", "reason": "oauth_email_mismatch"}) == 1.0
 
-    # 无记录可认领 → noop，也要能被看到（否则「闸根本没触发」不可分辨）
     result = bae.sync_beta_apply_email(str(uid), "gitcode", f"nomatch_{token}",
                                       provider_email=app_email)
     assert result is None
     assert reg.get_sample_value("grape_beta_apply_sync_total",
                                 {"action": "noop", "reason": "none"}) == 1.0
 
-# ── C1 复审（Issue #4481）：申请邮箱不得明文落库 ────────────────────────────
 
 
 def test_application_email_is_encrypted_at_rest():
-    """库里只有密文 + 哈希；密文可解回原文，哈希不可逆且确定性稳定。"""
     email = _email("cipher")
     assert bae.record_application("gitcode", f"cipher_{uuid.uuid4().hex[:6]}", email,
                                  email_verified=True)
@@ -1009,14 +921,12 @@ def test_application_email_is_encrypted_at_rest():
 
 
 def test_table_has_no_plaintext_email_column():
-    """建表 DDL 里不能保留 email 明文列（否则加密形同虚设）。"""
     cols = {r[1] for r in db.cursor().execute(f"PRAGMA table_info({bae.TABLE})").fetchall()}
     assert "email_cipher" in cols and "email_hash" in cols
     assert "email" not in cols, f"明文 email 列必须下线，实际列: {sorted(cols)}"
 
 
 def test_corrupted_cipher_degrades_without_raising():
-    """密文损坏/密钥轮换后：状态查询不炸，只是拿不到脱敏邮箱。"""
     email = _email("corrupt")
     name = f"corrupt_{uuid.uuid4().hex[:6]}"
     assert bae.record_application("gitcode", name, email, email_verified=True)
@@ -1032,7 +942,6 @@ def test_corrupted_cipher_degrades_without_raising():
 
 
 def test_send_code_and_submit_fail_closed_without_encryption_key():
-    """密钥不可用时明确 503，绝不降级成明文落库或「验证了却记不下来」。"""
     with patch("src.domains.mgmt.auth.email_service.is_email_configured", return_value=True), \
          patch("src.domains.mgmt.auth.beta_apply_email.crypto_key_status",
                return_value={"configured": False, "error": "key missing"}), \
@@ -1055,7 +964,6 @@ def test_send_code_and_submit_fail_closed_without_encryption_key():
 
 
 def test_migration_upgrades_legacy_plaintext_table(tmp_path):
-    """旧库（有明文 email 列）走迁移：先补密文/哈希列，再丢明文列，不再有明文。"""
     import sqlite3
 
     legacy = tmp_path / "legacy.db"
@@ -1075,8 +983,6 @@ def test_migration_upgrades_legacy_plaintext_table(tmp_path):
     conn.commit()
     cols = {r[1] for r in conn.execute("PRAGMA table_info(grape_t_beta_apply_email)")}
     assert "email" in cols
-    # 迁移路径本身在 ensure_beta_apply_email_table() 里，已被上面的用例覆盖到 sqlite 现网表；
-    # 这里只校验「补列 → 丢列」这对动作在旧结构上可执行且不伤其它列。
     conn.execute("ALTER TABLE grape_t_beta_apply_email ADD COLUMN email_cipher TEXT NOT NULL DEFAULT ''")
     conn.execute("ALTER TABLE grape_t_beta_apply_email ADD COLUMN email_hash VARCHAR(64) NOT NULL DEFAULT ''")
     conn.execute("ALTER TABLE grape_t_beta_apply_email DROP COLUMN email")
@@ -1086,11 +992,9 @@ def test_migration_upgrades_legacy_plaintext_table(tmp_path):
     assert "account_name_key" in after, "丢列不得伤及其它列"
     conn.close()
 
-# ── D1：发码提示必须走 i18n，不能把后端中文 message 直接甩到英文界面 ──────────
 
 
 def test_send_code_success_body_carries_no_chinese_message():
-    """成功响应只回开关位；文案由前端按语言包渲染（否则英文界面出现中文提示）。"""
     with patch("src.domains.mgmt.auth.email_service.is_email_configured", return_value=True), \
          patch("src.domains.mgmt.auth.verification.send_code",
                return_value={"ok": True, "message": "验证码已发送"}):
@@ -1107,7 +1011,6 @@ def test_send_code_success_body_carries_no_chinese_message():
 
 
 def test_locale_packs_cover_every_send_code_error_code():
-    """前端映射表里的每个 error_code 在 zh/en 都要有 key，且两个语言包 key 集合一致。"""
     import json
     import pathlib
 

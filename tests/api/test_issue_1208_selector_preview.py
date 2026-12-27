@@ -1,10 +1,3 @@
-"""Issue #1208 v3 一致性契约测试：前端命中预览与后端判定同源同尺。
-
-预览接口 /api/scenes/engine-selector-preview 必须复用 selector_candidate_engines
-（入队/认领同一判定），因此同一 selector 下：
-- 接口 engines 中 hit=True 的 runtime_id 集合 == selector_candidate_engines matched 集合；
-- hit=False 的引擎都带分层 reason（selector/role/offline/stale/scope/capability）。
-"""
 import datetime as _dt
 import json
 import sqlite3
@@ -66,7 +59,6 @@ def test_preview_matches_backend_candidate_set(preview_db):
     from src.domains.mgmt.routes.scenes import EngineSelectorPreviewBody, engine_selector_preview
     from src.domains.runtime.engine.engine_select import selector_candidate_engines
 
-    # A: scope=repo 命中；B: scope=global 不命中；C: 命中但角色不符
     _mk_engine(preview_db, 1, "opencode", 7, "repo", "o/r")
     _mk_engine(preview_db, 2, "hermes", 8, "global", "")
     _mk_engine(preview_db, 3, "opencode", 9, "repo", "o/r", role='["qa"]')
@@ -91,5 +83,4 @@ def test_preview_empty_selector_returns_no_constraint(preview_db):
     _sync(preview_db)
     out = engine_selector_preview(
         EngineSelectorPreviewBody(tags=[], agent_type="coding", repo="o/r"), user={"id": 0})
-    # 空 selector 不约束：接口返回空 maps，前端按全命中处理（不落库）
     assert out["engines"] == {}

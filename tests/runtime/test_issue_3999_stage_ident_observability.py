@@ -1,13 +1,3 @@
-"""Issue #3999：get_issue_stage 非数字 ident 的观测补齐。
-
-根因（`/internal/issues/card` 对非数字 ident 恒 422）已由 #4065（PR #2063）消除；
-本文件锁定 #3999 验收里的观测项：
-
-1. ident 无法归一为卡片主键（`pr_*` 等）时不触达 provider，`invalid_ident_total{provider}` 递增；
-2. provider hop 失败打 warning（含 `repo_key` 与 `ident`）并回退 `*_any`；
-3. `*_any` 回退直读失败打 warning（不再静默 `pass`）；
-4. 数字单号路径零回归（provider 正常命中，回退不执行）。
-"""
 import logging
 
 import pytest

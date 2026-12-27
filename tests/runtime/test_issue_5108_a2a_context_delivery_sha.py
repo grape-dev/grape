@@ -1,13 +1,3 @@
-"""Issue #5108：A2A 派发 context 基准 sha 与 GRAPE_DELIVERY_SHA 对齐。
-
-回归现场：PR #39 在 A2A 排队期间 head 前进（477b9aa → 93e2800），context 文本仍写
-「以 477b9aa 为基准」，而交付 sha 已是 93e2800，QA 按 context 锚点连轮空跑。
-
-覆盖：
-- 派发时解析交付 sha 并原样透传 context（不按 head 改写正文）；
-- PR 查询失败时保留 context 并写「以 GRAPE_DELIVERY_SHA 为准」权威标注；
-- context_sha / delivery_sha（来源 + 生成/解析时点）落库并可在事件详情回显。
-"""
 from __future__ import annotations
 
 import json
@@ -16,7 +6,7 @@ from src.kernel.session_manager import db, db_lock
 
 REPO_KEY = "gitcode:owner/repo"
 OLD_SHA = "477b9aa"
-NEW_SHA = "93e2800" + "a" * 33  # 40 位交付 sha，与旧基准不同提交
+NEW_SHA = "93e2800" + "a" * 33
 
 
 def _resolver_stub(sha=NEW_SHA, ref="feat/issue-39", reason=""):
@@ -84,7 +74,7 @@ def test_non_inspector_without_sha_is_untouched():
 
 
 def _seed_event(context="PR #39 以 477b9aa 为基准", pr_number="39"):
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM events WHERE repo_key=?", (REPO_KEY,))
@@ -106,7 +96,7 @@ def _event_payload(seq):
 
 def test_dispatch_applies_authority_and_persists_echo(monkeypatch):
     import src.domains.runtime.engine.repogit as repogit
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     monkeypatch.setattr(repogit, "resolve_pr_head_from_api",
                         lambda *a, **k: {"sha": NEW_SHA, "ref": "feat/issue-39", "reason": ""})
@@ -137,7 +127,7 @@ def test_dispatch_applies_authority_and_persists_echo(monkeypatch):
 
 def test_dispatch_annotation_survives_unreachable_pr(monkeypatch):
     import src.domains.runtime.engine.repogit as repogit
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     monkeypatch.setattr(repogit, "resolve_pr_head_from_api",
                         lambda *a, **k: {"sha": "", "ref": "",

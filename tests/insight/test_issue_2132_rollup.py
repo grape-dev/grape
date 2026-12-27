@@ -1,9 +1,3 @@
-"""Issue #2132 A1/A2 回归（rollup 域内）：谓词下推 + 锁外聚合 + 真实聚合有效性。
-
-F1 教训：A2 把循环体移出锁时若缩进错位，聚合代码会整体落进 `if ...: continue`
-之后成为不可达代码——接口 200 且结构完整、曲线全空。这里用**真实喂行**断言
-聚合结果非 None，缩进错位立即红。
-"""
 import sys
 import types
 from datetime import datetime, timedelta, timezone
@@ -32,7 +26,6 @@ class _FakeDB:
 
 
 class _LockRecorder:
-    """with db_lock: 语句块内执行的 SQL 全部记入 locked_sqls。"""
 
     def __init__(self, cursor):
         self._cur = cursor
@@ -57,7 +50,6 @@ def _install(monkeypatch, db, lock):
 
 
 def test_runtime_history_pushes_down_cutoff_for_both_formats(monkeypatch):
-    """A1：谓词对 ISO 与裸格式两个起点同时下推（两态字典序不能只喂一个串）。"""
     cur = _FakeCursor()
     lock = _LockRecorder(cur)
     _install(monkeypatch, _FakeDB(cur), lock)
@@ -67,7 +59,6 @@ def test_runtime_history_pushes_down_cutoff_for_both_formats(monkeypatch):
     assert sql, "没有 SQL 落到锁内"
     assert "sampled_at >= ? OR sampled_at >= ?" in sql, sql
     assert "WHERE runtime_id IN (?,?)" in sql, sql
-    # 参数 = 两个 runtime id + 两个起点（ISO 与裸格式）
     params = lock.locked_sqls[0][1]
     assert len(params) == 4, params
     assert "T" in params[2], "ISO 起点"
@@ -75,7 +66,6 @@ def test_runtime_history_pushes_down_cutoff_for_both_formats(monkeypatch):
 
 
 def test_runtime_history_aggregates_rows(monkeypatch):
-    """喂入窗口内 1 行采样，聚合出的桶值必须非 None（钉死 F1 类缩进错位）。"""
     now = datetime.now(timezone.utc)
     sampled = (now - timedelta(minutes=5)).isoformat()
     rows = [(1, sampled, 10.0, 20.0, 30.0, 90)]
@@ -90,11 +80,10 @@ def test_runtime_history_aggregates_rows(monkeypatch):
 
     data = rollup.runtime_history([1], range_str="6h")
     cpu = data["series"]["1"]["cpu"]
-    assert any(v is not None for v in cpu), cpu  # 有真实数据点，不再恒真
+    assert any(v is not None for v in cpu), cpu
 
 
 def test_runtime_history_aggregates_outside_lock(monkeypatch):
-    """A2：fetchall 只发生在锁内；行处理在锁释放后（fetchall 断言在锁内成立）。"""
     now = datetime.now(timezone.utc)
     rows = [(1, (now - timedelta(minutes=5)).isoformat(), 10.0, 20.0, 30.0, 90)]
     phase = {"in_lock": False}

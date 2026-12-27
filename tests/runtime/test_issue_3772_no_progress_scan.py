@@ -1,8 +1,3 @@
-"""Issue #3772：no_progress 扫描在 MySQL 兼容 cursor 上恒失败（回归用例）。
-
-约束：扫描入口不得依赖 cursor 的隐式迭代协议（MySQLCompatCursor 历史上只实现
-fetchone/fetchall）；失败必须计数并支持连续失败升级 ERROR。
-"""
 import logging
 import os
 import sys
@@ -18,7 +13,6 @@ from src.domains.runtime.engine import scheduler
 
 
 class _NonIterableCursor:
-    """模拟旧 MySQLCompatCursor：只有 fetchone/fetchall，没有 __iter__。"""
 
     def __init__(self, rows):
         self._rows = list(rows)
@@ -70,9 +64,6 @@ def _patch_db(monkeypatch, cursor):
 
 
 def _young_row(task_id="t_i3772_young"):
-    # started_at / created_at 均为当前时刻 → silent_sec 远低于阈值，扫描后直接跳过，
-    # 不再触达 DB。created_at 随 [ghost-running] 起进入扫描 SELECT（幽灵行按 created_at
-    # 兜底判定年龄），假行必须与之同列数。
     _now = _iso_now()
     return [(task_id, 1, 0, _now, _now, "coding", "gitcode:issue3772/no-progress", "{}", None)]
 
@@ -113,7 +104,6 @@ class TestNoProgressScanFailureObservability:
 
 
 class TestNoProgressScanAlertRuleDriftGuard:
-    """QA R1 看护：告警规则消费的指标名必须与指标出口实际暴露的一致。"""
 
     def test_alert_rule_consumes_exposed_metric_name(self):
         import yaml
@@ -140,7 +130,6 @@ class TestNoProgressScanAlertRuleDriftGuard:
             NO_PROGRESS_SCAN_FAILURES,
             NO_PROGRESS_SCAN_FAILURES_METRIC,
         )
-        # prometheus_client Counter 的 `_name` 会剥掉 `_total` 后缀，以样本名为准。
         samples = [s.name for m in NO_PROGRESS_SCAN_FAILURES.collect()
                    for s in m.samples]
         assert NO_PROGRESS_SCAN_FAILURES_METRIC in samples

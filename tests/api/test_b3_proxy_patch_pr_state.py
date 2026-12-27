@@ -1,12 +1,3 @@
-"""B3②：代理 PATCH PR 关闭（state 透传）隔离测试。
-
-背景：PRUpdateBody 原先未声明 state 字段——pydantic 静默丢弃后 payload 为空：
-- github 上游 400 'Body should be a JSON object'（PATCH 空 body）
-- gitee/gitcode v5 200 但 PR state 仍 open（无字段可更新，纯 no-op）
-
-修复：PRUpdateBody 增加 state（open/closed），透传进上游 PATCH /pulls body。
-本测试 monkeypatch _vcs_req 捕获真实发出的 payload（不触网）。
-"""
 import os
 import sys
 
@@ -58,7 +49,6 @@ def test_state_closed_forwarded():
 
 
 def test_state_only_not_empty_body():
-    """原先空 payload → github 400；现仅 state 也产生非空 body。"""
     _patch({"state": "closed"})
     assert _calls[0]["body"], "PATCH body 不能为空（github 400 根因）"
 

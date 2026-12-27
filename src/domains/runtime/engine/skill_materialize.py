@@ -1,32 +1,48 @@
-# -*- coding: utf-8 -*-
 
 import os
 
 import logging
 
+import math
+
 import re
 
+import shlex
+
 import shutil
+
+import threading
+
+import time
 
 import uuid
 
 import zipfile
 
-# 模块级 logger：下面的降级/兜底日志必须独立于 src.kernel.config，
-# 否则 kernel.config 导入失败（worker 裁剪场景）时 _logging 未定义 → NameError
-# 会把整个任务执行协程炸掉（任务停在 running，被 orphan 回收直到 attempts cap）。
 _log_fallback = logging.getLogger(__name__)
 
 try:
     from src.kernel.config import log as _log
-except Exception:  # pragma: no cover
+except Exception:
     _log = _log_fallback
 
 TMP_PREFIX = ".tmp"
 
 FALLBACK_FILENAME = "FALLBACK.md"
 
+SKILL_MD_FILENAME = "SKILL.md"
+
+OBS_REF_KEY = "__obs_key__"
+
 _CROSS_SKILL_LOGGED: set = set()
+
+
+def split_obs_reference(files) -> tuple[dict, str]:
+    if not isinstance(files, dict):
+        return {}, ""
+    key = str(files.get(OBS_REF_KEY) or "").strip()
+    content = {rel: body for rel, body in files.items() if rel != OBS_REF_KEY}
+    return content, key
 
 def _extract_cross_skill_prefix(ref: str, skill_name: str) -> str:
     head = ref.split("references/", 1)[0]
@@ -44,18 +60,50 @@ def _rmtree_safe(path: str):
     except Exception:
         pass
 
+def _dir_has_files(path: str) -> bool:
+    for root, _dirs, fnames in os.walk(path):
+        for fn in fnames:
+            if os.path.isfile(os.path.join(root, fn)):
+                return True
+    return False
+
+def prune_skill_residue(skills_root: str, skill_name: str = "",
+                        tmp_prefix: str = "") -> list:
+    removed: list = []
+    root_ok = os.path.isdir(skills_root)
+    if not root_ok:
+        return removed
+    try:
+        entries = sorted(os.listdir(skills_root))
+    except Exception:
+        return removed
+    for name in entries:
+        full = os.path.join(skills_root, name)
+        if tmp_prefix and name.startswith(tmp_prefix) and os.path.isdir(full):
+            _rmtree_safe(full)
+            removed.append(full)
+            continue
+        if skill_name and name == skill_name and os.path.isdir(full) \
+                and not _dir_has_files(full):
+            _rmtree_safe(full)
+            removed.append(full)
+    return removed
+
 def parse_skill_md_references(skill_md_path: str, skill_name: str = "") -> list:
-    refs = []
     skill_name = (skill_name
                   or os.path.basename(os.path.dirname(os.path.abspath(skill_md_path)))
                   or "").strip()
-    skipped = 0
     try:
         with open(skill_md_path, "r", encoding="utf-8", errors="ignore") as f:
             text = f.read()
     except Exception:
-        return refs
-    for m in re.finditer(r"(?:([\w.-]+)/)?(references/[\w./-]+\.[\w]+)", text):
+        return []
+    return parse_skill_md_references_text(text, skill_name)
+
+def parse_skill_md_references_text(skill_md_text: str, skill_name: str = "") -> list:
+    refs = []
+    skipped = 0
+    for m in re.finditer(r"(?:([\w.-]+)/)?(references/[\w./-]+\.[\w]+)", skill_md_text or ""):
         prefix = m.group(1) or ""
         r = m.group(2).strip()
         if not r:
@@ -66,11 +114,27 @@ def parse_skill_md_references(skill_md_path: str, skill_name: str = "") -> list:
         if r not in refs:
             refs.append(r)
     if skipped and skill_name:
-        key = f"{skill_name}:{skill_md_path}"
+        key = f"{skill_name}:{skipped}"
         if key not in _CROSS_SKILL_LOGGED:
             _CROSS_SKILL_LOGGED.add(key)
             _log.info(f"[skill] skipped {skipped} cross-skill refs for skill {skill_name}")
     return refs
+
+def validate_skill_files(files, skill_name: str = "") -> tuple:
+    files = split_obs_reference(files)[0] if isinstance(files, dict) else {}
+    skill_md = files.get("SKILL.md")
+    if not isinstance(skill_md, str) or not skill_md.strip():
+        return False, ["SKILL.md"]
+    missing = [ref for ref in parse_skill_md_references_text(skill_md, skill_name)
+               if ref not in files]
+    return (not missing), missing
+
+def skill_md_readable(skill_md_path: str) -> bool:
+    try:
+        with open(skill_md_path, "r", encoding="utf-8", errors="ignore") as f:
+            return bool(f.read().strip())
+    except Exception:
+        return False
 
 def validate_skill_dir(skill_dir: str, expected_files=None, baseline_dir=None,
                        scope: str = "") -> tuple:
@@ -85,15 +149,17 @@ def validate_skill_dir(skill_dir: str, expected_files=None, baseline_dir=None,
         try:
             rel = _normalize_rel_path(rel)
         except ValueError:
-            # 非法路径 fail closed：计入 missing，不放行
             missing.append(str(rel))
             continue
         if rel and rel != "SKILL.md" and not os.path.isfile(os.path.join(skill_dir, rel)):
             missing.append(rel)
     if os.path.isfile(skill_md):
-        for ref in parse_skill_md_references(skill_md):
-            if not os.path.isfile(os.path.join(skill_dir, ref)):
-                missing.append(ref)
+        if not skill_md_readable(skill_md):
+            missing.append("SKILL.md:unreadable")
+        else:
+            for ref in parse_skill_md_references(skill_md):
+                if not os.path.isfile(os.path.join(skill_dir, ref)):
+                    missing.append(ref)
     extra = []
     version_drift = None
     if baseline_dir is not None or scope:
@@ -120,38 +186,43 @@ def materialize_skill_files_atomic(skills_root: str, skill_name: str, files: dic
                                    meta: dict | None = None) -> tuple:
     if not skill_name:
         return False, "empty skill_name"
+    files = split_obs_reference(files)[0] if isinstance(files, dict) else files
     if not files:
+        prune_skill_residue(skills_root, skill_name)
         return False, "empty skill_files"
     os.makedirs(skills_root, exist_ok=True)
     tmp_dir = os.path.join(skills_root, f"{TMP_PREFIX}-{skill_name}-{uuid.uuid4().hex[:8]}")
+    prune_skill_residue(skills_root, skill_name)
+
+    def _fail(reason: str):
+        _rmtree_safe(tmp_dir)
+        prune_skill_residue(skills_root, skill_name)
+        return False, reason
+
     try:
         expected = []
-        for rel, content in (files or {}).items():
+        for rel, content in files.items():
             try:
                 rel = _normalize_rel_path(rel)
             except ValueError:
-                _rmtree_safe(tmp_dir)
-                return False, f"illegal relative path: {rel}"
+                return _fail(f"illegal relative path: {rel}")
             dest = os.path.join(tmp_dir, rel)
             os.makedirs(os.path.dirname(dest), exist_ok=True)
-            with open(dest, "w", encoding="utf-8") as f:
+            with open(dest, "w", encoding="utf-8", newline="") as f:
                 f.write(content if isinstance(content, str) else str(content))
             expected.append(rel)
         ok, missing, _extra, _vd = validate_skill_dir(tmp_dir, expected)
         if not ok:
-            _rmtree_safe(tmp_dir)
-            return False, f"skill_files incomplete, missing: {', '.join(missing[:10])}"
+            return _fail(f"skill_files incomplete, missing: {', '.join(missing[:10])}")
         _ok_drift, _drift_reason = _apply_baseline_check(
             tmp_dir, skill_name, baseline_dir, scope, meta)
         if not _ok_drift:
-            _rmtree_safe(tmp_dir)
-            return False, _drift_reason
+            return _fail(_drift_reason)
         dst = os.path.join(skills_root, skill_name)
         _atomic_install(tmp_dir, dst)
         return True, ""
     except Exception as e:
-        _rmtree_safe(tmp_dir)
-        return False, f"skill_files materialize failed: {e}"
+        return _fail(f"skill_files materialize failed: {e}")
 
 def materialize_skill_zip_atomic(skills_root: str, zip_bytes: bytes,
                                  baseline_dir=None, scope: str = "",
@@ -216,6 +287,13 @@ def materialize_skill_dir_atomic(skills_root: str, skill_name: str, src_dir: str
         return False, f"local skill dir invalid: {src_dir}"
     os.makedirs(skills_root, exist_ok=True)
     tmp_dir = os.path.join(skills_root, f"{TMP_PREFIX}-{skill_name}-{uuid.uuid4().hex[:8]}")
+    prune_skill_residue(skills_root, skill_name)
+
+    def _fail(reason: str):
+        _rmtree_safe(tmp_dir)
+        prune_skill_residue(skills_root, skill_name)
+        return False, reason
+
     try:
         shutil.copytree(src_dir, tmp_dir)
         expected = []
@@ -224,18 +302,120 @@ def materialize_skill_dir_atomic(skills_root: str, skill_name: str, src_dir: str
                 expected.append(os.path.relpath(os.path.join(root, fn), tmp_dir))
         ok, missing, _extra, _vd = validate_skill_dir(tmp_dir, expected)
         if not ok:
-            _rmtree_safe(tmp_dir)
-            return False, f"local skill incomplete, missing: {', '.join(missing[:10])}"
+            return _fail(f"local skill incomplete, missing: {', '.join(missing[:10])}")
         _ok_drift, _drift_reason = _apply_baseline_check(
             tmp_dir, skill_name, baseline_dir, scope, meta)
         if not _ok_drift:
-            _rmtree_safe(tmp_dir)
-            return False, _drift_reason
+            return _fail(_drift_reason)
         _atomic_install(tmp_dir, os.path.join(skills_root, skill_name))
         return True, ""
     except Exception as e:
-        _rmtree_safe(tmp_dir)
-        return False, f"local skill materialize failed: {e}"
+        return _fail(f"local skill materialize failed: {e}")
+
+# `skills detail` 返回 SKILL.md 正文（content）与 `files` 清单（路径+大小，
+# 不含脚本/references 正文）；`--skill_id` 支持数字 id 或技能名。脚本/references
+# 只能从同一响应的 `zip_url` 整包下载解压恢复。
+SKILL_DETAIL_CONTRACT_TEXT = (
+    "`grape skills detail` returns the SKILL.md body in `content` and a `files` "
+    "manifest (paths and sizes) that does not include script or reference file "
+    "bodies; `--skill_id` accepts a numeric skill id or a skill name. Recover "
+    "scripts and references from the `zip_url` package in that detail response "
+    "(the archive has a top-level `<skill>/` directory)."
+)
+
+# 恢复脚本从这里读 `zip_url`：指引必须把 detail 输出重定向到同一路径，
+# 否则脚本找不到文件。
+SKILL_DETAIL_FILE = "/tmp/skill-detail.json"
+
+
+def _skill_recovery_target(skill_name: str, skill_dir: str) -> tuple[str, str]:
+    """返回 (skills_root, 技能目录)：只用任务注入根，不以环境变量或 '.' 兜底。"""
+    root = (skill_dir or "").strip()
+    name = (skill_name or "").strip()
+    if root:
+        return root, (os.path.join(root, name) if name else root)
+    placeholder = "<task-injected skills root>"
+    return placeholder, (os.path.join(placeholder, name) if name else placeholder)
+
+
+def _skill_zip_extract_script(skill_name: str = "", skill_dir: str = "") -> str:
+    root, _dst = _skill_recovery_target(skill_name, skill_dir)
+    return (
+        "python3 - <<'PY'\n"
+        "import io, json, os, urllib.request, zipfile\n"
+        f"d = json.load(open({SKILL_DETAIL_FILE!r}))\n"
+        f"skills_root = {root!r}\n"
+        "data = urllib.request.urlopen(d['zip_url']).read()\n"
+        "with zipfile.ZipFile(io.BytesIO(data)) as zf:\n"
+        "    zf.extractall(skills_root)\n"
+        "    for info in zf.infolist():\n"
+        "        mode = info.external_attr >> 16\n"
+        "        if mode and not info.is_dir():\n"
+        "            p = os.path.join(skills_root, info.filename)\n"
+        "            if os.path.isfile(p):\n"
+        "                os.chmod(p, mode & 0o777)\n"
+        "PY"
+    )
+
+
+def skill_recovery_steps_text(skill_name: str = "", skill_dir: str = "") -> str:
+    """降级恢复步骤（FALLBACK.md 与 prompt 降级说明共用的单一来源）。"""
+    name = skill_name or "<skill>"
+    root, dst = _skill_recovery_target(skill_name, skill_dir)
+    q_name = shlex.quote(skill_name) if skill_name else "<skill>"
+    detail_arg = shlex.quote(skill_name) if skill_name else "<skill_id>"
+    script = "\n".join("    " + line
+                       for line in _skill_zip_extract_script(skill_name, skill_dir)
+                       .splitlines())
+    return (
+        "## How to recover\n\n"
+        f"{SKILL_DETAIL_CONTRACT_TEXT}\n\n"
+        "1. Look the skill up by name to resolve `skill_id` (or pass the skill name\n"
+        "   directly to `--skill_id`, which resolves non-numeric names):\n\n"
+        f"    grape skills search --q {q_name} --json-out      # -> skill_id\n\n"
+        "2. Fetch the detail response (SKILL.md `content`, `files` manifest, `zip_url`):\n\n"
+        f"    grape skills detail --skill_id {detail_arg} --json-out > {SKILL_DETAIL_FILE}\n\n"
+        f"3. Download the `zip_url` archive and extract it into the task-injected skills\n"
+        f"   root `{root}` (restores `{dst}`; archive root is `{name}/`), preserving\n"
+        "   Unix permission bits:\n\n"
+        f"{script}\n\n"
+        "Then follow the recovered SKILL.md instructions. This matches the [Skill\n"
+        "Materialization Notice] in the task prompt, which names the same recovery path.\n"
+    )
+
+
+def skill_recovery_hint_text(skill_name: str = "", skill_dir: str = "") -> str:
+    """prompt 降级说明用的紧凑恢复指引（与 FALLBACK.md 同源事实）。"""
+    name = skill_name or "<skill>"
+    root, dst = _skill_recovery_target(skill_name, skill_dir)
+    q_name = shlex.quote(skill_name) if skill_name else "<skill>"
+    detail_arg = shlex.quote(skill_name) if skill_name else "<skill_id>"
+    script = _skill_zip_extract_script(skill_name, skill_dir)
+    return (
+        f"{SKILL_DETAIL_CONTRACT_TEXT} Steps: `grape skills search --q {q_name} "
+        f"--json-out` -> `grape skills detail --skill_id {detail_arg} --json-out "
+        f"> {SKILL_DETAIL_FILE}` "
+        f"(a skill name also works; SKILL.md is in `content`; the extractor below "
+        f"reads this file) -> extract the "
+        f"`zip_url` archive into `{root}` to restore `{dst}` with Unix permission "
+        f"bits preserved:\n{script}"
+    )
+
+
+def skill_fallback_notice_text(skill_name: str, reason: str = "", stage: str = "",
+                               skill_dir: str = "") -> str:
+    dst = os.path.join(skill_dir, skill_name) if skill_dir and skill_name else skill_dir
+    return (
+        "# Skill Materialization Fallback Notice\n\n"
+        "This is NOT a SKILL.md - it is a degraded-delivery notice (Issue #607).\n"
+        "Skill materialization failed and this directory has no skill content.\n\n"
+        f"- Skill name: {skill_name}\n"
+        f"- Failed stage: {stage or 'unknown'}\n"
+        f"- Failure reason: {reason or 'unknown'}\n"
+        f"- Local directory: {dst or 'unknown'}\n\n"
+        + skill_recovery_steps_text(skill_name, skill_dir)
+    )
+
 
 def write_skill_fallback(skills_root: str, skill_name: str,
                          reason: str = "", stage: str = "") -> bool:
@@ -246,22 +426,8 @@ def write_skill_fallback(skills_root: str, skill_name: str,
         if os.path.isfile(os.path.join(dst, "SKILL.md")):
             return False
         os.makedirs(dst, exist_ok=True)
-        content = (
-            "# Skill Materialization Fallback Notice\n\n"
-            "This is NOT a SKILL.md - it is a degraded-delivery notice (Issue #607).\n"
-            "Skill materialization failed and this directory has no skill content.\n\n"
-            f"- Skill name: {skill_name}\n"
-            f"- Failed stage: {stage or 'unknown'}\n"
-            f"- Failure reason: {reason or 'unknown'}\n"
-            f"- Local directory: {dst}\n\n"
-            "## How to recover\n\n"
-            "Fetch the authoritative skill content with:\n\n"
-            f"    grape skills detail --skill {skill_name}\n\n"
-            "(or call the platform skills API), then follow the retrieved SKILL.md\n"
-            "instructions. This matches the [Skill Materialization Notice] in the\n"
-            "task prompt, which refers to the same `grape skills detail` path.\n"
-        )
-        with open(os.path.join(dst, FALLBACK_FILENAME), "w", encoding="utf-8") as f:
+        content = skill_fallback_notice_text(skill_name, reason, stage, skills_root)
+        with open(os.path.join(dst, FALLBACK_FILENAME), "w", encoding="utf-8", newline="") as f:
             f.write(content)
         _log_fallback.warning(
             f"[skill] fallback file written: skill={skill_name} "
@@ -273,18 +439,173 @@ def write_skill_fallback(skills_root: str, skill_name: str,
             f"stage={stage}: {e}")
         return False
 
-# Issue #6523：职责 CLI 命令卡。仅 soul-only 任务物化——skill 节点自带
-# references/grape-cli-reference.md，重复注入只会无端扩大上下文。
+SKILL_REPULL_CAUSE = "skill_materialize_transient"
+SKILL_BINDING_CAUSE = "skill_binding_invalid"
+
+REPULL_MAX_ENV = "GRAPE_SKILL_REPULL_MAX"
+REPULL_WINDOW_ENV = "GRAPE_SKILL_REPULL_WINDOW"
+_REPULL_MAX_DEFAULT = 3
+_REPULL_WINDOW_DEFAULT = 3600
+
+_repull_guard = threading.Lock()
+_repull_history: dict = {}
+
+def _repull_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    return value if value >= 1 else default
+
+def _repull_take_window(skill_name: str, now: float) -> tuple:
+    cap = _repull_int_env(REPULL_MAX_ENV, _REPULL_MAX_DEFAULT)
+    window = _repull_int_env(REPULL_WINDOW_ENV, _REPULL_WINDOW_DEFAULT)
+    with _repull_guard:
+        for _name in [n for n, ts in _repull_history.items()
+                      if not [t for t in (ts or []) if now - t < window]]:
+            _repull_history.pop(_name, None)
+        stamps = [t for t in (_repull_history.get(skill_name) or [])
+                  if now - t < window]
+        used = len(stamps) + 1
+        if used <= cap:
+            stamps.append(now)
+            _repull_history[skill_name] = stamps
+    return used <= cap, used, cap
+
+def reset_skill_repull_window() -> None:
+    with _repull_guard:
+        _repull_history.clear()
+
+
+def build_repull_fetch(*, zip_url: str = "", obs_key: str = "",
+                       fetch_url=None, fetch_key=None):
+    if not (zip_url and callable(fetch_url)) \
+            and not (obs_key and callable(fetch_key)):
+        return None
+
+    def _fetch():
+        if zip_url and callable(fetch_url):
+            raw = fetch_url(zip_url)
+            if raw:
+                return raw
+        if obs_key and callable(fetch_key):
+            return fetch_key(obs_key)
+        return None
+    return _fetch
+
+
+def apply_repull_verdict(sv: dict, repull: dict | None) -> dict:
+    out = dict(sv or {})
+    rp = repull if isinstance(repull, dict) else {}
+    if out.get("ok") is False and str(rp.get("cause") or "") == SKILL_REPULL_CAUSE:
+        out["cause"] = SKILL_REPULL_CAUSE
+        out["reason"] = (f"{out.get('reason') or ''} | re-pull: "
+                         f"{rp.get('detail') or rp.get('status')} "
+                         f"(attempts={rp.get('attempts') or 0})")
+    return out
+
+
+def _repull_fetch_and_install(skills_root: str, name: str, *, scope: str,
+                              fetch_zip=None, source_dir: str = "",
+                              meta: dict | None = None) -> tuple:
+    _meta = meta if isinstance(meta, dict) else {}
+    ok = False
+    detail = ""
+    source = ""
+    raw: bytes | None = None
+    if callable(fetch_zip):
+        try:
+            raw = fetch_zip()
+        except Exception as e:
+            raw = None
+            detail = f"registry zip fetch raised: {e}"
+        if raw:
+            source = "obs_zip"
+            _ok, installed, reason = materialize_skill_zip_atomic(
+                skills_root, raw, scope=scope, meta=_meta)
+            if not _ok:
+                detail = f"zip materialize failed: {reason}"
+            elif name not in installed:
+                detail = (f"registry package lacks bound skill '{name}' "
+                          f"(installed: {', '.join(installed[:5])})")
+            else:
+                ok = True
+        elif not detail:
+            detail = "registry zip fetch returned no content"
+    else:
+        detail = ("dispatch carried no fetch channel for the bound skill; "
+                  "the next dispatch re-issues it")
+    if not ok and source_dir:
+        ok2, reason2 = materialize_skill_dir_atomic(
+            skills_root, name, source_dir, scope=scope, meta=_meta)
+        source = source or "registry_dir"
+        if ok2:
+            ok = True
+            detail = ""
+        elif not detail:
+            detail = f"registry dir materialize failed: {reason2}"
+    if ok and not os.path.isfile(os.path.join(skills_root, name, "SKILL.md")):
+        ok = False
+        detail = f"bound skill '{name}' still absent after re-pull"
+    return ok, (detail or "")[:300], source
+
+
+def repull_registered_skill(skills_root: str, skill_name: str, *,
+                            skill_id=0, scope: str = "", fetch_zip=None,
+                            source_dir: str = "", meta: dict | None = None,
+                            stage: str = "") -> dict:
+    name = (skill_name or "").strip()
+    out = {"status": "failed", "cause": SKILL_BINDING_CAUSE, "attempts": 0,
+           "rate_limited": False, "source": "", "detail": "",
+           "skill": name, "skill_id": int(skill_id or 0),
+           "scope": str(scope or ""), "stage": stage or ""}
+    if not name or not skills_root:
+        out["detail"] = "no bound skill name or skills root; nothing to re-pull"
+        return out
+    if not (int(skill_id or 0) or str(scope or "").strip() or fetch_zip or source_dir):
+        out["detail"] = f"no registry record backs bound skill '{name}'; binding invalid"
+        return out
+    out["cause"] = SKILL_REPULL_CAUSE
+    allowed, used, cap = _repull_take_window(name, time.monotonic())
+    out["attempts"] = used
+    if not allowed:
+        out["status"] = "skipped"
+        out["rate_limited"] = True
+        out["detail"] = (f"re-pull throttled: {used}/{cap} attempts within "
+                         f"{_repull_int_env(REPULL_WINDOW_ENV, _REPULL_WINDOW_DEFAULT)}s "
+                         f"window; defer to next dispatch")
+        _log_fallback.warning(f"[skill] re-pull throttled: skill={name} "
+                              f"skill_id={out['skill_id']} scope={out['scope'] or '-'} "
+                              f"attempts={used}/{cap} stage={stage or '-'} pid={os.getpid()}")
+        return out
+    try:
+        ok, detail, source = _repull_fetch_and_install(
+            skills_root, name, scope=out["scope"], fetch_zip=fetch_zip,
+            source_dir=source_dir, meta=meta)
+    except Exception as e:
+        ok, detail, source = False, f"re-pull raised: {e}"[:300], ""
+    out["status"] = "ok" if ok else "failed"
+    out["detail"] = detail
+    out["source"] = source
+    if ok:
+        out["cause"] = ""
+    _log_fallback.warning(
+        f"[skill] re-pull {'ok' if ok else 'failed'}: skill={name} "
+        f"skill_id={out['skill_id']} scope={out['scope'] or '-'} "
+        f"source={out['source'] or '-'} attempts={used}/{cap} "
+        f"stage={stage or '-'} pid={os.getpid()} "
+        f"detail={(out['detail'] or '-')[:200]}")
+    return out
+
 CLI_REFERENCE_DIRNAME = "_cli-reference"
 CLI_REFERENCE_ROLES = frozenset(("vod", "issue", "coding", "qa", "sre", "chat"))
+CLI_REFERENCE_SHIPPED_FILES = ("grape-cli-reference.md", "grape-cli-installation.md")
 
 def is_soul_only_task(skill_name: str, env: dict | None = None,
                       evt: dict | None = None) -> bool:
-    """判定任务是否 soul-only：skill 为空且带 Soul 标记。
-
-    标记来源二选一：worker 侧 env ``GRAPE_SOUL_NODE=1``（#5999 快照下发），
-    direct 侧 evt ``_soul`` 正文（#5999 派发写入）。两者皆无 → 老场景/技能节点。
-    """
     if str(skill_name or "").strip():
         return False
     if str((env or {}).get("GRAPE_SOUL_NODE") or "") == "1":
@@ -293,8 +614,40 @@ def is_soul_only_task(skill_name: str, env: dict | None = None,
         return True
     return bool(str((evt or {}).get("_soul") or "").strip())
 
+def skill_pack_has_cli_reference(skill_dir: str, skill_name: str) -> tuple:
+    name = str(skill_name or "").strip()
+    if not name:
+        return False, "no skill name"
+    refs = os.path.join(str(skill_dir or ""), name, "references")
+    if not os.path.isdir(refs):
+        return False, f"references directory missing: {refs}"
+    try:
+        entries = set(os.listdir(refs))
+    except OSError as e:
+        return False, f"references directory unreadable: {e}"
+    found = [fn for fn in CLI_REFERENCE_SHIPPED_FILES if fn in entries]
+    if found:
+        return True, f"skill pack ships {', '.join(found)}"
+    return False, f"skill pack references lacks {', '.join(CLI_REFERENCE_SHIPPED_FILES)}"
+
+def needs_cli_card(skill_name: str, skill_dir: str, agent_type: str = "",
+                   env: dict | None = None, evt: dict | None = None) -> dict:
+    result = {"needs": False, "branch": "", "detail": ""}
+    if is_soul_only_task(skill_name, env=env, evt=evt):
+        result.update(needs=True, branch="soul_only",
+                      detail="soul-only node without skill")
+        return result
+    name = str(skill_name or "").strip()
+    if not name:
+        result["detail"] = "no skill bound"
+        return result
+    has_reference, detail = skill_pack_has_cli_reference(skill_dir, name)
+    result["detail"] = detail
+    if not has_reference:
+        result.update(needs=True, branch="external_skill")
+    return result
+
 def _cli_reference_assets_dir() -> str:
-    """命令卡入库目录（``assets/cli-reference``）；允许环境变量覆盖便于部署/测试。"""
     override = str(os.environ.get("GRAPE_CLI_REFERENCE_ASSETS_DIR") or "").strip()
     if override:
         return override
@@ -302,7 +655,6 @@ def _cli_reference_assets_dir() -> str:
         os.path.dirname(__file__), "..", "..", "..", "..", "assets", "cli-reference"))
 
 def read_cli_reference_asset(agent_type: str) -> tuple:
-    """读取职责命令卡资产；返回 ``(content, source)``。缺失/非法职责返回 ``("", 原因)``。"""
     role = str(agent_type or "").strip()
     if role not in CLI_REFERENCE_ROLES:
         return "", f"cli reference card role unsupported: {role or '(empty)'}"
@@ -318,7 +670,7 @@ def _atomic_write_text(dest: str, content: str) -> None:
     os.makedirs(parent, exist_ok=True)
     tmp = f"{dest}.tmp-{uuid.uuid4().hex[:8]}"
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
+        with open(tmp, "w", encoding="utf-8", newline="") as f:
             f.write(content)
         os.replace(tmp, dest)
     except Exception:
@@ -329,11 +681,6 @@ def _atomic_write_text(dest: str, content: str) -> None:
         raise
 
 def materialize_cli_reference_card(skills_root: str, agent_type: str) -> dict:
-    """把职责命令卡原子写入 ``skills_root/_cli-reference/``（幂等）。
-
-    返回 ``{"status": ok|missing|degraded, "detail", "path", "rel", "sha"}``；
-    调用方必须在 ``status != ok`` 时降级（不出 prompt 指针、留痕），不得阻断任务。
-    """
     role = str(agent_type or "").strip()
     result = {"status": "missing", "detail": "", "path": "", "rel": "", "sha": ""}
     content, source = read_cli_reference_asset(role)
@@ -357,9 +704,24 @@ def materialize_cli_reference_card(skills_root: str, agent_type: str) -> dict:
     return result
 
 def cli_reference_pointer_line(path: str) -> str:
-    """soul-only prompt 的唯一 CLI 卡指针（一行指向可读文件，不内联命令）。"""
     return (f"\n\ngrape CLI 命令全集（本职责）: {path}\n"
-            "——动手前用 read 工具按需查阅；认证与安装说明在文件头部。")
+            "——动手前用 read 工具按需查阅；认证与安装说明在文件头部。\n"
+            "涉及平台操作（建 PR / 评论 / 查任务 / 收尾等）时，一律用本卡中的 grape 命令执行。")
+
+
+def emit_cli_card_pointer(prompt: str, skills_root: str, agent_type: str,
+                          skill_name: str = "") -> str:
+    if skill_name:
+        _need = needs_cli_card(skill_name, skills_root, agent_type)
+        if not _need.get("needs"):
+            return prompt
+    _card = materialize_cli_reference_card(skills_root, agent_type)
+    if _card.get("status") != "ok":
+        _log.warning(
+            f"cli_reference_card_missing agent_type={agent_type or '-'} "
+            f"status={_card.get('status')} detail={_card.get('detail')}")
+        return prompt
+    return prompt + cli_reference_pointer_line(_card["path"])
 
 def materialize_skill_with_fallback(skills_root: str, skill_name: str, primary,
                                      agent_type: str = "",
@@ -372,9 +734,6 @@ def materialize_skill_with_fallback(skills_root: str, skill_name: str, primary,
     except Exception as e:
         kind, payload = "none", f"primary source error: {e}"
 
-    # Issue #1635 review：scope/skill_id 支持惰性取值（callable）。服务端主渠道的来源
-    # meta 由 primary() 执行时才写入，若调用点在参数求值阶段直接读取 dict 会恒为空
-    # （scope="" skill_id=0），导致 direct/服务端主链路漂移校验被完全跳过。
     if callable(scope):
         try:
             scope = scope() or ""
@@ -386,7 +745,6 @@ def materialize_skill_with_fallback(skills_root: str, skill_name: str, primary,
         except Exception:
             skill_id = 0
 
-    # baseline_dir=None 且未指定 scope → 不做漂移校验（向后兼容旧调用）
     _baseline = baseline_dir if baseline_dir is not None else ("" if scope else None)
     _meta: dict = {}
 
@@ -395,8 +753,6 @@ def materialize_skill_with_fallback(skills_root: str, skill_name: str, primary,
         _zip_ok, _skills, reason = materialize_skill_zip_atomic(
             skills_root, payload or b"", baseline_dir=_baseline, scope=scope, meta=_meta)
         ok = _zip_ok
-        # Issue #564 review：zip 部分成功（或全成功）都必须确认目标 skill_name
-        # 属于实际 installed 列表，否则视为未物化 → 进入官方包回退链。
         if ok and skill_name and skill_name not in (_skills or []):
             ok = False
             reason = (f"target skill '{skill_name}' not in materialized list "
@@ -418,7 +774,6 @@ def materialize_skill_with_fallback(skills_root: str, skill_name: str, primary,
             result, skills_root, skill_name, skill_id, scope, skill_type,
             _baseline, _meta, kind)
 
-    # 主渠道失败/缺失 → 回退官方技能包（resolve_official_skill_path → 本地目录 copytree）
     _fb_reason = reason if kind != "none" else (payload or "skill source unavailable")
     try:
         from src.kernel.config import resolve_official_skill_path
@@ -435,11 +790,7 @@ def materialize_skill_with_fallback(skills_root: str, skill_name: str, primary,
             result["detail"] = f"primary skill source failed ({_fb_reason}); " \
                                f"materialized official skill package instead"
             result["skill_dir"] = os.path.join(skills_root, _fb_official_name)
-            # Issue #3914 D：回退结果带替身技能名（declared_fallback 判定的单点来源，
-            # 调用点无需用 basename(skill_dir) 反推）
             result["skill_name"] = _fb_official_name
-            # 官方回退内容与来源口径一致：scope=official，skill_id 未知记 0（不使用主
-            # 渠道 skill_id，避免「主来源 id + 官方 digest」溯源错配，review）。
             result.update(build_skill_drift_and_source(
                 skills_root, _fb_official_name, 0, "official", skill_type,
                 _baseline if _baseline is not None else ""))
@@ -448,7 +799,6 @@ def materialize_skill_with_fallback(skills_root: str, skill_name: str, primary,
     else:
         _fb_reason = f"{_fb_reason}; official skill package not found"
 
-    # Issue #617：按名未命中 → 按 agent_type 回退官方检查器（resolver 由服务端注入）
     if agent_type and callable(agent_type_fallback):
         _fb_skill = {}
         try:
@@ -464,13 +814,11 @@ def materialize_skill_with_fallback(skills_root: str, skill_name: str, primary,
                 result["status"] = "fallback"
                 result["skill_dir"] = os.path.join(skills_root, _fb_name)
                 result["skill_id"] = _fb_id
-                # Issue #3914 D：同上，替身技能名随结果返回（门禁按它判 declared_fallback）
                 result["skill_name"] = _fb_name
                 result["detail"] = (
                     f"skill '{skill_name}' not found ({_fb_reason}); materialized official "
                     f"checker '{_fb_name}' for agent_type '{agent_type}' instead "
                     f"(fetch via `grape skills detail --skill_id {_fb_id}`)")
-                # review：agent_type 回退同样构造 source/drift（官方检查器 scope=official）
                 result.update(build_skill_drift_and_source(
                     skills_root, _fb_name, _fb_id, "official", skill_type,
                     _baseline if _baseline is not None else ""))
@@ -496,13 +844,111 @@ def _scan_materialized_skills(skill_dir: str) -> list:
         pass
     return skills
 
-# Issue #887：evt 携带一致性判定结果的契约键（event_pipeline / scheduler 共用，
-# 消除跨 ~500 行的魔法字符串隐式耦合；缺失时调用方显式降级放行 + 告警）。
 SKILL_CONSISTENCY_KEY = "_skill_consistency"
 
+VERIFY_WAIT_ENV = "GRAPE_SKILL_VERIFY_WAIT_SEC"
+VERIFY_BACKOFF_ENV = "GRAPE_SKILL_VERIFY_BACKOFF_SEC"
+_VERIFY_WAIT_DEFAULT = 3.0
+_VERIFY_BACKOFF_DEFAULT = 0.2
+_VERIFY_BACKOFF_CAP = 0.5
+_VERIFY_WAIT_MAX = 30.0
+_VERIFY_BACKOFF_MAX = _VERIFY_WAIT_MAX / 15
+_VERIFY_BACKOFF_FLOOR = 0.02
+
+def _verify_env_float(name: str, default: float, upper: float | None = None) -> float:
+    try:
+        _v = float(os.environ.get(name, "") or default)
+    except (TypeError, ValueError):
+        _v = float(default)
+    if not math.isfinite(_v):
+        _v = float(default)
+    if _v < 0:
+        _v = 0.0
+    if upper is not None and _v > upper:
+        _v = upper
+    return _v
+
+def verify_wait_budget() -> float:
+    return _verify_env_float(VERIFY_WAIT_ENV, _VERIFY_WAIT_DEFAULT, _VERIFY_WAIT_MAX)
+
+def verify_backoff_interval() -> float:
+    return max(_VERIFY_BACKOFF_FLOOR, _verify_env_float(VERIFY_BACKOFF_ENV,
+                                      _VERIFY_BACKOFF_DEFAULT,
+                                      _VERIFY_BACKOFF_MAX))
+
+def _skills_dir_signature(skill_dir: str) -> str:
+    try:
+        return ",".join(sorted(os.listdir(skill_dir)))
+    except Exception:
+        return ""
+
+def _wait_for_bound_skill(skill_dir: str, bound: str,
+                          budget: float | None = None) -> dict:
+    _budget = verify_wait_budget() if budget is None else max(0.0, float(budget))
+    out = {"found": os.path.isfile(os.path.join(skill_dir, bound, "SKILL.md")),
+           "attempts": 0, "waited_sec": 0.0, "progressed": False}
+    if out["found"] or _budget <= 0:
+        return out
+    _t0 = time.monotonic()
+    _deadline = _t0 + _budget
+    _interval = verify_backoff_interval()
+    _sig = _skills_dir_signature(skill_dir)
+    while True:
+        _remaining = _deadline - time.monotonic()
+        if _remaining <= 0:
+            from src.kernel.batch_fault_metrics import fault_inc
+            fault_inc("skill_materialize_timeout", detail="wait_budget_expired")
+            break
+        time.sleep(min(_interval, _remaining))
+        out["attempts"] += 1
+        if os.path.isfile(os.path.join(skill_dir, bound, "SKILL.md")):
+            out["found"] = True
+            break
+        _sig_now = _skills_dir_signature(skill_dir)
+        if _sig_now != _sig:
+            out["progressed"] = True
+            _sig = _sig_now
+        _interval = min(_interval * 2, _VERIFY_BACKOFF_CAP)
+    out["waited_sec"] = round(time.monotonic() - _t0, 3)
+    return out
+
+def _with_skill_diagnostics(sv: dict, skill_dir: str, bound: str,
+                            progressed: bool = False,
+                            elsewhere: bool = False) -> dict:
+    from datetime import datetime, timezone
+    sv["expected_dir"] = os.path.abspath(os.path.join(skill_dir, bound))
+    sv["contents"] = _scan_materialized_skills(skill_dir)
+    sv["checked_at"] = datetime.now(timezone.utc).isoformat()
+    if progressed:
+        sv["category"] = "materializing"
+    elif elsewhere or sv["contents"]:
+        sv["category"] = "materialized_elsewhere"
+    else:
+        sv["category"] = "not_materialized"
+    return sv
+
 def skill_mismatch_error(sv: dict) -> str:
-    _reason = (sv or {}).get("reason") or "skill consistency check failed"
-    return f"[skill_mismatch] {_reason}"
+    sv = sv or {}
+    _reason = sv.get("reason") or "skill consistency check failed"
+    _cause = str(sv.get("cause") or "").strip()
+    if _cause == SKILL_REPULL_CAUSE:
+        msg = f"[skill_mismatch] {SKILL_REPULL_CAUSE}: {_reason}"
+    else:
+        msg = f"[skill_mismatch] {_reason}"
+    _diag: list = []
+    if sv.get("expected_dir"):
+        _diag.append(f"expected_dir={sv['expected_dir']}")
+    if "contents" in sv:
+        _diag.append(f"actual_contents=[{', '.join(sv.get('contents') or [])}]")
+    if sv.get("category"):
+        _diag.append(f"category={sv['category']}")
+    if sv.get("checked_at"):
+        _diag.append(f"checked_at={sv['checked_at']}")
+    if "retries" in sv:
+        _diag.append(f"retries={sv['retries']}")
+    if not _diag:
+        return msg
+    return msg + "\n  " + " ".join(_diag)
 
 def _verify_skill_execution_consistency_core(skill_name: str, skill_dir: str,
                                              skill_fallback: dict | None = None,
@@ -513,7 +959,8 @@ def _verify_skill_execution_consistency_core(skill_name: str, skill_dir: str,
     if _origin not in ("context_named", "explicit"):
         _origin = ""
     result = {"ok": True, "bound": bound, "actual": bound,
-              "source": _origin or "bound", "reason": "", "local_cache": []}
+              "source": _origin or "bound", "reason": "", "local_cache": [],
+              "retries": 0, "waited_sec": 0.0}
     if not bound:
         result.update({"actual": "", "source": "unbound",
                        "reason": "no bound skill; engine local cache may apply as fallback"})
@@ -528,13 +975,18 @@ def _verify_skill_execution_consistency_core(skill_name: str, skill_dir: str,
         result.update({"actual": _fb_name, "source": "declared_fallback",
                        "ok": _chk["ok"], "reason": _chk["detail"]})
         return result
-    # 引擎原生缓存（extra_scan_dirs）：绑定同名技能存在 → 引擎按绑定名加载，内容一致
+    _wait = _wait_for_bound_skill(skill_dir, bound)
+    result["retries"] = _wait["attempts"]
+    result["waited_sec"] = _wait["waited_sec"]
+    if _wait["found"]:
+        result.update({"source": "materialized",
+                       "reason": (f"bound skill materialized after bounded wait "
+                                  f"({_wait['attempts']} retries, {_wait['waited_sec']}s)")})
+        return result
     _extra = [d for d in (extra_scan_dirs or []) if d and os.path.isdir(d)]
     _extra_others: list[str] = []
     for _d in _extra:
         _extra_others.extend(s for s in _scan_materialized_skills(_d) if s != bound)
-    # 绑定未物化：任务技能目录本地缓存若存在其它技能，执行将由缓存决定 → 拒绝（fail-fast）
-    # （seq=46108 原始场景：残留优先于 FALLBACK.md，杜绝静默跑错流程）
     _others = [s for s in _scan_materialized_skills(skill_dir) if s != bound]
     if _others:
         result.update({"ok": False, "actual": _others[0], "source": "local_cache",
@@ -543,12 +995,14 @@ def _verify_skill_execution_consistency_core(skill_name: str, skill_dir: str,
                                   f"refusing execution to prevent silent wrong-skill run "
                                   f"(Issue #887)"),
                        "local_cache": _others})
-        return result
+        return _with_skill_diagnostics(result, skill_dir, bound,
+                                       progressed=_wait["progressed"])
     if os.path.isfile(os.path.join(skill_dir, bound, FALLBACK_FILENAME)):
         result.update({"source": "degraded_recovery",
                        "reason": ("bound skill not materialized; FALLBACK.md instructs "
-                                  "authoritative fetch via `grape skills detail` "
-                                  "(Issue #607 recovery, actual stays bound)"),
+                                  "authoritative fetch via `grape skills detail` + "
+                                  "`zip_url` package recovery "
+                                  "(Issue #607/#7638 recovery, actual stays bound)"),
                        "local_cache": _extra_others[:10]})
         return result
     if any(os.path.isfile(os.path.join(_d, bound, "SKILL.md")) for _d in _extra):
@@ -558,8 +1012,6 @@ def _verify_skill_execution_consistency_core(skill_name: str, skill_dir: str,
                                   "the bound skill by name (Issue #887)"),
                        "local_cache": _extra_others[:10]})
         return result
-    # 引擎原生缓存残留（seq=46108 原生缓存版）：绑定无处可加载 + 原生缓存持有其它
-    # 技能 + 无 FALLBACK.md 权威取回指引 → 引擎将随原生缓存跑错技能 → 拒绝。
     if _extra_others:
         result.update({"ok": False, "actual": _extra_others[0], "source": "engine_native",
                        "reason": (f"bound skill '{bound}' not materialized anywhere while "
@@ -567,11 +1019,13 @@ def _verify_skill_execution_consistency_core(skill_name: str, skill_dir: str,
                                   f"[{', '.join(_extra_others[:5])}]; refusing execution "
                                   f"to prevent silent wrong-skill run (Issue #887)"),
                        "local_cache": _extra_others[:10]})
-        return result
+        return _with_skill_diagnostics(result, skill_dir, bound,
+                                       progressed=_wait["progressed"], elsewhere=True)
     result.update({"source": "missing",
                    "reason": "bound skill not materialized and no local cache content; "
                              "prompt instructs authoritative fetch"})
-    return result
+    return _with_skill_diagnostics(result, skill_dir, bound,
+                                   progressed=_wait["progressed"])
 
 def verify_skill_execution_consistency(skill_name: str, skill_dir: str,
                                        skill_fallback: dict | None = None,
@@ -666,6 +1120,14 @@ def compute_skill_drift(skill_dir: str, baseline_dir: str) -> dict:
                             "kind": "baseline_unavailable"}}
     base_manifest = collect_manifest(baseline_dir)
     extra = sorted(set(pkg_manifest) - set(base_manifest))
+    if extra:
+        cited = set()
+        for ref in parse_skill_md_references(os.path.join(skill_dir, "SKILL.md")):
+            try:
+                cited.add(_normalize_rel_path(ref))
+            except ValueError:
+                continue
+        extra = [e for e in extra if not (e.startswith("references/") and e in cited)]
     missing = sorted(set(base_manifest) - set(pkg_manifest))
     base_version = read_skill_version(baseline_dir)
     kind = _version_kind(pkg_version, base_version, bool(extra or missing))
@@ -751,12 +1213,11 @@ def _finalize_skill_result(result: dict, skills_root: str, skill_name: str,
 
 try:
     from src.kernel.config import log as _log
-except Exception:  # pragma: no cover
+except Exception:
     import logging as _logging
 
     _log = _logging.getLogger(__name__)
 
-# Issue #1635：物化包与仓库基线的双向漂移校验。
 MANIFEST_EXCLUDE_NAMES = {FALLBACK_FILENAME}
 
 _SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)")

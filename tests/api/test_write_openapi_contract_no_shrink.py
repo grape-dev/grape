@@ -1,9 +1,3 @@
-"""Issue #1931 C 项（新架构移植版）：write_openapi_contract 的「不缩小契约」保护。
-
-背景：四进程拆分后任一进程的 schema 都只是并集的子集。若调用方用单进程 schema 覆盖，
-磁盘上的全量契约会被静默缩小（CLI 随之丢命令组，2026-11-10 事故形态）。保护规则：
-磁盘已有契约里存在本次 schema 缺失的路径时不覆盖；allow_partial=True 可显式放行。
-"""
 import json
 import logging
 from pathlib import Path

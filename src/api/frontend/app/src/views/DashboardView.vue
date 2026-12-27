@@ -1,14 +1,18 @@
 <template>
   <div class="dbv">
+    <!-- Issue #7037：进入仓库后的托管不完整提示——列表信标进入干活语境不可见，
+         同一 i18n 键与同一跳转（设置页该仓「仓库接入」）。 -->
+    <div v-if="credHintVisible" class="dbv-credhint">
+      <span>{{ hostHintText() }}</span>
+      <a @click="openRepoAccessFromWorkspace">{{ G.I18N.t('settings.host.repo_access_title') }}</a>
+    </div>
     <!-- ═══ 加载/错误态 ═══ -->
     <div v-if="loadError" class="error">{{ loadError }}</div>
-    <div v-else-if="!loaded" class="loading">{{ t('loading') }}</div>
+    <TinyLoadingTip v-else-if="!loaded" :text="t('loading')" />
 
     <!-- ═══ 创建新场景模式 ═══ -->
     <template v-else-if="mode === 'create'">
-      <button class="ap-btn" style="margin-bottom: 12px" @click="exitCreateMode()">
-        ← {{ t('scene_center_title') }}
-      </button>
+      <AGBreadcrumb :items="createCrumbs" />
       <div class="cd dbv-headcard">
         <div class="dbv-headrow">
           <div
@@ -115,10 +119,9 @@
       <!-- PR 订阅 -->
       <div class="det-card-wrap dbv-prsub">
         <div style="flex: 1; min-width: 0">
-          <div class="dbv-prsub-t">PR 订阅</div>
+          <div class="dbv-prsub-t">{{ t('pr_sub_title') }}</div>
           <div class="dbv-prsub-d">
-            开启后，QA Agent 将自动审查所有目标分支匹配本场景工作分支的 Pull
-            Request，审查结果以评论形式回帖到对应 PR
+            {{ t('pr_sub_desc') }}
           </div>
         </div>
         <span class="dbv-switch" :class="{ on: createPrSub }" @click="createPrSub = !createPrSub"
@@ -239,7 +242,7 @@
                 @update:model-value="(v) => pickLinkedRepo(i, v)"
               />
               <select v-model="lr.branch" class="dbv-lrbranch">
-                <option value="">分支（默认 main）</option>
+                <option value="">{{ t('branch_default') }}</option>
                 <option v-for="br in lr.branches" :key="br.name" :value="br.name">
                   {{ br.name }}{{ br.protected ? ' 🔒' : '' }}
                 </option>
@@ -255,11 +258,9 @@
     <!-- ═══ 场景详情页 ═══ -->
     <template v-else-if="mode === 'detail'">
       <div v-if="detailError" class="error">{{ detailError }}</div>
-      <div v-else-if="!detail" class="loading">{{ t('loading') }}</div>
+      <TinyLoadingTip v-else-if="!detail" :text="t('loading')" />
       <template v-else>
-        <button class="ap-btn" style="margin-bottom: 12px" @click="G.app.nav('dash')">
-          ← {{ t('scene_center_title') }}
-        </button>
+        <AGBreadcrumb :items="detailCrumbs" />
         <!-- 名称/描述卡片（内联编辑） -->
         <div class="cd dbv-headcard">
           <div class="dbv-headrow">
@@ -328,6 +329,14 @@
                 </button>
               </template>
             </div>
+            <button
+              class="ap-btn"
+              style="margin-top: 4px"
+              :disabled="copyPersonal.busy"
+              @click="copyToPersonal()"
+            >
+              {{ t('copy_to_personal') }}
+            </button>
             <button class="ap-btn" style="margin-top: 4px" @click="copySceneFromDetail()">
               {{ t('copy_scene') }}
             </button>
@@ -359,6 +368,20 @@
               </button>
             </div>
           </div>
+          <div v-if="detail.scope !== 'official'" class="dbv-namingbar">
+            <span class="dbv-namingbar-t">{{ t('naming_title') }}</span>
+            <select v-model="namingPresetId" class="dbv-naming-select">
+              <option v-for="p in NAMING_PRESETS" :key="p.id" :value="p.id">
+                {{ namingPresetLabel(p) }}
+              </option>
+            </select>
+            <button class="ap-btn bt-mini" @click="applySceneNaming(namingPresetId)">
+              {{ t('naming_apply') }}
+            </button>
+            <button class="ap-btn bt-mini" @click="restoreDefaultNaming()">
+              {{ t('naming_restore_default') }}
+            </button>
+          </div>
           <div class="ap-grid">
             <template
               v-for="(node, i) in flowEditing ? editNodes : viewNodes"
@@ -386,7 +409,7 @@
                   >
                   <span class="ap-nd-name"
                     >{{ agentIcon(node.tag || node.id) }}
-                    {{ agentLabel(node.tag || node.id) }}</span
+                    {{ nodeDisplayName(node) }}</span
                   >
                   <span v-if="nodeSoulActive(node)" class="dbv-soul-badge"
                     :class="{ 'soul-badge-btn': flowEditing }" :title="nodeSoulTitle(node)"
@@ -401,9 +424,23 @@
                   >
                 </div>
                 <div v-if="node.enabled !== false" class="ap-nd-desc">
-                  {{ agentDesc(node.tag || node.id) }}
+                  {{ nodeDuty(node) }}
                 </div>
                 <div v-else class="ap-nd-off-lbl">{{ t('not_needed_in_scene') }}</div>
+                <div v-if="flowEditing && node.enabled !== false" class="ap-nd-naming">
+                  <input
+                    v-model="node.display_name"
+                    class="dbv-naming-input"
+                    maxlength="50"
+                    :placeholder="t('naming_display_name')"
+                  />
+                  <input
+                    v-model="node.duty"
+                    class="dbv-naming-input"
+                    maxlength="200"
+                    :placeholder="t('naming_duty')"
+                  />
+                </div>
                 <div v-if="scopeViolationOf(node)" class="ap-nd-violation">
                   {{ scopeViolationHint(scopeViolationOf(node)) }}
                 </div>
@@ -503,17 +540,16 @@
               v-if="!(flowEditing ? editNodes : viewNodes).length"
               style="padding: 20px; text-align: center; color: var(--t3)"
             >
-              无 Agent 节点
+              {{ t('no_agent_nodes') }}
             </div>
           </div>
         </div>
         <!-- PR 订阅 -->
         <div class="det-card-wrap dbv-prsub">
           <div style="flex: 1; min-width: 0">
-            <div class="dbv-prsub-t">PR 订阅</div>
+            <div class="dbv-prsub-t">{{ t('pr_sub_title') }}</div>
             <div class="dbv-prsub-d">
-              开启后，QA Agent 将自动审查所有目标分支匹配本场景工作分支的 Pull
-              Request，审查结果以评论形式回帖到对应 PR
+              {{ t('pr_sub_desc') }}
             </div>
           </div>
           <span class="dbv-switch" :class="{ on: detailPrSub }" @click="togglePrSubscription()"
@@ -664,7 +700,7 @@
                   @update:model-value="(v) => pickLinkedRepo(i, v)"
                 />
                 <select v-model="lr.branch" class="dbv-lrbranch">
-                  <option value="">分支（默认 main）</option>
+                  <option value="">{{ t('branch_default') }}</option>
                   <option v-for="br in lr.branches" :key="br.name" :value="br.name">
                     {{ br.name }}{{ br.protected ? ' 🔒' : '' }}
                   </option>
@@ -787,10 +823,15 @@
 
     <!-- ═══ 场景中心主页 ═══ -->
     <template v-else>
+      <Teleport to="#wbLoopHeader">
+        <button type="button" class="ap-btn wb-loop-create" @click="enterCreateMode()">+ {{ t('add_scene') }}</button>
+      </Teleport>
       <!-- host banner -->
       <div v-if="hostBanner" :class="['dbv-hostbanner', { error: hostBanner.error }]">
         ⚠️ {{ hostBanner.text }}
-        <button @click="repairHost()">{{ hostBanner.btn }}</button>
+        <button @click="hostBanner.action === 'rebind' ? rebindCredential() : repairHost()">
+          {{ hostBanner.btn }}
+        </button>
       </div>
       <!-- Hero -->
       <div class="ap-hero">
@@ -799,12 +840,25 @@
           <div style="flex: 1">
             <div class="ap-hero-title">
               {{ dashOwner }}/{{ dashName }}
-              <span class="dbv-rolepill">{{
-                role === 'Maintainer' ? t('hero_maintainer') : t('hero_member')
-              }}</span>
+              <span v-if="vcsTip" class="dbv-vcs-wrap dbv-vcs-wrap-pill">
+                <span :class="['dbv-rolepill', 'is-tip', vcsAccess.status !== 'known' ? 'is-muted' : '']" tabindex="0" :aria-describedby="vcsTipIdPill">{{ vcsRoleLabel }}<span class="dbv-tipmark" aria-hidden="true">ⓘ</span></span>
+                <span :id="vcsTipIdPill" class="dbv-vcs-tip" role="tooltip">
+                  <span class="dbv-vcs-tip-row"><b>{{ t('hero_vcs_tip_meaning_label') }}</b>{{ vcsTip.meaning }}</span>
+                  <span class="dbv-vcs-tip-row"><b>{{ t('hero_vcs_tip_how_label') }}</b>{{ vcsTip.how }}</span>
+                </span>
+              </span>
+              <span v-else :class="['dbv-rolepill', vcsAccess.status !== 'known' ? 'is-muted' : '']">{{ vcsRoleLabel }}</span>
             </div>
             <div class="ap-hero-sub">
-              {{ role === 'Maintainer' ? t('hero_maintainer') : t('hero_member') }} ·
+              <span v-if="vcsTip" class="dbv-vcs-wrap dbv-vcs-subwrap">
+                <span class="dbv-vcs-hot" tabindex="0" :aria-describedby="vcsTipIdSub">{{ vcsRoleLabel }}</span>
+                <span :id="vcsTipIdSub" class="dbv-vcs-tip" role="tooltip">
+                  <span class="dbv-vcs-tip-row"><b>{{ t('hero_vcs_tip_meaning_label') }}</b>{{ vcsTip.meaning }}</span>
+                  <span class="dbv-vcs-tip-row"><b>{{ t('hero_vcs_tip_how_label') }}</b>{{ vcsTip.how }}</span>
+                </span>
+              </span>
+              <template v-else>{{ vcsRoleLabel }}</template>
+              ·
               {{ webhookLabel }}
             </div>
           </div>
@@ -827,24 +881,33 @@
       <!-- 场景中心介绍 -->
       <div class="apple-card dbv-marketcard">
         <div class="dbv-marketrow">
-          <div style="font-size: 32px; flex-shrink: 0">🏪</div>
+          <div class="dbv-loop-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m15.5 8.5-2 5-5 2 2-5z"/></svg>
+          </div>
           <div style="flex: 1; min-width: 0">
             <div class="dbv-market-t">{{ t('market_intro_title') }}</div>
             <div class="dbv-market-d">{{ t('market_intro_desc') }}</div>
           </div>
           <button class="ap-btn" @click="G.app.nav('scene-market')">
-            {{ t('goto_market') }} →
+            <span>{{ t('goto_market') }}</span>
+            <svg class="wb-btn-arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6" /></svg>
           </button>
         </div>
       </div>
       <!-- 场景列表 -->
-      <template v-if="scenes.length">
-        <div class="apple-card dbv-scenecard">
+      <div class="dbv-scenecard wb-loop-scenes">
           <div class="cd-h dbv-scenehead">
-            <h2>
-              {{ t('scene_center_title') }}
-              <span class="dbv-scene-count">{{ sceneTotal }}</span>
-            </h2>
+            <div class="dbv-scenehead-left">
+              <div class="dbv-sceneseg">
+                <button :class="{ on: sceneScope === 'all' }" @click="switchSceneScope('all')">
+                  {{ t('scene_scope_all') }} <span class="dbv-sceneseg-cnt">{{ sceneAllTotal }}</span>
+                </button>
+                <button :class="{ on: sceneScope === 'mine' }" @click="switchSceneScope('mine')">
+                  {{ t('scene_scope_mine') }}
+                  <span v-if="sceneMineTotal !== null" class="dbv-sceneseg-cnt">{{ sceneMineTotal }}</span>
+                </button>
+              </div>
+            </div>
             <div class="dbv-scenehead-right">
               <div class="dbv-scenesearch">
                 <input
@@ -868,125 +931,286 @@
               >
                 {{ t('dv2.skill_scope_audit') }}
               </button>
-              <button class="ap-btn" @click="enterCreateMode()">＋ {{ t('add_scene') }}</button>
+              <div class="dbv-sceneseg wb-loop-viewseg">
+                <button :class="{ on: sceneView === 'card' }" @click="sceneView = 'card'">
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <rect x="3" y="3" width="8" height="8" rx="1.5" />
+                    <rect x="13" y="3" width="8" height="8" rx="1.5" />
+                    <rect x="3" y="13" width="8" height="8" rx="1.5" />
+                    <rect x="13" y="13" width="8" height="8" rx="1.5" />
+                  </svg>
+                  {{ t('scene_view_card') }}
+                </button>
+                <button :class="{ on: sceneView === 'table' }" @click="sceneView = 'table'">
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <rect x="3" y="4" width="18" height="16" rx="1.5" />
+                    <path d="M3 10h18M3 15h18M9 4v16" />
+                  </svg>
+                  {{ t('scene_view_table') }}
+                </button>
+              </div>
             </div>
           </div>
-          <div class="scn-list">
+          <div v-if="scenes.length && sceneView === 'card'" class="scn-list wb-loop-grid">
             <div
-              v-for="(s, idx) in scenes"
+              v-for="s in scenes"
               :key="s.id"
-              class="scn-row"
+              class="scn-row wb-loop-card"
               @click="G.app.nav('scene-detail-local', s.id)"
             >
-              <div
-                class="scn-row-icon"
-                :style="{ background: morandiColors[idx % morandiColors.length] }"
-              >
-                {{ sceneIcon(s) }}
-              </div>
-              <div class="scn-row-mid">
-                <div style="display: flex; align-items: center; gap: 8px">
-                  <span class="scn-row-name">{{ s.display_name || s.name }}</span>
-                  <span v-if="s.is_pinned" class="dbv-pin-badge" :title="t('scene_pinned')">
-                    {{ t('scene_pinned') }}
-                  </span>
-                  <span v-if="s.created_by" class="dbv-scene-owner">@{{ s.created_by }}</span>
-                  <span v-if="sceneUserSkillBadge(s)" class="dbv-skill-badge">{{
-                    sceneUserSkillBadge(s)
-                  }}</span>
-                  <span v-if="sceneHasSoul(s)" class="dbv-soul-badge">{{ t('soul_mode_soul') }}</span>
+              <div class="wb-loop-head">
+                <div class="wb-loop-ttl">
+                  <h3 class="wb-loop-title" :title="s.display_name || s.name">
+                    {{ s.display_name || s.name }}
+                  </h3>
                 </div>
-                <div class="dbv-scene-descrow">
-                  <span class="scn-row-desc" :title="s.description">{{
-                    s.description || '—'
-                  }}</span>
-                </div>
-              </div>
-              <div class="scn-row-chain">
-                <template v-for="(n, i) in sceneChain(s)" :key="i">
-                  <span v-if="i > 0" class="scn-arr">→</span>
-                  <span class="scn-tag" :style="chainTagStyle(n)">{{ chainTagLabel(n) }}</span>
-                </template>
-              </div>
-              <div class="scn-row-right">
                 <button
-                  class="scn-pin-toggle"
+                  class="scn-pin-toggle wb-loop-pin"
                   :class="{ on: s.is_pinned }"
+                  type="button"
                   :title="s.is_pinned ? t('scene_unpin') : t('scene_pin')"
                   :aria-label="s.is_pinned ? t('scene_unpin') : t('scene_pin')"
+                  :aria-pressed="s.is_pinned ? 'true' : 'false'"
                   :disabled="!(dashOwner && dashName)"
                   @click.stop="toggleScenePin(s)"
                 >
-                  <svg
-                    width="14"
-                    height="14"
-                    viewBox="0 0 24 24"
-                    :fill="s.is_pinned ? 'currentColor' : 'none'"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    aria-hidden="true"
-                  >
-                    <path d="M12 17v5" />
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
                     <path
-                      d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"
+                      d="M16 9V4h1c.55 0 1-.45 1-1s-.45-1-1-1H7c-.55 0-1 .45-1 1s.45 1 1 1h1v5c0 1.66-1.34 3-3 3v2h5.97v7l1 1 1-1v-7H19v-2c-1.66 0-3-1.34-3-3z"
                     />
                   </svg>
                 </button>
-                <span v-if="s.pr_subscription_enabled" class="dbv-pr-badge">已开启 PR 订阅</span>
-                <span class="scn-branch-tag">🌿 {{ s.work_branch || 'main' }}</span>
+              </div>
+              <p class="wb-loop-desc" :title="s.description || undefined">{{ s.description }}</p>
+              <!-- 三阶段环图：节点数据仍来自 sceneChain(s)，只改呈现 -->
+              <div class="wb-loop-ring" v-html="loopRingHtmlById[s.id]"></div>
+              <div class="wb-loop-foot">
+                <div
+                  v-if="s.created_by && loopStatById[s.id]"
+                  class="wb-loop-stat"
+                  :title="t('loop_stat_summary', { total: loopStatById[s.id].total, rate: loopStatById[s.id].rate })"
+                >
+                  <span class="k">{{ t('loop_stat_issue') }}</span><b class="v">{{ loopStatById[s.id].total }}</b>
+                  <span class="vsep"></span>
+                  <b class="v rate" :title="t('loop_stat_rate_title', { rate: loopStatById[s.id].rate })"
+                    >{{ loopStatById[s.id].rate }}<i>%</i></b
+                  >
+                </div>
+                <span v-if="sceneUserSkillBadgeById[s.id]" class="dbv-skill-badge">{{
+                  sceneUserSkillBadgeById[s.id]
+                }}</span>
+                <span v-if="sceneHasSoulById[s.id]" class="dbv-soul-badge">{{ t('soul_mode_soul') }}</span>
+                <span
+                  v-for="(n, ni) in loopExtraNodesById[s.id] || []"
+                  :key="'extra-' + ni"
+                  class="scn-tag wb-loop-extra"
+                  :style="chainTagStyle(n)"
+                  >{{ chainTagLabel(n) }}</span
+                >
+                
+                <span
+                  class="wb-loop-owner"
+                  :title="t('scene_owner_title', { owner: s.created_by || 'system' })"
+                  >{{ s.created_by || 'system' }}</span
+                >
               </div>
             </div>
           </div>
-          <!-- Issue #501：服务端分页 -->
-          <div v-if="sceneTotalPages > 1" class="dbv-scenepager">
-            <span>{{ t('page_info', { cur: scenePage, total: sceneTotalPages }) }}</span>
+          <div v-if="scenes.length && sceneView === 'table'" class="loop-table wb-loop-table">
+            <div
+              v-for="s in scenes"
+              :key="s.id"
+              class="lp-row"
+              :class="{ pinned: s.is_pinned }"
+              @click="G.app.nav('scene-detail-local', s.id)"
+            >
+              <div class="lp-left">
+                <span class="lp-ic" aria-hidden="true">
+                  <svg v-if="s.scene_type === 'org'" viewBox="0 0 24 24">
+                    <path d="M4 10v4a1 1 0 0 0 1 1h2l1 4h2l-1-4h2l7 3V6l-7 3H5a1 1 0 0 0-1 1z" />
+                    <path d="M18 9.5a3 3 0 0 1 0 5" />
+                  </svg>
+                  <svg v-else viewBox="0 0 24 24">
+                    <path d="M12 3l7.5 4.3v9.4L12 21l-7.5-4.3V7.3z" />
+                    <path d="M4.5 7.3L12 11.6l7.5-4.3M12 11.6V21" />
+                  </svg>
+                </span>
+                <div class="lp-main">
+                  <div class="lp-tit">
+                    <b :title="s.display_name || s.name">{{ s.display_name || s.name }}</b>
+                    <button
+                      class="lp-pin"
+                      :class="{ on: s.is_pinned }"
+                      type="button"
+                      :title="s.is_pinned ? t('scene_unpin') : t('scene_pin')"
+                      :aria-label="s.is_pinned ? t('scene_unpin') : t('scene_pin')"
+                      :aria-pressed="s.is_pinned ? 'true' : 'false'"
+                      :disabled="!(dashOwner && dashName)"
+                      @click.stop="toggleScenePin(s)"
+                    >
+                      <svg
+                        viewBox="0 0 24 24"
+                        :fill="s.is_pinned ? 'currentColor' : 'none'"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M12 17v5" />
+                        <path
+                          d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"
+                        />
+                      </svg>
+                    </button>
+                    <span v-if="s.pr_subscription_enabled" class="dbv-pr-badge lp-pr">{{
+                      t('pr_subscription_enabled_badge')
+                    }}</span>
+                  </div>
+                  <p v-if="s.description" class="lp-desc" :title="s.description">{{ s.description }}</p>
+                </div>
+              </div>
+              <div class="lp-flow">
+                <template v-if="(sceneChainById[s.id] || []).length">
+                  <template v-for="(n, ni) in sceneChainById[s.id] || []" :key="ni">
+                    <span v-if="ni" class="arr">→</span>
+                    <span class="node">{{ chainTagLabel(n) }}</span>
+                  </template>
+                </template>
+                <span v-else class="lp-empty">—</span>
+              </div>
+              <span
+                v-if="s.created_by && loopStatById[s.id]"
+                class="lp-stat"
+                :title="t('loop_stat_summary', { total: loopStatById[s.id].total, rate: loopStatById[s.id].rate })"
+              >
+                <span class="k">{{ t('loop_stat_issue') }}</span><b class="v">{{ loopStatById[s.id].total }}</b>
+                <span class="vsep"></span>
+                <b class="v rate" :title="t('loop_stat_rate_title', { rate: loopStatById[s.id].rate })"
+                  >{{ loopStatById[s.id].rate }}<i>%</i></b
+                >
+              </span>
+              <span v-else class="lp-stat lp-empty">—</span>
+              <span
+                class="lp-branch"
+                :title="t('scene_branch_running', { branch: s.work_branch || 'main' })"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="6.5" cy="5" r="2.3" />
+                  <circle cx="6.5" cy="19" r="2.3" />
+                  <circle cx="17.5" cy="8.5" r="2.3" />
+                  <path d="M6.5 7.3v9.4" />
+                  <path d="M17.5 10.8c0 4-5 4.7-11 4.7" />
+                </svg>
+                <span class="br">{{ s.work_branch || 'main' }}</span>
+              </span>
+              <span
+                class="lp-owner"
+                :title="t('scene_owner_title', { owner: s.created_by || 'system' })"
+                >{{ s.created_by || 'system' }}</span
+              >
+            </div>
+          </div>
+          <!-- 场景分页：卡片 / 表格共用同一服务端分页口径 -->
+          <div
+            v-if="scenePagerVisible"
+            class="tiny-pager tiny-pager__number"
+            role="navigation"
+            :aria-label="pt('nav')"
+          >
+            <div class="tiny-pager__group tiny-pager__pull-left">
+              <div class="tiny-pager__total">
+                <span>{{ pt('total') }}</span>
+                <span class="tiny-pager__total-num">{{ scenePagerTotal }}</span>
+              </div>
+            </div>
+            <div class="tiny-pager__group tiny-pager__sizes">
+              <select
+                class="tiny-pager__size-select"
+                :value="scenePageSize"
+                :aria-label="pt('size')"
+                :title="pt('size')"
+                @change="sceneOnPageSizeChange"
+              >
+                <option v-for="s in PAGE_SIZES" :key="s" :value="s">{{ s }}</option>
+              </select>
+            </div>
             <button
-              class="bt bt-o bt-s"
+              type="button"
+              class="tiny-pager__btn-prev"
+              :title="pt('prev')"
+              :aria-label="pt('prev')"
               :disabled="scenePage <= 1"
-              @click="sceneGotoPage(scenePage - 1)"
+              @click="scenePrevPage"
             >
-              {{ t('prev_page') }}
+              <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                <path
+                  d="M5.42 7.42c-.31.32-.31.83 0 1.14l4.1 4.1c.23.23.62.23.85 0a.61.61 0 0 0 0-.85L6.56 8l3.81-3.83c.21-.2.23-.53.06-.76-.23-.24-.67-.3-.91-.08l-4.1 4.09Z"
+                ></path>
+              </svg>
             </button>
+            <div class="tiny-pager__group">
+              <ul class="tiny-pager__pages">
+                <template v-for="(pn, i) in scenePageNums" :key="i">
+                  <li v-if="pn === '…'" class="is-ellipsis">…</li>
+                  <li
+                    v-else
+                    role="button"
+                    tabindex="0"
+                    :class="{ 'is-active': pn === scenePage }"
+                    :aria-label="pt('page_label', { page: pn })"
+                    :aria-current="pn === scenePage ? 'page' : undefined"
+                    @click="sceneGoToPage(pn)"
+                    @keydown.enter.prevent="sceneGoToPage(pn)"
+                  >
+                    {{ pn }}
+                  </li>
+                </template>
+              </ul>
+            </div>
             <button
-              class="bt bt-o bt-s"
+              type="button"
+              class="tiny-pager__btn-next"
+              :title="pt('next')"
+              :aria-label="pt('next')"
               :disabled="scenePage >= sceneTotalPages"
-              @click="sceneGotoPage(scenePage + 1)"
+              @click="sceneNextPage"
             >
-              {{ t('next_page') }}
+              <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                <path
+                  d="M10.56 7.43c.32.31.32.82 0 1.13l-4.1 4.1c-.23.24-.61.24-.85 0a.61.61 0 0 1 0-.85L9.43 8 5.61 4.18a.607.607 0 0 1-.06-.78l.06-.07c.24-.24.62-.24.85 0l4.1 4.1Z"
+                ></path>
+              </svg>
             </button>
-          </div>
-        </div>
-      </template>
-      <!-- 空场景 -->
-      <template v-else>
-        <div v-if="sceneQuery.trim()" class="dbv-emptycard">
-          <div class="dbv-empty-ic">🔍</div>
-          <div class="dbv-empty-t">{{ t('scene_search_no_match') }}</div>
-          <div class="dbv-empty-d">{{ sceneQuery }}</div>
-          <button class="ap-btn" @click="clearSceneSearch()">{{ t('scene_search_clear') }}</button>
-        </div>
-        <template v-else>
-          <div class="apple-card dbv-marketcard">
-            <div class="dbv-marketrow">
-              <div style="font-size: 32px; flex-shrink: 0">🏪</div>
-              <div style="flex: 1; min-width: 0">
-                <div class="dbv-market-t">{{ t('market_intro_title') }}</div>
-                <div class="dbv-market-d">{{ t('market_intro_desc') }}</div>
+            <div class="tiny-pager__group">
+              <div class="tiny-pager__goto">
+                <span class="tiny-pager__goto-text">{{ pt('goto') }}</span>
+                <input
+                  v-model="sceneGotoDraft"
+                  type="text"
+                  inputmode="numeric"
+                  :aria-label="pt('goto_page')"
+                  @change="sceneApplyGoto"
+                  @keydown.enter.prevent="sceneApplyGoto"
+                />
+                <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">{{ pt('unit') }}</span>
               </div>
-              <button class="ap-btn" @click="G.app.nav('scene-market')">
-                {{ t('goto_market') }} →
-              </button>
             </div>
           </div>
-          <div class="dbv-emptycard">
-            <div class="dbv-empty-ic">📋</div>
-            <div class="dbv-empty-t">{{ t('no_scene_title') }}</div>
-            <div class="dbv-empty-d">{{ t('no_scene_desc') }}</div>
-            <button class="ap-btn" @click="enterCreateMode()">➕ {{ t('no_scene_create') }}</button>
-          </div>
-        </template>
+        </div>
+      <!-- 空场景 -->
+      <template v-if="!scenes.length">
+        <EmptyState
+          class="dbv-emp"
+          :kind="sceneQuery.trim() ? 'search' : 'empty'"
+          :title="sceneQuery.trim() ? t('scene_search_no_match') : t('no_scene_title')"
+          :desc="sceneQuery.trim() ? t('scene_search_desc') : t('no_scene_desc')"
+        >
+          <button v-if="sceneQuery.trim()" type="button" class="tsk-btn tsk-btn-ghost" @click="clearSceneSearch()">
+            {{ t('scene_search_clear') }}
+          </button>
+          <button v-else class="ap-btn wb-loop-create" @click="enterCreateMode()">+ {{ t('no_scene_create') }}</button>
+        </EmptyState>
       </template>
     </template>
 
@@ -1265,8 +1489,8 @@
               >
                 <span class="dbv-secarrow" :style="{ background: engineModal.collapse[sec.key] ? '#e8e8ed' : 'rgba(0,0,0,.06)' }" :title="engineModal.collapse[sec.key] ? t('dv2.expand_group') : t('dv2.collapse_group')">{{ engineModal.collapse[sec.key] ? '▶' : '▼' }}</span>
                 <span class="dbv-sectitle" :class="sec.key">{{ sec.title }}</span>
-                <span v-if="engineModal.collapse[sec.key]" class="dbv-seccollapsed">（已折叠）</span>
-                <span class="dbv-seccount">{{ sec.list.length }} 台</span>
+                <span v-if="engineModal.collapse[sec.key]" class="dbv-seccollapsed">{{ t('selector_collapsed') }}</span>
+                <span class="dbv-seccount">{{ t('selector_unit_count', { count: sec.list.length }) }}</span>
               </div>
               <div v-if="!engineModal.collapse[sec.key]" class="dbv-secbody">
                 <div
@@ -1318,7 +1542,7 @@
                     }}</span>
                     <template v-else-if="sec.key === 'offline'">
                       <span class="dbv-prevmark off">⚠ {{ reasonLabel(p.reason) }}</span>
-                      <span class="dbv-prevmarkoff">恢复后可承接</span>
+                      <span class="dbv-prevmarkoff">{{ t('selector_recover_accept') }}</span>
                     </template>
                     <template v-else>
                       <span
@@ -1384,7 +1608,7 @@
               </div>
             </div>
             <span class="dbv-engspacer"></span>
-            <span class="dbv-engclear" @click="engCurIds = []">全不选</span>
+            <span class="dbv-engclear" @click="engCurIds = []">{{ t('selector_clear_all') }}</span>
           </div>
         </template>
         <input
@@ -1546,8 +1770,8 @@
     <!-- ═══ 密钥明文取回（#885，密码二次确认） ═══ -->
     <div v-if="revealDlg.open" class="rtv-modal-ov" @click.self="closeReveal()">
       <div class="dbv-copymodal">
-        <h3>查看明文：{{ revealDlg.name }}</h3>
-        <p class="dbv-copy-hint">查看密钥明文需重新输入 Grape 密码确认，读取动作将记入审计日志。</p>
+        <h3>{{ t('reveal_title_prefix') }}{{ revealDlg.name }}</h3>
+        <p class="dbv-copy-hint">{{ t('reveal_hint') }}</p>
         <input
           v-model="revealDlg.password"
           type="password"
@@ -1570,59 +1794,60 @@
       <div class="dbv-recmodal">
         <div class="dbv-rec-head">
           <h2>{{ t('scene_recommend_rules') }}</h2>
-          <button
-            class="ap-btn"
-            style="padding: 2px 8px; font-size: 16px"
-            @click="recDlg.open = false"
-          >
-            ×
-          </button>
+          <button type="button" class="dbv-rec-close" @click="recDlg.open = false">×</button>
         </div>
-        <div class="dbv-rec-sec">
-          <div class="dbv-rec-t">{{ t('recommend_fallback') }}</div>
-          <select v-model="recDlg.fallback" class="dbv-rec-sel">
-            <option v-if="!recDlg.scenes.length" value="">{{ t('loading') }}</option>
-            <option v-for="s in recDlg.scenes" :key="s.id" :value="s.id">
-              {{ s.display_name || s.name || s.id }}
-            </option>
-          </select>
-          <div class="dbv-rec-hint">{{ t('recommend_fallback_hint') }}</div>
-        </div>
-        <div class="dbv-rec-sec dbv-rec-sep">
-          <div class="dbv-rec-t">{{ t('recommend_rules') }}</div>
-          <div class="dbv-rec-rules">
-            <div v-for="(r, i) in recDlg.rules" :key="i" class="dbv-rec-row">
-              <select v-model="r.scene_id" class="dbv-rec-rowsel">
-                <option v-for="s in recDlg.scenes" :key="s.id" :value="s.id">
-                  {{ s.display_name || s.name || s.id }}
-                </option>
-              </select>
-              <input
-                v-model="r.condition"
-                :placeholder="t('recommend_condition_value')"
-                class="dbv-rec-rowinput"
-              />
-              <button
-                class="ap-btn ap-btn-d"
-                style="padding: 4px 8px; font-size: 14px"
-                @click="recDlg.rules.splice(i, 1)"
-              >
-                ×
-              </button>
-            </div>
+<div class="dbv-rec-body">
+          <div class="dbv-rec-field">
+            <label class="dbv-rec-label">{{ t('recommend_fallback') }}</label>
+            <select v-model="recDlg.fallback" class="dbv-rec-sel">
+              <option v-if="!recDlg.scenes.length" value="">{{ t('loading') }}</option>
+              <option v-for="s in recDlg.scenes" :key="s.id" :value="s.id">
+                {{ s.display_name || s.name || s.id }}
+              </option>
+            </select>
           </div>
-          <button
-            class="ap-btn dbv-addbtn-sm"
-            :disabled="!recDlg.loaded"
-            @click="recDlg.rules.push({ scene_id: '', condition: '' })"
-          >
-            + {{ t('recommend_add_rule') }}
-          </button>
-          <div class="dbv-rec-hint">{{ t('recommend_rules_hint') }}</div>
+          <div class="dbv-rec-hint dbv-rec-muted">{{ t('recommend_fallback_hint') }}</div>
+          <label class="dbv-rec-toggle">
+            <input v-model="recDlg.useFallbackAsDefault" type="checkbox" />
+            <span>{{ t('recommend_use_fallback_default') }}</span>
+          </label>
+          <div class="dbv-rec-hint dbv-rec-muted">{{ t('recommend_use_fallback_default_hint') }}</div>
+          <div class="dbv-rec-sec">
+            <div class="dbv-rec-t">{{ t('recommend_rules') }}</div>
+            <div class="dbv-rec-rules">
+              <div v-for="(r, i) in recDlg.rules" :key="i" class="dbv-rec-row">
+                <select v-model="r.scene_id" class="dbv-rec-rowsel">
+                  <option v-for="s in recDlg.scenes" :key="s.id" :value="s.id">
+                    {{ s.display_name || s.name || s.id }}
+                  </option>
+                </select>
+                <input
+                  v-model="r.condition"
+                  :placeholder="t('recommend_condition_value')"
+                  class="dbv-rec-rowinput"
+                />
+                <button type="button" class="dbv-rec-del" @click="recDlg.rules.splice(i, 1)">×</button>
+              </div>
+            </div>
+            <button
+              type="button"
+              class="dbv-rec-add"
+              :disabled="!recDlg.loaded"
+              @click="recDlg.rules.push({ scene_id: '', condition: '' })"
+            >
+              + {{ t('recommend_add_rule') }}
+            </button>
+            <div class="dbv-rec-hint">{{ t('recommend_rules_hint') }}</div>
+          </div>
         </div>
-        <div class="dbv-copy-btns" style="margin-top: 20px">
-          <button class="ap-btn" @click="recDlg.open = false">{{ t('cancel') }}</button>
-          <button class="ap-btn" :disabled="!recDlg.loaded" @click="saveSceneRecommend()">
+        <div class="dbv-rec-foot">
+          <button type="button" class="dbv-rec-btn" @click="recDlg.open = false">{{ t('cancel') }}</button>
+          <button
+            type="button"
+            class="dbv-rec-btn dbv-rec-btn-p"
+            :disabled="!recDlg.loaded"
+            @click="saveSceneRecommend()"
+          >
             {{ t('save') }}
           </button>
         </div>
@@ -1633,10 +1858,23 @@
 
 <script setup>
 import { providerFromRepoKey } from '../lib/repo-provider.js'
+import { RING_ARCS, taperedArcPath } from '../lib/ringArc.js'
 import { stripRepoPrefix as stripRepoPrefixShared } from '../lib/repo-key.js'
 import { reconcileBranchSelection } from '../lib/branchFilter.js'
 import AGSearchSelect from '../components/AGSearchSelect.vue'
-import { pluginsEnabled } from '../lib/features.js'
+import { pluginsEnabled, uiConfig } from '../lib/features.js'
+import { CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
+import { isRepoManaged } from '../lib/repos-managed.js'
+import { stashCurrentRepo, stashReposBind } from '../lib/repos-bind-handoff.js'
+import { toLegacy, toRole, agentText } from '../lib/roles.js'
+import {
+  NAMING_PRESETS,
+  applyNamingPreset as applyNamingPresetToNodes,
+  getNamingPreset,
+  resolveNamingPresetAction,
+  resolveNodeDisplayName,
+  resolveNodeDuty,
+} from '../lib/naming-presets.js'
 import {
   linkedRepoDisplayName,
   linkedRepoOptionFor as findLinkedRepoOption,
@@ -1646,6 +1884,9 @@ import {
   sceneCreateDoneTarget,
 } from '../lib/linked-repo.js'
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
+import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
+import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
+import EmptyState from '@/components/ui/EmptyState.vue'
 
 const G = globalThis
 
@@ -1730,11 +1971,91 @@ const scenes = ref([])
 const sceneTotal = ref(0)
 const scenePage = ref(1)
 const sceneQuery = ref('')
+// 「个人」作用域：按创建人过滤（后端 created_by 参数），条数随响应带回，切页不再额外请求
+const sceneScope = ref('all')
+// 数据刷新会重建本组件，展示形态挂 window 才能在刷新/切每页条数后保持当前卡片或表格
+const sceneView = ref(G.window._sceneView === 'table' ? 'table' : 'card')
+watch(sceneView, function (v) {
+  G.window._sceneView = v
+})
+const sceneMineTotal = ref(null)
+const sceneAllTotal = ref(0)
 let sceneSearchTimer = null
-const scenePageSize = () => G.window._sceneListPageSize || 20
-const sceneTotalPages = computed(() =>
-  Math.max(1, Math.ceil((sceneTotal.value || 0) / scenePageSize()))
+const _UI = uiConfig()
+const PAGE_SIZES = _UI.pageSizes
+const PAGER_FALLBACK = {
+  nav: '分页',
+  total: '总条数：',
+  size: '每页显示条数',
+  prev: '上一页',
+  next: '下一页',
+  page_label: '第 {{page}} 页',
+  goto: '跳至',
+  goto_page: '跳至页码',
+  unit: '页',
+}
+// 与需求页共用 tasks.pager 文案键；语言包缺失时回退中文默认值
+function pt(key, params) {
+  const full = 'tasks.pager.' + key
+  const v = G.I18N && typeof G.I18N.t === 'function' ? G.I18N.t(full, params) : ''
+  if (v && v !== full) return v
+  return String(PAGER_FALLBACK[key] || key).replace(/\{\{(\w+)\}\}/g, function (_, k) {
+    return params && params[k] != null ? params[k] : ''
+  })
+}
+const initialScenePageSize = Number(G.window._sceneListPageSize)
+const scenePageSize = ref(PAGE_SIZES.includes(initialScenePageSize) ? initialScenePageSize : _UI.pageSizeDefault)
+const sceneGotoDraft = ref(String(scenePage.value))
+const scenePagerTotal = computed(() =>
+  Number(sceneTotal.value || 0) > 0 ? Number(sceneTotal.value) : scenes.value.length
 )
+const scenePagerVisible = computed(
+  () => scenePagerTotal.value > 0 && PAGE_SIZES.length > 0 && scenePageSize.value != null
+)
+const sceneTotalPages = computed(() => {
+  const size = scenePageSize.value
+  if (size == null) return 1
+  return Math.max(1, Math.ceil(scenePagerTotal.value / size))
+})
+const scenePageNums = computed(() => {
+  const tp = sceneTotalPages.value
+  const cur = scenePage.value
+  if (tp <= 7) {
+    const all = []
+    for (let i = 1; i <= tp; i++) all.push(i)
+    return all
+  }
+  const wanted = [1, tp, cur - 1, cur, cur + 1]
+    .filter((n) => n >= 1 && n <= tp)
+    .sort((a, b) => a - b)
+  const nums = []
+  let prev = 0
+  for (const n of wanted) {
+    if (n === prev) continue
+    if (prev && n - prev > 1) nums.push('…')
+    nums.push(n)
+    prev = n
+  }
+  return nums
+})
+watch(scenePage, (p) => {
+  sceneGotoDraft.value = String(p)
+})
+function currentSceneOwner() {
+  try {
+    const u = JSON.parse(G.localStorage.getItem('user') || 'null')
+    return (u && u.username) || ''
+  } catch (e) {
+    return ''
+  }
+}
+function switchSceneScope(scope) {
+  if (sceneScope.value === scope) return
+  sceneScope.value = scope
+  G.window._sceneListOwner = scope === 'mine' ? currentSceneOwner() : ''
+  G.window._sceneListPage = 1
+  reloadSceneList()
+}
 function onSceneSearchInput() {
   clearTimeout(sceneSearchTimer)
   sceneSearchTimer = setTimeout(commitSceneSearch, 300)
@@ -1751,9 +2072,37 @@ function clearSceneSearch() {
   sceneQuery.value = ''
   commitSceneSearch()
 }
-function sceneGotoPage(p) {
-  if (p < 1 || p > sceneTotalPages.value) return
-  G.window._sceneListPage = p
+function sceneGoToPage(n) {
+  const target = Math.min(Math.max(1, Math.floor(Number(n) || 1)), sceneTotalPages.value)
+  if (target === scenePage.value) {
+    sceneGotoDraft.value = String(scenePage.value)
+    return
+  }
+  scenePage.value = target
+  G.window._sceneListPage = target
+  reloadSceneList()
+}
+function scenePrevPage() {
+  if (scenePage.value > 1) sceneGoToPage(scenePage.value - 1)
+}
+function sceneNextPage() {
+  if (scenePage.value < sceneTotalPages.value) sceneGoToPage(scenePage.value + 1)
+}
+function sceneApplyGoto() {
+  const digits = String(sceneGotoDraft.value == null ? '' : sceneGotoDraft.value).replace(/\D/g, '')
+  if (!digits) {
+    sceneGotoDraft.value = String(scenePage.value)
+    return
+  }
+  sceneGoToPage(parseInt(digits, 10))
+}
+function sceneOnPageSizeChange(ev) {
+  const size = Number(ev.target.value)
+  if (!PAGE_SIZES.includes(size) || size === scenePageSize.value) return
+  scenePageSize.value = size
+  G.window._sceneListPageSize = size
+  G.window._sceneListPage = 1
+  scenePage.value = 1
   reloadSceneList()
 }
 // Toggle the repo-shared pin flag of a scene. Pinned scenes sort first (is_pinned desc,
@@ -1790,6 +2139,9 @@ function reloadSceneList() {
   }
 }
 const scenePipelines = ref({})
+// 场景维度的需求量与闭环率：由仓库需求全量列表按 scene_id 聚合
+const loopStats = ref({})
+let loopStatsReq = 0
 const dashOwner = ref('')
 const dashName = ref('')
 // 同名仓跨平台隔离：仓库级 GET/PUT 统一带上当前仓库的平台，后端据此精确落到那一行
@@ -1803,7 +2155,68 @@ function dashProviderQuery() {
   const _p = providerFromRepoKey(_rk)
   return _p ? '?provider=' + encodeURIComponent(_p) : ''
 }
+const platformLabelOf = (p) => {
+  const q = String(p || '').toLowerCase()
+  if (typeof window !== 'undefined' && typeof window.platformLabel === 'function') return window.platformLabel(q)
+  return q || 'GitCode'
+}
 const role = ref('Member')
+const vcsAccess = ref({ status: 'unknown', role: '', provider: '', reason: '' })
+const vcsLoading = ref(false)
+const vcsTipIdPill = 'dbv-vcs-tip-pill'
+const vcsTipIdSub = 'dbv-vcs-tip-sub'
+const vcsRoleLabel = computed(() => {
+  const p = String(vcsAccess.value.provider || '').toLowerCase()
+  const provider = platformLabelOf(p)
+  if (vcsLoading.value) return provider + ' · ' + t('hero_vcs_checking')
+  const status = String(vcsAccess.value.status || 'unknown')
+  if (status === 'none') return provider + ' ' + t('hero_vcs_unauthorized')
+  if (status !== 'known') return provider + ' ' + t('hero_vcs_unknown')
+  const r = String(vcsAccess.value.role || '')
+  const key = r === 'admin' ? 'hero_vcs_admin'
+    : r === 'maintainer' ? 'hero_vcs_maintainer'
+      : r === 'developer' ? 'hero_vcs_developer'
+        : 'hero_vcs_read'
+  return provider + ' ' + t(key)
+})
+const vcsTip = computed(() => {
+  if (vcsLoading.value) return null
+  const a = vcsAccess.value || {}
+  const status = String(a.status || 'unknown')
+  if (status === 'known') return null
+  const p = String(a.provider || '').toLowerCase()
+  const provider = platformLabelOf(p)
+  if (status === 'none') {
+    const reason = String(a.reason || '')
+    if (reason === 'NO_USER_CREDENTIAL') {
+      return {
+        meaning: t('hero_vcs_tip_no_credential_meaning', { provider: provider }),
+        how: t('hero_vcs_tip_no_credential_how', { provider: provider }),
+      }
+    }
+    return {
+      meaning: t('hero_vcs_tip_denied_meaning', { provider: provider }),
+      how: t('hero_vcs_tip_denied_how', { provider: provider }),
+    }
+  }
+  return {
+    meaning: t('hero_vcs_tip_unknown_meaning', { provider: provider }),
+    how: t('hero_vcs_tip_unknown_how', { provider: provider }),
+  }
+})
+async function loadVcsRole(owner, name) {
+  if (!owner || !name) return
+  vcsLoading.value = true
+  try {
+    const d = await G.API.get('/repos/' + encodeURIComponent(owner) + '/' + encodeURIComponent(name)
+      + '/vcs-role' + dashProviderQuery())
+    vcsAccess.value = { status: d.vcs_status || 'unknown', role: d.vcs_role || '', provider: d.provider || '', reason: d.reason || '' }
+  } catch (e) {
+    vcsAccess.value = { status: 'unknown', role: '', provider: '', reason: 'REQUEST_FAILED' }
+  } finally {
+    vcsLoading.value = false
+  }
+}
 const metrics = ref({})
 // 模式：'list' | 'create' | 'detail'
 const mode = ref('list')
@@ -1825,6 +2238,8 @@ const detailPrSub = ref(false)
 // 编辑/创建共用
 const editNodes = ref([])
 const flowEditing = ref(false)
+const namingPresetId = ref(NAMING_PRESETS[0].id)
+const editNaming = ref({})
 // 创建
 const createName = ref('')
 const createDesc = ref('')
@@ -2367,8 +2782,8 @@ const selSummaryText = computed(function () {
   if (!total) return t('selector_zero_hit')
   const head = hasTags
     ? t('selector_hit_count', { count: total })
-    : t('selector_broadcast') + ' ' + total + ' ' + '个引擎'
-  return head + ' · ' + hitCount + ' 在线' + (offCount ? ' · ' + offCount + ' 离线' : '') + t('selector_hit_note')
+    : t('selector_broadcast') + ' ' + t('engine_count', { count: total })
+  return head + ' · ' + t('selector_online_count', { count: hitCount }) + (offCount ? ' · ' + t('selector_offline_count', { count: offCount }) : '') + t('selector_hit_note')
 })
 const selSummaryStyle = computed(function () {
   const preview = selectorPreviewData()
@@ -2392,10 +2807,12 @@ const engineDetachHint = ref('')
 const sceneTagsCache = ref(null)
 // 复制/删除/推荐弹窗
 const copyDlg = reactive({ open: false, name: '' })
+// 复制到个人 Loop 仓库：官方市场技能保持引用，非官方技能补同名个人技能（幂等）
+const copyPersonal = reactive({ busy: false })
 const deleteDlg = reactive({ open: false, id: '', name: '' })
 // Issue #4041：选中个人（user 档）技能落库前二次确认（全仓共享个人资产风险）
 const skillConfirm = reactive({ open: false, name: '', owner: '', key: '' })
-const recDlg = reactive({ open: false, fallback: '', scenes: [], rules: [], loaded: false })
+const recDlg = reactive({ open: false, fallback: '', scenes: [], rules: [], useFallbackAsDefault: false, loaded: false })
 // Issue #885: 密钥字段明文按需取回（密码二次确认）
 const revealDlg = reactive({
   open: false,
@@ -2429,7 +2846,7 @@ function t(key, vars) {
     delete: '删除',
     edit: '编辑',
     create: '创建',
-    scene_center_title: '项目场景',
+    scene_center_title: 'Loop',
     execution_flow: '执行流程',
     advanced_options: '高级选项',
     stat_active: '活跃',
@@ -2456,7 +2873,7 @@ function t(key, vars) {
     branch_match_count: '命中 {n} / {total} 个分支',
     custom_config: '自定义配置',
     custom_config_hint:
-      '若该场景含有自定义配置，运行前请先补齐对应配置项。用户设置支持配置全局华为云 AK/SK，',
+      '若该 Loop 含有自定义配置，运行前请先补齐对应配置项。用户设置支持配置全局华为云 AK/SK，',
     custom_config_hint_entry: '去通用设置 / 仓库凭据',
     custom_config_hint_tail: '；如果已经配置，可以无需在这里填写 AK/SK。',
     ai_detect_config: '配置项智能识别',
@@ -2480,43 +2897,57 @@ function t(key, vars) {
     skill_unit: '项',
     leave_unsaved_title: '有未保存的改动',
     leave_unsaved_hint:
-      '这个场景的编辑还没保存，离开后刚才对技能、引擎和节点启用状态的修改会被丢弃，并退出编辑模式。',
+      '这个 Loop 的编辑还没保存，离开后刚才对技能、引擎和节点启用状态的修改会被丢弃，并退出编辑模式。',
     stay_editing: '继续编辑',
     discard_and_leave: '放弃并离开',
     skill_no_match: '无匹配技能',
     skill_search_placeholder: '搜索技能名称/描述',
-    not_needed_in_scene: '此场景下不需要',
+    not_needed_in_scene: '此 Loop 下不需要',
     agent_disabled: '已停用',
     hero_maintainer: '管理员',
     hero_member: '成员',
+    hero_vcs_checking: '权限检测中…',
+    hero_vcs_unauthorized: '未授权',
+    hero_vcs_unknown: '权限未知',
+    hero_vcs_admin: '管理员',
+    hero_vcs_maintainer: '维护者',
+    hero_vcs_developer: '开发者',
+    hero_vcs_read: '只读',
     webhook_ok: 'Webhook 配置正常',
-    market_intro_title: '探索场景中心',
+    market_intro_title: '探索 Loop',
     market_intro_desc:
-      '场景中心提供官方场景模板，涵盖云原生、IaC、Agent 开发等多种场景，一键应用到你的项目',
-    goto_market: '前往场景中心',
-    no_scene_title: '暂无场景',
-    no_scene_desc: '还没有配置任何场景',
-    no_scene_create: '创建新场景',
-    scene_search_placeholder: '搜索场景名称/描述',
-    scene_search_no_match: '没有匹配的场景',
+      '探索 Loop 提供官方模板，涵盖云原生、IaC、Agent 开发等多种类型，一键应用到你的项目',
+    goto_market: 'Loop 市场',
+    no_scene_title: '暂无 Loop',
+    no_scene_desc: '还没有配置任何 Loop',
+    no_scene_create: '创建新 Loop',
+    scene_search_placeholder: '搜索 Loop 名称/描述',
+    scene_search_no_match: '没有匹配的 Loop',
     scene_search_clear: '清除搜索',
-    add_scene: '添加场景',
-    scene_name_placeholder: '请输入场景名称',
+    add_scene: '添加 Loop',
+    scene_name_placeholder: '请输入 Loop 名称',
     desc_optional: '描述（可选）',
     scene_recommend_rules: '智能推荐规则',
-    copy_scene: '复制场景',
-    confirm_copy_scene: '复制场景',
-    copy_scene_hint: '将复制该场景的完整配置为可编辑副本，源场景不受影响。',
+    scene_view_card: '卡片',
+    scene_view_table: '表格',
+    loop_kind_rd_name: '研发',
+    loop_kind_rd_tag: 'LOOP',
+    scene_branch_running: '当前在跑分支：{branch}',
+    copy_scene: '复制 Loop',
+    confirm_copy_scene: '复制 Loop',
+    copy_scene_hint: '将复制该 Loop 的完整配置为可编辑副本，源 Loop 不受影响。',
     copy_scene_name_label: '副本名称',
-    confirm_delete_scene: '确认删除场景',
-    recommend_fallback: '兜底场景',
-    recommend_fallback_hint: '当任务无法精确匹配任何规则时，走此场景',
-    recommend_rules: '场景功能',
+    confirm_delete_scene: '确认删除 Loop',
+    recommend_fallback: '兜底 Loop',
+    recommend_fallback_hint: '当任务无法精确匹配任何规则时，走此 Loop',
+    recommend_rules: 'Loop 功能',
     recommend_add_rule: '添加规则',
-    recommend_rules_hint: 'key 从当前仓库已应用场景中选择，value 描述什么情况下推荐使用该场景',
+    recommend_rules_hint: 'key 从当前仓库已应用的 Loop 中选择，value 描述什么情况下推荐使用该 Loop',
     recommend_condition_value: '推荐条件',
-    recommend_fallback_required: '兜底场景不能为空',
-    recommend_rule_dup: '同一场景不能有多条规则',
+recommend_fallback_required: '兜底 Loop 不能为空',
+    recommend_use_fallback_default: '新 issue 默认使用兜底 Loop',
+    recommend_use_fallback_default_hint: '开启后，未显式选择 Loop 的新 issue 直接进入兜底 Loop，跳过智能推荐；显式选择的 Loop 不受影响。',
+    recommend_rule_dup: '同一 Loop 不能有多条规则',
     no_engine_broadcast: '暂无可用引擎，将使用广播模式',
     engines_available: '已注册引擎: {count}',
     engine_personal_scope_hint: '个人级引擎仅创建者可用',
@@ -2544,7 +2975,7 @@ function engineDisplayName(e) {
   const en = String(
     (e && (e.display_name || e.engine_name || e.name || e.instance_name)) || ''
   ).trim()
-  const wn = String((e && e.worker_name) || '').trim() || '未命名设备'
+  const wn = String((e && e.worker_name) || '').trim() || t('unnamed_device')
   return en ? en + '（' + wn + '）' : wn
 }
 function currentRepo() {
@@ -2556,7 +2987,7 @@ function stripRepoPrefix(rk) {
   return stripRepoPrefixShared(rk)
 }
 // Issue #3943: 关联仓库选择面拓展为全量可操作仓库，选项显式标注托管状态
-// （托管标识以 in_managed 为准、is_hosted 仅表示 webhook 就绪；
+// （托管标识以 in_managed 为准、is_hosted 是凭据齐备的兼容字段；
 //   历史裸键的回显匹配与规范化见 lib/linked-repo.js）
 function linkedRepoLabel(r) {
   return linkedRepoDisplayName(r, t)
@@ -2611,7 +3042,37 @@ function agentLabel(tag) {
   return (AGENT_META[tag] || {}).label || tag
 }
 function agentDesc(tag) {
-  return t('desc_' + tag)
+  const role = toRole(tag)
+  const localized = agentText(
+    function (key) {
+      return G.I18N.t(key)
+    },
+    role,
+    'desc'
+  )
+  return localized || t('desc_' + toLegacy(role))
+}
+function namingT(key, params) {
+  if (!G.I18N || typeof G.I18N.t !== 'function') return key
+  return G.I18N.t(key, params)
+}
+function namingPresetLabel(preset) {
+  const p = typeof preset === 'string' ? getNamingPreset(preset) : preset
+  if (!p) return ''
+  const text = namingT(p.labelKey)
+  return text && text !== p.labelKey ? text : p.id
+}
+function nodeDisplayName(node) {
+  const tag = node && (node.tag || node.id) ? node.tag || node.id : ''
+  return resolveNodeDisplayName(node, namingT, function () {
+    return agentLabel(tag)
+  })
+}
+function nodeDuty(node) {
+  const tag = node && (node.tag || node.id) ? node.tag || node.id : ''
+  return resolveNodeDuty(node, namingT, function () {
+    return agentDesc(tag)
+  })
 }
 function canToggle(tag) {
   // 2026-11-27：全放开——场景编辑/新建场景里所有角色（含 VOD、Issue）都可取消。
@@ -2897,7 +3358,7 @@ function submitReveal() {
   if (!f) return
   const sceneId = detail.value ? detail.value.id : ''
   if (!sceneId) {
-    revealDlg.error = '当前上下文不支持取回明文'
+    revealDlg.error = t('reveal_err_unsupported')
     return
   }
   revealDlg.busy = true
@@ -2921,10 +3382,10 @@ function submitReveal() {
       revealDlg.busy = false
       const dd = (e && e.detail) || {}
       if (dd.need_set_password) {
-        revealDlg.error = '请先在账户设置中设置登录密码后再取回明文'
+        revealDlg.error = t('reveal_err_no_password')
         return
       }
-      revealDlg.error = dd.message || dd.detail || (e && e.message) || '取回明文失败'
+      revealDlg.error = dd.message || dd.detail || (e && e.message) || t('reveal_err_failed')
     })
 }
 // 场景标签显示名
@@ -3039,8 +3500,7 @@ function engineBadgeHtml(node) {
   if (st.offline > 0) {
     const label =
       st.offline < st.total
-        ? t('engine_offline_partial', { total: st.total, offline: st.offline }) ||
-          `${st.total} 台引擎 · ${st.offline} 离线`
+        ? t('engine_offline_partial', { total: st.total, offline: st.offline })
         : t('engine_offline_all')
     return `<span class="dbv-engbadge red">${esc(label)}</span>`
   }
@@ -3118,7 +3578,7 @@ const REASON_CODES = ['low_score', 'consecutive_failures', 'heartbeat_lost']
 const DISPATCH_BLOCK_ANOMALY = ['low_score', 'consecutive_failures', 'heartbeat_lost']
 const DISPATCH_BLOCK_UNAVAILABLE = ['health_unavailable', 'engine_missing']
 const DISPATCH_BLOCK_EXECUTOR = ['executor_unverified']
-const DISPATCH_BLOCK_CAPACITY = ['engine_saturated', 'provider_at_capacity']
+const DISPATCH_BLOCK_CAPACITY = ['engine_saturated', 'provider_at_capacity', 'worker_saturated']
 function dispatchBlockCategory(h) {
   if (!h || h.dispatch_blocked !== true) return ''
   const r = h.dispatch_block_reason || ''
@@ -3147,6 +3607,11 @@ function dispatchBlockDetailText(h) {
     return t('engine_block_detail_capacity', {
       active: d.active != null ? d.active : '-',
       max: d.max_sandboxes != null ? d.max_sandboxes : '-',
+    })
+  if (r === 'worker_saturated')
+    return t('engine_block_detail_worker', {
+      active: d.active != null ? d.active : '-',
+      max: d.max_concurrent != null ? d.max_concurrent : '-',
     })
   if (r === 'heartbeat_lost') {
     const hb = d.heartbeat || {}
@@ -3263,6 +3728,57 @@ function sceneChain(s) {
   const pipeline = scenePipelines.value[s.id] || {}
   return pipeline.nodes || []
 }
+// Loop 卡环图：研发三阶段与智能体的归位关系，未列入的节点由 loopExtraNodes 兜底展示
+const LOOP_PHASES = [
+  { key: 'understand', slot: 't', agents: ['vod', 'issue'] },
+  { key: 'implement', slot: 'r', agents: ['coding'] },
+  { key: 'verify', slot: 'l', agents: ['sre', 'qa'] },
+]
+let loopRingSeq = 0
+function loopNodeTag(n) {
+  return String((n && (n.tag || n.id)) || '').toLowerCase()
+}
+function loopExtraNodes(s) {
+  const known = new Set(LOOP_PHASES.flatMap((p) => p.agents))
+  return sceneChain(s).filter((n) => !known.has(loopNodeTag(n)))
+}
+// 弧段与三阶段同位：该阶段存在节点时按顺时针深→浅渐变点亮，否则画整段灰弧
+function loopRingHtml(nodes) {
+  const phases = LOOP_PHASES.map((p) => ({
+    ...p,
+    label: t('loop_phase_' + p.key),
+    nodes: nodes.filter((n) => p.agents.includes(loopNodeTag(n))),
+  }))
+  const stages = phases
+    .map((p) => {
+      const tags = p.nodes
+        .map((n) => `<span class="wb-lr-tag">${esc(loopNodeTag(n))}</span>`)
+        .join('')
+      return (
+        `<div class="wb-lr-stage ${p.slot}${p.nodes.length ? '' : ' off'}">` +
+        `<div class="wb-lr-name">${esc(p.label)}</div>` +
+        `<div class="wb-lr-skills">${tags}</div></div>`
+      )
+    })
+    .join('')
+  const ringUid = ++loopRingSeq
+  const defs = RING_ARCS.map((g, i) => {
+    const on = phases[i].nodes.length > 0
+    return (
+      `<linearGradient id="lp-ring-${ringUid}-${i}" gradientUnits="userSpaceOnUse" x1="${g.x1}" y1="${g.y1}" x2="${g.x2}" y2="${g.y2}">` +
+      `<stop offset="0" stop-color="${on ? 'var(--loop-ring-on-1)' : 'var(--loop-ring-off-1)'}"/>` +
+      `<stop offset="1" stop-color="${on ? 'var(--loop-ring-on-2)' : 'var(--loop-ring-off-2)'}"/></linearGradient>`
+    )
+  }).join('')
+  const arcs = RING_ARCS.map(
+    (g, i) => `<path d="${taperedArcPath(g.start)}" fill="url(#lp-ring-${ringUid}-${i})"/>`
+  ).join('')
+  return (
+    `<div class="wb-lr">` +
+    `<div class="wb-lr-gauge"><svg viewBox="0 0 132 132"><defs>${defs}</defs>${arcs}</svg>` +
+    `<div class="wb-lr-center"><b>${esc(t('loop_kind_rd_name'))}</b><span>${esc(t('loop_kind_rd_tag'))}</span></div></div>${stages}</div>`
+  )
+}
 // Issue #4041：场景中心列表卡「个人技能·所有者」徽标（与节点/详情卡同口径）
 function sceneUserSkillBadge(s) {
   const nodes = sceneChain(s)
@@ -3276,6 +3792,48 @@ function sceneUserSkillBadge(s) {
   if (!owners.length) return ''
   return t('dv2.skill_user_badge', { owner: owners.join(', ') })
 }
+const sceneChainById = computed(() => {
+  const out = {}
+  scenes.value.forEach((s) => {
+    out[s.id] = sceneChain(s)
+  })
+  return out
+})
+const loopStatById = computed(() => {
+  const out = {}
+  scenes.value.forEach((s) => {
+    out[s.id] = loopStat(s)
+  })
+  return out
+})
+const loopRingHtmlById = computed(() => {
+  const out = {}
+  scenes.value.forEach((s) => {
+    out[s.id] = loopRingHtml(sceneChainById.value[s.id] || [])
+  })
+  return out
+})
+const loopExtraNodesById = computed(() => {
+  const out = {}
+  scenes.value.forEach((s) => {
+    out[s.id] = loopExtraNodes(s)
+  })
+  return out
+})
+const sceneUserSkillBadgeById = computed(() => {
+  const out = {}
+  scenes.value.forEach((s) => {
+    out[s.id] = sceneUserSkillBadge(s)
+  })
+  return out
+})
+const sceneHasSoulById = computed(() => {
+  const out = {}
+  scenes.value.forEach((s) => {
+    out[s.id] = sceneHasSoul(s)
+  })
+  return out
+})
 // Issue #6499：存量场景技能 scope 体检 + 一键修复（个人技能复制为仓库技能）。
 function auditAndRepairSceneSkillScope() {
   if (!dashOwner.value || !dashName.value) {
@@ -3405,9 +3963,31 @@ const webhookLabel = computed(() => {
 const hostBanner = computed(() => {
   const d = dashData.value || {}
   const hs = d.host_status || ''
-  if (!hs) return null
-  const err = d.host_error ? '：' + d.host_error : ''
+  // Issue #6677：上游 401/403 的凭据结论只能靠重新绑定修复——「重检修复」不做上游校验，
+  // 按钮必须触达补绑（与列表页同一入口）。凭据投影优先于 host_status：托管拓扑诊断
+  // （webhook/bot）不会因为凭据失效而被改写，只看 host_status 会把失效藏起来。
+  // 原因文案不用 host_error：后端 detail 是中文原文，英文界面会中西混排。
+  const ph = d.push_credential_health || ''
+  if (!hs && !ph) return null
+  const err =
+    d.host_error && (!G.I18N.getLang || G.I18N.getLang() !== 'en') ? '：' + d.host_error : ''
   const stage = d.host_step ? ' [' + d.host_step + ']' : ''
+  if (ph === PUSH_HEALTH.EXPIRED || hs === CREDENTIAL_HOST_STATUS.EXPIRED)
+    return {
+      error: true,
+      text: t('dv2.host_credential_expired'),
+      btn: t('dv2.host_rebind'),
+      action: 'rebind',
+    }
+  if (ph === PUSH_HEALTH.DENIED || hs === CREDENTIAL_HOST_STATUS.DENIED)
+    return {
+      error: true,
+      text: t('dv2.host_credential_denied'),
+      btn: t('dv2.host_rebind'),
+      action: 'rebind',
+    }
+  // 凭据健康非失效（valid/unknown/临期提示）不是托管失败：没有 host_status 时不出 banner。
+  if (!hs) return null
   if (hs === 'bot_missing')
     return {
       error: true,
@@ -3461,12 +4041,47 @@ function repairHost() {
     })
 }
 
+// Issue #6677：凭据失效/无权限的修复入口是「补绑」，不是 repair-host（后者只重查
+// webhook/bot）。补绑表单只在项目列表里有一份——这里置深链标记后切过去，由列表
+// 装载完成后按 repo_key 打开，避免第二份 token 表单与两套校验口径。
+function rebindCredential() {
+  let rk = ''
+  try {
+    rk = (currentRepo() || {}).repoKey || ''
+  } catch (e) {
+    /* ignore */
+  }
+  // Issue #6677：跨视图交接走 lib/repos-bind-handoff（sessionStorage，键名单源，CS5-16）
+  stashReposBind(rk)
+  try {
+    if (G && G.app && typeof G.app.nav === 'function') {
+      G.app.nav('repos')
+      return
+    }
+  } catch (e) {
+    /* ignore */
+  }
+  window.location.hash = '#repos'
+}
+
 // ═══ 主入口：renderDashboard(data) ═══
 function renderDash(data) {
   dashData.value = data
   scenes.value = data._scenes || []
   // Issue #501：分页总数（老后端无 total 时回退当前页条数）与页码/检索词回填
   sceneTotal.value = typeof data._scenesTotal === 'number' ? data._scenesTotal : scenes.value.length
+  // 作用域回填：个人过滤响应的 total 即个人条数；「全部」条数由后端在同一响应里
+  // 对称 COUNT 带回（_scenesAllTotal）。切作用域会整视图重挂，组件 ref 不跨重挂存活。
+  const _scopeOwner = (G.window._sceneListOwner || '').trim()
+  sceneScope.value = _scopeOwner ? 'mine' : 'all'
+  if (_scopeOwner) {
+    sceneMineTotal.value = sceneTotal.value
+    if (typeof data._scenesAllTotal === 'number') sceneAllTotal.value = data._scenesAllTotal
+  } else {
+    sceneAllTotal.value = sceneTotal.value
+    sceneMineTotal.value =
+      typeof data._scenesMineTotal === 'number' ? data._scenesMineTotal : null
+  }
   scenePage.value = G.window._sceneListPage || 1
   sceneQuery.value = G.window._sceneListQ || ''
   role.value = data.role || 'Member'
@@ -3474,6 +4089,7 @@ function renderDash(data) {
   const [owner, name] = resolveOwnerName(data)
   dashOwner.value = owner
   dashName.value = name
+  loadVcsRole(owner, name)
   // 同步 window 全局（app.js 编辑守卫引用 _dashboardEditing）
   G.window._dashboardData = data
   G.window._dashOwner = owner
@@ -3491,6 +4107,7 @@ function renderDash(data) {
   // 缺失时才回退单独拉取，避免同表数据双请求
   if (data._pipelines) scenePipelines.value = data._pipelines
   else loadScenePipelines(owner, name)
+  loadLoopStats(owner, name)
   // Issue #407: 创建模式自动恢复
   const autoEdit = getDashEditMode()
   if (autoEdit && autoEdit.mode === 'create' && owner && name) {
@@ -3512,6 +4129,37 @@ function loadScenePipelines(owner, name) {
     .catch(function () {
       scenePipelines.value = {}
     })
+}
+// 取全量列表而非分页 total：分页 total 计入 PR 订阅伪卡片，只有全量返回的是真实需求；闭环口径为 status=completed。
+function loadLoopStats(owner, name) {
+  const req = ++loopStatsReq
+  loopStats.value = {}
+  if (!owner || !name) return
+  API()
+    .get('/issues/' + encodeURIComponent(owner) + '/' + encodeURIComponent(name) + '?per_page=0')
+    .then(function (d) {
+      if (req !== loopStatsReq) return
+      const acc = {}
+      ;(d.issues || []).forEach(function (it) {
+        const sid = it.scene_id
+        if (!sid) return
+        const row = acc[sid] || (acc[sid] = { total: 0, closed: 0 })
+        row.total += 1
+        if (it.status === 'completed') row.closed += 1
+      })
+      const out = {}
+      Object.keys(acc).forEach(function (sid) {
+        const row = acc[sid]
+        out[sid] = { total: row.total, rate: Math.round((row.closed / row.total) * 100) }
+      })
+      loopStats.value = out
+    })
+    .catch(function () {
+      if (req === loopStatsReq) loopStats.value = {}
+    })
+}
+function loopStat(s) {
+  return (s && loopStats.value[s.id]) || null
 }
 
 // ═══ Issue #407: 草稿持久化（1小时过期） ═══
@@ -3608,6 +4256,8 @@ function serializeNodes(nodes) {
       engine_runtime_uids: n.engine_runtime_uids || [],
       engine_selector: n.engine_selector || {},
       engine_priorities: n.engine_priorities || {},
+      display_name: n.display_name || '',
+      duty: n.duty || '',
     }
   })
 }
@@ -3633,6 +4283,8 @@ function applyDraftNodes(draft) {
       en.engine_runtime_uids = dn.engine_runtime_uids || []
       en.engine_selector = dn.engine_selector || {}
       en.engine_priorities = dn.engine_priorities || {}
+      en.display_name = dn.display_name || ''
+      en.duty = dn.duty || ''
     }
   })
   return true
@@ -3752,6 +4404,18 @@ function exitCreateMode() {
   clearDashDraft(dashOwner.value, dashName.value, 'create')
   app().nav('dash')
 }
+const createCrumbs = computed(function () {
+  return [
+    { label: 'Loop', onClick: exitCreateMode },
+    { label: t('add_scene') },
+  ]
+})
+const detailCrumbs = computed(function () {
+  return [
+    { label: 'Loop', onClick: function () { app().nav('dash') } },
+    { label: t('loop_detail') },
+  ]
+})
 function saveCreateScene() {
   if (!createName.value.trim()) {
     app().showToast(t('please_input_scene_name'))
@@ -3901,27 +4565,34 @@ function scopeViolationHint(v) {
 function buildNodesPayload(nodes) {
   return nodes
     .filter((n) => n.enabled && nodeConfigured(n))
-    .map((n, i, arr) => ({
-      id: n.id,
-      tag: n.tag,
-      skill: String(n.skill || '').trim(),
-      skill_id: n.skill_id || 0,
-      soul: soulText(n),
-      soul_name: String(n.soul_name || '').trim(),
-      mode: n.mode || 'emit',
-      next: i < arr.length - 1 ? arr[i + 1].id : 'done',
-      handoff: i < arr.length - 1 ? 'a2a' : 'complete',
-      skip: n.skip || [],
-      enabled: true,
-      plugins: n.plugins || [],
-      plugin_pending: n.plugin_pending || [],
-      plugin_user_confirmed: n.plugin_user_confirmed || [],
-      // uids 与 selector 互斥随 node 全量透传；已绑 ids 且全部有 uid 时按 D11 输出 uids 清 ids
-      engine_runtime_ids: (n.engine_runtime_uids || []).length ? [] : (n.engine_runtime_ids || []),
-      engine_runtime_uids: n.engine_runtime_uids || [],
-      engine_selector: n.engine_selector || {},
-      engine_priorities: n.engine_priorities || {},
-    }))
+    .map(function (n, i, arr) {
+      const row = {
+        id: n.id,
+        tag: n.tag,
+        skill: String(n.skill || '').trim(),
+        skill_id: n.skill_id || 0,
+        soul: soulText(n),
+        soul_name: String(n.soul_name || '').trim(),
+        mode: n.mode || 'emit',
+        next: i < arr.length - 1 ? arr[i + 1].id : 'done',
+        handoff: i < arr.length - 1 ? 'a2a' : 'complete',
+        skip: n.skip || [],
+        enabled: true,
+        plugins: n.plugins || [],
+        plugin_pending: n.plugin_pending || [],
+        plugin_user_confirmed: n.plugin_user_confirmed || [],
+        // uids 与 selector 互斥随 node 全量透传；已绑 ids 且全部有 uid 时按 D11 输出 uids 清 ids
+        engine_runtime_ids: (n.engine_runtime_uids || []).length ? [] : (n.engine_runtime_ids || []),
+        engine_runtime_uids: n.engine_runtime_uids || [],
+        engine_selector: n.engine_selector || {},
+        engine_priorities: n.engine_priorities || {},
+      }
+      const dn = String(n.display_name || '').trim()
+      const duty = String(n.duty || '').trim()
+      if (dn) row.display_name = dn
+      if (duty) row.duty = duty
+      return row
+    })
 }
 function collectLinkedRepos() {
   return linkedRepos.value
@@ -3987,7 +4658,7 @@ function createNewBranch() {
       newBranchOpen.value = false
     })
     .catch(function (e) {
-      app().showToast(e.detail?.message || e.message || '创建失败')
+      app().showToast(e.detail?.message || e.message || t('create_failed'))
     })
 }
 function addLinkedRepo() {
@@ -4043,8 +4714,8 @@ function toggleAgent(agentType) {
     // Issue #3564：禁用时同清孤儿优先级，防启用后未重开引擎弹窗带旧键保存触发 strict 400
     node.engine_priorities = {}
     // 停掉 VOD 时解除它给 SRE 打的「技能已内置」锁，避免 SRE 被永久留在关闭态
-    if ((node.tag || node.id) === 'vod') {
-      const sreNode = editNodes.value.find((n) => (n.tag || n.id) === 'sre')
+    if (toRole(node.tag || node.id) === 'aligner') {
+      const sreNode = editNodes.value.find((n) => toRole(n.tag || n.id) === 'releaser')
       if (sreNode) sreNode.lockedByVodSkill = false
     }
   }
@@ -4139,9 +4810,9 @@ const skillGroups = computed(() => {
 const VOD_SKILL_LOCKS_SRE = /开发者声音分析|sound[-_ ]?analysis.*cli|cli.*sound[-_ ]?analysis/i
 function applySreLockForVodSkill(node, skillName) {
   const tag = node && (node.tag || node.id)
-  if (tag !== 'vod') return
+  if (toRole(tag) !== 'aligner') return
   const sre = editNodes.value.find(function (n) {
-    return (n.tag || n.id) === 'sre'
+    return toRole(n.tag || n.id) === 'releaser'
   })
   if (!sre) return
   const lock = VOD_SKILL_LOCKS_SRE.test(skillName || '')
@@ -4425,6 +5096,7 @@ function stayEditing() {
 function discardUnsavedEdit() {
   flowEditing.value = false
   G.window._dashboardEditing = false
+  syncNamingPresetFromSaved()
   clearDashEditMode()
   clearDashDraft(dashOwner.value, dashName.value, 'edit', detail.value ? detail.value.id : '')
   editBaseline.value = ''
@@ -4726,6 +5398,7 @@ function loadSceneDetail(sceneId) {
       const pipeline = scenePipeline ? scenePipeline.pipeline : scenePipelines.value[sceneId] || {}
       detail.value = scene
       viewNodes.value = (pipeline && pipeline.nodes) || []
+      syncNamingPresetFromSaved()
       agents.value = dashData2.agents || []
       agentEngines.value = dashData2.agent_engines || {}
       // Issue #3508：加载场景引擎健康双指标（独立兜底，失败不阻塞详情渲染）
@@ -4834,7 +5507,7 @@ function saveAdvancedOptions() {
       app().showToast(t('adv_options_saved'))
     })
     .catch(function (e) {
-      app().showToast(e.detail?.message || e.message || '保存失败')
+      app().showToast(e.detail?.message || e.message || t('save_failed'))
     })
 }
 // 内联编辑（名称/描述）
@@ -4954,6 +5627,7 @@ function enterFlowEdit() {
           })
           const originalNodes = (sc && sc.pipeline && sc.pipeline.nodes) || []
           buildEditNodes(originalNodes, agents.value)
+          editNaming.value = normalizeNamingMeta(detail.value && detail.value.naming)
           // 基线 = 服务端当前形态；若随后恢复了草稿，diff 自然为「有未保存改动」
           editBaseline.value = editNodesSnapshot()
           flowEditing.value = true
@@ -4967,6 +5641,7 @@ function enterFlowEdit() {
           // 流程数据取不到仍允许进编辑态（用空节点兜底），但要留痕
           console.warn('[enterFlowEdit] 流程节点加载失败，进入空编辑态', e2)
           buildEditNodes(null, agents.value)
+          editNaming.value = normalizeNamingMeta(detail.value && detail.value.naming)
           editBaseline.value = editNodesSnapshot()
           flowEditing.value = true
           G.window._dashboardEditing = true
@@ -5012,6 +5687,8 @@ function buildEditNodes(originalNodes, ags) {
         engine_runtime_uids: node.engine_runtime_uids || a.engine_runtime_uids || [],
         engine_selector: node.engine_selector || a.engine_selector || {},
         engine_priorities: node.engine_priorities || {},
+        display_name: node.display_name || '',
+        duty: node.duty || '',
       }
     }
     return {
@@ -5034,8 +5711,65 @@ function buildEditNodes(originalNodes, ags) {
       engine_runtime_uids: [],
       engine_selector: {},
       engine_priorities: {},
+      display_name: '',
+      duty: '',
     }
   })
+}
+function persistSceneNaming(nodes, naming, onSuccess) {
+  const sceneId = detail.value && detail.value.id
+  if (!sceneId) return
+  API()
+    .put(
+      '/scenes/' +
+        encodeURIComponent(sceneId) +
+        '?repo=' +
+        encodeURIComponent(dashOwner.value + '/' + dashName.value),
+      { nodes: nodes, naming: naming }
+    )
+    .then(function () {
+      if (detail.value) detail.value.naming = naming
+      if (typeof onSuccess === 'function') onSuccess()
+      app().showToast(t('scene_saved'))
+    })
+    .catch(function (e) {
+      app().showToast(t('save_failed', { msg: (e.detail && e.detail.message) || e.message }))
+    })
+}
+function normalizeNamingMeta(naming) {
+  return naming && typeof naming === 'object' && !Array.isArray(naming) ? naming : {}
+}
+function syncNamingPresetFromSaved() {
+  const saved =
+    detail.value && detail.value.naming && typeof detail.value.naming === 'object'
+      ? detail.value.naming.preset
+      : ''
+  namingPresetId.value = NAMING_PRESETS.some((p) => p.id === saved)
+    ? saved
+    : NAMING_PRESETS[0].id
+  editNaming.value = {}
+}
+function applyNamingPresetToSelection(presetId, restoreDefault) {
+  const action = resolveNamingPresetAction(presetId, restoreDefault)
+  namingPresetId.value = action.presetId
+  if (flowEditing.value) {
+    editNodes.value = applyNamingPresetToNodes(editNodes.value, action.presetId, namingT)
+    editNaming.value = restoreDefault ? {} : action.meta
+    return
+  }
+  const current = (detail.value && detail.value.nodes) || viewNodes.value || []
+  const next = applyNamingPresetToNodes(current, action.presetId, namingT)
+  const meta = restoreDefault ? {} : action.meta
+  persistSceneNaming(next, meta, function () {
+    viewNodes.value = next
+    if (detail.value) detail.value.nodes = next
+  })
+}
+function applySceneNaming(presetId) {
+  applyNamingPresetToSelection(presetId, false)
+}
+function restoreDefaultNaming() {
+  applyNamingPresetToSelection(NAMING_PRESETS[0].id, true)
 }
 function saveSceneEdit() {
   // Issue #5999：保存前 trim；启用节点必须 skill 或 Soul 至少其一
@@ -5044,13 +5778,14 @@ function saveSceneEdit() {
     app().showToast(soulErr)
     return
   }
+  const namingMeta = normalizeNamingMeta(editNaming.value)
   API()
     .put(
       '/scenes/' +
         encodeURIComponent(detail.value.id) +
         '?repo=' +
         encodeURIComponent(dashOwner.value + '/' + dashName.value),
-      { nodes: buildNodesPayload(editNodes.value) }
+      { nodes: buildNodesPayload(editNodes.value), naming: namingMeta }
     )
     .then(function () {
       G.window._dashboardEditing = false
@@ -5086,10 +5821,42 @@ function cancelSceneEdit() {
   G.window._dashboardEditing = false
   flowEditing.value = false
   editBaseline.value = ''
+  syncNamingPresetFromSaved()
   clearDashEditMode()
   clearDashDraft(dashOwner.value, dashName.value, 'edit', detail.value.id)
 }
 // 复制场景（Issue #402）
+function copyToPersonal() {
+  const d = detail.value || {}
+  if (!d.id || copyPersonal.busy) return
+  const rk = (currentRepo() || {}).repoKey || ''
+  const repo = rk.indexOf(':') >= 0 ? rk.split(':').slice(1).join('/') : rk
+  copyPersonal.busy = true
+  G.API.post('/scenes/' + encodeURIComponent(d.id) + '/copy-to-personal', { repo: repo })
+    .then(function (r) {
+      const sk = (r && r.skills) || {}
+      // 重名时后端返回 renamed + suffix_key，后缀由当前语言拼装（不落中文进展示名）
+      let copiedName = (r && r.display_name) || ''
+      if (r && r.renamed) {
+        const sfx = G.I18N.t('skills.apply_scene_copy_suffix')
+        if (sfx && sfx.indexOf('skills.') !== 0) copiedName += sfx
+      }
+      G.app.showToast(
+        t('copy_to_personal_ok', {
+          name: copiedName,
+          copied: (sk.copied || []).length,
+          skipped: (sk.skipped || []).length,
+          official: (sk.official || []).length,
+        })
+      )
+    })
+    .catch(function (e) {
+      G.app.showToast((e && e.message) || t('copy_to_personal_failed'))
+    })
+    .finally(function () {
+      copyPersonal.busy = false
+    })
+}
 function copySceneFromDetail() {
   const sn = detail.value.display_name || detail.value.name || ''
   copyDlg.name = (sn + '-copy').slice(0, 40)
@@ -5253,7 +6020,7 @@ function saveDeployUrl() {
       app().showToast(t('save'))
     })
     .catch(function (e) {
-      app().showToast((e && e.detail && e.detail.message) || (e && e.message) || '保存失败')
+      app().showToast((e && e.detail && e.detail.message) || (e && e.message) || t('save_failed'))
     })
 }
 // 长按 600ms 进入编辑（桌面右键同样触发）
@@ -5338,13 +6105,16 @@ function pipeDuration(p) {
 }
 function pipeIssueUrl(p) {
   const num = String(p.issue_id || '').replace(/^#/, '')
-  const repo = (dashData.value || {}).repo || ''
+  const data = dashData.value || {}
+  const repo = data.repo || ''
   const prov = providerFromRepoKey(repo)
-  const host = (typeof window.platformHost === 'function' ? window.platformHost(prov) : '') || 'gitcode.com'
-  const parts = stripRepoPrefix(repo).split('/')
-  return num && parts.length === 2
-    ? 'https://' + host + '/' + parts[0] + '/' + parts[1] + '/issues/' + num
-    : '#'
+  const repoPath = stripRepoPrefix(repo)
+  if (!num || !repoPath) return '#'
+  if (typeof window.platformVcsUrl === 'function') {
+    const url = window.platformVcsUrl(prov, repoPath, '/issues/' + num)
+    if (url) return url
+  }
+  return '#'
 }
 function pipeAgentStyle(p, j) {
   const hasAgent = p.statuses && p.statuses[j] > 0
@@ -5390,6 +6160,7 @@ function openSceneRecommendModal() {
   recDlg.loaded = false
   recDlg.fallback = ''
   recDlg.rules = []
+  recDlg.useFallbackAsDefault = false
   recDlg.scenes = []
   API()
     .get('/scenes/with-pipeline?repo=' + encodeURIComponent(dashOwner.value + '/' + dashName.value))
@@ -5407,6 +6178,7 @@ function openSceneRecommendModal() {
       recDlg.rules = (cfg.rules || []).map(function (r) {
         return { scene_id: r.scene_id, condition: r.condition }
       })
+      recDlg.useFallbackAsDefault = !!cfg.use_fallback_as_default
       recDlg.loaded = true // Issue #487：场景列表就绪前禁用添加/保存，避免空选项静默丢规则
     })
     .catch(function (e) {
@@ -5434,18 +6206,91 @@ function saveSceneRecommend() {
     .put('/repos/' + dashOwner.value + '/' + dashName.value + '/scene-recommend-config' + dashProviderQuery(), {
       fallback_scene: recDlg.fallback,
       rules: rules,
+      use_fallback_as_default: !!recDlg.useFallbackAsDefault,
     })
     .then(function () {
       app().showToast(t('dv2.recommend_saved'))
       recDlg.open = false
     })
     .catch(function (e) {
-      app().showToast(e.detail?.message || e.message || '保存失败')
+      app().showToast(e.detail?.message || e.message || t('save_failed'))
+    })
+}
+
+// ═══ Issue #7037：托管不完整提示（工作区顶部）═══
+// 单一判定来自 /repos/member 的 missing（后端 credential_state_fields，全量缺项，
+// 含 webhook 未建）；兼容字段 credential_missing 只覆盖「webhook 已建但凭据不全」那一段，
+// 不能单独用。前端不另算凭据完整性。
+const credHintVisible = ref(false)
+function hostHintText() {
+  return G.I18N.t('settings.host.half_hosted_hint')
+}
+function openRepoAccessFromWorkspace() {
+  const repo = currentRepo()
+  if (!repo) return
+  // 交接形状与写库兜底收在 lib/repos-bind-handoff.js，与列表页共用同一实现。
+  stashCurrentRepo({ owner: repo.owner, name: repo.name, repoKey: repo.repoKey })
+  if (app().nav) app().nav('settings')
+}
+// 顶部提示只需一行仓库状态，不为此单独拉一次全量 /repos/member：复用已有两条来源
+//   1) 已加载的成员仓库清单（linkedRepoOptions）直接用；
+//   2) 同一时刻的并发调用共享一个在途请求（in-flight 去重）。
+// 一次挂载最多一个请求，且不做跨挂载缓存——不存在陈旧时间窗。
+const _memberReposInflight = { current: null }
+function _memberRepos() {
+  if (linkedRepoOptionsReady.value && linkedRepoOptions.value.length) {
+    return Promise.resolve(linkedRepoOptions.value)
+  }
+  if (_memberReposInflight.current) return _memberReposInflight.current
+  _memberReposInflight.current = API()
+    .get('/repos/member')
+    .then(function (d) {
+      _memberReposInflight.current = null
+      return (d && d.repos) || []
+    })
+    .catch(function () {
+      _memberReposInflight.current = null
+      return []
+    })
+  return _memberReposInflight.current
+}
+function loadCredentialHint() {
+  const repo = currentRepo()
+  if (!repo || !repo.owner || !repo.name) {
+    credHintVisible.value = false
+    return
+  }
+  const fullName = repo.owner + '/' + repo.name
+  _memberRepos()
+    .then(function (rows) {
+      const row =
+        rows.find(function (r) {
+          return repo.repoKey && r.repo_key === repo.repoKey
+        }) ||
+        rows.find(function (r) {
+          return r.full_name === fullName
+        })
+      // 存在性判定与卡片/排序共用同一实现（lib/repos-managed）。
+      const managed = isRepoManaged(row)
+      // 缺项读全量 missing（兼容字段 credential_missing 只覆盖「webhook 已建」那一段）。
+      const incomplete = !!(row && ((row.missing || []).length
+        || (row.credential_missing_fields || []).length || row.credential_missing))
+      credHintVisible.value = !!(managed && incomplete)
+    })
+    .catch(function () {
+      credHintVisible.value = false
     })
 }
 
 // ═══ 生命周期 ═══
+// 切仓（app.js switchRepo）会广播 grape:repo-change：顶部「托管凭据未补全」提示必须
+// 跟着当前仓库重算，否则提示会停在旧仓的结论上。
+function _onRepoChange() {
+  loadCredentialHint()
+}
 onMounted(function () {
+  loadCredentialHint()
+  window.addEventListener('grape:repo-change', _onRepoChange)
   // 引擎弹窗内的场景筛选下拉靠 outside-click 收起（技能面板已改弹窗，不再由这里关闭）
   document.addEventListener('click', onDocClick)
   // #3355：节点插件中文名映射（installed ∪ 市场）
@@ -5485,6 +6330,7 @@ onMounted(function () {
 })
 onBeforeUnmount(function () {
   uninstallNavGuard()
+  window.removeEventListener('grape:repo-change', _onRepoChange)
   document.removeEventListener('click', onDocClick)
   G.window._dashboardEditing = false
 })
@@ -5499,23 +6345,41 @@ onBeforeUnmount(function () {
   padding: 40px;
   text-align: center;
 }
+/* Issue #7037：工作区顶部托管不完整提示（细条，不抢主内容） */
+.dbv-credhint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--r);
+  background: color-mix(in srgb, var(--r) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--r) 24%, transparent);
+}
+.dbv-credhint a {
+  cursor: pointer;
+  text-decoration: underline;
+  color: inherit;
+}
 /* 按钮 */
 .ap-btn {
   padding: 7px 18px;
-  border-radius: 999px;
+  border-radius: 10px;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 600;
   cursor: pointer;
   transition: all 0.2s ease;
-  background: transparent;
-  border: 1px solid color-mix(in srgb, var(--a) 42%, transparent);
-  color: var(--a);
+  background: var(--c);
+  border: 1px solid var(--b);
+  color: var(--t);
   font-family: inherit;
 }
 .ap-btn:hover {
-  background: var(--a);
-  border-color: var(--a);
-  color: var(--on-accent);
+  background: color-mix(in srgb, var(--t) 6%, var(--c));
+  border-color: color-mix(in srgb, var(--t) 16%, var(--b));
+  color: var(--t);
 }
 .ap-btn-d {
   border: 1px solid color-mix(in srgb, var(--r) 55%, transparent);
@@ -5588,6 +6452,8 @@ onBeforeUnmount(function () {
   margin-top: 2px;
 }
 .dbv-rolepill {
+  display: inline-block;
+  white-space: nowrap;
   font-size: 10px;
   font-weight: 500;
   color: var(--a-text);
@@ -5597,6 +6463,22 @@ onBeforeUnmount(function () {
   vertical-align: middle;
   margin-left: 4px;
 }
+.dbv-rolepill.is-muted {
+  color: var(--t2);
+  background: var(--bg);
+  border: 1px solid var(--b);
+}
+.dbv-vcs-wrap { position: relative; display: inline-flex; align-items: center; }
+.dbv-vcs-wrap-pill { margin-left: 4px; }
+.dbv-vcs-wrap-pill .dbv-rolepill { margin-left: 0; }
+.dbv-rolepill.is-tip { cursor: help; transition: background .15s ease, box-shadow .15s ease, color .15s ease; }
+.dbv-rolepill.is-tip:hover, .dbv-rolepill.is-tip:focus-visible { background: color-mix(in srgb, var(--a) 24%, transparent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--a) 30%, transparent); outline: none; }
+.dbv-tipmark { margin-left: 4px; font-size: 10px; opacity: .75; }
+.dbv-vcs-hot { cursor: help; border-bottom: 1px dotted var(--t3); outline: none; }
+.dbv-vcs-hot:hover, .dbv-vcs-hot:focus-visible { color: var(--t); border-bottom-color: var(--t2); }
+.dbv-vcs-tip { position: absolute; top: calc(100% + 8px); left: 0; z-index: 60; display: flex; flex-direction: column; gap: 6px; width: max-content; max-width: min(380px, 80vw); padding: 10px 12px; border-radius: 10px; border: 1px solid var(--b); background: var(--bg); color: var(--t); box-shadow: 0 8px 28px rgba(0,0,0,.18); font-size: 12px; line-height: 1.6; font-weight: 400; opacity: 0; visibility: hidden; pointer-events: none; transition: opacity .15s ease, transform .15s ease; transform: translateY(-3px); }
+.dbv-vcs-wrap:hover .dbv-vcs-tip, .dbv-vcs-wrap:focus-within .dbv-vcs-tip { opacity: 1; visibility: visible; transform: translateY(0); }
+.dbv-vcs-tip-row b { display: block; color: var(--a-text); font-size: 11px; }
 /* host banner */
 .dbv-hostbanner {
   display: flex;
@@ -5621,11 +6503,11 @@ onBeforeUnmount(function () {
   background: color-mix(in srgb, var(--y) 15%, transparent);
   color: var(--y);
   border: 1px solid color-mix(in srgb, var(--y) 30%, transparent);
-  border-radius: 999px;
+  border-radius: 10px;
   padding: 6px 16px;
   cursor: pointer;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 600;
 }
 .dbv-hostbanner button:hover {
   background: var(--y);
@@ -5681,6 +6563,43 @@ onBeforeUnmount(function () {
   align-items: center;
   justify-content: space-between;
   margin-bottom: 14px;
+}
+.dbv-scenehead-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+/* 作用域分段：全部 / 个人（个人 = 我创建的 Loop，切档即重拉第一页） */
+.dbv-sceneseg {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--bg);
+}
+.dbv-sceneseg button {
+  padding: 4px 12px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--t2);
+  cursor: pointer;
+}
+.dbv-sceneseg button.on {
+  background: var(--c);
+  color: var(--t);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.dbv-sceneseg-cnt {
+  margin-left: 2px;
+  font-size: 11px;
+  color: var(--t3);
+}
+.dbv-sceneseg button.on .dbv-sceneseg-cnt {
+  color: var(--t2);
 }
 .dbv-scene-count {
   font-size: 10px;
@@ -5738,17 +6657,7 @@ onBeforeUnmount(function () {
   font-size: 10px;
   color: var(--t3);
 }
-/* Repo-shared pin state: badge for pinned scenes, toggle on the row. */
-.dbv-pin-badge {
-  font-size: 10px;
-  font-weight: 500;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: rgba(255, 159, 10, 0.12);
-  color: #c77b00;
-  border: 1px solid rgba(255, 159, 10, 0.25);
-  white-space: nowrap;
-}
+/* Repo-shared pin toggle on the row. */
 .scn-pin-toggle {
   display: inline-flex;
   align-items: center;
@@ -5849,29 +6758,8 @@ onBeforeUnmount(function () {
   border: 1px solid rgba(175, 82, 222, 0.2);
 }
 /* 空态 */
-.dbv-emptycard {
-  background: var(--c);
-  border: 1px solid #d2d2d7;
-  border-radius: 18px;
-  padding: 48px 24px;
+.dbv-emp {
   margin-bottom: 16px;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.06);
-  text-align: center;
-}
-.dbv-empty-ic {
-  font-size: 40px;
-  margin-bottom: 12px;
-}
-.dbv-empty-t {
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--t);
-  margin-bottom: 6px;
-}
-.dbv-empty-d {
-  font-size: 12px;
-  color: var(--t3);
-  margin-bottom: 20px;
 }
 /* 头卡（创建/详情） */
 .dbv-headcard {
@@ -6345,15 +7233,17 @@ onBeforeUnmount(function () {
 .ap-nd-engbtn {
   font-size: 12px;
   padding: 3px 12px;
-  border: 1px solid var(--hairline);
-  border-radius: 999px;
-  background: transparent;
-  color: var(--t2);
+  border: 1px solid var(--b);
+  border-radius: 10px;
+  background: var(--c);
+  font-weight: 600;
+  color: var(--t);
   cursor: pointer;
 }
 .ap-nd-engbtn:hover {
-  border-color: var(--a-text);
-  color: var(--a-text);
+  background: color-mix(in srgb, var(--t) 6%, var(--c));
+  border-color: color-mix(in srgb, var(--t) 16%, var(--b));
+  color: var(--t);
 }
 .ap-arr {
   font-size: 18px;
@@ -6630,7 +7520,7 @@ onBeforeUnmount(function () {
 .dbv-detect-btn {
   font-size: 12px;
   padding: 4px 12px;
-  border-radius: 999px;
+  border-radius: 10px;
   white-space: nowrap;
 }
 
@@ -7218,14 +8108,15 @@ onBeforeUnmount(function () {
   padding: 16px 32px 20px;
 }
 .skm-ghost {
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--t3);
+  border: 1px solid var(--b);
+  background: var(--c);
+  color: var(--t);
   font-family: inherit;
   font-size: 12.5px;
+  font-weight: 600;
   letter-spacing: 0.06em;
   padding: 9px 16px;
-  border-radius: 999px;
+  border-radius: 10px;
   cursor: pointer;
   transition:
     color 0.16s ease,
@@ -7234,30 +8125,30 @@ onBeforeUnmount(function () {
 }
 .skm-ghost:hover {
   color: var(--t);
-  border-color: var(--hairline);
-  background: var(--bg);
+  border-color: color-mix(in srgb, var(--t) 16%, var(--b));
+  background: color-mix(in srgb, var(--t) 6%, var(--c));
 }
 .skm-cta {
   border: none;
-  background: var(--a);
-  color: var(--on-accent);
+  background: var(--t);
+  color: var(--c);
   font-family: inherit;
   font-size: 12.5px;
   font-weight: 600;
   letter-spacing: 0.1em;
   padding: 10px 28px;
-  border-radius: 999px;
+  border-radius: 10px;
   cursor: pointer;
-  box-shadow: 0 6px 18px color-mix(in srgb, var(--a) 28%, transparent);
+  box-shadow: none;
   transition:
     transform 0.16s ease,
     box-shadow 0.16s ease,
     background 0.16s ease;
 }
 .skm-cta:hover {
-  background: var(--ah, var(--a));
+  background: color-mix(in srgb, var(--t) 82%, var(--c));
   transform: translateY(-1px);
-  box-shadow: 0 10px 26px color-mix(in srgb, var(--a) 36%, transparent);
+  box-shadow: none;
 }
 .skm-cta:active {
   transform: translateY(0) scale(0.99);
@@ -8043,14 +8934,217 @@ onBeforeUnmount(function () {
   font-size: 12px;
   line-height: 1;
 }
-.dbv-scenepager {
+/* ═══ 列表分页（对齐工作台原型 TinyVUE pager 样式） ═══ */
+.tiny-pager {
   display: flex;
-  gap: 8px;
   align-items: center;
-  justify-content: flex-end;
-  padding: 10px 16px 0;
-  font-size: 12px;
-  color: var(--t3);
+  flex-wrap: wrap;
+  padding: 12px 0;
+  font-size: 14px;
+  color: #1d1d1f;
+  row-gap: 8px;
+}
+.tiny-pager__group {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+.tiny-pager__pull-left {
+  margin-right: auto;
+}
+.tiny-pager__total {
+  display: inline-flex;
+  align-items: center;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+  color: #1d1d1f;
+}
+.tiny-pager__total-num {
+  margin-left: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.tiny-pager__sizes {
+  display: inline-flex;
+  align-items: center;
+  margin-right: 16px;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+}
+.tiny-pager__size-select {
+  height: 32px;
+  min-width: 70px;
+  padding: 0 26px 0 12px;
+  border: 1px solid #e3e3e7;
+  border-radius: 6px;
+  background-color: #fff;
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2016%2016'%20fill='%23595959'%3E%3Cpath%20d='M3.16%205.36a.61.61%200%200%201%20.79-.07l.09.07L8%209.32l3.96-3.96a.61.61%200%200%201%20.79-.07l.09.07c.22.22.24.55.07.79l-.07.09-4.4%204.4a.61.61%200%200%201-.79.07l-.09-.07-4.4-4.4a.628.628%200%200%201%200-.88z'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  background-size: 12px;
+  box-shadow: none;
+  font-size: 14px;
+  color: #1d1d1f;
+  outline: none;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s;
+}
+.tiny-pager__size-select:hover {
+  border-color: #c2c2c2;
+}
+.tiny-pager__size-select:focus {
+  border-color: #1d1d1f;
+  box-shadow: none;
+}
+.tiny-pager__btn-prev,
+.tiny-pager__btn-next {
+  width: 22px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: none;
+  color: #c2c2c2;
+  flex: none;
+  transition: color 0.15s;
+}
+.tiny-pager__btn-prev {
+  margin-left: 6px;
+}
+.tiny-pager__btn-next {
+  margin-left: 10px;
+  margin-right: 10px;
+}
+.tiny-pager__btn-prev:hover:not(:disabled),
+.tiny-pager__btn-next:hover:not(:disabled) {
+  background: none;
+  color: #1d1d1f;
+}
+.tiny-pager__btn-prev svg,
+.tiny-pager__btn-next svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+  fill: currentColor;
+}
+.tiny-pager__btn-prev:disabled,
+.tiny-pager__btn-next:disabled {
+  color: #e0e0e0;
+  cursor: not-allowed;
+  background: none;
+}
+.tiny-pager__pages {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.tiny-pager__pages li {
+  min-width: 32px;
+  height: 32px;
+  padding: 0 9px;
+  margin-right: 2px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+  color: #595959;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.15s, color 0.15s;
+}
+.tiny-pager__pages li:last-child {
+  margin-right: 0;
+}
+.tiny-pager__pages li:hover {
+  background: #f5f5f5;
+  color: #1d1d1f;
+}
+.tiny-pager__pages li.is-ellipsis {
+  cursor: default;
+  color: #a1a1a6;
+}
+.tiny-pager__pages li.is-ellipsis:hover {
+  background: none;
+  color: #a1a1a6;
+}
+.tiny-pager__pages li.is-active {
+  background: #f0f0f0;
+  color: #1d1d1f;
+  font-weight: 700;
+}
+.tiny-pager__pages li.is-active:hover {
+  background: #f0f0f0;
+  color: #1d1d1f;
+}
+.tiny-pager__goto {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+  color: #1d1d1f;
+}
+.tiny-pager__goto input {
+  width: 44px;
+  height: 32px;
+  padding: 0 6px;
+  border: 1px solid #e3e3e7;
+  border-radius: 6px;
+  background: #fff;
+  box-shadow: none;
+  font-size: 14px;
+  line-height: 30px;
+  text-align: center;
+  color: #1d1d1f;
+  outline: none;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s;
+}
+.tiny-pager__goto input:hover {
+  border-color: #c2c2c2;
+}
+.tiny-pager__goto input:focus {
+  border-color: #1d1d1f;
+  box-shadow: none;
+}
+@media (max-width: 760px) {
+  .tiny-pager {
+    padding: 12px 0 4px;
+    justify-content: center;
+  }
+  .tiny-pager__pull-left {
+    margin-right: 0;
+    width: 100%;
+    justify-content: center;
+  }
+  .tiny-pager__sizes {
+    width: 100%;
+    justify-content: center;
+    margin-right: 0;
+  }
+  .tiny-pager__goto {
+    margin-left: 0;
+  }
+  .tiny-pager__btn-prev {
+    margin-left: 0;
+  }
+  .tiny-pager__btn-next {
+    margin-right: 0;
+  }
 }
 /* Issue #461: 场景访问地址地球仪三态 */
 .dbv-deployglobe {
@@ -8101,91 +9195,230 @@ onBeforeUnmount(function () {
   padding: 2px 10px;
   font-size: 11px;
 }
-/* 推荐规则弹窗 */
-.dbv-recmodal {
-  width: 680px;
-  max-height: 85vh;
+/* 推荐规则弹窗：头部 / 内容 / 底部，对齐原型弹框布局 */
+.rtv-modal-ov .dbv-recmodal {
+  width: 520px;
+  max-width: 92vw;
+  max-height: 86vh;
   overflow-y: auto;
-  background: color-mix(in srgb, var(--c) 92%, transparent);
-  backdrop-filter: blur(28px) saturate(200%);
-  border-radius: 18px;
-  border: 1px solid var(--hairline);
-  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.12);
-  padding: 28px;
+  padding: 0;
+  background: var(--c, #fff) !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  border: none !important;
+  border-radius: 14px !important;
+  box-shadow: 0 24px 60px -20px rgba(0, 0, 0, 0.4) !important;
+  color: var(--t, #1d1d1f);
 }
 .dbv-rec-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 16px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--hairline, #ececee);
 }
 .dbv-rec-head h2 {
-  font-size: 15px;
-  font-weight: 600;
   margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.5;
+  color: var(--t, #1d1d1f);
 }
-.dbv-rec-sec {
-  margin-bottom: 20px;
+.dbv-rec-close {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: #f2f2f4;
+  color: var(--t, #1d1d1f);
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.16s ease;
 }
-.dbv-rec-sep {
-  border-top: 1px solid rgba(0, 0, 0, 0.06);
-  padding-top: 16px;
+.dbv-rec-close:hover {
+  background: #e8e8ec;
 }
-.dbv-rec-t {
-  font-size: 13px;
+.dbv-rec-body {
+  padding: 18px 20px;
+}
+.dbv-rec-field {
+  margin-bottom: 14px;
+}
+.dbv-rec-label {
+  display: block;
+  margin-bottom: 5px;
+  font-size: 12px;
   font-weight: 600;
-  color: var(--t);
-  margin-bottom: 8px;
+  line-height: 1.55;
+  color: var(--t2, #6e6e73);
+}
+.dbv-rec-sel,
+.dbv-rec-rowsel,
+.dbv-rec-rowinput {
+  border: 1px solid var(--b, #e3e3e7);
+  border-radius: 8px;
+  background: var(--c, #fff);
+  color: var(--t, #1d1d1f);
+  font-family: inherit;
+  line-height: 1.55;
+  outline: none;
 }
 .dbv-rec-sel {
   width: 100%;
-  padding: 8px 12px;
-  border: 1px solid var(--hairline);
-  border-radius: 10px;
+  padding: 9px 11px;
   font-size: 13px;
-  background: var(--bg);
-  color: var(--t);
-  outline: none;
   cursor: pointer;
-  font-family: inherit;
+}
+.dbv-rec-t {
+  margin-bottom: 8px;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.55;
+  color: var(--t, #1d1d1f);
 }
 .dbv-rec-hint {
-  font-size: 11px;
-  color: var(--t3);
-  margin-top: 4px;
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--t3, #86868b);
+}
+.dbv-rec-muted {
+  margin: -8px 0 16px;
+}
+.dbv-rec-sec {
+  margin: 0;
+}
+.dbv-rec-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  font-size: 13px;
+  color: var(--t);
+  cursor: pointer;
+}
+.dbv-rec-toggle input {
+  width: 16px;
+  height: 16px;
+  cursor: pointer;
 }
 .dbv-rec-rules {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  margin-bottom: 8px;
 }
 .dbv-rec-row {
   display: flex;
-  gap: 8px;
   align-items: center;
+  gap: 8px;
 }
 .dbv-rec-rowsel {
-  flex: 0 0 200px;
-  padding: 7px 12px;
-  border: 1px solid var(--hairline);
-  border-radius: 10px;
-  font-size: 13px;
-  background: var(--bg);
-  outline: none;
+  flex: none;
+  width: 150px;
+  padding: 8px 10px;
+  font-size: 12.5px;
   cursor: pointer;
-  font-family: inherit;
-  color: var(--t);
 }
 .dbv-rec-rowinput {
   flex: 1;
-  padding: 7px 12px;
-  border: 1px solid var(--hairline);
-  border-radius: 10px;
-  font-size: 12px;
-  outline: none;
-  background: var(--bg);
+  min-width: 0;
+  padding: 8px 10px;
+  font-size: 12.5px;
+}
+.dbv-rec-del {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: #fdecec;
+  color: #ff3b30;
   font-family: inherit;
-  color: var(--t);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.16s ease;
+}
+.dbv-rec-del:hover {
+  background: #fbdede;
+}
+.dbv-rec-add {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--hairline, #ececee);
+  border-radius: 10px;
+  background: var(--c, #fff);
+  color: var(--t, #1d1d1f);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+.dbv-rec-add:hover:not(:disabled) {
+  background: var(--bg, #ececee);
+  border-color: var(--hairline, #ececee);
+}
+.dbv-rec-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 14px 20px;
+  border-top: 1px solid var(--hairline, #ececee);
+}
+.dbv-rec-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 14px;
+  border: 1px solid var(--hairline, #ececee);
+  border-radius: 10px;
+  background: var(--c, #fff);
+  color: var(--t, #1d1d1f);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+.dbv-rec-btn:hover:not(:disabled) {
+  background: var(--bg, #ececee);
+  border-color: var(--hairline, #ececee);
+}
+.dbv-rec-btn-p {
+  border-color: var(--t, #1d1d1f);
+  background: var(--t, #1d1d1f);
+  color: var(--c, #fff);
+}
+.dbv-rec-btn-p:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--t, #1d1d1f) 88%, var(--c, #fff));
+  background: color-mix(in srgb, var(--t, #1d1d1f) 88%, var(--c, #fff));
+  color: var(--c, #fff);
+}
+.dbv-rec-add:disabled,
+.dbv-rec-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 /* ═══ 引擎选择弹窗：视觉与技能弹窗同步（2026-11-18）═══
@@ -8326,4 +9559,35 @@ onBeforeUnmount(function () {
   margin-top: 12px;
   padding-top: 16px;
 }
+.dbv-namingbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0 12px;
+}
+.dbv-namingbar-t {
+  font-size: 12px;
+  color: var(--t2);
+}
+.dbv-naming-select,
+.dbv-naming-input {
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: var(--bg2);
+  color: var(--t1);
+  font-size: 12px;
+  padding: 4px 8px;
+}
+.ap-nd-naming {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+.dbv-naming-input {
+  width: 100%;
+  box-sizing: border-box;
+}
+
 </style>

@@ -52,7 +52,6 @@ def list_pending_terminal_comments(repo_key: str, issue_ref) -> list:
                 f"AND issue_id IN ({_ph}) AND event_type='issue_comment' "
                 "AND status='skipped' AND payload LIKE ? ORDER BY seq ASC",
                 (repo_key, *variants, f"%{PENDING_REASON}%"))
-            # 游标读回也在锁内完成，避免锁外并发修改游标结果（Minor 游标并发风险）。
             rows = c.fetchall()
         for seq, raw in rows:
             try:
@@ -114,7 +113,7 @@ def _mark_event_failed(seq: int, reason: str) -> None:
     if int(seq or 0) <= 0:
         return
     try:
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         update_event_status(int(seq), "failed", result=str(reason or "")[:200])
     except Exception as e:
         log.warning(f"terminal replay: mark event {seq} failed error: {e}")
@@ -151,7 +150,7 @@ def _replay_batch(repo_key: str, num, target_agent: str, scene_id: str,
     idem = f"terminal-replay:{num}:{target_agent}:{','.join(str(s) for s in seqs)}"[:128]
     try:
         from src.kernel.repo_key import from_repo_key
-        from src.api.event_store import append_event
+        from src.domains.runtime.event_store import append_event
         from src.domains.runtime.pipeline.event_pipeline import (
             resolve_skill_from_pipeline,
         )
@@ -164,25 +163,27 @@ def _replay_batch(repo_key: str, num, target_agent: str, scene_id: str,
             "_terminal_replay": True,
             "replay_of_seqs": seqs,
         }
+        skill = ""
+        try:
+            skill = resolve_skill_from_pipeline(repo_key, target_agent, scene_id) or ""
+        except Exception as _se:
+            log.warning(f"terminal replay: resolve skill failed {repo_key}/{target_agent}: {_se}")
         seq = append_event(
             repo_key=repo_key, event_type="a2a_event",
             title=f"终态追补消息补投: {target_agent}",
             issue_id=f"#{num}", source="a2a", agent_type=target_agent,
             summary=f"A2A: → {target_agent}（终态 resume 追补 {len(seqs)} 条，按 seq 去重）",
-            payload=payload, status="running", idempotency_key=idem)
+            payload=payload, status="running", idempotency_key=idem,
+            skill=skill)
         if seq == 0:
             out["reason"] = "append_event_failed"
             return out
-        # 幂等命中（<0）不能再直接放弃：既有补投事件可能是上次派发失败的残留
-        # （running/failed），必须读回它并按其状态重派，否则同 seqs 永远走
-        # append_event_skipped、遗留 running 事件且源消息永不补投。
         replay_seq = abs(seq)
         if seq < 0:
-            from src.api.event_store import find_event_by_idempotency_key
+            from src.domains.runtime.event_store import find_event_by_idempotency_key
             _existing = find_event_by_idempotency_key(repo_key, idem) or {}
             _st = str(_existing.get("status") or "")
             if _st == "completed":
-                # 已成功补投，仅补做源消息标记（成功后崩溃的窗口）
                 marked = _mark_replayed(repo_key, seqs, replay_seq)
                 out["replayed"] = marked
                 out["replay_seq"] = replay_seq
@@ -190,20 +191,12 @@ def _replay_batch(repo_key: str, num, target_agent: str, scene_id: str,
                 out["ok"] = True
                 return out
             if _st in ("failed", "cancelled"):
-                # 终态保护会挡 failed→running 之外的覆盖，这里用 redispatch 语义
-                # 复位为 running（清旧 result/exit_code 并重抢守卫）让本次重派成为
-                # 明确的新一轮。
-                from src.api.event_store import reset_event_terminal
+                from src.domains.runtime.event_store import reset_event_terminal
                 reset_event_terminal(replay_seq)
-        skill = ""
-        try:
-            skill = resolve_skill_from_pipeline(repo_key, target_agent, scene_id) or ""
-        except Exception as _se:
-            log.warning(f"terminal replay: resolve skill failed {repo_key}/{target_agent}: {_se}")
         evt = {"type": "a2a_event", "repository": repository,
                "issue_id": f"#{num}", "issue_number": str(num),
                "payload": payload, "_a2a_context": context}
-        from src.api.a2a_dispatch import run_a2a_dispatch
+        from src.domains.runtime.a2a_dispatch import run_a2a_dispatch
         try:
             res = run_a2a_dispatch(
                 repo_key, replay_seq, target_agent, evt, skill_name=skill,
@@ -217,8 +210,6 @@ def _replay_batch(repo_key: str, num, target_agent: str, scene_id: str,
             return out
         if (isinstance(res, dict) and res.get("status") == "queued"
                 and int(res.get("seq") or 0) == int(replay_seq)):
-            # Issue #6407：限流命中时补投事件已原地转持久 queued（非失败），保留
-            # 排队、不标 failed；源消息仍未补投，下次 resume 按 seq 去重续投。
             out["reason"] = "queued"
             out["replay_seq"] = replay_seq
             return out
@@ -266,7 +257,6 @@ def replay_terminal_comments(repo_key: str, issue_ref, target_agent: str,
         if int(r.get("replay_seq") or 0) > 0:
             last_replay_seq = int(r.get("replay_seq") or 0)
         if not r.get("ok"):
-            # 该批失败：已成功的批次已标记；本批及后续批次保持待补投，下次 resume 重试。
             out["replayed"] = total
             out["replay_seq"] = last_replay_seq
             out["reason"] = r.get("reason") or "dispatch_failed"

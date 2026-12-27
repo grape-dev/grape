@@ -1,4 +1,3 @@
-"""Issue #345 方向3：token_error 公共 401 识别函数测试。"""
 import pytest
 from src.domains.runtime.vcs.token_error import (
     BOT_TOKEN_INVALID_MSG,
@@ -10,7 +9,6 @@ from src.domains.runtime.vcs.token_error import (
 
 
 class TestExtractHttpStatusFromExc:
-    """从 RuntimeError 消息提取 HTTP status code。"""
 
     def test_gitcode_401(self):
         exc = RuntimeError("GitCode API GET /user failed (401): Unauthorized")
@@ -37,13 +35,11 @@ class TestExtractHttpStatusFromExc:
         assert extract_http_status_from_exc(exc) is None
 
     def test_first_code_only(self):
-        """多组括号数字时取第一个（消息中 HTTP code 先出现）。"""
         exc = RuntimeError("failed (401): error code 1401 detected")
         assert extract_http_status_from_exc(exc) == 401
 
 
 class TestExtractHttpStatusFromResult:
-    """从 VcsApiClient 返回的 dict 提取 HTTP status code。"""
 
     def test_401(self):
         result = {"error": "HTTP 401", "detail": "Unauthorized"}
@@ -67,7 +63,6 @@ class TestExtractHttpStatusFromResult:
 
 
 class TestIsAuthErrorExc:
-    """判断异常是否为 401 认证失败。"""
 
     def test_401_is_auth_error(self):
         exc = RuntimeError("failed (401): bad token")
@@ -87,7 +82,6 @@ class TestIsAuthErrorExc:
 
 
 class TestIsAuthErrorResponse:
-    """判断 VcsApiClient 返回值是否为 401。"""
 
     def test_401_is_auth_error(self):
         result = {"error": "HTTP 401", "detail": "bad token"}
@@ -110,7 +104,6 @@ class TestIsAuthErrorResponse:
 
 
 class TestBotTokenInvalidMsg:
-    """提示文案常量。"""
 
     def test_constant_value(self):
         assert "Bot Token" in BOT_TOKEN_INVALID_MSG

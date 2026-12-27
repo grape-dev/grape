@@ -1,16 +1,4 @@
 #!/usr/bin/env python3
-"""定期同步 GitCode/GitHub 云原生优选项目模板。
-
-用法：
-  python scripts/sync_featured_templates.py [--limit 5] [--platform all]
-
-  --limit     每平台获取数量（默认 100，测试用 5）
-  --platform  all/gitcode/github（默认 all）
-
-输出：
-  - 写入 DB featured_templates 表
-  - 更新 configs/project-templates.json（在 iac 后面新增两个分类）
-"""
 import json, os, sys, time, datetime
 import requests
 
@@ -21,11 +9,10 @@ CN_KEYWORDS = [
 ]
 
 GITCODE_PAT = os.environ.get("GITCODE_PAT", "")
-GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")  # 可选，无则用匿名
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
 
 
 def _build_reason(item, search_kw):
-    """根据项目信息生成简短推荐理由。"""
     name = item.get("repo_name", "")
     lang = item.get("language", "")
     stars = item.get("stars", 0)
@@ -38,7 +25,6 @@ def _build_reason(item, search_kw):
             topics = []
 
     parts = []
-    # 星数描述
     if stars >= 50000:
         parts.append(f"热门项目（{stars:,} ⭐）")
     elif stars >= 10000:
@@ -48,13 +34,11 @@ def _build_reason(item, search_kw):
     elif stars > 0:
         parts.append(f"值得关注（{stars} ⭐）")
 
-    # 语言/技术栈
     if lang:
         lang_map = {"Go": "Go 语言", "Python": "Python", "Java": "Java", "TypeScript": "TypeScript",
                     "Rust": "Rust", "C++": "C++", "Shell": "Shell 脚本", "HTML": "前端"}
         parts.append(lang_map.get(lang, lang))
 
-    # 关键词匹配
     kw_desc = {
         "kubernetes": "Kubernetes 生态", "k8s": "K8s 编排",
         "terraform": "基础设施即代码", "docker": "容器化",
@@ -71,7 +55,6 @@ def _build_reason(item, search_kw):
     if kw_tags:
         parts.append(" / ".join(kw_tags[:3]))
 
-    # 描述摘要
     if desc and len(desc) > 20:
         parts.append(desc[:60])
 
@@ -79,7 +62,6 @@ def _build_reason(item, search_kw):
 
 
 def search_gitcode(keywords, limit=5):
-    """搜索 GitCode 云原生项目"""
     results = []
     seen = set()
     for kw in keywords:
@@ -119,7 +101,6 @@ def search_gitcode(keywords, limit=5):
                     "recommend_reason": "",
                     "fetched_at": datetime.datetime.now().isoformat(),
                 })
-                # 生成推荐理由
                 results[-1]["recommend_reason"] = _build_reason(results[-1], kw)
                 if len(results) >= limit:
                     break
@@ -130,10 +111,8 @@ def search_gitcode(keywords, limit=5):
 
 
 def search_github(keywords, limit=5):
-    """搜索 GitHub 云原生项目"""
     results = []
     seen = set()
-    # 用多个关键词分别搜索，合并去重取 top
     for kw in keywords[:6]:
         if len(results) >= limit:
             break
@@ -175,20 +154,17 @@ def search_github(keywords, limit=5):
                     "recommend_reason": "",
                     "fetched_at": datetime.datetime.now().isoformat(),
                 })
-                # 生成推荐理由
                 results[-1]["recommend_reason"] = _build_reason(results[-1], kw)
                 if len(results) >= limit:
                     break
-            time.sleep(2)  # GitHub search rate limit: 10/min
+            time.sleep(2)
         except Exception as e:
             print(f"GitHub search '{kw}' failed: {e}", file=sys.stderr)
-    # 按 stars 降序取 top limit
     results.sort(key=lambda x: x["stars"], reverse=True)
     return results[:limit]
 
 
 def save_to_db(items):
-    """存入 DB"""
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
     from src.kernel.session_manager import db, db_lock
     with db_lock:
@@ -210,7 +186,6 @@ def save_to_db(items):
 
 
 def _to_template(r, platform):
-    """将 DB 记录转为模板格式"""
     topics = r.get("topics", [])
     if isinstance(topics, str):
         try:
@@ -242,10 +217,6 @@ def _to_template(r, platform):
 
 
 def _categorize_by_keywords(t):
-    """根据 tags/name/description/reason 关键词将精选模板归类到场景分类。
-
-    返回分类 id：general / mobile / iac / skill-dev / ai / content
-    """
     import re
     tags = [x.lower() for x in (t.get("tags") or [])]
     name = (t.get("name") or "").lower()
@@ -287,18 +258,12 @@ def _categorize_by_keywords(t):
 
 
 def update_templates_json(gitcode_items, github_items):
-    """更新 configs/project-templates.json：按关键词将精选模板分配到场景分类。
-
-    去重：同名项目优先保留 GitCode，从 GitHub 中移除重复项。
-    幂等：先移除各分类中已有 source_platform 字段的旧精选模板，再重新分配。
-    """
     config_path = os.path.join(os.path.dirname(__file__), "..", "configs", "project-templates.json")
     with open(config_path, "r", encoding="utf-8") as f:
         config = json.load(f)
 
     cats = config.get("categories", [])
 
-    # 去重：GitCode 优先，GitHub 移除同名项目
     gc_names = set(r["repo_name"] for r in gitcode_items)
     github_items_dedup = [r for r in github_items if r["repo_name"] not in gc_names]
     if len(github_items_dedup) < len(github_items):
@@ -307,13 +272,11 @@ def update_templates_json(gitcode_items, github_items):
     all_items = [_to_template(r, "gitcode") for r in gitcode_items] + \
                 [_to_template(r, "github") for r in github_items_dedup]
 
-    # 幂等：移除各分类中已有 source_platform 字段的旧精选模板
     for cat in cats:
         if cat.get("id") == "hello-world":
             continue
         cat["templates"] = [t for t in (cat.get("templates") or []) if not t.get("source_platform")]
 
-    # 按关键词分类并追加到对应分类
     cat_map = {c["id"]: c for c in cats}
     added = {"general": 0, "mobile": 0, "iac": 0, "skill-dev": 0, "ai": 0, "content": 0}
     for t in all_items:
@@ -350,7 +313,6 @@ if __name__ == "__main__":
         github_items = search_github(CN_KEYWORDS, limit=args.limit)
         print(f"  Got {len(github_items)} items")
 
-    # 去重：GitCode 优先，GitHub 移除同名项目
     gc_name_set = set(r["repo_name"] for r in gitcode_items)
     github_items_dedup = [r for r in github_items if r["repo_name"] not in gc_name_set]
     if github_items_dedup and len(github_items_dedup) < len(github_items):

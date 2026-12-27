@@ -33,7 +33,6 @@ class _AsyncWriter:
         try:
             self._q.put_nowait((path, line))
         except queue.Full:
-            # 队列满时加锁同步写入（不丢审计）
             with _write_lock:
                 with open(path, "a") as f:
                     f.write(line)
@@ -55,7 +54,6 @@ class _AsyncWriter:
                 self._q.task_done()
                 continue
 
-            # 攒 batch：最多 100 条或 10ms 超时
             batch: list[tuple[str, str]] = []
             if isinstance(item, tuple):
                 batch.append(item)
@@ -114,6 +112,62 @@ def _rotate(path: str):
             os.rename(path, f"{path}.1")
         except Exception:
             pass
+
+
+class AuditLogUnreadable(Exception):
+    pass
+
+
+def _scan_audit_events(path: str, task_id: str) -> list[dict]:
+    from .alert import _AlertConstants
+
+    if not task_id:
+        return []
+    if not os.path.exists(path):
+        parent = os.path.dirname(path) or "."
+        if not os.path.isdir(parent):
+            raise AuditLogUnreadable(f"audit log directory missing: {parent}")
+        return []
+
+    result: list[dict] = []
+    count = 0
+    try:
+        with open(path) as f:
+            for line in f:
+                count += 1
+                if count > _AlertConstants.MAX_EVENTS_SCAN:
+                    log.warning(
+                        f"audit scan truncated at {_AlertConstants.MAX_EVENTS_SCAN} "
+                        f"lines for task={task_id}")
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                if record.get("task_id") == task_id:
+                    result.append(record)
+    except (OSError, UnicodeDecodeError) as e:
+        raise AuditLogUnreadable(f"audit log unreadable ({type(e).__name__}): {path}") from e
+    result.sort(key=lambda r: r.get("ts", ""))
+    return result
+
+
+class ReadOnlyAuditLog:
+
+    def __init__(self, log_path: str):
+        self._path = log_path
+
+    @property
+    def path(self) -> str:
+        return self._path
+
+    def get_events_by_task(self, task_id: str) -> list[dict]:
+        return _scan_audit_events(self._path, task_id)
 
 
 class FileAuditLogger:
@@ -183,27 +237,10 @@ class FileAuditLogger:
         result: list[dict] = []
         count = 0
         try:
-            with open(self._path) as f:
-                for line in f:
-                    count += 1
-                    if count > _AlertConstants.MAX_EVENTS_SCAN:
-                        log.warning(
-                            f"audit scan truncated at {_AlertConstants.MAX_EVENTS_SCAN} "
-                            f"lines for task={task_id}")
-                        break
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        record = json.loads(line)
-                        if record.get("task_id") == task_id:
-                            result.append(record)
-                    except json.JSONDecodeError:
-                        continue
-        except Exception as e:
+            return _scan_audit_events(self._path, task_id)
+        except AuditLogUnreadable as e:
             log.error(f"get_events_by_task failed: {e}")
-        result.sort(key=lambda r: r.get("ts", ""))
-        return result
+            return []
 
     def _load_or_create_key(self) -> bytes:
         key_path = self._path + ".hmac"

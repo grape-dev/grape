@@ -1,8 +1,3 @@
-"""Issue #1245: 建单前场景可用性预校验。
-
-覆盖 6 个 reason_code、3 类豁免、fail-open、enforce=false，以及 API 拦截
-返回 400 + problems[] + trace_id 且不触达 GitCode 建单。
-"""
 import asyncio
 import os
 import sys
@@ -12,7 +7,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from src.api import scene_precheck
+from src.domains.runtime import scene_precheck
 from src.kernel.session_manager import db, db_lock
 
 _REPO = "gitcode:foo/bar"
@@ -24,7 +19,7 @@ def _scene(nodes):
 
 
 def _patch_scene(monkeypatch, nodes):
-    import src.api.pipeline_config as pc
+    import src.domains.mgmt.pipeline_config as pc
 
     cfg = _scene(nodes)
     monkeypatch.setattr(pc, "get_pipeline_config",
@@ -47,7 +42,6 @@ def _insert_engine(name, *, credential_id=0, status="online", healthy=1, install
 
 
 def _insert_user_credential(name, owner):
-    """按生产数据形态写 user 凭据：owner_id 恒为 ''，用户名在 owner_name。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -97,7 +91,6 @@ def _node(node_id, *, eids=None, skill="skill-ok", enabled=True, next_="done"):
 
 
 def _node_uid(node_id, *, uids=None, skill="skill-ok", enabled=True, next_="done"):
-    """uid 轨节点形态（保存端 #646/#868/#1208 只落 engine_runtime_uids、ids 留空）。"""
     return {"id": node_id, "tag": node_id, "skill": skill, "skill_id": 0,
             "enabled": enabled, "next": next_,
             "engine_runtime_ids": [], "engine_runtime_uids": list(uids or [])}
@@ -121,11 +114,6 @@ def _insert_engine_with_uid(name, uid, **kw):
 
 
 def test_sre_node_bound_by_uid_not_misjudged(monkeypatch):
-    """[uid 优先回落 2026-11-13] SRE 节点按 uid 绑定（ids 空）不再被误判「未绑定机器」。
-
-    根因：_check_nodes 只读 engine_runtime_ids，而保存端（#646/#868/#1208）只落
-    engine_runtime_uids——uid 绑定的 SRE 节点建单一律 400（E2E 实证）。
-    """
     _uid = "uid-sre-fix-1113"
     rid = _insert_engine_with_uid("sre-uid-engine", _uid)
     try:
@@ -137,15 +125,12 @@ def test_sre_node_bound_by_uid_not_misjudged(monkeypatch):
 
 
 def test_uid_dangling_engine_reported_as_missing(monkeypatch):
-    """uid 轨悬空引用（引擎已删）报 engine_missing，不静默放行。"""
     out = _run(monkeypatch, [_node_uid("sre", uids=["uid-dangling-404"])])
     assert out["ok"] is False
     assert {p["reason_code"] for p in out["problems"]} == {"engine_missing"}
 
 
 def test_uid_empty_sre_not_blocked_after_3396(monkeypatch):
-    """Issue #3396：两轨全空的 SRE 不再报「未绑定机器」（空绑定 = 广播模式，
-    与其它角色同口径；越权机器由 engine_capabilities 角色守卫在派发/认领侧拦截）。"""
     out = _run(monkeypatch, [_node_uid("sre", uids=[])])
     assert out["ok"] is True
     assert out["problems"] == []
@@ -179,7 +164,6 @@ def test_engine_all_offline(monkeypatch):
 
 
 def test_foreign_personal_engine(monkeypatch):
-    # 生产形态：user 凭据 owner_id=''，引擎 owner_id 存数字 grape_accounts.id
     cid = _insert_user_credential("foreign", "other_user")
     rid = _insert_engine("foreign-engine", credential_id=cid, scope="user",
                          owner_id="424242")
@@ -224,7 +208,6 @@ def _delete_skill_row(sname):
 
 
 def test_skill_unresolvable(monkeypatch):
-    """#1758：repo 场景引用 user scope 技能 → 单一判官判定不可解析。"""
     import uuid
     rid = _insert_engine("skill-engine")
     sname = f"usk1245_{uuid.uuid4().hex[:8]}"
@@ -239,7 +222,6 @@ def test_skill_unresolvable(monkeypatch):
 
 
 def test_unknown_skill_keeps_legacy_compat(monkeypatch):
-    """#1758：不在 skill 表的官方内置包形态技能维持存量兼容放行。"""
     rid = _insert_engine("legacy-skill-engine")
     try:
         out = _run(monkeypatch, [_node("coding", eids=[rid], skill="ghost-skill")])
@@ -263,8 +245,7 @@ def test_scene_node_duplicate(monkeypatch):
 
 def test_user_personal_scene_resolved(monkeypatch):
     _insert_user_scene("10001", [_node("coding", eids=[999999], skill="")])
-    import src.api.pipeline_config as pc
-    # 标准解析未命中，回落 pipelines.json default（fallback）
+    import src.domains.mgmt.pipeline_config as pc
     monkeypatch.setattr(pc, "get_pipeline_config", lambda *a, **kw: {
         "scene_id": "default", "fallback": True, "nodes": []})
     import src.domains.mgmt.user.db as udb
@@ -299,18 +280,12 @@ def test_exempt_empty_skill(monkeypatch):
 
 
 def test_sre_empty_binding_allowed(monkeypatch):
-    """Issue #3396：SRE 空绑定 = 广播模式（禁广播预检特例已删），不再报 engine_missing。"""
     out = _run(monkeypatch, [_node("sre", eids=[])])
     assert out["ok"] is True
     assert not any(p["reason_code"] == "engine_missing" for p in out["problems"])
 
 
 def test_sre_empty_binding_not_flagged_after_3396(monkeypatch):
-    """Issue #3396：SRE 空绑定 = 广播模式，显式/非显式场景都不再是问题项。
-
-    旧口径下 SRE 空绑定会报 engine_missing（显式场景 400 / 非显式降级告警）；
-    拆除禁广播特例后两种场景都返回 ok，且不再产生 SRE 相关告警。
-    """
     _patch_scene(monkeypatch, [_node("sre", eids=[])])
     out = scene_precheck.precheck_scene(_SCENE_ID, _REPO,
                                         {"username": "me", "id": ""}, explicit=False)
@@ -320,8 +295,7 @@ def test_sre_empty_binding_not_flagged_after_3396(monkeypatch):
 
 
 def test_precheck_bypasses_scene_cache(monkeypatch):
-    """预校验必须读实时场景配置：调用 get_pipeline_config 时 use_cache=False。"""
-    import src.api.pipeline_config as pc
+    import src.domains.mgmt.pipeline_config as pc
 
     seen = {}
     cfg = _scene([_node("vod", eids=[])])
@@ -336,7 +310,7 @@ def test_precheck_bypasses_scene_cache(monkeypatch):
 
 
 def test_fail_open_on_query_exception(monkeypatch):
-    import src.api.pipeline_config as pc
+    import src.domains.mgmt.pipeline_config as pc
 
     def _boom(*a, **kw):
         raise RuntimeError("db down")
@@ -349,10 +323,9 @@ def test_fail_open_on_query_exception(monkeypatch):
 
 
 def test_config_missing_uses_default_all_enabled(monkeypatch):
-    # 契约：文件缺失 → 默认全开（仍校验），不是静默跳过
     monkeypatch.setattr(scene_precheck, "_PREHECK_CONFIG_PATH",
                         "/nonexistent/scene-precheck.json")
-    import src.api.pipeline_config as pc
+    import src.domains.mgmt.pipeline_config as pc
     monkeypatch.setattr(pc, "get_pipeline_config", lambda *a, **kw: {
         "scene_id": _SCENE_ID, "nodes": [_node("coding", eids=[999999])]})
     out = scene_precheck.precheck_scene(_SCENE_ID, _REPO, {"username": "me"})
@@ -380,7 +353,7 @@ def test_enforce_false_skips_all(monkeypatch):
 
 def test_api_block_returns_400_and_no_gitcode_create(monkeypatch):
     from fastapi import HTTPException
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
 
     monkeypatch.setattr(ic, "_find_open_issue_by_title", lambda *a, **kw: None)
     monkeypatch.setattr(scene_precheck, "precheck_scene", lambda *a, **kw: {
@@ -408,14 +381,13 @@ def test_api_block_returns_400_and_no_gitcode_create(monkeypatch):
     assert detail["trace_id"] == "pc_test_trace"
 
 def test_webhook_failure_comment_contains_reason_code(monkeypatch):
-    import src.api.event_pipeline as ep
+    import src.domains.runtime.pipeline.event_pipeline as ep
 
     captured = {}
 
     def _fake_comment(repository, issue_num, comment, token, repo_key="", origin_task=""):
         captured.update(repository=repository, issue_num=issue_num, comment=comment, token=token)
 
-    # D29/S49：回帖唯一入口=卡驱动 helper（原 GitCode 裸 urllib 入口已退役）
     monkeypatch.setattr(ep, "_post_issue_comment_ledgered", _fake_comment)
     import src.kernel.token_service as ts
     monkeypatch.setattr(ts, "get_repo_bot_token", lambda repo_key: "bot-token")

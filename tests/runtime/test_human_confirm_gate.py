@@ -1,11 +1,3 @@
-"""人工闸（2026-11-17）：需求的「确认完成」只能由人做。
-
-覆盖四条契约：
-1. 末节点全绿 → 只推进到 pending_review，不写 completed、不关 VCS Issue；
-2. agent 调 review-pass target=done → 一律拒绝（内部码 + 路由 400）；
-3. 末节点 taget=processing → 归一 pending_review（不是 done）；
-4. close_issue_tasks 只认「人推进的 done」，agent/pipeline 推进的 done 降级为待确认。
-"""
 import os
 import sys
 from unittest.mock import patch
@@ -16,8 +8,8 @@ from fastapi import HTTPException
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.kernel.session_manager import db, db_lock          # noqa: E402
-from src.api.db_setup import init_database                  # noqa: E402
+from src.kernel.session_manager import db, db_lock
+from src.api.db_setup import init_database
 
 _REPO = "gitcode:org/humangate"
 _NUM = 9001
@@ -91,12 +83,11 @@ _LAST_CFG = {"nodes": [
 ]}
 
 
-# ───────── 1. 末节点收尾只推进到待确认 ─────────
 def test_last_node_pending_review_without_vcs_close():
-    from src.api.issues_center import finalize_issue_to_pending_review
+    from src.domains.runtime.issues_center import finalize_issue_to_pending_review
     _seed()
     _seed_events(_ALL_COMPLETED)
-    with patch("src.api.pipeline_config.get_pipeline_config", return_value=_LAST_CFG), \
+    with patch("src.domains.mgmt.pipeline_config.get_pipeline_config", return_value=_LAST_CFG), \
             patch("src.domains.runtime.vcs.api_client.VcsApiClient") as _cli:
         _res = finalize_issue_to_pending_review(_REPO, f"#{_NUM}", "sre", source="test")
         _cli.return_value.close_issue.assert_not_called()
@@ -106,11 +97,10 @@ def test_last_node_pending_review_without_vcs_close():
     assert not _at and not _reason
 
 
-# ───────── 2. agent 不能终态 ─────────
 def test_review_pass_done_forbidden_internal():
-    from src.api.issues_center import _review_pass
+    from src.domains.runtime.issues_center import _review_pass
     _seed(status="pending_review", stage="sre")
-    with patch("src.api.pipeline_config.get_pipeline_config", return_value=_LAST_CFG):
+    with patch("src.domains.mgmt.pipeline_config.get_pipeline_config", return_value=_LAST_CFG):
         _res = _review_pass(_REPO, _NUM, target="done", evidence="agent wants done")
     assert _res == "noop:agent_finalize_forbidden"
     assert _row()[0] == "pending_review"
@@ -134,32 +124,36 @@ def test_route_review_pass_done_returns_400(monkeypatch):
     assert "agent_finalize_forbidden" in str(_exc.value.detail)
 
 
-# ───────── 3. 末节点 processing → pending_review（不是 done） ─────────
 def test_review_pass_last_node_processing_normalized_to_pending_review():
-    from src.api.issues_center import _review_pass
+    from src.domains.runtime.issues_center import _review_pass
     _seed(status="processing", stage="sre")
-    with patch("src.api.pipeline_config.get_pipeline_config", return_value=_LAST_CFG):
+    with patch("src.domains.mgmt.pipeline_config.get_pipeline_config", return_value=_LAST_CFG):
         _res = _review_pass(_REPO, _NUM, target="processing", evidence="pipeline finished")
     assert _res == "pending_review", _res
     _st, _at, _reason, _stage = _row()
     assert _st == "pending_review" and _stage == "pending_review"
 
 
-# ───────── 4. close_issue_tasks：只认人推进的 done ─────────
 def test_close_issue_tasks_completes_human_done():
-    from src.api.session_store import set_issue_stage
-    from src.api.issues_center import close_issue_tasks
+    from src.domains.runtime.issues_center import close_issue_tasks
     _seed(status="pending_review", stage="pending_review")
-    set_issue_stage(_REPO, f"#{_NUM}", "done", "user")   # 人在界面确认
+    with db_lock:
+        db.cursor().execute(
+            "UPDATE issue SET stage='done', owner_agent='user' WHERE repo_key=? AND issue_number=?",
+            (_REPO, _NUM))
+        db.commit()
     close_issue_tasks(_REPO, _NUM)
     assert _row()[0] == "completed", "人推进的 done 应当结单"
 
 
 def test_close_issue_tasks_downgrades_agent_done():
-    from src.api.session_store import set_issue_stage
-    from src.api.issues_center import close_issue_tasks
+    from src.domains.runtime.issues_center import close_issue_tasks
     _seed(status="pending_review", stage="pending_review")
-    set_issue_stage(_REPO, f"#{_NUM}", "done", "agent")  # 自动路径残留
+    with db_lock:
+        db.cursor().execute(
+            "UPDATE issue SET stage='done', owner_agent='agent' WHERE repo_key=? AND issue_number=?",
+            (_REPO, _NUM))
+        db.commit()
     close_issue_tasks(_REPO, _NUM)
     _st, _at, _reason, _stage = _row()
     assert _st == "pending_review", "非人工 done 不得结单"

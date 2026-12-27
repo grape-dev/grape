@@ -1,11 +1,3 @@
-"""Issue #6511：失败/补偿两条路径不丢原始错误与最后已知事件。
-
-覆盖验收：
-- 任务异常失败（如 ProcessExitError）→ events.failure_info 保留异常类型/摘要/exit_code
-  与最后已知事件（状态、seq）、原始 task/event 关联；
-- sweeper 系统补偿 → 优先透传原任务失败证据，不再用「系统补偿，原始回报丢失」覆盖根因；
-- 原始证据缺失 → 显式标注 original_report_missing 并保留原始 task/event 关联。
-"""
 import json
 from datetime import datetime, timezone
 

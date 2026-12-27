@@ -10,7 +10,20 @@
 #   bash deploy/grafana/import-dashboards.sh                      # 默认 127.0.0.1:3000, admin:admin
 #   GRAFANA_URL=http://<sibling-host>:3000 GRAFANA_AUTH=admin:pw \
 #     bash deploy/grafana/import-dashboards.sh
-#   GRAFANA_URL=... bash deploy/grafana/import-dashboards.sh --check   # 只查差异不写
+#   GRAFANA_URL=... bash deploy/grafana/import-dashboards.sh --check   # 只查差异不写；
+#     并做必载 alertname 自检：两份清单分开求差，任一不可达都非 0 退出（fail-closed）——
+#       ① Prometheus /api/v1/rules ∪ Grafana provisioning 的 alertname 并集
+#          与 alerts/expected-alertnames.txt 求差，Prometheus 地址用 PROM_URL 覆盖
+#          （默认 127.0.0.1:9090）；
+#       ② Loki ruler /prometheus/api/v1/rules 的规则 name 与
+#          alerts/expected-loki-alertnames.txt 求差，Loki 地址用 LOKI_URL 覆盖
+#          （默认 127.0.0.1:3100），多租户用 LOKI_ORG_ID 注入 X-Scope-OrgID。
+#   GRAFANA_URL=... bash deploy/grafana/import-dashboards.sh --no-prune-alerts
+#                                                       # 只 upsert，保留目标 folder 里
+#                                                       # 仓库 alerts/*.json 未收录的规则
+#     默认同步后还会下线目标 folder 内仓库已不含的规则（Issue #4567：判据换轨后旧 DB
+#     直存规则必须回收，避免新旧双报）。任一规则同步失败、目标 folder 未解析、规则列表
+#     GET 失败/返回非数组均跳过下线并非 0 退出；--check 只报不删。
 #
 # 设计取舍：
 #   · 数据源按 uid 固定（prometheus / loki / tempo / pyroscope / grape-mysql），
@@ -22,10 +35,23 @@ set -u
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 DASH_DIR="$REPO/deploy/grafana/dashboards"
 GRAFANA_URL="${GRAFANA_URL:-http://127.0.0.1:3000}"
+GRAFANA_URL="${GRAFANA_URL%/}"
 GRAFANA_AUTH="${GRAFANA_AUTH:-admin:admin}"
+PROM_URL="${PROM_URL:-http://127.0.0.1:9090}"
+LOKI_URL="${LOKI_URL:-http://127.0.0.1:3100}"
+LOKI_ORG_ID="${LOKI_ORG_ID:-}"
 CHECK_ONLY=0
-[ "${1:-}" = "--check" ] && CHECK_ONLY=1
+PRUNE_ALERTS=1
+for _arg in "$@"; do
+  case "$_arg" in
+    --check) CHECK_ONLY=1 ;;
+    --no-prune-alerts) PRUNE_ALERTS=0 ;;
+    --prune-alerts) PRUNE_ALERTS=1 ;;
+    *) echo "[grafana] 未知参数：$_arg" >&2; exit 1 ;;
+  esac
+done
 _failed=0
+_alerts_failed=0
 
 # 数据源 uid 映射：看板 JSON 里写的是某个环境的具体 uid，导入时按类型改写成目标环境的。
 # 不设就用默认值（首次用 API 建出来的 uid 就是这几个）。
@@ -46,8 +72,9 @@ _api() {  # _api METHOD PATH [BODY_FILE]
 echo "[grafana] $GRAFANA_URL"
 
 # 1) 可达性
-if ! curl -s -m 8 -o /dev/null -w '' "$GRAFANA_URL/api/health"; then
-  echo "[grafana] FAIL: 连不上 $GRAFANA_URL —— 先确认 LGTM 容器起来了" >&2
+if ! GRAFANA_URL="$GRAFANA_URL" GRAFANA_AUTH="$GRAFANA_AUTH" \
+    GRAFANA_HEALTH_TIMEOUT="${GRAFANA_HEALTH_TIMEOUT:-8}" \
+    bash "$REPO/deploy/grafana/probe.sh" >/dev/null; then
   exit 1
 fi
 
@@ -140,10 +167,15 @@ done
 #    不入库 repo 文件做任何改写 —— 文件夹归属与数据源 uid 都在内存里换成目标环境的值。
 _ensure_folder() {  # name -> uid
   local name="$1"
-  _api GET /api/folders | python3 -c 'import json,sys
+  local out rc
+  out="$(_api GET /api/folders | python3 -c 'import json,sys
 try: fs=json.load(sys.stdin)
-except Exception: fs=[]
-print(next((f["uid"] for f in fs if f["title"]==sys.argv[1]), ""))' "$name"
+except Exception: sys.exit(1)
+if not isinstance(fs, list): sys.exit(1)
+print(next((f.get("uid", "") for f in fs if f.get("title")==sys.argv[1]), ""))' "$name")"
+  rc=$?
+  [ "$rc" -eq 0 ] || return 1
+  printf '%s\n' "$out"
 }
 
 _sync_alerts() {  # file folder_uid
@@ -184,7 +216,10 @@ def req(method, path, payload=None):
 
 
 have = req("GET", "/api/v1/provisioning/alert-rules")
-have = have if isinstance(have, list) else []
+if not isinstance(have, list):
+    detail = have.get("_err") if isinstance(have, dict) else type(have).__name__
+    print(f"  规则列表 GET 失败（{detail}）——无法安全对齐", file=sys.stderr)
+    sys.exit(1)
 index = {(r.get("folderUID"), r.get("title")): r for r in have}
 bad = 0
 for r in want:
@@ -209,20 +244,202 @@ sys.exit(1 if bad else 0)
 PY
   local rc=$?
   rm -f "$body"
+  [ "$rc" -ne 0 ] && _alerts_failed=$((_alerts_failed + 1))
+}
+
+_prune_alerts() {  # folder_uid：删除目标 folder 内仓库 alerts/*.json 已不含的规则
+  local fuid="$1"
+  python3 - "$REPO/deploy/grafana/alerts" "$GRAFANA_URL" "$GRAFANA_AUTH" "$fuid" "$CHECK_ONLY" <<'PRUNE_PY'
+import base64, glob, json, os, sys, urllib.request, urllib.error
+
+alerts_dir, url, auth, folder_uid, check_only = sys.argv[1:6]
+hdrs = {"Authorization": "Basic " + base64.b64encode(auth.encode()).decode()}
+
+
+def req(method, path, payload=None):
+    data = json.dumps(payload).encode() if payload is not None else None
+    r = urllib.request.Request(url + path, data=data, method=method, headers=hdrs)
+    try:
+        raw = urllib.request.urlopen(r, timeout=30).read()
+        return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as e:
+        return {"_err": e.code, "_body": e.read().decode()[:200]}
+
+
+want = set()
+for f in sorted(glob.glob(os.path.join(alerts_dir, "*.json"))):
+    doc = json.load(open(f, encoding="utf-8"))
+    rules = doc.get("rules", doc if isinstance(doc, list) else [])
+    want.update(r.get("title") for r in rules if r.get("title"))
+
+have = req("GET", "/api/v1/provisioning/alert-rules")
+if isinstance(have, dict) and have.get("_err"):
+    print(f"  prune: 规则列表 GET 失败 {have['_err']} {have.get('_body', '')} —— 无法证明退役规则集合，拒绝下线", file=sys.stderr)
+    sys.exit(1)
+if not isinstance(have, list):
+    print("  prune: 规则列表返回非数组 —— 无法证明退役规则集合，拒绝下线", file=sys.stderr)
+    sys.exit(1)
+stale = [r for r in have
+         if r.get("folderUID") == folder_uid and r.get("title") and r["title"] not in want]
+if not stale:
+    print("  prune: 无退役规则")
+for r in sorted(stale, key=lambda x: x["title"]):
+    if check_only == "1":
+        print(f"  prune: {r['title']} （--check，只报不删）")
+        continue
+    res = req("DELETE", "/api/v1/provisioning/alert-rules/" + r.get("uid", ""))
+    ok = not (isinstance(res, dict) and res.get("_err"))
+    print(f"  prune: {r['title']}: {'已删除' if ok else '失败 %s' % res.get('_err')}")
+    if not ok:
+        sys.exit(1)
+PRUNE_PY
+}
+
+_manifest_check() {
+  local manifest="$REPO/deploy/grafana/alerts/expected-alertnames.txt"
+  [ -f "$manifest" ] || { echo "  清单自检 SKIP: $manifest 不存在"; return 0; }
+  python3 - "$manifest" "$GRAFANA_URL" "$GRAFANA_AUTH" "$PROM_URL" <<'PYCHECK'
+import base64, json, sys, urllib.request, urllib.error
+
+manifest, gurl, gauth, purl = sys.argv[1:5]
+hdrs = {"Authorization": "Basic " + base64.b64encode(gauth.encode()).decode()}
+
+
+def die(msg):
+    print(f"  清单自检 FAIL: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def fetch(url, headers=None):
+    req = urllib.request.Request(url, headers=headers or {})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read() or b"{}")
+
+
+expected = []
+for line in open(manifest, encoding="utf-8"):
+    name = line.strip()
+    if name and not name.startswith("#"):
+        expected.append(name)
+
+have = set()
+try:
+    rules = fetch(purl + "/api/v1/rules")
+    for g in rules.get("data", {}).get("groups", []):
+        for r in g.get("rules", []):
+            if r.get("type") == "alert" and r.get("name"):
+                have.add(r["name"])
+except Exception as e:
+    die(f"Prometheus {purl}/api/v1/rules 不可达（{e}）——无法证明清单完整")
+try:
+    grafana_rules = fetch(gurl + "/api/v1/provisioning/alert-rules", hdrs)
+    if not isinstance(grafana_rules, list):
+        die("Grafana /api/v1/provisioning/alert-rules 返回非数组")
+    for r in grafana_rules:
+        if r.get("title"):
+            have.add(r["title"])
+except Exception as e:
+    die(f"Grafana {gurl} provisioning alert-rules 不可达（{e}）——无法证明清单完整")
+
+missing = [n for n in expected if n not in have]
+if missing:
+    print(f"  清单自检 FAIL: {len(missing)}/{len(expected)} 个必载 alertname 两侧均未见：")
+    for n in missing:
+        print(f"  清单 {n}: 缺失（Prometheus /api/v1/rules 与 Grafana provisioning 均未见）")
+    sys.exit(1)
+print(f"  清单自检 OK: 必载 {len(expected)} 个 alertname 两侧并集全部可见")
+PYCHECK
+  local rc=$?
   [ "$rc" -ne 0 ] && _failed=$((_failed + 1))
+  return 0
+}
+
+_loki_manifest_check() {
+  local manifest="$REPO/deploy/grafana/alerts/expected-loki-alertnames.txt"
+  [ -f "$manifest" ] || { echo "  Loki 清单自检 SKIP: $manifest 不存在"; return 0; }
+  python3 - "$manifest" "$LOKI_URL" "$LOKI_ORG_ID" <<'PYLOKI'
+import json, sys, urllib.request
+
+manifest, lurl, org = sys.argv[1:4]
+hdrs = {"X-Scope-OrgID": org} if org else {}
+
+
+def die(msg):
+    print(f"  Loki 清单自检 FAIL: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+expected = []
+for line in open(manifest, encoding="utf-8"):
+    name = line.strip()
+    if name and not name.startswith("#"):
+        expected.append(name)
+
+try:
+    req = urllib.request.Request(lurl + "/prometheus/api/v1/rules", headers=hdrs)
+    with urllib.request.urlopen(req, timeout=20) as r:
+        rules = json.loads(r.read() or b"{}")
+except Exception as e:
+    die(f"Loki ruler {lurl}/prometheus/api/v1/rules 不可达（{e}）——无法证明清单完整")
+if rules.get("status") != "success":
+    die(f"Loki ruler 返回非 success（{json.dumps(rules, ensure_ascii=False)[:200]}）")
+
+have = set()
+for g in rules.get("data", {}).get("groups", []):
+    for r in g.get("rules", []):
+        if r.get("name"):
+            have.add(r["name"])
+
+missing = [n for n in expected if n not in have]
+if missing:
+    print(f"  Loki 清单自检 FAIL: {len(missing)}/{len(expected)} 个必载 Loki 告警名 ruler 未见：")
+    for n in missing:
+        print(f"  Loki 清单 {n}: 缺失（Loki ruler /prometheus/api/v1/rules 未见）")
+    sys.exit(1)
+print(f"  Loki 清单自检 OK: 必载 {len(expected)} 个 Loki 告警名全部可见")
+PYLOKI
+  local rc=$?
+  [ "$rc" -ne 0 ] && _failed=$((_failed + 1))
+  return 0
 }
 
 if [ -d "$REPO/deploy/grafana/alerts" ]; then
   GRAFANA_FOLDER="${GRAFANA_FOLDER:-Grape}"
-  _fuid="$(_ensure_folder "$GRAFANA_FOLDER")"
-  if [ -z "$_fuid" ] && [ "$CHECK_ONLY" != "1" ]; then
+  _folder_ok=1
+  _fuid="$(_ensure_folder "$GRAFANA_FOLDER")" || _folder_ok=0
+  if [ "$_folder_ok" = "1" ] && [ -z "$_fuid" ] && [ "$CHECK_ONLY" != "1" ]; then
     _fuid="$(_api POST /api/folders "$(python3 -c 'import json,sys;print(json.dumps({"title":sys.argv[1]}))' "$GRAFANA_FOLDER")" \
-      | python3 -c 'import json,sys;print(json.load(sys.stdin).get("uid",""))')"
+      | python3 -c 'import json,sys
+try: print(json.load(sys.stdin).get("uid",""))
+except Exception: print("")')"
   fi
-  for f in "$REPO"/deploy/grafana/alerts/*.json; do
-    [ -f "$f" ] || continue
-    _sync_alerts "$f" "${_fuid:-}"
-  done
+  if [ "$_folder_ok" != "1" ] || { [ -z "$_fuid" ] && [ "$CHECK_ONLY" != "1" ]; }; then
+    echo "  告警 folder $GRAFANA_FOLDER 未解析，跳过规则同步与下线" >&2
+    _failed=$((_failed + 1))
+    _alerts_failed=1
+  else
+    for f in "$REPO"/deploy/grafana/alerts/*.json; do
+      [ -f "$f" ] || continue
+      _sync_alerts "$f" "${_fuid:-}"
+    done
+    if [ "$_alerts_failed" -ne 0 ]; then
+      _failed=$((_failed + _alerts_failed))
+      if [ "$PRUNE_ALERTS" = "1" ]; then
+        echo "  prune: 规则同步失败，跳过下线（不删除任何规则）" >&2
+      fi
+    elif [ "$PRUNE_ALERTS" = "1" ]; then
+      if [ -z "${_fuid:-}" ]; then
+        echo "  prune: 目标 folder 未解析，跳过（--check 不创建）"
+      else
+        _prune_alerts "$_fuid" || _failed=$((_failed + 1))
+      fi
+    fi
+  fi
+fi
+
+if [ "$CHECK_ONLY" = "1" ]; then
+  _manifest_check
+  _loki_manifest_check
 fi
 
 if [ "$_failed" -ne 0 ]; then

@@ -16,6 +16,7 @@ from ...channel.channel import (
 )
 from ...channel.message import OutboundMessage, SendResult
 from ...channel.types import Type
+from ..common.seen import SEEN_MAX, load_seen, mark_seen
 from ...ws_connection_lost_guard import install as _install_ws_lost_guard
 from .inbound import block_actions_to_inbound, envelope_payload, event_to_inbound
 from .outbound import SlackApiError, SlackClient, SlackSender
@@ -23,17 +24,12 @@ from .resolvers import SlackRouteRegistry
 
 log = logging.getLogger(__name__)
 
-# Issue #6203：websockets 15.x 在「握手未完成即断开」时会对未初始化的
-# ClientConnection 调 connection_lost 并访问缺失的 recv_messages。守卫幂等，
-# 导入即装，覆盖本通道全部 ws_connect 入口（12.x 无该类时静默跳过）。
 _install_ws_lost_guard()
 
 ACK_DEADLINE_SECS = 3.0
-SEEN_MAX = 2000
 OPEN_TIMEOUT = 10.0
 PING_INTERVAL = 20.0
 
-# 凭证类永久失败（Supervisor 置 revoked 不再重试）
 _PERMANENT_ERRORS = frozenset({
     "invalid_auth",
     "not_authed",
@@ -48,14 +44,6 @@ _PERMANENT_ERRORS = frozenset({
 
 ConnectionOpener = Callable[[str], Awaitable[str]]
 LeaseChecker = Callable[[], bool]
-
-
-def _trim_seen(seen: dict, max_size: int) -> None:
-    keep = max_size // 2
-    overflow = len(seen) - keep
-    if overflow > 0:
-        for key in list(seen)[:overflow]:
-            del seen[key]
 
 
 def is_permanent_credentials_error(message: str) -> bool:
@@ -155,11 +143,11 @@ class SlackChannel(Channel):
         ws_connect = self._ws_connect
         if ws_connect is None:
             import websockets
-            ws_connect = lambda url: websockets.connect(   # noqa: E731
+            ws_connect = lambda url: websockets.connect(
                 url, ping_interval=PING_INTERVAL, ping_timeout=PING_INTERVAL,
                 open_timeout=OPEN_TIMEOUT, close_timeout=5, max_size=2 ** 23)
 
-        seen: dict = {mid: None for mid in self._seen_loader(self.bot_token)}
+        seen: dict = load_seen(self._seen_loader(self.bot_token))
         try:
             async with ws_connect(ws_url) as ws:
                 self._ws = ws
@@ -212,7 +200,6 @@ class SlackChannel(Channel):
             log.info("[slack] hello (connections=%s)", payload.get("num_connections"))
             return
         if frame_type == "disconnect":
-            # 服务端显式断链（刷新/新连接顶替）→ 交 Supervisor 退避重连
             raise ChannelError(f"slack disconnect: {payload.get('reason') or 'server'}")
 
         envelope_id = str(payload.get("envelope_id") or "")
@@ -233,13 +220,11 @@ class SlackChannel(Channel):
             return
 
         key = msg.event_id or envelope_id
-        if key in seen:
+        if not mark_seen(
+                seen, key, max_size=SEEN_MAX,
+                persist=lambda mid, _app=self.bot_token: self._seen_persist(_app, mid)):
             log.info("[slack] duplicate event dropped: %s", key[:24])
             return
-        seen[key] = None
-        self._seen_persist(self.bot_token, key)
-        if len(seen) > SEEN_MAX:
-            _trim_seen(seen, SEEN_MAX)
 
         self._remember_route(msg)
         self.handled_envelopes.append(envelope_id)

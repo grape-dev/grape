@@ -1,4 +1,3 @@
-"""组织分析任务的 prompt 识别改为 skill_name（不再依赖 GRAPE_MANAGED_BY）。"""
 
 from src.domains.runtime.engine import scheduler
 

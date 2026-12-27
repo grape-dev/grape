@@ -1,12 +1,3 @@
-"""Issue #6361（reland #4828）：pending_review 在位刷新 review_points / review_refs。
-
-覆盖 Issue #6545 验收：
-- 在位且库内为空 → 传入新内容可刷新落库（changed=true、详情可回读、status 仍 pending_review）；
-- 在位且库内非空、内容不同 → 更新为最新内容；
-- 内容完全相同（含都为空）→ changed=false 幂等；
-- 首次置位行为不变（省略 references 键仍写空，不从库中保留旧参考）；
-- 并发 CAS 未命中 → changed=false。
-"""
 import sqlite3
 import sys
 import threading
@@ -14,8 +5,8 @@ import threading
 import pytest
 
 _PATCH_DB_MODULES = (
-    "src.kernel.session_manager", "src.api.event_store", "src.api.event_pipeline",
-    "src.domains.mgmt.user.db", "src.api.session_store", "src.api.issues_center",
+    "src.kernel.session_manager", "src.domains.runtime.event_store", "src.domains.runtime.pipeline.event_pipeline",
+    "src.domains.mgmt.user.db", "src.api.session_store", "src.domains.runtime.issues_center",
     "src.api.db_setup", "src.domains.runtime.routes.events", "src.api.token_resolver",
     "src.domains.runtime.routes.issues",
 )
@@ -47,7 +38,7 @@ def _mock_db(monkeypatch):
     _conn.close()
 
 
-from src.domains.runtime import issues_center as ic  # noqa: E402
+from src.domains.runtime import issues_center as ic
 
 
 class _DbProxy:
@@ -130,7 +121,6 @@ def test_first_placement_semantics_unchanged():
 
 
 def test_first_placement_omitted_references_writes_empty():
-    """首次置位省略 references 键时写空，不保留库中历史 review_refs（#6361 AC5）。"""
     _seed(status="active", points="旧审核点", refs="PR#legacy")
     changed = _set(review_points="新审核点", references="")[2]
     assert changed is True

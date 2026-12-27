@@ -1,12 +1,3 @@
-"""Issue #4023：Task failed 日志不再丢失 WorkspaceBaselineError 六要素。
-
-锁定四条公开契约：
-1. 基线异常日志单行固定七要素、不截断（对象与 worker 上报字符串两条来源）；
-2. 非基线长异常超限时带 `…` 标记且可辨被截长度；
-3. 完整错误以 JSON 结构化写入 agent_tasks.errors（字段名与 to_dict() 一致）；
-4. 同 issue 同 reason 连续 3 次失败触发 `baseline_mismatch_repeat` ERROR 打点，
-   2 次不触发；reason 变化会重置连续链。
-"""
 import json
 import logging
 from datetime import datetime, timezone
@@ -100,7 +91,6 @@ class TestBaselineErrorFormatting:
                      "ahead=2", "behind=5", "reason=diverged",
                      "requested_baseline=main"):
             assert frag in line
-        # Issue #4429：失败单行追加恢复入口，末尾不再是 requested_baseline。
         assert line.endswith("recovery_endpoint=/api/issues/{issue_id}/workspace/reset"), \
             "不得以半截单词结尾"
 
@@ -125,8 +115,6 @@ class TestBaselineErrorFormatting:
             "requested == expected 时 errors JSON 仍须含 requested_baseline 字段"
 
     def test_parse_prefix_only_text_is_not_baseline_error(self):
-        # 仅有前缀、解析不出 issue+reason 的半截文本不得判定为基线错误，
-        # 否则 errors 落成 WORKSPACE_BASELINE_MISMATCH 且打点 key 归 '-'。
         assert parse_baseline_error_text(
             "workspace baseline mismatch: expected_baseline=arch") == {}
         assert parse_baseline_error_text(

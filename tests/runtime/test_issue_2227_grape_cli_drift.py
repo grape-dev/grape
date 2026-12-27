@@ -1,16 +1,3 @@
-"""Issue #2227: grape CLI capability drift guard.
-
-The guard must probe the *actual* CLI capability (`git-repo commits --sha`)
-instead of trusting `grape --version`, because deployment lines may ship
-different builds under the same version string.
-
-Covered scenarios:
-- grape exists and supports `--sha`      -> PASS (exit 0)
-- grape exists but lacks `--sha`         -> FAIL (exit 1, version + missing item)
-- grape not installed                    -> SKIP (exit 0, no false alarm)
-- probe command errors                   -> FAIL (exit 1)
-- install-worker.sh / check-all.sh wiring and doc fallback commands
-"""
 import os
 import stat
 import subprocess

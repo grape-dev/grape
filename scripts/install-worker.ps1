@@ -5,8 +5,12 @@
 #   或带参数：
 #   & ([scriptblock]::Create((irm https://<grape主控>/api/runtime/install.ps1))) -Token <rta_...> -Server https://<grape主控>
 #
+# 安装/升级末尾会幂等注册开机自启计划任务（非管理员等失败仅告警并给出手工修复命令）。
+# 已安装的节点可单独执行 .\install-worker.ps1 -RegisterAtStartup [-Dir 安装目录]。
+# 权限、S4U（无交互桌面/网络共享凭据/EFS）、日志与退出码、修复与卸载步骤见
+# docs/deployment/windows-worker-autostart.md。
+#
 # 流程：
-#   1. 从主控公开端点下载运行包 grape-worker.tar.gz（无需鉴权，包内无敏感信息）
 #   2. 解压到用户目录（默认 $HOME\grape，-Dir 可改）
 #   3. 建 venv + 安装最小依赖
 #   4. 写入接入配置（凭据 token + 主系统地址）
@@ -22,7 +26,8 @@ param(
     [string]$Dir = "",
     [switch]$Force,
     # Issue #3874: skip the hermes model-config alignment check and only register opencode.
-    [switch]$SkipEngineCheck
+    [switch]$SkipEngineCheck,
+    [switch]$RegisterAtStartup
 )
 
 $ErrorActionPreference = "Stop"
@@ -98,6 +103,78 @@ function Test-GrapeAgentProcess {
     return ($cl -like "*src.domains.runtime.engine.agent*") -or ($cl -like "*src.runtime.agent*")
 }
 
+# 本安装目录 daemon 进程判定（单一来源：停止 daemon、存活检查、agent 进程树归属共用）。
+function Test-InstallDaemonProcess {
+    param($Proc, [string]$StartScript, [string]$InstallDir)
+    if (-not $Proc -or -not $Proc.CommandLine) { return $false }
+    $cl = [string]$Proc.CommandLine
+    if ($StartScript -and ($cl -notlike "*$StartScript*")) { return $false }
+    if ($InstallDir -and ($cl -notlike "*$InstallDir*")) { return $false }
+    return $true
+}
+
+# 纯进程树过滤：输入一份进程快照，返回归属本安装目录 daemon 的 agent 进程；不发起任何查询。
+# 本安装目录的 agent 进程按进程树归属判定（daemon 的 cmdline 含本目录 start-worker.ps1，其子孙里的 agent 即本实例），
+# 不按 python 可执行路径：系统 Python / anaconda / 自定义 -Dir 的路径可以完全不含 grape 或目录名。
+function Select-InstallAgentProcesses {
+    param($Snapshot, [string]$StartScript, [string]$InstallDir)
+    $snapshot = @($Snapshot | Where-Object { $_ })
+    if (-not $snapshot) { return @() }
+    $candidates = @($snapshot | Where-Object {
+        ($_.Name -ieq "python.exe") -and (Test-GrapeAgentProcess $_)
+    })
+    if (-not $candidates) { return @() }
+    $roots = @($snapshot | Where-Object {
+        Test-InstallDaemonProcess $_ $StartScript $InstallDir
+    } | ForEach-Object { [int]$_.ProcessId })
+    if (-not $roots) { return @() }
+    $children = @{}
+    foreach ($p in $snapshot) {
+        $pp = 0
+        try { $pp = [int]$p.ParentProcessId } catch { continue }
+        if (-not $children.ContainsKey($pp)) { $children[$pp] = New-Object System.Collections.ArrayList }
+        [void]$children[$pp].Add([int]$p.ProcessId)
+    }
+    $descendants = New-Object 'System.Collections.Generic.HashSet[int]'
+    $queue = New-Object System.Collections.Queue
+    foreach ($r in $roots) { $queue.Enqueue($r) }
+    while ($queue.Count -gt 0) {
+        $cur = [int]$queue.Dequeue()
+        if (-not $descendants.Add($cur)) { continue }
+        if ($children.ContainsKey($cur)) {
+            foreach ($ch in $children[$cur]) {
+                if (-not $descendants.Contains($ch)) { $queue.Enqueue($ch) }
+            }
+        }
+    }
+    return @($candidates | Where-Object { $descendants.Contains([int]$_.ProcessId) })
+}
+
+# 单次调用只取一份全量进程快照（避免每条轮询触发多次 WMI 查询）；
+# 快照不可用（异常/为空）时 fail-closed：告警并返回空，绝不回退为「全部候选进程」。
+function Get-InstallAgentProcesses {
+    param([string]$InstallDir = $Dir, $Snapshot = $null)
+    if ($null -eq $Snapshot) {
+        $Snapshot = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+    }
+    $snapshot = @($Snapshot | Where-Object { $_ })
+    if (-not $snapshot) {
+        Log "WARN: Win32_Process snapshot unavailable; no install-scoped agent assumed"
+        return @()
+    }
+    return @(Select-InstallAgentProcesses -Snapshot $snapshot -StartScript $startScript -InstallDir $InstallDir)
+}
+
+
+# 归属本安装目录的 daemon 进程（ping 一次快照；停止旧 daemon / 存活检查共用同一判定）。
+function Get-InstallDaemonProcesses {
+    param([string]$InstallDir = $Dir, $Snapshot = $null)
+    if ($null -eq $Snapshot) {
+        $Snapshot = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue)
+    }
+    return @(@($Snapshot) | Where-Object { Test-InstallDaemonProcess $_ $startScript $InstallDir })
+}
+
 
 # 启动失败时把日志尾部打出来（否则用户只拿到一个路径，无法判断是 import 崩还是注册失败）
 function Show-WorkerLogTail {
@@ -106,6 +183,138 @@ function Show-WorkerLogTail {
     Log "----- worker log tail ($Lines) -----"
     Get-Content $Path -Tail $Lines -ErrorAction SilentlyContinue | ForEach-Object { Log $_ }
     Log "----- end log tail -----"
+}
+
+# 安装目录可含空格：-File 的参数要自带引号，否则 Start-Process 按空格拆成多个参数。
+function Start-WorkerLauncher([string]$ScriptPath) {
+    Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ('"{0}"' -f $ScriptPath) -WindowStyle Hidden -PassThru | Out-Null
+}
+
+# 统一的安装目录归一化口径：配置目录与计划任务命名必须共用，尾随分隔符/大小写不得分叉。
+function Get-NormalizedWorkerPath([string]$Path) {
+    $full = [System.IO.Path]::GetFullPath($Path)
+    $trimmed = $full.TrimEnd('\', '/')
+    if ($trimmed -match '^[A-Za-z]:$') { return $trimmed + '\' }
+    if (-not $trimmed) { return $full }
+    return $trimmed
+}
+
+function Test-DefaultWorkerInstallDir([string]$InstallDir) {
+    $actual = Get-NormalizedWorkerPath $InstallDir
+    $default = Get-NormalizedWorkerPath (Join-Path $HOME "grape")
+    return [string]::Equals($actual, $default, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+# 从既有计划任务的 -File 参数提取动作脚本路径；旧任务可能没有 WorkingDirectory，不能据此判冲突。
+function Get-WorkerTaskScriptPath($Task) {
+    if (-not $Task -or -not $Task.Actions) { return $null }
+    foreach ($act in @($Task.Actions)) {
+        $raw = [string]$act.Arguments
+        if (-not $raw) { continue }
+        $m = [regex]::Match($raw, '-File\s+(?:"([^"]+)"|(\S+))', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        if (-not $m.Success) { continue }
+        $candidate = if ($m.Groups[1].Success) { $m.Groups[1].Value } else { $m.Groups[2].Value }
+        if (-not $candidate) { continue }
+        if (-not [System.IO.Path]::IsPathRooted($candidate) -and $act.WorkingDirectory) {
+            $candidate = Join-Path ([string]$act.WorkingDirectory) $candidate
+        }
+        try { return (Get-NormalizedWorkerPath $candidate) } catch { return $candidate }
+    }
+    return $null
+}
+
+function Test-TaskUsesWorkerScript($Task, [string]$ScriptPath) {
+    $expected = Get-NormalizedWorkerPath $ScriptPath
+    $taskScript = Get-WorkerTaskScriptPath $Task
+    if ($taskScript -and [string]::Equals($taskScript, $expected, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $true
+    }
+    # 兜底只认 -File 的完整路径 token，路径后必须是引号/空白/结尾，避免 start-worker.ps1.bak
+    # 或其它参数文本含该路径的任务被当成同一脚本。
+    if ($Task -and $Task.Actions) {
+        $pattern = '-File\s+"?' + [regex]::Escape($expected) + '(?:"|\s|$)'
+        foreach ($act in @($Task.Actions)) {
+            $raw = [string]$act.Arguments
+            if ($raw -and [regex]::IsMatch($raw, $pattern, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+                return $true
+            }
+        }
+    }
+    return $false
+}
+
+function Register-WorkerStartup([string]$InstallDir) {
+    $root = Get-NormalizedWorkerPath $InstallDir
+    $scriptPath = Join-Path $root "start-worker.ps1"
+    if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
+        throw "Missing worker launcher: $scriptPath"
+    }
+
+    $name = "GrapeWorker"
+    if (-not (Test-DefaultWorkerInstallDir $root)) {
+        # 自定义目录各有独立的 runtime.env，不能相互覆盖计划任务。
+        # 后缀取路径哈希的前若干字节（每字节两位十六进制），足以区分同机不同安装目录。
+        $taskNameSuffixBytes = 8
+        $bytes = [Text.Encoding]::UTF8.GetBytes($root.ToUpperInvariant())
+        $hash = [Security.Cryptography.SHA256]::Create()
+        try {
+            $name += "-" + [BitConverter]::ToString($hash.ComputeHash($bytes), 0, $taskNameSuffixBytes).Replace("-", "")
+        } finally { $hash.Dispose() }
+    }
+
+    $existingTasks = @(Get-ScheduledTask -TaskPath "\")
+    $targetExisting = $existingTasks | Where-Object { $_.TaskName -eq $name } | Select-Object -First 1
+    if ($targetExisting -and -not (Test-TaskUsesWorkerScript $targetExisting $scriptPath)) {
+        $otherScript = Get-WorkerTaskScriptPath $targetExisting
+        throw "Task $name already exists for another worker script ($otherScript)."
+    }
+    $legacyTasks = @($existingTasks | Where-Object {
+        $_.TaskName -ne $name -and (Test-TaskUsesWorkerScript $_ $scriptPath)
+    })
+
+    $exe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+    $argsLine = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $scriptPath
+    $action = New-ScheduledTaskAction -Execute $exe -Argument $argsLine -WorkingDirectory $root
+    $trigger = New-ScheduledTaskTrigger -AtStartup
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType S4U -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew `
+        -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    try {
+        Register-ScheduledTask -TaskName $name -TaskPath "\" -Action $action -Trigger $trigger `
+            -Principal $principal -Settings $settings -Force -ErrorAction Stop | Out-Null
+    } catch {
+        throw "Cannot register $name. Retry -RegisterAtStartup in an elevated PowerShell as $user. $_"
+    }
+    foreach ($legacy in $legacyTasks) {
+        try {
+            Unregister-ScheduledTask -TaskName $legacy.TaskName -TaskPath "\" -Confirm:$false -ErrorAction Stop
+            Log "Removed legacy startup task $($legacy.TaskName) for the same worker script"
+        } catch {
+            throw "Registered $name but cannot remove legacy task $($legacy.TaskName): $_"
+        }
+    }
+    Log "Registered startup task $name for $user ($root)"
+}
+
+function Register-WorkerStartup-OnInstall {
+    try {
+        Register-WorkerStartup $InstallRoot
+    } catch {
+        Log "Warning: startup task not registered: $($_.Exception.Message)"
+        Log "Registration needs an elevated PowerShell for the install account; run the manual repair command:"
+        $manualCommand = "powershell -NoProfile -ExecutionPolicy Bypass -Command `"& ([scriptblock]::Create((irm $Server/api/runtime/install.ps1))) -RegisterAtStartup -Dir '$Dir'`""
+        Log "  $manualCommand"
+    }
+    Log "Startup task guide (permissions, limitations, repair): docs/deployment/windows-worker-autostart.md"
+}
+
+if (-not $Dir) { $Dir = Join-Path $HOME "grape" }
+$InstallRoot = Get-NormalizedWorkerPath $Dir
+$IsDefaultWorkerDir = Test-DefaultWorkerInstallDir $InstallRoot
+if ($RegisterAtStartup) {
+    Register-WorkerStartup $InstallRoot
+    return
 }
 
 # ===== 参数校验 =====
@@ -122,11 +331,6 @@ if (-not $Server) {
     Log "No -Server specified, using default $Server (add -Server https://<your-controller> if incorrect)"
 }
 $Server = $Server.TrimEnd('/')
-
-if (-not $Dir) {
-    # 设备名复用块要按 $Dir 定位实例 runtime.env，必须先落定默认安装目录。
-    $Dir = Join-Path $HOME "grape"
-}
 
 if (-not $Device) {
     # 已有安装记录过设备名就沿用。auto-upgrade 重跑本脚本时不带 -Device，
@@ -161,9 +365,8 @@ $Venv = Join-Path $Dir ".venv"
 # repo already consumes GRAPE_CONFIG_DIR with three other semantics) so the
 # worker-side read consumes it instead of re-deriving. Default-dir installs do
 # NOT export the key at all (shared paths, no env pollution).
-$DefaultDir = Join-Path $HOME "grape"
-if (([System.IO.Path]::GetFullPath($Dir)) -ne ([System.IO.Path]::GetFullPath($DefaultDir))) {
-    $CfgDir = Join-Path $Dir "etc"
+if (-not $IsDefaultWorkerDir) {
+    $CfgDir = Join-Path $InstallRoot "etc"
     Log "Config dir: $CfgDir (custom install dir, instance-private)"
 } else {
     $CfgDir = Join-Path $HOME ".grape"
@@ -175,11 +378,14 @@ Log "Install dir: $Dir | Device: $Device | Server: $Server"
 
 # ===== 1. 准备 Python >= 3.10 =====
 function Find-Python {
-    $candidates = @("python", "python3", "py")
-    foreach ($py in $candidates) {
+    # Issue #7595：发现链 python3 → python → py -3（与 install-worker.sh 及
+    # branch_guard 钩子模板同序；py 走 -3 明确选 Python 3）。
+    $candidates = @(@("python3", @()), @("python", @()), @("py", @("-3")))
+    foreach ($cand in $candidates) {
+        $py = $cand[0]; $pyArgs = $cand[1]
         try {
             $cmd = Get-Command $py -ErrorAction Stop
-            $ver = & $py -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')" 2>$null
+            $ver = & $py @pyArgs -c "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')" 2>$null
             if ($ver) {
                 $parts = $ver.Split('.')
                 if ([int]$parts[0] -gt 3 -or ([int]$parts[0] -eq 3 -and [int]$parts[1] -ge 10)) {
@@ -197,7 +403,7 @@ if (-not $Py) {
 }
 
 # ===== 2. 下载运行包（公开端点，无需鉴权）=====
-$PkgUrl = "$Server/api/runtime/grape-worker.tar.gz"
+$PkgUrl = "$Server/api/runtime/grape-worker.tar.gz?os=windows"
 $TmpPkg = Join-Path $env:TEMP "grape-worker-$(Get-Random).tar.gz"
 Log "Downloading package: $PkgUrl"
 try {
@@ -258,12 +464,10 @@ function restore_upgrade_backup {
     # Start-Process (Windows PowerShell 5.1) has no -Environment parameter (7.4+ only).
     # Set the fact key process-level instead: the child inherits it.
     # Custom -Dir installs only (default dir keeps the shared path, no key).
-    if ($CfgDir -eq (Join-Path $Dir "etc")) { $env:GRAPE_WORKER_CONFIG_DIR = "$CfgDir" }
-    Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $startScript -WindowStyle Hidden -PassThru | Out-Null
+    if (-not $IsDefaultWorkerDir) { $env:GRAPE_WORKER_CONFIG_DIR = "$CfgDir" }
+    Start-WorkerLauncher $startScript
     Start-Sleep -Seconds 5
-    $restoredProc = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue | Where-Object {
-        Test-GrapeAgentProcess $_
-    } | Select-Object -First 1
+    $restoredProc = @(Get-InstallAgentProcesses) | Select-Object -First 1
     if ($restoredProc) {
         Log "Rollback OK: old agent restored and running"
         return $true
@@ -433,8 +637,9 @@ if ($expectedVersion) {
         # Start-Process (Windows PowerShell 5.1) has no -Environment parameter (7.4+ only).
         # Set the fact key process-level instead: the child inherits it.
         # Custom -Dir installs only (default dir keeps the shared path, no key).
-        if ($CfgDir -eq (Join-Path $Dir "etc")) { $env:GRAPE_WORKER_CONFIG_DIR = "$CfgDir" }
-        Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $startScript -WindowStyle Hidden -PassThru | Out-Null
+        if (-not $IsDefaultWorkerDir) { $env:GRAPE_WORKER_CONFIG_DIR = "$CfgDir" }
+        Start-WorkerLauncher $startScript
+        Register-WorkerStartup-OnInstall
         Log "Worker started (no reinstall needed)"
         exit 0
     }
@@ -543,7 +748,7 @@ if (-not (Test-Path $VenvPip) -or -not (_VenvPipOk)) {
 # Issue #2092: add pymysql — src/kernel/mysql_compat.py imports it at module level and
 # ships in the worker package; the task path also reaches the mgmt public face
 # (controller domain DB) so a missing pymysql fails the task stream on packed workers.
-$workerDeps = @("aiohttp", "bcrypt", "click", "httpx", "cubesandbox", "requests", "cryptography", "fastapi", "pyyaml", "pymysql", "dbutils", "ruff")
+$workerDeps = @("aiohttp", "bcrypt", "click", "httpx", "cubesandbox", "devbox-sdk", "requests", "cryptography", "fastapi", "pyyaml", "pymysql", "dbutils", "ruff", "pytest", "pytest-asyncio", "pytest-timeout", "sqlalchemy", "opentelemetry-sdk", "opentelemetry-exporter-otlp-proto-http", "lark-oapi")
 $pyprojectFile = Join-Path $Dir "pyproject.toml"
 if (Test-Path $pyprojectFile) {
     $pipIndex = $env:PIP_INDEX_URL
@@ -574,6 +779,55 @@ if (Test-Path $pyprojectFile) {
         }
     }
 }
+
+$smokeCode = @'
+import importlib
+import sys
+
+install_dir = sys.argv[1]
+sys.path.insert(0, install_dir)
+modules = (
+    "src.kernel.config",
+    "src.kernel.lock",
+    "src.lock",
+    "src.kernel.session_manager",
+    "src.domains.runtime.engine.agent",
+    "src.domains.runtime.engine.branch_guard",
+    "src.domains.runtime.vcs.api_client",
+    "src.kernel.otel",
+    "src.api.deps",
+    "src.api.auth_caps",
+    "src.api.contracts_wiring",
+    "opentelemetry.sdk",
+    "lark_oapi",
+)
+missing = []
+for name in modules:
+    try:
+        importlib.import_module(name)
+    except Exception as exc:
+        missing.append("%s (%s: %s)" % (name, exc.__class__.__name__, exc))
+if missing:
+    print("; ".join(missing))
+    raise SystemExit(1)
+'@
+$prevSmokeEAP = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+$smokeOut = $null
+$smokeCodeExit = 1
+Push-Location $Dir
+try {
+    $smokeOut = & $VenvPy -c $smokeCode $Dir 2>&1
+    $smokeCodeExit = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $prevSmokeEAP
+    Pop-Location
+}
+if ($smokeCodeExit -ne 0) {
+    Log "!!! New code import smoke check failed: $($smokeOut -join ' ')"
+    Fail "New worker package import smoke check failed (bad package or missing capability dependency); install/upgrade aborted, old code untouched"
+}
+Log "New code import smoke check passed"
 
 # ===== 4.5 安装 grape CLI（离线 wheel 优先——grape wheel 为纯 Python 平台无关，回退在线）=====
 $grapeWheel = $null
@@ -619,15 +873,82 @@ if (Test-Path $EnvFile) {
     }
 }
 
+$LegacyMaxConcurrentDefault = 20
+$MaxConcurrentCap = 20
+$MinConcurrent = 2
+function Resolve-WorkerMaxConcurrent {
+    param(
+        [string]$EnvValue = $null,
+        [string]$OldValue = $null,
+        [string]$OldSource = $null,
+        [long]$TotalMemoryBytes = 0
+    )
+    $max = $null
+    $envNum = 0L
+    if ($EnvValue -and [long]::TryParse("$EnvValue".Trim(), [ref]$envNum) -and $envNum -ge 1) {
+        $max = $envNum
+    } else {
+        $oldNum = 0L
+        if ($OldValue -and [long]::TryParse("$OldValue".Trim(), [ref]$oldNum) -and $oldNum -ge 1 `
+                -and ($OldSource -eq 'explicit' -or ((-not $OldSource) -and $oldNum -ne $LegacyMaxConcurrentDefault))) {
+            $max = $oldNum
+        }
+    }
+    if ($null -ne $max) {
+        return [pscustomobject]@{ Value = $max; Source = 'explicit' }
+    }
+    $cpuCount = [Environment]::ProcessorCount
+    if ($TotalMemoryBytes -gt 0 -and $cpuCount -gt 0) {
+        $byMem = [long][math]::Floor($TotalMemoryBytes / 1.5GB)
+        $byCpu = [long]$cpuCount * 2
+        $byNproc = [long][math]::Min($MaxConcurrentCap, [math]::Max($MinConcurrent, $cpuCount))
+        $max = $byMem
+        if ($byCpu -lt $max) { $max = $byCpu }
+        if ($byNproc -lt $max) { $max = $byNproc }
+        if ($max -gt $MaxConcurrentCap) { $max = $MaxConcurrentCap }
+        if ($max -lt $MinConcurrent) { $max = $MinConcurrent }
+    } else {
+        if ($cpuCount -gt 0) {
+            $max = [long][math]::Min($MaxConcurrentCap, [math]::Max($MinConcurrent, $cpuCount))
+        } else {
+            $max = $MaxConcurrentCap
+        }
+    }
+    return [pscustomobject]@{ Value = $max; Source = 'derived' }
+}
+
+$OldMaxValue = $null
+$OldMaxSource = $null
+if (Test-Path $EnvFile) {
+    foreach ($line in (Get-Content $EnvFile -ErrorAction SilentlyContinue)) {
+        if (-not $OldMaxValue -and $line -match '^RUNTIME_MAX_CONCURRENT_TASKS=(\d+)\s*$') { $OldMaxValue = $Matches[1] }
+        if (-not $OldMaxSource -and $line -match '^RUNTIME_MAX_CONCURRENT_SOURCE=(\w+)\s*$') { $OldMaxSource = $Matches[1] }
+    }
+}
+$TotalMemoryBytes = 0
+try {
+    $TotalMemoryBytes = [long](Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory
+} catch {
+    $TotalMemoryBytes = 0
+}
+$mc = Resolve-WorkerMaxConcurrent -EnvValue $env:RUNTIME_MAX_CONCURRENT_TASKS -OldValue $OldMaxValue `
+    -OldSource $OldMaxSource -TotalMemoryBytes $TotalMemoryBytes
+$MaxConcurrent = $mc.Value
+$MaxConcurrentSource = $mc.Source
+if ($MaxConcurrentSource -eq 'derived' -and $OldMaxValue -and $OldMaxValue -ne "$MaxConcurrent") {
+    Log "Issue #4515: runtime.env max concurrent $OldMaxValue -> $MaxConcurrent (derived from host memory; set RUNTIME_MAX_CONCURRENT_TASKS before install to pin a value)"
+}
+
 $envContent = @"
 RUNTIME_TOKEN=$Token
 RUNTIME_SERVER_URL=$Server
 RUNTIME_DEVICE_NAME=$Device
-RUNTIME_MAX_CONCURRENT_TASKS=20
+RUNTIME_MAX_CONCURRENT_TASKS=$MaxConcurrent
+RUNTIME_MAX_CONCURRENT_SOURCE=$MaxConcurrentSource
 RUNTIME_POLL_INTERVAL=3
 RUNTIME_HEARTBEAT_INTERVAL=15
 # Custom -Dir installs only (default dir keeps the shared path, no key in env file).
-$(if ($CfgDir -eq (Join-Path $Dir "etc")) { "GRAPE_WORKER_CONFIG_DIR=$CfgDir" })
+$(if (-not $IsDefaultWorkerDir) { "GRAPE_WORKER_CONFIG_DIR=$CfgDir" })
 # GRAPE_MODEL_CHECK_DISABLED=1  # emergency: skip install-time model check (hermes engine only; skip is always logged explicitly)
 "@
 
@@ -801,16 +1122,13 @@ Log "Pre-check OK: $($precheckOut | Select-Object -First 1)"
 
 # 停掉旧 daemon（start-worker.ps1 的 powershell 进程），防止旧 daemon 重启被杀的 worker → 双 daemon 循环竞争
 # 按本安装目录的 start-worker.ps1 完整路径匹配，避免误杀同机其他 grape 安装的 daemon
-Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object {
-    $_.CommandLine -like "*$startScript*"
-} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-
-Start-Sleep -Seconds 1
-
-# 停掉旧 worker（按 grape 目录路径匹配 python 进程）
-Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue | Where-Object {
-    $_.ExecutablePath -like "*grape*" -and (Test-GrapeAgentProcess $_)
-} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+$oldAgents = @(Get-InstallAgentProcesses)
+foreach ($oldDaemon in @(Get-InstallDaemonProcesses)) {
+    Stop-Process -Id $oldDaemon.ProcessId -Force -ErrorAction SilentlyContinue
+}
+foreach ($oldAgent in $oldAgents) {
+    Stop-Process -Id $oldAgent.ProcessId -Force -ErrorAction SilentlyContinue
+}
 
 Start-Sleep -Seconds 1
 
@@ -838,8 +1156,8 @@ if (Test-Path $workerLog) {
 # Start-Process (Windows PowerShell 5.1) has no -Environment parameter (7.4+ only).
 # Set the fact key process-level instead: the child inherits it.
 # Custom -Dir installs only (default dir keeps the shared path, no key).
-if ($CfgDir -eq (Join-Path $Dir "etc")) { $env:GRAPE_WORKER_CONFIG_DIR = "$CfgDir" }
-Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $startScript -WindowStyle Hidden -PassThru | Out-Null
+if (-not $IsDefaultWorkerDir) { $env:GRAPE_WORKER_CONFIG_DIR = "$CfgDir" }
+Start-WorkerLauncher $startScript
 
 # 启动验证 + 失败回滚（与 Linux install-worker.sh 对齐）：
 # 1. 进程存活检查（最多 30s × 1s，保持不变 = 快速失败路径）
@@ -853,14 +1171,10 @@ for ($i = 1; $i -le 30; $i++) {
     Start-Sleep -Seconds 1
     if ($i -eq 3) {
         # 第 3 秒起先看 daemon 是否还活着：daemon 已退出说明是硬失败，不必等满 30s
-        $daemonAlive = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object {
-            $_.CommandLine -like "*$startScript*"
-        } | Select-Object -First 1
+        $daemonAlive = Get-InstallDaemonProcesses | Select-Object -First 1
         if (-not $daemonAlive) { Log "Worker daemon exited early (no powershell holding $startScript)" }
     }
-    $workerProc = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue | Where-Object {
-        Test-GrapeAgentProcess $_
-    } | Select-Object -First 1
+    $workerProc = @(Get-InstallAgentProcesses) | Select-Object -First 1
     if ($workerProc) { break }
 }
 
@@ -946,9 +1260,7 @@ function Test-NewAgentProcessAlive {
 }
 
 function Test-WorkerDaemonAlive {
-    $daemon = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue | Where-Object {
-        $_.CommandLine -like "*$startScript*"
-    } | Select-Object -First 1
+    $daemon = Get-InstallDaemonProcesses | Select-Object -First 1
     return [bool]$daemon
 }
 
@@ -1017,6 +1329,7 @@ function Get-RegistrationStateFromLog {
     param([string[]]$NewLog = @())
     $newText = @($NewLog) -join "`n"
     if ($newText -match "RuntimeAgent registered") { return "registered" }
+    if ($newText -match "re-registered successfully") { return "registered" }
     if ($newText -match $regFailedPattern) { return "hard_failed" }
     return "none"
 }
@@ -1082,6 +1395,7 @@ if (-not $regOk) {
 }
 
 if ($regOk) {
+    Register-WorkerStartup-OnInstall
     Log "Started in background and registered (pid $($workerProc.ProcessId)), log: $workerLog"
 } else {
     Log "Agent alive but not registered after ${regElapsed}s, rolling back..."
@@ -1122,5 +1436,3 @@ if ($installOutcome -eq "installed") {
     Log "  Manual intervention needed: inspect $workerLog, then start the daemon manually: powershell -NoProfile -ExecutionPolicy Bypass -File $startScript"
     Log "  Suggested next step: fix the cause above, then re-run the installer"
 }
-
-

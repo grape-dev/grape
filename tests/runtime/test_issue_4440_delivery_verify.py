@@ -1,16 +1,3 @@
-"""Issue #4440：Coding 交付核实（统一入口 + 双收尾路径）回归测试。
-
-缺陷背景：Coding（atomcode-bug-fix 工作流）以 ACP end_turn 提前结束后仍被记为
-成功，无关联 PR 也放行进下游（QA/自动流转）。修复后：
-
-- 统一入口 ``delivery_verify.verify_coding_delivery``（无 PR / 查询失败 fail-closed，
-  有 PR 放行；仅对核实清单内 skill 生效）；
-- 远程 Worker 收尾 ``service.complete_task`` 与 direct 收尾
-  ``direct_executor._execute_agent_inner`` 共用同一入口；
-- 未通过 → 状态改记「Coding 未交付」（failed + 结构化错误码 + 原因），
-  成功路径自动推进不触发；
-- 其他 Coding 工作流（skill 未命中清单）行为零改动。
-"""
 import inspect
 import json
 import os
@@ -35,7 +22,6 @@ REPO = "gitcode:i4440/dev-repo"
 VERIFY_SKILL = "atomcode-bug-fix"
 
 
-# ===== 工具：假 VCS client（三种场景：无 PR / 查询失败 / 有 PR） =====
 
 class _StubVcsClient:
     def __init__(self, prs=None, error=None, boom=False):
@@ -52,7 +38,6 @@ class _StubVcsClient:
 
 
 def _pr(num, issue=4440):
-    """结构化关联 fixture：`issues` 是 PR↔Issue 的权威关联信号（正文 #N 不参与）。"""
     pr = {"number": num, "title": f"pr #{num}"}
     if issue is not None:
         pr["issues"] = [{"number": issue}]
@@ -66,7 +51,6 @@ def _env_default(monkeypatch):
 
 @pytest.fixture()
 def _vcs(monkeypatch):
-    """替换 issues_center._pr_vcs_client；返回计数器 dict（断言外呼次数）。"""
     import src.domains.runtime.issues_center as issues_center
     state = {"n": 0}
 
@@ -79,7 +63,6 @@ def _vcs(monkeypatch):
     return _factory
 
 
-# ===== 统一入口：交付核实单元测试 =====
 
 class TestVerifyCodingDelivery:
     def _verify(self, issue_id="#4440", skill=VERIFY_SKILL, agent_type="coding"):
@@ -113,7 +96,6 @@ class TestVerifyCodingDelivery:
         assert calls["n"] == 0, "无需求编号不得外呼查询"
 
     def test_safe_wrapper_does_not_kill_other_skills_on_crash(self, monkeypatch):
-        """核实链路异常兜底只作用于命中清单的工作流，未命中清单不得误杀。"""
         import src.domains.runtime.engine.delivery_verify as dv
 
         def _boom(*a, **k):
@@ -126,7 +108,6 @@ class TestVerifyCodingDelivery:
         assert selected["code"] == "pr_query_failed"
 
     def test_issue_ident_parse_dedup(self):
-        """伪 id 解析与编号解析共用同一规范化实现（复审判断项：去重复解析）。"""
         from src.domains.runtime.engine.delivery_verify import (
             _issue_number_of, is_pr_subscription_issue_id)
         assert is_pr_subscription_issue_id("#pr_123_scene") is True
@@ -173,7 +154,6 @@ class TestVerifyCodingDelivery:
         assert r["delivered"] is True and r["prs"] == [9]
 
 
-# ===== 远程 Worker 收尾路径：service.complete_task =====
 
 WSEQ = 94440
 WTASK = "t_i4440_worker"
@@ -215,12 +195,19 @@ def _event_row():
     return row
 
 
+def _event_failure_info():
+    with db_lock:
+        c = db.cursor()
+        c.execute("SELECT failure_info FROM events WHERE seq=?", (WSEQ,))
+        row = c.fetchone()
+    return json.loads(row[0] or "{}") if row else {}
+
+
 @pytest.fixture()
 def _worker_hooks(monkeypatch):
-    """屏蔽 complete_task 的外呼/推进副作用，记录自动推进调用。"""
     import src.domains.runtime.engine.service as svc
     import src.api.event_archive as event_archive
-    import src.api.issues_center as api_issues_center
+    import src.domains.runtime.issues_center as api_issues_center
     import src.domains.runtime.pipeline.event_pipeline as ep
     import src.domains.mgmt.vcs as mgmt_vcs
     import src.domains.runtime.engine.backend_health as backend_health
@@ -290,7 +277,6 @@ class TestWorkerCompleteTaskPath:
         assert len(_worker_hooks["advances"]) == 1
 
     def test_no_issue_id_marks_not_delivered(self, _vcs, _worker_hooks):
-        """命中核实清单但无需求编号 → 同样核实并记未交付（不得 fail-open）。"""
         calls = _vcs(REPO, prs=[])
         _complete(issue_id="")
         row = _task_row()
@@ -311,7 +297,6 @@ class TestWorkerCompleteTaskPath:
         assert calls["n"] == 0
 
     def test_structured_output_revival_requires_delivery(self, _vcs, _worker_hooks):
-        """-15 + actions/conclusion 的「复活为 completed」通道同样要经过核实。"""
         _vcs(REPO, prs=[])
         _complete(exit_code=-15)
         row = _task_row()
@@ -329,7 +314,6 @@ class TestWorkerCompleteTaskPath:
         assert _event_row()[0] == "completed"
 
     def test_pr_subscription_skips_gate_symmetry(self, _vcs, _worker_hooks):
-        """worker 对 PR 订阅伪 issue_id 与 direct 同口径跳过（不误判未交付）。"""
         calls = _vcs(REPO, prs=[])
         _complete(issue_id="#pr_123_scene")
         assert _task_row()[0] == "completed", "PR 订阅不是新交付目标"
@@ -338,7 +322,6 @@ class TestWorkerCompleteTaskPath:
 
 
 class TestTransientDegradeDeliveryGate:
-    """transient_retry 降级为 completed 也是成功通道，须先过交付核实。"""
 
     def _degrade(self):
         from src.domains.runtime.engine.transient_retry import retry_transient_task
@@ -366,7 +349,6 @@ class TestTransientDegradeDeliveryGate:
 
     def test_complete_task_propagates_transient_block(self, _vcs, _worker_hooks,
                                                       monkeypatch):
-        """瞬时降级被核实拒绝 → 调用方落 exit_code=1 + 「Coding 未交付」前缀。"""
         import src.domains.runtime.engine.transient_retry as tr
         _vcs(REPO, prs=[])
         _seed_worker_task()
@@ -388,12 +370,17 @@ class TestTransientDegradeDeliveryGate:
         errs = json.loads(row[3] or "[]")
         assert any(isinstance(e, dict) and e.get("error_code") == "CODING_DELIVERY_UNVERIFIED"
                    for e in errs), errs
+        fi = _event_failure_info()
+        assert fi.get("phase") == "completion_gate", fi
+        assert fi.get("phase_label") == "完成校验阶段", fi
+        assert fi.get("error_type") == "DeliveryVerificationUnverified", fi
+        assert fi.get("error_code") == "CODING_DELIVERY_UNVERIFIED", fi
+        assert fi.get("message") == blocked["reason"], fi
         assert not _worker_hooks["advances"]
         assert not _worker_hooks["notes"]
 
 
 class TestLateReportPromotionGate:
-    """enrich_task_on_late_report 的 failed→completed 提升也是成功通道（复审 Spec 2）。"""
 
     def _seed_failed_placeholder(self):
         _seed_worker_task()
@@ -427,7 +414,6 @@ class TestLateReportPromotionGate:
         assert _task_row()[0] == "completed"
 
 
-# ===== direct 收尾路径：direct_executor._execute_agent_inner =====
 
 DTASK = "t_i4440_direct"
 DSEQ = 94441
@@ -438,21 +424,19 @@ def _direct_env(monkeypatch, tmp_path):
     import src.domains.runtime.pipeline.event_pipeline as ep
     import src.domains.runtime.engine.service as svc
     import src.domains.runtime.engine.executor as executor_mod
-    import src.api.event_store as event_store
+    import src.domains.runtime.event_store as event_store
     import src.api.session_store as session_store
     import src.domains.runtime.engine.instances as instances
     import src.kernel.prompt_builder as pb
     import src.domains.runtime.issues_center as issues_center
-    import src.api.issues_center as api_issues_center
+    import src.domains.runtime.issues_center as api_issues_center
     import src.domains.insight.public as insight_public
     import src.domains.runtime.engine.transient_retry as transient_retry
     import src.domains.runtime.engine.repogit as repogit
 
     fails = []
-    # coding 是 git agent：direct 收尾链路会先建 worktree（不 mock 会真连远端）。
     monkeypatch.setattr(repogit, "ensure_issue_worktree",
                         lambda *a, **k: str(tmp_path / "ws"))
-    # 临时工作区不属于目标仓库，跳过仓库归属守卫（与既有 direct 用例同口径）。
     monkeypatch.setattr(repogit, "repo_session_mismatch_block", lambda *a, **k: None)
     statuses = []
     events_done = []
@@ -593,7 +577,6 @@ class TestDirectExecPath:
         assert calls["n"] == 0, "PR 订阅不得外呼查询"
 
     def test_no_issue_id_marks_not_delivered(self, _vcs, _direct_env):
-        """命中核实清单但无需求编号 → direct 同样核实并记未交付（不得 fail-open）。"""
         calls = _vcs(REPO, prs=[])
         _run_direct(issue_id="")
         tid, status, kw = _direct_env["statuses"][-1]
@@ -606,7 +589,6 @@ class TestDirectExecPath:
 
     def test_transient_block_propagates_reason(self, _vcs, _direct_env, monkeypatch,
                                                tmp_path):
-        """direct 瞬时降级被核实拒绝 → exit_code=1 + 「Coding 未交付」前缀。"""
         import src.domains.runtime.engine.executor as executor_mod
         _vcs(REPO, prs=[])
         with db_lock:
@@ -622,32 +604,40 @@ class TestDirectExecPath:
 
         def _transient_stream(*a, **k):
             yield ("tool_use", {"cmd": "grape git push origin feat/issue-4440"})
-            yield ("done", {"exit_code": 1, "text": "", "oc_session_id": "",
+            yield ("done", {"exit_code": 1, "text": "已修复上游请求超时问题",
+                            "oc_session_id": "",
                             "errors": ["connection reset by peer"], "stderr": ""})
         monkeypatch.setattr(executor_mod, "stream_devops_agent", _transient_stream)
         _run_direct()
         tid, status, kw = _direct_env["statuses"][-1]
         assert status == "failed" and kw.get("exit_code") == 1
         assert "Coding 未交付" in (_direct_env["events"][-1]["result"] or "")
+        fi = (_direct_env["events"][-1].get("kw") or {}).get("failure_info") or {}
+        assert fi.get("phase") == "completion_gate", fi
+        assert fi.get("phase_label") == "完成校验阶段", fi
+        assert fi.get("error_type") == "DeliveryVerificationUnverified", fi
+        assert fi.get("error_code") == "CODING_DELIVERY_UNVERIFIED", fi
+        assert "无关联 PR" in str(fi.get("message") or ""), fi
+        assert "超时" not in str(fi.get("message") or ""), fi
+        assert fi.get("next_step"), fi
         assert not _direct_env["advances"]
 
 
-# ===== 双路径共用同一入口（源级守卫） =====
 
 class TestSharedEntrySourceGuard:
     def test_both_paths_call_same_entry(self):
-        """两条收尾路径必须调用同一 verify_coding_delivery（禁止两套逻辑分叉）。"""
         import src.domains.runtime.engine.service as svc
         import src.domains.runtime.engine.direct_executor as de
-        svc_src = inspect.getsource(svc.complete_task)
+        svc_src = inspect.getsource(svc.complete_task) + "".join(
+            inspect.getsource(f) for f in (svc.COMPLETE_TASK_STAGE_FUNCS + svc.COMPLETE_TASK_STAGE_HELPERS))
         de_src = inspect.getsource(de._execute_agent_inner)
         assert "verify_coding_delivery" in svc_src, "worker 收尾必须调用统一核实入口"
         assert "verify_coding_delivery" in de_src, "direct 收尾必须调用统一核实入口"
 
     def test_worker_gate_before_auto_advance(self):
-        """核实必须在成功判定/自动推进之前（exit_code 覆盖先于 completed 分支）。"""
         import src.domains.runtime.engine.service as svc
-        src = inspect.getsource(svc.complete_task)
+        src = inspect.getsource(svc.complete_task) + "".join(
+            inspect.getsource(f) for f in (svc.COMPLETE_TASK_STAGE_FUNCS + svc.COMPLETE_TASK_STAGE_HELPERS))
         assert src.index("verify_coding_delivery") < src.index(
             "_schedule_auto_advance_after_complete"), "核实入口必须在自动推进之前"
 
@@ -658,13 +648,11 @@ class TestSharedEntrySourceGuard:
             "update_task_status(task_id, new_status"), "direct 核实必须在终态写入之前"
 
 
-# ===== Issue #6390：A2A 进入的 coding 无关联 PR = 零交付 =====
 
 A2A_ISSUE = "#6390"
 
 
 class TestA2AEnteredZeroDelivery:
-    """A2A 进入的 coding 任务以 PR 为交付目标，无关联 PR 即零交付（不置 completed）。"""
 
     def _verify(self, entered_via_a2a, skill="coding-cli-1", issue_id=A2A_ISSUE):
         from src.domains.runtime.engine.delivery_verify import verify_coding_delivery
@@ -678,14 +666,12 @@ class TestA2AEnteredZeroDelivery:
         assert r["next_step"], "零交付必须携带可操作下一步"
 
     def test_unit_dispatch_skill_skips_zero_delivery(self, _vcs):
-        """组织派发节点（org-dispatch-cli）交付物是子 Issue/派发记录，不要求 PR。"""
         from src.domains.runtime.engine.delivery_verify import verify_coding_delivery
         r = verify_coding_delivery(REPO, "#5", "coding", "org-dispatch-cli",
                                    entered_via_a2a=True)
         assert r["applies"] is False and r["delivered"] is True, r
 
     def test_worker_a2a_dispatch_skill_completes_without_pr(self, _vcs, _worker_hooks):
-        """A2A 派发节点无 PR 也应按成功收尾（#6390 零交付不适用于 org-dispatch-cli）。"""
         _vcs(REPO, prs=[])
         _complete(skill="org-dispatch-cli", issue_id="#5", event_type="a2a_event")
         assert _task_row()[0] == "completed" and _task_row()[1] == 0
@@ -738,3 +724,106 @@ class TestA2AEnteredZeroDelivery:
         assert _direct_env["statuses"][-1][1] == "completed"
         assert _direct_env["statuses"][-1][2].get("exit_code") == 0
         assert _direct_env["advances"]
+
+
+class TestDeliveryAttribution:
+
+    def test_worker_attribution_ignores_timeout_text(self, _vcs, _worker_hooks):
+        _vcs(REPO, prs=[])
+        _seed_worker_task(skill="coding-cli-1", issue_id=A2A_ISSUE,
+                          event_type="a2a_event")
+        from src.domains.runtime.engine.service import complete_task
+        complete_task(WTASK, "已修复上游请求超时问题，仍未创建 PR", exit_code=0)
+        fi = _event_failure_info()
+        errs = json.loads(_task_row()[3] or "[]")
+        entry = next(e for e in errs if isinstance(e, dict)
+                     and e.get("error_code") == "CODING_DELIVERY_UNVERIFIED")
+        assert fi.get("phase") == "completion_gate", fi
+        assert fi.get("phase_label") == "完成校验阶段", fi
+        assert fi.get("error_type") == "DeliveryVerificationUnverified", fi
+        assert fi.get("error_code") == "CODING_DELIVERY_UNVERIFIED", fi
+        assert fi.get("message") == entry.get("message"), fi
+        assert "超时" not in str(fi.get("message") or ""), fi
+
+    def test_direct_attribution_ignores_timeout_text(self, _vcs, _direct_env,
+                                                     monkeypatch):
+        import src.domains.runtime.engine.executor as executor_mod
+        _vcs(REPO, prs=[])
+
+        def _fake_stream_timeout(*a, **k):
+            yield ("done", {"exit_code": 0,
+                            "text": "已修复上游请求超时问题，仍未创建 PR",
+                            "oc_session_id": "", "errors": [], "stderr": ""})
+
+        monkeypatch.setattr(executor_mod, "stream_devops_agent", _fake_stream_timeout)
+        _run_direct()
+        ev = _direct_env["events"][-1]
+        fi = (ev.get("kw") or {}).get("failure_info") or {}
+        errs = [e[1] for e in _direct_env["errors"] if e[0] == DTASK]
+        entry = next(e for e in errs
+                     if isinstance(e, dict) and e.get("error_code") == "CODING_DELIVERY_UNVERIFIED")
+        assert fi.get("phase") == "completion_gate", fi
+        assert fi.get("phase_label") == "完成校验阶段", fi
+        assert fi.get("error_type") == "DeliveryVerificationUnverified", fi
+        assert fi.get("error_code") == "CODING_DELIVERY_UNVERIFIED", fi
+        assert fi.get("message") == entry.get("message"), fi
+        assert "超时" not in str(fi.get("message") or ""), fi
+
+
+
+GITEE_IDENT = "#IL2G9R"
+
+
+class TestGiteeAlnumIssueIdent:
+
+    def _verify(self, issue_id=GITEE_IDENT):
+        from src.domains.runtime.engine.delivery_verify import verify_coding_delivery
+        return verify_coding_delivery(REPO, issue_id, "coding", VERIFY_SKILL)
+
+    def test_issue_number_keeps_native_ident(self):
+        from src.domains.runtime.engine.delivery_verify import _issue_number_of
+        assert _issue_number_of(GITEE_IDENT) == "IL2G9R"
+        assert _issue_number_of("IL2G9R") == "IL2G9R"
+        assert _issue_number_of("#4440") == 4440, "纯数字编号仍为 int，零回归"
+
+    def test_delivered_via_issues_array(self, _vcs):
+        _vcs(REPO, prs=[{"number": 1, "issues": [{"number": "IL2G9R"}]}])
+        r = self._verify()
+        assert r["delivered"] is True and r["prs"] == [1]
+
+    def test_delivered_via_title(self, _vcs):
+        _vcs(REPO, prs=[{"number": 2, "title": "feat: fix #IL2G9R"}])
+        r = self._verify()
+        assert r["delivered"] is True and r["prs"] == [2]
+
+    def test_delivered_via_body(self, _vcs):
+        _vcs(REPO, prs=[{"number": 3, "title": "feat: fix", "body": "关联 #IL2G9R"}])
+        r = self._verify()
+        assert r["delivered"] is True and r["prs"] == [3]
+
+    def test_no_pr_reason_keeps_native_ident(self, _vcs):
+        _vcs(REPO, prs=[])
+        r = self._verify()
+        assert r["delivered"] is False and r["code"] == "no_linked_pr"
+        assert "Issue #IL2G9R" in r["reason"], "错误文案必须保留原始 ident"
+        assert "Issue #29" not in r["reason"], "不得出现剥离字母后的伪数字"
+
+    def test_fenced_ident_in_body_not_matched(self, _vcs):
+        _vcs(REPO, prs=[{"number": 4, "title": "feat: fix",
+                         "body": "```\n#IL2G9R\n```\n`#IL2G9R`"}])
+        r = self._verify()
+        assert r["delivered"] is False and r["code"] == "no_linked_pr"
+
+    def test_worker_path_gitee_ident_completes(self, _vcs, _worker_hooks):
+        _vcs(REPO, prs=[{"number": 5, "issues": [{"number": "IL2G9R"}]}])
+        _complete(issue_id=GITEE_IDENT, event_type="a2a_event")
+        row = _task_row()
+        assert row[0] == "completed" and row[1] == 0
+        assert _worker_hooks["advances"]
+
+    def test_worker_path_gitee_ident_no_pr_reports_ident(self, _vcs, _worker_hooks):
+        _vcs(REPO, prs=[])
+        _complete(issue_id=GITEE_IDENT, event_type="a2a_event")
+        assert _task_row()[0] == "failed"
+        assert "Issue #IL2G9R" in (_event_row()[2] or "")
+        assert "Issue #29" not in (_event_row()[2] or "")

@@ -62,9 +62,13 @@
 | `branch_name` | string | ✅ | 新分支名 |
 | `refs` | string | 否 | 源分支/引用（默认 main） |
 
+| Query | `provider`（可空）、`repo_key`（可空，`<provider>:<owner>/<repo>` 精确匹配）、`force`（可空，布尔；仅平台管理员可用，跳过写仓凭据守卫并写审计） |
 | Path | `{owner}` `{repo}` |
 | 出参 | `{"ok": true, ...}` |
-| 返回 | 200；400 |
+| 返回 | 200；400 `INVALID_SOURCE_REF`；409 `REPO_CREDENTIAL_INCOMPLETE`（**缺推送凭据**时返回，缺 webhook/验签密钥不拦；detail 里 `missing_fields` 是阻断项、`repo_missing_fields` 是全量缺项）；503 未配置仓库 token |
+
+> 写仓凭据守卫的判据与动作实际需要的凭据对齐：建分支只用推送凭据，webhook/验签密钥
+> 缺失不影响本接口（这类仓在「仓库接入」里另有修复入口）。
 
 ---
 
@@ -470,3 +474,30 @@
 
 | 出参 | `{"repo", "mode", "dry_run", "checked_scenes", "repaired_scenes", "total_actions", "scenes": [{scene_id, scene_name, actions}], "note"}` |
 | 返回 | 200；400（缺 repo / mode 非法）；403（无权修复该仓库） |
+
+## POST /api/scenes/{scene_id}/custom-env/detect
+
+> scope（x-token-scope）：**dual**（`grape_`/JWT/`tk_`，会话 token 不跨仓）。
+
+从场景节点绑定的技能识别「用户必填的自定义配置项」，异步执行并返回可轮询路由。
+用户凭据未显式传 `repo` 时按场景归属解析作用域；任务状态存共享表，多实例可见。
+
+| Query | 类型 | 必填 | 说明 |
+|------|------|:---:|------|
+| `repo` | string | 否 | 仓库（`owner/name` 或 `gitcode:owner/name`） |
+| `lang` | string | 否 | 提示语言：`zh`（默认）\| `en` |
+
+出参：`202 {"job_id", "status":"running", "ttl_seconds", "route": {"method":"GET", "path", "query"}}`。
+失败语义：场景不存在 / 不属于当前仓库按场景错误码返回；跨主体轮询返回 `403 job_forbidden`。
+
+## GET /api/scenes/{scene_id}/custom-env/detect/jobs/{job_id}
+
+> scope（x-token-scope）：**dual**（`grape_`/JWT/`tk_`，会话 token 不跨仓）。
+
+轮询识别任务结果。任务按 `scene_id` + `job_id` + 调用者凭据主体（会话凭据按 session、用户凭据按用户 id）定位。
+
+| 出参 | 说明 |
+|------|------|
+| `{status: running|done|error|expired, items?, skipped?, count?, trace?, error?, expired_at?, ttl_seconds?}` | TTL env 驱动（未设=禁用）；过期返回结构化 `status=expired`（含 `expired_at`/`ttl_seconds`），与不存在区分 |
+| `404 job_not_found` | job_id 不存在或已超过墓碑保留窗口 |
+| `403 job_forbidden` | 不同凭据主体查询同一 job |

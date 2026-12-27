@@ -1,11 +1,3 @@
-"""Issue #6536：业务 API 注入守护探测指标、启动期采样与判定口径。
-
-覆盖：
-- 指标的 reachable / unreachable / skipped / guard_off 与 fallback 计数；
-- 启动期采样的可达结果命中长 TTL 缓存，不可达结果保留普通 TTL；
-- guard=off 与 STARTUP_TTL=0 时不发起启动探测；
-- 三条判定口径：慢 TLS 在预算内判可达、301/404 HTML 判不可达、401 JSON 判可达。
-"""
 from unittest.mock import patch
 
 import pytest
@@ -66,20 +58,21 @@ class TestProbeMetrics:
         assert (url, source) == (ADMIN_FRONT, "explicit_config")
         assert _value(registry, "grape_business_api_probe_total",
                       outcome=bm.OUTCOME_REACHABLE, source="explicit_config") == 1.0
-        # 已命中后 server_base_url 候选不再探测，记 skipped。
         assert _value(registry, "grape_business_api_probe_total",
                       outcome=bm.OUTCOME_SKIPPED, source="server_base_url") == 1.0
 
     def test_unreachable_candidates_and_fallback_are_counted(self, registry):
         url, source = _resolve_with(health=False, issues=False)
-        assert source == "unreachable_fallback"
-        assert url == ADMIN_FRONT
+        assert source == "degraded"
+        assert url == ""
         assert _value(registry, "grape_business_api_probe_total",
                       outcome=bm.OUTCOME_UNREACHABLE, source="explicit_config") == 1.0
         assert _value(registry, "grape_business_api_probe_total",
                       outcome=bm.OUTCOME_UNREACHABLE, source="server_base_url") == 1.0
         assert _value(registry, "grape_business_api_guard_fallback_total",
-                      reason=bm.REASON_UNREACHABLE_FALLBACK) == 1.0
+                      reason=bm.REASON_DEGRADED) == 1.0
+        assert _value(registry, "grape_business_api_guard_fallback_total",
+                      reason=bm.REASON_UNREACHABLE_FALLBACK) == 0.0
 
     def test_guard_off_is_counted(self, registry, monkeypatch):
         monkeypatch.setenv("GRAPE_BUSINESS_API_GUARD", "off")
@@ -138,7 +131,6 @@ class TestStartupSampling:
                  patch.object(pb, "_probe_business_issues", return_value=False):
                 assert pb.startup_sample_business_probe(7) == 1
                 first = calls["health"]
-                # 任务期再次求值同一基址：命中启动长缓存，不再触发网络探测。
                 url, source = pb._resolve_business_base(7)
                 assert (url, source) == (ADMIN_FRONT, "explicit_config")
                 assert calls["health"] == first
@@ -168,9 +160,9 @@ class TestJudgementRules:
     def test_301_and_404_html_is_unreachable(self):
         for status, payload in ((301, None), (404, {"detail": "Not Found"})):
             with patch.object(pb, "_http_json_status", return_value=(status, payload)):
-                assert pb._probe_business_issues(ADMIN_FRONT, 0.2) is False, status
+                assert not pb._probe_business_issues(ADMIN_FRONT, 0.2), status
 
     def test_401_json_is_reachable(self):
         with patch.object(pb, "_http_json_status",
                           return_value=(401, {"detail": {"auth_code": "MISSING_TOKEN"}})):
-            assert pb._probe_business_issues(BIZ, 0.2) is True
+            assert pb._probe_business_issues(BIZ, 0.2)

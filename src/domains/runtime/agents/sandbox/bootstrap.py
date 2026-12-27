@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -44,7 +45,6 @@ class SchemaState:
             from src.domains.runtime.agents.sandbox.schema import SchemaError
             if isinstance(e, SchemaError):
                 log.error(f"schema conflict at runtime (needs restart): {e}")
-            # TransientError 或其他——保持降级态等下次重试
             return False
 
         with self._lock:
@@ -58,7 +58,6 @@ class SchemaState:
             self._last_retry_ts = 0.0
 
 
-# 模块级单例——Worker 和 main 共用（app.state 覆盖不到 Worker）
 _default_state = SchemaState()
 
 
@@ -94,9 +93,67 @@ def _resolve_audit_path(path: str, default_path: str) -> str:
         except (PermissionError, OSError):
             continue
 
-    # 所有路径都不可写——最后兜底
     log.error(f"CRITICAL: no writable audit path, using /tmp fallback")
     return "/tmp/grape-audit/" + os.path.basename(default_path)
+
+
+AUDIT_SANDBOX = "sandbox"
+AUDIT_EXTERNAL = "ext"
+
+_AUDIT_LOG_SPEC = {
+    AUDIT_SANDBOX: ("audit_path", "/var/log/grape/sandbox-audit.jsonl"),
+    AUDIT_EXTERNAL: ("ext_audit_path", "/var/log/grape/external-api-audit.jsonl"),
+}
+
+
+def _audit_log_path(kind: str) -> str:
+    cs_key, default = _AUDIT_LOG_SPEC[kind]
+    from src.domains.runtime.agents.sandbox.config_sync import get_config_sync
+    return _resolve_audit_path(get_config_sync().get(cs_key), default)
+
+
+AUDIT_PATH_FACT_DIR_ENV = "GRAPE_AUDIT_PATH_FACT_DIR"
+_AUDIT_PATH_FACT_FILENAME = "sandbox-audit-paths.json"
+
+
+class AuditPathUnpublished(Exception):
+    pass
+
+
+def _audit_path_fact_file() -> str:
+    explicit = os.environ.get(AUDIT_PATH_FACT_DIR_ENV, "").strip()
+    if explicit:
+        return os.path.join(explicit, _AUDIT_PATH_FACT_FILENAME)
+    from src.kernel.config import LOG_DIR
+    return os.path.join(os.path.dirname(LOG_DIR), "state", _AUDIT_PATH_FACT_FILENAME)
+
+
+def _publish_audit_paths(paths: dict) -> None:
+    target = _audit_path_fact_file()
+    tmp = f"{target}.{os.getpid()}.tmp"
+    try:
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(tmp, "w") as f:
+            json.dump(paths, f, sort_keys=True)
+        os.replace(tmp, target)
+    except OSError as e:
+        log.warning(f"audit path fact publish failed: {e}")
+
+
+def _read_published_audit_path(kind: str) -> str:
+    target = _audit_path_fact_file()
+    try:
+        with open(target) as f:
+            facts = json.load(f)
+    except FileNotFoundError:
+        raise AuditPathUnpublished(f"audit path unpublished: {target}")
+    except (OSError, ValueError) as e:
+        raise AuditPathUnpublished(
+            f"audit path fact unreadable ({type(e).__name__}): {target}")
+    path = facts.get(kind) if isinstance(facts, dict) else None
+    if not path:
+        raise AuditPathUnpublished(f"audit path unpublished for {kind}: {target}")
+    return path
 
 
 def init_sandbox_components() -> tuple:
@@ -104,14 +161,12 @@ def init_sandbox_components() -> tuple:
     from src.domains.runtime.agents.sandbox.schema import ensure_sandbox_tables
     _state = get_schema_state()
     if _initialized:
-        # 降级态懒重试——已初始化但之前降级了，检查是否可恢复
         if _state.try_recover(lambda: ensure_sandbox_tables()):
             _initialized = False
         else:
             return _sandbox_audit, _external_api_audit
 
     try:
-        # P0: 先确保 DB 表存在（schema 独立模块，bootstrap 只调用）
         from src.domains.runtime.agents.sandbox.schema import SchemaError, TransientError
         import time as _time
         _ensure_ok = False
@@ -121,16 +176,13 @@ def init_sandbox_components() -> tuple:
                 _ensure_ok = True
                 break
             except SchemaError as e:
-                # schema 冲突——不可重试，fail-fast
                 log.error(f"SCHEMA ERROR (fail-fast): {e}")
                 raise
             except TransientError as e:
-                # DB 临时不可用——重试
                 log.warning(f"DB transient error (attempt {_attempt+1}/3): {e}")
                 if _attempt < 2:
                     _time.sleep(1)
         if not _ensure_ok:
-            # 重试 3 次仍失败——安全降级（deny-all）
             _state.mark_degraded("DB unavailable after 3 retries")
 
         import src.domains.runtime.agents.sandbox as _sb
@@ -138,20 +190,20 @@ def init_sandbox_components() -> tuple:
         from src.domains.runtime.agents.common.audit import NullAuditLogger
         from src.domains.runtime.agents.sandbox.isolation.seccomp import NullSeccompProgram
         from src.domains.runtime.agents.sandbox.alert import AlertEngine
-        from src.domains.runtime.agents.sandbox.config_sync import get_config_sync
 
-        # P0: 审计日志路径——从 ConfigSync 读（审计路径强约束）
-        _cs = get_config_sync()
-        _audit_path = _resolve_audit_path(
-            _cs.get("audit_path"), "/var/log/grape/sandbox-audit.jsonl")
+        _audit_path = _audit_log_path(AUDIT_SANDBOX)
         _sandbox_audit = FileAuditLogger(_audit_path)
 
         _sb.sandbox_manager = _sb.SandboxManager(
             audit=_sandbox_audit, seccomp=NullSeccompProgram(), alert_engine=AlertEngine())
 
-        _ext_audit_path = _resolve_audit_path(
-            _cs.get("ext_audit_path"), "/var/log/grape/external-api-audit.jsonl")
+        _ext_audit_path = _audit_log_path(AUDIT_EXTERNAL)
         _external_api_audit = FileAuditLogger(_ext_audit_path)
+
+        _publish_audit_paths({
+            AUDIT_SANDBOX: _audit_path,
+            AUDIT_EXTERNAL: _ext_audit_path,
+        })
 
         log.info(f"sandbox audit logger initialized: {_audit_path}")
         log.info(f"external API audit logger initialized: {_ext_audit_path}")
@@ -173,7 +225,6 @@ def init_sandbox_components() -> tuple:
             log.warning(
                 "policy running in Null mode — no injection detection, no command guard")
 
-        # executor 持有同一审计实例
         import src.domains.runtime.agents.executor as _exec
         _exec._audit = _sandbox_audit
 
@@ -182,7 +233,31 @@ def init_sandbox_components() -> tuple:
 
     except Exception as e:
         log.error(f"sandbox/policy init failed (fail-closed): {e}")
-        # P0-11 修复：初始化失败时不标记 _initialized=True（was True → fail-open）
-        # 系统在无审计/无沙箱/无策略下不应继续运行
         _initialized = False
         raise
+
+
+_readonly_audit_logged_path: dict = {}
+_readonly_audit_lock = threading.Lock()
+
+
+def _readonly_audit(kind: str):
+    from src.domains.runtime.agents.sandbox.audit import ReadOnlyAuditLog
+    path = _read_published_audit_path(kind)
+    with _readonly_audit_lock:
+        if _readonly_audit_logged_path.get(kind) != path:
+            _readonly_audit_logged_path[kind] = path
+            log.info(f"{kind} audit log opened read-only: {path}")
+    return ReadOnlyAuditLog(path)
+
+
+def get_readonly_sandbox_audit():
+    if _sandbox_audit is not None:
+        return _sandbox_audit
+    return _readonly_audit(AUDIT_SANDBOX)
+
+
+def get_readonly_external_api_audit():
+    if _external_api_audit is not None:
+        return _external_api_audit
+    return _readonly_audit(AUDIT_EXTERNAL)

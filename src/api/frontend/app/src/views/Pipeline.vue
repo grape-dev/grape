@@ -222,8 +222,10 @@ import {
   TAG_CLASSES,
   normalizeStage,
   nodeTag,
+  stageColor,
   stageLabel as sharedStageLabel,
 } from '../lib/stage-meta.js'
+import { toLegacy } from '../lib/roles.js'
 
 const G = globalThis
 
@@ -251,14 +253,7 @@ function t(key, params) {
   return G.I18N.t(key, params)
 }
 function agentLabel(idx) {
-  const keys = [
-    'pipeline.agent_vod',
-    'pipeline.agent_issue',
-    'pipeline.agent_coding',
-    'pipeline.agent_qa',
-    'pipeline.agent_sre',
-  ]
-  return t(keys[idx]) || agentIds[idx]
+  return sharedStageLabel(agentIds[idx], t)
 }
 function stageLabelFn(stage) {
   return sharedStageLabel(stage, t)
@@ -357,7 +352,7 @@ const crossSceneLabel = computed(function () {
   for (let i = 0; i < stages.length; i++) {
     const ev = (stages[i] && stages[i].latest_event) || {}
     if (ev.event_type === 'cross_scene_handoff') {
-      let label = t('pipeline.cross_scene_handoff') || '跨场景移交'
+      let label = t('pipeline.cross_scene_handoff') || '跨 Loop 移交'
       if (ev.scene_id) label += ' → ' + ev.scene_id
       return label
     }
@@ -418,8 +413,8 @@ function nodeActor(i) {
   return ev && ev.actor ? '@' + ev.actor : ' '
 }
 function nodeColor(node, i) {
-  const tag = node.tag || node.id
-  return TAG_COLORS[tag] || agentColors[i % agentColors.length]
+  const color = stageColor(nodeTag(node))
+  return color || agentColors[i % agentColors.length]
 }
 // Issue #5415: EventView passes the event's stage so the matching node is
 // highlighted after landing; absent stage keeps the legacy focus(num) behavior.
@@ -436,8 +431,10 @@ function nodeRadarStyle(node, i) {
   return { background: 'conic-gradient(from 0deg, transparent 0deg, ' + c + '22 40deg, transparent 90deg)' }
 }
 function nodeLabel(node) {
-  const tag = node.tag || node.id
-  return (node.id || tag).charAt(0).toUpperCase() + (node.id || tag).slice(1)
+  const tag = node.tag || node.id || ''
+  const label = stageLabelFn(tag)
+  if (label && label !== String(tag).toLowerCase()) return label
+  return String(node.id || tag).charAt(0).toUpperCase() + String(node.id || tag).slice(1)
 }
 function modeIcon(node) {
   return MODE_ICONS[node.mode] || MODE_ICONS.emit
@@ -454,14 +451,10 @@ function dotColor(i) {
           ? '#9a9aa0'
           : sc === 5
             ? '#8e8e93'
-            : sc === 6
-              ? 'var(--chart-warn)'
-              : '#9a9aa0'
+            : '#9a9aa0'
 }
 function failedNodeName(i) {
   // Issue #2432: name the node that failed (no failure reason shown).
-  // Issue #6539: STATUS_FAILED and STATUS_FAILED_PASSED share this chain so a node
-  // never falls back to its raw id in one state but shows a display name in the other.
   const st = (displayPipe.value.stages || [])[i] || {}
   const ev = st.latest_event || {}
   return (
@@ -484,13 +477,6 @@ function statusText(i) {
   }
   if (sc === 4) return t('pipeline.status_cancelled') || '已取消'
   if (sc === 5) return t('pipeline.status_skipped') || '已跳过'
-  if (sc === 6) {
-    // Issue #6539: failed earlier but later stages already advanced.
-    const name = failedNodeName(i)
-    return name
-      ? t('pipeline.status_failed_passed') + ' · ' + name
-      : t('pipeline.status_failed_passed')
-  }
   return t('pipeline.status_pending')
 }
 function nodeClick(node, i) {
@@ -499,7 +485,7 @@ function nodeClick(node, i) {
   const num = String(displayPipe.value.issue_id || '').replace(/^#/, '')
   const stage = (displayPipe.value.stages || [])[i] || {}
   const seq = stage.latest_event && stage.latest_event.seq
-  G.app.nav(node.tag || node.id, num, seq ? { seq: seq } : undefined)
+  G.app.nav(toLegacy(node.tag || node.id), num, seq ? { seq: seq } : undefined)
 }
 
 function selPipe(idx) {
@@ -669,7 +655,7 @@ function stageName(p) {
 }
 function stageClass(p) {
   if (p.stage === 'done') return 'tgx'
-  return agentIds.includes(p.stage) ? 'ty' : 't3'
+  return normalizeStage(p.stage) ? 'ty' : 't3'
 }
 function sceneLabel(p) {
   const labels = {
@@ -1161,9 +1147,10 @@ onBeforeUnmount(function () {
 }
 .pl__pbtn {
   padding: 2px 7px;
-  border-radius: 6px;
+  border-radius: 10px;
   border: 1px solid var(--glass-border);
   font-size: 10px;
+  font-weight: 600;
   background: var(--c-bg-elevated);
   color: var(--c-text-2);
   cursor: pointer;
@@ -1171,17 +1158,17 @@ onBeforeUnmount(function () {
   line-height: 1.4;
 }
 .pl__pbtn:hover {
-  border-color: var(--c-accent);
-  color: var(--c-accent);
+  border-color: var(--c-text);
+  color: var(--c-text);
 }
 .pl__pbtn:disabled {
   opacity: 0.4;
   cursor: not-allowed;
 }
 .pl__pbtn.act {
-  border-color: var(--c-accent);
-  background: var(--c-accent);
-  color: var(--on-accent);
+  border-color: var(--c-text);
+  background: var(--c-text);
+  color: var(--c-bg-elevated);
   font-weight: 600;
 }
 .pl__pager .dots {

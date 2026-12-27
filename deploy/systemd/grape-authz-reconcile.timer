@@ -1,0 +1,13 @@
+[Unit]
+Description=Daily Grape authz reconciliation (additive fallback)
+
+[Timer]
+# 每天 04:10（CST），避开整点巡检；补跑一次只加不删。
+OnCalendar=*-*-* 04:10:00
+AccuracySec=5min
+RandomizedDelaySec=300
+Persistent=true
+Unit=grape-authz-reconcile.service
+
+[Install]
+WantedBy=timers.target

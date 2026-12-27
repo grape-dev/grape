@@ -1,17 +1,3 @@
-"""Issue #4355：completed 窗 keyset 分页改 `(completed_at, id)` 复合游标 + 索引固定 + 分查询计时。
-
-分层（与 test_patrol_unit.py / test_issue_3813_patrol_scan_cost.py 同款原则）：
-- SQL 形状 / 探针形状一致 / MySQL 方言 hint / 计时插桩 —— 纯函数 + 脚本化 fake（seam = session_manager）。
-- 跨页边界 / EXPLAIN 命中 —— **真实 SQLite 临时库**（把 session_manager.db 换成真连接，
-  SQL 原样执行；不依赖共享测试库的历史数据，也不污染它）。
-
-验收对齐（Issue #4355 Spec）：
-- AC② `tasks_completed_page_cutoff` / `tasks_probe_completed_cutoff` 命中
-  `idx_tasks_status_completed_id`，不再走整表/主键区间扫描；
-- AC③ candidates=0 轮次仍是常量级 5 条 LIMIT 1 探针（计时容器不改变查询数）；
-- AC④ 分查询计时（五路探针 + known_set/broken_chain/zombie/dispatch_stalled/insert/purge）；
-- AC⑤ 复合游标不漏不重（同一 completed_at 跨页的边界行）。
-"""
 from __future__ import annotations
 
 import sqlite3
@@ -40,12 +26,8 @@ def _yes_hint(*_a, **_k):
     return True
 
 
-# ====== AC②/AC⑤ SQL 形状：复合游标 + 与联合索引列序一致的 ORDER BY ======
 
 def test_completed_page_sql_uses_composite_cursor_and_index_order():
-    # 分页语句：游标必须是 (completed_at, id) 二元组，排序与
-    # idx_tasks_status_completed_id(status, completed_at, id) 列序一致；
-    # 单 id 游标 + ORDER BY id 的旧形态（PRIMARY 区间扫描根因）不得回归。
     sql = rt_pub.named_query_sql("tasks_completed_page_cutoff")
     assert "status='completed'" in sql
     assert "completed_at > ?" in sql, "窗口下界谓词必须保留（防退化为全历史扫描）"
@@ -56,10 +38,6 @@ def test_completed_page_sql_uses_composite_cursor_and_index_order():
 
 
 def test_probe_sql_shares_window_predicate_and_is_bounded():
-    # 探针与分页同窗口谓词（Spec 决策「双路径同改」）：漏改 probe → candidates=0 轮仍慢。
-    # 但探针**不得**带 ORDER BY（复审 Optional ④）：它只判「窗内有无候选」，排序对
-    # 结论零信息量，却在 MySQL 前缀索引（sub_part=191）下等于把整窗 filesort 摊到
-    # 每一轮（含零候选轮）的第一条探针上。
     probe = rt_pub.named_query_sql("tasks_probe_completed_cutoff")
     page = rt_pub.named_query_sql("tasks_completed_page_cutoff")
     assert "status='completed'" in probe and "completed_at > ?" in probe
@@ -70,12 +48,10 @@ def test_probe_sql_shares_window_predicate_and_is_bounded():
 
 
 def test_audit_branch_keeps_id_keyset_semantics():
-    # audit 档（全历史无窗）不在本 Issue 范围：仍是 id 游标，防误改。
     sql = rt_pub.named_query_sql("tasks_completed_page_all")
     assert "completed_at > ?" not in sql and "id > ?" in sql and "ORDER BY id" in sql
 
 
-# ====== MySQL 方言 FORCE INDEX 兜底（SQLite 不注入） ======
 
 def test_mysql_dialect_injects_force_index_and_sqlite_does_not():
     names = ("tasks_completed_page_cutoff", "tasks_probe_completed_cutoff")
@@ -91,11 +67,9 @@ def test_mysql_dialect_injects_force_index_and_sqlite_does_not():
                 f"{name} 在 SQLite 方言下不得携带 index hint（SQLite 无该语法，会 1064/语法错）"
 
 
-# ====== 真实 SQLite：复合游标跨页不漏不重 + EXPLAIN 命中索引 ======
 
 @pytest.fixture()
 def real_db(tmp_path):
-    """独立 SQLite 库：agent_tasks 最小列 + 生产同款联合索引。"""
     con = sqlite3.connect(str(tmp_path / "patrol4355.db"))
     con.execute(
         "CREATE TABLE agent_tasks (id TEXT PRIMARY KEY, repo_key TEXT, "
@@ -121,15 +95,13 @@ def _seed(con, rows):
 
 
 def test_keyset_pages_cover_all_rows_exactly_once_across_same_timestamp(real_db):
-    # 同一 completed_at 的 3 行被 chunk=2 切到两页：次级键 id 必须继续推进，
-    # 逐行恰好访问一次（不漏不重）；窗口边界行与非 completed 行不入选。
     ts1, ts2 = "2026-11-20T00:00:01+00:00", "2026-11-20T00:00:02+00:00"
     _seed(real_db, [
         ("t-a", ts1, "completed"), ("t-b", ts1, "completed"), ("t-c", ts1, "completed"),
         ("t-d", ts2, "completed"),
-        ("t-old", "2026-11-19T23:59:59+00:00", "completed"),   # 早于窗口：不入选
-        ("t-edge", CUTOFF, "completed"),                        # 恰在窗口下界：严格 > 排除
-        ("t-run", ts1, "running"),                              # 非 completed：不入选
+        ("t-old", "2026-11-19T23:59:59+00:00", "completed"),
+        ("t-edge", CUTOFF, "completed"),
+        ("t-run", ts1, "running"),
     ])
     got = list(patrol_mod._iter_completed_tasks(CUTOFF, chunk=2))
     ids = [r[0] for r in got]
@@ -139,7 +111,6 @@ def test_keyset_pages_cover_all_rows_exactly_once_across_same_timestamp(real_db)
 
 
 def test_explain_hits_composite_index_without_full_scan(real_db):
-    # AC②：EXPLAIN 命中 idx_tasks_status_completed_id，且不是整表扫描。
     for name, params in (("tasks_completed_page_cutoff", (CUTOFF, CUTOFF, CUTOFF, "", 500)),
                          ("tasks_probe_completed_cutoff", (CUTOFF,))):
         plan = " | ".join(str(col) for row in rt_pub.explain_named_query(name, params)
@@ -149,7 +120,6 @@ def test_explain_hits_composite_index_without_full_scan(real_db):
         assert "TEMP B-TREE" not in plan, f"{name} 仍需 filesort（排序与索引列序不一致）: {plan}"
 
 
-# ====== AC③ 零候选轮：常量级 5 条 LIMIT 1 探针 + 计时容器 ======
 
 def test_zero_candidate_probe_is_five_limit1_queries_with_timings():
     fake = FakeDb()
@@ -161,11 +131,8 @@ def test_zero_candidate_probe_is_five_limit1_queries_with_timings():
     selects = [sql for sql, _ in fake.executed]
     assert len(selects) == 5, f"零候选轮必须恰好 5 条探针，实际 {len(selects)}"
     assert all("LIMIT 1" in sql for sql in selects)
-    # completed 探针不带排序（复审 Optional ④）：存在性判定不需要顺序，MySQL 前缀
-    # 索引下 ORDER BY 会把整窗 filesort 摊到每一轮。其余四路本就无排序。
     assert all("ORDER BY" not in sql for sql in selects if "status='completed'" in sql), \
         "completed 探针不得排序"
-    # completed 探针绑定参数只剩窗口起点（原 (cutoff, '') 的 id 参数已随复合游标移除）
     completed_params = [p for sql, p in fake.executed if "status='completed'" in sql]
     assert completed_params == [(CUTOFF,)], completed_params
     assert set(timings) == {"completed_cutoff", "running", "queued",
@@ -175,7 +142,6 @@ def test_zero_candidate_probe_is_five_limit1_queries_with_timings():
 
 
 def test_probe_hit_stops_timing_after_first_hit():
-    # cheap-first 命中即返回：后续路不执行也不计时（计时面不改变判定语义）。
     fake = FakeDb([("FROM agent_tasks WHERE status='completed'",
                     [("t-hit", "gitcode:x/r", "#1", "coding", "completed", CUTOFF)])])
     timings: dict = {}
@@ -186,7 +152,6 @@ def test_probe_hit_stops_timing_after_first_hit():
     assert len(fake.executed) == 1
 
 
-# ====== AC④ 分查询计时：短路轮与全量轮都输出 phases ======
 
 class _LogRec:
     def __init__(self):
@@ -237,7 +202,6 @@ def test_full_scan_logs_per_phase_timings():
 
 
 def test_slow_scan_warning_keeps_contract_and_appends_phases():
-    # S40 告警行本体逐字保留（Loki 口径），归因数据走紧随其后的独立告警行。
     rec = _LogRec()
     with patch.object(patrol_mod, "log", rec), \
          patch.object(_sm, "db", FakeDb()), \
@@ -248,6 +212,5 @@ def test_slow_scan_warning_keeps_contract_and_appends_phases():
         patrol_mod.run_patrol_once("runtime")
     assert any(w.startswith("[patrol] slow scan: duration=") for w in rec.warnings), \
         f"slow scan 告警本体必须保留: {rec.warnings}"
-    # 归因口径：全量轮的 phases 走独立告警行；短路轮并入原告警行尾部（同一 timings 容器）。
     assert any("phases=[" in w and "completed_cutoff=" in w for w in rec.warnings), \
         f"慢扫描必须输出分查询归因: {rec.warnings}"

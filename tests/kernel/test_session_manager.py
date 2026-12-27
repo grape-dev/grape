@@ -1,4 +1,3 @@
-"""Tests for session_manager module."""
 import pytest
 import os
 import tempfile
@@ -6,21 +5,11 @@ import json
 import importlib
 import sys
 
-# Path to import src
 SRC_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "src")
 
 
 @pytest.fixture(autouse=True)
 def _restore_shared_session_manager():
-    """隔离：_import_session_manager 通过 importlib 重载 src.kernel.session_manager 并把它指向临时库。
-
-    若不在每个用例后恢复，后续测试文件 from src.kernel.session_manager import db 会拿到指向
-    临时旧 schema 库的连接（缺 runtime_id / chat_conversations / agent_runtimes 等表），
-    造成顺序依赖的连锁失败（如 test_tasks / test_web_chat_tooluse / test_worker_package）。
-
-    D32-补丁：保存/恢复原始 db/db_lock 引用，并同步 grape_account_db 的引用。
-    """
-    # 保存原始引用
     import src.kernel.session_manager as _sm_orig
     _orig_db = _sm_orig.db
     _orig_db_lock = _sm_orig.db_lock
@@ -28,15 +17,12 @@ def _restore_shared_session_manager():
     _orig_gad_db = _gad_orig.db
     _orig_gad_db_lock = _gad_orig.db_lock
     yield
-    # 恢复原始引用——_import_session_manager 可能 del+reimport 了 session_manager，
-    # 需要获取当前 sys.modules 中的模块对象
     import sys as _sys
     _sm = _sys.modules.get("src.kernel.session_manager")
     if _sm is None:
         import src.kernel.session_manager as _sm
     _sm.db = _orig_db
     _sm.db_lock = _orig_db_lock
-    # 同步 grape_account_db（也可能被 _import_session_manager 修改过）
     _gad = _sys.modules.get("src.domains.mgmt.auth.grape_account_db")
     if _gad is None:
         import src.domains.mgmt.auth.grape_account_db as _gad
@@ -45,20 +31,15 @@ def _restore_shared_session_manager():
 
 
 def _import_session_manager(tmp_path):
-    """Import session_manager with a temporary DB path."""
     db_path = os.path.join(tmp_path, "test_sessions.db")
-    # Clear module cache if already imported
     if "src.kernel.session_manager" in sys.modules:
         del sys.modules["src.kernel.session_manager"]
     if "session_manager" in sys.modules:
         del sys.modules["session_manager"]
-    # Ensure src is in path
     if SRC_DIR not in sys.path:
         sys.path.insert(0, SRC_DIR)
-    # Override _db_path before import
     import src.kernel.session_manager as sm
     sm._db_path = db_path
-    # Reconnect to the new path
     import sqlite3
     sm.db = sqlite3.connect(db_path, check_same_thread=False)
     sm.db.execute("""
@@ -79,7 +60,6 @@ def _import_session_manager(tmp_path):
     """)
     sm.db.execute(sm.REPO_IM_GROUP_BINDING_TABLE_SQL)
     sm.db.execute(sm.UNIFIED_USER_MAPPING_TABLE_SQL)
-    # D32-补丁：grape_account_db 从 session_manager.db 读取，临时库需建 grape_accounts 表
     sm.db.execute("""
         CREATE TABLE IF NOT EXISTS grape_accounts (
             id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -96,7 +76,6 @@ def _import_session_manager(tmp_path):
             updated_at      TEXT DEFAULT (datetime('now'))
         )
     """)
-    # D32-补丁：external_identities 表（grape_account_db.get_user_identities 查此表）
     sm.db.execute("""
         CREATE TABLE IF NOT EXISTS external_identities (
             id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -123,7 +102,6 @@ def _import_session_manager(tmp_path):
     except:
         pass
     sm.db.commit()
-    # D32-补丁：TestFeishuUsers 测试需要 user1/user2 在 grape_accounts 中
     import hashlib
     for uname in ("user1", "user2"):
         sm.db.execute(
@@ -131,8 +109,6 @@ def _import_session_manager(tmp_path):
             "VALUES (?, ?, ?, 1)",
             (uname, hashlib.sha256(b"test").hexdigest(), uname))
     sm.db.commit()
-    # D32-补丁：同步 grape_account_db 的 db/db_lock 引用指向临时库
-    # 否则 grape_account_db 仍缓存全局 DB 引用，查 grape_accounts/external_identities 找不到临时库中的表
     try:
         import src.domains.mgmt.auth.grape_account_db as _gad
         _gad.db = sm.db
@@ -183,7 +159,6 @@ class TestUpdateSession:
         )
         history.append({"type": "test", "success": True, "time": "2026-01-01"})
         sm.update_session(sid, history, "idle")
-        # Re-fetch to verify
         _, hist2, _, _, _ = sm.get_or_create_session(
             "gitcode:owner/repo", "gitcode", "owner/repo"
         )
@@ -207,7 +182,6 @@ class TestUpdateSession:
             "gitcode:owner/repo", "gitcode", "owner/repo"
         )
         sm.update_session(sid, [], "failed")
-        # Next get should reset status to idle
         _, _, _, _, is_new = sm.get_or_create_session(
             "gitcode:owner/repo", "gitcode", "owner/repo"
         )
@@ -217,10 +191,6 @@ class TestUpdateSession:
 class TestFeishuUsers:
     @pytest.fixture(autouse=True)
     def _ensure_users(self):
-        """set_feishu_open_id 需要 user_id 来自 grape_accounts。
-        D32-补丁：update_unified_user_info 从 session_manager.db（临时库）查 grape_accounts。
-        用户在 _import_session_manager 中创建到临时库。
-        """
         yield
 
     def test_set_and_get_open_id(self, tmp_path):
@@ -244,10 +214,8 @@ class TestFeishuUsers:
         assert mapping["user2"]["name"] == "李四"
 
     def test_mapping_repo_isolation(self, tmp_path):
-        """用户映射按 gitcode_user 全局关联（非按 repo 隔离），不同 repo 共享同一用户映射"""
         sm = _import_session_manager(tmp_path)
         sm.set_feishu_open_id("gitcode:repoA", "user1", "ou_1", "张三")
-        # 全局映射：repoB 也能看到 repoA 中登记的同一用户
         mapping_b = sm.get_feishu_mapping("gitcode:repoB")
         assert "user1" in mapping_b
         assert mapping_b["user1"]["open_id"] == "ou_1"
@@ -269,14 +237,12 @@ class TestFeishuUsers:
         assert "" not in name_map
 
     def test_gitcode_nickname_stored(self, tmp_path):
-        """set_feishu_open_id 传入 gitcode_nickname 后，get_feishu_mapping 应返回"""
         sm = _import_session_manager(tmp_path)
         sm.set_feishu_open_id("gitcode:owner/repo", "user1", "ou_1", "张三", gitcode_nickname="廖某")
         mapping = sm.get_feishu_mapping("gitcode:owner/repo")
         assert mapping["user1"]["gitcode_nickname"] == "廖某"
 
     def test_gitcode_nickname_refreshed_on_update(self, tmp_path):
-        """已有映射时，更新会同步刷新 gitcode_nickname / feishu_open_id / feishu_name"""
         sm = _import_session_manager(tmp_path)
         sm.set_feishu_open_id("gitcode:owner/repo", "user1", "ou_old", "旧名", gitcode_nickname="旧昵称")
         sm.set_feishu_open_id("gitcode:owner/repo", "user1", "ou_new", "新名", gitcode_nickname="新昵称")
@@ -289,7 +255,6 @@ class TestFeishuUsers:
 class TestAutoImplEnabled:
     def test_default_is_false(self, tmp_path):
         sm = _import_session_manager(tmp_path)
-        # First create a binding
         with sm.db_lock:
             sm.db.execute(
                 "INSERT OR REPLACE INTO repo_im_group_binding (im_chat_id, repo_key, bind_by) VALUES (?,?,?)",
@@ -399,7 +364,6 @@ class TestDumpHistoryToFile:
         assert (base / "session_history_2.json").exists()
         data0 = json.loads((base / "session_history.json").read_text("utf-8"))
         assert len(data0) == 10
-        # session_history.json contains the most recent 10 (indices 15-24)
         assert data0[0]["n"] == 15
 
     def test_rotation_cleanup_stale_files(self, tmp_path):

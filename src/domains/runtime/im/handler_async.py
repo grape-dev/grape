@@ -21,20 +21,14 @@ from src.domains.runtime.engine.executor import consume_stream_async
 
 from src.domains.runtime.engine.service import runtime_execution_kind, EXEC_MODE_DIRECT
 
-from src.api.event_store import acquire_repo_lock as _acquire_repo_lock
+from src.domains.runtime.event_store import acquire_repo_lock as _acquire_repo_lock
 
 from src.api.chat_session_env import chat_session_env_extra
 
 from src.kernel.token_service import is_auth_401_error
 from src.kernel.owner_db import db_pair
+from src.kernel.agent_roles import agent_display_name
 
-# 三库独立（weekly-11 拆库）后，本文件属 runtime 域，但 IM 引擎由 **mgmt 进程**启动并执行
-# （grape_server.py → engine_wiring.start_im_engine）。chat_conversations / issue /
-# chat_agent_session / repo_im_group_binding 都是 runtime 基表，用进程本域连接会得到
-# `1146 Table '<mgmt 库>.chat_conversations' doesn't exist`——飞书 /repo 选仓库、
-# 自然语言绑仓库、/task 进任务会话全断。故 db/db_lock 一律绑 runtime owner 代理
-# （与 insight 可观测性模块同口径，见 src/kernel/owner_db.py）：单库/无 DSN 拓扑
-# 自动回落 session_manager.db，零回归。
 db, db_lock = db_pair("runtime")
 
 if TYPE_CHECKING:
@@ -64,7 +58,6 @@ def _is_feishu_channel(channel_type: str) -> bool:
 
 
 def _channel_display_name(channel_type: str) -> str:
-    # 未知渠道回退为渠道标识本身，避免「当前当前渠道账号」这类重复文案
     key = str(channel_type or "").strip().lower()
     return _CHANNEL_DISPLAY_NAMES.get(key, key or "当前渠道")
 
@@ -79,7 +72,6 @@ def _sender_identity_user(app_id: str, sender_id: str) -> str:
 
 def _bind_sender_identity(app_id: str, sender_id: str, stable_id: str = "",
                            channel_type: str = "") -> str:
-    """绑定当前发送者；成功返回空串，失败返回原因码（供 bind_failure_text 回显）。"""
     if not app_id or not sender_id:
         return "no_platform_user"
     user_owner_missing = False
@@ -106,19 +98,14 @@ def _bind_sender_identity(app_id: str, sender_id: str, stable_id: str = "",
                 "", str(row[0]), str(row[2]), str(row[3] or ""), str(sender_id),
                 str(stable_id or ""))
             return "" if uid else "db_error"
-    except Exception as exc:  # noqa: BLE001 - 绑定失败仅告警，下一轮消息可重试
+    except Exception as exc:
         log.warning(f"[im] bind sender identity failed app={app_id}: {exc}")
         return "db_error"
     return "no_owner" if user_owner_missing else "scope"
 
 
-# p2p 首次消息待确认绑定：{app_id: {username: {"open_id", "gitcode_nickname", "expires"}}}
-# 用户确认后才写入 unified_user_mapping，防止错误绑定。
 _pending_binds: dict[str, dict] = {}
 
-# 飞书「打字机」动态卡片（Step 3）默认关闭（2026-10-18 收敛）：
-# 关闭原因：① 过程行含 opencode session id / token 计数直投飞书；② 占位卡「⏳ 正在思考...」终态后未撤回，
-# 造成「还有后续回复」错觉。需要临时恢复时置 env FEISHU_CHAT_DYNAMIC_CARD=1。
 _FEISHU_DYNAMIC_CARD_ENV = "FEISHU_CHAT_DYNAMIC_CARD"
 
 def _feishu_dynamic_card_enabled() -> bool:
@@ -147,20 +134,14 @@ def _get_pending_selection(chat_id: str) -> dict | None:
 def _clear_pending_selection(chat_id: str):
     _pending_selections.pop(chat_id, None)
 
-# 最近图片描述缓存：chat_id -> {"desc": str, "expires": float}
-# 用户发图片后，后续追问在 TTL 窗口内自动注入图片描述，避免上下文丢失
 _PENDING_IMAGE_TTL = 1800.0
 
 _pending_image_desc: dict[str, dict] = {}
 
-# feishu-chat-stream-unified-design.md Step 3：飞书动态卡片的节流阈值
-# - 更新间隔：≥0.8s 节流一次 update_message（防飞书 QPS 限流）
-# - 增量上限：累积 chars 超限转终态卡片（飞书单卡片 ~2000，留余量）
 _MAX_INLINE_LEN = 1500
 
 _UPDATE_MIN_INTERVAL = 0.8
 
-# 终态回复正文上限（2026-11-19 由写死的 2000 放宽到 10000，口径见 reply_limits）
 _MAX_REPLY_CHARS = MAX_REPLY_CHARS
 
 def _set_pending_image(chat_id: str, desc: str):
@@ -175,9 +156,6 @@ def _get_pending_image(chat_id: str) -> str:
         return ""
     return p.get("desc", "")
 
-# repo 绑定缓存：{(chat_id, app_id): {"repo_key": str, "expires": float}}
-# 防止 DB 抖动（db_lock 竞争/瞬时错误）导致已绑定仓库查不到 → 误弹"选择仓库"卡片。
-# TTL 60s：绑定变更通过 /bind /_bind_repo 显式失效缓存，60s 仅兜底 DB 异常窗口。
 
 _repo_bind_cache: dict[tuple, dict] = {}
 
@@ -185,7 +163,6 @@ _REPO_BIND_TTL = 60.0
 
 def _invalidate_repo_bind_cache(chat_id: str, app_id: str = ""):
     _repo_bind_cache.pop((chat_id, app_id), None)
-    # app_id 为空时清除该 chat_id 下所有 app（兜底）
     if not app_id:
         keys = [k for k in _repo_bind_cache if k[0] == chat_id]
         for k in keys:
@@ -205,7 +182,6 @@ def _current_bound_repo(chat_id: str, account: str, db) -> str:
         _repo_bind_cache[cache_key] = {"repo_key": repo_key, "expires": now + _REPO_BIND_TTL}
         return repo_key
     except Exception:
-        # DB 异常时回退到上次已知值（即使过期也用，总比弹"选择仓库"卡片好）
         if cached:
             return cached.get("repo_key", "")
         return ""
@@ -308,14 +284,9 @@ def resolve_repo(text: str, chat_id: str, sender_id: str, db, account: str = "",
     m = re.search(r'[\w.-]+/[\w.-]+', text)
     if m:
         return m.group(0)
-    # 3. 查询群绑定表（repo_key 带前缀）——走 _current_bound_repo 缓存路径
     bound = _current_bound_repo(chat_id, account, db)
     if bound:
         return bound
-    # 4. 会话兜底：群未绑定但当前已加入有 repo 的会话（含任务/普通）→ 以会话仓库放行。
-    #    feishu-task-session-unbound-chat-fix-design.md：
-    #    用户既已进入会话即具备仓库上下文，不应被「群绑定为空」拦截。
-    #    get_conversation_by_im 已按 user_id 归属过滤（越权会话查不到 → 仍返回空）。
     if user_id:
         try:
             from src.kernel.session_manager import get_conversation_by_im
@@ -342,8 +313,6 @@ def _resolve_task_conversation(chat_id: str, user_id: str) -> dict | None:
 def _resolve_feishu_exec_repo(repo_key: str, chat_id: str, user_id: str) -> str:
     from src.kernel.repo_key import from_repo_key
     try:
-        # 仅当外层 resolve_repo 已给出某仓库（群绑定/命中）且本群已 join task 会话时对齐；
-        # 否则回落原 repo_key（覆盖场景由外层保证非空）。
         conv = _resolve_task_conversation(chat_id, user_id)
         if conv and repo_key:
             target = conv.get("repo_key") or ""
@@ -362,7 +331,7 @@ def _sender_identity_uid(app_id: str, sender_id: str) -> str:
     try:
         from src.domains.mgmt import public as _mgmt_public
         return _mgmt_public.sender_identity_user_by_app_any(app_id, str(sender_id)) or ""
-    except Exception as exc:  # noqa: BLE001 - 身份反查失败按未绑定处理
+    except Exception as exc:
         log.debug(f"[im] sender identity lookup failed app={app_id}: {exc}")
         return ""
 
@@ -371,13 +340,12 @@ def get_user_id_by_app_id(app_id: str, sender_id: str = "") -> int | None:
     _uid = _sender_identity_uid(app_id, sender_id)
     if _uid:
         return _uid
-    # 新引擎：user 轨安装的归属者（单用户 bot 兜底）
     try:
         from src.domains.mgmt import public as _mgmt_public
         _owner = _mgmt_public.installation_owner_by_app_any(app_id)
         if _owner:
             return _owner
-    except Exception as exc:  # noqa: BLE001 - 解析不到就是 uid 未知
+    except Exception as exc:
         log.debug(f"[im] installation owner lookup failed app={app_id}: {exc}")
     return None
 
@@ -394,7 +362,6 @@ def _autopilot_exec_row(exec_id: int):
     if not _task:
         return None
     row = (_task[0], _task[1], _exec[1], _exec[2], _exec[3])
-    # 场景列表按归属域原语查（repo_key 取自已拼好的行，与改前同源）
     scene_rows = _mgmt_public.scene_names_by_repo_any(row[0] or "")
     try:
         findings_data = json.loads(row[2]) if row[2] else {}
@@ -408,7 +375,6 @@ def _autopilot_user_allowed(uid: int, repo_key: str) -> bool:
     if not uid or not repo_key:
         return False
     try:
-        # 可见性判定归 mgmt 域（宿主能力），此处只消费契约
         from src.domains.mgmt.public import user_can_access_repo
         return user_can_access_repo(uid, repo_key)
     except Exception as e:
@@ -435,7 +401,6 @@ def _autopilot_state_card(info: dict, exec_id: int, state: str = "list",
         else:
             blocks.append(text_block("**派发失败**\n请稍后重试或前往网页操作。"))
         blocks.append(divider_block())
-        # 显示剩余待派发 + 继续按钮
         if pending:
             blocks.append(text_block(f"剩余 {len(pending)} 个待派发问题"))
             blocks.append(button_block(Action(id="finding-list", label="继续选择问题",
@@ -463,7 +428,6 @@ def _autopilot_state_card(info: dict, exec_id: int, state: str = "list",
             if scene_id:
                 _sname = next((s["name"] for s in scenes if s["scene_id"] == scene_id), scene_id)
                 blocks.append(text_block(f"**{_sname}**"))
-                # 重新选择场景按钮（只清 scene_id，保留 finding_id，回到下拉态）
                 blocks.append(button_block(Action(id="finding-rescene", label="重新选择场景",
                                                   params={"exec_id": exec_id,
                                                           "finding_id": finding_id})))
@@ -560,7 +524,6 @@ async def _autopilot_finding_dispatch(ctx, egress, msg_id, uid, exec_id, finding
     except HTTPException as he:
         _detail = he.detail if isinstance(he.detail, dict) else {}
         if he.status_code == 409 and _detail.get("dedup_level"):
-            # Issue #697：疑似重复门禁拦截 → 推确认卡（确认人=当前飞书用户，落库 dedup_confirmed_by）
             card = _autopilot_dedup_confirm_card(exec_id, finding_id, scene_id, _detail)
             if action_token:
                 await egress.update_card_by_token(ctx, action_token, card)
@@ -588,6 +551,191 @@ def _autopilot_dedup_confirm_card(exec_id: int, finding_id: str, scene_id: str, 
     )))
     return Card(title="疑似重复确认", tone=Tone.WARNING, blocks=tuple(blocks))
 
+_NOTIFY_KINDS = ("task", "awaiting", "pending_review", "done", "error",
+                 "handoff_alert", "pipeline_failed")
+_NOTIFY_KIND_LABELS = {
+    "task": "任务知会",
+    "awaiting": "待澄清",
+    "pending_review": "待审核",
+    "done": "完成",
+    "error": "失败",
+    "handoff_alert": "异常需确认",
+    "pipeline_failed": "流水线失败",
+}
+_NOTIFY_KIND_ALIASES = {
+    "task": "task", "任务": "task", "任务知会": "task",
+    "awaiting": "awaiting", "待澄清": "awaiting", "waiting_input": "awaiting",
+    "pending_review": "pending_review", "待审核": "pending_review",
+    "done": "done", "完成": "done",
+    "error": "error", "失败": "error",
+    "handoff_alert": "handoff_alert", "异常需确认": "handoff_alert",
+    "pipeline_failed": "pipeline_failed", "流水线失败": "pipeline_failed",
+}
+_NOTIFY_PREF_FIELDS = ("master",) + tuple(f"kind_{k}" for k in _NOTIFY_KINDS)
+_NOTIFY_HELP = (
+    "**🔔 通知偏好命令**\n"
+    "/notify — 查看生效状态\n"
+    "/notify off|on — 关闭/开启全部\n"
+    "/notify off|on <类别> — 关闭/开启某类\n"
+    "/notify repo <仓库> off|on [类别] — 仓库覆盖\n"
+    "/notify repo <仓库> clear — 移除仓库覆盖\n"
+    "/notify reset — 清空全局设置\n"
+    "类别：task / awaiting / pending_review / done / error / handoff_alert / pipeline_failed\n"
+    "中文：通知状态 / 通知关全部 / 通知开启 <类别> / 通知关闭 <类别>"
+)
+
+
+def _notify_kind_of(token: str) -> str:
+    return _NOTIFY_KIND_ALIASES.get(str(token or "").strip().lower(), "")
+
+
+def _notify_onoff(value) -> str:
+    return "接收" if value else "静音"
+
+
+def _notify_pref_render(view: dict, *, repo_key: str = "", note: str = "") -> str:
+    lines = ["**🔔 通知偏好**"]
+    if note:
+        lines.insert(0, f"**{note}**\n")
+    if repo_key:
+        lines.append(f"仓库：{repo_key}")
+    effective = view.get("effective") or {}
+    lines.append(f"总开关：{_notify_onoff(effective.get('master', True))}")
+    for kind in _NOTIFY_KINDS:
+        col = f"kind_{kind}"
+        lines.append(f"{_NOTIFY_KIND_LABELS[kind]}：{_notify_onoff(effective.get(col, True))}")
+    if not repo_key:
+        repos = view.get("repos") or []
+        if repos:
+            lines.append("")
+            lines.append("仓库覆盖：")
+            for item in repos:
+                parts = []
+                if item.get("master") is not None:
+                    parts.append(f"总开关 {_notify_onoff(item.get('effective', {}).get('master'))}")
+                for kind in _NOTIFY_KINDS:
+                    col = f"kind_{kind}"
+                    if item.get(col) is not None:
+                        parts.append(
+                            f"{_NOTIFY_KIND_LABELS[kind]} "
+                            f"{_notify_onoff(item.get('effective', {}).get(col))}")
+                summary = "，".join(parts) if parts else "继承全局"
+                lines.append(f"- {item.get('repo_key', '')}：{summary}")
+    return "\n".join(lines)
+
+
+
+
+def _notify_pref_audit(uid, action: str, *, repo_key: str = "", fields=None, deleted=None) -> None:
+    from src.domains.mgmt.public import log_audit
+    try:
+        detail = {"source": "im_bot"}
+        if repo_key:
+            detail["repo_key"] = repo_key
+        if fields is not None:
+            detail["fields"] = sorted(fields.keys())
+        if deleted is not None:
+            detail["deleted"] = bool(deleted)
+        log_audit(action, user_id=uid, operator_id=uid, detail=detail)
+    except Exception as _au:
+        log.warning(f"notify pref bot audit failed ({action}): {_au}")
+
+
+def _notify_pref_reply(uid, args: list) -> str:
+    from src.domains.runtime.public import (
+        notify_pref_delete_repo,
+        notify_pref_get,
+        notify_pref_get_repo,
+        notify_pref_normalize_repo_key,
+        notify_pref_put,
+    )
+
+    if not args or str(args[0]).lower() in ("status", "show", "查看", "状态"):
+        return _notify_pref_render(notify_pref_get(uid))
+
+    sub = str(args[0]).lower()
+    if sub in ("reset", "default", "重置"):
+        fields = {name: None for name in _NOTIFY_PREF_FIELDS}
+        view = notify_pref_put(uid, fields)
+        _notify_pref_audit(uid, "notify_pref_update", fields=fields)
+        return _notify_pref_render(view)
+
+    if sub in ("on", "enable", "开", "开启", "off", "disable", "关", "关闭"):
+        enabled = sub in ("on", "enable", "开", "开启")
+        kind = _notify_kind_of(args[1]) if len(args) > 1 else ""
+        if len(args) > 1 and not kind:
+            return _NOTIFY_HELP
+        field = f"kind_{kind}" if kind else "master"
+        view = notify_pref_put(uid, {field: enabled})
+        _notify_pref_audit(uid, "notify_pref_update", fields={field: enabled})
+        return _notify_pref_render(view)
+
+    if sub == "repo":
+        if len(args) < 2:
+            return _NOTIFY_HELP
+        try:
+            repo_key = notify_pref_normalize_repo_key(str(args[1]))
+        except ValueError:
+            return "❌ 仓库标识无效（示例：org/repo 或 gitcode:org/repo）"
+        if len(args) == 2:
+            return _notify_pref_render(notify_pref_get_repo(uid, repo_key), repo_key=repo_key)
+        action = str(args[2]).lower()
+        if action in ("clear", "delete", "reset", "移除", "删除"):
+            deleted = notify_pref_delete_repo(uid, repo_key)
+            _notify_pref_audit(uid, "notify_pref_repo_delete", repo_key=repo_key, deleted=deleted)
+            note = "已移除仓库覆盖" if deleted else "该仓库无覆盖设置"
+            return _notify_pref_render(notify_pref_get_repo(uid, repo_key),
+                                       repo_key=repo_key, note=note)
+        enabled = None
+        kind = ""
+        for token in args[2:]:
+            low = str(token).lower()
+            if low in ("on", "enable", "开", "开启") and enabled is None:
+                enabled = True
+            elif low in ("off", "disable", "关", "关闭") and enabled is None:
+                enabled = False
+            elif not kind:
+                candidate = _notify_kind_of(token)
+                if candidate:
+                    kind = candidate
+        if enabled is None:
+            return _NOTIFY_HELP
+        field = f"kind_{kind}" if kind else "master"
+        view = notify_pref_put(uid, {field: enabled}, repo_key)
+        _notify_pref_audit(uid, "notify_pref_repo_update", repo_key=repo_key, fields={field: enabled})
+        return _notify_pref_render(view, repo_key=repo_key)
+
+    return _NOTIFY_HELP
+
+
+def _notify_pref_command(text: str) -> str:
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    head = s.split()[0].lower()
+    if head == "/notify":
+        return s
+    compact = s
+    if re.match(r"^通知(?:状态|概览|查看)$", compact):
+        return "/notify status"
+    if re.match(r"^通知(?:全部)?(?:关闭|关|静音|开启|开|打开)(?:全部)?$", compact):
+        enabled = bool(re.search(r"(开启|开|打开)", compact))
+        return "/notify on" if enabled else "/notify off"
+    m = re.match(r"^通知(?:关闭|关|静音|开启|开|打开)\s+(\S+)$", compact)
+    if m and _notify_kind_of(m.group(1)):
+        enabled = bool(re.match(r"^通知(?:开启|开|打开)", compact))
+        kind = _notify_kind_of(m.group(1))
+        return f"/notify {'on' if enabled else 'off'} {kind}"
+    m = re.match(r"^通知仓库\s+(\S+)(?:\s+(.*))?$", compact)
+    if m:
+        rest = (m.group(2) or "").strip()
+        if not rest or rest.lower() in ("查看", "状态", "status", "show"):
+            return f"/notify repo {m.group(1)}"
+        rest = rest.replace("移除", "clear").replace("删除", "clear")
+        return f"/notify repo {m.group(1)} {rest}"
+    return ""
+
+
 async def process_command_async(ctx: "BotContext", egress: "HandlerEgress",
                                 text: str, chat_id: str, sender_id: str, db,
                                 account: str = "", msg_id: str = "",
@@ -602,6 +750,16 @@ async def process_command_async(ctx: "BotContext", egress: "HandlerEgress",
     _ctype = _channel_type_of({"channel_type": channel_type})
     _unbound_hint = _unbound_user_hint(_ctype)
     uid = get_user_id_by_app_id(account, sender_id or sender_open_id) or 0
+
+    _notify_ctl = _notify_pref_command(text)
+    if _notify_ctl:
+        if str(chat_type or "").strip().lower() not in ("", "p2p"):
+            return "🔒 通知偏好指令仅支持私聊使用，请在私聊中发送 /notify。"
+        if not uid:
+            return f"❌ 未找到关联平台用户（{_unbound_hint}）"
+        _reply = _notify_pref_reply(uid, _notify_ctl.split()[1:])
+        await egress.reply_card(ctx, msg_id, _reply)
+        return ""
 
     if cmd == "/repo":
         if not uid:
@@ -705,9 +863,6 @@ async def process_command_async(ctx: "BotContext", egress: "HandlerEgress",
             if conv.get("issue_number"):
                 title += f"（Issue #{conv['issue_number']}）"
             lines.append(f"会话：[{tag}] {title}")
-            # 对账：群绑定仓库 ≠ 当前会话所属仓库 → 提示不一致（2026-08-16 发散 bug 兜底提示）
-            # 两侧统一 from_repo_key 归一去前缀，避免 DB 中 bound=gitcode:x 与 conv=x 同仓库被误判不一致
-            #（2026-10-18 生产：bound=gitcode:Jason7602/hello-calculator-11 与 conv 同仓库仍报不一致）
             try:
                 cur_repo = from_repo_key(conv.get("repo_key") or "")
                 if bound and cur_repo and from_repo_key(bound) != cur_repo:
@@ -745,13 +900,10 @@ async def process_command_async(ctx: "BotContext", egress: "HandlerEgress",
     if cmd in ("/help", "/start"):
         _help_chat = chat_id if str(chat_type or "").strip().lower() == "group" else ""
         if not _help_chat and chat_id and (card_value or action_token):
-            # 卡片回调走 card.action.trigger：解析层没有 chat_type（两处旧实现都写死 p2p），
-            # 群里点按钮会被当成私聊。这里回查会话是不是群，是群就把回执发回该会话。
-            # 回查异常只降级为私聊，绝不让「帮助」这个入口整条失败。
             try:
                 if await egress.chat_is_group(ctx, chat_id):
                     _help_chat = chat_id
-            except Exception as e:  # noqa: BLE001 - 降级为旧行为（发私聊），不阻断命令
+            except Exception as e:
                 log.warning(f"chat_is_group failed: {e}")
         await egress.send_quick_cmd_card(ctx, sender_open_id or sender_id, chat_id=_help_chat)
         log.info(f"Command: /help -> send_quick_cmd_card target={'chat:' + chat_id[:20] if _help_chat else 'dm:' + (sender_open_id or '')[:20]}")
@@ -768,7 +920,6 @@ async def process_command_async(ctx: "BotContext", egress: "HandlerEgress",
             f"card_value={dict(value) if value else {}}"
         )
         if not _rk or not _iss:
-            # 纯文本输入 /task-open（无卡片上下文）→ 回退 /task 列表流
             await egress.reply_card(ctx, msg_id, "**⚠️ 请使用通知卡片上的按钮，或 `/task` 选择任务。**")
             return ""
         if not uid:
@@ -780,7 +931,6 @@ async def process_command_async(ctx: "BotContext", egress: "HandlerEgress",
         cid = value.get("conv_id") or ""
         _title = f"Issue #{_iss}"
         if not cid:
-            # 按 (uid, repo_key, issue_number) 查/建 task conversation（与 _handle_selection action==task 同源）
             with db_lock:
                 r2 = db.cursor().execute(
                     "SELECT id FROM chat_conversations WHERE user_id=? AND repo_key=? "
@@ -809,7 +959,6 @@ async def process_command_async(ctx: "BotContext", egress: "HandlerEgress",
         _open_to_user = ""
         if sender_open_id:
             try:
-                # S99/D74：open_id 反查收敛 channel_directory
                 from src.domains.runtime.im.channel_directory import reverse_lookup_by_open_id
                 _r2 = reverse_lookup_by_open_id(sender_open_id)
                 _open_to_user = str(_r2["user_id"]) if _r2["user_id"] is not None else "unmapped"
@@ -828,7 +977,6 @@ async def process_command_async(ctx: "BotContext", egress: "HandlerEgress",
             _idx = _repo_show.find(":")
             if _idx > 0 and "/" in _repo_show[_idx + 1:]:
                 _repo_show = _repo_show[_idx + 1:]
-            # 会话标题：优先 chat_conversations.title（如「Issue #14 · xxx」）；空则回退查 issue.title
             _conv_title = ""
             if cid:
                 try:
@@ -850,7 +998,7 @@ async def process_command_async(ctx: "BotContext", egress: "HandlerEgress",
                 _conv_title = _title
             _issue_url = ""
             try:
-                from src.api.issues_center import _vcs_issue_url
+                from src.domains.runtime.issues_center import _vcs_issue_url
                 _issue_url = _vcs_issue_url(_rk, _nin_iss(_iss)) or ""
             except Exception:
                 _issue_url = ""
@@ -858,7 +1006,6 @@ async def process_command_async(ctx: "BotContext", egress: "HandlerEgress",
             if _conv_title.strip().lower() == f"issue #{_iss}".lower():
                 _main_line = _issue_link
             else:
-                # 若标题以 `Issue #N · ` 开头，仅把 issue 号部分换为链接，标题文字保留
                 _t = _conv_title.strip()
                 _has_prefix = _t.lower().startswith(f"issue #{_iss}".lower())
                 if _has_prefix:
@@ -929,7 +1076,6 @@ async def process_command_async(ctx: "BotContext", egress: "HandlerEgress",
             await egress.update_card_by_token(ctx, action_token, card)
         return ""
 
-    # /finding-rescene — 重新选择场景（清空 scene_id，保留 finding_id，回到下拉态）
     if cmd == "/finding-rescene":
         value = card_value or {}
         _exec_id = value.get("exec_id") or 0
@@ -1079,8 +1225,6 @@ async def _handle_selection(ctx: "BotContext", egress: "HandlerEgress", chat_id:
             log.info(f"[selection] repo num={num} idx={idx} repo_key={repo_key} "
                      f"current={_cur_bound or '-'} chat={chat_id[-12:]}")
             if repo_key and (_cur_bound == repo_key or _cur_bound == from_repo_key(repo_key)):
-                # 选中项 == 当前已绑定仓库：不重复写库（upsert 会顺带清掉 im_channel_id，
-                # 导致当前会话位置被重置）。给明确提示，避免用户误判为"回数字没生效"。
                 _clear_pending_selection(chat_id)
                 await _send_card_reply(ctx, egress, msg_id, simple_card(
                     "ℹ️ 已是当前仓库",
@@ -1161,6 +1305,11 @@ _HELP_CARD = (
     "/where — 当前位置\n"
     "/cancel — 取消选择\n"
     "/clean — 清除会话缓存\n"
+    "/notify — 通知偏好（私聊指令）\n"
+    "  /notify | /notify off|on [类别]\n"
+    "  /notify repo <仓库> off|on [类别] | clear\n"
+    "  /notify reset — 清空全局设置\n"
+    "  中文别名：通知状态 / 通知关全部 / 通知开启 <类别> / 通知仓库 <仓库> 查看\n"
     "/help — 本帮助\n\n"
     "回复数字选择 · `0` 取消"
 )
@@ -1170,16 +1319,9 @@ async def process_chat_async(ctx: "BotContext", egress: "HandlerEgress", parsed:
         if parsed.get("type") != "message":
             return
 
-        # 根因4修复：bot 被停用后不再处理新消息
-        # 引擎停用/解绑时会设 ctx._running=False 并 cancel WS task，
-        # 但 wait_task_terminal 阻塞的 handler 协程不受 cancel 影响。
-        # 这里在入口处检查 _running，已停用的 bot 直接跳过不占 repo lock。
-        # 注意：BotContext._running 默认 False（WS 连接前），只有 WS 连接后才设 True。
-        # 测试环境不跑 WS 循环，用 getattr 兜底 + 检查 state 字段区分"未启动"和"已停止"。
         if not getattr(ctx, "_running", True):
             _state = getattr(ctx, "state", None)
             _state_val = getattr(_state, "value", str(_state)) if _state else ""
-            # state=STOPPED 表示被显式停止；None/空表示测试环境未初始化，放行
             if _state_val and "stop" in str(_state_val).lower():
                 log.info(f"[Chat:{ctx.name}] bot stopped, skip message")
                 return
@@ -1213,7 +1355,6 @@ async def process_chat_async(ctx: "BotContext", egress: "HandlerEgress", parsed:
                         media_description = f"用户发送了文件（file_key={file_key}），暂不支持文件内容理解。"
                     if not media_description:
                         media_description = "用户发送了一个视频/文件，但未能提取有效信息。"
-                    # 缓存描述，后续追问在 TTL 窗口内自动注入
                     _set_pending_image(chat_id, media_description)
                     if not text or text in ("[视频]", "[文件]"):
                         text = "请帮我分析这个视频" if is_video else "请帮我处理这个文件"
@@ -1242,7 +1383,6 @@ async def process_chat_async(ctx: "BotContext", egress: "HandlerEgress", parsed:
                     log.info(f"[Chat:{ctx.name}] image understood: {len(image_description)} chars desc")
                     if not image_description:
                         image_description = "用户发送了一张图片，但未能提取有效信息（可能无文字或图片分析失败）。"
-                    # 缓存图片描述，后续追问在 TTL 窗口内自动注入
                     _set_pending_image(chat_id, image_description)
                     if not text or text == "[图片]":
                         text = "请帮我分析这张图片"
@@ -1257,8 +1397,6 @@ async def process_chat_async(ctx: "BotContext", egress: "HandlerEgress", parsed:
                 if not text or text == "[图片]":
                     text = "请帮我分析这张图片"
         else:
-            # 非图片/视频消息：检查是否有近期媒体上下文，自动注入供追问使用
-            # （图片/视频描述都缓存在 _pending_image_desc 中，追问时自动注入）
             if not media_description:
                 cached = _get_pending_image(chat_id)
                 if cached:
@@ -1266,10 +1404,6 @@ async def process_chat_async(ctx: "BotContext", egress: "HandlerEgress", parsed:
                     log.info(f"[Chat:{ctx.name}] reused cached media desc ({len(image_description)} chars) for follow-up")
         if media_description and not image_description:
             image_description = media_description
-        # 快捷菜单/card action 没有真实 message_id，优先用 _reply_id（卡片 open_message_id）。
-        # Issue #1008：删除 om_ 前缀平台假设，改能力探测（egress.message_id_valid 按渠道声明：
-        # 飞书校验 om_ 形态；钉钉 conversationId 路由恒可用——msgId 形态无关，不再误入换 id 分支
-        # 导致 chat_id 为空、回复静默丢弃）。
         if not egress.message_id_valid(msg_id):
             _reply_id = parsed.get("_reply_id", "")
             if egress.message_id_valid(_reply_id):
@@ -1290,10 +1424,6 @@ async def process_chat_async(ctx: "BotContext", egress: "HandlerEgress", parsed:
 
         log.info(f"[Chat:{ctx.name}] message: {text[:100]} (chat={chat_id[:20]})")
 
-        # p2p 私聊身份绑定：仅私聊场景处理。首次消息发确认询问，用户确认后才写入映射。
-        # 群聊不处理（可能是别人与 bot 对话）；已有映射不覆盖（以用户确认为准）。
-        # Issue #3475：渠道感知——飞书继续写 unified_user_mapping 飞书身份列；
-        # 其他渠道确认后写 grape_t_channel_sender_identity，回执按当前渠道渲染。
         sender_open_id = parsed.get("sender_open_id", "")
         chat_type = parsed.get("chat_type", "")
         channel_type = _channel_type_of(parsed)
@@ -1318,7 +1448,6 @@ async def process_chat_async(ctx: "BotContext", egress: "HandlerEgress", parsed:
                             import time as _time
                             now = _time.time()
                             key = f"{ctx.app_id}:{username}"
-                            # 清理过期 pending
                             if key in _pending_binds and _pending_binds[key]["expires"] < now:
                                 _pending_binds.pop(key, None)
                             pending = _pending_binds.get(key)
@@ -1326,8 +1455,6 @@ async def process_chat_async(ctx: "BotContext", egress: "HandlerEgress", parsed:
                                 if _CONFIRM_RE.match(text.strip()):
                                     bind_open_id = pending.get("open_id") or sender_open_id
                                     if is_feishu:
-                                        # 优先以 open_id 取发送者飞书昵称（open_id 与 feishu_name 天然匹配，
-                                        # feishu-app-scoped-openid-fix.md §2.4）；拿不到则留空由 sync 兜底
                                         feishu_name = ""
                                         try:
                                             _n = await egress.get_user_name(
@@ -1382,7 +1509,13 @@ async def process_chat_async(ctx: "BotContext", egress: "HandlerEgress", parsed:
                 await egress.reply_text(ctx, msg_id, result)
             return
 
-        # 卡片命令编号选择：纯数字 + 有未过期 pending → 执行选择（feishu-repo-navigation-commands-design.md §3.2）
+        _notify_cmd = _notify_pref_command(text)
+        if _notify_cmd:
+            result = await process_command_async(ctx, egress, _notify_cmd, chat_id, parsed.get("sender_id", ""), db, account, msg_id=msg_id, sender_open_id=parsed.get("sender_open_id", ""), card_value=parsed.get("_card_value") or None, action_token=parsed.get("_action_token", ""), channel_type=channel_type, chat_type=str(parsed.get("chat_type", "") or ""))
+            if result:
+                await egress.reply_text(ctx, msg_id, result)
+            return
+
         if text.strip().isdigit():
             pending = _get_pending_selection(chat_id)
             if pending:
@@ -1466,14 +1599,9 @@ async def process_chat_async(ctx: "BotContext", egress: "HandlerEgress", parsed:
         source = _provider
         repository = _repo or from_repo_key(repo_key)
 
-        # 受理确认收敛（2026-10-18）：移除独立「⏳」气泡，仅由 _process_chat_inner_async 的
-        # add_reaction("OK") 表情作为唯一受理反馈——避免 ⏳ 气泡 + OK 表情双冗余、且 ⏳ 终态后残留。
 
         sess, history, oc_sid, cc_sid, is_new = get_or_create_session(repo_key, source, repository)
 
-        # 同仓库串行锁——仅 direct 模式（本机 opencode 子进程）需要，避免 cwd/session 冲突。
-        # 远端入队模式任务在 worker 上执行，不共享本机资源，无需阻塞同仓库后续消息。
-        # （2026-08-16 死锁修复的 asyncio.Lock 保留，但范围缩小到 direct 分支）
         lock = _acquire_repo_lock(repo_key)
         await _process_chat_inner_async(ctx, egress, parsed, text, repo_key, repository,
                                         msg_id, chat_id, sess, history, oc_sid, cc_sid, is_new,
@@ -1530,7 +1658,6 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
                 nick_name = ""
                 gitcode_nickname = ""
                 if _chat_is_feishu:
-                    # S99/D74：飞书 open_id 反查收敛 channel_directory
                     from src.domains.runtime.im.channel_directory import reverse_lookup_by_open_id as _rlo
                     row = _rlo(open_id)
                     if row["user_id"] is not None:
@@ -1538,15 +1665,12 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
                         nick_name = row["feishu_name"]
                         gitcode_nickname = row["gitcode_nickname"]
                 else:
-                    # 非飞书渠道：仅按发送者身份映射解析用户，不回退安装 owner——
-                    # 多用户渠道下未绑定的私聊者不能被误认成 bot owner（Issue #3475）
                     _info_uid = _sender_identity_uid(ctx.app_id, sender_id or open_id)
                     if _info_uid:
                         from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
                         _info_acc = get_grape_account_by_id(_info_uid) or {}
                         gitcode_login = _info_acc.get("username") or None
                         gitcode_nickname = _info_acc.get("nickname") or ""
-                # 昵称 DB 为空 → 用平台用户 id 调当前渠道 API 兜底
                 if not nick_name and open_id:
                     try:
                         nick_name = await egress.get_user_name(ctx, open_id, user_id_type="open_id") or ""
@@ -1563,16 +1687,9 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
 
         skills = ["chat"]
 
-        # 获取 IM 用户 token（chat_conversations 持久化，幂等创建）
-        # im_channel_id 为"当前飞书接入指针"：get_conversation_by_im 返回当前绑定的对话
-        #（可被 `/加入` 切换），飞书用户消息写入该对话的 chat_messages，Web 侧可见
-        #（feishu-web-chat-unified-design.md §3.2）。
         user_token = ""
         conv_id = ""
         user_id = 0
-        # Step 1：飞书触发的会话与 Web 对话框统一流式（feishu-chat-stream-unified-design.md）
-        # 生成 chat task_id 并写入 user 消息（task_id + generate_status=1），
-        # 使 Web ChatAgent 对话框对飞书会话同样能探测到运行中任务 → SSE 订阅（chat.js:496）。
         chat_task_id = "chat_" + uuid.uuid4().hex[:12]
         try:
             from src.kernel.session_manager import create_conversation, get_conversation_by_im, add_message
@@ -1582,12 +1699,10 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
                     from src.domains.mgmt.public import get_grape_account_by_id
                     _feishu_acc = get_grape_account_by_id(user_id)
                     if _feishu_acc and _feishu_acc.get("username"):
-                        # D37/S57：provider 由 repo_key 前缀派生（gitee 不再折叠为 gitcode）
                         from src.api.deps import get_user_token_for_repo
                         user_token = get_user_token_for_repo(repo_key, _feishu_acc["username"], user_id) or ""
                 except Exception as _te:
                     log.warning(f"[Chat:{ctx.name}] get user token for direct mode failed: {_te}")
-            # Issue #344: 不再缓存明文 token 到 chat_conversations，agent 端实时获取
             conv = get_conversation_by_im(chat_id, user_id)
             if not conv:
                 cid = create_conversation(user_id, repo_key, im_channel_id=chat_id)
@@ -1596,8 +1711,6 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
             else:
                 conv_id = conv["id"]
             if conv_id:
-                # 图片消息：把图片描述追加到用户消息里存入 DB，
-                # 这样追问时 get_messages 历史里自然包含图片描述，不依赖内存缓存。
                 if image_description:
                     add_message(conv_id, "user", text + "\n\n" + image_description,
                                 task_id=chat_task_id, generate_status=1)
@@ -1609,7 +1722,6 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
         except Exception as e:
             log.warning(f"[Chat:{ctx.name}] resolve user gitcode token failed: {e}")
 
-        # 用户 chat 配置的引擎：IM Chat 默认本机 direct；配置个人 worker 引擎则入队给该 worker
         chat_runtime_id = 0
         try:
             from src.kernel.session_manager import get_chat_config as _chat_cfg
@@ -1621,7 +1733,6 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
 
         from src.domains.runtime.engine.engine_select import resolve_local_engine, engine_name
         from src.domains.runtime.engine.descriptor import get_registry
-        # Issue #3396：chat 兜底候选必须过 chat 角色过滤（engine_capabilities 勾了 chat/all）
         _rid = chat_runtime_id or (resolve_local_engine(_uid or 0, agent_type="chat") or 0)
         _engine_name = engine_name(_rid) if _rid else ""
         _conv_sid = (conv or {}).get("runtime_session_id", "").strip()
@@ -1632,7 +1743,8 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
                                            has_valid_session=has_valid_session,
                                            user_id=str(user_id or ""))
         if image_description:
-            prompt = prompt + "\n\n" + image_description
+            from src.kernel.prompt_untrusted import sanitize_untrusted_media_analysis
+            prompt = prompt + "\n\n" + sanitize_untrusted_media_analysis(image_description)
             log.info(f"Chat prompt with image desc injected ({len(prompt)} chars total)")
         log.info(f"Chat prompt ({len(prompt)} chars, repo={repository}, engine={_engine_name}, has_session={has_valid_session})")
 
@@ -1649,30 +1761,22 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
         _feishu_error_detail = ""
         if not _rid:
             log.warning(f"[Chat:{ctx.name}] no available engine for user, task skipped")
-            # PR #2865 QA round-4 REQ-D06（用户裁定 2026-12-03）：_rid 为 None 无法区分
-            # 「引擎查询失败」与「确实无引擎」，两个成因都讲。
-            # QA round-8 O3：常量本体在 runtime 域公共层，路由与 IM 同源引用。
             from src.domains.runtime.public import CHAT_ENGINE_UNAVAILABLE_REPLY
             final_text = CHAT_ENGINE_UNAVAILABLE_REPLY
             exit_code = -1
         else:
             backend = _engine_name
             oc_sid = {"opencode": oc_sid, "cc_sid": cc_sid}.get(backend, "")
-            # 优先 conversation 会话（与 web 同源）；空则回退 repo 级
             oc_sid = _resolve_oc_sid(conv, oc_sid)
             new_oc_session_id = oc_sid
             kind = runtime_execution_kind(_rid)
-            # queue_remote 强制模式下兜底：配置引擎离线/本机直连无 claim 方 → 解析在线远端引擎
-            #（与 web chat.py §353-364 同源；handler_async 缺此兜底致飞书消息卡 queued 黑洞）
             if kind != EXEC_MODE_DIRECT:
                 from src.domains.runtime.engine.service import runtime_credential_id, _remote_runtime_ready
                 _need_fallback = False
                 _cid = runtime_credential_id(_rid)
                 if (_cid or 0) == 0:
-                    # 本机直连行（credential_id=0）在 queue_remote 下无 claim 方 = 黑洞
                     _need_fallback = True
                 elif not _remote_runtime_ready(_rid):
-                    # 远端引擎离线/心跳超时/凭据吊销 → 无人 claim = 黑洞
                     _need_fallback = True
                 if _need_fallback:
                     _orig_rid = _rid
@@ -1684,7 +1788,6 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
                         kind = runtime_execution_kind(_rid)
                         log.info(f"[Chat:{ctx.name}] engine fallback: {_orig_rid}->{_rid} (original offline/local-direct)")
                     else:
-                        # 按名找的引擎仍为本机直连 → 扫描在线远端 worker 引擎兜底
                         _found = 0
                         with db_lock:
                             _c = db.cursor()
@@ -1702,7 +1805,6 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
                         else:
                             log.warning(f"[Chat:{ctx.name}] engine fallback failed: no online remote engine for backend={backend}")
             if kind != EXEC_MODE_DIRECT:
-                # 入队 + 轮询：任务由远端 RuntimeAgent claim 执行（见 multi-runtime-instance-design）
                 import json as _json
                 from src.domains.runtime.engine.service import enqueue_task, wait_task_terminal
                 runtime_id = _rid
@@ -1721,14 +1823,10 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
                         runtime_session_id=oc_sid,
                         event_type="chat",
                         account=exec_account, user_id=uid,
-                        # 会话凭据（chat_session_env.py，与 direct/Web 同语义）+ IM 上下文一并下发；
-                        # enqueue_task 内部会再以 task_id 为 session_key 补签/覆盖 GRAPE_SESSION_TOKEN
                         env_extra={**chat_session_env_extra(
                                        uid, conv_id or "", repo_key or "", runtime_id=_rid,
                                        issue_number=(conv or {}).get("issue_number") or ""),
                                    "IM_CHAT_ID": chat_id,
-                                   # Issue #1577：与 Web chat 同源注入两项服务基址，
-                                   # 否则远端 IM chat worker 业务命令落默认 base_url 不可用。
                                    **resolve_task_server_env(runtime_id)},
                         pool_agent_type="chat",
                     )
@@ -1747,15 +1845,8 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
                     final_text = ""
                     exit_code = -1
             else:
-                # direct 模式（本机 opencode 子进程）——持有 repo_lock 防止 cwd/session 冲突
-                # feishu-chat-stream-unified-design.md Step 2/3：
-                # 保持 handler 原生 async 迭代（同步等终态回复飞书），同时
-                # ① 每事件 publish 进 ChatTask 缓冲 → Web 对话框 SSE 可见（ChatTaskManager.register_idle）
-                # ② text/步骤 事件节流 update_message → 飞书端「打字机」动态卡片
                 from src.api.chat_task_manager import ChatTaskManager as _CTM
                 _CTM.register_idle(chat_task_id, conv_id or "", user_id, "")
-                # Step 3 动态卡片默认关闭：不发送占位卡（_first_msg_id 留空 → 下方增量段自然跳过），
-                # 正式回复只经终态 send_card_to_chat 落一条；env FEISHU_CHAT_DYNAMIC_CARD=1 临时恢复。
                 _first_msg_id = ""
                 if _feishu_dynamic_card_enabled():
                     _first_msg_id = (await egress.send_card_to_user(
@@ -1766,14 +1857,10 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
                 _stream_final = ""
                 _stream_exit = -1
                 _direct_acked = False
-                # 会话凭据注入（feishu-task-chat-direct-session-token-injection-design.md）：
-                # 任务会话（真实仓库）与 Web chat 同语义签发 tk_ → GRAPE_SESSION_TOKEN + GRAPE_CLI_MODE=WORKER，
-                # 否则 agent 无会话凭据，`grape issues comment` 回写 Issue 会失败（生产事故 Issue #6）。
                 _direct_env = chat_session_env_extra(
                     user_id, conv_id or "", repo_key or "", runtime_id=_rid,
                     issue_number=(conv or {}).get("issue_number") or "")
                 _direct_env["IM_CHAT_ID"] = chat_id
-                # 用量采集（合并保留双方功能）：审计 2026-10-17 起 IM 直连也要记 token（P2-1 口径 B）
                 from src.domains.insight.public import master_run, new_run_id
                 _mu = master_run("im", new_run_id("im"), engine=backend, cwd=wsd,
                                 session_id=oc_sid,
@@ -1788,10 +1875,9 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
                         async for event_type, data in consume_stream_async(prompt, wsd, oc_sid, "chat",
                                                                            backend_name=backend, account=exec_account,
                                                                            user_token=user_token, user_id=user_id,
-                                                                           agent_name="Chat Agent",
+                                                                           agent_name=agent_display_name("chat"),
                                                                            agent_label=f"[Agent:chat|repo:{repository}]",
                                                                            env_extra=_direct_env):
-                            # 同步写回 ChatTask（缓冲重放 + 订阅者实时，线程安全）
                             _mu.feed(event_type, data)
                             try:
                                 if event_type == "done":
@@ -1814,7 +1900,6 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
                                     _CTM.publish(chat_task_id, event_type, data)
                             except Exception as _ce:
                                 log.warning(f"[Chat:{ctx.name}] publish chat task event failed: {_ce}")
-                            # 飞书动态卡片（Step 3）：text/步骤 累积，节流更新同一条卡片
                             if _first_msg_id and not _direct_acked and not _inline_capped:
                                 _seg = ""
                                 if event_type == "text":
@@ -1822,7 +1907,6 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
                                 elif event_type in ("step_start", "step_finish", "reasoning"):
                                     _seg = data if isinstance(data, str) else (data.get("text", "") if isinstance(data, dict) else str(data))
                                 if _seg:
-                                    # 步骤行前加标记（与 Web 端 chat.js:810-815 同口径）
                                     if event_type == "step_start":
                                         _seg = "▸ " + _seg
                                     elif event_type == "step_finish":
@@ -1831,7 +1915,6 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
                                 _now = time.monotonic()
                                 if _inline_buf and (_now - _step_last_update >= _UPDATE_MIN_INTERVAL
                                                     or len(_inline_buf) >= _MAX_INLINE_LEN):
-                                    # 节流刷新同一条卡片；达上限截断后不再增量（终态由 send_card_to_chat 落）
                                     try:
                                         _ok = await egress.update_message(
                                             ctx, _first_msg_id, _inline_buf[:_MAX_INLINE_LEN])
@@ -1841,7 +1924,6 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
                                         log.warning(f"[Chat:{ctx.name}] update_message failed: {_ue}")
                                     if len(_inline_buf) >= _MAX_INLINE_LEN:
                                         _inline_capped = True
-                            # done：写回终态
                             if event_type == "done":
                                 final_text = _stream_final
                                 exit_code = _stream_exit
@@ -1858,7 +1940,6 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
                     except Exception:
                         pass
                 finally:
-                    # 用量收尾：**已释放并发额度**（拿回复不占坑），异常路径也不漏
                     _mu.finish(session_id=new_oc_session_id)
 
         record = {
@@ -1873,7 +1954,6 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
         }
         history.append(record)
         update_session(sess, history, "idle", new_oc_session_id, backend)
-        # 写回 conversation.runtime_session_id（与 web 同源，保证飞书/web 复用同一 opencode 会话）
         if conv_id and new_oc_session_id:
             try:
                 update_conversation(conv_id, runtime_session_id=new_oc_session_id)
@@ -1899,10 +1979,6 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
             log.info("Agent decided to SKIP (no reply needed)")
         elif output:
             await egress.send_card_to_chat(ctx, chat_id, output[:_MAX_REPLY_CHARS], fallback_open_id=open_id)
-            # 共享消息存储：agent 答复回写当前 conversation，Web Chat Agent 页可见
-            #（feishu-web-chat-unified-design.md §3.2）
-            # Step 1：带 chat_task_id + 终态 generate_status（2=成功 / 3=失败），
-            # 使 Web 对话框 `chat_task_stream` DB 兜底能定位到该飞书会话的终态回复（chat.py:1703）。
             if conv_id:
                 try:
                     from src.kernel.session_manager import add_message
@@ -1953,12 +2029,12 @@ def _bind_target_allowed(uid, repo_key: str) -> bool:
             if _rk and to_repo_key(_rk) == _want:
                 return True
         return False
-    except Exception as e:  # noqa: BLE001 - 校验失败按拒绝处理，不放开任意绑定
+    except Exception as e:
         log.warning(f"Feishu: bind target validation failed repo={repo_key} uid={uid}: {e}")
         return False
 
 def _bind_rejected_card(repo_key: str, unknown_user: bool = False) -> Card:
-    _hint = ("没识别到你的平台身份：先在 Chat Agent 页把这个飞书机器人关联到你的平台账号，"
+    _hint = (f"没识别到你的平台身份：先在 {agent_display_name('chat')} 页把这个飞书机器人关联到你的平台账号，"
              "再回来发 `/repo`。"
              if unknown_user else
              "发送 `/repo` 从已托管仓库里选一个。")
@@ -1980,14 +2056,6 @@ def _no_repo_card() -> Card:
         actions=(Action(id="repo", label="📁 选择仓库"), Action(id="help", label="❓ 帮助")),
     )
 
-"""异步飞书消息处理 — 支持 BotContext 隔离的多Bot消息分发
-
-核心改造:
-  - process_chat_async: 接收 (BotContext, parsed) 替代全局函数调用
-  - 所有飞书API调用通过 ctx + egress 实例方法，按Bot身份隔离
-  - 纯逻辑（bind/clean 意图、repo 解析、用户归属）内联本模块，无同步 HTTP；
-    IO 型命令（/bind、/refresh 的群成员↔协作者映射同步）走 await egress 异步方法。
-"""
 
 if TYPE_CHECKING:
     from src.domains.runtime.im.feishu_async import BotContext, FeishuAsync

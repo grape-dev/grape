@@ -1,9 +1,3 @@
-"""Issue #6233：A2A 入口把 context 点名目标技能随 a2a_event / 任务书下发。
-
-本用例覆盖入口接线（选择层本身由 test_issue_6233_a2a_skill_selection 覆盖）：
-点名技能时，a2a_event payload 携带 skill_name / skill_id / skill_origin，
-且 `run_a2a_dispatch` 收到目标 skill（而非场景节点 bound 技能）。
-"""
 import json
 import os
 from unittest.mock import patch
@@ -70,7 +64,7 @@ def _post(body):
         patch("src.domains.runtime.routes.webhook._a2a_repo_fallback_check",
               return_value="ok"),
         patch("src.domains.runtime.routes.webhook._a2a_register_repo"),
-        patch("src.api.pipeline_config.get_pipeline_config",
+        patch("src.domains.mgmt.pipeline_config.get_pipeline_config",
               return_value={"display_name": "Default",
                             "nodes": [{"id": "coding", "tag": "coding",
                                        "skill": "flywheel-review"}]}),
@@ -116,12 +110,10 @@ def test_context_named_skill_carried_in_event_and_task_book():
     assert payload["skill_origin"] == "context_named"
     assert captured["evt"]["_skill_origin"] == "context_named"
     assert captured["evt"]["_env_extra"]["GRAPE_SKILL_ORIGIN"] == "context_named"
-    # 任务书（派发参数）使用点名技能，而非场景节点绑定的 flywheel-review。
     assert captured["kwargs"]["skill_name"] == "flywheel-gate"
     assert captured["kwargs"]["skill_id"] == 77
 
 def test_cross_pipeline_handoff_carries_context_named_skill():
-    # 跨流水线交办路径同样使用 context 点名技能，不退回目标节点 bound 技能。
     from src.domains.runtime.routes import webhook
 
     target = {"skill_name": "flywheel-gate", "skill_id": 77,
@@ -137,7 +129,7 @@ def test_cross_pipeline_handoff_carries_context_named_skill():
     patches = [
         patch("src.domains.runtime.engine.a2a_skill_selection.select_target_skill",
               return_value=target),
-        patch("src.api.pipeline_config.get_pipeline_config",
+        patch("src.domains.mgmt.pipeline_config.get_pipeline_config",
               return_value={"display_name": "Vod",
                             "nodes": [{"id": "vod", "tag": "vod",
                                        "skill": "flywheel-review"}]}),
@@ -152,7 +144,7 @@ def test_cross_pipeline_handoff_carries_context_named_skill():
         patch.object(webhook, "_refresh_issue_scene_after_handoff",
                      return_value="target-scene"),
         patch("src.api.session_store._sync_issue_fields"),
-        patch("src.api.event_store.append_event", return_value=1),
+        patch("src.domains.runtime.event_store.append_event", return_value=1),
         patch.object(webhook, "_dispatch_handoff_a2a", side_effect=_fake_handoff),
     ]
     for _p in patches:
@@ -175,7 +167,7 @@ def test_cross_pipeline_handoff_carries_context_named_skill():
 
 
 def test_resolve_continuation_target_uses_context_named_skill():
-    from src.api import a2a_dispatch
+    from src.domains.runtime import a2a_dispatch
 
     target = {"skill_name": "flywheel-gate", "skill_id": 77,
               "skill_path": "flywheel-gate", "origin": "context_named",
@@ -187,7 +179,7 @@ def test_resolve_continuation_target_uses_context_named_skill():
               return_value={"owner_agent": "coding", "stage": "coding"}),
         patch("src.api.session_store.get_issue_scene",
               return_value=("default", 0)),
-        patch("src.api.pipeline_config.get_node_by_tag",
+        patch("src.domains.mgmt.pipeline_config.get_node_by_tag",
               return_value={"id": "coding", "skill": "flywheel-review"}),
     ]
     for _p in patches:

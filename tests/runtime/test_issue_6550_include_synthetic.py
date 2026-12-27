@@ -1,13 +1,3 @@
-# -*- coding: utf-8 -*-
-"""Issue #6550：issues list 默认过滤合成订阅卡，显式 include_synthetic 返回并标记。
-
-覆盖：
-1. 默认（include_synthetic=0）不含 is_synthetic=true 行，total 与过滤后集合一致。
-2. include_synthetic=1 返回合成行，字段 is_synthetic/synthetic_kind 完整、编号为空可识别。
-3. issue_number 为 0/空的 assignee 订阅卡均按 assignee_subscription 识别。
-4. PR 订阅伪卡片（is_pr_event）不是合成卡，默认口径下保留。
-5. 分页路径 SQL 过滤生效，total/has_more 与过滤后集合一致。
-"""
 import os
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
@@ -45,14 +35,14 @@ def _mk_row(issue_number, status="active", title="t"):
 
 class TestIncludeSyntheticMocked:
     def _patch(self, monkeypatch, items, pr_items=None):
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         import src.domains.runtime.routes.issues as ri
         import src.domains.mgmt.user.org_db as orgdb
         monkeypatch.setattr(ri, "_repo_keys_of", lambda o, r: [_REPO])
         monkeypatch.setattr(ri, "_group_events_by_issue", lambda ks, numbers=None: {})
         monkeypatch.setattr(ri, "_issue_stage_map", lambda ks, numbers=None: {})
-        monkeypatch.setattr(ri, "_issue_attachments_batch", lambda ks: {})
-        monkeypatch.setattr(ri, "_query_pr_subscription_events", lambda ks: list(pr_items or []))
+        monkeypatch.setattr(ri, "_issue_attachments_batch", lambda ks, *a, **k: {})
+        monkeypatch.setattr(ri, "_query_pr_subscription_events", lambda ks, *a, **k: list(pr_items or []))
         monkeypatch.setattr(ic, "_query_tasks", lambda where, params, order_by,
                             include_user_id=False, limit=None, offset=None: list(items))
         monkeypatch.setattr(ic, "_build_assignee_filter", lambda a, clauses, params: None)
@@ -68,8 +58,6 @@ class TestIncludeSyntheticMocked:
             include_synthetic=include_synthetic, user={"id": 1, "org_id": 0})
 
     def test_default_excludes_synthetic(self, monkeypatch):
-        # 默认过滤在 SQL WHERE 完成（见 TestIncludeSyntheticDb 的分页 total 一致性用例），
-        # 路由层不再二次过滤，故 _query_tasks 只会返回 SQL 过滤后的真实行。
         items = [
             {"id": 11, "repo_key": _REPO, "issue_number": 85, "status": "active",
              "created_at": "2026-12-10 00:00:00"},
@@ -140,7 +128,7 @@ class TestIncludeSyntheticDb:
 
     def test_paged_filter_and_total_consistent(self, monkeypatch):
         import src.domains.runtime.routes.issues as ri
-        monkeypatch.setattr(ri, "_query_pr_subscription_events", lambda ks: [])
+        monkeypatch.setattr(ri, "_query_pr_subscription_events", lambda ks, *a, **k: [])
         _mk_row(101, title="real-101")
         _mk_row(102, title="real-102")
         _mk_row(0, title="synthetic-zero")

@@ -1,17 +1,3 @@
-"""Issue #3822 轨 C-1：同一 task 24h 内 `Model not found` ≥2 次 → 升级「配置故障」告警。
-
-背景：生产 24h 内 125 次真实 `Model not found`、39 个任务，同一任务被重试放大 3 倍，
-错误以 `upstream_transient` 呈现，值班按「上游抖动」放行。与 #1985（引擎永久离线熔断）
-区分：本条是「模型配置错位反复命中」，不是引擎下线。
-
-本用例锁定公开契约：
-  1. `record_model_config_error`：累计同一 task 24h 内次数（`agent_tasks.errors` 的
-     `MODEL_CONFIG_ALERT` 条目唯一条目，含 count / first_seen_at / last_seen_at / escalated）；
-  2. ≥2 次 → `escalated=True` + `log.error` 固定签名 `[MODEL_CONFIG_ALERT]`（Loki 可查）；
-  3. 24h 窗口外的旧计数不参与累计（重置为 1）；
-  4. `_do_requeue` 复位 errors 时保留计数器（跨轮次/跨 requeue 不丢）；
-  5. `retry_transient_task` 的 config_error 分支不重试但仍完成累计与升级。
-"""
 import json
 from datetime import datetime, timedelta, timezone
 

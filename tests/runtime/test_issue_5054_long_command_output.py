@@ -1,26 +1,18 @@
-"""Issue #5054：长命令 stdout/stderr 尾部回显 + 结构化结果。
-
-覆盖：
-- TaskResourceStack / tail_lines 回读尾部 N 行、exit.code、日志路径；
-- hwcloud ACP 工具结果对 openagent-go 进程快照的尾部回显与结构化字段；
-- `--no-wrap` 命令参数与 `HWCLOUD_SESSION_NO_WRAP=1` 全局开关的原样透传；
-- 非快照普通输出不被改动（向后兼容）。
-"""
 import json
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-import src.domains.runtime.engine.registry  # noqa: E402,F401
-from src.domains.runtime.agents.acp_client import _ACPSimpleClient  # noqa: E402
-from src.domains.runtime.agents.hwcloud_acp import (  # noqa: E402
+import src.domains.runtime.engine.registry
+from src.domains.runtime.agents.acp_client import _ACPSimpleClient
+from src.domains.runtime.agents.hwcloud_acp import (
     _HwcloudACPSimpleClient,
     _parse_process_snapshot,
     _output_tail_lines,
     _has_no_wrap_flag,
 )
-from src.domains.runtime.engine.resource_stack import (  # noqa: E402
+from src.domains.runtime.engine.resource_stack import (
     DEFAULT_OUTPUT_TAIL_LINES,
     TaskResourceStack,
     read_process_output,
@@ -80,9 +72,6 @@ def _update(output, command="", tool="shell", tool_call_id="t1"):
                        "params": {"sessionId": "s1", "update": u}})
 
 
-# ══════════════════════════════════════════════
-# resource_stack：尾部回读
-# ══════════════════════════════════════════════
 
 class TestTailReader:
     def test_tail_lines_returns_last_n(self, tmp_path):
@@ -140,9 +129,6 @@ class TestTailReader:
         assert r["stdout_tail"] == "y"
 
 
-# ══════════════════════════════════════════════
-# hwcloud ACP：快照解析 / 尾部回显 / 原样透传
-# ══════════════════════════════════════════════
 
 class TestParseSnapshot:
     def test_parses_banner_and_paths(self):
@@ -191,10 +177,10 @@ class TestHwcloudLongCommandEcho:
         assert meta["exit_code"] == 0
         assert meta["log_path"] == so
         assert meta["stdout_tail"].splitlines() == [f"out{i}" for i in range(26, 31)]
-        assert "out30" in results[0]
-        assert "stdout tail (last 5 lines)" in results[0]
-        assert f"[log: {so}]" in results[0]
-        assert "[exit code: 0]" in results[0]
+        assert "out30" in results[0]["text"]
+        assert "stdout tail (last 5 lines)" in results[0]["text"]
+        assert f"[log: {so}]" in results[0]["text"]
+        assert "[exit code: 0]" in results[0]["text"]
         assert client.process_results[0]["exit_code"] == 0
 
     def test_default_tail_lines_is_20(self):
@@ -218,7 +204,7 @@ class TestHwcloudLongCommandEcho:
         client.handle_line(_update(raw, command="grape git --no-wrap push origin x"))
 
         results = [c for t, c in messages if t == "tool_result"]
-        assert results == [raw]
+        assert len(results) == 1 and results[0]["text"] == raw
         finishes = [c for t, c in messages if t == "tool_finish"]
         assert "exit_code" not in finishes[0]
         assert client.process_results == []
@@ -235,14 +221,16 @@ class TestHwcloudLongCommandEcho:
             process_results=[],
         )
         client.handle_line(_update(raw, command="grape git push origin x"))
-        assert [c for t, c in messages if t == "tool_result"] == [raw]
+        results = [c for t, c in messages if t == "tool_result"]
+        assert len(results) == 1 and results[0]["text"] == raw
         assert client.process_results == []
 
     def test_plain_output_unchanged(self):
         messages = []
         client = _make_client(lambda t, c: messages.append((t, c)), process_results=[])
         client.handle_line(_update("file.txt"))
-        assert ("tool_result", "file.txt") in messages
+        assert any(t == "tool_result" and c["text"] == "file.txt"
+                   for t, c in messages)
         # 普通输出不新增结构化字段，既有 tool_finish 契约保持不变
         assert ("tool_finish", {"text": "Tool shell completed", "tool": "shell",
                                 "tool_call_id": "t1"}) in messages
@@ -255,7 +243,6 @@ class TestBackwardCompat:
 
 
 class TestRealWireProtocol:
-    """Issue #5054 复审：模拟 openagent-go 真实 dict wire（RawOutput={"result": ...}）。"""
 
     def _paths(self, tmp_path, exit_code="0"):
         so = tmp_path / "stdout.log"
@@ -276,7 +263,6 @@ class TestRealWireProtocol:
             process_output_reader=read_process_output,
             process_results=[],
         )
-        # 真协议：result 原文字符串被包在 dict 里，而非先 json.dumps 再截断。
         client.handle_line(_update({"result": snap}))
 
         finishes = [c for t, c in messages if t == "tool_finish"]
@@ -286,9 +272,9 @@ class TestRealWireProtocol:
         assert meta["exit_code"] == 0
         assert meta["log_path"] == so
         assert meta["stdout_tail"].splitlines() == [f"out{i}" for i in range(26, 31)]
-        assert "stdout tail (last 5 lines)" in results[0]
-        assert "[exit code: 0]" in results[0]
-        assert '{"result"' not in results[0]
+        assert "stdout tail (last 5 lines)" in results[0]["text"]
+        assert "[exit code: 0]" in results[0]["text"]
+        assert '{"result"' not in results[0]["text"]
         assert client.process_results[0]["exit_code"] == 0
 
     def test_single_command_no_wrap_uses_tool_call_cache(self, tmp_path):
@@ -310,10 +296,10 @@ class TestRealWireProtocol:
         }
         client.handle_line(json.dumps({"jsonrpc": "2.0", "method": "session/update",
                                        "params": {"sessionId": "s1", "update": pending}}))
-        # completed update 不带 rawInput（openagent-go 真实行为）
         client.handle_line(_update(raw, command="", tool_call_id="t-nowrap"))
 
-        assert [c for t, c in messages if t == "tool_result"] == [raw]
+        results = [c for t, c in messages if t == "tool_result"]
+        assert len(results) == 1 and results[0]["text"] == raw
         assert client.process_results == []
 
     def test_duplicate_completed_update_deduped_by_tool_call_id(self, tmp_path):
@@ -343,6 +329,11 @@ class _RedactionBackend:
 
     def stream_execute(self, prompt, cwd, session_id="", env=None,
                        max_exec_seconds=600, agent_label=""):
+        yield ("tool_result", {
+            "text": f"tool output {self.token}",
+            "tool": f"shell-{self.token}",
+            "tool_call_id": "t1",
+        })
         yield ("tool_finish", {
             "text": f"Tool shell completed {self.token}",
             "tool": "shell",
@@ -386,6 +377,11 @@ class TestExecutorRedaction:
         for etype, data in events:
             by_type.setdefault(etype, []).append(data)
 
+        result = by_type["tool_result"][0]
+        assert isinstance(result, dict)
+        assert token not in result["text"] and "[REDACTED]" in result["text"]
+        assert token not in result["tool"] and "[REDACTED]" in result["tool"]
+        assert result["tool_call_id"] == "t1"
         finish = by_type["tool_finish"][0]
         assert token not in finish["stdout_tail"]
         assert token not in finish["stderr_tail"]

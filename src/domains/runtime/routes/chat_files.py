@@ -1,16 +1,5 @@
-"""Issue #5214：chat 通用文件附件（至少 .xlsx）——路由子模块。
-
-与 image/video 同款 base64 随消息模式，服务端落存储 + 解析注入 prompt。
-
-MR !3138 第 1 轮线上清单整改（A5/A8/A9/C1）：
-- A5（BLOCKED）：附件写入/读回统一走 StorageBackend（OBS 优先，本地 LocalStorage
-  仅显式降级），消息 marker 与 saved 记录存对象 key，不再绑本地磁盘路径。
-- A8（Medium）：从 routes/chat.py 的 ~230 行附件特性拆出本模块，chat.py 只留挂接。
-- A9（BLOCKED）：serve 端点补 get_current_user_or_api_key 鉴权 + 会话归属校验。
-- C1（Medium）：应用层 AES-GCM-256 静态加密（key 来自 GRAPE_CHAT_FILE_ENC_KEY，
-  未配置时在存储根生成 .enc_key（0600），多实例 OBS 部署必须显式配置 env key）。
-"""
 import base64
+import hashlib
 import json
 import os
 import re
@@ -25,15 +14,11 @@ from src.kernel.config import log
 
 router = APIRouter(tags=["chat"])
 
-# ── B2 数值占位（MR !3138 第 1 轮，同前几轮配方；docs/issue-5214/pending-values.md）──
-# <undecided: 需要真实附件体积/数量分布实测定界；5MB/5 为临时工作值>
 CHAT_FILE_MAX_BYTES = int(os.environ.get("GRAPE_CHAT_FILE_MAX_BYTES") or 5 * 1024 * 1024)
 CHAT_FILE_MAX_COUNT = int(os.environ.get("GRAPE_CHAT_FILE_MAX_COUNT") or 5)
-# <undecided: 需要 xlsx 解析耗时/输出 token 占用实测定界；200/30/8000 为临时工作值>
 CHAT_XLSX_MAX_ROWS = int(os.environ.get("GRAPE_CHAT_XLSX_MAX_ROWS") or 200)
 CHAT_XLSX_MAX_COLS = int(os.environ.get("GRAPE_CHAT_XLSX_MAX_COLS") or 30)
 CHAT_TEXT_MAX_CHARS = int(os.environ.get("GRAPE_CHAT_TEXT_MAX_CHARS") or 8000)
-# <undecided: 需要附件变更频率实测定界；86400 为临时工作值>
 CHAT_FILE_CACHE_MAX_AGE = int(os.environ.get("GRAPE_CHAT_FILE_CACHE_MAX_AGE") or 86400)
 
 CHAT_FILE_ALLOWED_EXTS = (".xlsx", ".xlsm", ".csv", ".txt", ".md", ".json")
@@ -62,12 +47,6 @@ CHAT_FILE_STORAGE_DIR = os.path.abspath(
 
 
 def get_chat_file_storage():
-    """chat 附件统一存储入口：OBS 已配置 → ObsStorage；否则显式降级 LocalStorage。
-
-    与 get_skill_storage 同构（不缓存单例，便于测试/运行时切换后端）；
-    本地 LocalStorage 仅为单机显式降级路径——多实例部署应配置 OBS。
-    返回值恒非 None（LocalStorage 兜底），调用方无需判空走旧路径。
-    """
     from src.domains.runtime.storage import get_storage
     from src.domains.runtime.storage.local import LocalStorage
     base = get_storage()
@@ -78,7 +57,6 @@ def get_chat_file_storage():
 
 
 def chat_file_key(conv_id: str, filename: str) -> str:
-    """对象 key 唯一入口：chat_files/{conv_id}/{filename}（两段均已白名单校验）。"""
     return f"chat_files/{conv_id}/{filename}"
 
 
@@ -86,84 +64,212 @@ def chat_file_key(conv_id: str, filename: str) -> str:
 _ENC_MAGIC = b"ENC1"
 _ENC_LOCK = threading.Lock()
 _enc_key = None
+_enc_key_state = "unset"
+_enc_key_reason = ""
+_enc_key_error = None
+_enc_selfcheck_logged = False
+_enc_reject_logged = False
+_ENC_KEY_ENV = "GRAPE_CHAT_FILE_ENC_KEY"
+_ENC_KEY_INVALID_REASONS = ("decode_failed", "illegal_char", "length_mismatch")
+
+
+def _enc_generation_command() -> str:
+    return "python3 -c \"import os,base64;print(base64.b64encode(os.urandom(32)).decode())\""
+
+
+def _enc_key_fingerprint(key: bytes) -> str:
+    return hashlib.sha256(key).hexdigest()[:8]
+
+
+def _enc_key_guidance(reason: str) -> str:
+    return (
+        f"chat file encryption key issue ({reason}): set {_ENC_KEY_ENV} in `/etc/grape/grape.env` "
+        "(file mode 0600) to 64 hex characters or standard base64 of 32 bytes "
+        "(urlsafe base64 containing '-' or '_' is rejected). Generate with: "
+        + _enc_generation_command()
+        + ". All processes (mgmt/worker/legacy) and all instances sharing OBS storage must use the same key; "
+        "configuration changes take effect after restart. "
+        f"MissingEnv={_ENC_KEY_ENV}"
+    )
+
+
+def _parse_enc_key(raw: str) -> tuple[bytes | None, str]:
+    if "-" in raw or "_" in raw:
+        return None, "illegal_char"
+    if len(raw) == 64:
+        try:
+            key = bytes.fromhex(raw)
+        except ValueError:
+            try:
+                decoded = base64.b64decode(raw, validate=True)
+            except Exception:
+                return None, "decode_failed"
+            return None, f"length_mismatch:{len(decoded)}"
+        if len(key) != 32:
+            return None, f"length_mismatch:{len(key)}"
+        return key, ""
+    try:
+        key = base64.b64decode(raw, validate=True)
+    except Exception:
+        return None, "decode_failed"
+    if len(key) != 32:
+        return None, f"length_mismatch:{len(key)}"
+    return key, ""
+
+
+def _ensure_enc_key_loaded() -> str:
+    global _enc_key, _enc_key_state, _enc_key_reason, _enc_key_error
+    if _enc_key_state != "unset":
+        return _enc_key_state
+    with _ENC_LOCK:
+        if _enc_key_state != "unset":
+            return _enc_key_state
+        raw = (os.environ.get(_ENC_KEY_ENV) or "").strip()
+        if raw:
+            key, reason = _parse_enc_key(raw)
+            if key is None:
+                _enc_key = None
+                _enc_key_state = "invalid"
+                _enc_key_reason = reason
+                _enc_key_error = None
+                return _enc_key_state
+            _enc_key = key
+            _enc_key_state = "ok"
+            _enc_key_reason = ""
+            _enc_key_error = None
+            return _enc_key_state
+        try:
+            from src.domains.runtime.storage import get_storage as _get_obs
+            obs_backend = _get_obs() is not None
+        except Exception as e:
+            err = EncryptionUnavailable(
+                f"chat file storage probe failed: {e}",
+                missing_env=_ENC_KEY_ENV,
+                reason="storage_probe_failed")
+            _enc_key = None
+            _enc_key_state = "invalid"
+            _enc_key_reason = err.reason
+            _enc_key_error = err
+            raise err from e
+        if obs_backend:
+            _enc_key = None
+            _enc_key_state = "missing"
+            _enc_key_reason = "env_missing"
+            _enc_key_error = None
+            return _enc_key_state
+        key_path = os.path.join(CHAT_FILE_STORAGE_DIR, ".enc_key")
+        key = None
+        try:
+            os.makedirs(CHAT_FILE_STORAGE_DIR, exist_ok=True)
+            try:
+                with open(key_path, "rb") as f:
+                    key = f.read()
+            except FileNotFoundError:
+                key = None
+            if key is not None and len(key) != 32:
+                raise EncryptionUnavailable(
+                    f"chat file local .enc_key corrupt (length={len(key)}, expect 32); "
+                    f"fix or remove the file, or set {_ENC_KEY_ENV}",
+                    missing_env=_ENC_KEY_ENV,
+                    reason="local_key_corrupt")
+            if key is None:
+                import secrets as _secrets
+                key = _secrets.token_bytes(32)
+                with open(key_path, "wb") as f:
+                    f.write(key)
+                os.chmod(key_path, 0o600)
+                log.info("chat file encryption: generated local .enc_key "
+                         f"(set {_ENC_KEY_ENV} for multi-instance deployments)")
+        except EncryptionUnavailable as e:
+            _enc_key = None
+            _enc_key_state = "invalid"
+            _enc_key_reason = e.reason or "local_key_corrupt"
+            _enc_key_error = e
+            raise
+        except OSError as e:
+            err = EncryptionUnavailable(
+                f"chat file enc key persist failed: {e}",
+                missing_env=_ENC_KEY_ENV,
+                reason="local_key_persist_failed")
+            _enc_key = None
+            _enc_key_state = "invalid"
+            _enc_key_reason = err.reason
+            _enc_key_error = err
+            raise err from e
+        _enc_key = key
+        _enc_key_state = "ok"
+        _enc_key_reason = ""
+        _enc_key_error = None
+        return _enc_key_state
 
 
 def _load_enc_key() -> bytes | None:
-    """加密 key 解析：env GRAPE_CHAT_FILE_ENC_KEY（hex/base64，32 字节）优先；
-    未配置时本地降级先回读存储根已有 .enc_key（重启不换 key），不存在才生成
-    并落盘（0600，仅本地单机语义）；OBS 分支提前返回、不读写本地 key 文件。
+    state = _ensure_enc_key_loaded()
+    if state == "ok":
+        return _enc_key
+    if _enc_key_error is not None:
+        raise _enc_key_error
+    return None
 
-    多实例/OBS 部署必须显式设置 env key（实例间共享同一 key 才能互读）。
-    <undecided: 需要密钥轮换/托管方案（KMS）决策，见 docs/issue-5214/pending-values.md>
-    """
-    global _enc_key
-    if _enc_key is not None:
-        return _enc_key
-    with _ENC_LOCK:
-        if _enc_key is not None:
-            return _enc_key
-        raw = (os.environ.get("GRAPE_CHAT_FILE_ENC_KEY") or "").strip()
-        if raw:
-            try:
-                if len(raw) == 64:
-                    key = bytes.fromhex(raw)
-                else:
-                    key = base64.b64decode(raw)
-                if len(key) != 32:
-                    log.warning("chat file enc key must be 32 bytes, got %d; encryption disabled" % len(key))
-                    key = None
-            except Exception as e:
-                log.warning(f"chat file enc key parse failed, encryption disabled: {e}")
-                key = None
-        else:
+
+def chat_file_enc_status() -> str:
+    if _enc_key_state != "unset":
+        return _enc_key_state
+    try:
+        if not (os.environ.get(_ENC_KEY_ENV) or "").strip():
             from src.domains.runtime.storage import get_storage as _get_obs
-            if _get_obs() is not None:
-                log.error("chat file encryption: GRAPE_CHAT_FILE_ENC_KEY required with "
-                          "OBS-backed storage; refusing unencrypted writes")
-                _enc_key = None
-                return _enc_key
-            # C1 第 4 轮：本地降级先**回读**已有 .enc_key（重启后进程内缓存丢失，
-            # 仍能用同一把 key 解密旧附件）；不存在才生成新 key 并落盘（0600）。
-            key_path = os.path.join(CHAT_FILE_STORAGE_DIR, ".enc_key")
-            key = None
-            try:
-                os.makedirs(CHAT_FILE_STORAGE_DIR, exist_ok=True)
-                try:
-                    with open(key_path, "rb") as f:
-                        key = f.read()
-                except FileNotFoundError:
-                    key = None
-                if key is not None and len(key) != 32:
-                    raise EncryptionUnavailable(
-                        f"chat file local .enc_key corrupt (length={len(key)}, expect 32); "
-                        "fix or remove the file, or set GRAPE_CHAT_FILE_ENC_KEY")
-                if key is None:
-                    import secrets as _secrets
-                    key = _secrets.token_bytes(32)
-                    with open(key_path, "wb") as f:
-                        f.write(key)
-                    os.chmod(key_path, 0o600)
-                    log.info("chat file encryption: generated local .enc_key "
-                             "(set GRAPE_CHAT_FILE_ENC_KEY for multi-instance deployments)")
-            except EncryptionUnavailable:
-                raise
-            except OSError as e:
-                raise EncryptionUnavailable(
-                    f"chat file enc key persist failed: {e}") from e
-        _enc_key = key
-        return _enc_key
+            if _get_obs() is None:
+                key_path = os.path.join(CHAT_FILE_STORAGE_DIR, ".enc_key")
+                if not os.path.exists(key_path):
+                    return "ok"
+        return _ensure_enc_key_loaded()
+    except EncryptionUnavailable:
+        return "invalid"
+    except Exception:
+        return "invalid"
+
+
+def chat_file_enc_selfcheck() -> str:
+    global _enc_selfcheck_logged
+    try:
+        state = _ensure_enc_key_loaded()
+        reason = _enc_key_reason
+    except EncryptionUnavailable as e:
+        state = "invalid"
+        reason = e.reason or "local_key_corrupt"
+    except Exception as e:
+        state = "invalid"
+        reason = f"selfcheck_failed:{e}"
+    if state == "ok":
+        if not _enc_selfcheck_logged:
+            _enc_selfcheck_logged = True
+            log.info("chat file encryption selfcheck: ok fingerprint=sha256:%s",
+                     _enc_key_fingerprint(_enc_key))
+        return "ok"
+    if not _enc_selfcheck_logged:
+        _enc_selfcheck_logged = True
+        log.warning("%s", _enc_key_guidance(reason or state))
+    return state
 
 
 def reset_chat_file_enc_key() -> None:
-    """测试用：重置加密 key 缓存。"""
-    global _enc_key
+    global _enc_key, _enc_key_state, _enc_key_reason, _enc_key_error, _enc_selfcheck_logged, _enc_reject_logged
     _enc_key = None
+    _enc_key_state = "unset"
+    _enc_key_reason = ""
+    _enc_key_error = None
+    _enc_selfcheck_logged = False
+    _enc_reject_logged = False
 
 
 def _encrypt_bytes(data: bytes) -> bytes:
     key = _load_enc_key()
     if key is None:
-        raise EncryptionUnavailable("chat file encryption key unavailable; set GRAPE_CHAT_FILE_ENC_KEY")
+        reason = _enc_key_reason or _enc_key_state
+        raise EncryptionUnavailable(
+            _enc_key_guidance(reason),
+            missing_env=_ENC_KEY_ENV,
+            reason=reason)
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     nonce = os.urandom(12)
     ct = AESGCM(key).encrypt(nonce, data, None)
@@ -182,15 +288,17 @@ def _decrypt_bytes(blob: bytes) -> bytes:
 
 
 class StorageReadError(RuntimeError):
-    """存储读回失败（加密损坏/上游故障），映射 502。"""
+    pass
 
 
 class EncryptionUnavailable(RuntimeError):
-    """加密密钥不可用（写入侧显式失败，禁止静默明文落盘）。"""
+    def __init__(self, message: str, missing_env: str = "", reason: str = ""):
+        super().__init__(message)
+        self.missing_env = missing_env
+        self.reason = reason
 
 
 def _safe_chat_file_name(name: str, ext: str) -> str:
-    """文件展示名净化：只保留 basename 的可读字符，扩展名由白名单单独校验。"""
     base = str(name or "").replace("\\", "/").rsplit("/", 1)[-1]
     stem = base[:-len(ext)] if base.lower().endswith(ext) else base
     stem = re.sub(r"[^A-Za-z0-9_\-\u4e00-\u9fff ]", "_", stem).strip()[:60]
@@ -198,11 +306,6 @@ def _safe_chat_file_name(name: str, ext: str) -> str:
 
 
 def _parse_chat_file_items(file_data: str) -> list:
-    """解析 file_data（JSON 数组/对象）→ [{name, ext, raw(bytes), error}]。
-
-    单条超限 / 不支持类型 / base64 解码失败都在条目上给出 error，由调用方
-    转成结构化提示，不静默丢弃整批。
-    """
     if not file_data:
         return []
     try:
@@ -255,7 +358,7 @@ def _parse_chat_file_items(file_data: str) -> list:
 
 
 def _save_chat_files(file_data: str, conv_id: str) -> list:
-    """保存合法文件到存储抽象（对象 key = chat_files/{conv_id}/{fname}），返回 [{name, ext, url, key}]。"""
+    global _enc_reject_logged
     if not file_data or not _RE_CONV_ID.match(conv_id or ""):
         return []
     storage = get_chat_file_storage()
@@ -272,6 +375,23 @@ def _save_chat_files(file_data: str, conv_id: str) -> list:
         key = chat_file_key(conv_id, fname)
         try:
             storage.save_bytes(key, _encrypt_bytes(rec["raw"]))
+        except EncryptionUnavailable as e:
+            reason_raw = str(e.reason or "")
+            code = ("file_encryption_key_invalid"
+                    if reason_raw.startswith(_ENC_KEY_INVALID_REASONS)
+                    else "file_encryption_unavailable")
+            missing_env = e.missing_env or _ENC_KEY_ENV
+            detail = str(e)
+            if f"MissingEnv={missing_env}" not in detail:
+                detail = f"{detail} (MissingEnv={missing_env})"
+            if not _enc_reject_logged:
+                _enc_reject_logged = True
+                log.warning(f"Chat: save file rejected key={key} code={code} {detail}")
+            saved.append({"name": rec["name"], "ext": rec["ext"],
+                          "error": {"code": code, "message": f"附件保存失败: {detail}",
+                                    "missing_env": missing_env,
+                                    "reason": e.reason or "unknown"}})
+            continue
         except Exception as e:
             log.warning(f"Chat: save file to storage failed (key={key}): {e}")
             saved.append({"name": rec["name"], "ext": rec["ext"],
@@ -286,12 +406,6 @@ def _save_chat_files(file_data: str, conv_id: str) -> list:
 
 
 def _build_file_markers(files: list) -> str:
-    """Build [chat_file:url:name] markers for message content.
-
-    A5：marker 引用稳定的读取 URL（由 conv_id+filename 可确定性地映射到对象
-    key chat_files/{conv_id}/{filename}），不携带任何本地磁盘路径；
-    saved 记录内的 ``key`` 字段即对象 key，供后续清理/审计直接消费。
-    """
     if not files:
         return ""
     parts = []
@@ -304,7 +418,6 @@ def _build_file_markers(files: list) -> str:
 
 
 def _parse_xlsx_bytes(raw: bytes) -> str:
-    """xlsx/xlsm → 纯文本摘要（sheet 名 + 单元格值），只读值、限行限列。"""
     import io as _io
     import openpyxl
     wb = openpyxl.load_workbook(_io.BytesIO(raw), read_only=True, data_only=True)
@@ -343,7 +456,6 @@ def _parse_file_bytes(name: str, ext: str, raw: bytes) -> str:
 
 
 def _understand_files(file_data: str) -> str:
-    """解析文件附件并生成 prompt 注入文本；失败返回结构化错误而非静默吞异常。"""
     items = _parse_chat_file_items(file_data)
     if not items:
         return ""
@@ -370,6 +482,8 @@ def _understand_files(file_data: str) -> str:
     result = header + "\n\n" + "\n\n".join(parts)
     if ok:
         result += "\n\n## 请基于以上文件内容回答用户问题"
+    from src.kernel.prompt_untrusted import sanitize_untrusted_media_analysis
+    result = sanitize_untrusted_media_analysis(result)
     log.info(f"Web Chat: {len(items)} file(s) processed, {ok} parsed, {len(result)} chars total")
     return result
 
@@ -383,13 +497,6 @@ def _understand_files(file_data: str) -> str:
                         "the storage abstraction (OBS first, local fallback, at-rest encrypted).")
 def serve_chat_file(conv_id: str, filename: str,
                     user: dict = Depends(get_current_user_or_api_key)):
-    """A9：附件读取端点鉴权 + 会话归属校验（同 chat.py 其余端点口径）。
-
-    - 未带凭据/凭据无效 → 401（get_current_user_or_api_key）；
-    - 会话不存在 → 404（信息隐藏，不暴露他人会话存在性）；
-    - 会话存在但不属于当前用户 → 403；
-    - A5：读回经存储抽象（read_object），OBS/本地同一路径，不再直读本地磁盘。
-    """
     from src.kernel.session_manager import get_conversation
     if not _RE_CONV_ID.match(conv_id or "") or not _RE_FILE_NAME.match(filename or ""):
         raise HTTPException(status_code=400, detail="Invalid path")

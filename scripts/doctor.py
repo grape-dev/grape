@@ -1,44 +1,23 @@
 #!/usr/bin/env python3
-"""Grape 安装环境自检脚本（preflight checker）。
-
-检查项：
-  1. Python 版本（主服务 >= 3.9，devbox sandbox >= 3.10）
-  2. 核心依赖完整性（fastapi/uvicorn/aiohttp 等）
-  3. 可选依赖状态（OBS/MySQL/飞书）
-  4. Agent CLI 是否安装（opencode/codearts）
-  5. 端口占用检查（3000/8080）
-  6. 配置文件完整性（.env / configs/*.json）
-  7. 数据库连通性（SQLite/MySQL）
-  8. .env 编码安全性（是否含非 ASCII 字符、是否有 encoding 风险）
-  9. 目录权限（data/ 可写）
- 10. 公网 IP 探测开关状态
-
-用法：
-  python scripts/doctor.py          # 全量检查（检查结果含修复建议）
-
-退出码：
-  0 = 全部通过
-  1 = 有警告（可运行但建议修复）
-  2 = 有错误（阻断启动）
-"""
 import os
 import sys
 import json
 import socket
 import platform
 import shutil
+import subprocess
 
-# 确保项目根目录在 sys.path
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _PROJECT_ROOT)
 
+from src.api.frontend_assets import BUILD_COMMAND, VUE_DIST_RELPATH
+
 
 class CheckResult:
-    """单项检查结果。"""
 
     def __init__(self, name, status, detail="", fix=""):
         self.name = name
-        self.status = status  # "ok" / "warn" / "error" / "skip"
+        self.status = status
         self.detail = detail
         self.fix = fix
 
@@ -53,7 +32,6 @@ class CheckResult:
 
 
 def _try_import(module_name):
-    """尝试导入模块，返回 (成功?, 错误信息)。"""
     try:
         __import__(module_name)
         return True, ""
@@ -64,7 +42,6 @@ def _try_import(module_name):
 
 
 def check_python_version():
-    """1. Python 版本检查（Issue #455：OSS 主线主服务要求 >= 3.10）"""
     ver = sys.version_info
     ver_str = f"{ver.major}.{ver.minor}.{ver.micro}"
 
@@ -78,7 +55,6 @@ def check_python_version():
 
 
 def check_core_deps():
-    """2. 核心依赖检查"""
     core_modules = [
         ("fastapi", "fastapi"),
         ("uvicorn", "uvicorn"),
@@ -97,13 +73,12 @@ def check_core_deps():
         return CheckResult(
             "核心依赖", "error",
             f"缺失: {', '.join(missing)}",
-            f"pip install -e '.[all]'"
+            fix
         )
     return CheckResult("核心依赖", "ok", "全部已安装")
 
 
 def check_optional_deps():
-    """3. 可选依赖检查"""
     optional = [
         ("esdk-obs-python", "obs", "OBS 对象存储"),
         ("pymysql", "pymysql", "MySQL 数据库"),
@@ -124,7 +99,6 @@ def check_optional_deps():
 
 
 def check_agent_cli():
-    """4. Agent CLI 检查"""
     clis = ["opencode", "codearts", "atomcode"]
     found = []
     missing = []
@@ -145,18 +119,16 @@ def check_agent_cli():
 
 
 def check_port(host, port):
-    """检查端口是否被占用"""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.settimeout(1)
             result = s.connect_ex((host, port))
-            return result == 0  # True = 占用
+            return result == 0
     except Exception:
         return False
 
 
 def check_ports():
-    """5. 端口占用检查"""
     ports_to_check = [
         (3000, "主 API"),
         (8080, "Webhook (生产模式)"),
@@ -176,13 +148,11 @@ def check_ports():
 
 
 def check_config_files():
-    """6. 配置文件检查"""
     config_dir = os.path.join(_PROJECT_ROOT, "configs")
     env_path = os.path.join(_PROJECT_ROOT, ".env")
 
     issues = []
 
-    # .env 文件
     if not os.path.exists(env_path):
         env_example = os.path.join(_PROJECT_ROOT, ".env.example")
         if os.path.exists(env_example):
@@ -190,14 +160,12 @@ def check_config_files():
         else:
             issues.append(".env 和 .env.example 均不存在")
     else:
-        # 检查 .env 是否可被 UTF-8 解码（Issue #452 核心）
         try:
             with open(env_path, "r", encoding="utf-8") as f:
                 f.read()
         except UnicodeDecodeError:
             issues.append(".env 文件包含非 UTF-8 字符（可能导致 GBK 环境崩溃）")
 
-    # 关键配置文件
     required_configs = ["global-bot-token.json"]
     for cfg in required_configs:
         cfg_path = os.path.join(config_dir, cfg)
@@ -208,7 +176,6 @@ def check_config_files():
             else:
                 issues.append(f"configs/{cfg} 不存在")
 
-    # db-backend.json
     db_backend = os.path.join(config_dir, "db-backend.json")
     if not os.path.exists(db_backend):
         db_example = os.path.join(config_dir, "db-backend.example.json")
@@ -225,8 +192,6 @@ def check_config_files():
 
 
 def check_database():
-    """7. 数据库连通性检查"""
-    # 读取 .env 中的数据库配置
     backend = "sqlite"
     env_path = os.path.join(_PROJECT_ROOT, ".env")
     if os.path.exists(env_path):
@@ -240,7 +205,6 @@ def check_database():
         except Exception:
             pass
 
-    # 读取 configs/db-backend.json
     db_cfg_path = os.path.join(_PROJECT_ROOT, "configs", "db-backend.json")
     if os.path.exists(db_cfg_path):
         try:
@@ -270,7 +234,6 @@ def check_database():
 
 
 def check_env_encoding():
-    """8. .env 编码安全检查（Issue #452 核心问题）"""
     env_path = os.path.join(_PROJECT_ROOT, ".env")
     if not os.path.exists(env_path):
         return CheckResult(".env 编码安全", "skip", ".env 不存在")
@@ -278,7 +241,6 @@ def check_env_encoding():
     try:
         with open(env_path, "r", encoding="utf-8") as f:
             content = f.read()
-        # 检查是否有 BOM
         if content.startswith("\ufeff"):
             return CheckResult(
                 ".env 编码安全", "warn",
@@ -295,7 +257,6 @@ def check_env_encoding():
 
 
 def check_data_dir():
-    """9. data 目录权限检查"""
     data_dir = os.path.join(_PROJECT_ROOT, "data")
     try:
         os.makedirs(data_dir, exist_ok=True)
@@ -315,9 +276,8 @@ def check_data_dir():
 
 
 def check_auto_detect_url():
-    """10. 公网 IP 探测开关检查"""
     env_path = os.path.join(_PROJECT_ROOT, ".env")
-    auto_detect = "true"  # 默认
+    auto_detect = "true"
 
     if os.path.exists(env_path):
         try:
@@ -330,7 +290,6 @@ def check_auto_detect_url():
         except Exception:
             pass
 
-    # 也检查环境变量
     auto_detect = os.environ.get("GRAPE_AUTO_DETECT_URL", auto_detect).lower()
 
     if auto_detect in ("0", "false", "no", "off"):
@@ -342,8 +301,163 @@ def check_auto_detect_url():
     )
 
 
+FRONTEND_DIST_RELPATH = ("src", "api", *VUE_DIST_RELPATH)
+FRONTEND_CONTENT_TYPES = (
+    ("assets/css/app.css", ("text/css",)),
+    ("viewjs/login-view.js", ("application/javascript", "text/javascript")),
+)
+FRONTEND_BUILD_FIX = f"{BUILD_COMMAND}（Node.js >= 18），然后重启服务"
+
+
+def _probe_static_content_type(base_url, relpath, timeout=2.0):
+    import urllib.error
+    import urllib.request
+
+    url = f"{base_url.rstrip('/')}/static-vue/{relpath}"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return True, resp.headers.get("Content-Type", "")
+    except urllib.error.HTTPError as e:
+        return True, f"HTTP {e.code}"
+    except Exception:
+        return False, ""
+
+
+def check_frontend_assets(project_root=None, base_url=None):
+    root = project_root or _PROJECT_ROOT
+    dist_dir = os.path.join(root, *FRONTEND_DIST_RELPATH)
+
+    if not os.path.isdir(dist_dir):
+        return CheckResult(
+            "前端静态产物", "warn",
+            "src/api/frontend/static-dist 缺失，/static-vue 不会挂载（CSS/JS 回落为 text/html）",
+            FRONTEND_BUILD_FIX
+        )
+
+    missing = [rel for rel, _ in FRONTEND_CONTENT_TYPES
+               if not os.path.isfile(os.path.join(dist_dir, rel))]
+    if missing:
+        return CheckResult(
+            "前端静态产物", "error",
+            f"构建产物缺件: {', '.join(missing)}",
+            "重新构建：" + FRONTEND_BUILD_FIX
+        )
+
+    base = (base_url or os.environ.get("GRAPE_DOCTOR_BASE_URL")
+            or f"http://127.0.0.1:{os.environ.get('GRAPE_PORT', '3000')}")
+    mismatches = []
+    reachable = False
+    for rel, allowed in FRONTEND_CONTENT_TYPES:
+        ok, content_type = _probe_static_content_type(base, rel)
+        reachable = reachable or ok
+        if ok and content_type.split(";")[0].strip().lower() not in allowed:
+            mismatches.append(f"{rel} -> {content_type or '<empty>'}（期望 {' / '.join(allowed)}）")
+
+    if mismatches:
+        return CheckResult(
+            "前端静态产物", "error",
+            "Content-Type 不符: " + "; ".join(mismatches),
+            "确认构建产物已生成并重启服务：" + FRONTEND_BUILD_FIX
+        )
+    if not reachable:
+        return CheckResult(
+            "前端静态产物", "skip",
+            "构建产物完整；服务未运行，启动后可用本项复检 Content-Type"
+        )
+    return CheckResult(
+        "前端静态产物", "ok",
+        "Content-Type 正确: " + ", ".join(rel for rel, _ in FRONTEND_CONTENT_TYPES)
+    )
+
+
+def _pre_push_hook_path(root):
+    try:
+        r = subprocess.run(
+            ["git", "-C", root, "rev-parse", "--git-path", "hooks"],
+            check=False, capture_output=True, text=True, timeout=5)
+    except Exception as e:
+        return (os.path.join(root, ".git", "hooks", "pre-push"),
+                f"解析 hooks 目录失败: {e.__class__.__name__}: {e}")
+    if r.returncode == 0 and r.stdout.strip():
+        hooks_dir = r.stdout.strip()
+        if not os.path.isabs(hooks_dir):
+            hooks_dir = os.path.join(root, hooks_dir)
+        return os.path.join(hooks_dir, "pre-push"), ""
+    detail = (r.stderr or r.stdout or "").strip()
+    return (os.path.join(root, ".git", "hooks", "pre-push"),
+            f"解析 hooks 目录失败（git rev-parse rc={r.returncode}）"
+            + (f": {detail}" if detail else ""))
+
+
+def _hook_template_version(hook_content):
+    prefix = "# hook-template-version:"
+    for line in hook_content.splitlines():
+        if line.startswith(prefix):
+            return line[len(prefix):].strip()
+    return ""
+
+
+def check_pre_push_hook(root=None):
+    root = root or _PROJECT_ROOT
+    try:
+        from src.domains.runtime.engine.branch_guard import (
+            HOOK_MARKER, HOOK_TEMPLATE_VERSION)
+        from src.kernel.hook_deps import HOOK_RUNTIME_MODULES
+    except Exception as e:
+        return CheckResult(
+            "pre-push 钩子", "warn",
+            f"守卫模块不可导入: src.domains.runtime.engine.branch_guard "
+            f"({e.__class__.__name__}: {e})",
+            "请重装/升级 worker 发行包（scripts/install-worker.sh）补齐守卫模块后重试"
+        )
+    hook_path, path_error = _pre_push_hook_path(root)
+    issues = []
+    if path_error:
+        issues.append(path_error)
+    if not os.path.exists(hook_path):
+        issues.append("未安装 grape 分支守卫钩子（首次建 issue worktree 时自动安装）")
+    else:
+        try:
+            if not os.access(hook_path, os.X_OK):
+                issues.append("钩子存在但不可执行（缺 +x）")
+            with open(hook_path, "r", encoding="utf-8", errors="replace") as f:
+                hook_content = f.read()
+            if HOOK_MARKER not in hook_content:
+                issues.append("pre-push 非 grape 分支守卫钩子（存在其它钩子）")
+            else:
+                version = _hook_template_version(hook_content)
+                if not version:
+                    issues.append(
+                        f"钩子缺少模板版本标记（期望 {HOOK_TEMPLATE_VERSION}）")
+                elif version != HOOK_TEMPLATE_VERSION:
+                    issues.append(
+                        f"钩子模板版本落后（当前 {version}，期望 {HOOK_TEMPLATE_VERSION}）")
+        except OSError as e:
+            issues.append(f"钩子读取失败 ({e.__class__.__name__}: {e})")
+    missing = []
+    for name in HOOK_RUNTIME_MODULES:
+        ok, err = _try_import(name)
+        if not ok:
+            missing.append(f"{name} ({err})" if err else name)
+    ok, alias_err = _try_import("src.lock")
+    if not ok:
+        missing.append("src.lock (旧钩子别名)"
+                       + (f" ({alias_err})" if alias_err else ""))
+    if missing:
+        return CheckResult(
+            "pre-push 钩子", "warn",
+            f"守卫依赖缺失: {', '.join(missing)}",
+            "请重装/升级 worker 发行包（scripts/install-worker.sh）补齐上述模块后重试"
+        )
+    if issues:
+        return CheckResult("pre-push 钩子", "warn", "; ".join(issues),
+                            "在任意 issue worktree 内执行一次 grape git push 触发钩子自愈安装")
+    return CheckResult(
+        "pre-push 钩子", "ok",
+        f"钩子可执行，模板版本 {HOOK_TEMPLATE_VERSION}，守卫依赖闭包完整")
+
+
 def run_all_checks():
-    """运行全部检查，返回 (results, exit_code)。"""
     checks = [
         check_python_version(),
         check_core_deps(),
@@ -355,6 +469,8 @@ def run_all_checks():
         check_env_encoding(),
         check_data_dir(),
         check_auto_detect_url(),
+        check_frontend_assets(),
+        check_pre_push_hook(),
     ]
 
     has_error = any(c.status == "error" for c in checks)
@@ -379,7 +495,6 @@ def main():
         print(c)
     print()
 
-    # 汇总
     ok_count = sum(1 for c in checks if c.status == "ok")
     warn_count = sum(1 for c in checks if c.status == "warn")
     error_count = sum(1 for c in checks if c.status == "error")

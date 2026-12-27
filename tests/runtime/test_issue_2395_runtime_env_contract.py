@@ -1,12 +1,3 @@
-"""Issue #2395：运行时四变量注入契约统一（各引擎路径）。
-
-覆盖：
-1. 各引擎 get_env() 不再预置 DEVOPS_EVENT_TYPE=""（空串会被误当事件类型）；
-2. executor 统一装配函数以真实 event_type 覆盖，并补齐 ACCOUNT/GRAPE_ISSUE_ID/
-   GRAPE_WORK_BRANCH（后者区分内部卡片 id 与仓库 Issue 编号）；
-3. 缺失时输出可诊断告警（仅变量名，不含敏感值）且不阻断；
-4. hermes/hwcloud/aishell ACP 与通用 CLI 路径均在 env_extra 合并后走同一装配。
-"""
 import os
 import sys
 from unittest import mock
@@ -15,7 +6,7 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.domains.runtime.agents import executor as ex  # noqa: E402
+from src.domains.runtime.agents import executor as ex
 
 CONTRACT_KEYS = ("DEVOPS_EVENT_TYPE", "ACCOUNT", "GRAPE_ISSUE_ID", "GRAPE_WORK_BRANCH")
 
@@ -81,12 +72,9 @@ class TestApplyRuntimeEnvContract:
             ex._apply_runtime_env_contract(env, event_type="issue_opened",
                                            repo_key="gitcode:o/r")
         assert env["GRAPE_WORK_BRANCH"] == "arch-weekly-11-zj"
-        # R1（PR #1460 审查）：场景回退按仓库 Issue 编号（issue_number）索引 issue 表，
-        # 不得传内部卡片 id（GRAPE_ISSUE_ID）——那是 issue 表主键，命中恒错键。
         m_wb.assert_called_once_with("gitcode:o/r", "2395")
 
     def test_work_branch_fallback_never_passes_internal_card_id(self):
-        """只有内部卡片 id、没有仓库 Issue 编号时，回退查询也不得把卡片 id 当 issue_number。"""
         env = {"GRAPE_ISSUE_ID": "13465"}
         with mock.patch("src.domains.runtime.engine.repogit._read_scene_work_branch",
                         return_value="") as m_wb:
@@ -129,12 +117,6 @@ class _FakeACP:
 
 
 class _FakeAcpShell:
-    """统一 _stream_acp 的 backend 壳：acp_backend() 钩子自报 ACP 能力。
-
-    [C1 整改] P0a A3 已把三份 _stream_*_acp 收敛为 executor._stream_acp；
-    本套件随迁——同一 backend 壳注入不同引擎的 acp 实现类，验证统一路径
-    对三引擎的 env 注入契约（DEVOPS_EVENT_TYPE 真实事件类型）。
-    """
 
     def __init__(self, acp_cls):
         self._acp_cls = acp_cls
@@ -145,11 +127,6 @@ class _FakeAcpShell:
 
 class TestEnginePathsUseUnifiedContract:
     def _run_acp(self, module_name, fn_name, patch_target):
-        """[C1] 统一路径口径：经 executor._stream_acp 以 backend 壳执行。
-
-        壳的 acp_backend() 直接返回 _FakeACP 实例（引擎实现类在统一路径下
-        可整体替换——契约面是 env 注入，不依赖真实引擎实现细节）。
-        """
         shell = _FakeAcpShell(_FakeACP)
         list(ex._stream_acp(
             "p", "/tmp", "", "a2a_event", shell,
@@ -243,11 +220,6 @@ class TestEnginePathsUseUnifiedContract:
 
 
 class TestConsumeStreamAsyncForwardsRepoKey:
-    """R2（PR #1460 审查）：async 桥接层不得丢弃 repo_key。
-
-    GRAPE_ISSUE_ID / GRAPE_WORK_BRANCH 的补齐都以 repo_key 为前置条件，桥接层丢参会让
-    VOD direct 路径的整体解析静默跳过（与 vod_handler_async 注释承诺不符）。
-    """
 
     def test_consume_stream_async_forwards_repo_key_to_stream_agent(self):
         import asyncio

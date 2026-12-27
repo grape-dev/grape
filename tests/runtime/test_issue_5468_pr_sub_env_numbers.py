@@ -1,13 +1,3 @@
-"""Issue #5468: PR 订阅派发注入纯数字 PR_NUMBER / ISSUE_NUMBER。
-
-验收：
-1. 无关联 Issue → `PR_NUMBER` 为纯数字，`ISSUE_NUMBER` 显式置空并标注
-   `ISSUE_NUMBER_MISSING=1`（区分「无关联」与「变量缺失」）。
-2. 带关联 Issue → `ISSUE_NUMBER` 注入真实编号；伪 issue_id 不承载真实编号，
-   关联号由 `_pr_sub_linked_issue` 承载并随订阅事件 payload 持久化。
-3. `_pr_sub_pr_number` 缺失时，PR 号由伪 issue_id（`pr_<N>_<scene>`）兜底解析，
-   保证旧派发仍能直接用 `PR_NUMBER`。
-"""
 from unittest.mock import patch
 
 from src.domains.runtime.pipeline.event_pipeline import (
@@ -59,7 +49,6 @@ class TestInjectPrSubNumbers:
         assert "ISSUE_NUMBER_MISSING" not in env
 
     def test_pr_number_falls_back_to_pseudo_issue_id(self):
-        """旧派发未带 _pr_sub_pr_number / 顶层 pr_number，仅伪 issue_id 时可反解 PR 号。"""
         evt = {
             "type": "pull_request_opened",
             "issue_id": "#pr_512_scene-x",
@@ -72,7 +61,6 @@ class TestInjectPrSubNumbers:
         assert env.get("ISSUE_NUMBER_MISSING") == "1"
 
     def test_non_pr_sub_event_unchanged(self):
-        """普通事件无 issue_id 时不写 ISSUE_NUMBER_MISSING（不回归）。"""
         env = {}
         _inject_issue_pr_env(env, {"type": "push", "payload": {}}, _TEST_REPO)
         assert "ISSUE_NUMBER" not in env
@@ -109,7 +97,7 @@ class TestExtraDispatchPersistsLinkedIssue:
             captured.update(kwargs)
             return 1
 
-        with patch("src.api.event_store.append_event", side_effect=_fake_append_event), \
+        with patch("src.domains.runtime.event_store.append_event", side_effect=_fake_append_event), \
              patch("src.domains.runtime.pipeline.event_pipeline._a2a_actor_for",
                    return_value="human_user"), \
              patch("src.domains.runtime.engine.engine_select.pick_engine",
@@ -125,7 +113,6 @@ class TestExtraDispatchPersistsLinkedIssue:
         assert str(payload.get("pr_number")) == "257"
 
 class TestRunPipelinePropagatesLinkedIssue:
-    """run_pipeline → PR 订阅 extra 事件 payload 持久化真实关联 Issue（重派可恢复）。"""
 
     _REPO = "gitcode:XOcto/issue-5468"
     _BOT = "bot-5468"
@@ -216,12 +203,6 @@ class TestRunPipelinePropagatesLinkedIssue:
 
 
 class TestEarlyIssueResolution:
-    """Issue #5468 A/B：run_pipeline 早期 issue_id 解析走 PR 专用口径。
-
-    - A：Note Hook 的 object_attributes.iid 是评论 id，不得当 Issue 号；
-    - B：分支/标题强信号优先于 issues 列表最大（背景引用）；
-    - C：API-only 关联 Issue 带 token 可解析。
-    """
 
     _REPO = "gitcode:owner/repo"
 
@@ -235,7 +216,7 @@ class TestEarlyIssueResolution:
             _resolve_pre_issue_id, resolve_issue_id, resolve_pr_issue_id)
 
         payload = self._note_payload()
-        assert resolve_issue_id(payload) == "#88001"  # 旧缺陷路径：评论 id
+        assert resolve_issue_id(payload) == "#88001"
         assert resolve_pr_issue_id(payload) == ""
         assert _resolve_pre_issue_id("note_hook_pr", payload, self._REPO) == ""
 
@@ -253,7 +234,7 @@ class TestEarlyIssueResolution:
                    side_effect=lambda *a, **k: _Client()):
             got = _resolve_pre_issue_id("note_hook_pr", self._note_payload(), self._REPO,
                                         api_token="tok")
-        assert str(seen["pr"]) == "777"  # 用 noteable_iid，不是评论 id 88001
+        assert str(seen["pr"]) == "777"
         assert got == "#5468"
 
     def test_branch_signal_beats_issues_background_ref(self):
@@ -265,18 +246,18 @@ class TestEarlyIssueResolution:
             "issues": [{"number": 6000}],
             "project": {"path_with_namespace": "owner/repo"},
         }
-        assert resolve_issue_id(payload) == "#6000"  # issues 列表最大（背景引用）
+        assert resolve_issue_id(payload) == ""
         assert _resolve_pre_issue_id("pull_request_opened", payload, self._REPO) == "#5468"
 
-    def test_title_signal_beats_issues_background_ref(self):
+    def test_title_and_issues_conflict_fails_closed(self):
         from src.domains.runtime.pipeline.event_pipeline import _resolve_pre_issue_id
 
         payload = {
-            "object_attributes": {"iid": 2930, "source_branch": "dev", "title": "fix #5468"},
+            "object_attributes": {"iid": 2930, "source_branch": "dev", "title": "fixes #5468"},
             "issues": [{"number": 6000}],
             "project": {"path_with_namespace": "owner/repo"},
         }
-        assert _resolve_pre_issue_id("pull_request_opened", payload, self._REPO) == "#5468"
+        assert _resolve_pre_issue_id("pull_request_opened", payload, self._REPO) == ""
 
     def test_api_only_linked_issue_requires_token(self):
         from src.domains.runtime.pipeline.event_pipeline import _resolve_pre_issue_id
@@ -320,7 +301,7 @@ class TestExtraDispatchResolvesLinkedIssue:
             captured.update(kwargs)
             return 1
 
-        with patch("src.api.event_store.append_event", side_effect=_fake_append_event), \
+        with patch("src.domains.runtime.event_store.append_event", side_effect=_fake_append_event), \
              patch("src.domains.runtime.pipeline.event_pipeline._a2a_actor_for",
                    return_value="human_user"), \
              patch("src.domains.runtime.engine.engine_select.pick_engine",
@@ -336,8 +317,6 @@ class TestExtraDispatchResolvesLinkedIssue:
 
 
 class TestPrEntityPayloadResolvesAsPrEvenForA2A:
-    """Issue #5468 复审：重派经 _load_event 重建后 event_type=a2a_event（无 type 键），
-    仍须按 payload 的 PR/MR 实体结构走 PR 专用解析（Required 1）。"""
 
     _REPO = "gitcode:owner/repo"
 
@@ -352,9 +331,8 @@ class TestPrEntityPayloadResolvesAsPrEvenForA2A:
             "issues": [{"number": 6000}],
             "project": {"path_with_namespace": "owner/repo"},
         }
-        # 旧口径会把评论 id 当 Issue：resolve_issue_id 取 issues 最大
-        assert resolve_issue_id(payload) == "#6000"
-        assert _resolve_pre_issue_id("a2a_event", payload, self._REPO) == "#5468"
+        assert resolve_issue_id(payload) == ""
+        assert _resolve_pre_issue_id("a2a_event", payload, self._REPO) == ""
 
     def test_background_issues_payload_on_a2a_uses_pr_resolution(self):
         from src.domains.runtime.pipeline.event_pipeline import (
@@ -365,14 +343,14 @@ class TestPrEntityPayloadResolvesAsPrEvenForA2A:
             "issues": [{"number": 6000}],
             "project": {"path_with_namespace": "owner/repo"},
         }
-        assert resolve_issue_id(payload) == "#6000"
+        assert resolve_issue_id(payload) == ""
         assert _resolve_pre_issue_id("a2a_event", payload, self._REPO) == "#5468"
 
     def test_extract_pr_number_ignores_polluted_note_pr_number(self):
         from src.domains.runtime.pipeline.event_pipeline import _extract_pr_number
 
         payload = {
-            "pr_number": "88001",  # 历史 ensure_pr_review_meta 用评论 id 污染
+            "pr_number": "88001",
             "object_attributes": {"iid": 88001, "noteable_type": "MergeRequest",
                                   "noteable_iid": 777},
         }
@@ -385,7 +363,7 @@ class TestEnsurePrReviewMetaNoteHook:
             ensure_pr_review_meta)
 
         payload = {
-            "pr_number": "88001",  # 被评论 id 污染的旧值
+            "pr_number": "88001",
             "object_attributes": {"iid": 88001, "noteable_type": "MergeRequest",
                                   "noteable_iid": 777,
                                   "last_commit": {"id": "a" * 40}},
@@ -403,9 +381,6 @@ class TestEnsurePrReviewMetaNoteHook:
 
 
 class TestRedispatchLoadEventShape:
-    """Issue #5468 复审：_dispatch_pr_subscription_redispatch 消费 _load_event 形态
-    （只有 event_type=a2a_event、payload 为 JSON 字符串、无 type 键）也必须拿到
-    真实关联 Issue 与 PR 号（Optional E / Required 1+2）。"""
 
     _REPO = "gitcode:owner/repo"
     _SCENE = "scene-5468"
@@ -418,7 +393,7 @@ class TestRedispatchLoadEventShape:
             "repo_key": self._REPO,
             "issue_id": "#pr_777_scene-5468",
             "agent_type": "qa",
-            "event_type": "a2a_event",  # _load_event 只有这个键，没有 type
+            "event_type": "a2a_event",
             "title": "A2A (订阅): QA",
             "result": "",
             "status": "failed",
@@ -457,13 +432,13 @@ class TestRedispatchLoadEventShape:
                     return_value="tok"), \
              _patch("src.domains.runtime.pipeline.event_pipeline._enqueue_pipeline_task",
                     side_effect=_fake_enqueue), \
-             _patch("src.api.event_store.update_event_status", return_value=None):
+             _patch("src.domains.runtime.event_store.update_event_status", return_value=None):
             ok = _dispatch_pr_subscription_redispatch(evt, 77, self._SCENE)
         return ok, captured
 
     def test_note_hook_redispatch_uses_noteable_iid_and_linked_issue(self):
         payload = {
-            "pr_number": "88001",  # 旧事件顶层被评论 id 污染
+            "pr_number": "88001",
             "object_attributes": {"iid": 88001, "noteable_type": "MergeRequest",
                                   "noteable_iid": 777},
             "merge_request": {"iid": 777, "title": "fix: #5468 sub env"},
@@ -473,8 +448,8 @@ class TestRedispatchLoadEventShape:
         ok, captured = self._run_redispatch(payload)
         assert ok is True
         evt = captured["evt"]
-        assert str(evt.get("_pr_sub_pr_number")) == "777"  # 不是评论 id 88001
-        assert str(evt.get("_pr_sub_linked_issue")) == "5468"  # 不是背景 Issue 6000
+        assert str(evt.get("_pr_sub_pr_number")) == "777"
+        assert str(evt.get("_pr_sub_linked_issue") or "") == ""
         assert captured["issue_id"] == "#pr_777_scene-5468"
 
     def test_background_issues_redispatch_uses_pr_resolution(self):

@@ -1,4 +1,5 @@
 
+import re
 from dataclasses import dataclass, field
 
 from src.kernel.config import log
@@ -7,22 +8,52 @@ from src.kernel.repo_key import (
     A2A_TARGET_NOT_MANAGED,
     outbound_repo_key_error,
 )
+from src.kernel.repo_path import RepoPathError, validate_repo_path
 
 __all__ = [
+    "InvalidRepositoryError",
     "ResolutionError",
     "RepoKeyResolution",
+    "normalize_a2a_repository",
     "resolve_a2a_repo_key",
     "resolve_a2a_repo_scope",
     "resolve_a2a_target",
     "outbound_target_error",
     "bot_account_names",
     "IssueRepoScope",
+    "IssueRepoLookupError",
 ]
 
-#: 解析来源（``resolution_source``，与 Issue #4091 Spec 的枚举对齐）。
-#: ``explicit`` = 调用方显式给出带 provider 前缀的 repository（Spec 的 caller_param 同义）；
-#: ``managed_repos`` = 裸 owner/repo 候选键命中已注册仓库；
-#: ``""`` = 解析失败（未注册 / 读口异常），禁止出站。
+A2A_REPOSITORY_FORMAT_MESSAGE = (
+    "repository must be at least 'owner/repo' format (nested namespace allowed)"
+)
+_PROVIDER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+class InvalidRepositoryError(ValueError):
+    """A2A repository value is missing, malformed, or contains an illegal path segment."""
+
+
+def normalize_a2a_repository(value) -> str:
+    if not isinstance(value, str):
+        raise InvalidRepositoryError(A2A_REPOSITORY_FORMAT_MESSAGE)
+    raw = value.strip()
+    if not raw:
+        raise InvalidRepositoryError(A2A_REPOSITORY_FORMAT_MESSAGE)
+    provider = ""
+    path = raw
+    if ":" in raw:
+        provider, _, path = raw.partition(":")
+        if not _PROVIDER_ID_PATTERN.fullmatch(provider):
+            raise InvalidRepositoryError(A2A_REPOSITORY_FORMAT_MESSAGE)
+    if ":" in path or path.startswith("/") or path.endswith("/"):
+        raise InvalidRepositoryError(A2A_REPOSITORY_FORMAT_MESSAGE)
+    try:
+        normalized_path = validate_repo_path(path)
+    except RepoPathError:
+        raise InvalidRepositoryError(A2A_REPOSITORY_FORMAT_MESSAGE) from None
+    return f"{provider}:{normalized_path}" if provider else normalized_path
+
 RESOLUTION_SOURCE_EXPLICIT = "explicit"
 RESOLUTION_SOURCE_MANAGED = "managed_repos"
 RESOLUTION_SOURCE_NONE = ""
@@ -171,6 +202,10 @@ def outbound_target_error(repo_key: str, account_names=None, *,
                             or resolution_source == RESOLUTION_SOURCE_MANAGED))
 
 
+class IssueRepoLookupError(RuntimeError):
+    pass
+
+
 class IssueRepoScope:
 
     def __init__(self, repo_key: str):
@@ -185,19 +220,14 @@ class IssueRepoScope:
             return ""
         num = native_issue_number(issue_number)
         try:
-            from src.kernel.session_manager import db, db_lock
-            with db_lock:
-                c = db.cursor()
-                c.execute(
-                    # 前缀相等用 substr，不用 LIKE：provider 允许下划线，而 `_` 是 LIKE
-                    # 的单字符通配 → `LIKE 'a_b:%'` 会误命中 `aXb:...`（P2-6 全仓纪律）。
-                    "SELECT repo_key FROM issue WHERE issue_number=? AND repo_key<>? "
-                    "AND substr(repo_key, 1, ?) = ? LIMIT 1",
-                    (num, self.repo_key, len(self.provider) + 1,
-                     f"{self.provider}:"))
-                row = c.fetchone()
-                return str(row[0]) if row and row[0] else ""
+            from src.domains.runtime import public as rt
+            row = rt.read_one_any(
+                "issue_other_repo_by_number",
+                (num, self.repo_key, len(self.provider) + 1, f"{self.provider}:"))
         except Exception as exc:
-            log.warning(f"A2A #2555: cross-repo issue lookup failed for "
-                        f"repo={self.repo_key!r} issue=#{issue_number}: {exc}")
-            return ""
+            log.error(f"A2A #7399: cross-repo issue lookup failed for "
+                      f"repo={self.repo_key!r} issue=#{issue_number}: {exc}")
+            raise IssueRepoLookupError(
+                f"cross-repo issue lookup unavailable for repo={self.repo_key!r} "
+                f"issue=#{issue_number}: {exc}") from exc
+        return str(row[0]) if row and row[0] else ""

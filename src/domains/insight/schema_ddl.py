@@ -1,9 +1,3 @@
-"""DDL：insight 域基表建表语句（由 db_setup 拆分而来，归属本域）。
-
-搬迁原因见 scripts/split_schema_ddl.py：DDL 属表的归属域（方案 D9），
-放在 owner 域模块里才能让「跨域引用」统计反映真实依赖。
-行为不变：db_setup 仍按原顺序执行这些语句。
-"""
 
 _MERGE_GATE_LOG_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_merge_gate_log (
@@ -57,6 +51,12 @@ CREATE TABLE IF NOT EXISTS obs_llm_usage (
     reasoning_tokens   INTEGER NOT NULL DEFAULT 0,
     cost_usd           REAL DEFAULT NULL,           -- 引擎侧成本(可空,与自算成本交叉校验)
     cost_status        TEXT DEFAULT '',             -- ok/unknown/none
+    -- llm-broker 契约 §7 v1：数据面 meter 网络事实列（引擎行 NULL，source=llm_broker 行填充）
+    domain             TEXT DEFAULT '',             -- 实际转发上游域
+    status             INTEGER DEFAULT NULL,        -- 上游状态码
+    upstream_ms        INTEGER DEFAULT NULL,       -- 上游首字节耗时
+    stream_bytes       INTEGER DEFAULT NULL,        -- 流字节数
+    client_aborted     INTEGER DEFAULT NULL,        -- 客户端中断(0/1)
     created_at         TEXT DEFAULT (datetime('now')),
     updated_at         TEXT DEFAULT (datetime('now'))
 )
@@ -238,12 +238,6 @@ CREATE TABLE IF NOT EXISTS obs_log (
 """
 
 
-# ===== webhook 验签拒绝事实（Issue #3750）=====
-# 归 insight：每次 403 token 不匹配落一行，支撑两件现有链路做不到的事——
-#   1) 「同仓库 token mismatch 速率」告警（按 repo 60s 窗口计数，告警体在 alerts.py）；
-#   2) 按 (ip, token_fp) 反查是哪条残留旧 secret 的 webhook 在发事件。
-# 只存 sha256 短指纹，**绝不存明文 token / 任意长度前缀**（#860 脱敏口径，#3750 验收）。
-# created_at 由写入方统一写 ISO(UTC)：字符串比较即时间比较（SQLite/MySQL 同语义）。
 _OBS_WEBHOOK_REJECTS_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_obs_webhook_rejects (
     id          VARCHAR(32) NOT NULL PRIMARY KEY,
@@ -259,14 +253,6 @@ CREATE TABLE IF NOT EXISTS grape_t_obs_webhook_rejects (
 """
 
 
-# ===== runtime 凭据拒绝事实（Issue #3751）=====
-# 归 insight：每次 401 凭据拒绝落一行，支撑两件现有链路做不到的事——
-#   1) 「同凭据指纹 + 同来源 IP 拒绝速率」平台告警（告警体在 alerts.py，维度展开到此）；
-#   2) 按 (token_fp, ip, path) 反查是哪个残留 worker / 哪份失效凭据在重试。
-# 只存 sha256 短指纹，**绝不存明文 token / 任意长度前缀**（#860 脱敏口径，#3750 同族）。
-# created_at 由写入方统一写 ISO(UTC)：字符串比较即时间比较（SQLite/MySQL 同语义）。
-# 命名/主键口径随 PR #2157 架构复审 A6/A12 收敛：grape_t_ 前缀 + 写入方生成的
-# 32 位字符串 UUID 主键，禁自增 id。
 _OBS_RUNTIME_CREDENTIAL_REJECTS_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_obs_runtime_credential_rejects (
     id                VARCHAR(32) NOT NULL PRIMARY KEY,
@@ -282,10 +268,61 @@ CREATE TABLE IF NOT EXISTS grape_t_obs_runtime_credential_rejects (
 """
 
 
-# ===== 仓库凭据单表（S80/D55 + D99）=====
-# 归属 insight：读写语句全在 insight public（runtime public 转发）。DDL 原在
-# src/api/db_setup.py 的迁移函数里（2026-11-15 归位），建表仍由该迁移触发，
-# 但语句文本归 owner 域，避免「DDL 在 api、属主在 insight」的口径分裂。
+_OBS_INCIDENT_WINDOWS_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_obs_incident_windows (
+    id          VARCHAR(32) NOT NULL PRIMARY KEY,
+    bucket_start TEXT NOT NULL,
+    kind        TEXT NOT NULL DEFAULT '',      -- lock_hold | http_5xx
+    owner       TEXT NOT NULL DEFAULT '',      -- db_lock owner（lock_hold）
+    service     TEXT NOT NULL DEFAULT '',      -- 进程标签（GRAPE_PROCESS_ROLE）
+    cnt         INTEGER NOT NULL DEFAULT 0,    -- lock_hold: 样本数; http_5xx: 5xx 计数
+    p95         REAL NOT NULL DEFAULT 0,       -- 持有 p95（秒，lock_hold）
+    p99         REAL NOT NULL DEFAULT 0,       -- 持有 p99（秒，lock_hold）
+    over_cnt    INTEGER NOT NULL DEFAULT 0,    -- 持有 ≥120s 的采样数（lock_hold）
+    updated_at  TEXT DEFAULT '',
+    UNIQUE (bucket_start, kind, owner, service)
+)
+"""
+
+_OBS_INCIDENT_ISSUES_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_obs_incident_issues (
+    id             VARCHAR(32) NOT NULL PRIMARY KEY,
+    dedup_key      TEXT NOT NULL UNIQUE,       -- '{bucket_start}|{first_upstream}'
+    bucket_start   TEXT NOT NULL DEFAULT '',
+    first_upstream TEXT NOT NULL DEFAULT '',
+    http_5xx      INTEGER NOT NULL DEFAULT 0,  -- 该桶 5xx 计数
+    lock_over      INTEGER NOT NULL DEFAULT 0, -- 该桶 ≥120s 持有采样数
+    lock_p99      REAL NOT NULL DEFAULT 0,
+    event_id      INTEGER NOT NULL DEFAULT 0,  -- 对应 obs_alert_events.id
+    linked_issue  TEXT NOT NULL DEFAULT '',     -- 已覆盖该事故的 issue 链接
+    replay_count  INTEGER NOT NULL DEFAULT 0,   -- 同事故再次命中次数（只累计不新建）
+    source        TEXT NOT NULL DEFAULT 'joint', -- joint（联合告警）| fallback（6h 兜底）
+    created_at    TEXT DEFAULT '',
+    updated_at    TEXT DEFAULT ''
+)
+"""
+
+
+_OBS_RUNTIME_CREDENTIAL_TOMBSTONES_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_obs_runtime_credential_tombstones (
+    id                 VARCHAR(32) NOT NULL PRIMARY KEY,
+    credential_id      INTEGER NOT NULL DEFAULT 0,
+    token_hash         TEXT NOT NULL DEFAULT '',
+    token_fp           TEXT NOT NULL DEFAULT '',
+    name               TEXT NOT NULL DEFAULT '',
+    device_name        TEXT NOT NULL DEFAULT '',
+    owner_name         TEXT NOT NULL DEFAULT '',
+    org_id             TEXT NOT NULL DEFAULT '',
+    scope              TEXT NOT NULL DEFAULT '',
+    owner_id           TEXT NOT NULL DEFAULT '',
+    repo_key           TEXT NOT NULL DEFAULT '',
+    revoked_at         TEXT NOT NULL DEFAULT '',
+    last_burst_alarm_at TEXT NOT NULL DEFAULT '',
+    UNIQUE (token_hash)
+)
+"""
+
+
 _REPO_CREDENTIALS_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_repo_credentials (
     id VARCHAR(256) NOT NULL PRIMARY KEY,
@@ -296,3 +333,45 @@ CREATE TABLE IF NOT EXISTS grape_t_repo_credentials (
     UNIQUE (repo_key, cred_type)
 )
 """
+
+_OBS_BROKER_CTRL_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_obs_broker_ctrl (
+    id          TEXT PRIMARY KEY,
+    ts          TEXT NOT NULL DEFAULT '',
+    task_id     TEXT NOT NULL DEFAULT '',
+    node_id     TEXT NOT NULL DEFAULT '',
+    result      TEXT NOT NULL DEFAULT '',
+    ticket_fp   TEXT NOT NULL DEFAULT '',
+    key_fp      TEXT NOT NULL DEFAULT '',
+    remote_ip   TEXT NOT NULL DEFAULT '',
+    http_status INTEGER DEFAULT 0
+)
+"""
+
+_OBS_BROKER_CTRL_TS_INDEX = (
+    "CREATE INDEX IF NOT EXISTS idx_grape_t_obs_broker_ctrl_ts "
+    "ON grape_t_obs_broker_ctrl (ts)"
+)
+_OBS_BROKER_CTRL_TASK_INDEX = (
+    "CREATE INDEX IF NOT EXISTS idx_grape_t_obs_broker_ctrl_task "
+    "ON grape_t_obs_broker_ctrl (task_id, ts)"
+)
+
+
+_OBS_LOG_SIGNATURES_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_obs_log_signatures (
+    signature     VARCHAR(191) NOT NULL PRIMARY KEY,
+    issue_number  INTEGER NOT NULL DEFAULT 0,
+    first_seen    TEXT NOT NULL DEFAULT '',
+    last_seen     TEXT NOT NULL DEFAULT '',
+    recur_count   INTEGER NOT NULL DEFAULT 0,
+    baseline_rate REAL NOT NULL DEFAULT 0,
+    windows_seen  INTEGER NOT NULL DEFAULT 0,
+    last_count    INTEGER NOT NULL DEFAULT 0,
+    last_window   TEXT NOT NULL DEFAULT '',
+    source        TEXT NOT NULL DEFAULT '',
+    updated_by    TEXT NOT NULL DEFAULT '',
+    updated_at    TEXT NOT NULL DEFAULT ''
+)
+"""
+

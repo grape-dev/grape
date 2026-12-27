@@ -1,21 +1,3 @@
-"""Grape Service Bus — Provider 路由配置表（Issue #2479：remote/lib 按接口并存）.
-
-设计依据：docs/issue-2479/plan.md §2.1；docs/lib-3db-3host-design.md §11（按方法路由）。
-
-把 provider 选择从 ``GRAPE_PROVIDER_MODE`` 全局一刀切改为按两级 key 路由：
-
-- 契约方法 key：``service.method``（如 ``mgmt.get_bot_config``，23 个）；
-- public 原语 key：``domain.primitive``（如 ``mgmt.get_repo_field``，
-  mgmt 39 个 + runtime 66 个数据原语；``available``/``health`` 探活口不参与路由）。
-
-配置落 DB 表 ``gsb_provider_route``（与 ``gsb_service_registry`` 同库），
-进程内按 version+TTL 缓存：改表后 ≤TTL（默认 30s，``GRAPE_GSB_ROUTE_TTL``）
-不重启生效；**读取失败退回上一次已知配置**（启动期兜底，非调用期回落）。
-
-kernel 层禁止 import domains（check-arch R1 HARD），因此路由 key 清单以字面量
-镜像 contracts/public 实际面；``tests/kernel/test_gsb_route.py`` 的同步用例把两者
-锁定——契约/原语增删不同步登记会在 CI 变红。
-"""
 from __future__ import annotations
 
 import os
@@ -24,57 +6,47 @@ import time
 
 from src.kernel import session_manager
 
-# gsb_provider_route 归 mgmt 域：任一进程读路由配置都必须打到 owner 库，
-# 否则三库模式下非 mgmt 进程会得到 1146（表不在本域库里）。
 from src.kernel.owner_db import owner_db as _owner_db
 _owner = _owner_db("mgmt")
 _owner_lock = session_manager.db_lock
 from src.kernel.config import log
 
-# ---------------- 路由 key registry（静态镜像，同步测试防漂移） ----------------
 
-#: 三域契约方法（来源：src/domains/contracts/{mgmt,runtime,insight}_service.py）
 CONTRACT_METHODS: dict[str, tuple[str, ...]] = {
     "mgmt": (
         "get_repo_webhook_config", "get_agent_session", "get_scene_config",
         "get_scene_pool_engine_ids", "verify_session_token", "get_bot_config",
         "get_skill",
-        # P2 服务接口补齐（N6/N8/N9/N10）
         "get_repo_bundle", "get_account", "get_knowledge", "get_user_mapping_batch",
-        # Issue #3632：平台卡跨域只读（worker/engine 取卡契约的数据源）
         "get_repo_platform_cards",
+        "authz_check",
+        "get_security_keyring_raw", "save_security_keyring_raw",
+        "verify_security_keyring_table", "ensure_security_keyring_table",
     ),
     "runtime": (
         "get_events", "get_event_detail", "get_tasks", "get_task_messages",
         "get_runtimes", "get_issue_state", "update_issue_state",
         "get_chat_conversations", "get_chat_messages",
-        # P2 服务接口补齐（N1–N5/N11/N12）
         "list_skills", "get_skill_detail", "list_engine_capabilities",
         "get_runtime_credential_meta", "get_meta_namespace", "get_tasks_batch",
         "get_task_stats",
-        # 本轮新增（mgmt → runtime 跨域读迁移）
         "get_issue_card", "get_credential_health_rows", "get_inflight_task_count",
         "get_agent_session_row", "get_event_status_counts", "search_events",
         "event_seq_page",
         "list_credential_rows", "list_engine_tags",
-        # Issue #3054（用户业务数据移交）：引擎引用对账 / 业务表计数 / 数据移交
         "reconcile_engine_references", "transfer_user_business_data",
         "user_business_table_counts",
     ),
     "insight": (
         "log_obs", "log_llm_usage", "log_api_latency", "query_metrics",
         "query_slo", "query_alerts", "aggregate_runtime_stats",
-        # 本轮新增（mgmt → insight 跨域读迁移）
         "aggregate_llm_usage",
     ),
 }
 
-#: 跨域 public 数据原语（来源：src/domains/{mgmt,runtime}/public/__init__.py；
-#: available/health 为探活口，不参与路由）。insight 无 public 模块。
 PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
     "mgmt": (
         "fetch_rows", "fetch_one", "get_repo_field", "set_repo_fields",
-        # Issue #3759：仓库级 VCS 存在性熔断台账（runtime 读写孤儿仓库卡状态）
         "get_repo_vcs_health", "set_repo_vcs_health",
         "ensure_repo_row", "get_repo_org_id", "list_user_ids_by_open_id",
         "get_feishu_open_id", "list_all_user_ids", "list_baseline_knowledge_files",
@@ -83,7 +55,6 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "clear_user_mapping_feishu", "set_user_mapping_nickname",
         "delete_feishu_onboard_task", "mark_external_identity_expired",
         "set_autopilot_run_info", "set_autopilot_engine_ids",
-        # Issue #3800：环境性失败的退避/熔断状态写原语（lib 通道；*_any 见下方任意拓扑段）
         "set_autopilot_failure_state", "clear_autopilot_failure_state",
         "set_autopilot_failure_state_any", "clear_autopilot_failure_state_any",
         "upsert_baseline_knowledge", "ensure_scene_knowledge_ref",
@@ -93,32 +64,20 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "count_official_scenes", "list_enabled_autopilot_tasks",
         "get_account_id_by_username", "get_account_username_by_id",
         "find_repo_key_in", "list_alert_user_ids", "get_user_id_by_mapping_column",
-        # P2 服务接口补齐（N6/N8/N9/N10）
         "repo_bundle", "get_account_public", "get_knowledge_entry", "user_mapping_batch",
-        # W2 渠道写原语（runtime IM → mgmt 归属表）
         "acquire_channel_lease", "renew_channel_lease", "release_channel_lease",
-        # 渠道租约只读（runtime/im/outbox 归属过滤；任意拓扑）
         "lease_owner_by_key", "lease_owned_installations_by_owner",
         "live_channel_lease_owners",
         "release_all_leases", "claim_inbound_dedup", "upsert_channel_installation",
         "upsert_chat_session_binding", "upsert_sender_identity",
         "add_event_action_filter", "update_event_action_filter", "delete_event_action_filter",
-        # 事件动作过滤器启用规则读口（api/event_rule.py L1 准入判定；任意拓扑）
         "event_action_filter_enabled_rows",
-        # 流水线责任人展示（runtime/routes/pipeline.py；任意拓扑）
         "feishu_name_by_platform_column", "repo_bot_usernames_any",
-        # VOD Bot 导航：仓库轨安装反查（runtime/im/vod_handler_async.py；任意拓扑）
         "installation_repo_app_ids_any", "installation_repo_keys_by_app_any",
-        # IM 通知扇出目标解析（runtime/im/notify.py；任意拓扑）
         "installation_user_active_rows_any", "installation_p2p_chat_ids_any",
-        # 互动卡片台账（runtime/im/engine/outbound_cards.py；任意拓扑）
         "outbound_card_put_any", "outbound_card_chat_row_any",
         "add_user_feedback", "save_inbound_message", "upsert_outbound_card",
         "read_one", "read_all",
-        # ===== 镜像专项同步（2026-11-21）：按 test_public_primitives_registry_sync 口径
-        # 补齐历史欠账（docs/weekly-11/rds-upgrade-execution-status.md 记录的既有红：
-        # public 面逐批增长而镜像未跟随）。语义效应单向：provider.decide_mode 对 public
-        # 原语恒取 lib（本期无 remote 传输通道），补齐后不再有原语落进默认 remote 分支。
         "account_auth_row", "account_id_by_platform_login",
         "account_id_by_username_ci_any", "account_id_by_username_first_any",
         "account_id_by_username_valid_any", "account_name_rows_by_ids",
@@ -152,6 +111,7 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "feedback_list_claims", "feedback_mark_converted",
         "feedback_mark_converted_from_claim", "feedback_mark_status_if_live",
         "feedback_pending_conversions", "feedback_release_claim",
+        "feedback_routes_to_official",
         "feishu_open_id_by_platform_column", "feishu_open_id_by_user", "filter_repos",
         "first_join_user_id_by_repo", "format_content_limit", "get_all_managed_repos",
         "get_browser_callback_url", "get_business_api_url", "get_credential",
@@ -174,6 +134,9 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "inbound_dedup_claim", "inbound_dedup_release", "inbound_dedup_seen",
         "inbound_dedup_set_state", "inbound_message_save_and_mark",
         "insert_sandbox_provider", "insert_sandbox_template", "installation_activate",
+        "installation_activate_any", "installation_active_row_any",
+        "installation_config_by_app_any", "installation_non_revoked_row_any",
+        "installation_upsert_any", "installation_revoke_any",
         "installation_active_configs", "installation_active_configs_any",
         "installation_active_configs_by_type_any", "installation_active_installs",
         "installation_active_installs_any", "installation_active_row",
@@ -210,6 +173,7 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "org_by_id", "org_by_slug", "org_dispatch_terminal_statuses", "org_member",
         "outbound_ledger_ddl", "outbound_ledger_has_edit", "outbound_ledger_has_id",
         "outbound_ledger_has_within", "outbound_ledger_origin_task", "outbound_ledger_row_by_hash",
+        "outbound_ledger_session_touched_pr",
         "patrol_finding_claim", "patrol_finding_mark", "patrol_finding_row",
         "patrol_findings_delete_terminal", "patrol_findings_insert_many",
         "patrol_findings_insert_one", "patrol_findings_known",
@@ -237,6 +201,7 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "sandbox_provider_by_credential", "sandbox_provider_capacity_config",
         "sandbox_provider_capacity_rows", "sandbox_provider_credential_id",
         "sandbox_provider_credential_ids", "sandbox_provider_endpoint",
+        "sandbox_provider_id_by_platform",
         "sandbox_provider_ids_by_credential", "sandbox_provider_max_sandboxes",
         "sandbox_provider_owned_by", "sandbox_provider_platform",
         "sandbox_providers_all",
@@ -255,7 +220,6 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "session_token_rotate", "session_token_delete_by_sha",
         "session_token_list_expiring", "session_token_list_expiring_for_keys",
         "session_token_mark_revoked", "session_token_extend_active",
-        # Issue #6562：令牌生命周期审计（泄漏吊销/轮换留痕，走通用 audit_logs）
         "session_token_audit_append",
         "session_token_set_expiry", "session_token_shrink_active",
         "set_autopilot_engine_ids_any", "set_autopilot_run_info_any",
@@ -271,7 +235,29 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "upsert_scene_content_any", "upsert_task_proxy_token",
         "user_account_username_by_id_any", "user_llm_credential_row",
         "user_mapping_row_by_open_id", "user_repo_keys_by_username",
-        "usernames_by_ids", "write_back_feishu_identity"
+        "usernames_by_ids", "write_back_feishu_identity",
+        "upsert_attribution_pending", "claim_pending_by_login", "backfill_from_pending",
+        "has_pending_attribution_any", "list_attribution_pending",
+        "bot_token_status", "create_provider", "create_provider_from_repo_key", "create_repo_kwargs",
+        "credential_workflows_write", "delete_outbound_ledger_by_cid", "dispatch_identity", "dispatch_user_id_mode",
+        "feedback_issue_quota_acquire", "feedback_issue_quota_count", "feedback_issue_quota_purge", "feedback_issue_quota_ready",
+        "feedback_issue_quota_release", "feedback_mark_throttled", "feedback_set_defect_fingerprint", "get_credential_health_any",
+        "get_global_bot_account_identity", "get_host_failure", "github_token_scopes", "global_bot_token_source",
+        "get_owner_account_identity",
+        "installation_id_by_user_app_any", "list_owned_managed_repos", "nicknames_by_usernames", "node_role",
+        "node_waits_for_dispatch", "normalize_org_scene_node_names", "patrol_findings_known_episodes", "pipeline_transition",
+        "purge_repo_credentials", "push_credential_health_any", "record_repo_credential_failure_any", "record_repo_credential_success_any",
+        "repo_credential_target_any", "repo_requires_workflow_write", "resolve_actor_user_id", "sandbox_provider_uid",
+        "scene_created_by_any", "scene_owner_uid_any", "sender_identities_by_installation", "session_token_set_expiry_by_prefix",
+        "set_autopilot_dispatch_state_any", "set_credential_health_any", "upsert_host_failure", "user_can_access_repo",
+        "user_can_manage_repo", "dashboard_host_health_any", "webhook_state", "workflow_probe_token", "workflow_token_scopes",
+        "workflows_capability_for_credential", "skill_dispatch_binding_error",
+        # Issue #4087/#7136 守卫族：runtime 路由与 api 层经公共门面调用，静态镜像补齐
+        # （消除 test_public_primitives_registry_sync 的存量漂移；无新增导出）
+        "has_user_repo_row", "is_write_repo_agent", "repo_credential_guard_code",
+        "repo_credential_incomplete", "require_repo_credentials_complete",
+        "sandbox_provider_kill_config",
+
     ),
     "runtime": (
         "list_runtimes", "list_runtimes_rows", "get_runtime", "task_stats",
@@ -280,6 +266,7 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "aggregate_counts", "list_repo_credentials", "has_engine_capability",
         "list_engine_capabilities", "list_engine_tags", "query_events",
         "group_events", "count_events", "get_autopilot_execution",
+        "autopilot_execution_activity",
         "upsert_engine_capability", "update_engine_capability",
         "delete_engine_capability", "acquire_channel_lease", "release_channel_lease",
         "heartbeat_instance", "list_active_instances", "release_all_leases",
@@ -292,35 +279,29 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "delete_event_action_filter", "update_skill_content", "update_skill_obs",
         "insert_skill", "create_skill_row", "delete_skill_row", "delete_skill_by_id",
         "adjust_skill_like_count", "insert_runtime_credential",
-        "rename_runtime_credential", "set_runtime_credential_scope",
+        "rename_runtime_credential", "set_runtime_credential_max_concurrent",
+        "set_runtime_credential_scope",
         "delete_runtime_credential", "upsert_repo_credential", "clear_repo_credential",
         "ensure_device_credential", "touch_credential_metrics",
-        # 本机指标上报任意拓扑版（api/server_tasks.py insight 进程 15s 心跳）
         "device_credential_id_any", "register_device_credential_any",
         "touch_device_credential_any",
-        # 流水线业务状态 / 阶段任务引用（api/pipeline_status.py 任意拓扑读口）
         "issue_business_stage_status_any", "issue_state_stage_any",
         "segment_task_rows_any",
         "upsert_local_runtimes", "ensure_default_runtime", "set_agent_tags", "set_desired_plugins",
         "purge_runtime_credential", "change_credential_scope",
         "reassign_repo_org_id",
-        # P2 服务接口补齐（N1/N2/N3/N4/N5/N11/N12）
         "list_skills", "get_skill_detail", "list_all_engine_capabilities",
         "get_runtime_credential_meta", "get_meta_namespace", "tasks_brief_many",
         "task_stats_extended", "xwrite_apply",
-        # W2 写原语
         "upsert_event_active_guard", "upsert_issue_agent_session", "upsert_scene_category",
         "record_event_skipped",
         "list_user_conversations", "get_scene_category", "list_scene_categories",
         "list_featured_skills", "list_active_credential_ids", "list_runtime_credentials",
         "list_autopilot_executions", "get_meta", "set_meta_value",
         "read_one", "read_all",
-        # ===== 镜像专项同步（2026-11-21）：按 test_public_primitives_registry_sync 口径
-        # 补齐历史欠账（docs/weekly-11/rds-upgrade-execution-status.md 记录的既有红：
-        # public 面逐批增长而镜像未跟随）。语义效应单向：provider.decide_mode 对 public
-        # 原语恒取 lib（本期无 remote 传输通道），补齐后不再有原语落进默认 remote 分支。
         "a2a_active_dup_rows", "a2a_active_event_rows", "a2a_storm_event_times",
-        "a2a_storm_skip_rows", "a2a_window_dedup_rows", "acquire_distributed_lock",
+        "a2a_storm_skip_rows", "a2a_window_dedup_rows", "a2a_previous_event_row",
+        "acquire_distributed_lock",
         "agent_runtime_health_snapshot_any", "agent_session_row",
         "agent_sessions_with_runtime", "agent_task_activity_rows_any",
         "agent_types_search_global", "aggregate_skill_consistency",
@@ -334,6 +315,7 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "canonical_engine", "chat_conversations_delete_by_im_channel_any",
         "chat_session_ddl", "claim_meta_lease", "cleanup_expired_distributed_locks",
         "cleanup_scene_engine_bindings", "clear_event_active_guard",
+        "clear_issue_conversation_ref_any",
         "clone_auth_scheme_for", "cloud_sandbox_inflight_claims",
         "cloud_sandboxes_active_count", "cloud_sandboxes_capacity_count",
         "columns_exist",
@@ -358,7 +340,8 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "efficiency_issue_detail_rows", "efficiency_issue_rows",
         "efficiency_task_rows", "engine_mode", "engine_mounts_to_credential",
         "engine_plugins_info", "engine_types", "engines_by_ids",
-        "ensure_chat_session_schema", "ensure_credential_uid", "ensure_issue_card",
+        "distributed_locks_repair_hint", "ensure_chat_session_schema", "ensure_credential_uid",
+        "ensure_distributed_locks_schema", "ensure_issue_card",
         "ensure_repo_im_binding_schema", "event_cascade_counts_by_repo_any",
         "event_created_ats_by_types", "event_dashboard_metrics",
         "event_issue_id_by_seq", "event_payload", "event_status_counts",
@@ -388,7 +371,9 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "module_for", "native_issue_number", "new_out_track_id", "node_agent_role",
         "node_matches_agent_role", "norm_repo", "normalize_dedup_level",
         "notify_stats", "now_iso", "obs_overview_credential_status_rows_any",
-        "obs_overview_task_rows_any", "online_credential_count_any", "outbox_counts",
+        "obs_overview_task_rows_any",
+        "dashboard_recent_events_any", "query_engines_batch",
+        "online_credential_count_any", "outbox_counts",
         "outbox_get_row", "outbox_list_rows", "outbox_recent_undelivered",
         "outbox_requeue_for_retry", "parse_card_action", "parse_dt",
         "patrol_dispatch_stall_threshold_seconds", "pr_web_path",
@@ -406,8 +391,8 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "runtime_credential_display_names", "runtime_credential_id",
         "runtime_credential_sample_rows_any", "runtime_credentials_gap_rows_any",
         "runtime_credentials_silent_rows_any", "runtime_credentials_visible_rows",
-        "runtime_device_map", "runtime_engine_name", "runtime_heartbeat_alive_any",
-        "runtime_ids_by_engine_uids", "runtime_info_provider_id", "runtime_locality",
+        "runtime_device_map", "runtime_engine_name", "runtime_engine_names", "runtime_heartbeat_alive_any",
+        "runtime_ids_by_engine_uids", "runtime_info_platform", "runtime_info_provider_id", "runtime_locality",
         "runtime_model_name_any",
         "runtime_rebase_row", "runtime_status_healthy", "runtime_uid_of",
         "runtime_with_credential", "runtimes_credential_ids_any", "same_user",
@@ -449,17 +434,46 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "validate_selector_tags", "vod_agent_session_ensure_any",
         "vod_conversation_delete_by_session_any", "vod_conversations_delete",
         "vod_conversations_delete_by_repo", "vod_session_id_by_repo_any",
-        "zip_cache_get", "zip_cache_get_with_hash", "zip_cache_put"
+        "zip_cache_get", "zip_cache_get_with_hash", "zip_cache_put",
+        "backfill_issue_user_id_by_login",
+        "a2a_events_by_issues", "active_sandbox_credential_ids", "alerts_completed_no_handoff_split", "alerts_sandbox_setup_metrics",
+        "alerts_task_model_config_alert", "autopilot_skill_candidates", "base_platform_card", "blocked_error_codes",
+        "card_field_overrides", "channel_health_rows", "channel_recover_channel", "clone_auth",
+        "clone_auth_header", "clone_params", "clone_url", "completion_mismatch",
+        "compute_card_overrides", "count_online_engines_by_credential", "credential_ids_any", "credential_repo_keys",
+        "credential_repo_map", "credential_repo_set", "credential_repo_set_with_primary", "normalize_repo_names",
+        "repo_set_excludes", "list_user_credential_rows",
+        "disk_sampler_snapshot_any", "dispatch_observability_notification", "distributed_lock",
+        "engine_cap_tag_exists", "engine_health_ok", "event_routing_payload", "event_seq_page",
+        "explain_named_query", "finalize_org_issue_aggregation", "get_issue_skip_terminal_sre", "get_issue_task_digests",
+        "get_latest_task_digest", "has_completed_task", "invalidate_clone_identity", "issue_brief_many",
+        "issue_card_batch", "issue_statuses_by_numbers", "latest_agent_task_status", "latest_task_messages", "latest_task_meta",
+        "latest_task_progress_rows_any", "latest_task_result", "machine_health_capacity_reader", "named_query_sql",
+        "platform_card_overrides_meta_key", "platform_gates_workflow_write", "plugin_coverage_engine_rows_any", "pool_capability_snapshot",
+        "precheck_scene", "probe_blocks_backend", "proxy_clone_url", "query_engines_status",
+        "reconcile_pipeline_progress", "reconcile_stale_cloud_sandboxes", "reject_pull_credential", "removing_leaves_no_role",
+        "resolve_skills_by_names", "resolve_target_repo_any", "result_looks_like_question", "role_caps_inventory",
+        "role_tag_domain", "runtime_credential_owner_name", "runtime_health_row", "runtime_org_id",
+        "runtime_snapshot", "sanitize_storage_error_text", "serial_pr_block_metrics", "serial_pr_release_allowed",
+        "set_credential_repos", "set_issue_skip_terminal_sre", "skill_created_by_map",
+        "skill_ids_by_names", "skill_names_active_scoped", "skills_by_names_scoped", "stall_compute_progress_snapshot",
+        "stall_effective_threshold", "stall_evaluate", "stall_observe_enabled", "stall_threshold_sec",
+        "storage_error_diagnostics", "takeover_finish_requested_any", "task_event_seqs", "task_workspace_brief",
+        "tasks_created_at_by_repos", "terminal_fields", "terminal_text_of", "trigger_org_aggregate",
+        "update_event_status", "username_for_token",
+        "alerts_task_waiting_claim", "idle_engine_threshold", "invalidate_scene_cache",
+        "local_engine_recognition_disabled", "notify_repo_group", "queue_triage",
+        "readonly_external_api_audit_events", "readonly_sandbox_audit_events",
+        "waiting_claim_thresholds",
+
     ),
     "insight": (
-        # W3 派生写（指标/日志落库）
         "record_api_latency", "record_merge_gate_log",
     ),
 }
 
 _MODES = ("lib", "remote")
 
-# ---------------- DDL（与 gsb_service_registry 同库；不走 TABLE_REGISTRY） ----------------
 
 ROUTE_DDL = """
 CREATE TABLE IF NOT EXISTS gsb_provider_route (
@@ -472,7 +486,6 @@ CREATE TABLE IF NOT EXISTS gsb_provider_route (
 )
 """
 
-# ---------------- 进程内缓存（version + TTL 单飞刷新） ----------------
 
 _cache_lock = threading.Lock()
 _cache: dict[str, dict] = {}
@@ -484,7 +497,6 @@ _TTL_DEFAULT = 30.0
 
 
 def _ttl() -> float:
-    """缓存 TTL 秒数（默认 30s；非法值回退默认并告警一次）。"""
     raw = (os.environ.get(_TTL_ENV) or "").strip()
     if not raw:
         return _TTL_DEFAULT
@@ -497,7 +509,6 @@ def _ttl() -> float:
 
 
 def reset_cache() -> None:
-    """清空路由缓存（测试 / 配置写入后本进程立即生效用）。"""
     global _cache, _cache_version, _cache_at
     with _cache_lock:
         _cache = {}
@@ -506,7 +517,6 @@ def reset_cache() -> None:
 
 
 def cache_state() -> dict:
-    """缓存观测口（运维/测试）：快照大小、最大 version、加载时间。"""
     with _cache_lock:
         return {
             "routes": len(_cache),
@@ -518,7 +528,6 @@ def cache_state() -> dict:
 
 
 def ensure_table() -> None:
-    """幂等建表（运行时惰性调用；迁移脚本同款 DDL）。"""
     with _owner_lock:
         c = _owner.cursor()
         c.execute(ROUTE_DDL)
@@ -526,14 +535,9 @@ def ensure_table() -> None:
 
 
 def _load_all() -> list[dict]:
-    """全表读出为 dict 列表（SQLite Row / MySQL DictCursor 双兼容）。
-
-    首次读前幂等建表：mgmt 域库由 provisioning 建，其它拓扑（单库/新环境）
-    可能缺表，缺表时 snapshot() 只会退化成内置基线（表现是路由配置不生效）。
-    """
     try:
         ensure_table()
-    except Exception as _e:  # noqa: BLE001 - 建表失败不阻断读（读失败仍会退回基线）
+    except Exception as _e:
         log.debug(f"gsb route config ensure_table skipped: {_e}")
     with _owner_lock:
         c = _owner.cursor()
@@ -551,12 +555,6 @@ def _load_all() -> list[dict]:
 
 
 def snapshot() -> dict[str, dict]:
-    """取路由快照：到期才刷新（单飞），失败退回上次已知配置。
-
-    - TTL 内直接回缓存（热路径 O(1)，无 env/DB 开销之外的开销）；
-    - 刷新失败（表不存在/DB 抖动）：保留旧快照并把计时后移一个 TTL，
-      避免每次调用都撞库；启动期首刷失败 → 空快照 → 调用方走内置基线。
-    """
     global _cache, _cache_version, _cache_at
     now = time.time()
     with _cache_lock:
@@ -564,7 +562,7 @@ def snapshot() -> dict[str, dict]:
             return _cache
     try:
         rows = _load_all()
-    except Exception as exc:  # noqa: BLE001 - 配置读失败退回上次已知配置
+    except Exception as exc:
         log.warning(f"gsb route config load failed, keep last known: {exc}")
         with _cache_lock:
             _cache_at = now
@@ -577,16 +575,10 @@ def snapshot() -> dict[str, dict]:
 
 
 def get_cached_route(route_key: str) -> dict | None:
-    """查单条路由配置（未配置返回 None，调用方按内置基线取值）。"""
     return snapshot().get(route_key)
 
 
 def get_cached_timeout_ms(route_key: str) -> int | None:
-    """路由配置的 per-method remote 超时（ms）。
-
-    未配置/未填 → None（调用方维持客户端默认超时；显式配置才收紧/放宽，
-    建议：热查询 1s、管理类查询 ≤3s，见 docs/issue-2479/spec.md）。
-    """
     row = get_cached_route(route_key)
     if not row:
         return None
@@ -597,19 +589,10 @@ def get_cached_timeout_ms(route_key: str) -> int | None:
         return None
 
 
-# ---------------- 写接口（改表即热切换：其它进程 ≤TTL 生效，本进程立即生效） ----------------
 
 
 def set_route(route_key: str, mode: str, timeout_ms: int | None = None,
               updated_by: str = "") -> None:
-    """插入/更新一行路由配置（version 自增）。
-
-    Args:
-        route_key: ``service.method`` 或 ``domain.primitive``
-        mode: ``lib`` / ``remote``（其它值 ValueError，不静默落库）
-        timeout_ms: 该方法 remote 调用超时（缺省不修改既有值/默认 1000）
-        updated_by: 变更人（审计）
-    """
     key = (route_key or "").strip()
     if not key:
         raise ValueError("route_key must not be empty")
@@ -626,8 +609,6 @@ def set_route(route_key: str, mode: str, timeout_ms: int | None = None,
         c.execute("SELECT version, timeout_ms FROM gsb_provider_route WHERE route_key=?", (key,))
         row = c.fetchone()
         next_version = (int(row[0]) + 1) if row else 1
-        # 未显式给 timeout_ms：沿用既有行值；新行落 NULL（= 客户端默认超时，
-        # 不因配置 mode 而意外改变既有 remote 时延语义）
         effective_timeout = timeout_ms if timeout_ms is not None else (
             row[1] if row else None
         )
@@ -642,7 +623,6 @@ def set_route(route_key: str, mode: str, timeout_ms: int | None = None,
 
 
 def remove_route(route_key: str) -> bool:
-    """删除一行配置（回落内置基线）。返回是否确实删除了行。"""
     ensure_table()
     with _owner_lock:
         c = _owner.cursor()
@@ -654,17 +634,10 @@ def remove_route(route_key: str) -> bool:
 
 
 def list_routes() -> list[dict]:
-    """列出全部路由配置行（运维视角，绕过缓存直读）。"""
     return _load_all()
 
 
 def known_route_keys() -> list[str]:
-    """全部已知路由 key（契约方法 + public 数据原语），一键全量的目标集。
-
-    去重：同一能力可能既是契约方法（HTTP）又是 public 原语（lib），
-    两者的路由 key 形如 `<service>.<method>` / `<domain>.<prim>`，可能同名
-    （如 runtime.list_skills）——对配置表而言是**同一个 key**，只登记一次。
-    """
     keys: list[str] = []
     for service, methods in CONTRACT_METHODS.items():
         keys.extend(f"{service}.{m}" for m in methods)
@@ -674,11 +647,6 @@ def known_route_keys() -> list[str]:
 
 
 def set_all_known(mode: str, updated_by: str = "") -> int:
-    """一键全量登记：把所有已知 key 配成同一 mode（回滚 = 全量 lib）。
-
-    Returns:
-        登记行数（23 契约方法 + mgmt/runtime public 原语）。
-    """
     for key in known_route_keys():
         set_route(key, mode, updated_by=updated_by)
     return len(known_route_keys())

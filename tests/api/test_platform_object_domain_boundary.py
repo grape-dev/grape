@@ -1,16 +1,3 @@
-"""三库四进程边界守卫：D109 平台对象模型（四表归 mgmt 域）。
-
-背景（2026-11-16 架构复核，docs/lib-3db-3host-design.md §1.1）：
-- 每个进程只直连本域库，跨域读走 `*_lib` / public 具名查询，跨域写走目标域 public 原语；
-- 历史事故：未知表被四个进程各建一份同名基表（设计 §2.1 的「多份基表」）。
-
-本锁四条：
-  1. `configs/table_ownership.json` 必须把四张平台对象表登记为 mgmt 域，并给 runtime 留视图；
-  2. D109 建表迁移必须过 `_owned_skip`（含 grape_t_repo_credentials 的补列只在 owner 进程做）；
-  3. runtime / insight 域源码不得 import 平台对象 ORM 层（否则拆库后读自己库的空副本）；
-  4. 跨域访问必须落在 mgmt public 原语上（`repo_platform_cards` / `mark_repo_platform_bot_status`，
-     具名查询须在 `_ANY_QUERIES` 登记）。
-"""
 from __future__ import annotations
 
 import json
@@ -77,7 +64,6 @@ def test_runtime_platform_access_goes_through_mgmt_public():
         assert name in pub, f"mgmt public 缺原语: {name}"
     for q in ("repo_platform_cards", "repo_platform_cards_all", "repo_platform_bot_status_set"):
         assert f'"{q}"' in pub, f"具名查询未登记: {q}"
-    # 凭据列不得跨域出口
     m = re.search(r"_PLATFORM_CARD_COLUMNS = \((.*?)\)", pub, re.S)
     assert m, "mgmt public 缺 _PLATFORM_CARD_COLUMNS 白名单"
     card_cols = m.group(1)

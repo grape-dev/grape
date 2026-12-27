@@ -1,10 +1,3 @@
-"""Issue #5938 mgmt 侧用例：场景引擎绑定写侧校验（从 tests/runtime 拆出，MR !3073 B4）。
-
-迁自 tests/runtime/test_issue_5938_uid_binding_dispatch.py（用例内容不动）：
-- 写侧 org_id 语义：跨组织绑定 400，global（org_id 空）放行（ids / uids 两轨）；
-- 个人场景 user scope 归属判定（scene_exists_in_repo）；
-- 引擎状态回显 uid 优先（_scene_engine_status）。
-"""
 import datetime
 
 import pytest
@@ -108,7 +101,6 @@ class TestOrgBindingWriteSide:
             _validate_scene_engine_ids(nodes, _REPO, "", "200")
         assert ei.value.status_code == 400
         assert "不属于当前组织" in ei.value.detail["message"]
-        # 同组织放行
         _validate_scene_engine_ids(nodes, _REPO, "", "199")
 
     def test_global_engine_shared_across_org(self):

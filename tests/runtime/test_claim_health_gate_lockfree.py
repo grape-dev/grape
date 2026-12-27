@@ -1,16 +1,3 @@
-"""claim_by_tag 锁纪律看护：健康闸在 db_lock 之外、每轮一次（TTL 缓存）。
-
-背景：``health_scorer.is_healthy(force_refresh=True)`` 会现算健康分并落表，不是单行索引读。
-原实现在进程级 ``db_lock`` 内按候选循环调用它，队列堆积且队首多被会话串行槽挡住时，
-一次认领要连判多个候选，锁被反复按住，同进程 heartbeat / 上报 / 其它引擎认领一起排队。
-本用例锁死新口径：
-
-1. 无候选 → 完全不进锁、也不判健康；
-2. 有候选 → 健康只判一次，且发生在进锁之前；
-3. TTL 内不重复现算，``CLAIM_HEALTH_TTL=0`` 回到每次现算；
-4. 不健康 → 本轮不认领且不进锁；
-5. 健康判定抛异常 → 按不健康处理（fail-closed）。
-"""
 import sqlite3
 import threading
 
@@ -20,7 +7,6 @@ from src.domains.runtime.engine import service as svc
 
 
 class _CountingLock:
-    """记录进锁次数的 RLock 替身。"""
 
     def __init__(self):
         self.count = 0
@@ -48,7 +34,6 @@ class _CountingLock:
 
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
-    """最小 runtime 库 + 计数锁 + 认领守卫链桩件。"""
     conn = sqlite3.connect(str(tmp_path / "claim.db"), check_same_thread=False)
     conn.executescript("""
         CREATE TABLE agent_runtimes (

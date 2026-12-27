@@ -1,12 +1,3 @@
-"""Issue #4240: Agent 事件统计卡与总量口径对齐。
-
-覆盖：
-1. `metrics.event_stats` 固定下发五状态键（缺省 0，含 cancelled）；
-2. `total_events == sum(event_stats)`，状态卡之和等于总量；
-3. `total_events_raw` 为该 repo 集合 + agent_type 的全量事件数，不受 keyword 影响；
-4. 未知状态不进状态卡字典（只计入原始总数），不再出现加不平组合；
-5. `events_total` / `events_page` / `events_page_size` 语义保持不变。
-"""
 import uuid
 
 import pytest
@@ -60,6 +51,18 @@ def _seed_events(statuses, agent_type="issue"):
         db.commit()
 
 
+def _seed_failure_receipt(agent_type="issue", failed_event_seq=0):
+    with db_lock:
+        cur = db.cursor()
+        cur.execute(
+            "INSERT INTO events (repo_key, event_type, source, agent_type, title, actor, payload, "
+            "status, idempotency_key) VALUES (?,?,?,?,?,?,?,?,?)",
+            (RK, "runtime_blocked", "system", agent_type, "t", "grape-runtime",
+             '{"receipt_kind": "failed", "failed_event_seq": %d}' % failed_event_seq, "completed",
+             "receipt:failed:4240:%d" % failed_event_seq))
+        db.commit()
+
+
 def _detail(client, query=""):
     return client.get(f"/api/agents/issue/org/gg4240{query}")
 
@@ -91,6 +94,36 @@ def test_only_failed_and_cancelled_adds_up(_client):
     assert metrics["total_events"] == 2
     assert metrics["total_events"] == sum(metrics["event_stats"].values())
     assert metrics["total_events_raw"] == 2
+
+
+def test_failure_receipt_not_counted_as_completed(_client):
+    _seed_session()
+    _seed_events(["completed"])
+    _seed_failure_receipt()
+    r = _detail(_client)
+    assert r.status_code == 200
+    metrics = r.json()["metrics"]
+    assert metrics["event_stats"]["completed"] == 1
+    assert metrics["total_events"] == 1
+    assert metrics["total_events_raw"] == 2
+
+
+def test_failure_receipt_row_carries_outcome_on_agent_events(_client):
+    _seed_session()
+    _seed_events(["failed"])
+    with db_lock:
+        cur = db.cursor()
+        cur.execute("SELECT MAX(seq) FROM events WHERE repo_key=?", (RK,))
+        origin = cur.fetchone()[0]
+    _seed_failure_receipt(failed_event_seq=origin)
+    r = _detail(_client)
+    assert r.status_code == 200
+    rows = {row["event_type"]: row for row in r.json()["recent_events"]}
+    receipt = rows["runtime_blocked"]
+    assert receipt["status"] == "completed"
+    assert receipt["is_trace"] is True
+    assert receipt["receipt_kind"] == "failed"
+    assert receipt["origin_event_seq"] == origin
 
 
 def test_unknown_status_not_in_status_cards_but_in_raw_total(_client):

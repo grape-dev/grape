@@ -1,12 +1,3 @@
-"""Issue #6506：repo_base init/remote_add/fetch 超时进入总预算内有界退避重试。
-
-覆盖验收：
-- 单次超时后按递增窗口重试，重试次数不超过上限；
-- 总尝试时长不超过 no_progress 预算（T_total = 阈值 - 看门狗余量）；
-- 预算耗尽返回 GIT_FETCH_TIMEOUT，失败面含 timeout_attribution / hint /
-  timeout_configured / timeout_effective / stderr / elapsed_sec；
-- 凭据失败仍为 CREDENTIAL_*，不被超时归因覆盖。
-"""
 import subprocess
 
 import pytest
@@ -62,8 +53,8 @@ def _capture_event_logs(monkeypatch):
 class TestTimeoutInfo:
     def test_reports_configured_and_effective(self, monkeypatch):
         info = repogit.git_clone_timeout_info({"repo_key": "gitcode:o/r"})
-        assert info["configured"] == 120.0
-        assert info["effective"] == 120.0
+        assert info["configured"] == repogit.DEFAULT_GIT_CLONE_TIMEOUT
+        assert info["effective"] == repogit.DEFAULT_GIT_CLONE_TIMEOUT
         assert info["clamped"] is False
 
     def test_clamped_by_watchdog_is_visible(self, monkeypatch):
@@ -84,7 +75,6 @@ class TestRunGitRetryTimeout:
 
         monkeypatch.setattr(repogit, "_run_git", _fake)
         monkeypatch.setattr(repogit.time, "sleep", lambda _s: None)
-        # Test the retry mechanism with explicit count (default is 0 = disabled).
         r = repogit._run_git_retry(
             ["fetch"], timeout=120, retries=3,
             retry_on_timeout=True, timeout_budget=570, base_delay=0.01)
@@ -127,7 +117,6 @@ class TestEnsureRepoBaseTimeoutRetry:
             return real_run(args, **kw)
 
         monkeypatch.setattr(repogit, "_run_git", _run)
-        # Enable retries for this integration test (default is 0 = disabled).
         monkeypatch.setattr(repogit, "DEFAULT_GIT_CLONE_TIMEOUT_RETRIES", 2)
         repogit.clear_worktree_failure()
         assert repogit.ensure_repo_base("gitcode:owner/repo", event_seq=650600) is None
@@ -143,8 +132,8 @@ class TestEnsureRepoBaseTimeoutRetry:
             repogit.GIT_FETCH_TIMEOUT_NETWORK,
             repogit.GIT_FETCH_TIMEOUT_UNKNOWN)
         assert "凭据" in data["hint"]
-        assert data["timeout_configured"] == 120.0
-        assert data["timeout_effective"] == 120.0
+        assert data["timeout_configured"] == repogit.DEFAULT_GIT_CLONE_TIMEOUT
+        assert data["timeout_effective"] == repogit.DEFAULT_GIT_CLONE_TIMEOUT
         assert "timed out" in data["stderr"]
         assert "elapsed_sec" in data
 

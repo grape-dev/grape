@@ -1,0 +1,44 @@
+# Grape Agent Registry — single source of truth for the five working-agent duties
+# Read by prompt_builder when assembling the "Agent Directory" section;
+# edit this file to change wording — no code change needed.
+# `duty_en`/`seek_en`/`routing_rule_en` take precedence over the Chinese fields
+# when present (platform built-in templates are English-first since 2026-12).
+# The chain field is display-only; reachability is computed live from scene nodes.
+version: 2
+agents:
+  aligner:
+    duty: 收集需求、引导澄清并收敛为清晰目标
+    seek: 新需求 / 需求描述不清需要澄清引导
+    duty_en: collect requirements, guide clarification, and converge them into clear goals
+    seek_en: new requirements / unclear requirements needing clarification
+  planner:
+    duty: 设计实现方案并拆解任务
+    seek: 需求已明确，需要制定方案并拆解任务
+    duty_en: design implementation plans and break down tasks
+    seek_en: requirements are clear and need a plan and task breakdown
+  generator:
+    duty: 编写代码、修改文件、运行构建与测试
+    seek: 需要动手实现的工作——写代码、修问题、改文件、写脚本
+    duty_en: write code, edit files, run builds and tests
+    seek_en: hands-on work — coding, fixing issues, changing files, writing scripts
+  validator:
+    duty: 审查代码与交付物，核对验收标准
+    seek: 代码或交付物需要审查、验收标准需要核对
+    duty_en: review code and deliverables, verify acceptance criteria
+    seek_en: code or deliverables to review, acceptance criteria to verify
+  releaser:
+    duty: 构建部署、发布管理、回滚与故障排查
+    seek: 构建、部署、发布、回滚与故障排查
+    duty_en: build and deploy, manage releases, roll back, and troubleshoot
+    seek_en: builds, deployments, releases, rollbacks and troubleshooting
+routing_rule: >-
+  交办统一走平台 A2A 路由(命令与校验脚本见对应 runbook),必带 issue_number;
+  仅可交办标「可交办」的角色;标「本节点」的是你自己;标「本场景未配置」的角色本场景无法处理该类需求——
+  如实告知用户并在结论中说明,请求人工介入,不发起 A2A。
+routing_rule_en: >-
+  Hand off through the platform's A2A routing caliber (command and validation
+  script: see the matching runbook), always carrying issue_number; only route
+  to agents marked "dispatchable"; the row marked "this node" is you; an agent
+  marked "not configured in this scene" means this scene cannot handle such
+  requests — honestly tell the user, state it in the conclusion, and do NOT
+  initiate A2A.

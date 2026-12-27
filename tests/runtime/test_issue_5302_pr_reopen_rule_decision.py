@@ -1,10 +1,3 @@
-"""Issue #5302 批次 1 回归：PR/MR reopen 的准入判定不得被 canonical 折叠成 open。
-
-批次 1 承诺「只读对字段、不改判定语义」，但 canonical 出口把 PR_OPENED 的动作
-统一写成 ``open``，而规则表按 (event_type, action) 匹配、且默认规则里
-``(pull_request_opened, reopen, allow=0)`` 是拒绝项 —— reopen 因此在 GitCode /
-GitLab 上静默变成放行。本文件用真实后端 normalize + 真实默认规则表锁定判定结果。
-"""
 from __future__ import annotations
 
 import json
@@ -18,7 +11,6 @@ from src.domains.runtime.vcs.github import GitHubBackend
 
 
 def _default_rules() -> dict:
-    """把启动默认规则表还原成 ``{(vcs_source, event_type): {action: rule}}``。"""
     rules: dict = {}
     for evt, act, allow, actor, req, block, side_effect in _EVENT_ACTION_FILTER_DEFAULTS:
         rules.setdefault(("", evt), {})[act] = {
@@ -33,7 +25,6 @@ def _default_rules() -> dict:
 
 @pytest.fixture
 def real_rule_engine(monkeypatch):
-    """用仓库真实默认规则表 + 维护者（user）身份求值，隔离 DB/actor 噪声。"""
     import src.api.event_rule as event_rule
 
     monkeypatch.setattr(event_rule, "load_event_action_rule", lambda force=False: _default_rules())
@@ -113,7 +104,6 @@ def test_gitlab_mr_reopen_is_still_rejected(real_rule_engine):
 
 
 def test_gitcode_mr_open_still_allowed(real_rule_engine):
-    """对照项：真正的 open 不得被 reopen 的修复连带收紧。"""
     evt = _gitcode_mr("open")
     decision = real_rule_engine.evaluate_event_action(evt["type"], evt["payload"], "gitcode")
     assert decision["decision"] == "allow", decision
@@ -121,14 +111,12 @@ def test_gitcode_mr_open_still_allowed(real_rule_engine):
 
 
 def test_github_pr_reopen_keeps_existing_allow(real_rule_engine):
-    """GitHub 发的是 ``reopened``，基线本就无规则命中（no_rule→放行），不得被收紧。"""
     evt = _github_pr("reopened")
     decision = real_rule_engine.evaluate_event_action(evt["type"], evt["payload"], "github")
     assert decision["decision"] in ("no_rule", "allow"), decision
 
 
 def _github_pr_push(action: str, before: str, after: str) -> dict:
-    """真实 GitHub pull_request 载荷形态：顶层 before/after，无 commits 数组。"""
     payload = {
         "action": action,
         "before": before,
@@ -152,11 +140,6 @@ def _github_pr_push(action: str, before: str, after: str) -> dict:
 
 
 def test_github_pr_synchronize_with_new_commit_is_not_skipped(real_rule_engine):
-    """GitHub 真推新提交（synchronize）不得被判「无新提交」而跳过复审。
-
-    canonical 出口把 synchronize 归一成 update，闸门原先只认 commits/oldrev，
-    GitHub 两者都没有 → skip:no_commit_on_pr_update（基线是 no_rule 放行）。
-    """
     evt = _github_pr_push("synchronize", "a" * 40, "b" * 40)
     payload = evt["payload"]
     assert payload["_raw_action"] == "synchronize"
@@ -167,11 +150,6 @@ def test_github_pr_synchronize_with_new_commit_is_not_skipped(real_rule_engine):
 
 
 def test_github_pr_metadata_edit_keeps_baseline_decision(real_rule_engine):
-    """纯元数据编辑（edited）保持基线判定：保留原动词 → 无规则命中 → 放行。
-
-    基线（dev）对 GitHub ``edited`` 是 no_rule 放行；canonical 折叠成 ``update``
-    后会落进 ``no_commit_on_pr_update`` 门变 skip，属判定语义变化（架构守护 B-1）。
-    """
     evt = _github_pr_push("edited", "a" * 40, "a" * 40)
     payload = evt["payload"]
     assert payload["_raw_action"] == "edited"
@@ -181,7 +159,6 @@ def test_github_pr_metadata_edit_keeps_baseline_decision(real_rule_engine):
 
 
 def test_github_pr_review_actions_keep_baseline_decision(real_rule_engine):
-    """GitHub review 事件（submitted/edited/dismissed）保持基线放行，不被 review=0 规则收紧。"""
     for action in ("submitted", "edited", "dismissed"):
         payload = {
             "action": action,

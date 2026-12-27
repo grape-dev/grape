@@ -1,0 +1,26 @@
+{
+  "schema": "proj-qa/differential-fixture/v1",
+  "name": "discriminative",
+  "why": "base 侧 checker 失败（exit=1），head 侧通过（exit=0），两段证据可判别修复前后",
+  "dirs": {
+    "base": {
+      "files": {
+        "check.py": "import sys\nprint('guard failed: regression present')\nsys.exit(1)\n"
+      }
+    },
+    "head": {
+      "files": {
+        "check.py": "import sys\nprint('guard passed: regression fixed')\nsys.exit(0)\n"
+      }
+    }
+  },
+  "cmd": "python3 check.py",
+  "timeout": 60,
+  "expect": {
+    "exit": 0,
+    "result": "discriminative",
+    "base_exit": 1,
+    "head_exit": 0,
+    "observation_equal": false
+  }
+}

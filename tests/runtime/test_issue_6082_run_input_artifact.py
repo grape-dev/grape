@@ -1,12 +1,3 @@
-"""Issue #6082：run 落盘登记 input.json 为 artifact + meta.input_hash 独立核验回归。
-
-覆盖 Spec 验收：
-1. ``input.json`` 按 stage+path 可被 artifact 取回（登记前 404 / 登记后 200）；
-2. ``meta.input_hash`` 非空且与 artifact 内容一致，可独立重算；
-3. 缺登记/缺文件时收据显式 ``verifiable=False`` 并带 warning（不静默通过）；
-4. 篡改后重算不一致暴露 ``input_hash_mismatch``；
-5. 路径安全（``..``/绝对路径/符号链接逃逸）、幂等登记、原子写、旧 meta 字段保留。
-"""
 import hashlib
 import json
 import os

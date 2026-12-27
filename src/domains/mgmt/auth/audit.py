@@ -1,76 +1,129 @@
-"""审计日志——append-only + 哈希链。
-
-每条日志记录前一条的哈希值，任何篡改会断链。
-使用自增序列号保证链顺序，数据库行锁保证并发安全。
-不记录密码、验证码等敏感信息。
-"""
 import hashlib
 import json
 import re
 
 from src.kernel.config import log
-# 审计表归 mgmt 域：worker/event 进程调用时必须走 owner 连接，否则会写进
-# 进程本库（runtime）——三库下要么 1146 被吞，要么拆断审计哈希链。
 from src.kernel.owner_db import db_pair
 
 db, db_lock = db_pair("mgmt")
 
 
-# 事件类型
+ADMIN_ACTION_EVENT_TYPES = frozenset({
+    "admin_config_updated",
+    "admin_job_redriven",
+    "admin_job_redrive_failed",
+    "admin_template_published",
+    "admin_template_publish_failed",
+    "admin_template_disabled",
+    "admin_template_deleted",
+    "admin_template_cleanup_missing",
+    "admin_templates_scanned",
+    "admin_scan_job_enqueued",
+    "admin_scan_job_wait_failed",
+    "admin_probe_job_enqueued",
+    "admin_worker_renamed",
+    "admin_worker_disabled",
+    "admin_worker_enabled",
+    "admin_worker_device_reset",
+    "admin_worker_reissue_failed",
+    "admin_worker_disable_failed",
+    "admin_worker_enable_failed",
+    "admin_worker_revoke_credential_delete_failed",
+    "admin_worker_revoke_relay_reclaim_failed",
+    "admin_provider_created",
+    "admin_provider_updated",
+    "admin_provider_deleted",
+    "admin_provider_disabled_on_revoke",
+    "admin_provider_observe_enqueued",
+    "admin_sandbox_kill_enqueued",
+    "admin_sandbox_kill_failed",
+    "admin_system_llm_created",
+    "admin_system_llm_updated",
+    "admin_system_llm_enabled",
+    "admin_system_llm_disabled",
+    "admin_system_llm_deleted",
+})
+ADMIN_CONFIG_LEGACY_EVENT_TYPES = frozenset({"admin_config_saved"}) | ADMIN_ACTION_EVENT_TYPES
+
 EVENT_TYPES = frozenset({
-    "issue_status_failed_backfill",  # C3 审计：sweeper 批量把 processing 卡回填为 failed（Issue #5087）
-    "register",                    # 注册成功
-    "login_success",               # 登录成功
-    "login_failed",                # 登录失败
-    "password_reset",              # 密码重置
-    "password_change",             # 密码修改
-    "email_change",                # 邮箱变更
-    "bind",                        # 第三方绑定
-    "unbind",                      # 第三方解绑
-    "transfer_bind",               # 绑定转移到另一个账号（此前不在白名单 → 转移动作没有任何审计行）
-    "login_rename",                # 第三方登录名变更（Issue #497：external_id 不变、login 变）
-    "nickname_sync",               # 登录回流同步展示昵称（Issue #6416：仅未手动接管的账号）
-    "account_disabled",            # 账号禁用
-    "account_restored",            # 账号恢复
-    "account_locked",              # 账号锁定
-    "account_unlocked",            # 账号解锁
-    "account_deleted",             # 账号注销
-    "account_anonymized",          # 账号匿名化（冷静期到期自动执行）
-    "set_password",                # 设置密码（无密码用户）
-    "admin_user_created",          # admin 手动创建用户
-    "admin_user_edited",           # admin 编辑用户信息
-    "admin_password_reset",        # admin 重置用户密码
-    "admin_whitelist_added",       # admin 添加登录白名单
-    "admin_whitelist_deleted",     # admin 删除登录白名单
-    "admin_whitelist_toggled",     # admin 切换白名单开关
-    "admin_login_failed",          # admin 登录失败
-    "admin_signup_whitelist_added",   # admin 添加注册白名单
-    "admin_signup_whitelist_deleted", # admin 删除注册白名单
-    "admin_allow_signup_toggled",     # admin 切换开放注册开关
-    "admin_password_changed",        # admin 修改自己的密码
-    "admin_config_saved",            # admin 保存平台凭据配置
-    "dev_verification_code_used",   # 固定验证码使用（需求8/16）
-    "repo_cascade_cleanup",         # 仓库级联清理（Issue #340：解除托管/仓库删除清空关联数据）
-    "managed_repo_metadata_update",  # 托管仓库展示元数据回写（C3：列表页改名刷新 UPDATE managed_repos；detail 只记 repo_key/变更字段，不落凭据）
-    "repo_bot_credential_invalidated",  # 仓库级 bot 凭据失效清理（Issue #5472：只剩令牌不再等于有权限；detail 只记 repo/provider/reason/deleted，不落 token）
-    "repo_default_scene_set",       # 仓库默认场景绑定（grape-kit 报告 P3/P5：应用场景 ≠ 切换默认场景，需可审计）
-    "scene_node_skill_set",         # 节点级换技能（QA round-13 C3）：scenes.py PATCH 端点的审计事件类型此前未登记，调用点写了但永不落库
-    "scene_wish_create",           # 场景市场留言创建（QA C3/Issue #6577）：create_scene_wish 写操作须留痕，detail 含 scene_name/problem 摘要，contact 不落明文
-    "scene_practice_create",       # 场景实践分享创建（QA C3/Issue #6577）：create_scene_practice 写操作须留痕，detail 含 scene_id/title
-    "scene_reaction",              # 场景赞踩投票（QA C3/Issue #6577）：set_scene_reaction 写操作须留痕，detail 含 scene_id/value
-    "a2a_force_handoff",            # force 越过 A2A 派发门禁（E1：宿主可用 CLI 带 force，必须服务端留痕）
-    "repo_archive_observed",        # 运行中任务所绑仓库被归档的观测告警留痕（Issue #6045）
-    "repos_issue_closed_autoclose_set",  # issue 关闭自动收口开关写入留痕（QA C3：PUT 落库后补审计）
-    "repos_sre_merge_exempt_set",  # sre 合入豁免开关写入留痕（C3：非查询写操作必须可审计）
-    "scene_skill_scope_repair",   # 场景技能 scope 批量修复（C3/Issue #6499：批量 unbind/copy 写操作须留痕，detail 含 repo/mode/scene_id/actions 摘要）
-    "skill_copied_to_repo",       # 个人技能复制为仓库技能（C3/Issue #6499：copy_skill_to_repo 写新技能须留痕，detail 含 source/target skill_id/repo）
-    "a2a_qa_verdict_force_bypass",  # Issue #5270：force 越过 qa_verdict coding 去重门禁（detail 含 verdict/head 证据）
-    # 运维类破坏性 DDL 留痕（QA C3，2026-11-21）：启动期删副本表 / 列宽 MODIFY
-    "table_copy_cleanup",           # 别域副本表清理（detail: table/owner/rows/db/role/migration/phase）
-    "session_token_key_widen",      # session_api_tokens.session_key 列宽对齐（同一 detail 形状）
-    # Issue #6562：会话令牌生命周期（issue/extend/revoke/leak/rotate）——明细只含
-    # session_key / sha 前缀 / actor / 说明，明文令牌写出前已脱敏。未登记的类型会被
-    # log_audit 直接 return（见上方 warning 分支），审计会静默为零，故必须在此枚举。
+    # 个人 Loop / 技能复制（PR #4659）：三条业务事件若未登记会被 audit 层静默丢弃
+    "scene_copied_to_personal",
+    "skill_copied_to_personal",
+    "skill_copied_to_repo",
+    "skill_copied_to_user",
+    "authz_grant",
+    "authz_revoke",
+    "authz_bundle_created",
+    "authz_legacy_api_key_backfill",
+    "authz_subject_created",
+    "authz_subject_status_changed",
+    "authz_org_default_changed",
+    "authz_repo_default_changed",
+    "authz_bundle_updated",
+    "authz_bundle_deleted",
+    "authz_org_purged",
+    "org_member_role_changed",
+    "issue_status_failed_backfill",
+    "issue_user_id_backfill",
+    "register",
+    "login_success",
+    "login_failed",
+    "password_reset",
+    "password_change",
+    "email_change",
+    "bind",
+    "unbind",
+    "transfer_bind",
+    "login_rename",
+    "nickname_sync",
+    "account_disabled",
+    "account_restored",
+    "account_locked",
+    "account_unlocked",
+    "account_deleted",
+    "account_anonymized",
+    "set_password",
+    "admin_user_created",
+    "admin_user_edited",
+    "admin_password_reset",
+    "admin_password_reset_reauth_failed",
+    "admin_whitelist_added",
+    "admin_whitelist_deleted",
+    "admin_whitelist_toggled",
+    "admin_login_failed",
+    "llm_broker_mode_change",
+    "admin_signup_whitelist_added",
+    "admin_signup_whitelist_deleted",
+    "admin_allow_signup_toggled",
+    "admin_password_changed",
+    "webhook_secret_rotation_auto",
+    "admin_config_saved",
+    "admin_provider_visibility_read_failed",
+    "admin_provider_bound_worker_read_failed",
+    "background_task_failed",
+    "task_llm_blocked",
+    "sandbox_credential_validated",
+    "sandbox_credential_validation_failed",
+    "pull_worker_upgrade_rejected",
+    "dev_verification_code_used",
+    "repo_cascade_cleanup",
+    "managed_repo_metadata_update",
+    "repo_bot_credential_invalidated",
+    "repo_default_scene_set",
+    "scene_node_skill_set",
+    "scene_wish_create",
+    "scene_practice_create",
+    "scene_reaction",
+    "a2a_force_handoff",
+    "repo_archive_observed",
+    "repos_issue_closed_autoclose_set",
+    "repos_sre_merge_exempt_set",
+    "scene_skill_scope_repair",
+    "skill_copied_to_repo",
+    "a2a_qa_verdict_force_bypass",
+    "table_copy_cleanup",
+    "session_token_key_widen",
+    "dead_table_retirement",
     "session_token_issue",
     "session_token_extend",
     "session_token_revoke",
@@ -83,12 +136,18 @@ EVENT_TYPES = frozenset({
     "task_token_renewed",             # 任务会话 token 轮换（MR !3138 R7 C3：tk_ 续签是凭据生命周期写操作，必须可审计；detail 只放 task_id/agent_type/expires_at，不落 token 值）
     "task_commit_binding_set",        # 任务提交绑定写入/覆盖（Issue #6158：任务↔工作区↔提交三元组写操作须留痕；detail 只放 task_id/repo_key/task_sha，不落凭据）
     "task_commit_binding_conflict",   # 任务提交绑定 CAS 冲突被拒（Issue #6158：并发丢失更新拦截须可归因；detail 只放 task_id/expected_old_sha/current_task_sha/reason）
+    # Issue #4809 C3：云沙箱对账 sweeper 的系统自动写操作，与人工终态操作同口径留痕。
+    # detail 只放 task_id / sandbox 行 id / sandbox_id / reason / from-to 状态。
+    "task_state_desync_converged",    # 沙箱已异常终态而任务仍 dispatched/running → 系统收敛任务 failed
+    "sandbox_orphan_reclaimed",       # 台账 live 但任务终态/缺失且停止续租 → 杀箱并置 killed 归还槽位
+    "sandbox_slot_leaked",            # 回收后杀箱失败，槽位仍泄漏（行置 kill_failed，下轮重试）
     "credential_reveal",            # 凭据明文按需取回（Issue #474 方案A：二次确认后当次返回，detail 含 provider/field，不落明文）
     "runtime_credential_issued",     # worker 凭据发放留痕
     "runtime_credential_repos_updated",  # 凭据绑定仓库集合全量替换（Issue #5237 C3：直接改变授权/派发边界，必须可归因；detail 只记 cred_id/旧新集合/operator，不落密钥）
     "runtime_credential_scope_changed",  # 凭据 scope 切换（Issue #5237 C3：切 scope 全量重写绑定集合，同样改变授权/派发边界；detail 只记 cred_id/scope/旧新集合/operator，不落密钥）
     "install_host_updated",          # 安装机池容量/启停改动留痕（QA C3 2026-12-08 r14：管理面人为改 max_instances/enabled 会直接改变派单面，普通 log 无 append-only 链；detail 只记 operator/hid/旧→新值串，不含凭据材料）
     "llm_credential_toggle",         # 用户级 LLM 凭据启停留痕（QA M2 整改 2026-12-05：新增 toggle 写操作此前仅 log.info，无审计链；detail 只记 cred_id/enabled，不落密钥）（Issue #4422 global 收口 · QA C3：管理台发放全平台可用的 global 凭据属最高特权路径，必须可归因取证；detail 只记 cred_id/name/scope/operator，不落 token 明文/哈希）
+    "repo_llm_credential_deleted",  # 仓库共享 LLM 凭据删除留痕（实删与幂等命中两分支均须可归因；detail 只记 cred_id/repo_key/deleted，不落密钥）
     "runtime_credential_revoked",    # 凭据吊销留痕（Issue #4422 管理台吊销 global：删除式吊销不可逆且级联清理引擎行，管理动作必须可归因；detail 只记 cred_id/scope/proxy_owner）（Issue #4422 global 收口 · QA C3：管理台发放全平台可用的 global 凭据属最高特权路径，必须可归因取证；detail 只记 cred_id/name/scope/operator，不落 token 明文/哈希）
     "credential_decrypt_failed",    # 渠道表凭据密文解密失败（Issue #3054 P1-3：密钥事故显式化，detail 只记 provider/field/column/kid/error，不落密文与明文）
     "scene_secret_reveal",          # 场景自定义变量密钥明文按需取回（Issue #885：二次确认后当次返回，detail 含 scene_id/repo_key/name，不落明文）
@@ -99,6 +158,9 @@ EVENT_TYPES = frozenset({
     "webhook.stale_clear",          # 路径 A 残留验签密钥清理（同 detail 形状，action=secret_cleared/secret_clear_failed）
     "im_installation_change",       # IM 渠道安装变更（凭证保存/解绑/引擎启停/卡片配置；detail 只记动作与标识，不含 secret）
     "org_repo_bind",                # 组织关联托管仓库
+    "org_repo_bind_reclaim",        # 组织升级回收归属残留（清归属/失效 hook；detail 含前归属方）
+    "knowledge_entry_create",        # 任务会话登记知识条目（Issue #5974 C3：tk_ 凭据新增非查询写通道必须可审计）
+    "knowledge_entry_delete",        # 托管者撤销 agent 知识条目（Issue #5974 C3：撤销连带删 OBS/工作区文件，必须可追溯）
     "org_repo_branch_set",          # 组织关联仓库分析分支变更（含首次关联/重绑/独立切换端点）
     "org_repo_map_analyze",         # 组织仓库地图：单仓分析
     "org_repo_map_analyze_all",     # 组织仓库地图：全量分析
@@ -159,12 +221,16 @@ EVENT_TYPES = frozenset({
     "event_self_loop_cleared",      # owner/维护者受控清除自循环拦截标记并重派（Issue #4965：detail 含 actor/repo_key/event_seq/reason/清除计数，不含 secret）
     "issue_terminal_disposition",   # 终态载体单人工处置（Issue #2816：new_carrier/reassign/close，detail 含 repo_key/issue_id/action/结果，不含 secret）
     "issue_review_decided",         # 审核决策留痕（Issue #4359：tko_ review_decide，detail 含 repo_key/issue_id/issue_number/decision/target/result/changed/auth_type/task_id，不含 secret）
+    "issue_attachment_pre_uploaded",  # Issue #7503：建单前临时附件写入 pending（detail 含 repo_key/safe_name/original_name/size，不含文件内容）
+    "issue_attachment_pre_deleted",   # Issue #7503：删除 pending 临时附件（detail 含 repo_key/filename，不含文件内容）
     "git_proxy_access",             # Git smart-HTTP 代理访问（P0-1：detail 含 repo_key/session_key/task_id/method/path/status，不含 token/PAT）
     "git_repo_write",               # Git 仓库写动作（P0-2 审计：detail 含 repo_key/session_key/method/path/result，不含 secret）
     "git_repo_bot_credential_used",   # 平台任务回落平台 bot PAT（api/git_repo_api.py::_audit_bot_credential；detail 含 repo_key/provider/session_key/task_id/agent_type/credential_source，不含 token）
     "takeover_aborted",             # 接管会话被外部取消/abort（S-3/S-4：detail 含 repo_key/session_id/task_id/reason/actor，不含 secret）
     "takeover_started",             # 接管会话创建（S-3：detail 含 repo_key/session_id/task_id/issue_id/agent_type/host，不含 secret）
     "skill_comment_posted",          # 技能详情页发表评论（Issue #3168 D11：detail 含 skill_id/comment_id/字数，不落评论原文）
+    "scene_comment_posted",          # 场景概览发表评论（Issue #6780：detail 含 scene_id/comment_id/字数，不落评论原文）
+    "pr_failure_disposition_registered",  # PR 失败处置登记（Issue #6789 C3：detail 含 repo/pr/seq/action/reason 摘要，不落 evidence 全文）
     "skill_meta_patched",            # 技能元信息免传包更新（Issue #3202：detail 含 skill_id/更新字段名列表，不记值）
     "skill_version_created",         # 技能版本行写入（Issue #3168：detail 含 skill_id/version，上传/更新/重传共用）
     "engine_tag_change",            # 引擎角色标签写入（Issue #3396 F2：add/update/delete/set，detail 含 runtime_id/tag(s)/enabled/priority，不含凭据）
@@ -182,18 +248,44 @@ EVENT_TYPES = frozenset({
     "repos_favorite_remove",        # 取消项目关注（Issue #4962：repos.py::remove_repo_favorite，detail 含 repo_key/is_favorite）
     "admin_auth_channels_saved",    # admin 保存登录渠道（admin/routes.py）
     "admin_obs_alert_policy_updated",  # admin 更新可观测告警策略（admin/routes.py）
+    "admin_obs_logs_backfilled",  # admin 回填 obs_log 断流窗口（admin/routes.py）
     "admin_vcs_platforms_saved",    # admin 保存 VCS 平台卡（admin/platform_cards/service.py）
     "email_change_no_secondary_factor",  # 无次要因子改邮箱（auth/email_change.py）
     "beta_apply_email_sync",            # 内测申请邮箱同步到账号安全（Issue #4481；detail 含 action/provider/脱敏邮箱，不落明文 PII）
+    "beta_apply_verify_issued",         # 核验凭据签发（Issue #6300；detail 含 provider/脱敏 login，不落凭据本体）
+    "beta_apply_verify_accepted",       # 提交端凭据验签通过（Issue #6300；detail 含 provider/脱敏 login）
+    "beta_apply_verify_rejected",        # 提交端凭据验签拒绝（Issue #6300；detail 含 reason/provider/脱敏 login）
     "issue_reopened_from_completed",     # 已完成需求被重新打开（runtime/routes/issues.py）
+    "issue_reactivated",                 # 中转/失败态回迁可处理态（Issue #6905：awaiting_input/pending_review/failed → processing，detail 含 from/to）
     "issue_comment_attachment_transfer",  # 评论附件转存结果留痕（Issue #5316 / 架构闸 C3：detail 含 repo_key/issue_number/ok/failed 列表（comment_id/file_key/filename/reason），不含 token/下载内容）
     "placeholder_merge",            # 占位账号合并（grape_auth.py）
     "rebind",                       # 第三方重新绑定（grape_auth.py）
     "repo_migrate",                 # 仓库账本迁移（kernel/repo_migrate.py）
     "scene_copy",                   # 场景复制（mgmt/routes/scenes.py）
     "runtime_credential_force_revoke",  # 强制吊销沙箱凭据（Issue #4453 S-C7/C3：confirm=true 带活跃箱吊销，detail 只含凭据 id 与活跃数）
-})
+    "folded_issue_finalize",         # 折叠 Issue 终结留痕（Issue #2075 / 架构闸 C3：承载 PR 合入后终结被折叠 Issue；detail 含 repo_key/issue_number/carrier_pr/source/status，不含凭据）
 
+    "sandbox_ledger_purged",
+    "engine_health_recalc",
+    "devbox_credential_reissued",
+    "repos_webhook_backfill",
+    "notify_pref_repo_delete",
+    "runtime_credentials_merged",
+    "issue_reactivated",
+    "obs_incident_issue_register",
+    "repos_local_demo_ensure",
+    "devbox_reissue_rate_limited",
+    "chat_task_cancelled",
+    "branch_guard_fail_open",
+    "runtime_credential_renamed",
+    "devbox_credential_reissue_failed",
+    "repos_host_takeover",
+    "notify_pref_repo_update",
+    "repos_scene_recommend_config_set",
+    "runtime_credential_max_concurrent_set",
+    "issue_created",
+    "notify_pref_update",
+}) | ADMIN_ACTION_EVENT_TYPES
 
 def _now_str() -> str:
     import time
@@ -201,7 +293,6 @@ def _now_str() -> str:
 
 
 def _get_last_hash() -> str:
-    """获取最后一条审计日志的哈希值。"""
     try:
         with db_lock:
             c = db.cursor()
@@ -215,7 +306,6 @@ def _get_last_hash() -> str:
 
 
 def _next_seq() -> int:
-    """获取下一个序列号。"""
     try:
         with db_lock:
             c = db.cursor()
@@ -228,20 +318,17 @@ def _next_seq() -> int:
 
 def log_audit(
     event_type: str,
-    user_id: "str | int" = 0,   # uuid7 主键 TEXT（operator 侧 admin id 仍可为 int）
+    user_id: "str | int" = 0,
     operator_id: "str | int" = 0,
     ip: str = "",
     detail: "dict | None" = None,
 ) -> None:
-    """记录审计日志。
+    from src.api.audit_boot import audit_enabled
+    if audit_enabled():
+        from src.domains.mgmt.audit.bridge import legacy_log_audit
 
-    参数：
-    - event_type: 事件类型（见 EVENT_TYPES）
-    - user_id: 被操作的用户 ID
-    - operator_id: 操作者 ID（管理员操作时与 user_id 不同）
-    - ip: 请求 IP
-    - detail: 附加信息（JSON，不可包含密码/验证码等敏感信息）
-    """
+        return legacy_log_audit(event_type, user_id, operator_id, ip, detail)
+
     if event_type not in EVENT_TYPES:
         log.warning(f"Unknown audit event type: {event_type}")
         return
@@ -254,7 +341,6 @@ def log_audit(
                 prev_hash = _get_last_hash()
                 created_at = _now_str()
 
-                # 构建哈希内容
                 content = json.dumps({
                     "seq": seq,
                     "event_type": event_type,
@@ -267,7 +353,6 @@ def log_audit(
                 }, sort_keys=True, ensure_ascii=False)
                 curr_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
 
-                # 插入（seq UNIQUE 约束——集群并发时冲突重试）
                 try:
                     c.execute(
                         "INSERT INTO audit_logs "
@@ -279,23 +364,18 @@ def log_audit(
                          prev_hash, curr_hash, created_at),
                     )
                     db.commit()
-                    return  # 成功，退出重试循环
+                    return
                 except Exception as insert_err:
                     db.rollback()
                     if attempt < 2:
-                        # seq 冲突，重试（重新获取 seq + prev_hash）
                         continue
-                    raise insert_err  # 最后一次重试仍失败，抛出
+                    raise insert_err
     except Exception as e:
         log.warning(f"Audit log failed: {e}")
 
 
-# ---------------------------------------------------------------------------
-# 脱敏工具
-# ---------------------------------------------------------------------------
 
 def mask_email(email: str) -> str:
-    """邮箱脱敏：alice@example.com → a***@example.com"""
     if not email or "@" not in email:
         return email
     name, domain = email.split("@", 1)
@@ -305,7 +385,6 @@ def mask_email(email: str) -> str:
 
 
 def mask_identifier(identifier: str) -> str:
-    """标识符脱敏：邮箱用 mask_email，用户名保留首尾字符。"""
     if "@" in identifier:
         return mask_email(identifier)
     if len(identifier) <= 2:
@@ -313,14 +392,9 @@ def mask_identifier(identifier: str) -> str:
     return f"{identifier[0]}***{identifier[-1]}"
 
 
-# ---------------------------------------------------------------------------
-# 组织审计查询（Issue #2260：只读，不改写入链路/哈希链）
-# ---------------------------------------------------------------------------
 
-# 组织相关事件前缀（组织事件名以此开头）
 _ORG_EVENT_PREFIXES = ("org_repo_", "org_context_", "org_knowledge_")
 
-# 跨仓下派事件（Issue #2112）：实际事件名为 dispatch_*/target_*，无 org_dispatch_ 前缀
 _DISPATCH_EVENT_TYPES = frozenset({
     "dispatch_created",
     "target_created",
@@ -332,14 +406,10 @@ _DISPATCH_EVENT_TYPES = frozenset({
     "dispatch_needs_review",
 })
 
-# 组织审计事件全集（唯一来源：EVENT_TYPES 白名单 + 下派事件），查询只允许命中此集合
 ORG_AUDIT_EVENT_TYPES = frozenset(
     e for e in EVENT_TYPES if e.startswith(_ORG_EVENT_PREFIXES)
 ) | _DISPATCH_EVENT_TYPES
 
-# 前缀别名：用户可传的语义前缀 → 实际事件集合
-#   org_dispatch_ : 实际无此前缀，映射到 6 类下派事件（否则按字面过滤查不到下派记录）
-#   org_provision_: 组织供给 started/completed/failed（Issue #1820 C3 整改）
 _EVENT_TYPE_ALIASES = {
     "org_dispatch_": _DISPATCH_EVENT_TYPES,
     "org_provision_": frozenset({
@@ -348,39 +418,28 @@ _EVENT_TYPE_ALIASES = {
     }),
 }
 
-# detail 脱敏键（归一化分词后按 token 精确/后缀匹配，覆盖 *_token/*_secret/camelCase/Header 式键名）
-#   只放语义明确的片段，避免误伤业务字段（如 repo_key / context_id / target_count）。
 _SENSITIVE_KEY_TOKENS = frozenset({
     "token", "secret", "password", "passwd", "credential", "credentials",
     "authorization", "cookie",
 })
-# 连写形态的后缀（camelCase/下划线/连字符归一后：apiKey→apikey、private_key→privatekey）
 _SENSITIVE_KEY_SUFFIXES = (
     "token", "secret", "password", "passwd", "credential", "credentials",
     "apikey", "privatekey", "accesskey", "signingkey", "secretkey", "sshkey",
     "authorization", "cookie",
 )
 _CONTENT_KEY_TOKENS = frozenset({"content", "body", "text", "markdown", "prompt"})
-# 连写形态后缀：不含 text（"context" 以 text 结尾，误伤组织上下文键）
 _CONTENT_KEY_SUFFIXES = ("content", "body", "markdown", "prompt")
 _MASK_DETAIL_MAX_DEPTH = 3
 _REDACTED = "[REDACTED]"
 
-# 组织审计查询：行流式读取块大小（避免全量 fetchall 进内存）
 _ORG_AUDIT_FETCH_CHUNK = 200
 
-# 键名分词：驼峰边界先拆，再按非字母数字切分
 _CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _KEY_SPLIT = re.compile(r"[^a-z0-9]+")
 _SINCE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}:\d{2})?$")
 
 
 def _resolve_event_types(event_type: str) -> set:
-    """把查询输入解析为白名单内的事件集合（禁止把用户输入拼进 LIKE/IN）。
-
-    解析顺序：空 → 全集；精确命中；前缀别名（org_dispatch_/org_provision_）；
-    否则在 EVENT_TYPES 白名单内做前缀展开。未知前缀返回空集。
-    """
     et = (event_type or "").strip()
     if not et:
         return set(ORG_AUDIT_EVENT_TYPES)
@@ -393,7 +452,6 @@ def _resolve_event_types(event_type: str) -> set:
 
 
 def _normalize_since(since: str) -> str:
-    """规范化 since：仅接受无时区的 YYYY-MM-DD / YYYY-MM-DD HH:MM:SS。"""
     s = (since or "").strip()
     if not s:
         return ""
@@ -405,7 +463,6 @@ def _normalize_since(since: str) -> str:
 
 
 def _parse_detail(raw) -> dict:
-    """detail 文本 → dict（非法/非对象 → 空 dict）。"""
     if isinstance(raw, dict):
         return raw
     if not raw:
@@ -418,7 +475,6 @@ def _parse_detail(raw) -> dict:
 
 
 def _org_matches(detail: dict, org_id: str) -> bool:
-    """组织归属匹配：主键 org_id；org_repo_transfer 只写 source/target 也需纳入。"""
     for key in ("org_id", "source_org_id", "target_org_id"):
         try:
             if str(detail.get(key) or "") == str(org_id):
@@ -429,17 +485,11 @@ def _org_matches(detail: dict, org_id: str) -> bool:
 
 
 def _key_tokens(key) -> list:
-    """键名归一化分词：camelCase / 连字符 / 下划线 / 空格统一拆成小写 token。
-
-    例：`X-Auth-Token` → [x, auth, token]；`clientSecret` → [client, secret]；
-    `repo_key` → [repo, key]（key 不在敏感集合，保留业务标识）。
-    """
     spaced = _CAMEL_BOUNDARY.sub("_", str(key))
     return [t for t in _KEY_SPLIT.split(spaced.lower()) if t]
 
 
 def _key_kind(key) -> str:
-    """键名分类：'content'（正文，剔除）/ 'sensitive'（敏感，替换）/ ''（保留）。"""
     tokens = _key_tokens(key)
     compact = "".join(tokens)
     if any(t in _SENSITIVE_KEY_TOKENS for t in tokens) or compact.endswith(
@@ -452,11 +502,6 @@ def _key_kind(key) -> str:
 
 
 def mask_detail(value, _depth: int = 0):
-    """递归脱敏 detail（最深 3 层）：敏感键 → [REDACTED]，正文键直接剔除。
-
-    超出深度上限按 fail-closed 处理：整棵子树替换为 [REDACTED]，
-    不原样返回（否则深层嵌套的敏感数据会绕过脱敏直接外泄）。
-    """
     if _depth > _MASK_DETAIL_MAX_DEPTH:
         return _REDACTED
     if isinstance(value, dict):
@@ -477,20 +522,6 @@ def mask_detail(value, _depth: int = 0):
 
 def query_org_audit(org_id: str, event_type: str = "", limit: int = 50,
                     offset: int = 0, since: str = "") -> dict:
-    """组织审计只读查询（Issue #2260）。
-
-    - 事件集合以 EVENT_TYPES 白名单展开（前缀/别名；未知前缀 → 空页），不拼接 LIKE。
-    - 组织隔离在 Python 解析 detail（匹配 org_id / source_org_id / target_org_id），
-      兼容 SQLite/MySQL 双后端（不用各家不一致的 JSON 函数）。
-    - 排序 `id DESC`；`total` 为匹配总数（与分页一致）；`limit` 夹取 1..200（默认 50），
-      `offset` 夹取 >=0；`since` 与 created_at 文本比较。
-    - 内存/CPU 有界：行按固定块流式读取（不全量 fetchall），`mask_detail` 只作用于
-      当前分页窗口内的记录（先切片后脱敏），审计量增长不会带来线性内存/脱敏开销。
-      `total` 仍需扫描候选行（detail 无派生列/索引，见后续 Issue）。
-
-    注：`org_provision_` 前缀对应组织供给 started/completed/failed 审计。
-    按空页返回，本次不新增写入。
-    """
     try:
         limit = int(limit)
     except (TypeError, ValueError):
@@ -520,6 +551,7 @@ def query_org_audit(org_id: str, event_type: str = "", limit: int = 50,
 
     matched_total = 0
     page: list = []
+    from src.kernel.audit.privacy import unprotect_row
     with db_lock:
         c = db.cursor()
         c.execute(sql, params)
@@ -534,10 +566,9 @@ def query_org_audit(org_id: str, event_type: str = "", limit: int = 50,
                 if not _org_matches(detail, org_id):
                     continue
                 matched_total += 1
-                # 先切片后脱敏：窗口外的行只计数，不构造记录、不做递归脱敏
                 if matched_total <= offset or len(page) >= limit:
                     continue
-                rec = dict(zip(cols, row))
+                rec = unprotect_row(dict(zip(cols, row)))
                 rec["detail"] = mask_detail(detail)
                 page.append(rec)
 
@@ -547,3 +578,19 @@ def query_org_audit(org_id: str, event_type: str = "", limit: int = 50,
         "limit": limit,
         "offset": offset,
     }
+
+
+EVENT_TYPES = frozenset(set(EVENT_TYPES) | {
+    "security_key_rotation",
+    "security_key_rotation_error",
+    "security_keyring_import",
+    "security_plaintext_scrub",
+    # Issue #6859：逐 PR 审查锚点 PUT 写入留痕（未登记的类型会被 log_audit 丢弃）。
+    "pr_review_anchor_set",
+})
+
+try:
+    from src.kernel.security_audit import register_writer as _register_security_audit_writer
+    _register_security_audit_writer(log_audit)
+except Exception:
+    pass

@@ -1,21 +1,3 @@
-"""Issue #4349 原子契约测试：v2 engine_uid 失效（stale）观测治理。
-
-覆盖（Issue #4349 Spec 评论 203688397 的 In Scope / Acceptance）：
-- R1 `_resolve_runtime_by_uid()` stale uid：逐请求 WARNING → 一次性 ERROR +
-  按 (uid, credential_id) 窗口限频；窗口内静默、窗口翻转恢复；回退命中时
-  stale 报告关联回退行（/runtimes 详情 stale 标记来源）。
-- R2 `runtime_heartbeat_v2()` stale 段：同款限频 ERROR + 指标计数 + 同请求
-  runtime_ids 尽力关联；「stale_uids 非空且 runtime_ids 为空」的心跳丢失
-  分支显式计数告警（grape_runtime_v2_heartbeat_uid_lost_total + 限频 ERROR）。
-- R3 stale 报告注册表：凭据隔离、TTL 剪枝、快照结构（JSON 友好类型）。
-- R4 `/settings/agent-runtimes`（列表+详情共用 get_agent_runtimes）engine_uid
-  比对字段：报告关联到本行 → engine_uid_status=stale；否则 matched。
-- R5 前端/locales 接线守卫（源级，同 test_vue_shell_and_engine_detail.py 模式）。
-
-测试 seam：路由函数直调 + monkeypatch 路由模块 db/db_lock 为临时 SQLite
-（同 test_issue_1011_claim_v2.py）；详情端点用 TestClient + 全局测试库
-（同 test_issue_3396_tags_write_permission.py 模式）。
-"""
 import hashlib
 import json
 import os
@@ -68,7 +50,6 @@ def env(tmp_path, monkeypatch):
 
 
 class _FakeClock:
-    """可控时钟：绕过真实 time.time 验证限频窗口边界（不用 sleep 拖慢测试）。"""
 
     def __init__(self, start=1_000_000.0):
         self.now = start
@@ -77,20 +58,15 @@ class _FakeClock:
         return self.now
 
 
-# ---------------------------------------------------------------------------
-# R1 · v2 claim resolve：stale uid 限频 ERROR + 回退行关联
-# ---------------------------------------------------------------------------
 
 class TestResolveStaleRateLimitedError:
     def test_stale_fallback_hit_one_error_per_window(self, env, caplog):
-        # 两次 stale 命中（回退 rid=2 命中）：窗口内只有第 1 条 ERROR
         with caplog.at_level("ERROR"):
             assert rt._resolve_runtime_by_uid(UID_STALE, 2, 7) == 2
             assert rt._resolve_runtime_by_uid(UID_STALE, 2, 7) == 2
         errs = [r for r in caplog.records
                 if r.levelname == "ERROR" and "engine_uid not found (stale?)" in r.getMessage()]
         assert len(errs) == 1, "窗口内第 2 次命中应被限频（不得逐请求刷屏）"
-        # 计数/关联不受日志限频影响
         reps = stale_uid.reports_for_credential(7)
         assert len(reps) == 1 and reps[0]["uid"] == UID_STALE
         assert reps[0]["count"] == 2, "指标口径按次累加，不受日志限频影响"
@@ -102,8 +78,8 @@ class TestResolveStaleRateLimitedError:
         monkeypatch.setattr(stale_uid.time, "time", clock.time)
         with caplog.at_level("ERROR"):
             rt._resolve_runtime_by_uid(UID_STALE, 2, 7)
-            rt._resolve_runtime_by_uid(UID_STALE, 2, 7)      # 窗口内 → 静默
-            clock.now += stale_uid.log_window_s() + 1        # 翻窗 → 新一条 ERROR
+            rt._resolve_runtime_by_uid(UID_STALE, 2, 7)
+            clock.now += stale_uid.log_window_s() + 1
             rt._resolve_runtime_by_uid(UID_STALE, 2, 7)
         errs = [r for r in caplog.records
                 if r.levelname == "ERROR" and "engine_uid not found (stale?)" in r.getMessage()]
@@ -125,7 +101,6 @@ class TestResolveStaleRateLimitedError:
         assert stale_uid.reports_for_credential(7) == [], "uid 命中不应产生 stale 报告"
 
     def test_credential_isolated(self, env, caplog):
-        # 他人凭据视角：UID_A 属凭据 7，在凭据 8 视角 = stale
         with caplog.at_level("ERROR"):
             with pytest.raises(HTTPException):
                 rt._resolve_runtime_by_uid(UID_A, 0, credential_id=8)
@@ -133,9 +108,6 @@ class TestResolveStaleRateLimitedError:
         assert stale_uid.reports_for_credential(7) == [], "报告按凭据隔离"
 
 
-# ---------------------------------------------------------------------------
-# R2 · heartbeat-v2：stale 段限频 + 心跳丢失分支计数告警
-# ---------------------------------------------------------------------------
 
 class _FakeRequest:
     def __init__(self):
@@ -166,11 +138,9 @@ class TestHeartbeatStaleObservability:
         assert len(errs) == 1, "stale 段一条 ERROR（本请求单 uid 首现）"
         rep = stale_uid.reports_for_credential(7)[0]
         assert rep["sources"] == ["heartbeat"] and rep["runtime_ids"] == [2]
-        # 有 runtime_ids 回退 → 不是心跳丢失分支
         assert stale_uid.heartbeat_lost_count() == 0
 
     async def test_stale_only_no_fallback_lost_alert(self, env, monkeypatch, caplog):
-        """验收分支：stale_uids 非空且 runtime_ids 为空 → 指标 + 显式告警。"""
         seen = {}
         _stub_v1_heartbeat(monkeypatch, seen)
         with caplog.at_level("ERROR"):
@@ -206,9 +176,6 @@ class TestHeartbeatStaleObservability:
         assert stale_uid.heartbeat_lost_count() == 0
 
 
-# ---------------------------------------------------------------------------
-# R3 · 报告注册表：TTL 剪枝与快照口径
-# ---------------------------------------------------------------------------
 
 class TestStaleUidRegistry:
     def test_ttl_prune(self, env, monkeypatch):
@@ -234,12 +201,8 @@ class TestStaleUidRegistry:
         assert stale_uid.log_window_s() == 120.0
 
 
-# ---------------------------------------------------------------------------
-# R4 · /settings/agent-runtimes engine_uid 比对字段（列表+详情共用出口）
-# ---------------------------------------------------------------------------
 
 def _mk_credential_engine(owner_name="owner_4349", scope="user", owner_id="4349"):
-    """全局测试库建凭据+引擎行（同 test_issue_3396 模式），返回 (cid, rid)。"""
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         c = db.cursor()
@@ -281,7 +244,6 @@ def detail_env(monkeypatch):
                               _resolve_user_or_platform_admin)
     stale_uid.clear()
     cid, rid_assoc, rid_clean = _mk_credential_engine()
-    # 模拟该凭据下引擎上报失效 uid（claim 回退命中 rid_assoc 的场景）
     stale_uid.record_stale(UID_STALE, cid, "resolve", runtime_ids=(rid_assoc,))
     user = {"id": 4349, "username": "owner_4349", "auth_type": "jwt", "is_platform_admin": False}
     app.dependency_overrides[_resolve_user_or_platform_admin] = lambda: user
@@ -298,7 +260,6 @@ def detail_env(monkeypatch):
 
 class TestRuntimeDetailEngineUidComparison:
     def test_detail_exposes_stale_marker(self, detail_env):
-        """报告关联到的引擎行标 stale，其余同行 matched（详情可见比对结果）。"""
         client, cid, rid_assoc, rid_clean = detail_env
         r = client.get(f"/api/settings/agent-runtimes/{rid_assoc}")
         assert r.status_code == 200, r.text
@@ -306,13 +267,11 @@ class TestRuntimeDetailEngineUidComparison:
         assert d["engine_uid"] == UID_B, "DB 行 engine_uid 应透出"
         assert d["engine_uid_status"] == "stale"
         assert any(rep["uid"] == UID_STALE for rep in d["engine_uid_stale_reports"])
-        # 同凭据未关联到报告的引擎行：报告列表仍可见（凭据维度），本行状态 matched
         r2 = client.get(f"/api/settings/agent-runtimes/{rid_clean}")
         assert r2.status_code == 200, r2.text
         d2 = r2.json()
         assert d2["engine_uid_status"] == "matched"
         assert d2["engine_uid_stale_reports"], "凭据级报告随详情带出供比对"
-        # 列表端点同字段（同 get_agent_runtimes 出口）
         r3 = client.get("/api/settings/agent-runtimes")
         assert r3.status_code == 200, r3.text
         by_id = {row.get("id"): row for row in r3.json()["runtimes"]}
@@ -320,7 +279,6 @@ class TestRuntimeDetailEngineUidComparison:
         assert by_id[rid_clean]["engine_uid_status"] == "matched"
 
     def test_detail_without_reports_matched(self, detail_env, monkeypatch):
-        """无 stale 报告的凭据：所有引擎行 matched，报告列表为空。"""
         stale_uid.clear()
         client, cid, rid_assoc, rid_clean = detail_env
         r = client.get(f"/api/settings/agent-runtimes/{rid_clean}")
@@ -330,9 +288,6 @@ class TestRuntimeDetailEngineUidComparison:
         assert d["engine_uid_stale_reports"] == []
 
 
-# ---------------------------------------------------------------------------
-# R5 · 前端 / locales 接线守卫（源级）
-# ---------------------------------------------------------------------------
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
@@ -343,7 +298,6 @@ def _read(path):
 
 
 def test_frontend_detail_modal_wiring():
-    """引擎详情弹窗展示 engine_uid 比对结果（stale 标记 + tooltip 文案）。"""
     vue = _read(os.path.join(ROOT, "src/api/frontend/app/src/views/RuntimesView.vue"))
     assert "engine_uid_status === 'stale'" in vue
     assert "engineUidStaleTitle" in vue
@@ -359,7 +313,6 @@ def test_frontend_locale_keys_present():
 
 
 def test_metrics_and_lost_branch_wiring():
-    """runtime.py 心跳丢失分支与指标接线守卫（防回归静默化）。"""
     src = _read(os.path.join(ROOT, "src/domains/runtime/routes/runtime.py"))
     assert "record_heartbeat_lost(" in src
     assert "grape_runtime_v2_stale_uid_total" in _read(

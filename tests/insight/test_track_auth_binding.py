@@ -1,11 +1,3 @@
-"""A9 / C3 / CS8 回归：设备令牌绑定 grape 身份、签发留审计、catalog min/max 真执行。
-
-架构守护 3.0 复审的三条整改，每条都以「外部可观察结果」断言：
-
-- A9：``/device-token`` 必须有 grape 认证；令牌绑 ``device_id + app_id``，换 app 直接 401
-- C3：签发落一条 ``device_token_issued`` 审计（不记令牌本身）
-- CS8：catalog 里声明的 ``min/max`` 越界必须被拒，且拒收原因是固定枚举 ``enum_mismatch``
-"""
 import time
 
 import pytest
@@ -47,7 +39,6 @@ def _pageview(eid: str) -> dict:
             "ts": int(time.time() * 1000), "page": {"id": "panel"}}
 
 
-# ── A9：签发必须带 grape 认证 ──────────────────────────────────
 def test_device_token_requires_grape_auth():
     resp = TestClient(_authed_app()).post(
         "/api/track/device-token", json={"device_id": "dev-noauth"},
@@ -66,11 +57,9 @@ def test_device_token_binds_app_and_is_audited(monkeypatch):
 
     ok, why, claims = token.verify(issued, device, APP_ID)
     assert ok and claims.get("a") == APP_ID, why
-    # 换一个 app 用同一令牌 → 绑定不符
     bad, why2, _ = token.verify(issued, device, "other-app")
     assert not bad and why2 == "app_mismatch", why2
 
-    # C3：审计表里有这一行，且不含令牌本身（C1：actor/device 落库为 PBKDF2 伪名）
     with db_lock:
         row = db.execute(
             "SELECT event_type, actor_user_id, app_id, device_id, detail_json, ip "
@@ -78,7 +67,6 @@ def test_device_token_binds_app_and_is_audited(monkeypatch):
     assert row and row[0] == "device_token_issued" and row[1] == privacy.user_ref("u-a9") and row[2] == APP_ID
     assert device not in str(row[3]), "审计里不能落明文 device_id"
     assert issued not in (row[4] or ""), "审计里不能落令牌本身"
-    # C1：审计里的 ip 只许是空串或 HMAC 截断值（16 hex），绝不允许明文 IP
     ip = row[5] or ""
     assert ip == "" or (len(ip) == 16 and all(c in "0123456789abcdef" for c in ip)), ip
     assert ip not in ("127.0.0.1", "::1", "testclient"), "审计里不能落明文 IP"
@@ -90,7 +78,6 @@ def test_expired_device_token_rejected():
     assert not ok and why == "expired", why
 
 
-# ── A9：匿名通道只认有效令牌 ──────────────────────────────────
 def test_collect_anon_rejects_forged_token():
     body = {"device_token": "forged.not.a.token",
             "app": {"id": APP_ID, "version": "0.0.0"},
@@ -115,9 +102,7 @@ def test_collect_anon_rejects_app_mismatch(monkeypatch):
     assert resp.status_code == 401, resp.text
 
 
-# ── CS8：catalog 的 min/max 必须执行 ─────────────────────────
 def test_props_min_max_enforced():
-    # config.save.changed_fields 声明 min=0 / max=20
     bad = {"event_id": "e-range", "name": "config.save", "type": "action",
            "ts": int(time.time() * 1000), "props": {"changed_fields": 21, "ok": True}}
     evt, why = val.check_event(bad, anon=False)
@@ -130,11 +115,9 @@ def test_props_min_max_enforced():
 
 
 def test_reject_reason_is_fixed_enum():
-    """面板按枚举过滤，任何带键名拼接的 reason 都必须被收口。"""
     assert val.normalize_reason("bad_enum:node") == "enum_mismatch"
     assert val.normalize_reason("action_not_allowed_on_anon") == "not_allowed_on_anon"
     assert val.normalize_reason("something_we_never_defined") in val.REJECT_REASONS
-    # 代码里实际会产出的原因全部落在枚举内
     for r in ("unknown_event", "bad_type", "page_id_required", "event_too_large",
               "clock_skew", "missing_event_id"):
         assert val.normalize_reason(r) in val.REJECT_REASONS

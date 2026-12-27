@@ -1,13 +1,3 @@
-"""D109 导入/扫描服务：split mode 六类判定（UC-D109-01..09/16/25/26）。
-
-覆盖：
-- 首次导入 → 幂等（第二次全 skipped 且 epoch 不变）
-- 改内容 → updated；删文件 → orphaned 软删；orphaned 原样加回 → 恢复
-- manual 行不被覆盖
-- 未知配置键 → 该 provider failed、其他 provider 照常导入
-- 纯登录渠道不派生幽灵 link；显式 link 指向不存在平台 → failed
-- preview 不写库
-"""
 from __future__ import annotations
 
 import json
@@ -49,7 +39,6 @@ def session():
 
 @pytest.fixture()
 def cfg(tmp_path):
-    """最小配置目录：两个仓库平台 + 两个登录渠道（一个纯登录）。"""
     d = tmp_path / "configs"
     (d / "platforms").mkdir(parents=True)
     (d / "oauth-providers.json").write_text(json.dumps({
@@ -65,7 +54,6 @@ def cfg(tmp_path):
 
 @pytest.fixture(autouse=True)
 def fake_meta(monkeypatch):
-    """meta 用内存 dict 代替（epoch / migrated / 锁）。"""
     store: dict[str, str] = {}
 
     def _get(k):
@@ -83,11 +71,10 @@ def fake_meta(monkeypatch):
 
 def test_first_import_then_idempotent(session, cfg, fake_meta):
     r1 = importer.scan_and_apply(session, config_dir=cfg, apply=True)
-    assert r1.changed >= 4  # 2 channels + 2 platforms
+    assert r1.changed >= 4
     assert r1.epoch_after == 1
     assert OAuthChannelRepo.get(session, "gitee") is not None
 
-    # 第二次：全部 skipped，epoch 不变
     r2 = importer.scan_and_apply(session, config_dir=cfg, apply=True)
     assert {c.action for c in r2.channels} == {"skipped"}
     assert r2.changed == 0 and r2.epoch_after == r2.epoch_before == 1
@@ -112,7 +99,6 @@ def test_file_removed_marks_orphaned_and_restore(session, cfg, fake_meta):
     os.remove(f"{cfg}/platforms/gitlab.json")
     r = importer.scan_and_apply(session, config_dir=cfg, apply=True)
     assert "gitlab" in r.orphaned["platforms"]
-    # 原样加回（同内容）→ restored（无视 hash）
     open(f"{cfg}/platforms/gitlab.json", "w", encoding="utf-8").write(
         json.dumps({"name": "Gitlab", "dialect": "gitlab", "host": "gitlab.com"}))
     r2 = importer.scan_and_apply(session, config_dir=cfg, apply=True)
@@ -138,17 +124,11 @@ def test_unknown_key_fails_only_that_provider(session, cfg, fake_meta):
     open(f"{cfg}/platforms/gitee.json", "w", encoding="utf-8").write(json.dumps(data))
     r = importer.scan_and_apply(session, config_dir=cfg, apply=True)
     assert any("platform:gitee" in f for f in r.failed)
-    # 其他平台照常导入
     assert RepoPlatformModel and OAuthChannelRepo.get(session, "huawei") is not None
-    assert importer.scan_and_apply(session, config_dir=cfg, apply=False).failed  # preview 也报
+    assert importer.scan_and_apply(session, config_dir=cfg, apply=False).failed
 
 
 def test_pure_login_channel_has_no_ghost_link(session, cfg, fake_meta):
-    """纯登录渠道（huawei 无同名平台）在任何模式下都不产生 link 行。
-
-    2026-11-14 口径：没有关系文件 → 按 provider 同名默认关联；文件存在 → 以文件为准
-    （哪怕 links 为空）。huawei 两种模式下都无平台可关联，因此恒为 0。
-    """
     import os as _os
 
     path = _os.path.join(cfg, "channel-repo-links.json")
@@ -162,10 +142,6 @@ def test_pure_login_channel_has_no_ghost_link(session, cfg, fake_meta):
 
 
 def test_missing_link_file_means_no_cross_pairs(session, cfg, fake_meta):
-    """没有授权配置文件 → 没有任何跨名配对（同域由运行时隐式提供，不再派生同域行）。
-
-    2026-11-14 定稿：同域配对属错误配置（渠道自己即平台），导入器不再生成 (c→c) 行。
-    """
     import os
 
     path = os.path.join(cfg, "channel-repo-links.json")
@@ -184,7 +160,6 @@ def test_missing_link_file_means_no_cross_pairs(session, cfg, fake_meta):
 
 
 def test_link_file_present_is_authoritative(session, cfg, fake_meta):
-    """文件存在（哪怕 links 为空）→ 不回落同名默认，显式即真源。"""
     open(f"{cfg}/channel-repo-links.json", "w", encoding="utf-8").write(json.dumps({"links": []}))
     r = importer.scan_and_apply(session, config_dir=cfg, apply=True)
     assert r.links.get("gitee") == 0 and r.links.get("huawei") == 0
@@ -192,7 +167,6 @@ def test_link_file_present_is_authoritative(session, cfg, fake_meta):
 
 
 def test_explicit_link_to_missing_platform_fails(session, cfg, fake_meta):
-    """授权指向不存在的平台 = 配置错误（整渠道拒绝），且不写库。"""
     links = {"links": [{"oauth_provider": "huawei", "repo_provider": "codearts"}]}
     open(f"{cfg}/channel-repo-links.json", "w", encoding="utf-8").write(
         json.dumps(links, ensure_ascii=False))
@@ -206,7 +180,7 @@ def test_explicit_link_to_missing_platform_fails(session, cfg, fake_meta):
 def test_preview_does_not_write(session, cfg, fake_meta):
     r = importer.scan_and_apply(session, config_dir=cfg, apply=False)
     assert r.applied is False and r.epoch_after == 0
-    assert r.changed >= 4  # 预估会插入
+    assert r.changed >= 4
     assert session.query(OAuthChannelModel).count() == 0
 
 

@@ -49,6 +49,8 @@ _codearts_provision_log() {
 _codearts_wrapper_path() {
   if [ -n "${CODEARTS_WRAPPER:-}" ]; then
     printf '%s\n' "$CODEARTS_WRAPPER"
+  elif [ -n "${CODEARTS_INSTALL_DIR:-}" ]; then
+    printf '%s\n' "$CODEARTS_INSTALL_DIR/installers/codearts"
   else
     printf '%s\n' "$HOME/.codeartsdoer/installers/codearts"
   fi
@@ -107,12 +109,42 @@ _codearts_wrapper_state() {
   echo "$_cws_state"
 }
 
+_codearts_wrapper_target_state() {
+  local _cwt_path="$1"
+  local _cwt_line="" _cwt_tok=""
+  if [ ! -f "$_cwt_path" ]; then
+    echo "missing"
+    return 0
+  fi
+  while IFS= read -r _cwt_line || [ -n "$_cwt_line" ]; do
+    if [[ "$_cwt_line" =~ ^[[:space:]]*exec[[:space:]]+(\"[^\"]+\"|\'[^\']+\'|[^[:space:]]+) ]]; then
+      _cwt_tok="${BASH_REMATCH[1]}"
+      _cwt_tok="${_cwt_tok%\"}"; _cwt_tok="${_cwt_tok#\"}"
+      _cwt_tok="${_cwt_tok%\'}"; _cwt_tok="${_cwt_tok#\'}"
+      _cwt_tok="${_cwt_tok/\$\{HOME\}/$HOME}"
+      _cwt_tok="${_cwt_tok/\$HOME/$HOME}"
+      if [ -n "$_cwt_tok" ] && [ -x "$_cwt_tok" ]; then
+        echo "ok $_cwt_tok"
+      else
+        echo "missing_target $_cwt_tok"
+      fi
+      return 0
+    fi
+  done < "$_cwt_path"
+  echo "no_target_line"
+  return 0
+}
+
 # 幂等 provisioning：无条件 export → 默认值语义（保留缩进与 export 前缀）。
 provision_codearts_cli_data_default() {
-  local _pcpd_wrapper _pcpd_default_dir _pcpd_literal _pcpd_state _pcpd_tmp _pcpd_changed _pcpd_line _pcpd_after
+  local _pcpd_wrapper _pcpd_default_dir _pcpd_literal _pcpd_state _pcpd_tmp _pcpd_changed _pcpd_line _pcpd_after _pcpd_target_state
   _pcpd_wrapper="$(_codearts_wrapper_path)"
   _pcpd_default_dir="$(_codearts_default_cli_data)"
   _pcpd_literal="$(_codearts_default_cli_data_literal)"
+  _pcpd_target_state="$(_codearts_wrapper_target_state "$_pcpd_wrapper")"
+  if [[ "$_pcpd_target_state" == missing_target* ]]; then
+    _codearts_provision_log "warning: ENGINE_WRAPPER_TARGET_MISSING wrapper=$_pcpd_wrapper target=${_pcpd_target_state#missing_target }"
+  fi
   if ! _codearts_per_task_enabled; then
     _codearts_provision_log "skip: ${CODEARTS_PER_TASK_DATA_ENV}=${CODEARTS_PER_TASK_DATA:-} (rollback switch on, host cli-data unchanged)"
     return 0

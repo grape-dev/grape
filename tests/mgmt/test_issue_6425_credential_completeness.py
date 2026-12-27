@@ -1,11 +1,3 @@
-"""Issue #6425：已托管仓库凭据完整性（半截托管 → credential_missing）。
-
-覆盖：
-- 完整性口径（webhook + 验签密钥 + 推送凭据）；
-- webhook 已建但缺推送凭据 → 列表不再 is_hosted，输出 credential_missing；
-- 补绑托管人后状态重算恢复；
-- 存量巡检脚本默认 dry-run。
-"""
 import importlib.util
 import os
 import sys
@@ -16,19 +8,41 @@ os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "test_sessions.db"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 RK_MISSING = "gitcode:c6425/missing"
 RK_HOST = "gitcode:c6425/host"
 RK_BOT = "gitcode:c6425/bot"
 RK_NOWH = "gitcode:c6425/nowebhook"
-_KEYS = (RK_MISSING, RK_HOST, RK_BOT, RK_NOWH)
+RK_LEGACY = "gitcode:c6425/legacybot"
+RK_GH = "github:c6876/legacygh"
+RK_GH_EXPIRED = "github:c6876/expiredgh"
+RK_GH_RC = "github:c6876/rcbot"
+RK_GH_CROSS = "github:c6876/crosscol"
+RK_GH_DENIED = "github:c6876/deniedgh"
+RK_GITEE = "gitee:c6876/legacygitee"
+RK_GLCE = "gitlab_ce:c6876/legacyglce"
+RK_GLCE_CROSS = "gitlab_ce:c6876/crossgl"
+RK_GH_RC_DEAD = "github:c6876/rcexpired"
+_KEYS = (RK_MISSING, RK_HOST, RK_BOT, RK_NOWH, RK_LEGACY, RK_GH, RK_GH_EXPIRED,
+         RK_GH_RC, RK_GH_CROSS, RK_GH_DENIED, RK_GITEE, RK_GLCE, RK_GLCE_CROSS,
+         RK_GH_RC_DEAD)
 
 
 @pytest.fixture(scope="session", autouse=True)
 def _ensure_tables():
     from src.api import db_setup
     db_setup.init_database()
+    with db_lock:
+        c = db.cursor()
+        for _col in ("bot_github_token", "bot_gitee_token", "bot_gitlab_token",
+                     "bot_gitlab_ce_token", "bot_token_status"):
+            try:
+                c.execute(f"ALTER TABLE managed_repos ADD COLUMN {_col} TEXT DEFAULT ''")
+            except Exception as _e:
+                if "duplicate column" not in str(_e).lower():
+                    raise
+        db.commit()
 
 
 @pytest.fixture(autouse=True)
@@ -52,14 +66,21 @@ def _clean():
     _wipe()
 
 
-def _insert(repo_key, webhook_id=0, host_user_id="", webhook_secret=""):
+def _insert(repo_key, webhook_id=0, host_user_id="", webhook_secret="",
+            bot_gitcode_token="", bot_github_token="", bot_gitee_token="",
+            bot_gitlab_token="", bot_gitlab_ce_token="", bot_token_status=""):
     owner, name = repo_key.split(":", 1)[1].split("/", 1)
     with db_lock:
         c = db.cursor()
         c.execute(
             "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name, "
-            "webhook_id, host_user_id, webhook_secret) VALUES (?,?,?,?,?,?,?)",
-            (repo_key, owner, name, f"{owner}/{name}", webhook_id, host_user_id, webhook_secret))
+            "webhook_id, host_user_id, webhook_secret, bot_gitcode_token, "
+            "bot_github_token, bot_token_status, bot_gitee_token, bot_gitlab_token, "
+            "bot_gitlab_ce_token) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (repo_key, owner, name, f"{owner}/{name}", webhook_id, host_user_id,
+             webhook_secret, bot_gitcode_token, bot_github_token, bot_token_status,
+             bot_gitee_token, bot_gitlab_token, bot_gitlab_ce_token))
         db.commit()
 
 
@@ -87,6 +108,121 @@ class TestCredentialState:
         assert st["complete"] is False
         assert "push_credential" in st["missing"]
 
+    def test_legacy_bot_column_counts_as_push_and_secret(self):
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        _insert(RK_LEGACY, webhook_id=123, bot_gitcode_token="3Bk_legacy-token-24chars")
+        st = managed_repo_credential_state(RK_LEGACY)
+        assert st["has_webhook"] is True
+        assert st["has_secret"] is True
+        assert st["has_push"] is True
+        assert st["complete"] is True
+        assert st["missing"] == []
+
+    def test_empty_legacy_bot_column_keeps_half_hosted(self):
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        _insert(RK_LEGACY, webhook_id=123)
+        st = managed_repo_credential_state(RK_LEGACY)
+        assert st["complete"] is False
+        assert "push_credential" in st["missing"]
+
+    def test_legacy_bot_column_is_provider_scoped(self):
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        _insert(RK_GH, webhook_id=456,
+                bot_gitcode_token="3Bk_" + "z" * 20,
+                bot_github_token="ghp_" + "x" * 36)
+        st = managed_repo_credential_state(RK_GH)
+        assert st["has_webhook"] is True
+        assert st["has_secret"] is True
+        assert st["has_push"] is True
+        assert st["complete"] is True, st
+        assert st["missing"] == []
+
+    def test_other_platform_column_does_not_count(self):
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        _insert(RK_GH_CROSS, webhook_id=456, bot_gitcode_token="3Bk_" + "z" * 20)
+        st = managed_repo_credential_state(RK_GH_CROSS)
+        assert st["has_push"] is False, st
+        assert st["complete"] is False
+        assert "push_credential" in st["missing"]
+
+    def test_legacy_bot_expired_status_is_not_trusted(self):
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        _insert(RK_GH_EXPIRED, webhook_id=456, bot_github_token="ghp_" + "y" * 36,
+                bot_token_status="expired")
+        st = managed_repo_credential_state(RK_GH_EXPIRED)
+        assert st["has_push"] is False
+        assert st["complete"] is False
+        assert "push_credential" in st["missing"]
+
+    def test_legacy_bot_denied_status_is_not_trusted(self):
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        _insert(RK_GH_DENIED, webhook_id=456, bot_github_token="ghp_" + "d" * 36,
+                bot_token_status="denied")
+        st = managed_repo_credential_state(RK_GH_DENIED)
+        assert st["has_push"] is False, st
+        assert st["complete"] is False
+        assert "push_credential" in st["missing"]
+
+    def test_terminal_platform_legacy_column_is_not_trusted(self):
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        _insert(RK_GITEE, webhook_id=789, bot_gitee_token="gitee-legacy-token")
+        st = managed_repo_credential_state(RK_GITEE)
+        assert st["has_push"] is False, st
+        assert st["complete"] is False
+
+    def test_legacy_bot_column_for_underscored_provider(self, monkeypatch):
+        from src.domains.mgmt.user import db as _db
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        monkeypatch.setattr(_db, "_platform_token_field",
+                            lambda p: "bot_gitlab_ce_token" if p == "gitlab_ce" else "")
+        _insert(RK_GLCE, webhook_id=321, bot_gitlab_ce_token="glce-legacy-token")
+        st = managed_repo_credential_state(RK_GLCE)
+        assert st["has_webhook"] is True
+        assert st["has_push"] is True, st
+        assert st["complete"] is True, st
+
+    def test_underscored_provider_cross_column_does_not_count(self, monkeypatch):
+        from src.domains.mgmt.user import db as _db
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        monkeypatch.setattr(_db, "_platform_token_field",
+                            lambda p: "bot_gitlab_ce_token" if p == "gitlab_ce" else "")
+        _insert(RK_GLCE_CROSS, webhook_id=321, bot_gitlab_token="gl-legacy-token")
+        st = managed_repo_credential_state(RK_GLCE_CROSS)
+        assert st["has_push"] is False, st
+        assert st["complete"] is False
+        assert "push_credential" in st["missing"]
+
+    def test_dead_status_gates_rc_bot_row_too(self):
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        _insert(RK_GH_RC_DEAD, webhook_id=456, bot_token_status="expired")
+        _seed_rc(RK_GH_RC_DEAD, ("bot", "enc-gh-bot-expired"))
+        st = managed_repo_credential_state(RK_GH_RC_DEAD)
+        assert st["has_push"] is False, st
+        assert st["complete"] is False
+        assert "push_credential" in st["missing"]
+
+    def test_dead_status_matching_is_normalized(self):
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        _insert(RK_GH_RC_DEAD, webhook_id=456, bot_github_token="ghp_" + "n" * 36,
+                bot_token_status="  Expired ")
+        st = managed_repo_credential_state(RK_GH_RC_DEAD)
+        assert st["has_push"] is False, st
+        assert st["complete"] is False
+
+    def test_terminal_platform_legacy_column_not_read_by_token_lookup(self):
+        from src.domains.mgmt.user.db import _repo_bot_token_value
+        _insert(RK_GITEE, webhook_id=789, bot_gitee_token="gitee-legacy-token")
+        assert _repo_bot_token_value(RK_GITEE) == ""
+
+    def test_rc_bot_row_wins_without_legacy_column(self):
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        _insert(RK_GH_RC, webhook_id=456)
+        _seed_rc(RK_GH_RC, ("bot", "enc-gh-bot"))
+        st = managed_repo_credential_state(RK_GH_RC)
+        assert st["has_push"] is True
+        assert st["has_secret"] is True
+        assert st["complete"] is True
+
     def test_host_user_with_secret_is_complete(self):
         from src.domains.mgmt.user.db import managed_repo_credential_state
         _insert(RK_HOST, webhook_id=123, host_user_id="user-1", webhook_secret="wh-secret")
@@ -95,7 +231,6 @@ class TestCredentialState:
         assert st["missing"] == []
 
     def test_repo_bot_credential_completes_push_and_secret(self):
-        """路径 A：仓库级 bot token 既作推送凭据，也作 webhook 验签口令。"""
         from src.domains.mgmt.user.db import managed_repo_credential_state
         _insert(RK_BOT, webhook_id=123)
         _seed_rc(RK_BOT, ("bot", "enc-bot"))
@@ -109,6 +244,70 @@ class TestCredentialState:
         assert managed_repo_credential_state("gitcode:c6425/none") is None
 
 
+class TestDegradePaths:
+
+    @staticmethod
+    def _registry():
+        from prometheus_client import CollectorRegistry
+        from src.kernel import repo_bot_observability as _obs
+        reg = CollectorRegistry()
+        _obs.install(reg)
+        return reg, _obs
+
+    @staticmethod
+    def _count(reg, source):
+        return reg.get_sample_value(
+            "grape_credential_legacy_judge_degrade_total", {"source": source}) or 0.0
+
+    def test_probe_failure_judges_without_legacy_columns(self, monkeypatch):
+        from src.kernel import ddl_safety as _ddl
+        from src.domains.mgmt.user.db import managed_repo_credential_state
+        reg, _obs = self._registry()
+        before = self._count(reg, "probe")
+        def _boom(cursor, table):
+            raise RuntimeError("information_schema unreadable")
+        monkeypatch.setattr(_ddl, "table_columns", _boom)
+        _insert(RK_LEGACY, webhook_id=123, bot_gitcode_token="3Bk_legacy-token-24chars")
+        st = managed_repo_credential_state(RK_LEGACY)
+        assert st["complete"] is False, st
+        assert "push_credential" in st["missing"]
+        assert self._count(reg, "probe") == before + 1
+
+    def test_card_unavailable_does_not_trust_legacy(self, monkeypatch):
+        from src.domains.mgmt.user import db as _db
+        reg, _obs = self._registry()
+        before = self._count(reg, "card")
+        def _boom(provider):
+            raise RuntimeError("vcs_cards port not bound")
+        monkeypatch.setattr(_db, "_platform_token_field", _boom)
+        _insert(RK_LEGACY, webhook_id=123, bot_gitcode_token="3Bk_legacy-token-24chars")
+        st = _db.managed_repo_credential_state(RK_LEGACY)
+        assert st["complete"] is False, st
+        assert self._count(reg, "card") >= before + 1
+
+    def test_statement_failure_keeps_dead_status_filter(self, monkeypatch):
+        from src.domains.mgmt.user import db as _db
+        reg, _obs = self._registry()
+        before = self._count(reg, "statement")
+        monkeypatch.setattr(_db, "_legacy_cred_column_map",
+                            lambda cols: {"gitcode": "bot_does_not_exist_col"})
+        _insert(RK_GH_EXPIRED, webhook_id=456, bot_github_token="ghp_" + "y" * 36,
+                bot_token_status="expired")
+        st = _db.managed_repo_credential_state(RK_GH_EXPIRED)
+        assert st["complete"] is False, st
+        assert "push_credential" in st["missing"]
+        assert self._count(reg, "statement") >= before + 1
+
+    def test_token_column_whitelist_rejects_non_identifier(self, monkeypatch):
+        from src.domains.mgmt.user import db as _db
+        monkeypatch.setattr(_db, "_platform_token_field",
+                            lambda p: "bot_gitcode_token; DROP TABLE managed_repos")
+        assert _db._safe_token_column("gitcode") == ""
+        _insert(RK_LEGACY, webhook_id=123, bot_gitcode_token="3Bk_legacy-token-24chars")
+        st = _db.managed_repo_credential_state(RK_LEGACY)
+        assert st["complete"] is False, st
+
+
 class TestReconcile:
     def test_marks_then_clears_after_bind(self):
         from src.domains.mgmt.user.db import (
@@ -117,7 +316,6 @@ class TestReconcile:
         _insert(RK_MISSING, webhook_id=123, webhook_secret="wh-secret")
         reconcile_credential_host_status(RK_MISSING)
         assert get_host_status(RK_MISSING) == "credential_missing"
-        # 补绑托管人（其用户凭据已在上游校验过）→ 完整
         set_managed_repo_host_user(RK_MISSING, "user-1")
         st = reconcile_credential_host_status(RK_MISSING)
         assert st["complete"] is True
@@ -130,7 +328,9 @@ class TestFilterRepos:
         _insert(RK_MISSING, webhook_id=123)
         rows = repos_mod._filter_repos(6425, [_repo(RK_MISSING)], org_id="")
         row = rows[0]
+        assert row["in_managed"] is True
         assert row["is_hosted"] is False
+        assert row["credential_complete"] is False
         assert row["credential_missing"] is True
         assert "push_credential" in row["credential_missing_fields"]
         assert row["host_status"] == "credential_missing"
@@ -146,7 +346,6 @@ class TestFilterRepos:
 
 
 class TestCredentialGate:
-    """QA BLOCK（SEMANTIC）：host_repo 成功出口门禁的判定可看护。"""
 
     def test_half_hosted_gated_to_credential_missing(self):
         from src.domains.mgmt.routes import repos as repos_mod
@@ -164,7 +363,6 @@ class TestCredentialGate:
 
 
 class TestListManagedCredentialMissing:
-    """QA BLOCK（SEMANTIC）：/repos/managed 的 credential_missing 输出可看护。"""
 
     def _row(self, repo_key, owner, name, webhook_id):
         return {
@@ -187,17 +385,13 @@ class TestListManagedCredentialMissing:
         monkeypatch.setattr(repos_mod, "_member_org_ids", lambda uid: set())
         out = repos_mod.list_managed_repos(user={"id": "u6425", "org_id": ""})
         r = [x for x in out["repos"] if x["repo_key"] == RK_MISSING][0]
-        assert r["is_hosted"] is False
+        assert r["is_hosted"] is False, "半截托管：三项不齐，is_hosted 保持 false"
+        assert r["credential_complete"] is False
         assert r["credential_missing"] is True
         assert "push_credential" in r["credential_missing_fields"]
         assert r["host_status"] == "credential_missing"
 
-    def test_unbuilt_webhook_reports_no_missing_fields(self, monkeypatch):
-        """webhook 都没建的仓库是「未托管」，不是「缺项」：三接口必须同一口径。
-
-        同一仓库状态在 /repos/member、/repos/managed、设置页给出不同的
-        ``credential_missing_fields``，调用方据以做补绑引导时会读到互相矛盾的事实。
-        """
+    def test_unbuilt_webhook_reports_webhook_missing(self, monkeypatch):
         from src.domains.mgmt.routes import repos as repos_mod
         from src.domains.mgmt.routes import settings as settings_mod
         _insert(RK_NOWH, webhook_id=0)
@@ -215,18 +409,20 @@ class TestListManagedCredentialMissing:
         for name, body in (("member", member), ("managed", managed),
                            ("settings", settings_fields)):
             assert body["is_hosted"] is False, name
+            assert body["credential_complete"] is False, name
             assert body["credential_missing"] is False, name
+            assert "webhook" in body["missing"], name
             assert body["credential_missing_fields"] == [], name
 
 
 class TestSettingsCredentialFields:
-    """QA BLOCK（SEMANTIC）：设置页 gitcode-repo 完整性字段可看护。"""
 
     def test_half_hosted_fields(self):
         from src.domains.mgmt.routes import settings as settings_mod
         _insert(RK_MISSING, webhook_id=123)
         f = settings_mod._credential_state_fields(RK_MISSING)
-        assert f["is_hosted"] is False
+        assert f["is_hosted"] is False, "半截托管：三项不齐，is_hosted 保持 false"
+        assert f["credential_complete"] is False
         assert f["credential_missing"] is True
         assert "push_credential" in f["credential_missing_fields"]
 
@@ -241,7 +437,6 @@ class TestSettingsCredentialFields:
 
 
 class TestRepogitRemediation:
-    """QA BLOCK（SEMANTIC）：缺凭据阻断回传结构化补绑入口。"""
 
     def test_credential_missing_block_has_remediation(self, monkeypatch):
         from src.domains.runtime.engine import repogit
@@ -255,7 +450,6 @@ class TestRepogitRemediation:
 
 
 class TestBindHostUserEndpoint:
-    """QA BLOCK：PUT /api/repos/{owner}/{repo}/host-user 写端点的行为用例。"""
 
     def _client(self, user, monkeypatch):
         from fastapi.testclient import TestClient
@@ -295,11 +489,6 @@ class TestBindHostUserEndpoint:
             app.dependency_overrides.clear()
 
     def test_admin_target_without_credential_rejected(self, monkeypatch):
-        """Required 回归：管理员指定他人时按目标账号身份查凭据。
-
-        旧实现把发起者 username 配目标 id 传入，OAuth 兜底命中发起者令牌 →
-        目标无凭据也判可用。此处发起者有令牌、目标无令牌，必须 400。
-        """
         from src.domains.mgmt.auth import grape_account_db as acct_db
         from src.domains.mgmt.routes import repos as repos_mod
         _insert(RK_HOST, webhook_id=123)
@@ -310,7 +499,6 @@ class TestBindHostUserEndpoint:
 
         def _fake_token(username, user_id="", provider="gitcode"):
             calls.append((username, user_id))
-            # 发起者有令牌，目标账号没有——旧实现会命中发起者用户名而误判可用。
             return "initiator-token" if username == "admin6425" else ""
 
         monkeypatch.setattr(repos_mod, "get_user_token_for", _fake_token)
@@ -332,9 +520,12 @@ class TestBindHostUserEndpoint:
     def test_success_binds_host_and_recomputes(self, monkeypatch):
         from src.domains.mgmt.routes import repos as repos_mod
         from src.domains.mgmt.user.db import get_host_user_id
+        import src.domains.mgmt.vcs as vcs_mod
         _insert(RK_HOST, webhook_id=123, webhook_secret="wh-secret")
         monkeypatch.setattr(repos_mod, "get_user_token_for",
                             lambda username, user_id="", provider="gitcode": "tok-6425")
+        monkeypatch.setattr(vcs_mod, "create_provider", lambda p: type(
+            "_P", (), {"verify_token": lambda self, t: {"login": "admin6425", "id": "1"}})())
         uid = "u-admin-6425"
         client, app = self._client(
             {"id": uid, "username": "admin6425", "role": "admin",

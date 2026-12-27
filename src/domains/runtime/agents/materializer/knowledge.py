@@ -42,7 +42,6 @@ class FileContentResolver:
                     stats["url_fail"] += 1
                     got_content = None
 
-            # ② content 降级
             if got_content is None and content:
                 got_content = content
 
@@ -62,7 +61,6 @@ class FileContentResolver:
                 await FileContentResolver._read_storage_async(need_storage, stats, tag)
             )
 
-        # 降级统计上报
         FileContentResolver._report_degradation(stats, client, tid, tag)
 
         return result
@@ -133,8 +131,7 @@ class KnowledgeMaterializer:
         from .skill import MaterializeStage
 
         repo_dir = self._sink.repo_dir
-
-        proj_dir = f"{repo_dir}/.project-info"
+        proj_dir = getattr(self._sink, "project_info_dir", "") or f"{repo_dir}/.project-info"
         try:
             proj_files = json.loads(task.get("project_info_files") or "{}")
             proj_urls = json.loads(task.get("project_info_file_urls") or "{}")
@@ -145,7 +142,7 @@ class KnowledgeMaterializer:
             await self._progress(MaterializeStage.KNOWLEDGE_FAIL, f"project-info: {e}")
         prompt = prompt.replace("{{PROJECT_INFO_DIR}}", proj_dir)
 
-        know_dir = f"{repo_dir}/.knowledge"
+        know_dir = getattr(self._sink, "knowledge_dir", "") or f"{repo_dir}/.knowledge"
         try:
             know_files = json.loads(task.get("knowledge_files") or "{}")
             know_urls = json.loads(task.get("knowledge_file_urls") or "{}")

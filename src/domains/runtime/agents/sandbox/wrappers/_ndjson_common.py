@@ -1,14 +1,62 @@
 #!/usr/bin/env python3
+import hashlib
 import json
 import os
 import signal
 import subprocess
 import sys
+import threading
+
+IDENTITY_EVENT = "wrapper_start"
+
+DIGEST_WIDTH = 12
 
 
 def emit(event: dict):
     sys.stdout.write(json.dumps(event, ensure_ascii=False) + "\n")
     sys.stdout.flush()
+
+
+def _file_digest(path: str) -> str:
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(
+                f.read().replace(b"\r\n", b"\n")).hexdigest()[:DIGEST_WIDTH]
+    except OSError:
+        return ""
+
+
+def emit_identity(wrapper_name: str):
+    emit({
+        "type": IDENTITY_EVENT,
+        "wrapper": wrapper_name,
+        "wrapper_digest": _file_digest(os.path.abspath(sys.argv[0])),
+        "common_digest": _file_digest(os.path.abspath(__file__)),
+    })
+
+
+def positional_prompt_args(prompt: str) -> list[str]:
+    if prompt.startswith("-"):
+        return ["--", prompt]
+    return [prompt]
+
+
+PROMPT_EVIDENCE_HEAD_CHARS = 120
+NDJSON_EVIDENCE_MAX_CHARS = 800
+
+
+def _mask_prompt_arg(text: str, prompt: str) -> str:
+    if not prompt or prompt not in text:
+        return text
+    return text.replace(
+        prompt, f"<prompt {len(prompt)} chars: {prompt[:PROMPT_EVIDENCE_HEAD_CHARS]!r}>")
+
+
+def argv_evidence(argv: list[str], prompt: str = "") -> str:
+    parts = [_mask_prompt_arg(str(arg), prompt) for arg in argv]
+    text = " ".join(parts)
+    return (text if len(text) <= NDJSON_EVIDENCE_MAX_CHARS
+            else text[:NDJSON_EVIDENCE_MAX_CHARS] + "…")
 
 
 def convert_event(raw: dict) -> dict | None:
@@ -34,13 +82,26 @@ def convert_event(raw: dict) -> dict | None:
         return {"type": etype, "raw": True}
 
 
-def run_once(cmd: list[str], timeout: int, cwd: str, engine_name: str
+def _feed_stdin(proc: subprocess.Popen, payload: bytes, engine_name: str):
+    try:
+        if proc.stdin is None:
+            return
+        proc.stdin.write(payload)
+        proc.stdin.flush()
+        proc.stdin.close()
+    except (BrokenPipeError, OSError) as exc:
+        sys.stderr.write(f"[{engine_name}_wrapper] stdin write failed: {exc}\n")
+
+
+def run_once(cmd: list[str], timeout: int, cwd: str, engine_name: str,
+             stdin_text: str | None = None
              ) -> tuple[int, str, str]:
     _cwd = os.path.expanduser(cwd) if cwd else None
 
     try:
         proc = subprocess.Popen(
             cmd,
+            stdin=subprocess.PIPE if stdin_text is not None else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             cwd=_cwd if _cwd and os.path.isdir(_cwd) else None,
@@ -50,6 +111,13 @@ def run_once(cmd: list[str], timeout: int, cwd: str, engine_name: str
     except FileNotFoundError:
         sys.stderr.write(f"[{engine_name}_wrapper] {cmd[0]} not found\n")
         sys.exit(127)
+
+    _feeder = None
+    if stdin_text is not None:
+        _feeder = threading.Thread(
+            target=_feed_stdin, args=(proc, stdin_text.encode("utf-8"), engine_name),
+            daemon=True)
+        _feeder.start()
 
     _session_id = ""
     try:
@@ -80,6 +148,8 @@ def run_once(cmd: list[str], timeout: int, cwd: str, engine_name: str
             except Exception:
                 pass
         proc.wait()
+        if _feeder is not None:
+            _feeder.join(timeout=5)
         emit({"type": "done", "exit_code": 1, "session_id": _session_id,
               "errors": [f"timeout after {timeout}s"]})
         sys.exit(1)
@@ -91,15 +161,21 @@ def run_once(cmd: list[str], timeout: int, cwd: str, engine_name: str
     except Exception:
         pass
 
+    if _feeder is not None:
+        _feeder.join(timeout=5)
+
     return (_exit_code, _stderr_text, _session_id)
 
 
-def emit_done(engine_name: str, exit_code: int, stderr_text: str, session_id: str):
+def emit_done(engine_name: str, exit_code: int, stderr_text: str, session_id: str,
+              argv: list[str] | None = None, prompt: str = ""):
     _errors = []
     if exit_code != 0:
         _errors.append(f"{engine_name} exit_code={exit_code}")
         if stderr_text:
             _errors.append(f"stderr: {stderr_text[:500]}")
+        if argv:
+            _errors.append(f"{engine_name} argv: {argv_evidence(argv, prompt)}")
     emit({"type": "done", "exit_code": exit_code, "session_id": session_id,
           "errors": _errors, "stderr": stderr_text})
     sys.exit(exit_code)

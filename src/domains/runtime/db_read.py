@@ -1,45 +1,81 @@
-"""纯读游标：三库自有 DSN 下走独立池化连接，不陪跑进程级 db_lock。
-
-合法依据（改前必读）：``src/domains/runtime/engine/service.py`` 的
-``_DomainDbProxy.cursor()`` 在 ``db_registry.uses_own_dsn("runtime")`` 为真、
-且本进程主库不是 runtime 库时，**每次取独立池化连接**（``new_connection``），
-进程级 ``db_lock`` 保护的共享连接在该拓扑下已不存在——纯 SELECT 继续挂锁
-只会排队放大（生产实测：一次 Issue 列表请求在锁内扫 7k 行 PR 事件并跑
-``cascade.fetch_display_meta``，持锁 2~4.5s，同进程所有路由 p95 被抬到 10s）。
-
-单库 / 测试（SQLite 单连接必须串行）拓扑回落 ``db_lock``，语义完全不变。
-写路径不要用本模块：UPDATE/INSERT/事务仍需全局串行。
-"""
 from __future__ import annotations
 
 import contextlib
+import logging
+import os
+import threading
+
+log = logging.getLogger(__name__)
+
+_reader_local = threading.local()
+
+
+def _close_quietly(cursor_or_conn) -> None:
+    try:
+        cursor_or_conn.close()
+    except Exception as _e:
+        log.debug(f"db_read: close failed: {_e}")
+
+
+def _reader_db_path() -> str:
+    from src.kernel.session_manager import default_db_path
+    return os.path.abspath(os.environ.get("DEVOPS_DB_PATH", default_db_path()))
+
+
+def _thread_reader_conn():
+    from src.kernel import session_manager as _sm
+    from src.kernel.db_health import SelfHealingSQLiteDB
+
+    path = _reader_db_path()
+    cached = getattr(_reader_local, "conn", None)
+    if cached is not None and getattr(_reader_local, "path", None) == path:
+        return cached
+    if cached is not None:
+        _close_quietly(cached)
+    conn = SelfHealingSQLiteDB(lambda: _sm._build_sqlite_db(path), path)
+    conn.execute("SELECT 1").fetchone()
+    _reader_local.conn = conn
+    _reader_local.path = path
+    return conn
 
 
 def _own_dsn_runtime() -> bool:
+    from src.kernel import db_registry as _dbreg
     try:
-        from src.kernel import db_registry as _dbreg
-        return bool(_dbreg.uses_own_dsn("runtime") and _dbreg.current_domain() != "runtime")
-    except Exception:
+        return _dbreg.route_of("runtime") == "domain"
+    except _dbreg.DomainUnavailable:
+        raise
+    except Exception as _e:
+        log.debug(f"route_of('runtime') probe failed: {_e}")
         return False
 
 
 @contextlib.contextmanager
 def runtime_read(proxy):
-    """接一个 ``_DomainDbProxy``，产出只读游标。
-
-    自有 DSN：独立连接、零锁（连接用完即关，归还线程本地池）；
-    其它拓扑：保持原来的 ``with db_lock`` 串行语义。
-    """
     if _own_dsn_runtime():
         c = proxy.cursor()
         try:
             yield c
         finally:
-            try:
-                c.close()
-            except Exception:
-                pass
+            _close_quietly(c)
         return
-    from src.kernel.session_manager import db_lock
-    with db_lock:
-        yield proxy.cursor()
+    from src.kernel.session_manager import _is_mysql_backend
+    if not _is_mysql_backend():
+        c = _thread_reader_conn().cursor()
+        try:
+            yield c
+        finally:
+            _close_quietly(c)
+        return
+    c = proxy.cursor()
+    try:
+        yield c
+    finally:
+        _close_quietly(c)
+
+
+def runtime_read_cursor():
+    from src.kernel import db_registry
+    if db_registry.db_lock_held():
+        return db_registry.cursor_for("runtime")
+    return db_registry.read_cursor_for("runtime")

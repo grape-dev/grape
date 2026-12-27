@@ -1,28 +1,8 @@
-"""引擎侧 LLM 用量账本采集(worker 侧)。
-
-设计文档:docs/weekly-07/observability-llm-usage-design.md §3.1
-
-**为什么不是"解析 ACP 事件流"**:实测两个 ACP 引擎的 `usage_update` 都不带计费 token——
-hermes 只给 {size, used}(上下文压力),hwcloud 给 {cost, used, size}(有成本、无 input/output 拆分)。
-所以只能读各引擎自己的账本:
-
-| 引擎 | 账本 | 语义 | 归属键 |
-|---|---|---|---|
-| codex | 事件流 `turn.completed.usage` | 每轮**增量** | 进程内 |
-| opencode | SQLite `session_message.data.tokens`（旧库回退 `message`） | 每消息**增量** | session_id |
-| hermes | SQLite `session_model_usage` | **累计值** | cwd-hash 隔离目录 |
-| hwcloud | `<iso>/logs/hwcloud.log` | 每 run**增量** | cwd-hash 隔离目录 |
-
-**增量 vs 累计**:增量源直接 SUM;累计源(hermes)必须在任务开始时记基线、结束时取差值,
-否则续接会话会把历史任务的用量重复计入。hwcloud 日志同理——按字节偏移只读本次新增部分。
-
-**读取纪律**:引擎 SQLite 是 WAL 模式(现场有 `-wal`/`-shm` 三件套),进程退出后未 checkpoint
-时只读连接可能读不到最新数据 ⇒ 一律**先拷三件套到临时目录再读**,不对现场库开连接。
-
-**失败纪律**:任何异常都降级为"本次无用量",绝不抛给调用方——用量采集不能拖垮任务主链路。
-"""
 from __future__ import annotations
 
+import atexit
+import errno
+import functools
 import hashlib
 import json
 import logging
@@ -31,9 +11,23 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import time
+import weakref
 from typing import Any, Dict, List, Optional
 
 log = logging.getLogger(__name__)
+
+
+_SNAPSHOT_DIR_RE = re.compile(r"^grape-usage-(\d+)-")
+_SNAPSHOT_NO_PROC_MIN_AGE = 7200.0
+_PROC_ROOT = "/proc"
+_POSIX = os.name == "posix"
+
+
+def _cleanup_snapshot_at_exit(ref) -> None:
+    obj = ref()
+    if obj is not None:
+        obj._cleanup()
 
 
 
@@ -58,7 +52,7 @@ def _hermes_shared_home_fallback(cwd: str) -> bool:
     try:
         from src.domains.runtime.agents.hermes_acp import shared_home_fallback_cwds
         return (cwd or ".") in shared_home_fallback_cwds()
-    except Exception:  # noqa: BLE001 - 采集不能因标记缺失而报错
+    except Exception:
         return False
 
 
@@ -108,8 +102,6 @@ def _open_sqlite_readonly(path: str, workdir: str, copy_max_mb: int = 64) -> Opt
                 shutil.copy2(path + suffix, base + suffix)
         return sqlite3.connect(f"file:{base}?mode=ro", uri=True)
     except FileNotFoundError as e:
-        # Issue #3904：回退共享 home 时 overlay 目录被删，探测与复制之间的竞态必然
-        # 触发 ENOENT —— 这是既知降级形态，不该逐任务刷 WARNING。
         log.info(f"usage_collect: state.db vanished before copy {path}: {e}")
         return None
     except Exception as e:
@@ -121,15 +113,15 @@ def _aishell_sessions_dir_key(cwd: str) -> str:
     return "--" + re.sub(r"[:/\\]+", "-", cwd.strip("/\\")).strip("-") + "--"
 
 
-def _aishell_records_so_far(cwd: str, session_id: str) -> int:
+def _aishell_records_so_far(cwd: str, session_id: str, sessions_root: str = "") -> int:
     try:
-        return len(parse_aishell_session_usage(cwd, session_id))
+        return len(parse_aishell_session_usage(cwd, session_id, sessions_root=sessions_root))
     except Exception:
         return 0
 
 
 def _aishell_session_path(cwd: str, session_id: str, home: str = "",
-                          sessions_root: str = "") -> str:
+                           sessions_root: str = "") -> str:
     if not cwd or not session_id:
         return ""
     root = sessions_root or os.path.join(_home_dir(home), ".aishell", "sessions")
@@ -144,23 +136,14 @@ def parse_aishell_session_usage(cwd: str, session_id: str,
         return []
     import os as _os
     home = sessions_root or _os.path.expanduser("~/.aishell/sessions")
-    # 目录键规则（实测 ~/.aishell/sessions 样本 + QA #1230 R1 纯字符串推导实锤）：
-    # '--' + 去首尾分隔符、'/' ':' '\\' 全部折叠为 '-' + '--'
-    # 例：/tmp → --tmp--；/home/dev/project → --home-dev-project--；
-    #     C:\Users\dev\AppData\Local\Temp\task-1 → --C-Users-dev-AppData-Local-Temp-task-1--
-    #     （引擎侧 ':\' 折叠为单个 '-'——旧两候选分别残留 ':' 或 '\' 均不命中，
-    #      Windows worker 账本恒空且静默，R1 已由 QA 字符串复现实证）
     dir_key = _aishell_sessions_dir_key(cwd)
     path = session_file or _os.path.join(home, dir_key, session_id, "session.v4.jsonl.zstd")
     if not _os.path.isfile(path):
         return []
     data = None
-    # 三级依赖：zstandard 包
     try:
         import zstandard
         with open(path, "rb") as fh:
-            # stream_reader 借用 fh（closefd 行为不保证）——显式 with 兜底释放，
-            # 防每任务一泄漏累积成 EMFILE（#1982 同族风险面）
             data = zstandard.ZstdDecompressor().stream_reader(fh).read()
     except ImportError:
         pass
@@ -168,16 +151,10 @@ def parse_aishell_session_usage(cwd: str, session_id: str,
         log.warning(f"usage_collect: zstandard read failed ({path}): {e}")
         return []
     if data is None:
-        # 二级：zstd CLI
         import subprocess as _sp
         try:
-            # timeout=30：CLI 解压预算对齐仓内既有 subprocess 读取先例（repogit.py:79
-            # / agent.py:2097 / event_pipeline.py:4173 均为 timeout=30）——会话文件
-            # <1MB，正常 <1s，30s 仅兜底 NFS/冷盘极端场景
             zcli = _sp.run(["zstd", "-dc", path], capture_output=True, timeout=30)
         except (FileNotFoundError, _sp.SubprocessError) as _cli_e:
-            # I-1：zstandard 包缺失且系统无 zstd CLI——依赖缺失是关键诊断信息，
-            # 专用告警（避免被 finish() 通用 except 折叠成一条 "finish failed"）
             log.warning("usage_collect: no zstd backend available (zstandard pkg "
                         "missing, 'zstd' CLI unavailable: %s) — aishell-dsh usage "
                         "gap is explicit, install one of them to enable the parse "
@@ -195,41 +172,191 @@ def parse_aishell_session_usage(cwd: str, session_id: str,
 
     out: List[Dict[str, Any]] = []
 
-    def _walk(o):
+    def _direct_model(o) -> str:
+        if not isinstance(o, dict):
+            return ""
+        for k in ("modelID", "modelId", "model"):
+            v = o.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        return ""
+
+    def _model_of(o) -> str:
+        m = _direct_model(o)
+        if m:
+            return m
         if isinstance(o, dict):
+            for v in o.values():
+                m = _model_of(v)
+                if m:
+                    return m
+        elif isinstance(o, list):
+            for v in o:
+                m = _model_of(v)
+                if m:
+                    return m
+        return ""
+
+    def _walk(o, model: str, found: List[Dict[str, Any]]):
+        if isinstance(o, dict):
+            m = _direct_model(o) or model
             if isinstance(o.get("inputTokens"), (int, float)) or isinstance(o.get("outputTokens"), (int, float)):
                 try:
                     inp = int(o.get("inputTokens", 0) or 0)
                     otp = int(o.get("outputTokens", 0) or 0)
                     tot = int(o.get("totalTokens", 0) or 0) or (inp + otp)
-                    out.append({"input": inp, "output": otp,
-                                "cache_read": int(o.get("cacheReadTokens", 0) or 0),
-                                "total": tot})
+                    found.append({"input": inp, "output": otp,
+                                  "cache_read": int(o.get("cacheReadTokens", 0) or 0),
+                                  "total": tot, "model": m})
                 except (TypeError, ValueError):
                     pass
                 return
             for v in o.values():
-                _walk(v)
+                _walk(v, m, found)
         elif isinstance(o, list):
             for v in o:
-                _walk(v)
+                _walk(v, model, found)
 
+    turn = 0
     for line in text.splitlines():
         line = line.strip()
         if not line:
             continue
         try:
-            _walk(json.loads(line))
+            evt = json.loads(line)
         except Exception:
             continue
+        found: List[Dict[str, Any]] = []
+        _walk(evt, _model_of(evt) or model_unknown(), found)
+        seen: set = set()
+        for u in found:
+            key = (u["input"], u["output"], u["cache_read"], u["total"])
+            if key in seen:
+                continue
+            seen.add(key)
+            turn += 1
+            out.append(dict(u, turn=turn))
     return out
 
 
 _TOKEN_FIELDS = ("input", "output", "cache_read", "cache_write", "reasoning")
 
-#: 云沙箱但沙箱 home 尚未解析出来时的占位 home —— **绝不回落到主机 `~`**：
-#: 主机上的引擎账本（`~/.hermes/state.db` 等）属于别的运行，读进来会冒充本次用量。
+
+def parse_atomcode_session_usage(cwd: str, sessions_root: str = "") -> List[Dict[str, Any]]:
+    if not cwd:
+        return []
+    root = sessions_root or os.path.join(os.path.expanduser("~"), ".atomcode", "sessions")
+    if not os.path.isdir(root):
+        return []
+    want = os.path.realpath(cwd)
+    out: List[Dict[str, Any]] = []
+
+    for entry in sorted(os.listdir(root)):
+        sub = os.path.join(root, entry)
+        if not os.path.isdir(sub):
+            continue
+        for fname in sorted(os.listdir(sub)):
+            if not fname.endswith(".events"):
+                continue
+            out.extend(_atomcode_file_records(os.path.join(sub, fname), fname, want))
+    return out
+
+
+def _atomcode_file_records(path: str, fname: str, want: str) -> List[Dict[str, Any]]:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            first = fh.readline().strip()
+    except OSError:
+        return []
+    if first:
+        try:
+            evt = json.loads(first)
+        except Exception:
+            evt = None
+        if isinstance(evt, dict) and (evt.get("type") or "") == "request_header":
+            cwds = _claim_cwds(evt)
+            if cwds and not any(os.path.realpath(c) == want for c in cwds):
+                return []
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return []
+    models: Dict[tuple, str] = {}
+    claimed = False
+    usage_evts: List[dict] = []
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            evt = json.loads(line)
+        except Exception as e:
+            log.debug("usage_collect: skip malformed atomcode ledger line in %s: %r",
+                      fname, e)
+            continue
+        if not isinstance(evt, dict):
+            continue
+        kind = evt.get("type") or ""
+        key = (evt.get("turn"), evt.get("round"))
+        if kind == "request_header":
+            m = _evt_model_of(evt)
+            if m:
+                models[key] = m
+            if not claimed and any(os.path.realpath(c) == want for c in _claim_cwds(evt)):
+                claimed = True
+        elif kind == "usage":
+            usage_evts.append(evt)
+    if not claimed:
+        return []
+    from src.domains.runtime.engine.atomcode import split_usage as _ac_split
+    out: List[Dict[str, Any]] = []
+    file_ordinal = 0
+    for evt in usage_evts:
+        try:
+            rec = _ac_split(evt)
+        except Exception as e:
+            log.debug("usage_collect: atomcode usage event split failed in %s: %r",
+                      fname, e)
+            continue
+        if not (rec["input"] or rec["output"] or rec["cache_read"]):
+            continue
+        key = (evt.get("turn"), evt.get("round"))
+        rec["model"] = models.get(key) or model_unknown()
+        rec["_session_file"] = path
+        rec["_source_suffix"] = fname
+        file_ordinal += 1
+        rec["turn"] = file_ordinal
+        out.append(rec)
+    return out
+
+
+def _claim_cwds(evt: dict) -> List[str]:
+    header = evt.get("header") if isinstance(evt.get("header"), dict) else {}
+    raw = [str(header.get("cwd") or ""), str(evt.get("cwd") or "")]
+    return [r for r in raw if r]
+
+
+def _evt_model_of(evt: dict) -> str:
+    for holder in (evt, evt.get("header") if isinstance(evt.get("header"), dict) else {}):
+        for k in ("modelID", "modelId", "model"):
+            v = holder.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+    return ""
+
 _CLOUD_HOME_UNKNOWN = "/__unknown_sandbox_home__"
+
+
+_MODEL_UNKNOWN_FALLBACK = "unknown"
+
+
+def model_unknown() -> str:
+    try:
+        from src.domains.insight.public import model_unknown as _impl
+        return _impl()
+    except Exception:
+        return _MODEL_UNKNOWN_FALLBACK
 
 
 def _has_usage(rec: Dict[str, Any]) -> bool:
@@ -249,6 +376,7 @@ class UsageCollector:
 
     EXPORT_HWCLOUD_LOG = "hwcloud.log"
     EXPORT_AISHELL_SESSION = "aishell-session.v4.jsonl.zstd"
+    EXPORT_DSH_SESSION = "dsh-session.v4.jsonl.zstd"
 
     def __init__(self, engine: str, cwd: str = "", session_id: str = "",
                  opencode_db: str = "", sandbox_home: str = "", cloud: bool = False):
@@ -264,6 +392,7 @@ class UsageCollector:
         self._fed: List[Dict[str, Any]] = []
         self._turn = 0
         self._tmpdir: Optional[str] = None
+        self._atexit_hook = None
         self._exported: Dict[str, str] = {}
 
 
@@ -279,24 +408,38 @@ class UsageCollector:
         from src.domains.runtime.engine.descriptor import get_registry
         return get_registry().usage_mode(self.engine)
 
+    def _strategy(self) -> Dict[str, str]:
+        return _MODE_STRATEGIES.get(self._usage_mode()) or {}
+
     def start(self) -> None:
         self._started = True
         try:
-            # [B5] 账本分派模式来自 descriptor（alias 归一：aishell→hwcloud）；
-            # 键语义随基线 #3904/M1 对齐：hermes 落 hermes_by_path（路径快照，回退后
-            # finish 仍对同一本账），aishell-dsh 落水位键 aishell_dsh_records。
-            mode = self._usage_mode()
-            if mode == "hermes_cumulative":
-                self._baseline = {"hermes_by_path": self._hermes_snapshot()}
-            elif mode == "hwcloud_offset":
-                self._baseline = {"hwcloud": self._hwcloud_offset()}
-            elif mode == "opencode_watermark":
-                self._baseline = {"opencode": self._opencode_watermark()}
-            elif mode == "aishell_dsh_watermark":
-                self._baseline = {"aishell_dsh_records": _aishell_records_so_far(self.cwd, self.session_id)}
+            st = self._strategy()
+            if st:
+                self._baseline = getattr(self, st["baseline"])()
         except Exception as e:
             log.warning(f"usage_collect: baseline failed engine={self.engine}: {e}")
             self._baseline = {}
+
+
+    def _baseline_hermes(self) -> dict:
+        return {"hermes_by_path": self._hermes_snapshot()}
+
+    def _baseline_hwcloud(self) -> dict:
+        return {"hwcloud": self._hwcloud_offset()}
+
+    def _baseline_opencode(self) -> dict:
+        return {"opencode": self._opencode_watermark()}
+
+    def _baseline_aishell_dsh(self) -> dict:
+        return {"aishell_dsh_records": _aishell_records_so_far(self.cwd, self.session_id)}
+
+    def _baseline_dsh(self) -> dict:
+        return {"dsh_records": _aishell_records_so_far(self.cwd, self.session_id,
+                                                      self._dsh_sessions_root())}
+
+    def _baseline_atomcode(self) -> dict:
+        return {"atomcode_by_file": self._atomcode_usage_watermark()}
 
     def feed(self, evt_type: str, data: Any) -> Optional[Dict[str, Any]]:
         if evt_type == "usage":
@@ -351,26 +494,10 @@ class UsageCollector:
             mode = self._usage_mode()
             if mode == "event_stream":
                 return self._fed_records()
-            if mode == "opencode_watermark":
-                return self._prefer_fed(self._opencode_usage())
-            if mode == "hermes_cumulative":
-                # PR !2367 E2E 裁定：账本优先、直报兜底（_prefer_ledger），三级取数
-                # ①state.db diff → ②snake 直报 → ③camel 直报（别名经 _TOKEN_FIELDS 补齐）
-                return self._prefer_ledger(self._hermes_usage())
-            if mode == "hwcloud_offset":
-                return self._prefer_fed(self._hwcloud_usage())
-            if mode == "aishell_dsh_watermark":
-                # 二期解析轨：session.v4.jsonl.zstd 解析（zstd 三级依赖 + fail-open）。
-                # 云沙箱：账本已导出到本机镜像 → 直接按镜像文件解析；resume 场景按
-                # start() 水位截取增量（M1）
-                recs = parse_aishell_session_usage(
-                    self.cwd, self.session_id,
-                    session_file=self._exported.get(self.EXPORT_AISHELL_SESSION, ""))
-                _skip = int((self._baseline or {}).get("aishell_dsh_records") or 0)
-                if _skip > 0:
-                    recs = recs[_skip:]
-                return self._prefer_fed(recs)
-            return []
+            st = self._strategy()
+            if not st:
+                return []
+            return getattr(self, st["extract"])()
         except Exception as e:
             log.warning(f"usage_collect: finish failed engine={self.engine}: {e}")
             return self._fed_records()
@@ -378,25 +505,92 @@ class UsageCollector:
             self._cleanup()
 
 
+    def _extract_opencode(self) -> List[Dict[str, Any]]:
+        return self._prefer_fed(self._opencode_usage())
+
+    def _extract_hermes(self) -> List[Dict[str, Any]]:
+        return self._prefer_ledger(self._hermes_usage())
+
+    def _extract_hwcloud(self) -> List[Dict[str, Any]]:
+        return self._prefer_fed(self._hwcloud_usage())
+
+    def _extract_aishell_dsh(self) -> List[Dict[str, Any]]:
+        recs = parse_aishell_session_usage(
+            self.cwd, self.session_id,
+            session_file=self._exported.get(self.EXPORT_AISHELL_SESSION, ""))
+        _skip = int((self._baseline or {}).get("aishell_dsh_records") or 0)
+        if _skip > 0:
+            recs = recs[_skip:]
+        return self._prefer_ledger(recs)
+
+    def _extract_dsh(self) -> List[Dict[str, Any]]:
+        recs = parse_aishell_session_usage(
+            self.cwd, self.session_id, sessions_root=self._dsh_sessions_root(),
+            session_file=self._exported.get(self.EXPORT_DSH_SESSION, ""))
+        _skip = int((self._baseline or {}).get("dsh_records") or 0)
+        if _skip > 0:
+            recs = recs[_skip:]
+        return self._prefer_ledger(recs)
+
+    def _extract_atomcode(self) -> List[Dict[str, Any]]:
+        recs = parse_atomcode_session_usage(self.cwd, sessions_root=self._atomcode_sessions_root())
+        _base_raw = (self._baseline or {}).get("atomcode_by_file")
+        if _base_raw is None and "atomcode_by_file" in (self._baseline or {}):
+            log.warning("usage_collect: atomcode baseline unknown, skip ledger "
+                        f"engine={self.engine}")
+            return self._prefer_ledger([])
+        base = _base_raw or {}
+        if base:
+            seen: Dict[str, int] = {}
+            kept: List[Dict[str, Any]] = []
+            for r in recs:
+                f = str(r.get("_session_file") or "")
+                seen[f] = seen.get(f, 0) + 1
+                if seen[f] > int(base.get(f) or 0):
+                    kept.append(r)
+            recs = kept
+        for r in recs:
+            r.pop("_session_file", None)
+        return self._prefer_ledger(recs)
+
+
     def ledger_export_specs(self) -> List[Dict[str, str]]:
         specs: List[Dict[str, str]] = []
         try:
-            mode = self._usage_mode()
-            if mode == "hwcloud_offset":
-                specs.append({
-                    "mode": mode,
-                    "remote_path": self._hwcloud_log_remote(),
-                    "local_name": self.EXPORT_HWCLOUD_LOG,
-                })
-            elif mode == "aishell_dsh_watermark" and self.session_id:
-                specs.append({
-                    "mode": mode,
-                    "remote_path": _aishell_session_path(self.cwd, self.session_id, self._home()),
-                    "local_name": self.EXPORT_AISHELL_SESSION,
-                })
+            st = self._strategy()
+            export = st.get("export")
+            if export:
+                specs.extend(getattr(self, export)())
         except Exception as e:
             log.warning(f"usage_collect: ledger export specs failed engine={self.engine}: {e}")
         return specs
+
+
+    def _export_specs_hwcloud(self) -> List[Dict[str, str]]:
+        return [{
+            "mode": self._usage_mode(),
+            "remote_path": self._hwcloud_log_remote(),
+            "local_name": self.EXPORT_HWCLOUD_LOG,
+        }]
+
+    def _export_specs_aishell_session(self) -> List[Dict[str, str]]:
+        if not self.session_id:
+            return []
+        return [{
+            "mode": self._usage_mode(),
+            "remote_path": _aishell_session_path(self.cwd, self.session_id, home=self._home()),
+            "local_name": self.EXPORT_AISHELL_SESSION,
+        }]
+
+    def _export_specs_dsh_session(self) -> List[Dict[str, str]]:
+        if not self.session_id:
+            return []
+        return [{
+            "mode": self._usage_mode(),
+            "remote_path": _aishell_session_path(self.cwd, self.session_id,
+                                                 sessions_root=self._dsh_sessions_root()),
+            "local_name": self.EXPORT_DSH_SESSION,
+        }]
 
     def accept_exported(self, local_name: str, blob: bytes) -> bool:
         if not local_name or not blob:
@@ -413,38 +607,62 @@ class UsageCollector:
             return False
 
     def _cleanup(self) -> None:
-        if self._tmpdir and os.path.isdir(self._tmpdir):
-            shutil.rmtree(self._tmpdir, ignore_errors=True)
+        _hook = getattr(self, "_atexit_hook", None)
+        if _hook is not None:
+            self._atexit_hook = None
+            atexit.unregister(_hook)
+        _tmpdir = getattr(self, "_tmpdir", None)
         self._tmpdir = None
+        if _tmpdir and os.path.isdir(_tmpdir):
+            shutil.rmtree(_tmpdir, ignore_errors=True)
+
+    def abort(self) -> None:
+        self._cleanup()
+
+    def __del__(self):
+        try:
+            if getattr(self, "_tmpdir", None):
+                self._cleanup()
+        except Exception:
+            pass
 
     def _workdir(self) -> str:
         if not self._tmpdir or not os.path.isdir(self._tmpdir):
-            self._tmpdir = tempfile.mkdtemp(prefix="grape-usage-")
+            self._cleanup()
+            self._tmpdir = tempfile.mkdtemp(prefix=f"grape-usage-{os.getpid()}-")
+            _hook = functools.partial(_cleanup_snapshot_at_exit, weakref.ref(self))
+            self._atexit_hook = _hook
+            atexit.register(_hook)
         return self._tmpdir
 
 
     @staticmethod
     def _opencode_message_tables(conn: sqlite3.Connection) -> List[str]:
-        """opencode 实际存在的消息账本表。
-
-        opencode 2.x 的 V1Migration 把新消息写入 `session_message`，旧库/升级中的
-        库仍可能有数据只在 `message` —— 两张表都读，缺表时自动跳过。
-        """
         rows = conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'"
             " AND name IN ('session_message', 'message')").fetchall()
         present = {r[0] for r in rows}
         return [t for t in ("session_message", "message") if t in present]
 
-    def _opencode_watermark(self) -> int:
-        """基线 = 全库当前最大 time_created(毫秒)。
+    def _dsh_sessions_root(self) -> str:
+        return os.path.join(self._home(), ".dsh", "sessions")
 
-        不按 session 取:新会话的 session_id 要跑完才知道,start() 时拿不到。
-        用全库水位即可精确圈出"本任务新写入的消息"(opencode 的 time_created 单调递增)。
-        Returns:
-            最大时间戳；0 表示账本无数据（尚未跑过）；-1 表示查询/结构错误，
-            基线不可知——采集必须放弃，否则 0 会被当成"全库都是新消息"。
-        """
+    def _atomcode_sessions_root(self) -> str:
+        return os.path.join(self._home(), ".atomcode", "sessions")
+
+    def _atomcode_usage_watermark(self) -> Optional[Dict[str, int]]:
+        try:
+            recs = parse_atomcode_session_usage(self.cwd, sessions_root=self._atomcode_sessions_root())
+        except Exception as e:
+            log.warning(f"usage_collect: atomcode watermark baseline failed engine={self.engine}: {e}")
+            return None
+        out: Dict[str, int] = {}
+        for r in recs:
+            f = str(r.get("_session_file") or "")
+            out[f] = out.get(f, 0) + 1
+        return out
+
+    def _opencode_watermark(self) -> int:
         conn = _open_sqlite_readonly(self.opencode_db, self._workdir())
         if conn is None:
             return 0
@@ -455,15 +673,12 @@ class UsageCollector:
                 watermark = max(watermark, int(row[0] or 0) if row else 0)
             return watermark
         except Exception as e:
-            # 表不存在已在 _opencode_message_tables 排除；走到这里是 schema/锁差异，
-            # 归零会把迁移来的历史消息全算成本次用量（过量计数），改为声明基线不可知。
             log.error(f"usage_collect: opencode watermark unavailable: {e}")
             return -1
         finally:
             conn.close()
 
     def _opencode_usage(self) -> List[Dict[str, Any]]:
-        """按 session 聚合 assistant / compaction 消息的 tokens(只取基线之后的新消息)。"""
         if not self.session_id:
             return []
         watermark = int((self._baseline or {}).get("opencode") or 0)
@@ -476,7 +691,6 @@ class UsageCollector:
             return []
         try:
             rows: List[tuple] = []
-            # 逐表隔离：某张表 schema 缺列时只丢该表，另一张表的消息仍计入。
             for table in self._opencode_message_tables(conn):
                 try:
                     if table == "session_message":
@@ -493,7 +707,6 @@ class UsageCollector:
                     rows.extend(cur.fetchall())
                 except Exception as e:
                     log.warning(f"usage_collect: opencode read {table} failed: {e}")
-            # V1Migration 可能把同一消息复制进两张表，按 id 去重后再按写入时间排序。
             seen = set()
             deduped = []
             for mid, data, ts in rows:
@@ -513,18 +726,20 @@ class UsageCollector:
                 tk = obj.get("tokens") or {}
                 if not tk:
                     continue
-                # 2.x 把模型信息收进 data.model.{id,providerID}；1.x 是顶层 modelID。
                 model_info = obj.get("model")
                 if isinstance(model_info, dict):
-                    model = str(model_info.get("id") or model_info.get("modelID") or "")
+                    model = str(model_info.get("id") or model_info.get("modelID") or "").strip()
                     provider = str(model_info.get("providerID") or model_info.get("provider")
                                    or obj.get("providerID") or "")
-                else:
-                    model = str(obj.get("modelID") or "")
+                elif isinstance(model_info, str):
+                    model = model_info.strip()
                     provider = str(obj.get("providerID") or "")
-                key = model or "unknown"
+                else:
+                    model = str(obj.get("modelID") or "").strip()
+                    provider = str(obj.get("providerID") or "")
+                key = model or model_unknown()
                 a = agg.setdefault(key, {
-                    "model": model, "provider": provider,
+                    "model": key, "provider": provider,
                     "input": 0, "output": 0, "reasoning": 0,
                     "cache_read": 0, "cache_write": 0, "turn": 0,
                 })
@@ -611,7 +826,6 @@ class UsageCollector:
                 "input": delta["input"], "output": delta["output"],
                 "cache_read": delta["cache_read"], "cache_write": delta["cache_write"],
                 "reasoning": delta["reasoning"],
-                # 辅助调用(title_generation 等)按模型归并,但在 source 上留痕可区分
                 "_source_suffix": task,
             })
         return recs
@@ -621,27 +835,47 @@ class UsageCollector:
         return os.path.join(_fmt_home(_hwcloud_iso_home, self.cwd, self._ledger_home_kw()),
                             "logs", "hwcloud.log")
 
-    def _hwcloud_log(self) -> str:
+    def _hwcloud_log_candidates(self) -> list:
+        cands = []
         exported = self._exported.get(self.EXPORT_HWCLOUD_LOG)
         if exported:
-            return exported
-        return self._hwcloud_log_remote()
+            cands.append(("exported", exported))
+        cands.append(("iso", self._hwcloud_log_remote()))
+        cands.append(("host", os.path.join(_home_dir(self._home()),
+                                          ".hwcloud", "logs", "hwcloud.log")))
+        seen, out = set(), []
+        for name, path in cands:
+            if path and path not in seen:
+                seen.add(path)
+                out.append((name, path))
+        return out
 
-    def _hwcloud_offset(self) -> int:
-        try:
-            return os.path.getsize(self._hwcloud_log())
-        except OSError:
-            return 0
+    def _hwcloud_offset(self) -> dict:
+        out = {}
+        for name, path in self._hwcloud_log_candidates():
+            try:
+                out[name] = os.path.getsize(path)
+            except OSError:
+                out[name] = 0
+        return out
 
     def _hwcloud_usage(self) -> List[Dict[str, Any]]:
-        path = self._hwcloud_log()
-        offset = int((self._baseline or {}).get("hwcloud") or 0)
-        if not os.path.exists(path):
-            return []
-        if os.path.getsize(path) < offset:
-            offset = 0
+        raw = (self._baseline or {}).get("hwcloud")
+        if isinstance(raw, dict):
+            base = raw
+        elif raw is None:
+            base = {}
+        else:
+            base = {"iso": int(raw or 0)}
         agg: Dict[str, Dict[str, Any]] = {}
-        try:
+
+        def _take(path: str, offset: int, shared: bool) -> None:
+            if not path or not os.path.exists(path):
+                return
+            if os.path.getsize(path) < offset:
+                if shared:
+                    return
+                offset = 0
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 f.seek(offset)
                 for line in f:
@@ -654,17 +888,49 @@ class UsageCollector:
                         continue
                     if o.get("msg") != "agent end":
                         continue
+                    _lc = str(o.get("cwd") or "")
+                    if shared:
+                        if not _lc or not self.cwd or _lc != self.cwd:
+                            continue
+                    elif _lc and self.cwd and _lc != self.cwd:
+                        continue
+                    _ls = str(o.get("session_id") or o.get("session") or "")
+                    if _ls and self.session_id and _ls != self.session_id:
+                        continue
                     model = str(o.get("model") or "")
-                    key = model or "unknown"
-                    a = agg.setdefault(key, {"model": model, "provider": "",
-                                             "input": 0, "output": 0, "turn": 0})
+                    key = model or model_unknown()
+                    a = agg.setdefault(key, {"model": key, "provider": "",
+                                               "input": 0, "output": 0, "turn": 0})
                     a["input"] += int(o.get("prompt_tokens") or 0)
                     a["output"] += int(o.get("completion_tokens") or 0)
                     a["turn"] += 1
+
+        try:
+            for name, path in self._hwcloud_log_candidates():
+                shared = name == "host"
+                off = base.get(name)
+                if off is None:
+                    if shared:
+                        continue
+                    off = 0
+                _take(path, int(off), shared)
         except Exception as e:
             log.warning(f"usage_collect: hwcloud log read failed: {e}")
             return []
         return [v for v in agg.values() if v.get("input") or v.get("output")]
+
+
+_MODE_STRATEGIES: Dict[str, Dict[str, str]] = {
+    "hermes_cumulative": {"baseline": "_baseline_hermes", "extract": "_extract_hermes"},
+    "hwcloud_offset": {"baseline": "_baseline_hwcloud", "extract": "_extract_hwcloud",
+                       "export": "_export_specs_hwcloud"},
+    "opencode_watermark": {"baseline": "_baseline_opencode", "extract": "_extract_opencode"},
+    "aishell_dsh_watermark": {"baseline": "_baseline_aishell_dsh", "extract": "_extract_aishell_dsh",
+                              "export": "_export_specs_aishell_session"},
+    "dsh_session": {"baseline": "_baseline_dsh", "extract": "_extract_dsh",
+                    "export": "_export_specs_dsh_session"},
+    "atomcode_session": {"baseline": "_baseline_atomcode", "extract": "_extract_atomcode"},
+}
 
 
 def collect_usage(engine: str, cwd: str = "", session_id: str = "",
@@ -672,3 +938,115 @@ def collect_usage(engine: str, cwd: str = "", session_id: str = "",
     uc = UsageCollector(engine, cwd=cwd, session_id=session_id, opencode_db=opencode_db)
     uc._started = True
     return uc.finish()
+
+
+def _snapshot_owner_dead(pid: int) -> bool:
+    if not _POSIX:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    except OSError as e:
+        return e.errno == errno.ESRCH
+    except Exception:
+        return False
+    return False
+
+
+def _proc_available() -> bool:
+    return os.path.isdir(_PROC_ROOT)
+
+
+def _path_is_snapshot_ref(dir_path: str, ref: str) -> bool:
+    if not ref:
+        return False
+    ref = ref.removesuffix(" (deleted)")
+    if not os.path.isabs(ref):
+        return False
+    try:
+        base = os.path.normpath(os.path.realpath(dir_path))
+        candidate = os.path.normpath(os.path.realpath(ref))
+    except OSError:
+        return True
+    return candidate == base or candidate.startswith(base + os.sep)
+
+
+def _proc_references_snapshot(pid: int, path: str) -> bool:
+    base = os.path.join(_PROC_ROOT, str(pid))
+    if not os.path.isdir(base):
+        return False
+    try:
+        cwd_ref = os.readlink(os.path.join(base, "cwd"))
+    except FileNotFoundError:
+        cwd_ref = ""
+    except OSError:
+        return True
+    if _path_is_snapshot_ref(path, cwd_ref):
+        return True
+    fd_dir = os.path.join(base, "fd")
+    try:
+        names = os.listdir(fd_dir)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    for name in names:
+        try:
+            ref = os.readlink(os.path.join(fd_dir, name))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        if _path_is_snapshot_ref(path, ref):
+            return True
+    return False
+
+
+def sweep_dead_snapshots(root: str = "") -> int:
+    removed = 0
+    try:
+        base = root or tempfile.gettempdir()
+        try:
+            names = os.listdir(base)
+        except OSError as e:
+            log.warning(f"usage_collect: sweep skipped, cannot list {base}: {e}")
+            return 0
+        own_pid = os.getpid()
+        proc_available = _proc_available()
+        for name in names:
+            m = _SNAPSHOT_DIR_RE.match(name)
+            if not m:
+                continue
+            pid = int(m.group(1))
+            if pid <= 0 or pid == own_pid:
+                continue
+            path = os.path.join(base, name)
+            try:
+                if not os.path.isdir(path) or os.path.islink(path):
+                    continue
+                if not _snapshot_owner_dead(pid):
+                    continue
+                if proc_available:
+                    if _proc_references_snapshot(pid, path):
+                        continue
+                else:
+                    try:
+                        age = time.time() - os.path.getmtime(path)
+                    except OSError:
+                        continue
+                    if age < _SNAPSHOT_NO_PROC_MIN_AGE:
+                        continue
+                shutil.rmtree(path, ignore_errors=True)
+                if os.path.lexists(path):
+                    log.warning(f"usage_collect: sweep failed, snapshot still present: {path}")
+                    continue
+                removed += 1
+                log.info(f"usage_collect: swept dead snapshot {path}")
+            except Exception as e:
+                log.warning(f"usage_collect: sweep failed path={path}: {e}")
+    except Exception as e:
+        log.warning(f"usage_collect: sweep failed: {e}")
+    return removed

@@ -1,12 +1,3 @@
-"""Issue #3433：异常中断事件落库结构化失败原因，详情页可读。
-
-覆盖：
-① failure_info 构造/兜底/阶段分类/解析单元行为；
-② update_event_complete / update_event_status 失败终态写入 failure_info（含自动兜底）；
-③ completed 终态不写 failure_info（成功路径归档结构不变）；
-④ _fail_event 派发失败路径落阶段与错误码；
-⑤ GET /api/events/detail/{seq} 返回 failure_info。
-"""
 import json
 import os
 import sys
@@ -17,14 +8,13 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 RK = "gitcode:org/issue3433"
 
 
 @pytest.fixture(autouse=True)
 def _cleanup_seeded_events():
-    """每条用例后清掉本文件写入的事件，避免固定 seq 在重复/并行运行时互相污染。"""
     yield
     with db_lock:
         db.cursor().execute("DELETE FROM events WHERE repo_key=?", (RK,))
@@ -59,7 +49,6 @@ def _event_cols():
     return [r[1] for r in db.cursor().execute("PRAGMA table_info(events)").fetchall()]
 
 
-# ── ① 单元：构造 / 分类 / 兜底 ───────────────────────────────────────────
 
 class TestFailureInfoUnit:
     def test_build_contains_required_fields(self):
@@ -117,7 +106,6 @@ class TestFailureInfoUnit:
 
 
 class TestFailureInfoHelpers:
-    """direct / pipeline 共用 helper（Standards 去重）与级联归因。"""
 
     def test_from_exception_builds_crash_attribution(self):
         from src.domains.runtime.agents.failure_info import failure_info_from_exception
@@ -151,7 +139,6 @@ class TestFailureInfoHelpers:
 
 
 class TestCascadeFailureInfo:
-    """超时/孤儿回收级联判死必须落 failure_info（Spec 期望行为 #3）。"""
 
     def test_timeout_failed_cascade_writes_failure_info(self):
         from src.domains.runtime.engine.service import _cascade_event_terminal
@@ -183,11 +170,10 @@ class TestCascadeFailureInfo:
         assert "中断" in fi["message"]
 
 
-# ── ② 收尾写库：显式 / 兜底 / 成功不写 ─────────────────────────────────
 
 class TestEventStoreFailureInfo:
     def test_failed_writes_structured_failure_info_and_fills_row(self):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         assert "failure_info" in _event_cols(), "events.failure_info 列缺失（需加列迁移）"
         _seed_event(34330)
         update_event_complete(
@@ -202,7 +188,7 @@ class TestEventStoreFailureInfo:
         assert fi["exit_code"] == -1
 
     def test_failed_without_failure_info_falls_back_to_result(self):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         _seed_event(34331)
         update_event_complete(34331, "failed", exit_code=-9, result="进程被 SIGKILL 终止")
         fi = _failure_info(34331)
@@ -212,7 +198,7 @@ class TestEventStoreFailureInfo:
         assert fi["error_type"] == "ProcessKilled"
 
     def test_failed_empty_result_uses_explicit_message(self):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         _seed_event(34332)
         update_event_complete(34332, "failed", exit_code=1, result="",
                               failure_info={"error_type": "ValueError",
@@ -224,7 +210,7 @@ class TestEventStoreFailureInfo:
         assert "bad input" in (row[0] or "")
 
     def test_completed_does_not_write_failure_info(self):
-        from src.api.event_store import update_event_complete
+        from src.domains.runtime.event_store import update_event_complete
         _seed_event(34333, failure_info="")
         update_event_complete(34333, "completed", exit_code=0, result="ok")
         with db_lock:
@@ -233,7 +219,7 @@ class TestEventStoreFailureInfo:
         assert not row[0], "成功事件不得写入 failure_info"
 
     def test_update_event_status_failed_writes_fallback(self):
-        from src.api.event_store import update_event_status
+        from src.domains.runtime.event_store import update_event_status
         _seed_event(34334)
         update_event_status(34334, "failed", result="派发失败：引擎离线")
         fi = _failure_info(34334)
@@ -242,7 +228,6 @@ class TestEventStoreFailureInfo:
         assert fi["error_type"] == "DispatchError"
 
 
-# ── ③ _fail_event 派发失败路径 ─────────────────────────────────────────
 
 def test_fail_event_records_dispatch_phase():
     from src.domains.runtime.pipeline.event_pipeline import _fail_event
@@ -255,7 +240,6 @@ def test_fail_event_records_dispatch_phase():
     assert "A2A" in fi["message"]
 
 
-# ── ④ 详情 API 返回 failure_info ───────────────────────────────────────
 
 def _detail(seq):
     from fastapi.testclient import TestClient
@@ -292,7 +276,6 @@ def test_event_detail_returns_failure_info():
     assert fi["runtime"] == "engine-9"
 
 
-# ── ⑤ 观测事件与端到端异常/被 kill 归因 ───────────────────────────────
 
 def test_skill_resolve_failed_observation_event_has_failure_info():
     from src.domains.runtime.pipeline.event_pipeline import _fail_skill_resolve_event
@@ -309,8 +292,6 @@ def test_skill_resolve_failed_observation_event_has_failure_info():
 
 
 def test_unhandled_exception_end_to_end_persists_failure_info(monkeypatch):
-    # 目标线把执行入口迁到 direct_executor（event_pipeline 只剩 __getattr__ 转发），
-    # 补丁必须打在实现所在模块，否则打到空壳、真执行器照跑。
     from src.domains.runtime.engine import direct_executor as _de
     from src.domains.runtime.pipeline import event_pipeline as _ep
     _seed_event(34339)
@@ -330,7 +311,7 @@ def test_unhandled_exception_end_to_end_persists_failure_info(monkeypatch):
 
 
 def test_killed_exit_code_persists_terminated_failure_info():
-    from src.api.event_store import update_event_complete
+    from src.domains.runtime.event_store import update_event_complete
     from src.domains.runtime.agents.failure_info import failure_info_for_stream
     _seed_event(34340)
     fi = failure_info_for_stream("failed", ["killed by signal 9"], "", -9)

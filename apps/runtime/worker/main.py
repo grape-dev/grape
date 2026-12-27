@@ -1,8 +1,3 @@
-"""Worker 进程启动入口（:38082）。
-
-启动：python apps/runtime/worker/main.py [--port 38082] [--workers 2]
-等价：uvicorn src.api.grape_worker_server:app --host 0.0.0.0 --port 38082 --workers 2
-"""
 import os, sys
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -22,7 +17,7 @@ def main():
     parser.add_argument("--host", default=os.environ.get("GRAPE_HOST", "0.0.0.0"))
     parser.add_argument("--workers", type=int, default=int(os.environ.get("GRAPE_WORKERS", "2")))
     args = parser.parse_args()
-    uvicorn.run(app, host=args.host, port=args.port, workers=args.workers, log_level="info")
+    uvicorn.run(app, host=args.host, port=args.port, workers=args.workers, log_level="info", proxy_headers=False)
 
 
 if __name__ == "__main__":

@@ -1,22 +1,8 @@
-"""跨流水线移交默认指令尾句（Issue #5443）。
-
-跨流水线移交生成给接收节点的默认指令尾句，应随目标场景 issue 节点所绑技能
-自适应。历史实现固定断言「请快速复核后流转至 issue 确认 Spec」，在无 Spec
-概念的复盘/评审流水线（issue 节点绑 flywheel-review 等）下会误导接收节点。
-
-本模块集中维护「节点技能 -> 尾句语义」映射，供两条移交路径共用：
-- 需求中心 ``issues/{id}/handoff``（src/domains/runtime/routes/issues.py）
-- webhook ``_cross_pipeline_handoff`` 的空 context 兜底（src/domains/runtime/routes/webhook.py）
-
-新增技能只需在 ``_SKILL_INSTRUCTION_MAP`` 追加一条，不在调用方分散硬编码。
-续跑/重入（redispatch、resume）每次都会重新走这两条路径生成 context，
-因此天然继承本模块的最新尾句，无需额外持久化尾句文案。
-"""
-from typing import Any, Iterable, Optional, TypedDict
+from collections.abc import Iterable
+from typing import Any, TypedDict
 
 
 class HandoffInstruction(TypedDict):
-    """``resolve_issue_handoff_instruction`` 的返回结构。"""
 
     skill: str
     kind: str
@@ -24,35 +10,53 @@ class HandoffInstruction(TypedDict):
     mentions_spec: bool
 
 
-# 映射集中维护（单一来源）。
-# 每项: (技能前缀元组, 类别, 动作短语)。
-# 匹配规则：技能名等于前缀，或以「前缀-」「前缀_」开头（兼容 issue-cli / issue-cli-1）。
-# 类别：dev=开发类保留「确认 Spec」；review=复盘/评审类复核既有产出。
 _SKILL_INSTRUCTION_MAP: tuple[tuple[tuple[str, ...], str, str], ...] = (
     (("issue", "issue-cli", "issue-advance", "org-intake-cli"), "dev", "确认 Spec"),
     (("flywheel-review", "flywheel", "review", "retro", "postmortem"),
      "review", "复核确认既有产出/结论"),
 )
 
-# 开发类技能后缀：覆盖既有场景「前缀-issue」命名（iac-issue / skill-issue / blog-issue 等）。
 _DEV_SKILL_SUFFIXES: tuple[str, ...] = ("-issue", "_issue")
 
 INSTRUCTION_PREFIX = "请快速复核后流转至 issue"
 FALLBACK_PHRASE = "并按目标场景节点语义执行"
+
+DEFAULT_TEMPLATE = "default"
+CASE_EVAL_TEMPLATE = "case_eval"
+CASE_EVAL_INSTRUCTION = "请完成三查门控并下发执行动作单 / A2A coding"
+
+HANDOFF_TEMPLATE_VALUES: frozenset[str] = frozenset({DEFAULT_TEMPLATE, CASE_EVAL_TEMPLATE})
+HANDOFF_EVALUATION_TYPES: frozenset[str] = frozenset({CASE_EVAL_TEMPLATE})
+
+SPEC_REFERENCE_MARKER = "Spec 参考: "
+
+_TEMPLATE_KEY = "a2a_tail_template"
+_EVAL_TYPE_KEY = "evaluation_type"
+
+
+def _phrased_instruction(phrase: str) -> str:
+    return f"{INSTRUCTION_PREFIX} {phrase}。"
+
+
+def _fallback_instruction() -> str:
+    return f"{INSTRUCTION_PREFIX}，{FALLBACK_PHRASE}。"
 
 
 def _norm_skill(value: Any) -> str:
     return str(value or "").strip().lower()
 
 
-def classify_skill(skill: Any) -> Optional[tuple[str, str]]:
-    """把节点技能归一为 (类别, 动作短语)；无法判定返回 None。"""
+def _norm_template(value: Any) -> str:
+    return str(value or "").strip().lower().replace("-", "_")
+
+
+def classify_skill(skill: Any) -> tuple[str, str] | None:
     s = _norm_skill(skill)
     if not s:
         return None
     for prefixes, kind, phrase in _SKILL_INSTRUCTION_MAP:
         for p in prefixes:
-            if s == p or s.startswith(p + "-") or s.startswith(p + "_"):
+            if s == p or s.startswith((p + "-", p + "_")):
                 return kind, phrase
     for suffix in _DEV_SKILL_SUFFIXES:
         if s.endswith(suffix):
@@ -61,10 +65,6 @@ def classify_skill(skill: Any) -> Optional[tuple[str, str]]:
 
 
 def issue_node_skill(nodes: Iterable[Any]) -> str:
-    """从场景节点列表中取 ``tag|id == "issue"`` 节点所绑技能（id 优先）。
-
-    id 节点存在但 skill 为空时，回退取 tag 节点的 skill（而非直接判空走兜底）。
-    """
     _nodes = list(nodes or [])
     for node in _nodes:
         if isinstance(node, dict) and str(node.get("id") or "").strip().lower() == "issue":
@@ -79,27 +79,90 @@ def issue_node_skill(nodes: Iterable[Any]) -> str:
     return ""
 
 
-def resolve_issue_handoff_instruction(nodes: Iterable[Any]) -> HandoffInstruction:
-    """按目标场景节点生成移交尾句。
+def _declared_template(source: Any) -> str | None:
+    if not isinstance(source, dict):
+        return None
+    explicit = _norm_template(source.get(_TEMPLATE_KEY))
+    if explicit:
+        return explicit
+    if _norm_template(source.get(_EVAL_TYPE_KEY)) == CASE_EVAL_TEMPLATE:
+        return CASE_EVAL_TEMPLATE
+    return None
 
-    返回 ``{"skill", "kind", "instruction", "mentions_spec"}``：
-    - 开发类 -> ``请快速复核后流转至 issue 确认 Spec。``（原行为不回退）
-    - 复盘/评审类 -> ``请快速复核后流转至 issue 复核确认既有产出/结论。``
-    - 无法判定 -> ``请快速复核后流转至 issue，并按目标场景节点语义执行。``
-    """
+
+def _issue_node_declaration(nodes: Iterable[Any]) -> str | None:
+    _nodes = list(nodes or [])
+    for key in ("id", "tag"):
+        for node in _nodes:
+            if not isinstance(node, dict):
+                continue
+            if str(node.get(key) or "").strip().lower() != "issue":
+                continue
+            declared = _declared_template(node)
+            if declared is not None:
+                return declared
+    return None
+
+
+def _scene_declares_case_eval(advanced_options: Any, nodes: Iterable[Any]) -> bool:
+    declared = _declared_template(advanced_options)
+    if declared is not None:
+        return declared == CASE_EVAL_TEMPLATE
+    return _issue_node_declaration(nodes) == CASE_EVAL_TEMPLATE
+
+
+def resolve_issue_handoff_instruction(
+        nodes: Iterable[Any],
+        advanced_options: Any = None) -> HandoffInstruction:
     skill = issue_node_skill(nodes)
+    if _scene_declares_case_eval(advanced_options, nodes):
+        return {
+            "skill": skill,
+            "kind": CASE_EVAL_TEMPLATE,
+            "instruction": CASE_EVAL_INSTRUCTION,
+            "mentions_spec": False,
+        }
     classified = classify_skill(skill)
     if classified is None:
         return {
             "skill": skill,
             "kind": "fallback",
-            "instruction": f"{INSTRUCTION_PREFIX}，{FALLBACK_PHRASE}。",
+            "instruction": _fallback_instruction(),
             "mentions_spec": False,
         }
     kind, phrase = classified
     return {
         "skill": skill,
         "kind": kind,
-        "instruction": f"{INSTRUCTION_PREFIX} {phrase}。",
+        "instruction": _phrased_instruction(phrase),
         "mentions_spec": kind == "dev",
     }
+
+
+def spec_reference(spec_ref: Any) -> str:
+    return f"{SPEC_REFERENCE_MARKER}{spec_ref}。"
+
+
+def instruction_templates() -> tuple[str, ...]:
+    phrases = {phrase for _, _, phrase in _SKILL_INSTRUCTION_MAP}
+    return tuple(
+        [_phrased_instruction(phrase) for phrase in sorted(phrases)]
+        + [_fallback_instruction(), CASE_EVAL_INSTRUCTION]
+    )
+
+
+def _strip_spec_reference(body: str) -> str:
+    marker = body.rfind(SPEC_REFERENCE_MARKER)
+    if marker < 0 or not body.endswith("。"):
+        return body
+    if "。" in body[marker + len(SPEC_REFERENCE_MARKER):-1]:
+        return body
+    return body[:marker]
+
+
+def strip_instruction_tail(context: str) -> str:
+    text = str(context or "")
+    for template in instruction_templates():
+        if text.endswith(template):
+            return _strip_spec_reference(text[:-len(template)])
+    return text

@@ -1,4 +1,3 @@
-"""项目模板（project-templates）路由与一键创建链路测试"""
 
 import os
 
@@ -33,10 +32,8 @@ from src.domains.mgmt.auth.grape_account_db import (
     get_token_version as grape_get_token_version,
 )
 
-# JWT access token helper（替代旧的 create_session_token）
 def _jwt_access_token(user_id, username="test"):
     from src.kernel.auth_sdk.jwt_utils import create_access_token
-    # D32: 直接查 grape_accounts.token_version
     with sm_lock:
         c = sm_db.cursor()
         c.execute("SELECT token_version FROM grape_accounts WHERE id=?", (user_id,))
@@ -56,7 +53,6 @@ CONFIG_PATH = os.path.join(ROOT, "configs", "project-templates.json")
 
 def setup_module():
     global _uid, _token, _headers
-    # D32: 直接用 SQL 创建 grape_accounts 用户
     from src.domains.mgmt.auth.password import hash_password
     with sm_lock:
         c = sm_db.cursor()
@@ -69,7 +65,6 @@ def setup_module():
                       ("test_tmpl", None, hash_password("test123"), "test_tmpl"))
             sm_db.commit()
             _uid = {"id": c.lastrowid, "username": "test_tmpl"}
-    # D32: token 写入 external_identities
     with sm_lock:
         c = sm_db.cursor()
         c.execute("INSERT OR REPLACE INTO external_identities (grape_user_id, provider, external_id, external_login, access_token) VALUES (?, 'gitcode', ?, ?, ?)",
@@ -89,7 +84,6 @@ def teardown_module():
 def _reload_config():
     return templates_mod._load_templates()
 
-# ===================== 配置合法性 =====================
 class TestConfig:
     def test_config_exists_and_valid(self):
         assert os.path.exists(CONFIG_PATH), "project-templates.json 必须存在"
@@ -123,7 +117,6 @@ class TestConfig:
                     assert os.path.isdir(d), f"local 模板目录不存在: {d}"
 
     def test_video_url_field_valid(self):
-        """video_url 可选：空或合法 http(s) 链接"""
         data = _reload_config()
         for cat in data.get("categories", []):
             for t in cat.get("templates", []):
@@ -142,7 +135,6 @@ class TestConfig:
                 sid = t.get("scene_id") or cat.get("scene_id")
                 assert sid in scenes, f"模板场景 '{sid}' 不在 agent-skill-mapping 中"
 
-# ===================== GET 列表 =====================
 class TestList:
     def test_list_requires_auth(self):
         r = client.get("/api/project-templates")
@@ -156,7 +148,6 @@ class TestList:
         first = cats[0]
         assert "templates" in first and isinstance(first["templates"], list)
 
-# ===================== POST 创建 =====================
 class TestCreate:
     def test_template_not_found(self):
         r = client.post("/api/project-templates/create",
@@ -172,7 +163,6 @@ class TestCreate:
             assert r.status_code == 400
 
     def test_duplicate_repo_name_409(self):
-        """同名仓库已存在（GitCode 返回 409）→ 409 错误提示"""
         with patch.object(templates_mod, "_find_template",
                           return_value={"template": {"id": "hello-skill", "source": "local"}, "scene_id": "skill-dev"}), \
              patch.object(GitCodeProvider, "get_user_login", return_value="test_tmpl"), \
@@ -185,8 +175,6 @@ class TestCreate:
             assert "已存在" in r.json()["detail"]["message"]
 
     def test_no_token(self):
-        """无 GitCode token 用户 → 400"""
-        # D32: 直接用 SQL 创建 grape_accounts 用户
         from src.domains.mgmt.auth.password import hash_password
         with sm_lock:
             c = sm_db.cursor()
@@ -200,7 +188,6 @@ class TestCreate:
                 sm_db.commit()
                 uid = {"id": c.lastrowid, "username": "test_tmpl_notok"}
         try:
-            # D32: 不写凭据 → get_user_gitcode_token 返回空
             tok = _jwt_access_token(uid["id"], uid["username"])
             h = {"Authorization": f"Bearer {tok}"}
             with patch.object(templates_mod, "_find_template",
@@ -216,7 +203,6 @@ class TestCreate:
                 sm_db.commit()
 
     def test_success_local_template(self):
-        """成功路径：local 模板，mock 建仓库/push/托管/场景"""
         with patch.object(templates_mod, "_find_template",
                           return_value={"template": {"id": "hello-skill", "source": "local",
                                                      "default_repo_name": "hello-skill", "scene_id": "skill-dev"},
@@ -234,11 +220,10 @@ class TestCreate:
             assert data["full_name"] == "test_tmpl/hello-skill"
             assert data["webhook_id"] == 123
             assert data["scene_id"] == "skill-dev"
-            assert not data["host_warning"]  # 托管成功时不应有提醒
-            assert "托管成功" in data["message"]  # 成功消息应包含"托管成功"
+            assert not data["host_warning"]
+            assert "托管成功" in data["message"]
 
     def test_owner_space_creates_under_namespace(self):
-        """一键创建支持「所属空间」：owner 透传 create_repo，full_name 用空间路径。"""
         with patch.object(templates_mod, "_find_template",
                           return_value={"template": {"id": "hello-skill", "source": "local",
                                                      "default_repo_name": "hello-skill", "scene_id": "skill-dev"},
@@ -258,7 +243,6 @@ class TestCreate:
             assert cr.call_args.kwargs.get("owner") == "grp/sub", "owner 必须透传到 create_repo"
 
     def test_invalid_owner_space_rejected_before_upstream(self):
-        """非法空间路径 → 400，且不触达上游建仓（校验前置）。"""
         with patch.object(templates_mod, "_find_template",
                           return_value={"template": {"id": "hello-skill", "source": "local",
                                                      "default_repo_name": "hello-skill", "scene_id": "skill-dev"},
@@ -272,7 +256,6 @@ class TestCreate:
             assert not cr.called, "非法空间必须在建仓前拦截"
 
     def test_host_failure(self):
-        """仓库已创建但托管失败 → 200 + host_warning 提醒（非致命）"""
         with patch.object(templates_mod, "_find_template",
                           return_value={"template": {"id": "hello-skill", "source": "local",
                                                      "default_repo_name": "hello-skill", "scene_id": "skill-dev"},
@@ -287,8 +270,8 @@ class TestCreate:
             assert r.status_code == 200
             data = r.json()
             assert data["webhook_id"] == 0
-            assert data["host_warning"]  # 托管失败时有提醒
-            assert "webhook boom" in data["host_warning"]  # 包含原始错误信息
+            assert data["host_warning"]
+            assert "webhook boom" in data["host_warning"]
 
 def _fake_host(body, user, request=None, provider=""):
     return {"message": "仓库托管成功", "webhook_id": 123}
@@ -296,7 +279,6 @@ def _fake_host(body, user, request=None, provider=""):
 def _fake_apply_scene(owner, repo, body, user):
     return {"message": "ok", "updated": 5}
 
-# ===================== repo_manager 新函数 =====================
 class TestRepoManager:
     def test_create_repo_calls_api(self):
         from src.domains.mgmt.user.repo_manager import create_repo
@@ -327,23 +309,20 @@ class TestRepoManager:
             assert get_user_gitcode_login("tok") == "grape_dev"
 
     def test_push_local_template(self):
-        """local 模板：复制本地目录并执行 git init/add/commit/push"""
         from src.domains.mgmt.user.repo_manager import push_template_to_repo
         tpl = {"id": "hello-skill", "source": "local"}
         with patch("src.domains.mgmt.user.repo_manager._run_git") as mock_git, \
              patch("src.domains.mgmt.user.repo_manager._run_git_has_origin", return_value=False), \
              patch("src.domains.mgmt.user.repo_manager._git_has_changes", return_value=True):
-            mock_git.side_effect = [""] * 20  # init/add/branch/commit/push 等
+            mock_git.side_effect = [""] * 20
             ok = push_template_to_repo(tpl, "me", "hello-skill", "user_tok", bot_token="")
-            assert isinstance(ok, dict) and ok.get("ok") is True  # 返回落点分支
+            assert isinstance(ok, dict) and ok.get("ok") is True
             cmds = [c[0][0] if c and c[0] else [] for c in mock_git.call_args_list]
             assert ["init"] in cmds
-            # 2026-11-22 B+A 双层：空仓库先走普通 push 落 main，不再一上来就 --force
             assert ["push", "-u", "origin", "HEAD:main"] in cmds
             assert ["push", "--force", "-u", "origin", "HEAD:main"] not in cmds
 
     def test_push_git_template_falls_back_to_user_token(self):
-        """git 模板：无 bot token 时回退用户 token，push URL 含 user token，不应抛错。"""
         from src.domains.mgmt.user.repo_manager import push_template_to_repo
         tpl = {"id": "micro-svc", "source": "git", "source_repo": "devops-bot/cloud-native-microsvc"}
         with patch("src.domains.mgmt.user.repo_manager._run_git") as mock_git, \
@@ -352,8 +331,7 @@ class TestRepoManager:
              patch("src.domains.mgmt.user.repo_manager._download_gitcode_tarball"):
             mock_git.side_effect = [""] * 20
             ok = push_template_to_repo(tpl, "me", "repo", "user_tok", bot_token="")
-            assert isinstance(ok, dict) and ok.get("ok") is True  # 返回落点分支
-            # D43: git 模板不再用 clone，改为 tarball 下载；验证 remote add 含 user token
+            assert isinstance(ok, dict) and ok.get("ok") is True
             remote_calls = [c for c in mock_git.call_args_list if c[0][0] and c[0][0][0] == "remote" and c[0][0][1] == "add"]
             assert len(remote_calls) > 0, f"expected remote add, got: {mock_git.call_args_list}"
             target_url = remote_calls[0][0][0][3]

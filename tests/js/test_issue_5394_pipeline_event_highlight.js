@@ -51,7 +51,7 @@ test('Pipeline 灰节点点击拦截且传 seq', () => {
   assert.ok(guard > -1, 'nodeClick 缺少灰节点判断');
   assert.ok(nav > guard, '灰节点判断必须在跳转之前');
   assert.match(body, /stage\.latest_event\.seq/, '未读取阶段最新事件 seq');
-  assert.match(body, /G\.app\.nav\(node\.tag \|\| node\.id, num, seq \? \{ seq: seq \} : undefined\)/, '跳转未传 seq');
+  assert.match(body, /G\.app\.nav\(toLegacy\(node\.tag \|\| node\.id\), num, seq \? \{ seq: seq \} : undefined\)/, '跳转未传 seq');
   assert.match(PIPELINE, /\.pl__nd\.dim\s*\{[\s\S]*?cursor:\s*default/, '.dim 缺 cursor:default');
 });
 
@@ -70,7 +70,8 @@ test('AgentView 持久高亮 + 自动滚动 + 返回入口', () => {
   const back = fnBody(AGENT, 'backToPipeline');
   assert.match(back, /G\.app\.nav\('pipe', sourceIssue\.value\)/, '返回流水线未带 issue 以保留选中行');
   assert.match(back, /G\.window\.history\.back\(\)/, '缺少 history.back 兜底');
-  assert.match(AGENT, /agents\.event\.back_to_pipeline/, '头卡缺少返回按钮文案');
+  assert.match(AGENT, /eventHistoryCrumbs/, '缺少返回流水线的面包屑');
+  assert.match(AGENT, /agents\.event\.history_title/, '面包屑缺少事件历史当前项');
   assert.match(AGENT, /agents\.event\.from_context/, '头卡缺少来源上下文文案');
 });
 

@@ -1,14 +1,3 @@
-"""Issue #5009 — sandbox provider 健康检查失败原因可定位。
-
-覆盖 4 组用例：
-1. 平台可达 → healthy=true 且 reason 为空串（CLI 契约不变）。
-2. 连接超时/拒绝 → reason 前缀 `unreachable:`，含异常类型与目标 URL。
-3. HTTP 非 2xx → reason 前缀 `platform_error:`，含 HTTP 状态码与目标 URL。
-4. 检查侧异常（SDK 未装 / endpoint 配置缺失）→ reason 前缀 `checker_error:`。
-
-另含分类优先级（checker > unreachable > platform）、异常路径不再被静默吞掉、
-旧子类 `_do_health_check -> bool` 形态兼容等回归断言。
-"""
 import builtins
 import sys
 from unittest.mock import patch
@@ -47,13 +36,12 @@ def _cfg(**overrides):
 
 
 class TestPlatformReachable:
-    """用例 1：平台可达。"""
 
     def test_adapter_healthy_true_and_reason_empty(self):
         with patch("cubesandbox.Sandbox.health", return_value={"status": "ok"}):
             healthy, reason = CubeSandboxAdapter().health_check(_cfg())
         assert healthy is True
-        assert isinstance(healthy, bool)  # CLI/路由布尔语义不变
+        assert isinstance(healthy, bool)
         assert reason == ""
 
     def test_provider_health_status_healthy(self):
@@ -65,7 +53,6 @@ class TestPlatformReachable:
 
 
 class TestPlatformUnreachable:
-    """用例 2：连接超时 / 连接被拒绝。"""
 
     def test_connection_refused(self):
         exc = requests.exceptions.ConnectionError(
@@ -98,7 +85,6 @@ class TestPlatformUnreachable:
 
 
 class TestPlatformHttpError:
-    """用例 3：HTTP 非 2xx / 平台返回非 ok 状态。"""
 
     def test_sdk_http_status_error(self):
         exc = ApiError("upstream unavailable", 503)
@@ -126,7 +112,6 @@ class TestPlatformHttpError:
         assert "HTTP 502" in reason
 
     def test_legacy_truthy_payload_kept_true(self):
-        """无 status 字段的返回沿用旧语义 bool(result)，不改变 healthy。"""
         with patch("cubesandbox.Sandbox.health", return_value={"ok": True}):
             healthy, reason = CubeSandboxAdapter().health_check(_cfg())
         assert healthy is True and reason == ""
@@ -142,7 +127,6 @@ def _devbox_cfg(**overrides):
 
 
 class TestDevBoxHttpxFailures:
-    """DevBox SDK 走 httpx：网络层异常必须归 `unreachable:` 而非检查侧异常。"""
 
     @pytest.mark.parametrize("exc", [
         httpx.ConnectError("connection refused"),
@@ -177,7 +161,7 @@ class TestDevBoxHttpxFailures:
         import time
 
         class _SlowSandboxes:
-            def list(self, limit=1):  # noqa: ARG002 - SDK 签名对齐
+            def list(self, limit=1):
                 time.sleep(5)
                 return []
 
@@ -202,7 +186,6 @@ class TestDevBoxHttpxFailures:
 
 
 class TestCheckerSideFailure:
-    """用例 4：检查侧异常（SDK 未装 / 配置缺失）。"""
 
     def test_sdk_not_installed(self):
         prov = CubeSandboxProvider(config=_cfg())
@@ -241,7 +224,6 @@ class TestCheckerSideFailure:
 
 
 class TestClassificationAndCompat:
-    """分类优先级与既有契约兼容。"""
 
     def test_checker_beats_network_and_http(self):
         class _ConfigError(ValueError):
@@ -249,7 +231,7 @@ class TestClassificationAndCompat:
 
         reason = health_failure_reason(_ConfigError("endpoint 解析失败"), target_url=URL)
         assert reason.startswith(f"{HEALTH_FAILURE_CHECKER}: "), reason
-        assert "HTTP 503" not in reason  # 优先级：检查侧配置错误 > 平台返回异常
+        assert "HTTP 503" not in reason
 
     def test_network_beats_http_hint(self):
         class _TimeoutWithStatus(requests.exceptions.ConnectTimeout):
@@ -258,7 +240,7 @@ class TestClassificationAndCompat:
         exc = _TimeoutWithStatus("connection timed out")
         reason = health_failure_reason(exc, target_url=URL)
         assert reason.startswith(f"{HEALTH_FAILURE_UNREACHABLE}: "), reason
-        assert "HTTP 503" not in reason  # 优先级：网络不可达 > 平台返回异常
+        assert "HTTP 503" not in reason
 
     def test_split_health_result_compat(self):
         assert split_health_result(True) == (True, "")
@@ -271,7 +253,7 @@ class TestClassificationAndCompat:
         class _Legacy(CloudProviderBase):
             provider_name = "legacy"
 
-            def _do_health_check(self):  # 旧形态：只返回 bool
+            def _do_health_check(self):
                 return False
 
         status = _Legacy().health()
@@ -283,7 +265,6 @@ class TestClassificationAndCompat:
         assert health_from_probe_result(True) == (True, "")
 
     def test_exception_path_not_silently_swallowed(self):
-        """异常路径必须写入 reason（不再出现 healthy=false + reason 空）。"""
         prov = CubeSandboxProvider(config=_cfg())
         with patch("cubesandbox.Sandbox.health", side_effect=RuntimeError("boom")):
             status = prov.health()
@@ -292,11 +273,6 @@ class TestClassificationAndCompat:
         assert "RuntimeError" in status.reason
 
 class TestRequestsConfigErrorsAreNotNetworkFailure:
-    """复审 CS3-04：requests 的配置类异常不是「平台不可达」。
-
-    缺 schema／URL 非法／缺 URL 属配置错误（platform_error 一侧），若被并进
-    `unreachable:`，排障会被引向「网络不通」的错误方向。
-    """
 
     @pytest.mark.parametrize("exc", [
         requests.exceptions.MissingSchema("Invalid URL 'cube.example.com': No scheme supplied"),
@@ -306,7 +282,6 @@ class TestRequestsConfigErrorsAreNotNetworkFailure:
     def test_config_errors_are_not_unreachable(self, exc):
         reason = health_failure_reason(exc, target_url=URL)
         assert not reason.startswith(f"{HEALTH_FAILURE_UNREACHABLE}: "), reason
-        # 归「检查侧」（请求构造失败），既不是网络不可达、也不是平台 HTTP 错误。
         assert reason.startswith(f"{HEALTH_FAILURE_CHECKER}: "), reason
         assert type(exc).__name__ in reason
 
@@ -316,7 +291,6 @@ class TestRequestsConfigErrorsAreNotNetworkFailure:
         assert reason.startswith(f"{HEALTH_FAILURE_UNREACHABLE}: "), reason
 
 class TestHttpStatusTextExtraction:
-    """复审 F4：文案兜底只认带 HTTP 前缀的状态码，裸三位数（如 500ms）不得当真。"""
 
     def test_bare_number_in_message_is_not_an_http_status(self):
         exc = RuntimeError("request timed out after 500ms")

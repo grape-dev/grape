@@ -1,13 +1,22 @@
-import ipaddress
-import json
 import os
 import re
-import urllib.error
-import urllib.request
 from typing import Optional
-from urllib.parse import urlparse
 
+from src.kernel import endpoint_guard_metrics as guard_metrics
 from src.kernel.config import log
+from src.kernel.endpoint_guard import (
+    CODE_REDIRECT,
+    EndpointGuardError,
+    open_pinned_connection,
+    parse_allowed_hosts,
+    resolve_pinned_target,
+)
+from src.kernel.env_values import env_flag_on
+from src.kernel.otel import feature_span
+from src.kernel.profiling import feature_profile
+
+_ALLOW_PRIVATE_ENV = "EVIDENCE_ALLOW_PRIVATE_ENDPOINT"
+_ALLOWED_HOSTS_ENV = "EVIDENCE_ALLOWED_HOSTS"
 
 _DEPLOY_KEYWORDS = (
     "deploy", "upgrade", "升级", "部署", "发布", "停双主", "双主", "重启 master",
@@ -73,38 +82,108 @@ def _fetch_worker_version(runtime_id) -> str:
         return ""
 
 
+def _allow_private_target() -> bool:
+    return env_flag_on(os.environ.get(_ALLOW_PRIVATE_ENV))
+
+
+def _allowed_hosts() -> tuple[str, ...]:
+    return parse_allowed_hosts(os.environ.get(_ALLOWED_HOSTS_ENV, ""))
+
+
+def _health_target(url: str):
+    return resolve_pinned_target(
+        url, allow_private=_allow_private_target(),
+        allowed_hosts=_allowed_hosts())
+
+
 def _is_blocked_target(url: str) -> bool:
     try:
-        _p = urlparse(url)
-        if _p.scheme not in ("http", "https"):
-            return True
-        _host = _p.hostname
-        if not _host:
-            return True
-        try:
-            _addr = ipaddress.ip_address(_host)
-            return (_addr.is_loopback or _addr.is_private or _addr.is_link_local
-                    or _addr.is_reserved or _addr.is_multicast or _addr.is_unspecified)
-        except ValueError:
-            # 非 IP 主机名：拦截已知本机别名，其余域名放行（不做 DNS 解析）
-            return _host.lower() in ("localhost", "localhost.localdomain") or _host.lower().endswith(".local")
+        _health_target(url)
+        return False
     except Exception:
         return True
 
 
 def _check_health(url: str) -> Optional[bool]:
-    if not url or _is_blocked_target(url):
+    if not url:
         return None
-    try:
-        req = urllib.request.Request(url, method="GET",
-                                     headers={"User-Agent": "grape-evidence/1.0"})
-        with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT) as resp:
-            return 200 <= resp.status < 300
-    except urllib.error.HTTPError as e:
-        return 200 <= e.code < 300
-    except Exception:
-        # 不可达/超时/解析失败：外部依赖问题 → skip（不阻断）
-        return None
+    with feature_span("outbound_guard.deploy_evidence.health_check", {
+            "feature": "deploy_evidence", "operation": "health_check"}) as span, \
+            feature_profile({"feature": "deploy_evidence", "operation": "health_check"}):
+        try:
+            target = _health_target(url)
+        except EndpointGuardError as e:
+            guard_metrics.record(
+                "deploy_evidence", "health_check", "blocked", e.code)
+            if span is not None:
+                span.set_attribute("guard.outcome", "blocked")
+                span.set_attribute("guard.reason", e.code)
+            log.warning(
+                "deploy_evidence: outbound blocked "
+                f"feature=deploy_evidence operation=health_check status={e.code}")
+            return None
+        except Exception as e:
+            guard_metrics.record(
+                "deploy_evidence", "health_check", "failed", "network_error")
+            if span is not None:
+                span.set_attribute("guard.outcome", "failed")
+                span.set_attribute("guard.reason", "network_error")
+            log.warning(
+                "deploy_evidence: target resolution failed "
+                f"feature=deploy_evidence operation=health_check "
+                f"status=network_error error_type={type(e).__name__}")
+            return None
+        try:
+            conn = open_pinned_connection(target, timeout=_HTTP_TIMEOUT)
+            try:
+                headers = {
+                    "Host": target.netloc,
+                    "User-Agent": "grape-evidence/1.0",
+                    "Connection": "close",
+                }
+                conn.request("GET", target.request_path, headers=headers)
+                resp = conn.getresponse()
+                status = resp.status
+            finally:
+                conn.close()
+        except Exception as e:
+            guard_metrics.record(
+                "deploy_evidence", "health_check", "failed", "network_error")
+            if span is not None:
+                span.set_attribute("guard.outcome", "failed")
+                span.set_attribute("guard.reason", "network_error")
+            log.warning(
+                "deploy_evidence: health check failed "
+                f"feature=deploy_evidence operation=health_check "
+                f"status=network_error error_type={type(e).__name__}")
+            return None
+        if 300 <= status < 400:
+            guard_metrics.record(
+                "deploy_evidence", "health_check", "blocked", "redirect_blocked")
+            if span is not None:
+                span.set_attribute("guard.outcome", "blocked")
+                span.set_attribute("guard.reason", CODE_REDIRECT)
+            log.warning(
+                "deploy_evidence: redirect blocked "
+                f"feature=deploy_evidence operation=health_check status={status}")
+            return None
+        if 200 <= status < 300:
+            guard_metrics.record(
+                "deploy_evidence", "health_check", "allowed", "ok")
+            if span is not None:
+                span.set_attribute("guard.outcome", "allowed")
+            log.info(
+                "deploy_evidence: interface call allowed "
+                f"feature=deploy_evidence operation=health_check status={status}")
+            return True
+        guard_metrics.record(
+            "deploy_evidence", "health_check", "failed", "http_status")
+        if span is not None:
+            span.set_attribute("guard.outcome", "failed")
+        log.warning(
+            "deploy_evidence: health check non-2xx "
+            f"feature=deploy_evidence operation=health_check status={status}")
+        return False
 
 
 def check_deploy_evidence(task: dict, by_source: bool = False) -> dict:

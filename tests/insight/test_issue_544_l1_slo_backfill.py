@@ -1,28 +1,18 @@
-"""Issue #544 L1：SLO 可用率 raw-scan 回填异步化（移出 API 进程）。
-
-覆盖（见 docs/issue-544/plan.md L1）：
-- rollup 缺失闭合小时 → 评估不再同步 raw-scan（_availability_raw_buckets 零调用），
-  结果透出 `avail_backfill_pending_hours`；
-- 完全无 rollup 行（升级/停机窗口）→ 同样转后台，不做全窗同步扫描；
-- 后台回填 worker 补齐缺失小时（含零样本小时写 total=0 覆盖标记），补齐后 pending=0。
-
-测试 seam：`slo.compute()` 输出 + `obs_metric_rollup` 行（公开行为，不测内部队列细节）。
-"""
 import os
 import sys
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-import pytest  # noqa: E402
+import pytest
 
-from src.domains.insight.observability import metric_rollup as MR  # noqa: E402
-from src.domains.insight.observability import slo as S  # noqa: E402
-from src.domains.insight.observability import slo_backfill as SB  # noqa: E402
-from src.kernel.session_manager import db as _db, db_lock as _db_lock  # noqa: E402
+from src.domains.insight.observability import metric_rollup as MR
+from src.domains.insight.observability import slo as S
+from src.domains.insight.observability import slo_backfill as SB
+from src.kernel.session_manager import db as _db, db_lock as _db_lock
 
 NOW = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
-END = NOW                                   # 对齐小时边界：无头部小段、无当前未闭合桶
+END = NOW
 START = END - timedelta(hours=48)
 WINDOW_HOURS = 48
 
@@ -56,7 +46,6 @@ def _slo() -> dict:
 
 
 def _cover(hours_ago: int, n: int, good: float = 9.0, total: float = 10.0):
-    """写 n 个已覆盖的小时桶（从 hours_ago 小时前起，向更近处推进）。"""
     for i in range(n):
         b = END - timedelta(hours=hours_ago - i)
         MR.write_bucket("hour", b, {MR.DIM_GLOBAL: {
@@ -84,29 +73,25 @@ def _raw_calls(monkeypatch):
     return calls
 
 
-# ---------------------------------------------------------------- 部分回填期
 
 def test_partial_backfill_no_sync_raw_scan(monkeypatch):
-    """缺失闭合小时：评估不同步 raw-scan，pending 透出，后台补齐。"""
-    _cover(48, 24)                       # 近 24 小时有 rollup，远 24 小时缺失
+    _cover(48, 24)
     calls = _raw_calls(monkeypatch)
     out = S.compute(_slo(), ["global"], now=END, allow_engine=True, with_burn=False)
     assert out.get("avail_backfill_pending_hours") == 24, "缺失 24 个闭合小时应透出 pending"
     assert calls == [], "API 评估路径不得对缺失闭合小时做同步 raw-scan（Issue #544 L1）"
-    assert out["buckets"] == 24          # 只有已覆盖小时进预算
-    # 后台补齐（同步 drain 模拟 worker）
+    assert out["buckets"] == 24
     SB.drain_for_test()
     calls.clear()
     out2 = S.compute(_slo(), ["global"], now=END, allow_engine=True, with_burn=False)
     assert out2.get("avail_backfill_pending_hours", 0) == 0, "回填后不再 pending"
-    assert out2["buckets"] == 24         # 零样本小时 total=0 行不进预算（口径不变）
+    assert out2["buckets"] == 24
     assert calls == [], "回填后评估仍不应触发 raw-scan"
 
 
 def test_backfill_writes_zero_sample_hours_and_real_samples(monkeypatch):
-    """零样本小时写 total=0 覆盖行；有样本小时聚合出真实值。"""
     _cover(48, 24)
-    _seed_samples(10, online=6, total=10)   # 缺失段内某小时有 10 采样 6 在线
+    _seed_samples(10, online=6, total=10)
     SB.schedule(END - timedelta(hours=24), END)
     SB.drain_for_test()
     with _db_lock:
@@ -130,10 +115,8 @@ def _q(sql):
         return list(_db.cursor().execute(sql))
 
 
-# ---------------------------------------------------------------- 全窗无 rollup
 
 def test_no_rollup_rows_goes_background(monkeypatch):
-    """升级/停机窗口（一行 engine_avail 都没有）：不做全窗同步扫描，转后台。"""
     calls = _raw_calls(monkeypatch)
     out = S.compute(_slo(), ["global"], now=END, allow_engine=True, with_burn=False)
     assert out.get("avail_backfill_pending_hours") == WINDOW_HOURS
@@ -145,12 +128,11 @@ def test_no_rollup_rows_goes_background(monkeypatch):
 
 
 def test_head_and_current_hour_bounded_scan_kept(monkeypatch):
-    """头部不完整小时/当前未闭合小时的有界小段现算保留（分钟级，非阻塞源）。"""
     _cover(24, 24)
     calls = _raw_calls(monkeypatch)
-    now = END + timedelta(minutes=30)          # 当前小时进行中
+    now = END + timedelta(minutes=30)
     slo = _slo()
-    slo["created_at"] = MR._iso(END - timedelta(hours=24, minutes=30))  # 头部小段 30min
+    slo["created_at"] = MR._iso(END - timedelta(hours=24, minutes=30))
     out = S.compute(slo, ["global"], now=now, allow_engine=True, with_burn=False)
     bounded = [c for c in calls if (c[1] - c[0]) <= timedelta(hours=1)]
     assert calls == bounded, "只允许 ≤1h 的有界小段现算"

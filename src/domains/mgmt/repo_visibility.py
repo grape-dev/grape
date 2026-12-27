@@ -1,0 +1,138 @@
+
+from __future__ import annotations
+
+from src.kernel.config import log
+from src.kernel.db_lock_metrics import LockAcquireTimeout
+
+
+def _mgmt_cursor():
+    from src.kernel.db_registry import cursor_for
+
+    return cursor_for("mgmt")
+
+
+def member_org_ids(user_id) -> set[str]:
+    uid = str(user_id or "").strip()
+    if not uid:
+        return set()
+    try:
+        with _mgmt_cursor() as c:
+            c.execute("SELECT org_id FROM org_member WHERE user_id=?", (uid,))
+            return {str(r[0]) for r in c.fetchall() if r and r[0]}
+    except Exception as exc:
+        log.warning(f"repo_visibility: org member lookup failed for user {uid}: {exc}")
+        return set()
+
+
+def org_managed_repos(user_id, org_id: str = "") -> list[dict]:
+    uid = str(user_id or "").strip()
+    if not uid:
+        return []
+    _org = str(org_id or "").strip()
+    sql = (
+        "SELECT DISTINCT m.repo_key, COALESCE(m.repo_owner,''), COALESCE(m.repo_name,''), "
+        "COALESCE(m.full_name,''), COALESCE(m.org_id,''), COALESCE(o.name,''), "
+        "COALESCE(m.webhook_id,0), COALESCE(m.host_status,''), COALESCE(m.webhook_url,''), "
+        "COALESCE(m.is_org_repo,0) "
+        "FROM managed_repos m "
+        "JOIN org_member om ON om.org_id=m.org_id AND om.user_id=? "
+        "LEFT JOIN organization o ON o.id=m.org_id "
+        "WHERE COALESCE(m.org_id,'') NOT IN ('','0')"
+    )
+    params: list = [uid]
+    if _org and _org != "0":
+        sql += " AND m.org_id=?"
+        params.append(_org)
+    sql += " ORDER BY m.full_name"
+    try:
+        with _mgmt_cursor() as c:
+            c.execute(sql, tuple(params))
+            rows = c.fetchall()
+    except Exception as exc:
+        log.warning(f"repo_visibility: org managed repos lookup failed for user {uid}: {exc}")
+        return []
+    from src.kernel.repo_key import from_repo_key
+
+    out: list[dict] = []
+    for r in rows:
+        repo_key = str(r[0] or "")
+        if not repo_key:
+            continue
+        out.append({
+            "repo_key": repo_key,
+            "repo_owner": str(r[1] or ""),
+            "repo_name": str(r[2] or ""),
+            "full_name": str(r[3] or "") or from_repo_key(repo_key),
+            "org_id": str(r[4] or ""),
+            "org_name": str(r[5] or ""),
+            "webhook_id": int(r[6] or 0),
+            "host_status": str(r[7] or ""),
+            "webhook_url": str(r[8] or ""),
+            "is_org_repo": bool(r[9]) if len(r) > 9 else False,
+            "is_join": True,
+            "is_admin": False,
+        })
+    return out
+
+
+def repo_readable_by_membership(user_id, repo_key: str) -> bool:
+    uid = str(user_id or "").strip()
+    if not uid or not repo_key:
+        return False
+    from src.kernel.repo_key import repo_key_candidates, repo_key_casefold, to_repo_key
+
+    folded = tuple(sorted({f for f in (repo_key_casefold(c)
+                                      for c in repo_key_candidates(to_repo_key(repo_key))) if f}))
+    if not folded:
+        return False
+    sql = (
+        "SELECT 1 FROM managed_repos m "
+        "JOIN org_member om ON om.org_id=m.org_id AND om.user_id=? "
+        f"WHERE LOWER(m.repo_key) IN ({','.join('?' * len(folded))}) "
+        "AND COALESCE(m.org_id,'') NOT IN ('','0') LIMIT 1"
+    )
+    try:
+        with _mgmt_cursor() as c:
+            c.execute(sql, (uid, *folded))
+            return bool(c.fetchone())
+    except Exception as exc:
+        log.warning(f"repo_visibility: membership read check failed ({repo_key}): {exc}")
+        return False
+
+
+def has_user_repo_relation(user_id, repo_key: str) -> bool:
+    uid = str(user_id or "").strip()
+    if not uid or not repo_key:
+        return False
+    from src.kernel.repo_key import repo_key_candidates, repo_key_casefold, to_repo_key
+
+    folded = tuple(sorted({f for f in (repo_key_casefold(c)
+                                      for c in repo_key_candidates(to_repo_key(repo_key))) if f}))
+    if not folded:
+        return False
+    sql = (
+        f"SELECT 1 FROM user_repos WHERE user_id=? AND LOWER(repo_key) IN "
+        f"({','.join('?' * len(folded))}) LIMIT 1"
+    )
+    try:
+        with _mgmt_cursor() as c:
+            c.execute(sql, (uid, *folded))
+            return bool(c.fetchone())
+    except Exception as exc:
+        log.warning(f"repo_visibility: user_repos relation check failed ({repo_key}): {exc}")
+        return False
+
+
+def visible_repo_keys(user_id, org_id: str = "") -> list[str]:
+    uid = str(user_id or "").strip()
+    if not uid:
+        return []
+    keys: set[str] = set()
+    try:
+        from src.domains.mgmt.user.db import get_user_repos
+
+        keys |= {str(r.get("repo_key") or "") for r in (get_user_repos(uid) or [])}
+    except Exception as exc:
+        log.warning(f"repo_visibility: user_repos cache read failed for user {uid}: {exc}")
+    keys |= {r["repo_key"] for r in org_managed_repos(uid, org_id)}
+    return sorted(k for k in keys if k)

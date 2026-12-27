@@ -1,4 +1,3 @@
-"""mgmt.public 巡检任务写原语单测（P3-5d）：运行时间 / 引擎绑定。"""
 import contextlib
 
 from src.domains.mgmt import public as mg
@@ -34,7 +33,6 @@ def test_set_run_info_writes_three_timestamps(monkeypatch):
     sql, args = cur.executed[0]
     assert sql == ("UPDATE autopilot_tasks SET last_run_at=%s, next_run_at=%s, updated_at=%s "
                    "WHERE id=%s")
-    # updated_at 与原实现一致 = last_run_at
     assert args == ("2026-11-13T23:00:00+08:00", "2026-11-14T00:00:00+08:00",
                     "2026-11-13T23:00:00+08:00", 7)
 

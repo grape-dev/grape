@@ -1,14 +1,3 @@
-"""Issue #5044：coding 执行期 worktree 存活、回收闸门与中途回收快照恢复。
-
-验收覆盖：
-- 执行态租约（begin/read/live/release）写入、心跳续期语义、过期释放；
-- 巡检 `patrol_workspaces`：租约有效 / DB 有 running 任务 → 删不掉；
-- 僵尸兜底 `_zombie_issue_dirs`：租约有效 / 活跃会话 → 不进入待删清单；
-- 中途回收快照：`.skills` 等物化目录与未跟踪文件入档，快照失败拒绝删除；
-- 恢复：从 artifacts 快照恢复 `.skills`；
-- 终态清理释放租约。
-夹具为真实本地 git（bare mirror + 本地源仓），零网络。
-"""
 import json
 import os
 import shutil
@@ -72,7 +61,6 @@ def _write_skills(wt, name="coding-cli-1"):
     return d
 
 
-# ===================== 租约原语 =====================
 
 class TestWorkspaceLease:
     def test_write_read_live_and_release(self):
@@ -110,7 +98,6 @@ class TestWorkspaceLease:
         assert dirty == 0, "租约文件不得让工作区被判脏"
 
 
-# ===================== 巡检回收闸门 =====================
 
 class TestPatrolGate:
     def test_patrol_keeps_workspace_with_live_lease(self):
@@ -141,7 +128,7 @@ class TestPatrolGate:
                             "workspace-t-old-patrol.snapshot")
         skill = os.path.join(snap, ".skills", "coding-cli-1", "SKILL.md")
         assert os.path.isfile(skill), "中途回收必须快照 .skills，不得静默丢失"
-        os.makedirs(wt, exist_ok=True)  # 模拟重建工作区
+        os.makedirs(wt, exist_ok=True)
         res = repogit.restore_workspace_platform_assets(snap, wt)
         assert res["ok"] and os.path.isfile(os.path.join(
             wt, ".skills", "coding-cli-1", "SKILL.md")), "快照必须可恢复"
@@ -157,7 +144,6 @@ class TestPatrolGate:
         assert stats["kept"] >= 1
 
 
-# ===================== 僵尸兜底闸门 =====================
 
 class TestZombieGate:
     def test_zombie_skips_live_lease(self):
@@ -188,7 +174,6 @@ class TestZombieGate:
         assert wt in cleanup._zombie_issue_dirs(ttl=1)
 
 
-# ===================== worktree_guard 归档含 .skills =====================
 
 class TestResetArchivePlatformAssets:
     def test_archive_includes_platform_assets_and_restores(self):
@@ -204,7 +189,6 @@ class TestResetArchivePlatformAssets:
                                            ".skills", "coding-cli-1", "SKILL.md"))
         rec = res["record"]
         assert rec["platform_assets"] and rec["platform_snapshot"] == wg.PLATFORM_SNAPSHOT_DIR
-        # 模拟重建后的空 worktree，从快照恢复
         import shutil
         shutil.rmtree(os.path.join(wt, ".skills"))
         out = wg.restore_platform_assets(archive_dir, wt)
@@ -249,7 +233,6 @@ class TestResetArchivePlatformAssets:
         assert not os.path.isdir(res.get("archive_dir") or ""), "失败残档应被清理"
 
 
-# ===================== 终态释放租约 =====================
 
 class TestTerminalRelease:
     def test_cleanup_releases_lease(self):
@@ -281,7 +264,6 @@ class TestTerminalRelease:
         assert os.path.isdir(wt), "存档失败必须保留现场"
 
 
-# ===================== 平台快照按 agent 隔离 =====================
 
 def _make_platform_archive(issue_num, agent, stamp):
     archive_dir = os.path.join(wg.reset_archive_root(REPO), str(issue_num),
@@ -313,7 +295,6 @@ class TestPlatformSnapshotAgentFilter:
         assert path != bare, "无 manifest.agent 的归档不得参与跨 agent 恢复"
 
 
-# ===================== 纯平台工作区脏判定 / 租约原子写 =====================
 
 class TestPlatformDirtAndLeaseAtomicity:
     def test_dirt_prefixes_derived_from_platform_materialized_dirs(self):
@@ -322,8 +303,6 @@ class TestPlatformDirtAndLeaseAtomicity:
             "脏判定白名单必须与 PLATFORM_MATERIALIZED_DIRS 同源，防新增物化目录后漂移"
         assert repogit.WORKSPACE_LEASE + "." in repogit._DIRT_IGNORE_PREFIXES, \
             "租约原子写的临时文件不得被判脏"
-        # Issue #6017：工作区 `.tmp` 只排除交付/脏判定，不是平台保全资产
-        #（并入 PLATFORM_MATERIALIZED_DIRS 会让 _platform_assets_present 短路 #5044 恢复）。
         assert ".tmp" not in wg.PLATFORM_MATERIALIZED_DIRS
         assert ".tmp/" in repogit._DIRT_IGNORE_PREFIXES
         assert ".tmp/" in wg._ARTIFACT_DIR_PREFIXES

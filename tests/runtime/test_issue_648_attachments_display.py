@@ -1,13 +1,3 @@
-"""Issue #648 单测：issue 附件展示链路打通。
-
-覆盖：
-1. _attachments_markdown_block：图片/非图片/空/无效条目
-2. sync_issue_attachment_comment：成功、非 gitcode、无 token、VCS 异常降级
-3. _issue_attachments（routes）：正常聚合、多 repo_key 探测、异常降级 []、空编号 []
-4. issues_detail 端点：响应含 attachments 字段（无附件 []）
-5. issues_list（统一列表）端点：卡片含 attachments 字段
-6. upload_issue_attachment：已建单路径触发同步评论；pending 路径不触发
-"""
 import asyncio
 import io
 import os
@@ -38,11 +28,10 @@ def _clean():
         db.commit()
 
 
-# ===== 1. _attachments_markdown_block =====
 
 class TestMarkdownBlock:
     def test_image_and_file(self):
-        from src.api.issues_center import _attachments_markdown_block
+        from src.domains.runtime.issues_center import _attachments_markdown_block
         md = _attachments_markdown_block([
             {"filename": "a.png", "url": "http://u/a.png", "is_image": True},
             {"filename": "b.md", "url": "http://u/b.md", "is_image": False},
@@ -50,12 +39,12 @@ class TestMarkdownBlock:
         assert md == "\n\n## 附件\n![a.png](http://u/a.png)\n[b.md](http://u/b.md)"
 
     def test_empty(self):
-        from src.api.issues_center import _attachments_markdown_block
+        from src.domains.runtime.issues_center import _attachments_markdown_block
         assert _attachments_markdown_block([]) == ""
         assert _attachments_markdown_block(None) == ""
 
     def test_invalid_entries_skipped(self):
-        from src.api.issues_center import _attachments_markdown_block
+        from src.domains.runtime.issues_center import _attachments_markdown_block
         md = _attachments_markdown_block([
             {"filename": "", "url": "http://u/x"},
             {"filename": "y", "url": ""},
@@ -65,11 +54,10 @@ class TestMarkdownBlock:
         assert md == "\n\n## 附件\n[ok.txt](http://u/ok.txt)"
 
 
-# ===== 2. sync_issue_attachment_comment =====
 
 class TestSyncComment:
     def _run(self, monkeypatch, provider="gitcode", token="tok", client_impl=None):
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         import src.domains.mgmt.user.db as udb
         import src.domains.runtime.vcs.api_client as vac
         calls = []
@@ -105,8 +93,7 @@ class TestSyncComment:
         assert ok is False
 
     def test_obs_url_resigned_long_lived(self, monkeypatch):
-        # Issue #648 Required: 同步评论不得写 7 天签名 URL；OBS 启用时按对象键重签长效链接
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         import src.domains.runtime.storage as storage_mod
         import src.domains.mgmt.user.db as udb
         import src.domains.runtime.vcs.api_client as vac
@@ -128,17 +115,13 @@ class TestSyncComment:
             "gitcode:own/repo648", 85,
             {"filename": "doc.md", "url": "http://u/85/doc-uuid.md?X=1", "is_image": False})
         assert ok is True
-        # 重签发生且时效为长效（10 年）
         assert len(resign_calls) == 1
         assert resign_calls[0][0].endswith("issue_attachments/own/repo648/85/doc-uuid.md")
         assert resign_calls[0][1] == ic._ATTACH_SYNC_URL_EXPIRES
-        # 评论里是长效 URL，而非原 7 天签名 URL
         assert calls == [(85, "## 附件\n[doc.md](http://long/%s)" % resign_calls[0][0])]
 
     def test_obs_signature_with_slash_keeps_real_filename(self, monkeypatch):
-        # 回归（2026-11-06 实障）：OBS 签名串可含 "/"，按整串 rsplit 会把签名碎片
-        # 当文件名 → 重签发的是不存在的对象键，评论链接 404。
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         import src.domains.runtime.storage as storage_mod
         import src.domains.mgmt.user.db as udb
         import src.domains.runtime.vcs.api_client as vac
@@ -163,13 +146,11 @@ class TestSyncComment:
             {"filename": "im-wecom-adapter-requirements.md", "url": signed_url, "is_image": False})
         assert ok is True
         assert len(keys) == 1
-        # 键必须以真实文件名结尾，且绝不能带签名碎片（uTx 来自 Signature 段）
         assert keys[0].endswith("/issue_attachments/own/repo648/1254/ea056975.md")
         assert "uTx" not in keys[0] and "Signature" not in keys[0]
 
     def test_resign_failure_falls_back_to_original_url(self, monkeypatch):
-        # 重签异常降级：仍用原 URL 发评论（best-effort 不阻塞）
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         import src.domains.runtime.storage as storage_mod
         import src.domains.mgmt.user.db as udb
         import src.domains.runtime.vcs.api_client as vac
@@ -192,11 +173,10 @@ class TestSyncComment:
         assert calls == [(85, "## 附件\n[doc.md](http://u/85/doc.md)")]
 
 
-# ===== 3. routes._issue_attachments =====
 
 class TestIssueAttachmentsHelper:
     def test_aggregate(self, monkeypatch):
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         import src.domains.runtime.routes.issues as ri
         monkeypatch.setattr(ic, "_attach_list",
                             lambda o, r, n: [{"filename": f"{n}.md", "url": "http://u", "size": 5,
@@ -205,7 +185,7 @@ class TestIssueAttachmentsHelper:
             {"filename": "85.md", "url": "http://u", "size": 5, "is_image": False}]
 
     def test_first_repo_key_hit(self, monkeypatch):
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         import src.domains.runtime.routes.issues as ri
         monkeypatch.setattr(ic, "_attach_list",
                             lambda o, r, n: [{"filename": "x", "url": "http://x", "size": 1,
@@ -213,7 +193,7 @@ class TestIssueAttachmentsHelper:
         assert ri._issue_attachments([REPO_KEY_ALT, REPO], 3)[0]["filename"] == "x"
 
     def test_exception_degrades_to_empty(self, monkeypatch):
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         import src.domains.runtime.routes.issues as ri
         def boom(o, r, n):
             raise RuntimeError("storage down")
@@ -226,13 +206,12 @@ class TestIssueAttachmentsHelper:
         assert ri._issue_attachments([REPO], "") == []
 
 
-# ===== 4. issues_detail 端点 =====
 
 class TestDetailEndpoint:
     def test_detail_has_attachments(self, monkeypatch):
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         import src.domains.runtime.routes.issues as ri
-        import src.api.pipeline_status as ps
+        import src.domains.runtime.pipeline_status as ps
         monkeypatch.setattr(ri, "_repo_keys_of", lambda o, r: [REPO])
         monkeypatch.setattr(ri, "_enforce_session_repo_scope", lambda u, ks: None)
         monkeypatch.setattr(ri, "_repo_is_hosted", lambda o, r: True)
@@ -255,9 +234,9 @@ class TestDetailEndpoint:
                                         "size": 9, "is_image": False}]
 
     def test_detail_no_attachments(self, monkeypatch):
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         import src.domains.runtime.routes.issues as ri
-        import src.api.pipeline_status as ps
+        import src.domains.runtime.pipeline_status as ps
         monkeypatch.setattr(ri, "_repo_keys_of", lambda o, r: [REPO])
         monkeypatch.setattr(ri, "_enforce_session_repo_scope", lambda u, ks: None)
         monkeypatch.setattr(ri, "_repo_is_hosted", lambda o, r: True)
@@ -277,17 +256,16 @@ class TestDetailEndpoint:
         assert out["attachments"] == []
 
 
-# ===== 5. issues_list（统一列表）端点 =====
 
 class TestListEndpoint:
     def _patch(self, monkeypatch, items, atts):
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         import src.domains.runtime.routes.issues as ri
         import src.domains.mgmt.user.org_db as orgdb
         monkeypatch.setattr(ri, "_repo_keys_of", lambda o, r: [REPO])
         monkeypatch.setattr(ri, "_group_events_by_issue", lambda ks, numbers=None: {})
         monkeypatch.setattr(ri, "_issue_stage_map", lambda ks, numbers=None: {})
-        monkeypatch.setattr(ri, "_query_pr_subscription_events", lambda ks: [])
+        monkeypatch.setattr(ri, "_query_pr_subscription_events", lambda ks, *a, **k: [])
         monkeypatch.setattr(ic, "_query_tasks", lambda where, params, order_by,
                             include_user_id=False, limit=None, offset=None: list(items))
         monkeypatch.setattr(ic, "_build_assignee_filter", lambda a, clauses, params: None)
@@ -320,8 +298,6 @@ class TestListEndpoint:
         assert out["issues"][0]["attachments"] == []
 
     def test_pr_cards_skip_attachments_injection(self, monkeypatch):
-        # Issue #648 Required: PR 订阅伪卡片（is_pr_event）不得注入 issue 附件
-        # （PR 号与同仓 issue 编号重合时会命中错误附件目录）
         import src.domains.runtime.routes.issues as ri
         items = [{"id": 11, "repo_key": REPO, "issue_number": 85, "status": "active",
                   "created_at": "2026-11-02 00:00:00"},
@@ -333,11 +309,10 @@ class TestListEndpoint:
                                   assignees="", page=1, per_page=0, recent_terminal=0,
                                   user={"id": 1, "org_id": 0})
         by_id = {it["id"]: it for it in out["issues"]}
-        assert by_id[11]["attachments"] == atts      # 真实 issue 卡片正常注入
-        assert by_id[12]["attachments"] == []        # PR 伪卡片跳过注入
+        assert by_id[11]["attachments"] == atts
+        assert by_id[12]["attachments"] == []
 
     def test_pr_subscription_cards_carry_empty_attachments(self, monkeypatch):
-        # PR 订阅伪卡片混入列表时 attachments 兜底恒为 []（前端免回退请求、防错配）
         import src.domains.runtime.routes.issues as ri
         items = [{"id": 11, "repo_key": REPO, "issue_number": 90, "status": "active",
                   "created_at": "2026-11-02 00:00:00"}]
@@ -346,7 +321,7 @@ class TestListEndpoint:
                    "is_pr_event": True, "pr_seq": 5, "qa_history": [], "events_count": 1,
                    "latest_event": None, "assignee": "u"}
         self._patch(monkeypatch, items, [])
-        monkeypatch.setattr(ri, "_query_pr_subscription_events", lambda ks: [dict(pr_card)])
+        monkeypatch.setattr(ri, "_query_pr_subscription_events", lambda ks, *a, **k: [dict(pr_card)])
         out = ri.list_repo_issues("own", "repo648", status="", sort_order="desc", mode="time",
                                   assignees="", page=1, per_page=0, recent_terminal=0,
                                   user={"id": 1, "org_id": 0})
@@ -354,7 +329,6 @@ class TestListEndpoint:
         assert pr_items and pr_items[0]["attachments"] == []
 
 
-# ===== 6. upload_issue_attachment 同步评论触发 =====
 
 class TestUploadSync:
     def _mkfile(self, name="doc.md", content=b"data"):
@@ -371,7 +345,7 @@ class TestUploadSync:
             return c.lastrowid
 
     def test_sync_called_for_created_issue(self, monkeypatch):
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         import src.domains.runtime.routes.issues as ri
         issue_id = self._insert_issue(85)
         monkeypatch.setattr(ic, "_attach_save", lambda o, r, d, f, content: "http://u/85/doc.md")
@@ -385,7 +359,7 @@ class TestUploadSync:
                                           "is_image": False})]
 
     def test_pending_path_no_sync(self, monkeypatch):
-        import src.api.issues_center as ic
+        import src.domains.runtime.issues_center as ic
         import src.domains.runtime.routes.issues as ri
         issue_id = self._insert_issue(0)
         monkeypatch.setattr(ic, "_attach_save", lambda o, r, d, f, content: "http://u/p/doc.md")
@@ -396,10 +370,8 @@ class TestUploadSync:
         assert sync_calls == []
 
 
-# ===== 7. 新建需求附件白名单（RAR 压缩包） =====
 
 class TestPreUploadRar:
-    """Issue #6467：新建需求弹窗走 pre-upload，RAR 压缩包必须在白名单内可上传。"""
 
     def _mkfile(self, name, content=b"data"):
         from fastapi import UploadFile

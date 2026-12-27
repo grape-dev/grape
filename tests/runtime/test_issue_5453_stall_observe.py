@@ -1,4 +1,3 @@
-"""Issue #5453：形态②提问启发式 + 停滞通知携带卡片四要素 + episode 幂等键。"""
 from __future__ import annotations
 
 import json
@@ -42,7 +41,7 @@ def test_sweep_notification_carries_stage_minutes_reason(monkeypatch):
     monkeypatch.setattr(so, "compute_progress_snapshot",
                         lambda *a, **kw: snapshot)
     monkeypatch.setattr(so, "evaluate_stall", lambda *a, **kw: stall)
-    monkeypatch.setattr(so, "effective_threshold", lambda s, b: b)
+    monkeypatch.setattr(so, "effective_threshold", lambda s, b, task=None: b)
     monkeypatch.setattr(so, "_append_stall_diagnostic", lambda *a, **kw: True)
     monkeypatch.setattr(so, "record_observability_timeline", lambda *a, **kw: 1)
     monkeypatch.setattr(so, "build_retry_url", lambda t: "https://x/e/9")
@@ -66,8 +65,6 @@ def test_dispatch_forwards_episode_and_card_fields(monkeypatch):
     def _owner(repo_key, issue_number, kind, text, *, event_key="", event_url="",
                issue_title="", stage="", stalled_minutes=0, reason="",
                question_text="", retry_url=""):
-        # 显式签名（不用 **kw）：dispatch 传了生产契约不存在的参数会 TypeError，
-        # 从而让下方 issue_owner 断言失败，避免旧桩吞掉真实契约错误。
         captured["owner"] = dict(
             repo_key=repo_key, issue_number=issue_number, kind=kind, text=text,
             event_key=event_key, event_url=event_url, issue_title=issue_title,
@@ -103,7 +100,6 @@ def test_build_retry_url_empty_without_public_base(monkeypatch):
     assert so.build_retry_url(task) == ""
 
 def test_notify_issue_event_accepts_issue_title_contract(monkeypatch):
-    """真实契约：dispatch 传 issue_title 时 notify_issue_event 必须接收（不再 TypeError）。"""
     from src.domains.runtime.im import notify as _notify
     captured = {}
 
@@ -125,3 +121,27 @@ def test_notify_issue_event_accepts_issue_title_contract(monkeypatch):
     assert captured["event_key"] == "coding:ep1"
     assert captured["stage"] == "coding"
     assert captured["question_text"] == "选哪个？"
+
+
+def test_sweep_long_running_tier_keeps_sre_window(monkeypatch):
+    snapshot = {
+        "status": "running",
+        "effective_silent_sec": 900,
+        "effective_progress": {"last_at": "2026-01-01T00:00:00", "long_running_hint": True},
+        "device_health": {"healthy": True, "status": "online"},
+        "log_connected": True,
+        "heartbeat_at": "2026-01-01T00:14:00",
+    }
+    task = {"id": "t_sre_tier", "repo_key": "gitcode:o/r", "issue_id": "#6792",
+            "agent_type": "sre", "skill": "sre", "status": "running"}
+    monkeypatch.setattr(so, "stall_observe_enabled", lambda cfg=None: True)
+    monkeypatch.setattr(so, "_load_running_tasks", lambda limit=200: [task])
+    monkeypatch.setattr(so, "stall_threshold_sec", lambda t, cfg=None: (600.0, "default"))
+    monkeypatch.setattr(so, "_load_task_messages", lambda tid, limit=200: [])
+    monkeypatch.setattr(so, "compute_progress_snapshot", lambda *a, **kw: snapshot)
+    monkeypatch.setattr(so, "_observe_blocked_error_stream", lambda *a, **kw: None)
+    calls = []
+    monkeypatch.setattr(so, "dispatch_observability_notification",
+                        lambda **kw: calls.append(kw) or {})
+    assert so.sweep_stall_observability(now_epoch=time.time()) == 0
+    assert not calls, "sre 900s 静默低于 2400s 分档阈值，不得误报停摆"

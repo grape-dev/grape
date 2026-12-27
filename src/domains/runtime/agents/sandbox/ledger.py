@@ -7,34 +7,28 @@ import threading
 import time
 import uuid
 
+from src.kernel.sandbox_states import (
+    ABNORMAL_TERMINAL_SANDBOX_STATES,
+    RECLAIMABLE_SANDBOX_STATES,
+)
+
 log = logging.getLogger("devops-bot")
 
 LEDGER_FILENAME = "sandboxes.jsonl"
 
-# 压缩阈值：行数超过它就把「每行最新状态」写成快照。
-# 依据（issue-4453 spec §5 关键设计值表）：账本 JSONL >1000 行压缩为快照——单 worker 并发
-# 账本压缩阈值（临时默认，env 可覆盖，登记于 issue-4453 spec §5）：
-# 箱数受平台 quota 与单凭据 active 上限约束，稳态远小于 1000；该值只是「远大于稳态」的
-# 安全压缩点，避免 JSONL 无限 append。
-# <undecided: 需单凭据稳态箱数分布测量定压缩点>
 def _env_int(name: str, default: int, lo: int = 1) -> int:
     try:
         return max(lo, int(os.environ.get(name, str(default))))
-    except Exception:  # noqa: BLE001
+    except Exception:
         return default
 
 
 MAX_ROWS = _env_int("CLOUD_WORKER_LEDGER_MAX_ROWS", 1000, lo=10)
 
-# 终态：不再是收割候选
-TERMINAL_STATES = ("killed", "lost")
+TERMINAL_STATES = tuple(sorted(ABNORMAL_TERMINAL_SANDBOX_STATES))
 
-# 未终结（收割候选）：creating 无 id 超时、running 租约过期、kill_failed 待重试
-OPEN_STATES = ("creating", "running", "kill_failed")
+OPEN_STATES = tuple(sorted(RECLAIMABLE_SANDBOX_STATES))
 
-# 时间窗常量（依据 issue-4453 spec §5 关键设计值表逐项登记；无来源的标 <undecided>）
-# 临时默认（env 可覆盖）：测量完成前以默认 120s 生效，登记于 docs/issue-4453/spec.md §5
-# <undecided: 需建箱耗时测量>
 TASK_TTL = 900
 PROBE_TTL = 300
 LEASE_GRACE = 120
@@ -110,7 +104,7 @@ class SandboxLedger:
                         continue
                     try:
                         rec = json.loads(line)
-                    except Exception:  # noqa: BLE001 - 坏行逐行跳过并留痕
+                    except Exception:
                         bad += 1
                         log.warning(f"[ledger] skip malformed line {_ln} in {self.path}")
                         continue
@@ -121,7 +115,7 @@ class SandboxLedger:
                     last[str(rec["row"])] = rec
         except FileNotFoundError:
             last = {}
-        except Exception as e:  # noqa: BLE001 - 文件不可读按空账本（下次建箱会重建）
+        except Exception as e:
             log.warning(f"[ledger] read failed ({self.path}): {e}")
             last = {}
         self._last = last
@@ -168,7 +162,7 @@ class SandboxLedger:
         if d:
             try:
                 os.makedirs(d, exist_ok=True)
-            except Exception as e:  # noqa: BLE001 - 目录不可建：记账失败但不阻断业务
+            except Exception as e:
                 log.warning(f"[ledger] cannot create dir {d}: {e}")
         with open(self.path, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n")
@@ -179,13 +173,17 @@ class SandboxLedger:
             self._last[str(rec["row"])] = rec
             try:
                 self._append_locked(rec)
-            except Exception as e:  # noqa: BLE001 - 落盘失败不阻断业务（内存态仍在）
+            except Exception as e:
                 log.warning(f"[ledger] append failed ({self.path}): {e}")
             return rec
 
     def _update(self, rec: dict, **fields) -> dict:
         merged = dict(rec)
+        _old_state = str(rec.get("state") or "")
+        _new_state = str(fields.get("state") or "")
         merged.update({k: v for k, v in fields.items() if v is not None})
+        if _new_state and _new_state != _old_state and "generation" not in fields:
+            merged["generation"] = int(rec.get("generation") or 0) + 1
         merged["updated_at"] = _now()
         return self._write_locked(merged)
 
@@ -207,11 +205,10 @@ class SandboxLedger:
             "repo_key": repo_key or "",
             "purpose": purpose or "task",
             "owner": owner if owner is not None else owner_tag(),
-            # 收割/对账要按行定位平台与 provider 配置（否则 worker 重启后不知道把
-            # 这行交给哪个平台 SDK 去 kill）
             "provider_id": str(provider_id or ""),
             "platform": platform or "",
             "state": "creating",
+            "generation": 1,
             "created_at": now,
             "updated_at": now,
             "lease_expires_at": now + _ttl,
@@ -281,13 +278,12 @@ class SandboxLedger:
                 fields["last_error"] = str(last_error)[:200]
             return self._update(rec, **fields)
 
-    # ---- 压缩 ----
 
     def _line_count(self) -> int:
         try:
             with open(self.path, "r", encoding="utf-8") as f:
                 return sum(1 for _ in f)
-        except Exception:  # noqa: BLE001
+        except Exception:
             return 0
 
     def _maybe_compact(self, force: bool = False) -> bool:
@@ -310,22 +306,21 @@ class SandboxLedger:
                     f.flush()
                     try:
                         os.fsync(f.fileno())
-                    except Exception:  # noqa: BLE001 - 平台不支持 fsync 不致命
+                    except Exception:
                         pass
                 os.replace(tmp, self.path)
-            except Exception as e:  # noqa: BLE001 - 压缩失败不阻断业务
+            except Exception as e:
                 log.warning(f"[ledger] compact failed ({self.path}): {e}")
                 try:
                     if os.path.exists(tmp):
                         os.unlink(tmp)
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
                 return False
             log.info(f"[ledger] compacted {self.path}: {len(last)} open/closed rows")
             return True
 
 
-# ---- 进程级单例 ----
 
 _LEDGER: SandboxLedger | None = None
 _LEDGER_LOCK = threading.Lock()

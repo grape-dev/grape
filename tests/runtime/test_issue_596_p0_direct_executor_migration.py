@@ -1,12 +1,3 @@
-"""P0 tests for Issue #596: _execute_agent migration to direct_executor.py.
-
-Verifies:
-- direct_executor.py module imports correctly (no circular import)
-- Migrated symbols are defined in direct_executor and re-exported by event_pipeline
-- event_pipeline no longer defines the migrated functions
-- local_claimer imports from direct_executor (not event_pipeline)
-- event_pipeline no longer calls start_direct_agent(_execute_agent, ...)
-"""
 import ast
 import importlib
 import inspect
@@ -70,7 +61,7 @@ class TestEventPipelineReExport:
         assert ep_eai is de_eai
 
     def test_event_pipeline_no_definitions(self):
-        import src.api.event_pipeline as ep
+        import src.domains.runtime.pipeline.event_pipeline as ep
         source = inspect.getsource(ep)
         tree = ast.parse(source)
         defined_funcs = set()
@@ -82,7 +73,7 @@ class TestEventPipelineReExport:
         assert "_execute_agent_inner" not in defined_funcs
 
     def test_no_direct_pool_definition(self):
-        import src.api.event_pipeline as ep
+        import src.domains.runtime.pipeline.event_pipeline as ep
         source = inspect.getsource(ep)
         assert "ThreadPoolExecutor(" not in source
 
@@ -99,7 +90,7 @@ class TestLocalClaimerImport:
 class TestCallSiteMigration:
 
     def test_no_start_direct_agent_calls_in_run_pipeline(self):
-        import src.api.event_pipeline as ep
+        import src.domains.runtime.pipeline.event_pipeline as ep
         source = inspect.getsource(ep)
         assert "start_direct_agent(_execute_agent" not in source
 
@@ -124,21 +115,8 @@ class TestBackwardCompatibility:
 
 
 class TestFailureFinalizationRuntimePath:
-    """Runtime failure-finalization path tests (PR #781 review Required).
-
-    The prior 14 tests are import/AST static assertions and never execute the
-    _execute_agent_inner failure-finalization path, so they missed the NameError
-    caused by verbatim migration omitting original module-level imports.
-
-    - :599 is_auth_401_error (not in try) -> NameError -> exec crash
-    - :300/:669 json, :545/:717 db/db_lock (silent except) -> silent failure
-
-    These tests construct an exit_code!=0 done event, run the finalization path
-    with mocked external deps, and assert no NameError escapes.
-    """
 
     def test_failure_done_event_finalization_no_name_error(self):
-        """Construct exit_code=1 done event, run finalization, assert no NameError."""
         import sys
         from unittest import mock
 
@@ -200,12 +178,12 @@ class TestFailureFinalizationRuntimePath:
         )
 
         fake_modules = {
-            "src.api.event_pipeline": ep,
+            "src.domains.runtime.pipeline.event_pipeline": ep,
             "src.domains.runtime.engine.executor": mock.MagicMock(stream_devops_agent=fake_stream),
             "src.kernel.prompt_builder": mock.MagicMock(
                 build_devops_agent_prompt=lambda *a, **k: "test prompt"
             ),
-            "src.api.event_store": es,
+            "src.domains.runtime.event_store": es,
             "src.domains.runtime.engine.instances": mock.MagicMock(
                 runtime_instance_name=lambda *a, **k: "test-engine"
             ),
@@ -216,7 +194,7 @@ class TestFailureFinalizationRuntimePath:
             "src.domains.mgmt.auth.grape_account_db": mock.MagicMock(),
             "src.api.deps": mock.MagicMock(),
             "src.domains.runtime.engine.repogit": mock.MagicMock(),
-            "src.api.auth_token": mock.MagicMock(
+            "src.kernel.auth_sdk.auth_token": mock.MagicMock(
                 issue_session_token=lambda *a, **k: "tk_test"
             ),
             "src.domains.insight.observability.master_usage": mock.MagicMock(
@@ -258,7 +236,6 @@ class TestFailureFinalizationRuntimePath:
                     sys.modules.pop(k, None)
 
     def test_failure_finalization_imports_present_in_inner(self):
-        """Verify lazy imports present in _execute_agent_inner source."""
         import inspect
         from src.domains.runtime.engine.direct_executor import _execute_agent_inner
         src = inspect.getsource(_execute_agent_inner)

@@ -1,11 +1,3 @@
-"""terminate_event 测试（Issue #136）。
-
-覆盖：
-- worker 模式终止 → task 状态=cancelled（worker 心跳 WHERE status=cancelled 可匹配）
-- direct 模式终止 → task 状态=failed（保留原语义）
-- worker 心跳查询 cancelled_tasks 匹配验证
-- 事件状态回写 failed
-"""
 import time
 from datetime import datetime, timezone
 
@@ -45,7 +37,6 @@ def _insert_event(seq, status="running"):
 
 
 def _insert_remote_runtime():
-    """创建远端 worker runtime（credential_id > 0, online, fresh last_seen_at）。"""
     now = datetime.now(timezone.utc).isoformat()
     with db_lock:
         c = db.cursor()
@@ -66,7 +57,6 @@ def _insert_remote_runtime():
 
 
 def _insert_local_runtime():
-    """创建本机引擎 runtime（credential_id=0）。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -96,7 +86,6 @@ _TEST_USER = {"id": 1, "username": "test", "auth_type": "session_token"}
 
 
 class TestTerminateWorkerMode:
-    """worker 模式终止 → cancel_task（status=cancelled）。"""
 
     def test_worker_task_cancelled(self):
         from src.domains.runtime.routes.events import terminate_event
@@ -126,18 +115,11 @@ class TestTerminateWorkerMode:
             c = db.cursor()
             c.execute("SELECT status FROM events WHERE seq=?", (101,))
             row = c.fetchone()
-        # Issue #587：worker 模式终止 → task cancelled → 事件级联收敛为 cancelled
-        # （取消是非业务终态，不当作业务通过；此前兜底回写 failed 已由终态保护取代）
         assert row and row[0] == "cancelled", (
             f"事件状态应为 cancelled（#587 级联收敛），实际={row[0] if row else 'None'}"
         )
 
     def test_worker_event_result_keeps_user_terminate_text(self):
-        """Issue #587 审查修复：worker 终止先详写事件终态再 cancel_task。
-
-        事件 result 须保留「用户手动终止」诊断，不得被 cancel_task 级联的
-        通用文案（任务已取消：级联收敛…）覆盖。
-        """
         from src.domains.runtime.routes.events import terminate_event
 
         _insert_event(seq=103, status="running")
@@ -159,7 +141,6 @@ class TestTerminateWorkerMode:
         )
 
     def test_heartbeat_matches_cancelled_task(self):
-        """worker 心跳查询 WHERE status=cancelled 能匹配到新取消的任务。"""
         from src.domains.runtime.routes.events import terminate_event
 
         _insert_event(seq=102, status="running")
@@ -168,7 +149,6 @@ class TestTerminateWorkerMode:
 
         terminate_event(seq=102, user=_TEST_USER)
 
-        # 模拟 worker 心跳查询 cancelled_tasks（runtime.py 中的查询逻辑）
         with db_lock:
             c = db.cursor()
             rows = c.execute(
@@ -182,13 +162,11 @@ class TestTerminateWorkerMode:
 
 
 class TestTerminateDirectMode:
-    """direct 模式终止 → fail_task（status=failed，保留原语义）。"""
 
     def test_direct_task_failed(self):
         from src.domains.runtime.routes.events import terminate_event
 
         _insert_event(seq=200, status="running")
-        # runtime_id=0 → direct 模式
         _insert_task("task-direct-1", event_seq=200, runtime_id=0)
 
         result = terminate_event(seq=200, user=_TEST_USER)
@@ -214,7 +192,6 @@ class TestTerminateDirectMode:
         assert row and row[0] == "failed"
 
     def test_local_engine_task_failed(self):
-        """本机引擎（credential_id=0）也走 fail_task。"""
         from src.domains.runtime.routes.events import terminate_event
 
         _insert_event(seq=202, status="running")
@@ -230,7 +207,6 @@ class TestTerminateDirectMode:
 
 
 class TestTerminateEdgeCases:
-    """边界情况。"""
 
     def test_event_not_found(self):
         from src.domains.runtime.routes.events import terminate_event
@@ -250,12 +226,10 @@ class TestTerminateEdgeCases:
         assert exc.value.status_code == 400
 
     def test_no_task_id_still_works(self):
-        """事件无关联 task → 仅 cancel_direct_task + 事件状态回写。"""
         from src.domains.runtime.routes.events import terminate_event
 
         _insert_event(seq=400, status="running")
         result = terminate_event(seq=400, user=_TEST_USER)
-        # cancel_direct_task 无 future → False，但事件状态仍回写 failed
         with db_lock:
             c = db.cursor()
             c.execute("SELECT status FROM events WHERE seq=?", (400,))

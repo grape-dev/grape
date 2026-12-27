@@ -1,14 +1,3 @@
-"""Issue #4345：A2A 人工「重派」基址候选探测与错误映射回归。
-
-覆盖 Spec 三条主路径 + 两项守卫：
-1. 回退基址（runtime_server_url_fallback）上游 400 → 接口 422，body 带
-   candidate_base_url / source / upstream_status / reason，不再 500；
-2. 显式基址可用 → 派发成功（原事件 cancelled + 新 seq 接管）；
-3. 30s 内同 seq 重复重派 → 回放上一次回执（成功/失败一致），不再 500/409 交替；
-4. 回退基址候选校验失败 → 短路不发 POST（不把请求打到未验证基址）；
-5. 失败审计标 dispatch=failed + reason + candidate_base_url；error 行单点 emit，
-   seq 为空不落行。
-"""
 import logging
 import os
 
@@ -18,7 +7,7 @@ from fastapi import HTTPException
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("DEVOPS_DB_PATH", os.path.join(ROOT, "data", "test_sessions.db"))
 
-from src.api import a2a_dispatch as a2ad
+from src.domains.runtime import a2a_dispatch as a2ad
 from src.domains.runtime.routes import events as ev
 
 
@@ -54,7 +43,6 @@ def _evt():
             "agent_type": "coding", "payload": {"issue_number": 1}}
 
 
-# ===== 路径 1：回退基址上游 400 → 422（不再 500） =====
 
 def test_fallback_upstream_400_maps_to_422_with_decision_fields(monkeypatch):
     monkeypatch.setattr(a2ad, "resolve_a2a_dispatch_target",
@@ -80,7 +68,6 @@ def test_fallback_upstream_400_maps_to_422_with_decision_fields(monkeypatch):
     assert "reason" in detail and detail["reason"]
 
 
-# ===== 路径 1b：回退候选校验失败 → 短路，不发 POST =====
 
 def test_unverified_fallback_short_circuits_without_post(monkeypatch):
     monkeypatch.setattr(a2ad, "resolve_a2a_dispatch_target",
@@ -102,7 +89,6 @@ def test_unverified_fallback_short_circuits_without_post(monkeypatch):
     assert "no dispatchable" in ei.value.detail["reason"]
 
 
-# ===== 路径 2：显式基址可用 → 派发成功（新 seq 接管） =====
 
 def test_explicit_base_success_takes_over_with_new_seq(monkeypatch):
     target = {"base": "https://a2a.example.com", "source": "explicit_a2a_api_url",
@@ -117,7 +103,7 @@ def test_explicit_base_success_takes_over_with_new_seq(monkeypatch):
     monkeypatch.setattr(ev, "_mark_event_redispatched",
                         lambda seq, new_seq, channel: marked.update(
                             {"seq": seq, "new_seq": new_seq, "channel": channel}))
-    monkeypatch.setattr("src.api.event_store.mark_event_redispatch_of",
+    monkeypatch.setattr("src.domains.runtime.event_store.mark_event_redispatch_of",
                         lambda new_seq, seq: None)
 
     res = ev._redispatch_a2a_event(107802, _evt())
@@ -128,7 +114,6 @@ def test_explicit_base_success_takes_over_with_new_seq(monkeypatch):
     assert marked == {"seq": 107802, "new_seq": 999, "channel": "A2A"}
 
 
-# ===== 上游 5xx / 传输异常 → 本端 5xx，原因标注传输层 =====
 
 def test_upstream_5xx_maps_to_502(monkeypatch):
     monkeypatch.setattr(a2ad, "resolve_a2a_dispatch_target",
@@ -161,7 +146,6 @@ def test_transport_failure_maps_to_502_with_transport_reason(monkeypatch):
     assert "传输层" in ei.value.detail["reason"]
 
 
-# ===== 共享解析器：候选可达性语义（与 takeover 同源） =====
 
 def _patch_source(monkeypatch, base, source="runtime_server_url_fallback"):
     monkeypatch.setattr("src.kernel.prompt_builder.resolve_a2a_base_with_source",
@@ -206,12 +190,11 @@ def test_resolver_trusted_source_skips_probe(monkeypatch):
     assert probed["n"] == 0, "可信任来源不得触发可达性探测"
 
 
-# ===== 路径 3：30s 同 seq 幂等回放 =====
 
 def test_replay_returns_identical_success_receipt(monkeypatch):
     calls = {"n": 0}
 
-    def _fake(seq, local_only, user, skip_debounce):
+    def _fake(seq, local_only, user, skip_debounce, **kw):
         calls["n"] += 1
         return {"status": "redispatched", "task_id": "t_1", "event_seq": seq}
 
@@ -233,7 +216,7 @@ def test_replay_returns_identical_failure_receipt_not_409_flapping(monkeypatch):
               "source": "runtime_server_url_fallback", "upstream_status": 400,
               "reason": "上游返回 HTTP 400"}
 
-    def _fake(seq, local_only, user, skip_debounce):
+    def _fake(seq, local_only, user, skip_debounce, **kw):
         calls["n"] += 1
         raise HTTPException(status_code=422, detail=dict(detail))
 
@@ -252,12 +235,11 @@ def test_replay_returns_identical_failure_receipt_not_409_flapping(monkeypatch):
     assert calls["n"] == 1, "失败回执同样必须回放，不能 500/409 交替"
 
 
-# ===== 审计 & 单点 error 行 =====
 
 def test_failure_audit_marks_dispatch_failed_with_decision_fields(monkeypatch):
     captured = {}
 
-    def _fake(seq, local_only, user, skip_debounce):
+    def _fake(seq, local_only, user, skip_debounce, **kw):
         raise HTTPException(status_code=422, detail={
             "reason": "上游返回 HTTP 400",
             "candidate_base_url": "https://www.grapedev.cn",
@@ -285,7 +267,7 @@ def test_failure_audit_marks_dispatch_failed_with_decision_fields(monkeypatch):
 
 
 def test_single_error_line_with_seq_and_no_ghost(monkeypatch, caplog):
-    def _fake(seq, local_only, user, skip_debounce):
+    def _fake(seq, local_only, user, skip_debounce, **kw):
         raise HTTPException(status_code=422, detail={
             "reason": "上游返回 HTTP 400",
             "candidate_base_url": "https://www.grapedev.cn",

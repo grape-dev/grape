@@ -1,67 +1,33 @@
-"""Issue #752（M2）：worktree 冲突标记推送守卫 + 非产物功能文件指纹保真校验。
-+ Issue #2041：worktree 重置前置保全（reset archive guard）。
+"""Worktree 归档与工作区守卫。
 
-背景（PR #352 / #778 实证）：服务端自动提交/推送流程对 worktree 执行
-`git add -A → commit → push` 盲目整树提交——worktree 中未解决的 merge 冲突
-文本会被原样写入分支，覆盖已合入的功能修改（"自动复测产物清理损坏功能文件"
-的具体通道）。
-
-设计（docs/issue-752/plan.md §1.2）：
-- 推送守卫：commit 前扫描暂存文件，硬命中 `<<<<<<< `/`- 保真校验（AC2）：任务开始（worktree 建/复用时）保存非产物功能文件 sha256 基线，
-  清理前比对指纹——modified/removed 非空 → 告警（不阻断，人工裁决）；
-  推送口不做保真告警（PR #874 审查修正：正常编码必然修改功能文件，推送口告警
-  全是噪声；仅保留清理口信号）；
-- 基线文件存 worktree 外（`<wt_dir>.fidelity.json` 兄弟文件），避免被 agent `add -A`
-  误提交；
-- 产物路径白名单（dist/build/out/node_modules 等）不参与指纹——它们是可清理产物，
-  非保真对象。
-
-Issue #2041（docs/issue-2041/plan.md）：worktree 删除/重置入口曾无条件销毁
-`worktree remove --force` + `rmtree`——push 被阻断后未推送 commit、未提交改动、
-未跟踪文件全部静默丢失且无告知（Issue #11 任务 t_3700b87233c0 实证整体返工）。
-本文件提供「前置检查 → 归档保全 → 机器可读告知」三段式守卫：
-- `collect_reset_risk`：未推送提交（本地 ref 链 `@{upstream}`→基线 ref→`--not
-  --remotes` 先判，命中疑似未推送时用远端分支 SHA 复核——平台 push 用
-  `HEAD:refs/heads/<branch>` 不带 `-u`，`@{upstream}` 仍指向基线分支，只靠本地
-  判定会把已推送的干净 worktree 误判为有未推送内容）+ 白名单外的未提交/未跟踪改动；
-  HEAD 不可解析（unborn/元数据损坏）不再早退放行，仍按工作区扫描判风险；扫描本身
-  失败 → scan_failed=true 且一律判风险，不区分 HEAD 是否可解析（扫描失败不能
-  用来证明「无内容可丢」）；
-- `archive_worktree_before_reset`：命中风险 → `git bundle create HEAD`（只打 HEAD
-  链，避免 `--all` 把整仓 refs 打包）+ `git bundle verify` + `git diff HEAD --binary`
-  补丁（dirty 非空但 diff 失败/空输出 = tracked 改动未保全 → ok=False）+
-  untracked 文件快照（跳过/拷贝失败 = 未保全 → ok=False）+ manifest/record
-  （任一步失败 → ok=False，调用方拒绝重置）；scan_failed → dirty/untracked 清单
-  不可枚举、归档无从保全 → 直接拒绝删除；归档树新建各级目录 0700、产物 0600；
-- `inject_reset_context`：下一轮任务派发时把 record（worktree_reset/lost_commits/
-  bundle_path/archived_at/reset_reason）注入 env + prompt，禁止「实现已在本地」
-  的过时自述被无校验继承；注入带「仅当本轮工作区无改动才 reset」前置条件，并
-  立即标记 consumed（同一记录只告知一次，避免多轮重复注入与误 reset）。
+数值来源（Issue #4921 B2 台账；可经环境变量覆盖，非法值回落默认；无实测项登记待决策占位）：
+- _ARCHIVE_USAGE_CACHE_TTL_SEC 默认 60s：来源=五源登记：<undecided: 缺归档扫盘耗时与容量判断新鲜度测量>；待决策占位，非最终策略值；env GRAPE_WORKTREE_ARCHIVE_USAGE_CACHE_TTL_SEC；
+- _ARCHIVE_USAGE_CACHE_SAFE_RATIO 默认 0.9：来源=五源登记：<undecided: 缺缓存误差分布测量>；待决策占位，非最终策略值；env GRAPE_WORKTREE_ARCHIVE_USAGE_CACHE_SAFE_RATIO。
 """
 from __future__ import annotations
 
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
+import time
+import uuid
+from dataclasses import dataclass
 
 from src.kernel.config import log
 
 BASELINE_SUFFIX = ".fidelity.json"
 
-# 产物路径白名单：这些前缀下的文件是可清理产物（复测清理对象），不做指纹保真
 _ARTIFACT_DIR_PREFIXES = (
     "dist/", "build/", "out/", "node_modules/", "__pycache__/",
     ".skills/", ".project-info/", ".knowledge/", ".org-context/", ".tmp/",
 )
 
-_MAX_FILE_BYTES = 5 * 1024 * 1024  # 指纹/扫描单文件上限（超大文件跳过，防内存放大）
+_MAX_FILE_BYTES = 5 * 1024 * 1024
 
-# Issue #6036：自动/快照提交必须排除的运行时与凭据路径。GIT_DIR 本身（含会话级
-# `.git-session`）在 gitdir 位于工作区内时同样必须排除，否则 `git add -A` 会把
-# 对象库与 token 文件写入分支历史。
 _SENSITIVE_BASENAMES = (
     ".grape-workspace.json",
     ".grape-workspace-lease.json",
@@ -76,16 +42,20 @@ _SENSITIVE_PREFIXES = (
     ".grape-workspace-lease.json.",
     ".m2/",
 )
-#: `.grape/` 同时承载仓库分发的资产（docs/skills）；运行时清理不得误伤它们。
 _GRAPE_ASSET_PREFIXES = (".grape/docs/", ".grape/skills/")
 _SESSION_TOKEN_GLOB = ".grape-sess-*.tok"
-#: 写入 per-worktree info/exclude 的固定模式（与 _SENSITIVE_* 判定同口径）
+#: Issue #7035：`.grape/skills` 下只有随仓分发的资产口径可见，其余（运行时物化的
+#: 技能目录）一律排除——否则物化产物会让工作区变脏、阻断 rebase/commit。
+#: 白名单与仓库根 `.gitignore` 同源，两侧需一起调整。
+_GRAPE_ASSET_SKILL_DIRS = ("dev-workflow", "org", "qa")
 WORKSPACE_EXCLUDE_PATTERNS = (
     ".git-session/",
     ".git-session-original-*/",
     ".grape/*",
     "!.grape/docs/",
     "!.grape/skills/",
+    ".grape/skills/*",
+    *tuple(f"!.grape/skills/{_d}/" for _d in _GRAPE_ASSET_SKILL_DIRS),
     _SESSION_TOKEN_GLOB,
     ".grape-workspace.json",
     ".grape-workspace-lease.json",
@@ -97,12 +67,6 @@ WORKSPACE_EXCLUDE_PATTERNS = (
 
 
 def is_sensitive_commit_path(rel_path: str, gitdir_rel: str = "") -> bool:
-    """路径是否属于提交必须排除的运行时/凭据面（Issue #6036）。
-
-    覆盖：会话 gitdir（`.git-session` 及迁移留存）、`.grape/` 运行时目录、
-    `.grape-sess-*.tok` 会话 token、工作区 marker/lease、askpass 凭据辅助脚本；
-    以及动态解析出的 GIT_DIR（当它位于工作区内时）。
-    """
     rel = (rel_path or "").replace("\\", "/").removeprefix("./").lstrip("/")
     if not rel:
         return False
@@ -126,7 +90,6 @@ def is_sensitive_commit_path(rel_path: str, gitdir_rel: str = "") -> bool:
 
 
 def _workspace_gitdir_rel(wt_dir: str) -> str:
-    """GIT_DIR 相对工作区的路径（不在工作区内/解析失败 → 空串）。"""
     try:
         from src.domains.runtime.engine.repogit import resolve_gitdir
         gitdir = resolve_gitdir(wt_dir)
@@ -142,11 +105,6 @@ def _workspace_gitdir_rel(wt_dir: str) -> str:
 
 
 def append_exclude_patterns(path: str, patterns) -> list:
-    """幂等追加缺失的 exclude 模式，返回本次新增列表（无新增 → []）。
-
-    三处 exclude 登记（worktree_guard / repogit 会话 gitdir / marker）共用本函数，
-    避免「读-补-追加」逻辑分叉：统一处理父目录创建、末行换行与去重。
-    """
     existing: set = set()
     if os.path.isfile(path):
         with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -168,12 +126,6 @@ def append_exclude_patterns(path: str, patterns) -> list:
 
 
 def ensure_workspace_git_excludes(wt_dir: str, token: str = "") -> dict:
-    """把敏感/运行时路径写入该工作区实际使用的 `.git/info/exclude`。
-
-    只追加缺失行、幂等；兼容 linked worktree 与 `.git-session`（用
-    `git rev-parse --git-path info/exclude` 取 per-worktree 路径）。失败只告警并
-    返回 ok=False（调用方仍可用 stage 阶段的显式排除兜底）。
-    """
     out = {"ok": False, "path": "", "added": [], "error": ""}
     try:
         from src.domains.runtime.engine.repogit import _run_git
@@ -201,7 +153,6 @@ def ensure_workspace_git_excludes(wt_dir: str, token: str = "") -> dict:
         return out
 
 
-# 凭据扫描模式（Issue #6036）：命中任一项即 fail-closed 阻断提交。
 _CREDENTIAL_PATTERNS = (
     ("session_token_file", re.compile(r"\.grape-sess-[A-Za-z0-9_]+\.tok")),
     ("grape_session_token", re.compile(r"\btk_[A-Za-z0-9]{20,}")),
@@ -215,21 +166,17 @@ _CREDENTIAL_PATTERNS = (
         r"\s*[:=]\s*['\"][^'\"$]{8,}['\"]")),
 )
 
-#: 同一批模式的字节形态：在原始字节流上扫描，避免文本解码把二进制/UTF-16 漏掉。
 _CREDENTIAL_PATTERNS_BYTES = tuple(
     (kind, re.compile(pat.pattern.encode("ascii")))
     for kind, pat in _CREDENTIAL_PATTERNS
 )
-#: 分块扫描粒度与重叠：重叠覆盖跨块边界的长凭据串（Basic Auth 值等）。
 _SCAN_CHUNK_BYTES = 1024 * 1024
 _SCAN_OVERLAP_BYTES = 8192
-#: 单 blob 完整扫描上限：超过则无法保证覆盖全量内容 → 调用方 fail-closed。
 _MAX_SCAN_BYTES = 64 * 1024 * 1024
 
 
 def _iter_scan_chunks(data: bytes, chunk: int = _SCAN_CHUNK_BYTES,
                       overlap: int = _SCAN_OVERLAP_BYTES):
-    """按字节分块迭代 data（含重叠），保证整个 blob 都被扫描且不漏边界。"""
     if len(data) <= chunk:
         yield data
         return
@@ -243,12 +190,6 @@ def _iter_scan_chunks(data: bytes, chunk: int = _SCAN_CHUNK_BYTES,
 
 
 def _scan_blob_for_credentials(data: bytes, session_token: str = "") -> str:
-    """扫描整个暂存 blob 并返回命中类型（'' 表示未命中）。
-
-    - 按字节分块覆盖全量内容，不做 5MB 截断；超出硬上限抛 ValueError 由调用方阻断。
-    - 二进制/UTF-16 单独解码不可靠：额外扫描「去除 NUL」的字节流，覆盖 UTF-16LE/BE
-      下 ASCII 凭据字符被 \x00 分隔的形态；普通二进制无凭据形态则正常放行。
-    """
     if len(data) > _MAX_SCAN_BYTES:
         raise ValueError(f"blob too large to scan fully: {len(data)} bytes")
     token_b = session_token.encode("utf-8") if session_token else b""
@@ -266,7 +207,6 @@ def _scan_blob_for_credentials(data: bytes, session_token: str = "") -> str:
 
 
 def _staged_paths_checked(wt_dir: str, token: str = "") -> tuple:
-    """返回 (ok, paths)；git 读取失败 = ok False（调用方 fail-closed）。"""
     from src.domains.runtime.engine.repogit import _run_git
     r = _run_git(["-C", wt_dir, "diff", "--cached", "--name-only", "-z"],
                  token=token)
@@ -276,7 +216,6 @@ def _staged_paths_checked(wt_dir: str, token: str = "") -> tuple:
 
 
 def _indexed_paths_checked(wt_dir: str, token: str = "") -> tuple:
-    """返回 (ok, paths)：index 中实际存在的路径（用于剔除暂存删除/rename 旧路径）。"""
     from src.domains.runtime.engine.repogit import _run_git
     r = _run_git(["-C", wt_dir, "ls-files", "-z"], token=token)
     if r is None or r.returncode != 0:
@@ -285,7 +224,6 @@ def _indexed_paths_checked(wt_dir: str, token: str = "") -> tuple:
 
 
 def _unstage_path(wt_dir: str, rel: str, token: str = "") -> None:
-    """把敏感路径移出暂存区（不改工作区文件内容）。"""
     from src.domains.runtime.engine.repogit import _run_git
     r = _run_git(["-C", wt_dir, "reset", "-q", "--", rel], token=token)
     if r is None or r.returncode != 0:
@@ -295,11 +233,6 @@ def _unstage_path(wt_dir: str, rel: str, token: str = "") -> None:
 
 def scan_staged_credentials(wt_dir: str, token: str = "",
                             session_token: str = "") -> dict:
-    """扫描暂存 blob 是否含凭据/会话 token；扫描失败同样视为不可放行。
-
-    返回 ``{"ok": bool, "hits": [{"path", "kind"}], "error": str}``。
-    ``ok=False`` 表示扫描本身失败（fail-closed），调用方必须阻断提交。
-    """
     out = {"ok": False, "hits": [], "error": ""}
     try:
         _listed, names = _staged_paths_checked(wt_dir, token=token)
@@ -312,15 +245,11 @@ def scan_staged_credentials(wt_dir: str, token: str = "",
             return out
         gd_rel = _workspace_gitdir_rel(wt_dir)
         for name in names:
-            # 暂存的删除 / rename 旧路径在 index 中已无 blob，无内容可扫描。
             if name not in indexed:
                 continue
             if is_sensitive_commit_path(name, gd_rel):
                 out["hits"].append({"path": name, "kind": "sensitive_path"})
                 continue
-            # 用字节读取暂存 blob（走 _run_git 统一 env/凭据注入，binary=True 保留原始
-            # 字节）。按字节分块覆盖整个 blob，UTF-16/二进制都不跳过；读失败或超限
-            # 一律 fail-closed 阻断，而不是放行。
             from src.domains.runtime.engine.repogit import _run_git
             try:
                 r = _run_git(["-C", wt_dir, "show", f":{name}"],
@@ -348,14 +277,6 @@ def scan_staged_credentials(wt_dir: str, token: str = "",
 
 def stage_snapshot_paths(wt_dir: str, token: str = "",
                          session_token: str = "") -> dict:
-    """快照/检查点提交的受支持暂存路径（Issue #6036）。
-
-    步骤：登记 info/exclude → `git add -A` → 把敏感/GIT_DIR/凭据路径移出暂存区 →
-    扫描剩余暂存 blob，命中凭据或扫描失败即 fail-closed。不执行 commit。
-
-    返回 ``{"ok", "blocked", "reason", "staged", "excluded", "hits", "error"}``；
-    ``ok=False`` 且 ``blocked=True`` 必须中止提交并告警。
-    """
     out = {"ok": False, "blocked": False, "reason": "", "staged": 0,
            "excluded": [], "hits": [], "error": ""}
     try:
@@ -404,7 +325,6 @@ def stage_snapshot_paths(wt_dir: str, token: str = "",
 
 def snapshot_commit(wt_dir: str, message: str, token: str = "",
                     session_token: str = "", allow_empty: bool = False) -> dict:
-    """安全快照提交：stage_snapshot_paths → fail-closed 凭据扫描 → commit。"""
     staged = stage_snapshot_paths(wt_dir, token=token, session_token=session_token)
     if not staged.get("ok"):
         return {"committed": False, **staged}
@@ -429,7 +349,6 @@ def snapshot_commit(wt_dir: str, message: str, token: str = "",
 
 
 def is_artifact_path(rel_path: str) -> bool:
-    """相对路径是否命中产物白名单（产物=可清理对象，非保真对象）。"""
     normalized = rel_path or ""
     normalized = normalized.removeprefix("./")
     return any(normalized.startswith(prefix) for prefix in _ARTIFACT_DIR_PREFIXES)
@@ -450,7 +369,6 @@ def _sha256_file(path: str) -> str | None:
 
 
 def _scan_file_text(path: str) -> dict:
-    """读文件文本并扫描冲突标记（复用 merge_gate 的行首锚定口径）。"""
     try:
         from src.api.merge_gate import scan_text
         if os.path.getsize(path) > _MAX_FILE_BYTES:
@@ -462,11 +380,6 @@ def _scan_file_text(path: str) -> dict:
 
 
 def _scan_staged_blob(wt_dir: str, name: str, token: str) -> dict | None:
-    """读暂存区 blob（git show :name）并扫描——保证扫描对象=实际将提交的内容。
-
-    PR #874 审查修正：文件暂存后又被修改时，磁盘内容 ≠ 提交内容，须扫 blob。
-    `git show :name` 失败（如 unmerged 路径多 stage）→ 返回 None，调用方降级扫磁盘。
-    """
     try:
         from src.domains.runtime.engine.repogit import _run_git
         b = _run_git(["-C", wt_dir, "show", f":{name}"], token=token)
@@ -482,36 +395,20 @@ def _scan_staged_blob(wt_dir: str, name: str, token: str) -> dict | None:
 
 
 def scan_staged_files(wt_dir: str, token: str = "") -> dict:
-    """扫描暂存区文件内容的冲突标记（批量实现）。
-
-    扫描对象仍是暂存 blob（index 内容，PR #874 审查修正语义不变）：文件暂存后
-    又被修改时，与实际提交内容一致。
-
-    实现（Issue #752 性能优化）：用 `git grep --cached -c` 以**单进程**扫描 index，
-    替代原「逐文件 `git show :name`」的 N 次进程派生——300 文件暂存从 ~220ms 降到
-    ~10ms，且文件数不再线性放大进程开销。unmerged 路径（index 无 stage-0 blob）
-    仍降级扫工作区文件；git grep 异常时回退旧的逐文件实现（保证行为不丢）。
-
-    返回 {"hard": {file: n}, "soft": {file: n}}；硬命中调用方应阻断 commit/push。
-    """
     hard: dict = {}
     soft: dict = {}
     try:
         unmerged, changed = _staged_and_unmerged(wt_dir, token)
         if changed is None:
-            # 批量扫描不可用（老 git / 异常）→ 回退旧的逐文件实现
             _legacy = _scan_staged_files_legacy(wt_dir, token=token)
             hard, soft = _legacy["hard"], _legacy["soft"]
         elif changed:
-            # 口径与旧实现一致：只判本次暂存变更的文件，但扫描内容是整块 blob；
-            # 单进程 git grep（小变更走 pathspec，大变更扫全 index 后取交集）。
             _hit = _grep_cached_markers(wt_dir, changed, token)
             if _hit is None:
                 _legacy = _scan_staged_files_legacy(wt_dir, token=token)
                 hard, soft = _legacy["hard"], _legacy["soft"]
             else:
                 hard, soft = _hit
-        # unmerged：index 无 stage-0（git grep / diff --cached 都不覆盖）→ 扫工作区
         for name in unmerged:
             path = os.path.join(wt_dir, name)
             if not os.path.isfile(path):
@@ -527,13 +424,6 @@ def scan_staged_files(wt_dir: str, token: str = "") -> dict:
 
 
 def _staged_and_unmerged(wt_dir: str, token: str = "") -> tuple[list, set | None]:
-    """一次 `git status` 同时取「本次暂存变更路径」与「unmerged 路径」。
-
-    返回 (unmerged_list, changed_set)；执行失败 → ([], None)（调用方回退旧实现）。
-    - 只看索引列（暂存），不看工作区列：git status --porcelain=v1 -z 的 `XY path`，
-      X 为索引状态；unmerged 组合（DD/AU/UD/UA/DU/AA/UU）单列返回。
-    - `--untracked-files=no`：避免大仓未跟踪文件拖慢（守卫不关心未跟踪）。
-    """
     try:
         from src.domains.runtime.engine.repogit import _run_git
         r = _run_git(["-C", wt_dir, "status", "--porcelain=v1", "-z", "--untracked-files=no"],
@@ -554,10 +444,9 @@ def _staged_and_unmerged(wt_dir: str, token: str = "") -> tuple[list, set | None
                 if path:
                     unmerged.append(path)
                 continue
-            if xy[0] in "MADRC":  # 索引有变更（含 rename/copy 的新路径）
+            if xy[0] in "MADRC":
                 if path:
                     changed.add(path)
-                # -z 下 rename/copy 的「原路径」为紧随的独立字段，需跳过
                 if xy[0] in "RC" and i < len(fields):
                     i += 1
         return sorted(set(unmerged)), changed
@@ -566,14 +455,11 @@ def _staged_and_unmerged(wt_dir: str, token: str = "") -> tuple[list, set | None
         return [], None
 
 
-# 冲突标记的 ERE 形态（git grep -E）：等价的 Python 口径见 merge_gate.scan_text。
-# 行首锚定 + \r? 兼容 CRLF；硬=<<<<<<</>>>>>>>，软=孤立 =======。
 _MARKERS_ERE = r"^(<{7}|>{7})( .*)?\r?$|^={7}\r?$"
-_MAX_PATHSPEC = 400  # pathspec 上限：超过则扫全 index 后按变更集合取交集（防命令行过长）
+_MAX_PATHSPEC = 400
 
 
 def _classify_marker_line(text: str) -> str:
-    """单行归类：'hard' / 'soft' / ''（口径对齐 merge_gate.scan_text）。"""
     line = text.rstrip("\r")
     core = line.rstrip()
     if (core.startswith("<" * 7) or core.startswith(">" * 7)) and (len(core) == 7 or core[7] == " "):
@@ -584,12 +470,6 @@ def _classify_marker_line(text: str) -> str:
 
 
 def _grep_cached_markers(wt_dir: str, changed: set, token: str = "") -> tuple | None:
-    """**单进程**扫描 index 中变更文件的冲突标记 → ({hard: n}, {soft: n})。
-
-    `git grep --cached -n -I -E <组合模式>`：一次进程同时拿到两类标记，按行归类计数。
-    变更文件数 ≤ _MAX_PATHSPEC 时用 pathspec 只扫这些文件（小推送更快）；超过则扫
-    全 index 后按变更集合取交集。执行失败/异常 → None（调用方回退旧实现）。
-    """
     from src.domains.runtime.engine.repogit import _run_git
     whole_index = len(changed) > _MAX_PATHSPEC
     args = ["-C", wt_dir, "grep", "--cached", "-n", "-I", "-E", _MARKERS_ERE, "--"]
@@ -599,7 +479,7 @@ def _grep_cached_markers(wt_dir: str, changed: set, token: str = "") -> tuple | 
         r = _run_git(args, token=token)
         if r is None:
             return None
-        if r.returncode == 1:  # 无命中
+        if r.returncode == 1:
             return {}, {}
         if r.returncode != 0:
             log.warning(f"worktree guard git grep rc={r.returncode}: {(r.stderr or '')[:200]}")
@@ -607,7 +487,6 @@ def _grep_cached_markers(wt_dir: str, changed: set, token: str = "") -> tuple | 
         hard: dict = {}
         soft: dict = {}
         for line in (r.stdout or "").splitlines():
-            # 输出格式：<path>:<lineno>:<content>
             parts = line.split(":", 2)
             if len(parts) < 3:
                 continue
@@ -626,7 +505,6 @@ def _grep_cached_markers(wt_dir: str, changed: set, token: str = "") -> tuple | 
 
 
 def _scan_staged_files_legacy(wt_dir: str, token: str = "") -> dict:
-    """旧实现（逐文件 `git show :name`），仅在批量扫描不可用时回退。"""
     hard: dict = {}
     soft: dict = {}
     try:
@@ -638,7 +516,6 @@ def _scan_staged_files_legacy(wt_dir: str, token: str = "") -> dict:
         for name in names:
             got = _scan_staged_blob(wt_dir, name, token)
             if got is None:
-                # 降级：unmerged 路径无单 stage blob，扫工作区文件（git 冲突标记在工作区）
                 path = os.path.join(wt_dir, name)
                 if not os.path.isfile(path):
                     continue
@@ -653,7 +530,6 @@ def _scan_staged_files_legacy(wt_dir: str, token: str = "") -> dict:
 
 
 def snapshot_functional_files(wt_dir: str, token: str = "") -> dict:
-    """非产物功能文件指纹快照：git ls-files 列 tracked 文件，排除产物白名单。"""
     out: dict = {}
     try:
         from src.domains.runtime.engine.repogit import _run_git
@@ -672,12 +548,10 @@ def snapshot_functional_files(wt_dir: str, token: str = "") -> dict:
 
 
 def _baseline_path(wt_dir: str) -> str:
-    # worktree 外兄弟文件（wt_dir 本身就是 issue 级 agent 目录），不会被 add -A 提交
     return f"{wt_dir.rstrip('/')}{BASELINE_SUFFIX}"
 
 
 def save_baseline(wt_dir: str, token: str = "") -> dict:
-    """任务开始时保存功能文件指纹基线（=保真校验的"清理前"快照）。"""
     snap = snapshot_functional_files(wt_dir, token=token)
     try:
         with open(_baseline_path(wt_dir), "w", encoding="utf-8") as f:
@@ -697,13 +571,6 @@ def load_baseline(wt_dir: str) -> dict:
 
 
 def check_delivery_alignment(wt_dir: str, delivery_sha: str, token: str = "") -> dict:
-    """QA 前置自检（Issue #1954）：工作区检出 sha 与被检交付 sha 一致性门禁。
-
-    返回 {"ok", "head_sha", "delivery_sha", "reason", "message"}：
-    - delivery_sha 缺失 / HEAD 不可读 → 降级放行（reason 显式标注，调用方告警）；
-    - HEAD == delivery_sha → 放行；
-    - 不一致 → 阻断（ok=False），文案为「基线不一致」而非「输入缺失」。
-    """
     delivery = (delivery_sha or "").strip()
     out = {"ok": True, "head_sha": "", "delivery_sha": delivery, "reason": "", "message": ""}
     if not delivery:
@@ -735,15 +602,6 @@ def check_delivery_alignment(wt_dir: str, delivery_sha: str, token: str = "") ->
 
 
 def verify_inspector_head(wt_dir: str, expected_sha: str, token: str = "") -> dict:
-    """被审 PR head 一致性校验（Issue #4842，严格模式）。
-
-    与 ``check_delivery_alignment`` 的「缺失即降级放行」不同：本函数供**已解析出
-    被审 PR head sha** 的物化路径使用——HEAD 不可读或与期望 sha 不一致都是失败，
-    必须先刷新再检出，刷新后仍不一致则显式失败（禁止静默产出旧树）。
-
-    Returns:
-        {"ok", "head_sha", "expected_sha", "reason", "message"}
-    """
     expected = (expected_sha or "").strip()
     out = {"ok": True, "head_sha": "", "expected_sha": expected,
            "reason": "", "message": ""}
@@ -754,7 +612,7 @@ def verify_inspector_head(wt_dir: str, expected_sha: str, token: str = "") -> di
     try:
         from src.domains.runtime.engine.repogit import worktree_head_sha
         head = worktree_head_sha(wt_dir, token=token)
-    except Exception as e:  # noqa: BLE001 - 读取失败按不一致 fail-closed
+    except Exception as e:
         out.update(ok=False, reason="head_unreadable",
                    message=f"无法读取工作区 HEAD sha：{e}")
         return out
@@ -775,12 +633,6 @@ def verify_inspector_head(wt_dir: str, expected_sha: str, token: str = "") -> di
 
 
 def verify_fidelity(wt_dir: str, token: str = "") -> dict:
-    """保真校验（AC2）：当前功能文件指纹 vs 基线。
-
-    返回 {"modified": [...], "removed": [...], "baseline_missing": bool}。
-    modified/removed 非空 = 非产物功能文件被改动/删除（复测清理损坏功能文件的证据），
-    调用方告警（不阻断，人工裁决）。
-    """
     baseline = load_baseline(wt_dir)
     if not baseline:
         return {"modified": [], "removed": [], "baseline_missing": True}
@@ -790,64 +642,49 @@ def verify_fidelity(wt_dir: str, token: str = "") -> dict:
     return {"modified": modified, "removed": removed, "baseline_missing": False}
 
 
-# ===========================================================================
-# Issue #2041：worktree 重置前置保全（reset archive guard）
-# ===========================================================================
 
-# 归档目录：{WORKSPACE_DIR}/{provider}/{owner}/{repo}/.grape/archive/{issue}/
-# （worktree 之外的仓库级持久目录，删除/重建 worktree 不会波及；Spec 兜底保留策略）
 RESET_ARCHIVE_DIRNAME = os.path.join(".grape", "archive")
 BUNDLE_NAME = "worktree.bundle"
 MANIFEST_NAME = "manifest.json"
 UNTRACKED_SNAPSHOT_DIR = "untracked"
-# Issue #5044：平台物化目录（.skills 等）被 .gitignore 忽略，git 证据链看不到；
-# 归档时额外做文件系统级快照，归档不完整即拒绝删除。
 PLATFORM_SNAPSHOT_DIR = "platform"
 PLATFORM_MATERIALIZED_DIRS = (".skills", ".project-info", ".knowledge", ".org-context")
 DIRTY_PATCH_NAME = "dirty.patch"
 
-# 脏检测白名单：平台物化的轻文件与凭据辅助脚本不是「待保全改动」，不触发归档
-#（口径对齐 repogit 复用物化产物：.skills/.project-info/.knowledge；askpass 由
-# repogit._write_askpass 写入；.grape-workspace.json 为 #1939 归属标记，前向兼容）
 _RESET_IGNORE_NAMES = (".git-askpass.sh", ".git-askpass-wrapper.sh", ".grape-workspace.json")
 _RESET_IGNORE_PREFIXES = (".skills/", ".project-info/", ".knowledge/", ".tmp/")
 
-# Issue #6447：自动回收前的 dirty 守卫忽略集。回收判定只看「用户改动」，平台物化目录
-# （含 .org-context）与租约文件不是待保全改动，不阻塞干净工作区回收。
 _RECLAIM_IGNORE_NAMES = _RESET_IGNORE_NAMES + (".grape-workspace-lease.json",)
 _RECLAIM_IGNORE_PREFIXES = _RESET_IGNORE_PREFIXES + (".org-context/",
                                                      ".m2/",
                                                      ".grape-workspace-lease.json.")
-# Issue #6447：跳过回收必须可追溯且提供人工显式释放路径。
 RECLAIM_RELEASE_HINT = (
     "release manually: POST /api/issues/<issue_id>/workspace/reset "
     "(archives then removes) once the in-flight work is no longer needed")
 
-_MAX_LOST_COMMITS = 200          # manifest 记录的未推送提交上限
-_MAX_DIRTY_LIST = 200            # manifest 记录的脏文件清单上限
-_MAX_UNTRACKED_FILES = 2000      # untracked 快照文件数上限（超出 → 归档不完整 → 拒绝删除）
-_MAX_UNTRACKED_FILE_BYTES = 10 * 1024 * 1024  # 单文件快照上限（超大 → 归档不完整 → 拒绝删除）
+_MAX_LOST_COMMITS = 200
+_MAX_DIRTY_LIST = 200
+_MAX_UNTRACKED_FILES = 2000
+_MAX_UNTRACKED_FILE_BYTES = 10 * 1024 * 1024
 
-# 2026-11 事故复盘：未跟踪快照把 .venv 一起拷走（单份约 57MB），单个 issue 的
-# 归档目录累积数百份快照把工作区盘打满 → 任务技能物化失败（ENOSPC），流水线 fail-fast。
-# 可重建的大目录永不进快照（它们不是「待保全改动」，删了能重装）。
 _SNAPSHOT_EXCLUDE_DIRS = frozenset({
     ".venv", "venv", "env", ".env", "node_modules", "__pycache__", ".pytest_cache",
     ".mypy_cache", ".ruff_cache", "site-packages", ".tox", ".git", ".gradle",
     "target", "dist", "build",
 })
 _SNAPSHOT_EXCLUDE_SUFFIXES = (".pyc", ".pyo", ".so", ".o", ".class")
-# 每个 issue 归档目录保留的快照份数（时间戳目录，按名字/时间淘汰旧档）。
-# 五源 = 项目实测（2026-11-24 事故复盘）：排除可重建目录前单份归档 57MB，
-# 排除后单份实测 ~1MB；即便回落到 57MB 量级，10 份 ≈ 0.6GB，相对工作区
-# 可用空间（事故处置后 23GB）留足两个数量级余量；同时覆盖「最近 10 次
-# 重置」的回滚排查窗口。调整请走 GRAPE_WORKTREE_ARCHIVE_KEEP（env 覆盖优先）。
 _ARCHIVE_KEEP_DEFAULT = 10
+_ARCHIVE_KEEP_DAYS_DEFAULT = 7
+_ARCHIVE_MAX_MB_DEFAULT = 2048.0
+_BUNDLE_COMMITS_DEFAULT = 50
+_BUNDLE_MAX_MB_DEFAULT = 10.0
 _SNAPSHOT_NAME_RE = re.compile(r"^\d{8}T\d{6}Z-[0-9a-f]+$")
+
+_ARCHIVE_MAX_DEFAULT_BYTES = 1024 * 1024 * 1024
+_ARCHIVE_MAX_FREE_RATIO = 0.05
 
 
 def _is_snapshot_excluded(rel: str) -> bool:
-    """未跟踪路径是否属于「可重建的大目录」（不进快照，也不计为 skipped）。"""
     parts = [p for p in re.split(r"[\\/]+", str(rel or "")) if p and p not in (".", "..")]
     if not parts:
         return True
@@ -863,11 +700,360 @@ def _archive_keep_limit() -> int:
     except ValueError:
         return _ARCHIVE_KEEP_DEFAULT
 
-_REMOTE_PROBE_TIMEOUT = 60       # `ls-remote` 远端事实探测上限（网络抖动不影响保守判定）
+
+_ARCHIVE_TOTAL_MAX_MB_DEFAULT = 3072
+_ARCHIVE_CAPACITY_RATIO = 0.05
+_ARCHIVE_ACTIVE_TASK_STATUSES = ("queued", "dispatched", "running")
+_ARCHIVE_USAGE_CACHE: dict = {}
+
+
+def _env_pos_float(name: str, default: float) -> float:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+_ARCHIVE_USAGE_CACHE_TTL_SEC = _env_pos_float(
+    "GRAPE_WORKTREE_ARCHIVE_USAGE_CACHE_TTL_SEC", 60.0)
+_ARCHIVE_USAGE_CACHE_SAFE_RATIO = _env_pos_float(
+    "GRAPE_WORKTREE_ARCHIVE_USAGE_CACHE_SAFE_RATIO", 0.9)
+if _ARCHIVE_USAGE_CACHE_SAFE_RATIO > 1.0:
+    _ARCHIVE_USAGE_CACHE_SAFE_RATIO = 0.9
+
+
+def _archive_entries_sig(entries: list) -> tuple:
+    return tuple((name, round(mtime, 6)) for name, _path, mtime in entries)
+
+
+def _prune_archive_usage_cache(now_m: float) -> None:
+    for root, rec in list(_ARCHIVE_USAGE_CACHE.items()):
+        ts = float((rec or {}).get("ts") or 0)
+        if now_m - ts >= _ARCHIVE_USAGE_CACHE_TTL_SEC or not os.path.isdir(root):
+            _ARCHIVE_USAGE_CACHE.pop(root, None)
+
+
+def _archive_total_max_mb() -> int:
+    val = int(_env_finite_float("GRAPE_WORKTREE_ARCHIVE_TOTAL_MAX_MB",
+                                float(_ARCHIVE_TOTAL_MAX_MB_DEFAULT)))
+    return val if val > 0 else _ARCHIVE_TOTAL_MAX_MB_DEFAULT
+
+
+def _normalize_active_issue_key(raw) -> str:
+    value = str(raw or "").strip().lstrip("#")
+    if not value:
+        return ""
+    if value.startswith("pr_"):
+        match = re.match(r"^pr_(\d+)", value)
+        return f"pr-{match.group(1)}" if match else value
+    return value
+
+
+def _active_issue_keys(repo_key: str = "") -> tuple:
+    keys: set = set()
+    try:
+        from src.kernel.bulk_read import reader
+        with reader() as c:
+            ph = ",".join("?" * len(_ARCHIVE_ACTIVE_TASK_STATUSES))
+            params: list = list(_ARCHIVE_ACTIVE_TASK_STATUSES)
+            sql = (f"SELECT DISTINCT issue_id FROM agent_tasks "
+                   f"WHERE status IN ({ph})")
+            if repo_key:
+                sql += " AND repo_key=?"
+                params.append(repo_key)
+            c.execute(sql, tuple(params))
+            keys = {k for k in (_normalize_active_issue_key(r[0])
+                                for r in c.fetchall() if r and r[0]) if k}
+        return True, keys
+    except Exception as e:
+        from src.kernel.db_errors import missing_schema
+        if missing_schema(e):
+            log.warning("worktree reset guard: local agent_tasks unavailable, "
+                        f"refusing archive capacity prune: {e}")
+            return False, keys
+        log.warning(f"worktree reset guard: active-issue lookup failed: {e}")
+        return False, keys
+
+
+def _archive_dir_in_use(path: str) -> bool:
+    try:
+        entries = os.listdir("/proc")
+    except Exception:
+        return True
+    target = os.path.realpath(path)
+    for name in entries:
+        if not name.isdigit():
+            continue
+        try:
+            cwd = os.path.realpath(f"/proc/{name}/cwd")
+        except Exception:
+            continue
+        if cwd == target or cwd.startswith(target.rstrip(os.sep) + os.sep):
+            return True
+    return False
+
+
+def _iter_repo_archive_issue_dirs(archive_root: str) -> list:
+    out: list = []
+    try:
+        names = os.listdir(archive_root)
+    except OSError:
+        return out
+    for name in names:
+        path = os.path.join(archive_root, name)
+        if not os.path.isdir(path):
+            continue
+        if not (name.isdigit() or name.startswith("pr_")
+                or name.startswith("pr-")):
+            continue
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError as e:
+            log.debug(f"worktree reset guard: archive dir mtime unreadable, "
+                      f"skip {path}: {e}")
+            continue
+        out.append((name, path, mtime))
+    out.sort(key=lambda t: t[2])
+    return out
+
+
+def _archive_dir_deletable(name: str, path: str, mtime_seen: float,
+                           active_keys: set) -> tuple:
+    if name in active_keys:
+        return False, "skipped_active"
+    if _archive_dir_in_use(path):
+        return False, "skipped_in_use"
+    try:
+        if os.path.getmtime(path) != mtime_seen:
+            return False, "skipped_touched"
+    except OSError:
+        return False, "skipped_touched"
+    return True, ""
+
+
+def _archive_usage_index(paths: list) -> tuple:
+    info: dict = {}
+    path_keys: dict = {p: [] for p in paths}
+    for path in paths:
+        seen: set = set()
+        for dirpath, _dirnames, filenames in os.walk(path):
+            for name in filenames:
+                full = os.path.join(dirpath, name)
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    log.debug("suppressed exception")
+                    continue
+                key = (st.st_dev, st.st_ino)
+                if key in seen:
+                    continue
+                seen.add(key)
+                rec = info.get(key)
+                if rec is None:
+                    info[key] = [st.st_size, {path}]
+                else:
+                    rec[1].add(path)
+                path_keys[path].append(key)
+    total = sum(rec[0] for rec in info.values())
+    return total, info, path_keys
+
+
+def _enforce_archive_capacity(archive_root: str, ratio: float | None = None,
+                              total_max_bytes: int | None = None,
+                              active: tuple | None = None,
+                              repo_key: str = "") -> dict:
+    stats = {"removed": 0, "bytes_freed": 0, "pruned_issues": [],
+             "limit_bytes": 0, "total_bytes": 0, "skipped": {}}
+    if not archive_root or not os.path.isdir(archive_root):
+        return stats
+    _ratio = _ARCHIVE_CAPACITY_RATIO if ratio is None else float(ratio)
+    _total_max = (_archive_total_max_mb() * 1024 * 1024
+                  if total_max_bytes is None else int(total_max_bytes))
+    limits: list = []
+    if _total_max > 0:
+        limits.append(_total_max)
+    if _ratio > 0:
+        try:
+            usage = shutil.disk_usage(archive_root)
+        except OSError as e:
+            if _total_max <= 0:
+                return stats
+            log.debug(f"worktree reset guard: archive disk_usage failed "
+                      f"{archive_root}: {e}")
+        else:
+            limits.append(int(usage.total * _ratio))
+    if not limits:
+        return stats
+    limit = min(limits)
+    stats["limit_bytes"] = limit
+    entries = _iter_repo_archive_issue_dirs(archive_root)
+    sig = _archive_entries_sig(entries)
+    now_m = time.monotonic()
+    _prune_archive_usage_cache(now_m)
+    cached = _ARCHIVE_USAGE_CACHE.get(archive_root)
+    fresh = bool(cached and cached.get("sig") == sig
+                 and (now_m - float(cached.get("ts") or 0))
+                 < _ARCHIVE_USAGE_CACHE_TTL_SEC)
+    if fresh:
+        cached_total = float(cached.get("total") or 0)
+        if cached_total <= limit * _ARCHIVE_USAGE_CACHE_SAFE_RATIO:
+            stats["total_bytes"] = cached_total
+            return stats
+    total_bytes, inode_info, path_keys = _archive_usage_index(
+        [path for _name, path, _mtime in entries])
+    stats["total_bytes"] = total_bytes
+    if total_bytes <= limit:
+        _ARCHIVE_USAGE_CACHE[archive_root] = {
+            "sig": sig, "ts": now_m, "total": total_bytes}
+        return stats
+    _ARCHIVE_USAGE_CACHE.pop(archive_root, None)
+    if active is None:
+        active = _active_issue_keys(repo_key)
+    ok, active_keys = active
+    if not ok:
+        return stats
+    floor_path = entries[-1][1] if entries else ""
+    for name, path, mtime in entries[:-1] if floor_path else entries:
+        if total_bytes <= limit:
+            break
+        deletable, reason = _archive_dir_deletable(name, path, mtime, active_keys)
+        if not deletable:
+            stats["skipped"][reason] = stats["skipped"].get(reason, 0) + 1
+            continue
+        snap_count = len(archive_snapshot_dirs(path))
+        try:
+            shutil.rmtree(path, ignore_errors=False)
+        except Exception as e:
+            log.warning(f"worktree reset guard: archive capacity rmtree failed "
+                        f"{path}: {e}")
+            stats["skipped"]["failed"] = stats["skipped"].get("failed", 0) + 1
+            continue
+        freed = 0
+        for key in path_keys.get(path, ()):
+            rec = inode_info.pop(key, None)
+            if rec is None:
+                continue
+            rec[1].discard(path)
+            if not rec[1]:
+                freed += rec[0]
+            else:
+                inode_info[key] = rec
+        stats["removed"] += 1
+        stats["bytes_freed"] += freed
+        total_bytes -= freed
+        stats["pruned_issues"].append(
+            {"issue": name, "snapshots": snap_count, "bytes": freed})
+    if stats["removed"] or stats["skipped"]:
+        pruned_desc = ", ".join(
+            f"#{p['issue']}({p['snapshots']}份,{p['bytes']}B)"
+            for p in stats["pruned_issues"])
+        log.info(f"worktree reset guard: archive total-capacity pruned "
+                 f"{stats['removed']} issue dir(s) ({stats['bytes_freed']}B, "
+                 f"{stats['total_bytes']}B > {limit}B limit) under "
+                 f"{archive_root}"
+                 + (f" pruned=[{pruned_desc}]" if pruned_desc else "")
+                 + (f" skipped={stats['skipped']}" if stats["skipped"] else ""))
+    return stats
+
+
+def enforce_archive_capacity(archive_root: str, repo_key: str = "") -> dict:
+    return _enforce_archive_capacity(archive_root, repo_key=repo_key)
+
+
+from src.domains.runtime.engine import archive_gc as _archive_gc
+
+_ARCHIVE_GC_MAX_BYTES_DEFAULT = _archive_gc.ARCHIVE_GC_MAX_BYTES_DEFAULT
+_ARCHIVE_GC_MAX_AGE_DAYS_DEFAULT = _archive_gc.ARCHIVE_GC_MAX_AGE_DAYS_DEFAULT
+_ARCHIVE_GC_MIN_AGE_DAYS = _archive_gc.ARCHIVE_GC_MIN_AGE_DAYS
+_ARCHIVE_GC_ROOT_RECORD = _archive_gc.ARCHIVE_GC_ROOT_RECORD
+ARCHIVE_GC_ROOT_RECORD = _archive_gc.ARCHIVE_GC_ROOT_RECORD
+
+
+def _env_finite_float(name: str, default: float) -> float:
+    """env 浮点值：缺失 / 非数字 / 非有限（inf、nan）一律回退默认。
+
+    非有限值必须在此拦下：`inf` 让上限恒成立（该维度静默失效），其乘算结果在
+    `int()` 处抛 OverflowError、`nan` 抛 ValueError，两者都会把异常抛进归档主流程。
+    """
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return val if math.isfinite(val) else default
+
+
+
+def _archive_keep_days_limit() -> int:
+    """年龄淘汰保留天数（GRAPE_WORKTREE_ARCHIVE_KEEP_DAYS；非法值回退默认，<=0 关闭）。"""
+    return int(_env_finite_float("GRAPE_WORKTREE_ARCHIVE_KEEP_DAYS",
+                                 _ARCHIVE_KEEP_DAYS_DEFAULT))
+
+
+
+def _archive_max_mb_limit() -> float:
+    """单工作区归档总量上限 MB（GRAPE_WORKTREE_ARCHIVE_MAX_MB；非法值回退默认，<=0 关闭）。"""
+    return _env_finite_float("GRAPE_WORKTREE_ARCHIVE_MAX_MB", _ARCHIVE_MAX_MB_DEFAULT)
+
+
+
+def _archive_bundle_commits() -> int:
+    """bundle 近提交窗口 N（GRAPE_WORKTREE_ARCHIVE_BUNDLE_COMMITS；<1/非法回退默认）。
+
+    <1（0/负数）与非法值同口径回退默认：0 不是「关闭」语义，钳到 1 会把「近 N
+    提交窗口」压成单提交窗口，恢复窗口比声明的小。
+    """
+    n = int(_env_finite_float("GRAPE_WORKTREE_ARCHIVE_BUNDLE_COMMITS",
+                             _BUNDLE_COMMITS_DEFAULT))
+    return n if n >= 1 else _BUNDLE_COMMITS_DEFAULT
+
+
+
+def _archive_bundle_max_mb() -> float:
+    """单份 bundle 体积目标 MB（GRAPE_WORKTREE_ARCHIVE_BUNDLE_MAX_MB；<=0 不检查）。"""
+    return _env_finite_float("GRAPE_WORKTREE_ARCHIVE_BUNDLE_MAX_MB",
+                             _BUNDLE_MAX_MB_DEFAULT)
+
+_REMOTE_PROBE_TIMEOUT = 60
+
+
+
+
+def _archive_gc_limits() -> tuple:
+    return _archive_gc.archive_gc_limits()
+
+
+def _dir_size_and_newest(path: str) -> tuple:
+    return _archive_gc._dir_size_and_newest(path)
+
+
+def archive_gc(archive_root: str, now: "float | None" = None) -> dict:
+    return _archive_gc.archive_gc(archive_root, now=now)
+
+
+def archive_gc_for_repo(repo_key: str, now: "float | None" = None) -> dict:
+    try:
+        return archive_gc(reset_archive_root(repo_key), now=now)
+    except Exception as e:
+        log.warning(f"worktree archive gc: repo sweep failed {repo_key}: {e}")
+        return {"removed": 0, "bytes_freed": 0, "total_bytes": 0, "protected": 0}
+
+
+def report_archive_bytes(repo_key: str, issue_num, status: str, size: int) -> None:
+    return _archive_gc.report_archive_bytes(repo_key, issue_num, status, size)
+
+
+_REMOTE_PROBE_TIMEOUT = 60
+
 
 
 def _is_reset_ignored_path(rel_path: str) -> bool:
-    """相对路径是否命中重置保全白名单（平台轻文件不触发归档）。"""
     p = (rel_path or "").strip().strip('"')
     if not p:
         return True
@@ -877,15 +1063,6 @@ def _is_reset_ignored_path(rel_path: str) -> bool:
 
 
 def _porcelain_entries_all(wt_dir: str, token: str = "") -> list | None:
-    """`git status --porcelain=v1 -z --untracked-files=all` → [(xy, path)]。
-
-    -uall 展开未跟踪目录到文件级（新增包目录要逐文件保全）；rename/copy 的原路径
-    是紧随的独立字段，需跳过——索引侧（`X`）与工作区侧（`Y`）都可能出现 R/C
-    （` R new\\0old\\0` 为未暂存 rename），两列都要判，否则后续条目错位。
-
-    执行失败 → None（调用方据此区分「工作区无改动」与「扫描本身失败」，
-    后者不可用来证明无内容可丢）。
-    """
     from src.domains.runtime.engine.repogit import _run_git
     try:
         r = _run_git(["-C", wt_dir, "status", "--porcelain=v1", "-z",
@@ -910,11 +1087,6 @@ def _porcelain_entries_all(wt_dir: str, token: str = "") -> list | None:
 
 
 def _resolve_compare_ref(wt_dir: str, token: str = "", base_branch: str = "") -> str:
-    """未推送判定的对比 ref（Spec：`@{upstream}` 优先，无 upstream 对比基线分支）。
-
-    候选链：@{upstream} → origin/<base_branch> → origin/main → origin/master →
-    本地 <base_branch>/main/master。全部不可解析 → ""（调用方走无 ref 兜底）。
-    """
     from src.domains.runtime.engine.repogit import _run_git
     candidates = ["@{upstream}"]
     if base_branch:
@@ -932,11 +1104,6 @@ def _resolve_compare_ref(wt_dir: str, token: str = "", base_branch: str = "") ->
 
 def _remote_branch_head(wt_dir: str, branch: str, token: str = "",
                         repo_key: str = "") -> tuple:
-    """远端事实：`git ls-remote --heads origin refs/heads/<branch>` → (probed, sha)。
-
-    probed=False 表示远端不可达/探测失败（无网络、无 origin、鉴权失败），调用方
-    必须回退本地 ref 链判定，不能把「探测失败」当成「分支未推送」。
-    """
     from src.domains.runtime.engine.repogit import _run_git
     if not branch:
         return False, ""
@@ -951,18 +1118,6 @@ def _remote_branch_head(wt_dir: str, branch: str, token: str = "",
 
 def _collect_unpushed(out: dict, wt_dir: str, token: str = "",
                       base_branch: str = "", repo_key: str = "") -> None:
-    """填充 out 的 unpushed_count / lost_commits / compare_ref / remote_head。
-
-    两步判定：
-    1. 本地 ref 链（零网络）：`@{upstream}`（worktree 分支由 `worktree add -b` 创建
-       时指向基线 `origin/<base>`）→ 基线 ref → `--not --remotes`。计数为 0 即
-       「相对基线无新增提交」→ 无可丢内容，直接返回；
-    2. 本地判定「疑似有未推送」→ 远端事实复核：`ls-remote --heads origin
-       refs/heads/<branch>`（平台 push 用 `HEAD:refs/heads/<branch>` 不带 `-u`，
-       upstream 仍是基线，只靠第 1 步会把「已推送且干净」误判为有未推送内容）。
-       远端 SHA==HEAD → unpushed=0；远端落后 → 以远端 SHA 为基点重算；
-       远端无该分支 / 探测失败 → 保留第 1 步的保守结论。
-    """
     from src.domains.runtime.engine.repogit import _run_git
     ref = _resolve_compare_ref(wt_dir, token=token, base_branch=base_branch)
     out["compare_ref"] = ref
@@ -970,7 +1125,6 @@ def _collect_unpushed(out: dict, wt_dir: str, token: str = "",
     cnt = _run_git(["-C", wt_dir, "rev-list", "--count"] + range_arg.split(), token=token,
                    repo_key=repo_key)
     if cnt is None or cnt.returncode != 0:
-        # 无法计数 → 保守视为有未推送内容（宁可多归档，不放过丢失）
         out["unpushed_count"] = -1
         return
     try:
@@ -988,7 +1142,7 @@ def _collect_unpushed(out: dict, wt_dir: str, token: str = "",
     probed, remote_sha = _remote_branch_head(wt_dir, out["branch"], token=token,
                                              repo_key=repo_key)
     if not (probed and remote_sha):
-        return  # 探测失败 / 远端无该分支 → 保留本地保守结论
+        return
     out["remote_head"] = remote_sha
     out["compare_ref"] = f"ls-remote:origin/{out['branch']}"
     if remote_sha == out["head"]:
@@ -1014,22 +1168,31 @@ def _collect_unpushed(out: dict, wt_dir: str, token: str = "",
         out["lost_commits"] = []
 
 
-def collect_reset_risk(wt_dir: str, token: str = "", base_branch: str = "",
-                       repo_key: str = "") -> dict:
-    """重置前置检查：未推送提交 + 白名单外的未提交/未跟踪改动。
+def _classify_porcelain_entries(entries) -> dict:
+    """把 porcelain 条目分流为 dirty/untracked 并计算计数、截断与溢出。
 
-    返回 {"risk", "dirty", "untracked", "unpushed_count", "lost_commits",
-          "compare_ref", "branch", "head", "head_missing", "remote_head",
-          "dirty_count", "untracked_count", "untracked_overflow", "scan_failed"}：
-    - 未推送：本地 ref 链优先（零网络），疑似未推送时远端 `ls-remote` 复核
-      （见 _collect_unpushed）；计数失败保守视为有风险（unpushed_count=-1）；
-    - HEAD 不可解析（unborn / git 元数据损坏）不再早退放行：仍执行
-      porcelain 扫描，按 dirty/untracked 判风险；
-    - 工作区扫描失败（index.lock/索引损坏/超时/权限异常）→ scan_failed=true
-      且一律判风险，不区分 HEAD 是否可解析（第 2 轮审查 Required#1：扫描失败
-      不能用来证明「无内容可丢」，归档侧据此拒绝删除）；
-    - dirty/untracked 为白名单外路径清单（各带上限，count 为真实总数）。
+    可重建目录（.venv/node_modules/__pycache__ 等）必须在计数与
+    ``_MAX_UNTRACKED_FILES`` 截断**之前**剔除，否则它们既占配额、又推高
+    untracked_overflow → 归档被判不完整 → 仍然拒绝重置。
     """
+    dirty, untracked, excluded = [], [], 0
+    for xy, path in entries:
+        if _is_reset_ignored_path(path):
+            continue
+        if xy == "??" and _is_snapshot_excluded(path):
+            excluded += 1
+            continue
+        (untracked if xy == "??" else dirty).append(path)
+    return {"dirty": dirty[:_MAX_DIRTY_LIST],
+            "untracked": untracked[:_MAX_UNTRACKED_FILES],
+            "dirty_count": len(dirty),
+            "untracked_count": len(untracked),
+            "untracked_overflow": max(0, len(untracked) - _MAX_UNTRACKED_FILES),
+            "untracked_excluded_count": excluded}
+
+
+def collect_reset_risk(wt_dir: str, token: str = "", base_branch: str = "",
+                       repo_key: str = "", include_unpushed: bool = True) -> dict:
     out = {"risk": False, "dirty": [], "untracked": [], "unpushed_count": 0,
            "lost_commits": [], "compare_ref": "", "branch": "", "head": "",
            "head_missing": False, "remote_head": "", "dirty_count": 0,
@@ -1050,15 +1213,12 @@ def collect_reset_risk(wt_dir: str, token: str = "", base_branch: str = "",
             name = (br.stdout or "").strip()
             out["branch"] = "" if name in ("", "HEAD") else name
 
-        if head_sha:
+        if head_sha and include_unpushed:
             _collect_unpushed(out, wt_dir, token=token, base_branch=base_branch,
                               repo_key=repo_key)
 
         entries = _porcelain_entries_all(wt_dir, token=token)
         if entries is None:
-            # 工作区扫描失败：无法证明「无内容可丢」（index.lock/索引损坏/
-            # 超时/权限异常）→ 一律判风险并标记 scan_failed，不区分 HEAD 是否
-            # 可解析（第 2 轮审查 Required#1：HEAD 可解析时曾直接放行=fail-open）
             out["risk"] = True
             out["scan_failed"] = True
             return out
@@ -1068,10 +1228,6 @@ def collect_reset_risk(wt_dir: str, token: str = "", base_branch: str = "",
             if _is_reset_ignored_path(path):
                 continue
             if xy == "??" and _is_snapshot_excluded(path):
-                # QA F1：可重建目录（.venv/node_modules/__pycache__ 等）必须在
-                # 计数与 _MAX_UNTRACKED_FILES 截断**之前**剔除，否则它们既占 2000
-                # 配额、又推高 untracked_overflow → 归档被判不完整 → 仍然拒绝重置
-                # （2026-11-24 事故在 node_modules 仓库上会原样复发）。
                 excluded_untracked += 1
                 continue
             (untracked if xy == "??" else dirty).append(path)
@@ -1081,38 +1237,227 @@ def collect_reset_risk(wt_dir: str, token: str = "", base_branch: str = "",
         out["dirty"] = dirty[:_MAX_DIRTY_LIST]
         out["untracked"] = untracked[:_MAX_UNTRACKED_FILES]
         out["untracked_overflow"] = max(0, len(untracked) - _MAX_UNTRACKED_FILES)
+        out.update(_classify_porcelain_entries(entries))
         out["risk"] = bool(out["dirty"] or out["untracked"]
                            or out["untracked_overflow"]
                            or out["unpushed_count"] != 0)
         return out
     except Exception as e:
-        # 守卫自身异常 → 视为有风险且无法枚举内容（scan_failed），
-        # 归档侧据此拒绝删除（宁可残留，不可丢改动）
         log.warning(f"worktree reset guard: risk collect failed {wt_dir}: {e}")
         out["risk"] = True
         out["scan_failed"] = True
         return out
 
 
+def _worktree_dedupe_state(wt_dir: str, token: str = "") -> dict | None:
+    """当前工作区去重指纹：HEAD + dirty/untracked 清单 + 内容摘要。
+
+    归档去重不能只看任务/工作区：同一任务在工作区再次产生提交或未提交改动时，
+    复用旧快照会让清理删掉新内容。扫描失败或摘要不可读返回 None（调用方不复用）。
+    """
+    from src.domains.runtime.engine.repogit import _run_git
+
+    try:
+        head = _run_git(["-C", wt_dir, "rev-parse", "HEAD"], token=token)
+        head_sha = ((head.stdout or "").strip()
+                    if head is not None and head.returncode == 0 else "")
+        entries = _porcelain_entries_all(wt_dir, token=token)
+        if entries is None:
+            return None
+        cls = _classify_porcelain_entries(entries)
+        dirty, untracked = cls["dirty"], cls["untracked"]
+        overflow, excluded = cls["untracked_overflow"], cls["untracked_excluded_count"]
+        h = hashlib.sha256()
+        h.update(f"head={head_sha}\n".encode())
+        h.update(json.dumps(dirty, ensure_ascii=False).encode())
+        h.update(json.dumps(untracked, ensure_ascii=False).encode())
+        h.update(f"excluded={excluded}\noverflow={overflow}\n".encode())
+        diff = _run_git(["-C", wt_dir, "diff", "HEAD", "--binary"], token=token)
+        if diff is not None and diff.returncode == 0:
+            h.update((diff.stdout or "").encode("utf-8", "replace"))
+        for rel in untracked:
+            p = os.path.join(wt_dir, rel)
+            try:
+                with open(p, "rb") as f:
+                    h.update(f"{rel}:".encode())
+                    h.update(f.read(_MAX_UNTRACKED_FILE_BYTES + 1))
+            except OSError:
+                h.update(f"{rel}:missing".encode())
+        return {"head": head_sha, "dirty": dirty, "untracked": untracked,
+                "untracked_overflow": overflow,
+                "untracked_excluded_count": excluded, "digest": h.hexdigest()}
+    except Exception as e:  # noqa: BLE001 - 去重探测失败退回正常归档
+        log.warning(f"worktree reset guard: dedupe state failed {wt_dir}: {e}")
+        return None
+
+
 def reset_archive_root(repo_key: str) -> str:
-    """归档根目录：workspace repo 目录下 .grape/archive（worktree 删除路径之外）。"""
     from src.kernel.repo_key import workspace_repo_dir
     return os.path.join(workspace_repo_dir(repo_key), *RESET_ARCHIVE_DIRNAME.split("/"))
 
 
 def reset_record_path(repo_key: str, issue_num, agent_type: str) -> str:
-    """机器可读最新记录：{archive}/{issue}/{agent}-reset.json（原子覆盖写）。"""
     return os.path.join(reset_archive_root(repo_key), str(issue_num or "0"),
                        f"{agent_type or 'agent'}-reset.json")
 
 
-def _ensure_private_dir(path: str) -> None:
-    """归档树目录 0700（含凭据类未跟踪文件时，同机其它任务不可读）。
+TRIGGER_SUCCESSOR_SESSION_TERMINAL = "successor_session_terminal"
+TRIGGER_CHILD_PROCESS_EXIT = "child_process_exit"
+TRIGGER_LEASE_EXPIRY = "lease_expiry"
+TRIGGER_PATROL_TTL = "patrol_ttl"
 
-    新建的每一级（.grape / archive / {issue} / 叶子）都收紧 0700，不再只对
-    叶子目录 chmod（第 2 轮审查建议项：父目录按 umask 0755 会暴露归档清单
-    元数据）；已存在的目录不回写（不动仓库工作区等外部属主目录）。
+_DEFERRED_RECORD_SUFFIX = "-reset-deferred.json"
+
+
+def deferred_reset_record_path(repo_key: str, issue_num, agent_type: str,
+                               pr_number="") -> str:
+    from src.kernel.pr_scope import normalize_pr_number
+    pr = normalize_pr_number(pr_number)
+    name = (f"{agent_type or 'agent'}-pr-{pr}-reset-deferred.json"
+            if pr else f"{agent_type or 'agent'}-reset-deferred.json")
+    return os.path.join(reset_archive_root(repo_key), str(issue_num or "0"), name)
+
+
+def record_deferred_reset(worktree: str, repo_key: str, issue_num, agent_type: str,
+                          *, reason: str, active_sessions, pr_number="",
+                          task_id: str = "",
+                          trigger: str = TRIGGER_SUCCESSOR_SESSION_TERMINAL,
+                          archive: "dict | None" = None) -> dict:
+    """登记一次因活跃会话而推迟的 worktree 重置（机器可读、可追溯）。
+
+    Issue #6508：终态清理命中同工位在飞任务/有效租约时保留现场，只登记「推迟」事实。
+    真正的重置由触发者终态清理或巡检 TTL 兜底执行，因此记录给出确定的触发口径，
+    不另建重置队列。
+
+    `scheduled_reset_trigger` 是触发口径（谁将执行重置）；`deferred_until` 只承载
+    可观测上界——触发口径为租约到期时取租约到期 ISO 时间，否则为 null。
     """
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc)
+    rec = {
+        "reset_deferred": True,
+        "worktree_reset": False,
+        "issue_number": str(issue_num or ""),
+        "agent": agent_type or "",
+        "worktree": worktree,
+        "pr_number": str(pr_number or ""),
+        "reason": reason or "task_terminal",
+        "active_sessions": sorted(str(s) for s in (active_sessions or [])),
+        "deferred_at": now.isoformat(),
+        "scheduled_reset_trigger": trigger or TRIGGER_PATROL_TTL,
+        "deferred_until": None,
+        "task_id": task_id or "",
+    }
+    if archive:
+        rec["archive_ok"] = bool(archive.get("ok"))
+        rec["archive_dir"] = str(archive.get("archive_dir") or "")
+        rec["bundle_path"] = str(archive.get("bundle_path") or "")
+        rec["archive_error"] = str(archive.get("error") or "")
+        if archive.get("deduplicated"):
+            rec["archive_deduplicated"] = True
+    if rec["scheduled_reset_trigger"] == TRIGGER_LEASE_EXPIRY:
+        try:
+            from src.domains.runtime.engine.repogit import _read_workspace_lease
+            lease = _read_workspace_lease(worktree) or {}
+            expires = float(lease.get("expires_at") or 0)
+            if expires > now.timestamp():
+                rec["deferred_until"] = datetime.fromtimestamp(
+                    expires, timezone.utc).isoformat()
+        except Exception as e:
+            log.debug(f"worktree reset guard: deferred lease probe skipped {worktree}: {e}")
+    path = deferred_reset_record_path(repo_key, issue_num, agent_type,
+                                      pr_number=pr_number)
+    rec["ok"] = _atomic_json_write(path, rec)
+    rec["record_path"] = path
+    return rec
+
+
+def clear_deferred_reset_record(repo_key: str, issue_num, agent_type: str,
+                                pr_number="") -> bool:
+    path = deferred_reset_record_path(repo_key, issue_num, agent_type,
+                                      pr_number=pr_number)
+    try:
+        if os.path.isfile(path):
+            os.remove(path)
+            return True
+    except Exception as e:
+        log.warning(f"worktree reset guard: deferred record clear failed {path}: {e}")
+    return False
+
+
+def clear_deferred_reset_for_workdir(path: str, workspace_dir: str = "") -> bool:
+    rk, num, ag = parse_issue_workdir(path, workspace_dir=workspace_dir)
+    if not (rk and num and ag):
+        return False
+    return clear_deferred_reset_record(
+        rk, num, ag, pr_number=parse_workdir_pr(path, workspace_dir=workspace_dir))
+
+
+def clear_deferred_reset_records_for_issue(repo_key: str, issue_num) -> int:
+    issue_dir = os.path.join(reset_archive_root(repo_key), str(issue_num or "0"))
+    try:
+        names = os.listdir(issue_dir)
+    except Exception:
+        return 0
+    removed = 0
+    for name in names:
+        if not name.endswith(_DEFERRED_RECORD_SUFFIX):
+            continue
+        try:
+            os.remove(os.path.join(issue_dir, name))
+            removed += 1
+        except Exception as e:
+            log.warning(f"worktree reset guard: deferred record clear failed "
+                        f"{os.path.join(issue_dir, name)}: {e}")
+    return removed
+
+
+def issue_archive_dirs(repo_key: str, issue_num, agent_type: str = "") -> list:
+    issue_dir = os.path.join(reset_archive_root(repo_key), str(issue_num or "0"))
+    out = []
+    for archive_dir in archive_snapshot_dirs(issue_dir):
+        try:
+            with open(os.path.join(archive_dir, MANIFEST_NAME),
+                      "r", encoding="utf-8") as f:
+                manifest = json.load(f)
+        except Exception:
+            log.debug("suppressed exception")
+            continue
+        if agent_type and str(manifest.get("agent") or "") != agent_type:
+            continue
+        out.append(archive_dir)
+    return out
+
+
+def clear_issue_archives(repo_key: str, issue_num, agent_type: str = "",
+                         only=None) -> int:
+    targets = list(only) if only is not None else issue_archive_dirs(
+        repo_key, issue_num, agent_type)
+    removed = 0
+    for archive_dir in targets:
+        try:
+            shutil.rmtree(archive_dir)
+            removed += 1
+        except Exception as e:
+            log.warning(f"worktree reset guard: archive clear failed "
+                        f"{archive_dir}: {e}")
+    if removed and agent_type:
+        record_path = reset_record_path(repo_key, issue_num, agent_type)
+        record = load_reset_record(repo_key, issue_num, agent_type)
+        if record and str(record.get("archive_dir") or "") in set(targets):
+            try:
+                os.remove(record_path)
+            except Exception as e:
+                log.warning(f"worktree reset guard: stale record clear failed "
+                            f"{record_path}: {e}")
+    if removed:
+        log.warning(f"worktree reset guard: cleared {removed} archived "
+                    f"snapshot(s) repo={repo_key} issue={issue_num} "
+                    f"agent={agent_type or '*'}")
+    return removed
+
+
+def _ensure_private_dir(path: str) -> None:
     full = os.path.abspath(path)
     missing, cur = [], full
     while cur and not os.path.isdir(cur):
@@ -1126,19 +1471,17 @@ def _ensure_private_dir(path: str) -> None:
         try:
             os.chmod(d, 0o700)
         except Exception:
-            pass
+            log.debug("suppressed exception")
 
 
 def _chmod_private(path: str) -> None:
-    """归档产物 0600（best effort；权限位失败不影响保全语义）。"""
     try:
         os.chmod(path, 0o600)
     except Exception:
-        pass
+        log.debug("suppressed exception")
 
 
 def _atomic_json_write(path: str, data: dict) -> bool:
-    """原子写 JSON（tmp + rename；借用 checkpoint 的防半截策略），产物 0600。"""
     try:
         _ensure_private_dir(os.path.dirname(path))
         tmp = path + ".tmp"
@@ -1152,18 +1495,11 @@ def _atomic_json_write(path: str, data: dict) -> bool:
         return False
 
 
-def archive_snapshot_dirs(issue_archive_dir: str) -> list:
-    """本 issue 归档目录下的时间戳快照目录（绝对路径，字典序 = 旧→新）。
-
-    只认 ``_SNAPSHOT_NAME_RE`` 命中的目录名：bundle/patch/manifest 文件、运维手工
-    放在同层的目录一律不在其列。**所有**归档回收方（本模块的份数保留、sweeper 的
-    字节上限）都必须用这个函数取快照集合，不得把 ``os.listdir`` 的任意子目录当快照
-    删除（Issue #4374 QA Required-1：否则会删掉非快照内容）。
-    """
+def _archive_dirs_matching(issue_archive_dir: str, pattern) -> list:
     try:
         names = sorted(
             d for d in os.listdir(issue_archive_dir)
-            if _SNAPSHOT_NAME_RE.match(d)
+            if pattern.match(d)
             and os.path.isdir(os.path.join(issue_archive_dir, d))
         )
     except Exception:
@@ -1171,44 +1507,332 @@ def archive_snapshot_dirs(issue_archive_dir: str) -> list:
     return [os.path.join(issue_archive_dir, n) for n in names]
 
 
-def _prune_archive_snapshots(issue_archive_dir: str) -> int:
-    """按时间戳目录名保留最新 N 份快照，返回删除份数（best-effort，不影响归档结论）。
+def _prune_paths_keep_newest(paths: list, keep: int, *, issue_archive_dir: str,
+                             label: str, ignore_errors: bool) -> int:
+    removed = 0
+    for path in paths[:-keep]:
+        try:
+            shutil.rmtree(path, ignore_errors=ignore_errors)
+            removed += 1
+        except Exception as e:
+            log.warning(f"{label}: prune snapshot failed {path}: {e}")
+    if removed:
+        log.info(f"{label}: pruned {removed} old snapshot(s) under "
+                 f"{issue_archive_dir} (keep={keep})")
+    return removed
 
-    保留口径唯一来源 = ``GRAPE_WORKTREE_ARCHIVE_KEEP``（``_archive_keep_limit()``）；
-    sweeper 复用本函数做份数保留，不得另立 ``SWEEPER_*KEEP`` 开关（同一策略两个 env
-    会分叉）。快照目录名形如 ``20261124T045905Z-1b625ca2``，字典序即时间序；只处理
-    本 issue 归档目录下一层，不动 bundle/patch/manifest 文件与其它目录。
+
+def archive_snapshot_dirs(issue_archive_dir: str) -> list:
+    return _archive_dirs_matching(issue_archive_dir, _SNAPSHOT_NAME_RE)
+
+
+def _prune_archive_snapshots(issue_archive_dir: str) -> int:
+    return _prune_paths_keep_newest(
+        archive_snapshot_dirs(issue_archive_dir), _archive_keep_limit(),
+        issue_archive_dir=issue_archive_dir, label="worktree reset guard",
+        ignore_errors=True)
+
+def path_size_bytes(path: str) -> int:
+    try:
+        if os.path.isfile(path):
+            return os.path.getsize(path)
+    except OSError:
+        return 0
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(path):
+        for name in filenames:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, name))
+            except OSError:
+                log.debug("suppressed exception")
+                continue
+    return total
+
+
+def _prune_archive_snapshots_stats(issue_archive_dir: str) -> dict:
+    """per-issue 快照淘汰的带体积版本（Issue #5263：sweeper 需回传 per_issue_bytes）。
+
+    返回 ``{"dirs": 删除份数, "bytes": 回收字节数, "failed": 失败数}``。
     """
     snapshots = archive_snapshot_dirs(issue_archive_dir)
     keep = _archive_keep_limit()
-    removed = 0
+    stats = {"dirs": 0, "bytes": 0, "failed": 0}
     for path in snapshots[:-keep]:
+        size = path_size_bytes(path)
         try:
             shutil.rmtree(path, ignore_errors=True)
-            removed += 1
-        except Exception as e:  # noqa: BLE001 - 清理失败不影响归档主流程
+            stats["dirs"] += 1
+            stats["bytes"] += size
+        except Exception as e:
+            stats["failed"] += 1
             log.warning(f"worktree reset guard: prune snapshot failed {path}: {e}")
+    if stats["dirs"]:
+        log.info(f"worktree reset guard: pruned {stats['dirs']} old snapshot(s) "
+                 f"({stats['bytes']}B) under {issue_archive_dir} (keep={keep})")
+    return stats
+
+
+def _snapshot_dir_age_days(dirname: str) -> float | None:
+    """快照目录名 <ts>-<hash> 的时间戳距今天数（解析不出返回 None，该目录不动）。
+
+    年龄只认目录名（生成侧写入）：拷贝/恢复后 mtime 不可信（#5162 Spec 决策）。
+    """
+    from datetime import datetime, timezone
+    try:
+        raw = str(dirname or "").split("-", 1)[0]
+        dt = datetime.strptime(raw, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - dt).total_seconds() / 86400.0
+    except ValueError:
+        return None
+
+
+def _dir_size_bytes(path: str) -> int:
+    """目录字节量（快照体积口径；只统计文件，异常条目跳过）。"""
+    return path_size_bytes(path)
+
+
+def _issue_record_files(issue_dir: str) -> list:
+    """issue 归档目录下的机器可读重置记录（{agent}-reset.json）路径清单。"""
+    try:
+        return [os.path.join(issue_dir, n) for n in os.listdir(issue_dir)
+                if n.endswith("-reset.json")
+                and os.path.isfile(os.path.join(issue_dir, n))]
+    except OSError:
+        return []
+
+
+def _load_json_dict(path: str) -> dict | None:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _path_inside(path: str, directory: str) -> bool:
+    """path 是否指向 directory 目录内（或等于）。"""
+    try:
+        av, ad = os.path.abspath(str(path or "")), os.path.abspath(directory)
+        return av == ad or av.startswith(ad + os.sep)
+    except Exception:
+        return False
+
+
+_RECORD_SNAPSHOT_REF_KEYS = ("bundle_path", "auto_restored_bundle", "dirty_patch")
+
+
+def _record_snapshot_ref_keys(record: dict, snapshot_dir: str) -> list:
+    """record 中指向该快照目录内的路径字段（_RECORD_SNAPSHOT_REF_KEYS 命中者）。"""
+    return [k for k in _RECORD_SNAPSHOT_REF_KEYS
+            if _path_inside(record.get(k) or "", snapshot_dir)]
+
+
+def _referenced_fields(issue_dir: str, snapshot_dir: str) -> set:
+    """所有「未消费」reset 记录（consumed_at 空）指向该快照的路径字段集合。
+
+    已消费记录的告知已送达，引用允许删除后统一重指向/清理。
+    """
+    keys = set()
+    for rp in _issue_record_files(issue_dir):
+        rec = _load_json_dict(rp)
+        if not rec or rec.get("consumed_at"):
+            continue
+        keys.update(_record_snapshot_ref_keys(rec, snapshot_dir))
+    return keys
+
+
+_RECORD_REF_FILES = {
+    "bundle_path": BUNDLE_NAME,
+    "auto_restored_bundle": BUNDLE_NAME,
+    "dirty_patch": DIRTY_PATCH_NAME,
+}
+
+
+def _latest_survivor_file(survivors: list, name: str) -> str:
+    """幸存快照中「最新且确实含该文件」的路径；无则 ""。
+
+    不能只取最新幸存目录：最新一份可能是 patch_only（无 bundle），把
+    bundle_path 指过去 = 清空仍有可用旧 bundle 的记录（recovery 引导回退）。
+    """
+    for d in reversed(survivors):
+        cand = os.path.join(d, name)
+        if os.path.isfile(cand):
+            return cand
+    return ""
+
+
+def _refs_recoverable_from(survivors: list, keys) -> bool:
+    """被引用的字段是否都能在幸存快照里找到同名文件（供重指向）。
+
+    auto_restored_bundle 是历史恢复事实、重指向时一律清空，不需要幸存者。
+    """
+    for key in keys:
+        if key == "auto_restored_bundle":
+            continue
+        if not _latest_survivor_file(survivors, _RECORD_REF_FILES[key]):
+            return False
+    return True
+
+
+def repoint_issue_records(issue_dir: str, deleted: set) -> None:
+    """记录重指向：引用已删快照的记录改指最新幸存同类型文件（无幸存则清空）。
+
+    Spec 验收：manifest/记录不得引用已删快照；有幸存者重指向保证 recovery
+    引导语义不回退（同一 issue 归档内最新可用快照）。各字段按自身类型取
+    「最新含该文件的幸存快照」（bundle → worktree.bundle，dirty_patch →
+    dirty.patch），互不串指；auto_restored_bundle 承载历史恢复事实，一律清空。
+    recovery 提示随实际可恢复的内容生成（bundle 优先，patch_only 给补丁指引）。
+    失败仅告警（重指向是 best-effort，不回滚已完成的淘汰）。
+
+    所有「删快照」的调用方都必须走这里（本模块三层淘汰、sweeper 全局字节档），
+    否则 *-reset.json 会残留已删路径。
+    """
+    survivors = archive_snapshot_dirs(issue_dir)
+    bundle_target = _latest_survivor_file(survivors, BUNDLE_NAME)
+    patch_target = _latest_survivor_file(survivors, DIRTY_PATCH_NAME)
+    for rp in _issue_record_files(issue_dir):
+        rec = _load_json_dict(rp)
+        if not rec:
+            continue
+        changed = False
+        for snap in deleted:
+            for key in _record_snapshot_ref_keys(rec, snap):
+                if key == "bundle_path":
+                    rec[key] = bundle_target
+                elif key == "dirty_patch":
+                    rec[key] = patch_target
+                else:
+                    rec[key] = ""
+                changed = True
+        if not changed:
+            continue
+        if rec.get("bundle_path"):
+            rec["recovery"] = (f"git fetch {rec['bundle_path']} "
+                               f"&& git reset --hard FETCH_HEAD")
+        elif rec.get("dirty_patch"):
+            rec["recovery"] = f"git apply {rec['dirty_patch']}"
+        else:
+            rec["recovery"] = ""
+        if not _atomic_json_write(rp, rec):
+            log.warning(f"worktree reset guard: record repoint failed {rp}")
+
+
+def prune_archive_retention(archive_root: str) -> int:
+    """归档三层淘汰（canonical，Issue #5162）：年龄 → 单工作区总量 → per-issue 份数。
+
+    - 只扫 ``<archive_root>/*/*/`` 两层、幂等、单次扫描量有界（不读 bundle 内容，
+      体积按文件字节量 walk 汇总）；
+    - 年龄按目录名 <ts>-<hash> 解析（不依赖 mtime）；被未消费记录引用、且幸存
+      快照里找不到该字段承载文件的快照跳过（唯一副本保护，按字段判定）；
+    - 总量超限最旧优先删；每 issue「最新且确有内容」的一份是未推送内容的唯一
+      副本，永不回收（对齐 sweeper #4374 的 per-issue floor 语义）；
+    - 份数保留复用 canonical ``_prune_archive_snapshots``（KEEP env 唯一来源）；
+    - 删除后对受影响 issue 的 *-reset.json 记录重指向，保证不引用已删快照。
+
+    调用时机（Spec「每次重置落新快照前后」）：归档 impl 落新快照前（必须先于
+    建 archive_dir，否则在建空目录会占住 floor）、``archive_worktree_before_reset``
+    收口（失败残档丢弃后）；守护清理（``cleanup._prune_bundle_retention``）按
+    archive root 复用本函数。
+    返回删除份数（best-effort，任何失败只告警不影响归档/重置结论）。
+    """
+    if not archive_root or not os.path.isdir(archive_root):
+        return 0
+    try:
+        issue_dirs = sorted(
+            os.path.join(archive_root, n) for n in os.listdir(archive_root)
+            if os.path.isdir(os.path.join(archive_root, n)))
+    except OSError:
+        return 0
+    snaps = {d: archive_snapshot_dirs(d) for d in issue_dirs}
+    deleted: dict = {d: set() for d in issue_dirs}
+    removed = 0
+
+    def _delete(issue_dir: str, path: str) -> bool:
+        nonlocal removed
+        try:
+            shutil.rmtree(path)
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            log.warning(f"worktree reset guard: retention remove failed {path}: {e}")
+            return False
+        deleted[issue_dir].add(os.path.abspath(path))
+        removed += 1
+        return True
+
+    keep_days = _archive_keep_days_limit()
+    if keep_days > 0:
+        for issue_dir, lst in snaps.items():
+            stale = [p for p in lst
+                     if (age := _snapshot_dir_age_days(os.path.basename(p)))
+                     is not None and age > keep_days]
+            if not stale:
+                continue
+            survivors = [p for p in lst if p not in stale]
+            for p in stale:
+                refs = _referenced_fields(issue_dir, p)
+                if refs and not _refs_recoverable_from(survivors, refs):
+                    continue
+                _delete(issue_dir, p)
+
+    max_bytes = int(_archive_max_mb_limit() * 1024 * 1024)
+    if max_bytes > 0:
+        remaining = {d: [p for p in lst if os.path.abspath(p) not in deleted[d]]
+                     for d, lst in snaps.items()}
+        newest = {}
+        for d, lst2 in remaining.items():
+            for p in reversed(lst2):
+                if _dir_size_bytes(p):
+                    newest[d] = p
+                    break
+        flat = sorted((p for lst2 in remaining.values() for p in lst2),
+                      key=lambda p: os.path.basename(p))
+        total = sum(_dir_size_bytes(p) for p in flat)
+        floor_hit = False
+        for p in flat:
+            if total <= max_bytes:
+                break
+            if p == newest.get(os.path.dirname(p)):
+                floor_hit = True
+                continue
+            size = _dir_size_bytes(p)
+            if _delete(os.path.dirname(p), p):
+                total -= size
+        if total > max_bytes and floor_hit:
+            log.info(f"worktree reset guard: archive retention stops at per-issue "
+                     f"floor: {total}B > {max_bytes}B under {archive_root}")
+
+    for issue_dir in issue_dirs:
+        before = {os.path.abspath(p) for p in snaps[issue_dir]
+                  if os.path.abspath(p) not in deleted[issue_dir]}
+        try:
+            _prune_archive_snapshots(issue_dir)
+        except Exception as e:
+            log.warning(f"worktree reset guard: keep prune failed {issue_dir}: {e}")
+            continue
+        after = {os.path.abspath(p) for p in archive_snapshot_dirs(issue_dir)}
+        gone = before - after
+        deleted[issue_dir] |= gone
+        removed += len(gone)
+
+    for issue_dir, delset in deleted.items():
+        if not delset:
+            continue
+        try:
+            repoint_issue_records(issue_dir, delset)
+        except Exception as e:
+            log.warning(f"worktree reset guard: repoint records failed {issue_dir}: {e}")
+
     if removed:
-        log.info(f"worktree reset guard: pruned {removed} old snapshot(s) under "
-                 f"{issue_archive_dir} (keep={keep})")
+        log.info(f"worktree reset guard: archive retention removed {removed} "
+                  f"snapshot(s) under {archive_root} (days={keep_days}, "
+                  f"max_mb={_archive_max_mb_limit()}, keep={_archive_keep_limit()})")
     return removed
 
 
 def _snapshot_untracked(wt_dir: str, archive_dir: str, untracked: list,
                         overflow: int = 0) -> tuple:
-    """未跟踪文件内容快照（bundle 只含已提交对象，新增文件必须逐个拷贝）。
-
-    bundle/补丁都保不住未跟踪文件，因此「跳过」= 内容无法保全：单文件超过
-    _MAX_UNTRACKED_FILE_BYTES、文件数超 _MAX_UNTRACKED_FILES（overflow）、
-    非法类型、copy 抛异常，全部计入 skipped（reason + path），由调用方置
-    ok=False 拒绝删除（AC-a：归档成功才放行）。
-
-    返回 (copied, skipped)；skipped 元素形如
-    {"path": "<rel>", "reason": "too_large|not_regular_file|copy_error|file_count_cap"}。
-
-    第三返回值 excluded = 命中可重建大目录（.venv/node_modules/__pycache__ 等）被
-    有意跳过的路径，仅作记录，**不**影响 archive_complete（见 _SNAPSHOT_EXCLUDE_DIRS）。
-    """
     copied, skipped, excluded = [], [], []
     dst_root = os.path.join(archive_dir, UNTRACKED_SNAPSHOT_DIR)
     if overflow > 0:
@@ -1216,7 +1840,6 @@ def _snapshot_untracked(wt_dir: str, archive_dir: str, untracked: list,
                         "skipped_count": int(overflow)})
     for rel in untracked[:_MAX_UNTRACKED_FILES]:
         if _is_snapshot_excluded(rel):
-            # 可重建目录/产物：不进快照也不计入「不完整」，避免把 venv 拷进归档
             excluded.append(rel)
             continue
         src = os.path.join(wt_dir, rel)
@@ -1244,11 +1867,6 @@ def _snapshot_untracked(wt_dir: str, archive_dir: str, untracked: list,
 
 
 def _snapshot_platform_assets(wt_dir: str, archive_dir: str) -> tuple:
-    """Issue #5044：快照 `.skills` 等被 .gitignore 忽略的平台物化目录。
-
-    返回 (entries, error)：entries=[{"name","files"}]；error 非空 = 快照不完整，
-    调用方必须置 ok=False 拒绝删除（宁可残留，不可丢 .skills 与未跟踪改动）。
-    """
     names = [d for d in PLATFORM_MATERIALIZED_DIRS
              if os.path.isdir(os.path.join(wt_dir, d))]
     if not names:
@@ -1260,8 +1878,6 @@ def _snapshot_platform_assets(wt_dir: str, archive_dir: str) -> tuple:
         for name in names:
             src = os.path.join(wt_dir, name)
             dst = os.path.join(dst_root, name)
-            # symlinks=True：保留链接本身而不跟随，避免把工作区外内容拷入归档
-            # （与 repogit.archive_workspace_platform_assets 同一策略）
             shutil.copytree(src, dst, symlinks=True)
             count = sum(len(files) for _r, _d, files in os.walk(dst))
             entries.append({"name": name, "files": count})
@@ -1273,13 +1889,6 @@ def _snapshot_platform_assets(wt_dir: str, archive_dir: str) -> tuple:
 
 def _archive_base_identity(wt_dir: str, base_branch: str = "",
                            token: str = "") -> tuple:
-    """归档时刻的基线身份 (分支名, ref, tip)。
-
-    归档入口未必知道基线名（任务终态清理只拿到 repo/issue），因此按工作区自身的
-    证据解析：显式传入的基线名 → 当前分支的上游 ref → origin/HEAD → origin/main、
-    origin/master。全部不可解析时返回空三元组，记录里不写 base_tip（恢复侧按
-    「无指纹」处理）。
-    """
     from src.domains.runtime.engine.repogit import _run_git
     cands = []
     if base_branch:
@@ -1308,16 +1917,46 @@ def _archive_base_identity(wt_dir: str, base_branch: str = "",
     return "", "", ""
 
 
+def _reset_recovery(record: dict) -> str:
+    """按记录实际存在的归档物给出恢复命令；无归档物返回空串。"""
+    bundle = str(record.get("bundle_path") or "")
+    if bundle:
+        return f"git fetch {bundle} && git reset --hard FETCH_HEAD"
+    patch = str(record.get("dirty_patch") or "")
+    if patch:
+        return f"git apply --3way {patch}"
+    if record.get("untracked_snapshot"):
+        return (f"cp -a {record.get('archive_dir') or '?'}/untracked/."
+                f" {record.get('worktree_dir') or '<worktree>'}/")
+    return ""
+
+
 def _build_reset_record(risk: dict, repo_key: str, issue_num, agent_type: str,
                         bundle_path: str, dirty_patch: str,
                         snap_files: list, snap_skipped: list, archived_at: str,
                         reason: str, task_id: str,
-                        snap_excluded: "list | None" = None) -> dict:
+                        snap_excluded: "list | None" = None,
+                        bundle_info: "dict | None" = None,
+                        archive_dir: str = "",
+                        bundle_mode: str = "", bundle_commits: int = 0,
+                        bundle_base: str = "",
+                        worktree: str = "") -> dict:
     """归档 manifest / 机器可读记录（同一份内容，落两处）。"""
     try:
         bundle_size = os.path.getsize(bundle_path) if bundle_path else 0
     except Exception:
         bundle_size = 0
+    binfo = dict(bundle_info or {})
+    binfo.setdefault("status", "created" if bundle_path else "skipped")
+    binfo.setdefault("mode", bundle_mode or "incremental")
+    binfo["bytes"] = binfo.get("bytes") or bundle_size
+    bundle_created = bool(bundle_path)
+    bundle_scope = str(bundle_mode or binfo.get("mode") or "")
+    if bundle_mode == "patch_only" or not bundle_path:
+        recovery = ("patch-only snapshot (no commit bundle): restore dirty.patch "
+                    "and the untracked/ snapshot on a fresh baseline")
+    else:
+        recovery = f"git fetch {bundle_path} && git reset --hard FETCH_HEAD"
     return {
         "worktree_reset": True,
         "archive_complete": not snap_skipped,
@@ -1329,14 +1968,22 @@ def _build_reset_record(risk: dict, repo_key: str, issue_num, agent_type: str,
         "untracked_skipped": snap_skipped,
         "untracked_excluded": list(snap_excluded or []),
         "untracked_overflow": risk.get("untracked_overflow", 0),
+        "bundle": binfo,
         "bundle_path": bundle_path,
+        "bundle_created": bundle_created,
+        "bundle_scope": bundle_scope if bundle_created else "",
         "bundle_size": bundle_size,
+        "bundle_mode": bundle_mode,
+        "bundle_commits": bundle_commits,
+        "bundle_base": bundle_base,
+        "archive_dir": archive_dir,
         "dirty_patch": dirty_patch,
         "archived_at": archived_at,
         "reset_reason": reason or "reset",
         "repo_key": repo_key,
         "issue_number": str(issue_num or ""),
         "agent": agent_type or "",
+        "worktree": os.path.abspath(worktree) if worktree else "",
         "branch": risk["branch"],
         "head": risk["head"],
         "head_missing": bool(risk.get("head_missing")),
@@ -1344,31 +1991,164 @@ def _build_reset_record(risk: dict, repo_key: str, issue_num, agent_type: str,
         "remote_head": risk.get("remote_head", ""),
         "task_id": task_id or "",
         "worker": os.environ.get("HOSTNAME", ""),
-        "recovery": f"git fetch {bundle_path} && git reset --hard FETCH_HEAD",
+        "recovery": recovery,
     }
+
+
+def _record_bundle_archive_notice(repo_key: str, issue_num, agent_type: str,
+                                  task_id: str, archive_dir: str,
+                                  bundle_created: bool, bundle_path: str,
+                                  unpushed_count: int, dirty_count: int,
+                                  untracked_count: int) -> None:
+    if not repo_key or not str(issue_num or "").strip():
+        return
+    if not bundle_created and max(int(unpushed_count or 0),
+                                  int(dirty_count or 0),
+                                  int(untracked_count or 0)) <= 0:
+        return
+    path = bundle_path if bundle_created else archive_dir
+    artifact = "worktree.bundle" if bundle_created else "worktree.archive"
+    label = "bundle" if bundle_created else "changes"
+    try:
+        from src.domains.runtime.event_store import append_event
+        append_event(
+            repo_key=repo_key, event_type="workspace_archive",
+            title=f"worktree archive {label}: issue #{issue_num} {agent_type or ''}".strip(),
+            issue_id=f"#{str(issue_num).lstrip('#')}",
+            agent_type=agent_type or "", source="runtime",
+            summary=(f"worktree archived: unpushed={int(unpushed_count or 0)} "
+                     f"dirty={int(dirty_count or 0)} "
+                     f"untracked={int(untracked_count or 0)} path={path}"),
+            payload={"archive_path": path, "archive_dir": archive_dir,
+                     "artifact": artifact, "bundle_created": bool(bundle_created),
+                     "snapshot_id": os.path.basename(archive_dir),
+                     "unpushed_count": int(unpushed_count or 0),
+                     "dirty_count": int(dirty_count or 0),
+                     "untracked_count": int(untracked_count or 0),
+                     "task_id": str(task_id or ""),
+                     "agent_type": agent_type or ""},
+            idempotency_key=(f"workspace-archive:{repo_key}:"
+                             f"{str(issue_num).lstrip('#')}:{agent_type or ''}:"
+                             f"{task_id or '-'}:{path}"),
+        )
+    except Exception as e:
+        log.warning(f"worktree bundle archive notice failed {bundle_path}: {e}")
+
+
+def _archive_bundle_tier_base(risk: dict) -> str:
+    """未推送增量档的区间基（rev-list 可解析形态）。
+
+    compare_ref 为本地 ref（`@{upstream}`/`refs/...`）时直接用；远端复核形态
+    （`ls-remote:origin/<branch>`）改用复核拿到的 sha（sha 不在本地时该档
+    create 失败，_create_archive_bundle 自动降下一档）。
+    """
+    ref = str(risk.get("compare_ref") or "")
+    if ref and not ref.startswith("ls-remote:"):
+        return ref
+    return str(risk.get("remote_head") or "")
+
+
+
+def _previous_bundle_fingerprint(issue_archive_dir: str) -> tuple:
+    try:
+        snapshots = archive_snapshot_dirs(issue_archive_dir)
+    except Exception as e:
+        log.warning(f"worktree reset guard: archive snapshot scan failed "
+                    f"{issue_archive_dir}: {e}")
+        return "", "", ""
+    for snap in reversed(snapshots):
+        manifest_path = os.path.join(snap, MANIFEST_NAME)
+        if not os.path.isfile(manifest_path):
+            continue
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError) as e:
+            log.debug(f"worktree reset guard: bundle manifest unreadable "
+                      f"{manifest_path}: {e}")
+            continue
+        if not isinstance(data, dict) or data.get("bundle_mode") == "patch_only":
+            continue
+        head = str(data.get("bundle_head_sha") or data.get("head") or "")
+        bundle = str(data.get("bundle_path") or "")
+        base = str(data.get("bundle_base_sha") or data.get("bundle_base") or "")
+        if head and bundle and os.path.isfile(bundle):
+            return head, bundle, base
+    return "", "", ""
+
+
+def _create_archive_bundle(wt_dir: str, bundle_path: str, risk: dict,
+                           token: str = "") -> dict:
+    """bundle 两级裁剪 + 超限降级（#5162 治本：全历史 110~117MB/份 → MB 级）。
+
+    档位顺序（体积目标 GRAPE_WORKTREE_ARCHIVE_BUNDLE_MAX_MB，默认 10MB；
+    <=0 不做体积检查）：
+    1. ``unpushed``：`<base>..HEAD` 未推送增量——归档的保全对象就是未推送链，
+       单份最小；prerequisites 为基线尖端，恢复端在同一 mirror 上可满足；
+    2. ``recent``：`--max-count=N HEAD` 近 N 提交窗口（N =
+       GRAPE_WORKTREE_ARCHIVE_BUNDLE_COMMITS，默认 50；边界提交作 prerequisite，
+       实测 git 对窗口边界同样要求 prerequisites）；
+    3. ``patch_only``：两级均超体积目标 → 不落 bundle，仅 dirty patch + 未跟踪
+       快照 + HEAD sha / branch / compare_ref 元数据——**降级不失败**（Spec：重置
+       不被归档阻断），manifest 标 bundle_mode 供恢复端区分口径。
+
+    生成 / verify 硬失败（非体积原因）= 归档不可信：非末档降下一档，末档失败
+    返回 err，调用方拒绝重置（fail-closed 口径与 #2041 一致）。
+    返回 {"mode", "commits", "base", "err"}。
+    """
+    from src.domains.runtime.engine.repogit import bundle_create, bundle_verify
+    limit_bytes = int(_archive_bundle_max_mb() * 1024 * 1024)
+    window = _archive_bundle_commits()
+    tiers: list = []
+    if risk.get("unpushed_count") != 0:
+        base = _archive_bundle_tier_base(risk)
+        if base:
+            tiers.append(("unpushed", [f"{base}..HEAD"], 0, base))
+    tiers.append(("recent", [f"--max-count={window}", "HEAD"], window, ""))
+    last_mode = tiers[-1][0]
+
+    def _rm_bundle() -> None:
+        try:
+            os.remove(bundle_path)
+        except OSError:
+            pass
+
+    def _over_limit() -> bool:
+        try:
+            size = os.path.getsize(bundle_path)
+        except OSError:
+            return True
+        return limit_bytes > 0 and size > limit_bytes
+
+    for mode, rev_args, commits, base in tiers:
+        ok, err, _info = bundle_create(wt_dir, bundle_path, token=token, rev_args=rev_args)
+        if not ok:
+            if mode == last_mode:
+                return {"mode": "", "commits": 0, "base": "",
+                        "err": f"bundle create failed: {err}"}
+            _rm_bundle()
+            continue
+        if not bundle_verify(wt_dir, bundle_path, token=token):
+            if mode == last_mode:
+                return {"mode": "", "commits": 0, "base": "",
+                        "err": "bundle verify failed"}
+            _rm_bundle()
+            continue
+        if _over_limit():
+            _rm_bundle()
+            continue
+        return {"mode": mode, "commits": commits, "base": base, "err": ""}
+    return {"mode": "patch_only", "commits": 0, "base": "", "err": ""}
+
 
 
 def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
                                   agent_type: str, token: str = "",
                                   base_branch: str = "", reason: str = "",
                                   task_id: str = "") -> dict:
-    """重置/删除前的归档保全（Issue #2041 核心）。
-
-    流程：collect_reset_risk → 无风险原样返回（零副作用，AC-c/AC-d）；
-    scan_failed（工作区扫描失败/守卫异常）→ dirty/untracked 清单不可枚举、
-    归档无从保全未提交内容 → 直接拒绝删除（不产「空归档」假保全）；有风险：
-    bundle create（仅 HEAD 链）→ bundle verify → dirty.patch（dirty 非空但
-    diff 失败/空输出 = tracked 改动未保全 → ok=False）→ untracked 快照
-    （逐文件，跳过/失败即「未保全」）→ manifest.json + {agent}-reset.json
-    机器可读记录。任一步失败或存在未保全的未跟踪文件 → ok=False（调用方必须
-    拒绝重置，保留现场）。
-
-    返回 {"risk", "archived", "ok", "error", "archive_dir", "bundle_path",
-          "record_path", "record", "skipped"}。
-    """
     from datetime import datetime, timezone
     import uuid
-    from src.domains.runtime.engine.repogit import _run_git, bundle_create, bundle_verify
+    from src.domains.runtime.engine.repogit import _run_git, unpushed_commits
 
     res = {"risk": False, "archived": False, "ok": True, "error": "",
            "archive_dir": "", "bundle_path": "", "record_path": "", "record": {},
@@ -1377,25 +2157,16 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
         return res
     risk = collect_reset_risk(wt_dir, token=token, base_branch=base_branch,
                               repo_key=repo_key)
-    # Issue #5044：.skills/.project-info/.knowledge/.org-context 被
-    # _ARTIFACT_DIR_PREFIXES 排除在 git 风险之外，tracked 干净且无未推送提交的
-    # 闲置工作区会在此被误判「无内容可丢」。平台物化目录存在即必须纳入风险，
-    # 走归档快照，否则僵尸 TTL / 终态清理会无快照 rmtree 掉 .skills。
     _plat_present = [d for d in PLATFORM_MATERIALIZED_DIRS
                      if os.path.isdir(os.path.join(wt_dir, d))]
     res["risk"] = bool(risk["risk"] or _plat_present)
     if not res["risk"]:
         return res
     if not risk["risk"]:
-        # 仅平台物化目录需保全：git 证据链无内容，补齐 risk 语义后继续归档。
         risk = dict(risk)
         risk["risk"] = True
         risk["platform_assets_only"] = True
     if risk.get("scan_failed"):
-        # 工作区扫描失败（index.lock/索引损坏/超时/权限/守卫异常）：dirty/
-        # untracked 清单不可枚举，bundle 只含已提交对象、归档无从保全未提交
-        # 与未跟踪内容 → 拒绝删除保留现场（第 2 轮审查 Required#1，fail-closed：
-        # 不产「空归档」假保全后放行删除）
         res["ok"] = False
         res["error"] = ("worktree scan failed: cannot enumerate "
                         "uncommitted/untracked content to archive")
@@ -1405,9 +2176,15 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
 
     archived_at = datetime.now(timezone.utc).isoformat()
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    archive_dir = os.path.join(reset_archive_root(repo_key), str(issue_num or "0"),
+    archive_root = reset_archive_root(repo_key)
+    archive_dir = os.path.join(archive_root, str(issue_num or "0"),
                               f"{stamp}-{uuid.uuid4().hex[:8]}")
     bundle_path = os.path.join(archive_dir, BUNDLE_NAME)
+    try:
+        res["pruned_pre"] = prune_archive_retention(archive_root)
+    except Exception as e:
+        log.warning(f"worktree reset guard: pre-landing retention failed "
+                    f"{repo_key} issue={issue_num}: {e}")
     try:
         _ensure_private_dir(archive_dir)
     except Exception as e:
@@ -1415,21 +2192,52 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
         res["error"] = f"archive mkdir failed: {e}"
         return res
 
-    ok, err = bundle_create(wt_dir, bundle_path, token=token)
-    if not ok:
-        res["ok"] = False
-        res["error"] = f"bundle create failed: {err}"
+    bundle_meta = None
+    head_sha = str(risk.get("head") or "")
+    prev_head, prev_bundle, prev_base = _previous_bundle_fingerprint(
+        os.path.dirname(archive_dir))
+    if head_sha and prev_head == head_sha and prev_bundle and os.path.isfile(
+            prev_bundle):
+        from src.domains.runtime.engine.repogit import bundle_verify
+        for fallback in ("link", "copy"):
+            try:
+                if fallback == "link":
+                    os.link(prev_bundle, bundle_path)
+                else:
+                    shutil.copy2(prev_bundle, bundle_path)
+            except OSError:
+                continue
+            if bundle_verify(wt_dir, bundle_path, token=token):
+                bundle_meta = {"mode": "reused", "commits": 0,
+                               "base": prev_base, "err": ""}
+                break
+            try:
+                os.remove(bundle_path)
+            except OSError:
+                pass
+    if bundle_meta is None:
+        bundle_meta = _create_archive_bundle(wt_dir, bundle_path, risk,
+                                             token=token)
+    if bundle_meta["err"]:
+        res.update({"ok": False, "archive_dir": archive_dir,
+                    "error": bundle_meta["err"]})
         return res
-    _chmod_private(bundle_path)
-    if not bundle_verify(wt_dir, bundle_path, token=token):
-        res["ok"] = False
-        res["error"] = "bundle verify failed"
-        return res
+    bundle_mode = bundle_meta["mode"]
+    if bundle_mode == "patch_only" or not bundle_path:
+        bundle_path = ""
+        bundle_mode = bundle_mode or "patch_only"
+    else:
+        _chmod_private(bundle_path)
+    bundle_created = bool(bundle_path)
+    bundle_scope = bundle_mode
+    binfo = {"status": "created" if bundle_created else "skipped",
+             "mode": bundle_mode, "bytes": 0, "unpushed": risk.get("unpushed_count", 0)}
+    try:
+        if bundle_created:
+            binfo["bytes"] = os.path.getsize(bundle_path)
+    except OSError:
+        binfo["bytes"] = 0
 
-    # 未提交改动：bundle 只含已提交对象，`git diff HEAD --binary` 单独保全。
-    # dirty 非空说明存在 tracked 未提交改动：diff 执行失败（None/非零返回码）
-    # 或输出为空 = 补丁未保全 → 拒绝删除（第 2 轮审查 Required#2：不留空的
-    # dirty_patch 后 ok=True 删除 = 归档链 fail-open）。
     dirty_patch = ""
     if risk["dirty"]:
         r = _run_git(["-C", wt_dir, "diff", "HEAD", "--binary"], token=token)
@@ -1464,25 +2272,32 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
     record = _build_reset_record(risk, repo_key, issue_num, agent_type,
                                  bundle_path, dirty_patch, snap_files, snap_skipped,
                                  archived_at, reason, task_id,
-                                 snap_excluded=snap_excluded)
+                                 snap_excluded=snap_excluded,
+                                 bundle_info=binfo, archive_dir=archive_dir,
+                                 bundle_mode=bundle_mode,
+                                 bundle_commits=bundle_meta["commits"],
+                                 bundle_base=bundle_meta["base"],
+                                 worktree=wt_dir)
     record["platform_assets"] = plat_entries
     record["platform_snapshot"] = PLATFORM_SNAPSHOT_DIR if plat_entries else ""
-    # 归档时刻的基线指纹：恢复侧据此判断这份归档是否出自已被重建的基线。
     _mb, _mref, _mtip = _archive_base_identity(wt_dir, base_branch, token=token)
     if _mtip:
         record["base_branch"] = _mb
         record["base_ref"] = _mref
         record["base_tip"] = _mtip
-    # Issue #6372：恢复侧据此定位 untracked 快照目录（旧记录无此字段时回退
-    # bundle_path/dirty_patch 的同级目录）。
     record["archive_dir"] = archive_dir
+    record["snapshot_id"] = os.path.basename(archive_dir)
+    record["bundle_head_sha"] = head_sha
+    if bundle_meta.get("base"):
+        record["bundle_base_sha"] = bundle_meta["base"]
+    _dedupe_state = _worktree_dedupe_state(wt_dir, token=token)
+    record["state_digest"] = str((_dedupe_state or {}).get("digest") or "")
     manifest_path = os.path.join(archive_dir, MANIFEST_NAME)
     if not _atomic_json_write(manifest_path, record):
         res["ok"] = False
         res["error"] = "manifest write failed"
         return res
     if snap_skipped:
-        # 未跟踪内容无法完整保全（超限/拷贝失败）→ 拒绝删除，保留现场（AC-a）
         res.update({"ok": False, "skipped": snap_skipped,
                     "archive_dir": archive_dir, "bundle_path": bundle_path,
                     "record": record,
@@ -1494,7 +2309,6 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
                     f"skipped={len(snap_skipped)} -> refuse reset")
         return res
 
-    # 机器可读最新记录（下一轮任务派发读取注入）
     record_path = reset_record_path(repo_key, issue_num, agent_type)
     if not _atomic_json_write(record_path, record):
         res["ok"] = False
@@ -1502,13 +2316,27 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
         return res
 
     res.update({"archived": True, "archive_dir": archive_dir,
-                "bundle_path": bundle_path, "record_path": record_path,
+                "bundle_path": record["bundle_path"], "record_path": record_path,
+                "snapshot_id": record.get("snapshot_id", ""),
                 "record": record})
+    report_archive_bytes(repo_key, issue_num,
+                        binfo.get("status") or ("created" if bundle_path else "skipped"),
+                        binfo.get("bytes") or 0)
+    _record_bundle_archive_notice(
+        repo_key, issue_num, agent_type, task_id, archive_dir,
+        bundle_created, record["bundle_path"],
+        risk["unpushed_count"], len(risk["dirty"]), len(risk["untracked"]))
+    try:
+        _size_mb = (round(os.path.getsize(bundle_path) / (1024 * 1024), 1)
+                    if bundle_created else 0)
+    except OSError:
+        _size_mb = 0
     log.warning(
         f"worktree reset guard: archived {repo_key} issue={issue_num} "
         f"agent={agent_type} unpushed={risk['unpushed_count']} "
         f"dirty={len(risk['dirty'])} untracked={len(risk['untracked'])} "
-        f"reason={record['reset_reason']} -> {bundle_path}")
+        f"size_mb={_size_mb} bundle={bundle_scope or 'skipped'} "
+        f"reason={record['reset_reason']} -> {record['bundle_path'] or archive_dir}")
     return res
 
 
@@ -1516,17 +2344,6 @@ def archive_worktree_before_reset(wt_dir: str, repo_key: str, issue_num,
                                   agent_type: str, token: str = "",
                                   base_branch: str = "", reason: str = "",
                                   task_id: str = "") -> dict:
-    """重置前归档（公开入口）：在 impl 之上统一做「失败不留残档 + 保留裁剪」。
-
-    QA #2098 F2：裁剪原先只在归档成功路径执行，快照不完整（超大文件/拷贝失败）时
-    直接 return，反复重试会每轮新建一份永不裁剪的归档目录 —— 正是 2026-11-24
-    事故的形态。这里改为所有出口统一收口：
-
-    - 失败（ok=False）：删除本次新建的 archive_dir（残档无保全价值，manifest 已
-      记录失败原因），再执行该 issue 的保留裁剪；
-    - 成功：保留最新 N 份（GRAPE_WORKTREE_ARCHIVE_KEEP 可调）；
-    - 裁剪异常只告警，不影响归档结论（保全语义优先）。
-    """
     res = _archive_worktree_before_reset_impl(
         wt_dir, repo_key, issue_num, agent_type, token=token,
         base_branch=base_branch, reason=reason, task_id=task_id)
@@ -1537,14 +2354,92 @@ def archive_worktree_before_reset(wt_dir: str, repo_key: str, issue_num,
                 shutil.rmtree(_archive_dir, ignore_errors=True)
                 res["discarded_archive_dir"] = _archive_dir
                 res["archive_dir"] = ""
-            res["pruned"] = _prune_archive_snapshots(os.path.dirname(_archive_dir))
-        except Exception as e:  # noqa: BLE001 - 清理失败不影响归档结论
+            _root = os.path.dirname(os.path.dirname(_archive_dir))
+            res["pruned"] = prune_archive_retention(_root)
+            try:
+                res["capacity_pruned"] = _enforce_archive_capacity(
+                    _root, repo_key=repo_key)
+            except Exception as e:
+                log.warning(f"worktree reset guard: archive capacity check "
+                            f"failed {_archive_dir}: {e}")
+        except Exception as e:
             log.warning(f"worktree reset guard: archive cleanup failed {_archive_dir}: {e}")
     return res
 
 
+def find_archived_worktree_snapshot(repo_key: str, issue_num, agent_type: str,
+                                    *, task_id: str, worktree: str,
+                                    token: str = "") -> dict | None:
+    """按「任务 + 工作区 + 当前 head/脏状态」查找可复用的归档快照。
+
+    同一任务再次产生提交或未提交改动时，旧快照的 head/dirty 指纹不匹配，
+    必须重新归档，避免清理复用旧 bundle 后丢掉新内容。
+    """
+    if not task_id or not worktree:
+        return None
+    want_wt = os.path.abspath(worktree)
+    state = _worktree_dedupe_state(want_wt, token=token)
+    if state is None:
+        return None
+    for archive_dir in reversed(issue_archive_dirs(repo_key, issue_num, agent_type)):
+        try:
+            with open(os.path.join(archive_dir, MANIFEST_NAME),
+                      "r", encoding="utf-8") as f:
+                manifest = json.load(f)
+        except Exception as e:  # noqa: BLE001 - manifest 缺失/损坏不参与去重
+            log.warning(f"worktree reset guard: dedupe manifest unreadable "
+                        f"{archive_dir}: {e}")
+            continue
+        if str(manifest.get("task_id") or "") != str(task_id):
+            continue
+        if str(manifest.get("worktree") or "") != want_wt:
+            continue
+        if str(manifest.get("head") or "") != state["head"]:
+            continue
+        if list(manifest.get("dirty") or []) != state["dirty"]:
+            continue
+        if list(manifest.get("untracked") or []) != state["untracked"]:
+            continue
+        stored_digest = str(manifest.get("state_digest") or "")
+        if not stored_digest or stored_digest != state["digest"]:
+            continue
+        bundle = str(manifest.get("bundle_path")
+                     or os.path.join(archive_dir, BUNDLE_NAME))
+        if not os.path.isfile(bundle):
+            continue
+        return {"risk": True, "archived": True, "ok": True, "error": "",
+                "archive_dir": archive_dir, "bundle_path": bundle,
+                "record_path": reset_record_path(repo_key, issue_num, agent_type),
+                "record": manifest, "skipped": [], "deduplicated": True}
+    return None
+
+
+def archive_worktree_before_reset_idempotent(
+        wt_dir: str, repo_key: str, issue_num, agent_type: str,
+        token: str = "", base_branch: str = "", reason: str = "",
+        task_id: str = "") -> dict:
+    """「先归档、后清理/登记」统一前置入口：按任务+工作区+现场指纹幂等去重。
+
+    同一任务同一工作区且 head/dirty 状态未变时复用既有快照，避免推迟登记与后续
+    清理重复写整份归档；现场已变化或无 task_id（巡检/人工路径）时重新归档。
+    """
+    if wt_dir and task_id:
+        try:
+            existing = find_archived_worktree_snapshot(
+                repo_key, issue_num, agent_type, task_id=task_id,
+                worktree=wt_dir, token=token)
+        except Exception as e:  # noqa: BLE001 - 去重探测失败退回正常归档
+            log.warning(f"worktree reset guard: archive dedupe probe failed "
+                        f"{repo_key} issue={issue_num}: {e}")
+            existing = None
+        if existing:
+            return existing
+    return archive_worktree_before_reset(
+        wt_dir, repo_key, issue_num, agent_type, token=token,
+        base_branch=base_branch, reason=reason, task_id=task_id)
+
+
 def load_reset_record(repo_key: str, issue_num, agent_type: str) -> dict | None:
-    """读取该 (repo, issue, agent) 的最新重置记录；缺失/损坏返回 None。"""
     try:
         with open(reset_record_path(repo_key, issue_num, agent_type),
                   "r", encoding="utf-8") as f:
@@ -1554,13 +2449,52 @@ def load_reset_record(repo_key: str, issue_num, agent_type: str) -> dict | None:
         return None
 
 
+def load_deferred_reset_record(repo_key: str, issue_num, agent_type: str,
+                               pr_number="") -> dict:
+    try:
+        with open(deferred_reset_record_path(repo_key, issue_num, agent_type,
+                                             pr_number=pr_number),
+                  "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def latest_worktree_archive_evidence(repo_key: str, issue_num, agent_type: str,
+                                     pr_number="", worktree: str = "") -> dict:
+    ev = {"worktree_preserved": False, "archive_path": "", "snapshot_id": "",
+          "archived_at": "", "reset_reason": "", "reset_deferred": False}
+    rec = load_reset_record(repo_key, issue_num, agent_type) or {}
+    if rec:
+        archive_dir = str(rec.get("archive_dir") or "")
+        if archive_dir and os.path.isdir(archive_dir):
+            ev["archive_path"] = archive_dir
+            ev["snapshot_id"] = str(rec.get("snapshot_id") or "")
+            ev["archived_at"] = str(rec.get("archived_at") or "")
+            ev["reset_reason"] = str(rec.get("reset_reason") or "")
+    deferred = load_deferred_reset_record(repo_key, issue_num, agent_type,
+                                          pr_number=pr_number)
+    if deferred.get("reset_deferred"):
+        ev["reset_deferred"] = True
+        ev["reset_reason"] = ev["reset_reason"] or str(deferred.get("reason") or "")
+    if not worktree:
+        try:
+            from src.domains.runtime.engine.repogit import issue_dir_for
+            worktree = issue_dir_for(repo_key, agent_type, issue_num,
+                                     pr_number=pr_number)
+        except Exception:
+            worktree = ""
+    if worktree and os.path.isdir(worktree):
+        ev["worktree_preserved"] = True
+    if not (ev["worktree_preserved"] or ev["archive_path"]
+            or ev["reset_deferred"]):
+        return {}
+    return ev
+
+
 def mark_archive_stale(repo_key: str, issue_num, agent_type: str,
                        reason: str = "", manifest_path: str = "") -> bool:
-    """把重置记录标记为「归档作废」（归档出自已被重建的基线）。
-
-    恢复侧放弃归档找回时调用。标记后 `inject_reset_context` 不再给出
-    `git reset --hard FETCH_HEAD` 的恢复指引 —— 那条路会把工作区拉回旧线。
-    """
     from datetime import datetime, timezone
     rec = load_reset_record(repo_key, issue_num, agent_type)
     if not rec:
@@ -1577,7 +2511,7 @@ def mark_archive_stale(repo_key: str, issue_num, agent_type: str,
             manifest["archive_stale_reason"] = rec["archive_stale_reason"]
             manifest["archive_stale_at"] = rec["archive_stale_at"]
             _atomic_json_write(manifest_path, manifest)
-        except Exception as e:  # noqa: BLE001 - manifest 缺失不影响记录侧结论
+        except Exception as e:
             log.warning(f"worktree reset guard: mark manifest stale failed "
                         f"{manifest_path}: {e}")
     return bool(ok)
@@ -1585,13 +2519,6 @@ def mark_archive_stale(repo_key: str, issue_num, agent_type: str,
 
 def mark_reset_record_consumed(repo_key: str, issue_num, agent_type: str,
                                task_id: str = "") -> bool:
-    """标记记录已被某轮任务消费（`consumed_at` / `consumed_by_task`）。
-
-    记录只用于「告知下一轮」，告知过即失效：否则同一 (repo, issue, agent) 之后
-    每一轮都会注入「worktree 已被重置 + git reset --hard FETCH_HEAD」提示与
-    env，多轮任务 prompt 持续膨胀，且 Agent 照抄恢复命令会丢弃当轮未提交改动。
-    归档目录内 manifest 不受影响（永久归档证据保留）。
-    """
     from datetime import datetime, timezone
     rec = load_reset_record(repo_key, issue_num, agent_type)
     if not rec:
@@ -1608,19 +2535,6 @@ def mark_reset_record_consumed(repo_key: str, issue_num, agent_type: str,
 
 
 def _parse_issue_segment(parts: list) -> tuple:
-    """按尾部布局锚定解析 `issues/<segment>`（Issue #3441）。
-
-    返回 (issue_segment, identity_parts, legacy)：
-    - 同 Issue 多 PR `{...}/issues/{segment}/pr-<p>/{agent}`：
-      `parts[-4] == "issues"` 且 `parts[-2].startswith("pr-")`（Issue #3375）；
-    - 新 `{...}/issues/{segment}/{agent}`：`parts[-3] == "issues"`；
-    - 过渡期 `{...}/issues/{segment}`：`parts[-2] == "issues"`。
-
-    仅从路径尾部锚定，避免路径中更早出现的名为 `issues` 的目录/仓库段被误取；
-    `pr-<p>` 分支须先于通用 `issues/{segment}/{agent}` 判定，否则会把 PR 维度
-    目录名误当作 Issue 标识。不匹配 → (None, [], False)。`identity_parts` 为
-    `issues` 之前的部分。
-    """
     if (len(parts) >= 4 and parts[-4] == "issues"
             and parts[-2].startswith("pr-")):
         return parts[-3], parts[:-4], False
@@ -1632,19 +2546,6 @@ def _parse_issue_segment(parts: list) -> tuple:
 
 
 def parse_issue_workdir(path: str, workspace_dir: str = "") -> tuple:
-    """从 issue workdir 绝对路径解析 (repo_key, issue_num, agent_type)。
-
-    支持结构：
-    - 新 `{provider}/{owner}/{repo}/issues/{n}/{agent}`；
-    - 同 Issue 多 PR `{provider}/{owner}/{repo}/issues/{n}/pr-<p>/{agent}`（Issue #3375）；
-    - issue-less PR `{provider}/{owner}/{repo}/prs/<p>/{agent}`（Issue #3375）；
-    - 旧 `{owner}/{repo}/issues/{n}/{agent}`（provider 回退 gitcode）；
-- 过渡期旧 `{repo}/{agent}/issues/{n}`（cleanup._zombie_issue_dirs 仍扫描该布局，
-      不解析会绕开保全闸直接 rmtree）。
-    非该形态 / 非 git agent / 过渡期旧布局与同 Issue 多 PR 布局的非数字 issue 号
-    → ("", "", "")；新 `issues/{segment}/{agent}` 布局允许字符串标识（PR 订阅伪
-    id、Gitee 字符串 Issue 标识），与 `extract_workdir_issue_num` 同口径。
-    """
     from src.domains.runtime.engine.repogit import is_git_agent
     try:
         from src.kernel.config import WORKSPACE_DIR
@@ -1655,13 +2556,11 @@ def parse_issue_workdir(path: str, workspace_dir: str = "") -> tuple:
         parts = rel.split(os.sep)
         if (len(parts) >= 6 and parts[-4] == "issues"
                 and parts[-2].startswith("pr-")):
-            # {..}/issues/{n}/pr-<p>/{agent}
             agent, issue_part = parts[-1], parts[-3]
             identity = parts[:-4]
             if not issue_part.isdigit():
                 return "", "", ""
         elif len(parts) >= 4 and parts[-3] == "prs":
-            # issue-less PR {..}/prs/<p>/{agent}
             agent, issue_part = parts[-1], parts[-2]
             identity = parts[:-3]
             if not issue_part.isdigit():
@@ -1670,7 +2569,6 @@ def parse_issue_workdir(path: str, workspace_dir: str = "") -> tuple:
             issue_part, identity, legacy = _parse_issue_segment(parts)
             if issue_part is None:
                 return "", "", ""
-            # 新布局 {..}/issues/{n}/{agent}；过渡期旧布局 {repo}/{agent}/issues/{n}
             agent = parts[-3] if legacy else parts[-1]
             if legacy and not issue_part.isdigit():
                 return "", "", ""
@@ -1689,23 +2587,26 @@ def parse_issue_workdir(path: str, workspace_dir: str = "") -> tuple:
         return "", "", ""
 
 
-# Issue #3441：合成 Issue 标识前缀（autopilot 远端派发用仓库级 cwd，无 issues 段）
 _SYNTHETIC_ISSUE_PREFIXES = ("autopilot-",)
 
 
-def extract_workdir_issue_num(path: str) -> str:
-    """从 workdir 路径提取 `issues/<segment>` 段中的 Issue 标识（Issue #3441）。
+def parse_workdir_pr(path: str, workspace_dir: str = "") -> str:
+    try:
+        from src.kernel.config import WORKSPACE_DIR
+        from src.kernel.pr_scope import normalize_pr_number
+        ws = os.path.abspath(workspace_dir or WORKSPACE_DIR)
+        rel = os.path.relpath(os.path.abspath(path), ws)
+        if rel.startswith(".."):
+            return ""
+        parts = rel.split(os.sep)
+        if len(parts) >= 5 and parts[-2].startswith("pr-"):
+            return normalize_pr_number(parts[-2][3:])
+    except Exception:
+        return ""
+    return ""
 
-    兼容新布局 {provider}/{owner}/{repo}/issues/{segment}/{agent}、同 Issue 多 PR
-    布局 {provider}/{owner}/{repo}/issues/{segment}/pr-<p>/{agent}（Issue #3375）
-    与过渡期 {repo}/{agent}/issues/{segment}，与 parse_issue_workdir 复用同一
-    `_parse_issue_segment`（尾部锚定，避免更早出现的 issues 段被误取）。
-    issue-less PR 布局 {provider}/{owner}/{repo}/prs/<p>/{agent} 不含 Issue 标识
-    → 返回 ''（该类任务无关联 Issue，不会进入本校验）。
-    segment 取目录名原样字符串（非纯数字，与 get_agent_workdir 派生口径一致：
-    PR 订阅伪 id `pr_257_default`、Gitee 字符串 Issue 标识等均可解析）。
-    无法解析出标识 → 返回 ''。
-    """
+
+def extract_workdir_issue_num(path: str) -> str:
     try:
         raw = str(path or "").strip()
         if not raw:
@@ -1719,38 +2620,11 @@ def extract_workdir_issue_num(path: str) -> str:
 
 def validate_workdir_issue_consistency(cwd: str, issue_id: str,
                                        agent_type: str = "") -> tuple:
-    """任务启动 fail-fast 校验：workdir 中的 Issue 标识必须与任务 Issue 标识一致。
-
-    Issue #3441：并发 coding 任务曾共用同一 workdir 导致 HEAD/分支/提交互相污染
-    （#3383 的提交父链混入 #3350 内容）。本校验在任务启动/就绪入口拦截
-    「workdir 与任务 Issue 不一致」的错配派发，不静默继续。
-
-    比较口径（与 event_pipeline._issue_num_from/get_agent_workdir 一致）：
-    - 任务标识 = issue_id 去掉前导 `#` 后的字符串（不提取数字，兼容
-      PR 订阅伪 id `pr_257_default` 与字符串 Issue 标识）；
-    - workdir 标识 = `issues/<segment>` 目录名原样字符串；
-    - 二者按字符串相等比较。
-
-    返回 (ok: bool, message: str)：
-    - 任务无 Issue 标识（push/#0 等非 Issue 任务）→ (True, "") 不校验；
-    - 任务标识为合成键（`autopilot-<letters>`，autopilot 远端派发用仓库级 cwd）→
-      (True, "") 不校验（该链路 cwd 从来不含 issues/<segment>）；
-    - workdir 根本不是 issues 布局（VOD `vod/<provider>/<repo>`、autopilot
-      `issue-agent` 等既有非 Issue 目录）→ (True, "") 不校验（本闸只负责
-      「同为 issues 布局但标识不同」的错配）；
-    - issues 布局下解析不出 <segment> 或标识不一致 → (False, <显式错误>)。
-    """
-    # 与 event_pipeline._issue_num_from 同口径：仅去前导 #，按字符串比较；
-    # #0/0/空 视为无关联 Issue 任务，不校验
     task_issue = str(issue_id or "").strip().lstrip("#").strip()
     if not task_issue or task_issue == "0":
         return True, ""
-    # Issue #3441 复审：合成 Issue 键（autopilot 远端/广播派发）不走 issues 布局，
-    # 直接跳过，避免对既有链路 fail-fast
     if task_issue.startswith(_SYNTHETIC_ISSUE_PREFIXES):
         return True, ""
-    # 只校验「issues 布局」的 workdir：VOD `vod/<provider>/<repo_>`、autopilot
-    # `issue-agent` 等既有非 Issue 目录不属于本闸范围（否则会误伤既有派发）
     _parts = [p for p in str(cwd or "").replace("\\", "/").split("/") if p]
     if "issues" not in _parts:
         return True, ""
@@ -1775,7 +2649,6 @@ def validate_workdir_issue_consistency(cwd: str, issue_id: str,
 
 
 def _is_reclaim_ignored_path(rel_path: str) -> bool:
-    """回收判定白名单：平台物化目录/租约文件不是「用户待保全改动」。"""
     p = (rel_path or "").strip().strip('"')
     if not p:
         return True
@@ -1786,20 +2659,6 @@ def _is_reclaim_ignored_path(rel_path: str) -> bool:
 
 def workspace_reclaim_guard(path: str, token: str = "",
                             now: float | None = None) -> dict:
-    """Issue #6447：自动回收（巡检/僵尸兜底）前的最后一道 git status 守卫。
-
-    返回 ``{"allow", "reason", "dirty", "untracked", "alert"}``：
-    - 非 git 工作树（无 .git）→ allow=True（无版本库内容可丢，保持垃圾残留回收）；
-    - 任务租约有效 → allow=False/reason=live_lease（执行态绝不回收）；
-    - ``git status`` 不可读（索引损坏/权限/超时）→ allow=False/reason=scan_failed
-      （无法证明可安全删除 → 保守保留）；
-    - 白名单外 dirty/untracked 非空 → allow=False/reason=dirty + alert；
-      平台物化目录与可重建大目录（node_modules 等）不算用户改动；
-    - 干净 → allow=True。
-
-    调用方对 allow=False 跳过回收并保留现场，由任务正常收尾或人工显式释放
-    （``RECLAIM_RELEASE_HINT``）。异常一律 fail-closed（保留）。
-    """
     out = {"allow": True, "reason": "", "dirty": 0, "untracked": 0, "alert": ""}
     try:
         if not path or not os.path.isdir(path):
@@ -1819,6 +2678,20 @@ def workspace_reclaim_guard(path: str, token: str = "",
             out.update(allow=False, reason="lease_unreadable",
                        alert=f"workspace reclaim skipped: lease unreadable "
                              f"path={path}")
+            log.warning(out["alert"])
+            return out
+        try:
+            from src.domains.runtime.engine.cleanup import workdir_has_active_task
+            if workdir_has_active_task(path):
+                out.update(allow=False, reason="active_task",
+                           alert=f"workspace reclaim skipped: active task "
+                                 f"reference path={path}")
+                log.info(out["alert"])
+                return out
+        except Exception:
+            out.update(allow=False, reason="active_task_probe_error",
+                       alert=f"workspace reclaim skipped: active task probe "
+                             f"error path={path}")
             log.warning(out["alert"])
             return out
         entries = _porcelain_entries_all(path, token=token)
@@ -1853,51 +2726,67 @@ def workspace_reclaim_guard(path: str, token: str = "",
         return out
 
 
-def guard_issue_workdir_removal(path: str, reason: str = "zombie_ttl",
-                                token: str = "", skip_if_dirty: bool = False) -> bool:
-    """僵尸/兜底目录删除前的保全闸（cleanup._zombie_issue_dirs 调用）。
-
-    - 非 git 工作树（无 .git）→ 直接放行（保持既有清理行为，不误伤垃圾残留）；
-    - ``skip_if_dirty``（Issue #6447）：删除前先过 ``workspace_reclaim_guard``，
-      租约有效 / dirty / untracked / status 不可读 → 跳过回收并保留现场；
-    - 含 .git 但无法解析归属（布局未知）→ 无法证明其无未推送内容，保守保留
-      + log.warning（宁可残留，不可静默 rmtree 掉带 .git 的现场）；
-    - 解析成功 → archive_worktree_before_reset（归档失败/不完整拒绝删除）；
-    - 守卫自身异常 → 拒绝删除（保守保留现场）。
-    返回 True=允许删除，False=保留。
-    """
+def reclaim_issue_workdir(path: str, reason: str = "zombie_ttl",
+                          token: str = "", skip_if_dirty: bool = False,
+                          now: float | None = None) -> dict:
+    out = {"allow": False, "reason": "", "bundle_path": "", "archive_dir": "",
+           "archived_at": "", "error": ""}
     try:
+        try:
+            from src.domains.runtime.engine.cleanup import workdir_has_active_task
+            if workdir_has_active_task(path):
+                log.warning(f"worktree reset guard: keep {path} "
+                            f"(active task reference)")
+                out.update(allow=False, reason="active_task")
+                return out
+        except Exception:
+            log.warning(f"worktree reset guard: active task probe error, keep {path}")
+            out.update(allow=False, reason="active_task_probe_error")
+            return out
         if not (os.path.isfile(os.path.join(path, ".git"))
                 or os.path.isdir(os.path.join(path, ".git"))):
-            return True
+            out.update(allow=True, reason="no_git")
+            return out
         if skip_if_dirty:
-            decision = workspace_reclaim_guard(path, token=token)
+            decision = workspace_reclaim_guard(path, token=token, now=now)
             if not decision["allow"]:
                 log.warning(f"worktree reclaim guard: keep {path} "
                             f"reason={decision['reason']}")
-                return False
+                out.update(allow=False, reason=decision["reason"])
+                return out
         repo_key, issue_num, agent = parse_issue_workdir(path)
         if not repo_key or not issue_num or not agent:
             log.warning(f"worktree reset guard: unparsable workdir with .git, "
                         f"keep it for manual inspection: {path}")
-            return False
+            out.update(allow=False, reason="unparsable_workdir")
+            return out
         res = archive_worktree_before_reset(path, repo_key, issue_num, agent,
                                             token=token, reason=reason)
         if res.get("risk") and not res.get("ok"):
-            log.warning(f"worktree reset guard: zombie removal refused {path}: "
+            log.warning(f"worktree reset guard: removal refused {path}: "
                         f"{res.get('error', '')}")
-            return False
-        return True
+            out.update(allow=False, reason="archive_incomplete",
+                       error=str(res.get("error") or ""))
+            return out
+        record = res.get("record") or {}
+        out.update(allow=True, reason=reason if res.get("archived") else "clean",
+                   bundle_path=str(res.get("bundle_path") or ""),
+                   archive_dir=str(res.get("archive_dir") or ""),
+                   archived_at=str(record.get("archived_at") or ""))
+        return out
     except Exception as e:
-        log.warning(f"worktree reset guard: zombie guard failed {path}: {e}")
-        return False
+        log.warning(f"worktree reset guard: reclaim guard failed {path}: {e}")
+        out.update(allow=False, reason="guard_error", error=str(e))
+        return out
+
+
+def guard_issue_workdir_removal(path: str, reason: str = "zombie_ttl",
+                                token: str = "", skip_if_dirty: bool = False) -> bool:
+    return bool(reclaim_issue_workdir(path, reason=reason, token=token,
+                                      skip_if_dirty=skip_if_dirty)["allow"])
 
 
 def restore_platform_assets(archive_dir: str, wt_dir: str) -> dict:
-    """Issue #5044：从归档目录的 platform/ 快照恢复 .skills 等物化目录。
-
-    返回 {"ok": bool, "restored": [...], "error": str}；快照缺失/复制失败 → ok=False。
-    """
     out = {"ok": False, "restored": [], "error": ""}
     try:
         src_root = os.path.join(archive_dir, PLATFORM_SNAPSHOT_DIR)
@@ -1927,15 +2816,6 @@ def restore_platform_assets(archive_dir: str, wt_dir: str) -> dict:
 def mark_worktree_restored(repo_key: str, issue_num, agent_type: str,
                            head: str = "", bundle_path: str = "",
                            source: str = "bundle") -> bool:
-    """Issue #2281：记录「新回合已自动找回上一轮未推送 commit」。
-
-    ensure_issue_worktree 重建成功恢复后调用：把 auto_restored/auto_restored_at/
-    auto_restored_head/auto_restored_source 写回最新重置记录，使
-    inject_reset_context 能区分「已找回（只需重试 push）」与「仍未找回（需手工
-    fetch+reset）」，同时保留 lost_commits/bundle_path 作为审计依据。
-
-    source: "bundle"（从归档 bundle fetch+reset）/ "branch"（分支 ref 复用）。
-    """
     from datetime import datetime, timezone
     rec = load_reset_record(repo_key, issue_num, agent_type)
     if not rec:
@@ -1957,11 +2837,6 @@ def mark_worktree_restored(repo_key: str, issue_num, agent_type: str,
 
 def mark_platform_assets_restored(repo_key: str, issue_num, agent_type: str,
                                   dirs: list, snapshot: str = "") -> bool:
-    """Issue #5044：把「已从快照恢复平台物化目录」写回最新重置记录。
-
-    恢复发生在 ensure_issue_worktree 重建工作区之后；写回记录让下一轮可区分
-    「.skills 已找回」与「仍未找回」，并提供审计依据。失败仅告警。
-    """
     from datetime import datetime, timezone
     rec = load_reset_record(repo_key, issue_num, agent_type)
     if not rec:
@@ -1979,15 +2854,10 @@ def mark_platform_assets_restored(repo_key: str, issue_num, agent_type: str,
     return True
 
 
-# Issue #5266：reset 恢复链路在「回放红线 commit」之后对账 archive dirty.patch。
-# 回执写回最新重置记录（机器可读）+ 归档 manifest（永久取证），并在下一轮
-# inject_reset_context 注入结构化行动项（不再仅依赖 GRAPE_WORKTREE_RESET_INFO
-# 里的一次性 notice，Agent 无需解析环境变量即可获知待 apply / 已 applied / 冲突）。
 DIRTY_PATCH_RECONCILE_KEY = "dirty_patch_reconcile"
 
 
 def _dirty_patch_files(patch_path: str) -> list:
-    """从 unified diff 的 `diff --git a/X b/Y` 行解析受影响的仓内路径（去重保序）。"""
     files: list = []
     seen = set()
     try:
@@ -2003,31 +2873,25 @@ def _dirty_patch_files(patch_path: str) -> list:
                 if rel and rel not in seen:
                     seen.add(rel)
                     files.append(rel)
-    except Exception as e:  # noqa: BLE001 - 解析失败不阻断对账
+    except Exception as e:
         log.warning(f"worktree reset guard: dirty patch parse failed {patch_path}: {e}")
     return files
 
 
 def _iter_issue_archive_dirs(repo_key: str, issue_num) -> list:
-    """该 Issue 归档根下的候选归档目录绝对路径（不保证含 manifest）。"""
     root = os.path.join(reset_archive_root(repo_key), str(issue_num or "0"))
     try:
         if not os.path.isdir(root):
             return []
         return [os.path.join(root, name) for name in os.listdir(root)
                 if os.path.isdir(os.path.join(root, name))]
-    except Exception as e:  # noqa: BLE001 - 定位失败按无归档处理
+    except Exception as e:
         log.warning(f"worktree reset guard: archive dir scan failed "
                     f"{repo_key} issue={issue_num}: {e}")
         return []
 
 
 def latest_archived_dirty_patch(repo_key: str, issue_num, agent_type: str = "") -> str:
-    """该 (repo, issue, agent) 最近一次归档的 dirty.patch 路径；无归档返回 ""。
-
-    优先读重置记录的 dirty_patch 字段；记录缺失/路径被清理时回退扫描
-    archive/{issue}/*/dirty.patch 取 mtime 最新者（与 latest_archived_bundle 同口径）。
-    """
     try:
         rec = load_reset_record(repo_key, issue_num, agent_type) if agent_type else None
         if rec and rec.get("dirty_patch"):
@@ -2040,14 +2904,13 @@ def latest_archived_dirty_patch(repo_key: str, issue_num, agent_type: str = "") 
             if os.path.isfile(p):
                 cands.append((os.path.getmtime(p), p))
         return max(cands)[1] if cands else ""
-    except Exception as e:  # noqa: BLE001 - 查找失败按无补丁处理
+    except Exception as e:
         log.warning(f"worktree reset guard: dirty patch lookup failed "
                     f"{repo_key} issue={issue_num} agent={agent_type}: {e}")
         return ""
 
 
 def _collect_conflict_files(wt_dir: str, files: list) -> list:
-    """`git apply --reject` 会为失败 hunk 生成 `<file>.rej`；据此识别冲突文件。"""
     out = []
     for rel in files:
         if os.path.isfile(os.path.join(wt_dir, rel + ".rej")):
@@ -2056,7 +2919,6 @@ def _collect_conflict_files(wt_dir: str, files: list) -> list:
 
 
 def _files_equal(a: str, b: str) -> bool:
-    """两文件内容是否一致（上下文管理器关闭句柄）。"""
     try:
         with open(a, "rb") as fa, open(b, "rb") as fb:
             return fa.read() == fb.read()
@@ -2065,7 +2927,6 @@ def _files_equal(a: str, b: str) -> bool:
 
 
 def _snapshot_worktree_paths(wt_dir: str, files: list):
-    """3way apply 前快照受影响文件字节；不可安全快照（目录/读取失败）→ None。"""
     snap = {}
     for rel in files:
         dst = os.path.join(wt_dir, rel)
@@ -2077,14 +2938,13 @@ def _snapshot_worktree_paths(wt_dir: str, files: list):
                 return None
             else:
                 snap[rel] = (False, b"")
-        except Exception as e:  # noqa: BLE001 - 无法快照则放弃 3way，退回 --reject
+        except Exception as e:
             log.warning(f"worktree reset guard: cannot snapshot {rel}: {e}")
             return None
     return snap
 
 
 def _restore_worktree_paths(wt_dir: str, snap: dict) -> list:
-    """把 3way 失败时改动过的受影响文件回滚到 apply 前状态。"""
     failed = []
     for rel, (existed, data) in snap.items():
         dst = os.path.join(wt_dir, rel)
@@ -2095,14 +2955,13 @@ def _restore_worktree_paths(wt_dir: str, snap: dict) -> list:
                     f.write(data)
             elif os.path.isfile(dst):
                 os.remove(dst)
-        except Exception as e:  # noqa: BLE001 - 单文件回滚失败登记后继续
+        except Exception as e:
             failed.append(rel)
             log.warning(f"worktree reset guard: rollback {rel} failed: {e}")
     return failed
 
 
 def _git_index_path(wt_dir: str, token: str = "") -> str:
-    """该 worktree 的 index 文件路径（worktree/linked worktree 均适用）。"""
     from src.domains.runtime.engine.repogit import _run_git
     cp = _run_git(["-C", wt_dir, "rev-parse", "--git-path", "index"], token=token)
     if cp is None or cp.returncode != 0:
@@ -2114,7 +2973,6 @@ def _git_index_path(wt_dir: str, token: str = "") -> str:
 
 
 def _restore_index(index_path: str, index_bytes: bytes) -> None:
-    """原子回写 index 文件（3way 失败会留下 UU 冲突项）。"""
     if not index_path or index_bytes is None:
         return
     tmp = index_path + ".reconcile-restore"
@@ -2124,7 +2982,6 @@ def _restore_index(index_path: str, index_bytes: bytes) -> None:
 
 
 def _unstage_paths(wt_dir: str, files: list, token: str = "") -> None:
-    """3way 成功隐含 --index，成功后解除暂存以对齐 plain apply 的工作区语义。"""
     from src.domains.runtime.engine.repogit import _run_git
     if not files:
         return
@@ -2132,7 +2989,6 @@ def _unstage_paths(wt_dir: str, files: list, token: str = "") -> None:
 
 
 def _declared_changes(rec: dict) -> tuple:
-    """重置记录声明的 tracked dirty / untracked 快照文件清单。"""
     rec = rec or {}
     dirty = list(rec.get("dirty") or [])
     untracked = list(rec.get("untracked_snapshot")
@@ -2142,7 +2998,6 @@ def _declared_changes(rec: dict) -> tuple:
 
 
 def _status_changed_paths(entries: list) -> set:
-    """从 `git status --porcelain=v1 -z` 的 NUL 分段解析变更文件路径集合。"""
     paths = set()
     i = 0
     while i < len(entries):
@@ -2157,7 +3012,6 @@ def _status_changed_paths(entries: list) -> set:
 
 def _declared_missing(wt_dir: str, declared_dirty: list,
                       declared_untracked: list, changed_paths: set) -> list:
-    """回执声明但工作区未出现的文件（dirty 变更缺席 / untracked 文件不存在）。"""
     missing = []
     for rel in declared_dirty:
         if rel not in changed_paths:
@@ -2171,7 +3025,6 @@ def _declared_missing(wt_dir: str, declared_dirty: list,
 
 def _persist_reconcile(repo_key: str, issue_num, agent_type: str, key: str,
                        receipt: dict, artifact_path: str = "") -> None:
-    """把对账回执写回最新重置记录（下一轮 inject 读取）与归档 manifest（永久取证）。"""
     rec = load_reset_record(repo_key, issue_num, agent_type)
     if rec:
         rec[key] = dict(receipt)
@@ -2188,35 +3041,19 @@ def _persist_reconcile(repo_key: str, issue_num, agent_type: str, key: str,
                 if isinstance(data, dict):
                     data[key] = dict(receipt)
                     _atomic_json_write(manifest, data)
-        except Exception as e:  # noqa: BLE001 - manifest 取证失败不影响对账结论
+        except Exception as e:
             log.warning(f"worktree reset guard: write {key} to manifest failed "
                         f"{manifest}: {e}")
 
 
 def _persist_dirty_patch_reconcile(repo_key: str, issue_num, agent_type: str,
                                    receipt: dict, patch_path: str = "") -> None:
-    """dirty.patch 对账回执落记录 + manifest（Issue #5266 兼容入口）。"""
     _persist_reconcile(repo_key, issue_num, agent_type, DIRTY_PATCH_RECONCILE_KEY,
                        receipt, patch_path or str(receipt.get("patch_path") or ""))
 
 
 def reconcile_archived_dirty_patch(wt_dir: str, repo_key: str, issue_num,
                                    agent_type: str = "", token: str = "") -> dict:
-    """Issue #5266：重置回放红线提交后，自动对账 archive 的 dirty.patch。
-
-    在 ``ensure_issue_worktree`` 完成红线 commit 回放（bundle fetch+reset / 分支 ref
-    复用）之后调用，对恢复后的工作区尝试应用归档的未提交改动：
-
-    - 无归档 / 空补丁 / 工作区缺失 → status=skipped（幂等，零副作用）；
-    - `git apply --reverse --check` 成功 → 说明改动已在工作区，status=skipped
-      （already_applied，避免二次 apply 污染）；
-    - `git apply --check` + `git apply` 成功 → status=clean（自动 apply）；
-    - 否则 `git apply --reject` 保留现场（.rej / 冲突标记），status=conflict，
-      conflict_files 列出冲突文件，交 Agent 决策（禁止静默丢弃）。
-
-    返回结构化回执 {"status", "reason", "patch_path", "file_count", "files",
-    "conflict_files", "applied_at"}，并写回重置记录 / 归档 manifest。
-    """
     from datetime import datetime, timezone
     res = {"status": "skipped", "reason": "", "patch_path": "", "file_count": 0,
            "files": [], "conflict_files": [], "applied_at": ""}
@@ -2240,7 +3077,6 @@ def reconcile_archived_dirty_patch(wt_dir: str, repo_key: str, issue_num,
     res["file_count"] = len(files)
     from src.domains.runtime.engine.repogit import _run_git
 
-    # 幂等：改动已在工作区（上一次已 apply / 红线回放带出）→ 不重复应用。
     chk_rev = _run_git(["-C", wt_dir, "apply", "--reverse", "--check", patch_path],
                        token=token)
     if chk_rev is not None and chk_rev.returncode == 0:
@@ -2263,11 +3099,6 @@ def reconcile_archived_dirty_patch(wt_dir: str, repo_key: str, issue_num,
                      f"files={len(files)})")
             return res
 
-    # Issue #6372：plain apply 的精确上下文未命中（红线回放已推进基线）时，
-    # 用 `git apply --3way` 三方合并回放。`--3way --check` 不检测合并冲突
-    # （git 2.34 实测可冲突补丁仍 rc=0），故不预检：先快照受影响文件与 index，
-    # 直接 apply；失败时回滚工作区 + index 到 apply 前状态，再走 --reject 保留现场
-    # （冲突不得污染当前工作区 / 不得残留 index UU）。
     snap = _snapshot_worktree_paths(wt_dir, files) if files else None
     index_path = ""
     index_bytes = None
@@ -2277,14 +3108,13 @@ def reconcile_archived_dirty_patch(wt_dir: str, repo_key: str, issue_num,
             try:
                 with open(index_path, "rb") as f:
                     index_bytes = f.read()
-            except Exception as e:  # noqa: BLE001 - 无 index 快照则放弃 3way
+            except Exception as e:
                 log.warning(f"worktree reset guard: cannot snapshot index "
                             f"{index_path}: {e}")
                 snap = None
     if snap is not None:
         tw = _run_git(["-C", wt_dir, "apply", "--3way", patch_path], token=token)
         if tw is not None and tw.returncode == 0:
-            # --3way 隐含 --index，改动被暂存；解除暂存以对齐 plain apply 语义。
             _unstage_paths(wt_dir, files, token=token)
             res["status"] = "clean"
             res["reason"] = "applied_3way"
@@ -2297,14 +3127,13 @@ def reconcile_archived_dirty_patch(wt_dir: str, repo_key: str, issue_num,
         _rollback = _restore_worktree_paths(wt_dir, snap)
         try:
             _restore_index(index_path, index_bytes)
-        except Exception as e:  # noqa: BLE001 - index 回滚失败仅告警，--reject 仍尽力保留
+        except Exception as e:
             log.warning(f"worktree reset guard: index rollback failed "
                         f"{index_path}: {e}")
         log.info(f"worktree reset guard: 3way failed, rolled back to pre-apply "
                  f"state (repo={repo_key} issue={issue_num} "
                  f"agent={agent_type} rollback_failed={len(_rollback)})")
 
-    # 冲突：--reject 尽量应用可行 hunk，失败 hunk 留 .rej，保留现场交 Agent 决策。
     rej = _run_git(["-C", wt_dir, "apply", "--reject", patch_path], token=token)
     _err = ((rej.stderr if rej is not None else "") or "").strip()
     conflict_files = _collect_conflict_files(wt_dir, files) or list(files)
@@ -2324,7 +3153,6 @@ RESTORE_VERIFY_KEY = "restore_verify"
 
 
 def _record_archive_dir(rec: dict, repo_key: str, issue_num, agent_type: str = "") -> str:
-    """重置记录对应的归档目录；旧记录无 archive_dir 时回退同级目录或扫描。"""
     _d = str((rec or {}).get("archive_dir") or "")
     if _d and os.path.isdir(_d):
         return _d
@@ -2348,7 +3176,7 @@ def _record_archive_dir(rec: dict, repo_key: str, issue_num, agent_type: str = "
             if agent_type and str(data.get("agent") or "") != agent_type:
                 continue
             cands.append((os.path.getmtime(ad), ad))
-    except Exception as e:  # noqa: BLE001 - 定位失败按无归档处理
+    except Exception as e:
         log.warning(f"worktree reset guard: archive dir lookup failed "
                     f"{repo_key} issue={issue_num} agent={agent_type}: {e}")
     return max(cands)[1] if cands else ""
@@ -2356,20 +3184,6 @@ def _record_archive_dir(rec: dict, repo_key: str, issue_num, agent_type: str = "
 
 def reconcile_archived_untracked(wt_dir: str, repo_key: str, issue_num,
                                  agent_type: str = "", token: str = "") -> dict:
-    """Issue #6372：回放归档 untracked 快照到恢复后的工作区。
-
-    重置记录 ``untracked_snapshot`` 列出归档时逐文件拷贝的未跟踪文件，
-    快照内容位于 ``{archive_dir}/untracked/<rel>``。恢复阶段回指分支 ref /
-    bundle 只还原本地 commit，未跟踪文件不在 git 证据链内，必须单独还原。
-
-    - 目标已存在且内容一致 → already_present（幂等，不重复覆盖）；
-    - 目标已存在但内容不同 → conflict，保留当前文件，登记冲突路径（禁止静默丢弃）；
-    - 快照源缺失 → missing，登记缺失路径（回执 failed，交上层显式恢复）。
-
-    返回回执 {"status", "reason", "archive_dir", "snapshot_dir", "declared_count",
-    "restored", "already_present", "conflict_files", "missing", "restored_at"}，
-    并写回重置记录 / 归档 manifest。
-    """
     from datetime import datetime, timezone
     res = {"status": "skipped", "reason": "", "archive_dir": "", "snapshot_dir": "",
            "declared_count": 0, "restored": [], "already_present": [],
@@ -2421,7 +3235,7 @@ def reconcile_archived_untracked(wt_dir: str, repo_key: str, issue_num,
             os.makedirs(os.path.dirname(dst) or wt_dir, exist_ok=True)
             shutil.copy2(src, dst)
             res["restored"].append(rel)
-        except Exception as e:  # noqa: BLE001 - 单文件失败登记后继续还原其余
+        except Exception as e:
             log.warning(f"worktree reset guard: untracked restore failed {rel}: {e}")
             res["missing"].append(rel)
     if res["conflict_files"]:
@@ -2456,7 +3270,6 @@ def reconcile_archived_untracked(wt_dir: str, repo_key: str, issue_num,
 
 
 def _restore_recovery_steps(wt_dir: str, rec: dict, archive_dir: str) -> list:
-    """快照声明有改动但工作区 clean 时的可执行恢复步骤（含 archive 实际路径）。"""
     steps = []
     patch = str((rec or {}).get("dirty_patch") or "")
     if patch:
@@ -2473,14 +3286,6 @@ def _restore_recovery_steps(wt_dir: str, rec: dict, archive_dir: str) -> list:
 
 def verify_reset_restore(wt_dir: str, repo_key: str, issue_num,
                          agent_type: str = "", token: str = "") -> dict:
-    """Issue #6372：恢复后以 `git status --porcelain` 核验快照是否真正回放。
-
-    快照声明了 dirty/untracked 而工作区 clean → 判定恢复失败（仅仅回指 ref
-    不等于实现已恢复）；有变更但声明的文件未逐个出现（dirty.patch 丢失而仅
-    untracked 还原等）→ 同样判失败，避免 dirty 内容静默丢失。返回含 archive
-    实际路径的可执行恢复步骤。无声明改动的干净 worktree → ok=True（行为不变）。
-    回执写回重置记录 / manifest。
-    """
     from datetime import datetime, timezone
     from src.domains.runtime.engine.repogit import _run_git
     out = {"ok": True, "reason": "", "declared_dirty": 0, "declared_untracked": 0,
@@ -2524,8 +3329,6 @@ def verify_reset_restore(wt_dir: str, repo_key: str, issue_num,
                 wt_dir, declared_dirty, declared_untracked,
                 _status_changed_paths(changes))
             if missing:
-                # 有变更但声明的文件未逐个出现（如 dirty.patch 丢失、仅 untracked
-                # 还原）→ 判恢复失败，避免 dirty 内容静默丢失。
                 out["ok"] = False
                 out["reason"] = "declared_files_missing"
                 out["declared_missing"] = missing
@@ -2552,13 +3355,6 @@ def verify_reset_restore(wt_dir: str, repo_key: str, issue_num,
 
 def reconcile_archived_worktree_changes(wt_dir: str, repo_key: str, issue_num,
                                         agent_type: str = "", token: str = "") -> dict:
-    """Issue #6372：回指 ref 后回放 dirty.patch + untracked，并核验恢复结果。
-
-    依次执行 dirty.patch 三方回放、untracked 快照还原、`git status` 核验，
-    把「是否回放成功 + 回放文件清单 + 冲突文件 + 恢复步骤」汇总为一条回执
-    （``restore_verify``）写回重置记录 / manifest，供 GRAPE_WORKTREE_RESET_INFO
-    回读与日志追溯。冲突不静默丢弃：冲突路径保留现场并显式登记。
-    """
     from datetime import datetime, timezone
     dirty = reconcile_archived_dirty_patch(
         wt_dir, repo_key, issue_num, agent_type, token=token)
@@ -2608,18 +3404,6 @@ def reconcile_archived_worktree_changes(wt_dir: str, repo_key: str, issue_num,
 
 
 def inject_reset_context(task: dict, env: dict, prompt: str) -> tuple:
-    """下一轮任务注入重置告知（worker _execute_task / direct_executor 调用）。
-
-    读该 (repo_key, issue, agent) 的最新重置记录，命中且未被消费：
-    - env 注入 `GRAPE_WORKTREE_RESET=true` + `GRAPE_WORKTREE_RESET_INFO=<record JSON>`
-      （机器可读，AC-b）；
-    - prompt 追加显式提示块：本地实现已归档、不可假定仍在 worktree、恢复命令
-      与「仅当本轮工作区无改动时才执行恢复」的前置条件；
-    - Issue #2281：记录带 auto_restored=true（ensure_issue_worktree 已从 bundle
-      找回）时，提示块改为「已自动找回、只需重试 push」，不再引导手工 reset；
-    - 注入后立即标记 consumed（同一记录只告知一次，避免每轮重复注入/reset 误用）。
-    无记录 / 已消费 / 非 git agent → 原样返回（零副作用）。返回 (prompt, injected)。
-    """
     try:
         from src.domains.runtime.engine.repogit import issue_num_from, is_git_agent
         rk = (task or {}).get("repo_key") or ""
@@ -2631,11 +3415,8 @@ def inject_reset_context(task: dict, env: dict, prompt: str) -> tuple:
         if not record or not record.get("worktree_reset"):
             return prompt, False
         if record.get("consumed_at"):
-            # 已告知过（同一记录只注入一次）→ 不再重复污染 prompt/env
             return prompt, False
         if record.get("archive_stale"):
-            # 归档出自已被重建的基线：不再注入 reset 指引（会把工作区拉回旧线），
-            # 标记消费避免每轮重复判定。
             log.info(f"worktree reset guard: archive stale, skip reset notice "
                      f"{rk} issue={num} agent={ag} "
                      f"reason={record.get('archive_stale_reason', '')}")
@@ -2645,7 +3426,8 @@ def inject_reset_context(task: dict, env: dict, prompt: str) -> tuple:
         env["GRAPE_WORKTREE_RESET"] = "true"
         env["GRAPE_WORKTREE_RESET_INFO"] = json.dumps(record, ensure_ascii=False)
         fields = {k: record.get(k) for k in
-                  ("worktree_reset", "lost_commits", "bundle_path", "archived_at",
+                  ("worktree_reset", "lost_commits", "bundle_path", "bundle_created",
+                   "bundle_scope", "archived_at",
                    "reset_reason", "unpushed_count", "auto_restored",
                    "auto_restored_head", "auto_restored_source",
                    "dirty", "untracked", "untracked_snapshot",
@@ -2675,27 +3457,47 @@ def inject_reset_context(task: dict, env: dict, prompt: str) -> tuple:
                 + "\n"
             )
         else:
+            _bundle_created = bool(record.get("bundle_created",
+                                              bool(record.get("bundle_path"))))
+            _archive_dir = (record.get("archive_dir")
+                            or os.path.dirname(str(record.get("bundle_path") or ""))
+                            or "?")
+            _recover = []
+            if record.get("dirty_patch"):
+                _recover.append(f"git apply --3way {record.get('dirty_patch')}")
+            if record.get("untracked_snapshot"):
+                _recover.append(f"restore untracked files from {_archive_dir}")
+            if _bundle_created:
+                _archived_line = (
+                    f"Unpushed work was archived to: {record.get('bundle_path', '?')} "
+                    f"(unpushed commits: {record.get('unpushed_count', '?')}). "
+                    "Otherwise recover with: git fetch <bundle_path> && "
+                    "git reset --hard FETCH_HEAD ONLY IF the current worktree has no "
+                    "local changes of this run; never run reset --hard while this run "
+                    "has uncommitted or untracked work - keep the current implementation "
+                    "and rebuild on top of it instead. ")
+            else:
+                _archived_line = (
+                    "No commits unreachable from a remote required a bundle, so none was "
+                    f"archived (unpushed commits: {record.get('unpushed_count', '?')}); "
+                    f"archived uncommitted work lives under: {_archive_dir}. "
+                    + (("Recover it with: " + "; ".join(_recover) + ". ")
+                       if _recover else
+                       "The previous local commits are already reachable from a remote; "
+                       "verify with `git log` / `git status` instead of fetching a bundle. "))
             block = (
                 "\n\n[grape runtime] NOTE: the worktree for this issue was reset at "
                 f"{record.get('archived_at', '?')} (reason: {record.get('reset_reason', '?')}). "
                 "Do NOT assume the previous local implementation is still in the worktree. "
-                f"Unpushed work was archived to: {record.get('bundle_path', '?')} "
-                f"(unpushed commits: {record.get('unpushed_count', '?')}). "
-                "If the previous round committed locally and only the push was blocked, "
+                + _archived_line
+                + "If the previous round committed locally and only the push was blocked, "
                 f"retry the push first: {_push_retry}. "
-                "Otherwise recover with: git fetch <bundle_path> && git reset --hard FETCH_HEAD "
-                "ONLY IF the current worktree has no local changes of this run; never "
-                "run reset --hard while this run has uncommitted or untracked work - "
-                "keep the current implementation and rebuild on top of it instead. "
                 "(env GRAPE_WORKTREE_RESET_INFO carries the full machine-readable record; "
                 "this notice is delivered once per reset record.) "
                 "Machine-readable context: "
                 + json.dumps(fields, ensure_ascii=False)
                 + "\n"
             )
-        # Issue #5266：dirty.patch 对账回执 / 结构化「待 apply」行动项。
-        # 不再让 Agent 只能解析 GRAPE_WORKTREE_RESET_INFO 的一次性 notice：
-        # 回执（clean/conflict/skipped）进 env + prompt，冲突给出显式告警。
         _reconcile = record.get(DIRTY_PATCH_RECONCILE_KEY) or {}
         _dirty_block = ""
         if isinstance(_reconcile, dict) and _reconcile:
@@ -2755,8 +3557,6 @@ def inject_reset_context(task: dict, env: dict, prompt: str) -> tuple:
                     f"({_pp}, {_n} file(s)) is ALREADY present in the worktree - "
                     "nothing to re-apply.\n"
                 )
-        # Issue #6372：untracked 回放回执 + 恢复核验（是否回放成功 / 文件清单 /
-        # 冲突 / 恢复步骤）进 env + prompt，供会话重启后确认实现已恢复。
         _unt = record.get(UNTRACKED_RECONCILE_KEY) or {}
         _unt_block = ""
         if isinstance(_unt, dict) and _unt:
@@ -2813,20 +3613,6 @@ def inject_reset_context(task: dict, env: dict, prompt: str) -> tuple:
 
 def readonly_gitdir_degradation_hint(gitdir: str, reason: str = "",
                                      branch: str = "") -> str:
-    """Issue #4972：只读 gitdir 的统一降级路径提示（guard/告警/会话上下文同一口径）。
-
-    三条可选路径（按优先级）：
-    1. 会话可写 gitdir 自动迁移（`clone --shared` + alternates，不复制对象库；
-       只切 `.git` 指针 + `reset --mixed` 重建索引，不触碰工作区文件）——由
-       `repogit.ensure_worktree_git_writable` 在建树/复用入口执行；预置/复用
-       worktree 的 gitdir 若位于共享 codebase（Issue #6014）会主动迁到工作区内的
-       会话 gitdir，不依赖进程内写探测（`GRAPE_PRESET_GITDIR_SESSION=0` 可回滚）；
-    2. 迁移不可用（`.git` 目录位于不可改名的只读挂载 / 工作区本身只读）时，在受控
-       可写目录克隆后 rebase，再向 PR head 推送；
-    3. 推送侧 lease 基线无法对齐真实远端时，显式指定
-       `--force-with-lease=refs/heads/<branch>:<sha>`，避免陈旧 remote-tracking
-       ref 导致的 `stale info`。
-    """
     from src.domains.runtime.engine.branch_guard import explicit_lease_hint
     _branch = (branch or "").strip()
     _lease = explicit_lease_hint(_branch or "<branch>")
@@ -2844,19 +3630,7 @@ def readonly_gitdir_degradation_hint(gitdir: str, reason: str = "",
         "(Issue #4972).")
 
 
-# ===========================================================================
-# Issue #6500：派发前工作区一致性预检 + 基线 mismatch 决定/应用分离自愈
-#
-# 现场：`workspace baseline mismatch` 仅比对+判死，工作区被后台回收/Windows 文件
-# 占用/HEAD 受损后无自动恢复路径，同一坏工作区逐轮重派仍判死（24h 20 条）。
-# 本组函数把「决定」与「执行」拆开：
-#   - precheck_workspace_consistency：派发前只读预检 head 可解析 + 无占用；
-#   - decide_baseline_recovery_reconcile：只读产出结构化重建决定；
-#   - apply_baseline_recovery_reconcile：存档（dirty.patch/untracked）→ 重置基线
-#     → 重放 dirty patch → 校验，重试一次后才由调用方判死。
-# ===========================================================================
 
-# Git 运行期锁文件名（占用/上次异常残留的判据；Windows 上文件被占用同样命中）。
 _GIT_LOCK_FILENAMES = (
     "index.lock", "HEAD.lock", "config.lock", "shallow.lock",
     "packed-refs.lock", "worktree.lock",
@@ -2872,21 +3646,16 @@ BASELINE_RECOVERY_NOOP = "noop"
 BASELINE_RECOVERY_RESET_REPLAY = "reset_replay"
 BASELINE_RECOVERY_UNRECOVERABLE = "unrecoverable"
 
-# 可由「重置基线 + 重放」自愈的原因：不依赖已提交的本地历史（脏树/纯落后/
-# HEAD 不可读/占用/ff 失败）。有未推送本地提交的分叉在 _UNRECOVERABLE 中排除。
 _RECOVERABLE_REASONS = frozenset({
     "head_unreachable", "head_unresolvable", "count_parse_failed",
     "ff_failed", "diverged", "stale_baseline_dirty", "stale_baseline_unreadable",
     "stale_baseline_reset_failed", "stale_baseline_ahead_unknown",
     "worktree_occupied", "not_git_repo",
 })
-# 既 ahead 又 behind 且本地有未推送提交：保留原 fail-closed（分支级自愈已尝试过，
-# 再 reset 会丢已提交工作）。
 _UNRECOVERABLE_AHEAD_REASONS = frozenset({"diverged_unaligned", "diverged"})
 
 
 def _worktree_gitdir(wt_dir: str) -> str:
-    """worktree 的 gitdir：``<wt>/.git`` 目录本身，或 ``gitdir:`` 文件指向路径。"""
     dot = os.path.join(wt_dir, ".git")
     if os.path.isdir(dot):
         return dot
@@ -2897,17 +3666,12 @@ def _worktree_gitdir(wt_dir: str) -> str:
             if first.startswith("gitdir:"):
                 return os.path.normpath(
                     os.path.join(wt_dir, first.split(":", 1)[1].strip()))
-        except Exception:  # noqa: BLE001 - 指针损坏按无 gitdir 处理
+        except Exception:
             return ""
     return ""
 
 
 def detect_worktree_lock_files(wt_dir: str) -> list:
-    """返回 worktree 本地 gitdir 下现存的 git 运行期锁文件路径（占用判据）。
-
-    只探测 worktree 私有 gitdir，不探测共享 commondir：共享锁由主仓统一管理，
-    误删会波及同仓其它工作树。顺序稳定便于断言。
-    """
     gd = _worktree_gitdir(wt_dir)
     if not gd:
         return []
@@ -2920,12 +3684,6 @@ def detect_worktree_lock_files(wt_dir: str) -> list:
 
 
 def _clear_stale_git_locks(wt_dir: str) -> list:
-    """清理 worktree 私有 gitdir 下的锁文件（占用重建的前置；失败静默）。
-
-    仅供派发前/重建路径调用：任务开工时该工作树本应空闲，残留锁来自上次异常退出
-    （进程崩溃/被杀）。真实并发占用（Windows 被别进程持有）时删除会失败——此处
-    忽略，由后续 git 操作如实报错，调用方保留现场不静默复用。
-    """
     removed = []
     for p in detect_worktree_lock_files(wt_dir):
         try:
@@ -2948,15 +3706,6 @@ def _worktree_head_sha(wt_dir: str, token: str = "") -> str:
 
 
 def precheck_workspace_consistency(wt_dir: str, token: str = "") -> dict:
-    """派发前工作区一致性预检（只读）：head 可解析 + 无占用。
-
-    Returns:
-        ``{ok, action, reason, head_sha, head_resolvable, lock_files}``。
-        ``action`` ∈ ``{ok, rebuild}``：``rebuild`` 表示工作树不可自证可用（HEAD 不可
-        解析 / 存在 git 运行期锁文件 / 非 git 目录），调用方应走重建路径，**不得**据此
-        直接判死——Windows 文件占用同样落到 rebuild，由 archive→remove→add 或就地
-        重置修复（对齐 #6472/#6447 工作区生命周期口径）。
-    """
     out = {"ok": True, "action": PRECHECK_OK, "reason": "", "head_sha": "",
            "head_resolvable": True, "lock_files": []}
     if not wt_dir or not os.path.isdir(wt_dir):
@@ -2986,18 +3735,6 @@ def precheck_workspace_consistency(wt_dir: str, token: str = "") -> dict:
 def decide_baseline_recovery_reconcile(wt_dir: str, *, expected_baseline: str = "",
                                        actual_head: str = "", ahead=None, behind=None,
                                        reason: str = "", token: str = "") -> dict:
-    """决定是否对 baseline mismatch 做自愈重置（只读，零副作用）。
-
-    决定与执行分离：本函数只产出结构化决定，不改工作区、不删文件。``action``：
-    - ``noop``：无需自愈（未命中任何可重建情形）；
-    - ``reset_replay``：存档后重置到基线、重放 dirty patch、校验后重试一次；
-    - ``unrecoverable``：不可自愈（有未推送本地提交的既 ahead 又 behind 分叉等），
-      保留原 fail-closed 语义，交由分支级自愈/人工处置。
-
-    Returns:
-        ``{action, reason, expected_baseline, actual_head, ahead, behind, dirty,
-        untracked, head_resolvable, lock_files, precheck}``。
-    """
     pre = precheck_workspace_consistency(wt_dir, token=token)
     out = {"action": BASELINE_RECOVERY_NOOP, "reason": reason or "",
            "expected_baseline": expected_baseline or "",
@@ -3012,12 +3749,11 @@ def decide_baseline_recovery_reconcile(wt_dir: str, *, expected_baseline: str = 
     try:
         risk = collect_reset_risk(wt_dir, token=token,
                                   base_branch=expected_baseline)
-    except Exception as e:  # noqa: BLE001 - 探测失败按无改动处理，不误判
+    except Exception as e:
         log.warning(f"worktree guard: recovery risk probe failed {wt_dir}: {e}")
         risk = {}
     out["dirty"] = int(risk.get("dirty_count") or 0) if risk else 0
     out["untracked"] = int(risk.get("untracked_count") or 0) if risk else 0
-    # HEAD 不可解析 / 存在运行期锁文件 → 重建（先试修复，不当场判死）。
     if pre.get("action") == PRECHECK_REBUILD:
         out["action"] = BASELINE_RECOVERY_RESET_REPLAY
         out["reason"] = pre.get("reason") or reason or "precheck_rebuild"
@@ -3026,7 +3762,6 @@ def decide_baseline_recovery_reconcile(wt_dir: str, *, expected_baseline: str = 
     if reason in _UNRECOVERABLE_AHEAD_REASONS and ahead_i > 0:
         out["action"] = BASELINE_RECOVERY_UNRECOVERABLE
         return out
-    # 有未提交/未跟踪改动：存档后重置+重放（保留 dirty.patch/untracked 快照）。
     if out["dirty"] > 0 or out["untracked"] > 0:
         out["action"] = BASELINE_RECOVERY_RESET_REPLAY
         return out
@@ -3040,19 +3775,6 @@ def apply_baseline_recovery_reconcile(wt_dir: str, repo_key: str, issue_num,
                                       agent_type: str, decision: dict, *,
                                       token: str = "", reason: str = "",
                                       task_id: str = "") -> dict:
-    """执行基线自愈（存档 → 重置基线 → 重放 dirty patch → 校验）。
-
-    严格执行 ``decision``：仅 ``reset_replay`` 动手；其它决定原样返回不产生副作用。
-    任一步失败保留现场并 ``ok=False``，调用方据此按原 fail-closed 语义处置（不静默
-    复用坏树）。成功时对新 HEAD 复算 ahead/behind，``behind`` 必须归零。
-
-    HEAD 不可解析（篡改/损坏）时不做存档（bundle 依赖 HEAD，无从打包），直接
-    ``reset --hard origin/<baseline>`` 修复 HEAD；未跟踪文件不受 reset 影响而保留。
-
-    Returns:
-        ``{ok, action, reason, head_before, head_after, ahead, behind, archive_dir,
-        dirty_patch, replay_status, replay_reason, lock_cleared}``。
-    """
     from src.domains.runtime.engine.repogit import _run_git, _worktree_state
 
     out = {"ok": False, "action": (decision or {}).get("action", ""),
@@ -3072,12 +3794,9 @@ def apply_baseline_recovery_reconcile(wt_dir: str, repo_key: str, issue_num,
     _, _, head_before = _worktree_state(wt_dir, token=token)
     out["head_before"] = head_before or ""
     head_readable = bool(head_before)
-    # 占用重建：清掉上次异常退出的残留锁，后续 git 操作才可能成功（真实并发占用会
-    # 删除失败，保留现场由调用方判死）。
     if decision.get("lock_files"):
         out["lock_cleared"] = _clear_stale_git_locks(wt_dir)
     if head_readable:
-        # 1) 存证：dirty.patch + untracked 快照（对齐 #6372，绝不丢未提交改动）。
         arch = archive_worktree_before_reset(
             wt_dir, repo_key, issue_num, agent_type, token=token,
             base_branch=expected, reason=reason or "baseline_mismatch",
@@ -3086,7 +3805,6 @@ def apply_baseline_recovery_reconcile(wt_dir: str, repo_key: str, issue_num,
         if not arch.get("ok"):
             out["reason"] = f"archive_refused:{arch.get('error') or ''}"
             return out
-    # 2) 重置到基线（drop 本地临时改动，已由存证保全；HEAD 损坏时此举自动修复）。
     rr = _run_git(["-C", wt_dir, "reset", "--hard", f"origin/{expected}"],
                   token=token)
     if rr is None or rr.returncode != 0:
@@ -3098,24 +3816,20 @@ def apply_baseline_recovery_reconcile(wt_dir: str, repo_key: str, issue_num,
         if rr is None or rr.returncode != 0:
             out["reason"] = "reset_failed"
             return out
-    # 3) 重放 dirty patch（仅 HEAD 可读、确有存证时；幂等）。
     if head_readable:
         try:
             rec = reconcile_archived_dirty_patch(
                 wt_dir, repo_key, issue_num, agent_type, token=token)
-        except Exception as e:  # noqa: BLE001 - 重放异常不得伪装成已恢复
+        except Exception as e:
             rec = {"status": "error", "reason": str(e)[:200], "patch_path": ""}
         out["replay_status"] = rec.get("status") or ""
         out["replay_reason"] = rec.get("reason") or ""
         out["dirty_patch"] = rec.get("patch_path") or ""
         if out["replay_status"] == "conflict":
-            # 冲突：回到干净基线（不留半成品/冲突标记），归档现场即取证；
-            # 调用方按原语义失败，下一轮可按归档人工/自动处置。
             _run_git(["-C", wt_dir, "reset", "--hard", f"origin/{expected}"],
                      token=token)
             out["reason"] = "replay_conflict"
             return out
-    # 4) 校验：behind 必须归零（不允许"重置了但仍在基线后"）。
     b = _run_git(["-C", wt_dir, "rev-list", "--left-right", "--count",
                   f"HEAD...origin/{expected}"], token=token)
     if b is None or b.returncode != 0:
@@ -3124,7 +3838,7 @@ def apply_baseline_recovery_reconcile(wt_dir: str, repo_key: str, issue_num,
     try:
         ahead_s, behind_s = (b.stdout or "").split()[:2]
         out["ahead"], out["behind"] = int(ahead_s), int(behind_s)
-    except Exception:  # noqa: BLE001 - 计数不可解析按失败处理
+    except Exception:
         out["reason"] = "count_parse_failed"
         return out
     _, _, head_after = _worktree_state(wt_dir, token=token)
@@ -3142,3 +3856,599 @@ def apply_baseline_recovery_reconcile(wt_dir: str, repo_key: str, issue_num,
         f"replay={out['replay_status'] or 'skipped'} "
         f"archive={out['archive_dir'] or '-'}")
     return out
+
+
+
+WIP_REF_PREFIX = "refs/grape/wip/"
+WIP_META_NAME = "wip.json"
+WIP_UNTRACKED_DIR = "untracked"
+_WIP_DIR_RE = re.compile(r"^wip-[A-Za-z0-9._-]+$")
+
+
+def wip_snapshot_dir(repo_key: str, issue_num, task_id: str) -> str:
+    return os.path.join(reset_archive_root(repo_key), str(issue_num or "0"),
+                        f"wip-{task_id or 'unknown'}")
+
+
+def wip_snapshot_path(repo_key: str, issue_num, task_id: str) -> str:
+    return os.path.join(wip_snapshot_dir(repo_key, issue_num, task_id),
+                        WIP_META_NAME)
+
+
+def load_wip_snapshot(repo_key: str, issue_num, task_id: str) -> dict | None:
+    try:
+        with open(wip_snapshot_path(repo_key, issue_num, task_id),
+                  "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) and data else None
+    except FileNotFoundError:
+        return None
+    except Exception as e:
+        log.warning(f"worktree wip: snapshot read failed {repo_key}/{issue_num}/{task_id}: {e}")
+        return None
+
+
+def _wip_env_extra(task: dict) -> dict:
+    raw = (task or {}).get("env_extra")
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    try:
+        from src.domains.runtime.engine.env_extra_security import decrypt_env_extra
+        env = decrypt_env_extra(raw, task_id=str((task or {}).get("id") or ""),
+                                plaintext_policy="report")
+        return env if isinstance(env, dict) else {}
+    except Exception as e:
+        log.warning(f"worktree wip: env_extra decrypt failed task_id={(task or {}).get('id')!r}: {e}")
+        return {}
+
+
+def _worktree_baseline_branch(wt_dir: str) -> str:
+    try:
+        from src.domains.runtime.engine.repogit import _read_workspace_marker
+        return str(_read_workspace_marker(wt_dir).get("baseline") or "").strip()
+    except Exception as e:
+        log.warning(f"worktree wip: baseline branch read failed {wt_dir}: {e}")
+        return ""
+
+
+def _resolve_wip_base(wt_dir: str, token: str, base_branch: str) -> tuple:
+    from src.domains.runtime.engine.repogit import _run_git
+    branches = []
+    for cand in (base_branch, _worktree_baseline_branch(wt_dir)):
+        if cand and cand not in branches:
+            branches.append(cand)
+    for branch in branches:
+        for ref in (f"refs/remotes/origin/{branch}",
+                    f"refs/heads/{branch}", branch):
+            r = _run_git(["-C", wt_dir, "rev-parse", "--verify", "--quiet",
+                          f"{ref}^{{commit}}"], token=token)
+            if r is not None and r.returncode == 0 and (r.stdout or "").strip():
+                return branch, ref, (r.stdout or "").strip()
+    r = _run_git(["-C", wt_dir, "rev-parse", "--verify", "--quiet",
+                  "@{upstream}^{commit}"], token=token)
+    if r is not None and r.returncode == 0 and (r.stdout or "").strip():
+        up = _run_git(["-C", wt_dir, "rev-parse", "--abbrev-ref",
+                       "--symbolic-full-name", "@{upstream}"], token=token)
+        up_name = ((up.stdout or "").strip()
+                   if up is not None and up.returncode == 0 else "")
+        if up_name:
+            name = up_name.split("/", 1)[1] if "/" in up_name else up_name
+            return base_branch or name, up_name, (r.stdout or "").strip()
+    return base_branch or (branches[0] if branches else ""), "", ""
+
+
+def _wip_ancestor_relation(wt_dir: str, ancestor: str, descendant: str,
+                           token: str):
+    from src.domains.runtime.engine.repogit import _run_git
+    r = _run_git(["-C", wt_dir, "merge-base", "--is-ancestor",
+                  ancestor, descendant], token=token)
+    if r is None:
+        return None
+    if r.returncode == 0:
+        return True
+    if r.returncode == 1:
+        return False
+    return None
+
+
+def _wip_base_relation(wt_dir: str, base_sha: str, head: str,
+                       token: str) -> str:
+    if not base_sha or not head:
+        return "unknown"
+    if base_sha == head:
+        return "equal"
+    forward = _wip_ancestor_relation(wt_dir, base_sha, head, token)
+    if forward is None:
+        return "unknown"
+    if forward:
+        return "ahead"
+    backward = _wip_ancestor_relation(wt_dir, head, base_sha, token)
+    if backward is None:
+        return "unknown"
+    return "behind" if backward else "diverged"
+
+
+def _wip_identity_matches(wt_dir: str, repo_key: str, issue_num,
+                          agent_type: str) -> bool:
+    if not wt_dir or not agent_type:
+        return False
+    parsed_rk, parsed_num, parsed_agent = parse_issue_workdir(wt_dir)
+    return (bool(parsed_rk)
+            and parsed_rk == str(repo_key)
+            and str(parsed_num) == str(issue_num or "").lstrip("#")
+            and parsed_agent == str(agent_type))
+
+
+@dataclass
+class _WipSnapshot:
+    wt_dir: str
+    repo_key: str
+    issue_num: str
+    task_id: str
+    agent_type: str
+    dirty: list
+    untracked: list
+    base: tuple
+    relation: str
+    head: str
+    branch: str
+    commit: str
+    ref: str
+    snap_dir: str
+    dirty_count: int
+    untracked_count: int
+
+
+def _remove_wip_dir(snap_dir: str) -> None:
+    if not snap_dir or not os.path.exists(snap_dir):
+        return
+    try:
+        shutil.rmtree(snap_dir)
+    except Exception as e:
+        log.warning(f"worktree wip: discard snapshot dir failed {snap_dir}: {e}")
+
+
+def _wip_target_invalid_reason(wt_dir: str, repo_key: str, issue_num,
+                               agent_type: str, task_id: str) -> str:
+    if not wt_dir or not os.path.isdir(wt_dir) or not task_id:
+        return "invalid_target"
+    if not _wip_identity_matches(wt_dir, repo_key, issue_num, agent_type):
+        return "not_issue_worktree"
+    return ""
+
+
+def _wip_create_commit(wt_dir: str, dirty: list, token: str) -> tuple:
+    from src.domains.runtime.engine.repogit import _run_git
+    if not dirty:
+        return "", ""
+    r = _run_git(["-C", wt_dir, "stash", "create"], token=token, timeout=60)
+    if r is not None and r.returncode == 0:
+        commit = (r.stdout or "").strip()
+        if commit:
+            return commit, ""
+    error = ((r.stderr if r is not None else "git exec failed") or "")[:300]
+    log.warning(f"worktree wip: stash create failed {wt_dir}: {error}")
+    return None, error
+
+
+def _wip_sibling_dir(snap_dir: str, tag: str) -> str:
+    parent = os.path.dirname(snap_dir)
+    base = os.path.basename(snap_dir)
+    return os.path.join(parent, f".{base}.{tag}-{os.getpid()}-"
+                                f"{uuid.uuid4().hex}")
+
+
+def _wip_stage_untracked(wt_dir: str, snap_dir: str, untracked: list,
+                         overflow: int) -> tuple:
+    staging = _wip_sibling_dir(snap_dir, "stage")
+    try:
+        _ensure_private_dir(os.path.dirname(staging))
+        _ensure_private_dir(staging)
+    except Exception as e:
+        _remove_wip_dir(staging)
+        return "", [], [], str(e)[:300]
+    copied, skipped, _excluded = _snapshot_untracked(
+        wt_dir, staging, untracked, overflow=overflow)
+    if skipped:
+        _remove_wip_dir(staging)
+        return "", copied, skipped, ""
+    return staging, copied, [], ""
+
+
+def _wip_build_meta(snap: _WipSnapshot) -> dict:
+    from datetime import datetime, timezone
+    base_name, base_ref, base_sha = snap.base
+    return {
+        "task_id": snap.task_id,
+        "repo_key": snap.repo_key,
+        "issue_number": str(snap.issue_num or ""),
+        "agent": snap.agent_type or "",
+        "worktree": snap.wt_dir,
+        "base": base_sha,
+        "base_branch": base_name,
+        "base_ref": base_ref,
+        "base_relation": snap.relation,
+        "head": snap.head,
+        "branch": snap.branch,
+        "wip_commit": snap.commit,
+        "ref": snap.ref,
+        "snapshot_dir": snap.snap_dir,
+        "untracked_dir": os.path.join(snap.snap_dir, WIP_UNTRACKED_DIR),
+        "dirty": snap.dirty[:_MAX_DIRTY_LIST],
+        "untracked": snap.untracked[:_MAX_UNTRACKED_FILES],
+        "dirty_count": snap.dirty_count,
+        "untracked_count": snap.untracked_count,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "recovery": (f"git stash apply {snap.commit}" if snap.commit
+                     else "copy files from untracked_dir"),
+    }
+
+
+def _wip_read_existing_ref(wt_dir: str, ref: str, token: str) -> tuple:
+    from src.domains.runtime.engine.repogit import _run_git
+    chk = _run_git(["-C", wt_dir, "show-ref", "--verify", "--quiet", ref],
+                   token=token)
+    if chk is None:
+        return False, ""
+    if chk.returncode == 1:
+        return True, ""
+    if chk.returncode != 0:
+        return False, ""
+    r = _run_git(["-C", wt_dir, "rev-parse", "--verify", "--quiet",
+                  f"{ref}^{{commit}}"], token=token)
+    if r is None or r.returncode != 0:
+        return False, ""
+    return True, (r.stdout or "").strip()
+
+
+def _wip_rollback_publish(snap: _WipSnapshot, backup_dir: str,
+                          ref_written: bool, old_ref_sha: str, token: str) -> None:
+    from src.domains.runtime.engine.repogit import _run_git
+    ref_restored = True
+    if ref_written and snap.ref:
+        if old_ref_sha:
+            args = ["-C", snap.wt_dir, "update-ref", snap.ref, old_ref_sha]
+            target = f"{snap.ref} -> {old_ref_sha[:12]}"
+        else:
+            args = ["-C", snap.wt_dir, "update-ref", "-d", snap.ref]
+            target = f"-d {snap.ref}"
+        ur = _run_git(args, token=token)
+        if ur is None or ur.returncode != 0:
+            ref_restored = False
+            err = ((ur.stderr if ur is not None
+                    else "git exec failed") or "")[:300]
+            log.warning(f"worktree wip: rollback ref failed ({target}): {err}; "
+                        f"backup kept for manual recovery: {backup_dir or '-'}")
+    _remove_wip_dir(snap.snap_dir)
+    if backup_dir and os.path.exists(backup_dir):
+        try:
+            if ref_restored:
+                os.replace(backup_dir, snap.snap_dir)
+            else:
+                shutil.copytree(backup_dir, snap.snap_dir, symlinks=True)
+        except Exception as e:
+            log.warning(f"worktree wip: restore previous snapshot failed "
+                        f"{backup_dir} -> {snap.snap_dir}: {e}")
+
+
+def _wip_publish_snapshot(snap: _WipSnapshot, staging_dir: str, meta: dict,
+                          token: str) -> tuple:
+    from src.domains.runtime.engine.repogit import _run_git
+    ref_name = f"{WIP_REF_PREFIX}{snap.task_id}"
+    probe_ok, old_ref_sha = _wip_read_existing_ref(
+        snap.wt_dir, ref_name, token)
+    if not probe_ok:
+        _remove_wip_dir(staging_dir)
+        return "ref_probe_failed", "cannot inspect existing WIP ref"
+    backup_dir = ""
+    if os.path.exists(snap.snap_dir):
+        backup_dir = _wip_sibling_dir(snap.snap_dir, "backup")
+        try:
+            os.replace(snap.snap_dir, backup_dir)
+        except Exception as e:
+            _remove_wip_dir(staging_dir)
+            return "snapshot_dir_failed", str(e)[:300]
+    try:
+        os.replace(staging_dir, snap.snap_dir)
+    except Exception as e:
+        _remove_wip_dir(staging_dir)
+        if backup_dir:
+            try:
+                os.replace(backup_dir, snap.snap_dir)
+            except Exception as re:
+                log.warning(f"worktree wip: restore previous snapshot failed "
+                            f"{backup_dir} -> {snap.snap_dir}: {re}")
+        return "snapshot_dir_failed", str(e)[:300]
+    ref_written = False
+    if snap.ref:
+        ur = _run_git(["-C", snap.wt_dir, "update-ref", snap.ref, snap.commit],
+                      token=token)
+        if ur is None or ur.returncode != 0:
+            error = ((ur.stderr if ur is not None
+                      else "git exec failed") or "")[:300]
+            _wip_rollback_publish(snap, backup_dir, False, old_ref_sha, token)
+            return "update_ref_failed", error
+        ref_written = True
+    meta_path = wip_snapshot_path(snap.repo_key, snap.issue_num, snap.task_id)
+    if not _atomic_json_write(meta_path, meta):
+        _wip_rollback_publish(snap, backup_dir, ref_written, old_ref_sha, token)
+        return "meta_write_failed", ""
+    if not snap.ref and old_ref_sha:
+        deleted = _run_git(["-C", snap.wt_dir, "update-ref", "-d", ref_name],
+                           token=token)
+        if deleted is None or deleted.returncode != 0:
+            log.warning(f"worktree wip: delete superseded ref failed {ref_name}")
+    if backup_dir:
+        _remove_wip_dir(backup_dir)
+    return "", ""
+
+
+def wip_snapshot_before_retry(wt_dir: str, repo_key: str, issue_num,
+                              agent_type: str, task_id: str, token: str = "",
+                              base_branch: str = "") -> dict:
+    out = {"ok": False, "created": False, "ref": "", "commit": "",
+           "snapshot_dir": "", "meta_path": "", "dirty_count": 0,
+           "untracked_count": 0, "reason": "", "error": "", "base": ""}
+    invalid = _wip_target_invalid_reason(
+        wt_dir, repo_key, issue_num, agent_type, task_id)
+    if invalid:
+        out["reason"] = invalid
+        return out
+    risk = collect_reset_risk(wt_dir, token=token, base_branch=base_branch,
+                              repo_key=repo_key, include_unpushed=False)
+    if risk.get("scan_failed"):
+        out.update(ok=False, reason="scan_failed")
+        return out
+    dirty = list(risk.get("dirty") or [])
+    untracked = list(risk.get("untracked") or [])
+    out["dirty_count"] = int(risk.get("dirty_count") or 0)
+    out["untracked_count"] = int(risk.get("untracked_count") or 0)
+    if not dirty and not untracked:
+        out.update(ok=True, reason="clean")
+        return out
+
+    head = str(risk.get("head") or "")
+    branch = str(risk.get("branch") or "")
+    base = _resolve_wip_base(wt_dir, token, base_branch)
+    relation = _wip_base_relation(wt_dir, base[2], head, token)
+    out["base"] = base[2]
+
+    commit, commit_err = _wip_create_commit(wt_dir, dirty, token)
+    if commit is None:
+        out.update(ok=False, reason="stash_create_failed", error=commit_err)
+        return out
+
+    snap_dir = wip_snapshot_dir(repo_key, issue_num, task_id)
+    staging, copied, skipped, stage_err = _wip_stage_untracked(
+        wt_dir, snap_dir, untracked, risk.get("untracked_overflow") or 0)
+    if stage_err:
+        out.update(ok=False, reason="snapshot_dir_failed", error=stage_err)
+        return out
+    if skipped:
+        out.update(ok=False, reason="untracked_incomplete", commit=commit,
+                   error=f"{len(skipped)} untracked item(s) not archived")
+        return out
+    if not commit and not copied:
+        _remove_wip_dir(staging)
+        out.update(ok=False, reason="snapshot_empty")
+        return out
+
+    ref = f"{WIP_REF_PREFIX}{task_id}" if commit else ""
+    snap = _WipSnapshot(
+        wt_dir=wt_dir, repo_key=repo_key, issue_num=str(issue_num or ""),
+        task_id=task_id, agent_type=agent_type or "", dirty=dirty,
+        untracked=untracked, base=base, relation=relation, head=head,
+        branch=branch, commit=commit, ref=ref, snap_dir=snap_dir,
+        dirty_count=out["dirty_count"],
+        untracked_count=out["untracked_count"])
+    reason, publish_error = _wip_publish_snapshot(
+        snap, staging, _wip_build_meta(snap), token)
+    if reason:
+        out.update(ok=False, reason=reason, commit=commit)
+        if publish_error:
+            out["error"] = publish_error
+        return out
+    out.update(ok=True, created=True, ref=ref, commit=commit,
+               snapshot_dir=snap_dir,
+               meta_path=wip_snapshot_path(repo_key, issue_num, task_id),
+               reason="snapshot_created")
+    log.warning(f"worktree wip: preserved uncommitted changes {repo_key} "
+                f"issue={issue_num} agent={agent_type} task={task_id} "
+                f"dirty={out['dirty_count']} untracked={out['untracked_count']} "
+                f"commit={commit[:12] or '-'} dir={snap_dir}")
+    return out
+
+
+def wip_snapshot_for_task(task: dict, *, token: str = "", remap=None) -> dict:
+    try:
+        from src.domains.runtime.engine import repogit
+        task = task or {}
+        cwd = str(task.get("cwd") or "")
+        if remap is not None and cwd:
+            cwd = remap(cwd)
+        repo_key = str(task.get("repo_key") or "")
+        task_id = str(task.get("id") or "")
+        issue_num = repogit.issue_num_from(task.get("issue_id") or "")
+        if not (cwd and repo_key and task_id and issue_num):
+            return {"ok": False, "reason": "invalid_target"}
+        base_branch = str(_wip_env_extra(task).get("GRAPE_WORK_BRANCH") or "")
+        res = wip_snapshot_before_retry(
+            cwd, repo_key, issue_num, str(task.get("agent_type") or ""),
+            task_id, token=token, base_branch=base_branch)
+    except Exception as e:
+        log.warning(f"worktree wip: snapshot exception task="
+                    f"{(task or {}).get('id') or '-'}: {e}")
+        return {"ok": False, "reason": "snapshot_exception", "error": str(e)[:300]}
+    if res.get("created"):
+        log.warning(f"worktree wip: preserved before retry/takeover task={task_id} "
+                    f"dirty={res.get('dirty_count')} "
+                    f"untracked={res.get('untracked_count')} "
+                    f"ref={res.get('ref') or '-'}")
+    elif res.get("reason") not in ("clean", "not_issue_worktree"):
+        log.warning(f"worktree wip: snapshot skipped/failed task={task_id} "
+                    f"reason={res.get('reason') or '-'} "
+                    f"error={res.get('error') or '-'}")
+    return res
+
+
+def _wip_delete_ref(wt_dir: str, ref: str, token: str = "") -> bool:
+    from src.domains.runtime.engine.repogit import _run_git
+    if not ref:
+        return True
+    if not wt_dir or not os.path.isdir(wt_dir):
+        log.warning(f"worktree wip: cannot delete ref {ref} without worktree")
+        return False
+    chk = _run_git(["-C", wt_dir, "show-ref", "--verify", "--quiet", ref],
+                   token=token)
+    if chk is None:
+        log.warning(f"worktree wip: ref probe failed {ref}")
+        return False
+    if chk.returncode == 1:
+        return True
+    if chk.returncode != 0:
+        log.warning(f"worktree wip: ref probe failed {ref}")
+        return False
+    r = _run_git(["-C", wt_dir, "update-ref", "-d", ref], token=token)
+    if r is None or r.returncode != 0:
+        log.warning(f"worktree wip: delete ref failed {ref}: "
+                    f"{((r.stderr if r is not None else 'git exec failed') or '')[:200]}")
+        return False
+    return True
+
+
+def clear_wip_snapshot(wt_dir: str, repo_key: str, issue_num, task_id: str,
+                       token: str = "") -> bool:
+    ok = True
+    meta = load_wip_snapshot(repo_key, issue_num, task_id)
+    ref = str((meta or {}).get("ref") or
+              (f"{WIP_REF_PREFIX}{task_id}" if task_id else ""))
+    if ref and not _wip_delete_ref(wt_dir, ref, token=token):
+        ok = False
+    snap_dir = wip_snapshot_dir(repo_key, issue_num, task_id)
+    if os.path.isdir(snap_dir):
+        try:
+            shutil.rmtree(snap_dir)
+        except Exception as e:
+            log.warning(f"worktree wip: clear dir failed {snap_dir}: {e}")
+            ok = False
+        if os.path.exists(snap_dir):
+            ok = False
+    return ok
+
+
+def clear_wip_snapshot_for_task(task: dict, *, token: str = "",
+                                remap=None) -> bool:
+    from src.domains.runtime.engine import repogit
+    task = task or {}
+    tid = str(task.get("id") or "")
+    rk = str(task.get("repo_key") or "")
+    num = repogit.issue_num_from(task.get("issue_id") or "")
+    cwd = str(task.get("cwd") or "")
+    if remap is not None and cwd:
+        cwd = remap(cwd)
+    if not (tid and rk and num and cwd):
+        return False
+    return clear_wip_snapshot(cwd, rk, num, tid, token=token)
+
+
+def archive_wip_dirs(issue_archive_dir: str) -> list:
+    return _archive_dirs_matching(issue_archive_dir, _WIP_DIR_RE)
+
+
+def _load_wip_meta_from_dir(snap_dir: str) -> dict | None:
+    try:
+        with open(os.path.join(snap_dir, WIP_META_NAME),
+                  "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) and data else None
+    except Exception as exc:
+        log.warning(f"worktree wip: load snapshot meta failed {snap_dir}: {exc}")
+        return None
+
+
+def _wip_dir_is_active(snap_dir: str) -> bool:
+    meta = _load_wip_meta_from_dir(snap_dir)
+    if not meta:
+        return True
+    return not meta.get("notified_at")
+
+
+def prune_wip_snapshots(issue_archive_dir: str, *, token: str = "") -> int:
+    eligible = [p for p in archive_wip_dirs(issue_archive_dir)
+                if not _wip_dir_is_active(p)]
+    keep = _archive_keep_limit()
+    if len(eligible) <= keep:
+        return 0
+    eligible.sort(key=lambda p: (os.path.getmtime(p), os.path.basename(p)))
+    removed = 0
+    for path in eligible[:-keep]:
+        meta = _load_wip_meta_from_dir(path) or {}
+        ref = str(meta.get("ref") or "")
+        if ref and not _wip_delete_ref(str(meta.get("worktree") or ""),
+                                       ref, token=token):
+            log.warning(f"worktree wip: keep snapshot dir after ref delete "
+                        f"failed {path} ref={ref}")
+            continue
+        try:
+            shutil.rmtree(path, ignore_errors=False)
+            removed += 1
+        except Exception as e:
+            log.warning(f"worktree wip: prune snapshot failed {path}: {e}")
+    if removed:
+        log.info(f"worktree wip: pruned {removed} old WIP dir(s) under "
+                 f"{issue_archive_dir} (keep={keep})")
+    return removed
+
+
+def inject_wip_context(task: dict, env: dict, prompt: str,
+                       wt_dir: str = "") -> tuple:
+    try:
+        from src.domains.runtime.engine.repogit import issue_num_from, is_git_agent
+        rk = (task or {}).get("repo_key") or ""
+        ag = (task or {}).get("agent_type") or ""
+        tid = str((task or {}).get("id") or "")
+        num = issue_num_from((task or {}).get("issue_id") or "")
+        if not rk or not num or not tid or not ag or not is_git_agent(ag):
+            return prompt, False
+        if wt_dir and not _wip_identity_matches(wt_dir, rk, num, ag):
+            return prompt, False
+        meta = load_wip_snapshot(rk, num, tid)
+        if not meta or meta.get("notified_at"):
+            return prompt, False
+        commit = str(meta.get("wip_commit") or "")
+        untracked = list(meta.get("untracked") or [])
+        _files = ", ".join((meta.get("dirty") or [])[:20]) or "-"
+        _restore = (f"git stash apply {commit}" if commit
+                    else "copy the archived untracked files back")
+        block = (
+            "\n\n[grape runtime] NOTE: a previous attempt of this task timed out and "
+            "uncommitted work was preserved before retry. "
+            f"WIP commit: {commit or 'none'} (ref {meta.get('ref') or '-'}); "
+            f"dirty files: {_files}; untracked files: {len(untracked)}. "
+            "If the current worktree no longer contains that work, restore it with: "
+            f"{_restore}"
+            + (f"; untracked files are under {meta.get('untracked_dir')}"
+               if untracked else "")
+            + ". Only restore when this run has not produced its own uncommitted work; "
+            "never reset/lose the current implementation. "
+            "(env GRAPE_WIP_SNAPSHOT_INFO carries the machine-readable snapshot.)\n"
+        )
+        from datetime import datetime, timezone
+        updated = dict(meta)
+        updated["notified_at"] = datetime.now(timezone.utc).isoformat()
+        if not _atomic_json_write(wip_snapshot_path(rk, num, tid), updated):
+            log.warning(f"worktree wip: inject notice marker write failed "
+                        f"{rk} issue={num} task={tid}")
+            return prompt, False
+        env["GRAPE_WIP_SNAPSHOT_INFO"] = json.dumps(updated,
+                                                    ensure_ascii=False)
+        env["GRAPE_WIP_SNAPSHOT_REF"] = str(updated.get("ref") or "")
+        env["GRAPE_WIP_SNAPSHOT_DIR"] = str(updated.get("snapshot_dir") or "")
+        log.info(f"worktree wip: restore notice injected {rk} issue={num} "
+                 f"task={tid} commit={commit[:12] or '-'}")
+        return prompt + block, True
+    except Exception as e:
+        log.warning(f"worktree wip: inject context failed: {e}")
+        return prompt, False

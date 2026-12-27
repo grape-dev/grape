@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -18,34 +19,33 @@ from src.domains.runtime.engine.backend_capability import (
     STATUS_UNKNOWN,
     STATUS_UNAVAILABLE,
     canonical_engine_type,
+    is_cli_missing_reason,
 )
 
 CIRCUIT_COOLDOWN_SECONDS = max(1, int(os.environ.get("RUNTIME_BACKEND_CIRCUIT_SECONDS", "300")))
 CIRCUIT_COOLDOWN_MAX_SECONDS = max(
     CIRCUIT_COOLDOWN_SECONDS, int(os.environ.get("RUNTIME_BACKEND_CIRCUIT_MAX_SECONDS", "3600")))
-# QA 复审 R1（Issue #3928）：degraded（命令在但探活/spawn 失败）同样必须开一次短冷却，
-# 冷却结束走半开试探——否则单次瞬时探活失败就会让引擎拒领到下一次 ok 探活（600s），
-# 相对 #1982「连续 2 次 fail 才 healthy=0」是可用性回归。
 DEGRADED_COOLDOWN_SECONDS = max(
     1, int(os.environ.get("RUNTIME_BACKEND_DEGRADED_SECONDS", "120")))
 DEGRADED_COOLDOWN_MAX_SECONDS = max(
     DEGRADED_COOLDOWN_SECONDS,
     int(os.environ.get("RUNTIME_BACKEND_DEGRADED_MAX_SECONDS", "600")))
-# Issue #6132：磁盘/容量类失败（ENOSPC/EDQUOT/EIO）的独立冷却时长。一次容量失败
-# 即熔断失败 runtime（认领排除），避免同机继续吞任务；容量恢复通常靠运维清理，
-# 因此默认窗口比普通后端熔断（300s）略长，仍可被后续探活/成功上报提前恢复。
 CAPACITY_COOLDOWN_SECONDS = max(
     1, int(os.environ.get("RUNTIME_BACKEND_CAPACITY_SECONDS", "600")))
 CAPACITY_COOLDOWN_MAX_SECONDS = max(
     CAPACITY_COOLDOWN_SECONDS,
     int(os.environ.get("RUNTIME_BACKEND_CAPACITY_MAX_SECONDS", "3600")))
-#: 容量类失败原因前缀：调用方（service.fail_task）经既有 note_backend_failure 入口
-#: 打标记，不改签名；此处据此选独立冷却时长。
 CAPACITY_REASON_PREFIX = "capacity:"
+TERMINAL_UNAVAILABLE_REOPEN_SECONDS = max(
+    1, int(os.environ.get("RUNTIME_BACKEND_TERMINAL_SECONDS", "3600")))
+TERMINAL_REASON_CLASS = "cli_missing"
+NO_SESSION_REASON_PREFIX = "no_session:"
+NO_SESSION_COOLDOWN_SECONDS = max(
+    1, int(os.environ.get("RUNTIME_NO_SESSION_COOLDOWN_SECONDS", "120")))
+NO_SESSION_COOLDOWN_MAX_SECONDS = max(
+    NO_SESSION_COOLDOWN_SECONDS,
+    int(os.environ.get("RUNTIME_NO_SESSION_COOLDOWN_MAX_SECONDS", "600")))
 
-# Issue #6708：探活失败按 host+engine+reason 归因限流。冷却到期不等于需要再喊一次
-# ——同一原因在一个更宽的观察窗口内只完整告警一次，其余只累计计数；窗口内仍照常
-# 刷新状态/递增 strikes，摘流行为不变。
 PROBE_WARN_DEDUPE_SECONDS = max(
     1.0, float(os.environ.get("PROBE_WARN_DEDUPE_SECONDS", "1800")))
 _PROBE_WARN_DEDUPER = WindowDeduper(PROBE_WARN_DEDUPE_SECONDS)
@@ -53,8 +53,6 @@ _PROBE_REASON_LOCK = threading.Lock()
 _PROBE_REASON_COUNTS: dict[str, int] = {}
 _PROBE_REASON_SUPPRESSED = 0
 
-# ``eio`` 只按独立 token 匹配：裸子串会命中文案里恰好含 e/i/o 连写的无关片段
-# （引擎名、路径段等），误归 disk_io_error。
 _EIO_TOKEN_RE = re.compile(r"(^|[^a-z0-9])eio([^a-z0-9]|$)")
 
 
@@ -65,11 +63,58 @@ def _host_id() -> str:
         return "unknown"
 
 
+def _mask_credential(credential_uid: str) -> str:
+    uid = str(credential_uid or "").strip()
+    if not uid:
+        return ""
+    digest = hashlib.sha256(uid.encode("utf-8")).hexdigest()[:8]
+    return f"{uid[:8]}:{digest}"
+
+
+def _runtime_locator(c, runtime_id: int) -> dict:
+    out = {"host_name": "", "instance_name": "", "credential": ""}
+    host = ""
+    cid = 0
+    try:
+        row = c.execute(
+            "SELECT host_name, credential_id FROM agent_runtimes WHERE id=?",
+            (runtime_id,)).fetchone()
+        if row:
+            host = row[0] or ""
+            cid = row[1] or 0
+    except Exception:
+        pass
+    out["host_name"] = host or _host_id()
+    cred_uid = ""
+    try:
+        row = c.execute(
+            "SELECT credential_uid FROM runtime_credentials WHERE id=?", (cid,)).fetchone()
+        cred_uid = (row[0] if row else "") or ""
+    except Exception:
+        pass
+    out["credential"] = _mask_credential(cred_uid)
+    try:
+        row = c.execute(
+            "SELECT device_name, instance_key FROM grape_t_worker_instances "
+            "WHERE credential_uid=? "
+            "ORDER BY last_seen_at DESC LIMIT 1", (cred_uid,)).fetchone()
+        if row:
+            out["instance_name"] = (row[0] or "").strip() or (row[1] or "")
+    except Exception:
+        pass
+    return out
+
+
+def audit_lifecycle(c, runtime_id: int, runtime_name: str, kind: str, detail: dict) -> None:
+    _audit(c, runtime_id, runtime_name, kind, detail)
+
+
 def classify_probe_failure_reason(reason: str) -> str:
-    """把探活/执行失败文案归一为可归因 reason（容量类优先）。"""
     text = str(reason or "").strip().lower()
     if not text:
         return "other"
+    if is_cli_missing_reason(text):
+        return TERMINAL_REASON_CLASS
     if ("no space left" in text or "enospc" in text
             or "errno 28" in text or "没有空间" in text):
         return "enospc"
@@ -83,7 +128,6 @@ def classify_probe_failure_reason(reason: str) -> str:
 
 
 def probe_failure_metrics_snapshot() -> dict:
-    """按 reason 的探活失败计数（随心跳上报；结构化 metric 归因用）。"""
     with _PROBE_REASON_LOCK:
         counts = dict(_PROBE_REASON_COUNTS)
         suppressed = int(_PROBE_REASON_SUPPRESSED)
@@ -91,14 +135,27 @@ def probe_failure_metrics_snapshot() -> dict:
     return {"probe_failure_reason_counts": json.dumps(counts, ensure_ascii=False, sort_keys=True)}
 
 
-def _emit_probe_warning(level: str, event: str, runtime_id: int, engine: str,
-                        reason: str, tail: str) -> bool:
-    """按 host+engine+reason 去重输出探活 WARNING；被折叠时只累计计数并返回 False。"""
-    global _PROBE_REASON_SUPPRESSED
-    reason_class = classify_probe_failure_reason(reason)
-    key = f"{_host_id()}|{engine or '-'}|{reason_class}"
+def _record_probe_observation(reason_class: str, host: str = "") -> None:
+    try:
+        from src.domains.insight.observability import record_engine_probe_failure
+        record_engine_probe_failure(reason=reason_class, host=host)
+    except Exception:
+        pass
     with _PROBE_REASON_LOCK:
         _PROBE_REASON_COUNTS[reason_class] = _PROBE_REASON_COUNTS.get(reason_class, 0) + 1
+
+
+def _emit_probe_warning(level: str, event: str, runtime_id: int, engine: str,
+                        reason: str, tail: str, locator: dict | None = None,
+                        counted: bool = False, host: str = "") -> bool:
+    global _PROBE_REASON_SUPPRESSED
+    reason_class = classify_probe_failure_reason(reason)
+    _loc = locator or {}
+    _host = (str(host or "").strip() or str(_loc.get("host_name", "") or "").strip()
+             or _host_id())
+    key = f"{_host}|{engine or '-'}|{reason_class}"
+    if not counted:
+        _record_probe_observation(reason_class, _host)
     decision = _PROBE_WARN_DEDUPER.note(key)
     if not decision.emit_full:
         with _PROBE_REASON_LOCK:
@@ -114,6 +171,9 @@ def _emit_probe_warning(level: str, event: str, runtime_id: int, engine: str,
             f"in prior window (engine={engine} reason_class={reason_class})")
     getattr(log, level)(
         f"{event}: runtime_id={runtime_id} engine={engine} {tail} "
+        f"host_name={_loc.get('host_name', '') or _host} "
+        f"instance_name={_loc.get('instance_name', '')} "
+        f"credential={_loc.get('credential', '')} "
         f"reason_class={reason_class} "
         f"metric=grape_engine_probe_failure_total{{reason={reason_class}}}")
     return True
@@ -144,11 +204,17 @@ def _runtime_row(c, runtime_id: int):
     try:
         return c.execute(
             "SELECT name, backend_status, backend_reason, backend_checked_at, "
-            "circuit_open_until, circuit_fail_count, circuit_half_open, healthy "
+            "circuit_open_until, circuit_fail_count, circuit_half_open, healthy, host_name "
             "FROM agent_runtimes WHERE id=?", (runtime_id,)).fetchone()
     except Exception:
-        # 存量库尚未迁移（缺列）→ 不阻断主链路（fail-open，旧行为）
-        return None
+        try:
+            row = c.execute(
+                "SELECT name, backend_status, backend_reason, backend_checked_at, "
+                "circuit_open_until, circuit_fail_count, circuit_half_open, healthy "
+                "FROM agent_runtimes WHERE id=?", (runtime_id,)).fetchone()
+            return tuple(row) + ("",) if row else None
+        except Exception:
+            return None
 
 
 def _cooldown_seconds(fail_count: int) -> int:
@@ -165,6 +231,15 @@ def is_capacity_reason(reason: str) -> bool:
     return str(reason or "").strip().lower().startswith(CAPACITY_REASON_PREFIX)
 
 
+def is_no_session_reason(reason: str) -> bool:
+    return str(reason or "").strip().lower().startswith(NO_SESSION_REASON_PREFIX)
+
+
+def _no_session_cooldown_seconds(fail_count: int) -> int:
+    n = max(1, int(fail_count or 1))
+    return min(NO_SESSION_COOLDOWN_SECONDS * (2 ** (n - 1)), NO_SESSION_COOLDOWN_MAX_SECONDS)
+
+
 def _capacity_cooldown_seconds(fail_count: int) -> int:
     n = max(1, int(fail_count or 1))
     return min(CAPACITY_COOLDOWN_SECONDS * (2 ** (n - 1)), CAPACITY_COOLDOWN_MAX_SECONDS)
@@ -178,7 +253,7 @@ def observe_capability(c, runtime_id: int, status: str, reason: str = "",
     row = _runtime_row(c, runtime_id)
     if not row:
         return {}
-    name, prev_status, _prev_reason, _prev_checked, until, fail_count, half, healthy = row
+    name, prev_status, prev_reason, _prev_checked, until, fail_count, half, healthy, host_name = row
     checked_at = checked_at or _now_iso()
     prev_status = (prev_status or "").strip().lower()
     try:
@@ -194,38 +269,50 @@ def observe_capability(c, runtime_id: int, status: str, reason: str = "",
                 _audit(c, runtime_id, name, "backend_recovered",
                        {"prev_status": prev_status})
         elif status == STATUS_UNAVAILABLE:
-            # 缺 CLI：立即摘除认领资格并熔断。首次进入或冷却已过期才开新冷却，
-            # 后续同状态心跳只刷新原因，不重复计数/告警。
+            _reason_class = classify_probe_failure_reason(reason)
+            _terminal = _reason_class == TERMINAL_REASON_CLASS
+            _obs_host = str(host_name or "").strip() or _host_id()
+            _record_probe_observation(_reason_class, _obs_host)
+            _prev_reason_class = classify_probe_failure_reason(prev_reason)
+            _entering_terminal = _terminal and (
+                prev_status not in BLOCKING_STATUSES
+                or _prev_reason_class != TERMINAL_REASON_CLASS)
             _now = datetime.now(timezone.utc)
             _until_ts = _ts(until) if until else None
-            need_open = (prev_status not in BLOCKING_STATUSES) or (not until) \
-                or (_until_ts is not None and _until_ts <= _now.timestamp())
+            need_open = ((prev_status not in BLOCKING_STATUSES) or (not until)
+                         or (_until_ts is not None and _until_ts <= _now.timestamp())
+                         or _entering_terminal)
             if need_open:
-                _until = (_now + timedelta(seconds=CIRCUIT_COOLDOWN_SECONDS)).isoformat()
+                _window = (TERMINAL_UNAVAILABLE_REOPEN_SECONDS if _terminal
+                           else CIRCUIT_COOLDOWN_SECONDS)
+                _until = (_now + timedelta(seconds=_window)).isoformat()
                 c.execute(
                     "UPDATE agent_runtimes SET backend_status=?, backend_reason=?, "
                     "backend_checked_at=?, healthy=0, circuit_open_until=?, "
                     "circuit_half_open=0 WHERE id=?",
                     (status, reason, checked_at, _until, runtime_id))
-                log.warning(
-                    f"ENGINE_BACKEND_UNAVAILABLE: runtime_id={runtime_id} engine={name} "
-                    f"status={status} reason={str(reason)[:240]} "
-                    f"circuit_open_until={_until} (excluded from claiming)")
-                _audit(c, runtime_id, name, "backend_unavailable",
-                       {"status": status, "reason": str(reason)[:500],
-                        "circuit_open_until": _until})
+                if (not _terminal) or _entering_terminal:
+                    _locator = _runtime_locator(c, runtime_id)
+                    _emit_probe_warning(
+                        "warning", "ENGINE_BACKEND_UNAVAILABLE", runtime_id, name, reason,
+                        f"status={status} reason={str(reason)[:240]} terminal={_terminal} "
+                        f"window={_window}s "
+                        f"circuit_open_until={_until} (excluded from claiming)",
+                        locator=_locator, counted=True, host=host_name)
+                    _audit(c, runtime_id, name,
+                           "backend_unavailable_terminal" if _terminal else "backend_unavailable",
+                           {"status": status, "reason": str(reason)[:500],
+                            "terminal": _terminal, "window_seconds": _window,
+                            "circuit_open_until": _until, **_locator})
             else:
                 c.execute(
                     "UPDATE agent_runtimes SET backend_status=?, backend_reason=?, "
                     "backend_checked_at=?, healthy=0 WHERE id=?",
                     (status, reason, checked_at, runtime_id))
         elif status == STATUS_DEGRADED:
-            # 命令在但探活/spawn 失败：摘除认领资格（backend_status 闸门），但**不改写
-            # healthy** —— 保留 #1982 的 spawn_failed 独立计数/阈值语义（偶发资源紧张
-            # 不立即摘除，持续失败由既有阈值降级）。
-            # QA 复审 R1：同时开一次短冷却（120s 起、封顶 600s），冷却结束放行一次半开
-            # 试探；探活 ok / 任务真实执行成功即恢复。这样偶发失败最多让引擎停领一个
-            # 短窗口，不会一直等到 600s 后的下一次 ok 探活（可用性回归）。
+            _reason_class = classify_probe_failure_reason(reason)
+            _obs_host = str(host_name or "").strip() or _host_id()
+            _record_probe_observation(_reason_class, _obs_host)
             _now = datetime.now(timezone.utc)
             _until_ts = _ts(until) if until else None
             _active = _until_ts is not None and _until_ts > _now.timestamp()
@@ -238,17 +325,18 @@ def observe_capability(c, runtime_id: int, status: str, reason: str = "",
                     "backend_checked_at=?, circuit_open_until=?, circuit_fail_count=?, "
                     "circuit_half_open=0 WHERE id=?",
                     (status, reason, checked_at, _until, _strikes, runtime_id))
+                _locator = _runtime_locator(c, runtime_id)
                 _emit_probe_warning(
                     "warning", "ENGINE_BACKEND_DEGRADED", runtime_id, name, reason,
                     f"reason={str(reason)[:240]} strikes={_strikes} cooldown={_cooldown}s "
-                    f"circuit_open_until={_until} (excluded from claiming until cooldown ends)")
+                    f"circuit_open_until={_until} (excluded from claiming until cooldown ends)",
+                    locator=_locator, counted=True, host=host_name)
                 _audit(c, runtime_id, name, "backend_degraded",
                        {"reason": str(reason)[:500], "strikes": _strikes,
-                        "reason_class": classify_probe_failure_reason(reason),
-                        "cooldown_seconds": _cooldown, "circuit_open_until": _until})
+                        "reason_class": _reason_class,
+                        "cooldown_seconds": _cooldown, "circuit_open_until": _until,
+                        **_locator})
             else:
-                # 已有冷却窗口在飞：只刷新原因，不重复计数/告警，也不缩短窗口
-                #（spawn 失败开的 unavailable 熔断不得被一次 degraded 观测降级为更短窗口）
                 _write_status = prev_status if prev_status in BLOCKING_STATUSES else status
                 c.execute(
                     "UPDATE agent_runtimes SET backend_status=?, backend_reason=?, "
@@ -270,26 +358,67 @@ def _open_circuit_in_tx(c, runtime_id: int, reason: str = "") -> dict:
     row = _runtime_row(c, runtime_id)
     if not row:
         return {}
-    name, _prev_status, _prev_reason, _prev_checked, _until, fail_count, _half, _healthy = row
+    name, _prev_status, _prev_reason, _prev_checked, _until, fail_count, _half, _healthy, _host_name = row
     fail_count = int(fail_count or 0) + 1
-    # Issue #6132：容量类失败用独立冷却时长（仍是同一熔断/认领排除入口）。
-    cooldown = (_capacity_cooldown_seconds(fail_count) if is_capacity_reason(reason)
-                else _cooldown_seconds(fail_count))
+    if is_capacity_reason(reason):
+        cooldown = _capacity_cooldown_seconds(fail_count)
+    elif is_no_session_reason(reason):
+        cooldown = _no_session_cooldown_seconds(fail_count)
+    else:
+        cooldown = _cooldown_seconds(fail_count)
     until = (datetime.now(timezone.utc) + timedelta(seconds=cooldown)).isoformat()
     checked_at = _now_iso()
     c.execute(
         "UPDATE agent_runtimes SET backend_status=?, backend_reason=?, backend_checked_at=?, "
         "healthy=0, circuit_open_until=?, circuit_fail_count=?, circuit_half_open=0 WHERE id=?",
         (STATUS_UNAVAILABLE, reason, checked_at, until, fail_count, runtime_id))
-    _emit_probe_warning(
-        "warning", "ENGINE_BACKEND_CIRCUIT_OPEN", runtime_id, name, reason,
+    _kind = "no_session_blacklist" if is_no_session_reason(reason) else "backend_circuit_open"
+    log.warning(
+        f"ENGINE_{_kind.upper()}: runtime_id={runtime_id} engine={name} "
         f"reason={str(reason)[:240]} fail_count={fail_count} cooldown={cooldown}s "
         f"circuit_open_until={until}")
-    _audit(c, runtime_id, name, "backend_circuit_open",
+    _audit(c, runtime_id, name, _kind,
            {"reason": str(reason)[:500], "fail_count": fail_count,
             "cooldown_seconds": cooldown, "circuit_open_until": until})
     return {"runtime_id": runtime_id, "fail_count": fail_count,
             "cooldown_seconds": cooldown, "circuit_open_until": until}
+
+
+def note_no_session_blacklist(cursor, runtime_id: int, detail: str = "") -> dict:
+    if not runtime_id or int(runtime_id) <= 0:
+        return {}
+    return _open_circuit_in_tx(cursor, int(runtime_id),
+                               f"{NO_SESSION_REASON_PREFIX}{str(detail or '')[:240]}")
+
+
+def reap_expired_no_session_blacklist(cursor, now: float | None = None) -> int:
+    _now = datetime.now(timezone.utc).timestamp() if now is None else float(now)
+    try:
+        cursor.execute(
+            "SELECT id, circuit_open_until FROM agent_runtimes "
+            "WHERE backend_reason LIKE ? AND COALESCE(circuit_open_until,'')!=''",
+            (NO_SESSION_REASON_PREFIX + "%",))
+        rows = cursor.fetchall() or []
+    except Exception as e:
+        log.debug(f"reap_expired_no_session_blacklist scan failed: {e}")
+        return 0
+    cleared = 0
+    for rid, until in rows:
+        until_ts = _ts(until)
+        if until_ts is None or until_ts > _now:
+            continue
+        try:
+            cursor.execute(
+                "UPDATE agent_runtimes SET backend_status=?, backend_reason='', "
+                "healthy=1, circuit_open_until='', circuit_fail_count=0, "
+                "circuit_half_open=0 WHERE id=? AND backend_reason LIKE ?",
+                (STATUS_AVAILABLE, rid, NO_SESSION_REASON_PREFIX + "%"))
+            cleared += 1
+            log.info(f"ENGINE_NO_SESSION_BLACKLIST_EXPIRED: runtime_id={rid} "
+                     f"(blacklist window elapsed, healthy restored)")
+        except Exception as e:
+            log.debug(f"reap_expired_no_session_blacklist update rid={rid} failed: {e}")
+    return cleared
 
 
 def _db():
@@ -346,15 +475,13 @@ def claim_allowed(runtime_id: int, now: float | None = None, cursor=None) -> boo
         return True
     if not row:
         return True
-    _name, status, _reason, _checked, until, _fail_count, half, _healthy = row
+    _name, status, _reason, _checked, until, _fail_count, half, _healthy, _host_name = row
     if not claim_eligible(status, until, half, _now):
         return False
-    # Issue #4346：session 通道闸门（session/new 熔断 / provider 缺失）与 backend
-    # 熔断同尺——派发选中与认领必须一致，否则会「选中即被拒」空转到 stale 判死。
     try:
         from src.domains.runtime.engine import session_guard as _sg
         return _sg.session_claim_allowed(runtime_id, now=_now, cursor=cursor)
-    except Exception:  # noqa: BLE001 - session 闸门故障按放行（fail-open 旧行为）
+    except Exception:
         return True
 
 
@@ -362,7 +489,7 @@ def note_claim_started(c, runtime_id: int) -> None:
     row = _runtime_row(c, runtime_id)
     if not row:
         return
-    name, status, reason, _checked, until, _fail_count, half, _healthy = row
+    name, status, reason, _checked, until, _fail_count, half, _healthy, _host_name = row
     status = (status or "").strip().lower()
     if status not in BLOCKING_STATUSES or not until:
         return
@@ -372,7 +499,6 @@ def note_claim_started(c, runtime_id: int) -> None:
         c.execute("UPDATE agent_runtimes SET circuit_half_open=1 WHERE id=?", (runtime_id,))
         log.info(f"ENGINE_BACKEND_HALF_OPEN: runtime_id={runtime_id} engine={name} "
                  f"reason={str(reason or '')[:200]}")
-    # Issue #4346：session 通道半开占位（与 backend 半开相互独立）
     try:
         from src.domains.runtime.engine import session_guard as _sg
         _sg.note_session_probe_started(c, runtime_id)
@@ -388,10 +514,9 @@ def note_claim_outcome(c, runtime_id: int, backend_failed: bool = False,
     row = _runtime_row(c, runtime_id)
     if not row:
         return
-    name, status, _reason, _checked, until, fail_count, _half, _healthy = row
+    name, status, _reason, _checked, until, fail_count, _half, _healthy, _host_name = row
     status = (status or "").strip().lower()
     if not executed:
-        # 未取得真实执行证据：不释放，复位半开并沿用短冷却，避免「探活前无限卡半开」
         if status in BLOCKING_STATUSES or until:
             _cooldown = _degraded_cooldown_seconds(int(fail_count or 1))
             _until = (datetime.now(timezone.utc)

@@ -1,16 +1,3 @@
-"""Issue #3751：401 凭据拒绝必须「可定位 + 可统计」——日志补字段，并落一行拒绝事实。
-
-现场：未注册主机 `<external-ip>` 用失效 `rta_` 凭据每 ~70 秒重试一次（48–52 次/小时），
-日志只有 `prefix=... ip=...`：分不清被拒动作（claim/heartbeat/env/whoami），而
-`_require_credential_ctx` 的 401 **完全没有日志**。
-
-契约（401 语义与响应体不变，只是把拒绝「说清楚 + 记下来」）：
-  1. WARNING 带 `fp=`（sha256 短指纹，不再打明文前缀）/ `ip=` / `method=` / `path=` /
-     `cred_id=` / `status=` / `reason=`；
-  2. 每次 401 落一条 `grape_t_obs_runtime_credential_rejects`（指纹/ip/method/path/reason/凭据 id+状态）；
-  3. 落库链路异常**不影响** 401 返回（状态码与响应体不变）；
-  4. `_require_credential_ctx`（whoami/env/sandbox 等）同口径，不再零痕迹。
-"""
 import os
 import sys
 
@@ -138,7 +125,6 @@ def test_non_rta_prefix_is_recorded_as_bad_prefix(warnings):
 
 
 def test_anonymous_request_is_not_ledgered(warnings):
-    """无 Authorization 头的匿名探测不是凭据问题：不落台账、不刷 WARNING。"""
     with pytest.raises(HTTPException) as exc:
         rt._auth_credential(_req(token=""))
     assert exc.value.status_code == 401
@@ -147,7 +133,6 @@ def test_anonymous_request_is_not_ledgered(warnings):
 
 
 def test_require_credential_ctx_is_no_longer_silent(warnings):
-    """whoami/env/sandbox 路径走 `_require_credential_ctx`：原先 401 零日志、零台账。"""
     with pytest.raises(HTTPException) as exc:
         rt._require_credential_ctx(_req(path="/api/runtime/whoami", method="GET"))
     assert exc.value.status_code == 401
@@ -159,7 +144,6 @@ def test_require_credential_ctx_is_no_longer_silent(warnings):
 
 
 def test_repeated_same_dimension_warning_is_downsampled(warnings):
-    """同维度每分钟只留 1 条 WARNING（公网可达的端点，日志量不能由请求方放大）。"""
     for _ in range(5):
         with pytest.raises(HTTPException):
             rt._auth_credential(_req())
@@ -167,11 +151,6 @@ def test_repeated_same_dimension_warning_is_downsampled(warnings):
 
 
 def test_forged_xff_cannot_split_or_amplify_dimension(warnings):
-    """XFF 只在直连 peer 是受信反代时采信（#3878/#4347 同一口径）：
-
-    公网直连伪造/轮换 X-Forwarded-For（含超长长尾）既不能换掉台账/告警的 IP 维度，
-    也不能绕过同维度 60s 降采样把台账行或 WARNING 放大（Issue #3751 复审口径 2）。
-    """
     forged = "Z" * 64
     for i in range(10):
         with pytest.raises(HTTPException):
@@ -184,7 +163,6 @@ def test_forged_xff_cannot_split_or_amplify_dimension(warnings):
 
 
 def test_ledger_failure_does_not_change_401(monkeypatch):
-    """落库链路炸了也必须照常 401（诊断是旁路，拒绝语义优先）。"""
     import src.domains.insight.public as insight_public
 
     def _boom(**kwargs):
@@ -198,12 +176,6 @@ def test_ledger_failure_does_not_change_401(monkeypatch):
 
 
 def test_throttle_escalation_feeds_fingerprint_into_summary(warnings, monkeypatch):
-    """分钟预算升级到 429 时，聚合维度只带 sha256 指纹（#860 / #3751 验收）。
-
-    统一 401 出口后，429/封禁摘要若把 `token[:10]` 当维度，等于在日志里重新落一份
-    凭据材料。分钟摘要本身受「每窗口 1 条」节流（首条摘要即 reject、调用方不输出），
-    故这里直接钉住升级时刻记账的维度值：必须是指纹，不能是明文前缀。
-    """
     from src.domains.runtime.routes.auth_failure_budget import auth_failure_gate
 
     monkeypatch.setenv("RUNTIME_AUTH_FAIL_MINUTE_LIMIT", "2")
@@ -228,7 +200,6 @@ def test_throttle_escalation_feeds_fingerprint_into_summary(warnings, monkeypatc
 
 
 def test_ban_summary_keeps_fingerprint_not_token_prefix(warnings, monkeypatch):
-    """小时预算升级到短期封禁时，聚合摘要同样只带指纹，且台账照常落库。"""
     monkeypatch.setenv("RUNTIME_AUTH_FAIL_MINUTE_LIMIT", "1000")
     monkeypatch.setenv("RUNTIME_AUTH_FAIL_HOUR_LIMIT", "2")
     monkeypatch.setenv("RUNTIME_AUTH_BAN_SECONDS", "600")
@@ -252,7 +223,6 @@ def test_ban_summary_keeps_fingerprint_not_token_prefix(warnings, monkeypatch):
 
 
 def test_ban_period_blocks_without_extra_ledger_rows(warnings, monkeypatch):
-    """封禁期内入口直接 429：不再计数/不再落行，也不放大日志。"""
     monkeypatch.setenv("RUNTIME_AUTH_FAIL_MINUTE_LIMIT", "1000")
     monkeypatch.setenv("RUNTIME_AUTH_FAIL_HOUR_LIMIT", "1")
     for _ in range(2):

@@ -1,14 +1,3 @@
-"""Issue #3750：403 拒绝必须「可定位 + 可统计」——日志补 event/reason，并落一行拒绝事实。
-
-现场：`grape-dev/grape` 1 小时 54 次 `Webhook rejected: token mismatch`，同窗口正常事件仍通过
-（配置侧残留旧 secret）。webhook 不重放 → 被丢弃的 Push Hook 永久丢失且此前无任何速率信号。
-
-契约（403 语义与响应体不变，只是把拒绝「说清楚 + 记下来」）：
-  1. WARNING 带 `event=` / `reason=`（absent|mismatch）/ 两端指纹 / 来源 IP；
-  2. 每次 403 落一条 `grape_t_obs_webhook_rejects`（repo_key/provider/event/ip/指纹/reason）；
-  3. 落库链路异常**不影响** 403 返回（响应体与状态码不变）；
-  4. 404 unmanaged 同样带 `event=` / `ip=`（不再只能靠 request_id 反查）。
-"""
 import json
 import os
 import sys

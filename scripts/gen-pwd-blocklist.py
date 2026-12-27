@@ -1,16 +1,11 @@
 #!/usr/bin/env python3
-"""重新生成前端弱密码黑名单（与后端 src/domains/mgmt/auth/password.py 同源）。
-
-用法：.venv/bin/python scripts/gen-pwd-blocklist.py
-后端 _WEAK_PASSWORDS 变更后运行一次，产物 src/api/frontend/shell/js/pwd-blocklist.js。
-"""
 import json
 import pathlib
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from src.domains.mgmt.auth.password import _WEAK_PASSWORDS  # noqa: E402
+from src.domains.mgmt.auth.password import _WEAK_PASSWORDS
 
 words = sorted(_WEAK_PASSWORDS)
 out = ROOT / "src/api/frontend/shell/js/pwd-blocklist.js"

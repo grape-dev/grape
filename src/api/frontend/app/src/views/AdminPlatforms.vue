@@ -611,17 +611,17 @@ onMounted(load)
 .ap-input { flex: 1; min-width: 150px; padding: 8px 10px; border: 1px solid #d2d2d7; border-radius: 8px; font-size: 13px; color: #1d1d1f; background: #fff; }
 .ap-input:focus { outline: none; border-color: #0071e3; box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.14); }
 .ap-check { display: inline-flex; align-items: center; gap: 4px; font-size: 12.5px; color: #3a3a3c; }
-.ap-btn { padding: 8px 16px; border: 0; border-radius: 980px; background: #0071e3; color: #fff; cursor: pointer; font-size: 13px; font-weight: 500; }
-.ap-btn-ghost { background: #f5f5f7; color: #1d1d1f; }
-.ap-btn-ghost:hover { background: #ececef; }
-.ap-btn-danger { background: #e5484d; }
-.ap-btn-danger:hover { background: #d13d42; }
+.ap-btn { padding: 8px 16px; border: 1px solid transparent; border-radius: 10px; background: #1d1d1f; color: #fff; cursor: pointer; font-size: 13px; font-weight: 600; }
+.ap-btn:hover { background: color-mix(in srgb, #1d1d1f 82%, #fff); }
+.ap-btn-ghost { background: #fff; color: #1d1d1f; border-color: #d2d2d7; }
+.ap-btn-ghost:hover { background: #f5f5f7; border-color: #b8b8bf; }
+.ap-btn-danger { background: #fff; color: #b3261e; border-color: #b3261e; }
+.ap-btn-danger:hover { background: #b3261e; border-color: #b3261e; color: #fff; }
 .ap-confirm-mask { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.35); display: flex; align-items: center; justify-content: center; z-index: 2000; }
 .ap-confirm-dialog { width: min(92vw, 520px); background: #fff; border-radius: 14px; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.18); padding: 20px 22px; color: #1d1d1f; }
 .ap-confirm-title { font-size: 15px; font-weight: 600; margin: 0 0 10px; }
 .ap-confirm-btns { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; }
 .ap-confirm-text { line-height: 1.7; color: #1d1d1f; margin: 0; }
-.ap-btn:hover { background: #0077ed; }
 .ap-icon { padding: 4px 10px; border: 1px solid #d2d2d7; border-radius: 980px; background: #fff; font-size: 12px; color: #0071e3; cursor: pointer; }
 .ap-icon.danger { color: #b3261e; border-color: #f0c9c5; }
 .ap-hint { color: #6e6e73; font-size: 13px; padding: 8px 4px; }

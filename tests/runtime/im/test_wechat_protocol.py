@@ -1,8 +1,3 @@
-"""微信 ilink 协议层测试（Issue #1728 M1）。
-
-覆盖：请求头/鉴权、base_info、版本编码、容错访问器、媒体描述解析、
-`ret` 语义与 HTTP 客户端重试/`ret=-14` 暂停标记、4000 分块边界。
-"""
 import asyncio
 import json
 

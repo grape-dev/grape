@@ -1,19 +1,3 @@
-"""Issue #520：bound claim（按 task/event 原子认领）+ 能力协商 + 许可对号 lookup 测试。
-
-覆盖 Spec v2 验收用例 1-12：
-1  bound claim 精确领取目标 B，旧任务 A 状态不变
-2  task/event 任一不匹配 → 无任务，不改其他任务
-3  expected 只传一项 → 明确 4xx 拒绝
-4  未传 expected（旧路径）→ FIFO 保持
-5  能力协商端点返回 200 + bound_claim 能力位
-6  空队列 bound claim 返回 null
-7  lookup 对号成功 + bound claim 闭环
-8  lookup 未命中返回 null
-9  他人 runtime_id → 403（凭据归属校验）
-10 event_seq=0 / 缺参 → 4xx 拒绝
-11 claim-capabilities 含 task_lookup 能力位
-12 FIFO 回归（claim / claim-by-tag 主路径零改动）
-"""
 import hashlib
 import secrets
 
@@ -114,12 +98,10 @@ class TestBoundClaim:
         rid = _register(client, token)
         a = _enqueue("a", rid, 5211, created_off=120)
         b = _enqueue("b", rid, 5212)
-        # event_seq 不匹配
         r = client.post(f"/api/runtime/runtimes/{rid}/tasks/claim-bound",
                         headers={"Authorization": f"Bearer {token}"},
                         json={"expected_task_id": b, "expected_event_seq": 999999})
         assert r.status_code == 200 and r.json()["task"] is None
-        # task_id 不匹配
         r = client.post(f"/api/runtime/runtimes/{rid}/tasks/claim-bound",
                         headers={"Authorization": f"Bearer {token}"},
                         json={"expected_task_id": "t_nonexistent", "expected_event_seq": 5212})
@@ -133,10 +115,8 @@ class TestBoundClaim:
         rid = _register(client, token)
         first = _enqueue("s1", rid, 5221, issue_session_id="is-b520")
         running = _enqueue("s2", rid, 5222, issue_session_id="is-b520")
-        # 先领 first（占住串行槽）
         claimed = service.claim(rid)
         assert claimed and claimed["id"] == first
-        # 同串行槽的 running 任务不可被 bound claim 领取
         r = client.post(f"/api/runtime/runtimes/{rid}/tasks/claim-bound",
                         headers={"Authorization": f"Bearer {token}"},
                         json={"expected_task_id": running, "expected_event_seq": 5222})
@@ -146,7 +126,6 @@ class TestBoundClaim:
     def test_case3_expected_partial_rejected(self, client):
         token = _make_token("b520-cred-3")
         rid = _register(client, token)
-        # bound 端点只传一项 → 模型成对校验 422
         r = client.post(f"/api/runtime/runtimes/{rid}/tasks/claim-bound",
                         headers={"Authorization": f"Bearer {token}"},
                         json={"expected_task_id": "t_x"})
@@ -155,11 +134,9 @@ class TestBoundClaim:
                         headers={"Authorization": f"Bearer {token}"},
                         json={"expected_event_seq": 5202})
         assert 400 <= r.status_code < 500, r.text
-        # bound 端点完全不传 → 400（缺参明确拒绝）
         r = client.post(f"/api/runtime/runtimes/{rid}/tasks/claim-bound",
                         headers={"Authorization": f"Bearer {token}"}, json={})
         assert r.status_code == 400, r.text
-        # 旧 claim 路径只传一项同样拒绝（不静默 FIFO）
         r = client.post(f"/api/runtime/runtimes/{rid}/tasks/claim",
                         headers={"Authorization": f"Bearer {token}"},
                         json={"expected_task_id": "t_x"})
@@ -198,7 +175,6 @@ class TestBoundClaim:
         token = _make_token("b520-cred-7")
         rid = _register(client, token)
         target = _enqueue("t7", rid, 5247)
-        # ① lookup 对号
         r = client.get(f"/api/runtime/runtimes/{rid}/tasks/lookup?expected_event_seq=5247",
                        headers={"Authorization": f"Bearer {token}"})
         assert r.status_code == 200, r.text
@@ -206,14 +182,12 @@ class TestBoundClaim:
         assert found and found["task_id"] == target
         assert found["event_seq"] == 5247 and found["issue_id"] == "#520"
         assert set(found) == {"task_id", "issue_id", "event_seq", "agent_type", "created_at"}
-        # ② bound claim 原子领取
         r = client.post(f"/api/runtime/runtimes/{rid}/tasks/claim-bound",
                         headers={"Authorization": f"Bearer {token}"},
                         json={"expected_task_id": found["task_id"],
                               "expected_event_seq": found["event_seq"]})
         assert r.status_code == 200 and r.json()["task"]["id"] == target
         assert service.get_task(target)["status"] == "running"
-        # ③ 已被领走 → lookup 未命中（许可已消费）
         r = client.get(f"/api/runtime/runtimes/{rid}/tasks/lookup?expected_event_seq=5247",
                        headers={"Authorization": f"Bearer {token}"})
         assert r.status_code == 200 and r.json()["task"] is None
@@ -231,7 +205,6 @@ class TestBoundClaim:
         rid_a = _register(client, token_a, device="b520-dev-a")
         rid_b = _register(client, token_b, device="b520-dev-b")
         target = _enqueue("t9", rid_a, 5259)
-        # 凭据 A 访问他人 runtime B → 403
         r = client.get(f"/api/runtime/runtimes/{rid_b}/tasks/lookup?expected_event_seq=5259",
                        headers={"Authorization": f"Bearer {token_a}"})
         assert r.status_code == 403, r.text
@@ -242,7 +215,6 @@ class TestBoundClaim:
         r = client.get(f"/api/runtime/runtimes/{rid_b}/tasks/claim-capabilities",
                        headers={"Authorization": f"Bearer {token_a}"})
         assert r.status_code == 403, r.text
-        # 无凭据 → 401
         r = client.get(f"/api/runtime/runtimes/{rid_a}/tasks/lookup?expected_event_seq=5259")
         assert r.status_code == 401
         assert service.get_task(target)["status"] == "queued", "归属校验失败不得触发领取"
@@ -267,7 +239,6 @@ class TestBoundClaim:
         assert caps["task_lookup"] is True, "能力协商必须暴露 task_lookup 位"
 
     def test_case12_lookup_pool_task_shared_queue(self, client):
-        """runtime_id=0 共享池任务的 lookup 骨架回归（claim 候选骨架含共享池）。"""
         token = _make_token("b520-cred-12")
         rid = _register(client, token)
         target = _enqueue("t12", 0, 5212, pool_agent_type="issue", pool_tag="b520tag")
@@ -309,13 +280,11 @@ class TestBoundClaimByTag:
                         json={"expected_task_id": a, "expected_event_seq": 999999})
         assert r.status_code == 200 and r.json()["task"] is None
         assert service.get_task(a)["status"] == "queued", "不匹配不得领取"
-        # 缺 expected → 400
         r = client.post(f"/api/runtime/runtimes/{rid}/tasks/claim-by-tag-bound/b520tag",
                         headers={"Authorization": f"Bearer {token}"}, json={})
         assert r.status_code == 400, r.text
 
     def test_case12_claim_by_tag_fifo_regression(self, client):
-        """旧 claim-by-tag 路径 FIFO 回归（未传 expected 保持原行为）。"""
         token, rid = self._setup_tag_engine(client)
         a = _enqueue("td", 0, 5281, pool_agent_type="issue", pool_tag="b520tag", created_off=120)
         _enqueue("te", 0, 5282, pool_agent_type="issue", pool_tag="b520tag")

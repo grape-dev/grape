@@ -1,11 +1,3 @@
-"""Issue #6754：全新 SQLite 库无 user_accounts 旧表时，D32 迁移应按「无历史账号」正常结束。
-
-三类分支（隔离 SQLite 库）：
-1. 无旧表 + grape_accounts 可读 → run_migration 正常返回，不上抛；
-2. 旧表存在 → 原迁移逻辑执行，重复执行幂等（不产生重复账号）；
-3. 无旧表 + 目标表缺失 → 异常上抛（不得降级为成功）。
-另覆盖 _ensure_migrated_column 异常收敛：仅忽略「列已存在」类错误。
-"""
 import sqlite3
 import threading
 
@@ -13,7 +5,6 @@ import pytest
 
 import scripts.migrate_user_accounts_to_grape as mig
 
-# user_accounts 全量列集（_migrate_user_accounts 的 SELECT 契约）
 _UA_COLUMNS = [
     "id INTEGER PRIMARY KEY", "username TEXT", "password_hash TEXT",
     "nickname TEXT", "token_version INTEGER", "gitcode_id TEXT",
@@ -30,7 +21,6 @@ _GRAPE_COLUMNS = [
     "updated_at TEXT",
 ]
 
-# 阶段 2 关联表清单（缺表会让 _update_related_tables 直接抛错）
 _RELATED = {
     "user_repos": "user_id", "chat_conversations": "user_id",
     "organization": "owner_id", "org_member": "user_id",
@@ -51,7 +41,6 @@ _RELATED_EXTRA = {"issue": "scene_user_id", "binding_tickets": "original_user_id
 
 @pytest.fixture
 def d32(monkeypatch, tmp_path):
-    """隔离库：替换迁移脚本的 db / db_lock 模块全局。"""
     conn = sqlite3.connect(str(tmp_path / "d32.db"), check_same_thread=False)
     monkeypatch.setattr(mig, "db", conn)
     monkeypatch.setattr(mig, "db_lock", threading.RLock())
@@ -72,7 +61,6 @@ def _create_related_tables(conn):
 
 
 def test_fresh_install_no_legacy_table_skips(d32):
-    """分支 1：无 user_accounts 且 grape_accounts 可读 → 正常结束。"""
     _create_grape_accounts(d32)
     d32.execute("INSERT INTO grape_accounts (username) VALUES ('admin')")
     d32.commit()
@@ -81,12 +69,10 @@ def test_fresh_install_no_legacy_table_skips(d32):
     assert id_map == {}
     assert d32.execute("SELECT COUNT(*) FROM grape_accounts").fetchone()[0] == 1
 
-    # 幂等：重复执行同样正常结束
     assert mig.run_migration(False) == {}
 
 
 def test_legacy_table_migrates_and_idempotent(d32):
-    """分支 2：旧表存在 → 迁移正常执行；重复执行不产生重复账号。"""
     _create_grape_accounts(d32)
     _create_related_tables(d32)
     cols = ", ".join(x.split()[0] for x in _UA_COLUMNS)
@@ -105,14 +91,12 @@ def test_legacy_table_migrates_and_idempotent(d32):
     migrated = d32.execute("SELECT migrated FROM user_accounts WHERE id=1").fetchone()[0]
     assert migrated == 1
 
-    # 幂等：重复执行不产生重复账号
     mig.run_migration(False)
     count = d32.execute("SELECT COUNT(*) FROM grape_accounts WHERE username='alice'").fetchone()[0]
     assert count == 1
 
 
 def test_fresh_install_without_target_table_raises(d32):
-    """分支 3：无旧表且目标表缺失 → 异常上抛（/readyz 依赖该失败标记）。"""
     d32.execute("CREATE TABLE unrelated (x INTEGER)")
     d32.commit()
     with pytest.raises(sqlite3.OperationalError):
@@ -120,11 +104,9 @@ def test_fresh_install_without_target_table_raises(d32):
 
 
 def test_ensure_migrated_column_ignores_only_duplicate(d32, monkeypatch):
-    """异常收敛：duplicate column 忽略；其余异常上抛。"""
     d32.execute(f"CREATE TABLE user_accounts ({', '.join(_UA_COLUMNS)})")
     d32.commit()
 
-    # 首次添加成功，重复添加（duplicate column）被忽略
     mig._ensure_migrated_column()
     mig._ensure_migrated_column()
     has_col = d32.execute(
@@ -132,7 +114,6 @@ def test_ensure_migrated_column_ignores_only_duplicate(d32, monkeypatch):
     ).fetchone()
     assert has_col is not None
 
-    # 其他异常必须上抛（不得无差别吞掉）
     class Boom(Exception):
         pass
 

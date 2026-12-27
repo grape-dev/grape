@@ -1,16 +1,15 @@
 import re
 
-# fenced code block：``` 开闭围栏（含 ~~~ 围栏），跨行
 _FENCED_RE = re.compile(r"(?:```|~~~).*?(?:```|~~~)", re.DOTALL)
 _INLINE_RE = re.compile(r"`+[^`\n]*`+")
 _QUOTE_RE = re.compile(r"^\s*>.*$", re.MULTILINE)
 _ISSUE_REF_RE = re.compile(r"#(\d+)")
 _EXPLICIT_REF_RE = re.compile(r"(?:closes|related|关联)\s*#(\d+)", re.IGNORECASE)
-# Issue #6585：合入门禁只认声明式关联。「参照/参见/见 #N」等引用性提及是背景引用，
-# 不能据此把其他 Issue 的历史结论带进当前 PR 的门禁。
 _DECLARATIVE_REF_RE = re.compile(
+    r"(?<![A-Za-z])(?<!not\s)(?<!never\s)(?<!n't\s)"
+    r"(?<!不)(?<!未)(?<!没)(?<!没有)"
     r"(?:fix(?:es|ed)?|close[sd]?|resolve[sd]?|related|关联|修复|关闭)"
-    r"\s*(?:issues?\s*)?#(\d+)",
+    r"\s*[:：]?\s*(?:for\s+)?(?:issues?\s*)?#(\d+)",
     re.IGNORECASE,
 )
 
@@ -37,11 +36,27 @@ def extract_related_issue_nums(text: str, strict: bool = False) -> list:
     return nums
 
 
-def extract_declarative_issue_nums(text: str) -> list:
-    """仅提取声明式关联 Issue 号（fixes/closes/修复/关联/关闭 #N）。
+_REF_CANDIDATE_RE = re.compile(r"#([A-Za-z0-9]+)")
 
-    引用性提及（参照 #N / 参见 #N / 见 #N）属背景引用，不进入关联集合。
-    """
+
+def extract_related_issue_refs(text: str) -> list:
+    from src.kernel.issue_ident import native_issue_number, normalize_issue_ident
+
+    cleaned = strip_nonsemantic_context(text or "")
+    if not cleaned:
+        return []
+    refs: list = []
+    for match in _REF_CANDIDATE_RE.finditer(cleaned):
+        norm = normalize_issue_ident(match.group(1))
+        if not norm or norm == "0":
+            continue
+        ref = native_issue_number(norm)
+        if ref not in refs:
+            refs.append(ref)
+    return refs
+
+
+def extract_declarative_issue_nums(text: str) -> list:
     cleaned = strip_nonsemantic_context(text or "")
     if not cleaned:
         return []
@@ -53,19 +68,64 @@ def extract_declarative_issue_nums(text: str) -> list:
     return nums
 
 
+def extract_e2e_issue_nums(items) -> list:
+    nums: list[int] = []
+    _keys = ("number", "issue_num", "iid", "issue_link", "web_url", "url")
+    for item in items or []:
+        raws = [item.get(k) for k in _keys] if isinstance(item, dict) else [item]
+        number = 0
+        for raw in raws:
+            if raw is None or raw == "":
+                continue
+            if isinstance(raw, int):
+                number = raw
+                break
+            match = re.search(r"(\d+)\s*$", str(raw).strip())
+            if match:
+                number = int(match.group(1))
+                break
+        if number > 0 and number not in nums:
+            nums.append(number)
+    return nums
+
+
+_ISSUE_URL_RE = re.compile(r"/issues/(\d+)")
+
 _BRANCH_ISSUE_RE = re.compile(r"issue[-_](\d+)", re.IGNORECASE)
 
 
+def extract_explicit_issue_nums(text: str) -> list:
+    cleaned = strip_nonsemantic_context(text or "")
+    if not cleaned:
+        return []
+    nums: list[int] = extract_declarative_issue_nums(cleaned)
+    for m in _ISSUE_URL_RE.finditer(cleaned):
+        n = int(m.group(1))
+        if n != 0 and n not in nums:
+            nums.append(n)
+    return nums
+
+
+def parse_inner_issue_nums(inner) -> list:
+    numbers: list[int] = []
+    if isinstance(inner, (list, tuple)):
+        for item in inner:
+            raw = item.get("number", item.get("iid")) if isinstance(item, dict) else item
+            try:
+                number = int(str(raw).strip().lstrip("#").rsplit("#", 1)[-1])
+            except (TypeError, ValueError):
+                number = 0
+            if number > 0 and number not in numbers:
+                numbers.append(number)
+    elif isinstance(inner, str):
+        for match in re.finditer(r"#(\d+)", inner):
+            number = int(match.group(1))
+            if number > 0 and number not in numbers:
+                numbers.append(number)
+    return numbers
+
+
 def extract_structured_pr_issue_nums(pr_detail: dict) -> list:
-    """从 PR 结构化字段解析关联 Issue 号（不读正文/标题）。
-
-    结构化信号取并集，而非按来源短路：``issues``（平台原生 PR↔Issue 关联）、
-    ``inner_issue_nums``（GitCode 关联编码）、PR 源分支名 ``issue-N``（结构化 head.ref，
-    开发分支即闭环目标）。并集交给唯一性判定：任一来源指向不同 Issue 即歧义，不猜。
-
-    正文里的 `#N` 只是引用文本：会混入被巡检关闭的旧 PR 号与同号 PR/Issue，不能作为
-    对账派发依据。
-    """
     numbers = []
     if isinstance(pr_detail, dict):
         linked = pr_detail.get("issues")
@@ -79,13 +139,7 @@ def extract_structured_pr_issue_nums(pr_detail: dict) -> list:
                 if number > 0:
                     numbers.append(number)
         inner = pr_detail.get("inner_issue_nums")
-        if isinstance(inner, list):
-            inner = ",".join(str(x) for x in inner)
-        if isinstance(inner, str):
-            for match in re.finditer(r"#(\d+)", inner):
-                number = int(match.group(1))
-                if number > 0:
-                    numbers.append(number)
+        numbers.extend(parse_inner_issue_nums(inner))
         branch = pr_detail.get("source_branch") or ""
         if not branch and isinstance(pr_detail.get("head"), dict):
             branch = (pr_detail.get("head") or {}).get("ref") or ""
@@ -95,14 +149,57 @@ def extract_structured_pr_issue_nums(pr_detail: dict) -> list:
     return list(dict.fromkeys(numbers))
 
 
-def extract_pr_issue_nums(pr_detail: dict) -> list:
-    """PR ↔ Issue 关联全集：结构化信号并集 + PR 标题 `#N`，排除 PR 自身编号。
+def parse_inner_issue_refs(inner) -> list:
+    from src.kernel.issue_ident import native_issue_number, normalize_issue_ident
 
-    标题经 `extract_related_issue_nums` 的 Issue #728 上下文过滤（代码块内不算）。
-    排除自身编号是防「同号 PR/Issue」碰撞：标题写 `#<本 PR 号>` 不得把 PR 关联到
-    同号 Issue。PR 正文不参与。待合入扫描与 405 回退共用本函数，避免口径分叉。
-    """
-    nums = extract_structured_pr_issue_nums(pr_detail)
+    refs: list = []
+    if isinstance(inner, (list, tuple)):
+        for item in inner:
+            raw = item.get("number", item.get("iid")) if isinstance(item, dict) else item
+            norm = normalize_issue_ident(raw)
+            if not norm or norm == "0":
+                continue
+            ref = native_issue_number(norm)
+            if ref not in refs:
+                refs.append(ref)
+    elif isinstance(inner, str):
+        refs.extend(extract_related_issue_refs(inner))
+    return refs
+
+
+def extract_structured_pr_issue_refs(pr_detail: dict) -> list:
+    from src.kernel.issue_ident import native_issue_number, normalize_issue_ident
+
+    refs: list = []
+    if not isinstance(pr_detail, dict):
+        return refs
+    linked = pr_detail.get("issues")
+    if isinstance(linked, list):
+        for item in linked:
+            raw = item.get("number") if isinstance(item, dict) else None
+            norm = normalize_issue_ident(raw)
+            if not norm or norm == "0":
+                continue
+            ref = native_issue_number(norm)
+            if ref not in refs:
+                refs.append(ref)
+    for ref in parse_inner_issue_refs(pr_detail.get("inner_issue_nums")):
+        if ref not in refs:
+            refs.append(ref)
+    branch = pr_detail.get("source_branch") or ""
+    if not branch and isinstance(pr_detail.get("head"), dict):
+        branch = (pr_detail.get("head") or {}).get("ref") or ""
+    match = _BRANCH_ISSUE_RE.search(str(branch))
+    if match:
+        ref = native_issue_number(match.group(1))
+        if ref not in refs:
+            refs.append(ref)
+    return refs
+
+
+def extract_pr_issue_nums(pr_detail: dict) -> list:
+    structured = extract_structured_pr_issue_nums(pr_detail)
+    nums = list(structured)
     if not isinstance(pr_detail, dict):
         return nums
     for number in extract_related_issue_nums(str(pr_detail.get("title") or "")):
@@ -112,10 +209,9 @@ def extract_pr_issue_nums(pr_detail: dict) -> list:
         own = int(pr_detail.get("number") or 0)
     except (TypeError, ValueError):
         own = 0
-    return [number for number in nums if number != own]
+    return [number for number in nums if number != own or number in structured]
 
 
 def unique_linked_issue(pr_detail: dict) -> int | None:
-    """唯一可确定的关联 Issue 号；零或多个候选 → None（歧义一律 fail-closed）。"""
     numbers = extract_pr_issue_nums(pr_detail)
     return numbers[0] if len(numbers) == 1 else None

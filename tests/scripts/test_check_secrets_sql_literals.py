@@ -1,4 +1,3 @@
-"""Issue #5993 C 档：check-secrets.py 扩 SQL token/secret 明文（默认告警）。"""
 from __future__ import annotations
 
 import importlib.util

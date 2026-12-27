@@ -1,16 +1,3 @@
-"""Issue #3794（QA #1981 C1）：(event_seq, status) 组合索引必须走注册式迁移。
-
-背景
-----
-该索引曾写进老轨 `_create_indexes()`，而老轨只在「版本表为空首跑」或「执行器
-异常兜底」时执行；存量库已盖 legacy-stamp（202610300001），启动时完全不跑，
-三库模式下 runtime 域进程更是只跑登记迁移 → 1205 根因（NOT EXISTS 逐行扫热表）
-在生产未消除。本用例钉住三条契约：
-
-1. 迁移已登记（version=202611240009 / kind=safe / domains=runtime）；
-2. fn 幂等：建组合索引 + 回收左前缀冗余 idx_agent_tasks_event，重跑不报错；
-3. 老轨 `_create_indexes()` 内不得再出现该索引（否则存量库仍不会建）。
-"""
 import inspect
 import sqlite3
 
@@ -26,7 +13,6 @@ REDUNDANT = "idx_agent_tasks_event"
 
 @pytest.fixture()
 def conn(tmp_path, monkeypatch):
-    """独立 sqlite 库：agent_tasks + 旧的 event_seq 单列索引（模拟存量库）。"""
     c = sqlite3.connect(str(tmp_path / "mig3794.db"))
     c.executescript(
         """
@@ -41,8 +27,6 @@ def conn(tmp_path, monkeypatch):
     c.commit()
     from src.kernel import session_manager
     monkeypatch.setattr(session_manager, "db", c)
-    # 三库拓扑（配了 runtime DSN）下 _migration_conn 会切到真 runtime 库，本用例只验 DDL
-    # 语义，强制回落到 fixture 的 sqlite 连接，保证有 DSN 的开发机/CI 同样可跑。
     monkeypatch.setattr(db_setup, "_migration_conn", lambda domain, default=None: c)
     return c
 
@@ -70,19 +54,13 @@ def test_fn_creates_composite_index_and_reclaims_left_prefix(conn):
 
 def test_fn_is_idempotent(conn):
     db_setup._fn_add_agent_tasks_event_seq_status_index()
-    db_setup._fn_add_agent_tasks_event_seq_status_index()  # 存量库每次启动都可能重跑
+    db_setup._fn_add_agent_tasks_event_seq_status_index()
     names = _index_names(conn)
     assert COMPOSITE in names
     assert REDUNDANT not in names
 
 
 def test_mysql_ddl_uses_text_prefix_and_avoids_if_not_exists(monkeypatch):
-    """MySQL 契约：`IF NOT EXISTS` 会 1064，`status` 为 TEXT 必须带前缀长度（1170）。
-
-    三库拓扑下迁移走 db_registry._CompatCursor，mysql_compat 的「自动补 (191)」特判
-    不生效；若仍下发 IF NOT EXISTS 或裸列名，迁移每次启动失败不盖章，组合索引永远不建，
-    1205 根因在生产依旧存在（本地实测 1064=真实证据）。
-    """
     executed = []
 
     class _Cur:

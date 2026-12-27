@@ -34,6 +34,9 @@ __all__ = [
     "sha256_file",
     "compute_input_hash",
     "read_json",
+    "env_int",
+    "fsync_dir",
+    "atomic_write_bytes",
     "atomic_write_json",
     "register_input_artifact",
     "resolve_artifact",
@@ -126,7 +129,6 @@ def _resolve_within(base_dir: str, rel: str) -> str:
     return cand
 
 
-# ── 原子读写与并发 ────────────────────────────────────────────
 
 def read_json(path: str, default=None):
     try:
@@ -136,31 +138,43 @@ def read_json(path: str, default=None):
         return default
 
 
-def atomic_write_json(path: str, payload) -> None:
+def fsync_dir(directory: str) -> None:
+    try:
+        dfd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dfd)
+    except OSError:
+        pass
+    finally:
+        os.close(dfd)
+
+
+def atomic_write_bytes(path: str, data: bytes) -> None:
     directory = os.path.dirname(os.path.abspath(path)) or "."
     os.makedirs(directory, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", suffix=".tmp",
                                dir=directory)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2, sort_keys=True)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
-        try:
-            dfd = os.open(directory, os.O_RDONLY)
-            try:
-                os.fsync(dfd)
-            finally:
-                os.close(dfd)
-        except OSError:
-            pass
+        fsync_dir(directory)
     finally:
         if os.path.exists(tmp):
             try:
                 os.unlink(tmp)
             except OSError:
                 pass
+
+
+def atomic_write_json(path: str, payload) -> None:
+    data = json.dumps(payload, ensure_ascii=False, indent=2,
+                      sort_keys=True).encode("utf-8")
+    atomic_write_bytes(path, data)
 
 
 _LOCK_REGISTRY_GUARD = threading.Lock()
@@ -211,12 +225,8 @@ def _path_lock(path: str):
                 _LOCK_REGISTRY.pop(key, None)
 
 
-# 数值口径（平台待决策清单 / MR !3080 B2 占位法，policy bound 非实测最终值）：
-#   _HASH_CHUNK_BYTES=65536 <undecided: 需要典型 run_dir/input.json 大小分布与
-#     64KiB vs 其他块大小的哈希耗时实测来收敛>
-# 保留 env override，测量数据到位后收敛最终值（见 docs/issue-*/pending-values.md）。
 
-def _env_int(name: str, default: int) -> int:
+def env_int(name: str, default: int) -> int:
     try:
         v = int(os.environ.get(name, ""))
         return v if v > 0 else default
@@ -224,7 +234,7 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-_HASH_CHUNK_BYTES = _env_int("RUN_INPUT_HASH_CHUNK_BYTES", 65536)
+_HASH_CHUNK_BYTES = env_int("RUN_INPUT_HASH_CHUNK_BYTES", 65536)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -420,9 +430,6 @@ def verify_input_integrity(run_dir: str, *, artifact_bytes: bytes | None = None,
         actual = sha256_bytes(artifact_bytes)
         source = "artifact"
     else:
-        # 登记口径 = 核验口径：以 meta.input_source 为核验对象（经 _resolve_within 安全解析），
-        # 缺省回退 <run_dir>/input.json（存量 run 无 input_source 字段）。若已登记的 source
-        # 越界/非法，按不可验处理，不退回 input.json 造成口径漂移。
         registered_source = str(meta.get(FIELD_INPUT_SOURCE) or "").strip()
         rel_source = registered_source or INPUT_PATH
         source = rel_source

@@ -1,4 +1,3 @@
-"""runtime.public 技能写原语单测（P3-5f-1）：hash / OBS 元数据 / 建行 / 删行 / 点赞计数。"""
 import contextlib
 
 from src.domains.runtime import public as rt

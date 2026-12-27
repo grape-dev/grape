@@ -1,4 +1,3 @@
-"""Issue #6045：调度侧归档观测（告警 + 运行中任务留证）单测。"""
 from __future__ import annotations
 
 import src.domains.runtime.engine.repo_archive_watch as watch
@@ -27,11 +26,49 @@ def test_observe_collects_running_tasks_and_dedupes(monkeypatch):
     assert audits[0][1]["detail"]["request_id"] == "rid-watch-1"
     assert audits[0][1]["detail"]["affected_task_ids"] == ["t_1", "t_2"]
 
-    # 同 repo + source + request-id 窗口内去重，不重复告警/审计。
     r2 = watch.observe_repo_archived(
         "gitcode:gcw_wUSHRzOs/tomatoo", source="git_proxy", payload=payload)
     assert r2["emitted"] is False
     assert len(audits) == 1
+
+
+def test_invalid_repo_ident_ignored_no_audit_or_warning(monkeypatch):
+    watch._ALERT_STATE.clear()
+    audits, warnings, debugs = [], [], []
+    monkeypatch.setattr("src.domains.mgmt.auth.audit.log_audit",
+                        lambda event_type, **kw: audits.append((event_type, kw)))
+    monkeypatch.setattr(watch.log, "warning",
+                        lambda *a, **k: warnings.append(a))
+    monkeypatch.setattr(watch.log, "debug", lambda *a, **k: debugs.append(a))
+    monkeypatch.setattr(watch, "_active_tasks_for_repo",
+                        lambda repo_key: (_ for _ in ()).throw(AssertionError("probe")))
+    payload = {"request_id": "rid-ghost", "reason": "project_not_found"}
+
+    r1 = watch.observe_repo_archived("gitcode:pulls/get", source="git_repo_api",
+                                     payload=payload)
+    assert r1["emitted"] is False
+    assert audits == [] and warnings == []
+    assert len(debugs) == 1
+
+    r2 = watch.observe_repo_archived("gitcode:pulls/get", source="git_repo_api",
+                                     payload=payload)
+    assert r2["emitted"] is False
+    assert len(debugs) == 1
+    assert audits == [] and warnings == []
+
+
+def test_malformed_repo_ident_ignored(monkeypatch):
+    watch._ALERT_STATE.clear()
+    audits, warnings = [], []
+    monkeypatch.setattr("src.domains.mgmt.auth.audit.log_audit",
+                        lambda event_type, **kw: audits.append(event_type))
+    monkeypatch.setattr(watch.log, "warning", lambda *a, **k: warnings.append(a))
+    monkeypatch.setattr(watch.log, "debug", lambda *a, **k: None)
+    for bad in ("gitcode:owner", "gitcode:owner/", "gitcode:/repo"):
+        r = watch.observe_repo_archived(bad, source="git_proxy",
+                                       payload={"request_id": f"rid-{bad}"})
+        assert r["emitted"] is False, bad
+    assert audits == [] and warnings == []
 
 
 def test_observe_survives_task_probe_failure(monkeypatch):
@@ -47,7 +84,6 @@ def test_observe_survives_task_probe_failure(monkeypatch):
     assert r["emitted"] is True
 
 
-# ── 真实 DB 路径：_active_tasks_for_repo 必须覆盖 pending 且在途全集 ──────────
 import os
 import sys
 from datetime import datetime, timezone
@@ -56,7 +92,7 @@ ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from src.kernel.session_manager import db, db_lock  # noqa: E402
+from src.kernel.session_manager import db, db_lock
 
 _DB_REPO = "gitcode:issue6045/watch"
 
@@ -113,7 +149,6 @@ def test_classify_write_failure_observes_archived_push(monkeypatch):
 
 
 def test_alert_state_cap_force_evicts_oldest_when_all_fresh(monkeypatch):
-    """R2 CS-03：超限按最旧时间戳强制淘汰至 cap（窗口内全新鲜也淘汰最旧）。"""
     monkeypatch.setenv(watch._ALERT_STATE_CAP_ENV, "16")
     watch._ALERT_STATE.clear()
     monkeypatch.setattr(watch, "_active_tasks_for_repo", lambda repo_key: [])

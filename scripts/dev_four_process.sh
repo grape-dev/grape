@@ -32,9 +32,12 @@ fi
 
 export GRAPE_MODE="${GRAPE_MODE:-single}"
 export DEVOPS_DB_BACKEND="${DEVOPS_DB_BACKEND:-sqlite}"
-export GRAPE_SCHEMA_MODE="${GRAPE_SCHEMA_MODE:-1}"
+# 未显式设置时不导出：db.schema_mode_enabled() 按后端取默认（sqlite 关闭前缀、mysql 开启）。
+if [ -n "${GRAPE_SCHEMA_MODE:-}" ]; then
+    export GRAPE_SCHEMA_MODE
+fi
 
-echo "[dev-four] GRAPE_MODE=${GRAPE_MODE} DEVOPS_DB_BACKEND=${DEVOPS_DB_BACKEND} GRAPE_SCHEMA_MODE=${GRAPE_SCHEMA_MODE}"
+echo "[dev-four] GRAPE_MODE=${GRAPE_MODE} DEVOPS_DB_BACKEND=${DEVOPS_DB_BACKEND} GRAPE_SCHEMA_MODE=${GRAPE_SCHEMA_MODE:-auto}"
 
 # 单机 SQLite：确保 WAL + busy_timeout（防 database is locked，设计 §13 风险表）
 if [ "${DEVOPS_DB_BACKEND}" = "sqlite" ]; then
@@ -66,7 +69,7 @@ start_one() {  # name module port -> sets PID_<name>
     local name="$1" module="$2" port="$3"
     echo "[dev-four] starting ${name} (${module}) on :${port}"
     GRAPE_PROCESS_ROLE="${name}" GRAPE_PORT="${port}" \
-        python -m uvicorn "${module}:app" --host 127.0.0.1 --port "${port}" \
+        python -m uvicorn "${module}:app" --host 127.0.0.1 --port "${port}" --no-proxy-headers \
         >"${LOG_DIR}/${name}.log" 2>&1 &
     declare -g "PID_${name}=$!"
     PIDS+=("$!")

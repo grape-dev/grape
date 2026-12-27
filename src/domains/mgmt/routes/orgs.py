@@ -1,8 +1,4 @@
-"""组织管理路由（/api/orgs）。
-
-提供组织 CRUD、成员管理等 API。
-认证：require_no_session_token（JWT/API Key，tk_ → 403）。
-"""
+from src.kernel.audit.decorators import audited
 import copy
 import hashlib
 import re
@@ -12,12 +8,12 @@ from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import APIRouter, Depends, HTTPException
 from src.api.exception_handlers import INTERNAL_ERROR_MESSAGE
-from pydantic import BaseModel, Field  # Field：#2423 M2b 移植
+from pydantic import BaseModel, Field
 
 from src.api.deps import get_user_token_for, require_no_session_token, require_org_admin
 from src.domains.mgmt.user.org_db import (
     create_org, get_org, get_org_by_slug, list_user_orgs, update_org, delete_org,
-    get_org_members, add_org_member, update_member_role, remove_org_member,
+    get_org_members, add_org_member, update_member_role, transfer_owner_atomic, remove_org_member,
     claim_org_provision_retry, get_member_role, is_org_member,
     update_org_provision_fields,
 )
@@ -43,7 +39,6 @@ class CreateOrgBody(BaseModel):
     name: str
     slug: str = ""
     description: str = ""
-    # 组织仓库创建选项（团队组织创建后自动建仓；空值保持历史自动选择行为）
     repo_provider: str = ""
     repo_owner: str = ""
     repo_name: str = ""
@@ -53,11 +48,9 @@ class CreateOrgBody(BaseModel):
 
 class UpdateOrgBody(BaseModel):
     name: str = ""
-    # None/空串 = 不修改（兼容旧客户端）；显式清空走 clear_description。
     description: str | None = None
     clear_description: bool = False
     avatar_url: str = ""
-    # None = 不修改；0 保留历史语义（不修改），避免旧客户端误把额度改成 0。
     max_members: int | None = None
     max_workers: int | None = None
     max_repos: int | None = None
@@ -67,10 +60,15 @@ class AddMemberBody(BaseModel):
     username: str = ""
     user_id: str = ""
     role: str = "member"
+    additional_roles: list[str] = Field(default_factory=list)
 
 
 class UpdateMemberBody(BaseModel):
     role: str
+
+
+class TransferOwnerBody(BaseModel):
+    user_id: str
 
 
 class ManualBindRepoBody(BaseModel):
@@ -79,7 +77,6 @@ class ManualBindRepoBody(BaseModel):
 
 
 def _ensure_slug(slug: str, name: str, user_id: int) -> str:
-    """生成唯一 slug。"""
     if not slug:
         slug = name.lower().replace(" ", "-").replace("/", "-")[:32]
     if not slug:
@@ -103,7 +100,6 @@ def _provision_payload(org: dict) -> dict:
 
 
 def _repo_create_payload(org: dict) -> dict:
-    """组织仓库创建选项（平台/空间/名称/路径/可见性）对外字段。"""
     try:
         private = bool(int(org.get("org_repo_private") if org.get("org_repo_private") is not None else 1))
     except (TypeError, ValueError):
@@ -121,11 +117,6 @@ _REPO_SLUG_RE = re.compile(r"^[\w\-.]+$")
 
 
 def _normalize_repo_create_options(body: CreateOrgBody, user: dict) -> dict:
-    """校验并归一化组织仓库创建选项。
-
-    空 provider = 沿用历史自动选择（登录平台/已绑定 token 优先），此时不允许
-    单独指定空间/路径，避免出现「选了组织空间却不知道去哪个平台建」的歧义。
-    """
     provider = (body.repo_provider or "").strip().lower()
     owner = (body.repo_owner or "").strip()
     name = (body.repo_name or "").strip()
@@ -156,8 +147,6 @@ def _normalize_repo_create_options(body: CreateOrgBody, user: dict) -> dict:
                 400, "VCS_TOKEN_MISSING",
                 f"当前账号未绑定 {provider} 平台凭据，无法在该平台创建组织仓库",
             )
-        # 建组织前先探测建仓权限：没权限直接报错，不创建组织再异步失败
-        # （2026-11-19 现场：细粒度 PAT 无建仓权限，组织建出来了但仓库没了）。
         from src.domains.mgmt.user.repo_manager import probe_repo_create
 
         can_create, reason = probe_repo_create(
@@ -180,8 +169,6 @@ def _normalize_repo_create_options(body: CreateOrgBody, user: dict) -> dict:
 @router.get("", operation_id="orgs_list", summary="List organizations")
 def list_orgs(user: dict = Depends(require_no_session_token)):
     orgs = list_user_orgs(user["id"])
-    # QA #3007（CS4-13/CS4-11）：能力视图一次批量取绑定 + 复用场景配置缓存，
-    # 避免逐组织 O(N) 次 DB 读（含 use_cache=False 的强制实时查询）。
     caps = org_hub_capabilities_many(orgs)
     items = []
     for o in orgs:
@@ -198,8 +185,6 @@ def list_orgs(user: dict = Depends(require_no_session_token)):
             "max_repos": o.get("max_repos", 20),
             "provision_status": o.get("provision_status") or "none",
             "provision_error": o.get("provision_error") or "",
-            # QA #3007：列表/详情字段 parity——列表此前缺组织仓库/组织场景标识，
-            # 与 /orgs/{id} 详情漂移（同一组织两处判断不一致）。
             "org_repo_key": o.get("org_repo_key") or "",
             "org_scene_id": o.get("org_scene_id") or "",
             **_repo_create_payload(o),
@@ -209,11 +194,6 @@ def list_orgs(user: dict = Depends(require_no_session_token)):
     return items
 
 
-# ===== 创建组织弹窗的数据源：账号 + 可建仓空间 =====
-# 每个 provider 需要两次外部 VCS 调用（verify_token 取登录名、组织空间列表），
-# 串行时 gitcode+github 约 2.2~2.6s，全部变成进入创建弹窗的白屏等待。
-# 优化：① provider 之间并行、同 provider 的两次调用也并行；② 60s 进程内缓存
-# （key 含 token 指纹，换 token 自动失效），组织页/下拉打开时预热后再次打开是毫秒级。
 _NS_CACHE_TTL = 60.0
 _NS_CACHE_MAX = 256
 _NS_CACHE: dict[tuple[str, str, str], tuple[float, dict]] = {}
@@ -249,7 +229,6 @@ def _ns_cache_put(key: tuple[str, str, str], entry: dict) -> None:
 
 
 def _namespace_provider_entry(user: dict, provider: str) -> dict:
-    """单个 provider 的账号/空间视图（并行外部调用 + 60s 缓存）。"""
 
     token = get_user_token_for(
         user.get("username", ""), user_id=str(user.get("id") or ""), provider=provider)
@@ -285,9 +264,6 @@ def _namespace_provider_entry(user: dict, provider: str) -> dict:
         return create_provider(provider).verify_token(token) or {}
 
     def _orgs() -> list:
-        # 组织清单归命名空间领域（gitlab 走 provider.list_create_spaces 端口，
-        # gitee 走 /user/orgs，gitcode/github 复用各自 /orgs 适配器）——不再查
-        # 只登记了两家的旧 fetcher 表。
         from src.domains.mgmt.user.namespaces import list_org_namespaces
 
         return [ref.as_payload() for ref in list_org_namespaces(provider, token)]
@@ -304,7 +280,6 @@ def _namespace_provider_entry(user: dict, provider: str) -> dict:
         try:
             orgs = f_orgs.result() or []
         except Exception as org_exc:
-            # 组织列表失败不应禁用个人空间建仓
             orgs = []
             entry["org_error"] = str(org_exc)[:300]
 
@@ -317,8 +292,6 @@ def _namespace_provider_entry(user: dict, provider: str) -> dict:
         display = str(info.get("name") or info.get("nickname") or login)
         avatar = str(info.get("avatar_url") or info.get("avatar") or "")
         entry["account"] = {"login": login, "name": display, "avatar_url": avatar}
-        # 归一 kind（personal/org/unknown，白名单）由命名空间值对象负责；未知类型
-        # 不会落进「个人」桶——个人桶是最宽的权限面，未知输入不能默认进去。
         refs = compose_namespaces(provider, entry["account"], orgs)
         entry["namespaces"] = [ref.as_payload() for ref in refs]
     except Exception as exc:
@@ -333,11 +306,6 @@ def _namespace_provider_entry(user: dict, provider: str) -> dict:
 @router.get("/repo-namespaces", operation_id="orgs_repo_namespaces",
             summary="List repository namespaces")
 def list_org_repo_namespaces(user: dict = Depends(require_no_session_token)):
-    """创建组织弹窗的数据源：已绑定的 GitCode/GitHub 账号 + 可建仓的组织空间。
-
-    每个 provider 返回 connected（是否已绑定 token）和 account/namespaces；
-    token 失效仅影响该 provider（connected=false + error），不阻断另一平台。
-    """
     from src.domains.mgmt.user.namespaces import listable_providers
 
     providers = listable_providers()
@@ -349,13 +317,10 @@ def list_org_repo_namespaces(user: dict = Depends(require_no_session_token)):
 
 
 @router.post("", operation_id="orgs_create", summary="Create organization")
+@audited
 def create_organization(body: CreateOrgBody, user: dict = Depends(require_no_session_token)):
     repo_options = _normalize_repo_create_options(body, user)
     slug = _ensure_slug(body.slug, body.name, user["id"])
-    # provisioning 初始状态与仓库选项必须和组织行同一条 INSERT 写入：
-    # 分两步（先建组织、再 UPDATE 选项）时，选项列缺失/写入失败会留下
-    # 「组织已提交、provision_status=NULL」的半成品，接口却是 500
-    # （2026-11-23 org_repo_provider 1054 事故）。
     org = create_org(
         name=body.name, slug=slug, owner_id=user["id"],
         description=body.description,
@@ -436,6 +401,7 @@ def get_org_provision(org_id: str, user: dict = Depends(require_no_session_token
 
 @router.post("/{org_id}/provision/retry", operation_id="orgs_provision_retry",
              summary="Retry organization provisioning")
+@audited
 def retry_org_provision(org_id: str, user: dict = Depends(require_no_session_token)):
     from src.domains.mgmt.user.org_db import is_org_personal
 
@@ -465,7 +431,6 @@ def retry_org_provision(org_id: str, user: dict = Depends(require_no_session_tok
     if status in ("none", "failed"):
         claim_org_provision_retry(org_id)
     elif status == "ready":
-        # ready 但缺组织仓库/场景：先转 pending，让 provisioning 真正补缺口。
         update_org_provision_fields(
             org_id, provision_status="pending", provision_error="")
     start_provision(org_id)
@@ -475,12 +440,8 @@ def retry_org_provision(org_id: str, user: dict = Depends(require_no_session_tok
 
 @router.post("/{org_id}/provision/upgrade", operation_id="orgs_provision_upgrade",
              summary="Upgrade a legacy organization to a full organization hub")
+@audited
 def upgrade_org_provision(org_id: str, user: dict = Depends(require_no_session_token)):
-    """一键升级历史组织：补组织仓库、组织场景、分支与分析自动化。
-
-    仅 owner/admin 可调用；不删除组织、成员、关联仓库或历史数据。
-    建仓/托管仍走既有 provisioning，失败可从 provision_error 继续重试。
-    """
     from src.domains.mgmt.user.org_db import is_org_personal
 
     org = get_org(org_id)
@@ -526,9 +487,9 @@ def upgrade_org_provision(org_id: str, user: dict = Depends(require_no_session_t
 
 @router.put("/{org_id}/provision/repo", operation_id="orgs_provision_manual_bind",
             summary="Manually bind organization repository")
+@audited
 def manual_bind_org_repo(org_id: str, body: ManualBindRepoBody,
                          user: dict = Depends(require_no_session_token)):
-    """Issue #2258：自动 provisioning 失败时，owner/admin 可将已托管仓库指定为组织仓库。"""
     if not get_org(org_id):
         raise _error(404, "ORG_NOT_FOUND", "Organization not found")
     role = get_member_role(user["id"], org_id)
@@ -540,13 +501,11 @@ def manual_bind_org_repo(org_id: str, body: ManualBindRepoBody,
 
 
 @router.put("/{org_id}", operation_id="orgs_update", summary="Update organization")
+@audited
 def update_organization(org_id: str, body: UpdateOrgBody,
                         user: dict = Depends(require_no_session_token)):
-    # Issue #381/#395: 写接口鉴权绑定路径 org_id（Organization not found→404；非成员→403；非管理员→403），
-    # 不再用 require_org_admin（resolve_org_context 回退个人组织的上下文型鉴权，与路径脱钩可越权）
     from src.api.deps import require_path_org_admin
     require_path_org_admin(user["id"], org_id)
-    # 个人组织（默认工作空间）不支持编辑成员上限/Worker 上限，忽略这几个字段
     from src.domains.mgmt.user.org_db import is_org_personal as _is_p
     if _is_p(org_id):
         body.max_members = None
@@ -558,20 +517,17 @@ def update_organization(org_id: str, body: UpdateOrgBody,
                     max_repos=body.max_repos,
                     clear_description=body.clear_description)
     if not ok:
-        # update_org 影响行数为 0（Organization not found）→ 不得报成功
         raise HTTPException(status_code=404, detail={"code": 404, "message": "Organization not found"})
     return {"ok": True}
 
 
 @router.delete("/{org_id}", operation_id="orgs_delete", summary="Delete organization")
+@audited
 def delete_organization(org_id: str, user: dict = Depends(require_no_session_token)):
-    # Issue #381/#395: 删除接口鉴权同样绑定路径 org_id（404/403 语义与 PUT 一致）
     from src.api.deps import require_path_org_admin
     role = require_path_org_admin(user["id"], org_id)
     if role != "owner":
         raise HTTPException(status_code=403, detail={"code": 403, "message": "Only the owner can delete the organization"})
-    # Issue #2261：删组织同时回收组织自动仓库（远端+本地），手工关联仓库只退回未归属，
-    # 避免组织删掉后仓库/场景/托管记录变成孤儿（此前会残留在个人仓库下拉里）。
     org = get_org(org_id)
     if org is None:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "Organization not found"})
@@ -580,7 +536,10 @@ def delete_organization(org_id: str, user: dict = Depends(require_no_session_tok
     from src.domains.mgmt.org_provision import delete_org_with_cleanup
 
     try:
-        cleanup = delete_org_with_cleanup(org_id, delete_remote_repo=True)
+        cleanup = delete_org_with_cleanup(
+            org_id, delete_remote_repo=True,
+            operator_id=str(user.get("id") or "system"),
+        )
     except HTTPException:
         raise
     except Exception as e:
@@ -590,8 +549,6 @@ def delete_organization(org_id: str, user: dict = Depends(require_no_session_tok
 
 @router.get("/search/users", operation_id="orgs_search_users", summary="Search users")
 def search_users(q: str = "", user: dict = Depends(require_no_session_token)):
-    """按用户名模糊搜索用户（用于添加成员时的实时搜索）。"""
-    # D32-补丁：查 grape_accounts，不查 user_accounts
     from src.kernel.session_manager import db as _db, db_lock as _dbl
     if not q or len(q) < 1:
         return []
@@ -624,19 +581,66 @@ def list_members(org_id: str, user: dict = Depends(require_no_session_token)):
     ]
 
 
+_MAIN_MEMBER_ROLES = {"member", "admin"}
+
+
+def _validate_main_member_role(role: str) -> str:
+    value = str(role or "member").strip()
+    if value == "owner":
+        raise _error(400, "OWNER_TRANSFER_REQUIRED", "Owner can only be transferred, not assigned on invite")
+    if value not in _MAIN_MEMBER_ROLES:
+        raise _error(400, "MEMBER_ROLE_INVALID", f"Unsupported member role: {value}")
+    return value
+
+
+def _custom_org_roles(org_id: str) -> dict[str, dict]:
+    from src.domains.authz import facade
+
+    roles = facade.list_roles(org_id) or []
+    return {
+        str(r.get("code") or ""): r
+        for r in roles
+        if not r.get("is_system") and str(r.get("org_id") or "") == str(org_id) and r.get("code")
+    }
+
+
+def _grant_additional_roles(org_id: str, user_id: str, codes: list[str], granted_by: str) -> list[str]:
+    if not codes:
+        return []
+    from src.domains.authz import facade
+
+    available = _custom_org_roles(org_id)
+    unknown = [c for c in codes if c not in available]
+    if unknown:
+        raise _error(400, "ROLE_NOT_FOUND", f"Custom role not found in this organization: {', '.join(unknown)}")
+    ref = f"grape:{user_id}"
+    granted: list[str] = []
+    try:
+        facade.upsert_subject(ref)
+        for code in codes:
+            facade.grant(subject=ref, bundle=code, scope=f"org:{org_id}",
+                         org_id=org_id, granted_by=granted_by)
+            granted.append(code)
+    except Exception:
+        for code in granted:
+            try:
+                facade.revoke(subject=ref, bundle=code, scope=f"org:{org_id}", org_id=org_id)
+            except Exception:
+                pass
+        raise
+    return granted
+
+
 @router.post("/{org_id}/members", operation_id="orgs_members_add", summary="Add organization member")
+@audited
 def add_member(org_id: str, body: AddMemberBody, user: dict = Depends(require_no_session_token)):
-    # Issue #381/#395: 同因越权修复——路径 org_id 绑定鉴权（非成员/非管理员无法对他人组织加人）
     from src.api.deps import require_path_org_admin
     require_path_org_admin(user["id"], org_id)
-    # 个人组织（默认工作空间）暂不支持添加成员——成员即用户本人，多人协作请创建团队组织
     from src.domains.mgmt.user.org_db import is_org_personal as _is_p
     if _is_p(org_id):
         raise HTTPException(status_code=400, detail={"code": 400, "message": "Personal workspaces do not support adding members; create a team organization for collaboration"})
-    # 支持通过 username 或 user_id 添加
     target_uid = body.user_id
     if not target_uid and body.username:
-        # D32-补丁：查 grape_accounts，不查 user_accounts
         from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_username
         target = get_grape_account_by_username(body.username.strip())
         if not target:
@@ -644,42 +648,130 @@ def add_member(org_id: str, body: AddMemberBody, user: dict = Depends(require_no
         target_uid = target["id"]
     if not target_uid:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "Provide username or user_id"})
-    # 检查目标用户是否存在（D32-补丁：查 grape_accounts）
     from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
     if not get_grape_account_by_id(target_uid):
         raise HTTPException(status_code=404, detail={"code": 404, "message": "User not found"})
-    ok = add_org_member(org_id, target_uid, body.role, invited_by=user["id"])
+    role = _validate_main_member_role(body.role)
+    additional = sorted({str(c).strip() for c in body.additional_roles if str(c).strip()})
+    ok = add_org_member(org_id, target_uid, role, invited_by=user["id"])
     if not ok:
         raise HTTPException(status_code=409, detail={"code": 409, "message": "User is already a member"})
-    return {"ok": True}
+    try:
+        granted = _grant_additional_roles(org_id, target_uid, additional, str(user["id"]))
+    except HTTPException:
+        remove_org_member(org_id, target_uid)
+        raise
+    except Exception as exc:
+        remove_org_member(org_id, target_uid)
+        raise _error(503, "AUTHZ_UNAVAILABLE", str(exc)[:200]) from exc
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("org_member_role_changed", user_id=str(target_uid), operator_id=str(user.get("id") or ""),
+                  detail={"org_id": org_id, "action": "add", "role": role, "additional_roles": granted})
+    except Exception as exc:
+        from src.kernel.config import log as _audit_log
+        _audit_log.warning(f"org member add audit failed: {exc}")
+    return {
+        "ok": True,
+        "user_id": target_uid,
+        "subject_ref": f"grape:{target_uid}",
+        "role": role,
+        "additional_roles": granted,
+        "permission_status": "role_only" if role == "member" and not granted else "granted",
+    }
 
 
 @router.patch("/{org_id}/members/{user_id}", operation_id="orgs_members_update", summary="Update member role")
+@audited
 def update_member(org_id: str, user_id: str, body: UpdateMemberBody,
                   user: dict = Depends(require_no_session_token)):
-    # Issue #381/#395: 同因越权修复——路径 org_id 绑定鉴权
     from src.api.deps import require_path_org_admin
     role = require_path_org_admin(user["id"], org_id)
     if role != "owner":
         raise HTTPException(status_code=403, detail={"code": 403, "message": "Only the owner can change member roles"})
-    ok = update_member_role(org_id, user_id, body.role)
+    new_role = _validate_main_member_role(body.role)
+    ok = update_member_role(org_id, user_id, new_role)
     if not ok:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "Member not found"})
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("org_member_role_changed", user_id=str(user_id), operator_id=str(user.get("id") or ""),
+                  detail={"org_id": org_id, "action": "update", "role": new_role})
+    except Exception as exc:
+        from src.kernel.config import log as _audit_log
+        _audit_log.warning(f"org member update audit failed: {exc}")
+    return {"ok": True}
+
+
+@router.post("/{org_id}/transfer-owner", operation_id="orgs_transfer_owner", summary="Transfer organization ownership")
+def transfer_owner(org_id: str, body: TransferOwnerBody,
+                   user: dict = Depends(require_no_session_token)):
+
+    current = get_member_role(user["id"], org_id)
+    if current != "owner":
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "PERMISSION_DENIED",
+            "message": "Only the current owner can transfer ownership",
+        })
+    target = str(body.user_id or "").strip()
+    if not target or target == str(user["id"]):
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "OWNER_TARGET_INVALID",
+            "message": "Target must be another active organization member",
+        })
+    target_role = get_member_role(target, org_id)
+    if not target_role:
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "MEMBER_NOT_FOUND",
+            "message": "Target is not a member of this organization",
+        })
+    if target_role == "owner":
+        return {"ok": True, "noop": True}
+
+    outcome = transfer_owner_atomic(org_id, str(user["id"]), target)
+    if outcome == "not_owner":
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "PERMISSION_DENIED",
+            "message": "Only the current owner can transfer ownership",
+        })
+    if outcome == "target_not_member":
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "MEMBER_NOT_FOUND",
+            "message": "Target is not a member of this organization",
+        })
+    if outcome == "target_is_owner":
+        return {"ok": True, "noop": True}
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("org_member_role_changed", user_id=str(target), operator_id=str(user.get("id") or ""),
+                  detail={"org_id": org_id, "action": "transfer_owner", "from": str(user.get("id") or ""),
+                          "target": target})
+    except Exception as exc:
+        from src.kernel.config import log as _audit_log
+        _audit_log.warning(f"org transfer owner audit failed: {exc}")
     return {"ok": True}
 
 
 @router.delete("/{org_id}/members/{user_id}", operation_id="orgs_members_remove", summary="Remove organization member")
+@audited
 def remove_member(org_id: str, user_id: str, user: dict = Depends(require_no_session_token)):
-    # Issue #381/#395: 同因越权修复——路径 org_id 绑定鉴权
     from src.api.deps import require_path_org_admin
     require_path_org_admin(user["id"], org_id)
     ok = remove_org_member(org_id, user_id)
     if not ok:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "Member not found or owner cannot be removed"})
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("org_member_role_changed", user_id=str(user_id), operator_id=str(user.get("id") or ""),
+                  detail={"org_id": org_id, "action": "remove"})
+    except Exception as exc:
+        from src.kernel.config import log as _audit_log
+        _audit_log.warning(f"org member remove audit failed: {exc}")
     return {"ok": True}
 
 
 @router.post("/{org_id}/leave", operation_id="orgs_leave", summary="Leave organization")
+@audited
 def leave_org(org_id: str, user: dict = Depends(require_no_session_token)):
     role = get_member_role(user["id"], org_id)
     if not role:
@@ -687,13 +779,19 @@ def leave_org(org_id: str, user: dict = Depends(require_no_session_token)):
     if role == "owner":
         raise HTTPException(status_code=400, detail={"code": 400, "message": "Owner cannot leave the organization; transfer ownership first"})
     ok = remove_org_member(org_id, user["id"])
+    if ok:
+        try:
+            from src.domains.mgmt.auth.audit import log_audit
+            log_audit("org_member_role_changed", user_id=str(user["id"]), operator_id=str(user["id"]),
+                      detail={"org_id": org_id, "action": "leave"})
+        except Exception as exc:
+            from src.kernel.config import log as _audit_log
+            _audit_log.warning(f"org leave audit failed: {exc}")
     return {"ok": ok}
 
 
-# ===== Issue #2423 M2b（#2423 移植）：管理端 OV 凭据格子三端点 =====
 
 class PutOVCredentialBody(BaseModel):
-    """Issue #2423 M2b：管理端 OV 凭据格子配置体（明文仅入 vault，永不回显）。"""
     ov_api_key: str = Field(min_length=1)
     base_url: str = ""
 
@@ -704,9 +802,9 @@ class PutOVCredentialBody(BaseModel):
             description="组织管理员为成员（含本人）配置/重置 OpenViking 凭据（凭据格子 user_id×org）。"
                         "明文经统一凭据库（vault）入库——全系统唯一持明文处，不落明文文件；"
                         "格子行只存 vault 句柄。重置同格时 vault ref 稳定（句柄引用不失效）。")
-def put_ov_credential(org_id: str, user_id: str, body: PutOVCredentialBody,  # arch11 D105：org/user id 均为 UUID 串
+@audited
+def put_ov_credential(org_id: str, user_id: str, body: PutOVCredentialBody,
                       user: dict = Depends(require_no_session_token)):
-    # Issue #381/#395 同款：写接口鉴权绑定路径 org_id（组织不存在→404；非成员→403；非管理员→403）
     from src.api.deps import require_path_org_admin
     require_path_org_admin(user["id"], org_id)
     if not is_org_member(user_id, org_id):
@@ -725,7 +823,7 @@ def put_ov_credential(org_id: str, user_id: str, body: PutOVCredentialBody,  # a
             summary="List organization OV credential cells (masked)",
             description="列出本组织全部 OV 凭据格子（user_id×org）。只回存在性/base_url/时间戳等"
                         "元数据，凭据明文与 vault 句柄永不返回。仅组织管理员可见。")
-def list_ov_credentials(org_id: str, user: dict = Depends(require_no_session_token)):  # arch11 D105
+def list_ov_credentials(org_id: str, user: dict = Depends(require_no_session_token)):
     from src.api.deps import require_path_org_admin
     require_path_org_admin(user["id"], org_id)
     from src.domains.mgmt.auth.credential_cell import list_cells
@@ -737,7 +835,8 @@ def list_ov_credentials(org_id: str, user: dict = Depends(require_no_session_tok
                summary="Revoke a member's OV credential (revocation is permanent)",
                description="吊销一格（user_id×org）：格子行与 vault 明文行同事务删除；执行期兑换"
                            "（exec 端点）每次实时解析、无缓存副本——吊销即刻生效、不可复活。")
-def delete_ov_credential(org_id: str, user_id: str,  # arch11 D105：org/user id 均为 UUID 串
+@audited
+def delete_ov_credential(org_id: str, user_id: str,
                          user: dict = Depends(require_no_session_token)):
     from src.api.deps import require_path_org_admin
     require_path_org_admin(user["id"], org_id)

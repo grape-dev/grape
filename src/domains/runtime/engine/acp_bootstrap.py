@@ -7,9 +7,11 @@ import subprocess
 import threading
 
 from src.kernel.config import log
+from src.domains.runtime.engine.child_process_ownership import (
+    spawn_popen,
+    release_popen,
+)
 
-                               # import）实测易吃满 → 超时统一归 ACP_FAIL → healthy
-                               # 震荡。对齐 --version 探测的 20s，并支持 env 覆盖。
 ACP_CHECK_TIMEOUT_DEFAULT = 20
 
 
@@ -75,9 +77,9 @@ def _is_jsonrpc_response(line: str) -> bool:
 def _acp_probe_detailed(cli: str, timeout: float | None = None) -> dict:
     out = {"healthy": False, "status": ACP_FAIL, "reason": ACP_FAIL, "error": ""}
     try:
-        proc = subprocess.Popen([cli, "acp"], stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True)
+        proc = spawn_popen([cli, "acp"], stdin=subprocess.PIPE,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           text=True)
     except OSError as e:
         err = f"{type(e).__name__}: {e}"[:300]
         if _is_spawn_failure(e):
@@ -94,16 +96,17 @@ def _acp_probe_detailed(cli: str, timeout: float | None = None) -> dict:
             proc.kill()
         except Exception:
             pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
         for s in (proc.stdin, proc.stdout, proc.stderr):
             try:
                 if s:
                     s.close()
             except Exception:
                 pass
-        try:
-            proc.wait(timeout=5)
-        except Exception:
-            pass
+        release_popen(proc)
 
     try:
         try:
@@ -170,7 +173,6 @@ def _pyvenv_scripts_dir(python_exe: str) -> str:
         d = os.path.dirname(python_exe)
         if os.path.isfile(os.path.join(d, "pyvenv.cfg")):
             return d
-        # 上溯两级（Windows: venv\Scripts\python.exe → venv\pyvenv.cfg）
         for _ in range(2):
             d = os.path.dirname(d)
             if not d or d == os.path.dirname(d):
@@ -248,8 +250,6 @@ def _hermes_venv_bin_windows(cli: str) -> str:
                 scripts = _pyvenv_scripts_dir(cand)
                 if scripts:
                     return scripts
-        # ② 内容解析失败兜底：launcher 同目录 python.exe（pip/distlib .cmd
-        #    包装器与 python.exe 同处 venv\Scripts，与 .exe 分支同规则）
         if os.path.isfile(os.path.join(launcher_dir, "python.exe")):
             return launcher_dir
         if re.search(r'^\s*@?\s*"?py"?\s', content, re.IGNORECASE):
@@ -280,7 +280,6 @@ def _hermes_venv_bin(cli: str) -> str:
         m2 = re.search(r'exec\s+"([^"\n]+/bin/python[0-9.]*)"\s+-m', content)
         if m2 and os.path.isfile(m2.group(1)):
             return os.path.dirname(m2.group(1))
-        # ② shebang 反推：#!/path/to/venv/bin/python(-x) → venv/bin
         first = content.splitlines()[0] if content else ""
         if first.startswith("#!"):
             parts = first[2:].strip().split()
@@ -289,7 +288,6 @@ def _hermes_venv_bin(cli: str) -> str:
                     and os.path.basename(interp).startswith("python")
                     and os.path.isfile(interp)):
                 return os.path.dirname(interp)
-            # ②-b env shebang：#!/usr/bin/env python3(-x)（pip console-script 默认形态，
             if interp.endswith("/env") and len(parts) >= 2:
                 env_target = parts[1]
                 if os.path.basename(env_target).startswith("python"):

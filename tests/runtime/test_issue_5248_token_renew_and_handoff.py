@@ -1,11 +1,3 @@
-"""Issue #5248：执行期会话 token 自愈 + 已完成节点轻量交棒回归。
-
-覆盖验收标准：
-- 快照 tk_ 即将过期时执行前同步主动轮换并回写 env_extra（不短路）；
-- 已过期 token 可通过续签端点拿到新 token（无需人工从 /proc 重读）；
-- 引擎重启续跑（recover-orphans 回炉）强制重铸 token；
-- 级联取消后已完成节点可 next_hop / a2a-redo 轻量交棒，且不重跑本节点、不重复落产物。
-"""
 import asyncio
 import json
 import os
@@ -149,7 +141,6 @@ def test_renew_endpoint_rejects_other_task_session():
 
 
 def test_renew_endpoint_writes_audit_event():
-    """MR !3138 R7 C3：token 轮换成功后必须落审计事件 task_token_renewed（detail 不含 token 值）。"""
     tid, _rid, old_tok = _enqueue()
     assert verify_session_token(old_tok) is not None
     r = _client.post(f"/api/tasks/{tid}/token/renew",
@@ -212,7 +203,7 @@ def test_cancelled_completed_node_next_hop_lightweight_handoff():
 
 def test_next_hop_dispatch_is_idempotent_no_duplicate_event():
     from src.domains.runtime.routes.tasks import _dispatch_next_hop
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
 
     tid, _rid, _tok = _enqueue()
     task = {"id": tid, "repo_key": REPO, "issue_id": "#5248",
@@ -235,7 +226,7 @@ def test_next_hop_dispatch_is_idempotent_no_duplicate_event():
 
 def test_a2a_redo_allows_cancelled_source():
     from src.domains.runtime.routes.events import a2a_redo_event, A2ARedoBody
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
 
     seq = append_event(repo_key=REPO, event_type="issue_comment", title="t",
                        issue_id="#5248", source="gitcode", agent_type="coding",
@@ -258,7 +249,7 @@ def test_a2a_redo_allows_cancelled_source():
 
 def test_node_work_completed_distinguishes_synthesized():
     from src.domains.runtime.engine import cascade_resume as cr
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
 
     done = append_event(repo_key=REPO, event_type="a2a_event", title="t",
                         issue_id="#5248", agent_type="coding", status="completed",

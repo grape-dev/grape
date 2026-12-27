@@ -1,11 +1,3 @@
-"""事件详情引擎三级回退逻辑测试（Issue #285）
-
-验证：
-- 未派发（runtime_id=0 且 failed）→ engine_instance/device/ip 为空，不兜底到无关引擎
-- 正常执行（runtime_id>0）→ 引擎实例/设备/IP 正确解析
-- direct 模式（devops_agent_session 绑定）→ 引擎显示不受影响
-- 引擎健康分仅 runtime_id>0 时展示
-"""
 import os, sys, json, sqlite3, tempfile
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "..")
@@ -21,7 +13,6 @@ RK = "gitcode:org/engfallback"
 
 @pytest.fixture
 def test_db(tmp_path, monkeypatch):
-    """创建临时 SQLite DB 并替换全局 db/db_lock。"""
     db_path = str(tmp_path / "test_engfb.db")
     _conn = sqlite3.connect(db_path, check_same_thread=False)
     _conn.row_factory = sqlite3.Row
@@ -35,7 +26,8 @@ def test_db(tmp_path, monkeypatch):
         runtime TEXT, skill TEXT, exit_code INTEGER,
         duration REAL, agent_logs TEXT,
         started_at TEXT, completed_at TEXT, created_at TEXT,
-        structured_output TEXT
+        structured_output TEXT,
+        scene_id TEXT DEFAULT ''
     );
     CREATE TABLE agent_tasks (
         id TEXT PRIMARY KEY,
@@ -71,6 +63,7 @@ def test_db(tmp_path, monkeypatch):
         id INTEGER PRIMARY KEY,
         device_name TEXT DEFAULT '',
         last_ip TEXT DEFAULT '',
+        name TEXT DEFAULT '',
         status TEXT DEFAULT 'active',
         scope TEXT DEFAULT 'global',
         owner_id TEXT DEFAULT '',
@@ -91,6 +84,15 @@ def test_db(tmp_path, monkeypatch):
     import src.domains.runtime.routes.events as _ev
     monkeypatch.setattr(_ev, "db", _conn, raising=False)
     monkeypatch.setattr(_ev, "db_lock", threading.Lock(), raising=False)
+    import contextlib
+
+    @contextlib.contextmanager
+    def _fake_runtime_read(_proxy):
+        yield _conn.cursor()
+
+    monkeypatch.setattr(_ev, "runtime_read", _fake_runtime_read, raising=False)
+    import src.domains.runtime.engine.instances as _inst
+    monkeypatch.setattr(_inst, "resolve_instance_id", lambda *_a, **_k: None)
 
     yield _conn
     _conn.close()
@@ -113,8 +115,8 @@ def _seed_runtime(conn, rid, name="opencode", device_name="master-002", ip="10.0
         "INSERT INTO agent_runtimes (id, credential_id, name, status, healthy) VALUES (?,?,?,?,1)",
         (rid, cred_id, name, "online"))
     conn.execute(
-        "INSERT INTO runtime_credentials (id, device_name, last_ip, status) VALUES (?,?,?,?)",
-        (cred_id, device_name, ip, "active"))
+        "INSERT INTO runtime_credentials (id, device_name, name, last_ip, status) VALUES (?,?,?,?,?)",
+        (cred_id, device_name, device_name, ip, "active"))
     conn.commit()
 
 
@@ -134,19 +136,19 @@ def _seed_session(conn, repo_key, agent_type, runtime_id):
 
 
 def _detail(conn, monkeypatch, seq):
-    """调用 get_event_detail 并返回结果 dict。"""
     from unittest.mock import patch
     from src.domains.runtime.routes.events import get_event_detail
     user = {"username": "test", "managed_repos": [RK]}
-    with patch("src.api.deps.check_repo_access", return_value=None):
+    with patch("src.api.deps.check_repo_access", return_value=None), \
+            patch("src.api.deps.guard_repo_read", return_value=None), \
+            patch("src.domains.runtime.routes.events._enforce_repo_session_read_scope",
+                  return_value=None):
         return get_event_detail(seq, user)
 
 
 class TestUndispatchedNoFallback:
-    """未派发（runtime_id=0 且 failed）→ 不兜底，引擎字段为空。"""
 
     def test_undispatched_failed_empty_engine_fields(self, test_db):
-        """Issue #285 核心场景：runtime_id=0 且 failed → engine_instance/device/ip 为空。"""
         _seed_event(test_db, 5001, runtime="opencode", status="failed")
         _seed_runtime(test_db, 1079, name="opencode", device_name="master-002")
         _seed_task(test_db, 5001, runtime_id=0, status="failed")
@@ -159,7 +161,6 @@ class TestUndispatchedNoFallback:
         assert result["engine_health"]["score"] is None
 
     def test_undispatched_does_not_pick_unrelated_engine(self, test_db):
-        """验证未派发不会兜底到无关引擎（如 master-002 id=1079）。"""
         _seed_event(test_db, 5002, runtime="opencode", status="failed")
         _seed_runtime(test_db, 1079, name="opencode", device_name="master-002", ip="10.0.0.2")
         _seed_task(test_db, 5002, runtime_id=0, status="failed")
@@ -171,10 +172,8 @@ class TestUndispatchedNoFallback:
 
 
 class TestNormalExecutionShowsEngine:
-    """正常执行（runtime_id>0）→ 引擎实例/设备/IP 正确解析。"""
 
     def test_dispatched_runtime_resolves_engine(self, test_db):
-        """runtime_id>0 → 解析到对应引擎实例。"""
         _seed_event(test_db, 5101, runtime="opencode", status="completed")
         _seed_runtime(test_db, 2001, name="opencode", device_name="worker-001", ip="10.0.0.10", cred_id=2001)
         _seed_task(test_db, 5101, runtime_id=2001, status="completed")
@@ -185,22 +184,18 @@ class TestNormalExecutionShowsEngine:
         assert result["engine_ip"] == "10.0.0.10"
 
     def test_dispatched_engine_health_shown(self, test_db):
-        """runtime_id>0 → 健康分有值（不一定是 None）。"""
         _seed_event(test_db, 5102, runtime="opencode", status="completed")
         _seed_runtime(test_db, 2002, name="opencode", device_name="worker-002", ip="10.0.0.11", cred_id=2002)
         _seed_task(test_db, 5102, runtime_id=2002, status="completed")
 
         result = _detail(test_db, None, 5102)
-        # engine_health 字段存在；score 可能是 None（无健康分数据）但字段不应缺失
         assert "engine_health" in result
         assert "score" in result["engine_health"]
 
 
 class TestDirectModeShowsEngine:
-    """direct 模式（devops_agent_session 绑定）→ 引擎显示不受影响。"""
 
     def test_direct_session_resolves_engine(self, test_db):
-        """无 agent_tasks.runtime_id>0，但有 devops_agent_session 绑定 → 解析到引擎。"""
         _seed_event(test_db, 5201, runtime="opencode", status="completed")
         _seed_runtime(test_db, 3001, name="opencode", device_name="local-host", ip="127.0.0.1", cred_id=3001)
         _seed_task(test_db, 5201, runtime_id=0, status="completed")
@@ -213,25 +208,20 @@ class TestDirectModeShowsEngine:
 
 
 class TestTypeFallbackStillWorksForExecutedTasks:
-    """类型兜底对「执行过但记录缺实例」的场景保留。"""
 
     def test_executed_non_failed_task_gets_fallback(self, test_db):
-        """runtime_id=0 且非 failed（如 completed）→ 仍走类型兜底。"""
         _seed_event(test_db, 5301, runtime="opencode", status="completed")
         _seed_runtime(test_db, 4001, name="opencode", device_name="fallback-host", ip="10.0.0.99", cred_id=4001)
         _seed_task(test_db, 5301, runtime_id=0, status="completed")
 
         result = _detail(test_db, None, 5301)
-        # runtime_id=0 且非 failed → 类型兜底仍生效
         assert result["engine_instance"] != "", "非 failed 的 runtime_id=0 应走类型兜底"
         assert "fallback-host" in (result["engine_device"] or "")
 
 
 class TestEngineHealthGated:
-    """引擎健康分门控：仅 runtime_id>0 时展示。"""
 
     def test_health_null_when_undispatched(self, test_db):
-        """未派发 → 健康分 score 为 None。"""
         _seed_event(test_db, 5401, runtime="opencode", status="failed")
         _seed_runtime(test_db, 5001, name="opencode", device_name="master-x")
         _seed_task(test_db, 5401, runtime_id=0, status="failed")

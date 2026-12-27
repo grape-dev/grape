@@ -1,24 +1,104 @@
-"""前端 API 时延上报接口（方案B）。
-
-无认证——时延数据不敏感，但单次上限 100 条防滥用。
-数据写入 api_latency_log 表，source='frontend'，与方案C（backend）共用同一张表。
-"""
+import json
+import threading
 import time
-from fastapi import APIRouter, Request
-from src.kernel.session_manager import db, db_lock
+from collections import deque
+from queue import Empty, Full, Queue
+
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import JSONResponse
+
+from src.api.deps import get_current_user_or_api_key
+from src.domains.mgmt.auth.client_ip import get_client_ip
 from src.kernel.config import log
+from src.kernel.owner_db import db_pair
 
 router = APIRouter(prefix="/api/latency", tags=["latency"])
 
-# 定时清理：每 6 小时执行一次（模块级变量记录上次清理时间）
 _last_cleanup = 0
-_CLEANUP_INTERVAL = 6 * 3600  # 6 小时
+_CLEANUP_INTERVAL = 6 * 3600
 _CLEANUP_RETENTION_DAYS = 7
-_MAX_ROWS = 5000  # 表数据量上限，超过时清理最旧记录
+_MAX_ROWS = 5000
+
+MAX_BODY_BYTES = 32 * 1024
+MAX_ENTRIES = 100
+MAX_URL_LEN = 256
+MAX_DURATION_MS = 300000
+ALLOWED_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
+ALLOWED_ENTRY_FIELDS = frozenset({"url", "method", "status", "durationMs", "ts"})
+
+_RATE_WINDOW = 60.0
+_RATE_LIMIT = 120
+_RATE_MAX_KEYS = 10000
+_rate_lock = threading.Lock()
+_rate_hits: dict[str, deque] = {}
+
+_QUEUE_MAX = 1000
+_BATCH_SIZE = 50
+_FLUSH_INTERVAL = 1.0
+_write_queue: Queue = Queue(maxsize=_QUEUE_MAX)
+_writer_lock = threading.Lock()
+_writer_started = False
+_dropped_count = 0
+
+
+def _rate_allow(key: str) -> bool:
+    now = time.time()
+    with _rate_lock:
+        dq = _rate_hits.get(key)
+        if dq is None:
+            if len(_rate_hits) >= _RATE_MAX_KEYS:
+                stale = [k for k, v in _rate_hits.items() if not v or now - v[-1] > _RATE_WINDOW]
+                for k in stale:
+                    del _rate_hits[k]
+                if len(_rate_hits) >= _RATE_MAX_KEYS:
+                    return False
+            dq = deque()
+            _rate_hits[key] = dq
+        while dq and now - dq[0] > _RATE_WINDOW:
+            dq.popleft()
+        if len(dq) >= _RATE_LIMIT:
+            return False
+        dq.append(now)
+        return True
+
+
+def _validate_entry(e) -> dict | None:
+    if not isinstance(e, dict):
+        return None
+    if set(e.keys()) - ALLOWED_ENTRY_FIELDS:
+        return None
+    method = e.get("method")
+    if not isinstance(method, str):
+        return None
+    method = method.upper()
+    if method not in ALLOWED_METHODS:
+        return None
+    url = e.get("url")
+    if not isinstance(url, str):
+        return None
+    if not url.startswith("/") or url.startswith("//"):
+        return None
+    if len(url) > MAX_URL_LEN:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        return None
+    status = e.get("status")
+    if isinstance(status, bool) or not isinstance(status, int):
+        return None
+    if status < 100 or status > 599:
+        return None
+    duration = e.get("durationMs")
+    if isinstance(duration, bool) or not isinstance(duration, int):
+        return None
+    if duration < 0 or duration > MAX_DURATION_MS:
+        return None
+    ts = e.get("ts")
+    if ts is not None and (isinstance(ts, bool) or not isinstance(ts, (int, float))):
+        return None
+    return {"method": method, "url": url, "status": status, "durationMs": duration}
 
 
 def _maybe_cleanup():
-    """定时清理：超过保留天期的记录 + 数据量超限时清理最旧记录。"""
     global _last_cleanup
     now = time.time()
     if now - _last_cleanup < _CLEANUP_INTERVAL:
@@ -27,19 +107,15 @@ def _maybe_cleanup():
     try:
         from src.kernel.mysql_compat import get_db_backend
         is_mysql = get_db_backend() == "mysql"
+        db, db_lock = db_pair("insight")
         with db_lock:
             c = db.cursor()
-            # 1. 删除超期记录（SQLite 用 datetime('now', '-N days')；MySQL 用 NOW() - INTERVAL N DAY）
             time_expr = (
                 f"NOW() - INTERVAL {_CLEANUP_RETENTION_DAYS} DAY"
                 if is_mysql
                 else f"datetime('now', '-{_CLEANUP_RETENTION_DAYS} days')"
             )
             c.execute(f"DELETE FROM api_latency_log WHERE created_at < {time_expr}")
-            # 2. 数据量超限时删除最旧记录
-            #    ⚠️ 子查询用派生表包裹（Issue #376）：MySQL 1093 禁止 DELETE 目标表
-            #    直接出现在子查询 FROM 中；包裹成 (SELECT ... FROM (SELECT ...) t)
-            #    后目标表仅出现在派生表内部，SQLite/MySQL 双兼容。
             count = c.execute("SELECT COUNT(*) FROM api_latency_log").fetchone()[0]
             if count > _MAX_ROWS:
                 excess = count - _MAX_ROWS
@@ -53,41 +129,138 @@ def _maybe_cleanup():
         log.warning(f"Latency log cleanup failed: {e}")
 
 
-@router.post("/report")
-async def report_latency(request: Request):
-    """前端批量上报 API 请求耗时。
+def _insert_failed_counter():
+    from src.domains.insight.observability import API_LATENCY_INSERT_FAILED_TOTAL
+    return API_LATENCY_INSERT_FAILED_TOTAL
 
-    请求体：{"entries": [{"url": "/dashboard/...", "method": "GET", "status": 200, "durationMs": 45, "ts": 1234567890}]}
-    返回：{"ok": true, "count": N}
-    """
-    # 每次上报时检查是否需要清理
-    _maybe_cleanup()
 
-    try:
-        body = await request.json()
-    except Exception:
-        return {"ok": False, "error": "invalid json"}
-
-    entries = body.get("entries", [])
-    if not entries or len(entries) > 100:
-        return {"ok": False, "error": "empty or too many entries"}
-
+def _insert_latency_entries(entries):
+    db, lock = db_pair("insight")
     inserted = 0
-    try:
-        with db_lock:
-            c = db.cursor()
-            for e in entries:
-                try:
-                    c.execute(
-                        "INSERT INTO api_latency_log (method, path, status, duration_ms, source) "
-                        "VALUES (?, ?, ?, ?, 'frontend')",
-                        (str(e.get("method", "")), str(e.get("url", "")), int(e.get("status", 0)), int(e.get("durationMs", 0)))
-                    )
-                    inserted += 1
-                except Exception:
-                    pass
-            db.commit()
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
+    failed = 0
+    first_error = ""
+    batch_rows = []
+    with lock:
+        c = db.cursor()
+        for e in entries:
+            try:
+                method = str(e.get("method", ""))
+                url = str(e.get("url", ""))
+                status = int(e.get("status", 0))
+                duration_ms = int(e.get("durationMs", 0))
+            except (AttributeError, TypeError, ValueError, KeyError) as exc:
+                failed += 1
+                first_error = first_error or f"invalid entry: {type(exc).__name__}: {exc}"
+                continue
+            batch_rows.append((method, url, status, duration_ms))
+        if batch_rows:
+            try:
+                c.executemany(
+                    "INSERT INTO api_latency_log (method, path, status, duration_ms, source) "
+                    "VALUES (?, ?, ?, ?, 'frontend')",
+                    batch_rows,
+                )
+                inserted += len(batch_rows)
+            except Exception as exc:
+                failed += len(batch_rows)
+                first_error = first_error or f"insert failed: {type(exc).__name__}: {exc}"
+        db.commit()
+    if failed:
+        counter = _insert_failed_counter()
+        if counter:
+            try:
+                counter.inc(failed)
+            except Exception:
+                log.debug("suppressed exception")
+        log.warning(f"Latency report dropped {failed} entries (inserted={inserted}): {first_error}")
+    return inserted
 
-    return {"ok": True, "count": inserted}
+
+def _writer_loop():
+    while True:
+        batch = []
+        try:
+            batch.append(_write_queue.get(timeout=_FLUSH_INTERVAL))
+        except Empty:
+            log.debug("suppressed exception")
+        while len(batch) < _BATCH_SIZE:
+            try:
+                batch.append(_write_queue.get_nowait())
+            except Empty:
+                break
+        if batch:
+            try:
+                _insert_latency_entries(batch)
+            except Exception as e:
+                log.warning(f"Latency log insert failed: {e}")
+        _maybe_cleanup()
+
+
+def _ensure_writer() -> None:
+    global _writer_started
+    if _writer_started:
+        return
+    with _writer_lock:
+        if _writer_started:
+            return
+        threading.Thread(target=_writer_loop, name="latency-writer", daemon=True).start()
+        _writer_started = True
+
+
+def _enqueue(entries: list[dict]) -> tuple[int, int]:
+    global _dropped_count
+    _ensure_writer()
+    accepted = 0
+    for e in entries:
+        try:
+            _write_queue.put_nowait(e)
+            accepted += 1
+        except Full:
+            _dropped_count += 1
+    return accepted, _dropped_count
+
+
+@router.post("/report", operation_id="latency_report")
+async def report_latency(request: Request, user: dict = Depends(get_current_user_or_api_key)):
+    if not _rate_allow(get_client_ip(request)):
+        return JSONResponse(status_code=429, content={"ok": False, "error": "rate limited"})
+
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared = int(content_length)
+        except ValueError:
+            return JSONResponse(status_code=400, content={"ok": False, "error": "invalid content-length"})
+        if declared > MAX_BODY_BYTES:
+            return JSONResponse(status_code=413, content={"ok": False, "error": "payload too large"})
+
+    chunks = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > MAX_BODY_BYTES:
+            return JSONResponse(status_code=413, content={"ok": False, "error": "payload too large"})
+        chunks.append(chunk)
+    raw = b"".join(chunks)
+
+    try:
+        body = json.loads(raw)
+    except Exception:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "invalid json"})
+
+    if not isinstance(body, dict) or set(body.keys()) - {"entries"}:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "invalid payload"})
+
+    entries = body.get("entries")
+    if not isinstance(entries, list) or not entries or len(entries) > MAX_ENTRIES:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "empty or too many entries"})
+
+    valid = []
+    for e in entries:
+        item = _validate_entry(e)
+        if item is None:
+            return JSONResponse(status_code=400, content={"ok": False, "error": "invalid entry"})
+        valid.append(item)
+
+    accepted, dropped = _enqueue(valid)
+    return {"ok": True, "count": accepted, "dropped": dropped}

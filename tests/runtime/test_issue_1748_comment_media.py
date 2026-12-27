@@ -1,13 +1,3 @@
-"""Issue #1748 单测：评论媒体附件（gitcode.com/user-attachments 视频/图片）解析与注入。
-
-覆盖分支：
-- 提取：Markdown / HTML / 裸链、去重保序、非 user-attachments 域不匹配
-- 下载：视频成功、HTTP 401、非媒体 content-type、超大小、超时、URL 白名单（防 SSRF）
-- 类型判定：image / video / file
-- 采集编排：视频/图片成功、混合失败、数量上限、无 token 降级、转存失败、顶层异常不外抛
-- 注入：视频/图片分析段落、读取通道 URL、不可读原因、纯文本无回归、issue 角色不注入 URL、
-        A2A 上下文触发、缓存命中不重复采集、token 不出现在 prompt
-"""
 import os
 import sys
 import urllib.error
@@ -30,7 +20,6 @@ OTHER = "https://raw.gitcode.com/user-images/assets/1/x.png"
 BARE = "https://gitcode.com/user-attachments/files/1/2/f.zip"
 
 
-# ---------- 提取 ----------
 
 def test_extract_html_anchor():
     text = f'补充视频 <a href="{V1}" target="_blank">clip.mp4</a>'
@@ -56,7 +45,6 @@ def test_extract_none_and_empty():
     assert extract_gitcode_user_attachment_urls("") == []
 
 
-# ---------- 类型判定 ----------
 
 def test_attachment_kind():
     assert attachment_kind(V1, "video/mp4") == "video"
@@ -76,7 +64,6 @@ def test_attachment_ext_whitelist():
     assert is_media_attachment_url("https://gitcode.com/user-attachments/x")
 
 
-# ---------- 下载 ----------
 
 class _FakeResp:
     def __init__(self, ctype, body):
@@ -145,10 +132,9 @@ def test_download_via_client_exists():
     assert client.download_user_attachment.__name__ == "download_user_attachment"
 
 
-# ---------- 采集编排 ----------
 
 def _patch_collect_env(monkeypatch, token="tk-fake", download_results=None, saved=None, raise_save=False):
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
     monkeypatch.setattr("src.domains.mgmt.user.db.get_gitcode_token", lambda repo_key="": token, raising=False)
 
     class _FakeClient:
@@ -175,7 +161,7 @@ def test_collect_video_success(monkeypatch):
     saved = _patch_collect_env(monkeypatch, download_results={
         V1: {"content": b"vid", "content_type": "video/mp4", "size": 3},
     })
-    from src.api.issues_center import _collect_issue_media_attachments
+    from src.domains.runtime.issues_center import _collect_issue_media_attachments
     r = _collect_issue_media_attachments("grape-dev", "grape", 1748, [f"看视频 {V1}"])
     assert r["failed"] == []
     import re
@@ -190,7 +176,7 @@ def test_collect_uuid_filename_no_cross_comment_overwrite(monkeypatch):
     _patch_collect_env(monkeypatch, download_results={
         V1: {"content": b"vid", "content_type": "video/mp4", "size": 3},
     })
-    from src.api.issues_center import _collect_issue_media_attachments
+    from src.domains.runtime.issues_center import _collect_issue_media_attachments
     r1 = _collect_issue_media_attachments("grape-dev", "grape", 1748, [V1])
     r2 = _collect_issue_media_attachments("grape-dev", "grape", 1748, [V1])
     assert r1["ok"][0]["filename"] != r2["ok"][0]["filename"]
@@ -206,7 +192,7 @@ def test_collect_non_media_ignored(monkeypatch):
                 return {"content": b"zip", "content_type": "application/zip", "size": 3}
         return _C()
 
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
     monkeypatch.setattr("src.domains.mgmt.user.db.get_gitcode_token", lambda repo_key="": "tk-fake", raising=False)
     monkeypatch.setattr("src.domains.runtime.vcs.api_client.create_client", fake_client)
     r = ic._collect_issue_media_attachments("grape-dev", "grape", 1748, [f"附件 {BARE}"])
@@ -219,7 +205,7 @@ def test_collect_unknown_ext_non_media_after_download_ignored(monkeypatch):
     _patch_collect_env(monkeypatch, download_results={
         url: {"content": b"x", "content_type": "application/zip", "size": 1},
     })
-    from src.api.issues_center import _collect_issue_media_attachments
+    from src.domains.runtime.issues_center import _collect_issue_media_attachments
     r = _collect_issue_media_attachments("grape-dev", "grape", 1748, [url])
     assert r == {"ok": [], "failed": []}
 
@@ -229,7 +215,7 @@ def test_collect_image_and_failed_mixed(monkeypatch):
         I1: {"content": b"img", "content_type": "image/png", "size": 3},
         V2: {"error": "HTTP 401"},
     })
-    from src.api.issues_center import _collect_issue_media_attachments
+    from src.domains.runtime.issues_center import _collect_issue_media_attachments
     r = _collect_issue_media_attachments("grape-dev", "grape", 1748, [f"{I1} {V2}"])
     assert len(r["ok"]) == 1 and r["ok"][0]["kind"] == "image"
     assert r["failed"] == [{"url": V2, "reason": "HTTP 401"}]
@@ -239,7 +225,7 @@ def test_collect_count_limit(monkeypatch):
     urls = [f"https://gitcode.com/user-attachments/files/1/{i}/v.mp4" for i in range(10)]
     _patch_collect_env(monkeypatch, download_results={
         u: {"content": b"v", "content_type": "video/mp4", "size": 1} for u in urls})
-    from src.api.issues_center import _collect_issue_media_attachments
+    from src.domains.runtime.issues_center import _collect_issue_media_attachments
     r = _collect_issue_media_attachments("grape-dev", "grape", 1748, [" ".join(urls)])
     assert len(r["ok"]) == USER_ATTACHMENT_MAX_COUNT
     assert r["failed"][0]["reason"] == "exceeds count limit"
@@ -247,7 +233,7 @@ def test_collect_count_limit(monkeypatch):
 
 def test_collect_no_token(monkeypatch):
     _patch_collect_env(monkeypatch, token="")
-    from src.api.issues_center import _collect_issue_media_attachments
+    from src.domains.runtime.issues_center import _collect_issue_media_attachments
     r = _collect_issue_media_attachments("grape-dev", "grape", 1748, [V1])
     assert r["ok"] == []
     assert r["failed"] == [{"url": V1, "reason": "no repo token"}]
@@ -256,20 +242,20 @@ def test_collect_no_token(monkeypatch):
 def test_collect_save_failure(monkeypatch):
     _patch_collect_env(monkeypatch, raise_save=True,
                        download_results={V1: {"content": b"v", "content_type": "video/mp4", "size": 1}})
-    from src.api.issues_center import _collect_issue_media_attachments
+    from src.domains.runtime.issues_center import _collect_issue_media_attachments
     r = _collect_issue_media_attachments("grape-dev", "grape", 1748, [V1])
     assert r["ok"] == []
     assert "save failed" in r["failed"][0]["reason"]
 
 
 def test_collect_no_urls(monkeypatch):
-    from src.api.issues_center import _collect_issue_media_attachments
+    from src.domains.runtime.issues_center import _collect_issue_media_attachments
     assert _collect_issue_media_attachments("grape-dev", "grape", 1748, ["纯文本", ""]) == \
         {"ok": [], "failed": []}
 
 
 def test_collect_top_level_exception_not_raised(monkeypatch):
-    import src.api.issues_center as ic
+    import src.domains.runtime.issues_center as ic
 
     def boom(*a, **kw):
         raise RuntimeError("unexpected")
@@ -283,7 +269,7 @@ def test_analyze_media_attachment_image(monkeypatch):
     import src.domains.runtime.agents.image_understanding as iu
     monkeypatch.setattr(iu, "understand_image_from_bytes",
                         lambda content, ext=".png": "## 用户上传的图片分析\n图里有报错", raising=False)
-    from src.api.issues_center import _analyze_media_attachment
+    from src.domains.runtime.issues_center import _analyze_media_attachment
     out = _analyze_media_attachment("image", b"img", ".png")
     assert out.startswith("## 用户上传的图片分析")
 
@@ -292,13 +278,12 @@ def test_analyze_media_attachment_video_header(monkeypatch):
     import src.domains.runtime.agents.image_understanding as iu
     monkeypatch.setattr(iu, "understand_video_from_bytes",
                         lambda content, ext=".mp4": "视频文件过大（超过50MB），无法分析。", raising=False)
-    from src.api.issues_center import _analyze_media_attachment
+    from src.domains.runtime.issues_center import _analyze_media_attachment
     out = _analyze_media_attachment("video", b"v", ".mp4")
     assert "## 用户上传的视频分析" in out
     assert "超过50MB" in out
 
 
-# ---------- 注入（prompt_builder） ----------
 
 def _comment_evt(note="", a2a=""):
     return {
@@ -318,11 +303,11 @@ def _comment_evt(note="", a2a=""):
 
 def _inject(monkeypatch, agent_type, note="", a2a="", collected=None):
     import src.kernel.prompt_builder as pb
-    monkeypatch.setattr("src.api.issues_center._attach_list",
+    monkeypatch.setattr("src.domains.runtime.issues_center._attach_list",
                         lambda o, r, n: [], raising=False)
-    monkeypatch.setattr("src.api.issues_center._collect_issue_user_images",
+    monkeypatch.setattr("src.domains.runtime.issues_center._collect_issue_user_images",
                         lambda *a, **k: {"ok": [], "failed": []}, raising=False)
-    monkeypatch.setattr("src.api.issues_center._collect_issue_media_attachments",
+    monkeypatch.setattr("src.domains.runtime.issues_center._collect_issue_media_attachments",
                         lambda *a, **k: collected if collected is not None else {"ok": [], "failed": []},
                         raising=False)
     pb._COMMENT_MEDIA_CACHE.clear()
@@ -420,10 +405,10 @@ def test_inject_non_comment_event_does_not_collect(monkeypatch):
         return {"ok": [], "failed": []}
 
     import src.kernel.prompt_builder as pb
-    monkeypatch.setattr("src.api.issues_center._attach_list", lambda o, r, n: [], raising=False)
-    monkeypatch.setattr("src.api.issues_center._collect_issue_user_images",
+    monkeypatch.setattr("src.domains.runtime.issues_center._attach_list", lambda o, r, n: [], raising=False)
+    monkeypatch.setattr("src.domains.runtime.issues_center._collect_issue_user_images",
                         lambda *a, **k: {"ok": [], "failed": []}, raising=False)
-    monkeypatch.setattr("src.api.issues_center._collect_issue_media_attachments", fake_collect, raising=False)
+    monkeypatch.setattr("src.domains.runtime.issues_center._collect_issue_media_attachments", fake_collect, raising=False)
     pb._COMMENT_MEDIA_CACHE.clear()
     evt = _comment_evt(note="", a2a=f"前序摘要含视频 {V1}")
     evt["type"] = "a2a_event"
@@ -440,10 +425,10 @@ def test_inject_cache_no_recollect(monkeypatch):
         return {"ok": [], "failed": []}
 
     import src.kernel.prompt_builder as pb
-    monkeypatch.setattr("src.api.issues_center._attach_list", lambda o, r, n: [], raising=False)
-    monkeypatch.setattr("src.api.issues_center._collect_issue_user_images",
+    monkeypatch.setattr("src.domains.runtime.issues_center._attach_list", lambda o, r, n: [], raising=False)
+    monkeypatch.setattr("src.domains.runtime.issues_center._collect_issue_user_images",
                         lambda *a, **k: {"ok": [], "failed": []}, raising=False)
-    monkeypatch.setattr("src.api.issues_center._collect_issue_media_attachments", fake_collect, raising=False)
+    monkeypatch.setattr("src.domains.runtime.issues_center._collect_issue_media_attachments", fake_collect, raising=False)
     pb._COMMENT_MEDIA_CACHE.clear()
     for _ in range(2):
         parts = []

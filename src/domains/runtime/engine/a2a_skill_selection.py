@@ -1,10 +1,18 @@
 from __future__ import annotations
 
+import os
 import re
 
 ORIGIN_EXPLICIT = "explicit"
 ORIGIN_CONTEXT_NAMED = "context_named"
 ORIGIN_BOUND = "bound"
+
+CONTEXT_NAMED_ENV = "GRAPE_A2A_CONTEXT_NAMED_SKILL"
+_TRUTHY = ("1", "true", "yes", "on", "y")
+
+
+def context_named_enabled() -> bool:
+    return str(os.environ.get(CONTEXT_NAMED_ENV, "") or "").strip().lower() in _TRUTHY
 
 _SKILL_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{2,}")
 _NAMED_MARKER_RE = re.compile(
@@ -26,7 +34,6 @@ def _norm(value) -> str:
 
 
 def _mismatch_policy_allows_user() -> bool:
-    """Issue #6499：scope 不匹配经平台 owner 显式降级后才允许显式引用 user 技能。"""
     try:
         from src.api.scene_skill_scope import scope_mismatch_policy
         return scope_mismatch_policy() in ("warn", "allow")
@@ -35,7 +42,6 @@ def _mismatch_policy_allows_user() -> bool:
 
 
 def _explicit_user_id(payload) -> str:
-    """随单显式 owner id（user 档技能 owner 授权依据），缺省空串。"""
     payload = payload if isinstance(payload, dict) else {}
     for key in ("user_id", "target_user_id"):
         val = _norm(payload.get(key))
@@ -87,11 +93,11 @@ def _first_sentence(context: str) -> str:
     return text[:cut][:300]
 
 
-_TIER_ORDER = ("explicit", "directive", "weak")
+_TIER_ORDER = ("explicit", "directive")
 
 
 def _candidate_tiers(context: str) -> dict[str, list[str]]:
-    tiers: dict[str, list[str]] = {"explicit": [], "directive": [], "weak": []}
+    tiers: dict[str, list[str]] = {"explicit": [], "directive": []}
 
     def _add(tier: str, name: str) -> None:
         _n = _norm(name).strip(".-")
@@ -105,16 +111,12 @@ def _candidate_tiers(context: str) -> dict[str, list[str]]:
     for m in _NAMED_MARKER_RE.finditer(text):
         _add("explicit", m.group(1))
     head = _first_sentence(text)
-    head_lstripped = head.lstrip()
     lowered = head.lower()
     for m in _SKILL_TOKEN_RE.finditer(head):
         token = m.group(0)
         tail = lowered[m.end():m.end() + 12]
         if any(tail.lstrip().startswith(w) for w in _DIRECTIVE_WORDS):
             _add("directive", token)
-        # 弱候选只在首句句首出现时兜底，避免正文顺带提及（如「沿用 xxx」）被误当点名。
-        if ("-" in token or "_" in token) and head_lstripped.startswith(token):
-            _add("weak", token)
     return tiers
 
 
@@ -149,8 +151,6 @@ def select_target_skill(payload, context, repo_key: str) -> dict:
              "origin": "", "reason": ""}
     name, skill_id = parse_explicit_skill(payload)
     if name or skill_id:
-        # Issue #6499：显式携带 owner id 且平台已降级放行时，user 档技能按 owner 授权解析；
-        # 默认 deny 时 allow_user=False，维持 repo→official 口径。
         _uid = _explicit_user_id(payload)
         _allow_user = bool(_uid) and _mismatch_policy_allows_user()
         try:
@@ -158,7 +158,10 @@ def select_target_skill(payload, context, repo_key: str) -> dict:
             res = resolve_skill_dispatch(
                 name, skill_id, repo_key=repo_key, user_id=_uid,
                 allow_user=_allow_user)
-        except Exception:
+        except Exception as _re:
+            from src.domains.mgmt.public import skill_dispatch_binding_error
+            if isinstance(_re, skill_dispatch_binding_error()):
+                raise
             res = {}
         out_name = _norm(res.get("skill_name")) or name
         out_id = int(res.get("skill_id") or skill_id or 0)
@@ -170,7 +173,15 @@ def select_target_skill(payload, context, repo_key: str) -> dict:
                 "origin": ORIGIN_EXPLICIT,
                 "reason": "explicit_skill_field",
             }
-    named = context_named_skill(context, repo_key)
+    if context_named_enabled():
+        named = context_named_skill(context, repo_key)
+    else:
+        named = ""
+        if _NAMED_MARKER_RE.search(_norm(context)):
+            from src.kernel.config import log
+            log.info(f"A2A: handoff context mentions a skill target but "
+                     f"{CONTEXT_NAMED_ENV}=off; keeping node binding "
+                     f"(payload.skill/skill_id still honoured)")
     if named:
         try:
             from src.domains.mgmt.public import resolve_skill_dispatch
@@ -178,8 +189,6 @@ def select_target_skill(payload, context, repo_key: str) -> dict:
                 named, 0, repo_key=repo_key, allow_user=False)
         except Exception:
             res = {}
-        # 本仓解析不到（如跨仓同名 repo 技能在活跃名集合里被误判）→ 不下发，
-        # 回落调用方既有绑定，避免 context_named 指向本仓不存在的技能物化失败。
         if not int((res or {}).get("skill_id") or 0):
             return empty
         return {
@@ -196,7 +205,10 @@ def apply_target_skill(payload, context, repo_key: str, skill_name: str = "",
                        skill_origin: str = "") -> tuple[str, int, str, str]:
     try:
         result = select_target_skill(payload, context, repo_key)
-    except Exception:
+    except Exception as _ae:
+        from src.domains.mgmt.public import skill_dispatch_binding_error
+        if isinstance(_ae, skill_dispatch_binding_error()):
+            raise
         return skill_name, int(skill_id or 0), skill_path, skill_origin
     if result.get("skill_name") or result.get("skill_id"):
         _name = _norm(result.get("skill_name")) or ""

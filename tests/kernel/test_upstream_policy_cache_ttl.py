@@ -1,8 +1,3 @@
-"""上游策略缓存必须有失效路径（架构复审 P2-4）。
-
-背景：`_POLICY_CACHE` 曾按 `scheme://host` 永久缓存 ca_bundle/重定向策略，管理面
-改平台卡后必须重启进程才生效 —— 运维无法在线修 TLS/重定向。改为带 TTL 的缓存。
-"""
 import src.kernel.upstream_http as uh
 
 
@@ -35,11 +30,9 @@ def test_policy_cache_expires_after_ttl(monkeypatch):
     assert first == ("/tmp/gl-ca.pem", False), first
     hits_before = len(calls)
 
-    # TTL 内直接命中缓存，不再查卡
     uh.policy_for("https://gl.example.com/api/v4/projects/2")
     assert len(calls) == hits_before
 
-    # 把时间推进到 TTL 之外 → 必须重新解析（这就是「改卡不需要重启」）
     import time as _time
     base = _time.time()
     monkeypatch.setattr(_time, "time", lambda: base + 31)

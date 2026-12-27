@@ -14,3 +14,32 @@ export function isFeatureEnabled(name, fallback = true) {
 export function pluginsEnabled() {
   return isFeatureEnabled('plugins', true)
 }
+
+function configuredNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+export function uiConfig() {
+  const raw = featureFlags().ui
+  const ui = raw && typeof raw === 'object' ? raw : {}
+  const sizes = Array.isArray(ui.page_sizes)
+    ? ui.page_sizes.filter(n => typeof n === 'number' && Number.isFinite(n))
+    : []
+  const defaultSize = configuredNumber(ui.page_size_default)
+  return {
+    hoverCloseDelayMs: configuredNumber(ui.hover_close_delay_ms),
+    dragThresholdPx: configuredNumber(ui.drag_threshold_px),
+    pageSizeDefault: sizes.length ? defaultSize : null,
+    pageSizes: sizes,
+  }
+}
+// PR #4659 B2：Loop「AI 快速编辑」的轮询节奏由服务端 window.__FEATURES__.scene_ai 下发。
+// 未配置（占位串）时返回 null → 调用方必须把该能力置灰，不得回落到任何字面量默认值。
+export function sceneAiConfig() {
+  const raw = featureFlags().scene_ai
+  const cfg = raw && typeof raw === 'object' ? raw : {}
+  return {
+    pollIntervalMs: configuredNumber(cfg.poll_interval_ms),
+    pollMaxMs: configuredNumber(cfg.poll_max_ms),
+  }
+}

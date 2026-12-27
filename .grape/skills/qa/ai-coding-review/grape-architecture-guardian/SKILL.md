@@ -49,7 +49,8 @@ tools:
 | `GRAPE_SERVER_URL` / `GRAPE_SESSION_TOKEN` | 服务端地址 / 会话级 token（`tk_`） | `grape` 自动读取认证 |
 | `REPO_OWNER` / `REPO_NAME` / `REPO_FULL_NAME` | 仓库属主 / 仓库名 / owner/repo | `--owner`/`--repo`/报告引用 |
 | `ACCOUNT` / `ISSUE_NUMBER` / `PR_NUMBER` | 触发人 actor / Issue 编号 / 待审 PR 编号 | A2A payload / 任务上下文 / 审查对象（未注入从 A2A payload 取） |
-| `GRAPE_ISSUE_ID` / `GRAPE_SCENE_ID` / `BOT_USERNAME` | 内部 id / 场景 ID / Bot 用户名 | pending-review `--issue_id` / A2A 核验 / 报告署名 |
+| `GRAPE_ISSUE_ID` / `GRAPE_SCENE_ID` / `BOT_USERNAME` | 内部 id（PR 无关联 Issue 场景不注入）/ 场景 ID / Bot 用户名 | pending-review `--issue_id` / A2A 核验 / 报告署名 |
+| `GRAPE_PR_TICKET_ID` | PR 订阅审核点载体 `pr_<PR号>_<场景id>`（PR 无关联 Issue 时替代 `GRAPE_ISSUE_ID`） | 非 CLI 的 `pending-review --issue_id`（CLI 0.3.4 用 `$PR_NUMBER`） |
 
 > ⚠️ token 类变量为敏感信息：不 printenv 打印、不写入日志/评论/文件。
 
@@ -74,7 +75,7 @@ grape-skills / grape-template / grape-test / grape-website）的 PR 执行门禁
 
 ## 流程节点（flow_nodes: pending-review）
 
-- **Medium 级不遵从 → 人工判断是否合入 PR**（必做）：审查存在 Medium 级不符合项时，按 runbook Step 4b 调用 `grape issues pending-review --issue_id ${GRAPE_ISSUE_ID} --json '{"review_points":"...","references":"PR #{N} + 报告评论 id"}'` 置审核点，报告标注「人工判断是否合入」；用户回复后 `grape issues review-pass / review-reject` 续接（幂等，`changed:false` 忽略）。
+- **Medium 级不遵从 → 人工判断是否合入 PR**（必做）：审查存在 Medium 级不符合项时，按 runbook Step 4b 置审核点。置点载体按 `${GRAPE_PR_TICKET_ID}` 是否存在分派：PR 无关联 Issue（`${GRAPE_PR_TICKET_ID}` 有值，`${GRAPE_ISSUE_ID}` 不注入）用 `--issue_id "$PR_NUMBER"`；真实关联 Issue 用卡片 id（`$GRAPE_ISSUE_ID`，为空时按 `grape issues detail` 解析）。**不得传空 `$GRAPE_ISSUE_ID`**（400 `invalid issue_id`），不得因无关联 Issue 跳过本步。报告标注「人工判断是否合入」；置点响应返回数字 `issue_id`（`PLACED_ISSUE_ID`，仅同轮快捷值；下一轮任务不继承它）。续接前按载体重新解析 id：PR-only 用 `grape issues status get --issue_id "$GRAPE_PR_TICKET_ID"` 响应的 `id`，真实 Issue 用 `$GRAPE_ISSUE_ID` 或 `grape issues detail` 的 `issue_id/.id`；再 `grape issues review-pass --issue_id "$CONTINUE_ISSUE_ID"` / `grape issues review-reject --issue_id "$CONTINUE_ISSUE_ID"`（必带 `--issue_id`，幂等，`changed:false` 忽略）。
 - 无 Medium 级不符合 → 不置审核点，按正常结论流转。
 
 ## 操作边界

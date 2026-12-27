@@ -31,7 +31,6 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(_MIGRATION_DIR))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-# 列定义单一来源：平台迁移 202612110002（勿在本文件复制 DDL 片段，防漂移）。
 from src.domains.runtime.migrations.channel_health_owner_last_ok import COLUMNS, TABLE  # noqa: E402
 from src.kernel.db_health import is_sqlite_conn  # noqa: E402
 

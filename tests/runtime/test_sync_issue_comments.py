@@ -1,4 +1,3 @@
-"""_sync_issue_comments_to_conversation 测试：验证 agent 在 Issue 上发的评论能同步到任务会话。"""
 import os, json
 from unittest.mock import patch, MagicMock
 
@@ -40,7 +39,6 @@ def setup_module():
 
 
 def _fake_gitcode_comments():
-    """模拟 GitCode API 返回的 Issue 评论列表"""
     return [
         {
             "id": 9001,
@@ -78,7 +76,6 @@ def _make_fake_resp(comments):
 
 
 def test_sync_issue_comments_writes_agent_comments():
-    """_sync_issue_comments_to_conversation 将 Issue 上 agent 评论同步到会话"""
     from src.domains.runtime.pipeline.event_pipeline import _sync_issue_comments_to_conversation
 
     before = len(get_messages(_conv_id, limit=100))
@@ -87,9 +84,7 @@ def test_sync_issue_comments_writes_agent_comments():
             "gitcode:tc_sync_issue/demo", 77, "fake_bot_token", repository="tc_sync_issue/demo"
         )
     after = get_messages(_conv_id, limit=100)
-    # 应新增 3 条 agent 消息（9003 是开发者评论不同步；9001/9002/9004 含 [XXX Agent] 标记）
     assert len(after) == before + 3, f"应新增 3 条消息，实际新增 {len(after) - before}"
-    # 验证内容（[issue agent] 小写前缀也匹配；引用块后的 [VOD Agent] 也匹配）
     all_content = " ".join(m["content"] for m in after)
     assert "目标云服务" in all_content
     assert "已完成 Issue 分类" in all_content
@@ -97,7 +92,6 @@ def test_sync_issue_comments_writes_agent_comments():
 
 
 def test_sync_issue_comments_dedup():
-    """重复调用不产生重复消息（去重）"""
     from src.domains.runtime.pipeline.event_pipeline import _sync_issue_comments_to_conversation
 
     before = len(get_messages(_conv_id, limit=100))
@@ -110,10 +104,8 @@ def test_sync_issue_comments_dedup():
 
 
 def test_sync_issue_comments_case_insensitive():
-    """agent 评论前缀大小写不敏感匹配（[issue agent] 小写也能匹配）"""
     from src.domains.runtime.pipeline.event_pipeline import _sync_issue_comments_to_conversation
 
-    # 新 Issue 号避免和前面测试数据冲突
     conv_id2 = create_conversation(_uid, "gitcode:tc_sync_issue/demo", title="Issue #88")
     with db_lock:
         c = db.cursor()
@@ -151,7 +143,6 @@ def test_sync_issue_comments_case_insensitive():
 
 
 def test_sync_issue_comments_no_conversation():
-    """无关联 conversation 时不报错"""
     from src.domains.runtime.pipeline.event_pipeline import _sync_issue_comments_to_conversation
 
     with patch('urllib.request.urlopen', return_value=_make_fake_resp([])):

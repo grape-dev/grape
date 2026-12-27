@@ -42,7 +42,6 @@ _DEFAULT_PATH_PREFIX = "/"
 _DEFAULT_MAX_BODY = 1048576
 _DEFAULT_REDIRECT = "none"
 
-# 绝对拒绝——永不可覆盖（与 network.py 保持一致）
 _ABSOLUTE_DENIED_NETWORKS = [
     ipaddress.ip_network("127.0.0.0/8"),
     ipaddress.ip_network("::1/128"),
@@ -58,8 +57,6 @@ _MAX_PACKAGE_SIZE = 100 * 1024 * 1024
 _DIGEST_EXCLUDE_DIRS = frozenset({".git", ".svn", "__pycache__", ".mypy_cache"})
 _DIGEST_EXCLUDE_SUFFIXES = frozenset({".pyc", ".pyo", ".DS_Store"})
 
-# digest 缓存——进程内，dict[skill_dir, digest]
-# 加载时算一次，不每次任务都算
 _digest_cache: dict[str, str] = {}
 _digest_cache_lock = threading.Lock()
 
@@ -449,7 +446,15 @@ def load_skill_egress(skill_name: str, skill_id: int = 0,
             pass
 
     if not skill_md_path and cwd:
-        _candidate = os.path.join(cwd, ".skills", skill_name, "SKILL.md")
+        # Issue #7035：物化目录可能已改道到运行时旁路目录，先经共用裁决解析。
+        _skill_root = os.path.join(cwd, ".skills")
+        try:
+            from src.domains.runtime.agents.materializer.skill_dir_guard import (
+                resolve_skill_dir)
+            _skill_root = resolve_skill_dir(_skill_root, repo_dir=cwd, log_tag="policy")
+        except Exception as _ge:  # noqa: BLE001 - 裁决失败降级回原目录并留痕
+            log.warning(f"load_skill_egress: skill dir guard degraded: {_ge}")
+        _candidate = os.path.join(_skill_root, skill_name, "SKILL.md")
         if os.path.isfile(_candidate):
             skill_md_path = _candidate
 

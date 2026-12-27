@@ -1,19 +1,3 @@
-"""Issue #4848：沙箱引擎健康分剔除平台侧拒绝 + 自愈复位 + 卡片双维度。
-
-背景（88-sandbox 17953/17954）：平台侧 throttle 判 failed 被计入引擎健康分，
-score 14/7 跌破阈值 30 后被 claim_by_tag 长期拒派；而 score<阈值 → 拒派 →
-永远拿不到任务成功回补 → 自锁。本用例覆盖本单新增的两块：
-
-1. 健康统计口径（承接 #4888 的 failure_category='sandbox_resource' 结构化标记）：
-   - 平台侧拒绝行不计入 total/failed/failed_effective/连败；
-   - 但单列 failed_platform / failed_platform_effective 计数可观测（不静默丢弃）；
-   - last_self_failure_at 只反映引擎自因失败（平台拒绝不刷新它）。
-2. 沙箱引擎自动复位（复用 health_reset_at 赦免语义）：
-   - 触发：沙箱类引擎 + 心跳在线 + 当前会被拒派 + 近 N 分钟无自因失败 + 距上次复位超 N；
-   - 不触发：非沙箱引擎 / 失联 / 分数仍健康 / 近期有自因失败 / 刚复位过；
-   - 复位后当轮按新窗口重算，分数回升、拒派解除。
-3. 卡片双维度：engine-status 条目同时透出 health_score 与 dispatch_blocked。
-"""
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -85,10 +69,8 @@ def _reset_at(rid):
     return (row[0] or "") if row else ""
 
 
-# ── 统计口径 ────────────────────────────────────────────────
 
 def test_aggregate_counts_platform_rows_separately():
-    """平台侧拒绝：不计入失败预算，但单列 failed_platform 可观测。"""
     now = datetime.now(timezone.utc)
     rows = [
         ("failed", (now - timedelta(hours=1)).isoformat(), -1, "sandbox_resource"),
@@ -100,7 +82,7 @@ def test_aggregate_counts_platform_rows_separately():
         rows, "2020-01-01T00:00:00", last_status="completed")
     assert agg["failed_platform"] == 2
     assert agg["failed_platform_effective"] == 2
-    assert agg["total"] == 2          # 平台拒绝行不占失败预算
+    assert agg["total"] == 2
     assert agg["failed"] == 1
     assert agg["completed"] == 1
     assert agg["last_self_failure_at"].startswith(
@@ -108,7 +90,6 @@ def test_aggregate_counts_platform_rows_separately():
 
 
 def test_aggregate_legacy_rows_without_category_unchanged():
-    """旧库 3 列行（无 failure_category）保持原口径：全部计入失败。"""
     now = datetime.now(timezone.utc).isoformat()
     agg = health_scorer._aggregate_task_rows([("failed", now, -1)], "2020-01-01T00:00:00")
     assert agg["failed"] == 1 and agg["failed_platform"] == 0
@@ -127,10 +108,8 @@ def test_fetch_stats_exposes_platform_split():
     assert stats["consecutive_failures"] == 1
 
 
-# ── 自动复位 ────────────────────────────────────────────────
 
 def _seed_blocked_engine(rid, **runtime_kwargs):
-    """5 次 40 分钟前的自因失败 → 分数 0（<30 阈值），静默窗口已过且 probe 证据新鲜。"""
     _insert_runtime(rid, **runtime_kwargs)
     for i in range(5):
         _insert_task("t_4848_self_%s_%d" % (rid, i), "failed", minutes_ago=40,
@@ -145,8 +124,6 @@ def test_sandbox_auto_reset_recovers_score():
     assert data["health_auto_reset_at"] == reset_at
     assert data["health_score"] == 100, "复位后按新窗口重算，分数当轮回升"
     assert data["health_abnormal"] is False
-    # 复位 = 统计窗口前移到复位点（与人工 reset_health 同一赦免语义）：窗口内的
-    # 失败信息口径同样被赦免，审计真源仍是 agent_tasks / events。
     assert data["total_tasks"] == 0
     assert data["failed_tasks"] == 0
 
@@ -167,7 +144,6 @@ def test_offline_sandbox_not_auto_reset():
 
 
 def test_recent_self_failure_blocks_auto_reset():
-    """近 N 分钟仍有自因失败 → 不复位（防掩盖真实故障）。"""
     _insert_runtime(48481)
     for i in range(5):
         _insert_task("t_4848_recent_%d" % i, "failed", minutes_ago=5,
@@ -178,7 +154,6 @@ def test_recent_self_failure_blocks_auto_reset():
 
 
 def test_recent_platform_rejection_does_not_block_auto_reset():
-    """平台侧拒绝不是自因失败，不应挡住自愈（本单核心）：旧自因失败 + 近 5 分钟 throttle。"""
     _insert_runtime(48481)
     for i in range(5):
         _insert_task("t_4848_oldself_%d" % i, "failed", minutes_ago=50,
@@ -204,11 +179,6 @@ def test_healthy_sandbox_not_auto_reset():
 
 
 def test_recent_reset_not_repeated():
-    """刚复位过（<静默窗口）→ 直调闸函数也必须拒绝，避免每轮刷新刷写。
-
-    经 _compute_and_persist 走不到该分支：复位点会前移统计窗口，旧失败落在窗口外
-    → total=0 → 健康 → 早退；所以这里直调闸函数验证「距上次复位」守卫本身。
-    """
     recent_reset = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
     _insert_runtime(48481, health_reset_at=recent_reset)
     stats = {"last_self_failure_at": ""}
@@ -218,7 +188,6 @@ def test_recent_reset_not_repeated():
 
 
 def test_zero_quiet_window_falls_back_to_default(monkeypatch):
-    """env=0 不允许把静默窗口坍塌成「每轮洗白」——按默认 30 分钟处理（QA R3）。"""
     monkeypatch.setenv("HEALTH_SANDBOX_AUTO_RESET_QUIET_MINUTES", "0")
     _insert_runtime(48481)
     for i in range(5):
@@ -230,7 +199,6 @@ def test_zero_quiet_window_falls_back_to_default(monkeypatch):
 
 
 def test_invalid_quiet_window_env_falls_back_on_import_and_run(monkeypatch):
-    """坏 env 在导入期与运行期都回落 30 分钟，不炸模块（QA Optional/Required R6）。"""
     monkeypatch.setenv("HEALTH_SANDBOX_AUTO_RESET_QUIET_MINUTES", "not-a-number")
     assert health_scorer._sandbox_auto_reset_quiet_seconds() == 30.0 * 60.0
     _insert_runtime(48481)
@@ -242,8 +210,6 @@ def test_invalid_quiet_window_env_falls_back_on_import_and_run(monkeypatch):
 
 
 def test_auto_reset_does_not_require_probe_evidence():
-    """probe 证据新鲜会把连败按 0、分数下限抬到 50，is_healthy 必真；若再要求
-    probe 证据作自愈门槛，本通道将永远不可达（死代码）。因此只做同源判定。"""
     _seed_blocked_engine(48481, probe_ok_streak=0)
     data = health_scorer._compute_and_persist(48481)
     assert _reset_at(48481)
@@ -251,7 +217,6 @@ def test_auto_reset_does_not_require_probe_evidence():
 
 
 def test_probe_evidence_healthy_engine_not_auto_reset():
-    """probe 证据把连败按 0 后引擎已健康 → 不得写赦免点清历史（QA 设备 F1）。"""
     _insert_runtime(48481, probe_ok_streak=1,
                     probe_last=datetime.now(timezone.utc).isoformat())
     for i in range(5):
@@ -264,7 +229,6 @@ def test_probe_evidence_healthy_engine_not_auto_reset():
 
 
 def test_auto_reset_writes_lifecycle_audit():
-    """自动复位落引擎生命周期审计（QA 架构 C3）。"""
     import json
     _seed_blocked_engine(48481)
     data = health_scorer._compute_and_persist(48481)
@@ -281,7 +245,6 @@ def test_auto_reset_writes_lifecycle_audit():
 
 
 def test_auto_reset_increments_counter():
-    """自动复位自增 Prometheus 计数器（QA 架构 A13）。"""
     c = health_scorer._sandbox_auto_reset_total
     if c is None:
         pytest.skip("prometheus_client 不可用（降级形态）")
@@ -299,7 +262,6 @@ def test_runtime_info_marks_sandbox_type():
     assert health_scorer._is_sandbox_runtime(48483) is False
 
 
-# ── 卡片双维度 ──────────────────────────────────────────────
 
 def test_engine_status_entry_exposes_dispatch_blocked():
     from src.domains.mgmt.routes import scenes as mgmt_scenes
@@ -333,7 +295,6 @@ def test_engine_status_entry_not_blocked_when_eligible():
 
 
 def test_engine_status_dispatch_fallback_uses_health_flag():
-    """派发判定抛错 → 回退健康异常口径，不伪造可派发（QA R6/F5）。"""
     from src.domains.mgmt.routes import scenes as mgmt_scenes
     now = datetime.now(timezone.utc).isoformat()
     with mock.patch.object(mgmt_scenes._rt_scenes, "runtime_health_row",
@@ -349,7 +310,6 @@ def test_engine_status_dispatch_fallback_uses_health_flag():
 
 
 def test_engine_status_missing_health_not_reported_dispatchable():
-    """健康档缺失 + 判定降级 → dispatch_blocked 必须为 True（QA 设备 F3）。"""
     from src.domains.mgmt.routes import scenes as mgmt_scenes
     now = datetime.now(timezone.utc).isoformat()
     with mock.patch.object(mgmt_scenes._rt_scenes, "runtime_health_row",
@@ -364,7 +324,6 @@ def test_engine_status_missing_health_not_reported_dispatchable():
 
 
 def test_engine_status_dispatch_degraded_healthy_not_dispatchable():
-    """判定降级但健康侧正常 → 仍不得报可派发（QA F5 缺口格）。"""
     from src.domains.mgmt.routes import scenes as mgmt_scenes
     now = datetime.now(timezone.utc).isoformat()
     with mock.patch.object(mgmt_scenes._rt_scenes, "runtime_health_row",
@@ -380,15 +339,10 @@ def test_engine_status_dispatch_degraded_healthy_not_dispatchable():
 
 
 def test_dashboard_view_renders_dispatch_blocked_marker():
-    """卡片双维度前端标记不得静默丢失（QA R6）。"""
     import pathlib
     vue = (pathlib.Path(__file__).resolve().parents[2]
            / "src/api/frontend/app/src/views/DashboardView.vue")
     text = vue.read_text(encoding="utf-8")
-    # #6501 superseded the single-key badge with the dispatchBlockLabel() family
-    # (engine_blocked_* locale keys) fed by classifyEngineHealth's blocked state;
-    # the retired engineDispatchBlocked helper and its comment were removed as
-    # dead code — assert the live consumption instead.
     assert "dispatchBlockLabel" in text
     assert "engine_blocked_anomaly" in text
     assert "dispatch_blocked: !!(mh && mh.dispatch_blocked)" in text

@@ -38,7 +38,6 @@ class DingtalkCardRenderer(CardRenderer):
             if action.url:
                 btns.append({"title": action.label or action.id, "actionURL": action.url})
             else:
-                # 无回调通道：动作降级为命令提示（内容不丢，计 degraded）
                 cmd = action_payload(action).get("cmd", "")
                 text_lines.append(f"**{action.label or action.id}**：回复 `{cmd}`")
                 degraded.append("card_action_unsupported")

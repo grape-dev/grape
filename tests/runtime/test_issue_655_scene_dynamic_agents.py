@@ -1,10 +1,3 @@
-"""Issue #655: pending-review / awaiting-input agent_type 白名单放宽为场景动态校验。
-
-自定义流水线节点角色（如「场景提取」scene-extract）经会话 tk_ 调用官方审核点接口：
-- Issue 绑定自定义场景 → 场景 nodes[].id 集合动态放行（pending-review / awaiting-input 200）
-- 场景未绑定（scene_id 空/default）或解析失败 → 回退原白名单（自定义 agent 403）
-- 原 vod/issue/coding/qa/sre 角色行为不变（向后兼容）
-"""
 import os
 import sys
 import uuid
@@ -24,7 +17,7 @@ client = TestClient(app)
 
 _REPO_KEY = "gitcode:org/test655"
 _REPO = "org/test655"
-_SCENE_NODE = "scene-extract"  # 自定义节点（场景提取）
+_SCENE_NODE = "scene-extract"
 
 _uid = None
 _BOT_TOKEN = "bot_655_test_token"
@@ -39,7 +32,7 @@ def _swallow(coro, *a, **k):
 
 
 def _session_headers(repo_key=_REPO_KEY, agent_type="scene-extract"):
-    from src.api import auth_token
+    from src.kernel.auth_sdk import auth_token
     tok = auth_token.issue_session_token(
         session_key=f"i655-{uuid.uuid4().hex}", repo_key=repo_key, agent_type=agent_type,
         user_id=(_uid["id"] if _uid else 0))
@@ -84,7 +77,7 @@ def teardown_module():
 
 
 def _seed_scene():
-    from src.api.pipeline_config import create_custom_scene, invalidate_scene_cache
+    from src.domains.mgmt.pipeline_config import create_custom_scene, invalidate_scene_cache
     invalidate_scene_cache()
     scene_id = f"i655-{uuid.uuid4().hex[:8]}"
     with db_lock:
@@ -181,7 +174,7 @@ class TestFallbackWhitelist:
     def test_scene_resolve_failure_falls_back(self):
         scene_id = _seed_scene()
         cid = _seed_issue(issue_number=67, scene_id=scene_id)
-        with patch("src.api.pipeline_config.get_pipeline_config", side_effect=RuntimeError("db down")):
+        with patch("src.domains.mgmt.pipeline_config.get_pipeline_config", side_effect=RuntimeError("db down")):
             r = client.post(f"/api/issues/{cid}/pending-review",
                             headers=_session_headers(), json={"review_points": "x"})
         assert r.status_code == 403

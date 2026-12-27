@@ -1,11 +1,3 @@
-"""Issue #6224：repo_base 仓库规模透出与超时「大仓慢 / 网络慢」区分归因。
-
-覆盖验收：
-- 基线 fetch/clone 成功/超时事件日志带目标仓库规模（repo_bytes）；
-- 超时错误码仍为 GIT_FETCH_TIMEOUT，另按体积/拉取进度区分 large_repo / network；
-- 阈值可经 GRAPE_GIT_LARGE_REPO_BYTES 覆盖；
-- 既有超时/凭据归因语义不变（另见 test_issue_5006 / test_issue_6100）。
-"""
 import os
 import subprocess
 

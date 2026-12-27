@@ -9,7 +9,6 @@ from datetime import datetime, timezone
 
 log = logging.getLogger("devops-bot")
 
-# 对外接入契约：消费方只依赖 __all__ 列出的符号。
 __all__ = [
     "STATUS_RUNNING",
     "STATUS_SUCCESS",
@@ -27,6 +26,9 @@ __all__ = [
     "expose_stage_meta",
     "read_json",
     "atomic_write_json",
+    "file_lock",
+    "now_iso",
+    "norm_status",
     "StageMetaFile",
 ]
 
@@ -41,7 +43,6 @@ FIELD_UPDATED_AT = "updated_at"
 FIELD_STATUS = "status"
 FIELD_STATE = "state"
 
-# 内部字段：只用于审计/回溯上一轮，``expose_stage_meta`` 不下发，避免被当作本轮结果。
 PREV_FIELD_OUTPUT_HASH = "prev_output_hash"
 PREV_FIELD_UPDATED_AT = "prev_updated_at"
 
@@ -53,11 +54,11 @@ def _as_meta_dict(meta) -> dict:
     return dict(meta) if isinstance(meta, dict) else {}
 
 
-def _norm_status(value) -> str:
+def norm_status(value) -> str:
     return str(value or "").strip().lower()
 
 
-def _now_iso(now=None) -> str:
+def now_iso(now=None) -> str:
     if now is None:
         return datetime.now(timezone.utc).isoformat()
     if isinstance(now, datetime):
@@ -68,7 +69,7 @@ def _now_iso(now=None) -> str:
 
 
 def is_terminal_status(status) -> bool:
-    return _norm_status(status) in TERMINAL_STATUSES
+    return norm_status(status) in TERMINAL_STATUSES
 
 
 def current_fill_round(meta) -> int:
@@ -84,7 +85,7 @@ def begin_stage_round(meta, *, now=None) -> dict:
     out = _as_meta_dict(meta)
     old_hash = str(out.get(FIELD_OUTPUT_HASH) or "")
     old_updated = str(out.get(FIELD_UPDATED_AT) or "")
-    stamp = _now_iso(now)
+    stamp = now_iso(now)
 
     out[FIELD_FILL_ROUND] = current_fill_round(out) + 1
     out[FIELD_STATUS] = STATUS_RUNNING
@@ -106,7 +107,7 @@ def begin_stage_round(meta, *, now=None) -> dict:
 
 
 def finish_stage_round(meta, *, status, output_hash, now=None, extra=None) -> dict:
-    st = _norm_status(status)
+    st = norm_status(status)
     if st not in TERMINAL_STATUSES:
         raise ValueError(
             f"finish_stage_round only accepts terminal status, got: {status!r}")
@@ -115,7 +116,7 @@ def finish_stage_round(meta, *, status, output_hash, now=None, extra=None) -> di
     out[FIELD_STATUS] = st
     out[FIELD_STATE] = st
     out[FIELD_OUTPUT_HASH] = str(output_hash or "")
-    out[FIELD_UPDATED_AT] = _now_iso(now)
+    out[FIELD_UPDATED_AT] = now_iso(now)
     if FIELD_FILL_ROUND in out:
         out[FIELD_FILL_ROUND] = current_fill_round(out)
     if isinstance(extra, dict) and extra:
@@ -129,7 +130,7 @@ def expose_stage_meta(meta) -> dict:
     out.pop(PREV_FIELD_OUTPUT_HASH, None)
     out.pop(PREV_FIELD_UPDATED_AT, None)
 
-    st = _norm_status(out.get(FIELD_STATUS) or out.get(FIELD_STATE))
+    st = norm_status(out.get(FIELD_STATUS) or out.get(FIELD_STATE))
     if st:
         out[FIELD_STATUS] = st
     if st and not is_terminal_status(st):
@@ -150,7 +151,7 @@ def read_json(path, default=None) -> dict:
             data = json.load(f)
     except FileNotFoundError:
         return fallback
-    except (ValueError, OSError) as e:  # noqa: BLE001 - 读失败降级为空快照
+    except (ValueError, OSError) as e:
         log.warning(f"run_stage_meta: read failed path={path}: {e}")
         return fallback
     return data if isinstance(data, dict) else fallback
@@ -187,7 +188,7 @@ def _thread_lock_for(path: str) -> threading.Lock:
 
 
 @contextmanager
-def _file_lock(path: str):
+def file_lock(path: str):
     lock = _thread_lock_for(path)
     with lock:
         lock_path = path + ".lock"
@@ -225,13 +226,13 @@ class StageMetaFile:
         return read_json(self.path)
 
     def begin(self, *, now=None) -> dict:
-        with _file_lock(self.path):
+        with file_lock(self.path):
             meta = begin_stage_round(self.read(), now=now)
             atomic_write_json(self.path, meta)
             return meta
 
     def finish(self, *, status, output_hash, now=None, extra=None) -> dict:
-        with _file_lock(self.path):
+        with file_lock(self.path):
             meta = finish_stage_round(
                 self.read(), status=status, output_hash=output_hash,
                 now=now, extra=extra)

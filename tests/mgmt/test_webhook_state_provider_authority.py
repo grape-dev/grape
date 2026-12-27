@@ -1,11 +1,3 @@
-"""Issue #4241 补：webhook 权威地址必须按仓库自己的平台重建（否则多平台仓恒判 stale）。
-
-覆盖口径：
-- provider 由 repo_key 前缀派生（github:/gitee:/无前缀 → gitcode）
-- 注册在 /webhook/github 的 hook：带 provider 判 ok，不带 provider 判 stale（本修复守的就是这条）
-- gitcode 仓行为不变
-- webhook_state() 自身派生 provider（走 DB 行 + meta 权威地址的真实路径）
-"""
 import contextlib
 import os
 import sys
@@ -31,7 +23,6 @@ def teardown_function(_fn=None):
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         c = db.cursor()
-        # 表缺失（未初始化库）时忽略清理失败，不影响用例结论
         with contextlib.suppress(Exception):
             for _rk in ("github:prov4241/demo", "gitee:prov4241/demo", "gitcode:prov4241/demo"):
                 c.execute("DELETE FROM managed_repos WHERE repo_key=?", (_rk,))
@@ -51,7 +42,6 @@ def test_github_hook_ok_with_provider_and_stale_without():
     from src.domains.mgmt.user.db import webhook_state_for_row
     registered = BASE + "/webhook/github"
     assert webhook_state_for_row(424100, registered, GITCODE_AUTHORITY, provider="github") == "ok"
-    # 不带 provider：权威地址仍是 /webhook/gitcode，健康的 hook 被判 stale
     assert webhook_state_for_row(424100, registered, GITCODE_AUTHORITY) == "stale"
 
 
@@ -67,7 +57,6 @@ def test_gitcode_behaviour_unchanged():
     registered = BASE + "/webhook/gitcode"
     assert webhook_state_for_row(424100, registered, GITCODE_AUTHORITY, provider="gitcode") == "ok"
     assert webhook_state_for_row(424100, registered, GITCODE_AUTHORITY) == "ok"
-    # 真漂移仍判 stale，不因新增 provider 分支而放行
     assert webhook_state_for_row(424100, "https://other.example.com/webhook/github",
                                  GITCODE_AUTHORITY, provider="github") == "stale"
 

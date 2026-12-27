@@ -16,6 +16,7 @@ from ...channel.channel import (
 )
 from ...channel.message import OutboundMessage, SendResult
 from ...channel.types import Type
+from ..common.seen import SEEN_MAX, load_seen, mark_seen
 from ...ws_connection_lost_guard import install as _install_ws_lost_guard
 from .inbound import (CARD_CALLBACK_TOPIC, build_ack_frame, card_callback_to_inbound,
                       event_to_inbound, out_track_id_of)
@@ -23,13 +24,9 @@ from .outbound import DingtalkSender
 
 log = logging.getLogger(__name__)
 
-# Issue #6203：websockets 15.x 在「握手未完成即断开」时会对未初始化的
-# ClientConnection 调 connection_lost 并访问缺失的 recv_messages。守卫幂等，
-# 导入即装，覆盖本通道全部 ws_connect 入口（12.x 无该类时静默跳过）。
 _install_ws_lost_guard()
 
 ACK_DEADLINE_SECS = 3.0
-SEEN_MAX = 2000
 DINGTALK_OPENAPI = "https://api.dingtalk.com"
 BOT_CALLBACK_TOPIC = "/v1.0/im/bot/messages/get"
 OPEN_TIMEOUT = 10.0
@@ -74,9 +71,6 @@ async def _default_endpoint(app_id: str, app_secret: str) -> tuple:
         "clientId": app_id,
         "clientSecret": app_secret,
         "subscriptions": _subscriptions(),
-        # ⚠️ ua 结尾必须是 "-union"：钉钉按该后缀分配联合接入点
-        #   wss-open-connection-union.dingtalk.com；不带后缀会返回普通接入点，
-        #   握手成功但服务端不下发任何数据（2026-11-04 实测踩坑）
         "ua": "grape-im-engine/1.0-union",
         "localIp": _local_ip(),
     }
@@ -115,14 +109,6 @@ def _is_permanent_credentials_error(code: str) -> bool:
 
 def _frames_debug() -> bool:
     return os.environ.get("GRAPE_IM_DEBUG_FRAMES", "0") == "1"
-
-
-def _trim_seen(seen: dict, max_size: int) -> None:
-    keep = max_size // 2
-    overflow = len(seen) - keep
-    if overflow > 0:
-        for key in list(seen)[:overflow]:
-            del seen[key]
 
 
 class DingtalkChannel(Channel):
@@ -176,7 +162,7 @@ class DingtalkChannel(Channel):
             except Exception as e:
                 log.warning("[dingtalk:%s] lease check error: %s", app_id, e)
 
-        seen: dict = {mid: None for mid in self._seen_loader(app_id)}
+        seen: dict = load_seen(self._seen_loader(app_id))
         try:
             ws_url, err_code = await self._endpoint(app_id, app_secret)
         except ChannelError:
@@ -189,8 +175,6 @@ class DingtalkChannel(Channel):
                     f"permanent dingtalk failure: code={err_code}, app disabled")
             raise ChannelError(f"no ws endpoint: code={err_code}")
 
-        # ping 保活必须开：钉钉服务端空闲会主动断流（ping_interval=None 实测每
-        # 20-30s 断一次，表现为 channels 恒为 1 但 reconnects 持续增长）
         async with self._ws_connect(ws_url, ping_interval=20, ping_timeout=20, close_timeout=5) as ws:
             async for raw in ws:
                 if ctx.cancelled:
@@ -213,7 +197,6 @@ class DingtalkChannel(Channel):
                              frame_type, event_type, topic,
                              type(payload.get("data")).__name__)
                 if event_type == "SYSTEM" or frame_type == "SYSTEM" or topic in ("ping", "disconnect"):
-                    # 系统推送（ping/disconnect）：立即回 code=200（不消耗 ACK 时限）
                     await self._safe_send(ws, build_ack_frame(payload))
                     continue
 
@@ -235,9 +218,6 @@ class DingtalkChannel(Channel):
                     msg = event_to_inbound(payload)
                     if msg is None:
                         continue
-                    # Issue #1008 回复目标复用：登记 sessionWebhook（按 conversationId），
-                    # 出站按 BindingKey 复用——不依赖 msgId 形态，空路由回复不再静默丢弃。
-                    # 同时登记 staffId/conversationType：webhook 过期后回落机器人 API 需要它们。
                     _data = payload.get("data") or {}
                     if isinstance(_data, str):
                         try:
@@ -252,13 +232,10 @@ class DingtalkChannel(Channel):
                         msg.source.chat_id, _wh,
                         staff_id=str(_data.get("senderStaffId") or ""),
                         chat_type=str(_data.get("conversationType") or ""))
-                if msg.message_id:
-                    if msg.message_id in seen:
-                        continue
-                    seen[msg.message_id] = None
-                    self._seen_persist(app_id, msg.message_id)
-                    if len(seen) > SEEN_MAX:
-                        _trim_seen(seen, SEEN_MAX)
+                if not mark_seen(
+                        seen, msg.message_id, max_size=SEEN_MAX,
+                        persist=lambda mid: self._seen_persist(app_id, mid)):
+                    continue
 
                 t = asyncio.get_running_loop().create_task(
                     self._safe_handle(ctx, msg))

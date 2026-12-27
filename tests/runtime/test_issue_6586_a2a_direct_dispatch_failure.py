@@ -1,11 +1,3 @@
-"""Issue #6586：A2A 直投（未带 queue）与 queue=true 的失败口径一致。
-
-覆盖验收：
-- 未声明 queue 的直投遇「目标引擎不可达」→ 与 queue=true 同口径持久排队；
-- 显式 queue=false 保留 #5418 即时失败语义，但失败事件必带结构化诊断；
-- listener 异步派发失败同样按上述口径收口；
-- 失败事件在 pipeline 视图无任务行时仍透出 failure_info / result_ref / 非空 logs。
-"""
 import asyncio
 import json
 
@@ -30,7 +22,7 @@ def _clean():
 
 
 def _append_event(status="running", agent_type="qa", payload=None):
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     return append_event(
         repo_key=REPO_KEY, event_type="a2a_event", title="A2A: qa",
         issue_id="#5", source="a2a", agent_type=agent_type, actor="owner/repo6586",
@@ -77,7 +69,7 @@ def _handoff_event(seq, *, queue_explicit=False, target="qa"):
 
 
 def _patch_no_engine(monkeypatch):
-    import src.api.a2a_dispatch as a2ad
+    import src.domains.runtime.a2a_dispatch as a2ad
     import src.domains.runtime.pipeline.event_pipeline as ep
     monkeypatch.setattr(ep, "is_plugin_mode", lambda: False)
     monkeypatch.setattr(
@@ -88,7 +80,7 @@ def _patch_no_engine(monkeypatch):
 def test_direct_no_queue_no_engine_requeues_like_queue_true(monkeypatch):
     _clean()
     _patch_no_engine(monkeypatch)
-    import src.api.a2a_dispatch as a2ad
+    import src.domains.runtime.a2a_dispatch as a2ad
 
     seq = _append_event()
     result = a2ad.run_a2a_dispatch(
@@ -105,7 +97,7 @@ def test_direct_no_queue_no_engine_requeues_like_queue_true(monkeypatch):
 def test_explicit_queue_false_no_engine_keeps_fail_with_diag(monkeypatch):
     _clean()
     _patch_no_engine(monkeypatch)
-    import src.api.a2a_dispatch as a2ad
+    import src.domains.runtime.a2a_dispatch as a2ad
 
     seq = _append_event()
     result = a2ad.run_a2a_dispatch(
@@ -138,7 +130,7 @@ def test_listener_direct_unreachable_requeues_without_compensation(monkeypatch):
         return {"status": "failed", "node": "qa", "error": "no available engine"}
 
     monkeypatch.setattr("src.api.pipeline_executor.dispatch_node", _failed_dispatch)
-    from src.api.a2a_dispatch import _on_handoff_dispatch
+    from src.domains.runtime.a2a_dispatch import _on_handoff_dispatch
     asyncio.run(_on_handoff_dispatch(_handoff_event(seq, queue_explicit=False)))
 
     row = _row(seq)
@@ -158,7 +150,7 @@ def test_listener_explicit_queue_false_fails_with_diag(monkeypatch):
     monkeypatch.setattr(
         "src.domains.runtime.engine.a2a_dispatch_compensate.claim_dispatch_compensation",
         lambda *a, **k: False)
-    from src.api.a2a_dispatch import _on_handoff_dispatch
+    from src.domains.runtime.a2a_dispatch import _on_handoff_dispatch
     asyncio.run(_on_handoff_dispatch(_handoff_event(seq, queue_explicit=True)))
 
     row = _row(seq)
@@ -175,7 +167,7 @@ def test_listener_explicit_queue_false_fails_with_diag(monkeypatch):
 
 def test_failed_event_pipeline_has_diag_and_result_ref_without_task():
     from src.domains.runtime.routes.issues import _pipeline_from_events
-    from src.api.pipeline_status import enrich_pipeline_business_status
+    from src.domains.runtime.pipeline_status import enrich_pipeline_business_status
 
     seq = 6586001
     events = [{
@@ -205,8 +197,6 @@ def test_failed_event_pipeline_has_diag_and_result_ref_without_task():
 
 
 def test_endpoint_top_level_queue_false_is_explicit(monkeypatch):
-    """端点 body 顶层 queue=false 视为显式（model_fields_set），保留即时失败；
-    同请求未声明 queue 则与 queue=true 同口径转持久排队。"""
     from fastapi.testclient import TestClient
     from src.api.main import app
 
@@ -239,3 +229,36 @@ def test_endpoint_top_level_queue_false_is_explicit(monkeypatch):
         db.commit()
     undeclared = client.post("/api/a2a", json=base)
     assert undeclared.json().get("status") == "queued", undeclared.text
+
+
+def test_endpoint_top_level_exception_returns_failed_envelope(monkeypatch):
+    from fastapi.testclient import TestClient
+    from src.api.main import app
+
+    _clean()
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name) "
+            "VALUES (?, 'owner', 'repo6586', ?)", (REPO_KEY, REPO_FULL))
+        db.commit()
+    monkeypatch.setenv("GRAPE_PIPELINE_MODE", "legacy")
+    monkeypatch.delenv("DEVOPS_EXECUTION_MODE", raising=False)
+
+    def _raise_type_error(*a, **k):
+        raise TypeError("'int' object has no attribute 'get'")
+
+    monkeypatch.setattr(
+        "src.domains.runtime.routes.webhook.run_a2a_dispatch", _raise_type_error)
+    client = TestClient(app)
+    body = {"agent": "qa", "queue": False, "payload": {
+        "repository": REPO_FULL, "account": REPO_FULL,
+        "issue_number": "5", "context": "c"}}
+
+    resp = client.post("/api/a2a", json=body)
+    data = resp.json()
+    assert data.get("status") == "failed", resp.text
+    assert data.get("ok") is False, resp.text
+    assert data.get("error_code") == "a2a_dispatch_exception", resp.text
+    assert "TypeError" in str(data.get("reason") or ""), resp.text
+    assert data.get("handoff_result") == "failed", resp.text

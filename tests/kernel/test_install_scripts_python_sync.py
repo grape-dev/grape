@@ -1,17 +1,6 @@
-"""[安装脚本 python 发现语义同步 12-07] install-worker.sh 与 install-pull.sh 各有一份
-「找 Python>=3.10」的硬拷贝——两份脚本都是单文件 HTTP 下发（/api/runtime/install 与
-/api/runtime/install-pull），机器上 curl|bash，没有仓库目录可 source，所以暂时无法单一源。
-
-代价已经发生过一次：bundled-first（#515，2026-11-20）只修了 install-worker.sh，
-12-05 新写的 install-pull.sh 只 `command -v python3`，于是「系统 python3 = 3.9.9」的
-安装机直接死在 "Python>=3.10 not found"，包内 python-aarch64/ 白带。
-
-源级守卫（与本目录 test_worker_deps_lists_sync.py 同款思路）：比对两份脚本的
-① 系统解释器候选顺序 ② >=3.10 门禁 ③ 包内解释器候选目录，任一侧改了没同步即红。
-守卫只认「语义一致」，不认变量名/函数名（两份脚本命名本就不同）。
-"""
 import os
 import re
+import subprocess
 
 import pytest
 
@@ -22,7 +11,7 @@ _SCRIPTS = {
 }
 
 _SYSTEM_CANDIDATE_RE = re.compile(
-    r'for\s+\w+\s+in\s+([\w. ]*?python3(?:\.\d+)?)\s*;\s*do', re.M)
+    r'for\s+\w+\s+in\s+([\w. ]+?)\s*;\s*do', re.M)
 _BUNDLED_CANDIDATE_RE = re.compile(r'"\$INSTALL_DIR/python[^"]*"')
 _GATE = "sys.version_info >= (3,10)"
 
@@ -38,7 +27,6 @@ def _system_candidates(src: str, name: str) -> list:
         cands = [t for t in m.group(1).split() if re.fullmatch(r"python3(?:\.\d+)?", t)]
         if not cands:
             continue
-        # 候选顺序按版本降序（3.12 先试），系统 python3 兜底排在最后
         assert cands[-1] == "python3", (
             f"{name}: system python candidates must end with bare python3 "
             f"(got {cands}) -- the generic fallback is what old hosts rely on")
@@ -63,16 +51,13 @@ def _bundled_candidates(src: str, name: str) -> list:
 
 @pytest.mark.parametrize("name", sorted(_SCRIPTS))
 def test_script_declares_bundled_first(name):
-    """两份脚本都必须先试包内解释器，再回落系统 Python（bundled-first-#515）。"""
     src = _read(name)
     assert _bundled_candidates(src, name), f"{name}: bundled python block missing"
-    # 门禁：至少一处 >=3.10 判定（系统侧 / 包内 --version 之外的版本校验）
     assert _GATE in src, (
         f"{name}: missing the '{_GATE}' gate -- a python3 < 3.10 would be accepted")
 
 
 def test_python_discovery_semantics_match():
-    """两侧的发现语义（系统候选顺序 + 包内候选目录）必须一致。"""
     worker, pull = _read("install-worker.sh"), _read("install-pull.sh")
 
     w_sys = _system_candidates(worker, "install-worker.sh")
@@ -94,8 +79,51 @@ def test_python_discovery_semantics_match():
         f"python3 first, python/bin/python3 as the old-package fallback)")
 
 
+def _extract_function(text: str, name: str) -> str:
+    m = re.search(rf"^{re.escape(name)}\(\) \{{", text, re.M)
+    assert m, f"missing shell function {name}"
+    i, depth = m.end() - 1, 0
+    while i < len(text):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[m.start():i + 1]
+        i += 1
+    raise AssertionError(f"unclosed shell function {name}")
+
+
+def test_worker_pick_python_returns_single_executable_path(tmp_path):
+    src = _read("install-worker.sh")
+    assert 'echo "py -3"' not in src
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    interp_dir = tmp_path / "Program Files" / "Python312"
+    interp_dir.mkdir(parents=True)
+    interp = interp_dir / "python.exe"
+    interp.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    interp.chmod(0o755)
+    launcher = bindir / "py"
+    launcher.write_text(
+        f'#!/bin/sh\nif [ "$1" = "-3" ]; then printf \'%s\\r\\n\' \'{interp}\'; fi\n',
+        encoding="utf-8")
+    launcher.chmod(0o755)
+
+    script = _extract_function(src, "pick_python") + """
+PY="$(pick_python || true)"
+printf '%s' "$PY"
+"""
+    r = subprocess.run(["/bin/bash", "-c", script], text=True,
+                       capture_output=True,
+                       env={"PATH": str(bindir), "HOME": str(tmp_path)})
+    assert r.returncode == 0, r.stderr
+    assert r.stdout == str(interp), (r.stdout, r.stderr)
+    assert "\r" not in r.stdout
+
+
 def test_no_script_probes_only_generic_python3():
-    """回归本案：只 `command -v python3` 的写法在 HCE 2.0（3.9.9）上必死。"""
     for name in _SCRIPTS:
         src = _read(name)
         assert re.search(r"\bpython3\.12\b", src), (

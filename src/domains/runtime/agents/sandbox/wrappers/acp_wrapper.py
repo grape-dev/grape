@@ -9,6 +9,37 @@ import threading
 import time
 
 
+_GATEWAY_PRIVATE_DATA_KEYS = ("gateway_name", "gateway_disconnected", "gateway_session_id")
+
+_SESSION_ID_MASK_UNDECIDED = "<undecided>"
+_SESSION_ID_MASK_HEAD = _SESSION_ID_MASK_UNDECIDED
+_SESSION_ID_MASK_TAIL = _SESSION_ID_MASK_UNDECIDED
+_SESSION_ID_MASK_PLACEHOLDER = "\u2026"
+
+
+def _without_private_keys(data):
+    if isinstance(data, dict):
+        return {k: _without_private_keys(v) for k, v in data.items()
+                if k not in _GATEWAY_PRIVATE_DATA_KEYS}
+    if isinstance(data, (list, tuple)):
+        return [_without_private_keys(v) for v in data]
+    return data
+
+
+def _mask_session_id(session_id) -> str:
+    s = str(session_id or "").strip()
+    if not s or _SESSION_ID_MASK_PLACEHOLDER in s:
+        return s
+    head, tail = _SESSION_ID_MASK_HEAD, _SESSION_ID_MASK_TAIL
+    if not isinstance(head, int) or not isinstance(tail, int):
+        return _SESSION_ID_MASK_PLACEHOLDER
+    visible = head + tail
+    if head < 0 or tail < 0 or visible <= 0 or len(s) < 2 * visible:
+        return _SESSION_ID_MASK_PLACEHOLDER
+    return (f"{s[:head]}{_SESSION_ID_MASK_PLACEHOLDER}"
+            f"{s[-tail:] if tail else ''}")
+
+
 def emit(event: dict):
     line = json.dumps(event, ensure_ascii=False)
     sys.stdout.write(line + "\n")
@@ -31,9 +62,10 @@ def emit_tool_finish(content: str, tool: str = "", tool_call_id: str = ""):
         emit({"type": "tool_finish", "content": content, "tool": tool,
               "tool_call_id": tool_call_id})
 
-def emit_tool_result(content: str):
+def emit_tool_result(content: str, tool: str = "", tool_call_id: str = ""):
     if content:
-        emit({"type": "tool_result", "content": content})
+        emit({"type": "tool_result", "content": content, "tool": tool,
+              "tool_call_id": tool_call_id})
 
 def emit_done(exit_code: int, stop_reason: str = "", session_id: str = "", errors: list | None = None):
     emit({"type": "done", "exit_code": exit_code, "stop_reason": stop_reason,
@@ -115,15 +147,8 @@ class ACPWrapper:
         self._text_buf = []
         self._think_buf = []
         self._BUF_MAX = 200
-        # issue #3819：执行实例作用域 toolCallId → 工具名缓存（tool_call 记忆、
-        # tool_call_update 缺 title 时按 id 取名）；wrapper 每次执行新建，进程
-        # 退出即清理。本脚本在沙箱内独立运行（零 src 依赖），与
-        # src/domains/runtime/agents/acp_tool_names.py 保持同一取名口径。
-        # 容量上限与 ACPToolNameCache._CACHE_MAX(4096) 对齐，超限淘汰最旧一条。
         self._tool_name_cache: dict = {}
         self._TOOL_NAME_CACHE_MAX = 4096
-        # Issue #5377：已发过 tool_use 的 toolCallId 集合，供 edit-approval 等
-        # 「仅发 tool_call_update」的调用幂等补齐 use 事件（与 acp_client 同口径）。
         self._tool_use_ids: set = set()
 
     def _remember_tool_name(self, tool_call_id, tool_name) -> None:
@@ -203,7 +228,7 @@ class ACPWrapper:
             err = raw["error"]
             err_msg = err.get("message", str(err))
             if err.get("data"):
-                err_msg += f" (data={err['data']})"
+                err_msg += f" (data={_without_private_keys(err['data'])})"
             with self._lock:
                 self._errors[rid] = err_msg
             if is_prompt_response:
@@ -296,8 +321,6 @@ class ACPWrapper:
             title = update.get("title", "")
             raw_input = update.get("rawInput") or update.get("input") or update.get("parameters") or {}
             tool_name = _tool_name_from_title(title) or name
-            # issue #3819：记住 toolCallId → 工具名，供后续 tool_call_update
-            #（失败/超时场景常只带 toolCallId + status）按 id 取名归因。
             self._remember_tool_name(tool_call_id, tool_name)
             if tool_name:
                 emit_tool_use(tool_name, raw_input, tool_call_id)
@@ -307,31 +330,26 @@ class ACPWrapper:
             tool_call_id = update.get("toolCallId", "")
             status = update.get("status", "")
             title = update.get("title", update.get("name", ""))
-            # issue #3819：取名优先级 缓存 → title 解析 → toolCallId 前缀 → title 原文
-            # → unknown，空名恒回落 unknown，杜绝 "Tool  failed" 双空格。
             tool_name = (self._tool_name_cache.get(tool_call_id, "")
                          or _tool_name_from_title(title)
                          or _tool_name_from_call_id(tool_call_id)
                          or (title if title and str(title).strip() else "")
                          or "unknown")
             if status in ("completed", "failed"):
-                # Issue #5377：edit-approval 仅发 tool_call_update、无前置 tool_call，
-                # 按 toolCallId 幂等补齐 tool_use，形成完整 use/finish 事件对。
                 if (tool_call_id and tool_call_id not in self._tool_use_ids
                         and _tool_name_from_call_id(tool_call_id)):
                     _synth_input = (update.get("rawInput") or update.get("input")
                                     or update.get("parameters") or {})
                     emit_tool_use(tool_name, _synth_input, tool_call_id)
                     self._tool_use_ids.add(tool_call_id)
-                # unknown 不回写缓存：同 id 后续带 title 的 update 应命中 title 而非 unknown。
                 self._remember_tool_name(tool_call_id, tool_name)
                 emit_tool_finish(f"Tool {tool_name} {status}", tool_name, tool_call_id)
                 output = update.get("rawOutput") or update.get("output")
                 if output:
                     output_text = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)[:500]
-                    emit_tool_result(output_text)
+                    emit_tool_result(output_text, tool_name, tool_call_id)
                 else:
-                    emit_tool_result(f"Tool {tool_name} {status}")
+                    emit_tool_result(f"Tool {tool_name} {status}", tool_name, tool_call_id)
         elif update_type_norm == "turn_end":
             stop_reason = update.get("stopReason", "")
             self._prompt_result = {"stopReason": stop_reason}
@@ -445,7 +463,7 @@ class ACPWrapper:
                 emit_done(1, errors=[f"session/new failed: {err}"])
                 return 1
             self.session_id = _extract_session_id(result) or ""
-            log(f"session: {self.session_id[:12]}...")
+            log(f"session: {_mask_session_id(self.session_id)}")
 
             with self._lock:
                 for pid in list(self._pending.keys()):
@@ -471,7 +489,6 @@ class ACPWrapper:
                 emit_done(1, errors=[f"send prompt: {e}"])
                 return 1
 
-            # 6. 等待 prompt 完成（带超时）
             deadline = time.time() + self.timeout
             while not self._prompt_done.is_set():
                 if time.time() > deadline:

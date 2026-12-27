@@ -1,18 +1,3 @@
-"""共享知识：正文落工作区文件，DB 仅存索引/状态/审计。
-
-见 event-conversation-design.md §3.1.1：知识正文以文件为唯一正体（参考 project-info / event.json 存放），
-按 scope 映射到不同目录；本模块负责计算路径、读、写，并维护 agent_shared_knowledge 索引行。
-
-scope → 文件路径（WORKSPACE_DIR/{owner}/{repo} 下）：
-- project    : project-info/knowledge.md
-- issue      : issues/{n}/knowledge.md
-- issue_agent: {agent}/issues/{n}/knowledge.md
-
-OBS 改造（feat/knowledge-obs）：
-- write_knowledge 写本地文件后，若 OBS 启用则同时写 OBS + 计算 content_hash 存 DB（obs_key + content_hash）
-- read_knowledge 查 DB obs_key：非空走 OBS 存储 + hash 缓存；空走本地文件（保持原行为）
-- storage_key 生成不依赖 rel_path，只依赖 repo_key + scope + filename
-"""
 
 import hashlib
 import time
@@ -25,36 +10,50 @@ import threading
 
 from datetime import datetime, timedelta
 
-from src.kernel.config import log, WORKSPACE_DIR
+from src.kernel.config import env_int, log, WORKSPACE_DIR
 
 from src.kernel.lock import acquire_lock, release_lock, renew_lock
 
 from src.kernel.repo_key import knowledge_obs_prefix, BASELINE_NAME_MAP, BASELINE_DESC_MAP, BASELINE_NAME_FALLBACK, BASELINE_DESC_FALLBACK
 
 from src.kernel.session_manager import db, db_lock
+from src.kernel.agent_roles import (
+    agent_meta_description, agent_meta_name, load_agent_description,
+    role_to_legacy, resolve_agent_meta, to_role,
+)
 
 _AGENT_NAME_MAP = {
     "vod": "VOD", "issue": "Issue", "coding": "Coding",
     "qa": "QA", "sre": "SRE", "chat": "Chat",
 }
 
-# 死链哨兵（Issue #6702）：本地文件已不存在的 knowledge 行在 sync 时把 obs_key
-# 置为该值，行随之移出 obs_key 为空的扫描集。所有读取 obs_key 的代码都必须把
-# 该值当作「无 OBS 对象」处理，不得当作真实 key 去读/删 OBS。
-OBS_KEY_NOT_FOUND = "__not_found__"
+def _agent_name_value(agent_type: str) -> str:
+    if not agent_type:
+        return ""
+    data = load_agent_description()
+    if data:
+        role = to_role(agent_type)
+        meta = resolve_agent_meta(data, role)
+        name = meta.get("name") if isinstance(meta, dict) else ""
+        name = name.strip() if isinstance(name, str) else ""
+        return name or role
+    legacy = role_to_legacy(to_role(agent_type))
+    return _AGENT_NAME_MAP.get(agent_type) or _AGENT_NAME_MAP.get(legacy) or ""
+
+def _agent_desc_value(agent_type: str) -> str:
+    if not agent_type:
+        return "Agent"
+    data = load_agent_description()
+    if data:
+        role = to_role(agent_type)
+        name = agent_meta_name(agent_type, data) or role
+        desc = agent_meta_description(agent_type, data)
+        return f"{name}：{desc}" if desc else name
+    legacy = role_to_legacy(to_role(agent_type))
+    return _AGENT_DESC_MAP.get(agent_type) or _AGENT_DESC_MAP.get(legacy) or agent_type
 
 def derive_knowledge_name(scope: str, agent_type: str = "",
                           issue_num: int = 0, file_path: str = "") -> str:
-    """按 scope 规则推导知识 name。
-
-    写入时自动生成和存量数据回填补偿共用，避免多处重复相同逻辑。
-
-    baseline：按 file_path 中的文件名查 BASELINE_NAME_MAP，fallback 用 BASELINE_NAME_FALLBACK
-    member：用 file_path 文件名（去扩展名），fallback "未命名知识"
-    project：项目知识 - {Agent}
-    issue：Issue #{n} 知识
-    issue_agent：Issue #{n} - {Agent} 知识
-    """
     import os
     if scope == "baseline":
         _fname = ""
@@ -71,12 +70,12 @@ def derive_knowledge_name(scope: str, agent_type: str = "",
     if scope == "member":
         return os.path.splitext(os.path.basename(file_path or ""))[0] or "未命名知识"
     if scope == "project":
-        _an = _AGENT_NAME_MAP.get(agent_type or "")
+        _an = _agent_name_value(agent_type or "")
         return f"项目知识 - {_an}" if _an else "项目知识"
     if scope == "issue":
         return f"Issue #{issue_num or 0} 知识"
     if scope == "issue_agent":
-        _an = _AGENT_NAME_MAP.get(agent_type or "", agent_type or "Agent")
+        _an = _agent_name_value(agent_type or "") or (agent_type or "Agent")
         return f"Issue #{issue_num or 0} - {_an} 知识"
     return "未命名知识"
 
@@ -90,16 +89,6 @@ _AGENT_DESC_MAP = {
 
 def derive_knowledge_description(scope: str, agent_type: str = "",
                                  issue_num: int = 0, file_path: str = "") -> str:
-    """按 scope 规则推导知识 description。
-
-    和 derive_knowledge_name 对称，写入时自动生成和存量数据回填补偿共用。
-
-    baseline：按 file_path 查 BASELINE_DESC_MAP，fallback 用 BASELINE_DESC_FALLBACK
-    project：{Agent} 沉淀的项目级经验
-    issue：Issue #{n} 对话沉淀的经验
-    issue_agent：Issue #{n} {Agent} 沉淀的经验
-    member：空（用户手动填写）
-    """
     if scope == "baseline":
         _fname = ""
         for _src in (file_path, ""):
@@ -113,18 +102,17 @@ def derive_knowledge_description(scope: str, agent_type: str = "",
                 break
         return BASELINE_DESC_MAP.get(_fname, BASELINE_DESC_FALLBACK)
     if scope == "project":
-        _role = _AGENT_DESC_MAP.get(agent_type or "", "Agent")
+        _role = _agent_desc_value(agent_type or "")
         return f"{_role} 沉淀的项目级经验"
     if scope == "issue":
         return f"Issue #{issue_num or 0} 对话沉淀的经验"
     if scope == "issue_agent":
-        _role = _AGENT_DESC_MAP.get(agent_type or "", agent_type or "Agent")
+        _role = _agent_desc_value(agent_type or "")
         return f"Issue #{issue_num or 0} {_role} 沉淀的经验"
     if scope == "member":
         return ""
     return ""
 
-# ===== 内存缓存（hash 比对——不用 TTL，全实例立即一致） =====
 _KNOWLEDGE_STATS = {
     "cache_hits": 0, "cache_misses": 0, "cache_evictions": 0,
     "truncated_files": 0, "truncated_batches": 0,
@@ -132,7 +120,6 @@ _KNOWLEDGE_STATS = {
 
 
 def knowledge_cache_stats() -> dict:
-    """Cache/truncation counters (Issue #2132 B2/B3, exposed via /health/realtime)."""
     with _knowledge_cache_lock:
         st = dict(_KNOWLEDGE_STATS)
         st["cache_entries"] = len(_knowledge_cache)
@@ -143,8 +130,6 @@ def knowledge_cache_stats() -> dict:
 
 
 def knowledge_entry_limit(repo_key: str = "") -> int:
-    """Per-collection entry limit (B2, env KNOWLEDGE_MAX_FILES; per-repo override via
-    configs/knowledge-limits.json {"<repo_key>": N}). Wide default 1000."""
     try:
         limit = int(os.environ.get("KNOWLEDGE_MAX_FILES", "1000"))
     except (TypeError, ValueError):
@@ -170,7 +155,6 @@ KNOWLEDGE_READ_CONCURRENCY = max(1, int(os.environ.get("KNOWLEDGE_READ_CONCURREN
 
 
 def record_knowledge_truncation(dropped: int, repo_key: str = "") -> None:
-    """B2 observable truncation: count dropped files and batches, warn once per batch."""
     if dropped <= 0:
         return
     with _knowledge_cache_lock:
@@ -181,8 +165,6 @@ def record_knowledge_truncation(dropped: int, repo_key: str = "") -> None:
 
 
 def truncate_entries(files: dict, repo_key: str = "") -> dict:
-    """B2 defensive cap: keep the first limit entries in insertion order (same
-    newest-first contract as the SQL id DESC ordering), truncation is counted."""
     limit = knowledge_entry_limit(repo_key)
     if limit and len(files) > limit:
         kept = list(files.keys())[:limit]
@@ -191,37 +173,39 @@ def truncate_entries(files: dict, repo_key: str = "") -> dict:
     return files
 
 
-_knowledge_cache: dict[str, tuple[str, str]] = {}  # storage_key -> (content, content_hash)
+_knowledge_cache: dict[str, tuple[str, str]] = {}
 
 _knowledge_cache_lock = threading.Lock()
 
-KNOWLEDGE_CACHE_MAX = int(os.environ.get("KNOWLEDGE_CACHE_MAX", "1000"))  # 最大缓存条数，可配置
+KNOWLEDGE_CACHE_MAX = int(os.environ.get("KNOWLEDGE_CACHE_MAX", "1000"))
 
-def _obs_key_or_empty(obs_key: str | None) -> str:
-    """哨兵不是可用的 OBS 对象键（Issue #6702），对外一律归空。"""
-    obs_key = obs_key or ""
-    return "" if obs_key == OBS_KEY_NOT_FOUND else obs_key
+_sync_not_found: set[int] = set()
 
+_SYNC_LOCK_TIMEOUT = 600
+_SYNC_MAX_SECONDS = env_int(
+    "KNOWLEDGE_SYNC_MAX_SECONDS", _SYNC_LOCK_TIMEOUT - 120, minimum=1,
+    maximum=_SYNC_LOCK_TIMEOUT - 60,
+    why="单轮预算必须小于同步租期，否则另一实例会判本轮已死并抢跑、重复写 OBS 与库")
+_SYNC_MAX_PAGES = env_int(
+    "KNOWLEDGE_SYNC_MAX_PAGES", 400, minimum=1, maximum=2000,
+    why="防死循环兜底：分页游标漏推进时单轮多翻几页即收尾，不跨轮累积（每页 500 行）")
+_SYNC_NOT_FOUND_MAX = env_int(
+    "KNOWLEDGE_SYNC_NOT_FOUND_MAX", 20000, minimum=100, maximum=200000,
+    why="跳过集是常驻内存集合，上界按单进程可接受增长量给出")
+_SYNC_NOT_FOUND_LOG_SAMPLE = 5
+_SYNC_DEADLINE_CHECK_ROWS = 64
 
 def read_with_cache(storage_key: str, db_hash: str) -> str | None:
-    """从内存缓存或 OBS 存储读取知识正文（hash 比对保证一致性）。
-
-    - db_hash 为空 → 无 DB 记录，返回 None（调用方走本地文件兜底）
-    - 缓存 hash == db_hash → 用缓存内容（0ms）
-    - 缓存 hash != db_hash → 从 OBS 重新拉 → 更新缓存 → 返回内容
-    """
     if not db_hash:
         return None
     with _knowledge_cache_lock:
         cached = _knowledge_cache.pop(storage_key, None)
         if cached and cached[1] == db_hash:
-            _knowledge_cache[storage_key] = cached  # 重新插入到末尾（LRU）
-            _KNOWLEDGE_STATS["cache_hits"] += 1  # in-lock
+            _knowledge_cache[storage_key] = cached
+            _KNOWLEDGE_STATS["cache_hits"] += 1
             return cached[0]
-    # 缓存 miss 或 hash 不一致 → 从存储拉
     with _knowledge_cache_lock:
         _KNOWLEDGE_STATS["cache_misses"] += 1
-    # A8：跨域读取经 runtime 公共门面（不直接触达 runtime.storage 内部模块）
     from src.domains.runtime.public import get_storage
     storage = get_storage()
     if storage is None:
@@ -234,9 +218,7 @@ def read_with_cache(storage_key: str, db_hash: str) -> str | None:
     if actual_hash != db_hash:
         log.warning(f"[knowledge] hash mismatch: storage_key={storage_key} db_hash={db_hash[:16]}... actual_hash={actual_hash[:16]}... (OBS content may be stale)")
     with _knowledge_cache_lock:
-        # 存 db_hash 而不是 actual_hash——下次 DB hash 没变就命中缓存
         _knowledge_cache[storage_key] = (content, db_hash)
-        # LRU 淘汰：超过最大条数时淘汰最旧的
         if len(_knowledge_cache) > KNOWLEDGE_CACHE_MAX:
             _KNOWLEDGE_STATS["cache_evictions"] += 1
             oldest_key = next(iter(_knowledge_cache))
@@ -244,13 +226,6 @@ def read_with_cache(storage_key: str, db_hash: str) -> str | None:
     return content
 
 def read_entry_content(repo_key: str, obs_key: str, file_path: str, content_hash: str = "") -> str:
-    """读取知识条目正文（业务层）。
-
-    obs_key 非空走 OBS（优先 hash 缓存），否则走本地文件。失败返回空串。
-    routes 层和 prompt_builder 都应调用此函数，不应跨层依赖 routes。
-    """
-    if obs_key == OBS_KEY_NOT_FOUND:
-        obs_key = ""
     if obs_key:
         try:
             if content_hash:
@@ -265,17 +240,14 @@ def read_entry_content(repo_key: str, obs_key: str, file_path: str, content_hash
                     return data.decode("utf-8", errors="replace")
         except Exception as e:
             log.warning(f"OBS read failed for entry {repo_key}/{obs_key}: {e} — fallback to local")
-    # 本地模式：直接读文件（路径校验由 API 层入口负责，内部调用不重复）
     if file_path:
         try:
             full = os.path.normpath(os.path.join(WORKSPACE_DIR, file_path))
-            # 安全：确保路径不逃逸 WORKSPACE_DIR
             if full != WORKSPACE_DIR and not full.startswith(WORKSPACE_DIR + os.sep):
                 return ""
             if os.path.isfile(full):
                 with open(full, "r", encoding="utf-8") as f:
                     return f.read()
-            # Issue #190：兼容旧格式 file_path（不含 provider 前缀）
             from src.kernel.repo_key import workspace_repo_dir
             alt = os.path.join(workspace_repo_dir(repo_key), file_path)
             if os.path.isfile(alt):
@@ -286,13 +258,11 @@ def read_entry_content(repo_key: str, obs_key: str, file_path: str, content_hash
     return ""
 
 def _issue_num_from(issue_id) -> int:
-    """'#5' / '5' / 5 → 5；无法解析返回 0。"""
     import re
     m = re.search(r"(\d+)", str(issue_id or ""))
     return int(m.group(1)) if m else 0
 
 def knowledge_path(repo_key: str, scope: str, agent_type: str = "", issue_num: int = 0) -> str:
-    """按 scope 返回知识文件绝对路径（scope 见 3.1.1）。"""
     from src.kernel.repo_key import workspace_repo_dir
     base = workspace_repo_dir(repo_key)
     if scope == "project":
@@ -304,14 +274,6 @@ def knowledge_path(repo_key: str, scope: str, agent_type: str = "", issue_num: i
     raise ValueError(f"unknown knowledge scope: {scope}")
 
 def knowledge_storage_key(repo_key: str, scope: str, agent_type: str = "", issue_num: int = 0) -> str:
-    """生成 OBS 存储 key（不依赖 rel_path，只依赖 repo_key + scope + filename）。
-
-    Issue #190：含 provider 前缀，避免跨 provider 同名仓库冲突。
-    格式：knowledge/{provider}/{owner}/{repo}/{scope_path}/{filename}
-    - scope=project     → knowledge/{provider}/{owner}/{repo}/project/knowledge.md
-    - scope=issue       → knowledge/{provider}/{owner}/{repo}/issues/{n}/knowledge.md
-    - scope=issue_agent → knowledge/{provider}/{owner}/{repo}/issues/{n}/{agent}/knowledge.md
-    """
     prefix = knowledge_obs_prefix(repo_key)
     if scope == "project":
         return f"{prefix}/project/knowledge.md"
@@ -321,39 +283,7 @@ def knowledge_storage_key(repo_key: str, scope: str, agent_type: str = "", issue
         return f"{prefix}/issues/{issue_num}/{agent_type or 'agent'}/knowledge.md"
     raise ValueError(f"unknown knowledge scope: {scope}")
 
-def knowledge_full_path(repo_key: str, file_path: str) -> str:
-    """把 DB 记录的 file_path 解析为本机绝对路径（sync pass 与存量回填脚本共用）。
-
-    file_path 有两种落库形态：相对 WORKSPACE_DIR（含 provider/owner/repo 前缀）或
-    相对仓库根。
-    """
-    from src.kernel.repo_key import workspace_repo_dir
-    ws_repo = workspace_repo_dir(repo_key)
-    ws_repo_rel = os.path.relpath(ws_repo, WORKSPACE_DIR).replace(os.sep, "/")
-    file_path = file_path or ""
-    if file_path.startswith(ws_repo_rel + "/"):
-        return os.path.join(WORKSPACE_DIR, file_path)
-    return os.path.join(ws_repo, file_path)
-
-
-def knowledge_repo_materialized(repo_key: str) -> bool:
-    """仓库根是否在本实例工作区。
-
-    各实例的 workspace 跟随运行用户家目录、互不共享：仓库根不在本机时，某个文件不
-    存在只能说明本机工作区没有它，看不出是「远端已物化」还是「文件已删除」。
-    """
-    from src.kernel.repo_key import workspace_repo_dir
-    return os.path.isdir(workspace_repo_dir(repo_key))
-
-
 def _query_knowledge_obs(repo_key: str, scope: str, agent_type: str, issue_num: int) -> tuple[str, str]:
-    """查 DB 拿 obs_key + content_hash（最新一条 accepted 记录）。
-
-    S103/D77：repo_key 候选集匹配（repo_key_in_params）——读侧入参可能是
-    裸键/异前缀，单值 repo_key=? 精确匹配在前缀不一致时静默丢注入
-    （外部扫描报告 P2 项）；候选集含入参本身，既有命中形态不变。
-    返回 (obs_key, content_hash)；无记录或异常返回 ("", "")。
-    """
     _ph, _rk_args = repo_key_in_params(repo_key or "")
     sql = (f"SELECT obs_key, content_hash FROM agent_shared_knowledge "
            f"WHERE repo_key IN ({_ph}) AND scope=? AND status='accepted' AND archived=0")
@@ -373,21 +303,12 @@ def _query_knowledge_obs(repo_key: str, scope: str, agent_type: str, issue_num: 
         with db_lock:
             row = db.cursor().execute(sql, params).fetchone()
         if row:
-            # 死链哨兵行（Issue #6702）视同无 OBS 记录，调用方走本地文件兜底
-            if (row[0] or "") == OBS_KEY_NOT_FOUND:
-                return "", ""
             return (row[0] or "", row[1] or "")
     except Exception:
         pass
     return "", ""
 
 def read_knowledge(repo_key: str, agent_type: str = "", issue_num: int = 0) -> dict:
-    """读当前作用域下的 accepted 知识，返回 {scope: content}（仅文件存在时）。
-
-    按范围从大到小合并：project + issue + issue_agent；文件不存在则跳过。
-
-    OBS 改造：先查 DB obs_key，非空走 OBS 存储 + hash 缓存；空走本地文件（保持原行为）。
-    """
     out = {}
     for scope in ("project", "issue", "issue_agent"):
         if scope == "project":
@@ -397,14 +318,12 @@ def read_knowledge(repo_key: str, agent_type: str = "", issue_num: int = 0) -> d
         else:
             obs_key, db_hash = _query_knowledge_obs(repo_key, scope, agent_type, issue_num)
 
-        # obs_key 非空 → 走 OBS 存储 + hash 缓存
         if obs_key:
             content = read_with_cache(obs_key, db_hash)
             if content:
                 out[scope] = content.strip()
             continue
 
-        # obs_key 空 → 走本地文件（保持原行为）
         p = knowledge_path(repo_key, scope,
                            agent_type=agent_type if scope == "issue_agent" else "",
                            issue_num=issue_num if scope != "project" else 0)
@@ -422,21 +341,6 @@ def write_knowledge(*, repo_key: str, scope: str, content: str, status: str = "a
                     agent_type: str = "", issue_num: int = 0,
                     source_seq: int = 0, created_by: str = "",
                     source: str = "", description: str = "", name: str = "") -> int:
-    """写入知识正文文件 + 登记索引行。返回 task_id（Issue #103：生产者-消费者模式）。
-
-    Issue #103 改动：
-    - 入队 knowledge_write_queue 表（生产者）
-    - 立即尝试消费（第一层），抢到锁同步处理，抢不到锁返回 task_id 留 pending
-    - 后台 worker 兜底消费（第二层）
-    - 同维度（repo_key+scope+agent_type+issue_num）分布式锁串行
-    - 内容去重：split("] ", 1)[1] == content 精确匹配，防重复追加
-
-    Issue #67 / #95 保留：
-    - 先查 DB 有无同 scope+repo_key+agent_type+issue_num 的记录——有就 UPDATE，没有才 INSERT
-    - rejected 不覆盖已有记录
-    - 写入后自动生成 scene_knowledge_ref 关联记录（scope=member 除外）
-    - source 参数（system/agent/manual）
-    """
     content = (content or "").strip()
     if not content:
         return 0
@@ -448,25 +352,20 @@ def write_knowledge(*, repo_key: str, scope: str, content: str, status: str = "a
     elif scope != "issue_agent":
         raise ValueError(f"unknown knowledge scope: {scope}")
 
-    # 默认 source：scope=baseline → system，其他 → agent
     if not source:
         source = "system" if scope == "baseline" else "agent"
 
-    # 自动生成 description（如果调用方没传）
     if not description:
         description = derive_knowledge_description(scope, agent_type or "", issue_num or 0, "")
 
-    # 自动生成 name（system/agent；manual 由调用方传入）
     if not name and source != "manual":
         name = derive_knowledge_name(scope, agent_type or "", issue_num or 0, "")
 
-    # 1. 入队（生产者）
     task_id = _enqueue_knowledge_write(
         repo_key=repo_key, scope=scope, agent_type=agent_type, issue_num=issue_num,
         content=content, status=status, source_seq=source_seq, created_by=created_by,
         source=source, description=description, name=name)
 
-    # 2. 第一层消费：立即尝试加锁处理
     lock_key = _knowledge_lock_key(repo_key, scope, agent_type, issue_num)
     if acquire_lock(lock_key, ttl=60):
         try:
@@ -481,17 +380,14 @@ def write_knowledge(*, repo_key: str, scope: str, content: str, status: str = "a
         finally:
             release_lock(lock_key)
 
-    # 拿不到锁 → 返回 task_id，任务留 pending，worker 兜底
     return task_id
 
 def _knowledge_lock_key(repo_key: str, scope: str, agent_type: str, issue_num: int) -> str:
-    """分布式锁 key——MD5 压缩防 VARCHAR(128) 溢出。"""
     raw = f"{repo_key}:{scope}:{agent_type}:{issue_num}"
     return f"knowledge_write:{hashlib.md5(raw.encode()).hexdigest()[:16]}"
 
 def _enqueue_knowledge_write(*, repo_key, scope, agent_type, issue_num, content, status,
                              source_seq, created_by, source, description, name) -> int:
-    """INSERT 到 knowledge_write_queue 表，返回自增 id。"""
     with db_lock:
         c = db.cursor()
         c.execute(
@@ -506,14 +402,9 @@ def _enqueue_knowledge_write(*, repo_key, scope, agent_type, issue_num, content,
 
 def _do_write_knowledge(*, repo_key, scope, agent_type, issue_num, content, status,
                         source_seq, created_by, source, description, name):
-    """实际写入逻辑（从原 write_knowledge 提取）。在分布式锁内调用。
-
-    name/description 从队列任务取（入队时已生成），不重新计算。
-    """
     file_path = knowledge_path(repo_key, scope, agent_type=agent_type, issue_num=issue_num)
     rel_path = os.path.relpath(file_path, WORKSPACE_DIR)
 
-    # rejected 只登记索引，不落文件——有已存在记录则跳过
     if status == "rejected":
         with db_lock:
             existing = db.cursor().execute(
@@ -532,7 +423,6 @@ def _do_write_knowledge(*, repo_key, scope, agent_type, issue_num, content, stat
             db.commit()
         return
 
-    # 内容去重 + 崩溃恢复：检查文件内容 + DB 记录 + content_hash 一致性
     file_has_content = False
     db_has_record = False
     db_content_hash = ""
@@ -558,8 +448,6 @@ def _do_write_knowledge(*, repo_key, scope, agent_type, issue_num, content, stat
             db_knowledge_id = existing[0]
 
     if file_has_content and db_has_record:
-        # 文件有 + DB 有 → 校验 content_hash 是否匹配当前文件
-        # 不匹配说明上次 DB UPDATE 失败（文件已追加但 hash 没更新）→ 不跳过，补写 OBS + DB
         current_hash = ""
         try:
             with open(file_path, "rb") as f:
@@ -567,10 +455,8 @@ def _do_write_knowledge(*, repo_key, scope, agent_type, issue_num, content, stat
         except Exception:
             pass
         if current_hash and db_content_hash == current_hash:
-            # hash 一致 → 完全跳过，但补 ref + 更新审计字段（上次可能 ref 失败或元数据过期）
             if db_knowledge_id and scope != "member":
                 _auto_generate_knowledge_ref(db_knowledge_id, scope, agent_type, issue_num)
-            # 更新审计字段（source_seq/created_by/status），不改 content_hash/obs_key
             with db_lock:
                 db.cursor().execute(
                     "UPDATE agent_shared_knowledge SET source_seq=?, status=?, "
@@ -578,11 +464,7 @@ def _do_write_knowledge(*, repo_key, scope, agent_type, issue_num, content, stat
                     (source_seq, status, db_knowledge_id))
                 db.commit()
             return
-        # hash 不一致 → 落入下面的补写流程（不追加文件因为 file_has_content=True）
-    # file_has_content and not db_has_record → 不追加文件，补写 OBS + DB
-    # not file_has_content → 正常全流程（追加 + OBS + DB）
 
-    # 1. 文件追加（仅当文件没有此 content）
     if not file_has_content:
         try:
             from src.kernel.localfs import read_text, write_text
@@ -592,7 +474,6 @@ def _do_write_knowledge(*, repo_key, scope, agent_type, issue_num, content, stat
         except Exception as e:
             raise RuntimeError(f"write knowledge file failed: {e}") from e
 
-    # 2. 写 OBS（启用时） + 计算 content_hash
     obs_key = ""
     content_hash = ""
     try:
@@ -609,7 +490,6 @@ def _do_write_knowledge(*, repo_key, scope, agent_type, issue_num, content, stat
         obs_key = ""
         content_hash = ""
 
-    # 3. DB 写入——先查有无已存在记录
     knowledge_id = None
     with db_lock:
         c = db.cursor()
@@ -639,27 +519,20 @@ def _do_write_knowledge(*, repo_key, scope, agent_type, issue_num, content, stat
             knowledge_id = c.lastrowid
         db.commit()
 
-    # 4. 自动生成 scene_knowledge_ref（scope=member 除外）
     if knowledge_id and scope != "member":
         _auto_generate_knowledge_ref(knowledge_id, scope, agent_type, issue_num)
 
 def _delete_queue_task(task_id: int):
-    """任务处理成功后直接 DELETE。"""
     with db_lock:
         db.cursor().execute(
             "DELETE FROM knowledge_write_queue WHERE id=?", (task_id,))
         db.commit()
 
 def _fail_queue_task(task_id: int, error: str, retry_count: int):
-    """任务处理失败——更新 last_error + next_retry_at（指数退避）。
-
-    retry_count >= 100 → 标记 failed，不再重试（防止永久性错误无限重试）。
-    """
     new_count = retry_count + 1
     delay = min(new_count * 3, 60)
     next_retry = (datetime.now() + timedelta(seconds=delay)).strftime("%Y-%m-%d %H:%M:%S")
 
-    # 监控日志（在 failed 分支之前，确保 count=100 也能触发）
     if new_count in (10, 50, 100):
         log.warning(f"[knowledge] queue task {task_id} retried {new_count} times, last_error: {error[:200]}")
 
@@ -686,7 +559,6 @@ def _fail_queue_task(task_id: int, error: str, retry_count: int):
 _worker_pool = None
 
 def _get_worker_pool():
-    """模块级全局 ThreadPoolExecutor 复用。"""
     global _worker_pool
     if _worker_pool is None:
         from concurrent.futures import ThreadPoolExecutor
@@ -694,7 +566,6 @@ def _get_worker_pool():
     return _worker_pool
 
 def _claim_pending_writes(now: str):
-    """同步：捞一批待写知识任务（在 worker 线程里执行）。"""
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         return db.cursor().execute(
@@ -707,30 +578,23 @@ def _claim_pending_writes(now: str):
 
 
 async def knowledge_write_worker():
-    """后台 worker：每 3 秒轮询 pending 任务，线程池并行消费。
-
-    同维度串行靠分布式锁保证。拿不到锁的跳过留 pending。
-    """
     import asyncio
     while True:
         try:
             now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            # 1. 捞 pending 任务（同步 DB 放到线程池，别占事件循环）
             rows = await asyncio.to_thread(_claim_pending_writes, now)
             if not rows:
                 await asyncio.sleep(3)
                 continue
 
-            # 2. 按维度分组，每组取最老一条
             seen_dims = set()
             tasks_to_process = []
             for row in rows:
-                dim = (row[1], row[2], row[3], row[4])  # repo_key, scope, agent_type, issue_num
+                dim = (row[1], row[2], row[3], row[4])
                 if dim not in seen_dims:
                     seen_dims.add(dim)
                     tasks_to_process.append(row)
 
-            # 3. 线程池并行处理
             loop = asyncio.get_running_loop()
             futures = []
             for row in tasks_to_process:
@@ -746,7 +610,6 @@ async def knowledge_write_worker():
         await asyncio.sleep(3)
 
 def _worker_process_task(row):
-    """worker 线程内处理单条任务。拿到锁后连续处理同维度所有 pending。"""
     task_id = row[0]
     repo_key, scope, agent_type, issue_num = row[1], row[2], row[3], row[4]
     content, status, source_seq, created_by = row[5], row[6], row[7], row[8]
@@ -754,15 +617,13 @@ def _worker_process_task(row):
 
     lock_key = _knowledge_lock_key(repo_key, scope, agent_type, issue_num)
     if not acquire_lock(lock_key, ttl=60):
-        return  # 拿不到锁，留 pending 下一轮
+        return
 
     try:
-        # 处理当前任务（可能已被第一层 DELETE）
         _process_one_task(task_id, repo_key, scope, agent_type, issue_num,
                           content, status, source_seq, created_by,
                           source, description, name, retry_count)
 
-        # 连续处理同维度剩余 pending 任务（不再重新抢锁，每条后续 renew）
         while True:
             now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             with db_lock:
@@ -777,7 +638,6 @@ def _worker_process_task(row):
                 ).fetchone()
             if not next_row:
                 break
-            # 续期锁，防止批量处理时锁过期（返回 False = 锁被别人抢走 → 中止）
             if not renew_lock(lock_key, ttl=60):
                 log.warning(f"[knowledge] worker lock lost during batch for {repo_key}/{scope}, stopping")
                 break
@@ -790,13 +650,11 @@ def _worker_process_task(row):
 def _process_one_task(task_id, repo_key, scope, agent_type, issue_num,
                       content, status, source_seq, created_by,
                       source, description, name, retry_count):
-    """处理单条队列任务。在锁内调用，不抢锁。"""
-    # 再查任务是否存在（可能已被第一层 DELETE）
     with db_lock:
         exists = db.cursor().execute(
             "SELECT 1 FROM knowledge_write_queue WHERE id=?", (task_id,)).fetchone()
     if not exists:
-        return  # 已被第一层消费
+        return
 
     try:
         _do_write_knowledge(
@@ -808,11 +666,6 @@ def _process_one_task(task_id, repo_key, scope, agent_type, issue_num,
         _fail_queue_task(task_id, str(e), retry_count)
 
 def _auto_generate_knowledge_ref(knowledge_id: int, scope: str, agent_type: str = "", issue_num: int = 0):
-    """系统写入知识时按 scope 规则自动生成 scene_knowledge_ref 关联记录。
-
-    Issue #103：失败时抛异常（不再 catch 吞掉），让上层任务重试。
-    重试时内容去重会跳过文件/DB 写入，但走 ref 补生成路径（见 _do_write_knowledge 跳过分支）。
-    """
     ref_map = {
         "baseline":    {"scene_id": "", "agent_type": "",           "issue_num": 0},
         "project":     {"scene_id": "", "agent_type": "",           "issue_num": 0},
@@ -832,17 +685,9 @@ def _auto_generate_knowledge_ref(knowledge_id: int, scope: str, agent_type: str 
         db.commit()
 
 def agent_knowledge_files(repo_key: str, agent_type: str = "", issue_num: int = 0, scene_id: str = "") -> dict:
-    """查 ref 表返回关联的 agent 沉淀知识（source='agent'），供 worker 物化到 .knowledge/。
-
-    Issue #95：source='agent' 过滤——只查 agent 沉淀知识，和 member_files_pi(source='manual') /
-    load_project_info(scope='baseline') 不交叉。加 credential 过滤。
-    返回 {rel: {content, obs_key}}，obs_key 供 generate_file_urls 生成 URL。
-    """
     files = {}
     try:
         with db_lock:
-            # B2：上限在 SQL 侧生效（ORDER BY k.id DESC 最新优先 + LIMIT），
-            # 截断发生在下载/读取之前，OBS 读取量随上限收敛。
             rows = db.cursor().execute(
                 "SELECT DISTINCT k.id, k.obs_key, k.file_path, k.content_hash "
                 "FROM scene_knowledge_ref r "
@@ -865,10 +710,9 @@ def agent_knowledge_files(repo_key: str, agent_type: str = "", issue_num: int = 
                 continue
             content = read_entry_content(repo_key, obs_key or "", file_path or "", content_hash or "")
             if content:
-                files[file_path or ""] = {"content": content, "obs_key": _obs_key_or_empty(obs_key)}
+                files[file_path or ""] = {"content": content, "obs_key": obs_key or ""}
         files = truncate_entries(files, repo_key)
     except Exception:
-        # 向后兼容：ref 表不存在时回退到 read_knowledge 三级 scope（只查 agent 知识）
         for scope, content in read_knowledge(repo_key, agent_type=agent_type, issue_num=issue_num).items():
             p = knowledge_path(repo_key, scope, agent_type=agent_type, issue_num=issue_num)
             rel = os.path.relpath(p, WORKSPACE_DIR)
@@ -876,7 +720,6 @@ def agent_knowledge_files(repo_key: str, agent_type: str = "", issue_num: int = 
                 files[rel] = {"content": content, "obs_key": ""}
     return files
 
-# 默认值——配置文件 configs/credential-filter.json 不存在时使用
 _DEFAULT_CREDENTIAL_SUBSTRINGS = (
     "credential", "token", "secret", "password", "passwd",
     "apikey", "api_key", "api-key",
@@ -885,9 +728,6 @@ _DEFAULT_CREDENTIAL_SUBSTRINGS = (
     "repo-cr",
 )
 
-# Issue #95：精确匹配的凭证文件名（basename 完全匹配）
-# "cr" 单独作为子串会误伤 cr-notes.md / scrum-cr.md
-# 但 cr.json / cr.yaml 是凭证文件——用精确匹配避免误伤
 _DEFAULT_CREDENTIAL_EXACT_NAMES = frozenset({
     "cr.json", "cr.yaml", "cr.yml", "cr.txt",
     "cr.env",
@@ -896,7 +736,6 @@ _DEFAULT_CREDENTIAL_EXACT_NAMES = frozenset({
 _DEFAULT_CREDENTIAL_EXTENSIONS = (".pem", ".key", ".env", ".p12", ".pfx")
 
 def _load_credential_filter():
-    """从 configs/credential-filter.json 加载凭证过滤配置，失败用默认值。"""
     try:
         config_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "configs", "credential-filter.json")
         with open(config_path, encoding="utf-8") as f:
@@ -910,11 +749,6 @@ def _load_credential_filter():
 _CREDENTIAL_SUBSTRINGS, _CREDENTIAL_EXTENSIONS = _load_credential_filter()
 
 def _is_credential_file(rel_path: str) -> bool:
-    """按文件名判断是否凭证类文件（token/密钥/password 等），用于知识库物化前过滤。
-
-    仅匹配文件名（basename），布尔子串 + 敏感扩展名 + 精确匹配；不拦普通文档与 pipelines-user.json。
-    Issue #95：cr.json/cr.yaml 用精确匹配，避免 "cr" 子串误伤 cr-notes.md。
-    """
     if not rel_path:
         return False
     name = os.path.basename(rel_path).lower()
@@ -925,22 +759,12 @@ def _is_credential_file(rel_path: str) -> bool:
     return any(sub in name for sub in _CREDENTIAL_SUBSTRINGS)
 
 def member_files(repo_key: str) -> dict:
-    """[Issue #95 废弃] 用户上传知识统一由 member_files_pi 走 ref 表注入，此函数保留向后兼容但不再被调用。"""
     return {}
 
 def member_files_pi(repo_key: str, agent_type: str = "", issue_num: int = 0, scene_id: str = "") -> dict:
-    """查 ref 表返回关联的用户知识（source='manual'），key 相对 project-info 目录。
-
-    Issue #95：走 ref 表 source='manual' + 三维匹配，不再全量查 scope='member'。
-    member 知识不自动关联——用户手动绑定到场景或 agent 才注入。
-    ref 表里绑定到场景（scene_id 非空）或绑定到 agent（agent_type 非空）都算匹配。
-    返回 {rel: {content, obs_key}}，obs_key 供 generate_file_urls 生成 URL。
-    返回 key 统一 member/ 前缀（老数据 agent/{type}/ 归一化为 member/{type}/）。
-    """
     files = {}
     try:
         with db_lock:
-            # B2：上限在 SQL 侧生效（与 agent 侧同口径：id DESC + LIMIT）
             rows = db.cursor().execute(
                 "SELECT DISTINCT k.id, k.obs_key, k.file_path, k.content_hash "
                 "FROM scene_knowledge_ref r "
@@ -965,7 +789,6 @@ def member_files_pi(repo_key: str, agent_type: str = "", issue_num: int = 0, sce
                 continue
             content = read_entry_content(repo_key, obs_key or "", file_path or "", content_hash or "")
             if content:
-                # key 归一化：取 project-info/ 后面的部分，agent/ 替换为 member/
                 if "project-info/" in file_path:
                     rel = file_path.split("project-info/", 1)[-1]
                 else:
@@ -973,82 +796,71 @@ def member_files_pi(repo_key: str, agent_type: str = "", issue_num: int = 0, sce
                 rel = rel.replace("\\", "/")
                 if rel.startswith("agent/"):
                     rel = "member/" + rel[len("agent/"):]
-                files[rel] = {"content": content, "obs_key": _obs_key_or_empty(obs_key)}
+                files[rel] = {"content": content, "obs_key": obs_key or ""}
         files = truncate_entries(files, repo_key)
     except Exception:
-        pass  # ref 表异常时 member 不注入（符合"没关联不注入"设计）
+        pass
     return files
 
 def agent_files(repo_key: str, agent_type: str = "") -> dict:
-    """[Issue #95 废弃] 用户上传知识统一由 member_files_pi 走 ref 表注入，此函数保留向后兼容但不再被调用。"""
     return {}
 
 def _knowledge_sync_pass(storage):
-    """一次知识同步（同步实现，必须在工作线程执行，禁止在事件循环里跑）。
-
-    py-spy 实测：本函数原来整段跑在事件循环线程上——遍历 managed_repos、
-    每个 repo 抢一次分布式锁（同步 DB 事务）、读文件、上传 OBS、INSERT/UPDATE，
-    一跑就是 60~90 秒，期间同进程所有请求（含 /api/ping）一起排队。
-    """
+    from src.kernel.repo_key import parse_repo_key, workspace_repo_dir
     from src.kernel.session_manager import db, db_lock
 
     _t0 = time.time()
-    _scanned = _synced = _failed = _dead_link = 0
+    _scanned = _synced = _failed = _not_found = 0
     cursor = 0
-    while True:
+    _deadline = _t0 + _SYNC_MAX_SECONDS
+    _stopped_at = ""
+    _pages_done = 0
+    for _page in range(_SYNC_MAX_PAGES):
+        if time.time() >= _deadline:
+            _stopped_at = f"time budget {_SYNC_MAX_SECONDS}s"
+            break
         with db_lock:
             c = db.cursor()
             rows = c.execute(
                 "SELECT id, file_path, scope, repo_key, agent_type, issue_num "
-                "FROM agent_shared_knowledge WHERE (obs_key='' OR obs_key IS NULL) "
-                "AND id>? ORDER BY id LIMIT 500",
+                "FROM agent_shared_knowledge WHERE (obs_key='' OR obs_key IS NULL) AND id>? ORDER BY id LIMIT 500",
                 (cursor,)
             ).fetchall()
             _scanned += len(rows)
         if not rows:
             break
-        for row in rows:
+        _budget_hit = False
+        for _idx, row in enumerate(rows):
+            if _idx and _idx % _SYNC_DEADLINE_CHECK_ROWS == 0 and time.time() >= _deadline:
+                _budget_hit = True
+                break
             rid, file_path, scope, repo_key, agent_type, issue_num = row
-            # 游标先推进：本行路径上的任何 continue（仓库未物化 / 置哨兵 / 写库失败）
-            # 都不能让下一轮查询重新取回同一批行——否则整批失败时 pass 内是无退避紧循环。
             cursor = rid
+            if rid in _sync_not_found:
+                continue
             try:
-                # 兼容 file_path 格式：write_knowledge/builder 用 WORKSPACE_DIR 相对（含 provider 前缀），
-                # member 文档：用 file_path 生成
-                full_path = knowledge_full_path(repo_key, file_path)
+                from src.kernel.repo_key import workspace_repo_dir
+                _ws_repo = workspace_repo_dir(repo_key)
+                _ws_repo_rel = os.path.relpath(_ws_repo, WORKSPACE_DIR)
+                if file_path.startswith(_ws_repo_rel + "/"):
+                    full_path = os.path.join(WORKSPACE_DIR, file_path)
+                else:
+                    full_path = os.path.join(_ws_repo, file_path)
                 if not os.path.isfile(full_path):
-                    if not knowledge_repo_materialized(repo_key):
-                        # 本实例未物化该仓库：文件不在看不出是「远端已物化」还是「已删除」，
-                        # 置哨兵会永久移出扫描集且仓内无撤销路径，留给物化了该仓库的实例。
-                        log.debug(f"[knowledge] sync skip id={rid}: repo not materialized {full_path}")
-                        continue
-                    # 死链持久标记（Issue #6702）：obs_key 置哨兵后该行移出
-                    # obs_key 为空的扫描集，重启/多实例不再重放；写库失败才记 ERROR，
-                    # 成功只发一次 WARNING（下一轮扫描不再取回该行）。
-                    try:
-                        with db_lock:
-                            db.cursor().execute(
-                                "UPDATE agent_shared_knowledge SET obs_key=?, "
-                                "updated_at=datetime('now') WHERE id=?",
-                                (OBS_KEY_NOT_FOUND, rid))
-                            db.commit()
-                    except Exception as e:
-                        log.error(f"[knowledge] sync mark dead link failed id={rid}: {e}")
-                    else:
+                    if len(_sync_not_found) < _SYNC_NOT_FOUND_MAX:
+                        _sync_not_found.add(rid)
+                    _not_found += 1
+                    if _not_found <= _SYNC_NOT_FOUND_LOG_SAMPLE:
                         log.warning(f"[knowledge] sync skip id={rid}: file not found {full_path} (repo may be deleted)")
-                        _dead_link += 1
                     continue
                 content = ""
                 with open(full_path, encoding="utf-8") as f:
                     content = f.read()
                 if content:
-                    # Issue #190：按 scope 生成 storage_key（含 provider 前缀）
                     _obs_prefix = knowledge_obs_prefix(repo_key)
                     _sync_name = ""
                     _sync_desc = ""
                     if scope == "member":
-                        # Issue #190：从 file_path 提取 member/ 或 agent/ 后的相对路径
-                        # 不用 replace（file_path 含 owner/repo 时会导致路径重复）
                         for marker in ("member/", "agent/"):
                             idx = file_path.find(marker)
                             if idx >= 0:
@@ -1063,13 +875,11 @@ def _knowledge_sync_pass(storage):
                         _sync_name = BASELINE_NAME_MAP.get(_fname, BASELINE_NAME_FALLBACK)
                         _sync_desc = BASELINE_DESC_MAP.get(_fname, BASELINE_DESC_FALLBACK)
                     else:
-                        # 共享知识：project/issue/issue_agent
                         storage_key = knowledge_storage_key(repo_key, scope, agent_type or "", issue_num or 0)
                     storage.save_bytes(storage_key, content.encode("utf-8"))
                     content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()[:64]
                     with db_lock:
                         c2 = db.cursor()
-                        # UPDATE 补 source/name/description（COALESCE 空值不覆盖）
                         c2.execute(
                             "UPDATE agent_shared_knowledge SET obs_key=?, content_hash=?, "
                             "source=COALESCE(NULLIF(source, ''), CASE WHEN scope='baseline' THEN 'system' "
@@ -1083,32 +893,35 @@ def _knowledge_sync_pass(storage):
                              rid)
                         )
                         db.commit()
-                    # 只在真正落 OBS + 写库之后计数（架构守护 N3）：空文件
-                    # 跳过了上传与 UPDATE，原先也被计成 synced，日志会高估同步量。
                     _synced += 1
             except Exception as e:
                 _failed += 1
                 log.warning(f"[knowledge] sync failed id={rid}: {e}")
+        _pages_done += 1
+        if _budget_hit:
+            _stopped_at = f"time budget {_SYNC_MAX_SECONDS}s"
+            break
         if len(rows) < 500:
             break
+    else:
+        _stopped_at = f"page cap {_SYNC_MAX_PAGES}"
+    if _stopped_at:
+        log.warning(f"[knowledge] sync pass stopped at {_stopped_at}; "
+                    "unprocessed rows stay selected by obs_key='' and continue next round")
     with db_lock:
         c3 = db.cursor()
         remaining = c3.execute(
-            "SELECT COUNT(*) FROM agent_shared_knowledge "
-            "WHERE (obs_key='' OR obs_key IS NULL)"
+            "SELECT COUNT(*) FROM agent_shared_knowledge WHERE obs_key='' OR obs_key IS NULL"
         ).fetchone()[0]
     if remaining == 0:
         log.info("[knowledge] sync complete, all data migrated to OBS")
-        # 不 return——继续每小时检查新增的 obs_key 为空的记录
-    # 补扫本地 project-info 基线文件（OBS 代码之前 onboard 的 repo 没有 DB baseline 记录）
     try:
-        _sync_baseline_files()
+        _sync_baseline_files(_deadline)
     except Exception as e:
         log.error(f"[knowledge] sync baseline files error: {e}")
     log.info(f"[knowledge] sync pass done in {time.time() - _t0:.1f}s "
-             f"scanned={_scanned} synced={_synced} failed={_failed} "
-             f"dead_link={_dead_link} remaining={remaining}")
-    # Issue #103：清理 7 天前的 failed 队列记录
+             f"pages={_pages_done} scanned={_scanned} synced={_synced} "
+             f"failed={_failed} not_found={_not_found} remaining={remaining}")
     try:
         _cutoff = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")
         with db_lock:
@@ -1122,11 +935,6 @@ def _knowledge_sync_pass(storage):
 
 
 async def knowledge_sync_loop():
-    """后台定时同步老数据到 OBS——每小时一次，分批 500 条。
-
-    并发保护：通过 meta 表 knowledge_sync_running 标记 + 10 分钟超时，
-    防止多实例同时执行 sync_loop 导致重复写 OBS + DB。
-    """
     import asyncio, hashlib, time
     from src.kernel.session_manager import db, db_lock
     from src.domains.runtime.public import get_storage
@@ -1137,12 +945,9 @@ async def knowledge_sync_loop():
         return
 
     SYNC_LOCK_KEY = "knowledge_sync_running"
-    SYNC_LOCK_TIMEOUT = 600  # 10 分钟超时（实例挂了自动恢复）
+    SYNC_LOCK_TIMEOUT = _SYNC_LOCK_TIMEOUT
 
     while True:
-        # 并发保护：检查是否有其他实例正在执行
-        # 架构守护 N2：锁检查/抢锁/释放也是同步 DB，别压在事件循环上（每小时数次，
-        # 但与后台 pass 的 db_lock 争用时会造成秒级阻塞）。
         running = await asyncio.to_thread(get_meta_value, SYNC_LOCK_KEY)
         if running:
             try:
@@ -1152,9 +957,8 @@ async def knowledge_sync_loop():
                     await asyncio.sleep(3600)
                     continue
             except ValueError:
-                pass  # 值不是时间戳 → 视为过期 → 继续执行
+                pass
 
-        # 抢锁
         await asyncio.to_thread(set_meta_value, SYNC_LOCK_KEY, str(time.time()))
 
         try:
@@ -1162,19 +966,10 @@ async def knowledge_sync_loop():
         except Exception as e:
             log.error(f"[knowledge] sync error: {e}")
         finally:
-            # 释放锁
             await asyncio.to_thread(set_meta_value, SYNC_LOCK_KEY, "")
         await asyncio.sleep(3600)
 
-def _sync_baseline_files():
-    """扫描本地 project-info 目录，把缺失的 baseline 文件写入 OBS + DB。
-
-    从 managed_repos 表获取项目列表，检查每个项目的 project-info 目录下
-    3 个基线文件（project-graph.md / project-capabilities.md / .metadata.json）
-    是否已在 DB 有 baseline 记录。没有就写 OBS + INSERT DB。
-
-    Issue #103：加分布式锁保护，防止多实例同时写 baseline。
-    """
+def _sync_baseline_files(deadline: float | None = None):
     import hashlib as _hl
     from src.kernel.repo_key import parse_repo_key
     from src.domains.runtime.public import get_storage
@@ -1183,15 +978,16 @@ def _sync_baseline_files():
     if not storage:
         return
 
-    # Issue #103：per-repo 分布式锁，不同 repo 可并行同步
     BASELINE_FILES = ("project-graph.md", "project-capabilities.md", ".metadata.json")
 
-    # 从 managed_repos 表获取所有项目
     with db_lock:
         rows = db.cursor().execute("SELECT repo_key FROM managed_repos").fetchall()
 
     for (repo_key,) in rows:
-        # per-repo 锁：同 repo 串行，不同 repo 并行
+        if deadline is not None and time.time() >= deadline:
+            log.warning("[knowledge] baseline sync stopped at the pass deadline; "
+                        "remaining repos continue next round")
+            break
         _repo_lock = f"project_info_build:{_hl.md5(repo_key.encode()).hexdigest()[:16]}"
         if not acquire_lock(_repo_lock, ttl=300):
             log.info(f"[knowledge] baseline sync: lock contention for {repo_key}, skipped")
@@ -1212,7 +1008,6 @@ def _sync_baseline_files():
 
                 file_path = os.path.relpath(fpath, WORKSPACE_DIR)
 
-                # Issue #190：查重改用 name（不受 file_path 格式变化影响）
                 _baseline_name = BASELINE_NAME_MAP.get(fname, BASELINE_NAME_FALLBACK)
                 with db_lock:
                     row = db.cursor().execute(
@@ -1222,32 +1017,24 @@ def _sync_baseline_files():
                         (repo_key, _baseline_name)
                     ).fetchone()
 
-                if row and row[1]:  # DB 有记录且 obs_key 非空
-                    # Issue #190：检测旧格式 obs_key → 强制更新
+                if row and row[1]:
                     _old_obs = row[1] or ""
                     _new_prefix = knowledge_obs_prefix(repo_key)
                     if _old_obs.startswith(_new_prefix):
-                        continue  # 已是新格式 → 跳过
-                    # OLD_A（project-info/ 前缀）或 OLD_B（knowledge/ 缺 provider）→ 走写入逻辑
-                    # 不 continue，走下面的写入逻辑
+                        continue
 
-                # 写 OBS + DB
                 try:
                     with open(fpath, "rb") as f:
                         content_bytes = f.read()
-                    # Issue #190：OBS key 含 provider 前缀
                     storage_key = f"{knowledge_obs_prefix(repo_key)}/project-info/{fname}"
                     storage.save_bytes(storage_key, content_bytes)
                     content_hash = _hl.sha256(content_bytes).hexdigest()[:64]
                     _baseline_name = BASELINE_NAME_MAP.get(fname, BASELINE_NAME_FALLBACK)
                     _baseline_desc = BASELINE_DESC_MAP.get(fname, BASELINE_DESC_FALLBACK)
 
-                    if row:  # DB 有记录但 obs_key 为空 → UPDATE
+                    if row:
                         with db_lock:
                             c = db.cursor()
-                            # 补 source/name/description
-                            # name: 空值或 fallback 值 → 替换为精确映射
-                            # description: 空值或统一值 → 替换为精确映射
                             _UNIFIED_DESC = "codegraph 自动生成的项目基线知识"
                             c.execute(
                                 "UPDATE agent_shared_knowledge SET obs_key=?, content_hash=?, "
@@ -1261,7 +1048,7 @@ def _sync_baseline_files():
                                  row[0])
                             )
                             db.commit()
-                    else:  # DB 无记录 → INSERT
+                    else:
                         with db_lock:
                             c = db.cursor()
                             c.execute(

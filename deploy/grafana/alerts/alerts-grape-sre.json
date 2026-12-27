@@ -3,7 +3,7 @@
   {
    "orgID": 1,
    "ruleGroup": "grape-sre",
-   "title": "业务进程不可达",
+   "title": "业务进程死亡",
    "condition": "C",
    "isPaused": false,
    "data": [
@@ -15,7 +15,53 @@
      },
      "datasourceUid": "prometheus",
      "model": {
-      "expr": "min by (job,host)(up{job=~\"grape-.+-(mgmt|event|worker|insight)\"})",
+      "expr": "increase(grape_unit_nrestarts_total{role=~\"mgmt|event|worker|insight\"}[5m])",
+      "refId": "A",
+      "instant": true,
+      "intervalMs": 60000,
+      "maxDataPoints": 43200
+     }
+    },
+    {
+     "refId": "C",
+     "datasourceUid": "__expr__",
+     "model": {
+      "type": "math",
+      "expression": "$A > 0",
+      "refId": "C",
+      "intervalMs": 1000,
+      "maxDataPoints": 43200
+     }
+    }
+   ],
+   "noDataState": "OK",
+   "execErrState": "OK",
+   "for": "1m",
+   "annotations": {
+    "summary": "Business process {{ $labels.role }} ({{ $labels.unit }}) on host {{ $labels.host }} died and was restarted by systemd (NRestarts increased within 5m).",
+    "runbook": "Confirm the death evidence: `systemctl show {{ $labels.unit }} -p NRestarts,ExecMainStartTimestamp,ExecMainStatus` and `journalctl -u {{ $labels.unit }} -n 100`. A scrape up==0 alone is not process death (Issue #4567); if the process is alive but /metrics is unreachable, the P2 rule 指标抓取失败 applies. Correlate with 内存可用不足（1G·3m 快速通道） and 内存使用率超阈值（92%·15m 慢通道） for the root cause (OOM kills show non-zero ExecMainStatus / kernel oom logs)."
+   },
+   "labels": {
+    "severity": "P1",
+    "team": "sre"
+   }
+  },
+  {
+   "orgID": 1,
+   "ruleGroup": "grape-sre",
+   "title": "指标抓取失败",
+   "condition": "C",
+   "isPaused": false,
+   "data": [
+    {
+     "refId": "A",
+     "relativeTimeRange": {
+      "from": 300,
+      "to": 0
+     },
+     "datasourceUid": "prometheus",
+     "model": {
+      "expr": "min by (host)(up{job=~\"grape-.+-(mgmt|event|worker|insight)\"}) and on(host) (min by (host)(up{job=~\"grape-.+-node\"}) == 1)",
       "refId": "A",
       "instant": true,
       "intervalMs": 60000,
@@ -36,13 +82,13 @@
    ],
    "noDataState": "OK",
    "execErrState": "OK",
-   "for": "1m",
+   "for": "3m",
    "annotations": {
-    "summary": "A business process stopped exposing /metrics; the process may be down.",
-    "runbook": "Open the process health dashboard, then check the service unit state on the affected host and compare both nodes."
+    "summary": "Metrics scrape is failing for one or more grape roles on host {{ $labels.host }} while that host's node_exporter is still up (host-level common-cause suppression, Issue #4567).",
+    "runbook": "This is not process death by itself. Identify the role(s) via the per-role `up{job=~\"grape-.+-(mgmt|event|worker|insight)\"}` panel, then check whether the process is alive (`systemctl status grape@<role>`): a hung/locked metrics endpoint (see #4529) with a live process should not page as P1. If the whole host is unreachable this rule stays silent by design and 节点指标抓取掉线 (P2) owns the page."
    },
    "labels": {
-    "severity": "P1",
+    "severity": "P2",
     "team": "sre"
    }
   },
@@ -82,7 +128,7 @@
    ],
    "noDataState": "OK",
    "execErrState": "OK",
-   "for": "2m",
+   "for": "3m",
    "annotations": {
     "summary": "node_exporter for a host is not scrapeable; host-level panels go blind.",
     "runbook": "Check node_exporter unit state and the metrics relay on that host."
@@ -130,11 +176,287 @@
    "execErrState": "OK",
    "for": "5m",
    "annotations": {
-    "summary": "Server-side 5xx ratio above 0.5% (same threshold as deploy/alerts.yml GrapeHTTPErrorRateWarning), excluding the RUM relay routes (/faro/collect and /api/faro/collect) which answer 503 by design when no upstream is configured.",
+    "summary": "Server-side 5xx ratio above 0.5% (same threshold as deploy/alerts.yml GrapeHTTPErrorRateWarning), excluding the RUM relay routes (/faro/collect and /api/faro/collect) which answer 204 when no upstream is configured.",
     "runbook": "Open the entry SLO dashboard, sort routes by 5xx, then correlate with process logs."
    },
    "labels": {
     "severity": "P1",
+    "team": "sre"
+   }
+  },
+  {
+   "orgID": 1,
+   "ruleGroup": "grape-sre",
+   "title": "内存使用率超阈值（92%·15m 慢通道）",
+   "condition": "C",
+   "isPaused": false,
+   "data": [
+    {
+     "refId": "A",
+     "relativeTimeRange": {
+      "from": 300,
+      "to": 0
+     },
+     "datasourceUid": "prometheus",
+     "model": {
+      "expr": "max by (host)(1 - node_memory_MemAvailable_bytes{job=~\"grape-.+-node\"} / node_memory_MemTotal_bytes{job=~\"grape-.+-node\"})",
+      "refId": "A",
+      "instant": true,
+      "intervalMs": 60000,
+      "maxDataPoints": 43200
+     }
+    },
+    {
+     "refId": "C",
+     "datasourceUid": "__expr__",
+     "model": {
+      "type": "math",
+      "expression": "$A > 0.92",
+      "refId": "C",
+      "intervalMs": 1000,
+      "maxDataPoints": 43200
+     }
+    }
+   ],
+   "noDataState": "OK",
+   "execErrState": "OK",
+   "for": "15m",
+   "annotations": {
+    "summary": "Memory usage on host {{ $labels.host }} above 92% for 15 minutes (slow channel; production grape-p2-mem baseline, provisioned by Issue #4567).",
+    "runbook": "Sustained memory pressure. Check `free -m`, top RSS consumers (`systemctl show grape@worker -p MemoryHigh,MemoryMax`), and grape_process_memory_rss_bytes / grape_engine_child_rss_bytes for per-process growth. Sawtooth curves that never hold 92% for 15m are covered by the fast channel 内存可用不足（1G·3m 快速通道）."
+   },
+   "labels": {
+    "severity": "P2",
+    "team": "sre"
+   }
+  },
+  {
+   "orgID": 1,
+   "ruleGroup": "grape-sre",
+   "title": "内存可用不足（1G·3m 快速通道）",
+   "condition": "C",
+   "isPaused": false,
+   "data": [
+    {
+     "refId": "A",
+     "relativeTimeRange": {
+      "from": 300,
+      "to": 0
+     },
+     "datasourceUid": "prometheus",
+     "model": {
+      "expr": "min by (host)(node_memory_MemAvailable_bytes{job=~\"grape-.+-node\"})",
+      "refId": "A",
+      "instant": true,
+      "intervalMs": 60000,
+      "maxDataPoints": 43200
+     }
+    },
+    {
+     "refId": "C",
+     "datasourceUid": "__expr__",
+     "model": {
+      "type": "math",
+      "expression": "$A < 1073741824",
+      "refId": "C",
+      "intervalMs": 1000,
+      "maxDataPoints": 43200
+     }
+    }
+   ],
+   "noDataState": "OK",
+   "execErrState": "OK",
+   "for": "3m",
+   "annotations": {
+    "summary": "MemAvailable on host {{ $labels.host }} below 1G for 3 minutes - the host is heading for swap/OOM and business roles on it are at risk (root-cause fast channel, Issue #4567).",
+    "runbook": "This is the root-cause channel: by causality it fires before business-side symptoms (scrape timeouts -> 指标抓取失败; OOM kills -> 业务进程死亡). Check `free -m` and `vmstat`, identify the memory hog, and expect 业务进程死亡 P1s if roles get OOM-killed. The 1G absolute threshold is calibrated for MemTotal≈15G hosts; the 92%·15m percentage channel coexists for other host sizes."
+   },
+   "labels": {
+    "severity": "P2",
+    "team": "sre"
+   }
+  },
+  {
+   "orgID": 1,
+   "ruleGroup": "grape-sre",
+   "title": "GrapeWorkerTmpUsageHigh",
+   "condition": "C",
+   "isPaused": false,
+   "data": [
+    {
+     "refId": "A",
+     "relativeTimeRange": {
+      "from": 600,
+      "to": 0
+     },
+     "datasourceUid": "prometheus",
+     "model": {
+      "expr": "max by (host)(grape_node_tmp_used_ratio)",
+      "refId": "A",
+      "instant": true,
+      "intervalMs": 60000,
+      "maxDataPoints": 43200
+     }
+    },
+    {
+     "refId": "C",
+     "datasourceUid": "__expr__",
+     "model": {
+      "type": "math",
+      "expression": "$A > 0.85",
+      "refId": "C",
+      "intervalMs": 1000,
+      "maxDataPoints": 43200
+     }
+    }
+   ],
+   "noDataState": "OK",
+   "execErrState": "OK",
+   "for": "10m",
+   "annotations": {
+    "summary": "Worker node /tmp (tmpfs) usage above 85% on {{ $labels.host }}",
+    "runbook": "PROVISIONED FALLBACK (Issue #6686): deploy/alerts.yml defines the same-series alerts (GrapeWorkerTmpUsageWarning/Critical at 0.8/0.9) but production Prometheus had not loaded it via rule_files, leaving 15 hosts >85% unalerted. This rule covers the gap; DELETE it once alerts.yml is loaded in production rule_files. /tmp is tmpfs, so its occupancy pins physical memory and amplifies OOM risk (#4445: 132 OOM kills in 24h on the same node batch). Act on {{ $labels.host }}: run `df -h /tmp` and `du -sh /tmp/* | sort -h | tail -20`, inspect /tmp/opencode and task-derived qa*/pr*/verify*/venv* dirs, and confirm grape_node_tmp_janitor_removed_items_total / _bytes_total are advancing. The series stops exporting hosts whose heartbeat last_seen_at is older than GRAPE_NODE_TMP_STALE_SECONDS, so a lost worker's stale reading cannot keep this alert firing."
+   },
+   "labels": {
+    "severity": "warning",
+    "team": "sre"
+   }
+  },
+  {
+   "orgID": 1,
+   "ruleGroup": "grape-sre",
+   "title": "GrapeAlertRuleSetIncomplete",
+   "condition": "C",
+   "isPaused": false,
+   "data": [
+    {
+     "refId": "A",
+     "relativeTimeRange": {
+      "from": 600,
+      "to": 0
+     },
+     "datasourceUid": "prometheus",
+     "model": {
+      "expr": "sum(prometheus_rule_group_rules{rule_group=~\"grape-(business|gateway)\"}) or vector(0)",
+      "refId": "A",
+      "instant": true,
+      "intervalMs": 60000,
+      "maxDataPoints": 43200
+     }
+    },
+    {
+     "refId": "C",
+     "datasourceUid": "__expr__",
+     "model": {
+      "type": "math",
+      "expression": "$A < 1",
+      "refId": "C",
+      "intervalMs": 1000,
+      "maxDataPoints": 43200
+     }
+    }
+   ],
+   "noDataState": "OK",
+   "execErrState": "OK",
+   "for": "10m",
+   "annotations": {
+    "summary": "Mandatory alert rule set incomplete: deploy/alerts.yml rule groups are not loaded by Prometheus",
+    "runbook": "META-ALERT (Issue #6686): fires when the sum of prometheus_rule_group_rules for the deploy/alerts.yml rule groups (grape-business / grape-gateway) is 0 — either rule_files is not enabled in production prometheus.yml, or Prometheus self-scrape is missing so the load state cannot be proven (both mean the mandatory alert set cannot be trusted). Locate the per-alertname diff with `bash deploy/grafana/import-dashboards.sh --check` (diffs the union of Prometheus /api/v1/rules and Grafana provisioning alert-rules against deploy/grafana/alerts/expected-alertnames.txt). Fix the root cause: `promtool check rules deploy/alerts.yml`, add `rule_files: [/path/to/deploy/alerts.yml]` to prometheus.yml, then SIGHUP Prometheus. The provisioned fallback GrapeWorkerTmpUsageHigh can be removed once this alert stays green."
+   },
+   "labels": {
+    "severity": "warning",
+    "team": "sre"
+   }
+  },
+  {
+   "orgID": 1,
+   "ruleGroup": "grape-sre",
+   "title": "前端加载看门狗多会话聚合",
+   "condition": "C",
+   "isPaused": false,
+   "data": [
+    {
+     "refId": "A",
+     "relativeTimeRange": {
+      "from": 600,
+      "to": 0
+     },
+     "datasourceUid": "loki",
+     "model": {
+      "expr": "count(count_over_time({app_name=\"grape-web\"} |= \"boot-watchdog\" |= \"boot_state=app_boot\" | json | browser_name!~\"(?i).*(headless|phantomjs|slurp|bot|spider|crawler).*\" [10m]))",
+      "queryType": "range",
+      "refId": "A",
+      "intervalMs": 60000,
+      "maxDataPoints": 43200
+     }
+    },
+    {
+     "refId": "B",
+     "relativeTimeRange": {
+      "from": 0,
+      "to": 0
+     },
+     "datasourceUid": "__expr__",
+     "model": {
+      "type": "reduce",
+      "expression": "A",
+      "reducer": "last",
+      "settings": {
+       "mode": "dropNN"
+      },
+      "refId": "B",
+      "intervalMs": 1000,
+      "maxDataPoints": 43200
+     }
+    },
+    {
+     "refId": "C",
+     "relativeTimeRange": {
+      "from": 0,
+      "to": 0
+     },
+     "datasourceUid": "__expr__",
+     "model": {
+      "type": "threshold",
+      "expression": "B",
+      "conditions": [
+       {
+        "evaluator": {
+         "params": [
+          3
+         ],
+         "type": "gte"
+        },
+        "operator": {
+         "type": "and"
+        },
+        "query": {
+         "params": [
+          "B"
+         ]
+        },
+        "reducer": {
+         "params": [],
+         "type": "last"
+        },
+        "type": "query"
+       }
+      ],
+      "refId": "C",
+      "intervalMs": 1000,
+      "maxDataPoints": 43200
+     }
+    }
+   ],
+   "noDataState": "OK",
+   "execErrState": "OK",
+   "for": "5m",
+   "annotations": {
+    "summary": "More than {{ $value }} sessions reported boot-watchdog (boot_state=app_boot) in the last 10m (headless/automation UA excluded); logged-in page loading is stalled across multiple real sessions.",
+    "runbook": "Open the entry SLO dashboard and check whether server-side p95/5xx are also abnormal (deploy/alerts.yml GrapeHTTPErrorRateWarning/Critical should be firing together); sample boot-watchdog entries with boot_state=app_boot in Loki by session_id/browser_name to confirm real multi-session slowness before dispatching. Single-session single events and login landing/oauth_error paths (login_card/entry_script) are not counted."
+   },
+   "labels": {
+    "severity": "P2",
     "team": "sre"
    }
   }

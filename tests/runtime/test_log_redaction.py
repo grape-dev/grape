@@ -1,11 +1,3 @@
-"""Issue #4064：VCS 客户端日志凭据脱敏门禁。
-
-覆盖：
-- helper 三载体（query / header / text）纯函数语义；
-- `api_client.py` 6 条日志路径（下载分支 4 处 + 请求失败 2 处）；
-- `feedback_issue_converter.py` 去重探测异常分支；
-- 负例：故意不打码的日志必须被门禁断言拦下（证明断言有效，而非自证式空洞测试）。
-"""
 import io
 import json
 import re
@@ -22,25 +14,21 @@ TOKEN = "tk_4064_prod_secret_do_not_log"
 SIG = "SIG4064PRESIGNEDSECRET"
 PLACEHOLDER = "<url-redacted>"
 
-# 门禁①：任何敏感参数名后接非 *** 的值 → 违规（含 access_token=、X-Amz-Signature= 等）
 _UNMASKED_KEY_RE = re.compile(
     r"(?i)(?:access_token|private_token|client_secret|secret|signature|token"
     r"|x-amz-signature|x-amz-credential|x-amz-security-token)"
     r"[\"']?\s*[=:]\s*[\"']?(?!\*\*\*)[^&\s\"'<>,;]+")
-# 门禁②：Bearer/token 形态后接明文凭据 → 违规
 _UNMASKED_BEARER_RE = re.compile(
     r"(?i)\b(?:bearer|token)\s+(?!\*\*\*)([A-Za-z0-9._~+/=\-]{6,})")
 
 
 def assert_redacted(text, *secrets):
-    """门禁断言：日志文本不得含原始凭据，且敏感参数值必须已掩码。"""
     for s in (secrets or (TOKEN, SIG)):
         assert s not in text, f"未脱敏凭据落日志: {text}"
     assert not _UNMASKED_KEY_RE.search(text), f"未脱敏敏感参数落日志: {text}"
     assert not _UNMASKED_BEARER_RE.search(text), f"未脱敏 Bearer/ token 落日志: {text}"
 
 
-# ---------------------------------------------------------------- helper 单元
 
 def test_redact_url_masks_value_keeps_name_and_structure():
     url = (f"https://gitcode.com/api/v5/repos/o/r/issues/1"
@@ -59,7 +47,6 @@ def test_redact_url_case_insensitive_and_presigned_keys():
     assert "X-Amz-Credential=***" in out
     assert "X-Amz-Security-Token=***" in out
     assert SIG not in out and "SECTOK123" not in out and "CRED" not in out
-    # 非敏感参数逐字节保留（不重排、不改编码）
     assert "x-amz-date=20260101T000000Z" in out
 
 
@@ -91,7 +78,6 @@ def test_redact_headers_masks_credential_headers_case_insensitive():
     assert out["PRIVATE-TOKEN"] == "***"
     assert out["x-gitee-token"] == "***"
     assert out["Accept"] == "application/json"
-    # 纯函数：不修改入参
     assert headers["PRIVATE-TOKEN"] == TOKEN
 
 
@@ -108,7 +94,7 @@ def test_redact_text_masks_key_value_bearer_and_prefixed_tokens():
     assert TOKEN not in out
     assert "access_token=***" in out
     assert "Bearer ***" in out
-    assert "per_page=1" in out           # 非敏感内容保留，便于排障
+    assert "per_page=1" in out
     assert "ghp_***" in out
 
 
@@ -117,7 +103,6 @@ def test_redact_text_non_str_never_raises():
     assert "***" in redact_text(RuntimeError(f"boom {TOKEN}"))
 
 
-# ------------------------------------------------------- api_client 下载分支 4 处
 
 _DL_PREFIX = "https://gitcode.com/user-images/"
 _DL_URL = (f"{_DL_PREFIX}a.png?X-Amz-Signature={SIG}"
@@ -145,7 +130,6 @@ def test_download_failure_logs_redacted_url(caplog, monkeypatch, exc):
     assert_redacted(caplog.text)
 
 
-# --------------------------------------------------- api_client 请求失败 2 处
 
 class _FakeResp:
     def __init__(self, payload=b"{}"):
@@ -176,11 +160,9 @@ def test_http_error_log_redacted_and_error_contract_unchanged(caplog, monkeypatc
     monkeypatch.setattr(uh, "open_with_policy", boom)
     with caplog.at_level("WARNING"):
         res = _gitcode_client().get_issue(1)
-    # 日志脱敏
     assert "VcsApiClient: GET" in caplog.text
     assert "?access_token=***" in caplog.text
     assert_redacted(caplog.text)
-    # 契约不变：error/status_code/detail 保持上游语义（#558 口径，detail 原文）
     assert res["error"] == "HTTP 401"
     assert res["status_code"] == 401
     assert res["detail"] == body.decode()
@@ -201,7 +183,6 @@ def test_generic_exception_log_redacted(caplog, monkeypatch):
 
 
 def test_request_url_keeps_token_redaction_is_log_only(monkeypatch):
-    """脱敏只作用于日志：实际请求 URL 仍带 token（不改鉴权形态，零功能回归）。"""
     import src.kernel.upstream_http as uh
     seen = {}
 
@@ -215,7 +196,6 @@ def test_request_url_keeps_token_redaction_is_log_only(monkeypatch):
     assert seen["url"].endswith(f"?access_token={TOKEN}")
 
 
-# ------------------------------------------- feedback 去重探测异常分支（约 185 行）
 
 def test_title_probe_exception_log_redacted(caplog, monkeypatch):
     from src.api import feedback_issue_converter as conv
@@ -234,16 +214,13 @@ def test_title_probe_exception_log_redacted(caplog, monkeypatch):
     assert_redacted(caplog.text)
 
 
-# -------------------------------------------------------------------- 门禁负例
 
 def test_gate_rejects_deliberately_unredacted_log(caplog):
-    """负例：故意不打码的日志必须被门禁拦下，证明 assert_redacted 真的有效。"""
     with caplog.at_level("WARNING"):
         log.warning("VcsApiClient: GET https://gitcode.com/api/v5/repos/o/r/issues/1"
                     "?access_token=%s → HTTP 401", TOKEN)
     with pytest.raises(AssertionError):
         assert_redacted(caplog.text)
-    # 对照：同一文本经 helper 处理后必须通过门禁
     assert_redacted(redact_text(caplog.text))
 
 

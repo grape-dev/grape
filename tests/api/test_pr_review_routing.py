@@ -1,8 +1,7 @@
-"""Issue #304: pull_request_review 事件阶段矩阵路由测试"""
 import pytest
 
 from src.kernel.session_manager import db, db_lock
-from src.api import event_pipeline as ep
+from src.domains.runtime.pipeline import event_pipeline as ep
 from src.api import session_store as ss
 from src.domains.runtime.pipeline.event_pipeline import _resolve_issue_stage_agent, _STAGE_EVENT_AGENT_MAP
 
@@ -33,7 +32,6 @@ PR_REVIEW_PAYLOAD = {"pull_request": {"number": 10, "title": "feat: fix #5"},
 
 
 class TestPRReviewStageRouting:
-    """Issue #304: pull_request_review 事件各阶段路由测试"""
 
     def test_map_contains_pull_request_review(self):
         assert "pull_request_review" in _STAGE_EVENT_AGENT_MAP
@@ -59,6 +57,10 @@ class TestPRReviewStageRouting:
         assert _resolve_issue_stage_agent(RK, "pull_request_review", PR_REVIEW_PAYLOAD, "coding") == "issue"
 
     def test_pr_review_stage_done_no_dispatch(self):
+        ss.set_issue_stage(RK, "#5", "qa", "qa")
+        with db_lock:
+            db.cursor().execute("UPDATE issue SET status='completed' WHERE repo_key=? AND issue_number=5", (RK,))
+            db.commit()
         ss.set_issue_stage(RK, "#5", "done", "done")
         assert _resolve_issue_stage_agent(RK, "pull_request_review", PR_REVIEW_PAYLOAD, "qa") == ""
 
@@ -72,7 +74,6 @@ class TestPRReviewStageRouting:
 
 
 class TestNoteHookPRNoRegression:
-    """note_hook_pr 既有路由行为无回归"""
 
     def test_note_hook_pr_stage_coding_to_coding(self):
         ss.set_issue_stage(RK, "#5", "coding", "coding")

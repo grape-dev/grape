@@ -1,13 +1,3 @@
-"""Issue #6609：pr_number=0 派发卡 target_base_sha unresolved 的解析/重派入口。
-
-覆盖：
-1. branch-tip resolver 命中与显式错误（不回落默认分支）；
-2. 解析优先级 PR base.sha → 目标分支 tip → 已有快照；
-3. pr_number=0 派发走 branch-tip 快照；历史 unresolved 命中后标记重派并清空错误；
-4. 纯空载荷保持 skipped；
-5. `POST /api/a2a/base-sha/resolve` 返回确定 sha 并回写最近 a2a 事件；
-6. 事件回显可见 target_base_sha / source / at / error。
-"""
 from __future__ import annotations
 
 import types
@@ -36,7 +26,6 @@ def _ls_remote_result(stdout):
     return types.SimpleNamespace(returncode=0, stdout=stdout, stderr="")
 
 
-# ---------------------------------------------------------------- branch tip
 
 
 def test_branch_tip_resolver_hit(monkeypatch):
@@ -69,7 +58,6 @@ def test_branch_tip_resolver_explicit_errors(monkeypatch):
         RK, BRANCH)["error"] == "target_branch_not_found"
 
 
-# ---------------------------------------------------------------- priority
 
 
 def test_resolve_priority_pr_then_tip_then_snapshot():
@@ -109,10 +97,9 @@ def test_resolve_failure_returns_explicit_error_never_default_branch():
         branch_resolver=lambda repo_key, branch: {
             "sha": "", "error": "target_branch_not_found"})
     assert not_found["target_base_sha"] == ""
-    assert not_found["target_base_sha_error"] == "target_branch_not_found"
+    assert not_found["target_base_sha_error"] == "no_associated_pr"
 
 
-# ---------------------------------------------------------------- dispatch
 
 
 def test_build_pr_number_zero_uses_branch_tip(monkeypatch):
@@ -128,7 +115,7 @@ def test_build_pr_number_zero_uses_branch_tip(monkeypatch):
 
 
 def test_apply_pr_zero_unresolved_refresh_marks_redispatch(monkeypatch):
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     _tip_resolver(monkeypatch)
     payload = {"issue_number": "6609", "context": "建 PR 派发",
@@ -147,7 +134,7 @@ def test_apply_pr_zero_unresolved_refresh_marks_redispatch(monkeypatch):
 
 
 def test_apply_pr_zero_existing_snapshot_is_last_resort(monkeypatch):
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     _tip_resolver(monkeypatch, sha="", error="target_branch_not_found")
     payload = {"issue_number": "6609", "context": "建 PR 派发",
@@ -161,24 +148,27 @@ def test_apply_pr_zero_existing_snapshot_is_last_resort(monkeypatch):
 
 
 def test_apply_pr_zero_empty_payload_stays_skipped():
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
     assert apply_a2a_sha_authority(RK, 0, "coding", {}, {"context": "x"}) == {}
 
 
-def test_apply_pr_zero_non_build_card_stays_skipped(monkeypatch):
-    from src.api.a2a_dispatch import apply_a2a_sha_authority
+def test_apply_pr_zero_non_build_card_marks_not_applicable(monkeypatch):
+    from src.domains.runtime.a2a_dispatch import apply_a2a_sha_authority
 
-    # 非建 PR 卡（如 QA 审查）即便带 issue 锚点与场景基线，也不写 base 快照/unresolved。
     monkeypatch.setattr(
-        "src.api.a2a_dispatch._target_branch_for_base_sha",
+        "src.domains.runtime.a2a_dispatch._target_branch_for_base_sha",
         lambda *a, **k: BRANCH)
     payload = {"issue_number": "6609", "context": "QA 审查"}
     evt = {"payload": payload, "issue_id": "#6609"}
     fields = apply_a2a_sha_authority(RK, 0, "qa", evt, payload)
 
-    assert fields == {}
-    assert "target_base_sha_unresolved" not in payload
+    assert fields["target_base_sha_not_applicable"] is True
+    assert fields["target_base_sha_source"] == "not_applicable"
+    assert fields["target_base_sha_unresolved"] is False
+    assert fields["target_base_sha_error"] == ""
+    assert "target_base_sha_unresolved" not in payload or \
+        payload["target_base_sha_unresolved"] is False
 
 
 def test_event_echo_surfaces_base_snapshot_and_error():
@@ -200,7 +190,6 @@ def test_event_echo_surfaces_base_snapshot_and_error():
     assert unresolved["target_base_sha_unresolved"] is True
 
 
-# ---------------------------------------------------------------- API entry
 
 
 def test_base_sha_latest_event_matches_pr_sub_scene_pseudo_id(monkeypatch):
@@ -224,7 +213,6 @@ def test_base_sha_latest_event_matches_pr_sub_scene_pseudo_id(monkeypatch):
 
     out = webhook._a2a_base_sha_latest_event(RK, "", "257", 0)
 
-    # 命中最新一条 `#pr_257_anchor`，且 `#pr_2570_qa` 前缀相同的兄弟 PR 不误命中。
     assert out["seq"] == 30
     assert out["payload"]["tag"] == "pr257_anchor"
 
@@ -234,9 +222,44 @@ def test_base_sha_latest_event_matches_pr_sub_scene_pseudo_id(monkeypatch):
     assert scene_out["payload"]["tag"] == "pr257_scene"
 
 
+def test_base_sha_latest_event_falls_back_to_issue_history(monkeypatch):
+    """Issue #7649：PR 锚点无派发事件时回退同 Issue 历史派发事件。"""
+    import sqlite3
+
+    import src.domains.runtime.routes.webhook as webhook
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE events (seq INTEGER, repo_key TEXT, issue_id TEXT, "
+        "event_type TEXT, payload TEXT)")
+    # 无初始 PR 的编码派发事件挂在 Issue 上（无 #pr_ 锚点）。
+    conn.execute(
+        "INSERT INTO events VALUES (?,?,?,?,?)",
+        (11, RK, "#7649", "a2a_event", '{"tag": "coding_dispatch"}'))
+    # 已建 PR 后另有挂在 #pr_ 锚点上的事件。
+    conn.execute(
+        "INSERT INTO events VALUES (?,?,?,?,?)",
+        (20, RK, "#pr_3894", "a2a_event", '{"tag": "pr_anchor"}'))
+    monkeypatch.setattr(webhook, "_runtime_db", lambda: conn)
+
+    # 同时带 pr_query 与 issue_query 时先查 PR 锚点，命中即用，不落 Issue 历史事件。
+    anchored = webhook._a2a_base_sha_latest_event(RK, "7649", "3894", 0)
+    assert anchored["seq"] == 20
+    assert anchored["payload"]["tag"] == "pr_anchor"
+
+    # PR 锚点无事件 → 回退到同 Issue 历史派发事件。
+    conn.execute("DELETE FROM events WHERE issue_id='#pr_3894'")
+    out = webhook._a2a_base_sha_latest_event(RK, "7649", "3894", 0)
+    assert out["seq"] == 11
+    assert out["payload"]["tag"] == "coding_dispatch"
+
+    # 显式 event_seq 仍以该序号为唯一锚点，不触发回退。
+    assert webhook._a2a_base_sha_latest_event(RK, "7649", "3894", 999) == {}
+
+
 def test_resolve_endpoint_returns_sha_and_backfills(monkeypatch):
     import src.domains.runtime.routes.webhook as webhook
-    from src.api import event_store
+    from src.domains.runtime import event_store
 
     class _Scope:
         resolved = True

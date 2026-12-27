@@ -1,97 +1,73 @@
-"""P2-4 沙箱审计查询 + P2-5 白名单管理 API。
-
-P2-4：审计查询
-- GET /api/admin/sandbox-audit/{task_id} — 查询沙箱审计记录
-- GET /api/admin/sandbox-audit/{task_id}/alerts — 查询告警
-- GET /api/admin/external-api-audit/{task_id} — 查询外部 API 审计
-
-P2-5：白名单管理
-- GET/POST/PUT/DELETE /api/admin/sandbox/whitelist — 五维白名单 CRUD
-- GET/POST/PUT/DELETE /api/admin/sandbox/paths — 文件系统路径 CRUD
-- GET/PUT /api/admin/sandbox/config — 沙箱配置
-
-鉴权：require_no_session_token（禁止 session token，允许 API Key / JWT）。
-"""
 from __future__ import annotations
+from src.kernel.audit.decorators import audited
 
 import re
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 from typing import Optional
 
-from src.api.deps import require_no_session_token
+from src.api.deps import require_no_session_token_or_admin
 from src.kernel.config import log
 
 router = APIRouter(prefix="/admin/sandbox", tags=["sandbox-admin"])
 
 
 def _require_admin(user: dict):
-    """[沙箱迁移] 校验 admin 权限——兼容旧分支 user_accounts.is_admin 语义。
-
-    main 分支无 user_accounts.is_admin 列：user dict 带 is_admin 标记（测试/内部调用）
-    直接放行；否则查 admin_accounts（main 的独立 admin 表）。
-    """
-    if user.get("is_admin", 0):
+    from src.domains.mgmt.auth.platform_admin import is_platform_admin_user
+    if is_platform_admin_user(user):
         return
-    if not user.get("id") and not user.get("username"):
-        raise HTTPException(status_code=403, detail={"code": 403, "message": "admin only"})
-    from src.kernel.session_manager import db, db_lock
-    try:
-        with db_lock:
-            c = db.cursor()
-            if user.get("username"):
-                c.execute("SELECT is_super FROM admin_accounts WHERE username=?", (user["username"],))
-            else:
-                c.execute("SELECT a.is_super FROM admin_accounts a JOIN grape_accounts u ON a.username=u.username WHERE u.id=?",
-                          (user["id"],))
-            row = c.fetchone()
-        if row and row[0]:
-            return
-    except Exception:
-        pass
     raise HTTPException(status_code=403, detail={"code": 403, "message": "admin only"})
 
-# task_id 正则——防路径穿越
 _TASK_ID_PATTERN = re.compile(r'^[a-zA-Z0-9_-]{1,64}$')
 
 
 def _validate_task_id(task_id: str) -> None:
-    """校验 task_id 格式——防路径穿越。"""
     if not _TASK_ID_PATTERN.match(task_id):
         raise HTTPException(status_code=400, detail="Invalid task_id format")
 
 
-def _get_sandbox_audit(request: Request):
-    """从 app.state 获取 sandbox FileAuditLogger 实例。"""
-    audit = getattr(request.app.state, "sandbox_audit", None)
-    if audit is None:
-        raise HTTPException(status_code=503, detail="Sandbox audit not initialized")
-    return audit
+def _audit_events(request: Request, state_attr: str, readonly_query, label: str,
+                  task_id: str) -> list:
+    audit = getattr(request.app.state, state_attr, None)
+    if audit is not None:
+        return audit.get_events_by_task(task_id)
+    from src.domains.runtime.public import AuditQueryError
+    try:
+        return readonly_query(task_id)
+    except AuditQueryError as exc:
+        log.warning(f"{label} query failed [{exc.reason}]: {exc}")
+        raise HTTPException(status_code=503, detail={
+            "code": 503,
+            "reason": exc.reason,
+            "message": f"{label} unavailable: {exc}",
+            "path": exc.path,
+        })
 
 
-def _get_external_api_audit(request: Request):
-    """从 app.state 获取 external-api-audit FileAuditLogger 实例。"""
-    audit = getattr(request.app.state, "external_api_audit", None)
-    if audit is None:
-        raise HTTPException(status_code=503, detail="External API audit not initialized")
-    return audit
+def _sandbox_audit_events(request: Request, task_id: str) -> list:
+    from src.domains.runtime.public import readonly_sandbox_audit_events
+    return _audit_events(
+        request, "sandbox_audit", readonly_sandbox_audit_events, "Sandbox audit", task_id)
 
 
-# ===== P2-4: 审计查询 =====
+def _external_api_audit_events(request: Request, task_id: str) -> list:
+    from src.domains.runtime.public import readonly_external_api_audit_events
+    return _audit_events(
+        request, "external_api_audit", readonly_external_api_audit_events,
+        "External API audit", task_id)
+
+
 
 @router.get("/audit/{task_id}", operation_id="sandbox_audit_query")
 def query_sandbox_audit(
     task_id: str,
     request: Request,
     limit: int = Query(100, ge=1, le=500),
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
-    """查询某任务的沙箱审计记录。"""
     _validate_task_id(task_id)
-    audit = _get_sandbox_audit(request)
-    events = audit.get_events_by_task(task_id)
-    # 分页
+    events = _sandbox_audit_events(request, task_id)
     total = len(events)
     page = events[:limit]
     return {"total": total, "events": page, "has_more": total > limit}
@@ -102,13 +78,11 @@ def query_sandbox_alerts(
     task_id: str,
     request: Request,
     limit: int = Query(100, ge=1, le=500),
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
-    """查询某任务的安全告警。"""
     _validate_task_id(task_id)
-    audit = _get_sandbox_audit(request)
-    events = audit.get_events_by_task(task_id)
+    events = _sandbox_audit_events(request, task_id)
     alerts = [e for e in events if e.get("kind") == "security_alert"]
     total = len(alerts)
     page = alerts[:limit]
@@ -120,22 +94,18 @@ def query_external_api_audit(
     task_id: str,
     request: Request,
     limit: int = Query(100, ge=1, le=500),
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
-    """查询某任务的外部 API 调用审计记录。"""
     _validate_task_id(task_id)
-    audit = _get_external_api_audit(request)
-    events = audit.get_events_by_task(task_id)
+    events = _external_api_audit_events(request, task_id)
     total = len(events)
     page = events[:limit]
     return {"total": total, "events": page, "has_more": total > limit}
 
 
-# ===== P2-5: 白名单管理 =====
 
 class WhitelistBody(BaseModel):
-    """五维白名单规则 body。"""
     backend_name: str
     domain: str
     method: str
@@ -145,14 +115,12 @@ class WhitelistBody(BaseModel):
 
 
 class PathsBody(BaseModel):
-    """文件系统路径 body。"""
     backend_name: str
     path: str
     access: str = "ro"
 
 
 class ConfigBody(BaseModel):
-    """沙箱配置 body。"""
     sandbox_mode: str = "required"
     degrade_policy: str = "compatible"
 
@@ -170,24 +138,18 @@ def _get_db():
 
 
 def _admin_write_audit(request: Request, user: dict, event_type: str, detail: dict) -> None:
-    """管理面写路由审计（arch-guard F7/C3）：谁/何时/改了什么标识。
-
-    detail 只记标识与前后语义（backend/rule_id 等），不落敏感值。
-    """
     from src.domains.mgmt.auth import audit as auth_audit
     ip = request.client.host if request and request.client else ""
     auth_audit.log_audit(event_type, operator_id=user.get("id") or 0, ip=ip, detail=detail)
 
 
-# --- 五维白名单 CRUD ---
 
 @router.get("/whitelist", operation_id="sandbox_whitelist_list")
 def list_whitelist(
     backend_name: Optional[str] = Query(None),
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
-    """列出白名单规则。"""
     from src.kernel.bulk_read import reader
     with reader() as _r:
         if backend_name:
@@ -210,20 +172,19 @@ def list_whitelist(
 
 
 @router.post("/whitelist", operation_id="sandbox_whitelist_create")
+@audited
 def create_whitelist(
     body: WhitelistBody,
     request: Request,
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
-    """新增白名单规则。"""
     method = body.method.upper()
     scheme = body.scheme.lower()
     if method not in _VALID_METHODS:
         raise HTTPException(status_code=400, detail=f"Invalid method: {body.method}")
     if scheme not in _VALID_SCHEMES:
         raise HTTPException(status_code=400, detail=f"Invalid scheme: {body.scheme}")
-    # scheme-port 一致性校验：https 应配 443，http 应配 80（其他端口允许但告警）
     default_port = 443 if scheme == "https" else 80
     port = body.port or default_port
 
@@ -241,7 +202,6 @@ def create_whitelist(
         db.rollback()
         raise HTTPException(status_code=400, detail=str(e))
 
-    # 失效缓存
     from src.domains.runtime.public import invalidate_cache
     invalidate_cache(body.backend_name)
     from src.domains.runtime.public import refresh_whitelist_cache
@@ -255,14 +215,14 @@ def create_whitelist(
 
 
 @router.put("/whitelist/{rule_id}", operation_id="sandbox_whitelist_update")
+@audited
 def update_whitelist(
     rule_id: str,
     body: WhitelistBody,
     request: Request,
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
-    """更新白名单规则。"""
     method = body.method.upper()
     scheme = body.scheme.lower()
     if method not in _VALID_METHODS:
@@ -300,13 +260,13 @@ def update_whitelist(
 
 
 @router.delete("/whitelist/{rule_id}", operation_id="sandbox_whitelist_delete")
+@audited
 def delete_whitelist(
     rule_id: str,
     request: Request,
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
-    """删除白名单规则。"""
     db, db_lock = _get_db()
     with db_lock:
         cursor = db.execute(
@@ -329,15 +289,13 @@ def delete_whitelist(
     return {"status": "ok"}
 
 
-# --- 文件系统路径 CRUD ---
 
 @router.get("/paths", operation_id="sandbox_paths_list")
 def list_paths(
     backend_name: Optional[str] = Query(None),
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
-    """列出文件系统路径。"""
     from src.kernel.bulk_read import reader
     with reader() as _r:
         if backend_name:
@@ -359,13 +317,13 @@ def list_paths(
 
 
 @router.post("/paths", operation_id="sandbox_paths_create")
+@audited
 def create_paths(
     body: PathsBody,
     request: Request,
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
-    """新增文件系统路径。"""
     if body.access not in _VALID_ACCESS:
         raise HTTPException(status_code=400, detail=f"Invalid access: {body.access}")
     db, db_lock = _get_db()
@@ -387,14 +345,14 @@ def create_paths(
 
 
 @router.put("/paths/{path_id}", operation_id="sandbox_paths_update")
+@audited
 def update_paths(
     path_id: str,
     body: PathsBody,
     request: Request,
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
-    """更新文件系统路径。"""
     if body.access not in _VALID_ACCESS:
         raise HTTPException(status_code=400, detail=f"Invalid access: {body.access}")
     db, db_lock = _get_db()
@@ -421,13 +379,13 @@ def update_paths(
 
 
 @router.delete("/paths/{path_id}", operation_id="sandbox_paths_delete")
+@audited
 def delete_paths(
     path_id: str,
     request: Request,
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
-    """删除文件系统路径。"""
     db, db_lock = _get_db()
     with db_lock:
         cursor = db.execute("DELETE FROM grape_t_engine_sandbox_paths WHERE id=?", (path_id,))
@@ -439,15 +397,13 @@ def delete_paths(
     return {"status": "ok"}
 
 
-# --- 沙箱配置 ---
 
 @router.get("/config", operation_id="sandbox_config_list")
 def list_config(
     runtime_id: Optional[int] = Query(None),
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
-    """列出沙箱配置。"""
     from src.kernel.bulk_read import reader
     with reader() as _r:
         if runtime_id:
@@ -470,14 +426,14 @@ def list_config(
 
 
 @router.put("/config/{config_id}", operation_id="sandbox_config_update")
+@audited
 def update_config(
     config_id: str,
     body: ConfigBody,
     request: Request,
-    user: dict = Depends(require_no_session_token),
+    user: dict = Depends(require_no_session_token_or_admin),
 ):
     _require_admin(user)
-    """更新沙箱配置。"""
     if body.sandbox_mode not in _VALID_MODES:
         raise HTTPException(status_code=400, detail=f"Invalid sandbox_mode: {body.sandbox_mode}")
     if body.degrade_policy not in _VALID_DEGRADE:

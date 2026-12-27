@@ -1,11 +1,3 @@
-"""Issue #5416 复盘素材聚合纯函数回归。
-
-锁定四件事：
-1. 含 PR 的链路同时拉取 PR 评论与事件 detail（双路兜底）；
-2. 缺失素材输出显式提示（缺哪类、影响哪段结论），拉取异常也转成提示；
-3. 每条结论必须带素材来源，报告按来源标注；
-4. 不含 PR 的链路不触碰 PR/事件拉取器（存量行为不变）。
-"""
 import pytest
 
 from src.domains.runtime.review_materials import (

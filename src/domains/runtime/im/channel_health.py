@@ -10,29 +10,12 @@ log = logging.getLogger(__name__)
 TABLE = "grape_t_channel_health"
 ALERT_RULE = "wechat_channel_unavailable"
 
-# 单实例「连续 ≥2 次」的判定窗口：小时级风控循环（暂停 1h → 恢复 → 再暂停）落在窗口内。
 PAUSE_ALERT_CONSECUTIVE = 2
 PAUSE_REPEAT_WINDOW_SECONDS = 7200.0
-# 全实例判定窗口（Spec：全实例 1h 内均暂停 → 立即告警）。
 PAUSE_ALERT_WINDOW_SECONDS = 3600.0
-# 暂停态过期阈值：只标记「该行超过该时长没有新写入」（stale），不代表渠道已恢复。
-# 暂停与可用解耦：只要没有成功路径写入 last_ok_at 并 record_resume，就仍判为 paused。
 PAUSE_STATE_TTL_SECONDS = 7200.0
-# 失败日志聚合窗口（Spec：每实例每小时 ≤1 条汇总）。
 LOG_WINDOW_SECONDS = 3600.0
-# 成功轮询/投递刷新 last_ok_at 的最小间隔：轮询秒级执行，每一次都写库会放大写压力。
-# QA B2（Issue #6583）：当前 300s 为临时工作值，定案需实测收敛。
-# 五源注释（pending-values 登记：docs/issue-6583/pending-values.md）：
-#   1. 取值来源：本批 IM 渠道健康节流新增（channel_health.py），非既有配置迁移
-#   2. 上游约束：无——本服务自管
-#   3. 影响面：last_ok_at 陈旧窗口=值本身（300s 内可用性判定不刷新）
-#   4. 回退路径：env LAST_OK_REFRESH_SECONDS 可覆盖
-#   5. 定案证据：<undecided: 需要轮询频率与可用性判定延迟容忍度实测来收敛
-#      （间隔过大可用性陈旧，过小写库压力放大）>
-LAST_OK_REFRESH_SECONDS = 300.0  # <undecided: pending-values>
-# 多主控下 peer 暂停态的刷新周期（PR #1983 审查 Required）：「全实例 1h 内均暂停」
-# 判定按该 TTL 重读 store——长跑进程的内存快照只到启动那一刻，跨主控 peer 之后
-# 写入的暂停行看不到会漏告警。单实例阈值仍走内存（本进程写侧，真源）。
+LAST_OK_REFRESH_SECONDS = 300.0
 PEER_STATE_REFRESH_SECONDS = 30.0
 
 RECOVER_ACTIONS = ("relogin", "clear_pause", "retry_now")
@@ -81,8 +64,6 @@ class ChannelHealthState:
         now = float(now if now is not None else time.time())
         stale = bool(self.paused and self.last_pause_at
                      and now - self.last_pause_at > PAUSE_STATE_TTL_SECONDS)
-        # 可用性以最近一次成功为准，不再由「暂停态是否过期」反推：
-        # stale 只表示没有新写入，渠道仍可能不可用。
         available = bool(not self.paused and self.last_ok_at
                          and now - self.last_ok_at <= PAUSE_ALERT_WINDOW_SECONDS)
         out = {
@@ -134,9 +115,6 @@ _INSERT = (
     " ON CONFLICT(installation_id) DO UPDATE SET "
     + ", ".join(
         col + "=" + (
-            # 已被某实例认领的 firing 是跨实例共享的强状态：仍在暂停的实例回写认领前的
-            # 旧快照（pending/空态）不得把它降级，否则窗口内会被再次认领。恢复（paused=0）
-            # 或写入 firing 本身不受此保护，正常 resolved 转换照常落库。
             "CASE WHEN " + TABLE + ".alert_state='firing' AND excluded.paused=1"
             " AND excluded.alert_state<>'firing' THEN " + TABLE + ".alert_state"
             " ELSE excluded.alert_state END"
@@ -221,14 +199,12 @@ class ChannelHealthStore:
                     log.debug("[im-channel-health] close skipped: %s", e)
             return True
         except Exception as e:
-            # 写失败不阻断渠道主链路（暂停/恢复语义在内存里已生效），但必须可见。
             log.warning("[im-channel-health] persist failed inst=%s: %s",
                         state.installation_id, e)
             return False
 
     def ensure_row(self, installation_id: str, channel_type: str = "",
                    instance_id: str = "", now: float = 0.0) -> bool:
-        """确保该安装有状态行；认领式 firing 的条件 UPDATE 需要行已存在。"""
         inst = str(installation_id or "")
         if not inst:
             return False
@@ -254,11 +230,6 @@ class ChannelHealthStore:
 
     def try_claim_alert(self, installation_id: str, window_seconds: float,
                         now: float) -> bool:
-        """条件 UPDATE 认领 firing：rowcount=1 才表示本实例是窗口内唯一产出告警者。
-
-        `alert_state<>'firing'` 覆盖 resolved/pending/空态；`alerted_at` 越过窗口
-        后允许再次 firing，持续不可用仍可被感知。多实例并发时数据库行锁保证互斥。
-        """
         inst = str(installation_id or "")
         if not inst:
             return False
@@ -408,7 +379,6 @@ class ChannelHealthTracker:
         self._installations_provider = installations_provider
         self._states: dict[str, ChannelHealthState] = {}
         self._loaded = False
-        # 本进程写过的安装（写侧真源，peer 刷新不覆盖）；上次 peer 重读 store 的时刻
         self._local_ids: set[str] = set()
         self._peer_refreshed_at = float("-inf")
 
@@ -451,8 +421,6 @@ class ChannelHealthTracker:
         key = str(installation_id or "")
         if not key:
             return False
-        # 过期（stale）不等于可用：暂停态在无新写入时仍保持暂停，是否恢复由成功路径
-        # 记录 last_ok_at 并调用 record_resume 决定。
         return bool(self._state(key).paused)
 
     def paused_ids(self, now: Optional[float] = None) -> set[str]:
@@ -465,9 +433,6 @@ class ChannelHealthTracker:
                      reason: str = "", next_retry_at: Optional[float] = None) -> dict:
         now = self._clock()
         state = self._state(installation_id, channel_type)
-        # 登记在 `_should_alert`（内部可能 `_refresh_peers`）之前：否则首次暂停时本安装
-        # 还没进 `_local_ids`，peer 重读会用 store 旧行新建的对象替换掉本次正在修改的
-        # 状态对象 → 库 paused=1 而内存 paused=0（PR #1983 R2 复审 Critical）。
         self._mark_local(state.installation_id)
         repeat = bool(state.last_pause_at
                       and now - state.last_pause_at <= PAUSE_REPEAT_WINDOW_SECONDS)
@@ -485,8 +450,6 @@ class ChannelHealthTracker:
 
         alert, alert_reason = self._should_alert(state, channel_type, now)
         if alert and self._store is not None:
-            # 先确保状态行存在（认领靠条件 UPDATE 命中已有行），再向 DB 认领 firing：
-            # 多 worker 实例并发写同一安装时，只有 rowcount=1 的那次产出告警。
             row_ready = self._store.ensure_row(
                 state.installation_id, state.channel_type or channel_type,
                 self._instance_id or state.instance_id, now)
@@ -503,7 +466,6 @@ class ChannelHealthTracker:
                     state.channel_type or channel_type, state.instance_id,
                     alert_reason, _iso(state.alerted_at))
             else:
-                # 状态行不可用（库故障）：降级为进程内判定，宁可重复也不静默丢告警。
                 self._emit_alert(state, channel_type, alert_reason, now)
         elif alert:
             self._emit_alert(state, channel_type, alert_reason, now)
@@ -540,7 +502,6 @@ class ChannelHealthTracker:
                 log.warning("[im-channel-health] alert sink failed: %s", e)
 
     def _adopt_alert(self, state: ChannelHealthState, fallback_reason: str) -> None:
-        """认领失败：不产出告警，但把库里 firing 的告警时间/归属人带回本地状态。"""
         peer = None
         if self._store is not None:
             try:
@@ -557,7 +518,6 @@ class ChannelHealthTracker:
             state.alert_reason = state.alert_reason or fallback_reason
 
     def _settle_pending(self, state: ChannelHealthState) -> None:
-        """未达告警阈值：保留库里其它实例的 firing，避免本实例 pending 覆盖掉告警。"""
         peer = None
         if self._store is not None:
             try:
@@ -575,7 +535,6 @@ class ChannelHealthTracker:
         state = self._state(installation_id, channel_type)
         now = self._clock()
         if not state.paused:
-            # 成功轮询同样刷新可用性真源 last_ok_at；按刷新周期节流，避免每次轮询写库。
             if state.last_ok_at and now - state.last_ok_at < LAST_OK_REFRESH_SECONDS:
                 return None
             state.last_ok_at = now
@@ -596,7 +555,6 @@ class ChannelHealthTracker:
         return state.to_dict(now)
 
     def record_ok(self, installation_id: str, channel_type: str = "") -> Optional[dict]:
-        """成功投递/轮询登记 last_ok_at（节流）；可用性由此派生。"""
         state = self._state(installation_id, channel_type)
         now = self._clock()
         if state.last_ok_at and now - state.last_ok_at < LAST_OK_REFRESH_SECONDS:
@@ -677,7 +635,6 @@ class ChannelHealthTracker:
         if state.consecutive_pauses >= PAUSE_ALERT_CONSECUTIVE:
             return True, (f"consecutive_pauses={state.consecutive_pauses} "
                           f"within={int(PAUSE_REPEAT_WINDOW_SECONDS)}s")
-        # peer 状态短 TTL 重读（多主控漏告警修复）；跳过本次正在写入的安装
         self._refresh_peers(now, keep=state.installation_id)
         population = self._population(channel_type)
         if len(population) >= 2:
@@ -694,7 +651,6 @@ class ChannelHealthTracker:
         return False, ""
 
     def _lookup_owner(self, installation_id: str) -> str:
-        """从安装快照取归属人，供 firing 闭环通知与看板展示。"""
         if self._installations_provider is None:
             return ""
         inst = str(installation_id or "")
@@ -755,7 +711,6 @@ class ChannelHealthTracker:
     def _persist(self, state: ChannelHealthState) -> None:
         if self._store is None:
             return
-        # 写过的安装登记为「本进程写侧」：peer 刷新（_refresh_peers）不覆盖其内存态
         self._local_ids.add(state.installation_id)
         try:
             self._store.upsert(state)
@@ -844,8 +799,6 @@ def recover_channel(installation_id: str, action: str,
             except Exception as e:
                 log.warning("[im-channel-health] request_retry failed inst=%s: %s", inst, e)
     if not woken:
-        # 本进程没有这条安装的连接循环在跑（典型：该安装租约在别的主控）→
-        # 不改状态，明确报 channel_not_running（管理台可重试/换机执行）。
         return {"ok": False, "action": act, "installation_id": inst,
                 "reason": "channel_not_running"}
     state = tracker.mark_recover(inst, act)

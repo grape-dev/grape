@@ -17,6 +17,7 @@ from ...channel.channel import (
 from ...channel.message import OutboundMessage, SendResult
 from ...channel.types import Type
 from ...channel_health import HourlyLogAggregator, log_summary
+from .credentials import credentials_incomplete
 from .inbound import message_to_inbound
 from .protocol import (
     LONGPOLL_TIMEOUT,
@@ -27,19 +28,9 @@ from .protocol import (
     context_token_of,
 )
 from .resolvers import WechatRouteRegistry, WechatUserResolver
+from ..common.seen import SEEN_MAX, load_seen, mark_seen
 
 log = logging.getLogger(__name__)
-
-SEEN_MAX = 2000
-
-
-def _trim_seen(seen: dict, max_size: int) -> None:
-    keep = max_size // 2
-    overflow = len(seen) - keep
-    if overflow > 0:
-        for key in list(seen)[:overflow]:
-            del seen[key]
-
 
 class WechatChannel(Channel):
 
@@ -55,6 +46,9 @@ class WechatChannel(Channel):
         lease_checker: Callable[[], bool] | None = None,
         cursor_loader: Callable[[], str] | None = None,
         cursor_persist: Callable[[str], None] | None = None,
+        seen_loader: Callable[[], set] | None = None,
+        seen_persist: Callable[[str], None] | None = None,
+        seen_cleanup: Callable[[], None] | None = None,
         metrics: Any = None,
         pause_seconds: float = SESSION_PAUSE_SECONDS,
         poll_timeout: float = LONGPOLL_TIMEOUT,
@@ -72,6 +66,9 @@ class WechatChannel(Channel):
         self._lease_checker = lease_checker
         self._cursor_loader = cursor_loader or (lambda: "")
         self._cursor_persist = cursor_persist or (lambda value: None)
+        self._seen_loader = seen_loader or (lambda: set())
+        self._seen_persist = seen_persist or (lambda key: None)
+        self._seen_cleanup = seen_cleanup or (lambda: None)
         self._metrics = metrics
         self._pause_seconds = float(pause_seconds or SESSION_PAUSE_SECONDS)
         self._poll_timeout = float(poll_timeout or LONGPOLL_TIMEOUT)
@@ -82,7 +79,7 @@ class WechatChannel(Channel):
         self.bot_token = as_str(raw.get("bot_token") or raw.get("app_secret"))
         self.bot_id = as_str(raw.get("ilink_bot_id") or raw.get("app_id"))
         self._cursor = ""
-        self._seen: dict = {}
+        self._seen: dict = load_seen(self._seen_loader() or set())
         self.connected = False
         self.messages_handled: list = []
         self.parse_fail = 0
@@ -90,15 +87,12 @@ class WechatChannel(Channel):
         self.session_paused = 0
         self.cursor_updates = 0
         self.paused_for = 0.0
-        # Issue #3799：健康状态机（注入自引擎级 tracker，缺省不启用 → 行为与旧版一致）
         self._health = health
         self._log_agg = log_agg if log_agg is not None else HourlyLogAggregator()
         self._retry_wake = asyncio.Event()
         self.retry_requests = 0
         self._loop_running = False
         self._loop: asyncio.AbstractEventLoop | None = None
-        # 是否正处于暂停等待（Issue #3799 审查 Optional）：健康渠道上的 retry_now
-        # 不置唤醒闸，避免闸滞留到下一次 ret=-14 跳过 1h 等待立即重试。
         self._pause_wait_active = False
 
     def type(self) -> Type:
@@ -158,9 +152,6 @@ class WechatChannel(Channel):
         if not self._loop_running:
             return False
         if not self._pause_wait_active:
-            # 渠道健康时无事可唤醒（PR #1983 审查 Optional）：不置闸——置了会滞留，
-            # 下一次 ret=-14 将跳过 1h 等待立即重试（账号级风控下有加重风险）。
-            # 返回 True：连接循环在跑，不向管理台报 channel_not_running。
             return True
         self.retry_requests += 1
         loop = self._loop
@@ -182,9 +173,11 @@ class WechatChannel(Channel):
 
 
     async def connect(self, ctx: CancelContext) -> None:
-        if not self.bot_token and self._client is None:
+        if credentials_incomplete(self._cfg.raw or {}):
+            log.warning("[wechat:%s] binding incomplete: no scanned bot_token, "
+                        "wait for a QR re-bind", self._install_tag())
             raise PermanentChannelError(
-                "wechat config missing bot_token（扫码绑定产出）")
+                "wechat binding incomplete: rescan to write the bot token")
 
         if not ctx.cancelled and self._lease_checker is not None:
             try:
@@ -224,7 +217,6 @@ class WechatChannel(Channel):
                 except Exception as e:
                     raise ChannelError(f"wechat getupdates error: {e!r}") from e
 
-                # 轮询成功 = getupdates 已恢复：清 paused / 告警 resolved（未暂停时零开销）
                 self._record_resume()
                 await self._consume(response, ctx)
                 self._advance_cursor(as_str(response.get("get_updates_buf")))
@@ -232,6 +224,10 @@ class WechatChannel(Channel):
             self.connected = False
             self._loop_running = False
             self._loop = None
+            try:
+                self._seen_cleanup()
+            except Exception as e:
+                log.warning("[wechat] seen cleanup failed: %s", e)
             await self._notify_stop()
 
     async def _fetch(self) -> dict:
@@ -300,7 +296,9 @@ class WechatChannel(Channel):
         self._remember_route(msg)
         self._remember_sender(msg)
 
-        if not self._mark_seen(msg.event_id):
+        if not mark_seen(self._seen, msg.event_id, max_size=SEEN_MAX,
+                         persist=self._seen_persist):
+            log.info("[wechat] duplicate message dropped: %s", str(msg.event_id)[:32])
             return
 
         try:
@@ -339,17 +337,6 @@ class WechatChannel(Channel):
         except Exception as e:
             log.warning("[wechat] cursor persist failed: %r", e)
 
-    def _mark_seen(self, key: str) -> bool:
-        if not key:
-            return True
-        if key in self._seen:
-            log.info("[wechat] duplicate message dropped: %s", key[:32])
-            return False
-        self._seen[key] = None
-        if len(self._seen) > SEEN_MAX:
-            _trim_seen(self._seen, SEEN_MAX)
-        return True
-
     async def _safe_handle(self, ctx: CancelContext, msg) -> None:
         handler = self._cfg.inbound_handler
         if handler is None:
@@ -385,8 +372,6 @@ class WechatChannel(Channel):
             log_summary("[wechat] notifystart/notifystop", summary)
 
     async def _notify_start(self) -> None:
-        # notify 属于协议客户端能力，sender 在引擎里被 CountingSender 包了一层，
-        # 不带 notify_*；优先走 client，兜底再试 sender（缺失即跳过，不算故障）。
         notifier = getattr(self._client, "notify_start", None) or getattr(self._sender, "notify_start", None)
         if notifier is None:
             return
@@ -412,8 +397,6 @@ class WechatChannel(Channel):
         self._handler_tasks.clear()
         await self._notify_stop()
         self._flush_log_agg()
-        # sender（可能被 CountingSender 透明包装）自己的聚合窗口也要收尾
-        # （PR #1983 审查 Required：sender 侧无 flush 调用点会丢最后一个窗口）。
         inner = getattr(self._sender, "_inner", self._sender)
         sender_flush = getattr(inner, "flush_log_agg", None)
         if callable(sender_flush):

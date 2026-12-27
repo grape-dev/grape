@@ -1,16 +1,3 @@
-"""Issue #4962 联调回归：组织上下文 403 必须带结构化 error_code，前端按码自愈。
-
-背景：仓库被别的账号托管进「当前用户不是成员」的组织后，客户端会把该组织当成
-当前上下文，每个请求都带 X-Org-ID，后端一律 403「不是该组织的成员」，
-页面表现为「仓库列表正常但工作台/项目报错」。前端据 error_code=ORG_NOT_MEMBER
-清掉残留组织并重试一次。
-
-覆盖：
-1. 后端 resolve_org_context 对非成员组织抛 403 且 detail.error_code == 'ORG_NOT_MEMBER'；
-2. 前端 api.js 按 error_code 判定（中文文案只作兜底），且把「本次请求是否带了
-   X-Org-ID」传进 handleResp（重试天然只发生一次，无全局闸）；
-3. 五个请求包装器都传了 orgSent（漏一个就会让该方法的自愈失效）。
-"""
 import os
 import re
 import sys
@@ -74,6 +61,5 @@ def test_api_js_heals_on_error_code_not_only_message():
 def test_all_five_wrappers_pass_org_header_to_handler():
     src = open(API_JS, encoding="utf-8").read()
     for verb in ("_get", "_post", "_put", "_patch", "_del"):
-        # 原签名：把本次实际使用的 X-Org-ID 传给 handleResp（403 自愈的判据）
         pat = re.compile(r"handleResp\(r, \(\) => " + verb + r"\([^)]*\)[^)]*(_org|X-Org-ID)")
         assert pat.search(src), f"{verb} 没有把 X-Org-ID 传给 handleResp，自愈对该方法失效"
