@@ -160,7 +160,7 @@ A refused write returns `denied`, leaves state unchanged, and appends an audit e
 
 `Publish` is the protocol primitive and remains available for engines implementing versioned publication. Terminal producers do not construct manifests or manage protocol parameters:
 
-- `produce(env, ProductionContribution)` merges the contribution onto the current manifest, fills `version`, `scope`, and `ceiling`, derives the operation token from the canonical payload, and uses the current version as `base`; a concurrent publish advances the scope and makes this attempt return `conflict` so the caller can retry from the same ready result.
+- `produce(env, ProductionContribution, base_manifest=None)` merges the contribution onto the current manifest, or onto `base_manifest` when supplied, fills `version`, `scope`, and `ceiling`, derives the operation token from the canonical payload, and uses the current version as `base` (or `base_manifest.version` when supplied); a concurrent publish advances the scope and makes this attempt return `conflict` so the caller can retry from the same ready result. A supplied `base_manifest` must match the envelope scope and the scope ceiling.
 - `upload(env, bytes, unit_key, title, visibility)` stages bytes, builds a `ProductionContribution` with a source artifact and a verified citation, and publishes through the same path.
 - Upload visibility must not exceed the scope ceiling and must not exceed what the principal may share.
 - An upload idempotency token covers unit key, content hash, visibility, title, and scope, so a retry is stable and a changed visibility is a distinct operation.
@@ -174,7 +174,7 @@ Every read uses an authenticated `Envelope` containing `principal`, `scope`, `pu
 Read gates, evaluated in order by pure rules:
 
 1. Envelope scope matches the manifest scope.
-2. Artifact visibility is within the manifest ceiling.
+2. Artifact visibility is within the manifest ceiling and the current scope ceiling.
 3. Artifact visibility is within the viewer clearance.
 4. Policy allows the read.
 5. Artifact lifecycle is `active` and the content hash is not in the active redaction set.
@@ -185,9 +185,9 @@ ACI-C operations (`ContextConsumer`):
 
 - `Resolve(Envelope)` returns `ScopeInfo`: current published version and ceiling; redaction state belongs to governance/verify and is not exposed to consumers.
 - `Read(Envelope, version, unit_key, role)` returns one artifact.
-- `Search(Envelope, version, q)` returns readable artifacts matching the query.
-- `Assemble(Envelope, version, budget)` returns at most the budget in search order; no ranking or synthesis is performed by the engine.
-- `Navigate(Envelope, version, start, max_hops)` walks explicit manifest edges through visible units for at most `min(max_hops, Capabilities.hcap)` hops; the engine clamps larger values and loads only the frontier units needed for each hop.
+- `Search(Envelope, version, q, limit)` returns readable artifacts matching the query, at most `limit`; visibility, ceiling, clearance, lifecycle, and active-redaction filters are applied inside the bounded search query rather than after truncation.
+- `Assemble(Envelope, version, budget)` returns at most the budget in search order; no ranking or synthesis is performed by the engine. A non-positive `limit` or `budget` returns no items, and negative values are invalid.
+- `Navigate(Envelope, version, start, max_hops)` walks explicit manifest edges through visible units and returns `(unit_key, hops)` pairs for every visible unit reachable within each hop bound from `0` through `max_hops`; a hidden unit is never traversed or returned, an unknown version returns an empty result, `max_hops` above `Capabilities.hcap` returns an empty result, and a negative `max_hops` is invalid. It loads only the frontier units needed for each hop.
 - `Cite(Envelope, version, unit_key, role)` returns `CitedClaim` entries (claim plus its citations) for a readable artifact.
 - `Materialize(Envelope, version, unit_key, role, content_hash)` re-checks readability and the active redaction set and returns bytes for a matching content hash.
 
@@ -266,10 +266,12 @@ Approval rules:
 - Only `pending` approvals can be approved or rejected; `pending` or `approved` can be expired.
 - An approval is effective only when `approved`, approved by a principal different from the requester, matching the action, scope, and target hash, and not consumed.
 - Successful redaction, restore, or claim restoration consumes the approval in the same transaction; an approval cannot be replayed.
-- Approval ids are globally unique. State transitions use compare-and-set.
+- Approval ids are globally unique. Reusing an existing approval id with a different requester, scope, action, or target hash is invalid; state transitions use compare-and-set.
 - Every approval action appends an audit event.
 
-Redaction records a hash in the append-only ledger and publishes a new version whose matching artifacts are marked `redacted`. The active redaction set hides the hash from every version's reads, searches, navigation, and materialization. Restoring a redaction requires a separate approval and publishes a new version that clears the active redaction while recording the restore in the ledger.
+Redaction records a hash in the append-only ledger and publishes a new version whose matching `active` artifacts are marked `redacted`; a hash that has never appeared in any published artifact of the scope is invalid and a hash already in the active redaction set is a conflict. A retired artifact keeps `retired` rather than becoming `redacted`. The active redaction set hides the hash from every version's reads, searches, navigation, and materialization. Restoring a redaction requires a separate approval and publishes a new version that clears the active redaction while recording the restore in the ledger; only `redacted` artifacts return to `active`, so a retired artifact is not revived.
+
+`SetCeiling(scope, ceiling)` changes only the scope ceiling; a ceiling below the visibility of any artifact in the current published manifest is invalid and leaves state unchanged, and existing published versions keep their manifest ceiling. Read and search visibility checks use the stricter of the manifest ceiling and the current scope ceiling. Lookups of the effective ceiling for a version therefore take the minimum of the version ceiling and the scope ceiling.
 
 `Verify(scope, version)` is read-only and reports manifest well-formedness and the active redaction set. `Audit.List(scope, limit)` returns write-attempt events for the scope; `Access.List(scope, limit)` returns read-access events for the scope. All three require review permission on the scope.
 
@@ -294,18 +296,19 @@ These constraints apply to storage and access paths, not only to tuning:
 ### Reads
 
 - `Resolve` reads one scope row.
-- `Read` is a point lookup on `(scope, version, unit_key, role)`.
-- `Search` is constrained to a scope and version and bounded by a result limit; unit-key prefix matches are checked first, then a bounded SQL candidate set from content-addressed token postings ranked by BM25, and optional term expansion over the same scope and version. It does not scan all versions or all scopes or fetch unbounded postings into the application.
+- `Read` is a point lookup on `(scope, version, unit_key, role)`; the version scope ceiling, manifest ceiling, and latest redaction state for the artifact are read in the same query.
+- `Search` is constrained to a scope and version and bounded by a result limit; unit-key prefix matches are checked first, then a bounded SQL candidate set from content-addressed token postings ranked by BM25, and optional term expansion over the same scope and version. It does not scan all versions or all scopes or fetch unbounded postings into the application. Corpus statistics and term document frequencies are cached per `(scope, version)` for a short TTL and invalidated when the scope publishes or the index changes.
 - `Assemble` is bounded by its budget and a hard upper limit.
-- `Navigate` walks edges through the `(scope, version, src)` index for at most the bounded hops, loading only visible unit endpoints.
+- `Navigate` walks edges through the `(scope, version, src)` index for at most `max_hops` hops, returning an empty result before walking when `max_hops` exceeds `Capabilities.hcap`, and loading only visible unit endpoints.
 - `Cite` loads the claims and citations needed for the requested unit.
-- Active redaction lookup is one query over the redaction ledger, not a scan of all history.
+- Active redaction lookup is one query over the redaction ledger, not a scan of all history; the active set is cached per scope for a short TTL and invalidated by redaction commits.
 - A read does not load the whole scope, all versions, or the whole manifest.
 - Read paths do not call the LLM or upstream source APIs.
 
 ### Writes
 
 - `Publish` touches only rows for the new version and one scope-pointer update.
+- Read access events are buffered and written in batches; the buffer flushes on threshold, interval, access-list reads, and maintenance, and a failed append never fails the read.
 - Artifact rows store only the content hash; content is deduplicated by hash in the content store and blob store.
 - Existing unchanged content does not rewrite blobs.
 - The publish transaction uses row-level compare-and-set and unique constraints; no process-wide global lock and no distributed lock participate.
@@ -336,6 +339,12 @@ These constraints apply to storage and access paths, not only to tuning:
 | Idempotent replay with same hash | original version returned |
 | Reused idempotency key with different hash | `invalid` |
 | Scope absent or principal cannot access repository | not found / forbidden at the transport boundary without leaking artifact existence |
+| `Navigate` with `max_hops` above `Capabilities.hcap` or an unknown version | empty result; state unchanged |
+| `Navigate` with negative `max_hops` | invalid (engine `Invalid`; HTTP query validation returns 422); state unchanged |
+| `SetCeiling` below the visibility of an artifact in the current published manifest | invalid (`400 CONTEXT_INVALID`); state unchanged |
+| `Redact` of a hash never published in any version of the scope | `invalid` (`400 CONTEXT_INVALID`); state unchanged |
+| `Redact` of a hash already in the active redaction set | `conflict` (`409 CONTEXT_CONFLICT`); state unchanged |
+| `RequestApproval` reusing an existing approval id with a different requester, scope, action, or target hash | `invalid` (`400 CONTEXT_INVALID`); state unchanged |
 | Unsupported ACI version | `400 UNSUPPORTED_ACI_VERSION` with `supported_versions` |
 | Extractor or upstream failure | bounded retry with backoff; published versions unchanged |
 | Context unavailable to a running task | agent continues without context; no task failure |

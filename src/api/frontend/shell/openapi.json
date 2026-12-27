@@ -29985,34 +29985,12 @@
         ],
         "summary": "Context engine capabilities",
         "operationId": "context_capabilities",
-        "parameters": [
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
-          }
-        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
               }
             }
           }
@@ -30038,27 +30016,15 @@
         ],
         "summary": "Resolve current published context version",
         "operationId": "context_resolve",
-        "parameters": [
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/ResolveBody"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -30101,27 +30067,15 @@
         ],
         "summary": "Set the scope visibility ceiling",
         "operationId": "context_ceiling_set",
-        "parameters": [
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/CeilingBody"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -30227,16 +30181,6 @@
               "default": "team",
               "title": "Clearance"
             }
-          },
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
           }
         ],
         "responses": {
@@ -30322,6 +30266,7 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "minimum": 0,
               "default": 20,
               "title": "Limit"
             }
@@ -30344,16 +30289,6 @@
               "type": "string",
               "default": "team",
               "title": "Clearance"
-            }
-          },
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
             }
           }
         ],
@@ -30430,6 +30365,7 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "minimum": 0,
               "default": 8,
               "title": "Budget"
             }
@@ -30452,16 +30388,6 @@
               "type": "string",
               "default": "team",
               "title": "Clearance"
-            }
-          },
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
             }
           }
         ],
@@ -30547,6 +30473,7 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "minimum": 0,
               "default": 1,
               "title": "Max Hops"
             }
@@ -30569,16 +30496,6 @@
               "type": "string",
               "default": "team",
               "title": "Clearance"
-            }
-          },
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
             }
           }
         ],
@@ -30685,16 +30602,6 @@
               "type": "string",
               "default": "team",
               "title": "Clearance"
-            }
-          },
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
             }
           }
         ],
@@ -30811,16 +30718,6 @@
               "default": "team",
               "title": "Clearance"
             }
-          },
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
           }
         ],
         "responses": {
@@ -30903,16 +30800,6 @@
               "default": "team",
               "title": "Clearance"
             }
-          },
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
           }
         ],
         "responses": {
@@ -30956,27 +30843,15 @@
         ],
         "summary": "Stage content-addressed bytes",
         "operationId": "context_stage",
-        "parameters": [
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/StageBody"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -31019,27 +30894,15 @@
         ],
         "summary": "Upload a document into context",
         "operationId": "context_upload",
-        "parameters": [
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/UploadBody"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -31082,27 +30945,15 @@
         ],
         "summary": "Publish a manifest (versioned write exit)",
         "operationId": "context_publish",
-        "parameters": [
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/PublishBody"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -31145,27 +30996,15 @@
         ],
         "summary": "Retire a context unit",
         "operationId": "context_retire",
-        "parameters": [
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/RetireBody"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -31208,27 +31047,15 @@
         ],
         "summary": "Redact a content hash across versions",
         "operationId": "context_redact",
-        "parameters": [
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/RedactBody"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -31271,27 +31098,15 @@
         ],
         "summary": "Restore a redacted content hash",
         "operationId": "context_restore_redaction",
-        "parameters": [
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/RestoreBody"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -31334,27 +31149,15 @@
         ],
         "summary": "Transition a claim state",
         "operationId": "context_claim_state",
-        "parameters": [
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/ClaimStateBody"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -31397,27 +31200,15 @@
         ],
         "summary": "Request an approval",
         "operationId": "context_approval_request",
-        "parameters": [
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/ApprovalBody"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -31460,27 +31251,15 @@
         ],
         "summary": "Approve an approval",
         "operationId": "context_approval_approve",
-        "parameters": [
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/ApprovalBody"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -31523,27 +31302,15 @@
         ],
         "summary": "Reject an approval",
         "operationId": "context_approval_reject",
-        "parameters": [
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/ApprovalBody"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -31586,27 +31353,15 @@
         ],
         "summary": "Expire an approval",
         "operationId": "context_approval_expire",
-        "parameters": [
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/ApprovalBody"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -31687,16 +31442,6 @@
               "type": "string",
               "default": "team",
               "title": "Clearance"
-            }
-          },
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
             }
           }
         ],
@@ -31780,16 +31525,6 @@
               "default": "team",
               "title": "Clearance"
             }
-          },
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
           }
         ],
         "responses": {
@@ -31870,16 +31605,6 @@
               "type": "string",
               "default": "team",
               "title": "Clearance"
-            }
-          },
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
             }
           }
         ],
@@ -42801,6 +42526,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -42815,6 +42541,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -42829,6 +42556,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -42848,6 +42576,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -42892,6 +42621,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -42926,6 +42656,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -42956,6 +42687,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -42970,6 +42702,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -43030,6 +42763,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -43111,6 +42845,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -43125,6 +42860,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -52896,6 +52632,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "fe322e5c17",
-  "x-generated-at": "2026-12-26T10:00:03.069480+00:00"
+  "x-source-commit": "e5348c985f",
+  "x-generated-at": "2026-12-26T19:52:53.216066+00:00"
 }

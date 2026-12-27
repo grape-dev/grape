@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 542,
-  "min_endpoint_count": 487,
+  "endpoint_count": 548,
+  "min_endpoint_count": 493,
   "groups": [
     "a2a",
     "agents",
@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "absorb dev round 11: merge origin/dev into feat/weekly-mys-1221d-to-dev",
-  "source_commit": "b6c4798a6f"
+  "change_reason": "context: standard navigate, ceiling, redaction and visibility fixes",
+  "source_commit": "e5348c985f"
 }

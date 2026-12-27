@@ -343,6 +343,9 @@ def _attach_request_log(app: FastAPI) -> None:
             status = response.status_code
             relay_disabled = _is_relay_disabled_503(status, response.headers)
             response.headers["X-Request-ID"] = rid
+            if path.startswith("/api/context/"):
+                from src.domains.context.aci import ACI_VERSION
+                response.headers["X-ACI-Version"] = ACI_VERSION
             return response
         except Exception:
             raise
