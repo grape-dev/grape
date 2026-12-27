@@ -4686,8 +4686,6 @@ _TASK_SIDE_QUERIES: dict[str, str] = {
     "runtime_credential_display_names": (
         "SELECT id, COALESCE(NULLIF(device_name,''), name, '') FROM runtime_credentials "
         "WHERE id IN ({ph})"),
-    # Issue #6485：engine_id 归属行在 agent_runtimes（runtime_id 空间），
-    # 引擎名 = agent_runtimes.name（引擎类型名，与 descriptors 注册键一致）。
     "runtime_engine_names": "SELECT id, name FROM agent_runtimes WHERE id IN ({ph})",
 }
 
@@ -4730,16 +4728,14 @@ def runtime_credential_display_names(ids, chunk: int = _ISSUE_ID_CHUNK) -> list[
     return _task_side_in_rows("runtime_credential_display_names", ids, chunk)
 
 
-
-
 def runtime_engine_names(ids, chunk: int = _ISSUE_ID_CHUNK) -> list[tuple]:
-    """按 runtime id 批量取 `(id, 引擎名)`；引擎名 = `agent_runtimes.name`（引擎类型名）。
-
-    Issue #6485：obs_llm_usage.engine_id 是 agent_tasks.runtime_id（agent_runtimes.id），
-    引擎名反查必须落在本表；行不存在 → 该 id 无行（调用方补空）。分块与去重口径同
-    `task_issue_id_rows`，无排序。
-    """
-    return _task_side_in_rows("runtime_engine_names", ids, chunk)
+    from src.domains.runtime.engine.instances import canonical_engine_exact
+    rows = _task_side_in_rows("runtime_engine_names", ids, chunk)
+    out: list[tuple] = []
+    for rid, name in rows:
+        raw = str(name or "")
+        out.append((rid, canonical_engine_exact(raw) or raw))
+    return out
 
 _PIPELINE_STATUS_QUERIES: dict[str, str] = {
     "pipeline_issue_stage_status": (
