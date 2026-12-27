@@ -82,7 +82,8 @@ GRAFANA_HEALTH_TIMEOUT=30 bash deploy/grafana/probe.sh
 ## 告警规则
 
 `alerts/alerts-grape-sre.json` 与 `alerts/alerts-grape-logstream.json`（Issue #6680 应用日志断流）是 Grafana 统一告警规则的导出（rule group `grape-sre`，label `severity`/`team`）。
-`import-dashboards.sh` 按 `(folder, title)` 幂等 upsert：缺的建、有的改。
+`import-dashboards.sh` 按 `(folder, title)` 幂等 upsert：缺的建、有的改；默认还会回收目标 folder 内仓库
+`alerts/*.json` 已不含的规则，使部署机与仓库口径一致（见下「告警规则对齐与迁移」）。
 
 这里原则上**只放 `deploy/alerts.yml` 没覆盖的规则**，避免同一指标出现两套阈值。
 Issue #6686 起允许两类例外，都登记退出条件：
@@ -93,9 +94,12 @@ Issue #6686 起允许两类例外，都登记退出条件：
 
 | 规则 | 条件 | 持续 | 级别 | 为什么放这里 |
 |---|---|---|---|---|
-| 业务进程不可达 | `min by (job,host)(up{job=~"grape-.+-(mgmt\|event\|worker\|insight)"}) < 1` | 1m | P1 | `alerts.yml` 只看业务指标，不看进程/scrape 存活 |
-| 节点指标抓取掉线 | `min by (host)(up{job=~"grape-.+-node"}) < 1` | 2m | P2 | 同上，主机层盲区 |
+| 业务进程死亡 | `increase(grape_unit_nrestarts_total{role=~"mgmt\|event\|worker\|insight"}[5m]) > 0` | 1m | P1 | 判据换轨（Issue #4567）：scrape `up` 只证明抓取成败，不证明进程存活；真实死亡以 systemd NRestarts 佐证。指标由 `deploy/systemd/grape-worker-watchdog.sh` 按 textfile 写出（`systemctl show -p NRestarts`），经 node_exporter 采集，与业务 `/metrics` 抓取路径解耦——整机抖动不改变该计数，进程被 kill/OOM 后 systemd 拉起时 +1。规则保留序列自带的 `role`/`unit`/`host` 标签，summary 含角色与进程单元；不改写 scrape 侧 `job` 标签语义（`job` 仍标识抓取任务，角色由 `role` 表达） |
+| 指标抓取失败 | `min by (host)(up{job=~"grape-.+-(mgmt\|event\|worker\|insight)"}) < 1` **且** `and on(host) (min by (host)(up{job=~"grape-.+-node"}) == 1)` | 3m | P2 | 原「业务进程不可达」P1 的 scrape 判据降级（Issue #4567 档 A/B）：`and on(host)` 主机健康门控把整机失联/抖动的主因交给「节点指标抓取掉线」单条上报，业务角色不再各报一次；`min by (host)` 同机多角色共因合并单条；for 3m 与节点规则同时长。抓取失败≠进程死亡，#4529 型 metrics 端口堵死（进程活着）由本条 P2 承接 |
+| 节点指标抓取掉线 | `min by (host)(up{job=~"grape-.+-node"}) < 1` | 3m | P2 | 主机层盲区；for 由 2m 拉齐 3m，消除 provisioning 与生产 180s 口径漂移（Issue #4567 档 C） |
 | 入口 5xx 超阈值（排除 RUM 反代） | 排除 `/faro/collect` 与 `/api/faro/collect` 后 5xx 比例 ≥ 0.5% | 5m | P1 | 阈值与 `alerts.yml` 的 `GrapeHTTPErrorRateWarning`（0.5%）一致；差别只在于排除 RUM 反代双前缀（见下） |
+| 内存使用率超阈值（92%·15m 慢通道） | `max by (host)(1 - node_memory_MemAvailable_bytes{job=~"grape-.+-node"} / node_memory_MemTotal_bytes{job=~"grape-.+-node"}) > 0.92` | 15m | P2 | 生产 `grape-p2-mem` 口径入库（Issue #4567：规则不再只存 Grafana DB） |
+| 内存可用不足（1G·3m 快速通道） | `min by (host)(node_memory_MemAvailable_bytes{job=~"grape-.+-node"}) < 1073741824` | 3m | P2 | 档 C 快速通道：92%·15m 够不到「数分钟打满→回收→再打满」的锯齿曲线（实测 MemAvailable 最低 0.07G 而慢通道恒 Normal）；`MemAvailable < 1G` 持续 3 分钟即报，按因果序先于业务侧症状（抓取超时/OOM 重启）出现。1G 绝对值按 MemTotal≈15G 规格校准，其它规格主机由百分比慢通道兜底 |
 | 前端加载看门狗多会话聚合 | `grape-web` 的 `boot-watchdog` 且 `boot_state=app_boot` 事件排除无头/自动化 UA（`browser_name` 含 headless/bot 等 token）后，10m 窗口内 ≥3 个不同 `session_id` | 5m | P2 | 替代仓外规则源 `grape-stall.yaml` 的「单条事件 `for:0s` 即时派单」旧判据（24h 88 次派单噪音）；单会话单条事件恒 Normal 不派单；`for:5m` < 窗口 10m，避免旧日志滑出窗口后永不触发 |
 
 「前端加载看门狗多会话聚合」的规则源是仓外的 `grape-stall.yaml`（运维侧 provisioning 目录，未随仓库入库）；
@@ -104,6 +108,23 @@ Issue #6686 起允许两类例外，都登记退出条件：
 | `GrapeWorkerTmpUsageHigh` | `max by (host)(grape_node_tmp_used_ratio) > 0.85` | 10m | warning | 兜底（Issue #6686）：15 台 worker /tmp >85% 曾完全无告警（`alerts.yml` 未进生产 `rule_files`）。0.85 是 0.8/0.9 两档之间的兜底档；退出条件：`alerts.yml` 进入生产加载路径后删除本条 |
 | `GrapeAlertRuleSetIncomplete` | `sum(prometheus_rule_group_rules{rule_group=~"grape-(business\|gateway)"}) or vector(0) < 1` | 10m | warning | 元告警（Issue #6686）：`alerts.yml` 的两个规则组未被 Prometheus 加载（或自监控抓取缺失、无法证明已加载）时 firing，见下「必载 alertname 自检」 |
 | 应用日志断流 | beta/prod × 四服务的 Loki `absent_over_time(...[10m])` 并集，无序列=OK | 2m | P2 | 本行 `execErrState=Alerting` 为有意设计（Loki 查询失败不得读作健康），与同表其余规则的 execErrState=OK 相反；网关不纳入（有独立指标，取舍见 `deploy/README.md`）；触发/恢复验证见 `deploy/README.md`「日志采集链路与 Loki 自检」 |
+
+### 告警规则对齐与迁移（Issue #4567）
+
+`import-dashboards.sh` 以仓库 `alerts/*.json` 的规则标题清单为准：默认先按 `(folder, title)` upsert 全部规则，再删除目标 folder（`GRAFANA_FOLDER`，默认 `Grape`）内不在清单中的规则；其它 folder 不碰。任一 `alerts/*.json` 同步失败、目标 folder 未解析、规则列表 GET 失败或返回非数组时，跳过下线并非 0 退出（fail-closed：新规则没建好不删旧 P1，规则集合无法证明就拒绝删除）。`--check` 只报告将下线的标题，不删除；`--no-prune-alerts` 显式保留目标 folder 内手工临时规则（不执行下线）。
+
+判据换轨后，生产 Grafana 里 DB 直存的旧标题（「业务进程不可达」P1、旧版 `grape-p2-mem`）会与新规则新旧双报，按下面顺序迁移：
+
+```bash
+# 先只查不删：核对将下线的标题
+GRAFANA_URL=http://<grafana-host>:3000 bash deploy/grafana/import-dashboards.sh --check
+# 确认无误后执行同步 + 回收（默认）
+GRAFANA_URL=http://<grafana-host>:3000 bash deploy/grafana/import-dashboards.sh
+# 需要保留手工临时规则时
+GRAFANA_URL=http://<grafana-host>:3000 bash deploy/grafana/import-dashboards.sh --no-prune-alerts
+```
+
+「业务进程死亡」依赖 textfile 指标链路：watchdog 每个探活周期写 `grape_unit_nrestarts_total{unit,role}`（四角色单元默认 `grape@{mgmt,event,worker,insight}.service`，可用 `GRAPE_WATCHDOG_NRESTARTS_UNITS` 覆写；worker 既有 `grape_worker_unit_nrestarts_total` 保留），SRE 需把该 textfile 目录挂进 node_exporter 采集（与 #4438 的 `watchdog.prom` 同一条链路）。`systemctl show` 瞬态失败/空值时沿用上一有效值（缓存 `$STATE_DIR/nrestarts.<unit>`），无历史则本轮不输出该样本，不写 0。所有 `systemctl show` 调用受 `GRAPE_WATCHDOG_SYSTEMCTL_TIMEOUT`（默认 3s）保护。分机部署时 watchdog 只覆盖本机存在的单元，未部署单元报 0 或无样本，不产生误报；`up{job=~"grape-.+-node"}` 的门控/节点规则与四角色业务 job 命名（`grape-.+-(mgmt|event|worker|insight)`）为既有约定。
 
 任务卡死、任务队列积压、任务失败率、DB 连接池使用率、DB 中断连接这五条已经在 `deploy/alerts.yml` 里，
 **不要在这里复制一份**（同一指标两套阈值必然漂移）。`alerts.yml` 没被加载的环境，按它的头部注释启用：
@@ -171,7 +192,7 @@ bash deploy/grafana/import-dashboards.sh
 规则归属的 folder 由 `GRAFANA_FOLDER`（默认 `Grape`）决定，**导入不会回写 repo 里的 JSON**——
 仓库文件始终是「与环境无关的源」，环境差异只体现在运行时的映射参数上。
 
-`--check` 覆盖看板与规则两侧（只报存在/缺失，不比对内容），并做必载 alertname 清单自检
+`--check` 覆盖看板与规则两侧（只报存在/缺失，不比对内容；默认下线会报告目标 folder 内将回收的退役规则，但不删除），并做必载 alertname 清单自检
 （Prometheus∪Grafana 并集对 `expected-alertnames.txt`、Loki ruler 对
 `expected-loki-alertnames.txt` 分别求差；缺失或任一 API 不可达均非 0，Loki 地址用
 `LOKI_URL`/`LOKI_ORG_ID` 覆盖）；任何一项导入失败，脚本以非 0 退出，

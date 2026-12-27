@@ -30,6 +30,11 @@
 #       不再与 restarts_total 相加（相加会重复计看门狗那部分）。
 #     grape_watchdog_probe_timestamp_seconds{unit=…}
 #       每个探活周期写入的存活心跳（看门狗 hang 但未 exit 时可观测）
+#     grape_unit_nrestarts_total{unit=…,role=…}
+#       四角色单元（grape@{mgmt,event,worker,insight}.service）的 systemd NRestarts，
+#       Issue #4567「业务进程死亡」P1 判据源，独立于业务 /metrics scrape。
+#       systemctl 瞬态失败时沿用 $STATE_DIR/nrestarts.<unit> 的上一有效值，
+#       无历史则不输出该样本，绝不写 0（避免 3→0→3 被 increase() 误判为重启）。
 #
 # 状态目录 fail-closed（QA 复审 Required）：启动即探测 $STATE_DIR / PROM 目录可写，
 # 不可写直接 `exit 1`（unit Restart=on-failure 会拉起并经 journal 暴露）；运行期
@@ -58,6 +63,9 @@
 #   GRAPE_WATCHDOG_GIVEUP_LOG_INTERVAL 熔断态重复日志间隔秒（默认 300）
 #   GRAPE_WATCHDOG_STATE_DIR       状态目录（默认 /var/lib/grape/watchdog）
 #   GRAPE_WATCHDOG_LOG_FILE        追加日志文件（默认空 = 仅 journal）
+#   GRAPE_WATCHDOG_NRESTARTS_UNITS 导出 NRestarts 的单元清单（空格分隔；默认四角色
+#                                 grape@{mgmt,event,worker,insight}.service）
+#   GRAPE_WATCHDOG_SYSTEMCTL_TIMEOUT 单次 systemctl show 超时秒（默认 3）
 #
 # 测试：tests/deploy/test_issue_4438_worker_watchdog.py 以 PATH shim 假体驱动本脚本
 # 的 cycle() 状态机；main_loop 以 BASH_SOURCE 守卫，支持 source 复用。
@@ -75,6 +83,7 @@ PING_PATH="${GRAPE_WATCHDOG_PING_PATH:-/api/ping}"
 PROBE_INTERVAL="$(num_or "${GRAPE_WATCHDOG_INTERVAL:-20}" 20)"
 TCP_TIMEOUT="$(num_or "${GRAPE_WATCHDOG_TCP_TIMEOUT:-3}" 3)"
 HTTP_TIMEOUT="$(num_or "${GRAPE_WATCHDOG_HTTP_TIMEOUT:-5}" 5)"
+SYSTEMCTL_TIMEOUT="$(num_or "${GRAPE_WATCHDOG_SYSTEMCTL_TIMEOUT:-3}" 3)"
 THRESHOLD="$(num_or "${GRAPE_WATCHDOG_THRESHOLD:-3}" 3)"
 SHARED_EVAL_AT=$(( THRESHOLD - 1 )); [ "$SHARED_EVAL_AT" -lt 1 ] && SHARED_EVAL_AT=1 || true
 GRACE="$(num_or "${GRAPE_WATCHDOG_GRACE:-90}" 90)"
@@ -89,6 +98,7 @@ DB_PROBE_TIMEOUT="$(num_or "${GRAPE_WATCHDOG_DB_PROBE_TIMEOUT:-5}" 5)"
 STATE_DIR="${GRAPE_WATCHDOG_STATE_DIR:-/var/lib/grape/watchdog}"
 PROM_FILE="${GRAPE_WATCHDOG_PROM_FILE:-$STATE_DIR/watchdog.prom}"
 LOG_FILE="${GRAPE_WATCHDOG_LOG_FILE:-}"
+NRESTARTS_UNITS="${GRAPE_WATCHDOG_NRESTARTS_UNITS:-grape@mgmt.service grape@event.service grape@worker.service grape@insight.service}"
 
 CNT_FILE="$STATE_DIR/fail_count"
 ROUNDS_FILE="$STATE_DIR/rounds"
@@ -115,10 +125,27 @@ read_num() { # read_num <file>：读正整数，缺文件/非法回落 0
     case "$v" in '' | *[!0-9]*) echo 0 ;; *) echo "$v" ;; esac
 }
 
-read_unit_nrestarts() { # systemd 累计重启次数（含看门狗发起 + Restart=always 自愈）
-    local n
-    n="$(systemctl show "$UNIT" -p NRestarts --value 2>/dev/null | head -n1)"
-    case "$n" in '' | *[!0-9]*) echo 0 ;; *) echo "$n" ;; esac
+NRESTARTS_VALUE=""
+
+read_unit_nrestarts() {
+    local unit="${1:-$UNIT}" cache="$STATE_DIR/nrestarts.${1:-$UNIT}" n
+    n="$(timeout "$SYSTEMCTL_TIMEOUT" systemctl show "$unit" -p NRestarts --value 2>/dev/null | head -n1)"
+    case "$n" in
+        '' | *[!0-9]*) ;;
+        *)
+            write_num "$cache" "$n"
+            NRESTARTS_VALUE="$n"
+            return 0
+            ;;
+    esac
+    n="$(cat -- "$cache" 2>/dev/null || true)"
+    case "$n" in
+        '' | *[!0-9]*) return 1 ;;
+        *)
+            NRESTARTS_VALUE="$n"
+            return 0
+            ;;
+    esac
 }
 
 write_num() { # write_num <file> <value>：state 不可写 → fail-closed（旧版 fail-open）
@@ -191,7 +218,7 @@ ensure_state_dir() { # 启动期可写探测：不可写直接失败，避免「
 }
 
 write_prom() { # 导出 textfile 指标（原子替换）；每轮 cycle 调用以刷新心跳/NRestarts
-    local tmp="$PROM_FILE.tmp" r s n
+    local tmp="$PROM_FILE.tmp" r s n u role worker_valid=0 worker_nrestarts=""
     if ! {
         echo "# HELP restarts_total Worker restarts issued by grape-worker-watchdog (Issue #4438)"
         echo "# TYPE restarts_total counter"
@@ -215,10 +242,29 @@ write_prom() { # 导出 textfile 指标（原子替换）；每轮 cycle 调用�
         echo "grape_watchdog_giveup_total{unit=\"$UNIT\"} $(read_num "$GIVEUPS_FILE")"
         echo "# HELP grape_worker_unit_nrestarts_total systemd NRestarts for the worker unit (watchdog + self-healing restarts, Issue #4438)"
         echo "# TYPE grape_worker_unit_nrestarts_total counter"
-        echo "grape_worker_unit_nrestarts_total{unit=\"$UNIT\"} $(read_unit_nrestarts)"
+        if read_unit_nrestarts "$UNIT"; then
+            worker_valid=1
+            worker_nrestarts="$NRESTARTS_VALUE"
+            echo "grape_worker_unit_nrestarts_total{unit=\"$UNIT\"} $worker_nrestarts"
+        fi
         echo "# HELP grape_watchdog_probe_timestamp_seconds Last watchdog probe-cycle timestamp (liveness heartbeat, Issue #4438)"
         echo "# TYPE grape_watchdog_probe_timestamp_seconds gauge"
         echo "grape_watchdog_probe_timestamp_seconds{unit=\"$UNIT\"} $(date +%s)"
+        echo "# HELP grape_unit_nrestarts_total systemd NRestarts per grape role unit (four-role process-death probe, Issue #4567)"
+        echo "# TYPE grape_unit_nrestarts_total counter"
+        for u in $NRESTARTS_UNITS; do
+            role="${u#grape@}"
+            role="${role%.service}"
+            if [ "$u" = "$UNIT" ]; then
+                if [ "$worker_valid" = "1" ]; then
+                    echo "grape_unit_nrestarts_total{unit=\"$u\",role=\"$role\"} $worker_nrestarts"
+                fi
+                continue
+            fi
+            if read_unit_nrestarts "$u"; then
+                echo "grape_unit_nrestarts_total{unit=\"$u\",role=\"$role\"} $NRESTARTS_VALUE"
+            fi
+        done
     } >"$tmp" 2>/dev/null; then
         log ERROR "failed to write metrics textfile $tmp - metrics may be missing (Issue #4438)"
         return 1
@@ -294,7 +340,7 @@ wait_ready() { # 重启后轮询 /api/ping 直到 200（最长 READY_TIMEOUT 秒
 
 grace_ref() { # grace 基准：单元最近一次进入 active 的时间与 last_restart_ts 取较新者
     local unit_ts=""
-    unit_ts="$(systemctl show "$UNIT" -p ActiveEnterTimestamp --value 2>/dev/null | head -n1)"
+    unit_ts="$(timeout "$SYSTEMCTL_TIMEOUT" systemctl show "$UNIT" -p ActiveEnterTimestamp --value 2>/dev/null | head -n1)"
     if [ -n "$unit_ts" ] && [ "$unit_ts" != "0" ]; then
         unit_ts="$(date -d "$unit_ts" +%s 2>/dev/null)" || unit_ts=""
     else
