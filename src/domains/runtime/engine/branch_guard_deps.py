@@ -12,6 +12,7 @@ WINDOWSAPPS_PATH_RE = re.compile(r"windowsapps", re.IGNORECASE)
 INTERPRETER_PROBE_TIMEOUT_ENV = "GRAPE_INTERPRETER_PROBE_TIMEOUT_SECONDS"
 LOCK_PROBE_TTL_ENV = "GRAPE_LOCK_PROBE_TTL_SECONDS"
 GUARD_DEP_UNAVAILABLE_REASON = "guard_dependency_unavailable"
+GUARD_TABLE_NAMES = ("distributed_locks", "branch_guard_state")
 
 
 def _debug(debug, message: str) -> None:
@@ -166,19 +167,50 @@ def distributed_locks_queryable(debug=None) -> bool:
     return True
 
 
-def probe_distributed_locks_table(c) -> bool:
+def _missing_guard_tables_on_conn(c) -> list:
     from src.kernel.session_manager import _is_mysql_backend
     if _is_mysql_backend():
-        row = c.execute(
-            "SELECT 1 FROM information_schema.tables "
-            "WHERE table_schema=DATABASE() AND table_name='distributed_locks'"
-        ).fetchone()
+        rows = c.execute(
+            "SELECT table_name FROM information_schema.tables "
+            "WHERE table_schema=DATABASE() AND table_name IN "
+            "('distributed_locks','branch_guard_state')"
+        ).fetchall()
     else:
-        row = c.execute(
-            "SELECT name FROM sqlite_master "
-            "WHERE type='table' AND name='distributed_locks'"
-        ).fetchone()
-    return bool(row)
+        rows = c.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+            "('distributed_locks','branch_guard_state')"
+        ).fetchall()
+    found = {str(r[0]).lower() for r in rows if r and r[0] is not None}
+    return [name for name in GUARD_TABLE_NAMES if name not in found]
+
+
+def probe_distributed_locks_table(c) -> bool:
+    return not _missing_guard_tables_on_conn(c)
+
+
+def _missing_schema_error(exc) -> bool:
+    try:
+        from src.kernel.db_errors import missing_schema
+        return bool(missing_schema(exc))
+    except Exception:
+        return "no such table" in str(exc or "").lower()
+
+
+def missing_guard_tables(debug=None) -> list:
+    try:
+        from src.kernel import session_manager as _sm
+        with _sm.db_lock:
+            return _missing_guard_tables_on_conn(_sm.db.cursor())
+    except Exception as e:
+        if _missing_schema_error(e):
+            _debug(debug,
+                   f"branch guard local guard tables missing "
+                   f"({e.__class__.__name__}: {e})")
+            return list(GUARD_TABLE_NAMES)
+        _debug(debug,
+               f"branch guard local guard tables probe failed non-schema "
+               f"({e.__class__.__name__}: {e})")
+        return []
 
 
 def distributed_locks_table_missing(is_missing_schema, debug=None) -> bool:
@@ -259,7 +291,8 @@ def guard_port_binding_status(debug=None) -> dict:
 def precheck_guard_deps(missing_deps_fn, queryable_fn, port_status_fn) -> dict:
     missing_modules = list(missing_deps_fn() or [])
     problems = list(missing_modules)
-    if not (queryable_fn() if callable(queryable_fn) else queryable_fn):
+    queryable = queryable_fn() if callable(queryable_fn) else queryable_fn
+    if not queryable or missing_guard_tables():
         problems.append("distributed_locks")
     status = port_status_fn()
     missing_ports = list(status.get("missing_ports") or [])
