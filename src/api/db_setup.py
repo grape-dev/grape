@@ -630,8 +630,6 @@ _NEW_TABLES.extend([
     ("grape_t_obs_runtime_credential_tombstones", _OBS_RUNTIME_CREDENTIAL_TOMBSTONES_DDL),
 ])
 
-# 埋点收数表（grape-track）：8 张（7 张业务表 + 1 张域内审计表），全部归属 insight 域
-# 表名/主键口径见 src/domains/insight/track/ddl.py（A6 grape_t_ 前缀 + A12 UUID 主键）
 _NEW_TABLES.extend(OBS_TRACK_DDL_LIST)
 
 from src.domains.mgmt.schema_ddl import _CONTEXT_DDL, _CONTEXT_INDEXES  # noqa: E402

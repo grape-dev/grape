@@ -1303,9 +1303,6 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
     visible_runtimes = []
     archived_total = 0
     for rt in cached:
-        # Issue #3167：_org_key 统一归一（哨兵族 ''/'0'/'None'/0/None 一律折叠 ''），
-        # 不归一时个人组织视图把 '0' 当「别的组织」跳过 → 沙箱云引擎全部不可见
-        # （aw11 E-02 实测：个人组织视图下 13-18 行全被 org 过滤吃掉）。
         _cred_early = cred_map.get(rt.get("credential_id") or 0) or {}
         if not _org_visible(rt.get("org_id"), _cred_early.get("scope") or "",
                             _cred_early.get("owner_name") or ""):
@@ -1557,7 +1554,7 @@ def get_agent_runtimes(user: dict = Depends(require_org_member_or_platform_admin
                 "dedupe_scope": "display_only", "display_only": True,
                 "archive_policy": archive_policy, "archived_total": archived_total,
                 "needs_reissue": needs_reissue}
-    _attach_engine_models(visible_runtimes)  # Issue #865：附加配置模型/最近使用模型
+    _attach_engine_models(visible_runtimes)
     return {"runtimes": visible_runtimes, "devices": devices, "total": total_runtimes,
             "avail_scopes": _avail_scopes, "avail_types": _avail_types,
             "avail_scenes": _avail_scenes, "avail_tags": _avail_tags,
@@ -2997,7 +2994,6 @@ def _revoke_runtime_credential_impl(cid: int, *, confirm: bool = False, user: di
             _revoke_tb_snap = _rt.runtime_credential_revoke_snapshot(cid)
         except Exception as _tbf_e:
             log.warning(f"revoke {cid}: tombstone snapshot fields unreadable: {_tbf_e}")
-        # [沙箱迁移 i7] cred_type 归运行域：具名查询取凭据形态（沙箱 409 门禁/吊销文案用）
         _cred_type = "worker"
         try:
             _ct_row = _rt.read_one_any("runtime_credential_type_by_id", (cid,))
@@ -3079,10 +3075,6 @@ def _revoke_runtime_credential_impl(cid: int, *, confirm: bool = False, user: di
                 log.info(f"revoke {cid}: credential tombstone recorded")
         except Exception as _tb_e:
             log.warning(f"revoke {cid}: tombstone write failed (non-blocking): {_tb_e}")
-    # 沙箱链级联（模板/绑定/Provider 删除 + 沙箱记录置 orphaned + 孤儿兜底）连同 relay Key
-    # 回收（devbox urlopen 外呼）——必须在 db_lock 之外执行，否则吊销链持锁跨网络 IO。
-    # prov/templates/binding 删除与台账 orphaned 仍是本地 DB；relay 回收读 extra_config
-    # 在删除之前（行仍在）。
     _sb_cleanup = _sb_revoke_cleanup(cid, _row_owner_name)
     log.info(f"revoke {cid} sandbox cleanup: {_sb_cleanup}")
     return {"message": f"凭据 {cid} 已吊销并删除", **({"cred_type": _sb_cleanup["cred_type"]} if _sb_cleanup.get("cred_type") else {}), **({"relay_key_cleanup": _sb_cleanup["relay_key_cleanup"]} if _sb_cleanup.get("relay_key_cleanup") else {})}

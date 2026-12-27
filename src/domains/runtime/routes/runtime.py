@@ -610,8 +610,6 @@ def _reject_credential(request: Request, ip: str, token: str, row, hash8: str,
         log.debug(f"runtime credential reject diagnostics unavailable: {_ie}")
     fields = _credential_reject_fields(request, token, hash8, row, diag_override,
                                        token_hash=token_hash, tombstone=_tombstone)
-    # 预算摘要的凭据维度同样只用不可逆指纹（#860 / Issue #3751 验收）：
-    # 明文前缀即使只有 10 字符也是凭据材料，429/封禁摘要不得重新落一份。
     outcome = auth_failure_gate.record_failure(ip, fp, request.url.path)
     if outcome.log_line:
         log.warning(outcome.log_line + fields)

@@ -2590,8 +2590,6 @@ async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed,
                         _whoami_401_streak += 1
                         log.warning(f"[whoami] auth failure streak={_whoami_401_streak}: {_we}")
                         if _whoami_401_streak >= 5:
-                            # 先落终态再退役：重启后由启动闸门零 HTTP 拦下；unit 退场
-                            # （disable --now）挡住 systemd 的 Restart + 开机 wants 软链。
                             _retire_and_exit("credential revoked (whoami 401/403 x5), retiring",
                                              "401/403 on whoami x5", "whoami 401/403 x5")
                     except Exception as _we:
@@ -2617,8 +2615,6 @@ async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed,
                         f"{getattr(_we_sig, 'credential_id', 0)}), retiring",
                         "revoked-deleted signal on refresh",
                         "refresh 401 revoked-deleted signal")
-                # [401 自杀修复] 凭据吊销: 每轮 refresh 直接计数(不占 5 周期 whoami 位),
-                # N=10 与 spec §6.3 心跳口径一致(~150s 判定)
                 _whoami_401_streak += 1
                 log.warning(f"[refresh] credential revoked streak={_whoami_401_streak}")
                 if _whoami_401_streak >= 5:
