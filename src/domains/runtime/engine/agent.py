@@ -4176,10 +4176,23 @@ async def _flush_report_batch(client, tid: str, batch: list) -> str:
     return "retry"
 
 
+def _abort_usage_collector(task) -> None:
+    if not isinstance(task, dict):
+        return
+    _col = task.pop("__usage_col__", None)
+    if _col is None:
+        return
+    try:
+        _col.abort()
+    except Exception as _ue:
+        log.warning(f"task {task.get('id', '')}: usage collector abort failed: {_ue}")
+
+
 def _abort_task_terminal(task, engine_name, env, res, started: bool, reason: str) -> dict:
     tid = task.get("id", "")
     log.warning(f"task {tid} report_messages returned None (task terminated?), aborting: {reason}")
     record_task_term_cause(tid, "user_cancel", f"server terminal (410), {reason}")
+    _abort_usage_collector(task)
     _kill_stale_engine(task, _backend_for_engine(engine_name))
     res.dispose()
     _cleanup_task_workdir(task, env)
@@ -4229,7 +4242,10 @@ async def _execute_task(client, task, engine_name: str = ""):
         runtime_id=_rid,
     ):
         with _task_span(task, engine_name):
-            return await _execute_task_impl(client, task, engine_name)
+            try:
+                return await _execute_task_impl(client, task, engine_name)
+            finally:
+                _abort_usage_collector(task)
 
 
 def platform_card_block_result(tid: str, repo_key: str, exc) -> dict:
@@ -4333,6 +4349,7 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
 
     from src.domains.runtime.engine.usage_collect import UsageCollector
     _usage_col = UsageCollector(_backend_for_engine(engine_name), cwd=cwd)
+    task["__usage_col__"] = _usage_col
     try:
         _usage_col.start()
     except Exception as _ue:
@@ -5104,6 +5121,7 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
     except CredentialRevokedError:
         log.error(f"task {tid}: credential revoked during execution, killing engine and aborting")
         _kill_stale_engine(task, _backend_for_engine(engine_name))
+        _usage_col.abort()
         _res.dispose()
         _cleanup_task_workdir(task, env)
         raise
@@ -5458,6 +5476,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
         if _old_tok:
             _stale_tokens.add((tid, _old_tok))
         if _obj:
+            _abort_usage_collector(_obj)
             try:
                 _bk = _backend_for_engine(_obj.get("_engine_name") or "")
                 await asyncio.get_running_loop().run_in_executor(
@@ -5789,6 +5808,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                 f"reason={_timeout_reason or 'timeout'}), "
                                 f"killing sandbox and failing")
                             _kill_stale_engine(t, _backend_for_engine(e))
+                            _abort_usage_collector(t)
                             record_task_term_cause(
                                 _tid, "task_timeout",
                                 f"cloud watchdog kill after {task_timeout}s")
@@ -5844,6 +5864,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                     f"child processes and failing" +
                                     (", will retry" if _will_retry else ""))
                                 _kill_stale_engine(t, _backend_for_engine(e))
+                                _abort_usage_collector(t)
                                 if _will_retry:
                                     from src.domains.runtime.engine.worktree_guard import (
                                         wip_snapshot_for_task,
@@ -6117,6 +6138,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             _task = active_task_objs.get(_tid)
                             log.warning(f"heartbeat: task {_tid} cancelled, killing engine")
                             if _task:
+                                _abort_usage_collector(_task)
                                 _kill_stale_engine(_task, _backend_for_engine(_task.get("_engine_name", "")))
                             active_sessions.discard(_sid)
                             active_tasks.pop(_tid, None)
@@ -6234,6 +6256,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 hermes_active_tids.discard(_ztid)
                 _zt = active_task_objs.pop(_ztid, None)
                 if _zt:
+                    _abort_usage_collector(_zt)
                     _backend = _backend_for_engine(_zt.get("_engine_name") or "")
                     try:
                         _kill_stale_engine(_zt, _backend)
@@ -6297,6 +6320,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 hermes_active_tids.discard(_tid)
                 _task = active_task_objs.pop(_tid, None)
                 if _task:
+                    _abort_usage_collector(_task)
                     _backend = _backend_for_engine(_task.get("_engine_name") or "")
                     try:
                         record_task_term_cause(
@@ -6660,6 +6684,13 @@ def main():
             f.write(str(os.getpid()))
     except Exception:
         pass
+    try:
+        from src.domains.runtime.engine.usage_collect import sweep_dead_snapshots
+        _swept = sweep_dead_snapshots()
+        if _swept:
+            log.info(f"usage snapshot sweep removed {_swept} dead-owner snapshot(s)")
+    except Exception as _sweep_e:
+        log.warning(f"usage snapshot sweep failed: {_sweep_e}")
 
     token = os.environ.get("RUNTIME_TOKEN", "")
     server = os.environ.get("RUNTIME_SERVER_URL", "http://localhost:3000")

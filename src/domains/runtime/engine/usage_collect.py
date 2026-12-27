@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import atexit
+import errno
 import hashlib
 import json
 import logging
@@ -8,9 +10,23 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import time
+import weakref
 from typing import Any, Dict, List, Optional
 
 log = logging.getLogger(__name__)
+
+
+_SNAPSHOT_DIR_RE = re.compile(r"^grape-usage-(\d+)-")
+_SNAPSHOT_NO_PROC_MIN_AGE = 7200.0
+_PROC_ROOT = "/proc"
+_POSIX = os.name == "posix"
+
+
+def _cleanup_snapshot_at_exit(ref) -> None:
+    obj = ref()
+    if obj is not None:
+        obj._cleanup()
 
 
 
@@ -375,6 +391,7 @@ class UsageCollector:
         self._fed: List[Dict[str, Any]] = []
         self._turn = 0
         self._tmpdir: Optional[str] = None
+        self._atexit_ref = None
         self._exported: Dict[str, str] = {}
 
 
@@ -589,13 +606,35 @@ class UsageCollector:
             return False
 
     def _cleanup(self) -> None:
-        if self._tmpdir and os.path.isdir(self._tmpdir):
-            shutil.rmtree(self._tmpdir, ignore_errors=True)
+        _ref = getattr(self, "_atexit_ref", None)
+        if _ref is not None:
+            self._atexit_ref = None
+            try:
+                atexit.unregister(_cleanup_snapshot_at_exit, _ref)
+            except Exception:
+                pass
+        _tmpdir = getattr(self, "_tmpdir", None)
         self._tmpdir = None
+        if _tmpdir and os.path.isdir(_tmpdir):
+            shutil.rmtree(_tmpdir, ignore_errors=True)
+
+    def abort(self) -> None:
+        self._cleanup()
+
+    def __del__(self):
+        try:
+            if getattr(self, "_tmpdir", None):
+                self._cleanup()
+        except Exception:
+            pass
 
     def _workdir(self) -> str:
         if not self._tmpdir or not os.path.isdir(self._tmpdir):
-            self._tmpdir = tempfile.mkdtemp(prefix="grape-usage-")
+            self._cleanup()
+            self._tmpdir = tempfile.mkdtemp(prefix=f"grape-usage-{os.getpid()}-")
+            _ref = weakref.ref(self)
+            self._atexit_ref = _ref
+            atexit.register(_cleanup_snapshot_at_exit, _ref)
         return self._tmpdir
 
 
@@ -901,3 +940,115 @@ def collect_usage(engine: str, cwd: str = "", session_id: str = "",
     uc = UsageCollector(engine, cwd=cwd, session_id=session_id, opencode_db=opencode_db)
     uc._started = True
     return uc.finish()
+
+
+def _snapshot_owner_dead(pid: int) -> bool:
+    if not _POSIX:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    except OSError as e:
+        return e.errno == errno.ESRCH
+    except Exception:
+        return False
+    return False
+
+
+def _proc_available() -> bool:
+    return os.path.isdir(_PROC_ROOT)
+
+
+def _path_is_snapshot_ref(dir_path: str, ref: str) -> bool:
+    if not ref:
+        return False
+    ref = ref.removesuffix(" (deleted)")
+    if not os.path.isabs(ref):
+        return False
+    try:
+        base = os.path.normpath(os.path.realpath(dir_path))
+        candidate = os.path.normpath(os.path.realpath(ref))
+    except OSError:
+        return True
+    return candidate == base or candidate.startswith(base + os.sep)
+
+
+def _proc_references_snapshot(pid: int, path: str) -> bool:
+    base = os.path.join(_PROC_ROOT, str(pid))
+    if not os.path.isdir(base):
+        return False
+    try:
+        cwd_ref = os.readlink(os.path.join(base, "cwd"))
+    except FileNotFoundError:
+        cwd_ref = ""
+    except OSError:
+        return True
+    if _path_is_snapshot_ref(path, cwd_ref):
+        return True
+    fd_dir = os.path.join(base, "fd")
+    try:
+        names = os.listdir(fd_dir)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    for name in names:
+        try:
+            ref = os.readlink(os.path.join(fd_dir, name))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        if _path_is_snapshot_ref(path, ref):
+            return True
+    return False
+
+
+def sweep_dead_snapshots(root: str = "") -> int:
+    removed = 0
+    try:
+        base = root or tempfile.gettempdir()
+        try:
+            names = os.listdir(base)
+        except OSError as e:
+            log.warning(f"usage_collect: sweep skipped, cannot list {base}: {e}")
+            return 0
+        own_pid = os.getpid()
+        proc_available = _proc_available()
+        for name in names:
+            m = _SNAPSHOT_DIR_RE.match(name)
+            if not m:
+                continue
+            pid = int(m.group(1))
+            if pid <= 0 or pid == own_pid:
+                continue
+            path = os.path.join(base, name)
+            try:
+                if not os.path.isdir(path) or os.path.islink(path):
+                    continue
+                if not _snapshot_owner_dead(pid):
+                    continue
+                if proc_available:
+                    if _proc_references_snapshot(pid, path):
+                        continue
+                else:
+                    try:
+                        age = time.time() - os.path.getmtime(path)
+                    except OSError:
+                        continue
+                    if age < _SNAPSHOT_NO_PROC_MIN_AGE:
+                        continue
+                shutil.rmtree(path, ignore_errors=True)
+                if os.path.lexists(path):
+                    log.warning(f"usage_collect: sweep failed, snapshot still present: {path}")
+                    continue
+                removed += 1
+                log.info(f"usage_collect: swept dead snapshot {path}")
+            except Exception as e:
+                log.warning(f"usage_collect: sweep failed path={path}: {e}")
+    except Exception as e:
+        log.warning(f"usage_collect: sweep failed: {e}")
+    return removed
