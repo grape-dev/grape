@@ -847,7 +847,8 @@ def obs_slo_list(repo: str = "", user: dict = Depends(require_admin)):
     except LockAcquireTimeout:
         raise
     except Exception as e:
-        log.warning(f"obs/slo failed user={user.get('id')}: {e}")
+        log.warning(f"obs/slo failed user={user.get('id')} repo={repo!r}"
+                    f" error={type(e).__name__}: {e}")
         raise HTTPException(status_code=500, detail={"code": 500, "message": "slo failed"})
 
 @router.get(
