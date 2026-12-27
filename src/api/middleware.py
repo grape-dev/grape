@@ -1,6 +1,7 @@
 """HTTP 中间件。
 
-数值来源（Issue #4921 B2 台账）：_ERROR_CODE_BODY_MAX_BYTES 默认 65536 字节，仅用小体量错误响应提取 error_code，超出即有界透传，env GRAPE_ERROR_CODE_BODY_MAX_BYTES。
+数值来源（Issue #4921 B2 台账）：
+- _ERROR_CODE_BODY_MAX_BYTES 默认 65536 字节：来源=五源登记：<undecided: 缺错误响应体大小分布实测>；待决策占位，非最终策略值；env GRAPE_ERROR_CODE_BODY_MAX_BYTES 可覆盖。
 """
 import asyncio
 import os

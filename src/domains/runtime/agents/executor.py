@@ -1,8 +1,8 @@
 """Runtime/worker 任务执行器。
 
 数值来源（Issue #4921 B2 台账）：
-- _reap_and_close_proc 的 proc.wait(timeout=1) 默认 1s：子进程已退出后父进程 reap 的收尾等待上限，超时仅忽略；
-- _terminate_proc 进程组宽限轮询 0.05s 起步指数退避至 0.5s：兼顾及时探测组清空与避免忙等。
+- _reap_and_close_proc 的 proc.wait(timeout=1) 默认 1s：来源=五源登记：<undecided: 缺子进程退出后 reap 收尾耗时实测>；待决策占位，非最终策略值；
+- _terminate_proc 进程组宽限轮询 0.05s 起步指数退避至 0.5s：来源=五源登记：<undecided: 缺进程组清空耗时分布实测>；待决策占位，非最终策略值。
 """
 from src.kernel.user_ids import has_user_id
 import os, subprocess, json, time, signal, contextlib, contextvars, shutil, threading, tempfile, uuid

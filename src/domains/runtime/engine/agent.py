@@ -1,7 +1,8 @@
 
 """Runtime Agent 主流程。
 
-数值来源（Issue #4921 B2 台账）：_SWEEP_BG_INTERVAL 默认 2s 为孤儿 /proc sweep 后台合并批的最小节流间隔，env GRAPE_SWEEP_BG_INTERVAL_SEC。
+数值来源（Issue #4921 B2 台账）：
+- _SWEEP_BG_INTERVAL 默认 2s：来源=五源登记：<undecided: 缺孤儿 sweep 合并批频率与 /proc 扫描耗时实测>；待决策占位，非最终策略值；env GRAPE_SWEEP_BG_INTERVAL_SEC 可覆盖。
 """
 
 from src.kernel.user_ids import has_user_id

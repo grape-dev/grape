@@ -20,10 +20,10 @@
 表归 insight 域（DDL 见 `src/domains/insight/schema_ddl.py::_OBS_RUNTIME_CREDENTIAL_TOMBSTONES_DDL`），
 存量库的建表与补列由注册式迁移调用本模块的 ensure_* / verify_* 完成。
 
-数值来源（Issue #4921 B2 台账；均可经环境变量覆盖，非法值回落默认）：
-- BURST_ALARM_WINDOW_SEC 默认 86400s：按天聚合的拒签突发统计窗口（运维事故窗口口径），env GRAPE_OBS_CRED_TOMBSTONE_BURST_WINDOW_SEC；
-- REISSUE_WINDOW_SEC 默认 3600s：重签观察期 1 小时覆盖一次人工重绑与复验周期，env GRAPE_OBS_CRED_TOMBSTONE_REISSUE_WINDOW_SEC；
-- REISSUE_TODOS_MAX 默认 50：待办用于人工跟进，超过 50 条不具可操作性，env GRAPE_OBS_CRED_TOMBSTONE_REISSUE_TODOS_MAX。
+数值来源（Issue #4921 B2 台账；均可经环境变量覆盖，非法值回落默认；无实测项登记待决策占位）：
+- BURST_ALARM_WINDOW_SEC 默认 86400s：来源=五源登记：<undecided: 缺拒签突发统计窗口业务口径测量>；待决策占位，非最终策略值；env GRAPE_OBS_CRED_TOMBSTONE_BURST_WINDOW_SEC；
+- REISSUE_WINDOW_SEC 默认 3600s：来源=五源登记：<undecided: 缺重签观察期人工重绑与复验周期测量>；待决策占位，非最终策略值；env GRAPE_OBS_CRED_TOMBSTONE_REISSUE_WINDOW_SEC；
+- REISSUE_TODOS_MAX 默认 50：来源=五源登记：<undecided: 缺人工跟进待办规模实测>；待决策占位，非最终策略值；env GRAPE_OBS_CRED_TOMBSTONE_REISSUE_TODOS_MAX。
 """
 
 from __future__ import annotations

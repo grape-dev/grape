@@ -12,6 +12,7 @@ from src.kernel.audit.config import WRITE_RETRIES
 from src.kernel.audit.mask import mask_detail_payload, subject_ref
 from src.kernel.audit.metrics import inc as _inc, observe as _observe
 from src.kernel.audit.model import AuditEvent
+from src.kernel.ddl_safety import table_columns as _table_columns
 from src.domains.mgmt.migrations.audit_logs_v2_schema import (
     ADMIN_VIEW as _ADMIN_VIEW,
     ADMIN_VIEW_SQL as _ADMIN_VIEW_SQL,
@@ -24,18 +25,13 @@ HASH_VERSION = 2
 log = logging.getLogger("devops-bot")
 
 
-def _columns(conn, dialect: str = "sqlite") -> set[str]:
-    cur = conn.cursor()
-    try:
-        cur.execute(f"SELECT * FROM {TABLE} LIMIT 1")
-        return {d[0] for d in (cur.description or [])}
-    finally:
-        cur.close()
-
-
 def missing_v2_columns(conn, dialect: str = "sqlite") -> list[str]:
     try:
-        existing = _columns(conn, dialect)
+        cur = conn.cursor()
+        try:
+            existing = set(_table_columns(cur, TABLE))
+        finally:
+            cur.close()
     except Exception:
         existing = set()
     return [name for name in _V2_COLUMNS if name not in existing]
