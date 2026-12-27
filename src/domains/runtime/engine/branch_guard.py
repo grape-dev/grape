@@ -109,11 +109,15 @@ WORKER_REINSTALL_HINT = (
     "bash -s -- --token <rta_凭据>），或运行 worker 安装根目录下的 "
     "install-worker.sh（如 /opt/grape/install-worker.sh，注意它不在 scripts/ 子目录）")
 
-HOOK_REPAIR_HINT = ("请重装/升级 worker 发行包补齐 src/kernel/lock.py 等关键模块后重试："
-                    + WORKER_REINSTALL_HINT + "；如为运行库缺表（distributed_locks / "
-                    "branch_guard_state），请在 worker 安装根目录执行 "
-                    "python -m src.domains.runtime.distributed_locks_schema --ensure"
-                    "（等价迁移 202612190004 / 202612240004）；仅在确认钩子守卫故障时"
+HOOK_DEGRADED_REPAIR_HINT = (
+    "请重装/升级 worker 发行包补齐 src/kernel/lock.py 等关键模块后重试："
+    + WORKER_REINSTALL_HINT + "；如为运行库缺表（distributed_locks / "
+    "branch_guard_state），请在 worker 安装根目录执行 "
+    "python -m src.domains.runtime.distributed_locks_schema --ensure"
+    "（等价迁移 202612190004 / 202612240004）")
+
+HOOK_REPAIR_HINT = (HOOK_DEGRADED_REPAIR_HINT
+                    + "；仅在确认钩子守卫故障时"
                     "临时用 grape git push --no-verify 推送（分支租约/漂移校验会失效），"
                     "不可日常化使用，推送后必须尽快重装/升级 worker 包。")
 
@@ -1991,12 +1995,13 @@ def _record_guard_degraded(reason: str, level: str) -> None:
 def _fail_open(reason: str, user_hint: str = "分支守卫降级运行，推送已放行（fail-open）",
                *, reason_code: str = "guard_error") -> None:
     sys.stderr.write(f"\n[branch-guard] WARNING guard=fail-open (skipped) "
-                     f"reason={reason_code} {user_hint}；如需跳过本钩子可加 --no-verify\n")
-    sys.stderr.write(f"[branch-guard] 修复指引: {HOOK_REPAIR_HINT}\n")
+                     f"reason={reason_code} {user_hint}；请重装/升级 worker 包以恢复守卫校验\n")
+    sys.stderr.write(f"[branch-guard] 修复指引: {HOOK_DEGRADED_REPAIR_HINT}\n")
     _mark_guard_fail_open()
     _set_guard_status(STATUS_GUARD_DEGRADED, reason_code)
     try:
-        log.warning(f"branch guard fail-open: {reason}；修复指引: {HOOK_REPAIR_HINT}")
+        log.warning(f"branch guard fail-open: {reason}；修复指引: "
+                    f"{HOOK_DEGRADED_REPAIR_HINT}")
     except Exception:
         return
 
@@ -2582,11 +2587,12 @@ def _hook_main(argv: list | None = None) -> int:
             _reset_lock_store_degraded()
             pass
         else:
-            _fail_open(
+            return _handle_guard_failure(
                 "branch guard dependency missing: " + (problems or "unknown"),
-                "分支守卫依赖缺失，推送已放行（fail-open）",
-                reason_code=REASON_CODE_DEPENDENCY_UNAVAILABLE)
-            return 0
+                f"分支守卫依赖不可用（{problems or 'unknown'}），推送已阻断；"
+                "请重装/升级 worker 包补齐 kernel port 依赖",
+                reason_code=REASON_CODE_DEPENDENCY_UNAVAILABLE,
+                stage="dependency_check")
 
     held: list[str] = []
     repo_dir = _hook_repo_dir()
