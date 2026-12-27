@@ -3,6 +3,7 @@
 // 组织详情页（organizations.js）保持原版，仅保留关联仓库区块与入口按钮。
 
 function _orgSafeT(key, vars, fallback) {
+  if (typeof vars === 'string' && fallback === undefined) { fallback = vars; vars = undefined; }
   try {
     var _i18n = (typeof window !== 'undefined' && window.I18N) || (typeof I18N !== 'undefined' ? I18N : null);
     if (_i18n && typeof _i18n.t === 'function') {
@@ -10,7 +11,7 @@ function _orgSafeT(key, vars, fallback) {
       if (v !== undefined && v !== null) return v;
     }
   } catch (e) {}
-  return fallback !== undefined ? fallback : '';
+  return fallback !== undefined ? fallback : key;
 }
 
 var _orgWorkbench = {

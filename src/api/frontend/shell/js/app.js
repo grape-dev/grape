@@ -1589,6 +1589,7 @@ function loadEngineMeta() {
 }
 
   function _tSafe(key, vars, fallback) {
+    if (typeof vars === 'string' && fallback === undefined) { fallback = vars; vars = undefined; }
     try {
       var _i18n = (typeof window !== 'undefined' && window.I18N) || (typeof I18N !== 'undefined' ? I18N : null);
       if (_i18n && typeof _i18n.t === 'function') {
@@ -1596,7 +1597,7 @@ function loadEngineMeta() {
         if (v !== undefined && v !== null) return v;
       }
     } catch (e) {}
-    return fallback !== undefined ? fallback : '';
+    return fallback !== undefined ? fallback : key;
   }
   window._tSafe = _tSafe;
 
@@ -5652,10 +5653,13 @@ function submitBetaApply() {
     var key = CE_ERR_KEY[code];
     if (key) {
       var full = 'app.login.' + key;
-      var localized = _tSafe(full);
+      var localized = (window.I18N && I18N.t) ? I18N.t(full) : _tSafe(full);
       if (localized && localized !== full) return localized;
     }
-    return errMsg(e) || _tSafe('app.account.error_failed');
+    if (typeof I18N !== 'undefined' && I18N && I18N.t) {
+      return errMsg(e) || I18N.t('app.account.error_failed');
+    }
+    return errMsg(e) || _tSafe('app.account.error_failed') || '操作失败';
   }
 
   // Issue #3469 G：改绑前必须二次认证，因子由 send-code 返回的 require_factor 决定：
@@ -5672,10 +5676,10 @@ function submitBetaApply() {
     host.setAttribute('data-factor', factor);
     if (factor === 'password') {
       host.innerHTML = '<input class="obtn" id="ceCurPwd" type="password" autocomplete="current-password" placeholder="'
-        + _tSafe('app.login.current_password') + '">';
+        + ((typeof I18N !== 'undefined' && I18N && I18N.t) ? I18N.t('app.login.current_password') : '当前密码') + '">';
     } else if (factor === 'old_email_code') {
       host.innerHTML = '<input class="obtn" id="ceOldCode" type="text" maxlength="6"'
-        + ' placeholder="' + _tSafe('app.login.old_email_code') + '">';
+        + ' placeholder="' + ((typeof I18N !== 'undefined' && I18N && I18N.t) ? I18N.t('app.login.old_email_code') : '原邮箱验证码') + '">';
     } else {
       host.innerHTML = '';
     }
@@ -6020,7 +6024,7 @@ function submitBetaApply() {
   function errMsg(e) {
     var code = (e && e.error_code) || '';
     if (code) {
-      var localized = _tSafe('app.error.' + code);
+      var localized = (typeof I18N !== 'undefined' && I18N && I18N.t) ? I18N.t('app.error.' + code) : _tSafe('app.error.' + code);
       if (localized && localized !== ('app.error.' + code)) return localized;
     }
     if (e && e.message) {

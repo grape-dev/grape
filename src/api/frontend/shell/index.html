@@ -402,10 +402,18 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
     } catch (e) { return true; }
   }
   function _pcIsLoadingOnly(pc) {
-    if (!pc || !pc.children || pc.children.length !== 1) return false;
-    var only = pc.children[0];
-    if (!only || !only.classList) return false;
-    return only.classList.contains('loading') || only.classList.contains('tiny-loading-tip');
+    if (!pc) return false;
+    if (pc.children && typeof pc.children.length === 'number') {
+      if (pc.children.length !== 1) return false;
+      var only = pc.children[0];
+      if (only && only.classList && typeof only.classList.contains === 'function') {
+        return only.classList.contains('loading') || only.classList.contains('tiny-loading-tip');
+      }
+    }
+    if (typeof pc.querySelector === 'function') {
+      return !!(pc.querySelector('.loading') || pc.querySelector('.tiny-loading-tip'));
+    }
+    return false;
   }
   function _bootClassify() {
     if (location.pathname.indexOf('/app') !== 0) return null;

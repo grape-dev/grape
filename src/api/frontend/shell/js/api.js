@@ -1,5 +1,6 @@
 var _AGENT_TYPES = {};  // 全局 Agent 类型缓存（由 app.js 填充）
 function _safeT(key, vars, fallback) {
+  if (typeof vars === 'string' && fallback === undefined) { fallback = vars; vars = undefined; }
   try {
     var _i18n = (typeof window !== 'undefined' && window.I18N) || (typeof I18N !== 'undefined' ? I18N : null);
     if (_i18n && typeof _i18n.t === 'function') {
@@ -7,7 +8,7 @@ function _safeT(key, vars, fallback) {
       if (v !== undefined && v !== null) return v;
     }
   } catch (e) {}
-  return fallback !== undefined ? fallback : '';
+  return fallback !== undefined ? fallback : key;
 }
 
 // 全局工具：UTC ISO 时间字符串（后端 normalize_event_time 归一化，带 +00:00 偏移）转本地展示。
