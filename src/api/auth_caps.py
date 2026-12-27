@@ -97,6 +97,21 @@ def bound_repo_key(user: dict | None) -> str:
     return str(u.get("repo_key") or "")
 
 
+def principal_key(user: dict | None) -> str:
+    """调用者主体标识（凭据作用域资源的归属键唯一口径）。
+
+    - 会话凭据（tk_/tko_）：按 session_key 归属，同一账号的不同会话互不共享；
+    - 用户级凭据（grape_ API Key / JWT）：按用户 id 归属。
+    无法解析出主体时返回空串（调用方按无权处理，不落一个共享空键）。
+    """
+    u = user or {}
+    if is_repo_session(u):
+        _sk = str(u.get("session_key") or "").strip()
+        return f"session:{_sk}" if _sk else ""
+    _uid = str(u.get("id") or "").strip()
+    return f"user:{_uid}" if _uid else ""
+
+
 def is_worker_or_api_key(user: dict | None) -> bool:
     return auth_type_of(user) in (SESSION_TOKEN, API_KEY)
 

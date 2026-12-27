@@ -168,6 +168,10 @@ import time as _time_mod
 import threading as _threading
 import subprocess as _subprocess
 import datetime as _datetime
+from src.domains.runtime.engine.child_process_ownership import (
+    spawn_popen as _spawn_popen,
+    release_popen as _release_popen,
+)
 
 
 _ACP_PROBE_TIMEOUT = 30
@@ -844,7 +848,7 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
     _probe_cwd_is_temp = False
     _session_step = "session/new"
     try:
-        proc = _subprocess.Popen(
+        proc = _spawn_popen(
             [agent_cmd, "acp"],
             stdin=_subprocess.PIPE,
             stdout=_subprocess.PIPE,
@@ -1045,6 +1049,7 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
         if proc:
             _terminate_proc_tree(proc, grace=5.0)
             _close_proc_pipes(proc)
+            _release_popen(proc)
         if _probe_cwd_is_temp and _probe_cwd:
             try:
                 _shutil.rmtree(_probe_cwd, ignore_errors=True)
@@ -1065,7 +1070,7 @@ def _probe_hwcloud_acp(cli_path: str, deadline=None) -> dict:
     start = _time_mod.time()
     proc = None
     try:
-        proc = _subprocess.Popen(
+        proc = _spawn_popen(
             [agent_cmd, "serve", "--acp"],
             stdin=_subprocess.PIPE,
             stdout=_subprocess.PIPE,
@@ -1192,6 +1197,7 @@ def _probe_hwcloud_acp(cli_path: str, deadline=None) -> dict:
         if proc:
             _terminate_proc_tree(proc, grace=5.0)
             _close_proc_pipes(proc)
+            _release_popen(proc)
 
 
 
@@ -1211,7 +1217,7 @@ def _probe_aishell_dsh_acp(cli_path: str, deadline=None) -> dict:
     start = _time_mod.time()
     proc = None
     try:
-        proc = _subprocess.Popen(
+        proc = _spawn_popen(
             [agent_cmd, "acp"],
             stdin=_subprocess.PIPE,
             stdout=_subprocess.PIPE,
@@ -1363,6 +1369,7 @@ def _probe_aishell_dsh_acp(cli_path: str, deadline=None) -> dict:
         if proc is not None:
             _terminate_proc_tree(proc, grace=5.0)
             _close_proc_pipes(proc)
+            _release_popen(proc)
 
 
 def _attach_backend_capability(result: dict, engine_name: str) -> dict:
@@ -2035,6 +2042,24 @@ def _merge_state_db_and_probe_metrics(metrics: dict) -> None:
         log.debug("policy metrics heartbeat snapshot skipped: %s", type(_pm_e).__name__)
 
 
+def _derive_max_concurrent() -> int:
+    from src.domains.runtime.engine.concurrency import resolve_max_concurrent
+    return resolve_max_concurrent()
+
+
+def _shard_max_concurrent(per_engine_quota: int, engine_count: int) -> int:
+    from src.domains.runtime.engine.concurrency import shard_max_concurrent
+    return shard_max_concurrent(per_engine_quota, engine_count)
+
+
+def _reap_defunct_children() -> int:
+    from src.domains.runtime.engine.child_process_ownership import reap_orphan_zombies
+    reaped = reap_orphan_zombies()
+    if reaped:
+        log.info(f"defunct reap: {reaped} orphan child process(es) reaped")
+    return reaped
+
+
 def _collect_worker_metrics() -> dict:
     from src.domains.runtime.engine.os_adapter import is_windows, temp_dir as _os_temp
     metrics = {"cpu_percent": 0.0, "memory_percent": 0.0, "disk_percent": 0.0, "tmp_percent": 0.0, "bandwidth_percent": 0.0, "bandwidth_mbps": 0.0, "load_avg": "", "spec": "", "mem_available_mb": None}
@@ -2238,19 +2263,20 @@ def _collect_worker_metrics() -> dict:
 
 import logging as _logging_mod
 _worker_log_buffer = _collections.deque(maxlen=50)
-_last_sent_log_ts = 0.0
+_worker_log_lock = _threading.Lock()
 
 class _WorkerLogHandler(_logging_mod.Handler):
     def emit(self, record):
         try:
             if record.levelno >= _logging_mod.WARNING:
-                _worker_log_buffer.append({
-                    "ts": _time_mod.strftime("%Y-%m-%d %H:%M:%S", _time_mod.localtime(record.created)),
-                    "level": record.levelname,
-                    "message": self.format(record)[:500],
-                    "task_id": str(getattr(record, "task_id", "") or ""),
-                    "runtime_id": int(getattr(record, "runtime_id", 0) or 0),
-                })
+                with _worker_log_lock:
+                    _worker_log_buffer.append({
+                        "ts": _time_mod.strftime("%Y-%m-%d %H:%M:%S", _time_mod.localtime(record.created)),
+                        "level": record.levelname,
+                        "message": self.format(record)[:500],
+                        "task_id": str(getattr(record, "task_id", "") or ""),
+                        "runtime_id": int(getattr(record, "runtime_id", 0) or 0),
+                    })
         except Exception:
             pass
 
@@ -2263,16 +2289,33 @@ except Exception:
 
 
 def _collect_recent_logs():
-    global _last_sent_log_ts
-    if not _worker_log_buffer:
-        return []
-    result = []
-    max_ts = 0.0
-    for ll in _worker_log_buffer:
-        result.append(ll)
-    result = result[-20:]
-    _worker_log_buffer.clear()
-    return result
+    with _worker_log_lock:
+        if not _worker_log_buffer:
+            return []
+        return list(_worker_log_buffer)[-20:]
+
+
+def _ack_sent_logs(sent):
+    if not sent:
+        return
+    sent_ids = {id(ll) for ll in sent}
+    with _worker_log_lock:
+        remaining = list(_worker_log_buffer)
+        _worker_log_buffer.clear()
+        for ll in remaining:
+            if id(ll) in sent_ids:
+                sent_ids.discard(id(ll))
+                continue
+            _worker_log_buffer.append(ll)
+
+
+def _heartbeat_logs_accepted(ok):
+    if not isinstance(ok, dict) or ok.get("status") != "ok":
+        return False
+    state = ok.get("log_ingest")
+    if isinstance(state, dict):
+        return bool(state.get("ok"))
+    return True
 
 _OBS_SUPPORT = False
 _OBS_FALLBACK = False
@@ -2293,11 +2336,140 @@ def _workspace_patrol_interval() -> float:
 
 
 async def _run_workspace_patrol(active_cwds, label: str = "dispatch") -> None:
+    """先清扫巡检基线下的逃逸进程，再回收工作副本。"""
+    cwds = set(active_cwds or ())
+    try:
+        await asyncio.to_thread(_kill_workspace_stray_processes, cwds)
+    except Exception as e:
+        log.warning(f"workspace {label} stray-process sweep failed: {e}")
     try:
         from src.domains.runtime.engine import repogit
-        await asyncio.to_thread(repogit.patrol_workspaces, set(active_cwds or ()))
+        await asyncio.to_thread(repogit.patrol_workspaces, cwds)
     except Exception as e:
         log.warning(f"workspace {label} patrol failed: {e}")
+
+
+def _stray_live_engine_pids() -> set:
+    try:
+        from src.domains.runtime.agents.executor import active_proc_pids
+        return set(active_proc_pids())
+    except Exception:
+        return set()
+
+
+def _stray_proc_identity(pid):
+    from src.domains.runtime.engine.os_adapter import _proc_start_ticks, proc_stat_info
+    info = proc_stat_info(pid)
+    if info is None:
+        return None
+    _pid, ppid, _pgrp, sess = info
+    start = _proc_start_ticks(pid)
+    if start is None:
+        return None
+    return ppid, sess, start
+
+
+def _stray_cwd_norm(pid):
+    from src.domains.runtime.engine.os_adapter import proc_cwd
+    cwd = proc_cwd(pid)
+    if not cwd:
+        return None
+    if cwd.endswith(" (deleted)"):
+        cwd = cwd[:-len(" (deleted)")]
+    return os.path.realpath(cwd)
+
+
+def _stray_owned_cwd(path: str, base: str) -> bool:
+    return path == base or path.startswith(base + os.sep)
+
+
+def _stray_under_active(path: str, active) -> bool:
+    return any(path == a or path.startswith(a + os.sep) for a in active)
+
+
+def _stray_same_uid(pid: int, uid) -> bool:
+    if uid is None:
+        return True
+    try:
+        return os.stat(f"/proc/{pid}").st_uid == uid
+    except OSError:
+        return False
+
+
+def _stray_sweep_round(base: str, active, live_engines, me: int,
+                       my_session: int, uid) -> int:
+    import signal
+    from src.domains.runtime.engine.os_adapter import iter_proc_pids, proc_alive
+    snapshot = set(iter_proc_pids())
+    candidates = []
+    for pid in snapshot:
+        if pid == me or pid in live_engines or not _stray_same_uid(pid, uid):
+            continue
+        info = _stray_proc_identity(pid)
+        if info is None:
+            continue
+        ppid, sess, start = info
+        if sess == my_session or not (ppid == 1 or ppid == me or ppid not in snapshot):
+            continue
+        if not proc_alive(pid):
+            continue
+        path = _stray_cwd_norm(pid)
+        if not path or not _stray_owned_cwd(path, base) or _stray_under_active(path, active):
+            continue
+        candidates.append((pid, ppid, sess, start, path))
+    killed = 0
+    for pid, ppid, sess, start, path in candidates:
+        engines = _stray_live_engine_pids()
+        if pid in engines or _stray_proc_identity(pid) != (ppid, sess, start):
+            continue
+        if not _stray_same_uid(pid, uid) or not proc_alive(pid):
+            continue
+        if _stray_cwd_norm(pid) != path or _stray_under_active(path, active):
+            continue
+        if not (ppid == 1 or ppid == me or ppid not in set(iter_proc_pids())):
+            continue
+        try:
+            os.kill(pid, signal.SIGKILL)
+            killed += 1
+            log.info(f"workspace stray process killed pid={pid} cwd={path}")
+        except ProcessLookupError:
+            pass
+        except Exception as e:
+            log.debug(f"workspace stray sweep skip pid={pid}: {e}")
+    return killed
+
+
+def _kill_workspace_stray_processes(active_dirs=None, base_dir=None) -> int:
+    """按 cwd 前缀清理巡检基线下的逃逸进程，仅命中无人接管的孤儿且避开活跃任务。"""
+    from src.domains.runtime.engine.os_adapter import is_windows
+    if is_windows() or not os.path.isdir("/proc") or not hasattr(os, "killpg"):
+        return 0
+    from src.kernel.config import WORKSPACE_DIR
+    raw_base = base_dir or WORKSPACE_DIR or ""
+    if not raw_base:
+        return 0
+    base = os.path.realpath(os.path.abspath(raw_base))
+    active = [os.path.realpath(os.path.abspath(a))
+              for a in (active_dirs or []) if a]
+    try:
+        from src.domains.runtime.agents.executor import _marker_active_cwds
+        active.extend(os.path.realpath(c) for c in _marker_active_cwds() if c)
+    except Exception:
+        pass
+    live_engines = _stray_live_engine_pids()
+    me = os.getpid()
+    try:
+        my_session = os.getsid(0)
+    except Exception:
+        return 0
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    total = _stray_sweep_round(base, active, live_engines, me, my_session, uid)
+    if total:
+        time.sleep(0.2)
+        total += _stray_sweep_round(base, active, live_engines, me, my_session, uid)
+    if total:
+        log.info(f"workspace stray-process sweep killed {total} orphan(s) under {base}")
+    return total
 
 
 async def _patrol_workspaces_startup() -> None:
@@ -4176,10 +4348,23 @@ async def _flush_report_batch(client, tid: str, batch: list) -> str:
     return "retry"
 
 
+def _abort_usage_collector(task) -> None:
+    if not isinstance(task, dict):
+        return
+    _col = task.pop("__usage_col__", None)
+    if _col is None:
+        return
+    try:
+        _col.abort()
+    except Exception as _ue:
+        log.warning(f"task {task.get('id', '')}: usage collector abort failed: {_ue}")
+
+
 def _abort_task_terminal(task, engine_name, env, res, started: bool, reason: str) -> dict:
     tid = task.get("id", "")
     log.warning(f"task {tid} report_messages returned None (task terminated?), aborting: {reason}")
     record_task_term_cause(tid, "user_cancel", f"server terminal (410), {reason}")
+    _abort_usage_collector(task)
     _kill_stale_engine(task, _backend_for_engine(engine_name))
     res.dispose()
     _cleanup_task_workdir(task, env)
@@ -4229,7 +4414,10 @@ async def _execute_task(client, task, engine_name: str = ""):
         runtime_id=_rid,
     ):
         with _task_span(task, engine_name):
-            return await _execute_task_impl(client, task, engine_name)
+            try:
+                return await _execute_task_impl(client, task, engine_name)
+            finally:
+                _abort_usage_collector(task)
 
 
 def platform_card_block_result(tid: str, repo_key: str, exc) -> dict:
@@ -4333,6 +4521,7 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
 
     from src.domains.runtime.engine.usage_collect import UsageCollector
     _usage_col = UsageCollector(_backend_for_engine(engine_name), cwd=cwd)
+    task["__usage_col__"] = _usage_col
     try:
         _usage_col.start()
     except Exception as _ue:
@@ -5104,6 +5293,7 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
     except CredentialRevokedError:
         log.error(f"task {tid}: credential revoked during execution, killing engine and aborting")
         _kill_stale_engine(task, _backend_for_engine(engine_name))
+        _usage_col.abort()
         _res.dispose()
         _cleanup_task_workdir(task, env)
         raise
@@ -5447,6 +5637,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
     _empty_ids_warn_at = 0.0
     _empty_ids_warn_interval_s = _empty_ids_warn_interval()
     _capacity_warn_at = -_empty_ids_warn_interval_s
+    _server_engine_cap = 0
     if claim_wait_seconds is None:
         claim_wait_seconds = _claim_wait_seconds_env()
     claim_wait_seconds = max(0.0, float(claim_wait_seconds or 0))
@@ -5458,6 +5649,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
         if _old_tok:
             _stale_tokens.add((tid, _old_tok))
         if _obj:
+            _abort_usage_collector(_obj)
             try:
                 _bk = _backend_for_engine(_obj.get("_engine_name") or "")
                 await asyncio.get_running_loop().run_in_executor(
@@ -5473,8 +5665,26 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
         except Exception as _qe:
             log.debug(f"purge {tid}: drop pending reports skipped: {_qe}")
 
-    def _has_free_slot(engine_name: str = "") -> bool:
+    def _effective_engine_cap() -> int:
+        _count = max(1, len(runtime_ids or []))
+        _cap = _shard_max_concurrent(int(max_concurrent), _count)
+        if _server_engine_cap > 0:
+            _cap = min(_cap, _server_engine_cap)
+        return max(1, int(_cap))
+
+    def _engine_active_count(rid) -> int:
+        try:
+            _rid = int(rid)
+        except (TypeError, ValueError):
+            return 0
+        return sum(1 for _obj in active_task_objs.values()
+                   if isinstance(_obj, dict)
+                   and int(_obj.get("_runtime_id") or 0) == _rid)
+
+    def _has_free_slot(engine_name: str = "", rid=None) -> bool:
         if len(active_sessions) >= max_concurrent:
+            return False
+        if rid is not None and _engine_active_count(rid) >= _effective_engine_cap():
             return False
         if engine_name == "hermes" and hermes_active_tids:
             return False
@@ -5537,6 +5747,10 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
     VERSION_CHECK_INTERVAL = float(os.environ.get("RUNTIME_VERSION_CHECK_INTERVAL", "3600"))
 
     while True:
+        try:
+            _reap_defunct_children()
+        except Exception as _re:
+            log.debug(f"defunct reap in poll loop failed: {_re}")
         now = asyncio.get_running_loop().time()
         if now - _workspace_patrol_last >= _workspace_patrol_interval():
             _workspace_patrol_last = now
@@ -5591,7 +5805,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                     _reregister_due = True
                 if _probe_reason == "id_missing":
                     continue
-                if not _has_free_slot(engine_by_rid.get(rid, "")):
+                if not _has_free_slot(engine_by_rid.get(rid, ""), rid):
                     _capacity_skipped = True
                     if len(active_sessions) >= max_concurrent:
                         _busy_this_round = True
@@ -5698,7 +5912,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                        run_token=_run_token)
                 continue
             _block_reason = ""
-            if len(active_sessions) >= max_concurrent:
+            if (len(active_sessions) >= max_concurrent
+                    or _engine_active_count(rid) >= _effective_engine_cap()):
                 _block_reason = "worker_capacity"
             elif e == "hermes" and hermes_active_tids:
                 _block_reason = "hermes_serial"
@@ -5724,6 +5939,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
             active_sessions.add(sid)
             active_tasks[tid] = sid
             task["_engine_name"] = e
+            task["_runtime_id"] = rid
             task["_claim_time"] = asyncio.get_running_loop().time()
             active_task_objs[tid] = task
             active_run_tokens[tid] = str((task or {}).get("started_at") or "")
@@ -5789,6 +6005,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                 f"reason={_timeout_reason or 'timeout'}), "
                                 f"killing sandbox and failing")
                             _kill_stale_engine(t, _backend_for_engine(e))
+                            _abort_usage_collector(t)
                             record_task_term_cause(
                                 _tid, "task_timeout",
                                 f"cloud watchdog kill after {task_timeout}s")
@@ -5844,6 +6061,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                     f"child processes and failing" +
                                     (", will retry" if _will_retry else ""))
                                 _kill_stale_engine(t, _backend_for_engine(e))
+                                _abort_usage_collector(t)
                                 if _will_retry:
                                     from src.domains.runtime.engine.worktree_guard import (
                                         wip_snapshot_for_task,
@@ -6101,12 +6319,33 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
             _recent_logs = _collect_recent_logs()
             _metrics = _collect_worker_metrics()
             _metrics["busy_slots"] = min(len(active_sessions), int(max_concurrent))
+            _metrics["max_concurrent"] = _effective_engine_cap()
             _probe_results = _collect_worker_probe_results()
             ok = await client.heartbeat(runtime_ids, log_lines=_recent_logs, metrics=_metrics, probe_results=_probe_results)
             _absorb_wake_claims(ok)
             if ok is not None and ok.get("status") == "ok":
+                if _recent_logs and _heartbeat_logs_accepted(ok):
+                    _ack_sent_logs(_recent_logs)
                 heartbeat_fail_streak = 0
                 log.debug(f"heartbeat ok, ids={runtime_ids}")
+                try:
+                    _corr = ok.get("corrected_max_concurrent")
+                    if _corr is not None and int(_corr) > 0:
+                        _corr_int = max(2, int(_corr))
+                        _server_engine_cap = _corr_int
+                        _total_cap = _corr_int * max(1, len(runtime_ids or []))
+                        if _total_cap < int(max_concurrent):
+                            log.warning(
+                                f"max_concurrent corrected by server: per_engine="
+                                f"{_effective_engine_cap()} total={max_concurrent} -> "
+                                f"{_total_cap}")
+                            max_concurrent = _total_cap
+                        try:
+                            client.worker_max_concurrent_report = _effective_engine_cap()
+                        except Exception as _cre:
+                            log.debug(f"worker max_concurrent report sync skipped: {_cre}")
+                except (TypeError, ValueError) as _ce:
+                    log.debug(f"max_concurrent correction ignored: {_ce}")
                 if _probe_results:
                     _mark_probe_fingerprint_sent(_probe_results)
                 cancelled_tasks = ok.get("cancelled_tasks", [])
@@ -6117,6 +6356,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             _task = active_task_objs.get(_tid)
                             log.warning(f"heartbeat: task {_tid} cancelled, killing engine")
                             if _task:
+                                _abort_usage_collector(_task)
                                 _kill_stale_engine(_task, _backend_for_engine(_task.get("_engine_name", "")))
                             active_sessions.discard(_sid)
                             active_tasks.pop(_tid, None)
@@ -6234,6 +6474,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 hermes_active_tids.discard(_ztid)
                 _zt = active_task_objs.pop(_ztid, None)
                 if _zt:
+                    _abort_usage_collector(_zt)
                     _backend = _backend_for_engine(_zt.get("_engine_name") or "")
                     try:
                         _kill_stale_engine(_zt, _backend)
@@ -6297,6 +6538,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 hermes_active_tids.discard(_tid)
                 _task = active_task_objs.pop(_tid, None)
                 if _task:
+                    _abort_usage_collector(_task)
                     _backend = _backend_for_engine(_task.get("_engine_name") or "")
                     try:
                         record_task_term_cause(
@@ -6660,6 +6902,13 @@ def main():
             f.write(str(os.getpid()))
     except Exception:
         pass
+    try:
+        from src.domains.runtime.engine.usage_collect import sweep_dead_snapshots
+        _swept = sweep_dead_snapshots()
+        if _swept:
+            log.info(f"usage snapshot sweep removed {_swept} dead-owner snapshot(s)")
+    except Exception as _sweep_e:
+        log.warning(f"usage snapshot sweep failed: {_sweep_e}")
 
     token = os.environ.get("RUNTIME_TOKEN", "")
     server = os.environ.get("RUNTIME_SERVER_URL", "http://localhost:3000")
@@ -6767,6 +7016,12 @@ def main():
         _local_skills = _scan_local_skills()
         _touch_liveness_heartbeat()
         try:
+            client.worker_spec_report = str(_collect_worker_metrics().get("spec") or "")
+            client.worker_max_concurrent_report = _shard_max_concurrent(
+                max_concurrent, max(1, len(installed)))
+        except Exception as _wcr_e:
+            log.debug(f"worker concurrency report build skipped: {_wcr_e}")
+        try:
             ids, probe_url = await client.register(installed, device_name=device,
                                                    cli_version=_read_local_worker_version(),
                                                    local_skills=_local_skills)
@@ -6780,6 +7035,18 @@ def main():
         if _register_failed(ids, installed):
             log.error("Register failed (check RUNTIME_TOKEN / server URL)")
             return
+        try:
+            _reg_corr = getattr(client, "last_register_correction", None)
+            if _reg_corr is not None and int(_reg_corr) > 0:
+                _reg_cap = max(2, int(_reg_corr))
+                _reg_total = _reg_cap * max(1, len(ids or []))
+                if _reg_total < int(max_concurrent):
+                    log.warning(
+                        f"max_concurrent corrected by server at register: "
+                        f"total={max_concurrent} -> {_reg_total}")
+                    max_concurrent = _reg_total
+        except (TypeError, ValueError) as _rce:
+            log.debug(f"register max_concurrent correction ignored: {_rce}")
         _clear_credential_terminal()
         global _OBS_SUPPORT
         if probe_url:

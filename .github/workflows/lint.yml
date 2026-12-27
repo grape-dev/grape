@@ -93,6 +93,7 @@ jobs:
           # Issue #5415：事件页阶段徽标/迷你进度条 + 流水线阶段入口
           node tests/js/test_issue_5415_event_stage_badge.js
           node tests/js/test_issue_8094_role_chain.js
+          node tests/js/test_issue_8141_role_views.js
           node tests/js/test_issue8121_scene_naming.js
           # Issue #6693：事件返回需求详情——PR/#0 不得解析为 Issue 号，回列表前给提示
           node tests/js/test_issue_6693_event_back_issue_detail.js
@@ -329,6 +330,9 @@ jobs:
       - name: Scene naming pack regression (issue #8121)
         run: |
           python -m pytest -q tests/mgmt/test_issue8121_scene_naming.py
+      - name: Role display chain regression (issue #8141)
+        run: |
+          python -m pytest -q tests/runtime/im/test_issue8141_role_notify.py tests/mgmt/test_issue8141_knowledge_roles.py
       - name: Multi-repo credential regression (issue #5237)
         # 凭据多仓绑定的读取与展示口径（设备行 repo_keys、场景保存归属集合、
         # 作用域弹窗读写、认领集合匹配）集中在本套件；CI 显式清单制下不登记即无守卫。
@@ -1851,6 +1855,14 @@ jobs:
         # PR 声明的用例数也无法在 CI 上复算。
         run: |
           python -m pytest -q tests/runtime/test_issue_3424_task_env_file.py
+
+      - name: "dsh task-level env file channel regression (issue #7464)"
+        # Issue #7464：dsh 原生后端自报 task_env_file_channel，命中 /KEY|PASSWORD|SECRET|TOKEN/i
+        # 的场景自定义变量经任务级 env 文件下发（父 env 无明文、agent shell 可读、任务结束清理、
+        # 0600）。lint.yml 是逐文件白名单（无目录级兜底），未登记即 CI 零命中：能力位被摘除后
+        # 变量重新被 dsh 清洗的回归不会变红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7464_dsh_task_env_channel.py
 
       - name: "Session tmpdir cross-call persistence regression (issue #6872)"
         # Issue #6872：TASK_TMPDIR/SESSION_DIR 决策并入任务环境文件、经 BASH_ENV 每次

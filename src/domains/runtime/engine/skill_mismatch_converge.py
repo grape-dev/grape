@@ -197,6 +197,9 @@ def _default_set_status(repo_key: str, issue_number, target: str,
                 _row = c.fetchone()
                 db.commit()
             _owner = (_row[0] or "") if _row else ""
+            if changed:
+                from src.domains.runtime.awaiting_input import record_declaration
+                record_declaration(repo_key, num, reason or "skill_mismatch:recoverable")
             try:
                 from src.api.session_store import set_issue_stage
                 set_issue_stage(repo_key, f"#{num}", "awaiting_input", _owner)

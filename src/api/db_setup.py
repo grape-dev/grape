@@ -137,6 +137,7 @@ from src.domains.runtime.schema_ddl import (
     _AGENT_TASK_COMMIT_BINDINGS_DDL,
     _PR_FAILURE_DISPOSITION_DDL,
     _PR_INTERVENTION_TICKET_DDL,
+    # Issue #6859：逐 (repo, PR) 审查锚点（最近被审 head 持久化）
     _PR_REVIEW_ANCHOR_DDL,
 )
 
@@ -547,6 +548,7 @@ CREATE TABLE IF NOT EXISTS user_feedback (
     ("grape_t_task_commit_bindings", _AGENT_TASK_COMMIT_BINDINGS_DDL),
     ("grape_t_pr_failure_disposition", _PR_FAILURE_DISPOSITION_DDL),
     ("grape_t_pr_intervention_ticket", _PR_INTERVENTION_TICKET_DDL),
+    # Issue #6859：逐 (repo, PR) 审查锚点表（新装库首跑建表）
     ("grape_t_pr_review_anchor", _PR_REVIEW_ANCHOR_DDL),
 ]
 
@@ -2261,8 +2263,8 @@ _LEGACY_DOMAIN_LABELS = {
     "202611060004": ("runtime",),
     "202611070001": ("runtime",),
     "202611080004": ("runtime",),
-    "202611182015": ("runtime",),
     "202611100001": ("runtime",),
+    "202611182015": ("runtime",),
     "202611110004": ("runtime",),
     "202611110006": ("runtime",),
     "202611130001": ("runtime",),
@@ -3532,6 +3534,11 @@ register_migration(
     fn=_fn_scene_detect_jobs,
     domains=("mgmt",),
 )
+
+from src.domains.mgmt.migrations.scene_detect_jobs_principal import (  # noqa: E402
+    MIGRATION as _M_SCENE_DETECT_JOBS_PRINCIPAL,
+)
+register_migration(**_M_SCENE_DETECT_JOBS_PRINCIPAL)
 
 
 register_migration(
@@ -10732,7 +10739,7 @@ from src.domains.runtime.migrations.vcs_legacy_auth_metrics_columns import (
     verify_vcs_legacy_auth_metrics_columns as _post_vcs_legacy_auth_metrics_columns,
 )
 register_migration(
-    version="202612180001",
+    version="202612180002",
     name="issue7455-vcs-legacy-auth-metrics-columns",
     kind="safe",
     fn=_fn_vcs_legacy_auth_metrics_columns,
@@ -10769,6 +10776,19 @@ register_migration(
     fn=_fn_node_mem_capacity_columns,
     domains=("runtime",),
     post_check=_post_node_mem_capacity_columns,
+)
+
+from src.domains.runtime.migrations.worker_max_concurrent_column import (
+    add_worker_max_concurrent_column as _fn_worker_max_concurrent_column,
+    verify_worker_max_concurrent_column as _post_worker_max_concurrent_column,
+)
+register_migration(
+    version="202612270002",
+    name="issue4558-worker-max-concurrent-column",
+    kind="safe",
+    fn=_fn_worker_max_concurrent_column,
+    domains=("runtime",),
+    post_check=_post_worker_max_concurrent_column,
 )
 
 
@@ -12521,7 +12541,7 @@ register_migration(
 from src.kernel.security_keyring_store import TABLE_DDL as _SECURITY_KEYRING_DDL
 _NEW_TABLES.append(("grape_t_security_keyring", _SECURITY_KEYRING_DDL))
 
-from src.domains.runtime.migrations.runtime_credential_max_concurrent import (
+from src.domains.runtime.migrations.runtime_credential_max_concurrent import (  # noqa: E402
     add_runtime_credential_max_concurrent as _fn_rt_cred_max_concurrent,
     verify_runtime_credential_max_concurrent as _post_rt_cred_max_concurrent,
 )
@@ -12674,11 +12694,6 @@ from src.domains.runtime.migrations.event_skipped_lookup_indexes import (
 )
 register_migration(**_M_EVENT_SKIPPED_LOOKUP_INDEXES)
 
-from src.domains.mgmt.migrations.audit_logs_v2_schema import (
-    MIGRATION as _M_AUDIT_LOGS_V2_SCHEMA,
-)
-register_migration(**_M_AUDIT_LOGS_V2_SCHEMA)
-
 
 from src.domains.insight.observability.runtime_credential_tombstones import (
     ensure_table as _fn_grape_t_obs_runtime_credential_tombstones_table,
@@ -12716,3 +12731,54 @@ from src.domains.insight.migrations.account_mirror_tables import (
 )
 register_migration(**_M_INSIGHT_ACCOUNT_MIRROR_TABLES)
 
+
+def _fn_resolve_ghost_firing_events_issue4890() -> None:
+    from datetime import datetime, timezone
+    with db_lock:
+        c = db.cursor()
+        if not _table_present(c, "obs_alert_events"):
+            log.info("obs_alert_events 本库不存在，Issue #4890 幽灵 firing 存量清理跳过")
+            return
+        now_iso = datetime.now(timezone.utc).isoformat()
+        c.execute(
+            "UPDATE obs_alert_events SET status='resolved', resolved_at=?"
+            " WHERE id IN (1009, 1933, 3350) AND status='firing'",
+            (now_iso,))
+        db.commit()
+
+
+def _postcheck_resolve_ghost_firing_events_issue4890() -> None:
+    """后置校验：三条目标事件若存在则不得仍 firing（不存在 = 新库/无历史，放行）。"""
+    from src.kernel.domain_read import insight_lib
+    lib = insight_lib()
+    if lib is not None:
+        remaining = lib.count_firing_alert_events((1009, 1933, 3350))
+    else:
+        with db_lock:
+            c = db.cursor()
+            if not _table_present(c, "obs_alert_events"):
+                return
+            c.execute("SELECT COUNT(*) FROM obs_alert_events"
+                      " WHERE id IN (1009, 1933, 3350) AND status='firing'")
+            row = c.fetchone()
+            remaining = (row[0] if row else 0) or 0
+    if remaining > 0:
+        raise RuntimeError(
+            "202612270001 post_check 未收敛：alert:1009/1933/3350 仍 firing"
+            "（不盖章，下次启动重试）")
+    log.info("202612270001 post_check 通过：Issue #4890 幽灵 firing 存量事件已收敛")
+
+
+register_migration(
+    version="202612270001",
+    name="issue4890-resolve-ghost-firing-events",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_resolve_ghost_firing_events_issue4890,
+    post_check=_postcheck_resolve_ghost_firing_events_issue4890,
+)
+
+# ===== Issue #6859：逐 (repo, PR) 审查锚点表（202612160007）=====
+# 锚点持久化「最近被审 head」，独立于工作区、跨会话可读。新装库由 runtime/schema_ddl
+# 的 _PR_REVIEW_ANCHOR_DDL 首跑建表；存量库靠本条登记式迁移补建（IF NOT EXISTS 幂等）。
+# 注册已在上方 line 12530 完成，此处勿重复注册（F1 撞号修复）。

@@ -484,7 +484,9 @@ _WL_CACHE_TTL = 60.0
 RUNTIME_CONFIG_PATH = os.path.join(CONFIG_DIR, "runtime-config.json")
 
 _DEFAULT_TASK_TIMEOUT = 3600
-_DEFAULT_ISSUE_TARGET_ALLOWED_ORGS: tuple = ()
+# Issue 正文声明目标仓的默认白名单：内容仓所属 org（Issue #6853 跨仓内容任务）。
+# 只登记 provider:owner，跨平台同名 owner 不在此默认信任内（需显式登记）。
+_DEFAULT_ISSUE_TARGET_ALLOWED_ORGS = ("gitcode:Lingxi-HandsOn",)
 _DEFAULT_DEVSTAGE = {
     "template_id": "4ef59a2b4d3d4909aacd80f6007c00b2",
     "flavor_id": "23ebdfe3b2d34cc4b34a1aaf03d27c54",
@@ -552,6 +554,13 @@ def _first_nonempty(*vals) -> str:
 
 
 def get_issue_target_allowed_orgs() -> tuple:
+    """Issue 正文声明目标仓的信任白名单（provider:owner 或裸 owner 条目）。
+
+    正文是外部可控输入，正文声明的目标内容仓仅在「与宿主仓同平台同 org」或落在
+    本白名单内才并入换券授权面（Issue #6853 安全边界）。优先级：env
+    ``GRAPE_ISSUE_TARGET_ALLOWED_ORGS``（逗号分隔，``*`` 表示显式接受全量风险）>
+    runtime-config.json ``issue_target.allowed_orgs`` > 默认（内容仓所属 org）。
+    """
     raw = os.environ.get("GRAPE_ISSUE_TARGET_ALLOWED_ORGS", "").strip()
     if raw:
         return tuple(part.strip() for part in raw.split(",") if part.strip())
@@ -565,6 +574,7 @@ def get_issue_target_allowed_orgs() -> tuple:
 
 
 def get_runtime_task_timeout() -> int:
+    """任务超时家族单一来源（秒）。"""
     env = os.environ.get("RUNTIME_TASK_TIMEOUT", "").strip()
     if env:
         try:

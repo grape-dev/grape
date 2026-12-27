@@ -72,6 +72,16 @@ async def lifespan(app: FastAPI):
     except Exception as _bw_e:
         log.warning(f"kernel ports bind failed（GSB 注册可能失败）: {_bw_e}")
 
+    # Issue #7649：启动预检分支互斥守卫依赖（distributed_locks 表可读 + kernel 端口
+    # 装配）。缺失不阻断启动，但由 branch_guard 输出含依赖名的 WARNING 并标记守卫
+    # 不可用；状态挂到 app.state，供 /health 与 /health/realtime 观测。
+    try:
+        from src.domains.runtime.engine import branch_guard
+        app.state.branch_guard_dependency = branch_guard.dependency_preflight()
+    except Exception as _guard_preflight_err:  # noqa: BLE001 - 预检失败不阻断启动
+        log.warning(f"[branch-guard] startup dependency preflight skipped: "
+                    f"{_guard_preflight_err}")
+
 
     _gsb = getattr(app.state, "gsb", None)
     if _gsb is not None:
@@ -104,6 +114,9 @@ app = server_common.build_app(
     version=CONTRACT_VERSION,
     lifespan=lifespan,
 )
+
+from src.api.middleware import install_request_middleware
+install_request_middleware(app)
 
 from src.domains.runtime.routes import runtime, tasks, chat, runs
 from src.domains.runtime.routes import llm_proxy

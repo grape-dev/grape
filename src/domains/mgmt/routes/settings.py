@@ -2,6 +2,12 @@ from src.kernel.audit.decorators import audited
 
 import copy
 import json
+import os as _os_module
+
+# 纯 env：未设=None（禁用上限，不限 max_sandboxes）；五源注释：1.来源=沙箱池容量安全帽
+# 2.约束=单 Provider 最大沙箱数 3.影响=Provider 可配 max_sandboxes 上限 4.回退=None 不限制 5.定案=20 为经验值
+_sb_cap_raw = _os_module.environ.get("GRAPE_MAX_SANDBOXES_CAP")
+_MAX_SANDBOXES_CAP = int(_sb_cap_raw) if _sb_cap_raw else None  # None=禁用上限
 
 import re
 
@@ -1662,6 +1668,8 @@ def _build_cred_map(db, db_lock, include_owner: str = "") -> dict:
                          "repo_key": crepo_key or "", "org_id": corg_id or "",
                          "spec": cspec or "",
                          "cred_type": ccred_type or "worker", "platform": cplatform or "",
+                         # 远端 runtime 服务未升级时仍是旧列宽：缺列按「不限额」兜底，
+                         # 与存量默认值一致。
                          "max_concurrent": int(r[14] or 0) if len(r) > 14 else 0}
 
     for r in rows:
@@ -2249,6 +2257,8 @@ class RuntimeCredBody(BaseModel):
     platform_extra_config: dict = {}
     max_sandboxes: int = 10
     provider_id: str = ""
+    # Issue #6734：worker（凭据）维度总并发上限。0=不限额；>=1=同凭据下全部引擎
+    # active 合计上限。创建时生效；-1=未提供（创建按 0 不限额，改名时不修改）。
     max_concurrent: int = -1
 
 def _apply_credential_repo_keys(cid, repo_keys, scope: str = "") -> list[str]:
@@ -2474,12 +2484,15 @@ def create_runtime_credential(body: RuntimeCredBody,
     _is_personal = is_org_personal(_org_id) if _org_id else True
     _cred_org_id = "" if _is_personal else str(_org_id or "")
     token = "rta_" + secrets.token_urlsafe(32)
+    # Issue #6734：worker 总并发上限（-1=未提供 → 0 不限额；负数一律归 0）。
     try:
         _wmc_cred = int(getattr(body, "max_concurrent", -1) or 0)
     except (TypeError, ValueError):
         _wmc_cred = 0
     if _wmc_cred < 0:
         _wmc_cred = 0
+    # P3-5f-3：runtime_credentials 在 runtime 域；重名判定由原语以返回值上报
+    # （若让唯一约束异常冒泡，意图会被判为可重试失败而无限重放）
     from src.kernel.domain_read import runtime_lib as _rt_lib_cc
     from src.kernel import cross_write as _xw_cc
     _cc_out: dict = {}
@@ -2628,6 +2641,10 @@ def rename_runtime_credential(cid: str, body: RuntimeCredBody, user: dict = Depe
             from src.kernel.domain_read import runtime_lib as _rt_lib_rn
             from src.kernel import cross_write as _xw_rn
             def _assert_rename_ok(_rn_rc: int) -> None:
+                """受影响行=0 时区分「不存在 / 非 active / 同名幂等」。
+                MySQL 只计数**实际变更**的行，把名字改成同值是 0 行；不能据此判失败，
+                否则「只改 max_concurrent」的 PUT 会先撞 400。
+                """
                 if _rn_rc:
                     return
                 st = _rt.read_one_any("runtime_credential_name_status", (cid,))
@@ -2635,6 +2652,7 @@ def rename_runtime_credential(cid: str, body: RuntimeCredBody, user: dict = Depe
                     raise HTTPException(status_code=404, detail={"code": 404, "message": "凭据不存在"})
                 if (st[1] or "") != "active":
                     raise HTTPException(status_code=400, detail={"code": 400, "message": "仅 active 凭据可改名"})
+                # active 且 0 行 = 名称未变（同名幂等）→ 放行，继续同步 max_concurrent。
 
             _rn_n: dict = {}
             _rn_done = False
@@ -2652,6 +2670,8 @@ def rename_runtime_credential(cid: str, body: RuntimeCredBody, user: dict = Depe
                 _assert_rename_ok(int(_rn_n.get("n") or 0))
             else:
                 _assert_rename_ok(_rt.rename_runtime_credential(str(cid), name))
+            # Issue #6734：同一 PUT 通道可同步 worker 总并发上限（-1=未提供→不修改，
+            # 0=不限额）。不能写 `x or -1`：0 会被吞成 -1 导致无法清空上限。
             try:
                 _mc_new = int(getattr(body, "max_concurrent", -1))
             except (TypeError, ValueError):
@@ -2673,7 +2693,12 @@ class RuntimeCredMaxConcurrentBody(BaseModel):
 
 @router.put("/runtime-credentials/{cid}/max-concurrent", operation_id="settings_runtime_credential_max_concurrent", summary="Set worker max concurrency", description="Sets the worker-level total concurrency cap for a credential (0 = unlimited). Independent of rename; owner/scope unchanged.")
 @audited
-def set_runtime_credential_max_concurrent(cid: str, body: RuntimeCredMaxConcurrentBody, user: dict = Depends(require_org_member)):
+def set_runtime_credential_max_concurrent(cid: str, body: RuntimeCredMaxConcurrentBody, user: dict = Depends(require_no_session_token)):
+    """设置凭据的 worker 维度总并发上限（0=不限额）。仅 active 凭据可改。
+
+    独立于改名通道：走 ``_any_cursor(write=True)``（单库/三库同一路由），不再复用改名
+    结果做影响行判定。
+    """
     from src.kernel.session_manager import db, db_lock
     val = int(body.max_concurrent or 0)
     if val < 0:
@@ -2694,6 +2719,11 @@ def set_runtime_credential_max_concurrent(cid: str, body: RuntimeCredMaxConcurre
         except Exception as _e_old:
             log.warning(f"set_runtime_credential_max_concurrent: old value read failed "
                         f"cid={cid}: {_e_old}")
+        st = _rt.read_one_any("runtime_credential_name_status", (cid,))
+        if not st:
+            raise HTTPException(status_code=404, detail={"code": 404, "message": "凭据不存在"})
+        if (st[1] or "") != "active":
+            raise HTTPException(status_code=400, detail={"code": 400, "message": "仅 active 凭据可改并发上限"})
         try:
             _rt.set_runtime_credential_max_concurrent(str(cid), val)
             db.commit()
@@ -4629,7 +4659,7 @@ def create_sandbox_provider(body: dict, user: dict = Depends(require_no_session_
     enabled = 1 if body.get("enabled", True) else 0
     repo_key = (body.get("repo_key") or "").strip()
     max_sandboxes = int(body.get("max_sandboxes", 10))
-    if max_sandboxes < 1 or max_sandboxes > 20:
+    if max_sandboxes < 1 or (_MAX_SANDBOXES_CAP and max_sandboxes > _MAX_SANDBOXES_CAP):
         max_sandboxes = 10
     _scope_level = (body.get("scope_level") or "user").strip().lower()
     if _scope_level not in ("user", "repo", "global"):
@@ -4721,7 +4751,7 @@ def update_sandbox_provider(provider_id: str, body: dict, user: dict = Depends(r
 
         enabled_val = body.get("enabled")
         max_sandboxes = int(body.get("max_sandboxes", 10))
-        if max_sandboxes < 1 or max_sandboxes > 20:
+        if max_sandboxes < 1 or (_MAX_SANDBOXES_CAP and max_sandboxes > _MAX_SANDBOXES_CAP):
             max_sandboxes = 10
 
         _conn_changed = (endpoint != str(_old_endpoint or "")

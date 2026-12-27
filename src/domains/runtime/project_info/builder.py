@@ -2,11 +2,69 @@ import json, os, re, shutil, subprocess, hashlib, time
 from src.kernel.config import log, WORKSPACE_DIR
 from src.kernel.localfs import write_text as _atomic_write
 from src.kernel.repo_key import split_owner_repo, BASELINE_NAME_MAP, BASELINE_DESC_MAP, BASELINE_NAME_FALLBACK, BASELINE_DESC_FALLBACK, knowledge_obs_prefix
+from src.kernel.markdown_truncate import truncate_markdown
 
 _ANALYSIS_SUBDIR = "codegraph-repo"
 _GRAPH_FILE = "project-graph.md"
 _CAP_FILE = "project-capabilities.md"
 _META_FILE = ".metadata.json"
+
+# Issue #7590: project_info API 超时与截断阈值 — env 驱动，未设=None=禁用+INFO 日志（同 1221-2 B2 终极配方）
+# 登记 docs/issue-7590/pending-values.md — 生产部署必须设置以下 env 变量
+_PROJECT_INFO_API_TIMEOUT = int(os.environ.get("GRAPE_PROJECT_INFO_API_TIMEOUT") or 0) or None
+_B64_DETECT_MIN_LEN = int(os.environ.get("GRAPE_PROJECT_INFO_B64_MIN_LEN") or 0) or None
+_TITLE_MAX_LEN = int(os.environ.get("GRAPE_PROJECT_INFO_TITLE_MAX") or 0) or None
+_FEATURE_MAX_LEN = int(os.environ.get("GRAPE_PROJECT_INFO_FEATURE_MAX") or 0) or None
+_DIR_DESC_MAX_LEN = int(os.environ.get("GRAPE_PROJECT_INFO_DIR_DESC_MAX") or 0) or None
+if _PROJECT_INFO_API_TIMEOUT is None:
+    log.info("builder: _PROJECT_INFO_API_TIMEOUT disabled (env GRAPE_PROJECT_INFO_API_TIMEOUT not set); "
+             "see docs/issue-7590/pending-values.md")
+if _B64_DETECT_MIN_LEN is None:
+    log.info("builder: _B64_DETECT_MIN_LEN disabled (env GRAPE_PROJECT_INFO_B64_MIN_LEN not set); "
+             "see docs/issue-7590/pending-values.md")
+if _TITLE_MAX_LEN is None:
+    log.info("builder: _TITLE_MAX_LEN disabled (env GRAPE_PROJECT_INFO_TITLE_MAX not set); "
+             "see docs/issue-7590/pending-values.md")
+if _FEATURE_MAX_LEN is None:
+    log.info("builder: _FEATURE_MAX_LEN disabled (env GRAPE_PROJECT_INFO_FEATURE_MAX not set); "
+             "see docs/issue-7590/pending-values.md")
+if _DIR_DESC_MAX_LEN is None:
+    log.info("builder: _DIR_DESC_MAX_LEN disabled (env GRAPE_PROJECT_INFO_DIR_DESC_MAX not set); "
+             "see docs/issue-7590/pending-values.md")
+# Issue #7590: README 截断上限 — env 驱动，未设=None=禁用（不截断）+INFO 日志（同 1221-2 B2 终极配方）
+# 登记 docs/issue-7590/pending-values.md — 生产部署必须设置以下 env 变量
+_FALLBACK_LINES_MAX = int(os.environ.get("GRAPE_PROJECT_INFO_FALLBACK_LINES_MAX") or 0) or None
+_FALLBACK_DESC_MAX = int(os.environ.get("GRAPE_PROJECT_INFO_FALLBACK_DESC_MAX") or 0) or None
+_DIR_NOTES_MAX = int(os.environ.get("GRAPE_PROJECT_INFO_DIR_NOTES_MAX") or 0) or None
+_TECH_MAX = int(os.environ.get("GRAPE_PROJECT_INFO_TECH_MAX") or 0) or None
+_FEATURES_MAX = int(os.environ.get("GRAPE_PROJECT_INFO_FEATURES_MAX") or 0) or None
+_API_MAX = int(os.environ.get("GRAPE_PROJECT_INFO_API_MAX") or 0) or None
+_FEATURE_MIN_LINES = int(os.environ.get("GRAPE_PROJECT_INFO_FEATURE_MIN_LINES") or 0) or None
+_PROJECT_INFO_LOCAL_README_TIMEOUT = int(os.environ.get("GRAPE_PROJECT_INFO_LOCAL_README_TIMEOUT") or 0) or None
+if _FALLBACK_LINES_MAX is None:
+    log.info("builder: _FALLBACK_LINES_MAX disabled (env GRAPE_PROJECT_INFO_FALLBACK_LINES_MAX not set); "
+             "see docs/issue-7590/pending-values.md")
+if _FALLBACK_DESC_MAX is None:
+    log.info("builder: _FALLBACK_DESC_MAX disabled (env GRAPE_PROJECT_INFO_FALLBACK_DESC_MAX not set); "
+             "see docs/issue-7590/pending-values.md")
+if _DIR_NOTES_MAX is None:
+    log.info("builder: _DIR_NOTES_MAX disabled (env GRAPE_PROJECT_INFO_DIR_NOTES_MAX not set); "
+             "see docs/issue-7590/pending-values.md")
+if _TECH_MAX is None:
+    log.info("builder: _TECH_MAX disabled (env GRAPE_PROJECT_INFO_TECH_MAX not set); "
+             "see docs/issue-7590/pending-values.md")
+if _FEATURES_MAX is None:
+    log.info("builder: _FEATURES_MAX disabled (env GRAPE_PROJECT_INFO_FEATURES_MAX not set); "
+             "see docs/issue-7590/pending-values.md")
+if _API_MAX is None:
+    log.info("builder: _API_MAX disabled (env GRAPE_PROJECT_INFO_API_MAX not set); "
+             "see docs/issue-7590/pending-values.md")
+if _FEATURE_MIN_LINES is None:
+    log.info("builder: _FEATURE_MIN_LINES disabled (env GRAPE_PROJECT_INFO_FEATURE_MIN_LINES not set); "
+             "see docs/issue-7590/pending-values.md")
+if _PROJECT_INFO_LOCAL_README_TIMEOUT is None:
+    log.info("builder: _PROJECT_INFO_LOCAL_README_TIMEOUT disabled (env GRAPE_PROJECT_INFO_LOCAL_README_TIMEOUT not set); "
+             "see docs/issue-7590/pending-values.md")
 
 DEGRADED_REASON_NO_SOURCE = "no_source"
 DEGRADED_REASON_WORKTREE_PREPARE_FAILED = "worktree_prepare_failed"
@@ -76,7 +134,25 @@ _CODEGRAPH_INDEX_MISSING_MARKERS = (
     "no files indexed", "run codegraph index",
     "codegraph isn't available", "no .codegraph/ index exists", "codegraph not initialized",
 )
-_CODEGRAPH_UNINDEXED_MARKERS = _CODEGRAPH_INDEX_MISSING_MARKERS + ("no relevant code found",)
+_CODEGRAPH_UNINDEXED_MARKERS = (
+    "no files indexed",
+    "run codegraph index",
+    "no relevant code found",
+    "isn't available",
+    "is not available",
+    "no .codegraph index",
+    "no .codegraph/ index",
+    "no .codegraph/index",
+    ".codegraph index not found",
+    "not initialized",
+    "codegraph index missing",
+)
+# 纯 env：未设=None（禁用上限，读全文）；五源注释：1.来源=README 截断阈值
+# 2.约束=避免大文件全读入内存 3.影响=project_info 返回的 README 长度
+# 4.回退=None 不限制 5.已定案：代码默认 None（禁用）+ env 覆盖
+import os as _os_for_readme_limit
+_readme_max_raw = _os_for_readme_limit.environ.get("GRAPE_README_MAX_BYTES")
+_README_MAX_BYTES = int(_readme_max_raw) if _readme_max_raw else None  # None=禁用上限
 
 _DOC_FILE_EXTS = frozenset({".md", ".markdown", ".mdx"})
 _ASSET_FILE_EXTS = frozenset({
@@ -162,6 +238,9 @@ _GRAPH_TEMPLATE = """# Project Graph: {owner}/{repo}
 
 ## Core Call Chains
 {chains}
+
+## Key Function Return Structures
+{key_functions}
 
 ## Background Work & Scheduling
 {background_jobs}
@@ -332,7 +411,7 @@ def _api_tree_paths(repo_key: str, owner: str, rname: str, token: str = "") -> l
             req = urllib.request.Request(
                 f"{_api}/repos/{urllib.parse.quote(owner, safe='')}/{urllib.parse.quote(rname, safe='')}/contents/{_p}",
                 headers=_headers)
-            data = _json.load(urllib.request.urlopen(req, timeout=20))
+            data = _json.load(urllib.request.urlopen(req, timeout=_PROJECT_INFO_API_TIMEOUT))
             if isinstance(data, dict):
                 data = data.get("tree") or data.get("entries") or []
             for it in data or []:
@@ -348,13 +427,394 @@ def _api_tree_paths(repo_key: str, owner: str, rname: str, token: str = "") -> l
     return paths[:_degraded_tree_max_entries()]
 
 
-def _degraded_candidates_md(repo_key: str, token: str = "") -> tuple[str, str, str, str]:
-    owner, rname = split_owner_repo(repo_key)
+_DEPENDENCY_FILE_TECH = {
+    "requirements.txt": "Python (requirements.txt)",
+    "pyproject.toml": "Python (pyproject.toml)",
+    "setup.py": "Python (setup.py)",
+    "package.json": "Node.js (package.json)",
+    "tsconfig.json": "TypeScript (tsconfig.json)",
+    "go.mod": "Go (go.mod)",
+    "Cargo.toml": "Rust (Cargo.toml)",
+    "pom.xml": "Java/Maven (pom.xml)",
+    "build.gradle": "Java/Gradle (build.gradle)",
+    "Gemfile": "Ruby (Gemfile)",
+    "composer.json": "PHP (composer.json)",
+    "Dockerfile": "Docker (Dockerfile)",
+    "docker-compose.yml": "Docker Compose (docker-compose.yml)",
+    "compose.yaml": "Docker Compose (compose.yaml)",
+    "compose.yml": "Docker Compose (compose.yml)",
+}
+
+_README_TECH_PATTERNS = (
+    ("Python", r"\bpython\b"),
+    ("TypeScript", r"\btypescript\b"),
+    ("JavaScript", r"\bjavascript\b|\bnode(?:\.js)?\b"),
+    ("Go", r"\bgolang\b|\bgo\s+module\b"),
+    ("Rust", r"\brust\b|\bcargo\b"),
+    ("Java", r"\bjava\b|\bspring\s*boot\b|\bmaven\b|\bgradle\b"),
+    ("Kotlin", r"\bkotlin\b"),
+    ("Ruby", r"\bruby\b|\brails\b"),
+    ("PHP", r"\bphp\b|\blaravel\b"),
+    ("C#/.NET", r"\.net\b|\bc#\b|\bdotnet\b"),
+    ("React", r"\breact\b"),
+    ("Vue", r"\bvue(?:\.js)?\b"),
+    ("Angular", r"\bangular\b"),
+    ("FastAPI", r"\bfastapi\b"),
+    ("Flask", r"\bflask\b"),
+    ("Django", r"\bdjango\b"),
+    ("Express", r"\bexpress(?:\.js)?\b"),
+    ("Docker", r"\bdocker\b|\bdockerfile\b"),
+    ("Kubernetes", r"\bkubernetes\b|\bk8s\b"),
+    ("PostgreSQL", r"\bpostgres(?:ql)?\b"),
+    ("MySQL", r"\bmysql\b"),
+    ("SQLite", r"\bsqlite\b"),
+    ("Redis", r"\bredis\b"),
+    ("MongoDB", r"\bmongo(?:db)?\b"),
+    ("GraphQL", r"\bgraphql\b"),
+    ("gRPC", r"\bgrpc\b"),
+)
+
+_GENERIC_README_HEADINGS = (
+    "install", "安装", "license", "许可", "contribut", "贡献", "requirement", "依赖",
+    "testing", "测试", "setup", "quick start", "快速开始", "getting started", "开始",
+    "changelog", "更新日志", "contact", "联系", "acknowledg", "致谢", "sponsor", "赞助",
+    "table of contents", "目录",
+)
+_README_DIR_SECTION_HINTS = ("目录", "项目结构", "结构", "structure", "layout", "directory", "architecture")
+_README_FEATURE_SECTION_HINTS = ("feature", "功能", "highlight", "亮点", "capabilit")
+_README_API_SECTION_HINTS = ("api", "接口", "endpoint")
+_README_CANDIDATE_NAMES = (
+    "README.md", "readme.md", "README.MD", "README.rst", "README.txt",
+    "README", "README.markdown", "README.zh.md", "README.zh-CN.md",
+)
+
+
+def _is_readme_name(name: str) -> bool:
+    base = os.path.basename(str(name or "")).strip()
+    low = base.lower()
+    return low == "readme" or low.startswith("readme.")
+
+
+def _degraded_paths(repo_key: str, owner: str, rname: str, token: str = "") -> tuple[list[str], str]:
     paths = _git_tree_paths(repo_key)
     source = "git tree" if paths else ""
     if not paths:
         paths = _api_tree_paths(repo_key, owner, rname, token)
         source = "GitCode API" if paths else ""
+    if not paths:
+        paths = _local_worktree_paths(repo_key)
+        source = "local worktree" if paths else ""
+    return paths, source
+
+
+def _local_worktree_paths(repo_key: str) -> list[str]:
+    work = _analysis_dir(repo_key)
+    if not os.path.isdir(work):
+        return []
+    max_entries = _degraded_tree_max_entries()
+    paths = []
+    for root, dirs, files in os.walk(work):
+        dirs[:] = sorted(d for d in dirs if d not in _MD_SCAN_SKIP_DIRS)
+        rel_root = os.path.relpath(root, work).replace(os.sep, "/")
+        for d in dirs:
+            if len(paths) >= max_entries:
+                return paths
+            paths.append(d if rel_root == "." else f"{rel_root}/{d}")
+        for fn in sorted(files):
+            if len(paths) >= max_entries:
+                return paths
+            paths.append(fn if rel_root == "." else f"{rel_root}/{fn}")
+    return paths
+
+
+def _local_readme_text(repo_key: str) -> str:
+    work = _analysis_dir(repo_key)
+    if os.path.isdir(work):
+        try:
+            names = sorted(os.listdir(work))
+        except Exception:
+            names = []
+        for name in names:
+            if _is_readme_name(name):
+                p = os.path.join(work, name)
+                if os.path.isfile(p):
+                    try:
+                        with open(p, "r", encoding="utf-8", errors="replace") as f:
+                            raw = f.read(_README_MAX_BYTES)
+                        if raw.strip():
+                            return raw
+                    except Exception as e:
+                        log.warning(f"project-info: local worktree README read failed {repo_key}/{name}: {e}")
+    base = _repo_base_dir(repo_key)
+    if os.path.isdir(base):
+        for ref in ("origin/HEAD", "origin/main", "origin/master", "HEAD"):
+            code, out, _e = _run(["git", "--git-dir", base, "ls-tree", "--name-only", ref], timeout=_PROJECT_INFO_LOCAL_README_TIMEOUT)
+            if code != 0:
+                continue
+            for line in (out or "").splitlines():
+                name = line.strip()
+                if "/" in name or not _is_readme_name(name):
+                    continue
+                c2, out2, _e2 = _run(["git", "--git-dir", base, "show", f"{ref}:{name}"], timeout=_PROJECT_INFO_LOCAL_README_TIMEOUT)
+                if c2 == 0 and (out2 or "").strip():
+                    return out2[:_README_MAX_BYTES]
+    return ""
+
+
+def _decode_api_content(payload) -> str:
+    if isinstance(payload, str):
+        return payload
+    if not isinstance(payload, dict):
+        return ""
+    content = payload.get("content")
+    if content is None:
+        return ""
+    if isinstance(content, list):
+        return "\n".join(str(x) for x in content)
+    if not isinstance(content, str):
+        return ""
+    encoding = str(payload.get("encoding") or "").lower()
+    looks_b64 = _B64_DETECT_MIN_LEN is not None and bool(re.fullmatch(r"[A-Za-z0-9+/=\s]+", content)) and len(content) > _B64_DETECT_MIN_LEN
+    if encoding == "base64" or (encoding == "" and looks_b64):
+        try:
+            import base64
+            return base64.b64decode(content).decode("utf-8", errors="replace")
+        except Exception:
+            return ""
+    return content
+
+
+def _api_readme(repo_key: str, owner: str, rname: str, token: str = "") -> str:
+    try:
+        import urllib.parse, urllib.request, json as _json
+        from src.kernel.repo import Repo
+        _repo = Repo(repo_key)
+        tok = token or _repo.bot_token
+        if not tok:
+            return ""
+        _api = _repo.api_base
+        headers = {"Authorization": "Bearer " + tok, "User-Agent": "Mozilla/5.0"}
+        base_url = (
+            f"{_api}/repos/{urllib.parse.quote(owner, safe='')}/"
+            f"{urllib.parse.quote(rname, safe='')}/contents"
+        )
+        candidates = []
+        _t0 = time.time()
+        try:
+            req = urllib.request.Request(base_url + "/", headers=headers)
+            log.info("project-info: api readme list %s", base_url + "/")
+            data = _json.load(urllib.request.urlopen(req, timeout=_PROJECT_INFO_API_TIMEOUT))
+            log.info("project-info: api readme list ok (%dms)", int((time.time() - _t0) * 1000))
+            items = data if isinstance(data, list) else (
+                (data.get("tree") or data.get("entries") or []) if isinstance(data, dict) else []
+            )
+            for it in items or []:
+                p = it.get("path") if isinstance(it, dict) else (it if isinstance(it, str) else "")
+                if p and "/" not in p.strip("/") and _is_readme_name(p):
+                    candidates.append(p)
+                    break
+        except Exception as e:
+            log.warning("project-info: api readme list failed: %s", e)
+        if not candidates:
+            candidates = list(_README_CANDIDATE_NAMES)
+        for path in candidates:
+            _t0 = time.time()
+            try:
+                req = urllib.request.Request(
+                    f"{base_url}/{urllib.parse.quote(path, safe='/')}", headers=headers)
+                log.info("project-info: api readme fetch %s", path)
+                data = _json.load(urllib.request.urlopen(req, timeout=_PROJECT_INFO_API_TIMEOUT))
+                log.info("project-info: api readme fetch ok %s (%dms)", path, int((time.time() - _t0) * 1000))
+                text = _decode_api_content(data)
+                if text and text.strip():
+                    return text[:_README_MAX_BYTES]
+            except Exception as e:
+                log.warning("project-info: api readme fetch failed %s: %s", path, e)
+                continue
+        return ""
+    except Exception as e:
+        log.warning(f"project-info: api README failed for {repo_key}: {e}")
+        return ""
+
+
+def _fetch_readme(repo_key: str, token: str = "") -> tuple[str, str]:
+    text = _local_readme_text(repo_key)
+    if text:
+        return text, "local git worktree"
+    owner, rname = split_owner_repo(repo_key)
+    text = _api_readme(repo_key, owner, rname, token)
+    if text:
+        return text, "GitCode API"
+    return "", ""
+
+
+def _parse_readme_text(text: str) -> dict:
+    out = {"title": "", "tech": [], "features": [], "api": [], "dir_notes": []}
+    if not text or not text.strip():
+        return out
+    lowered = text.lower()
+    for label, pat in _README_TECH_PATTERNS:
+        if re.search(pat, lowered):
+            out["tech"].append(label)
+
+    headings = []
+    features = []
+    api = []
+    dir_notes = []
+    fallback_lines = []
+    section = ""
+    in_fence = False
+    fence = ""
+    api_endpoint_re = re.compile(r"\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+`?(/[^\s`),;]+)")
+    dir_line_re = re.compile(r"^\s*[-*+]\s+`?([A-Za-z0-9_.\-/]+/?)[`]?\s*[:：\-—]\s*(.+?)\s*$")
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            marker = stripped[:3]
+            if not in_fence:
+                in_fence, fence = True, marker
+            elif marker == fence:
+                in_fence = False
+            continue
+        if in_fence:
+            continue
+        hm = re.match(r"^(#{1,6})\s+(.+?)\s*#*\s*$", line)
+        if hm:
+            headings.append((len(hm.group(1)), hm.group(2).strip()))
+            section = hm.group(2).strip().lower()
+            continue
+        if not stripped:
+            continue
+        if ((_FALLBACK_DESC_MAX is None or len(fallback_lines) < _FALLBACK_DESC_MAX) and not stripped.startswith(("#", "|", "```", "~~~"))
+                and not stripped.startswith(("-", "*", "+"))
+                and not re.match(r"^\d+\.\s", stripped)):
+            fallback_lines.append(stripped)
+        for am in api_endpoint_re.finditer(line):
+            entry = f"- {am.group(1).upper()} {am.group(2)}"
+            if entry not in api:
+                api.append(entry)
+        if any(h in section for h in _README_API_SECTION_HINTS):
+            if stripped.startswith(("-", "*", "+")) or re.match(r"^\d+\.\s", stripped):
+                entry = stripped.lstrip("-*+ ").strip()
+                if entry and entry not in api and (_FEATURE_MAX_LEN is None or len(entry) < _FEATURE_MAX_LEN):
+                    api.append(f"- {entry}")
+        if any(h in section for h in _README_FEATURE_SECTION_HINTS):
+            if stripped.startswith(("-", "*", "+")) or re.match(r"^\d+\.\s", stripped):
+                feat = stripped.lstrip("-*+ ").strip()
+                if feat and f"- {feat}" not in features and (_FEATURE_MAX_LEN is None or len(feat) < _FEATURE_MAX_LEN):
+                    features.append(f"- {feat}")
+        if _DIR_NOTES_MAX is None or len(dir_notes) < _DIR_NOTES_MAX:
+            dm = dir_line_re.match(line)
+            if dm:
+                target, desc = dm.group(1).strip(), dm.group(2).strip()
+                if target and desc and (_DIR_DESC_MAX_LEN is None or len(desc) < _DIR_DESC_MAX_LEN) and (
+                        target.endswith("/") or "/" in target
+                        or any(h in section for h in _README_DIR_SECTION_HINTS)):
+                    note = f"- `{target}`：{desc}"
+                    if note not in dir_notes:
+                        dir_notes.append(note)
+
+    title = ""
+    for lvl, htxt in headings:
+        if lvl == 1:
+            title = htxt
+            break
+    if not title and headings:
+        title = headings[0][1]
+    if not title and fallback_lines:
+        title = fallback_lines[0][:_TITLE_MAX_LEN]
+    if not features:
+        for lvl, htxt in headings:
+            if lvl in (2, 3):
+                norm = re.sub(r"[^\w\u4e00-\u9fff]+", " ", htxt.lower()).strip()
+                if norm and not any(g in norm for g in _GENERIC_README_HEADINGS):
+                    features.append(f"- {htxt}")
+        if not features and fallback_lines:
+            features = [f"- {ln[:_FEATURE_MAX_LEN]}" for ln in fallback_lines[:_FALLBACK_LINES_MAX]]
+    out["title"] = title
+    out["tech"] = out["tech"][:_TECH_MAX]
+    out["features"] = features[:_FEATURES_MAX]
+    out["api"] = api[:_API_MAX]
+    out["dir_notes"] = dir_notes[:_DIR_NOTES_MAX]
+    return out
+
+
+def _tech_stack_from_paths(paths: list[str]) -> list[str]:
+    found = []
+    for p in paths or []:
+        base = os.path.basename(str(p).rstrip("/")).lower()
+        for fname, label in _DEPENDENCY_FILE_TECH.items():
+            if base == fname.lower() and label not in found:
+                found.append(label)
+    return found
+
+
+def _degraded_capabilities_md(repo_key: str, token: str = "", paths: list | None = None,
+                              source: str = "", readme: tuple[str, str] | None = None) -> tuple[str, str, str]:
+    owner, rname = split_owner_repo(repo_key)
+    if paths is None:
+        paths, source = _degraded_paths(repo_key, owner, rname, token)
+    if readme is None:
+        readme = _fetch_readme(repo_key, token)
+    readme_text, readme_source = readme
+    parsed = _parse_readme_text(readme_text)
+    path_tech = _tech_stack_from_paths(paths)
+    tech_labels = list(parsed["tech"])
+    for label in path_tech:
+        if label not in tech_labels:
+            tech_labels.append(label)
+
+    tech_lines = []
+    if readme_source:
+        tech_lines.append(f"（降级：技术栈线索来自 {readme_source} README 与目录依赖文件，inferred）")
+    else:
+        tech_lines.append("未获取到 README：无法从 README 提取技术栈线索（降级，inferred）。")
+    if tech_labels:
+        tech_lines += [f"- {t}" for t in tech_labels]
+    elif readme_source:
+        tech_lines.append("- README 未出现明确技术栈关键词，需结合依赖清单确认")
+    if source:
+        tech_lines.append(f"- 目录候选来源：{source}")
+    tech = "\n".join(tech_lines)
+
+    feature_lines = []
+    if readme_source:
+        feature_lines.append(f"（降级：功能说明来自 {readme_source} README，inferred）")
+        if parsed.get("title"):
+            feature_lines.append(f"- 项目标题：{parsed['title']}")
+        feature_lines += parsed.get("features", [])
+        if _FEATURE_MIN_LINES is not None and len(feature_lines) <= _FEATURE_MIN_LINES:
+            feature_lines.append("- README 未列出明确功能章节")
+    else:
+        feature_lines.append("未获取到 README：无法从 README 提取功能说明（降级）。")
+    features = "\n".join(feature_lines)
+
+    api_lines = []
+    if readme_source:
+        api_lines.append(f"（降级：API 线索来自 {readme_source} README，inferred）")
+        if parsed.get("api"):
+            api_lines += parsed["api"]
+        else:
+            api_lines.append("- README 未声明 API 端点；可用 `grape git-repo contents` 查看路由文件")
+    else:
+        api_lines.append("未获取到 README：无法从 README 提取 API 端点信息（降级）。")
+    api = "\n".join(api_lines)
+    return tech, features, api
+
+
+def _degraded_note(cand_source: str, readme_source: str) -> str:
+    origins = [f"README 来自 {readme_source}" if readme_source else "未获取到 README"]
+    origins.append(f"目录候选来自 {cand_source}" if cand_source else "目录候选未获取")
+    return (
+        "codegraph 不可用（codegraph unavailable），降级基线；来源："
+        + "、".join(origins) + "；建议安装 codegraph 获取完整图谱"
+    )
+
+
+def _degraded_candidates_md(repo_key: str, token: str = "") -> tuple[str, str, str, str]:
+    owner, rname = split_owner_repo(repo_key)
+    paths, source = _degraded_paths(repo_key, owner, rname, token)
     if not paths:
         return "", "", "", ""
     max_entries = _degraded_tree_max_entries()
@@ -489,7 +949,7 @@ def _write_baseline_db_via_lib(repo_key: str, display_name: str, name: str, file
         return False
 
 
-def _run(cmd: list, cwd: str = None, timeout: int = 300) -> tuple[int, str, str]:
+def _run(cmd: list, cwd: str = None, timeout: int | None = 300) -> tuple[int, str, str]:
     try:
         r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
         return r.returncode, (r.stdout or ""), (r.stderr or "")
@@ -581,9 +1041,7 @@ def _cap(text: str, limit: int, missing_reason: str = "") -> str:
         if missing_reason:
             return f"本节未生成：{missing_reason}"
         return "N/A（无对应内容）"
-    if len(text) > limit:
-        return text[:limit] + _TRUNC_MARKER
-    return text
+    return truncate_markdown(text, limit, _TRUNC_MARKER)
 
 
 def _docs_cap() -> int:
@@ -623,12 +1081,12 @@ def _codegraph_files(work: str) -> str:
 def _codegraph_unindexed(texts: list) -> bool:
     if not texts:
         return False
-    for idx, text in enumerate(texts):
+    for text in texts:
         stripped = (text or "").strip()
+        if not stripped:
+            return True
         lowered = stripped.lower()
         if any(marker in lowered for marker in _CODEGRAPH_UNINDEXED_MARKERS):
-            return True
-        if idx == 0 and not stripped:
             return True
     return False
 
@@ -793,6 +1251,7 @@ _GRAPH_SECTION_TITLES = {
     "Architecture Overview": "architecture",
     "Module Dependency Graph": "modules",
     "Core Call Chains": "chains",
+    "Key Function Return Structures": "key_functions",
     "Background Work & Scheduling": "background_jobs",
     "Error Handling & Observability": "error_handling",
     "Auth & Security": "auth_security",
@@ -1125,7 +1584,10 @@ def _docs_note(doc_index: dict | None = None) -> str:
             "文档全文由 contents 返回的 content 字段（base64）解码获取。"
         )
     else:
-        body = f"{prefix}：codegraph 不可用，未能生成 Markdown 基线；"
+        body = (
+            f"{prefix}：codegraph 不可用，未能生成 Markdown 基线；"
+            "建议安装 codegraph 获取完整图谱；"
+        )
         alt = (
             "替代命令 "
             "`grape git-repo tree --owner <owner> --repo <repo> --ref <branch> --depth single` 或 "
@@ -1204,10 +1666,13 @@ def _fetch_branches(repo_key: str, owner: str, rname: str, token: str = "") -> t
         max_pages = 100
         branches = []
         for page in range(1, max_pages + 1):
+            _t0 = time.time()
             req = urllib.request.Request(
                 f"{_api}/repos/{owner}/{rname}/branches?per_page={per_page}&page={page}",
                 headers=_headers)
-            data = _json.load(urllib.request.urlopen(req, timeout=20))
+            log.info("project-info: api branches page=%d %s/%s", page, owner, rname)
+            data = _json.load(urllib.request.urlopen(req, timeout=_PROJECT_INFO_API_TIMEOUT))
+            log.info("project-info: api branches ok page=%d (%dms)", page, int((time.time() - _t0) * 1000))
             if isinstance(data, dict):
                 data = data.get("branches") or []
             for b in data or []:
@@ -1221,12 +1686,15 @@ def _fetch_branches(repo_key: str, owner: str, rname: str, token: str = "") -> t
             return None, ""
         default_branch = ""
         try:
+            _t0 = time.time()
             req2 = urllib.request.Request(f"{_api}/repos/{owner}/{rname}", headers=_headers)
-            info = _json.load(urllib.request.urlopen(req2, timeout=20))
+            log.info("project-info: api repo info %s/%s", owner, rname)
+            info = _json.load(urllib.request.urlopen(req2, timeout=_PROJECT_INFO_API_TIMEOUT))
+            log.info("project-info: api repo info ok (%dms)", int((time.time() - _t0) * 1000))
             if isinstance(info, dict):
                 default_branch = info.get("default_branch") or ""
-        except Exception:
-            pass
+        except Exception as e:
+            log.warning("project-info: api repo info failed %s/%s: %s", owner, rname, e)
         return branches, default_branch
     except Exception:
         return None, ""
@@ -1242,10 +1710,13 @@ def _fetch_latest_commit(repo_key: str, owner: str, rname: str, token: str = "")
             return None
         import json as _json
         _api = _repo.api_base
+        _t0 = time.time()
         req = urllib.request.Request(
             f"{_api}/repos/{owner}/{rname}/commits?per_page=1",
             headers={"Authorization": "Bearer " + tok, "User-Agent": "Mozilla/5.0"})
-        commits = _json.load(urllib.request.urlopen(req, timeout=20))
+        log.info("project-info: api latest commit %s/%s", owner, rname)
+        commits = _json.load(urllib.request.urlopen(req, timeout=_PROJECT_INFO_API_TIMEOUT))
+        log.info("project-info: api latest commit ok (%dms)", int((time.time() - _t0) * 1000))
         if commits:
             first = commits[0]
             return first.get("sha", "") if isinstance(first, dict) else ""
@@ -1303,6 +1774,7 @@ def _build_graph_md(repo_key: str, meta: dict, arch: str, modules: str, chains: 
         architecture=_cap(arch, _SECTION_CAP, _miss),
         modules=_cap(modules, _SECTION_CAP, _miss),
         chains=_cap(chains, _SECTION_CAP, _miss),
+        key_functions=_cap(extra.get("key_functions"), _SECTION_CAP, _miss),
         background_jobs=_cap(extra.get("background_jobs"), _SECTION_CAP, _miss),
         error_handling=_cap(extra.get("error_handling"), _SECTION_CAP, _miss),
         auth_security=_cap(extra.get("auth_security"), _SECTION_CAP, _miss),
@@ -1476,7 +1948,21 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
     if not _codegraph_available():
         _warn_codegraph_missing(repo_key)
         arch_md, modules_md, key_files_md, cand_source = _degraded_candidates_md(repo_key, token)
+        paths, path_source = _degraded_paths(repo_key, owner, rname, token)
         if not cand_source:
+            cand_source = path_source
+        readme_text, readme_source = _fetch_readme(repo_key, token)
+        readme_parsed = _parse_readme_text(readme_text)
+        if readme_source:
+            title = readme_parsed.get("title") or ""
+            if title:
+                arch_md = (arch_md + f"\n- README 标题：{title}") if arch_md else (
+                    f"codegraph 不可用，降级生成；README 标题：{title}")
+            dir_notes = readme_parsed.get("dir_notes") or []
+            if dir_notes:
+                note_block = f"README 目录说明（降级，来自 {readme_source}）：\n" + "\n".join(dir_notes)
+                modules_md = (modules_md + "\n\n" + note_block) if modules_md else note_block
+        if not cand_source and not readme_source:
             arch_md = "codegraph 不可用，降级生成"
         note = "codegraph unavailable, generated from README + GitCode API"
         meta["degraded_kind"] = "unavailable_candidates" if cand_source else "unavailable_no_source"
@@ -1505,6 +1991,19 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
         _write_file(repo_key, _GRAPH_FILE,
                     _build_graph_md(repo_key, meta, arch_md, modules_md, "", key_files_md))
         _write_file(repo_key, _CAP_FILE, _build_capabilities_md(repo_key, meta, "", "", ""))
+        meta["degraded"] = True
+        note = _degraded_note(cand_source, readme_source)
+        if cand_source and _is_docs_only(paths=_git_tree_paths_full(repo_key)):
+            note = _docs_note()
+        meta["note"] = note
+        meta["baseline_kind"] = "none"
+        tech_md, features_md, api_md = _degraded_capabilities_md(
+            repo_key, token, paths=paths, source=cand_source,
+            readme=(readme_text, readme_source))
+        _write_meta(repo_key, meta)
+        _write_file(repo_key, _GRAPH_FILE,
+                    _build_graph_md(repo_key, meta, arch_md, modules_md, "N/A", key_files_md))
+        _write_file(repo_key, _CAP_FILE, _build_capabilities_md(repo_key, meta, tech_md, features_md, api_md))
         return {"ok": True, "degraded": True, "reason": "codegraph unavailable"}
 
     work = _ensure_analysis_worktree(repo_key, token, default_branch=default_branch)
@@ -1529,6 +2028,7 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
         _write_local_meta(repo_key, meta)
         return {"ok": False, "degraded": True, "reason": "lock lost during build"}
     chains = _codegraph_explore(work, "API routes endpoints handlers", 10)
+    key_functions = _codegraph_explore(work, "key function signatures return types return structures", 10)
     files = _codegraph_files(work)
     if renew_fn and not renew_fn():
         log.warning(f"project-info: lock lost during build for {repo_key}, aborting")
@@ -1580,6 +2080,9 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
     if default_branch:
         meta["default_branch"] = default_branch
 
+    doc_index = _scan_markdown(work)
+    docs_only = _is_docs_only(doc_index)
+    unindexed = _codegraph_unindexed([files, arch, modules, chains, tech, features, api])
     if docs_only:
         meta["baseline_kind"] = "docs"
         meta["degraded"] = False
@@ -1609,6 +2112,11 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
             "stage": "index",
         }
         meta["fallback"] = _degraded_fallback()
+        meta["note"] = (
+            "codegraph 索引缺失（codegraph index missing，未索引到有效章节），降级基线；"
+            "建议安装并初始化 codegraph（codegraph init）获取完整图谱"
+        )
+        meta["baseline_kind"] = "code"
     else:
         meta["degraded"] = False
         meta["degraded_kind"] = ""
@@ -1626,6 +2134,7 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
         docs_digest = None
     meta["sections_available"] = _sections_available(
         {"architecture": arch, "modules": modules, "chains": chains,
+         "key_functions": key_functions,
          "background_jobs": bg, "error_handling": errh, "auth_security": auth,
          "deployment": deploy, "key_files": files},
         {"tech_stack": tech, "features": features, "api": api, "integrations": integ,
@@ -1633,6 +2142,7 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
     meta["build_ms"] = int((time.perf_counter() - _build_start) * 1000)
     meta["sections_char_counts"] = {
         "graph_arch": len(arch), "graph_modules": len(modules), "graph_chains": len(chains),
+        "graph_key_functions": len(key_functions),
         "graph_bg": len(bg), "graph_err": len(errh), "graph_auth": len(auth), "graph_deploy": len(deploy),
         "graph_files": len(files),
         "caps_tech": len(tech), "caps_features": len(features), "caps_api": len(api),
@@ -1641,7 +2151,8 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
     if docs_digest is not None:
         meta["sections_char_counts"]["caps_docs"] = len(docs_digest)
     _write_meta(repo_key, meta)
-    graph_extra = {"background_jobs": bg, "error_handling": errh, "auth_security": auth, "deployment": deploy}
+    graph_extra = {"key_functions": key_functions, "background_jobs": bg, "error_handling": errh,
+                   "auth_security": auth, "deployment": deploy}
     caps_extra = {"integrations": integ, "skills_agents": skagents, "data_model": dmodel,
                   "config": cfg, "docs_digest": docs_digest}
     _write_file(repo_key, _GRAPH_FILE, _build_graph_md(repo_key, meta, arch, modules, chains, files, graph_extra))

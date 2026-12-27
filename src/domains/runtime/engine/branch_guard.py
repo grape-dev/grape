@@ -9,6 +9,7 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 import contextlib
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -876,8 +877,145 @@ def branch_lease(repo_key: str, head_branch: str, expected_remote_sha: str | Non
 
 
 
-def _ancestor_relation(ancestor: str, descendant: str, repo_dir: str = "") -> bool | None:
-    if not ancestor or not descendant or not repo_dir:
+SHA_PRECHECK_ENV = "GRAPE_BRANCH_GUARD_SHA_PRECHECK"
+SHA_UNAVAILABLE_WINDOW_SECONDS = 60.0
+_SHA_UNAVAILABLE_DEDUPER = None
+_SHA_UNAVAILABLE_DEDUPER_LOCK = threading.Lock()
+
+
+def _sha_precheck_enabled() -> bool:
+    """可达性预检回滚开关：``GRAPE_BRANCH_GUARD_SHA_PRECHECK=off`` 恢复旧行为。"""
+    return (os.environ.get(SHA_PRECHECK_ENV) or "").strip().lower() != "off"
+
+
+def _sha_unavailable_deduper():
+    global _SHA_UNAVAILABLE_DEDUPER
+    if _SHA_UNAVAILABLE_DEDUPER is None:
+        with _SHA_UNAVAILABLE_DEDUPER_LOCK:
+            if _SHA_UNAVAILABLE_DEDUPER is None:
+                from src.kernel.log_dedupe import WindowDeduper
+                _SHA_UNAVAILABLE_DEDUPER = WindowDeduper(
+                    SHA_UNAVAILABLE_WINDOW_SECONDS, max_keys=4096)
+    return _SHA_UNAVAILABLE_DEDUPER
+
+
+def _worktree_available(repo_dir: str) -> bool:
+    if not repo_dir or not os.path.isdir(repo_dir):
+        return False
+    if not os.access(repo_dir, os.R_OK | os.X_OK):
+        return False
+    if os.path.exists(os.path.join(repo_dir, ".git")):
+        return True
+    return (os.path.isfile(os.path.join(repo_dir, "HEAD"))
+            and os.path.isdir(os.path.join(repo_dir, "objects")))
+
+
+def _fetch_missing_commit(sha: str, repo_dir: str, target: str = "",
+                          token: str = "", repo_key: str = "") -> bool:
+    """对象缺失时按目标 ref/sha 依次向 origin fetch，任一命中即止。"""
+    from src.domains.runtime.engine.repogit import _run_git
+    candidates: list[str] = []
+    _target = str(target or "").strip()
+    if _target:
+        if _target.startswith("refs/"):
+            candidates.append(_target)
+        elif (len(_target) == 40
+              and all(c in "0123456789abcdef" for c in _target.lower())):
+            candidates.append(_target)
+        else:
+            candidates.append(f"refs/heads/{_target}")
+    if str(sha) not in candidates:
+        candidates.append(str(sha))
+    for ref in candidates:
+        try:
+            r = _run_git(["-C", repo_dir, "fetch", "--no-tags", "origin", ref],
+                         timeout=60, token=token, repo_key=repo_key)
+        except Exception as e:
+            _safe_debug(f"branch guard fetch missing sha failed "
+                        f"{str(sha)[:12]} ref={ref}: {e}")
+            continue
+        if r is None or r.returncode != 0:
+            continue
+        if _object_present(str(sha), repo_dir):
+            return True
+    return False
+
+
+def _warn_sha_unavailable(repo: str, missing: list, target: str,
+                          ancestor: str, descendant: str, repo_dir: str) -> None:
+    """输出 ``guard_sha_unavailable`` 三元组告警；同三元组按窗口节流。"""
+    key = f"{repo_dir}|{ancestor}|{descendant}"
+    decision = _sha_unavailable_deduper().note(key)
+    sha_txt = ",".join(str(s) for s in missing) or str(ancestor)
+    target_txt = target or "-"
+    if not decision.emit_full:
+        _safe_debug(
+            f"branch guard guard_sha_unavailable suppressed repo={repo} "
+            f"sha={sha_txt} target={target_txt} folded={decision.folded}")
+        return
+    if decision.folded:
+        log.warning(
+            f"branch guard guard_sha_unavailable summary repo={repo} "
+            f"sha={sha_txt} target={target_txt} folded={decision.folded}")
+    log.warning(
+        f"branch guard guard_sha_unavailable repo={repo} sha={sha_txt} "
+        f"target={target_txt} ancestor={str(ancestor)[:12]} "
+        f"descendant={str(descendant)[:12]}")
+
+
+def _ensure_sha_objects_available(ancestor: str, descendant: str, repo_dir: str,
+                                  *, repo_key: str = "", target: str = "",
+                                  token: str = "") -> bool:
+    """对象库缺失时探测 token 并补拉缺失提交；不可用时告警并返回 False。"""
+    if not _worktree_available(repo_dir):
+        log.warning(
+            f"branch guard guard_worktree_unavailable "
+            f"repo={repo_key or repo_dir or '-'} path={repo_dir or '-'}")
+        return False
+    missing = [s for s in (str(ancestor), str(descendant))
+               if not _object_present(s, repo_dir)]
+    if missing:
+        _token = str(token or "")
+        if not _token and repo_key:
+            try:
+                from src.domains.mgmt.public import workflow_probe_token
+                _token = workflow_probe_token(repo_key) or ""
+            except Exception as _e:
+                log.debug(
+                    f"branch guard token probe unavailable "
+                    f"repo={repo_key}: {type(_e).__name__}: {_e}")
+                _token = ""
+        _fetch_missing_commit(missing[0], repo_dir, target,
+                              token=_token, repo_key=repo_key)
+        missing = [s for s in missing if not _object_present(s, repo_dir)]
+    if missing:
+        _warn_sha_unavailable(repo_key or repo_dir, missing, target,
+                              str(ancestor), str(descendant), repo_dir)
+        return False
+    return True
+
+
+def _ancestor_relation(ancestor: str, descendant: str, repo_dir: str = "",
+                       *, repo_key: str = "", target: str = "",
+                       token: str = "") -> bool | None:
+    """判定 ``ancestor`` 是否为 ``descendant`` 的祖先（``git merge-base --is-ancestor``）。
+
+    Issue #2314：漂移判定从「sha 等值比较」改为「祖先关系」，必须能区分三种结果，
+    且**拿不准就不能放行**：
+
+    - True：祖先关系成立（remote 只是落后于本地 → 合法 fast-forward）；
+    - False：两者线性无关（真分叉 → 阻断）；
+    - None：无法判定（无 ``repo_dir``、对象不在本地对象库、git 异常/超时）→ 调用方
+      按 fail-closed 处理，等价于旧行为「不一致即阻断」，不放大风险。
+    """
+    if not ancestor or not descendant:
+        return None
+    if _sha_precheck_enabled():
+        if not _ensure_sha_objects_available(
+                ancestor, descendant, repo_dir, repo_key=repo_key,
+                target=target, token=token):
+            return None
+    elif not repo_dir:
         return None
     try:
         from src.domains.runtime.engine.repogit import _run_git
@@ -899,12 +1037,13 @@ def _ancestor_relation(ancestor: str, descendant: str, repo_dir: str = "") -> bo
 
 
 def _object_present(sha: str, repo_dir: str) -> bool:
+    """``sha`` 是否已在本地对象库（祖先关系判定的前提，缺失即不可判定）。"""
     if not sha or not repo_dir:
         return False
     try:
         from src.domains.runtime.engine.repogit import _run_git
-        r = _run_git(["-C", repo_dir, "rev-parse", "--verify", "--quiet",
-                      f"{sha}^{{commit}}"], timeout=15)
+        r = _run_git(["-C", repo_dir, "cat-file", "-e", f"{sha}^{{commit}}"],
+                     timeout=15)
     except Exception as e:
         log.warning(f"branch guard object probe failed {str(sha)[:12]}: {e}")
         return False
@@ -2012,6 +2151,91 @@ def _record_guard_degraded(reason: str, level: str) -> None:
         log.warning(f"branch guard degraded level={level} reason={reason}")
     except Exception:
         return
+
+
+# Issue #7649：worker 启动期依赖预检状态。守卫依赖 distributed_locks 表与 kernel
+# 端口装配；缺失时启动不阻断，但要留下含依赖名的 WARNING 并把守卫标为不可用，
+# 由 /health、/health/realtime 等诊断面读取，避免依赖缺失只表现为一次不知情的 fail-open。
+GUARD_DEPENDENCY_PORTS = ("pipeline",)
+GUARD_DEPENDENCY_STATE: dict = {
+    "checked": False, "available": None, "missing": [],
+    "checked_at": "", "reason": "",
+}
+
+
+def _probe_distributed_locks() -> str:
+    """探测 distributed_locks 表可读；返回空串=可读，否则返回依赖名。"""
+    try:
+        from src.kernel.session_manager import db, db_lock
+        with db_lock:
+            cur = db.cursor()
+            cur.execute("SELECT 1 FROM distributed_locks LIMIT 1")
+            cur.fetchone()
+        return ""
+    except Exception as e:  # noqa: BLE001 - 探测失败按依赖缺失上报
+        _safe_debug(f"branch guard distributed_locks probe failed: "
+                    f"{e.__class__.__name__}: {e}")
+        return "distributed_locks"
+
+
+def _probe_guard_ports() -> list[str]:
+    """探测守卫经 kernel 端口调用的原语是否已装配；返回缺失端口名。"""
+    missing = []
+    for name in GUARD_DEPENDENCY_PORTS:
+        try:
+            mod = importlib.import_module(f"src.kernel.ports.{name}")
+            if not mod.is_bound():
+                missing.append(f"kernel-port:{name}")
+        except Exception as e:  # noqa: BLE001 - 导入失败即端口不可用
+            _safe_debug(f"branch guard kernel port probe failed: {name}: "
+                        f"{e.__class__.__name__}: {e}")
+            missing.append(f"kernel-port:{name}")
+    return missing
+
+
+def record_dependency_preflight(missing: list) -> dict:
+    """记录一次依赖预检结果，并在缺失时输出含依赖名的 WARNING。"""
+    missing = [str(m) for m in missing if str(m)]
+    stamp = datetime.now(timezone.utc).isoformat()
+    GUARD_DEPENDENCY_STATE.update({
+        "checked": True,
+        "available": not missing,
+        "missing": missing,
+        "checked_at": stamp,
+        "reason": "" if not missing else ERR_CODE_DEPENDENCY_NOT_ASSEMBLED,
+    })
+    if missing:
+        try:
+            log.warning(
+                "branch guard dependency not assembled: "
+                f"{', '.join(missing)} reason={ERR_CODE_DEPENDENCY_NOT_ASSEMBLED}; "
+                "guard marked unavailable")
+        except Exception:  # noqa: BLE001 - 告警失败不影响启动
+            pass
+    return guard_availability()
+
+
+def dependency_preflight() -> dict:
+    """启动期预检守卫依赖（模块 / distributed_locks 表 / kernel 端口）。"""
+    missing = _missing_hook_deps()
+    lock_missing = _probe_distributed_locks()
+    if lock_missing:
+        missing.append(lock_missing)
+    for port_name in _probe_guard_ports():
+        if port_name not in missing:
+            missing.append(port_name)
+    return record_dependency_preflight(missing)
+
+
+def guard_availability() -> dict:
+    """返回当前记录的守卫依赖可用性（供健康/诊断面读取）。"""
+    return {
+        "checked": bool(GUARD_DEPENDENCY_STATE["checked"]),
+        "available": GUARD_DEPENDENCY_STATE["available"],
+        "missing": list(GUARD_DEPENDENCY_STATE["missing"]),
+        "checked_at": GUARD_DEPENDENCY_STATE["checked_at"],
+        "reason": GUARD_DEPENDENCY_STATE["reason"],
+    }
 
 
 def _fail_open(reason: str, user_hint: str = "分支守卫降级运行，推送已放行（fail-open）",

@@ -1,4 +1,15 @@
 var _AGENT_TYPES = {};  // 全局 Agent 类型缓存（由 app.js 填充）
+function _safeT(key, vars, fallback) {
+  if (typeof vars === 'string' && fallback === undefined) { fallback = vars; vars = undefined; }
+  try {
+    var _i18n = (typeof window !== 'undefined' && window.I18N) || (typeof I18N !== 'undefined' ? I18N : null);
+    if (_i18n && typeof _i18n.t === 'function') {
+      var v = _i18n.t(key, vars, fallback);
+      if (v !== undefined && v !== null) return v;
+    }
+  } catch (e) {}
+  return fallback !== undefined ? fallback : key;
+}
 
 // 全局工具：UTC ISO 时间字符串（后端 normalize_event_time 归一化，带 +00:00 偏移）转本地展示。
 // 支持 'YYYY-MM-DD HH:MM:SS'（视为 UTC，SQLite 语义兜底）、ISO 毫秒 + 时区偏移（±HH:MM / Z）。
@@ -223,12 +234,7 @@ const API = (() => {
   _consumeBindSuccessMark();
 
   function _reauthNoticeText(key, provider, fallback) {
-    try {
-      if (typeof I18N !== 'undefined' && I18N.t) {
-        return I18N.t('app.error.' + key, {label: _reauthProviderLabel(provider)}, fallback);
-      }
-    } catch (e) {}
-    return fallback;
+    return _safeT('app.error.' + key, {label: _reauthProviderLabel(provider)}, fallback);
   }
 
   // reauth 提示条：不整页跳转，只在当前页面渲染可读提示 + 账号设置入口（#account/profile）
@@ -386,7 +392,7 @@ const API = (() => {
       _refreshGateStartedAt = now;
     }
     if (_refreshAttempts >= _MAX_REFRESH_ATTEMPTS) {
-      const limitErr = new Error(I18N.t('common.session_expired'));
+      const limitErr = new Error(_safeT('common.session_expired'));
       limitErr.refreshThrottled = true;
       return Promise.reject(limitErr);
     }
@@ -529,7 +535,7 @@ const API = (() => {
       if (e.name === 'AbortError' || e instanceof TypeError) throw e;
       // R11-2: doRefresh already cleared token + called showLogin.
       // No need to duplicate here — just throw the session_expired error.
-      const expired = new Error(I18N.t('common.session_expired'));
+      const expired = new Error(_safeT('common.session_expired'));
       if (e && (e.sessionExpired || e.status === 401)) expired.sessionExpired = true;
       throw expired;
     });
@@ -549,11 +555,11 @@ const API = (() => {
     var original = String(d.message || '').trim()
     if (original) {
       if (original.indexOf('权限不足') === 0 || /^permission denied/i.test(original)) return original
-      return I18N.t('common.permission_denied_with_detail', {detail: original})
+      return _safeT('common.permission_denied_with_detail', {detail: original})
     }
     var cap = String(d.capability || '').trim()
-    if (cap) return I18N.t('common.permission_denied_missing', {capability: cap})
-    return I18N.t('common.permission_denied_title') || '权限不足'
+    if (cap) return _safeT('common.permission_denied_missing', {capability: cap})
+    return _safeT('common.permission_denied_title', null, '权限不足')
   }
   function _decoratePermissionError(err, status, detail) {
     if (!err || status !== 403) return err
@@ -583,7 +589,7 @@ const API = (() => {
             || /\/api\/auth\/login\/[^/]+\/associate$/.test(reqUrl);
           if (!localStorage.getItem('token') || isPublicAuthEndpoint) {
             var detail = (err && err.detail) || {};
-            var e = new Error(detail.message || I18N.t('common.request_failed', {status: 401}));
+            var e = new Error(detail.message || _safeT('common.request_failed', {status: 401}));
             e.status = 401;
             e.detail = detail;
             e.error_code = detail.error_code || '';
@@ -612,7 +618,7 @@ const API = (() => {
           if (isPublicAuthEndpoint) {
             // Public auth endpoint 401 — show backend message, don't clear token
             var detail33 = (err && err.detail) || {};
-            var e33 = new Error(detail33.message || I18N.t('common.request_failed', {status: 401}));
+            var e33 = new Error(detail33.message || _safeT('common.request_failed', {status: 401}));
             e33.status = 401;
             e33.error_code = detail33.error_code || '';
             throw e33;
@@ -622,7 +628,7 @@ const API = (() => {
           if (typeof app !== 'undefined' && app.showLogin) app.showLogin();
           // Issue #3734: 会话失效广播——tasks 看板收到即停轮询并给出重新登录入口
           _notifySessionExpired();
-          throw new Error(err?.detail?.message || I18N.t('common.session_expired'));
+          throw new Error(err?.detail?.message || _safeT('common.session_expired'));
         });
       }
       // 组织上下文自愈（Issue #4962 联调）：客户端残留/继承了「当前用户不是成员」的
@@ -640,7 +646,7 @@ const API = (() => {
           var _isOrgNotMember = _code === 'ORG_NOT_MEMBER'
             || _msg.indexOf('不是该组织的成员') >= 0 || _msg.indexOf('not a member') >= 0;
           if (!_isOrgNotMember) {
-            var _e403 = new Error(_msg || I18N.t('common.request_failed', {status: 403}));
+            var _e403 = new Error(_msg || _safeT('common.request_failed', {status: 403}));
             _e403.status = 403;
             _e403.detail = _d;
             _e403.error_code = _code;
@@ -661,7 +667,7 @@ const API = (() => {
         const detail = (err && err.detail) || {};
         const msg = r.status === 403
           ? _permissionDeniedMessage(detail)
-          : (detail.message || I18N.t('common.request_failed', {status: r.status}));
+          : (detail.message || _safeT('common.request_failed', {status: r.status}));
         const e = new Error(msg);
         e.status = r.status;
         e.errors = detail.errors || null;
@@ -682,7 +688,7 @@ const API = (() => {
     if (ct.indexOf('text/html') !== -1) {
       // R8-1: 200 + HTML is not necessarily session expiry — it's more likely
       // an nginx/proxy misconfiguration. Use neutral server_error for all HTML responses.
-      var e = new Error(I18N.t('common.server_error') || '服务器异常，请稍后重试');
+      var e = new Error(_safeT('common.server_error', null, '服务器异常，请稍后重试'));
       e.status = r.status;
       throw e;
     }
@@ -702,7 +708,7 @@ const API = (() => {
   // Issue #3563（Spec v2 B3）：401 reauth 抛出的错误携带 status/detail，
   // 供入口页（repos/templates）先判 status/action 再决定提示，不再直塞 check_failed 文案。
   function _reauthError(detail) {
-    var e = new Error((detail && detail.message) || I18N.t('common.request_failed', {status: 401}));
+    var e = new Error((detail && detail.message) || _safeT('common.request_failed', {status: 401}));
     e.status = 401;
     e.detail = detail || {};
     e.reauth_required = true;
@@ -828,8 +834,8 @@ const API = (() => {
     if (!key && status === 403) key = 'organizations.errors.forbidden';
     if (!key && status === 409) key = 'organizations.errors.conflict';
     if (!key && status === 404) key = 'organizations.errors.not_found';
-    if (!key) return e.message || I18N.t('common.request_failed', {status: status});
-    var localized = I18N.t(key);
+    if (!key) return e.message || _safeT('common.request_failed', {status: status});
+    var localized = _safeT(key);
     return (localized && localized !== key) ? localized : (e.message || localized || key);
   }
 
@@ -1079,7 +1085,7 @@ const API = (() => {
                     resolve(json2 || {message: xhr2.responseText});
                   } else {
                     const d2 = json2?.detail || {};
-                    const msg2 = xhr2.status === 403 ? _permissionDeniedMessage(d2) : (d2.message || I18N.t('common.request_failed', {status: xhr2.status}));
+                    const msg2 = xhr2.status === 403 ? _permissionDeniedMessage(d2) : (d2.message || _safeT('common.request_failed', {status: xhr2.status}));
                     const err2 = new Error(msg2);
                     err2.errors = d2.errors || null;
                     err2.status = xhr2.status;
@@ -1088,21 +1094,21 @@ const API = (() => {
                     reject(err2);
                   }
                 };
-                xhr2.onerror = () => reject(new Error(I18N.t('common.network_upload_error')));
+                xhr2.onerror = () => reject(new Error(_safeT('common.network_upload_error')));
                 xhr2.send(formData);
               }).catch(() => {
                 // Refresh failed — clear token + show login (same as before)
                 localStorage.removeItem('token');
                 localStorage.removeItem('user');
                 if (typeof app !== 'undefined' && app.showLogin) app.showLogin();
-                const err = new Error(json?.detail?.message || I18N.t('common.session_expired'));
+                const err = new Error(json?.detail?.message || _safeT('common.session_expired'));
                 err.errors = json?.detail?.errors || null;
                 reject(err);
               });
               return;  // Don't reject yet — refresh in progress
             }
             const dx = json?.detail || {};
-            const msgx = xhr.status === 403 ? _permissionDeniedMessage(dx) : (dx.message || I18N.t('common.request_failed', {status: xhr.status}));
+            const msgx = xhr.status === 403 ? _permissionDeniedMessage(dx) : (dx.message || _safeT('common.request_failed', {status: xhr.status}));
             const err = new Error(msgx);
             err.errors = dx.errors || null;
             err.status = xhr.status;
@@ -1111,7 +1117,7 @@ const API = (() => {
             reject(err);
           }
         };
-        xhr.onerror = () => reject(new Error(I18N.t('common.network_upload_error')));
+        xhr.onerror = () => reject(new Error(_safeT('common.network_upload_error')));
         xhr.send(formData);
       });
       });

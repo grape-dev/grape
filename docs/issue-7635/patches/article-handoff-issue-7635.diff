@@ -1,0 +1,830 @@
+diff --git a/skills/coding/content-generation/article-coding/grape/scripts/_handoff_kernel/git_archive.py b/skills/coding/content-generation/article-coding/grape/scripts/_handoff_kernel/git_archive.py
+index d749abf..2f6ef94 100644
+--- a/skills/coding/content-generation/article-coding/grape/scripts/_handoff_kernel/git_archive.py
++++ b/skills/coding/content-generation/article-coding/grape/scripts/_handoff_kernel/git_archive.py
+@@ -24,6 +24,7 @@ HEAD==快照但远端前进仍判 `base_sha_mismatch`（不放宽真实基线漂
+ 新增显式 `base_sha`（`done --base-sha`，`base_source=explicit`）优先于 prep/环境快照。
+ """
+ 
++import json
+ import os
+ import re
+ import shutil
+@@ -317,21 +318,13 @@ ASKPASS_TOKEN_ENVS = ("BOT_GITCODE_TOKEN", "USER_GITCODE_TOKEN",
+                       "BOT_TOKEN", "BOT_GITHUB_TOKEN")
+ 
+ 
+-def bootstrap_askpass_env():
+-    """平台通道一次性凭据：GIT_ASKPASS 读 token 环境白名单。
++def _askpass_env(token, username=""):
++    """把一次性 token 包成 GIT_ASKPASS 子进程 env。
+ 
+-    返回 ((临时目录, env), 命中的环境变量名)；token 环境变量一个都没设 → (None, "")。
+-    token 值只进子进程 env（GRAPE_GIT_PASS），不进返回值/日志/明细。
++    token 只进子进程 env，不写文件、不进返回值/日志/明细；调用方负责删除临时目录。
++    username 为空时不覆盖进程已有的 GRAPE_GIT_USER（askpass 缺省 oauth2）。
++    返回 ((临时目录, env), "")，与两个凭据通道同形。
+     """
+-    token = ""
+-    token_env = ""
+-    for key in ASKPASS_TOKEN_ENVS:
+-        value = os.environ.get(key, "").strip()
+-        if value:
+-            token, token_env = value, key
+-            break
+-    if not token:
+-        return None, ""
+     tdir = tempfile.mkdtemp(prefix="grape-askpass-")
+     script = Path(tdir) / "askpass.sh"
+     script.write_text(
+@@ -349,7 +342,77 @@ def bootstrap_askpass_env():
+         "GIT_TERMINAL_PROMPT": "0",
+         "GRAPE_GIT_PASS": token,
+     })
+-    return (tdir, env), token_env
++    if username:
++        env["GRAPE_GIT_USER"] = str(username)
++    return (tdir, env), ""
++
++
++def bootstrap_askpass_env():
++    """平台通道一次性凭据：GIT_ASKPASS 读 token 环境白名单。
++
++    返回 ((临时目录, env), 命中的环境变量名)；token 环境变量一个都没设 → (None, "")。
++    token 值只进子进程 env（GRAPE_GIT_PASS），不进返回值/日志/明细。
++    """
++    token = ""
++    token_env = ""
++    for key in ASKPASS_TOKEN_ENVS:
++        value = os.environ.get(key, "").strip()
++        if value:
++            token, token_env = value, key
++            break
++    if not token:
++        return None, ""
++    cred, _ = _askpass_env(token)
++    return cred, token_env
++
++
++def _origin_owner_repo(cwd, run):
++    """从 `git remote get-url origin` 派生 owner/repo（凭据与 push 目标同源）。"""
++    code, out = run(["remote", "get-url", "origin"], cwd=cwd)
++    if code != 0 or not out:
++        return "", ""
++    url = re.sub(r"\.git/*$", "", out.splitlines()[0].strip().rstrip("/"))
++    match = re.search(r"[:/]([^/:]+)/([^/]+)$", url)
++    return (match.group(1), match.group(2)) if match else ("", "")
++
++
++def platform_credential_env(cwd=None, git=None):
++    """标准 worker 无白名单 token 时的一次性凭据通道（Issue #7635）。
++
++    经 `grape repos git credential` 换取 repo 级一次性凭据，token 只经 env /
++    GIT_ASKPASS 传给 git 子进程，用完即删临时目录；不写文件、不进日志/明细。
++    owner/repo 优先从 origin 派生（与 push 目标一致），取不到才回落任务环境变量。
++    返回 ((临时目录, env), "")，失败返回 (None, 非敏感原因)。
++    """
++    run = git or run_git
++    owner, repo = _origin_owner_repo(cwd, run)
++    if not (owner and repo):
++        owner = os.environ.get("REPO_OWNER", "").strip()
++        repo = os.environ.get("REPO_NAME", "").strip()
++    if not (owner and repo):
++        return None, "origin 与 REPO_OWNER/REPO_NAME 均取不到仓库，无法派生一次性凭据"
++    try:
++        proc = subprocess.run(
++            ["grape", "repos", "git", "credential", "--owner", owner,
++             "--repo", repo, "--json-out"],
++            capture_output=True, text=True, encoding="utf-8",
++            errors="replace", timeout=60)
++    except (subprocess.TimeoutExpired, OSError) as exc:
++        return None, f"grape repos git credential 不可用（{exc.__class__.__name__}）"
++    if proc.returncode != 0:
++        return None, f"grape repos git credential 退出码 {proc.returncode}"
++    try:
++        payload = json.loads(proc.stdout or "{}")
++    except ValueError:
++        return None, "grape repos git credential 输出不是 JSON"
++    data = payload.get("data") if isinstance(payload, dict) else None
++    if not isinstance(data, dict):
++        return None, "grape repos git credential 输出不是 JSON 对象"
++    password = str(data.get("password") or "").strip()
++    if not password:
++        return None, "grape repos git credential 未返回 password"
++    username = str(data.get("username") or "").strip()
++    return _askpass_env(password, username)
+ 
+ 
+ def bootstrap_repo(cwd=None, issue="", branch="", remote_url="", git=None):
+@@ -444,6 +507,14 @@ def bootstrap_repo(cwd=None, issue="", branch="", remote_url="", git=None):
+     return {"ok": False, "reason": "no_repo", "branch": target, "detail": detail[:400]}
+ 
+ 
++def _push_with_cred(cred, run, repo):
++    """用一次性凭据 push 一次，无论成败都删临时 askpass 目录。"""
++    try:
++        return run(["push", "origin", "HEAD"], cwd=repo, env=cred[1])
++    finally:
++        shutil.rmtree(cred[0], ignore_errors=True)
++
++
+ def git_archive(tdir, stage, prep, cwd=None, git=None, policy=None, base_sha=None):
+     """把本段产物拷进 {repo}/{归档根}/{归档相对目录}/{stage}/，add -f 后提交并推送。
+ 
+@@ -598,9 +669,24 @@ def git_archive(tdir, stage, prep, cwd=None, git=None, policy=None, base_sha=Non
+         code, out = run(["push", "origin", "HEAD"], cwd=repo)
+         if code != 0:
+             code, out = run(["push"], cwd=repo)
++        cred_note = ""
++        if code != 0:
++            # 白名单 token 环境变量优先，未命中或无效应回退平台一次性凭据。
++            askpass, token_env = bootstrap_askpass_env()
++            if askpass is not None:
++                code, out = _push_with_cred(askpass, run, repo)
++                cred_note = f"；已用 GIT_ASKPASS 白名单凭据（{token_env}）重试一次"
++            if code != 0:
++                cred, cred_detail = platform_credential_env(cwd=repo, git=run)
++                if cred is not None:
++                    code, out = _push_with_cred(cred, run, repo)
++                    cred_note = "；已用平台一次性凭据（grape repos git credential）重试一次"
++                else:
++                    cred_note = f"；平台一次性凭据不可用：{cred_detail}"
+         pushed = code == 0
+         if not pushed:
+-            push_detail = out[:400]
++            # 为 cred_note 预留长度，长失败输出不会把回落诊断整段截掉。
++            push_detail = out[:max(0, 400 - len(cred_note))] + cred_note
+ 
+     if pushed:
+         remote_sha = readback_remote_sha(repo, branch, run)
+diff --git a/skills/issue/feedback-loop/article-issue/grape/scripts/_handoff_kernel/git_archive.py b/skills/issue/feedback-loop/article-issue/grape/scripts/_handoff_kernel/git_archive.py
+index d749abf..2f6ef94 100644
+--- a/skills/issue/feedback-loop/article-issue/grape/scripts/_handoff_kernel/git_archive.py
++++ b/skills/issue/feedback-loop/article-issue/grape/scripts/_handoff_kernel/git_archive.py
+@@ -24,6 +24,7 @@ HEAD==快照但远端前进仍判 `base_sha_mismatch`（不放宽真实基线漂
+ 新增显式 `base_sha`（`done --base-sha`，`base_source=explicit`）优先于 prep/环境快照。
+ """
+ 
++import json
+ import os
+ import re
+ import shutil
+@@ -317,21 +318,13 @@ ASKPASS_TOKEN_ENVS = ("BOT_GITCODE_TOKEN", "USER_GITCODE_TOKEN",
+                       "BOT_TOKEN", "BOT_GITHUB_TOKEN")
+ 
+ 
+-def bootstrap_askpass_env():
+-    """平台通道一次性凭据：GIT_ASKPASS 读 token 环境白名单。
++def _askpass_env(token, username=""):
++    """把一次性 token 包成 GIT_ASKPASS 子进程 env。
+ 
+-    返回 ((临时目录, env), 命中的环境变量名)；token 环境变量一个都没设 → (None, "")。
+-    token 值只进子进程 env（GRAPE_GIT_PASS），不进返回值/日志/明细。
++    token 只进子进程 env，不写文件、不进返回值/日志/明细；调用方负责删除临时目录。
++    username 为空时不覆盖进程已有的 GRAPE_GIT_USER（askpass 缺省 oauth2）。
++    返回 ((临时目录, env), "")，与两个凭据通道同形。
+     """
+-    token = ""
+-    token_env = ""
+-    for key in ASKPASS_TOKEN_ENVS:
+-        value = os.environ.get(key, "").strip()
+-        if value:
+-            token, token_env = value, key
+-            break
+-    if not token:
+-        return None, ""
+     tdir = tempfile.mkdtemp(prefix="grape-askpass-")
+     script = Path(tdir) / "askpass.sh"
+     script.write_text(
+@@ -349,7 +342,77 @@ def bootstrap_askpass_env():
+         "GIT_TERMINAL_PROMPT": "0",
+         "GRAPE_GIT_PASS": token,
+     })
+-    return (tdir, env), token_env
++    if username:
++        env["GRAPE_GIT_USER"] = str(username)
++    return (tdir, env), ""
++
++
++def bootstrap_askpass_env():
++    """平台通道一次性凭据：GIT_ASKPASS 读 token 环境白名单。
++
++    返回 ((临时目录, env), 命中的环境变量名)；token 环境变量一个都没设 → (None, "")。
++    token 值只进子进程 env（GRAPE_GIT_PASS），不进返回值/日志/明细。
++    """
++    token = ""
++    token_env = ""
++    for key in ASKPASS_TOKEN_ENVS:
++        value = os.environ.get(key, "").strip()
++        if value:
++            token, token_env = value, key
++            break
++    if not token:
++        return None, ""
++    cred, _ = _askpass_env(token)
++    return cred, token_env
++
++
++def _origin_owner_repo(cwd, run):
++    """从 `git remote get-url origin` 派生 owner/repo（凭据与 push 目标同源）。"""
++    code, out = run(["remote", "get-url", "origin"], cwd=cwd)
++    if code != 0 or not out:
++        return "", ""
++    url = re.sub(r"\.git/*$", "", out.splitlines()[0].strip().rstrip("/"))
++    match = re.search(r"[:/]([^/:]+)/([^/]+)$", url)
++    return (match.group(1), match.group(2)) if match else ("", "")
++
++
++def platform_credential_env(cwd=None, git=None):
++    """标准 worker 无白名单 token 时的一次性凭据通道（Issue #7635）。
++
++    经 `grape repos git credential` 换取 repo 级一次性凭据，token 只经 env /
++    GIT_ASKPASS 传给 git 子进程，用完即删临时目录；不写文件、不进日志/明细。
++    owner/repo 优先从 origin 派生（与 push 目标一致），取不到才回落任务环境变量。
++    返回 ((临时目录, env), "")，失败返回 (None, 非敏感原因)。
++    """
++    run = git or run_git
++    owner, repo = _origin_owner_repo(cwd, run)
++    if not (owner and repo):
++        owner = os.environ.get("REPO_OWNER", "").strip()
++        repo = os.environ.get("REPO_NAME", "").strip()
++    if not (owner and repo):
++        return None, "origin 与 REPO_OWNER/REPO_NAME 均取不到仓库，无法派生一次性凭据"
++    try:
++        proc = subprocess.run(
++            ["grape", "repos", "git", "credential", "--owner", owner,
++             "--repo", repo, "--json-out"],
++            capture_output=True, text=True, encoding="utf-8",
++            errors="replace", timeout=60)
++    except (subprocess.TimeoutExpired, OSError) as exc:
++        return None, f"grape repos git credential 不可用（{exc.__class__.__name__}）"
++    if proc.returncode != 0:
++        return None, f"grape repos git credential 退出码 {proc.returncode}"
++    try:
++        payload = json.loads(proc.stdout or "{}")
++    except ValueError:
++        return None, "grape repos git credential 输出不是 JSON"
++    data = payload.get("data") if isinstance(payload, dict) else None
++    if not isinstance(data, dict):
++        return None, "grape repos git credential 输出不是 JSON 对象"
++    password = str(data.get("password") or "").strip()
++    if not password:
++        return None, "grape repos git credential 未返回 password"
++    username = str(data.get("username") or "").strip()
++    return _askpass_env(password, username)
+ 
+ 
+ def bootstrap_repo(cwd=None, issue="", branch="", remote_url="", git=None):
+@@ -444,6 +507,14 @@ def bootstrap_repo(cwd=None, issue="", branch="", remote_url="", git=None):
+     return {"ok": False, "reason": "no_repo", "branch": target, "detail": detail[:400]}
+ 
+ 
++def _push_with_cred(cred, run, repo):
++    """用一次性凭据 push 一次，无论成败都删临时 askpass 目录。"""
++    try:
++        return run(["push", "origin", "HEAD"], cwd=repo, env=cred[1])
++    finally:
++        shutil.rmtree(cred[0], ignore_errors=True)
++
++
+ def git_archive(tdir, stage, prep, cwd=None, git=None, policy=None, base_sha=None):
+     """把本段产物拷进 {repo}/{归档根}/{归档相对目录}/{stage}/，add -f 后提交并推送。
+ 
+@@ -598,9 +669,24 @@ def git_archive(tdir, stage, prep, cwd=None, git=None, policy=None, base_sha=Non
+         code, out = run(["push", "origin", "HEAD"], cwd=repo)
+         if code != 0:
+             code, out = run(["push"], cwd=repo)
++        cred_note = ""
++        if code != 0:
++            # 白名单 token 环境变量优先，未命中或无效应回退平台一次性凭据。
++            askpass, token_env = bootstrap_askpass_env()
++            if askpass is not None:
++                code, out = _push_with_cred(askpass, run, repo)
++                cred_note = f"；已用 GIT_ASKPASS 白名单凭据（{token_env}）重试一次"
++            if code != 0:
++                cred, cred_detail = platform_credential_env(cwd=repo, git=run)
++                if cred is not None:
++                    code, out = _push_with_cred(cred, run, repo)
++                    cred_note = "；已用平台一次性凭据（grape repos git credential）重试一次"
++                else:
++                    cred_note = f"；平台一次性凭据不可用：{cred_detail}"
+         pushed = code == 0
+         if not pushed:
+-            push_detail = out[:400]
++            # 为 cred_note 预留长度，长失败输出不会把回落诊断整段截掉。
++            push_detail = out[:max(0, 400 - len(cred_note))] + cred_note
+ 
+     if pushed:
+         remote_sha = readback_remote_sha(repo, branch, run)
+diff --git a/skills/sre/app-release/article-sre/grape/scripts/_handoff_kernel/git_archive.py b/skills/sre/app-release/article-sre/grape/scripts/_handoff_kernel/git_archive.py
+index d749abf..2f6ef94 100644
+--- a/skills/sre/app-release/article-sre/grape/scripts/_handoff_kernel/git_archive.py
++++ b/skills/sre/app-release/article-sre/grape/scripts/_handoff_kernel/git_archive.py
+@@ -24,6 +24,7 @@ HEAD==快照但远端前进仍判 `base_sha_mismatch`（不放宽真实基线漂
+ 新增显式 `base_sha`（`done --base-sha`，`base_source=explicit`）优先于 prep/环境快照。
+ """
+ 
++import json
+ import os
+ import re
+ import shutil
+@@ -317,21 +318,13 @@ ASKPASS_TOKEN_ENVS = ("BOT_GITCODE_TOKEN", "USER_GITCODE_TOKEN",
+                       "BOT_TOKEN", "BOT_GITHUB_TOKEN")
+ 
+ 
+-def bootstrap_askpass_env():
+-    """平台通道一次性凭据：GIT_ASKPASS 读 token 环境白名单。
++def _askpass_env(token, username=""):
++    """把一次性 token 包成 GIT_ASKPASS 子进程 env。
+ 
+-    返回 ((临时目录, env), 命中的环境变量名)；token 环境变量一个都没设 → (None, "")。
+-    token 值只进子进程 env（GRAPE_GIT_PASS），不进返回值/日志/明细。
++    token 只进子进程 env，不写文件、不进返回值/日志/明细；调用方负责删除临时目录。
++    username 为空时不覆盖进程已有的 GRAPE_GIT_USER（askpass 缺省 oauth2）。
++    返回 ((临时目录, env), "")，与两个凭据通道同形。
+     """
+-    token = ""
+-    token_env = ""
+-    for key in ASKPASS_TOKEN_ENVS:
+-        value = os.environ.get(key, "").strip()
+-        if value:
+-            token, token_env = value, key
+-            break
+-    if not token:
+-        return None, ""
+     tdir = tempfile.mkdtemp(prefix="grape-askpass-")
+     script = Path(tdir) / "askpass.sh"
+     script.write_text(
+@@ -349,7 +342,77 @@ def bootstrap_askpass_env():
+         "GIT_TERMINAL_PROMPT": "0",
+         "GRAPE_GIT_PASS": token,
+     })
+-    return (tdir, env), token_env
++    if username:
++        env["GRAPE_GIT_USER"] = str(username)
++    return (tdir, env), ""
++
++
++def bootstrap_askpass_env():
++    """平台通道一次性凭据：GIT_ASKPASS 读 token 环境白名单。
++
++    返回 ((临时目录, env), 命中的环境变量名)；token 环境变量一个都没设 → (None, "")。
++    token 值只进子进程 env（GRAPE_GIT_PASS），不进返回值/日志/明细。
++    """
++    token = ""
++    token_env = ""
++    for key in ASKPASS_TOKEN_ENVS:
++        value = os.environ.get(key, "").strip()
++        if value:
++            token, token_env = value, key
++            break
++    if not token:
++        return None, ""
++    cred, _ = _askpass_env(token)
++    return cred, token_env
++
++
++def _origin_owner_repo(cwd, run):
++    """从 `git remote get-url origin` 派生 owner/repo（凭据与 push 目标同源）。"""
++    code, out = run(["remote", "get-url", "origin"], cwd=cwd)
++    if code != 0 or not out:
++        return "", ""
++    url = re.sub(r"\.git/*$", "", out.splitlines()[0].strip().rstrip("/"))
++    match = re.search(r"[:/]([^/:]+)/([^/]+)$", url)
++    return (match.group(1), match.group(2)) if match else ("", "")
++
++
++def platform_credential_env(cwd=None, git=None):
++    """标准 worker 无白名单 token 时的一次性凭据通道（Issue #7635）。
++
++    经 `grape repos git credential` 换取 repo 级一次性凭据，token 只经 env /
++    GIT_ASKPASS 传给 git 子进程，用完即删临时目录；不写文件、不进日志/明细。
++    owner/repo 优先从 origin 派生（与 push 目标一致），取不到才回落任务环境变量。
++    返回 ((临时目录, env), "")，失败返回 (None, 非敏感原因)。
++    """
++    run = git or run_git
++    owner, repo = _origin_owner_repo(cwd, run)
++    if not (owner and repo):
++        owner = os.environ.get("REPO_OWNER", "").strip()
++        repo = os.environ.get("REPO_NAME", "").strip()
++    if not (owner and repo):
++        return None, "origin 与 REPO_OWNER/REPO_NAME 均取不到仓库，无法派生一次性凭据"
++    try:
++        proc = subprocess.run(
++            ["grape", "repos", "git", "credential", "--owner", owner,
++             "--repo", repo, "--json-out"],
++            capture_output=True, text=True, encoding="utf-8",
++            errors="replace", timeout=60)
++    except (subprocess.TimeoutExpired, OSError) as exc:
++        return None, f"grape repos git credential 不可用（{exc.__class__.__name__}）"
++    if proc.returncode != 0:
++        return None, f"grape repos git credential 退出码 {proc.returncode}"
++    try:
++        payload = json.loads(proc.stdout or "{}")
++    except ValueError:
++        return None, "grape repos git credential 输出不是 JSON"
++    data = payload.get("data") if isinstance(payload, dict) else None
++    if not isinstance(data, dict):
++        return None, "grape repos git credential 输出不是 JSON 对象"
++    password = str(data.get("password") or "").strip()
++    if not password:
++        return None, "grape repos git credential 未返回 password"
++    username = str(data.get("username") or "").strip()
++    return _askpass_env(password, username)
+ 
+ 
+ def bootstrap_repo(cwd=None, issue="", branch="", remote_url="", git=None):
+@@ -444,6 +507,14 @@ def bootstrap_repo(cwd=None, issue="", branch="", remote_url="", git=None):
+     return {"ok": False, "reason": "no_repo", "branch": target, "detail": detail[:400]}
+ 
+ 
++def _push_with_cred(cred, run, repo):
++    """用一次性凭据 push 一次，无论成败都删临时 askpass 目录。"""
++    try:
++        return run(["push", "origin", "HEAD"], cwd=repo, env=cred[1])
++    finally:
++        shutil.rmtree(cred[0], ignore_errors=True)
++
++
+ def git_archive(tdir, stage, prep, cwd=None, git=None, policy=None, base_sha=None):
+     """把本段产物拷进 {repo}/{归档根}/{归档相对目录}/{stage}/，add -f 后提交并推送。
+ 
+@@ -598,9 +669,24 @@ def git_archive(tdir, stage, prep, cwd=None, git=None, policy=None, base_sha=Non
+         code, out = run(["push", "origin", "HEAD"], cwd=repo)
+         if code != 0:
+             code, out = run(["push"], cwd=repo)
++        cred_note = ""
++        if code != 0:
++            # 白名单 token 环境变量优先，未命中或无效应回退平台一次性凭据。
++            askpass, token_env = bootstrap_askpass_env()
++            if askpass is not None:
++                code, out = _push_with_cred(askpass, run, repo)
++                cred_note = f"；已用 GIT_ASKPASS 白名单凭据（{token_env}）重试一次"
++            if code != 0:
++                cred, cred_detail = platform_credential_env(cwd=repo, git=run)
++                if cred is not None:
++                    code, out = _push_with_cred(cred, run, repo)
++                    cred_note = "；已用平台一次性凭据（grape repos git credential）重试一次"
++                else:
++                    cred_note = f"；平台一次性凭据不可用：{cred_detail}"
+         pushed = code == 0
+         if not pushed:
+-            push_detail = out[:400]
++            # 为 cred_note 预留长度，长失败输出不会把回落诊断整段截掉。
++            push_detail = out[:max(0, 400 - len(cred_note))] + cred_note
+ 
+     if pushed:
+         remote_sha = readback_remote_sha(repo, branch, run)
+diff --git a/skills/sre/app-release/article-sre/tests/test_handoff_body.py b/skills/sre/app-release/article-sre/tests/test_handoff_body.py
+index 11b1a6b..b491881 100644
+--- a/skills/sre/app-release/article-sre/tests/test_handoff_body.py
++++ b/skills/sre/app-release/article-sre/tests/test_handoff_body.py
+@@ -131,17 +131,180 @@ def t_git_archive_push_failed() -> None:
+             return 1, "remote: denied"
+         return 0, "ok"
+ 
++    kernel = C._shared_kernel().git_archive
++    real_cred = kernel.platform_credential_env
++    kernel.platform_credential_env = lambda **_: (None, "stub: 无平台凭据")
+     C.run_git = fake
+     try:
+         info = C.git_archive(tdir, "issue", {"ok": True, "repo": str(tdir),
+                                              "branch": "feat/issue-83"})
+     finally:
+         C.run_git = real
++        kernel.platform_credential_env = real_cred
+     arch = info.get("archive") or {}
+     check("push 失败不再 ok=true", info.get("ok") is False)
+     check("push 失败 reason=push_failed", arch.get("reason") == "push_failed")
+ 
+ 
++def t_git_archive_credential_fallback() -> None:
++    """Issue #7635：裸 push 失败后回落平台一次性凭据，token 只进子进程 env 且临时目录即删。"""
++    tdir = topic_dir()
++    (tdir / "issue").mkdir()
++    (tdir / "issue" / "spec.json").write_text("{}", encoding="utf-8")
++    real_run = C.run_git
++    kernel = C._shared_kernel().git_archive
++    real_cred = kernel.platform_credential_env
++    real_whitelist = kernel.bootstrap_askpass_env
++    pushes = []
++
++    def fake(args, cwd=None, timeout=None, env=None):
++        if args[0] == "rev-parse":
++            return 0, "abc1234\n"
++        if args[0] == "push":
++            pushes.append(env)
++            if env is None:
++                return 1, "could not read Username for 'https://gitcode.com'"
++            return 0, "ok"
++        return 0, "ok"
++
++    tdir_cred = Path(tempfile.mkdtemp(prefix="cred-"))
++    cred_env = {"GIT_ASKPASS": "askpass.sh", "GRAPE_GIT_PASS": "secret-token"}
++    kernel.bootstrap_askpass_env = lambda: (None, "")
++    kernel.platform_credential_env = lambda **_: ((str(tdir_cred), cred_env), "")
++    C.run_git = fake
++    try:
++        info = C.git_archive(tdir, "issue", {"ok": True, "repo": str(tdir),
++                                             "branch": "feat/issue-83"})
++    finally:
++        C.run_git = real_run
++        kernel.platform_credential_env = real_cred
++        kernel.bootstrap_askpass_env = real_whitelist
++    arch = info.get("archive") or {}
++    check("push 失败后回落平台凭据成功", arch.get("pushed") is True)
++    check("回落重试带 GIT_ASKPASS 子进程 env",
++          bool(pushes) and pushes[-1] is not None
++          and pushes[-1].get("GIT_ASKPASS") == "askpass.sh")
++    check("凭据临时目录用后即删", not tdir_cred.exists())
++    check("归档结果不泄漏 token 值", "secret-token" not in str(info))
++
++
++def t_platform_credential_origin_scope() -> None:
++    """Issue #7635：换券的 owner/repo 取自 origin（与 push 目标同源），凭据只进 askpass env。"""
++    import shutil as _shutil
++    import types
++    kernel = C._shared_kernel().git_archive
++    real_sub = kernel.subprocess
++    seen = []
++
++    def fake_origin(args, cwd=None, timeout=None, env=None):
++        return 0, "https://gitcode.com/right-owner/right-repo.git"
++
++    class Proc:
++        returncode = 0
++        stdout = json.dumps({"data": {"username": "bot-user", "password": "secret-token"}})
++
++    def fake_cred(args, **kwargs):
++        seen.append(list(args))
++        return Proc()
++
++    os.environ["REPO_OWNER"] = "wrong-owner"
++    os.environ["REPO_NAME"] = "wrong-repo"
++    kernel.subprocess = types.SimpleNamespace(run=fake_cred)
++    try:
++        cred, note = kernel.platform_credential_env(cwd="/tmp/none", git=fake_origin)
++    finally:
++        kernel.subprocess = real_sub
++    argv = seen[0] if seen else []
++    check("换券 owner 取自 origin",
++          "--owner" in argv and argv[argv.index("--owner") + 1] == "right-owner")
++    check("换券 repo 取自 origin",
++          "--repo" in argv and argv[argv.index("--repo") + 1] == "right-repo")
++    env = cred[1] if cred else {}
++    check("凭据 username/password 只进 askpass env",
++          env.get("GRAPE_GIT_USER") == "bot-user"
++          and env.get("GRAPE_GIT_PASS") == "secret-token")
++    check("换券成功原因不含 token", "secret-token" not in note)
++    if cred:
++        _shutil.rmtree(cred[0], ignore_errors=True)
++
++
++def t_platform_credential_non_object() -> None:
++    """Issue #7635：非对象 JSON 只回落为可定位原因，不抛 AttributeError。"""
++    import types
++    kernel = C._shared_kernel().git_archive
++    real_sub = kernel.subprocess
++
++    class Proc:
++        returncode = 0
++        stdout = "[]"
++
++    def fake_origin(args, cwd=None, timeout=None, env=None):
++        return 0, "git@gitcode.com:right-owner/right-repo.git"
++
++    kernel.subprocess = types.SimpleNamespace(run=lambda args, **kw: Proc())
++    try:
++        cred, note = kernel.platform_credential_env(cwd="/tmp/none", git=fake_origin)
++    finally:
++        kernel.subprocess = real_sub
++    check("非对象 JSON 不算凭据", cred is None)
++    check("非对象 JSON 原因可定位", "JSON 对象" in note)
++
++
++def t_bootstrap_askpass_keeps_user() -> None:
++    """Issue #7635：白名单通道不覆盖进程已有的 GRAPE_GIT_USER（既有行为不变）。"""
++    import shutil as _shutil
++    kernel = C._shared_kernel().git_archive
++    old = {k: os.environ.get(k) for k in ("BOT_GITCODE_TOKEN", "GRAPE_GIT_USER")}
++    os.environ["BOT_GITCODE_TOKEN"] = "tok"
++    os.environ["GRAPE_GIT_USER"] = "operator"
++    try:
++        cred, note = kernel.bootstrap_askpass_env()
++    finally:
++        for key, value in old.items():
++            if value is None:
++                os.environ.pop(key, None)
++            else:
++                os.environ[key] = value
++    check("白名单 token 命中", bool(note) and cred is not None)
++    check("白名单通道保留既有 GRAPE_GIT_USER",
++          bool(cred) and cred[1].get("GRAPE_GIT_USER") == "operator")
++    if cred:
++        _shutil.rmtree(cred[0], ignore_errors=True)
++
++
++def t_push_detail_keeps_cred_note() -> None:
++    """Issue #7635：冗长 push 失败输出不截掉回落诊断。"""
++    tdir = topic_dir()
++    (tdir / "issue").mkdir()
++    (tdir / "issue" / "spec.json").write_text("{}", encoding="utf-8")
++    real_run = C.run_git
++    kernel = C._shared_kernel().git_archive
++    real_cred = kernel.platform_credential_env
++    real_whitelist = kernel.bootstrap_askpass_env
++    tdir_cred = Path(tempfile.mkdtemp(prefix="cred-"))
++
++    def fake(args, cwd=None, timeout=None, env=None):
++        if args[0] == "rev-parse":
++            return 0, "abc1234\n"
++        if args[0] == "push":
++            return 1, "x" * 500
++        return 0, "ok"
++
++    kernel.bootstrap_askpass_env = lambda: (None, "")
++    kernel.platform_credential_env = lambda **_: ((str(tdir_cred), {}), "")
++    C.run_git = fake
++    try:
++        info = C.git_archive(tdir, "issue", {"ok": True, "repo": str(tdir),
++                                             "branch": "feat/issue-83"})
++    finally:
++        C.run_git = real_run
++        kernel.platform_credential_env = real_cred
++        kernel.bootstrap_askpass_env = real_whitelist
++    detail = str(info.get("push_detail") or "")
++    check("长失败输出保留回落诊断",
++          "平台一次性凭据" in detail and detail.startswith("x"))
++
++
+ 
+ def t_qa_deliver_identity() -> None:
+     tdir = topic_dir()
+@@ -194,7 +357,7 @@ def t_generated_copies() -> None:
+         print("  - " + problem)
+ 
+ def main() -> int:
+-    for fn in (t_complete_body_marker, t_complete_body_unbound, t_contract_fields, t_single_complete_call, t_archive_status, t_git_archive_prep_failed, t_git_archive_push_failed, t_qa_deliver_identity, t_upstream_archive_blocker, t_generated_copies):
++    for fn in (t_complete_body_marker, t_complete_body_unbound, t_contract_fields, t_single_complete_call, t_archive_status, t_git_archive_prep_failed, t_git_archive_push_failed, t_git_archive_credential_fallback, t_platform_credential_origin_scope, t_platform_credential_non_object, t_bootstrap_askpass_keeps_user, t_push_detail_keeps_cred_note, t_qa_deliver_identity, t_upstream_archive_blocker, t_generated_copies):
+         print("[" + fn.__name__ + "]")
+         fn()
+     failed = [n for n, ok in RESULTS if not ok]
+diff --git a/skills/vod/feedback-loop/article-vod/grape/scripts/_handoff_kernel/git_archive.py b/skills/vod/feedback-loop/article-vod/grape/scripts/_handoff_kernel/git_archive.py
+index d749abf..2f6ef94 100644
+--- a/skills/vod/feedback-loop/article-vod/grape/scripts/_handoff_kernel/git_archive.py
++++ b/skills/vod/feedback-loop/article-vod/grape/scripts/_handoff_kernel/git_archive.py
+@@ -24,6 +24,7 @@ HEAD==快照但远端前进仍判 `base_sha_mismatch`（不放宽真实基线漂
+ 新增显式 `base_sha`（`done --base-sha`，`base_source=explicit`）优先于 prep/环境快照。
+ """
+ 
++import json
+ import os
+ import re
+ import shutil
+@@ -317,21 +318,13 @@ ASKPASS_TOKEN_ENVS = ("BOT_GITCODE_TOKEN", "USER_GITCODE_TOKEN",
+                       "BOT_TOKEN", "BOT_GITHUB_TOKEN")
+ 
+ 
+-def bootstrap_askpass_env():
+-    """平台通道一次性凭据：GIT_ASKPASS 读 token 环境白名单。
++def _askpass_env(token, username=""):
++    """把一次性 token 包成 GIT_ASKPASS 子进程 env。
+ 
+-    返回 ((临时目录, env), 命中的环境变量名)；token 环境变量一个都没设 → (None, "")。
+-    token 值只进子进程 env（GRAPE_GIT_PASS），不进返回值/日志/明细。
++    token 只进子进程 env，不写文件、不进返回值/日志/明细；调用方负责删除临时目录。
++    username 为空时不覆盖进程已有的 GRAPE_GIT_USER（askpass 缺省 oauth2）。
++    返回 ((临时目录, env), "")，与两个凭据通道同形。
+     """
+-    token = ""
+-    token_env = ""
+-    for key in ASKPASS_TOKEN_ENVS:
+-        value = os.environ.get(key, "").strip()
+-        if value:
+-            token, token_env = value, key
+-            break
+-    if not token:
+-        return None, ""
+     tdir = tempfile.mkdtemp(prefix="grape-askpass-")
+     script = Path(tdir) / "askpass.sh"
+     script.write_text(
+@@ -349,7 +342,77 @@ def bootstrap_askpass_env():
+         "GIT_TERMINAL_PROMPT": "0",
+         "GRAPE_GIT_PASS": token,
+     })
+-    return (tdir, env), token_env
++    if username:
++        env["GRAPE_GIT_USER"] = str(username)
++    return (tdir, env), ""
++
++
++def bootstrap_askpass_env():
++    """平台通道一次性凭据：GIT_ASKPASS 读 token 环境白名单。
++
++    返回 ((临时目录, env), 命中的环境变量名)；token 环境变量一个都没设 → (None, "")。
++    token 值只进子进程 env（GRAPE_GIT_PASS），不进返回值/日志/明细。
++    """
++    token = ""
++    token_env = ""
++    for key in ASKPASS_TOKEN_ENVS:
++        value = os.environ.get(key, "").strip()
++        if value:
++            token, token_env = value, key
++            break
++    if not token:
++        return None, ""
++    cred, _ = _askpass_env(token)
++    return cred, token_env
++
++
++def _origin_owner_repo(cwd, run):
++    """从 `git remote get-url origin` 派生 owner/repo（凭据与 push 目标同源）。"""
++    code, out = run(["remote", "get-url", "origin"], cwd=cwd)
++    if code != 0 or not out:
++        return "", ""
++    url = re.sub(r"\.git/*$", "", out.splitlines()[0].strip().rstrip("/"))
++    match = re.search(r"[:/]([^/:]+)/([^/]+)$", url)
++    return (match.group(1), match.group(2)) if match else ("", "")
++
++
++def platform_credential_env(cwd=None, git=None):
++    """标准 worker 无白名单 token 时的一次性凭据通道（Issue #7635）。
++
++    经 `grape repos git credential` 换取 repo 级一次性凭据，token 只经 env /
++    GIT_ASKPASS 传给 git 子进程，用完即删临时目录；不写文件、不进日志/明细。
++    owner/repo 优先从 origin 派生（与 push 目标一致），取不到才回落任务环境变量。
++    返回 ((临时目录, env), "")，失败返回 (None, 非敏感原因)。
++    """
++    run = git or run_git
++    owner, repo = _origin_owner_repo(cwd, run)
++    if not (owner and repo):
++        owner = os.environ.get("REPO_OWNER", "").strip()
++        repo = os.environ.get("REPO_NAME", "").strip()
++    if not (owner and repo):
++        return None, "origin 与 REPO_OWNER/REPO_NAME 均取不到仓库，无法派生一次性凭据"
++    try:
++        proc = subprocess.run(
++            ["grape", "repos", "git", "credential", "--owner", owner,
++             "--repo", repo, "--json-out"],
++            capture_output=True, text=True, encoding="utf-8",
++            errors="replace", timeout=60)
++    except (subprocess.TimeoutExpired, OSError) as exc:
++        return None, f"grape repos git credential 不可用（{exc.__class__.__name__}）"
++    if proc.returncode != 0:
++        return None, f"grape repos git credential 退出码 {proc.returncode}"
++    try:
++        payload = json.loads(proc.stdout or "{}")
++    except ValueError:
++        return None, "grape repos git credential 输出不是 JSON"
++    data = payload.get("data") if isinstance(payload, dict) else None
++    if not isinstance(data, dict):
++        return None, "grape repos git credential 输出不是 JSON 对象"
++    password = str(data.get("password") or "").strip()
++    if not password:
++        return None, "grape repos git credential 未返回 password"
++    username = str(data.get("username") or "").strip()
++    return _askpass_env(password, username)
+ 
+ 
+ def bootstrap_repo(cwd=None, issue="", branch="", remote_url="", git=None):
+@@ -444,6 +507,14 @@ def bootstrap_repo(cwd=None, issue="", branch="", remote_url="", git=None):
+     return {"ok": False, "reason": "no_repo", "branch": target, "detail": detail[:400]}
+ 
+ 
++def _push_with_cred(cred, run, repo):
++    """用一次性凭据 push 一次，无论成败都删临时 askpass 目录。"""
++    try:
++        return run(["push", "origin", "HEAD"], cwd=repo, env=cred[1])
++    finally:
++        shutil.rmtree(cred[0], ignore_errors=True)
++
++
+ def git_archive(tdir, stage, prep, cwd=None, git=None, policy=None, base_sha=None):
+     """把本段产物拷进 {repo}/{归档根}/{归档相对目录}/{stage}/，add -f 后提交并推送。
+ 
+@@ -598,9 +669,24 @@ def git_archive(tdir, stage, prep, cwd=None, git=None, policy=None, base_sha=Non
+         code, out = run(["push", "origin", "HEAD"], cwd=repo)
+         if code != 0:
+             code, out = run(["push"], cwd=repo)
++        cred_note = ""
++        if code != 0:
++            # 白名单 token 环境变量优先，未命中或无效应回退平台一次性凭据。
++            askpass, token_env = bootstrap_askpass_env()
++            if askpass is not None:
++                code, out = _push_with_cred(askpass, run, repo)
++                cred_note = f"；已用 GIT_ASKPASS 白名单凭据（{token_env}）重试一次"
++            if code != 0:
++                cred, cred_detail = platform_credential_env(cwd=repo, git=run)
++                if cred is not None:
++                    code, out = _push_with_cred(cred, run, repo)
++                    cred_note = "；已用平台一次性凭据（grape repos git credential）重试一次"
++                else:
++                    cred_note = f"；平台一次性凭据不可用：{cred_detail}"
+         pushed = code == 0
+         if not pushed:
+-            push_detail = out[:400]
++            # 为 cred_note 预留长度，长失败输出不会把回落诊断整段截掉。
++            push_detail = out[:max(0, 400 - len(cred_note))] + cred_note
+ 
+     if pushed:
+         remote_sha = readback_remote_sha(repo, branch, run)

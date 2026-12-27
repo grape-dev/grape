@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 from typing import Callable, List, Optional
 
@@ -17,6 +18,110 @@ class MdlWaitTimeout(Exception):
 DDL_MANUAL_REVIEW: List[str] = []
 
 LEGACY_BLOCKED_DDL: List[str] = []
+
+
+def ddl_mdl_wait_timeout() -> int:
+    """迁移 DDL 会话的 MDL 等待上限（秒）：SET SESSION lock_wait_timeout 档位。
+
+    env `GRAPE_DDL_MDL_WAIT_TIMEOUT` 覆盖，默认 30s（Spec 建议 30-60s 档位取下沿），
+    夹取 [1, 3600]——超时杀的是迁移语句本身，业务会话不受影响（MDL 等待是插队阻塞，
+    上限越长，后续所有共享 MDL 请求排队越久）。
+    """
+    try:
+        val = int(float(os.environ.get("GRAPE_DDL_MDL_WAIT_TIMEOUT", "30")))
+    except (TypeError, ValueError):
+        val = 30
+    return max(1, min(3600, val))
+
+
+def ddl_long_trx_warn_seconds() -> int:
+    """长事务前置探测阈值（秒）：ALTER 前发现超过该时长的活跃事务即告警留证。"""
+    try:
+        val = int(float(os.environ.get("GRAPE_DDL_LONG_TRX_WARN_SECONDS", "5")))
+    except (TypeError, ValueError):
+        val = 5
+    return max(1, min(3600, val))
+
+
+def _session_lock_wait_timeout(c, seconds: int) -> int | None:
+    """在 ALTER 所在会话压低 lock_wait_timeout；返回旧值（finally 恢复用）。
+
+    必须与 ALTER 同游标/同会话：迁移游标借的是 MySQLCompatDB 连接池的连接，
+    `SET SESSION` 只对借出的那条连接生效；旧值必须归还前恢复——池连接会被
+    其它业务会话复用，残留的超时值会反向误伤业务（如 30s 即断）。
+    读旧值失败 → 整个 SET 跳过（降级为无上限）：prev=None 时 finally 恢复
+    必然跳过，仍下发 SET 就等于把收紧档位残留在池连接上——「无法恢复的收紧」
+    比降级更糟。SET 失败仅告警降级（迁移可用性优先，不因 SET 失败阻断 ALTER）。
+    """
+    prev: int | None = None
+    try:
+        row = c.execute("SELECT @@SESSION.lock_wait_timeout").fetchone()
+        prev = int(row[0]) if row and row[0] is not None else None
+    except Exception as e:
+        log.warning(f"[DDL_MDL] read @@SESSION.lock_wait_timeout failed "
+                    f"(skip SET, degrade to unbounded): {e}")
+        return None
+    if prev is None:
+        log.warning("[DDL_MDL] @@SESSION.lock_wait_timeout returned no value "
+                    "(skip SET, degrade to unbounded)")
+        return None
+    if prev <= seconds:
+        return None
+    try:
+        c.execute(f"SET SESSION lock_wait_timeout = {int(seconds)}")
+    except Exception as e:
+        log.warning(f"[DDL_MDL] SET SESSION lock_wait_timeout={seconds} failed "
+                    f"(degrade to unbounded): {e}")
+    return prev
+
+
+def _restore_session_lock_wait_timeout(c, prev: int | None) -> None:
+    """把借出的池连接会话变量恢复为原值（best-effort）。"""
+    if prev is None:
+        return
+    try:
+        c.execute(f"SET SESSION lock_wait_timeout = {int(prev)}")
+    except Exception as e:
+        log.debug(f"[DDL_MDL] restore lock_wait_timeout={prev} failed: {e}")
+
+
+def _probe_long_trx(c, tbl: str) -> None:
+    """ALTER 前探测活跃长事务（information_schema.innodb_trx），命中仅告警不阻断。
+
+    为什么只告警：误判（无关长事务/统计延迟）不应自动跳过 DDL（Spec 风险表）；
+    留证让人工窗口能对上「谁先持锁」。探测语句失败（无表/无权限/SQLite 方言）
+    留 debug 线索后跳过——探测本身不得反向阻塞迁移，但「探测没跑到」必须
+    与「无长事务」在日志上可区分。
+    """
+    try:
+        rows = c.execute(
+            "SELECT trx_mysql_thread_id, TIMESTAMPDIFF(SECOND, trx_started, NOW()) "
+            "AS age_s, trx_state, LEFT(COALESCE(trx_query,''), 160) "
+            "FROM information_schema.innodb_trx "
+            "WHERE TIMESTAMPDIFF(SECOND, trx_started, NOW()) >= %s "
+            "ORDER BY age_s DESC LIMIT 5",
+            (ddl_long_trx_warn_seconds(),),
+        ).fetchall() or []
+    except Exception as e:
+        log.debug(f"[DDL_MDL] innodb_trx probe skipped before ALTER `{tbl}`: {e}")
+        return
+    if not rows:
+        return
+    digest = "; ".join(f"thread={r[0]} age={r[1]}s state={r[2]} query={r[3]}" for r in rows)
+    log.warning(f"[DDL_MDL] innodb_trx long transactions active before ALTER `{tbl}` "
+                f"(>= {ddl_long_trx_warn_seconds()}s, probe-only): {digest}")
+
+
+def _note_mdl_skip(tbl: str, col: str, err: Exception, blocked_ddl: list[str]) -> None:
+    """MDL 超时统一留痕：blocked_ddl 清单（不盖章，下次启动重试）+ 可检索 ERROR。
+
+    日志串 `skipped: mdl wait timeout` 是 Issue #4501 验收第 1 条的可检索锚点
+    （journalctl / grep 用），超时识别仍走既有 is_mdl_timeout（本单不重写）。
+    """
+    entry = f"{tbl}.{col} ADD COLUMN（MDL 超时）"
+    blocked_ddl.append(entry)
+    log.error(f"ALTER `{tbl}` ... `{col}` skipped: mdl wait timeout ({err}) — "
+              f"不盖章，下次启动重试；请核对人工窗口（DDL_MANUAL_REVIEW/LEGACY_BLOCKED_DDL 汇总）")
 
 
 def strip_null_default(ddl: str) -> str:
@@ -156,49 +261,6 @@ def table_exists(c, table: str) -> bool:
     return bool(table_info_rows(c, table))
 
 
-def index_names(c, table: str, *, mysql: Optional[bool] = None) -> set[str]:
-    if not _TABLE_IDENT_RE.match(str(table or "")):
-        return set()
-    _mysql = default_mysql_backend() if mysql is None else mysql
-    if _mysql:
-        try:
-            rows = _fetch_all(
-                c,
-                "SELECT DISTINCT INDEX_NAME FROM information_schema.statistics "
-                "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s",
-                (table,))
-            return {str(r[0]) for r in rows if r and r[0]}
-        except Exception:
-            return set()
-    try:
-        rows = _fetch_all(c, f"PRAGMA index_list({table})")
-        return {str(r[1]) for r in rows if len(r) > 1 and r[1]}
-    except Exception:
-        return set()
-
-
-def view_exists(c, view: str, *, mysql: Optional[bool] = None) -> bool:
-    if not _TABLE_IDENT_RE.match(str(view or "")):
-        return False
-    _mysql = default_mysql_backend() if mysql is None else mysql
-    if _mysql:
-        stmt = ("SELECT 1 FROM information_schema.views "
-                "WHERE table_schema=DATABASE() AND table_name=%s")
-        params = (view,)
-    else:
-        stmt = "SELECT 1 FROM sqlite_master WHERE type='view' AND name=?"
-        params = (view,)
-    try:
-        ret = c.execute(stmt, params)
-    except Exception:
-        return False
-    owner = ret if hasattr(ret, "fetchone") else c
-    try:
-        return owner.fetchone() is not None
-    except Exception:
-        return False
-
-
 _DECLARED_DEFAULT_RE = re.compile(r"^\s*([`\"\w]+)\s+\w[\w()]*.*?\bDEFAULT\b", re.I)
 
 
@@ -260,6 +322,15 @@ def ensure_column(
     mdl_exc: Optional[type] = None,
     is_mdl_timeout_fn: Optional[Callable] = None,
 ):
+    """幂等补列：列不存在则 ALTER（INSTANT → INPLACE → 人工清单/COPY）。
+
+    参数语义与 `src.api.db_setup._ensure_column` 完全一致；可注入参数让 db_setup
+    保留自己的守卫/清单/异常类，同时域模块可直接用默认实现（无 domains→api 依赖）。
+
+    MySQL 分支在 ALTER 前先做长事务前置探测（仅告警留证），并在同一游标下发会话级
+    lock_wait_timeout 上限（finally 恢复池连接原值，只收紧不放宽）；MDL 超时统一走
+    `_note_mdl_skip` 留 `skipped: mdl wait timeout` 可检索日志并跳过不盖章。
+    """
     guard = guard or default_guard
     is_base_table = is_base_table or default_is_base_table
     mysql_backend = mysql_backend or default_mysql_backend
@@ -290,6 +361,24 @@ def ensure_column(
                 return
             raise
         return
+    _probe_long_trx(c, tbl)
+    _prev_lwt = _session_lock_wait_timeout(c, ddl_mdl_wait_timeout())
+    try:
+        _ensure_column_mysql(c, tbl, col, ddl, base_sql, allow_copy, strict,
+                             blocked_ddl, manual_review, mdl_exc, is_mdl_timeout_fn)
+    finally:
+        _restore_session_lock_wait_timeout(c, _prev_lwt)
+
+
+def _ensure_column_mysql(c, tbl: str, col: str, ddl: str, base_sql: str,
+                         allow_copy: bool, strict: bool, blocked_ddl: list[str],
+                         manual_review: list[str], mdl_exc: type,
+                         is_mdl_timeout_fn: Callable) -> None:
+    """MySQL ALTER 阶梯（INSTANT → INPLACE → 剥默认重试 → 人工清单/COPY）。
+
+    由 `ensure_column` 在会话级 lock_wait_timeout 上限与前置探测就位后调用；
+    MDL 超时（1205）统一 `_note_mdl_skip` 留痕后上抛 mdl_exc（跳过不盖章）。
+    """
     try:
         c.execute(f"{base_sql}, ALGORITHM=INSTANT")
         return
@@ -297,7 +386,7 @@ def ensure_column(
         if is_duplicate_column_error(instant_err):
             return
         if is_mdl_timeout_fn(instant_err):
-            blocked_ddl.append(f"{tbl}.{col} ADD COLUMN（MDL 超时）")
+            _note_mdl_skip(tbl, col, instant_err, blocked_ddl)
             raise mdl_exc(str(instant_err))
         log.warning(f"_ensure_column({tbl}.{col}) ALGORITHM=INSTANT failed: {instant_err}，"
                     f"降级重试 ALGORITHM=INPLACE, LOCK=NONE")
@@ -308,7 +397,7 @@ def ensure_column(
         if is_duplicate_column_error(inplace_err):
             return
         if is_mdl_timeout_fn(inplace_err):
-            blocked_ddl.append(f"{tbl}.{col} ADD COLUMN（MDL 超时）")
+            _note_mdl_skip(tbl, col, inplace_err, blocked_ddl)
             raise mdl_exc(str(inplace_err))
         ddl_nd = strip_null_default(ddl)
         if ddl_nd != ddl:
@@ -322,7 +411,7 @@ def ensure_column(
                     if is_duplicate_column_error(nd_err):
                         return
                     if is_mdl_timeout_fn(nd_err):
-                        blocked_ddl.append(f"{tbl}.{col} ADD COLUMN（MDL 超时）")
+                        _note_mdl_skip(tbl, col, nd_err, blocked_ddl)
                         raise mdl_exc(str(nd_err))
                     inplace_err = nd_err
         ddl_td = strip_text_default(ddl)
@@ -337,7 +426,7 @@ def ensure_column(
                     if is_duplicate_column_error(td_err):
                         return
                     if is_mdl_timeout_fn(td_err):
-                        blocked_ddl.append(f"{tbl}.{col} ADD COLUMN（MDL 超时）")
+                        _note_mdl_skip(tbl, col, td_err, blocked_ddl)
                         raise mdl_exc(str(td_err))
                     inplace_err = td_err
         if allow_copy:

@@ -28,6 +28,26 @@ DELIVERY_TIMEOUT_ERROR_CODE = "PR_QUERY_TIMEOUT"
 DELIVERY_QUERY_RETRYABLE_MARKER = "PR 查询瞬时失败"
 DELIVERY_RETRYABLE_ERROR_CODES = frozenset(("upstream_error", "network_error"))
 DELIVERY_RECHECK_RESOLVED_CODE = "CODING_DELIVERY_RECHECK_RESOLVED"
+# Issue #7639：无 bundle 且无 PR 的待复核达 N 轮后转终态（不再无限 pending）。
+DELIVERY_RECHECK_TERMINAL_CODE = "CODING_DELIVERY_RECHECK_TERMINAL"
+# 五源：① 代码默认 ② 环境变量 GRAPE_DELIVERY_RECHECK_MAX_ROUNDS ③ 配置文件（未接入）
+# ④ CLI flag（未接入）⑤ 运行时覆盖（未接入）
+# F8: PLACEHOLDER 3 → None=功能禁用（同 1221-2 B2 终极配方：env 未设=None=禁用+log.info）
+# 登记 docs/issue-7639/pending-values.md — 不得作为最终默认，仅占位待决策
+DEFAULT_DELIVERY_RECHECK_MAX_ROUNDS: int | None = None  # F8: None=功能禁用，待业务测量定案
+ENV_DELIVERY_RECHECK_MAX_ROUNDS = "GRAPE_DELIVERY_RECHECK_MAX_ROUNDS"
+if not os.environ.get(ENV_DELIVERY_RECHECK_MAX_ROUNDS):
+    log.info("delivery_verify: DEFAULT_DELIVERY_RECHECK_MAX_ROUNDS not set "
+             "(env GRAPE_DELIVERY_RECHECK_MAX_ROUNDS); "
+             "recheck terminal disabled until value is decided; "
+             "see docs/issue-7639/pending-values.md")
+RECHECK_TERMINAL_NEXT_STEP = (
+    "无归档 worktree.bundle 且仍无关联 PR：确认 coding 工作区是否已提交并推送、"
+    "创建关联 PR，或重新派发 coding；有归档 bundle 时用 "
+    "POST /api/issues/<id>/workspace/repush 恢复推送后再复核")
+# 定向反查的分页扫描上限：与改造前 ``list_prs(state="all")`` 的默认全量路径
+# （20 页 × 100）一致——head 命中时早停，未命中时回退扫描覆盖不低于原路径，避免
+# 分支已合并/删除或 head 非精确 feat/issue-N 的关联 PR 落在后页被漏判（Issue #6813）。
 DELIVERY_VERIFY_ISSUE_LOOKUP_MAX_PAGES = 20
 
 DELIVERY_UNVERIFIED_ERROR_CODE = "CODING_DELIVERY_UNVERIFIED"
@@ -253,6 +273,66 @@ def pending_recheck_failure_info(result) -> dict:
             "next_step": r.get("next_step") or PENDING_RECHECK_NEXT_STEP}
 
 
+def _delivery_recheck_max_rounds() -> int | None:
+    """待复核无 bundle 无 PR 的轮次上限（env 可覆盖，至少 1，非法值回退默认）。
+
+    F8: DEFAULT_DELIVERY_RECHECK_MAX_ROUNDS=None 时返回 None=功能禁用（永不转终态）。
+    """
+    raw = (os.environ.get(ENV_DELIVERY_RECHECK_MAX_ROUNDS) or "").strip()
+    try:
+        val = int(raw) if raw else DEFAULT_DELIVERY_RECHECK_MAX_ROUNDS
+    except ValueError:
+        val = DEFAULT_DELIVERY_RECHECK_MAX_ROUNDS
+    if val is None:
+        return None  # F8: None=功能禁用
+    return val if val >= 1 else DEFAULT_DELIVERY_RECHECK_MAX_ROUNDS
+
+
+def _recheck_entry_rounds(entry) -> int:
+    r = entry or {}
+    try:
+        return max(0, int(r.get("recheck_rounds") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _recheck_bundle_path(repo_key: str, issue_number: int, agent_type: str) -> str:
+    """待复核自愈用：该 Issue/角色最近归档 bundle 路径（无则空串）。"""
+    try:
+        from src.domains.runtime.engine import repogit
+        return repogit.latest_archived_bundle(
+            repo_key, issue_number, agent_type) or ""
+    except Exception as e:  # noqa: BLE001 - 探测失败按无 bundle 处理（不阻断复核）
+        log.warning(f"delivery verify: bundle lookup failed repo={repo_key} "
+                    f"issue=#{issue_number}: {e}")
+        return ""
+
+
+def _recheck_repush_token(repo_key: str) -> str:
+    try:
+        from src.domains.runtime.vcs.providers.gitcode import bot_token
+        return bot_token(repo_key) or ""
+    except Exception as e:  # noqa: BLE001 - 凭据不可用按空 token 尝试（本地/桩路径）
+        log.warning(f"delivery verify: repush token lookup failed repo={repo_key}: {e}")
+        return ""
+
+
+def _recheck_attempt_repush(repo_key: str, issue_number: int, agent_type: str,
+                            origin_task: str = "") -> dict:
+    """待复核无 PR 且存在 bundle 时尝试一次自愈重推（幂等由 repush 保证）。"""
+    try:
+        from src.domains.runtime.engine import repogit
+        res = repogit.repush_archived_bundle(
+            repo_key, issue_number, agent_type=agent_type,
+            token=_recheck_repush_token(repo_key), open_mr=True,
+            origin_task=str(origin_task or ""))
+        return res if isinstance(res, dict) else {
+            "ok": False, "code": "repush_failed", "reason": "invalid repush result"}
+    except Exception as e:  # noqa: BLE001 - 重推异常不伪装成功
+        return {"ok": False, "code": "repush_error",
+                "reason": f"bundle repush failed: {str(e)[:200]}"}
+
+
 def pending_recheck_entry(result, skill: str = "") -> dict:
     r = result or {}
     return {"error_code": DELIVERY_PENDING_RECHECK_CODE,
@@ -260,35 +340,150 @@ def pending_recheck_entry(result, skill: str = "") -> dict:
             "timeout_error_code": DELIVERY_TIMEOUT_ERROR_CODE,
             "issue": r.get("issue_number") or 0,
             "repo_key": r.get("repo_key") or "",
+            "agent_type": r.get("agent_type") or "coding",
             "message": r.get("reason") or "",
             "next_step": r.get("next_step") or PENDING_RECHECK_NEXT_STEP,
             "retryable": bool(r.get("retryable", True)),
             "suggested_action": r.get("suggested_action") or DELIVERY_TIMEOUT_SUGGESTED_ACTION,
+            "recheck_rounds": 0,
+            "max_rounds": _delivery_recheck_max_rounds(),
             "skill": skill or ""}
 
 
-def recheck_pending_delivery(entry) -> dict:
+def _no_pr_recheck_result(num: int, bundle_path: str, repush_info: dict,
+                          repush_attempted: bool, rounds: int, max_rounds: int | None,
+                          terminal: bool) -> dict:
+    """构造仍无关联 PR 的复核结果（有界轮次与终态的唯一出口）。"""
+    res = {"delivered": False, "code": DELIVERY_CODE_NO_LINKED_PR, "prs": [],
+           "bundle_path": bundle_path or "",
+           "repush_attempted": bool(repush_attempted), "repush": repush_info or {},
+           "recheck_rounds": rounds, "max_rounds": max_rounds,
+           "terminal": terminal,
+           "terminal_code": DELIVERY_RECHECK_TERMINAL_CODE}
+    if bundle_path:
+        reason = (f"Issue #{num} 复核仍无关联 PR"
+                  f"（存在归档 bundle，第 {rounds}/{max_rounds} 轮）")
+        if repush_info:
+            if repush_info.get("ok"):
+                reason += (f"；已凭 bundle 重推分支 "
+                           f"{repush_info.get('branch') or '-'}"
+                           f"（already={bool(repush_info.get('already'))}）")
+            else:
+                reason += (f"；bundle 重推失败（"
+                           f"{repush_info.get('code') or '-'}: "
+                           f"{repush_info.get('reason') or ''}）")
+        elif repush_attempted:
+            reason += "；已尝试 bundle 重推但未产生可复核结果"
+        if terminal:
+            next_step = RECHECK_TERMINAL_NEXT_STEP
+            reason += f"；已达复核上限，转终态：{next_step}"
+        elif repush_info.get("ok"):
+            next_step = "确认已重推分支并创建关联 Issue 的 PR"
+        else:
+            next_step = PENDING_RECHECK_NEXT_STEP
+        res.update(reason=reason, next_step=next_step)
+        return res
+    reason = (f"Issue #{num} 复核仍无关联 PR 且无归档 bundle"
+              f"（第 {rounds}/{max_rounds} 轮）")
+    next_step = RECHECK_TERMINAL_NEXT_STEP if terminal else PENDING_RECHECK_NEXT_STEP
+    if terminal:
+        reason += f"；已达复核上限，转终态：{next_step}"
+    res.update(reason=reason, next_step=next_step)
+    return res
+
+
+def _recheck_after_repush(repo_key: str, num: int, agent_type: str,
+                          entry: dict, bundle_path: str,
+                          max_rounds: int | None, origin_task: str = "") -> tuple:
+    """存在归档 bundle 时按记录尝试一次 repush；返回 (repush_info, 成功结果或 None)。"""
+    repush_info = entry.get("repush_result")
+    repush_info = dict(repush_info) if isinstance(repush_info, dict) else {}
+    repush_attempted = bool(entry.get("repush_attempted"))
+    if not repush_attempted:
+        repush_info = _recheck_attempt_repush(
+            repo_key, num, agent_type, origin_task=origin_task)
+        repush_attempted = True
+        if repush_info.get("ok"):
+            try:
+                prs2, err2 = find_delivery_prs(repo_key, num)
+            except Exception:  # noqa: BLE001 - 重推后复查异常不判成功
+                prs2, err2 = [], ""
+            if not err2 and prs2:
+                numbers = _pr_numbers(prs2)
+                return repush_info, {
+                    "delivered": True, "code": "",
+                    "reason": "复核通过（归档 bundle 重推后关联 PR 可见）",
+                    "prs": numbers, "bundle_path": bundle_path,
+                    "repush_attempted": True, "repush": repush_info,
+                    "recheck_rounds": _recheck_entry_rounds(entry),
+                    "max_rounds": max_rounds,
+                    "terminal": False}
+    return repush_info, None
+
+
+def recheck_pending_delivery(entry, origin_task: str = "") -> dict:
+    """复核钩子：按落库的待复核记录重跑 PR 查询。
+
+    ``entry`` 取自 ``agent_tasks.errors`` 中 ``error_code=CODING_DELIVERY_RECHECK_PENDING``
+    的项，由清扫调度（``delivery_verify.recheck_pending_deliveries_once``）逐轮调用，
+    运维也可按记录手工重跑。``origin_task`` 是归属该记录的当前任务 id，用于重推开
+    PR 时的 outbound ledger 归因。返回 ``{"delivered", "code", "reason", "prs"}``：
+    ``delivered=True`` 表示关联 PR 已可见、待复核可结案；仍 pending/失败则保留记录
+    并给出原因。
+
+    Issue #7639：仍无关联 PR 时，若存在归档 ``worktree.bundle`` 且尚未尝试过 repush，
+    调用一次 ``repush_archived_bundle`` 自愈（成功后再查 PR）；无 PR 的每轮复核都
+    累计 ``recheck_rounds``，达上限返回 ``terminal=True`` 由清扫侧落终态——bundle
+    重推失败（含 403）同样进入有界轮次，不会永久 pending。
+    """
     r = entry or {}
     repo_key = str(r.get("repo_key") or "")
     num = _issue_number_of(r.get("issue"))
+    agent_type = str(r.get("agent_type") or "coding").strip() or "coding"
+    max_rounds = _delivery_recheck_max_rounds()
+    prev_rounds = _recheck_entry_rounds(r)
     if not repo_key or not num:
         return {"delivered": False, "code": DELIVERY_CODE_PR_QUERY_FAILED,
-                "reason": "待复核记录缺少 repo_key/issue，无法复核", "prs": []}
+                "reason": "待复核记录缺少 repo_key/issue，无法复核", "prs": [],
+                "recheck_rounds": prev_rounds, "max_rounds": max_rounds,
+                "terminal": False}
     try:
         prs, err = find_delivery_prs(repo_key, num)
     except Exception as e:
         return {"delivered": False, "code": DELIVERY_CODE_PR_QUERY_FAILED,
-                "reason": f"复核查询异常：{str(e)[:200]}", "prs": []}
+                "reason": f"复核查询异常：{str(e)[:200]}", "prs": [],
+                "recheck_rounds": prev_rounds, "max_rounds": max_rounds,
+                "terminal": False}
     if err:
         code = (DELIVERY_CODE_PR_QUERY_PENDING
                 if err.startswith(DELIVERY_QUERY_TIMEOUT_MARKER)
                 else DELIVERY_CODE_PR_QUERY_FAILED)
-        return {"delivered": False, "code": code, "reason": err, "prs": []}
-    if not prs:
-        return {"delivered": False, "code": DELIVERY_CODE_NO_LINKED_PR,
-                "reason": f"Issue #{num} 复核仍无关联 PR", "prs": []}
-    numbers = _pr_numbers(prs)
-    return {"delivered": True, "code": "", "reason": "复核通过", "prs": numbers}
+        return {"delivered": False, "code": code, "reason": err, "prs": [],
+                "recheck_rounds": prev_rounds, "max_rounds": max_rounds,
+                "terminal": False,
+                "next_step": PENDING_RECHECK_NEXT_STEP
+                if code == DELIVERY_CODE_PR_QUERY_PENDING else QUERY_FAILED_NEXT_STEP}
+    if prs:
+        return {"delivered": True, "code": "", "reason": "复核通过",
+                "prs": _pr_numbers(prs), "recheck_rounds": prev_rounds,
+                "max_rounds": max_rounds, "terminal": False}
+
+    bundle_path = _recheck_bundle_path(repo_key, num, agent_type)
+    repush_info, delivered = {}, None
+    if bundle_path:
+        repush_info, delivered = _recheck_after_repush(
+            repo_key, num, agent_type, r, bundle_path, max_rounds,
+            origin_task=origin_task)
+        if delivered:
+            return delivered
+    repush_attempted = bool(bundle_path) and (
+        bool(r.get("repush_attempted")) or bool(repush_info))
+    rounds = prev_rounds + 1
+    # F8: max_rounds=None 时永不转终态（功能禁用）
+    _terminal = bool(max_rounds is not None and rounds >= max_rounds)
+    return _no_pr_recheck_result(
+        num, bundle_path, repush_info, repush_attempted, rounds,
+        max_rounds, _terminal)
 
 
 @contextlib.contextmanager
@@ -323,14 +518,14 @@ def _dt_age_minutes(s: str | None, now: float | None = None) -> float | None:
     try:
         dt = datetime.fromisoformat(txt)
     except ValueError:
-        pass
+        dt = None
     if dt is None:
         for _fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f"):
             try:
                 dt = datetime.strptime(txt, _fmt)
                 break
             except ValueError:
-                continue
+                dt = None
     if dt is None:
         return None
     if dt.tzinfo is None:
@@ -340,6 +535,95 @@ def _dt_age_minutes(s: str | None, now: float | None = None) -> float | None:
     if age < 0:
         return 0.0
     return age
+
+
+def _recheck_last_snapshot(it: dict, out: dict, now_iso: str) -> None:
+    """把本轮复核的 last_* 观测字段写到待复核记录。"""
+    it["recheck_last_at"] = now_iso
+    it["recheck_last_code"] = out.get("code") or ""
+    it["recheck_last_reason"] = out.get("reason") or ""
+
+
+def _apply_recheck_outcome(it: dict, out: dict, now_iso: str) -> tuple:
+    """把单条复核结果写回待复核记录；返回 (changed, newly_resolved)。"""
+    if out.get("delivered"):
+        was_pending = it.get("error_code") == DELIVERY_PENDING_RECHECK_CODE
+        it["resolved_error_code"] = DELIVERY_RECHECK_RESOLVED_CODE
+        it["error_code"] = DELIVERY_RECHECK_RESOLVED_CODE
+        it["code"] = ""
+        it["resolved_prs"] = out.get("prs") or []
+        it["message"] = f"复核通过：关联 PR {out.get('prs') or []}"
+        it["recheck_last_at"] = now_iso
+        if out.get("bundle_path"):
+            it["bundle_path"] = out.get("bundle_path")
+        if out.get("repush"):
+            it["repush_attempted"] = True
+            it["repush_result"] = _recheck_repush_summary(out.get("repush"))
+        return True, was_pending
+    if out.get("repush_attempted"):
+        it["repush_attempted"] = True
+        if out.get("repush"):
+            it["repush_result"] = _recheck_repush_summary(out.get("repush"))
+    if out.get("code") == DELIVERY_CODE_NO_LINKED_PR:
+        rounds = int(out.get("recheck_rounds") or 0)
+        it["bundle_path"] = out.get("bundle_path") or ""
+        it["recheck_rounds"] = rounds
+        it["max_rounds"] = out.get("max_rounds") if out.get("max_rounds") is not None else _delivery_recheck_max_rounds()
+        _recheck_last_snapshot(it, out, now_iso)
+        it["message"] = out.get("reason") or ""
+        it["next_step"] = out.get("next_step") or PENDING_RECHECK_NEXT_STEP
+        _mr = it["max_rounds"]
+        if out.get("terminal") or (_mr is not None and rounds >= int(_mr)):
+            it["error_code"] = DELIVERY_RECHECK_TERMINAL_CODE
+            it["terminal"] = True
+            it["terminal_code"] = DELIVERY_RECHECK_TERMINAL_CODE
+            it["terminal_reason"] = out.get("reason") or ""
+            it["next_step"] = (out.get("next_step")
+                               or RECHECK_TERMINAL_NEXT_STEP)
+            it["message"] = out.get("reason") or ""
+        return True, False
+    changed = bool(out.get("repush_attempted"))
+    if out.get("code") in (DELIVERY_CODE_PR_QUERY_PENDING,
+                           DELIVERY_CODE_PR_QUERY_FAILED):
+        _recheck_last_snapshot(it, out, now_iso)
+        if out.get("next_step"):
+            it["next_step"] = out["next_step"]
+        changed = True
+    return changed, False
+
+
+def _record_recheck_terminal_notice(task_id: str, it: dict) -> None:
+    """把待复核终态落成事件，让任务/事件侧可见终态码与可操作下一步。"""
+    repo_key = str(it.get("repo_key") or "")
+    issue = str(it.get("issue") or "").lstrip("#")
+    if not repo_key or not issue:
+        return
+    reason = str(it.get("terminal_reason") or it.get("message") or "")
+    next_step = str(it.get("next_step") or RECHECK_TERMINAL_NEXT_STEP)
+    try:
+        from src.domains.runtime.event_store import append_event
+        append_event(
+            repo_key=repo_key, event_type="delivery_recheck_terminal",
+            title=f"delivery recheck terminal: issue #{issue} "
+                  f"{it.get('agent_type') or ''}".strip(),
+            issue_id=f"#{issue}",
+            agent_type=str(it.get("agent_type") or ""),
+            source="runtime",
+            summary=f"{reason}；下一步：{next_step}",
+            payload={"error_code": DELIVERY_RECHECK_TERMINAL_CODE,
+                     "terminal_code": DELIVERY_RECHECK_TERMINAL_CODE,
+                     "terminal_reason": reason,
+                     "next_step": next_step,
+                     "recheck_rounds": int(it.get("recheck_rounds") or 0),
+                     "max_rounds": int(it.get("max_rounds") or 0),
+                     "bundle_path": str(it.get("bundle_path") or ""),
+                     "repush_result": it.get("repush_result") or {},
+                     "task_id": str(task_id or "")},
+            idempotency_key=(f"delivery-recheck-terminal:{repo_key}:{issue}:"
+                             f"{task_id or '-'}"),
+        )
+    except Exception as e:  # noqa: BLE001 - 事件记录失败不阻断清扫落库
+        log.warning(f"delivery verify: terminal notice failed task={task_id}: {e}")
 
 
 def recheck_pending_deliveries_once(*, cursor_factory=None, limit: int = 50,
@@ -367,22 +651,23 @@ def recheck_pending_deliveries_once(*, cursor_factory=None, limit: int = 50,
             if len(candidates) >= limit:
                 break
         for tid, raw in candidates:
+            changed = False
+            newly_resolved = 0
+            newly_terminal = []
             try:
                 items = parse_task_errors(raw)
-                changed = False
                 for it in items:
                     if (not isinstance(it, dict)
                             or it.get("error_code") != DELIVERY_PENDING_RECHECK_CODE):
                         continue
-                    out = recheck_pending_delivery(it)
-                    if not out.get("delivered"):
-                        continue
-                    it["resolved_error_code"] = DELIVERY_RECHECK_RESOLVED_CODE
-                    it["error_code"] = DELIVERY_RECHECK_RESOLVED_CODE
-                    it["code"] = ""
-                    it["resolved_prs"] = out.get("prs") or []
-                    it["message"] = f"复核通过：关联 PR {out.get('prs') or []}"
-                    changed = True
+                    out = recheck_pending_delivery(it, origin_task=str(tid or ""))
+                    changed_item, resolved_item = _apply_recheck_outcome(
+                        it, out, _recheck_now_iso())
+                    if resolved_item:
+                        newly_resolved += 1
+                    if it.get("error_code") == DELIVERY_RECHECK_TERMINAL_CODE:
+                        newly_terminal.append(dict(it))
+                    changed = changed or changed_item
                 if not changed:
                     continue
                 with factory() as c:
@@ -391,11 +676,28 @@ def recheck_pending_deliveries_once(*, cursor_factory=None, limit: int = 50,
                     _commit_cursor(c, commit)
                 resolved += 1
                 log.info(f"delivery verify: pending recheck resolved task={tid}")
-            except Exception as e:
+                # F14: record terminal notices on success path (was only in except)
+                for term in newly_terminal:
+                    _record_recheck_terminal_notice(tid, term)
+            except Exception as e:  # noqa: BLE001 - 单行失败不中断整轮
+                for term in newly_terminal:
+                    _record_recheck_terminal_notice(tid, term)
                 log.warning(f"delivery verify: recheck task={tid} failed: {e}")
     except Exception as e:
         log.warning(f"delivery verify: pending recheck sweep failed: {e}")
     return resolved
+
+
+def _recheck_now_iso() -> str:
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _recheck_repush_summary(repush) -> dict:
+    """repush 结果裁剪成可落库摘要（不把 runs 全量写进 errors）。"""
+    r = repush or {}
+    return {k: r.get(k) for k in ("ok", "code", "reason", "branch", "head",
+                                  "pushed", "already", "mr") if k in r}
 
 
 def not_delivered_message(result) -> str:
@@ -760,6 +1062,7 @@ def verify_coding_delivery(repo_key: str, issue_id, agent_type: str, skill: str,
         log.info(f"delivery verify: skip PR-subscription pseudo issue_id={issue_id!r}")
         return result
     result["applies"] = True
+    result["agent_type"] = agent_type or "coding"
     result["repo_key"] = repo_key
     num = _issue_number_of(issue_id)
     result["issue_number"] = num

@@ -57,6 +57,7 @@ def _http(url: str, method: str = "GET", timeout: float = 30.0, headers: dict | 
 
 
 def _post_json(url: str, timeout: float = 10.0) -> tuple[int, str]:
+    """POST 空 JSON 体探测路由行为（空体不构成合法 handoff，无派发副作用）。"""
     req = urllib.request.Request(url, data=b"{}", method="POST")
     req.add_header("Content-Type", "application/json")
     try:
@@ -68,7 +69,7 @@ def _post_json(url: str, timeout: float = 10.0) -> tuple[int, str]:
         except Exception:
             body = ""
         return e.code, body
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         return -1, str(e)[:120]
 
 
@@ -295,6 +296,8 @@ def main() -> int:
             if code == 404:
                 public_problems.append({"kind": "public-404", "path": path})
 
+    # Issue #6986：POST /api/pipeline/handoff 不再允许裸 405。mgmt 必须反代 event
+    # 并回传上游状态；代理不可用时必须是带可用端点提示的结构化 502/405。
     handoff_post: dict[str, int] = {}
     for role in ("mgmt", "event"):
         port = ports.get(role)
@@ -303,7 +306,7 @@ def main() -> int:
         code, text = _post_json(f"http://127.0.0.1:{port}/api/pipeline/handoff")
         handoff_post[role] = code
         if code == -1:
-            continue
+            continue  # 已由 liveness 报出
         if role == "mgmt" and code == 405:
             problems.append({"kind": "handoff-post-bare-405", "role": role,
                              "port": port, "status": code,

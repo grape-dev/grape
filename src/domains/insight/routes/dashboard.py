@@ -505,7 +505,7 @@ def _spec_cpu_mem(spec) -> tuple[int | None, int | None]:
     return cores, int(round(mem_gb * 1024))
 
 
-@router.get("/ops/overview", operation_id="dashboard_ops_overview", summary="Ops overview", description="Real-time ops overview: task queue depth, running count, stuck detection and runtime online status.")
+@router.get("/ops/overview", operation_id="dashboard_ops_overview", summary="Ops overview", description="Real-time ops overview: task queue depth, running count, stuck detection and runtime online status. Task aggregates follow the caller scope reported in `scope`: `kind=org` when filtered by org_id, `kind=global` for platform-wide callers (platform admin with no org/repo filter), or `kind=personal` when restricted to the caller's visible repositories (`visible_repo_scoped`/`visible_repo_count`); `repo_filtered` marks an explicit repo narrowing.")
 def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
     repo, _is_admin = _ops_repo_scope(user, repo)
     from src.kernel.session_manager import db, db_lock
@@ -527,6 +527,17 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
     _org_id = user.get("org_id", 0)
     _is_personal_org = is_org_personal(_org_id) if _org_id else True
     _filter_org_id = 0 if _is_personal_org else _org_id
+    _scope_org_scoped = bool(_filter_org_id)
+    _scope_repo_filtered = bool(repo)
+    _scope_visible_scoped = bool(_repo_params) and not _is_admin and not repo
+    _scope_visible_repo_count = len([k for k in _repo_params
+                                     if k and k != "__no_visible_repo__"]) if _scope_visible_scoped else None
+    if _scope_org_scoped:
+        _scope_kind = "org"
+    elif _is_admin and not repo and not _repo_params:
+        _scope_kind = "global"
+    else:
+        _scope_kind = "personal"
 
     _task_org_filter = ""
     _task_org_params = []
@@ -613,7 +624,7 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
             _note("runtimes", _e)
         try:
             _runtime_rows = list(_rt_dash.dashboard_runtime_rows(
-                _filter_org_id, _uname, repo))
+                _filter_org_id, _uname, repo, _repo_params))
         except Exception as _e:
             _note("runtimes", _e)
         try:
@@ -971,9 +982,11 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
 
     return {
         "timestamp": now_iso,
-        "scope": {"kind": "org" if _filter_org_id else "personal",
-                  "org_scoped": bool(_filter_org_id),
-                  "repo_filtered": bool(repo)},
+        "scope": {"kind": _scope_kind,
+                  "org_scoped": _scope_org_scoped,
+                  "repo_filtered": _scope_repo_filtered,
+                  "visible_repo_scoped": _scope_visible_scoped,
+                  "visible_repo_count": _scope_visible_repo_count},
         "tasks": {
             "status_counts": task_status_counts,
             "issue_stats": issue_stats,

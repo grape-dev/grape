@@ -101,6 +101,7 @@ services:
       - DEVOPS_DB_BACKEND=${DEVOPS_DB_BACKEND:-sqlite}
       # 留空 = 由 db.schema_mode_enabled() 按后端默认决定（SQLite 关闭前缀、MySQL 开启）。
       - GRAPE_SCHEMA_MODE=${GRAPE_SCHEMA_MODE:-}
+      - GRAPE_GIT_PROXY_BASE=${GRAPE_GIT_PROXY_BASE:-}
     env_file:
       - path: ../.env
         required: false
@@ -186,6 +187,7 @@ services:
       - DEVOPS_DB_BACKEND=${DEVOPS_DB_BACKEND:-sqlite}
       # 留空 = 由 db.schema_mode_enabled() 按后端默认决定（SQLite 关闭前缀、MySQL 开启）。
       - GRAPE_SCHEMA_MODE=${GRAPE_SCHEMA_MODE:-}
+      - GRAPE_GIT_PROXY_BASE=${GRAPE_GIT_PROXY_BASE:-}
       # Issue #3749：worker trace 中继上游（LGTM OTLP/HTTP 基址，不含 /v1/traces）。
       # 仅本容器承接 POST /api/runtime/traces；留空 = 中继禁用（恒 503）。
       - OTLP_RELAY_TARGET=${OTLP_RELAY_TARGET:-}

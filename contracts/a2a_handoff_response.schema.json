@@ -57,6 +57,14 @@
       "type": "string",
       "description": "Issue #2248 / #4553: status of the existing event returned on an idempotency or active-dedup hit (e.g. running/completed), echoed alongside dispatched=false."
     },
+    "observed_head_sha": {
+      "type": "string",
+      "description": "Issue #7640: PR head sha that the in-flight execution (existing_seq) actually read, so a caller can decide whether the existing run already covers the latest commit. Empty when the event carries no head. Returned on 409 conflict responses (notably cross_channel_active) and on a2a status event entries."
+    },
+    "dispatch_inflight": {
+      "type": "boolean",
+      "description": "Issue #7640: true on a2a status event entries that were merged from the dispatch layer's in-flight records (stage-guard holders / non-a2a in-flight events). Such an entry may not be an a2a_event but is the execution a handoff 409 existing_seq points at; callers can match it by seq."
+    },
     "replayable": {
       "type": "boolean",
       "description": "Issue #2248 / #4553: true when the idempotency hit is a terminal event. failed/cancelled/superseded replay by default; completed requires force=true (A14 compatibility); a new round key can also be used."

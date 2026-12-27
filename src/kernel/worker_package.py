@@ -379,14 +379,6 @@ def _grape_wheel_files(whl_dir: str) -> list[str]:
         if base in ("grape", "grape_cli"):
             out.append(f)
     return out
-
-
-def _wheel_version(filename: str) -> tuple:
-    """从 `grape-0.1.5-py3-none-any.whl` / `grape_cli-0.3.4-...` 取版本元组；解析失败返回 ()。"""
-    parts = filename.split("-")
-    return parse_version(parts[1]) if len(parts) >= 2 else ()
-
-
 def _below_floor_grape_wheels(whl_dir: str) -> list[str]:
     return [f for f in _grape_wheel_files(whl_dir)
             if version_below(_wheel_version(f), GRAPE_CLI_MIN_VERSION)]
@@ -1396,24 +1388,31 @@ def _worker_module_file(dotted: str) -> str | None:
     return None
 
 
-def _api_modules_from_import(node, api_dir: str) -> list[str]:
+def _worker_modules_from_import(node) -> list[str]:
     out: list[str] = []
     if isinstance(node, ast.Import):
         for alias in node.names:
-            if alias.name == "src.api" or alias.name.startswith("src.api."):
+            if alias.name == "src" or alias.name.startswith("src."):
                 out.append(alias.name)
         return out
     if not isinstance(node, ast.ImportFrom) or node.level != 0 or not node.module:
         return out
     module = node.module
-    if module == "src.api":
+    if module == "src":
         for alias in node.names:
-            cand = "src.api." + alias.name
-            pkg = os.path.join(api_dir, alias.name)
-            if os.path.isfile(pkg + ".py") or os.path.isfile(os.path.join(pkg, "__init__.py")):
+            cand = "src." + alias.name
+            if _worker_module_file(cand):
                 out.append(cand)
         return out
-    if module.startswith("src.api."):
+    if not module.startswith("src."):
+        return out
+    resolved = False
+    for alias in node.names:
+        cand = module + "." + alias.name
+        if _worker_module_file(cand):
+            out.append(cand)
+            resolved = True
+    if not resolved:
         out.append(module)
     return out
 
@@ -1423,7 +1422,6 @@ def _worker_api_import_edges(path: str) -> tuple[list[str], list[str]]:
     lazy: list[str] = []
     with open(path, encoding="utf-8", errors="replace") as fh:
         tree = ast.parse(fh.read())
-    api_dir = os.path.join(ROOT, "src", "api")
 
     def _collect(stmts, bucket: list[str]) -> None:
         for stmt in stmts:
@@ -1442,13 +1440,14 @@ def _worker_api_import_edges(path: str) -> tuple[list[str], list[str]]:
                 continue
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 for node in ast.walk(stmt):
-                    lazy.extend(_api_modules_from_import(node, api_dir))
+                    lazy.extend(_worker_modules_from_import(node))
                 continue
             for node in ast.walk(stmt):
-                bucket.extend(_api_modules_from_import(node, api_dir))
+                bucket.extend(_worker_modules_from_import(node))
 
     _collect(tree.body, strict)
-    return sorted(set(strict)), sorted(set(lazy))
+    lazy_api = [m for m in lazy if m == "src.api" or m.startswith("src.api.")]
+    return sorted(set(strict)), sorted(set(lazy_api))
 
 
 def _worker_api_import_graph() -> tuple[list[str], list[str]]:
@@ -1466,7 +1465,7 @@ def _worker_api_import_graph() -> tuple[list[str], list[str]]:
             continue
         strict, lazy = _worker_api_import_edges(fp)
         lazy_mods.update(lazy)
-        if dotted.startswith("src.api.") or dotted == "src.api":
+        if dotted == "src" or dotted.startswith("src."):
             api_mods.append(dotted)
         for child in strict:
             if child not in seen:

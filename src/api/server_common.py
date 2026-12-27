@@ -1,8 +1,5 @@
 from src.kernel.audit.decorators import audited
 import os
-import time as _time
-import uuid as _uuid
-import re as _re
 from datetime import datetime as _dt, timezone as _tz
 
 import asyncio as _asyncio
@@ -18,14 +15,16 @@ from src.api.exception_handlers import install_exception_handlers
 from src.api.startup_selfcheck import (
     git_proxy_readiness_check,
     readiness_install_fields as _observability_readiness_fields,
-    mark_request_log_installed as _mark_request_log_installed,
+)
+from src.api.middleware import (
+    _issue_seq_from_request,
+    _normalize_issue,
+    _trace_ids_from_traceparent,
 )
 from src.api.frontend_flags import apply_feature_flags, apply_faro_toggle, faro_enabled
 from src.api.frontend_rum import app_version, apply_rum_env
 from src.api.contract_versioning import CONTRACT_VERSION
 from src.kernel.config import log
-from src.kernel.config import (issue_var, path_var, request_id_var, repo_var, seq_var,
-                               span_id_var, trace_id_var, user_var)
 
 def _grape_version_script() -> str:
     from src.api.openapi import _source_commit
@@ -128,8 +127,6 @@ def build_app(
     if metrics_enabled():
         start_metrics_server()
 
-    _attach_request_log(app)
-
     try:
         from src.kernel.config import log as _guard_log
         from src.kernel.db_pool_guard import install_guard
@@ -161,254 +158,10 @@ def build_app(
 
 
 _WEBHOOK_PREFIX = "/webhook/"
-
-
-def _redact_path(path: str) -> str:
-    if not path.startswith(_WEBHOOK_PREFIX):
-        return path
-    rest = path[len(_WEBHOOK_PREFIX):]
-    if "/" in rest:
-        return _WEBHOOK_PREFIX + "[redacted]" + rest[rest.index("/"):]
-    return _WEBHOOK_PREFIX + "[redacted]"
-
-
-_LOG_SKIP_PATHS = frozenset({"/health", "/healthz", "/readyz", "/metrics"})
-_LOG_SKIP_PREFIXES = ("/api/runtime/runtimes/", "/api/runtime/heartbeat", "/api/runtime/tasks/", "/api/ping")
-
-_RELAY_DISABLED_HEADER = "x-grape-trace-relay"
-
-
-def _is_relay_disabled_503(status: int, headers) -> bool:
-    return status == 503 and (headers.get(_RELAY_DISABLED_HEADER) or "") == "disabled"
-
-
-_ISSUE_PATH_RE = _re.compile(r"^/api/issues/([^/]+)")
-_EVENT_PATH_RE = _re.compile(r"^/api/events/(\d+)")
-
-
-def _normalize_issue(value: str) -> str:
-    v = (value or "").strip()
-    if not v:
-        return ""
-    if v.startswith("#"):
-        return v
-    if v.isdigit():
-        return f"#{v}"
-    return v
-
-
-def _issue_seq_from_request(path: str, params) -> tuple:
-    issue = ""
-    seq = ""
-    m = _ISSUE_PATH_RE.match(path or "")
-    if m:
-        issue = _normalize_issue(m.group(1))
-    if not issue and params is not None:
-        for key in ("issue", "issue_number", "issue_id"):
-            value = params.get(key) if hasattr(params, "get") else ""
-            if value:
-                issue = _normalize_issue(value)
-                break
-    m = _EVENT_PATH_RE.match(path or "")
-    if m:
-        seq = m.group(1)
-    if not seq and params is not None:
-        seq = (params.get("seq") if hasattr(params, "get") else "") or ""
-    return issue, str(seq)
-
-
-def _trace_ids_from_traceparent(value: str) -> tuple[str, str]:
-    parts = (value or "").strip().split("-")
-    if len(parts) != 4 or parts[0] != "00":
-        return "", ""
-    tid, sid = parts[1].strip(), parts[2].strip()
-    if len(tid) != 32 or len(sid) != 16:
-        return "", ""
-    try:
-        int(tid, 16)
-        int(sid, 16)
-    except ValueError:
-        return "", ""
-    return tid.lower(), sid.lower()
-
-
 def _attach_request_log(app: FastAPI) -> None:
-    from src.kernel.config import log as _log
+    from src.api.middleware import install_request_middleware
 
-    @app.middleware("http")
-    async def request_id_and_log_middleware(request: Request, call_next):
-        rid = request.headers.get("X-Request-ID") or _uuid.uuid4().hex[:12]
-        request.scope["request_id"] = rid
-
-        try:
-            from src.api.middleware import _git_repo_identity_guard as _repo_guard
-            _bad_identity = _repo_guard(path=request.url.path)
-        except Exception:
-            _bad_identity = None
-        if _bad_identity is not None:
-            _log.warning(f"{request.method} {request.url.path} status=400 "
-                         f"[invalid repo identity] request_id={rid}")
-            return JSONResponse(status_code=400, content={"detail": _bad_identity},
-                                headers={"X-Request-ID": rid})
-
-        token_rid = request_id_var.set(rid)
-
-        _tid, _sid = _trace_ids_from_traceparent(request.headers.get("traceparent", ""))
-        token_tid = trace_id_var.set(_tid)
-        token_sid = span_id_var.set(_sid)
-
-        path = request.url.path
-        token_path = path_var.set(path)
-        _repo = ""
-        _path_parts = path.strip("/").split("/")
-        if len(_path_parts) >= 4 and _path_parts[0] == "api":
-            _module = _path_parts[1]
-            if _module == "agents" and len(_path_parts) >= 5:
-                _owner = _path_parts[3]
-                _repo_name = _path_parts[4]
-                if "/" not in _owner and "." not in _owner:
-                    _repo = f"gitcode:{_owner}/{_repo_name}"
-            elif _module in {"dashboard", "pipeline"} and len(_path_parts) >= 4:
-                _owner = _path_parts[2]
-                _repo_name = _path_parts[3]
-                if "/" not in _owner and "." not in _owner:
-                    _repo = f"gitcode:{_owner}/{_repo_name}"
-        if not _repo:
-            _qp = request.query_params.get("repo", "")
-            if _qp:
-                from src.kernel.repo_key import to_repo_key
-                _repo = _qp if ":" in _qp else to_repo_key(_qp)
-        token_repo = repo_var.set(_repo)
-
-        from src.kernel.repo_key import set_request_repo_key, reset_request_repo_key
-        token_req_rk = set_request_repo_key(request.headers.get("X-Repo-Key") or "")
-
-        _uid = ""
-        _auth = request.headers.get("Authorization", "")
-        if _auth.startswith("Bearer "):
-            try:
-                from src.kernel.auth_sdk.jwt_utils import verify_access_token
-                _payload = verify_access_token(_auth[7:])
-                if _payload and _payload.get("sub"):
-                    _uid = str(_payload["sub"])
-                else:
-                    from src.domains.mgmt.user.db import validate_token
-                    _uid_val = validate_token(_auth[7:])
-                    if _uid_val:
-                        _uid = str(_uid_val)
-            except Exception:
-                pass
-        token_uid = user_var.set(_uid)
-
-        _issue, _seq = _issue_seq_from_request(path, request.query_params)
-        token_issue = issue_var.set(_issue)
-        token_seq = seq_var.set(_seq)
-
-        if _uid:
-            try:
-                from src.domains.mgmt.user.db import get_meta_value, set_meta_value, detect_webhook_from_host
-                _host = request.headers.get("host", "")
-                _fwd_host = request.headers.get("x-forwarded-host", "")
-                _fwd_proto = request.headers.get("x-forwarded-proto", "")
-
-                def _is_local_base(base: str) -> bool:
-                    b = (base or "").lower().rstrip("/")
-                    return (not b) or b.startswith(("http://localhost", "https://localhost",
-                                                    "http://127.", "https://127.",
-                                                    "http://0.0.0.0", "https://0.0.0.0",
-                                                    "http://[::1]", "https://[::1]"))
-
-                if not get_meta_value("webhook_url"):
-                    _candidate = detect_webhook_from_host(_host, _fwd_host, _fwd_proto)
-                    if _candidate:
-                        set_meta_value("webhook_url", _candidate)
-                        if get_meta_value("webhook_url_detect_failed"):
-                            set_meta_value("webhook_url_detect_failed", "")
-                        _log.info(f"webhook_url auto-detected from Host header: {_candidate}")
-
-                if _is_local_base(get_meta_value("server_base_url")):
-                    _base_candidate = detect_webhook_from_host(_host, _fwd_host, _fwd_proto)
-                    if _base_candidate:
-                        _base = _base_candidate[: -len("/webhook/gitcode")]
-                        set_meta_value("server_base_url", _base)
-                        _log.info(f"server_base_url auto-detected from Host header: {_base}")
-            except Exception:
-                pass
-
-        skip_log = path in _LOG_SKIP_PATHS or path.startswith(_LOG_SKIP_PREFIXES)
-        start = _time.time()
-        status = 500
-        relay_disabled = False
-        try:
-            response = await call_next(request)
-            status = response.status_code
-            relay_disabled = _is_relay_disabled_503(status, response.headers)
-            response.headers["X-Request-ID"] = rid
-            if path.startswith("/api/context/"):
-                from src.domains.context.aci import ACI_VERSION
-                response.headers["X-ACI-Version"] = ACI_VERSION
-            return response
-        except Exception:
-            raise
-        finally:
-            try:
-                from src.kernel.service_lifecycle import record_request
-                record_request(request.method, _redact_path(path), status)
-            except Exception:
-                pass
-            if not skip_log:
-                duration = (_time.time() - start) * 1000
-                redacted_path = _redact_path(path)
-                extra = {
-                    "method": request.method,
-                    "path": redacted_path,
-                    "status": status,
-                    "duration_ms": round(duration),
-                }
-                msg = f"{request.method} {redacted_path} status={status} duration={duration:.0f}ms"
-                if redacted_path in ("/faro/collect", "/api/faro/collect") and status == 503:
-                    _log.debug(msg, extra=extra)
-                elif status >= 500:
-                    if relay_disabled:
-                        _log.debug(msg, extra=extra)
-                    else:
-                        _log.error(msg, extra=extra)
-                elif status == 401:
-                    if path.startswith("/api/runtime/"):
-                        _log.warning(msg, extra=extra)
-                    else:
-                        _log.debug(msg, extra=extra)
-                elif status in (403, 404):
-                    _log.debug(msg, extra=extra)
-                elif status < 400 and path.startswith("/api/llm-proxy/"):
-                    _log.debug(msg, extra=extra)
-                elif status >= 400:
-                    _log.warning(msg, extra=extra)
-                else:
-                    _log.info(msg, extra=extra)
-                from src.kernel.config import SLOW_REQUEST_THRESHOLD_MS
-                if duration >= SLOW_REQUEST_THRESHOLD_MS:
-                    try:
-                        from src.domains.insight import public as _insight_metrics
-                        _insight_metrics.record_api_latency_any(
-                            rid, request.method, redacted_path, status,
-                            round(duration), _repo, _uid)
-                    except Exception as _exc:
-                        log.debug(f"api_latency_log insert skipped: {_exc}")
-            request_id_var.reset(token_rid)
-            path_var.reset(token_path)
-            repo_var.reset(token_repo)
-            reset_request_repo_key(token_req_rk)
-            user_var.reset(token_uid)
-            issue_var.reset(token_issue)
-            seq_var.reset(token_seq)
-            trace_id_var.reset(token_tid)
-            span_id_var.reset(token_sid)
-
-    _mark_request_log_installed(app)
-    from src.api.audit_boot import maybe_install_audit
-
-    maybe_install_audit(app)
+    install_request_middleware(app)
 
 
 def _run_assembly_selfcheck() -> None:
@@ -503,7 +256,7 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
             _pools = pool_stats_all()
         except Exception as _e:
             _pools = [{"error": str(_e)}]
-        return {
+        _resp = {
             "status": "ok",
             "service": service_name,
             "version": CONTRACT_VERSION,
@@ -513,6 +266,13 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
             "db_pool": _pools,
             "gsb_selftest": _gsb_selftest_snapshot(),
         }
+        # Issue #7649：启动预检发现守卫依赖缺失时把不可用状态透到健康面，避免
+        # 「依赖缺失只表现为一次 fail-open」无从观测。未预检的进程不注入该字段。
+        _guard = getattr(getattr(request.app, "state", None),
+                         "branch_guard_dependency", None)
+        if _guard is not None:
+            _resp["branch_guard"] = _guard
+        return _resp
 
     if not readiness:
         return
@@ -666,6 +426,11 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
             result["knowledge_cache"] = knowledge_cache_stats()
         except Exception as e:
             result["knowledge_cache"] = {"error": str(e)}
+        # Issue #7649：守卫依赖预检结果的诊断视图（未预检的进程不注入）。
+        _guard = getattr(getattr(request.app, "state", None),
+                         "branch_guard_dependency", None)
+        if _guard is not None:
+            result["branch_guard"] = _guard
         return result
 
     @app.get("/metrics")

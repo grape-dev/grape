@@ -8804,7 +8804,7 @@
           "dashboard"
         ],
         "summary": "Ops overview",
-        "description": "Real-time ops overview: task queue depth, running count, stuck detection and runtime online status.",
+        "description": "Real-time ops overview: task queue depth, running count, stuck detection and runtime online status. Task aggregates follow the caller scope reported in `scope`: `kind=org` when filtered by org_id, `kind=global` for platform-wide callers (platform admin with no org/repo filter), or `kind=personal` when restricted to the caller's visible repositories (`visible_repo_scoped`/`visible_repo_count`); `repo_filtered` marks an explicit repo narrowing.",
         "operationId": "dashboard_ops_overview",
         "parameters": [
           {
@@ -12975,7 +12975,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       }
     },
     "/api/settings/runtime-credentials/{cid}/scope": {
@@ -21508,7 +21508,7 @@
           "scenes"
         ],
         "summary": "Detect custom env vars from bound skills",
-        "description": "AI-assisted detection: read each node's SKILL.md, recall candidate variables by rules, then let the platform LLM decide which ones a user must fill in scene custom config. Returns [{name, fill, placeholder, scope, skill}]. Read-only; result cached by skill content hash.",
+        "description": "AI-assisted detection: read each node's SKILL.md, recall candidate variables by rules, then let the platform LLM decide which ones a user must fill in scene custom config. Returns 202 {job_id, status, ttl_seconds, route:{method, path, query}} where route points at the poll endpoint. Read-only; result cached by skill content hash.",
         "operationId": "scenes_custom_env_detect",
         "parameters": [
           {
@@ -21583,7 +21583,7 @@
           "scenes"
         ],
         "summary": "Poll a custom-env detection job",
-        "description": "Returns {status: running|done|error, items?, skipped?, count?, trace?, error?}. Jobs expire after 10 minutes; ownership is re-checked per request.",
+        "description": "Returns {status: running|done|error|expired, items?, skipped?, count?, trace?, error?}; expired carries expired_at and ttl_seconds. Unknown jobs return 404 job_not_found; a different credential subject returns 403 job_forbidden. Jobs expire after env GRAPE_CUSTOM_ENV_DETECT_JOB_TTL seconds when set; env not set = TTL disabled (jobs never expire). ownership is re-checked per request.",
         "operationId": "scenes_custom_env_detect_job",
         "parameters": [
           {
@@ -24713,7 +24713,7 @@
           "issues"
         ],
         "summary": "Agent declares issue awaiting-input (待澄清)",
-        "description": "vod/issue agent (or any agent_type in the issue's bound scene nodes, Issue #655) explicitly declares this issue needs user input: atomically moves active/processing/failed -> awaiting-input (failed -> awaiting_input per Issue #7539), writes the clarification questions to the task conversation and sends a static Feishu card. Session-only (tk_), repo scope must match the issue. Colocated with issues clarify (user reply) / issues clarifications (history). Idempotent when already awaiting_input: 200 ok:true changed:false reason=already_awaiting_input. Non-transitionable states fail distinguishably with 409 ok:false: reason=terminal_status for completed/cancelled, reason=not_transitionable for other states (e.g. pending_review); detail echoes current_status, includes an executable suggestion with command and args plus required_scope (session_only for tk_-usable commands, user_only for reopen/resume); the failing branch has no side effects (status unchanged, no conversation write, no card). Internal transition errors return 500 with ok:false and never report success.",
+        "description": "vod/issue agent (or any agent_type in the issue's bound scene nodes, Issue #655) explicitly declares this issue needs user input: atomically moves active/processing/pending_review -> awaiting-input, writes the clarification questions to the task conversation and sends a static Feishu card. Session-only (tk_), repo scope must match the issue. Colocated with issues clarify (user reply) / issues clarifications (history). Idempotent when already awaiting_input: 200 ok:true changed:false reason=already_awaiting_input. Non-transitionable states fail distinguishably with 409 ok:false: reason=terminal_status for completed/cancelled, reason=not_transitionable for other states (e.g. failed). The failing branch echoes current_status, lists allowed_transitions derived from the transition matrix (including the processing landing of the terminal reopen/resume channel), and gives a reason-specific next_action (failed->`grape issues reactivate`, completed->`grape issues reopen`, cancelled->`grape issues resume`) with no side effects (status unchanged, no conversation write, no card). reopen/resume are user/maintainer-only and cannot be called by a session token. Parameter/data failures never report success: missing repo/issue -> 400, unknown issue -> 404, internal error -> 500.",
         "operationId": "issues_awaiting-input",
         "parameters": [
           {
@@ -24738,15 +24738,21 @@
         },
         "responses": {
           "200": {
-            "description": "ok:true; changed:true status=awaiting_input on real transition (including failed -> awaiting_input), or changed:false reason=already_awaiting_input when idempotently already waiting.",
+            "description": "ok:true; changed:true status=awaiting_input on real transition, or changed:false reason=already_awaiting_input when idempotently already waiting.",
             "content": {
               "application/json": {
                 "schema": {}
               }
             }
           },
+          "400": {
+            "description": "missing repo scope/issue number, no transition attempted"
+          },
+          "404": {
+            "description": "issue card or VCS issue does not exist"
+          },
           "409": {
-            "description": "ok:false; reason=terminal_status|not_transitionable, current_status echoes the real status; detail includes an executable suggestion and required_scope (session_only for tk_-usable commands, user_only for reopen/resume); no side effects (status unchanged, no conversation write, no card).",
+            "description": "ok:false; reason=terminal_status|not_transitionable, current_status echoes the real status; allowed_transitions lists the target statuses reachable from current_status, derived from the transition matrix plus the processing landing of the terminal reopen/resume channel; next_action gives the reason-specific command (reactivate for session callers, reopen/resume for user/maintainer); no side effects (status unchanged, no conversation write, no card).",
             "content": {
               "application/json": {
                 "schema": {
@@ -24918,6 +24924,69 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/TaskPendingReviewBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "session_only"
+      }
+    },
+    "/api/issues/{issue_id}/review-points": {
+      "post": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Agent registers review points without deciding review",
+        "description": "Issue #7223：非当前待审核节点 owner 的审查参与方（qa/sre/issue/coding）经会话 tk_ 只登记审核点质疑（review_points/references），merge 写入审核点快照，不改变 issue 的 stage/status/owner，也不产生 review 决策。登记成功与越权拒绝都落 events 留证并触发面向用户的飞书通知（含 Issue/PR 号、质疑摘要、登记人 agent_type）。review-pass/review-reject 的节点 owner 决策权限不变；pending-review 越权返回结构化 403（error_code=review_owner_mismatch，附 owner 与 suggested_actions）且不写任何 issue 字段。Session-only (tk_)；repo 匹配；非审查阶段或已完成/已取消的 Issue 返回 409 review_point_not_open。",
+        "operationId": "issues_review-points",
+        "parameters": [
+          {
+            "name": "issue_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Issue Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_ReviewPointsBody"
               }
             }
           }
@@ -39114,7 +39183,7 @@
           "observability"
         ],
         "summary": "Unified event view (multi-source)",
-        "description": "Unified event stream (design §6.9): alert rules (monitor), data gaps, mutations, task incidents (stuck/failed) and change events (merged PRs) normalized into one shape with first-seen time, duration and a suggested next step. Results are always restricted to the caller's visible repositories and devices; platform-level alerts and platform audit actions are never returned here (the latter live in the admin API). The `q` parameter is a server-side keyword filter (alert rule name/dim key, change title/actor/issue, task fields) — it searches the whole source, not just the loaded page. Pagination uses an opaque cursor: pass the `next_cursor` of the previous page back as `before` (null `next_cursor` means the end). `truncated_sources` lists sources whose fetch window was saturated, i.e. older items may exist beyond the returned cursor.",
+        "description": "Unified event stream (design §6.9): alert rules (monitor), data gaps, mutations, task incidents (stuck/failed) and change events (merged PRs) normalized into one shape with first-seen time, duration and a suggested next step. Results are always restricted to the caller's visible repositories and devices; platform-level alerts and platform audit actions are never returned here (the latter live in the admin API). The `q` parameter is a server-side keyword filter (alert rule name/dim key, change title/actor/issue, task fields) — it searches the whole source, not just the loaded page. Pagination uses an opaque cursor: pass the `next_cursor` of the previous page back as `before` (null `next_cursor` means the end). `truncated_sources` lists sources whose fetch window was saturated, i.e. older items may exist beyond the returned cursor. Per-source freshness/coverage metadata are in `source_meta` (every requested source is listed, computed over the fetch window before cursor paging, with `max_last_seen_at`/`lag_sec`/`covered_repos`/`coverage_basis`): the task source additionally reports `dropped_unregistered` and structured `dropped_repos` (`{source, repo_key}`) — task incidents from repos outside the caller's registered visible set that were silently dropped before (Issue #7548), now explicit. `scope` states the visibility basis (visible_repos vs global) and differs from the dashboard ops overview org-level scope by design.",
         "operationId": "obs_events",
         "parameters": [
           {
@@ -42526,7 +42595,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -42541,7 +42609,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -42556,7 +42623,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -42576,7 +42642,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -42621,7 +42686,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -42656,7 +42720,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -42687,7 +42750,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -42702,7 +42764,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -42763,7 +42824,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -42845,7 +42905,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -42860,7 +42919,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -51348,6 +51406,22 @@
         "type": "object",
         "title": "_ReviewPassBody"
       },
+      "_ReviewPointsBody": {
+        "properties": {
+          "review_points": {
+            "type": "string",
+            "title": "Review Points",
+            "default": ""
+          },
+          "references": {
+            "type": "string",
+            "title": "References",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "_ReviewPointsBody"
+      },
       "_ReviewRejectBody": {
         "properties": {
           "target": {
@@ -52302,6 +52376,7 @@
       "/api/issues/{issue_id}/qa-conclusion",
       "/api/issues/{issue_id}/reactivate",
       "/api/issues/{issue_id}/recover-failed",
+      "/api/issues/{issue_id}/review-points",
       "/api/issues/{issue_id}/workspace/rebuild",
       "/api/issues/{issue_id}/workspace/repush",
       "/api/issues/{issue_id}/workspace/reset",
@@ -52585,7 +52660,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 548,
+  "x-endpoint-count": 549,
   "x-groups": [
     "a2a",
     "agents",
@@ -52632,8 +52707,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "e5348c985f",
-  "x-generated-at": "2026-12-26T19:52:53.216066+00:00",
-  "change_reason": "context: standard navigate, ceiling, redaction and visibility fixes",
-  "updated_at": "2026-12-26T19:52:53.251794+00:00"
+  "x-source-commit": "fcc124f989",
+  "x-generated-at": "2026-12-27T04:44:14.210402+00:00",
+  "change_reason": "absorb dev round 11: merge origin/dev into feat/weekly-mys-1221d-to-dev",
+  "updated_at": "2026-12-27T04:44:46.247617+00:00"
 }

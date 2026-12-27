@@ -781,6 +781,8 @@ class RuntimeRegBody(BaseModel):
     host_name: str = ""
     workdir: str = ""
     pid: int = 0
+    spec: str = ""
+    max_concurrent: int | None = None
 
 
 class RuntimeInfo(BaseModel):
@@ -814,6 +816,7 @@ class _HeartbeatBodyBase(BaseModel):
     spec: str = ""
     mem_available_mb: int | None = None
     busy_slots: int | None = None
+    max_concurrent: int | None = None
     acp_state_db_bytes: float = 0.0
     acp_state_db_cleanup_counts: str = ""
     acp_state_db_bytes_freed_total: float = 0.0
@@ -947,6 +950,11 @@ def _require_credential(request: Request) -> int:
 
 
 def _credential_max_concurrent(cursor, credential_id) -> int:
+    """凭据的 worker 总并发上限用于回显（0/缺列=不限额，Issue #6734）。
+
+    register/heartbeat/whoami 让 worker 端感知服务端下发的上限；未迁移老库缺列时回退
+    0（不限额），不阻断主链路。
+    """
     try:
         cursor.execute(
             "SELECT COALESCE(max_concurrent, 0) FROM runtime_credentials WHERE id=?",
@@ -955,6 +963,115 @@ def _credential_max_concurrent(cursor, credential_id) -> int:
         return int(row[0] or 0) if row else 0
     except Exception:
         return 0
+
+
+def _spec_cores(spec) -> int | None:
+    import re as _re
+    match = _re.match(r"^\s*(\d+)\s*C", str(spec or ""), _re.IGNORECASE)
+    return int(match.group(1)) if match else None
+
+
+def _spec_max_concurrent_quota(spec) -> int | None:
+    cores = _spec_cores(spec)
+    if cores is None or cores < 1:
+        return None
+    return min(20, max(2, cores))
+
+
+def _runtime_credential_columns(c) -> set:
+    from src.kernel.ddl_safety import table_columns_probe
+    cols, err = table_columns_probe(c, "runtime_credentials")
+    return set() if err else set(cols)
+
+
+def _device_concurrency_correction(c, credential_id: int,
+                                   reported_override: int | None = None) -> int | None:
+    try:
+        cols = _runtime_credential_columns(c)
+        if "spec" not in cols:
+            return None
+        spec_expr = "COALESCE(spec, '')"
+        if "device_name" in cols:
+            row = c.execute(
+                f"SELECT COALESCE(device_name, ''), {spec_expr} FROM runtime_credentials WHERE id=?",
+                (int(credential_id),)).fetchone()
+        else:
+            row = c.execute(
+                f"SELECT '', {spec_expr} FROM runtime_credentials WHERE id=?",
+                (int(credential_id),)).fetchone()
+        if not row:
+            return None
+        device_key = str(row[0] or "").strip()
+        spec = row[1] or ""
+        worker_expr = ("COALESCE(rc.worker_max_concurrent, 0)"
+                       if "worker_max_concurrent" in cols else "0")
+        if device_key and "device_name" in cols:
+            c.execute(
+                f"SELECT rc.id, {worker_expr}, COUNT(ar.id), COALESCE(rc.spec, '') "
+                "FROM runtime_credentials rc "
+                "LEFT JOIN agent_runtimes ar ON ar.credential_id=rc.id "
+                "WHERE TRIM(COALESCE(rc.device_name, ''))=? "
+                f"GROUP BY rc.id, COALESCE(rc.spec, ''), {worker_expr}",
+                (device_key,))
+        else:
+            c.execute(
+                f"SELECT rc.id, {worker_expr}, COUNT(ar.id), COALESCE(rc.spec, '') "
+                "FROM runtime_credentials rc "
+                "LEFT JOIN agent_runtimes ar ON ar.credential_id=rc.id "
+                "WHERE rc.id=? "
+                f"GROUP BY rc.id, COALESCE(rc.spec, ''), {worker_expr}",
+                (int(credential_id),))
+        rows = c.fetchall() or []
+    except Exception as e:
+        log.debug(f"device concurrency check query failed cred={credential_id}: {e}")
+        return None
+    engines = 0
+    reported_total = 0
+    max_reported = 0
+    fallback_spec = ""
+    for row in rows:
+        try:
+            row_cid = int(row[0] or 0)
+            engines += max(0, int(row[2] or 0))
+            if row_cid == int(credential_id) and reported_override is not None:
+                reported = max(0, int(reported_override))
+            else:
+                reported = max(0, int(row[1] or 0))
+            reported_total += reported * max(0, int(row[2] or 0))
+            max_reported = max(max_reported, reported)
+            if not fallback_spec and row[3]:
+                fallback_spec = str(row[3])
+        except (TypeError, ValueError):
+            continue
+    quota = _spec_max_concurrent_quota(spec or fallback_spec)
+    if quota is None or engines <= 0 or reported_total <= quota:
+        return None
+    correction = max(2, quota // engines)
+    if correction >= max_reported:
+        log.warning(f"max_concurrent overprovision cannot be reduced further: "
+                    f"cred={credential_id} engines={engines} reported_total={reported_total} "
+                    f"quota={quota} floor={correction}")
+        return None
+    log.warning(
+        f"max_concurrent overprovision: cred={credential_id} engines={engines} "
+        f"reported_total={reported_total} > quota={quota}, correction={correction}")
+    return correction
+
+
+def _store_worker_concurrency_report(c, credential_id: int,
+                                     reported_max_concurrent: int | None,
+                                     spec: str = "") -> None:
+    try:
+        cols = _runtime_credential_columns(c)
+        if reported_max_concurrent is not None and "worker_max_concurrent" in cols:
+            c.execute(
+                "UPDATE runtime_credentials SET worker_max_concurrent=? WHERE id=?",
+                (max(0, int(reported_max_concurrent)), int(credential_id)))
+        if spec and "spec" in cols:
+            c.execute("UPDATE runtime_credentials SET spec=? WHERE id=?",
+                      (str(spec), int(credential_id)))
+    except Exception as e:
+        log.warning(f"worker concurrency report store failed cred={credential_id}: {e}")
 
 
 def _resolve_probe_fresh_window() -> int:
@@ -1052,6 +1169,7 @@ def _sanitize_ri_provider_id(ri_val, credential_id: int):
 def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int = Depends(_require_credential)):
     registered = []
     instance_conflicts: list[dict] = []
+    registered_correction = None
     client_ip = _client_ip(request)
     _device_governance = "legacy"
     try:
@@ -1422,6 +1540,11 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 pass
             registered.append({"id": rid, "name": name,
                                "desired_plugins": _desired_plugins, "engine_uid": _engine_uid})
+        if body.max_concurrent is not None or body.spec:
+            _store_worker_concurrency_report(c, credential_id, body.max_concurrent, body.spec)
+        if body.max_concurrent is not None:
+            registered_correction = _device_concurrency_correction(
+                c, credential_id, int(body.max_concurrent))
         _cred_max = _credential_max_concurrent(c, credential_id)
         db.commit()
     probe_url = ""
@@ -1441,6 +1564,8 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
              "max_concurrent": _cred_max}
     if instance_conflicts:
         _resp["instance_conflicts"] = instance_conflicts
+    if registered_correction is not None:
+        _resp["corrected_max_concurrent"] = registered_correction
     return _resp
 
 
@@ -1453,6 +1578,7 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
     now = datetime.now(timezone.utc).isoformat()
     client_ip = _client_ip(request)
     cancelled_tasks = []
+    _corrected = None
     with _runtime_cursor() as c:
         _set = ["last_seen_at=?", "last_ip=?"]
         _vals: list = [now, client_ip]
@@ -1484,6 +1610,11 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
         if body.spec:
             _set.append("spec=?")
             _vals.append(body.spec)
+        if body.max_concurrent is not None:
+            _mc_cols = _runtime_credential_columns(c)
+            if "worker_max_concurrent" in _mc_cols:
+                _set.append("worker_max_concurrent=?")
+                _vals.append(max(0, int(body.max_concurrent)))
         for _acp_col, _acp_val in (("acp_state_db_bytes", body.acp_state_db_bytes),
                                    ("acp_state_db_cleanup_counts", body.acp_state_db_cleanup_counts),
                                    ("acp_state_db_bytes_freed_total", body.acp_state_db_bytes_freed_total),
@@ -1789,12 +1920,16 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                                  engine_type=_et_hb)
             except Exception as _at_e:
                 log.warning(f"heartbeat agent_tags derive failed: {_at_e}")
+        if body.max_concurrent is not None:
+            _corrected = _device_concurrency_correction(
+                c, credential_id, int(body.max_concurrent))
         _cred_max = _credential_max_concurrent(c, credential_id)
         try:
             c.connection.commit()
         except Exception:
             db.commit()
 
+    _log_ingest: dict | None = None
     if body.log_lines:
         import os as _os, json as _json
         from src.kernel.config import LOG_DIR
@@ -1824,6 +1959,8 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                 }
                 _wf_fp.write(_json.dumps(_entry, ensure_ascii=False) + "\n")
         _fb_rid = _log_line_rid_fallback(body.runtime_ids)
+        _log_ingest = {"received": len(body.log_lines), "stored": 0,
+                       "failed": len(body.log_lines), "ok": False}
         try:
             import re as _re
             from src.domains.insight import public as _obs_public
@@ -1852,9 +1989,18 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                       "task_id": ll.task_id or "",
                       "runtime_id": (ll.runtime_id or 0) or _rid_for_log(ll.message or "")}
                      for ll in body.log_lines]
-            _obs_public.ingest_logs(_recs, default_source=_wname or f"worker-{credential_id}")
+            _ingested = _obs_public.ingest_logs_result(
+                _recs, default_source=_wname or f"worker-{credential_id}")
+            _log_ingest.update({
+                "stored": int(_ingested.get("stored") or 0),
+                "failed": int(_ingested.get("failed") or 0),
+                "ok": bool(_ingested.get("ok")),
+            })
+            if _ingested.get("error"):
+                _log_ingest["error"] = str(_ingested.get("error"))[:200]
         except Exception as _ole:
             log.warning(f"obs_log worker ingest failed: {_ole}")
+            _log_ingest["error"] = str(_ole)[:200]
 
     _declared_fields = getattr(body, "model_fields_set", ())
     if "capabilities" in _declared_fields or "worker_version" in _declared_fields:
@@ -1878,9 +2024,12 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
     _wake_claim_runtimes = [int(_c.get("runtime_id") or 0) for _c in _wake_claims
                             if _c.get("task_id")]
 
-    return {"status": "ok", "cancelled_tasks": cancelled_tasks, "latest_version": _latest_ver,
-            "wake_claim_runtimes": _wake_claim_runtimes, "wake_claims": _wake_claims,
-            "max_concurrent": _cred_max}
+    _resp = {"status": "ok", "cancelled_tasks": cancelled_tasks, "latest_version": _latest_ver,
+             "wake_claim_runtimes": _wake_claim_runtimes, "wake_claims": _wake_claims,
+             "max_concurrent": _cred_max, "log_ingest": _log_ingest}
+    if _corrected is not None:
+        _resp["corrected_max_concurrent"] = _corrected
+    return _resp
 
 
 @router.get("/admin/event-bus", operation_id="runtime_event_bus", summary="Event bus debug")
@@ -2026,6 +2175,7 @@ def _attach_dispatch_block(rows: list[dict]) -> None:
             "dispatch_blocked": bool(_dec.get("dispatch_blocked")),
             "dispatch_block_reason": _dec.get("dispatch_block_reason") or "",
             "dispatch_block_detail": _dec.get("dispatch_block_detail") or {},
+            # Issue #6734：worker（凭据）维度 active/max 与认领链同尺子暴露。
             "worker_active": _dec.get("worker_active"),
             "worker_max_concurrent": _dec.get("worker_max_concurrent") or 0,
         }
@@ -2541,6 +2691,9 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
                 _ee_env = {}
     except Exception as _ee_err:
         log.warning(f"runtime_task_env: env_extra merge failed task={task_id}: {_ee_err}")
+    # Issue #6913：任务环境组装是默认未绑定场景（engine_runtime_ids=[]）的实际执行点——
+    # 派发期池为空时 reconcile 无法确定目标，这里按任务的真实 runtime 把节点声明合并进
+    # desired_plugins，覆盖默认配置。失败不阻断 env 下发。
     _scene_6913 = str(env.get("GRAPE_SCENE_ID") or "").strip()
     if _scene_6913 and _task_runtime_id:
         try:
@@ -2548,7 +2701,7 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
             reconcile_declared_plugins(
                 [_task_runtime_id], _scene_6913, repo_key=task_repo_key,
                 agent_type=_task_agent_type, user_id=str(user_id or 0))
-        except Exception as _plg_e:
+        except Exception as _plg_e:  # noqa: BLE001 - 插件 reconcile 失败不得阻断任务执行
             log.warning(f"runtime_task_env plugin reconcile failed for task={task_id}: {_plg_e}")
 
     _llm_payload = _assemble_llm_credentials(env, task_id, user_id, task_repo_key)
@@ -3586,6 +3739,8 @@ def get_task_detail(task_id: str, user: dict = Depends(require_no_session_token_
     from src.domains.runtime.engine.env_extra_security import redact_env_extra
     _raw_env = task.get("env_extra") or {}
     _env_extra = redact_env_extra(_raw_env)
+    # Issue #6890：派发期声明注入审计（仅变量名/状态，无值）随快照返回，
+    # 任务卡片据此展示「缺失变量」，而不是等任务执行途中报错。
     from src.domains.runtime.pipeline.dispatch_env_declaration import (
         parse_dispatch_env_audit,
     )
@@ -4315,10 +4470,7 @@ def _scan_engine_skills_detail(engine_name: str) -> list[dict]:
 @router.post("/runtimes/{runtime_id}/refresh-skills", operation_id="runtime_refresh_skills", summary="Rescan runtime skills", description="Rescans an engine's local skills and returns the detail list. Local engines scan directly; remote workers set pending_skill_scan and report on the next claim.")
 @audited
 def runtime_refresh_skills(runtime_id: int, force: bool = False, user: dict = Depends(require_no_session_token)):
-    from src.kernel.session_manager import db, db_lock
-
-    with db_lock:
-        c = db.cursor()
+    with _runtime_cursor() as c:
         c.execute("SELECT name, credential_id, pending_skill_scan, skill_scan_result FROM agent_runtimes WHERE id=?", (runtime_id,))
         row = c.fetchone()
     if not row:
@@ -4328,11 +4480,11 @@ def runtime_refresh_skills(runtime_id: int, force: bool = False, user: dict = De
     if cred_id == 0:
         skill_details = _scan_engine_skills_detail(engine_name)
         _ls_json = json.dumps([s["name"] for s in skill_details], ensure_ascii=False)
-        with db_lock:
-            c = db.cursor()
+        with _runtime_cursor() as c:
             c.execute("UPDATE agent_runtimes SET local_skills=?, skill_scan_result=?, pending_skill_scan=0 WHERE id=?",
                       (_ls_json, json.dumps(skill_details, ensure_ascii=False), runtime_id))
-            db.commit()
+            if not _dbreg.uses_own_dsn("runtime"):
+                db.commit()
         return {"skills": skill_details, "count": len(skill_details), "status": "done"}
 
     if pending:
@@ -4345,19 +4497,16 @@ def runtime_refresh_skills(runtime_id: int, force: bool = False, user: dict = De
         _cached = json.loads(scan_result)
         return {"skills": _cached, "count": len(_cached), "status": "done", "cached": True}
 
-    with db_lock:
-        c = db.cursor()
+    with _runtime_cursor() as c:
         c.execute("UPDATE agent_runtimes SET pending_skill_scan=1, skill_scan_result='' WHERE id=?", (runtime_id,))
-        db.commit()
+        if not _dbreg.uses_own_dsn("runtime"):
+            db.commit()
     return {"status": "pending", "skills": [], "count": 0}
 
 
 @router.post("/runtimes/{runtime_id}/skills-report")
 def runtime_skills_report(runtime_id: int, body: dict, credential_id: int = Depends(_require_credential)):
-    from src.kernel.session_manager import db, db_lock
-
-    with db_lock:
-        c = db.cursor()
+    with _runtime_cursor() as c:
         c.execute("SELECT credential_id FROM agent_runtimes WHERE id=?", (runtime_id,))
         row = c.fetchone()
     if not row or row[0] != credential_id:
@@ -4368,11 +4517,11 @@ def runtime_skills_report(runtime_id: int, body: dict, credential_id: int = Depe
     _ls_json = json.dumps(skill_names, ensure_ascii=False)
     _result_json = json.dumps(skills, ensure_ascii=False)
 
-    with db_lock:
-        c = db.cursor()
+    with _runtime_cursor() as c:
         c.execute("UPDATE agent_runtimes SET local_skills=?, skill_scan_result=?, pending_skill_scan=0 WHERE id=?",
                   (_ls_json, _result_json, runtime_id))
-        db.commit()
+        if not _dbreg.uses_own_dsn("runtime"):
+            db.commit()
     return {"status": "ok"}
 
 
@@ -4582,8 +4731,7 @@ def set_runtime_scene_tags(runtime_id: int, body: SceneTagsBody,
         if t not in seen:
             seen.add(t)
             deduped.append(t)
-    with db_lock:
-        c = db.cursor()
+    with _runtime_cursor() as c:
         c.execute("SELECT 1 FROM agent_runtimes WHERE id=?", (runtime_id,))
         if not c.fetchone():
             raise HTTPException(status_code=404, detail={"code": 404, "message": "runtime not found"})
@@ -4603,7 +4751,8 @@ def set_runtime_scene_tags(runtime_id: int, body: SceneTagsBody,
                 _et_c = ""
             sync_derived_agent_tags(c, runtime_id, row[0], _cred_scope, deduped, row[3] or "",
                                     engine_type=_et_c)
-        db.commit()
+        if not _dbreg.uses_own_dsn("runtime"):
+            db.commit()
     log.info(f"Runtime scene_tags set: rid={runtime_id} scene_tags={deduped} (derived tags synced)")
     return {"scene_tags": deduped}
 
@@ -4621,13 +4770,13 @@ def set_runtime_alias(runtime_id: int, body: AliasBody,
     alias = (body.alias or "").strip()
     if len(alias) > 64:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "alias 最长 64 字符"})
-    with db_lock:
-        c = db.cursor()
+    with _runtime_cursor() as c:
         c.execute("SELECT 1 FROM agent_runtimes WHERE id=?", (runtime_id,))
         if not c.fetchone():
             raise HTTPException(status_code=404, detail={"code": 404, "message": "runtime not found"})
         c.execute("UPDATE agent_runtimes SET alias=? WHERE id=?", (alias, runtime_id))
-        db.commit()
+        if not _dbreg.uses_own_dsn("runtime"):
+            db.commit()
     log.info(f"Runtime alias set: rid={runtime_id} alias={alias!r}")
     return {"alias": alias}
 
@@ -6884,6 +7033,8 @@ def runtime_tags_probe_signal(body: RuntimeTagsProbeSignalBody,
                 f"scene={body.scene or '-'} code={body.code or '-'}")
     return {"status": "ok"}
 
-from src.domains.runtime.routes import pr_review_anchor as _pr_review_anchor_routes
+# Issue #6859：逐 (repo, PR) 审查锚点读写（GET / PUT /api/runtime/pr-review-anchor）。
+# 并入 runtime.router，使 main/worker 进程与合并契约同时获得该端点，无需各处重复挂载。
+from src.domains.runtime.routes import pr_review_anchor as _pr_review_anchor_routes  # noqa: E402
 
 router.include_router(_pr_review_anchor_routes.router)

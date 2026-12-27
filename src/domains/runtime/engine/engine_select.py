@@ -152,6 +152,8 @@ def _all_engines_snapshot() -> list:
         "COALESCE(r.role_tags,'')")
     _join = (" FROM agent_runtimes r LEFT JOIN runtime_credentials rc "
              "ON rc.id=r.credential_id ORDER BY r.id")
+    # 逐级降级：凭据联表 + 广播开关 → 缺 broadcast_enabled 列时补空（fail-open）→
+    # 缺 runtime_credentials 时退回镜像列。任一缺列都不得把候选集退化成空。
     _attempts = (
         (_cols_joined + ", COALESCE(r.broadcast_enabled,'')" + _join, ()),
         (_cols_joined + _join, ("",)),
@@ -174,6 +176,9 @@ def _all_engines_snapshot() -> list:
             "last_seen_at": r[6] or "", "scope": (r[10] or r[7] or "global"),
             "owner_id": (r[11] or r[8] or ""),
             "role_tags": r[9] or "", "broadcast_enabled": r[12]} for r in rows]
+    # Issue #5294：开关开启后本机直连行（credential_id=0）不进入任何候选底表——
+    # 场景引擎候选、命中预览、派发池都以本快照为底，此处分层过滤后下游零本机引擎。
+    # 判定在列表外取一次，避免逐成员重复读配置文件（快照是列表/派发热路径）。
     if disable_recognize_local_engine():
         out = [m for m in out if not is_local_direct_member(m)]
     return out
@@ -342,6 +347,17 @@ def engine_allows_role(runtime_id: int, agent_type: str) -> bool:
 
 def broadcast_claim_role_runtime_ids(agent_type: str, repo_key: str = "",
                                      user_id: int = 0) -> list[int]:
+    """可认领该角色的在线广播候选引擎 runtime id（未绑定节点解析目标集用）。
+
+    非已知角色 / 空角色返回 []（自定义路由 tag 不是角色，不做角色过滤）。
+    查询异常由 ``_all_engines_snapshot`` 降级为空快照。
+
+    Issue #6913：候选必须与派发/认领同尺——健康不足（``_health_ok``：离线/心跳过期/
+    不健康）或关闭广播（``_broadcast_on_member``）的引擎认领不到本任务的池分支，
+    不能被算进「该节点的目标引擎」，否则它们的缺失会让未装载信号永久为真。
+    候选再按 claim 的 scope 隔离同尺过滤（``_selector_scope_blocks``）——跨仓库/
+    跨用户的同角色引擎同样认领不到本仓任务。
+    """
     at = (agent_type or "").strip().lower()
     if not at or not is_agent_role(at):
         return []
@@ -822,6 +838,34 @@ def _filter_by_health(members: list[dict]) -> list[dict]:
         log.warning(f"_filter_by_health failed, skipping health filter: {e}")
         return members
 
+def _filter_by_device_capacity(members: list[dict], decision_out: dict | None = None) -> list[dict]:
+    if not members:
+        return members
+    try:
+        from src.domains.runtime.public import (
+            capacity_device_key, device_capacity_snapshot, log_device_capacity_skip)
+        snapshot = device_capacity_snapshot()
+    except Exception as e:
+        log.debug(f"_filter_by_device_capacity unavailable: {e}")
+        return members
+    if not snapshot:
+        return members
+    allowed = []
+    skipped = {}
+    for member in members:
+        key = capacity_device_key(member.get("device_name"), member.get("credential_id"))
+        info = snapshot.get(key)
+        if info is None or info.get("capacity_ok", True):
+            allowed.append(member)
+        else:
+            skipped[key] = info
+    if skipped:
+        if decision_out is not None:
+            decision_out["capacity_skipped_devices"] = sorted(skipped)
+        for key, info in skipped.items():
+            log_device_capacity_skip(key, info, "engine_select")
+    return allowed
+
 def _tmp_headroom_guard_on() -> bool:
     return (os.environ.get("DISPATCH_TMP_HEADROOM_GUARD", "on") or "on").strip().lower() != "off"
 
@@ -1043,6 +1087,20 @@ def _engine_loads(engine_ids: list[int]) -> dict[int, int]:
         return {}
     db, lock = _db()
     with lock:
+        try:
+            c = db.cursor()
+            placeholders = ",".join("?" * len(engine_ids))
+            c.execute(
+                "SELECT ar.id, COALESCE(ar.busy_slots, 0), "
+                "(SELECT COUNT(*) FROM agent_tasks t WHERE t.runtime_id=ar.id "
+                " AND t.status IN ('running','dispatched','pending_self_report')) "
+                "FROM agent_runtimes ar "
+                f"WHERE ar.id IN ({placeholders})",
+                tuple(engine_ids))
+            return {int(r[0]): max(int(r[1] or 0), int(r[2] or 0))
+                    for r in c.fetchall()}
+        except Exception as e:
+            log.debug(f"_engine_loads busy query degraded: {e}")
         try:
             c = db.cursor()
             placeholders = ",".join("?" * len(engine_ids))
@@ -1383,7 +1441,7 @@ def _select_rid_from_members(members: list[dict], cfg: dict, repo_key: str,
 
 def pick_engine(repo_key: str, agent_type: str, fallback_runtime_id: int = 0,
                 scene_id: str = "", user_id: int = 0,
-                issue_creator: str = "") -> int | None:
+                issue_creator: str = "", decision_out: dict | None = None) -> int | None:
     cfg = load_engine_selection()
 
     def _log_pick_decision(result: str, selected=None, reason: str = "",
@@ -1423,6 +1481,10 @@ def pick_engine(repo_key: str, agent_type: str, fallback_runtime_id: int = 0,
         all_members = _attach_loads(dedupe_engines(_engines_by_uids(engine_uids, repo, cfg)))
     elif engine_ids:
         all_members = _attach_loads(dedupe_engines(_engines_by_ids(engine_ids, repo, cfg, repo_sets)))
+    if all_members:
+        all_members = _filter_by_device_capacity(all_members, decision_out)
+        if not all_members and decision_out is not None:
+            decision_out["capacity_blocked"] = True
     if engine_uids or engine_ids:
         members = _filter_by_tags(all_members, agent_type)
         if members:
@@ -1440,6 +1502,18 @@ def pick_engine(repo_key: str, agent_type: str, fallback_runtime_id: int = 0,
                                reason="fallback_runtime_id_local_engine_hidden",
                                members=all_members)
             return None
+        try:
+            _fallback_members = _engines_by_ids([int(fallback_runtime_id)], repo, cfg)
+            if _fallback_members and not _filter_by_device_capacity(
+                    _fallback_members, decision_out):
+                if decision_out is not None:
+                    decision_out["capacity_blocked"] = True
+                _log_pick_decision("fallback", selected=None,
+                                   reason="device_capacity_blocked",
+                                   members=_fallback_members)
+                return None
+        except Exception as _fc_e:
+            log.debug(f"pick_engine fallback capacity check skipped: {_fc_e}")
         _log_pick_decision("fallback", selected=int(fallback_runtime_id),
                            reason="fallback_runtime_id", members=all_members)
         return int(fallback_runtime_id)
