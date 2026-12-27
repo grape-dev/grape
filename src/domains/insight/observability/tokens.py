@@ -279,7 +279,7 @@ def _engine_names(ids: List[int]) -> Dict[int, str]:
     from src.domains.runtime import public as runtime_public
     out: Dict[int, str] = {}
     try:
-        for rid, nm in runtime_public.runtime_credential_display_names(ids):
+        for rid, nm in runtime_public.runtime_engine_names(ids):
             out[int(rid)] = str(nm or "")
     except Exception as e:
         log.warning(f"obs tokens engine names failed: {e}")

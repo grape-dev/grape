@@ -2858,7 +2858,7 @@ __all__ = ['distributed_lock', 'reconcile_pipeline_progress', 'create_task_via_i
            "health_task_inflight_count", "health_runtime_rows",
            "task_sampler_snapshot_any",
            "issue_stage_status_rows",
-           "task_issue_id_rows", "runtime_credential_display_names",
+           "task_issue_id_rows", "runtime_credential_display_names", "runtime_engine_names",
            "issue_business_stage_status_any", "issue_state_stage_any", "segment_task_rows_any",
            "a2a_active_event_rows", "a2a_active_dup_rows", "a2a_window_dedup_rows",
            "a2a_storm_event_times", "a2a_storm_skip_rows",
@@ -4686,6 +4686,7 @@ _TASK_SIDE_QUERIES: dict[str, str] = {
     "runtime_credential_display_names": (
         "SELECT id, COALESCE(NULLIF(device_name,''), name, '') FROM runtime_credentials "
         "WHERE id IN ({ph})"),
+    "runtime_engine_names": "SELECT id, name FROM agent_runtimes WHERE id IN ({ph})",
 }
 
 
@@ -4726,6 +4727,15 @@ def task_issue_id_rows(ids, chunk: int = _ISSUE_ID_CHUNK) -> list[tuple]:
 def runtime_credential_display_names(ids, chunk: int = _ISSUE_ID_CHUNK) -> list[tuple]:
     return _task_side_in_rows("runtime_credential_display_names", ids, chunk)
 
+
+def runtime_engine_names(ids, chunk: int = _ISSUE_ID_CHUNK) -> list[tuple]:
+    from src.domains.runtime.engine.instances import canonical_engine_exact
+    rows = _task_side_in_rows("runtime_engine_names", ids, chunk)
+    out: list[tuple] = []
+    for rid, name in rows:
+        raw = str(name or "")
+        out.append((rid, canonical_engine_exact(raw) or raw))
+    return out
 
 _PIPELINE_STATUS_QUERIES: dict[str, str] = {
     "pipeline_issue_stage_status": (
