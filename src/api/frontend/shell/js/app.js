@@ -1545,6 +1545,10 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     // 否则匿名访客在 /app/ 停留 30s 必然误报「前端加载超时」（RUM 上报 → P2 派单）。
     try { window.__grapeLoginShown = true; } catch (e) {}
     document.documentElement.removeAttribute('data-logged-in');
+    try {
+      var _pc = document.getElementById('pageContent');
+      if (_pc && _pc.querySelector('.loading')) _pc.innerHTML = '';
+    } catch (e) {}
     $('loginView').classList.remove('hid');
     $('sidebar').style.display = 'none';
     $('mainView').style.display = 'none';
@@ -1600,6 +1604,8 @@ function loadEngineMeta() {
 
   function showApp() {
     document.documentElement.setAttribute('data-logged-in', '1');
+    try { window.__bootStartedAt = Date.now(); } catch (e) {}
+    try { if (typeof window.__bootWatchdogRearm === 'function') window.__bootWatchdogRearm(); } catch (e) {}
     // 与 showLogin 的 __grapeLoginShown 配对：回到应用态后撤销登录页标记，
     // 否则 boot-watchdog 会永久跳过，真卡顿就观测不到了。
     try { window.__grapeLoginShown = false; } catch (e) {}

@@ -245,7 +245,7 @@
      },
      "datasourceUid": "loki",
      "model": {
-      "expr": "count(count_over_time({app_name=\"grape-web\"} |= \"boot-watchdog\" | json | browser_name!~\"(?i).*(headless|phantomjs|slurp|bot|spider|crawler).*\" [10m]))",
+      "expr": "count(count_over_time({app_name=\"grape-web\"} |= \"boot-watchdog\" |= \"boot_state=app_boot\" | json | browser_name!~\"(?i).*(headless|phantomjs|slurp|bot|spider|crawler).*\" [10m]))",
       "queryType": "range",
       "refId": "A",
       "intervalMs": 60000,
@@ -314,8 +314,8 @@
    "execErrState": "OK",
    "for": "5m",
    "annotations": {
-    "summary": "More than {{ $value }} sessions reported boot-watchdog in the last 10m (headless/automation UA excluded); page loading is stalled across multiple real sessions.",
-    "runbook": "Open the entry SLO dashboard and check whether server-side p95/5xx are also abnormal (deploy/alerts.yml GrapeHTTPErrorRateWarning/Critical should be firing together); sample boot-watchdog entries in Loki by session_id/browser_name to confirm real multi-session slowness before dispatching. Single-session single events are not counted."
+    "summary": "More than {{ $value }} sessions reported boot-watchdog (boot_state=app_boot) in the last 10m (headless/automation UA excluded); logged-in page loading is stalled across multiple real sessions.",
+    "runbook": "Open the entry SLO dashboard and check whether server-side p95/5xx are also abnormal (deploy/alerts.yml GrapeHTTPErrorRateWarning/Critical should be firing together); sample boot-watchdog entries with boot_state=app_boot in Loki by session_id/browser_name to confirm real multi-session slowness before dispatching. Single-session single events and login landing/oauth_error paths (login_card/entry_script) are not counted."
    },
    "labels": {
     "severity": "P2",
