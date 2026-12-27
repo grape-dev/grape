@@ -20,6 +20,7 @@ from src.kernel.ports import plugins as _plugins
 from src.kernel.ports import repos as _repos
 from src.kernel import business_api_probe_metrics as _probe_metrics
 from src.kernel.log_dedupe import WindowDeduper
+from src.kernel.markdown_truncate import DEFAULT_SUMMARY_CHARS, truncate_markdown
 from src.kernel.prompt_untrusted import (
     DEFAULT_MEDIA_ANALYSIS_MAX_CHARS,
     KNOWLEDGE_TRUNCATION_MARKER,
@@ -215,7 +216,7 @@ def ensure_task_business_base_env(env: dict, *, fallback: str = "",
         f"resolve_task_server_env 重新注入；RUNTIME_SERVER_URL={_redact_url(runtime_url) or '-'}。")
     return False, message
 
-_PROJECT_INFO_SUMMARY_CHARS = 400
+_PROJECT_INFO_SUMMARY_CHARS = DEFAULT_SUMMARY_CHARS
 _PROJECT_INFO_SUMMARY_CHARS_DEGRADED = 900
 
 _KNOWLEDGE_INJECT_MAX_CHARS = 8000
@@ -350,6 +351,11 @@ def _split_leading_quote_block(note: str) -> tuple[str, str]:
 
 _CHAT_PROMPT_SUFFIX = "\nAssistant:"
 
+def _project_info_summary_chars(degraded: bool = False) -> int:
+    from src.kernel.env_values import env_int
+    default = _PROJECT_INFO_SUMMARY_CHARS_DEGRADED if degraded else _PROJECT_INFO_SUMMARY_CHARS
+    return env_int("PROJECT_INFO_SUMMARY_CHARS", default)
+
 def _build_project_info_section(repo_key: str, agent_type: str = "",
                                 issue_num: int = 0, scene_id: str = "") -> str:
     try:
@@ -376,14 +382,14 @@ def _build_project_info_section(repo_key: str, agent_type: str = "",
     _upd = _meta.get("last_updated") or ""
     if _sha or _upd:
         lines.append(f"> 基线 commit={_sha or '-'} updated={_upd or '-'}")
+    _summary_chars = _project_info_summary_chars(bool(_meta.get("degraded")))
     for rel, label in (("project-graph.md", "Project Graph"), ("project-capabilities.md", "Project Capabilities")):
         content = files.get(rel, "")
         if not content:
             continue
-        _summary_chars = (_PROJECT_INFO_SUMMARY_CHARS_DEGRADED if _meta.get("degraded")
-                          else _PROJECT_INFO_SUMMARY_CHARS)
-        truncated = len(content) > _summary_chars
-        body = content[:_summary_chars] + ("\n...(已截断)" if truncated else "")
+        body = truncate_markdown(
+            content, _summary_chars,
+            f"\n...(已截断：摘要按结构边界截断，原文共 {len(content)} 字符)")
         lines.append(f"### {label}\n{body}")
     lines.append("> 全文副本已落地：{{PROJECT_INFO_DIR}}/project-graph.md 与 {{PROJECT_INFO_DIR}}/project-capabilities.md，可用 read tool 读取全文。")
     if _has_manual_ref(repo_key, agent_type, issue_num, scene_id):

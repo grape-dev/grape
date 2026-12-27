@@ -50,6 +50,8 @@ def probe_all(open_cache=None) -> Dict[str, int]:
                 f, v, ev, events = _probe_runtimes(r, open_cache)
             elif target == "gap_repo":
                 f, v, ev, events = _probe_repos(r, open_cache)
+            elif target in ("gap_logs_last_seen_at", "gap_logs_last_seen", "gap_logs"):
+                f, v, ev, events = _probe_logs(r, open_cache)
             else:
                 continue
             out["gap_fired"] += f
@@ -242,6 +244,52 @@ def _probe_repos(rule: Dict[str, Any], open_cache=None) -> tuple:
         for (dim_key,) in c.fetchall():
             if dim_key not in seen and al._resolve_open(c, int(rule["id"]), dim_key, now, open_cache):
                 resolved += 1
+        db.commit()
+    return fired, resolved, evaluated, events
+
+
+def _probe_logs(rule: Dict[str, Any], open_cache=None) -> tuple:
+    from src.domains.insight.observability import alerts as al
+    from src.domains.runtime import public as rt_public
+    from src.kernel.owner_db import db_pair
+    db, db_lock = db_pair("insight")
+    thr = float(rule.get("threshold") or 900)
+    lookback = max(thr, float(rule.get("window_sec") or 0))
+    now = _now()
+    cutoff = now - timedelta(seconds=lookback)
+    events: List[Dict[str, Any]] = []
+    fired = resolved = evaluated = 0
+    dim = "logs"
+    try:
+        has_terminal = bool(rt_public.agent_tasks_terminal_any(cutoff.isoformat()))
+    except Exception as e:
+        log.warning(f"obs gap logs terminal list failed: {e}")
+        return 0, 0, 0, events
+
+    with db_lock:
+        c = db.cursor()
+        c.execute("SELECT MAX(ts) FROM obs_log")
+        row = c.fetchone()
+        latest = _dt(row[0]) if row and row[0] else None
+        evaluated = 1
+        open_ev = al._open_event(c, int(rule["id"]), dim, open_cache)
+        stale_sec = (now - latest).total_seconds() if latest is not None else None
+        stale = latest is not None and stale_sec is not None and stale_sec > thr
+        if stale and has_terminal:
+            value = stale_sec if stale_sec is not None else thr
+            first_fired_at = _iso(latest + timedelta(seconds=thr)) if latest is not None else _iso(cutoff)
+            if open_ev is None:
+                ev_id, ev = _insert_gap_event(
+                    c, rule, "gap_logs_last_seen_at", dim, "", value, thr,
+                    first_fired_at, now, open_cache)
+                fired += 1
+                if ev_id:
+                    events.append(ev)
+                log.info(f"obs gap: 日志流静默 {stale_sec / 60:.0f} 分钟且窗口内有任务终态")
+            else:
+                _touch_open_event(c, open_ev, value, now, int(rule["id"]), dim, open_cache)
+        elif al._resolve_open(c, int(rule["id"]), dim, now, open_cache):
+            resolved += 1
         db.commit()
     return fired, resolved, evaluated, events
 

@@ -105,6 +105,9 @@ app = server_common.build_app(
     lifespan=lifespan,
 )
 
+from src.api.middleware import install_request_middleware
+install_request_middleware(app)
+
 from src.domains.runtime.routes import runtime, tasks, chat, runs
 from src.domains.runtime.routes import llm_proxy
 app.include_router(runtime.router)

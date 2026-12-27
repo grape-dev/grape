@@ -60,6 +60,9 @@ app = server_common.build_app(
     lifespan=lifespan,
 )
 
+from src.api.middleware import install_request_middleware
+install_request_middleware(app)
+
 from src.domains.runtime.routes import webhook, events, issues
 app.include_router(webhook.router)
 

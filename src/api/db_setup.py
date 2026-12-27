@@ -12700,3 +12700,50 @@ register_migration(
     fn=_fn_tombstone_scope_columns,
     post_check=_post_tombstone_scope_columns,
 )
+
+
+def _fn_resolve_ghost_firing_events_issue4890() -> None:
+    from datetime import datetime, timezone
+    with db_lock:
+        c = db.cursor()
+        if not _table_present(c, "obs_alert_events"):
+            log.info("obs_alert_events 本库不存在，Issue #4890 幽灵 firing 存量清理跳过")
+            return
+        now_iso = datetime.now(timezone.utc).isoformat()
+        c.execute(
+            "UPDATE obs_alert_events SET status='resolved', resolved_at=?"
+            " WHERE id IN (1009, 1933, 3350) AND status='firing'",
+            (now_iso,))
+        db.commit()
+
+
+def _postcheck_resolve_ghost_firing_events_issue4890() -> None:
+    """后置校验：三条目标事件若存在则不得仍 firing（不存在 = 新库/无历史，放行）。"""
+    from src.kernel.domain_read import insight_lib
+    lib = insight_lib()
+    if lib is not None:
+        remaining = lib.count_firing_alert_events((1009, 1933, 3350))
+    else:
+        with db_lock:
+            c = db.cursor()
+            if not _table_present(c, "obs_alert_events"):
+                return
+            c.execute("SELECT COUNT(*) FROM obs_alert_events"
+                      " WHERE id IN (1009, 1933, 3350) AND status='firing'")
+            row = c.fetchone()
+            remaining = (row[0] if row else 0) or 0
+    if remaining > 0:
+        raise RuntimeError(
+            "202612270001 post_check 未收敛：alert:1009/1933/3350 仍 firing"
+            "（不盖章，下次启动重试）")
+    log.info("202612270001 post_check 通过：Issue #4890 幽灵 firing 存量事件已收敛")
+
+
+register_migration(
+    version="202612270001",
+    name="issue4890-resolve-ghost-firing-events",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_resolve_ghost_firing_events_issue4890,
+    post_check=_postcheck_resolve_ghost_firing_events_issue4890,
+)

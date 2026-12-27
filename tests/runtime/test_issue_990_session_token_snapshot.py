@@ -559,5 +559,5 @@ class TestSessionToken401RecoveryHint:
         assert r.status_code == 401
         detail = r.json()["detail"]
         assert detail["error_code"] == "SESSION_TOKEN_INVALID"
-        assert "re-read GRAPE_SESSION_TOKEN" in detail["message"]
-        assert "runtime process environment" in detail["message"]
+        assert "platform-delivered task env" in detail["message"]
+        assert "sync_task_session_token" in detail["message"]

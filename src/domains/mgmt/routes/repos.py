@@ -55,6 +55,7 @@ from src.kernel.credential_errors import (
 )
 from src.api.auth_caps import is_worker_or_api_key, is_worker_session, has_capability, CRITERIA_REPO_WRITE
 from src.kernel.subgroup_routing import add_subgroup_routes
+from src.kernel.markdown_truncate import DEFAULT_SUMMARY_CHARS, truncate_markdown
 
 router = APIRouter(prefix="/api/repos", tags=["repos"])
 
@@ -5163,11 +5164,17 @@ class ProjectInfoResponse(BaseModel):
     files: dict[str, str] = Field(default_factory=dict)
     files_index: list[ProjectInfoFileEntry] = Field(default_factory=list)
     meta: ProjectInfoMeta = Field(default_factory=ProjectInfoMeta)
+    full: bool = True
+    summary: bool = False
+    truncated: bool = False
+    summary_chars: int | None = None
 
 
 @router.get("/{owner}/{repo}/project-info", operation_id="repos_project_info", summary="Get project knowledge", response_model=ProjectInfoResponse, response_model_exclude_none=True, description="Reads the authoritative project-knowledge baseline for a repository. `files` is a path->content dictionary (map<string,string>, authoritative); `files_index` is the ordered list projection of the same data (path/bytes/available/reason_code) for list-style consumers. Optional `section` query param returns only matching `## ` sections of markdown baseline files (case-insensitive exact-or-substring title match, concatenated across matches, total section content capped by PROJECT_INFO_SECTION_QUERY_CAP with truncation marker counted in the cap; default returns everything for backward compatibility). `meta` carries commit/branches/updated/degraded; when degraded=true it also carries `degraded_reason` (code/detail/stage) and `fallback` (source + executable command with `<owner>/<repo>/<branch>` placeholders, e.g. `grape git-repo tree --owner <owner> --repo <repo> --ref <branch> --depth single`) so callers get a machine-readable reason and a fallback way to fetch data. `meta.sections_available` flags section content availability (do not string-match the literal N/A). Dual: user (JWT/API key) and session token (tk_, repo scope must match).")
 def get_repo_project_info(owner: str, repo: str,
                           section: str = Query("", description="可选章节名，仅返回匹配的 `## ` 章节；缺省返回全量（向后兼容）"),
+                          full: bool = Query(True, description="缺省返回全文（向后兼容）；false 返回结构边界截断摘要"),
+                          summary_chars: int = Query(DEFAULT_SUMMARY_CHARS, description="摘要路径字符上限（默认 8000，<=0 不截断）"),
                           user: dict = Depends(get_current_user_or_api_key)):
     from src.kernel.repo_key import split_owner_repo, to_repo_key
     from src.domains.runtime.public import (
@@ -5193,8 +5200,24 @@ def get_repo_project_info(owner: str, repo: str,
     files, meta = normalize_project_info_response(files, meta)
     if (section or "").strip():
         files = _filter_project_info_section(files, section)
+    truncated = False
+    if not full:
+        summary_files = {}
+        for name, content in files.items():
+            if name.endswith(".md") and isinstance(content, str):
+                summarized = truncate_markdown(
+                    content, summary_chars,
+                    "\n...(已截断，完整内容用 full=true 获取)")
+                if summarized != content:
+                    truncated = True
+                summary_files[name] = summarized
+            else:
+                summary_files[name] = content
+        files = summary_files
     files_index = build_project_info_files_index(files, meta)
-    return {"repo_key": repo_key, "files": files, "files_index": files_index, "meta": meta}
+    return {"repo_key": repo_key, "files": files, "files_index": files_index, "meta": meta,
+            "full": bool(full), "summary": not full, "truncated": truncated,
+            "summary_chars": None if full else summary_chars}
 
 
 class SceneRecommendConfigBody(BaseModel):

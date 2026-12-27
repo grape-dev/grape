@@ -10,6 +10,8 @@ from typing import Generator
 
 from src.domains.runtime.agents.acp_client import _ACPSimpleClient
 
+from .sandbox import env_policy
+
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _DEFAULT_SCRIPT = _REPO_ROOT / "scripts" / "mock_acp_engine.py"
 
@@ -39,6 +41,7 @@ class MockACPBackend:
         label = f"{agent_label} " if agent_label else ""
         script = os.environ.get("MOCK_ACP_SCRIPT") or str(_DEFAULT_SCRIPT)
         proc_env = {k: v for k, v in (env or {}).items() if k not in ("stdin",)}
+        proc_env = env_policy.build_agent_env(proc_env)
 
         proc = subprocess.Popen(
             [sys.executable, script],

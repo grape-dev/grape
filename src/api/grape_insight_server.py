@@ -60,6 +60,9 @@ app = server_common.build_app(
     lifespan=lifespan,
 )
 
+from src.api.middleware import install_request_middleware
+install_request_middleware(app)
+
 from src.domains.insight.routes import dashboard, observability, search, latency, health
 app.include_router(dashboard.router)
 app.include_router(observability.router)
