@@ -539,3 +539,26 @@ class MgmtServiceLocal(MgmtService):
         from src.domains.mgmt.user.db import get_default_fallback_scene
         return get_default_fallback_scene(repo_key)
 
+    def trusted_proxies(self) -> list:
+        from src.domains.mgmt.auth.client_ip import trusted_proxies
+        return trusted_proxies()
+
+    def resolve_client_ip(self, peer: str, forwarded_for: str = "",
+                          proxy_mark: str = "") -> str:
+        from src.domains.mgmt.auth.client_ip import get_client_ip, PROXY_MARK_HEADER
+        import types
+        req = types.SimpleNamespace(
+            client=types.SimpleNamespace(host=peer or ""),
+            headers={PROXY_MARK_HEADER: proxy_mark or "",
+                     "X-Forwarded-For": forwarded_for or ""})
+        return get_client_ip(req)
+
+    def repo_org_id(self, repo_key: str) -> str:
+        from src.domains.mgmt import public as _mgmt_public
+        value = _mgmt_public.repo_org_id_any(repo_key)
+        return str(value or "")
+
+    def is_org_personal(self, org_id: int) -> bool:
+        from src.domains.mgmt.user.org_db import is_org_personal
+        return bool(is_org_personal(org_id))
+

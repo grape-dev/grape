@@ -42,6 +42,23 @@ class MgmtService(ABC):
         pass
 
     @abstractmethod
+    def trusted_proxies(self) -> list:
+        pass
+
+    @abstractmethod
+    def resolve_client_ip(self, peer: str, forwarded_for: str = "",
+                          proxy_mark: str = "") -> str:
+        pass
+
+    @abstractmethod
+    def repo_org_id(self, repo_key: str) -> str:
+        pass
+
+    @abstractmethod
+    def is_org_personal(self, org_id: int) -> bool:
+        pass
+
+    @abstractmethod
     def verify_session_token(self, token_hash: str) -> dict:
         pass
 

@@ -1,3 +1,9 @@
+"""Worktree 归档与工作区守卫。
+
+数值来源（Issue #4921 B2 台账；可经环境变量覆盖，非法值回落默认）：
+- _ARCHIVE_USAGE_CACHE_TTL_SEC 默认 60s：平衡归档用量扫盘开销与容量判断新鲜度，env GRAPE_WORKTREE_ARCHIVE_USAGE_CACHE_TTL_SEC；
+- _ARCHIVE_USAGE_CACHE_SAFE_RATIO 默认 0.9：缓存值低于阈值 90% 早退，临近阈值强制全量校准，env GRAPE_WORKTREE_ARCHIVE_USAGE_CACHE_SAFE_RATIO。
+"""
 from __future__ import annotations
 
 import fnmatch

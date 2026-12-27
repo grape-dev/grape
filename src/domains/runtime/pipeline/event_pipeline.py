@@ -7082,16 +7082,20 @@ def _stage_dispatch_4(state):
             from src.domains.mgmt.public import get_meta_value as _gmv
             try:
                 from src.kernel.session_manager import db as _db, db_lock as _dbl
-                from src.domains.mgmt.public import is_org_personal
+                from src.kernel.provider import get_mgmt_service as _get_mgmt_service_5294
                 log.info(f"Pipeline: acquiring db_lock for engine query, seq={state.seq}")
-                from src.domains.mgmt import public as _mgmt_public_org
                 _cap_busy_org = False
+                _mgmt_contract_5294 = _get_mgmt_service_5294()
+                _mr_org_5294 = str(_mgmt_contract_5294.repo_org_id(state.repo_key) or "")
+                _mr_org_id_5294 = int(_mr_org_5294) if _mr_org_5294 and _mr_org_5294.isdigit() else 0
+                _is_personal_5294 = (bool(_mgmt_contract_5294.is_org_personal(_mr_org_id_5294))
+                                     if _mr_org_id_5294 else True)
                 with _dbl:
                     state._c = _rt_db.cursor()
-                    state._mr_org = _mgmt_public_org.repo_org_id_any(state.repo_key)
+                    state._mr_org = _mr_org_5294
                     state._mr = (state._mr_org,) if state._mr_org else None
-                    state._mr_org_id = (state._mr[0] if state._mr and state._mr[0] else 0)
-                    state._is_personal = is_org_personal(state._mr_org_id) if state._mr_org_id else True
+                    state._mr_org_id = _mr_org_id_5294
+                    state._is_personal = _is_personal_5294
                     _excl_org = _auto_pick_excl_local_sql_5294(
                         state._local_off_5294, column_prefix="ar.")
                     _rows_org = _capacity_runtime_rows(
@@ -8190,9 +8194,6 @@ def _capacity_busy_retry_due(qinfo) -> bool:
 
 
 def _pick_capacity_busy_engine(params):
-    from src.domains.mgmt.public import is_org_personal
-    from src.domains.mgmt import public as _mgmt_public_org
-
     repo_key = str((params or {}).get("repo_key") or "")
     raw_pool = (params or {}).get("pool_engine_ids")
     pool_ids = []
@@ -8216,6 +8217,18 @@ def _pick_capacity_busy_engine(params):
     except (TypeError, ValueError) as _re:
         log.debug(f"capacity retry: invalid runtime id {_runtime_raw!r}: {_re}")
         runtime_id = 0
+    org = ""
+    org_id = 0
+    is_personal = True
+    try:
+        from src.kernel.provider import get_mgmt_service as _get_mgmt_service
+        _mgmt_contract = _get_mgmt_service()
+        org = str(_mgmt_contract.repo_org_id(repo_key) or "")
+        org_id = int(org) if org and org.isdigit() else 0
+        is_personal = bool(_mgmt_contract.is_org_personal(org_id)) if org_id else True
+    except Exception as _oe:
+        log.debug(f"capacity retry: org ownership lookup failed repo={repo_key}: {_oe}")
+        org, org_id, is_personal = "", 0, True
     with db_lock:
         c = _rt_db.cursor()
         try:
@@ -8234,9 +8247,6 @@ def _pick_capacity_busy_engine(params):
                 ok_rows = _filter_capacity_rows(rows)
                 row = ok_rows[0] if ok_rows else None
                 return row, row is None
-            org = _mgmt_public_org.repo_org_id_any(repo_key)
-            org_id = int(org) if org and str(org).isdigit() else 0
-            is_personal = is_org_personal(org_id) if org_id else True
             rows = _capacity_runtime_rows(
                 c, f"ar.status='online' AND ar.healthy=1{excl}", ())
             ok_rows = _filter_capacity_rows(rows)

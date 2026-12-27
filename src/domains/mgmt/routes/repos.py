@@ -5088,6 +5088,7 @@ _SECTION_TRUNC_MARKER = "\n...(已截断，完整内容用不带 section 参数�
 
 
 def _section_query_cap() -> int:
+    """project-info section 查询截断上限：默认 8000 字符（Issue #4921 B2 台账：保护响应体大小并提示全量读取），env PROJECT_INFO_SECTION_QUERY_CAP。"""
     try:
         return int(os.environ.get("PROJECT_INFO_SECTION_QUERY_CAP", str(_SECTION_QUERY_CAP_DEFAULT)))
     except (TypeError, ValueError):

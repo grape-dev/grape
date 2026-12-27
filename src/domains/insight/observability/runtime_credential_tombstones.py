@@ -19,6 +19,11 @@
 
 表归 insight 域（DDL 见 `src/domains/insight/schema_ddl.py::_OBS_RUNTIME_CREDENTIAL_TOMBSTONES_DDL`），
 存量库的建表与补列由注册式迁移调用本模块的 ensure_* / verify_* 完成。
+
+数值来源（Issue #4921 B2 台账；均可经环境变量覆盖，非法值回落默认）：
+- BURST_ALARM_WINDOW_SEC 默认 86400s：按天聚合的拒签突发统计窗口（运维事故窗口口径），env GRAPE_OBS_CRED_TOMBSTONE_BURST_WINDOW_SEC；
+- REISSUE_WINDOW_SEC 默认 3600s：重签观察期 1 小时覆盖一次人工重绑与复验周期，env GRAPE_OBS_CRED_TOMBSTONE_REISSUE_WINDOW_SEC；
+- REISSUE_TODOS_MAX 默认 50：待办用于人工跟进，超过 50 条不具可操作性，env GRAPE_OBS_CRED_TOMBSTONE_REISSUE_TODOS_MAX。
 """
 
 from __future__ import annotations
@@ -258,6 +263,13 @@ def reissue_todos(window_sec: float = REISSUE_WINDOW_SEC,
 
 
 
+def _close_tombstone_cursor(c: Any) -> None:
+    try:
+        c.close()
+    except Exception as _ce:
+        log.debug(f"tombstones: cursor close failed: {_ce}")
+
+
 def ensure_table(conn: Any = None) -> bool:
     """建表（缺失才建；幂等）。返回 True=本次新建，False=已在位。"""
     from src.api import db_setup as ds
@@ -272,10 +284,7 @@ def ensure_table(conn: Any = None) -> bool:
         target.commit()
         return True
     finally:
-        try:
-            c.close()
-        except Exception:
-            pass
+        _close_tombstone_cursor(c)
 
 
 def verify_table(conn: Any = None) -> None:
@@ -288,10 +297,7 @@ def verify_table(conn: Any = None) -> None:
         if not ds._table_present(c, TABLE):
             raise RuntimeError(f"202612170003 post_check 未收敛：{TABLE} 缺失（不盖章，下次启动重试）")
     finally:
-        try:
-            c.close()
-        except Exception:
-            pass
+        _close_tombstone_cursor(c)
     log.info(f"202612170003 post_check 通过：{TABLE} 在位")
 
 
@@ -309,10 +315,7 @@ def ensure_scope_columns(conn: Any = None) -> None:
             ds._ensure_column(c, TABLE, _col, _ddl, strict=True, force=True)
         target.commit()
     finally:
-        try:
-            c.close()
-        except Exception:
-            pass
+        _close_tombstone_cursor(c)
 
 
 def verify_scope_columns(conn: Any = None) -> None:
@@ -329,10 +332,7 @@ def verify_scope_columns(conn: Any = None) -> None:
             raise RuntimeError(f"202612180001 post_check 未收敛：{TABLE} 缺列 {_missing}"
                                f"（不盖章，下次启动重试）")
     finally:
-        try:
-            c.close()
-        except Exception:
-            pass
+        _close_tombstone_cursor(c)
     log.info(f"202612180001 post_check 通过：{TABLE} 快照列在位")
 
 

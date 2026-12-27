@@ -721,15 +721,29 @@ def _valid_ip_literal(value: str) -> str:
 
 
 def _cred_trusted_proxies() -> list:
-    from src.domains.mgmt.public import trusted_proxies
+    from src.kernel.provider import get_mgmt_service as _get_mgmt_service
 
-    return trusted_proxies()
+    try:
+        return list(_get_mgmt_service().trusted_proxies() or [])
+    except Exception:
+        return []
+
+
+def _resolve_contract_client_ip(request: Request) -> str:
+    from src.kernel.provider import get_mgmt_service as _get_mgmt_service
+
+    peer = request.client.host if request.client else ""
+    try:
+        return _get_mgmt_service().resolve_client_ip(
+            peer or "",
+            request.headers.get("X-Forwarded-For", "") or "",
+            request.headers.get("X-Grape-Proxy-Mark", "") or "")
+    except Exception:
+        return peer
 
 
 def _client_ip(request: Request) -> str:
-    from src.domains.mgmt.public import get_client_ip
-
-    return _valid_ip_literal(get_client_ip(request)) or "unknown"
+    return _valid_ip_literal(_resolve_contract_client_ip(request)) or "unknown"
 
 
 def _peer_ip(request: Request) -> str:
@@ -738,14 +752,12 @@ def _peer_ip(request: Request) -> str:
 
 
 def _auth_failure_key(request: Request) -> str:
-    from src.domains.mgmt.public import get_client_ip
-
     peer = request.client.host if request.client else ""
     if not peer:
         return ""
     if not _valid_ip_literal(peer):
         return peer
-    return _valid_ip_literal(get_client_ip(request)) or _valid_ip_literal(peer)
+    return _valid_ip_literal(_resolve_contract_client_ip(request)) or _valid_ip_literal(peer)
 
 
 def _auth_throttled_exc(retry_after: int, ban_key: str = "", peer: str = "") -> HTTPException:

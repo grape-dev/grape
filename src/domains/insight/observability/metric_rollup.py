@@ -1,3 +1,7 @@
+"""观测指标 rollup。
+
+数值来源（Issue #4921 B2 台账）：FETCH_SLOW_SECONDS 默认 2.0s 为观测 rollup 单次取数慢查询告警阈值，env GRAPE_OBS_METRIC_FETCH_SLOW_SECONDS。
+"""
 from __future__ import annotations
 
 import time

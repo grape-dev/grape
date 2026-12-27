@@ -437,12 +437,12 @@ const API = (() => {
       if (e.name === 'AbortError') throw e;  // 浏览器 abort/超时——不清 token
       if (e instanceof TypeError) throw e;   // 网络错误——不清 token
       const status = Number(e && e.status) || 0;
-      if (status === 429 || (status >= 500 && status < 600)) throw e;  // 限流/瞬时故障——保留会话按上限退避
-      const detailText = `${e && e.code || ''} ${e && e.detail || ''}`;
-      const revoked = /revok|invalid|expired|撤销|失效/i.test(detailText);
-      if (status === 403 && !revoked) throw e;  // 非撤销/失效类 403——保留会话
-      if (status && status !== 401 && status !== 403) throw e;
-      // refresh 真的失败（HTTP 401/403 且撤销/失效）——清 token 跳登录
+      if (status === 429 || (status >= 500 && status < 600)) throw e;
+      const revokedCodes = ['MISSING_REFRESH_TOKEN', 'REFRESH_TOKEN_INVALID',
+        'USER_NOT_FOUND', 'SESSION_REVOKED', 'ACCOUNT_DEACTIVATING', 'ACCOUNT_DEACTIVATED'];
+      const errCode = String((e && e.code) || '').toUpperCase();
+      const revoked = status === 401 || (status === 403 && revokedCodes.indexOf(errCode) >= 0);
+      if (!revoked) throw e;
       _expireSession();
       if (e && typeof e === 'object') e.sessionExpired = true;
       throw e;

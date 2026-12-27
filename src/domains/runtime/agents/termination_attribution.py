@@ -1,3 +1,7 @@
+"""终止原因归因。
+
+数值来源（Issue #4921 B2 台账）：STARTUP_GRACE_DEFAULT_SECONDS 默认 30.0s 覆盖 engine 冷启动最长观测窗，避免正常启动被归因成被杀，env GRAPE_STARTUP_GRACE_SECONDS。
+"""
 from __future__ import annotations
 
 import os

@@ -11,6 +11,8 @@ install_accept_guard(loop) 在安装前的处理器外面包一层：
   否则被替换掉的默认处理器会让所有非 accept 异常静默消失。
 
 分类是纯函数（``is_accept_resource_failure``），handler 可由测试注入时钟。
+
+数值来源（Issue #4921 B2 台账）：DEFAULT_LOG_INTERVAL_SECS 默认 60s 来自 #6868 事故实测（2 秒 1788 条日志），env GRAPE_ACCEPT_EMFILE_LOG_INTERVAL 可覆盖。
 """
 import errno
 import os

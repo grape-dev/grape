@@ -1,3 +1,9 @@
+"""Runtime/worker 任务执行器。
+
+数值来源（Issue #4921 B2 台账）：
+- _reap_and_close_proc 的 proc.wait(timeout=1) 默认 1s：子进程已退出后父进程 reap 的收尾等待上限，超时仅忽略；
+- _terminate_proc 进程组宽限轮询 0.05s 起步指数退避至 0.5s：兼顾及时探测组清空与避免忙等。
+"""
 from src.kernel.user_ids import has_user_id
 import os, subprocess, json, time, signal, contextlib, contextvars, shutil, threading, tempfile, uuid
 from typing import Any, Generator, AsyncGenerator
@@ -598,14 +604,14 @@ def _done_evidence(done_errors, identity_errors) -> dict:
     }
 
 
-def _pgid_member_ids(pgid: int) -> set:
-    out: set = set()
+def _pgid_member_ids(pgid: int):
     if not pgid or pgid <= 1:
-        return out
+        return set()
     try:
         entries = os.listdir("/proc")
     except OSError:
-        return out
+        return None
+    out: set = set()
     for entry in entries:
         if not entry.isdigit():
             continue
@@ -708,17 +714,22 @@ def _terminate_proc(proc, label: str = "", grace_seconds: float | None = None) -
         facts["killed"].append(proc.pid)
         if group_ok:
             deadline = time.monotonic() + float(grace_seconds)
+            delay = 0.05
             while True:
-                if not _pgid_member_ids(pgid):
+                ids = _pgid_member_ids(pgid)
+                alive = _group_alive() if ids is None else bool(ids)
+                if not alive:
                     break
-                if time.monotonic() >= deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     break
                 if leader_alive:
                     try:
                         proc.poll()
                     except Exception:
                         pass
-                time.sleep(0.05)
+                time.sleep(min(delay, remaining))
+                delay = min(delay * 2, 0.5)
         elif leader_alive:
             try:
                 proc.wait(timeout=grace_seconds)
@@ -726,12 +737,14 @@ def _terminate_proc(proc, label: str = "", grace_seconds: float | None = None) -
                 pass
     if group_ok and term_state != "denied":
         current_ids = _pgid_member_ids(pgid)
-        if not current_ids:
+        if current_ids is not None and not current_ids:
             kill_state = "gone"
-        elif initial_ids and not (current_ids & initial_ids):
+        elif current_ids is not None and initial_ids and not (current_ids & initial_ids):
             kill_state = "reused"
             log.warning(f"{label} skip group SIGKILL: pgid={pgid} reused by new group "
                         f"ids={sorted(current_ids)[:5]}")
+        elif current_ids is None and not _group_alive():
+            kill_state = "gone"
         else:
             kill_state = _kill_group(signal.SIGKILL, "SIGKILL")
     else:

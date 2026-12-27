@@ -65,6 +65,30 @@ async def get_repo_scene_id(repo_key: str) -> dict:
             "fallback": mgmt_local.get_default_fallback_scene(repo_key)}
 
 
+@readonly_router.get("/trusted-proxies", operation_id="mgmt_trusted_proxies")
+async def get_trusted_proxies() -> dict:
+    return {"items": _get_local("mgmt").trusted_proxies()}
+
+
+@readonly_router.post("/client-ip", operation_id="mgmt_client_ip")
+async def resolve_client_ip(body: dict) -> dict:
+    data = body or {}
+    ip = _get_local("mgmt").resolve_client_ip(
+        str(data.get("peer") or ""), str(data.get("forwarded_for") or ""),
+        str(data.get("proxy_mark") or ""))
+    return {"ip": ip}
+
+
+@readonly_router.get("/repos/{repo_key:path}/org-id", operation_id="mgmt_repo_org_id")
+async def get_repo_org_id(repo_key: str) -> dict:
+    return {"org_id": _get_local("mgmt").repo_org_id(repo_key)}
+
+
+@readonly_router.get("/orgs/{org_id}/personal", operation_id="mgmt_org_personal")
+async def get_org_personal(org_id: int) -> dict:
+    return {"personal": bool(_get_local("mgmt").is_org_personal(org_id))}
+
+
 @readonly_router.post("/tokens/verify", operation_id="mgmt_token_verify")
 @audited
 async def verify_token(body: dict) -> dict:
