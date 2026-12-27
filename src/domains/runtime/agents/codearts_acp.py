@@ -10,6 +10,8 @@ from typing import Generator
 
 from src.domains.runtime.agents.acp_client import _ACPSimpleClient
 
+from .sandbox import env_policy
+
 log = logging.getLogger("devops-bot")
 
 _MODEL_CONFIG_PATH = os.path.join(
@@ -316,6 +318,8 @@ class CodeArtsACPBackend:
         _popen_kwargs: dict = {}
         if hasattr(os, "getpgid"):
             _popen_kwargs["start_new_session"] = True
+
+        proc_env = env_policy.build_agent_env(proc_env)
 
         proc = subprocess.Popen(
             [agent_cmd, "acp"],

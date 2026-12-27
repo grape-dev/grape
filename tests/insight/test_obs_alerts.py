@@ -79,6 +79,7 @@ def _set_rule(name, **fields):
         c = db.cursor()
         c.execute(f"UPDATE obs_alert_rules SET {sets} WHERE name=?", (*fields.values(), name))
         db.commit()
+    al._short_cache_clear("rules")
 
 @pytest.fixture(autouse=True)
 def _setup():
@@ -95,7 +96,10 @@ def _setup():
         _set_rule(_n, enabled=1, severity="warning", repeat_sec=0, aggregate_mode="none",
                   aggregate_window_sec=0, notify_window_json="", escalate_json="")
     for _n in ("runtime_silent", "repo_silent", "task_success_rate_drop",
-               "sandbox_setup_failed", "sandbox_setup_retry_exhausted"):
+               "sandbox_setup_failed", "sandbox_setup_retry_exhausted",
+               "logs_last_seen_at",
+               "issue_awaiting_input_stale_warning",
+               "issue_awaiting_input_stale_critical"):
         _set_rule(_n, enabled=0, repeat_sec=0, aggregate_mode="none", aggregate_window_sec=0,
                   notify_window_json="", escalate_json="")
     from src.domains.insight.observability.alert_policy import AGGREGATOR
@@ -149,8 +153,8 @@ def test_seed_rules_idempotent_and_levels():
                           "gsb_write_ambiguous_repeat",
                           "gsb_write_ambiguous_brownout",
                           "db_lock_5xx_joint"}
-    assert len(al.list_rules()) == 29, \
-        "种子规则应为 29 条（#6274 serial_pr_blocked + #6742 写歧义两条 + #4471 task_waiting_claim + #6924 sandbox_capacity_inconsistent）"
+    assert len(al.list_rules()) == 36, \
+        "种子规则应为 36 条（含 #6505 logs_last_seen_at 与 #7270 awaiting_input 两条）"
     user_rules = {r["name"] for r in al.list_rules(level="user")}
     assert user_rules == {"task_stuck", "task_failure_rate", "task_queue_backlog",
                           "runtime_silent", "repo_silent", "task_success_rate_drop",
@@ -161,17 +165,23 @@ def test_seed_rules_idempotent_and_levels():
                           "sandbox_resource_requeued",
                           "sandbox_setup_queued_long",
                           "serial_pr_blocked",
+                          "serial_pr_max_age_24h", "serial_pr_max_age_72h",
+                          "serial_pr_max_age_168h",
                           "task_waiting_claim",
-                          "sandbox_capacity_inconsistent"}
+                          "sandbox_capacity_inconsistent",
+                          "issue_awaiting_input_stale_warning",
+                          "issue_awaiting_input_stale_critical"}
     for name in ("db_pool_usage", "db_aborted_connects", "http_error_rate_5xx_warning",
                  "http_error_rate_5xx_critical", "all_runtimes_offline",
-                 "runtime_disk_pressure_warning", "runtime_disk_pressure_critical"):
+                 "runtime_disk_pressure_warning", "runtime_disk_pressure_critical",
+                 "logs_last_seen_at"):
         assert rules[name]["level"] == "platform"
     assert float(rules["http_error_rate_5xx_warning"]["threshold"]) == 0.005
     assert float(rules["http_error_rate_5xx_critical"]["threshold"]) == 0.02
     assert rules["http_error_rate_5xx_critical"]["severity"] == "critical"
     assert rules["task_stuck"]["seed_source"] == "GrapeTaskStuck"
     assert rules["runtime_silent"]["kind"] == "gap"
+    assert rules["logs_last_seen_at"]["kind"] == "gap"
     assert rules["repo_silent"]["kind"] == "gap" and int(rules["repo_silent"]["enabled"]) == 0, \
         "仓库静默默认关闭（低活跃仓库会误报）"
     assert rules["task_success_rate_drop"]["kind"] == "metric"

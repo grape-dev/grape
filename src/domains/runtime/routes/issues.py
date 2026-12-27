@@ -3244,6 +3244,9 @@ def change_issue_status(issue_id: int, body: _IssueStatusBody, user: dict = Depe
             _write_issue_status(c, issue_id, ns, _revert_to_review,
                                 repo_key=row[2], issue_number=row[3])
             _rt_db.commit()
+    if _is_owner and ns == "awaiting_input" and cur != ns:
+        from src.domains.runtime.awaiting_input import record_declaration
+        record_declaration(row[2], row[3], "用户手动置为等待输入")
     _admin_ident = None
     if not _is_owner:
         from src.domains.mgmt.public import get_repo_admin_identity
@@ -3622,11 +3625,13 @@ def _issue_resume_redispatch_fail(status_code: int, source: str) -> None:
         pass
 
 
-@router.post("/{issue_id}/resume", operation_id="issues_resume", summary="Resume cancelled or failed issue", description="Resumes a cancelled or failed requirement from its last completed stage.")
+@router.post("/{issue_id}/resume", operation_id="issues_resume", summary="Resume cancelled, failed or awaiting-input issue", description="Resumes a cancelled, failed or awaiting-input requirement from its last completed stage: it returns to processing and the next stage is re-dispatched. The response carries the requirement's actual status and resumed=false when there is no next stage to dispatch, so callers see the state the row really holds.")
 @audited
 async def resume_issue(issue_id: int, user: dict = Depends(require_no_session_token)):
-    from src.domains.runtime.issue_resume import issue_resume_core
-
+    from src.domains.runtime.issue_resume import (
+        RESUME_SOURCE_STATUSES,
+        issue_resume_core,
+    )
     from src.kernel.session_manager import db_lock
     with db_lock:
         c = _rt_db.cursor()
@@ -3636,8 +3641,8 @@ async def resume_issue(issue_id: int, user: dict = Depends(require_no_session_to
         if not row:
             raise HTTPException(status_code=404, detail={"code": 404, "message": "需求不存在"})
         status, repo_key, issue_number = row[0], row[1], row[2]
-        if status not in ('cancelled', 'failed'):
-            raise HTTPException(status_code=400, detail={"code": 400, "message": "仅已取消或失败的需求可恢复"})
+        if status not in RESUME_SOURCE_STATUSES:
+            raise HTTPException(status_code=400, detail={"code": 400, "message": "仅已取消、失败或等待输入的需求可恢复"})
 
     out = await asyncio.to_thread(issue_resume_core, repo_key, issue_number, issue_id=issue_id)
     if out.get("dispatch") == "failed":
@@ -3646,8 +3651,16 @@ async def resume_issue(issue_id: int, user: dict = Depends(require_no_session_to
             (out.get("error_detail") or {}).get("source") or "unknown")
         raise HTTPException(status_code=out.get("error_status") or 502,
                             detail=out.get("error_detail") or {})
+    if out.get("dispatch") != "ok":
+        with db_lock:
+            c = _rt_db.cursor()
+            c.execute("SELECT status FROM issue WHERE id=?", (issue_id,))
+            row = c.fetchone()
+        return {"ok": True, "issue_id": issue_id, "resumed": False,
+                "dispatch": out.get("dispatch") or "skipped",
+                "status": (row[0] if row else status)}
     log.info(f"Issue #{issue_id} resumed by user")
-    return {"ok": True, "issue_id": issue_id, "status": "processing"}
+    return {"ok": True, "issue_id": issue_id, "status": "processing", "resumed": True}
 
 def _issue_transition_refusal(current_status: str, reason: str, next_action: str,
                               message: str, suggestion: str,

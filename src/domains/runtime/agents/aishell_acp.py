@@ -26,6 +26,8 @@ from src.domains.runtime.agents.acp_tool_names import (
     tool_name_from_call_id,
 )
 
+from .sandbox import env_policy
+
 _TRIAL_MODEL_VALUE = '["aishell","trial"]'
 
 
@@ -121,6 +123,8 @@ class AishellDshACPBackend:
         _popen_kwargs = {}
         if hasattr(os, "getpgid"):
             _popen_kwargs["start_new_session"] = True
+
+        proc_env = env_policy.build_agent_env(proc_env)
 
         proc = subprocess.Popen(
             [agent_cmd, "acp"],

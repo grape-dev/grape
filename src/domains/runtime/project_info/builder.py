@@ -2,6 +2,7 @@ import json, os, re, shutil, subprocess, hashlib, time
 from src.kernel.config import log, WORKSPACE_DIR
 from src.kernel.localfs import write_text as _atomic_write
 from src.kernel.repo_key import split_owner_repo, BASELINE_NAME_MAP, BASELINE_DESC_MAP, BASELINE_NAME_FALLBACK, BASELINE_DESC_FALLBACK, knowledge_obs_prefix
+from src.kernel.markdown_truncate import truncate_markdown
 
 _ANALYSIS_SUBDIR = "codegraph-repo"
 _GRAPH_FILE = "project-graph.md"
@@ -162,6 +163,9 @@ _GRAPH_TEMPLATE = """# Project Graph: {owner}/{repo}
 
 ## Core Call Chains
 {chains}
+
+## Key Function Return Structures
+{key_functions}
 
 ## Background Work & Scheduling
 {background_jobs}
@@ -581,9 +585,7 @@ def _cap(text: str, limit: int, missing_reason: str = "") -> str:
         if missing_reason:
             return f"本节未生成：{missing_reason}"
         return "N/A（无对应内容）"
-    if len(text) > limit:
-        return text[:limit] + _TRUNC_MARKER
-    return text
+    return truncate_markdown(text, limit, _TRUNC_MARKER)
 
 
 def _docs_cap() -> int:
@@ -793,6 +795,7 @@ _GRAPH_SECTION_TITLES = {
     "Architecture Overview": "architecture",
     "Module Dependency Graph": "modules",
     "Core Call Chains": "chains",
+    "Key Function Return Structures": "key_functions",
     "Background Work & Scheduling": "background_jobs",
     "Error Handling & Observability": "error_handling",
     "Auth & Security": "auth_security",
@@ -1303,6 +1306,7 @@ def _build_graph_md(repo_key: str, meta: dict, arch: str, modules: str, chains: 
         architecture=_cap(arch, _SECTION_CAP, _miss),
         modules=_cap(modules, _SECTION_CAP, _miss),
         chains=_cap(chains, _SECTION_CAP, _miss),
+        key_functions=_cap(extra.get("key_functions"), _SECTION_CAP, _miss),
         background_jobs=_cap(extra.get("background_jobs"), _SECTION_CAP, _miss),
         error_handling=_cap(extra.get("error_handling"), _SECTION_CAP, _miss),
         auth_security=_cap(extra.get("auth_security"), _SECTION_CAP, _miss),
@@ -1529,6 +1533,7 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
         _write_local_meta(repo_key, meta)
         return {"ok": False, "degraded": True, "reason": "lock lost during build"}
     chains = _codegraph_explore(work, "API routes endpoints handlers", 10)
+    key_functions = _codegraph_explore(work, "key function signatures return types return structures", 10)
     files = _codegraph_files(work)
     if renew_fn and not renew_fn():
         log.warning(f"project-info: lock lost during build for {repo_key}, aborting")
@@ -1626,6 +1631,7 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
         docs_digest = None
     meta["sections_available"] = _sections_available(
         {"architecture": arch, "modules": modules, "chains": chains,
+         "key_functions": key_functions,
          "background_jobs": bg, "error_handling": errh, "auth_security": auth,
          "deployment": deploy, "key_files": files},
         {"tech_stack": tech, "features": features, "api": api, "integrations": integ,
@@ -1633,6 +1639,7 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
     meta["build_ms"] = int((time.perf_counter() - _build_start) * 1000)
     meta["sections_char_counts"] = {
         "graph_arch": len(arch), "graph_modules": len(modules), "graph_chains": len(chains),
+        "graph_key_functions": len(key_functions),
         "graph_bg": len(bg), "graph_err": len(errh), "graph_auth": len(auth), "graph_deploy": len(deploy),
         "graph_files": len(files),
         "caps_tech": len(tech), "caps_features": len(features), "caps_api": len(api),
@@ -1641,7 +1648,8 @@ def build_project_info(repo_key: str, token: str = "", lock_key: str = "", renew
     if docs_digest is not None:
         meta["sections_char_counts"]["caps_docs"] = len(docs_digest)
     _write_meta(repo_key, meta)
-    graph_extra = {"background_jobs": bg, "error_handling": errh, "auth_security": auth, "deployment": deploy}
+    graph_extra = {"key_functions": key_functions, "background_jobs": bg, "error_handling": errh,
+                   "auth_security": auth, "deployment": deploy}
     caps_extra = {"integrations": integ, "skills_agents": skagents, "data_model": dmodel,
                   "config": cfg, "docs_digest": docs_digest}
     _write_file(repo_key, _GRAPH_FILE, _build_graph_md(repo_key, meta, arch, modules, chains, files, graph_extra))

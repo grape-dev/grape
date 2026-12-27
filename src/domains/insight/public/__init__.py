@@ -729,6 +729,21 @@ def ingest_logs(records: list, default_source: str = "master") -> int:
     return _impl.ingest(list(records or []), default_source=default_source)
 
 
+def ingest_logs_result(records: list, default_source: str = "master") -> dict:
+    from src.domains.insight.observability import logs as _impl
+    return _impl.ingest_result(list(records or []), default_source=default_source)
+
+
+def obs_logs_ingest_stats() -> dict:
+    from src.domains.insight.observability import logs as _impl
+    return _impl.ingest_stats()
+
+
+def obs_logs_backfill(since: str, until: str = "") -> dict:
+    from src.domains.insight.observability import logs as _impl
+    return _impl.backfill_from_worker_files(since, until)
+
+
 def prometheus_registry():
     from src.domains.insight.observability import registry as _reg
     return _reg
@@ -855,12 +870,20 @@ def verify_runtime_credential_tombstone_scope_columns(conn=None) -> None:
     _impl(conn)
 
 
+def count_firing_alert_events(ids) -> int:
+    """Still-firing alert event count among ids (migration post_check)."""
+    from src.domains.insight.observability import alerts as _impl
+    return _impl.count_firing_alert_events(ids)
+
+
 __all__ += ["list_alert_rules", "set_alert_rule_policy", "alert_severities",
+            "count_firing_alert_events",
             "alert_aggregate_modes", "obs_loop_snapshot", "obs_silent_targets",
             "unified_events", "metric_series", "metric_resolutions", "all_metrics",
             "metric_rollup_status",
             "metric_global_dim", "list_slo_summaries", "slo_detail", "create_slo",
-            "update_slo", "get_slo", "ingest_logs", "prometheus_registry", "emit_event",
+            "update_slo", "get_slo", "ingest_logs", "ingest_logs_result",
+            "obs_logs_ingest_stats", "obs_logs_backfill", "prometheus_registry", "emit_event",
             "resolve_error_messages", "token_fingerprint", "reject_reason",
             "record_webhook_reject", "webhook_reject_aggregates",
             "audit_track_event", "record_runtime_credential_reject",

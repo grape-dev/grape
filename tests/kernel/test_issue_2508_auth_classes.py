@@ -64,7 +64,7 @@ def test_401_revoked_or_finished_task_code():
     assert detail["auth_code"] == "TOKEN_REVOKED_OR_TASK_FINISHED"
     assert detail["action"] == "stop_task_no_recovery"
     assert detail["error_code"] == "SESSION_TOKEN_INVALID"
-    assert "re-read GRAPE_SESSION_TOKEN" not in detail["message"]
+    assert "platform-delivered task env" not in detail["message"]
 
 
 def test_401_snapshot_expired_code():
@@ -76,6 +76,6 @@ def test_401_snapshot_expired_code():
     assert detail["code"] == 401
     assert detail["auth_code"] == "SNAPSHOT_EXPIRED"
     assert detail["action"] == "reload_runtime_env"
-    assert "re-read GRAPE_SESSION_TOKEN" in detail["message"]
-
+    assert "platform-delivered task env" in detail["message"]
+    assert "sync_task_session_token" in detail["message"]
 

@@ -202,7 +202,8 @@ class TestSectionAvailability:
         build_project_info("gitcode:org/test", renew_fn=lambda: False)
         meta = json.load(open(os.path.join(_pi_dir(), ".metadata.json"), encoding="utf-8"))
         expected = {
-            "graph.architecture", "graph.modules", "graph.chains", "graph.background_jobs",
+            "graph.architecture", "graph.modules", "graph.chains", "graph.key_functions",
+            "graph.background_jobs",
             "graph.error_handling", "graph.auth_security", "graph.deployment", "graph.key_files",
             "caps.tech_stack", "caps.features", "caps.api", "caps.integrations",
             "caps.skills_agents", "caps.data_model", "caps.config",

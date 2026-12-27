@@ -49,6 +49,7 @@ def _set_rule(name, **fields):
         c = db.cursor()
         c.execute(f"UPDATE obs_alert_rules SET {sets} WHERE name=?", (*fields.values(), name))
         db.commit()
+    al._short_cache_clear("rules")
 
 
 def _rule_id(name):
@@ -116,7 +117,8 @@ def _setup():
     al.seed_rules()
     _grant(REPO)
     for n in ("runtime_silent", "repo_silent", "task_success_rate_drop",
-              "task_stuck", "task_failure_rate", "task_queue_backlog"):
+              "task_stuck", "task_failure_rate", "task_queue_backlog",
+              "logs_last_seen_at"):
         _set_rule(n, enabled=0)
     yield
     _clean()

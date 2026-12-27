@@ -31,6 +31,8 @@ from src.domains.runtime.engine.transient_retry import (
 )
 from src.domains.runtime.vcs.redact import redact_text as _redact_text
 
+from .sandbox import env_policy
+
 _bwrap_fail_notified = False
 
 def _note_bwrap_fail_once(message: str) -> None:
@@ -212,6 +214,8 @@ class HermesACPBackend:
             except Exception as _bw_e:
                 _note_bwrap_fail_once(
                     f"{label}hermes ACP bwrap wrap failed, running unsandboxed: {_bw_e}")
+
+        proc_env = env_policy.build_agent_env(proc_env)
 
         proc = subprocess.Popen(
             _acp_cmd,
@@ -2038,4 +2042,3 @@ def _run_acp_session(
         })
     finally:
         client.close()
-
