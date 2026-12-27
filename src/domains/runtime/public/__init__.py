@@ -3978,10 +3978,25 @@ _ANY_QUERIES: dict[str, str] = {
     "obs_sampler_task_running": (
         "SELECT COALESCE(agent_type,'unknown'), COUNT(*) FROM agent_tasks "
         "WHERE status IN ('dispatched','running') GROUP BY agent_type"),
-    "obs_sampler_task_stuck": (
-        "SELECT COALESCE(agent_type,'unknown'), COUNT(*) FROM agent_tasks "
-        "WHERE status='running' AND started_at IS NOT NULL AND started_at < ? "
-        "GROUP BY agent_type"),
+    "obs_sampler_task_stuck_candidates": (
+        "SELECT COALESCE(t.agent_type,'unknown'), t.id, t.started_at "
+        "FROM agent_tasks t "
+        "WHERE t.status='running' AND t.started_at IS NOT NULL AND t.started_at != ''"),
+    "obs_sampler_task_stuck_messages": (
+        "SELECT m.task_id, m.created_at FROM task_messages m "
+        "JOIN agent_tasks t ON t.id = m.task_id "
+        "WHERE t.status='running'"),
+    "alerts_task_queued_counts": (
+        "SELECT repo_key, COUNT(*) FROM agent_tasks "
+        "WHERE repo_key IS NOT NULL AND repo_key != '' AND status='queued' GROUP BY repo_key"),
+    "alerts_task_stuck_candidates": (
+        "SELECT t.repo_key, t.id, t.started_at FROM agent_tasks t "
+        "WHERE t.repo_key IS NOT NULL AND t.repo_key != '' "
+        "AND t.status='running' AND t.started_at IS NOT NULL AND t.started_at != ''"),
+    "alerts_task_stuck_messages": (
+        "SELECT m.task_id, m.created_at FROM task_messages m "
+        "JOIN agent_tasks t ON t.id = m.task_id "
+        "WHERE t.repo_key IS NOT NULL AND t.repo_key != '' AND t.status='running'"),
     "skill_row_by_id": (
         "SELECT id, skill_name, display_name, description, agent_type, skill_path, file_path, "
         "scope, owner_id, content_hash FROM skill WHERE id=? AND is_active=1"),
@@ -6571,17 +6586,71 @@ def dashboard_issue_latest_status_counts(repo_keys=None, org_id=None) -> list[tu
         return [tuple(r) for r in (c.fetchall() or [])]
 
 
+def _normalized_utc(raw):
+    from datetime import datetime, timezone
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+    from src.kernel.time_utils import normalize_event_time
+    s = normalize_event_time(raw)
+    if not s or not isinstance(s, str):
+        return None
+    try:
+        d = datetime.fromisoformat(s)
+    except (ValueError, TypeError):
+        return None
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
+def _last_progress_map(message_rows) -> dict:
+    out: dict = {}
+    for task_id, created_at in message_rows or []:
+        ts = _normalized_utc(created_at)
+        if ts is None:
+            continue
+        key = str(task_id)
+        prev = out.get(key)
+        if prev is None or ts > prev:
+            out[key] = ts
+    return out
+
+
+def _task_stuck_dual_bound(started_at, last_msg_at,
+                           stuck_cutoff, progress_cutoff) -> bool:
+    started = _normalized_utc(started_at)
+    cut_stuck = _normalized_utc(stuck_cutoff)
+    cut_prog = _normalized_utc(progress_cutoff)
+    if started is None or cut_stuck is None or cut_prog is None:
+        return False
+    if not started < cut_stuck:
+        return False
+    last_progress = _normalized_utc(last_msg_at) or started
+    return last_progress < cut_prog
+
+
 def dashboard_stuck_tasks(cutoff_iso: str, repo_keys=None, org_id=None,
-                          limit: int = 100) -> list[tuple]:
+                          limit: int = 100, progress_cutoff: str = "") -> list[tuple]:
+    if not progress_cutoff:
+        progress_cutoff = cutoff_iso
     where, params = _dash_where(repo_keys, org_id,
-                                prefix="WHERE status='running' AND started_at IS NOT NULL "
-                                       "AND started_at < ?")
+                                prefix="WHERE t.status='running' AND t.started_at IS NOT NULL "
+                                       "AND t.started_at != ''")
     with _any_cursor() as c:
         c.execute(
-            "SELECT id, agent_type, runtime_id, started_at, repo_key, issue_id, event_seq "
-            f"FROM agent_tasks {where} ORDER BY started_at ASC LIMIT {int(limit)}",
-            [cutoff_iso] + params)
-        return [tuple(r) for r in (c.fetchall() or [])]
+            "SELECT t.id, t.agent_type, t.runtime_id, t.started_at, t.repo_key, t.issue_id, "
+            f"t.event_seq FROM agent_tasks t {where} ORDER BY t.started_at ASC", params)
+        rows = [tuple(r) for r in (c.fetchall() or [])]
+        c.execute(
+            "SELECT m.task_id, m.created_at FROM task_messages m "
+            "JOIN agent_tasks t ON t.id = m.task_id "
+            f"{where}", params)
+        progress = _last_progress_map(c.fetchall() or [])
+    out: list[tuple] = []
+    for r in rows:
+        if _task_stuck_dual_bound(r[3], progress.get(str(r[0])), cutoff_iso, progress_cutoff):
+            out.append(r)
+        if len(out) >= int(limit):
+            break
+    return out
 
 
 def dashboard_failed_tasks(repo_keys=None, org_id=None) -> list[tuple]:
@@ -7233,18 +7302,27 @@ def meta_keys_like(prefix: str) -> list[str]:
 
 
 
-def alerts_task_inflight(stuck_bound: str) -> list[tuple]:
+def alerts_task_inflight(stuck_bound: str, progress_bound: str = "") -> list[tuple]:
+    if not progress_bound:
+        progress_bound = stuck_bound
+    queued: dict[str, int] = {}
+    stuck: dict[str, int] = {}
+    running: set[str] = set()
     with _any_cursor() as c:
-        c.execute(
-            "SELECT repo_key,"
-            " SUM(CASE WHEN status='queued' THEN 1 ELSE 0 END),"
-            " SUM(CASE WHEN status IN ('dispatched','running')"
-            "          AND started_at IS NOT NULL AND started_at != '' AND started_at < ?"
-            "     THEN 1 ELSE 0 END)"
-            " FROM agent_tasks WHERE repo_key IS NOT NULL AND repo_key != ''"
-            "   AND (status='queued' OR status IN ('dispatched','running'))"
-            " GROUP BY repo_key", (stuck_bound,))
-        return [tuple(r) for r in (c.fetchall() or [])]
+        c.execute(_any_sql("alerts_task_queued_counts"))
+        for repo_key, n in (c.fetchall() or []):
+            queued[repo_key] = queued.get(repo_key, 0) + int(n or 0)
+        c.execute(_any_sql("alerts_task_stuck_candidates"))
+        candidates = [tuple(r) for r in (c.fetchall() or [])]
+        c.execute(_any_sql("alerts_task_stuck_messages"))
+        progress = _last_progress_map(c.fetchall() or [])
+    for repo_key, tid, started_at in candidates:
+        running.add(repo_key)
+        if _task_stuck_dual_bound(started_at, progress.get(str(tid)),
+                                  stuck_bound, progress_bound):
+            stuck[repo_key] = stuck.get(repo_key, 0) + 1
+    return [(repo_key, queued.get(repo_key, 0), stuck.get(repo_key, 0))
+            for repo_key in sorted(set(queued) | running)]
 
 
 def alerts_task_waiting_claim(wait_cutoff: str, no_session_cutoff: str = "") -> list[tuple]:
@@ -8537,21 +8615,34 @@ def _sampler_source_counts(rows) -> dict[str, int]:
     return out
 
 
-def task_sampler_snapshot_any(stuck_cutoff: str) -> dict[str, Any]:
+def task_sampler_snapshot_any(stuck_cutoff: str,
+                              progress_cutoff: str = "") -> dict[str, Any]:
+    if not progress_cutoff:
+        progress_cutoff = stuck_cutoff
     snapshot: dict[str, Any] = {"queued": {}, "running": {}, "stuck": {}, "runtimes": []}
-    plan = (("queued", "obs_sampler_task_queued", ()),
-            ("running", "obs_sampler_task_running", ()),
-            ("stuck", "obs_sampler_task_stuck", (str(stuck_cutoff or ""),)))
+    plan = (("queued", "obs_sampler_task_queued"),
+            ("running", "obs_sampler_task_running"))
     with _any_cursor() as c:
-        for key, name, params in plan:
+        for key, name in plan:
             try:
-                if params:
-                    c.execute(_any_sql(name), params)
-                else:
-                    c.execute(_any_sql(name))
+                c.execute(_any_sql(name))
                 snapshot[key] = _sampler_source_counts(c.fetchall())
             except Exception as e:
                 log.debug(f"obs sampler query {name} skipped: {e}")
+        try:
+            c.execute(_any_sql("obs_sampler_task_stuck_candidates"))
+            candidates = [tuple(r) for r in (c.fetchall() or [])]
+            c.execute(_any_sql("obs_sampler_task_stuck_messages"))
+            progress = _last_progress_map(c.fetchall() or [])
+            counts: dict[str, int] = {}
+            for src0, tid, started_at in candidates:
+                if _task_stuck_dual_bound(started_at, progress.get(str(tid)),
+                                          stuck_cutoff, progress_cutoff):
+                    name = src0 or "unknown"
+                    counts[name] = counts.get(name, 0) + 1
+            snapshot["stuck"] = counts
+        except Exception as e:
+            log.debug(f"obs sampler query obs_sampler_task_stuck skipped: {e}")
         try:
             c.execute(_any_sql("health_runtime_rows"))
             snapshot["runtimes"] = [tuple(r) for r in (c.fetchall() or [])]

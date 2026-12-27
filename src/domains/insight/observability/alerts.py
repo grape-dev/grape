@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 import threading
 from datetime import datetime, timedelta, timezone
@@ -70,7 +71,8 @@ SEED_RULES: List[Dict[str, Any]] = [
         "name": "task_stuck", "kind": "metric", "level": "user", "metric": "task_stuck",
         "comparator": "gt", "threshold": 0, "window_sec": 300, "for_sec": 300,
         "severity": "warning", "seed_source": "GrapeTaskStuck",
-        "description": "有任务运行超过 22 分钟（worker 默认单任务超时 1h，提前预警）",
+        "description": "有任务运行超过派生卡住阈值且持续无进展（双下界：运行时长 + 无进展时长，"
+                       "阈值随任务超时配置派生，口径同 grape_task_stuck 指标）",
     },
     {
         "name": "task_failure_rate", "kind": "metric", "level": "user", "metric": "task_failure_rate",
@@ -239,7 +241,7 @@ SEED_RULES: List[Dict[str, Any]] = [
         "severity": "warning", "seed_source": "GrapeGapRuntimeSilent",
         "notify_channels": "feishu",
         "escalate_json": '{"after_sec": 86400, "severity": "critical", "channels": "feishu"}',
-        "description": "引擎/设备超过 15 分钟没有心跳上报（可能是 worker 掉线或网络被挡）；"
+        "description": "引擎/设备超过静默阈值没有心跳上报（可能是 worker 掉线或网络被挡）；"
                        "从未上报过的凭证不算缺失，超过 7 天没上报视为已退役不再报",
     },
     {
@@ -356,7 +358,12 @@ def _stale_window_default() -> int:
 STALE_FIRING_SECONDS = _stale_window_default()
 _SWEEP_UPDATE_CHUNK = 500
 
-STUCK_MINUTES = 22
+_RULE_DESCRIPTION_ALIGNMENT = {
+    "task_stuck": (
+        re.compile(r"^有任务运行超过\s*[0-9]+\s*分钟（worker 默认单任务超时 1h，提前预警）$"),
+    ),
+}
+
 FAILURE_WINDOW_SEC = 300
 MUTATION_WINDOW_SEC = 1800
 MUTATION_MIN_SAMPLES = 3
@@ -528,6 +535,21 @@ def seed_rules() -> int:
                 n += 1
             except Exception as e:
                 log.warning(f"obs seed rule {r['name']} failed: {e}")
+        for r in SEED_RULES:
+            patterns = _RULE_DESCRIPTION_ALIGNMENT.get(r["name"])
+            if not patterns:
+                continue
+            try:
+                c.execute("SELECT id, description FROM obs_alert_rules WHERE name=?",
+                          (r["name"],))
+                for rid, desc in c.fetchall():
+                    if not any(p.match(desc or "") for p in patterns):
+                        continue
+                    c.execute("UPDATE obs_alert_rules SET description=?, updated_at=?"
+                              " WHERE id=? AND description=?",
+                              (r["description"], _iso(_now()), rid, desc))
+            except Exception as e:
+                log.warning(f"obs align rule {r['name']} description failed: {e}")
         db.commit()
     return n
 
@@ -646,9 +668,12 @@ def set_rule_policy(rule_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
 
 def _repo_metrics() -> Dict[str, Dict[str, float]]:
     from src.kernel.owner_db import db_pair
+    from src.kernel.config import (get_stuck_threshold_minutes,
+                                   get_task_no_progress_threshold_minutes)
     db, db_lock = db_pair("insight")
     now = _now()
-    stuck_bound = _iso(now - timedelta(minutes=STUCK_MINUTES))
+    stuck_bound = _iso(now - timedelta(minutes=get_stuck_threshold_minutes()))
+    progress_bound = _iso(now - timedelta(minutes=get_task_no_progress_threshold_minutes()))
     fail_cutoff = _iso(now - timedelta(seconds=FAILURE_WINDOW_SEC))
     mut0_cutoff = _iso(now - timedelta(seconds=MUTATION_WINDOW_SEC))
     mut1_cutoff = _iso(now - timedelta(seconds=2 * MUTATION_WINDOW_SEC))
@@ -659,7 +684,8 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
 
     out: Dict[str, Dict[str, float]] = {}
     try:
-        for repo_key, queued, stuck in _rt_alerts.alerts_task_inflight(stuck_bound):
+        for repo_key, queued, stuck in _rt_alerts.alerts_task_inflight(
+                stuck_bound, progress_bound):
             m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
                                           "_done": 0.0, "_bad": 0.0,
                                           "_mut0_tot": 0.0, "_mut0_bad": 0.0,

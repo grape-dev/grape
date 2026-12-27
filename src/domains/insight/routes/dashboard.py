@@ -520,6 +520,8 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
     repo_key = _repo_keys[0] if repo and _repo_keys else ""
     _repo_params = _repo_keys
     stuck_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=_stuck_minutes())).isoformat()
+    from src.kernel.config import get_task_no_progress_threshold_minutes as _npg
+    progress_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=_npg())).isoformat()
 
     from src.domains.mgmt.public import is_org_personal
     _org_id = user.get("org_id", 0)
@@ -578,7 +580,8 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
             _note("tasks", _e)
         try:
             _stuck_rows = list(_rt_dash.dashboard_stuck_tasks(
-                stuck_cutoff, _repo_params, _filter_org_id))
+                stuck_cutoff, _repo_params, _filter_org_id,
+                progress_cutoff=progress_cutoff))
         except Exception as _e:
             _note("tasks", _e)
         try:
