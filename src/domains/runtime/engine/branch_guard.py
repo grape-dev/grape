@@ -309,6 +309,12 @@ def _lock_module(quiet: bool = False):
         return None
 
 
+def _port_name_from_text(text) -> str:
+    m = re.search(r"kernel port ['\"]([^'\"]+)['\"] (?:is not bound|未绑定)",
+                  str(text or ""))
+    return m.group(1) if m else ""
+
+
 def _unverified_port_name(exc: Exception) -> str:
     try:
         from src.kernel.ports._base import PortNotBound
@@ -316,8 +322,7 @@ def _unverified_port_name(exc: Exception) -> str:
         PortNotBound = None
     if PortNotBound is not None and isinstance(exc, PortNotBound):
         return str(getattr(exc, "name", "") or "")
-    m = re.search(r"kernel port ['\"]([^'\"]+)['\"] is not bound", str(exc or ""))
-    return m.group(1) if m else ""
+    return _port_name_from_text(exc)
 
 
 def _ensure_guard_ports_bound() -> bool:
@@ -1957,48 +1962,67 @@ def _record_guard_degraded(reason: str, level: str) -> None:
 
 
 def _fail_open(reason: str, user_hint: str = "分支守卫降级运行，推送已放行（fail-open）",
-               *, reason_code: str = "guard_error") -> None:
+               *, reason_code: str = "guard_error", stage: str = "",
+               port_name: str = "") -> None:
+    structured = _structured_degraded_alert(
+        reason_code, port_name, stage=stage)
     sys.stderr.write(f"\n[branch-guard] WARNING guard=fail-open (skipped) "
-                     f"reason={reason_code} {user_hint}；如需跳过本钩子可加 --no-verify\n")
+                     f"reason={reason_code} {user_hint} [{structured}]"
+                     "；如需跳过本钩子可加 --no-verify\n")
     sys.stderr.write(f"[branch-guard] 修复指引: {HOOK_REPAIR_HINT}\n")
     _mark_guard_fail_open()
     try:
-        log.warning(f"branch guard fail-open: {reason}；修复指引: {HOOK_REPAIR_HINT}")
+        log.warning(f"branch guard fail-open: {reason} [{structured}]"
+                    f"；修复指引: {HOOK_REPAIR_HINT}")
     except Exception:
         return
 
 
-
 _STRUCTURED_REASON = {
-    REASON_CODE_DEPENDENCY_UNAVAILABLE: "port_unbound",
     REASON_CODE_SCHEMA_MISSING: "missing_schema",
     REASON_CODE_DB_UNAVAILABLE: "db_unavailable",
     REASON_CODE_LOCK_STORE_READONLY: "lock_store_readonly",
     REASON_CODE_RUNTIME_ERROR: "runtime_error",
 }
 
+_STRUCTURED_REPAIR = {
+    REASON_CODE_DEPENDENCY_UNAVAILABLE: "reinstall_worker",
+    REASON_CODE_SCHEMA_MISSING: "ensure_schema",
+    REASON_CODE_DB_UNAVAILABLE: "check_db",
+    REASON_CODE_LOCK_STORE_READONLY: "restore_lock_store",
+    REASON_CODE_RUNTIME_ERROR: "check_logs",
+}
+
+
+def _structured_reason(reason_code: str, port_name: str = "") -> str:
+    if reason_code == REASON_CODE_DEPENDENCY_UNAVAILABLE:
+        return "port_unbound" if port_name else "dependency_unavailable"
+    return _STRUCTURED_REASON.get(reason_code, reason_code or "unknown")
+
 
 def _structured_degraded_alert(reason_code: str, port_name: str = "", *,
-                               stage: str = "", repair: str = "",
-                               detail: str = "") -> str:
+                               stage: str = "", detail: str = "") -> str:
     """Issue #6013：降级/阻断场景的脱敏结构化告警单行（stderr 与日志通道复用同一文本）。
 
     字段用 ``key=value`` 单行输出：
-    - reason：故障类别（``port_unbound`` / ``missing_schema`` / ``db_unavailable`` /
-      ``lock_store_readonly`` / ``runtime_error``）；
-    - port：缺失端口名（缺表类无端口取 ``-``）；
-    - repair：可执行修复指引（已脱敏）；
+    - reason：故障类别（``port_unbound`` / ``dependency_unavailable`` /
+      ``missing_schema`` / ``db_unavailable`` / ``lock_store_readonly`` /
+      ``runtime_error``）；
+    - port：缺失端口名（无端口取 ``-``）；
+    - repair：可执行修复短值（已脱敏，不含路径与空白）；
     - detail：白名单化的附带信息（如缺表表名），不含原始异常文本。
     """
-    reason = _STRUCTURED_REASON.get(reason_code, reason_code or "unknown")
+    reason = _structured_reason(reason_code, port_name)
+    repair = _STRUCTURED_REPAIR.get(reason_code, "manual")
     return (f"reason={reason} stage={stage or '-'} port={port_name or '-'} "
-            f"repair={repair or '-'} detail={detail or '-'}")
+            f"repair={repair} detail={detail or '-'}")
 
 
 def _fail_closed(reason: str, user_hint: str,
                  *, reason_code: str = "", exc: Exception | None = None,
                  exception_type: str = "", stage: str = "",
-                 missing_tables: list[str] | None = None) -> dict:
+                 missing_tables: list[str] | None = None,
+                 port_name: str = "") -> dict:
     alert = {
         "event": BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT,
         "source": "pre_push_branch_guard",
@@ -2026,12 +2050,11 @@ def _fail_closed(reason: str, user_hint: str,
                  if alert["exception_type"] else "")
     tables_field = (f"，tables={','.join(alert['missing_tables'])}"
                     if alert.get("missing_tables") else "")
-    port_name = _unverified_port_name(exc) if exc is not None else ""
-    if not port_name:
-        m = re.search(r"kernel port ['\"]([^'\"]+)['\"] is not bound", str(reason or ""))
-        port_name = m.group(1) if m else ""
+    port_name = (port_name
+                 or (_unverified_port_name(exc) if exc is not None else "")
+                 or _port_name_from_text(reason))
     structured = _structured_degraded_alert(
-        alert["reason_code"], port_name, stage=stage, repair=repair_hint,
+        alert["reason_code"], port_name, stage=stage,
         detail=",".join(alert.get("missing_tables") or []))
     sys.stderr.write(
         f"\n[branch-guard] BLOCKED {user_hint}"
@@ -2353,23 +2376,41 @@ def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
         return False
 
 
+def _stage_structured_alerts(issues: list) -> list[str]:
+    alerts: list[str] = []
+    for issue in issues:
+        stage = str((issue or {}).get("stage") or "")
+        if not stage.endswith(":missing_schema"):
+            continue
+        alert = _structured_degraded_alert(
+            REASON_CODE_SCHEMA_MISSING, "", stage=stage.split(":")[0])
+        if alert not in alerts:
+            alerts.append(alert)
+    return alerts
+
+
 def _emit_stage_degrade_alert(repo_key: str, issues: list) -> None:
     stages = []
     for issue in issues:
         stage = str((issue or {}).get("stage") or "")
         if stage and stage not in stages:
             stages.append(stage)
-    hint = (f"分支守卫环节降级（{'/'.join(stages) or 'unknown'}），"
-            "本次推送未包含该校验")
-    missing_stage = next((s for s in stages if s.endswith(":missing_schema")), "")
-    if missing_stage:
-        hint += (" [" + _structured_degraded_alert(
-            REASON_CODE_SCHEMA_MISSING, "", stage=missing_stage.split(":")[0],
-            repair=_schema_missing_hint()) + "]")
+    release_only = bool(stages) and all(
+        s.startswith("release_lease") for s in stages)
+    tail = ("推送已完成但本地租约释放校验失败" if release_only
+            else "本次推送未包含该校验")
+    hint = f"分支守卫环节降级（{'/'.join(stages) or 'unknown'}），{tail}"
+    lines = [hint] + _stage_structured_alerts(issues)
     _safe_debug(f"branch guard degraded stages={stages} repo_key={repo_key}")
     try:
-        sys.stderr.write(f"[branch-guard] {hint}\n")
+        for line in lines:
+            sys.stderr.write(f"[branch-guard] {line}\n")
         sys.stderr.flush()
+    except Exception:
+        pass
+    try:
+        log.warning(f"branch guard degraded repo_key={repo_key} "
+                    + " | ".join(lines))
     except Exception:
         return
 
@@ -2406,6 +2447,7 @@ def hook_main(argv: list | None = None) -> int:
         try:
             rc = _hook_main(argv)
         except Exception as e:
+            failed_stages = [str((i or {}).get("stage") or "") for i in issues]
             issues.clear()
             if isinstance(e, BranchGuardStateError):
                 code = e.reason_code
@@ -2430,11 +2472,16 @@ def hook_main(argv: list | None = None) -> int:
                     user_hint = _db_unavailable_message() + "\n推送已阻断"
                 elif code == REASON_CODE_DEPENDENCY_UNAVAILABLE and port_name:
                     user_hint = _unverified_message(port_name) + "\n推送已阻断"
+                stage = "hook_fallback"
+                for failed_stage in failed_stages:
+                    if failed_stage.endswith(":missing_schema"):
+                        stage = failed_stage.split(":")[0]
+                        break
                 _fail_closed(
                     f"branch guard hook failed {e.__class__.__name__}: {e}",
                     user_hint,
                     reason_code=code, exc=e, exception_type=exc_type,
-                    stage="hook_fallback")
+                    stage=stage, port_name=port_name)
             rc = 1
     finally:
         _guard_issue_sink.reset(token)
@@ -2444,12 +2491,15 @@ def hook_main(argv: list | None = None) -> int:
             _emit_stage_degrade_alert(repo_key, list(issues))
         else:
             _stages = ", ".join(sorted({str((i or {}).get("stage") or "") for i in issues} - {""}))
+            _alerts = _stage_structured_alerts(issues)
+            _extra = (" [" + "; ".join(_alerts) + "]") if _alerts else ""
             try:
                 log.warning(f"branch guard errors aggregated (push blocked separately) "
-                            f"{repo_key}: {_stages}")
+                            f"{repo_key}: {_stages}{_extra}")
             except Exception as e:
                 sys.stderr.write(f"\n[branch-guard] WARNING guard errors aggregated "
-                                 f"{repo_key}: {_stages} ({e.__class__.__name__}: {e})\n")
+                                 f"{repo_key}: {_stages}{_extra} "
+                                 f"({e.__class__.__name__}: {e})\n")
     elif rc == 0 and outcome.get("checked") and not outcome.get("fail_open"):
         sys.stderr.write("[branch-guard] guard=passed\n")
     return rc
@@ -2555,7 +2605,8 @@ def _hook_main(argv: list | None = None) -> int:
             _fail_open(
                 "branch guard dependency missing: " + (problems or "unknown"),
                 "分支守卫依赖缺失，推送已放行（fail-open）",
-                reason_code=REASON_CODE_DEPENDENCY_UNAVAILABLE)
+                reason_code=REASON_CODE_DEPENDENCY_UNAVAILABLE,
+                stage="dependency_check")
             return 0
 
     held: list[str] = []
@@ -2596,7 +2647,8 @@ def _hook_main(argv: list | None = None) -> int:
                         reason_code=reason_code,
                         exception_type=lease.get("exception_type", ""),
                         stage="acquire",
-                        missing_tables=lease.get("missing_tables"))
+                        missing_tables=lease.get("missing_tables"),
+                        port_name=lease.get("port", ""))
                     return 1
                 _block(f"branch lease rejected {repo_key}:{pushed}: "
                        f"reason={REASON_BRANCH_LEASE_REJECTED} "
@@ -2646,7 +2698,8 @@ def _hook_main(argv: list | None = None) -> int:
                                  reason_code=verdict.get("reason_code", ""),
                                  exception_type=verdict.get("exception_type", ""),
                                  stage="check_push",
-                                 missing_tables=verdict.get("missing_tables"))
+                                 missing_tables=verdict.get("missing_tables"),
+                                 port_name=verdict.get("port", ""))
                 else:
                     _block(log_msg, verdict.get("message") or "push blocked",
                            code=verdict.get("code") or ERR_CODE_VERIFICATION_FAILED)
