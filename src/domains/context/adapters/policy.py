@@ -240,10 +240,12 @@ class RepoPolicy:
             return Visibility.PRIV in self.readable_visibilities(envelope)
         return True
 
-    def allows_write(self, envelope: Envelope, op: WriteOp, scope: str) -> bool:
+    def allows_upload(self, envelope: Envelope, scope: str) -> bool:
         if not scope.startswith("repo:"):
             return False
         repo_key = repo_key_from_scope(scope)
+        if not repo_key:
+            return False
         if envelope.principal.startswith("service:"):
             return envelope.principal.split(":", 1)[1] in self.allow_services
         uid, session_key, is_agent = _principal_parts(envelope.principal)
@@ -251,7 +253,26 @@ class RepoPolicy:
             if not session_key:
                 return False
             if self._cached(("session_bound", session_key, repo_key), lambda: same_repo_key(self._session_repo(session_key), repo_key)):
-                return op in (WriteOp.STAGE, WriteOp.PUBLISH)
+                return True
+            return bool(self._cached(("cap", "agent", uid, session_key, "write", repo_key), lambda: self._capability(uid, session_key, True, "repo.context.write", repo_key)))
+        if session_key and not self._cached(("session_bound", session_key, repo_key), lambda: same_repo_key(self._session_repo(session_key), repo_key)):
+            return False
+        return bool(self._repo_writable(uid, repo_key))
+
+    def allows_write(self, envelope: Envelope, op: WriteOp, scope: str) -> bool:
+        if not scope.startswith("repo:"):
+            return False
+        repo_key = repo_key_from_scope(scope)
+        if envelope.principal.startswith("service:"):
+            return envelope.principal.split(":", 1)[1] in self.allow_services
+        if op in (WriteOp.STAGE, WriteOp.PUBLISH):
+            return False
+        uid, session_key, is_agent = _principal_parts(envelope.principal)
+        if is_agent:
+            if not session_key:
+                return False
+            if self._cached(("session_bound", session_key, repo_key), lambda: same_repo_key(self._session_repo(session_key), repo_key)):
+                return False
             return bool(self._cached(("cap", "agent", uid, session_key, "write", repo_key), lambda: self._capability(uid, session_key, True, "repo.context.write", repo_key)))
         if session_key and not self._cached(("session_bound", session_key, repo_key), lambda: same_repo_key(self._session_repo(session_key), repo_key)):
             return False

@@ -83,7 +83,7 @@
 
 | 入参 | 查询参数：`scope`、`unit_key`、`role`、`version?`、`purpose?`、`clearance?` |
 | 出参 | `{version, items: [{claim: {id, state, evidence}, citations: [{id, source_ref, source_hash, verified}]}]}` |
-| 返回 | 200；404 `CONTEXT_NOT_FOUND` |
+| 返回 | 200；404 `CONTEXT_NOT_FOUND`（未知 unit/role 或不可读）；可读但无 claim 时返回 200 且 `items=[]` |
 
 ## GET /api/context/materialize — 物化制品字节（operation_id=context_materialize）
 
@@ -103,7 +103,7 @@
 
 ## POST /api/context/stage — 暂存内容寻址字节（operation_id=context_stage）
 
-> scope：dual
+> scope：dual；ACI-P protocol primitive，仅引擎或持协议凭据的 producer 可调用；普通用户 / API Key / agent 会话调用返回 403 `CONTEXT_DENIED`。
 
 | 入参 | `{scope, content, encoding?（text/base64，默认 text）, purpose?, clearance?}` |
 | 出参 | `{content_hash, scope, principal, duplicate}` |
@@ -123,7 +123,7 @@
 
 ## POST /api/context/publish — 发布清单（版本化写出口，operation_id=context_publish）
 
-> scope：dual；需要 `repo.context.write`。
+> scope：dual；ACI-P protocol primitive，仅引擎或持协议凭据的 producer 可直接调用完整清单；普通用户 / API Key / agent 会话调用返回 403 `CONTEXT_DENIED`，人工写入走 `upload`。
 
 | 入参 | `{scope, base?, idem_key, content_hash, manifest, purpose?, clearance?}`；`manifest` 为完整清单对象，`content_hash` 必须等于该清单的规范内容哈希 |
 | 出参 | `{outcome, version, detail}` |
@@ -135,7 +135,7 @@
 
 ## POST /api/context/retire — 退役上下文单元（operation_id=context_retire）
 
-> scope：dual
+> scope：dual；需要 `repo.context.write`；不能退休由已注册 ContextKind 拥有的 unit namespace（非协议服务主体返回 403 `CONTEXT_DENIED`）。
 
 | 入参 | `{scope, base?, idem_key, unit_key, purpose?, clearance?}` |
 | 出参 | `{outcome, version, detail}` |

@@ -434,32 +434,38 @@ def _run_checks() -> dict:
     )
     _assert(status == 403, "non-member upload must be 403")
 
-    status, staged = _call("POST", "/api/context/stage", body={"scope": SCOPE, "content": "staged content", "clearance": "team"})
-    _assert(status == 200, "stage failed")
-    state = _call("POST", "/api/context/resolve", body={"scope": SCOPE, "clearance": "team"})[1]
-    next_version = state["current_version"] + 1
-    manifest = {
-        "version": next_version, "scope": SCOPE, "ceiling": "org",
-        "artifacts": [{"unit_key": "doc:staged", "role": "source", "visibility": "team",
-                       "status": "active", "content_hash": staged["content_hash"]}],
-        "claims": [], "citations": [], "edges": [],
-    }
-    manifest_digest = hashlib.sha256(json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
-    status, publish = _call(
+    status, stage_denied = _call("POST", "/api/context/stage", body={"scope": SCOPE, "content": "staged content", "clearance": "team"})
+    _assert(status == 403, "stage must be denied for ordinary callers")
+    status, publish_denied = _call(
         "POST", "/api/context/publish",
-        body={"scope": SCOPE, "base": state["current_version"], "idem_key": "pub-staged-1",
-              "content_hash": manifest_digest, "manifest": manifest, "clearance": "team"},
+        body={"scope": SCOPE, "base": None, "idem_key": "pub-denied-1",
+              "content_hash": "not-the-hash",
+              "manifest": {"version": 0, "scope": SCOPE, "ceiling": "org",
+                           "artifacts": [], "claims": [], "citations": [], "edges": []},
+              "clearance": "team"},
     )
-    _assert(status == 200 and publish.get("outcome") == "ok", "publish staged failed")
-    status, stale = _call(
-        "POST", "/api/context/publish",
-        body={"scope": SCOPE, "base": 0, "idem_key": "stale-1",
-              "content_hash": manifest_digest, "manifest": manifest, "clearance": "team"},
+    _assert(status == 403, "publish must be denied for ordinary callers")
+    status, cite_missing = _call(
+        "GET",
+        f"/api/context/cite?scope={SCOPE}&unit_key=does:notexist&role=source&version={version}&clearance=team",
     )
-    _assert(status == 409 and stale.get("detail", {}).get("outcome") == "conflict", "stale base must conflict")
+    _assert(status == 404, "cite missing artifact must be 404")
+    status, retire_owned = _call(
+        "POST", "/api/context/retire",
+        body={"scope": SCOPE, "base": None, "idem_key": "retire-owned-1",
+              "unit_key": "issue:88", "clearance": "team"},
+    )
+    _assert(status == 403, "retire of kind-owned unit must be denied")
+    status, staged_upload = _call(
+        "POST", "/api/context/upload",
+        body={"scope": SCOPE, "unit_key": "doc:staged", "title": "staged",
+              "content": "staged content", "visibility": "team",
+              "idem_key": "upload-staged-1", "clearance": "team"},
+    )
+    _assert(status == 200 and staged_upload.get("outcome") == "ok", "upload doc:staged failed")
     status, retired = _call(
         "POST", "/api/context/retire",
-        body={"scope": SCOPE, "base": publish["version"], "idem_key": "retire-1",
+        body={"scope": SCOPE, "base": staged_upload["version"], "idem_key": "retire-1",
               "unit_key": "doc:staged", "clearance": "team"},
     )
     _assert(status == 200 and retired.get("outcome") == "ok", "retire failed")

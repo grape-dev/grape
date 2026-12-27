@@ -239,17 +239,59 @@ class DbContextStore:
             c.close()
 
     def set_ceiling(self, scope: str, ceiling: Visibility) -> bool:
+        return self.set_ceiling_checked(scope, ceiling) == "ok"
+
+    def set_ceiling_checked(self, scope: str, ceiling: Visibility) -> str:
         now = _now()
         with self.lock:
             c = self._cursor()
             try:
                 c.execute(
-                    "UPDATE t_context_scope SET ceiling=?, updated_at=? WHERE scope=?",
-                    (ceiling.value, now, scope),
+                    "SELECT current_version, ceiling FROM t_context_scope WHERE scope=?",
+                    (scope,),
                 )
-                changed = int(getattr(c, "rowcount", 0) or 0) > 0
-                self.db.commit()
-                return changed
+                row = c.fetchone()
+                if not row:
+                    self.db.rollback()
+                    return "missing"
+                current = int(row[0]) if row[0] is not None else None
+                previous = str(row[1] or "")
+                disallowed = [
+                    visibility.value
+                    for visibility in Visibility
+                    if VISIBILITY_ORDER[visibility] > VISIBILITY_ORDER[ceiling]
+                ]
+                if current is not None and disallowed:
+                    marks = ",".join("?" for _ in disallowed)
+                    c.execute(
+                        "SELECT 1 FROM t_context_artifact "
+                        f"WHERE scope=? AND version=? AND visibility IN ({marks}) LIMIT 1",
+                        (scope, current, *disallowed),
+                    )
+                    if c.fetchone() is not None:
+                        self.db.rollback()
+                        return "invalid"
+                lexpected = -1 if current is None else current
+                c.execute(
+                    "UPDATE t_context_scope SET ceiling=?, updated_at=? "
+                    "WHERE scope=? AND COALESCE(current_version,-1)=? AND ceiling=?",
+                    (ceiling.value, now, scope, lexpected, previous),
+                )
+                if int(getattr(c, "rowcount", 0) or 0) == 1:
+                    self.db.commit()
+                    return "ok"
+                c.execute(
+                    "SELECT current_version, ceiling FROM t_context_scope WHERE scope=?",
+                    (scope,),
+                )
+                latest = c.fetchone()
+                self.db.rollback()
+                if not latest:
+                    return "missing"
+                latest_current = int(latest[0]) if latest[0] is not None else None
+                if latest_current == current and str(latest[1] or "") == ceiling.value:
+                    return "ok"
+                return "conflict"
             finally:
                 c.close()
 
@@ -1169,8 +1211,9 @@ class DbContextStore:
                 lexpected = -1 if expected_current is None else int(expected_current)
                 c.execute(
                     "UPDATE t_context_scope SET current_version=?, next_version=?, updated_at=? "
-                    "WHERE scope=? AND COALESCE(current_version,-1)=?",
-                    (manifest.version, manifest.version + 1, now, scope, lexpected),
+                    "WHERE scope=? AND COALESCE(current_version,-1)=? AND ceiling=?",
+                    (manifest.version, manifest.version + 1, now, scope, lexpected,
+                     manifest.ceiling.value),
                 )
                 if int(getattr(c, "rowcount", 0) or 0) != 1:
                     self.db.rollback()
