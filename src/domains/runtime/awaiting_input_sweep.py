@@ -8,9 +8,11 @@ from src.domains.runtime.awaiting_input import (
     AWAITING_INPUT_STATUS,
     AWAITING_INPUT_WARN_HOURS,
     has_live_task,
+    has_live_tasks_bulk,
     issue_event_ref,
     native_issue_key,
     read_state,
+    read_states_bulk,
 )
 from src.kernel.config import log
 from src.kernel.owner_db import db_pair
@@ -118,19 +120,25 @@ def sweep_once(limit: int = 500) -> dict:
         log.warning(f"[awaiting-input] sweep scan failed: {e}")
         return stats
     auto = _auto_advance_enabled()
+    pairs = [(str(r[0] or "").strip(), native_issue_key(r[1])) for r in rows]
+    states = read_states_bulk(pairs)
+    live_map = has_live_tasks_bulk(pairs)
     for repo_key, issue_number, row_uid, _updated_at, assignee, created_by in rows:
         repo_key = str(repo_key or "").strip()
         num = native_issue_key(issue_number)
         if not num:
             continue
         stats["scanned"] += 1
-        state = read_state(repo_key, num)
+        state = states.get((repo_key, num)) or read_state(repo_key, num)
         if state.get("status") != AWAITING_INPUT_STATUS:
             continue
         age = state.get("age_hours")
         if age is None:
             continue
-        if _has_live_task(repo_key, num):
+        live = live_map.get((repo_key, num))
+        if live is None:
+            live = _has_live_task(repo_key, num)
+        if live:
             stats["skipped_live"] += 1
             continue
         episode = state.get("episode") or "legacy"

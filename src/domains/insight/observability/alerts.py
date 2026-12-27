@@ -706,13 +706,13 @@ def _default_repo_dims() -> dict[str, float]:
             "_mut1_tot": 0.0, "_mut1_bad": 0.0}
 
 
-def _repo_metrics() -> Dict[str, Dict[str, float]]:
+def _repo_metrics_state() -> tuple[Dict[str, Dict[str, float]], bool, Dict[str, bool]]:
     from src.kernel.owner_db import db_pair
     from src.kernel.config import (get_stuck_threshold_minutes,
                                    get_task_no_progress_threshold_minutes)
     db, db_lock = db_pair("insight")
     now = _now()
-    _repo_metric_sources_ok.clear()
+    sources_ok: Dict[str, bool] = {}
     stuck_bound = _iso(now - timedelta(minutes=get_stuck_threshold_minutes()))
     progress_bound = _iso(now - timedelta(minutes=get_task_no_progress_threshold_minutes()))
     fail_cutoff = _iso(now - timedelta(seconds=FAILURE_WINDOW_SEC))
@@ -720,8 +720,7 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
     mut1_cutoff = _iso(now - timedelta(seconds=2 * MUTATION_WINDOW_SEC))
     model_config_cutoff = _iso(now - timedelta(seconds=MODEL_CONFIG_ALERT_WINDOW_SEC))
 
-    global _repo_metrics_ok
-    _repo_metrics_ok = True
+    ok = True
 
     def _row(m: Dict[str, float]) -> Dict[str, float]:
         return m
@@ -745,7 +744,7 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
                     m["task_waiting_claim"] = (m.get("task_waiting_claim", 0.0)
                                                + float(n or 0))
         except Exception as _e:
-            _repo_metrics_ok = False
+            ok = False
             log.warning(f"obs waiting-claim metric skipped: {_e}")
         for repo_key, status, n in _rt_alerts.alerts_task_terminal(fail_cutoff):
             m = out.setdefault(repo_key, _default_repo_dims())
@@ -766,7 +765,7 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
                 m = out.setdefault(repo_key, _default_repo_dims())
                 m["completed_no_handoff"] = m.get("completed_no_handoff", 0.0) + float(n or 0)
         except Exception as cz:
-            _repo_metrics_ok = False
+            ok = False
             log.warning(f"obs repo metric completed_no_handoff failed: {cz}")
         try:
             from src.domains.insight.observability import webhook_rejects as _wr
@@ -777,7 +776,7 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
                 m = out.setdefault(repo_key, _default_repo_dims())
                 m["webhook_token_mismatch"] = float(_n or 0)
         except Exception as _e:
-            _repo_metrics_ok = False
+            ok = False
             log.warning(f"obs webhook reject metrics skipped: {_e}")
         try:
             _sb_cutoff = _iso(now - timedelta(seconds=SANDBOX_SETUP_WINDOW_SEC))
@@ -790,7 +789,7 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
                 m["sandbox_setup_retry_exhausted"] = (m.get("sandbox_setup_retry_exhausted", 0.0)
                                                       + float(_exh or 0))
         except Exception as _e:
-            _repo_metrics_ok = False
+            ok = False
             log.warning(f"obs sandbox setup metrics skipped: {_e}")
         try:
             _sr_cutoff = _iso(now - timedelta(seconds=SANDBOX_SETUP_WINDOW_SEC))
@@ -800,7 +799,7 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
                 m["sandbox_resource_requeued"] = (
                     m.get("sandbox_resource_requeued", 0.0) + float(_rq or 0))
         except Exception as _e:
-            _repo_metrics_ok = False
+            ok = False
             log.warning(f"obs sandbox resource metrics skipped: {_e}")
         try:
             _ci_cutoff = _iso(now - timedelta(seconds=SANDBOX_SETUP_WINDOW_SEC))
@@ -810,7 +809,7 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
                 m["sandbox_capacity_inconsistent"] = (
                     m.get("sandbox_capacity_inconsistent", 0.0) + float(_n or 0))
         except Exception as _e:
-            _repo_metrics_ok = False
+            ok = False
             log.warning(f"obs sandbox capacity inconsistent metrics skipped: {_e}")
         for repo_key, status, n0, n1 in _rt_alerts.alerts_task_mutation(mut0_cutoff, mut1_cutoff):
             m = out.setdefault(repo_key, _default_repo_dims())
@@ -821,7 +820,7 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
                 m["_mut0_bad"] += float(n0 or 0)
                 m["_mut1_bad"] += float(n1 or 0)
     except Exception as e:
-        _repo_metrics_ok = False
+        ok = False
         log.warning(f"obs repo metrics failed: {e}")
     try:
         _serial_metrics = _rt_alerts.serial_pr_block_metrics()
@@ -876,15 +875,15 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
                 _m.setdefault("serial_pr_max_age_hours", 0.0)
                 _m.setdefault("_serial_pr_detail", [])
         else:
-            _repo_metrics_ok = False
+            ok = False
     except Exception as _e:
-        _repo_metrics_ok = False
+        ok = False
         log.warning(f"obs serial pr block metric skipped: {_e}")
     try:
         _aw_stale = _rt_alerts.alerts_issue_awaiting_input_stale()
         if _aw_stale is not None:
             for _metric in _REPO_DIM_METRICS:
-                _repo_metric_sources_ok[_metric] = True
+                sources_ok[_metric] = True
             for _rk, _aw in _aw_stale.items():
                 m = out.setdefault(_rk, _default_repo_dims())
                 m["issue_awaiting_input_stale_24h"] = float(_aw.get("over_warn") or 0)
@@ -905,6 +904,16 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
             m.pop("task_success_rate_mutation", None)
     for _m in out.values():
         _m.setdefault("completed_no_handoff", 0.0)
+    return out, ok, sources_ok
+
+
+def _repo_metrics() -> Dict[str, Dict[str, float]]:
+    """采集仓库维度指标（保留模块级状态镜像以兼容既有调用方与测试）。"""
+    global _repo_metrics_ok
+    out, ok, sources_ok = _repo_metrics_state()
+    _repo_metrics_ok = ok
+    _repo_metric_sources_ok.clear()
+    _repo_metric_sources_ok.update(sources_ok)
     return out
 
 
@@ -1650,7 +1659,7 @@ def count_firing_alert_events(ids: tuple[int, ...]) -> int:
 
 
 def evaluate_rules() -> Dict[str, Any]:
-    global _joint_fallback_last_hour
+    global _joint_fallback_last_hour, _repo_metrics_ok
     from src.kernel.owner_db import db_pair
     db, db_lock = db_pair("insight")
     now = _now()
@@ -1666,7 +1675,10 @@ def evaluate_rules() -> Dict[str, Any]:
         log.warning(f"obs evaluate: load rules failed: {e}")
         return {"fired": 0, "resolved": 0, "evaluated": 0, "skipped": 0}
 
-    repo_m = _repo_metrics()
+    repo_m, _repo_ok, _repo_src_ok = _repo_metrics_state()
+    _repo_metrics_ok = _repo_ok
+    _repo_metric_sources_ok.clear()
+    _repo_metric_sources_ok.update(_repo_src_ok)
     plat_m = _platform_metrics()
     plat_dims = _platform_dim_metrics()
 
@@ -1726,7 +1738,7 @@ def evaluate_rules() -> Dict[str, Any]:
                     _pending.pop(key, None)
                     open_ev = _open_event(c, rule_id, dim_key, _open_cache)
                     if (open_ev is not None and r.get("level") != "platform"
-                            and _repo_metrics_ok):
+                            and _repo_ok):
                         _resolve_open_event(c, rule_id, dim_key, open_ev["id"], now_iso,
                                             _open_cache, _open_by_rule)
                         resolved += 1
@@ -1777,7 +1789,7 @@ def evaluate_rules() -> Dict[str, Any]:
                 else:
                     _pending.pop(key, None)
                     open_ev = _open_event(c, rule_id, dim_key, _open_cache)
-                    if open_ev is not None and (r.get("level") == "platform" or _repo_metrics_ok):
+                    if open_ev is not None and (r.get("level") == "platform" or _repo_ok):
                         _resolve_open_event(c, rule_id, dim_key, open_ev["id"], now_iso,
                                             _open_cache, _open_by_rule)
                         resolved += 1
@@ -1797,7 +1809,7 @@ def evaluate_rules() -> Dict[str, Any]:
                     resolved += 1
 
             if (r.get("level") != "platform" and metric in _SILENCE_RESOLVE_USER_METRICS
-                    and _repo_metrics_ok):
+                    and _repo_ok):
                 for _odim, _oev in list(_open_by_rule.get(rule_id, {}).items()):
                     if _odim in _evaluated_dim_keys:
                         continue
@@ -1806,7 +1818,7 @@ def evaluate_rules() -> Dict[str, Any]:
                     resolved += 1
 
             if (r.get("level") != "platform" and metric in _REPO_DIM_METRICS
-                    and _repo_metric_sources_ok.get(metric)):
+                    and _repo_src_ok.get(metric)):
                 for _odim, _oev in list(_open_by_rule.get(rule_id, {}).items()):
                     if _odim in _evaluated_dim_keys:
                         continue

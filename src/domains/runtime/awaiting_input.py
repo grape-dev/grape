@@ -142,6 +142,150 @@ def read_state(repo_key: str, issue_number) -> dict:
     return out
 
 
+def read_states_bulk(pairs) -> dict:
+    """批量读取多组 ``(repo_key, issue_number)`` 的 awaiting_input 状态。"""
+    requested = []
+    seen = set()
+    for repo_key, issue_number in pairs or []:
+        repo = str(repo_key or "").strip()
+        num = native_issue_key(issue_number)
+        key = (repo, num)
+        if not repo or not num or key in seen:
+            continue
+        seen.add(key)
+        requested.append((repo, num, issue_event_ref(issue_number)))
+    result = {key: {"status": "", "since": "", "age_hours": None,
+                    "pending_question": True, "episode": "", "user_id": "",
+                    "read_failed": False} for key in seen}
+    if not requested:
+        return result
+    by_repo: dict = {}
+    for repo, num, ref in requested:
+        by_repo.setdefault(repo, []).append((num, ref))
+    try:
+        db, db_lock = db_pair("runtime")
+        with db_lock:
+            c = db.cursor()
+            leave_ph = ",".join("?" for _ in LEAVE_EVENT_TYPES)
+            for repo, items in by_repo.items():
+                nums = [num for num, _ref in items]
+                refs = [ref for _num, ref in items]
+                num_ph = ",".join("?" for _ in nums)
+                ref_ph = ",".join("?" for _ in refs)
+                c.execute(
+                    f"SELECT issue_number, status, updated_at, user_id FROM issue "
+                    f"WHERE repo_key=? AND issue_number IN ({num_ph}) ORDER BY id ASC",
+                    (repo,) + tuple(nums))
+                issue_rows = {}
+                for r in (c.fetchall() or []):
+                    issue_rows[str(r[0] or "").strip()] = (
+                        (r[1] or "").strip(), (r[2] or "").strip(),
+                        str(r[3] or ""))
+                c.execute(
+                    f"SELECT issue_id, seq, created_at, payload FROM events "
+                    f"WHERE repo_key=? AND event_type=? AND issue_id IN ({ref_ph}) "
+                    f"ORDER BY seq ASC",
+                    (repo, DECLARATION_EVENT_TYPE) + tuple(refs))
+                decl_latest = {}
+                for r in (c.fetchall() or []):
+                    decl_latest[str(r[0] or "").strip()] = r
+                c.execute(
+                    f"SELECT issue_id, seq FROM events WHERE repo_key=? "
+                    f"AND event_type IN ({leave_ph}) AND issue_id IN ({ref_ph}) "
+                    f"ORDER BY seq ASC",
+                    (repo,) + tuple(LEAVE_EVENT_TYPES) + tuple(refs))
+                leave_latest = {}
+                for r in (c.fetchall() or []):
+                    k = str(r[0] or "").strip()
+                    seq = int(r[1] or 0)
+                    if seq > leave_latest.get(k, 0):
+                        leave_latest[k] = seq
+                c.execute(
+                    f"SELECT issue_id, result FROM events WHERE repo_key=? "
+                    f"AND issue_id IN ({ref_ph}) AND result IS NOT NULL "
+                    f"AND result != '' ORDER BY seq ASC",
+                    (repo,) + tuple(refs))
+                legacy_latest = {}
+                for r in (c.fetchall() or []):
+                    legacy_latest[str(r[0] or "").strip()] = r[1]
+                for num, ref in items:
+                    out = result[(repo, num)]
+                    irow = issue_rows.get(str(num))
+                    since_raw = ""
+                    if irow:
+                        out["status"], since_raw, out["user_id"] = irow
+                    ev = decl_latest.get(ref)
+                    has_declaration = ev is not None
+                    episode = 0
+                    if ev is not None:
+                        decl_seq = int(ev[1] or 0)
+                        if leave_latest.get(ref, 0) > decl_seq:
+                            ev = None
+                        else:
+                            episode = decl_seq
+                    if ev is not None:
+                        since_raw = (ev[2] or "").strip() or since_raw
+                        try:
+                            body = json.loads(ev[3] or "{}")
+                        except Exception:  # noqa: BLE001
+                            body = {}
+                        if isinstance(body, dict) and isinstance(
+                                body.get("pending_question"), bool):
+                            out["pending_question"] = body["pending_question"]
+                    elif not has_declaration:
+                        legacy = legacy_latest.get(ref)
+                        if legacy is not None and str(legacy).strip():
+                            out["pending_question"] = classify_pending_question(legacy)
+                    out["episode"] = str(episode) if episode else ""
+                    out["since"] = since_raw
+                    ts = parse_ts(since_raw)
+                    if ts is not None:
+                        out["age_hours"] = round(
+                            max(0.0, (datetime.now(timezone.utc) - ts).total_seconds() / 3600), 2)
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"[awaiting-input] bulk read state failed: {e}")
+        for key in result:
+            result[key]["read_failed"] = True
+        return result
+    return result
+
+
+def has_live_tasks_bulk(pairs) -> dict:
+    """批量探测多组 ``(repo_key, issue_number)`` 是否存在活跃任务。"""
+    from src.kernel.task_states import ACTIVE_TASK_STATUSES
+    result: dict = {}
+    by_repo: dict = {}
+    for repo_key, issue_number in pairs or []:
+        repo = str(repo_key or "").strip()
+        num = native_issue_key(issue_number)
+        ref = issue_event_ref(issue_number)
+        if not repo or not num:
+            continue
+        result[(repo, num)] = False
+        by_repo.setdefault(repo, set()).add(ref)
+    if not result:
+        return result
+    placeholders = ",".join("?" for _ in ACTIVE_TASK_STATUSES)
+    try:
+        db, db_lock = db_pair("runtime")
+        with db_lock:
+            c = db.cursor()
+            for repo, refs in by_repo.items():
+                ref_ph = ",".join("?" for _ in refs)
+                c.execute(
+                    f"SELECT DISTINCT issue_id FROM agent_tasks WHERE repo_key=? "
+                    f"AND status IN ({placeholders}) AND issue_id IN ({ref_ph})",
+                    (repo,) + tuple(ACTIVE_TASK_STATUSES) + tuple(sorted(refs)))
+                live = {str(r[0] or "").strip() for r in (c.fetchall() or [])}
+                for key in result:
+                    if key[0] == repo and issue_event_ref(key[1]) in live:
+                        result[key] = True
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"[awaiting-input] bulk live task probe failed: {e}")
+        return {key: True for key in result}
+    return result
+
+
 def has_live_task(repo_key: str, issue_number) -> bool:
     from src.kernel.task_states import ACTIVE_TASK_STATUSES
     num = native_issue_key(issue_number)

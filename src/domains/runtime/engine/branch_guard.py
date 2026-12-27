@@ -963,6 +963,38 @@ def _warn_sha_unavailable(repo: str, missing: list, target: str,
         f"descendant={str(descendant)[:12]}")
 
 
+def _ensure_sha_objects_available(ancestor: str, descendant: str, repo_dir: str,
+                                  *, repo_key: str = "", target: str = "",
+                                  token: str = "") -> bool:
+    """对象库缺失时探测 token 并补拉缺失提交；不可用时告警并返回 False。"""
+    if not _worktree_available(repo_dir):
+        log.warning(
+            f"branch guard guard_worktree_unavailable "
+            f"repo={repo_key or repo_dir or '-'} path={repo_dir or '-'}")
+        return False
+    missing = [s for s in (str(ancestor), str(descendant))
+               if not _object_present(s, repo_dir)]
+    if missing:
+        _token = str(token or "")
+        if not _token and repo_key:
+            try:
+                from src.domains.mgmt.public import workflow_probe_token
+                _token = workflow_probe_token(repo_key) or ""
+            except Exception as _e:
+                log.debug(
+                    f"branch guard token probe unavailable "
+                    f"repo={repo_key}: {type(_e).__name__}: {_e}")
+                _token = ""
+        _fetch_missing_commit(missing[0], repo_dir, target,
+                              token=_token, repo_key=repo_key)
+        missing = [s for s in missing if not _object_present(s, repo_dir)]
+    if missing:
+        _warn_sha_unavailable(repo_key or repo_dir, missing, target,
+                              str(ancestor), str(descendant), repo_dir)
+        return False
+    return True
+
+
 def _ancestor_relation(ancestor: str, descendant: str, repo_dir: str = "",
                        *, repo_key: str = "", target: str = "",
                        token: str = "") -> bool | None:
@@ -979,30 +1011,9 @@ def _ancestor_relation(ancestor: str, descendant: str, repo_dir: str = "",
     if not ancestor or not descendant:
         return None
     if _sha_precheck_enabled():
-        if not _worktree_available(repo_dir):
-            log.warning(
-                f"branch guard guard_worktree_unavailable "
-                f"repo={repo_key or repo_dir or '-'} path={repo_dir or '-'}")
-            return None
-        missing = [s for s in (str(ancestor), str(descendant))
-                   if not _object_present(s, repo_dir)]
-        if missing:
-            _token = str(token or "")
-            if not _token and repo_key:
-                try:
-                    from src.domains.mgmt.public import workflow_probe_token
-                    _token = workflow_probe_token(repo_key) or ""
-                except Exception as _e:
-                    log.debug(
-                        f"branch guard token probe unavailable "
-                        f"repo={repo_key}: {type(_e).__name__}: {_e}")
-                    _token = ""
-            _fetch_missing_commit(missing[0], repo_dir, target,
-                                  token=_token, repo_key=repo_key)
-            missing = [s for s in missing if not _object_present(s, repo_dir)]
-        if missing:
-            _warn_sha_unavailable(repo_key or repo_dir, missing, target,
-                                  str(ancestor), str(descendant), repo_dir)
+        if not _ensure_sha_objects_available(
+                ancestor, descendant, repo_dir, repo_key=repo_key,
+                target=target, token=token):
             return None
     elif not repo_dir:
         return None

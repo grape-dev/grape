@@ -7666,7 +7666,8 @@ def alerts_issue_awaiting_input_stale(warn_hours=None, sla_hours=None,
     from src.domains.runtime.awaiting_input import (
         AWAITING_INPUT_SLA_HOURS,
         AWAITING_INPUT_WARN_HOURS,
-        read_state,
+        native_issue_key,
+        read_states_bulk,
     )
     warn_h = (AWAITING_INPUT_WARN_HOURS if warn_hours is None
               else float(warn_hours))
@@ -7676,13 +7677,15 @@ def alerts_issue_awaiting_input_stale(warn_hours=None, sla_hours=None,
     except Exception as e:  # noqa: BLE001
         log.warning(f"alerts_issue_awaiting_input_stale scan failed: {e}")
         return None
+    pairs = [(str(r[0] or "").strip(), str(r[1] or "").strip()) for r in rows]
+    states = read_states_bulk(pairs)
     out: dict = {}
     for repo_key, issue_number, _user_id, _updated_at, _assignee, _created_by in rows:
         repo = str(repo_key or "").strip()
         num = str(issue_number or "").strip()
         if not repo or not num:
             continue
-        st = read_state(repo, num)
+        st = states.get((repo, native_issue_key(num))) or {}
         if st.get("read_failed"):
             return None
         age_h = st.get("age_hours")

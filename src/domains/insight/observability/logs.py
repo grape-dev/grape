@@ -379,7 +379,11 @@ def backfill_from_worker_files(since: str, until: str = "") -> Dict[str, Any]:
     worker_dir = os.path.join(_worker_log_dir(), "workers")
     files = sorted(glob.glob(os.path.join(worker_dir, "*.log")))
     records: List[Dict[str, Any]] = []
+    skipped_json = 0
+    skipped_time = 0
     for path in files:
+        file_skipped = {"json": 0, "time": 0}
+        file_sample: Dict[str, str] = {}
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as fh:
                 for raw in fh:
@@ -388,16 +392,31 @@ def backfill_from_worker_files(since: str, until: str = "") -> Dict[str, Any]:
                         continue
                     try:
                         entry = json.loads(raw)
-                    except Exception:
+                    except Exception as e:
+                        skipped_json += 1
+                        file_skipped["json"] += 1
+                        file_sample.setdefault(
+                            "json", f"{type(e).__name__}: {e}")
                         continue
                     if not isinstance(entry, dict):
+                        skipped_json += 1
+                        file_skipped["json"] += 1
+                        file_sample.setdefault(
+                            "json", f"non-dict payload {type(entry).__name__}")
                         continue
                     ts = str(entry.get("ts") or "").strip()
                     if not ts:
+                        skipped_time += 1
+                        file_skipped["time"] += 1
+                        file_sample.setdefault("time", "missing ts field")
                         continue
                     try:
                         ts_dt = parse_event_time(ts)
-                    except Exception:
+                    except Exception as e:
+                        skipped_time += 1
+                        file_skipped["time"] += 1
+                        file_sample.setdefault(
+                            "time", f"{type(e).__name__}: {e}")
                         continue
                     if ts_dt < since_dt or ts_dt > until_dt:
                         continue
@@ -417,7 +436,13 @@ def backfill_from_worker_files(since: str, until: str = "") -> Dict[str, Any]:
                         "runtime_id": entry.get("runtime_id") or 0,
                     })
         except Exception as e:
-            log.warning(f"obs_log backfill read failed ({os.path.basename(path)}): {e}")
+            log.warning(f"obs_log_backfill read failed ({os.path.basename(path)}): {e}")
+        for _kind in ("json", "time"):
+            _n = file_skipped[_kind]
+            if _n:
+                log.warning(
+                    f"obs_log_backfill skipped {_n} {_kind} line(s) in "
+                    f"{os.path.basename(path)}: {file_sample.get(_kind, '')[:200]}")
 
     result = ingest_result(records)
     stored = int(result.get("stored") or 0)
@@ -432,6 +457,8 @@ def backfill_from_worker_files(since: str, until: str = "") -> Dict[str, Any]:
         "ingested": stored,
         "inserted": stored,
         "stored": stored,
+        "skipped_json": skipped_json,
+        "skipped_time": skipped_time,
         "failed": int(result.get("failed") or 0),
         "error": str(result.get("error") or ""),
     }
