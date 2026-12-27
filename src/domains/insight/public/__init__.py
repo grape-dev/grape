@@ -855,7 +855,14 @@ def verify_runtime_credential_tombstone_scope_columns(conn=None) -> None:
     _impl(conn)
 
 
+def count_firing_alert_events(ids) -> int:
+    """Still-firing alert event count among ids (migration post_check)."""
+    from src.domains.insight.observability import alerts as _impl
+    return _impl.count_firing_alert_events(ids)
+
+
 __all__ += ["list_alert_rules", "set_alert_rule_policy", "alert_severities",
+            "count_firing_alert_events",
             "alert_aggregate_modes", "obs_loop_snapshot", "obs_silent_targets",
             "unified_events", "metric_series", "metric_resolutions", "all_metrics",
             "metric_rollup_status",
