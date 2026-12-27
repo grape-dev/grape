@@ -799,7 +799,8 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
             e.reason_code, "guard_state_unavailable", _msg,
             exception_type=e.exception_type, degraded=bool(
                 e.reason_code == REASON_CODE_LOCK_STORE_READONLY))
-        res.update({"lock_key": key, "holder": holder or _lock._holder})
+        res.update({"lock_key": key, "holder": holder or _lock._holder,
+                    "port": _unverified_port_name(e)})
         if _tables:
             res["missing_tables"] = _tables
         _audit_guard_blocked(e.reason_code, str(e), e.exception_type, stage="acquire",
@@ -925,6 +926,7 @@ def _check_state_unavailable(exc: BranchGuardStateError, repo_key: str,
         degraded=bool(exc.reason_code == REASON_CODE_LOCK_STORE_READONLY),
         code=ERR_CODE_VERIFICATION_FAILED,
         fault_class=FAULT_CLASS_INFRA)
+    verdict["port"] = _unverified_port_name(exc)
     if tables:
         verdict["missing_tables"] = tables
     return verdict
@@ -2565,6 +2567,8 @@ def _hook_main(argv: list | None = None) -> int:
         _set_current_guard_branch(refs[0][0] if refs else "")
         problems = ", ".join(deps.get("problems") or [])
         missing_modules = list(deps.get("missing_modules") or [])
+        missing_ports = list(deps.get("missing_ports") or [])
+        port_name = missing_ports[0] if missing_ports else ""
         baseline_refs = [p for p, _l, _r in refs
                          if _classify_branch_strength(p) == "baseline"]
         if baseline_refs:
@@ -2576,7 +2580,8 @@ def _hook_main(argv: list | None = None) -> int:
                 f"({', '.join(baseline_refs)})，为避免绕过基线保护保持阻断；"
                 f"缺失项：{problems or 'unknown'}；如需跳过本钩子可加 --no-verify",
                 reason_code=REASON_CODE_DEPENDENCY_UNAVAILABLE,
-                stage="dependency_check")
+                stage="dependency_check",
+                port_name=port_name)
             return 1
         _record_guard_degraded(GUARD_DEP_UNAVAILABLE_REASON, "dev")
         if missing_modules:
@@ -2606,7 +2611,8 @@ def _hook_main(argv: list | None = None) -> int:
                 "branch guard dependency missing: " + (problems or "unknown"),
                 "分支守卫依赖缺失，推送已放行（fail-open）",
                 reason_code=REASON_CODE_DEPENDENCY_UNAVAILABLE,
-                stage="dependency_check")
+                stage="dependency_check",
+                port_name=port_name)
             return 0
 
     held: list[str] = []
