@@ -401,96 +401,100 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
       return window.getComputedStyle(mv).display !== 'none';
     } catch (e) { return true; }
   }
+  function _bootClassify() {
+    if (location.pathname.indexOf('/app') !== 0) return null;
+    if (window.__GRAPE_BROWSER_UNSUPPORTED__) return null;
+    var loginShown = !!window.__grapeLoginShown;
+    if (loginShown) {
+      var _lh = document.getElementById('loginVueHost');
+      if (_lh && _lh.children && _lh.children.length) return null;
+    }
+    if (window._currentView) return null;
+    var pc = document.getElementById('pageContent');
+    var pcLoading = !!(pc && pc.querySelector('.loading'));
+    if (_hasLoggedInAttr()) {
+      if (!_mainViewVisible() || !pcLoading) return null;
+      return { bootState: 'app_boot', target: pc };
+    }
+    if (loginShown) {
+      return { bootState: 'login_card', target: document.getElementById('loginView') || pc };
+    }
+    if (pcLoading) {
+      var _lv2 = document.getElementById('loginView');
+      return { bootState: 'entry_script',
+               target: (_lv2 && !(_lv2.children && _lv2.children.length)) ? _lv2 : pc };
+    }
+    return null;
+  }
+  function _bootReschedule() {
+    var startedAt = window.__bootStartedAt;
+    if (typeof startedAt === 'number' && startedAt > 0) {
+      var elapsed = Date.now() - startedAt;
+      if (elapsed < BOOT_WATCHDOG_MS) { _arm(BOOT_WATCHDOG_MS - elapsed); return true; }
+    }
+    return false;
+  }
+  function _bootCollectErrors() {
+    var errs = (window.__bootErrors && window.__bootErrors.length) ? window.__bootErrors : null;
+    var firstType = errs ? (errs[0].type || 'unknown') : '';
+    var list = [];
+    if (errs) {
+      for (var i = 0; i < errs.length; i++) {
+        var be = errs[i] || {};
+        list.push(be.message || be.source || 'unknown');
+      }
+    }
+    return { errs: errs, firstType: firstType, errList: list.join(' | ') };
+  }
+  function _bootReportFaro(errs, firstErrType) {
+    try {
+      var _faroApi = (window.faro && window.faro.api) || (window.__faro && window.__faro.api) || null;
+      if (_faroApi && typeof _faroApi.pushEvent === 'function') {
+        _faroApi.pushEvent('boot_watchdog_triggered', {
+          boot_errors_present: errs ? 1 : 0,
+          boot_error_count: errs ? errs.length : 0,
+          first_error_type: firstErrType,
+        });
+      }
+    } catch (eFaro) {}
+  }
+  function _bootRender(target, bootState, info) {
+    var _secs = Math.round(BOOT_WATCHDOG_MS / 1000);
+    var _bootErrs = info.errs;
+    var _titleKey = _bootErrs ? 'app.boot.watchdog_error_title' : 'app.boot.watchdog_title';
+    var _titleFb = _bootErrs ? '页面加载出错' : '页面还在加载';
+    var _bodyKey = _bootErrs ? 'app.boot.watchdog_error_body' : 'app.boot.watchdog_body';
+    var _bodyFb = _bootErrs
+      ? '检测到页面启动异常，请重试或清除缓存后重新加载。'
+      : '服务端响应较慢，已等待 ' + _secs + ' 秒。可以再等一下，或点下方按钮重试。';
+    console.warn('[boot-watchdog] 页面初始化超过 ' + _secs + ' 秒，显示重试入口（不自动重载） boot_state=' + bootState +
+      (_bootErrs ? '；启动异常存在（boot_errors_present=1，共 ' + _bootErrs.length + ' 条）：' + info.errList
+                 : '；未观测到启动异常（boot_errors_present=0）'));
+    target.innerHTML = '<div style="padding:32px;max-width:520px;margin:0 auto;font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center">' +
+      '<div style="font-size:15px;font-weight:600;color:var(--t1,#1d1d1f);margin-bottom:8px">' + _t(_titleKey, _titleFb) + '</div>' +
+      '<div style="font-size:13px;color:var(--t3,#6e6e73);line-height:1.6;margin-bottom:16px">' + _t(_bodyKey, _bodyFb, _bootErrs ? null : { secs: _secs }) + '</div>' +
+      '<button id="bwRetry" style="padding:10px 18px;border:none;border-radius:10px;background:var(--a,#0071e3);color:#fff;font-size:13px;font-weight:600;cursor:pointer;margin-right:8px">' + _t('app.boot.watchdog_retry', '重试') + '</button>' +
+      '<button id="bwClear" style="padding:10px 18px;border:1px solid var(--bd,#d2d2d7);border-radius:10px;background:var(--bg,#fff);color:var(--t1,#1d1d1f);font-size:13px;font-weight:600;cursor:pointer">' + _t('app.boot.watchdog_clear', '清除缓存并重载') + '</button>' +
+      '</div>';
+    var r = document.getElementById('bwRetry');
+    if (r) r.onclick = function () { window.location.reload(); };
+    var c = document.getElementById('bwClear');
+    if (c) c.onclick = function () {
+      try { localStorage.clear(); } catch (e) {}
+      try { sessionStorage.clear(); } catch (e) {}
+      window.location.reload();
+    };
+  }
   function _checkBoot() {
     try {
-      // 只在应用内页（/app/...）启用；登录/注册页没有 #pageContent.loading，误报会挡住表单
-      if (location.pathname.indexOf('/app') !== 0) return;
-      // Issue #4338：低于基线的浏览器已由 browser-check.js 给出升级提示页，
-      // 不再叠加 30s「重试」入口（重试必然复现）。
-      if (window.__GRAPE_BROWSER_UNSUPPORTED__) return;
-      // 登录页不是「加载中」：showLogin() 已进入登录路径（__grapeLoginShown），
-      // 且登录卡真的渲染出了内容（#loginVueHost 由 static-vue/viewjs/login-view.js 挂载）。
-      // 只看标志不够：登录卡模块加载失败时只剩空容器，跳过就变成静默白屏（无提示、
-      // 无 [boot-watchdog] 日志、无 RUM 工单）；这时必须继续走下面的判据给出重试入口。
-      // 不用 #loginView 可见性做兜底：该节点默认没有 hid，只有 showApp() 会加，
-      // 「没有 hid」等价于「入口脚本没跑到 showApp」，会把 app.js 没执行这类故障一起放过。
-      var loginShown = !!window.__grapeLoginShown;
-      if (loginShown) {
-        var _lh = document.getElementById('loginVueHost');
-        if (_lh && _lh.children && _lh.children.length) return;
-      }
-      if (window._currentView) return;
-      var pc = document.getElementById('pageContent');
-      var pcLoading = !!(pc && pc.querySelector('.loading'));
-      var loggedIn = _hasLoggedInAttr();
-      var target = null;
-      var bootState = 'app_boot';
-      if (loggedIn) {
-        if (!_mainViewVisible() || !pcLoading) return;
-        target = pc;
-      } else if (loginShown) {
-        bootState = 'login_card';
-        target = document.getElementById('loginView') || pc;
-      } else if (pcLoading) {
-        bootState = 'entry_script';
-        var _lv2 = document.getElementById('loginView');
-        target = (_lv2 && !(_lv2.children && _lv2.children.length)) ? _lv2 : pc;
-      } else {
-        return;
-      }
-      if (!target) return;
-      var startedAt = window.__bootStartedAt;
-      if (typeof startedAt === 'number' && startedAt > 0) {
-        var elapsed = Date.now() - startedAt;
-        if (elapsed < BOOT_WATCHDOG_MS) { _arm(BOOT_WATCHDOG_MS - elapsed); return; }
-      }
+      var state = _bootClassify();
+      if (!state || !state.target) return;
+      if (_bootReschedule()) return;
       if (window.__bootWatchdogReported) return;
       window.__bootWatchdogReported = true;
-      var _secs = Math.round(BOOT_WATCHDOG_MS / 1000);
-      var _bootErrs = (window.__bootErrors && window.__bootErrors.length) ? window.__bootErrors : null;
-      var _firstErrType = _bootErrs ? (_bootErrs[0].type || 'unknown') : '';
-      var _errList = '';
-      if (_bootErrs) {
-        var _list = [];
-        for (var _bi = 0; _bi < _bootErrs.length; _bi++) {
-          var _be = _bootErrs[_bi] || {};
-          _list.push(_be.message || _be.source || 'unknown');
-        }
-        _errList = _list.join(' | ');
-      }
-      var _titleKey = _bootErrs ? 'app.boot.watchdog_error_title' : 'app.boot.watchdog_title';
-      var _titleFb  = _bootErrs ? '页面加载出错' : '页面还在加载';
-      var _bodyKey  = _bootErrs ? 'app.boot.watchdog_error_body' : 'app.boot.watchdog_body';
-      var _bodyFb   = _bootErrs
-        ? '检测到页面启动异常，请重试或清除缓存后重新加载。'
-        : '服务端响应较慢，已等待 ' + _secs + ' 秒。可以再等一下，或点下方按钮重试。';
-      console.warn('[boot-watchdog] 页面初始化超过 ' + _secs + ' 秒，显示重试入口（不自动重载） boot_state=' + bootState +
-        (_bootErrs ? '；启动异常存在（boot_errors_present=1，共 ' + _bootErrs.length + ' 条）：' + _errList
-                   : '；未观测到启动异常（boot_errors_present=0）'));
-      try {
-        var _faroApi = (window.faro && window.faro.api) || (window.__faro && window.__faro.api) || null;
-        if (_faroApi && typeof _faroApi.pushEvent === 'function') {
-          _faroApi.pushEvent('boot_watchdog_triggered', {
-            boot_errors_present: _bootErrs ? 1 : 0,
-            boot_error_count: _bootErrs ? _bootErrs.length : 0,
-            first_error_type: _firstErrType,
-          });
-        }
-      } catch (eFaro) {}
-      _target.innerHTML = '<div style="padding:32px;max-width:520px;margin:0 auto;font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center">' +
-        '<div style="font-size:15px;font-weight:600;color:var(--t1,#1d1d1f);margin-bottom:8px">' + _t(_titleKey, _titleFb) + '</div>' +
-        '<div style="font-size:13px;color:var(--t3,#6e6e73);line-height:1.6;margin-bottom:16px">' + _t(_bodyKey, _bodyFb, _bootErrs ? null : { secs: _secs }) + '</div>' +
-        '<button id="bwRetry" style="padding:10px 18px;border:none;border-radius:10px;background:var(--a,#0071e3);color:#fff;font-size:13px;font-weight:600;cursor:pointer;margin-right:8px">' + _t('app.boot.watchdog_retry', '重试') + '</button>' +
-        '<button id="bwClear" style="padding:10px 18px;border:1px solid var(--bd,#d2d2d7);border-radius:10px;background:var(--bg,#fff);color:var(--t1,#1d1d1f);font-size:13px;font-weight:600;cursor:pointer">' + _t('app.boot.watchdog_clear', '清除缓存并重载') + '</button>' +
-        '</div>';
-      var r = document.getElementById('bwRetry');
-      if (r) r.onclick = function () { window.location.reload(); };
-      var c = document.getElementById('bwClear');
-      if (c) c.onclick = function () {
-        try { localStorage.clear(); } catch (e) {}
-        try { sessionStorage.clear(); } catch (e) {}
-        window.location.reload();
-      };
+      var info = _bootCollectErrors();
+      _bootReportFaro(info.errs, info.firstType);
+      _bootRender(state.target, state.bootState, info);
     } catch (e) {}
   }
   _timer = setTimeout(function () {

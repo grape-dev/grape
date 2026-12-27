@@ -70,6 +70,7 @@ _enc_key_error = None
 _enc_selfcheck_logged = False
 _enc_reject_logged = False
 _ENC_KEY_ENV = "GRAPE_CHAT_FILE_ENC_KEY"
+_ENC_KEY_INVALID_REASONS = ("decode_failed", "illegal_char", "length_mismatch")
 
 
 def _enc_generation_command() -> str:
@@ -375,8 +376,9 @@ def _save_chat_files(file_data: str, conv_id: str) -> list:
         try:
             storage.save_bytes(key, _encrypt_bytes(rec["raw"]))
         except EncryptionUnavailable as e:
+            reason_raw = str(e.reason or "")
             code = ("file_encryption_key_invalid"
-                    if e.reason and e.reason != "env_missing"
+                    if reason_raw.startswith(_ENC_KEY_INVALID_REASONS)
                     else "file_encryption_unavailable")
             missing_env = e.missing_env or _ENC_KEY_ENV
             detail = str(e)
