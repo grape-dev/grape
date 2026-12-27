@@ -30,6 +30,7 @@ from .hwcloud import HwcloudBackend
 from .aishell_acp import AishellDshACPBackend
 from .mock_acp import MockACPBackend
 from .codearts_acp import CodeArtsACPBackend
+from .sandbox import env_policy
 from ..engine.task_env_file import ENV_FILE_GLOB, ENV_FILE_PREFIX, ENV_FILE_VAR, split_task_env
 
 _bwrap_fail_notified = False
@@ -1667,15 +1668,7 @@ def _assemble_env(env: dict, *, kind: str, label: str = "",
             else:
                 log.warning(f"Failed to inject user credentials: {e}")
 
-_RUNTIME_CONTRACT_ENV = (
-    "DEVOPS_EVENT_TYPE",
-    "ACCOUNT",
-    "GRAPE_ISSUE_ID",
-    "GRAPE_WORK_BRANCH",
-    "REPO_FULL_NAME",
-    "REPO_OWNER",
-    "REPO_NAME",
-)
+_RUNTIME_CONTRACT_ENV = env_policy.RUNTIME_CONTRACT_ENV_KEYS
 
 _RUNTIME_CONTRACT_ISSUE_VARS = ("ACCOUNT", "GRAPE_ISSUE_ID", "GRAPE_WORK_BRANCH")
 
@@ -3120,6 +3113,8 @@ def _run_once_start(ctx):
         except Exception as _bw_e:
             _note_bwrap_fail_once(
                 f"{ctx.label}{ctx.backend.name} bwrap wrap failed, running unsandboxed: {_bw_e}")
+
+    ctx._proc_env = env_policy.build_agent_env(ctx._serve_env)
 
     ctx.proc = subprocess.Popen(
         ctx._cmd,

@@ -30,6 +30,8 @@ from src.domains.runtime.engine.resource_stack import (
     classify_process_status,
 )
 
+from .sandbox import env_policy
+
 _bwrap_fail_notified = False
 
 def _note_bwrap_fail_once(message: str) -> None:
@@ -355,6 +357,8 @@ class HwcloudACPBackend:
             except Exception as _bw_e:
                 _note_bwrap_fail_once(
                     f"{label}hwcloud ACP bwrap wrap failed, running unsandboxed: {_bw_e}")
+
+        proc_env = env_policy.build_agent_env(proc_env)
 
         proc = subprocess.Popen(
             _acp_cmd,
