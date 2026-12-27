@@ -89,7 +89,7 @@ HOOK_MARKER = "# grape-branch-guard (Issue #993)"
 LEASE_LOCK_MODULE = "src.kernel.lock"
 ALLOW_UNVERIFIED_ENV = "BRANCH_GUARD_ALLOW_UNVERIFIED"
 _ALLOW_UNVERIFIED_VALUES = ("1", "true", "yes", "on")
-HOOK_TEMPLATE_VERSION = "2028-17"
+HOOK_TEMPLATE_VERSION = "2028-18"
 HOOK_VERSION_LINE = f"# hook-template-version: {HOOK_TEMPLATE_VERSION}"
 
 HOOK_MODULE_REL_PATH = "src/domains/runtime/engine/branch_guard.py"
@@ -324,10 +324,10 @@ def _warn_lease_fallback(exc: Exception) -> None:
              f"({exc.__class__.__name__}: {exc})"
     sys.stderr.write(f"\n[branch-guard] BLOCKED {reason}；reason_code=dependency-unavailable，"
                      f"本次推送已阻断（fail-closed）\n")
-    sys.stderr.write(f"[branch-guard] 修复指引: {HOOK_REPAIR_HINT}\n")
+    sys.stderr.write(f"[branch-guard] 修复指引: {HOOK_DEGRADED_REPAIR_HINT}\n")
     try:
         log.warning(f"branch guard lease unavailable (fail-closed): {reason}；"
-                    f"修复指引: {HOOK_REPAIR_HINT}")
+                    f"修复指引: {HOOK_DEGRADED_REPAIR_HINT}")
     except Exception as e:
         sys.stderr.write(f"[branch-guard] WARNING lease fallback log write failed: {e}\n")
 
@@ -378,8 +378,8 @@ def _unverified_selfcheck(port_name: str) -> str:
         f"3. 确认任务租约有效：{WORKSPACE_LEASE_FILE} 的 expires_at 未过期",
         f"4. 确认 kernel port 装配：重装/升级 worker（{WORKER_INSTALL_SCRIPT_SOURCE_REL} "
         "由 /api/runtime/install 下发，部署在 worker 安装根目录）",
-        "5. 依赖未修复前推送一律阻断；确属故障期可临时加 --no-verify（租约/漂移校验失效，"
-        "推送后须尽快补齐 worker 发行包）。",
+        "5. 依赖未修复前推送一律阻断；确需临时放行须显式配置 BRANCH_GUARD_ALLOW_UNVERIFIED=1，"
+        "放行将记为 GUARD_DEGRADED 且租约/漂移校验不生效，推送后须尽快补齐 worker 发行包。",
     ])
 
 
@@ -2038,7 +2038,7 @@ def _fail_closed(reason: str, user_hint: str,
     }
     if stage:
         alert["stage"] = stage
-    repair_hint = HOOK_REPAIR_HINT
+    repair_hint = HOOK_DEGRADED_REPAIR_HINT
     if alert["reason_code"] == REASON_CODE_SCHEMA_MISSING:
         tables = list(missing_tables or _missing_schema_tables(
             exc if exc is not None else reason))
@@ -2162,6 +2162,11 @@ def _hook_not_upgraded(repo_key: str, wt_dir: str, reason: str) -> None:
 
 def _pre_push_tmpdir_template() -> list[str]:
     return [
+        '_allow_unverified() {',
+        '    _au=$(printf "%s" "$BRANCH_GUARD_ALLOW_UNVERIFIED" | tr "[:upper:]" "[:lower:]" 2>/dev/null || printf "%s" "$BRANCH_GUARD_ALLOW_UNVERIFIED")',
+        '    case "$_au" in 1|true|yes|on) return 0 ;; esac',
+        '    return 1',
+        '}',
         'ROOT="$(git rev-parse --show-toplevel 2>/dev/null || true)"',
         'STDIN_TMP=""',
         'OUT_TMP=""',
@@ -2229,11 +2234,20 @@ def _pre_push_tmpdir_template() -> list[str]:
         '    [ -z "$ERR_TMP" ] || rm -f "$ERR_TMP" 2>/dev/null || true',
         '}',
         'if ! _grape_select_tmpdir; then',
-        ('    echo "[branch-guard] ERROR guard=blocked '
+        ('    _tmp_err="[branch-guard] ERROR guard=blocked '
          'reason=pre_push_tmpdir_unwritable reason_detail=all_candidates_unwritable '
-         'attempted_dirs=\"${TMP_ATTEMPTED:-none}\" '
-         'hint=\"无法创建可写临时目录暂存 pre-push stdin，租约/漂移校验无法执行；'
-         '请检查 TMPDIR/TEMP/TMP 与工作树写权限，或使用 --no-verify 显式跳过本钩子\"" >&2'),
+         'attempted_dirs=${TMP_ATTEMPTED:-none} '
+         'hint=无法创建可写临时目录暂存 pre-push stdin，租约/漂移校验无法执行；'
+         '请检查 TMPDIR/TEMP/TMP 与工作树写权限"'),
+        '    if _allow_unverified; then',
+        '        echo "$_tmp_err；已按 BRANCH_GUARD_ALLOW_UNVERIFIED=1 显式降级放行本次 push（fail-open）" >&2',
+        '        echo "[branch-guard] STATUS=GUARD_DEGRADED reason=dependency-unavailable" >&2',
+        f'        echo {shlex.quote("[branch-guard] 修复指引: " + HOOK_DEGRADED_REPAIR_HINT)} >&2',
+        '        exit 0',
+        '    fi',
+        '    echo "$_tmp_err；推送已阻断（fail-closed）" >&2',
+        '    echo "[branch-guard] STATUS=BLOCKED reason=dependency-unavailable" >&2',
+        f'    echo {shlex.quote("[branch-guard] 修复指引: " + HOOK_DEGRADED_REPAIR_HINT)} >&2',
         '    exit 1',
         'fi',
         'STDIN_TMP="$TMP_FILE"',
@@ -2241,11 +2255,20 @@ def _pre_push_tmpdir_template() -> list[str]:
         'if _grape_make_tmp "$W_TMP_DIR" "err"; then ERR_TMP="$TMP_FILE"; fi',
         'trap _grape_cleanup EXIT INT TERM HUP',
         'if ! cat > "$STDIN_TMP" 2>/dev/null; then',
-        ('    echo "[branch-guard] ERROR guard=blocked '
+        ('    _stdin_err="[branch-guard] ERROR guard=blocked '
          'reason=pre_push_stdin_stage_failed '
-         'tmp_dir=\"$W_TMP_DIR\" '
-         'hint=\"无法暂存 pre-push stdin，租约/漂移校验无法执行；'
-         '请检查临时目录空间与权限，或使用 --no-verify 显式跳过本钩子\"" >&2'),
+         'tmp_dir=$W_TMP_DIR '
+         'hint=无法暂存 pre-push stdin，租约/漂移校验无法执行；'
+         '请检查临时目录空间与权限"'),
+        '    if _allow_unverified; then',
+        '        echo "$_stdin_err；已按 BRANCH_GUARD_ALLOW_UNVERIFIED=1 显式降级放行本次 push（fail-open）" >&2',
+        '        echo "[branch-guard] STATUS=GUARD_DEGRADED reason=dependency-unavailable" >&2',
+        f'        echo {shlex.quote("[branch-guard] 修复指引: " + HOOK_DEGRADED_REPAIR_HINT)} >&2',
+        '        exit 0',
+        '    fi',
+        '    echo "$_stdin_err；推送已阻断（fail-closed）" >&2',
+        '    echo "[branch-guard] STATUS=BLOCKED reason=dependency-unavailable" >&2',
+        f'    echo {shlex.quote("[branch-guard] 修复指引: " + HOOK_DEGRADED_REPAIR_HINT)} >&2',
         '    exit 1',
         'fi',
     ]
@@ -2351,15 +2374,31 @@ def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
             "fi",
             'if [ -z "$PY" ]; then',
             '    if [ -n "$HAD_CANDIDATE" ]; then',
-            ('        echo "[branch-guard] WARNING 未找到可用的 python 解释器（已尝试:$TRIED'
-             '；需 --version 退出码 0 且有版本输出，WindowsApps 存根已排除）；'
-             '守卫已放行本次 push（fail-open）。如需跳过本钩子可加 --no-verify" >&2'),
-            "        exit 0",
+            ('        _py_err="[branch-guard] WARNING 未找到可用的 python 解释器（已尝试:$TRIED'
+             '；需 --version 退出码 0 且有版本输出，WindowsApps 存根已排除）"'),
+            '        if _allow_unverified; then',
+            '            echo "$_py_err；已按 BRANCH_GUARD_ALLOW_UNVERIFIED=1 显式降级放行本次 push（fail-open）" >&2',
+            '            echo "[branch-guard] STATUS=GUARD_DEGRADED reason=dependency-unavailable" >&2',
+            f'            echo {shlex.quote("[branch-guard] 修复指引: " + HOOK_DEGRADED_REPAIR_HINT)} >&2',
+            '            exit 0',
+            '        fi',
+            '        echo "$_py_err；推送已阻断（fail-closed）" >&2',
+            '        echo "[branch-guard] STATUS=BLOCKED reason=dependency-unavailable" >&2',
+            f'        echo {shlex.quote("[branch-guard] 修复指引: " + HOOK_DEGRADED_REPAIR_HINT)} >&2',
+            "        exit 1",
             "    fi",
-            ('    echo "[branch-guard] BLOCKED 未找到可用的 python 解释器'
+            ('    _py_missing="[branch-guard] BLOCKED 未找到可用的 python 解释器'
              '（GRAPE_PYTHON/VIRTUAL_ENV/.venv/python3/python/py -3 均未解析到）；'
-             'reason_code=dependency-unavailable；请重装/升级 worker 包或设置 GRAPE_PYTHON；'
-             '如需跳过本钩子可加 --no-verify" >&2'),
+             'reason_code=dependency-unavailable；请重装/升级 worker 包或设置 GRAPE_PYTHON"'),
+            '    if _allow_unverified; then',
+            '        echo "$_py_missing；已按 BRANCH_GUARD_ALLOW_UNVERIFIED=1 显式降级放行本次 push（fail-open）" >&2',
+            '        echo "[branch-guard] STATUS=GUARD_DEGRADED reason=dependency-unavailable" >&2',
+            f'        echo {shlex.quote("[branch-guard] 修复指引: " + HOOK_DEGRADED_REPAIR_HINT)} >&2',
+            '        exit 0',
+            '    fi',
+            '    echo "$_py_missing；推送已阻断（fail-closed）" >&2',
+            '    echo "[branch-guard] STATUS=BLOCKED reason=dependency-unavailable" >&2',
+            f'    echo {shlex.quote("[branch-guard] 修复指引: " + HOOK_DEGRADED_REPAIR_HINT)} >&2',
             "    exit 1",
             "fi",
             'if [ -n "$ERR_TMP" ]; then',
@@ -2374,10 +2413,18 @@ def install_pre_push_hook(wt_dir: str, repo_key: str) -> bool:
             'if [ "$RC" -ne 0 ] && [ "$RC" -ne 1 ]; then',
             '    _err_summary=""',
             '    if [ -s "$ERR_TMP" ]; then IFS= read -r _err_summary < "$ERR_TMP"; fi',
-            ('    echo "[branch-guard] WARNING 守卫解释器调用失败（解释器=$PY $PYARG，'
-             '退出码=$RC，stderr摘要=$_err_summary）；守卫已放行本次 push（fail-open）。'
-             '如需跳过本钩子可加 --no-verify" >&2'),
-            "    exit 0",
+            ('    _rc_err="[branch-guard] WARNING 守卫解释器调用失败（解释器=$PY $PYARG，'
+             '退出码=$RC，stderr摘要=$_err_summary）"'),
+            '    if _allow_unverified; then',
+            '        echo "$_rc_err；已按 BRANCH_GUARD_ALLOW_UNVERIFIED=1 显式降级放行本次 push（fail-open）" >&2',
+            '        echo "[branch-guard] STATUS=GUARD_DEGRADED reason=dependency-unavailable" >&2',
+            f'        echo {shlex.quote("[branch-guard] 修复指引: " + HOOK_DEGRADED_REPAIR_HINT)} >&2',
+            '        exit 0',
+            '    fi',
+            '    echo "$_rc_err；推送已阻断（fail-closed）" >&2',
+            '    echo "[branch-guard] STATUS=BLOCKED reason=dependency-unavailable" >&2',
+            f'    echo {shlex.quote("[branch-guard] 修复指引: " + HOOK_DEGRADED_REPAIR_HINT)} >&2',
+            "    exit 1",
             "fi",
             'exit "$RC"',
             "",
@@ -2575,7 +2622,7 @@ def _hook_main(argv: list | None = None) -> int:
                 f"branches={','.join(baseline_refs)} problems={problems}",
                 "分支守卫依赖不可用（fail-closed），本次包含基线分支 "
                 f"({', '.join(baseline_refs)})，为避免绕过基线保护保持阻断；"
-                f"缺失项：{problems or 'unknown'}；如需跳过本钩子可加 --no-verify",
+                f"缺失项：{problems or 'unknown'}；请重装/升级 worker 包补齐依赖后重试",
                 reason_code=REASON_CODE_DEPENDENCY_UNAVAILABLE,
                 stage="dependency_check")
         _record_guard_degraded(GUARD_DEP_UNAVAILABLE_REASON, "dev")
@@ -2764,7 +2811,7 @@ def _block(log_message: str, user_message: str, code: str = "", reason: str = ""
         log.warning(f"{tag}{log_message}" if tag else log_message)
     user_tag = tag if tag and not user_message.startswith(tag) else ""
     sys.stderr.write(f"\n[branch-guard] {user_tag}{user_message}\n")
-    sys.stderr.write(f"[branch-guard] 逃生指引：{HOOK_REPAIR_HINT}\n")
+    sys.stderr.write(f"[branch-guard] 修复指引：{HOOK_DEGRADED_REPAIR_HINT}\n")
 
 
 def _warn(log_message: str, user_message: str) -> None:
