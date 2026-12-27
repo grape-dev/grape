@@ -8804,7 +8804,7 @@
           "dashboard"
         ],
         "summary": "Ops overview",
-        "description": "Real-time ops overview: task queue depth, running count, stuck detection and runtime online status.",
+        "description": "Real-time ops overview: task queue depth, running count, stuck detection and runtime online status. Task aggregates follow the caller scope reported in `scope`: `kind=org` when filtered by org_id, `kind=global` for platform-wide callers (platform admin with no org/repo filter), or `kind=personal` when restricted to the caller's visible repositories (`visible_repo_scoped`/`visible_repo_count`); `repo_filtered` marks an explicit repo narrowing.",
         "operationId": "dashboard_ops_overview",
         "parameters": [
           {
@@ -39114,7 +39114,7 @@
           "observability"
         ],
         "summary": "Unified event view (multi-source)",
-        "description": "Unified event stream (design §6.9): alert rules (monitor), data gaps, mutations, task incidents (stuck/failed) and change events (merged PRs) normalized into one shape with first-seen time, duration and a suggested next step. Results are always restricted to the caller's visible repositories and devices; platform-level alerts and platform audit actions are never returned here (the latter live in the admin API). The `q` parameter is a server-side keyword filter (alert rule name/dim key, change title/actor/issue, task fields) — it searches the whole source, not just the loaded page. Pagination uses an opaque cursor: pass the `next_cursor` of the previous page back as `before` (null `next_cursor` means the end). `truncated_sources` lists sources whose fetch window was saturated, i.e. older items may exist beyond the returned cursor.",
+        "description": "Unified event stream (design §6.9): alert rules (monitor), data gaps, mutations, task incidents (stuck/failed) and change events (merged PRs) normalized into one shape with first-seen time, duration and a suggested next step. Results are always restricted to the caller's visible repositories and devices; platform-level alerts and platform audit actions are never returned here (the latter live in the admin API). The `q` parameter is a server-side keyword filter (alert rule name/dim key, change title/actor/issue, task fields) — it searches the whole source, not just the loaded page. Pagination uses an opaque cursor: pass the `next_cursor` of the previous page back as `before` (null `next_cursor` means the end). `truncated_sources` lists sources whose fetch window was saturated, i.e. older items may exist beyond the returned cursor. Per-source freshness/coverage metadata are in `source_meta` (every requested source is listed, computed over the fetch window before cursor paging, with `max_last_seen_at`/`lag_sec`/`covered_repos`/`coverage_basis`): the task source additionally reports `dropped_unregistered` and structured `dropped_repos` (`{source, repo_key}`) — task incidents from repos outside the caller's registered visible set that were silently dropped before (Issue #7548), now explicit. `scope` states the visibility basis (visible_repos vs global) and differs from the dashboard ops overview org-level scope by design.",
         "operationId": "obs_events",
         "parameters": [
           {
