@@ -3784,6 +3784,10 @@ def copy_scene(scene_id: str, body: CopySceneRequest | None = None,
             pr_sub = 0
             pr_disabled = True
 
+    from src.kernel.scene_custom_env import encrypt_custom_fields as _encrypt_custom_fields
+    custom_fields = _encrypt_custom_fields(custom_fields)
+    preset_fields = _encrypt_custom_fields(preset_fields)
+
     advanced_options = {
         "work_branch": work_branch,
         "custom_fields": custom_fields,
@@ -4599,8 +4603,8 @@ def _merge_preset_custom_fields(scene_id: str, repo_key: str, preset_json: str =
         opts.setdefault("custom_fields", []).append(_pf)
         existing.add(_pf["name"])
         appended += 1
-    opts["preset_custom_fields"] = preset_decls
     from src.kernel.scene_custom_env import encrypt_custom_fields as _encrypt_custom_fields
+    opts["preset_custom_fields"] = _encrypt_custom_fields(preset_decls)
     opts["custom_fields"] = _encrypt_custom_fields(opts.get("custom_fields", []) or [])
 
     from datetime import datetime, timezone

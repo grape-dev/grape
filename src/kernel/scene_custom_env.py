@@ -195,12 +195,16 @@ def encrypt_custom_field(field: dict) -> dict:
     is_secret = compute_is_secret(name, field.get("is_secret") if "is_secret" in field else None)
     if not is_secret:
         return field
-    value = field.get("value", "")
-    if isinstance(value, str) and value and value not in _SECRET_MASK_VALUES:
-        item = dict(field)
-        item["value"] = encrypt_secret_value(value)
-        return item
-    return field
+    changed = False
+    item = dict(field)
+    for key in ("value", "default_value"):
+        val = item.get(key, "")
+        if isinstance(val, str) and val and val not in _SECRET_MASK_VALUES:
+            enc = encrypt_secret_value(val)
+            if enc != val:
+                item[key] = enc
+                changed = True
+    return item if changed else field
 
 
 def decrypt_custom_field(field: dict) -> dict:
@@ -210,12 +214,14 @@ def decrypt_custom_field(field: dict) -> dict:
     is_secret = compute_is_secret(name, field.get("is_secret") if "is_secret" in field else None)
     if not is_secret:
         return field
-    value = field.get("value", "")
-    if not is_encrypted_secret(value):
-        return field
+    changed = False
     item = dict(field)
-    item["value"] = decrypt_secret_value(value)
-    return item
+    for key in ("value", "default_value"):
+        val = item.get(key, "")
+        if is_encrypted_secret(val):
+            item[key] = decrypt_secret_value(val)
+            changed = True
+    return item if changed else field
 
 
 def encrypt_custom_fields(fields) -> list:

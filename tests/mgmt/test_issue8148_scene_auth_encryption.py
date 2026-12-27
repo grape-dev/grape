@@ -346,6 +346,35 @@ def test_legacy_plaintext_secret_still_reveals_and_injects():
             db.commit()
 
 
+def test_secret_preset_default_value_not_stored_in_plaintext():
+    from src.domains.mgmt.routes.scenes import (
+        _merge_preset_custom_fields, save_advanced_options,
+    )
+    _seed_repo()
+    _seed_scene()
+    preset = json.dumps([
+        {"name": "AI_API_KEY", "is_secret": True, "scope": ["all"],
+         "default_value": "preset-secret-8148"},
+    ])
+    _merge_preset_custom_fields(SCENE, RK, preset)
+    ao = _raw_ao()
+    assert "preset-secret-8148" not in json.dumps(ao, ensure_ascii=False)
+    assert ao["preset_custom_fields"][0]["default_value"].startswith("enc:")
+    merged = {f["name"]: f for f in ao["custom_fields"]}["AI_API_KEY"]
+    assert merged["value"].startswith("enc:")
+    assert merged["default_value"].startswith("enc:")
+
+    save_advanced_options(SCENE, _body(custom_fields=[
+        {"name": "DEPLOY_SECRET", "value": "", "is_secret": True,
+         "default_value": "default-secret-8148"},
+    ]), user=_user(OWNER_ID), repo=REPO_PARAM)
+    saved = _raw_ao()
+    assert "default-secret-8148" not in json.dumps(saved, ensure_ascii=False)
+    fields = {f["name"]: f for f in saved["custom_fields"]}
+    assert fields["DEPLOY_SECRET"]["default_value"].startswith("enc:")
+    assert fields["AI_API_KEY"]["default_value"].startswith("enc:")
+
+
 def test_market_scene_update_and_delete_require_owner_repo_write_or_admin():
     from src.domains.mgmt.routes.scenes import (
         UpdateMarketSceneRequest, delete_market_scene, update_market_scene,
