@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 
-def extract_local_template_ids(data) -> list[str]:
+def extract_local_template_ids(data: dict) -> list[str]:
     if not isinstance(data, dict):
         raise ValueError("registry root must be a JSON object")
     ids: list[str] = []
