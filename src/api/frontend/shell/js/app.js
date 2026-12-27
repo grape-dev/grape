@@ -1584,6 +1584,20 @@ function loadEngineMeta() {
   }).catch(() => {});
 }
 
+  function _tSafe(key, fallback, vars) {
+    try {
+      return (typeof I18N !== 'undefined' && I18N && I18N.t) ? I18N.t(key, vars || null, fallback) : fallback;
+    } catch (e) { return fallback; }
+  }
+  window._tSafe = _tSafe;
+
+  function _langSafe() {
+    try {
+      return (typeof I18N !== 'undefined' && I18N && typeof I18N.getLang === 'function')
+        ? I18N.getLang() : 'zh';
+    } catch (e) { return 'zh'; }
+  }
+
   function showApp() {
     document.documentElement.setAttribute('data-logged-in', '1');
     // 与 showLogin 的 __grapeLoginShown 配对：回到应用态后撤销登录页标记，
@@ -1613,7 +1627,7 @@ function loadEngineMeta() {
     // 深链 hash 已经渲染好的视图（如 /login#event/9717），而 _restoreNavAfterLogin
     // 的「已有视图不覆盖」守卫又会因标记非空直接 return —— 页面永久停在「加载中」。
     window._currentView = '';
-    $('pageContent').innerHTML = wbTinyLoadingHtml(I18N.t('common.loading'));
+    $('pageContent').innerHTML = wbTinyLoadingHtml(_tSafe('common.loading', '加载中...'));
     loadAgentTypes();
     loadEngineMeta();
     // 串行加载：loadProfile 获取 bindings → 根据绑定状态和 hash 路由决定渲染哪个页面
@@ -1857,7 +1871,7 @@ function loadEngineMeta() {
     if (!sel) return;
     API.get('/orgs').then(function(orgs) {
       if (!orgs || orgs.length === 0) {
-        sel.innerHTML = I18N.t("organizations.no_orgs");
+        sel.innerHTML = _tSafe('organizations.no_orgs', '暂无组织');
         return;
       }
       var html = '';
@@ -1905,7 +1919,7 @@ function loadEngineMeta() {
           sel.innerHTML = html2;
         }).catch(function(e2) {
           if (e2 && (e2.status === 401 || e2.sessionExpired)) return;
-          sel.innerHTML = I18N.t("organizations.loading");
+          sel.innerHTML = _tSafe('organizations.loading', '加载中...');
         });
       }, 500);
     });
@@ -3321,7 +3335,8 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
   }
 
   function _renderBindingGuide() {
-    var isZh = I18N.getLang() === 'zh';
+    var _bgLang = _langSafe();
+    var isZh = _bgLang === 'zh';
     var _u = JSON.parse(localStorage.getItem('user') || '{}');
     var name = (_u.nickname || _u.username || 'User').split('@')[0];
     var avatar = (name || 'U')[0].toUpperCase();
@@ -3377,7 +3392,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       providers: providers || [],
       name: name || '',
       avatar: avatar || '',
-      lang: I18N.getLang()
+      lang: _langSafe()
     };
     var _tries = 0;
     (function _mountOnboarding() {
@@ -3387,7 +3402,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       }
       if (_tries++ > 200) {   // ~10s 兜底：chunk 加载失败要让用户看见，而不是白屏
         d.innerHTML = '<div style="padding:40px;text-align:center;color:var(--t2)">'
-          + (I18N.t('app.login.ob_chunk_failed') || 'onboarding view failed to load')
+          + (_tSafe('app.login.ob_chunk_failed', 'onboarding view failed to load'))
           + '</div>';
         return;
       }
@@ -3560,7 +3575,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       ov = document.createElement('div');
       ov.id = 'gotoReposOverlay';
       ov.style.cssText = 'position:fixed;inset:0;z-index:9998;background:rgba(255,255,255,.45);display:flex;align-items:center;justify-content:center;font-size:13px;color:var(--t2)';
-      ov.textContent = I18N.t('common.loading');
+      ov.textContent = _tSafe('common.loading', '加载中...');
       document.body.appendChild(ov);
     }
 
@@ -3576,7 +3591,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       mv.style.position = 'fixed';
       mv.style.inset = '0';
       mv.style.zIndex = '100';
-      $('pageTitle').textContent = I18N.t('app.current_project');
+      $('pageTitle').textContent = _tSafe('app.current_project', '当前项目');
       _renderBindingGuide();
       return;
     }
@@ -3595,7 +3610,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       mv.style.position = 'fixed';
       mv.style.inset = '0';
       mv.style.zIndex = '100';
-      $('pageTitle').textContent = I18N.t('app.current_project');
+      $('pageTitle').textContent = _tSafe('app.current_project', '当前项目');
       renderRepoSelection(d.repos || []);
       // 加载 lobby 组织下拉名
       _updateTbOrgName();
@@ -3611,14 +3626,14 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       mv.style.position = 'fixed';
       mv.style.inset = '0';
       mv.style.zIndex = '100';
-      $('pageTitle').textContent = I18N.t('app.current_project');
+      $('pageTitle').textContent = _tSafe('app.current_project', '当前项目');
       // Token 未配置 → 显示新手引导页（不渲染 lobby 壳）
       if (e.message && (e.message.indexOf('Token') >= 0 || e.message.indexOf('未配置') >= 0)) {
         _renderBindingGuide();
         return;
       }
       const pc = $('pageContent');
-      if (pc) pc.innerHTML = '<div style="max-width:900px;margin:0 auto;padding:40px 0"><div class="error">' + I18N.t('common.load_failed') + ': ' + errMsg(e) + '</div></div>';
+      if (pc) pc.innerHTML = '<div style="max-width:900px;margin:0 auto;padding:40px 0"><div class="error">' + _tSafe('common.load_failed', '加载失败') + ': ' + errMsg(e) + '</div></div>';
     });
   }
 
@@ -4054,7 +4069,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
 
     // Issue #67: 已在 knowledge 页面且 Vue 应用存在时，不覆盖 DOM（避免 Vue 虚拟 DOM 不一致）
     if (!(view === 'knowledge' && typeof _knowledgeVueApp !== 'undefined' && _knowledgeVueApp)) {
-      pc.innerHTML = wbTinyLoadingHtml(I18N.t('common.loading'));
+      pc.innerHTML = wbTinyLoadingHtml(_tSafe('common.loading', '加载中...'));
     }
 
     if (_refreshTimer) { clearInterval(_refreshTimer); _refreshTimer = null; }
