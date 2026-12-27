@@ -6622,10 +6622,10 @@ function _vcsUrl(repoKey, path) {
 }
 document.addEventListener('DOMContentLoaded', function() {
   // 等 i18n 语言包异步加载完成后初始化，避免刷新页面时 I18N.t() 返回 key
-  if (typeof I18N !== 'undefined' && !I18N.isLangLoaded(_langSafe())) {
+  if (typeof I18N !== 'undefined' && !I18N.isLangLoaded(I18N.getLang())) {
     // i18n.init 刚触发 loadPacks（异步），等待最多 3 秒
     var _waitI18n = function(attempts) {
-      if (I18N.isLangLoaded(_langSafe()) || attempts <= 0) {
+      if (I18N.isLangLoaded(I18N.getLang()) || attempts <= 0) {
         app.init();
       } else {
         setTimeout(function() { _waitI18n(attempts - 1); }, 50);
