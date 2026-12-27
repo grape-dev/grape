@@ -37,6 +37,13 @@ def _skip_db_init() -> bool:
     )
 
 
+def _skip_db_init_logged(table: str) -> bool:
+    if not _skip_db_init():
+        return False
+    _log.info("[014] GRAPE_SKIP_DB_INIT 已置位，跳过 %s 补列（蓝实例不碰 schema，由正式实例收敛）", table)
+    return True
+
+
 def _columns(conn, table: str) -> list:
     """列名列表；表不在本库返回空列表，探列本身失败 raise（不吞错）。
 
@@ -62,8 +69,7 @@ def ensure_owner_last_ok_columns(conn) -> list:
     补列失败 raise（列缺失会让健康态恒 1054，静默通过比失败更危险）。
     """
     from src.domains.runtime.migrations.channel_health_owner_last_ok import COLUMNS, TABLE
-    if _skip_db_init():
-        _log.info("[014] GRAPE_SKIP_DB_INIT 已置位，跳过 %s 补列（蓝实例不碰 schema，由正式实例收敛）", TABLE)
+    if _skip_db_init_logged(TABLE):
         return []
     from src.kernel.ddl_safety import ensure_column
     existing = _columns(conn, TABLE)
@@ -91,8 +97,7 @@ def main() -> int:
     args = ap.parse_args()
 
     from src.domains.runtime.migrations.channel_health_owner_last_ok import COLUMNS, TABLE
-    if _skip_db_init():
-        _log.info("[014] GRAPE_SKIP_DB_INIT 已置位，跳过 %s 补列（蓝实例不碰 schema，由正式实例收敛）", TABLE)
+    if _skip_db_init_logged(TABLE):
         print("skipped: GRAPE_SKIP_DB_INIT")
         return 0
     from src.domains.runtime.im.engine_wiring import _connect, default_db_path, _is_mysql_backend
