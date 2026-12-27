@@ -434,8 +434,10 @@ def load_lease_state(repo_key: str, head_branch: str) -> dict:
         if _is_lock_store_readonly(e):
             _mark_lock_store_degraded(str(e), e.__class__.__name__)
         else:
+            stage = ("state_read:missing_schema" if _is_missing_schema(e)
+                     else "state_read")
             _guard_stage_failed(
-                "state_read",
+                stage,
                 f"branch guard state read failed {repo_key}:{head_branch}: {e}")
         raise BranchGuardStateError(
             _state_error_code(e),
@@ -1967,6 +1969,32 @@ def _fail_open(reason: str, user_hint: str = "分支守卫降级运行，推送�
 
 
 
+_STRUCTURED_REASON = {
+    REASON_CODE_DEPENDENCY_UNAVAILABLE: "port_unbound",
+    REASON_CODE_SCHEMA_MISSING: "missing_schema",
+    REASON_CODE_DB_UNAVAILABLE: "db_unavailable",
+    REASON_CODE_LOCK_STORE_READONLY: "lock_store_readonly",
+    REASON_CODE_RUNTIME_ERROR: "runtime_error",
+}
+
+
+def _structured_degraded_alert(reason_code: str, port_name: str = "", *,
+                               stage: str = "", repair: str = "",
+                               detail: str = "") -> str:
+    """Issue #6013：降级/阻断场景的脱敏结构化告警单行（stderr 与日志通道复用同一文本）。
+
+    字段用 ``key=value`` 单行输出：
+    - reason：故障类别（``port_unbound`` / ``missing_schema`` / ``db_unavailable`` /
+      ``lock_store_readonly`` / ``runtime_error``）；
+    - port：缺失端口名（缺表类无端口取 ``-``）；
+    - repair：可执行修复指引（已脱敏）；
+    - detail：白名单化的附带信息（如缺表表名），不含原始异常文本。
+    """
+    reason = _STRUCTURED_REASON.get(reason_code, reason_code or "unknown")
+    return (f"reason={reason} stage={stage or '-'} port={port_name or '-'} "
+            f"repair={repair or '-'} detail={detail or '-'}")
+
+
 def _fail_closed(reason: str, user_hint: str,
                  *, reason_code: str = "", exc: Exception | None = None,
                  exception_type: str = "", stage: str = "",
@@ -1998,14 +2026,21 @@ def _fail_closed(reason: str, user_hint: str,
                  if alert["exception_type"] else "")
     tables_field = (f"，tables={','.join(alert['missing_tables'])}"
                     if alert.get("missing_tables") else "")
+    port_name = _unverified_port_name(exc) if exc is not None else ""
+    if not port_name:
+        m = re.search(r"kernel port ['\"]([^'\"]+)['\"] is not bound", str(reason or ""))
+        port_name = m.group(1) if m else ""
+    structured = _structured_degraded_alert(
+        alert["reason_code"], port_name, stage=stage, repair=repair_hint,
+        detail=",".join(alert.get("missing_tables") or []))
     sys.stderr.write(
         f"\n[branch-guard] BLOCKED {user_hint}"
-        f"；reason_code={alert['reason_code']}{exc_field}{tables_field}\n")
+        f"；reason_code={alert['reason_code']}{exc_field}{tables_field} [{structured}]\n")
     sys.stderr.write(f"[branch-guard] 修复指引: {repair_hint}\n")
     try:
         log.warning(f"branch guard blocked "
                     f"{json.dumps(alert, ensure_ascii=False, sort_keys=True)}"
-                    f"；修复指引: {repair_hint}")
+                    f" [{structured}]；修复指引: {repair_hint}")
     except Exception:
         _safe_debug("branch guard blocked log write failed")
     _audit_fail_open(alert)
@@ -2326,6 +2361,11 @@ def _emit_stage_degrade_alert(repo_key: str, issues: list) -> None:
             stages.append(stage)
     hint = (f"分支守卫环节降级（{'/'.join(stages) or 'unknown'}），"
             "本次推送未包含该校验")
+    missing_stage = next((s for s in stages if s.endswith(":missing_schema")), "")
+    if missing_stage:
+        hint += (" [" + _structured_degraded_alert(
+            REASON_CODE_SCHEMA_MISSING, "", stage=missing_stage.split(":")[0],
+            repair=_schema_missing_hint()) + "]")
     _safe_debug(f"branch guard degraded stages={stages} repo_key={repo_key}")
     try:
         sys.stderr.write(f"[branch-guard] {hint}\n")
@@ -2648,10 +2688,15 @@ def _hook_main(argv: list | None = None) -> int:
             try:
                 release_branch_lease(repo_key, pushed)
             except Exception as e:
-                with contextlib.suppress(Exception):
-                    log.warning(f"branch guard release lease failed {repo_key}:{pushed}: {e}")
-                sys.stderr.write(f"\n[branch-guard] WARNING release lease failed "
-                                 f"{pushed}: {e}\n")
+                if _is_missing_schema(e):
+                    _guard_stage_failed(
+                        "release_lease:missing_schema",
+                        f"branch guard release lease failed {repo_key}:{pushed}: {e}")
+                else:
+                    with contextlib.suppress(Exception):
+                        log.warning(f"branch guard release lease failed {repo_key}:{pushed}: {e}")
+                    sys.stderr.write(f"\n[branch-guard] WARNING release lease failed "
+                                     f"{pushed}: {e}\n")
 
 
 def _block(log_message: str, user_message: str, code: str = "") -> None:
