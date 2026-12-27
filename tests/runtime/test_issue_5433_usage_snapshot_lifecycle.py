@@ -1,5 +1,6 @@
 import asyncio
 import errno
+import functools
 import gc
 import importlib
 import json
@@ -184,6 +185,56 @@ def test_collector_cleanup_abort_and_finish_are_idempotent():
     assert not os.path.exists(third)
     assert col.finish() == []
     assert col._tmpdir is None
+
+
+def test_atexit_hooks_removed_and_rebuilt_without_stale_callbacks(monkeypatch):
+    class _FakeAtexit:
+        def __init__(self):
+            self.hooks = []
+
+        def register(self, func, *args, **kwargs):
+            hook = functools.partial(func, *args, **kwargs) if args or kwargs else func
+            self.hooks.append(hook)
+
+        def unregister(self, func):
+            self.hooks = [hook for hook in self.hooks if hook is not func]
+
+    fake = _FakeAtexit()
+    monkeypatch.setattr(uc, "atexit", fake)
+    col = uc.UsageCollector("codex")
+    first = col._workdir()
+    assert len(fake.hooks) == 1
+    first_hook = fake.hooks[0]
+    first_hook()
+    assert not os.path.exists(first)
+    assert col._tmpdir is None
+    assert getattr(col, "_atexit_hook", None) is None
+    assert fake.hooks == []
+    col._cleanup()
+    col.abort()
+    assert fake.hooks == []
+    second = col._workdir()
+    assert len(fake.hooks) == 1
+    second_hook = fake.hooks[0]
+    assert second_hook is not first_hook
+    col._cleanup()
+    col._cleanup()
+    col.abort()
+    assert fake.hooks == []
+    assert not os.path.exists(second)
+    third = col._workdir()
+    assert len(fake.hooks) == 1
+    third_hook = fake.hooks[-1]
+    col.abort()
+    assert fake.hooks == []
+    assert getattr(col, "_atexit_hook", None) is None
+    assert not os.path.exists(third)
+    ref = weakref.ref(col)
+    del col
+    gc.collect()
+    assert ref() is None
+    assert third_hook() is None
+    assert fake.hooks == []
 
 
 def test_dropped_collector_cleans_snapshot_without_finish():

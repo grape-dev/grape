@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import atexit
 import errno
+import functools
 import hashlib
 import json
 import logging
@@ -391,7 +392,7 @@ class UsageCollector:
         self._fed: List[Dict[str, Any]] = []
         self._turn = 0
         self._tmpdir: Optional[str] = None
-        self._atexit_ref = None
+        self._atexit_hook = None
         self._exported: Dict[str, str] = {}
 
 
@@ -606,13 +607,10 @@ class UsageCollector:
             return False
 
     def _cleanup(self) -> None:
-        _ref = getattr(self, "_atexit_ref", None)
-        if _ref is not None:
-            self._atexit_ref = None
-            try:
-                atexit.unregister(_cleanup_snapshot_at_exit, _ref)
-            except Exception:
-                pass
+        _hook = getattr(self, "_atexit_hook", None)
+        if _hook is not None:
+            self._atexit_hook = None
+            atexit.unregister(_hook)
         _tmpdir = getattr(self, "_tmpdir", None)
         self._tmpdir = None
         if _tmpdir and os.path.isdir(_tmpdir):
@@ -632,9 +630,9 @@ class UsageCollector:
         if not self._tmpdir or not os.path.isdir(self._tmpdir):
             self._cleanup()
             self._tmpdir = tempfile.mkdtemp(prefix=f"grape-usage-{os.getpid()}-")
-            _ref = weakref.ref(self)
-            self._atexit_ref = _ref
-            atexit.register(_cleanup_snapshot_at_exit, _ref)
+            _hook = functools.partial(_cleanup_snapshot_at_exit, weakref.ref(self))
+            self._atexit_hook = _hook
+            atexit.register(_hook)
         return self._tmpdir
 
 
