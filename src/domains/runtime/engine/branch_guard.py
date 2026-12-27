@@ -9,6 +9,7 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 import contextlib
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -879,6 +880,7 @@ def branch_lease(repo_key: str, head_branch: str, expected_remote_sha: str | Non
 SHA_PRECHECK_ENV = "GRAPE_BRANCH_GUARD_SHA_PRECHECK"
 SHA_UNAVAILABLE_WINDOW_SECONDS = 60.0
 _SHA_UNAVAILABLE_DEDUPER = None
+_SHA_UNAVAILABLE_DEDUPER_LOCK = threading.Lock()
 
 
 def _sha_precheck_enabled() -> bool:
@@ -889,9 +891,11 @@ def _sha_precheck_enabled() -> bool:
 def _sha_unavailable_deduper():
     global _SHA_UNAVAILABLE_DEDUPER
     if _SHA_UNAVAILABLE_DEDUPER is None:
-        from src.kernel.log_dedupe import WindowDeduper
-        _SHA_UNAVAILABLE_DEDUPER = WindowDeduper(
-            SHA_UNAVAILABLE_WINDOW_SECONDS, max_keys=4096)
+        with _SHA_UNAVAILABLE_DEDUPER_LOCK:
+            if _SHA_UNAVAILABLE_DEDUPER is None:
+                from src.kernel.log_dedupe import WindowDeduper
+                _SHA_UNAVAILABLE_DEDUPER = WindowDeduper(
+                    SHA_UNAVAILABLE_WINDOW_SECONDS, max_keys=4096)
     return _SHA_UNAVAILABLE_DEDUPER
 
 
@@ -988,7 +992,10 @@ def _ancestor_relation(ancestor: str, descendant: str, repo_dir: str = "",
                 try:
                     from src.domains.mgmt.public import workflow_probe_token
                     _token = workflow_probe_token(repo_key) or ""
-                except Exception:
+                except Exception as _e:
+                    log.debug(
+                        f"branch guard token probe unavailable "
+                        f"repo={repo_key}: {type(_e).__name__}: {_e}")
                     _token = ""
             _fetch_missing_commit(missing[0], repo_dir, target,
                                   token=_token, repo_key=repo_key)
