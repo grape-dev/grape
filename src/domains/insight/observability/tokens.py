@@ -273,13 +273,20 @@ def summary(user=None, repo: str = "", range_str: str = DEFAULT_RANGE,
             "equal": e["total"]["total"] == t["total"]["total"] == s["total"]["total"]}
 
 def _engine_names(ids: List[int]) -> Dict[int, str]:
+    """engine_id → 引擎名（agent_runtimes.name）。
+
+    `obs_llm_usage.engine_id` = `agent_tasks.runtime_id`（采集链 `_attribution`），
+    即 `agent_runtimes.id` —— 名称必须按这个 id 空间反查；旧实现拿它查
+    `runtime_credentials.id`（凭据 id 空间）→ 查无行 → name 恒空（Issue #6485）。
+    引擎名与 ENGINES 清单（engine/descriptors 注册键）一致（atomcode / codearts-acp）。
+    """
     ids = sorted({int(i) for i in ids if i})
     if not ids:
         return {}
     from src.domains.runtime import public as runtime_public
     out: Dict[int, str] = {}
     try:
-        for rid, nm in runtime_public.runtime_credential_display_names(ids):
+        for rid, nm in runtime_public.runtime_engine_names(ids):
             out[int(rid)] = str(nm or "")
     except Exception as e:
         log.warning(f"obs tokens engine names failed: {e}")
