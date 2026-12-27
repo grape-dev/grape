@@ -91,8 +91,8 @@ _MIGRATION_005_PATH = os.path.join(
     _repo_root(__file__), "scripts", "migrations", "005_outbox_purge_index.py",
 )
 
-_MIGRATION_011_PATH = os.path.join(
-    _repo_root(__file__), "scripts", "migrations", "011_channel_health_owner_last_ok.py",
+_MIGRATION_014_PATH = os.path.join(
+    _repo_root(__file__), "scripts", "migrations", "014_channel_health_owner_last_ok.py",
 )
 
 _CURRENT_ENGINE: "Optional[object]" = None
@@ -191,21 +191,21 @@ def run_startup_migration(db_path: str) -> dict:
                 mig005.ensure_purge_index(conn)
         except Exception as e:
             log.warning("[startup-migration] 005 purge index failed: %s", e)
-        mig_011 = {"added": [], "error": None}
+        mig_014 = {"added": [], "error": None}
         try:
-            mig011 = _load_migration_script(_MIGRATION_011_PATH, "migrations_011")
-            if mig011 is not None:
-                added = mig011.ensure_owner_last_ok_columns(conn)
-                mig_011["added"] = added
+            mig014 = _load_migration_script(_MIGRATION_014_PATH, "migrations_014")
+            if mig014 is not None:
+                added = mig014.ensure_owner_last_ok_columns(conn)
+                mig_014["added"] = added
                 if added:
-                    log.info("[startup-migration] 011 channel health columns added: %s", added)
+                    log.info("[startup-migration] 014 channel health columns added: %s", added)
         except Exception as e:
-            mig_011["error"] = str(e)
-            log.warning("[startup-migration] 011 channel health columns failed: %s", e)
+            mig_014["error"] = str(e)
+            log.warning("[startup-migration] 014 channel health columns failed: %s", e)
         conn.commit()
         return {"user": 0, "repo": 0, "installations": [],
                 "backfill": "moved-to-002_drop_legacy_im",
-                "migration_011": mig_011}
+                "migration_014": mig_014}
     finally:
         try:
             conn.close()

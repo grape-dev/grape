@@ -1,4 +1,4 @@
-"""迁移 011_channel_health_owner_last_ok（Issue #6816）—— IM 侧幂等补列。
+"""迁移 014_channel_health_owner_last_ok（Issue #6816）—— IM 侧幂等补列。
 
 背景：渠道健康仓储按全列读写 ``owner_id`` / ``last_ok_at``（Issue #6662 新增列），
 新装库由 ``runtime/schema_ddl._CHANNEL_HEALTH_DDL`` 直接带列；存量库的列
@@ -15,8 +15,8 @@
 用法：
 
     cd <repo-root>
-    .venv/bin/python scripts/migrations/011_channel_health_owner_last_ok.py --dry-run
-    .venv/bin/python scripts/migrations/011_channel_health_owner_last_ok.py
+    .venv/bin/python scripts/migrations/014_channel_health_owner_last_ok.py --dry-run
+    .venv/bin/python scripts/migrations/014_channel_health_owner_last_ok.py
 """
 from __future__ import annotations
 
@@ -31,10 +31,6 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(_MIGRATION_DIR))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from src.domains.runtime.migrations.channel_health_owner_last_ok import COLUMNS, TABLE  # noqa: E402
-from src.kernel.db_health import is_sqlite_conn  # noqa: E402
-
-
 def _columns(conn, table: str) -> list:
     """列名列表；表不在本库返回空列表，探列本身失败 raise（不吞错）。
 
@@ -42,6 +38,7 @@ def _columns(conn, table: str) -> list:
     PRAGMA table_info、其余走 information_schema；探列异常向上传播，由调用方
     区分「表不在本库」（空列表）与「探列失败」（异常），不静默混同。
     """
+    from src.kernel.db_health import is_sqlite_conn
     if is_sqlite_conn(conn):
         return [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
     rows = conn.execute(
@@ -58,9 +55,10 @@ def ensure_owner_last_ok_columns(conn) -> list:
     由启动链的 ``_CHANNEL_HEALTH_DDL`` 带列，本函数只给存量表补列。
     补列失败 raise（列缺失会让健康态恒 1054，静默通过比失败更危险）。
     """
+    from src.domains.runtime.migrations.channel_health_owner_last_ok import COLUMNS, TABLE
     existing = _columns(conn, TABLE)
     if not existing:
-        _log.info("[011] %s 不在本库（新库由建表 DDL 直带列）", TABLE)
+        _log.info("[014] %s 不在本库（新库由建表 DDL 直带列）", TABLE)
         return []
     added: list = []
     for name, ddl in COLUMNS:
@@ -82,6 +80,7 @@ def main() -> int:
     args = ap.parse_args()
 
     from src.domains.runtime.im.engine_wiring import _connect, default_db_path, _is_mysql_backend
+    from src.domains.runtime.migrations.channel_health_owner_last_ok import COLUMNS, TABLE
     backend = "mysql" if _is_mysql_backend() else "sqlite"
     conn = _connect(args.db or default_db_path())
     try:
