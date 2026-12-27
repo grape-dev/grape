@@ -14,6 +14,8 @@
 3. 续签路由：终态任务直接 403；令牌已撤销 403；其余沿用 `valid` / `expired` 判定并保留
    过期未轮换令牌的自愈路径。
 4. 引擎同步：终态任务在读取任务行后直接返回空串，不轮换不写库。
+5. 失败分类：`classify_session_token_failure` 在回退 `SNAPSHOT_EXPIRED` 前消费 `revoked`，
+   已撤销令牌（过期后）返回 `TOKEN_REVOKED_OR_TASK_FINISHED`；valid 令牌（含宽限期）语义不变。
 
 ## 决策记录
 
