@@ -37,6 +37,24 @@ function wbTinyLoadingHtml(text) {
     '</div></div></div>';
 }
 
+function _i18nT(key, vars, fallback) {
+  try {
+    var _i18n = (typeof window !== 'undefined' && window.I18N) || (typeof I18N !== 'undefined' ? I18N : null);
+    if (_i18n && typeof _i18n.t === 'function') {
+      var v = _i18n.t(key, vars, fallback);
+      if (v !== undefined && v !== null) return v;
+    }
+  } catch (e) {}
+  return fallback !== undefined ? fallback : (key || '');
+}
+function _i18nLang() {
+  try {
+    var _i18n = (typeof window !== 'undefined' && window.I18N) || (typeof I18N !== 'undefined' ? I18N : null);
+    if (_i18n && typeof _i18n.getLang === 'function') return _i18n.getLang();
+  } catch (e) {}
+  return 'zh';
+}
+
 // ═══════════════════════════════════════════════════════════════
 // 场景自定义环境变量（custom_fields）前端共享校验规则（Issue #236）
 // 供 dashboard.js / scene-market.js 复用：大写校验 + 保留冲突校验 + 密钥识别
@@ -418,7 +436,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     if (!_fn && repo.owner && repo.name) _fn = repo.owner + '/' + repo.name;
     if (!_fn) {
       return '<span style="color:var(--t3);font-weight:500">'
-        + (I18N.t('app.repo.pick_first') || '请先在仓库下拉里选择一个仓库') + '</span>';
+        + (_i18nT('app.repo.pick_first') || '请先在仓库下拉里选择一个仓库') + '</span>';
     }
     var _prov = _rk.indexOf(':') > 0 ? _rk.slice(0, _rk.indexOf(':')) : '';
     var _repoLink = repo.web_url || repo.webUrl || '';
@@ -467,10 +485,10 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   function _orgProjectLink(orgId) {
     var _cur = currentRepo() || {};
     var id = String(orgId || _cur.orgId || localStorage.getItem('current_org_id') || '');
-    var label = I18N.t('app.repo.org_project') || '组织项目';
+    var label = _i18nT('app.repo.org_project') || '组织项目';
     if (!id) return '<span style="color:var(--t2);font-weight:500">' + label + '</span>';
     var safe = id.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-    var title = I18N.t('organizations.workbench.demands.title') || '组织需求';
+    var title = _i18nT('organizations.workbench.demands.title') || '组织需求';
     return '<a href="javascript:void(0)" onclick="app._openOrgDemandCenter(\'' + safe + '\')" style="color:var(--a);font-weight:600;text-decoration:none" title="' + title + '">' + label + ' ↗</a>';
   }
 
@@ -781,7 +799,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     });
     var html = '';
     if (pinned.length) {
-      html += '<optgroup label="' + _escOpt(I18N.t('app.repo.pinned_group') || '置顶') + '">';
+      html += '<optgroup label="' + _escOpt(_i18nT('app.repo.pinned_group') || '置顶') + '">';
       pinned.forEach(function(r) {
         var _rkPin = r.repo_key || '';
         var _valPin = _rkPin || r.full_name;
@@ -795,7 +813,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
           var _ownerPin = String(r.full_name || '').split('/')[0] || '';
           var _orgNamePin = String(r.org_name || '').trim();
           var _prefixPin = _orgNamePin || _ownerPin;
-          _labelPin = _prefixPin + ' / ' + (I18N.t('app.repo.org_project') || '组织项目');
+          _labelPin = _prefixPin + ' / ' + (_i18nT('app.repo.org_project') || '组织项目');
         } else {
           _labelPin = r.full_name;
         }
@@ -806,14 +824,14 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       html += '</optgroup>';
     }
     if (_orgProjects.length) {
-      html += '<optgroup label="' + _escOpt(I18N.t('app.repo.org_group') || '组织') + '">';
+      html += '<optgroup label="' + _escOpt(_i18nT('app.repo.org_group') || '组织') + '">';
       _orgProjects.forEach(function(r) {
         var selected = current && current.fullName === r.full_name ? ' selected' : '';
         // 组织自动仓库就是组织项目入口；关联仓库仍按真实仓库名展示。
         var _owner = String(r.full_name || '').split('/')[0] || '';
         var _orgName = String(r.org_name || '').trim();
         var _prefix = _orgName || _owner;
-        var _orgLabel = _prefix + ' / ' + (I18N.t('app.repo.org_project') || '组织项目');
+        var _orgLabel = _prefix + ' / ' + (_i18nT('app.repo.org_project') || '组织项目');
         html += '<option value="' + _escOpt(r.repo_key || r.full_name) + '"'
           + (r.repo_key ? ' data-rk="' + _escOpt(r.repo_key) + '"' : '') + selected + '>'
           + _escOpt(_orgLabel) + '</option>';
@@ -835,7 +853,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       var list = groups[p];
       if (!list || !list.length) return;
       var _groupLabel = (_ctxForGroup.isPersonal
-        ? (I18N.t('app.repo.personal_group') || '个人仓') + ' / ' : '') + platformLabelOf(p);
+        ? (_i18nT('app.repo.personal_group') || '个人仓') + ' / ' : '') + platformLabelOf(p);
       html += '<optgroup label="' + _escOpt(_groupLabel) + '">';
       list.forEach(function(r) {
         // 同名仓可能同时托管在多个平台：下拉的 value 必须唯一，否则两个同名项的 value 相同，
@@ -859,7 +877,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
         (_extGroups[p] = _extGroups[p] || []).push(r);
       });
       Object.keys(_extGroups).forEach(function(p) {
-        html += '<optgroup label="' + _escOpt((I18N.t('app.repo.external_group') || '外部协作仓') + ' / ' + platformLabelOf(p)) + '">';
+        html += '<optgroup label="' + _escOpt((_i18nT('app.repo.external_group') || '外部协作仓') + ' / ' + platformLabelOf(p)) + '">';
         _extGroups[p].forEach(function(r) {
           var rk = r.repo_key || '';
           html += '<option value="' + _escOpt(rk || r.full_name) + '"'
@@ -871,9 +889,9 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       });
     }
     if (!repos.length && (q || (_sidebarProviders && _sidebarProviders.length))) {
-      html += '<option value="" disabled>' + _escOpt(I18N.t('app.repo.no_match') || '无匹配仓库') + '</option>';
+      html += '<option value="" disabled>' + _escOpt(_i18nT('app.repo.no_match') || '无匹配仓库') + '</option>';
     }
-    html += '<option value="__add__">＋ ' + _escOpt(I18N.t('app.repo.add_new') || '新增仓库托管') + '</option>';
+    html += '<option value="__add__">＋ ' + _escOpt(_i18nT('app.repo.add_new') || '新增仓库托管') + '</option>';
     sel.innerHTML = html;
     sel.onclick = null;
     _syncCurrentRepoKeyFromSelect();
@@ -986,7 +1004,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     var allOn = !(_sidebarProviders && _sidebarProviders.length);
     var html = '<button type="button" class="sb-repochip' + (allOn ? ' on' : '')
       + '" aria-pressed="' + (allOn ? 'true' : 'false') + '" onclick="app.clearRepoProviders(event)">'
-      + _escOpt(I18N.t('app.repo.provider_all') || '全部') + '</button>';
+      + _escOpt(_i18nT('app.repo.provider_all') || '全部') + '</button>';
     order.forEach(function(p) {
       var on = _sidebarProviders.indexOf(p) >= 0;
       var icon = (typeof window.platformIcon === 'function') ? window.platformIcon(p, 12) : '';
@@ -1031,7 +1049,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   function _renderRepoPickerList(sel) {
     var list = $('repoPickerList');
     if (!list || !sel) return;
-    var openTitle = I18N.t('app.repo.open_on_platform') || '在平台打开';
+    var openTitle = _i18nT('app.repo.open_on_platform') || '在平台打开';
     var html = '';
     function optHtml(o) {
       var v = String(o.value == null ? '' : o.value);
@@ -1053,8 +1071,8 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       var pinHtml = '';
       if (rec && rec.repo_key) {
         var fav = !!rec.is_favorite;
-        var pinTitle = fav ? (I18N.t('app.repo.unpin') || '取消置顶')
-                           : (I18N.t('app.repo.pin') || '置顶');
+        var pinTitle = fav ? (_i18nT('app.repo.unpin') || '取消置顶')
+                           : (_i18nT('app.repo.pin') || '置顶');
         pinHtml = '<button type="button" class="sb-repoopt-pin' + (fav ? ' on' : '')
           + '" data-rk="' + _escOpt(rec.repo_key) + '"'
           + ' title="' + _escOpt(pinTitle) + '" aria-label="' + _escOpt(pinTitle) + '"'
@@ -1084,7 +1102,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     });
     if (!html) {
       html = '<div class="sb-repoopt-empty">'
-        + _escOpt(I18N.t('app.repo.no_match') || '无匹配仓库') + '</div>';
+        + _escOpt(_i18nT('app.repo.no_match') || '无匹配仓库') + '</div>';
     }
     list.innerHTML = html;
   }
@@ -1135,7 +1153,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       label.setAttribute('title', text);
       label.classList.remove('is-placeholder');
     } else {
-      label.textContent = I18N.t('app.repo.select') || '选择仓库...';
+      label.textContent = _i18nT('app.repo.select') || '选择仓库...';
       label.removeAttribute('title');
       label.classList.add('is-placeholder');
     }
@@ -1271,7 +1289,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
         if (all[j] && all[j].is_favorite) favCount += 1;
       }
       if (favCount >= _REPO_PIN_LIMIT) {
-        showToast(I18N.t('app.repo.pin_limit', { limit: _REPO_PIN_LIMIT })
+        showToast(_i18nT('app.repo.pin_limit', { limit: _REPO_PIN_LIMIT })
           || ('置顶已达上限 ' + _REPO_PIN_LIMIT + ' 个'));
         return;
       }
@@ -1283,7 +1301,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       repo.favorite_at = (repo.is_favorite && d && d.favorite_at) || '';
       _paintSidebarRepoOptions();
     }).catch(function (e) {
-      showToast((I18N.t('app.repo.pin_failed') || '置顶操作失败') + ': ' + errMsg(e));
+      showToast((_i18nT('app.repo.pin_failed') || '置顶操作失败') + ': ' + errMsg(e));
     });
   }
 
@@ -1397,7 +1415,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
             (ctx.prefix || '') + '/' + (window.location.search || ''));
         }
       } catch (e) {}
-      showToast(I18N.t('app.deeplink.repo_not_found') ||
+      showToast(_i18nT('app.deeplink.repo_not_found') ||
                 '无法通过该链接进入：仓库不存在、未托管或你没有权限', '', 6000);
       return false;
     }).catch(function () { return cachedHit; });
@@ -1414,7 +1432,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     if (typeof window[name] === 'function') { cb(); return; }
     if (tries >= 40) {
       const pc = document.getElementById('pageContent');
-      if (pc) pc.innerHTML = '<div class="error">' + (I18N.t('common.load_failed') || '加载失败') +
+      if (pc) pc.innerHTML = '<div class="error">' + (_i18nT('common.load_failed') || '加载失败') +
         '（' + name + '）</div>';
       return;
     }
@@ -1589,17 +1607,12 @@ function loadEngineMeta() {
 }
 
   function _tSafe(key, fallback, vars) {
-    try {
-      return (typeof I18N !== 'undefined' && I18N && I18N.t) ? I18N.t(key, vars || null, fallback) : fallback;
-    } catch (e) { return fallback; }
+    return _i18nT(key, vars || null, fallback);
   }
   window._tSafe = _tSafe;
 
   function _langSafe() {
-    try {
-      return (typeof I18N !== 'undefined' && I18N && typeof I18N.getLang === 'function')
-        ? I18N.getLang() : 'zh';
-    } catch (e) { return 'zh'; }
+    return _i18nLang();
   }
 
   function showApp() {
@@ -1841,10 +1854,10 @@ function loadEngineMeta() {
     var el = $('userRole');
     if (!el) return;
     var apply = function (isAdmin) {
-      el.textContent = isAdmin ? I18N.t('dashboard.admin') : I18N.t('dashboard.member');
+      el.textContent = isAdmin ? _i18nT('dashboard.admin') : _i18nT('dashboard.member');
     };
     var applyRole = function (role) {
-      if (role === 'owner') el.textContent = I18N.t('dashboard.owner') || '组织所有者';
+      if (role === 'owner') el.textContent = _i18nT('dashboard.owner') || '组织所有者';
       else apply(role === 'admin');
     };
     var fallbackOrgRole = function () {
@@ -1866,7 +1879,7 @@ function loadEngineMeta() {
       r.orgId || (window._managedRepoOrgMap && window._managedRepoOrgMap[r.fullName])
       || localStorage.getItem('current_org_id') || ''
     );
-    if (!orgId) { el.textContent = I18N.t('dashboard.member'); return; }
+    if (!orgId) { el.textContent = _i18nT('dashboard.member'); return; }
     // 组织成员角色是用户实际所属（/orgs.role），authz 绑定可能滞后；
     // 侧栏只表达“在当前组织是什么角色”，以成员关系为准。
     fallbackOrgRole();
@@ -2017,8 +2030,8 @@ function loadEngineMeta() {
     var action = '(window.openCreateOrgModal?window.openCreateOrgModal():app.nav(\'organizations\',\'__create__\'));' + close;
     // 空间切换器与组织页共用这个入口，但两处对同一动作的称呼不同（空间 / 组织）。
     var label = variant
-      ? (I18N.t("organizations.switch_org.create") || "＋ 创建空间")
-      : (I18N.t("organizations.create_org") || "＋ 创建组织");
+      ? (_i18nT("organizations.switch_org.create") || "＋ 创建空间")
+      : (_i18nT("organizations.create_org") || "＋ 创建组织");
     if (variant) {
       return '<div class="wb-space-foot"><div class="' + variant + '" onclick="' + action + '">' + label + '</div></div>';
     }
@@ -2187,7 +2200,7 @@ function loadEngineMeta() {
   // I18N.t 未命中返回 key 本身，故不再拼不可达的 `|| '中文兜底'` 链。
   function _repoEmptyPlaceholderHtml(opts) {
     var o = opts || {};
-    var title = o.title || I18N.t('organizations.switch_org.no_repos');
+    var title = o.title || _i18nT('organizations.switch_org.no_repos');
     var hint = o.hint || '';
     return '<div class="wb-empty">' +
       '<div class="wb-empty-card">' +
@@ -2195,7 +2208,7 @@ function loadEngineMeta() {
       '<div class="wb-empty-t">' + title + '</div>' +
       (hint ? '<div class="wb-empty-d">' + hint + '</div>' : '') +
       '<button type="button" class="btn-p wb-empty-btn" onclick="app.goToRepos()">' +
-      I18N.t('app.repo.back_to_select') + '</button>' +
+      _i18nT('app.repo.back_to_select') + '</button>' +
       '</div>' +
       '</div>';
   }
@@ -2210,8 +2223,8 @@ function loadEngineMeta() {
   // 组织空态主体（无跨组织仓库请求、不沿用上一个仓库的场景/webhook）。
   function _orgEmptyPlaceholderHtml() {
     return _repoEmptyPlaceholderHtml({
-      title: I18N.t('app.repo.org_scope_empty'),
-      hint: I18N.t('app.repo.org_empty_hint')
+      title: _i18nT('app.repo.org_scope_empty'),
+      hint: _i18nT('app.repo.org_empty_hint')
     });
   }
 
@@ -2229,7 +2242,7 @@ function loadEngineMeta() {
       mv.style.zIndex = '';
     }
     var pt = $('pageTitle');
-    if (pt) pt.textContent = I18N.t('app.current_project');
+    if (pt) pt.textContent = _i18nT('app.current_project');
     var rt = $('repoTitle');
     if (rt) rt.textContent = '';
     var pc = $('pageContent');
@@ -2254,33 +2267,33 @@ function loadEngineMeta() {
     var menu = document.getElementById('tbOrgMenu');
     if (!menu) return;
     _warmOrgNamespaces();
-    menu.innerHTML = '<div class="wb-space-note">' + (I18N.t("organizations.loading") || "加载中...") + '</div>';
+    menu.innerHTML = '<div class="wb-space-note">' + (_i18nT("organizations.loading") || "加载中...") + '</div>';
     _fetchOrgs(true).then(function(orgs) {
       if (!orgs || orgs.length === 0) {
-        menu.innerHTML = '<div class="wb-space-note">' + (I18N.t("organizations.no_orgs") || "暂无组织") + '</div>'
+        menu.innerHTML = '<div class="wb-space-note">' + (_i18nT("organizations.no_orgs") || "暂无组织") + '</div>'
           + _orgCreateMenuItem('tbOrgMenu', 'wb-space-create');
         return;
       }
       var currentId = _ensureOrgContext(orgs);
-      var html = '<div class="wb-space-group">' + (I18N.t("organizations.switch_org.title") || "切换空间") + '</div>';
+      var html = '<div class="wb-space-group">' + (_i18nT("organizations.switch_org.title") || "切换空间") + '</div>';
       orgs.forEach(function(o) {
         var isActive = String(o.id) === String(currentId);
-        var current = isActive ? '<span class="wb-space-current">' + (I18N.t("organizations.switch_org.current") || "当前") + '</span>' : '';
+        var current = isActive ? '<span class="wb-space-current">' + (_i18nT("organizations.switch_org.current") || "当前") + '</span>' : '';
         // 团队空间行尾提供「查看空间」入口，点击进入该空间详情（对齐现网「管理」行为，仅换文案）；
         // 个人空间不显示，避免无意义的详情跳转。
         var manage = '';
 if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
           manage = '<span role="button" class="wb-space-ov"'
-            + ' title="' + (I18N.t("organizations.detail.open") || "打开组织管理") + '"'
+            + ' title="' + (_i18nT("organizations.detail.open") || "打开组织管理") + '"'
             + ' onclick="event.stopPropagation();app._openOrgManagement(\'' + _escOpt(o.id) + '\');app._closeOrgDropdown()">'
-            + (I18N.t("organizations.switch_org.view") || "查看空间") + '</span>';
+            + (_i18nT("organizations.switch_org.view") || "查看空间") + '</span>';
         }
         html += '<div class="wb-space-item' + (isActive ? ' on' : '') + '"'
           + ' onclick="app.switchOrg(\'' + _escOpt(o.id) + '\');app._closeOrgDropdown()">'
           + '<span class="wb-space-avatar">' + _orgInitials(o) + '</span>'
           + '<span class="wb-space-t">'
           + '<b><span class="wb-space-name" title="' + _escOpt(o.name || '') + '">' + _escOpt(o.name || '') + '</span>' + current + '</b>'
-          + '<small>' + (o.member_count || 1) + ' ' + (I18N.t("organizations.members") || "成员") + ' · ' + (o.role || 'member') + '</small>'
+          + '<small>' + (o.member_count || 1) + ' ' + (_i18nT("organizations.members") || "成员") + ' · ' + (o.role || 'member') + '</small>'
           + '</span>'
           + manage
           + '</div>';
@@ -2288,7 +2301,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       html += _orgCreateMenuItem('tbOrgMenu', 'wb-space-create');
       menu.innerHTML = html;
     }).catch(function() {
-      menu.innerHTML = '<div style="padding:8px 12px;color:var(--r);font-size:12px">' + (I18N.t("organizations.load_failed", {msg: ""}) || "加载失败") + '</div>';
+      menu.innerHTML = '<div style="padding:8px 12px;color:var(--r);font-size:12px">' + (_i18nT("organizations.load_failed", {msg: ""}) || "加载失败") + '</div>';
     });
   }
   // 顶栏与空间切换列表共用同一套首字母规则，避免两处展示不一致。
@@ -2351,10 +2364,10 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     var menu = document.getElementById('lobbyOrgMenu');
     if (!menu) return;
     _warmOrgNamespaces();
-    menu.innerHTML = '<div style="padding:8px 12px;color:var(--t3);font-size:12px">' + (I18N.t("organizations.loading") || "加载中...") + '</div>';
+    menu.innerHTML = '<div style="padding:8px 12px;color:var(--t3);font-size:12px">' + (_i18nT("organizations.loading") || "加载中...") + '</div>';
     _fetchOrgs(true).then(function(orgs) {
       if (!orgs || orgs.length === 0) {
-        menu.innerHTML = '<div style="padding:8px 12px;color:var(--t3);font-size:12px">' + (I18N.t("organizations.no_orgs") || "暂无组织") + '</div>'
+        menu.innerHTML = '<div style="padding:8px 12px;color:var(--t3);font-size:12px">' + (_i18nT("organizations.no_orgs") || "暂无组织") + '</div>'
           + _orgCreateMenuItem('lobbyOrgMenu');
         return;
       }
@@ -2364,20 +2377,20 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         var isActive = String(o.id) === String(currentId);
         var bg = isActive ? 'var(--a)' : 'transparent';
         var fg = isActive ? '#fff' : 'var(--t1)';
-        var badge = o.is_personal ? ' <span style="font-size:9px;padding:1px 4px;border-radius:3px;background:' + (isActive ? 'rgba(255,255,255,.2)' : 'var(--bg)') + ';color:' + (isActive ? '#fff' : 'var(--t3)') + '">' + (I18N.t("organizations.badge_personal") || "默认") + '</span>' : '';
+        var badge = o.is_personal ? ' <span style="font-size:9px;padding:1px 4px;border-radius:3px;background:' + (isActive ? 'rgba(255,255,255,.2)' : 'var(--bg)') + ';color:' + (isActive ? '#fff' : 'var(--t3)') + '">' + (_i18nT("organizations.badge_personal") || "默认") + '</span>' : '';
         // 团队组织行内「管理」入口；个人组织不显示。
         var manage = '';
         if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
-          manage = '<span role="button" title="' + (I18N.t("organizations.detail.open") || "打开组织管理") + '"'
+          manage = '<span role="button" title="' + (_i18nT("organizations.detail.open") || "打开组织管理") + '"'
             + ' onclick="event.stopPropagation();app._openOrgManagement(\'' + _escOpt(o.id) + '\');var m=document.getElementById(\'lobbyOrgMenu\');if(m)m.style.display=\'none\'"'
             + ' style="flex-shrink:0;padding:3px 8px;border:1px solid ' + (isActive ? 'rgba(255,255,255,.35)' : 'var(--b)') + ';border-radius:6px;font-size:10px;font-weight:600;color:' + (isActive ? '#fff' : 'var(--a)') + ';background:' + (isActive ? 'rgba(255,255,255,.12)' : 'transparent') + ';cursor:pointer;margin-left:4px">'
-            + (I18N.t("common.manage") || "管理") + '</span>';
+            + (_i18nT("common.manage") || "管理") + '</span>';
         }
         html += '<div onclick="app.switchOrg(\'' + _escOpt(o.id) + '\');var m=document.getElementById(\'lobbyOrgMenu\');if(m)m.style.display=\'none\';app._updateLobbyOrgName()" style="cursor:pointer;padding:7px 12px;border-radius:8px;background:' + bg + ';color:' + fg + ';display:flex;align-items:center;gap:8px;margin:2px 0" onmouseover="if(!this.dataset.active){this.style.background=\'var(--bg)\'}" onmouseout="if(!this.dataset.active){this.style.background=\'transparent\'}" data-active="' + (isActive ? '1' : '') + '">'
           + '<span style="font-size:13px">🏢</span>'
           + '<div style="flex:1;min-width:0">'
           + '<div style="font-size:12px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + (o.name || '') + badge + '</div>'
-          + '<div style="font-size:10px;opacity:.7">' + (o.member_count || 1) + ' ' + (I18N.t("organizations.members") || "成员") + ' · ' + (o.role || 'member') + '</div>'
+          + '<div style="font-size:10px;opacity:.7">' + (o.member_count || 1) + ' ' + (_i18nT("organizations.members") || "成员") + ' · ' + (o.role || 'member') + '</div>'
           + '</div>'
           + manage
           + '</div>';
@@ -2385,7 +2398,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       html += _orgCreateMenuItem('lobbyOrgMenu');
       menu.innerHTML = html;
     }).catch(function() {
-      menu.innerHTML = '<div style="padding:8px 12px;color:var(--r);font-size:12px">' + (I18N.t("organizations.load_failed", {msg: ""}) || "加载失败") + '</div>';
+      menu.innerHTML = '<div style="padding:8px 12px;color:var(--r);font-size:12px">' + (_i18nT("organizations.load_failed", {msg: ""}) || "加载失败") + '</div>';
     });
   }
   function _updateLobbyOrgName() {
@@ -2447,8 +2460,8 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     var bindError = params.get('bind_error');
     if (bindSuccess) {
       var label = (typeof window.platformLabel === 'function' && window.platformLabel(bindSuccess)) || bindSuccess;
-      showToast(I18N.t('app.login.bind_success', {label: label}),
-                I18N.t('app.login.bind_success_desc'));
+      showToast(_i18nT('app.login.bind_success', {label: label}),
+                _i18nT('app.login.bind_success_desc'));
       // D43: 绑定成功后清除仓库缓存，下次拉取获取含新平台的仓库
       localStorage.removeItem(REPO_CACHE_KEY);
       localStorage.removeItem('repo_member_cache');
@@ -2497,7 +2510,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       // P0-3：解码失败按“参数无效”处理（bind_error=100%25 会抛 URIError 中断 init）
       var rawErr = _safeDecodeParam(bindError.replace(/\+/g, ' '));
       var friendlyMsg = _translateOAuthError(rawErr || '');
-      showToast(I18N.t('app.login.bind_failed'), friendlyMsg);
+      showToast(_i18nT('app.login.bind_failed'), friendlyMsg);
       var cleanUrl2 = window.location.pathname + window.location.hash;
       window.history.replaceState({}, '', cleanUrl2);
     }
@@ -2511,8 +2524,8 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         if (typeof window._accountFetchTransferContext === 'function') {
           window._accountFetchTransferContext(needTransfer);
         } else {
-          showToast(I18N.t('app.login.bind_failed'),
-                    I18N.t('app.account.transfer_context_expired'));
+          showToast(_i18nT('app.login.bind_failed'),
+                    _i18nT('app.account.transfer_context_expired'));
         }
       }, 500);
       var cleanUrl3 = window.location.pathname + window.location.hash;
@@ -2522,19 +2535,19 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
 
   // OAuth 错误翻译——将错误码翻译为用户可理解的语言
   function _translateOAuthError(msg) {
-    if (!msg) return I18N.t('app.login.bind_failed_retry');
+    if (!msg) return _i18nT('app.login.bind_failed_retry');
     // P2-i18n: 新错误码直接走 i18n key
     var errorKey = 'app.login.oauth_error_' + msg;
-    var translated = I18N.t(errorKey);
+    var translated = _i18nT(errorKey);
     if (translated && translated !== errorKey) return translated;
     // 兼容旧的中文/英文消息
     var lower = msg.toLowerCase();
     if (lower.indexOf('access_denied') >= 0 || lower.indexOf('denied') >= 0)
-      return I18N.t('app.login.oauth_cancelled');
+      return _i18nT('app.login.oauth_cancelled');
     if (lower.indexOf('invalid_state') >= 0)
-      return I18N.t('app.login.oauth_callback_error');
+      return _i18nT('app.login.oauth_callback_error');
     if (lower.indexOf('already_bound') >= 0 || lower.indexOf('already') >= 0)
-      return I18N.t('app.login.oauth_already_bound');
+      return _i18nT('app.login.oauth_already_bound');
     return msg;
   }
 
@@ -2582,21 +2595,21 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     var html = '';
     // 用户设置
     html += '<button type="button" class="um-item" onclick="app._closeUserMenus();app.nav(\'account\',\'profile\')">'
-      + _UM_ICONS.profile + '<span>' + I18N.t('app.account.center_title') + '</span></button>';
+      + _UM_ICONS.profile + '<span>' + _i18nT('app.account.center_title') + '</span></button>';
     // 账号安全
     if (includeSecurity) {
       html += '<button type="button" class="um-item" onclick="app._closeUserMenus();app.nav(\'account\',\'security\')">'
-        + _UM_ICONS.security + '<span>' + I18N.t('app.login.account_security_menu') + '</span></button>';
+        + _UM_ICONS.security + '<span>' + _i18nT('app.login.account_security_menu') + '</span></button>';
     }
     // 反馈
     html += '<button type="button" class="um-item" onclick="app._closeUserMenus();openFeedbackDialog()">'
-      + _UM_ICONS.feedback + '<span>' + (I18N.t('app.feedback.link_text') || '反馈') + '</span></button>';
+      + _UM_ICONS.feedback + '<span>' + (_i18nT('app.feedback.link_text') || '反馈') + '</span></button>';
     // 帮助
     html += '<button type="button" class="um-item" onclick="app._closeUserMenus();app.openHelp()">'
-      + _UM_ICONS.help + '<span>' + (I18N.t('app.help.link_text') || '帮助').replace('📖 ', '') + '</span></button>';
+      + _UM_ICONS.help + '<span>' + (_i18nT('app.help.link_text') || '帮助').replace('📖 ', '') + '</span></button>';
     // 退出登录
     html += '<button type="button" class="um-item danger" onclick="app._closeUserMenus();app.logout()">'
-      + _UM_ICONS.logout + '<span>' + (I18N.t('app.logout') || '退出登录') + '</span></button>';
+      + _UM_ICONS.logout + '<span>' + (_i18nT('app.logout') || '退出登录') + '</span></button>';
     return html;
   }
 
@@ -2722,7 +2735,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         _syncAppPathToRoot();
         _sidebarReposAll = [];
         initSidebarRepos();
-        showToast(I18N.t("organizations.switch_org.no_repos"));
+        showToast(_i18nT("organizations.switch_org.no_repos"));
         // 目标组织无仓库：停在目标空间的工作台空态；空间详情只由「查看空间」入口进入
         nav('dash', null, { orgEmpty: true });
       }
@@ -2755,8 +2768,8 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
 
     function _switchToast() {
       showToast(_sameOrg
-        ? (I18N.t("organizations.switch_org.already_current") || "已在当前空间")
-        : I18N.t("organizations.switch_org.success"));
+        ? (_i18nT("organizations.switch_org.already_current") || "已在当前空间")
+        : _i18nT("organizations.switch_org.success"));
     }
 
     // 切到团队组织：进入该组织的「组织仓库」工作台（/app/<owner>/<org-repo>/#dash）。
@@ -2987,7 +3000,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       $('mainView').style.position = 'fixed';
       $('mainView').style.inset = '0';
       $('mainView').style.zIndex = '100';
-      $('pageTitle').textContent = I18N.t('app.current_project');
+      $('pageTitle').textContent = _i18nT('app.current_project');
       // 已绑定但无仓库 → 显示项目页空态（不是新手引导）
       renderRepoSelection(repos);
       return;
@@ -3011,7 +3024,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     $('mainView').style.position = '';
     $('mainView').style.inset = '';
     $('mainView').style.zIndex = '';
-    $('pageTitle').textContent = I18N.t('app.current_project');
+    $('pageTitle').textContent = _i18nT('app.current_project');
 
     // Issue #82: 仅在完全无选中仓库时才默认选第一个；
     // current 存在但不在缓存列表中时保留用户选择不覆写（避免刷新后跳变为列表首位）
@@ -3172,7 +3185,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         if (repos.length === 0) {
           const sel = $('repoSelect');
           if (sel) {
-            sel.innerHTML = '<option value="__add__">＋ ' + (I18N.t('app.repo.add_new') || '新增仓库托管') + '</option>';
+            sel.innerHTML = '<option value="__add__">＋ ' + (_i18nT('app.repo.add_new') || '新增仓库托管') + '</option>';
             sel.onclick = function() { switchRepo('__add__'); };
             _renderRepoProviderChips();
             _renderRepoPickerList(sel);
@@ -3305,16 +3318,16 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     banner.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:9999;background:var(--warn-bg, rgba(255,204,0,0.12));border-bottom:1px solid var(--warn-border, rgba(255,204,0,0.3));padding:10px 20px;display:flex;align-items:center;justify-content:center;gap:12px;font-size:13px;color:var(--t)';
     var msg;
     if (needsEmail) {
-      msg = I18N.t('app.login.oauth_completion_hint');
+      msg = _i18nT('app.login.oauth_completion_hint');
     } else if (needsVerify) {
-      msg = I18N.t('app.login.email_unverified_hint') || I18N.t('app.login.oauth_completion_hint');
+      msg = _i18nT('app.login.email_unverified_hint') || _i18nT('app.login.oauth_completion_hint');
     } else {
-      msg = I18N.t('app.login.oauth_completion_hint');
+      msg = _i18nT('app.login.oauth_completion_hint');
     }
     banner.innerHTML =
       '<span>' + msg + '</span>' +
-      '<button class="bt bt-p" style="font-size:12px;padding:4px 12px" onclick="app.nav(\'account\',\'security\')">' + I18N.t('app.login.go_to_settings') + '</button>' +
-      '<button class="bt bt-o" style="font-size:12px;padding:4px 12px" onclick="app._dismissOAuthCompletion()">' + I18N.t('app.login.skip') + '</button>';
+      '<button class="bt bt-p" style="font-size:12px;padding:4px 12px" onclick="app.nav(\'account\',\'security\')">' + _i18nT('app.login.go_to_settings') + '</button>' +
+      '<button class="bt bt-o" style="font-size:12px;padding:4px 12px" onclick="app._dismissOAuthCompletion()">' + _i18nT('app.login.skip') + '</button>';
     document.body.appendChild(banner);
     // 优先级显式化（替代隐式 z-index 遮挡）：安全横幅显示前主动摘掉引擎横幅。
     // 此前两横幅靠 9999 盖 9998 维持互斥，引擎横幅会作为"幽灵 DOM"留在场上，
@@ -3423,7 +3436,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     var text = code ? code.textContent : '';
     if (navigator.clipboard && text) {
       navigator.clipboard.writeText(text).then(function() {
-        var old = btn.textContent; btn.textContent = I18N.t('app.login.ob_engine_copied');
+        var old = btn.textContent; btn.textContent = _i18nT('app.login.ob_engine_copied');
         setTimeout(function() { btn.textContent = old; }, 1500);
       });
     }
@@ -3468,7 +3481,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
           var _chip = document.createElement('span');
           _chip.id = 'engineBannerQueued';
           _chip.style.cssText = 'font-size:11px;color:var(--t3);opacity:.8;margin-left:8px;padding:2px 10px;border:1px solid var(--b);border-radius:999px;white-space:nowrap';
-          _chip.textContent = I18N.t('app.login.engine_banner_queued_hint') || '+1';
+          _chip.textContent = _i18nT('app.login.engine_banner_queued_hint') || '+1';
           _ob.appendChild(_chip);
         }
         return;
@@ -3477,9 +3490,9 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       banner.id = 'engineBanner';
       banner.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:9998;background:rgba(255,204,0,0.12);border-bottom:1px solid rgba(255,204,0,0.3);padding:10px 20px;display:flex;align-items:center;justify-content:center;gap:12px;font-size:13px;color:var(--t)';
       banner.innerHTML =
-        '<span>' + I18N.t('app.login.ob_engine_banner_hint') + '</span>'
-        + '<button class="bt bt-p" style="font-size:12px;padding:4px 12px" onclick="app._gotoEnginePage()">' + I18N.t('app.login.ob_engine_banner_btn') + '</button>'
-        + '<button class="bt bt-o" style="font-size:12px;padding:4px 12px" onclick="app._dismissEngineBanner()">' + I18N.t('app.login.skip') + '</button>';
+        '<span>' + _i18nT('app.login.ob_engine_banner_hint') + '</span>'
+        + '<button class="bt bt-p" style="font-size:12px;padding:4px 12px" onclick="app._gotoEnginePage()">' + _i18nT('app.login.ob_engine_banner_btn') + '</button>'
+        + '<button class="bt bt-o" style="font-size:12px;padding:4px 12px" onclick="app._dismissEngineBanner()">' + _i18nT('app.login.skip') + '</button>';
       document.body.appendChild(banner);
       document.body.style.paddingTop = '44px';
     }).catch(function() { /* 静默 */ });
@@ -3665,7 +3678,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     }
     // 已绑定 → 用缓存数据重新渲染仓库列表（不发 /repos/member）
     if (_cachedReposData) {
-      $('pageTitle').textContent = I18N.t('app.current_project');
+      $('pageTitle').textContent = _i18nT('app.current_project');
       renderRepoSelection(_cachedReposData.repos || []);
       _updateTbOrgName();
       _updateLobbyOrgName();
@@ -3821,7 +3834,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
   // 仓库，流水线页只剩一行 "No permission to access this repository"，且 URL 仍钉着脏路径）。
   function _bailRepoForbidden() {
     try { sessionStorage.removeItem('currentRepo'); } catch (e) {}
-    showToast(I18N.t('app.repo.forbidden') || '没有该仓库的访问权限，已切回仓库大厅');
+    showToast(_i18nT('app.repo.forbidden') || '没有该仓库的访问权限，已切回仓库大厅');
     goToRepos();
   }
 
@@ -3862,7 +3875,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     const bare = stripRepoPrefix(String(targetRepoKey));
     const seg = bare.split('/');
     if (!bare || seg.length < 2) {
-      showToast(I18N.t('events.cross_repo_unresolved') || '无法定位事件所属仓库，已中止跳转');
+      showToast(_i18nT('events.cross_repo_unresolved') || '无法定位事件所属仓库，已中止跳转');
       return false;
     }
     // Only a repo in the managed/cached list is a resolvable target; a
@@ -3870,12 +3883,12 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     // jumping into an unselected/unusable workspace).
     const match = _findManagedRepo(targetRepoKey);
     if (!match) {
-      showToast(I18N.t('events.cross_repo_unresolved') || '无法定位事件所属仓库，已中止跳转');
+      showToast(_i18nT('events.cross_repo_unresolved') || '无法定位事件所属仓库，已中止跳转');
       return false;
     }
     const state = _defaultRepoState(match);
     if (!state) {
-      showToast(I18N.t('events.cross_repo_unresolved') || '无法定位事件所属仓库，已中止跳转');
+      showToast(_i18nT('events.cross_repo_unresolved') || '无法定位事件所属仓库，已中止跳转');
       return false;
     }
     if (!state.repoKey) state.repoKey = String(targetRepoKey);
@@ -3888,7 +3901,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     if (window.__PERM_TAB && view !== 'permissions') {
       window.__PERM_TAB = '';
       try {
-        var _pl = (typeof I18N !== 'undefined' && I18N.getLang && I18N.getLang() === 'en') ? '/en' : '';
+        var _pl = (typeof I18N !== 'undefined' && I18N.getLang && _i18nLang() === 'en') ? '/en' : '';
         window.history.replaceState(null, '', _pl + '/app/');
       } catch (_) {}
     }
@@ -3940,8 +3953,8 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       // 纯 PAT 账号会被误判成"未绑定"（2026-11-14 深度检查）
       if (!_hasVcsBinding()) {
         // 未绑定 → 提示用户并跳转到新手引导页
-        var _isZh = I18N.getLang() === 'zh';
-        showToast(I18N.t('app.login.link_platform_first'));
+        var _isZh = _i18nLang() === 'zh';
+        showToast(_i18nT('app.login.link_platform_first'));
         goToRepos();
         return;
       }
@@ -3956,7 +3969,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
           if (picked && picked.fullName) { nav(view, param, opts); return; }
           // Issue #5483：当前组织作用域内无仓库 → 组织空态，不再提示 pick_first/跳大厅。
           if (_orgScopeEmpty()) { _renderOrgEmptyWorkspace(view); return; }
-          showToast(I18N.t('app.repo.pick_first') || '请先在仓库下拉里选择一个仓库');
+          showToast(_i18nT('app.repo.pick_first') || '请先在仓库下拉里选择一个仓库');
           loadRepos();
         });
       return;
@@ -3967,7 +3980,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
           if (picked && picked.fullName) { nav(view, param, opts); return; }
           // Issue #5483：当前组织作用域内无仓库 → 组织空态，不再提示 pick_first/跳大厅。
           if (_orgScopeEmpty()) { _renderOrgEmptyWorkspace(view); return; }
-          showToast(I18N.t('app.repo.pick_first') || '请先在仓库下拉里选择一个仓库');
+          showToast(_i18nT('app.repo.pick_first') || '请先在仓库下拉里选择一个仓库');
           loadRepos();
         });
       return;
@@ -3993,7 +4006,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     // undefined 请求 /api/skills/by-id/undefined。守卫必须在任何取数之前 return；
     // popstate 重放复用本分支，天然覆盖刷新/前进后退。
     if (view === 'skill' && _isMissingSkillParam(param)) {
-      showToast(I18N.t('common.invalid_param') || '缺少或无效的技能 ID，已返回技能列表');
+      showToast(_i18nT('common.invalid_param') || '缺少或无效的技能 ID，已返回技能列表');
       nav('skills');
       return;
     }
@@ -4012,7 +4025,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       if (window.console && console.warn) {
         console.warn('[scene-detail] missing scene id, fallback to scene market', param);
       }
-      showToast(I18N.t('common.invalid_scene_param') || 'Loop 参数缺失，已返回 Loop 列表');
+      showToast(_i18nT('common.invalid_scene_param') || 'Loop 参数缺失，已返回 Loop 列表');
       nav('scene-market');
       return;
     }
@@ -4133,7 +4146,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
           repoTitle.innerHTML = _orgLink;
         } else {
           // 组织下的关联仓库：组织项目在前，关联仓库 + 代码仓跳转在后。
-          var _linkedLabel = I18N.t('organizations.detail.repo_linked') || '关联仓库';
+          var _linkedLabel = _i18nT('organizations.detail.repo_linked') || '关联仓库';
           repoTitle.innerHTML = _orgLink
             + '<span style="margin:0 8px;color:var(--t3)">/</span>'
             + '<span style="color:var(--t3);font-weight:500;margin-right:5px">' + _linkedLabel + '</span>'
@@ -4156,11 +4169,11 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
 
     // 无仓库时的统一空态引导（与组织空态共用 builder，见 _repoEmptyPlaceholderHtml）
     function _noRepoPlaceholder() {
-      return _repoEmptyPlaceholderHtml({ title: I18N.t('organizations.switch_org.no_repos') });
+      return _repoEmptyPlaceholderHtml({ title: _i18nT('organizations.switch_org.no_repos') });
     }
 
     if (view === 'dash') {
-      title.textContent = I18N.t('app.current_project');
+      title.textContent = _i18nT('app.current_project');
       window._dashboardEditing = false;
       if (!repo) { pc.innerHTML = _noRepoPlaceholder(); return; }
       // Issue #501: 场景列表分页——不带 page 的老调用方不受影响，前端带 page 时后端按页切片
@@ -4222,7 +4235,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         if (e.name === 'AbortError' && e.silent) return;  // Issue #63: abort 静默
         if (window._currentView !== 'dash') return;  // stale guard
         // 编辑中出错只 toast 不覆盖 UI；非编辑中清 loading 显示错误
-        if (window._dashboardEditing) { app.showToast && app.showToast(I18N.t('common.load_failed') + ': ' + errMsg(e)); return; }
+        if (window._dashboardEditing) { app.showToast && app.showToast(_i18nT('common.load_failed') + ': ' + errMsg(e)); return; }
         // R13.6: dashboard 403 = 当前仓库无权限，自动切换到下一个有权限仓库
         if (e.status === 403) {
           sessionStorage.removeItem('currentRepo');
@@ -4251,17 +4264,17 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
           }
           // 所有仓库都试过 403 → 跳到项目大厅页并提示
           window._tried403Repos = null;
-          app.showToast && app.showToast(I18N.t('common.load_failed'), I18N.t('app.error.forbidden') || 'No accessible repository');
+          app.showToast && app.showToast(_i18nT('common.load_failed'), _i18nT('app.error.forbidden') || 'No accessible repository');
           goToRepos();
           return;
         }
-        pc.innerHTML = '<div class="error">' + I18N.t('common.load_failed') + ': ' + errMsg(e) + '</div>';
+        pc.innerHTML = '<div class="error">' + _i18nT('common.load_failed') + ': ' + errMsg(e) + '</div>';
       });
       };
       loadDash();
       _refreshTimer = setInterval(loadDash, 30000);
     } else if (view === 'pipe') {
-      title.textContent = I18N.t('app.current_project');
+      title.textContent = _i18nT('app.current_project');
       if (!repo) { pc.innerHTML = _noRepoPlaceholder(); return; }
       // 同名仓跨平台隔离：带上当前仓库的平台前缀（github:/gitcode:），
       // 否则后端按 repo_key_candidates 合并各平台事件，GitHub 仓会看到 GitCode 的流水线。
@@ -4274,12 +4287,12 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         // 403/404 = 仓库不属于当前用户 / 已解绑 / 已改名：清上下文回大厅，
         // 不再把一行裸 "No permission to access this repository" 留在内容区。
         if (e.status === 403 || e.status === 404) { _bailRepoForbidden(); return; }
-        pc.innerHTML = '<div class="error">' + I18N.t('common.load_failed') + ': ' + errMsg(e) + '</div>';
+        pc.innerHTML = '<div class="error">' + _i18nT('common.load_failed') + ': ' + errMsg(e) + '</div>';
       });
       // Issue #600：流水线卡片轮询——重派成功/新终态到达后自动刷新，无手动刷新依赖
       if (typeof startPipePolling === 'function') startPipePolling();
     } else if (['vod','issue','coding','qa','sre'].includes(view)) {
-      title.textContent = I18N.t('app.current_project');
+      title.textContent = _i18nT('app.current_project');
       if (!repo) { pc.innerHTML = _noRepoPlaceholder(); return; }
       var _agentQs = param ? '?issue_number=' + encodeURIComponent(param) : '';
       // Issue #5394：可选 seq 透传后端 → highlight_seq + 目标事件所在页
@@ -4288,7 +4301,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         if (e.name === 'AbortError' && e.silent) return;
         if (window._currentView !== view) return;
         if (e.status === 403 || e.status === 404) { _bailRepoForbidden(); return; }
-        pc.innerHTML = '<div class="error">' + I18N.t('common.load_failed') + ': ' + errMsg(e) + '</div>';
+        pc.innerHTML = '<div class="error">' + _i18nT('common.load_failed') + ': ' + errMsg(e) + '</div>';
       });
     } else if (view === 'event') {
       // 路由入口清理：非 _jumpToNodeEvent 触发的进入（如全局搜索 / 直接路由）清除残留来源标志，
@@ -4298,12 +4311,12 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       }
       // 消费瞬态标志（仅本次跳转有效，后续任何再进入都需重新标记）
       window._eventNavFromTask = false;
-      title.textContent = I18N.t('app.current_project');
-      API.get('/events/detail/' + param).then(d => { if (window._currentView !== 'event') return; renderEventDetail(d); }).catch(e => { if (e.name === 'AbortError' && e.silent) return; if (window._currentView !== 'event') return; pc.innerHTML = '<div class="error">' + I18N.t('common.load_failed') + ': ' + errMsg(e) + '</div>'; });
+      title.textContent = _i18nT('app.current_project');
+      API.get('/events/detail/' + param).then(d => { if (window._currentView !== 'event') return; renderEventDetail(d); }).catch(e => { if (e.name === 'AbortError' && e.silent) return; if (window._currentView !== 'event') return; pc.innerHTML = '<div class="error">' + _i18nT('common.load_failed') + ': ' + errMsg(e) + '</div>'; });
       // 切换回事件详情时恢复活跃对话查询
       if (typeof resumeConvTask === 'function') setTimeout(resumeConvTask, 500);
     } else if (view === 'chat') {
-      title.textContent = I18N.t('app.current_project');
+      title.textContent = _i18nT('app.current_project');
       _ensureViewFn('renderChat', function () {
         if (window._currentView !== 'chat') return;   // 等待期间已切走 → 不覆盖新视图
         renderChat(param || null);
@@ -4311,31 +4324,31 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       // 切换回 Chat 页面时恢复活跃查询（不中断）
       if (typeof resumeChatTask === 'function') setTimeout(resumeChatTask, 500);
     } else if (view === 'im-channel') {
-      title.textContent = I18N.t('app.nav.im_channel');
+      title.textContent = _i18nT('app.nav.im_channel');
       _ensureViewFn('renderImChannel', function () { renderImChannel(); });
     } else if (view === 'tasks') {
-      title.textContent = I18N.t('app.current_project');
+      title.textContent = _i18nT('app.current_project');
       // Issue #341: #tasks/<issue号> 深链——把 hash 中的编号透传给需求中心，
       // 纯数字 param 由 renderTasks 解析为待打开详情的 issue_number
       _ensureViewFn('renderTasks', function () { renderTasks(param); });
     } else if (view === 'settings') {
-      title.textContent = I18N.t('app.current_project');
+      title.textContent = _i18nT('app.current_project');
       _ensureViewFn('renderSettings', function () { renderSettings(param || 'gitcode'); });
     } else if (view === 'account') {
-      title.textContent = I18N.t('app.account.center_title');
+      title.textContent = _i18nT('app.account.center_title');
       // R13.2: 用户设置页不展示仓库信息——清空顶栏仓库名
       repoTitle.textContent = '';
       // 用户设置：保留侧边栏，与项目设置同在工作台右侧内容区展示
       _ensureViewFn('renderAccount', function () { renderAccount(param || 'profile'); });
     } else if (view === 'permissions') {
-      title.textContent = I18N.t('permissions.title');
+      title.textContent = _i18nT('permissions.title');
       repoTitle.textContent = '';
       var _permSb = $('sidebar'); if (_permSb) _permSb.style.display = 'none';
       _ensureViewFn('renderPermissions', function () { renderPermissions(param || 'org'); });
     } else if (view === 'organizations') {
       title.textContent = param
-        ? (I18N.t('organizations.workbench.title') || '空间详情')
-        : (I18N.t('app.nav.organizations') || '组织管理');
+        ? (_i18nT('organizations.workbench.title') || '空间详情')
+        : (_i18nT('app.nav.organizations') || '组织管理');
       repoTitle.textContent = '';
       // 组织管理页面隐藏左侧菜单，全屏展示。
       // 列表页不再作为入口：有 param 直接进详情；__create__ 直接开创建弹窗；
@@ -4353,36 +4366,36 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       title.textContent = '反馈详情';
       renderMyFeedbackDetail(param);
     } else if (view === 'skills') {
-      title.textContent = I18N.t('app.current_project');
+      title.textContent = _i18nT('app.current_project');
       renderSkills();
     } else if (view === 'plugins') {
       // Issue #3169：插件市场（Vue chunk 自管加载；无仓库上下文可浏览，repo scope 由视图内降级提示）
       // Issue #5515：plugins 视图透传 param，供「按插件名深链打开详情抽屉」消费。
-      title.textContent = I18N.t('app.current_project');
+      title.textContent = _i18nT('app.current_project');
       _ensureViewFn('renderPlugins', function () {
         if (window._currentView !== 'plugins') return;
         renderPlugins(param);
       });
     } else if (view === 'knowledge') {
-      title.textContent = I18N.t('app.current_project');
+      title.textContent = _i18nT('app.current_project');
       if (typeof _knowledgeVueApp === 'undefined' || !_knowledgeVueApp) {
         renderKnowledge();
       }
     } else if (view === 'sandbox') {
-      title.textContent = I18N.t('app.current_project');
+      title.textContent = _i18nT('app.current_project');
       renderSandbox();  // B2: Vue chunk — 深链 #sandbox/provider/{id} 由组件自解析
     } else if (view === 'runtimes') {
-      title.textContent = I18N.t('app.current_project');
+      title.textContent = _i18nT('app.current_project');
       renderRuntimes();  // batch 11: Vue chunk 自管分页重置与数据加载
     } else if (view === 'observability') {
-      title.textContent = I18N.t('app.current_project');
+      title.textContent = _i18nT('app.current_project');
       // param = 分区（overview/devices/inspect），由侧栏子项写入 URL，可深链
       renderObservability(param);
     } else if (view === 'repos') {
-      title.textContent = I18N.t('app.current_project');
+      title.textContent = _i18nT('app.current_project');
       goToRepos();
     } else if (view === 'skill') {
-      title.textContent = I18N.t('app.current_project');
+      title.textContent = _i18nT('app.current_project');
       const _cr = currentRepo();
       const _qs = _cr && _cr.fullName ? '?repo=' + encodeURIComponent(_cr.fullName) : '';
       API.get('/skills/by-id/' + encodeURIComponent(param) + _qs)
@@ -4392,29 +4405,29 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
           if (window._currentView !== 'skill') return;
           // Issue #4260：400=参数错误（缺少/无效的技能 ID），必须与 404「技能不存在」文案分离。
           if (e.status === 400) {
-            pc.innerHTML = '<div class="error">' + (I18N.t('common.invalid_param') || '缺少或无效的技能 ID') + '</div>';
+            pc.innerHTML = '<div class="error">' + (_i18nT('common.invalid_param') || '缺少或无效的技能 ID') + '</div>';
             return;
           }
-          pc.innerHTML = '<div class="error">' + I18N.t('common.load_failed') + ': ' + errMsg(e) + '</div>';
+          pc.innerHTML = '<div class="error">' + _i18nT('common.load_failed') + ': ' + errMsg(e) + '</div>';
         });
     } else if (view === 'skill-sub') {
       // 技能包子技能详情（如 "38/huawei-ecs"）
-      title.textContent = I18N.t('app.current_project');
-      API.get('/skills/package-sub/' + param).then(d => { if (window._currentView !== 'skill-sub') return; renderSkillDetail(d); }).catch(e => { if (e.name === 'AbortError' && e.silent) return; if (window._currentView !== 'skill-sub') return; pc.innerHTML = '<div class="error">' + I18N.t('common.load_failed') + ': ' + errMsg(e) + '</div>'; });
+      title.textContent = _i18nT('app.current_project');
+      API.get('/skills/package-sub/' + param).then(d => { if (window._currentView !== 'skill-sub') return; renderSkillDetail(d); }).catch(e => { if (e.name === 'AbortError' && e.silent) return; if (window._currentView !== 'skill-sub') return; pc.innerHTML = '<div class="error">' + _i18nT('common.load_failed') + ': ' + errMsg(e) + '</div>'; });
     } else if (view === 'scene-market') {
-      title.textContent = I18N.t('app.current_project');
+      title.textContent = _i18nT('app.current_project');
       renderSceneMarket();
     } else if (view === 'scene-detail') {
-      title.textContent = I18N.t('app.current_project');
+      title.textContent = _i18nT('app.current_project');
       renderSceneDetail(param);
     } else if (view === 'scene-detail-local') {
-      title.textContent = I18N.t('app.current_project');
+      title.textContent = _i18nT('app.current_project');
       renderSceneDetailLocal(param);
     } else if (view === 'autopilot') {
-      title.textContent = I18N.t('app.current_project');
+      title.textContent = _i18nT('app.current_project');
       renderAutopilot();
     } else if (view === 'autopilot-detail') {
-      title.textContent = I18N.t('app.current_project');
+      title.textContent = _i18nT('app.current_project');
       renderAutopilotDetail(param);
     }
 
@@ -4473,10 +4486,10 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     // 状态未知（providers 未返回/检测失败）→ 走下方 API 的 A 兜底路径
     if (_oauthConfiguredMap && _oauthConfiguredMap[provider] === false) {
       var _nm0 = platformLabelOf(provider);
-      var _lt0 = I18N.t('app.login.oauth_view_config_help', null, '查看配置帮助');
+      var _lt0 = _i18nT('app.login.oauth_view_config_help', null, '查看配置帮助');
       showToast(
-        I18N.t('app.login.oauth_not_configured', {name: _nm0}, _nm0 + ' OAuth 未配置，' + _nm0 + ' 登录暂不可用'),
-        I18N.t('app.login.oauth_not_configured_hint', {name: _nm0}, '请使用用户名+密码注册登录'),
+        _i18nT('app.login.oauth_not_configured', {name: _nm0}, _nm0 + ' OAuth 未配置，' + _nm0 + ' 登录暂不可用'),
+        _i18nT('app.login.oauth_not_configured_hint', {name: _nm0}, '请使用用户名+密码注册登录'),
         6000,
         {text: _lt0, url: _oauthDocUrl(provider)}
       );
@@ -4484,7 +4497,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     }
     // Issue #4962 联调发现：登录页点 OAuth 时若浏览器里还留着有效 token，后端会把它当
     // 「绑定」流程（回 ?bind_success= 而不进工作台）。这里显式声明登录意图。
-    API.get('/auth/login/' + provider + '?lang=' + I18N.getLang() + '&mode=login').then(function(d) {
+    API.get('/auth/login/' + provider + '?lang=' + _i18nLang() + '&mode=login').then(function(d) {
       if (d.redirect_url) window.location.href = d.redirect_url;
     }).catch(function(e) {
       // R7.5 + P0：区分「未配置」与其他失败（网络/限流/5xx），避免误导用户去查配置
@@ -4493,7 +4506,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       var _isNotConfigured = e && e.status === 400 &&
         /未配置|not configured/i.test(String(e.message || (e.detail && e.detail.message) || ''));
       if (!_isNotConfigured) {
-        showToast(I18N.t('app.login.oauth_request_failed', null, errMsg(e) || '请求失败，请稍后重试'), '', 4000);
+        showToast(_i18nT('app.login.oauth_request_failed', null, errMsg(e) || '请求失败，请稍后重试'), '', 4000);
         return;
       }
       // R7.5: 未配 OAuth App 时提示用户用用户名+密码注册；附帮助文档链接（OAuth App 配置指南）
@@ -4502,10 +4515,10 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         gitcode: '/static/help.html#/developer/01-gitcode-integration',
         github: '/static/help.html#/developer/02-github-integration'
       }[provider] || '/static/help.html';
-      var _linkText = I18N.t('app.login.oauth_view_config_help', null, '查看配置帮助');
+      var _linkText = _i18nT('app.login.oauth_view_config_help', null, '查看配置帮助');
       showToast(
-        I18N.t('app.login.oauth_not_configured', {name: _nm}, _nm + ' OAuth 未配置，' + _nm + ' 登录暂不可用'),
-        I18N.t('app.login.oauth_not_configured_hint', {name: _nm}, '请使用用户名+密码注册登录'),
+        _i18nT('app.login.oauth_not_configured', {name: _nm}, _nm + ' OAuth 未配置，' + _nm + ' 登录暂不可用'),
+        _i18nT('app.login.oauth_not_configured_hint', {name: _nm}, '请使用用户名+密码注册登录'),
         6000,
         {text: _linkText, url: _doc}
       );
@@ -4668,8 +4681,8 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     var names = unconfigured.map(function(p) {
       return (p.name || platformLabelOf(p.provider));
     }).join(' / ');
-    var linkText = I18N.t('app.login.oauth_view_config_help', null, '查看配置帮助');
-    var hint = I18N.t('app.login.oauth_needs_config', {name: names},
+    var linkText = _i18nT('app.login.oauth_view_config_help', null, '查看配置帮助');
+    var hint = _i18nT('app.login.oauth_needs_config', {name: names},
       names + ' 登录需要管理员先配置 OAuth 后才能使用');
     // 更新预置 DOM：文案 span（保 data-i18n 结构）+ 深链 href（按第一个未配置平台）
     var span = el.querySelector('span[data-i18n="app.login.oauth_needs_config"], span[data-i18n="app.login.oauth_needs_config_generic"]');
@@ -4705,7 +4718,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
 
   // 内测申请表单
 function openBetaApply() {
-    var isZh = I18N.getLang() === 'zh';
+    var isZh = _i18nLang() === 'zh';
     var overlay = document.createElement('div');
     overlay.id = 'betaApplyModal';
     overlay.style.cssText = 'position:fixed;inset:0;z-index:10000;background:rgba(0,0,0,0.25);backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;overflow-y:auto;padding:20px';
@@ -4713,81 +4726,81 @@ function openBetaApply() {
     overlay.innerHTML = `
       <div style="background:var(--c,#fff);border-radius:16px;padding:32px;width:480px;max-width:90vw;box-shadow:0 12px 48px rgba(0,0,0,0.15);max-height:90vh;overflow-y:auto">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:20px">
-          <h2 style="font-size:20px;font-weight:600">${I18N.t('app.login.beta_form_title')}</h2>
+          <h2 style="font-size:20px;font-weight:600">${_i18nT('app.login.beta_form_title')}</h2>
           <span onclick="app.closeBetaApply()" style="cursor:pointer;font-size:20px;color:var(--t3,#86868b);line-height:1">×</span>
         </div>
-        <div style="font-size:13px;font-weight:600;color:var(--t2,#5b667b);margin-bottom:10px;padding-bottom:6px;border-bottom:1px solid var(--b,#f0f1f5)">${I18N.t('app.login.beta_form_basic_info')}</div>
+        <div style="font-size:13px;font-weight:600;color:var(--t2,#5b667b);margin-bottom:10px;padding-bottom:6px;border-bottom:1px solid var(--b,#f0f1f5)">${_i18nT('app.login.beta_form_basic_info')}</div>
         <div style="display:flex;flex-direction:column;gap:12px">
           <div>
-            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${I18N.t('app.login.beta_form_platform')}</label>
+            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${_i18nT('app.login.beta_form_platform')}</label>
             <select id="betaPlatform" style="width:100%;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none">
               ${_betaPlatformOptionsHtml()}
             </select>
           </div>
           <div>
-            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${I18N.t('app.login.beta_form_username')}</label>
+            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${_i18nT('app.login.beta_form_username')}</label>
             <div style="display:flex;gap:8px;align-items:stretch">
-              <input id="betaAccountName" type="text" placeholder="${I18N.t('app.login.beta_form_username_placeholder')}" style="flex:1;min-width:0;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none">
-              <button id="betaVerifyBtn" type="button" onclick="app.baVerifyAccount()" style="flex-shrink:0;white-space:nowrap;padding:0 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;background:var(--bg2,#f5f6f8);color:var(--a,#3168e0);font-size:12px;font-weight:600;cursor:pointer">${I18N.t('app.login.beta_verify_short', '自动回填')}</button>
+              <input id="betaAccountName" type="text" placeholder="${_i18nT('app.login.beta_form_username_placeholder')}" style="flex:1;min-width:0;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none">
+              <button id="betaVerifyBtn" type="button" onclick="app.baVerifyAccount()" style="flex-shrink:0;white-space:nowrap;padding:0 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;background:var(--bg2,#f5f6f8);color:var(--a,#3168e0);font-size:12px;font-weight:600;cursor:pointer">${_i18nT('app.login.beta_verify_short', '自动回填')}</button>
             </div>
             <div id="betaAccountHint" style="font-size:11px;margin-top:4px"></div>
           </div>
           <div>
-            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${I18N.t('app.login.beta_form_email')}</label>
+            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${_i18nT('app.login.beta_form_email')}</label>
             <input id="betaEmail" type="email" placeholder="user@example.com" style="width:100%;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none">
           </div>
           <div id="betaCodeWrap" style="display:none">
-            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${I18N.t('app.login.beta_form_email_code')}</label>
+            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${_i18nT('app.login.beta_form_email_code')}</label>
             <div style="display:flex;gap:8px">
-              <input id="betaCode" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="${I18N.t('app.login.beta_form_email_code_placeholder')}" style="flex:1;min-width:0;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none">
-              <button id="betaSendCodeBtn" type="button" onclick="app.sendBetaApplyCode()" style="flex-shrink:0;white-space:nowrap;padding:0 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;background:var(--c,#fff);color:#3168e0;font-size:12px;font-weight:600;cursor:pointer">${I18N.t('app.login.beta_form_send_code')}</button>
+              <input id="betaCode" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="${_i18nT('app.login.beta_form_email_code_placeholder')}" style="flex:1;min-width:0;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none">
+              <button id="betaSendCodeBtn" type="button" onclick="app.sendBetaApplyCode()" style="flex-shrink:0;white-space:nowrap;padding:0 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;background:var(--c,#fff);color:#3168e0;font-size:12px;font-weight:600;cursor:pointer">${_i18nT('app.login.beta_form_send_code')}</button>
             </div>
             <div id="betaCodeMsg" style="display:none;font-size:11px;color:var(--r,#dc2828);margin-top:4px"></div>
-            <div style="font-size:11px;color:var(--t3,#86868b);margin-top:4px">${I18N.t('app.login.beta_form_email_code_hint')}</div>
+            <div style="font-size:11px;color:var(--t3,#86868b);margin-top:4px">${_i18nT('app.login.beta_form_email_code_hint')}</div>
           </div>
-          <div id="betaCodeSkipped" style="display:none;font-size:11px;color:var(--t3,#86868b)">${I18N.t('app.login.beta_form_email_code_skipped')}</div>
+          <div id="betaCodeSkipped" style="display:none;font-size:11px;color:var(--t3,#86868b)">${_i18nT('app.login.beta_form_email_code_skipped')}</div>
           <div>
-            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${I18N.t('app.login.beta_form_phone')} <span style="font-size:10px;color:var(--t3,#a0a0a0)">(${I18N.t('app.login.beta_form_optional_lower')})</span></label>
-            <input id="betaPhone" type="text" placeholder="${I18N.t('app.login.beta_form_optional')}" style="width:100%;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none">
+            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${_i18nT('app.login.beta_form_phone')} <span style="font-size:10px;color:var(--t3,#a0a0a0)">(${_i18nT('app.login.beta_form_optional_lower')})</span></label>
+            <input id="betaPhone" type="text" placeholder="${_i18nT('app.login.beta_form_optional')}" style="width:100%;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none">
           </div>
         </div>
-        <div style="font-size:13px;font-weight:600;color:var(--t2,#5b667b);margin:16px 0 10px;padding-bottom:6px;border-bottom:1px solid var(--b,#f0f1f5)">${I18N.t('app.login.beta_form_identity')}</div>
+        <div style="font-size:13px;font-weight:600;color:var(--t2,#5b667b);margin:16px 0 10px;padding-bottom:6px;border-bottom:1px solid var(--b,#f0f1f5)">${_i18nT('app.login.beta_form_identity')}</div>
         <div>
-          <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:8px">${I18N.t('app.login.beta_form_identity_question')}</label>
+          <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:8px">${_i18nT('app.login.beta_form_identity_question')}</label>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-            <div class="ba-id-card" onclick="app.baSelectIdentity('student')" data-id="student" style="display:flex;align-items:center;gap:8px;padding:10px;border:2px solid var(--b,#e3e6ee);border-radius:10px;cursor:pointer;transition:all .15s"><span style="font-size:18px">🎓</span><div><div style="font-size:12px;font-weight:600;color:var(--t,#1d1d1f)">${I18N.t('app.login.beta_form_student')}</div><div style="font-size:10px;color:var(--t3,#86868b)">${I18N.t('app.login.beta_form_student_desc')}</div></div></div>
-            <div class="ba-id-card" onclick="app.baSelectIdentity('enterprise')" data-id="enterprise" style="display:flex;align-items:center;gap:8px;padding:10px;border:2px solid var(--b,#e3e6ee);border-radius:10px;cursor:pointer;transition:all .15s"><span style="font-size:18px">🏢</span><div><div style="font-size:12px;font-weight:600;color:var(--t,#1d1d1f)">${I18N.t('app.login.beta_form_enterprise')}</div><div style="font-size:10px;color:var(--t3,#86868b)">${I18N.t('app.login.beta_form_enterprise_desc')}</div></div></div>
-            <div class="ba-id-card" onclick="app.baSelectIdentity('opc')" data-id="opc" style="display:flex;align-items:center;gap:8px;padding:10px;border:2px solid var(--b,#e3e6ee);border-radius:10px;cursor:pointer;transition:all .15s"><span style="font-size:18px">💼</span><div><div style="font-size:12px;font-weight:600;color:var(--t,#1d1d1f)">OPC</div><div style="font-size:10px;color:var(--t3,#86868b)">${I18N.t('app.login.beta_form_opc_desc')}</div></div></div>
-            <div class="ba-id-card" onclick="app.baSelectIdentity('other')" data-id="other" style="display:flex;align-items:center;gap:8px;padding:10px;border:2px solid var(--b,#e3e6ee);border-radius:10px;cursor:pointer;transition:all .15s"><span style="font-size:18px">📋</span><div><div style="font-size:12px;font-weight:600;color:var(--t,#1d1d1f)">${I18N.t('app.login.beta_form_other')}</div><div style="font-size:10px;color:var(--t3,#86868b)">${I18N.t('app.login.beta_form_other_identity_desc')}</div></div></div>
+            <div class="ba-id-card" onclick="app.baSelectIdentity('student')" data-id="student" style="display:flex;align-items:center;gap:8px;padding:10px;border:2px solid var(--b,#e3e6ee);border-radius:10px;cursor:pointer;transition:all .15s"><span style="font-size:18px">🎓</span><div><div style="font-size:12px;font-weight:600;color:var(--t,#1d1d1f)">${_i18nT('app.login.beta_form_student')}</div><div style="font-size:10px;color:var(--t3,#86868b)">${_i18nT('app.login.beta_form_student_desc')}</div></div></div>
+            <div class="ba-id-card" onclick="app.baSelectIdentity('enterprise')" data-id="enterprise" style="display:flex;align-items:center;gap:8px;padding:10px;border:2px solid var(--b,#e3e6ee);border-radius:10px;cursor:pointer;transition:all .15s"><span style="font-size:18px">🏢</span><div><div style="font-size:12px;font-weight:600;color:var(--t,#1d1d1f)">${_i18nT('app.login.beta_form_enterprise')}</div><div style="font-size:10px;color:var(--t3,#86868b)">${_i18nT('app.login.beta_form_enterprise_desc')}</div></div></div>
+            <div class="ba-id-card" onclick="app.baSelectIdentity('opc')" data-id="opc" style="display:flex;align-items:center;gap:8px;padding:10px;border:2px solid var(--b,#e3e6ee);border-radius:10px;cursor:pointer;transition:all .15s"><span style="font-size:18px">💼</span><div><div style="font-size:12px;font-weight:600;color:var(--t,#1d1d1f)">OPC</div><div style="font-size:10px;color:var(--t3,#86868b)">${_i18nT('app.login.beta_form_opc_desc')}</div></div></div>
+            <div class="ba-id-card" onclick="app.baSelectIdentity('other')" data-id="other" style="display:flex;align-items:center;gap:8px;padding:10px;border:2px solid var(--b,#e3e6ee);border-radius:10px;cursor:pointer;transition:all .15s"><span style="font-size:18px">📋</span><div><div style="font-size:12px;font-weight:600;color:var(--t,#1d1d1f)">${_i18nT('app.login.beta_form_other')}</div><div style="font-size:10px;color:var(--t3,#86868b)">${_i18nT('app.login.beta_form_other_identity_desc')}</div></div></div>
           </div>
         </div>
         <div id="baBranchStudent" style="overflow:hidden;max-height:0;opacity:0;transition:all .3s">
           <div style="margin-top:12px">
-            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${I18N.t('app.login.beta_form_education')}</label>
+            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${_i18nT('app.login.beta_form_education')}</label>
             <div id="baEdu" style="display:flex;flex-direction:column;gap:6px">
-              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baEdu" value="${I18N.t('app.login.beta_form_edu_undergraduate')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_edu_undergraduate')}</label>
-              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baEdu" value="${I18N.t('app.login.beta_form_edu_master')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_edu_master')}</label>
-              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baEdu" value="${I18N.t('app.login.beta_form_edu_phd')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_edu_phd')}</label>
-              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baEdu" value="${I18N.t('app.login.beta_form_edu_teacher')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_edu_teacher')}</label>
-              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baEdu" value="${I18N.t('app.login.beta_form_other')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_other')} <input type="text" class="ba-other-text" placeholder="${I18N.t('app.login.beta_form_input_placeholder')}" style="display:none;width:160px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;font-size:12px;outline:none;margin-left:4px"></label>
+              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baEdu" value="${_i18nT('app.login.beta_form_edu_undergraduate')}" onchange="app.baToggleOther(this)"> ${_i18nT('app.login.beta_form_edu_undergraduate')}</label>
+              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baEdu" value="${_i18nT('app.login.beta_form_edu_master')}" onchange="app.baToggleOther(this)"> ${_i18nT('app.login.beta_form_edu_master')}</label>
+              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baEdu" value="${_i18nT('app.login.beta_form_edu_phd')}" onchange="app.baToggleOther(this)"> ${_i18nT('app.login.beta_form_edu_phd')}</label>
+              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baEdu" value="${_i18nT('app.login.beta_form_edu_teacher')}" onchange="app.baToggleOther(this)"> ${_i18nT('app.login.beta_form_edu_teacher')}</label>
+              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baEdu" value="${_i18nT('app.login.beta_form_other')}" onchange="app.baToggleOther(this)"> ${_i18nT('app.login.beta_form_other')} <input type="text" class="ba-other-text" placeholder="${_i18nT('app.login.beta_form_input_placeholder')}" style="display:none;width:160px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;font-size:12px;outline:none;margin-left:4px"></label>
             </div>
           </div>
           <div style="margin-top:10px">
-            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${I18N.t('app.login.beta_form_major')}</label>
+            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${_i18nT('app.login.beta_form_major')}</label>
             <div style="display:flex;flex-direction:column;gap:6px">
-              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baMajor" value="${I18N.t('app.login.beta_form_major_cs')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_major_cs')}</label>
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="radio" name="baMajor" value="${I18N.t('app.login.beta_form_major_ai')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_major_ai')}</label>
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="radio" name="baMajor" value="${I18N.t('app.login.beta_form_major_data_science')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_major_data_science')}</label>
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="radio" name="baMajor" value="${I18N.t('app.login.beta_form_major_ee')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_major_ee_short')}</label>
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="radio" name="baMajor" value="${I18N.t('app.login.beta_form_major_other_stem')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_major_other_stem')}</label>
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="radio" name="baMajor" value="${I18N.t('app.login.beta_form_major_business')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_major_business')}</label>
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="radio" name="baMajor" value="${I18N.t('app.login.beta_form_other')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_other')} <input type="text" class="ba-other-text" placeholder="${I18N.t('app.login.beta_form_input_placeholder')}" style="display:none;width:160px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;font-size:12px;outline:none;margin-left:4px"></label>
+              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baMajor" value="${_i18nT('app.login.beta_form_major_cs')}" onchange="app.baToggleOther(this)"> ${_i18nT('app.login.beta_form_major_cs')}</label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="radio" name="baMajor" value="${_i18nT('app.login.beta_form_major_ai')}" onchange="app.baToggleOther(this)"> ${_i18nT('app.login.beta_form_major_ai')}</label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="radio" name="baMajor" value="${_i18nT('app.login.beta_form_major_data_science')}" onchange="app.baToggleOther(this)"> ${_i18nT('app.login.beta_form_major_data_science')}</label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="radio" name="baMajor" value="${_i18nT('app.login.beta_form_major_ee')}" onchange="app.baToggleOther(this)"> ${_i18nT('app.login.beta_form_major_ee_short')}</label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="radio" name="baMajor" value="${_i18nT('app.login.beta_form_major_other_stem')}" onchange="app.baToggleOther(this)"> ${_i18nT('app.login.beta_form_major_other_stem')}</label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="radio" name="baMajor" value="${_i18nT('app.login.beta_form_major_business')}" onchange="app.baToggleOther(this)"> ${_i18nT('app.login.beta_form_major_business')}</label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="radio" name="baMajor" value="${_i18nT('app.login.beta_form_other')}" onchange="app.baToggleOther(this)"> ${_i18nT('app.login.beta_form_other')} <input type="text" class="ba-other-text" placeholder="${_i18nT('app.login.beta_form_input_placeholder')}" style="display:none;width:160px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;font-size:12px;outline:none;margin-left:4px"></label>
             </div>
           </div>
         </div>
         <div id="baBranchEnterprise" style="overflow:hidden;max-height:0;opacity:0;transition:all .3s">
           <div style="margin-top:12px">
-            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${I18N.t('app.login.beta_form_company_size')}</label>
+            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${_i18nT('app.login.beta_form_company_size')}</label>
             <div id="baSize" style="display:flex;flex-direction:column;gap:6px">
               <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baSize" value="1-10人" onchange="app.baToggleOther(this)"> 1-10人</label>
               <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baSize" value="11-50人" onchange="app.baToggleOther(this)"> 11-50人</label>
@@ -4797,78 +4810,78 @@ function openBetaApply() {
             </div>
           </div>
           <div style="margin-top:10px">
-            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${I18N.t('app.login.beta_form_role')}</label>
+            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${_i18nT('app.login.beta_form_role')}</label>
             <div id="baRole" style="display:flex;flex-direction:column;gap:6px">
-              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baRole" value="${I18N.t('app.login.beta_form_role_developer')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_role_developer')}</label>
-              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baRole" value="${I18N.t('app.login.beta_form_role_tech_lead')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_role_tech_lead')}</label>
-              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baRole" value="${I18N.t('app.login.beta_form_role_pm')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_role_pm')}</label>
-              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baRole" value="${I18N.t('app.login.beta_form_role_project_manager')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_role_project_manager')}</label>
-              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baRole" value="${I18N.t('app.login.beta_form_role_manager')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_role_manager')}</label>
-              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baRole" value="${I18N.t('app.login.beta_form_other')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_other')} <input type="text" class="ba-other-text" placeholder="${I18N.t('app.login.beta_form_input_placeholder')}" style="display:none;width:160px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;font-size:12px;outline:none;margin-left:4px"></label>
+              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baRole" value="${_i18nT('app.login.beta_form_role_developer')}" onchange="app.baToggleOther(this)"> ${_i18nT('app.login.beta_form_role_developer')}</label>
+              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baRole" value="${_i18nT('app.login.beta_form_role_tech_lead')}" onchange="app.baToggleOther(this)"> ${_i18nT('app.login.beta_form_role_tech_lead')}</label>
+              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baRole" value="${_i18nT('app.login.beta_form_role_pm')}" onchange="app.baToggleOther(this)"> ${_i18nT('app.login.beta_form_role_pm')}</label>
+              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baRole" value="${_i18nT('app.login.beta_form_role_project_manager')}" onchange="app.baToggleOther(this)"> ${_i18nT('app.login.beta_form_role_project_manager')}</label>
+              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baRole" value="${_i18nT('app.login.beta_form_role_manager')}" onchange="app.baToggleOther(this)"> ${_i18nT('app.login.beta_form_role_manager')}</label>
+              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baRole" value="${_i18nT('app.login.beta_form_other')}" onchange="app.baToggleOther(this)"> ${_i18nT('app.login.beta_form_other')} <input type="text" class="ba-other-text" placeholder="${_i18nT('app.login.beta_form_input_placeholder')}" style="display:none;width:160px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;font-size:12px;outline:none;margin-left:4px"></label>
             </div>
           </div>
           <div style="margin-top:10px">
-            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${I18N.t('app.login.beta_form_use_cases_multi')}</label>
+            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${_i18nT('app.login.beta_form_use_cases_multi')}</label>
             <div style="display:flex;flex-wrap:wrap;gap:6px">
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baEntCase" value="${I18N.t('app.login.beta_form_case_software_dev')}"> ${I18N.t('app.login.beta_form_case_software_dev')}</label>
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baEntCase" value="${I18N.t('app.login.beta_form_case_ai_agent')}"> ${I18N.t('app.login.beta_form_case_ai_agent')}</label>
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baEntCase" value="${I18N.t('app.login.beta_form_case_automation_office')}"> ${I18N.t('app.login.beta_form_case_automation_office')}</label>
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baEntCase" value="${I18N.t('app.login.beta_form_case_internal_tools')}"> ${I18N.t('app.login.beta_form_case_internal_tools')}</label>
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baEntCase" value="${I18N.t('app.login.beta_form_case_data_analysis')}"> ${I18N.t('app.login.beta_form_case_data_analysis')}</label>
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baEntCase" value="${I18N.t('app.login.beta_form_case_devops')}"> ${I18N.t('app.login.beta_form_case_devops')}</label>
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baEntCase" value="${I18N.t('app.login.beta_form_other')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_other')} <input type="text" class="ba-other-text" placeholder="${I18N.t('app.login.beta_form_input_placeholder')}" style="display:none;width:160px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;font-size:12px;outline:none;margin-left:4px"></label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baEntCase" value="${_i18nT('app.login.beta_form_case_software_dev')}"> ${_i18nT('app.login.beta_form_case_software_dev')}</label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baEntCase" value="${_i18nT('app.login.beta_form_case_ai_agent')}"> ${_i18nT('app.login.beta_form_case_ai_agent')}</label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baEntCase" value="${_i18nT('app.login.beta_form_case_automation_office')}"> ${_i18nT('app.login.beta_form_case_automation_office')}</label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baEntCase" value="${_i18nT('app.login.beta_form_case_internal_tools')}"> ${_i18nT('app.login.beta_form_case_internal_tools')}</label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baEntCase" value="${_i18nT('app.login.beta_form_case_data_analysis')}"> ${_i18nT('app.login.beta_form_case_data_analysis')}</label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baEntCase" value="${_i18nT('app.login.beta_form_case_devops')}"> ${_i18nT('app.login.beta_form_case_devops')}</label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baEntCase" value="${_i18nT('app.login.beta_form_other')}" onchange="app.baToggleOther(this)"> ${_i18nT('app.login.beta_form_other')} <input type="text" class="ba-other-text" placeholder="${_i18nT('app.login.beta_form_input_placeholder')}" style="display:none;width:160px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;font-size:12px;outline:none;margin-left:4px"></label>
             </div>
           </div>
         </div>
         <div id="baBranchOpc" style="overflow:hidden;max-height:0;opacity:0;transition:all .3s">
           <div style="margin-top:12px">
-            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${I18N.t('app.login.beta_form_occupation')}</label>
+            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${_i18nT('app.login.beta_form_occupation')}</label>
             <div id="baOcc" style="display:flex;flex-direction:column;gap:6px">
-              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baOcc" value="${I18N.t('app.login.beta_form_occ_software_it')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_occ_software_it')}</label>
+              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baOcc" value="${_i18nT('app.login.beta_form_occ_software_it')}" onchange="app.baToggleOther(this)"> ${_i18nT('app.login.beta_form_occ_software_it')}</label>
               <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baOcc" value="AI/Agent" onchange="app.baToggleOther(this)"> AI/Agent</label>
-              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baOcc" value="${I18N.t('app.login.beta_form_occ_ecommerce')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_occ_ecommerce')}</label>
-              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baOcc" value="${I18N.t('app.login.beta_form_occ_content_creation')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_occ_content')}</label>
+              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baOcc" value="${_i18nT('app.login.beta_form_occ_ecommerce')}" onchange="app.baToggleOther(this)"> ${_i18nT('app.login.beta_form_occ_ecommerce')}</label>
+              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baOcc" value="${_i18nT('app.login.beta_form_occ_content_creation')}" onchange="app.baToggleOther(this)"> ${_i18nT('app.login.beta_form_occ_content')}</label>
               <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baOcc" value="SaaS" onchange="app.baToggleOther(this)"> SaaS</label>
-              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baOcc" value="${I18N.t('app.login.beta_form_occ_consulting')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_occ_consulting')}</label>
-              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baOcc" value="${I18N.t('app.login.beta_form_other')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_other')} <input type="text" class="ba-other-text" placeholder="${I18N.t('app.login.beta_form_input_placeholder')}" style="display:none;width:160px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;font-size:12px;outline:none;margin-left:4px"></label>
+              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baOcc" value="${_i18nT('app.login.beta_form_occ_consulting')}" onchange="app.baToggleOther(this)"> ${_i18nT('app.login.beta_form_occ_consulting')}</label>
+              <label style="display:flex;align-items:center;gap:6px;padding:8px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px"><input style="align-self:center" type="radio" name="baOcc" value="${_i18nT('app.login.beta_form_other')}" onchange="app.baToggleOther(this)"> ${_i18nT('app.login.beta_form_other')} <input type="text" class="ba-other-text" placeholder="${_i18nT('app.login.beta_form_input_placeholder')}" style="display:none;width:160px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;font-size:12px;outline:none;margin-left:4px"></label>
             </div>
           </div>
           <div style="margin-top:10px">
-            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${I18N.t('app.login.beta_form_solve_cases_multi')}</label>
+            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${_i18nT('app.login.beta_form_solve_cases_multi')}</label>
             <div style="display:flex;flex-wrap:wrap;gap:6px">
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOpcCase" value="${I18N.t('app.login.beta_form_case_product_dev')}"> ${I18N.t('app.login.beta_form_case_product_dev')}</label>
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOpcCase" value="${I18N.t('app.login.beta_form_case_coding')}"> ${I18N.t('app.login.beta_form_case_coding')}</label>
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOpcCase" value="${I18N.t('app.login.beta_form_case_agent_dev')}"> ${I18N.t('app.login.beta_form_case_agent_dev')}</label>
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOpcCase" value="${I18N.t('app.login.beta_form_case_automation')}"> ${I18N.t('app.login.beta_form_case_automation')}</label>
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOpcCase" value="${I18N.t('app.login.beta_form_case_content_prod')}"> ${I18N.t('app.login.beta_form_case_content_prod')}</label>
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOpcCase" value="${I18N.t('app.login.beta_form_case_data')}"> ${I18N.t('app.login.beta_form_case_data')}</label>
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOpcCase" value="${I18N.t('app.login.beta_form_case_operations')}"> ${I18N.t('app.login.beta_form_case_operations')}</label>
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOpcCase" value="${I18N.t('app.login.beta_form_other')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_other')} <input type="text" class="ba-other-text" placeholder="${I18N.t('app.login.beta_form_input_placeholder')}" style="display:none;width:160px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;font-size:12px;outline:none;margin-left:4px"></label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOpcCase" value="${_i18nT('app.login.beta_form_case_product_dev')}"> ${_i18nT('app.login.beta_form_case_product_dev')}</label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOpcCase" value="${_i18nT('app.login.beta_form_case_coding')}"> ${_i18nT('app.login.beta_form_case_coding')}</label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOpcCase" value="${_i18nT('app.login.beta_form_case_agent_dev')}"> ${_i18nT('app.login.beta_form_case_agent_dev')}</label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOpcCase" value="${_i18nT('app.login.beta_form_case_automation')}"> ${_i18nT('app.login.beta_form_case_automation')}</label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOpcCase" value="${_i18nT('app.login.beta_form_case_content_prod')}"> ${_i18nT('app.login.beta_form_case_content_prod')}</label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOpcCase" value="${_i18nT('app.login.beta_form_case_data')}"> ${_i18nT('app.login.beta_form_case_data')}</label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOpcCase" value="${_i18nT('app.login.beta_form_case_operations')}"> ${_i18nT('app.login.beta_form_case_operations')}</label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOpcCase" value="${_i18nT('app.login.beta_form_other')}" onchange="app.baToggleOther(this)"> ${_i18nT('app.login.beta_form_other')} <input type="text" class="ba-other-text" placeholder="${_i18nT('app.login.beta_form_input_placeholder')}" style="display:none;width:160px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;font-size:12px;outline:none;margin-left:4px"></label>
             </div>
           </div>
         </div>
         <div id="baBranchOther" style="overflow:hidden;max-height:0;opacity:0;transition:all .3s">
           <div style="margin-top:12px">
-            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${I18N.t('app.login.beta_form_desc')}</label>
-            <input id="baOtherDesc" type="text" placeholder="${I18N.t('app.login.beta_form_desc_placeholder')}" style="width:100%;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none">
+            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${_i18nT('app.login.beta_form_desc')}</label>
+            <input id="baOtherDesc" type="text" placeholder="${_i18nT('app.login.beta_form_desc_placeholder')}" style="width:100%;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none">
           </div>
           <div style="margin-top:10px">
-            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${I18N.t('app.login.beta_form_use_cases_multi')}</label>
+            <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${_i18nT('app.login.beta_form_use_cases_multi')}</label>
             <div style="display:flex;flex-wrap:wrap;gap:6px">
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOtherCase" value="${I18N.t('app.login.beta_form_case_learning')}"> ${I18N.t('app.login.beta_form_case_learning')}</label>
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOtherCase" value="${I18N.t('app.login.beta_form_case_work')}"> ${I18N.t('app.login.beta_form_case_work')}</label>
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOtherCase" value="${I18N.t('app.login.beta_form_case_programming')}"> ${I18N.t('app.login.beta_form_case_programming')}</label>
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOtherCase" value="${I18N.t('app.login.beta_form_case_startup')}"> ${I18N.t('app.login.beta_form_case_startup')}</label>
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOtherCase" value="${I18N.t('app.login.beta_form_occ_content')}"> ${I18N.t('app.login.beta_form_occ_content')}</label>
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOtherCase" value="${I18N.t('app.login.beta_form_case_data_short')}"> ${I18N.t('app.login.beta_form_case_data_short')}</label>
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOtherCase" value="${I18N.t('app.login.beta_form_case_automation')}"> ${I18N.t('app.login.beta_form_case_automation')}</label>
-              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOtherCase" value="${I18N.t('app.login.beta_form_other')}" onchange="app.baToggleOther(this)"> ${I18N.t('app.login.beta_form_other')} <input type="text" class="ba-other-text" placeholder="${I18N.t('app.login.beta_form_input_placeholder')}" style="display:none;width:160px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;font-size:12px;outline:none;margin-left:4px"></label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOtherCase" value="${_i18nT('app.login.beta_form_case_learning')}"> ${_i18nT('app.login.beta_form_case_learning')}</label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOtherCase" value="${_i18nT('app.login.beta_form_case_work')}"> ${_i18nT('app.login.beta_form_case_work')}</label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOtherCase" value="${_i18nT('app.login.beta_form_case_programming')}"> ${_i18nT('app.login.beta_form_case_programming')}</label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOtherCase" value="${_i18nT('app.login.beta_form_case_startup')}"> ${_i18nT('app.login.beta_form_case_startup')}</label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOtherCase" value="${_i18nT('app.login.beta_form_occ_content')}"> ${_i18nT('app.login.beta_form_occ_content')}</label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOtherCase" value="${_i18nT('app.login.beta_form_case_data_short')}"> ${_i18nT('app.login.beta_form_case_data_short')}</label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOtherCase" value="${_i18nT('app.login.beta_form_case_automation')}"> ${_i18nT('app.login.beta_form_case_automation')}</label>
+              <label style="display:flex;align-items:center;gap:4px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap"><input style="align-self:center" type="checkbox" class="baOtherCase" value="${_i18nT('app.login.beta_form_other')}" onchange="app.baToggleOther(this)"> ${_i18nT('app.login.beta_form_other')} <input type="text" class="ba-other-text" placeholder="${_i18nT('app.login.beta_form_input_placeholder')}" style="display:none;width:160px;padding:6px 10px;border:1px solid var(--b,#e3e6ee);border-radius:6px;font-size:12px;outline:none;margin-left:4px"></label>
             </div>
           </div>
         </div>
-        <div style="font-size:13px;font-weight:600;color:var(--t2,#5b667b);margin:16px 0 10px;padding-bottom:6px;border-bottom:1px solid var(--b,#f0f1f5)">${I18N.t('app.login.beta_form_reason')} <span style="color:var(--r,#dc2828)">*</span></div>
-        <textarea id="betaReason" rows="2" placeholder="${I18N.t('app.login.beta_form_reason_placeholder')}" style="width:100%;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none;resize:vertical;font-family:inherit"></textarea>
-        <button id="betaSubmitBtn" onclick="app.submitBetaApply()" style="width:100%;padding:12px;border:none;border-radius:10px;background:linear-gradient(135deg,#3168e0,#4f46e5);color:#fff;font-size:14px;font-weight:600;cursor:pointer;margin-top:8px">${I18N.t('app.login.beta_form_submit')}</button>
+        <div style="font-size:13px;font-weight:600;color:var(--t2,#5b667b);margin:16px 0 10px;padding-bottom:6px;border-bottom:1px solid var(--b,#f0f1f5)">${_i18nT('app.login.beta_form_reason')} <span style="color:var(--r,#dc2828)">*</span></div>
+        <textarea id="betaReason" rows="2" placeholder="${_i18nT('app.login.beta_form_reason_placeholder')}" style="width:100%;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none;resize:vertical;font-family:inherit"></textarea>
+        <button id="betaSubmitBtn" onclick="app.submitBetaApply()" style="width:100%;padding:12px;border:none;border-radius:10px;background:linear-gradient(135deg,#3168e0,#4f46e5);color:#fff;font-size:14px;font-weight:600;cursor:pointer;margin-top:8px">${_i18nT('app.login.beta_form_submit')}</button>
       </div>`;
     document.body.appendChild(overlay);
     
@@ -4946,14 +4959,14 @@ function openBetaApply() {
       var st = _baAccountCheckStatus;
       if (st === 'not_found') {
         hint.style.color = 'var(--r,#dc2828)';
-        hint.textContent = I18N.t('app.login.beta_account_not_found',
+        hint.textContent = _i18nT('app.login.beta_account_not_found',
           { platform: _baPlatformName(platEl ? platEl.value : '') });
       } else if (st === 'checking') {
         hint.style.color = 'var(--t3,#86868b)';
-        hint.textContent = I18N.t('app.login.beta_account_checking');
+        hint.textContent = _i18nT('app.login.beta_account_checking');
       } else if (st === 'unknown') {
         hint.style.color = 'var(--t3,#86868b)';
-        hint.textContent = I18N.t('app.login.beta_account_check_unknown');
+        hint.textContent = _i18nT('app.login.beta_account_check_unknown');
       } else {
         hint.textContent = '';
       }
@@ -5041,17 +5054,17 @@ function openBetaApply() {
     var left = 60;
     if (_baCodeCooldown) clearInterval(_baCodeCooldown);
     btn.disabled = true;
-    btn.textContent = I18N.t('app.login.beta_form_resend_code').replace('{n}', left);
+    btn.textContent = _i18nT('app.login.beta_form_resend_code').replace('{n}', left);
     _baCodeCooldown = setInterval(function() {
       left--;
       if (left <= 0) {
         clearInterval(_baCodeCooldown);
         _baCodeCooldown = null;
         btn.disabled = false;
-        btn.textContent = I18N.t('app.login.beta_form_send_code');
+        btn.textContent = _i18nT('app.login.beta_form_send_code');
         return;
       }
-      btn.textContent = I18N.t('app.login.beta_form_resend_code').replace('{n}', left);
+      btn.textContent = _i18nT('app.login.beta_form_resend_code').replace('{n}', left);
     }, 1000);
   }
 
@@ -5069,38 +5082,38 @@ function openBetaApply() {
     var emailEl = document.getElementById('betaEmail');
     var btn = document.getElementById('betaSendCodeBtn');
     var email = emailEl ? emailEl.value.trim() : '';
-    var idleLabel = btn ? I18N.t('app.login.beta_form_send_code') : '';
+    var idleLabel = btn ? _i18nT('app.login.beta_form_send_code') : '';
     _baShowCodeMsg('');
     if (!email) {
-      _baShowCodeMsg(I18N.t('app.login.beta_email_required'));
-      showToast(I18N.t('app.login.beta_email_required'));
+      _baShowCodeMsg(_i18nT('app.login.beta_email_required'));
+      showToast(_i18nT('app.login.beta_email_required'));
       if (emailEl) emailEl.focus();
       return;
     }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      _baShowCodeMsg(I18N.t('app.login.beta_email_invalid'));
-      showToast(I18N.t('app.login.beta_email_invalid'));
+      _baShowCodeMsg(_i18nT('app.login.beta_email_invalid'));
+      showToast(_i18nT('app.login.beta_email_invalid'));
       if (emailEl) emailEl.focus();
       return;
     }
     if (btn) {
       btn.disabled = true;
-      btn.textContent = I18N.t('app.login.beta_form_sending', null, '发送中…');
+      btn.textContent = _i18nT('app.login.beta_form_sending', null, '发送中…');
     }
     API.post('/settings/beta-apply/send-code', { email: email }).then(function(d) {
       if (d && d.email_configured === false) {
         _baEmailConfigured = false;
         _baShowCodeWrap(false);
         if (btn) { btn.disabled = false; btn.textContent = idleLabel; }
-        showToast(d.message || I18N.t('app.login.beta_form_email_code_skipped'));
+        showToast(d.message || _i18nT('app.login.beta_form_email_code_skipped'));
         return;
       }
       _baEmailConfigured = true;
       _baShowCodeWrap(true);
       if (btn) _baStartCodeCooldown(btn);
-      showToast((d && d.message) || I18N.t('app.login.beta_form_code_sent'));
+      showToast((d && d.message) || _i18nT('app.login.beta_form_code_sent'));
     }).catch(function(e) {
-      var msg = I18N.t('app.login.beta_form_send_code_failed') + (errMsg(e) || e);
+      var msg = _i18nT('app.login.beta_form_send_code_failed') + (errMsg(e) || e);
       if (btn) { btn.disabled = false; btn.textContent = idleLabel; }
       _baShowCodeMsg(msg);
       showToast(msg);
@@ -5276,7 +5289,7 @@ function _baHookVerifyMessage() {
 
 function baVerifyAccount() {
   var type = document.getElementById('betaPlatform').value;
-  if (!type) { showToast(I18N.t('app.login.beta_verify_need_platform', '请先选择平台')); return; }
+  if (!type) { showToast(_i18nT('app.login.beta_verify_need_platform', '请先选择平台')); return; }
   _baHookVerifyMessage();
   try { sessionStorage.setItem('ba_verify_pending', type); } catch (e) {}
   // 弹窗授权（popup=true）：回调走中继页 postMessage 回本窗，当前页不动
@@ -5286,9 +5299,9 @@ function baVerifyAccount() {
     // 弹窗由中继页 self-close 兜底）。
     if (d && d.redirect_url) window.open(d.redirect_url, 'baVerifyOAuth',
       'width=520,height=640');
-    else showToast(I18N.t('app.login.beta_verify_start_failed', '无法发起验证，请手动填写'));
+    else showToast(_i18nT('app.login.beta_verify_start_failed', '无法发起验证，请手动填写'));
   }).catch(function() {
-    showToast(I18N.t('app.login.beta_verify_start_failed', '无法发起验证，请手动填写'));
+    showToast(_i18nT('app.login.beta_verify_start_failed', '无法发起验证，请手动填写'));
   });
 }
 
@@ -5331,7 +5344,7 @@ function _baRestoreVerifyInModal() {
   var btn = document.getElementById('betaVerifyBtn');
   if (btn) btn.style.display = 'none';
   var hint = document.getElementById('betaAccountHint');
-  if (hint) hint.innerHTML = I18N.t('app.login.beta_verify_locked', '已核验：账号已锁定') + (login ? '（' + _esc(login) + '）' : '');
+  if (hint) hint.innerHTML = _i18nT('app.login.beta_verify_locked', '已核验：账号已锁定') + (login ? '（' + _esc(login) + '）' : '');
   try {
     sessionStorage.removeItem('ba_verify_token');
     sessionStorage.removeItem('ba_verify_provider');
@@ -5340,53 +5353,53 @@ function _baRestoreVerifyInModal() {
 }
 
 function submitBetaApply() {
-    var isZh = I18N.getLang() === 'zh';
+    var isZh = _i18nLang() === 'zh';
     var accountType = document.getElementById('betaPlatform').value;
     var accountName = document.getElementById('betaAccountName').value.trim();
     var email = document.getElementById('betaEmail').value.trim();
     var phone = (document.getElementById('betaPhone')||{}).value ? document.getElementById('betaPhone').value.trim() : '';
     var reason = document.getElementById('betaReason').value.trim();
-    if (!accountName) { showToast(I18N.t('app.login.beta_username_required')); return; }
+    if (!accountName) { showToast(_i18nT('app.login.beta_username_required')); return; }
     // Issue #5297：探测明确判定账号不存在时不允许提交（服务端另有同口径闸兜底）
-    if (_baAccountCheckStatus === 'not_found') { showToast(I18N.t('app.login.beta_username_not_found')); return; }
-    if (_baAccountCheckStatus === 'checking') { showToast(I18N.t('app.login.beta_account_checking')); return; }
-    if (!email) { showToast(I18N.t('app.login.beta_email_required')); return; }
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { showToast(I18N.t('app.login.beta_email_invalid')); return; }
+    if (_baAccountCheckStatus === 'not_found') { showToast(_i18nT('app.login.beta_username_not_found')); return; }
+    if (_baAccountCheckStatus === 'checking') { showToast(_i18nT('app.login.beta_account_checking')); return; }
+    if (!email) { showToast(_i18nT('app.login.beta_email_required')); return; }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { showToast(_i18nT('app.login.beta_email_invalid')); return; }
     // Issue #4481：确认「系统邮件已配置」时才在前端拦；状态未知交给后端判定
     // （后端未拿到验证码会回 400 CODE_INVALID，同样是显式失败而不是静默跳过）
     var codeEl = document.getElementById('betaCode');
     var emailCode = codeEl ? codeEl.value.trim() : '';
-    if (_baEmailConfigured === true && !emailCode) { showToast(I18N.t('app.login.beta_email_code_required')); return; }
-    if (!_baIdentity) { showToast(I18N.t('app.login.beta_select_identity')); return; }
+    if (_baEmailConfigured === true && !emailCode) { showToast(_i18nT('app.login.beta_email_code_required')); return; }
+    if (!_baIdentity) { showToast(_i18nT('app.login.beta_select_identity')); return; }
     var survey = null;
     if (_baIdentity === 'student') {
       var edu = _baRadio('baEdu'), major = _baRadio('baMajor');
-      if (edu === '其他' || edu === 'Other') { var _t = document.querySelector('input[name="baEdu"]:checked'); if (_t) { var _tt = _t.parentElement.querySelector('.ba-other-text'); edu = _tt && _tt.value.trim() ? _tt.value.trim() : ''; } if (!edu) { showToast(I18N.t('app.login.beta_enter_education')); return; } }
-      if (!edu || !major) { showToast(I18N.t('app.login.beta_complete_education')); return; }
-      if (major === '其他' || major === 'Other') { var _t2 = document.querySelector('input[name="baMajor"]:checked'); if (_t2) { var _tt2 = _t2.parentElement.querySelector('.ba-other-text'); major = _tt2 && _tt2.value.trim() ? _tt2.value.trim() : ''; } if (!major) { showToast(I18N.t('app.login.beta_enter_major')); return; } }
+      if (edu === '其他' || edu === 'Other') { var _t = document.querySelector('input[name="baEdu"]:checked'); if (_t) { var _tt = _t.parentElement.querySelector('.ba-other-text'); edu = _tt && _tt.value.trim() ? _tt.value.trim() : ''; } if (!edu) { showToast(_i18nT('app.login.beta_enter_education')); return; } }
+      if (!edu || !major) { showToast(_i18nT('app.login.beta_complete_education')); return; }
+      if (major === '其他' || major === 'Other') { var _t2 = document.querySelector('input[name="baMajor"]:checked'); if (_t2) { var _tt2 = _t2.parentElement.querySelector('.ba-other-text'); major = _tt2 && _tt2.value.trim() ? _tt2.value.trim() : ''; } if (!major) { showToast(_i18nT('app.login.beta_enter_major')); return; } }
       survey = { identity: 'student', education: edu, major: major };
     } else if (_baIdentity === 'enterprise') {
       var size = _baRadio('baSize'), role = _baRadio('baRole'), cases = _baChecks('baEntCase');
-      if (role === '其他' || role === 'Other') { var _t = document.querySelector('input[name="baRole"]:checked'); if (_t) { var _tt = _t.parentElement.querySelector('.ba-other-text'); role = _tt && _tt.value.trim() ? _tt.value.trim() : ''; } if (!role) { showToast(I18N.t('app.login.beta_enter_role')); return; } }
-      if (!size || !role || cases.length === 0) { showToast(I18N.t('app.login.beta_complete_company')); return; }
+      if (role === '其他' || role === 'Other') { var _t = document.querySelector('input[name="baRole"]:checked'); if (_t) { var _tt = _t.parentElement.querySelector('.ba-other-text'); role = _tt && _tt.value.trim() ? _tt.value.trim() : ''; } if (!role) { showToast(_i18nT('app.login.beta_enter_role')); return; } }
+      if (!size || !role || cases.length === 0) { showToast(_i18nT('app.login.beta_complete_company')); return; }
       survey = { identity: 'enterprise', companySize: size, role: role, useCases: cases };
     } else if (_baIdentity === 'opc') {
       var occ = _baRadio('baOcc'), cases2 = _baChecks('baOpcCase');
-      if (occ === '其他' || occ === 'Other') { var _t = document.querySelector('input[name="baOcc"]:checked'); if (_t) { var _tt = _t.parentElement.querySelector('.ba-other-text'); occ = _tt && _tt.value.trim() ? _tt.value.trim() : ''; } if (!occ) { showToast(I18N.t('app.login.beta_enter_occupation')); return; } }
-      if (!occ || cases2.length === 0) { showToast(I18N.t('app.login.beta_complete_opc')); return; }
+      if (occ === '其他' || occ === 'Other') { var _t = document.querySelector('input[name="baOcc"]:checked'); if (_t) { var _tt = _t.parentElement.querySelector('.ba-other-text'); occ = _tt && _tt.value.trim() ? _tt.value.trim() : ''; } if (!occ) { showToast(_i18nT('app.login.beta_enter_occupation')); return; } }
+      if (!occ || cases2.length === 0) { showToast(_i18nT('app.login.beta_complete_opc')); return; }
       survey = { identity: 'opc', occupation: occ, useCases: cases2 };
     } else if (_baIdentity === 'other') {
       var desc = (document.getElementById('baOtherDesc')||{}).value ? document.getElementById('baOtherDesc').value.trim() : '';
       var cases3 = _baChecks('baOtherCase');
-      if (!desc || cases3.length === 0) { showToast(I18N.t('app.login.beta_complete_desc')); return; }
+      if (!desc || cases3.length === 0) { showToast(_i18nT('app.login.beta_complete_desc')); return; }
       survey = { identity: 'other', description: desc, useCases: cases3 };
     }
     // Issue #4961：申请理由必填——空/纯空格在发请求前拦截（与 /static-vue/beta-apply 页同口径；
     // 草稿恢复路径同样走这里，不豁免）。判定必须早于下方 API.post。
-    if (!reason) { showToast(I18N.t('app.login.beta_form_reason_required')); return; }
+    if (!reason) { showToast(_i18nT('app.login.beta_form_reason_required')); return; }
     var btn = document.getElementById('betaSubmitBtn');
     _baSubmitting = true;
-    btn.disabled = true; btn.textContent = I18N.t('app.login.beta_submitting');
+    btn.disabled = true; btn.textContent = _i18nT('app.login.beta_submitting');
     API.post('/settings/beta-apply/submit', {
       accountType: accountType, accountName: accountName, email: email,
       code: _baEmailConfigured === false ? '' : emailCode,
@@ -5395,17 +5408,17 @@ function submitBetaApply() {
     }).then(function(d) {
       if (d.success) {
         _baSubmitting = false;
-        showToast(d.message || I18N.t('app.login.beta_submitted'));
+        showToast(d.message || _i18nT('app.login.beta_submitted'));
         _baClearForm();
         closeBetaApply();
       } else if (d.error) {
         _baSubmitting = false;
         showToast(d.error);
-        btn.textContent = I18N.t('app.login.beta_submit');
+        btn.textContent = _i18nT('app.login.beta_submit');
         _baRenderAccountHint();
       } else {
         _baSubmitting = false;
-        showToast(d.message || I18N.t('app.login.beta_submitted'));
+        showToast(d.message || _i18nT('app.login.beta_submitted'));
         _baClearForm();
         closeBetaApply();
       }
@@ -5414,13 +5427,13 @@ function submitBetaApply() {
       // Issue #4961/#5297：稳定 error_code 优先映射文案（handleResp 抛出的 Error 带 error_code；
       // 否则英文界面会直接吃后端中文 message）
       if (e && e.error_code === 'REASON_REQUIRED') {
-        showToast(I18N.t('app.login.beta_form_reason_required'));
+        showToast(_i18nT('app.login.beta_form_reason_required'));
       } else if (e && e.error_code === 'BETA_APPLY_USERNAME_NOT_FOUND') {
-        showToast(I18N.t('app.login.beta_username_not_found'));
+        showToast(_i18nT('app.login.beta_username_not_found'));
       } else {
-        showToast(I18N.t('app.login.beta_submit_failed_prefix') + (errMsg(e) || e));
+        showToast(_i18nT('app.login.beta_submit_failed_prefix') + (errMsg(e) || e));
       }
-      btn.textContent = I18N.t('app.login.beta_submit');
+      btn.textContent = _i18nT('app.login.beta_submit');
       if (e && e.error_code === 'BETA_APPLY_USERNAME_NOT_FOUND') {
         _baAccountCheckStatus = 'not_found';
       }
@@ -5458,11 +5471,11 @@ function submitBetaApply() {
     if (el.type === 'password') {
       el.type = 'text';
       btn.innerHTML = _loginEyeClosed;
-      btn.setAttribute('aria-label', I18N.t('app.login.hide_password'));
+      btn.setAttribute('aria-label', _i18nT('app.login.hide_password'));
     } else {
       el.type = 'password';
       btn.innerHTML = _loginEyeOpen;
-      btn.setAttribute('aria-label', I18N.t('app.login.show_password'));
+      btn.setAttribute('aria-label', _i18nT('app.login.show_password'));
     }
   }
 
@@ -5493,14 +5506,14 @@ function submitBetaApply() {
     var errEl = $(fieldId + 'Err');
     if (!el || !errEl) return true;
     var val = el.value.trim();
-    var isZh = I18N.getLang() === 'zh';
+    var isZh = _i18nLang() === 'zh';
     errEl.textContent = '';
     errEl.style.display = 'none';
     el.removeAttribute('aria-invalid');
     if (!val) {
       var label = fieldId === 'loginUser'
-        ? I18N.t('app.login.login_user_required')
-        : I18N.t('app.login.login_pass_required');
+        ? _i18nT('app.login.login_user_required')
+        : _i18nT('app.login.login_pass_required');
       errEl.textContent = label;
       errEl.style.display = 'block';
       el.setAttribute('aria-invalid', 'true');
@@ -5526,7 +5539,7 @@ function submitBetaApply() {
     // 按钮加载态
     var btn = $('loginBtn');
     _setLoginBtnLoading(btn, true);
-    API.post('/auth/login', {identifier: u, password: p, lang: I18N.getLang()}).then(d => {
+    API.post('/auth/login', {identifier: u, password: p, lang: _i18nLang()}).then(d => {
       localStorage.setItem('token', d.token);
       localStorage.setItem('user', JSON.stringify(d.user));
       _setLoginBtnLoading(btn, false);
@@ -5555,17 +5568,17 @@ function submitBetaApply() {
   function saveProfile() {
     var nick = $('accNickname') ? $('accNickname').value.trim() : '';
     API.put('/auth/profile', {nickname: nick}).then(function() {
-      showToast(I18N.t('app.login.save_success'));
-    }).catch(function(e) { showToast(errMsg(e) || I18N.t('app.account.error_failed')); });
+      showToast(_i18nT('app.login.save_success'));
+    }).catch(function(e) { showToast(errMsg(e) || _i18nT('app.account.error_failed')); });
   }
 
   function showChangePassword() {
-    var isZh = I18N.getLang()==='zh';
+    var isZh = _i18nLang()==='zh';
     var html = '<div style="display:flex;flex-direction:column;gap:8px">'
-      + '<input class="obtn" id="cpCurr" type="password" placeholder="' + I18N.t('app.login.current_password') + '">'
-      + '<input class="obtn" id="cpNew" type="password" placeholder="' + I18N.t('app.login.new_password') + '">'
-      + '<input class="obtn" id="cpConfirm" type="password" placeholder="' + I18N.t('app.login.confirm_new_password') + '">'
-      + '<button class="bt bt-p" onclick="app.doChangePassword()">' + I18N.t('app.login.confirm_change') + '</button>'
+      + '<input class="obtn" id="cpCurr" type="password" placeholder="' + _i18nT('app.login.current_password') + '">'
+      + '<input class="obtn" id="cpNew" type="password" placeholder="' + _i18nT('app.login.new_password') + '">'
+      + '<input class="obtn" id="cpConfirm" type="password" placeholder="' + _i18nT('app.login.confirm_new_password') + '">'
+      + '<button class="bt bt-p" onclick="app.doChangePassword()">' + _i18nT('app.login.confirm_change') + '</button>'
       + '</div>';
     showConfirm(html, null, {hideActions: true});
   }
@@ -5574,29 +5587,29 @@ function submitBetaApply() {
     var curr = $('cpCurr').value.trim();
     var np = $('cpNew').value.trim();
     var cp = $('cpConfirm').value.trim();
-    if (!curr || !np || !cp) return showToast(I18N.t('app.login.fill_all_fields'));
-    if (np !== cp) return showToast(I18N.t('app.login.password_mismatch'));
+    if (!curr || !np || !cp) return showToast(_i18nT('app.login.fill_all_fields'));
+    if (np !== cp) return showToast(_i18nT('app.login.password_mismatch'));
     // 弱密码黑名单前端预检（复核 #3，2026-10-28）：改密与注册同源消费——
     // 消除"前端全绿、后端拒绝"的不一致（后端 /auth/change-password 有同名单校验）
     if (window.isWeakPassword(np)) {
-      return showToast(I18N.t('app.login.err_password_blocklist'));
+      return showToast(_i18nT('app.login.err_password_blocklist'));
     }
     API.post('/auth/change-password', {current_password: curr, new_password: np}).then(function(d) {
       if (d.token) { localStorage.setItem('token', d.token); API.setToken(d.token); }
       closeConfirm();
-      showToast(I18N.t('app.login.password_changed'));
-    }).catch(function(e) { showToast(errMsg(e) || I18N.t('app.account.error_failed')); });
+      showToast(_i18nT('app.login.password_changed'));
+    }).catch(function(e) { showToast(errMsg(e) || _i18nT('app.account.error_failed')); });
   }
 
   function showSetPassword() {
-    var isZh = I18N.getLang()==='zh';
+    var isZh = _i18nLang()==='zh';
     var html = '<div style="display:flex;flex-direction:column;gap:8px">'
-      + '<p style="font-size:12px;color:var(--t2)">' + I18N.t('app.login.code_sent_to_email') + '</p>'
-      + '<button class="bt bt-p" id="spSendBtn" onclick="app.sendSetPasswordCode()">' + I18N.t('app.login.send_code') + '</button>'
+      + '<p style="font-size:12px;color:var(--t2)">' + _i18nT('app.login.code_sent_to_email') + '</p>'
+      + '<button class="bt bt-p" id="spSendBtn" onclick="app.sendSetPasswordCode()">' + _i18nT('app.login.send_code') + '</button>'
       + '<div id="spStep2" style="display:none;flex-direction:column;gap:8px">'
-      + '<input class="obtn" id="spCode" type="text" placeholder="' + I18N.t('app.login.verification_code_short') + '">'
-      + '<input class="obtn" id="spPwd" type="password" placeholder="' + I18N.t('app.login.new_password') + '">'
-      + '<button class="bt bt-p" onclick="app.doSetPassword()">' + I18N.t('app.login.confirm_set') + '</button>'
+      + '<input class="obtn" id="spCode" type="text" placeholder="' + _i18nT('app.login.verification_code_short') + '">'
+      + '<input class="obtn" id="spPwd" type="password" placeholder="' + _i18nT('app.login.new_password') + '">'
+      + '<button class="bt bt-p" onclick="app.doSetPassword()">' + _i18nT('app.login.confirm_set') + '</button>'
       + '</div>'
       + '</div>';
     showConfirm(html, null, {hideActions: true});
@@ -5604,27 +5617,27 @@ function submitBetaApply() {
 
   function sendSetPasswordCode() {
     API.post('/auth/set-password/send-code').then(function() {
-      showToast(I18N.t('app.login.code_sent'));
+      showToast(_i18nT('app.login.code_sent'));
       var step2 = document.getElementById('spStep2');
       if (step2) step2.style.display = 'flex';
       var sendBtn = document.getElementById('spSendBtn');
       if (sendBtn) sendBtn.disabled = true;
-    }).catch(function(e) { showToast(errMsg(e) || I18N.t('app.account.error_failed')); });
+    }).catch(function(e) { showToast(errMsg(e) || _i18nT('app.account.error_failed')); });
   }
 
   function doSetPassword() {
     var code = $('spCode').value.trim();
     var pwd = $('spPwd').value.trim();
-    if (!code || !pwd) return showToast(I18N.t('app.login.fill_all_fields'));
+    if (!code || !pwd) return showToast(_i18nT('app.login.fill_all_fields'));
     // 弱密码黑名单前端预检（复核 #3）：设密与注册同源消费（谓词见 pwd-blocklist.js）
     if (window.isWeakPassword(pwd)) {
-      return showToast(I18N.t('app.login.err_password_blocklist'));
+      return showToast(_i18nT('app.login.err_password_blocklist'));
     }
     API.post('/auth/set-password', {code: code, new_password: pwd}).then(function() {
       closeConfirm();
-      showToast(I18N.t('app.login.password_set'));
+      showToast(_i18nT('app.login.password_set'));
       renderSettings('account');
-    }).catch(function(e) { showToast(errMsg(e) || I18N.t('app.account.error_failed')); });
+    }).catch(function(e) { showToast(errMsg(e) || _i18nT('app.account.error_failed')); });
   }
 
   // Issue #3469 P：改绑链的 400 一律带 error_code（EMAIL_FORMAT / EMAIL_SAME /
@@ -5646,10 +5659,10 @@ function submitBetaApply() {
     var key = CE_ERR_KEY[code];
     if (key) {
       var full = 'app.login.' + key;
-      var localized = I18N.t(full);
+      var localized = _i18nT(full);
       if (localized && localized !== full) return localized;
     }
-    return errMsg(e) || I18N.t('app.account.error_failed');
+    return errMsg(e) || _i18nT('app.account.error_failed');
   }
 
   // Issue #3469 G：改绑前必须二次认证，因子由 send-code 返回的 require_factor 决定：
@@ -5666,28 +5679,28 @@ function submitBetaApply() {
     host.setAttribute('data-factor', factor);
     if (factor === 'password') {
       host.innerHTML = '<input class="obtn" id="ceCurPwd" type="password" autocomplete="current-password" placeholder="'
-        + I18N.t('app.login.current_password') + '">';
+        + _i18nT('app.login.current_password') + '">';
     } else if (factor === 'old_email_code') {
       host.innerHTML = '<input class="obtn" id="ceOldCode" type="text" maxlength="6"'
-        + ' placeholder="' + I18N.t('app.login.old_email_code') + '">';
+        + ' placeholder="' + _i18nT('app.login.old_email_code') + '">';
     } else {
       host.innerHTML = '';
     }
   }
 
   function showChangeEmail() {
-    var isZh = I18N.getLang()==='zh';
+    var isZh = _i18nLang()==='zh';
     var html = '<div style="display:flex;flex-direction:column;gap:8px">'
       + '<div id="ceStep1" style="display:flex;flex-direction:column;gap:8px">'
-      + '<input class="obtn" id="ceEmail" type="text" placeholder="' + I18N.t('app.login.new_email') + '">'
-      + '<button class="bt bt-p" id="ceSendBtn" onclick="app.sendChangeEmailCode()">' + I18N.t('app.login.send_code') + '</button>'
+      + '<input class="obtn" id="ceEmail" type="text" placeholder="' + _i18nT('app.login.new_email') + '">'
+      + '<button class="bt bt-p" id="ceSendBtn" onclick="app.sendChangeEmailCode()">' + _i18nT('app.login.send_code') + '</button>'
       + '</div>'
       + '<div id="ceStep2" style="display:none;flex-direction:column;gap:8px">'
-      + '<p style="font-size:12px;color:var(--t2)" id="ceHint">' + I18N.t('app.login.code_sent_new_email') + '</p>'
-      + '<input class="obtn" id="ceCode" type="text" placeholder="' + I18N.t('app.login.verification_code_short') + '" maxlength="6">'
+      + '<p style="font-size:12px;color:var(--t2)" id="ceHint">' + _i18nT('app.login.code_sent_new_email') + '</p>'
+      + '<input class="obtn" id="ceCode" type="text" placeholder="' + _i18nT('app.login.verification_code_short') + '" maxlength="6">'
       // Issue #3469 G：二次认证因子输入框的挂载点（send-code 返回 require_factor 后再渲染）
       + '<div id="ceFactor" style="display:flex;flex-direction:column;gap:8px"></div>'
-      + '<button class="bt bt-p" onclick="app.doChangeEmail()">' + I18N.t('app.login.confirm_change_email') + '</button>'
+      + '<button class="bt bt-p" onclick="app.doChangeEmail()">' + _i18nT('app.login.confirm_change_email') + '</button>'
       + '</div>'
       + '</div>';
     showConfirm(html, null, {hideActions: true});
@@ -5695,9 +5708,9 @@ function submitBetaApply() {
 
   function sendChangeEmailCode() {
     var email = $('ceEmail').value.trim();
-    if (!email) return showToast(I18N.t('app.login.enter_email'));
+    if (!email) return showToast(_i18nT('app.login.enter_email'));
     API.post('/auth/change-email/send-code', {new_email: email}).then(function(d) {
-      showToast(I18N.t('app.login.code_sent'));
+      showToast(_i18nT('app.login.code_sent'));
       var step1 = document.getElementById('ceStep1');
       var step2 = document.getElementById('ceStep2');
       if (step1) step1.style.display = 'none';
@@ -5710,24 +5723,24 @@ function submitBetaApply() {
   function doChangeEmail() {
     var email = $('ceEmail').value.trim();
     var code = $('ceCode').value.trim();
-    if (!email || !code) return showToast(I18N.t('app.login.fill_all_fields'));
+    if (!email || !code) return showToast(_i18nT('app.login.fill_all_fields'));
     var body = {new_email: email, code: code};
     // Issue #3469 G：只有真正渲染出的因子框才提交对应字段（none 时 body 里两者都不出现）
     var pwdEl = document.getElementById('ceCurPwd');
     if (pwdEl) {
       var curPwd = pwdEl.value.trim();
-      if (!curPwd) return showToast(I18N.t('app.login.fill_all_fields'));
+      if (!curPwd) return showToast(_i18nT('app.login.fill_all_fields'));
       body.password = curPwd;
     }
     var oldCodeEl = document.getElementById('ceOldCode');
     if (oldCodeEl) {
       var oldCode = oldCodeEl.value.trim();
-      if (!oldCode) return showToast(I18N.t('app.login.fill_all_fields'));
+      if (!oldCode) return showToast(_i18nT('app.login.fill_all_fields'));
       body.old_email_code = oldCode;
     }
     API.post('/auth/change-email', body).then(function() {
       closeConfirm();
-      showToast(I18N.t('app.login.email_changed'));
+      showToast(_i18nT('app.login.email_changed'));
       renderSettings('account');
     }).catch(function(e) {
       // 后端回 NEED_SECOND_FACTOR 时带 require_factor：补渲染缺的因子框，让用户就地补，
@@ -5786,25 +5799,25 @@ function submitBetaApply() {
   }
 
   function deleteAccount() {
-    var isZh = I18N.getLang()==='zh';
+    var isZh = _i18nLang()==='zh';
     var html = '<div style="display:flex;flex-direction:column;gap:8px">'
-      + '<p style="color:var(--r);font-size:12px">' + I18N.t('app.login.delete_account_warning') + '</p>'
+      + '<p style="color:var(--r);font-size:12px">' + _i18nT('app.login.delete_account_warning') + '</p>'
       + '<div id="daStep1" style="display:flex;flex-direction:column;gap:8px">'
-      + '<p style="font-size:12px;color:var(--t2)">' + I18N.t('app.login.choose_verify_method') + '</p>'
-      + '<button class="bt bt-p" onclick="app._daChoosePwd()">' + I18N.t('app.login.verify_with_password') + '</button>'
+      + '<p style="font-size:12px;color:var(--t2)">' + _i18nT('app.login.choose_verify_method') + '</p>'
+      + '<button class="bt bt-p" onclick="app._daChoosePwd()">' + _i18nT('app.login.verify_with_password') + '</button>'
       // Issue #3469 验收 11：不可投递邮箱（noreply.*/私有中转）不提供"邮箱验证码"方式
       + ((_shellEmailDeliverable())
-          ? '<button class="bt bt-s" onclick="app._daChooseCode()">' + I18N.t('app.login.verify_with_code') + '</button>'
+          ? '<button class="bt bt-s" onclick="app._daChooseCode()">' + _i18nT('app.login.verify_with_code') + '</button>'
           : '')
       + '</div>'
       + '<div id="daStepPwd" style="display:none;flex-direction:column;gap:8px">'
-      + '<input class="obtn" id="daPwd" type="password" placeholder="' + I18N.t('app.login.enter_password') + '">'
-      + '<button class="bt bt-p" style="background:var(--r)" onclick="app.doDeleteAccount()">' + I18N.t('app.login.confirm_delete_account') + '</button>'
+      + '<input class="obtn" id="daPwd" type="password" placeholder="' + _i18nT('app.login.enter_password') + '">'
+      + '<button class="bt bt-p" style="background:var(--r)" onclick="app.doDeleteAccount()">' + _i18nT('app.login.confirm_delete_account') + '</button>'
       + '</div>'
       + '<div id="daStepCode" style="display:none;flex-direction:column;gap:8px">'
-      + '<div style="display:flex;gap:8px"><button class="bt bt-s" onclick="app.sendDeleteAccountCode()">' + I18N.t('app.login.send_code') + '</button></div>'
-      + '<input class="obtn" id="daCode" type="text" placeholder="' + I18N.t('app.login.verification_code_short') + '" maxlength="6">'
-      + '<button class="bt bt-p" style="background:var(--r)" onclick="app.doDeleteAccount()">' + I18N.t('app.login.confirm_delete_account') + '</button>'
+      + '<div style="display:flex;gap:8px"><button class="bt bt-s" onclick="app.sendDeleteAccountCode()">' + _i18nT('app.login.send_code') + '</button></div>'
+      + '<input class="obtn" id="daCode" type="text" placeholder="' + _i18nT('app.login.verification_code_short') + '" maxlength="6">'
+      + '<button class="bt bt-p" style="background:var(--r)" onclick="app.doDeleteAccount()">' + _i18nT('app.login.confirm_delete_account') + '</button>'
       + '</div>'
       + '</div>';
     showConfirm(html, null, {hideActions: true, danger: true});
@@ -5822,21 +5835,21 @@ function submitBetaApply() {
 
   function sendDeleteAccountCode() {
     API.post('/auth/delete-account/send-code').then(function() {
-      showToast(I18N.t('app.login.code_sent'));
-    }).catch(function(e) { showToast(errMsg(e) || I18N.t('app.account.error_failed')); });
+      showToast(_i18nT('app.login.code_sent'));
+    }).catch(function(e) { showToast(errMsg(e) || _i18nT('app.account.error_failed')); });
   }
 
   function doDeleteAccount() {
     var pwd = $('daPwd').value.trim();
     var code = $('daCode').value.trim();
-    if (!pwd && !code) return showToast(I18N.t('app.login.enter_password_or_code'));
+    if (!pwd && !code) return showToast(_i18nT('app.login.enter_password_or_code'));
     API.post('/auth/delete-account', {password: pwd, code: code}).then(function() {
       localStorage.removeItem('token');
       localStorage.removeItem('user');
       closeConfirm();
       showLogin();
-      showToast(I18N.t('app.login.account_deleted'));
-    }).catch(function(e) { showToast(errMsg(e) || I18N.t('app.account.error_failed')); });
+      showToast(_i18nT('app.login.account_deleted'));
+    }).catch(function(e) { showToast(errMsg(e) || _i18nT('app.account.error_failed')); });
   }
 
   // P0-1（Issue #3054）：?oauth_error= 反射型 DOM XSS 防护。
@@ -5877,7 +5890,7 @@ function submitBetaApply() {
     if (!oauthError) return;
     var decoded = _safeDecodeParam(oauthError);
     if (decoded === null) {
-      showToast(I18N.t('app.login.oauth_error_invalid_param', null, '授权回调参数无效'), 6000);
+      showToast(_i18nT('app.login.oauth_error_invalid_param', null, '授权回调参数无效'), 6000);
       return;
     }
     if (decoded.indexOf('WHITELIST:') === 0) {
@@ -5892,7 +5905,7 @@ function submitBetaApply() {
       return;
     }
     var errorKey = 'app.login.oauth_error_' + decoded;
-    var translated = I18N.t(errorKey);
+    var translated = _i18nT(errorKey);
     showToast(translated && translated !== errorKey ? translated : decoded, 6000);
   }
 
@@ -5912,12 +5925,12 @@ function submitBetaApply() {
     overlay.innerHTML =
       '<div style="background:var(--c,#fff);border-radius:20px;padding:40px;text-align:center;width:400px;max-width:90vw;box-shadow:0 16px 64px rgba(0,0,0,0.25)">'
         + '<div style="font-size:48px;margin-bottom:16px">🔒</div>'
-        + '<h2 style="font-size:18px;font-weight:700;color:var(--t,#1d1d1f);margin-bottom:8px">' + I18N.t('app.login.whitelist_title') + '</h2>'
-        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:6px">' + I18N.t('app.login.whitelist_desc', {platform: _esc(platName), username: ' '}) + '</p>'
-        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:24px">' + I18N.t('app.login.whitelist_apply_hint') + '</p>'
+        + '<h2 style="font-size:18px;font-weight:700;color:var(--t,#1d1d1f);margin-bottom:8px">' + _i18nT('app.login.whitelist_title') + '</h2>'
+        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:6px">' + _i18nT('app.login.whitelist_desc', {platform: _esc(platName), username: ' '}) + '</p>'
+        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:24px">' + _i18nT('app.login.whitelist_apply_hint') + '</p>'
         + '<div style="display:flex;gap:8px;justify-content:center">'
-          + '<button onclick="window.location.href=\'/static/beta-apply.html?platform=' + _platQ + _ticketQ + '\'" style="padding:12px 32px;border:none;border-radius:12px;background:linear-gradient(135deg,#3168e0,#4f46e5);color:#fff;font-size:14px;font-weight:600;cursor:pointer">' + I18N.t('app.login.whitelist_apply_btn') + '</button>'
-          + '<button onclick="document.getElementById(\'whitelistModal\').remove()" style="padding:12px 24px;border:1px solid var(--b,#e3e6ee);border-radius:12px;background:transparent;color:var(--t,#1d1d1f);font-size:14px;font-weight:500;cursor:pointer">' + I18N.t('common.close') + '</button>'
+          + '<button onclick="window.location.href=\'/static/beta-apply.html?platform=' + _platQ + _ticketQ + '\'" style="padding:12px 32px;border:none;border-radius:12px;background:linear-gradient(135deg,#3168e0,#4f46e5);color:#fff;font-size:14px;font-weight:600;cursor:pointer">' + _i18nT('app.login.whitelist_apply_btn') + '</button>'
+          + '<button onclick="document.getElementById(\'whitelistModal\').remove()" style="padding:12px 24px;border:1px solid var(--b,#e3e6ee);border-radius:12px;background:transparent;color:var(--t,#1d1d1f);font-size:14px;font-weight:500;cursor:pointer">' + _i18nT('common.close') + '</button>'
         + '</div>'
       + '</div>';
     document.body.appendChild(overlay);
@@ -5936,11 +5949,11 @@ function submitBetaApply() {
     overlay.innerHTML =
       '<div style="background:var(--c,#fff);border-radius:20px;padding:40px;text-align:center;width:400px;max-width:90vw;box-shadow:0 16px 64px rgba(0,0,0,0.25)">'
         + '<div style="font-size:48px;margin-bottom:16px">🔒</div>'
-        + '<h2 style="font-size:18px;font-weight:700;color:var(--t,#1d1d1f);margin-bottom:8px">' + I18N.t('app.login.signup_closed_title') + '</h2>'
-        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:6px">' + I18N.t('app.login.oauth_error_signup_closed') + '</p>'
-        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:24px">' + I18N.t('app.login.signup_closed_hint') + '</p>'
+        + '<h2 style="font-size:18px;font-weight:700;color:var(--t,#1d1d1f);margin-bottom:8px">' + _i18nT('app.login.signup_closed_title') + '</h2>'
+        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:6px">' + _i18nT('app.login.oauth_error_signup_closed') + '</p>'
+        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:24px">' + _i18nT('app.login.signup_closed_hint') + '</p>'
         + '<div style="display:flex;justify-content:center">'
-          + '<button onclick="document.getElementById(\'signupClosedModal\').remove()" style="padding:12px 32px;border:1px solid var(--b,#e3e6ee);border-radius:12px;background:var(--c,#fff);color:var(--t,#1d1d1f);font-size:14px;font-weight:500;cursor:pointer">' + I18N.t('common.close') + '</button>'
+          + '<button onclick="document.getElementById(\'signupClosedModal\').remove()" style="padding:12px 32px;border:1px solid var(--b,#e3e6ee);border-radius:12px;background:var(--c,#fff);color:var(--t,#1d1d1f);font-size:14px;font-weight:500;cursor:pointer">' + _i18nT('common.close') + '</button>'
         + '</div>'
       + '</div>';
     document.body.appendChild(overlay);
@@ -5994,7 +6007,7 @@ function submitBetaApply() {
       }[code];
     }
     if (key) {
-      var msg = I18N.t(key);
+      var msg = _i18nT(key);
       if (msg.indexOf('{{minutes}}') >= 0) {
         var minutes = _extractMinutes(e.message || '');
         msg = msg.replace('{{minutes}}', minutes);
@@ -6014,14 +6027,14 @@ function submitBetaApply() {
   function errMsg(e) {
     var code = (e && e.error_code) || '';
     if (code) {
-      var localized = I18N.t('app.error.' + code);
+      var localized = _i18nT('app.error.' + code);
       if (localized && localized !== ('app.error.' + code)) return localized;
     }
     if (e && e.message) {
       console.error('[app] raw error:', e.message, 'code:', code || 'NONE');
       return e.message;
     }
-    return I18N.t('common.request_failed', {status: (e && e.status) || 0}) || 'Request failed';
+    return _i18nT('common.request_failed', {status: (e && e.status) || 0}) || 'Request failed';
   }
 
   function showToast(msg, desc, duration, link) {
@@ -6084,8 +6097,8 @@ function submitBetaApply() {
     var o = opts || {};
     var danger = !!o.danger;
     var hideActions = !!o.hideActions;
-    var confirmText = o.confirmText || (I18N.t('common.confirm') || '确认');
-    var cancelText = o.cancelText || (I18N.t('common.cancel') || '取消');
+    var confirmText = o.confirmText || (_i18nT('common.confirm') || '确认');
+    var cancelText = o.cancelText || (_i18nT('common.cancel') || '取消');
     var overlay = document.createElement('div');
     overlay.id = 'grapeConfirmOverlay';
     overlay.className = 'create-repo-overlay';
@@ -6163,8 +6176,8 @@ function submitBetaApply() {
       '<div class="wb-app-prompt-body"><input type="text" id="grapePromptInput" class="kb-input wb-app-prompt-input" placeholder="' +
       _esc(o.placeholder || '') + '" value="' + _esc(o.value || '') + '"></div>' +
       '<div class="wb-app-prompt-foot">' +
-      '<button type="button" class="bt bt-o" id="grapePromptCancel">' + _esc(o.cancelText || I18N.t('common.cancel') || '取消') + '</button>' +
-      '<button type="button" class="bt bt-p" id="grapePromptOk">' + _esc(o.confirmText || I18N.t('common.confirm') || '确认') + '</button>' +
+      '<button type="button" class="bt bt-o" id="grapePromptCancel">' + _esc(o.cancelText || _i18nT('common.cancel') || '取消') + '</button>' +
+      '<button type="button" class="bt bt-p" id="grapePromptOk">' + _esc(o.confirmText || _i18nT('common.confirm') || '确认') + '</button>' +
       '</div>',
       { closeOnOutside: true }
     );
@@ -6198,7 +6211,7 @@ function submitBetaApply() {
     const btn = document.getElementById('helpFullscreenBtn');
     if (btn) {
       btn.textContent = on ? '⇲' : '⛶';
-      btn.title = I18N.t(on ? 'app.help.exit_fullscreen' : 'app.help.fullscreen') || (on ? '退出全屏' : '全屏');
+      btn.title = _i18nT(on ? 'app.help.exit_fullscreen' : 'app.help.fullscreen') || (on ? '退出全屏' : '全屏');
       btn.setAttribute('aria-label', btn.title);
     }
   }
@@ -6214,7 +6227,7 @@ function submitBetaApply() {
     const fsBtn = document.getElementById('helpFullscreenBtn');
     if (fsBtn) {
       fsBtn.textContent = '⛶';
-      fsBtn.title = I18N.t('app.help.fullscreen') || '全屏';
+      fsBtn.title = _i18nT('app.help.fullscreen') || '全屏';
     }
     if (overlay) overlay.classList.remove('show');
     if (drawer) drawer.classList.remove('show');
@@ -6258,13 +6271,13 @@ function submitBetaApply() {
         sessionStorage.removeItem('currentRepo');
         // UC15g（外审发现）：保留 /en 语言前缀——硬编码 '/' 会把英文用户
         // 打回中文首页。与原 exchangeCode 分支 lang0/prefix0 同款逻辑。
-        var _lg = (typeof I18N !== 'undefined') ? I18N.getLang() : (localStorage.getItem('grapeLang') || 'zh');
+        var _lg = (typeof I18N !== 'undefined') ? _i18nLang() : (localStorage.getItem('grapeLang') || 'zh');
         location.replace((_lg === 'en' ? '/en' : '') + '/');
       }).catch(function(e) {
-        showToast((e && e.message) || I18N.t('app.login.oauth_exchange_failed') || 'OAuth login failed, please retry', 6000);
+        showToast((e && e.message) || _i18nT('app.login.oauth_exchange_failed') || 'OAuth login failed, please retry', 6000);
       });
     } else if (d.error) {
-      showToast(_safeDecodeParam((d.error + '').replace(/\+/g, ' ')) || I18N.t('app.login.oauth_exchange_failed') || 'OAuth login failed, please retry', 6000);
+      showToast(_safeDecodeParam((d.error + '').replace(/\+/g, ' ')) || _i18nT('app.login.oauth_exchange_failed') || 'OAuth login failed, please retry', 6000);
     }
   }
 
@@ -6374,7 +6387,7 @@ function submitBetaApply() {
         $('mainView').style.position = 'fixed';
         $('mainView').style.inset = '0';
         $('mainView').style.zIndex = '100';
-        $('pageTitle').textContent = I18N.t('app.current_project');
+        $('pageTitle').textContent = _i18nT('app.current_project');
       }
       showApp();
       API.scheduleProactiveRefresh();
@@ -6387,14 +6400,14 @@ function submitBetaApply() {
       sessionStorage.removeItem('__oauth_exchange_failed__');
       var _exMsg = sessionStorage.getItem('__oauth_exchange_failed_msg__') || '';
       if (_exMsg) sessionStorage.removeItem('__oauth_exchange_failed_msg__');
-      showToast(_exMsg || I18N.t('app.login.oauth_exchange_failed') || 'OAuth login failed, please retry', 6000);
+      showToast(_exMsg || _i18nT('app.login.oauth_exchange_failed') || 'OAuth login failed, please retry', 6000);
       if (typeof app !== 'undefined' && app.showLogin) app.showLogin();
       return;
     }
     if (exchangeCode) {
       // 立即清除 URL 参数（不等待响应）
       if (window.history.replaceState) {
-        const lang0 = (typeof I18N !== 'undefined') ? I18N.getLang() : (localStorage.getItem('grapeLang') || 'zh');
+        const lang0 = (typeof I18N !== 'undefined') ? _i18nLang() : (localStorage.getItem('grapeLang') || 'zh');
         const prefix0 = lang0 === 'en' ? '/en' : '';
         window.history.replaceState(null, '', prefix0 + '/');
       }
@@ -6409,7 +6422,7 @@ function submitBetaApply() {
           // R5: Parse error body to surface backend-specific message
           return r.json().catch(() => null).then(errBody => {
             var detail = (errBody && errBody.detail) || {};
-            var msg = detail.message || detail.error_code || (I18N.t('app.login.oauth_exchange_failed') || 'OAuth login failed, please retry');
+            var msg = detail.message || detail.error_code || (_i18nT('app.login.oauth_exchange_failed') || 'OAuth login failed, please retry');
             var e = new Error(msg);
             e.error_code = detail.error_code || '';
             e.status = r.status;
@@ -6432,12 +6445,12 @@ function submitBetaApply() {
           $('mainView').style.position = 'fixed';
           $('mainView').style.inset = '0';
           $('mainView').style.zIndex = '100';
-          $('pageTitle').textContent = I18N.t('app.current_project');
+          $('pageTitle').textContent = _i18nT('app.current_project');
         }
         showApp();
         API.scheduleProactiveRefresh();
       }).catch(e => {
-        showToast(I18N.t('app.login.oauth_exchange_failed') || 'OAuth login failed, please retry', 6000);
+        showToast(_i18nT('app.login.oauth_exchange_failed') || 'OAuth login failed, please retry', 6000);
         if (typeof app !== 'undefined' && app.showLogin) app.showLogin();
       });
       return;
@@ -6462,13 +6475,13 @@ function submitBetaApply() {
         $('mainView').style.position = 'fixed';
         $('mainView').style.inset = '0';
         $('mainView').style.zIndex = '100';
-        $('pageTitle').textContent = I18N.t('app.current_project');
+        $('pageTitle').textContent = _i18nT('app.current_project');
       }
       showApp();
       API.scheduleProactiveRefresh();  // Issue #86: OAuth 登录后启动定时器
       // Remove token from URL without reload (preserve language prefix)
       if (window.history.replaceState) {
-        const lang = (typeof I18N !== 'undefined') ? I18N.getLang() : (localStorage.getItem('grapeLang') || 'zh');
+        const lang = (typeof I18N !== 'undefined') ? _i18nLang() : (localStorage.getItem('grapeLang') || 'zh');
         const prefix = lang === 'en' ? '/en' : '';
         window.history.replaceState(null, '', prefix + '/');
       }
@@ -6559,10 +6572,10 @@ function _vcsUrl(repoKey, path) {
 }
 document.addEventListener('DOMContentLoaded', function() {
   // 等 i18n 语言包异步加载完成后初始化，避免刷新页面时 I18N.t() 返回 key
-  if (typeof I18N !== 'undefined' && !I18N.isLangLoaded(I18N.getLang())) {
+  if (typeof I18N !== 'undefined' && !I18N.isLangLoaded(_i18nLang())) {
     // i18n.init 刚触发 loadPacks（异步），等待最多 3 秒
     var _waitI18n = function(attempts) {
-      if (I18N.isLangLoaded(I18N.getLang()) || attempts <= 0) {
+      if (I18N.isLangLoaded(_i18nLang()) || attempts <= 0) {
         app.init();
       } else {
         setTimeout(function() { _waitI18n(attempts - 1); }, 50);
@@ -6583,8 +6596,8 @@ function _showAppleConfirm(message, onConfirm, onCancel) {
   modal.innerHTML = '<div class="cd" style="width:360px;padding:24px;border-radius:14px;text-align:center">' +
     '<p style="font-size:14px;color:var(--t);margin-bottom:20px;line-height:1.5">' + message + '</p>' +
     '<div style="display:flex;gap:10px">' +
-    '<button id="appleConfirmCancel" style="flex:1;padding:10px 16px;font-size:13px;border:1px solid #d1d1d6;border-radius:10px;background:transparent;color:#1d1d1f;cursor:pointer">' + (I18N.t('common.cancel') || '取消') + '</button>' +
-    '<button id="appleConfirmOk" style="flex:1;padding:10px 16px;font-size:13px;border:none;border-radius:10px;background:#ff3b30;color:#fff;cursor:pointer">' + (I18N.t('common.confirm') || '确认') + '</button>' +
+    '<button id="appleConfirmCancel" style="flex:1;padding:10px 16px;font-size:13px;border:1px solid #d1d1d6;border-radius:10px;background:transparent;color:#1d1d1f;cursor:pointer">' + (_i18nT('common.cancel') || '取消') + '</button>' +
+    '<button id="appleConfirmOk" style="flex:1;padding:10px 16px;font-size:13px;border:none;border-radius:10px;background:#ff3b30;color:#fff;cursor:pointer">' + (_i18nT('common.confirm') || '确认') + '</button>' +
     '</div></div>';
   document.body.appendChild(modal);
   modal.onclick = function(e) { if (e.target === modal) { modal.remove(); if (onCancel) onCancel(); } };
