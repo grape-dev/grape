@@ -234,12 +234,7 @@ const API = (() => {
   _consumeBindSuccessMark();
 
   function _reauthNoticeText(key, provider, fallback) {
-    try {
-      if (typeof I18N !== 'undefined' && I18N.t) {
-        return _safeT('app.error.' + key, {label: _reauthProviderLabel(provider)}, fallback);
-      }
-    } catch (e) {}
-    return fallback;
+    return _safeT('app.error.' + key, {label: _reauthProviderLabel(provider)}, fallback);
   }
 
   // reauth 提示条：不整页跳转，只在当前页面渲染可读提示 + 账号设置入口（#account/profile）
@@ -564,7 +559,7 @@ const API = (() => {
     }
     var cap = String(d.capability || '').trim()
     if (cap) return _safeT('common.permission_denied_missing', {capability: cap})
-    return _safeT('common.permission_denied_title') || '权限不足'
+    return _safeT('common.permission_denied_title', null, '权限不足')
   }
   function _decoratePermissionError(err, status, detail) {
     if (!err || status !== 403) return err
@@ -693,7 +688,7 @@ const API = (() => {
     if (ct.indexOf('text/html') !== -1) {
       // R8-1: 200 + HTML is not necessarily session expiry — it's more likely
       // an nginx/proxy misconfiguration. Use neutral server_error for all HTML responses.
-      var e = new Error(_safeT('common.server_error') || '服务器异常，请稍后重试');
+      var e = new Error(_safeT('common.server_error', null, '服务器异常，请稍后重试'));
       e.status = r.status;
       throw e;
     }

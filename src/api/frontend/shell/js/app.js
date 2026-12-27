@@ -418,7 +418,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     if (!_fn && repo.owner && repo.name) _fn = repo.owner + '/' + repo.name;
     if (!_fn) {
       return '<span style="color:var(--t3);font-weight:500">'
-        + (_tSafe('app.repo.pick_first') || '请先在仓库下拉里选择一个仓库') + '</span>';
+        + (_tSafe('app.repo.pick_first', null, '请先在仓库下拉里选择一个仓库')) + '</span>';
     }
     var _prov = _rk.indexOf(':') > 0 ? _rk.slice(0, _rk.indexOf(':')) : '';
     var _repoLink = repo.web_url || repo.webUrl || '';
@@ -467,10 +467,10 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   function _orgProjectLink(orgId) {
     var _cur = currentRepo() || {};
     var id = String(orgId || _cur.orgId || localStorage.getItem('current_org_id') || '');
-    var label = _tSafe('app.repo.org_project') || '组织项目';
+    var label = _tSafe('app.repo.org_project', null, '组织项目');
     if (!id) return '<span style="color:var(--t2);font-weight:500">' + label + '</span>';
     var safe = id.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-    var title = _tSafe('organizations.workbench.demands.title') || '组织需求';
+    var title = _tSafe('organizations.workbench.demands.title', null, '组织需求');
     return '<a href="javascript:void(0)" onclick="app._openOrgDemandCenter(\'' + safe + '\')" style="color:var(--a);font-weight:600;text-decoration:none" title="' + title + '">' + label + ' ↗</a>';
   }
 
@@ -781,7 +781,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     });
     var html = '';
     if (pinned.length) {
-      html += '<optgroup label="' + _escOpt(_tSafe('app.repo.pinned_group') || '置顶') + '">';
+      html += '<optgroup label="' + _escOpt(_tSafe('app.repo.pinned_group', null, '置顶')) + '">';
       pinned.forEach(function(r) {
         var _rkPin = r.repo_key || '';
         var _valPin = _rkPin || r.full_name;
@@ -795,7 +795,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
           var _ownerPin = String(r.full_name || '').split('/')[0] || '';
           var _orgNamePin = String(r.org_name || '').trim();
           var _prefixPin = _orgNamePin || _ownerPin;
-          _labelPin = _prefixPin + ' / ' + (_tSafe('app.repo.org_project') || '组织项目');
+          _labelPin = _prefixPin + ' / ' + (_tSafe('app.repo.org_project', null, '组织项目'));
         } else {
           _labelPin = r.full_name;
         }
@@ -806,14 +806,14 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       html += '</optgroup>';
     }
     if (_orgProjects.length) {
-      html += '<optgroup label="' + _escOpt(_tSafe('app.repo.org_group') || '组织') + '">';
+      html += '<optgroup label="' + _escOpt(_tSafe('app.repo.org_group', null, '组织')) + '">';
       _orgProjects.forEach(function(r) {
         var selected = current && current.fullName === r.full_name ? ' selected' : '';
         // 组织自动仓库就是组织项目入口；关联仓库仍按真实仓库名展示。
         var _owner = String(r.full_name || '').split('/')[0] || '';
         var _orgName = String(r.org_name || '').trim();
         var _prefix = _orgName || _owner;
-        var _orgLabel = _prefix + ' / ' + (_tSafe('app.repo.org_project') || '组织项目');
+        var _orgLabel = _prefix + ' / ' + (_tSafe('app.repo.org_project', null, '组织项目'));
         html += '<option value="' + _escOpt(r.repo_key || r.full_name) + '"'
           + (r.repo_key ? ' data-rk="' + _escOpt(r.repo_key) + '"' : '') + selected + '>'
           + _escOpt(_orgLabel) + '</option>';
@@ -835,7 +835,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       var list = groups[p];
       if (!list || !list.length) return;
       var _groupLabel = (_ctxForGroup.isPersonal
-        ? (_tSafe('app.repo.personal_group') || '个人仓') + ' / ' : '') + platformLabelOf(p);
+        ? (_tSafe('app.repo.personal_group', null, '个人仓')) + ' / ' : '') + platformLabelOf(p);
       html += '<optgroup label="' + _escOpt(_groupLabel) + '">';
       list.forEach(function(r) {
         // 同名仓可能同时托管在多个平台：下拉的 value 必须唯一，否则两个同名项的 value 相同，
@@ -859,7 +859,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
         (_extGroups[p] = _extGroups[p] || []).push(r);
       });
       Object.keys(_extGroups).forEach(function(p) {
-        html += '<optgroup label="' + _escOpt((_tSafe('app.repo.external_group') || '外部协作仓') + ' / ' + platformLabelOf(p)) + '">';
+        html += '<optgroup label="' + _escOpt((_tSafe('app.repo.external_group', null, '外部协作仓')) + ' / ' + platformLabelOf(p)) + '">';
         _extGroups[p].forEach(function(r) {
           var rk = r.repo_key || '';
           html += '<option value="' + _escOpt(rk || r.full_name) + '"'
@@ -871,9 +871,9 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       });
     }
     if (!repos.length && (q || (_sidebarProviders && _sidebarProviders.length))) {
-      html += '<option value="" disabled>' + _escOpt(_tSafe('app.repo.no_match') || '无匹配仓库') + '</option>';
+      html += '<option value="" disabled>' + _escOpt(_tSafe('app.repo.no_match', null, '无匹配仓库')) + '</option>';
     }
-    html += '<option value="__add__">＋ ' + _escOpt(_tSafe('app.repo.add_new') || '新增仓库托管') + '</option>';
+    html += '<option value="__add__">＋ ' + _escOpt(_tSafe('app.repo.add_new', null, '新增仓库托管')) + '</option>';
     sel.innerHTML = html;
     sel.onclick = null;
     _syncCurrentRepoKeyFromSelect();
@@ -986,7 +986,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     var allOn = !(_sidebarProviders && _sidebarProviders.length);
     var html = '<button type="button" class="sb-repochip' + (allOn ? ' on' : '')
       + '" aria-pressed="' + (allOn ? 'true' : 'false') + '" onclick="app.clearRepoProviders(event)">'
-      + _escOpt(_tSafe('app.repo.provider_all') || '全部') + '</button>';
+      + _escOpt(_tSafe('app.repo.provider_all', null, '全部')) + '</button>';
     order.forEach(function(p) {
       var on = _sidebarProviders.indexOf(p) >= 0;
       var icon = (typeof window.platformIcon === 'function') ? window.platformIcon(p, 12) : '';
@@ -1031,7 +1031,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
   function _renderRepoPickerList(sel) {
     var list = $('repoPickerList');
     if (!list || !sel) return;
-    var openTitle = _tSafe('app.repo.open_on_platform') || '在平台打开';
+    var openTitle = _tSafe('app.repo.open_on_platform', null, '在平台打开');
     var html = '';
     function optHtml(o) {
       var v = String(o.value == null ? '' : o.value);
@@ -1053,8 +1053,8 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       var pinHtml = '';
       if (rec && rec.repo_key) {
         var fav = !!rec.is_favorite;
-        var pinTitle = fav ? (_tSafe('app.repo.unpin') || '取消置顶')
-                           : (_tSafe('app.repo.pin') || '置顶');
+        var pinTitle = fav ? (_tSafe('app.repo.unpin', null, '取消置顶'))
+                           : (_tSafe('app.repo.pin', null, '置顶'));
         pinHtml = '<button type="button" class="sb-repoopt-pin' + (fav ? ' on' : '')
           + '" data-rk="' + _escOpt(rec.repo_key) + '"'
           + ' title="' + _escOpt(pinTitle) + '" aria-label="' + _escOpt(pinTitle) + '"'
@@ -1084,7 +1084,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     });
     if (!html) {
       html = '<div class="sb-repoopt-empty">'
-        + _escOpt(_tSafe('app.repo.no_match') || '无匹配仓库') + '</div>';
+        + _escOpt(_tSafe('app.repo.no_match', null, '无匹配仓库')) + '</div>';
     }
     list.innerHTML = html;
   }
@@ -1135,7 +1135,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       label.setAttribute('title', text);
       label.classList.remove('is-placeholder');
     } else {
-      label.textContent = _tSafe('app.repo.select') || '选择仓库...';
+      label.textContent = _tSafe('app.repo.select', null, '选择仓库...');
       label.removeAttribute('title');
       label.classList.add('is-placeholder');
     }
@@ -1271,8 +1271,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
         if (all[j] && all[j].is_favorite) favCount += 1;
       }
       if (favCount >= _REPO_PIN_LIMIT) {
-        showToast(_tSafe('app.repo.pin_limit', { limit: _REPO_PIN_LIMIT })
-          || ('置顶已达上限 ' + _REPO_PIN_LIMIT + ' 个'));
+        showToast(_tSafe('app.repo.pin_limit', { limit: _REPO_PIN_LIMIT }, '置顶已达上限 ' + _REPO_PIN_LIMIT + ' 个'));
         return;
       }
     }
@@ -1283,7 +1282,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       repo.favorite_at = (repo.is_favorite && d && d.favorite_at) || '';
       _paintSidebarRepoOptions();
     }).catch(function (e) {
-      showToast((_tSafe('app.repo.pin_failed') || '置顶操作失败') + ': ' + errMsg(e));
+      showToast((_tSafe('app.repo.pin_failed', null, '置顶操作失败')) + ': ' + errMsg(e));
     });
   }
 
@@ -1397,8 +1396,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
             (ctx.prefix || '') + '/' + (window.location.search || ''));
         }
       } catch (e) {}
-      showToast(_tSafe('app.deeplink.repo_not_found') ||
-                '无法通过该链接进入：仓库不存在、未托管或你没有权限', '', 6000);
+      showToast(_tSafe('app.deeplink.repo_not_found', null, '无法通过该链接进入：仓库不存在、未托管或你没有权限'), '', 6000);
       return false;
     }).catch(function () { return cachedHit; });
   }
@@ -1414,7 +1412,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
     if (typeof window[name] === 'function') { cb(); return; }
     if (tries >= 40) {
       const pc = document.getElementById('pageContent');
-      if (pc) pc.innerHTML = '<div class="error">' + (_tSafe('common.load_failed') || '加载失败') +
+      if (pc) pc.innerHTML = '<div class="error">' + (_tSafe('common.load_failed', null, '加载失败')) +
         '（' + name + '）</div>';
       return;
     }
@@ -1851,7 +1849,7 @@ function loadEngineMeta() {
       el.textContent = isAdmin ? _tSafe('dashboard.admin') : _tSafe('dashboard.member');
     };
     var applyRole = function (role) {
-      if (role === 'owner') el.textContent = _tSafe('dashboard.owner') || '组织所有者';
+      if (role === 'owner') el.textContent = _tSafe('dashboard.owner', null, '组织所有者');
       else apply(role === 'admin');
     };
     var fallbackOrgRole = function () {
@@ -2024,8 +2022,8 @@ function loadEngineMeta() {
     var action = '(window.openCreateOrgModal?window.openCreateOrgModal():app.nav(\'organizations\',\'__create__\'));' + close;
     // 空间切换器与组织页共用这个入口，但两处对同一动作的称呼不同（空间 / 组织）。
     var label = variant
-      ? (_tSafe("organizations.switch_org.create") || "＋ 创建空间")
-      : (_tSafe("organizations.create_org") || "＋ 创建组织");
+      ? (_tSafe("organizations.switch_org.create", null, "＋ 创建空间"))
+      : (_tSafe("organizations.create_org", null, "＋ 创建组织"));
     if (variant) {
       return '<div class="wb-space-foot"><div class="' + variant + '" onclick="' + action + '">' + label + '</div></div>';
     }
@@ -2261,33 +2259,33 @@ function loadEngineMeta() {
     var menu = document.getElementById('tbOrgMenu');
     if (!menu) return;
     _warmOrgNamespaces();
-    menu.innerHTML = '<div class="wb-space-note">' + (_tSafe("organizations.loading") || "加载中...") + '</div>';
+    menu.innerHTML = '<div class="wb-space-note">' + (_tSafe("organizations.loading", null, "加载中...")) + '</div>';
     _fetchOrgs(true).then(function(orgs) {
       if (!orgs || orgs.length === 0) {
-        menu.innerHTML = '<div class="wb-space-note">' + (_tSafe("organizations.no_orgs") || "暂无组织") + '</div>'
+        menu.innerHTML = '<div class="wb-space-note">' + (_tSafe("organizations.no_orgs", null, "暂无组织")) + '</div>'
           + _orgCreateMenuItem('tbOrgMenu', 'wb-space-create');
         return;
       }
       var currentId = _ensureOrgContext(orgs);
-      var html = '<div class="wb-space-group">' + (_tSafe("organizations.switch_org.title") || "切换空间") + '</div>';
+      var html = '<div class="wb-space-group">' + (_tSafe("organizations.switch_org.title", null, "切换空间")) + '</div>';
       orgs.forEach(function(o) {
         var isActive = String(o.id) === String(currentId);
-        var current = isActive ? '<span class="wb-space-current">' + (_tSafe("organizations.switch_org.current") || "当前") + '</span>' : '';
+        var current = isActive ? '<span class="wb-space-current">' + (_tSafe("organizations.switch_org.current", null, "当前")) + '</span>' : '';
         // 团队空间行尾提供「查看空间」入口，点击进入该空间详情（对齐现网「管理」行为，仅换文案）；
         // 个人空间不显示，避免无意义的详情跳转。
         var manage = '';
 if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
           manage = '<span role="button" class="wb-space-ov"'
-            + ' title="' + (_tSafe("organizations.detail.open") || "打开组织管理") + '"'
+            + ' title="' + (_tSafe("organizations.detail.open", null, "打开组织管理")) + '"'
             + ' onclick="event.stopPropagation();app._openOrgManagement(\'' + _escOpt(o.id) + '\');app._closeOrgDropdown()">'
-            + (_tSafe("organizations.switch_org.view") || "查看空间") + '</span>';
+            + (_tSafe("organizations.switch_org.view", null, "查看空间")) + '</span>';
         }
         html += '<div class="wb-space-item' + (isActive ? ' on' : '') + '"'
           + ' onclick="app.switchOrg(\'' + _escOpt(o.id) + '\');app._closeOrgDropdown()">'
           + '<span class="wb-space-avatar">' + _orgInitials(o) + '</span>'
           + '<span class="wb-space-t">'
           + '<b><span class="wb-space-name" title="' + _escOpt(o.name || '') + '">' + _escOpt(o.name || '') + '</span>' + current + '</b>'
-          + '<small>' + (o.member_count || 1) + ' ' + (_tSafe("organizations.members") || "成员") + ' · ' + (o.role || 'member') + '</small>'
+          + '<small>' + (o.member_count || 1) + ' ' + (_tSafe("organizations.members", null, "成员")) + ' · ' + (o.role || 'member') + '</small>'
           + '</span>'
           + manage
           + '</div>';
@@ -2295,7 +2293,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       html += _orgCreateMenuItem('tbOrgMenu', 'wb-space-create');
       menu.innerHTML = html;
     }).catch(function() {
-      menu.innerHTML = '<div style="padding:8px 12px;color:var(--r);font-size:12px">' + (_tSafe("organizations.load_failed", {msg: ""}) || "加载失败") + '</div>';
+      menu.innerHTML = '<div style="padding:8px 12px;color:var(--r);font-size:12px">' + (_tSafe("organizations.load_failed", {msg: ""}, "加载失败")) + '</div>';
     });
   }
   // 顶栏与空间切换列表共用同一套首字母规则，避免两处展示不一致。
@@ -2358,10 +2356,10 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     var menu = document.getElementById('lobbyOrgMenu');
     if (!menu) return;
     _warmOrgNamespaces();
-    menu.innerHTML = '<div style="padding:8px 12px;color:var(--t3);font-size:12px">' + (_tSafe("organizations.loading") || "加载中...") + '</div>';
+    menu.innerHTML = '<div style="padding:8px 12px;color:var(--t3);font-size:12px">' + (_tSafe("organizations.loading", null, "加载中...")) + '</div>';
     _fetchOrgs(true).then(function(orgs) {
       if (!orgs || orgs.length === 0) {
-        menu.innerHTML = '<div style="padding:8px 12px;color:var(--t3);font-size:12px">' + (_tSafe("organizations.no_orgs") || "暂无组织") + '</div>'
+        menu.innerHTML = '<div style="padding:8px 12px;color:var(--t3);font-size:12px">' + (_tSafe("organizations.no_orgs", null, "暂无组织")) + '</div>'
           + _orgCreateMenuItem('lobbyOrgMenu');
         return;
       }
@@ -2371,20 +2369,20 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         var isActive = String(o.id) === String(currentId);
         var bg = isActive ? 'var(--a)' : 'transparent';
         var fg = isActive ? '#fff' : 'var(--t1)';
-        var badge = o.is_personal ? ' <span style="font-size:9px;padding:1px 4px;border-radius:3px;background:' + (isActive ? 'rgba(255,255,255,.2)' : 'var(--bg)') + ';color:' + (isActive ? '#fff' : 'var(--t3)') + '">' + (_tSafe("organizations.badge_personal") || "默认") + '</span>' : '';
+        var badge = o.is_personal ? ' <span style="font-size:9px;padding:1px 4px;border-radius:3px;background:' + (isActive ? 'rgba(255,255,255,.2)' : 'var(--bg)') + ';color:' + (isActive ? '#fff' : 'var(--t3)') + '">' + (_tSafe("organizations.badge_personal", null, "默认")) + '</span>' : '';
         // 团队组织行内「管理」入口；个人组织不显示。
         var manage = '';
         if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
-          manage = '<span role="button" title="' + (_tSafe("organizations.detail.open") || "打开组织管理") + '"'
+          manage = '<span role="button" title="' + (_tSafe("organizations.detail.open", null, "打开组织管理")) + '"'
             + ' onclick="event.stopPropagation();app._openOrgManagement(\'' + _escOpt(o.id) + '\');var m=document.getElementById(\'lobbyOrgMenu\');if(m)m.style.display=\'none\'"'
             + ' style="flex-shrink:0;padding:3px 8px;border:1px solid ' + (isActive ? 'rgba(255,255,255,.35)' : 'var(--b)') + ';border-radius:6px;font-size:10px;font-weight:600;color:' + (isActive ? '#fff' : 'var(--a)') + ';background:' + (isActive ? 'rgba(255,255,255,.12)' : 'transparent') + ';cursor:pointer;margin-left:4px">'
-            + (_tSafe("common.manage") || "管理") + '</span>';
+            + (_tSafe("common.manage", null, "管理")) + '</span>';
         }
         html += '<div onclick="app.switchOrg(\'' + _escOpt(o.id) + '\');var m=document.getElementById(\'lobbyOrgMenu\');if(m)m.style.display=\'none\';app._updateLobbyOrgName()" style="cursor:pointer;padding:7px 12px;border-radius:8px;background:' + bg + ';color:' + fg + ';display:flex;align-items:center;gap:8px;margin:2px 0" onmouseover="if(!this.dataset.active){this.style.background=\'var(--bg)\'}" onmouseout="if(!this.dataset.active){this.style.background=\'transparent\'}" data-active="' + (isActive ? '1' : '') + '">'
           + '<span style="font-size:13px">🏢</span>'
           + '<div style="flex:1;min-width:0">'
           + '<div style="font-size:12px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + (o.name || '') + badge + '</div>'
-          + '<div style="font-size:10px;opacity:.7">' + (o.member_count || 1) + ' ' + (_tSafe("organizations.members") || "成员") + ' · ' + (o.role || 'member') + '</div>'
+          + '<div style="font-size:10px;opacity:.7">' + (o.member_count || 1) + ' ' + (_tSafe("organizations.members", null, "成员")) + ' · ' + (o.role || 'member') + '</div>'
           + '</div>'
           + manage
           + '</div>';
@@ -2392,7 +2390,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       html += _orgCreateMenuItem('lobbyOrgMenu');
       menu.innerHTML = html;
     }).catch(function() {
-      menu.innerHTML = '<div style="padding:8px 12px;color:var(--r);font-size:12px">' + (_tSafe("organizations.load_failed", {msg: ""}) || "加载失败") + '</div>';
+      menu.innerHTML = '<div style="padding:8px 12px;color:var(--r);font-size:12px">' + (_tSafe("organizations.load_failed", {msg: ""}, "加载失败")) + '</div>';
     });
   }
   function _updateLobbyOrgName() {
@@ -2597,13 +2595,13 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     }
     // 反馈
     html += '<button type="button" class="um-item" onclick="app._closeUserMenus();openFeedbackDialog()">'
-      + _UM_ICONS.feedback + '<span>' + (_tSafe('app.feedback.link_text') || '反馈') + '</span></button>';
+      + _UM_ICONS.feedback + '<span>' + (_tSafe('app.feedback.link_text', null, '反馈')) + '</span></button>';
     // 帮助
     html += '<button type="button" class="um-item" onclick="app._closeUserMenus();app.openHelp()">'
-      + _UM_ICONS.help + '<span>' + (_tSafe('app.help.link_text') || '帮助').replace('📖 ', '') + '</span></button>';
+      + _UM_ICONS.help + '<span>' + (_tSafe('app.help.link_text', null, '帮助')).replace('📖 ', '') + '</span></button>';
     // 退出登录
     html += '<button type="button" class="um-item danger" onclick="app._closeUserMenus();app.logout()">'
-      + _UM_ICONS.logout + '<span>' + (_tSafe('app.logout') || '退出登录') + '</span></button>';
+      + _UM_ICONS.logout + '<span>' + (_tSafe('app.logout', null, '退出登录')) + '</span></button>';
     return html;
   }
 
@@ -2762,7 +2760,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
 
     function _switchToast() {
       showToast(_sameOrg
-        ? (_tSafe("organizations.switch_org.already_current") || "已在当前空间")
+        ? (_tSafe("organizations.switch_org.already_current", null, "已在当前空间"))
         : _tSafe("organizations.switch_org.success"));
     }
 
@@ -3179,7 +3177,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
         if (repos.length === 0) {
           const sel = $('repoSelect');
           if (sel) {
-            sel.innerHTML = '<option value="__add__">＋ ' + (_tSafe('app.repo.add_new') || '新增仓库托管') + '</option>';
+            sel.innerHTML = '<option value="__add__">＋ ' + (_tSafe('app.repo.add_new', null, '新增仓库托管')) + '</option>';
             sel.onclick = function() { switchRepo('__add__'); };
             _renderRepoProviderChips();
             _renderRepoPickerList(sel);
@@ -3314,7 +3312,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     if (needsEmail) {
       msg = _tSafe('app.login.oauth_completion_hint');
     } else if (needsVerify) {
-      msg = _tSafe('app.login.email_unverified_hint') || _tSafe('app.login.oauth_completion_hint');
+      msg = _tSafe('app.login.email_unverified_hint', null, _tSafe('app.login.oauth_completion_hint'));
     } else {
       msg = _tSafe('app.login.oauth_completion_hint');
     }
@@ -3475,7 +3473,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
           var _chip = document.createElement('span');
           _chip.id = 'engineBannerQueued';
           _chip.style.cssText = 'font-size:11px;color:var(--t3);opacity:.8;margin-left:8px;padding:2px 10px;border:1px solid var(--b);border-radius:999px;white-space:nowrap';
-          _chip.textContent = _tSafe('app.login.engine_banner_queued_hint') || '+1';
+          _chip.textContent = _tSafe('app.login.engine_banner_queued_hint', null, '+1');
           _ob.appendChild(_chip);
         }
         return;
@@ -3828,7 +3826,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
   // 仓库，流水线页只剩一行 "No permission to access this repository"，且 URL 仍钉着脏路径）。
   function _bailRepoForbidden() {
     try { sessionStorage.removeItem('currentRepo'); } catch (e) {}
-    showToast(_tSafe('app.repo.forbidden') || '没有该仓库的访问权限，已切回仓库大厅');
+    showToast(_tSafe('app.repo.forbidden', null, '没有该仓库的访问权限，已切回仓库大厅'));
     goToRepos();
   }
 
@@ -3869,7 +3867,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     const bare = stripRepoPrefix(String(targetRepoKey));
     const seg = bare.split('/');
     if (!bare || seg.length < 2) {
-      showToast(_tSafe('events.cross_repo_unresolved') || '无法定位事件所属仓库，已中止跳转');
+      showToast(_tSafe('events.cross_repo_unresolved', null, '无法定位事件所属仓库，已中止跳转'));
       return false;
     }
     // Only a repo in the managed/cached list is a resolvable target; a
@@ -3877,12 +3875,12 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     // jumping into an unselected/unusable workspace).
     const match = _findManagedRepo(targetRepoKey);
     if (!match) {
-      showToast(_tSafe('events.cross_repo_unresolved') || '无法定位事件所属仓库，已中止跳转');
+      showToast(_tSafe('events.cross_repo_unresolved', null, '无法定位事件所属仓库，已中止跳转'));
       return false;
     }
     const state = _defaultRepoState(match);
     if (!state) {
-      showToast(_tSafe('events.cross_repo_unresolved') || '无法定位事件所属仓库，已中止跳转');
+      showToast(_tSafe('events.cross_repo_unresolved', null, '无法定位事件所属仓库，已中止跳转'));
       return false;
     }
     if (!state.repoKey) state.repoKey = String(targetRepoKey);
@@ -3963,7 +3961,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
           if (picked && picked.fullName) { nav(view, param, opts); return; }
           // Issue #5483：当前组织作用域内无仓库 → 组织空态，不再提示 pick_first/跳大厅。
           if (_orgScopeEmpty()) { _renderOrgEmptyWorkspace(view); return; }
-          showToast(_tSafe('app.repo.pick_first') || '请先在仓库下拉里选择一个仓库');
+          showToast(_tSafe('app.repo.pick_first', null, '请先在仓库下拉里选择一个仓库'));
           loadRepos();
         });
       return;
@@ -3974,7 +3972,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
           if (picked && picked.fullName) { nav(view, param, opts); return; }
           // Issue #5483：当前组织作用域内无仓库 → 组织空态，不再提示 pick_first/跳大厅。
           if (_orgScopeEmpty()) { _renderOrgEmptyWorkspace(view); return; }
-          showToast(_tSafe('app.repo.pick_first') || '请先在仓库下拉里选择一个仓库');
+          showToast(_tSafe('app.repo.pick_first', null, '请先在仓库下拉里选择一个仓库'));
           loadRepos();
         });
       return;
@@ -4000,7 +3998,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     // undefined 请求 /api/skills/by-id/undefined。守卫必须在任何取数之前 return；
     // popstate 重放复用本分支，天然覆盖刷新/前进后退。
     if (view === 'skill' && _isMissingSkillParam(param)) {
-      showToast(_tSafe('common.invalid_param') || '缺少或无效的技能 ID，已返回技能列表');
+      showToast(_tSafe('common.invalid_param', null, '缺少或无效的技能 ID，已返回技能列表'));
       nav('skills');
       return;
     }
@@ -4019,7 +4017,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       if (window.console && console.warn) {
         console.warn('[scene-detail] missing scene id, fallback to scene market', param);
       }
-      showToast(_tSafe('common.invalid_scene_param') || 'Loop 参数缺失，已返回 Loop 列表');
+      showToast(_tSafe('common.invalid_scene_param', null, 'Loop 参数缺失，已返回 Loop 列表'));
       nav('scene-market');
       return;
     }
@@ -4140,7 +4138,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
           repoTitle.innerHTML = _orgLink;
         } else {
           // 组织下的关联仓库：组织项目在前，关联仓库 + 代码仓跳转在后。
-          var _linkedLabel = _tSafe('organizations.detail.repo_linked') || '关联仓库';
+          var _linkedLabel = _tSafe('organizations.detail.repo_linked', null, '关联仓库');
           repoTitle.innerHTML = _orgLink
             + '<span style="margin:0 8px;color:var(--t3)">/</span>'
             + '<span style="color:var(--t3);font-weight:500;margin-right:5px">' + _linkedLabel + '</span>'
@@ -4258,7 +4256,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
           }
           // 所有仓库都试过 403 → 跳到项目大厅页并提示
           window._tried403Repos = null;
-          app.showToast && app.showToast(_tSafe('common.load_failed'), _tSafe('app.error.forbidden') || 'No accessible repository');
+          app.showToast && app.showToast(_tSafe('common.load_failed'), _tSafe('app.error.forbidden', null, 'No accessible repository'));
           goToRepos();
           return;
         }
@@ -4341,8 +4339,8 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       _ensureViewFn('renderPermissions', function () { renderPermissions(param || 'org'); });
     } else if (view === 'organizations') {
       title.textContent = param
-        ? (_tSafe('organizations.workbench.title') || '空间详情')
-        : (_tSafe('app.nav.organizations') || '组织管理');
+        ? (_tSafe('organizations.workbench.title', null, '空间详情'))
+        : (_tSafe('app.nav.organizations', null, '组织管理'));
       repoTitle.textContent = '';
       // 组织管理页面隐藏左侧菜单，全屏展示。
       // 列表页不再作为入口：有 param 直接进详情；__create__ 直接开创建弹窗；
@@ -4399,7 +4397,7 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
           if (window._currentView !== 'skill') return;
           // Issue #4260：400=参数错误（缺少/无效的技能 ID），必须与 404「技能不存在」文案分离。
           if (e.status === 400) {
-            pc.innerHTML = '<div class="error">' + (_tSafe('common.invalid_param') || '缺少或无效的技能 ID') + '</div>';
+            pc.innerHTML = '<div class="error">' + (_tSafe('common.invalid_param', null, '缺少或无效的技能 ID')) + '</div>';
             return;
           }
           pc.innerHTML = '<div class="error">' + _tSafe('common.load_failed') + ': ' + errMsg(e) + '</div>';
@@ -4735,7 +4733,7 @@ function openBetaApply() {
             <label style="display:block;font-size:12px;color:var(--t2,#5b667b);margin-bottom:4px">${_tSafe('app.login.beta_form_username')}</label>
             <div style="display:flex;gap:8px;align-items:stretch">
               <input id="betaAccountName" type="text" placeholder="${_tSafe('app.login.beta_form_username_placeholder')}" style="flex:1;min-width:0;padding:10px 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;font-size:13px;background:var(--c,#fff);color:var(--t1,#1d1d1f);outline:none">
-              <button id="betaVerifyBtn" type="button" onclick="app.baVerifyAccount()" style="flex-shrink:0;white-space:nowrap;padding:0 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;background:var(--bg2,#f5f6f8);color:var(--a,#3168e0);font-size:12px;font-weight:600;cursor:pointer">${_tSafe('app.login.beta_verify_short', '自动回填')}</button>
+              <button id="betaVerifyBtn" type="button" onclick="app.baVerifyAccount()" style="flex-shrink:0;white-space:nowrap;padding:0 12px;border:1px solid var(--b,#e3e6ee);border-radius:8px;background:var(--bg2,#f5f6f8);color:var(--a,#3168e0);font-size:12px;font-weight:600;cursor:pointer">${_tSafe('app.login.beta_verify_short', null, '自动回填')}</button>
             </div>
             <div id="betaAccountHint" style="font-size:11px;margin-top:4px"></div>
           </div>
@@ -5283,7 +5281,7 @@ function _baHookVerifyMessage() {
 
 function baVerifyAccount() {
   var type = document.getElementById('betaPlatform').value;
-  if (!type) { showToast(_tSafe('app.login.beta_verify_need_platform', '请先选择平台')); return; }
+  if (!type) { showToast(_tSafe('app.login.beta_verify_need_platform', null, '请先选择平台')); return; }
   _baHookVerifyMessage();
   try { sessionStorage.setItem('ba_verify_pending', type); } catch (e) {}
   // 弹窗授权（popup=true）：回调走中继页 postMessage 回本窗，当前页不动
@@ -5293,9 +5291,9 @@ function baVerifyAccount() {
     // 弹窗由中继页 self-close 兜底）。
     if (d && d.redirect_url) window.open(d.redirect_url, 'baVerifyOAuth',
       'width=520,height=640');
-    else showToast(_tSafe('app.login.beta_verify_start_failed', '无法发起验证，请手动填写'));
+    else showToast(_tSafe('app.login.beta_verify_start_failed', null, '无法发起验证，请手动填写'));
   }).catch(function() {
-    showToast(_tSafe('app.login.beta_verify_start_failed', '无法发起验证，请手动填写'));
+    showToast(_tSafe('app.login.beta_verify_start_failed', null, '无法发起验证，请手动填写'));
   });
 }
 
@@ -5338,7 +5336,7 @@ function _baRestoreVerifyInModal() {
   var btn = document.getElementById('betaVerifyBtn');
   if (btn) btn.style.display = 'none';
   var hint = document.getElementById('betaAccountHint');
-  if (hint) hint.innerHTML = _tSafe('app.login.beta_verify_locked', '已核验：账号已锁定') + (login ? '（' + _esc(login) + '）' : '');
+  if (hint) hint.innerHTML = _tSafe('app.login.beta_verify_locked', null, '已核验：账号已锁定') + (login ? '（' + _esc(login) + '）' : '');
   try {
     sessionStorage.removeItem('ba_verify_token');
     sessionStorage.removeItem('ba_verify_provider');
@@ -5659,7 +5657,7 @@ function submitBetaApply() {
     if (typeof I18N !== 'undefined' && I18N && I18N.t) {
       return errMsg(e) || I18N.t('app.account.error_failed');
     }
-    return errMsg(e) || _tSafe('app.account.error_failed') || '操作失败';
+    return errMsg(e) || _tSafe('app.account.error_failed', null, '操作失败');
   }
 
   // Issue #3469 G：改绑前必须二次认证，因子由 send-code 返回的 require_factor 决定：
@@ -6031,7 +6029,7 @@ function submitBetaApply() {
       console.error('[app] raw error:', e.message, 'code:', code || 'NONE');
       return e.message;
     }
-    return _tSafe('common.request_failed', {status: (e && e.status) || 0}) || 'Request failed';
+    return _tSafe('common.request_failed', {status: (e && e.status) || 0}, 'Request failed');
   }
 
   function showToast(msg, desc, duration, link) {
@@ -6094,8 +6092,8 @@ function submitBetaApply() {
     var o = opts || {};
     var danger = !!o.danger;
     var hideActions = !!o.hideActions;
-    var confirmText = o.confirmText || (_tSafe('common.confirm') || '确认');
-    var cancelText = o.cancelText || (_tSafe('common.cancel') || '取消');
+    var confirmText = o.confirmText || (_tSafe('common.confirm', null, '确认'));
+    var cancelText = o.cancelText || (_tSafe('common.cancel', null, '取消'));
     var overlay = document.createElement('div');
     overlay.id = 'grapeConfirmOverlay';
     overlay.className = 'create-repo-overlay';
@@ -6173,8 +6171,8 @@ function submitBetaApply() {
       '<div class="wb-app-prompt-body"><input type="text" id="grapePromptInput" class="kb-input wb-app-prompt-input" placeholder="' +
       _esc(o.placeholder || '') + '" value="' + _esc(o.value || '') + '"></div>' +
       '<div class="wb-app-prompt-foot">' +
-      '<button type="button" class="bt bt-o" id="grapePromptCancel">' + _esc(o.cancelText || _tSafe('common.cancel') || '取消') + '</button>' +
-      '<button type="button" class="bt bt-p" id="grapePromptOk">' + _esc(o.confirmText || _tSafe('common.confirm') || '确认') + '</button>' +
+      '<button type="button" class="bt bt-o" id="grapePromptCancel">' + _esc(o.cancelText || _tSafe('common.cancel', null, '取消')) + '</button>' +
+      '<button type="button" class="bt bt-p" id="grapePromptOk">' + _esc(o.confirmText || _tSafe('common.confirm', null, '确认')) + '</button>' +
       '</div>',
       { closeOnOutside: true }
     );
@@ -6208,7 +6206,7 @@ function submitBetaApply() {
     const btn = document.getElementById('helpFullscreenBtn');
     if (btn) {
       btn.textContent = on ? '⇲' : '⛶';
-      btn.title = _tSafe(on ? 'app.help.exit_fullscreen' : 'app.help.fullscreen') || (on ? '退出全屏' : '全屏');
+      btn.title = _tSafe(on ? 'app.help.exit_fullscreen' : 'app.help.fullscreen', null, (on ? '退出全屏' : '全屏'));
       btn.setAttribute('aria-label', btn.title);
     }
   }
@@ -6224,7 +6222,7 @@ function submitBetaApply() {
     const fsBtn = document.getElementById('helpFullscreenBtn');
     if (fsBtn) {
       fsBtn.textContent = '⛶';
-      fsBtn.title = _tSafe('app.help.fullscreen') || '全屏';
+      fsBtn.title = _tSafe('app.help.fullscreen', null, '全屏');
     }
     if (overlay) overlay.classList.remove('show');
     if (drawer) drawer.classList.remove('show');
@@ -6271,10 +6269,10 @@ function submitBetaApply() {
         var _lg = (typeof I18N !== 'undefined') ? _langSafe() : (localStorage.getItem('grapeLang') || 'zh');
         location.replace((_lg === 'en' ? '/en' : '') + '/');
       }).catch(function(e) {
-        showToast((e && e.message) || _tSafe('app.login.oauth_exchange_failed') || 'OAuth login failed, please retry', 6000);
+        showToast((e && e.message) || _tSafe('app.login.oauth_exchange_failed', null, 'OAuth login failed, please retry'), 6000);
       });
     } else if (d.error) {
-      showToast(_safeDecodeParam((d.error + '').replace(/\+/g, ' ')) || _tSafe('app.login.oauth_exchange_failed') || 'OAuth login failed, please retry', 6000);
+      showToast(_safeDecodeParam((d.error + '').replace(/\+/g, ' ')) || _tSafe('app.login.oauth_exchange_failed', null, 'OAuth login failed, please retry'), 6000);
     }
   }
 
@@ -6397,7 +6395,7 @@ function submitBetaApply() {
       sessionStorage.removeItem('__oauth_exchange_failed__');
       var _exMsg = sessionStorage.getItem('__oauth_exchange_failed_msg__') || '';
       if (_exMsg) sessionStorage.removeItem('__oauth_exchange_failed_msg__');
-      showToast(_exMsg || _tSafe('app.login.oauth_exchange_failed') || 'OAuth login failed, please retry', 6000);
+      showToast(_exMsg || _tSafe('app.login.oauth_exchange_failed', null, 'OAuth login failed, please retry'), 6000);
       if (typeof app !== 'undefined' && app.showLogin) app.showLogin();
       return;
     }
@@ -6419,7 +6417,7 @@ function submitBetaApply() {
           // R5: Parse error body to surface backend-specific message
           return r.json().catch(() => null).then(errBody => {
             var detail = (errBody && errBody.detail) || {};
-            var msg = detail.message || detail.error_code || (_tSafe('app.login.oauth_exchange_failed') || 'OAuth login failed, please retry');
+            var msg = detail.message || detail.error_code || (_tSafe('app.login.oauth_exchange_failed', null, 'OAuth login failed, please retry'));
             var e = new Error(msg);
             e.error_code = detail.error_code || '';
             e.status = r.status;
@@ -6447,7 +6445,7 @@ function submitBetaApply() {
         showApp();
         API.scheduleProactiveRefresh();
       }).catch(e => {
-        showToast(_tSafe('app.login.oauth_exchange_failed') || 'OAuth login failed, please retry', 6000);
+        showToast(_tSafe('app.login.oauth_exchange_failed', null, 'OAuth login failed, please retry'), 6000);
         if (typeof app !== 'undefined' && app.showLogin) app.showLogin();
       });
       return;
@@ -6593,8 +6591,8 @@ function _showAppleConfirm(message, onConfirm, onCancel) {
   modal.innerHTML = '<div class="cd" style="width:360px;padding:24px;border-radius:14px;text-align:center">' +
     '<p style="font-size:14px;color:var(--t);margin-bottom:20px;line-height:1.5">' + message + '</p>' +
     '<div style="display:flex;gap:10px">' +
-    '<button id="appleConfirmCancel" style="flex:1;padding:10px 16px;font-size:13px;border:1px solid #d1d1d6;border-radius:10px;background:transparent;color:#1d1d1f;cursor:pointer">' + (_tSafe('common.cancel') || '取消') + '</button>' +
-    '<button id="appleConfirmOk" style="flex:1;padding:10px 16px;font-size:13px;border:none;border-radius:10px;background:#ff3b30;color:#fff;cursor:pointer">' + (_tSafe('common.confirm') || '确认') + '</button>' +
+    '<button id="appleConfirmCancel" style="flex:1;padding:10px 16px;font-size:13px;border:1px solid #d1d1d6;border-radius:10px;background:transparent;color:#1d1d1f;cursor:pointer">' + (_tSafe('common.cancel', null, '取消')) + '</button>' +
+    '<button id="appleConfirmOk" style="flex:1;padding:10px 16px;font-size:13px;border:none;border-radius:10px;background:#ff3b30;color:#fff;cursor:pointer">' + (_tSafe('common.confirm', null, '确认')) + '</button>' +
     '</div></div>';
   document.body.appendChild(modal);
   modal.onclick = function(e) { if (e.target === modal) { modal.remove(); if (onCancel) onCancel(); } };
