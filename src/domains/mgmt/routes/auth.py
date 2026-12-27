@@ -38,6 +38,7 @@ def refresh_token(request: Request, response: Response):
         raise HTTPException(status_code=401, detail={"code": 401, "error_code": "USER_NOT_FOUND", "message": "用户不存在"})
 
     from src.api.deps import get_user_status_cached, invalidate_user_cache
+    invalidate_user_cache(uid)
     db_ver, status, db_username = get_user_status_cached(uid)
     if token_ver != db_ver:
         raise HTTPException(status_code=401, detail={"code": 401, "error_code": "SESSION_REVOKED", "message": "会话已失效"})

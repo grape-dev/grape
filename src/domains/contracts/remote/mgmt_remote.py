@@ -43,6 +43,19 @@ class MgmtServiceRemote(MgmtService):
     def get_scene_pool_engine_ids(self, scene_id: str) -> list:
         return self.client.get(f"/internal/scenes/{scene_id}/engine-ids")
 
+    def resolve_registered_scene_id(self, scene_id: str, repo_key: str = "") -> str:
+        res = self.client.get(f"/internal/scene-resolve/{scene_id}",
+                              params={"repo_key": repo_key}) or {}
+        return str((res or {}).get("scene_id") or "")
+
+    def get_repo_scene(self, repo_key: str) -> str:
+        res = self.client.get(f"/internal/repos/{repo_key}/scene-id") or {}
+        return str((res or {}).get("scene_id") or "")
+
+    def get_default_fallback_scene(self, repo_key: str) -> str:
+        res = self.client.get(f"/internal/repos/{repo_key}/scene-id") or {}
+        return str((res or {}).get("fallback") or "")
+
     def verify_session_token(self, token_hash: str) -> dict:
         return self.client.post("/internal/tokens/verify", {"token_hash": token_hash})
 

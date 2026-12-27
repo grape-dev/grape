@@ -53,6 +53,18 @@ async def get_scene_engine_ids(scene_id: str) -> list:
     return _get_local("mgmt").get_scene_pool_engine_ids(scene_id)
 
 
+@readonly_router.get("/scene-resolve/{scene_id}", operation_id="mgmt_scene_resolve")
+async def resolve_registered_scene_id(scene_id: str, repo_key: str = "") -> dict:
+    return {"scene_id": _get_local("mgmt").resolve_registered_scene_id(scene_id, repo_key)}
+
+
+@readonly_router.get("/repos/{repo_key:path}/scene-id", operation_id="mgmt_repo_scene_id")
+async def get_repo_scene_id(repo_key: str) -> dict:
+    mgmt_local = _get_local("mgmt")
+    return {"scene_id": mgmt_local.get_repo_scene(repo_key),
+            "fallback": mgmt_local.get_default_fallback_scene(repo_key)}
+
+
 @readonly_router.post("/tokens/verify", operation_id="mgmt_token_verify")
 @audited
 async def verify_token(body: dict) -> dict:

@@ -4412,29 +4412,27 @@ def _run_with_migrate_lock(runner) -> None:
     _factory = getattr(db, "dedicated_connection", None)
     if _factory is None:
         log.error("migrate lock UNAVAILABLE (db 后端为 mysql 但无 dedicated_connection 支持)；"
-                  "以无锁方式继续迁移（迁移幂等，但同库多实例可能并发迁移，请关注）")
-        with db_lock:
-            runner()
-        return
+                  "锁状态不确定，拒绝无锁执行迁移")
+        raise RuntimeError("migrate lock unavailable: dedicated_connection missing")
     try:
         _dconn = _factory()
     except Exception as _lock_err:
         log.error(f"migrate lock UNAVAILABLE (dedicated conn failed: {_lock_err})；"
-                  f"以无锁方式继续迁移（迁移幂等，但同库多实例可能并发迁移，请关注）")
-        with db_lock:
-            runner()
-        return
+                  f"锁状态不确定，拒绝无锁执行迁移")
+        raise RuntimeError(f"migrate lock unavailable: dedicated conn failed: {_lock_err}")
 
     try:
         _acquired = False
         try:
             _acquired, _waited = _acquire_migrate_lock(_dconn, _lock_name)
         except Exception as _ae:
-            log.error(f"migrate lock acquire failed: {_ae}；以无锁方式继续迁移（迁移幂等）")
+            log.error(f"migrate lock acquire failed: {_ae}；锁状态不确定，拒绝执行迁移")
+            raise RuntimeError(f"migrate lock acquire failed: {_ae}")
         if not _acquired:
             _holder = _query_lock_holder_info(_dconn, _lock_name)
-            log.error(f"migrate lock NOT acquired: {_lock_name}，继续迁移（迁移幂等）"
+            log.error(f"migrate lock NOT acquired: {_lock_name}，拒绝执行迁移"
                       + (f"；holder: {_holder}" if _holder else "（无持锁者信息）"))
+            raise RuntimeError(f"migrate lock not acquired: {_lock_name}")
         _set_migration_session_lock_timeout(_dconn, 10)
         try:
             with db_lock:

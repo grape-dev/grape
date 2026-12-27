@@ -36,7 +36,21 @@ LOCK_OVER_MIN_HITS = 3
 FALLBACK_LOOKBACK_SEC = 6 * 3600
 
 _LOCK_SAMPLES_PER_BUCKET = 5000
-FETCH_SLOW_SECONDS = 2.0
+
+
+def _env_fetch_slow_seconds(default: float = 2.0) -> float:
+    import os
+    raw = (os.environ.get("GRAPE_OBS_METRIC_FETCH_SLOW_SECONDS") or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+FETCH_SLOW_SECONDS = _env_fetch_slow_seconds()
 
 _INCIDENT_WINDOWS_TABLE = "grape_t_obs_incident_windows"
 _LOCK_BUCKETS: Dict[Tuple[str, str, str], List[float]] = {}

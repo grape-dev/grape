@@ -598,6 +598,36 @@ def _done_evidence(done_errors, identity_errors) -> dict:
     }
 
 
+def _pgid_member_ids(pgid: int) -> set:
+    out: set = set()
+    if not pgid or pgid <= 1:
+        return out
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return out
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == os.getpid():
+            continue
+        try:
+            if os.getpgid(pid) != pgid:
+                continue
+            with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        parts = raw.rsplit(") ", 1)[-1].split(" ")
+        state = parts[0] if parts else ""
+        if state in ("Z", "X", "x"):
+            continue
+        start = parts[19] if len(parts) > 19 else ""
+        out.add((pid, start))
+    return out
+
+
 def _terminate_proc(proc, label: str = "", grace_seconds: float | None = None) -> dict:
     """终止 agent 进程树（Issue #5048 必达回收语义）。
 
@@ -635,6 +665,7 @@ def _terminate_proc(proc, label: str = "", grace_seconds: float | None = None) -
             recorded = True
     my_pgid = os.getpgrp() if hasattr(os, "getpgrp") else None
     group_ok = recorded and pgid != my_pgid
+    initial_ids = _pgid_member_ids(pgid) if group_ok else set()
 
     def _kill_group(sig, stage: str) -> str:
         if not group_ok:
@@ -675,16 +706,36 @@ def _terminate_proc(proc, label: str = "", grace_seconds: float | None = None) -
             pass
     if term_state == "sent":
         facts["killed"].append(proc.pid)
-        if leader_alive:
+        if group_ok:
+            deadline = time.monotonic() + float(grace_seconds)
+            while True:
+                if not _pgid_member_ids(pgid):
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                if leader_alive:
+                    try:
+                        proc.poll()
+                    except Exception:
+                        pass
+                time.sleep(0.05)
+        elif leader_alive:
             try:
                 proc.wait(timeout=grace_seconds)
             except Exception:
                 pass
+    if group_ok and term_state != "denied":
+        current_ids = _pgid_member_ids(pgid)
+        if not current_ids:
+            kill_state = "gone"
+        elif initial_ids and not (current_ids & initial_ids):
+            kill_state = "reused"
+            log.warning(f"{label} skip group SIGKILL: pgid={pgid} reused by new group "
+                        f"ids={sorted(current_ids)[:5]}")
         else:
-            _deadline = time.monotonic() + min(float(grace_seconds), 3.0)
-            if group_ok:
-                _wait_group_gone(pgid, _deadline)
-    kill_state = _kill_group(signal.SIGKILL, "SIGKILL")
+            kill_state = _kill_group(signal.SIGKILL, "SIGKILL")
+    else:
+        kill_state = _kill_group(signal.SIGKILL, "SIGKILL")
     if kill_state == "denied":
         try:
             proc.kill()

@@ -527,3 +527,15 @@ class MgmtServiceLocal(MgmtService):
             )
             raise
 
+    def resolve_registered_scene_id(self, scene_id: str, repo_key: str = "") -> str:
+        from src.domains.mgmt.pipeline_config import resolve_registered_scene_id
+        return resolve_registered_scene_id(scene_id, repo_key)
+
+    def get_repo_scene(self, repo_key: str) -> str:
+        from src.domains.mgmt.user.db import get_repo_scene
+        return get_repo_scene(repo_key)
+
+    def get_default_fallback_scene(self, repo_key: str) -> str:
+        from src.domains.mgmt.user.db import get_default_fallback_scene
+        return get_default_fallback_scene(repo_key)
+

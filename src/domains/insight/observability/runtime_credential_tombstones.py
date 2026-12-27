@@ -42,13 +42,25 @@ def _env_window_sec(name: str, default: float) -> float:
     return value if value > 0 else default
 
 
+def _env_int_positive(name: str, default: int) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
 BURST_ALARM_WINDOW_SEC = _env_window_sec(
     "GRAPE_OBS_CRED_TOMBSTONE_BURST_WINDOW_SEC", 86400.0)
 
 REISSUE_WINDOW_SEC = _env_window_sec(
     "GRAPE_OBS_CRED_TOMBSTONE_REISSUE_WINDOW_SEC", 3600.0)
 
-REISSUE_TODOS_MAX = 50
+REISSUE_TODOS_MAX = _env_int_positive(
+    "GRAPE_OBS_CRED_TOMBSTONE_REISSUE_TODOS_MAX", 50)
 
 TABLE = "grape_t_obs_runtime_credential_tombstones"
 
@@ -253,11 +265,17 @@ def ensure_table(conn: Any = None) -> bool:
 
     target = conn if conn is not None else _migration_conn()
     c = target.cursor()
-    if ds._table_present(c, TABLE):
-        return False
-    c.execute(_OBS_RUNTIME_CREDENTIAL_TOMBSTONES_DDL)
-    target.commit()
-    return True
+    try:
+        if ds._table_present(c, TABLE):
+            return False
+        c.execute(_OBS_RUNTIME_CREDENTIAL_TOMBSTONES_DDL)
+        target.commit()
+        return True
+    finally:
+        try:
+            c.close()
+        except Exception:
+            pass
 
 
 def verify_table(conn: Any = None) -> None:
@@ -265,8 +283,15 @@ def verify_table(conn: Any = None) -> None:
     from src.api import db_setup as ds
 
     target = conn if conn is not None else _migration_conn()
-    if not ds._table_present(target.cursor(), TABLE):
-        raise RuntimeError(f"202612170003 post_check 未收敛：{TABLE} 缺失（不盖章，下次启动重试）")
+    c = target.cursor()
+    try:
+        if not ds._table_present(c, TABLE):
+            raise RuntimeError(f"202612170003 post_check 未收敛：{TABLE} 缺失（不盖章，下次启动重试）")
+    finally:
+        try:
+            c.close()
+        except Exception:
+            pass
     log.info(f"202612170003 post_check 通过：{TABLE} 在位")
 
 
@@ -276,12 +301,18 @@ def ensure_scope_columns(conn: Any = None) -> None:
 
     target = conn if conn is not None else _migration_conn()
     c = target.cursor()
-    if not ds._table_present(c, TABLE) or not ds._is_base_table(c, TABLE):
-        log.info(f"202612180001: {TABLE} 在本库非基表，快照列由 insight owner 库补齐")
-        return
-    for _col, _ddl in _SCOPE_COLUMNS:
-        ds._ensure_column(c, TABLE, _col, _ddl, strict=True, force=True)
-    target.commit()
+    try:
+        if not ds._table_present(c, TABLE) or not ds._is_base_table(c, TABLE):
+            log.info(f"202612180001: {TABLE} 在本库非基表，快照列由 insight owner 库补齐")
+            return
+        for _col, _ddl in _SCOPE_COLUMNS:
+            ds._ensure_column(c, TABLE, _col, _ddl, strict=True, force=True)
+        target.commit()
+    finally:
+        try:
+            c.close()
+        except Exception:
+            pass
 
 
 def verify_scope_columns(conn: Any = None) -> None:
@@ -290,12 +321,18 @@ def verify_scope_columns(conn: Any = None) -> None:
 
     target = conn if conn is not None else _migration_conn()
     c = target.cursor()
-    if not ds._table_present(c, TABLE) or not ds._is_base_table(c, TABLE):
-        return
-    _missing = [_col for _col, _ddl in _SCOPE_COLUMNS if not ds._uc_has_column(c, TABLE, _col)]
-    if _missing:
-        raise RuntimeError(f"202612180001 post_check 未收敛：{TABLE} 缺列 {_missing}"
-                           f"（不盖章，下次启动重试）")
+    try:
+        if not ds._table_present(c, TABLE) or not ds._is_base_table(c, TABLE):
+            return
+        _missing = [_col for _col, _ddl in _SCOPE_COLUMNS if not ds._uc_has_column(c, TABLE, _col)]
+        if _missing:
+            raise RuntimeError(f"202612180001 post_check 未收敛：{TABLE} 缺列 {_missing}"
+                               f"（不盖章，下次启动重试）")
+    finally:
+        try:
+            c.close()
+        except Exception:
+            pass
     log.info(f"202612180001 post_check 通过：{TABLE} 快照列在位")
 
 

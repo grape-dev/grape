@@ -30,6 +30,18 @@ class MgmtService(ABC):
         pass
 
     @abstractmethod
+    def resolve_registered_scene_id(self, scene_id: str, repo_key: str = "") -> str:
+        pass
+
+    @abstractmethod
+    def get_repo_scene(self, repo_key: str) -> str:
+        pass
+
+    @abstractmethod
+    def get_default_fallback_scene(self, repo_key: str) -> str:
+        pass
+
+    @abstractmethod
     def verify_session_token(self, token_hash: str) -> dict:
         pass
 

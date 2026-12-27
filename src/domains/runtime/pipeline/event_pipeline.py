@@ -3040,8 +3040,8 @@ def _resolve_dispatch_scene_id(repo_key: str, issue_id: str = "",
                 break
     if _cand:
         try:
-            from src.domains.mgmt.public import resolve_registered_scene_id
-            _resolved = resolve_registered_scene_id(_cand, repo_key)
+            from src.kernel.provider import get_mgmt_service as _get_mgmt_service
+            _resolved = _get_mgmt_service().resolve_registered_scene_id(_cand, repo_key)
         except Exception:
             _resolved = ""
         if _resolved:
@@ -3068,10 +3068,11 @@ def _resolve_dispatch_scene_id(repo_key: str, issue_id: str = "",
             except Exception:
                 pass
         try:
-            from src.domains.mgmt.public import get_default_fallback_scene, get_repo_scene
-            _dev = get_repo_scene(repo_key) or ""
+            from src.kernel.provider import get_mgmt_service as _get_mgmt_service
+            _mgmt_contract = _get_mgmt_service()
+            _dev = _mgmt_contract.get_repo_scene(repo_key) or ""
             if not _dev:
-                _dev = get_default_fallback_scene(repo_key) or ""
+                _dev = _mgmt_contract.get_default_fallback_scene(repo_key) or ""
         except Exception:
             _dev = ""
         if _dev:

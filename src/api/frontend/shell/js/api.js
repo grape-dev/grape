@@ -386,9 +386,8 @@ const API = (() => {
       _refreshGateStartedAt = now;
     }
     if (_refreshAttempts >= _MAX_REFRESH_ATTEMPTS) {
-      _expireSession();
       const limitErr = new Error(I18N.t('common.session_expired'));
-      limitErr.sessionExpired = true;
+      limitErr.refreshThrottled = true;
       return Promise.reject(limitErr);
     }
     const delay = _refreshAttempts === 0
@@ -409,7 +408,22 @@ const API = (() => {
         signal: controller.signal,
       });
     }).then(r => {
-      if (!r.ok) throw new Error('refresh failed');
+      if (!r.ok) {
+        const httpErr = new Error('refresh failed');
+        httpErr.status = r.status;
+        return r.text().then(bodyText => {
+          try {
+            const body = JSON.parse(bodyText || '{}');
+            const det = body.detail;
+            const detObj = (det && typeof det === 'object') ? det : {};
+            httpErr.code = String(body.code || body.error_code || detObj.error_code || detObj.code || '');
+            httpErr.detail = String(typeof det === 'string' ? det : (detObj.message || body.error || body.message || ''));
+          } catch (parseErr) {
+            httpErr.detail = String(bodyText || '').slice(0, 200);
+          }
+          throw httpErr;
+        }, () => { throw httpErr; });
+      }
       return r.json();
     }).then(d => {
       if (d.token) {
@@ -422,7 +436,13 @@ const API = (() => {
       // Issue #63: 区分错误类型——abort/网络错误不清 token，只有 refresh 真失败才跳登录
       if (e.name === 'AbortError') throw e;  // 浏览器 abort/超时——不清 token
       if (e instanceof TypeError) throw e;   // 网络错误——不清 token
-      // refresh 真的失败（HTTP 401/403）——清 token 跳登录
+      const status = Number(e && e.status) || 0;
+      if (status === 429 || (status >= 500 && status < 600)) throw e;  // 限流/瞬时故障——保留会话按上限退避
+      const detailText = `${e && e.code || ''} ${e && e.detail || ''}`;
+      const revoked = /revok|invalid|expired|撤销|失效/i.test(detailText);
+      if (status === 403 && !revoked) throw e;  // 非撤销/失效类 403——保留会话
+      if (status && status !== 401 && status !== 403) throw e;
+      // refresh 真的失败（HTTP 401/403 且撤销/失效）——清 token 跳登录
       _expireSession();
       if (e && typeof e === 'object') e.sessionExpired = true;
       throw e;
