@@ -771,12 +771,13 @@ def _pid_alive(pid) -> bool:
 
 
 def _wait_group_gone(pgid: int, deadline: float, step: float = 0.1) -> bool:
-    """0.1s 步进轮询进程组是否清空（killpg(pgid, 0) → ESRCH）。
+    """退避步进轮询进程组是否清空（killpg(pgid, 0) → ESRCH）。
 
     返回 True=组已清空；False=到点仍存活或信号异常（EPERM 等——按存活处理，
     交由调用方升级 SIGKILL）。_terminate_proc 宽限与 sweep 宽限共用
     （QA 复审 Standards：两处重复轮询收敛为一个 helper）。
     """
+    delay = min(step, 0.02)
     while True:
         try:
             os.killpg(pgid, 0)
@@ -784,9 +785,11 @@ def _wait_group_gone(pgid: int, deadline: float, step: float = 0.1) -> bool:
             return True
         except OSError:
             return False
-        if time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             return False
-        time.sleep(step)
+        time.sleep(min(delay, remaining))
+        delay = min(delay * 2, step)
 
 
 

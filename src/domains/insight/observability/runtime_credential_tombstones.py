@@ -24,14 +24,29 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import os
 from typing import Any, Dict, List, Optional
 
 from src.kernel.config import log
 from src.kernel.id_gen import uuid7_str
 
-BURST_ALARM_WINDOW_SEC = 86400.0
 
-REISSUE_WINDOW_SEC = 3600.0
+def _env_window_sec(name: str, default: float) -> float:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+BURST_ALARM_WINDOW_SEC = _env_window_sec(
+    "GRAPE_OBS_CRED_TOMBSTONE_BURST_WINDOW_SEC", 86400.0)
+
+REISSUE_WINDOW_SEC = _env_window_sec(
+    "GRAPE_OBS_CRED_TOMBSTONE_REISSUE_WINDOW_SEC", 3600.0)
 
 REISSUE_TODOS_MAX = 50
 

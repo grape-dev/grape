@@ -37,7 +37,7 @@ Grafana 有两条访问路径，通过 `GRAFANA_URL` 选择：
 | master 反代入口 | `https://<master-host>/grafana/` | 能访问业务网关即可，不依赖兄弟机网段 | 网关 `auth_basic` + Grafana 自身鉴权 |
 
 master 反代入口位于四份 `deploy/nginx-grape-*.conf` 的 `/grafana/` location：
-upstream 指向 `172.16.12.78:3000`，`/grafana/api/health` 免鉴权仅用于探活，其余路径由
+upstream 指向 `<grafana-host>:3000`（按实际主机名替换），`/grafana/api/health` 免鉴权仅用于探活，其余路径由
 `auth_basic` 校验 `/etc/nginx/grafana-proxy.htpasswd`，并把 `Authorization` 透传给 Grafana。
 上线前在 master 创建 htpasswd（内容与 Grafana Basic 凭据一致）：
 

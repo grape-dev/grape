@@ -110,9 +110,14 @@ function renderMarkdown(text) {
 const API = (() => {
   const BASE = '/api';
   let _refreshPromise = null;  // 并发 refresh 时所有请求等待同一个 Promise
-  const _MAX_REFRESH_ATTEMPTS = 3;
-  const _REFRESH_BACKOFF_BASE_MS = 1000;
-  const _REFRESH_BACKOFF_MAX_MS = 30000;
+  const _REFRESH_CFG = (typeof window !== 'undefined' && window.__GRAPE_REFRESH_CONFIG__) || {};
+  const _cfgNum = (key, fallback) => {
+    const n = Number(_REFRESH_CFG[key]);
+    return Number.isFinite(n) && n > 0 ? n : fallback;
+  };
+  const _MAX_REFRESH_ATTEMPTS = _cfgNum('maxAttempts', 3);
+  const _REFRESH_BACKOFF_BASE_MS = _cfgNum('backoffBaseMs', 1000);
+  const _REFRESH_BACKOFF_MAX_MS = _cfgNum('backoffMaxMs', 30000);
   const _REFRESH_GATE_WINDOW_MS = 60000;
   let _refreshAttempts = 0;
   let _refreshGateStartedAt = 0;

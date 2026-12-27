@@ -9,6 +9,7 @@ if sys.version_info < (3, 10):
     sys.exit(1)
 
 import asyncio, json, os, random, re, time
+import threading as _threading_sweep
 import contextlib
 import base64 as _b64
 import urllib.request as _urllib
@@ -3027,23 +3028,50 @@ def _kill_stale_engine(task: dict, backend: str = "opencode",
         log.info(f"_kill_stale_engine({backend}): no matching process found for cwd={cwd}")
 
 
+_SWEEP_BG_LOCK = _threading_sweep.Lock()
+_SWEEP_BG_STATE = {"running": False, "pending": {}, "last": 0.0}
+_SWEEP_BG_INTERVAL = 2.0
+
+
 def _sweep_orphans_bg(workspace_root: str, label: str, active_cwds=None):
     """Issue #5048 B：后台 daemon 线程执行孤儿进程兜底回收。"""
     if not workspace_root:
         return
     import threading as _threading
+    import time as _time
 
-    def _run():
-        try:
-            from src.domains.runtime.agents.executor import sweep_orphan_processes
-            _counts = sweep_orphan_processes(workspace_root, active_cwds)
-            if any(_counts.values()):
-                log.info(f"sweep_orphan_processes[{label}]: {_counts} "
-                          f"(root={workspace_root})")
-        except Exception as _e:
-            log.warning(f"sweep_orphan_processes[{label}] failed: {_e}")
+    lock = _SWEEP_BG_LOCK
 
-    _threading.Thread(target=_run, name=f"orphan-sweep-{label}", daemon=True).start()
+    with lock:
+        _SWEEP_BG_STATE["pending"][workspace_root] = (label, active_cwds)
+        if _SWEEP_BG_STATE["running"]:
+            return
+        _SWEEP_BG_STATE["running"] = True
+
+    def _worker():
+        while True:
+            with lock:
+                batch = _SWEEP_BG_STATE["pending"]
+                _SWEEP_BG_STATE["pending"] = {}
+                if not batch:
+                    _SWEEP_BG_STATE["running"] = False
+                    return
+            wait = _SWEEP_BG_INTERVAL - (_time.monotonic() - _SWEEP_BG_STATE["last"])
+            if wait > 0:
+                _time.sleep(wait)
+            for root, (lbl, cwds) in batch.items():
+                try:
+                    from src.domains.runtime.agents.executor import sweep_orphan_processes
+                    _counts = sweep_orphan_processes(root, cwds)
+                    if any(_counts.values()):
+                        log.info(f"sweep_orphan_processes[{lbl}]: {_counts} "
+                                 f"(root={root})")
+                except Exception as _e:
+                    log.warning(f"sweep_orphan_processes[{lbl}] failed: {_e}")
+            with lock:
+                _SWEEP_BG_STATE["last"] = _time.monotonic()
+
+    _threading.Thread(target=_worker, name="orphan-sweep-bg", daemon=True).start()
 
 
 def _select_obs_ref_key(skill_files, skill: str) -> str:

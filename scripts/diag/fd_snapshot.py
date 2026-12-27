@@ -34,7 +34,21 @@ from src.kernel.fd_probe import (
 )
 
 FD_TYPES = ("socket", "pipe", "anon_inode", "regular", "deleted", "other")
-_TOP_TARGETS = 5
+
+
+def _env_top_targets(default: int = 5) -> int:
+    import os
+    raw = (os.environ.get("GRAPE_FD_SNAPSHOT_TOP_TARGETS") or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+_TOP_TARGETS = _env_top_targets()
 
 
 def classify_target(target: str) -> str:

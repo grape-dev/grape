@@ -1629,8 +1629,14 @@ def _engine_capacity_ok(engine_id: int) -> bool:
     try:
         with db_lock:
             c = _rt_db.cursor()
-            rows = _capacity_runtime_rows(
-                c, "ar.status='online' AND ar.healthy=1 AND ar.id=?", (int(engine_id),))
+            try:
+                rows = _capacity_runtime_rows(
+                    c, "ar.status='online' AND ar.healthy=1 AND ar.id=?", (int(engine_id),))
+            finally:
+                try:
+                    c.close()
+                except Exception:
+                    pass
         if not rows:
             return True
         return bool(_filter_capacity_rows(rows))
@@ -3034,7 +3040,7 @@ def _resolve_dispatch_scene_id(repo_key: str, issue_id: str = "",
                 break
     if _cand:
         try:
-            from src.domains.mgmt.pipeline_config import resolve_registered_scene_id
+            from src.domains.mgmt.public import resolve_registered_scene_id
             _resolved = resolve_registered_scene_id(_cand, repo_key)
         except Exception:
             _resolved = ""
@@ -3062,7 +3068,7 @@ def _resolve_dispatch_scene_id(repo_key: str, issue_id: str = "",
             except Exception:
                 pass
         try:
-            from src.domains.mgmt.user.db import get_default_fallback_scene, get_repo_scene
+            from src.domains.mgmt.public import get_default_fallback_scene, get_repo_scene
             _dev = get_repo_scene(repo_key) or ""
             if not _dev:
                 _dev = get_default_fallback_scene(repo_key) or ""
@@ -8211,32 +8217,38 @@ def _pick_capacity_busy_engine(params):
         runtime_id = 0
     with db_lock:
         c = _rt_db.cursor()
-        if runtime_id > 0:
+        try:
+            if runtime_id > 0:
+                rows = _capacity_runtime_rows(
+                    c, f"ar.status='online' AND ar.healthy=1 AND ar.id=?{excl}",
+                    (runtime_id,))
+                ok_rows = _filter_capacity_rows(rows)
+                row = ok_rows[0] if ok_rows else None
+                return row, row is None
+            if pool_ids:
+                ph = ",".join("?" * len(pool_ids))
+                rows = _capacity_runtime_rows(
+                    c, f"ar.status='online' AND ar.healthy=1 AND ar.id IN ({ph}){excl}",
+                    tuple(pool_ids))
+                ok_rows = _filter_capacity_rows(rows)
+                row = ok_rows[0] if ok_rows else None
+                return row, row is None
+            org = _mgmt_public_org.repo_org_id_any(repo_key)
+            org_id = int(org) if org and str(org).isdigit() else 0
+            is_personal = is_org_personal(org_id) if org_id else True
             rows = _capacity_runtime_rows(
-                c, f"ar.status='online' AND ar.healthy=1 AND ar.id=?{excl}",
-                (runtime_id,))
+                c, f"ar.status='online' AND ar.healthy=1{excl}", ())
             ok_rows = _filter_capacity_rows(rows)
-            row = ok_rows[0] if ok_rows else None
-            return row, row is None
-        if pool_ids:
-            ph = ",".join("?" * len(pool_ids))
-            rows = _capacity_runtime_rows(
-                c, f"ar.status='online' AND ar.healthy=1 AND ar.id IN ({ph}){excl}",
-                tuple(pool_ids))
-            ok_rows = _filter_capacity_rows(rows)
-            row = ok_rows[0] if ok_rows else None
-            return row, row is None
-        org = _mgmt_public_org.repo_org_id_any(repo_key)
-        org_id = int(org) if org and str(org).isdigit() else 0
-        is_personal = is_org_personal(org_id) if org_id else True
-        rows = _capacity_runtime_rows(
-            c, f"ar.status='online' AND ar.healthy=1{excl}", ())
-        ok_rows = _filter_capacity_rows(rows)
-        row = _select_online_engine_for_org(
-            ok_rows, org_id, is_personal, org_of=_capacity_row_org_id)
-        scope_row = _select_online_engine_for_org(
-            rows, org_id, is_personal, org_of=_capacity_row_org_id)
-        return row, row is None and scope_row is not None
+            row = _select_online_engine_for_org(
+                ok_rows, org_id, is_personal, org_of=_capacity_row_org_id)
+            scope_row = _select_online_engine_for_org(
+                rows, org_id, is_personal, org_of=_capacity_row_org_id)
+            return row, row is None and scope_row is not None
+        finally:
+            try:
+                c.close()
+            except Exception:
+                pass
 
 
 def _dispatch_capacity_busy_queued(qseq, repo_key, agent_type, issue_id, payload, qinfo):
@@ -8272,11 +8284,17 @@ def _dispatch_capacity_busy_queued(qseq, repo_key, agent_type, issue_id, payload
     try:
         with db_lock:
             c = _rt_db.cursor()
-            c.execute(
-                "UPDATE events SET status='running', started_at=? "
-                "WHERE seq=? AND status='queued'", (now_iso, int(qseq)))
-            claimed = c.rowcount == 1
-            _rt_db.commit()
+            try:
+                c.execute(
+                    "UPDATE events SET status='running', started_at=? "
+                    "WHERE seq=? AND status='queued'", (now_iso, int(qseq)))
+                claimed = c.rowcount == 1
+                _rt_db.commit()
+            finally:
+                try:
+                    c.close()
+                except Exception:
+                    pass
     except Exception as _ce:
         log.warning(f"Pipeline: capacity busy claim failed seq={qseq}: {_ce}")
         return False
@@ -8314,22 +8332,28 @@ def _dispatch_capacity_busy_queued(qseq, repo_key, agent_type, issue_id, payload
         from src.kernel.lock_instrument import event_lock as _capacity_event_lock
         with db_lock, _capacity_event_lock(int(qseq)):
             c = _rt_db.cursor()
-            c.execute("SELECT payload FROM events WHERE seq=? AND status='running'",
-                      (int(qseq),))
-            _cur_payload_row = c.fetchone()
-            if _cur_payload_row is not None:
+            try:
+                c.execute("SELECT payload FROM events WHERE seq=? AND status='running'",
+                          (int(qseq),))
+                _cur_payload_row = c.fetchone()
+                if _cur_payload_row is not None:
+                    try:
+                        _cleaned = json.loads(_cur_payload_row[0] or "{}")
+                    except Exception as _ce:
+                        log.debug(f"capacity busy payload parse failed seq={qseq}: {_ce}")
+                        _cleaned = dict(payload) if isinstance(payload, dict) else {}
+                    if not isinstance(_cleaned, dict):
+                        _cleaned = dict(payload) if isinstance(payload, dict) else {}
+                    _cleaned.pop("_capacity_busy", None)
+                    _cleaned.pop("_not_before", None)
+                    c.execute("UPDATE events SET payload=? WHERE seq=? AND status='running'",
+                              (json.dumps(_cleaned, ensure_ascii=False), int(qseq)))
+                    _rt_db.commit()
+            finally:
                 try:
-                    _cleaned = json.loads(_cur_payload_row[0] or "{}")
-                except Exception as _ce:
-                    log.debug(f"capacity busy payload parse failed seq={qseq}: {_ce}")
-                    _cleaned = dict(payload) if isinstance(payload, dict) else {}
-                if not isinstance(_cleaned, dict):
-                    _cleaned = dict(payload) if isinstance(payload, dict) else {}
-                _cleaned.pop("_capacity_busy", None)
-                _cleaned.pop("_not_before", None)
-                c.execute("UPDATE events SET payload=? WHERE seq=? AND status='running'",
-                          (json.dumps(_cleaned, ensure_ascii=False), int(qseq)))
-                _rt_db.commit()
+                    c.close()
+                except Exception:
+                    pass
     except Exception as _pe:
         log.warning(f"Pipeline: capacity busy payload cleanup failed seq={qseq}: {_pe}")
     log.info(f"Pipeline: capacity busy event dispatched seq={qseq} engine={engine_id}")

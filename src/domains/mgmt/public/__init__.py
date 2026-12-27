@@ -6329,6 +6329,18 @@ def skill_by_id(skill_id, *, raise_on_error: bool = False) -> dict | None:
     return _impl(skill_id, raise_on_error=raise_on_error)
 
 
+def resolve_registered_scene_id(scene_id: str, repo_key: str = "") -> str:
+    from src.domains.mgmt.pipeline_config import resolve_registered_scene_id as _impl
+
+    return _impl(scene_id, repo_key)
+
+
+def trusted_proxies() -> list[str]:
+    from src.domains.mgmt.auth.client_ip import trusted_proxies as _impl
+
+    return _impl()
+
+
 def repo_scene(repo_key: str) -> str:
     from src.domains.mgmt.user.db import get_repo_scene as _impl
 

@@ -57,7 +57,8 @@ _api() {  # _api METHOD PATH [BODY_FILE]
 echo "[grafana] $GRAFANA_URL"
 
 # 1) 可达性
-if ! GRAFANA_URL="$GRAFANA_URL" GRAFANA_AUTH="$GRAFANA_AUTH" GRAFANA_HEALTH_TIMEOUT=8 \
+if ! GRAFANA_URL="$GRAFANA_URL" GRAFANA_AUTH="$GRAFANA_AUTH" \
+    GRAFANA_HEALTH_TIMEOUT="${GRAFANA_HEALTH_TIMEOUT:-8}" \
     bash "$REPO/deploy/grafana/probe.sh" >/dev/null; then
   exit 1
 fi

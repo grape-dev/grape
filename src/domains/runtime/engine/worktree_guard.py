@@ -7,6 +7,7 @@ import math
 import os
 import re
 import shutil
+import time
 import uuid
 from dataclasses import dataclass
 
@@ -697,6 +698,13 @@ def _archive_keep_limit() -> int:
 _ARCHIVE_TOTAL_MAX_MB_DEFAULT = 3072
 _ARCHIVE_CAPACITY_RATIO = 0.05
 _ARCHIVE_ACTIVE_TASK_STATUSES = ("queued", "dispatched", "running")
+_ARCHIVE_USAGE_CACHE_TTL_SEC = 60.0
+_ARCHIVE_USAGE_CACHE_SAFE_RATIO = 0.9
+_ARCHIVE_USAGE_CACHE: dict = {}
+
+
+def _archive_entries_sig(entries: list) -> tuple:
+    return tuple((name, round(mtime, 6)) for name, _path, mtime in entries)
 
 
 def _archive_total_max_mb() -> int:
@@ -853,11 +861,25 @@ def _enforce_archive_capacity(archive_root: str, ratio: float | None = None,
     limit = min(limits)
     stats["limit_bytes"] = limit
     entries = _iter_repo_archive_issue_dirs(archive_root)
+    sig = _archive_entries_sig(entries)
+    now_m = time.monotonic()
+    cached = _ARCHIVE_USAGE_CACHE.get(archive_root)
+    fresh = bool(cached and cached.get("sig") == sig
+                 and (now_m - float(cached.get("ts") or 0))
+                 < _ARCHIVE_USAGE_CACHE_TTL_SEC)
+    if fresh:
+        cached_total = float(cached.get("total") or 0)
+        if cached_total <= limit * _ARCHIVE_USAGE_CACHE_SAFE_RATIO:
+            stats["total_bytes"] = cached_total
+            return stats
     total_bytes, inode_info, path_keys = _archive_usage_index(
         [path for _name, path, _mtime in entries])
     stats["total_bytes"] = total_bytes
     if total_bytes <= limit:
+        _ARCHIVE_USAGE_CACHE[archive_root] = {
+            "sig": sig, "ts": now_m, "total": total_bytes}
         return stats
+    _ARCHIVE_USAGE_CACHE.pop(archive_root, None)
     if active is None:
         active = _active_issue_keys(repo_key)
     ok, active_keys = active

@@ -721,7 +721,7 @@ def _valid_ip_literal(value: str) -> str:
 
 
 def _cred_trusted_proxies() -> list:
-    from src.domains.mgmt.auth.client_ip import trusted_proxies
+    from src.domains.mgmt.public import trusted_proxies
 
     return trusted_proxies()
 
