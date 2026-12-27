@@ -207,9 +207,7 @@ write_prom() { # 导出 textfile 指标（原子替换）；每轮 cycle 调用�
         for r in probe_tcp_fail probe_timeout probe_http_error probe_other; do
             for s in 0 1; do
                 n="$(wd_restart_count "$r" "$s")"
-                if [ "$n" -gt 0 ]; then
-                    echo "grape_worker_watchdog_restarts_total{unit=\"$UNIT\",reason=\"$r\",restored=\"$s\"} $n"
-                fi
+                echo "grape_worker_watchdog_restarts_total{unit=\"$UNIT\",reason=\"$r\",restored=\"$s\"} $n"
             done
         done
         echo "# HELP grape_watchdog_giveup_total Watchdog give-ups after backoff rounds exhausted (Issue #4438)"
