@@ -20,6 +20,10 @@ import re
 from typing import Generator
 
 from src.kernel.config import log
+from src.domains.runtime.engine.child_process_ownership import (
+    spawn_popen,
+    release_popen,
+)
 from src.domains.runtime.engine.session_guard import format_session_error as _format_session_error
 from src.domains.runtime.engine.resource_stack import (
     DEFAULT_OUTPUT_TAIL_LINES,
@@ -360,7 +364,7 @@ class HwcloudACPBackend:
 
         proc_env = env_policy.build_agent_env(proc_env)
 
-        proc = subprocess.Popen(
+        proc = spawn_popen(
             _acp_cmd,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             cwd=cwd, env=proc_env, bufsize=0, **_popen_kwargs
@@ -757,6 +761,7 @@ class HwcloudACPBackend:
                 pass
             if proc.poll() is None:
                 _safe_terminate(proc, f"{label}hwcloud ACP")
+            release_popen(proc)
             _res.dispose(kill_procs=False)
 
 from src.domains.runtime.agents.acp_client import (

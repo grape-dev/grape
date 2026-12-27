@@ -12,6 +12,10 @@ from typing import Generator
 log = logging.getLogger(__name__)
 
 from src.domains.runtime.agents.acp_client import _ACPSimpleClient
+from src.domains.runtime.engine.child_process_ownership import (
+    spawn_popen,
+    release_popen,
+)
 from src.domains.runtime.agents.hwcloud_acp import (
     _done_result,
     _extract_session_id,
@@ -126,7 +130,7 @@ class AishellDshACPBackend:
 
         proc_env = env_policy.build_agent_env(proc_env)
 
-        proc = subprocess.Popen(
+        proc = spawn_popen(
             [agent_cmd, "acp"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             cwd=cwd or ".", env=proc_env, bufsize=0, **_popen_kwargs,
@@ -497,6 +501,7 @@ class AishellDshACPBackend:
                 pass
             if proc.poll() is None:
                 _safe_terminate(proc, f"{label}aishell-dsh ACP")
+            release_popen(proc)
             _res.dispose(kill_procs=False)
 
 

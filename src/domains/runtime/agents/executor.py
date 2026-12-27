@@ -32,6 +32,11 @@ from .mock_acp import MockACPBackend
 from .codearts_acp import CodeArtsACPBackend
 from .sandbox import env_policy
 from ..engine.task_env_file import ENV_FILE_GLOB, ENV_FILE_PREFIX, ENV_FILE_VAR, split_task_env
+from ..engine.child_process_ownership import (
+    register_popen,
+    release_popen,
+    spawn_popen,
+)
 
 _bwrap_fail_notified = False
 _SESSION_AUTH_FILE_GLOB = ".grape-sess-*.tok"
@@ -303,6 +308,7 @@ def _record_spawn_session(proc) -> None:
 
 
 def _track_proc(proc: subprocess.Popen, backend: str = "", cwd: str = ""):
+    register_popen(proc)
     with _active_procs_lock:
         proc._grape_backend = backend
         proc._grape_cwd = os.path.normcase(os.path.realpath(cwd)) if cwd else ""
@@ -321,6 +327,7 @@ def _untrack_proc(proc: subprocess.Popen):
     if procs is not None:
         procs.discard(proc)
     _close_proc_pipes(proc)
+    release_popen(proc)
 
 
 def _reap_and_close_proc(proc, label: str = "", grace_seconds: float | None = None) -> bool:
@@ -354,6 +361,7 @@ def _close_exec_scope(prev_scope):
             pass
         with _active_procs_lock:
             _active_procs.discard(proc)
+        release_popen(proc)
     for t in list(reader_threads or ()):
         try:
             if t.is_alive():
@@ -407,6 +415,7 @@ def terminate_active_agents(grace_seconds: int = 5):
         except Exception:
             pass
         _close_proc_pipes(proc)
+        release_popen(proc)
     if procs:
         log.info(f"terminate_active_agents: terminated {len(procs)} running agent subprocess(es)")
     try:
@@ -3268,7 +3277,7 @@ def _run_once_start(ctx):
 
     ctx._proc_env = env_policy.build_agent_env(ctx._serve_env)
 
-    ctx.proc = subprocess.Popen(
+    ctx.proc = spawn_popen(
         ctx._cmd,
         stdin=ctx.stdin_pipe, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         cwd=ctx.cwd, env=ctx._proc_env, bufsize=0, **ctx._popen_kwargs

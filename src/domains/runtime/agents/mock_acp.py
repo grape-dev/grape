@@ -9,6 +9,10 @@ from pathlib import Path
 from typing import Generator
 
 from src.domains.runtime.agents.acp_client import _ACPSimpleClient
+from src.domains.runtime.engine.child_process_ownership import (
+    spawn_popen,
+    release_popen,
+)
 
 from .sandbox import env_policy
 
@@ -43,7 +47,7 @@ class MockACPBackend:
         proc_env = {k: v for k, v in (env or {}).items() if k not in ("stdin",)}
         proc_env = env_policy.build_agent_env(proc_env)
 
-        proc = subprocess.Popen(
+        proc = spawn_popen(
             [sys.executable, script],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, cwd=cwd or None,
@@ -123,3 +127,4 @@ class MockACPBackend:
                 proc.wait(timeout=5)
             except Exception:
                 pass
+            release_popen(proc)

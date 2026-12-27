@@ -9,6 +9,10 @@ import threading
 from typing import Generator
 
 from src.domains.runtime.agents.acp_client import _ACPSimpleClient
+from src.domains.runtime.engine.child_process_ownership import (
+    spawn_popen,
+    release_popen,
+)
 
 from .sandbox import env_policy
 
@@ -153,7 +157,7 @@ def _probe_codearts_acp(cli_path: str) -> dict:
     start = _time.time()
     proc = None
     try:
-        proc = subprocess.Popen(
+        proc = spawn_popen(
             [cli_path, "acp"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=env, bufsize=0, **_kw,
@@ -231,6 +235,7 @@ def _probe_codearts_acp(cli_path: str) -> dict:
                 proc.wait(timeout=_PROC_KILL_WAIT)
             except Exception:
                 pass
+            release_popen(proc)
 
 
 class CodeArtsACPBackend:
@@ -321,7 +326,7 @@ class CodeArtsACPBackend:
 
         proc_env = env_policy.build_agent_env(proc_env)
 
-        proc = subprocess.Popen(
+        proc = spawn_popen(
             [agent_cmd, "acp"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             cwd=cwd or ".", env=proc_env, bufsize=0, **_popen_kwargs,
@@ -519,3 +524,4 @@ class CodeArtsACPBackend:
                 _untrack_proc(proc)
             except Exception:
                 pass
+            release_popen(proc)

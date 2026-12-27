@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import sqlite3
+import sys
 import threading
 from datetime import datetime, timedelta, timezone
 
@@ -248,6 +249,198 @@ def test_worker_loop_does_not_reap_popen_managed_child(monkeypatch):
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def test_orphan_zombie_reaper_only_waits_unowned_direct_child_zombies(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    from types import SimpleNamespace
+
+    from src.domains.runtime.engine import child_process_ownership as own
+
+    proc_root = tmp_path / "proc"
+    my_pid = 424242
+    states = {
+        101: ("Z", my_pid, 1000),
+        102: ("Z", my_pid + 1, 1000),
+        103: ("S", my_pid, 1000),
+        104: ("Z", my_pid, 1000),
+        105: ("Z", my_pid, 2000),
+        106: ("Z", my_pid, 1000),
+        107: ("Z", my_pid, 1000),
+    }
+    for pid, (state, ppid, _uid) in states.items():
+        d = proc_root / str(pid)
+        d.mkdir(parents=True)
+        (d / "stat").write_text(
+            f"{pid} (worker char) {state} {ppid} 1 1 1 0 -1 0 0 0 0 0 0 0 0",
+            encoding="utf-8",
+        )
+
+    class _ManagedProc:
+        def __init__(self, pid):
+            self.pid = pid
+            self.returncode = None
+
+        def poll(self):
+            return self.returncode
+
+    class _LivePopen(subprocess.Popen):
+        def __init__(self, pid):
+            self.pid = pid
+            self.returncode = None
+            self._child_created = False
+
+    tracked = _ManagedProc(104)
+    stale = _ManagedProc(107)
+    stale.returncode = 0
+    live_popen = _LivePopen(106)
+    own.register_popen(tracked)
+    own.register_popen(stale)
+
+    real_stat = os.stat
+
+    def _stat(path):
+        base = os.path.basename(os.fspath(path))
+        real = real_stat(path)
+        if base.isdigit() and int(base) in states:
+            return SimpleNamespace(st_uid=states[int(base)][2], st_mode=real.st_mode)
+        return real
+
+    waits = []
+
+    def _waitpid(pid, flags):
+        waits.append((pid, flags))
+        if pid == -1:
+            raise AssertionError("reaper must wait for a specific pid")
+        return pid, 0
+
+    monkeypatch.setattr(own.os, "name", "posix")
+    monkeypatch.setattr(own.os, "WNOHANG", 1, raising=False)
+    monkeypatch.setattr(own.os, "waitpid", _waitpid)
+    monkeypatch.setattr(own.os, "getpid", lambda: my_pid)
+    monkeypatch.setattr(own.os, "getuid", lambda: 1000, raising=False)
+    monkeypatch.setattr(own.os, "stat", _stat)
+    try:
+        assert own.reap_orphan_zombies(str(proc_root)) == 2
+        assert {pid for pid, _flags in waits} == {101, 107}
+        assert all(flags == 1 for _pid, flags in waits)
+        assert 104 in own.owned_pids()
+        assert 107 not in own.owned_pids()
+        assert own._live_popen_owns(106)
+    finally:
+        tracked.returncode = 7
+        own.release_popen(tracked)
+        live_popen.returncode = 0
+
+
+def test_orphan_zombie_reaper_noops_without_posix_or_proc(tmp_path, monkeypatch):
+    from src.domains.runtime.engine import child_process_ownership as own
+
+    calls = []
+
+    def _waitpid(*args):
+        calls.append(args)
+        return 0, 0
+
+    monkeypatch.setattr(own.os, "name", "nt")
+    monkeypatch.setattr(own.os, "waitpid", _waitpid)
+    assert own.reap_orphan_zombies() == 0
+    monkeypatch.setattr(own.os, "name", "posix")
+    monkeypatch.setattr(own.os, "WNOHANG", 1, raising=False)
+    assert own.reap_orphan_zombies(str(tmp_path / "missing")) == 0
+    assert calls == []
+
+
+def test_popen_ownership_release_waits_for_reaped_leader():
+    from src.domains.runtime.engine import child_process_ownership as own
+
+    class _Proc:
+        def __init__(self, pid):
+            self.pid = pid
+            self.returncode = None
+
+        def poll(self):
+            return self.returncode
+
+    first = _Proc(987654)
+    own.register_popen(first)
+    assert first.pid in own.owned_pids()
+    own.release_popen(first)
+    assert first.pid in own.owned_pids()
+    second = _Proc(987654)
+    own.register_popen(second)
+    first.returncode = 1
+    own.release_popen(first)
+    assert second.pid in own.owned_pids()
+    second.returncode = 0
+    own.release_popen(second)
+    assert second.pid not in own.owned_pids()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux procfs zombie semantics")
+def test_orphan_zombie_reaper_reaps_fork_child_and_preserves_popen_status():
+    import os
+    import subprocess
+    import time
+
+    from src.domains.runtime.engine import agent as ag
+    from src.domains.runtime.engine import child_process_ownership as own
+
+    def _state(pid):
+        try:
+            with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
+                return f.read().rsplit(") ", 1)[-1].split()[0]
+        except OSError:
+            return ""
+
+    def _wait_zombie(pid):
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if _state(pid) == "Z":
+                return True
+            time.sleep(0.01)
+        return False
+
+    fork_pid = os.fork()
+    if fork_pid == 0:
+        os._exit(0)
+    tracked = own.spawn_popen([sys.executable, "-c", "import sys; sys.exit(7)"])
+    raw = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(9)"])
+    try:
+        assert _wait_zombie(fork_pid)
+        assert _wait_zombie(tracked.pid)
+        assert _wait_zombie(raw.pid)
+        assert ag._reap_defunct_children() >= 1
+        assert tracked.pid in own.owned_pids()
+        assert _state(tracked.pid) == "Z"
+        assert _state(raw.pid) == "Z"
+        with pytest.raises(ChildProcessError):
+            os.waitpid(fork_pid, os.WNOHANG)
+        fork_pid = None
+        assert tracked.wait(timeout=5) == 7
+        assert raw.wait(timeout=5) == 9
+        own.release_popen(tracked)
+        assert tracked.pid not in own.owned_pids()
+    finally:
+        if fork_pid is not None:
+            try:
+                os.waitpid(fork_pid, os.WNOHANG)
+            except ChildProcessError:
+                pass
+        if tracked.poll() is None:
+            tracked.kill()
+        try:
+            tracked.wait(timeout=5)
+        except Exception:
+            pass
+        own.release_popen(tracked)
+        if raw.poll() is None:
+            raw.kill()
+        try:
+            raw.wait(timeout=5)
+        except Exception:
+            pass
 
 
 def test_heartbeat_reports_and_corrects_overprovision(monkeypatch):

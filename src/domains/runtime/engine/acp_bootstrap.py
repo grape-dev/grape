@@ -7,6 +7,10 @@ import subprocess
 import threading
 
 from src.kernel.config import log
+from src.domains.runtime.engine.child_process_ownership import (
+    spawn_popen,
+    release_popen,
+)
 
 ACP_CHECK_TIMEOUT_DEFAULT = 20
 
@@ -73,9 +77,9 @@ def _is_jsonrpc_response(line: str) -> bool:
 def _acp_probe_detailed(cli: str, timeout: float | None = None) -> dict:
     out = {"healthy": False, "status": ACP_FAIL, "reason": ACP_FAIL, "error": ""}
     try:
-        proc = subprocess.Popen([cli, "acp"], stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True)
+        proc = spawn_popen([cli, "acp"], stdin=subprocess.PIPE,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           text=True)
     except OSError as e:
         err = f"{type(e).__name__}: {e}"[:300]
         if _is_spawn_failure(e):
@@ -102,6 +106,7 @@ def _acp_probe_detailed(cli: str, timeout: float | None = None) -> dict:
                     s.close()
             except Exception:
                 pass
+        release_popen(proc)
 
     try:
         try:

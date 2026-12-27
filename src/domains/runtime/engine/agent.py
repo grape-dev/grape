@@ -168,6 +168,10 @@ import time as _time_mod
 import threading as _threading
 import subprocess as _subprocess
 import datetime as _datetime
+from src.domains.runtime.engine.child_process_ownership import (
+    spawn_popen as _spawn_popen,
+    release_popen as _release_popen,
+)
 
 
 _ACP_PROBE_TIMEOUT = 30
@@ -844,7 +848,7 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
     _probe_cwd_is_temp = False
     _session_step = "session/new"
     try:
-        proc = _subprocess.Popen(
+        proc = _spawn_popen(
             [agent_cmd, "acp"],
             stdin=_subprocess.PIPE,
             stdout=_subprocess.PIPE,
@@ -1045,6 +1049,7 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
         if proc:
             _terminate_proc_tree(proc, grace=5.0)
             _close_proc_pipes(proc)
+            _release_popen(proc)
         if _probe_cwd_is_temp and _probe_cwd:
             try:
                 _shutil.rmtree(_probe_cwd, ignore_errors=True)
@@ -1065,7 +1070,7 @@ def _probe_hwcloud_acp(cli_path: str, deadline=None) -> dict:
     start = _time_mod.time()
     proc = None
     try:
-        proc = _subprocess.Popen(
+        proc = _spawn_popen(
             [agent_cmd, "serve", "--acp"],
             stdin=_subprocess.PIPE,
             stdout=_subprocess.PIPE,
@@ -1192,6 +1197,7 @@ def _probe_hwcloud_acp(cli_path: str, deadline=None) -> dict:
         if proc:
             _terminate_proc_tree(proc, grace=5.0)
             _close_proc_pipes(proc)
+            _release_popen(proc)
 
 
 
@@ -1211,7 +1217,7 @@ def _probe_aishell_dsh_acp(cli_path: str, deadline=None) -> dict:
     start = _time_mod.time()
     proc = None
     try:
-        proc = _subprocess.Popen(
+        proc = _spawn_popen(
             [agent_cmd, "acp"],
             stdin=_subprocess.PIPE,
             stdout=_subprocess.PIPE,
@@ -1363,6 +1369,7 @@ def _probe_aishell_dsh_acp(cli_path: str, deadline=None) -> dict:
         if proc is not None:
             _terminate_proc_tree(proc, grace=5.0)
             _close_proc_pipes(proc)
+            _release_popen(proc)
 
 
 def _attach_backend_capability(result: dict, engine_name: str) -> dict:
@@ -2043,6 +2050,14 @@ def _derive_max_concurrent() -> int:
 def _shard_max_concurrent(per_engine_quota: int, engine_count: int) -> int:
     from src.domains.runtime.engine.concurrency import shard_max_concurrent
     return shard_max_concurrent(per_engine_quota, engine_count)
+
+
+def _reap_defunct_children() -> int:
+    from src.domains.runtime.engine.child_process_ownership import reap_orphan_zombies
+    reaped = reap_orphan_zombies()
+    if reaped:
+        log.info(f"defunct reap: {reaped} orphan child process(es) reaped")
+    return reaped
 
 
 def _collect_worker_metrics() -> dict:
@@ -5728,6 +5743,10 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
     VERSION_CHECK_INTERVAL = float(os.environ.get("RUNTIME_VERSION_CHECK_INTERVAL", "3600"))
 
     while True:
+        try:
+            _reap_defunct_children()
+        except Exception as _re:
+            log.debug(f"defunct reap in poll loop failed: {_re}")
         now = asyncio.get_running_loop().time()
         if now - _workspace_patrol_last >= _workspace_patrol_interval():
             _workspace_patrol_last = now

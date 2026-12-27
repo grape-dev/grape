@@ -22,6 +22,10 @@ from typing import Generator
 import shlex
 import select as _select_mod
 from typing import Generator, Protocol, Callable
+from src.domains.runtime.engine.child_process_ownership import (
+    spawn_popen,
+    release_popen,
+)
 from src.kernel.config import log
 from src.domains.runtime.engine.session_guard import format_session_error as _format_session_error
 from src.domains.runtime.engine.transient_retry import (
@@ -217,7 +221,7 @@ class HermesACPBackend:
 
         proc_env = env_policy.build_agent_env(proc_env)
 
-        proc = subprocess.Popen(
+        proc = spawn_popen(
             _acp_cmd,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             cwd=cwd, env=proc_env, bufsize=0, **_popen_kwargs
@@ -709,6 +713,7 @@ class HermesACPBackend:
                 pass
             if proc.poll() is None:
                 _safe_terminate(proc, f"{label}hermes ACP")
+            release_popen(proc)
             _res.dispose(kill_procs=False, keep_overlays=True)
             try:
                 if _locked:
