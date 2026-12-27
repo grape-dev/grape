@@ -3477,6 +3477,13 @@ _ANY_QUERIES: dict[str, str] = {
     'active_sandbox_credentials_by_owner':
         "SELECT id FROM runtime_credentials WHERE owner_name=? AND cred_type='sandbox' "
         "AND platform=? AND status='active'",
+    'active_sandbox_credentials_personal':
+        "SELECT id FROM runtime_credentials WHERE owner_name=? AND cred_type='sandbox' "
+        "AND platform=? AND status='active' AND COALESCE(scope,'') IN ('user','') "
+        "ORDER BY id DESC",
+    'active_sandbox_credentials_repo':
+        "SELECT id FROM runtime_credentials WHERE owner_name=? AND cred_type='sandbox' "
+        "AND platform=? AND status='active' AND scope='repo' ORDER BY id DESC",
     'runtime_credential_owner_by_id':
         "SELECT owner_name FROM runtime_credentials WHERE id=?",
     'runtime_credential_id_by_uid':
@@ -3577,6 +3584,8 @@ _ANY_QUERIES: dict[str, str] = {
     'issue_processing_by_number': (
         "UPDATE issue SET status='processing' WHERE repo_key=? AND issue_number=? AND user_id=? "
         "AND status='active'"),
+    'issue_clear_conversation_ref': (
+        "UPDATE issue SET conversation_id='' WHERE conversation_id=?"),
     'agent_type_enable': 'SELECT enable FROM agent_type WHERE agent_type=?',
     'devops_agent_session_row': 'SELECT id, runtime_session_id, status, last_active_at, enable, engine_uid FROM devops_agent_session WHERE repo_key=? AND agent_type=?',
     'devops_agent_session_row_legacy': 'SELECT id, runtime_session_id, status, last_active_at, enable FROM devops_agent_session WHERE repo_key=? AND agent_type=?',
@@ -3889,6 +3898,10 @@ _ANY_QUERIES: dict[str, str] = {
         "result, summary FROM events "
         "WHERE repo_key=? AND issue_id=? AND event_type='a2a_event' "
         "AND agent_type=? ORDER BY seq DESC LIMIT 20"),
+    "a2a_previous_event_row": (
+        "SELECT seq, payload FROM events "
+        "WHERE repo_key=? AND issue_id=? AND event_type='a2a_event' "
+        "AND agent_type=? AND seq<? ORDER BY seq DESC LIMIT 1"),
     "a2a_storm_event_times": (
         "SELECT created_at FROM events WHERE repo_key=? AND issue_id=? "
         "AND event_type='a2a_event' AND agent_type=? ORDER BY seq DESC LIMIT 50"),
