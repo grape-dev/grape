@@ -236,6 +236,7 @@ class AuditStore(_BaseStore):
         if self._table_cols is not None:
             return self._table_cols
         cols: set[str] = set()
+        failure: Exception | None = None
         try:
             cur = self._conn.cursor()
             try:
@@ -245,11 +246,21 @@ class AuditStore(_BaseStore):
                     cols = {c for c in _table_columns(cur, TABLE) if c}
             finally:
                 cur.close()
-        except Exception:
+        except Exception as exc:
+            failure = exc
             cols = set()
         if cols:
             self._table_cols = cols
-        return cols
+            return cols
+        err = failure or RuntimeError("audit_logs returned no columns")
+        _inc("errors", {"phase": "audit_columns_probe"})
+        log.warning(f"audit_logs column probe failed, writes fail-closed: {err}")
+        if self._on_error:
+            try:
+                self._on_error("audit_columns_probe_failed", err)
+            except Exception:
+                pass
+        return set()
 
     def _v2_ready(self) -> bool:
         available = self._available_columns()
@@ -300,8 +311,9 @@ class AuditStore(_BaseStore):
                     _observe("duration", time.perf_counter() - started, {"phase": "store_write"})
                     return True
                 for attempt in range(WRITE_RETRIES):
-                    row = self._rechain(prepared)
+                    row = prepared
                     try:
+                        row = self._rechain(prepared)
                         self._insert(row)
                         self._written += 1
                         _inc("write", {"result": "ok"})
@@ -400,7 +412,10 @@ class AuditStore(_BaseStore):
 
     def _rechain(self, row: dict[str, Any]) -> dict[str, Any]:
         row = dict(row)
-        version = HASH_VERSION if self._v2_ready() else 1
+        available = self._available_columns()
+        if not available:
+            raise RuntimeError("audit_logs columns unavailable")
+        version = HASH_VERSION if set(_V2_COLUMNS).issubset(available) else 1
         row["seq"] = self._seq + 1
         row["hash_version"] = version
         row["prev_hash"] = self._last_hash
@@ -409,7 +424,9 @@ class AuditStore(_BaseStore):
 
     def _insert(self, row: dict[str, Any], *, commit: bool = True) -> None:
         available = self._available_columns()
-        allowed = available or _LEGACY_COLUMNS
+        if not available:
+            raise RuntimeError("audit_logs columns unavailable")
+        allowed = available
         cols = [c for c in row if c in allowed]
         placeholders = ",".join("?" for _ in cols)
         sql = (f"INSERT INTO {TABLE} ({','.join(cols)}) VALUES ({placeholders})")
