@@ -631,6 +631,12 @@ def get_scenes_for_repos(repo_keys: list[str], *, minimal: bool = False) -> dict
 
 
 def get_scene_options_for_repos(repo_keys: list[str], q: str = "") -> list[dict]:
+    """仓库关联场景的全量去重选项（issue 列表场景筛选取值域）。
+
+    取值域必须与 issue 行分页解耦：按仓库键候选集（含跨平台/别名副本）批量取场景，
+    同一 ``scene_id`` 只保留首份副本，否则分页窗口决定了下拉能看见哪些场景。
+    ``q`` 按展示名/名称/描述做不区分大小写的子串过滤；不分页、不截断。
+    """
     ordered = [str(k or "").strip() for k in (repo_keys or []) if str(k or "").strip()]
     if not ordered:
         return []

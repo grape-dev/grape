@@ -8,6 +8,10 @@ ZH = re.compile(r"['\"]([^'\"]*[\u4e00-\u9fff][^'\"]*)['\"]")
 SURFACES = ("views", "pages", "components", "lib")
 SOURCE_SUFFIXES = (".vue", ".js")
 
+# 2026-11-13 迁移后快照（只减不增）
+# 现状重刷（2026-12-15，目标基线 weekly-mys@605100679e）：EventView 132→139 /
+# IssuesView 180→220 / SceneMarket 82→101 为基线带入的存量（#6832 本批未新增中文
+# 字面量，仅补筛选文案的 zh/en 语言包键），按「现状重刷、此后只减不增」如实入账。
 FROZEN = {
     "views/AccountView.vue": 128,
     "views/AdminGlobalWorkersTabs.vue": 1,

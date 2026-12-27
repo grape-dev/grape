@@ -68,6 +68,9 @@ check('场景搜索框常显（无条数阈值）', function () {
   assert.ok(!/const SCENE_SEARCH_MIN/.test(VIEW), '不应再有条数阈值常量');
   assert.ok(/v-model="sceneQuery"/.test(VIEW), '搜索输入应随弹层常显');
   assert.ok(!/v-if="sceneOptions\.length > SCENE_SEARCH_MIN"/.test(VIEW), '搜索框不应受阈值控制');
+check('选项超量时提供搜索输入', function () {
+  assert.ok(/SCENE_SEARCH_MIN = 20/.test(VIEW), '搜索阈值应为 20');
+  assert.ok(/v-if="sceneOptions\.length > SCENE_SEARCH_MIN"/.test(VIEW), '超阈值应渲染搜索框');
   assert.ok(/sceneOptionRows/.test(VIEW), '搜索应按选项名过滤');
 });
 

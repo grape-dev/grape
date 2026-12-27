@@ -8,6 +8,8 @@ MIN_SHA_LEN = 7
 
 SNAPSHOT_FIELD = "target_base_sha"
 SNAPSHOT_REF_FIELD = "target_base_ref"
+ARTICLE_TARGET_BRANCH_ENV = "ARTICLE_TARGET_BRANCH"
+TARGET_BASE_REF_ENV = "GRAPE_TARGET_BASE_REF"
 SNAPSHOT_SOURCE_FIELD = "target_base_sha_source"
 SNAPSHOT_PR_FIELD = "target_base_sha_pr"
 SNAPSHOT_AT_FIELD = "target_base_sha_at"
@@ -174,7 +176,68 @@ def target_base_ref_from_payload(payload) -> str:
     return ""
 
 
+def inject_article_target_branch_env(env_extra: dict, base_ref: str = "") -> None:
+    """Issue #7637：以与 GRAPE_TARGET_BASE_REF 同源的值补齐 ARTICLE_TARGET_BRANCH。
+
+    sre 归档合并门只读 ARTICLE_TARGET_BRANCH；派发卡片提供 target_base_ref 时，
+    任务 env 必须同时拿到该分支，缺失才补齐，未提供目标分支或不覆盖已有显式值。
+    """
+    if not isinstance(env_extra, dict):
+        return
+    ref = str(base_ref or "").strip()
+    if not ref:
+        return
+    if not str(env_extra.get(ARTICLE_TARGET_BRANCH_ENV) or "").strip():
+        env_extra[ARTICLE_TARGET_BRANCH_ENV] = ref
+
+
+HEAD_PAYLOAD_FIELDS = (
+    "delivery_sha", "_review_head_sha", "review_head_sha", "head_sha",
+    "_qa_verdict_head_sha", "reviewed_head_sha", "_reviewed_head_sha",
+)
+
+
+def observed_head_sha_from_payload(payload) -> str:
+    """事件实际读取的 PR head sha（Issue #7640 的 ``observed_head_sha``）。
+
+    同一事件可能由不同派发分支写入不同键（qa 复审 ``_review_head_sha``、
+    coding remediation ``_qa_verdict_head_sha``、webhook 原始 PR 对象等），按
+    ``HEAD_PAYLOAD_FIELDS`` → 派发注入的 ``GRAPE_REVIEW_HEAD_SHA`` → PR/MR 对象
+    head 的顺序取值；缺失或非 sha 返回空串，调用方按未知处理，绝不伪造。
+    """
+    if isinstance(payload, str):
+        import json
+
+        try:
+            payload = json.loads(payload)
+        except Exception:
+            return ""
+    if not isinstance(payload, dict):
+        return ""
+    for key in HEAD_PAYLOAD_FIELDS:
+        val = str(payload.get(key) or "").strip().lower()
+        if len(val) >= MIN_SHA_LEN:
+            return val
+    env_extra = payload.get("_env_extra")
+    if isinstance(env_extra, dict):
+        val = str(env_extra.get("GRAPE_REVIEW_HEAD_SHA") or "").strip().lower()
+        if len(val) >= MIN_SHA_LEN:
+            return val
+    pr_obj = payload.get("pull_request") or payload.get("merge_request") or {}
+    if isinstance(pr_obj, dict):
+        head = pr_obj.get("head") if isinstance(pr_obj.get("head"), dict) else {}
+        val = str(head.get("sha") or pr_obj.get("sha") or "").strip().lower()
+        if len(val) >= MIN_SHA_LEN:
+            return val
+    return ""
+
+
 def non_ff_basis(payload) -> str:
+    """下游 non_ff/conflict 判定应使用的 base：卡片快照优先，无快照才退回空串。
+
+    显式不回落实时 tip：实时 tip 是 #5514 反复失效的根因；调用方拿到空串时应
+    走 unresolved 告警，而不是偷偷改基准。
+    """
     return target_base_sha_from_payload(payload)
 
 

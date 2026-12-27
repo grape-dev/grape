@@ -5,6 +5,7 @@ import binascii
 import json
 import logging
 import math
+import threading
 import time
 import uuid
 from typing import Optional
@@ -105,7 +106,14 @@ class DbContextStore:
                  search_candidate_floor: int = 64,
                  expand_candidate_multiplier: int = 8,
                  expand_candidate_floor: int = 32,
-                 sql_chunk_size: int = 200) -> None:
+                 sql_chunk_size: int = 200,
+                 search_stats_cache_ttl: float = 60.0,
+                 search_stats_cache_max: int = 256,
+                 access_flush_threshold: int = 64,
+                 access_flush_interval: float = 5.0,
+                 access_buffer_max: int = 4096,
+                 redaction_cache_ttl: float = 5.0,
+                 redaction_cache_max: int = 256) -> None:
         if db is None or lock is None:
             db, lock = db_pair("mgmt")
         self.db = db
@@ -118,9 +126,63 @@ class DbContextStore:
         self.expand_candidate_multiplier = max(1, int(expand_candidate_multiplier))
         self.expand_candidate_floor = max(1, int(expand_candidate_floor))
         self.sql_chunk_size = max(1, int(sql_chunk_size))
+        self.search_stats_cache_ttl = max(0.0, float(search_stats_cache_ttl))
+        self.search_stats_cache_max = max(1, int(search_stats_cache_max))
+        self._search_stats: dict[tuple[str, int], tuple[float, SearchStatsCache]] = {}
+        self._search_stats_lock = threading.Lock()
+        self.access_flush_threshold = max(1, int(access_flush_threshold))
+        self.access_flush_interval = max(0.0, float(access_flush_interval))
+        self.access_buffer_max = max(self.access_flush_threshold, int(access_buffer_max))
+        self._access_buffer: list[tuple] = []
+        self._access_buffer_since = time.monotonic()
+        self._access_buffer_lock = threading.Lock()
+        self._access_timer: threading.Timer | None = None
+        self.redaction_cache_ttl = max(0.0, float(redaction_cache_ttl))
+        self.redaction_cache_max = max(1, int(redaction_cache_max))
+        self._redaction_cache: dict[str, tuple[float, set[str]]] = {}
+        self._redaction_cache_lock = threading.Lock()
 
     def _cursor(self):
         return self.db.cursor()
+
+    def _search_stats_entry(self, scope: str, version: int) -> SearchStatsCache | None:
+        if self.search_stats_cache_ttl <= 0:
+            return None
+        key = (scope, version)
+        now = time.monotonic()
+        with self._search_stats_lock:
+            entry = self._search_stats.get(key)
+            if entry is None:
+                return None
+            expires, cache = entry
+            if expires <= now:
+                self._search_stats.pop(key, None)
+                return None
+            return cache
+
+    def _store_search_stats(self, scope: str, version: int, cache: SearchStatsCache) -> None:
+        if self.search_stats_cache_ttl <= 0:
+            return
+        key = (scope, version)
+        now = time.monotonic()
+        with self._search_stats_lock:
+            if key not in self._search_stats and len(self._search_stats) >= self.search_stats_cache_max:
+                oldest = min(self._search_stats, key=lambda k: self._search_stats[k][0])
+                self._search_stats.pop(oldest, None)
+            self._search_stats[key] = (now + self.search_stats_cache_ttl, cache)
+
+    def _invalidate_search_stats(self, scope: str = "", version: int | None = None) -> None:
+        if self.search_stats_cache_ttl <= 0:
+            return
+        with self._search_stats_lock:
+            if not scope:
+                self._search_stats.clear()
+                return
+            if version is None:
+                for key in [k for k in self._search_stats if k[0] == scope]:
+                    self._search_stats.pop(key, None)
+                return
+            self._search_stats.pop((scope, version), None)
 
     def ensure_scope(self, scope: str, ceiling: Visibility) -> ScopeState:
         now = _now()
@@ -177,17 +239,59 @@ class DbContextStore:
             c.close()
 
     def set_ceiling(self, scope: str, ceiling: Visibility) -> bool:
+        return self.set_ceiling_checked(scope, ceiling) == "ok"
+
+    def set_ceiling_checked(self, scope: str, ceiling: Visibility) -> str:
         now = _now()
         with self.lock:
             c = self._cursor()
             try:
                 c.execute(
-                    "UPDATE t_context_scope SET ceiling=?, updated_at=? WHERE scope=?",
-                    (ceiling.value, now, scope),
+                    "SELECT current_version, ceiling FROM t_context_scope WHERE scope=?",
+                    (scope,),
                 )
-                changed = int(getattr(c, "rowcount", 0) or 0) > 0
-                self.db.commit()
-                return changed
+                row = c.fetchone()
+                if not row:
+                    self.db.rollback()
+                    return "missing"
+                current = int(row[0]) if row[0] is not None else None
+                previous = str(row[1] or "")
+                disallowed = [
+                    visibility.value
+                    for visibility in Visibility
+                    if VISIBILITY_ORDER[visibility] > VISIBILITY_ORDER[ceiling]
+                ]
+                if current is not None and disallowed:
+                    marks = ",".join("?" for _ in disallowed)
+                    c.execute(
+                        "SELECT 1 FROM t_context_artifact "
+                        f"WHERE scope=? AND version=? AND visibility IN ({marks}) LIMIT 1",
+                        (scope, current, *disallowed),
+                    )
+                    if c.fetchone() is not None:
+                        self.db.rollback()
+                        return "invalid"
+                lexpected = -1 if current is None else current
+                c.execute(
+                    "UPDATE t_context_scope SET ceiling=?, updated_at=? "
+                    "WHERE scope=? AND COALESCE(current_version,-1)=? AND ceiling=?",
+                    (ceiling.value, now, scope, lexpected, previous),
+                )
+                if int(getattr(c, "rowcount", 0) or 0) == 1:
+                    self.db.commit()
+                    return "ok"
+                c.execute(
+                    "SELECT current_version, ceiling FROM t_context_scope WHERE scope=?",
+                    (scope,),
+                )
+                latest = c.fetchone()
+                self.db.rollback()
+                if not latest:
+                    return "missing"
+                latest_current = int(latest[0]) if latest[0] is not None else None
+                if latest_current == current and str(latest[1] or "") == ceiling.value:
+                    return "ok"
+                return "conflict"
             finally:
                 c.close()
 
@@ -342,29 +446,91 @@ class DbContextStore:
         finally:
             c.close()
 
-    def search_artifacts(self, scope: str, version: int, query: str, limit: int) -> list[Artifact]:
+    def get_artifact_read_state(
+        self, scope: str, version: int, unit_key: str, role: str
+    ) -> Optional[tuple[Artifact, Visibility, bool]]:
+        c = self._cursor()
+        try:
+            c.execute(
+                "SELECT a.unit_key, a.role, a.visibility, a.status, a.content_hash, "
+                "v.ceiling, s.ceiling, "
+                "(SELECT r.action FROM t_context_redaction r "
+                "WHERE r.scope=a.scope AND r.content_hash=a.content_hash "
+                "ORDER BY r.created_at DESC, r.id DESC LIMIT 1) "
+                "FROM t_context_artifact a "
+                "JOIN t_context_version v ON v.scope=a.scope AND v.version=a.version "
+                "LEFT JOIN t_context_scope s ON s.scope=a.scope "
+                "WHERE a.scope=? AND a.version=? AND a.unit_key=? AND a.role=?",
+                (scope, version, unit_key, role),
+            )
+            row = c.fetchone()
+            if not row:
+                return None
+            artifact = self._artifact_from_row(row)
+            values = [Visibility(str(row[5]))]
+            if row[6] is not None:
+                values.append(Visibility(str(row[6])))
+            ceiling = min(values, key=lambda v: VISIBILITY_ORDER[v])
+            redacted = str(row[7] or "") == RedactionAction.REDACT.value
+            return artifact, ceiling, redacted
+        finally:
+            c.close()
+
+    @staticmethod
+    def _search_filters(
+        *, visibilities=None, exclude_hashes=None,
+    ) -> tuple[str, list]:
+        clauses: list = []
+        values: list = []
+        if visibilities is not None:
+            allowed = sorted({Visibility(v).value for v in visibilities},
+                             key=lambda v: VISIBILITY_ORDER[Visibility(v)])
+            if allowed:
+                marks = ",".join("?" for _ in allowed)
+                clauses.append(f"a.visibility IN ({marks})")
+                values.extend(allowed)
+            else:
+                clauses.append("1=0")
+        excluded = sorted({str(h) for h in (exclude_hashes or []) if h})
+        if excluded:
+            marks = ",".join("?" for _ in excluded)
+            clauses.append(f"a.content_hash NOT IN ({marks})")
+            values.extend(excluded)
+        if not clauses:
+            return "", []
+        return " AND " + " AND ".join(clauses), values
+
+    def search_artifacts(
+        self, scope: str, version: int, query: str, limit: int,
+        *, visibilities=None, exclude_hashes=None,
+    ) -> list[Artifact]:
         limit = int(limit)
         if limit <= 0:
             return []
         c = self._cursor()
         try:
             q = str(query or "").strip()
-            if not q:
+            filter_sql, filter_values = self._search_filters(
+                visibilities=visibilities, exclude_hashes=exclude_hashes)
+            if q:
+                escaped = _escape_like(q)
+                prefix = f"{escaped}%"
                 c.execute(
-                    "SELECT unit_key, role, visibility, status, content_hash FROM t_context_artifact "
-                    "WHERE scope=? AND version=? AND status='active' ORDER BY unit_key, role LIMIT ?",
-                    (scope, version, limit),
+                    "SELECT a.unit_key, a.role, a.visibility, a.status, a.content_hash "
+                    "FROM t_context_artifact a "
+                    f"WHERE a.scope=? AND a.version=? AND a.status='active' "
+                    f"AND (a.unit_key=? OR a.unit_key LIKE ? ESCAPE '!'){filter_sql} "
+                    "ORDER BY a.unit_key, a.role LIMIT ?",
+                    (scope, version, q, prefix, *filter_values, limit),
                 )
-                return [self._artifact_from_row(row) for row in (c.fetchall() or [])]
-            escaped = _escape_like(q)
-            prefix = f"{escaped}%"
-            c.execute(
-                "SELECT unit_key, role, visibility, status, content_hash FROM t_context_artifact "
-                "WHERE scope=? AND version=? AND status='active' "
-                "AND (unit_key=? OR unit_key LIKE ? ESCAPE '!') "
-                "ORDER BY unit_key, role LIMIT ?",
-                (scope, version, q, prefix, limit),
-            )
+            else:
+                c.execute(
+                    "SELECT a.unit_key, a.role, a.visibility, a.status, a.content_hash "
+                    "FROM t_context_artifact a "
+                    f"WHERE a.scope=? AND a.version=? AND a.status='active'{filter_sql} "
+                    "ORDER BY a.unit_key, a.role LIMIT ?",
+                    (scope, version, *filter_values, limit),
+                )
             return [self._artifact_from_row(row) for row in (c.fetchall() or [])]
         finally:
             c.close()
@@ -374,6 +540,14 @@ class DbContextStore:
         key = (scope, version)
         if stats is not None and key in stats.corpus:
             return stats.corpus[key]
+        shared = self._search_stats_entry(scope, version)
+        if shared is not None:
+            with self._search_stats_lock:
+                cached = shared.corpus.get(key)
+            if cached is not None:
+                if stats is not None:
+                    stats.corpus[key] = cached
+                return cached
         c.execute(
             "SELECT COUNT(*), COALESCE(AVG(doc_len), 0) FROM ("
             "SELECT a.content_hash, MAX(d.doc_len) AS doc_len "
@@ -387,6 +561,11 @@ class DbContextStore:
         result = (int(row[0] or 0), float(row[1] or 0.0))
         if stats is not None:
             stats.corpus[key] = result
+        if shared is None:
+            shared = SearchStatsCache()
+        with self._search_stats_lock:
+            shared.corpus[key] = result
+        self._store_search_stats(scope, version, shared)
         return result
 
     def _search_term_df(self, c, scope: str, version: int, terms: list[str],
@@ -394,7 +573,16 @@ class DbContextStore:
         if not terms:
             return {}
         wanted = sorted({str(t) for t in terms})
-        cache = stats.term_df.setdefault((scope, version), {}) if stats is not None else {}
+        key = (scope, version)
+        shared = self._search_stats_entry(scope, version)
+        if shared is None:
+            shared = SearchStatsCache()
+        cache = stats.term_df.setdefault(key, {}) if stats is not None else {}
+        with self._search_stats_lock:
+            shared_cache = shared.term_df.setdefault(key, {})
+            for term in wanted:
+                if term not in cache and term in shared_cache:
+                    cache[term] = shared_cache[term]
         missing = [t for t in wanted if t not in cache]
         if missing:
             marks = ",".join("?" for _ in missing)
@@ -407,8 +595,13 @@ class DbContextStore:
                 (scope, version, *missing),
             )
             found = {str(row[0]): int(row[1] or 0) for row in (c.fetchall() or [])}
-            for term in missing:
-                cache[term] = found.get(term, 0)
+            with self._search_stats_lock:
+                shared_cache = shared.term_df.setdefault(key, {})
+                for term in missing:
+                    value = found.get(term, 0)
+                    cache[term] = value
+                    shared_cache[term] = value
+            self._store_search_stats(scope, version, shared)
         return {t: cache[t] for t in wanted if t in cache}
 
     def _bm25_score(self, tf: int, doc_len: int, avgdl: float, df: int,
@@ -426,7 +619,8 @@ class DbContextStore:
 
     def _hybrid_search(self, c, scope: str, version: int, terms: list[str],
                        *, exclude_hashes: list[str], limit: int,
-                       stats: SearchStatsCache | None = None) -> list[Artifact]:
+                       stats: SearchStatsCache | None = None,
+                       visibilities=None) -> list[Artifact]:
         wanted = [str(t) for t in terms if t]
         excluded = sorted({str(h) for h in exclude_hashes if h})
         if not wanted or limit <= 0:
@@ -448,6 +642,13 @@ class DbContextStore:
             f"AND t.term IN ({marks}) "
         )
         params: list = [scope, version, *wanted]
+        if visibilities is not None:
+            vmarks = ",".join("?" for _ in visibilities)
+            if visibilities:
+                sql += f"AND a.visibility IN ({vmarks}) "
+                params.extend(Visibility(v).value for v in visibilities)
+            else:
+                sql += "AND 1=0 "
         if excluded:
             emarks = ",".join("?" for _ in excluded)
             sql += f"AND a.content_hash NOT IN ({emarks}) "
@@ -499,23 +700,27 @@ class DbContextStore:
 
     def search_artifacts_by_terms(self, scope: str, version: int, terms: list[str],
                                   limit: int, *,
-                                  stats: SearchStatsCache | None = None) -> list[Artifact]:
+                                  stats: SearchStatsCache | None = None,
+                                  visibilities=None,
+                                  exclude_hashes: list[str] | None = None) -> list[Artifact]:
         c = self._cursor()
         try:
             return self._hybrid_search(
-                c, scope, version, terms, exclude_hashes=[], limit=int(limit), stats=stats)
+                c, scope, version, terms, exclude_hashes=list(exclude_hashes or []),
+                limit=int(limit), stats=stats, visibilities=visibilities)
         finally:
             c.close()
 
     def search_artifacts_by_expanded_terms(self, scope: str, version: int,
                                             exclude_hashes: list[str],
                                             terms: list[str], limit: int, *,
-                                            stats: SearchStatsCache | None = None) -> list[Artifact]:
+                                            stats: SearchStatsCache | None = None,
+                                            visibilities=None) -> list[Artifact]:
         c = self._cursor()
         try:
             return self._hybrid_search(
                 c, scope, version, terms, exclude_hashes=exclude_hashes,
-                limit=int(limit), stats=stats)
+                limit=int(limit), stats=stats, visibilities=visibilities)
         finally:
             c.close()
 
@@ -731,6 +936,7 @@ class DbContextStore:
                 self.db.commit()
             finally:
                 c.close()
+        self._invalidate_search_stats()
 
     def _index_content_terms(self, c, contents: list[tuple[str, bytes]]) -> None:
         decoded: dict[str, str] = {}
@@ -819,6 +1025,7 @@ class DbContextStore:
                 self.db.commit()
             finally:
                 c.close()
+        self._invalidate_search_stats()
 
     def contents_present(self, hashes: list[str]) -> set[str]:
         wanted = sorted({str(h) for h in hashes if h})
@@ -925,6 +1132,17 @@ class DbContextStore:
         finally:
             c.close()
 
+    def artifact_hash_exists(self, scope: str, content_hash_value: str) -> bool:
+        c = self._cursor()
+        try:
+            c.execute(
+                "SELECT 1 FROM t_context_artifact WHERE scope=? AND content_hash=? LIMIT 1",
+                (scope, content_hash_value),
+            )
+            return c.fetchone() is not None
+        finally:
+            c.close()
+
     def content_in_scope_many(self, scope: str, hashes: list[str]) -> set[str]:
         wanted = sorted({str(h) for h in hashes if h})
         if not wanted:
@@ -993,8 +1211,9 @@ class DbContextStore:
                 lexpected = -1 if expected_current is None else int(expected_current)
                 c.execute(
                     "UPDATE t_context_scope SET current_version=?, next_version=?, updated_at=? "
-                    "WHERE scope=? AND COALESCE(current_version,-1)=?",
-                    (manifest.version, manifest.version + 1, now, scope, lexpected),
+                    "WHERE scope=? AND COALESCE(current_version,-1)=? AND ceiling=?",
+                    (manifest.version, manifest.version + 1, now, scope, lexpected,
+                     manifest.ceiling.value),
                 )
                 if int(getattr(c, "rowcount", 0) or 0) != 1:
                     self.db.rollback()
@@ -1115,6 +1334,9 @@ class DbContextStore:
                     ),
                 )
                 self.db.commit()
+                self._invalidate_search_stats(scope)
+                if redaction is not None:
+                    self._invalidate_redaction_cache(scope)
                 return CommitResult(WriteOutcome.OK, version=manifest.version)
             except Exception as exc:
                 self.db.rollback()
@@ -1182,36 +1404,118 @@ class DbContextStore:
         finally:
             c.close()
 
-    def access_append(self, event: AccessEvent) -> None:
+    @staticmethod
+    def _access_rows(events: list[AccessEvent]) -> list[tuple]:
         now = _now()
+        return [
+            (
+                _id(),
+                event.scope,
+                event.actor,
+                event.operation.value,
+                event.purpose,
+                event.version,
+                event.outcome.value,
+                event.unit_key,
+                event.role,
+                event.query,
+                int(event.result_count or 0),
+                event.content_hash,
+                now,
+            )
+            for event in events
+        ]
+
+    def _write_access_rows(self, rows: list[tuple]) -> None:
+        if not rows:
+            return
         with self.lock:
             c = self._cursor()
             try:
-                c.execute(
+                c.executemany(
                     "INSERT INTO t_context_access "
                     "(id, scope, actor, operation, purpose, version, outcome, unit_key, role, query, result_count, content_hash, created_at) "
                     "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (
-                        _id(),
-                        event.scope,
-                        event.actor,
-                        event.operation.value,
-                        event.purpose,
-                        event.version,
-                        event.outcome.value,
-                        event.unit_key,
-                        event.role,
-                        event.query,
-                        int(event.result_count or 0),
-                        event.content_hash,
-                        now,
-                    ),
+                    rows,
                 )
                 self.db.commit()
             finally:
                 c.close()
 
+    def _cancel_access_timer_locked(self) -> None:
+        if self._access_timer is not None:
+            self._access_timer.cancel()
+            self._access_timer = None
+
+    def _schedule_access_timer_locked(self) -> None:
+        if self.access_flush_interval <= 0 or not self._access_buffer:
+            return
+        if self._access_timer is not None:
+            return
+        timer = threading.Timer(self.access_flush_interval, self._on_access_timer)
+        timer.daemon = True
+        timer.name = "context-access-flush"
+        self._access_timer = timer
+        timer.start()
+
+    def _on_access_timer(self) -> None:
+        with self._access_buffer_lock:
+            self._access_timer = None
+            if not self._access_buffer:
+                return
+            rows, self._access_buffer = self._access_buffer, []
+            self._access_buffer_since = time.monotonic()
+        self._flush_access_rows(rows)
+
+    def _flush_access_rows(self, rows: list[tuple]) -> bool:
+        if not rows:
+            return True
+        try:
+            self._write_access_rows(rows)
+            return True
+        except Exception as exc:
+            log.warning(
+                f"context access ledger batch flush failed rows={len(rows)}: {exc}")
+            with self._access_buffer_lock:
+                self._access_buffer = rows + self._access_buffer
+                if len(self._access_buffer) > self.access_buffer_max:
+                    dropped = len(self._access_buffer) - self.access_buffer_max
+                    self._access_buffer = self._access_buffer[-self.access_buffer_max:]
+                    log.warning(
+                        f"context access ledger buffer over cap, dropped={dropped}")
+                self._schedule_access_timer_locked()
+            return False
+
+    def access_append(self, event: AccessEvent) -> None:
+        row = self._access_rows([event])[0]
+        due = False
+        with self._access_buffer_lock:
+            if not self._access_buffer:
+                self._access_buffer_since = time.monotonic()
+            self._access_buffer.append(row)
+            due = (
+                len(self._access_buffer) >= self.access_flush_threshold
+                or (self.access_flush_interval > 0
+                    and time.monotonic() - self._access_buffer_since >= self.access_flush_interval)
+            )
+            if due:
+                self._cancel_access_timer_locked()
+                rows, self._access_buffer = self._access_buffer, []
+                self._access_buffer_since = time.monotonic()
+            else:
+                self._schedule_access_timer_locked()
+        if due:
+            self._flush_access_rows(rows)
+
+    def flush_access(self) -> None:
+        with self._access_buffer_lock:
+            self._cancel_access_timer_locked()
+            rows, self._access_buffer = self._access_buffer, []
+            self._access_buffer_since = time.monotonic()
+        self._flush_access_rows(rows)
+
     def access_list(self, scope: str, limit: int) -> list[AccessEvent]:
+        self.flush_access()
         c = self._cursor()
         try:
             c.execute(
@@ -1307,7 +1611,19 @@ class DbContextStore:
     def approval_next_id(self) -> str:
         return _id()
 
+    def _invalidate_redaction_cache(self, scope: str) -> None:
+        with self._redaction_cache_lock:
+            self._redaction_cache.pop(scope, None)
+
     def redactions_active(self, scope: str) -> set[str]:
+        now = time.monotonic()
+        if self.redaction_cache_ttl > 0:
+            with self._redaction_cache_lock:
+                entry = self._redaction_cache.get(scope)
+                if entry is not None:
+                    if entry[0] > now:
+                        return set(entry[1])
+                    self._redaction_cache.pop(scope, None)
         c = self._cursor()
         try:
             c.execute(
@@ -1322,6 +1638,18 @@ class DbContextStore:
                     active.add(hash_value)
                 else:
                     active.discard(hash_value)
+            if self.redaction_cache_ttl > 0:
+                expires = time.monotonic() + self.redaction_cache_ttl
+                with self._redaction_cache_lock:
+                    stale = [key for key, (expires_at, _) in self._redaction_cache.items()
+                             if expires_at <= now]
+                    for key in stale:
+                        self._redaction_cache.pop(key, None)
+                    if scope not in self._redaction_cache and len(self._redaction_cache) >= self.redaction_cache_max:
+                        oldest = min(self._redaction_cache,
+                                     key=lambda key: self._redaction_cache[key][0])
+                        self._redaction_cache.pop(oldest, None)
+                    self._redaction_cache[scope] = (expires, set(active))
             return active
         finally:
             c.close()
@@ -1640,6 +1968,7 @@ class DbContextStore:
                 c.close()
 
     def purge_terminal(self, older_than: float) -> dict:
+        self.flush_access()
         cutoff = time.time() - float(older_than)
         cutoff_ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(cutoff))
         removed = {}
@@ -1683,6 +2012,7 @@ class DbContextStore:
                 self.db.commit()
             finally:
                 c.close()
+        self._invalidate_search_stats()
         return removed
 
     def delivery_enqueue(self, scope: str, provider: str, delivery_id: str, event_header: str, payload_json: str) -> bool:

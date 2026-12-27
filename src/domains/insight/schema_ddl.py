@@ -303,6 +303,26 @@ CREATE TABLE IF NOT EXISTS grape_t_obs_incident_issues (
 """
 
 
+_OBS_RUNTIME_CREDENTIAL_TOMBSTONES_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_obs_runtime_credential_tombstones (
+    id                 VARCHAR(32) NOT NULL PRIMARY KEY,
+    credential_id      INTEGER NOT NULL DEFAULT 0,
+    token_hash         TEXT NOT NULL DEFAULT '',
+    token_fp           TEXT NOT NULL DEFAULT '',
+    name               TEXT NOT NULL DEFAULT '',
+    device_name        TEXT NOT NULL DEFAULT '',
+    owner_name         TEXT NOT NULL DEFAULT '',
+    org_id             TEXT NOT NULL DEFAULT '',
+    scope              TEXT NOT NULL DEFAULT '',
+    owner_id           TEXT NOT NULL DEFAULT '',
+    repo_key           TEXT NOT NULL DEFAULT '',
+    revoked_at         TEXT NOT NULL DEFAULT '',
+    last_burst_alarm_at TEXT NOT NULL DEFAULT '',
+    UNIQUE (token_hash)
+)
+"""
+
+
 _REPO_CREDENTIALS_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_repo_credentials (
     id VARCHAR(256) NOT NULL PRIMARY KEY,

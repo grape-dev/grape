@@ -224,6 +224,7 @@ python3 scripts/foreign_table_refs.py --owner-json configs/table_ownership.json 
 - 常见错误：只写 `--check` 而不带 `--owner-json`/`--owner` → 缺必填参数直接报错；`--owner-json` 传 TSV、或 `--owner` 传 JSON → 解析出空归属，命令"通过"但实际未验证任何归属（假绿灯）。
 
 ### Step 5 · A2A 通知 coding（有 Critical/Required 问题需修改时）
+> ⚠️ **审查不通过分支登记质疑用 `review-points`，不用 `pending-review`**：`pending-review` 是 review 决策入口，仅当前待审核节点 owner 可调用（越权 `403 detail{error_code:"review_owner_mismatch",owner,suggested_actions}`）。qa 发现 Critical/Required 需留证时调用 `grape issues review-points --issue_id "$ISSUE_ID" --json '{"review_points":"...","references":"PR #N"}' --json-out`——只写审核点快照（不改 stage/status/owner），成功与 403 均落事件并触发飞书通知；`issues detail.review_point.references` 可读回质疑摘要。
 > ⚠️ 交办前先取当前场景 nodes 并校验含 `coding` 节点，命中才交办；场景未注入且默认链路含 coding → 用默认 `coding`。
 > ⚠️ **与 Step 1b 的分档联动（只认 Critical/Required）**：文档行号引用校验的命中项按等级并入本步判据——仅 `Critical`（越界 / ≤0）与 `Required`（悬空 / 语义不符改判）触发 A2A 打回；`Downgrade`（外部 URL / 跨仓 / 仓根外）与 `Unbound`（无路径裸行号）**不计缺陷、不触发 A2A**；`Info` 行仅在人工核语义不符时按 `Required`/建议计入。
 ```bash

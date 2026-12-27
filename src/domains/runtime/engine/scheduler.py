@@ -2841,7 +2841,10 @@ def _requeue_workspace_preflight(*, task_id: str, repo_key: str, agent_type: str
             base = repogit.repo_base_dir(repo_key)
         except Exception:
             base = ""
-        skill_root = os.path.join(ws, ".skills")
+        from src.domains.runtime.agents.materializer.skill_dir_guard import (
+            resolve_skill_dir)
+        skill_root = resolve_skill_dir(os.path.join(ws, ".skills"), repo_dir=ws,
+                                       log_tag="requeue_preflight")
         if not _assert_requeue_workspace_ready(
                 ws, is_git=_is_git, skill_root=skill_root, skill_name=skill,
                 base=base):
@@ -2873,7 +2876,8 @@ delivery_info=_delivery_info if _delivery_ctx else None,
                 return out
             ws = _wt
             out["cwd"] = ws
-            skill_root = os.path.join(ws, ".skills")
+            skill_root = resolve_skill_dir(os.path.join(ws, ".skills"), repo_dir=ws,
+                                           log_tag="requeue_preflight")
             _rebuilt = True
         else:
             try:

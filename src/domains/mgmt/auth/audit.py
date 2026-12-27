@@ -248,6 +248,7 @@ EVENT_TYPES = frozenset({
     "repos_favorite_remove",        # 取消项目关注（Issue #4962：repos.py::remove_repo_favorite，detail 含 repo_key/is_favorite）
     "admin_auth_channels_saved",    # admin 保存登录渠道（admin/routes.py）
     "admin_obs_alert_policy_updated",  # admin 更新可观测告警策略（admin/routes.py）
+    "admin_obs_logs_backfilled",  # admin 回填 obs_log 断流窗口（admin/routes.py）
     "admin_vcs_platforms_saved",    # admin 保存 VCS 平台卡（admin/platform_cards/service.py）
     "email_change_no_secondary_factor",  # 无次要因子改邮箱（auth/email_change.py）
     "beta_apply_email_sync",            # 内测申请邮箱同步到账号安全（Issue #4481；detail 含 action/provider/脱敏邮箱，不落明文 PII）
@@ -255,6 +256,7 @@ EVENT_TYPES = frozenset({
     "beta_apply_verify_accepted",       # 提交端凭据验签通过（Issue #6300；detail 含 provider/脱敏 login）
     "beta_apply_verify_rejected",        # 提交端凭据验签拒绝（Issue #6300；detail 含 reason/provider/脱敏 login）
     "issue_reopened_from_completed",     # 已完成需求被重新打开（runtime/routes/issues.py）
+    "issue_reactivated",                 # 中转/失败态回迁可处理态（Issue #6905：awaiting_input/pending_review/failed → processing，detail 含 from/to）
     "issue_comment_attachment_transfer",  # 评论附件转存结果留痕（Issue #5316 / 架构闸 C3：detail 含 repo_key/issue_number/ok/failed 列表（comment_id/file_key/filename/reason），不含 token/下载内容）
     "placeholder_merge",            # 占位账号合并（grape_auth.py）
     "rebind",                       # 第三方重新绑定（grape_auth.py）
@@ -583,6 +585,7 @@ EVENT_TYPES = frozenset(set(EVENT_TYPES) | {
     "security_key_rotation_error",
     "security_keyring_import",
     "security_plaintext_scrub",
+    # Issue #6859：逐 PR 审查锚点 PUT 写入留痕（未登记的类型会被 log_audit 丢弃）。
     "pr_review_anchor_set",
 })
 

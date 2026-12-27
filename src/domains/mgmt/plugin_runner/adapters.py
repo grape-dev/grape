@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from src.kernel import endpoint_guard_metrics as guard_metrics
 from src.kernel.config import log
@@ -30,6 +30,7 @@ from .errors import CallTimeout, TransportError
 
 _ALLOW_PRIVATE_ENV = "PLUGIN_RUNNER_ALLOW_PRIVATE_ENDPOINT"
 _ALLOWED_HOSTS_ENV = "PLUGIN_RUNNER_ALLOWED_HOSTS"
+_LEGACY_ALLOWED_BASE_URLS_ENV = "PLUGIN_ALLOWED_BASE_URLS"
 
 
 class _BodyTooLarge(TransportError):
@@ -111,8 +112,28 @@ def _allow_private_endpoint() -> bool:
     return env_flag_on(os.environ.get(_ALLOW_PRIVATE_ENV))
 
 
+def _legacy_allowed_hosts() -> tuple[str, ...]:
+    hosts: list[str] = []
+    for item in os.environ.get(_LEGACY_ALLOWED_BASE_URLS_ENV, "").split(","):
+        raw = item.strip()
+        if not raw:
+            continue
+        try:
+            parts = urlsplit(raw)
+            host = parts.hostname or ""
+        except ValueError:
+            continue
+        if parts.scheme.lower() in ("http", "https") and host:
+            hosts.append(host)
+    return parse_allowed_hosts(hosts)
+
+
 def _allowed_hosts() -> tuple[str, ...]:
-    return parse_allowed_hosts(os.environ.get(_ALLOWED_HOSTS_ENV, ""))
+    hosts = list(parse_allowed_hosts(os.environ.get(_ALLOWED_HOSTS_ENV, "")))
+    for host in _legacy_allowed_hosts():
+        if host not in hosts:
+            hosts.append(host)
+    return tuple(hosts)
 
 
 def _plugin_target(url: str, *, operation: str = "call_http", span=None) -> PinnedTarget:

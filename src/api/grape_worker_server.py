@@ -19,7 +19,26 @@ from src.api.contract_versioning import CONTRACT_VERSION
 async def lifespan(app: FastAPI):
     from src.kernel.config import log
 
+    try:
+        from src.api.diagnostics import install as _diag_install
+        _diag_install(log)
+    except Exception as _diag_err:
+        log.warning(f"[diag] install failed: {_diag_err}")
+
     drain_state.clear_drain()
+
+    try:
+        from src.kernel.rlimit import raise_nofile_to_hard
+        raise_nofile_to_hard()
+    except Exception as _nofile_err:
+        log.warning(f"[rlimit] nofile selfcheck skipped: {_nofile_err}")
+
+    try:
+        import asyncio
+        from src.domains.insight.observability.accept_guard import install_accept_guard
+        install_accept_guard(asyncio.get_running_loop())
+    except Exception as _accept_guard_err:
+        log.warning(f"[accept-guard] install skipped: {_accept_guard_err}")
 
     try:
         from src.kernel.profiling import configure_from_env as _configure_profile
@@ -43,12 +62,25 @@ async def lifespan(app: FastAPI):
     except Exception as _relay_selfcheck_err:
         log.warning(f"[trace-relay] startup selfcheck skipped: {_relay_selfcheck_err}")
 
+    from src.domains.runtime.routes.chat_files import chat_file_enc_selfcheck
+    chat_file_enc_selfcheck()
+
 
     try:
         from src.api import contracts_wiring as _cw
         _cw.bind_all()
     except Exception as _bw_e:
         log.warning(f"kernel ports bind failed（GSB 注册可能失败）: {_bw_e}")
+
+    # Issue #7649：启动预检分支互斥守卫依赖（distributed_locks 表可读 + kernel 端口
+    # 装配）。缺失不阻断启动，但由 branch_guard 输出含依赖名的 WARNING 并标记守卫
+    # 不可用；状态挂到 app.state，供 /health 与 /health/realtime 观测。
+    try:
+        from src.domains.runtime.engine import branch_guard
+        app.state.branch_guard_dependency = branch_guard.dependency_preflight()
+    except Exception as _guard_preflight_err:  # noqa: BLE001 - 预检失败不阻断启动
+        log.warning(f"[branch-guard] startup dependency preflight skipped: "
+                    f"{_guard_preflight_err}")
 
 
     _gsb = getattr(app.state, "gsb", None)
@@ -82,6 +114,9 @@ app = server_common.build_app(
     version=CONTRACT_VERSION,
     lifespan=lifespan,
 )
+
+from src.api.middleware import install_request_middleware
+install_request_middleware(app)
 
 from src.domains.runtime.routes import runtime, tasks, chat, runs
 from src.domains.runtime.routes import llm_proxy

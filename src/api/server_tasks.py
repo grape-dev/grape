@@ -593,6 +593,14 @@ async def stop_mgmt_tasks(app, h: dict) -> None:
             await asyncio.wait_for(_context_task, timeout=5)
         except (asyncio.CancelledError, asyncio.TimeoutError):
             pass
+        try:
+            from src.domains.context.wiring import get_service
+            queue = get_service().queue
+            flush = getattr(queue, "flush_access", None)
+            if callable(flush):
+                flush()
+        except Exception as exc:
+            log.warning(f"context access ledger shutdown flush failed: {exc}")
     _lease_sweep_task = h.get("lease_sweep_task")
     if _lease_sweep_task:
         _lease_sweep_task.cancel()

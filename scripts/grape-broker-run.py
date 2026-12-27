@@ -196,7 +196,7 @@ def main() -> int:
 
     port = int(os.environ.get("GRAPE_LLM_BROKER_PORT", "8085"))
     uvicorn.run(_app, host=os.environ.get("GRAPE_LLM_BROKER_HOST", "127.0.0.1"),
-                port=port, log_level="info")
+                port=port, log_level="info", proxy_headers=False)
     return 0
 
 

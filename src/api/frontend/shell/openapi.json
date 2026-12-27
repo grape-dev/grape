@@ -8804,7 +8804,7 @@
           "dashboard"
         ],
         "summary": "Ops overview",
-        "description": "Real-time ops overview: task queue depth, running count, stuck detection and runtime online status.",
+        "description": "Real-time ops overview: task queue depth, running count, stuck detection and runtime online status. Task aggregates follow the caller scope reported in `scope`: `kind=org` when filtered by org_id, `kind=global` for platform-wide callers (platform admin with no org/repo filter), or `kind=personal` when restricted to the caller's visible repositories (`visible_repo_scoped`/`visible_repo_count`); `repo_filtered` marks an explicit repo narrowing.",
         "operationId": "dashboard_ops_overview",
         "parameters": [
           {
@@ -25019,6 +25019,69 @@
         "x-token-scope": "session_only"
       }
     },
+    "/api/issues/{issue_id}/review-points": {
+      "post": {
+        "tags": [
+          "issues"
+        ],
+        "summary": "Agent registers review points without deciding review",
+        "description": "Issue #7223：非当前待审核节点 owner 的审查参与方（qa/sre/issue/coding）经会话 tk_ 只登记审核点质疑（review_points/references），merge 写入审核点快照，不改变 issue 的 stage/status/owner，也不产生 review 决策。登记成功与越权拒绝都落 events 留证并触发面向用户的飞书通知（含 Issue/PR 号、质疑摘要、登记人 agent_type）。review-pass/review-reject 的节点 owner 决策权限不变；pending-review 越权返回结构化 403（error_code=review_owner_mismatch，附 owner 与 suggested_actions）且不写任何 issue 字段。Session-only (tk_)；repo 匹配；非审查阶段或已完成/已取消的 Issue 返回 409 review_point_not_open。",
+        "operationId": "issues_review-points",
+        "parameters": [
+          {
+            "name": "issue_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Issue Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_ReviewPointsBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "session_only"
+      }
+    },
     "/api/issues/{issue_id}/review-reject": {
       "post": {
         "tags": [
@@ -29985,34 +30048,12 @@
         ],
         "summary": "Context engine capabilities",
         "operationId": "context_capabilities",
-        "parameters": [
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
-          }
-        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
               }
             }
           }
@@ -30038,27 +30079,15 @@
         ],
         "summary": "Resolve current published context version",
         "operationId": "context_resolve",
-        "parameters": [
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/ResolveBody"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -30101,27 +30130,15 @@
         ],
         "summary": "Set the scope visibility ceiling",
         "operationId": "context_ceiling_set",
-        "parameters": [
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/CeilingBody"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -30227,16 +30244,6 @@
               "default": "team",
               "title": "Clearance"
             }
-          },
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
           }
         ],
         "responses": {
@@ -30322,6 +30329,7 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "minimum": 0,
               "default": 20,
               "title": "Limit"
             }
@@ -30344,16 +30352,6 @@
               "type": "string",
               "default": "team",
               "title": "Clearance"
-            }
-          },
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
             }
           }
         ],
@@ -30430,6 +30428,7 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "minimum": 0,
               "default": 8,
               "title": "Budget"
             }
@@ -30452,16 +30451,6 @@
               "type": "string",
               "default": "team",
               "title": "Clearance"
-            }
-          },
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
             }
           }
         ],
@@ -30547,6 +30536,7 @@
             "required": false,
             "schema": {
               "type": "integer",
+              "minimum": 0,
               "default": 1,
               "title": "Max Hops"
             }
@@ -30569,16 +30559,6 @@
               "type": "string",
               "default": "team",
               "title": "Clearance"
-            }
-          },
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
             }
           }
         ],
@@ -30685,16 +30665,6 @@
               "type": "string",
               "default": "team",
               "title": "Clearance"
-            }
-          },
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
             }
           }
         ],
@@ -30811,16 +30781,6 @@
               "default": "team",
               "title": "Clearance"
             }
-          },
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
           }
         ],
         "responses": {
@@ -30903,16 +30863,6 @@
               "default": "team",
               "title": "Clearance"
             }
-          },
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
           }
         ],
         "responses": {
@@ -30956,27 +30906,15 @@
         ],
         "summary": "Stage content-addressed bytes",
         "operationId": "context_stage",
-        "parameters": [
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/StageBody"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -31019,27 +30957,15 @@
         ],
         "summary": "Upload a document into context",
         "operationId": "context_upload",
-        "parameters": [
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/UploadBody"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -31082,27 +31008,15 @@
         ],
         "summary": "Publish a manifest (versioned write exit)",
         "operationId": "context_publish",
-        "parameters": [
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/PublishBody"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -31145,27 +31059,15 @@
         ],
         "summary": "Retire a context unit",
         "operationId": "context_retire",
-        "parameters": [
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/RetireBody"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -31208,27 +31110,15 @@
         ],
         "summary": "Redact a content hash across versions",
         "operationId": "context_redact",
-        "parameters": [
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/RedactBody"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -31271,27 +31161,15 @@
         ],
         "summary": "Restore a redacted content hash",
         "operationId": "context_restore_redaction",
-        "parameters": [
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/RestoreBody"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -31334,27 +31212,15 @@
         ],
         "summary": "Transition a claim state",
         "operationId": "context_claim_state",
-        "parameters": [
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/ClaimStateBody"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -31397,27 +31263,15 @@
         ],
         "summary": "Request an approval",
         "operationId": "context_approval_request",
-        "parameters": [
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/ApprovalBody"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -31460,27 +31314,15 @@
         ],
         "summary": "Approve an approval",
         "operationId": "context_approval_approve",
-        "parameters": [
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/ApprovalBody"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -31523,27 +31365,15 @@
         ],
         "summary": "Reject an approval",
         "operationId": "context_approval_reject",
-        "parameters": [
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/ApprovalBody"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -31586,27 +31416,15 @@
         ],
         "summary": "Expire an approval",
         "operationId": "context_approval_expire",
-        "parameters": [
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
-          }
-        ],
         "requestBody": {
-          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/ApprovalBody"
               }
             }
-          }
+          },
+          "required": true
         },
         "responses": {
           "200": {
@@ -31687,16 +31505,6 @@
               "type": "string",
               "default": "team",
               "title": "Clearance"
-            }
-          },
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
             }
           }
         ],
@@ -31780,16 +31588,6 @@
               "default": "team",
               "title": "Clearance"
             }
-          },
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
-            }
           }
         ],
         "responses": {
@@ -31870,16 +31668,6 @@
               "type": "string",
               "default": "team",
               "title": "Clearance"
-            }
-          },
-          {
-            "name": "required",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Required"
             }
           }
         ],
@@ -39389,7 +39177,7 @@
           "observability"
         ],
         "summary": "Unified event view (multi-source)",
-        "description": "Unified event stream (design §6.9): alert rules (monitor), data gaps, mutations, task incidents (stuck/failed) and change events (merged PRs) normalized into one shape with first-seen time, duration and a suggested next step. Results are always restricted to the caller's visible repositories and devices; platform-level alerts and platform audit actions are never returned here (the latter live in the admin API). The `q` parameter is a server-side keyword filter (alert rule name/dim key, change title/actor/issue, task fields) — it searches the whole source, not just the loaded page. Pagination uses an opaque cursor: pass the `next_cursor` of the previous page back as `before` (null `next_cursor` means the end). `truncated_sources` lists sources whose fetch window was saturated, i.e. older items may exist beyond the returned cursor.",
+        "description": "Unified event stream (design §6.9): alert rules (monitor), data gaps, mutations, task incidents (stuck/failed) and change events (merged PRs) normalized into one shape with first-seen time, duration and a suggested next step. Results are always restricted to the caller's visible repositories and devices; platform-level alerts and platform audit actions are never returned here (the latter live in the admin API). The `q` parameter is a server-side keyword filter (alert rule name/dim key, change title/actor/issue, task fields) — it searches the whole source, not just the loaded page. Pagination uses an opaque cursor: pass the `next_cursor` of the previous page back as `before` (null `next_cursor` means the end). `truncated_sources` lists sources whose fetch window was saturated, i.e. older items may exist beyond the returned cursor. Per-source freshness/coverage metadata are in `source_meta` (every requested source is listed, computed over the fetch window before cursor paging, with `max_last_seen_at`/`lag_sec`/`covered_repos`/`coverage_basis`): the task source additionally reports `dropped_unregistered` and structured `dropped_repos` (`{source, repo_key}`) — task incidents from repos outside the caller's registered visible set that were silently dropped before (Issue #7548), now explicit. `scope` states the visibility basis (visible_repos vs global) and differs from the dashboard ops overview org-level scope by design.",
         "operationId": "obs_events",
         "parameters": [
           {
@@ -42801,6 +42589,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -42815,6 +42604,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -42829,6 +42619,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -42848,6 +42639,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -42892,6 +42684,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -42926,6 +42719,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -42956,6 +42750,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -42970,6 +42765,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -43030,6 +42826,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -43111,6 +42908,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -43125,6 +42923,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -52470,6 +52269,22 @@
         },
         "type": "object",
         "title": "DevBoxRevalidateBody"
+      },
+      "_ReviewPointsBody": {
+        "properties": {
+          "review_points": {
+            "type": "string",
+            "title": "Review Points",
+            "default": ""
+          },
+          "references": {
+            "type": "string",
+            "title": "References",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "_ReviewPointsBody"
       }
     },
     "securitySchemes": {
@@ -52896,6 +52711,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "fe322e5c17",
-  "x-generated-at": "2026-12-26T10:00:03.069480+00:00"
+  "x-source-commit": "e5348c985f",
+  "x-generated-at": "2026-12-26T19:52:53.216066+00:00"
 }

@@ -391,7 +391,7 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "runtime_credential_display_names", "runtime_credential_id",
         "runtime_credential_sample_rows_any", "runtime_credentials_gap_rows_any",
         "runtime_credentials_silent_rows_any", "runtime_credentials_visible_rows",
-        "runtime_device_map", "runtime_engine_name", "runtime_heartbeat_alive_any",
+        "runtime_device_map", "runtime_engine_name", "runtime_engine_names", "runtime_heartbeat_alive_any",
         "runtime_ids_by_engine_uids", "runtime_info_platform", "runtime_info_provider_id", "runtime_locality",
         "runtime_model_name_any",
         "runtime_rebase_row", "runtime_status_healthy", "runtime_uid_of",

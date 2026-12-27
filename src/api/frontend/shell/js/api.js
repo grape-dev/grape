@@ -1,4 +1,15 @@
 var _AGENT_TYPES = {};  // 全局 Agent 类型缓存（由 app.js 填充）
+function _safeT(key, vars, fallback) {
+  if (typeof vars === 'string' && fallback === undefined) { fallback = vars; vars = undefined; }
+  try {
+    var _i18n = (typeof window !== 'undefined' && window.I18N) || (typeof I18N !== 'undefined' ? I18N : null);
+    if (_i18n && typeof _i18n.t === 'function') {
+      var v = _i18n.t(key, vars, fallback);
+      if (v !== undefined && v !== null) return v;
+    }
+  } catch (e) {}
+  return fallback !== undefined ? fallback : key;
+}
 
 // 全局工具：UTC ISO 时间字符串（后端 normalize_event_time 归一化，带 +00:00 偏移）转本地展示。
 // 支持 'YYYY-MM-DD HH:MM:SS'（视为 UTC，SQLite 语义兜底）、ISO 毫秒 + 时区偏移（±HH:MM / Z）。
@@ -110,6 +121,27 @@ function renderMarkdown(text) {
 const API = (() => {
   const BASE = '/api';
   let _refreshPromise = null;  // 并发 refresh 时所有请求等待同一个 Promise
+  const _REFRESH_CFG = (typeof window !== 'undefined' && window.__GRAPE_REFRESH_CONFIG__) || {};
+  const _cfgNum = (key, fallback) => {
+    const n = Number(_REFRESH_CFG[key]);
+    return Number.isFinite(n) && n > 0 ? n : fallback;
+  };
+  const _MAX_REFRESH_ATTEMPTS = _cfgNum('maxAttempts', 3);
+  const _REFRESH_BACKOFF_BASE_MS = _cfgNum('backoffBaseMs', 1000);
+  const _REFRESH_BACKOFF_MAX_MS = _cfgNum('backoffMaxMs', 30000);
+  const _REFRESH_GATE_WINDOW_MS = 60000;
+  let _refreshAttempts = 0;
+  let _refreshGateStartedAt = 0;
+  function _resetRefreshGate() {
+    _refreshAttempts = 0;
+    _refreshGateStartedAt = 0;
+  }
+  function _expireSession() {
+    localStorage.removeItem('token');
+    localStorage.removeItem('user');
+    if (typeof app !== 'undefined' && app.showLogin) app.showLogin();
+    _notifySessionExpired();
+  }
   // Issue #3734: 会话失效广播去重——5 列看板并发 401 只广播一次，避免重复停机/重复提示。
   // 任一成功响应即复位（重新登录后再次失效仍能通知）。
   let _sessionExpiredNotified = false;
@@ -202,12 +234,7 @@ const API = (() => {
   _consumeBindSuccessMark();
 
   function _reauthNoticeText(key, provider, fallback) {
-    try {
-      if (typeof I18N !== 'undefined' && I18N.t) {
-        return I18N.t('app.error.' + key, {label: _reauthProviderLabel(provider)}, fallback);
-      }
-    } catch (e) {}
-    return fallback;
+    return _safeT('app.error.' + key, {label: _reauthProviderLabel(provider)}, fallback);
   }
 
   // reauth 提示条：不整页跳转，只在当前页面渲染可读提示 + 账号设置入口（#account/profile）
@@ -359,18 +386,50 @@ const API = (() => {
   // 并发 401 时所有请求等待同一个 Promise——避免重复 refresh
   function doRefresh() {
     if (_refreshPromise) return _refreshPromise;
+    const now = Date.now();
+    if (!_refreshGateStartedAt || now - _refreshGateStartedAt > _REFRESH_GATE_WINDOW_MS) {
+      _refreshAttempts = 0;
+      _refreshGateStartedAt = now;
+    }
+    if (_refreshAttempts >= _MAX_REFRESH_ATTEMPTS) {
+      const limitErr = new Error(_safeT('common.session_expired'));
+      limitErr.refreshThrottled = true;
+      return Promise.reject(limitErr);
+    }
+    const delay = _refreshAttempts === 0
+      ? 0
+      : Math.min(_REFRESH_BACKOFF_BASE_MS * Math.pow(2, _refreshAttempts - 1), _REFRESH_BACKOFF_MAX_MS);
+    _refreshAttempts += 1;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 10000);
-    _refreshPromise = fetch(BASE + '/auth/refresh', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Requested-With': 'XMLHttpRequest',  // CSRF 保护——跨站伪造无法加自定义 header
-      },
-      credentials: 'same-origin',  // 自动带 HttpOnly cookie 里的 refresh_token
-      signal: controller.signal,
+    let timer = null;
+    _refreshPromise = new Promise(resolve => setTimeout(resolve, delay)).then(() => {
+      timer = setTimeout(() => controller.abort(), 10000);
+      return fetch(BASE + '/auth/refresh', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        credentials: 'same-origin',
+        signal: controller.signal,
+      });
     }).then(r => {
-      if (!r.ok) throw new Error('refresh failed');
+      if (!r.ok) {
+        const httpErr = new Error('refresh failed');
+        httpErr.status = r.status;
+        return r.text().then(bodyText => {
+          try {
+            const body = JSON.parse(bodyText || '{}');
+            const det = body.detail;
+            const detObj = (det && typeof det === 'object') ? det : {};
+            httpErr.code = String(body.code || body.error_code || detObj.error_code || detObj.code || '');
+            httpErr.detail = String(typeof det === 'string' ? det : (detObj.message || body.error || body.message || ''));
+          } catch (parseErr) {
+            httpErr.detail = String(bodyText || '').slice(0, 200);
+          }
+          throw httpErr;
+        }, () => { throw httpErr; });
+      }
       return r.json();
     }).then(d => {
       if (d.token) {
@@ -383,17 +442,18 @@ const API = (() => {
       // Issue #63: 区分错误类型——abort/网络错误不清 token，只有 refresh 真失败才跳登录
       if (e.name === 'AbortError') throw e;  // 浏览器 abort/超时——不清 token
       if (e instanceof TypeError) throw e;   // 网络错误——不清 token
-      // refresh 真的失败（HTTP 401/403）——清 token 跳登录
-      localStorage.removeItem('token');
-      localStorage.removeItem('user');
-      // R11-2: Unified to app.showLogin() (DOM switch) instead of location.href='/login'
-      // (整页刷新). This also resolves R7's language prefix issue — showLogin doesn't
-      // involve URL navigation.
-      if (typeof app !== 'undefined' && app.showLogin) app.showLogin();
-      _notifySessionExpired();
+      const status = Number(e && e.status) || 0;
+      if (status === 429 || (status >= 500 && status < 600)) throw e;
+      const revokedCodes = ['MISSING_REFRESH_TOKEN', 'REFRESH_TOKEN_INVALID',
+        'USER_NOT_FOUND', 'SESSION_REVOKED', 'ACCOUNT_DEACTIVATING', 'ACCOUNT_DEACTIVATED'];
+      const errCode = String((e && e.code) || '').toUpperCase();
+      const revoked = status === 401 || (status === 403 && revokedCodes.indexOf(errCode) >= 0);
+      if (!revoked) throw e;
+      _expireSession();
+      if (e && typeof e === 'object') e.sessionExpired = true;
       throw e;
     }).finally(() => {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       _refreshPromise = null;
     });
     return _refreshPromise;
@@ -437,11 +497,13 @@ const API = (() => {
       // fail and 401兜底 handles it.
       if (e instanceof TypeError) return token;
       if (e.name === 'AbortError') return token;
+      if (e && e.sessionExpired) return null;
       // HTTP error (refresh_token rejected) — retry once after short delay
       await new Promise(r => setTimeout(r, 500));
       try {
         return await doRefresh();
       } catch (e2) {
+        if (e2 && e2.sessionExpired) return null;
         return token;  // 重试仍失败——返回原 token，交给 401 兜底
       }
     }
@@ -473,7 +535,9 @@ const API = (() => {
       if (e.name === 'AbortError' || e instanceof TypeError) throw e;
       // R11-2: doRefresh already cleared token + called showLogin.
       // No need to duplicate here — just throw the session_expired error.
-      throw new Error(I18N.t('common.session_expired'));
+      const expired = new Error(_safeT('common.session_expired'));
+      if (e && (e.sessionExpired || e.status === 401)) expired.sessionExpired = true;
+      throw expired;
     });
   }
 
@@ -491,11 +555,11 @@ const API = (() => {
     var original = String(d.message || '').trim()
     if (original) {
       if (original.indexOf('权限不足') === 0 || /^permission denied/i.test(original)) return original
-      return I18N.t('common.permission_denied_with_detail', {detail: original})
+      return _safeT('common.permission_denied_with_detail', {detail: original})
     }
     var cap = String(d.capability || '').trim()
-    if (cap) return I18N.t('common.permission_denied_missing', {capability: cap})
-    return I18N.t('common.permission_denied_title') || '权限不足'
+    if (cap) return _safeT('common.permission_denied_missing', {capability: cap})
+    return _safeT('common.permission_denied_title', null, '权限不足')
   }
   function _decoratePermissionError(err, status, detail) {
     if (!err || status !== 403) return err
@@ -525,7 +589,7 @@ const API = (() => {
             || /\/api\/auth\/login\/[^/]+\/associate$/.test(reqUrl);
           if (!localStorage.getItem('token') || isPublicAuthEndpoint) {
             var detail = (err && err.detail) || {};
-            var e = new Error(detail.message || I18N.t('common.request_failed', {status: 401}));
+            var e = new Error(detail.message || _safeT('common.request_failed', {status: 401}));
             e.status = 401;
             e.detail = detail;
             e.error_code = detail.error_code || '';
@@ -554,7 +618,7 @@ const API = (() => {
           if (isPublicAuthEndpoint) {
             // Public auth endpoint 401 — show backend message, don't clear token
             var detail33 = (err && err.detail) || {};
-            var e33 = new Error(detail33.message || I18N.t('common.request_failed', {status: 401}));
+            var e33 = new Error(detail33.message || _safeT('common.request_failed', {status: 401}));
             e33.status = 401;
             e33.error_code = detail33.error_code || '';
             throw e33;
@@ -564,7 +628,7 @@ const API = (() => {
           if (typeof app !== 'undefined' && app.showLogin) app.showLogin();
           // Issue #3734: 会话失效广播——tasks 看板收到即停轮询并给出重新登录入口
           _notifySessionExpired();
-          throw new Error(err?.detail?.message || I18N.t('common.session_expired'));
+          throw new Error(err?.detail?.message || _safeT('common.session_expired'));
         });
       }
       // 组织上下文自愈（Issue #4962 联调）：客户端残留/继承了「当前用户不是成员」的
@@ -582,7 +646,7 @@ const API = (() => {
           var _isOrgNotMember = _code === 'ORG_NOT_MEMBER'
             || _msg.indexOf('不是该组织的成员') >= 0 || _msg.indexOf('not a member') >= 0;
           if (!_isOrgNotMember) {
-            var _e403 = new Error(_msg || I18N.t('common.request_failed', {status: 403}));
+            var _e403 = new Error(_msg || _safeT('common.request_failed', {status: 403}));
             _e403.status = 403;
             _e403.detail = _d;
             _e403.error_code = _code;
@@ -603,7 +667,7 @@ const API = (() => {
         const detail = (err && err.detail) || {};
         const msg = r.status === 403
           ? _permissionDeniedMessage(detail)
-          : (detail.message || I18N.t('common.request_failed', {status: r.status}));
+          : (detail.message || _safeT('common.request_failed', {status: r.status}));
         const e = new Error(msg);
         e.status = r.status;
         e.errors = detail.errors || null;
@@ -618,12 +682,13 @@ const API = (() => {
       _sessionExpiredNotified = false;
       _notifySessionRestored();
     }
+    _resetRefreshGate();
     // Issue #63: 响应是 HTML（如 nginx 502 页面或登录页重定向）时，不报 "Unexpected token"
     var ct = r.headers.get('content-type') || '';
     if (ct.indexOf('text/html') !== -1) {
       // R8-1: 200 + HTML is not necessarily session expiry — it's more likely
       // an nginx/proxy misconfiguration. Use neutral server_error for all HTML responses.
-      var e = new Error(I18N.t('common.server_error') || '服务器异常，请稍后重试');
+      var e = new Error(_safeT('common.server_error', null, '服务器异常，请稍后重试'));
       e.status = r.status;
       throw e;
     }
@@ -643,7 +708,7 @@ const API = (() => {
   // Issue #3563（Spec v2 B3）：401 reauth 抛出的错误携带 status/detail，
   // 供入口页（repos/templates）先判 status/action 再决定提示，不再直塞 check_failed 文案。
   function _reauthError(detail) {
-    var e = new Error((detail && detail.message) || I18N.t('common.request_failed', {status: 401}));
+    var e = new Error((detail && detail.message) || _safeT('common.request_failed', {status: 401}));
     e.status = 401;
     e.detail = detail || {};
     e.reauth_required = true;
@@ -769,8 +834,8 @@ const API = (() => {
     if (!key && status === 403) key = 'organizations.errors.forbidden';
     if (!key && status === 409) key = 'organizations.errors.conflict';
     if (!key && status === 404) key = 'organizations.errors.not_found';
-    if (!key) return e.message || I18N.t('common.request_failed', {status: status});
-    var localized = I18N.t(key);
+    if (!key) return e.message || _safeT('common.request_failed', {status: status});
+    var localized = _safeT(key);
     return (localized && localized !== key) ? localized : (e.message || localized || key);
   }
 
@@ -974,6 +1039,7 @@ const API = (() => {
     setToken: (t) => {
       if (t) localStorage.setItem('token', t); else localStorage.removeItem('token');
       _refreshPromise = null;
+      _resetRefreshGate();
       scheduleProactiveRefresh();
     },
     upload: (path, formData, onUploadProgress) => {
@@ -1019,7 +1085,7 @@ const API = (() => {
                     resolve(json2 || {message: xhr2.responseText});
                   } else {
                     const d2 = json2?.detail || {};
-                    const msg2 = xhr2.status === 403 ? _permissionDeniedMessage(d2) : (d2.message || I18N.t('common.request_failed', {status: xhr2.status}));
+                    const msg2 = xhr2.status === 403 ? _permissionDeniedMessage(d2) : (d2.message || _safeT('common.request_failed', {status: xhr2.status}));
                     const err2 = new Error(msg2);
                     err2.errors = d2.errors || null;
                     err2.status = xhr2.status;
@@ -1028,21 +1094,21 @@ const API = (() => {
                     reject(err2);
                   }
                 };
-                xhr2.onerror = () => reject(new Error(I18N.t('common.network_upload_error')));
+                xhr2.onerror = () => reject(new Error(_safeT('common.network_upload_error')));
                 xhr2.send(formData);
               }).catch(() => {
                 // Refresh failed — clear token + show login (same as before)
                 localStorage.removeItem('token');
                 localStorage.removeItem('user');
                 if (typeof app !== 'undefined' && app.showLogin) app.showLogin();
-                const err = new Error(json?.detail?.message || I18N.t('common.session_expired'));
+                const err = new Error(json?.detail?.message || _safeT('common.session_expired'));
                 err.errors = json?.detail?.errors || null;
                 reject(err);
               });
               return;  // Don't reject yet — refresh in progress
             }
             const dx = json?.detail || {};
-            const msgx = xhr.status === 403 ? _permissionDeniedMessage(dx) : (dx.message || I18N.t('common.request_failed', {status: xhr.status}));
+            const msgx = xhr.status === 403 ? _permissionDeniedMessage(dx) : (dx.message || _safeT('common.request_failed', {status: xhr.status}));
             const err = new Error(msgx);
             err.errors = dx.errors || null;
             err.status = xhr.status;
@@ -1051,7 +1117,7 @@ const API = (() => {
             reject(err);
           }
         };
-        xhr.onerror = () => reject(new Error(I18N.t('common.network_upload_error')));
+        xhr.onerror = () => reject(new Error(_safeT('common.network_upload_error')));
         xhr.send(formData);
       });
       });

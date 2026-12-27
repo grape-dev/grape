@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +36,7 @@ class CriticalImport:
 
     module: str
     symbols: tuple[str, ...] = ()
+    mgmt_venv: bool = False
 
 
 CRITICAL_IMPORTS: dict[str, tuple[CriticalImport, ...]] = {
@@ -45,6 +47,7 @@ CRITICAL_IMPORTS: dict[str, tuple[CriticalImport, ...]] = {
                        ("engine_health_ok", "derive_runtime_health", "parse_dt")),
         CriticalImport("src.domains.runtime.public",
                        ("get_health_score", "engine_health_ok", "derive_runtime_health")),
+        CriticalImport("jsonschema", ("Draft202012Validator",), mgmt_venv=True),
     ),
     "runtime": (
         CriticalImport("src.domains.runtime.engine.health_scorer",
@@ -79,6 +82,8 @@ ROLE_LOCATION_HINTS: tuple[tuple[str, str], ...] = (
     ("/webhook", "event"),
     ("/api/chat", "worker"),
     ("/api/pipeline/handoff", "event"),
+    # Issue #7649：a2a base sha resolve 只读入口挂 worker（比 /api/a2a 更长前缀，优先匹配）。
+    ("/api/a2a/base-sha", "worker"),
     ("/api/a2a", "event"),
     ("/api/dashboard", "insight"),
     ("/api/obs", "insight"),
@@ -136,7 +141,92 @@ def _domain_of_role(role: str) -> str:
     return ROLE_ALIAS.get((role or "").strip().lower(), (role or "").strip().lower())
 
 
-def _import_probe(target: CriticalImport) -> tuple[bool, str]:
+_VENV_PROBE_CODE = (
+    "import importlib, importlib.util, json, sys\n"
+    "name, symbols = sys.argv[1], json.loads(sys.argv[2])\n"
+    "try:\n"
+    "    importlib.invalidate_caches()\n"
+    "    spec = importlib.util.find_spec(name)\n"
+    "except Exception as exc:\n"
+    "    print(json.dumps([False, f\"{name}: 不可解析（{type(exc).__name__}: {exc}）\"]))\n"
+    "    sys.exit(0)\n"
+    "if spec is None:\n"
+    "    print(json.dumps([False, f\"{name}: 模块不可解析（部署包缺文件或包路径不完整）\"]))\n"
+    "    sys.exit(0)\n"
+    "try:\n"
+    "    module = importlib.import_module(name)\n"
+    "except Exception as exc:\n"
+    "    print(json.dumps([False, f\"{name}: import 失败（{type(exc).__name__}: {exc}）\"]))\n"
+    "    sys.exit(0)\n"
+    "missing = [s for s in symbols if not hasattr(module, s)]\n"
+    "if missing:\n"
+    "    print(json.dumps([False, f\"{name}: 缺导出符号 {missing}\"]))\n"
+    "    sys.exit(0)\n"
+    "print(json.dumps([True, name]))\n"
+)
+
+
+def _venv_python(base: str | os.PathLike[str]) -> str | None:
+    try:
+        p = Path(base).expanduser()
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+        for cand in (p / "bin" / "python", p / "bin" / "python3",
+                     p / "Scripts" / "python.exe", p / "Scripts" / "python"):
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+    except (OSError, RuntimeError):
+        return None
+    return None
+
+
+def _mgmt_runtime_python() -> tuple[str | None, str]:
+    explicit = (os.environ.get("GRAPE_MGMT_VENV") or "").strip()
+    if explicit:
+        return _venv_python(explicit), f"GRAPE_MGMT_VENV={explicit}"
+    candidates: list[tuple[str, str]] = []
+    virtual_env = (os.environ.get("VIRTUAL_ENV") or "").strip()
+    if virtual_env:
+        candidates.append((virtual_env, f"VIRTUAL_ENV={virtual_env}"))
+    candidates.extend([
+        (str(REPO / "venv"), str(REPO / "venv")),
+        (str(REPO / ".venv"), str(REPO / ".venv")),
+    ])
+    for base, source in candidates:
+        py = _venv_python(base)
+        if py:
+            return py, source
+    return None, ""
+
+
+def _venv_import_probe(target: CriticalImport, python: str, source: str) -> tuple[bool, str]:
+    name = target.module
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONHOME", "PYTHONPATH")}
+    try:
+        proc = subprocess.run(
+            [python, "-c", _VENV_PROBE_CODE, name, json.dumps(list(target.symbols))],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=30, env=env, check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, (f"{name}: mgmt 运行时 venv 探活异常（{source}，python={python}；"
+                       f"{type(exc).__name__}: {exc}）")
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    if proc.returncode == 0 and lines:
+        try:
+            ok, detail = json.loads(lines[-1])
+        except (ValueError, TypeError):
+            ok, detail = False, None
+        if isinstance(ok, bool) and isinstance(detail, str):
+            if ok:
+                return True, f"{detail}（mgmt 运行时 venv {source}）"
+            return False, f"{detail}（探活解释器: mgmt 运行时 venv {source}，python={python}）"
+    err = " ".join(proc.stderr.split())[:200]
+    return False, (f"{name}: mgmt 运行时 venv 探活失败（{source}，python={python}；"
+                   f"rc={proc.returncode}: {err}）")
+
+
+def _import_probe_inprocess(target: CriticalImport) -> tuple[bool, str]:
     name = target.module
     try:
         importlib.invalidate_caches()
@@ -153,6 +243,21 @@ def _import_probe(target: CriticalImport) -> tuple[bool, str]:
     if missing:
         return False, f"{name}: 缺导出符号 {missing}"
     return True, name
+
+
+def _import_probe(target: CriticalImport) -> tuple[bool, str]:
+    if not target.mgmt_venv:
+        return _import_probe_inprocess(target)
+    python, source = _mgmt_runtime_python()
+    if source and not python:
+        return False, (f"{target.module}: mgmt 运行时 venv 解释器不可用（{source} "
+                       "未指向可执行 python）")
+    if python:
+        return _venv_import_probe(target, python, source)
+    ok, detail = _import_probe_inprocess(target)
+    note = (f"未找到 mgmt 运行时 venv 解释器（GRAPE_MGMT_VENV、{REPO / 'venv'}、"
+            f"{REPO / '.venv'} 均无 python），已回退预检当前解释器 {sys.executable}")
+    return ok, f"{detail}（{note}）"
 
 
 def check_critical_imports(role: str, probe=None) -> Check:
@@ -178,8 +283,9 @@ def check_critical_imports(role: str, probe=None) -> Check:
         (passed if ok else failed).append(detail)
     if failed:
         return c.fail(
-            f"关键模块不可导入（{len(failed)}/{len(targets)}）: " + "; ".join(failed),
-            "部署包不完整（半部署状态）：先确认 src/ 整树已完整解包（缺件时重解包/重新同步），"
+            f"组件 {domain} 关键模块不可导入（{len(failed)}/{len(targets)}）: " + "; ".join(failed),
+            "部署包不完整或运行时依赖缺失（半部署状态）：先确认 src/ 整树已完整解包"
+            "（缺件时重解包/重新同步），并确认运行时依赖已按 requirements.txt 安装；"
             "再重跑预检；本项 FAIL 时不要切流、不要重启。")
     c.detail = f"{len(passed)} 个模块: " + ", ".join(passed)
     return c

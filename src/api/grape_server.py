@@ -174,6 +174,9 @@ async def lifespan(app: FastAPI):
     from src.domains.mgmt.auth.credential_crypto import startup_audit
     startup_audit()
 
+    from src.domains.runtime.routes.chat_files import chat_file_enc_selfcheck
+    chat_file_enc_selfcheck()
+
     _gsb = getattr(app.state, "gsb", None)
     if _gsb is not None:
         try:
@@ -283,6 +286,14 @@ async def lifespan(app: FastAPI):
         start_feedback_reconcile_scheduler()
     except Exception as e:
         log.warning(f"Feedback reconcile scheduler start failed: {e}")
+
+    try:
+        from src.domains.runtime.awaiting_input_sweep import (
+            start_awaiting_input_sweep_scheduler,
+        )
+        start_awaiting_input_sweep_scheduler()
+    except Exception as e:  # noqa: BLE001
+        log.warning(f"Awaiting-input sweep scheduler start failed: {e}")
 
     try:
         from src.domains.runtime.storage.upload_cleanup import start_upload_cleanup_scheduler
@@ -474,6 +485,7 @@ async def lifespan(app: FastAPI):
         await _shield(_migrate_task, timeout=10, what="knowledge_migrate")
     await _shield(_stop_skill_sync(), what="skill sync scheduler")
     await _shield(_stop_feedback_reconcile(), what="feedback reconcile scheduler")
+    await _shield(_stop_awaiting_input_sweep(), what="awaiting-input sweep scheduler")
     try:
         from src.kernel.security_rotation import stop_rotation_scheduler
         stop_rotation_scheduler()
@@ -499,6 +511,13 @@ async def _stop_skill_sync() -> None:
 async def _stop_feedback_reconcile() -> None:
     from src.api.feedback_issue_converter import stop_feedback_reconcile_scheduler
     await stop_feedback_reconcile_scheduler()
+
+
+async def _stop_awaiting_input_sweep() -> None:
+    from src.domains.runtime.awaiting_input_sweep import (
+        stop_awaiting_input_sweep_scheduler,
+    )
+    await stop_awaiting_input_sweep_scheduler()
 
 
 app = server_common.build_app(
@@ -618,6 +637,23 @@ async def _pipeline_handoff_mgmt_proxy(request: Request):
 
 app.include_router(task_logs.router)
 
+from src.kernel.runtime_claim_hint import (
+    V1_CLAIM_ROUTES as _V1_CLAIM_ROUTES,
+    build_mgmt_runtime_claim_redirect as _build_runtime_claim_redirect,
+)
+
+
+def _runtime_claim_hint():
+    async def _hint(request: Request):
+        from fastapi.responses import JSONResponse
+        return JSONResponse(status_code=405,
+                            content=_build_runtime_claim_redirect(request.url.path))
+    return _hint
+
+
+for _claim_path in _V1_CLAIM_ROUTES:
+    app.add_api_route(_claim_path, _runtime_claim_hint(),
+                      methods=["POST"], include_in_schema=False)
 _RUNTIME_VIEW_OPS = {
     (str(m).upper(), r.path)
     for r in runtime_view_router.routes
@@ -701,10 +737,6 @@ from src.api import authz_global
 authz_global.install(app)
 server_common.attach_frontend(app)
 
-from fastapi.middleware.cors import CORSMiddleware
-
-from src.domains.insight.observability import metrics_middleware, start_metrics_server, metrics_enabled
-
 from src.api.middleware import install_request_middleware
 
 from src.api.db_setup import init_database
@@ -723,20 +755,6 @@ def _check_and_sync_templates() -> bool:
 
 
 im_engine = None
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
-metrics_middleware(app)
-
-if metrics_enabled():
-    start_metrics_server()
 
 try:
     from src.domains.insight.observability.otel import instrument_fastapi
@@ -758,4 +776,5 @@ server_common.assert_route_registry_unique(app)
 if __name__ == "__main__":
     import uvicorn
     _port = int(os.environ.get("GRAPE_PORT", "38080"))
-    uvicorn.run("src.api.grape_server:app", host="0.0.0.0", port=_port, workers=1)
+    uvicorn.run("src.api.grape_server:app", host="0.0.0.0", port=_port, workers=1,
+                proxy_headers=False)

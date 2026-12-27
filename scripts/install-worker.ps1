@@ -748,7 +748,7 @@ if (-not (Test-Path $VenvPip) -or -not (_VenvPipOk)) {
 # Issue #2092: add pymysql — src/kernel/mysql_compat.py imports it at module level and
 # ships in the worker package; the task path also reaches the mgmt public face
 # (controller domain DB) so a missing pymysql fails the task stream on packed workers.
-$workerDeps = @("aiohttp", "bcrypt", "click", "httpx", "cubesandbox", "devbox-sdk", "requests", "cryptography", "fastapi", "pyyaml", "pymysql", "dbutils", "ruff", "pytest", "pytest-asyncio", "pytest-timeout", "sqlalchemy")
+$workerDeps = @("aiohttp", "bcrypt", "click", "httpx", "cubesandbox", "devbox-sdk", "requests", "cryptography", "fastapi", "pyyaml", "pymysql", "dbutils", "ruff", "pytest", "pytest-asyncio", "pytest-timeout", "sqlalchemy", "opentelemetry-sdk", "opentelemetry-exporter-otlp-proto-http", "lark-oapi")
 $pyprojectFile = Join-Path $Dir "pyproject.toml"
 if (Test-Path $pyprojectFile) {
     $pipIndex = $env:PIP_INDEX_URL
@@ -779,6 +779,55 @@ if (Test-Path $pyprojectFile) {
         }
     }
 }
+
+$smokeCode = @'
+import importlib
+import sys
+
+install_dir = sys.argv[1]
+sys.path.insert(0, install_dir)
+modules = (
+    "src.kernel.config",
+    "src.kernel.lock",
+    "src.lock",
+    "src.kernel.session_manager",
+    "src.domains.runtime.engine.agent",
+    "src.domains.runtime.engine.branch_guard",
+    "src.domains.runtime.vcs.api_client",
+    "src.kernel.otel",
+    "src.api.deps",
+    "src.api.auth_caps",
+    "src.api.contracts_wiring",
+    "opentelemetry.sdk",
+    "lark_oapi",
+)
+missing = []
+for name in modules:
+    try:
+        importlib.import_module(name)
+    except Exception as exc:
+        missing.append("%s (%s: %s)" % (name, exc.__class__.__name__, exc))
+if missing:
+    print("; ".join(missing))
+    raise SystemExit(1)
+'@
+$prevSmokeEAP = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+$smokeOut = $null
+$smokeCodeExit = 1
+Push-Location $Dir
+try {
+    $smokeOut = & $VenvPy -c $smokeCode $Dir 2>&1
+    $smokeCodeExit = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $prevSmokeEAP
+    Pop-Location
+}
+if ($smokeCodeExit -ne 0) {
+    Log "!!! New code import smoke check failed: $($smokeOut -join ' ')"
+    Fail "New worker package import smoke check failed (bad package or missing capability dependency); install/upgrade aborted, old code untouched"
+}
+Log "New code import smoke check passed"
 
 # ===== 4.5 安装 grape CLI（离线 wheel 优先——grape wheel 为纯 Python 平台无关，回退在线）=====
 $grapeWheel = $null
@@ -826,6 +875,7 @@ if (Test-Path $EnvFile) {
 
 $LegacyMaxConcurrentDefault = 20
 $MaxConcurrentCap = 20
+$MinConcurrent = 2
 function Resolve-WorkerMaxConcurrent {
     param(
         [string]$EnvValue = $null,
@@ -847,12 +897,22 @@ function Resolve-WorkerMaxConcurrent {
     if ($null -ne $max) {
         return [pscustomobject]@{ Value = $max; Source = 'explicit' }
     }
-    if ($TotalMemoryBytes -gt 0) {
-        $max = [long][math]::Floor($TotalMemoryBytes / 1.5GB)
-        if ($max -lt 1) { $max = 1 }
+    $cpuCount = [Environment]::ProcessorCount
+    if ($TotalMemoryBytes -gt 0 -and $cpuCount -gt 0) {
+        $byMem = [long][math]::Floor($TotalMemoryBytes / 1.5GB)
+        $byCpu = [long]$cpuCount * 2
+        $byNproc = [long][math]::Min($MaxConcurrentCap, [math]::Max($MinConcurrent, $cpuCount))
+        $max = $byMem
+        if ($byCpu -lt $max) { $max = $byCpu }
+        if ($byNproc -lt $max) { $max = $byNproc }
         if ($max -gt $MaxConcurrentCap) { $max = $MaxConcurrentCap }
+        if ($max -lt $MinConcurrent) { $max = $MinConcurrent }
     } else {
-        $max = $MaxConcurrentCap
+        if ($cpuCount -gt 0) {
+            $max = [long][math]::Min($MaxConcurrentCap, [math]::Max($MinConcurrent, $cpuCount))
+        } else {
+            $max = $MaxConcurrentCap
+        }
     }
     return [pscustomobject]@{ Value = $max; Source = 'derived' }
 }
@@ -1376,5 +1436,3 @@ if ($installOutcome -eq "installed") {
     Log "  Manual intervention needed: inspect $workerLog, then start the daemon manually: powershell -NoProfile -ExecutionPolicy Bypass -File $startScript"
     Log "  Suggested next step: fix the cause above, then re-run the installer"
 }
-
-

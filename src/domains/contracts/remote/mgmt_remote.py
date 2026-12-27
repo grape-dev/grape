@@ -43,6 +43,38 @@ class MgmtServiceRemote(MgmtService):
     def get_scene_pool_engine_ids(self, scene_id: str) -> list:
         return self.client.get(f"/internal/scenes/{scene_id}/engine-ids")
 
+    def resolve_registered_scene_id(self, scene_id: str, repo_key: str = "") -> str:
+        res = self.client.get(f"/internal/scene-resolve/{scene_id}",
+                              params={"repo_key": repo_key}) or {}
+        return str((res or {}).get("scene_id") or "")
+
+    def get_repo_scene(self, repo_key: str) -> str:
+        res = self.client.get(f"/internal/repos/{repo_key}/scene-id") or {}
+        return str((res or {}).get("scene_id") or "")
+
+    def get_default_fallback_scene(self, repo_key: str) -> str:
+        res = self.client.get(f"/internal/repos/{repo_key}/scene-id") or {}
+        return str((res or {}).get("fallback") or "")
+
+    def trusted_proxies(self) -> list:
+        res = self.client.get("/internal/trusted-proxies") or {}
+        return list((res or {}).get("items") or [])
+
+    def resolve_client_ip(self, peer: str, forwarded_for: str = "",
+                          proxy_mark: str = "") -> str:
+        res = self.client.post("/internal/client-ip", json_data={
+            "peer": peer or "", "forwarded_for": forwarded_for or "",
+            "proxy_mark": proxy_mark or ""}) or {}
+        return str((res or {}).get("ip") or "")
+
+    def repo_org_id(self, repo_key: str) -> str:
+        res = self.client.get(f"/internal/repos/{repo_key}/org-id") or {}
+        return str((res or {}).get("org_id") or "")
+
+    def is_org_personal(self, org_id: int) -> bool:
+        res = self.client.get(f"/internal/orgs/{int(org_id)}/personal") or {}
+        return bool((res or {}).get("personal"))
+
     def verify_session_token(self, token_hash: str) -> dict:
         return self.client.post("/internal/tokens/verify", {"token_hash": token_hash})
 

@@ -418,6 +418,20 @@
 
       <!-- Workers 卡片网格 -->
       <template v-else>
+        <div v-if="needsReissue.length" class="rtv-reissue">
+          <div class="rtv-reissue-title">{{ t('reissue.title') }}</div>
+          <div
+            v-for="it in needsReissue"
+            :key="it.credential_id"
+            class="rtv-reissue-row"
+          >
+            <span class="rtv-reissue-dot">!</span>
+            <span class="rtv-reissue-name"
+              >{{ it.device_name || it.name || t('reissue.unnamed') }}</span
+            >
+          </div>
+        </div>
+
         <EmptyState
           v-if="!devices.length"
           :kind="hasActiveFilters ? 'search' : 'empty'"
@@ -431,6 +445,7 @@
             + {{ t('action.add_device') }}
           </button>
         </EmptyState>
+
         <div v-else class="rtv-grid">
           <div
             v-for="d in sortedDevices"
@@ -1779,7 +1794,7 @@
                       v-model.number="dbxForm.maxSandbox"
                       type="number"
                       min="1"
-                      max="20"
+                      :max="DBX_MAX_SANDBOXES || ''"
                       class="rtv-cred-input"
                       style="width: 120px"
                       :placeholder="t('devbox.max_sandboxes_ph')"
@@ -1839,7 +1854,7 @@
                   </button>
                   <div class="rtv-cred-desc">{{ t('devbox.result_install_desc') }}</div>
                   <div class="rtv-cred-btns" style="margin-top: 12px">
-                    <button class="bt bt-o" @click="dbxResult = null; dbxForm.name = ''; dbxForm.maxSandbox = 10">{{ t('action.close') }}</button>
+                    <button class="bt bt-o" @click="dbxResult = null; dbxForm.name = ''; dbxForm.maxSandbox = DBX_DEFAULT_SANDBOXES">{{ t('action.close') }}</button>
                   </div>
                 </template>
               </div>
@@ -1961,6 +1976,7 @@ const loaded = ref(false)
 const loadError = ref('')
 const runtimes = ref([])
 const devices = ref([])
+const needsReissue = ref([])
 const rtTotal = ref(0)
 const devTotal = ref(0)
 // Issue #4952：统计口径改用服务端匹配结果集的健康分布（与分页解耦）
@@ -2069,7 +2085,8 @@ const devboxAutoEnabled = isFeatureEnabled('devbox_auto', false)
 const {
   dbxExpanded, dbxBusy, dbxForm, dbxResult, dbxError, DBX_CONSOLE_LABEL,
   dbxExisting, dbxLlmReady, dbxPoolOk, dbxInstall,
-  loadDevboxStatus, stopDbxInstallPoll, doDevboxAutoCreate,
+  loadDevboxStatus, startDbxInstallPoll, stopDbxInstallPoll, doDevboxAutoCreate,
+  checkDbxLlmReady,
   dbxValidationState, dbxValidationLabel, doDevboxRevalidate, doDevboxRegenerateAfterRevoke,
 } = useDevboxCredentials({
   api: () => G.API,
@@ -2080,6 +2097,15 @@ const {
   revoke: revokeCredential,
   devboxAutoEnabled,
 })
+// DevBox 沙箱上限/默认值（五源：1.来源=后端 devbox 凭据约束 2.约束=单用户沙箱数帽
+// 数值来源：env VITE_DEVBOX_MAX_SANDBOXES / VITE_DEVBOX_DEFAULT_SANDBOXES 覆盖
+// F8: PLACEHOLDER 20/10 → null=功能禁用（同 1221-2 B2 终极配方：env 未设=null=禁用+console.info）
+// 登记 docs/issue-6890/pending-values.md — 不得作为最终默认，仅占位待决策
+const DBX_MAX_SANDBOXES = import.meta.env.VITE_DEVBOX_MAX_SANDBOXES ? Number(import.meta.env.VITE_DEVBOX_MAX_SANDBOXES) : null  // F8: null=禁用
+const DBX_DEFAULT_SANDBOXES = import.meta.env.VITE_DEVBOX_DEFAULT_SANDBOXES ? Number(import.meta.env.VITE_DEVBOX_DEFAULT_SANDBOXES) : null  // F8: null=禁用
+if (!import.meta.env.VITE_DEVBOX_MAX_SANDBOXES) {
+  console.info('[RuntimesView] DBX_MAX_SANDBOXES not set (env VITE_DEVBOX_MAX_SANDBOXES); devbox sandbox limit disabled until backend constraint is confirmed')
+}
 const credForm = reactive({ name: '', scope: 'user', repoKey: '', repoKeysText: '', maxConcurrent: 0 })
 const credResult = ref(null)
 // AI Devspace
@@ -2341,6 +2367,7 @@ function loadRuntimesData() {
     .then(function (d) {
       if (G.window._currentView !== 'runtimes') return
       rtTotal.value = d.total || 0
+      needsReissue.value = d.needs_reissue || []
       rtHealthStats.value = d.health_stats || null
       rtFacets.value = d.facets || null
       if (d.archive_policy) archivePolicy.value = d.archive_policy
@@ -2705,6 +2732,7 @@ function refreshRuntimes() {
             if (G.window._currentView !== 'runtimes') return
             runtimes.value = d.runtimes || []
             rtTotal.value = d.total || 0
+            needsReissue.value = d.needs_reissue || []
             rebuildEngineIndex()
           })
           .catch(function () {})
@@ -3668,6 +3696,7 @@ function doCreateSandboxCredential() {
       let cachedOk = false
       try {
         const cached = JSON.parse(localStorage.getItem('grape_server_base') || 'null')
+        // 五源注释：同上 grape_server_base 5min 缓存 TTL（RuntimesView line 2150）
         if (cached && cached.url && Date.now() - (cached.ts || 0) < 300000) {
           serverUrl = cached.url
           cachedOk = true
@@ -3715,7 +3744,7 @@ function openAddDevicePanel() {
   dbxExpanded.value = false
   dbxResult.value = null
   dbxForm.name = ''
-  dbxForm.maxSandbox = 10
+  dbxForm.maxSandbox = DBX_DEFAULT_SANDBOXES
   credResult.value = null
   credForm.name = ''
   credForm.scope = 'user'
@@ -3885,7 +3914,9 @@ function doCreateEnvWithRetry(baseName, attempt) {
   }
   const repo = currentRepo()
   const repoKey = repo ? repo.fullName : ''
-  const credName = envName.slice(0, 20)
+  // 五源注释：1.来源=credential name 字符上限 2.约束=后端 runtime_credentials.name 列长度 3.影响=环境名截断显示 4.回退=无env覆盖 5.定案=<undecided: 需确认后端列定义>
+  const _credNameLimit = Number(import.meta.env.VITE_CREDENTIAL_NAME_DISPLAY_LIMIT) || null  // null=不截断
+  const credName = _credNameLimit ? envName.slice(0, _credNameLimit) : envName  // <undecided: pending-values>
   // 服务端权威地址（5min localStorage 缓存）回退 origin
   let grapeServer = G.window.location.origin
   try {
@@ -4689,6 +4720,38 @@ onBeforeUnmount(function () {
   height: 7px;
   border-radius: 50%;
   display: inline-block;
+}
+.rtv-reissue {
+  border: 1px solid var(--r, #e5484d);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+.rtv-reissue-title {
+  font-weight: 600;
+  color: var(--r, #e5484d);
+}
+.rtv-reissue-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 6px;
+  font-size: 13px;
+}
+.rtv-reissue-dot {
+  color: #fff;
+  background: var(--r, #e5484d);
+  border-radius: 50%;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+}
+.rtv-reissue-name {
+  font-weight: 600;
 }
 /* 卡片网格 */
 .rtv-grid {

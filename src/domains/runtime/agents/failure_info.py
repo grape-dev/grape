@@ -79,6 +79,7 @@ PHASE_LABELS = {
 
 DEFAULT_ERROR_TYPE = "UnclassifiedFailure"
 DEFAULT_MESSAGE = "任务异常中断，未捕获到原始报错"
+CANCELLED_MESSAGE = "任务已取消，没有失败回报"
 
 ENGINE_START_FAILURE_ERROR_TYPE = "EngineStartFailure"
 ENGINE_START_FAILURE_MESSAGE = (
@@ -864,6 +865,100 @@ def _retry_fields(error_class: str = "", message: str = "", exit_code=None,
     return out
 
 
+MAX_CGROUP_EVENTS = _env_int("GRAPE_FAILURE_INFO_MAX_CGROUP_EVENTS", 32)
+MAX_CGROUP_EVENT_KEY = _env_int("GRAPE_FAILURE_INFO_MAX_CGROUP_EVENT_KEY", 64)
+
+
+def _sanitize_cgroup(raw) -> dict:
+    raw = raw if isinstance(raw, dict) else {}
+    events = raw.get("memory_events")
+    ev_out = None
+    if isinstance(events, dict) and events:
+        parsed = {}
+        for key, val in events.items():
+            if len(parsed) >= MAX_CGROUP_EVENTS:
+                break
+            if isinstance(val, bool):
+                continue
+            _key = _clip(str(key or "").strip(), MAX_CGROUP_EVENT_KEY)
+            if not _key:
+                continue
+            if isinstance(val, int):
+                parsed[_key] = val
+            elif isinstance(val, str):
+                try:
+                    parsed[_key] = int(val.strip())
+                except ValueError:
+                    continue
+        ev_out = parsed or None
+    out: dict = {"memory_events": ev_out}
+    for key in ("memory_peak", "memory_max"):
+        val = raw.get(key)
+        num = None
+        if key == "memory_max" and isinstance(val, str) and val.strip().lower() == "max":
+            num = "max"
+        elif isinstance(val, int) and not isinstance(val, bool):
+            num = val
+        elif isinstance(val, str):
+            try:
+                num = int(val.strip())
+            except ValueError:
+                num = None
+        out[key] = num
+    _baseline = raw.get("oom_kill_baseline")
+    if isinstance(_baseline, int) and not isinstance(_baseline, bool):
+        out["oom_kill_baseline"] = _baseline
+    else:
+        out["oom_kill_baseline"] = None
+    return out
+
+
+def _sanitize_worker_context(worker_context) -> dict:
+    if not isinstance(worker_context, dict) or not worker_context:
+        return {}
+    ctx = {}
+    _ver = _clip(worker_context.get("worker_version"), MAX_ACTOR)
+    if _ver:
+        ctx["worker_version"] = _ver
+    if worker_context.get("upgrade_window") is not None:
+        ctx["upgrade_window"] = bool(worker_context.get("upgrade_window"))
+    _oom_val = worker_context.get("oom_score")
+    if _oom_val is not None:
+        try:
+            ctx["oom_score"] = int(_oom_val)
+        except (TypeError, ValueError):
+            pass
+    chain = worker_context.get("parent_chain")
+    if isinstance(chain, list):
+        from src.domains.runtime.agents.termination_attribution import (
+            PARENT_CHAIN_DEPTH,
+        )
+        ctx["parent_chain"] = [_clip(c, MAX_ACTOR) for c in chain[:PARENT_CHAIN_DEPTH] if str(c or "").strip()]
+    if "cgroup" in worker_context or isinstance(worker_context.get("cgroup"), dict):
+        ctx["cgroup"] = _sanitize_cgroup(worker_context.get("cgroup"))
+    return ctx
+
+
+def apply_termination_attribution(info, attribution) -> dict:
+    if not isinstance(info, dict) or not isinstance(attribution, dict):
+        return info
+    if not info.get("termination_signal"):
+        _sig = _clip(attribution.get("termination_signal"), MAX_ERROR_TYPE)
+        if _sig:
+            info["termination_signal"] = _sig
+    if not info.get("termination_source"):
+        _src = _clip(attribution.get("termination_source"), MAX_PHASE)
+        if _src:
+            info["termination_source"] = _src
+    if info.get("recoverable") is None and attribution.get("recoverable") is not None:
+        info["recoverable"] = bool(attribution.get("recoverable"))
+    if not info.get("worker_context"):
+        _ctx = _sanitize_worker_context(attribution.get("worker_context"))
+        if _ctx:
+            info["worker_context"] = _ctx
+    return info
+
+
 def build_failure_info(*, error_type: str = "", phase: str = "", message: str = "",
                        runtime: str = "", agent: str = "", exit_code=None,
                        phase_label: str = "", module: str = "", port: str = "",
@@ -885,7 +980,10 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
                        sandbox_id=None, engines=None,
                        termination_signal: str = "", termination_source: str = "",
                        worker_context=None, recoverable=None,
-                       root_cause: str = "") -> dict:
+                       root_cause: str = "",
+                       work_branch_source=None, work_branch_declared=None,
+                       work_branch_injected=None, event_type=None,
+                       backend=None) -> dict:
     """构造结构化失败原因；字段统一截断，便于落库与前端分字段展示。
 
     Issue #4887：message 若带 PortNotBound / ModuleNotFoundError 特征，自动补齐
@@ -1017,23 +1115,7 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
     if _src:
         info["termination_source"] = _src
     if isinstance(worker_context, dict) and worker_context:
-        ctx = {}
-        _ver = _clip(worker_context.get("worker_version"), MAX_ACTOR)
-        if _ver:
-            ctx["worker_version"] = _ver
-        if worker_context.get("upgrade_window") is not None:
-            ctx["upgrade_window"] = bool(worker_context.get("upgrade_window"))
-        if worker_context.get("oom_score") is not None:
-            try:
-                ctx["oom_score"] = int(worker_context.get("oom_score"))
-            except (TypeError, ValueError):
-                pass
-        chain = worker_context.get("parent_chain")
-        if isinstance(chain, list):
-            from src.domains.runtime.agents.termination_attribution import (
-                PARENT_CHAIN_DEPTH,
-            )
-            ctx["parent_chain"] = [_clip(c, MAX_ACTOR) for c in chain[:PARENT_CHAIN_DEPTH] if str(c or "").strip()]
+        ctx = _sanitize_worker_context(worker_context)
         if ctx:
             info["worker_context"] = ctx
     if recoverable is not None:
@@ -1042,6 +1124,14 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
     _rc = _normalize_root_cause(root_cause)
     if _rc:
         info["root_cause"] = _rc
+    for _wb_key, _wb_val in (("work_branch_source", work_branch_source),
+                             ("work_branch_declared", work_branch_declared),
+                             ("work_branch_injected", work_branch_injected),
+                             ("event_type", event_type),
+                             ("backend", backend)):
+        if _wb_val is None:
+            continue
+        info[_wb_key] = _clip(_wb_val, MAX_ACTOR)
     return info
 
 
@@ -1236,6 +1326,9 @@ def parse_failure_info(raw) -> dict:
         _engines = _sanitize_engines(data.get("engines"))
         if _engines:
             out["engines"] = _engines
+    for key in _WORK_BRANCH_FAILURE_KEYS:
+        if key in data:
+            out[key] = _clip(data.get(key), MAX_ACTOR)
     return out
 
 
@@ -1342,6 +1435,10 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
         upstream_message=info.get("upstream_message", ""),
         sandbox_id=info.get("sandbox_id"),
         engines=info.get("engines"),
+        termination_signal=info.get("termination_signal", ""),
+        termination_source=info.get("termination_source", ""),
+        worker_context=info.get("worker_context"),
+        recoverable=info.get("recoverable"),
     )
     # Issue #6511：收尾兜底重建时必须保留补偿路径附加的原始 task/event 关联与最后
     # 已知事件；否则 update_event_complete 会把它们从 failure_info 里洗掉。
@@ -1548,6 +1645,21 @@ def _stage_evidence(errors, result: str = ""):
             or _delivery_stage_text(list(errors or []) + [result]))
 
 
+_WORK_BRANCH_FAILURE_KEYS = ("work_branch_source", "work_branch_declared",
+                             "work_branch_injected", "event_type", "backend")
+
+
+def _work_branch_attribution(errors, error_frames=None) -> dict:
+    for entry in list(error_frames or []) + list(errors or []):
+        if not isinstance(entry, dict):
+            continue
+        if "work_branch_source" not in entry and "work_branch_declared" not in entry:
+            continue
+        return {key: _clip(entry.get(key), MAX_ACTOR)
+                for key in _WORK_BRANCH_FAILURE_KEYS}
+    return {}
+
+
 def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
                           fake_completion: bool = False, cause: str = "",
                           error_class: str = "", error_frames=None,
@@ -1635,7 +1747,7 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
                 message = f"{message} | {_summ}" if message else _summ
     except Exception:  # noqa: BLE001 - 归因提取失败不得阻断失败落库
         _term_attr = None
-    return build_failure_info(
+    _info = build_failure_info(
         error_type=error_type,
         phase=phase,
         message=message or f"任务失败（exit_code={exit_code}）",
@@ -1666,6 +1778,10 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
         termination_source=str((_term_attr or {}).get("termination_source") or ""),
         worker_context=(_term_attr or {}).get("worker_context"),
         recoverable=(_term_attr or {}).get("recoverable"))
+    _wb_attr = _work_branch_attribution(errors, error_frames)
+    if _wb_attr:
+        _info.update(_wb_attr)
+    return _info
 
 
 def failure_info_for_stream(status: str, errors=None, result: str = "",
@@ -1941,8 +2057,11 @@ def failure_info_for_compensation(*, task_status: str = "", errors=None,
     - 原始证据缺失 → 用 ``last_known_event`` + 阶段 + 终态三元组组成 ``alternative_evidence``，
       message 保留「原始回报丢失」标记并附带替代证据；任务已终态而事件仍活跃且无证据时
       判为无进展挂起（``NoProgressHang``）；
+    - 取消终态例外：取消本就没有失败回报，不标记缺失、不写「原始回报丢失」（Issue #7102）；
     - 两种情况都附加 ``last_known_event`` 与 ``original_task_id`` / ``original_event_seq``。
     """
+    _task_status = (task_status or "").strip()
+    _cancelled = _task_status == "cancelled"
     _errs = normalize_task_errors(errors)
     _task_result = str(result or "").strip()
     # 结构化 errors 条目（dict）需转成可读文本再归因，否则 str(dict) 会把
@@ -1981,7 +2100,7 @@ def failure_info_for_compensation(*, task_status: str = "", errors=None,
     if isinstance(last_known_event, dict):
         _lke_status = str(last_known_event.get("status") or "").strip()
     _evidence = _original_error_evidence(_errs_attrib, _task_result)
-    _missing = not _evidence
+    _missing = not _evidence and not _cancelled
     if _missing and original_stalled is None and not _stalled:
         # 原任务已终态、事件却仍在活跃态且无任何错误/结论：没有任何回报，只能按
         # 无进展挂起（回报丢失）归因，而不是猜成某类进程退出。
@@ -2057,7 +2176,8 @@ def failure_info_for_compensation(*, task_status: str = "", errors=None,
             stalled=_stalled, finish_reason=original_finish_reason,
             terminal=original_terminal, exit_code=exit_code, stall=_stall)
         info["alternative_evidence"] = _evidence_map
-        info["message"] = _alternative_evidence_message(info, _evidence_map)
+        info["message"] = (CANCELLED_MESSAGE if _cancelled
+                           else _alternative_evidence_message(info, _evidence_map))
         if _stalled and isinstance(_stall, dict) and _stall:
             _detail = {k: v for k, v in _stall.items()
                        if k != "stalled" and v is not None}

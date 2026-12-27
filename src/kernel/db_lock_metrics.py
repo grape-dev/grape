@@ -93,6 +93,34 @@ def hold_max_s() -> float:
     return _env_float(HOLD_MAX_ENV, 5.0)
 
 
+OWNER_HOLD_MAX_ENV = "DB_LOCK_OWNER_HOLD_MAX_S"
+OWNER_HOLD_MAX_DEFAULT = "/api/dashboard/ops/overview=3"
+
+
+def owner_hold_max_overrides() -> dict[str, float]:
+    raw = os.environ.get(OWNER_HOLD_MAX_ENV, OWNER_HOLD_MAX_DEFAULT)
+    out: dict[str, float] = {}
+    for item in str(raw or "").split(","):
+        owner, sep, value = item.rpartition("=")
+        if not sep:
+            continue
+        try:
+            out[owner.strip()] = float(value)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def hold_max_for_owner(owner: str) -> float:
+    limit = hold_max_s()
+    if limit <= 0:
+        return limit
+    override = owner_hold_max_overrides().get(str(owner or ""))
+    if override is not None:
+        return min(limit, override)
+    return limit
+
+
 BG_ACQUIRE_TIMEOUT_ENV = "DB_LOCK_BG_ACQUIRE_TIMEOUT_S"
 _BG_ACQUIRE_TIMEOUT_DEFAULT_S = 300.0
 LEAK_AUTO_RESET_ENV = "DB_LOCK_LEAK_AUTO_RESET"
@@ -396,6 +424,7 @@ _HOLD_MAX_REPORTED: dict[str, float] = {}
 _HOLD_MAX_REPORTED_LOCK = threading.Lock()
 _STACK_LINE_MAX = 200
 _STACK_FRAMES = 12
+_MODULE_FILE = os.path.abspath(__file__)
 
 
 def _report_fork_under_lock() -> None:
@@ -646,7 +675,7 @@ def over_hold_budget(now: float | None = None) -> bool:
 
     供「幂等追加写」在临界区内判断是否降级为无锁短事务。只读快照，不取锁、不 kill。
     """
-    limit = hold_max_s()
+    limit = hold_max_for_owner(_owner_key())
     if limit <= 0:
         return False
     now = time.perf_counter() if now is None else float(now)
@@ -834,6 +863,8 @@ class TrackedRLock:
                 owners.append(owner)
                 st["depth"] = len(locks)
                 first = st["depth"] == 1
+        if first and hold_max_s() > 0:
+            st["acquire_stack"] = _sampled_acquire_stack()
         if waited >= _SLOW_WAIT_S:
             try:
                 _log().warning(
@@ -1002,7 +1033,7 @@ class TrackedRLock:
                 )
             except Exception as _le:
                 _dbg.debug("db_lock slow-hold log failed: %s", _le)
-        limit = hold_max_s()
+        limit = hold_max_for_owner(st["owner"])
         if limit > 0 and held >= limit:
             if _HOLD_MAX_HITS is not None:
                 try:
@@ -1020,7 +1051,9 @@ class TrackedRLock:
                          if (now - ts) >= max(dedup_s, 60.0)]
                 for key in stale:
                     _HOLD_MAX_REPORTED.pop(key, None)
-            stack = _sampled_holder_stack(st.get("tid")) if sample else []
+            stack = ((st.get("acquire_stack")
+                      or _sampled_acquire_stack(st.get("tid")))
+                     if sample else [])
             try:
                 _log().error(
                     "db_lock hold max exceeded: held=%.2fs limit=%.2fs owner=%s "
@@ -1158,9 +1191,26 @@ def _truncate_stack(stack: list[str], *, frames: int = _STACK_FRAMES,
     return out
 
 
-def _sampled_holder_stack(tid: Any) -> list[str]:
-    """当前线程栈（截断后），供超预算 ERROR 附带持有点栈线索。"""
-    return _truncate_stack(_holder_stack(tid, limit=_STACK_FRAMES))
+def _sampled_acquire_stack(tid: Any = None) -> list[str]:
+    """指定线程（默认当前线程）的业务栈，剔除本模块自身的埋点/采样帧（Issue #7078）。
+
+    采样发生在锁获取处：此刻线程停在 ``acquire`` 链上，若不剔除本文件的帧，栈尾
+    会全是埋点函数本身；剔除后栈尾即真正调用 ``with lock:`` 的业务代码。
+    """
+    if tid is None:
+        tid = threading.get_ident()
+    try:
+        frame = sys._current_frames().get(int(tid))
+    except Exception:
+        frame = None
+    if frame is None:
+        return []
+    try:
+        summaries = [s for s in traceback.extract_stack(frame)
+                     if os.path.abspath(s.filename) != _MODULE_FILE]
+        return _truncate_stack(traceback.format_list(summaries), frames=_STACK_FRAMES)
+    except Exception:
+        return []
 
 
 def last_hold_snapshot() -> dict | None:

@@ -710,13 +710,29 @@ def delete_install_host(hid: str, user: dict = Depends(require_admin)):
         raise HTTPException(status_code=404, detail={"code": 404, "message": "host not found"})
     cred_id = row[2]
     from src.kernel.session_manager import db, db_lock
+    from src.domains.runtime import public as _rt_pub
+    _revoke_snap = None
+    try:
+        _revoke_snap = _rt_pub.runtime_credential_revoke_snapshot(cred_id)
+    except Exception as e:
+        log.warning(f"install: host delete tombstone snapshot failed (host={hid} cred={cred_id}): {e}")
     revoked = False
     try:
-        from src.domains.runtime import public as _rt_pub
         _rt_pub.delete_runtime_credential(str(cred_id))
         revoked = True
     except Exception as e:
         log.warning(f"install: machine credential revoke failed (host={hid} cred={cred_id}): {e}")
+    if revoked and _revoke_snap and _revoke_snap.get("token_hash"):
+        try:
+            from src.domains.insight.public import write_tombstone as _write_tb
+            _write_tb(int(cred_id or 0), _revoke_snap["token_hash"],
+                      name=_revoke_snap["name"], device_name=_revoke_snap["device_name"],
+                      owner_name=_revoke_snap["owner_name"], org_id=_revoke_snap["org_id"],
+                      scope=_revoke_snap["scope"], owner_id=_revoke_snap["owner_id"],
+                      repo_key=_revoke_snap["repo_key"])
+        except Exception as _tb_e:
+            log.warning(f"install: host delete tombstone write failed "
+                        f"(host={hid} cred={cred_id}): {_tb_e}")
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM grape_t_install_hosts WHERE id=?", (hid,))

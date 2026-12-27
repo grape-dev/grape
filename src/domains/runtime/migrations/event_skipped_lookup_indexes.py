@@ -90,8 +90,8 @@ def ensure_event_skipped_lookup_indexes() -> None:
     except Exception as _e:
         log.warning(f"table_ownership 不可用，按本域处理建索引: {_e}")
 
-    from src.api.db_setup import _mysql_backend
-    is_mysql = _mysql_backend()
+    from src.kernel.session_manager import _is_mysql_backend
+    is_mysql = _is_mysql_backend()
     with db_lock:
         c = db.cursor()
         for spec in _INDEXES:
@@ -126,10 +126,10 @@ def ensure_event_skipped_lookup_indexes() -> None:
 
 
 def verify_event_skipped_lookup_indexes() -> None:
-    from src.api.db_setup import _mysql_backend
+    from src.kernel.session_manager import _is_mysql_backend
     from src.kernel.session_manager import db as conn
 
-    is_mysql = _mysql_backend()
+    is_mysql = _is_mysql_backend()
     cur = conn.cursor()
     for spec in _INDEXES:
         expected = _expected_shape(spec, is_mysql)

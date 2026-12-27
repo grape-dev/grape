@@ -16,6 +16,25 @@ from src.kernel.endpoint_guard import PinnedHTTPSConnection, default_ssl_context
 CHECK_SCHEMA = "schema"
 SEVERITY_ERROR = "error"
 SEVERITY_WARNING = "warning"
+PLUGIN_VALIDATOR_UNAVAILABLE = "PLUGIN_VALIDATOR_UNAVAILABLE"
+
+
+class SchemaDependencyUnavailable(RuntimeError):
+
+    error_code = PLUGIN_VALIDATOR_UNAVAILABLE
+
+    def __init__(self, package: str, reason: str):
+        self.package = package
+        self.reason = reason
+        super().__init__(f"插件校验依赖缺失: {package}（{reason}）")
+
+    def as_detail(self) -> dict:
+        return {
+            "error_code": self.error_code,
+            "missing_package": self.package,
+            "message": f"插件校验依赖缺失，暂时无法完成校验：{self.package}",
+            "hint": f"在 mgmt 运行时环境安装 {self.package} 后重试",
+        }
 
 
 @dataclass
@@ -76,7 +95,10 @@ def _hint_for(message: str) -> str:
 def _raw_schema_errors(manifest: dict) -> list[ValidationError]:
     import re
 
-    from jsonschema import Draft202012Validator
+    try:
+        from jsonschema import Draft202012Validator
+    except ImportError as exc:
+        raise SchemaDependencyUnavailable("jsonschema", f"{type(exc).__name__}: {exc}") from exc
 
     schema = load_plugin_schema()
     validator = Draft202012Validator(schema)

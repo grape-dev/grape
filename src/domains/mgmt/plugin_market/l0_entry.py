@@ -53,7 +53,7 @@ def _schema_errors(manifest) -> list:
     name = schema_manifest.get("name") if isinstance(schema_manifest, dict) else None
     if isinstance(name, str) and name.startswith("@"):
         try:
-            from src.api.plugin_security import parse_plugin_name
+            from src.domains.mgmt.plugin_market.security import parse_plugin_name
             _owner, bare = parse_plugin_name(name)
             if bare:
                 schema_manifest = dict(schema_manifest, name=bare)

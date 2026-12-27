@@ -143,3 +143,37 @@ def test_preflight_passes_when_contracts_complete(tmp_path):
     check = next(c for c in json.loads(r.stdout)["checks"]
                  if c["check"] == "contracts_registry")
     assert check["ok"] is True, check
+
+
+def _load_deploy_preflight():
+    import importlib.util
+
+    name = "deploy_preflight_under_test"
+    spec = importlib.util.spec_from_file_location(name, SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _cluster_conf_text() -> str:
+    return (ROOT / "deploy" / "nginx-grape-cluster.conf").read_text(encoding="utf-8")
+
+
+def test_preflight_route_check_recognizes_a2a_base_sha_to_worker():
+    """Issue #7649：/api/a2a/base-sha 分流归 worker，四进程网关在场性校验通过。"""
+    mod = _load_deploy_preflight()
+    check = mod.check_upstream_role_sources(
+        [mod.NginxSource("cluster", _cluster_conf_text())])
+    assert check.ok is True, check.detail
+    assert "缺 location /api/a2a/base-sha" not in check.detail
+
+
+def test_preflight_route_check_flags_missing_a2a_base_sha_location():
+    """Issue #7649：模板漏掉 base-sha 分流时必须点名 warn，而不是静默通过。"""
+    mod = _load_deploy_preflight()
+    text = _cluster_conf_text().replace(
+        "location /api/a2a/base-sha/", "location /api/a2a/_removed/")
+    check = mod.check_upstream_role_sources(
+        [mod.NginxSource("cluster", text)])
+    assert "缺 location /api/a2a/base-sha" in check.detail

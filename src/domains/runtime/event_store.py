@@ -532,10 +532,42 @@ def release_event_guard_on_cursor(c, repo_key: str, issue_id: str,
         (repo_key, issue_id, agent_type, seq))
 
 
+def bind_stage_guard_seq_on_cursor(c, repo_key: str, issue_id: str,
+                                   agent_type: str, seq: int, *,
+                                   previous_seq: int = 0) -> None:
+    """在调用方事务内把阶段守卫绑定到新事件 seq；调用方负责 commit。"""
+    _seq = int(seq or 0)
+    if _seq <= 0:
+        return
+    iid = issue_id or "#0"
+    c.execute(
+        "INSERT OR IGNORE INTO event_active_guard "
+        "(repo_key, issue_id, agent_type, seq, created_at) VALUES (?,?,?,?,?)",
+        (repo_key, iid, agent_type, _seq, utc_now_iso()))
+    c.execute(
+        "UPDATE event_active_guard SET seq=? WHERE repo_key=? AND issue_id=? "
+        "AND agent_type=? AND (seq=0 OR seq=?)",
+        (_seq, repo_key, iid, agent_type, int(previous_seq or 0)))
+
+
 def close_inflight_events_for_handoff_on_cursor(
         c, repo_key: str, issue_id: str, *, target_scene_id: str = "",
         source_scene_id: str = "", target_node: str = "",
-        reason: str = "", exclude_seqs=()) -> list:
+        reason: str = "", exclude_seqs=(),
+        superseded_by_seq: int = 0,
+        agent_type: str = _ISSUE_NODE_AGENT) -> list:
+    """在调用方事务内把原场景在途节点迁到 ``superseded``，返回回滚快照。
+
+    调用方负责 ``commit``/``rollback``：本函数抛出的异常由调用方回滚整个事务，
+    满足「收口失败则移交整体回滚，不半途提交」。默认只处理 ``agent_type='issue'``
+    的同阶段节点；``completed`` 不覆盖。
+
+    场景范围：除 ``target_scene_id`` 外的全部旧场景；第三方发起的移交可能已刷新
+    Issue 绑定场景，故以目标场景作为收口边界。
+    收口写入 superseded_by_seq / superseded_reason / target_scene_id 留痕，同时
+    释放阶段守卫，不触发排队 drain。返回每个被收口事件的原始字段快照，供派发
+    失败时精确还原。
+    """
     _issue = issue_id or "#0"
     _exclude = set()
     for _s in (exclude_seqs or ()):
@@ -543,9 +575,14 @@ def close_inflight_events_for_handoff_on_cursor(
             _exclude.add(int(_s))
         except (TypeError, ValueError):
             continue
-    _source = str(source_scene_id or "").strip()
     _target = str(target_scene_id or "").strip()
     _node = str(target_node or "").strip()
+    _stage = str(agent_type or _ISSUE_NODE_AGENT).strip() or _ISSUE_NODE_AGENT
+    _sup_seq = 0
+    try:
+        _sup_seq = int(superseded_by_seq or 0)
+    except (TypeError, ValueError):
+        _sup_seq = 0
     _now = utc_now_iso()
     _status_ph = ",".join("?" for _ in _HANDOFF_CLOSEABLE_STATUSES)
     c.execute(
@@ -553,17 +590,15 @@ def close_inflight_events_for_handoff_on_cursor(
         "FROM events "
         f"WHERE repo_key=? AND issue_id=? AND agent_type=? "
         f"AND status IN ({_status_ph}) ORDER BY seq ASC",
-        (repo_key, _issue, _ISSUE_NODE_AGENT, *_HANDOFF_CLOSEABLE_STATUSES))
+        (repo_key, _issue, _stage, *_HANDOFF_CLOSEABLE_STATUSES))
     snapshots: list = []
-    for seq, status, scene_id, agent_type, payload_raw, result_raw, completed_at in (
+    for seq, status, scene_id, row_agent, payload_raw, result_raw, completed_at in (
             c.fetchall() or []):
         _seq = int(seq or 0)
         if _seq <= 0 or _seq in _exclude:
             continue
         _scene = str(scene_id or "").strip()
         if _target and _scene == _target:
-            continue
-        if _source and _scene and _scene != _source:
             continue
         try:
             _payload = json.loads(payload_raw or "{}")
@@ -578,10 +613,15 @@ def close_inflight_events_for_handoff_on_cursor(
             "handed_off_to_node": _node,
             "handed_off_at": _now,
             "handed_off_from_status": _from_status,
+            "target_scene_id": _target,
+            "superseded_at": _now,
         })
         if reason:
             _payload["handed_off_reason"] = reason[:200]
-        _note = (f"[handed_off] cross-pipeline → {_target}/{_node}"
+            _payload["superseded_reason"] = reason[:200]
+        if _sup_seq > 0:
+            _payload["superseded_by_seq"] = _sup_seq
+        _note = (f"[superseded] [handed_off] cross-pipeline → {_target}/{_node}"
                  + (f": {reason[:100]}" if reason else ""))
         c.execute(
             "UPDATE events SET status='superseded', payload=?, result=?, "
@@ -590,11 +630,135 @@ def close_inflight_events_for_handoff_on_cursor(
         release_event_guard_on_cursor(c, repo_key, _issue, str(agent_type or ""), _seq)
         snapshots.append({
             "seq": _seq, "repo_key": repo_key, "issue_id": _issue,
-            "agent_type": str(agent_type or ""), "status": _from_status,
+            "agent_type": str(row_agent or _stage), "status": _from_status,
             "payload": payload_raw or "{}", "result": result_raw or "",
             "completed_at": completed_at or "",
         })
     return snapshots
+
+
+def stamp_superseded_by_seq_on_cursor(c, seqs, superseded_by_seq: int) -> None:
+    """把本事务收口事件的 ``superseded_by_seq`` 指向最终落库的新事件 seq。"""
+    try:
+        _sup_seq = int(superseded_by_seq or 0)
+    except (TypeError, ValueError):
+        return
+    if _sup_seq <= 0:
+        return
+    for _s in (seqs or ()):
+        try:
+            _seq = int(_s)
+        except (TypeError, ValueError):
+            continue
+        if _seq <= 0:
+            continue
+        c.execute("SELECT status, payload FROM events WHERE seq=?", (_seq,))
+        row = c.fetchone()
+        if not row or str(row[0] or "") != "superseded":
+            continue
+        try:
+            _payload = json.loads(row[1] or "{}")
+        except Exception:
+            _payload = {}
+        if not isinstance(_payload, dict):
+            _payload = {}
+        if _payload.get("superseded_by_seq") == _sup_seq:
+            continue
+        _payload["superseded_by_seq"] = _sup_seq
+        c.execute("UPDATE events SET payload=? WHERE seq=?",
+                  (json.dumps(_payload, ensure_ascii=False), _seq))
+
+
+def find_cross_scene_handoff_for_scene(repo_key: str, issue_id: str,
+                                       target_scene_id: str, *,
+                                       holder_seq: int = 0) -> dict:
+    """查找本单目标场景等于 ``target_scene_id`` 且有效的 cross_scene_handoff。
+
+    命中返回最近一条 ``{seq, target_scene_id, target_node, scene_id}``；无命中或
+    查询失败返回 ``{}``。供 a2a 派发在通道被旧域事件占用时判断是否属于明确移交
+    的接管范围：``holder_seq`` 为当前旧域持有事件时，仅采纳序号晚于它的移交记录；
+    已随失败回滚标记 withdrawn 的移交审计行不再作为接管依据。
+    """
+    _target = str(target_scene_id or "").strip()
+    if not (_target and repo_key):
+        return {}
+    try:
+        _holder = int(holder_seq or 0)
+    except (TypeError, ValueError):
+        _holder = 0
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT seq, scene_id, payload FROM events "
+                "WHERE repo_key=? AND issue_id=? AND event_type='cross_scene_handoff' "
+                "ORDER BY seq DESC LIMIT 20",
+                (repo_key, issue_id or "#0"))
+            rows = c.fetchall() or []
+        for seq, scene_id, payload_raw in rows:
+            try:
+                _payload = json.loads(payload_raw or "{}")
+            except Exception:
+                _payload = {}
+            if not isinstance(_payload, dict):
+                _payload = {}
+            _row_seq = int(seq or 0)
+            if _holder > 0 and _row_seq <= _holder:
+                continue
+            if _payload.get("handoff_withdrawn"):
+                continue
+            _payload_target = str(_payload.get("target_scene_id") or "").strip()
+            _row_scene = str(scene_id or "").strip()
+            if _payload_target == _target or (not _payload_target
+                                              and _row_scene == _target):
+                return {
+                    "seq": _row_seq,
+                    "target_scene_id": _payload_target or _row_scene,
+                    "target_node": str(_payload.get("target_node") or "").strip(),
+                    "scene_id": _row_scene,
+                }
+        return {}
+    except Exception as e:
+        log.warning(f"find_cross_scene_handoff_for_scene failed repo={repo_key} "
+                    f"issue={issue_id}: {e}")
+        return {}
+
+
+def withdraw_cross_scene_handoff(handoff_seq: int, reason: str = "") -> None:
+    """把已回滚的 cross_scene_handoff 审计行标记失效，不再触发后续接管。"""
+    try:
+        _seq = int(handoff_seq or 0)
+    except (TypeError, ValueError):
+        return
+    if _seq <= 0:
+        return
+    try:
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT payload FROM events WHERE seq=? AND "
+                "event_type='cross_scene_handoff'", (_seq,))
+            row = c.fetchone()
+            if not row:
+                return
+            try:
+                _payload = json.loads(row[0] or "{}")
+            except Exception:
+                _payload = {}
+            if not isinstance(_payload, dict):
+                _payload = {}
+            _payload["handoff_withdrawn"] = True
+            if reason:
+                _payload["handoff_withdrawn_reason"] = str(reason)[:200]
+            c.execute("UPDATE events SET payload=? WHERE seq=?",
+                      (json.dumps(_payload, ensure_ascii=False), _seq))
+            db.commit()
+    except Exception as e:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        log.warning(f"withdraw_cross_scene_handoff failed seq={handoff_seq}: {e}")
 
 
 def reopen_handed_off_events(snapshots) -> list:
@@ -1132,7 +1296,7 @@ def requeue_a2a_event_engine_unreachable(
             row = c.execute(
                 "SELECT repo_key, issue_id, agent_type, payload, status, idempotency_key, "
                 "skill FROM events WHERE seq=?", (seq,)).fetchone()
-            if not row or str(row[4] or "") not in ("running", "dispatched"):
+            if not row or str(row[4] or "") not in ("pending", "running", "dispatched"):
                 return {}
             _repo_key, _issue_id, _agent_type, _raw, _status, _ik, _skill = row
             try:
@@ -1185,7 +1349,7 @@ def requeue_a2a_event_engine_unreachable(
             c.execute(
                 "UPDATE events SET status='queued', payload=?, result=?, skill=?, "
                 "started_at='', completed_at='', exit_code=NULL "
-                "WHERE seq=? AND status IN ('running','dispatched')",
+                "WHERE seq=? AND status IN ('pending','running','dispatched')",
                 (json.dumps(payload, ensure_ascii=False), result,
                  _effective_skill, seq))
             ok = c.rowcount == 1
@@ -1214,6 +1378,67 @@ def requeue_a2a_event_engine_unreachable(
     return {"queued": True, "queue_seq": seq, "seq": seq,
             "reason": reason, "expires_at": expires_at,
             "dedup_key": _dedup_key, "ttl_seconds": ttl}
+
+
+def defer_event_capacity_busy(seq: int, *, dispatch: dict | None = None,
+                              reason: str = "engine_capacity_busy",
+                              defer_seconds: float = 30,
+                              bump_attempts: bool = False) -> dict:
+    seq = int(seq or 0)
+    if seq <= 0:
+        return {}
+    from datetime import datetime, timedelta, timezone as _tz
+    now = datetime.now(_tz.utc)
+    now_iso = now.isoformat()
+    _defer = max(0.0, float(defer_seconds or 0))
+    next_attempt_at = (now + timedelta(seconds=_defer)).isoformat()
+    expires_at = (now + timedelta(seconds=86400)).isoformat()
+    with db_lock:
+        c = db.cursor()
+        try:
+            row = c.execute(
+                "SELECT payload, status FROM events WHERE seq=?", (seq,)).fetchone()
+            if not row or str(row[1] or "") not in ("pending", "running", "dispatched", "queued"):
+                return {}
+            try:
+                payload = json.loads(row[0] or "{}")
+            except Exception:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            qinfo = payload.get("_capacity_busy")
+            if not isinstance(qinfo, dict):
+                qinfo = {}
+            qinfo.update({
+                "state": "queued",
+                "reason": reason or "engine_capacity_busy",
+                "dispatch": dict(dispatch or qinfo.get("dispatch") or {}),
+                "enqueued_at": qinfo.get("enqueued_at") or now_iso,
+                "next_attempt_at": next_attempt_at,
+                "attempts": int(qinfo.get("attempts") or 0) + (1 if bump_attempts else 0),
+                "expires_at": qinfo.get("expires_at") or expires_at,
+            })
+            payload["_not_before"] = next_attempt_at
+            payload["_capacity_busy"] = qinfo
+            result = f"[capacity_busy] {reason or 'engine_capacity_busy'}"[:500]
+            c.execute(
+                "UPDATE events SET status='queued', payload=?, result=?, "
+                "started_at='', completed_at='', exit_code=NULL "
+                "WHERE seq=? AND status IN ('pending','running','dispatched','queued')",
+                (json.dumps(payload, ensure_ascii=False), result, seq))
+            if c.rowcount != 1:
+                db.rollback()
+                return {}
+            db.commit()
+            return qinfo
+        except Exception as e:
+            log.warning(f"defer_event_capacity_busy failed seq={seq}: {e}")
+            try:
+                db.rollback()
+            except Exception as _swallow_e:
+                log.warning(f"defer_event_capacity_busy: swallowed exception: {_swallow_e}")
+                _record_swallowed("event_store.defer_event_capacity_busy")
+            return {}
 
 
 def mark_a2a_queue_delivered(seq: int) -> bool:
@@ -3043,7 +3268,13 @@ def update_event_status(seq: int, status: str, result: str = "", exit_code: int 
                     c, seq, status, result=_reason, failure_info=failure_info)
                 _notify_repo, _notify_issue, _notify_agent = _repo_key, _issue_id, _agent_type
             else:
-                if status in _TERMINAL:
+                if status == "skipped":
+                    _now = datetime.now(_tz.utc).isoformat()
+                    c.execute(
+                        "UPDATE events SET status=?, result=?, "
+                        f"exit_code=COALESCE(?, exit_code, 0), {COMPLETED_AT_FILL} WHERE seq=?",
+                        (status, result or "", exit_code, _now, seq))
+                elif status in _TERMINAL:
                     _now = datetime.now(_tz.utc).isoformat()
                     c.execute(
                         f"UPDATE events SET status=?, {COMPLETED_AT_FILL} WHERE seq=?",
@@ -3254,6 +3485,7 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
     _agent_type = _repo_key = _issue_id = _runtime = ""
     _terminal_written = False
     _owner_label = f"complete:{task_id or seq}"
+    # Issue #6859：QA 实审 head 的平台锚点回写放在锁外执行，避免嵌套事务提前提交事件写。
     _anchor_writeback = None
     with lock_owner(_owner_label):
         with _write_guard():
@@ -3351,6 +3583,12 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                                             _created_ep = _dt_cls.fromisoformat(
                                                 normalize_event_time(_ev_created)).timestamp()
                                             _needs_correction = abs(_ev_ep - _created_ep) <= 1.0
+                                            # 1.0s 容差 = 两列写入粒度的最坏差：created_at
+                                            # 走 DDL 默认（秒级截断），started_at 走
+                                            # datetime.now(utc).isoformat()（微秒），同一
+                                            # 时刻写入的归一差值上界恰为 1s。超过即视为
+                                            # 独立记录的派发/启动时刻，不再校正（Issue #7231 R3）。
+                                            _needs_correction = abs(_ev_ep - _created_ep) <= 1.0  # noqa: E501
                                         except (ValueError, TypeError):
                                             _needs_correction = (_ev_started == _ev_created)
                                 if _needs_correction:
@@ -3445,13 +3683,14 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                                         log.info(
                                             f"Event {seq}: reviewed_head_sha={_reviewed[:12]} "
                                             f"(qa completion)")
+                                    # Issue #6859：标记平台锚点回写，在完成事务外执行。
                                     if _reviewed:
                                         _pr_num = str(_pv.get("pr_number") or "").strip()
                                         _rk = _repo_key or repo_key or str(
                                             _pv.get("repo_key") or "")
                                         if _rk and _pr_num:
                                             _anchor_writeback = (_rk, _pr_num, _reviewed)
-                            except Exception:
+                            except Exception:  # noqa: BLE001 - 回写失败不阻断完成，但保留堆栈
                                 log.exception(
                                     f"Event {seq}: persist reviewed_head_sha failed")
                         _write_payload = "structured_output" in cols
@@ -3469,6 +3708,8 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                         log.warning(f"Failed to update event complete {seq}: {e}")
                         if raise_on_error:
                             raise
+    # Issue #6859：任务收尾把实审 head 回写平台锚点，供跨会话/工作区重建后的复评做
+    # 增量 diff。锁外执行、写失败不阻断完成（锚点缺失时复评回退 PR 评论解析）。
     if _anchor_writeback:
         _wrk, _wpr, _wsha = _anchor_writeback
         try:
@@ -3479,6 +3720,7 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
         except Exception:
             log.warning(f"Event {seq}: persist pr review anchor failed "
                         f"({_wrk} #{_wpr})")
+    # Issue #2432：失败终态（执行失败/超时/重试耗尽）→ 异步通知飞书群，异常不阻断
     if _terminal_written and status == "failed" and _repo_key:
         mark_issue_failed_after_event(_repo_key, _issue_id, seq, _agent_type)
         _notify_pipeline_failure(_repo_key, _issue_id, _agent_type, seq)

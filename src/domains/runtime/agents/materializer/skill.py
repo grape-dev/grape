@@ -13,6 +13,7 @@ from src.domains.runtime.engine.skill_materialize import (
     split_obs_reference,
     validate_skill_files,
 )
+from .skill_dir_guard import _DEFAULT_PROBE, resolve_skill_dir, verify_materialized_dir
 
 log = logging.getLogger(__name__)
 
@@ -46,6 +47,9 @@ class SkillMaterializer:
         self._env = env
         self._progress_cb = progress
         self._log_tag = log_tag
+        # 落盘裁决结果缓存（Issue #7035）：写入端与 {{SKILL_DIR}} 替换端必须同值，
+        # 且一次任务内只探测一次 git。
+        self._skill_dir = None
 
     async def _progress(self, stage: str, detail: str = "") -> None:
         if not self._progress_cb:
@@ -59,6 +63,10 @@ class SkillMaterializer:
         _skill_obs_url = self._env.get("SKILL_OBS_URL", "")
         _skill_name = str(task.get("skill") or "").strip()
         _skills, _ref_keys = self._split_skill_files(task.get("skill_files", ""))
+        # 落盘裁决含只读 git 子进程，入口无条件在线程池预热并缓存（Issue #7035）：
+        # 后续写入端、降级分支与 {{SKILL_DIR}} 替换端只读缓存；即使仅 OBS 引用或
+        # prompt 无占位符，也不在事件循环内同步触发 git 探测。
+        await asyncio.to_thread(self._skill_target_dir)
 
         if not _skill_obs_url and not _skills:
             if _ref_keys:
@@ -117,6 +125,14 @@ class SkillMaterializer:
                 )
             return await self._degrade(task, prompt, _degrade_reason, list(_skills),
                                        _written, _missing_refs)
+
+        # 物化后自检（Issue #7035）：落盘目录在 git 工作树内时，`git status --porcelain`
+        # 不应因本次物化新增改动；非空只清理本次写入清单内的未跟踪产物并记 WARNING，不阻断任务。
+        # 远端通道（沙箱 probe）与无 probe 的远端不可见路径都在自检内显式记录跳过原因。
+        await asyncio.to_thread(
+            verify_materialized_dir, self._skill_target_dir(),
+            repo_dir=self._repo_dir(), log_tag=self._log_tag,
+            probe=self._probe(), written=self._written_manifest(_written))
 
         return self._replace_skill_dir(prompt)
 
@@ -294,6 +310,13 @@ class SkillMaterializer:
                 f"{skill_recovery_hint_text(_name, skill_dir)}")
 
     def _skill_target_dir(self) -> str:
+        if self._skill_dir is None:
+            self._skill_dir = resolve_skill_dir(
+                self._raw_skill_target_dir(), repo_dir=self._repo_dir(),
+                log_tag=self._log_tag, probe=self._probe(), register=self._register())
+        return self._skill_dir
+
+    def _raw_skill_target_dir(self) -> str:
         from .asset_paths import SKILLS_DIR
         _skill_dir = getattr(self._sink, "skill_dir", "") or ""
         if _skill_dir:
@@ -305,6 +328,36 @@ class SkillMaterializer:
         if _repo_dir:
             return f"{_repo_dir}/.skills"
         return SKILLS_DIR
+
+    def _repo_dir(self) -> str:
+        return getattr(self._sink, "repo_dir", "") or ""
+
+    def _probe(self):
+        """git 探测通道——远端 sink 提供 ``git_probe`` 时走沙箱内 git。
+
+        远端 sink 的 ``git_probe`` 为 None（沙箱无 ``run_cmd``）时返回 None，
+        表示该通道不可探测：裁决与自检显式记「跳过（远端不可见）」，不得回落
+        本机 probe 去查远端路径。本机 sink 无 ``git_probe`` 属性时用本机探测。
+        """
+        if hasattr(self._sink, "git_probe"):
+            return getattr(self._sink, "git_probe", None) or None
+        return _DEFAULT_PROBE
+
+    @staticmethod
+    def _written_manifest(written: dict) -> list:
+        """本次写入清单（相对 skill_dir 的路径）——自检清理只认这些产物。"""
+        return [f"{name}/{rel}" for name, rels in (written or {}).items()
+                for rel in (rels or [])]
+
+    def _register(self):
+        """`info/exclude` 登记通道——远端 sink 无等价能力时返回 None（由自检兜底）。"""
+        fn = getattr(self._sink, "exclude_register", None)
+        if callable(fn):
+            return fn
+        if getattr(self._sink, "git_probe", None) is not None:
+            return None
+        from .skill_dir_guard import local_exclude_register
+        return local_exclude_register
 
     def _replace_skill_dir(self, prompt: str) -> str:
         _skill_dir = self._skill_target_dir()

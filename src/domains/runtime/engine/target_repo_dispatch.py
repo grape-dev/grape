@@ -1,3 +1,35 @@
+"""Issue #6101：场景「实现仓声明 + coding 派发前目标仓校验」单一实现。
+
+背景：Issue 宿主仓是反馈/文档仓，需求真正要改的前端模块在另一个仓库，
+旧链路只按宿主仓派发 coding，导致在错误工作区空跑、零 PR、回退人工。
+本模块在**配置层**声明目标实现仓（含基础分支），在**派发层**校验目标仓
+是否具备 Spec 声明的语言栈 / Affected Modules，不匹配则阻断（fail-closed）
+或回退 issue 阶段补配置，避免「已派发但不可交付」。
+
+设计约束（对齐仓内既有口径，避免双实现漂移）：
+- 场景配置统一读 ``advanced_options``（``get_scene_advanced_options``），
+  不新增 DB 列、不写迁移；旧场景无声明时回退宿主仓（向后兼容）。
+- 目标仓声明按优先级取：场景 ``target_repo``（字符串或对象）> 标注
+  ``target`` / ``implementation`` 角色的 ``linked_repos`` 条目 > A2A
+  ``carried_context`` > Issue 正文显式字段（``目标仓库：owner/repo`` /
+  ``target_repo: owner/repo``，见 ``parse_issue_target_repo``）> 宿主仓。
+  ``target_repo`` 字符串支持 ``owner/repo`` / ``gitcode:owner/repo`` 并可带
+  ``:branch`` 后缀，分支另取 ``target_branch`` / ``work_branch``。
+- Issue 正文是外部可控输入（见 ``_issue_body_target_allowed``）：正文声明的
+  目标仓仅在「与宿主仓同 org」或运营白名单 ``GRAPE_ISSUE_TARGET_ALLOWED_ORGS``
+  内才并入换券授权面；否则忽略并打降级标记，不放宽授权。A2A ``carried_context``
+  与场景配置是平台/运营侧可信来源，不受此限。
+- 能力探测默认走 ``VcsApiClient.get_file``（marker 文件判定语言栈、
+  候选文件判定模块路径），可注入 ``probe`` 便于单测，不依赖网络。
+
+Spec 提取口径（Issue #6101）：
+- 真实 Spec 的 Affected Modules 常为**中文表格/章节**描述（如「前端渲染 /
+  Markdown 渲染器 / CSS / 测试」），不能只认英文源码路径；本模块按章节解析
+  表格首列/bullet，中文技术词映射到可探测的语言栈（``web`` 等），并对
+  「无法转成可探测要求」的描述性模块走 ``requirements_unverified``（fail-closed
+  或回退 issue 提示显式配置 ``required_modules``），不再静默 ``allow``。
+- 正文 URL / markdown 链接 / 普通文件名不得被当成硬模块要求（避免误阻断）。
+"""
 from __future__ import annotations
 
 import os
@@ -16,6 +48,7 @@ _TARGET_ROLE_VALUES = ("target", "implementation", "impl", "实现")
 _SOURCE_SCENE = "scene_target_repo"
 _SOURCE_LINKED = "linked_repos"
 _SOURCE_HOST = "host"
+# Issue 上下文（正文 / A2A carried_context）声明的目标内容仓（Issue #6853）。
 _SOURCE_ISSUE_BODY = "issue_body"
 _SOURCE_CARRIED = "carried_context"
 
@@ -87,6 +120,13 @@ def _norm_lang(value) -> str:
 
 
 def _split_branch(value: str) -> tuple[str, str]:
+    """拆分 ``<repo>[:branch]``（provider 前缀保留在 repo 内）。
+
+    分支名可含 ``/``（``feat/issue-6101``、``release/1.0``），因此先按首个冒号
+    判定 provider 前缀（冒号前无 ``/``、冒号后含 ``owner/repo`` 的 ``/``），再在
+    剩余 ``owner/repo[:branch]`` 上按最后一个冒号切分支（owner/repo 段不含冒号，
+    分支因而可自由含 ``/``）。
+    """
     raw = str(value or "").strip()
     if not raw:
         return "", ""
@@ -102,10 +142,18 @@ def _split_branch(value: str) -> tuple[str, str]:
 
 
 def _normalize_repo(value: str) -> str:
+    """``owner/repo`` / ``gitcode:owner/repo`` / ``gitcode:owner/repo:branch`` → repo_key。
+
+    复用 ``_split_branch`` 剥离内联分支，避免 ``gitcode:owner/repo:branch``
+    被整串归一成畸形 repo_key。
+    """
     repo, _branch = _split_branch(value)
     return to_repo_key(repo.strip())
 
 
+# Issue #6853：Issue 正文的目标内容仓显式字段。只认「字段名 + 分隔符 + 值」，
+# 不认散文里的仓库提及——正文常在背景/参考里引用无关仓库，按散文识别会把
+# 平台级修复单误判成内容任务（把被引用仓当成实现落点）。
 _ISSUE_TARGET_FIELD_KEYS = (
     r"target[_\s-]?repo(?:sitory)?(?:_key)?",
     r"implementation[_\s-]?repo(?:sitory)?",
@@ -128,6 +176,11 @@ _ISSUE_TARGET_REPO_RE = re.compile(
 
 
 def _repo_from_declared_value(value: str, default_provider: str = "") -> dict:
+    """从字段值里取出 ``{repo_key}``：支持裸/带前缀 repo、URL、内联分支。
+
+    裸 ``owner/repo`` 无 provider 前缀时继承 ``default_provider``（宿主仓平台），
+    否则非 gitcode 宿主会把同平台声明误判成跨平台。
+    """
     raw = str(value or "").strip().strip("`'\" ").replace("**", "")
     if not raw:
         return {}
@@ -154,6 +207,13 @@ def _repo_from_declared_value(value: str, default_provider: str = "") -> dict:
 
 
 def parse_issue_target_repo(text: str, host_repo_key: str = "") -> dict:
+    """解析 Issue 正文声明的目标内容仓（Issue #6853）。
+
+    返回 ``{"repo_key", "branch", "target", "source": "issue_body"}``（无声明返回 ``{}``）。
+    只认显式字段行（``目标仓库：owner/repo`` / ``target_repo: owner/repo``），
+    散文里的仓库名不作声明，避免平台级 Issue 被误判成跨仓内容任务。``host_repo_key``
+    提供裸声明的默认 provider（同平台），缺省按 ``to_repo_key`` 的默认平台。
+    """
     host_provider, _, _ = parse_repo_key(str(host_repo_key or ""))
     for match in _ISSUE_TARGET_FIELD_RE.finditer(str(text or "")):
         repo = _repo_from_declared_value(match.group(1), host_provider)
@@ -167,11 +227,17 @@ def parse_issue_target_repo(text: str, host_repo_key: str = "") -> dict:
 _ISSUE_BODY_CACHE = TTLCache(
     "issue-target-repo", ttl_provider=lambda: int(
         os.environ.get("GRAPE_ISSUE_TARGET_CACHE_S", "300") or 300))
+# 失败负缓存：读不到正文（无凭据/超时/上游错误）时不钉住成功缓存，否则一次失败
+# 会 TTL 内挡死恢复；但也不能每次重新同步读——换券热路径会反复付满超时并刷日志。
+# 失败单独短 TTL 缓存，窗口内直接返回失败状态、不再打网络、不再刷 warning。
 _ISSUE_BODY_FAIL_CACHE = TTLCache(
     "issue-target-repo-fail", ttl_provider=lambda: int(
         os.environ.get("GRAPE_ISSUE_TARGET_FAIL_CACHE_S", "60") or 60))
 
 
+# 换券在认证热路径上解析目标仓，正文读取是同步网络读；认证热路径用显式短超时，
+# 避免首次未预热时把 30s 读满拖住换券。派发路径非阻塞、可容忍更长超时，仍用默认值。
+# 运行时读取，配置改了立即生效。
 def _issue_body_auth_timeout() -> float:
     try:
         return float(os.environ.get("GRAPE_ISSUE_TARGET_AUTH_TIMEOUT_S", "5") or 5)
@@ -186,7 +252,15 @@ def _issue_fetch_timeout_default() -> float:
     except (TypeError, ValueError):
         return 30.0
 
-
+# Issue 正文是外部可控输入，正文声明的目标内容仓不能
+# 无条件并入换券授权面——否则任务仓内任一可发 Issue 者都能把 bot 凭据作用域扩到
+# 任意「bot 有凭据」的仓（以 bot 身份 clone/push），与 Spec 非目标「不放宽授权」
+# 相悖。跨 org 的目标仓需运营在 `GRAPE_ISSUE_TARGET_ALLOWED_ORGS`（逗号分隔的
+# owner / provider:owner 白名单，`*` 表示显式接受全量风险）显式登记；同平台同
+# owner 默认放行，属同一信任边界内。白名单默认含内容仓所属 org（见
+# `get_issue_target_allowed_orgs`），使跨 org 内容任务在默认部署即可用。
+# 跨平台同名 owner 不属同一凭据主体：同 org 判定需 provider 也一致，否则必须显式
+# 白名单。A2A carried_context 与场景配置是平台/运营侧可信来源，不受此限。
 _ISSUE_FETCH_TIMEOUT = _issue_fetch_timeout_default()
 
 
@@ -502,6 +576,16 @@ def _target_from_opts(host: str, opts: dict) -> dict:
 def resolve_dispatch_context(repo_key: str, issue_number="", scene_id: str = "",
                              issue_body: str = "", carried: dict | None = None,
                              issue_fetch_timeout: float = _ISSUE_FETCH_TIMEOUT) -> dict:
+    """一次性解析 scene_id + advanced_options + 目标仓（QA 复审：收敛重复读）。
+
+    目标仓优先级：场景显式声明 > A2A ``carried`` 声明 > Issue 正文显式声明 > 宿主仓。
+    场景配置是运营显式配置，优先于单条 Issue 的声明；Issue 声明只在场景未声明时
+    生效（Issue #6853：跨仓内容任务的目标内容仓随 Issue 下发，不必先改场景配置）。
+    无场景会话不解析正文声明（无场景即无其来源，认证热路径不为无关会话读正文）；
+    ``carried`` 是平台侧可信来源，不受场景限制。
+    返回 ``{"scene_id", "options", "target", "degraded"}``；读取失败时降级为空选项 +
+    宿主仓，``degraded`` 携带可观测的降级原因（正文读失败 / 声明不受信）。
+    """
     host = str(repo_key or "").strip()
     _sid = str(scene_id or "").strip()
     opts: dict = {}
@@ -539,6 +623,14 @@ def resolve_dispatch_context(repo_key: str, issue_number="", scene_id: str = "",
 def _declared_target(host: str, issue_number, issue_body: str,
                      carried: dict | None, issue_fetch_timeout: float = _ISSUE_FETCH_TIMEOUT,
                      allow_issue_body: bool = True) -> tuple[dict, str]:
+    """场景未声明时的 Issue 级目标仓：carried_context 优先，其次 Issue 正文。
+
+    返回 ``(target, degraded)``：``degraded`` 非空表示目标仓回退宿主仓是因正文不
+    可用（读取失败或声明不受信），供调用方打 ``GRAPE_TARGET_REPO_DEGRADED``；正常
+    无声明时为空串。``allow_issue_body=False``（无场景）时不读正文——无场景即无
+    正文声明进入授权的来源，派发与换券两条链路因此保持同一口径；carried_context
+    是平台侧可信来源，不受此限。
+    """
     if isinstance(carried, dict) and str(carried.get("repo_key") or "").strip():
         repo = to_repo_key(str(carried["repo_key"]).strip())
         if repo and repo != host:
@@ -563,12 +655,18 @@ def _declared_target(host: str, issue_number, issue_body: str,
 
 def resolve_target_repo(repo_key: str, scene_id: str = "", issue_number="",
                         carried: dict | None = None) -> dict:
+    """解析目标实现仓：场景显式 > A2A/Issue 声明 > 宿主仓。
+
+    本函数是换券认证热路径的唯一入口，正文读取用显式短超时
+    （``GRAPE_ISSUE_TARGET_AUTH_TIMEOUT_S``，默认 5s），避免首次未预热时把
+    同步网络读满 30s 拖住换券。解析异常回退宿主仓，绝不放宽授权。
+    """
     host = str(repo_key or "").strip()
     try:
         return resolve_dispatch_context(
             host, issue_number, scene_id, carried=carried,
             issue_fetch_timeout=_issue_body_auth_timeout())["target"]
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - 解析失败回退宿主仓（授权不放宽）
         log.warning(f"resolve_target_repo failed repo={host} "
                     f"issue={issue_number}: {exc}")
         return {"repo_key": host, "branch": "", "source": _SOURCE_HOST}
@@ -734,6 +832,18 @@ def inject_target_repo_env(env: dict, repo_key: str, target: dict | None) -> Non
 def augment_and_inject_target(repo_key: str, issue_id="", agent_type: str = "",
                               env_extra: dict | None = None, linked_repos=None,
                               scene_id: str = "", context: dict | None = None) -> dict:
+    """单一 helper：resolve → augment linked_repos → inject env（三入口共用）。
+
+    收敛 event_pipeline / direct_executor / webhook 三处近似重复的
+    resolve→augment→inject 逻辑（Issue #6101 QA 复审）。
+
+    返回 ``{"linked_repos", "target", "degraded"}``：
+    - coding 才注入 ``GRAPE_TARGET_REPO*``（其它 agent 仅并入 linked_repos）；
+    - 处理异常不阻断派发，但在 ``degraded`` 与 ``env_extra[GRAPE_TARGET_REPO_DEGRADED]``
+      打显式降级标记（fail-open 可观测，不再静默）；
+    - 正文读取失败 / 正文声明不受信回退宿主仓也在 ``ctx["degraded"]`` 里，一并
+      落到 ``GRAPE_TARGET_REPO_DEGRADED``，静默回退可见。
+    """
     linked = [dict(x) for x in (linked_repos or []) if isinstance(x, dict)]
     degraded: dict = {}
     try:
