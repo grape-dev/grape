@@ -51,6 +51,59 @@ def _is_relay_disabled_503(status: int, headers) -> bool:
     return status == 503 and (headers.get(_RELAY_DISABLED_HEADER) or "") == "disabled"
 
 
+def _extract_error_code(payload) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    detail = payload.get("detail")
+    if isinstance(detail, dict):
+        ec = detail.get("error_code")
+        if isinstance(ec, str) and ec:
+            return ec
+        nested = detail.get("detail")
+        if isinstance(nested, dict):
+            ec = nested.get("error_code")
+            if isinstance(ec, str) and ec:
+                return ec
+    ec = payload.get("error_code")
+    if isinstance(ec, str) and ec:
+        return ec
+    return ""
+
+
+async def _replay_body(body: bytes):
+    if body:
+        yield body
+
+
+async def _response_error_code(response) -> str:
+    if response.status_code < 400:
+        return ""
+    ctype = str(response.headers.get("content-type") or "").lower()
+    if "json" not in ctype:
+        return ""
+    clen = response.headers.get("content-length")
+    if clen is not None:
+        try:
+            if int(clen) > 65536:
+                return ""
+        except ValueError:
+            pass
+    body_iter = getattr(response, "body_iterator", None)
+    if body_iter is None:
+        return ""
+    chunks = []
+    async for chunk in body_iter:
+        chunks.append(chunk if isinstance(chunk, bytes) else str(chunk).encode())
+    body = b"".join(chunks)
+    response.body_iterator = _replay_body(body)
+    try:
+        import json as _json
+        payload = _json.loads(body.decode("utf-8", "replace"))
+    except Exception:
+        return ""
+    return _extract_error_code(payload)
+
+
 def _redact_path(path: str) -> str:
     if not path.startswith(_WEBHOOK_PREFIX):
         return path
@@ -178,10 +231,13 @@ def install_request_middleware(app: FastAPI) -> None:
         start = time.time()
         status = 500
         relay_disabled = False
+        error_code = ""
         try:
             response = await call_next(request)
             status = response.status_code
             relay_disabled = _is_relay_disabled_503(status, response.headers)
+            if status >= 400:
+                error_code = await _response_error_code(response)
             response.headers["X-Request-ID"] = rid
             if path.startswith("/api/context/"):
                 from src.domains.context.aci import ACI_VERSION
@@ -199,7 +255,11 @@ def install_request_middleware(app: FastAPI) -> None:
                     "status": status,
                     "duration_ms": round(duration),
                 }
+                if error_code:
+                    extra["error_code"] = error_code
                 msg = f"{request.method} {redacted_path} status={status} duration={duration:.0f}ms"
+                if error_code:
+                    msg += f" error_code={error_code}"
                 if redacted_path in ("/faro/collect", "/api/faro/collect") and status == 503:
                     _log.debug(msg, extra=extra)
                 elif status >= 500:

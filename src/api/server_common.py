@@ -16,6 +16,7 @@ from fastapi.routing import APIRoute
 from src.api.version_check import ensure_python_version
 from src.api.exception_handlers import install_exception_handlers
 from src.api.startup_selfcheck import (
+    git_proxy_readiness_check,
     readiness_install_fields as _observability_readiness_fields,
     mark_request_log_installed as _mark_request_log_installed,
 )
@@ -596,6 +597,7 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
             http_status = 503
         else:
             checks["migration"] = "ok"
+        status = git_proxy_readiness_check(checks, status)
         status, _observability_fields = _observability_readiness_fields(
             app, checks, status)
         if _gsb_selftest_strict_ready():
