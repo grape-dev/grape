@@ -613,7 +613,7 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
             _note("runtimes", _e)
         try:
             _runtime_rows = list(_rt_dash.dashboard_runtime_rows(
-                _filter_org_id, _uname, repo))
+                _filter_org_id, _uname, repo, _repo_params))
         except Exception as _e:
             _note("runtimes", _e)
         try:
