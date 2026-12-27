@@ -3030,7 +3030,20 @@ def _kill_stale_engine(task: dict, backend: str = "opencode",
 
 _SWEEP_BG_LOCK = _threading_sweep.Lock()
 _SWEEP_BG_STATE = {"running": False, "pending": {}, "last": 0.0}
-_SWEEP_BG_INTERVAL = 2.0
+
+
+def _env_sweep_interval(default: float = 2.0) -> float:
+    raw = (os.environ.get("GRAPE_SWEEP_BG_INTERVAL_SEC") or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+_SWEEP_BG_INTERVAL = _env_sweep_interval()
 
 
 def _sweep_orphans_bg(workspace_root: str, label: str, active_cwds=None):

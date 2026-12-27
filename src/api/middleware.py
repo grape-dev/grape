@@ -9,6 +9,8 @@ from src.kernel.config import request_id_var, repo_var, user_var, log as _log
 from src.api.startup_selfcheck import REQUEST_LOG_ATTR, mark_request_log_installed
 
 _META_URL_CACHE_TTL_S = float(os.environ.get("GRAPE_META_URL_CACHE_TTL_S", "60"))
+_ERROR_CODE_BODY_MAX_BYTES = int(float(os.environ.get(
+    "GRAPE_ERROR_CODE_BODY_MAX_BYTES", "65536")))
 _meta_url_cache = {"ts": 0.0, "webhook_url": "", "server_base_url": ""}
 
 
@@ -75,6 +77,13 @@ async def _replay_body(body: bytes):
         yield body
 
 
+async def _replay_body_and_rest(head: bytes, rest_iter):
+    if head:
+        yield head
+    async for chunk in rest_iter:
+        yield chunk
+
+
 async def _response_error_code(response) -> str:
     if response.status_code < 400:
         return ""
@@ -84,7 +93,7 @@ async def _response_error_code(response) -> str:
     clen = response.headers.get("content-length")
     if clen is not None:
         try:
-            if int(clen) > 65536:
+            if int(clen) > _ERROR_CODE_BODY_MAX_BYTES:
                 return ""
         except ValueError:
             pass
@@ -92,8 +101,23 @@ async def _response_error_code(response) -> str:
     if body_iter is None:
         return ""
     chunks = []
-    async for chunk in body_iter:
-        chunks.append(chunk if isinstance(chunk, bytes) else str(chunk).encode())
+    total = 0
+    exceeded = False
+    while True:
+        try:
+            chunk = await body_iter.__anext__()
+        except StopAsyncIteration:
+            break
+        if not isinstance(chunk, (bytes, bytearray)):
+            chunk = str(chunk).encode()
+        chunks.append(bytes(chunk))
+        total += len(chunk)
+        if total > _ERROR_CODE_BODY_MAX_BYTES:
+            exceeded = True
+            break
+    if exceeded:
+        response.body_iterator = _replay_body_and_rest(b"".join(chunks), body_iter)
+        return ""
     body = b"".join(chunks)
     response.body_iterator = _replay_body(body)
     try:

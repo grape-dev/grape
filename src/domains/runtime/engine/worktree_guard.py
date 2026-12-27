@@ -698,13 +698,37 @@ def _archive_keep_limit() -> int:
 _ARCHIVE_TOTAL_MAX_MB_DEFAULT = 3072
 _ARCHIVE_CAPACITY_RATIO = 0.05
 _ARCHIVE_ACTIVE_TASK_STATUSES = ("queued", "dispatched", "running")
-_ARCHIVE_USAGE_CACHE_TTL_SEC = 60.0
-_ARCHIVE_USAGE_CACHE_SAFE_RATIO = 0.9
 _ARCHIVE_USAGE_CACHE: dict = {}
+
+
+def _env_pos_float(name: str, default: float) -> float:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+_ARCHIVE_USAGE_CACHE_TTL_SEC = _env_pos_float(
+    "GRAPE_WORKTREE_ARCHIVE_USAGE_CACHE_TTL_SEC", 60.0)
+_ARCHIVE_USAGE_CACHE_SAFE_RATIO = _env_pos_float(
+    "GRAPE_WORKTREE_ARCHIVE_USAGE_CACHE_SAFE_RATIO", 0.9)
+if _ARCHIVE_USAGE_CACHE_SAFE_RATIO > 1.0:
+    _ARCHIVE_USAGE_CACHE_SAFE_RATIO = 0.9
 
 
 def _archive_entries_sig(entries: list) -> tuple:
     return tuple((name, round(mtime, 6)) for name, _path, mtime in entries)
+
+
+def _prune_archive_usage_cache(now_m: float) -> None:
+    for root, rec in list(_ARCHIVE_USAGE_CACHE.items()):
+        ts = float((rec or {}).get("ts") or 0)
+        if now_m - ts >= _ARCHIVE_USAGE_CACHE_TTL_SEC or not os.path.isdir(root):
+            _ARCHIVE_USAGE_CACHE.pop(root, None)
 
 
 def _archive_total_max_mb() -> int:
@@ -863,6 +887,7 @@ def _enforce_archive_capacity(archive_root: str, ratio: float | None = None,
     entries = _iter_repo_archive_issue_dirs(archive_root)
     sig = _archive_entries_sig(entries)
     now_m = time.monotonic()
+    _prune_archive_usage_cache(now_m)
     cached = _ARCHIVE_USAGE_CACHE.get(archive_root)
     fresh = bool(cached and cached.get("sig") == sig
                  and (now_m - float(cached.get("ts") or 0))
