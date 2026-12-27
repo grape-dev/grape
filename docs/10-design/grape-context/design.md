@@ -148,8 +148,9 @@ Publish transaction order:
 Authorization is evaluated before any state change. The implementation adapts the existing `authz` domain:
 
 - `repo.context.read` for read operations.
-- `repo.context.write` for publish, retire, redact, restore, and claim-state writes.
+- `repo.context.write` for upload, retire, redact, restore, and claim-state writes.
 - `repo.context.review` for approving, rejecting, expiring, or otherwise reviewing approvals, for scope ceiling changes, and for reading scope audit/verification reports.
+- `StageContent` and `Publish` are protocol primitives for the engine and protocol-credential producers; ordinary writers, API-key callers, and session-bound agents are denied those primitives and write through terminal facades (`Upload`, `Produce`, `Retire`).
 - Session-bound principals (`agent:` / `takeover:`) are additionally restricted to the repository bound to their session.
 
 The policy engine is a trusted input to the ACI model. The model enforces scope, ceiling, visibility, lifecycle, redaction, and authorization calls; correctness of ACLs, group membership, and deny rules is the policy engine's responsibility.
@@ -160,8 +161,9 @@ A refused write returns `denied`, leaves state unchanged, and appends an audit e
 
 `Publish` is the protocol primitive and remains available for engines implementing versioned publication. Terminal producers do not construct manifests or manage protocol parameters:
 
-- `produce(env, ProductionContribution, base_manifest=None)` merges the contribution onto the current manifest, or onto `base_manifest` when supplied, fills `version`, `scope`, and `ceiling`, derives the operation token from the canonical payload, and uses the current version as `base` (or `base_manifest.version` when supplied); a concurrent publish advances the scope and makes this attempt return `conflict` so the caller can retry from the same ready result. A supplied `base_manifest` must match the envelope scope and the scope ceiling.
+- `produce(env, ProductionContribution, base_manifest=None)` merges the contribution onto the current manifest, or onto `base_manifest` when supplied, fills `version`, `scope`, and `ceiling`, takes the caller-supplied logical `idem_key` or an engine-generated operation token, derives the idempotency comparison from the canonical logical payload, and uses the current version as `base` (or `base_manifest.version` when supplied); a concurrent publish advances the scope and makes this attempt return `conflict` so the caller can retry from the same ready result. A supplied `base_manifest` must match the envelope scope and the scope ceiling.
 - `upload(env, bytes, unit_key, title, visibility)` stages bytes, builds a `ProductionContribution` with a source artifact and a verified citation, and publishes through the same path.
+- `retire` rejects unit keys owned by a registered `ContextKind` unless the caller is a protocol service principal; unit ownership is enforced on the shared write path, not only on upload.
 - Upload visibility must not exceed the scope ceiling and must not exceed what the principal may share.
 - An upload idempotency token covers unit key, content hash, visibility, title, and scope, so a retry is stable and a changed visibility is a distinct operation.
 - A full-snapshot publish replaces the manifest and therefore requires the caller-observed `base`; the facade must not silently substitute the current version for snapshot replacement because that would hide lost updates.
@@ -188,7 +190,7 @@ ACI-C operations (`ContextConsumer`):
 - `Search(Envelope, version, q, limit)` returns readable artifacts matching the query, at most `limit`; visibility, ceiling, clearance, lifecycle, and active-redaction filters are applied inside the bounded search query rather than after truncation.
 - `Assemble(Envelope, version, budget)` returns at most the budget in search order; no ranking or synthesis is performed by the engine. A non-positive `limit` or `budget` returns no items, and negative values are invalid.
 - `Navigate(Envelope, version, start, max_hops)` walks explicit manifest edges through visible units and returns `(unit_key, hops)` pairs for every visible unit reachable within each hop bound from `0` through `max_hops`; a hidden unit is never traversed or returned, an unknown version returns an empty result, `max_hops` above `Capabilities.hcap` returns an empty result, and a negative `max_hops` is invalid. It loads only the frontier units needed for each hop.
-- `Cite(Envelope, version, unit_key, role)` returns `CitedClaim` entries (claim plus its citations) for a readable artifact.
+- `Cite(Envelope, version, unit_key, role)` returns `CitedClaim` entries (claim plus its citations) for a readable artifact; an unreadable or absent artifact returns the same `NotFound`, while a readable artifact without claims returns an empty list.
 - `Materialize(Envelope, version, unit_key, role, content_hash)` re-checks readability and the active redaction set and returns bytes for a matching content hash.
 
 HTTP read endpoints accept an omitted `version` by resolving the current version and then read one role through the same gates; callers that already have a pinned version pass it explicitly and the gate does not substitute a different version.
@@ -235,6 +237,7 @@ webhook / explicit enqueue
 - Ingress records scheduling state only (delivery inbox and job table); it does not fetch snapshots or call models.
 - A source that disappears from the platform drops its work item; no published version is modified. Expiry and removal use `Retire` and `Redact`.
 - Publishing conflicts leave state unchanged and are retried from the same ready result with the same logical token.
+- Each new evaluation, including a forced reevaluation or a source snapshot that changes back to an earlier value, produces a new logical token stored with its ready result; retries of that ready result reuse the stored token. Automatic `retire_missing` work is an independent write attempt with its own idempotency token.
 - Permanent validation failures stop automatic retry for that unit.
 - Scheduling claims due deliveries and jobs in retry order with bounded batches; expired leases are reclaimed and capped by maximum attempts.
 
@@ -267,17 +270,17 @@ Approval rules:
 - An approval is effective only when `approved`, approved by a principal different from the requester, matching the action, scope, and target hash, and not consumed.
 - Successful redaction, restore, or claim restoration consumes the approval in the same transaction; an approval cannot be replayed.
 - Approval ids are globally unique. Reusing an existing approval id with a different requester, scope, action, or target hash is invalid; state transitions use compare-and-set.
-- Every approval action appends an audit event.
+- Every approval action and approval refusal appends an audit event, including attempts on an absent, out-of-scope, or non-pending approval.
 
 Redaction records a hash in the append-only ledger and publishes a new version whose matching `active` artifacts are marked `redacted`; a hash that has never appeared in any published artifact of the scope is invalid and a hash already in the active redaction set is a conflict. A retired artifact keeps `retired` rather than becoming `redacted`. The active redaction set hides the hash from every version's reads, searches, navigation, and materialization. Restoring a redaction requires a separate approval and publishes a new version that clears the active redaction while recording the restore in the ledger; only `redacted` artifacts return to `active`, so a retired artifact is not revived.
 
-`SetCeiling(scope, ceiling)` changes only the scope ceiling; a ceiling below the visibility of any artifact in the current published manifest is invalid and leaves state unchanged, and existing published versions keep their manifest ceiling. Read and search visibility checks use the stricter of the manifest ceiling and the current scope ceiling. Lookups of the effective ceiling for a version therefore take the minimum of the version ceiling and the scope ceiling.
+`SetCeiling(scope, ceiling)` changes only the scope ceiling; a ceiling below the visibility of any artifact in the current published manifest is invalid and leaves state unchanged. The ceiling check reads the current version and applies the update with a row-level compare-and-set on both the scope's current version and current ceiling, so a concurrent publish or ceiling change makes one side conflict and retry; existing published versions keep their manifest ceiling. Read and search visibility checks use the stricter of the manifest ceiling and the current scope ceiling. Lookups of the effective ceiling for a version therefore take the minimum of the version ceiling and the scope ceiling.
 
 `Verify(scope, version)` is read-only and reports manifest well-formedness and the active redaction set. `Audit.List(scope, limit)` returns write-attempt events for the scope; `Access.List(scope, limit)` returns read-access events for the scope. All three require review permission on the scope.
 
 ## 11. Upload
 
-A user upload is a manual producer, using the same publish path as generated context:
+A user upload is a manual producer, using the same publish path as generated context and requiring `repo.context.write` (or a session-bound repository write):
 
 1. The caller presents an authenticated envelope for a writable scope (repository or organization).
 2. The caller submits bytes — the engine computes the content hash and stores bytes in content-addressed storage, recording staging metadata without creating a version.

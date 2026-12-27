@@ -456,6 +456,8 @@ def cite(
             raise HTTPException(404, detail={"code": 404, "error_code": "CONTEXT_NOT_FOUND"})
         version = state.current_version
     result = service.cite(env, int(version), unit_key, role)
+    if result is None:
+        raise HTTPException(404, detail={"code": 404, "error_code": "CONTEXT_NOT_FOUND"})
     return {
         "version": int(version),
         "items": [

@@ -20,6 +20,7 @@ from ..aci import (
     Citation,
     ClaimState,
     CitedClaim,
+    ContextKind,
     Envelope,
     Lifecycle,
     Manifest,
@@ -78,6 +79,7 @@ class ContextEngine:
         blobs: BlobStore | None,
         policy: Policy,
         *,
+        kinds: dict[str, ContextKind] | None = None,
         hcap: int = 2,
         max_budget: int = 32,
         max_search_limit: int = 64,
@@ -91,6 +93,7 @@ class ContextEngine:
         self.store = store
         self.blobs = blobs
         self.policy = policy
+        self.kinds = dict(kinds or {})
         self.hcap = hcap
         self.max_budget = max_budget
         self.max_search_limit = max_search_limit
@@ -179,10 +182,18 @@ class ContextEngine:
             return False
         return bool(self.policy.allows_write(env, op, scope))
 
+    def _can_upload(self, env: Envelope, scope: str) -> bool:
+        if env.scope != scope:
+            return False
+        return bool(self.policy.allows_upload(env, scope))
+
     def _can_review(self, env: Envelope, scope: str) -> bool:
         if env.scope != scope:
             return False
         return bool(self.policy.allows_review(env, scope))
+
+    def _kind_owns(self, unit_key: str) -> bool:
+        return any(kind.owns(unit_key) for kind in self.kinds.values())
 
     def resolve(self, env: Envelope) -> ScopeInfo | None:
         if not self._can_read_scope(env, env.scope):
@@ -436,12 +447,12 @@ class ContextEngine:
                      version=version, unit_key=start, result_count=len(out))
         return out
 
-    def cite(self, env: Envelope, version: int, unit_key: str, role: str) -> list[CitedClaim]:
+    def cite(self, env: Envelope, version: int, unit_key: str, role: str) -> list[CitedClaim] | None:
         artifact = self._read_artifact(env, version, unit_key, role)
         if artifact is None:
             self._access(env, ReadOp.CITE, AccessOutcome.NOT_FOUND, version=version,
                          unit_key=unit_key, role=role)
-            return []
+            return None
         claims = self.store.claims_for_unit(env.scope, version, unit_key)
         evidence_ids = {ev for claim in claims for ev in claim.evidence}
         citations = {c.id: c for c in self.store.citations_by_ids(env.scope, version, evidence_ids)}
@@ -533,6 +544,9 @@ class ContextEngine:
         if not self._can_write(env, WriteOp.STAGE, env.scope):
             self._audit(env, WriteOp.STAGE, AuditOutcome.REFUSED)
             raise Denied("stage denied")
+        return self._stage_payload(env, items)
+
+    def _stage_payload(self, env: Envelope, items: list[bytes]) -> list[StagedContent]:
         max_bytes = self._max_content_bytes()
         encoded: list[tuple[str, bytes]] = []
         for data in items:
@@ -578,16 +592,18 @@ class ContextEngine:
         if not self._can_review(env, env.scope):
             self._audit(env, WriteOp.SET_CEILING, AuditOutcome.REFUSED)
             return False
-        state = self._scope_or_none(env.scope)
-        if state is None:
+        result = self.store.set_ceiling_checked(env.scope, ceiling)
+        if result == "missing":
+            self._audit(env, WriteOp.SET_CEILING, AuditOutcome.INVALIDATED,
+                        reason="scope missing")
             return False
-        if state.current_version is not None:
-            artifacts = self.store.artifacts_for(env.scope, state.current_version)
-            if any(not visible_at(artifact.visibility, ceiling) for artifact in artifacts):
-                self._audit(env, WriteOp.SET_CEILING, AuditOutcome.INVALIDATED,
-                            reason=f"ceiling below active artifact visibility: {ceiling.value}")
-                raise Invalid("ceiling below artifact visibility in current version")
-        if not self.store.set_ceiling(env.scope, ceiling):
+        if result == "invalid":
+            self._audit(env, WriteOp.SET_CEILING, AuditOutcome.INVALIDATED,
+                        reason=f"ceiling below active artifact visibility: {ceiling.value}")
+            raise Invalid("ceiling below artifact visibility in current version")
+        if result != "ok":
+            self._audit(env, WriteOp.SET_CEILING, AuditOutcome.CONFLICTED,
+                        reason="ceiling update failed")
             return False
         self._audit(env, WriteOp.SET_CEILING, AuditOutcome.SUCCEEDED, reason=f"ceiling={ceiling.value}")
         return True
@@ -620,8 +636,9 @@ class ContextEngine:
         approval_id: str | None = None,
         redaction: RedactionRecord | None = None,
         reason: str = "",
+        check_access: bool = True,
     ) -> WriteResult:
-        if not self._can_write(env, op, env.scope):
+        if check_access and not self._can_write(env, op, env.scope):
             self._audit(env, op, AuditOutcome.REFUSED, base=base, idem_key=idem_key, approval_id=approval_id, reason=reason)
             return WriteResult(WriteOutcome.DENIED, detail="denied")
         existing = self.store.idem_lookup(env.scope, idem_key)
@@ -775,6 +792,8 @@ class ContextEngine:
                 raise Invalid("unknown approval action") from exc
         write_op = action
         if write_op not in (WriteOp.REDACT, WriteOp.CLAIM_STATE, WriteOp.RESTORE_REDACTION):
+            self._audit(env, write_op, AuditOutcome.INVALIDATED,
+                        approval_id=approval_id, reason="action does not require approval")
             raise Invalid("action does not require approval")
         if not self._can_write(env, write_op, env.scope):
             self._audit(env, write_op, AuditOutcome.REFUSED, approval_id=approval_id, reason="approval request denied")
@@ -783,6 +802,8 @@ class ContextEngine:
         if existing is not None:
             if (existing.scope != env.scope or existing.requester != env.principal
                     or existing.action != write_op or existing.target_hash != target_hash):
+                self._audit(env, write_op, AuditOutcome.INVALIDATED,
+                            approval_id=approval_id, reason="approval id already exists")
                 raise Invalid("approval id already exists")
             return existing
         approval = Approval(
@@ -800,13 +821,16 @@ class ContextEngine:
         return approval
 
     def approve_approval(self, env: Envelope, approval_id: str) -> Approval | None:
-        if not self._can_review(env, env.scope):
-            self._audit(env, WriteOp.PUBLISH, AuditOutcome.REFUSED, approval_id=approval_id, reason="review denied")
-            raise Denied("review denied")
         approval = self.store.approval_get(approval_id)
+        action = approval.action if approval is not None and approval.scope == env.scope else WriteOp.PUBLISH
+        if not self._can_review(env, env.scope):
+            self._audit(env, action, AuditOutcome.REFUSED, approval_id=approval_id, reason="review denied")
+            raise Denied("review denied")
         if approval is None or approval.scope != env.scope:
+            self._audit(env, action, AuditOutcome.INVALIDATED, approval_id=approval_id, reason="approval not found")
             return None
         if approval.state != ApprovalState.PENDING:
+            self._audit(env, approval.action, AuditOutcome.INVALIDATED, approval_id=approval_id, reason="approval not pending")
             return approval
         if approval.requester == env.principal:
             self._audit(env, approval.action, AuditOutcome.REFUSED, approval_id=approval_id, reason="self approval denied")
@@ -821,18 +845,22 @@ class ContextEngine:
             state=ApprovalState.APPROVED,
         )
         if not self.store.approval_update(updated, expected_state=ApprovalState.PENDING.value):
+            self._audit(env, approval.action, AuditOutcome.CONFLICTED, approval_id=approval_id, reason="approval transition conflicted")
             return self.store.approval_get(approval_id)
         self._audit(env, approval.action, AuditOutcome.SUCCEEDED, approval_id=approval_id, reason="approval approved")
         return self.store.approval_get(approval_id) or updated
 
     def reject_approval(self, env: Envelope, approval_id: str) -> Approval | None:
-        if not self._can_review(env, env.scope):
-            self._audit(env, WriteOp.PUBLISH, AuditOutcome.REFUSED, approval_id=approval_id, reason="review denied")
-            raise Denied("review denied")
         approval = self.store.approval_get(approval_id)
+        action = approval.action if approval is not None and approval.scope == env.scope else WriteOp.PUBLISH
+        if not self._can_review(env, env.scope):
+            self._audit(env, action, AuditOutcome.REFUSED, approval_id=approval_id, reason="review denied")
+            raise Denied("review denied")
         if approval is None or approval.scope != env.scope:
+            self._audit(env, action, AuditOutcome.INVALIDATED, approval_id=approval_id, reason="approval not found")
             return None
         if approval.state != ApprovalState.PENDING:
+            self._audit(env, approval.action, AuditOutcome.INVALIDATED, approval_id=approval_id, reason="approval not pending")
             return approval
         updated = Approval(
             id=approval.id,
@@ -844,18 +872,22 @@ class ContextEngine:
             state=ApprovalState.REJECTED,
         )
         if not self.store.approval_update(updated, expected_state=ApprovalState.PENDING.value):
+            self._audit(env, approval.action, AuditOutcome.CONFLICTED, approval_id=approval_id, reason="approval transition conflicted")
             return self.store.approval_get(approval_id)
         self._audit(env, approval.action, AuditOutcome.SUCCEEDED, approval_id=approval_id, reason="approval rejected")
         return self.store.approval_get(approval_id) or updated
 
     def expire_approval(self, env: Envelope, approval_id: str) -> Approval | None:
-        if not self._can_review(env, env.scope):
-            self._audit(env, WriteOp.PUBLISH, AuditOutcome.REFUSED, approval_id=approval_id, reason="review denied")
-            raise Denied("review denied")
         approval = self.store.approval_get(approval_id)
+        action = approval.action if approval is not None and approval.scope == env.scope else WriteOp.PUBLISH
+        if not self._can_review(env, env.scope):
+            self._audit(env, action, AuditOutcome.REFUSED, approval_id=approval_id, reason="review denied")
+            raise Denied("review denied")
         if approval is None or approval.scope != env.scope:
+            self._audit(env, action, AuditOutcome.INVALIDATED, approval_id=approval_id, reason="approval not found")
             return None
         if approval.state not in (ApprovalState.PENDING, ApprovalState.APPROVED):
+            self._audit(env, approval.action, AuditOutcome.INVALIDATED, approval_id=approval_id, reason="approval not pending")
             return approval
         updated = Approval(
             id=approval.id,
@@ -867,6 +899,7 @@ class ContextEngine:
             state=ApprovalState.EXPIRED,
         )
         if not self.store.approval_update(updated, expected_state=approval.state.value):
+            self._audit(env, approval.action, AuditOutcome.CONFLICTED, approval_id=approval_id, reason="approval transition conflicted")
             return self.store.approval_get(approval_id)
         self._audit(env, approval.action, AuditOutcome.SUCCEEDED, approval_id=approval_id, reason="approval expired")
         return self.store.approval_get(approval_id) or updated
@@ -899,6 +932,10 @@ class ContextEngine:
     def retire(self, env: Envelope, base: int | None, idem_key: str, unit_key: str) -> WriteResult:
         if not self._can_write(env, WriteOp.RETIRE, env.scope):
             self._audit(env, WriteOp.RETIRE, AuditOutcome.REFUSED, base=base, idem_key=idem_key)
+            return WriteResult(WriteOutcome.DENIED, detail="denied")
+        if self._kind_owns(unit_key) and not env.principal.startswith("service:"):
+            self._audit(env, WriteOp.RETIRE, AuditOutcome.REFUSED, base=base, idem_key=idem_key,
+                        reason="unit_key is owned by a registered context kind")
             return WriteResult(WriteOutcome.DENIED, detail="denied")
         state = self._scope_or_none(env.scope)
         if state is None:
@@ -1195,6 +1232,10 @@ class ContextEngine:
         *,
         idem_key: str | None = None,
     ) -> WriteResult:
+        if not self._can_upload(env, env.scope):
+            self._audit(env, WriteOp.PUBLISH, AuditOutcome.REFUSED, idem_key=idem_key,
+                        reason="upload denied")
+            return WriteResult(WriteOutcome.DENIED, detail="denied")
         meta = self.store.get_scope_meta(env.scope)
         ceiling = meta[0] if meta is not None else self.policy.default_ceiling(env, env.scope)
         if visibility not in (Visibility.PRIV, Visibility.TEAM, Visibility.ORG):
@@ -1210,7 +1251,11 @@ class ContextEngine:
         if not unit:
             self._audit(env, WriteOp.PUBLISH, AuditOutcome.INVALIDATED, idem_key=idem_key)
             raise Invalid("unit_key required")
-        staged = self.stage_content(env, data)
+        if self._kind_owns(unit):
+            self._audit(env, WriteOp.PUBLISH, AuditOutcome.INVALIDATED, idem_key=idem_key,
+                        reason="unit_key is owned by a registered context kind")
+            raise Invalid("unit_key is owned by a registered context kind")
+        staged = self._stage_payload(env, [data])[0]
         content_hash_value = staged.content_hash
         citation_id = f"cite:upload:{unit}:{content_hash_value[:12]}"
         artifact = Artifact(
@@ -1241,7 +1286,7 @@ class ContextEngine:
             "visibility": visibility.value,
             "content_hash": content_hash_value,
         })
-        return self.produce(env, result, idem_key=token)
+        return self._produce_payload(env, result, idem_key=token, check_access=False)
 
     @staticmethod
     def _allowed_visibilities(ceiling: Visibility) -> tuple[Visibility, ...]:
@@ -1261,11 +1306,24 @@ class ContextEngine:
         base_manifest: Manifest | None = None,
     ) -> WriteResult:
         state = self._scope_or_none(env.scope)
-        ceiling = state.ceiling if state is not None else self.policy.default_ceiling(env, env.scope)
         if not self._can_write(env, WriteOp.PUBLISH, env.scope):
             self._audit(env, WriteOp.PUBLISH, AuditOutcome.REFUSED,
                         base=state.current_version if state is not None else None, idem_key=idem_key)
             return WriteResult(WriteOutcome.DENIED, detail="denied")
+        return self._produce_payload(env, contribution, idem_key=idem_key,
+                                     base_manifest=base_manifest, check_access=False)
+
+    def _produce_payload(
+        self,
+        env: Envelope,
+        contribution: ProductionContribution,
+        *,
+        idem_key: str,
+        base_manifest: Manifest | None = None,
+        check_access: bool = True,
+    ) -> WriteResult:
+        state = self._scope_or_none(env.scope)
+        ceiling = state.ceiling if state is not None else self.policy.default_ceiling(env, env.scope)
         if not valid_for(contribution, ceiling):
             self._audit(env, WriteOp.PUBLISH, AuditOutcome.INVALIDATED,
                         base=state.current_version if state is not None else None, idem_key=idem_key)
@@ -1323,4 +1381,5 @@ class ContextEngine:
                 "drop_edges": [list(pair) for pair in contribution.drop_edges],
             }),
             candidate=candidate,
+            check_access=check_access,
         )
