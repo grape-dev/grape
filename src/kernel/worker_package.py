@@ -1617,7 +1617,7 @@ def _verify_hook_dep_closure(pkg_path: str) -> None:
         try:
             r = subprocess.run(
                 [sys.executable, "-I", "-c", code, os.path.join(tmp, "grape-worker"),
-                 *HOOK_DEP_MODULES],
+                 *HOOK_RUNTIME_MODULES],
                 check=False, capture_output=True, text=True, timeout=180,
             )
         except Exception as e:
@@ -1627,7 +1627,7 @@ def _verify_hook_dep_closure(pkg_path: str) -> None:
         if r.returncode != 0:
             raise RuntimeError(
                 "worker package closure check failed: hook deps "
-                f"{HOOK_DEP_MODULES} not importable from built package "
+                f"{HOOK_RUNTIME_MODULES} not importable from built package "
                 f"(rc={r.returncode}): {(r.stderr or r.stdout or '').strip()[-500:]}")
 
 
