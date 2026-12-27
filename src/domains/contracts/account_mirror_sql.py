@@ -86,43 +86,29 @@ class RevertDeletePlan:
 
 
 def batch_with_fallback(domain: str, cur, *, sql: str, items: list, params_for,
-                        failure_reason: str,
-                        require_affected: bool = False) -> tuple[list, list[dict]]:
+                        failure_reason: str) -> tuple[list, list[dict]]:
     if not items:
         return [], []
-    if not require_affected:
+    try:
+        cur.execute(f"SAVEPOINT {_BATCH_SAVEPOINT}")
+        execute_many(cur, sql, [params_for(item) for item in items])
+        cur.execute(f"RELEASE SAVEPOINT {_BATCH_SAVEPOINT}")
+        return list(items), []
+    except Exception as batch_exc:
+        log.warning(
+            f"account_mirror batch fallback domain={domain} "
+            f"reason={failure_reason} error={type(batch_exc).__name__}"
+        )
         try:
-            cur.execute(f"SAVEPOINT {_BATCH_SAVEPOINT}")
-            execute_many(cur, sql, [params_for(item) for item in items])
+            cur.execute(f"ROLLBACK TO SAVEPOINT {_BATCH_SAVEPOINT}")
             cur.execute(f"RELEASE SAVEPOINT {_BATCH_SAVEPOINT}")
-            return list(items), []
-        except Exception as batch_exc:
-            log.warning(
-                f"account_mirror batch fallback domain={domain} "
-                f"reason={failure_reason} error={type(batch_exc).__name__}"
-            )
-            try:
-                cur.execute(f"ROLLBACK TO SAVEPOINT {_BATCH_SAVEPOINT}")
-                cur.execute(f"RELEASE SAVEPOINT {_BATCH_SAVEPOINT}")
-            except Exception as rb_exc:
-                raise batch_exc from rb_exc
+        except Exception as rb_exc:
+            raise batch_exc from rb_exc
     ok: list = []
     failed: list[dict] = []
     for item in items:
         try:
             cur.execute(sql, params_for(item))
-            if require_affected:
-                affected = getattr(cur, "rowcount", None)
-                if affected is not None and int(affected) <= 0:
-                    log.warning(
-                        f"account_mirror row no affected rows domain={domain} "
-                        f"id={item.rid} reason={failure_reason}"
-                    )
-                    failed.append({
-                        "id": item.rid,
-                        "reason": f"{failure_reason}:no_rows_affected",
-                    })
-                    continue
             ok.append(item)
         except Exception as row_exc:
             log.warning(

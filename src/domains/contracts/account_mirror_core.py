@@ -22,12 +22,10 @@ class AccountMirrorCore:
         self.ledger_table = ledger_table
         self.ledger = LedgerRepository(domain=domain, ledger_table=ledger_table)
 
-        def batch_write(cur, *, sql, items, params_for, failure_reason,
-                        require_affected=False):
+        def batch_write(cur, *, sql, items, params_for, failure_reason):
             return batch_with_fallback(
                 self.domain, cur, sql=sql, items=items,
                 params_for=params_for, failure_reason=failure_reason,
-                require_affected=require_affected,
             )
 
         self.apply = ApplyService(

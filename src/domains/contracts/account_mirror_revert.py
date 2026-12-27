@@ -15,9 +15,10 @@ from src.kernel.account_mirror_fields import (
     bound_revert_reason,
     decode_pre_image,
     format_error_detail,
+    protect_mirror_row,
 )
 from src.kernel.config import log
-from src.kernel.crypto import EncryptionKeyUnavailable
+from src.kernel.crypto import EncryptionKeyUnavailable, MIRROR_ENC_PREFIX
 
 
 class RevertService:
@@ -67,19 +68,42 @@ class RevertService:
                 if not cols:
                     self._pending(rid, "pre_image_empty", pending)
                     continue
-                updates.append(RevertUpdatePlan(rid, cols, tuple(pre[c] for c in cols)))
+                raw_values = {c: pre[c] for c in cols}
+                email_value = raw_values.get("email")
+                if (isinstance(email_value, str) and email_value
+                        and not email_value.startswith(MIRROR_ENC_PREFIX)):
+                    try:
+                        raw_values = protect_mirror_row(self.domain, rid, raw_values)
+                    except EncryptionKeyUnavailable:
+                        self._pending(rid, "encryption_unavailable", pending)
+                        continue
+                    except Exception as exc:
+                        log.warning(
+                            f"account_mirror revert domain={self.domain} skipped id={rid} "
+                            f"reason=pre_image_protect_failed error={type(exc).__name__}"
+                        )
+                        self._pending(rid, "pre_image_protect_failed", pending)
+                        continue
+                updates.append(RevertUpdatePlan(rid, cols, tuple(raw_values[c] for c in cols)))
             else:
                 deletes.append(RevertDeletePlan(rid))
         return updates, deletes, pending
 
-    def _write_updates(self, cur, ph: str,
-                       updates: list[RevertUpdatePlan]) -> tuple[
+    def _existing_ids(self, cur) -> set[str]:
+        cur.execute(f"SELECT id FROM {self.account_table}")
+        return {str(row[0]) for row in cur.fetchall()}
+
+    def _write_updates(self, cur, ph: str, updates: list[RevertUpdatePlan],
+                       existing: set[str]) -> tuple[
                            list[RevertUpdatePlan], list[tuple[str, str]]]:
         grouped: dict[tuple[str, ...], list[RevertUpdatePlan]] = {}
+        pending: list[tuple[str, str]] = []
         for plan in updates:
+            if plan.rid not in existing:
+                self._pending(plan.rid, "restore_write_failed:row_not_found", pending)
+                continue
             grouped.setdefault(plan.cols, []).append(plan)
         ok: list[RevertUpdatePlan] = []
-        pending: list[tuple[str, str]] = []
         for cols, items in grouped.items():
             sets = ",".join(f"{c}={ph}" for c in cols)
             sql = f"UPDATE {self.account_table} SET {sets} WHERE id={ph}"
@@ -87,7 +111,6 @@ class RevertService:
                 cur, sql=sql, items=items,
                 params_for=lambda rec: list(rec.values) + [rec.rid],
                 failure_reason="restore_write_failed",
-                require_affected=True,
             )
             ok.extend(batch_ok)
             for item in batch_failed:
@@ -95,17 +118,22 @@ class RevertService:
                 self._pending(item["id"], reason, pending)
         return ok, pending
 
-    def _write_deletes(self, cur, ph: str,
-                       deletes: list[RevertDeletePlan]) -> tuple[
+    def _write_deletes(self, cur, ph: str, deletes: list[RevertDeletePlan],
+                       existing: set[str]) -> tuple[
                            list[RevertDeletePlan], list[tuple[str, str]]]:
         sql = f"DELETE FROM {self.account_table} WHERE id={ph}"
+        present: list[RevertDeletePlan] = []
+        pending: list[tuple[str, str]] = []
+        for rec in deletes:
+            if rec.rid not in existing:
+                self._pending(rec.rid, "delete_write_failed:row_not_found", pending)
+                continue
+            present.append(rec)
         batch_ok, batch_failed = self.batch_write(
-            cur, sql=sql, items=deletes,
+            cur, sql=sql, items=present,
             params_for=lambda rec: (rec.rid,),
             failure_reason="delete_write_failed",
-            require_affected=True,
         )
-        pending: list[tuple[str, str]] = []
         for item in batch_failed:
             reason = str(item.get("reason") or "delete_write_failed")
             self._pending(item["id"], reason, pending)
@@ -124,8 +152,9 @@ class RevertService:
                 update_ok: list[RevertUpdatePlan] = list(updates)
                 delete_ok: list[RevertDeletePlan] = list(deletes)
             else:
-                update_ok, update_pending = self._write_updates(cur, ph, updates)
-                delete_ok, delete_pending = self._write_deletes(cur, ph, deletes)
+                existing = self._existing_ids(cur)
+                update_ok, update_pending = self._write_updates(cur, ph, updates, existing)
+                delete_ok, delete_pending = self._write_deletes(cur, ph, deletes, existing)
                 pending.extend(update_pending)
                 pending.extend(delete_pending)
                 restored = len(update_ok)
