@@ -2311,11 +2311,136 @@ def _workspace_patrol_interval() -> float:
 
 
 async def _run_workspace_patrol(active_cwds, label: str = "dispatch") -> None:
+    """先清扫巡检基线下的逃逸进程，再回收工作副本。"""
+    cwds = set(active_cwds or ())
+    try:
+        await asyncio.to_thread(_kill_workspace_stray_processes, cwds)
+    except Exception as e:
+        log.warning(f"workspace {label} stray-process sweep failed: {e}")
     try:
         from src.domains.runtime.engine import repogit
-        await asyncio.to_thread(repogit.patrol_workspaces, set(active_cwds or ()))
+        await asyncio.to_thread(repogit.patrol_workspaces, cwds)
     except Exception as e:
         log.warning(f"workspace {label} patrol failed: {e}")
+
+
+def _kill_workspace_stray_processes(active_dirs=None, base_dir=None) -> int:
+    """按 cwd 前缀清理巡检基线下的逃逸进程，仅命中无人接管的孤儿且避开活跃任务。"""
+    import signal
+    from src.domains.runtime.engine.os_adapter import (
+        _proc_start_ticks, is_windows, iter_proc_pids, proc_alive, proc_cwd,
+        proc_stat_info)
+    if is_windows() or not os.path.isdir("/proc") or not hasattr(os, "killpg"):
+        return 0
+    from src.kernel.config import WORKSPACE_DIR
+    raw_base = base_dir or WORKSPACE_DIR or ""
+    if not raw_base:
+        return 0
+    base = os.path.realpath(os.path.abspath(raw_base))
+    active = [os.path.realpath(os.path.abspath(a))
+              for a in (active_dirs or []) if a]
+
+    def _live_engine_pids():
+        try:
+            from src.domains.runtime.agents.executor import active_proc_pids
+            return set(active_proc_pids())
+        except Exception:
+            return set()
+
+    try:
+        from src.domains.runtime.agents.executor import _marker_active_cwds
+        active.extend(os.path.realpath(c) for c in _marker_active_cwds() if c)
+    except Exception:
+        pass
+    live_engines = _live_engine_pids()
+    me = os.getpid()
+    try:
+        my_session = os.getsid(0)
+    except Exception:
+        return 0
+    uid = os.getuid() if hasattr(os, "getuid") else None
+
+    def _read(pid):
+        info = proc_stat_info(pid)
+        if info is None:
+            return None
+        _pid, ppid, _pgrp, sess = info
+        start = _proc_start_ticks(pid)
+        if start is None:
+            return None
+        return ppid, sess, start
+
+    def _cwd_norm(pid):
+        cwd = proc_cwd(pid)
+        if not cwd:
+            return None
+        if cwd.endswith(" (deleted)"):
+            cwd = cwd[:-len(" (deleted)")]
+        return os.path.realpath(cwd)
+
+    def _owned_cwd(path):
+        return path == base or path.startswith(base + os.sep)
+
+    def _under_active(path):
+        return any(path == a or path.startswith(a + os.sep) for a in active)
+
+    def _is_orphan(ppid, pids):
+        return ppid == 1 or ppid == me or ppid not in pids
+
+    def _same_uid(pid):
+        if uid is None:
+            return True
+        try:
+            return os.stat(f"/proc/{pid}").st_uid == uid
+        except OSError:
+            return False
+
+    def _sweep_round() -> int:
+        snapshot = set(iter_proc_pids())
+        candidates = []
+        for pid in snapshot:
+            if pid == me or pid in live_engines or not _same_uid(pid):
+                continue
+            info = _read(pid)
+            if info is None:
+                continue
+            ppid, sess, start = info
+            if sess == my_session or not _is_orphan(ppid, snapshot):
+                continue
+            if not proc_alive(pid):
+                continue
+            path = _cwd_norm(pid)
+            if not path or not _owned_cwd(path) or _under_active(path):
+                continue
+            candidates.append((pid, ppid, sess, start, path))
+        killed = 0
+        for pid, ppid, sess, start, path in candidates:
+            engines = _live_engine_pids()
+            if pid in engines or _read(pid) != (ppid, sess, start):
+                continue
+            if not _same_uid(pid) or not proc_alive(pid):
+                continue
+            if _cwd_norm(pid) != path or _under_active(path):
+                continue
+            if not _is_orphan(ppid, set(iter_proc_pids())):
+                continue
+            try:
+                os.kill(pid, signal.SIGKILL)
+                killed += 1
+                log.info(f"workspace stray process killed pid={pid} cwd={path}")
+            except ProcessLookupError:
+                pass
+            except Exception as e:
+                log.debug(f"workspace stray sweep skip pid={pid}: {e}")
+        return killed
+
+    total = _sweep_round()
+    if total:
+        time.sleep(0.2)
+        total += _sweep_round()
+    if total:
+        log.info(f"workspace stray-process sweep killed {total} orphan(s) under {base}")
+    return total
 
 
 async def _patrol_workspaces_startup() -> None:

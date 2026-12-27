@@ -281,11 +281,33 @@ def _record_spawn_pgid(proc) -> "int | None":
     return pgid
 
 
+def _record_spawn_session(proc) -> None:
+    """记录 spawn 时的 session id 与 leader 启动时刻；无 session 语义的平台不记录。"""
+    pid = getattr(proc, "pid", None)
+    if not isinstance(pid, int) or pid <= 0 or not hasattr(os, "getsid"):
+        return
+    sid = None
+    try:
+        sid = os.getsid(pid)
+    except Exception:
+        sid = pid
+    if not isinstance(sid, int) or sid <= 1:
+        return
+    proc._grape_sid = sid
+    try:
+        from src.domains.runtime.engine.os_adapter import _proc_start_ticks
+        proc._grape_sid_birth = _proc_start_ticks(pid)
+    except Exception:
+        proc._grape_sid_birth = None
+    _enable_child_subreaper()
+
+
 def _track_proc(proc: subprocess.Popen, backend: str = "", cwd: str = ""):
     with _active_procs_lock:
         proc._grape_backend = backend
         proc._grape_cwd = os.path.normcase(os.path.realpath(cwd)) if cwd else ""
         proc._grape_pgid = _record_spawn_pgid(proc)
+        _record_spawn_session(proc)
         _active_procs.add(proc)
     procs = _scope_procs()
     if procs is not None:
@@ -323,8 +345,7 @@ def _close_exec_scope(prev_scope):
     _exec_scope.reader_threads = None
     for proc in list(procs or ()):
         try:
-            if proc.poll() is None:
-                _terminate_proc(proc, "stream-scope", grace_seconds=_STREAM_SCOPE_GRACE_SECONDS)
+            _terminate_proc(proc, "stream-scope", grace_seconds=_STREAM_SCOPE_GRACE_SECONDS)
         except Exception:
             pass
         try:
@@ -635,16 +656,137 @@ def _pgid_member_ids(pgid: int):
     return out
 
 
+_PR_SET_CHILD_SUBREAPER = 36
+_subreaper_enabled = None
+
+
+def _enable_child_subreaper() -> bool:
+    """按 GRAPE_AGENT_CHILD_SUBREAPER 开关启用 Linux child subreaper，可重复调用。"""
+    global _subreaper_enabled
+    if _subreaper_enabled is not None:
+        return _subreaper_enabled
+    _subreaper_enabled = False
+    flag = str(os.environ.get("GRAPE_AGENT_CHILD_SUBREAPER", "")).strip().lower()
+    if flag not in ("1", "true", "yes", "on"):
+        return _subreaper_enabled
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+            raise OSError(ctypes.get_errno(), "prctl(PR_SET_CHILD_SUBREAPER) failed")
+        _subreaper_enabled = True
+        log.info("child subreaper enabled; orphaned grandchildren reparent to this worker")
+    except Exception as e:
+        log.warning(f"PR_SET_CHILD_SUBREAPER unavailable, stray zombies stay with init: {e}")
+    return _subreaper_enabled
+
+
+def _proc_sid(proc) -> "int | None":
+    """取 spawn 时记录的 session id；缺失且 leader 仍存活时回退 os.getsid。"""
+    sid = getattr(proc, "_grape_sid", None)
+    if isinstance(sid, int) and sid > 0:
+        return sid
+    if hasattr(os, "getsid"):
+        try:
+            if proc.poll() is None:
+                return os.getsid(proc.pid)
+        except Exception:
+            return None
+    return None
+
+
+def _reap_killed_child(pid: int) -> None:
+    for _ in range(20):
+        try:
+            reaped, _status = os.waitpid(pid, os.WNOHANG)
+        except Exception:
+            return
+        if reaped == pid:
+            return
+        time.sleep(0.01)
+
+
+def _kill_session_leftovers(sid, label: str = "", exclude_pids=(),
+                            sid_birth=None) -> int:
+    """SIGKILL 同 session 的存活进程；拒绝 worker 自身 session 与已复用的 session id。"""
+    if not isinstance(sid, int) or sid <= 0:
+        return 0
+    if not hasattr(os, "killpg") or not os.path.isdir("/proc"):
+        return 0
+    try:
+        if sid == os.getsid(0):
+            log.warning(f"{label} session sweep refused: sid {sid} is worker's own session")
+            return 0
+    except Exception:
+        return 0
+    from src.domains.runtime.engine.os_adapter import (
+        _proc_start_ticks, iter_proc_pids, proc_session)
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    started_at = _proc_start_ticks(sid)
+    if isinstance(sid_birth, int) and sid_birth >= 0:
+        if started_at is not None and started_at != sid_birth:
+            if proc_session(sid) == sid:
+                log.info(f"{label} session sweep refused: sid={sid} leader start changed (reused)")
+                return 0
+            started_at = None
+        birth = sid_birth
+    else:
+        birth = started_at
+    excluded = {os.getpid(), *(pid for pid in exclude_pids
+                               if isinstance(pid, int) and pid > 0)}
+    killed = 0
+    for pid in iter_proc_pids():
+        if pid in excluded or proc_session(pid) != sid:
+            continue
+        if uid is not None:
+            try:
+                if os.stat(f"/proc/{pid}").st_uid != uid:
+                    continue
+            except OSError:
+                continue
+        start = _proc_start_ticks(pid)
+        if start is None or (birth is not None and start < birth):
+            continue
+        if not _pid_alive(pid):
+            continue
+        try:
+            os.kill(pid, signal.SIGKILL)
+            killed += 1
+            log.info(f"{label} killed stray session process pid={pid} sid={sid}")
+        except ProcessLookupError:
+            pass
+        except Exception as e:
+            log.debug(f"{label} session sweep skip pid={pid}: {e}")
+            continue
+        _reap_killed_child(pid)
+    if killed:
+        log.info(f"{label} session sweep killed {killed} stray process(es) sid={sid}")
+    return killed
+
+
+def active_proc_pids() -> list:
+    with _active_procs_lock:
+        out = []
+        for proc in _active_procs:
+            try:
+                if proc.poll() is None:
+                    out.append(proc.pid)
+            except Exception:
+                continue
+        return out
+
+
 def _terminate_proc(proc, label: str = "", grace_seconds: float | None = None) -> dict:
     """终止 agent 进程树（Issue #5048 必达回收语义）。
 
     流程（POSIX）：killpg(SIGTERM) 整组（leader 存活与否都发）→ 宽限
-    ≤ grace_seconds → 无条件 killpg(SIGKILL) → killpg(pgid, 0) 复核清空。
+    ≤ grace_seconds → 无条件 killpg(SIGKILL) → killpg(pgid, 0) 复核清空，
+    再按 spawn 记录的 session id SIGKILL 同 session 的逃逸进程。
     Windows 使用 taskkill /T /F 终止整个进程树（语义保持不变，含 leader 已退出的早退）。
     """
     facts = {"killed": [], "escaped": [], "failed": [], "escalated": False}
     from src.domains.runtime.engine.os_adapter import (
-        TERM_GRACE_SECONDS, is_windows, kill_process_tree)
+        TERM_GRACE_SECONDS, _proc_start_ticks, is_windows, kill_process_tree)
     if grace_seconds is None:
         grace_seconds = TERM_GRACE_SECONDS
     if is_windows():
@@ -661,6 +803,10 @@ def _terminate_proc(proc, label: str = "", grace_seconds: float | None = None) -
     pgid = getattr(proc, "_grape_pgid", None)
     recorded = isinstance(pgid, int) and pgid > 1
     leader_alive = proc.poll() is None
+    sid = _proc_sid(proc)
+    sid_birth = getattr(proc, "_grape_sid_birth", None)
+    if not isinstance(sid_birth, int) and sid is not None and leader_alive and sid == proc.pid:
+        sid_birth = _proc_start_ticks(proc.pid)
     if not recorded:
         pgid = None
         if hasattr(os, "getpgid") and leader_alive:
@@ -762,6 +908,12 @@ def _terminate_proc(proc, label: str = "", grace_seconds: float | None = None) -
     if group_ok and _group_alive():
         log.warning(f"{label} process group pgid={pgid} still has live members "
                     f"after SIGKILL (unreapable members or pgid reuse)")
+    if sid is not None:
+        try:
+            _kill_session_leftovers(sid, label, exclude_pids=(proc.pid,),
+                                    sid_birth=sid_birth)
+        except Exception as e:
+            log.warning(f"{label} session sweep failed: {e}")
     if leader_alive:
         try:
             proc.wait(timeout=5)
@@ -3578,6 +3730,7 @@ def _run_once_terminal(ctx):
     ctx.stderr_output = ctx._stderr_tail.text()
 
     log.info(f"{ctx.label}{ctx.backend.name} done: exit={ctx.proc.returncode} text_len={len(ctx.full_text)} stderr={stderr_log_excerpt(ctx.stderr_output)!r}")
+    _safe_terminate(ctx.proc, f"{ctx.label}{ctx.backend.name}")
     _untrack_proc(ctx.proc)
 
     if ctx._serve_proc and ctx._serve_proc.poll() is None:
