@@ -1617,6 +1617,16 @@ function loadEngineMeta() {
     return 'zh';
   }
 
+  function _langFb(zh, en) {
+    try {
+      var _l = (typeof localStorage !== 'undefined' && localStorage) ? localStorage.getItem('grapeLang') : null;
+      if (!_l) {
+        _l = (typeof location !== 'undefined' && location && typeof location.pathname === 'string' && location.pathname.indexOf('/en') === 0) ? 'en' : 'zh';
+      }
+      return _l === 'en' ? en : zh;
+    } catch (e) { return zh; }
+  }
+
   function showApp() {
     document.documentElement.setAttribute('data-logged-in', '1');
     try { window.__bootStartedAt = Date.now(); } catch (e) {}
@@ -5676,7 +5686,7 @@ function submitBetaApply() {
     if (typeof I18N !== 'undefined' && I18N && I18N.t) {
       return errMsg(e) || I18N.t('app.account.error_failed');
     }
-    return errMsg(e) || _tSafe('app.account.error_failed', null, '操作失败');
+    return errMsg(e) || _tSafe('app.account.error_failed', null, _langFb('操作失败', 'Failed'));
   }
 
   // Issue #3469 G：改绑前必须二次认证，因子由 send-code 返回的 require_factor 决定：
@@ -5693,10 +5703,10 @@ function submitBetaApply() {
     host.setAttribute('data-factor', factor);
     if (factor === 'password') {
       host.innerHTML = '<input class="obtn" id="ceCurPwd" type="password" autocomplete="current-password" placeholder="'
-        + ((typeof I18N !== 'undefined' && I18N && I18N.t) ? I18N.t('app.login.current_password') : '当前密码') + '">';
+        + ((typeof I18N !== 'undefined' && I18N && I18N.t) ? I18N.t('app.login.current_password') : _langFb('当前密码', 'Current password')) + '">';
     } else if (factor === 'old_email_code') {
       host.innerHTML = '<input class="obtn" id="ceOldCode" type="text" maxlength="6"'
-        + ' placeholder="' + ((typeof I18N !== 'undefined' && I18N && I18N.t) ? I18N.t('app.login.old_email_code') : '原邮箱验证码') + '">';
+        + ' placeholder="' + ((typeof I18N !== 'undefined' && I18N && I18N.t) ? I18N.t('app.login.old_email_code') : _langFb('原邮箱验证码', 'Code sent to old email')) + '">';
     } else {
       host.innerHTML = '';
     }
@@ -5942,6 +5952,13 @@ function submitBetaApply() {
       } catch (e) {}
       return fallback !== undefined ? fallback : '';
     };
+    var _fb = function (zh, en) {
+      try {
+        var l = (typeof localStorage !== 'undefined' && localStorage) ? localStorage.getItem('grapeLang') : null;
+        if (!l) l = (typeof location !== 'undefined' && location && typeof location.pathname === 'string' && location.pathname.indexOf('/en') === 0) ? 'en' : 'zh';
+        return l === 'en' ? en : zh;
+      } catch (e) { return zh; }
+    };
     // P0-1：platform 未转义时会被拼进 innerHTML 与 onclick 的 JS 字符串，未知 key 直接丢弃。
     if (!_isKnownOAuthProvider(platform)) return;
     var overlay = document.createElement('div');
@@ -5957,12 +5974,12 @@ function submitBetaApply() {
     overlay.innerHTML =
       '<div style="background:var(--c,#fff);border-radius:20px;padding:40px;text-align:center;width:400px;max-width:90vw;box-shadow:0 16px 64px rgba(0,0,0,0.25)">'
         + '<div style="font-size:48px;margin-bottom:16px">🔒</div>'
-        + '<h2 style="font-size:18px;font-weight:700;color:var(--t,#1d1d1f);margin-bottom:8px">' + _lt('app.login.whitelist_title', null, '账号尚未开通内测权限') + '</h2>'
-        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:6px">' + _lt('app.login.whitelist_desc', {platform: _esc(platName), username: ' '}, '您的{{platform}}账号{{username}}尚未获得内测权限。') + '</p>'
-        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:24px">' + _lt('app.login.whitelist_apply_hint', null, '请先申请内测，审核通过后即可登录。') + '</p>'
+        + '<h2 style="font-size:18px;font-weight:700;color:var(--t,#1d1d1f);margin-bottom:8px">' + _lt('app.login.whitelist_title', null, _fb('账号尚未开通内测权限', 'Beta Access Required')) + '</h2>'
+        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:6px">' + _lt('app.login.whitelist_desc', {platform: _esc(platName), username: ' '}, _fb('您的{{platform}}账号{{username}}尚未获得内测权限。', 'Your {{platform}} account{{username}} does not have beta access yet.')) + '</p>'
+        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:24px">' + _lt('app.login.whitelist_apply_hint', null, _fb('请先申请内测，审核通过后即可登录。', 'Please apply for beta access first. You can log in after approval.')) + '</p>'
         + '<div style="display:flex;gap:8px;justify-content:center">'
-          + '<button onclick="window.location.href=\'/static/beta-apply.html?platform=' + _platQ + _ticketQ + '\'" style="padding:12px 32px;border:none;border-radius:12px;background:linear-gradient(135deg,#3168e0,#4f46e5);color:#fff;font-size:14px;font-weight:600;cursor:pointer">' + _lt('app.login.whitelist_apply_btn', null, '申请内测') + '</button>'
-          + '<button onclick="document.getElementById(\'whitelistModal\').remove()" style="padding:12px 24px;border:1px solid var(--b,#e3e6ee);border-radius:12px;background:transparent;color:var(--t,#1d1d1f);font-size:14px;font-weight:500;cursor:pointer">' + _lt('common.close', null, '关闭') + '</button>'
+          + '<button onclick="window.location.href=\'/static/beta-apply.html?platform=' + _platQ + _ticketQ + '\'" style="padding:12px 32px;border:none;border-radius:12px;background:linear-gradient(135deg,#3168e0,#4f46e5);color:#fff;font-size:14px;font-weight:600;cursor:pointer">' + _lt('app.login.whitelist_apply_btn', null, _fb('申请内测', 'Apply for Beta')) + '</button>'
+          + '<button onclick="document.getElementById(\'whitelistModal\').remove()" style="padding:12px 24px;border:1px solid var(--b,#e3e6ee);border-radius:12px;background:transparent;color:var(--t,#1d1d1f);font-size:14px;font-weight:500;cursor:pointer">' + _lt('common.close', null, _fb('关闭', 'Close')) + '</button>'
         + '</div>'
       + '</div>';
     document.body.appendChild(overlay);
@@ -5984,17 +6001,24 @@ function submitBetaApply() {
       } catch (e) {}
       return fallback !== undefined ? fallback : '';
     };
+    var _fb = function (zh, en) {
+      try {
+        var l = (typeof localStorage !== 'undefined' && localStorage) ? localStorage.getItem('grapeLang') : null;
+        if (!l) l = (typeof location !== 'undefined' && location && typeof location.pathname === 'string' && location.pathname.indexOf('/en') === 0) ? 'en' : 'zh';
+        return l === 'en' ? en : zh;
+      } catch (e) { return zh; }
+    };
     var overlay = document.createElement('div');
     overlay.id = 'signupClosedModal';
     overlay.style.cssText = 'position:fixed;inset:0;z-index:10001;background:rgba(0,0,0,0.35);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center';
     overlay.innerHTML =
       '<div style="background:var(--c,#fff);border-radius:20px;padding:40px;text-align:center;width:400px;max-width:90vw;box-shadow:0 16px 64px rgba(0,0,0,0.25)">'
         + '<div style="font-size:48px;margin-bottom:16px">🔒</div>'
-        + '<h2 style="font-size:18px;font-weight:700;color:var(--t,#1d1d1f);margin-bottom:8px">' + _lt('app.login.signup_closed_title', null, '暂未开放自助注册') + '</h2>'
-        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:6px">' + _lt('app.login.oauth_error_signup_closed', null, '当前环境未开放第三方登录自动建号：注册通道关闭，或所用邮箱不在允许注册范围内') + '</p>'
-        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:24px">' + _lt('app.login.signup_closed_hint', null, '本环境无法自助注册，如需开通账号请联系管理员。') + '</p>'
+        + '<h2 style="font-size:18px;font-weight:700;color:var(--t,#1d1d1f);margin-bottom:8px">' + _lt('app.login.signup_closed_title', null, _fb('暂未开放自助注册', 'Self-service sign-up is not available')) + '</h2>'
+        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:6px">' + _lt('app.login.oauth_error_signup_closed', null, _fb('当前环境未开放第三方登录自动建号：注册通道关闭，或所用邮箱不在允许注册范围内', 'Third-party sign-in cannot create an account in this environment: registration is closed, or this mailbox is outside the allowed range')) + '</p>'
+        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:24px">' + _lt('app.login.signup_closed_hint', null, _fb('本环境无法自助注册，如需开通账号请联系管理员。', 'Self-registration is unavailable here; contact the administrator to have an account provisioned.')) + '</p>'
         + '<div style="display:flex;justify-content:center">'
-          + '<button onclick="document.getElementById(\'signupClosedModal\').remove()" style="padding:12px 32px;border:1px solid var(--b,#e3e6ee);border-radius:12px;background:var(--c,#fff);color:var(--t,#1d1d1f);font-size:14px;font-weight:500;cursor:pointer">' + _lt('common.close', null, '关闭') + '</button>'
+          + '<button onclick="document.getElementById(\'signupClosedModal\').remove()" style="padding:12px 32px;border:1px solid var(--b,#e3e6ee);border-radius:12px;background:var(--c,#fff);color:var(--t,#1d1d1f);font-size:14px;font-weight:500;cursor:pointer">' + _lt('common.close', null, _fb('关闭', 'Close')) + '</button>'
         + '</div>'
       + '</div>';
     document.body.appendChild(overlay);
