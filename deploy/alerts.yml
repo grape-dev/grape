@@ -8,15 +8,14 @@
 groups:
   - name: grape-business
     rules:
-      # 任务卡住：running 超 30 分钟
       - alert: GrapeTaskStuck
         expr: max by (source)(grape_task_stuck) > 0
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: "Agent task stuck (>15min running)"
-          description: "{{ $value }} task(s) have been running for over 15 minutes."
+          summary: "Agent task stuck (no progress beyond derived threshold)"
+          description: "{{ $value }} running task(s) exceeded the derived stuck threshold with no recent progress."
 
       # 任务失败率：5 分钟内失败率 > 50%
       - alert: GrapeTaskFailureRateHigh

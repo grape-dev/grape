@@ -600,6 +600,10 @@ def get_stuck_threshold_minutes() -> int:
     return max(1, round(t / 60.0 * 22.0 / 60.0))
 
 
+def get_task_no_progress_threshold_minutes() -> int:
+    return get_stuck_threshold_minutes()
+
+
 def get_orphan_threshold_minutes() -> int:
     t = get_runtime_task_timeout()
     return max(1, round(t / 60.0 * 6))

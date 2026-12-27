@@ -1245,6 +1245,11 @@ def _stuck_minutes() -> int:
     return get_stuck_threshold_minutes()
 
 
+def _no_progress_minutes() -> int:
+    from src.kernel.config import get_task_no_progress_threshold_minutes
+    return get_task_no_progress_threshold_minutes()
+
+
 _Gauge = Gauge
 
 SAMPLER_TASK_QUEUED = _Gauge(
@@ -1263,7 +1268,7 @@ SAMPLER_TASK_RUNNING = _Gauge(
 
 SAMPLER_TASK_STUCK = _Gauge(
     "grape_task_stuck",
-    "Current running agent_tasks with started_at older than 30 minutes. Sampled from DB.",
+    "Current running agent_tasks beyond the derived stuck threshold with no recent progress. Sampled from DB.",
     ["source"],
     registry=registry,
 )
@@ -1310,8 +1315,10 @@ def collect_business_sampler():
 
         now_ts = _time.time()
         stuck_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=_stuck_minutes())).isoformat()
+        progress_cutoff = (datetime.now(timezone.utc) - timedelta(
+            minutes=_no_progress_minutes())).isoformat()
 
-        snap = runtime_public.task_sampler_snapshot_any(stuck_cutoff)
+        snap = runtime_public.task_sampler_snapshot_any(stuck_cutoff, progress_cutoff)
         queued_by_source = snap["queued"]
         running_by_source = snap["running"]
         stuck_by_source = snap["stuck"]
