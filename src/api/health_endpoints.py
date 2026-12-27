@@ -113,6 +113,10 @@ def install_health_endpoints(app: FastAPI, service_name: str = "server") -> None
                 checks["tables"] = "error: agent_tasks missing"
                 status = "not_ready"
                 http_status = 503
+        from src.domains.runtime.routes.chat_files import chat_file_enc_status
+        checks["chat_file_enc"] = chat_file_enc_status()
+        if checks["chat_file_enc"] in ("missing", "invalid") and status == "ok":
+            status = "degraded"
         try:
             _sk_agg = _skill_consistency_agg_cached()
             checks["skill_consistency"] = _sk_agg.get("status", "unknown")

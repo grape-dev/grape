@@ -514,6 +514,9 @@ async def lifespan(app: FastAPI):
     except Exception as _relay_selfcheck_err:
         log.warning(f"[trace-relay] startup selfcheck skipped: {_relay_selfcheck_err}")
 
+    from src.domains.runtime.routes.chat_files import chat_file_enc_selfcheck
+    chat_file_enc_selfcheck()
+
     try:
         _startup_category_slug_check()
     except Exception as _cat_err:

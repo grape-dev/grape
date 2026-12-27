@@ -252,6 +252,23 @@ mgmt 进程的 `/admin/sandbox/audit/{task_id}` 与 `/alerts`。
 不存在，查询恒 503 `log_unreadable`（与 `path_unpublished` 是两个独立原因码）。裸容器
 部署需要自行把同一宿主目录挂到两类进程的 `/var/log/grape`。
 
+## chat 附件加密（GRAPE_CHAT_FILE_ENC_KEY，Issue #7039）
+
+OBS 对象存储模式下必须配置 `GRAPE_CHAT_FILE_ENC_KEY`，否则 chat 通用附件（`.xlsx/.xlsm/.csv/.txt/.md/.json`）
+写入会被拒绝，且启动期告警 / `/readyz` / 错误响应均会指向该变量。
+
+- 生产落点：`/etc/grape/grape.env`（被 `deploy/systemd/*.service` 的 `EnvironmentFile` 引用），文件权限 `0600`；
+  docker compose 部署写入仓库根 `.env`（四个服务均通过 `env_file: ../.env` 注入，勿依赖 shell 导出变量）。
+- 取值格式：64 位 hex，或 32 字节标准 base64；**禁止**含 `-` / `_` 的 urlsafe base64。
+  生成命令：`python3 -c "import os,base64;print(base64.b64encode(os.urandom(32)).decode())"`
+- 共享要求：承载 chat 写路由的进程（mgmt / worker / legacy）以及共享同一 OBS 的**全部实例**必须配置同一把 key；
+  修改后需重启相关进程生效（进程内缓存 key 状态，运行期不热加载）。
+- 可观测：启动日志输出一次告警或 key 指纹（`sha256[:8]`，不输出 key 本体）；`/readyz` 暴露非阻断项
+  `checks.chat_file_enc=ok|missing|invalid`（缺失/非法时仅降级为 `degraded`，不改变 503 判定）；
+  拒绝写入的错误码为 `file_encryption_unavailable` 或 `file_encryption_key_invalid`，日志与响应均含
+  `MissingEnv=GRAPE_CHAT_FILE_ENC_KEY`。
+- 轮换/KMS 方案仍待定（`docs/issue-5214/pending-values.md`），当前只要求共享同一 key 且部署清单可发现。
+
 ## 滚动重启 SOP（Issue #3969）
 
 **目标**：单台 worker 重启/升级不再引发 `/api/runtime/*` 全量 502。基线事故为

@@ -567,6 +567,10 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
                 checks["tables"] = "error: agent_tasks missing"
                 status = "not_ready"
                 http_status = 503
+        from src.domains.runtime.routes.chat_files import chat_file_enc_status
+        checks["chat_file_enc"] = chat_file_enc_status()
+        if checks["chat_file_enc"] in ("missing", "invalid") and status == "ok":
+            status = "degraded"
         try:
             from src.domains.runtime.schema_probe import distributed_locks_present
             _dl = await _asyncio.to_thread(distributed_locks_present)
