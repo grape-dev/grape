@@ -31,6 +31,12 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(_MIGRATION_DIR))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
+def _skip_db_init() -> bool:
+    return (os.environ.get("GRAPE_SKIP_DB_INIT") or "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
 def _columns(conn, table: str) -> list:
     """列名列表；表不在本库返回空列表，探列本身失败 raise（不吞错）。
 
@@ -56,15 +62,20 @@ def ensure_owner_last_ok_columns(conn) -> list:
     补列失败 raise（列缺失会让健康态恒 1054，静默通过比失败更危险）。
     """
     from src.domains.runtime.migrations.channel_health_owner_last_ok import COLUMNS, TABLE
+    if _skip_db_init():
+        _log.info("[014] GRAPE_SKIP_DB_INIT 已置位，跳过 %s 补列（蓝实例不碰 schema，由正式实例收敛）", TABLE)
+        return []
+    from src.kernel.ddl_safety import ensure_column
     existing = _columns(conn, TABLE)
     if not existing:
         _log.info("[014] %s 不在本库（新库由建表 DDL 直带列）", TABLE)
         return []
+    c = conn.cursor()
     added: list = []
     for name, ddl in COLUMNS:
         if name in existing:
             continue
-        conn.execute(f"ALTER TABLE {TABLE} ADD COLUMN {name} {ddl}")
+        ensure_column(c, TABLE, name, ddl, strict=True, raise_on_guard=True)
         added.append(name)
     if added:
         conn.commit()
@@ -79,8 +90,12 @@ def main() -> int:
     ap.add_argument("--db", default=os.environ.get("DEVOPS_DB_PATH", ""))
     args = ap.parse_args()
 
-    from src.domains.runtime.im.engine_wiring import _connect, default_db_path, _is_mysql_backend
     from src.domains.runtime.migrations.channel_health_owner_last_ok import COLUMNS, TABLE
+    if _skip_db_init():
+        _log.info("[014] GRAPE_SKIP_DB_INIT 已置位，跳过 %s 补列（蓝实例不碰 schema，由正式实例收敛）", TABLE)
+        print("skipped: GRAPE_SKIP_DB_INIT")
+        return 0
+    from src.domains.runtime.im.engine_wiring import _connect, default_db_path, _is_mysql_backend
     backend = "mysql" if _is_mysql_backend() else "sqlite"
     conn = _connect(args.db or default_db_path())
     try:
