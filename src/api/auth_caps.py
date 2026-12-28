@@ -22,6 +22,7 @@ REPO_READ: Final[str] = "repo:read"
 REPO_PUSH: Final[str] = "repo:push"
 PR_CREATE: Final[str] = "pr:create"
 PR_UPDATE: Final[str] = "pr:update"
+PR_UNLINK: Final[str] = "pr:unlink"
 PR_COMMENT: Final[str] = "pr:comment"
 ISSUE_COMMENT: Final[str] = "issue:comment"
 ISSUE_WRITE: Final[str] = "issue:write"
@@ -52,8 +53,11 @@ CAPABILITIES: Final[dict[str, dict[str, bool]]] = {
 }
 
 SCOPES: Final[dict[str, frozenset[str]]] = {
-    SESSION_TOKEN: frozenset({REPO_READ, REPO_PUSH, PR_CREATE, PR_UPDATE, PR_COMMENT,
-                              ISSUE_COMMENT, REVIEW_ACTION,
+    # 端到端全 AI：agent 会话 token 增加「关本任务 Issue / 改本任务 Issue 元数据 / 合并本链 PR」三个动作，
+    # 三者都要求在端点侧再通过「本任务目标绑定 + 既有门禁（QA 结论、merge readiness、冲突扫描、
+    # 禁止同任务自合）」。角色分离与目标绑定在端点上实现，权限表只回答「该动作是否登记」。
+    SESSION_TOKEN: frozenset({REPO_READ, REPO_PUSH, PR_CREATE, PR_UPDATE, PR_UNLINK,
+                              PR_COMMENT, ISSUE_COMMENT, REVIEW_ACTION,
                               ISSUE_WRITE, ISSUE_CLOSE, REPO_MERGE,
                               KNOWLEDGE_WRITE}),
     TAKEOVER: frozenset({REPO_READ, REPO_PUSH, PR_CREATE, PR_COMMENT,

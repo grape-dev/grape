@@ -17,12 +17,12 @@ from src.api.pipeline_constants import (
     QA_POLICY_BLOCKED_REASON,
     QA_VERDICT_POLICY_BLOCKED,
 )
-from src.api.auth_caps import (ISSUE_CLOSE, ISSUE_COMMENT, ISSUE_WRITE, PR_COMMENT, PR_CREATE,
-                                PR_UPDATE,
+from src.api.auth_caps import (ISSUE_CLOSE, ISSUE_COMMENT, ISSUE_WRITE, PR_COMMENT, PR_CREATE, is_api_key,
+                                PR_UPDATE, PR_UNLINK,
                                 REPO_MERGE, REPO_READ, auth_type_of,
                                 SESSION_TOKEN, SESSION_TOKEN_SCOPE_DENIED, TAKEOVER,
-                                USER_SCOPE, has_capability,
-                                has_scope, is_api_key)
+                                USER_SCOPE, has_capability, is_worker_session,
+                                has_scope)
 from src.api.session_repo_scope import (
     CAP_ARTIFACTS_CLEAN,
     CAP_ISSUES_COMMENT,
@@ -148,6 +148,9 @@ _TAKEOVER_ALLOWED_MUTATIONS = (
     ("POST", re.compile(r"/issues/[^/]+/close$"), ISSUE_CLOSE),
     ("PATCH", re.compile(r"/issues/[^/]+$"), ISSUE_WRITE),
     ("PUT", re.compile(r"/pulls/[^/]+/merge$"), REPO_MERGE),
+    # Issue #7704：会话 token 的受控解绑通道——同一任务在本会话仓 unlink 无关 Issue
+    # （端点内再校验 PR 归属当前任务与证据/审计，不放开任意 PR 关联删除）。
+    ("DELETE", re.compile(r"/pulls/[^/]+/issues/[^/]+$"), PR_UNLINK),
 )
 
 
@@ -452,12 +455,20 @@ class PRMergeBody(BaseModel):
     merge_method: str = ""
     title: str = ""
     target_base_sha: str = ""
+    allow_cross_issue: bool = Field(
+        False,
+        title="Allow cross-issue merge",
+        description=_ALLOW_CROSS_ISSUE_DESC,
+        examples=[True],
+    )
 
 
 class IssueCreateBody(BaseModel):
     title: str
     body: str = ""
     assignee: str = ""
+    # Issue #7088：企业空间高级 Issue 字段。GitCode 以 issue_severity（优先级 ID
+    # 文本）与 issue_type 承载；未声明原生映射的平台显式传值会被拒绝。
     priority: int | None = Field(
         None,
         title="Issue priority",
@@ -1238,6 +1249,26 @@ def _agent_write_error(code: str, message: str, **extra) -> HTTPException:
     return HTTPException(status_code=403, detail=detail)
 
 
+_CROSS_ISSUE_PARAM: Final[str] = "allow_cross_issue"
+_CROSS_ISSUE_REQUIRED_ROLE: Final[str] = "same_repo_session_or_maintainer"
+_CROSS_ISSUE_REQUIRED_ROLE_DESC: Final[str] = (
+    "同仓会话 token（repo_key 与目标仓库一致，目标 Issue 在本仓存在）或维护者用户级凭据"
+)
+
+
+def _cross_issue_actionable(param: str = _CROSS_ISSUE_PARAM,
+                            role: str = _CROSS_ISSUE_REQUIRED_ROLE,
+                            next_step: str = "") -> dict:
+    """Issue #7704：跨单校验失败的可操作字段（参数名 + 所需角色 + 下一步）。"""
+    return {
+        "param": param,
+        "parameter": param,
+        "required_role": role,
+        "required": _CROSS_ISSUE_REQUIRED_ROLE_DESC,
+        "next_step": next_step,
+    }
+
+
 def _agent_issue_state_denied(number) -> HTTPException:
     return _agent_write_error(
         "issue_state_denied",
@@ -1272,6 +1303,14 @@ def _agent_pull_state_denied(number) -> HTTPException:
 
 
 def _agent_pull_cross_issue_denied(number) -> HTTPException:
+    """Issue #6383/#7704：`pulls update` 通道不携带 allow_cross_issue；放行/解绑走专用通道。"""
+    _next = (f"合并跨 Issue 关联的 PR #{number} 请用 `grape git-repo pulls merge --number {number} "
+             f"--json '{{\"allow_cross_issue\":true}}'`（同仓会话且目标 Issue 在本仓存在即放行并回显审计）；"
+             f"解除 PR #{number} 的无关 Issue 关联请用 `grape git-repo pulls issues unlink "
+             f"--number {number} --issue_number <N>`；"
+             f"仅需改 PR #{number} 的 title/body 时去掉 allow_cross_issue 后重试，"
+             "确需用户级操作请由维护者用用户级凭据"
+             "（GRAPE_CLI_MODE=USER + GRAPE_API_TOKEN）执行。")
     return _agent_write_error(
         SESSION_TOKEN_SCOPE_DENIED,
         f"会话 token 不能携带 allow_cross_issue 改 PR #{number}：该字段是跨单写入的显式旁路，"
@@ -1279,10 +1318,7 @@ def _agent_pull_cross_issue_denied(number) -> HTTPException:
         f"{'/'.join(sorted(_AGENT_PR_UPDATABLE_FIELDS))}。",
         reason=SESSION_TOKEN_SCOPE_DENIED,
         required_credential="user_level",
-        next_step=(f"去掉 allow_cross_issue 后重试——本任务 PR 的 "
-                   f"{'/'.join(sorted(_AGENT_PR_UPDATABLE_FIELDS))} 可直接更新；"
-                   "确需跨单写入请由维护者用用户级凭据"
-                   "（GRAPE_CLI_MODE=USER + GRAPE_API_TOKEN）执行。"))
+        **_cross_issue_actionable(next_step=_next))
 
 
 def _agent_pull_foreign_denied(number: int, task_issue: int) -> HTTPException:
@@ -1391,6 +1427,69 @@ def _agent_pull_foreign_denial(user: dict, provider: str, owner: str, repo: str,
         if str((_head or {}).get("ref") or "").strip() == f"feat/issue-{_anchor}":
             return None
     return _agent_pull_foreign_denied(number, _anchor)
+
+
+def _agent_pull_unlink_denied(number: int, task_issue: int | None = None,
+                              param: str = "issue_number") -> HTTPException:
+    """Issue #7704：会话 token 只能解除本任务 PR 上的无关 Issue 关联。"""
+    _task = f"Issue #{task_issue}" if task_issue else "当前任务"
+    _next = (f"先确认 PR #{number} 是否由 {_task} 产出（本会话建单台账 / 任务分支 "
+             f"`feat/issue-<N>` / 显式关联 {_task}）；确认后可重试 "
+             f"`grape git-repo pulls issues unlink --number {number} --issue_number <N>`；"
+             "非本任务 PR 请由维护者用用户级凭据"
+             "（GRAPE_CLI_MODE=USER + GRAPE_API_TOKEN）执行。")
+    return _agent_write_error(
+        SESSION_TOKEN_SCOPE_DENIED,
+        f"会话 token 不能解除 PR #{number} 的关联：该 PR 无法证明属于 {_task}，"
+        "受控解绑只对本任务 PR 的无关 Issue 开放。",
+        reason=SESSION_TOKEN_SCOPE_DENIED,
+        required_credential="user_level",
+        **_cross_issue_actionable(param=param, next_step=_next))
+
+
+def _agent_pull_unlink_target_allowed(user: dict, provider: str, owner: str, repo: str,
+                                      number: int, pr_detail: dict | None) -> tuple[bool, int | None]:
+    """校验 PR 是否属于当前任务（受控解绑条件）；返回 (allowed, task_issue)。"""
+    from src.domains.runtime.vcs.release_guard import (
+        resolve_session_task_issue,
+        resolve_session_write_context,
+    )
+
+    session_key = str((user or {}).get("session_key") or "")
+    task_issue = resolve_session_task_issue(user)
+    _own_repo = _is_session_owned_repo(user, owner, repo)
+    if task_issue is None:
+        try:
+            _ctx = resolve_session_write_context(
+                user, provider=provider, repo_key=_repo_key_for(provider, owner, repo),
+                pr_number=number)
+            task_issue = _issue_int(_ctx.get("task_issue") or _ctx.get("injected_issue"))
+            if task_issue is None:
+                if _own_repo and (_ctx.get("task_pr") == number
+                                  or _ctx.get("injected_pr") == number):
+                    return True, None
+                return False, None
+        except Exception as _e:  # noqa: BLE001 - 归属探测失败按不可证处理
+            log.debug(f"pulls unlink context probe skipped: {_e}")
+            return False, None
+    _origin = _pr_origin_task(provider, owner, repo, number)
+    if _origin and _origin == session_key:
+        return True, task_issue
+    if task_issue in _pr_explicit_issue_nums(pr_detail):
+        return True, task_issue
+    try:
+        _ctx = resolve_session_write_context(
+            user, provider=provider, repo_key=_repo_key_for(provider, owner, repo),
+            pr_number=number)
+        if _own_repo and (_ctx.get("task_pr") == number or _ctx.get("injected_pr") == number):
+            return True, task_issue
+    except Exception as _e:  # noqa: BLE001 - 归属探测失败继续看分支兜底
+        log.debug(f"pulls unlink context probe skipped: {_e}")
+    if _own_repo and isinstance(pr_detail, dict):
+        _head = pr_detail.get("head") if isinstance(pr_detail.get("head"), dict) else None
+        if str((_head or {}).get("ref") or "").strip() == f"feat/issue-{task_issue}":
+            return True, task_issue
+    return False, task_issue
 
 
 def _agent_issue_body_append_only(current_body: str, new_body: str) -> None:
@@ -2198,6 +2297,9 @@ def _release_guard_reject(user: dict, *, operation: str, target_issue=None, titl
                           operation_kind: str = "", target_ident: str = ""):
     reason = ""
     ctx = None
+    _override_applied = False
+    _override_targets: list[int] = []
+    _audit_results: list[dict] = []
     try:
         from src.domains.runtime.vcs.release_guard import (
             REASON_CROSS_REPO, authorize_cross_issue, check_issue_consistency, reason_hint,
@@ -2233,7 +2335,8 @@ def _release_guard_reject(user: dict, *, operation: str, target_issue=None, titl
                     f"（{ctx.get('reason')}）。来源仓由服务端按会话 token 判定，"
                     f"不接受客户端自称，确实来自本任务仓时请传 cross_link=true 或"
                     f" source_repo=<本任务仓> 与 source_issue=<本任务 Issue>。"),
-                "hint": reason_hint(REASON_CROSS_REPO)})
+                "hint": reason_hint(REASON_CROSS_REPO),
+                **_cross_issue_actionable(next_step=reason_hint(REASON_CROSS_REPO))})
         if _cross and task_issue and target_issue is not None and not _granted:
             raise HTTPException(status_code=403, detail={
                 "code": 403, "error_code": "CROSS_REPO_DENIED", "reason": REASON_CROSS_REPO,
@@ -2242,8 +2345,15 @@ def _release_guard_reject(user: dict, *, operation: str, target_issue=None, titl
                     f"（{_target_rk}），当前会话 token 的仓库作用域为 "
                     f"{ctx.get('source_repo_key') or '-'}。allow_cross_issue 只对本仓会话"
                     f"生效；跨仓归并/转交留痕请走受控入口（同一请求体传 cross_link=true）。"),
-                "hint": reason_hint(REASON_CROSS_REPO)})
+                "hint": reason_hint(REASON_CROSS_REPO),
+                **_cross_issue_actionable(next_step=reason_hint(REASON_CROSS_REPO))})
 
+        _scope_ok = None if ctx.get("state") == _SCOPE_NOT_APPLICABLE else (
+            ctx.get("state") == _SCOPE_SAME_REPO)
+        _probe = None
+        if owner and repo:
+            _probe = lambda n: _release_guard_issue_exists(  # noqa: E731
+                owner, repo, n, user, provider)
         _use_gate = bool(allow_cross_issue or (_cross and _granted))
         if _use_gate and target_issue is not None:
             _scope_ok = None if ctx.get("state") == _SCOPE_NOT_APPLICABLE else (
@@ -2259,12 +2369,53 @@ def _release_guard_reject(user: dict, *, operation: str, target_issue=None, titl
                 repo_key=_target_rk,
                 cross_repo=ctx if _cross else None,
                 source_repo_key=ctx.get("source_repo_key") or "",
-                target_repo_key=_target_rk)
+                target_repo_key=_target_rk, audit_sink=_audit_results)
             if not _allow:
                 ok, message, reason = False, _msg, _reason
             else:
                 _verdict = check_issue_consistency(
                     task_issue=task_issue, target_issue=target_issue, title=title,
+                    body=body, related_issue_nums=related_issue_nums,
+                    allow_cross_issue=True, operation=operation, with_reason=True)
+                ok, message, reason = _verdict[0], _verdict[1], _verdict[2]
+                if ok and task_issue and allow_cross_issue:
+                    _t = _issue_int(target_issue)
+                    if _t is not None and _t != task_issue:
+                        _override_targets = [_t]
+                        _override_applied = True
+        elif (_use_gate and target_issue is None and allow_cross_issue
+              and operation_kind == "pulls_merge" and related_issue_nums and task_issue):
+            # Issue #7704：PR 无单一 target Issue，原生关联列表不含当前任务 Issue 时，
+            # 以列表中的他单为跨单目标逐个走同一授权/存在性探测/审计（与 409 提示参数一致）。
+            _rel_nums = list(dict.fromkeys(
+                n for n in (_issue_int(x) for x in related_issue_nums) if n is not None))
+            _foreign = [n for n in _rel_nums if n != task_issue]
+            if _rel_nums and task_issue not in _rel_nums and _foreign:
+                ok, message, reason = True, "", ""
+                for _n in _foreign:
+                    _allow, _msg, _reason = authorize_cross_issue(
+                        task_issue=task_issue, target_issue=_n, scope_ok=_scope_ok,
+                        issue_exists=_probe, operation=operation,
+                        session_key=(user or {}).get("session_key") or "",
+                        repo_key=_target_rk,
+                        cross_repo=ctx if _cross else None,
+                        source_repo_key=ctx.get("source_repo_key") or "",
+                        target_repo_key=_target_rk, audit_sink=_audit_results)
+                    if not _allow:
+                        ok, message, reason = False, _msg, _reason
+                        break
+                if ok:
+                    _verdict = check_issue_consistency(
+                        task_issue=task_issue, target_issue=None, title=title,
+                        body=body, related_issue_nums=related_issue_nums,
+                        allow_cross_issue=True, operation=operation, with_reason=True)
+                    ok, message, reason = _verdict[0], _verdict[1], _verdict[2]
+                    if ok:
+                        _override_targets = _foreign
+                        _override_applied = True
+            else:
+                _verdict = check_issue_consistency(
+                    task_issue=task_issue, target_issue=None, title=title,
                     body=body, related_issue_nums=related_issue_nums,
                     allow_cross_issue=True, operation=operation, with_reason=True)
                 ok, message, reason = _verdict[0], _verdict[1], _verdict[2]
@@ -2317,14 +2468,26 @@ def _release_guard_reject(user: dict, *, operation: str, target_issue=None, titl
                                                else str(target_issue)))
         except Exception as _me:
             log.debug(f"release guard metrics observe skipped: {_me}")
+        _next_step = (
+            "确认是父子/关联单协同后，在同一请求体显式传 allow_cross_issue=true"
+            "（需同仓会话 token 或维护者用户级凭据，目标 Issue 须在本仓存在）；"
+            "pulls merge 可直接用 --json '{\"allow_cross_issue\":true}'，"
+            "pulls issues unlink 可解除 PR 的无关 Issue 关联。")
         if reason == "cross_repo":
             raise HTTPException(status_code=403, detail={
                 "code": 403, "error_code": "CROSS_REPO_DENIED", "message": message,
-                "reason": reason, "hint": reason_hint(reason)})
+                "reason": reason, "hint": reason_hint(reason),
+                **_cross_issue_actionable(next_step=_next_step)})
         raise HTTPException(status_code=409, detail={
             "code": 409, "error_code": "ISSUE_ASSERT_MISMATCH", "message": message,
-            "reason": reason, "hint": reason_hint(reason)})
-    return ctx if (_cross and _granted) else None
+            "reason": reason, "hint": reason_hint(reason),
+            **_cross_issue_actionable(next_step=_next_step)})
+    if _override_applied:
+        ctx = dict(ctx or {})
+        ctx["cross_issue_override"] = True
+        ctx["cross_issue_targets"] = sorted(set(_override_targets))
+        ctx["cross_issue_audit"] = _audit_results
+    return ctx if ((_cross and _granted) or _override_applied) else None
 
 
 @router.get("/{owner}/{repo}", operation_id="gitrepo_repo", summary="Repository info (clone_url/default_branch)", description="Repository metadata from the Git provider: id/name/full_name/default_branch/html_url/clone_url/visibility.")
@@ -3420,9 +3583,9 @@ def list_issues(owner: str, repo: str, state: str = Query("open"),
 
 
 @router.post("/{owner}/{repo}/issues", operation_id="gitrepo_issues_create", summary="Create issue", description="Creates an issue (title/body/assignee/priority/issue_type). `priority` is an enterprise priority id (integer >= 1) and `issue_type` an enterprise type name (non-empty string); both are supported where the provider declares a native mapping (GitCode enterprise spaces, forwarded as `issue_severity`/`issue_type`) and are rejected with 422 on other providers instead of silently keeping the default. After creation the issue is read back: a requested field that did not persist returns 422 with the created issue number (read-back unavailable only logs a warning).", openapi_extra=_write_idempotency_contract())
-@audited
 def create_issue(owner: str, repo: str, body: IssueCreateBody, user: dict = Depends(get_current_user_or_api_key),
                  p: str = Depends(_provider)):
+    # Issue #7088：字段先归一/校验，未声明原生映射的平台在写前拒绝，避免静默默认值。
     from src.domains.runtime.vcs.issue_create_fields import (
         IssueFieldError, classify_issue_create_readback, issue_field_not_applied_detail,
         prepare_issue_create_fields)
@@ -3436,6 +3599,7 @@ def create_issue(owner: str, repo: str, body: IssueCreateBody, user: dict = Depe
             "field": _field_err.field,
             "message": str(_field_err),
         })
+    # Issue #372 §30: issue body 追加 grape-auto-comment 标记
     _capability_guard(owner, repo, user, p, CAP_ISSUES_CREATE)
     _body = body.body or ""
     _guard_ctx = _release_guard_reject(user, operation="issues create", body=_body,
@@ -3451,6 +3615,11 @@ def create_issue(owner: str, repo: str, body: IssueCreateBody, user: dict = Depe
     neutral = {"title": body.title, "body": _body, "assignee": body.assignee}
     payload = translate_inbound(p, "issues", "create", neutral, {"owner_repo": f"{owner}/{repo}"})
     payload.update(_native_fields)
+    # P1（fixw11）：create 套用 gitee v5 owner-path 契约（与 update 同款机制，
+    # 复用 _issue_write_url/ISSUE_UPDATE_OWNER_PATH+ISSUE_BODY_REPO_BARE 能力位，
+    # 勿另造）：POST /repos/{owner}/issues（路径无 repo 段，恒 404 'project or
+    # enterprise' 的 repo 路径形态废弃），body 必带 repo=仓名（gitee 纯仓名 /
+    # gitcode 历史全称，与 update 端点同派生）。
     if _pflag(p, "ISSUE_UPDATE_OWNER_PATH"):
         payload.setdefault("repo", repo if _pflag(p, "ISSUE_BODY_REPO_BARE") else f"{owner}/{repo}")
         _url = _issue_write_url(owner, repo, None, p)
@@ -3460,6 +3629,8 @@ def create_issue(owner: str, repo: str, body: IssueCreateBody, user: dict = Depe
                          if (_is_delegated_agent_caller(user) and body.assignee) else [])
     _write_token = _delegated_write_token(user, owner, repo, p, _delegated_fields)
     resp = _vcs_req(p, "POST", _url, _write_token, payload)
+    # Issue #7088：上游可能 200 静默忽略字段 → 写后回读是唯一可信判据。先算出
+    # 不一致，但要等台账入账后再抛 422：已建单必须可按号对账，不能脱离台账。
     _field_not_applied = None
     _rb_num = None
     if _native_fields:
@@ -3483,6 +3654,7 @@ def create_issue(owner: str, repo: str, body: IssueCreateBody, user: dict = Depe
                 if _rb_unavailable:
                     log.warning(f"create_issue field readback unavailable "
                                 f"{owner}/{repo}#{_rb_num}")
+    # Issue #453 代发台账（S12 写入点1）：建 Issue 入账，webhook 回流按编号对账
     try:
         from src.kernel.outbound_ledger import record_outbound, extract_content_id, content_hash_md5
         _rk = _repo_key_for(p, owner, repo)
@@ -4801,6 +4973,15 @@ def unlink_pull_issue(owner: str, repo: str, number: int, issue_number: int,
                 "reason": f"provider {p} has no native PR-Issue association "
                           f"(PR_ISSUE_LINK_NATIVE=false)"}
     pr = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{number}", None, p), _token)
+    _task_issue = None
+    if _is_agent_caller(user):
+        # Issue #7704：会话 token 的受控 unlink 通道——仅限本会话仓且 PR 可证明属于本任务。
+        if not is_worker_session(user) or not _is_session_owned_repo(user, owner, repo):
+            raise _agent_pull_unlink_denied(number, _task_issue)
+        _allowed, _task_issue = _agent_pull_unlink_target_allowed(
+            user, p, owner, repo, number, pr)
+        if not _allowed:
+            raise _agent_pull_unlink_denied(number, _task_issue)
     _issues = pr.get("issues") if isinstance(pr, dict) else None
     _nums = [it.get("number") for it in _issues
              if isinstance(it, dict) and isinstance(it.get("number"), int)] if isinstance(_issues, list) else []
@@ -4817,8 +4998,24 @@ def unlink_pull_issue(owner: str, repo: str, number: int, issue_number: int,
                         issue_number=str(issue_number))
     except Exception as _e:
         log.warning(f"outbound_ledger record (unlink_pull_issue) failed: {_e}")
-    return {"unlinked": True, "pr_number": number, "issue_number": issue_number,
-            "remaining_issue_nums": _remaining, "pr": resp}
+    _result = {"unlinked": True, "pr_number": number, "issue_number": issue_number,
+               "remaining_issue_nums": _remaining, "pr": resp}
+    if _task_issue and issue_number != _task_issue:
+        _unlink_audited = False
+        try:
+            from src.domains.runtime.vcs.release_guard import _audit_cross_issue
+            _unlink_audited = bool(_audit_cross_issue(
+                session_key=str((user or {}).get("session_key") or ""),
+                task_issue=_task_issue, target_issue=issue_number,
+                operation=f"pulls unlink #{number} issue #{issue_number}",
+                repo_key=_repo_key_for(p, owner, repo)))
+        except Exception as _ue:  # noqa: BLE001 - 审计失败不阻断解绑结果
+            log.warning(f"release guard unlink audit failed: {_ue}")
+        _result["controlled_unlink"] = True
+        _result["task_issue"] = _task_issue
+        _result["cross_issue_audit"] = [{
+            "target_issue": issue_number, "recorded": _unlink_audited}]
+    return _result
 
 
 def _fetch_pull_detail(owner: str, repo: str, number: int, p: str,
@@ -5234,11 +5431,16 @@ def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = No
     from src.api.merge_gate import run_merge_gate, run_post_merge_gate, record_gate_log
     _repo_key = f"{owner}/{repo}"
     _pr_detail = _fetch_pull_detail(owner, repo, number, p, _token)
+    # 端到端全 AI：agent 合并先过「本链绑定 + 禁止自审自合」两道，再走既有门禁
+    # （QA 结论 / merge readiness / 冲突标记扫描对人机一致生效，不因放开权限而放宽）。
+    _guard_ctx = None
     _backfill_info = None
+    _session_key = ""
     if _is_agent_caller(user):
-        _release_guard_reject(user, operation=f"pulls merge #{number}",
+        _guard_ctx = _release_guard_reject(user, operation=f"pulls merge #{number}",
                               operation_kind="pulls_merge", target_ident=str(number),
                               related_issue_nums=_pr_linked_issue_nums(_pr_detail),
+                              allow_cross_issue=bool(body and body.allow_cross_issue),
                               owner=owner, repo=repo, provider=p)
         _session_key = str((user or {}).get("session_key") or "")
         _origin = _pr_origin_task(p, owner, repo, number)
@@ -5407,12 +5609,13 @@ def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = No
         log.warning(f"outbound_ledger record (merge_pull) failed: {_e}")
     if isinstance(resp, dict):
         resp = {**resp, **_landed_fields}
-    if _backfill_info is not None and isinstance(resp, dict):
-        resp = {**resp, "backfill": {
-            "allowed": bool(_backfill_info.get("allowed")),
-            "whitelist_hit": list(_backfill_info.get("whitelist_hit") or []),
-            "audit_ref": str(_backfill_info.get("audit_ref") or ""),
-        }}
+        if _backfill_info:
+            resp = {**resp, "backfill": _backfill_info}
+        if _guard_ctx and _guard_ctx.get("cross_issue_override"):
+            resp = {**resp,
+                    "cross_issue_override": True,
+                    "cross_issue_targets": list(_guard_ctx.get("cross_issue_targets") or []),
+                    "cross_issue_audit": list(_guard_ctx.get("cross_issue_audit") or [])}
     return resp
 
 
@@ -5506,6 +5709,9 @@ def _pr_comment_channel_closed_detail(number: int, *, linked_number: int | None,
     detail["linked_issue_error_code"] = code
     detail["error_code"] = code if fallback_requested else "pr_comment_channel_closed"
     detail["reason"] = detail["error_code"]
+    # Issue #7007: a 405 is a decided terminal state, not a transient 422; reconciliation
+    # degrades to the linked Issue comment or the local ledger instead of retrying the PR
+    # comment, which can never succeed on this channel.
     detail["error_class"] = "not_commentable"
     detail["not_commentable"] = True
     detail["retryable"] = False

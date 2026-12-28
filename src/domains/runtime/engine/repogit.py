@@ -919,12 +919,14 @@ _LEASE_HEARTBEAT_LOCK = threading.Lock()
 
 
 def _write_workspace_lease(issue_dir: str, task_id: str, owner: str,
-                           ttl: float) -> bool:
+                           ttl: float, session_id: str = "") -> bool:
+    """写租约文件；心跳与首次写入共用同一实现。"""
     from datetime import datetime, timezone
     now = time.time()
     prior = _read_workspace_lease(issue_dir)
     lease = {
         "task_id": str(task_id or prior.get("task_id") or ""),
+        "session_id": str(session_id or prior.get("session_id") or ""),
         "owner": str(owner or prior.get("owner") or ""),
         "heartbeat_at": datetime.fromtimestamp(now, timezone.utc).isoformat(),
         "expires_at": now + ttl * 3600.0,
@@ -968,12 +970,38 @@ def _stop_workspace_lease_heartbeat(issue_dir: str) -> None:
 
 
 def begin_workspace_lease(issue_dir: str, task_id: str = "", owner: str = "",
-                          ttl_hours: float | None = None) -> bool:
+                          ttl_hours: float | None = None,
+                          session_id: str = "") -> bool:
+    """Issue #5044：任务执行态写/刷新工作区租约，并启动周期心跳续期。
+
+    `expires_at` = 现在 + TTL（默认 GRAPE_WORKSPACE_LEASE_HOURS=24h）；巡检与僵尸
+    回收读取该值，未过期即拒绝删除。长任务（>TTL）由后台心跳按 TTL/3 续期
+    （GRAPE_WORKSPACE_LEASE_HEARTBEAT_SECONDS 可覆盖周期）；release 时停止心跳。
+    Issue #7705：租约按 session 维度隔离——有效租约由其它 session/任务持有时拒绝
+    覆盖（返回 False），由调用方 fail-closed，不把同一 worktree 交给两个会话。
+    返回 True=已写入（或同会话续期）。
+    """
     try:
         if not os.path.isdir(issue_dir):
             return False
         ttl = _workspace_lease_hours() if ttl_hours is None else float(ttl_hours)
-        if not _write_workspace_lease(issue_dir, task_id, owner, ttl):
+        if session_id:
+            prior = _read_workspace_lease(issue_dir)
+            try:
+                _prior_exp = float(prior.get("expires_at") or 0)
+            except (TypeError, ValueError):
+                _prior_exp = 0.0
+            if _prior_exp > time.time():
+                _prior_tid = str(prior.get("task_id") or "")
+                _prior_sid = str(prior.get("session_id") or "")
+                if (_prior_tid and task_id and _prior_tid != str(task_id)) or (
+                        _prior_sid and _prior_sid != str(session_id)):
+                    log.warning(f"workspace lease conflict {issue_dir}: held by "
+                                f"task={_prior_tid or '-'} session={_prior_sid or '-'} "
+                                f"request task={task_id or '-'} session={session_id}")
+                    return False
+        if not _write_workspace_lease(issue_dir, task_id, owner, ttl,
+                                     session_id=session_id):
             return False
         if ttl <= 0:
             return True
@@ -982,12 +1010,14 @@ def begin_workspace_lease(issue_dir: str, task_id: str = "", owner: str = "",
         with _LEASE_HEARTBEAT_LOCK:
             existing = _LEASE_HEARTBEATS.get(key)
             if existing and existing["thread"].is_alive():
-                if existing["task_id"] == str(task_id or "") and existing["ttl"] == ttl:
+                if (existing["task_id"] == str(task_id or "")
+                        and existing["ttl"] == ttl
+                        and existing.get("session_id", "") == str(session_id or "")):
                     return True
                 existing["stop"].set()
             stop = threading.Event()
             def _loop(stop_ev=stop, _dir=issue_dir, _tid=str(task_id or ""),
-                      _owner=str(owner or ""), _ttl=ttl):
+                      _owner=str(owner or ""), _ttl=ttl, _sid=str(session_id or "")):
                 interval = _workspace_lease_heartbeat_seconds(_ttl)
                 while not stop_ev.wait(interval):
                     if not os.path.isdir(_dir):
@@ -997,8 +1027,10 @@ def begin_workspace_lease(issue_dir: str, task_id: str = "", owner: str = "",
                         return
                     if _tid and lease.get("task_id") and lease.get("task_id") != _tid:
                         return
+                    if _sid and lease.get("session_id") and lease.get("session_id") != _sid:
+                        return
                     try:
-                        _write_workspace_lease(_dir, _tid, _owner, _ttl)
+                        _write_workspace_lease(_dir, _tid, _owner, _ttl, session_id=_sid)
                     except Exception as e:
                         log.warning(f"workspace lease heartbeat failed {_dir}: {e}")
                         return
@@ -1012,7 +1044,8 @@ def begin_workspace_lease(issue_dir: str, task_id: str = "", owner: str = "",
             th = threading.Thread(target=_loop, name=f"workspace-lease-{key}",
                                   daemon=True)
             _LEASE_HEARTBEATS[key] = {"thread": th, "stop": stop,
-                                      "task_id": str(task_id or ""), "ttl": ttl}
+                                      "task_id": str(task_id or ""), "ttl": ttl,
+                                      "session_id": str(session_id or "")}
             th.start()
         return True
     except Exception as e:
@@ -1037,10 +1070,14 @@ def workspace_lease_live(issue_dir: str, now: float | None = None) -> bool:
     return _lease_live_holder(issue_dir, now=now)[0]
 
 
-def release_workspace_lease(issue_dir: str, task_id: str = "") -> bool:
+def release_workspace_lease(issue_dir: str, task_id: str = "",
+                            session_id: str = "") -> bool:
+    """任务终态释放租约；仅租约持有者（task_id + session_id 匹配）可释放。"""
     try:
         lease = _read_workspace_lease(issue_dir)
         if task_id and lease.get("task_id") and lease.get("task_id") != str(task_id):
+            return False
+        if session_id and lease.get("session_id") and lease.get("session_id") != str(session_id):
             return False
         _stop_workspace_lease_heartbeat(issue_dir)
         path = _workspace_lease_path(issue_dir)
@@ -1233,7 +1270,16 @@ def _workspace_in_flight_state(agent_dir: str, repo_key: str, issue_num, agent_t
                                active=_ACTIVE_UNSET, now: float | None = None,
                                exclude_task_id: str = "", pr_number="",
                                collect_successors: bool = False,
-                               active_workdirs=_ACTIVE_UNSET) -> dict:
+                               session_id: str = "") -> dict:
+    """``workspace_in_flight`` 的单次探测详情：在飞原因与同工位 successor 任务。
+
+    Issue #6508：保留现场时需要同时记录「为何推迟、由谁终态后重置」，布尔谓词无法
+    承载。返回 ``reasons``（命中的判据）、``successor_tasks``（带 ``exclude_task_id``
+    时的同工位兄弟任务）、``db_unknown``（DB 探测失败，fail-closed）。
+
+    ``collect_successors=False`` 命中任一在飞判据即返回；守卫需要完整原因时才置
+    True，避免同一工位重复 DB 探测。
+    """
     state = {"in_flight": False, "reasons": [], "successor_tasks": [],
              "db_unknown": False}
     tid = str(exclude_task_id or "")
@@ -1248,8 +1294,12 @@ def _workspace_in_flight_state(agent_dir: str, repo_key: str, issue_num, agent_t
     try:
         if tid:
             live, holder = _lease_live_holder(agent_dir, now=now)
-            if live and (not holder or holder != tid):
-                state["reasons"].append("lease")
+            if live:
+                _lease_sid = str((_read_workspace_lease(agent_dir) or {}).get("session_id") or "")
+                _other_session = bool(session_id and _lease_sid
+                                      and _lease_sid != str(session_id))
+                if (not holder or holder != tid) or _other_session:
+                    state["reasons"].append("lease")
         elif workspace_lease_live(agent_dir, now=now):
             state["reasons"].append("lease")
     except Exception:
@@ -1295,11 +1345,23 @@ def _workspace_in_flight_state(agent_dir: str, repo_key: str, issue_num, agent_t
 def workspace_in_flight(agent_dir: str, repo_key: str, issue_num, agent_type: str,
                         active=_ACTIVE_UNSET, now: float | None = None,
                         exclude_task_id: str = "", pr_number="",
-                        active_workdirs=_ACTIVE_UNSET) -> bool:
+                        session_id: str = "") -> bool:
+    """统一 in-flight 谓词（cleanup/patrol 共用）：租约有效 或 DB 有活跃任务。
+
+    fail-closed 口径：租约探测异常 / DB 探测失败（active=None）→ 返回 True，
+    保留工作区；只有「租约明确过期 + 活跃集合明确为空」才允许回收。
+
+    Issue #6118：建树复用路径需要判断「**别的**任务是否正在写此工位」，而当前
+    任务在 ensure 阶段已是 running。传 ``exclude_task_id`` 时排除自身：
+    - 租约 task_id 等于自身 → 不据此判忙（继续查 DB）；
+    - DB 改用 `_active_issue_sibling_tasks` 返回**其他**活跃任务 id 集合，并按
+      当前工位的 ``pr_number`` 过滤（同 Issue 不同 PR 是不同工位，不能互相判忙）；
+    - 未传 exclude_task_id 时保持原语义（patrol/cleanup 用，不排除任何任务）。
+    """
     return _workspace_in_flight_state(
         agent_dir, repo_key, issue_num, agent_type, active=active, now=now,
         exclude_task_id=exclude_task_id, pr_number=pr_number,
-        active_workdirs=active_workdirs)["in_flight"]
+        session_id=session_id)["in_flight"]
 
 
 def _untracked_files(issue_dir: str, token: str = "", expand_dirs: bool = False) -> list:
@@ -8638,10 +8700,18 @@ def _auto_reset_delivery_workspace(repo_key: str, agent_type: str, issue_num,
 def _handle_reuse_baseline_checkout_failure(
         repo_key: str, agent_type: str, issue_num, issue_dir: str, base: str,
         branch: str, base_branch: str, delivery_branch: str, delivery_info,
-        task_id: str, token: str, pr_number="", co_err: str = "") -> dict:
+        task_id: str, token: str, pr_number="", co_err: str = "",
+        session_id: str = "") -> dict:
+    """复用基线 checkout 失败的三种处置：在飞竞态 / 真脏重建 / 只读降级。
+
+    Issue #6118：命中 ``would be overwritten by checkout`` 时先判断是否同工位
+    另有在飞任务（租约或同 Issue 同 PR 的 DB 兄弟任务）——是则竞态 fail-closed
+    保留现场；否则按真脏树损坏存档 + 重建。非 checkout 冲突按只读/普通失败处置。
+    """
     if _is_checkout_would_overwrite(co_err):
         if workspace_in_flight(issue_dir, repo_key, issue_num, agent_type,
-                               exclude_task_id=task_id, pr_number=pr_number):
+                               exclude_task_id=task_id, pr_number=pr_number,
+                               session_id=session_id):
             mark_degrade_refused(repo_key, issue_num=issue_num,
                                  agent_type=agent_type, reason=co_err,
                                  code=WORKSPACE_REUSE_RACE)
@@ -8697,9 +8767,21 @@ def _guard_reuse_baseline_checkout(repo_key: str, agent_type: str, issue_num,
                                    issue_dir: str, base: str, branch: str,
                                    base_branch: str, delivery_branch: str,
                                    delivery_info, task_id: str, token: str,
-                                   pr_number="") -> dict:
+                                   pr_number="", session_id: str = "") -> dict:
+    """Issue #6118：复用 worktree 执行基线 checkout 前的在飞/脏树闸门。
+
+    返回 ``{"ok": True}`` = 已检出基线（或存档重建）完成，可把工位当就绪返回；
+    ``{"ok": False, "error_code": ...}`` = 不得把该共用工位作为就绪工作区返回，
+    调用方 fail-closed（不检出、不写 askpass、不返回目录）。
+
+    QA 复审 Spec#1：命中在飞任务（有效租约或同 Issue 同 PR 的 DB 兄弟任务）时不再
+    「跳过检出后继续返回同一 ``issue_dir``」——那会让第二个任务与在飞任务并发写同
+    一目录。此处显式记录 ``WORKSPACE_REUSE_BUSY`` 并 fail-closed，由调度按失败重试/
+    重派处置。在飞判定按 ``pr_number`` 限定当前工位，异 PR 兄弟任务不误判本工位忙。
+    """
     if workspace_in_flight(issue_dir, repo_key, issue_num, agent_type,
-                           exclude_task_id=task_id, pr_number=pr_number):
+                           exclude_task_id=task_id, pr_number=pr_number,
+                           session_id=session_id):
         _busy_reason = (f"reuse baseline checkout refused: workspace in flight "
                         f"(lease or sibling task) at {issue_dir}")
         mark_degrade_refused(repo_key, issue_num=issue_num, agent_type=agent_type,
@@ -8761,7 +8843,7 @@ def _guard_reuse_baseline_checkout(repo_key: str, agent_type: str, issue_num,
         return _handle_reuse_baseline_checkout_failure(
             repo_key, agent_type, issue_num, issue_dir, base, branch,
             base_branch, delivery_branch, delivery_info, task_id, token,
-            pr_number=pr_number, co_err=_co_err)
+            pr_number=pr_number, co_err=_co_err, session_id=session_id)
     log.info(f"issue5139: reused inspector checked out baseline "
              f"issue={issue_num} agent={agent_type} baseline={base_branch}")
     return {"ok": True}
@@ -8777,7 +8859,24 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
                           no_progress_task: dict | None = None,
                           event_seq=None,
                           _delivery_reset_attempted: bool = False,
-                          _baseline_recovery_attempted: bool = False) -> str | None:
+                          _baseline_recovery_attempted: bool = False,
+                          session_id: str = "") -> str | None:
+    """确保共享基线 + Issue 级 worktree；基线类失败自动重建后重试一次。
+
+    Issue #6096：``delivery_head_unrefreshable`` 不再直接终态——按
+    ``WORKSPACE_RESET_ENDPOINT`` 同源动作（``cleanup_issue_worktree``，先归档再移除）
+    自动重建工位后重试一次；仍失败才把原 ``WorkspaceBaselineError``（含
+    ``recovery_endpoint``）上抛，保持 fail-closed 语义（不静默复用旧树）。
+
+    Issue #6500：其余可自愈的基线失败（HEAD 不可解析/锁占用/脏树/纯落后/ff 失败/
+    stale_*）不再直接判死——决定与执行分离：``worktree_guard.decide_baseline_recovery_reconcile``
+    只读产出决定，``apply_baseline_recovery_reconcile`` 存档（dirty.patch/untracked）
+    → 重置基线 → 重放 dirty patch → 校验；成功后返回已对齐的工作区。重试上限一次，
+    仍失败才原样上抛（有未推送本地提交的分叉仍按 #4410/#4429 语义 fail-closed）。
+
+    重试有界：``_delivery_reset_attempted`` / ``_baseline_recovery_attempted`` 保证
+    同一次调用每类恢复最多一次，避免无限「失败 → reset → 失败」循环。
+    """
     try:
         return _ensure_issue_worktree_impl(
             repo_key, agent_type, issue_num, token=token,
@@ -8786,7 +8885,8 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
             delivery_info=delivery_info, pr_number=pr_number,
             delivery_sha=delivery_sha, delivery_ref=delivery_ref,
             strict_delivery=strict_delivery, author_pr_head=author_pr_head,
-            no_progress_task=no_progress_task, event_seq=event_seq)
+            no_progress_task=no_progress_task, event_seq=event_seq,
+            session_id=session_id)
     except WorkspaceBaselineError as _ws_err:
         if (not _delivery_reset_attempted
                 and getattr(_ws_err, "reason", "") == DELIVERY_REASON_UNREFRESHABLE):
@@ -8808,7 +8908,8 @@ def ensure_issue_worktree(repo_key: str, agent_type: str, issue_num, token: str 
                 strict_delivery=strict_delivery, author_pr_head=author_pr_head,
                 no_progress_task=no_progress_task, event_seq=event_seq,
                 _delivery_reset_attempted=True,
-                _baseline_recovery_attempted=_baseline_recovery_attempted)
+                _baseline_recovery_attempted=_baseline_recovery_attempted,
+                session_id=session_id)
         if not _baseline_recovery_attempted:
             _recovered = _try_baseline_recovery(
                 repo_key, agent_type, issue_num, _ws_err, token=token,
@@ -8881,7 +8982,35 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                           strict_delivery: bool = True,
                           author_pr_head: bool = False,
                           no_progress_task: dict | None = None,
-                          event_seq=None) -> str | None:
+                          event_seq=None,
+                          session_id: str = "") -> str | None:
+    """确保共享基线 + Issue 级 worktree（任务 cwd）。已存在则**过闸门后**复用。
+
+    work_branch 由调用方从 env_extra["GRAPE_WORK_BRANCH"] 传入（API 服务器从 MySQL 读取后注入）。
+
+    Issue #2514 复用三道闸门（标记 → 分支 → 脏），任一命中拒绝复用并隔离重建：
+    - stale_marker：归属标记缺失/与本 Issue 不符（历史 Issue 残留，#2506/#1931 的形态）；
+    - wrong_branch：HEAD 不在 feat/issue-{N} 上（inspector 的 detached HEAD 放行）；
+    - dirty：git status --porcelain 非空（平台轻文件/askpass 白名单除外）。
+    拒绝处置 = 证据存档 patch → worktree remove --force → prune → 重建干净工作区
+    （日志 `workspace.reuse_refused reason=... dirty_files=N`）。
+
+    随后闸门三（基线校验）：`_resolve_base_branch` 锁定的 resolved 基线与 HEAD 比对，
+    分叉/不可达抛 WorkspaceBaselineError（STRICT=0 降级 warn）。基线错误**不**在此吞掉。
+
+    Issue #2245：基线/gitdir 只读时不再直接失败——只读基线跳过 fetch 复用，worktree 建/复用时
+    自检 git 写权限，不可写则迁移到会话可写 gitdir（或降级标注只读）。
+    Issue #2281：分支 ref 仍在时复用分支并标记「已找回」；ref 消失时从归档 bundle 恢复上一轮
+    未推送 commit（仅在新建的基线 worktree 上执行，无归档/失败仅告警）。
+    Issue #3375：pr_number 有值时 worktree 落 issues/<n>/pr-<pr>/<agent_type>，
+    与 get_agent_workdir 的 PR 维度隔离键保持同构（同 Issue 多 PR 不共用工位）。
+    Issue #4842：inspector（qa）工位以被审 PR head sha 为检出锚点（delivery_sha /
+    pulls get），物化后校验 HEAD == head.sha，非只读不一致显式抛
+    WorkspaceBaselineError，只读 gitdir 显式降级并给按 sha 取文件的替代。
+    Issue #6038：PR 触发的 author（coding，带 pr_number 且 strict_delivery）工位
+    同样按被审 PR head sha 同步本地 PR 维度分支并校验 HEAD == head.sha，避免在
+    仅含基线的分支上静默开工；不破坏无 PR 的单仓 Issue 工位既有行为。
+    """
     if not is_git_agent(agent_type):
         return None
     clear_worktree_failure(repo_key, issue_num=issue_num, agent_type=agent_type)
@@ -9364,7 +9493,7 @@ def _ensure_issue_worktree_impl(repo_key: str, agent_type: str, issue_num, token
                 _guard = _guard_reuse_baseline_checkout(
                     repo_key, agent_type, issue_num, issue_dir, base, branch,
                     base_branch, _delivery_branch, delivery_info,
-                    task_id, token, pr_number=pr_number)
+                    task_id, token, pr_number=pr_number, session_id=session_id)
                 if not _guard.get("ok"):
                     return None
                 if _guard.get("branch_delivered_hint"):
@@ -10451,10 +10580,11 @@ def cleanup_pr_worktree(repo_key: str, agent_type: str, pr_number,
                      f"path={issue_dir} reason={reason or 'unspecified'}")
         return removed
     finally:
+        # 「worktree 未清空」/「归档已落」的取证对所有出口统一回填（Issue #7091）。
         try:
             from src.kernel.pr_scope import normalize_pr_number
             _archive_num = f"pr-{normalize_pr_number(pr_number)}"
-        except Exception:
+        except Exception:  # noqa: BLE001 - 规范化失败按原值兜底，取证不阻断回收
             _archive_num = f"pr-{pr_number}"
         _persist_worktree_archive_evidence(
             repo_key, agent_type, _archive_num, task_id=task_id,
@@ -10481,6 +10611,13 @@ def workspace_disposal_snapshot(repo_key: str, agent_type: str, issue_num,
 def _persist_worktree_archive_evidence(repo_key: str, agent_type: str, issue_num,
                                        task_id: str = "", pr_number="",
                                        worktree: str = "") -> None:
+    """把「交付物在哪」写回触发回收的任务事件 failure_info（Issue #7091）。
+
+    取证必须在归档/推迟/删除**落实之后**取值：仅依据当时磁盘现场无法预知随后是否
+    被删除，先取证会把待删现场误记为 ``worktree_preserved=True``。这里在回收结论
+    确定后按 durable 记录（归档目录/推迟记录）重新取证，并只回填失败/取消终态任务，
+    避免污染正常完成事件。取证失败只留痕，不改回收结论。
+    """
     if not task_id:
         return
     try:
@@ -10503,7 +10640,7 @@ def _persist_worktree_archive_evidence(repo_key: str, agent_type: str, issue_num
             return
         from src.domains.runtime.event_store import merge_event_failure_info
         merge_event_failure_info(_seq, {"worktree_archive": _ev})
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - 取证失败不阻断回收
         log.debug(f"worktree archive evidence persist skipped "
                   f"{repo_key} issue={issue_num} task={task_id}: {e}")
 
@@ -10515,106 +10652,79 @@ def cleanup_issue_worktree(repo_key: str, agent_type: str, issue_num,
                            active_workdirs=_ACTIVE_UNSET) -> bool:
     issue_dir = issue_dir_for(repo_key, agent_type, issue_num, pr_number=pr_number)
     try:
-        if not force:
-            if task_id:
-                _dirs = _active_task_workdirs(exclude_task_id=task_id)
-            elif active_workdirs is _ACTIVE_UNSET:
-                _dirs = _active_task_workdirs()
-            else:
-                _dirs = active_workdirs or set()
-            if _dir_under(issue_dir, _dirs):
-                log.info(f"workspace.cleanup deferred (active task cwd) "
-                         f"issue={issue_num} agent={agent_type} path={issue_dir} "
-                         f"reason={reason or 'unspecified'}")
+        # Issue #6472：任务派生的后台子进程未退出 → 即便任务已终态（租约已释放）也保留
+        # 工作区，避免长门禁在目录被删后 `cd` 失败、无法重跑失败用例。force=True 仅用于
+        # 操作者显式重置/重建（人工处置优先于存活引用）。
+        if not force and workspace_children_live(issue_dir):
+            log.info(f"workspace.cleanup deferred (surviving child processes) "
+                     f"issue={issue_num} agent={agent_type} path={issue_dir} "
+                     f"reason={reason or 'unspecified'}")
+            return False
+        # Issue #6508：带 task_id 的清理（终态/交付恢复）同样以同工位在飞 successor
+        # 会话为前置，覆盖「守卫检查 → 删除」之间新派发任务的竞态。巡检/人工路径无
+        # task_id（活跃判定在上游 issue 级集合），force=人工显式重置，二者不在此拦截。
+        if not force and task_id and defer_workspace_reset_if_in_flight(
+                repo_key, agent_type, issue_num, task_id=task_id,
+                pr_number=pr_number, reason=reason or "cleanup"):
+            return False
+        _git_marker = os.path.join(issue_dir, ".git")
+        _has_git = os.path.isfile(_git_marker) or os.path.isdir(_git_marker)
+        if os.path.isdir(issue_dir) and not _has_git and is_git_agent(agent_type):
+            # N1（QA 第2轮）：非 git 残留（无 .git，worktree add 失败/中断的残片）——
+            # 没有提交可丢，跳过归档守卫直接回收（口径与 guard_issue_workdir_removal
+            # 一致）。单条 info 日志保留删除可观测性（QA 第5/6轮 I-i）。
+            log.info(f"repogit: non-git leftover, remove directly "
+                     f"{repo_key} issue={issue_num} agent={agent_type} reason={reason or 'cleanup'}")
+        elif _has_git and is_git_agent(agent_type):
+            try:
+                from src.domains.runtime.engine.worktree_guard import archive_worktree_before_reset
+                _res = archive_worktree_before_reset(
+                    issue_dir, repo_key, issue_num, agent_type,
+                    token=token, base_branch=base_branch,
+                    reason=reason or "cleanup", task_id=task_id)
+                if _res.get("risk") and not _res.get("ok"):
+                    log.warning(f"repogit: worktree cleanup refused (archive failed) "
+                                f"{repo_key} issue={issue_num} agent={agent_type}: "
+                                f"{_res.get('error', '')}")
+                    return False
+            except Exception as _ge:
+                log.warning(f"repogit: reset guard failed, refuse cleanup "
+                            f"{repo_key} issue={issue_num}: {_ge}")
                 return False
-    except Exception as _ce:
-        log.warning(f"repogit: cleanup_issue_worktree guard check failed "
-                    f"issue={issue_num} agent={agent_type} path={issue_dir}: {_ce}")
-        return False
-    _git_marker = os.path.join(issue_dir, ".git")
-    _has_git = os.path.isfile(_git_marker) or os.path.isdir(_git_marker)
-    # Issue #6472：任务派生的后台子进程未退出 → 即便任务已终态（租约已释放）也保留
-    # 工作区，避免长门禁在目录被删后 `cd` 失败、无法重跑失败用例。force=True 仅用于
-    # 操作者显式重置/重建（人工处置优先于存活引用）。
-    if not force and workspace_children_live(issue_dir):
-        if os.path.isdir(issue_dir) and _has_git and is_git_agent(agent_type):
+        # Issue #5044（Low）：守卫通过后才释放租约——守卫拒绝保留现场时，租约仍在，
+        # 后续巡检/僵尸不会在无快照情况下再次删除该目录。
+        release_workspace_lease(issue_dir, task_id=task_id)
+        clear_workspace_children(issue_dir)
+        base = repo_base_dir(repo_key)
+        log.info(f"workspace.cleanup issue={issue_num} agent={agent_type} path={issue_dir} "
+                 f"reason={reason or 'unspecified'} task_id={task_id or '-'}")
+        if os.path.isdir(base):
+            with _repo_lock(base):
+                try:
+                    _run_git(["-C", base, "worktree", "remove", "--force", issue_dir],
+                             token=token)
+                except Exception:
+                    pass
+        shutil.rmtree(issue_dir, ignore_errors=True)
+        _drop_fidelity_baseline(issue_dir)
+        removed = not os.path.isdir(issue_dir)
+        if not removed:
+            log.warning(f"workspace.cleanup dir kept (remove failed, #1891 read-only gitdir?): "
+                        f"issue={issue_num} agent={agent_type} path={issue_dir}")
+        else:
+            # Issue #6508：重置已真正执行，清掉此前因活跃会话留下的推迟记录。
             try:
                 from src.domains.runtime.engine.worktree_guard import (
-                    archive_worktree_before_reset_idempotent,
-                )
-                archive_worktree_before_reset_idempotent(
-                    issue_dir, repo_key, issue_num, agent_type, token=token,
-                    base_branch=base_branch,
-                    reason=reason or "cleanup", task_id=task_id)
-            except Exception as _ae:  # noqa: BLE001 - 推迟清理不因归档异常放行删除
-                log.warning(f"repogit: deferred cleanup archive failed "
-                            f"{repo_key} issue={issue_num}: {_ae}")
-        log.info(f"workspace.cleanup deferred (surviving child processes) "
-                 f"issue={issue_num} agent={agent_type} path={issue_dir} "
-                 f"reason={reason or 'unspecified'}")
-        return False
-    # Issue #6508：带 task_id 的清理（终态/交付恢复）同样以同工位在飞 successor
-    # 会话为前置，覆盖「守卫检查 → 删除」之间新派发任务的竞态。巡检/人工路径无
-    # task_id（活跃判定在上游 issue 级集合），force=人工显式重置，二者不在此拦截。
-    if not force and task_id and defer_workspace_reset_if_in_flight(
+                    clear_deferred_reset_record)
+                clear_deferred_reset_record(repo_key, issue_num, agent_type,
+                                            pr_number=pr_number)
+            except Exception as _ce:  # noqa: BLE001 - 记录清理失败不影响重置结论
+                log.debug(f"workspace deferred reset record clear skipped: {_ce}")
+        return removed
+    finally:
+        _persist_worktree_archive_evidence(
             repo_key, agent_type, issue_num, task_id=task_id,
-            pr_number=pr_number, reason=reason or "cleanup",
-            token=token, base_branch=base_branch):
-        return False
-    if os.path.isdir(issue_dir) and not _has_git and is_git_agent(agent_type):
-        # N1（QA 第2轮）：非 git 残留（无 .git，worktree add 失败/中断的残片）——
-        # 没有提交可丢，跳过归档守卫直接回收（口径与 guard_issue_workdir_removal
-        # 一致）。单条 info 日志保留删除可观测性（QA 第5/6轮 I-i）。
-        log.info(f"repogit: non-git leftover, remove directly "
-                 f"{repo_key} issue={issue_num} agent={agent_type} reason={reason or 'cleanup'}")
-    elif _has_git and is_git_agent(agent_type):
-        try:
-            from src.domains.runtime.engine.worktree_guard import (
-                archive_worktree_before_reset_idempotent,
-            )
-            _res = archive_worktree_before_reset_idempotent(
-                issue_dir, repo_key, issue_num, agent_type,
-                token=token, base_branch=base_branch,
-                reason=reason or "cleanup", task_id=task_id)
-            if _res.get("risk") and not _res.get("ok"):
-                log.warning(f"repogit: worktree cleanup refused (archive failed) "
-                            f"{repo_key} issue={issue_num} agent={agent_type}: "
-                            f"{_res.get('error', '')}")
-                return False
-        except Exception as _ae:
-            log.warning(f"repogit: worktree cleanup archive failed, refuse cleanup "
-                        f"{repo_key} issue={issue_num} agent={agent_type}: {_ae}")
-            return False
-    release_workspace_lease(issue_dir)
-    clear_workspace_children(issue_dir)
-    base = repo_base_dir(repo_key)
-    log.info(f"workspace.cleanup issue={issue_num} agent={agent_type} path={issue_dir} "
-             f"reason={reason or 'unspecified'} task_id={task_id or '-'}")
-    if os.path.isdir(base):
-        with _repo_lock(base):
-            try:
-                _run_git(["-C", base, "worktree", "remove", "--force", issue_dir],
-                         token=token)
-            except Exception:
-                pass
-    shutil.rmtree(issue_dir, ignore_errors=True)
-    _drop_fidelity_baseline(issue_dir)
-    removed = not os.path.isdir(issue_dir)
-    if not removed:
-        log.warning(f"workspace.cleanup dir kept (remove failed, #1891 read-only gitdir?): "
-                    f"issue={issue_num} agent={agent_type} path={issue_dir}")
-    else:
-        try:
-            from src.domains.runtime.engine.worktree_guard import (
-                clear_deferred_reset_record)
-            clear_deferred_reset_record(repo_key, issue_num, agent_type,
-                                        pr_number=pr_number)
-        except Exception as _ce:
-            log.debug(f"workspace deferred reset record clear skipped: {_ce}")
-    _persist_worktree_archive_evidence(
-        repo_key, agent_type, issue_num, task_id=task_id,
-        pr_number=pr_number)
-    return removed
+            pr_number=pr_number)
 
 
 def rebuild_issue_workspace(repo_key: str, agent_type: str, issue_num,
@@ -10879,6 +10989,8 @@ def remove_issue_worktree_if_pushed(repo_key: str, agent_type: str, issue_num, t
         log.warning(f"repogit remove_issue_worktree_if_pushed failed {repo_key}: {e}")
         return False
     finally:
+        # 所有保留出口（脏树存档失败/远端不可核对/未推送存档失败/异常）与删除出口
+        # 统一回填取证，避免「worktree 未清空」在 failure_info 中无标注（Issue #7091）。
         _persist_worktree_archive_evidence(
             repo_key, agent_type, issue_num, task_id=task_id,
             pr_number=pr_number, worktree=issue_dir)
@@ -11205,9 +11317,23 @@ def resolve_delivery_sha(base: str, branch: str, token: str = "",
 
 def resolve_pr_head_from_api(repo_key: str, pr_number, token: str = "",
                              attempts: int = 3, with_base: bool = False) -> dict:
+    """从 `pulls get` 取被审 PR 的 head sha / head ref（Issue #4842）。
+
+    事件 payload 不一定带 head sha（例如 A2A 只看 pr_number），物化层必须能按 PR
+    号补取。抖动类失败（network_error / upstream_error / >=500）在当前函数内做
+    **有界重试**（Issue #4842 J7）；仍失败返回
+    ``{"sha": "", "ref": "", "reason": "pr_query_failed: ..."}``，由调用方显式标记
+    ``degraded_unverified``（不得回落分支自洽后报 verified）。号码非法 / 404 /
+    鉴权失败返回 ``pr_query_rejected`` / ``invalid_pr_number``，由调用方 fail-closed。
+
+    Issue #5514：``with_base=True`` 时同一次响应额外返回 ``base_sha`` / ``base_ref``
+    （默认 False 保持存量返回结构不变，避免影响既有调用方与用例）。同一标志还返回
+    基线侧合并证据 ``mergeable`` / ``conflict_passed``（缺失为 None），供去重门禁
+    判定「head 未变但基线前进致冲突」的新证据。
+    """
     out = {"sha": "", "ref": "", "reason": ""}
     if with_base:
-        out.update(base_sha="", base_ref="")
+        out.update(base_sha="", base_ref="", mergeable=None, conflict_passed=None)
     try:
         n = int(str(pr_number or "").strip().lstrip("#"))
     except (TypeError, ValueError):
@@ -11249,6 +11375,11 @@ def resolve_pr_head_from_api(repo_key: str, pr_number, token: str = "",
                     out["base_sha"] = str(base.get("sha") or pr.get("base_sha") or "").strip()
                     out["base_ref"] = str(base.get("ref") or pr.get("target_branch")
                                           or pr.get("base_branch") or "").strip()
+                    _state = (pr.get("mergeable_state")
+                              if isinstance(pr.get("mergeable_state"), dict) else {})
+                    out["mergeable"] = pr.get("mergeable")
+                    out["conflict_passed"] = pr.get(
+                        "conflict_passed", _state.get("conflict_passed"))
                 if not sha:
                     out["reason"] = "no_head_sha"
                 return out

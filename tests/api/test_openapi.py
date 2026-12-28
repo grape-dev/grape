@@ -406,6 +406,9 @@ EXPECTED_PUBLIC = {
     "repos_favorite_remove": ("delete", "/api/repos/favorite"),
     "repos_git_credential": ("get", "/api/repos/{owner}/{repo}/git-credential"),
     "repos_host": ("post", "/api/repos/host"),
+    # Issue #7692：历史 Issue 批量回填（手动重跑 / 结果查询）
+    "repos_issue_backfill_start": ("post", "/api/repos/{owner}/{repo}/issue-backfill"),
+    "repos_issue_backfill_get": ("get", "/api/repos/{owner}/{repo}/issue-backfill"),
     "repos_managed": ("get", "/api/repos/managed"),
     "repos_member": ("get", "/api/repos/member"),
     "repos_migrate": ("post", "/api/repos/migrate"),
