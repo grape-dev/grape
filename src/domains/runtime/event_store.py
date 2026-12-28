@@ -7,6 +7,9 @@ from src.kernel.db_registry import db_lock_held
 
 db, db_lock = db_pair("runtime")
 from src.domains.runtime.db_read import runtime_read
+from src.domains.runtime.engine.result_validity import (
+    is_completion_write_error_category as _is_completion_write_error_category,
+)
 from src.domains.runtime.pr_subscription_summary import (
     mark_pr_subscription_dirty,
     mark_pr_subscription_dirty_by_seq,
@@ -3624,7 +3627,9 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                                 _failure_param = (failure_info_json(_failure_value),)
                         elif (status == "completed" and isinstance(failure_info, dict)
                               and (failure_info.get("completion_evidence")
-                                   or failure_info.get("pending_recheck"))):
+                                   or failure_info.get("pending_recheck")
+                                   or _is_completion_write_error_category(
+                                       failure_info.get("finish_reason")))):
                             if _has_failure_info:
                                 _failure_sql = ", failure_info=?"
                                 _failure_param = (failure_info_json(failure_info),)

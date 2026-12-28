@@ -50,6 +50,16 @@ const { pathToFileURL } = require('url');
     assert.strictEqual(rows[0].bundle_code, 'custom-a');
   });
 
+  check('个人空间 owner 主角色映射 personal-owner 且不作为附加角色', () => {
+    const bindings = [
+      { subject_ref: 'grape:1', bundle_code: 'personal-owner', scope_ref: 'org:p1', status: 'active' },
+      { subject_ref: 'grape:1', bundle_code: 'custom-a', scope_ref: 'org:p1', status: 'active' },
+    ];
+    const rows = mod.memberAdditionalGrants({ user_id: '1', role: 'owner' }, bindings, true);
+    assert.deepStrictEqual(rows.map((r) => r.bundle_code), ['custom-a']);
+    assert.strictEqual(mod.memberOrgConflicts({ user_id: '1', role: 'owner' }, bindings, true).length, 0);
+  });
+
   check('key admin 使用 key-bindings 携带的能力且不需要跨组织批量查询', () => {
     const src = fs.readFileSync(
       path.resolve(__dirname, '../../src/api/frontend/app/src/views/permissions/useKeyAdmin.js'),
@@ -61,6 +71,80 @@ const { pathToFileURL } = require('url');
     assert.ok(src.includes('showKeyScope'));
     assert.ok(!src.includes('empty caps fallback'));
     assert.ok(!src.includes('empty capabilities fallback'));
+  });
+
+  check('api key row scopes cover org, repo and all-repo intersection', () => {
+    assert.deepStrictEqual(
+      mod.keyRowScopes({ org_id: 'acme', kind: 'org' }, []),
+      ['org:acme'],
+    );
+    assert.deepStrictEqual(
+      mod.keyRowScopes({ org_id: 'acme', kind: 'repo', repo: 'web' }, ['web', 'api']),
+      ['org:acme/repo:web'],
+    );
+    assert.deepStrictEqual(
+      mod.keyRowScopes({ org_id: 'acme', kind: 'repo', repo: '__all__' }, ['web', 'api']),
+      ['org:acme/repo:web', 'org:acme/repo:api'],
+    );
+    assert.deepStrictEqual(
+      mod.keyRowScopes({ org_id: 'acme', kind: 'repo', repo: '' }, ['web']),
+      [],
+    );
+  });
+
+  check('capability gate aggregates scopes into allowed/denied/error/loading/no_scope', () => {
+    const allow = (scope, code, decision) => ({
+      [mod.capabilityKey(scope, code)]: { allow: false, error: false, loading: false, ...decision },
+    });
+    const scopes = ['org:acme/repo:A', 'org:acme/repo:B'];
+    const code = 'repo.code.read';
+    const decisions = {
+      ...allow('org:acme/repo:A', code, { allow: true }),
+      ...allow('org:acme/repo:B', code, { allow: true }),
+    };
+    assert.strictEqual(mod.capabilityState(decisions, scopes, code), 'allowed');
+    assert.deepStrictEqual(
+      mod.filterGrantableCapabilities(decisions, scopes, [code, 'repo.code.push']),
+      [code],
+    );
+    decisions[mod.capabilityKey('org:acme/repo:B', code)] = { allow: false, error: false, loading: false };
+    assert.strictEqual(mod.capabilityState(decisions, scopes, code), 'denied');
+    decisions[mod.capabilityKey('org:acme/repo:B', code)] = { allow: false, error: true, loading: false };
+    assert.strictEqual(mod.capabilityState(decisions, scopes, code), 'error');
+    delete decisions[mod.capabilityKey('org:acme/repo:B', code)];
+    assert.strictEqual(mod.capabilityState(decisions, scopes, code), 'loading');
+    assert.strictEqual(mod.capabilityState(decisions, [], code), 'no_scope');
+  });
+
+  check('capability filter keeps only intersection of all scopes', () => {
+    const decisions = {
+      [mod.capabilityKey('org:acme/repo:A', 'repo.code.read')]: { allow: true, error: false, loading: false },
+      [mod.capabilityKey('org:acme/repo:B', 'repo.code.read')]: { allow: true, error: false, loading: false },
+      [mod.capabilityKey('org:acme/repo:A', 'repo.code.push')]: { allow: true, error: false, loading: false },
+      [mod.capabilityKey('org:acme/repo:B', 'repo.code.push')]: { allow: false, error: false, loading: false },
+    };
+    assert.deepStrictEqual(
+      mod.filterGrantableCapabilities(
+        decisions,
+        ['org:acme/repo:A', 'org:acme/repo:B'],
+        ['repo.code.read', 'repo.code.push'],
+      ),
+      ['repo.code.read'],
+    );
+    assert.strictEqual(
+      mod.capabilitiesUnverified(decisions, ['org:acme/repo:A', 'org:acme/repo:B'], ['repo.code.read']),
+      false,
+    );
+    decisions[mod.capabilityKey('org:acme/repo:B', 'repo.code.read')] = { allow: false, error: true, loading: false };
+    assert.strictEqual(
+      mod.capabilitiesUnverified(decisions, ['org:acme/repo:A', 'org:acme/repo:B'], ['repo.code.read']),
+      true,
+    );
+    decisions[mod.capabilityKey('org:acme/repo:B', 'repo.code.read')] = { allow: false, error: false, loading: true };
+    assert.strictEqual(
+      mod.capabilitiesUnverified(decisions, ['org:acme/repo:A', 'org:acme/repo:B'], ['repo.code.read']),
+      true,
+    );
   });
 
   const appDir = path.resolve(__dirname, '../../src/api/frontend/app');
@@ -192,6 +276,125 @@ const { pathToFileURL } = require('url');
     assert.deepStrictEqual(admin.roleCaps.value.map((c) => c.code), ['repo.code.read']);
     passed++;
     console.log('  ✓ grant roles are repository-only and custom role domain defaults to repo');
+  })();
+
+  await (async () => {
+    function makeToken(sub) {
+      const payload = Buffer.from(JSON.stringify({ sub })).toString('base64')
+        .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      return 'x.' + payload + '.y';
+    }
+    global.localStorage = {
+      _store: new Map([['token', makeToken('1001')]]),
+      getItem(k) { return this._store.has(k) ? this._store.get(k) : null; },
+      setItem(k, v) { this._store.set(k, String(v)); },
+      removeItem(k) { this._store.delete(k); },
+    };
+    global.window = { atob: (s) => Buffer.from(s, 'base64').toString('binary') };
+    const bindings = [
+      { subject_ref: 'key:9', status: 'active', bundle_code: 'key-9-a', scope_ref: 'org:team',
+        capabilities: [{ code: 'org.member.read' }, { code: 'org.member.grant' }] },
+      { subject_ref: 'key:9', status: 'active', bundle_code: 'key-9-b', scope_ref: 'org:team/repo:A',
+        capabilities: [{ code: 'repo.code.read' }, { code: 'repo.code.push' }] },
+    ];
+    const allowMap = {
+      'org:team|org.member.read': true,
+      'org:team|org.member.grant': false,
+      'org:team/repo:A|repo.code.read': true,
+      'org:team/repo:A|repo.code.push': true,
+      'org:team/repo:B|repo.code.read': true,
+      'org:team/repo:B|repo.code.push': false,
+    };
+    const puts = [];
+    const toasts = [];
+    const failCaps = new Set();
+    const api = {
+      get: async (url) => {
+        if (url.includes('/authz/key-bindings')) return { items: bindings };
+        if (url.includes('/authz/repos')) return { items: [{ repo_name: 'A' }, { repo_name: 'B' }] };
+        if (url.startsWith('/authz/effective')) {
+          const params = new URLSearchParams(url.split('?')[1] || '');
+          const key = params.get('scope') + '|' + params.get('capability');
+          if (failCaps.has(params.get('capability'))) throw new Error('effective unavailable');
+          return { allow: allowMap[key] === true };
+        }
+        return { items: [] };
+      },
+    };
+    const call = async (method, url, body) => {
+      if (method === 'PUT') { puts.push({ url, body }); return {}; }
+      return api.get(url);
+    };
+    const orgId = vue.ref('team');
+    const tokens = vue.ref([{ id: '9' }]);
+    const caps = vue.ref([
+      { code: 'org.member.read', domain: 'org' },
+      { code: 'org.member.grant', domain: 'org' },
+      { code: 'repo.code.read', domain: 'repo' },
+      { code: 'repo.code.push', domain: 'repo' },
+    ]);
+    const admin = useKeyAdmin({
+      API: api, orgId, tokens, caps, call, t: (k) => k,
+      G: { app: { showToast: (msg) => toasts.push(msg) } }, orgNameOf: (x) => x, scopeLabel: (x) => x, setTab: () => {},
+    });
+    await admin.editKey('9');
+    const orgRow = admin.keyRows.value[0];
+    assert.strictEqual(admin.isKeyCapDisabled(orgRow, 'org.member.grant'), true);
+    assert.strictEqual(admin.isKeyCapDisabled(orgRow, 'org.member.read'), false);
+    assert.strictEqual(admin.keyCapHint(orgRow, 'org.member.grant'), 'capability_not_owned');
+    orgRow.capabilities = ['org.member.read', 'org.member.grant'];
+    await admin.saveKeyRow(orgRow);
+    assert.strictEqual(puts[0].body.scope, 'org:team');
+    assert.deepStrictEqual(puts[0].body.capabilities, ['org.member.read']);
+
+    const allRow = admin.keyNewRow('team', 'repo');
+    allRow.repo = '__all__';
+    allRow.capabilities = ['repo.code.read', 'repo.code.push'];
+    await admin.changeKeyRowRepo(allRow);
+    assert.strictEqual(admin.isKeyCapDisabled(allRow, 'repo.code.push'), true);
+    assert.strictEqual(admin.isKeyCapDisabled(allRow, 'repo.code.read'), false);
+    puts.length = 0;
+    await admin.saveKeyRow(allRow);
+    assert.deepStrictEqual(puts.map((p) => p.body.scope), ['org:team/repo:A', 'org:team/repo:B']);
+    assert.ok(puts.every((p) => JSON.stringify(p.body.capabilities) === JSON.stringify(['repo.code.read'])));
+
+    await admin.editKey('9');
+    const rowA = admin.keyRows.value[1];
+    await admin.selectAllKeyRow(rowA);
+    assert.deepStrictEqual(rowA.capabilities, ['repo.code.read', 'repo.code.push']);
+
+    puts.length = 0;
+    toasts.length = 0;
+    failCaps.add('repo.code.push');
+    await admin.editKey('9');
+    const failedRow = admin.keyRows.value[1];
+    await admin.saveKeyRow(failedRow);
+    assert.strictEqual(puts.length, 0);
+    assert.deepStrictEqual(toasts, ['capability_check_failed']);
+
+    failCaps.clear();
+    puts.length = 0;
+    toasts.length = 0;
+    await admin.editKey('9');
+    const switchedRow = admin.keyRows.value[0];
+    assert.deepStrictEqual(switchedRow.capabilities, ['org.member.read', 'org.member.grant']);
+    switchedRow.kind = 'repo';
+    await admin.changeKeyRowKind(switchedRow);
+    assert.strictEqual(switchedRow.repo, '');
+    assert.deepStrictEqual(switchedRow.capabilities, []);
+    switchedRow.repo = 'A';
+    await admin.changeKeyRowRepo(switchedRow);
+    switchedRow.capabilities.push('repo.code.read');
+    await admin.saveKeyRow(switchedRow);
+    assert.strictEqual(puts.length, 1);
+    assert.strictEqual(puts[0].body.scope, 'org:team/repo:A');
+    assert.deepStrictEqual(puts[0].body.capabilities, ['repo.code.read']);
+    assert.deepStrictEqual(toasts, ['grant_saved']);
+
+    delete global.localStorage;
+    delete global.window;
+    passed++;
+    console.log('  ✓ key admin disables unauthorized capabilities and filters save payload across scopes');
   })();
 
   console.log(`\n${passed} passed`);

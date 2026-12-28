@@ -25,6 +25,7 @@ def _pr(num, issue, state="open"):
 def _env_default(monkeypatch):
     monkeypatch.delenv("GRAPE_DELIVERY_VERIFY_SKILLS", raising=False)
     monkeypatch.delenv(dv.ENV_DELIVERY_VERIFY_TIMEOUT, raising=False)
+    monkeypatch.setenv(dv.ENV_DELIVERY_VERIFY_ENABLED, "1")
 
 
 

@@ -306,6 +306,15 @@ class GenericVcsProvider(VCSProvider):
                        or hook_url(h, CONFIG_URL_FIELD) == webhook_url),
             label="find_existing_webhook", owner=owner, repo=repo)
 
+    def fetch_repos_with_role_with_status(self, api_token) -> "tuple[list[dict], dict]":
+        """带状态版本的仓库列表拉取（Issue #7871）。
+
+        默认平台没有组织补拉阶段 → ``degraded`` 恒为 False；有降级语义的平台
+        （GitCode）覆写。调用方仍可用原 ``fetch_repos_with_role(api_token)``。
+        """
+        return self.fetch_repos_with_role(api_token), {
+            "degraded": False, "reasons": []}
+
     def fetch_repos_with_role(self, api_token) -> "list[dict]":
         out, page = [], 1
         _my_login = ""

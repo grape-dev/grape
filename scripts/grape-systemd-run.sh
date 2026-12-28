@@ -176,6 +176,10 @@ export PYTHONUNBUFFERED=1
 # 拿不到「先监听再 lifespan」（OOM SIGKILL 后仍要等 uvicorn bind 才恢复接连接）。
 # 因此 worker 角色在这里切到 scripts/start-worker.py；其它角色保持原 exec 语义。
 if [ "$role" = "worker" ]; then
+    # 仅 worker 清除 JWT_SECRET（#7912）；mgmt/event/insight 必须保留——它们用 JWT_SECRET
+    # 签发/验签用户 token，并在无 security.json credential_keys 的非生产/无池环境里
+    # 派生旧信封 hkdf2-* 凭据密钥（在分支外无条件 unset 会导致全员登录中断，2026-12 事故）。
+    unset JWT_SECRET
     # 端口以角色映射（$port）为唯一事实源：GRAPE_GSB_BASE_URL 按 $port 注册，若 .env /
     # EnvironmentFile 里的旧值（如 #3764 前的 38082）生效，worker 会监听 A 端口却按 B
     # 端口注册 → 网关 502。不一致直接 fail-fast，把来源打出来。

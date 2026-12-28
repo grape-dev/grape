@@ -112,3 +112,35 @@ def test_unresolved_scope_fails_closed(env, monkeypatch):
     res = sync.apply_snapshot("u1", "gitcode:acme/R", {"state": "ok", "vcs_role": "admin"})
     assert res["action"] == "skip_scope_unresolved"
     assert _sync_codes(svc) == []
+
+
+def test_sync_revoke_records_system_operator(env, monkeypatch):
+    svc, sync = env
+    from src.domains.mgmt.audit import bridge
+
+    class _Writer:
+        def __init__(self):
+            self.events = []
+
+        def write(self, event):
+            self.events.append(event)
+
+    writer = _Writer()
+    monkeypatch.setenv("GRAPE_AUDIT_ENABLED", "1")
+    monkeypatch.setattr(bridge, "_STORE", writer)
+    svc.upsert_subject("grape:u1", "human")
+    svc.grant("grape:u1", "org-member", "org:acme", granted_by="system")
+    sync.apply_snapshot("u1", "gitcode:acme/R", {"state": "ok", "vcs_role": "maintainer"})
+    writer.events.clear()
+
+    res = sync.apply_snapshot("u1", "gitcode:acme/R", {"state": "denied"})
+    assert res["action"] == "revoked_denied"
+
+    revokes = [e for e in writer.events if e.event_type == "authz_revoke"]
+    assert len(revokes) == 1
+    event = revokes[0]
+    assert event.actor.id == "system"
+    assert event.actor.type == "system"
+    assert event.detail["operator_id"] == "system"
+    assert event.detail["operator_type"] == "system"
+    assert event.detail["operator_source"] == "system:vcs_role_sync"

@@ -21,13 +21,25 @@ from src.kernel.session_manager import db, db_lock
 
 from src.domains.mgmt.user import db as user_db
 
-from src.domains.mgmt.auth.credential_source import (
+
+
+from src.domains.mgmt.auth.credential_source import (  
     CredentialDecryptError,
     provider_credentials,
 )
-from src.domains.mgmt.auth.retry_policy import DEFAULT_TOKEN_RETRY, RetryPolicy
+from src.domains.mgmt.auth.retry_policy import DEFAULT_TOKEN_RETRY, RetryPolicy  
+
+
+
+
+
+
+
 
 _AUTH_CHANNELS_FILE_NAME = "oauth-providers.json"
+
+
+
 
 _CHANNEL_CARD_FIELDS = {
     "name", "type", "channel_type",
@@ -35,12 +47,24 @@ _CHANNEL_CARD_FIELDS = {
     "scope", "id_field", "login_field", "name_field", "email_field",
     "avatar_field", "pkce_enabled", "brand_color", "accept_header",
     "emails_endpoint", "claims_map",
+    
+    
     "redirect_uri",
+    
+    
+    
     "whitelist_column",
+    
+    
     "pat_create_url",
+    
+    
     "existence_url",
+    
+    
+    
     "org_existence_url",
-    "idp_sso_url", "attribute_map",
+    "idp_sso_url", "attribute_map",     
 }
 _REQUIRED_CHANNEL_CARD_FIELDS = ("auth_url", "token_url", "user_url")
 
@@ -53,6 +77,7 @@ def _repo_root(start: str) -> str:
     return os.path.dirname(os.path.abspath(start))
 
 _AUTH_CHANNELS_FILE = os.path.join(_repo_root(__file__), "configs", _AUTH_CHANNELS_FILE_NAME)
+
 
 _order_cache_key = None
 _order_cache_idx: "list[str] | None" = None
@@ -72,6 +97,8 @@ def _builtin_channels_from_file(path: str) -> "dict[str, dict]":
     raws: dict[str, dict] = {}
     for provider, raw in data.items():
         provider = str(provider or "").strip()
+        
+        
         if not provider or provider.startswith("_"):
             continue
         if not isinstance(raw, dict):
@@ -98,13 +125,14 @@ def _builtin_channels_from_file(path: str) -> "dict[str, dict]":
 def builtin_channels() -> "dict[str, dict]":
     return _builtin_channels_from_file(_AUTH_CHANNELS_FILE)
 
+
 _PROVIDERS_CACHE: dict[str, dict] = {}
 
 _loaded: bool = False
 
-_cache_ts: float = 0.0
+_cache_ts: float = 0.0          
 
-_CACHE_TTL: float = 300.0
+_CACHE_TTL: float = 300.0       
 
 _providers_lock = __import__("threading").Lock()
 
@@ -129,6 +157,9 @@ def _channels_from_table() -> dict:
         out: dict[str, dict] = {}
         with Session(get_engine()) as s:
             for row in OAuthChannelRepo.list_all(s, enabled_only=True):
+                
+                
+                
                 _prov = str(row.provider) if row.provider is not None else ""
                 _prov = _prov.strip()
                 if not _prov or _prov.startswith("_"):
@@ -150,8 +181,11 @@ def _load_providers():
     if _loaded and (time.time() - _cache_ts < _CACHE_TTL):
         return
     with _providers_lock:
+        
         if _loaded and (time.time() - _cache_ts < _CACHE_TTL):
             return
+        
+        
         if os.path.isfile(_AUTH_CHANNELS_FILE):
             merged = {p: dict(c) for p, c in _builtin_channels_from_file(_AUTH_CHANNELS_FILE).items()}
         else:
@@ -164,6 +198,10 @@ def _load_providers():
                 data = json.loads(raw)
                 for provider, card in (data or {}).items():
                     provider = str(provider or "").strip()
+                    
+                    
+                    
+                    
                     if not provider or provider.startswith("_"):
                         continue
                     if not isinstance(card, dict):
@@ -177,6 +215,8 @@ def _load_providers():
         else:
             log.info(f"Using auth-channel file cards: {sorted(merged)}")
 
+        
+        
         _tbl = _channels_from_table()
         if _tbl:
             for _p, _card in _tbl.items():
@@ -212,7 +252,7 @@ def is_channel_enabled(provider: str) -> bool:
         with Session(get_engine()) as s:
             row = OAuthChannelRepo.get(s, str(provider))
         if row is None:
-            return False
+            return False  
         return bool(getattr(row, "enabled", 1))
     except Exception as e:
         from src.kernel.config import log
@@ -227,6 +267,9 @@ def list_providers() -> list[str]:
 
 
 def _catalog_order_index() -> "dict[str, int]":
+    
+    
+    
     global _order_cache_key, _order_cache_idx
     order: list[str] = []
     try:
@@ -268,6 +311,7 @@ def _catalog_from_object() -> "list[dict]":
 
         out = []
         for row in rows:
+            
             provider = str(row.provider) if row.provider is not None else ""
             provider = provider.strip()
             if not provider or provider.startswith("_"):
@@ -280,10 +324,16 @@ def _catalog_from_object() -> "list[dict]":
                     pat_url = (getattr(card, "pat_create_url", "") or "") if card else ""
             except Exception:
                 pat_url = ""
+            from src.domains.mgmt.auth.credential_source import configured_from_row
             out.append({
                 "provider": provider,
                 "name": str(row.name or cfg.get("name") or provider),
-                "configured": channel_configured(provider),
+                
+                
+                "configured": configured_from_row(
+                    provider,
+                    str(getattr(row, "client_id_enc", "") or ""),
+                    str(getattr(row, "client_secret_enc", "") or "")),
                 "brand_color": str(row.brand_color or cfg.get("brand_color") or ""),
                 "pat_create_url": pat_url,
             })
@@ -301,9 +351,13 @@ def providers_catalog() -> "list[dict]":
         return _from_table
 
     from src.domains.mgmt.user.db import get_meta_value
+    
     _idx = _catalog_order_index()
     keys = sorted(list_providers(), key=lambda k: (_idx.get(k, len(_idx)), k))
     result = []
+    
+    
+    
     from src.domains.runtime.public import get_platform_card
 
     for key in keys:
@@ -352,16 +406,22 @@ def build_auth_url(provider: str, state: str, redirect_uri: str,
     if not cfg:
         return None
 
+    
+    
     _cid = _get_client_id(provider)
     if not _cid:
         log.warning(f"build_auth_url: {provider} client_id 未配置（渠道凭证缺失），拒绝拼 URL")
         return None
 
+    
     code_verifier = ""
     code_challenge = ""
     if cfg.get("pkce_enabled"):
         code_verifier, code_challenge = generate_pkce()
 
+    
+    
+    
     state_data = dict(extra_state_data or {})
     if code_verifier:
         state_data["pkce_verifier"] = code_verifier
@@ -393,6 +453,7 @@ def exchange_token(provider: str, code: str, redirect_uri: str,
     if not cfg:
         return None, "not_configured"
 
+    
     try:
         client_id, client_secret = get_client_credentials(provider)
     except CredentialDecryptError as e:
@@ -423,7 +484,7 @@ def exchange_token(provider: str, code: str, redirect_uri: str,
                     cfg["token_url"],
                     data=data,
                     headers={"Accept": "application/json"},
-                    timeout=(5, 10),
+                    timeout=(5, 10),  
                     proxies=_proxies,
                 )
             except Exception as e:
@@ -451,10 +512,14 @@ def exchange_token(provider: str, code: str, redirect_uri: str,
                     import time as _t
                     _t.sleep(retry.delay_for(_attempt))
                     continue
+                
+                
                 log.error(f"Exchange token for {provider} 5xx: code may already be "
                           f"consumed, not re-presenting it (status={status})")
                 return None, "token_exchange_failed"
             if status >= 400:
+                
+                
                 oauth_err, desc = _parse_oauth_error(resp)
                 log.error(f"Exchange token for {provider} rejected by provider: "
                           f"status={status} error={oauth_err or '-'} "
@@ -490,6 +555,9 @@ def _mask_token_in_url(url: str) -> str:
     return _re.sub(r"(access_token=)[^&\s]+", r"\1***", str(url or ""), flags=_re.I)
 
 
+
+
+
 _NAME_FALLBACK_FIELDS = ("displayName", "nickName", "name", "login", "userName")
 
 
@@ -515,7 +583,10 @@ def get_user_info(provider: str, access_token: str) -> "dict | None":
 
     try:
         import requests as _req
+        
         user_url = cfg["user_url"]
+        
+        
         _token_in_url = "{access_token}" in user_url
         if _token_in_url:
             user_url = user_url.replace(
@@ -548,6 +619,7 @@ def get_user_info(provider: str, access_token: str) -> "dict | None":
         "external_id": str(user_info.get(cfg["id_field"], "")),
         "external_login": user_info.get(cfg["login_field"], ""),
         "external_name": user_info.get(cfg["name_field"], ""),
+        
         "external_avatar": user_info.get(cfg.get("avatar_field", "avatar_url"), ""),
         "access_token": access_token,
         "refresh_token": "",
@@ -555,8 +627,11 @@ def get_user_info(provider: str, access_token: str) -> "dict | None":
         "email_verified": bool(user_info.get("email_verified", False)),
     }
 
+    
+    
     _name = str(result.get("external_name") or "").strip()
     if not _name:
+        
         _hit = ""
         for _k in _NAME_FALLBACK_FIELDS:
             _v = str(user_info.get(_k) or "").strip()
@@ -583,12 +658,15 @@ def get_user_info(provider: str, access_token: str) -> "dict | None":
             emails_resp.raise_for_status()
             emails = emails_resp.json()
             if not result["email"]:
+                
                 for e in emails:
                     if e.get("primary") and e.get("verified"):
                         result["email"] = e.get("email", "")
                         result["email_verified"] = True
                         break
             else:
+                
+                
                 _target = str(result["email"]).strip().lower()
                 for e in emails:
                     if (str(e.get("email") or "").strip().lower() == _target
@@ -599,6 +677,7 @@ def get_user_info(provider: str, access_token: str) -> "dict | None":
             log.warning(f"Get GitHub emails for {result.get('external_login')} failed: {e}")
 
     return result
+
 
 
 
@@ -630,7 +709,16 @@ def channel_configured(provider: str) -> bool:
     return provider_credentials.configured(provider)
 
 
-from src.domains.mgmt.auth.account_existence import (
+
+
+
+
+
+
+
+
+
+from src.domains.mgmt.auth.account_existence import (  
     check_login_exists,
     existence_url,
     mask_login_name,
@@ -640,14 +728,18 @@ from src.domains.mgmt.auth.account_existence import (
 
 
 def get_redirect_uri(request, provider: str = "") -> str:
+    
     if provider:
         cfg = get_provider(provider)
         if cfg and cfg.get("redirect_uri"):
             return cfg["redirect_uri"]
 
+    
+    
     if not provider:
         raise ValueError("get_redirect_uri requires a non-empty provider after callback route split")
     path = f"/api/auth/callback/{provider}"
+    
     try:
         from src.domains.mgmt.user.db import get_browser_callback_url
         base = get_browser_callback_url()
@@ -656,6 +748,8 @@ def get_redirect_uri(request, provider: str = "") -> str:
     except Exception:
         pass
 
+    
+    
     from src.kernel.security_config import is_production
     if is_production():
         scheme = "https"
@@ -665,10 +759,12 @@ def get_redirect_uri(request, provider: str = "") -> str:
     return f"{scheme}://{host}{path}"
 
 def _get_trusted_host(request) -> str:
+    
     trusted_hosts = os.environ.get("TRUSTED_HOSTS", "").strip()
     fwd_host = request.headers.get("X-Forwarded-Host", "").strip() if trusted_hosts else ""
     raw_host = request.headers.get("Host", "")
 
+    
     _local = ("localhost", "127.0.0.1", "0.0.0.0", "::1")
     candidate = ""
     if fwd_host and not any(fwd_host.lower() == lh or fwd_host.lower().startswith(lh + ":") for lh in _local):
@@ -676,16 +772,19 @@ def _get_trusted_host(request) -> str:
     elif raw_host and not any(raw_host.lower() == lh or raw_host.lower().startswith(lh + ":") for lh in _local):
         candidate = raw_host
     else:
-        candidate = raw_host
+        candidate = raw_host  
 
+    
     if trusted_hosts:
         hosts = [h.strip().lower() for h in trusted_hosts.split(",") if h.strip()]
         if candidate.lower() in hosts:
             return candidate
+        
         safe_host = candidate.replace("\n", "").replace("\r", "")
         log.warning(f"Host '{safe_host}' not in TRUSTED_HOSTS, using fallback '{hosts[0]}'")
         return hosts[0]
 
+    
     return candidate
 
 def is_oidc_channel(cfg: "dict | None") -> bool:
@@ -702,6 +801,7 @@ def _channel_emails_endpoint(provider: str, cfg: "dict | None" = None) -> str:
             pass
     except Exception:
         pass
+    
     try:
         from src.domains.runtime.public import get_platform_card
         card = get_platform_card(provider)
@@ -710,4 +810,6 @@ def _channel_emails_endpoint(provider: str, cfg: "dict | None" = None) -> str:
     except Exception:
         pass
     return ""
+
+
 

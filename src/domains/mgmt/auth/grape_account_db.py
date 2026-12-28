@@ -6,6 +6,12 @@ import time
 from src.domains.mgmt.auth.business_data import BusinessDataProbe, legacy_table_tuples
 from src.kernel.config import log
 
+
+
+
+
+
+
 _IDENTITY_DOMAIN = "mgmt"
 _IDENTITY_RELATION_REMEDIATION = (
     "python3 scripts/domain_view_freshness.py --repair（owner=mgmt 补建跨域视图；"
@@ -142,7 +148,7 @@ def create_grape_account(
 ) -> "dict | str | None":
     email = (email or "").lower().strip() or None
     pw_hash = hash_password(password)
-    uid = uuid7_str()
+    uid = uuid7_str()                   
     try:
         with db_lock:
             c = _mg_db.cursor()
@@ -172,10 +178,12 @@ def create_grape_account_oauth(
     provider: str = "",
 ) -> "dict | str | None":
     raw_email = (email or "").lower().strip() or None
+    
+    
     from src.domains.mgmt.auth.identity_email import ProviderEmailPolicy
 
     email_stored, is_placeholder = ProviderEmailPolicy.for_storage(raw_email)
-    uid = uuid7_str()
+    uid = uuid7_str()                   
     try:
         with db_lock:
             c = _mg_db.cursor()
@@ -237,59 +245,23 @@ def release_failed_signup_account(user_id: str) -> bool:
         log.warning(f"release_failed_signup_account failed: {e}")
         return False
 
-def get_grape_account_by_id(user_id: str) -> "dict | None":
+_ACCOUNT_COLUMNS = (
+    "id, username, email, password_hash, nickname, avatar_url, "
+    "status, token_version, created_at, updated_at, last_login_at, email_verified, email_source, "
+    "email_is_placeholder, created_by_oauth"
+)
+_ACCOUNT_SELECT = f"SELECT {_ACCOUNT_COLUMNS} FROM grape_accounts "
+
+
+def _fetch_account_locked(sql_tail: str, params: tuple, *,
+                          label: str, strict: bool = False) -> "dict | None":
     try:
         with db_lock:
             c = _mg_db.cursor()
-            c.execute(
-                "SELECT id, username, email, password_hash, nickname, avatar_url, "
-                "status, token_version, created_at, updated_at, last_login_at, email_verified, email_source, "
-                "email_is_placeholder, created_by_oauth "
-                "FROM grape_accounts WHERE id=?",
-                (user_id,),
-            )
+            c.execute(_ACCOUNT_SELECT + sql_tail, params)
             row = c.fetchone()
     except Exception as e:
-        log.warning(f"Get grape account failed: {e}")
-        return None
-    if not row:
-        return None
-    return _row_to_account(row)
-
-
-def get_grape_account_by_id_read(user_id: str) -> "dict | None":
-    try:
-        from src.kernel.bulk_read import reader as _reader
-        with _reader("mgmt") as c:
-            c.execute(
-                "SELECT id, username, email, password_hash, nickname, avatar_url, "
-                "status, token_version, created_at, updated_at, last_login_at, email_verified, email_source, "
-                "email_is_placeholder, created_by_oauth "
-                "FROM grape_accounts WHERE id=?",
-                (user_id,),
-            )
-            row = c.fetchone()
-    except Exception as e:
-        log.warning(f"Get grape account (read) failed: {e}")
-        return None
-    if not row:
-        return None
-    return _row_to_account(row)
-
-def get_grape_account_by_username(username: str, strict: bool = False) -> "dict | None":
-    try:
-        with db_lock:
-            c = _mg_db.cursor()
-            c.execute(
-                "SELECT id, username, email, password_hash, nickname, avatar_url, "
-                "status, token_version, created_at, updated_at, last_login_at, email_verified, email_source, "
-                "email_is_placeholder, created_by_oauth "
-                "FROM grape_accounts WHERE LOWER(username)=LOWER(?)",
-                (username,),
-            )
-            row = c.fetchone()
-    except Exception as e:
-        log.warning(f"Get grape account by username failed: {e}")
+        log.warning(f"Get grape account{label} failed: {e}")
         if strict:
             raise
         return None
@@ -297,26 +269,50 @@ def get_grape_account_by_username(username: str, strict: bool = False) -> "dict 
         return None
     return _row_to_account(row)
 
-def get_grape_account_by_email(email: str) -> "dict | None":
-    email = email.lower().strip()
+
+def _fetch_account_read(sql_tail: str, params: tuple, *,
+                        label: str, strict: bool = False) -> "dict | None":
     try:
-        with db_lock:
-            c = _mg_db.cursor()
-            c.execute(
-                "SELECT id, username, email, password_hash, nickname, avatar_url, "
-                "status, token_version, created_at, updated_at, last_login_at, email_verified, email_source, "
-                "email_is_placeholder, created_by_oauth "
-                "FROM grape_accounts WHERE email=? "
-                "ORDER BY CASE WHEN status IN (1, 3) THEN 0 ELSE 1 END, updated_at DESC",
-                (email,),
-            )
+        from src.kernel.bulk_read import reader as _reader
+        with _reader("mgmt") as c:
+            c.execute(_ACCOUNT_SELECT + sql_tail, params)
             row = c.fetchone()
     except Exception as e:
-        log.warning(f"Get grape account by email failed: {e}")
+        log.warning(f"Get grape account{label} failed: {e}")
+        if strict:
+            raise
         return None
     if not row:
         return None
     return _row_to_account(row)
+
+
+def get_grape_account_by_id(user_id: str) -> "dict | None":
+    return _fetch_account_locked("WHERE id=?", (user_id,), label="")
+
+
+def get_grape_account_by_id_read(user_id: str) -> "dict | None":
+    return _fetch_account_read("WHERE id=?", (user_id,), label=" (read)")
+
+def get_grape_account_by_username(username: str, strict: bool = False) -> "dict | None":
+    return _fetch_account_locked(
+        "WHERE LOWER(username)=LOWER(?)", (username,),
+        label=" by username", strict=strict)
+
+def get_grape_account_by_username_read(username: str, strict: bool = False) -> "dict | None":
+    return _fetch_account_read(
+        "WHERE LOWER(username)=LOWER(?)", (username,),
+        label=" (read)", strict=strict)
+
+
+def get_grape_account_by_email(email: str) -> "dict | None":
+    email = email.lower().strip()
+    
+    
+    return _fetch_account_locked(
+        "WHERE email=? "
+        "ORDER BY CASE WHEN status IN (1, 3) THEN 0 ELSE 1 END, updated_at DESC",
+        (email,), label=" by email")
 
 def get_grape_account_by_identifier(identifier: str) -> "dict | None":
     if "@" in identifier:
@@ -342,6 +338,7 @@ def verify_grape_account(identifier: str, password: str) -> "dict | None":
         return None
     if not verify_password(password, account["password_hash"]):
         return None
+    
     if needs_upgrade(account["password_hash"]):
         _upgrade_password_hash(account["id"], password)
     return account
@@ -400,6 +397,7 @@ def update_email(user_id: str, new_email: str) -> bool | str:
             _mg_db.commit()
             return c.rowcount > 0
     except Exception as e:
+        
         err_msg = str(e).lower()
         if "unique" in err_msg or "duplicate" in err_msg or "1062" in err_msg:
             log.warning(f"Update email conflict (already taken): user_id={user_id}")
@@ -408,6 +406,7 @@ def update_email(user_id: str, new_email: str) -> bool | str:
         return False
 
 def update_last_login_at(user_id: str) -> None:
+    
     import time as _time
     now = _time.strftime("%Y-%m-%d %H:%M:%S")
     try:
@@ -447,6 +446,9 @@ def update_profile(user_id: str, nickname: "str | None" = None, avatar_url: "str
                 params,
             )
             _mg_db.commit()
+            
+            
+            
             return True
     except Exception as e:
         log.warning(f"Update profile failed: {e}")
@@ -481,8 +483,8 @@ def increment_token_version(user_id: str) -> None:
 
 def get_status_and_token_version(user_id: str) -> "tuple[int, int, str] | None":
     try:
-        with db_lock:
-            c = _mg_db.cursor()
+        from src.kernel.bulk_read import reader as _reader
+        with _reader("mgmt") as c:
             c.execute(
                 "SELECT status, token_version, username FROM grape_accounts WHERE id=?",
                 (user_id,),
@@ -520,6 +522,7 @@ def is_username_taken(username: str) -> bool:
         with db_lock:
             c = _mg_db.cursor()
             c.execute(
+                
                 "SELECT 1 FROM grape_accounts WHERE LOWER(username)=LOWER(?) LIMIT 1",
                 (username,),
             )
@@ -528,6 +531,7 @@ def is_username_taken(username: str) -> bool:
         return False
 
 def soft_delete_account(user_id: str) -> bool:
+    
     import time as _time
     now = _time.strftime("%Y-%m-%d %H:%M:%S")
     try:
@@ -541,6 +545,9 @@ def soft_delete_account(user_id: str) -> bool:
             if c.rowcount <= 0:
                 _mg_db.commit()
                 return False
+            
+            
+            
             from src.domains.mgmt.auth.identity_lifecycle import IdentityLifecycleService
 
             IdentityLifecycleService().release_on_deactivation(c, user_id, now)
@@ -549,6 +556,10 @@ def soft_delete_account(user_id: str) -> bool:
     except Exception as e:
         log.warning(f"Soft delete account failed: {e}")
         return False
+
+
+
+
 
 
 
@@ -567,11 +578,16 @@ def find_identity_by_tombstone(provider: str, external_id: str) -> "dict | None"
 
 def get_user_identities(grape_user_id: str, strict: bool = False) -> list[dict]:
     try:
+        
+        
         with _uow(_IDENTITY_DOMAIN) as session:
             ds = _iar.list_by_user_statuses(session, grape_user_id, statuses=(1, 4))
         return [{"provider": d.provider, "external_login": d.external_login,
                  "external_name": d.external_name, "external_avatar": d.external_avatar,
                  "created_at": d.created_at, "status": d.status,
+                 
+                 
+                 
                  "has_oauth_token": bool(getattr(d, "access_token", ""))} for d in ds]
     except Exception as e:
         if _is_missing_identity_relation(e):
@@ -588,10 +604,17 @@ def get_user_identities(grape_user_id: str, strict: bool = False) -> list[dict]:
 def list_platform_links(grape_user_id: str, strict: bool = False, read_only: bool = False) -> list[dict]:
     out: list[dict] = []
     seen: set = set()
-    _degraded: list = []
+    _degraded: list = []   
+    
+    
+    
     _tokens: dict = {}
     _token_errors: dict = {}
     try:
+        
+        
+        
+        
         for _t in get_user_identities_with_tokens(grape_user_id, errors=_token_errors,
                                                  strict=strict):
             _tokens[str(_t.get("provider") or "")] = _t
@@ -599,6 +622,8 @@ def list_platform_links(grape_user_id: str, strict: bool = False, read_only: boo
         log.warning(f"list_platform_links: token scan failed: {e}")
         _degraded.append("token_scan")
     try:
+        
+        
         for ident in get_user_identities(grape_user_id, strict=strict):
             provider = str(ident.get("provider") or "")
             if not provider:
@@ -610,6 +635,7 @@ def list_platform_links(grape_user_id: str, strict: bool = False, read_only: boo
             item["token_usable"] = bool(str(_tok.get("access_token") or "").strip()
                                         or str(_tok.get("refresh_token") or "").strip())
             if not item["token_usable"] and _token_errors.get(provider):
+                
                 item["credential_error"] = _token_errors[provider]
             out.append(item)
             seen.add(provider)
@@ -619,14 +645,18 @@ def list_platform_links(grape_user_id: str, strict: bool = False, read_only: boo
 
     try:
         from src.domains.mgmt.user.db import get_credentials
+        
+        
         for cred in get_credentials(grape_user_id, include_unreadable=True, read_only=read_only):
             provider = str(cred.get("provider") or "")
             kind = str(cred.get("kind") or "")
             if kind:
+                
                 if kind != "pat":
                     continue
                 platform = provider
             elif provider.endswith("_pat"):
+                
                 platform = provider[:-len("_pat")]
             else:
                 continue
@@ -659,6 +689,8 @@ def list_platform_links(grape_user_id: str, strict: bool = False, read_only: boo
                 "external_name": "",
                 "external_avatar": "",
                 "created_at": "",
+                
+                
                 "status": 1,
                 "has_oauth_token": False,
                 "source": "pat",
@@ -679,6 +711,8 @@ def list_platform_links(grape_user_id: str, strict: bool = False, read_only: boo
 def get_user_identities_with_tokens(grape_user_id: str, errors: "dict | None" = None,
                                     strict: bool = False) -> list[dict]:
     try:
+        
+        
         with _uow(_IDENTITY_DOMAIN) as session:
             ds = _iar.list_by_user_statuses(session, grape_user_id, statuses=(1, 4))
         out = []
@@ -691,6 +725,7 @@ def get_user_identities_with_tokens(grape_user_id: str, errors: "dict | None" = 
                 _raw = getattr(d, _field, "") or ""
                 if not _raw:
                     continue
+                
                 item[_field] = _safe_decrypt(_raw)
                 if not item[_field]:
                     item.setdefault("credential_error", "decrypt_failed")
@@ -778,10 +813,14 @@ def is_placeholder_account_mergeable(grape_user_id: str) -> bool:
             ident_count = c.fetchone()[0]
             if ident_count != 1:
                 return False
+            
             return not _has_business_data(grape_user_id, c)
     except Exception as e:
         log.warning(f"is_placeholder_account_mergeable failed: {e}")
         return False
+
+
+
 
 _BUSINESS_TABLES = legacy_table_tuples()
 
@@ -794,13 +833,21 @@ def transfer_business_data(from_user_id: str, to_user_id: str) -> bool:
     c = _mg_db.cursor()
     for table, col, _ in _BUSINESS_TABLES:
         try:
+            
+            
             if table == "user_repos":
+                
+                
+                
+                
                 c.execute(
                     f"UPDATE {table} SET {col}=? "
                     f"WHERE {col}=? AND repo_key NOT IN "
                     f"(SELECT repo_key FROM (SELECT repo_key FROM {table} WHERE {col}=?) t)",
                     (to_user_id, from_user_id, to_user_id),
                 )
+                
+                
                 c.execute(
                     f"DELETE FROM {table} WHERE {col}=? AND repo_key IN "
                     f"(SELECT repo_key FROM (SELECT repo_key FROM {table} WHERE {col}=?) t)",
@@ -813,7 +860,10 @@ def transfer_business_data(from_user_id: str, to_user_id: str) -> bool:
                 )
         except Exception as e:
             log.warning(f"transfer_business_data: table {table} failed: {e}")
+            
             return False
+    
+    
     try:
         from src.kernel.provider import get_runtime_service
         get_runtime_service().transfer_user_business_data(from_user_id, to_user_id)
@@ -841,25 +891,33 @@ def transfer_external_identity_in_tx(cursor, new_user_id: str, provider: str,
             _expires = ""
     try:
         c = cursor
+        
+        
+        
         if original_user_id:
             c.execute(
                 "UPDATE external_identities SET status=0, access_token='', refresh_token='', "
                 "unbound_at=? WHERE grape_user_id=? AND provider=? AND status IN (1, 4)",
                 (now, original_user_id, provider),
             )
+        
+        
         c.execute(
             "UPDATE external_identities SET status=0, access_token='', refresh_token='', "
             "unbound_at=? WHERE grape_user_id=? AND provider=? AND status IN (1, 4)",
             (now, new_user_id, provider),
         )
+        
         c.execute(
             "DELETE FROM external_identities WHERE provider=? AND external_id=? AND status IN (0, 4)",
             (provider, external_id),
         )
+        
         c.execute(
             "DELETE FROM external_identities WHERE grape_user_id=? AND provider=? AND status IN (0, 4)",
             (new_user_id, provider),
         )
+        
         c.execute(
             "INSERT INTO external_identities "
             "(id, grape_user_id, provider, external_id, external_login, "
@@ -896,6 +954,8 @@ def merge_placeholder_account(placeholder_user_id: str, target_user_id: str,
                 "unbound_at=? WHERE grape_user_id=? AND provider=? AND status=1",
                 (now, placeholder_user_id, provider),
             )
+            
+            
             c.execute(
                 "UPDATE grape_accounts SET status=4, username=?, "
                 "email=NULL, email_source=NULL, email_is_placeholder=0, "
@@ -939,6 +999,7 @@ def restore_binding_in_tx(
                                        _t.gmtime(_t.time() + expires_in))
     try:
         c = cursor
+        
         c.execute(
             "UPDATE external_identities SET "
             "grape_user_id=?, status=1, external_id=?, external_login=?, "
@@ -951,6 +1012,7 @@ def restore_binding_in_tx(
         )
         if c.rowcount > 0:
             return True
+        
         c.execute(
             "DELETE FROM external_identities WHERE grape_user_id=? AND provider=? AND status=0",
             (new_user_id, provider),
@@ -996,11 +1058,16 @@ def clear_placeholder_email(user_id: str, provider: str) -> bool:
             if not row:
                 return True
             email, email_source, is_placeholder = row
+            
             if email and is_placeholder and email_source == provider:
                 import time as _t
+                
                 now = _t.strftime("%Y-%m-%d %H:%M:%S", _t.gmtime())
                 c.execute(
                     "UPDATE grape_accounts SET email=NULL, email_source=NULL, "
+                    
+                    
+                    
                     "email_is_placeholder=1, email_verified=0, updated_at=? WHERE id=?",
                     (now, user_id),
                 )
@@ -1028,8 +1095,8 @@ def count_user_identities(grape_user_id: str, statuses: tuple = (1,)) -> int:
 
 def has_password(grape_user_id: str) -> bool:
     try:
-        with db_lock:
-            c = _mg_db.cursor()
+        from src.kernel.bulk_read import reader as _reader
+        with _reader("mgmt") as c:
             c.execute(
                 "SELECT password_hash FROM grape_accounts WHERE id=?",
                 (grape_user_id,),
@@ -1067,6 +1134,8 @@ def sync_external_login_on_rename(
     if not new_login or new_login == old_login:
         return False
 
+    
+    
     try:
         with db_lock:
             c = _mg_db.cursor()
@@ -1080,6 +1149,7 @@ def sync_external_login_on_rename(
         log.warning(f"Sync external_login failed for user {grape_user_id} provider {provider}: {e}")
         return False
 
+    
     try:
         with db_lock:
             c = _mg_db.cursor()
@@ -1091,13 +1161,19 @@ def sync_external_login_on_rename(
     except Exception as e:
         log.warning(f"Sync username failed for user {grape_user_id} (UNIQUE conflict? keep old username): {e}")
 
+    
     _sync_um_platform_col(grape_user_id, provider, new_login)
 
+    
+    
+    
+    
     try:
         import re as _re
         if _re.match(r'^[a-z0-9_]+$', provider or ""):
             with db_lock:
                 c = _mg_db.cursor()
+                
                 c.execute(
                     "UPDATE login_whitelist SET username=? "
                     "WHERE provider=? AND username=? AND username!=''",
@@ -1110,11 +1186,12 @@ def sync_external_login_on_rename(
                         (new_login, old_login),
                     )
                 except Exception:
-                    pass
+                    pass  
                 _mg_db.commit()
     except Exception as e:
         log.warning(f"Sync login_whitelist failed for user {grape_user_id} provider {provider}: {e}")
 
+    
     try:
         from src.domains.mgmt.auth.audit import log_audit
         log_audit("login_rename", user_id=grape_user_id,
@@ -1131,6 +1208,10 @@ def sync_nickname_on_login(grape_user_id: str, provider: str, external_name: str
     if not new_name:
         return False
     try:
+        
+        
+        
+        
         with db_lock:
             c = _mg_db.cursor()
             c.execute(
@@ -1215,6 +1296,7 @@ def restore_external_identity(
     try:
         with db_lock:
             c = _mg_db.cursor()
+            
             c.execute(
                 "SELECT id FROM external_identities "
                 "WHERE grape_user_id=? AND provider=? AND status=1",
@@ -1222,6 +1304,7 @@ def restore_external_identity(
             )
             existing_active = c.fetchone()
             if existing_active:
+                
                 c.execute(
                     "UPDATE external_identities SET status=0, access_token='', refresh_token='', "
                     "unbound_at=? WHERE id=?",
@@ -1243,6 +1326,7 @@ def restore_external_identity(
             if external_avatar:
                 sets.append("external_avatar=?")
                 params.append(external_avatar)
+            
             if _expires_at_str:
                 sets.append("token_expires_at=?")
                 params.append(_expires_at_str)
@@ -1336,25 +1420,33 @@ def transfer_external_identity(
     try:
         with db_lock:
             c = _mg_db.cursor()
+            
+            
             if original_user_id:
                 c.execute(
                     "UPDATE external_identities SET status=0, access_token='', refresh_token='', "
                     "unbound_at=? WHERE grape_user_id=? AND provider=? AND status IN (1, 4)",
                     (now, original_user_id, provider),
                 )
+            
+            
             c.execute(
                 "UPDATE external_identities SET status=0, access_token='', refresh_token='', "
                 "unbound_at=? WHERE grape_user_id=? AND provider=? AND status IN (1, 4)",
                 (now, new_user_id, provider),
             )
+            
             c.execute(
                 "DELETE FROM external_identities WHERE provider=? AND external_id=? AND status IN (0, 4)",
                 (provider, external_id),
             )
+            
+            
             c.execute(
                 "DELETE FROM external_identities WHERE grape_user_id=? AND provider=? AND status IN (0, 4)",
                 (new_user_id, provider),
             )
+            
             c.execute(
                 "INSERT INTO external_identities "
                 "(id, grape_user_id, provider, external_id, external_login, "
@@ -1382,6 +1474,11 @@ from src.kernel.id_gen import uuid7_str
 from src.kernel.persistence.repositories import identity_admin_repository as _iar
 from src.domains.mgmt.auth.identity_lifecycle import identity_lifecycle as _identity_lifecycle
 
+
+
+
+
+
 from src.kernel.persistence.uow import uow as _uow
 
 
@@ -1399,6 +1496,7 @@ def _mgmt_target_db_name() -> str:
 def revoke_provider_credentials(grape_user_id: str, provider: str) -> dict:
     from src.domains.mgmt.user import db as user_db
     result = {}
+    
     for kind in ("oauth", "pat"):
         key = f"{provider}_{kind}"
         try:
@@ -1441,11 +1539,17 @@ def mark_identity_pat(grape_user_id: str, provider: str, pat_login: str = "") ->
     from sqlalchemy import select as _sel
     from src.kernel.persistence.models import ExternalIdentityModel as _M
     try:
+        
+        
+        
+        
         with _uow(_IDENTITY_DOMAIN) as session:
             rows = session.execute(_sel(_M).where(
                 _M.grape_user_id == str(grape_user_id), _M.provider == provider,
                 _M.status.in_((1, 4)))).scalars().all()
             if not rows:
+                
+                
                 log.warning(
                     "mark_identity_pat: no active identity for user=%s provider=%s — "
                     "PAT metadata not marked (identity row may be missing or owned elsewhere)",
@@ -1470,12 +1574,20 @@ def backfill_pat_identity_tokens() -> int:
     moved = 0
     moved_out = 0
     try:
+        
+        
+        
+        
+        
         with _uow(_IDENTITY_DOMAIN) as session:
+            
             pats = [c for c in session.execute(_sel(_C)).scalars().all()
                     if c.provider.endswith("_pat")]
             for c in pats:
-                user_id, prov = c.user_id, c.provider[:-4]
+                user_id, prov = c.user_id, c.provider[:-4]  
                 try:
+                    
+                    
                     cfg = {}
                     if c.config_json:
                         try:
@@ -1484,6 +1596,7 @@ def backfill_pat_identity_tokens() -> int:
                             cfg = {}
                 except Exception:
                     continue
+                
                 try:
                     cfg = _json.loads(decrypt(c.config_json)) if not isinstance(cfg, dict) else cfg
                 except Exception:
@@ -1501,9 +1614,9 @@ def backfill_pat_identity_tokens() -> int:
                         at = decrypt(m.access_token)
                     except Exception:
                         continue
-                    if at.strip() != tok.strip():
+                    if at.strip() != tok.strip():  
                         continue
-                    m.access_token = ""
+                    m.access_token = ""  
                     try:
                         meta = _json.loads(m.metadata_json or "{}")
                     except Exception:
@@ -1516,28 +1629,41 @@ def backfill_pat_identity_tokens() -> int:
         if moved:
             log.info(f"backfill_pat_identity_tokens: {moved} row(s) migrated (ei token -> credential domain)")
 
+        
+        
+        
+        
+        
+        
+        
+        
         from src.domains.mgmt.auth.credential_crypto import decrypt as _dec
         moved_out = 0
+        
+        
         for m in session.execute(_sel(_M).where(_M.status.in_((1, 4)))).scalars().all():
             if m is None or not m.access_token:
-                continue
+                continue  
+            
+            
             try:
                 _refresh = _dec(m.refresh_token).strip() if m.refresh_token else ""
             except Exception:
                 _refresh = "?"
             if _refresh or m.token_expires_at:
-                continue
+                continue  
             try:
                 _tok = _dec(m.access_token).strip()
             except Exception:
-                continue
+                continue  
             if not _tok or _oauth_channel_configured(m.provider):
-                continue
+                continue  
             prov, uid = m.provider, str(m.grape_user_id)
             try:
                 from src.domains.mgmt.user.db import get_credential as _gc, set_credential as _sc
                 _existing = _gc(uid, prov, kind="pat") or {}
                 if str(_existing.get("token", "") or "").strip() == _tok:
+                    
                     with db_lock:
                         c = _mg_db.cursor()
                         c.execute("UPDATE external_identities SET access_token='', "
@@ -1567,7 +1693,7 @@ def backfill_pat_identity_tokens() -> int:
         if moved_out:
             log.info(f"backfill_pat_identity_tokens: {moved_out} row(s) legacy PAT moved "
                      f"ei -> credential domain (D105k decoupling, supply preserved)")
-        session.flush()
+        session.flush()  
     except Exception as e:
         log.warning(f"backfill_pat_identity_tokens failed (non-fatal): {e}", exc_info=True)
     return moved + moved_out
@@ -1587,4 +1713,4 @@ def _oauth_channel_configured(provider: str) -> bool:
                             or str(entry.get("client_key") or "").strip())
         return False
     except Exception:
-        return False
+        return False  

@@ -442,6 +442,26 @@
 
 参数与响应字段以 `/openapi.json` 为准；组织类错误返回 `detail.error_code`。
 
+### GET /api/orgs/{org_id}/personal-owner — orgs_personal_owner_get
+
+> scope：`user_or_admin`（个人空间 owner 或平台管理员可访问）
+> CLI：未开放（内部 Web 端点，operation_id=`orgs_personal_owner_get`）。
+
+查询个人空间 owner 角色与 `personal-owner` 绑定状态，供设置页权限区展示恢复入口。
+
+| 出参 | `{org_id, is_personal, owner_id, has_owner_role, has_personal_owner_binding, needs_restore, can_restore}` |
+| 返回 | 200；400 `ORG_NOT_PERSONAL`；403 `PERMISSION_DENIED`；404 组织不存在 |
+
+### POST /api/orgs/{org_id}/personal-owner/restore — orgs_personal_owner_restore
+
+> scope：`user_or_admin`（个人空间 owner 或平台管理员可执行）
+> CLI：未开放（内部 Web 端点，operation_id=`orgs_personal_owner_restore`）。
+
+幂等恢复个人空间 owner 的成员角色与 `personal-owner` 绑定；已是完整状态时不重复写入。
+
+| 出参 | `{ok, restored, ...status}` |
+| 返回 | 200；400 `ORG_NOT_PERSONAL` / `PERSONAL_OWNER_MISSING`；403 `PERMISSION_DENIED`；404 组织不存在 |
+
 ### GET /api/orgs/{org_id}/members — orgs_members_list
 
 > scope：`user_only`

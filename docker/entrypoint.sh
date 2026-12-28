@@ -53,7 +53,7 @@ export GRAPE_PORT="$PORT"
 # 是容器网络地址，绑回环收不到。指标端口不映射到宿主，对外只经网关的业务端口。
 export METRICS_ADDR="${METRICS_ADDR:-0.0.0.0:$((PORT + 1000))}"
 
-if [ -z "${JWT_SECRET:-}" ]; then
+if [ "$ROLE" != "worker" ] && [ -z "${JWT_SECRET:-}" ]; then
   echo "[entrypoint] JWT_SECRET is not set; refusing to start" \
        "(without it every session and worker callback fails verification)" >&2
   exit 3
@@ -111,6 +111,7 @@ elif [ "$ROLE" = "worker" ]; then
 fi
 
 # shellcheck disable=SC2086
+if [ "$ROLE" = "worker" ]; then unset JWT_SECRET; fi
 exec uvicorn "$APP" \
   --host 0.0.0.0 \
   --port "$PORT" \

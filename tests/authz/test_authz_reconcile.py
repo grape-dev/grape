@@ -158,6 +158,36 @@ def test_missing_dsn_exits_config(authz, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["authz_reconcile.py", "--diff"])
     assert reconcile.main() == 2
 
+def test_apply_full_records_system_operator_for_revoke(authz, monkeypatch, tmp_path):
+    service = authz
+    _drift_fixture(service)
+    from src.domains.mgmt.audit import bridge
+
+    class _Writer:
+        def __init__(self):
+            self.events = []
+
+        def write(self, event):
+            self.events.append(event)
+
+    writer = _Writer()
+    monkeypatch.setenv("GRAPE_AUDIT_ENABLED", "1")
+    monkeypatch.setattr(bridge, "_STORE", writer)
+    facts = _facts(members=[{"org_id": "o-1", "user_id": "u-1", "role": "member"}])
+
+    assert _run(monkeypatch, facts,
+                ["--apply-full", "--backup-out", str(tmp_path / "b.json")]) == 0
+
+    revokes = [e for e in writer.events if e.event_type == "authz_revoke"]
+    assert revokes
+    for event in revokes:
+        assert event.actor.id == "system"
+        assert event.actor.type == "system"
+        assert event.detail["operator_id"] == "system"
+        assert event.detail["operator_type"] == "system"
+        assert event.detail["operator_source"] == "system:authz_reconcile"
+
+
 def test_personal_org_owner_converges_to_personal_owner(authz, monkeypatch, tmp_path):
     service = authz
     facts = {

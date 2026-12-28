@@ -8,7 +8,8 @@ import {
 } from '../../lib/authzProjection.js'
 
 export const ORG_PRIMARY = { owner: 'org-owner', admin: 'org-admin', member: 'org-member' }
-export const ORG_SYSTEM_BUNDLES = ['org-owner', 'org-admin', 'org-member']
+export const ORG_PRIMARY_PERSONAL = { ...ORG_PRIMARY, owner: 'personal-owner' }
+export const ORG_SYSTEM_BUNDLES = ['org-owner', 'personal-owner', 'org-admin', 'org-member']
 
 const CATEGORY_EN = {
   '需求中心': 'Issue center', '评审中心': 'Review center', '代码中心': 'Code center',
@@ -58,6 +59,61 @@ export function scopeOfOrg(kind, repo, orgId) {
   return `org:${orgId}`
 }
 
+export function keyRowScopes(row, repos) {
+  const orgId = row && row.org_id
+  if (!orgId) return []
+  if (row.kind !== 'repo') return [`org:${orgId}`]
+  if (row.repo === '__all__') {
+    return (repos || []).map((repo) => `org:${orgId}/repo:${repo}`)
+  }
+  return row.repo ? [`org:${orgId}/repo:${row.repo}`] : []
+}
+
+export function capabilityKey(scope, capability) {
+  return projectionKey('', capability, scope)
+}
+
+export function capabilityState(decisions, scopes, code) {
+  if (!scopes || !scopes.length) return 'no_scope'
+  let loading = false
+  let failed = false
+  for (const scope of scopes) {
+    const decision = decisions && decisions[capabilityKey(scope, code)]
+    if (!decision || decision.loading) { loading = true; continue }
+    if (decision.error) { failed = true; continue }
+    if (decision.allow !== true) return 'denied'
+  }
+  if (failed) return 'error'
+  if (loading) return 'loading'
+  return 'allowed'
+}
+
+export function filterGrantableCapabilities(decisions, scopes, capabilities) {
+  return (capabilities || []).filter(
+    (code) => capabilityState(decisions, scopes, code) === 'allowed'
+  )
+}
+
+export function capabilitiesUnverified(decisions, scopes, capabilities) {
+  for (const code of capabilities || []) {
+    for (const scope of scopes || []) {
+      const decision = decisions && decisions[capabilityKey(scope, code)]
+      if (!decision || decision.loading || decision.error) return true
+    }
+  }
+  return false
+}
+
+export function currentUserId() {
+  try {
+    const token = localStorage.getItem('token') || ''
+    const part = token.split('.')[1]
+    if (!part) return ''
+    const b64 = part.replace(/-/g, '+').replace(/_/g, '/')
+    return String(JSON.parse(decodeURIComponent(escape(window.atob(b64)))).sub || '')
+  } catch (e) { return '' }
+}
+
 export function roleName(role, t) {
   if (role === 'owner') return t('org_owner')
   if (role === 'admin') return t('org_admin')
@@ -65,24 +121,28 @@ export function roleName(role, t) {
   return role || ''
 }
 
-export function memberAdditionalGrants(m, bindings) {
-  const primary = ORG_PRIMARY[m.role] || ''
+function primaryBundle(role, isPersonal) {
+  const map = isPersonal ? ORG_PRIMARY_PERSONAL : ORG_PRIMARY
+  return map[role] || ''
+}
+export function memberAdditionalGrants(m, bindings, isPersonal) {
+  const primary = primaryBundle(m.role, isPersonal)
   return bindings.filter((b) =>
     b.subject_ref === `grape:${m.user_id}` && b.status === 'active' && b.bundle_code !== primary
   )
 }
-export function memberOrgExtras(m, bindings) {
-  return memberAdditionalGrants(m, bindings).filter((b) =>
+export function memberOrgExtras(m, bindings, isPersonal) {
+  return memberAdditionalGrants(m, bindings, isPersonal).filter((b) =>
     !scopeRepo(b.scope_ref) && ORG_SYSTEM_BUNDLES.indexOf(b.bundle_code) < 0
   )
 }
-export function memberOrgConflicts(m, bindings) {
-  return memberAdditionalGrants(m, bindings).filter((b) =>
+export function memberOrgConflicts(m, bindings, isPersonal) {
+  return memberAdditionalGrants(m, bindings, isPersonal).filter((b) =>
     !scopeRepo(b.scope_ref) && ORG_SYSTEM_BUNDLES.indexOf(b.bundle_code) >= 0
   )
 }
-export function memberRepoGrants(m, bindings) {
-  return memberAdditionalGrants(m, bindings).filter((b) => !!scopeRepo(b.scope_ref))
+export function memberRepoGrants(m, bindings, isPersonal) {
+  return memberAdditionalGrants(m, bindings, isPersonal).filter((b) => !!scopeRepo(b.scope_ref))
 }
 
 export function useAccessGate(API, orgId) {
@@ -93,17 +153,8 @@ export function useAccessGate(API, orgId) {
   const canRole = computed(() => accessStates.value['org.role.grant'] === VISIBLE)
   const canMember = computed(() => accessStates.value['org.member.grant'] === VISIBLE)
   const canRead = computed(() => accessStates.value['org.member.read'] === VISIBLE)
-  function currentUid() {
-    try {
-      const token = localStorage.getItem('token') || ''
-      const part = token.split('.')[1]
-      if (!part) return ''
-      const b64 = part.replace(/-/g, '+').replace(/_/g, '/')
-      return String(JSON.parse(decodeURIComponent(escape(window.atob(b64)))).sub || '')
-    } catch (e) { return '' }
-  }
   async function loadAccess() {
-    const uid = currentUid()
+    const uid = currentUserId()
     const oid = orgId.value
     const generation = ++accessGeneration
     accessStates.value = {}
@@ -126,13 +177,14 @@ export function useAccessGate(API, orgId) {
 }
 
 /** 权限页视图层包装：把标签/绑定/当前组织收敛为模板直接可用的小函数。 */
-export function createPermissionHelpers({ t, bindings, orgId, categoryLabel }) {
+export function createPermissionHelpers({ t, bindings, orgId, categoryLabel, isPersonal }) {
+  const personal = () => !!(isPersonal && isPersonal.value !== undefined ? isPersonal.value : isPersonal)
   return {
     grouped: (list) => groupedCaps(list, categoryLabel, t('other')),
     scopeOf: (kind, repo) => scopeOfOrg(kind, repo, orgId.value),
     roleName: (role) => roleName(role, t),
-    memberOrgExtras: (m) => memberOrgExtras(m, bindings.value),
-    memberOrgConflicts: (m) => memberOrgConflicts(m, bindings.value),
-    memberRepoGrants: (m) => memberRepoGrants(m, bindings.value),
+    memberOrgExtras: (m) => memberOrgExtras(m, bindings.value, personal()),
+    memberOrgConflicts: (m) => memberOrgConflicts(m, bindings.value, personal()),
+    memberRepoGrants: (m) => memberRepoGrants(m, bindings.value, personal()),
   }
 }

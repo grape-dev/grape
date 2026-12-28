@@ -269,7 +269,8 @@ def drain_pending_queue() -> dict:
 
 
 def legacy_log_audit(event_type: str, user_id: Any = 0, operator_id: Any = 0,
-                     ip: str = "", detail: dict | None = None) -> None:
+                     ip: str = "", detail: dict | None = None, *,
+                     operator_type: str = "") -> None:
     from src.domains.mgmt.auth import audit as mgmt_audit
 
     if event_type not in mgmt_audit.EVENT_TYPES:
@@ -280,6 +281,9 @@ def legacy_log_audit(event_type: str, user_id: Any = 0, operator_id: Any = 0,
     outcome_status = 401 if failed else 200
     ctx = current()
     actor_id = str(operator_id or user_id or "")
+    actor_type = str(operator_type or "").strip()
+    if not actor_type:
+        actor_type = "system" if not actor_id else "user"
     scope = contexts.scope_var.get()
     if isinstance(detail, dict):
         detail_obj = dict(detail)
@@ -288,7 +292,7 @@ def legacy_log_audit(event_type: str, user_id: Any = 0, operator_id: Any = 0,
     else:
         detail_obj = {"detail": mask_text(detail)}
     if scope is not None:
-        actor = Actor(id=actor_id, type="system" if not actor_id else "user")
+        actor = Actor(id=actor_id, type=actor_type)
         if not actor_id:
             resolved = _actor_from_scope(scope)
             if resolved.id:
@@ -306,7 +310,7 @@ def legacy_log_audit(event_type: str, user_id: Any = 0, operator_id: Any = 0,
         kind = classify("POST", route, event_type)
         event = AuditEvent(
             event_type=event_type,
-            actor=Actor(id=actor_id, type="system" if not actor_id else "user"),
+            actor=Actor(id=actor_id, type=actor_type),
             subject_id=str(user_id or ""),
             target=Target(),
             result=outcome,

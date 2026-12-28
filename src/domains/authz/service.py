@@ -10,7 +10,9 @@ from typing import Any
 
 from src.domains.authz import db
 
+
 SCOPE_DOMAINS = ("platform", "org", "repo", "self", "global")
+
 
 ALLOW = "ALLOW"
 UNKNOWN_CAPABILITY = "UNKNOWN_CAPABILITY"
@@ -28,6 +30,7 @@ SCOPE_OUT_OF_CREDENTIAL = "SCOPE_OUT_OF_CREDENTIAL"
 CREDENTIAL_KIND_NOT_ALLOWED = "CREDENTIAL_KIND_NOT_ALLOWED"
 ACTOR_MISSING = "ACTOR_MISSING"
 SUBJECT_DISABLED = "SUBJECT_DISABLED"
+
 
 REASON_LABELS_ZH: dict[str, str] = {
     ALLOW: "允许",
@@ -223,7 +226,7 @@ def _json_list(raw: Any) -> list[str]:
         return []
     try:
         value = json.loads(raw) if isinstance(raw, str) else raw
-    except Exception:
+    except Exception:  
         return []
     return [str(x) for x in value] if isinstance(value, list) else []
 
@@ -250,6 +253,7 @@ def scope_domain(scope_ref: str) -> str:
     if parts.get("org"):
         return "org"
     return ""
+
 
 
 
@@ -293,11 +297,30 @@ def _bump() -> None:
 
 
 
+
 def _audit_change(event_type: str, detail: dict) -> None:
     try:
         from src.domains.mgmt.auth.audit import log_audit
-        log_audit(event_type, operator_id=str(detail.get("operator_id") or "system"), detail=detail)
-    except Exception as exc:
+        payload = dict(detail)
+        raw_operator_id = str(payload.get("operator_id") or "").strip()
+        operator_type = str(payload.get("operator_type") or "").strip()
+        if not raw_operator_id and not operator_type:
+            
+            log_audit(event_type, operator_id="system", detail=payload)
+            return
+        operator_id = raw_operator_id or "unknown"
+        payload["operator_id"] = operator_id
+        if operator_type:
+            payload["operator_type"] = operator_type
+            operator_source = str(payload.get("operator_source") or "").strip()
+            if operator_source:
+                payload["operator_source"] = operator_source
+            user_id = 0 if operator_type == "system" else operator_id
+            log_audit(event_type, user_id=user_id, operator_id=operator_id,
+                      operator_type=operator_type, detail=payload)
+            return
+        log_audit(event_type, operator_id=operator_id, detail=payload)
+    except Exception as exc:  
         from src.kernel.config import log
         log.warning(f"authz audit failed event={event_type}: {exc}")
 
@@ -354,6 +377,8 @@ def _validate_selector(selector: dict) -> None:
         raise ValueError("SELECTOR_EMPTY")
     if selector.get("mutating") not in (None, 0, 1):
         raise ValueError("SELECTOR_MUTATING_INVALID")
+
+
 
 
 def _capability_catalog_ttl_seconds() -> float | None:
@@ -457,6 +482,8 @@ def grant(subject_ref: str, bundle_code: str, scope_ref: str, *,
     layer = layer or _scope_layer(scope_ref)
 
     caps = bundle_caps(bundle)
+    
+    
     ok_domains = (domain, "repo") if domain == "org" else (domain,)
     for code in caps:
         cap = get_capability(code)
@@ -503,7 +530,18 @@ def grant(subject_ref: str, bundle_code: str, scope_ref: str, *,
     return {"id": bid, "idempotent": False, "template_version": int(bundle["version"])}
 
 
-def revoke(subject_ref: str, bundle_code: str, scope_ref: str, *, org_id: str = "") -> dict:
+def operator_identity(operator_id: str = "", operator_source: str = "api") -> dict:
+    value = str(operator_id or "").strip() or "system"
+    return {
+        "operator_id": value,
+        "operator_type": "system" if value == "system" else "user",
+        "operator_source": str(operator_source or "").strip() or "api",
+    }
+
+
+def revoke(subject_ref: str, bundle_code: str, scope_ref: str, *, org_id: str = "",
+           operator_id: str = "", operator_type: str = "user",
+           operator_source: str = "api") -> dict:
     subject = get_subject(subject_ref)
     if not org_id and scope_ref.startswith("org:"):
         org_id = scope_ref.split("/repo:", 1)[0][4:]
@@ -519,14 +557,22 @@ def revoke(subject_ref: str, bundle_code: str, scope_ref: str, *, org_id: str = 
     if not cur:
         return {"revoked": 0}
     if _is_owner_bundle(bundle) and "/repo:" not in scope_ref:
+        target_kind = str(subject.get("kind") or "")
+        if (str(bundle.get("code") or "") == "personal-owner"
+                and str(scope_ref).startswith("org:") and target_kind == "human"):
+            raise ValueError("PERSONAL_OWNER_PROTECTED")
         row = c.execute(
             "SELECT COUNT(*) AS n FROM grape_t_auth_binding b"
             " JOIN grape_t_auth_bundle u ON u.id=b.bundle_id"
+            " JOIN grape_t_auth_subject s ON s.id=b.subject_id"
             " WHERE b.scope_ref=? AND b.status='active'"
+            " AND s.kind='human'"
             " AND u.code IN ('org-owner','personal-owner')",
             (scope_ref,),
         ).fetchone()
-        if int((dict(row).get("n") if row else 0) or 0) <= 1:
+        human_owners = int((dict(row).get("n") if row else 0) or 0)
+        remaining = human_owners - (1 if target_kind == "human" else 0)
+        if remaining < 1:
             raise ValueError("LAST_OWNER_PROTECTED")
     t = now()
     c.execute(
@@ -535,15 +581,30 @@ def revoke(subject_ref: str, bundle_code: str, scope_ref: str, *, org_id: str = 
         (t, t, cur["id"]),
     )
     _bump()
+    operator_id = str(operator_id or "").strip()
+    if not operator_id:
+        from src.kernel.config import log
+        log.warning(
+            f"[AUTHZ] revoke missing operator_id subject={subject_ref} bundle={bundle_code} "
+            f"scope={scope_ref}; recording unknown")
+        operator_id = "unknown"
+    operator_type = "system" if operator_id == "system" else (str(operator_type or "").strip() or "user")
+    operator_source = str(operator_source or "").strip() or "api"
     _audit_change("authz_revoke", {"subject": subject_ref, "bundle": bundle_code, "scope": scope_ref,
-                                   "org_id": org_id, "operator_id": "system"})
+                                   "org_id": org_id, "operator_id": operator_id,
+                                   "operator_type": operator_type, "operator_source": operator_source})
     return {"revoked": 1, "id": cur["id"]}
 
 
 def backfill_legacy_api_keys() -> dict:
     c = db.conn()
+    
+    
     from src.kernel import session_manager as _sm
     _main = _sm.db
+    
+    
+    
     row = c.execute("SELECT v FROM grape_t_auth_meta WHERE k='api_key_legacy_backfill_cutoff'").fetchone()
     if row:
         cutoff = int(row["v"] or 0)
@@ -587,7 +648,7 @@ def backfill_legacy_api_keys() -> dict:
                      b["template_version"], b["caps_snapshot"], b["valid_from"], b["valid_until"], b["layer"]),
                 )
                 copied += 1
-            except Exception as exc:
+            except Exception as exc:  
                 failed += 1
                 from src.kernel.config import log as _log
                 _log.warning(
@@ -632,6 +693,7 @@ def add_org_repo(org_id: str, repo_key: str, default_read: bool = True) -> None:
     c.commit()
     _audit_change("authz_repo_default_changed", {"org_id": org_id, "repo_key": repo_key,
                                                   "default_read": bool(default_read)})
+
 
 
 
@@ -803,6 +865,7 @@ def default_caps(subject: dict, scope_ref: str,
     mode = org_default(org)
     if mode == "none":
         return set()
+    
     row = db.conn().execute(
         "SELECT v FROM grape_t_auth_meta WHERE k=?", (f"repo_default:{org}:{repo}",)
     ).fetchone()
@@ -853,6 +916,7 @@ def narrow(caps: set[str], scope_ref: str, credential: dict,
     if tier == "read" and out != caps:
         return out, CREDENTIAL_NARROWED, "只读凭据不能执行写操作"
     return out, "", ""
+
 
 
 
@@ -914,12 +978,15 @@ def _decide_impl(req: dict) -> dict:
 
     rows = _active_bindings_nearest(eff["id"], scope_ref)
     caps = _caps_from_rows(rows, cap_map)
+    
     repo_bound = any(_scope_layer(r["scope_ref"]) == "resource" for r in rows)
     has_binding = repo_bound
     if domain == "repo" and not repo_bound:
         caps |= default_caps(eff, scope_ref, cap_map)
 
     if cap["code"] not in caps:
+        
+        
         if domain == "repo" and not has_binding and org_default(parts.get("org", "")) == "none":
             return _d(False, ORG_DEFAULT_NONE, "组织默认档为 none 且无匹配包")
         return _d(False, TIER_INSUFFICIENT, f"未命中包：{cap['code']}")
@@ -968,6 +1035,9 @@ def _log_decision_impl(req: dict, res: dict) -> None:
     db.conn().commit()
 
 
+
+
+
 def decision_retention_days() -> int | None:
     raw = os.environ.get("GRAPE_AUTHZ_DECISION_RETENTION_DAYS", "").strip()
     if not raw:
@@ -989,6 +1059,7 @@ def prune_decisions(days: int | None = None) -> int:
     deleted = cursor.rowcount
     db.conn().commit()
     return deleted
+
 
 
 
@@ -1086,7 +1157,7 @@ def list_bundles(org_id: str = "") -> list[dict]:
         if item.get("selector"):
             try:
                 item["selector"] = json.loads(item["selector"])
-            except Exception:
+            except Exception:  
                 pass
         item["name_zh"] = BUNDLE_LABELS_ZH.get(item["code"], item["code"])
         out.append(item)
@@ -1298,6 +1369,7 @@ def _attach_binding_capabilities(items: list[dict]) -> list[dict]:
     return items
 
 
+
 def list_subjects(kind: str = "", q: str = "", limit: int | None = None) -> list[dict]:
     sql = "SELECT id,kind,external_ref,status,accountable,origin FROM grape_t_auth_subject WHERE 1=1"
     params: list[Any] = []
@@ -1328,6 +1400,7 @@ def set_subject_status(external_ref: str, status: str) -> dict:
         "SELECT id FROM grape_t_auth_subject WHERE external_ref=?", (external_ref,)
     ).fetchone()
     return {"updated": 1 if row else 0, "id": row["id"] if row else ""}
+
 
 
 def list_decisions(scope: str = "", reason: str = "", since: float = 0.0,
@@ -1371,10 +1444,12 @@ def effective(subject_ref: str, capability: str, scope: str, actor: str = "",
 
 
 
+
 SEED_CAPABILITIES: list[tuple[str, str, str, str, int, str]] = [
     ("repo.code.read", "repo", "code", "read", 0, "any"),
     ("repo.code.push", "repo", "code", "push", 1, "any"),
     ("repo.code.delete", "repo", "code", "delete", 1, "any"),
+    
     ("repo.label.write", "repo", "label", "write", 1, "jwt|key"),
     ("repo.milestone.write", "repo", "milestone", "write", 1, "jwt|key"),
     ("repo.issue.read", "repo", "issue", "read", 0, "any"),
@@ -1422,6 +1497,7 @@ SEED_CAPABILITIES: list[tuple[str, str, str, str, int, str]] = [
     ("self.notification.write", "self", "notification", "write", 1, "jwt"),
     ("self.password.write", "self", "password", "write", 1, "jwt"),
     ("global.skill.read", "global", "skill", "read", 0, "any"),
+    
     ("repo.scene.read", "repo", "scene", "read", 0, "any"),
     ("repo.scene.create", "repo", "scene", "create", 1, "jwt|key"),
     ("repo.scene.update", "repo", "scene", "update", 1, "jwt|key"),
@@ -1429,7 +1505,9 @@ SEED_CAPABILITIES: list[tuple[str, str, str, str, int, str]] = [
     ("repo.scene.copy", "repo", "scene", "copy", 1, "jwt|key"),
     ("repo.scene.apply", "repo", "scene", "apply", 1, "jwt|key"),
     ("repo.scene.reveal", "repo", "scene", "reveal", 1, "jwt"),
+    
     ("repo.pipeline.read", "repo", "pipeline", "read", 0, "any"),
+    
     ("repo.autopilot.read", "repo", "autopilot", "read", 0, "any"),
     ("repo.autopilot.create", "repo", "autopilot", "create", 1, "jwt|key"),
     ("repo.autopilot.update", "repo", "autopilot", "update", 1, "jwt|key"),
@@ -1443,12 +1521,16 @@ SEED_CAPABILITIES: list[tuple[str, str, str, str, int, str]] = [
     ("repo.knowledge.create", "repo", "knowledge", "create", 1, "jwt|key"),
     ("repo.knowledge.update", "repo", "knowledge", "update", 1, "jwt|key"),
     ("repo.knowledge.delete", "repo", "knowledge", "delete", 1, "jwt|key"),
+    
     ("platform.scene_market.read", "platform", "scene_market", "read", 0, "jwt|key"),
     ("platform.scene_market.write", "platform", "scene_market", "write", 1, "jwt|key"),
+    
     ("self.im.read", "self", "im", "read", 0, "jwt|key"),
     ("self.im.write", "self", "im", "write", 1, "jwt|key"),
+    
     ("self.runtime.read", "self", "runtime", "read", 0, "jwt|key"),
     ("self.runtime.write", "self", "runtime", "write", 1, "jwt|key"),
+    
     ("org.observability.read", "org", "observability", "read", 0, "jwt|key"),
 ]
 
@@ -1501,6 +1583,7 @@ def seed_min() -> None:
             "SELECT id, version FROM grape_t_auth_bundle WHERE code=? AND org_id=''", (code,)
         ).fetchone()
         if row:
+            
             if sel:
                 bid = row["id"] if isinstance(row, dict) else row[0]
                 c.execute(
@@ -1517,6 +1600,8 @@ def seed_min() -> None:
                         " VALUES(?,?)",
                         (bid, cap),
                     )
+                
+                
                 c.execute(
                     "UPDATE grape_t_auth_binding SET caps_snapshot=?, template_version=?"
                     " WHERE bundle_id=? AND status='active'",

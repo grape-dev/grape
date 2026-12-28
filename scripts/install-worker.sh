@@ -1435,7 +1435,7 @@ if [ -f "$ENV_FILE" ]; then
   # 受管键=脚本重写的键 + 脚本自管键（GRAPESANDBOX_DISABLED_PLATFORMS 的平台
   # 自证清空、GRAPE_ALLOW_ROOT_ENGINE 的 root 放行、配置目录事实键）——自管键
   # 不得从旧文件保留（1118 行清空会被旧值反向覆盖），见下方受管块重写。
-    _PRESERVED_KEYS=$(grep -vE "$_MANAGED_KEYS_RE" "$ENV_FILE" 2>/dev/null | grep -vE '^[[:space:]]*(#|$)' || true)
+    _PRESERVED_KEYS=$(grep -vE "$_MANAGED_KEYS_RE" "$ENV_FILE" 2>/dev/null | grep -vE '^[[:space:]]*(#|$)' | grep -vE '^[[:space:]]*(export[[:space:]]+)?JWT_SECRET=' || true)
 fi
 if [ "$CRED_TYPE" = "sandbox" ]; then
   # [沙箱迁移] 沙箱 worker：cloud_worker 配置（rta_ token 直用 Bearer 鉴权；
@@ -2245,8 +2245,8 @@ ExecStartPre=-/bin/sh -c '"$VENV/bin/python" "$INSTALL_DIR/scripts/go_toolchain_
 ExecStartPre=-$INSTALL_DIR/scripts/pwsh_toolchain_probe.sh
 # Issue #4479：systemd 会继承管理器/EnvironmentFile 里的 PYTHONHOME/PYTHONPATH，
 # 异版本 PYTHONHOME 让 worker 与 agent 里的 grape 启动即 SRE module mismatch。
-# UnsetEnvironment 在 fork 出的进程里移除这两个变量（systemd >= 235）。
-UnsetEnvironment=PYTHONHOME PYTHONPATH
+# UnsetEnvironment 在 fork 出的进程里移除这些变量（systemd >= 235）。
+UnsetEnvironment=PYTHONHOME PYTHONPATH JWT_SECRET
 MemoryAccounting=yes
 MemoryHigh=70%
 MemoryMax=75%
@@ -2460,6 +2460,7 @@ if [ "\$(id -u)" = "0" ]; then export GRAPE_ALLOW_ROOT_ENGINE=1; fi
 # 目录实例——模板脚本本就位于安装目录内，读侧脚本位置派生口径同效，双保险）。
 ${_FACT_EXPORT_LINE}
 set -a; . "$ENV_FILE"; set +a
+unset JWT_SECRET
 if [ -d "\${PWSH_HOME:-/opt/pwsh}" ]; then
   export PATH="\$PATH:\${PWSH_HOME:-/opt/pwsh}"
 fi

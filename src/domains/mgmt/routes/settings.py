@@ -19,14 +19,15 @@ from datetime import datetime, timedelta
 
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Depends, Request, Response, Query
+from fastapi import APIRouter, HTTPException, Depends, Header, Request, Response, Query
 
 from pydantic import BaseModel
 
 from src.kernel.host_identity import engine_host
 from src.domains.mgmt.user import db as user_db
 
-from src.api.deps import (require_admin, require_no_session_token, require_org_member,
+from src.api.deps import (get_user_or_none, require_admin as _deps_require_admin,
+                          require_no_session_token, require_org_member,
                           require_org_member_or_admin,
                           require_org_member_or_platform_admin,
                           require_settings_runtime_owner_or_admin,
@@ -52,6 +53,14 @@ from src.domains.mgmt.runtime_dedupe import (
     runtime_effective_online as _runtime_effective_online,
     runtime_source_view as _runtime_source_view,
 )
+
+
+def require_admin(
+    request: Request = None,
+    authorization: str = Header(None),
+    _contract_visibility: dict | None = Depends(get_user_or_none),
+) -> dict:
+    return _deps_require_admin(request=request, authorization=authorization)
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
@@ -167,6 +176,14 @@ def _assert_caller_owns_repos(user: dict, repo_keys) -> None:
                 "code": 403, "message": f"无权绑定仓库: {from_repo_key(rk)}"})
 
 
+def _get_credential_read(*args, **kwargs):
+    fn = user_db.get_credential
+    try:
+        return fn(*args, read_only=True, **kwargs)
+    except TypeError:
+        return fn(*args, **kwargs)
+
+
 @router.get("/credentials", operation_id="settings_credentials_get", summary="Get third-party credential status", description="Returns the status of third-party credentials (VCS platform PATs from the platform-card catalog, plus huawei-cloud/codearts) for the current user. Credential secrets (AK/SK/tokens) are never returned in plaintext; only existence flags are exposed.")
 def get_credentials(user: dict = Depends(require_no_session_token), repo_key: str = ""):
     from src.api.authz_pep_guard import guard_scope
@@ -180,7 +197,7 @@ def get_credentials(user: dict = Depends(require_no_session_token), repo_key: st
     def _legacy_dedicated_pat(p: str) -> str:
         try:
             if getattr(_vcs_module_for(p), "SETTINGS_TOKEN_FIELD_SUFFIX", "") == "token":
-                _cfg = user_db.get_credential(user["id"], p, kind="pat") or {}
+                _cfg = _get_credential_read(user["id"], p, kind="pat") or {}
                 return str(_cfg.get("token") or "")
         except Exception:
             pass
@@ -190,7 +207,7 @@ def get_credentials(user: dict = Depends(require_no_session_token), repo_key: st
         _diag: dict = {}
         _cfg = {}
         try:
-            _cfg = user_db.get_credential(user["id"], p, kind="pat", diagnostics=_diag) or {}
+            _cfg = _get_credential_read(user["id"], p, kind="pat", diagnostics=_diag) or {}
         except Exception:
             _cfg, _diag = {}, {}
         _pat_tok = str(_cfg.get("token") or _cfg.get("api_token") or "")
@@ -217,8 +234,8 @@ def get_credentials(user: dict = Depends(require_no_session_token), repo_key: st
             out["broken"] = _diag["credential_error"]
         return out
 
-    hw_cred = user_db.get_credential(user["id"], "huawei_cloud") or {}
-    codearts_cred = user_db.get_credential(user["id"], "codearts") or {}
+    hw_cred = _get_credential_read(user["id"], "huawei_cloud") or {}
+    codearts_cred = _get_credential_read(user["id"], "codearts") or {}
 
     try:
         from src.domains.mgmt.auth.grape_account_db import get_user_identities

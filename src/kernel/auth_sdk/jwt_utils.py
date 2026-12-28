@@ -7,8 +7,15 @@ import threading
 from functools import lru_cache
 from jose import jwt, JWTError
 
+
+
 JWT_SECRET = os.environ.get("JWT_SECRET", "")
 JWT_ALGORITHM = "HS256"
+
+
+
+
+
 
 ADMIN_SCOPE_PWD_CHANGE = "pwd_change"
 
@@ -17,7 +24,10 @@ def is_restricted_admin_scope(scope: str | None) -> bool:
     return bool(scope)
 
 
+
 _DEFAULT_SECRET = ""
+
+
 
 from src.kernel.security_config import (
     get_jwt_secret_keys, get_jwt_kid_current, is_production,
@@ -27,6 +37,8 @@ from src.kernel.security_config import (
 )
 
 _log = logging.getLogger("devops-bot")
+
+
 _POOL_SNAPSHOT = (get_jwt_secret_keys(), get_jwt_kid_current())
 _SECRET_KEYS_RAW, JWT_KID_CURRENT = _POOL_SNAPSHOT
 
@@ -65,16 +77,28 @@ def _evaluate_user_pool(raw: str, kid_current: str) -> tuple[dict[str, str], str
     return pool, kid_current, pool[kid_current], ""
 
 
+
 _SECRET_KEYS, _SIGNING_KID, _SIGNING_SECRET, _USER_POOL_ERROR = _evaluate_user_pool(
     _SECRET_KEYS_RAW, JWT_KID_CURRENT)
 
-ACCESS_TOKEN_TTL = 15 * 60
-REFRESH_TOKEN_TTL = 7 * 24 * 3600
-REFRESH_MAX_LIFETIME = 30 * 24 * 3600
+
+ACCESS_TOKEN_TTL = 15 * 60       
+REFRESH_TOKEN_TTL = 7 * 24 * 3600  
+REFRESH_MAX_LIFETIME = 30 * 24 * 3600  
+
 
 _INSECURE_SECRETS = {"", "grape-dev-secret-change-in-production", "change-me-in-production", "grape-dev"}
 
+
 _DEV_EPHEMERAL_SECRET = ""
+
+ALLOW_LEGACY_NOKID_ENV = "JWT_ALLOW_LEGACY_NOKID"
+_LEGACY_NOKID_FALLBACK_COUNT = 0
+
+
+def _allow_legacy_nokid() -> bool:
+    return os.environ.get(ALLOW_LEGACY_NOKID_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
 
 _POOL_LOCK = threading.RLock()
 
@@ -110,6 +134,8 @@ def user_pool_config_error() -> str:
 def _user_prod_reasons() -> str:
     from src.kernel.security_config import dev_envelope_forbidden_reasons
     reasons = list(dev_envelope_forbidden_reasons())
+    
+    
     if is_production() and not any("env=production" in r for r in reasons):
         reasons.insert(0, "security.json env=production")
     return "; ".join(reasons)
@@ -138,7 +164,7 @@ def validate_jwt_secret() -> bool:
             return False
         if _is_strong_secret(JWT_SECRET):
             return True
-        return True
+        return True  
 
 
 def _get_signing_secret() -> tuple[str, str]:
@@ -156,24 +182,41 @@ def _get_signing_secret() -> tuple[str, str]:
                 "jwt.secret_keys 与 jwt.kid_current")
         if _is_strong_secret(JWT_SECRET):
             return JWT_SECRET, ""
+        
         return _ensure_dev_ephemeral_secret(), ""
 
 
 def _get_verify_secret(kid: str) -> str | None:
+    global _LEGACY_NOKID_FALLBACK_COUNT
     _refresh_user_pool()
     with _POOL_LOCK:
         if kid:
             secret = _SECRET_KEYS.get(kid)
             if not secret:
                 return None
+            
+            
             if _SECRET_KEYS_RAW and len(secret) < 32:
                 return None
             return secret
+        
+        pool_configured = bool(_SECRET_KEYS_RAW or JWT_KID_CURRENT or _USER_POOL_ERROR)
+        if pool_configured and _user_prod_reasons():
+            if not _allow_legacy_nokid():
+                return None
+            if not _is_strong_secret(JWT_SECRET):
+                return None
+            _LEGACY_NOKID_FALLBACK_COUNT += 1
+            _log.warning(
+                "JWT_ALLOW_LEGACY_NOKID 已开启：无 kid 用户 token 回退 JWT_SECRET 验签"
+                "（%s 次）", _LEGACY_NOKID_FALLBACK_COUNT)
+            return JWT_SECRET
         if _is_strong_secret(JWT_SECRET):
             return JWT_SECRET
         if _user_prod_reasons():
             return None
         return _ensure_dev_ephemeral_secret()
+
 
 
 
@@ -369,15 +412,16 @@ def create_refresh_token(user_id: str, username: str, token_version: int = 0,
         secret, kid = _get_signing_secret()
     now = int(time.time())
     if max_exp is None:
+        
         max_exp = now + REFRESH_MAX_LIFETIME
     payload = {
         "sub": str(user_id),
         "username": username,
         "type": "refresh",
         "ver": token_version,
-        "max_exp": max_exp,
+        "max_exp": max_exp,  
         "iat": now,
-        "exp": now + REFRESH_TOKEN_TTL,
+        "exp": now + REFRESH_TOKEN_TTL,  
     }
     if kid:
         payload["kid"] = kid
@@ -392,8 +436,10 @@ def create_refresh_token(user_id: str, username: str, token_version: int = 0,
 
 def verify_access_token(token: str) -> dict | None:
     try:
+        
         unverified = jwt.get_unverified_claims(token)
         if unverified.get("role") == "admin":
+            
             try:
                 secret = _admin_verify_secret(unverified.get("kid", ""))
             except Exception:
@@ -427,9 +473,10 @@ def verify_refresh_token(token: str) -> dict | None:
         payload = jwt.decode(token, secret, algorithms=[JWT_ALGORITHM])
         if payload.get("type") != "refresh":
             return None
+        
         max_exp = payload.get("max_exp")
         if max_exp and int(time.time()) > int(max_exp):
-            return None
+            return None  
         return payload
     except (JWTError, ValueError, TypeError):
         return None
