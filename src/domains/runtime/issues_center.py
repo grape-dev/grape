@@ -1712,6 +1712,40 @@ def _reactivate_cancelled(repo_key: str, issue_number) -> tuple[bool, str]:
         return False, "error"
 
 
+def reactivate_issue_from_failed(repo_key: str, issue_number: int,
+                                 issue_id: int = 0, actor: str = "",
+                                 reason: str = "") -> dict:
+    """把 ``failed`` 需求重新激活为 ``processing``（Issue #7539，幂等）。
+
+    与用户向 ``issue_resume_core`` 的区别：只改状态、不自动 A2A 续派——会话侧恢复后
+    由调用方继续标准 awaiting-input / 流水线动作。真实变更同时清空 stage/owner_agent
+    （与 reopen 同口径，防旧 stage=done 被展示为已完成）并写审计事件；重复调用返回
+    ``changed:false`` + 可判别 reason，不重复写事件。
+    """
+    num = int(issue_number or 0)
+    result = _transition_issue_status(
+        repo_key, num, issue_id=issue_id,
+        source_statuses=(FAILED_ISSUE_STATUS,),
+        target_status="processing",
+        idempotent_statuses=("processing", "active"),
+        update_extra_sql=", stage='', owner_agent='', completed_reason=NULL, completed_at=NULL",
+        log_label="Issue reactivate")
+    result_reason = result.get("reason") or ""
+    if not result.get("changed"):
+        return {"changed": False, "status": result.get("status") or "",
+                "current_status": result.get("current_status") or "",
+                "reason": result_reason}
+    status = result.get("status") or "processing"
+    log.info(f"Issue reactivated from failed: {repo_key}/#{num} -> processing "
+             f"issue={result.get('row')[0]} actor={actor or '-'}")
+    _record_issue_status_transition(
+        repo_key, num, FAILED_ISSUE_STATUS, "processing",
+        action="reactivate", actor=actor, reason=reason)
+    return {"changed": True, "status": status,
+            "current_status": status,
+            "prev_status": FAILED_ISSUE_STATUS, "reason": ""}
+
+
 def reactivate_issue(repo_key: str, issue_number, operator_id=0,
                      operator: str = "") -> dict:
     """中转/失败/取消态回迁可处理态 ``processing``（幂等，复用既有单一迁移实现）。
