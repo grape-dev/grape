@@ -333,7 +333,7 @@ class Aggregator:
                  "metric": ev.get("metric") or rule.get("metric"), "threshold": ev.get("threshold"),
                  "mode": mode, "started_at": now, "window_end": now + timedelta(seconds=window),
                  "event_ids": [], "escalated_ids": [], "escalate_channels": "",
-                 "dims": [], "repos": [], "max_value": None, "escalated": False}
+                 "dims": [], "repos": [], "scopes": [], "max_value": None, "escalated": False}
             self._groups[key] = g
         if mode == "period":
             epoch = int(now.timestamp())
@@ -345,6 +345,9 @@ class Aggregator:
             g["dims"].append(ev["dim_key"])
         if ev.get("repo_key") and ev["repo_key"] not in g["repos"]:
             g["repos"].append(ev["repo_key"])
+        scope = (str(ev.get("repo_key") or ""), str(ev.get("dim_key") or ""))
+        if (scope[0] or scope[1]) and scope not in g["scopes"]:
+            g["scopes"].append(scope)
         raw_v = ev.get("value")
         if raw_v is not None:
             try:

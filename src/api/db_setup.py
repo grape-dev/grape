@@ -10739,7 +10739,7 @@ from src.domains.runtime.migrations.vcs_legacy_auth_metrics_columns import (
     verify_vcs_legacy_auth_metrics_columns as _post_vcs_legacy_auth_metrics_columns,
 )
 register_migration(
-    version="202612180002",
+    version="202612270007",
     name="issue7455-vcs-legacy-auth-metrics-columns",
     kind="safe",
     fn=_fn_vcs_legacy_auth_metrics_columns,
@@ -12523,6 +12523,54 @@ register_migration(
     kind="safe",
     domains=("mgmt",),
     fn=_fn_fill_org_scene_template_nodes,
+)
+from src.domains.mgmt.migrations.scene_naming_column import (
+    add_scene_naming_column as _fn_scene_naming_column,
+    verify_scene_naming_column as _post_scene_naming_column,
+)
+register_migration(
+    version="202612270006",
+    name="issue8121-scene-naming-column",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_scene_naming_column,
+    post_check=_post_scene_naming_column,
+)
+from src.domains.runtime.migrations.runtime_credentials_device_state import (
+    add_runtime_credentials_device_state as _fn_runtime_credentials_device_state,
+    verify_runtime_credentials_device_state as _post_runtime_credentials_device_state,
+)
+register_migration(
+    version="202612270005",
+    name="issue7160-runtime-credentials-device-state",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_runtime_credentials_device_state,
+    post_check=_post_runtime_credentials_device_state,
+)
+from src.domains.mgmt.migrations.context_tables import (
+    ensure_context_tables as _fn_context_tables,
+    verify_context_tables as _post_context_tables,
+)
+register_migration(
+    version="202612270008",
+    name="issue-aci-context-tables",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_context_tables,
+    post_check=_post_context_tables,
+)
+from src.domains.insight.migrations.obs_log_signatures_table import (
+    ensure_obs_log_signatures_table as _fn_obs_log_signatures_table,
+    verify_obs_log_signatures_table as _post_obs_log_signatures_table,
+)
+register_migration(
+    version="202612270009",
+    name="issue-obs-log-signatures-table",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_obs_log_signatures_table,
+    post_check=_post_obs_log_signatures_table,
 )
 
 

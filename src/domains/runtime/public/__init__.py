@@ -2887,6 +2887,7 @@ __all__ = ['distributed_lock', 'reconcile_pipeline_progress', 'create_task_via_i
            "dashboard_today_status_counts", "dashboard_running_counts",
            "dashboard_avg_durations", "dashboard_workers", "dashboard_local_runtimes",
            "dashboard_runtimes_with_credential", "credential_brief", "credential_scope_owner",
+           "runtime_credential_alert_owners",
            "task_event_map", "runtime_device_map", "agent_sessions_with_runtime",
            "efficiency_issue_contrib", "task_issue_attribution",
            "efficiency_issue_rows", "efficiency_issue_detail_rows", "efficiency_task_rows",
@@ -5527,6 +5528,22 @@ def credential_scope_owners(cred_ids) -> dict:
         c.execute("SELECT id, scope, owner_name FROM runtime_credentials "
                   "WHERE id IN (" + ph + ")", tuple(ids))
         return {int(r[0]): (r[1], r[2]) for r in (c.fetchall() or []) if r}
+
+
+def runtime_credential_alert_owners(credential_ids) -> dict[int, tuple[str, str, str]]:
+    ids = sorted({int(x) for x in (credential_ids or []) if int(x or 0) > 0})
+    if not ids:
+        return {}
+    ph = ",".join(["?"] * len(ids))
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT id, COALESCE(scope,''), COALESCE(owner_name,''), COALESCE(repo_key,'') "
+            "FROM runtime_credentials WHERE id IN (" + ph + ")",
+            tuple(ids))
+        return {
+            int(r[0]): (str(r[1] or ""), str(r[2] or ""), str(r[3] or ""))
+            for r in (c.fetchall() or []) if r
+        }
 
 
 def runtime_credential_owner_context(cred_id) -> dict:
@@ -9956,6 +9973,7 @@ renew_takeover_session = _takeover_impl.renew_takeover_session
 request_finish = _takeover_impl.request_finish
 start_takeover = _takeover_impl.start_takeover
 skipped_dispatch_count = _takeover_impl.skipped_dispatch_count
+skipped_dispatch_counts = _takeover_impl.skipped_dispatch_counts
 skipped_dispatch_message = _takeover_impl.skipped_dispatch_message
 renew_takeover_lease = _takeover_impl.renew_takeover_lease
 assert_run_generation = _takeover_impl.assert_run_generation
