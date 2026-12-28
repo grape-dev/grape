@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 DDL_STATEMENTS: list[str] = [
+    
     """
     CREATE TABLE IF NOT EXISTS grape_t_auth_subject (
       id            VARCHAR(36)  NOT NULL,
@@ -16,6 +17,7 @@ DDL_STATEMENTS: list[str] = [
       CHECK (status IN ('active','disabled'))
     )
     """,
+    
     """
     CREATE TABLE IF NOT EXISTS grape_t_auth_bundle (
       id         VARCHAR(36) NOT NULL,
@@ -28,6 +30,7 @@ DDL_STATEMENTS: list[str] = [
       UNIQUE (org_id, code)
     )
     """,
+    
     """
     CREATE TABLE IF NOT EXISTS grape_t_auth_bundle_capability (
       bundle_id       VARCHAR(36)  NOT NULL,
@@ -35,6 +38,7 @@ DDL_STATEMENTS: list[str] = [
       PRIMARY KEY (bundle_id, capability_code)
     )
     """,
+    
     """
     CREATE TABLE IF NOT EXISTS grape_t_auth_capability (
       code                VARCHAR(128) NOT NULL,
@@ -51,6 +55,7 @@ DDL_STATEMENTS: list[str] = [
       CHECK (lifecycle IN ('draft','active','deprecated','retired'))
     )
     """,
+    
     """
     CREATE TABLE IF NOT EXISTS grape_t_auth_binding (
       id               VARCHAR(36)  NOT NULL,
@@ -73,6 +78,8 @@ DDL_STATEMENTS: list[str] = [
       CHECK (valid_until IS NULL OR valid_until >= valid_from)
     )
     """,
+    
+    
     """
     CREATE TABLE IF NOT EXISTS grape_t_auth_meta (
       k VARCHAR(128) NOT NULL,
@@ -80,6 +87,7 @@ DDL_STATEMENTS: list[str] = [
       PRIMARY KEY (k)
     )
     """,
+    
     """
     CREATE TABLE IF NOT EXISTS grape_t_auth_decision_log (
       id              VARCHAR(36)  NOT NULL,
@@ -96,7 +104,19 @@ DDL_STATEMENTS: list[str] = [
       PRIMARY KEY (id)
     )
     """,
+    
+    """
+    CREATE TABLE IF NOT EXISTS grape_t_auth_vcs_snapshot (
+      user_id     VARCHAR(64)  NOT NULL,
+      repo_key    VARCHAR(160) NOT NULL,
+      state       VARCHAR(16)  NOT NULL DEFAULT '',
+      role        VARCHAR(32)  NOT NULL DEFAULT '',
+      captured_at VARCHAR(32)  NOT NULL DEFAULT '',
+      PRIMARY KEY (user_id, repo_key)
+    )
+    """,
 ]
+
 
 INDEX_STATEMENTS: list[str] = [
     "CREATE INDEX IF NOT EXISTS idx_auth_bind_subject ON grape_t_auth_binding (subject_id, status)",
@@ -105,6 +125,7 @@ INDEX_STATEMENTS: list[str] = [
     "CREATE INDEX IF NOT EXISTS idx_auth_dl_scope ON grape_t_auth_decision_log (scope_ref, ts)",
     "CREATE INDEX IF NOT EXISTS idx_auth_dl_reason ON grape_t_auth_decision_log (reason, ts)",
 ]
+
 
 MYSQL_INDEX_DUPLICATE_ERRNO = 1061
 MYSQL_DROP_UNKNOWN_TABLE_ERRNO = 1051

@@ -65,9 +65,13 @@
   "col_grant_scope": "Granted scopes",
   "col_created": "Created",
   "unnamed": "Unnamed",
-  "ungranted": "Not granted",
+  "ungranted": "Not granted yet",
   "view": "View",
+  "go_grant": "Grant access",
   "grant_apikey": "Grant API Key",
+  "editing_key": "Editing key: {name}",
+  "key_detail": "Grant details",
+  "loading": "Loading…",
   "organization": "Organization",
   "scope_short": "Scope",
   "org_level": "Organization",
@@ -110,5 +114,12 @@
   "personal_space_title": "Personal space permissions",
   "personal_space_owner_hint": "You own this space: space management plus read-only baseline on all repos. Write access is layered by VCS role.",
   "personal_space_no_repos": "No managed repositories yet",
-  "scope_permissions_tip": "View permissions in this scope"
+  "scope_permissions_tip": "View permissions in this scope",
+  "capability_not_owned": "You do not have this permission",
+  "capability_check_failed": "Unable to verify this permission. Try again later.",
+  "capability_checking": "Checking permission…",
+    "personal_space_readonly_hint": "Members and roles in a personal space are read-only; owners and roles cannot be removed.",
+  "personal_owner_missing_hint": "The personal space owner permission is missing and can be restored here.",
+  "restore_personal_owner": "Restore owner permissions",
+  "personal_owner_restored": "Personal space owner permissions restored"
 }

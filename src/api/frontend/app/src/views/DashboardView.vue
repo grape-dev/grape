@@ -860,6 +860,14 @@
               <template v-else>{{ vcsRoleLabel }}</template>
               ·
               {{ webhookLabel }}
+              <button
+                class="bt bt-o bt-s"
+                style="margin-left: 8px"
+                :disabled="vcsRefreshing"
+                @click="refreshVcsRole"
+              >
+                {{ vcsRefreshing ? t('hero_vcs_refreshing') : t('hero_vcs_refresh') }}
+              </button>
             </div>
           </div>
           <div class="ap-stats">
@@ -2321,6 +2329,23 @@ async function loadVcsRole(owner, name) {
     vcsLoading.value = false
   }
 }
+const vcsRefreshing = ref(false)
+async function refreshVcsRole() {
+  const owner = dashOwner.value
+  const name = dashName.value
+  if (!owner || !name || vcsRefreshing.value) return
+  vcsRefreshing.value = true
+  try {
+    await G.API.post('/repos/' + encodeURIComponent(owner) + '/' + encodeURIComponent(name)
+      + '/vcs-role/refresh' + dashProviderQuery())
+    await loadVcsRole(owner, name)
+    if (app() && app().showToast) app().showToast(t('hero_vcs_refreshed'))
+  } catch (e) {
+    if (app() && app().showToast) app().showToast(t('hero_vcs_refresh_failed'))
+  } finally {
+    vcsRefreshing.value = false
+  }
+}
 const metrics = ref({})
 // 模式：'list' | 'create' | 'detail'
 const mode = ref('list')
@@ -3040,6 +3065,10 @@ function t(key, vars) {
     hero_vcs_maintainer: '维护者',
     hero_vcs_developer: '开发者',
     hero_vcs_read: '只读',
+    hero_vcs_refresh: '刷新权限',
+    hero_vcs_refreshing: '刷新中…',
+    hero_vcs_refreshed: '权限已刷新',
+    hero_vcs_refresh_failed: '权限刷新失败',
     webhook_ok: 'Webhook 配置正常',
     market_intro_title: '探索 Loop',
     market_intro_desc:

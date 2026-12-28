@@ -13,6 +13,7 @@ from src.api.authz_pep import AuthzUnavailable
 from src.api.authz_pep_guard import guard_scope
 from src.api.deps import get_current_user_or_api_key, require_jwt_only
 
+
 def _env_positive_int(name: str) -> int | None:
     raw = os.environ.get(name, "").strip()
     if not raw:
@@ -26,6 +27,7 @@ def _env_positive_int(name: str) -> int | None:
 
 BINDING_SIMULATION_LIMIT = _env_positive_int("GRAPE_AUTHZ_BINDING_SIMULATION_LIMIT")
 BINDING_LIST_LIMIT = _env_positive_int("GRAPE_AUTHZ_BINDING_LIST_LIMIT")
+
 ROLE_CAPABILITIES_BATCH_LIMIT = _env_positive_int(
     "GRAPE_AUTHZ_ROLE_CAPABILITIES_BATCH_LIMIT"
 )
@@ -34,6 +36,10 @@ logger = logging.getLogger(__name__)
 
 
 router = APIRouter(prefix="/api/authz", tags=["authz"])
+
+
+def _operator_id(user: dict) -> str:
+    return str(user.get("id") or user.get("username") or "")
 
 
 def _org(org_id: str) -> str:
@@ -113,6 +119,7 @@ def repos(org_id: str, user: dict = Depends(get_current_user_or_api_key)):
         from src.domains.mgmt.user.org_db import is_org_personal
 
         if is_org_personal(org_id):
+            
             from src.domains.mgmt.user import db as user_db
 
             rows = user_db.get_managed_repos(user["id"], org_id=org_id, personal_org=True)
@@ -164,6 +171,9 @@ def subject_upsert(req: SubjectUpsert, user: dict = Depends(get_current_user_or_
             summary="Update API key capability grants")
 def api_key_grants(token_id: str, req: KeyGrant, user: dict = Depends(get_current_user_or_api_key)):
     def run():
+        
+        
+        
         if str(user.get("auth_type") or "") != "jwt":
             raise HTTPException(status_code=403, detail={
                 "code": 403, "error_code": "API_KEY_MANAGEMENT_REQUIRES_JWT",
@@ -182,6 +192,7 @@ def api_key_grants(token_id: str, req: KeyGrant, user: dict = Depends(get_curren
             })
         ref = f"key:{token_id}"
         caps = [str(c) for c in (req.capabilities or []) if str(c)]
+        
         for cap in caps:
             eff = authz_local.get_effective(subject=f"grape:{uid}", capability=cap, scope=req.scope)
             if not eff.get("allow"):
@@ -199,20 +210,26 @@ def api_key_grants(token_id: str, req: KeyGrant, user: dict = Depends(get_curren
         if not caps:
             for bundle in (code, legacy_code):
                 try:
-                    authz_local.revoke(subject=ref, bundle=bundle, scope=req.scope, org_id=req.org_id)
+                    authz_local.revoke(subject=ref, bundle=bundle, scope=req.scope,
+                                       org_id=req.org_id, operator_id=_operator_id(user),
+                                       operator_type="user", operator_source="jwt")
                 except ValueError:
                     pass
             return {"revoked": True, "bundle": code}
         authz_local.upsert_role(code, req.org_id, {"capabilities": caps})
         try:
-            authz_local.revoke(subject=ref, bundle=code, scope=req.scope, org_id=req.org_id)
+            authz_local.revoke(subject=ref, bundle=code, scope=req.scope,
+                               org_id=req.org_id, operator_id=_operator_id(user),
+                               operator_type="user", operator_source="jwt")
         except ValueError:
             pass
         granted = authz_local.grant(subject=ref, bundle=code, scope=req.scope,
                                     org_id=req.org_id, granted_by=str(user.get("id") or ""))
         if legacy_code != code:
             try:
-                authz_local.revoke(subject=ref, bundle=legacy_code, scope=req.scope, org_id=req.org_id)
+                authz_local.revoke(subject=ref, bundle=legacy_code, scope=req.scope,
+                                   org_id=req.org_id, operator_id=_operator_id(user),
+                                   operator_type="user", operator_source="jwt")
             except ValueError:
                 pass
         return {"revoked": False, "granted": granted, "capabilities": caps, "bundle": code}
@@ -245,7 +262,7 @@ def roles(org_id: str = "", user: dict = Depends(get_current_user_or_api_key)):
         if custom_codes:
             try:
                 details = authz_local.role_capabilities_batch(custom_codes, org_id) or {}
-            except Exception as exc:
+            except Exception as exc:  
                 logger.warning(
                     "authz roles capability details unavailable org=%s codes=%d: %s",
                     org_id, len(custom_codes), exc,
@@ -516,7 +533,7 @@ def my_bindings(user: dict = Depends(get_current_user_or_api_key)):
                 try:
                     from src.domains.mgmt.user.org_db import get_org
                     b["scope_org"] = str((get_org(org_id) or {}).get("name") or "")
-                except Exception:
+                except Exception:  
                     b["scope_org"] = ""
                 if "/repo:" in scope:
                     b["scope_repo"] = scope.split("/repo:", 1)[1]
@@ -524,7 +541,7 @@ def my_bindings(user: dict = Depends(get_current_user_or_api_key)):
             if cap_key not in cap_cache:
                 try:
                     cap_cache[cap_key] = (authz_local.role_capabilities(key[1], org_id) or {}).get("items") or []
-                except Exception:
+                except Exception:  
                     cap_cache[cap_key] = []
             b["capabilities"] = [
                 {"code": c.get("code"), "name_zh": c.get("name_zh") or c.get("code"),
@@ -588,7 +605,11 @@ def bindings_op(req: BindingOp, user: dict = Depends(get_current_user_or_api_key
         guard_scope(user, "org.member.grant", req.scope, fail_closed=True)
         if req.op == "revoke":
             return authz_local.revoke(subject=req.subject, bundle=req.bundle,
-                                    scope=req.scope, org_id=req.org_id)
+                                      scope=req.scope, org_id=req.org_id,
+                                      operator_id=_operator_id(user),
+                                      operator_type="user", operator_source="jwt")
+        
+        
         org_scope_id = req.org_id
         if not org_scope_id and str(req.scope).startswith("org:"):
             org_scope_id = str(req.scope)[4:].split("/repo:", 1)[0]
@@ -597,7 +618,7 @@ def bindings_op(req: BindingOp, user: dict = Depends(get_current_user_or_api_key
             try:
                 from src.domains.mgmt.user.org_db import is_org_personal
                 personal_org = bool(org_scope_id and is_org_personal(org_scope_id))
-            except Exception:
+            except Exception:  
                 personal_org = False
         if "/repo:" not in req.scope and str(req.bundle).startswith("repo-") and not personal_org:
             raise HTTPException(status_code=400, detail={

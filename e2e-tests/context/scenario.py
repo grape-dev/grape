@@ -105,7 +105,7 @@ def main() -> None:
         "duplicate_delivery": duplicate_id,
         "scan": scan,
         "version": version,
-        "search": [(a.unit_key, a.role.value) for a in search],
+        "search": [(a.unit_key, a.view.value) for a in search],
         "read_content": materialized.decode("utf-8") if materialized else None,
         "assembled": len(assembled),
         "cited": len(cited),

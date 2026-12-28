@@ -3,9 +3,14 @@ import json
 import re
 
 from src.kernel.config import log
+
+
 from src.kernel.owner_db import db_pair
 
 db, db_lock = db_pair("mgmt")
+
+
+
 
 
 ADMIN_ACTION_EVENT_TYPES = frozenset({
@@ -53,6 +58,7 @@ EVENT_TYPES = frozenset({
     "skill_copied_to_user",
     "authz_grant",
     "authz_revoke",
+    "authz_binding_migrated",
     "authz_bundle_created",
     "authz_legacy_api_key_backfill",
     "authz_subject_created",
@@ -63,67 +69,72 @@ EVENT_TYPES = frozenset({
     "authz_bundle_deleted",
     "authz_org_purged",
     "org_member_role_changed",
-    "issue_status_failed_backfill",
-    "issue_user_id_backfill",
-    "register",
-    "login_success",
-    "login_failed",
-    "password_reset",
-    "password_change",
-    "email_change",
-    "bind",
-    "unbind",
-    "transfer_bind",
-    "login_rename",
-    "nickname_sync",
-    "account_disabled",
-    "account_restored",
-    "account_locked",
-    "account_unlocked",
-    "account_deleted",
-    "account_anonymized",
-    "set_password",
-    "admin_user_created",
-    "admin_user_edited",
-    "admin_password_reset",
-    "admin_password_reset_reauth_failed",
-    "admin_whitelist_added",
-    "admin_whitelist_deleted",
-    "admin_whitelist_toggled",
-    "admin_login_failed",
-    "llm_broker_mode_change",
-    "admin_signup_whitelist_added",
-    "admin_signup_whitelist_deleted",
-    "admin_allow_signup_toggled",
-    "admin_password_changed",
-    "webhook_secret_rotation_auto",
-    "admin_config_saved",
-    "admin_provider_visibility_read_failed",
-    "admin_provider_bound_worker_read_failed",
-    "background_task_failed",
-    "task_llm_blocked",
-    "sandbox_credential_validated",
-    "sandbox_credential_validation_failed",
-    "pull_worker_upgrade_rejected",
-    "dev_verification_code_used",
-    "repo_cascade_cleanup",
-    "managed_repo_metadata_update",
-    "repo_bot_credential_invalidated",
-    "repo_default_scene_set",
-    "scene_node_skill_set",
-    "scene_wish_create",
-    "scene_practice_create",
-    "scene_reaction",
-    "a2a_force_handoff",
-    "repo_archive_observed",
-    "repos_issue_closed_autoclose_set",
-    "repos_sre_merge_exempt_set",
-    "scene_skill_scope_repair",
-    "skill_copied_to_repo",
-    "a2a_qa_verdict_force_bypass",
-    "table_copy_cleanup",
-    "session_token_key_widen",
-    "dead_table_retirement",
+    "issue_status_failed_backfill",  
+    "issue_user_id_backfill",     
+    "register",                    
+    "login_success",               
+    "login_failed",                
+    "password_reset",              
+    "password_change",             
+    "email_change",                
+    "bind",                        
+    "unbind",                      
+    "transfer_bind",               
+    "login_rename",                
+    "nickname_sync",               
+    "account_disabled",            
+    "account_restored",            
+    "account_locked",              
+    "account_unlocked",            
+    "account_deleted",             
+    "account_anonymized",          
+    "set_password",                
+    "admin_user_created",          
+    "admin_user_edited",           
+    "admin_password_reset",        
+    "admin_password_reset_reauth_failed",  
+    "admin_whitelist_added",       
+    "admin_whitelist_deleted",     
+    "admin_whitelist_toggled",     
+    "admin_login_failed",          
+    "llm_broker_mode_change",      
+    "admin_signup_whitelist_added",   
+    "admin_signup_whitelist_deleted", 
+    "admin_allow_signup_toggled",     
+    "admin_password_changed",        
+    "webhook_secret_rotation_auto",  
+    "admin_config_saved",            
+    "admin_provider_visibility_read_failed",  
+    "admin_provider_bound_worker_read_failed",  
+    "background_task_failed",        
+    "task_llm_blocked",              
+    
+    "sandbox_credential_validated",  
+    "sandbox_credential_validation_failed",  
+    "pull_worker_upgrade_rejected",  
+    "dev_verification_code_used",   
+    "repo_cascade_cleanup",         
+    "managed_repo_metadata_update",  
+    "repo_bot_credential_invalidated",  
+    "repo_default_scene_set",       
+    "scene_node_skill_set",         
+    "scene_wish_create",           
+    "scene_practice_create",       
+    "scene_reaction",              
+    "a2a_force_handoff",            
+    "repo_archive_observed",        
+    "repos_issue_closed_autoclose_set",  
+    "repos_sre_merge_exempt_set",  
+    "scene_skill_scope_repair",   
+    "skill_copied_to_repo",       
+    "a2a_qa_verdict_force_bypass",  
+    
+    "table_copy_cleanup",           
+    "session_token_key_widen",      
+    "dead_table_retirement",        
+    
+    
+    
     "session_token_issue",
     "session_token_extend",
     "session_token_revoke",
@@ -264,6 +275,7 @@ EVENT_TYPES = frozenset({
     "scene_copy",                   # 场景复制（mgmt/routes/scenes.py）
     "runtime_credential_force_revoke",  # 强制吊销沙箱凭据（Issue #4453 S-C7/C3：confirm=true 带活跃箱吊销，detail 只含凭据 id 与活跃数）
     "folded_issue_finalize",         # 折叠 Issue 终结留痕（Issue #2075 / 架构闸 C3：承载 PR 合入后终结被折叠 Issue；detail 含 repo_key/issue_number/carrier_pr/source/status，不含凭据）
+    "authz_vcs_role_refresh",
 
     "sandbox_ledger_purged",
     "engine_health_recalc",
@@ -318,16 +330,18 @@ def _next_seq() -> int:
 
 def log_audit(
     event_type: str,
-    user_id: "str | int" = 0,
+    user_id: "str | int" = 0,   
     operator_id: "str | int" = 0,
     ip: str = "",
     detail: "dict | None" = None,
+    operator_type: str = "",
 ) -> None:
     from src.api.audit_boot import audit_enabled
     if audit_enabled():
         from src.domains.mgmt.audit.bridge import legacy_log_audit
 
-        return legacy_log_audit(event_type, user_id, operator_id, ip, detail)
+        return legacy_log_audit(event_type, user_id, operator_id, ip, detail,
+                                operator_type=operator_type)
 
     if event_type not in EVENT_TYPES:
         log.warning(f"Unknown audit event type: {event_type}")
@@ -341,6 +355,7 @@ def log_audit(
                 prev_hash = _get_last_hash()
                 created_at = _now_str()
 
+                
                 content = json.dumps({
                     "seq": seq,
                     "event_type": event_type,
@@ -353,6 +368,7 @@ def log_audit(
                 }, sort_keys=True, ensure_ascii=False)
                 curr_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
 
+                
                 try:
                     c.execute(
                         "INSERT INTO audit_logs "
@@ -364,14 +380,18 @@ def log_audit(
                          prev_hash, curr_hash, created_at),
                     )
                     db.commit()
-                    return
+                    return  
                 except Exception as insert_err:
                     db.rollback()
                     if attempt < 2:
+                        
                         continue
-                    raise insert_err
+                    raise insert_err  
     except Exception as e:
         log.warning(f"Audit log failed: {e}")
+
+
+
 
 
 
@@ -393,7 +413,12 @@ def mask_identifier(identifier: str) -> str:
 
 
 
+
+
+
+
 _ORG_EVENT_PREFIXES = ("org_repo_", "org_context_", "org_knowledge_")
+
 
 _DISPATCH_EVENT_TYPES = frozenset({
     "dispatch_created",
@@ -406,9 +431,13 @@ _DISPATCH_EVENT_TYPES = frozenset({
     "dispatch_needs_review",
 })
 
+
 ORG_AUDIT_EVENT_TYPES = frozenset(
     e for e in EVENT_TYPES if e.startswith(_ORG_EVENT_PREFIXES)
 ) | _DISPATCH_EVENT_TYPES
+
+
+
 
 _EVENT_TYPE_ALIASES = {
     "org_dispatch_": _DISPATCH_EVENT_TYPES,
@@ -418,21 +447,27 @@ _EVENT_TYPE_ALIASES = {
     }),
 }
 
+
+
 _SENSITIVE_KEY_TOKENS = frozenset({
     "token", "secret", "password", "passwd", "credential", "credentials",
     "authorization", "cookie",
 })
+
 _SENSITIVE_KEY_SUFFIXES = (
     "token", "secret", "password", "passwd", "credential", "credentials",
     "apikey", "privatekey", "accesskey", "signingkey", "secretkey", "sshkey",
     "authorization", "cookie",
 )
 _CONTENT_KEY_TOKENS = frozenset({"content", "body", "text", "markdown", "prompt"})
+
 _CONTENT_KEY_SUFFIXES = ("content", "body", "markdown", "prompt")
 _MASK_DETAIL_MAX_DEPTH = 3
 _REDACTED = "[REDACTED]"
 
+
 _ORG_AUDIT_FETCH_CHUNK = 200
+
 
 _CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _KEY_SPLIT = re.compile(r"[^a-z0-9]+")
@@ -566,6 +601,7 @@ def query_org_audit(org_id: str, event_type: str = "", limit: int = 50,
                 if not _org_matches(detail, org_id):
                     continue
                 matched_total += 1
+                
                 if matched_total <= offset or len(page) >= limit:
                     continue
                 rec = unprotect_row(dict(zip(cols, row)))
@@ -580,6 +616,8 @@ def query_org_audit(org_id: str, event_type: str = "", limit: int = 50,
     }
 
 
+
+
 EVENT_TYPES = frozenset(set(EVENT_TYPES) | {
     "security_key_rotation",
     "security_key_rotation_error",
@@ -589,8 +627,9 @@ EVENT_TYPES = frozenset(set(EVENT_TYPES) | {
     "pr_review_anchor_set",
 })
 
+
 try:
     from src.kernel.security_audit import register_writer as _register_security_audit_writer
     _register_security_audit_writer(log_audit)
-except Exception:
+except Exception:  
     pass

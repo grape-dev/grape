@@ -52,3 +52,45 @@ def test_additional_role_is_granted_on_org_scope(authz_db):
     assert granted == ["reviewer"]
     rows = facade.list_bindings(scope_ref="org:acme", subject_ref="grape:9")
     assert any(r.get("bundle_code") == "reviewer" for r in rows)
+
+
+def test_additional_role_rollback_records_operator_audit(authz_db, monkeypatch):
+    from src.domains.authz import facade
+    from src.domains.mgmt.audit import bridge
+    from src.domains.mgmt.routes.orgs import _grant_additional_roles
+
+    class _Writer:
+        def __init__(self):
+            self.events = []
+
+        def write(self, event):
+            self.events.append(event)
+
+    writer = _Writer()
+    monkeypatch.setenv("GRAPE_AUDIT_ENABLED", "1")
+    monkeypatch.setattr(bridge, "_STORE", writer)
+    authz_db.create_bundle("auditor", org_id="acme",
+                           selector={"capabilities": ["org.member.read"]})
+    authz_db.create_bundle("reviewer", org_id="acme",
+                           selector={"capabilities": ["org.member.read"]})
+    real_grant = facade.grant
+    calls = []
+
+    def failing_grant(**kwargs):
+        calls.append(kwargs["bundle"])
+        if len(calls) == 2:
+            raise RuntimeError("boom")
+        return real_grant(**kwargs)
+
+    monkeypatch.setattr(facade, "grant", failing_grant)
+    with pytest.raises(RuntimeError):
+        _grant_additional_roles("acme", "9", ["auditor", "reviewer"], "7")
+
+    revokes = [e for e in writer.events if e.event_type == "authz_revoke"]
+    assert len(revokes) == 1
+    event = revokes[0]
+    assert event.actor.id == "7"
+    assert event.actor.type == "user"
+    assert event.detail["operator_id"] == "7"
+    assert event.detail["operator_type"] == "user"
+    assert event.detail["operator_source"] == "rollback:org_invite"

@@ -457,8 +457,11 @@ def get_credentials(user_id: "int | str", include_unreadable: bool = False,
     return result
 
 def get_credential(user_id: "int | str", provider: str, kind: str = "",
-                   diagnostics: "dict | None" = None) -> dict | None:
+                   diagnostics: "dict | None" = None,
+                   read_only: bool = False) -> dict | None:
     """获取指定凭据（读侧自动解密，历史明文行兼容）。
+
+    read_only=True 走免锁只读短连接，供请求读路径避开进程级 db_lock。
 
     A2 双读序：① 归位形态 (provider, kind) → ② 旧复合键 f"{provider}_{kind}" →
     ③ 该 provider 的未分类行（历史 kind=''）。滚动升级期三种形态都可能存在。
@@ -475,9 +478,9 @@ def get_credential(user_id: "int | str", provider: str, kind: str = "",
     if kind:
         cands += [(f"{provider}_{kind}", "", 1), (provider, "", 2)]
     pick = None  # (updated_at, -priority, config_json)
-    with db_lock:
-        c = _mg_db.cursor()
-        try:
+    if read_only:
+        from src.kernel.bulk_read import reader
+        with reader("mgmt") as c:
             for prov, k, prio in cands:
                 c.execute("SELECT config_json, COALESCE(updated_at,'') FROM user_credentials "
                           "WHERE user_id=? AND provider=? AND COALESCE(kind,'')=?",
@@ -487,8 +490,21 @@ def get_credential(user_id: "int | str", provider: str, kind: str = "",
                     cand = (str(row[1] or ""), -prio, row[0])
                     if pick is None or cand[:2] > pick[:2]:
                         pick = cand
-        finally:
-            c.close()
+    else:
+        with db_lock:
+            c = _mg_db.cursor()
+            try:
+                for prov, k, prio in cands:
+                    c.execute("SELECT config_json, COALESCE(updated_at,'') FROM user_credentials "
+                              "WHERE user_id=? AND provider=? AND COALESCE(kind,'')=?",
+                              (user_id, prov, k))
+                    row = c.fetchone()
+                    if row and row[0]:
+                        cand = (str(row[1] or ""), -prio, row[0])
+                        if pick is None or cand[:2] > pick[:2]:
+                            pick = cand
+            finally:
+                c.close()
     if pick is None:
         return None
     _err: dict = {}
@@ -2312,16 +2328,20 @@ def get_global_bot_credential() -> tuple[str, str]:
     user = us[0] if us else ""
     return tok, user
 
-def get_managed_repos(user_id: int, org_id: str = "", personal_org: bool = False) -> list[dict]:
+def get_managed_repos(user_id: int, org_id: str = "", personal_org: bool = False,
+                      include_secrets: bool = True) -> list[dict]:
     """返回该用户可见（JOIN user_repos）的托管仓库；对外 full_name 无前缀、repo_key 带前缀。
+
+    include_secrets=False 时不解密返回 bot_gitcode_token/gitcode_webhook_token（列表接口
+    不需要密文时避免锁外解密开销，只给空串）。
 
     Issue #2264：个人空间（personal_org=True）不再隐藏「已关联团队组织」的仓库——
     用户是仓库 owner，关联组织后仓库不应在个人列表里凭空消失；返回 org_id/org_name
     供前端展示组织徽标。团队组织（personal_org=False）仍严格按 m.org_id=? 隔离。
     """
     from src.kernel.repo_key import from_repo_key
-    with db_lock:
-        c = _mg_db.cursor()
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         _base = (
             "SELECT m.repo_key, m.repo_owner, m.repo_name, m.full_name, m.webhook_id, "
             "m.bot_gitcode_token, m.gitcode_webhook_token, m.bot_username, m.created_at, "
@@ -2357,17 +2377,16 @@ def get_managed_repos(user_id: int, org_id: str = "", personal_org: bool = False
                 "COALESCE(webhook_url,''), COALESCE(host_user_id,'') "
                 "FROM managed_repos ORDER BY full_name")
         rows = c.fetchall()
-        # autocommit=False 下 SELECT 会打开事务，同线程连接后续 SELECT 看到旧快照。
-        # commit 释放事务，确保下次查询看到最新数据（修复 /repo 返回老列表）。
-        _mg_db.commit()
     # Issue #4295：解密属于锁外工作（凭据解密可能触碰密钥环/日志外部 IO），
     # 不得在 db_lock 临界区内执行（check_db_lock_external_io 门禁）。
     return [{
         "repo_key": r[0], "repo_owner": r[1], "repo_name": r[2],
         "full_name": (r[3] or "").strip() or from_repo_key(r[0]), "webhook_id": r[4],
         # 读侧统一解密（2026-12-19 加密回填）：这两列可能已是 N3 信封密文。
-        "bot_gitcode_token": _decode_webhook_secret(r[5] or "", repo_key=r[0]),
-        "gitcode_webhook_token": _decode_webhook_secret(r[6] or "", repo_key=r[0]),
+        "bot_gitcode_token": (_decode_webhook_secret(r[5] or "", repo_key=r[0])
+                              if include_secrets else ""),
+        "gitcode_webhook_token": (_decode_webhook_secret(r[6] or "", repo_key=r[0])
+                                  if include_secrets else ""),
         "bot_username": r[7] or "", "created_at": r[8],
         "is_join": bool(r[9]), "is_admin": bool(r[10]),
         "host_status": (r[11] or "") if len(r) > 11 else "",
@@ -2644,8 +2663,9 @@ def resolve_managed_repo_key(repo_owner: str, repo_name: str,
     try:
         _rks = tuple(repo_key_candidates(f"{repo_owner}/{repo_name}"))
         if _rks:
-            with db_lock:
-                _row = _mg_db.cursor().execute(
+            from src.kernel.bulk_read import reader
+            with reader("mgmt") as _c:
+                _row = _c.execute(
                     f"SELECT repo_key FROM managed_repos WHERE repo_key IN ({','.join('?' * len(_rks))}) LIMIT 1",
                     _rks).fetchone()
             if _row and _row[0]:
@@ -2666,6 +2686,79 @@ def repo_has_bot_credential(repo_key: str) -> bool:
     - 路径 B 仓库（host_user_id > 0）无仓库级 bot token——同 get_bot_token_by_repo 口径。
     """
     return bool(_repo_bot_token_value(repo_key))
+
+
+def repo_has_bot_credential_bulk(repo_keys) -> dict[str, bool]:
+    """批量判定仓库级 bot 凭据存在性（与 repo_has_bot_credential 同口径，消除逐仓 N+1）。
+
+    口径对齐 `_repo_bot_token_value`：路径 B（host_user_id 非空）直接判无凭据；卡声明列
+    命中即判有；其余（含 managed_repos 无行的 key、卡列去密失败的 key）一律回落 rc 单表。
+    """
+    from src.kernel import ddl_safety as _ddl
+    from src.kernel.bulk_read import reader
+    from src.kernel.bulk_read import SQL_IN_TERMS
+    from src.kernel.repo_key import parse_repo_key, to_repo_key
+    keys = sorted({to_repo_key(k) for k in (repo_keys or []) if k})
+    out: dict[str, bool] = {k: False for k in keys}
+    if not keys:
+        return out
+    providers = {}
+    for k in keys:
+        p = parse_repo_key(k)[0] or "gitcode"
+        if p not in providers:
+            providers[p] = _safe_token_column(p)
+    non_host = set()
+    host_keys = set()
+    with reader("mgmt") as c:
+        have = set(_ddl.table_columns(c, "managed_repos") or [])
+        col_for = {p: col for p, col in providers.items() if col and col in have}
+        cols = sorted(set(col_for.values()))
+        select = ["repo_key", "COALESCE(host_user_id,'')"] + [
+            f"COALESCE({col},'')" for col in cols]
+        col_idx = {col: 2 + i for i, col in enumerate(cols)}
+        provider_col = {p: col_idx[col] for p, col in col_for.items()}
+        for start in range(0, len(keys), SQL_IN_TERMS):
+            chunk = keys[start:start + SQL_IN_TERMS]
+            ph = ",".join("?" * len(chunk))
+            c.execute(
+                f"SELECT {', '.join(select)} FROM managed_repos WHERE repo_key IN ({ph})",
+                tuple(chunk),
+            )
+            for r in c.fetchall():
+                rk = str(r[0] or "")
+                if not rk:
+                    continue
+                if r[1] and str(r[1]) not in ("", "0"):
+                    out[rk] = False
+                    host_keys.add(rk)
+                    continue
+                p = parse_repo_key(rk)[0] or "gitcode"
+                idx = provider_col.get(p)
+                if idx is not None and r[idx]:
+                    from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
+                    if decrypt_field_or_empty(str(r[idx] or ""), field="bot_token", repo_key=rk):
+                        out[rk] = True
+                        continue
+                non_host.add(rk)
+    # 与单条 _repo_bot_token_value 同口径：凡卡列未命中（含 managed_repos 无行的
+    # key，以及卡列去密失败）且非路径 B 的 key，一律回落 rc 查询；路径 B 跳过。
+    rc_keys = sorted(non_host | {
+        k for k in keys if k not in host_keys and not out.get(k)})
+    if rc_keys:
+        try:
+            from src.domains.insight.public import repo_credential_values_map
+            from src.domains.mgmt.auth.credential_crypto import decrypt_field_or_empty
+            for _start in range(0, len(rc_keys), SQL_IN_TERMS):
+                _chunk = rc_keys[_start:_start + SQL_IN_TERMS]
+                vals = repo_credential_values_map(_chunk, "bot")
+                for rk, raw in (vals or {}).items():
+                    if not raw or out.get(rk):
+                        continue
+                    if decrypt_field_or_empty(str(raw), field="bot_token", repo_key=rk):
+                        out[rk] = True
+        except Exception as e:  # noqa: BLE001 - 读失败按无凭据，不阻断列表
+            log.warning(f"repo_has_bot_credential_bulk: rc lookup failed: {e}")
+    return out
 
 
 def _repo_bot_token_value(repo_key: str) -> str:
@@ -3331,6 +3424,8 @@ def managed_repo_credential_states(repo_keys=None) -> dict:
         if _rk:
             _keys.append(_rk)
     _keys = sorted(set(_keys))
+    if repo_keys is not None and not _keys:
+        return {}
     # 失效词表单一来源（运行侧 credential_health 同集合）；模块顶层导入会与本
     # 模块形成环（credential_health 惰性反引本模块），故在函数内取。
     from src.domains.mgmt.user.credential_health import BOT_STATUS_INACTIVE
@@ -3338,9 +3433,17 @@ def managed_repo_credential_states(repo_keys=None) -> dict:
     bot_keys: set = set()
     webhook_keys: set = set()
     try:
-        from src.domains.insight import public as _insight_public
-        bot_keys = set(_insight_public.repo_keys_with_nonempty_credential("bot") or [])
-        webhook_keys = set(_insight_public.repo_keys_with_nonempty_credential("webhook") or [])
+        if _keys:
+            from src.domains.insight.public import repo_credential_values_map
+            from src.kernel.bulk_read import SQL_IN_TERMS
+            for _start in range(0, len(_keys), SQL_IN_TERMS):
+                _chunk = _keys[_start:_start + SQL_IN_TERMS]
+                bot_keys |= {k for k, v in repo_credential_values_map(_chunk, "bot").items() if v}
+                webhook_keys |= {k for k, v in repo_credential_values_map(_chunk, "webhook").items() if v}
+        else:
+            from src.domains.insight import public as _insight_public
+            bot_keys = set(_insight_public.repo_keys_with_nonempty_credential("bot") or [])
+            webhook_keys = set(_insight_public.repo_keys_with_nonempty_credential("webhook") or [])
     except Exception as e:  # noqa: BLE001 - rc 不可读时返回空，调用方回退为原 webhook 口径（勿误判全员缺凭据）
         log.warning(f"managed_repo_credential_states: read rc keys failed, "
                     f"falling back to legacy hosting state: {e}")
@@ -5591,8 +5694,8 @@ def get_user_repos(user_id: int | str, org_id: str = "") -> list[dict]:
     （需要同时返回未托管的仓库供用户托管到当前组织）。
     """
     from src.kernel.repo_key import from_repo_key
-    with db_lock:
-        c = _mg_db.cursor()
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         c.execute("SELECT repo_key, owner, name, description, role, is_admin, is_join, created_at FROM user_repos WHERE user_id=? ORDER BY repo_key", (user_id,))
         return [
             {"repo_key": r[0], "full_name": from_repo_key(r[0]), "owner": r[1], "name": r[2],
@@ -5647,8 +5750,8 @@ def get_user_repo_favorites(user_id: "int | str") -> dict:
 
     一次查询供列表批量标注 is_favorite/favorite_at，避免逐行 N+1。
     """
-    with db_lock:
-        c = _mg_db.cursor()
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         c.execute("SELECT repo_key, favorite_at FROM grape_t_user_repo_favorites WHERE user_id=?",
                   (user_id,))
         return {r[0]: (r[1] or "") for r in c.fetchall()}
@@ -5748,8 +5851,8 @@ def ensure_local_demo_repo(user_id: "str | int", repo_key: str, description: str
 
 def get_user_repos_synced_at(user_id: int | str) -> str:
     """返回用户仓库缓存的最近同步时间（synced_at），无缓存返回空串"""
-    with db_lock:
-        c = _mg_db.cursor()
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         c.execute("SELECT MAX(synced_at) FROM user_repos WHERE user_id=?", (user_id,))
         row = c.fetchone()
         return row[0] or "" if row else ""

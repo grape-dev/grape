@@ -8,13 +8,18 @@ from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import APIRouter, Depends, HTTPException
 from src.api.exception_handlers import INTERNAL_ERROR_MESSAGE
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field  
 
-from src.api.deps import get_user_token_for, require_no_session_token, require_org_admin
+from src.api.deps import (
+    get_user_token_for,
+    require_no_session_token,
+    require_no_session_token_or_admin,
+    require_org_admin,
+)
 from src.domains.mgmt.user.org_db import (
     create_org, get_org, get_org_by_slug, list_user_orgs, update_org, delete_org,
     get_org_members, add_org_member, update_member_role, transfer_owner_atomic, remove_org_member,
-    claim_org_provision_retry, get_member_role, is_org_member,
+    restore_personal_owner, claim_org_provision_retry, get_member_role, is_org_member,
     update_org_provision_fields,
 )
 from src.domains.mgmt.org_provision import (
@@ -39,6 +44,7 @@ class CreateOrgBody(BaseModel):
     name: str
     slug: str = ""
     description: str = ""
+    
     repo_provider: str = ""
     repo_owner: str = ""
     repo_name: str = ""
@@ -48,9 +54,11 @@ class CreateOrgBody(BaseModel):
 
 class UpdateOrgBody(BaseModel):
     name: str = ""
+    
     description: str | None = None
     clear_description: bool = False
     avatar_url: str = ""
+    
     max_members: int | None = None
     max_workers: int | None = None
     max_repos: int | None = None
@@ -147,6 +155,8 @@ def _normalize_repo_create_options(body: CreateOrgBody, user: dict) -> dict:
                 400, "VCS_TOKEN_MISSING",
                 f"当前账号未绑定 {provider} 平台凭据，无法在该平台创建组织仓库",
             )
+        
+        
         from src.domains.mgmt.user.repo_manager import probe_repo_create
 
         can_create, reason = probe_repo_create(
@@ -169,6 +179,8 @@ def _normalize_repo_create_options(body: CreateOrgBody, user: dict) -> dict:
 @router.get("", operation_id="orgs_list", summary="List organizations")
 def list_orgs(user: dict = Depends(require_no_session_token)):
     orgs = list_user_orgs(user["id"])
+    
+    
     caps = org_hub_capabilities_many(orgs)
     items = []
     for o in orgs:
@@ -185,6 +197,8 @@ def list_orgs(user: dict = Depends(require_no_session_token)):
             "max_repos": o.get("max_repos", 20),
             "provision_status": o.get("provision_status") or "none",
             "provision_error": o.get("provision_error") or "",
+            
+            
             "org_repo_key": o.get("org_repo_key") or "",
             "org_scene_id": o.get("org_scene_id") or "",
             **_repo_create_payload(o),
@@ -192,6 +206,11 @@ def list_orgs(user: dict = Depends(require_no_session_token)):
             "created_at": o.get("created_at", ""),
         })
     return items
+
+
+
+
+
 
 
 _NS_CACHE_TTL = 60.0
@@ -264,6 +283,9 @@ def _namespace_provider_entry(user: dict, provider: str) -> dict:
         return create_provider(provider).verify_token(token) or {}
 
     def _orgs() -> list:
+        
+        
+        
         from src.domains.mgmt.user.namespaces import list_org_namespaces
 
         return [ref.as_payload() for ref in list_org_namespaces(provider, token)]
@@ -280,6 +302,7 @@ def _namespace_provider_entry(user: dict, provider: str) -> dict:
         try:
             orgs = f_orgs.result() or []
         except Exception as org_exc:
+            
             orgs = []
             entry["org_error"] = str(org_exc)[:300]
 
@@ -292,6 +315,8 @@ def _namespace_provider_entry(user: dict, provider: str) -> dict:
         display = str(info.get("name") or info.get("nickname") or login)
         avatar = str(info.get("avatar_url") or info.get("avatar") or "")
         entry["account"] = {"login": login, "name": display, "avatar_url": avatar}
+        
+        
         refs = compose_namespaces(provider, entry["account"], orgs)
         entry["namespaces"] = [ref.as_payload() for ref in refs]
     except Exception as exc:
@@ -321,6 +346,10 @@ def list_org_repo_namespaces(user: dict = Depends(require_no_session_token)):
 def create_organization(body: CreateOrgBody, user: dict = Depends(require_no_session_token)):
     repo_options = _normalize_repo_create_options(body, user)
     slug = _ensure_slug(body.slug, body.name, user["id"])
+    
+    
+    
+    
     org = create_org(
         name=body.name, slug=slug, owner_id=user["id"],
         description=body.description,
@@ -384,6 +413,96 @@ def get_organization(org_id: str, user: dict = Depends(require_no_session_token)
     }
 
 
+def _is_platform_admin_user(user: dict) -> bool:
+    return (str(user.get("token_type") or "") == "admin"
+            or bool(user.get("is_platform_admin")))
+
+
+def _authorize_personal_owner_access(user: dict, owner_id: str) -> None:
+    if _is_platform_admin_user(user):
+        return
+    uid = str(user.get("id") or "")
+    if uid and owner_id and uid == str(owner_id):
+        return
+    raise HTTPException(status_code=403, detail={
+        "code": 403,
+        "error_code": "PERMISSION_DENIED",
+        "message": "Only the personal space owner or a platform administrator can access this",
+    })
+
+
+def _personal_owner_binding_active(org_id: str, owner_id: str) -> bool:
+    if not org_id or not owner_id:
+        return False
+    from src.api import authz_local
+
+    rows = authz_local.list_bindings(scope_ref=f"org:{org_id}", subject_ref=f"grape:{owner_id}")
+    return any(
+        str(r.get("bundle_code") or "") == "personal-owner"
+        and str(r.get("status") or "") == "active"
+        for r in rows
+    )
+
+
+def _personal_owner_status(org: dict) -> dict:
+    org_id = str(org.get("id") or "")
+    owner_id = str(org.get("owner_id") or "")
+    has_owner_role = bool(owner_id and get_member_role(owner_id, org_id) == "owner")
+    has_binding = _personal_owner_binding_active(org_id, owner_id)
+    return {
+        "org_id": org_id,
+        "is_personal": bool(org.get("is_personal")),
+        "owner_id": owner_id,
+        "has_owner_role": has_owner_role,
+        "has_personal_owner_binding": has_binding,
+        "needs_restore": not (has_owner_role and has_binding),
+    }
+
+
+@router.get("/{org_id}/personal-owner", operation_id="orgs_personal_owner_get",
+            summary="Get personal space owner status")
+def get_personal_owner_status(org_id: str, user: dict = Depends(require_no_session_token_or_admin)):
+    org = get_org(org_id)
+    if not org:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "Organization not found"})
+    if not org.get("is_personal"):
+        raise _error(400, "ORG_NOT_PERSONAL", "Only personal spaces have a personal owner")
+    owner_id = str(org.get("owner_id") or "")
+    _authorize_personal_owner_access(user, owner_id)
+    status = _personal_owner_status(org)
+    status["can_restore"] = bool(owner_id and status["needs_restore"])
+    return status
+
+
+@router.post("/{org_id}/personal-owner/restore", operation_id="orgs_personal_owner_restore",
+             summary="Restore personal space owner")
+@audited
+def restore_personal_owner_endpoint(org_id: str, user: dict = Depends(require_no_session_token_or_admin)):
+    org = get_org(org_id)
+    if not org:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "Organization not found"})
+    if not org.get("is_personal"):
+        raise _error(400, "ORG_NOT_PERSONAL", "Only personal spaces have a personal owner")
+    owner_id = str(org.get("owner_id") or "")
+    _authorize_personal_owner_access(user, owner_id)
+    if not owner_id:
+        raise _error(400, "PERSONAL_OWNER_MISSING", "Personal space owner is not configured")
+    before = _personal_owner_status(org)
+    restore_personal_owner(org_id, owner_id)
+    after = _personal_owner_status(org)
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("org_member_role_changed", user_id=owner_id, operator_id=str(user.get("id") or ""),
+                  detail={"org_id": org_id, "action": "restore_personal_owner",
+                          "operator_id": str(user.get("id") or ""),
+                          "restored": bool(before["needs_restore"])})
+    except Exception as exc:  
+        from src.kernel.config import log as _audit_log
+        _audit_log.warning(f"org personal owner restore audit failed: {exc}")
+    return {"ok": True, "restored": bool(before["needs_restore"]), **after,
+            "can_restore": bool(after["needs_restore"])}
+
+
 @router.get("/{org_id}/provision", operation_id="orgs_provision_get",
             summary="Get organization provisioning status")
 def get_org_provision(org_id: str, user: dict = Depends(require_no_session_token)):
@@ -431,6 +550,7 @@ def retry_org_provision(org_id: str, user: dict = Depends(require_no_session_tok
     if status in ("none", "failed"):
         claim_org_provision_retry(org_id)
     elif status == "ready":
+        
         update_org_provision_fields(
             org_id, provision_status="pending", provision_error="")
     start_provision(org_id)
@@ -504,8 +624,11 @@ def manual_bind_org_repo(org_id: str, body: ManualBindRepoBody,
 @audited
 def update_organization(org_id: str, body: UpdateOrgBody,
                         user: dict = Depends(require_no_session_token)):
+    
+    
     from src.api.deps import require_path_org_admin
     require_path_org_admin(user["id"], org_id)
+    
     from src.domains.mgmt.user.org_db import is_org_personal as _is_p
     if _is_p(org_id):
         body.max_members = None
@@ -517,6 +640,7 @@ def update_organization(org_id: str, body: UpdateOrgBody,
                     max_repos=body.max_repos,
                     clear_description=body.clear_description)
     if not ok:
+        
         raise HTTPException(status_code=404, detail={"code": 404, "message": "Organization not found"})
     return {"ok": True}
 
@@ -524,10 +648,13 @@ def update_organization(org_id: str, body: UpdateOrgBody,
 @router.delete("/{org_id}", operation_id="orgs_delete", summary="Delete organization")
 @audited
 def delete_organization(org_id: str, user: dict = Depends(require_no_session_token)):
+    
     from src.api.deps import require_path_org_admin
     role = require_path_org_admin(user["id"], org_id)
     if role != "owner":
         raise HTTPException(status_code=403, detail={"code": 403, "message": "Only the owner can delete the organization"})
+    
+    
     org = get_org(org_id)
     if org is None:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "Organization not found"})
@@ -549,6 +676,7 @@ def delete_organization(org_id: str, user: dict = Depends(require_no_session_tok
 
 @router.get("/search/users", operation_id="orgs_search_users", summary="Search users")
 def search_users(q: str = "", user: dict = Depends(require_no_session_token)):
+    
     from src.kernel.session_manager import db as _db, db_lock as _dbl
     if not q or len(q) < 1:
         return []
@@ -624,8 +752,9 @@ def _grant_additional_roles(org_id: str, user_id: str, codes: list[str], granted
     except Exception:
         for code in granted:
             try:
-                facade.revoke(subject=ref, bundle=code, scope=f"org:{org_id}", org_id=org_id)
-            except Exception:
+                facade.revoke(subject=ref, bundle=code, scope=f"org:{org_id}", org_id=org_id,
+                              **facade.operator_identity(granted_by, "rollback:org_invite"))
+            except Exception:  
                 pass
         raise
     return granted
@@ -634,13 +763,17 @@ def _grant_additional_roles(org_id: str, user_id: str, codes: list[str], granted
 @router.post("/{org_id}/members", operation_id="orgs_members_add", summary="Add organization member")
 @audited
 def add_member(org_id: str, body: AddMemberBody, user: dict = Depends(require_no_session_token)):
+    
     from src.api.deps import require_path_org_admin
     require_path_org_admin(user["id"], org_id)
+    
     from src.domains.mgmt.user.org_db import is_org_personal as _is_p
     if _is_p(org_id):
         raise HTTPException(status_code=400, detail={"code": 400, "message": "Personal workspaces do not support adding members; create a team organization for collaboration"})
+    
     target_uid = body.user_id
     if not target_uid and body.username:
+        
         from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_username
         target = get_grape_account_by_username(body.username.strip())
         if not target:
@@ -648,6 +781,7 @@ def add_member(org_id: str, body: AddMemberBody, user: dict = Depends(require_no
         target_uid = target["id"]
     if not target_uid:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "Provide username or user_id"})
+    
     from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
     if not get_grape_account_by_id(target_uid):
         raise HTTPException(status_code=404, detail={"code": 404, "message": "User not found"})
@@ -661,14 +795,14 @@ def add_member(org_id: str, body: AddMemberBody, user: dict = Depends(require_no
     except HTTPException:
         remove_org_member(org_id, target_uid)
         raise
-    except Exception as exc:
+    except Exception as exc:  
         remove_org_member(org_id, target_uid)
         raise _error(503, "AUTHZ_UNAVAILABLE", str(exc)[:200]) from exc
     try:
         from src.domains.mgmt.auth.audit import log_audit
         log_audit("org_member_role_changed", user_id=str(target_uid), operator_id=str(user.get("id") or ""),
                   detail={"org_id": org_id, "action": "add", "role": role, "additional_roles": granted})
-    except Exception as exc:
+    except Exception as exc:  
         from src.kernel.config import log as _audit_log
         _audit_log.warning(f"org member add audit failed: {exc}")
     return {
@@ -685,19 +819,27 @@ def add_member(org_id: str, body: AddMemberBody, user: dict = Depends(require_no
 @audited
 def update_member(org_id: str, user_id: str, body: UpdateMemberBody,
                   user: dict = Depends(require_no_session_token)):
+    
     from src.api.deps import require_path_org_admin
     role = require_path_org_admin(user["id"], org_id)
     if role != "owner":
         raise HTTPException(status_code=403, detail={"code": 403, "message": "Only the owner can change member roles"})
     new_role = _validate_main_member_role(body.role)
-    ok = update_member_role(org_id, user_id, new_role)
+    if get_member_role(user_id, org_id) == "owner":
+        raise _error(400, "OWNER_ROLE_IMMUTABLE", "Organization owner role cannot be changed; transfer ownership instead")
+    try:
+        ok = update_member_role(org_id, user_id, new_role)
+    except ValueError as exc:
+        if str(exc) == "OWNER_ROLE_IMMUTABLE":
+            raise _error(400, "OWNER_ROLE_IMMUTABLE", "Organization owner role cannot be changed; transfer ownership instead")
+        raise
     if not ok:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "Member not found"})
     try:
         from src.domains.mgmt.auth.audit import log_audit
         log_audit("org_member_role_changed", user_id=str(user_id), operator_id=str(user.get("id") or ""),
                   detail={"org_id": org_id, "action": "update", "role": new_role})
-    except Exception as exc:
+    except Exception as exc:  
         from src.kernel.config import log as _audit_log
         _audit_log.warning(f"org member update audit failed: {exc}")
     return {"ok": True}
@@ -713,6 +855,9 @@ def transfer_owner(org_id: str, body: TransferOwnerBody,
             "code": 403, "error_code": "PERMISSION_DENIED",
             "message": "Only the current owner can transfer ownership",
         })
+    from src.domains.mgmt.user.org_db import is_org_personal as _is_p
+    if _is_p(org_id):
+        raise _error(400, "PERSONAL_OWNER_PROTECTED", "Personal space ownership cannot be transferred")
     target = str(body.user_id or "").strip()
     if not target or target == str(user["id"]):
         raise HTTPException(status_code=400, detail={
@@ -746,7 +891,7 @@ def transfer_owner(org_id: str, body: TransferOwnerBody,
         log_audit("org_member_role_changed", user_id=str(target), operator_id=str(user.get("id") or ""),
                   detail={"org_id": org_id, "action": "transfer_owner", "from": str(user.get("id") or ""),
                           "target": target})
-    except Exception as exc:
+    except Exception as exc:  
         from src.kernel.config import log as _audit_log
         _audit_log.warning(f"org transfer owner audit failed: {exc}")
     return {"ok": True}
@@ -755,8 +900,13 @@ def transfer_owner(org_id: str, body: TransferOwnerBody,
 @router.delete("/{org_id}/members/{user_id}", operation_id="orgs_members_remove", summary="Remove organization member")
 @audited
 def remove_member(org_id: str, user_id: str, user: dict = Depends(require_no_session_token)):
+    
     from src.api.deps import require_path_org_admin
     require_path_org_admin(user["id"], org_id)
+    if get_member_role(user_id, org_id) == "owner":
+        from src.domains.mgmt.user.org_db import is_org_personal as _is_p
+        if _is_p(org_id):
+            raise _error(400, "PERSONAL_OWNER_PROTECTED", "Personal space owner cannot be removed")
     ok = remove_org_member(org_id, user_id)
     if not ok:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "Member not found or owner cannot be removed"})
@@ -764,7 +914,7 @@ def remove_member(org_id: str, user_id: str, user: dict = Depends(require_no_ses
         from src.domains.mgmt.auth.audit import log_audit
         log_audit("org_member_role_changed", user_id=str(user_id), operator_id=str(user.get("id") or ""),
                   detail={"org_id": org_id, "action": "remove"})
-    except Exception as exc:
+    except Exception as exc:  
         from src.kernel.config import log as _audit_log
         _audit_log.warning(f"org member remove audit failed: {exc}")
     return {"ok": True}
@@ -777,6 +927,9 @@ def leave_org(org_id: str, user: dict = Depends(require_no_session_token)):
     if not role:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "Not a member of this organization"})
     if role == "owner":
+        from src.domains.mgmt.user.org_db import is_org_personal as _is_p
+        if _is_p(org_id):
+            raise _error(400, "PERSONAL_OWNER_PROTECTED", "Personal space owner cannot leave the organization")
         raise HTTPException(status_code=400, detail={"code": 400, "message": "Owner cannot leave the organization; transfer ownership first"})
     ok = remove_org_member(org_id, user["id"])
     if ok:
@@ -784,10 +937,11 @@ def leave_org(org_id: str, user: dict = Depends(require_no_session_token)):
             from src.domains.mgmt.auth.audit import log_audit
             log_audit("org_member_role_changed", user_id=str(user["id"]), operator_id=str(user["id"]),
                       detail={"org_id": org_id, "action": "leave"})
-        except Exception as exc:
+        except Exception as exc:  
             from src.kernel.config import log as _audit_log
             _audit_log.warning(f"org leave audit failed: {exc}")
     return {"ok": ok}
+
 
 
 
@@ -803,8 +957,9 @@ class PutOVCredentialBody(BaseModel):
                         "明文经统一凭据库（vault）入库——全系统唯一持明文处，不落明文文件；"
                         "格子行只存 vault 句柄。重置同格时 vault ref 稳定（句柄引用不失效）。")
 @audited
-def put_ov_credential(org_id: str, user_id: str, body: PutOVCredentialBody,
+def put_ov_credential(org_id: str, user_id: str, body: PutOVCredentialBody,  
                       user: dict = Depends(require_no_session_token)):
+    
     from src.api.deps import require_path_org_admin
     require_path_org_admin(user["id"], org_id)
     if not is_org_member(user_id, org_id):
@@ -823,7 +978,7 @@ def put_ov_credential(org_id: str, user_id: str, body: PutOVCredentialBody,
             summary="List organization OV credential cells (masked)",
             description="列出本组织全部 OV 凭据格子（user_id×org）。只回存在性/base_url/时间戳等"
                         "元数据，凭据明文与 vault 句柄永不返回。仅组织管理员可见。")
-def list_ov_credentials(org_id: str, user: dict = Depends(require_no_session_token)):
+def list_ov_credentials(org_id: str, user: dict = Depends(require_no_session_token)):  
     from src.api.deps import require_path_org_admin
     require_path_org_admin(user["id"], org_id)
     from src.domains.mgmt.auth.credential_cell import list_cells
@@ -836,7 +991,7 @@ def list_ov_credentials(org_id: str, user: dict = Depends(require_no_session_tok
                description="吊销一格（user_id×org）：格子行与 vault 明文行同事务删除；执行期兑换"
                            "（exec 端点）每次实时解析、无缓存副本——吊销即刻生效、不可复活。")
 @audited
-def delete_ov_credential(org_id: str, user_id: str,
+def delete_ov_credential(org_id: str, user_id: str,  
                          user: dict = Depends(require_no_session_token)):
     from src.api.deps import require_path_org_admin
     require_path_org_admin(user["id"], org_id)

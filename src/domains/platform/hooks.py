@@ -86,6 +86,14 @@ def _kick_user_projects_refresh(user_id: str) -> None:
         _do()
 
 
+def _kick_vcs_role_backfill(user_id: str, trigger: str) -> None:
+    try:
+        from src.domains.authz.vcs_role_sync import enqueue_user_candidates
+        enqueue_user_candidates(str(user_id), trigger=trigger)
+    except Exception as e:
+        log.warning("vcs role backfill enqueue failed (不影响主流程): %s", e)
+
+
 def on_oauth_login(user_id: str, oauth_provider: str) -> None:
 
     def _do():
@@ -98,6 +106,7 @@ def on_oauth_login(user_id: str, oauth_provider: str) -> None:
 
     _run(f"on_oauth_login({user_id},{oauth_provider})", _do)
     _kick_user_projects_refresh(user_id)
+    _kick_vcs_role_backfill(user_id, "oauth-login")
 
 
 def on_oauth_unbound(user_id: str, oauth_provider: str) -> None:

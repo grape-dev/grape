@@ -207,7 +207,8 @@ def _audit_guard_blocked(reason_code: str, message: str,
                          exception_type: str = "", *, stage: str = "",
                          repo_key: str = "", head_branch: str = "",
                          allow_result: str = ALLOW_RESULT_BLOCKED,
-                         missing_tables: list[str] | None = None) -> None:
+                         missing_tables: list[str] | None = None,
+                         extra: dict | None = None) -> None:
     detail = {
         "event": BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT,
         "source": "pre_push_branch_guard",
@@ -222,6 +223,10 @@ def _audit_guard_blocked(reason_code: str, message: str,
     }
     if missing_tables:
         detail["missing_tables"] = list(missing_tables)
+    for key in ("lock_store_path", "readonly_reason", "repair_action",
+                "fallback_path", "lock_store_backend"):
+        if (extra or {}).get(key) is not None:
+            detail[key] = extra.get(key)
     _audit_fail_open(detail)
     try:
         log.warning("branch guard blocked " +
@@ -633,8 +638,28 @@ def _lease_holder(task_id: str) -> str | None:
     return f"{task_id}:{_lock._holder}"
 
 
-def _lock_store_readonly_fields(message: str, exception_type: str = "") -> dict:
+def _lock_store_diagnostics(exc: Exception | None = None, reason: str = "",
+                            exception_type: str = "") -> dict:
+    module = _lock_store_module()
+    if module is None:
+        return {}
+    fn = getattr(module, "diagnostics", None)
+    if not callable(fn):
+        return {}
+    try:
+        return fn(exc, reason=reason, exception_type=exception_type)
+    except Exception as e:
+        _safe_debug(f"branch guard lock_store diagnostics failed: "
+                    f"{e.__class__.__name__}: {e}")
+        return {}
+
+
+def _lock_store_readonly_fields(message: str, exception_type: str = "",
+                                diagnostics: dict | None = None) -> dict:
     info = _lock_store_degraded_state()
+    diag = diagnostics or _lock_store_diagnostics(
+        reason=info.get("reason", ""),
+        exception_type=exception_type or info.get("exception_type", ""))
     return {
         "ok": False,
         "allowed": False,
@@ -644,6 +669,11 @@ def _lock_store_readonly_fields(message: str, exception_type: str = "") -> dict:
         "fault_class": FAULT_CLASS_INFRA,
         "exception_type": exception_type or info.get("exception_type", ""),
         "message": f"[DEGRADED][{REASON_CODE_LOCK_STORE_READONLY}] " + message,
+        "lock_store_path": diag.get("lock_store_path", ""),
+        "lock_store_backend": diag.get("backend", ""),
+        "readonly_reason": diag.get("readonly_reason", ""),
+        "repair_action": diag.get("repair_action", ""),
+        "fallback_path": diag.get("fallback_path") or info.get("path", ""),
     }
 
 
@@ -662,7 +692,8 @@ def _readonly_degraded_lease(repo_key: str, head_branch: str, key: str,
                     "租约/漂移校验失效）；" + _lock_store_readonly_hint()))
     _audit_guard_blocked(REASON_CODE_LOCK_STORE_READONLY, fields["message"],
                          fields.get("exception_type", ""), stage="acquire",
-                         repo_key=repo_key, head_branch=head_branch)
+                         repo_key=repo_key, head_branch=head_branch,
+                         extra=fields)
     return {
         "lock_key": key, "holder": holder,
         **fields,
@@ -813,7 +844,8 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
                     "expected_remote_sha": expected_remote_sha or ""})
         _audit_guard_blocked(REASON_CODE_LOCK_STORE_READONLY, res["message"],
                              res.get("exception_type", ""), stage="acquire",
-                             repo_key=repo_key, head_branch=head_branch)
+                             repo_key=repo_key, head_branch=head_branch,
+                             extra=res)
         return res
     try:
         state = load_lease_state(repo_key, head_branch)
@@ -836,9 +868,12 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
                     "port": _unverified_port_name(e)})
         if _tables:
             res["missing_tables"] = _tables
+        if e.reason_code == REASON_CODE_LOCK_STORE_READONLY:
+            res.update(_lock_store_readonly_fields(
+                res["message"], e.exception_type))
         _audit_guard_blocked(e.reason_code, str(e), e.exception_type, stage="acquire",
                              repo_key=repo_key, head_branch=head_branch,
-                             missing_tables=_tables or None)
+                             missing_tables=_tables or None, extra=res)
         return res
     return {"ok": True, "lock_key": key, "holder": holder or _lock._holder,
             "expected_remote_sha": state.get("expected_remote_sha", "")}
@@ -2300,19 +2335,30 @@ def _fail_closed(reason: str, user_hint: str,
                  *, reason_code: str = "", exc: Exception | None = None,
                  exception_type: str = "", stage: str = "",
                  missing_tables: list[str] | None = None,
-                 port_name: str = "") -> dict:
+                 port_name: str = "",
+                 diagnostics: dict | None = None) -> dict:
+    resolved_code = reason_code or _reason_code_for_exception(exc)
     alert = {
         "event": BRANCH_GUARD_FAIL_OPEN_AUDIT_EVENT,
         "source": "pre_push_branch_guard",
         "repo_key": _current_guard_repo,
         "head_branch": _current_guard_branch,
-        "reason_code": reason_code or _reason_code_for_exception(exc),
+        "reason_code": resolved_code,
         "exception_type": (exc.__class__.__name__ if exc is not None
                            else str(exception_type or "")),
         "error_message": _redact_fail_open(reason),
         "fail_open": False,
         "allow_result": ALLOW_RESULT_BLOCKED,
     }
+    if resolved_code == REASON_CODE_LOCK_STORE_READONLY:
+        diag = diagnostics or _lock_store_diagnostics(
+            exc, exception_type=alert["exception_type"])
+        if diag:
+            alert["lock_store_path"] = diag.get("lock_store_path", "")
+            alert["lock_store_backend"] = diag.get("backend", "")
+            alert["readonly_reason"] = diag.get("readonly_reason", "")
+            alert["repair_action"] = diag.get("repair_action", "")
+            alert["fallback_path"] = diag.get("fallback_path", "")
     if stage:
         alert["stage"] = stage
     repair_hint = HOOK_DEGRADED_REPAIR_HINT
@@ -2337,7 +2383,15 @@ def _fail_closed(reason: str, user_hint: str,
     sys.stderr.write(
         f"\n[branch-guard] BLOCKED {user_hint}"
         f"；reason_code={alert['reason_code']}{exc_field}{tables_field} [{structured}]\n")
-    sys.stderr.write(f"[branch-guard] 修复指引: {repair_hint}\n")
+    if alert.get("lock_store_path") or alert.get("readonly_reason"):
+        sys.stderr.write(
+            f"[branch-guard] 锁库诊断: lock_store_path={alert.get('lock_store_path') or '-'} "
+            f"readonly_reason={alert.get('readonly_reason') or '-'} "
+            f"exception_type={alert.get('exception_type') or '-'}\n")
+    if alert.get("repair_action"):
+        sys.stderr.write(f"[branch-guard] 修复指引: {alert['repair_action']}\n")
+    else:
+        sys.stderr.write(f"[branch-guard] 修复指引: {repair_hint}\n")
     try:
         log.warning(f"branch guard blocked "
                     f"{json.dumps(alert, ensure_ascii=False, sort_keys=True)}"
@@ -2416,20 +2470,39 @@ def _audit_fail_open(alert: dict) -> None:
                     f"{e.__class__.__name__}: {e}")
 
 
+def _lease_lock_store_diagnostics(lease: dict) -> dict:
+    return {
+        "code": lease.get("reason_code", ""),
+        "lock_store_path": lease.get("lock_store_path", ""),
+        "backend": lease.get("lock_store_backend", ""),
+        "readonly_reason": lease.get("readonly_reason", ""),
+        "exception_type": lease.get("exception_type", ""),
+        "repair_action": lease.get("repair_action", ""),
+        "fallback_path": lease.get("fallback_path", ""),
+    }
+
+
 def _emit_lock_store_degraded_alert(repo_key: str, head_branch: str,
                                     reason: str = "",
-                                    exception_type: str = "") -> None:
+                                    exception_type: str = "",
+                                    diagnostics: dict | None = None) -> None:
     global _lock_store_alert_emitted
     if _lock_store_alert_emitted:
         return
     _lock_store_alert_emitted = True
+    if diagnostics is None:
+        diag = _lock_store_diagnostics(reason=reason,
+                                       exception_type=exception_type)
+    else:
+        diag = diagnostics
     _fail_closed(
         f"branch guard lock store readonly {repo_key}:{head_branch or '-'}: {reason}",
         "[DEGRADED] 分支守卫锁库只读，推送已阻断"
         f"（reason_code={REASON_CODE_LOCK_STORE_READONLY}；"
         "跨 worker 互斥退化为本机互斥，不自动升回主库）",
         reason_code=REASON_CODE_LOCK_STORE_READONLY,
-        exception_type=exception_type, stage="lock_store_readonly")
+        exception_type=exception_type, stage="lock_store_readonly",
+        diagnostics=diag)
 
 
 def _hook_not_upgraded(repo_key: str, wt_dir: str, reason: str) -> None:
@@ -2997,7 +3070,8 @@ def _hook_main(argv: list | None = None) -> int:
             if lease.get("reason_code") == REASON_CODE_LOCK_STORE_READONLY:
                 _emit_lock_store_degraded_alert(
                     repo_key, pushed, lease.get("reason", ""),
-                    lease.get("exception_type", ""))
+                    lease.get("exception_type", ""),
+                    diagnostics=_lease_lock_store_diagnostics(lease))
                 _set_guard_status(STATUS_BLOCKED, REASON_CODE_LOCK_STORE_READONLY)
                 return 1
             if not lease.get("ok"):

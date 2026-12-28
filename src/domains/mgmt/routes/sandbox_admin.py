@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 from typing import Optional
 
-from src.api.deps import require_no_session_token_or_admin
+from src.api.deps import TOKEN_TYPE_ADMIN, require_no_session_token_or_admin
 from src.kernel.config import log
 
 router = APIRouter(prefix="/admin/sandbox", tags=["sandbox-admin"])
@@ -14,7 +14,8 @@ router = APIRouter(prefix="/admin/sandbox", tags=["sandbox-admin"])
 
 def _require_admin(user: dict):
     from src.domains.mgmt.auth.platform_admin import is_platform_admin_user
-    if is_platform_admin_user(user):
+    if (is_platform_admin_user(user)
+            or str(user.get("token_type") or "") == TOKEN_TYPE_ADMIN):
         return
     raise HTTPException(status_code=403, detail={"code": 403, "message": "admin only"})
 

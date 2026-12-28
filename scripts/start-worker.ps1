@@ -35,6 +35,7 @@ Set-Location $WorkerDir
 if (Test-Path Env:PYTHONPATH) { Remove-Item Env:PYTHONPATH }
 # Issue #4479：清空外部继承的 PYTHONHOME，避免 venv 解释器加载异版本标准库（SRE module mismatch）。
 if (Test-Path Env:PYTHONHOME) { Remove-Item Env:PYTHONHOME }
+if (Test-Path Env:JWT_SECRET) { Remove-Item Env:JWT_SECRET }
 
 $envPath = $env:PATH
 $localBin = Join-Path $HOME ".local\bin"
@@ -67,6 +68,7 @@ if (Test-Path $envFile) {
         }
     }
 }
+if (Test-Path Env:JWT_SECRET) { Remove-Item Env:JWT_SECRET }
 
 # ===== 单实例守卫：按安装目录隔离 =====
 # 开机计划任务（S4U 会话）与人工登录可能在不同 Windows 会话，必须共用安装目录内的锁文件；

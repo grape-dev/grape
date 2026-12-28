@@ -65,9 +65,13 @@
   "col_grant_scope": "授权范围",
   "col_created": "创建时间",
   "unnamed": "未命名",
-  "ungranted": "未授权",
+  "ungranted": "尚未授权",
   "view": "查看",
+  "go_grant": "去授权",
   "grant_apikey": "授权 API Key",
+  "editing_key": "当前编辑 Key：{name}",
+  "key_detail": "授权详情",
+  "loading": "加载中…",
   "organization": "组织",
   "scope_short": "范围",
   "org_level": "组织级",
@@ -110,5 +114,12 @@
   "personal_space_title": "个人空间权限",
   "personal_space_owner_hint": "你是该空间所有者，拥有空间管理 + 全部仓库只读基线；写权限按 VCS 角色分层授予。",
   "personal_space_no_repos": "暂无托管仓库",
-  "scope_permissions_tip": "查看该范围的权限"
+  "scope_permissions_tip": "查看该范围的权限",
+  "capability_not_owned": "当前用户不具备该权限",
+  "capability_check_failed": "无法核验该权限，请稍后重试",
+  "capability_checking": "正在核验权限…",
+    "personal_space_readonly_hint": "个人空间的成员与角色为只读展示，不可移除所有者或清空角色。",
+  "personal_owner_missing_hint": "个人空间的人类所有者权限已缺失，可在此恢复。",
+  "restore_personal_owner": "恢复所有者权限",
+  "personal_owner_restored": "个人空间所有者权限已恢复"
 }

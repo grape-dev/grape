@@ -232,28 +232,23 @@ def distributed_locks_table_missing(is_missing_schema, debug=None) -> bool:
 
 
 def distributed_locks_store_readonly(is_readonly, is_degraded, debug=None) -> bool:
-    key, holder = _unique_probe_identity("branch-guard-dep-probe-ro")
     try:
-        probe_lock = importlib.import_module("src.kernel.lock")
-        acquired = probe_lock.acquire_lock(key, **_lock_probe_call_kwargs(holder))
+        from src.domains.runtime import lock_store
+        result = lock_store.probe_writable(debug=debug)
     except Exception as e:
         _debug(debug,
-               f"branch guard readonly probe acquire failed key={key} "
+               f"branch guard readonly probe failed "
                f"({e.__class__.__name__}: {e})")
-        return bool(is_readonly(e) or is_degraded())
-    if not acquired:
-        _debug(debug,
-               f"branch guard readonly probe rejected key={key} "
-               f"holder={holder} (lock busy or unavailable)")
-        return False
-    try:
-        probe_lock.release_lock(key, holder=holder)
-    except Exception as e:
-        _debug(debug,
-               f"branch guard readonly probe release failed key={key} "
-               f"({e.__class__.__name__}: {e})")
-        return bool(is_readonly(e) or is_degraded())
-    return False
+        try:
+            readonly = bool(callable(is_readonly) and is_readonly(e))
+        except Exception:
+            readonly = False
+        try:
+            degraded = bool(callable(is_degraded) and is_degraded())
+        except Exception:
+            degraded = False
+        return bool(readonly or degraded)
+    return bool(result.get("readonly"))
 
 
 def guard_port_binding_status(debug=None) -> dict:
