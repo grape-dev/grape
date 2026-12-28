@@ -17124,6 +17124,7 @@
           "plugin-market"
         ],
         "summary": "Validate Plugin",
+        "description": "上架前 manifest 门禁：schema 结构校验；probe=true 时附带免凭据命令探测。\n\n直接复用校验器公开入口 validate_manifest（探测 exec 白名单强制），\n路由层不自行拼装报告/反 import 校验器私有件。",
         "operationId": "plugin_market_validate",
         "requestBody": {
           "content": {
@@ -17175,6 +17176,7 @@
           "plugin-market"
         ],
         "summary": "Validate Plugin Package",
+        "description": "上传门禁：插件包 zip 解包后做 schema + 禁二进制（+ 可选探测）。\n\n同步 def 路由（FastAPI 自动进线程池）：zip 校验/解压/子进程探测均为阻塞\n操作，不占用事件循环；上传流分块读取，累计超限立即 413，不全量缓冲。\nprobe 缺省 False（仅静态校验）；probe=true 需管理员身份。",
         "operationId": "plugin_market_validate_package",
         "requestBody": {
           "content": {
@@ -30471,7 +30473,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "title": "Role"
+              "title": "View"
             }
           },
           {
@@ -30551,6 +30553,7 @@
           "context"
         ],
         "summary": "Search readable context artifacts",
+        "description": "Returns readable active artifacts at the version, ordered by unit_key and view. Omit q to list every readable artifact (bounded by limit and max_search_limit). q matches a unit_key prefix first, then ranked content terms; q=<unit_key> returns all views of that unit.",
         "operationId": "context_search",
         "parameters": [
           {
@@ -30651,8 +30654,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual",
-        "description": "Returns readable active artifacts at the version, ordered by unit_key and view. Omit q to list every readable artifact (bounded by limit and max_search_limit). q matches a unit_key prefix first, then ranked content terms; q=<unit_key> returns all views of that unit."
+        "x-token-scope": "dual"
       }
     },
     "/api/context/assemble": {
@@ -30661,6 +30663,7 @@
           "context"
         ],
         "summary": "Assemble bounded readable context artifacts",
+        "description": "Returns up to budget readable active artifacts in search order; no ranking and no synthesis.",
         "operationId": "context_assemble",
         "parameters": [
           {
@@ -30751,8 +30754,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual",
-        "description": "Returns up to budget readable active artifacts in search order; no ranking and no synthesis."
+        "x-token-scope": "dual"
       }
     },
     "/api/context/navigate": {
@@ -30895,7 +30897,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "title": "Role"
+              "title": "View"
             }
           },
           {
@@ -31001,7 +31003,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "title": "Role"
+              "title": "View"
             }
           },
           {
@@ -53531,8 +53533,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "0599618e85",
-  "x-generated-at": "2026-12-28T02:08:49.619644+00:00",
-  "change_reason": "sync origin/dev faa4ad7786: keep require_admin ops in public contract (restore visibility) and add dev-ch orgs personal-owner / repos vcs-role refresh endpoints",
-  "updated_at": "2026-12-28T02:09:07.395250+00:00"
+  "x-source-commit": "a8bf662473",
+  "x-generated-at": "2026-12-28T07:07:52.582559+00:00",
+  "change_reason": "sync dev-ch with origin/dev 29a0019033; merge contract artifacts",
+  "updated_at": "2026-12-28T07:08:11.564433+00:00"
 }

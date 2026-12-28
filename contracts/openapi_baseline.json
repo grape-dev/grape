@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "sync origin/dev faa4ad7786: keep require_admin ops in public contract (restore visibility) and add dev-ch orgs personal-owner / repos vcs-role refresh endpoints",
-  "source_commit": "0599618e85"
+  "change_reason": "sync dev-ch with origin/dev 29a0019033; merge contract artifacts",
+  "source_commit": "a8bf662473"
 }
