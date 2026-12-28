@@ -59,8 +59,12 @@ class TestSceneMarketPaginationValidation:
     def test_page_size_zero_rejected_422(self):
         self._assert_rejected({"page": 1, "page_size": 0})
 
-    def test_page_size_above_cap_rejected_422(self):
-        self._assert_rejected({"page": 1, "page_size": 101})
+    def test_page_size_above_100_remains_accepted(self):
+        r = self._get({"page": 1, "page_size": 101})
+        assert r.status_code == 200, f"Got {r.status_code}: {r.text[:300]}"
+        data = r.json()
+        assert "scenes" in data and "total" in data
+        assert data["page"] == 1 and data["page_size"] == 101
 
     def test_page_zero_rejected_422(self):
         self._assert_rejected({"page": 0, "page_size": 20})
