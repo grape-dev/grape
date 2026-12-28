@@ -120,6 +120,48 @@ def invalidate_scene_cache(scene_id: str = "", repo_key: str = ""):
         _invalidate_runtime_scene_cache(scene_id, repo_key)
     except Exception as exc:
         log.warning("invalidate runtime scene_cache failed: %s", exc)
+    try:
+        from src.domains.mgmt.plugins.read_cache import invalidate_plugin_usage_cache
+        invalidate_plugin_usage_cache()
+    except Exception as exc:
+        log.warning(
+            "invalidate plugin usage cache failed: %s",
+            exc,
+            extra={
+                "event": "ttl_cache_invalidate_failed",
+                "cache": "plugin-usage",
+                "error_type": type(exc).__name__,
+                "error": str(exc)[:200],
+            },
+        )
+    try:
+        from src.domains.mgmt.user.db import invalidate_skill_scene_caches
+        invalidate_skill_scene_caches()
+    except Exception as exc:
+        log.warning(
+            "invalidate skill scene stats cache failed: %s",
+            exc,
+            extra={
+                "event": "ttl_cache_invalidate_failed",
+                "cache": "skill-scene-stats",
+                "error_type": type(exc).__name__,
+                "error": str(exc)[:200],
+            },
+        )
+    try:
+        from src.domains.mgmt.routes.skills import invalidate_skill_read_caches
+        invalidate_skill_read_caches()
+    except Exception as exc:
+        log.warning(
+            "invalidate skill read caches failed: %s",
+            exc,
+            extra={
+                "event": "ttl_cache_invalidate_failed",
+                "cache": "skills-featured,skill-agent-stats",
+                "error_type": type(exc).__name__,
+                "error": str(exc)[:200],
+            },
+        )
 
 
 def _db():
@@ -439,8 +481,7 @@ def _query_scene_by_id(scene_id: str, repo_key: str = "") -> Optional[dict]:
                 _pr_sub = 0
                 _linked_repos = []
                 _advanced_options: dict = {}
-                _naming: dict = {}
-                _col_idx = 5
+                _col_idx = 5  # after onboarding (index 4)
                 if _has_dn:
                     _col_idx += 1
                 if _has_st and len(row) > _col_idx:

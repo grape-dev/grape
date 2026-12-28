@@ -9,6 +9,14 @@ from src.domains.contracts.registry_files import (
     CONTRACTS_REQUIRED_FILES,
     REQUIRED_RELEASED_GLOB,
 )
+from scripts.check_shell_inline_handlers import collect_missing as _collect_inline_missing
+
+
+def collect_inline_handler_missing(root=ROOT):
+    """出包断言入口：返回壳页 onclick app.* 与 app.js 导出表的缺失符号清单。"""
+    return _collect_inline_missing(root)
+
+
 OUT_DIR = os.environ.get(
     "GRAPE_RELEASE_OUT_DIR",
     os.path.abspath(os.path.join(ROOT, os.pardir, "grape-release-out")),

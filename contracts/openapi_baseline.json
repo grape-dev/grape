@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 549,
-  "min_endpoint_count": 494,
+  "endpoint_count": 553,
+  "min_endpoint_count": 497,
   "groups": [
     "a2a",
     "agents",
@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "absorb dev round 11: merge origin/dev into feat/weekly-mys-1221d-to-dev",
-  "source_commit": "fcc124f989"
+  "change_reason": "Issue #7521/#7692/#7665: regenerate from current tree after a2a dispatch fix, issue backfill, pr rework bypass, and patrol group restoration",
+  "source_commit": "87509d22c4"
 }

@@ -980,10 +980,7 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
                        sandbox_id=None, engines=None,
                        termination_signal: str = "", termination_source: str = "",
                        worker_context=None, recoverable=None,
-                       root_cause: str = "",
-                       work_branch_source=None, work_branch_declared=None,
-                       work_branch_injected=None, event_type=None,
-                       backend=None) -> dict:
+                       root_cause: str = "", worktree_archive=None) -> dict:
     """构造结构化失败原因；字段统一截断，便于落库与前端分字段展示。
 
     Issue #4887：message 若带 PortNotBound / ModuleNotFoundError 特征，自动补齐
@@ -1124,51 +1121,10 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
     _rc = _normalize_root_cause(root_cause)
     if _rc:
         info["root_cause"] = _rc
-    for _wb_key, _wb_val in (("work_branch_source", work_branch_source),
-                             ("work_branch_declared", work_branch_declared),
-                             ("work_branch_injected", work_branch_injected),
-                             ("event_type", event_type),
-                             ("backend", backend)):
-        if _wb_val is None:
-            continue
-        info[_wb_key] = _clip(_wb_val, MAX_ACTOR)
-    return info
-
-
-def _normalize_timeout_snapshot(raw) -> dict:
-    if not isinstance(raw, dict):
-        return {}
-    out = {}
-    _lep = _clip(raw.get("last_effective_progress_at"), MAX_ACTOR)
-    if _lep:
-        out["last_effective_progress_at"] = _lep
-    _nodes_raw = raw.get("completed_nodes")
-    if isinstance(_nodes_raw, list):
-        _nodes = []
-        for _node in _nodes_raw[:MAX_ENGINES]:
-            _n = _clip(_node, MAX_ACTOR)
-            if _n and _n not in _nodes:
-                _nodes.append(_n)
-        out["completed_nodes"] = _nodes
-    for _key in _TIMEOUT_SNAPSHOT_NUMERIC_KEYS:
-        _val = raw.get(_key)
-        if _val is None:
-            continue
-        try:
-            _num = int(float(_val))
-        except (TypeError, ValueError):
-            continue
-        if _num >= 0:
-            out[_key] = _num
-    return out
-
-
-def merge_timeout_snapshot(info: dict, raw) -> dict:
-    if not isinstance(info, dict):
-        return info
-    _snapshot = _normalize_timeout_snapshot(raw)
-    if _snapshot:
-        info.update(_snapshot)
+    # Issue #7091：交付物归档取证（归档路径/快照标识或工作区仍保留），供恢复与审计。
+    _wa = _sanitize_worktree_archive(worktree_archive)
+    if _wa:
+        info["worktree_archive"] = _wa
     return info
 
 
@@ -1223,6 +1179,10 @@ def parse_failure_info(raw) -> dict:
     # Issue #6696：worker 上下文与可恢复标记随 failure_info 读取保留。
     if isinstance(data.get("worker_context"), dict) and data.get("worker_context"):
         out["worker_context"] = data.get("worker_context")
+    # Issue #7091：交付物归档取证随失败/取消终态保留，读侧不被丢弃。
+    _wa = _sanitize_worktree_archive(data.get("worktree_archive"))
+    if _wa:
+        out["worktree_archive"] = _wa
     if "recoverable" in data and data.get("recoverable") is not None:
         out["recoverable"] = bool(data.get("recoverable"))
     if data.get("repo_state_fault") is not None:
@@ -1680,6 +1640,7 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
     resolved = resolve_failure_message(
         error_frames=error_frames, errors=errors, result=result, exit_code=exit_code)
     message = resolved["message"]
+    _explicit = _explicit_attribution_entry(error_frames, errors)
     _error_kind, _frame_retriable = _structured_frame_fields(error_frames)
     _frame_cls = _structured_frame_classification(error_frames)
     # 真实信号终止时帧分类描述的是 worker 死因，不是可重试的任务失败分类。
@@ -1726,11 +1687,23 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
             _req_id = extract_request_id(_ev)
             if _req_id:
                 break
-    phase, error_type, upstream, cause_text = _resolve_attribution(
-        message, exit_code,
-        cause_label=_cause if _cause in TERM_CAUSES else "",
-        stage_text=stage_text, full_cause=True, structured=_frame_cls)
-    if _cause in TERM_CAUSES and _is_real_termination(exit_code):
+    phase, error_type, upstream, cause_text = "", "", "", ""
+    if _explicit:
+        from src.domains.runtime.engine.delivery_verify import (
+            COMPLETION_GATE_PHASE, DELIVERY_UNVERIFIED_ERROR_TYPE)
+        phase = str(_explicit.get("phase") or "").strip() or COMPLETION_GATE_PHASE
+        error_type = (str(_explicit.get("error_type") or "").strip()
+                      or DELIVERY_UNVERIFIED_ERROR_TYPE)
+        _explicit_message = str(
+            _explicit.get("message") or _explicit.get("reason") or "").strip()
+        if _explicit_message:
+            message = _explicit_message
+    else:
+        phase, error_type, upstream, cause_text = _resolve_attribution(
+            message, exit_code,
+            cause_label=_cause if _cause in TERM_CAUSES else "",
+            stage_text=stage_text, full_cause=True, structured=_frame_cls)
+    if not _explicit and _cause in TERM_CAUSES and _is_real_termination(exit_code):
         if f"cause={_cause}" not in message:
             message = f"{cause_text} | {message}"
         # Issue #5432：终止摘要附 sandbox_id（缺值显式 null），供跨仓对账。
@@ -1758,19 +1731,22 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
         cause=cause_text,
         sandbox_id=sandbox_id,
         error_kind=_error_kind or str(_frame_cls.get("error_kind") or ""),
-        error_code=(str(_structured.get("error_code") or "")
+        error_code=(str(_explicit.get("error_code") or "")
+                    or str(_structured.get("error_code") or "")
                     or str(_frame_cls.get("error_code") or "")),
         request_id=_req_id,
         failed_at=str(_structured.get("failed_at") or ""),
         failure_layer=str(_structured.get("failure_layer") or ""),
         recovery=str(_structured.get("recovery") or ""),
-        reason=str(_structured.get("reason") or ""),
+        reason=str(_explicit.get("reason") or _structured.get("reason") or ""),
         root_cause=_root_cause,
         error_class=(str(_term_retry.get("error_class") or "")
                      or str(error_class or "").strip()
                      or str(_frame_cls.get("error_class") or "")),
-        retryable=_frame_retriable,
-        suggested_action=(str(_frame_cls.get("suggested_action") or "")
+        retryable=(_explicit.get("retryable") if "retryable" in _explicit
+                   else _frame_retriable),
+        suggested_action=(str(_explicit.get("suggested_action") or "")
+                          or str(_frame_cls.get("suggested_action") or "")
                           or str(_term_retry.get("suggested_action") or "")),
         action_label=(str(_frame_cls.get("action_label") or "")
                       or str(_term_retry.get("action_label") or "")),

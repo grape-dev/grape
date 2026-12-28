@@ -1344,6 +1344,97 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/repos/{owner}/{repo}/vcs-role/refresh": {
+      "post": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Refresh VCS role binding for a repository",
+        "description": "Probes the provider with the target user's credential, persists the snapshot and converges the repo-level authz binding. Refreshing the caller is always allowed; refreshing another user requires organization or platform admin.",
+        "operationId": "repos_vcs_role_refresh",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台；空则按 managed_repos 解析",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台；空则按 managed_repos 解析"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/VcsRoleRefreshBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_or_admin"
+      }
+    },
     "/api/repos/{owner}/{repo}/host-failure": {
       "get": {
         "tags": [
@@ -1481,6 +1572,164 @@
           },
           "503": {
             "description": "Hosting ownership could not be read (REPO_OWNERSHIP_CHECK_UNAVAILABLE); retry later."
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/repos/{owner}/{repo}/issue-backfill": {
+      "post": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Batch sync historical issues",
+        "description": "Issue #7692: enqueue (or reuse) a batch that re-emits issue_opened for open issues not yet in the pipeline. Same repo runs at most one batch at a time; re-running skips already-backfilled issues via idempotency keys.",
+        "operationId": "repos_issue_backfill_start",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      },
+      "get": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Get historical issue backfill result",
+        "description": "Issue #7692: returns a batch (latest when batch_id empty) with per-issue success/failed/skipped status and reason.",
+        "operationId": "repos_issue_backfill_get",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
+          },
+          {
+            "name": "batch_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "批次 ID；空=最近一条",
+              "default": "",
+              "title": "Batch Id"
+            },
+            "description": "批次 ID；空=最近一条"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
           },
           "422": {
             "description": "Validation Error",
@@ -8888,6 +9137,212 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/dashboard/ops/probe-now": {
+      "get": {
+        "tags": [
+          "dashboard"
+        ],
+        "summary": "Probe Engines Now",
+        "operationId": "dashboard_ops_probe_now",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/dashboard/ops/error-logs/sources": {
+      "get": {
+        "tags": [
+          "dashboard"
+        ],
+        "summary": "Get Error Log Sources",
+        "operationId": "dashboard_ops_error_log_sources",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/dashboard/ops/error-logs": {
+      "get": {
+        "tags": [
+          "dashboard"
+        ],
+        "summary": "Get Error Logs",
+        "operationId": "dashboard_ops_error_logs",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 100,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "level",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Level"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "user_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "User Id"
+            }
+          },
+          {
+            "name": "source",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Source"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/dashboard/ops/timeline": {
       "get": {
         "tags": [
@@ -8904,6 +9359,58 @@
               "type": "string",
               "default": "",
               "title": "Repo"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/dashboard/ops/a2a-health": {
+      "get": {
+        "tags": [
+          "dashboard"
+        ],
+        "summary": "Get A2A Health",
+        "operationId": "dashboard_ops_a2a_health",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -13456,6 +13963,252 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/settings/event-action-filters": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "List event action filter rules",
+        "description": "Lists all event action filter rules (hot-reloadable).",
+        "operationId": "settings_event_action_filters",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Add event action filter rule",
+        "description": "Adds an event action filter rule (idempotent: skips an existing event_type x action combo).",
+        "operationId": "settings_event_action_rule_create",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EventActionFilterBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/settings/event-action-filters/{rule_id}": {
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Update event action filter rule",
+        "description": "Updates an event action filter rule (allow/actor/changes/side-effect/priority/enabled; hot within 30s).",
+        "operationId": "settings_event_action_rule_update",
+        "parameters": [
+          {
+            "name": "rule_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Rule Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EventActionFilterUpdateBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "delete": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Delete event action filter rule",
+        "description": "Deletes an event action filter rule (no rules = allow all).",
+        "operationId": "settings_event_action_rule_delete",
+        "parameters": [
+          {
+            "name": "rule_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Rule Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/settings/sandbox-templates": {
       "post": {
         "tags": [
@@ -16445,7 +17198,7 @@
           "plugins"
         ],
         "summary": "Current installed plugin capabilities (agent refresh)",
-        "description": "Returns the currently available plugin capability list (B5-materialized state, degrade-first). Used by the agent to refresh capabilities within the same task after a confirmed install; bypasses the TTL cache to reflect the latest materialized state. Session-token requests are repo-scoped by the token itself.",
+        "description": "Returns the currently available plugin capability list (B5-materialized state, degrade-first). Used by the agent to refresh capabilities within the same task after a confirmed install: pass refresh=true to bypass the TTL cache and read the latest materialized state; default uses the TTL cache. Session-token requests are repo-scoped by the token itself.",
         "operationId": "plugins_agent_installed",
         "parameters": [
           {
@@ -16476,6 +17229,16 @@
               "type": "string",
               "default": "",
               "title": "Scene Id"
+            }
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Refresh"
             }
           }
         ],
@@ -23907,8 +24670,8 @@
         "tags": [
           "issues"
         ],
-        "summary": "Reactivate a waiting or failed issue (Agent)",
-        "description": "Issue #6905: worker session-only (tk_) Agent recovery for middle waiting states. Moves awaiting_input / pending_review / failed -> processing through the single transition implementation (stage falls back out of pending_review). Idempotent: active/processing return 200 ok:true changed:false reason=already_active. completed/cancelled are terminal and are refused with 409 ok:false reason=terminal_status; delivery-terminal issues (carrier PR merged + issue closed, including failed) are refused with 409 ok:false reason=terminal_delivery_suppressed because the resume is intentionally suppressed; any other unsupported current status returns reason=not_transitionable. Parameter/data failures never report success: missing repo/issue -> 400, unknown issue -> 404, internal error -> 500. Every 409 writes no state or audit, echoes current_status, lists allowed_transitions derived from the transition matrix (the terminal reopen/resume landing processing is included; empty when the resume is suppressed), and carries a reason-specific next_action that never points back at this endpoint. completed/cancelled next_action names reopen/resume as user/maintainer-only, which a session token cannot call. Repo scope of the worker session token (tk_) must match the issue.",
+        "summary": "Reactivate a waiting, failed or cancelled issue (Agent)",
+        "description": "Issue #6905/#7655: worker session-only (tk_) Agent recovery. Moves awaiting_input / pending_review / failed / cancelled -> processing through the single transition implementation, falling back stage out of pending_review/awaiting_input to the owner node and syncing task status. Issue #7655 makes a platform-compensation cancelled requirement reactivatable by this session-level entry: cancelled -> processing without an implicit re-dispatch (idempotent replay of the same a2a_event carries the re-run), so an agent can recover a cancelled issue and then declare awaiting-input. Idempotent: active/processing return 200 ok:true changed:false reason=already_active. completed is terminal and refused with 409 ok:false reason=terminal_status; delivery-terminal issues (carrier PR merged + issue closed, including cancelled/failed) are refused with 409 ok:false reason=terminal_delivery_suppressed because the resume is intentionally suppressed; a cancelled issue closed on VCS without a merged PR (non-delivery terminal) is refused with reason=issue_closed, matching the dispatch gate; any other unsupported current status returns reason=not_transitionable. Parameter/data failures never report success: missing repo/issue -> 400, unknown issue -> 404, internal error -> 500. Every 409 writes no state or audit, echoes current_status, lists allowed_transitions derived from the transition matrix (the terminal reopen/reactivate landing processing is included; empty when the resume is suppressed), and carries a reason-specific next_action that never points back at this endpoint. completed next_action names reopen as user/maintainer-only, which a session token cannot call. Repo scope of the worker session token (tk_) must match the issue.",
         "operationId": "issues_reactivate",
         "parameters": [
           {
@@ -23940,7 +24703,7 @@
             "description": "issue card does not exist"
           },
           "409": {
-            "description": "ok:false; reason=terminal_status|terminal_delivery_suppressed|not_transitionable; current_status echoes the real status; allowed_transitions is derived from the transition matrix, with processing included for the terminal reopen/resume landing (empty for delivery-terminal suppression); no side effects. next_action is reason-specific and never points back at this endpoint: completed->reopen, cancelled->resume (both user/maintainer-only), delivery-terminal->no reactivation needed."
+            "description": "ok:false; reason=terminal_status|terminal_delivery_suppressed|issue_closed|not_transitionable; current_status echoes the real status; allowed_transitions is derived from the transition matrix, with processing included for the terminal reopen/reactivate landing (empty for delivery-terminal/closed-issue suppression); no side effects. next_action is reason-specific and never points back at this endpoint: completed->reopen (user/maintainer-only), cancelled->delivery-terminal/closed-issue->no automatic reactivation needed (reopen the Issue first)."
           },
           "500": {
             "description": "internal transition error; no state written, ok is never true"
@@ -24367,7 +25130,7 @@
           "issues"
         ],
         "summary": "Agent declares issue awaiting-input (待澄清)",
-        "description": "vod/issue agent (or any agent_type in the issue's bound scene nodes, Issue #655) explicitly declares this issue needs user input: atomically moves active/processing/pending_review -> awaiting-input, writes the clarification questions to the task conversation and sends a static Feishu card. Session-only (tk_), repo scope must match the issue. Colocated with issues clarify (user reply) / issues clarifications (history). Idempotent when already awaiting_input: 200 ok:true changed:false reason=already_awaiting_input. Non-transitionable states fail distinguishably with 409 ok:false: reason=terminal_status for completed/cancelled, reason=not_transitionable for other states (e.g. failed). The failing branch echoes current_status, lists allowed_transitions derived from the transition matrix (including the processing landing of the terminal reopen/resume channel), and gives a reason-specific next_action (failed->`grape issues reactivate`, completed->`grape issues reopen`, cancelled->`grape issues resume`) with no side effects (status unchanged, no conversation write, no card). reopen/resume are user/maintainer-only and cannot be called by a session token. Parameter/data failures never report success: missing repo/issue -> 400, unknown issue -> 404, internal error -> 500.",
+        "description": "vod/issue agent (or any agent_type in the issue's bound scene nodes, Issue #655) explicitly declares this issue needs user input: atomically moves active/processing/pending_review -> awaiting-input, writes the clarification questions to the task conversation and sends a static Feishu card. Session-only (tk_), repo scope must match the issue. Colocated with issues clarify (user reply) / issues clarifications (history). Idempotent when already awaiting_input: 200 ok:true changed:false reason=already_awaiting_input. Non-transitionable states fail distinguishably with 409 ok:false: reason=terminal_status for completed/cancelled, reason=not_transitionable for other states (e.g. failed). The failing branch echoes current_status, lists allowed_transitions derived from the transition matrix (including the processing landing of the terminal reopen/reactivate channel), and gives a reason-specific next_action (failed->`grape issues reactivate`, completed->`grape issues reopen`, cancelled->`grape issues reactivate`) with no side effects (status unchanged, no conversation write, no card). reopen is user/maintainer-only; reactivate is callable by the worker session token (tk_), so a cancelled issue can be recovered without human intervention. Parameter/data failures never report success: missing repo/issue -> 400, unknown issue -> 404, internal error -> 500.",
         "operationId": "issues_awaiting-input",
         "parameters": [
           {
@@ -29861,12 +30624,12 @@
             }
           },
           {
-            "name": "role",
+            "name": "view",
             "in": "query",
             "required": true,
             "schema": {
               "type": "string",
-              "title": "Role"
+              "title": "View"
             }
           },
           {
@@ -29946,6 +30709,7 @@
           "context"
         ],
         "summary": "Search readable context artifacts",
+        "description": "Returns readable active artifacts at the version, ordered by unit_key and view. Omit q to list every readable artifact (bounded by limit and max_search_limit). q matches a unit_key prefix first, then ranked content terms; q=<unit_key> returns all views of that unit.",
         "operationId": "context_search",
         "parameters": [
           {
@@ -30055,6 +30819,7 @@
           "context"
         ],
         "summary": "Assemble bounded readable context artifacts",
+        "description": "Returns up to budget readable active artifacts in search order; no ranking and no synthesis.",
         "operationId": "context_assemble",
         "parameters": [
           {
@@ -30283,12 +31048,12 @@
             }
           },
           {
-            "name": "role",
+            "name": "view",
             "in": "query",
             "required": true,
             "schema": {
               "type": "string",
-              "title": "Role"
+              "title": "View"
             }
           },
           {
@@ -30389,12 +31154,12 @@
             }
           },
           {
-            "name": "role",
+            "name": "view",
             "in": "query",
             "required": true,
             "schema": {
               "type": "string",
-              "title": "Role"
+              "title": "View"
             }
           },
           {
@@ -33911,6 +34676,110 @@
           }
         ],
         "x-token-scope": "user_only"
+      }
+    },
+    "/api/orgs/{org_id}/personal-owner": {
+      "get": {
+        "tags": [
+          "orgs"
+        ],
+        "summary": "Get personal space owner status",
+        "operationId": "orgs_personal_owner_get",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Org Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_or_admin"
+      }
+    },
+    "/api/orgs/{org_id}/personal-owner/restore": {
+      "post": {
+        "tags": [
+          "orgs"
+        ],
+        "summary": "Restore personal space owner",
+        "operationId": "orgs_personal_owner_restore",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Org Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_or_admin"
       }
     },
     "/api/orgs/{org_id}/provision": {
@@ -37697,6 +38566,206 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/obs/overview": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Observability overview aggregates",
+        "description": "Aggregated overview for the Observability section (KPIs, task outcome trend, token usage trend, model share). Results are always restricted to the caller's visible repositories; an out-of-scope ?repo returns 404. A section whose source could not be read in this request is named in `degraded` and its aggregates are null instead of 0, so a failed read never renders as \"nothing happened\". Platform infrastructure metrics (DB pools, host topology) are intentionally excluded.",
+        "operationId": "obs_overview",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "range",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "24h",
+              "title": "Range"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/queue-triage": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Queue triage: waiting tasks timeline + idle runtimes",
+        "description": "Issue #4471: makes the 'dispatched-but-unclaimed' segment observable. Returns waiting tasks (queued/dispatched, not yet started) with their four-point timeline (enqueued / queue baseline / session created / task started) and derived queue_wait_seconds, plus online-but-idle runtimes and the 'waiting while idle' correlation. Results are restricted to repositories visible to the caller; an out-of-scope ?repo returns 404.",
+        "operationId": "obs_queue_triage",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "wait_threshold_seconds",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Wait Threshold Seconds"
+            }
+          },
+          {
+            "name": "no_session_timeout_seconds",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "No Session Timeout Seconds"
+            }
+          },
+          {
+            "name": "idle_threshold_seconds",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idle Threshold Seconds"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/obs/alerts": {
       "get": {
         "tags": [
@@ -37834,6 +38903,221 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/obs/alerts/rules/{rule_id}/toggle": {
+      "post": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Enable/disable an alert rule",
+        "description": "Enable or disable a user-facing alert rule.",
+        "operationId": "obs_alert_rule_toggle",
+        "parameters": [
+          {
+            "name": "rule_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Rule Id"
+            }
+          },
+          {
+            "name": "enabled",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "Enabled"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/alerts/rules/{rule_id}/threshold": {
+      "post": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Update an alert rule threshold",
+        "description": "Update the threshold of a user-facing alert rule.",
+        "operationId": "obs_alert_rule_threshold",
+        "parameters": [
+          {
+            "name": "rule_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Rule Id"
+            }
+          },
+          {
+            "name": "threshold",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "number",
+              "title": "Threshold"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/alerts/rules/{rule_id}/notify": {
+      "post": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Set alert rule notification channels",
+        "description": "Set the notification channels of a user-facing alert rule. Comma-separated: 'feishu' (private message via the recipient's own chat bot), 'webhook' (OBS_ALERT_WEBHOOK_URL). Empty = record only, never push.",
+        "operationId": "obs_alert_rule_notify",
+        "parameters": [
+          {
+            "name": "rule_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Rule Id"
+            }
+          },
+          {
+            "name": "channels",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Channels"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/obs/alerts/test-notify": {
       "post": {
         "tags": [
@@ -37884,6 +39168,2029 @@
           },
           "required": true
         },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/logs": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Search observability logs",
+        "description": "Search WARNING/ERROR logs stored on the master (cross-machine). Results are restricted to repositories visible to the caller; rows without repository context (process/platform logs) are never returned here. Filters: level, source, repo, task_id, runtime_id, trace_id, keyword, time range; newest first. Rows without a task/engine key carry task_id=null / runtime_id=null.",
+        "operationId": "obs_logs",
+        "parameters": [
+          {
+            "name": "level",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Level"
+            }
+          },
+          {
+            "name": "source",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Source"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "task_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Task Id"
+            }
+          },
+          {
+            "name": "runtime_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Runtime Id"
+            }
+          },
+          {
+            "name": "trace_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Trace Id"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Q"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Since"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Until"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 100,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Offset"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/logs/sources": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Log sources available in the caller's scope",
+        "description": "Distinct log sources (master / worker names) present in the caller's visible scope.",
+        "operationId": "obs_logs_sources",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/trace/{trace}": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Task trace timeline",
+        "description": "Rebuild a task's execution timeline (no OTel): enqueue → dispatch → engine steps (task_messages) → terminal, plus token usage, events and matching log lines. Accepts either a task-level trace id or a pipeline-level one (all tasks of the same issue share a pipeline trace). Restricted to the caller's visible repositories; an unknown or out-of-scope trace returns 404.",
+        "operationId": "obs_trace",
+        "parameters": [
+          {
+            "name": "trace",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Trace"
+            }
+          },
+          {
+            "name": "with_steps",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": true,
+              "title": "With Steps"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/trace": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Pipeline timeline by issue",
+        "description": "Timeline of the whole development flow of one issue (all tasks sharing the pipeline trace id). Same visibility rules as /trace/{trace}.",
+        "operationId": "obs_trace_by_issue",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "issue_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Issue Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/trace/stamp": {
+      "post": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Backfill trace ids for legacy tasks",
+        "description": "Backfill trace_id / pipeline_trace_id for tasks created before tracing existed.",
+        "operationId": "obs_trace_stamp",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/runtimes/history": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Engine resource history (devices section)",
+        "description": "Per-engine resource history (CPU / memory / disk / health score) for the Devices section resource curves. Only engines visible to the caller are returned (same visibility rule as the device list); an unknown or out-of-scope ?runtime_id returns 404.",
+        "operationId": "obs_runtime_history",
+        "parameters": [
+          {
+            "name": "range",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "6h",
+              "title": "Range"
+            }
+          },
+          {
+            "name": "runtime_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Runtime Id"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/lock-hold": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "db lock hold windows (10min buckets, p95/p99/over-threshold)",
+        "description": "Lock-hold window buckets aggregated from db_lock watchdog samples (Issue #6809): per 10-minute bucket and owner/service, sample count, hold p95/p99 (seconds) and holds_over_threshold (samples held >= 120s). Filters: owner, service, hours. Series is regression-consistent with the watchdog log samples of the same owner.",
+        "operationId": "obs_lock_hold",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "service",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Service"
+            }
+          },
+          {
+            "name": "hours",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 6,
+              "title": "Hours"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/incident-issue": {
+      "post": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Register the issue covering an incident",
+        "description": "Attach the link of the issue that already covers this incident to the incident ledger row (Issue #6809). The link is also backfilled onto same-upstream ledger rows inside the 6h family window, so subsequent joint alerts and fallback filing reuse it instead of prompting a duplicate issue. Unknown dedup_key returns 404.",
+        "operationId": "obs_incident_issue_register",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IncidentIssueBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/events": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Unified event view (multi-source)",
+        "description": "Unified event stream (design §6.9): alert rules (monitor), data gaps, mutations, task incidents (stuck/failed) and change events (merged PRs) normalized into one shape with first-seen time, duration and a suggested next step. Results are always restricted to the caller's visible repositories and devices; platform-level alerts and platform audit actions are never returned here (the latter live in the admin API). The `q` parameter is a server-side keyword filter (alert rule name/dim key, change title/actor/issue, task fields) — it searches the whole source, not just the loaded page. Pagination uses an opaque cursor: pass the `next_cursor` of the previous page back as `before` (null `next_cursor` means the end). `truncated_sources` lists sources whose fetch window was saturated, i.e. older items may exist beyond the returned cursor. Per-source freshness/coverage metadata are in `source_meta` (every requested source is listed, computed over the fetch window before cursor paging, with `max_last_seen_at`/`lag_sec`/`covered_repos`/`coverage_basis`): the task source additionally reports `dropped_unregistered` and structured `dropped_repos` (`{source, repo_key}`) — task incidents from repos outside the caller's registered visible set that were silently dropped before (Issue #7548), now explicit. `scope` states the visibility basis (visible_repos vs global) and differs from the dashboard ops overview org-level scope by design.",
+        "operationId": "obs_events",
+        "parameters": [
+          {
+            "name": "sources",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Sources"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "State"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 100,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Q"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Before"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/pr-family": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Error-family PR patrol (read-only)",
+        "description": "Issue #6727: read-only patrol correlating error-family issue -> fix PR -> promotion PR (dev-* -> dev). Returns a fixed-column table (issue/pr/base/head/age/blocking_codes/parent_pr/needs_action_by), promotion PRs singled out, and alert rows where only the parent PR escalates (children are annotated blocked-on-parent). Idempotent, no write side effects. Scope restricted to the caller's visible repositories; an out-of-scope ?repo returns 404.",
+        "operationId": "obs_pr_family",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "age_hours",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "number",
+              "default": 0,
+              "title": "Age Hours"
+            }
+          },
+          {
+            "name": "promotion_age_hours",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "number",
+              "default": 0,
+              "title": "Promotion Age Hours"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/pr-family/recurrence": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Error-family recurrence check before filing an issue (read-only)",
+        "description": "Issue #6727: read-only pre-filing check. Given an existing family issue and its repository, returns the existing issue number plus in-flight (not yet merged) PR numbers with create_new=false — backfill the existing issue instead of filing a new one. Reuses the patrol's in-flight PR query; no write side effects.",
+        "operationId": "obs_pr_family_recurrence",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "issue",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Issue"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/events/failed-result-gap": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Failed events with empty result ratio (cross-repo)",
+        "description": "Issue #476: cross-repo ratio of failed events whose result is empty or only a legacy marker (pre-#476 undiagnosable failures). Scope restricted to the caller's visible repositories. Returns total_failed / empty_result / legacy / with_diag and ratios plus recent empty-or-legacy samples.",
+        "operationId": "obs_events_failed_result_gap",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/metrics/series": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Business metric time series (from the rollup table)",
+        "description": "Minute/hour time series for business metrics (task outcome, success rate, queue wait, duration, token usage) read from obs_metric_rollup (design §6.2). Series are aggregated over the caller's visible repositories; there is no platform-wide ('global') series on the user-facing side — use the admin API for that.",
+        "operationId": "obs_metrics_series",
+        "parameters": [
+          {
+            "name": "metric",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "task_success_rate,task_done,task_failed",
+              "title": "Metric"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "hours",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 6,
+              "title": "Hours"
+            }
+          },
+          {
+            "name": "resolution",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "minute",
+              "title": "Resolution"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/slo": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "SLO / error budget (caller's visible repositories)",
+        "description": "Health conclusions for the caller: per-SLO state (ok/warning/breached/no_data), current value, target and remaining error budget. Buckets are hourly; the bad-bucket ratio method gives the budget. Engine-availability SLOs are platform targets and are only exposed on the admin API. Scope is always the caller's visible repositories (never platform-wide).",
+        "operationId": "obs_slo_list",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/slo/{slo_id}": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "One SLO with its burn-down series",
+        "description": "Same scope rules as the list; includes the burn series (ideal vs used budget %).",
+        "operationId": "obs_slo_detail",
+        "parameters": [
+          {
+            "name": "slo_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Slo Id"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/tokens/engines": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Token usage per engine (caller's visible engines/repos)",
+        "operationId": "obs_tokens_engines",
+        "parameters": [
+          {
+            "name": "range",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "24h",
+              "title": "Range"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/tokens/tasks": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Token usage per task/run",
+        "operationId": "obs_tokens_tasks",
+        "parameters": [
+          {
+            "name": "range",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "24h",
+              "title": "Range"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 100,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "run_kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Run Kind"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/tokens/issues/{issue_id}/stages": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Token usage per stage event of one issue (e.g. vod -> issue)",
+        "operationId": "obs_tokens_issue_stages",
+        "parameters": [
+          {
+            "name": "issue_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Issue Id"
+            }
+          },
+          {
+            "name": "range",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "30d",
+              "title": "Range"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/tokens/stages": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Token usage grouped by issue x stage (visible scope)",
+        "operationId": "obs_tokens_stages",
+        "parameters": [
+          {
+            "name": "range",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "24h",
+              "title": "Range"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/plugin-calls/summary": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Plugin call aggregates (per-plugin usage / failure rate / trend)",
+        "description": "Aggregated plugin call stats for the Observability plugins section: per-plugin calls, failed (outcome failed|timeout), failure rate, avg duration, last call time and a bucketed trend series (auto granularity: hourly <= 72h, daily above; ?buckets only coarsens). Default buckets=24 so the trend card renders out of the box; buckets=0 disables the series. Scope is always the caller's visible repositories; machine-level calls without a repo are excluded; an out-of-scope ?repo returns 404.",
+        "operationId": "obs_plugin_calls_summary",
+        "parameters": [
+          {
+            "name": "range_hours",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 24,
+              "title": "Range Hours"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "ts_end",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Ts End"
+            }
+          },
+          {
+            "name": "buckets",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 24,
+              "title": "Buckets"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/plugin-calls": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Plugin call audit detail (paged, redacted)",
+        "description": "Paged plugin call audit rows for the Observability plugins section. Each row carries the audit fields (plugin / command / adapter / outcome / exit_code / task_id / runtime_id / repo_key) and a redacted error_json; secrets are masked before storage and masked again on the way out. Filters: plugin, command, adapter, outcome, repo, task_id, keyword, time range, duration min/max (ms), limit/offset. Scope is the caller's visible repositories (machine-level calls are excluded); an out-of-scope ?repo returns 404.",
+        "operationId": "obs_plugin_calls",
+        "parameters": [
+          {
+            "name": "plugin",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Plugin"
+            }
+          },
+          {
+            "name": "command",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Command"
+            }
+          },
+          {
+            "name": "adapter",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Adapter"
+            }
+          },
+          {
+            "name": "outcome",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Outcome"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "task_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Task Id"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Q"
+            }
+          },
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Since"
+            }
+          },
+          {
+            "name": "until",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Until"
+            }
+          },
+          {
+            "name": "duration_min",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Duration Min"
+            }
+          },
+          {
+            "name": "duration_max",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Duration Max"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 100,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "title": "Offset"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/plugin-coverage": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Plugin install coverage matrix (registry facts x engine self-reports)",
+        "description": "Cross-engine plugin coverage matrix for the Observability plugins section. Rows come from the install registry grape_t_plugin_registry (the only source of install facts); each cell reflects the engine's self-reported installed_plugins (source=runtime_self_report) as a HINT only — it never overrides the registry fact, and an engine that did not report a plugin yields presence=missing. Columns are the installed engines bound to the caller's visible credentials; include_disabled=true keeps disabled rows (marked status=disabled), the default filters them via the single disabled-plugin entry point. An out-of-scope ?repo returns 404.",
+        "operationId": "obs_plugin_coverage",
+        "parameters": [
+          {
+            "name": "include_disabled",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Include Disabled"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/sandbox-setup": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Cloud sandbox setup failures/retries by reason and provider (visible scope)",
+        "operationId": "obs_sandbox_setup",
+        "parameters": [
+          {
+            "name": "window_sec",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 300,
+              "title": "Window Sec"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/sandbox-resource": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Sandbox platform throttling/resource exhaustion requeues (visible repos only)",
+        "operationId": "obs_sandbox_resource",
+        "parameters": [
+          {
+            "name": "window_sec",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 300,
+              "title": "Window Sec"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -38058,6 +41365,121 @@
           }
         ],
         "x-token-scope": "user_only"
+      }
+    },
+    "/api/patrol/scan": {
+      "post": {
+        "tags": [
+          "patrol"
+        ],
+        "summary": "Trigger one patrol scan round manually",
+        "description": "Manually run one detection round (scan-only: detection + findings insert + terminal-findings retention cleanup; NO compensation and NO leader claim — compensation stays on the automatic leader-gated loop). The synchronous scan runs off the event loop via asyncio.to_thread. Single-flight: a scan already in progress returns 409 (the automatic leader-gated loop is the symmetric gate for automatic rounds).",
+        "operationId": "patrol_scan_run",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/patrol/pipeline-advance": {
+      "post": {
+        "tags": [
+          "patrol"
+        ],
+        "summary": "Run one deterministic pipeline advance round",
+        "description": "Manually run the DB-driven convergence pass: completed tasks whose Issue stage is still the completed agent are advanced by scene next/handoff (idempotent, independent of skills or in-process completion hooks). Does not require an explicit agent handoff; safe to call repeatedly.",
+        "operationId": "patrol_pipeline_advance_run",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PipelineAdvanceBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
       }
     },
     "/api/im/status": {
@@ -39160,2622 +42582,6 @@
         ],
         "x-token-scope": "dual"
       }
-    },
-    "/api/dashboard/ops/probe-now": {
-      "get": {
-        "tags": [
-          "dashboard"
-        ],
-        "summary": "Probe Engines Now",
-        "operationId": "dashboard_ops_probe_now",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/dashboard/ops/error-logs/sources": {
-      "get": {
-        "tags": [
-          "dashboard"
-        ],
-        "summary": "Get Error Log Sources",
-        "operationId": "dashboard_ops_error_log_sources",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/dashboard/ops/error-logs": {
-      "get": {
-        "tags": [
-          "dashboard"
-        ],
-        "summary": "Get Error Logs",
-        "operationId": "dashboard_ops_error_logs",
-        "parameters": [
-          {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 100,
-              "title": "Limit"
-            }
-          },
-          {
-            "name": "level",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Level"
-            }
-          },
-          {
-            "name": "repo",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Repo"
-            }
-          },
-          {
-            "name": "user_id",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "User Id"
-            }
-          },
-          {
-            "name": "source",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Source"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/dashboard/ops/a2a-health": {
-      "get": {
-        "tags": [
-          "dashboard"
-        ],
-        "summary": "Get A2A Health",
-        "operationId": "dashboard_ops_a2a_health",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/settings/event-action-filters": {
-      "get": {
-        "tags": [
-          "settings"
-        ],
-        "summary": "List event action filter rules",
-        "description": "Lists all event action filter rules (hot-reloadable).",
-        "operationId": "settings_event_action_filters",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      },
-      "post": {
-        "tags": [
-          "settings"
-        ],
-        "summary": "Add event action filter rule",
-        "description": "Adds an event action filter rule (idempotent: skips an existing event_type x action combo).",
-        "operationId": "settings_event_action_rule_create",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/EventActionFilterBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      }
-    },
-    "/api/settings/event-action-filters/{rule_id}": {
-      "put": {
-        "tags": [
-          "settings"
-        ],
-        "summary": "Update event action filter rule",
-        "description": "Updates an event action filter rule (allow/actor/changes/side-effect/priority/enabled; hot within 30s).",
-        "operationId": "settings_event_action_rule_update",
-        "parameters": [
-          {
-            "name": "rule_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Rule Id"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/EventActionFilterUpdateBody"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      },
-      "delete": {
-        "tags": [
-          "settings"
-        ],
-        "summary": "Delete event action filter rule",
-        "description": "Deletes an event action filter rule (no rules = allow all).",
-        "operationId": "settings_event_action_rule_delete",
-        "parameters": [
-          {
-            "name": "rule_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Rule Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      }
-    },
-    "/api/obs/overview": {
-      "get": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Observability overview aggregates",
-        "description": "Aggregated overview for the Observability section (KPIs, task outcome trend, token usage trend, model share). Results are always restricted to the caller's visible repositories; an out-of-scope ?repo returns 404. A section whose source could not be read in this request is named in `degraded` and its aggregates are null instead of 0, so a failed read never renders as \"nothing happened\". Platform infrastructure metrics (DB pools, host topology) are intentionally excluded.",
-        "operationId": "obs_overview",
-        "parameters": [
-          {
-            "name": "repo",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Repo"
-            }
-          },
-          {
-            "name": "range",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "24h",
-              "title": "Range"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/queue-triage": {
-      "get": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Queue triage: waiting tasks timeline + idle runtimes",
-        "description": "Issue #4471: makes the 'dispatched-but-unclaimed' segment observable. Returns waiting tasks (queued/dispatched, not yet started) with their four-point timeline (enqueued / queue baseline / session created / task started) and derived queue_wait_seconds, plus online-but-idle runtimes and the 'waiting while idle' correlation. Results are restricted to repositories visible to the caller; an out-of-scope ?repo returns 404.",
-        "operationId": "obs_queue_triage",
-        "parameters": [
-          {
-            "name": "repo",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Repo"
-            }
-          },
-          {
-            "name": "wait_threshold_seconds",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Wait Threshold Seconds"
-            }
-          },
-          {
-            "name": "no_session_timeout_seconds",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "No Session Timeout Seconds"
-            }
-          },
-          {
-            "name": "idle_threshold_seconds",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Idle Threshold Seconds"
-            }
-          },
-          {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Limit"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/alerts/rules/{rule_id}/toggle": {
-      "post": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Enable/disable an alert rule",
-        "description": "Enable or disable a user-facing alert rule.",
-        "operationId": "obs_alert_rule_toggle",
-        "parameters": [
-          {
-            "name": "rule_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Rule Id"
-            }
-          },
-          {
-            "name": "enabled",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "Enabled"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/alerts/rules/{rule_id}/threshold": {
-      "post": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Update an alert rule threshold",
-        "description": "Update the threshold of a user-facing alert rule.",
-        "operationId": "obs_alert_rule_threshold",
-        "parameters": [
-          {
-            "name": "rule_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Rule Id"
-            }
-          },
-          {
-            "name": "threshold",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "number",
-              "title": "Threshold"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/alerts/rules/{rule_id}/notify": {
-      "post": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Set alert rule notification channels",
-        "description": "Set the notification channels of a user-facing alert rule. Comma-separated: 'feishu' (private message via the recipient's own chat bot), 'webhook' (OBS_ALERT_WEBHOOK_URL). Empty = record only, never push.",
-        "operationId": "obs_alert_rule_notify",
-        "parameters": [
-          {
-            "name": "rule_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Rule Id"
-            }
-          },
-          {
-            "name": "channels",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Channels"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/logs": {
-      "get": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Search observability logs",
-        "description": "Search WARNING/ERROR logs stored on the master (cross-machine). Results are restricted to repositories visible to the caller; rows without repository context (process/platform logs) are never returned here. Filters: level, source, repo, task_id, runtime_id, trace_id, keyword, time range; newest first. Rows without a task/engine key carry task_id=null / runtime_id=null.",
-        "operationId": "obs_logs",
-        "parameters": [
-          {
-            "name": "level",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Level"
-            }
-          },
-          {
-            "name": "source",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Source"
-            }
-          },
-          {
-            "name": "repo",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Repo"
-            }
-          },
-          {
-            "name": "task_id",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Task Id"
-            }
-          },
-          {
-            "name": "runtime_id",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 0,
-              "title": "Runtime Id"
-            }
-          },
-          {
-            "name": "trace_id",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Trace Id"
-            }
-          },
-          {
-            "name": "q",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Q"
-            }
-          },
-          {
-            "name": "since",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Since"
-            }
-          },
-          {
-            "name": "until",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Until"
-            }
-          },
-          {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 100,
-              "title": "Limit"
-            }
-          },
-          {
-            "name": "offset",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 0,
-              "title": "Offset"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/logs/sources": {
-      "get": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Log sources available in the caller's scope",
-        "description": "Distinct log sources (master / worker names) present in the caller's visible scope.",
-        "operationId": "obs_logs_sources",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/trace/{trace}": {
-      "get": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Task trace timeline",
-        "description": "Rebuild a task's execution timeline (no OTel): enqueue → dispatch → engine steps (task_messages) → terminal, plus token usage, events and matching log lines. Accepts either a task-level trace id or a pipeline-level one (all tasks of the same issue share a pipeline trace). Restricted to the caller's visible repositories; an unknown or out-of-scope trace returns 404.",
-        "operationId": "obs_trace",
-        "parameters": [
-          {
-            "name": "trace",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Trace"
-            }
-          },
-          {
-            "name": "with_steps",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": true,
-              "title": "With Steps"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/trace": {
-      "get": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Pipeline timeline by issue",
-        "description": "Timeline of the whole development flow of one issue (all tasks sharing the pipeline trace id). Same visibility rules as /trace/{trace}.",
-        "operationId": "obs_trace_by_issue",
-        "parameters": [
-          {
-            "name": "repo",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Repo"
-            }
-          },
-          {
-            "name": "issue_id",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Issue Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/trace/stamp": {
-      "post": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Backfill trace ids for legacy tasks",
-        "description": "Backfill trace_id / pipeline_trace_id for tasks created before tracing existed.",
-        "operationId": "obs_trace_stamp",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/runtimes/history": {
-      "get": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Engine resource history (devices section)",
-        "description": "Per-engine resource history (CPU / memory / disk / health score) for the Devices section resource curves. Only engines visible to the caller are returned (same visibility rule as the device list); an unknown or out-of-scope ?runtime_id returns 404.",
-        "operationId": "obs_runtime_history",
-        "parameters": [
-          {
-            "name": "range",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "6h",
-              "title": "Range"
-            }
-          },
-          {
-            "name": "runtime_id",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 0,
-              "title": "Runtime Id"
-            }
-          },
-          {
-            "name": "repo",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Repo"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/lock-hold": {
-      "get": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "db lock hold windows (10min buckets, p95/p99/over-threshold)",
-        "description": "Lock-hold window buckets aggregated from db_lock watchdog samples (Issue #6809): per 10-minute bucket and owner/service, sample count, hold p95/p99 (seconds) and holds_over_threshold (samples held >= 120s). Filters: owner, service, hours. Series is regression-consistent with the watchdog log samples of the same owner.",
-        "operationId": "obs_lock_hold",
-        "parameters": [
-          {
-            "name": "owner",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Owner"
-            }
-          },
-          {
-            "name": "service",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Service"
-            }
-          },
-          {
-            "name": "hours",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 6,
-              "title": "Hours"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/incident-issue": {
-      "post": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Register the issue covering an incident",
-        "description": "Attach the link of the issue that already covers this incident to the incident ledger row (Issue #6809). The link is also backfilled onto same-upstream ledger rows inside the 6h family window, so subsequent joint alerts and fallback filing reuse it instead of prompting a duplicate issue. Unknown dedup_key returns 404.",
-        "operationId": "obs_incident_issue_register",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/IncidentIssueBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/events": {
-      "get": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Unified event view (multi-source)",
-        "description": "Unified event stream (design §6.9): alert rules (monitor), data gaps, mutations, task incidents (stuck/failed) and change events (merged PRs) normalized into one shape with first-seen time, duration and a suggested next step. Results are always restricted to the caller's visible repositories and devices; platform-level alerts and platform audit actions are never returned here (the latter live in the admin API). The `q` parameter is a server-side keyword filter (alert rule name/dim key, change title/actor/issue, task fields) — it searches the whole source, not just the loaded page. Pagination uses an opaque cursor: pass the `next_cursor` of the previous page back as `before` (null `next_cursor` means the end). `truncated_sources` lists sources whose fetch window was saturated, i.e. older items may exist beyond the returned cursor. Per-source freshness/coverage metadata are in `source_meta` (every requested source is listed, computed over the fetch window before cursor paging, with `max_last_seen_at`/`lag_sec`/`covered_repos`/`coverage_basis`): the task source additionally reports `dropped_unregistered` and structured `dropped_repos` (`{source, repo_key}`) — task incidents from repos outside the caller's registered visible set that were silently dropped before (Issue #7548), now explicit. `scope` states the visibility basis (visible_repos vs global) and differs from the dashboard ops overview org-level scope by design.",
-        "operationId": "obs_events",
-        "parameters": [
-          {
-            "name": "sources",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Sources"
-            }
-          },
-          {
-            "name": "state",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "State"
-            }
-          },
-          {
-            "name": "repo",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Repo"
-            }
-          },
-          {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 100,
-              "title": "Limit"
-            }
-          },
-          {
-            "name": "q",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Q"
-            }
-          },
-          {
-            "name": "before",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Before"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/pr-family": {
-      "get": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Error-family PR patrol (read-only)",
-        "description": "Issue #6727: read-only patrol correlating error-family issue -> fix PR -> promotion PR (dev-* -> dev). Returns a fixed-column table (issue/pr/base/head/age/blocking_codes/parent_pr/needs_action_by), promotion PRs singled out, and alert rows where only the parent PR escalates (children are annotated blocked-on-parent). Idempotent, no write side effects. Scope restricted to the caller's visible repositories; an out-of-scope ?repo returns 404.",
-        "operationId": "obs_pr_family",
-        "parameters": [
-          {
-            "name": "repo",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Repo"
-            }
-          },
-          {
-            "name": "age_hours",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "number",
-              "default": 0,
-              "title": "Age Hours"
-            }
-          },
-          {
-            "name": "promotion_age_hours",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "number",
-              "default": 0,
-              "title": "Promotion Age Hours"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/pr-family/recurrence": {
-      "get": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Error-family recurrence check before filing an issue (read-only)",
-        "description": "Issue #6727: read-only pre-filing check. Given an existing family issue and its repository, returns the existing issue number plus in-flight (not yet merged) PR numbers with create_new=false — backfill the existing issue instead of filing a new one. Reuses the patrol's in-flight PR query; no write side effects.",
-        "operationId": "obs_pr_family_recurrence",
-        "parameters": [
-          {
-            "name": "repo",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Repo"
-            }
-          },
-          {
-            "name": "issue",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Issue"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/events/failed-result-gap": {
-      "get": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Failed events with empty result ratio (cross-repo)",
-        "description": "Issue #476: cross-repo ratio of failed events whose result is empty or only a legacy marker (pre-#476 undiagnosable failures). Scope restricted to the caller's visible repositories. Returns total_failed / empty_result / legacy / with_diag and ratios plus recent empty-or-legacy samples.",
-        "operationId": "obs_events_failed_result_gap",
-        "parameters": [
-          {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 20,
-              "title": "Limit"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/metrics/series": {
-      "get": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Business metric time series (from the rollup table)",
-        "description": "Minute/hour time series for business metrics (task outcome, success rate, queue wait, duration, token usage) read from obs_metric_rollup (design §6.2). Series are aggregated over the caller's visible repositories; there is no platform-wide ('global') series on the user-facing side — use the admin API for that.",
-        "operationId": "obs_metrics_series",
-        "parameters": [
-          {
-            "name": "metric",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "task_success_rate,task_done,task_failed",
-              "title": "Metric"
-            }
-          },
-          {
-            "name": "repo",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Repo"
-            }
-          },
-          {
-            "name": "hours",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 6,
-              "title": "Hours"
-            }
-          },
-          {
-            "name": "resolution",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "minute",
-              "title": "Resolution"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/slo": {
-      "get": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "SLO / error budget (caller's visible repositories)",
-        "description": "Health conclusions for the caller: per-SLO state (ok/warning/breached/no_data), current value, target and remaining error budget. Buckets are hourly; the bad-bucket ratio method gives the budget. Engine-availability SLOs are platform targets and are only exposed on the admin API. Scope is always the caller's visible repositories (never platform-wide).",
-        "operationId": "obs_slo_list",
-        "parameters": [
-          {
-            "name": "repo",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Repo"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/slo/{slo_id}": {
-      "get": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "One SLO with its burn-down series",
-        "description": "Same scope rules as the list; includes the burn series (ideal vs used budget %).",
-        "operationId": "obs_slo_detail",
-        "parameters": [
-          {
-            "name": "slo_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Slo Id"
-            }
-          },
-          {
-            "name": "repo",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Repo"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/tokens/engines": {
-      "get": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Token usage per engine (caller's visible engines/repos)",
-        "operationId": "obs_tokens_engines",
-        "parameters": [
-          {
-            "name": "range",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "24h",
-              "title": "Range"
-            }
-          },
-          {
-            "name": "repo",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Repo"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/tokens/tasks": {
-      "get": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Token usage per task/run",
-        "operationId": "obs_tokens_tasks",
-        "parameters": [
-          {
-            "name": "range",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "24h",
-              "title": "Range"
-            }
-          },
-          {
-            "name": "repo",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Repo"
-            }
-          },
-          {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 100,
-              "title": "Limit"
-            }
-          },
-          {
-            "name": "run_kind",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Run Kind"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/tokens/issues/{issue_id}/stages": {
-      "get": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Token usage per stage event of one issue (e.g. vod -> issue)",
-        "operationId": "obs_tokens_issue_stages",
-        "parameters": [
-          {
-            "name": "issue_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Issue Id"
-            }
-          },
-          {
-            "name": "range",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "30d",
-              "title": "Range"
-            }
-          },
-          {
-            "name": "repo",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Repo"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/tokens/stages": {
-      "get": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Token usage grouped by issue x stage (visible scope)",
-        "operationId": "obs_tokens_stages",
-        "parameters": [
-          {
-            "name": "range",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "24h",
-              "title": "Range"
-            }
-          },
-          {
-            "name": "repo",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Repo"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/plugin-calls/summary": {
-      "get": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Plugin call aggregates (per-plugin usage / failure rate / trend)",
-        "description": "Aggregated plugin call stats for the Observability plugins section: per-plugin calls, failed (outcome failed|timeout), failure rate, avg duration, last call time and a bucketed trend series (auto granularity: hourly <= 72h, daily above; ?buckets only coarsens). Default buckets=24 so the trend card renders out of the box; buckets=0 disables the series. Scope is always the caller's visible repositories; machine-level calls without a repo are excluded; an out-of-scope ?repo returns 404.",
-        "operationId": "obs_plugin_calls_summary",
-        "parameters": [
-          {
-            "name": "range_hours",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 24,
-              "title": "Range Hours"
-            }
-          },
-          {
-            "name": "repo",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Repo"
-            }
-          },
-          {
-            "name": "ts_end",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Ts End"
-            }
-          },
-          {
-            "name": "buckets",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 24,
-              "title": "Buckets"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/plugin-calls": {
-      "get": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Plugin call audit detail (paged, redacted)",
-        "description": "Paged plugin call audit rows for the Observability plugins section. Each row carries the audit fields (plugin / command / adapter / outcome / exit_code / task_id / runtime_id / repo_key) and a redacted error_json; secrets are masked before storage and masked again on the way out. Filters: plugin, command, adapter, outcome, repo, task_id, keyword, time range, duration min/max (ms), limit/offset. Scope is the caller's visible repositories (machine-level calls are excluded); an out-of-scope ?repo returns 404.",
-        "operationId": "obs_plugin_calls",
-        "parameters": [
-          {
-            "name": "plugin",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Plugin"
-            }
-          },
-          {
-            "name": "command",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Command"
-            }
-          },
-          {
-            "name": "adapter",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Adapter"
-            }
-          },
-          {
-            "name": "outcome",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Outcome"
-            }
-          },
-          {
-            "name": "repo",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Repo"
-            }
-          },
-          {
-            "name": "task_id",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Task Id"
-            }
-          },
-          {
-            "name": "q",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Q"
-            }
-          },
-          {
-            "name": "since",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Since"
-            }
-          },
-          {
-            "name": "until",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Until"
-            }
-          },
-          {
-            "name": "duration_min",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Duration Min"
-            }
-          },
-          {
-            "name": "duration_max",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Duration Max"
-            }
-          },
-          {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 100,
-              "title": "Limit"
-            }
-          },
-          {
-            "name": "offset",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 0,
-              "title": "Offset"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/plugin-coverage": {
-      "get": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Plugin install coverage matrix (registry facts x engine self-reports)",
-        "description": "Cross-engine plugin coverage matrix for the Observability plugins section. Rows come from the install registry grape_t_plugin_registry (the only source of install facts); each cell reflects the engine's self-reported installed_plugins (source=runtime_self_report) as a HINT only — it never overrides the registry fact, and an engine that did not report a plugin yields presence=missing. Columns are the installed engines bound to the caller's visible credentials; include_disabled=true keeps disabled rows (marked status=disabled), the default filters them via the single disabled-plugin entry point. An out-of-scope ?repo returns 404.",
-        "operationId": "obs_plugin_coverage",
-        "parameters": [
-          {
-            "name": "include_disabled",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": false,
-              "title": "Include Disabled"
-            }
-          },
-          {
-            "name": "repo",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Repo"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/sandbox-setup": {
-      "get": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Cloud sandbox setup failures/retries by reason and provider (visible scope)",
-        "operationId": "obs_sandbox_setup",
-        "parameters": [
-          {
-            "name": "window_sec",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 300,
-              "title": "Window Sec"
-            }
-          },
-          {
-            "name": "repo",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Repo"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/sandbox-resource": {
-      "get": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Sandbox platform throttling/resource exhaustion requeues (visible repos only)",
-        "operationId": "obs_sandbox_resource",
-        "parameters": [
-          {
-            "name": "window_sec",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 300,
-              "title": "Window Sec"
-            }
-          },
-          {
-            "name": "repo",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Repo"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/patrol/scan": {
-      "post": {
-        "tags": [
-          "patrol"
-        ],
-        "summary": "Trigger one patrol scan round manually",
-        "description": "Manually run one detection round (scan-only: detection + findings insert + terminal-findings retention cleanup; NO compensation and NO leader claim — compensation stays on the automatic leader-gated loop). The synchronous scan runs off the event loop via asyncio.to_thread. Single-flight: a scan already in progress returns 409 (the automatic leader-gated loop is the symmetric gate for automatic rounds).",
-        "operationId": "patrol_scan_run",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      }
-    },
-    "/api/patrol/pipeline-advance": {
-      "post": {
-        "tags": [
-          "patrol"
-        ],
-        "summary": "Run one deterministic pipeline advance round",
-        "description": "Manually run the DB-driven convergence pass: completed tasks whose Issue stage is still the completed agent are advanced by scene next/handoff (idempotent, independent of skills or in-process completion hooks). Does not require an explicit agent handoff; safe to call repeatedly.",
-        "operationId": "patrol_pipeline_advance_run",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/PipelineAdvanceBody"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      }
     }
   },
   "components": {
@@ -42631,7 +43437,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -42646,7 +43451,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -42661,7 +43465,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -42681,7 +43484,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -42726,7 +43528,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -42761,7 +43562,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -42792,7 +43592,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -42807,7 +43606,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -42868,7 +43666,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -42950,7 +43747,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -42965,7 +43761,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -47606,6 +48401,15 @@
             "type": "string",
             "title": "Target Base Sha",
             "default": ""
+          },
+          "allow_cross_issue": {
+            "type": "boolean",
+            "title": "Allow cross-issue merge",
+            "description": "Explicit opt-in for writing to an Issue/PR whose number differs from the current task Issue (parent/child/sibling/collaborating issues). Default false keeps the pre-release consistency guard. When true the guard re-authorizes instead of bypassing: the session token must belong to this repository and the target Issue must exist here (probe failure is fail-closed), and the allowed write is recorded in grape_t_release_guard_cross_issue_audit. Does not change body-anchor semantics for other issues beyond opting out for this request.",
+            "default": false,
+            "examples": [
+              true
+            ]
           }
         },
         "type": "object",
@@ -51377,6 +52181,17 @@
         ],
         "title": "VcsPlatformCardBody"
       },
+      "VcsRoleRefreshBody": {
+        "properties": {
+          "user_id": {
+            "type": "string",
+            "title": "User Id",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "VcsRoleRefreshBody"
+      },
       "VerifyTokenBody": {
         "properties": {
           "provider": {
@@ -52453,83 +53268,6 @@
         },
         "type": "object",
         "title": "DevBoxRevalidateBody"
-      },
-      "FeedbackBody": {
-        "properties": {
-          "seq": {
-            "type": "integer",
-            "title": "Seq"
-          },
-          "feedback_type": {
-            "type": "string",
-            "title": "Feedback Type",
-            "default": "create_issue"
-          },
-          "comment": {
-            "type": "string",
-            "title": "Comment",
-            "default": ""
-          }
-        },
-        "type": "object",
-        "required": [
-          "seq"
-        ],
-        "title": "FeedbackBody"
-      },
-      "ConfigBody": {
-        "properties": {
-          "sandbox_mode": {
-            "type": "string",
-            "title": "Sandbox Mode",
-            "default": "required"
-          },
-          "degrade_policy": {
-            "type": "string",
-            "title": "Degrade Policy",
-            "default": "compatible"
-          }
-        },
-        "type": "object",
-        "title": "ConfigBody"
-      },
-      "WhitelistBody": {
-        "properties": {
-          "backend_name": {
-            "type": "string",
-            "title": "Backend Name"
-          },
-          "domain": {
-            "type": "string",
-            "title": "Domain"
-          },
-          "method": {
-            "type": "string",
-            "title": "Method"
-          },
-          "path_prefix": {
-            "type": "string",
-            "title": "Path Prefix",
-            "default": "*"
-          },
-          "scheme": {
-            "type": "string",
-            "title": "Scheme",
-            "default": "https"
-          },
-          "port": {
-            "type": "integer",
-            "title": "Port",
-            "default": 443
-          }
-        },
-        "type": "object",
-        "required": [
-          "backend_name",
-          "domain",
-          "method"
-        ],
-        "title": "WhitelistBody"
       }
     },
     "securitySchemes": {
@@ -52636,7 +53374,19 @@
       "/api/issues/{owner}/{repo}/scene-options",
       "/api/latency/report",
       "/api/obs/alerts/serial-pr/release",
+      "/api/obs/incident-issue",
+      "/api/obs/lock-hold",
+      "/api/obs/plugin-calls",
+      "/api/obs/plugin-calls/summary",
+      "/api/obs/plugin-coverage",
+      "/api/obs/pr-family",
+      "/api/obs/pr-family/recurrence",
+      "/api/obs/queue-triage",
+      "/api/obs/sandbox-resource",
+      "/api/obs/sandbox-setup",
       "/api/orgs/{org_id}/dispatches/{dispatch_id}/context/files",
+      "/api/orgs/{org_id}/personal-owner",
+      "/api/orgs/{org_id}/personal-owner/restore",
       "/api/orgs/{org_id}/provision/upgrade",
       "/api/orgs/{org_id}/transfer-owner",
       "/api/plugin-market/convert",
@@ -52647,9 +53397,11 @@
       "/api/repos/{owner}/{repo_name}/host-user",
       "/api/repos/{owner}/{repo_name}/rehost",
       "/api/repos/{owner}/{repo}/host-failure",
+      "/api/repos/{owner}/{repo}/issue-backfill",
       "/api/repos/{owner}/{repo}/issue-closed-autoclose",
       "/api/repos/{owner}/{repo}/sre-merge-exempt",
       "/api/repos/{owner}/{repo}/vcs-role",
+      "/api/repos/{owner}/{repo}/vcs-role/refresh",
       "/api/runtime/admin/machine-health/{runtime_id}/recalc",
       "/api/runtime/credentials/{cid}/worker-instances",
       "/api/runtime/pr-review-anchor",
@@ -52681,35 +53433,7 @@
       "/api/track/device-token",
       "/api/version-gate"
     ],
-    "removed": [
-      "/api/dashboard/ops/a2a-health",
-      "/api/dashboard/ops/error-logs",
-      "/api/dashboard/ops/error-logs/sources",
-      "/api/dashboard/ops/probe-now",
-      "/api/obs/alerts/rules/{rule_id}/notify",
-      "/api/obs/alerts/rules/{rule_id}/threshold",
-      "/api/obs/alerts/rules/{rule_id}/toggle",
-      "/api/obs/events",
-      "/api/obs/events/failed-result-gap",
-      "/api/obs/logs",
-      "/api/obs/logs/sources",
-      "/api/obs/metrics/series",
-      "/api/obs/overview",
-      "/api/obs/runtimes/history",
-      "/api/obs/slo",
-      "/api/obs/slo/{slo_id}",
-      "/api/obs/tokens/engines",
-      "/api/obs/tokens/issues/{issue_id}/stages",
-      "/api/obs/tokens/stages",
-      "/api/obs/tokens/tasks",
-      "/api/obs/trace",
-      "/api/obs/trace/stamp",
-      "/api/obs/trace/{trace}",
-      "/api/patrol/pipeline-advance",
-      "/api/patrol/scan",
-      "/api/settings/event-action-filters",
-      "/api/settings/event-action-filters/{rule_id}"
-    ],
+    "removed": [],
     "deprecated": [
       "/api/dashboard/efficiency"
     ],
@@ -52928,7 +53652,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 549,
+  "x-endpoint-count": 553,
   "x-groups": [
     "a2a",
     "agents",
@@ -52975,13 +53699,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "f1eae3eb64",
-  "x-generated-at": "2026-12-28T07:56:59.561571+00:00",
-  "tags": [],
-  "x-contract-missing-groups": [
-    "patrol"
-  ],
-  "x-contract-missing-operations": 0,
-  "x-contract-complete": false,
-  "x-contract-degraded-reason": "OpenAPI contract degraded: missing command groups [patrol]; endpoint_count=512 (baseline exact=549, baseline groups=44). Refusing to serve a contract that deviates from the baseline (see contracts/openapi_baseline.json and contracts/required_operations.json). For intentional changes, re-baseline: python scripts/regenerate_openapi.py --update-baseline --reason '<contract change note>'"
+  "x-source-commit": "87509d22c4",
+  "x-generated-at": "2026-12-28T03:51:15.371567+00:00"
 }

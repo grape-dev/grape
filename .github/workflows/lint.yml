@@ -138,10 +138,15 @@ jobs:
           node tests/js/test_issue_6916_skills_tab_restore.js
           # Runtimes engine list: row click opens detail; inline buttons keep @click.stop.
           node tests/js/test_runtimes_row_click_detail.js
+          # Issue #7889: API Key 行内展开/空授权引导/编辑高亮定位/焦点与 ARIA 状态
+          # 只由本套件守护；本 job 逐文件列举、无目录级兜底，未登记即 CI 零命中。
+          node tests/js/test_issue_7889_key_actions_feedback.js
           # Runtimes device card: effective/status-derived ✓ and collapsed offline engines.
           node tests/js/test_runtimes_device_effective_liveness.js
           # Sandbox template probe/effective status labels must stay localized (zh/en).
           node tests/js/test_sandbox_status_i18n.js
+          # Issue #8021: Loop skill picker scope filter, bounded preview cache, stale-response guard & 503 fallback.
+          node tests/js/test_issue_8021_skill_picker_preview.js
           node tests/js/test_issue_8062_status_i18n.js
       - name: "Issue #8062 runtime governance and device credential primitive (pytest)"
         # 逐文件白名单、无目录级兜底：去重仅展示层、归档过滤与恢复、凭据合并
@@ -1470,6 +1475,14 @@ jobs:
       - name: "jq capability contract gate (issue #7934)"
         run: |
           python scripts/check_jq_contract.py
+
+      - name: "Plugin-market probe admin gate + #6470 probe sandbox regression (issue #8110)"
+        # lint.yml 为逐文件清单式 pytest，无目录级兜底：#6470 探测白名单收缩 / args 结构化 /
+        # 沙箱 fail-closed 与 #8110 普通用户 probe=true 管理员门任一回归，不登记即 CI 零命中。
+        # 两套件互为回归锁：发布主干漏合入 #6470 同类防护时，合流前即可拦截。
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_6470_probe_sandbox.py \
+                            tests/mgmt/test_issue_8110_probe_admin_gate.py
 
 
   frontend-browser-baseline:

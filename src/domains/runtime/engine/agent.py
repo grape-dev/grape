@@ -3647,7 +3647,9 @@ def _submit_linked_repo_prs(task: dict, env: dict, main_repo_key: str = ""):
                     continue
 
             from src.domains.runtime.engine import branch_guard
-            with branch_guard.branch_lease(_rk, _wt_branch) as _lease:
+            with branch_guard.branch_lease(
+                    _rk, _wt_branch, task_id=str(task.get("id") or ""),
+                    session_id=str(env.get("GRAPE_ENGINE_SESSION_ID") or "")) as _lease:
                 if not _lease.get("ok"):
                     _why = _lease.get("reason") or "branch_locked"
                     log.warning(f"linked PR: branch lease rejected {_rk}:{_wt_branch}: "
@@ -4667,6 +4669,39 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
             "task %s missing service base env: %s; server dispatch should inject "
             "GRAPE_VCS_BASE_URL / GRAPE_ISSUE_BASE_URL / GRAPE_A2A_BASE_URL "
             "(worker env refresh covers historical snapshots)", tid, ",".join(_missing_svc_bases))
+    # git worktree 前置（coding/qa/sre，X 工作模型）：必须先建 worktree 再落地技能，
+    # 否则 cwd 被 .skills 物化占住（目录存在但无 .git）会导致 `git worktree add` 报
+    # "already exists"，coding agent 拿不到 git 基线后自行在项目根外建 worktree → 权限卡死。
+    # 见 coding-worktree-skill-collision.md §4.1（方案 A）。
+    # P2（vcs-env-token-boundary-audit）：不再把 GIT_ASKPASS 注入 agent env——git 操作走 `grape git`。
+    # Issue #2514：基线分叉/不可达 → WorkspaceBaselineError 在此显式阻断（不静默复用错基线），
+    # 返回 _error 由 _wrap 上报 failed，任务**不进入** Agent 执行。
+    # Issue #7705：engine 会话启动前登记——同 task 已有活跃会话先收敛，失败则拒绝启动。
+    _engine_session_id = ""
+    if tid:
+        try:
+            from src.domains.runtime.engine import engine_session as _es_start
+            _sess_res = _es_start.start_session_for_task(
+                tid, runtime_id=int(task.get("runtime_id") or 0),
+                runtime_session_id=str(task.get("runtime_session_id") or ""),
+                cwd=cwd)
+        except Exception as _sess_e:
+            _sess_res = {"ok": False, "reason": "session_register_failed",
+                         "detail": str(_sess_e)[:200]}
+        if not (_sess_res or {}).get("ok"):
+            _sess_msg = (f"[engine_session_conflict] task {tid} 会话启动被拒绝："
+                         f"{(_sess_res or {}).get('reason') or 'old_session_active'}")
+            log.error(_sess_msg)
+            try:
+                _res.dispose()
+            except Exception:
+                pass
+            return {"_error": _sess_msg, "_error_code": "ENGINE_SESSION_CONFLICT",
+                    "_started": False}
+        _engine_session_id = str((_sess_res or {}).get("session_id") or "")
+        if _engine_session_id:
+            env["GRAPE_ENGINE_SESSION_ID"] = _engine_session_id
+            task["_engine_session_id"] = _engine_session_id
     from src.domains.runtime.engine.repogit import WorkspaceBaselineError as _WsBaselineError
     from src.domains.runtime.vcs.platform_card import PlatformCardMissingError as _PlatformCardMissing
     from src.domains.runtime.engine import repogit
@@ -4728,7 +4763,11 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
                 no_progress_task={"repo_key": task.get("repo_key") or "",
                                   "skill": task.get("skill") or "",
                                   "env_extra": env},
-                event_seq=task.get("event_seq"))
+                event_seq=task.get("event_seq"),
+                session_id=_engine_session_id)
+            # Issue #3752：建树成功后会话 cwd 收敛到该 worktree——后续 .skills/
+            # .project-info 物化、git 操作与 GRAPE_GIT_DIR 必须同源，否则「工作区建好了、
+            # 会话却还在别的目录」会再次复现本单现场。
             if _wt and os.path.abspath(_wt) != os.path.abspath(cwd):
                 log.warning(f"task {tid}: rebind session cwd to issue worktree "
                             f"{cwd} -> {_wt} (repo={_wt_repo_key or '-'})")
@@ -4984,7 +5023,15 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
         log.warning(f"task {tid}: git write context inject failed: {_gwe}")
     if _wt:
         try:
-            repogit.begin_workspace_lease(_wt, task_id=tid, owner=_wt_agent)
+            _lease_ok = repogit.begin_workspace_lease(
+                _wt, task_id=tid, owner=_wt_agent, session_id=_engine_session_id)
+            if not _lease_ok:
+                _lease_msg = (f"[workspace_lease_busy] task {tid} 工作区租约被其它会话持有，"
+                              f"拒绝共用 {_wt}")
+                log.error(_lease_msg)
+                _res.dispose()
+                return {"_error": _lease_msg, "_error_code": "WORKSPACE_LEASE_BUSY",
+                        "_started": False}
         except Exception as _lease_e:
             log.warning(f"task {tid}: workspace lease write failed {_wt}: {_lease_e}")
     try:
@@ -6944,6 +6991,23 @@ def main():
     # `jq -r` 静默取空；启动期实测并在不可用时显式告警（warn-only，不阻断启动）。
     _start_jq_check(log_sink=lambda m: log.warning(m))
     _start_cli_version_check()
+    try:
+        from src.domains.runtime.engine.dependency_check import (
+            ensure_lock_store_health as _ensure_lock_store_health,
+        )
+        _ls_res = _ensure_lock_store_health(
+            log_sink=lambda m: log.warning(m), attempt_repair=True)
+        _ls_status = str(_ls_res.get("status") or "unknown")
+        if _ls_res.get("ok") and _ls_status == "writable":
+            log.info(f"lock store health: status={_ls_status} "
+                     f"path={_ls_res.get('lock_store_path') or '-'}")
+        else:
+            _ls_diag = _ls_res.get("diagnostic") or {}
+            log.warning(f"lock store health warning: status={_ls_status} "
+                        f"path={_ls_res.get('lock_store_path') or '-'} "
+                        f"repair={_ls_diag.get('repair_action') or '-'}")
+    except Exception as _lse:
+        log.warning(f"lock store startup health check failed: {_lse}")
 
     try:
         from src.domains.runtime.engine.contract_guard import (GUARD_DISABLE_ENV, http_alert_sink,
@@ -7136,8 +7200,34 @@ if __name__ == "__main__":
                       "python -m src.domains.runtime.distributed_locks_schema --ensure "
                       "in the worker install root", file=sys.stderr)
             raise SystemExit(_EXIT_PREFLIGHT_FAILED)
-        print(f"self-check ok: platform={sys.platform} euid_guard={'root' if _euid_is_root else 'nonroot'} "
-              f"task_path_imports=5 schema=ok")
+        _ls_status = "unknown"
+        _ls_ok = False
+        _ls_recovery = "确认锁库路径及其父目录对运行用户可写、文件系统非只读挂载，或通过 DEVOPS_DB_PATH 指向可写卷；仍失败时重装/升级 worker 包"
+        try:
+            from src.domains.runtime.engine.dependency_check import (
+                ensure_lock_store_health as _ensure_lock_store_health,
+                format_lock_store_diagnostic as _fmt_ls_diag,
+                LOCK_STORE_RECOVERY_HINT as _ls_recovery,
+            )
+            _ls_res = _ensure_lock_store_health(
+                log_sink=lambda m: print(m, file=sys.stderr),
+                attempt_repair=True)
+            _ls_status = str(_ls_res.get("status") or "unknown")
+            _ls_ok = bool(_ls_res.get("ok")) and _ls_status == "writable"
+            if not _ls_ok:
+                _ls_diag = _ls_res.get("diagnostic") or {}
+                print(f"self-check WARNING lock-store status={_ls_status}: "
+                      + _fmt_ls_diag(_ls_diag), file=sys.stderr)
+                print(f"self-check WARNING lock-store recovery: {_ls_recovery}",
+                      file=sys.stderr)
+        except Exception as _ls_err:
+            print(f"self-check WARNING lock-store probe failed: "
+                  f"{type(_ls_err).__name__}: {_ls_err}", file=sys.stderr)
+            print(f"self-check WARNING lock-store recovery: {_ls_recovery}",
+                  file=sys.stderr)
+        _selfcheck_head = ("self-check ok" if _ls_ok else "self-check warning")
+        print(f"{_selfcheck_head}: platform={sys.platform} euid_guard={'root' if _euid_is_root else 'nonroot'} "
+              f"task_path_imports=5 schema=ok lock_store={_ls_status}")
         raise SystemExit(0)
     if _euid_is_root and os.environ.get("GRAPE_ALLOW_ROOT_ENGINE") != "1":
         print("refusing to run the engine as root: workspace files would be root-owned and "

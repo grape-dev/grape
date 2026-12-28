@@ -58,7 +58,8 @@ class TestPrStateNormalization:
     def test_open_is_reviewable(self):
         out = idem.check_associated_pr_reviewable(
             REPO_KEY, PR, pr_reader=lambda rk, n: {"state": "open"})
-        assert out == {"reviewable": True, "state": "open", "reason": ""}, out
+        assert out == {"reviewable": True, "state": "open", "reason": "",
+                       "head_sha": ""}, out
 
     def test_gitlab_opened_is_reviewable(self):
         out = idem.check_associated_pr_reviewable(

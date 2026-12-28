@@ -1344,6 +1344,97 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/repos/{owner}/{repo}/vcs-role/refresh": {
+      "post": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Refresh VCS role binding for a repository",
+        "description": "Probes the provider with the target user's credential, persists the snapshot and converges the repo-level authz binding. Refreshing the caller is always allowed; refreshing another user requires organization or platform admin.",
+        "operationId": "repos_vcs_role_refresh",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台；空则按 managed_repos 解析",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台；空则按 managed_repos 解析"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/VcsRoleRefreshBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_or_admin"
+      }
+    },
     "/api/repos/{owner}/{repo}/host-failure": {
       "get": {
         "tags": [
@@ -1481,6 +1572,164 @@
           },
           "503": {
             "description": "Hosting ownership could not be read (REPO_OWNERSHIP_CHECK_UNAVAILABLE); retry later."
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/repos/{owner}/{repo}/issue-backfill": {
+      "post": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Batch sync historical issues",
+        "description": "Issue #7692: enqueue (or reuse) a batch that re-emits issue_opened for open issues not yet in the pipeline. Same repo runs at most one batch at a time; re-running skips already-backfilled issues via idempotency keys.",
+        "operationId": "repos_issue_backfill_start",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      },
+      "get": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Get historical issue backfill result",
+        "description": "Issue #7692: returns a batch (latest when batch_id empty) with per-issue success/failed/skipped status and reason.",
+        "operationId": "repos_issue_backfill_get",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
+          },
+          {
+            "name": "batch_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "批次 ID；空=最近一条",
+              "default": "",
+              "title": "Batch Id"
+            },
+            "description": "批次 ID；空=最近一条"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
           },
           "422": {
             "description": "Validation Error",
@@ -2667,7 +2916,7 @@
           "repos"
         ],
         "summary": "Get project knowledge",
-        "description": "Reads the authoritative project-knowledge baseline for a repository. `files` is a path->content dictionary (map<string,string>, authoritative); `files_index` is the ordered list projection of the same data (path/bytes/available/reason_code) for list-style consumers. `meta` carries commit/branches/updated/degraded; when degraded=true it also carries `degraded_reason` (code/detail/stage) and `fallback` (source + executable command with `<owner>/<repo>/<branch>` placeholders, e.g. `grape git-repo tree --owner <owner> --repo <repo> --ref <branch> --depth single`) so callers get a machine-readable reason and a fallback way to fetch data. `meta.sections_available` flags section content availability (do not string-match the literal N/A). Dual: user (JWT/API key) and session token (tk_, repo scope must match).",
+        "description": "Reads the authoritative project-knowledge baseline for a repository. `files` is a path->content dictionary (map<string,string>, authoritative); `files_index` is the ordered list projection of the same data (path/bytes/available/reason_code) for list-style consumers. Optional `section` query param returns only matching `## ` sections of markdown baseline files (case-insensitive exact-or-substring title match, concatenated across matches, total section content capped by PROJECT_INFO_SECTION_QUERY_CAP with truncation marker counted in the cap; default returns everything for backward compatibility). `meta` carries commit/branches/updated/degraded; when degraded=true it also carries `degraded_reason` (code/detail/stage) and `fallback` (source + executable command with `<owner>/<repo>/<branch>` placeholders, e.g. `grape git-repo tree --owner <owner> --repo <repo> --ref <branch> --depth single`) so callers get a machine-readable reason and a fallback way to fetch data. `meta.sections_available` flags section content availability (do not string-match the literal N/A). Dual: user (JWT/API key) and session token (tk_, repo scope must match).",
         "operationId": "repos_project_info",
         "parameters": [
           {
@@ -2687,6 +2936,42 @@
               "type": "string",
               "title": "Repo"
             }
+          },
+          {
+            "name": "section",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "可选章节名，仅返回匹配的 `## ` 章节；缺省返回全量（向后兼容）",
+              "default": "",
+              "title": "Section"
+            },
+            "description": "可选章节名，仅返回匹配的 `## ` 章节；缺省返回全量（向后兼容）"
+          },
+          {
+            "name": "full",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "缺省返回全文（向后兼容）；false 返回结构边界截断摘要",
+              "default": true,
+              "title": "Full"
+            },
+            "description": "缺省返回全文（向后兼容）；false 返回结构边界截断摘要"
+          },
+          {
+            "name": "summary_chars",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "description": "摘要路径字符上限（默认 8000，<=0 不截断）",
+              "default": 8000,
+              "title": "Summary Chars"
+            },
+            "description": "摘要路径字符上限（默认 8000，<=0 不截断）"
           }
         ],
         "responses": {
@@ -8859,12 +9144,33 @@
         ],
         "summary": "Probe Engines Now",
         "operationId": "dashboard_ops_probe_now",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -8890,12 +9196,33 @@
         ],
         "summary": "Get Error Log Sources",
         "operationId": "dashboard_ops_error_log_sources",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -8970,6 +9297,15 @@
               "type": "string",
               "default": "",
               "title": "Source"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -9067,12 +9403,33 @@
         ],
         "summary": "Get A2A Health",
         "operationId": "dashboard_ops_a2a_health",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -13614,12 +13971,33 @@
         "summary": "List event action filter rules",
         "description": "Lists all event action filter rules (hot-reloadable).",
         "operationId": "settings_event_action_filters",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -13635,7 +14013,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       },
       "post": {
         "tags": [
@@ -13644,15 +14022,26 @@
         "summary": "Add event action filter rule",
         "description": "Adds an event action filter rule (idempotent: skips an existing event_type x action combo).",
         "operationId": "settings_event_action_rule_create",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/EventActionFilterBody"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
@@ -13685,7 +14074,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/settings/event-action-filters/{rule_id}": {
@@ -13704,6 +14093,15 @@
             "schema": {
               "type": "integer",
               "title": "Rule Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -13748,7 +14146,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       },
       "delete": {
         "tags": [
@@ -13765,6 +14163,15 @@
             "schema": {
               "type": "integer",
               "title": "Rule Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -13799,7 +14206,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/settings/sandbox-templates": {
@@ -16791,7 +17198,7 @@
           "plugins"
         ],
         "summary": "Current installed plugin capabilities (agent refresh)",
-        "description": "Returns the currently available plugin capability list (B5-materialized state, degrade-first). Used by the agent to refresh capabilities within the same task after a confirmed install; bypasses the TTL cache to reflect the latest materialized state. Session-token requests are repo-scoped by the token itself.",
+        "description": "Returns the currently available plugin capability list (B5-materialized state, degrade-first). Used by the agent to refresh capabilities within the same task after a confirmed install: pass refresh=true to bypass the TTL cache and read the latest materialized state; default uses the TTL cache. Session-token requests are repo-scoped by the token itself.",
         "operationId": "plugins_agent_installed",
         "parameters": [
           {
@@ -16822,6 +17229,16 @@
               "type": "string",
               "default": "",
               "title": "Scene Id"
+            }
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Refresh"
             }
           }
         ],
@@ -24200,8 +24617,8 @@
         "tags": [
           "issues"
         ],
-        "summary": "Resume cancelled or failed issue",
-        "description": "Resumes a cancelled or failed requirement from its last completed stage.",
+        "summary": "Resume cancelled, failed or awaiting-input issue",
+        "description": "Resumes a cancelled, failed or awaiting-input requirement from its last completed stage: it returns to processing and the next stage is re-dispatched. The response carries the requirement's actual status and resumed=false when there is no next stage to dispatch, so callers see the state the row really holds.",
         "operationId": "issues_resume",
         "parameters": [
           {
@@ -24253,8 +24670,8 @@
         "tags": [
           "issues"
         ],
-        "summary": "Reactivate a waiting or failed issue (Agent)",
-        "description": "Issue #6905: worker session-only (tk_) Agent recovery for middle waiting states. Moves awaiting_input / pending_review / failed -> processing through the single transition implementation (stage falls back out of pending_review). Idempotent: active/processing return 200 ok:true changed:false reason=already_active. completed/cancelled are terminal and are refused with 409 ok:false reason=terminal_status; delivery-terminal issues (carrier PR merged + issue closed, including failed) are refused with 409 ok:false reason=terminal_delivery_suppressed because the resume is intentionally suppressed; any other unsupported current status returns reason=not_transitionable. Parameter/data failures never report success: missing repo/issue -> 400, unknown issue -> 404, internal error -> 500. Every 409 writes no state or audit, echoes current_status, lists allowed_transitions derived from the transition matrix (the terminal reopen/resume landing processing is included; empty when the resume is suppressed), and carries a reason-specific next_action that never points back at this endpoint. completed/cancelled next_action names reopen/resume as user/maintainer-only, which a session token cannot call. Repo scope of the worker session token (tk_) must match the issue.",
+        "summary": "Reactivate a waiting, failed or cancelled issue (Agent)",
+        "description": "Issue #6905/#7655: worker session-only (tk_) Agent recovery. Moves awaiting_input / pending_review / failed / cancelled -> processing through the single transition implementation, falling back stage out of pending_review/awaiting_input to the owner node and syncing task status. Issue #7655 makes a platform-compensation cancelled requirement reactivatable by this session-level entry: cancelled -> processing without an implicit re-dispatch (idempotent replay of the same a2a_event carries the re-run), so an agent can recover a cancelled issue and then declare awaiting-input. Idempotent: active/processing return 200 ok:true changed:false reason=already_active. completed is terminal and refused with 409 ok:false reason=terminal_status; delivery-terminal issues (carrier PR merged + issue closed, including cancelled/failed) are refused with 409 ok:false reason=terminal_delivery_suppressed because the resume is intentionally suppressed; a cancelled issue closed on VCS without a merged PR (non-delivery terminal) is refused with reason=issue_closed, matching the dispatch gate; any other unsupported current status returns reason=not_transitionable. Parameter/data failures never report success: missing repo/issue -> 400, unknown issue -> 404, internal error -> 500. Every 409 writes no state or audit, echoes current_status, lists allowed_transitions derived from the transition matrix (the terminal reopen/reactivate landing processing is included; empty when the resume is suppressed), and carries a reason-specific next_action that never points back at this endpoint. completed next_action names reopen as user/maintainer-only, which a session token cannot call. Repo scope of the worker session token (tk_) must match the issue.",
         "operationId": "issues_reactivate",
         "parameters": [
           {
@@ -24286,7 +24703,7 @@
             "description": "issue card does not exist"
           },
           "409": {
-            "description": "ok:false; reason=terminal_status|terminal_delivery_suppressed|not_transitionable; current_status echoes the real status; allowed_transitions is derived from the transition matrix, with processing included for the terminal reopen/resume landing (empty for delivery-terminal suppression); no side effects. next_action is reason-specific and never points back at this endpoint: completed->reopen, cancelled->resume (both user/maintainer-only), delivery-terminal->no reactivation needed."
+            "description": "ok:false; reason=terminal_status|terminal_delivery_suppressed|issue_closed|not_transitionable; current_status echoes the real status; allowed_transitions is derived from the transition matrix, with processing included for the terminal reopen/reactivate landing (empty for delivery-terminal/closed-issue suppression); no side effects. next_action is reason-specific and never points back at this endpoint: completed->reopen (user/maintainer-only), cancelled->delivery-terminal/closed-issue->no automatic reactivation needed (reopen the Issue first)."
           },
           "500": {
             "description": "internal transition error; no state written, ok is never true"
@@ -24713,7 +25130,7 @@
           "issues"
         ],
         "summary": "Agent declares issue awaiting-input (待澄清)",
-        "description": "vod/issue agent (or any agent_type in the issue's bound scene nodes, Issue #655) explicitly declares this issue needs user input: atomically moves active/processing/pending_review -> awaiting-input, writes the clarification questions to the task conversation and sends a static Feishu card. Session-only (tk_), repo scope must match the issue. Colocated with issues clarify (user reply) / issues clarifications (history). Idempotent when already awaiting_input: 200 ok:true changed:false reason=already_awaiting_input. Non-transitionable states fail distinguishably with 409 ok:false: reason=terminal_status for completed/cancelled, reason=not_transitionable for other states (e.g. failed). The failing branch echoes current_status, lists allowed_transitions derived from the transition matrix (including the processing landing of the terminal reopen/resume channel), and gives a reason-specific next_action (failed->`grape issues reactivate`, completed->`grape issues reopen`, cancelled->`grape issues resume`) with no side effects (status unchanged, no conversation write, no card). reopen/resume are user/maintainer-only and cannot be called by a session token. Parameter/data failures never report success: missing repo/issue -> 400, unknown issue -> 404, internal error -> 500.",
+        "description": "vod/issue agent (or any agent_type in the issue's bound scene nodes, Issue #655) explicitly declares this issue needs user input: atomically moves active/processing/pending_review -> awaiting-input, writes the clarification questions to the task conversation and sends a static Feishu card. Session-only (tk_), repo scope must match the issue. Colocated with issues clarify (user reply) / issues clarifications (history). Idempotent when already awaiting_input: 200 ok:true changed:false reason=already_awaiting_input. Non-transitionable states fail distinguishably with 409 ok:false: reason=terminal_status for completed/cancelled, reason=not_transitionable for other states (e.g. failed). The failing branch echoes current_status, lists allowed_transitions derived from the transition matrix (including the processing landing of the terminal reopen/reactivate channel), and gives a reason-specific next_action (failed->`grape issues reactivate`, completed->`grape issues reopen`, cancelled->`grape issues reactivate`) with no side effects (status unchanged, no conversation write, no card). reopen is user/maintainer-only; reactivate is callable by the worker session token (tk_), so a cancelled issue can be recovered without human intervention. Parameter/data failures never report success: missing repo/issue -> 400, unknown issue -> 404, internal error -> 500.",
         "operationId": "issues_awaiting-input",
         "parameters": [
           {
@@ -30207,12 +30624,12 @@
             }
           },
           {
-            "name": "role",
+            "name": "view",
             "in": "query",
             "required": true,
             "schema": {
               "type": "string",
-              "title": "Role"
+              "title": "View"
             }
           },
           {
@@ -30292,6 +30709,7 @@
           "context"
         ],
         "summary": "Search readable context artifacts",
+        "description": "Returns readable active artifacts at the version, ordered by unit_key and view. Omit q to list every readable artifact (bounded by limit and max_search_limit). q matches a unit_key prefix first, then ranked content terms; q=<unit_key> returns all views of that unit.",
         "operationId": "context_search",
         "parameters": [
           {
@@ -30401,6 +30819,7 @@
           "context"
         ],
         "summary": "Assemble bounded readable context artifacts",
+        "description": "Returns up to budget readable active artifacts in search order; no ranking and no synthesis.",
         "operationId": "context_assemble",
         "parameters": [
           {
@@ -30629,12 +31048,12 @@
             }
           },
           {
-            "name": "role",
+            "name": "view",
             "in": "query",
             "required": true,
             "schema": {
               "type": "string",
-              "title": "Role"
+              "title": "View"
             }
           },
           {
@@ -30735,12 +31154,12 @@
             }
           },
           {
-            "name": "role",
+            "name": "view",
             "in": "query",
             "required": true,
             "schema": {
               "type": "string",
-              "title": "Role"
+              "title": "View"
             }
           },
           {
@@ -34257,6 +34676,110 @@
           }
         ],
         "x-token-scope": "user_only"
+      }
+    },
+    "/api/orgs/{org_id}/personal-owner": {
+      "get": {
+        "tags": [
+          "orgs"
+        ],
+        "summary": "Get personal space owner status",
+        "operationId": "orgs_personal_owner_get",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Org Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_or_admin"
+      }
+    },
+    "/api/orgs/{org_id}/personal-owner/restore": {
+      "post": {
+        "tags": [
+          "orgs"
+        ],
+        "summary": "Restore personal space owner",
+        "operationId": "orgs_personal_owner_restore",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Org Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_or_admin"
       }
     },
     "/api/orgs/{org_id}/provision": {
@@ -38071,6 +38594,15 @@
               "default": "24h",
               "title": "Range"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -38188,6 +38720,15 @@
                 }
               ],
               "title": "Limit"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -38389,6 +38930,15 @@
               "default": true,
               "title": "Enabled"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -38450,6 +39000,15 @@
             "schema": {
               "type": "number",
               "title": "Threshold"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -38513,6 +39072,15 @@
               "type": "string",
               "default": "",
               "title": "Channels"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -38752,6 +39320,15 @@
               "default": 0,
               "title": "Offset"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -38796,12 +39373,33 @@
         "summary": "Log sources available in the caller's scope",
         "description": "Distinct log sources (master / worker names) present in the caller's visible scope.",
         "operationId": "obs_logs_sources",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -38846,6 +39444,15 @@
               "type": "boolean",
               "default": true,
               "title": "With Steps"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -38909,6 +39516,15 @@
               "type": "string",
               "title": "Issue Id"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -38953,12 +39569,33 @@
         "summary": "Backfill trace ids for legacy tasks",
         "description": "Backfill trace_id / pipeline_trace_id for tasks created before tracing existed.",
         "operationId": "obs_trace_stamp",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -39014,6 +39651,15 @@
               "type": "string",
               "default": "",
               "title": "Repo"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -39089,6 +39735,15 @@
               "default": 6,
               "title": "Hours"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -39133,15 +39788,26 @@
         "summary": "Register the issue covering an incident",
         "description": "Attach the link of the issue that already covers this incident to the incident ledger row (Issue #6809). The link is also backfilled onto same-upstream ledger rows inside the 6h family window, so subsequent joint alerts and fallback filing reuse it instead of prompting a duplicate issue. Unknown dedup_key returns 404.",
         "operationId": "obs_incident_issue_register",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/IncidentIssueBody"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
@@ -39245,6 +39911,15 @@
               "default": "",
               "title": "Before"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -39319,6 +39994,15 @@
               "default": 0,
               "title": "Promotion Age Hours"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -39383,6 +40067,15 @@
               "default": "",
               "title": "Issue"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -39436,6 +40129,15 @@
               "type": "integer",
               "default": 20,
               "title": "Limit"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -39521,6 +40223,15 @@
               "default": "minute",
               "title": "Resolution"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -39574,6 +40285,15 @@
               "type": "string",
               "default": "",
               "title": "Repo"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -39638,6 +40358,15 @@
               "default": "",
               "title": "Repo"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -39700,6 +40429,15 @@
               "type": "string",
               "default": "",
               "title": "Repo"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -39784,6 +40522,15 @@
               "default": "",
               "title": "Run Kind"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -39856,6 +40603,15 @@
               "default": "",
               "title": "Repo"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -39918,6 +40674,15 @@
               "type": "string",
               "default": "",
               "title": "Repo"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -40002,6 +40767,15 @@
               "type": "integer",
               "default": 24,
               "title": "Buckets"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -40189,6 +40963,15 @@
               "default": 0,
               "title": "Offset"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -40253,6 +41036,15 @@
               "default": "",
               "title": "Repo"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -40316,6 +41108,15 @@
               "default": "",
               "title": "Repo"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -40378,6 +41179,15 @@
               "type": "string",
               "default": "",
               "title": "Repo"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -40565,12 +41375,33 @@
         "summary": "Trigger one patrol scan round manually",
         "description": "Manually run one detection round (scan-only: detection + findings insert + terminal-findings retention cleanup; NO compensation and NO leader claim — compensation stays on the automatic leader-gated loop). The synchronous scan runs off the event loop via asyncio.to_thread. Single-flight: a scan already in progress returns 409 (the automatic leader-gated loop is the symmetric gate for automatic rounds).",
         "operationId": "patrol_scan_run",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -40586,7 +41417,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/patrol/pipeline-advance": {
@@ -40597,6 +41428,17 @@
         "summary": "Run one deterministic pipeline advance round",
         "description": "Manually run the DB-driven convergence pass: completed tasks whose Issue stage is still the completed agent are advanced by scene next/handoff (idempotent, independent of skills or in-process completion hooks). Does not require an explicit agent handoff; safe to call repeatedly.",
         "operationId": "patrol_pipeline_advance_run",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -40637,7 +41479,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/im/status": {
@@ -45320,6 +46162,39 @@
             "title": "Spec",
             "default": ""
           },
+          "mem_available_mb": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mem Available Mb"
+          },
+          "busy_slots": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Busy Slots"
+          },
+          "max_concurrent": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Concurrent"
+          },
           "acp_state_db_bytes": {
             "type": "number",
             "title": "Acp State Db Bytes",
@@ -45836,6 +46711,39 @@
             "type": "string",
             "title": "Spec",
             "default": ""
+          },
+          "mem_available_mb": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mem Available Mb"
+          },
+          "busy_slots": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Busy Slots"
+          },
+          "max_concurrent": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Concurrent"
           },
           "acp_state_db_bytes": {
             "type": "number",
@@ -47375,6 +48283,24 @@
         "title": "OAuthRegisterBody",
         "description": "OAuth 未绑定用户注册新 Grape 账号。"
       },
+      "ObsLogsBackfillBody": {
+        "properties": {
+          "since": {
+            "type": "string",
+            "title": "Since"
+          },
+          "until": {
+            "type": "string",
+            "title": "Until",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "since"
+        ],
+        "title": "ObsLogsBackfillBody"
+      },
       "OrgDefault": {
         "properties": {
           "org_id": {
@@ -47475,6 +48401,15 @@
             "type": "string",
             "title": "Target Base Sha",
             "default": ""
+          },
+          "allow_cross_issue": {
+            "type": "boolean",
+            "title": "Allow cross-issue merge",
+            "description": "Explicit opt-in for writing to an Issue/PR whose number differs from the current task Issue (parent/child/sibling/collaborating issues). Default false keeps the pre-release consistency guard. When true the guard re-authorizes instead of bypassing: the session token must belong to this repository and the target Issue must exist here (probe failure is fail-closed), and the allowed write is recorded in grape_t_release_guard_cross_issue_audit. Does not change body-anchor semantics for other issues beyond opting out for this request.",
+            "default": false,
+            "examples": [
+              true
+            ]
           }
         },
         "type": "object",
@@ -47949,6 +48884,32 @@
           },
           "meta": {
             "$ref": "#/components/schemas/ProjectInfoMeta"
+          },
+          "full": {
+            "type": "boolean",
+            "title": "Full",
+            "default": true
+          },
+          "summary": {
+            "type": "boolean",
+            "title": "Summary",
+            "default": false
+          },
+          "truncated": {
+            "type": "boolean",
+            "title": "Truncated",
+            "default": false
+          },
+          "summary_chars": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Summary Chars"
           }
         },
         "type": "object",
@@ -49052,6 +50013,22 @@
             "type": "integer",
             "title": "Pid",
             "default": 0
+          },
+          "spec": {
+            "type": "string",
+            "title": "Spec",
+            "default": ""
+          },
+          "max_concurrent": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Concurrent"
           }
         },
         "type": "object",
@@ -51204,6 +52181,17 @@
         ],
         "title": "VcsPlatformCardBody"
       },
+      "VcsRoleRefreshBody": {
+        "properties": {
+          "user_id": {
+            "type": "string",
+            "title": "User Id",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "VcsRoleRefreshBody"
+      },
       "VerifyTokenBody": {
         "properties": {
           "provider": {
@@ -52397,6 +53385,8 @@
       "/api/obs/sandbox-resource",
       "/api/obs/sandbox-setup",
       "/api/orgs/{org_id}/dispatches/{dispatch_id}/context/files",
+      "/api/orgs/{org_id}/personal-owner",
+      "/api/orgs/{org_id}/personal-owner/restore",
       "/api/orgs/{org_id}/provision/upgrade",
       "/api/orgs/{org_id}/transfer-owner",
       "/api/plugin-market/convert",
@@ -52407,9 +53397,11 @@
       "/api/repos/{owner}/{repo_name}/host-user",
       "/api/repos/{owner}/{repo_name}/rehost",
       "/api/repos/{owner}/{repo}/host-failure",
+      "/api/repos/{owner}/{repo}/issue-backfill",
       "/api/repos/{owner}/{repo}/issue-closed-autoclose",
       "/api/repos/{owner}/{repo}/sre-merge-exempt",
       "/api/repos/{owner}/{repo}/vcs-role",
+      "/api/repos/{owner}/{repo}/vcs-role/refresh",
       "/api/runtime/admin/machine-health/{runtime_id}/recalc",
       "/api/runtime/credentials/{cid}/worker-instances",
       "/api/runtime/pr-review-anchor",
@@ -52660,7 +53652,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 549,
+  "x-endpoint-count": 553,
   "x-groups": [
     "a2a",
     "agents",
@@ -52707,8 +53699,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "fcc124f989",
-  "x-generated-at": "2026-12-27T04:44:14.210402+00:00",
-  "change_reason": "absorb dev round 11: merge origin/dev into feat/weekly-mys-1221d-to-dev",
-  "updated_at": "2026-12-27T04:44:46.247617+00:00"
+  "x-source-commit": "87509d22c4",
+  "x-generated-at": "2026-12-28T03:56:00.165631+00:00",
+  "change_reason": "Issue #7521/#7692/#7665: regenerate from current tree after a2a dispatch fix, issue backfill, pr rework bypass, and patrol group restoration",
+  "updated_at": "2026-12-28T03:56:32.727475+00:00"
 }

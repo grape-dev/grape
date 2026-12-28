@@ -1192,11 +1192,11 @@ CREATE TABLE IF NOT EXISTS t_context_artifact (
     scope VARCHAR(191) NOT NULL,
     version INTEGER NOT NULL,
     unit_key VARCHAR(191) NOT NULL,
-    role VARCHAR(32) NOT NULL,
+    view VARCHAR(32) NOT NULL,
     visibility VARCHAR(16) NOT NULL,
     status VARCHAR(16) NOT NULL,
     content_hash VARCHAR(128) NOT NULL,
-    PRIMARY KEY (scope, version, unit_key, role)
+    PRIMARY KEY (scope, version, unit_key, view)
 )
 """,
     """
@@ -1314,7 +1314,7 @@ CREATE TABLE IF NOT EXISTS t_context_access (
     version INTEGER NULL,
     outcome VARCHAR(32) NOT NULL,
     unit_key VARCHAR(191) NOT NULL DEFAULT '',
-    role VARCHAR(32) NOT NULL DEFAULT '',
+    view VARCHAR(32) NOT NULL DEFAULT '',
     query TEXT NOT NULL,
     result_count INTEGER NOT NULL DEFAULT 0,
     content_hash VARCHAR(128) NOT NULL DEFAULT '',
@@ -1398,3 +1398,62 @@ _CONTEXT_INDEXES = (
 )
 
 
+
+
+# ===== grape-context targets and scheduling queue =====
+_GRAPE_CONTEXT_TARGET_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_grape_context_target (
+    id TEXT PRIMARY KEY,
+    target_key TEXT NOT NULL UNIQUE,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    sources_json TEXT NOT NULL DEFAULT '[]',
+    publish_state TEXT NOT NULL DEFAULT '',
+    publish_attempts INTEGER NOT NULL DEFAULT 0,
+    publish_next_retry_at REAL NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    aggregate_state_json TEXT NOT NULL DEFAULT '{}',
+    evolution_fingerprint TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT ''
+)
+"""
+
+_GRAPE_CONTEXT_UNIT_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_grape_context_unit (
+    id TEXT PRIMARY KEY,
+    target_key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    unit_key TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending',
+    force_flag INTEGER NOT NULL DEFAULT 0,
+    source_ref_json TEXT NOT NULL DEFAULT '{}',
+    source_hash TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at REAL NOT NULL DEFAULT 0,
+    generated_json TEXT NOT NULL DEFAULT '',
+    files_json TEXT NOT NULL DEFAULT '',
+    aggregate_delta_json TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0,
+    UNIQUE (target_key, kind, unit_key)
+)
+"""
+
+_GRAPE_CONTEXT_WEBHOOK_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_grape_context_webhook (
+    id TEXT PRIMARY KEY,
+    repo_key TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT '',
+    event_header TEXT NOT NULL DEFAULT '',
+    delivery_id TEXT NOT NULL,
+    payload_json MEDIUMTEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at REAL NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0,
+    UNIQUE (repo_key, delivery_id)
+)
+"""

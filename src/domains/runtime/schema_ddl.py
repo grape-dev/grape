@@ -695,6 +695,25 @@ CREATE TABLE IF NOT EXISTS grape_t_channel_health (
 )
 """
 
+# Issue #7705：任务引擎会话表。一个 task_id 可以有多次执行，每次执行一个会话；
+# 同一任务任意时刻至多一条 active 记录，cancelled/superseded 会话留作审计。
+_TASK_ENGINE_SESSIONS_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_task_engine_sessions (
+    id                 VARCHAR(64) NOT NULL PRIMARY KEY,
+    task_id            VARCHAR(64) NOT NULL DEFAULT '',
+    runtime_id         INTEGER NOT NULL DEFAULT 0,
+    runtime_session_id VARCHAR(255) NOT NULL DEFAULT '',
+    generation         VARCHAR(64) NOT NULL DEFAULT '',
+    cwd                VARCHAR(512) NOT NULL DEFAULT '',
+    status             VARCHAR(16) NOT NULL DEFAULT 'active',
+    error              VARCHAR(512) NOT NULL DEFAULT '',
+    started_at         VARCHAR(32) NOT NULL DEFAULT '',
+    ended_at           VARCHAR(32) NOT NULL DEFAULT '',
+    created_at         VARCHAR(32) NOT NULL DEFAULT '',
+    updated_at         VARCHAR(32) NOT NULL DEFAULT ''
+)
+"""
+
 _TAKEOVER_SESSIONS_DDL = """
 CREATE TABLE IF NOT EXISTS takeover_sessions (
     id                VARCHAR(64) PRIMARY KEY,
@@ -787,6 +806,8 @@ CREATE TABLE IF NOT EXISTS grape_t_webhook_inbox_archive (
 _WEBHOOK_INBOX_INDEXES = (
     ("grape_t_webhook_inbox", "idx_webhook_inbox_status_created",
      "(status, created_at(20))", "(status, created_at)"),
+    ("grape_t_webhook_inbox", "idx_webhook_inbox_created_id",
+     "(created_at(20), id)", "(created_at, id)"),
     ("grape_t_webhook_inbox_archive", "idx_webhook_inbox_archived",
      "(archived_at)", "(archived_at)"),
 )

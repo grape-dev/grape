@@ -306,7 +306,14 @@ def probe_invalid():
 
 
 @pytest.fixture(autouse=False)
-def plugin_market_stubs(request, cli_manifest_factory, probe_ok, probe_auth_required, probe_invalid):
+def plugin_market_stubs(request, monkeypatch, cli_manifest_factory, probe_ok,
+                        probe_auth_required, probe_invalid):
+    """把共享工厂/桩绑定为用例实例属性，供插件市场测试文件以 self._* 引用。
+
+    服务端探测白名单默认放开工厂命令（demo-weather/demo-mcp），仅探测执行路径读取，
+    用例可再用 monkeypatch.setenv 覆盖以验证白名单收缩语义。
+    """
+    monkeypatch.setenv("PLUGIN_MARKET_PROBE_EXEC_WHITELIST", "demo-weather,demo-mcp")
     inst = request.instance
     if inst is not None:
         inst._manifest_factory = cli_manifest_factory

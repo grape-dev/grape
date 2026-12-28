@@ -36,7 +36,7 @@ from ..aci import (
     StagedContent,
     VerifyReport,
     Visibility,
-    ViewRole,
+    View,
     VersionChanges,
     WriteOp,
     approval_valid,
@@ -148,7 +148,7 @@ class ContextEngine:
         *,
         version: int | None = None,
         unit_key: str = "",
-        role: str = "",
+        view: str = "",
         query: str = "",
         result_count: int = 0,
         content_hash: str = "",
@@ -163,7 +163,7 @@ class ContextEngine:
                     version=version,
                     outcome=outcome,
                     unit_key=unit_key or "",
-                    role=role or "",
+                    view=view or "",
                     query=query or "",
                     result_count=int(result_count or 0),
                     content_hash=content_hash or "",
@@ -226,15 +226,15 @@ class ContextEngine:
             if self._readable(env, ceiling, artifact, redactions)
         }
 
-    def _read_artifact(self, env: Envelope, version: int, unit_key: str, role: str) -> Artifact | None:
+    def _read_artifact(self, env: Envelope, version: int, unit_key: str, view: str) -> Artifact | None:
         if not self._can_read_scope(env, env.scope):
             return None
         try:
-            view_role = ViewRole(role)
+            view_value = View(view)
         except ValueError:
             return None
         state = self.store.get_artifact_read_state(
-            env.scope, version, unit_key, view_role.value)
+            env.scope, version, unit_key, view_value.value)
         if state is None:
             return None
         artifact, ceiling, redacted = state
@@ -243,32 +243,32 @@ class ContextEngine:
             return None
         return artifact
 
-    def read(self, env: Envelope, version: int, unit_key: str, role: str) -> Artifact | None:
-        artifact = self._read_artifact(env, version, unit_key, role)
+    def read(self, env: Envelope, version: int, unit_key: str, view: str) -> Artifact | None:
+        artifact = self._read_artifact(env, version, unit_key, view)
         if artifact is None:
             self._access(env, ReadOp.READ, AccessOutcome.NOT_FOUND, version=version,
-                         unit_key=unit_key, role=role)
+                         unit_key=unit_key, view=view)
             return None
         self._access(env, ReadOp.READ, AccessOutcome.FOUND, version=version,
-                     unit_key=unit_key, role=role, result_count=1,
+                     unit_key=unit_key, view=view, result_count=1,
                      content_hash=artifact.content_hash)
         return artifact
 
     def read_with_content(
-        self, env: Envelope, version: int, unit_key: str, role: str,
+        self, env: Envelope, version: int, unit_key: str, view: str,
     ) -> tuple[Artifact, bytes] | None:
-        artifact = self._read_artifact(env, version, unit_key, role)
+        artifact = self._read_artifact(env, version, unit_key, view)
         if artifact is None:
             self._access(env, ReadOp.READ, AccessOutcome.NOT_FOUND, version=version,
-                         unit_key=unit_key, role=role)
+                         unit_key=unit_key, view=view)
             return None
         data = self._content(artifact.content_hash)
         if data is None or content_hash(data) != artifact.content_hash:
             self._access(env, ReadOp.READ, AccessOutcome.NOT_FOUND, version=version,
-                         unit_key=unit_key, role=role)
+                         unit_key=unit_key, view=view)
             return None
         self._access(env, ReadOp.READ, AccessOutcome.FOUND, version=version,
-                     unit_key=unit_key, role=role, result_count=1,
+                     unit_key=unit_key, view=view, result_count=1,
                      content_hash=artifact.content_hash)
         return artifact, data
 
@@ -299,7 +299,7 @@ class ContextEngine:
         seen_hashes: set[str] = set()
 
         def _take(artifact: Artifact) -> bool:
-            key = (artifact.unit_key, artifact.role.value)
+            key = (artifact.unit_key, artifact.view.value)
             if key in seen or not self._readable(env, ceiling, artifact, redactions):
                 return False
             result.append(artifact)
@@ -447,11 +447,11 @@ class ContextEngine:
                      version=version, unit_key=start, result_count=len(out))
         return out
 
-    def cite(self, env: Envelope, version: int, unit_key: str, role: str) -> list[CitedClaim] | None:
-        artifact = self._read_artifact(env, version, unit_key, role)
+    def cite(self, env: Envelope, version: int, unit_key: str, view: str) -> list[CitedClaim] | None:
+        artifact = self._read_artifact(env, version, unit_key, view)
         if artifact is None:
             self._access(env, ReadOp.CITE, AccessOutcome.NOT_FOUND, version=version,
-                         unit_key=unit_key, role=role)
+                         unit_key=unit_key, view=view)
             return None
         claims = self.store.claims_for_unit(env.scope, version, unit_key)
         evidence_ids = {ev for claim in claims for ev in claim.evidence}
@@ -465,7 +465,7 @@ class ContextEngine:
         ]
         self._access(env, ReadOp.CITE,
                      AccessOutcome.FOUND if result else AccessOutcome.EMPTY,
-                     version=version, unit_key=unit_key, role=role,
+                     version=version, unit_key=unit_key, view=view,
                      result_count=len(result), content_hash=artifact.content_hash)
         return result
 
@@ -474,29 +474,29 @@ class ContextEngine:
         env: Envelope,
         version: int,
         unit_key: str,
-        role: str,
+        view: str,
         content_hash_value: str,
     ) -> bytes | None:
-        artifact = self._read_artifact(env, version, unit_key, role)
+        artifact = self._read_artifact(env, version, unit_key, view)
         if artifact is None:
             self._access(env, ReadOp.MATERIALIZE, AccessOutcome.NOT_FOUND, version=version,
-                         unit_key=unit_key, role=role, content_hash=content_hash_value)
+                         unit_key=unit_key, view=view, content_hash=content_hash_value)
             return None
         if artifact.content_hash != content_hash_value:
             self._access(env, ReadOp.MATERIALIZE, AccessOutcome.NOT_FOUND, version=version,
-                         unit_key=unit_key, role=role, content_hash=content_hash_value)
+                         unit_key=unit_key, view=view, content_hash=content_hash_value)
             return None
         data = self._content(content_hash_value)
         if data is None:
             self._access(env, ReadOp.MATERIALIZE, AccessOutcome.NOT_FOUND, version=version,
-                         unit_key=unit_key, role=role, content_hash=content_hash_value)
+                         unit_key=unit_key, view=view, content_hash=content_hash_value)
             return None
         if content_hash(data) != content_hash_value:
             self._access(env, ReadOp.MATERIALIZE, AccessOutcome.NOT_FOUND, version=version,
-                         unit_key=unit_key, role=role, content_hash=content_hash_value)
+                         unit_key=unit_key, view=view, content_hash=content_hash_value)
             return None
         self._access(env, ReadOp.MATERIALIZE, AccessOutcome.FOUND, version=version,
-                     unit_key=unit_key, role=role, content_hash=content_hash_value,
+                     unit_key=unit_key, view=view, content_hash=content_hash_value,
                      result_count=1)
         return data
 
@@ -670,13 +670,13 @@ class ContextEngine:
             current = self._current_manifest(
                 env.scope, version=state.current_version, ceiling=state.ceiling)
             current_artifacts = {
-                (a.unit_key, a.role.value): (a.visibility, a.content_hash)
+                (a.unit_key, a.view.value): (a.visibility, a.content_hash)
                 for a in (current.artifacts if current is not None else ())
             }
             for artifact in candidate.artifacts:
                 if visible_at(artifact.visibility, env.clearance):
                     continue
-                existing = current_artifacts.get((artifact.unit_key, artifact.role.value))
+                existing = current_artifacts.get((artifact.unit_key, artifact.view.value))
                 if existing == (artifact.visibility, artifact.content_hash):
                     continue
                 self._audit(env, op, AuditOutcome.INVALIDATED, base=base, idem_key=idem_key, approval_id=approval_id, reason=reason)
@@ -1260,7 +1260,7 @@ class ContextEngine:
         citation_id = f"cite:upload:{unit}:{content_hash_value[:12]}"
         artifact = Artifact(
             unit_key=unit,
-            role=ViewRole.SOURCE,
+            view=View.SOURCE,
             visibility=visibility,
             status=Lifecycle.ACTIVE,
             content_hash=content_hash_value,
@@ -1365,7 +1365,7 @@ class ContextEngine:
                 "op": "produce",
                 "scope": env.scope,
                 "artifacts": [
-                    (a.unit_key, a.role.value, a.visibility.value, a.status.value, a.content_hash)
+                    (a.unit_key, a.view.value, a.visibility.value, a.status.value, a.content_hash)
                     for a in contribution.artifacts
                 ],
                 "claims": [

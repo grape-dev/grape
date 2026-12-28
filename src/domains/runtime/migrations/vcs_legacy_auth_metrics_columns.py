@@ -40,14 +40,14 @@ def verify_vcs_legacy_auth_metrics_columns(conn=None) -> None:
     missing = [col for col, _ in COLUMNS if col not in present]
     if missing:
         raise RuntimeError(
-            f"202612180002 post_check 未收敛：{TABLE} 缺列 {missing}"
+            f"202612270007 post_check 未收敛：{TABLE} 缺列 {missing}"
             f"（不盖章，下次启动重试）")
-    log.info(f"202612180002 post_check 通过：{TABLE} vcs legacy auth 指标列齐全"
+    log.info(f"202612270007 post_check 通过：{TABLE} vcs legacy auth 指标列齐全"
              f"（{len(COLUMNS)} 列）")
 
 
 MIGRATION = {
-    "version": "202612180002",
+    "version": "202612270007",
     "name": "issue7455-vcs-legacy-auth-metrics-columns",
     "kind": "safe",
     "fn": add_vcs_legacy_auth_metrics_columns,

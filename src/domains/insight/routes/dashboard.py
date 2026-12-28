@@ -3,11 +3,13 @@ import hashlib
 import threading
 from collections import OrderedDict
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 
 from src.kernel.host_identity import engine_host
 
-from src.api.deps import check_repo_access, require_admin, require_no_session_token, require_org_member
+from src.api.deps import (check_repo_access, get_user_or_none,
+                          require_admin as _require_admin,
+                          require_no_session_token, require_org_member)
 
 from src.kernel.time_utils import normalize_event_time, db_now_str
 from src.domains.insight.observability.engine_probe import get_probe_results
@@ -19,6 +21,14 @@ from src.domains.mgmt import public as _mgmt_dash
 from src.kernel.subgroup_routing import add_subgroup_routes
 
 _LOCAL_HOSTNAME_CACHE = {"v": None}
+
+def require_admin(
+    request: Request = None,
+    authorization: str = Header(None),
+    _contract_visibility: dict | None = Depends(get_user_or_none),
+) -> dict:
+    return _require_admin(request=request, authorization=authorization)
+
 
 
 def _parse_role_tags(raw: str) -> list:
@@ -345,7 +355,6 @@ def get_efficiency_flow_board(repo: str = "", weeks: int = 12,
                               group_by: str = "all",
                               user: dict = Depends(require_org_member)):
     from src.kernel.repo_key import to_repo_key
-    from src.kernel.session_manager import db, db_lock
     from src.domains.insight.observability.efficiency import build_board
 
     repo_keys = []
@@ -577,61 +586,64 @@ def get_ops_overview(repo: str = "", user: dict = Depends(require_org_member)):
     _runtime_rows: list = []
     _today_rows: list = []
 
-    with db_lock:
-        c = db.cursor()
-        try:
-            _task_status_rows = list(_rt_dash.dashboard_task_status_counts(
-                _repo_params, _filter_org_id))
-        except Exception as _e:
-            _note("tasks", _e)
-        try:
-            _issue_status_rows = list(_rt_dash.dashboard_issue_latest_status_counts(
-                _repo_params, _filter_org_id))
-        except Exception as _e:
-            _note("tasks", _e)
-        try:
-            _stuck_rows = list(_rt_dash.dashboard_stuck_tasks(
-                stuck_cutoff, _repo_params, _filter_org_id,
-                progress_cutoff=progress_cutoff))
-        except Exception as _e:
-            _note("tasks", _e)
-        try:
-            _failed_rows = list(_rt_dash.dashboard_failed_tasks(
-                _repo_params, _filter_org_id))
-        except Exception as _e:
-            _note("tasks", _e)
-        try:
-            _task_by_source_rows = list(_rt_dash.dashboard_task_by_source(
-                _repo_params, _filter_org_id))
-        except Exception as _e:
-            _note("tasks", _e)
-        try:
-            _worker_rows = list(_rt_dash.dashboard_worker_rows(
-                _stale_cutoff, _filter_org_id, _uname, repo_key, repo))
-        except Exception as _e:
-            _note("workers", _e)
-        try:
-            _local_rts = list(_rt_dash.dashboard_local_runtimes(_filter_org_id))
-        except Exception as _e:
-            _note("workers", _e)
-        try:
-            _running_count_rows = list(_rt_dash.dashboard_running_counts(_filter_org_id, _repo_params))
-        except Exception as _e:
-            _note("runtimes", _e)
-        try:
-            _avg_duration_rows = list(_rt_dash.dashboard_avg_durations(_filter_org_id, _repo_params))
-        except Exception as _e:
-            _note("runtimes", _e)
-        try:
-            _runtime_rows = list(_rt_dash.dashboard_runtime_rows(
-                _filter_org_id, _uname, repo, _repo_params))
-        except Exception as _e:
-            _note("runtimes", _e)
-        try:
-            _today_rows = list(_rt_dash.dashboard_today_status_counts(
-                today_prefix, _repo_params, _filter_org_id))
-        except Exception as _e:
-            _note("tasks", _e)
+    # Read-only endpoint: do NOT hold the global db_lock. Holding it while
+    # aggregating agent_tasks starved every other API request behind the 2s lock
+    # budget (503 db_lock_acquire_timeout). Without db_lock held, the runtime
+    # helpers below use dedicated read cursors (_any_cursor -> read_cursor_for).
+
+    try:
+        _task_status_rows = list(_rt_dash.dashboard_task_status_counts(
+            _repo_params, _filter_org_id))
+    except Exception as _e:
+        _note("tasks", _e)
+    try:
+        _issue_status_rows = list(_rt_dash.dashboard_issue_latest_status_counts(
+            _repo_params, _filter_org_id))
+    except Exception as _e:
+        _note("tasks", _e)
+    try:
+        _stuck_rows = list(_rt_dash.dashboard_stuck_tasks(
+            stuck_cutoff, _repo_params, _filter_org_id,
+            progress_cutoff=progress_cutoff))
+    except Exception as _e:
+        _note("tasks", _e)
+    try:
+        _failed_rows = list(_rt_dash.dashboard_failed_tasks(
+            _repo_params, _filter_org_id))
+    except Exception as _e:
+        _note("tasks", _e)
+    try:
+        _task_by_source_rows = list(_rt_dash.dashboard_task_by_source(
+            _repo_params, _filter_org_id))
+    except Exception as _e:
+        _note("tasks", _e)
+    try:
+        _worker_rows = list(_rt_dash.dashboard_worker_rows(
+            _stale_cutoff, _filter_org_id, _uname, repo_key, repo))
+    except Exception as _e:
+        _note("workers", _e)
+    try:
+        _local_rts = list(_rt_dash.dashboard_local_runtimes(_filter_org_id))
+    except Exception as _e:
+        _note("workers", _e)
+    try:
+        _running_count_rows = list(_rt_dash.dashboard_running_counts(_filter_org_id, _repo_params))
+    except Exception as _e:
+        _note("runtimes", _e)
+    try:
+        _avg_duration_rows = list(_rt_dash.dashboard_avg_durations(_filter_org_id, _repo_params))
+    except Exception as _e:
+        _note("runtimes", _e)
+    try:
+        _runtime_rows = list(_rt_dash.dashboard_runtime_rows(
+            _filter_org_id, _uname, repo, _repo_params))
+    except Exception as _e:
+        _note("runtimes", _e)
+    try:
+        _today_rows = list(_rt_dash.dashboard_today_status_counts(
+            today_prefix, _repo_params, _filter_org_id))
+    except Exception as _e:
+        _note("tasks", _e)
 
     task_status_counts = {"queued": 0, "dispatched": 0, "running": 0,
                           "completed": 0, "failed": 0, "blocked": 0,
@@ -1900,11 +1912,15 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
     except Exception:
         pass
 
-    from src.domains.mgmt.public import repo_url as _repo_page_url
+    from src.domains.mgmt.repo_web_urls import (
+        issue_path_segment as _issue_path_segment,
+        repo_url as _repo_page_url,
+    )
 
     return {
         "repo": _actual_repo_key,
         "web_url": _repo_page_url(_actual_repo_key),
+        "web_issue_segment": _issue_path_segment(_actual_repo_key),
         "role": role,
         "dev_scene": dev_scene,
         "advanced_options": advanced_options,

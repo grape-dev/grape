@@ -60,6 +60,19 @@ def _post_package(manifest, extra_files=None, token=None):
         headers={"Authorization": f"Bearer {token or _token()}"})
 
 
+@pytest.fixture
+def _admin_identity():
+    """管理台身份覆盖：probe 路由的管理员闸门接受 token_type=admin。
+
+    普通用户身份沿用真实 `tk_` 会话 token 用例（见 TestProbeRequiresAdmin 的 403 路径）。
+    """
+    from src.api.deps import get_current_user_or_api_key_or_admin
+
+    app.dependency_overrides[get_current_user_or_api_key_or_admin] = lambda: {"token_type": "admin"}
+    yield
+    app.dependency_overrides.pop(get_current_user_or_api_key_or_admin, None)
+
+
 class TestAuth:
     def test_validate_requires_auth(self):
         assert client.post("/api/plugin-market/validate", json={"manifest": {}}).status_code == 401
@@ -76,7 +89,9 @@ class TestManifestGate:
         assert body["valid"] is True
         assert body["errors"] == []
 
-    def test_probe_true_without_exec_whitelist_refused(self):
+    def test_probe_true_without_exec_whitelist_refused(self, _admin_identity):
+        # 安全门禁：probe=true 会以子进程真实执行 command；exec 白名单未声明必须拒绝而非执行。
+        # probe 已限管理员，本用例以管理员身份越过过渡期闸门验证探测层拒绝语义。
         m = self._manifest_factory()
         m.pop("permissions")
         r = client.post(
@@ -158,6 +173,34 @@ class TestPackageGate:
             headers={"Authorization": f"Bearer {_token()}"})
         assert r.status_code == 413
         assert "大小上限" in r.json()["detail"]["message"]
+
+
+class TestProbeRequiresAdmin:
+    """过渡期闸门：探测会以子进程执行命令，普通用户不得开启 probe。"""
+
+    def test_validate_probe_true_for_normal_user_403(self):
+        r = client.post(
+            "/api/plugin-market/validate",
+            json={"manifest": self._manifest_factory(), "probe": True},
+            headers={"Authorization": f"Bearer {_token()}"})
+        assert r.status_code == 403
+
+    def test_validate_package_probe_true_for_normal_user_403(self):
+        r = client.post(
+            "/api/plugin-market/validate-package",
+            data={"probe": "true"},
+            files={"file": ("plugin.zip", _zip_bytes(self._manifest_factory()), "application/zip")},
+            headers={"Authorization": f"Bearer {_token()}"})
+        assert r.status_code == 403
+
+    def test_validate_probe_true_for_admin_reaches_probe_stage(self, _admin_identity):
+        # 管理员越过过渡期闸门：请求进入校验并返回结构化报告，而非 403
+        r = client.post(
+            "/api/plugin-market/validate",
+            json={"manifest": self._manifest_factory(), "probe": True},
+            headers={"Authorization": f"Bearer {_token()}"})
+        assert r.status_code == 200
+        assert "errors" in r.json()
 
 
 class TestRouteContract:

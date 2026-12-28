@@ -13,7 +13,7 @@ def _owner_bundle(org_id: str) -> str:
         from src.domains.mgmt.user.org_db import is_org_personal
         if is_org_personal(org_id):
             return "personal-owner"
-    except Exception as exc:
+    except Exception as exc:  
         log.warning(f"authz owner bundle lookup failed org={org_id}: {exc}")
     return "org-owner"
 
@@ -33,7 +33,7 @@ def migrate_personal_owners(*, dry_run: bool = False) -> dict:
             )
             rows = c.fetchall()
             org_db.db.commit()
-    except Exception as exc:
+    except Exception as exc:  
         log.warning(f"personal owner migration scan failed: {exc}")
         return {"dry_run": dry_run, "candidates": 0, "switched": 0, "failed": 0, "error": str(exc)}
     candidates = [(str(r[0]), str(r[1])) for r in rows if r and r[0] and r[1]]
@@ -44,7 +44,7 @@ def migrate_personal_owners(*, dry_run: bool = False) -> dict:
         try:
             sync_owner(org_id, owner_id)
             out["switched"] += 1
-        except Exception as exc:
+        except Exception as exc:  
             out["failed"] += 1
             log.warning(f"personal owner migration failed org={org_id}: {exc}")
     return out
@@ -86,18 +86,24 @@ def converge_role(ref: str, org_id: str, bundle: str) -> dict:
     sub = _subject(ref)
     if not sub:
         return {"granted": False, "revoked": [], "protected": False}
+    current = _active_codes(sub["id"], scope)
+    if (bundle != "personal-owner"
+            and any(code in ("personal-owner", "org-owner") for code in current)
+            and _owner_bundle(org_id) == "personal-owner"):
+        return {"granted": False, "revoked": [], "protected": True}
     granted = False
     revoked: list[str] = []
     protected = False
-    for op, code in plan_converge(_active_codes(sub["id"], scope), bundle):
+    for op, code in plan_converge(current, bundle):
         if op == "grant":
             service.grant(ref, code, scope, granted_by="system")
             granted = True
             continue
         try:
-            service.revoke(ref, code, scope)
+            service.revoke(ref, code, scope, operator_id="system", operator_type="system",
+                           operator_source="system:membership_sync")
             revoked.append(code)
-        except ValueError as exc:
+        except ValueError as exc:  
             if str(exc) != "LAST_OWNER_PROTECTED":
                 raise
             protected = True
@@ -109,7 +115,7 @@ def sync_owner(org_id: str, user_id: str) -> None:
         return
     try:
         converge_role(f"grape:{user_id}", org_id, _owner_bundle(org_id))
-    except Exception as exc:
+    except Exception as exc:  
         log.warning(f"authz sync_owner failed org={org_id} user={user_id}: {exc}")
 
 
@@ -121,7 +127,7 @@ def sync_member(org_id: str, user_id: str, role: str) -> None:
         return
     try:
         converge_role(f"grape:{user_id}", org_id, bundle)
-    except Exception as exc:
+    except Exception as exc:  
         log.warning(f"authz sync_member failed org={org_id} user={user_id} role={role}: {exc}")
 
 
@@ -136,10 +142,11 @@ def remove_member(org_id: str, user_id: str) -> None:
             return
         for code in _ORG_BUNDLES:
             try:
-                service.revoke(ref, code, scope)
-            except Exception as exc:
+                service.revoke(ref, code, scope, operator_id="system", operator_type="system",
+                               operator_source="system:membership_sync")
+            except Exception as exc:  
                 log.warning(f"authz remove_member revoke {code} org={org_id} user={user_id}: {exc}")
-    except Exception as exc:
+    except Exception as exc:  
         log.warning(f"authz remove_member failed org={org_id} user={user_id}: {exc}")
 
 
@@ -155,6 +162,7 @@ def purge_org(org_id: str, operator_id: str = "system") -> None:
             (t, t, f"org:{org_id}", f"org:{org_id}/repo:%"),
         )
         revoked = int(cur.rowcount or 0)
+        
         row = c.execute("SELECT v FROM grape_t_auth_meta WHERE k='binding_version'").fetchone()
         try:
             version = int(row["v"]) + 1 if row else 1
@@ -163,11 +171,12 @@ def purge_org(org_id: str, operator_id: str = "system") -> None:
         c.execute("REPLACE INTO grape_t_auth_meta(k,v) VALUES('binding_version',?)", (str(version),))
         c.commit()
         log.info(f"authz purge_org org={org_id} revoked={revoked}")
+        
         service._audit_change("authz_org_purged", {
             "org_id": org_id,
             "scope": f"org:{org_id}",
             "revoked_bindings": revoked,
             "operator_id": str(operator_id or "system"),
         })
-    except Exception as exc:
+    except Exception as exc:  
         log.warning(f"authz purge_org failed org={org_id}: {exc}")

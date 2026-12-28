@@ -112,6 +112,7 @@
         "qa_review_downstream_coding_active",
         "qa_review_same_head_duplicate",
         "qa_verdict_duplicate",
+        "qa_verdict_baseline_evidence_duplicate",
         "qa_verdict_head_aligned",
         "qa_verdict_infra_error_retry",
         "qa_verdict_mustfix_duplicate",
@@ -246,6 +247,40 @@
     "head_anchor": {
       "type": "string",
       "description": "Issue #6406: explicit caller-supplied worktree/delivery head anchor; empty when none was supplied."
+    },
+    "bypass_reason": {
+      "type": "string",
+      "description": "Issue #7521: present in detail when a closed Issue gate was bypassed. issue_closed_prematurely_pr_open = the Issue was closed prematurely but the associated PR is still open, so a rework dispatch (coding) was allowed. Recorded together with an event_skipped audit row so the bypass is traceable."
+    },
+    "associated_pr_number": {
+      "type": "string",
+      "description": "Issue #6521 / #7521: associated PR number echoed in detail on a closed-Issue gate decision (allow or reject), so the caller sees which PR the attribution is based on."
+    },
+    "associated_pr_state": {
+      "type": "string",
+      "enum": [
+        "open",
+        "merged",
+        "closed",
+        "unknown"
+      ],
+      "description": "Issue #6521 / #7521: normalized associated PR lifecycle state (pulls.get head). Only open allows a premature-close rework dispatch; merged / closed / unknown keep the rejection and carry recovery_action / alternatives."
+    },
+    "reanchor_head": {
+      "type": "boolean",
+      "description": "Issue #7521: true when the caller-supplied head anchor differs from the live PR head but the rework dispatch was still allowed (head advancement does not block rework). compared_head_sha / compared_live_head_sha carry both sides for the audit."
+    },
+    "recovery_action": {
+      "type": "string",
+      "description": "Issue #6181 / #7521: machine-readable recovery action for a lifecycle rejection (reopen / force_retry / manual / ignore / none). On an issue_closed_prematurely rejection with a merged/closed/unknown associated PR it is reopen."
+    },
+    "alternatives": {
+      "type": "array",
+      "description": "Issue #5260 / #7521: executable alternatives attached to a closed-Issue rejection (reopen / new-issue / PR-level handoff), each with a ready-to-run command so the caller can self-serve without trial-and-error.",
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      }
     },
     "head_anchor_source": {
       "type": "string",

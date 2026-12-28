@@ -9,9 +9,10 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 
 from src.kernel.config import log
-from src.kernel.issue_ident import native_issue_number
+from src.kernel.issue_ident import native_issue_number  
 
-from src.domains.mgmt.autopilot_state import (
+
+from src.domains.mgmt.autopilot_state import (  
     AUTOPILOT_EMPTY_INSTRUCTION_REASON,
     AUTOPILOT_STATE_BLOCKED_EMPTY_INSTRUCTION,
     AUTOPILOT_STATE_OK,
@@ -41,6 +42,9 @@ from src.domains.mgmt.sandbox_templates import (  # noqa: E402
     unbind_sandbox_template_binding,
     upsert_sandbox_template_binding,
 )
+
+
+
 
 def is_write_repo_agent(agent_name: str) -> bool:
     from src.domains.mgmt.user.repo_credential_guard import is_write_repo_agent as _impl
@@ -103,6 +107,7 @@ def _mgmt_cursor(write: bool = False):
         except Exception:
             pass
 
+
 _TABLES: dict[str, set[str]] = {
     "managed_repos": {
         "repo_key", "repo_owner", "repo_name", "full_name", "webhook_id", "dev_scene",
@@ -110,6 +115,7 @@ _TABLES: dict[str, set[str]] = {
         "host_status", "scene_recommend_config", "org_id", "host_user_id", "webhook_secret",
         "bot_token_status", "host_vcs_username", "host_step", "host_error", "host_updated_at",
         "bot_gitcode_token", "gitcode_webhook_token", "bot_github_token", "github_webhook_token",
+        
         "vcs_status", "vcs_missing_since", "vcs_last_error_code", "vcs_last_error_at",
         "vcs_probe_result", "vcs_probe_at", "vcs_next_probe_at", "vcs_fail_count",
     },
@@ -146,6 +152,7 @@ _TABLES: dict[str, set[str]] = {
         "issue_number", "max_retry", "enabled", "last_run_at", "next_run_at", "created_at",
         "updated_at", "created_by", "agent_type", "instruction", "skill_name",
         "engine_runtime_ids", "custom_fields", "work_branch",
+        
         "dispatch_state", "dispatch_state_reason", "dispatch_state_at",
     },
     "grape_accounts": {
@@ -188,6 +195,8 @@ def fetch_rows(table: str, columns: list[str], where: str = "", params: tuple = 
         with db_registry.cursor("mgmt") as c:
             c.execute(sql, params)
             return [tuple(r) for r in c.fetchall()]
+    
+    
     from src.kernel import session_manager
     from src.kernel.session_manager import _is_mysql_backend
 
@@ -209,9 +218,13 @@ def fetch_one(table: str, columns: list[str], where: str = "", params: tuple = (
 
 
 
+
 def get_repo_field(repo_key: str, field: str) -> Any:
     row = fetch_one("managed_repos", [field], "repo_key=%s", (repo_key,))
     return row[0] if row else None
+
+
+
 
 
 
@@ -232,15 +245,21 @@ def set_repo_fields(repo_key: str, fields: dict[str, Any]) -> int:
         return int(c.rowcount or 0)
 
 
+
+
+
+
+
+
 _VCS_HEALTH_COLUMNS: tuple[str, ...] = (
-    "vcs_status",
-    "vcs_missing_since",
-    "vcs_last_error_code",
-    "vcs_last_error_at",
-    "vcs_probe_result",
-    "vcs_probe_at",
-    "vcs_next_probe_at",
-    "vcs_fail_count",
+    "vcs_status",          
+    "vcs_missing_since",   
+    "vcs_last_error_code", 
+    "vcs_last_error_at",   
+    "vcs_probe_result",    
+    "vcs_probe_at",        
+    "vcs_next_probe_at",   
+    "vcs_fail_count",      
 )
 _VCS_HEALTH_INT_COLUMNS = {"vcs_fail_count"}
 
@@ -279,7 +298,7 @@ def set_repo_vcs_health(repo_key: str, fields: dict[str, Any]) -> int:
         finally:
             try:
                 c.close()
-            except Exception as _e:
+            except Exception as _e:  
                 logging.getLogger(__name__).debug("close cursor failed: %s", _e)
 
 
@@ -363,9 +382,9 @@ def _is_legacy_org_scene_nodes(nodes) -> bool:
 
 
 def migrate_org_scene_vod_node() -> list[dict]:
-    import json as _json
+    import json as _json  
 
-    from src.domains.mgmt.pipeline_config import (
+    from src.domains.mgmt.pipeline_config import (  
         ORG_SCENE_DESCRIPTION,
         ORG_SCENE_NODES,
         _get_scene_columns,
@@ -438,7 +457,7 @@ def migrate_org_scene_vod_node() -> list[dict]:
             touched.append((str(scene_id or ""), str(repo_key or "")))
     if touched:
         try:
-            from src.domains.mgmt.pipeline_config import invalidate_scene_cache
+            from src.domains.mgmt.pipeline_config import invalidate_scene_cache  
             for scene_id, repo_key in touched:
                 invalidate_scene_cache(scene_id, repo_key)
         except Exception:
@@ -447,7 +466,7 @@ def migrate_org_scene_vod_node() -> list[dict]:
 
 
 def normalize_org_scene_node_names() -> int:
-    import json as _json
+    import json as _json  
 
     name_by_id = {
         "org_vod": "vod",
@@ -483,6 +502,7 @@ def normalize_org_scene_node_names() -> int:
                 (_json.dumps(nodes, ensure_ascii=False), row[0]),
             )
             changed += 1
+        
         market_rows = c.execute(
             "SELECT id, nodes_json FROM scene_market "
             "WHERE name='org' AND source='official'"
@@ -513,9 +533,9 @@ def normalize_org_scene_node_names() -> int:
 
 
 def fill_org_scene_template_nodes() -> list[dict]:
-    import json as _json
+    import json as _json  
 
-    from src.domains.mgmt.pipeline_config import (
+    from src.domains.mgmt.pipeline_config import (  
         ORG_SCENE_NODES,
         fill_scene_nodes_skill_id,
     )
@@ -532,7 +552,7 @@ def fill_org_scene_template_nodes() -> list[dict]:
         for row in rows:
             try:
                 nodes = _json.loads(row[3] or "[]")
-            except Exception as _e:
+            except Exception as _e:  
                 log.debug(f"fill_org_scene_template_nodes: skip scene {row[1]!r}: {_e}")
                 continue
             if not isinstance(nodes, list) or len(nodes) != len(canonical) - 1:
@@ -562,17 +582,17 @@ def fill_org_scene_template_nodes() -> list[dict]:
             touched.append((str(row[1] or ""), str(row[2] or "")))
     if touched:
         try:
-            from src.domains.mgmt.pipeline_config import invalidate_scene_cache
+            from src.domains.mgmt.pipeline_config import invalidate_scene_cache  
             for scene_id, repo_key in touched:
                 invalidate_scene_cache(scene_id, repo_key)
-        except Exception as _e:
+        except Exception as _e:  
             log.debug(f"fill_org_scene_template_nodes: cache invalidation failed: {_e}")
     return changes
 
 
 def refresh_official_org_scene_template(pipelines_path: str) -> int:
-    import json as _json
-    import os as _os
+    import json as _json  
+    import os as _os  
 
     if not _os.path.exists(pipelines_path):
         return 0
@@ -665,6 +685,9 @@ def repo_issue_url(repo_key: str, issue_number) -> str:
     from src.domains.mgmt.repo_web_urls import issue_url as _impl
 
     return _impl(repo_key, issue_number)
+
+
+
 
 
 _OFFICIAL_FEEDBACK_SCOPES = ("official",)
@@ -767,11 +790,13 @@ _SCENE_CONTENT_COLS = (
     "obs_icon_key", "preset_custom_fields",
 )
 
+
 _SCENE_FIELD_ALIASES: dict[str, str] = {
     "market_desc": "market_description",
     "tags_str": "tags",
 }
 _SCENE_REQUIRED = ("name", "source", "scope")
+
 
 _SCENE_CATEGORY_COLS = ("cat_l1_id", "cat_l2_id", "category_id")
 
@@ -780,7 +805,7 @@ def _scene_category_backfill_cols(payload: dict[str, Any], old_category_id: int,
                                   old_l1: int, old_l2: int) -> list[str]:
     changed: list[str] = []
     if "cat_l1_id" in payload:
-        from src.kernel.category import sync_category_target
+        from src.kernel.category import sync_category_target  
         l1, l2 = sync_category_target(payload.get("cat_l1_id"), payload.get("cat_l2_id"),
                                       old_l1, old_l2)
         payload["cat_l1_id"], payload["cat_l2_id"] = l1, l2
@@ -791,6 +816,7 @@ def _scene_category_backfill_cols(payload: dict[str, Any], old_category_id: int,
     new_category_id = int(payload.get("category_id") or 0)
     if new_category_id and new_category_id != int(old_category_id or 0):
         changed.append("category_id")
+    
     return [col for col in _SCENE_CATEGORY_COLS if col in changed]
 
 
@@ -837,12 +863,16 @@ def set_scene_nodes(nodes_json: str, scene_id: str | None = None, row_id: int | 
             return {"action": "mismatch", "changed": 0, "hash": new_hash}
         c.execute(f"UPDATE devops_pipeline_scene SET nodes_json=%s, updated_at=NOW() WHERE {where}",
                   (nodes_json,) + params)
+        
+        
+        
         try:
             from src.domains.mgmt.pipeline_config import invalidate_scene_cache
             invalidate_scene_cache(scene_id or "", repo_key or "")
-        except Exception as exc:
+        except Exception as exc:  
             log.warning("scene_nodes_write invalidate_scene_cache failed: %s", exc)
         return {"action": "updated", "changed": int(c.rowcount or 0), "hash": new_hash}
+
 
 
 
@@ -861,6 +891,7 @@ def clear_user_mapping_feishu(user_id: str = "", app_id: str = "") -> int:
         raise ValueError("user_id / app_id 至少给一个")
     sets = "feishu_open_id='', feishu_name='', app_id='', updated_at=NOW()"
     if app_id and not user_id:
+        
         sql = f"UPDATE unified_user_mapping SET {sets} WHERE app_id=%s"
         params: tuple = (app_id,)
     else:
@@ -894,6 +925,7 @@ def mark_external_identity_expired(grape_user_id: str, provider: str) -> int:
                   "WHERE grape_user_id=%s AND provider=%s AND status=1",
                   (str(grape_user_id), provider))
         return int(c.rowcount or 0)
+
 
 
 
@@ -931,6 +963,7 @@ def clear_autopilot_failure_state(task_id: int, next_run_at: str, updated_at: st
                   "updated_at=%s WHERE id=%s",
                   (next_run_at or "", updated_at, int(task_id)))
         return int(c.rowcount or 0)
+
 
 
 
@@ -998,6 +1031,7 @@ def replace_scene_skill_ref(scene_id: int, refs: list[dict[str, Any]]) -> dict[s
 
 def upsert_scene_content(name: str, payload: dict[str, Any], source: str = "official",
                          scope: str = "official", repo_key: str = "", source_user_id: str = "") -> dict[str, Any]:
+    
     payload = {_SCENE_FIELD_ALIASES.get(k, k): v for k, v in (payload or {}).items()}
     cols = [c for c in _SCENE_CONTENT_COLS if c in payload]
     with db_registry.cursor("mgmt") as cur:
@@ -1009,6 +1043,7 @@ def upsert_scene_content(name: str, payload: dict[str, Any], source: str = "offi
             old_l1, old_l2 = (row[3] if len(row) > 3 else 0), (row[4] if len(row) > 4 else 0)
             old_cat = row[5] if len(row) > 5 else 0
             if payload.get("content_hash") and payload.get("content_hash") == old_hash:
+                
                 backfill = _scene_category_backfill_cols(payload, old_cat, old_l1, old_l2)
                 if not backfill:
                     return {"action": "skipped", "id": sid, "changed": 0}
@@ -1020,10 +1055,12 @@ def upsert_scene_content(name: str, payload: dict[str, Any], source: str = "offi
             if not cols:
                 return {"action": "skipped", "id": sid, "changed": 0}
             if "tags" in payload:
-                from src.kernel.tags import encode_tags, merge_tags
+                
+                from src.kernel.tags import encode_tags, merge_tags  
                 payload["tags"] = encode_tags(merge_tags(old_tags, payload["tags"]))
             if "cat_l1_id" in payload:
-                from src.kernel.category import sync_category_target
+                
+                from src.kernel.category import sync_category_target  
                 payload["cat_l1_id"], payload["cat_l2_id"] = sync_category_target(
                     payload.get("cat_l1_id"), payload.get("cat_l2_id"), old_l1, old_l2)
                 if "cat_l2_id" not in cols:
@@ -1032,6 +1069,7 @@ def upsert_scene_content(name: str, payload: dict[str, Any], source: str = "offi
             cur.execute(f"UPDATE scene_market SET {sets}, updated_at=NOW() WHERE id=%s",
                         tuple(payload[c] for c in cols) + (sid,))
             return {"action": "updated", "id": sid, "changed": int(cur.rowcount or 0)}
+        
         insert_cols = ["name", "source", "scope"] + cols + ["repo_key", "source_user_id"]
         values = [name, source, scope] + [payload[c] for c in cols] + [repo_key or None, source_user_id or None]
         ph = ", ".join(["%s"] * len(insert_cols))
@@ -1135,22 +1173,6 @@ def find_repo_key_in(candidates: list[str]) -> str | None:
     return rows[0][0] if rows else None
 
 
-def list_alert_user_ids(limit: int = 200) -> list[int]:
-    rows = fetch_rows(
-        "unified_user_mapping", ["user_id"],
-        "feishu_open_id<>'' AND user_id IS NOT NULL AND user_id<>'' AND user_id<>'0'",
-        (), "", limit,
-    )
-    out: list[int] = []
-    for r in rows:
-        try:
-            out.append(int(r[0]))
-        except Exception as _e:
-            log.debug(f"src/domains/mgmt/public/__init__.py best-effort skipped: {_e}")
-            continue
-    return sorted(set(out))
-
-
 def get_user_id_by_mapping_column(column: str, value: str) -> str | None:
     row = fetch_one(
         "unified_user_mapping", ["user_id"],
@@ -1158,6 +1180,8 @@ def get_user_id_by_mapping_column(column: str, value: str) -> str | None:
         (value,),
     )
     return str(row[0]) if row and row[0] else None
+
+
 
 
 
@@ -1221,6 +1245,7 @@ def get_knowledge_entry(knowledge_id: int) -> dict[str, Any] | None:
     return out
 
 
+
 _MAPPING_COLUMNS = {
     "feishu": "feishu_open_id",
     "gitcode": "gitcode_user",
@@ -1267,34 +1292,43 @@ def health() -> dict[str, Any]:
             c.execute("SELECT COUNT(*) FROM managed_repos")
             n = c.fetchone()[0]
         return {"ok": True, "managed_repos": n, "dsn_configured": bool(db_registry.dsn_of("mgmt"))}
-    except Exception as exc:
+    except Exception as exc:  
         return {"ok": False, "error": str(exc)[:160], "dsn_configured": bool(db_registry.dsn_of("mgmt"))}
 
 
 __all__ = ['get_node_by_tag', 'installation_active_row', 'installation_config_by_app', 'installation_activate', 'installation_revoke', 'installation_active_configs', 'installation_set_config', 'installation_active_installs', "unified_user_mapping_ddl", "available", "fetch_rows", "fetch_one", "get_repo_field", "get_repo_org_id",
            "list_user_ids_by_open_id", "get_feishu_open_id", "list_all_user_ids",
-           "find_repo_key_in", "list_alert_user_ids", "get_user_id_by_mapping_column",
+           "find_repo_key_in", "get_user_id_by_mapping_column",
            "get_account_id_by_username", "get_account_username_by_id",
            "nicknames_by_usernames",
+           
            "mapping_user_id_preferring_account", "platform_login_by_user_id_any",
            "repo_key_exists_any", "repo_keys_existing_any",
+           
            "resolve_feishu_open_id", "list_user_mappings", "list_feishu_name_open_id_pairs",
            "bind_feishu_mapping_row", "sync_user_mapping", "ensure_user_mapping_schema",
+           
            "write_back_feishu_identity", "feishu_open_id_by_user",
            "user_mapping_row_by_open_id", "feishu_open_id_by_platform_column",
            "clear_feishu_by_app", "clear_feishu_by_user", "set_gitcode_nickname_any",
            "upsert_scene_content", "set_scene_icon", "set_scene_deploy_url", "set_scene_nodes", "mark_default_featured", "list_baseline_knowledge_files", "list_knowledge_obs_keys",
            "category_dict_rows", "category_dict_active_map",
            "get_official_scene_id", "count_rows", "count_official_scenes", "list_enabled_autopilot_tasks", "get_autopilot_task_brief",
+           
            "repo_bundle", "get_account_public", "get_knowledge_entry", "user_mapping_batch",
+           
            "acquire_channel_lease", "renew_channel_lease", "release_channel_lease",
+           
            "lease_owner_by_key", "lease_owned_installations_by_owner", "live_channel_lease_owners",
            "release_all_leases", "claim_inbound_dedup", "upsert_channel_installation",
            "upsert_chat_session_binding", "upsert_sender_identity",
            "add_event_action_filter", "update_event_action_filter",
            "delete_event_action_filter",
+           
            "add_user_feedback", "save_inbound_message", "upsert_outbound_card",
+           
            "read_one_any", "read_all_any", "exec_any",
+           
            "audit_recent_rows",
            "mapping_user_id_by_column", "account_id_by_platform_login",
            "repo_user_id_by_platform_login", "first_join_user_id_by_repo",
@@ -1302,53 +1336,78 @@ __all__ = ['get_node_by_tag', 'installation_active_row', 'installation_config_by
            "list_active_scene_nodes", "list_active_scene_bindings",
            "list_enabled_autopilot_engine_ids", "list_autopilot_engine_ids_nonempty",
            "set_autopilot_engine_ids_any",
+           
            "knowledge_obs_keys_scoped", "knowledge_ids_scoped",
            "delete_event_knowledge_any", "account_username_by_id_any",
+           
            "user_account_username_by_id_any",
+           
            "installation_other_refs_any", "installation_holders_any",
            "installation_user_channel_rows_any", "clear_user_mapping_feishu_any",
            "installation_repo_app_ids_any", "installation_repo_keys_by_app_any",
+           
            "installation_user_active_rows_any", "installation_p2p_chat_ids_any",
+           
            "installation_id_by_user_app_any", "sender_identities_by_installation",
+           
            "outbound_card_put_any", "outbound_card_chat_row_any",
            "delete_feishu_onboard_task_any",
+           
            "sender_identity_user_by_app_any", "installation_owner_by_app_any",
+           
            "installation_provider_rows_any",
+           
            "scene_nodes_write_by_id", "scene_nodes_row_by_id_any",
            "autopilot_task_brief_any", "scene_names_by_repo_any",
            "autopilot_task_custom_fields_any",
+           
            "account_name_rows_by_ids", "scene_display_name_rows",
+           
            "autopilot_subscribers_any", "list_enabled_autopilot_tasks_any",
            "autopilot_task_row_any", "autopilot_task_last_run_any",
            "set_autopilot_run_info_any", "set_autopilot_dispatch_state_any",
+           
            "AUTOPILOT_STATE_OK", "AUTOPILOT_STATE_BLOCKED_EMPTY_INSTRUCTION",
            "AUTOPILOT_STATE_BLOCKED_PAYLOAD", "AUTOPILOT_STATE_BLOCKED_PAYLOAD_REPEAT",
            "AUTOPILOT_EMPTY_INSTRUCTION_REASON", "reason_for_state", "dispatch_reason",
+           
            "feedback_external_sync_page", "feedback_mark_status_if_live",
            "feedback_internal_sync_page", "feedback_apply_statuses",
+           
            "feedback_pending_conversions", "feedback_mark_converted",
            "feedback_claim_row", "feedback_release_claim", "feedback_list_claims",
            "feedback_mark_converted_from_claim", "feedback_bump_convert_fail",
+           
            "count_active_scenes_any",
+           
            "login_whitelist_count", "login_whitelist_row_match",
            "login_whitelist_legacy_column", "login_whitelist_legacy_column_match",
+           
            "upsert_baseline_knowledge_any", "ensure_baseline_knowledge_ref_any",
+           
            "baseline_knowledge_files_any",
            "account_id_by_username_valid_any", "account_id_by_username_ci_any",
            "account_id_by_username_first_any",
            "sandbox_provider_worker_credential_ids", "runtime_credential_external_references",
            "oauth_token_status_any", "token_expires_at_any", "stored_access_token_any",
            "mark_external_identity_expired_any",
+           
            "get_credential_health_any", "set_credential_health_any",
            "repo_credential_target_any", "record_repo_credential_failure_any",
            "record_repo_credential_success_any", "push_credential_health_any",
+           
            "event_action_filter_enabled_rows",
+           
            "feishu_name_by_platform_column", "repo_bot_usernames_any",
+           
            "repo_org_id_any",
            "health",
+           
            "load_org_snapshot_files", "get_org_dispatch_snapshot",
            "org_dispatch_terminal_statuses", "pipeline_transition", "node_role",
+           
            "has_user_repo_row"]
+
 
 
 _READ_QUERIES: dict[str, str] = {
@@ -1376,8 +1435,11 @@ _READ_QUERIES: dict[str, str] = {
     "grape_accounts_d0ac07": "SELECT id FROM grape_accounts WHERE LOWER(username)=LOWER(%s)",
     "grape_accounts_0b3fdc": "SELECT id FROM grape_accounts WHERE username=%s AND id IS NOT NULL AND id NOT IN ('', '0') LIMIT 1",
     "grape_accounts_e047af": "SELECT id FROM grape_accounts WHERE LOWER(username)=LOWER(%s) LIMIT 1",
+    
+    
     "scene_market_c969bb": "SELECT id, name FROM scene_market WHERE source='official'",
     "scene_market_0d2dd0": "SELECT id FROM scene_market WHERE name=%s AND source='official' LIMIT 1",
+    
     "um_feishu_open_ids_all": (
         "SELECT DISTINCT user_id FROM unified_user_mapping WHERE feishu_open_id!='' "
         "AND user_id IS NOT NULL AND user_id NOT IN ('', '0')"),
@@ -1386,12 +1448,16 @@ _READ_QUERIES: dict[str, str] = {
     "um_row_by_feishu_open_id": (
         "SELECT user_id, gitcode_user, feishu_name, gitcode_nickname "
         "FROM unified_user_mapping WHERE feishu_open_id=%s LIMIT 1"),
+    
     "user_ids_by_repo": "SELECT DISTINCT user_id FROM user_repos WHERE repo_key=%s",
     "first_join_user_by_repo": (
         "SELECT user_id FROM user_repos WHERE (repo_key=%s OR repo_key=%s) AND is_join=1 "
         "ORDER BY user_id LIMIT 1"),
+    
     "autopilot_tasks_enabled_brief": (
         "SELECT id, name, engine_runtime_ids FROM autopilot_tasks WHERE enabled=1"),
+    
+    
     "scene_market_official_by_name": (
         "SELECT id, version, content_hash, is_active FROM scene_market "
         "WHERE name=%s AND source='official' LIMIT 1"),
@@ -1419,6 +1485,9 @@ def read_all(query: str, params: tuple = ()) -> list[Any]:
     with db_registry.cursor("mgmt") as c:
         c.execute(sql, params)
         return list(c.fetchall() or [])
+
+
+
 
 
 
@@ -1469,7 +1538,7 @@ def upsert_channel_installation(installation_id: str, channel_type: str, scope: 
                       (installation_id, channel_type, scope, owner_user_id, repo_key, config,
                        status, legacy_app_id))
             return {"action": "inserted", "id": installation_id}
-        except Exception as exc:
+        except Exception as exc:  
             log.info(f"installation upsert raced ({installation_id}): {exc}")
             c.execute("UPDATE grape_t_channel_installation SET channel_type=%s, scope=%s, "
                       "owner_user_id=%s, repo_key=%s, config=%s, status=%s, updated_at=NOW() "
@@ -1518,6 +1587,7 @@ def upsert_sender_identity(installation_id: str, platform_user_id: str,
 
 
 
+
 _EVENT_FILTER_WRITABLE = ("event_type", "action", "allow", "actor", "require_changes",
                           "block_changes", "handle_side_effect", "priority", "enabled",
                           "vcs_source")
@@ -1551,6 +1621,7 @@ def delete_event_action_filter(rule_id: int) -> int:
     with db_registry.cursor("mgmt") as c:
         c.execute("DELETE FROM event_action_filter WHERE id=%s", (int(rule_id),))
         return int(c.rowcount or 0)
+
 
 
 
@@ -1591,6 +1662,12 @@ def upsert_outbound_card(out_track_id: str, installation_id: str = "", channel_t
                   (out_track_id, installation_id, channel_type, channel_chat_id, chat_type,
                    payload, status, last_error))
         return int(c.rowcount or 0)
+
+
+
+
+
+
 
 
 
@@ -1656,7 +1733,7 @@ def resolve_feishu_open_id(login: str, app_id: str = "", conn: Any = None) -> st
                                   "SELECT feishu_open_id FROM unified_user_mapping "
                                   "WHERE user_id=?", (ga[0],))
                 return row[0] if row else None
-        except Exception as exc:
+        except Exception as exc:  
             log.debug(f"resolve_feishu_open_id: grape_accounts fallback skipped: {exc}")
         return None
 
@@ -1730,9 +1807,13 @@ def sync_user_mapping(gitcode_user: str, open_id: str = "", feishu_name: str = "
                 "feishu_name=?, app_id=?, updated_at=? WHERE user_id=?", native),
                 (gitcode_nickname, open_id, feishu_name, final_app, updated_at, stored[0]))
         else:
+            
             return {"action": "skipped", "user_id": 0, "created": 0, "changed": 0}
         return {"action": "updated", "user_id": user_id or stored[0], "created": created,
                 "changed": int(c.rowcount or 0)}
+
+
+
 
 
 UNIFIED_USER_MAPPING_TABLE_SQL = """
@@ -1757,32 +1838,39 @@ def unified_user_mapping_ddl() -> str:
 def ensure_user_mapping_schema(conn: Any) -> None:
     if conn is None:
         raise ValueError("ensure_user_mapping_schema 需要调用方连接（本地库引导）")
+    
     try:
         _um_cols = [r[1] for r in conn.execute("PRAGMA table_info(unified_user_mapping)").fetchall()]
         if _um_cols and not {"gitcode_nickname", "github_login", "dingtalk_user_id"}.issubset(set(_um_cols)):
             conn.execute("DROP TABLE unified_user_mapping")
             conn.commit()
             log.info("Rebuilt unified_user_mapping (structure mismatch -> dropped & recreated)")
-    except Exception as e:
+    except Exception as e:  
         log.warning(f"Rebuild unified_user_mapping check failed: {e}")
+    
     conn.execute(UNIFIED_USER_MAPPING_TABLE_SQL)
+    
     try:
         _um_cols_gid = [r[1] for r in conn.execute("PRAGMA table_info(unified_user_mapping)").fetchall()]
         if "gitcode_id" not in _um_cols_gid:
             conn.execute("ALTER TABLE unified_user_mapping ADD COLUMN gitcode_id TEXT DEFAULT ''")
             conn.commit()
             log.info("Added unified_user_mapping.gitcode_id column")
-    except Exception as e:
+    except Exception as e:  
         log.warning(f"Add unified_user_mapping.gitcode_id failed: {e}")
+    
+    
     try:
         try:
             _has_ga = conn.execute("SELECT 1 FROM grape_accounts LIMIT 1").fetchone()
         except Exception:
-            _has_ga = None
+            _has_ga = None  
         if _has_ga:
+            
             conn.execute(
                 "INSERT OR IGNORE INTO unified_user_mapping (user_id) "
                 "SELECT id FROM grape_accounts WHERE id IS NOT NULL AND id NOT IN ('', '0')")
+            
             try:
                 conn.execute(
                     "UPDATE unified_user_mapping SET gitcode_user="
@@ -1796,8 +1884,9 @@ def ensure_user_mapping_schema(conn: Any) -> None:
                     "WHERE ei.grape_user_id=unified_user_mapping.user_id "
                     "AND ei.provider='github' AND ei.status=1 AND ei.external_login!='' LIMIT 1) "
                     "WHERE (github_login IS NULL OR github_login='')")
-            except Exception as exc:
+            except Exception as exc:  
                 log.warning(f"backfill github_login failed: {exc}")
+            
             try:
                 conn.execute(
                     "UPDATE unified_user_mapping SET gitcode_id = "
@@ -1805,21 +1894,25 @@ def ensure_user_mapping_schema(conn: Any) -> None:
                     "WHERE ei.grape_user_id = unified_user_mapping.user_id AND ei.provider='gitcode') "
                     "WHERE gitcode_id='' AND user_id IN "
                     "(SELECT grape_user_id FROM external_identities WHERE provider='gitcode')")
-            except Exception as exc:
+            except Exception as exc:  
                 log.warning(f"backfill gitcode_id failed: {exc}")
             conn.commit()
         else:
             log.info("grape_accounts table not yet created, skipping backfill")
-    except Exception as e:
+    except Exception as e:  
         log.warning(f"Backfill unified_user_mapping failed: {e}")
+    
     try:
         _um_cols2 = [r[1] for r in conn.execute("PRAGMA table_info(unified_user_mapping)").fetchall()]
         if "app_id" not in _um_cols2:
             conn.execute("ALTER TABLE unified_user_mapping ADD COLUMN app_id TEXT DEFAULT ''")
             conn.commit()
             log.info("Added unified_user_mapping.app_id column")
-    except Exception as e:
+    except Exception as e:  
         log.warning(f"Add unified_user_mapping.app_id failed: {e}")
+
+
+
 
 
 def installation_active_row(conn, scope: str, key: str, channel_type: str = "") -> tuple | None:
@@ -1856,6 +1949,11 @@ def installation_revoke(conn, channel_type: str, scope: str, app_id: str, key: s
         "AND COALESCE(NULLIF(repo_key,''), owner_user_id)=COALESCE(?,?)",
         (channel_type, scope, app_id, key, key))
     return int(getattr(cur, "rowcount", 0) or 0)
+
+
+
+
+
 
 
 
@@ -1931,6 +2029,11 @@ def installation_active_installs(conn) -> list[tuple]:
 
 
 
+
+
+
+
+
 @contextmanager
 def _any_cursor(write: bool = False):
     if db_registry.uses_own_dsn("mgmt"):
@@ -2000,9 +2103,17 @@ def _any_tx():
         except Exception:
             try:
                 _pdb.rollback()
-            except Exception as exc:
+            except Exception as exc:  
                 log.debug(f"mgmt public rollback skipped: {exc}")
             raise
+
+
+
+
+
+
+
+
 
 
 
@@ -2011,6 +2122,9 @@ _official_scope_clause = " OR ".join(
 _official_kind_list = ",".join(f"'{_k}'" for _k in _OFFICIAL_FEEDBACK_KINDS)
 
 _ANY_QUERIES: dict[str, str] = {
+    
+    
+    
     "repo_platform_cards": (
         "SELECT provider, name, dialect, host, scheme, pr_web_path, api_base, api_auth, webhook_path, event_header, "
         "webhook_verify, webhook_dialect, pr_head_filter, clone_auth, issue_write_form, "
@@ -2036,15 +2150,23 @@ _ANY_QUERIES: dict[str, str] = {
     "repo_platform_bot_status_set": (
         "UPDATE grape_t_repo_platforms SET bot_token_status=?, bot_checked_at=?, updated_at=? "
         "WHERE provider=?"),
+    
+    
+    
+    
+    
     "external_user_id_by_external_login": (
         "SELECT ei.grape_user_id FROM external_identities ei "
         "WHERE ei.provider=? AND ei.external_login=? AND ei.status=1 LIMIT 1"),
+    
     "um_user_id_by_gitcode_user": (
         "SELECT user_id FROM unified_user_mapping "
         "WHERE gitcode_user=? AND gitcode_user!='' AND user_id!='' AND user_id!='0' LIMIT 1"),
     "um_user_id_by_github_login": (
         "SELECT user_id FROM unified_user_mapping "
         "WHERE github_login=? AND github_login!='' AND user_id!='' AND user_id!='0' LIMIT 1"),
+    
+    
     "um_account_user_id_by_gitcode_user": (
         "SELECT um.user_id FROM unified_user_mapping um "
         "WHERE um.gitcode_user=? "
@@ -2057,9 +2179,13 @@ _ANY_QUERIES: dict[str, str] = {
         "AND (um.user_id IS NOT NULL AND um.user_id != '' AND um.user_id != '0') "
         "AND EXISTS (SELECT 1 FROM grape_accounts ga WHERE ga.id=um.user_id AND ga.status=1) "
         "ORDER BY um.user_id LIMIT 1"),
+    
     "um_platform_login_by_user": (
         "SELECT COALESCE(NULLIF(gitcode_user,''), NULLIF(github_login,'')) "
         "FROM unified_user_mapping WHERE user_id=? AND user_id!='' AND user_id!='0' LIMIT 1"),
+    
+    
+    
     "um_insert_ignore_user": "INSERT OR IGNORE INTO unified_user_mapping (user_id) VALUES (?)",
     "um_set_feishu_by_user": (
         "UPDATE unified_user_mapping SET feishu_open_id=?, feishu_name=?, app_id=?, "
@@ -2080,6 +2206,10 @@ _ANY_QUERIES: dict[str, str] = {
     "um_set_nickname_by_user": (
         "UPDATE unified_user_mapping SET gitcode_nickname=?, updated_at=datetime('now') "
         "WHERE user_id=?"),
+    
+    
+    
+    
     "um_feishu_name_by_gitcode_user": (
         "SELECT feishu_name FROM unified_user_mapping "
         "WHERE gitcode_user=? AND feishu_name!='' LIMIT 1"),
@@ -2092,12 +2222,14 @@ _ANY_QUERIES: dict[str, str] = {
     "um_feishu_open_id_by_github_login": (
         "SELECT feishu_open_id FROM unified_user_mapping "
         "WHERE github_login=? AND feishu_open_id!='' LIMIT 1"),
+    
     "account_id_by_platform_login": (
         "SELECT ga.id FROM grape_accounts ga "
         "WHERE ga.id IS NOT NULL AND ga.id NOT IN ('', '0') AND ga.status=1 "
         "AND EXISTS (SELECT 1 FROM external_identities ei "
         "WHERE ei.grape_user_id=ga.id AND ei.provider=? AND ei.status=1 "
         "AND LOWER(ei.external_login)=LOWER(?) AND ei.external_login!='') LIMIT 1"),
+    
     "repo_user_id_by_platform_login": (
         "SELECT ur.user_id FROM user_repos ur "
         "JOIN grape_accounts ga ON ga.id = ur.user_id "
@@ -2112,7 +2244,33 @@ _ANY_QUERIES: dict[str, str] = {
     "user_repo_keys_by_username": (
         "SELECT ur.repo_key FROM user_repos ur JOIN grape_accounts ua ON ua.id = ur.user_id "
         "WHERE LOWER(ua.username)=LOWER(?) AND ur.is_join = 1"),
+    
+    "vcs_sync_snapshot_row": (
+        "SELECT vcs_role, vcs_role_state, vcs_role_at FROM user_repos"
+        " WHERE user_id=? AND repo_key=?"),
+    "vcs_sync_snapshot_update": (
+        "UPDATE user_repos SET vcs_role=?, vcs_role_state=?, vcs_role_at=?"
+        " WHERE user_id=? AND repo_key=?"),
+    "vcs_sync_backfill_pairs_user": (
+        "SELECT DISTINCT repo_key, user_id FROM user_repos"),
+    "vcs_sync_backfill_pairs_host": (
+        "SELECT repo_key, COALESCE(host_user_id,'') FROM managed_repos"),
+    "vcs_sync_repo_member_ids": (
+        "SELECT DISTINCT user_id FROM user_repos WHERE LOWER(repo_key)=LOWER(?)"),
+    "vcs_sync_repo_host_user": (
+        "SELECT DISTINCT COALESCE(host_user_id,'') FROM managed_repos"
+        " WHERE LOWER(repo_key)=LOWER(?)"),
+    "vcs_sync_user_repo_keys": "SELECT repo_key FROM user_repos WHERE user_id=?",
+    "vcs_sync_user_host_repo_keys": (
+        "SELECT repo_key FROM managed_repos WHERE host_user_id=?"),
+    "vcs_sync_user_repo_states": (
+        "SELECT user_id, repo_key, COALESCE(vcs_role_state,'') FROM user_repos"),
+    
     "active_scene_nodes": "SELECT id, nodes_json FROM devops_pipeline_scene WHERE is_active=1",
+    
+    
+    
+    
     "scene_nodes_write_by_id": (
         "UPDATE devops_pipeline_scene SET nodes_json=?, updated_at=? WHERE id=?"),
     "active_scene_bindings": (
@@ -2123,6 +2281,9 @@ _ANY_QUERIES: dict[str, str] = {
     "autopilot_engine_ids_nonempty": (
         "SELECT id, engine_runtime_ids FROM autopilot_tasks WHERE engine_runtime_ids != ''"),
     "autopilot_engine_ids_set": "UPDATE autopilot_tasks SET engine_runtime_ids=? WHERE id=?",
+    
+    
+    
     "knowledge_ref_manual_exists": (
         "SELECT COUNT(*) FROM scene_knowledge_ref r "
         "JOIN agent_shared_knowledge k ON r.knowledge_id = k.id "
@@ -2140,13 +2301,21 @@ _ANY_QUERIES: dict[str, str] = {
         "AND (r.issue_num = ? OR r.issue_num = 0) "
         "AND k.repo_key = ? AND k.source = 'agent' "
         "AND k.status = 'accepted' AND k.archived = 0"),
+    
     "repo_dev_scene": "SELECT dev_scene FROM managed_repos WHERE repo_key=?",
+    
     "repo_key_row": "SELECT repo_key FROM managed_repos WHERE repo_key=? LIMIT 1",
+    
     "repo_owner_name": "SELECT repo_owner, repo_name FROM managed_repos WHERE repo_key=?",
+    
+    
     "repo_registered_flag": "SELECT 1 FROM managed_repos WHERE repo_key=? LIMIT 1",
+    
+    
     "repo_insert_ignore": (
         "INSERT OR IGNORE INTO managed_repos (repo_key, repo_owner, repo_name, full_name) "
         "VALUES (?,?,?,?)"),
+    
     "scene_official_id_by_name": (
         "SELECT id FROM scene_market WHERE name=? AND source='official' LIMIT 1"),
     "scene_official_row_by_name": (
@@ -2156,6 +2325,9 @@ _ANY_QUERIES: dict[str, str] = {
     "scene_featured_official_count": (
         "SELECT COUNT(*) FROM scene_market WHERE source='official' AND is_featured=1 AND is_active=1"),
     "scene_set_icon_by_id": "UPDATE scene_market SET icon=?, obs_icon_key=? WHERE id=?",
+    
+    
+    
     "scene_nodes_by_id": (
         "SELECT nodes_json FROM devops_pipeline_scene WHERE id=?"),
     "scene_nodes_by_repo_scene": (
@@ -2172,20 +2344,31 @@ _ANY_QUERIES: dict[str, str] = {
     "scene_active_flags": (
         "SELECT is_active FROM devops_pipeline_scene "
         "WHERE scene_id=? AND (repo_key=? OR repo_key='')"),
+    
+    
+    
+    
     "scene_active_count_by_repo": (
         "SELECT COUNT(*) FROM devops_pipeline_scene WHERE repo_key=? AND is_active=1"),
+    
+    
     "scene_linked_repos_by_repo": (
         "SELECT linked_repos, advanced_options FROM devops_pipeline_scene "
         "WHERE repo_key=? AND is_active=1"),
+    
     "scene_id_active_by_repo_scene": (
         "SELECT scene_id FROM devops_pipeline_scene "
         "WHERE scene_id=? AND repo_key=? AND is_active=1 LIMIT 1"),
+    
     "scene_created_by_by_repo": (
         "SELECT created_by FROM devops_pipeline_scene "
         "WHERE scene_id=? AND repo_key=? AND is_active=1 LIMIT 1"),
     "scene_created_by_generic": (
         "SELECT created_by FROM devops_pipeline_scene "
         "WHERE scene_id=? AND is_active=1 LIMIT 1"),
+    
+    
+    
     "scene_owner_uid_by_repo": (
         "SELECT user_id FROM devops_pipeline_scene "
         "WHERE scene_id=? AND repo_key=? AND is_active=1 LIMIT 1"),
@@ -2197,12 +2380,18 @@ _ANY_QUERIES: dict[str, str] = {
         "WHERE scene_id=? AND repo_key=? AND is_active=1"),
     "repo_bot_username": (
         "SELECT bot_username FROM managed_repos WHERE repo_key=? AND bot_username!='' LIMIT 1"),
+    
+    
     "repo_bot_usernames_in": (
         "SELECT bot_username FROM managed_repos "
         "WHERE repo_key IN ({ph}) AND bot_username!=''"),
     "repo_org_id": (
         "SELECT org_id FROM managed_repos WHERE repo_key=? ORDER BY org_id DESC LIMIT 1"),
     "repo_deploy_url_set": "UPDATE managed_repos SET deploy_url=? WHERE repo_key=?",
+    
+    
+    
+    
     "scene_active_official_id_by_name": (
         "SELECT id FROM scene_market "
         "WHERE name=? AND source='official' AND is_active=1 LIMIT 1"),
@@ -2214,6 +2403,9 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT repo_key, dev_scene FROM managed_repos WHERE dev_scene != ''"),
     "repo_dev_scene_set_cas": (
         "UPDATE managed_repos SET dev_scene=? WHERE repo_key=? AND dev_scene=?"),
+    
+    
+    
     "patrol_finding_row": (
         "SELECT id, kind, task_id, repo_key, issue_id, status "
         "FROM grape_t_patrol_findings WHERE id=?"),
@@ -2232,6 +2424,9 @@ _ANY_QUERIES: dict[str, str] = {
     "patrol_findings_open_ids": (
         "SELECT id FROM grape_t_patrol_findings WHERE kind='broken_chain' AND status='open' "
         "AND (action_meta='' OR updated_at < ?) ORDER BY created_at LIMIT ?"),
+    
+    
+    
     "gsb_service_upsert": (
         "INSERT OR REPLACE INTO gsb_service_registry "
         "(service_name, base_url, health_url, version, status, last_heartbeat, metadata) "
@@ -2244,6 +2439,7 @@ _ANY_QUERIES: dict[str, str] = {
     "gsb_services_online": (
         "SELECT * FROM gsb_service_registry "
         "WHERE status='online' AND last_heartbeat > ? ORDER BY service_name"),
+    
     "gsb_instances": (
         "SELECT * FROM gsb_service_registry "
         "WHERE (service_name = ? OR service_name LIKE ?) ORDER BY service_name"),
@@ -2259,11 +2455,18 @@ _ANY_QUERIES: dict[str, str] = {
     "gsb_service_purge_stale": (
         "UPDATE gsb_service_registry SET status='offline' "
         "WHERE status='online' AND last_heartbeat < ?"),
+    
+    
+    
     "installation_status_counts": (
         "SELECT status, COUNT(*) FROM grape_t_channel_installation GROUP BY status"),
     "installation_list_all": (
         "SELECT id, channel_type, scope, owner_user_id, repo_key, config, status, updated_at "
         "FROM grape_t_channel_installation ORDER BY updated_at DESC"),
+    
+    
+    
+    
     "installation_provider_active_rows": (
         "SELECT id, channel_type, scope, owner_user_id, repo_key, config, "
         "config_fingerprint, status FROM grape_t_channel_installation "
@@ -2282,6 +2485,10 @@ _ANY_QUERIES: dict[str, str] = {
     "installation_active_configs_by_type": (
         "SELECT config FROM grape_t_channel_installation "
         "WHERE channel_type=? AND status='active'"),
+    
+    
+    
+    
     "installation_other_refs_count": (
         "SELECT COUNT(*) FROM grape_t_channel_installation "
         "WHERE legacy_app_id=? AND status='active' "
@@ -2293,6 +2500,11 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT channel_type, status, config FROM grape_t_channel_installation "
         "WHERE scope='user' AND owner_user_id=? AND status IN ('active','disabled') "
         "ORDER BY updated_at DESC"),
+    
+    
+    
+    
+    
     "installation_repo_app_ids": (
         "SELECT legacy_app_id FROM grape_t_channel_installation "
         "WHERE scope='repo' AND repo_key=? AND status='active' "
@@ -2301,10 +2513,17 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT DISTINCT repo_key FROM grape_t_channel_installation "
         "WHERE scope='repo' AND status='active' AND legacy_app_id=? "
         "AND COALESCE(repo_key,'')<>''"),
+    
+    
+    
+    
+    
     "installation_user_active_rows": (
         "SELECT id, channel_type, config FROM grape_t_channel_installation "
         "WHERE scope='user' AND owner_user_id=? AND status='active' "
         "ORDER BY updated_at DESC"),
+    
+    
     "notify_pref_rows_both": (
         "SELECT user_id, repo_key, master, kind_task, kind_awaiting, "
         "kind_pending_review, kind_done, kind_error, kind_handoff_alert, "
@@ -2318,6 +2537,7 @@ _ANY_QUERIES: dict[str, str] = {
     "notify_pref_delete_repo": (
         "DELETE FROM grape_t_notify_pref "
         "WHERE user_id=? AND repo_key=? AND repo_key<>''"),
+    
     "installation_user_id_by_app": (
         "SELECT id FROM grape_t_channel_installation "
         "WHERE legacy_app_id=? AND scope='user' AND owner_user_id=? AND status='active' "
@@ -2329,7 +2549,14 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT channel_chat_id FROM grape_t_channel_chat_session_binding "
         "WHERE installation_id=? AND chat_type='p2p' AND channel_chat_id<>'' "
         "ORDER BY updated_at DESC"),
+    
     "onboard_task_delete_by_app": "DELETE FROM feishu_onboard_task WHERE app_id=?",
+    
+    
+    
+    
+    
+    
     "sender_identity_user_by_app": (
         "SELECT i.user_id FROM grape_t_channel_sender_identity i "
         "JOIN grape_t_channel_installation ci ON ci.id=i.installation_id "
@@ -2341,11 +2568,16 @@ _ANY_QUERIES: dict[str, str] = {
         "AND owner_user_id IS NOT NULL AND owner_user_id<>'' LIMIT 1"),
     "autopilot_task_brief_row": (
         "SELECT repo_key, name FROM autopilot_tasks WHERE id=? LIMIT 1"),
+    
+    
     "autopilot_task_custom_fields_row": (
         "SELECT custom_fields FROM autopilot_tasks WHERE id=? LIMIT 1"),
     "scene_names_by_repo": (
         "SELECT scene_id, name FROM devops_pipeline_scene "
         "WHERE repo_key=? AND is_active=1 ORDER BY name"),
+    
+    
+    
     "autopilot_subscribers_by_task": (
         "SELECT s.user_id, t.name, t.repo_key FROM autopilot_subscriptions s "
         "JOIN autopilot_tasks t ON s.task_id=t.id WHERE s.task_id=?"),
@@ -2353,6 +2585,7 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT id, name, repo_key, agent_type, instruction, skill_name, "
         "cron, max_retry, created_by, engine_runtime_ids, custom_fields, work_branch, engine_runtime_uids, "
         "consecutive_failures, last_error_code, offline_since, backoff_until, circuit_paused, "
+        
         "dispatch_state, dispatch_state_reason, dispatch_state_at "
         "FROM autopilot_tasks WHERE enabled=1"),
     "autopilot_task_full_row": (
@@ -2361,12 +2594,18 @@ _ANY_QUERIES: dict[str, str] = {
         "consecutive_failures, last_error_code, offline_since, backoff_until, circuit_paused, "
         "dispatch_state, dispatch_state_reason, dispatch_state_at "
         "FROM autopilot_tasks WHERE id=?"),
+    
+    
+    
     "autopilot_dispatch_state_set": (
         "UPDATE autopilot_tasks SET dispatch_state=?, dispatch_state_reason=?, "
         "dispatch_state_at=?, updated_at=? WHERE id=? AND dispatch_state<>?"),
     "autopilot_task_last_run": "SELECT last_run_at FROM autopilot_tasks WHERE id=?",
     "autopilot_run_info_set": (
         "UPDATE autopilot_tasks SET last_run_at=?, next_run_at=?, updated_at=? WHERE id=?"),
+    
+    
+    
     "autopilot_failure_state_set": (
         "UPDATE autopilot_tasks SET last_run_at=?, next_run_at=?, consecutive_failures=?, "
         "last_error_code=?, offline_since=?, backoff_until=?, circuit_paused=?, updated_at=? "
@@ -2374,6 +2613,8 @@ _ANY_QUERIES: dict[str, str] = {
     "autopilot_failure_state_clear": (
         "UPDATE autopilot_tasks SET next_run_at=?, consecutive_failures=0, last_error_code='', "
         "offline_since='', backoff_until='', circuit_paused=0, updated_at=? WHERE id=?"),
+    
+    
     "knowledge_obs_keys_scoped": (
         "SELECT obs_key FROM agent_shared_knowledge "
         "WHERE repo_key=? AND scope=? AND agent_type=? AND issue_num=? "
@@ -2384,6 +2625,12 @@ _ANY_QUERIES: dict[str, str] = {
     "knowledge_delete_scoped": (
         "DELETE FROM agent_shared_knowledge "
         "WHERE repo_key=? AND scope=? AND agent_type=? AND issue_num=?"),
+    
+    
+    
+    
+    
+    
     "knowledge_baseline_id_any": (
         "SELECT id FROM agent_shared_knowledge "
         "WHERE repo_key=? AND scope='baseline' AND name=? AND archived=0"),
@@ -2395,22 +2642,54 @@ _ANY_QUERIES: dict[str, str] = {
         "(scope, repo_key, agent_type, issue_num, file_path, status, obs_key, content_hash, "
         "created_by, source, name, description) "
         "VALUES ('baseline', ?, '', 0, ?, 'accepted', ?, ?, 'system', 'system', ?, ?)"),
+    
+    
     "knowledge_baseline_ref_ensure": (
         "INSERT OR IGNORE INTO scene_knowledge_ref "
         "(knowledge_id, scene_id, agent_type, issue_num, enabled, created_by) "
         "VALUES (?, '', '', 0, 1, 'system')"),
     "account_username_by_id": "SELECT username FROM grape_accounts WHERE id=? LIMIT 1",
+    
+    
+    
+    
+    
+    
+    
+    
     "user_account_username_by_id": "SELECT username FROM grape_accounts WHERE id=?",
+    
+    
+    
+    
+    
+    
+    
+    
     "account_id_by_username_valid": (
         "SELECT id FROM grape_accounts WHERE LOWER(username)=LOWER(?) "
         "AND id IS NOT NULL AND id NOT IN ('', '0') LIMIT 1"),
+    
+    
     "account_id_by_username_ci": "SELECT id FROM grape_accounts WHERE LOWER(username)=LOWER(?)",
+    
+    
+    
+    
     "account_id_by_username_ci_limit1": (
         "SELECT id FROM grape_accounts WHERE LOWER(username)=LOWER(?) LIMIT 1"),
+    
+    
+    
     "knowledge_baseline_files": (
         "SELECT file_path, obs_key FROM agent_shared_knowledge "
         "WHERE repo_key=? AND scope='baseline' AND obs_key!='' AND obs_key IS NOT NULL "
         "AND archived=0 ORDER BY id DESC"),
+    
+    
+    
+    
+    
     "repo_bot_token_legacy_gitcode": (
         "SELECT bot_gitcode_token FROM managed_repos "
         "WHERE repo_key=? AND bot_gitcode_token IS NOT NULL AND bot_gitcode_token!='' LIMIT 1"),
@@ -2419,27 +2698,46 @@ _ANY_QUERIES: dict[str, str] = {
         "WHERE repo_key=? AND bot_github_token IS NOT NULL AND bot_github_token!='' LIMIT 1"),
     "repo_bot_token_status": "SELECT bot_token_status FROM managed_repos WHERE repo_key=? LIMIT 1",
     "repo_bot_token_status_set": "UPDATE managed_repos SET bot_token_status=? WHERE repo_key=?",
+    
+    
     "user_credential_health_get": (
         "SELECT health, health_reason, checked_at FROM user_credentials "
         "WHERE user_id=? AND provider=? AND COALESCE(kind,'')=? LIMIT 1"),
     "user_credential_health_set": (
         "UPDATE user_credentials SET health=?, health_reason=?, checked_at=? "
         "WHERE user_id=? AND provider=? AND COALESCE(kind,'')=?"),
+    
     "managed_repo_credential_target": (
         "SELECT COALESCE(host_user_id,''), COALESCE(bot_token_status,'') "
         "FROM managed_repos WHERE repo_key=? LIMIT 1"),
+    
+    
     "ei_stored_access_token": (
         "SELECT access_token FROM external_identities "
         "WHERE grape_user_id=? AND provider=? AND status IN (1, 4) LIMIT 1"),
+    
+    
+    
     "ei_oauth_token_status": (
         "SELECT access_token, status FROM external_identities "
         "WHERE grape_user_id=? AND provider=? AND status IN (1, 4)"),
     "ei_token_expires_at": (
         "SELECT token_expires_at FROM external_identities "
         "WHERE grape_user_id=? AND provider=? AND status IN (1, 4)"),
+    
+    
+    
+    
+    
     "ei_expire_mark": (
         "UPDATE external_identities SET status=4 "
         "WHERE grape_user_id=? AND provider=? AND status=1"),
+    
+    
+    
+    
+    
+    
     "outbound_ledger_insert": (
         "INSERT OR IGNORE INTO outbound_content_ledger "
         "(provider, repo_key, content_type, content_id, issue_number, actor_identity, "
@@ -2447,6 +2745,7 @@ _ANY_QUERIES: dict[str, str] = {
         "VALUES (?,?,?,?,?,?,?,?,?,?)"),
     "outbound_ledger_purge_before": (
         "DELETE FROM outbound_content_ledger WHERE created_at < ?"),
+    
     "outbound_ledger_delete_by_cid": (
         "DELETE FROM outbound_content_ledger WHERE provider=? AND repo_key=? "
         "AND content_type=? AND content_id=?"),
@@ -2462,13 +2761,27 @@ _ANY_QUERIES: dict[str, str] = {
     "outbound_ledger_row_by_hash": (
         "SELECT content_id FROM outbound_content_ledger WHERE provider=? "
         "AND content_hash=? AND repo_key=? LIMIT 1"),
+    
+    
+    
     "outbound_ledger_origin_task": (
         "SELECT origin_task FROM outbound_content_ledger WHERE provider=? AND repo_key=? "
         "AND content_type=? AND content_id=? LIMIT 1"),
+    
+    
+    
+    
     "outbound_ledger_session_touched_pr": (
         "SELECT 1 FROM outbound_content_ledger WHERE provider=? AND repo_key=? "
         "AND origin_task=? AND ((content_type='pr' AND content_id=?) "
         "OR (content_type='pr_write' AND issue_number=?)) LIMIT 1"),
+    
+    
+    
+    
+    
+    
+    
     "feedback_external_sync_rows": (
         "SELECT f.id, f.status, f.repo_key, f.issue_number, f.issue_url, f.handler_name "
         "FROM user_feedback f "
@@ -2476,13 +2789,30 @@ _ANY_QUERIES: dict[str, str] = {
         "AND (f.issue_id IS NULL OR f.issue_id=0) AND f.is_deleted=0 "
         "AND f.status NOT IN ('closed') "
         "AND f.id > ? ORDER BY f.id LIMIT ?"),
+    
+    
     "feedback_external_mark_status": (
         "UPDATE user_feedback SET status=? WHERE id=? AND is_deleted=0"),
     "feedback_internal_sync_page": (
+        
         "SELECT f.id, f.status, f.issue_id, f.handler_name FROM user_feedback f "
         "WHERE f.issue_id IS NOT NULL AND f.is_deleted=0 "
         "AND f.id > ? ORDER BY f.id LIMIT ?"),
+    
     "feedback_internal_set_status": "UPDATE user_feedback SET status=? WHERE id=?",
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
     "feedback_pending_rows": (
         "SELECT id, repo_key, task_id, agent_type, skill_name, skill_scope, "
         "title, description, fail_summary, event_seq, issue_id, issue_number, feedback_kind, "
@@ -2494,44 +2824,67 @@ _ANY_QUERIES: dict[str, str] = {
         f"         OR LOWER(COALESCE(feedback_kind,'')) IN ({_official_kind_list})))) "
         "AND (source='agent' OR (source='user' AND COALESCE(repo_key,'')!='')) "
         "ORDER BY id LIMIT ?"),
+    
+    
     "feedback_mark_converted": (
         "UPDATE user_feedback SET issue_url=?, issue_number=?, converted_at=?, "
         "convert_fail_count=0 "
         "WHERE id=? AND issue_url=''"),
+    
+    
     "feedback_claim_row": (
         "UPDATE user_feedback SET issue_url=? "
         "WHERE id=? AND COALESCE(issue_url,'')=''"),
+    
     "feedback_release_claim": (
         "UPDATE user_feedback SET issue_url='' WHERE id=? AND issue_url LIKE ?"),
+    
     "feedback_list_claims": (
         "SELECT id, issue_url FROM user_feedback WHERE issue_url LIKE ?"),
+    
+    
     "feedback_mark_converted_from_claim": (
         "UPDATE user_feedback SET issue_url=?, issue_number=?, converted_at=?, "
         "convert_fail_count=0 "
         "WHERE id=? AND (issue_url='' OR issue_url LIKE ?)"),
+    
+    
     "feedback_bump_convert_fail": (
         "UPDATE user_feedback SET convert_fail_count=COALESCE(convert_fail_count,0)+1 "
         "WHERE id=?"),
     "feedback_convert_fail_count": (
         "SELECT convert_fail_count FROM user_feedback WHERE id=?"),
+    
+    
+    
     "feedback_issue_quota_get": (
         "SELECT cnt FROM grape_t_feedback_issue_quota "
         "WHERE quota_key=? AND window_start=?"),
+    
     "feedback_issue_quota_bump": (
         "UPDATE grape_t_feedback_issue_quota SET cnt=cnt+1, updated_at=? "
         "WHERE quota_key=? AND window_start=? AND cnt<?"),
+    
+    
+    
+    
     "feedback_issue_quota_insert": (
         "INSERT OR IGNORE INTO grape_t_feedback_issue_quota "
         "(quota_key, window_start, cnt, updated_at) VALUES (?, ?, 0, ?)"),
+    
     "feedback_issue_quota_release": (
         "UPDATE grape_t_feedback_issue_quota SET cnt=cnt-1, updated_at=? "
         "WHERE quota_key=? AND window_start=? AND cnt>0"),
     "feedback_issue_quota_purge": (
         "DELETE FROM grape_t_feedback_issue_quota WHERE window_start<?"),
+    
     "feedback_quota_probe_table": (
         "SELECT cnt FROM grape_t_feedback_issue_quota LIMIT 1"),
     "feedback_quota_probe_column": (
         "SELECT conversion_state FROM user_feedback LIMIT 1"),
+    
+    
+    
     "feedback_mark_throttled": (
         "UPDATE user_feedback SET issue_url='', conversion_state='throttled', "
         "handler_name=?, handler_remark=?, handled_at=? "
@@ -2573,6 +2926,10 @@ _ANY_QUERIES: dict[str, str] = {
     "login_whitelist_count": "SELECT COUNT(*) FROM login_whitelist",
     "login_whitelist_row_match": (
         "SELECT 1 FROM login_whitelist WHERE provider=? AND LOWER(username)=LOWER(?)"),
+    
+    
+    
+    
     "event_action_filter_columns": "SELECT * FROM event_action_filter LIMIT 0",
     "event_action_filter_enabled": (
         "SELECT event_type, action, allow, actor, require_changes, block_changes, "
@@ -2586,16 +2943,33 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT event_type, action, allow, actor, require_changes, '', "
         "handle_side_effect, '' FROM event_action_filter "
         "WHERE enabled=1 ORDER BY priority, id"),
+    
+    
+    
+    
     "lease_owner_by_key": (
         "SELECT COALESCE(lease_owner,'') FROM grape_t_channel_lease WHERE lease_key=?"),
     "lease_owned_installations_by_owner": (
         "SELECT installation_id, channel_type FROM grape_t_channel_lease "
         "WHERE lease_owner=? AND installation_id<>'' "
         "ORDER BY updated_at DESC LIMIT 200"),
+    
+    
+    
+    
+    
+    
+    
     "live_channel_lease_owners": (
         "SELECT lease_key, COALESCE(installation_id,''), COALESCE(lease_owner,''), "
         "COALESCE(lease_expires_at,'') "
         "FROM grape_t_channel_lease WHERE COALESCE(lease_owner,'')<>''"),
+    
+    
+    
+    
+    
+    
     "outbound_card_put": (
         "INSERT OR REPLACE INTO grape_t_channel_outbound_card "
         "(out_track_id, installation_id, channel_type, channel_chat_id, chat_type, "
@@ -2603,6 +2977,12 @@ _ANY_QUERIES: dict[str, str] = {
     "outbound_card_chat_row": (
         "SELECT channel_chat_id, chat_type, sender_staff_id, installation_id, "
         "card_template_id FROM grape_t_channel_outbound_card WHERE out_track_id=?"),
+    
+    
+    
+    
+    
+    
     "audit_recent_rows": (
         "SELECT id, event_type, user_id, operator_id, ip, created_at, detail "
         "FROM audit_logs ORDER BY seq DESC LIMIT ?"),
@@ -2610,8 +2990,18 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT id, event_type, user_id, operator_id, ip, created_at, detail "
         "FROM audit_logs WHERE (event_type LIKE ? OR detail LIKE ?) "
         "ORDER BY seq DESC LIMIT ?"),
+    
+    
+    
+    
+    
     "skill_category_active_ids": (
         "SELECT slug, id FROM skill_category WHERE is_active=1"),
+    
+    
+    
+    
+    
     "attribution_pending_upsert": (
         "INSERT INTO grape_t_user_attribution_pending "
         "(provider, platform_login, repo_key, miss_count, first_seen_at, last_seen_at, updated_at) "
@@ -2620,11 +3010,14 @@ _ANY_QUERIES: dict[str, str] = {
         "miss_count=miss_count+1, last_seen_at=excluded.last_seen_at, "
         "updated_at=excluded.updated_at, "
         "claimed_user_id='', claimed_at=''"),
+    
     "attribution_pending_rows_by_login": (
         "SELECT provider, platform_login, repo_key, miss_count, first_seen_at, last_seen_at, "
         "claimed_user_id, backfilled_count FROM grape_t_user_attribution_pending "
         "WHERE provider=? AND platform_login=? AND claimed_user_id='' "
         "ORDER BY repo_key LIMIT ?"),
+    
+    
     "attribution_pending_exists": (
         "SELECT 1 FROM grape_t_user_attribution_pending "
         "WHERE provider=? AND platform_login=? AND claimed_user_id='' LIMIT 1"),
@@ -2637,6 +3030,9 @@ _ANY_QUERIES: dict[str, str] = {
         "SET backfilled_count=backfilled_count+?, claimed_user_id=?, "
         "claimed_at=datetime('now'), updated_at=datetime('now') "
         "WHERE provider=? AND platform_login=? AND repo_key=?"),
+    
+    
+    
     "attribution_pending_list": (
         "SELECT provider, platform_login, repo_key, miss_count, first_seen_at, last_seen_at, "
         "claimed_user_id, claimed_at, backfilled_count "
@@ -2649,15 +3045,21 @@ _ANY_QUERIES: dict[str, str] = {
         "ORDER BY last_seen_at DESC, provider, platform_login LIMIT ?"),
 }
 
+
+
 _UM_COLUMN_QUERIES: dict[str, str] = {
     "gitcode_user": "um_user_id_by_gitcode_user",
     "github_login": "um_user_id_by_github_login",
 }
 
+
+
 _UM_OPENID_COLUMN_QUERIES: dict[str, str] = {
     "gitcode_user": "um_feishu_open_id_by_gitcode_user",
     "github_login": "um_feishu_open_id_by_github_login",
 }
+
+
 
 _UM_FEISHU_NAME_COLUMN_QUERIES: dict[str, str] = {
     "gitcode_user": "um_feishu_name_by_gitcode_user",
@@ -2665,15 +3067,26 @@ _UM_FEISHU_NAME_COLUMN_QUERIES: dict[str, str] = {
 }
 
 
+
+
+
 _UM_ACCOUNT_COLUMN_QUERIES: dict[str, str] = {
     "gitcode_user": "um_account_user_id_by_gitcode_user",
     "github_login": "um_account_user_id_by_github_login",
 }
 
+
+
+
+
 _REPO_TOKEN_COLUMN_QUERIES: dict[str, str] = {
     "bot_gitcode_token": "repo_bot_token_legacy_gitcode",
     "bot_github_token": "repo_bot_token_legacy_github",
 }
+
+
+
+
 
 _LOGIN_WL_LEGACY_COLUMN_SQL = "SELECT 1 FROM login_whitelist WHERE LOWER({col})=LOWER(?)"
 _LOGIN_WL_PROVIDER_RE = re.compile(r"[a-z0-9_]{1,32}")
@@ -2773,11 +3186,16 @@ def login_whitelist_legacy_column_match(provider: str, login: str) -> bool:
         with _any_cursor() as c:
             c.execute(_LOGIN_WL_LEGACY_COLUMN_SQL.format(col=col), (login,))
             return c.fetchone() is not None
-    except Exception as exc:
+    except Exception as exc:  
         msg = str(exc).lower()
         if "no such column" in msg or "unknown column" in msg:
             return False
         raise
+
+
+
+
+
 
 
 
@@ -2832,6 +3250,12 @@ def repo_dev_scene(repo_key: str) -> str:
 
 
 
+
+
+
+
+
+
 def installation_other_refs_any(app_id: str, owner_user_id: str) -> int:
     if not app_id:
         return 0
@@ -2865,6 +3289,12 @@ def delete_feishu_onboard_task_any(app_id: str) -> int:
 
 
 
+
+
+
+
+
+
 def sender_identity_user_by_app_any(app_id: str, sender_id: str) -> str:
     if not app_id or not sender_id:
         return ""
@@ -2891,6 +3321,13 @@ def autopilot_task_custom_fields_any(task_id) -> str | None:
 
 def scene_names_by_repo_any(repo_key: str) -> list[tuple]:
     return [tuple(r) for r in read_all_any("scene_names_by_repo", (repo_key or "",))]
+
+
+
+
+
+
+
 
 
 
@@ -2996,9 +3433,14 @@ def set_repo_bot_token_status_any(repo_key: str, status: str) -> int:
 
 
 
+
+
+
+
+
 def get_credential_health_any(user_id: Any, provider: str, kind: str = "pat") -> Any | None:
     uid = "" if user_id is None else str(user_id)
-    return read_one_any("user_credential_health_get", (uid, provider or "", kind or "pat"))
+    return read_one_any_read("user_credential_health_get", (uid, provider or "", kind or "pat"))
 
 
 def set_credential_health_any(user_id: Any, provider: str, kind: str,
@@ -3011,7 +3453,7 @@ def set_credential_health_any(user_id: Any, provider: str, kind: str,
 
 
 def repo_credential_target_any(repo_key: str) -> Any | None:
-    return read_one_any("managed_repo_credential_target", (repo_key or "",))
+    return read_one_any_read("managed_repo_credential_target", (repo_key or "",))
 
 
 def repo_credential_targets_map(repo_keys) -> dict:
@@ -3029,6 +3471,45 @@ def repo_credential_targets_map(repo_keys) -> dict:
             ).fetchall() or []
         for r in rows:
             out[str(r[0])] = (str(r[1] or ""), str(r[2] or ""))
+    return out
+
+
+def repo_keys_by_org_scopes(pairs) -> dict:
+    remaining = list(dict.fromkeys(
+        (str(org_id), str(repo_name))
+        for org_id, repo_name in (pairs or ()) if org_id and repo_name))
+    out: dict = {}
+    if not remaining:
+        return out
+    with _any_cursor() as c:
+        for personal in (False, True):
+            if not remaining:
+                break
+            matched: dict = {}
+            for start in range(0, len(remaining), 100):
+                chunk = remaining[start:start + 100]
+                if personal:
+                    clauses = " OR ".join("(m.repo_name=? AND o.id=?)" for _ in chunk)
+                    sql = ("SELECT m.repo_key, m.repo_name, o.id FROM managed_repos m"
+                           " JOIN organization o ON o.owner_id=m.host_user_id AND o.is_personal=1"
+                           f" WHERE {clauses}")
+                else:
+                    clauses = " OR ".join(
+                        "(repo_name=? AND COALESCE(org_id,'')=?)" for _ in chunk)
+                    sql = ("SELECT repo_key, repo_name, COALESCE(org_id,'') FROM managed_repos"
+                           f" WHERE {clauses}")
+                params = tuple(x for org_id, repo_name in chunk for x in (repo_name, org_id))
+                for r in c.execute(sql, params).fetchall() or []:
+                    if r and r[0] and len(r) >= 3:
+                        matched.setdefault((str(r[2] or ""), str(r[1] or "")), str(r[0]))
+            still = []
+            for org_id, repo_name in remaining:
+                rk = matched.get((org_id, repo_name))
+                if rk:
+                    out[(org_id, repo_name)] = rk
+                else:
+                    still.append((org_id, repo_name))
+            remaining = still
     return out
 
 
@@ -3064,6 +3545,13 @@ def token_expires_at_any(grape_user_id: Any, provider: str) -> Any | None:
 def mark_external_identity_expired_any(grape_user_id: Any, provider: str) -> int:
     uid = "" if grape_user_id is None else str(grape_user_id)
     return exec_any("ei_expire_mark", (uid, provider or ""))
+
+
+
+
+
+
+
 
 
 
@@ -3151,6 +3639,17 @@ def account_id_by_username_first_any(username: str, cursor: Any = None) -> str |
 
 
 
+
+
+
+
+
+
+
+
+
+
+
 OUTBOUND_LEDGER_TABLE_SQL = """
     CREATE TABLE IF NOT EXISTS outbound_content_ledger (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -3178,7 +3677,7 @@ def ensure_outbound_ledger_table() -> None:
         try:
             c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_outbound_ledger_cid "
                       "ON outbound_content_ledger (provider, repo_key, content_type, content_id)")
-        except Exception as exc:
+        except Exception as exc:  
             log.debug(f"outbound ledger unique index skipped: {exc}")
         try:
             c.execute("SELECT COUNT(DISTINCT COLUMN_NAME) FROM information_schema.statistics "
@@ -3191,12 +3690,12 @@ def ensure_outbound_ledger_table() -> None:
                 c.execute("CREATE UNIQUE INDEX idx_outbound_ledger_cid "
                           "ON outbound_content_ledger "
                           "(provider, repo_key, content_type, content_id)")
-        except Exception as exc:
+        except Exception as exc:  
             log.debug(f"outbound ledger index migration skipped: {exc}")
         try:
             c.execute("CREATE INDEX IF NOT EXISTS idx_outbound_ledger_hash "
                       "ON outbound_content_ledger (provider, content_hash)")
-        except Exception as exc:
+        except Exception as exc:  
             log.debug(f"outbound ledger hash index skipped: {exc}")
 
 
@@ -3207,6 +3706,7 @@ def record_outbound_ledger(provider: str, repo_key: str, content_type: str, cont
     exec_any("outbound_ledger_insert",
              (provider, repo_key, content_type, content_id, issue_number, actor_identity,
               origin_channel, origin_task, content_hash, created_at))
+
 
 
 def plugin_registry_readable() -> bool:
@@ -3388,6 +3888,9 @@ def nicknames_by_usernames(usernames) -> dict:
     keys = sorted({str(u).strip().lower() for u in (usernames or []) if str(u).strip()})
     if not keys:
         return {}
+    
+    
+    
     from src.kernel import db_registry
     from src.kernel.session_manager import _is_mysql_backend
     _use_lower_col = db_registry.uses_own_dsn("mgmt") or _is_mysql_backend()
@@ -3531,14 +4034,14 @@ def sandbox_provider_kill_config(provider_id: str) -> dict:
         try:
             from src.kernel.crypto import decrypt
             api_key = decrypt(api_key_enc)
-        except Exception as _de:
+        except Exception as _de:  
             api_key = ""
             config_errors.append("api_key_decrypt_failed")
             log.warning(f"sandbox_provider_kill_config: decrypt api_key failed for "
                         f"provider_id={provider_id}: {type(_de).__name__}")
     try:
         extra = _json.loads(extra_json) if extra_json else {}
-    except Exception as _je:
+    except Exception as _je:  
         extra = {}
         config_errors.append("extra_config_parse_failed")
         log.warning(f"sandbox_provider_kill_config: parse extra_config failed for "
@@ -3587,7 +4090,7 @@ def requeue_provider_validation(provider_id: str, credential_id: int = 0,
     from src.domains.mgmt.provider_validation import reset_pending
     try:
         reset_pending(pid)
-    except Exception as e:
+    except Exception as e:  
         log.error(f"provider revalidate: pending write failed provider={pid}: {e}")
         info["reason"] = "validation_state_write_failed"
         info["error"] = str(e)[:300]
@@ -3600,14 +4103,16 @@ def requeue_provider_validation(provider_id: str, credential_id: int = 0,
     _payload = validate_cred_payload(pid, int(credential_id or 0))
     _fp = str(_payload.get("config_fingerprint") or "")
     info["status"] = "pending"
+    
+    
     try:
         invalidate_stale_jobs(pid, _fp)
-    except Exception as e:
+    except Exception as e:  
         log.warning(f"provider revalidate: stale job invalidation failed provider={pid}: {e}")
     _job_id = ""
     try:
         _job_id = reusable_validation_job(pid, _fp)
-    except Exception as e:
+    except Exception as e:  
         log.warning(f"provider revalidate: dedupe read failed provider={pid}: {e}")
         _job_id = ""
     if _job_id:
@@ -3620,7 +4125,9 @@ def requeue_provider_validation(provider_id: str, credential_id: int = 0,
             payload=_payload)
         info["queued"] = True
         info["reason"] = "queued"
-    except Exception as e:
+    except Exception as e:  
+        
+        
         log.error(f"provider revalidate: validate_cred enqueue failed provider={pid}: {e}")
         info["reason"] = "enqueue_failed"
         info["error"] = str(e)[:300]
@@ -3818,6 +4325,12 @@ def sandbox_template_unavailable(provider_id: str, template_id: str, error: str 
     return _n
 
 
+def engine_provider_template(runtime_id) -> tuple:
+    from src.domains.contracts.sandbox_jobs_contract import engine_provider_template as _impl
+
+    return tuple(_impl(runtime_id) or ("", "", ""))
+
+
 def sandbox_template_candidates(engine_like: str) -> list[tuple]:
     with db_registry.cursor("mgmt") as c:
         c.execute("SELECT template_id, provider_id, engines, updated_at FROM grape_t_sandbox_templates "
@@ -3858,6 +4371,7 @@ def egress_policy_global() -> str:
         return str(row[0] or "") if row else ""
 
 
+
 def upsert_task_proxy_token(row_id: str, task_id: str, token_hash: str, backend_name: str,
                             expires_at: str) -> int:
     with db_registry.cursor("mgmt") as c:
@@ -3884,6 +4398,9 @@ def _exec_llm_cred_row(sql: str, args: tuple) -> tuple:
     from src.kernel.session_manager import _is_mysql_backend
 
     if not _is_mysql_backend():
+        
+        
+        
         if any(sql[i + 1 : i + 2] != "s" for i, ch in enumerate(sql) if ch == "%"):
             raise ValueError(
                 "_exec_llm_cred_row: SQL contains a literal '%' outside '%s' "
@@ -3953,6 +4470,7 @@ def purge_task_proxy_tokens(task_id: str) -> int:
     with db_registry.cursor("mgmt") as c:
         c.execute("DELETE FROM grape_t_task_proxy_tokens WHERE task_id=%s", (task_id,))
         return int(c.rowcount or 0)
+
 
 
 def active_account_id_by_username(username: str) -> str:
@@ -4205,6 +4723,13 @@ def outbound_ledger_row_by_hash(provider: str, content_hash: str, repo_key: str)
 
 
 
+
+
+
+
+
+
+
 def write_back_feishu_identity(user_id: Any, open_id: str, feishu_name: str = "",
                                app_id: str = "") -> None:
     with _any_tx() as c:
@@ -4230,7 +4755,7 @@ def feishu_open_id_by_platform_column(column: str, login: str) -> str:
         return ""
     try:
         row = read_one_any(name, (login,))
-    except Exception as exc:
+    except Exception as exc:  
         log.debug(f"feishu_open_id_by_platform_column: query failed ({name}): {exc}")
         return ""
     return str(row[0] or "") if row else ""
@@ -4243,7 +4768,7 @@ def feishu_name_by_platform_column(column: str, login: str) -> str:
         return ""
     try:
         row = read_one_any(name, (login,))
-    except Exception as exc:
+    except Exception as exc:  
         log.debug(f"feishu_name_by_platform_column: query failed ({name}): {exc}")
         return ""
     return str(row[0] or "") if row else ""
@@ -4275,6 +4800,12 @@ def set_gitcode_nickname_any(user_id: Any, nickname: str = "") -> None:
 
 
 
+
+
+
+
+
+
 def scene_nodes_any(repo_key: str, scene_id: str) -> Any | None:
     row = read_one_any("scene_nodes_by_repo_scene", (repo_key, scene_id))
     return row[0] if row else None
@@ -4291,11 +4822,14 @@ def scene_nodes_write_by_id(nodes_json: str, now_iso: str, row_id: int,
     with _same_domain_write_cursor(cursor) as c:
         cur = c.execute(_any_sql("scene_nodes_write_by_id"), (nodes_json, now_iso, row_id))
         changed = int(getattr(cur, "rowcount", 0) or 0)
+        
+        
+        
         if changed:
             try:
                 from src.domains.mgmt.pipeline_config import invalidate_scene_cache
                 invalidate_scene_cache()
-            except Exception as exc:
+            except Exception as exc:  
                 log.warning("scene_nodes_write_by_id invalidate_scene_cache failed: %s", exc)
         return changed
 
@@ -4379,6 +4913,12 @@ def set_repo_deploy_url_any(deploy_url: str, repo_key: str) -> int:
 
 
 
+
+
+
+
+
+
 def repo_bound_scene_rows_any() -> list[tuple]:
     return [tuple(r) for r in read_all_any("repo_bound_scene_rows", ())]
 
@@ -4395,6 +4935,11 @@ def scene_copy_id_by_market_any(market_scene_id, repo_key: str) -> str:
 
 def set_repo_dev_scene_cas_any(repo_key: str, old_scene: str, new_scene: str) -> int:
     return exec_any("repo_dev_scene_set_cas", (new_scene, repo_key, old_scene))
+
+
+
+
+
 
 
 
@@ -4466,6 +5011,7 @@ def upsert_scene_content_any(name: str, fields: dict[str, Any], source: str = "o
             old_l1, old_l2 = (row[5] if len(row) > 5 else 0), (row[6] if len(row) > 6 else 0)
             old_cat = row[7] if len(row) > 7 else 0
             if old_hash == content_hash:
+                
                 backfill = _scene_category_backfill_cols(payload, old_cat, old_l1, old_l2)
                 if not backfill:
                     return {"action": "skipped", "id": sid, "old_version": old_version}
@@ -4478,15 +5024,19 @@ def upsert_scene_content_any(name: str, fields: dict[str, Any], source: str = "o
             if not cols:
                 return {"action": "skipped", "id": sid, "old_version": old_version}
             if "tags" in payload:
-                from src.kernel.tags import encode_tags, merge_tags
+                
+                from src.kernel.tags import encode_tags, merge_tags  
                 payload["tags"] = encode_tags(merge_tags(old_tags, payload["tags"]))
             if "cat_l1_id" in payload:
-                from src.kernel.category import sync_category_target
+                
+                from src.kernel.category import sync_category_target  
                 payload["cat_l1_id"], payload["cat_l2_id"] = sync_category_target(
                     payload.get("cat_l1_id"), payload.get("cat_l2_id"), old_l1, old_l2)
                 if "cat_l2_id" not in cols:
                     cols.append("cat_l2_id")
             sets = ", ".join(f"{col}=?" for col in cols)
+            
+            
             active = preserved_active if preserved_active is not None else 1
             c.execute(f"UPDATE scene_market SET {sets}, is_active=?, updated_at=datetime('now') "
                       f"WHERE id=?", tuple(payload[col] for col in cols) + (active, sid))
@@ -4542,6 +5092,10 @@ def user_repo_keys_by_username(username: str) -> list[str]:
 
 
 
+
+
+
+
 def mapping_user_id_preferring_account(column: str, value: str) -> Any:
     row = read_one_any(_UM_ACCOUNT_COLUMN_QUERIES[column or ""], (value,))
     return row[0] if row else None
@@ -4568,6 +5122,12 @@ def repo_key_exists_any(repo_key: str) -> str:
         return ""
     row = read_one_any("repo_key_row", (repo_key,))
     return str(row[0] or "") if row else ""
+
+
+
+
+
+
 
 
 
@@ -4628,6 +5188,7 @@ def ensure_repo_row_any(repo_key: str, repo_owner: str, repo_name: str,
                      full_name or f"{repo_owner}/{repo_name}"))
 
 
+
 _REPO_KEY_QUERY_CHUNK = 400
 
 
@@ -4683,6 +5244,7 @@ def set_autopilot_engine_ids_any(task_id: int, engine_runtime_ids_json: str,
 
 
 
+
 def acquire_channel_lease(lease_key: str, token: str, owner: str = "",
                           ttl_seconds: int = 60) -> bool:
     from datetime import datetime, timedelta, timezone
@@ -4691,6 +5253,8 @@ def acquire_channel_lease(lease_key: str, token: str, owner: str = "",
     expires = (now + timedelta(seconds=int(ttl_seconds))).isoformat()
     stamp = now.isoformat()
     with _any_cursor(write=True) as c:
+        
+        
         ctype, _sep, inst_id = lease_key.partition(":")
         cur = c.execute(
             "UPDATE grape_t_channel_lease SET lease_token=?, lease_owner=?, "
@@ -4709,7 +5273,7 @@ def acquire_channel_lease(lease_key: str, token: str, owner: str = "",
                 "lease_expires_at, lease_acquired_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
                 (lease_key, ctype, inst_id, token, owner, expires, stamp, stamp))
             return True
-        except Exception:
+        except Exception:  
             return False
 
 
@@ -4746,6 +5310,7 @@ def renew_channel_lease(lease_key: str, token: str, owner: str = "", ttl_seconds
 
 
 
+
 def add_event_action_filter_row(fields: dict, created_at: str) -> int:
     data = dict(fields or {})
     data["created_at"] = created_at
@@ -4775,6 +5340,7 @@ def delete_event_action_filter_row(rule_id: int) -> int:
         return int(getattr(cur, "rowcount", 0) or 0)
 
 
+
 _EVENT_ACTION_FILTER_OPTIONAL_COLUMNS: tuple[str, str] = ("block_changes", "vcs_source")
 
 
@@ -4795,6 +5361,7 @@ def event_action_filter_enabled_rows() -> list[Any]:
         columns = [d[0] for d in (c.description or [])]
         c.execute(_ANY_QUERIES[_event_action_filter_query_name(columns)])
         return list(c.fetchall() or [])
+
 
 
 
@@ -4831,6 +5398,7 @@ def external_user_id_by_login(provider: str, external_login: str) -> Any:
 
 
 
+
 def repo_org_map() -> dict[str, str]:
     with _any_cursor() as c:
         c.execute("SELECT repo_key, org_id FROM managed_repos WHERE org_id <> ''")
@@ -4847,6 +5415,7 @@ def skill_category_active_map() -> dict[str, int]:
     with _any_cursor() as c:
         c.execute(_ANY_QUERIES["skill_category_active_ids"])
         return {r[0]: int(r[1]) for r in (c.fetchall() or [])}
+
 
 
 _ORG_BACKFILL_TABLES = ("devops_pipeline_scene", "agent_shared_knowledge")
@@ -4869,6 +5438,7 @@ def backfill_org_id_by_repo(mapping: dict) -> dict[str, int]:
 
 
 
+
 def managed_repo_host_user(repo_key: str) -> str:
     with _any_cursor() as c:
         c.execute("SELECT host_user_id FROM managed_repos WHERE repo_key=?", (repo_key,))
@@ -4888,7 +5458,7 @@ def user_can_manage_repo(user_id: Any, repo_key: str) -> bool:
             c.execute("SELECT 1 FROM user_repos WHERE repo_key=? AND user_id=? "
                       "AND is_admin=1 LIMIT 1", (repo_key, uid))
             return bool(c.fetchone())
-    except Exception as e:
+    except Exception as e:  
         log.warning(f"user_can_manage_repo failed user={uid} repo={repo_key}: {e}")
         return False
 
@@ -4915,7 +5485,7 @@ def patrol_findings_known_episodes() -> dict:
             c.execute("SELECT kind, task_id, detail FROM grape_t_patrol_findings "
                       "WHERE kind='broken_chain' AND task_id != ''")
             rows = c.fetchall() or []
-    except Exception as e:
+    except Exception as e:  
         import logging
         logging.getLogger(__name__).warning(
             "patrol_findings_known_episodes failed: %s", e)
@@ -4923,7 +5493,7 @@ def patrol_findings_known_episodes() -> dict:
     for kind, task_id, detail in rows:
         try:
             d = json.loads(detail or "{}")
-        except Exception:
+        except Exception:  
             d = {}
         ep = str((d or {}).get("completed_at") or task_id or "")
         if not ep:
@@ -4947,7 +5517,7 @@ def patrol_findings_insert_many(rows: list, chunk: int = 500) -> int:
             try:
                 c.executemany(_PATROL_FINDING_INSERT_SQL, rows[i:i + chunk])
                 inserted += int(getattr(c, "rowcount", 0) or 0)
-            except Exception as exc:
+            except Exception as exc:  
                 log.warning(f"patrol findings batch insert failed (chunk {i // chunk}): {exc}")
     return inserted
 
@@ -4968,6 +5538,11 @@ def patrol_findings_delete_terminal(statuses, cutoff_iso: str) -> int:
             f"DELETE FROM grape_t_patrol_findings WHERE status IN ({_ph}) "
             "AND updated_at != '' AND updated_at < ?", (*_statuses, cutoff_iso))
         return int(getattr(cur, "rowcount", 0) or 0)
+
+
+
+
+
 
 
 
@@ -5003,6 +5578,7 @@ def patrol_reclaim_stale_claimings(lease_iso: str, note: str = "claiming 租约�
 
 def patrol_open_finding_ids(cutoff_iso: str, limit: int = 20) -> list:
     return [r[0] for r in read_all_any("patrol_findings_open_ids", (cutoff_iso, limit))]
+
 
 
 
@@ -5066,6 +5642,10 @@ def pipeline_scene_advanced_options(scene_id, repo_keys) -> str:
 
 
 
+
+
+
+
 def _is_unique_conflict(exc: BaseException) -> bool:
     if type(exc).__name__ != "IntegrityError":
         return False
@@ -5078,6 +5658,8 @@ def session_token_insert(session_key: str, repo_key: str, agent_type: str, user_
     _cols = "session_key, repo_key, agent_type, user_id, token_sha256, expires_at"
     _vals = "?,?,?,?,?,?"
     _params = [session_key, repo_key, agent_type, user_id, token_sha256, int(expires_at)]
+    
+    
     _sets = ("repo_key=?, agent_type=?, user_id=?, token_sha256=?, expires_at=?, "
              "revoked_at=?")
     _set_params = [repo_key, agent_type, user_id, token_sha256, int(expires_at), 0]
@@ -5090,7 +5672,7 @@ def session_token_insert(session_key: str, repo_key: str, agent_type: str, user_
     with _any_cursor(write=True) as c:
         try:
             c.execute(f"INSERT INTO session_api_tokens ({_cols}) VALUES ({_vals})", tuple(_params))
-        except Exception as exc:
+        except Exception as exc:  
             if not _is_unique_conflict(exc):
                 raise
             c.execute(f"UPDATE session_api_tokens SET {_sets} WHERE session_key=?",
@@ -5245,7 +5827,7 @@ def session_token_delete_by_session(session_key: str, kind: str | None = None) -
             session_token_audit_append("revoke", session_key,
                                        detail=f"rows={_n} kind={kind or 'all'} source=delete_by_session")
         except Exception:
-            pass
+            pass  
     return _n
 
 
@@ -5260,10 +5842,13 @@ def session_token_renew(session_key: str, kind: str, expires_at: int) -> int:
 
 def session_token_rotate(session_key: str, repo_key: str, agent_type: str, user_id,
                          token_sha256: str, expires_at: int, now: int) -> None:
+    
     _sets = ("repo_key=?, agent_type=?, user_id=?, token_sha256=?, expires_at=?, "
              "revoked_at=?")
     _set_params = [repo_key, agent_type, user_id, token_sha256, int(expires_at), 0]
     with _any_tx() as c:
+        
+        
         c.execute(
             "UPDATE session_api_tokens SET expires_at=?, revoked_at=? "
             "WHERE session_key=? AND CAST(expires_at AS INTEGER) > ?",
@@ -5274,7 +5859,7 @@ def session_token_rotate(session_key: str, repo_key: str, agent_type: str, user_
                 "(session_key, repo_key, agent_type, user_id, token_sha256, expires_at) "
                 "VALUES (?,?,?,?,?,?)",
                 (session_key, repo_key, agent_type, user_id, token_sha256, int(expires_at)))
-        except Exception as exc:
+        except Exception as exc:  
             if not _is_unique_conflict(exc):
                 raise
             c.execute(f"UPDATE session_api_tokens SET {_sets} WHERE session_key=?",
@@ -5285,6 +5870,7 @@ def session_token_rotate(session_key: str, repo_key: str, agent_type: str, user_
 def api_token_insert(user_id, token_sha256: str, name: str, created_at: str,
                      valid_until: str | None = None) -> int:
     with _any_cursor(write=True) as c:
+        
         cur = c.execute(
             "INSERT INTO api_tokens (user_id, token_sha256, name, scopes, created_at, valid_until) "
             "VALUES (?,?,?,?,?,?)",
@@ -5321,8 +5907,11 @@ def api_token_list(user_id) -> list[tuple]:
 
 
 
+
+
 REPO_KEY_TABLES = ("event_route_config", "agent_shared_knowledge",
                    "devops_pipeline_scene", "pipeline_instances",
+                   
                    "grape_t_repo_host_failures")
 
 
@@ -5353,7 +5942,7 @@ def _mg_unique_repo_key(c, table: str) -> bool:
                 cols = [x[2] for x in c.execute(f"PRAGMA index_info({idx[1]})")]
                 if cols and cols[0] == "repo_key":
                     return True
-    except Exception as exc:
+    except Exception as exc:  
         log.debug(f"unique-repo-key probe skipped for {table}: {exc}")
     return False
 
@@ -5381,6 +5970,7 @@ def _mg_migrate_managed_repos(c, old: str, new: str, new_owner: str, new_repo: s
              bot_gc or "", wh_gc or "", bot_user or "", wh_gh or "", bot_gh or "",
              org_id or "", host_uid or 0, wh_secret or "", created_at))
     except Exception:
+        
         c.execute(
             "INSERT INTO managed_repos (repo_key, repo_owner, repo_name, full_name, "
             "webhook_id, dev_scene, bot_gitcode_token, gitcode_webhook_token, bot_username, "
@@ -5453,6 +6043,7 @@ def migrate_repo_key_mgmt(repo_key: str, old_keys, new: str, new_owner: str,
 
 
 
+
 def purge_repo_rows(keys, dry_run: bool = False) -> dict[str, int]:
     _keys = [str(k) for k in (keys or []) if k]
     stats: dict[str, int] = {}
@@ -5468,6 +6059,7 @@ def purge_repo_rows(keys, dry_run: bool = False) -> dict[str, int]:
                     stats[tbl] = int((c.fetchone() or [0])[0] or 0)
             return stats
 
+        
         if "agent_shared_knowledge" in existing and "scene_knowledge_ref" in existing:
             c.execute(f"SELECT id FROM agent_shared_knowledge WHERE repo_key IN ({ph})", _keys)
             ids = [r[0] for r in (c.fetchall() or [])]
@@ -5475,6 +6067,7 @@ def purge_repo_rows(keys, dry_run: bool = False) -> dict[str, int]:
                 _p = ",".join(["?"] * len(ids))
                 cur = c.execute(f"DELETE FROM scene_knowledge_ref WHERE knowledge_id IN ({_p})", ids)
                 stats["scene_knowledge_ref"] = int(getattr(cur, "rowcount", 0) or 0)
+        
         for tbl in REPO_KEY_TABLES:
             if tbl not in existing:
                 continue
@@ -5497,6 +6090,7 @@ def purge_repo_credentials(keys, dry_run: bool = False) -> dict[str, int]:
     except Exception as e:
         log.warning(f"purge_repo_credentials: insight public unavailable: {e}")
         return {}
+    
     _cred_types = _mgmt_purge_cred_types()
     if not _cred_types:
         return {}
@@ -5510,6 +6104,7 @@ def purge_repo_credentials(keys, dry_run: bool = False) -> dict[str, int]:
                 except Exception as e:
                     log.warning(f"purge_repo_credentials: {cred_type} failed repo={rk}: {e}")
             continue
+        
         _bot_token = ""
         try:
             _bot_token = repo_credential_value(rk, "bot") or ""
@@ -5524,6 +6119,7 @@ def purge_repo_credentials(keys, dry_run: bool = False) -> dict[str, int]:
         except Exception as e:
             log.warning(f"purge_repo_credentials: purge failed repo={rk}: {e}")
     return {"grape_t_repo_credentials": count} if (count or not dry_run) else {}
+
 
 
 
@@ -5621,7 +6217,7 @@ def _lease_expiry_alive(expires_at: Any, now: Any = None) -> bool:
                 continue
     if dt is None:
         return False
-    if dt.tzinfo is None:
+    if dt.tzinfo is None:          
         dt = dt.replace(tzinfo=timezone.utc)
     ref = now if now is not None else datetime.now(timezone.utc)
     if ref.tzinfo is None:
@@ -5638,6 +6234,7 @@ def live_channel_lease_owners(cursor: Any = None) -> dict:
     for row in rows:
         lease_key, inst_id, owner, expires = (str(row[0] or ""), str(row[1] or ""),
                                               str(row[2] or ""), str(row[3] or ""))
+        
         rid = inst_id or (lease_key.split(":", 1)[1] if ":" in lease_key else "")
         if not rid or not owner or not _lease_expiry_alive(expires, now):
             continue
@@ -5660,22 +6257,40 @@ def installation_active_rows(cursor: str = "", limit: int = 500) -> list[tuple]:
 
 
 
-def repo_member_user_ids(repo_keys) -> list[int]:
+def repo_member_user_ids(repo_keys) -> list:
+    from src.kernel.user_ids import has_user_id, norm_uid
     keys = [str(k) for k in (repo_keys or []) if k]
     if not keys:
         return []
     ph = ",".join(["?"] * len(keys))
     with _any_cursor() as c:
         c.execute(f"SELECT DISTINCT user_id FROM user_repos WHERE repo_key IN ({ph})", keys)
-        return [int(r[0]) for r in (c.fetchall() or []) if r and r[0]]
+        out = []
+        for r in c.fetchall() or []:
+            uid = norm_uid(r[0]) if r else None
+            if has_user_id(uid) and uid not in out:
+                out.append(uid)
+        return out
 
 
-def mapped_feishu_user_ids() -> list[int]:
+def platform_admin_user_ids() -> list:
+    from src.kernel.user_ids import has_user_id, norm_uid
     with _any_cursor() as c:
-        c.execute("SELECT DISTINCT user_id FROM unified_user_mapping"
-                  " WHERE feishu_open_id!='' AND user_id IS NOT NULL "
-                  "AND user_id NOT IN ('', '0')")
-        return [int(r[0]) for r in (c.fetchall() or []) if r and r[0]]
+        c.execute(
+            "SELECT DISTINCT ga.id FROM admin_accounts a "
+            "JOIN grape_accounts ga ON LOWER(a.username)=LOWER(ga.username) "
+            "WHERE a.is_super=1 AND ga.status=1"
+        )
+        out = []
+        for row in c.fetchall() or []:
+            uid = norm_uid(row[0]) if row else None
+            if has_user_id(uid):
+                out.append(uid)
+        return sorted(set(out), key=str)
+
+
+
+
 
 
 
@@ -5752,6 +6367,7 @@ def inbound_message_save_and_mark(installation_id: str, message_id: str, chat_id
             "INSERT OR IGNORE INTO grape_t_channel_inbound_message "
             "(installation_id, message_id, chat_id, sender_id, text) VALUES (?,?,?,?,?)",
             (installation_id, message_id, chat_id, sender_id, (text or "")[:8000]))
+        
         c.execute("UPDATE grape_t_channel_inbound_dedup SET state='marked' "
                   "WHERE installation_id=? AND message_id=?", (installation_id, message_id))
 
@@ -6005,6 +6621,14 @@ def outbound_card_chat_row_any(out_track_id: str, cursor: Any = None) -> Any | N
 
 
 
+
+
+
+
+
+
+
+
 def gsb_registry_ddl() -> str:
     return (
         "CREATE TABLE IF NOT EXISTS gsb_service_registry (\n"
@@ -6025,7 +6649,7 @@ def ensure_gsb_registry_schema() -> None:
         try:
             c.execute("ALTER TABLE gsb_service_registry "
                       "ADD COLUMN version TEXT DEFAULT '1'")
-        except Exception as exc:
+        except Exception as exc:  
             log.debug(f"gsb registry version column already present: {exc}")
 
 
@@ -6082,6 +6706,11 @@ def gsb_purge_stale(cutoff: float) -> int:
 
 
 
+
+
+
+
+
 def feedback_external_sync_page(after_id: Any, limit: int) -> list[tuple]:
     if limit is None or int(limit) <= 0:
         return []
@@ -6114,6 +6743,12 @@ def feedback_apply_statuses(pairs: list[tuple]) -> int:
 
 
 
+
+
+
+
+
+
 def feedback_pending_conversions(limit: int) -> list[tuple]:
     return [tuple(r) for r in read_all_any("feedback_pending_rows", (int(limit),))]
 
@@ -6126,6 +6761,7 @@ def feedback_mark_converted(items: list[tuple]) -> int:
     with _any_tx() as c:
         for url, number, converted_at, fid in todo:
             c.execute(_any_sql("feedback_mark_converted"), (url, number, converted_at, fid))
+            
             done += int(getattr(c, "rowcount", 0) or 0)
     return done
 
@@ -6171,6 +6807,9 @@ def feedback_issue_quota_count(quota_key: str, window_start: str) -> int:
 
 
 _QUOTA_ERR_WARN_AT = [0.0]
+
+
+
 _QUOTA_ERR_WARN_INTERVAL_S = 600
 
 
@@ -6185,7 +6824,7 @@ def feedback_issue_quota_acquire(quota_key: str, window_start: str, limit: int) 
         exec_any("feedback_issue_quota_insert", (key, window, now))
         return "ok" if exec_any("feedback_issue_quota_bump",
                                 (now, key, window, limit)) > 0 else "throttled"
-    except Exception as e:
+    except Exception as e:  
         import time as _time
         if _time.time() - _QUOTA_ERR_WARN_AT[0] >= _QUOTA_ERR_WARN_INTERVAL_S:
             _QUOTA_ERR_WARN_AT[0] = _time.time()
@@ -6204,7 +6843,7 @@ def feedback_issue_quota_ready() -> bool:
         read_one_any("feedback_quota_probe_table", ())
         read_one_any("feedback_quota_probe_column", ())
         return True
-    except Exception as e:
+    except Exception as e:  
         log.debug(f"feedback_issue_quota_ready: probe failed: {e}")
         return False
 
@@ -6272,9 +6911,19 @@ def feedback_bump_convert_fail(fid) -> int:
         row = c.fetchone()
     return int(row[0] or 0) if row else 0
 
-from src.domains.mgmt.user.repo_manager import UpstreamAPIError
+
+
+
+
+
+from src.domains.mgmt.user.repo_manager import UpstreamAPIError  
 
 __all_error_exports__ = ("UpstreamAPIError",)
+
+
+
+
+
 
 
 
@@ -6296,6 +6945,13 @@ def managed_repos_for_user(user_id: int, org_id: int = 0,
     from src.domains.mgmt.user.db import get_managed_repos as _impl
 
     return _impl(user_id, org_id, personal_org)
+
+
+
+
+
+
+
 
 
 
@@ -6377,6 +7033,8 @@ def server_base_url() -> str:
 
     return _impl()
 
+
+
 get_meta_value = meta_value
 get_repo_token_with_refresh = repo_token_with_refresh
 get_github_token = github_token
@@ -6387,6 +7045,10 @@ get_scene_recommend_config = scene_recommend_config
 get_all_bot_usernames = all_bot_usernames
 get_skill_path = skill_path
 get_server_base_url = server_base_url
+
+
+
+
 
 
 
@@ -6463,6 +7125,7 @@ def repo_secret_encrypt(plain: str) -> str:
     return _impl(plain)
 
 
+
 get_credentials = credential_list
 get_gitcode_token = gitcode_token
 get_repo_bot_token = repo_bot_token
@@ -6474,6 +7137,12 @@ get_global_github_bot_token = global_github_bot_token
 get_repo_credential_value = repo_credential_value
 _decrypt_repo_secret = repo_secret_decrypt
 get_task_token = task_token
+
+
+
+
+
+
 
 
 
@@ -6494,6 +7163,9 @@ def get_org_id_by_repo_key(repo_key: str) -> str:
     from src.domains.mgmt.user.org_db import get_org_id_by_repo_key as _impl
 
     return _impl(repo_key)
+
+
+
 
 
 
@@ -6579,7 +7251,7 @@ def user_can_access_repo(user_id, repo_key: str) -> bool:
     try:
         return any((r.get("repo_key") or "") == rk
                    for r in (get_managed_repos(uid) or []))
-    except Exception:
+    except Exception:  
         return False
 
 
@@ -6667,7 +7339,9 @@ def github_req(method: str, url: str, token: str = "", body: dict | None = None)
     return _impl(method, url, token, body)
 
 
+
 _github_req = github_req
+
 
 
 
@@ -6790,7 +7464,7 @@ def get_global_bot_account_identity(provider: str, username: str) -> Any:
 
     try:
         token = _token_for(provider) or ""
-    except Exception as e:
+    except Exception as e:  
         log.debug(f"global bot identity: token lookup failed "
                   f"(provider={provider} username={username}): {type(e).__name__}: {e}")
         return None
@@ -6802,7 +7476,7 @@ def get_global_bot_account_identity(provider: str, username: str) -> Any:
         from src.domains.mgmt.vcs.factory import create_provider
 
         info = create_provider(provider).verify_token(token) or {}
-    except Exception as e:
+    except Exception as e:  
         log.debug(f"global bot identity: verify_token failed "
                   f"(provider={provider} username={username}): {type(e).__name__}: {e}")
         return None
@@ -6915,8 +7589,12 @@ def invalidate_user_repos(user_id: 'str | int') -> Any:
     return _impl(user_id)
 
 
+
 _get_managed_webhook_id = managed_webhook_id
 _invalidate_global_bot_cache = invalidate_global_bot_cache
+
+
+
 
 
 def get_grape_account_by_id(user_id: 'str | int') -> Any:
@@ -6999,7 +7677,15 @@ def invalidate_provider_cache() -> None:
     return _impl()
 
 
+
 _has_refresh_token = has_refresh_token
+
+
+
+
+
+
+
 
 
 
@@ -7059,6 +7745,7 @@ def content_limit_config_hint() -> str:
     return _impl
 
 
+
 _filter_repos = filter_repos
 _check_repo_member = check_repo_member
 _resolve_repo_key = resolve_repo_key
@@ -7073,6 +7760,7 @@ def has_user_repo_row(user_id: "int | str", repo_key: str) -> bool:
         c.execute("SELECT 1 FROM user_repos WHERE user_id=? AND repo_key=? LIMIT 1",
                   (user_id, rk))
         return bool(c.fetchone())
+
 
 
 
@@ -7119,6 +7807,7 @@ def node_role(node: dict) -> str:
     return _impl(node) or ""
 
 
+
 get_pipeline_config = pipeline_config
 get_scenes = scene_list
 _query_scene_by_id = scene_by_id
@@ -7130,6 +7819,12 @@ def node_waits_for_dispatch(node: dict, next_node: dict) -> bool:
         node_waits_for_dispatch as _impl,
     )
     return _impl(node or {}, next_node or {})
+
+
+
+
+
+
 
 
 
@@ -7149,6 +7844,8 @@ def gitcode_req_form(method: str, url: str, token: str, data):
         headers["Authorization"] = f"Bearer {token}"
     resp = _impl._requests.request(method, url, data=data, headers=headers, timeout=30)
     if resp.status_code >= 400:
+        
+        
         _retried = _impl.retry_pat_scope_403(
             method, url, token, resp,
             lambda _t: gitcode_req_form(method, url, _t, data))
@@ -7157,6 +7854,10 @@ def gitcode_req_form(method: str, url: str, token: str, data):
         raise _impl.UpstreamAPIError(method, url, resp.status_code, resp.text,
                                     headers=getattr(resp, "headers", None))
     return resp.json() if resp.text.strip() else {}
+
+
+
+
 
 
 
@@ -7206,6 +7907,7 @@ def org_member(*args, **kwargs):
     from src.domains.mgmt.user.org_db import is_org_member as _impl
 
     return _impl(*args, **kwargs)
+
 
 
 def load_org_snapshot_files(snapshot_id: str) -> tuple[dict[str, str], dict[str, dict]]:
@@ -7266,8 +7968,9 @@ def sandbox_provider_governance_by_credential(credential_id: int) -> str:
                           (pid,))
                 row = c.fetchone()
                 return str(row[0] or "legacy") if row else "legacy"
-    except Exception as _e:
+    except Exception as _e:  
         log.debug(f"sandbox provider governance: mgmt DSN probe failed, fallback: {_e}")
+    
     try:
         from src.kernel.session_manager import db, db_lock
         with db_lock:
@@ -7317,6 +8020,7 @@ def update_sandbox_worker_capabilities(credential_id: int, *, worker_version: st
         return int(c.rowcount or 0)
 
 
+
 def _worker_job_contract():
     from src.kernel import worker_job_contract as _c
     return _c
@@ -7333,7 +8037,7 @@ def _backfill_legacy_devbox_validation(provider_ids) -> None:
                       f"WHERE id IN ({ph}) AND COALESCE(platform,'')='devbox' "
                       "AND COALESCE(validation_status,'')=''", tuple(ids))
             rows = c.fetchall() or []
-    except Exception as e:
+    except Exception as e:  
         log.warning(f"worker job claim: legacy devbox validation scan failed: {e}")
         return
     for pid, cid in rows:
@@ -7341,12 +8045,13 @@ def _backfill_legacy_devbox_validation(provider_ids) -> None:
         if not pid:
             continue
         try:
+            
             info = requeue_provider_validation(pid, int(cid or 0), "legacy_backfill")
             if info.get("queued"):
                 log.info(f"[worker-job] legacy devbox provider={pid} backfilled to "
                          f"pending + validate_cred queued "
                          f"(reason={info.get('reason')})")
-        except Exception as e:
+        except Exception as e:  
             log.warning(f"worker job claim: legacy devbox backfill failed provider={pid}: {e}")
 
 
@@ -7362,6 +8067,8 @@ def claim_sandbox_probe_job(provider_ids, *, worker_name: str = "",
     ids = [str(x) for x in (provider_ids or []) if x]
     if not ids:
         return []
+    
+    
     _backfill_legacy_devbox_validation(ids)
     _ct = _worker_job_contract()
     _allowed, _cap_reason = _ct.declared_job_types(capabilities, worker_version)
@@ -7381,11 +8088,18 @@ def claim_sandbox_probe_job(provider_ids, *, worker_name: str = "",
     _lease = _ct.worker_claim_lease_seconds(lease_seconds)
     _wanted = _ct.claim_limit(limit)
     _platforms = [str(x) for x in (platforms or []) if x]
+    
+    
     from src.domains.mgmt.claim_eligibility import claim_eligibility_sql
     _elig = claim_eligibility_sql(_allowed)
     _now = datetime.now(timezone.utc).isoformat()
     jobs: list = []
     with db_registry.cursor_for("mgmt", write=True) as c:
+        
+        
+        
+        
+        
         _legacy_cutoff = (
             datetime.now(timezone.utc) - timedelta(seconds=int(_lease))
         ).isoformat()
@@ -7398,6 +8112,7 @@ def claim_sandbox_probe_job(provider_ids, *, worker_name: str = "",
             "(lease_until='' AND COALESCE(NULLIF(claimed_at,''), NULLIF(started_at,''), "
             "NULLIF(updated_at,''), '') < ?))",
             (_now,) + tuple(ids) + (_now, _legacy_cutoff))
+        
         c.execute(
             "UPDATE grape_t_sandbox_worker_jobs SET status='dead_letter', dead_letter_at=?, "
             "error=CASE WHEN error='' THEN 'job exceeded max attempts' ELSE error END, "
@@ -7421,6 +8136,7 @@ def claim_sandbox_probe_job(provider_ids, *, worker_name: str = "",
                     "AND (j.next_attempt_at IS NULL OR j.next_attempt_at='' "
                     "     OR j.next_attempt_at<=?) "
                     "AND j.attempt < COALESCE(NULLIF(j.max_attempts,0), ?)" + _plat_sql +
+                    
                     " AND (j.claim_credential_id=0 OR j.claim_credential_id=?)"
                     " AND NOT EXISTS (SELECT 1 FROM grape_t_sandbox_worker_jobs r "
                     "  WHERE r.provider_id=j.provider_id AND r.status='running' "
@@ -7434,6 +8150,8 @@ def claim_sandbox_probe_job(provider_ids, *, worker_name: str = "",
                     break
                 job_id = str(row[0])
                 _prov = str(row[1] or "")
+                
+                
                 try:
                     c.execute("SELECT id FROM grape_t_sandbox_provider_config "
                               "WHERE id=? FOR UPDATE", (_prov,))
@@ -7474,6 +8192,9 @@ def claim_sandbox_probe_job(provider_ids, *, worker_name: str = "",
                     _payload = {}
                 _trace_id = str(_payload.get("_trace_id") or "")
                 _parent_tp = str(_payload.get("_traceparent") or "")
+                
+                
+                
                 with feature_span("worker_job.claim", {
                         "feature": "worker_job", "operation": "claim",
                         "provider_id": str(j[1] or ""), "job_type": j[8] or "probe",
@@ -7491,12 +8212,12 @@ def claim_sandbox_probe_job(provider_ids, *, worker_name: str = "",
                                 "updated_at=? WHERE id=?",
                                 (_json.dumps(_payload, ensure_ascii=False),
                                  now.isoformat(), str(j[0])))
-                        except Exception as _te:
+                        except Exception as _te:  
                             log.debug(f"worker job claim traceparent write skipped: {_te}")
                     try:
                         if _span is not None and _span.is_recording():
                             _span.set_attribute("trace_id", _trace_id)
-                    except Exception as _e:
+                    except Exception as _e:  
                         logging.getLogger(__name__).debug("span trace_id attribute failed: %s", _e)
                     _bump_worker_job_metric(str(j[8] or "probe"), "claimed")
                     _probe_job_event(c, str(j[0]), str(j[1]), "claimed", worker_name,
@@ -7544,6 +8265,7 @@ def _advance_worker_job_business(c, provider_id, job_type, worker_name, res, *,
                                  payload, now, job_fingerprint, trace_id, job_id):
     _res = dict(res or {})
     if job_type == "validate_cred":
+        
         _vres = _apply_credential_validation(
             str(provider_id),
             str(_res.get("status") or "").strip().lower() == "ok",
@@ -7551,12 +8273,17 @@ def _advance_worker_job_business(c, provider_id, job_type, worker_name, res, *,
             actor=worker_name, fingerprint=job_fingerprint)
         return {**_res, "validation": _vres}
     if job_type == "scan":
+        
+        
         _truncated = bool(_res.get("templates_truncated") or _res.get("truncated"))
         _scan_kw = {"actor": worker_name or "worker-scan"}
         if _truncated:
+            
+            
             _scan_kw["truncated"] = True
         _counts = reconcile_sandbox_scan_result(
             str(provider_id), _res.get("templates") or [], **_scan_kw) or {}
+        
         c.execute(
             "UPDATE grape_t_sandbox_worker_jobs SET scan_total=?, scan_done=?, "
             "scan_failed=?, scan_added=?, scan_disabled=?, scan_updated=?, "
@@ -7574,6 +8301,7 @@ def _advance_worker_job_business(c, provider_id, job_type, worker_name, res, *,
             from src.domains.contracts.sandbox_origin import get_sandbox_origin_port
             _port = get_sandbox_origin_port()
             for _sid in _killed:
+                
                 _n = _port.mark_sandbox_terminal(
                     str(_sid), "killed", now,
                     "probe cleanup killed stale probe",
@@ -7585,6 +8313,9 @@ def _advance_worker_job_business(c, provider_id, job_type, worker_name, res, *,
             return {**_res, "killed_rejected": _rejected}
         return _res
     if job_type == "kill_sandbox":
+        
+        
+        
         _sid = str(_res.get("sandbox_id")
                    or (payload or {}).get("sandbox_id") or "")
         _kst = str(_res.get("status") or "").strip().lower()
@@ -7623,6 +8354,7 @@ def report_sandbox_probe_job(job_id: str, *, worker_name: str, status: str,
     from src.kernel.otel import current_trace_id, feature_span, otel_enabled
     _payload_tid = _payload_tp = ""
     if otel_enabled():
+        
         _payload_tid, _payload_tp = _worker_job_trace_context(job_id)
     _result_tp = ""
     if isinstance(result, dict):
@@ -7635,7 +8367,7 @@ def report_sandbox_probe_job(job_id: str, *, worker_name: str, status: str,
             if _span is not None and _span.is_recording():
                 _span.set_attribute("trace_id",
                                     current_trace_id(_span) or _payload_tid)
-        except Exception as _e:
+        except Exception as _e:  
             logging.getLogger(__name__).debug("span trace_id attribute failed: %s", _e)
         _out = _report_sandbox_probe_job_impl(
             job_id, worker_name=worker_name, status=status, engines=engines,
@@ -7647,7 +8379,7 @@ def report_sandbox_probe_job(job_id: str, *, worker_name: str, status: str,
                     _span.set_attribute("idempotent", True)
                 if _out.get("ignored"):
                     _span.set_attribute("ignored", True)
-        except Exception as _e:
+        except Exception as _e:  
             logging.getLogger(__name__).debug("span finalize failed: %s", _e)
         try:
             if (isinstance(_out, dict) and _out.get("provider_id")
@@ -7669,6 +8401,7 @@ def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str
     if wanted not in ("succeeded", "failed"):
         raise ValueError("status must be succeeded or failed")
     _ct = _worker_job_contract()
+    
     from src.domains.contracts.sandbox_jobs_contract import engine_types
     _engine_types = set(engine_types())
     names = []
@@ -7688,16 +8421,18 @@ def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str
             return {}
         provider_id, template_db_id, template_ref = row[0], row[1], str(row[2] or "")
         claimed_by, current, job_type = row[3] or "", row[4] or "", str(row[5] or "probe")
+        
         try:
             if _span is not None and _span.is_recording():
                 _span.set_attribute("provider_id", str(provider_id or ""))
                 _span.set_attribute("job_type", job_type)
-        except Exception as _e:
+        except Exception as _e:  
             logging.getLogger(__name__).debug("span provider attribute failed: %s", _e)
         _worker_version = str(row[6] or "")
         _claim_cid = int(row[7] or 0)
         _attempt = int(row[9] or 0) if len(row) > 9 else 0
         _max_attempts = row[10] if len(row) > 10 else None
+        
         _trace_id = ""
         _job_fp = ""
         _pj: dict = {}
@@ -7707,17 +8442,20 @@ def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str
             if isinstance(_parsed, dict):
                 _pj = _parsed
                 _trace_id = str(_pj.get("_trace_id") or "")
+                
                 _job_fp = str(_pj.get("config_fingerprint") or "")
         except Exception:
             _trace_id = ""
             _job_fp = ""
             _pj = {}
+        
         if _claim_cid > 0:
             if int(credential_id or 0) != _claim_cid:
                 raise PermissionError("probe job is claimed by another credential")
         elif claimed_by and worker_name and claimed_by != worker_name:
             raise PermissionError("probe job is claimed by another worker")
         if current in ("succeeded", "failed", "cancelled", "dead_letter"):
+            
             return {"job_id": job_id, "status": current, "idempotent": True,
                     "attempts": _attempt}
         if current != "running":
@@ -7727,8 +8465,11 @@ def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str
         _res = result if isinstance(result, dict) else {}
         _ledger_missing = bool(_res.get("ledger_missing"))
         _non_retryable = _ledger_missing
+        
         if job_type != "probe":
             if wanted == "succeeded":
+                
+                
                 if job_type == "validate_cred":
                     _vr = str(_res.get("status") or "").strip().lower()
                     if _vr not in ("ok", "invalid"):
@@ -7737,12 +8478,14 @@ def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str
                         error = (f"validate_cred result status must be ok/invalid, "
                                  f"got {_vr or '(empty)'}")[:512]
             if wanted == "succeeded":
+                
+                
                 try:
                     _res = _advance_worker_job_business(
                         c, provider_id, job_type, worker_name, _res,
                         payload=_pj, now=now, job_fingerprint=_job_fp,
                         trace_id=_trace_id, job_id=job_id)
-                except Exception as _be:
+                except Exception as _be:  
                     log.warning(f"[worker-job] business advance failed job={job_id} "
                                 f"type={job_type}: {_be}")
                     error = (f"business advance failed: {_be}")[:512]
@@ -7767,6 +8510,8 @@ def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str
                                  {"job_type": job_type, "status": "succeeded",
                                   "result": _res, "trace_id": _trace_id})
                 if job_type == "validate_cred":
+                    
+                    
                     _vres = _apply_credential_validation(
                         str(provider_id),
                         str(_res.get("status") or "").strip().lower() == "ok",
@@ -7774,6 +8519,9 @@ def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str
                         actor=worker_name, fingerprint=_job_fp)
                     _res = {**(_res or {}), "validation": _vres}
                 if job_type == "check_template":
+                    
+                    
+                    
                     try:
                         _ct_res = _res if isinstance(_res, dict) else {}
                         _ct_ok = str(_ct_res.get("status") or "").strip().lower() in ("ok", "ready", "valid")
@@ -7790,8 +8538,13 @@ def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str
                             "UPDATE grape_t_sandbox_templates SET last_check_status=?, "
                             "last_check_error=?, last_check_at=?, updated_at=? WHERE " + _ct_where,
                             ("ok" if _ct_ok else "failed", _ct_err, now, now) + _ct_args)
-                    except Exception as _ce:
+                    except Exception as _ce:  
                         log.warning(f"[worker-job] check_template writeback failed job={job_id}: {_ce}")
+                
+                
+                
+                
+                
                 if job_type == "cleanup":
                     _killed = list((_res or {}).get("killed") or [])
                     _rejected = []
@@ -7808,6 +8561,8 @@ def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str
                                 except Exception as _one:
                                     log.warning(f"cleanup ledger mark failed sid={_sid}: {_one}")
                                     _n = 0
+                                
+                                
                                 if int(_n or 0) <= 0:
                                     _rejected.append(str(_sid))
                         except Exception as _le:
@@ -7818,14 +8573,17 @@ def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str
                             "job_type": job_type, "status": "succeeded", "result": _res}
                 return {"job_id": job_id, "provider_id": provider_id,
                         "job_type": job_type, "status": "succeeded", "result": _res}
+            
             if job_type == "kill_sandbox":
+                
+                
                 _ksid = str(_res.get("sandbox_id")
                             or (_pj or {}).get("sandbox_id") or "")
                 try:
                     _mark_kill_sandbox_ledger(
                         _ksid, "kill_failed", str(provider_id),
                         f"kill_sandbox job failed: {error}", now)
-                except Exception as _ke:
+                except Exception as _ke:  
                     log.warning(f"[worker-job] kill_sandbox ledger writeback on failure "
                                 f"missed job={job_id}: {_ke}")
             return _finish_worker_job_failure(
@@ -7833,8 +8591,12 @@ def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str
                 _attempt, _max_attempts, now, _trace_id,
                 retryable=not _non_retryable, worker_version=_worker_version,
                 template_db_id=template_db_id, job_fingerprint=_job_fp)
+        
         probe_status = "ok" if wanted == "succeeded" else "failed"
         if wanted == "succeeded":
+            
+            
+            
             _bound = 0
             try:
                 from src.domains.contracts.sandbox_origin import get_sandbox_origin_port
@@ -7848,11 +8610,15 @@ def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str
                 probe_status = "failed"
                 error = (f"probe ledger missing: no sandbox-status recorded for probe job "
                          f"{job_id}" + (f" ({error})" if error else ""))
+                
+                
+                
                 if _worker_version:
                     error = (f"WORKER_UPGRADE_REQUIRED: worker package {_worker_version} "
                              "predates the probe ledger contract; upgrade the Worker "
                              f"package and re-probe ({error})")[:512]
         if wanted == "failed":
+            
             return _finish_worker_job_failure(
                 c, job_id, provider_id, job_type, worker_name, error, _res,
                 _attempt, _max_attempts, now, _trace_id,
@@ -7865,6 +8631,8 @@ def _report_sandbox_probe_job_impl(job_id: str, *, worker_name: str, status: str
                               "worker_version": (_worker_version
                                                  if (_ledger_missing and _worker_version) else ""),
                               "_trace_id": _trace_id})
+        
+        
         probe_result = {"engines": names, "probe_status": "ok",
                         "_trace_id": _trace_id}
         c.execute(
@@ -7948,6 +8716,7 @@ def _finish_worker_job_failure(c, job_id, provider_id, job_type, worker_name, er
         return {"job_id": job_id, "provider_id": provider_id, "job_type": job_type,
                 "status": "queued", "retryable": True, "attempts": int(attempt or 0),
                 "next_attempt_at": _next, "error": _err}
+    
     final = "dead_letter" if retryable else "failed"
     if final == "dead_letter":
         c.execute(
@@ -7984,12 +8753,14 @@ def _finish_worker_job_failure(c, job_id, provider_id, job_type, worker_name, er
             (_err or "worker probe failed", 1 if _not_found else 0,
              now, now, f"worker:{worker_name or '-'}", template_db_id))
     if job_type == "validate_cred":
+        
+        
         try:
             from src.domains.mgmt.provider_validation import note_job_terminal_failure
             note_job_terminal_failure(c, str(provider_id), error=_err, now=now,
                                       attempts=int(attempt or 0),
                                       fingerprint=job_fingerprint)
-        except Exception as _ve:
+        except Exception as _ve:  
             log.warning(f"[worker-job] validate_cred terminal state note failed "
                         f"provider={provider_id}: {_ve}")
     return {"job_id": job_id, "provider_id": provider_id, "job_type": job_type,
@@ -8072,7 +8843,7 @@ def _probe_job_event(c, job_id: str, provider_id: str, action: str,
              str(worker or "")[:191],
              json.dumps(detail or {}, ensure_ascii=False)[:4000],
              datetime.now(timezone.utc).isoformat()))
-    except Exception as e:
+    except Exception as e:  
         log.warning(f"probe job event write failed: {e}")
 
 
@@ -8090,7 +8861,7 @@ def acquire_probe_claim_slot(credential_id: int, min_interval_sec: float = 2.0) 
         limit = 1
     if interval <= 0:
         return {"allowed": True, "retry_after": 0}
-    now = datetime.now(timezone.utc)
+    now = datetime.now(timezone.utc)  
     cutoff_s = (now - timedelta(seconds=interval)).isoformat()
     _cid = int(credential_id)
     try:
@@ -8111,7 +8882,7 @@ def acquire_probe_claim_slot(credential_id: int, min_interval_sec: float = 2.0) 
                 retry = max(1, int(interval))
                 log.debug(f"probe claim rate retry_after parse skipped: {_te}")
             return {"allowed": False, "retry_after": retry}
-    except Exception as e:
+    except Exception as e:  
         log.warning(f"probe claim rate DB check failed: {e}")
         return {"allowed": True, "retry_after": 0}
 
@@ -8157,7 +8928,7 @@ def sandbox_probe_origin(job_id: str, provider_id: str = "") -> dict:
     try:
         _res = json.loads(row[6] or "{}") if isinstance(row[6], (str, bytes)) else (row[6] or {})
         engines = list((_res or {}).get("engines") or [])
-    except Exception as _pe:
+    except Exception as _pe:  
         log.debug(f"probe origin: result_json unparsable, engines=[]: {_pe}")
     return {"origin_kind": "probe", "origin_job_id": str(row[0]),
             "template_id": str(row[2] or ""), "template_db_id": str(row[3] or ""),
@@ -8197,12 +8968,21 @@ def purge_terminal_sandbox_worker_jobs(retention_days: int = 90,
 
 
 
+
+
+
+
+
+
+
+
+
 def _bump_worker_job_metric(job_type: str, status: str) -> None:
     try:
         from src.kernel import sandbox_worker_metrics as _swm
 
         _swm.record_job_event(job_type, status)
-    except Exception as _e:
+    except Exception as _e:  
         log.debug(f"worker job metric skipped ({job_type}/{status}): "
                   f"{type(_e).__name__}: {_e}")
 
@@ -8234,6 +9014,9 @@ def _worker_job_extra_metric(name, kind):
                 setattr(_registry, "_grape_worker_job_extra", _anchor)
             obj = _anchor.get(name)
             if obj is None:
+                
+                
+                
                 obj = (getattr(_registry, "_names_to_collectors", None) or {}).get(name)
             if obj is None:
                 if kind == "gauge":
@@ -8247,7 +9030,7 @@ def _worker_job_extra_metric(name, kind):
                     obj = _Counter(name, "Sandbox worker job retries/dead-letters (A13/§10.23).",
                                    ["job_type"], registry=_registry)
                 _anchor[name] = obj
-        except Exception as _e:
+        except Exception as _e:  
             obj = None
             log.debug(f"worker job metric {name} unavailable: {type(_e).__name__}: {_e}")
         _worker_job_extra_metrics[name] = obj
@@ -8265,7 +9048,7 @@ def refresh_worker_job_queue_gauge() -> None:
             rows = c.fetchall() or []
         for job_type, count in rows:
             g.labels(job_type=str(job_type or "probe")[:16]).set(int(count or 0))
-    except Exception as _e:
+    except Exception as _e:  
         log.debug(f"worker job queue gauge skipped: {type(_e).__name__}: {_e}")
 
 
@@ -8291,7 +9074,7 @@ def refresh_sandbox_worker_job_gauges() -> None:
         for row in sandbox_worker_job_snapshot() or []:
             _metrics.set_queue_depth(row.get("job_type"), row.get("queued"))
             _metrics.set_lease_expired(row.get("job_type"), row.get("lease_expired"))
-    except Exception as _e:
+    except Exception as _e:  
         log.debug(f"worker job gauges refresh skipped: {type(_e).__name__}: {_e}")
 
 
@@ -8300,7 +9083,7 @@ def _record_worker_job_claim(seconds: float) -> None:
         from src.kernel import sandbox_worker_metrics as _swm
 
         _swm.observe_claim("claim", seconds)
-    except Exception as _e:
+    except Exception as _e:  
         log.debug(f"worker job claim histogram skipped: {_e}")
 
 
@@ -8322,7 +9105,7 @@ def _record_worker_job_duration(job_id: str, job_type: str, status: str) -> None
         secs = (datetime.now(timezone.utc) - _started).total_seconds()
         h.labels(job_type=str(job_type or "probe")[:16],
                  status=str(status or "")[:16]).observe(max(0.0, secs))
-    except Exception as _e:
+    except Exception as _e:  
         log.debug(f"worker job duration histogram skipped: {_e}")
 
 
@@ -8331,7 +9114,7 @@ def _bump_job_retry_metric(job_type: str) -> None:
         cnt = _worker_job_extra_metric(_JOB_RETRY_COUNTER, "counter")
         if cnt is not None:
             cnt.labels(job_type=str(job_type or "probe")[:16]).inc()
-    except Exception as _e:
+    except Exception as _e:  
         log.debug(f"job retry metric skipped: {_e}")
 
 
@@ -8340,7 +9123,7 @@ def _bump_job_dead_letter_metric(job_type: str) -> None:
         cnt = _worker_job_extra_metric(_JOB_DLQ_COUNTER, "counter")
         if cnt is not None:
             cnt.labels(job_type=str(job_type or "probe")[:16]).inc()
-    except Exception as _e:
+    except Exception as _e:  
         log.debug(f"job dead-letter metric skipped: {_e}")
 
 
@@ -8360,7 +9143,7 @@ def _worker_job_trace_context(job_id: str) -> tuple[str, str]:
             return "", ""
         return (str(_payload.get("_trace_id") or ""),
                 str(_payload.get("_traceparent") or ""))
-    except Exception:
+    except Exception:  
         return "", ""
 
 
@@ -8394,7 +9177,7 @@ def enqueue_sandbox_worker_job(provider_id: str, job_type: str, created_by: str 
         try:
             if _span is not None and _span.is_recording():
                 _span.set_attribute("trace_id", _trace_id)
-        except Exception as _e:
+        except Exception as _e:  
             logging.getLogger(__name__).debug("span trace_id attribute failed: %s", _e)
         with db_registry.cursor_for("mgmt", write=True) as c:
             if dedupe_active:
@@ -8425,6 +9208,7 @@ def enqueue_sandbox_worker_job(provider_id: str, job_type: str, created_by: str 
                            created_by or "admin", now, now, _job_type,
                            json.dumps(_payload, ensure_ascii=False),
                            int(claim_credential_id or 0)))
+    
     _bump_worker_job_metric(_job_type, "enqueued")
     refresh_worker_job_queue_gauge()
     log.info(f"[worker-job] enqueued job={jid} type={_job_type} "
@@ -8443,6 +9227,7 @@ def get_sandbox_worker_job(job_id: str) -> dict:
                       (job_id,))
             row = c.fetchone()
         except Exception:
+            
             c.execute("SELECT id, provider_id, status, result_json, error, claimed_by, "
                       "job_type, created_at, updated_at, attempt, max_attempts, "
                       "next_attempt_at, dead_letter_at, lease_until, started_at, finished_at, "
@@ -8491,6 +9276,7 @@ def run_sandbox_worker_job(provider_id: str, job_type: str, created_by: str = ""
         _reply_wait = max(0, int(reply_wait_sec))
     _budget = min(_reply_wait, _job_timeout) if pending_on_timeout else _job_timeout
     if pending_on_timeout and _budget <= 0:
+        
         return {"ok": True, "pending": True, "status": "queued", "job_id": jid,
                 "reason": "WORKER_REPLY_PENDING", "result": {}}
     deadline = time.time() + _budget
@@ -8502,9 +9288,11 @@ def run_sandbox_worker_job(provider_id: str, job_type: str, created_by: str = ""
             return {"ok": False, "job_id": jid, "error": job.get("error") or "worker job failed"}
         time.sleep(0.5)
     if pending_on_timeout:
+        
         return {"ok": True, "pending": True, "status": "queued", "job_id": jid,
                 "reason": "WORKER_REPLY_PENDING", "result": {}}
     return {"ok": False, "job_id": jid, "error": "worker job timed out"}
+
 
 
 def has_pending_sandbox_worker_jobs(provider_ids) -> bool:
@@ -8575,10 +9363,16 @@ def redrive_sandbox_worker_job(job_id: str, *, operator: str = "") -> dict:
             return {"job_id": job_id, "status": _status, "redriven": False,
                     "error": "state changed concurrently"}
         if str(row[1] or "") == "validate_cred":
+            
+            
+            
             _pid = str(row[0] or "")
             from src.domains.mgmt.provider_validation import config_fingerprint
             _fp = config_fingerprint(_pid, cursor=c)
             if _fp:
+                
+                
+                
                 try:
                     _pj = json.loads((row[5] if len(row) > 5 else "") or "{}")
                 except Exception:
@@ -8700,3 +9494,16 @@ def get_client_ip(request) -> str:
     from src.domains.mgmt.auth.client_ip import get_client_ip as _impl
 
     return _impl(request)
+
+
+def read_grape_accounts_mirror_source(source_cursor_factory) -> dict:
+    from src.domains.mgmt.auth.account_mirror import read_source_account_rows
+    return read_source_account_rows(source_cursor_factory)
+
+
+def prepare_grape_accounts_mirror_rows(source_columns, source_rows, *,
+                                       domain: str, protect: bool = True) -> dict:
+    from src.domains.mgmt.auth.account_mirror import prepare_account_mirror_rows
+    return prepare_account_mirror_rows(
+        source_columns, source_rows, domain=domain, protect=protect
+    )

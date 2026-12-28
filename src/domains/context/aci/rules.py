@@ -61,7 +61,7 @@ def authorized(envelope: Envelope, scope: str, ceiling: Visibility, visibility: 
 def artifacts_unique(artifacts: Iterable[Artifact]) -> bool:
     seen: set[tuple[str, str]] = set()
     for artifact in artifacts:
-        key = (artifact.unit_key, artifact.role.value)
+        key = (artifact.unit_key, artifact.view.value)
         if key in seen:
             return False
         seen.add(key)
@@ -162,7 +162,7 @@ def retire_manifest(manifest: Manifest, unit_key: str, version: int) -> Manifest
     artifacts = tuple(
         Artifact(
             unit_key=artifact.unit_key,
-            role=artifact.role,
+            view=artifact.view,
             visibility=artifact.visibility,
             status=Lifecycle.RETIRED if artifact.unit_key == unit_key else artifact.status,
             content_hash=artifact.content_hash,
@@ -187,7 +187,7 @@ def redact_manifest_many(
     artifacts = tuple(
         Artifact(
             unit_key=artifact.unit_key,
-            role=artifact.role,
+            view=artifact.view,
             visibility=artifact.visibility,
             status=(
                 Lifecycle.REDACTED
@@ -217,7 +217,7 @@ def restore_manifest(manifest: Manifest, content_hash_value: str, version: int) 
     artifacts = tuple(
         Artifact(
             unit_key=artifact.unit_key,
-            role=artifact.role,
+            view=artifact.view,
             visibility=artifact.visibility,
             status=Lifecycle.ACTIVE
             if artifact.content_hash == content_hash_value and artifact.status == Lifecycle.REDACTED
@@ -247,7 +247,7 @@ def apply_op(manifest: Manifest, op: Op) -> Manifest:
                 for artifact in artifacts
                 if not (
                     artifact.unit_key == op.artifact.unit_key
-                    and artifact.role == op.artifact.role
+                    and artifact.view == op.artifact.view
                 )
             ]
             artifacts.insert(0, op.artifact)
@@ -255,7 +255,7 @@ def apply_op(manifest: Manifest, op: Op) -> Manifest:
         artifacts = [
             Artifact(
                 unit_key=artifact.unit_key,
-                role=artifact.role,
+                view=artifact.view,
                 visibility=artifact.visibility,
                 status=Lifecycle.RETIRED if artifact.unit_key == op.unit_key else artifact.status,
                 content_hash=artifact.content_hash,
@@ -290,18 +290,18 @@ def merge_production(manifest: Manifest, contribution: ProductionContribution) -
     retired = set(contribution.retire)
     artifact_map: dict[tuple[str, object], Artifact] = {}
     for artifact in manifest.artifacts:
-        key = (artifact.unit_key, artifact.role)
+        key = (artifact.unit_key, artifact.view)
         if key[0] in retired:
             artifact = Artifact(
                 unit_key=artifact.unit_key,
-                role=artifact.role,
+                view=artifact.view,
                 visibility=artifact.visibility,
                 status=Lifecycle.RETIRED,
                 content_hash=artifact.content_hash,
             )
         artifact_map[key] = artifact
     for incoming in contribution.artifacts:
-        artifact_map[(incoming.unit_key, incoming.role)] = incoming
+        artifact_map[(incoming.unit_key, incoming.view)] = incoming
     claims = {claim.id: claim for claim in manifest.claims}
     for claim in contribution.claims:
         existing = claims.get(claim.id)
@@ -344,12 +344,12 @@ def canonical_manifest(manifest: Manifest) -> str:
         "artifacts": [
             {
                 "unit_key": artifact.unit_key,
-                "role": artifact.role.value,
+                "view": artifact.view.value,
                 "visibility": artifact.visibility.value,
                 "status": artifact.status.value,
                 "content_hash": artifact.content_hash,
             }
-            for artifact in sorted(manifest.artifacts, key=lambda a: (a.unit_key, a.role.value))
+            for artifact in sorted(manifest.artifacts, key=lambda a: (a.unit_key, a.view.value))
         ],
         "claims": [
             {
@@ -436,13 +436,13 @@ def contribution_from_plan(plan, staged: dict[tuple[str, str], str]) -> Producti
         for claim in record.claims:
             claims[claim.id] = claim if claim.unit_key else replace(claim, unit_key=record.unit_key)
         for draft in record.contents:
-            content_hash_value = staged.get((record.unit_key, draft.role))
+            content_hash_value = staged.get((record.unit_key, draft.view))
             if content_hash_value is None:
                 continue
             artifacts.append(
                 Artifact(
                     unit_key=record.unit_key,
-                    role=draft.role,
+                    view=draft.view,
                     visibility=record.visibility,
                     status=Lifecycle.ACTIVE,
                     content_hash=content_hash_value,

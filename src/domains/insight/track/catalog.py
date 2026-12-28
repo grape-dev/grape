@@ -1,3 +1,4 @@
+import json
 import logging
 
 from . import ddl as _ddl
@@ -98,11 +99,69 @@ EVENT_CATALOG = [
      "repo_ref": True,
      "description": "需求交办到其他场景（成败 + 目标场景名）"},
 
+    {"name": "tool.invoke", "type": "action",
+     "props": {"tool": {"type": "string", "max": 64},
+               "duration_ms": {"type": "integer", "min": 0, "max": 600000},
+               "outcome": {"enum": ["ok", "error", "timeout"]},
+               "channel": {"enum": ["native", "cli", "run"]}},
+     "description": "宿主工具调用（工具/耗时/结果/通道）"},
+
+    {"name": "kit.tool.invoke", "type": "action",
+     "props": {"tool": {"type": "string", "max": 64},
+               "duration_ms": {"type": "integer", "min": 0, "max": 600000},
+               "outcome": {"enum": ["ok", "failed", "timeout"]},
+               "channel": {"enum": ["native", "cli", "run"]},
+               "err_class": {"enum": ["api_4xx", "api_5xx", "api_timeout",
+                                      "cli_error", "local_error"]},
+               "harness": {"enum": ["opencode", "workbuddy", "codearts", "officeace",
+                                    "dsh", "codex", "openclaw", "hermes",
+                                    "atomcode", "unknown"]},
+               "app_version": {"type": "string", "max": 16}},
+     "repo_ref": True,
+     "description": "kit 工具调用（工具/耗时/结果/通道）"},
+    {"name": "kit.tool.burst", "type": "action",
+     "props": {"folded": {"type": "integer", "min": 0, "max": 200}},
+     "description": "kit 突发工具调用折叠计数"},
+    {"name": "kit.voice.submit", "type": "action",
+     "props": {"kind": {"enum": ["complaint", "wish", "error_report"]},
+               "ok": {"type": "boolean"}},
+     "repo_ref": True,
+     "description": "kit 语音反馈提交（类型/是否成功）"},
+
+    {"name": "cli.cmd.exec", "type": "action",
+     "props": {"command": {"type": "string", "max": 32},
+               "ok": {"type": "boolean"},
+               "exit_code": {"enum": ["ok", "nonzero"]},
+               "duration_ms": {"type": "integer", "min": 0, "max": 600000},
+               "harness": {"enum": ["claude", "cursor", "codex", "windsurf",
+                                    "vscode", "terminal"]},
+               "env": {"enum": ["claude", "cursor", "codex", "windsurf",
+                                "vscode", "terminal"]},
+               "error": {"enum": ["auth", "permission", "validation", "not_found",
+                                  "conflict", "rate_limit", "server", "network",
+                                  "timeout", "cancelled", "other"]}},
+     "repo_ref": True,
+     "description": "CLI 命令执行（命令/成败/退出码/耗时/宿主）"},
+    {"name": "cli.voice.submit", "type": "action",
+     "props": {"kind": {"enum": ["complaint", "wish", "error_report"]},
+               "ok": {"type": "boolean"}},
+     "repo_ref": True,
+     "description": "CLI 语音反馈提交（类型/是否成功）"},
+
+    {"name": "kit.session.start", "type": "sys",
+     "props": {"harness": {"enum": ["opencode", "workbuddy", "codearts", "officeace",
+                                    "dsh", "codex", "openclaw", "hermes",
+                                    "atomcode", "unknown"]},
+               "app_version": {"type": "string", "max": 16},
+               "os": {"enum": ["darwin", "linux", "windows"]}},
+     "description": "kit 会话启动（harness/版本/系统）"},
     {"name": "sys.heartbeat", "type": "sys",
      "props": {"local_pv": {"type": "integer", "min": 0},
                "local_events": {"type": "integer", "min": 0},
-               "dropped": {"type": "integer", "min": 0}},
-     "description": "客户端心跳（本地 PV/事件数/丢弃数）"},
+               "dropped": {"type": "integer", "min": 0},
+               "local_tool_invokes": {"type": "integer", "min": 0},
+               "local_tool_dropped": {"type": "integer", "min": 0}},
+     "description": "客户端心跳（本地 PV/事件数/丢弃数与工具调用/工具丢弃计数）"},
 ]
 
 OWNER = "grape-dsh"
@@ -120,27 +179,33 @@ def seed(conn) -> int:
     added = 0
     failed = 0
     for e in EVENT_CATALOG:
+        name = e["name"]
         schema_json = "{}"
         if e.get("props"):
-            import json
             schema_json = json.dumps(e["props"], ensure_ascii=False, sort_keys=True)
         desc = str(e.get("description") or "")
+        vals = (e["type"], OWNER, schema_json, desc)
         try:
             cur = conn.execute(
                 f"INSERT OR IGNORE INTO {_ddl.TABLE_CATALOG} "
                 "(name, type, owner, schema_json, status, since, description) "
                 "VALUES (?, ?, ?, ?, 'active', ?, ?)",
-                (e["name"], e["type"], OWNER, schema_json, CATALOG_VERSION, desc),
+                (name, e["type"], OWNER, schema_json, CATALOG_VERSION, desc),
             )
             added += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
             conn.execute(
-                f"UPDATE {_ddl.TABLE_CATALOG} SET description=? "
-                "WHERE name=? AND (description IS NULL OR description <> ?)",
-                (desc, e["name"], desc),
+                f"UPDATE {_ddl.TABLE_CATALOG} "
+                "SET type=?, owner=?, schema_json=?, description=? "
+                "WHERE name=? AND ("
+                "type IS NULL OR type <> ? OR "
+                "owner IS NULL OR owner <> ? OR "
+                "schema_json IS NULL OR schema_json <> ? OR "
+                "description IS NULL OR description <> ?)",
+                (*vals, name, *vals),
             )
-        except Exception as e:
+        except Exception as exc:  # noqa: BLE001
             failed += 1
-            log.warning(f"obs-track catalog: 播种事件 {e.get('name')} 失败: {e!r}")
+            log.warning(f"obs-track catalog: 播种事件 {name} 失败: {exc!r}")
     if failed:
         log.warning(f"obs-track catalog: 播种失败 {failed} 条（成功新增 {added} 条）")
     return added
