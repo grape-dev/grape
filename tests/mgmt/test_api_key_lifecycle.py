@@ -136,7 +136,6 @@ def test_list_api_keys_time_field_shapes():
 
 
 def test_list_api_keys_zero_last_used_as_none():
-    """存储层 last_used_at 为 0/负值 → 接口返回 None，不输出 1970 口径。"""
     user = _make_user()
     created = client.post(
         "/api/settings/api-keys",
@@ -156,6 +155,27 @@ def test_list_api_keys_zero_last_used_as_none():
     assert resp.status_code == 200
     target = [k for k in resp.json()["keys"] if k["name"] == "zero"]
     assert target and target[0]["last_used_at"] is None, target
+
+
+def test_list_api_keys_malformed_numeric_last_used_does_not_500():
+    user = _make_user()
+    created = client.post(
+        "/api/settings/api-keys",
+        json={"name": "weird", "valid_until": _VALID_UNTIL},
+        headers={"Authorization": f"Bearer {_jwt_token(user)}"},
+    )
+    assert created.status_code == 200, created.text
+    for raw in ("²", "--1"):
+        with db_lock:
+            db.cursor().execute(
+                "UPDATE api_tokens SET last_used_at=? WHERE user_id=?", (raw, user["id"])
+            )
+            db.commit()
+        resp = client.get(
+            "/api/settings/api-keys",
+            headers={"Authorization": f"Bearer {_jwt_token(user)}"},
+        )
+        assert resp.status_code == 200, (raw, resp.text)
 
 
 def test_verify_api_token_writes_utc_iso_last_used():

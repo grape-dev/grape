@@ -838,12 +838,10 @@ def list_api_keys(user: dict = Depends(require_no_session_token)):
         grant_count = len(active)
         granted_scopes = sorted({str(b.get("scope_ref") or "") for b in active if b.get("scope_ref")})
         raw_last_used = t.get("last_used_at")
-        if (
-            raw_last_used is not None
-            and str(raw_last_used).strip().lstrip("-").isdigit()
-            and int(str(raw_last_used).strip()) <= 0
-        ):
-            raw_last_used = None
+        if raw_last_used is not None:
+            raw_last_used_str = str(raw_last_used).strip()
+            if re.fullmatch(r"-?[0-9]+", raw_last_used_str) and int(raw_last_used_str) <= 0:
+                raw_last_used = None
         items.append({
             "id": t["id"],
             "name": t["name"],
