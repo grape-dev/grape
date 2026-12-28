@@ -1,3 +1,17 @@
+"""本仓流水线观测快照（`grape_t_obs_repo_pipeline_snapshot`）。
+
+数值来源（Issue #8338 B2 台账；均可经环境变量覆盖，非法值回落默认；无实测项登记待决策占位）：
+- ACCESS_TRIGGER_SEC 默认 300s（界 30..86400）：来源=五源登记：<undecided: 缺访问触发刷新频率与陈旧容忍度测量>；待决策占位，非最终策略值；env OBS_REPO_PIPELINE_ACCESS_TRIGGER_SEC；
+- ACTIVE_REFRESH_SEC 默认 1800s（界 600..7200）：来源=五源登记：<undecided: 缺活跃仓刷新周期要求>；待决策占位，非最终策略值；env OBS_REPO_PIPELINE_ACTIVE_REFRESH_SEC；
+- ACTIVE_WINDOW_SEC 默认 86400s（界 600..604800）：来源=五源登记：<undecided: 缺活跃窗口业务定义>；待决策占位，非最终策略值；env OBS_REPO_PIPELINE_ACTIVE_WINDOW_SEC；
+- VCS_MAX_PAGES 默认 60（界 1..500）：来源=五源登记：<undecided: 缺仓库 issue/PR 规模实测>；待决策占位，非最终策略值；env OBS_REPO_PIPELINE_VCS_MAX_PAGES；
+- VCS_TIMEOUT 默认 30s（界 5..120）：来源=五源登记：<undecided: 缺 VCS 上游响应耗时实测>；待决策占位，非最终策略值；env OBS_REPO_PIPELINE_VCS_TIMEOUT；
+- EVENT_PAGE_SIZE 默认 5000（界 100..50000）：来源=五源登记：<undecided: 缺事件表单仓规模与查询耗时实测>；待决策占位，非最终策略值；env OBS_REPO_PIPELINE_EVENT_PAGE_SIZE；
+- EVENT_MAX_ROWS 默认 200000（界 1000..2000000）：来源=五源登记：<undecided: 缺单仓事件量实测>；待决策占位，非最终策略值；env OBS_REPO_PIPELINE_EVENT_MAX_ROWS；
+- VCS_ERROR_MAX_LEN 默认 500（界 100..5000）：来源=五源登记：<undecided: 缺错误日志可读性与存储约束要求>；待决策占位，非最终策略值；env OBS_REPO_PIPELINE_VCS_ERROR_MAX_LEN；
+- BATCH_PR_THRESHOLD 默认 10（界 1..1000）：来源=五源登记：<undecided: 缺批处理判定业务要求>；待决策占位，非最终策略值；env OBS_REPO_PIPELINE_BATCH_PR_THRESHOLD；
+- REFRESH_LOCK_TTL 默认 600s（界 60..3600）：来源=五源登记：<undecided: 缺刷新耗时实测>；待决策占位，非最终策略值；env OBS_REPO_PIPELINE_REFRESH_LOCK_TTL。
+"""
 from __future__ import annotations
 
 import asyncio
