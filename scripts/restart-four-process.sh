@@ -100,6 +100,20 @@ else
     echo "[restart] WARNING: not all processes healthy, check /tmp/grape-*.log"
 fi
 
+
+_skip_db_init="$(printf '%s' "${GRAPE_SKIP_DB_INIT:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+case "$_skip_db_init" in
+    1|true|yes|on) _skip_db_init=1 ;;
+    *) _skip_db_init=0 ;;
+esac
+if [ "$_skip_db_init" = "0" ] && [ -n "${GRAPE_3DB_ENV:-}" ] && [ -f "${GRAPE_3DB_ENV}" ]; then
+    if "$PY" scripts/mirror_accounts.py --check; then
+        echo "[restart] accounts mirror consistent"
+    else
+        echo "[restart] WARNING: accounts mirror inconsistent (run python scripts/mirror_accounts.py to repair)"
+    fi
+fi
+
 # metrics 端点验证
 echo "[restart] metrics endpoints:"
 for mport in 39081 39082 39083 39084; do
