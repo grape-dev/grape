@@ -184,24 +184,22 @@ def seed(conn) -> int:
         if e.get("props"):
             schema_json = json.dumps(e["props"], ensure_ascii=False, sort_keys=True)
         desc = str(e.get("description") or "")
-        vals = (e["type"], OWNER, schema_json, CATALOG_VERSION, desc)
+        vals = (e["type"], OWNER, schema_json, desc)
         try:
             cur = conn.execute(
                 f"INSERT OR IGNORE INTO {_ddl.TABLE_CATALOG} "
                 "(name, type, owner, schema_json, status, since, description) "
                 "VALUES (?, ?, ?, ?, 'active', ?, ?)",
-                (name, *vals),
+                (name, e["type"], OWNER, schema_json, CATALOG_VERSION, desc),
             )
             added += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
             conn.execute(
                 f"UPDATE {_ddl.TABLE_CATALOG} "
-                "SET type=?, owner=?, schema_json=?, status='active', since=?, description=? "
+                "SET type=?, owner=?, schema_json=?, description=? "
                 "WHERE name=? AND ("
                 "type IS NULL OR type <> ? OR "
                 "owner IS NULL OR owner <> ? OR "
                 "schema_json IS NULL OR schema_json <> ? OR "
-                "status IS NULL OR status <> 'active' OR "
-                "since IS NULL OR since <> ? OR "
                 "description IS NULL OR description <> ?)",
                 (*vals, name, *vals),
             )

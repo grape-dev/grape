@@ -1,9 +1,7 @@
-"""Issue #7985：seed 对存量行的 schema_json 等字段回填（sqlite 内存库，不碰真实库）。
+"""Issue #7985：seed 对存量行回填 schema 等字段，同时保留 status 与 since。
 
-整点：seed 只用 INSERT OR IGNORE + description UPDATE，扩展/新增既有事件的 props 后重启
-不会刷新存量行 schema_json，DB 目录与 EVENT_CATALOG 声明漂移（sys.heartbeat 3 vs 5、
-cli.cmd.exec 5 vs 7）。这里锁住：预置旧 schema 行 → seed → DB 行与 EVENT_CATALOG 逐字段
-一致，且重复播种幂等。
+扩展/新增既有事件的 props 后重启会刷新存量行 schema_json，但不会复活 retired
+事件，也不会覆盖既有 since；重复播种保持幂等。
 """
 import json
 import sqlite3
@@ -46,25 +44,39 @@ def _declared(entry):
     schema_json = "{}"
     if entry.get("props"):
         schema_json = json.dumps(entry["props"], ensure_ascii=False, sort_keys=True)
-    return (entry["type"], catalog.OWNER, schema_json, "active",
-            catalog.CATALOG_VERSION, str(entry.get("description") or ""))
+    return (entry["type"], catalog.OWNER, schema_json,
+            str(entry.get("description") or ""))
 
 
-def test_seed_refreshes_stale_schema_on_existing_rows():
+def _insert_existing(conn, name, props, status, since):
+    conn.execute(
+        "INSERT INTO grape_t_obs_track_event_catalog "
+        "(name, type, owner, schema_json, status, since, description) "
+        "VALUES (?, ?, ?, ?, ?, ?, '')",
+        (name, catalog.BY_NAME[name]["type"], catalog.OWNER,
+         json.dumps(props, ensure_ascii=False, sort_keys=True), status, since),
+    )
+
+
+def test_seed_refreshes_stale_schema_and_preserves_status_and_since():
     conn = _conn()
+    existing = {
+        "sys.heartbeat": ("active", "2026-11-30"),
+        "cli.cmd.exec": ("retired", "2026-09-01"),
+    }
     for name, props in _STALE_SCHEMA.items():
-        conn.execute(
-            "INSERT INTO grape_t_obs_track_event_catalog "
-            "(name, type, owner, schema_json, status, since, description) "
-            "VALUES (?, ?, ?, ?, 'active', '2026-11-30', '')",
-            (name, catalog.BY_NAME[name]["type"], catalog.OWNER,
-             json.dumps(props, ensure_ascii=False, sort_keys=True)),
-        )
+        _insert_existing(conn, name, props, *existing[name])
 
     catalog.seed(conn)
 
-    for name in _STALE_SCHEMA:
-        assert _row(conn, name) == _declared(catalog.BY_NAME[name]), name
+    for name, (status, since) in existing.items():
+        declared_type, declared_owner, declared_schema, declared_desc = _declared(
+            catalog.BY_NAME[name]
+        )
+        assert _row(conn, name) == (
+            declared_type, declared_owner, declared_schema,
+            status, since, declared_desc,
+        ), name
 
 
 def test_seed_field_sync_is_idempotent():
@@ -75,3 +87,19 @@ def test_seed_field_sync_is_idempotent():
     assert catalog.seed(conn) == 0
     after = {e["name"]: _row(conn, e["name"]) for e in catalog.EVENT_CATALOG}
     assert after == before
+
+
+def test_seed_preserves_retired_event_and_old_since_across_repeated_runs():
+    conn = _conn()
+    _insert_existing(conn, "tool.invoke",
+                     {"tool": {"type": "string", "max": 32}},
+                     "retired", "2026-08-15")
+
+    catalog.seed(conn)
+    first = _row(conn, "tool.invoke")
+    catalog.seed(conn)
+    second = _row(conn, "tool.invoke")
+
+    assert first == second
+    expected = _declared(catalog.BY_NAME["tool.invoke"])
+    assert first == (*expected[:3], "retired", "2026-08-15", expected[3])
