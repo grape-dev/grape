@@ -7,6 +7,8 @@ from collections import deque
 from fastapi import APIRouter, Body, Depends, Request
 from fastapi.responses import JSONResponse
 
+from src.api.contract_headers import (HEADER_APP_ID, normalize_app_id,
+                                      parse_contract_headers)
 from src.api.deps import get_current_user_or_api_key
 from src.kernel.config import log
 
@@ -133,7 +135,15 @@ def _downgrade(events: list, pressure: float) -> tuple[list, int]:
 
 
 def _app_id(request: Request, meta: dict) -> str:
-    return (request.headers.get("x-grape-app") or meta.get("app_id") or "")[:32]
+    return normalize_app_id(request.headers.get(HEADER_APP_ID)) or str(
+        meta.get("app_id") or "")[:32]
+
+
+def _apply_contract_headers(request: Request, meta: dict) -> None:
+    parsed = parse_contract_headers(request.headers)
+    meta["contract_version"] = parsed["contract_version"]
+    if parsed["app_version"]:
+        meta["app_version"] = parsed["app_version"]
 
 
 def _finish_ingest(events, meta, app_id, rejected, *, anon: bool, user=None,
@@ -197,6 +207,7 @@ def collect(
     except ValueError as e:
         return _err(400, "BAD_REQUEST", str(e))
 
+    _apply_contract_headers(request, meta)
     app_id = _app_id(request, meta)
     if not app_id:
         return _err(400, "APP_REQUIRED", "缺少应用标识（x-grape-app 或 payload.app.id）")
@@ -298,6 +309,7 @@ def collect_anon(request: Request, payload: dict = Body(...)):
     except ValueError as e:
         return _err(400, "BAD_REQUEST", str(e))
 
+    _apply_contract_headers(request, meta)
     app_id = _app_id(request, meta)
     if not app_id:
         return _err(400, "APP_REQUIRED", "缺少应用标识（x-grape-app）")

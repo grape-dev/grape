@@ -12881,3 +12881,15 @@ register_migration(
     fn=_fn_feedback_voice_columns,
     post_check=_postcheck_feedback_voice_columns,
 )
+from src.domains.insight.migrations.track_event_contract_version_column import (
+    add_track_event_contract_version_column as _fn_track_event_contract_version_column,
+    verify_track_event_contract_version_column as _postcheck_track_event_contract_version_column,
+)
+register_migration(
+    version="202612280003",
+    name="track-event-contract-version-column",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_track_event_contract_version_column,
+    post_check=_postcheck_track_event_contract_version_column,
+)
