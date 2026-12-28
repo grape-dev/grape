@@ -89,6 +89,8 @@ LOCALE_FINGERPRINT = '2856ded35e24f22c'
 # （index 285→286 / admin 20261224-11→-12 / register,forgot 238→239），重算指纹。
 # 2026-12-25（#4547）：llm-broker 新增词条，index 286→287 / register,forgot 239→240
 # （admin 已在同 PR 抬至 20261224-13），指纹不变。
+# 2026-12-28（#8218）：删除 zh/en runtimes.json 的 archive_policy 词条，四页 cacheVer 抬档
+# （index 296→297 / admin 20261226-2→-3 / register,forgot 248→249），重算指纹。
 CACHE_VER = {
     'index.html': ('297', '53'),
     'admin.html': ('20261228-1', '20261114-23'),
