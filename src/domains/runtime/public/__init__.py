@@ -9956,6 +9956,7 @@ renew_takeover_session = _takeover_impl.renew_takeover_session
 request_finish = _takeover_impl.request_finish
 start_takeover = _takeover_impl.start_takeover
 skipped_dispatch_count = _takeover_impl.skipped_dispatch_count
+skipped_dispatch_counts = _takeover_impl.skipped_dispatch_counts
 skipped_dispatch_message = _takeover_impl.skipped_dispatch_message
 renew_takeover_lease = _takeover_impl.renew_takeover_lease
 assert_run_generation = _takeover_impl.assert_run_generation
