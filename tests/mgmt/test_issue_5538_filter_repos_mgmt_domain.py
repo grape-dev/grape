@@ -97,9 +97,28 @@ def split_topology(monkeypatch):
         local.execute(stmt)
     local.commit()
 
+    from contextlib import contextmanager
+
+    from src.kernel import bulk_read
     from src.kernel import db_registry, session_manager
 
     opened = {"mgmt": 0}
+    real_reader = bulk_read.reader
+
+    @contextmanager
+    def _reader(domain=""):
+        
+        
+        if domain == "mgmt":
+            opened["mgmt"] += 1
+            cur = _CtxCursor(mgmt_raw.cursor())
+            try:
+                yield cur
+            finally:
+                cur.__exit__(None, None, None)
+            return
+        with real_reader(domain) as c:
+            yield c
 
     def _cursor(domain):
         assert domain == "mgmt", f"应只向 mgmt 域取连接，实际: {domain}"
@@ -107,13 +126,19 @@ def split_topology(monkeypatch):
         return _CtxCursor(mgmt_raw.cursor())
 
     def _new_connection(domain, autocommit=True, pooled=True):
+        
+        
         opened["mgmt"] += 1
         return mgmt_raw
 
     monkeypatch.setattr(db_registry, "route_of", lambda d: "domain")
     monkeypatch.setattr(db_registry, "cursor", _cursor)
     monkeypatch.setattr(db_registry, "new_connection", _new_connection)
+    monkeypatch.setattr(bulk_read, "reader", _reader)
+    
+    
     monkeypatch.setattr(session_manager, "db", _LazyLocal(local))
+    
     monkeypatch.setattr(session_manager, "db_lock", _ForbiddenLock(), raising=False)
 
     yield {"opened": opened, "mgmt": mgmt_raw, "local": local}

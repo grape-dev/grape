@@ -6,6 +6,8 @@ from src.domains.mgmt.user import repo_manager
 
 def test_gitee_role_mapping(monkeypatch):
     class _Adapter:
+        permission_probe_returns_role_dict = True
+
         def __init__(self, role, level):
             self.role = role
             self.level = level

@@ -14,23 +14,35 @@ from src.kernel.agent_roles import is_deploy_target_node
 from src.kernel.issue_ident import native_issue_number, is_actionable_issue_number
 from src.kernel.repo_key import from_repo_key, parse_repo_key, repo_key_casefold, to_repo_key
 from src.kernel.session_manager import db, db_lock
+
+
 from src.kernel.task_states import TERMINAL_TASK_STATUSES as TASK_TERMINAL_STATUSES
 from src.domains.runtime import public as runtime_public
 from src.domains.mgmt.org_repo_map_present import ROLE_MAX_CHARS
+
 
 DISPATCH_CORE_MAX = 5
 DISPATCH_OWNS_MAX = 5
 DISPATCH_NOT_OWNS_MAX = 6
 
+
 DISPATCH_IN_FLIGHT = ("dispatching", "running", "aggregating")
+
 DISPATCH_TERMINAL = ("completed", "needs_review", "partial_failed", "failed", "cancelled")
+
 TARGET_IN_FLIGHT = ("pending", "creating", "running")
+
 TARGET_TERMINAL = ("completed", "needs_review", "failed", "cancelled")
+
 
 DONE_WHEN_ISSUE_DONE = "issue_done"
 DONE_WHEN_PR_MERGED = "pr_merged"
 DONE_WHEN_TASK_TERMINAL = "task_terminal"
 DONE_WHEN_CHOICES = (DONE_WHEN_ISSUE_DONE, DONE_WHEN_PR_MERGED, DONE_WHEN_TASK_TERMINAL)
+
+
+
+
 
 
 def _env_int(name: str, default: int) -> int:
@@ -42,11 +54,17 @@ def _env_int(name: str, default: int) -> int:
 
 TARGET_TIMEOUT_SECONDS = _env_int("ORG_DISPATCH_TARGET_TIMEOUT", 7200)
 SWEEP_INTERVAL_SECONDS = _env_int("ORG_DISPATCH_SWEEP_INTERVAL", 60)
+
 SWEEP_BATCH_LIMIT = _env_int("ORG_DISPATCH_SWEEP_LIMIT", 200)
+
+
+
 ORG_DISPATCH_TRANSIENT_RETRY_MAX = _env_int(
     "ORG_DISPATCH_TRANSIENT_RETRY_MAX", 3)
+
 DECISION_MAX_BYTES = _env_int("ORG_DECISION_MAX_BYTES", 65536)
 MAX_DISPATCH_TARGETS = _env_int("ORG_DISPATCH_MAX_TARGETS", 20)
+
 ORG_DISPATCH_CREATE_CONCURRENCY = max(1, min(8, _env_int("ORG_DISPATCH_CREATE_CONCURRENCY", 4)))
 
 _DISPATCH_COLUMNS = (
@@ -59,6 +77,9 @@ _TARGET_COLUMNS = (
     "outcome, failure_class, evidence_json, retry_count, last_progress_at, "
     "revision, started_at, finished_at, created_at, updated_at"
 )
+
+
+
 
 
 
@@ -194,6 +215,7 @@ def _terminal_status_for(done_when: str, *, issue_status: str, stage: str,
             return "needs_review", ""
         return "", ""
 
+    
     if issue_status == "completed" or stage == "done":
         return "completed", ""
     if timeout:
@@ -201,9 +223,11 @@ def _terminal_status_for(done_when: str, *, issue_status: str, stage: str,
             return "needs_review", "timeout: 子任务有 PR 但 QA 未完成，待人工确认"
         return "failed", "timeout: 超过单目标最长执行时间"
     if sre_skipped:
+        
         sre_note = _sre_failure_note(sre_status)
         if stage in ("sre", "deploy"):
             return "completed", sre_note
+        
         if qa_completed:
             return "completed", sre_note
         if task_agent_type == "qa":
@@ -211,7 +235,9 @@ def _terminal_status_for(done_when: str, *, issue_status: str, stage: str,
                 return "completed", sre_note
             if task_status in ("queued", "running", "started", "active"):
                 return "", ""
+            
             return "needs_review", f"qa_terminal: {task_status}"
+        
         return "", ""
     if issue_status == "pending_review":
         return "needs_review", ""
@@ -302,6 +328,9 @@ def _audit(event_type: str, actor_id: str, detail: dict) -> None:
 
 
 
+
+
+
 def _bump_revision(c, dispatch_id: str, target_id: str = "") -> None:
     if target_id:
         c.execute(
@@ -317,6 +346,8 @@ def _bump_revision(c, dispatch_id: str, target_id: str = "") -> None:
 
 
 _COMMENT_KIND_TARGET = "target_terminal"
+
+
 _COMMENT_RECENT_HOURS = 24
 
 
@@ -355,11 +386,14 @@ def _enqueue_terminal_comments(dispatch_id: str, *, recent_hours: int = _COMMENT
                     ),
                 )
                 inserted += max(0, int(c.rowcount or 0))
-            except Exception as exc:
+            except Exception as exc:  
                 log.warning(f"org-dispatch: enqueue comment failed dispatch={dispatch_id} "
                             f"target={t.get('id')}: {exc}")
         db.commit()
     return inserted
+
+
+
 
 
 
@@ -469,8 +503,8 @@ def _target_payload(t: dict, dispatch_payload: dict | None = None) -> dict:
 
 
 def get_dispatch_detail(org_id: str, dispatch_id: str) -> dict:
-    with db_lock:
-        c = db.cursor()
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         d = _get_dispatch_row(c, dispatch_id)
         if not d or str(d["org_id"] or "") != str(org_id):
             raise _error(404, "ORG_REPO_NOT_FOUND", "Dispatch not found")
@@ -490,8 +524,8 @@ def get_dispatch_creator(org_id: str, dispatch_id: str) -> str:
 
 
 def get_dispatch_snapshot(dispatch_id: str) -> dict:
-    with db_lock:
-        c = db.cursor()
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         d = _get_dispatch_row(c, str(dispatch_id))
         if not d:
             return {}
@@ -510,11 +544,15 @@ def list_dispatches(org_id: str, limit: int = 50, offset: int = 0,
     if str(org_issue_number or "").strip():
         where += " AND org_issue_number=?"
         params.append(str(org_issue_number).strip())
+    
+    
+    
+    
     if str(org_repo_key or "").strip():
         where += " AND LOWER(org_repo_key)=?"
         params.append(repo_key_casefold(str(org_repo_key).strip()))
-    with db_lock:
-        c = db.cursor()
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         c.execute(f"SELECT COUNT(*) FROM grape_t_org_dispatch WHERE {where}", tuple(params))
         total = int((c.fetchone() or [0])[0] or 0)
         c.execute(
@@ -528,8 +566,7 @@ def list_dispatches(org_id: str, limit: int = 50, offset: int = 0,
     if rows:
         ids = [str(d["id"] or "") for d in rows]
         placeholders = ",".join("?" * len(ids))
-        with db_lock:
-            c = db.cursor()
+        with reader("mgmt") as c:
             c.execute(
                 "SELECT dispatch_id, COUNT(*) FROM grape_t_org_dispatch_target "
                 f"WHERE dispatch_id IN ({placeholders}) GROUP BY dispatch_id",
@@ -541,6 +578,9 @@ def list_dispatches(org_id: str, limit: int = 50, offset: int = 0,
         item["target_count"] = counts.get(str(d["id"] or ""), 0)
         items.append(item)
     return {"items": items, "total": total}
+
+
+
 
 
 
@@ -606,7 +646,7 @@ def _child_issue_org_id(repo_key: str, dispatch_org_id: str = "") -> str:
         from src.domains.mgmt.user.org_db import get_repo_org_id
 
         org_id = str(get_repo_org_id(repo_key) or "")
-    except Exception as exc:
+    except Exception as exc:  
         log.warning(f"org-dispatch: resolve child org failed repo={repo_key}: {exc}")
     return org_id or str(dispatch_org_id or "")
 
@@ -736,6 +776,8 @@ async def _create_child_issue(dispatch: dict, target: dict, *, title: str,
         "scene_id": scene_id,
         "is_subtask_mode": 0,
         "org_context_snapshot_id": str(snapshot_id or ""),
+        
+        
         "skip_terminal_sre": False,
         "precheck_skip_terminal_sre": bool(sre_skipped),
     }
@@ -757,6 +799,7 @@ async def _create_child_issue(dispatch: dict, target: dict, *, title: str,
                 "org_issue": native_issue_number(dispatch.get("org_issue_number")),
         }):
             result = await runtime_public.create_task_via_issue(body, user=internal_user)
+        
         issue_number = native_issue_number(result.get("issue_number"))
         created = bool(result.get("created", True))
         task_id = int(result.get("task_id") or result.get("issue_id") or 0)
@@ -797,6 +840,7 @@ async def _create_child_issue(dispatch: dict, target: dict, *, title: str,
                 pass
 
     if row and row.get("status") == "cancelled":
+        
         try:
             if task_id:
                 runtime_public.cancel_issue_core(task_id, user_id=None)
@@ -805,6 +849,7 @@ async def _create_child_issue(dispatch: dict, target: dict, *, title: str,
                         f"failed: {exc}")
         return row
 
+    
     try:
         from src.api.session_store import set_parent_issue
 
@@ -849,6 +894,9 @@ def _mark_target_failed(target_id: str, error: str) -> dict:
     if changed and dispatch_id:
         _enqueue_terminal_comments(dispatch_id)
     return data
+
+
+
 
 
 
@@ -945,6 +993,7 @@ async def create_dispatch(org_id: str, *, org_issue_number, targets: list[str],
 
     routing = None
     if not targets:
+        
         from src.domains.mgmt.org_repo_map import DEFAULT_RECALL_LIMIT, recall_targets
 
         _q = " ".join(str(x or "") for x in (
@@ -975,6 +1024,9 @@ async def create_dispatch(org_id: str, *, org_issue_number, targets: list[str],
     target_scenes = _normalize_target_scenes(target_scenes, targets)
     scene_reasons = _normalize_scene_reasons(scene_reasons, targets)
 
+    
+    
+    
     with db_lock:
         c = db.cursor()
         _active_rows = c.execute(
@@ -1015,6 +1067,8 @@ async def create_dispatch(org_id: str, *, org_issue_number, targets: list[str],
     plan_json = json.dumps(_plan_obj, ensure_ascii=False, sort_keys=True)
     idem_key = _idempotency_key(org_id, native_issue_number(org_issue_number), targets)
 
+    
+    
     reused: dict | None = None
     dispatch_id = ""
     with db_lock:
@@ -1051,6 +1105,7 @@ async def create_dispatch(org_id: str, *, org_issue_number, targets: list[str],
                 )
                 db.commit()
             except Exception as exc:
+                
                 db.rollback()
                 existing = _find_dispatch_by_key(c, idem_key) or _find_same_dispatch(
                     c, org_id, native_issue_number(org_issue_number), targets)
@@ -1075,6 +1130,8 @@ async def create_dispatch(org_id: str, *, org_issue_number, targets: list[str],
         dispatch = _get_dispatch_row(c, dispatch_id)
         target_rows = _get_target_rows(c, dispatch_id)
 
+    
+    
     try:
         from src.domains.mgmt.org_context_snapshot import build_org_snapshot
 
@@ -1096,6 +1153,8 @@ async def create_dispatch(org_id: str, *, org_issue_number, targets: list[str],
         "target_scenes": target_scenes,
     })
 
+    
+    
     import asyncio
 
     _scene_cache: dict = {}
@@ -1130,6 +1189,9 @@ async def create_dispatch(org_id: str, *, org_issue_number, targets: list[str],
 
 
 
+
+
+
 def _aggregate_dispatch(dispatch_id: str, *, actor_id: str = "") -> str:
     with db_lock:
         c = db.cursor()
@@ -1144,10 +1206,12 @@ def _aggregate_dispatch(dispatch_id: str, *, actor_id: str = "") -> str:
         if not statuses:
             new_status = current
         elif any(s in TARGET_IN_FLIGHT for s in statuses):
+            
             new_status = "running"
         elif all(s == "completed" for s in statuses):
             new_status = "completed"
         elif _dispatch_join_policy(dispatch) == "all_terminal":
+            
             if all(s in ("failed", "cancelled") for s in statuses):
                 new_status = "failed"
             elif any(s in ("failed", "cancelled") for s in statuses):
@@ -1156,8 +1220,11 @@ def _aggregate_dispatch(dispatch_id: str, *, actor_id: str = "") -> str:
                 new_status = "needs_review"
         elif any(s == "failed" and str(t.get("failure_class") or "") in ("transient", "retryable")
                  for s, t in zip(statuses, targets)):
+            
             new_status = "running"
         elif _dispatch_join_policy(dispatch) == "none_failed_min_one_success":
+            
+            
             if any(s == "completed" for s in statuses) and not any(s == "failed" for s in statuses):
                 new_status = "completed"
             elif any(s == "failed" for s in statuses):
@@ -1175,6 +1242,9 @@ def _aggregate_dispatch(dispatch_id: str, *, actor_id: str = "") -> str:
         elif any(s == "needs_review" for s in statuses):
             new_status = "needs_review"
         else:
+            
+            
+            
             log.warning(f"org-dispatch: unknown target statuses dispatch={dispatch_id} "
                         f"statuses={statuses} → needs_review")
             _norm = [t for t in targets if t["status"] not in TARGET_TERMINAL
@@ -1213,6 +1283,7 @@ def _aggregate_dispatch(dispatch_id: str, *, actor_id: str = "") -> str:
             "targets": {t["repo_key"]: t["status"] for t in targets},
         })
     elif new_status != current and new_status == "needs_review":
+        
         _audit("dispatch_needs_review", actor_id, {
             "org_id": str(dispatch["org_id"] or ""),
             "dispatch_id": str(dispatch_id),
@@ -1220,6 +1291,7 @@ def _aggregate_dispatch(dispatch_id: str, *, actor_id: str = "") -> str:
             "targets": {t["repo_key"]: t["status"] for t in targets},
         })
     elif new_status != current and new_status == "cancelled":
+        
         _audit("dispatch_cancelled", actor_id, {
             "org_id": str(dispatch["org_id"] or ""),
             "dispatch_id": str(dispatch_id),
@@ -1280,7 +1352,7 @@ def _latest_sre_status(repo_key: str, issue_number) -> str:
         try:
             status = runtime_public.latest_agent_task_status(
                 repo_key, f"#{number}", agent_type) or ""
-        except Exception as exc:
+        except Exception as exc:  
             log.warning(f"org-dispatch: read sre status failed {repo_key}"
                         f"#{number}: {exc}")
             status = ""
@@ -1329,6 +1401,7 @@ def _target_evidence(t: dict, cutoff: str, issue_briefs: dict) -> dict:
     merged, pr_seen = _pr_evidence(repo_key, issue_number, since_seq=attempt_seq)
     ev["merged"] = bool(merged)
     ev["pr_number"] = ev["pr_number"] or int(pr_seen or 0)
+    
     if ev["pr_number"] <= 0 and ev["task_agent_type"] in ("qa", "coding"):
         try:
             _rt = runtime_public.latest_task_result(repo_key, f"#{issue_number}") or ""
@@ -1370,6 +1443,7 @@ def _target_decision(t: dict, ev: dict) -> dict | None:
     a2a_err = ""
     if old_status in ("failed", "needs_review"):
         a2a_seq, a2a_err = _latest_failed_a2a(repo_key, issue_id)
+    
     a2a_new = a2a_seq > int(_stored_evidence.get("a2a_seq") or 0)
     evidence = {
         "issue_status": issue_status, "stage": stage,
@@ -1390,14 +1464,19 @@ def _target_decision(t: dict, ev: dict) -> dict | None:
                 "outcome": "failed_retryable", "failure_class": "timeout",
                 "evidence": evidence, "last_progress": "",
                 "retry_count": retry_count}
+    
     if (old_status in ("failed", "needs_review")
             and task_seq <= attempt_seq and pr_number <= 0
             and not a2a_new
             and not (issue_status == "completed" or stage in ("done", "sre", "deploy"))):
         if not timed_out:
             return None
+        
+        
         timeout_status = "needs_review" if pr_number > 0 else "failed"
         if timeout_status == old_status:
+            
+            
             if (old_status == "failed"
                     and str(t.get("failure_class") or "") in ("transient", "retryable")):
                 return {**base,
@@ -1468,12 +1547,18 @@ def _target_decision(t: dict, ev: dict) -> dict | None:
         outcome = ""
     evidence["retry_count"] = retry_count
     next_status = terminal or "running"
+    
+    
+    
     if next_status == old_status and next_status != "running":
         retry_advanced = retry_count > int(t.get("retry_count") or 0)
         if (task_seq <= attempt_seq and pr_number <= int(t.get("pr_number") or 0)
                 and not retry_advanced):
             if bool(ev["merged"]) == bool(_stored_evidence.get("merged")):
                 return None
+        
+        
+        
         if (bool(ev["merged"]) == bool(_stored_evidence.get("merged"))
                 and outcome == str(t.get("outcome") or "")
                 and failure_class == str(t.get("failure_class") or "")
@@ -1502,6 +1587,8 @@ def _apply_target_decisions(dispatch_id: str, decisions: list[dict]) -> None:
             if d["old"] == "needs_review" and d["status"] not in ("completed", "cancelled", "needs_review"):
                 continue
             if d.get("evidence_only"):
+                
+                
                 c.execute(
                     "UPDATE grape_t_org_dispatch_target SET evidence_json=?, "
                     "last_progress_at=COALESCE(?, last_progress_at), "
@@ -1512,6 +1599,8 @@ def _apply_target_decisions(dispatch_id: str, decisions: list[dict]) -> None:
                 )
                 continue
             if d["status"] == "running" and d["old"] not in ("failed", "needs_review"):
+                
+                
                 c.execute(
                     "UPDATE grape_t_org_dispatch_target SET evidence_json=?, "
                     "last_progress_at=COALESCE(?, last_progress_at), pr_number=?, "
@@ -1537,6 +1626,9 @@ def _apply_target_decisions(dispatch_id: str, decisions: list[dict]) -> None:
             if int(c.rowcount or 0) > 0:
                 changed = True
                 if d["status"] != d["old"]:
+                    
+                    
+                    
                     audit_items.append({
                         "dispatch_id": dispatch_id,
                         "target_id": d["id"],
@@ -1567,6 +1659,8 @@ def _refresh_targets_from_issues(dispatch_id: str) -> None:
         targets = _get_target_rows(c, dispatch_id)
         cutoff = _target_timeout_cutoff(c)
     recoverable = [t for t in targets if _target_recoverable(t)]
+    
+    
     for t in targets:
         if str(t.get("status") or "") != "completed":
             continue
@@ -1577,6 +1671,7 @@ def _refresh_targets_from_issues(dispatch_id: str) -> None:
         note = _sre_failure_note(sre_state)
         if note and note != str(t.get("error") or ""):
             recoverable.append(t)
+    
     numbers_by_repo: dict[str, set] = {}
     for t in recoverable:
         num = native_issue_number(t.get("child_issue_number"))
@@ -1623,6 +1718,10 @@ def _claim_terminal_closure(dispatch_id: str, revision: int, terminal_status: st
             )
             claimed = int(c.rowcount or 0) == 1
             if not claimed:
+                
+                
+                
+                
                 stale_before = _shift_db_time(_db_now(c), minutes=5)
                 c.execute(
                     "UPDATE grape_t_org_dispatch_closure SET status='claimed', "
@@ -1672,6 +1771,7 @@ def _maybe_trigger_terminal_aggregate(dispatch_id: str, status: str) -> None:
     if not dispatch:
         return
     if any(str(t.get("status") or "") not in TARGET_TERMINAL for t in targets):
+        
         return
     revision = int(dispatch.get("revision") or 1)
     from src.kernel import org_metrics
@@ -1680,14 +1780,19 @@ def _maybe_trigger_terminal_aggregate(dispatch_id: str, status: str) -> None:
         return
     record = {"status": "pending", "error": ""}
     try:
+        
+        
         finalized = runtime_public.finalize_org_issue_aggregation(
             dispatch, targets, status, auto_finalize=True)
         record["comment_posted"] = 1 if finalized.get("comment_posted") else 0
         record["issue_status"] = str(finalized.get("issue_status") or "")
         action = str(finalized.get("action") or "finalized")
         record["status"] = action
+        
         record["error"] = str(finalized.get("comment_error") or "")[:500]
         if action == "pending":
+            
+            
             _update_closure_record(dispatch_id, revision, **record)
             return
         if action == "skipped":
@@ -1706,8 +1811,10 @@ def _maybe_trigger_terminal_aggregate(dispatch_id: str, status: str) -> None:
         if seq:
             record["seq"] = seq
         elif str(triggered.get("status") or "") == "skipped":
+            
             record["status"] = "skipped"
         else:
+            
             record["status"] = "pending"
             record["error"] = record.get("error") or "aggregate_event_not_persisted"
     except Exception as exc:
@@ -1838,6 +1945,8 @@ def _record_dispatch_decision(dispatch: dict, targets: list[dict],
         if decisions:
             key_lines.append("- 设计决策：" + "；".join(decisions[:8]))
         elif target_info:
+            
+            
             _scope_notes: list[str] = []
             for _t, _memories in target_info:
                 for _m, _dg in _memories:
@@ -1904,6 +2013,8 @@ def _record_dispatch_decision(dispatch: dict, targets: list[dict],
             lines += ["", f"### `{repo_key}`", "- " + " / ".join(refs)]
             rendered_any = False
             for idx, (_memory, digest) in enumerate(memories):
+                
+                
                 if idx > 0:
                     digest = dict(digest, next_step="")
                 rendered = render_digest(digest, heading_level=4)
@@ -1936,10 +2047,14 @@ def _record_dispatch_decision(dispatch: dict, targets: list[dict],
             org_id, "decision", f"dispatch-{dispatch_id}", title, content,
             owner_id="", user_id="")
 
+        
+        
         if any_digest:
             try:
                 from src.domains.mgmt.org_knowledge import upsert_knowledge
 
+                
+                
                 k_lines = [
                     f"# 下派 #{dispatch_id} 经验沉淀（{status}）", "",
                     f"- 组织需求：#{issue_no}", "",
@@ -1970,6 +2085,7 @@ def _record_dispatch_decision(dispatch: dict, targets: list[dict],
                         source="agent", publish=False)
             except Exception as ke:
                 log.warning(f"record dispatch knowledge failed dispatch={dispatch_id}: {ke}")
+        
         try:
             from src.domains.mgmt.org_context_retention import compact_org_memory
 
@@ -1983,6 +2099,8 @@ def _record_dispatch_decision(dispatch: dict, targets: list[dict],
 def sweep_once() -> int:
     with db_lock:
         c = db.cursor()
+        
+        
         c.execute(
             "SELECT id FROM grape_t_org_dispatch WHERE status IN ('dispatching','running','aggregating') "
             "UNION "
@@ -1993,6 +2111,7 @@ def sweep_once() -> int:
             (SWEEP_BATCH_LIMIT,),
         )
         dispatch_ids = [str(r[0] or "") for r in c.fetchall()]
+        
         pending_closure = _terminal_dispatches_pending_closure(c, SWEEP_BATCH_LIMIT)
     from src.kernel import org_metrics
     org_metrics.set_dispatch_inflight(len(dispatch_ids))
@@ -2040,11 +2159,16 @@ async def org_dispatch_sweep_loop() -> None:
         except Exception as exc:
             log.warning(f"org-provision branch retry error: {exc}")
         try:
+            
+            
             from src.domains.mgmt.org_repo_inventory import backfill_org_inventories
 
             await asyncio.to_thread(backfill_org_inventories)
         except Exception as exc:
             log.warning(f"org-repo-inventory backfill error: {exc}")
+
+
+
 
 
 
@@ -2067,6 +2191,7 @@ def cancel_dispatch(org_id: str, dispatch_id: str, *, user: dict) -> dict:
     for t in targets:
         status = str(t.get("status") or "")
         if status in ("completed", "needs_review"):
+            
             unresolved.append(t["repo_key"])
             continue
         if status == "cancelled":
@@ -2114,6 +2239,8 @@ def cancel_dispatch(org_id: str, dispatch_id: str, *, user: dict) -> dict:
     status = _aggregate_dispatch(dispatch_id, actor_id=actor_id)
 
     if unresolved:
+        
+        
         _refresh_targets_from_issues(dispatch_id)
         status = _aggregate_dispatch(dispatch_id, actor_id=actor_id)
         _enqueue_terminal_comments(dispatch_id)
@@ -2185,7 +2312,7 @@ def _trigger_child_issue(repo_key: str, issue_number, scene_id: str) -> dict:
         from src.domains.runtime.public import get_platform_card
 
         card = get_platform_card(provider)
-    except Exception as exc:
+    except Exception as exc:  
         log.warning(f"org-dispatch: platform card lookup failed provider={provider!r}: {exc}")
     dialect = str(getattr(card, "webhook_dialect", "") or "").strip().lower()
     header_name = str(getattr(card, "event_header", "") or "").strip()
@@ -2242,6 +2369,7 @@ def _claim_failed_target_for_retry(target_id: str, next_status: str) -> bool:
         dispatch_id = str(row[0] or "") if row else ""
         repo_key = str(row[1] or "") if row else ""
         child = native_issue_number(row[2]) if row else 0
+    
     attempt_seq = 0
     if repo_key and child:
         try:
@@ -2312,6 +2440,7 @@ async def retry_target(org_id: str, dispatch_id: str, repo_key: str, *, user: di
             raise _error(400, "NO_TARGET_SCENE", "Target repository has no available scene")
         if not _claim_failed_target_for_retry(str(target["id"] or ""), "running"):
             raise _error(409, "TARGET_RETRY_IN_PROGRESS", "Target retry is already in progress")
+        
         _cancel_inflight_agents(repo_key, issue_number)
         _issue = runtime_public.issue_brief(repo_key, issue_number) or {}
         with db_lock:
@@ -2326,6 +2455,9 @@ async def retry_target(org_id: str, dispatch_id: str, repo_key: str, *, user: di
         try:
             from src.api.session_store import set_issue_scene
 
+            
+            
+            
             _owner_uid = None
             try:
                 from src.domains.mgmt import public as _mg_pub
@@ -2352,6 +2484,7 @@ async def retry_target(org_id: str, dispatch_id: str, repo_key: str, *, user: di
                 _mark_target_failed(str(target["id"] or ""),
                                     "TRIGGER_FAILED: 目标仓库流水线未接收触发")
     else:
+        
         if not _claim_failed_target_for_retry(str(target["id"] or ""), "creating"):
             raise _error(409, "TARGET_RETRY_IN_PROGRESS", "Target retry is already in progress")
         claimed_target = dict(target)
@@ -2383,7 +2516,8 @@ async def retry_target(org_id: str, dispatch_id: str, repo_key: str, *, user: di
     return {"ok": True, "target": refreshed, "dispatch_status": detail["status"]}
 
 
-from src.domains.mgmt.org_dispatch_outbox import (
+
+from src.domains.mgmt.org_dispatch_outbox import (  
     drain_comment_outbox,
     org_dispatch_comment_loop,
 )

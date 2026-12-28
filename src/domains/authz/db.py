@@ -21,6 +21,7 @@ _dialect = "sqlite"
 
 SCHEMA_VERSION = "202612080001"
 LEGACY_DENY_RULE_TABLE = "grape_t_auth_deny_rule"
+
 def _connect_timeout_seconds() -> int | None:
     raw = os.environ.get("GRAPE_AUTHZ_DB_CONNECT_TIMEOUT_SECONDS",
                          os.environ.get("GRAPE_AUTHZ_DB_CONNECT_TIMEOUT", "")).strip()
@@ -36,11 +37,23 @@ AUTHZ_DB_CONNECT_TIMEOUT_SECONDS = _connect_timeout_seconds()
 
 
 def target() -> str:
-    return (
-        os.environ.get("GRAPE_AUTHZ_DSN", "").strip()
-        or os.environ.get("GRAPE_AUTHZ_DB", "").strip()
-        or "grape_authz.sqlite"
-    )
+    explicit = (os.environ.get("GRAPE_AUTHZ_DSN", "").strip()
+                or os.environ.get("GRAPE_AUTHZ_DB", "").strip())
+    if explicit:
+        return explicit
+    from src.kernel import db_registry
+
+    if db_registry.lib_enabled():
+        mgmt_dsn = db_registry.dsn_of("mgmt")
+        if mgmt_dsn:
+            return mgmt_dsn
+        from src.kernel.config import log
+
+        message = ("authz db target unresolved: lib 三库拓扑已启用但 GRAPE_DSN_MGMT 未配置，"
+                   "禁止回落本地 sqlite 写影子库")
+        log.error(message)
+        raise RuntimeError(message)
+    return "grape_authz.sqlite"
 
 
 def _split_sql(script: str) -> list[str]:
@@ -67,6 +80,7 @@ class _Cursor:
 
     def execute(self, sql: str, params: tuple = ()):
         if self._dialect == "mysql":
+            
             self._raw.execute(sql.replace("%", "%%").replace("?", "%s"), params or ())
         else:
             self._raw.execute(sql, params or ())
@@ -110,7 +124,7 @@ class _Conn:
             return
         try:
             self._raw.ping(reconnect=True)
-        except Exception:
+        except Exception:  
             self._connect()
 
     def execute(self, sql: str, params: tuple = ()):
@@ -132,7 +146,7 @@ class _Conn:
         with self._lock:
             try:
                 self._raw.close()
-            except Exception:
+            except Exception:  
                 pass
             self._raw = None
 
@@ -160,12 +174,13 @@ def _init_schema(conn: _Conn) -> None:
         conn.execute(_mysql_ddl(stmt) if conn.dialect == "mysql" else stmt, ())
     for stmt in INDEX_STATEMENTS:
         if conn.dialect == "mysql":
+            
             sql = stmt.replace("IF NOT EXISTS ", "")
         else:
             sql = stmt
         try:
             conn.execute(sql, ())
-        except Exception as exc:
+        except Exception as exc:  
             code = _mysql_errno(exc)
             if conn.dialect == "mysql" and code == MYSQL_INDEX_DUPLICATE_ERRNO:
                 continue
@@ -181,7 +196,7 @@ def _drop_deny_rule(conn: _Conn) -> None:
     try:
         conn.execute(f"DROP TABLE IF EXISTS {LEGACY_DENY_RULE_TABLE}")
         conn.commit()
-    except Exception as exc:
+    except Exception as exc:  
         code = _mysql_errno(exc)
         if conn.dialect == "mysql" and code in (
             MYSQL_DROP_UNKNOWN_TABLE_ERRNO,
@@ -197,7 +212,7 @@ def _add_binding_layer(conn: _Conn) -> None:
     if conn.dialect == "mysql":
         try:
             conn.execute("ALTER TABLE grape_t_auth_binding ADD COLUMN layer VARCHAR(16) NULL")
-        except Exception as exc:
+        except Exception as exc:  
             if _mysql_errno(exc) != MYSQL_DUPLICATE_COLUMN_ERRNO:
                 raise
     else:

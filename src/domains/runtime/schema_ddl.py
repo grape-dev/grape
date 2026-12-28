@@ -787,6 +787,8 @@ CREATE TABLE IF NOT EXISTS grape_t_webhook_inbox_archive (
 _WEBHOOK_INBOX_INDEXES = (
     ("grape_t_webhook_inbox", "idx_webhook_inbox_status_created",
      "(status, created_at(20))", "(status, created_at)"),
+    ("grape_t_webhook_inbox", "idx_webhook_inbox_created_id",
+     "(created_at(20), id)", "(created_at, id)"),
     ("grape_t_webhook_inbox_archive", "idx_webhook_inbox_archived",
      "(archived_at)", "(archived_at)"),
 )

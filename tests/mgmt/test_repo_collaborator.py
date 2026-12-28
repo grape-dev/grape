@@ -15,18 +15,18 @@ def _run(coro):
     import inspect
     if inspect.iscoroutine(coro):
         return asyncio.run(coro)
-    return coro
+    return coro  
 
 def test_add_collaborator_success():
     from src.domains.mgmt.user.repo_manager import add_collaborator
     with patch("src.domains.mgmt.user.repo_manager._req") as mock_req:
         mock_req.return_value = {}
         ok = add_collaborator("tok", "owner", "repo", "hwc-dev-bot", "maintainer")
-        assert ok[0] is True
+        assert ok[0] is True  
         url = mock_req.call_args[0][1]
         assert "/repos/owner/repo/collaborators/hwc-dev-bot" in url
         body = mock_req.call_args[0][3]
-        assert body.get("permission") == "admin"
+        assert body.get("permission") == "admin"  
         assert "permissions" not in body
 
 def test_add_collaborator_developer_maps_push():
@@ -34,7 +34,7 @@ def test_add_collaborator_developer_maps_push():
     with patch("src.domains.mgmt.user.repo_manager._req") as mock_req:
         mock_req.return_value = {}
         ok = add_collaborator("tok", "owner", "repo", "bot", "developer")
-        assert ok[0] is True
+        assert ok[0] is True  
         assert mock_req.call_args[0][3].get("permission") == "push"
 
 def test_add_collaborator_no_fallback():
@@ -42,28 +42,28 @@ def test_add_collaborator_no_fallback():
     with patch("src.domains.mgmt.user.repo_manager._req") as mock_req:
         mock_req.side_effect = RuntimeError("fail")
         ok = add_collaborator("tok", "owner", "repo", "bot", "maintainer")
-        assert mock_req.call_count == 1
-        assert ok[0] is False
+        assert mock_req.call_count == 1  
+        assert ok[0] is False  
 
 def test_add_collaborator_already_member():
     from src.domains.mgmt.user.repo_manager import add_collaborator
     with patch("src.domains.mgmt.user.repo_manager._req") as mock_req:
         mock_req.side_effect = RuntimeError("用户已经是项目中的成员")
         ok = add_collaborator("tok", "owner", "repo", "bot", "maintainer")
-        assert ok[0] is True
+        assert ok[0] is True  
 
 def test_add_collaborator_already_invited():
     from src.domains.mgmt.user.repo_manager import add_collaborator
     with patch("src.domains.mgmt.user.repo_manager._req") as mock_req:
         mock_req.side_effect = RuntimeError("用户已被邀请")
         ok = add_collaborator("tok", "owner", "repo", "bot", "maintainer")
-        assert ok[0] is True
+        assert ok[0] is True  
 
 def test_add_collaborator_no_username():
     from src.domains.mgmt.user.repo_manager import add_collaborator
     with patch("src.domains.mgmt.user.repo_manager._req") as mock_req:
         ok = add_collaborator("tok", "owner", "repo", "", "maintainer")
-        assert ok[0] is False
+        assert ok[0] is False  
         mock_req.assert_not_called()
 
 def test_remove_collaborator_success():
@@ -102,6 +102,7 @@ def test_list_user_invites():
         args = mock_q.call_args[0]
         assert args[0] == "GET"
         assert "/user/invite" in args[1]
+        
         assert args[2] == "bot_tok"
         assert args[3] == {"page": 1, "per_page": 100}
 
@@ -183,7 +184,7 @@ def test_host_repo_global_bot_success():
         mock_udb.add_managed_repo.assert_called_once()
         mock_acc.assert_called_once()
         mock_perm.assert_called_once()
-        assert mock_setup.call_args.args[0] == "gbt"
+        assert mock_setup.call_args.args[0] == "gbt"  
 
 def test_host_repo_global_bot_not_maintainer_rejects():
     import src.domains.mgmt.routes.repos as repos_mod
@@ -227,10 +228,11 @@ def test_set_repo_bot_token_updates_username():
 
     fake_user = {"id": 1, "username": "tester", "auth_type": "session_token"}
 
+    
     _fake_cursor = MagicMock()
     _fake_cursor.fetchone.side_effect = [
-        (1,),
-        (None,),
+        (1,),            
+        (None,),         
     ]
 
     with patch.object(repos_mod, "update_managed_repo_bot_token", return_value={"ok": True, "warning": "", "related_repos": []}) as mock_upd, \
@@ -246,9 +248,11 @@ def test_set_repo_bot_token_updates_username():
         _run(repos_mod.set_repo_bot_token(FakeBody(), fake_user))
         mock_upd.assert_called_once()
         mock_upd_username.assert_called_once()
+        
         args = mock_add.call_args[0]
-        assert args[0] == "owner_tok"
-        assert args[3] == "repo-bot-login"
+        
+        assert args[0] == "owner_tok"  
+        assert args[3] == "repo-bot-login"  
 
 def test_set_repo_bot_token_invalid_token_returns_400():
     import src.domains.mgmt.routes.repos as repos_mod
@@ -261,7 +265,7 @@ def test_set_repo_bot_token_invalid_token_returns_400():
     fake_user = {"id": 1, "username": "tester", "auth_type": "session_token"}
 
     _fake_cursor = MagicMock()
-    _fake_cursor.fetchone.return_value = (1,)
+    _fake_cursor.fetchone.return_value = (1,)  
 
     with patch("src.kernel.session_manager.db") as mock_db, \
          patch("src.kernel.session_manager.db_lock"), \
@@ -276,7 +280,7 @@ def test_set_repo_bot_token_invalid_token_returns_400():
         except HTTPException as e:
             assert e.status_code == 400
             assert e.detail.get("error_code") == "TOKEN_INVALID"
-        mock_upd.assert_not_called()
+        mock_upd.assert_not_called()  
 
 def test_set_repo_bot_token_clear_empty():
     import src.domains.mgmt.routes.repos as repos_mod
@@ -288,7 +292,7 @@ def test_set_repo_bot_token_clear_empty():
     fake_user = {"id": 1, "username": "tester", "auth_type": "session_token"}
 
     _fake_cursor = MagicMock()
-    _fake_cursor.rowcount = 1
+    _fake_cursor.rowcount = 1  
 
     with patch("src.kernel.session_manager.db") as mock_db, \
          patch("src.kernel.session_manager.db_lock"), \
@@ -298,6 +302,7 @@ def test_set_repo_bot_token_clear_empty():
         result = _run(repos_mod.set_repo_bot_token(FakeBody(), fake_user))
         assert result["message"] == "Bot Token 已清除"
         assert result["bot_username"] == ""
+        
         _sql = _fake_cursor.execute.call_args[0][0]
         assert "bot_token_status=''" in _sql
 
@@ -310,6 +315,7 @@ def test_remove_managed_repo_removes_collaborators():
 
     fake_user = {"id": 1, "username": "tester", "auth_type": "session_token"}
 
+    
     with _sdl:
         _sdb.cursor().execute("DELETE FROM managed_repos WHERE repo_key='gitcode:owner/repo'")
         _sdb.cursor().execute(
@@ -368,13 +374,15 @@ def test_fetch_repos_uses_permission_field_no_nplus1():
     with patch("src.domains.mgmt.user.repo_manager._req", side_effect=fake_req) as mock_req:
         result = fetch_repos_with_role("tok")
 
-    assert len(calls) == 2, f"应只有 2 次 GitCode 请求，实际 {len(calls)}: {calls}"
+    assert len([u for u in calls if "/user/repos" in u]) == 1
+    assert any(u.endswith("/user") for u in calls)
+    assert any("/users/me/orgs" in u for u in calls)
     assert not any("collaborators" in u for u in calls), "不应调用 collaborator API"
 
     by_name = {r["full_name"]: r["is_admin"] for r in result}
-    assert by_name["me/own-repo"] is True
-    assert by_name["org/repo-admin"] is True
-    assert by_name["org/repo-member"] is False
+    assert by_name["me/own-repo"] is True        
+    assert by_name["org/repo-admin"] is True     
+    assert by_name["org/repo-member"] is False   
 
 
 def test_fetch_repos_survives_same_name_group_across_page_boundary():
@@ -435,6 +443,7 @@ def test_fetch_repos_tops_up_when_page_fetch_falls_short():
             q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
             page, per = int(q["page"][0]), int(q["per_page"][0])
             if per == 100:
+                
                 payload = full[:100] if page == 1 else []
             else:
                 payload = full[(page - 1) * per: page * per]
@@ -514,11 +523,11 @@ def test_host_repo_global_bot_not_maintainer_falls_back_path_b():
         mock_setup = st.enter_context(patch("src.domains.mgmt.user.repo_manager.setup_webhook", return_value=2))
         mock_udb = st.enter_context(patch.object(repos_mod, "user_db"))
         r = _run(repos_mod.host_repo(FakeBody(), fake_user, provider="gitcode"))
-        assert "托管成功" in r["message"]
+        assert "托管成功" in r["message"]  
         kw = mock_udb.add_managed_repo.call_args.kwargs
-        assert kw.get("bot_gitcode_token") == ""
-        assert kw.get("webhook_secret")
-        assert mock_setup.call_args.args[0] == "user_tok"
+        assert kw.get("bot_gitcode_token") == ""  
+        assert kw.get("webhook_secret")  
+        assert mock_setup.call_args.args[0] == "user_tok"  
 
 def test_host_repo_global_bot_fail_falls_back_path_b():
     import src.domains.mgmt.routes.repos as repos_mod
@@ -541,4 +550,4 @@ def test_host_repo_global_bot_fail_falls_back_path_b():
         assert "托管成功" in r["message"]
         mock_add.assert_called_once()
         kw = mock_udb.add_managed_repo.call_args.kwargs
-        assert kw.get("host_user_id") == 1
+        assert kw.get("host_user_id") == 1  

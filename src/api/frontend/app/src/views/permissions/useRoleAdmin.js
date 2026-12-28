@@ -142,6 +142,7 @@ export function useRoleAdmin({
     const member = members.value.find((x) => String(x.user_id) === String(uid))
     if (!member) return
     const rows = memberAdditionalGrants(member, bindings.value)
+      .filter((b) => b.bundle_code !== 'personal-owner')
     for (const b of rows) {
       await call('POST', '/authz/bindings', {
         op: 'revoke', subject: `grape:${uid}`, bundle: b.bundle_code,

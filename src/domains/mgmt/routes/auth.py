@@ -21,9 +21,11 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 @router.post("/refresh")
 @audited
 def refresh_token(request: Request, response: Response):
+    
     xrw = request.headers.get("X-Requested-With", "")
     if xrw != "XMLHttpRequest":
         raise HTTPException(status_code=403, detail={"code": 403, "message": "缺少 CSRF header"})
+    
     refresh = get_refresh_token(request)
     if not refresh:
         raise HTTPException(status_code=401, detail={"code": 401, "error_code": "MISSING_REFRESH_TOKEN", "message": "缺少 refresh_token"})
@@ -31,12 +33,13 @@ def refresh_token(request: Request, response: Response):
     payload = verify_refresh_token(refresh)
     if not payload:
         raise HTTPException(status_code=401, detail={"code": 401, "error_code": "REFRESH_TOKEN_INVALID", "message": "refresh_token 过期或无效"})
-    uid = str(payload.get("sub") or "").strip()
+    uid = str(payload.get("sub") or "").strip()   
     username = payload.get("username", "")
     token_ver = int(payload.get("ver", 0))
     if not uid:
         raise HTTPException(status_code=401, detail={"code": 401, "error_code": "USER_NOT_FOUND", "message": "用户不存在"})
 
+    
     from src.api.deps import get_user_status_cached, invalidate_user_cache
     invalidate_user_cache(uid)
     db_ver, status, db_username = get_user_status_cached(uid)
@@ -44,6 +47,7 @@ def refresh_token(request: Request, response: Response):
         raise HTTPException(status_code=401, detail={"code": 401, "error_code": "SESSION_REVOKED", "message": "会话已失效"})
     if status != 1:
         invalidate_user_cache(uid)
+        
         if status == 3:
             raise HTTPException(status_code=401, detail={"code": 401, "error_code": "ACCOUNT_DEACTIVATING", "message": "该账号正在注销中，暂时无法登录"})
         raise HTTPException(status_code=401, detail={"code": 401, "error_code": "ACCOUNT_DEACTIVATED", "message": "该账号已被停用，请联系管理员"})
@@ -62,16 +66,19 @@ def refresh_token(request: Request, response: Response):
 
 def _pat_platforms(user_id) -> "list[str] | None":
     try:
-        from src.domains.mgmt.user.db import get_credential
+        from src.domains.mgmt.user import db as _user_db
         from src.domains.platform.public import supported_platforms
 
         out = []
         for p in supported_platforms():
-            cfg = get_credential(str(user_id), str(p), kind="pat")
+            try:
+                cfg = _user_db.get_credential(str(user_id), str(p), kind="pat", read_only=True)
+            except TypeError:
+                cfg = _user_db.get_credential(str(user_id), str(p), kind="pat")
             if cfg and (cfg.get("token") or cfg.get("api_token")):
                 out.append(str(p))
         return out
-    except Exception as e:
+    except Exception as e:  
         log.warning(f"pat platform scan skipped: {e}")
         return None
 
@@ -111,10 +118,14 @@ def _prune_dangling_links(user_id: str, active: "list[str]", pats: "list[str] | 
                     user_id, _identity is not None, pats is not None)
         return list(active or [])
     sources = set(_identity) | {str(p) for p in (pats or [])}
+    
+    
     try:
         from src.domains.mgmt.auth.grape_account_db import list_platform_links
 
-        sources |= {str(i.get("provider") or "") for i in list_platform_links(str(user_id), strict=True)
+        
+        
+        sources |= {str(i.get("provider") or "") for i in list_platform_links(str(user_id), strict=True, read_only=True)
                     if str(i.get("source") or "") == "pat"}
     except Exception as e:
         log.warning(f"_prune_dangling_links: source scan skipped (no prune this round): {e}")
@@ -126,6 +137,7 @@ def _prune_dangling_links(user_id: str, active: "list[str]", pats: "list[str] | 
         from src.domains.platform.public import on_pat_deleted
 
         for p in dangling:
+            
             on_pat_deleted(str(user_id), p)
         log.info(f"repo platform links pruned (no source left): user={user_id} providers={dangling}")
     except Exception as e:
@@ -147,23 +159,32 @@ def _repo_platform_links(user_id: str) -> "dict | None":
         with Session(get_engine()) as s:
             rows = list(UserRepoPlatformLinkRepo.list_by_user(s, str(user_id)))
         active = sorted({str(r.repo_provider) for r in rows if not r.revoked_at})
+        
+        
+        
+        
         _usable: set = set()
         _broken: dict = {}
         try:
             from src.domains.mgmt.auth.grape_account_db import list_platform_links
 
-            for _i in list_platform_links(str(user_id)):
+            for _i in list_platform_links(str(user_id), read_only=True):
                 _p = str(_i.get("provider") or "")
                 if not _p:
                     continue
                 if _i.get("token_usable", True):
                     _usable.add(_p)
                 elif _i.get("credential_error") or _i.get("source") == "pat":
+                    
                     _broken[_p] = str(_i.get("credential_error") or "credential_unusable")
         except Exception as e:
             log.warning(f"_repo_platform_links: usability scan skipped: {e}")
-            _usable = set(active)
+            _usable = set(active)   
+        
         pats = _pat_platforms(user_id)
+        
+        
+        
         active = _prune_dangling_links(user_id, active, pats)
         merged = _merge_pat_platforms(active, pats)
         if len(merged) > len(active):
@@ -180,9 +201,13 @@ def _repo_platform_links(user_id: str) -> "dict | None":
                 _hint = f"{_first} 登录授权已过期，请重新授权"
             out["needs_reauth"] = _needs_reauth
             out["hint"] = _hint
+        
         _broken_out = {p: r for p, r in _broken.items() if p in merged}
         if _broken_out:
             out["credential_error"] = _broken_out
+        
+        
+        
         if _broken:
             out["credential_broken"] = sorted(_broken)
         return out
@@ -217,20 +242,27 @@ def _email_deliverable(email: str | None) -> bool:
 
 @router.get("/profile", operation_id="auth_profile", summary="Get current user profile", description="Returns the current user profile. Supports JWT session, user API Key (grape_) or session token (tk_).")
 def get_profile(user: dict = Depends(require_no_session_token)):
+    from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_username_read as get_grape_account_by_username
     acc = get_grape_account_by_username(user["username"]) or {}
-    managed_repos_raw = user_db.get_managed_repos(user["id"])
+    managed_repos_raw = user_db.get_managed_repos(user["id"], include_secrets=False)
     managed = [{"key": r["full_name"], "full_name": r["full_name"], "is_admin": r["is_admin"]}
                for r in managed_repos_raw[:10]]
 
+    
     from src.domains.mgmt.auth.grape_account_db import get_user_identities, has_password
     identities = get_user_identities(user["id"])
     bindings = [ident["provider"] for ident in identities]
+    
+    
     gitcode_bound = "gitcode" in bindings
     github_bound = "github" in bindings
+    
+    
     repo_platform_links = _links_payload(str(user["id"]))
-    repo_platform_links.pop("user_id", None)
+    repo_platform_links.pop("user_id", None)  
 
     return {
+        
         "id": str(user["id"]),
         "username": user["username"],
         "nickname": acc.get("nickname", "") or user["username"],
@@ -243,7 +275,9 @@ def get_profile(user: dict = Depends(require_no_session_token)):
         "gitcode_bound": gitcode_bound,
         "github_bound": github_bound,
         "email_verified": acc.get("email_verified", 0),
+        
         "email_deliverable": _email_deliverable(acc.get("email")),
+        
         "created_by_oauth": int(acc.get("created_by_oauth") or 0),
     }
 
@@ -253,12 +287,14 @@ def get_profile(user: dict = Depends(require_no_session_token)):
             description="Returns whether the current user is self-registered and whether they already hit the beta whitelist (login_whitelist / signup_whitelist).")
 def get_beta_eligibility(user: dict = Depends(require_no_session_token)):
     from src.domains.mgmt.auth.signup_policy import BETA_APPLY_URL, check_beta_eligibility
+    from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_username_read
     try:
-        acc = get_grape_account_by_username(user["username"], strict=True)
+        acc = get_grape_account_by_username_read(user["username"], strict=True)
     except Exception as e:
         log.warning(f"get_beta_eligibility account read failed: {type(e).__name__}")
         return {"is_self_registered": False, "whitelisted": True, "apply_url": BETA_APPLY_URL}
     if acc is None:
+        
         log.warning("get_beta_eligibility account not found for authenticated user")
         return {"is_self_registered": False, "whitelisted": True, "apply_url": BETA_APPLY_URL}
     try:
@@ -266,14 +302,16 @@ def get_beta_eligibility(user: dict = Depends(require_no_session_token)):
         identities = get_user_identities(user["id"], strict=True)
     except Exception as e:
         log.warning(f"get_beta_eligibility identities read failed: {type(e).__name__}")
-        identities = None
+        identities = None  
     return check_beta_eligibility(acc, identities)
 
 
 @router.post("/logout", operation_id="auth_logout", summary="Logout (revoke all tokens)", description="Logs out: increments token_version to revoke all tokens and clears the refresh cookie.")
 @audited
 def logout(user: dict = Depends(require_no_session_token), response: Response = None):
+    
     grape_inc(user["id"])
+    
     from src.api.deps import invalidate_user_cache
     invalidate_user_cache(user["id"])
     if response:

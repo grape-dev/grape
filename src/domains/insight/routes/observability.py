@@ -1,10 +1,11 @@
 from src.kernel.audit.decorators import audited
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 
 from pydantic import BaseModel
 
-from src.api.deps import check_repo_access, require_admin, require_org_member
+from src.api.deps import (check_repo_access, get_user_or_none,
+                          require_admin as _require_admin, require_org_member)
 
 from src.domains.runtime import public as _rt_auth
 _require_credential = _rt_auth.require_credential
@@ -16,6 +17,14 @@ from src.kernel.db_lock_metrics import LockAcquireTimeout
 from src.domains.insight.observability.overview import DEFAULT_RANGE, RANGE_SPECS, RepoNotVisible, build_overview
 
 router = APIRouter(prefix="/api/obs", tags=["observability"])
+
+def require_admin(
+    request: Request = None,
+    authorization: str = Header(None),
+    _contract_visibility: dict | None = Depends(get_user_or_none),
+) -> dict:
+    return _require_admin(request=request, authorization=authorization)
+
 
 @router.get(
     "/overview",

@@ -3,11 +3,13 @@ import hashlib
 import threading
 from collections import OrderedDict
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 
 from src.kernel.host_identity import engine_host
 
-from src.api.deps import check_repo_access, require_admin, require_no_session_token, require_org_member
+from src.api.deps import (check_repo_access, get_user_or_none,
+                          require_admin as _require_admin,
+                          require_no_session_token, require_org_member)
 
 from src.kernel.time_utils import normalize_event_time, db_now_str
 from src.domains.insight.observability.engine_probe import get_probe_results
@@ -19,6 +21,14 @@ from src.domains.mgmt import public as _mgmt_dash
 from src.kernel.subgroup_routing import add_subgroup_routes
 
 _LOCAL_HOSTNAME_CACHE = {"v": None}
+
+def require_admin(
+    request: Request = None,
+    authorization: str = Header(None),
+    _contract_visibility: dict | None = Depends(get_user_or_none),
+) -> dict:
+    return _require_admin(request=request, authorization=authorization)
+
 
 
 def _parse_role_tags(raw: str) -> list:
@@ -1900,11 +1910,15 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
     except Exception:
         pass
 
-    from src.domains.mgmt.public import repo_url as _repo_page_url
+    from src.domains.mgmt.repo_web_urls import (
+        issue_path_segment as _issue_path_segment,
+        repo_url as _repo_page_url,
+    )
 
     return {
         "repo": _actual_repo_key,
         "web_url": _repo_page_url(_actual_repo_key),
+        "web_issue_segment": _issue_path_segment(_actual_repo_key),
         "role": role,
         "dev_scene": dev_scene,
         "advanced_options": advanced_options,

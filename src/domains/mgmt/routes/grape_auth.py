@@ -46,7 +46,9 @@ from src.domains.mgmt.auth.grape_account_db import (
     update_external_identity_tokens,
     _sync_um_platform_col,
     update_last_login_at,
+    
     get_unbound_identity, restore_external_identity,
+    
     save_binding_ticket, validate_binding_ticket, consume_binding_ticket,
     transfer_external_identity,
     transfer_external_identity_in_tx, transfer_business_data,
@@ -184,6 +186,7 @@ def _clear_user_repos_cache(user_id: str, purge: bool = False):
         from src.domains.mgmt.user import db as _user_db
         if purge:
             _user_db.clear_user_repos(user_id)
+            
             _user_db.clear_user_repo_favorites(user_id)
         else:
             _user_db.invalidate_user_repos(user_id)
@@ -203,7 +206,7 @@ def _issue_jwt(user_id: str, username: str, token_version: int,
 class RegisterSendCodeBody(BaseModel):
     username: str
     email: str
-    password: str = ""
+    password: str = ""  
 
 class RegisterVerifyBody(BaseModel):
     username: str
@@ -231,7 +234,7 @@ class ChangePasswordBody(BaseModel):
     new_password: str
 
 class SetPasswordSendCodeBody(BaseModel):
-    pass
+    pass  
 
 class SetPasswordBody(BaseModel):
     code: str
@@ -243,6 +246,7 @@ class ChangeEmailSendCodeBody(BaseModel):
 class ChangeEmailBody(BaseModel):
     new_email: str
     code: str
+    
     password: str = ""
     old_email_code: str = ""
 
@@ -285,11 +289,11 @@ def _email_deliverable(account: dict | None) -> bool:
 class DeleteAccountBody(BaseModel):
     password: str = ""
     code: str = ""
-    oauth_state: str = ""
-    force: bool = False
+    oauth_state: str = ""  
+    force: bool = False  
 
 class DeleteAccountSendCodeBody(BaseModel):
-    pass
+    pass  
 
 class UnlockSendCodeBody(BaseModel):
     identifier: str
@@ -322,27 +326,37 @@ def register_send_code(body: RegisterSendCodeBody, request: Request):
     email = body.email.lower().strip()
     ip = _get_client_ip(request)
 
+    
     from src.domains.mgmt.auth.email_service import is_email_configured, is_production_env
     if not is_email_configured():
         if is_production_env():
+            
+            
             raise _email_not_configured("register")
         return {"error_code": "EMAIL_NOT_CONFIGURED",
                 "message": "Email service not configured, please register with username and password directly"}
 
+    
     username_err = _validate_username(body.username)
     if username_err:
         raise HTTPException(status_code=400, detail={"code": 400, "error_code": "USERNAME_INVALID", "message": username_err})
 
+    
     if is_username_taken(body.username):
         raise HTTPException(status_code=400, detail={"code": 400, "error_code": "USERNAME_TAKEN", "message": "用户名已被占用"})
 
+    
     from src.domains.mgmt.auth.identity_email import ProviderEmailPolicy
     if not ProviderEmailPolicy.is_valid(email):
         raise HTTPException(status_code=400, detail={"code": 400, "error_code": "EMAIL_INVALID", "message": "邮箱格式不正确"})
 
+    
     if not signup_policy.check_signup_allowed(email):
         raise HTTPException(status_code=403, detail={"code": 403, "error_code": "EMAIL_NOT_ALLOWED", "message": "该邮箱不在允许注册范围内"})
 
+    
+    
+    
     already_registered = is_email_registered(email)
 
     if not already_registered:
@@ -350,9 +364,11 @@ def register_send_code(body: RegisterSendCodeBody, request: Request):
         if not result["ok"]:
             _raise_send_code_failure(result, "register")
     else:
+        
         rl_result = auth_verification.check_rate_limit(email, "register", ip)
         if not rl_result["ok"]:
             raise HTTPException(status_code=429, detail=_rate_limit_detail(rl_result))
+        
         try:
             from src.domains.mgmt.auth.email_service import get_email_service
             _svc = get_email_service()
@@ -373,11 +389,15 @@ def register_verify(body: RegisterVerifyBody, request: Request, response: Respon
     email = body.email.lower().strip()
     ip = _get_client_ip(request)
 
+    
     from src.domains.mgmt.auth.email_service import is_email_configured, is_production_env
     email_configured = is_email_configured()
+    
+    
     if not email_configured and is_production_env():
         raise HTTPException(status_code=503, detail={"code": 503, "error_code": "EMAIL_NOT_CONFIGURED", "message": "Email service not configured, please contact administrator"})
 
+    
     username_err = _validate_username(body.username)
     if username_err:
         raise HTTPException(status_code=400, detail={"code": 400, "error_code": "USERNAME_INVALID", "message": username_err})
@@ -387,28 +407,35 @@ def register_verify(body: RegisterVerifyBody, request: Request, response: Respon
     if pwd_err:
         raise HTTPException(status_code=400, detail={"code": 400, "error_code": "PASSWORD_WEAK", "message": pwd_err})
 
+    
     if email_configured:
         result = auth_verification.verify_code(email, "register", body.code)
         if not result["ok"]:
             raise HTTPException(status_code=400, detail={"code": 400, "error_code": "CODE_INVALID", "message": result["message"]})
 
+    
     account = create_grape_account(body.username, email, body.password,
                                    email_verified=email_configured)
     if not isinstance(account, dict):
+        
         if account == "email_conflict" or is_email_registered(email):
             raise HTTPException(status_code=409, detail={"code": 409, "error_code": "EMAIL_ALREADY_REGISTERED", "message": "该邮箱已注册，请直接登录或重置密码"})
         if account == "username_conflict" or is_username_taken(body.username):
             raise HTTPException(status_code=409, detail={"code": 409, "error_code": "USERNAME_TAKEN", "message": "用户名已被占用"})
         raise HTTPException(status_code=500, detail={"code": 500, "error_code": "ACCOUNT_CREATE_FAILED", "message": "创建账号失败"})
 
+    
     _ensure_personal_org(account["id"], body.username, _get_request_lang(request, body.lang))
 
+    
     token_version = get_token_version(account["id"])
     access, refresh = _issue_jwt(account["id"], account["username"], token_version)
     _set_refresh_cookie(response, refresh)
 
+    
     update_last_login_at(account["id"])
 
+    
     auth_audit.log_audit("register", user_id=account["id"], ip=ip,
                          detail={"source": "email", "email": email})
 
@@ -425,8 +452,10 @@ def login(body: LoginBody, request: Request, response: Response):
     identifier = (body.identifier or body.username).strip().lower()
     ip = _get_client_ip(request)
 
+    
     throttle = login_throttle.check_throttle(identifier, ip)
     if not throttle["allowed"]:
+        
         if throttle.get("locked") or throttle.get("ip_locked"):
             try:
                 auth_audit.log_audit("account_locked",
@@ -434,11 +463,12 @@ def login(body: LoginBody, request: Request, response: Response):
                                      detail={"type": "ip_locked" if throttle.get("ip_locked") else "account_locked",
                                              "identifier": auth_audit.mask_identifier(identifier)})
             except Exception:
-                pass
+                pass  
         if throttle.get("captcha"):
             raise HTTPException(status_code=429, detail={"code": 429, "error_code": throttle.get("error_code", ""), "message": throttle["message"], "captcha": True, **({"email_configured": throttle["email_configured"]} if "email_configured" in throttle else {})})
         raise HTTPException(status_code=429, detail={"code": 429, "error_code": throttle.get("error_code", ""), "message": throttle["message"], **({"email_configured": throttle["email_configured"]} if "email_configured" in throttle else {})})
 
+    
     account = verify_grape_account(identifier, body.password)
 
     if not account:
@@ -447,26 +477,38 @@ def login(body: LoginBody, request: Request, response: Response):
                              detail={"identifier": auth_audit.mask_identifier(identifier)})
         raise HTTPException(status_code=401, detail={"code": 401, "error_code": "CREDENTIAL_INCORRECT", "message": "账号或密码不正确，请重新输入"})
 
+    
     if account.get("status", 1) != 1:
         auth_audit.log_audit("login_failed", ip=ip,
                              detail={"identifier": auth_audit.mask_identifier(identifier),
                                      "reason": "account_disabled"})
+        
         if account.get("status") == 3:
             raise HTTPException(status_code=403, detail={"code": 403, "error_code": "ACCOUNT_DEACTIVATING", "message": "该账号正在注销中，暂时无法登录"})
         raise HTTPException(status_code=403, detail={"code": 403, "error_code": "ACCOUNT_DEACTIVATED", "message": "该账号已被停用，请联系管理员"})
 
+    
     login_throttle.clear_failures(identifier, ip)
 
+    
     _ensure_personal_org(account["id"], account["username"], _get_request_lang(request, body.lang))
 
+    
     token_version = account.get("token_version", 0)
     access, refresh = _issue_jwt(account["id"], account["username"], token_version)
     _set_refresh_cookie(response, refresh)
 
+    
     update_last_login_at(account["id"])
 
+    
     auth_audit.log_audit("login_success", user_id=account["id"], ip=ip,
                          detail={"method": "password"})
+    try:
+        from src.domains.authz.vcs_role_sync import enqueue_user_candidates
+        enqueue_user_candidates(str(account["id"]), trigger="login")
+    except Exception as _e:
+        log.warning(f"login vcs role backfill enqueue skipped: {_e}")
 
     return {
         "token": access,
@@ -488,17 +530,21 @@ def forgot_password_send_code(body: ForgotPasswordSendCodeBody, request: Request
     email = body.email.lower().strip()
     ip = _get_client_ip(request)
 
+    
     account = get_grape_account_by_email(email) if email and "@" in email else None
 
+    
     if account:
         result = auth_verification.send_code(email, "reset_password", ip)
         if not result["ok"]:
             _raise_send_code_failure(result, "reset_password")
     else:
+        
         rl_result = auth_verification.check_rate_limit(email, "reset_password", ip)
         if not rl_result["ok"]:
             raise HTTPException(status_code=429, detail=_rate_limit_detail(rl_result))
 
+    
     return {"message": "验证码已发送"}
 
 @router.post("/forgot-password/reset")
@@ -508,24 +554,30 @@ def forgot_password_reset(body: ForgotPasswordResetBody, request: Request):
     email = body.email.lower().strip()
     ip = _get_client_ip(request)
 
+    
     result = auth_verification.verify_code(email, "reset_password", body.code)
     if not result["ok"]:
         raise HTTPException(status_code=400, detail={"code": 400, "error_code": "CODE_INVALID", "message": result["message"]})
 
+    
     account = get_grape_account_by_email(email)
     if not account:
         raise HTTPException(status_code=400, detail={"code": 400, "error_code": "ACCOUNT_NOT_FOUND", "message": "账号不存在"})
 
+    
     pwd_err = auth_password.check_password_strength(body.new_password, account["username"], email)
     if pwd_err:
         raise HTTPException(status_code=400, detail={"code": 400, "error_code": "PASSWORD_WEAK", "message": pwd_err})
 
+    
     update_password(account["id"], body.new_password)
+    
     increment_token_version(account["id"])
     invalidate_user_cache(account["id"])
 
     auth_audit.log_audit("password_reset", user_id=account["id"], ip=ip)
 
+    
     if account.get("status", 1) == 0:
         return {"message": "密码重置成功。账号当前已被禁用，请联系管理员恢复后登录"}
     if account.get("status", 1) == 3:
@@ -539,26 +591,34 @@ def change_password(body: ChangePasswordBody, user: dict = Depends(require_jwt_o
     """修改密码（需登录态）。"""
     ip = _get_client_ip(request) if request else ""
 
+    
     account = get_grape_account_by_id(user["id"])
     if not account or not auth_password.verify_password(body.current_password, account["password_hash"]):
+        
+        
+        
         raise HTTPException(status_code=400,
                             detail={"code": 400, "error_code": "PASSWORD_INVALID", "message": "当前密码错误"})
 
+    
     if body.new_password == body.current_password:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "新密码不可与当前密码相同"})
     pwd_err = auth_password.check_password_strength(body.new_password, account["username"], account.get("email", ""))
     if pwd_err:
         raise HTTPException(status_code=400, detail={"code": 400, "message": pwd_err})
 
+    
     update_password(user["id"], body.new_password)
     increment_token_version(user["id"])
     invalidate_user_cache(user["id"])
 
+    
     token_version = get_token_version(user["id"])
     access, refresh = _issue_jwt(user["id"], user["username"], token_version)
 
     auth_audit.log_audit("password_change", user_id=user["id"], ip=ip)
 
+    
     if response:
         _set_refresh_cookie(response, refresh)
 
@@ -582,6 +642,8 @@ def set_password_send_code(user: dict = Depends(require_jwt_only), request: Requ
         raise HTTPException(status_code=400, detail={"code": 400, "message": "已设置密码，请使用修改密码"})
 
     if not _email_deliverable(account):
+        
+        
         raise HTTPException(status_code=400, detail={"code": 400, "error_code": "EMAIL_UNBOUND", "message": "请先绑定邮箱"})
 
     result = auth_verification.send_code(account["email"], "set_password", ip)
@@ -601,25 +663,36 @@ def set_password(body: SetPasswordBody, user: dict = Depends(require_jwt_only),
     if not account:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "账号不存在"})
 
+    
+    
     if has_password(user["id"]):
         raise HTTPException(status_code=400, detail={"code": 400, "message": "密码已设置，如需修改请使用修改密码功能"})
 
     if not _email_deliverable(account):
+        
         raise HTTPException(status_code=400, detail={"code": 400, "error_code": "EMAIL_UNBOUND", "message": "请先绑定邮箱"})
 
+    
     result = auth_verification.verify_code(account["email"], "set_password", body.code)
     if not result["ok"]:
         raise HTTPException(status_code=400, detail={"code": 400, "message": result["message"]})
 
+    
     pwd_err = auth_password.check_password_strength(body.new_password, account["username"], account["email"])
     if pwd_err:
         raise HTTPException(status_code=400, detail={"code": 400, "message": pwd_err})
 
+    
     db_set_password(user["id"], body.new_password)
 
+    
+    
+    
+    
     from src.api.deps import invalidate_user_cache
     invalidate_user_cache(user["id"])
 
+    
     token_version = get_token_version(user["id"])
     access, refresh = _issue_jwt(user["id"], user["username"], token_version)
     if response:
@@ -639,6 +712,7 @@ def change_email_send_code(body: ChangeEmailSendCodeBody, user: dict = Depends(r
         raise _email_not_configured("change_email")
 
     ip = _get_client_ip(request) if request else ""
+    
     from src.domains.mgmt.auth.email_change import (
         EmailChangeError, EmailChangeRequest, EmailChangeService,
     )
@@ -657,6 +731,7 @@ def change_email(body: ChangeEmailBody, user: dict = Depends(require_jwt_only),
                  request: Request = None):
     """邮箱变更（或首次设置邮箱）。"""
     ip = _get_client_ip(request) if request else ""
+    
     from src.domains.mgmt.auth.email_change import (
         EmailChangeCommand, EmailChangeError, EmailChangeService,
     )
@@ -689,6 +764,8 @@ def delete_account_send_code(user: dict = Depends(require_jwt_only), request: Re
         raise HTTPException(status_code=404, detail={"code": 404, "message": "账号不存在"})
 
     if not _email_deliverable(account):
+        
+        
         raise HTTPException(status_code=400, detail={"code": 400, "error_code": "EMAIL_UNBOUND", "message": "请先绑定邮箱"})
 
     result = auth_verification.send_code(account["email"], "delete_account", ip)
@@ -717,6 +794,7 @@ def delete_account_via_oauth(provider: str, popup: bool = False, prompt: str = "
         raise HTTPException(status_code=400, detail={"code": 400, "message": f"不支持的平台: {provider}"})
 
 
+    
     from src.domains.mgmt.auth.grape_account_db import get_user_identities
     identities = get_user_identities(user["id"])
     bound_providers = {ident["provider"] for ident in identities}
@@ -729,6 +807,7 @@ def delete_account_via_oauth(provider: str, popup: bool = False, prompt: str = "
     extra_state = {"delete_account_user_id": user["id"]}
     if popup:
         extra_state["popup"] = True
+    
     result = build_auth_url(provider, state, redirect_uri,
                            extra_state_data=extra_state,
                            prompt=prompt)
@@ -748,6 +827,7 @@ def delete_account(body: DeleteAccountBody, user: dict = Depends(require_jwt_onl
     if not account:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "账号不存在"})
 
+    
     from src.domains.mgmt.admin import db as admin_db
     admin = admin_db.get_admin_by_username(account["username"])
     if admin:
@@ -756,7 +836,10 @@ def delete_account(body: DeleteAccountBody, user: dict = Depends(require_jwt_onl
             "message": "该账号是管理员，请先转移管理员权限后再注销",
         })
 
+    
     has_password = bool(account["password_hash"])
+    
+    
     has_email = _email_deliverable(account)
     if body.password:
         if not has_password or not auth_password.verify_password(body.password, account["password_hash"]):
@@ -766,17 +849,22 @@ def delete_account(body: DeleteAccountBody, user: dict = Depends(require_jwt_onl
         if not result["ok"]:
             raise HTTPException(status_code=400, detail={"code": 400, "message": "验证码错误"})
     elif body.oauth_state:
+        
         from src.domains.mgmt.user import db as user_db
+        
         state_data = user_db.validate_oauth_state(body.oauth_state, "")
         if state_data is None:
             raise HTTPException(status_code=400, detail={"code": 400, "message": "OAuth 授权会话已过期，请重新操作"})
         if str(state_data.get("delete_account_user_id") or "") != str(user["id"] or ""):
             raise HTTPException(status_code=400, detail={"code": 400, "message": "OAuth 授权用户不匹配"})
+        
     else:
+        
         if not has_password and not has_email:
             from src.domains.mgmt.auth.grape_account_db import get_user_identities
             identities = get_user_identities(user["id"])
             if identities:
+                
                 providers = list({ident["provider"] for ident in identities})
                 raise HTTPException(status_code=400, detail={
                     "code": 400,
@@ -792,21 +880,26 @@ def delete_account(body: DeleteAccountBody, user: dict = Depends(require_jwt_onl
         else:
             raise HTTPException(status_code=400, detail={"code": 400, "message": "请提供密码或验证码"})
 
+    
+    
     from src.domains.mgmt.user import db as user_db
     user_repos = user_db.get_user_repos(user["id"])
     if user_repos:
         repo_keys = [r.get("repo_key") or r.get("full_name", "") for r in user_repos]
         repo_keys = [k for k in repo_keys if k]
         if repo_keys:
+            
+            
             from src.domains.runtime import public as _runtime_public
             try:
                 from src.kernel.gsb.provider import get_service as _gs
                 running_count = _gs("runtime").get_inflight_task_count(repo_keys)
-            except Exception as _ge:
+            except Exception as _ge:  
                 from src.kernel.config import log as _lg
                 _lg.debug(f"grape_auth: provider inflight count failed, fallback: {_ge}")
                 running_count = _runtime_public.inflight_task_count_any(repo_keys)
             if running_count > 0:
+                
                 if not body.force:
                     raise HTTPException(status_code=409, detail={
                         "code": 409,
@@ -815,10 +908,11 @@ def delete_account(body: DeleteAccountBody, user: dict = Depends(require_jwt_onl
                         "need_force": True,
                     })
 
+    
     from src.domains.mgmt.user.org_db import list_user_orgs, get_org_members
     for org in list_user_orgs(user["id"]):
         if org.get("is_personal"):
-            continue
+            continue  
         if org.get("my_role") == "owner":
             members = get_org_members(org["id"])
             owners = [m for m in members if m.get("role") == "owner"]
@@ -828,10 +922,16 @@ def delete_account(body: DeleteAccountBody, user: dict = Depends(require_jwt_onl
                     "message": f"您是组织「{org.get('name', '')}」的唯一管理员，请先转移管理员权限后再注销",
                 })
 
+    
     AccountDeactivationCascade.soft_delete(user["id"])
     invalidate_user_cache(user["id"])
 
+    
+    
     _clear_user_repos_cache(user["id"], purge=True)
+    
+    
+    
     from src.kernel.session_manager import db as _sm_db, db_lock as _sm_dl
     with _sm_dl:
         _c = _sm_db.cursor()
@@ -850,16 +950,22 @@ def unlock_send_code(body: UnlockSendCodeBody, request: Request):
     """发送账号解锁验证码。"""
     ip = _get_client_ip(request)
 
+    
     from src.domains.mgmt.auth.email_service import is_email_configured
     if not is_email_configured():
         raise _email_not_configured("unlock_account")
 
+    
+    
     account = get_grape_account_by_identifier(body.identifier)
     if not account or not _email_deliverable(account):
+        
         rl_key = body.identifier.strip().lower() if body.identifier else ""
         rl_result = auth_verification.check_rate_limit(rl_key, "unlock_account", ip)
         if not rl_result["ok"]:
             raise HTTPException(status_code=429, detail=_rate_limit_detail(rl_result))
+        
+        
         return {"message": "验证码已发送",
                 "hint": "若长时间未收到，请先绑定或更新账号邮箱"}
 
@@ -883,6 +989,7 @@ def unlock(body: UnlockBody, request: Request):
     if not result["ok"]:
         raise HTTPException(status_code=400, detail={"code": 400, "message": result["message"]})
 
+    
     login_throttle.clear_failures(body.identifier, ip)
 
     auth_audit.log_audit("account_unlocked", user_id=account["id"], ip=ip,
@@ -929,6 +1036,12 @@ def unbind_provider(provider: str, confirm: bool = False, user: dict = Depends(r
     """解绑第三方平台。"""
     ip = _get_client_ip(request) if request else ""
 
+    
+    
+    
+    
+    
+    
     try:
         from src.domains.mgmt.auth.providers import list_providers as _list_channels
         from src.domains.runtime.public import list_vcs_platforms
@@ -941,6 +1054,9 @@ def unbind_provider(provider: str, confirm: bool = False, user: dict = Depends(r
     if (not _re.fullmatch(r"[a-z0-9_]+", provider or "")) or (provider not in _allowed):
         raise HTTPException(status_code=400, detail={"code": 400, "message": f"不支持的平台: {provider}"})
 
+    
+    
+    
     if not confirm:
         from src.kernel.session_manager import db as _sm_db, db_lock as _sm_dl
         affected_warehouses = []
@@ -956,6 +1072,7 @@ def unbind_provider(provider: str, confirm: bool = False, user: dict = Depends(r
             )
             rows = _c.fetchall()
             affected_warehouses = [r[0] if isinstance(r, tuple) else r["repo_key"] for r in rows]
+            
             try:
                 _c.execute(
                     "SELECT repo_key FROM managed_repos "
@@ -965,6 +1082,7 @@ def unbind_provider(provider: str, confirm: bool = False, user: dict = Depends(r
                 path_b_rows = _c.fetchall()
                 path_b_warehouses = [r[0] if isinstance(r, tuple) else r["repo_key"] for r in path_b_rows]
             except Exception as e:
+                
                 log.warning(f"unbind path-B warehouse query failed (user={user['id']}, provider={provider}): {e}")
                 path_b_warehouses = []
         if affected_warehouses or path_b_warehouses:
@@ -977,6 +1095,7 @@ def unbind_provider(provider: str, confirm: bool = False, user: dict = Depends(r
                 "need_confirm": True,
             })
 
+    
     from src.domains.mgmt.auth.auth_guards import LoginMethodPolicy
 
     if LoginMethodPolicy.would_lock_out(user["id"]):
@@ -986,12 +1105,17 @@ def unbind_provider(provider: str, confirm: bool = False, user: dict = Depends(r
             "need_set_password": True,
         })
 
+    
+    
     if not UnbindGuard.remove(user["id"], provider):
         raise UnbindGuard.rejection(user["id"])
 
+    
     from src.domains.mgmt.auth.grape_account_db import clear_placeholder_email
     clear_placeholder_email(user["id"], provider)
 
+    
+    
     from src.kernel.repo_key import um_column_for_provider
     _um_col = um_column_for_provider(provider)
     from src.kernel.session_manager import db as _sm_db, db_lock as _sm_dl
@@ -1001,6 +1125,7 @@ def unbind_provider(provider: str, confirm: bool = False, user: dict = Depends(r
             _c.execute(f"UPDATE unified_user_mapping SET {_um_col}='' WHERE user_id=?", (user["id"],))
             _sm_db.commit()
 
+    
     affected_count = 0
     try:
         with _sm_dl:
@@ -1015,16 +1140,23 @@ def unbind_provider(provider: str, confirm: bool = False, user: dict = Depends(r
             row = _c2.fetchone()
             affected_count = row[0] if row else 0
     except Exception as e:
+        
         log.warning(f"unbind affected-count query failed (user={user['id']}, provider={provider}): {e}")
         affected_count = -1
 
+    
+    
+    
     from src.domains.mgmt.auth.grape_account_db import revoke_provider_credentials
     try:
         revoke_provider_credentials(user["id"], provider)
     except Exception as _e:
         log.warning(f"unbind: revoke credentials failed (user={user['id']}, "
-                    f"provider={provider}): {_e}")
+                    f"provider={provider}): {_e}")  
 
+    
+    
+    
     user_repos_cleanup_failed = False
     try:
         with _sm_dl:
@@ -1040,6 +1172,7 @@ def unbind_provider(provider: str, confirm: bool = False, user: dict = Depends(r
     auth_audit.log_audit("unbind", user_id=user["id"], ip=ip,
                          detail={"provider": provider})
 
+    
     remaining_identities = get_user_identities(user["id"])
     remaining_bindings = [ident["provider"] for ident in remaining_identities]
 
@@ -1070,20 +1203,28 @@ def beta_apply_verified_identities(user: dict = Depends(require_no_session_token
         for i in (identities or [])
         if i.get("provider") and i.get("external_login")
     ]
+    
+    
+    
+    
     return {"identities": items}
 
 @router.get("/me", operation_id="grape_auth_me")
 def get_me(user: dict = Depends(require_no_session_token)):
     """获取当前 Grape 账号信息（含绑定状态、是否有密码、token 是否过期）。"""
-    account = get_grape_account_by_id(user["id"])
+    from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id_read
+    account = get_grape_account_by_id_read(user["id"])
     if not account:
+        
         raise HTTPException(status_code=404, detail={"code": 404, "message": "账号不存在"})
 
     identities = get_user_identities(user["id"])
     bindings = [ident["provider"] for ident in identities]
+    
     expired_providers = []
     try:
         from src.domains.mgmt.auth.grape_account_db import is_identity_expired
+        
         for _p in dict.fromkeys(bindings):
             if is_identity_expired(user["id"], _p):
                 expired_providers.append({
@@ -1095,19 +1236,24 @@ def get_me(user: dict = Depends(require_no_session_token)):
     except Exception:
         pass
 
+    
+    
+    
     beta_apply_email_status = None
     try:
         from src.domains.mgmt.auth.beta_apply_email import (
             get_beta_apply_email_status as _get_beta_apply_email_status,
         )
 
+        
         beta_apply_email_status = _get_beta_apply_email_status(user["id"], identities=identities)
-    except Exception as _beta_err:
+    except Exception as _beta_err:  
         log.debug(f"beta_apply_email status unavailable (user={user['id']}): {_beta_err}")
 
     return {
         "username": account["username"],
         "email": account["email"],
+        
         "email_deliverable": _email_deliverable(account),
         "nickname": account["nickname"],
         "avatar_url": account["avatar_url"],
@@ -1119,6 +1265,8 @@ def get_me(user: dict = Depends(require_no_session_token)):
     }
 
 class UpdateProfileBody(BaseModel):
+    
+    
     nickname: "str | None" = None
     avatar_url: "str | None" = None
 
@@ -1225,6 +1373,7 @@ def _bind_whitelist_allows(provider: str, external_id: str, external_login: str,
         from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
         from src.domains.mgmt.auth.signup_policy import is_beta_whitelisted_user
         account = get_grape_account_by_id(binding_user_id)
+        
         if account and is_beta_whitelisted_user(account):
             log.info(f"OAuth bind whitelist: beta eligibility allowed "
                      f"(provider={provider}, user={binding_user_id})")
@@ -1245,6 +1394,7 @@ def _build_redirect_url(request: Request, path: str = "/", params: dict | None =
     from src.domains.mgmt.auth.providers import _get_trusted_host
     from src.domains.mgmt.auth.email_service import is_production_env
 
+    
     base = ""
     try:
         from src.domains.mgmt.user.db import get_browser_callback_url
@@ -1255,6 +1405,7 @@ def _build_redirect_url(request: Request, path: str = "/", params: dict | None =
         base = ""
 
     if base:
+        
         scheme = "https" if is_production_env() else ("https" if request.headers.get("X-Forwarded-Proto") == "https" else "http")
         lang = request.cookies.get("grapeLang", "zh")
         prefix = f"/{lang}" if lang != "zh" else ""
@@ -1267,6 +1418,7 @@ def _build_redirect_url(request: Request, path: str = "/", params: dict | None =
         frag = f"#{hash_frag}" if hash_frag else ""
         return f"{base.rstrip('/')}{_app_base()}{prefix}{real_path}{qs}{frag}"
     else:
+        
         if is_production_env():
             scheme = "https"
         else:
@@ -1320,7 +1472,15 @@ def _bind_error_redirect(request: Request, message: str, popup: bool = False):
     url = _build_redirect_url(request, "/", {"bind_error": message}, hash_frag="account", popup=popup)
     return RedirectResponse(url=url, status_code=302)
 
+
+
 _WL_PROVIDER_KEY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+
+
+
+
+
+
 
 import secrets as _prefill_secrets
 import time as _prefill_time
@@ -1344,6 +1504,7 @@ def _consume_beta_prefill_ticket(ticket: str) -> "tuple[str, str] | None":
         return None
     return _hit[1], _hit[2]
 
+
 _USERNAME_RESERVED = {"admin", "root", "system", "default", "api", "auth", "grape"}
 
 def _generate_username(base: str, provider: str = "") -> str:
@@ -1359,6 +1520,7 @@ def _generate_username(base: str, provider: str = "") -> str:
     """
     import re
     name = re.sub(r'[^a-zA-Z0-9_]', '', base or "")[:32]
+    
     if not name and base:
         import hashlib as _hl
         short_hash = _hl.md5(base.encode()).hexdigest()[:8]
@@ -1412,6 +1574,7 @@ def _oauth_associate_redirect(request: Request, provider: str, external_id: str,
     import hashlib as _h, os as _os, time as _t
     state = _h.sha256(_os.urandom(32)).hexdigest()
     from src.domains.mgmt.user import db as user_db
+    
     from src.domains.mgmt.auth.credential_crypto import encrypt as _encrypt
     user_db.save_oauth_state(state, provider, {
         "external_id": external_id,
@@ -1420,7 +1583,7 @@ def _oauth_associate_redirect(request: Request, provider: str, external_id: str,
         "external_avatar": external_avatar,
         "oauth_access_token_enc": _encrypt(oauth_token) if oauth_token else "",
         "email": email,
-        "expires": _t.time() + 600,
+        "expires": _t.time() + 600,  
     })
 
     url = _build_redirect_url(request, "/register", {
@@ -1449,6 +1612,7 @@ def oauth_login(provider: str, popup: bool = False, request: Request = None, lan
     import hashlib as _h, os as _os, secrets as _secrets
     from fastapi.responses import JSONResponse
 
+    
     ip = _get_client_ip(request) if request else ""
     if not login_throttle.check_oauth_rate_limit(ip, login_throttle.OAUTH_LOGIN_LIMIT, login_throttle.OAUTH_LOGIN_WINDOW):
         raise HTTPException(status_code=429, detail={"code": 429, "message": "请求过于频繁，请稍后再试"})
@@ -1457,6 +1621,8 @@ def oauth_login(provider: str, popup: bool = False, request: Request = None, lan
     if not cfg:
         raise HTTPException(status_code=400, detail={"code": 400, "message": f"不支持的平台: {provider}"})
 
+    
+    
     from src.domains.mgmt.auth.providers import is_channel_enabled as _ch_enabled
 
     if not _ch_enabled(provider):
@@ -1464,19 +1630,28 @@ def oauth_login(provider: str, popup: bool = False, request: Request = None, lan
             "code": 403, "error_code": "CHANNEL_DISABLED",
             "message": f"{cfg.get('name') or provider} 登录渠道已停用，请联系管理员"})
 
+    
+    
     from src.kernel.auth_sdk.channel_strategy import build_channel_strategy, ChannelAuthError
     try:
         _eng = build_channel_strategy(provider)
     except ChannelAuthError as _ce:
         raise HTTPException(status_code=400, detail={"code": 400, "message": f"渠道配置无效: {_ce}"})
 
+    
     if _eng.needs_oauth_client and not _get_client_id(provider):
         raise HTTPException(status_code=400, detail={"code": 400, "message": f"{cfg['name']} OAuth 未配置"})
 
     redirect_uri = get_redirect_uri(request, provider)
 
+    
+    
+    
     extra_state = {"login_flow": True}
     is_login_flow = True
+    
+    
+    
     _mode = (mode or "").strip().lower()
     if _mode == "verify":
         extra_state = {"verify_flow": True}
@@ -1488,28 +1663,33 @@ def oauth_login(provider: str, popup: bool = False, request: Request = None, lan
             from src.kernel.auth_sdk.jwt_utils import verify_access_token
             payload = verify_access_token(token)
             if payload:
-                uid = str(payload.get("sub") or "").strip()
+                uid = str(payload.get("sub") or "").strip()   
                 token_ver = int(payload.get("ver", 0))
                 if uid:
                     from src.api.deps import get_user_status_cached
                     db_ver, status, _ = get_user_status_cached(uid)
                     if token_ver == db_ver and status == 1:
+                        
                         extra_state = {"binding_user_id": uid}
                         is_login_flow = False
 
     if popup:
         extra_state["popup"] = True
 
+    
     if request:
         _oauth_lang = _get_request_lang(request, lang)
         extra_state["lang"] = _oauth_lang
 
+    
     nonce = ""
     if is_login_flow:
         nonce = _secrets.token_hex(32)
         extra_state["session_nonce"] = nonce
 
     state = _h.sha256(_os.urandom(32)).hexdigest()
+    
+    
     try:
         _r = _eng.initiate_auth(state, redirect_uri,
                                 {**cfg, "provider_key": provider},
@@ -1520,6 +1700,8 @@ def oauth_login(provider: str, popup: bool = False, request: Request = None, lan
     if not result["redirect_url"]:
         raise HTTPException(status_code=500, detail={"code": 500, "message": "构建授权 URL 失败"})
 
+    
+    
     resp = JSONResponse({"redirect_url": result["redirect_url"]})
     if is_login_flow:
         OAuthStateStore.add(resp, request, nonce)
@@ -1542,6 +1724,8 @@ def _handle_oauth_verify(request, provider, user_info, popup=False):
     from fastapi.responses import RedirectResponse
     from src.domains.mgmt.auth.beta_apply_verify import issue_verify_credential
 
+    
+    
     from src.kernel.config import log as _klog
     external_login = str(user_info.get("external_login") or "")
     if not external_login:
@@ -1555,6 +1739,8 @@ def _handle_oauth_verify(request, provider, user_info, popup=False):
     token = issue_verify_credential(provider, external_login)
     from src.kernel import beta_apply_metrics as ba_metrics
     ba_metrics.record_verify("issued")
+    
+    
     try:
         from src.domains.mgmt.auth import audit as auth_audit
         auth_audit.log_audit(
@@ -1562,8 +1748,21 @@ def _handle_oauth_verify(request, provider, user_info, popup=False):
             ip=request.client.host if request.client else "",
             detail={"provider": provider,
                     "login": auth_audit.mask_identifier(external_login)})
-    except Exception:
+    except Exception:  
         pass
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
     
     url = _build_redirect_url(
         request, "/static-vue/beta-apply",
@@ -1576,10 +1775,12 @@ def _handle_oauth_verify(request, provider, user_info, popup=False):
 def _handle_oauth_delete(request, provider, external_id, user_info, delete_account_user_id, popup=False):
     """注销 OAuth 认证流程（需求 14 修正）。"""
     from src.domains.mgmt.auth.grape_account_db import get_external_identity
+    
     existing = get_external_identity(provider, external_id, statuses=(1, 4))
     if not existing or str(existing["grape_user_id"] or "") != str(delete_account_user_id or ""):
         return _oauth_error_redirect(request, "delete_mismatch", popup=popup)
 
+    
     import hashlib as _hl, os as _os
     new_state = _hl.sha256(_os.urandom(32)).hexdigest()
     from src.domains.mgmt.user import db as user_db
@@ -1621,20 +1822,25 @@ def _handle_oauth_bind(request, provider, external_id, user_info, access_token, 
     )
     existing = get_external_identity(provider, external_id)
     if existing and str(existing["grape_user_id"] or "") != str(binding_user_id or ""):
+        
         conflict_user_id = existing["grape_user_id"]
         if is_placeholder_account_mergeable(conflict_user_id):
+            
             current_identities = get_user_identities(binding_user_id)
             bound_providers = {ident["provider"] for ident in current_identities}
             if provider in bound_providers:
                 return _bind_error_redirect(request, "bind_conflict", popup=popup)
 
+            
             from src.kernel.session_manager import db as _sm_db, db_lock as _sm_dl
             try:
                 with _sm_dl:
                     c = _sm_db.cursor()
+                    
                     if not unbind_placeholder_binding(c, conflict_user_id, provider):
                         _sm_db.rollback()
                         return _bind_error_redirect(request, "bind_failed", popup=popup)
+                    
                     if not restore_binding_in_tx(
                         c, old_user_id=conflict_user_id,
                         new_user_id=binding_user_id, provider=provider,
@@ -1648,10 +1854,12 @@ def _handle_oauth_bind(request, provider, external_id, user_info, access_token, 
                     ):
                         _sm_db.rollback()
                         return _bind_error_redirect(request, "bind_failed", popup=popup)
+                    
                     if not mark_account_merged(c, conflict_user_id):
                         _sm_db.rollback()
                         return _bind_error_redirect(request, "bind_failed", popup=popup)
                     _sm_db.commit()
+                
                 auth_audit.log_audit("placeholder_merge", user_id=binding_user_id,
                                      ip=_get_client_ip(request),
                                      detail={"provider": provider, "external_id": external_id,
@@ -1662,7 +1870,7 @@ def _handle_oauth_bind(request, provider, external_id, user_info, access_token, 
                                      ip=_get_client_ip(request),
                                      detail={"provider": provider, "external_id": external_id})
                 _clear_user_repos_cache(binding_user_id)
-                _hook_platform_link(binding_user_id, provider)
+                _hook_platform_link(binding_user_id, provider)  
                 from fastapi.responses import RedirectResponse
                 url = _build_redirect_url(request, "/", {"bind_success": provider}, hash_frag="repos", popup=popup)
                 return RedirectResponse(url=url, status_code=302)
@@ -1674,8 +1882,10 @@ def _handle_oauth_bind(request, provider, external_id, user_info, access_token, 
                 log.warning(f"_handle_oauth_bind merge transaction failed: {e}")
                 return _bind_error_redirect(request, "bind_failed", popup=popup)
         else:
+            
             conflict_account = get_grape_account_by_id(conflict_user_id)
             if conflict_account and conflict_account.get("email_is_placeholder") and conflict_account.get("created_by_oauth"):
+                
                 _ticket = save_binding_ticket(
                     initiating_user_id=binding_user_id,
                     provider=provider,
@@ -1699,10 +1909,15 @@ def _handle_oauth_bind(request, provider, external_id, user_info, access_token, 
                     return RedirectResponse(url=url, status_code=302)
                 return _bind_error_redirect(request, "bind_failed", popup=popup)
             else:
+                
                 return _bind_error_redirect(request, "bind_conflict", popup=popup)
 
+    
     existing_any = get_external_identity_any_status(provider, external_id)
     if existing_any and existing_any["status"] in (0, 4) and str(existing_any["grape_user_id"] or "") != str(binding_user_id or ""):
+        
+        
+        
         _ticket = save_binding_ticket(
             initiating_user_id=binding_user_id,
             provider=provider,
@@ -1713,6 +1928,8 @@ def _handle_oauth_bind(request, provider, external_id, user_info, access_token, 
             original_user_id=existing_any["grape_user_id"],
         )
         if _ticket:
+            
+            
             from fastapi.responses import RedirectResponse
             if popup:
                 url = _build_redirect_url(request, "/", {
@@ -1740,13 +1957,14 @@ def _handle_oauth_bind(request, provider, external_id, user_info, access_token, 
     if not bind_ok:
         return _bind_error_redirect(request, "bind_failed", popup=popup)
 
+    
     _sync_um_platform_col(binding_user_id, provider, user_info.get("external_login", ""))
 
     auth_audit.log_audit("bind", user_id=binding_user_id,
                          ip=_get_client_ip(request),
                          detail={"provider": provider, "external_id": external_id})
     _clear_user_repos_cache(binding_user_id)
-    _hook_platform_link(binding_user_id, provider)
+    _hook_platform_link(binding_user_id, provider)  
 
     from fastapi.responses import RedirectResponse
     url = _build_redirect_url(request, "/", {"bind_success": provider}, hash_frag="repos", popup=popup)
@@ -1774,26 +1992,31 @@ def _sync_beta_apply_email_safe(user_id, provider: str, external_login: str,
         if result:
             log.info(f"beta_apply_email sync: user={user_id} provider={provider} "
                      f"action={result.get('action')} reason={result.get('reason', '')}")
-    except Exception as e:
+    except Exception as e:  
         log.warning(f"beta_apply_email sync skipped (user={user_id}, provider={provider}): {e}")
 
 
 def _handle_oauth_login(request, provider, external_id, user_info, access_token, refresh_token, popup=False, state_data=None, expires_in=0):
     """登录流程——已绑定直接登录 / 未绑定自动创建或跳关联页。"""
     from src.domains.mgmt.auth.grape_account_db import get_external_identity
+    
+    
     binding = get_external_identity(provider, external_id, statuses=(1, 4))
 
     if binding:
+        
         grape_user_id = binding["grape_user_id"]
         account = get_grape_account_by_id(grape_user_id)
         if not account:
             return _oauth_error_redirect(request, "account_not_found", popup=popup)
         if account.get("status", 1) != 1:
+            
             return _oauth_error_redirect(
                 request, AccountDeactivationCascade.oauth_error_code(int(account.get("status") or 0)),
                 popup=popup)
 
         from src.domains.mgmt.auth.grape_account_db import update_external_identity_tokens
+        
         _token_updated = update_external_identity_tokens(grape_user_id, provider,
                                         access_token=access_token,
                                         refresh_token=refresh_token,
@@ -1803,6 +2026,7 @@ def _handle_oauth_login(request, provider, external_id, user_info, access_token,
         if not _token_updated:
             log.warning(f"OAuth login: token refresh failed for user={grape_user_id}, provider={provider}")
 
+        
         _oauth_new_login = (user_info.get("external_login") or "").strip()
         _oauth_old_login = (binding.get("external_login") or "").strip()
         if _oauth_new_login and _oauth_new_login != _oauth_old_login:
@@ -1811,10 +2035,12 @@ def _handle_oauth_login(request, provider, external_id, user_info, access_token,
                                                      _oauth_new_login, _oauth_old_login)
             if _renamed:
                 log.info(f"OAuth login: external_login synced {_oauth_old_login} -> {_oauth_new_login} for user={grape_user_id}")
+                
                 _fresh_account = get_grape_account_by_id(grape_user_id)
                 if _fresh_account:
                     account = _fresh_account
 
+        
         from src.domains.mgmt.auth.grape_account_db import sync_nickname_on_login
         if sync_nickname_on_login(grape_user_id, provider, user_info.get("external_name", "")):
             log.info(f"OAuth login: nickname synced for user={grape_user_id}")
@@ -1848,9 +2074,12 @@ def _handle_oauth_login(request, provider, external_id, user_info, access_token,
                                     user_info.get("email", ""))
         return resp
 
+    
     unbound = get_unbound_identity(provider, external_id)
     _via_tombstone = False
     if not unbound:
+        
+        
         from src.domains.mgmt.auth.grape_account_db import find_identity_by_tombstone
         _tomb = find_identity_by_tombstone(provider, external_id)
         if _tomb:
@@ -1863,6 +2092,7 @@ def _handle_oauth_login(request, provider, external_id, user_info, access_token,
             }
             _via_tombstone = True
     if unbound:
+        
         original_user_id = unbound["grape_user_id"]
         original_account = get_grape_account_by_id(original_user_id)
         if not original_account:
@@ -1871,9 +2101,11 @@ def _handle_oauth_login(request, provider, external_id, user_info, access_token,
             if original_account.get("status") == 0:
                 return _oauth_error_redirect(request, "original_account_disabled", popup=popup)
             if original_account.get("status") == 3:
+                
                 return _oauth_error_redirect(request, "original_account_deactivating", popup=popup)
             return _oauth_error_redirect(request, "original_account_deleted", popup=popup)
 
+        
         if _via_tombstone:
             from src.domains.mgmt.auth.grape_account_db import restore_tombstoned_identity
             restored = restore_tombstoned_identity(
@@ -1899,6 +2131,7 @@ def _handle_oauth_login(request, provider, external_id, user_info, access_token,
         if not restored:
             return _oauth_error_redirect(request, "rebind_failed", popup=popup)
 
+        
         _oauth_new_login = (user_info.get("external_login") or "").strip()
         _oauth_old_login = (unbound.get("external_login") or "").strip()
         if _oauth_new_login and _oauth_new_login != _oauth_old_login:
@@ -1911,6 +2144,7 @@ def _handle_oauth_login(request, provider, external_id, user_info, access_token,
                 if _fresh_account:
                     original_account = _fresh_account
 
+        
         from src.domains.mgmt.auth.grape_account_db import sync_nickname_on_login
         if sync_nickname_on_login(original_user_id, provider, user_info.get("external_name", "")):
             log.info(f"OAuth rebind: nickname synced for user={original_user_id}")
@@ -1953,14 +2187,25 @@ def _handle_oauth_login(request, provider, external_id, user_info, access_token,
         log.info(f"OAuth rebind: user {original_account['id']} ({original_account['username']}) restored via {provider}")
         return resp
 
+    
     external_login = user_info.get("external_login", "")
     if not _check_whitelist(provider, external_login):
+        
+        
+        
         _wl_code = "WHITELIST:" + provider if _WL_PROVIDER_KEY_RE.match(provider or "") else "WHITELIST"
+        
+        
         if _WL_PROVIDER_KEY_RE.match(provider or ""):
             _wl_code += ":" + _issue_beta_prefill_ticket(provider, external_login)
         return _oauth_error_redirect(request, _wl_code, popup=popup)
 
     oauth_email = user_info.get("email", "")
+    
+    
+    
+    
+    
     if oauth_email and is_email_registered(oauth_email):
         if user_info.get("email_verified"):
             return _oauth_associate_redirect(
@@ -1975,13 +2220,20 @@ def _handle_oauth_login(request, provider, external_id, user_info, access_token,
             f"provider={provider}")
         return _oauth_error_redirect(request, "email_conflict", popup=popup)
 
+    
+    
+    
     _name_for_uname = user_info.get("external_name", "") or ""
     if _name_for_uname and (not external_login or len(external_login) > 24):
         username = _generate_username(_name_for_uname, provider)
     else:
         username = _generate_username(external_login, provider)
     oauth_email_verified = user_info.get("email_verified", False)
+    
+    
+    
 
+    
     if not _oauth_auto_create_allowed(
         provider, external_login, oauth_email, bool(oauth_email_verified)
     ):
@@ -1996,6 +2248,7 @@ def _handle_oauth_login(request, provider, external_id, user_info, access_token,
         provider=provider,
     )
     if not isinstance(account, dict):
+        
         if account == "email_conflict":
             return _oauth_error_redirect(request, "email_conflict", popup=popup)
         if account == "username_conflict":
@@ -2003,6 +2256,10 @@ def _handle_oauth_login(request, provider, external_id, user_info, access_token,
         log.warning(f"OAuth auto-create failed: username={username}, provider={provider}")
         return _oauth_error_redirect(request, "create_failed", popup=popup)
 
+    
+    
+    
+    
     _readback_account = get_grape_account_by_id(account["id"])
     if not _readback_account:
         log.error(f"OAuth auto-create READBACK FAILED: account {account['id']} ({username}) not persisted for provider={provider}; returning failure")
@@ -2025,12 +2282,14 @@ def _handle_oauth_login(request, provider, external_id, user_info, access_token,
         AccountDeactivationCascade.rollback_signup(account["id"])
         return _oauth_error_redirect(request, "bind_failed", popup=popup)
 
+    
     _readback_binding = get_external_identity(provider, external_id)
     if not _readback_binding:
         log.error(f"OAuth auto-create READBACK FAILED: binding for user {account['id']} ({username}) not persisted for provider={provider}; rolling back and returning failure")
         AccountDeactivationCascade.rollback_signup(account["id"])
         return _oauth_error_redirect(request, "bind_failed", popup=popup)
 
+    
     _sync_um_platform_col(account["id"], provider, external_login)
     _clear_user_repos_cache(account["id"])
     _oauth_lang = (state_data or {}).get("lang", "") if isinstance(state_data, dict) else ""
@@ -2065,7 +2324,7 @@ def _hook_platform_link(user_id, provider: str) -> None:
         from src.domains.platform.public import on_oauth_login
 
         on_oauth_login(str(user_id), str(provider))
-    except Exception as e:
+    except Exception as e:  
         log.warning(f"platform-link hook (oauth login) skipped: {e}")
 
 
@@ -2091,9 +2350,10 @@ def oauth_callback(request: Request, provider: str, code: str = "", state: str =
         request, state, provider, error=error)
     if err_resp is not None:
         return err_resp
-    if state_data is None:
+    if state_data is None:          
         return _oauth_error_redirect(request, "state_invalid", popup=popup)
 
+    
     if ChannelGate.is_disabled(provider):
         log.warning(f"oauth_callback: channel disabled, reject (provider={provider})")
         return _oauth_error_redirect(request, "channel_disabled", popup=popup)
@@ -2106,14 +2366,17 @@ def oauth_callback(request: Request, provider: str, code: str = "", state: str =
 
     binding_user_id = state_data.get("binding_user_id")
     delete_account_user_id = state_data.get("delete_account_user_id")
-    verify_flow = bool(state_data.get("verify_flow"))
+    verify_flow = bool(state_data.get("verify_flow"))   
 
     from src.domains.mgmt.auth.providers import exchange_token, get_user_info, get_redirect_uri
+    
     redirect_uri = state_data.get("redirect_uri", "")
     if not redirect_uri:
+        
         redirect_uri = get_redirect_uri(request, provider)
     pkce_verifier = state_data.get("pkce_verifier", "")
 
+    
     token_data, token_err = exchange_token(provider, code, redirect_uri, pkce_verifier)
     if not token_data:
         err_fn = _bind_error_redirect if binding_user_id else _oauth_error_redirect
@@ -2134,6 +2397,9 @@ def oauth_callback(request: Request, provider: str, code: str = "", state: str =
 
     user_info = get_user_info(provider, access_token)
     if not user_info:
+        
+        
+        
         _channel_type = ""
         try:
             from src.domains.mgmt.auth.providers import get_provider as _gp
@@ -2178,6 +2444,10 @@ def oauth_callback(request: Request, provider: str, code: str = "", state: str =
             OAuthStateStore.consume(resp, request, state_data.get("session_nonce", ""))
         return resp
 
+    
+    
+    
+    
     if verify_flow:
         return _handle_oauth_verify(request, provider, user_info, popup=popup)
     if delete_account_user_id:
@@ -2185,6 +2455,7 @@ def oauth_callback(request: Request, provider: str, code: str = "", state: str =
     if binding_user_id:
         return _handle_oauth_bind(request, provider, external_id, user_info, access_token, refresh_token, binding_user_id, popup=popup, expires_in=expires_in)
 
+    
     login_resp = _handle_oauth_login(request, provider, external_id, user_info, access_token, refresh_token, popup=popup, state_data=state_data, expires_in=expires_in)
     if is_login_flow and hasattr(login_resp, "delete_cookie"):
         OAuthStateStore.consume(login_resp, request, state_data.get("session_nonce", ""))
@@ -2211,14 +2482,17 @@ def exchange_token(body: ExchangeCodeBody, request: Request, response: Response)
     if not data:
         raise HTTPException(status_code=401, detail={"code": 401, "message": "exchange_code_invalid"})
 
+    
     account = get_grape_account_by_id(data["user_id"])
     if not account or account.get("status", 1) != 1:
         raise HTTPException(status_code=401, detail={"code": 401, "message": "账号不存在或已被禁用"})
 
+    
     current_ver = account.get("token_version", 0)
     if data["token_version"] != current_ver:
         raise HTTPException(status_code=401, detail={"code": 401, "message": "会话已失效"})
 
+    
     jwt_access, jwt_refresh = _issue_jwt(
         account["id"], account["username"], current_ver,
         login_provider=data["provider"],
@@ -2253,6 +2527,8 @@ def oauth_associate_send_code(provider: str, body: OAuthAssociateSendCodeBody, r
     if not email or "@" not in email:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "邮箱格式不正确"})
 
+    
+    
     account = get_grape_account_by_email(email) if email else None
     if account:
         result = auth_verification.send_code(email, "oauth_associate", ip)
@@ -2268,9 +2544,9 @@ def oauth_associate_send_code(provider: str, body: OAuthAssociateSendCodeBody, r
 class OAuthAssociateBody(BaseModel):
     """OAuth 关联已有 Grape 账号。支持密码或邮箱验证码验证。"""
     state: str
-    identifier: str = ""
-    password: str = ""
-    code: str = ""
+    identifier: str = ""       
+    password: str = ""         
+    code: str = ""             
 
 @router.post("/login/{provider}/associate")
 @audited
@@ -2284,12 +2560,16 @@ def oauth_associate(provider: str, body: OAuthAssociateBody, request: Request, r
     验证通过 → 写入 external_identities → 登录。
     """
 
+    
+    
     ip = _get_client_ip(request)
     identifier = (body.identifier or "").strip().lower()
     LoginThrottlePolicy.check_or_raise(identifier, ip)
 
+    
     ChannelGate.raise_if_disabled(provider)
 
+    
     state_data = OAuthStateStore.peek(body.state, provider)
     if state_data is None:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "关联会话已过期，请重新登录"})
@@ -2298,7 +2578,9 @@ def oauth_associate(provider: str, body: OAuthAssociateBody, request: Request, r
     if _t.time() > state_data.get("expires", 0):
         raise HTTPException(status_code=400, detail={"code": 400, "message": "关联会话已过期，请重新登录"})
 
+    
     if body.code:
+        
         email = (body.identifier or "").lower().strip()
         if not email or "@" not in email:
             raise HTTPException(status_code=400, detail={"code": 400, "message": "请输入邮箱"})
@@ -2306,14 +2588,17 @@ def oauth_associate(provider: str, body: OAuthAssociateBody, request: Request, r
         if not result["ok"]:
             LoginThrottlePolicy.record_failure(identifier or email, ip)
             raise HTTPException(status_code=400, detail={"code": 400, "message": result["message"]})
+        
         account = get_grape_account_by_email(email)
         if not account:
             raise HTTPException(status_code=400, detail={"code": 400, "message": "账号不存在"})
     elif body.password:
+        
         if not body.identifier:
             raise HTTPException(status_code=400, detail={"code": 400, "message": "请输入用户名或邮箱"})
         account = verify_grape_account(body.identifier, body.password)
         if not account:
+            
             LoginThrottlePolicy.record_failure(identifier, ip)
             auth_audit.log_audit("login_failed", ip=ip,
                                  detail={"identifier": auth_audit.mask_identifier(identifier),
@@ -2322,16 +2607,21 @@ def oauth_associate(provider: str, body: OAuthAssociateBody, request: Request, r
     else:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "请提供密码或验证码"})
 
+    
     if account.get("status", 1) != 1:
         raise AccountDeactivationCascade.http_error(int(account.get("status") or 0))
 
+    
+    
     external_id = state_data.get("external_id", "")
     existing = get_external_identity(provider, external_id)
     if existing and str(existing["grape_user_id"] or "") != str(account["id"] or ""):
         raise HTTPException(status_code=409, detail={"code": 409, "message": "该平台账号已被其他账号绑定"})
 
+    
     any_status = get_external_identity_any_status(provider, external_id)
     if any_status and any_status["status"] in (0, 4) and str(any_status["grape_user_id"] or "") != str(account["id"] or ""):
+        
         _ticket = save_binding_ticket(
             initiating_user_id=account["id"],
             provider=provider,
@@ -2353,9 +2643,12 @@ def oauth_associate(provider: str, body: OAuthAssociateBody, request: Request, r
             },
         )
 
+    
+    
     if OAuthStateStore.consume_state(body.state, provider) is None:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "关联会话已过期，请重新登录"})
 
+    
     _state_token, _token_ok = _get_state_access_token(state_data)
     if not _token_ok:
         raise HTTPException(status_code=500, detail={"code": 500, "message": "凭据解密失败，请重新发起绑定"})
@@ -2371,10 +2664,13 @@ def oauth_associate(provider: str, body: OAuthAssociateBody, request: Request, r
     if not associate_ok:
         raise HTTPException(status_code=500, detail={"code": 500, "message": "关联失败，请重试"})
 
+    
     _sync_um_platform_col(account["id"], provider, state_data.get("external_login", ""))
 
+    
     _clear_user_repos_cache(account["id"])
 
+    
     token_version = account.get("token_version", 0)
     access, refresh = _issue_jwt(account["id"], account["username"],
                                   token_version, login_provider=provider)
@@ -2384,6 +2680,7 @@ def oauth_associate(provider: str, body: OAuthAssociateBody, request: Request, r
                          detail={"provider": provider, "external_id": external_id, "via": "associate"})
     auth_audit.log_audit("login_success", user_id=account["id"], ip=_get_client_ip(request),
                          detail={"method": "oauth", "provider": provider, "via": "associate"})
+    
     LoginThrottlePolicy.clear(identifier, ip)
     _hook_platform_link(account["id"], provider)
 
@@ -2408,11 +2705,14 @@ def oauth_register(provider: str, body: OAuthRegisterBody, request: Request, res
     有密码（邮箱注册）或无密码（纯 OAuth 注册）。
     """
 
+    
     ChannelGate.raise_if_disabled(provider)
 
+    
     ip = _get_client_ip(request)
     LoginThrottlePolicy.enforce_ip_rate_limit(ip)
 
+    
     state_data = OAuthStateStore.peek(body.state, provider)
     if state_data is None:
         raise HTTPException(status_code=400, detail={"code": 400, "error_code": "OAUTH_STATE_EXPIRED", "message": "关联会话已过期，请重新登录"})
@@ -2421,20 +2721,28 @@ def oauth_register(provider: str, body: OAuthRegisterBody, request: Request, res
     if _t.time() > state_data.get("expires", 0):
         raise HTTPException(status_code=400, detail={"code": 400, "error_code": "OAUTH_STATE_EXPIRED", "message": "关联会话已过期，请重新登录"})
 
+    
 
+    
     username_err = _validate_username(body.username)
     if username_err:
         raise HTTPException(status_code=400, detail={"code": 400, "error_code": "USERNAME_INVALID", "message": username_err})
     if is_username_taken(body.username):
+        
         LoginThrottlePolicy.record_registration_failure(provider, ip)
         raise HTTPException(status_code=400, detail={"code": 400, "error_code": "USERNAME_TAKEN", "message": "用户名已被占用"})
 
     external_id = state_data.get("external_id", "")
     external_login = state_data.get("external_login", "")
 
+    
     if not _check_whitelist(provider, external_login):
         raise HTTPException(status_code=403, detail={"code": 403, "error_code": "OAUTH_NOT_WHITELISTED", "message": "您不在平台白名单中，无法注册"})
 
+    
+    
+    
+    
     existing = get_external_identity(provider, external_id, statuses=(1, 4))
     if existing:
         raise HTTPException(status_code=409, detail={"code": 409, "error_code": "OAUTH_ALREADY_BOUND", "message": "该平台账号已绑定其他账号"})
@@ -2443,6 +2751,7 @@ def oauth_register(provider: str, body: OAuthRegisterBody, request: Request, res
     has_pwd = bool(body.password)
 
     if has_pwd:
+        
         if not oauth_email or "@" not in oauth_email:
             raise HTTPException(status_code=400, detail={"code": 400, "error_code": "EMAIL_INVALID", "message": "邮箱格式不正确"})
         pwd_err = auth_password.check_password_strength(body.password, body.username, oauth_email)
@@ -2452,15 +2761,22 @@ def oauth_register(provider: str, body: OAuthRegisterBody, request: Request, res
             raise HTTPException(status_code=403, detail={"code": 403, "error_code": "EMAIL_NOT_ALLOWED", "message": "该邮箱不在允许注册范围内"})
         if oauth_email and is_email_registered(oauth_email):
             raise HTTPException(status_code=409, detail={"code": 409, "error_code": "EMAIL_ALREADY_REGISTERED", "message": "该邮箱已注册，请直接登录或关联账号"})
+        
         if OAuthStateStore.consume_state(body.state, provider) is None:
             raise HTTPException(status_code=400, detail={"code": 400, "error_code": "OAUTH_STATE_EXPIRED", "message": "关联会话已过期，请重新登录"})
         account = create_grape_account(body.username, oauth_email, body.password)
     else:
+        
+        
+        
+        
+        
         if oauth_email:
             if not signup_policy.check_signup_allowed(oauth_email):
                 raise HTTPException(status_code=403, detail={"code": 403, "error_code": "EMAIL_NOT_ALLOWED", "message": "该邮箱不在允许注册范围内"})
             if is_email_registered(oauth_email):
                 raise HTTPException(status_code=409, detail={"code": 409, "error_code": "EMAIL_ALREADY_REGISTERED", "message": "该邮箱已注册，请直接登录或关联账号"})
+        
         if OAuthStateStore.consume_state(body.state, provider) is None:
             raise HTTPException(status_code=400, detail={"code": 400, "error_code": "OAUTH_STATE_EXPIRED", "message": "关联会话已过期，请重新登录"})
         account = create_grape_account_oauth(
@@ -2472,6 +2788,7 @@ def oauth_register(provider: str, body: OAuthRegisterBody, request: Request, res
         )
 
     if not isinstance(account, dict):
+        
         if account == "email_conflict":
             raise HTTPException(status_code=409, detail={"code": 409, "error_code": "EMAIL_ALREADY_REGISTERED", "message": "该邮箱已注册，请直接登录或关联账号"})
         if account == "username_conflict":
@@ -2479,10 +2796,13 @@ def oauth_register(provider: str, body: OAuthRegisterBody, request: Request, res
             raise HTTPException(status_code=409, detail={"code": 409, "error_code": "USERNAME_TAKEN", "message": "用户名已被占用"})
         raise HTTPException(status_code=500, detail={"code": 500, "error_code": "ACCOUNT_CREATE_FAILED", "message": "创建账号失败"})
 
+    
+    
     _state_token, _token_ok = _get_state_access_token(state_data)
     if not _token_ok:
         AccountDeactivationCascade.rollback_signup(account["id"])
         raise HTTPException(status_code=500, detail={"code": 500, "error_code": "OAUTH_TOKEN_DECRYPT_FAILED", "message": "凭据解密失败，请重新发起"})
+    
     bind_ok = create_external_identity(
         grape_user_id=account["id"],
         provider=provider,
@@ -2498,12 +2818,16 @@ def oauth_register(provider: str, body: OAuthRegisterBody, request: Request, res
         LoginThrottlePolicy.record_registration_failure(provider, ip)
         raise HTTPException(status_code=409, detail={"code": 409, "error_code": "OAUTH_ALREADY_BOUND", "message": "该平台账号已被绑定"})
 
+    
     _sync_um_platform_col(account["id"], provider, state_data.get("external_login", ""))
 
+    
     _ensure_personal_org(account["id"], body.username, _get_request_lang(request, body.lang))
 
+    
     _clear_user_repos_cache(account["id"])
 
+    
     token_version = get_token_version(account["id"])
     access, refresh = _issue_jwt(account["id"], account["username"],
                                   token_version, login_provider=provider)
@@ -2515,6 +2839,8 @@ def oauth_register(provider: str, body: OAuthRegisterBody, request: Request, res
                          detail={"provider": provider, "external_id": external_id, "via": "oauth_register"})
     _sync_beta_apply_email_safe(account["id"], provider,
                                 state_data.get("external_login", ""),
+                                
+                                
                                 state_data.get("email", ""))
 
     return {
@@ -2526,6 +2852,7 @@ def oauth_register(provider: str, body: OAuthRegisterBody, request: Request, res
 def list_oauth_providers():
     """列出已配置的 OAuth provider（供前端动态渲染登录按钮）。"""
     from src.domains.mgmt.auth.providers import providers_catalog
+    
     from src.domains.mgmt.auth.email_service import is_email_configured
     return {"providers": providers_catalog(), "email_configured": is_email_configured()}
 
@@ -2546,6 +2873,7 @@ def get_transfer_context(user: dict = Depends(require_jwt_only)):
             "message": "无待转移的绑定信息，请重新发起绑定",
         })
     provider = ctx["provider"]
+    
     p_name = {'github': 'GitHub', 'gitcode': 'GitCode', 'gitee': 'Gitee',
               'gitlab': 'GitLab'}.get(provider, provider)
     return {
@@ -2589,6 +2917,8 @@ def transfer_bind(body: TransferBindBody, user: dict = Depends(require_jwt_only)
     """
     ip = _get_client_ip(request) if request else ""
 
+    
+    
     ticket_data = validate_binding_ticket(body.binding_ticket, user["id"], consume=False)
     if not ticket_data:
         raise HTTPException(status_code=410, detail={
@@ -2596,6 +2926,7 @@ def transfer_bind(body: TransferBindBody, user: dict = Depends(require_jwt_only)
             "message": "绑定票据无效或已过期，请重新发起绑定",
         })
 
+    
     if not body.confirm:
         raise HTTPException(status_code=400, detail={
             "code": 400,
@@ -2612,11 +2943,16 @@ def transfer_bind(body: TransferBindBody, user: dict = Depends(require_jwt_only)
             "message": "票据数据异常，缺少原账号信息",
         })
 
+    
+    
+    
     original_account = get_grape_account_by_id(original_user_id)
     is_placeholder = (original_account
                       and original_account.get("email_is_placeholder")
                       and original_account.get("created_by_oauth"))
     if not is_placeholder:
+        
+        
         from src.domains.mgmt.auth.auth_guards import LoginMethodPolicy
 
         if LoginMethodPolicy.would_lock_out(original_user_id):
@@ -2625,6 +2961,7 @@ def transfer_bind(body: TransferBindBody, user: dict = Depends(require_jwt_only)
                 "message": "原账号无其他登录方式，转移会导致账号无法访问，请联系客服",
             })
 
+    
     current_identities = get_user_identities(user["id"])
     bound_providers = {ident["provider"] for ident in current_identities}
     if provider in bound_providers:
@@ -2633,18 +2970,21 @@ def transfer_bind(body: TransferBindBody, user: dict = Depends(require_jwt_only)
             "message": f"您已绑定 {provider}，请先解绑后再转移",
         })
 
+    
     from src.domains.mgmt.auth.grape_account_db import db as _ga_db, db_lock as _ga_dl
     import time as _t
     now = _t.strftime("%Y-%m-%d %H:%M:%S")
     try:
         with _ga_dl:
             c = _ga_db.cursor()
+            
             if not transfer_business_data(original_user_id, user["id"]):
                 _ga_db.rollback()
                 raise HTTPException(status_code=500, detail={
                     "code": 500,
                     "message": "业务数据转移失败，请稍后重试",
                 })
+            
             if not transfer_external_identity_in_tx(
                 c, new_user_id=user["id"], provider=provider, external_id=external_id,
                 external_login=ticket_data.get("external_login", ""),
@@ -2660,6 +3000,7 @@ def transfer_bind(body: TransferBindBody, user: dict = Depends(require_jwt_only)
                     "code": 500,
                     "message": "绑定转移失败，请稍后重试",
                 })
+            
             if is_placeholder:
                 c.execute(
                     "UPDATE grape_accounts SET status=4, username=?, "
@@ -2668,6 +3009,9 @@ def transfer_bind(body: TransferBindBody, user: dict = Depends(require_jwt_only)
                     (f"merged_{original_user_id}", now, original_user_id),
                 )
             _ga_db.commit()
+        
+        
+        
         consume_binding_ticket(body.binding_ticket)
     except HTTPException:
         raise
@@ -2682,6 +3026,7 @@ def transfer_bind(body: TransferBindBody, user: dict = Depends(require_jwt_only)
             "message": "转移失败，请稍后重试",
         })
 
+    
     auth_audit.log_audit("transfer_bind", user_id=user["id"], ip=ip,
                          detail={
                              "provider": provider,
@@ -2689,9 +3034,11 @@ def transfer_bind(body: TransferBindBody, user: dict = Depends(require_jwt_only)
                              "original_user_id": original_user_id,
                          })
 
+    
     _clear_user_repos_cache(user["id"])
     _clear_user_repos_cache(original_user_id)
 
+    
     try:
         _hook_platform_link(user["id"], provider)
     except Exception as _hook_err:
@@ -2701,6 +3048,9 @@ def transfer_bind(body: TransferBindBody, user: dict = Depends(require_jwt_only)
              f"from user={original_user_id} to user={user['id']}, "
              f"token={'yes' if body.access_token else 'no (needs_reauth)'}")
 
+    
+    
+    
     if not str(body.access_token or "").strip():
         return {
             "message": "绑定转移成功，请再授权一次以启用仓库列表",
@@ -2738,8 +3088,15 @@ def _validate_channel_callback(request: Request, state: str, provider: str,
     """
     from src.domains.mgmt.user import db as user_db
 
+    
+    
+    
+    
+    
+    
     state_data = user_db.validate_oauth_state(state, "", consume=False)
     if state_data is None:
+        
         if error:
             return None, True, False, _oauth_error_redirect(request, "auth_failed", popup=True)
         return None, True, False, _oauth_error_redirect(request, "state_invalid", popup=True)
@@ -2754,6 +3111,8 @@ def _validate_channel_callback(request: Request, state: str, provider: str,
 
     is_login_flow = bool(state_data.get("login_flow"))
     if is_login_flow:
+        
+        
         state_nonce = state_data.get("session_nonce", "")
         if not OAuthStateStore.nonce_ok(request, state_nonce):
             log.warning("channel callback: nonce mismatch (state=%s..., cookie_slots=%d)",
@@ -2761,6 +3120,7 @@ def _validate_channel_callback(request: Request, state: str, provider: str,
             return None, popup, is_login_flow, _oauth_error_redirect(
                 request, "state_mismatch", popup=popup)
 
+    
     consumed = user_db.validate_oauth_state(state, provider, consume=True)
     if consumed is None:
         log.warning(f"channel callback: state consumed concurrently (state={state[:12]}...)")
@@ -2785,6 +3145,7 @@ def saml_callback(request: Request, provider: str,
     from src.kernel.auth_sdk.channel_strategy import build_channel_strategy, ChannelAuthError
 
     cfg = get_provider(provider) or {}
+    
     try:
         _eng = build_channel_strategy(provider)
     except ChannelAuthError as _ce:
@@ -2794,13 +3155,15 @@ def saml_callback(request: Request, provider: str,
         raise HTTPException(status_code=400, detail={
             "code": 400, "message": f"{provider} 渠道回调不是 POST binding（POST 回调仅限 SAML ACS）"})
 
+    
     state_data, popup, is_login_flow, err_resp = _validate_channel_callback(
         request, RelayState, provider)
     if err_resp is not None:
         return err_resp
-    if state_data is None:
+    if state_data is None:          
         return _oauth_error_redirect(request, "state_invalid", popup=popup)
 
+    
     if ChannelGate.is_disabled(provider):
         log.warning(f"saml_callback: channel disabled, reject (provider={provider})")
         return _oauth_error_redirect(request, "channel_disabled", popup=popup)
@@ -2818,6 +3181,7 @@ def saml_callback(request: Request, provider: str,
             OAuthStateStore.consume(resp, request, state_data.get("session_nonce", ""))
         return resp
 
+    
     user_info = {
         "external_id": claims.external_id,
         "external_login": claims.login,
