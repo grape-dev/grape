@@ -20,6 +20,7 @@ from src.domains.insight.schema_ddl import (
     _OBS_SLO_SNAPSHOTS_DDL,
     _OBS_LOG_DDL,
     _OBS_LOG_SIGNATURES_DDL,
+    _OBS_REPO_PIPELINE_SNAPSHOT_DDL,
     _OBS_WEBHOOK_REJECTS_DDL,
     _OBS_DASHBOARD_LAYOUTS_DDL,
     _OBS_RUNTIME_CREDENTIAL_REJECTS_DDL,
@@ -618,6 +619,7 @@ _NEW_TABLES.extend([
     ("obs_log", _OBS_LOG_DDL),
     ("grape_t_obs_dashboard_layouts", _OBS_DASHBOARD_LAYOUTS_DDL),
     ("grape_t_obs_log_signatures", _OBS_LOG_SIGNATURES_DDL),
+    ("grape_t_obs_repo_pipeline_snapshot", _OBS_REPO_PIPELINE_SNAPSHOT_DDL),
 ])
 
 _NEW_TABLES.extend([
@@ -12869,6 +12871,11 @@ register_migration(
     fn=_fn_resolve_ghost_firing_events_issue4890,
     post_check=_postcheck_resolve_ghost_firing_events_issue4890,
 )
+
+from src.domains.insight.migrations.obs_repo_pipeline_snapshot_table import (
+    MIGRATION as _M_OBS_REPO_PIPELINE_SNAPSHOT_TABLE,
+)
+register_migration(**_M_OBS_REPO_PIPELINE_SNAPSHOT_TABLE)
 
 from src.domains.mgmt.migrations.feedback_voice_columns import (
     add_feedback_voice_columns as _fn_feedback_voice_columns,

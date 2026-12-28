@@ -696,5 +696,48 @@
   },
   "col_health_score": "Health score",
   "health_lost": " · offline",
-  "health_failures": "{{n}} missed"
+  "health_failures": "{{n}} missed",
+  "rp": {
+    "title": "Repo pipelines",
+    "snapshot_at": "Snapshot: ",
+    "refresh": "Refresh",
+    "loading": "Loading…",
+    "error": "Failed to load repo pipelines",
+    "unavailable": "No repo pipeline snapshot available yet",
+    "table_unavailable": "This table is temporarily unavailable, refresh and try again later",
+    "empty": "No scenes configured for this repository",
+    "empty_rows": "No data",
+    "stale": "Stale / unreliable data",
+    "refreshing": "Refreshing…",
+    "total": "Total",
+    "expand": "Expand",
+    "collapse": "Collapse",
+    "count": "{{n}} rows",
+    "fold_empty_show": "{{n}} pipelines with an empty pool (click to expand)",
+    "fold_empty_hide": "Hide {{n}} empty-pool pipelines",
+    "table": {
+      "delivery": "Delivery pipelines",
+      "non_delivery": "Non-delivery pipelines",
+      "review": "PR review / guard pipelines"
+    },
+    "col": {
+      "name": "Pipeline",
+      "today_assigned": "Assigned today",
+      "open_issues": "Open issues",
+      "open_ge2d": "≥2 days",
+      "open_ge7d": "≥7 days",
+      "in_flight_pr": "In-flight PRs",
+      "today_closed": "Closed today",
+      "close_garbage": "Monthly close / junk rate",
+      "today_pr": "PRs handled today",
+      "today_reviews": "Reviews today",
+      "success_failed": "Success · failed",
+      "success_rate": "Success rate"
+    },
+    "note": {
+      "delivery": "Today is the local calendar day from 00:00 to now; in-flight PRs are deduplicated by issue; monthly metrics cover issues created in the last 30 days.",
+      "non_delivery": "Today is the local calendar day from 00:00 to now; sorted by assigned today with a total row; empty-pool pipelines are folded to the table tail.",
+      "review": "Data comes from platform events; execution events count as reviews, trigger events are excluded; cancelled is not a failure; no total row."
+    }
+  }
 }
