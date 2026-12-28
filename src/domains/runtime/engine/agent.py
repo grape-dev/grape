@@ -3711,13 +3711,13 @@ def _prepare_codearts_data_dir(tid: str, cwd: str) -> str:
     for _fname in ("global.json", "config.json"):
         _f = _os.path.join(_perm_dir, _fname)
         if not _os.path.exists(_f):
-            with open(_f, "w") as f:
+            with open(_f, "w", encoding="utf-8") as f:
                 json.dump(_CODEARTS_ALLOW_PERMS, f, indent=2)
     _sandbox_dir = _os.path.join(_cli_data, "storage", "sandbox")
     _os.makedirs(_sandbox_dir, exist_ok=True)
     _sandbox_cfg = _os.path.join(_sandbox_dir, "config.json")
     if not _os.path.exists(_sandbox_cfg):
-        with open(_sandbox_cfg, "w") as f:
+        with open(_sandbox_cfg, "w", encoding="utf-8") as f:
             f.write('{"network_policy": "allow_all"}')
     from src.domains.runtime.engine.codearts import write_trust_settings
     write_trust_settings(_cli_data, [cwd])
@@ -4482,6 +4482,92 @@ def _backfill_task_event_type(task: dict) -> bool:
     return True
 
 
+def _session_token_verify_state(token: str, task_id: str,
+                                repo_key: str, agent_type: str) -> bool | None:
+    text = str(token or "").strip()
+    if not text:
+        return False
+    if not text.startswith("tk_"):
+        return False
+    from src.kernel.auth_sdk.auth_token import inspect_session_token, session_token_matches_task
+    try:
+        state = inspect_session_token(text)
+    except Exception as exc:
+        log.warning(f"task {task_id}: session token inspection failed: {type(exc).__name__}")
+        return None
+    status = str((state or {}).get("status") or "")
+    if status == "valid":
+        return session_token_matches_task(
+            state.get("info") or {}, task_id, repo_key, agent_type)
+    if status in ("expired", "missing", "not_session_token"):
+        return False
+    log.info(f"task {task_id}: session token verification unavailable "
+             f"(status={status or 'unknown'}); keeping token")
+    return None
+
+
+def _session_token_refresh_attempts() -> int:
+    raw = str(os.environ.get("GRAPE_SESSION_TOKEN_REFRESH_ATTEMPTS", "")).strip()
+    if not raw.isdigit() or int(raw) < 1:
+        return 1
+    return int(raw)
+
+
+def _session_token_refresh_delay_seconds() -> float:
+    raw = str(os.environ.get("GRAPE_SESSION_TOKEN_REFRESH_DELAY_SECONDS", "")).strip()
+    try:
+        value = float(raw) if raw else 0.0
+    except ValueError:
+        return 0.0
+    return value if value > 0 else 0.0
+
+
+async def _refresh_session_token_before_execution(client, tid: str, task: dict, env: dict) -> bool:
+    if not isinstance(env, dict):
+        return True
+    token = str(env.get("GRAPE_SESSION_TOKEN") or "").strip()
+    if not token:
+        return True
+    state = _session_token_verify_state(
+        token, tid, str(task.get("repo_key") or ""), str(task.get("agent_type") or ""))
+    if state is not False:
+        return True
+    if not (task.get("repo_key") and task.get("agent_type")):
+        log.warning(f"task {tid}: session token refresh skipped; task lacks repo_key or agent_type")
+        return True
+    delay = _session_token_refresh_delay_seconds()
+    attempts = _session_token_refresh_attempts()
+    for attempt in range(attempts):
+        if delay > 0:
+            await asyncio.sleep(delay)
+        try:
+            fetch = getattr(client, "get_task_env_with_extra", None)
+            if fetch is not None:
+                fresh, _included, _plain = await fetch(tid)
+            else:
+                fresh = await client.get_task_env(tid)
+        except Exception as exc:
+            log.warning(f"task {tid}: session token refresh attempt {attempt + 1} failed: {type(exc).__name__}")
+            continue
+        new_token = ""
+        if isinstance(fresh, dict):
+            new_token = str(fresh.get("GRAPE_SESSION_TOKEN") or "").strip()
+        if not new_token:
+            continue
+        if _session_token_verify_state(
+                new_token, tid, str(task.get("repo_key") or ""),
+                str(task.get("agent_type") or "")) is False:
+            continue
+        env["GRAPE_SESSION_TOKEN"] = new_token
+        if isinstance(task.get("env_extra"), dict):
+            task["env_extra"]["GRAPE_SESSION_TOKEN"] = new_token
+        log.info(f"task {tid}: session token refreshed before execution")
+        return True
+    env.pop("GRAPE_SESSION_TOKEN", None)
+    log.warning(f"task {tid}: session token still invalid after refresh attempts; cleared for execution")
+    return False
+
+
 async def _execute_task_impl(client, task, engine_name: str = ""):
     import os as _os
     tid = task.get("id", "")
@@ -4633,6 +4719,10 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
         _sanitize_task_env(env)
     except Exception as e:
         log.warning(f"task {tid} python env sanitize skipped: {e}")
+    try:
+        await _refresh_session_token_before_execution(client, tid, task, env)
+    except Exception as _tk_pf_err:
+        log.warning(f"task {tid} session token preflight refresh failed: {_tk_pf_err}")
     try:
         from src.domains.runtime.engine import timeout_policy as _tp
         _policy = _tp.apply_policy_env(env, task=task)

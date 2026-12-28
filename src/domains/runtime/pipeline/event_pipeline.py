@@ -2765,8 +2765,10 @@ def emit_issue_id_env(env: dict, repo_key: str, card_id: str, source: str,
     if issue_number:
         env.pop("GRAPE_ISSUE_ID", None)
         env["GRAPE_ISSUE_ID_RESOLVE_FAILED"] = "1"
+        _task_id = str((env or {}).get("GRAPE_TASK_ID") or "").strip()
+        _task_tag = f"[task {_task_id}] " if _task_id else ""
         log.warning(f"{where or 'Issue id'}: GRAPE_ISSUE_ID resolve failed "
-                    f"(repo={repo_key or '-'} issue_number={issue_number})")
+                    f"{_task_tag}(repo={repo_key or '-'} issue_number={issue_number})")
     return False
 
 
@@ -3153,7 +3155,7 @@ def _inject_bot_agent_env(env_extra: dict, repo_key: str, agent_type: str,
                 ("git_identity_email", f"GIT_IDENTITY_EMAIL_SOURCE={_git_email_src}"),
             ):
                 agent_logs.append({
-                    "time": datetime.utcnow().isoformat(),
+                    "time": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
                     "type": _type,
                     "msg": _msg,
                 })

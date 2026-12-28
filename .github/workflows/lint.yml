@@ -1902,6 +1902,12 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_7492_session_tmpdir_anchor_probe.py
 
+      - name: "Session tmpdir event sink and write rollback regression (issues #7935, #7877)"
+        # Issue #7935 / #7877：守卫事件只进专用 sink，并发切换时编辑后的文件首行不含事件 JSON；
+        # 写回校验失败返回期望/实际 hash 诊断并完成无损回滚。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7935_session_tmpdir_write_isolation.py
+
       - name: "Session tmpdir space preflight regression (issue #7146)"
         # Issue #7146：注入 TASK_TMPDIR 前按剩余空间/占用率阈值预检、逐档复检、候选全
         # 不可用启动前 fail-fast、高占用结构化事件与 /metrics 累计量。lint.yml 是逐文件
@@ -2120,6 +2126,9 @@ jobs:
         # path has no tests/domains fallback in this workflow; register explicitly.
         run: |
           python -m pytest -q tests/domains/context/test_context_engine.py
+      - name: "Hermes session task env refresh regression (issue #8048)"
+        run: |
+          python -m pytest -q tests/runtime/test_issue_8048_hermes_session_task_env_refresh.py
 
   runtime-quarantine-baseline:
     runs-on: ubuntu-latest

@@ -3,6 +3,8 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import errno
+import hashlib
+import json
 import logging
 import os
 import stat
@@ -36,8 +38,49 @@ _XATTR_FALLBACK = frozenset(
 )
 
 
+def _sha256_hex(data: bytes | None) -> str:
+    return hashlib.sha256(data or b"").hexdigest()
+
+
+def _contains_runtime_event(data: bytes | None) -> bool:
+    if not data:
+        return False
+    for raw in data.decode("utf-8", "replace").splitlines():
+        line = raw.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            payload = json.loads(line)
+        except (ValueError, TypeError) as exc:
+            _log.debug("event scan skipped unparsable line: %s", exc)
+            continue
+        if isinstance(payload, dict) and str(payload.get("event") or "").startswith("session tmpdir "):
+            return True
+    return False
+
+
 class FileByteMismatch(RuntimeError):
     pass
+
+    def __init__(self, path: str, expected: bytes, actual: bytes | None, *,
+                 rolled_back: bool = False, rollback_error: str = "") -> None:
+        self.path = path
+        self.expected_hash = _sha256_hex(expected)
+        self.actual_hash = _sha256_hex(actual) if actual is not None else ""
+        self.expected_bytes = len(expected)
+        self.actual_bytes = len(actual or b"")
+        self.foreign_event = _contains_runtime_event(actual)
+        self.rolled_back = rolled_back
+        self.rollback_error = rollback_error
+        message = (
+            f"{path}: content hash differs: wrote {self.expected_bytes} bytes "
+            f"(sha256={self.expected_hash}), read back {self.actual_bytes} bytes "
+            f"(sha256={self.actual_hash or '<missing>'}); "
+            f"foreign_event={self.foreign_event}, rolled_back={rolled_back}"
+        )
+        if rollback_error:
+            message += f", rollback_error={rollback_error}"
+        super().__init__(message)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -217,18 +260,39 @@ def _atomic_write_bytes(path: str, data: bytes) -> None:
         raise
 
 
+def _restore_before(path: str, before: bytes | None) -> tuple[bool, str]:
+    try:
+        if before is None:
+            try:
+                os.unlink(path)
+            except FileNotFoundError as exc:
+                _log.debug("%s: rollback unlink found no file: %s", path, exc)
+            return True, ""
+        _atomic_write_bytes(path, before)
+        return True, ""
+    except OSError as exc:
+        _log.warning("%s: rollback failed: %s", path, exc)
+        return False, str(exc)
+
+
 def write_text_exact(path: str, content: str) -> WriteReceipt:
     data = encode_content(content)
     before = _read_bytes(path)
     change = classify_change(before, data)
     if change == CHANGE_IDENTICAL:
         return WriteReceipt(path=path, bytes_written=len(data), change=change)
-    _atomic_write_bytes(path, data)
+    try:
+        _atomic_write_bytes(path, data)
+    except BaseException:
+        if _read_bytes(path) != before:
+            _restore_before(path, before)
+        raise
     actual = _read_bytes(path)
     if actual != data:
+        rolled_back, rollback_error = _restore_before(path, before)
         raise FileByteMismatch(
-            f"{path}: wrote {len(data)} bytes, read back "
-            f"{len(actual or b'')} bytes")
+            path, data, actual, rolled_back=rolled_back,
+            rollback_error=rollback_error)
     return WriteReceipt(path=path, bytes_written=len(data), change=change)
 
 

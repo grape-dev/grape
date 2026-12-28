@@ -395,6 +395,14 @@ jobs:
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_8227_install_smoke_ps1.py -v
+      - name: "Create task with scene_id triggers pipeline regression (issue #8228)"
+        # Issue #8228：set_issue_scene(ensure_row=True) 在 ensure_issue_task 之前预建 issue 行，
+        # 使 _task_created=False → created 翻 False → pipeline 不触发（无 issue_opened 事件与
+        # agent_tasks 行）。修复把 scene 写入挪到 ensure_issue_task 之后；用例覆盖 created=True
+        # + 触发一次 pipeline + scene 落库，并保留预存行复用的 #6645 语义。
+        env:
+          GITCODE_API_TOKEN: test_token
+        run: python -m pytest tests/runtime/test_issue_8228_create_scene_pipeline.py -v
 
       - name: Skills repo param + auth route regression tests (issues #1790/#1786)
         # Issue #1790/#1786 移植用例（repo 参数三态校验）与 tests/api/test_auth_routes.py

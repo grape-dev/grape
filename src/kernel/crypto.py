@@ -48,7 +48,7 @@ def _get_aesgcm():
                     _st = os.stat(_crypto_path)
                     if _st.st_mode & 0o077:
                         raise PermissionError(f"crypto.json permissions too open ({oct(_st.st_mode & 0o777)}), must be 0600")
-                    with open(_crypto_path, "r") as f:
+                    with open(_crypto_path, "r", encoding="utf-8") as f:
                         _cfg = _json.load(f)
                     key_b64 = _cfg.get("encryption_key", "")
             except PermissionError:
