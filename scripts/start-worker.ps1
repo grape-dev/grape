@@ -107,7 +107,10 @@ try {
 # Issue #4758：只注入 GRAPE_AUTH_FILE 时，启动阶段归一导出 GRAPE_SESSION_TOKEN，
 # 使 grape CLI 与技能 Prerequisites 口径一致。显式 token 优先；文件不可读/为空 →
 # 明确报错并非零退出。不回显 token。
-if (-not $env:GRAPE_SESSION_TOKEN -and $env:GRAPE_AUTH_FILE) {
+# 口径：显式 token 去全部空白后为空视为未设，回退文件通道（与 Python strip / POSIX
+# `tr -d '[:space:]'` / 生成版一致）；文件不可读/为空 → 明确报错并非零退出。
+$explicitToken = if ($null -ne $env:GRAPE_SESSION_TOKEN) { $env:GRAPE_SESSION_TOKEN -replace '\s', '' } else { '' }
+if (-not $explicitToken -and $env:GRAPE_AUTH_FILE) {
     $authFile = $env:GRAPE_AUTH_FILE
     if (-not (Test-Path -LiteralPath $authFile -PathType Leaf)) {
         [Console]::Error.WriteLine("[start-worker] ERROR: GRAPE_AUTH_FILE is not readable: $authFile (export GRAPE_SESSION_TOKEN or fix the credential file)")
@@ -123,6 +126,7 @@ if (-not $env:GRAPE_SESSION_TOKEN -and $env:GRAPE_AUTH_FILE) {
     $env:GRAPE_SESSION_TOKEN = $authToken
     Remove-Variable authToken -ErrorAction SilentlyContinue
 }
+Remove-Variable explicitToken -ErrorAction SilentlyContinue
 
 # ===== daemon 模式（默认）=====
 if (-not $NoDaemon) {

@@ -17,6 +17,12 @@ worker 任务/接管链路里存在两种凭据通道：显式 ``GRAPE_SESSION_T
 
 导入过程不回显 token、不写日志、不进命令行参数；凭据文件改写与 shim 创建/清理只写
 结构化审计事件（source/task_id、路径、动作、结果），事件中不含任何 token 明文或密文。
+
+边界口径：显式 ``GRAPE_SESSION_TOKEN`` 仅含空白视为未设，回退 ``GRAPE_AUTH_FILE``。
+Python / repo POSIX ``start-worker.sh`` / generated ``start-worker.sh``（``install-worker.sh``）/
+PowerShell ``start-worker.ps1`` / shell shim 五份实现同此口径，由
+``tests/runtime/test_issue_4758_session_token_env.py`` 中的跨实现边界用例
+（``test_whitespace_only_explicit_token_falls_back_to_file_across_implementations`` 等）锁定。
 """
 from __future__ import annotations
 
@@ -92,7 +98,7 @@ _SHIM_MARKER = "# grape-session-token-shim (Issue #4758)"
 _SHIM_TEMPLATE = """{marker}
 # dsh scrubs GRAPE_SESSION_TOKEN from the parent env; re-export it from the
 # credential file before any non-interactive command runs.
-if [ -z "${{GRAPE_SESSION_TOKEN:-}}" ] && [ -n "${{GRAPE_AUTH_FILE:-}}" ] && [ -r "${{GRAPE_AUTH_FILE}}" ]; then
+if [ -z "$(printf %s "${{GRAPE_SESSION_TOKEN:-}}" | tr -d '[:space:]')" ] && [ -n "${{GRAPE_AUTH_FILE:-}}" ] && [ -r "${{GRAPE_AUTH_FILE}}" ]; then
   GRAPE_SESSION_TOKEN="$(cat "${{GRAPE_AUTH_FILE}}" 2>/dev/null | tr -d '[:space:]')"
   export GRAPE_SESSION_TOKEN
 fi

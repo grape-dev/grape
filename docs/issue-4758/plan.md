@@ -104,3 +104,13 @@
   文件、不移除 `GRAPE_AUTH_FILE`，与 `start-worker.sh` / `start-worker.ps1`「显式 token
   存在不进归一」同口径；补回归用例
   `test_boot_normalize_keeps_explicit_token_and_shared_auth_file`。
+
+## D14 gate 整改（PR #3256 QA 设备域轨，12-29）
+
+- **F1 空白显式 token 边界统一**：显式 `GRAPE_SESSION_TOKEN` 仅含空白字符视为未设，
+  回退 `GRAPE_AUTH_FILE`；文件缺失/为空时各实现统一失败。同步修 repo POSIX
+  `scripts/start-worker.sh`、`scripts/start-worker.ps1`（`-replace '\s',''` 判空）、
+  `scripts/install-worker.sh` 生成版 heredoc 与 shell shim（Python 原已 `strip()` 判空）。
+  逐实现边界用例：
+  `test_whitespace_only_explicit_token_falls_back_to_file_across_implementations`、
+  `test_whitespace_only_explicit_token_missing_or_empty_file_fails_across_implementations`。

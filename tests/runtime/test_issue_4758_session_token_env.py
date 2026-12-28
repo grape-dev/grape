@@ -197,7 +197,7 @@ def test_install_worker_generated_script_sources_env_file_once():
     heredoc = text[start:end]
     assert heredoc.count('set -a; . "$ENV_FILE"') == 1, "生成版存在二次 source runtime.env"
     assert heredoc.count('. "$ENV_FILE"') == 1
-    cred = heredoc.index('if [ -z "\\${GRAPE_SESSION_TOKEN:-}" ] && [ -n "\\${GRAPE_AUTH_FILE:-}" ]')
+    cred = heredoc.index('if [ -z "\\$_grape_explicit_tok" ] && [ -n "\\${GRAPE_AUTH_FILE:-}" ]')
     src = heredoc.index('set -a; . "$ENV_FILE"')
     assert src < cred, "唯一一次 source 必须在凭据归一之前"
     repo = open(os.path.join(ROOT, "scripts", "start-worker.sh"), encoding="utf-8").read()
@@ -719,3 +719,96 @@ def test_boot_normalize_keeps_explicit_token_and_shared_auth_file(tmp_path):
     assert env[SESSION_TOKEN_ENV] == "tk_explicit_boot"
     assert env[AUTH_FILE_ENV] == auth
     assert open(auth, encoding="utf-8").read().strip() == "tk_shared_stale"
+
+
+# ---------------------------------------------------------------------------
+# QA D14 gate：空白显式 token 边界的跨实现一致性（Python / POSIX / PowerShell / 生成版 / shim）
+# ---------------------------------------------------------------------------
+
+def _run_generated_block_with_env(tmp_path, auth, extra_env, expect):
+    home = tmp_path / "home"
+    (home / ".grape").mkdir(parents=True, exist_ok=True)
+    env = {k: v for k, v in os.environ.items()
+           if k not in (SESSION_TOKEN_ENV, AUTH_FILE_ENV, "BASH_ENV")}
+    env["HOME"] = str(home)
+    env["ENV_FILE"] = str(home / ".grape" / "runtime.env")
+    env["EXPECT"] = expect
+    env[AUTH_FILE_ENV] = auth
+    env.update(extra_env)
+    script = _generated_start_worker_block() + "\n" + _CREDENTIAL_CHECK
+    return subprocess.run(["bash", "-c", script], env=env, capture_output=True,
+                          text=True, timeout=60)
+
+
+def test_whitespace_only_explicit_token_falls_back_to_file_across_implementations(tmp_path):
+    """D14 F1：显式 token 纯空白视为未设——四实现+shim 均回退有效凭据文件导出其 token。"""
+    auth = _auth_file(tmp_path, "  tk_from_file \n")
+    whitespace_token = "  \t "
+
+    # 1) Python
+    env = {SESSION_TOKEN_ENV: whitespace_token, AUTH_FILE_ENV: auth}
+    assert normalize_session_token_env(env, strict=True) is True
+    assert env[SESSION_TOKEN_ENV] == "tk_from_file"
+
+    # 2) repo POSIX start-worker.sh
+    repo = _run_start_worker(tmp_path, {SESSION_TOKEN_ENV: whitespace_token,
+                                        AUTH_FILE_ENV: auth})
+    assert repo.returncode == 0, repo.stderr
+    assert "token=ok" in repo.stdout, repo.stdout
+    assert "file=ok" in repo.stdout, repo.stdout
+    assert "explicit=ok" not in repo.stdout, repo.stdout
+
+    # 3) install-worker.sh 生成版
+    generated = _run_generated_block_with_env(
+        tmp_path, auth, {SESSION_TOKEN_ENV: whitespace_token}, expect="tk_from_file")
+    assert generated.returncode == 0, generated.stderr
+    assert "match=ok" in generated.stdout, generated.stdout
+
+    # 4) PowerShell（源码断言 trim 语义，与 Python/POSIX/生成版同口径）
+    ps1 = open(os.path.join(ROOT, "scripts", "start-worker.ps1"), encoding="utf-8").read()
+    assert "$env:GRAPE_SESSION_TOKEN -replace '\\s', ''" in ps1
+    assert "if (-not $explicitToken -and $env:GRAPE_AUTH_FILE)" in ps1
+
+    # 5) shell shim
+    shim = ensure_auth_file_shell_shim({AUTH_FILE_ENV: auth}, str(tmp_path))
+    child_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "BASH_ENV": shim,
+        SESSION_TOKEN_ENV: whitespace_token,
+        AUTH_FILE_ENV: auth,
+    }
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c",
+         'if [ "$GRAPE_SESSION_TOKEN" = "tk_from_file" ]; then echo match=ok; else echo match=no; fi'],
+        env=child_env, capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    assert "match=ok" in proc.stdout, proc.stdout
+
+
+@pytest.mark.parametrize("kind", ["missing", "empty"])
+def test_whitespace_only_explicit_token_missing_or_empty_file_fails_across_implementations(
+        tmp_path, kind):
+    """D14 F1：空白显式 token + 缺失/空文件——各实现统一按文件通道错误失败。"""
+    auth = (str(tmp_path / "gone.tok") if kind == "missing"
+            else _auth_file(tmp_path, " \n"))
+    expect_msg = ("GRAPE_AUTH_FILE is not readable" if kind == "missing"
+                  else "GRAPE_AUTH_FILE is empty")
+    whitespace_token = " \t "
+
+    # 1) Python strict
+    env = {SESSION_TOKEN_ENV: whitespace_token, AUTH_FILE_ENV: auth}
+    with pytest.raises(SessionTokenFileError,
+                       match=("not a readable file" if kind == "missing" else "empty")):
+        normalize_session_token_env(env, strict=True)
+
+    # 2) repo POSIX start-worker.sh
+    repo = _run_start_worker(tmp_path, {SESSION_TOKEN_ENV: whitespace_token,
+                                        AUTH_FILE_ENV: auth})
+    assert repo.returncode != 0
+    assert expect_msg in repo.stderr, repo.stderr
+
+    # 3) install-worker.sh 生成版
+    generated = _run_generated_block_with_env(
+        tmp_path, auth, {SESSION_TOKEN_ENV: whitespace_token}, expect="tk_from_file")
+    assert generated.returncode != 0
+    assert expect_msg in generated.stderr, generated.stderr

@@ -26,7 +26,10 @@ fi
 # Issue #4758：任务/设备只注入 GRAPE_AUTH_FILE（tk_ 凭据文件）时，启动阶段归一导出
 # GRAPE_SESSION_TOKEN，使 grape CLI 与技能 Prerequisites 的 ${GRAPE_SESSION_TOKEN:+ok}
 # 口径一致。显式 token 优先；文件不可读/为空 → 明确报错并非零退出。不回显 token。
-if [ -z "${GRAPE_SESSION_TOKEN:-}" ] && [ -n "${GRAPE_AUTH_FILE:-}" ]; then
+# 口径：显式 token 去全部空白后为空视为未设，回退文件通道（与 Python strip /
+# PowerShell `-replace '\s',''` / 生成版一致）；文件不可读/为空 → 明确报错并非零退出。
+_grape_explicit_tok="$(printf %s "${GRAPE_SESSION_TOKEN:-}" | tr -d '[:space:]')"
+if [ -z "$_grape_explicit_tok" ] && [ -n "${GRAPE_AUTH_FILE:-}" ]; then
   if [ ! -f "$GRAPE_AUTH_FILE" ]; then
     echo "[start-worker] ERROR: GRAPE_AUTH_FILE is not readable: $GRAPE_AUTH_FILE (export GRAPE_SESSION_TOKEN or fix the credential file)" >&2
     exit 1
@@ -39,6 +42,7 @@ if [ -z "${GRAPE_SESSION_TOKEN:-}" ] && [ -n "${GRAPE_AUTH_FILE:-}" ]; then
   export GRAPE_SESSION_TOKEN="$_grape_auth_tok"
   unset _grape_auth_tok
 fi
+unset _grape_explicit_tok
 
 MAX_RESTARTS=10
 RESTART_WINDOW=3600

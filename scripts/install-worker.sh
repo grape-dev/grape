@@ -2633,7 +2633,8 @@ RESTART_DELAY=5
 if [ -f "$ENV_FILE" ]; then
   set -a; . "$ENV_FILE"; set +a
 fi
-if [ -z "\${GRAPE_SESSION_TOKEN:-}" ] && [ -n "\${GRAPE_AUTH_FILE:-}" ]; then
+_grape_explicit_tok="\$(printf %s "\${GRAPE_SESSION_TOKEN:-}" | tr -d '[:space:]')"
+if [ -z "\$_grape_explicit_tok" ] && [ -n "\${GRAPE_AUTH_FILE:-}" ]; then
   if [ ! -f "\$GRAPE_AUTH_FILE" ]; then
     echo "[start-worker] ERROR: GRAPE_AUTH_FILE is not readable: \$GRAPE_AUTH_FILE (export GRAPE_SESSION_TOKEN or fix the credential file)" >&2
     exit 1
@@ -2646,6 +2647,7 @@ if [ -z "\${GRAPE_SESSION_TOKEN:-}" ] && [ -n "\${GRAPE_AUTH_FILE:-}" ]; then
   export GRAPE_SESSION_TOKEN="\$_grape_auth_tok"
   unset _grape_auth_tok
 fi
+unset _grape_explicit_tok
 
 if [ "\$1" != "--no-daemon" ]; then
   echo \$\$ > "$INSTALL_DIR/data/worker.pid"
