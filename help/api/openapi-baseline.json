@@ -25384,9 +25384,9 @@
         "tags": [
           "issues"
         ],
-        "summary": "Agent decides review passed",
-        "description": "Agent 判定用户已通过审核，只能推进、不能终态：target 仅接受 processing|done（枚举见契约/--help），未登记值返回 400 invalid_target 且不改写状态；target=processing → pending_review→processing（继续），末节点归一 pending_review；target=done 一律 400（需求完成只能由人工 confirm-done）。响应回读 issue 表真实 status 并返回 changed(bool)；未命中附 reason（already_target/terminal/not_pending_review/agent_finalize_forbidden）。Session-only (tk_)，repo 匹配，devops agent。",
-        "operationId": "issues_review-pass",
+        "summary": "Agent registers review points without deciding review",
+        "description": "Issue #7223：非当前待审核节点 owner 的审查参与方（qa/sre/issue/coding）经会话 tk_ 只登记审核点质疑（review_points/references），merge 写入审核点快照，不改变 issue 的 stage/status/owner，也不产生 review 决策。登记成功与越权拒绝都落 events 留证并触发面向用户的飞书通知（含 Issue/PR 号、质疑摘要、登记人 agent_type）。review-pass/review-reject 的节点 owner 决策权限不变；pending-review 越权返回结构化 403（error_code=review_owner_mismatch，附 owner 与 suggested_actions）且不写任何 issue 字段。Session-only (tk_)；repo 匹配；非审查阶段或已完成/已取消的 Issue 返回 409 review_point_not_open。",
+        "operationId": "issues_review-points",
         "parameters": [
           {
             "name": "issue_id",
@@ -25448,7 +25448,7 @@
           "issues"
         ],
         "summary": "Agent decides review passed",
-        "description": "Agent 判定用户已通过审核，只能推进、不能终态：target=processing → pending_review→processing（继续），末节点归一 pending_review；target=done 一律 400（需求完成只能由人工 confirm-done）。响应回读 issue 表真实 status 并返回 changed(bool)；未命中附 reason（already_target/terminal/not_pending_review/agent_finalize_forbidden）。Session-only (tk_)，repo 匹配，devops agent。",
+        "description": "Agent 判定用户已通过审核，只能推进、不能终态：target 仅接受 processing|done（枚举见契约/--help），未登记值返回 400 invalid_target 且不改写状态；target=processing → pending_review→processing（继续），末节点归一 pending_review；target=done 一律 400（需求完成只能由人工 confirm-done）。响应回读 issue 表真实 status 并返回 changed(bool)；未命中附 reason（already_target/terminal/not_pending_review/agent_finalize_forbidden）。Session-only (tk_)，repo 匹配，devops agent。",
         "operationId": "issues_review-pass",
         "parameters": [
           {
