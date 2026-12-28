@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 552,
-  "min_endpoint_count": 496,
+  "endpoint_count": 553,
+  "min_endpoint_count": 497,
   "groups": [
     "a2a",
     "agents",
@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "sync dev-ch with origin/dev 736a22b269; align OpenAPI artifacts",
-  "source_commit": "3e481042e5"
+  "change_reason": "sync dev-ch with origin/dev 8ccd50b883; align OpenAPI artifacts",
+  "source_commit": "53875b0757"
 }
