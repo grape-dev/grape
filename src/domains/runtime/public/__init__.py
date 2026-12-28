@@ -3516,10 +3516,12 @@ _ANY_QUERIES: dict[str, str] = {
         "repo_key, im_channel_id, title, user_gitcode_token, conv_type, issue_number) "
         "VALUES (?,?,?,?,?,?,?,?,?,?)"),
     'conversations_by_user_repo': (
-        f"SELECT {_CONV_COLS_SQL} FROM chat_conversations WHERE user_id=? AND repo_key=? "
+        f"SELECT {_CONV_COLS_SQL} FROM chat_conversations "
+        "WHERE user_id=? AND repo_key=? AND deleted_at IS NULL "
         "ORDER BY updated_at DESC LIMIT ?"),
     'conversations_by_user': (
-        f"SELECT {_CONV_COLS_SQL} FROM chat_conversations WHERE user_id=? "
+        f"SELECT {_CONV_COLS_SQL} FROM chat_conversations "
+        "WHERE user_id=? AND deleted_at IS NULL "
         "ORDER BY updated_at DESC LIMIT ?"),
     'conversation_by_repo_issue_type': (
         f"SELECT {_CONV_COLS_SQL} FROM chat_conversations "
