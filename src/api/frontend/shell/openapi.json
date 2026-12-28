@@ -32594,7 +32594,7 @@
           "feedback"
         ],
         "summary": "Submit feedback",
-        "description": "Submits user feedback (FeedbackBody). Agent session token (tk_) auto-resolves task/agent/skill from the token; JWT/API Key fall back to event_seq server lookup or body repo_key. Voice feedback (origin=manual_form/conversation/client_telemetry) requires an explicit non-empty repo_key, which is authoritative for tk_ session and user requests alike, and is converted to an issue by feedback_issue_converter.",
+        "description": "Submits user feedback (FeedbackBody). Agent session token (tk_) auto-resolves task/agent/skill from the token; JWT/API Key fall back to event_seq server lookup or body repo_key. Voice feedback (origin=manual_form/conversation/client_telemetry) requires an explicit non-empty repo_key; tk_ sessions must match their bound repo and user requests must pass repo access checks. Voice feedback is converted to an issue by feedback_issue_converter.",
         "operationId": "feedback_submit",
         "requestBody": {
           "content": {
@@ -43525,6 +43525,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -43539,6 +43540,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -43553,6 +43555,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -43572,6 +43575,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -43616,6 +43620,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -43650,6 +43655,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -43680,6 +43686,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -43694,6 +43701,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -43754,6 +43762,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -43835,6 +43844,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -43849,6 +43859,7 @@
         "properties": {
           "file": {
             "type": "string",
+            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -53803,6 +53814,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "9fb74037f0",
-  "x-generated-at": "2026-12-28T07:53:03.758427+00:00"
+  "x-source-commit": "a7e6d94ac7",
+  "x-generated-at": "2026-12-28T08:51:41.459908+00:00"
 }

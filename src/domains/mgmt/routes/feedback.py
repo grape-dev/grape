@@ -12,6 +12,7 @@ from src.kernel.config import log
 from src.kernel.session_manager import db, db_lock
 from src.domains.runtime import public as _rt_public
 from src.api.auth_caps import is_worker_session
+from src.domains.mgmt.public import FEEDBACK_APP_IDS, FEEDBACK_VOICE_ORIGINS
 from src.api.feedback_status import (
     FEEDBACK_STATUS_RESOLVED,
     feedback_needs_verification,
@@ -44,8 +45,6 @@ class FeedbackBody(BaseModel):
     kind: str = ''
 
 
-FEEDBACK_APP_IDS = frozenset({"grape-dsh", "grape-kit", "grape-cli"})
-FEEDBACK_VOICE_ORIGINS = frozenset({"manual_form", "conversation", "client_telemetry"})
 FEEDBACK_VOICE_KINDS = {
     "complaint": "other",
     "wish": "suggestion",
@@ -177,7 +176,7 @@ def _feedback_voice_columns_ready() -> bool:
                 log.warning(f"feedback: 声音来源两列补列失败，降级老字段读写: {_he}")
     except Exception as _e:
         log.warning(f"feedback: 探测声音来源两列失败，降级老字段读写: {_e}")
-    _VOICE_COLUMNS_READY = ready
+    _VOICE_COLUMNS_READY = True if ready else None
     if not ready:
         log.warning("feedback: user_feedback 缺声音来源两列（迁移 202612280001 未生效？）")
     return ready
@@ -240,6 +239,33 @@ def _check_context_access(user: dict, repo_key: str) -> None:
         return
     from src.api.deps import check_repo_access
     check_repo_access({**user, "auth_type": "jwt"}, repo_key)
+
+
+def _ensure_voice_repo_access(user: dict, repo_key: str, token_repo_key: str = "") -> None:
+    if is_worker_session(user):
+        from src.kernel.repo_key import same_repo_key
+        if not token_repo_key or not same_repo_key(token_repo_key, repo_key):
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "error_code": "repo_forbidden",
+                "message": "voice 反馈 repo_key 必须与会话 token 绑定仓库一致"})
+        return
+    from src.api.deps import check_repo_access
+    check_repo_access(user, repo_key)
+
+
+def _voice_filter_clause(has_voice: bool, app_id: str, origin: str,
+                         conditions: list, params: list) -> tuple[str, str]:
+    f_app = str(app_id or "").strip().lower()
+    f_origin = str(origin or "").strip().lower()
+    if f_app:
+        conditions.append("COALESCE(app_id,'')=?" if has_voice else "1=0")
+        if has_voice:
+            params.append(f_app)
+    if f_origin:
+        conditions.append("COALESCE(origin,'')=?" if has_voice else "1=0")
+        if has_voice:
+            params.append(f_origin)
+    return f_app, f_origin
 
 
 def _resolve_skill(skill_name: str):
@@ -379,16 +405,19 @@ def _resolve_token_task_context(user: dict) -> dict:
 
 def _agent_task_feedback_count(task_id: str) -> int:
     try:
+        origins = tuple(FEEDBACK_VOICE_ORIGINS)
         voice_clause = ""
+        params: list = [task_id]
         if _feedback_voice_columns_ready():
-            voice_clause = (" AND LOWER(COALESCE(origin,'')) NOT IN "
-                            "('manual_form','conversation','client_telemetry')")
+            marks = ",".join("?" for _ in origins)
+            voice_clause = f" AND LOWER(COALESCE(origin,'')) NOT IN ({marks})"
+            params.extend(origins)
         with db_lock:
             c = db.cursor()
             c.execute(
                 "SELECT COUNT(*) FROM user_feedback WHERE source='agent' AND task_id=? "
                 "AND is_deleted=0" + voice_clause,
-                (task_id,))
+                tuple(params))
             return c.fetchone()[0]
     except Exception:
         return 0
@@ -405,7 +434,7 @@ def get_feedback_context(event_seq: int, user: dict = Depends(require_no_session
 
 
 @router.post('/feedback', operation_id="feedback_submit",
-             summary="Submit feedback", description="Submits user feedback (FeedbackBody). Agent session token (tk_) auto-resolves task/agent/skill from the token; JWT/API Key fall back to event_seq server lookup or body repo_key. Voice feedback (origin=manual_form/conversation/client_telemetry) requires an explicit non-empty repo_key, which is authoritative for tk_ session and user requests alike, and is converted to an issue by feedback_issue_converter.",
+             summary="Submit feedback", description="Submits user feedback (FeedbackBody). Agent session token (tk_) auto-resolves task/agent/skill from the token; JWT/API Key fall back to event_seq server lookup or body repo_key. Voice feedback (origin=manual_form/conversation/client_telemetry) requires an explicit non-empty repo_key; tk_ sessions must match their bound repo and user requests must pass repo access checks. Voice feedback is converted to an issue by feedback_issue_converter.",
              tags=["feedback"])
 @audited
 def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or_api_key)):
@@ -437,6 +466,8 @@ def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or
 
     if is_worker_session(user):
         token_ctx = _resolve_token_task_context(user)
+        if is_voice:
+            _ensure_voice_repo_access(user, explicit_repo_key, token_ctx["repo_key"])
         repo_key = explicit_repo_key if is_voice else token_ctx["repo_key"]
         task_id = token_ctx["task_id"] or ''
         if not is_voice and task_id and _agent_task_feedback_count(task_id) >= FEEDBACK_MAX_PER_AGENT_TASK:
@@ -464,6 +495,8 @@ def submit_feedback(body: FeedbackBody, user: dict = Depends(get_current_user_or
         skill = (ctx or {}).get("skill") or {}
         fail_summary = (ctx or {}).get("fail_summary") or ''
     else:
+        if is_voice:
+            _ensure_voice_repo_access(user, explicit_repo_key)
         event_seq_in = getattr(body, "event_seq", 0)
         ctx = _collect_feedback_context(event_seq_in, user) if event_seq_in else None
         repo_key = explicit_repo_key if is_voice else ((ctx and ctx.get("repo_key")) or (explicit_repo_key or ''))
@@ -599,16 +632,8 @@ def list_feedback(
             if source:
                 conditions.append("source=?")
                 params.append(source)
-            f_app = str(app_id or "").strip().lower()
-            f_origin = str(origin or "").strip().lower()
-            if f_app:
-                conditions.append("COALESCE(app_id,'')=?" if has_voice else "1=0")
-                if has_voice:
-                    params.append(f_app)
-            if f_origin:
-                conditions.append("COALESCE(origin,'')=?" if has_voice else "1=0")
-                if has_voice:
-                    params.append(f_origin)
+            f_app, f_origin = _voice_filter_clause(
+                has_voice, app_id, origin, conditions, params)
             f_channel = _filter_channel(channel)
             f_os = _filter_os(os_filter)
             f_version = _filter_version(plugin_version)
@@ -1045,16 +1070,7 @@ def my_feedback(
     try:
         conditions = ["user_id=?", "is_deleted=0"]
         params = [uid]
-        f_app = str(app_id or "").strip().lower()
-        f_origin = str(origin or "").strip().lower()
-        if f_app:
-            conditions.append("COALESCE(app_id,'')=?" if has_voice else "1=0")
-            if has_voice:
-                params.append(f_app)
-        if f_origin:
-            conditions.append("COALESCE(origin,'')=?" if has_voice else "1=0")
-            if has_voice:
-                params.append(f_origin)
+        _voice_filter_clause(has_voice, app_id, origin, conditions, params)
         where = " WHERE " + " AND ".join(conditions)
 
         select_cols = [
@@ -1128,16 +1144,7 @@ def _get_stats(app_id: str = '', origin: str = ''):
         has_voice = _feedback_voice_columns_ready()
         conditions = ["is_deleted=0"]
         params = []
-        f_app = str(app_id or "").strip().lower()
-        f_origin = str(origin or "").strip().lower()
-        if f_app:
-            conditions.append("COALESCE(app_id,'')=?" if has_voice else "1=0")
-            if has_voice:
-                params.append(f_app)
-        if f_origin:
-            conditions.append("COALESCE(origin,'')=?" if has_voice else "1=0")
-            if has_voice:
-                params.append(f_origin)
+        _voice_filter_clause(has_voice, app_id, origin, conditions, params)
         where = " WHERE " + " AND ".join(conditions)
         with db_lock:
             c = db.cursor()

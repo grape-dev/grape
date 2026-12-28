@@ -397,7 +397,7 @@ def convert_pending_feedback(limit: int = 20) -> dict:
     try:
         cleanup_expired_voice_data()
     except Exception as e:
-        log.debug(f"feedback→issue: voice ttl cleanup failed: {e}")
+        log.warning(f"feedback→issue: voice ttl cleanup failed: {e}", exc_info=True)
     if not _mgmt_public.feedback_issue_quota_ready():
         _schema_alert("quota ledger / user_feedback.conversion_state not ready")
         result["schema_not_ready"] = 1
@@ -606,20 +606,18 @@ VOICE_TTL_DAYS = 30
 
 def cleanup_expired_voice_data(days: int = VOICE_TTL_DAYS) -> dict:
     from datetime import datetime, timedelta, timezone
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=max(int(days), 1))).strftime(
+    keep_days = max(int(days), 1)
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=keep_days)).strftime(
         "%Y-%m-%d %H:%M:%S")
-    result = {"user_feedback": 0, "track_voice": 0}
-    try:
-        result["user_feedback"] = _mgmt_public.feedback_purge_voice_rows(cutoff)
-    except Exception as e:
-        log.warning(f"feedback→issue: voice user_feedback ttl purge failed: {e}")
-    try:
-        from src.domains.insight.track import store as _track_store
-        result["track_voice"] = _track_store.cleanup_voice(days=days)
-    except Exception as e:
-        log.warning(f"feedback→issue: track voice ttl purge failed: {e}")
-    if result["user_feedback"] or result["track_voice"]:
-        log.info(f"voice ttl cleanup: {result}")
+    purged = _mgmt_public.feedback_purge_voice_rows(cutoff)
+    result = {"user_feedback": purged}
+    if purged:
+        _mgmt_public.log_audit(
+            "feedback_voice_ttl_cleanup",
+            detail={"cutoff": cutoff, "days": keep_days,
+                    "table": "user_feedback", "domain": "mgmt",
+                    "user_feedback_rows": purged})
+        log.info(f"voice ttl cleanup: {result} cutoff={cutoff}")
     return result
 
 

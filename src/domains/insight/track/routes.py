@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from src.api.deps import get_current_user_or_api_key
 from src.kernel.config import log
 
-from . import privacy, store, token, voice
+from . import privacy, store, token
 from .validate import MAX_BODY, check_payload
 
 router = APIRouter(prefix="/api/track", tags=["track"])
@@ -99,14 +99,6 @@ def _qps_allow() -> bool:
 
 def _queue_pressure() -> float:
     q = getattr(store.writer, "q", None)
-    try:
-        return float(q.qsize()) / max(1, int(q.maxsize))
-    except Exception:
-        return 0.0
-
-
-def _voice_queue_pressure() -> float:
-    q = getattr(store.voice_writer, "q", None)
     try:
         return float(q.qsize()) / max(1, int(q.maxsize))
     except Exception:
@@ -338,7 +330,6 @@ def health():
         "anon_enabled": anon_enabled(),
         "device_token_configured": token.configured(),
         "queue_pressure": round(_queue_pressure(), 3),
-        "voice_queue_pressure": round(_voice_queue_pressure(), 3),
         "limit_keys": len(_buckets),
         "devices_today": len(_devices_daily),
         **store.stats(),

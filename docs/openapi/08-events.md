@@ -205,7 +205,7 @@ Event 行引擎字段（Issue #6537）：`runtime_id / engine_type / task_id`。
 
 > 用途：声音接入已下线，保留兼容路由；不再接收/写入声音正文，也不再作为建单来源。客户端统一改走 `POST /api/feedback`（传 `app_id` / `origin` / 必填 `repo_key`）。
 
-| 出参 | 410 `{"code": "VOICE_INGEST_RETIRED", "message": "...", "replacement": "/api/feedback"}`；不写入 `grape_t_obs_track_voice`，不建单 |
+| 出参 | 410 `{"code": "VOICE_INGEST_RETIRED", "message": "...", "replacement": "/api/feedback"}`；不写入数据库，不建单 |
 | 4xx | 401 未认证；403 `TOKEN_TYPE_NOT_ALLOWED`（会话 token 不允许）；410 `VOICE_INGEST_RETIRED`（声音接入已下线） |
 
 ## POST /api/track/device-token — 为设备换取匿名上报令牌

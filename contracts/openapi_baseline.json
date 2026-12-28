@@ -49,5 +49,5 @@
     "version"
   ],
   "change_reason": "voice unified feedback contract sync (#8142) on dev: FeedbackBody app_id/origin/kind, feedback_mine app_id/origin filters, feedback_delete voice withdrawal, track_voice retired 410 (new public path); version 2.3.1rc1 kept",
-  "source_commit": "9fb74037f0"
+  "source_commit": "a7e6d94ac7"
 }

@@ -64,7 +64,7 @@ Agent（`tk_`）提交说明：
 - 落库前对 `title`/`description` 做服务端脱敏（凭据、邮箱、手机号、证件/卡号、IP、路径等替换为脱敏占位），敏感不拒收；
 - 所有声音类反馈统一由 `feedback_issue_converter` 按 `repo_key` 建 issue（不传 `scene_id`，不因 `source=agent`/`skill_scope=official`/`feedback_kind=cli|platform` 被分流到官方技能仓）；
 - 撤回/删除复用 `DELETE /api/feedback/{fid}`：仅删平台留存数据；未建单的不再转 issue，已建单的 issue 保留不自动关，并回传 `status: "withdrawn"`、`converted`、`issue_retained`、`issue_url`/`issue_number`；
-- 30 天 TTL 仅清理声音类 `user_feedback` 行及中间 `grape_t_obs_track_voice` 表，不触碰已建 issue、Agent 反馈与普通反馈；
+- 30 天 TTL 仅清理声音类 `user_feedback` 行，不触碰已建 issue、Agent 反馈与普通反馈；
 - `/api/track/voice` 声音接入已下线：保留兼容路由返回 **410** `VOICE_INGEST_RETIRED`，不再写入或建单，客户端请改走 `POST /api/feedback`。
 
 ```bash

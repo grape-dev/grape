@@ -132,20 +132,6 @@ CREATE TABLE IF NOT EXISTS grape_t_obs_track_audit (
 )
 """
 
-_OBS_TRACK_VOICE_DDL_MYSQL = """
-CREATE TABLE IF NOT EXISTS grape_t_obs_track_voice (
-    id          VARCHAR(36) PRIMARY KEY COMMENT '主键，应用侧生成的 UUID4，禁自增',
-    app_id      VARCHAR(32) NOT NULL DEFAULT '' COMMENT '应用标识：grape-kit / grape-cli',
-    kind        VARCHAR(32) NOT NULL DEFAULT '' COMMENT '声音类型：complaint / wish / error_report',
-    text        TEXT DEFAULT '' COMMENT '服务端脱敏后的声音正文，原文不落库',
-    install_id  VARCHAR(40) DEFAULT '' COMMENT '设备ID的PBKDF2伪名（32hex），客户端原始值不入库',
-    repo_ref    VARCHAR(256) DEFAULT '' COMMENT '仓库唯一键，可空',
-    folded      SMALLINT NOT NULL DEFAULT 0 COMMENT '是否超过同源UTC日窗上限被折叠：1折叠 0正常',
-    client_ts   BIGINT NOT NULL DEFAULT 0 COMMENT '服务端接收时刻（毫秒），与 received_at 同刻',
-    received_at BIGINT NOT NULL DEFAULT 0 COMMENT '服务端接收时刻（毫秒）'
-)
-"""
-
 _OBS_TRACK_AUDIT_IDX_DDL = """
 CREATE INDEX IF NOT EXISTS ix_grape_t_obs_track_audit_created
     ON grape_t_obs_track_audit (created_at)
@@ -159,7 +145,6 @@ _OBS_TRACK_DIM_NODE_DDL = _dialect_ddl(_OBS_TRACK_DIM_NODE_DDL_MYSQL)
 _OBS_TRACK_EVENT_CATALOG_DDL = _dialect_ddl(_OBS_TRACK_EVENT_CATALOG_DDL_MYSQL)
 _OBS_TRACK_INGEST_REJECT_DDL = _dialect_ddl(_OBS_TRACK_INGEST_REJECT_DDL_MYSQL)
 _OBS_TRACK_AUDIT_DDL = _dialect_ddl(_OBS_TRACK_AUDIT_DDL_MYSQL)
-_OBS_TRACK_VOICE_DDL = _dialect_ddl(_OBS_TRACK_VOICE_DDL_MYSQL)
 
 _OBS_TRACK_EVENT_DAY_IDX_DDL = """
 CREATE INDEX IF NOT EXISTS ix_grape_t_obs_track_event_day_name
@@ -171,16 +156,6 @@ CREATE INDEX IF NOT EXISTS ix_grape_t_obs_track_event_day_page
     ON grape_t_obs_track_event (day, page_id)
 """
 
-_OBS_TRACK_VOICE_RECEIVED_APP_IDX_DDL = """
-CREATE INDEX IF NOT EXISTS ix_grape_t_obs_track_voice_received_app
-    ON grape_t_obs_track_voice (received_at, app_id)
-"""
-
-_OBS_TRACK_VOICE_APP_INSTALL_RECEIVED_IDX_DDL = """
-CREATE INDEX IF NOT EXISTS ix_grape_t_obs_track_voice_app_install_received
-    ON grape_t_obs_track_voice (app_id, install_id, received_at)
-"""
-
 TABLE_EVENT = "grape_t_obs_track_event"
 TABLE_UV_DAY = "grape_t_obs_track_uv_day"
 TABLE_ROLLUP = "grape_t_obs_track_rollup"
@@ -189,7 +164,6 @@ TABLE_DIM_NODE = "grape_t_obs_track_dim_node"
 TABLE_CATALOG = "grape_t_obs_track_event_catalog"
 TABLE_REJECT = "grape_t_obs_track_ingest_reject"
 TABLE_AUDIT = "grape_t_obs_track_audit"
-TABLE_VOICE = "grape_t_obs_track_voice"
 
 LEGACY_TABLES = (
     "obs_track_event",
@@ -213,7 +187,6 @@ def column_comments() -> dict[str, dict[str, str]]:
         (TABLE_CATALOG, _OBS_TRACK_EVENT_CATALOG_DDL_MYSQL),
         (TABLE_REJECT, _OBS_TRACK_INGEST_REJECT_DDL_MYSQL),
         (TABLE_AUDIT, _OBS_TRACK_AUDIT_DDL_MYSQL),
-        (TABLE_VOICE, _OBS_TRACK_VOICE_DDL_MYSQL),
     ):
         cols: dict[str, str] = {}
         for line in ddl.splitlines():
@@ -234,5 +207,4 @@ OBS_TRACK_DDL_LIST = [
     (TABLE_CATALOG, _OBS_TRACK_EVENT_CATALOG_DDL),
     (TABLE_REJECT, _OBS_TRACK_INGEST_REJECT_DDL),
     (TABLE_AUDIT, _OBS_TRACK_AUDIT_DDL),
-    (TABLE_VOICE, _OBS_TRACK_VOICE_DDL),
 ]

@@ -694,6 +694,8 @@ _OFFICIAL_FEEDBACK_SCOPES = ("official",)
 _OFFICIAL_FEEDBACK_KINDS = ("cli", "platform")
 FEEDBACK_APP_IDS = ("grape-dsh", "grape-kit", "grape-cli")
 FEEDBACK_VOICE_ORIGINS = ("manual_form", "conversation", "client_telemetry")
+_FEEDBACK_VOICE_ORIGIN_SQL = "(" + ",".join(
+    f"'{origin}'" for origin in FEEDBACK_VOICE_ORIGINS) + ")"
 
 
 def feedback_is_voice(origin) -> bool:
@@ -2797,8 +2799,7 @@ _ANY_QUERIES: dict[str, str] = {
     "feedback_external_sync_rows": (
         "SELECT f.id, f.status, f.repo_key, f.issue_number, f.issue_url, f.handler_name "
         "FROM user_feedback f "
-        "WHERE (f.source='user' OR LOWER(COALESCE(f.origin,'')) IN "
-        "       ('manual_form','conversation','client_telemetry')) "
+        f"WHERE (f.source='user' OR LOWER(COALESCE(f.origin,'')) IN {_FEEDBACK_VOICE_ORIGIN_SQL}) "
         "AND f.issue_url!='' "
         "AND (f.issue_id IS NULL OR f.issue_id=0) AND f.is_deleted=0 "
         "AND f.status NOT IN ('closed') "
@@ -2836,16 +2837,16 @@ _ANY_QUERIES: dict[str, str] = {
         "AND ((issue_id IS NULL OR issue_id=0) "
         f"     OR (source='agent' AND ({_official_scope_clause} "
         f"         OR LOWER(COALESCE(feedback_kind,'')) IN ({_official_kind_list}))) "
-        "     OR LOWER(COALESCE(origin,'')) IN ('manual_form','conversation','client_telemetry')) "
+        f"     OR LOWER(COALESCE(origin,'')) IN {_FEEDBACK_VOICE_ORIGIN_SQL}) "
         "AND (source='agent' OR (source='user' AND COALESCE(repo_key,'')!='') "
-        "     OR LOWER(COALESCE(origin,'')) IN ('manual_form','conversation','client_telemetry')) "
+        f"     OR LOWER(COALESCE(origin,'')) IN {_FEEDBACK_VOICE_ORIGIN_SQL}) "
         "AND COALESCE(feedback_kind,'') NOT IN ('scenario_block') "
         "ORDER BY id LIMIT ?"),
     
     
     "feedback_voice_purge": (
         "DELETE FROM user_feedback WHERE LOWER(COALESCE(origin,'')) IN "
-        "('manual_form','conversation','client_telemetry') AND created_at < ?"),
+        f"{_FEEDBACK_VOICE_ORIGIN_SQL} AND created_at < ?"),
     "feedback_mark_converted": (
         "UPDATE user_feedback SET issue_url=?, issue_number=?, converted_at=?, "
         "convert_fail_count=0 "

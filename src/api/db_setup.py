@@ -12661,20 +12661,6 @@ from src.domains.runtime.migrations.events_pr_number_column import (
 register_migration(**_M_EVENTS_PR_NUMBER)
 
 
-from src.domains.insight.migrations.track_obs_tables import (
-    ensure_track_voice_tables as _fn_ensure_track_voice_tables,
-    verify_track_voice_tables as _postcheck_track_voice_tables,
-)
-register_migration(
-    version="202612230009",
-    name="track-voice-table",
-    kind="safe",
-    domains=("insight",),
-    fn=_fn_ensure_track_voice_tables,
-    post_check=_postcheck_track_voice_tables,
-)
-
-
 from src.domains.runtime.migrations.opencode_probe_metrics_columns import (
     add_opencode_metrics_columns as _fn_opencode_metrics_columns,
     verify_opencode_metrics_columns as _post_opencode_metrics_columns,

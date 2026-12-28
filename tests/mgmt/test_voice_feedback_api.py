@@ -1,6 +1,9 @@
 import os
 import uuid
 
+import pytest
+from fastapi import HTTPException
+
 os.environ["DEVOPS_DB_PATH"] = os.path.join(
     os.path.dirname(__file__), "..", "..", "data", "test_sessions.db")
 os.environ.setdefault("DEVOPS_DB_BACKEND", "sqlite")
@@ -14,6 +17,18 @@ from src.kernel.auth_sdk.jwt_utils import create_access_token
 from src.kernel.session_manager import db, db_lock
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _allow_voice_repo_access(monkeypatch):
+    import src.api.deps as deps
+
+    def _check(user, repo_key):
+        if str(repo_key).startswith("gitcode:denied/"):
+            raise HTTPException(status_code=403, detail={
+                "code": 403, "message": "No permission to access this repository"})
+
+    monkeypatch.setattr(deps, "check_repo_access", _check)
 
 REDACTION_SAMPLE = (
     "mail alice@example.com tel 13800138000 id 11010519491231002X "
@@ -177,30 +192,20 @@ class TestVoiceSubmit:
         r = self._submit(hdr, title="normal-over-limit")
         assert r.status_code == 429, r.text
 
-    def test_agent_voice_explicit_repo_key_overrides_token_repo(self):
+    def test_agent_voice_explicit_repo_key_must_match_token_repo(self):
         tk = _session_token(repo_key="gitcode:token-repo/a")
         hdr = {"Authorization": f"Bearer {tk}"}
         r = self._submit(hdr, app_id="grape-kit", origin="conversation",
                          repo_key="gitcode:explicit-repo/b")
-        assert r.status_code == 200, r.text
-        fid = r.json()["id"]
-        self.fids.append(fid)
-        row = _row(fid)
-        assert row[2] == "agent"
-        assert row[3] == "gitcode:explicit-repo/b"
-        import src.api.feedback_issue_converter as conv
-        from unittest import mock
-        with mock.patch.object(conv, "_create_provider_issue",
-                               return_value={"number": 7, "url": "u7"}) as m, \
-             mock.patch.object(conv, "_repo_bot_token", return_value="B"), \
-             mock.patch.object(conv, "_repo_target",
-                               return_value=("gitcode", "explicit-repo", "b")) as rt, \
-             mock.patch.object(conv, "_find_existing_open_issue", return_value=None):
-            conv.convert_pending_feedback(limit=100)
-        rt.assert_called_once_with("gitcode:explicit-repo/b")
-        assert m.call_count == 1
-        r2 = self._submit(hdr, app_id="grape-kit", origin="conversation")
-        assert r2.status_code == 400, r2.text
+        assert r.status_code == 403, r.text
+        assert r.json()["detail"]["error_code"] == "repo_forbidden"
+        assert not r.json().get("id")
+
+    def test_user_voice_repo_access_denied_rejected(self):
+        r = self._submit(app_id="grape-kit", origin="manual_form",
+                         repo_key="gitcode:denied/repo")
+        assert r.status_code == 403, r.text
+        assert not r.json().get("id")
 
 
 class TestVoiceDelete:

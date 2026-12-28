@@ -145,7 +145,7 @@ class TestVoiceConverterRouting:
 
 
 class TestVoiceTtlCleanup:
-    def test_cleanup_only_purges_expired_voice_feedback_and_voice_table(self):
+    def test_cleanup_only_purges_expired_voice_feedback_and_audits(self, monkeypatch):
         old = (datetime.now(timezone.utc) - timedelta(days=31)).strftime("%Y-%m-%d %H:%M:%S")
         fresh = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         old_voice = _insert(app_id="grape-kit", origin="manual_form",
@@ -158,79 +158,31 @@ class TestVoiceTtlCleanup:
                             feedback_kind="")
         old_normal = _insert(app_id="", origin="", source="user",
                              title="旧普通", created_at=old)
-        from src.domains.insight.track import store as track_store
-        from src.domains.insight.migrations import track_obs_tables as tm
-        tm.ensure_track_voice_tables()
-        old_ms = int((datetime.now(timezone.utc) - timedelta(days=31)).timestamp() * 1000)
-        fresh_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-        vid_old = f"voice-ttl-old-{uuid.uuid4().hex[:6]}"
-        vid_new = f"voice-ttl-new-{uuid.uuid4().hex[:6]}"
-        with db_lock:
-            c = db.cursor()
-            for vid, ts in ((vid_old, old_ms), (vid_new, fresh_ms)):
-                c.execute(
-                    f"INSERT OR REPLACE INTO {track_store.ddl.TABLE_VOICE} "
-                    "(id, app_id, kind, text, install_id, repo_ref, folded, client_ts, received_at) "
-                    "VALUES (?,?,?,?,?,?,?,?,?)",
-                    (vid, "grape-kit", "wish", "voice", "", "", 0, ts, ts))
-            db.commit()
+        audits = []
+        monkeypatch.setattr(
+            conv._mgmt_public, "log_audit",
+            lambda event_type, **kw: audits.append((event_type, kw)))
         try:
             with mock.patch.object(conv, "_create_provider_issue") as m:
-                conv.cleanup_expired_voice_data()
+                result = conv.cleanup_expired_voice_data()
             assert not m.called
+            assert result == {"user_feedback": 1}
             with db_lock:
                 ids = {r[0] for r in db.execute(
                     "SELECT id FROM user_feedback WHERE id IN (?,?,?,?)",
                     (old_voice, fresh_voice, old_agent, old_normal)).fetchall()}
-                voices = {r[0] for r in db.execute(
-                    f"SELECT id FROM {track_store.ddl.TABLE_VOICE} WHERE id IN (?,?)",
-                    (vid_old, vid_new)).fetchall()}
             assert old_voice not in ids
             assert {fresh_voice, old_agent, old_normal} <= ids
-            assert vid_old not in voices and vid_new in voices
+            assert len(audits) == 1
+            event_type, kw = audits[0]
+            assert event_type == "feedback_voice_ttl_cleanup"
+            detail = kw["detail"]
+            assert detail["table"] == "user_feedback"
+            assert detail["domain"] == "mgmt"
+            assert detail["user_feedback_rows"] == 1
+            assert detail["cutoff"]
+            assert detail["days"] == conv.VOICE_TTL_DAYS
+            from src.domains.mgmt.auth import audit as mgmt_audit
+            assert event_type in mgmt_audit.EVENT_TYPES
         finally:
             _cleanup(old_voice, fresh_voice, old_agent, old_normal)
-            with db_lock:
-                db.execute(
-                    f"DELETE FROM {track_store.ddl.TABLE_VOICE} WHERE id IN (?,?)",
-                    (vid_old, vid_new))
-                db.commit()
-
-    def test_store_cleanup_uses_30_day_voice_ttl_independently(self):
-        from src.domains.insight.track import store as track_store
-        from src.domains.insight.migrations import track_obs_tables as tm
-        tm.ensure_track_voice_tables()
-        old_ms = int((datetime.now(timezone.utc) - timedelta(days=31)).timestamp() * 1000)
-        vid = f"voice-store-ttl-{uuid.uuid4().hex[:6]}"
-        event_id = f"evt-store-ttl-{uuid.uuid4().hex[:6]}"
-        day = (datetime.now(timezone.utc) - timedelta(days=31)).strftime("%Y-%m-%d")
-        with db_lock:
-            c = db.cursor()
-            c.execute(
-                f"INSERT OR REPLACE INTO {track_store.ddl.TABLE_VOICE} "
-                "(id, app_id, kind, text, install_id, repo_ref, folded, client_ts, received_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?)",
-                (vid, "grape-kit", "wish", "voice", "", "", 0, old_ms, old_ms))
-            c.execute(
-                f"INSERT OR REPLACE INTO {track_store.ddl.TABLE_EVENT} "
-                "(id, event_id, day, name, type, app_id, client_ts, server_ts) "
-                "VALUES (?,?,?,?,?,?,?,?)",
-                (event_id, event_id, day, "grape.panel.live", "pageview",
-                 "grape-kit", old_ms, day))
-            db.commit()
-        try:
-            track_store.cleanup()
-            with db_lock:
-                v = db.execute(
-                    f"SELECT COUNT(*) FROM {track_store.ddl.TABLE_VOICE} WHERE id=?",
-                    (vid,)).fetchone()[0]
-                e = db.execute(
-                    f"SELECT COUNT(*) FROM {track_store.ddl.TABLE_EVENT} WHERE id=?",
-                    (event_id,)).fetchone()[0]
-            assert v == 0
-            assert e == 1
-        finally:
-            with db_lock:
-                db.execute(f"DELETE FROM {track_store.ddl.TABLE_VOICE} WHERE id=?", (vid,))
-                db.execute(f"DELETE FROM {track_store.ddl.TABLE_EVENT} WHERE id=?", (event_id,))
-                db.commit()
