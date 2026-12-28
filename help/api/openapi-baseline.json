@@ -53701,8 +53701,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "53875b0757",
-  "x-generated-at": "2026-12-28T08:17:44.989673+00:00",
-  "change_reason": "sync dev-ch with origin/dev 8ccd50b883; align OpenAPI artifacts",
-  "updated_at": "2026-12-28T08:18:06.468041+00:00"
+  "x-source-commit": "ad082bbf87",
+  "x-generated-at": "2026-12-28T08:25:41.266696+00:00",
+  "change_reason": "sync dev-ch with origin/dev-ch 6a8c57005d; align OpenAPI artifacts",
+  "updated_at": "2026-12-28T08:26:00.369938+00:00"
 }
