@@ -19,7 +19,7 @@ from src.domains.runtime.routes import events, chat, pipeline, webhook, tasks, r
 from src.domains.runtime.routes import runs as runs_routes
 from src.domains.runtime.routes import commit_binding as commit_binding_routes
 
-from src.domains.insight.routes import dashboard, search, health, latency, observability
+from src.domains.insight.routes import dashboard, dashboards, search, health, latency, observability
 
 from src.domains.mgmt.routes import knowledge
 
@@ -853,6 +853,7 @@ app.include_router(org_analysis.router)
 app.include_router(community.router)
 
 app.include_router(observability.router)
+app.include_router(dashboards.router)
 
 app.include_router(patrol.router)
 

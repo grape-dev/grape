@@ -22,9 +22,9 @@ def _max_jobs_default() -> int:
 
 def _lease_seconds_default() -> float:
     try:
-        return max(1.0, float(os.environ.get("GRAPE_CONTEXT_LEASE_SECONDS", "60") or 60))
+        return max(1.0, float(os.environ.get("GRAPE_CONTEXT_LEASE_SECONDS", "450") or 450))
     except ValueError:
-        return 60.0
+        return 450.0
 
 
 def _maintenance_interval_default() -> float:

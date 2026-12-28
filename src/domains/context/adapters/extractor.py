@@ -64,13 +64,13 @@ def _int_env(name: str, default: int) -> int:
 
 def _timeout() -> float:
     try:
-        return max(1.0, float(os.environ.get("GRAPE_CONTEXT_LLM_TIMEOUT", "30")))
+        return max(1.0, float(os.environ.get("GRAPE_CONTEXT_LLM_TIMEOUT", "300")))
     except ValueError:
-        return 30.0
+        return 300.0
 
 
 def _max_snapshot_chars() -> int:
-    return _int_env("GRAPE_CONTEXT_LLM_MAX_SNAPSHOT_CHARS", 24000)
+    return _int_env("GRAPE_CONTEXT_LLM_MAX_SNAPSHOT_CHARS", 128000)
 
 
 def _max_response_bytes() -> int:
@@ -136,7 +136,7 @@ class LLMExtractor:
         payload = {
             "model": model,
             "temperature": 0,
-            "max_tokens": _int_env("GRAPE_CONTEXT_LLM_MAX_TOKENS", 800),
+            "max_tokens": _int_env("GRAPE_CONTEXT_LLM_MAX_TOKENS", 16000),
             "messages": [
                 {"role": "system", "content": _PROMPT},
                 {"role": "user", "content": "<issue_snapshot>\n" + markdown + "\n</issue_snapshot>"},

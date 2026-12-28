@@ -48,7 +48,7 @@
       <!-- ═══ 页内大 Tab（三视图） ═══ -->
       <div class="obv-bigtabs">
         <a
-          v-for="v in ['overview', 'devices', 'inspect', 'plugins']"
+          v-for="v in ['overview', 'devices', 'inspect', 'plugins', 'mine']"
           :key="v"
           :class="{ on: section === v }"
           @click="switchSection(v)"
@@ -868,6 +868,11 @@
               </div>
             </div>
           </template>
+        </template>
+
+        <!-- 用户自定义看板 -->
+        <template v-else-if="section === 'mine'">
+          <UserDashboards />
         </template>
 
         <!-- 任务与日志 -->
@@ -2315,6 +2320,7 @@ const ECHARTS_INIT_OPTS = {
 import { ref, reactive, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
+import UserDashboards from '@/components/UserDashboards.vue'
 
 const G = globalThis
 
@@ -2821,6 +2827,8 @@ function switchSection(v) {
   } else if (v === 'plugins') {
     // 插件观测：一次性拉三端点；手动刷新（与总览一致，不进 10s 轮询）
     loadPluginAll()
+  } else if (v === 'mine') {
+    // 自定义看板组件自行加载（onMounted），无需页面级刷新
   } else {
     refreshObs()
     if (autoOn.value) startAuto()
@@ -5264,7 +5272,7 @@ onMounted(function () {
   }
   const sec = deepSbx
     ? 'devices'
-    : props.initialSection && ['overview', 'devices', 'inspect', 'plugins'].includes(props.initialSection)
+    : props.initialSection && ['overview', 'devices', 'inspect', 'plugins', 'mine'].includes(props.initialSection)
       ? props.initialSection
       : 'overview'
   section.value = sec
@@ -5286,6 +5294,8 @@ onMounted(function () {
     loadOverview()
   } else if (sec === 'plugins') {
     loadPluginAll()
+  } else if (sec === 'mine') {
+    // 自定义看板组件自行加载（onMounted）
   } else {
     refreshObs()
     if (autoOn.value) startAuto()

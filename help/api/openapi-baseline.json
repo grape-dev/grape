@@ -14013,7 +14013,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       },
       "post": {
         "tags": [
@@ -14074,7 +14074,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       }
     },
     "/api/settings/event-action-filters/{rule_id}": {
@@ -14146,7 +14146,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       },
       "delete": {
         "tags": [
@@ -14206,7 +14206,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       }
     },
     "/api/settings/sandbox-templates": {
@@ -41251,6 +41251,470 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/obs/q/metrics/catalog": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Metric catalog for user-defined dashboards (visibility-filtered)",
+        "description": "Enumerates the metrics a caller may bind to dashboard components: supported dims, unit, aggregation, viz suggestions and visibility. Admin-level metrics (platform ops) are only visible to org owner/admin. The catalog contains no data; row-level authorization happens at query time.",
+        "operationId": "obs_metrics_catalog",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/dashboards": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "List visible dashboards (own + platform default + visible repo-level)",
+        "operationId": "obs_dashboards_list",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "post": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Create a dashboard (server-side layout validation)",
+        "operationId": "obs_dashboards_create",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DashboardBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/dashboards/{dashboard_id}": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Get one dashboard (404 when not visible)",
+        "operationId": "obs_dashboards_get",
+        "parameters": [
+          {
+            "name": "dashboard_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Dashboard Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "put": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Update dashboard name/layout (owner or repo admin; platform default is immutable)",
+        "operationId": "obs_dashboards_update",
+        "parameters": [
+          {
+            "name": "dashboard_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Dashboard Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DashboardBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "delete": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Soft-delete a dashboard (owner or repo admin)",
+        "operationId": "obs_dashboards_delete",
+        "parameters": [
+          {
+            "name": "dashboard_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Dashboard Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/tasks/{task_id}/events": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "AG-UI event stream for one task (SSE; task-detail visibility applies)",
+        "description": "Streams a task's task_messages rows as AG-UI 1.0 events over SSE. Authorization follows the task-detail page (task not visible -> 404). Reconnect with Last-Event-ID = last received seq to resume incrementally. Stream ends with RUN_FINISHED once the task reaches a terminal status. Disabled with 503 when the required stream configuration environment variables are missing or invalid.",
+        "operationId": "obs_task_events_sse",
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Task Id"
+            }
+          },
+          {
+            "name": "last_event_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Last Event Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/dashboards/generate": {
+      "post": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Submit an async dashboard layout generation job (tier 2)",
+        "description": "Accepts a natural-language request after synchronous request validation and enqueues an asynchronous generation job, returning 202 {job_id, status, route} immediately. Poll GET /api/obs/dashboards/generate/jobs/{job_id} for the result. The generated layout must pass the exact same server-side validation as manual saves; validation failures return 422 with the reason on both request acceptance and the poll endpoint. Does NOT persist the dashboard - the client previews it and saves via POST /obs/dashboards.",
+        "operationId": "obs_dashboards_generate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GenerateBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/dashboards/generate/jobs/{job_id}": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Poll a dashboard layout generation job",
+        "description": "Returns {job_id, status: running} while the job runs, {job_id, status: done, result: {name, repo_key, layout}} on success, and the generation reason with HTTP 422 (or 500 for engine/runtime failure) when the job failed validation or execution. Unknown jobs return 404; another user's job returns 403.",
+        "operationId": "obs_dashboards_generate_job",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
     "/api/patrol/findings": {
       "get": {
         "tags": [
@@ -41443,7 +41907,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       }
     },
     "/api/patrol/pipeline-advance": {
@@ -41505,7 +41969,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       }
     },
     "/api/im/status": {
@@ -45370,6 +45834,30 @@
         "type": "object",
         "title": "CredentialRevealBody"
       },
+      "DashboardBody": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "repo_key": {
+            "type": "string",
+            "title": "Repo Key",
+            "default": ""
+          },
+          "layout": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Layout"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "layout"
+        ],
+        "title": "DashboardBody"
+      },
       "DeleteAccountBody": {
         "properties": {
           "password": {
@@ -46007,6 +46495,24 @@
           "email"
         ],
         "title": "ForgotPasswordSendCodeBody"
+      },
+      "GenerateBody": {
+        "properties": {
+          "request": {
+            "type": "string",
+            "title": "Request"
+          },
+          "repo_key": {
+            "type": "string",
+            "title": "Repo Key",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "request"
+        ],
+        "title": "GenerateBody"
       },
       "GitCodeRepoConfig": {
         "properties": {
@@ -53488,6 +53994,10 @@
       "/api/issues/{owner}/{repo}/scene-options",
       "/api/latency/report",
       "/api/obs/alerts/serial-pr/release",
+      "/api/obs/dashboards",
+      "/api/obs/dashboards/generate",
+      "/api/obs/dashboards/generate/jobs/{job_id}",
+      "/api/obs/dashboards/{dashboard_id}",
       "/api/obs/incident-issue",
       "/api/obs/lock-hold",
       "/api/obs/plugin-calls",
@@ -53495,9 +54005,11 @@
       "/api/obs/plugin-coverage",
       "/api/obs/pr-family",
       "/api/obs/pr-family/recurrence",
+      "/api/obs/q/metrics/catalog",
       "/api/obs/queue-triage",
       "/api/obs/sandbox-resource",
       "/api/obs/sandbox-setup",
+      "/api/obs/tasks/{task_id}/events",
       "/api/orgs/{org_id}/dispatches/{dispatch_id}/context/files",
       "/api/orgs/{org_id}/personal-owner",
       "/api/orgs/{org_id}/personal-owner/restore",
@@ -53767,7 +54279,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 554,
+  "x-endpoint-count": 560,
   "x-groups": [
     "a2a",
     "agents",
@@ -53814,8 +54326,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "a7e6d94ac7",
-  "x-generated-at": "2026-12-28T08:50:43.060884+00:00",
-  "change_reason": "voice unified feedback contract sync (#8142) on dev: FeedbackBody app_id/origin/kind, feedback_mine app_id/origin filters, feedback_delete voice withdrawal, track_voice retired 410 (new public path); version 2.3.1rc1 kept",
-  "updated_at": "2026-12-28T08:51:22.322905+00:00"
+  "x-source-commit": "75cea3c841",
+  "x-generated-at": "2026-12-28T09:41:09.518631+00:00",
+  "change_reason": "sync dev tip 0300cc55fc with user-defined observability dashboards and voice feedback (#8142) contract",
+  "updated_at": "2026-12-28T09:41:48.431938+00:00"
 }
