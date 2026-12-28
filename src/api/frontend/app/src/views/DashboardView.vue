@@ -1007,7 +1007,7 @@
             <div
               v-for="s in scenes"
               :key="s.id"
-              :class="['scn-row', { 'is-default': devScene && s.id === devScene }]"
+              :class="['scn-row', 'wb-loop-card', { 'is-default': devScene && s.id === devScene }]"
               @click="G.app.nav('scene-detail-local', s.id)"
             >
               <div
