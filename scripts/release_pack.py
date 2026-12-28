@@ -401,6 +401,7 @@ def pack_backend(ts):
         "legacy-entry-src/runtime/__init__.py",
         "legacy-entry-src/runtime/agent.py",
         "legacy-entry-src/runtime/cloud_worker.py",
+        "legacy-entry-src/lock.py",
     ]
     if not os.path.isdir(packaging_dir):
         print(f"[FATAL] 缺少 packaging/ 目录：{packaging_dir}")

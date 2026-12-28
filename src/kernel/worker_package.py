@@ -25,6 +25,7 @@ LEGACY_ENTRY_FILES = (
     "runtime/__init__.py",
     "runtime/agent.py",
     "runtime/cloud_worker.py",
+    "lock.py",
 )
 
 
