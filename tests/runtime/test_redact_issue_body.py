@@ -126,7 +126,8 @@ def test_r7_submit_pre_redacts_fail_summary(monkeypatch):
                 repo_key, attachment_url, attachment_name, status,
                 event_seq, task_id, issue_id, issue_number, agent_type,
                 engine_info, fail_summary, source, skill_id, skill_name, skill_scope,
-                feedback_kind
+                feedback_kind, issue_url, client_channel, plugin_version, client_os,
+                app_id, origin
             )""")
         conn.commit()
     monkeypatch.setattr(fb_mod, "db", conn)
@@ -193,3 +194,34 @@ def test_r8_cjk_not_redacted():
 def test_empty_input():
     assert redact_issue_text("") == ""
     assert redact_issue_text(None) == ""
+
+
+def test_voice_sensitive_forms_redacted_and_idempotent():
+    sample = (
+        "mail alice@example.com tel 13800138000 id 11010519491231002X "
+        "card 6222020200001234567 Bearer abcdef1234567890 "
+        "ghp_AbCdEf1234567890 sk-1234567890abcdef glpat-abcdef123456 "
+        "grape_abcdef123456 tk_abcdef123456 "
+        "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U "
+        "password=hunter2 clone https://u:pw@gitcode.com/o/r.git "
+        "path /root/deploy/.env ip 203.0.113.100"
+    )
+    out = redact_issue_text(sample)
+    for secret in (
+        "alice@example.com", "13800138000", "11010519491231002X",
+        "6222020200001234567", "abcdef1234567890", "AbCdEf1234567890",
+        "1234567890abcdef", "abcdef123456", "eyJhbGciOiJIUzI1NiJ9",
+        "dozjgNryP4J3jVmNHl0w5N", "hunter2", "u:pw@",
+        "/root/deploy", "203.0.113.100",
+    ):
+        assert secret not in out, secret
+    assert "[REDACTED]" in out
+    assert redact_issue_text(out) == out
+
+
+def test_existing_placeholders_preserved_and_no_max_len():
+    once = redact_issue_text("[REDACTED] <redacted> keep")
+    assert once == "[REDACTED] <redacted> keep"
+    assert redact_issue_text(once) == once
+    long_text = "x" * 3000
+    assert len(redact_issue_text(long_text, None)) == 3000

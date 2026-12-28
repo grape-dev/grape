@@ -12870,14 +12870,15 @@ register_migration(
     post_check=_postcheck_resolve_ghost_firing_events_issue4890,
 )
 
-from src.domains.mgmt.schema_ddl import (  # noqa: E402
-    _GRAPE_CONTEXT_TARGET_DDL,
-    _GRAPE_CONTEXT_UNIT_DDL,
-    _GRAPE_CONTEXT_WEBHOOK_DDL,
+from src.domains.mgmt.migrations.feedback_voice_columns import (
+    add_feedback_voice_columns as _fn_feedback_voice_columns,
+    verify_feedback_voice_columns as _postcheck_feedback_voice_columns,
 )
-_NEW_TABLES.extend([
-    ("grape_t_grape_context_target", _GRAPE_CONTEXT_TARGET_DDL),
-    ("grape_t_grape_context_unit", _GRAPE_CONTEXT_UNIT_DDL),
-    ("grape_t_grape_context_webhook", _GRAPE_CONTEXT_WEBHOOK_DDL),
-])
-
+register_migration(
+    version="202612280001",
+    name="voice-unified-feedback-columns",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_feedback_voice_columns,
+    post_check=_postcheck_feedback_voice_columns,
+)
