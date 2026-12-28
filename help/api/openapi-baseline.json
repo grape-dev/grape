@@ -32594,7 +32594,7 @@
           "feedback"
         ],
         "summary": "Submit feedback",
-        "description": "Submits user feedback (FeedbackBody). Agent session token (tk_) auto-resolves repo/task/agent/skill from the token; JWT/API Key fall back to event_seq server lookup or body repo_key.",
+        "description": "Submits user feedback (FeedbackBody). Agent session token (tk_) auto-resolves task/agent/skill from the token; JWT/API Key fall back to event_seq server lookup or body repo_key. Voice feedback (origin=manual_form/conversation/client_telemetry) requires an explicit non-empty repo_key; tk_ sessions must match their bound repo and user requests must pass repo access checks. Voice feedback is converted to an issue by feedback_issue_converter.",
         "operationId": "feedback_submit",
         "requestBody": {
           "content": {
@@ -32647,7 +32647,7 @@
           "feedback"
         ],
         "summary": "Delete feedback (own)",
-        "description": "Soft-deletes own feedback (user-only, ownership 403).",
+        "description": "Soft-deletes own feedback (user-only, ownership 403). Voice feedback withdrawal deletes platform-retained content, keeps any created issue untouched and returns its status.",
         "operationId": "feedback_delete",
         "parameters": [
           {
@@ -32701,7 +32701,7 @@
           "feedback"
         ],
         "summary": "My feedback list",
-        "description": "Paged feedback submitted by the current user (user-only, tk_ -> 403). Pagination is 1-based: page starts at 1; valid range 1..total_pages. Page 0 is rejected (422) and page > total_pages returns an empty list.",
+        "description": "Paged feedback submitted by the current user (user-only, tk_ -> 403). Pagination is 1-based: page starts at 1; valid range 1..total_pages. Page 0 is rejected (422) and page > total_pages returns an empty list. Filters app_id/origin are pushed down so total matches the filtered set.",
         "operationId": "feedback_mine",
         "parameters": [
           {
@@ -32728,6 +32728,30 @@
               "default": 10,
               "title": "Size"
             }
+          },
+          {
+            "name": "app_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "按应用过滤 grape-dsh/grape-kit/grape-cli",
+              "default": "",
+              "title": "App Id"
+            },
+            "description": "按应用过滤 grape-dsh/grape-kit/grape-cli"
+          },
+          {
+            "name": "origin",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "按声音来源过滤 manual_form/conversation/client_telemetry",
+              "default": "",
+              "title": "Origin"
+            },
+            "description": "按声音来源过滤 manual_form/conversation/client_telemetry"
           }
         ],
         "responses": {
@@ -42742,6 +42766,68 @@
           },
           "503": {
             "description": "过载"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/track/voice": {
+      "post": {
+        "tags": [
+          "track"
+        ],
+        "summary": "上报声音正文（已下线，统一走 POST /api/feedback）",
+        "operationId": "track_voice",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Payload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "description": "报文非法"
+          },
+          "403": {
+            "description": "凭证类型不允许"
+          },
+          "410": {
+            "description": "声音接入已下线，请改走 POST /api/feedback"
           },
           "422": {
             "description": "Validation Error",
@@ -53231,6 +53317,21 @@
             "type": "string",
             "title": "Client Version",
             "default": ""
+          },
+          "app_id": {
+            "type": "string",
+            "title": "App Id",
+            "default": ""
+          },
+          "origin": {
+            "type": "string",
+            "title": "Origin",
+            "default": ""
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind",
+            "default": ""
           }
         },
         "type": "object",
@@ -53956,6 +54057,7 @@
       "/api/tasks/preflight",
       "/api/track/collect",
       "/api/track/device-token",
+      "/api/track/voice",
       "/api/version-gate"
     ],
     "removed": [],
@@ -54177,7 +54279,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 559,
+  "x-endpoint-count": 560,
   "x-groups": [
     "a2a",
     "agents",
@@ -54224,8 +54326,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "90a11bcf07",
-  "x-generated-at": "2026-12-28T07:48:55.133198+00:00",
-  "change_reason": "sync dev tip 8ccd50b883 with user-defined observability dashboards and task event stream",
-  "updated_at": "2026-12-28T07:49:34.433293+00:00"
+  "x-source-commit": "75cea3c841",
+  "x-generated-at": "2026-12-28T09:41:09.518631+00:00",
+  "change_reason": "sync dev tip 0300cc55fc with user-defined observability dashboards and voice feedback (#8142) contract",
+  "updated_at": "2026-12-28T09:41:48.431938+00:00"
 }
