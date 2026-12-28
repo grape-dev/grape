@@ -53701,8 +53701,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "ad082bbf87",
-  "x-generated-at": "2026-12-28T08:25:41.266696+00:00",
-  "change_reason": "sync dev-ch with origin/dev-ch 6a8c57005d; align OpenAPI artifacts",
-  "updated_at": "2026-12-28T08:26:00.369938+00:00"
+  "x-source-commit": "5bfb9da616",
+  "x-generated-at": "2026-12-28T09:16:08.947947+00:00",
+  "change_reason": "architecture review fixes for #8037",
+  "updated_at": "2026-12-28T09:16:27.941959+00:00"
 }

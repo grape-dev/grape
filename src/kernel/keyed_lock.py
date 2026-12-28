@@ -110,6 +110,23 @@ class KeyedLockRegistry:
                 self._entries.pop(key, None)
 
     @contextmanager
+    def released(self, key: Any):
+        """Temporarily release a held key lock and reacquire it on exit.
+
+        Caller must already hold the lock for ``key``; the entry reference is
+        kept by the outer holder while the inner work runs without the lock.
+        """
+        with self._guard:
+            entry = self._entries.get(key)
+        if entry is None:
+            raise RuntimeError("release unlocked keyed lock")
+        entry.lock.release()
+        try:
+            yield
+        finally:
+            entry.lock.acquire()
+
+    @contextmanager
     def hold(self, key: Any):
         entry = self._borrow(key)
         acquired = False

@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "sync dev-ch with origin/dev-ch 6a8c57005d; align OpenAPI artifacts",
-  "source_commit": "ad082bbf87"
+  "change_reason": "architecture review fixes for #8037",
+  "source_commit": "5bfb9da616"
 }

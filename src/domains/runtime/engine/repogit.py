@@ -2101,20 +2101,8 @@ class _RepoLockStateChanged(RuntimeError):
 
 @contextlib.contextmanager
 def _repo_lock_released(base: str):
-    lock = _repo_lock(base)
-    release_for_reacquire = getattr(lock, "_release_for_reacquire", None)
-    if callable(release_for_reacquire):
-        release_for_reacquire()
-        try:
-            yield
-        finally:
-            lock._acquire_for_reacquire()
-    else:
-        lock.release()
-        try:
-            yield
-        finally:
-            lock.acquire()
+    with _repo_locks.released(os.path.realpath(base)):
+        yield
 
 
 def _repo_lock_released_retry(base: str, operation, revalidate):

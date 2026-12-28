@@ -145,6 +145,25 @@ def _read_upload_limited(file: UploadFile, limit: int) -> bytes:
     return b"".join(chunks)
 
 
+def _zip_http_error(exc: Exception) -> HTTPException:
+    """把 zip 校验/解压异常统一映射为对外 HTTPException。"""
+    if isinstance(exc, UnsafeZipEntryError):
+        return HTTPException(status_code=400, detail={
+            "code": 400,
+            "error_code": "ZIP_UNSAFE_ENTRY",
+            "message": f"非法 zip 包：{exc.reason}（{exc.entry}）"})
+    if isinstance(exc, ZipEntryLimitError):
+        return HTTPException(status_code=400, detail={
+            "code": 400,
+            "message": f"ZIP 条目数超过 {MAX_PACKAGE_ENTRIES} 上限"})
+    if isinstance(exc, ZipExtractLimitError):
+        return HTTPException(status_code=400, detail={
+            "code": 400,
+            "message": f"ZIP 解压后总大小超过 {MAX_EXTRACT_BYTES // (1024 * 1024)}MB 上限"})
+    return HTTPException(status_code=400, detail={
+        "code": 400, "message": "非法 zip 包：无法解压，请检查打包产物"})
+
+
 @router.post("/validate-package", operation_id="plugin_market_validate_package")
 @audited
 def validate_plugin_package(
@@ -176,37 +195,17 @@ def validate_plugin_package(
             validate_zip_entries(zf, max_entries=MAX_PACKAGE_ENTRIES)
             if zf.testzip() is not None:
                 raise zipfile.BadZipFile("zip 内存在损坏条目")
-        except UnsafeZipEntryError as e:
-            raise HTTPException(status_code=400, detail={
-                "code": 400,
-                "error_code": "ZIP_UNSAFE_ENTRY",
-                "message": f"非法 zip 包：{e.reason}（{e.entry}）"})
-        except ZipEntryLimitError:
-            raise HTTPException(status_code=400, detail={
-                "code": 400,
-                "message": f"ZIP 条目数超过 {MAX_PACKAGE_ENTRIES} 上限"})
-        except zipfile.BadZipFile:
-            raise HTTPException(status_code=400, detail={
-                "code": 400, "message": "非法 zip 包：无法解压，请检查打包产物"})
+        except (UnsafeZipEntryError, ZipEntryLimitError, zipfile.BadZipFile) as e:
+            raise _zip_http_error(e)
         with tempfile.TemporaryDirectory(prefix="plugin-validate-") as td:
             try:
                 safe_extract_zip(
                     zf, td,
                     max_bytes=MAX_EXTRACT_BYTES,
                     max_entries=MAX_PACKAGE_ENTRIES)
-            except UnsafeZipEntryError as e:
-                raise HTTPException(status_code=400, detail={
-                    "code": 400,
-                    "error_code": "ZIP_UNSAFE_ENTRY",
-                    "message": f"非法 zip 包：{e.reason}（{e.entry}）"})
-            except ZipEntryLimitError:
-                raise HTTPException(status_code=400, detail={
-                    "code": 400,
-                    "message": f"ZIP 条目数超过 {MAX_PACKAGE_ENTRIES} 上限"})
-            except ZipExtractLimitError:
-                raise HTTPException(status_code=400, detail={
-                    "code": 400,
-                    "message": f"ZIP 解压后总大小超过 {MAX_EXTRACT_BYTES // (1024 * 1024)}MB 上限"})
+            except (UnsafeZipEntryError, ZipEntryLimitError,
+                    ZipExtractLimitError, zipfile.BadZipFile) as e:
+                raise _zip_http_error(e)
             try:
                 return validate_for_publish(_locate_plugin_dir(td), probe=probe)
             except SchemaDependencyUnavailable as e:

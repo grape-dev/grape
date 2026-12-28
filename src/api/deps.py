@@ -103,9 +103,18 @@ def get_current_user(authorization: str = Header(None)) -> dict:
     return {"id": uid, "username": username, "token": token, "token_type": TOKEN_TYPE_USER,
             "login_provider": login_provider}
 
+# 维护人 2026-12-28 明确拍板保留 4096 条：沿用仓库同量级缓存上限先例
+# （src/api/session_repo_scope.py DEFAULT_CACHE_MAX=4096），限制无界增长；
+# 复核条件：活跃 uid 工作集或内存监控接近边界时重评；未新增 env 覆盖项。
 _USER_STATUS_CACHE_MAX_ENTRIES = 4096
 
-_user_status_cache = BoundedTTLCache(max_entries=_USER_STATUS_CACHE_MAX_ENTRIES, ttl=5.0)
+# 维护人 2026-12-28 明确拍板保留 5.0 秒：保持 origin/dev 原有缓存 TTL 行为不回退；
+# 复核条件：账号禁用/会话吊销可见延迟需求变化时重评；未新增 env 覆盖项。
+_USER_STATUS_CACHE_TTL_SECONDS = 5.0
+
+_user_status_cache = BoundedTTLCache(
+    max_entries=_USER_STATUS_CACHE_MAX_ENTRIES,
+    ttl=_USER_STATUS_CACHE_TTL_SECONDS)
 
 def get_user_status_cached(uid: str) -> tuple[int, int, str]:
     cached = _user_status_cache.get(uid)

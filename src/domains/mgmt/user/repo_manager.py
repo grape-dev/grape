@@ -1287,6 +1287,18 @@ def _url_origin(url: str) -> tuple:
     return (scheme, (parts.hostname or "").lower(), port)
 
 
+def _tarball_log_target(url: str) -> str:
+    """日志用目标标识：只保留 host/path，不输出 query/fragment 或凭据头。"""
+    parts = urllib.parse.urlsplit(str(url or ""))
+    host = (parts.hostname or "").lower()
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    port_part = f":{port}" if port else ""
+    return f"{host}{port_part}{parts.path or '/'}"
+
+
 def _close_response(resp) -> None:
     close = getattr(resp, "close", None)
     if callable(close):
@@ -1294,41 +1306,104 @@ def _close_response(resp) -> None:
 
 
 def _download_tarball(url, tarball_path: str, headers: dict | None) -> None:
+    from src.kernel.otel import external_call_span
+
     current_url = str(url or "")
-    endpoint_guard.validate_endpoint_url(current_url, require_public=True)
+    initial_target = _tarball_log_target(current_url)
+    try:
+        endpoint_guard.validate_endpoint_url(current_url, require_public=True)
+    except Exception as exc:
+        log.warning(
+            f"vcs tarball GET target={initial_target} status=0 redirects=0 "
+            f"elapsed_ms=0 reason=source_blocked error={type(exc).__name__}")
+        raise
     current_headers = dict(headers or {})
     origin = _url_origin(current_url)
     redirects = 0
     while True:
-        resp = _requests.get(
-            current_url, headers=current_headers, timeout=60,
-            stream=True, allow_redirects=False)
-        if resp.status_code in _TARBALL_REDIRECT_STATUSES:
+        target = _tarball_log_target(current_url)
+        started = time.monotonic()
+        try:
+            with external_call_span(
+                    "vcs", target,
+                    {"vcs.method": "GET", "vcs.path": target,
+                     "vcs.redirects": redirects}) as span:
+                resp = _requests.get(
+                    current_url, headers=current_headers, timeout=60,
+                    stream=True, allow_redirects=False)
+                if span is not None:
+                    try:
+                        span.set_attribute("http.status_code", int(resp.status_code))
+                    except Exception:
+                        pass
+        except Exception as exc:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            log.warning(
+                f"vcs tarball GET target={target} status=0 redirects={redirects} "
+                f"elapsed_ms={elapsed_ms} reason=request_error:{type(exc).__name__}")
+            raise
+        status = int(resp.status_code)
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        if status in _TARBALL_REDIRECT_STATUSES:
             location = (resp.headers or {}).get("Location")
-            _close_response(resp)
             if not location:
+                log.warning(
+                    f"vcs tarball GET target={target} status={status} "
+                    f"redirects={redirects} elapsed_ms={elapsed_ms} "
+                    f"reason=redirect_missing_location")
+                _close_response(resp)
                 raise RuntimeError(
-                    f"tarball 重定向缺少 Location: HTTP {resp.status_code}")
+                    f"tarball 重定向缺少 Location: HTTP {status}")
             redirects += 1
             if redirects > _MAX_TARBALL_REDIRECTS:
+                log.warning(
+                    f"vcs tarball GET target={target} status={status} "
+                    f"redirects={redirects} elapsed_ms={elapsed_ms} "
+                    f"reason=redirect_limit")
+                _close_response(resp)
                 raise RuntimeError("tarball 重定向次数超过上限")
             next_url = urllib.parse.urljoin(current_url, str(location))
-            endpoint_guard.validate_endpoint_url(next_url)
-            next_parts = urllib.parse.urlsplit(next_url)
-            endpoint_guard.assert_public_host(
-                next_parts.hostname or "", next_parts.port)
+            next_target = _tarball_log_target(next_url)
+            try:
+                endpoint_guard.validate_endpoint_url(next_url)
+                next_parts = urllib.parse.urlsplit(next_url)
+                endpoint_guard.assert_public_host(
+                    next_parts.hostname or "", next_parts.port)
+            except Exception as exc:
+                log.warning(
+                    f"vcs tarball GET target={target} status={status} "
+                    f"redirects={redirects} elapsed_ms={elapsed_ms} "
+                    f"reason=redirect_blocked next_target={next_target} "
+                    f"error={type(exc).__name__}")
+                _close_response(resp)
+                raise
             next_origin = _url_origin(next_url)
-            if next_origin != origin:
+            cross_host = next_origin != origin
+            if cross_host:
                 current_headers = {
                     k: v for k, v in current_headers.items()
                     if str(k).lower() not in _TARBALL_SENSITIVE_HEADERS
                 }
                 origin = next_origin
+            log.info(
+                f"vcs tarball GET target={target} status={status} "
+                f"redirects={redirects} elapsed_ms={elapsed_ms} "
+                f"reason=redirect cross_host={'yes' if cross_host else 'no'} "
+                f"stripped_credentials={'yes' if cross_host else 'no'} "
+                f"next_target={next_target}")
+            _close_response(resp)
             current_url = next_url
             continue
-        if resp.status_code != 200:
+        if status != 200:
+            log.warning(
+                f"vcs tarball GET target={target} status={status} "
+                f"redirects={redirects} elapsed_ms={elapsed_ms} "
+                f"reason=unexpected_status")
             _close_response(resp)
-            raise RuntimeError(f"tarball 下载失败: HTTP {resp.status_code}")
+            raise RuntimeError(f"tarball 下载失败: HTTP {status}")
+        log.info(
+            f"vcs tarball GET target={target} status={status} "
+            f"redirects={redirects} elapsed_ms={elapsed_ms} reason=ok")
         total = 0
         try:
             with open(tarball_path, "wb") as f:
@@ -1337,10 +1412,20 @@ def _download_tarball(url, tarball_path: str, headers: dict | None) -> None:
                         continue
                     total += len(chunk)
                     if total > _MAX_TARBALL_BYTES:
+                        log.warning(
+                            f"vcs tarball GET target={target} status={status} "
+                            f"redirects={redirects} elapsed_ms={elapsed_ms} "
+                            f"reason=download_limit total={total} "
+                            f"limit={_MAX_TARBALL_BYTES}")
                         raise RuntimeError(
                             f"tarball 超过下载大小上限 {_MAX_TARBALL_BYTES} 字节")
                     f.write(chunk)
-        except Exception:
+        except Exception as exc:
+            if not isinstance(exc, RuntimeError) or "下载大小上限" not in str(exc):
+                log.warning(
+                    f"vcs tarball GET target={target} status={status} "
+                    f"redirects={redirects} elapsed_ms={elapsed_ms} "
+                    f"reason=download_error:{type(exc).__name__}")
             try:
                 os.remove(tarball_path)
             except OSError:

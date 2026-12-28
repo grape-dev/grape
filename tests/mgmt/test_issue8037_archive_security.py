@@ -1,5 +1,6 @@
 """Issue #8037：模板归档解压安全回归（Tar Slip / tar bomb / 重定向凭据剥离）。"""
 import io
+import logging
 import tarfile
 
 import pytest
@@ -86,7 +87,7 @@ def test_unsafe_tar_entries_rejected(monkeypatch, tmp_path, entry):
     assert not workdir.exists()
 
 
-def test_normal_tarball_extracts_regular_files(monkeypatch, tmp_path):
+def test_normal_tarball_extracts_regular_files(monkeypatch, tmp_path, caplog):
     calls, git_calls = [], []
     body = _tar_gz([
         _special("repo-main/", tarfile.DIRTYPE),
@@ -94,12 +95,18 @@ def test_normal_tarball_extracts_regular_files(monkeypatch, tmp_path):
     ])
     _install_download(monkeypatch, [_FakeResponse(200, body)], calls, git_calls)
     workdir = tmp_path / "repo"
-    rm._download_and_extract_tarball(
-        "https://api.github.com/repos/o/r/tarball",
-        str(workdir), str(tmp_path), headers={"PRIVATE-TOKEN": "secret"})
+    with caplog.at_level(logging.INFO, logger="devops-bot"):
+        rm._download_and_extract_tarball(
+            "https://api.github.com/repos/o/r/tarball",
+            str(workdir), str(tmp_path), headers={"PRIVATE-TOKEN": "secret"})
     assert (workdir / "a.txt").read_text() == "hello"
     assert git_calls == [["init"]]
     assert calls[0][2] is False
+    log_text = caplog.text
+    assert "vcs tarball GET" in log_text
+    assert "/repos/o/r/tarball" in log_text
+    assert "status=200" in log_text
+    assert "secret" not in log_text
 
 
 def test_tar_member_limit_rejected(monkeypatch, tmp_path):
@@ -146,7 +153,7 @@ def test_download_size_limit_cleans_partial_file(monkeypatch, tmp_path):
     assert not (tmp_path / "source.tar.gz").exists()
 
 
-def test_cross_host_redirect_strips_credentials(monkeypatch, tmp_path):
+def test_cross_host_redirect_strips_credentials(monkeypatch, tmp_path, caplog):
     calls = []
     body = _tar_gz([_file("repo-main/a.txt", b"ok")])
     responses = [
@@ -154,19 +161,26 @@ def test_cross_host_redirect_strips_credentials(monkeypatch, tmp_path):
         _FakeResponse(200, body),
     ]
     _install_download(monkeypatch, responses, calls)
-    rm._download_and_extract_tarball(
-        "https://api.github.com/repos/o/r/tarball",
-        str(tmp_path / "repo"), str(tmp_path),
-        headers={"PRIVATE-TOKEN": "secret-tok", "Authorization": "Bearer abc", "X-Trace": "1"})
+    with caplog.at_level(logging.INFO, logger="devops-bot"):
+        rm._download_and_extract_tarball(
+            "https://api.github.com/repos/o/r/tarball",
+            str(tmp_path / "repo"), str(tmp_path),
+            headers={"PRIVATE-TOKEN": "secret-tok", "Authorization": "Bearer abc", "X-Trace": "1"})
     assert len(calls) == 2
     assert calls[0][1].get("PRIVATE-TOKEN") == "secret-tok"
     assert not any(
         k.lower() in ("private-token", "authorization") for k in calls[1][1])
     assert calls[1][1].get("X-Trace") == "1"
     assert (tmp_path / "repo" / "a.txt").read_text() == "ok"
+    log_text = caplog.text
+    assert "status=302" in log_text
+    assert "status=200" in log_text
+    assert "reason=redirect cross_host=yes stripped_credentials=yes" in log_text
+    assert "secret-tok" not in log_text
+    assert "Bearer abc" not in log_text
 
 
-def test_same_host_redirect_keeps_credentials(monkeypatch, tmp_path):
+def test_same_host_redirect_keeps_credentials(monkeypatch, tmp_path, caplog):
     calls = []
     body = _tar_gz([_file("repo-main/a.txt", b"ok")])
     responses = [
@@ -174,11 +188,34 @@ def test_same_host_redirect_keeps_credentials(monkeypatch, tmp_path):
         _FakeResponse(200, body),
     ]
     _install_download(monkeypatch, responses, calls)
-    rm._download_and_extract_tarball(
-        "https://93.184.216.34/repos/o/r/tarball",
-        str(tmp_path / "repo"), str(tmp_path),
-        headers={"PRIVATE-TOKEN": "secret-tok"})
+    with caplog.at_level(logging.INFO, logger="devops-bot"):
+        rm._download_and_extract_tarball(
+            "https://93.184.216.34/repos/o/r/tarball",
+            str(tmp_path / "repo"), str(tmp_path),
+            headers={"PRIVATE-TOKEN": "secret-tok"})
     assert calls[1][1].get("PRIVATE-TOKEN") == "secret-tok"
+    log_text = caplog.text
+    assert "redirects=1" in log_text
+    assert "reason=redirect cross_host=no stripped_credentials=no" in log_text
+    assert "/archive.tar.gz" in log_text
+    assert "secret-tok" not in log_text
+
+
+def test_initial_private_source_rejected(monkeypatch, tmp_path, caplog):
+    calls = []
+    _install_download(monkeypatch, [_FakeResponse(200, b"")], calls)
+    with caplog.at_level(logging.WARNING, logger="devops-bot"), pytest.raises(EndpointGuardError):
+        rm._download_and_extract_tarball(
+            "http://127.0.0.1/evil.tar.gz",
+            str(tmp_path / "repo"), str(tmp_path),
+            headers={"PRIVATE-TOKEN": "secret-tok"})
+    assert calls == []
+    log_text = caplog.text
+    assert "vcs tarball GET" in log_text
+    assert "/evil.tar.gz" in log_text
+    assert "status=0" in log_text
+    assert "reason=source_blocked" in log_text
+    assert "secret-tok" not in log_text
 
 
 @pytest.mark.parametrize("location", [
@@ -186,11 +223,11 @@ def test_same_host_redirect_keeps_credentials(monkeypatch, tmp_path):
     "http://198.51.100.5/evil.tar.gz",
     "http://localhost/evil.tar.gz",
 ])
-def test_redirect_to_private_address_rejected(monkeypatch, tmp_path, location):
+def test_redirect_to_private_address_rejected(monkeypatch, tmp_path, location, caplog):
     calls = []
     responses = [_FakeResponse(302, headers={"Location": location})]
     _install_download(monkeypatch, responses, calls)
-    with pytest.raises(EndpointGuardError):
+    with caplog.at_level(logging.WARNING, logger="devops-bot"), pytest.raises(EndpointGuardError):
         rm._download_and_extract_tarball(
             "https://api.github.com/repos/o/r/tarball",
             str(tmp_path / "repo"), str(tmp_path),
@@ -198,3 +235,9 @@ def test_redirect_to_private_address_rejected(monkeypatch, tmp_path, location):
     assert len(calls) == 1
     assert not (tmp_path / "repo").exists()
     assert not (tmp_path / "source.tar.gz").exists()
+    log_text = caplog.text
+    assert "vcs tarball GET" in log_text
+    assert "/repos/o/r/tarball" in log_text
+    assert "status=302" in log_text
+    assert "reason=redirect_blocked" in log_text
+    assert "secret-tok" not in log_text

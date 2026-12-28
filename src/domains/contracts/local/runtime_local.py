@@ -4,12 +4,14 @@ import json
 from typing import Any
 
 from src.kernel import db_registry, session_manager
-from src.kernel.config import log
 from src.kernel.issue_ident import native_issue_number
 from src.kernel.db import t_runtime
 from src.domains.contracts.runtime_service import RuntimeService
 
 _RUNTIME_TRANSFER_TABLES = ("agent_tasks", "chat_agent_session", "chat_conversations", "issue")
+
+# MySQL 协议/驱动唯一的冲突错误码：1062/1022/1169/1557/1586。
+_MYSQL_UNIQUE_VIOLATION_CODES = (1062, 1022, 1169, 1557, 1586)
 
 _RUNTIME_CONFLICT_RULES = {
     "chat_conversations": (
@@ -28,7 +30,7 @@ _RUNTIME_CONFLICT_RULES = {
 def _is_unique_violation(exc: BaseException) -> bool:
     args = getattr(exc, "args", ()) or ()
     code = args[0] if args and isinstance(args[0], int) else 0
-    if code in (1062, 1022, 1169, 1557, 1586):
+    if code in _MYSQL_UNIQUE_VIOLATION_CODES:
         return True
     text = str(exc).lower()
     return ("unique constraint failed" in text
@@ -488,8 +490,6 @@ class RuntimeServiceLocal(RuntimeService):
                         break
                     except Exception as e:
                         if not _is_unique_violation(e) or rule_index >= len(rules):
-                            log.warning(
-                                f"transfer_user_business_data: table {table} failed: {e}")
                             raise
                         _apply_runtime_conflict_rule(
                             c, table_name, rules[rule_index], from_user_id, to_user_id)
