@@ -4035,20 +4035,6 @@ def _resolve_issue_stage_agent(repo_key: str, event_type: str, payload: dict,
             log.info(f"Pipeline: PR merged + auto-closed issue still pending release "
                      f"→ route sre (issue={issue_id})")
 
-    if event_type in _COMMENT_EVENT_TYPES and stage not in ("done", "pending_review"):
-        try:
-            from src.domains.runtime.pipeline.comment_semantic_routing import (
-                classify_comment,
-            )
-            _sem = classify_comment(_comment_note_text(payload))
-            if _sem.get("category"):
-                log.info(f"Pipeline: comment semantic route issue={issue_id} "
-                         f"stage={stage} -> {_sem['category']} "
-                         f"({_sem.get('reason') or '-'})")
-                _agent = _sem["category"]
-        except Exception as _sem_e:
-            log.warning(f"Pipeline: comment semantic route failed issue={issue_id}: {_sem_e}")
-
     return role_to_legacy(to_role(_agent))
 
 
