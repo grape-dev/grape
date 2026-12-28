@@ -618,6 +618,23 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       _syncRepoPickerTrigger();
     }
   });
+  window.addEventListener('grape:repo-favorite', function(ev) {
+    var d = (ev && ev.detail) || {};
+    var rk = String(d.repo_key || '');
+    if (!rk) return;
+    var all = _sidebarReposAll || [];
+    var val = !!d.is_favorite;
+    var at = d.favorite_at || '';
+    for (var i = 0; i < all.length; i++) {
+      if (all[i] && String(all[i].repo_key || '') === rk) {
+        if (!!all[i].is_favorite === val && String(all[i].favorite_at || '') === at) return;
+        all[i].is_favorite = val;
+        all[i].favorite_at = at;
+        _paintSidebarRepoOptions();
+        return;
+      }
+    }
+  });
   var _paintSelfHealDone = false;   // 下拉自检自愈只做一次
   var _sidebarEmptyConfirmed = false; // 账号确实 0 托管仓库（看门狗据此停止重试）
 
@@ -1060,7 +1077,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
           + ' title="' + _escOpt(pinTitle) + '" aria-label="' + _escOpt(pinTitle) + '"'
           + ' aria-pressed="' + (fav ? 'true' : 'false') + '"'
           + ' onclick="app.toggleRepoPin(this.dataset.rk, event)">'
-          + '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.4l2.62 5.31 5.86.85-4.24 4.13 1 5.84L12 16.78l-5.24 2.75 1-5.84L3.52 9.56l5.86-.85z"/></svg></button>';
+          + '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 9V4h1c.55 0 1-.45 1-1s-.45-1-1-1H7c-.55 0-1 .45-1 1s.45 1 1 1h1v5c0 1.66-1.34 3-3 3v2h5.97v7l1 1 1-1v-7H19v-2c-1.66 0-3-1.34-3-3z"/></svg></button>';
       }
       return '<div class="sb-repoopt-row' + (o.selected ? ' is-selected' : '') + '">'
         + '<button type="button" class="sb-repoopt" data-val="' + _escOpt(v)
@@ -1280,7 +1297,7 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       for (var j = 0; j < all.length; j++) {
         if (all[j] && all[j].is_favorite) favCount += 1;
       }
-      if (favCount >= _REPO_PIN_LIMIT) {
+      if (_REPO_PIN_LIMIT && favCount >= _REPO_PIN_LIMIT) {
         showToast(_lt('app.repo.pin_limit', { limit: _REPO_PIN_LIMIT }, '置顶已达上限 ' + _REPO_PIN_LIMIT + ' 个'));
         return;
       }
@@ -1291,6 +1308,11 @@ const AUTO_DEFAULT_REPO_VIEWS = ['autopilot', 'scene-market', 'scene-detail', 's
       repo.is_favorite = (d && typeof d.is_favorite !== 'undefined') ? !!d.is_favorite : next;
       repo.favorite_at = (repo.is_favorite && d && d.favorite_at) || '';
       _paintSidebarRepoOptions();
+      try {
+        window.dispatchEvent(new CustomEvent('grape:repo-favorite', {
+          detail: { repo_key: rk, is_favorite: repo.is_favorite, favorite_at: repo.favorite_at || '' }
+        }));
+      } catch (e) {}
     }).catch(function (e) {
       showToast((_lt('app.repo.pin_failed', null, '置顶操作失败')) + ': ' + errMsg(e));
     });
@@ -2376,41 +2398,39 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
     var menu = document.getElementById('lobbyOrgMenu');
     if (!menu) return;
     _warmOrgNamespaces();
-    menu.innerHTML = '<div style="padding:8px 12px;color:var(--t3);font-size:12px">' + (_tSafe("organizations.loading", null, "加载中...")) + '</div>';
+    menu.innerHTML = '<div class="wb-space-note">' + (_tSafe("organizations.loading", null, "加载中...")) + '</div>';
     _fetchOrgs(true).then(function(orgs) {
       if (!orgs || orgs.length === 0) {
-        menu.innerHTML = '<div style="padding:8px 12px;color:var(--t3);font-size:12px">' + (_tSafe("organizations.no_orgs", null, "暂无组织")) + '</div>'
-          + _orgCreateMenuItem('lobbyOrgMenu');
+        menu.innerHTML = '<div class="wb-space-note">' + (_tSafe("organizations.no_orgs", null, "暂无组织")) + '</div>'
+          + _orgCreateMenuItem('lobbyOrgMenu', 'wb-space-create');
         return;
       }
       var currentId = _ensureOrgContext(orgs);
-      var html = '';
+      var html = '<div class="wb-space-group">' + (_tSafe("organizations.switch_org.title", null, "切换空间")) + '</div>';
       orgs.forEach(function(o) {
         var isActive = String(o.id) === String(currentId);
-        var bg = isActive ? 'var(--a)' : 'transparent';
-        var fg = isActive ? '#fff' : 'var(--t1)';
-        var badge = o.is_personal ? ' <span style="font-size:9px;padding:1px 4px;border-radius:3px;background:' + (isActive ? 'rgba(255,255,255,.2)' : 'var(--bg)') + ';color:' + (isActive ? '#fff' : 'var(--t3)') + '">' + (_tSafe("organizations.badge_personal", null, "默认")) + '</span>' : '';
-        // 团队组织行内「管理」入口；个人组织不显示。
+        var current = isActive ? '<span class="wb-space-current">' + (_tSafe("organizations.switch_org.current", null, "当前")) + '</span>' : '';
         var manage = '';
         if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
-          manage = '<span role="button" title="' + (_tSafe("organizations.detail.open", null, "打开组织管理")) + '"'
-            + ' onclick="event.stopPropagation();app._openOrgManagement(\'' + _escOpt(o.id) + '\');var m=document.getElementById(\'lobbyOrgMenu\');if(m)m.style.display=\'none\'"'
-            + ' style="flex-shrink:0;padding:3px 8px;border:1px solid ' + (isActive ? 'rgba(255,255,255,.35)' : 'var(--b)') + ';border-radius:6px;font-size:10px;font-weight:600;color:' + (isActive ? '#fff' : 'var(--a)') + ';background:' + (isActive ? 'rgba(255,255,255,.12)' : 'transparent') + ';cursor:pointer;margin-left:4px">'
-            + (_tSafe("common.manage", null, "管理")) + '</span>';
+          manage = '<span role="button" class="wb-space-ov"'
+            + ' title="' + (_tSafe("organizations.detail.open", null, "打开组织管理")) + '"'
+            + ' onclick="event.stopPropagation();app._openOrgManagement(\'' + _escOpt(o.id) + '\');var m=document.getElementById(\'lobbyOrgMenu\');if(m)m.style.display=\'none\'">'
+            + (_tSafe("organizations.switch_org.view", null, "查看空间")) + '</span>';
         }
-        html += '<div onclick="app.switchOrg(\'' + _escOpt(o.id) + '\');var m=document.getElementById(\'lobbyOrgMenu\');if(m)m.style.display=\'none\';app._updateLobbyOrgName()" style="cursor:pointer;padding:7px 12px;border-radius:8px;background:' + bg + ';color:' + fg + ';display:flex;align-items:center;gap:8px;margin:2px 0" onmouseover="if(!this.dataset.active){this.style.background=\'var(--bg)\'}" onmouseout="if(!this.dataset.active){this.style.background=\'transparent\'}" data-active="' + (isActive ? '1' : '') + '">'
-          + '<span style="font-size:13px">🏢</span>'
-          + '<div style="flex:1;min-width:0">'
-          + '<div style="font-size:12px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + (o.name || '') + badge + '</div>'
-          + '<div style="font-size:10px;opacity:.7">' + (o.member_count || 1) + ' ' + (_tSafe("organizations.members", null, "成员")) + ' · ' + (o.role || 'member') + '</div>'
-          + '</div>'
+        html += '<div class="wb-space-item' + (isActive ? ' on' : '') + '"'
+          + ' onclick="app.switchOrg(\'' + _escOpt(o.id) + '\');var m=document.getElementById(\'lobbyOrgMenu\');if(m)m.style.display=\'none\';app._updateLobbyOrgName()">'
+          + '<span class="wb-space-avatar">' + _orgInitials(o) + '</span>'
+          + '<span class="wb-space-t">'
+          + '<b><span class="wb-space-name" title="' + _escOpt(o.name || '') + '">' + _escOpt(o.name || '') + '</span>' + current + '</b>'
+          + '<small>' + (o.member_count || 1) + ' ' + (_tSafe("organizations.members", null, "成员")) + ' · ' + (o.role || 'member') + '</small>'
+          + '</span>'
           + manage
           + '</div>';
       });
-      html += _orgCreateMenuItem('lobbyOrgMenu');
+      html += _orgCreateMenuItem('lobbyOrgMenu', 'wb-space-create');
       menu.innerHTML = html;
     }).catch(function() {
-      menu.innerHTML = '<div style="padding:8px 12px;color:var(--r);font-size:12px">' + (_tSafe("organizations.load_failed", {msg: ""}, "加载失败")) + '</div>';
+      menu.innerHTML = '<div class="wb-space-note" style="color:var(--r)">' + (_tSafe("organizations.load_failed", {msg: ""}, "加载失败")) + '</div>';
     });
   }
   function _updateLobbyOrgName() {
@@ -3838,6 +3858,10 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
       }
       const ov = $('sbOverlay');
       if (ov) ov.classList.remove('show');
+    }
+    if (window._currentView === 'chat' && window.innerWidth < 600) {
+      const sb = $('sidebar');
+      if (sb && sb.classList.contains('sb-drawer-open')) toggleSidebar(true);
     }
   });
 

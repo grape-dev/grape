@@ -13,6 +13,8 @@ Environment=PYTHONUNBUFFERED=1
 Environment=GRAPE_PROCESS_ROLE=server
 Environment=TRUSTED_PROXY_IPS=127.0.0.0/8,::1
 Environment=TRUSTED_PROXY_MARK=
+Environment=GRAPE_FE_PAGE_SIZES=12,24,48
+Environment=GRAPE_FE_PAGE_SIZE_DEFAULT=12
 Environment=GRAPE_PORT=38081
 EnvironmentFile=/etc/grape/grape.env
 # 跨库视图体检（只检查）：迁移发生在进程 import 期，启动前无法修复本次发布的漂移。

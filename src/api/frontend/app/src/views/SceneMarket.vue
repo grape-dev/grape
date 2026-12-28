@@ -139,7 +139,7 @@
               />
             </div>
             <!-- 分页器 -->
-            <div v-if="scenes.length" class="sm__pager">
+            <div v-if="loopTab === 'personal' && scenes.length" class="sm__pager">
               <button class="bt bt-o bt-s" :disabled="page <= 1" @click="goPage(page - 1)">
                 ‹
               </button>
@@ -1051,15 +1051,13 @@ const loopTab = ref('market') // market=Loop 市场（精选+官方模板） per
 function loadList() {
   listLoading.value = true
   const isPersonalTab = loopTab.value === 'personal'
-  let qs =
-    '?sort=' +
-    sort.value +
-    '&page=' +
-    page.value +
-    '&page_size=' +
-    pageSize.value +
-    '&scope=' +
-    (isPersonalTab ? 'user' : 'official')
+  let qs = '?sort=' + sort.value
+  if (isPersonalTab) {
+    qs += '&page=' + page.value + '&page_size=' + pageSize.value
+  } else {
+    qs += '&limit=100000'
+  }
+  qs += '&scope=' + (isPersonalTab ? 'user' : 'official')
   if (q.value) qs += '&q=' + encodeURIComponent(q.value)
   if (!isPersonalTab && activeL1.value) qs += '&cat_l1_id=' + activeL1.value
   if (!isPersonalTab && activeL2.value) qs += '&cat_l2_id=' + activeL2.value

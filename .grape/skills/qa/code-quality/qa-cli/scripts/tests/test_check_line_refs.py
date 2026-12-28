@@ -1,20 +1,3 @@
-"""Unit tests for qa-cli 文档行号引用校验脚本（Issue #4183）。
-
-被验对象：`skills/qa/code-quality/qa-cli/scripts/check_line_refs.py`
-（单文件 python3、零第三方依赖；按 CLI 契约以子进程方式验证退出码 / 判定等级 / 行数基准）。
-
-覆盖点（对应 Issue #4183 验收标准）：
-  - 正例：越界 `L` 引用 → 命中 Critical、退出码 1，输出被引文件 + 实际行数 + 越界行号
-  - 负例：引用全部正确 → 零缺陷、退出码 0
-  - 悬空引用（目标文件不存在）→ Required，退出码 1
-  - 外部 URL / 跨仓限定 → 降级标注，不计缺陷（退出码 0）
-  - 无路径裸 `L数字` → 仅计数（unbound），不判缺陷（退出码 0）
-  - 行数基准：`count("\\n")` + 无尾换行补 1（禁用 `--raw | wc -l`，#4182 口径）
-  - 区间引用 `L1-L9` 首尾各校验一次；`line-refs-ignore` 围栏块豁免
-  - 输入/环境错误 → 退出码 2
-
-Run: python3 -m unittest discover -s skills/qa/code-quality/qa-cli/scripts/tests -v
-"""
 
 import subprocess
 import sys
@@ -29,7 +12,6 @@ SCRIPT = SKILL_DIR / "scripts" / "check_line_refs.py"
 
 
 def run_cli(md_text, files, extra_args=None, md_rel="doc.md", md_dir=None):
-    """在工作区夹具里跑一次脚本；返回 (exit_code, stdout, stderr)。"""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         target_md = root / (md_dir or "") / md_rel
@@ -56,7 +38,6 @@ APP_PY = "l1\nl2\nl3\nl4\nl5\n"
 
 
 class CheckLineRefsPositiveCase(unittest.TestCase):
-    """正例：越界 / 悬空 → 非 0 退出并给出清单。"""
 
     def test_overrun_reference_is_critical(self):
         md = "见 `src/app.py:L99` 的实现。\n"
@@ -91,7 +72,6 @@ class CheckLineRefsPositiveCase(unittest.TestCase):
 
 
 class CheckLineRefsNegativeCase(unittest.TestCase):
-    """负例：无缺陷 → 0 退出。"""
 
     def test_all_references_valid(self):
         md = (
@@ -123,7 +103,7 @@ class CheckLineRefsNegativeCase(unittest.TestCase):
         self.assertIn("✅ 全部通过", out)
 
     def test_pure_anchor_link_is_counted_as_unbound(self):
-        # 纯锚点 `[x](#L12)` 无被引文件 → 仅计入未绑定裸行号，不判缺陷
+
         md = "见 [锚点](#L12) 与 `src/app.py:L2`。\n"
         rc, out, _ = run_cli(md, {"src/app.py": APP_PY})
         self.assertEqual(rc, 0)
@@ -151,10 +131,9 @@ class CheckLineRefsNegativeCase(unittest.TestCase):
 
 
 class CheckLineRefsLineCountBasis(unittest.TestCase):
-    """行数基准：count('\\n') + 无尾换行补 1（与 #4182 的 `--raw | wc -l` 偏差互斥）。"""
 
     def test_no_trailing_newline_last_line_is_in_range(self):
-        # 3 行内容、末行无换行：`wc -l` 只数到 2，真实行数为 3
+
         md = "见 `src/noeol.py:L3`。\n"
         rc, out, _ = run_cli(md, {"src/noeol.py": "a\nb\nc"})
         self.assertEqual(rc, 0)
@@ -168,7 +147,7 @@ class CheckLineRefsLineCountBasis(unittest.TestCase):
         self.assertIn("4 > 文件实际 3 行", out)
 
     def test_trailing_newline_not_double_counted(self):
-        # 5 行内容 + 末尾换行：真实 5 行，不得被算成 6
+
         md = "见 `src/tail.py:L6`。\n"
         rc, out, _ = run_cli(md, {"src/tail.py": APP_PY})
         self.assertEqual(rc, 1)
@@ -183,7 +162,6 @@ class CheckLineRefsLineCountBasis(unittest.TestCase):
 
 
 class CheckLineRefsUsageErrors(unittest.TestCase):
-    """输入 / 环境错误 → 退出码 2。"""
 
     def test_missing_md_argument(self):
         proc = subprocess.run(
@@ -217,7 +195,6 @@ class CheckLineRefsUsageErrors(unittest.TestCase):
 
 
 class CheckLineRefsSelfScan(unittest.TestCase):
-    """本技能自带文档必须零缺陷（示例块已标 `line-refs-ignore`）。"""
 
     def test_skill_docs_scan_clean(self):
         docs = [
@@ -232,5 +209,139 @@ class CheckLineRefsSelfScan(unittest.TestCase):
         self.assertIn("✅ 全部通过", proc.stdout)
 
 
+class CheckLineRefsAtRef(unittest.TestCase):
+
+    def test_at_ref_in_range_is_valid(self):
+        md = "见 `src/app.py@dev#L3`。\n"
+        rc, out, _ = run_cli(md, {"src/app.py": APP_PY})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("✅ 全部通过（1 条引用）", out)
+        self.assertIn("src/app.py@dev", out)
+
+    def test_at_ref_not_double_counted_as_bare(self):
+        md = "见 `src/app.py@dev#L3`。\n"
+        rc, out, _ = run_cli(md, {"src/app.py": APP_PY})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("未绑定裸行号 0 条", out)
+
+    def test_at_ref_overrun_is_critical(self):
+        md = "见 `src/app.py@dev#L99`。\n"
+        rc, out, _ = run_cli(md, {"src/app.py": APP_PY})
+        self.assertEqual(rc, 1)
+        self.assertIn("Critical", out)
+        self.assertIn("99 > 文件实际 5 行", out)
+        self.assertIn("src/app.py@dev", out)
+
+    def test_at_ref_dangling_is_required(self):
+        md = "见 `src/nope.py@dev#L2`。\n"
+        rc, out, _ = run_cli(md, {})
+        self.assertEqual(rc, 1)
+        self.assertIn("Required", out)
+        self.assertIn("悬空引用：目标文件在 dev 不存在", out)
+        self.assertIn("src/nope.py@dev", out)
+        self.assertIn("本地模式按工作区内容近似校验", out)
+
+    def test_at_ref_range_end_overrun_is_critical(self):
+        md = "区间 `src/app.py@dev#L1-L99`。\n"
+        rc, out, _ = run_cli(md, {"src/app.py": APP_PY})
+        self.assertEqual(rc, 1)
+        self.assertIn("Critical", out)
+        self.assertIn("1/99", out)
+
+    def test_local_mode_marks_at_ref_as_approximate(self):
+        md = "见 `src/app.py@dev#L3`。\n"
+        rc, out, _ = run_cli(md, {"src/app.py": APP_PY})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("本地模式按工作区内容近似校验", out)
+
+    def test_require_ref_flags_reference_without_ref(self):
+        md = "见 `src/app.py:L3` 与 `src/app.py@dev#L3`。\n"
+        rc, out, _ = run_cli(md, {"src/app.py": APP_PY}, extra_args=["--require-ref"])
+        self.assertEqual(rc, 1)
+        self.assertIn("Required", out)
+        self.assertIn("缺 @ref", out)
+        rc2, out2, _ = run_cli(md, {"src/app.py": APP_PY})
+        self.assertEqual(rc2, 0, out2)
+        self.assertNotIn("缺 @ref", out2)
+
+    def _run_remote(self, md_text, fake_grape, ref="dev"):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            md = root / "doc.md"
+            md.write_text(md_text, encoding="utf-8")
+            cmd = [
+                sys.executable,
+                str(SCRIPT),
+                "--repo-root", str(root),
+                "--md", str(md),
+                "--repo", "grape-dev/grape-skills",
+                "--ref", ref,
+                "--grape-bin", str(fake_grape),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            return proc.returncode, proc.stdout, proc.stderr
+
+    def _fake_grape(self, tmp_dir):
+        log = Path(tmp_dir) / "refs.log"
+        script = Path(tmp_dir) / "fake-grape.py"
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import base64, json, sys\n"
+            "args = sys.argv[1:]\n"
+            "def val(f):\n"
+            "    return args[args.index(f) + 1] if f in args else ''\n"
+            "ref, path = val('--ref'), val('--path')\n"
+            "open(%r, 'a').write(ref + ':' + path + '\\n')\n"
+            "files = {('dev', 'src/app.py'): 'a\\nb\\nc\\nd\\ne\\n',\n"
+            "         ('2f1ec3e', 'src/app.py'): 'a\\nb\\nc\\nd\\ne\\n',\n"
+            "         ('other', 'src/app.py'): 'a\\nb\\n'}\n"
+            "if (ref, path) not in files:\n"
+            "    sys.stderr.write('HTTP 404: not found\\n')\n"
+            "    sys.exit(1)\n"
+            "print(json.dumps({'content': base64.b64encode(files[(ref, path)].encode()).decode(),\n"
+            "                  'encoding': 'base64'}))\n" % str(log),
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        return script, log
+
+    def test_remote_mode_uses_each_reference_ref(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script, log = self._fake_grape(tmp)
+            md = "见 `src/app.py@dev#L5` 与 `src/app.py@other#L2`。\n"
+            rc, out, _ = self._run_remote(md, script)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("✅ 全部通过（2 条引用）", out)
+            refs = log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("dev:src/app.py", refs)
+            self.assertIn("other:src/app.py", refs)
+
+    def test_remote_mode_at_ref_overrides_cli_ref(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script, _ = self._fake_grape(tmp)
+            md = "见 `src/app.py@other#L4`。\n"
+            rc, out, _ = self._run_remote(md, script)
+            self.assertEqual(rc, 1)
+            self.assertIn("4 > 文件实际 2 行", out)
+            self.assertIn("src/app.py@other", out)
+
+    def test_remote_mode_accepts_sha_ref(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script, log = self._fake_grape(tmp)
+            md = "见 `src/app.py@2f1ec3e#L5`。\n"
+            rc, out, _ = self._run_remote(md, script)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("2f1ec3e:src/app.py", log.read_text(encoding="utf-8"))
+
+    def test_remote_mode_at_ref_dangling(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script, _ = self._fake_grape(tmp)
+            md = "见 `src/app.py@missingref#L1`。\n"
+            rc, out, _ = self._run_remote(md, script)
+            self.assertEqual(rc, 1)
+            self.assertIn("悬空引用：目标文件在 missingref 不存在", out)
+
+
 if __name__ == "__main__":
     unittest.main()
+

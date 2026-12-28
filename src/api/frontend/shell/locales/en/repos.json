@@ -17,6 +17,7 @@
     "my_projects": "My Projects",
     "search_placeholder": "Search projects",
     "from_template": "From Template",
+    "view_all_templates": "View all templates →",
     "refresh_btn": "↻ Refresh",
     "refresh_title": "Refresh repository list from GitCode",
     "hello": "Hello, ",
@@ -158,7 +159,7 @@
     "retry": "Retry",
     "err_no_platform": "No platform available for repository creation; bind a platform or configure credentials first"
   },
-  "brand_sub": "Agentic DevOps",
+  "brand_sub": "AI NATIVE DEVOPS",
   "repositories": "Repositories",
   "sync_from_gitcode": "Sync Repositories",
   "hosted": "Hosted",

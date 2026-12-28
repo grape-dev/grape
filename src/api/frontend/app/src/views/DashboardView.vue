@@ -465,9 +465,6 @@
                       nodeSkill(node)
                     }}</span>
                     <span v-else class="ap-nd-none">none</span>
-                    <span v-if="node.is_user_skill" class="dbv-skill-badge">{{
-                      t('dv2.skill_user_badge', { owner: node.skill_owner || '-' })
-                    }}</span>
                   </template>
                   <span v-else class="ap-nd-none">{{
                     flowEditing ? t('agent_disabled') : 'none'
@@ -7038,7 +7035,7 @@ onBeforeUnmount(function () {
   display: flex;
   flex-direction: column;
   align-items: center;
-  margin-top: 8px;
+  margin-bottom: 8px;
 }
 .ap-nd-plugtags {
   display: flex;

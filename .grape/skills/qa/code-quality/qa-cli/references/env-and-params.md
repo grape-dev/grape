@@ -19,7 +19,7 @@
 | `ACCOUNT` | **个人账号（webhook 触发人 `actor`，与仓库属主解耦，可能是机器人账号）** | **仅作 actor 用途**：A2A payload `account` 字段、评论署名说明；**禁止用作 `--owner`**（它是「谁触发了事件」，不是「仓库属主」，误用会打到错误仓库） |
 | `ISSUE_NUMBER` | Issue 编号（数字，无 # 前缀） | A2A `issue_number` |
 | `GRAPE_ISSUE_ID` | 需求卡片内部 id（issue 表主键，int） | `pending-review`/`review-pass`/`review-reject` 的 `--issue_id` 用此值（非 ISSUE_NUMBER）；未注入时降级用 `issues detail` 解析 |
-| `PR_NUMBER` | PR 编号 | `--number "$PR_NUMBER"` / A2A `pr_number` |
+| `PR_NUMBER` | PR 编号 | `--number "$PR_NUMBER"`；评论/`review_points` 引用；**A2A `pr_number` 固定 `0`**（PR 编号只写 `context`） |
 | `GRAPE_SCENE_ID` | 当前 Issue 绑定的场景 ID（未选定=空串） | `grape scenes detail --scene_id "$GRAPE_SCENE_ID" --repo "$REPO_FULL_NAME" --issue_number "$ISSUE_NUMBER"` 取场景节点，判断 A2A 目标 |
 | `GRAPE_WORK_BRANCH` | 目标合入分支（PR 的 base；缺省取仓库默认分支，如 main/master） | 变更检视/工作流审查判断基准；`qa-runbook-analysis.md` Step A1 解析为 `$WORK_BRANCH` |
 | `AGENT_NAME` / `BOT_USERNAME` | `AGENT_NAME`=Agent 显示名；`BOT_USERNAME`=Bot 在 VCS 平台的用户名（缺省时仅按 `bot` 后缀判据） | 评论 body 前缀 `[$AGENT_NAME]`（构造 `--json` 时用双引号展开）；`issue_comment` 入口的评论作者判定 |

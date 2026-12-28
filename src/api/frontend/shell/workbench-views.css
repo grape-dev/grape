@@ -1274,8 +1274,8 @@
   background: var(--c);
   box-shadow: var(--wb-card-shadow);
 }
-#pageContent .lobby .lobby-tabs { border: 0; background: var(--wb-side); box-shadow: none; }
-#pageContent .lobby .rs-tab-act { background: var(--c); color: var(--wb-ink); box-shadow: 0 1px 2px #0002; }
+#pageContent .lobby .lobby-tabs { border: 0; background: var(--chip-bg); box-shadow: none; }
+#pageContent .lobby .rs-tab-act { background: var(--c); color: var(--wb-ink); box-shadow: 0 1px 2px rgba(0, 0, 0, .07); }
 
 @media (min-width: 1120px) {
   #pageContent .obv .obv-shell {
@@ -2833,7 +2833,7 @@ body {
     .kb-page-btn, .wb-scene-apply, .wb-loop-create, .dbv-addbtn-sm, .dbv-rec-add, .dbv-rec-btn, .dbv-rec-btn-p, .dbv-detect-btn,
     .apv-logbtn, .apv-tpl-more, .apv-cf-add,
     .rtv-addbtn, .rtv-wbtn, .rtv-wbtn-scope, .rtv-cred-fullbtn, .rtv-cred-gen, .rtv-ed-alias, .rtv-plat-btn, .rtv-plugin-add, .rtv-plugin-request,
-    .rtv-readd, .rtv-reset-btn, .rv-dd-btn, .rv-cred-hint-btn, .sv__unhost-btn,
+    .rtv-readd, .rtv-reset-btn, .rv-cred-hint-btn, .sv__unhost-btn,
     .ac__back, .ac__betabtn, .ac__keybtn, .ac__revoke-btn, .ac__unbind-btn, .ac__modebtn, .admv-gcred-revoke, .ag__back,
     .sk__back-btn, .sk__pkg-viewmd, .sk__upload-btn, .skm-cta, .skm-ghost, .skd-back, .skd-btn, .skd-btn-primary, .skd-btn-danger, .skd-dl,
     .template-card-item-btn, .ws-empty-btn2, .pm__create-btn, .pm__credadd, .pm__del-btn, .pm__upload-btn, .pm-detail-back,
@@ -2899,7 +2899,7 @@ body {
     .kb-page-btn, .wb-scene-apply, .wb-loop-create, .dbv-addbtn-sm, .dbv-rec-add, .dbv-rec-btn, .dbv-rec-btn-p, .dbv-detect-btn,
     .apv-logbtn, .apv-tpl-more, .apv-cf-add,
     .rtv-addbtn, .rtv-wbtn, .rtv-wbtn-scope, .rtv-cred-fullbtn, .rtv-cred-gen, .rtv-ed-alias, .rtv-plat-btn, .rtv-plugin-add, .rtv-plugin-request,
-    .rtv-readd, .rtv-reset-btn, .rv-dd-btn, .rv-cred-hint-btn, .sv__unhost-btn,
+    .rtv-readd, .rtv-reset-btn, .rv-cred-hint-btn, .sv__unhost-btn,
     .ac__back, .ac__betabtn, .ac__keybtn, .ac__revoke-btn, .ac__unbind-btn, .ac__modebtn, .admv-gcred-revoke, .ag__back,
     .sk__back-btn, .sk__pkg-viewmd, .sk__upload-btn, .skm-cta, .skm-ghost, .skd-back, .skd-btn, .skd-btn-primary, .skd-btn-danger, .skd-dl,
     .template-card-item-btn, .ws-empty-btn2, .pm__create-btn, .pm__credadd, .pm__del-btn, .pm__upload-btn, .pm-detail-back,
@@ -2951,7 +2951,7 @@ body {
     .kb-page-btn, .wb-scene-apply, .wb-loop-create, .dbv-addbtn-sm, .dbv-rec-add, .dbv-rec-btn, .dbv-rec-btn-p, .dbv-detect-btn,
     .apv-logbtn, .apv-tpl-more, .apv-cf-add,
     .rtv-addbtn, .rtv-wbtn, .rtv-wbtn-scope, .rtv-cred-fullbtn, .rtv-cred-gen, .rtv-ed-alias, .rtv-plat-btn, .rtv-plugin-add, .rtv-plugin-request,
-    .rtv-readd, .rtv-reset-btn, .rv-dd-btn, .rv-cred-hint-btn, .sv__unhost-btn,
+    .rtv-readd, .rtv-reset-btn, .rv-cred-hint-btn, .sv__unhost-btn,
     .ac__back, .ac__betabtn, .ac__keybtn, .ac__revoke-btn, .ac__unbind-btn, .ac__modebtn, .admv-gcred-revoke, .ag__back,
     .sk__back-btn, .sk__pkg-viewmd, .sk__upload-btn, .skm-cta, .skm-ghost, .skd-back, .skd-btn, .skd-btn-primary, .skd-btn-danger, .skd-dl,
     .template-card-item-btn, .ws-empty-btn2, .pm__create-btn, .pm__credadd, .pm__del-btn, .pm__upload-btn, .pm-detail-back,
@@ -2974,7 +2974,7 @@ body {
     .kb-page-btn, .wb-scene-apply, .wb-loop-create, .dbv-addbtn-sm, .dbv-rec-add, .dbv-rec-btn, .dbv-rec-btn-p, .dbv-detect-btn,
     .apv-logbtn, .apv-tpl-more, .apv-cf-add,
     .rtv-addbtn, .rtv-wbtn, .rtv-wbtn-scope, .rtv-cred-fullbtn, .rtv-cred-gen, .rtv-ed-alias, .rtv-plat-btn, .rtv-plugin-add, .rtv-plugin-request,
-    .rtv-readd, .rtv-reset-btn, .rv-dd-btn, .rv-cred-hint-btn, .sv__unhost-btn,
+    .rtv-readd, .rtv-reset-btn, .rv-cred-hint-btn, .sv__unhost-btn,
     .ac__back, .ac__betabtn, .ac__keybtn, .ac__revoke-btn, .ac__unbind-btn, .ac__modebtn, .admv-gcred-revoke, .ag__back,
     .sk__back-btn, .sk__pkg-viewmd, .sk__upload-btn, .skm-cta, .skm-ghost, .skd-back, .skd-btn, .skd-btn-primary, .skd-btn-danger, .skd-dl,
     .template-card-item-btn, .ws-empty-btn2, .pm__create-btn, .pm__credadd, .pm__del-btn, .pm__upload-btn, .pm-detail-back,
@@ -4017,7 +4017,6 @@ body {
   background: var(--wb-hover) !important;
   color: var(--wb-ink) !important;
 }
-#mainView #pageContent .sm .sm__pager { display: none; }
 
 /* 技能市场页沿用 Loop 市场页的扁平分区与卡片，另配搜索条、计数与排序分段。 */
 #mainView #pageContent .sm .wb-market-section .sk-toolbar {

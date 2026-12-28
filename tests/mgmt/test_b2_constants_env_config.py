@@ -357,8 +357,10 @@ def test_ui_config_unset_uses_undecided_placeholders(monkeypatch):
                  "GRAPE_FE_PAGE_SIZE_DEFAULT", "GRAPE_FE_PAGE_SIZES"):
         monkeypatch.delenv(name, raising=False)
     cfg = ff.ui_config()
-    for key in ("hover_close_delay_ms", "drag_threshold_px", "page_size_default", "page_sizes"):
+    for key in ("hover_close_delay_ms", "drag_threshold_px"):
         assert isinstance(cfg[key], str) and cfg[key].startswith("<undecided:")
+    assert cfg["page_size_default"] == 12
+    assert cfg["page_sizes"] == [12, 24, 48]
 
 
 def test_ui_config_env_override(monkeypatch):
@@ -381,5 +383,5 @@ def test_ui_config_invalid_env_keeps_placeholders(monkeypatch):
     cfg = ff.ui_config()
     assert isinstance(cfg["hover_close_delay_ms"], str)
     assert isinstance(cfg["drag_threshold_px"], str)
-    assert isinstance(cfg["page_size_default"], str)
-    assert isinstance(cfg["page_sizes"], str)
+    assert cfg["page_size_default"] == 12
+    assert cfg["page_sizes"] == [12, 24, 48]
