@@ -7661,6 +7661,12 @@ def resolve_user_id_by_platform_login(provider: str, platform_login: str) -> Any
     return _impl(provider, platform_login)
 
 
+def resolve_user_id_by_pat_login(provider: str, platform_login: str) -> Any:
+    from src.domains.mgmt.auth.grape_account_db import resolve_user_id_by_pat_login as _impl
+
+    return _impl(provider, platform_login)
+
+
 def has_refresh_token(user_id: 'str | int', provider: str) -> bool:
     from src.domains.mgmt.auth.grape_account_db import _has_refresh_token as _impl
 

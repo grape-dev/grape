@@ -1540,6 +1540,55 @@ def resolve_user_id_by_platform_login(provider: str, platform_login: str) -> int
         log.warning(f"resolve_user_id_by_platform_login failed ({provider}/{platform_login}): {e}")
         return 0
 
+
+def resolve_user_id_by_pat_login(provider: str, platform_login: str) -> int | str:
+    prov = str(provider or "").strip().lower()
+    login = str(platform_login or "").strip().lower()
+    if not prov or not login:
+        return 0
+    try:
+        with db_lock:
+            c = _mg_db.cursor()
+            c.execute(
+                "SELECT uc.user_id, COALESCE(uc.config_json,'') FROM user_credentials uc "
+                "JOIN grape_accounts ga ON ga.id=uc.user_id AND ga.status=1 "
+                "WHERE (LOWER(uc.provider)=? AND COALESCE(uc.kind,'')='pat') "
+                "OR (LOWER(uc.provider)=? AND COALESCE(uc.kind,'')='')",
+                (prov, f"{prov}_pat"))
+            rows = c.fetchall() or []
+    except Exception as e:
+        log.warning(f"resolve_user_id_by_pat_login failed ({provider}/{platform_login}): {e}")
+        return 0
+    import json as _json
+    from src.domains.mgmt.auth.credential_crypto import decrypt
+    matched: set[str] = set()
+    for row in rows:
+        if not row:
+            continue
+        uid = str(row[0] if row[0] is not None else "").strip()
+        if not uid or uid == "0":
+            continue
+        raw = str(row[1] or "")
+        if not raw:
+            continue
+        try:
+            cfg = _json.loads(decrypt(raw))
+        except Exception:
+            continue
+        if not isinstance(cfg, dict):
+            continue
+        if not str(cfg.get("token") or "").strip():
+            continue
+        cfg_login = str(cfg.get("login") or "").strip().lower()
+        if cfg_login and cfg_login == login:
+            matched.add(uid)
+    if len(matched) == 1:
+        return next(iter(matched))
+    if len(matched) > 1:
+        log.warning(f"resolve_user_id_by_pat_login ambiguous ({provider}/{platform_login}): "
+                    f"matched_users={len(matched)}")
+    return 0
+
 def _identity_meta(meta_json: str) -> dict:
     import json as _json
     try:
