@@ -192,10 +192,27 @@ def _cleanup_session_auth_file(cwd: str, auth_file: "str | None",
             _glob.glob(os.path.join(cwd, AUTH_SHIM_GLOB)) + \
             _glob.glob(os.path.join(cwd, ENV_FILE_GLOB)):
         try:
-            if os.path.getmtime(_stale) < cutoff:
-                os.unlink(_stale)
-        except OSError:
+            if os.path.getmtime(_stale) >= cutoff:
+                continue
+        except FileNotFoundError:
+            continue
+        except OSError as _exc:
+            log.warning("cleanup: failed to stat stale candidate %s: %s", _stale, _exc)
+            audit_credential_file_event("stale_remove", source="cleanup",
+                                        task_id=task_id, path=_stale,
+                                        result="failed",
+                                        detail=type(_exc).__name__)
+            continue
+        try:
+            os.unlink(_stale)
+        except FileNotFoundError:
             pass
+        except OSError as _exc:
+            log.warning("cleanup: failed to remove stale file %s: %s", _stale, _exc)
+            audit_credential_file_event("stale_remove", source="cleanup",
+                                        task_id=task_id, path=_stale,
+                                        result="failed",
+                                        detail=type(_exc).__name__)
         else:
             audit_credential_file_event("stale_remove", source="cleanup",
                                         task_id=task_id, path=_stale, result="ok")

@@ -1032,3 +1032,74 @@ def test_shim_whitespace_only_explicit_token_does_not_leave_blank_value(tmp_path
         env=child_env, capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout == "", f"blank token stayed set: {proc.stdout!r}"
+
+
+# ---------------------------------------------------------------------------
+# 设备域复审 F4（PR #3256 @d6615665）：陈旧文件清扫审计必须与磁盘事实一致
+# ---------------------------------------------------------------------------
+
+
+def _audit_records(caplog, action):
+    import json
+    recs = [json.loads(r.message.split("credential_file_audit ", 1)[1])
+            for r in caplog.records if "credential_file_audit" in r.message]
+    return [r for r in recs if r["action"] == action]
+
+
+def test_stale_cleanup_retained_file_writes_no_audit(tmp_path, caplog):
+    """F4：mtime 未过 cutoff 的保留文件不得写 stale_remove 审计。"""
+    import logging
+
+    from src.domains.runtime.agents.executor import _cleanup_session_auth_file
+
+    keep = tmp_path / ".grape-sess-keep1234.tok"
+    keep.write_text("tk_keep_secret\n", encoding="utf-8")
+    started = time.time()
+    with caplog.at_level(logging.INFO, logger="src.domains.runtime.engine.session_token_env"):
+        _cleanup_session_auth_file(str(tmp_path), None, started, None, task_id="4758")
+    assert keep.exists()
+    assert _audit_records(caplog, "stale_remove") == []
+    assert "tk_keep_secret" not in caplog.text
+
+
+def test_stale_cleanup_removes_old_file_with_audit(tmp_path, caplog):
+    """F4：过期陈旧文件删除成功才写 stale_remove ok。"""
+    import logging
+
+    from src.domains.runtime.agents.executor import _cleanup_session_auth_file
+
+    old = tmp_path / ".grape-sess-old12345.tok"
+    old.write_text("tk_old_secret\n", encoding="utf-8")
+    started = time.time()
+    os.utime(old, (started - 7 * 3600, started - 7 * 3600))
+    with caplog.at_level(logging.INFO, logger="src.domains.runtime.engine.session_token_env"):
+        _cleanup_session_auth_file(str(tmp_path), None, started, None, task_id="4758")
+    assert not old.exists()
+    hit = _audit_records(caplog, "stale_remove")
+    assert hit and hit[0]["path"] == str(old) and hit[0]["result"] == "ok"
+
+
+def test_stale_cleanup_unlink_failure_writes_failed_audit(tmp_path, caplog, monkeypatch):
+    """F4：陈旧文件删除失败必须留 failed 审计（含异常类型），不得静默。"""
+    import logging
+
+    from src.domains.runtime.agents import executor
+
+    old = tmp_path / ".grape-sess-fail123.tok"
+    old.write_text("tk_fail_secret\n", encoding="utf-8")
+    started = time.time()
+    os.utime(old, (started - 7 * 3600, started - 7 * 3600))
+    real_unlink = os.unlink
+
+    def _boom(path):
+        if str(path) == str(old):
+            raise OSError("busy")
+        return real_unlink(path)
+
+    monkeypatch.setattr(executor.os, "unlink", _boom)
+    with caplog.at_level(logging.INFO, logger="src.domains.runtime.engine.session_token_env"):
+        executor._cleanup_session_auth_file(str(tmp_path), None, started, None, task_id="4758")
+    assert old.exists()
+    hit = _audit_records(caplog, "stale_remove")
+    assert hit and hit[0]["path"] == str(old)
+    assert hit[0]["result"] == "failed" and hit[0]["detail"] == "OSError"
