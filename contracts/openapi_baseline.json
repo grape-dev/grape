@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 553,
-  "min_endpoint_count": 497,
+  "endpoint_count": 555,
+  "min_endpoint_count": 499,
   "groups": [
     "a2a",
     "agents",
@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "add user-defined observability dashboards and task event stream",
-  "source_commit": "e998c871240af24c6ffdf39fdb0401166d44b7e0"
+  "change_reason": "add user-defined observability dashboards and task event stream (async generate job)",
+  "source_commit": "229ef1b815"
 }

@@ -32,7 +32,7 @@ LOCALES = SHELL / "locales"
 # keys and PR #4547 llm-broker admin keys): both sides bumped the four page
 # cacheVers independently -> union bumps one more step
 # (index 289 / admin 20261224-15 / register,forgot 242), fingerprint recomputed.
-LOCALE_FINGERPRINT = '8c7b2e6b5a5a7b9c'
+LOCALE_FINGERPRINT = '074a7c92fb4f9a4e'
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
@@ -88,10 +88,10 @@ LOCALE_FINGERPRINT = '8c7b2e6b5a5a7b9c'
 # 2026-12-25（#4547）：llm-broker 新增词条，index 286→287 / register,forgot 239→240
 # （admin 已在同 PR 抬至 20261224-13），指纹不变。
 CACHE_VER = {
-    'index.html': ('297', '53'),
-    'admin.html': ('20261226-4', '20261114-23'),
-    'register.html': ('250', '45'),
-    'forgot.html': ('250', '45'),
+    'index.html': ('298', '53'),
+    'admin.html': ('20261226-5', '20261114-23'),
+    'register.html': ('251', '45'),
+    'forgot.html': ('251', '45'),
 }
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
 PAGE_PATTERN = {

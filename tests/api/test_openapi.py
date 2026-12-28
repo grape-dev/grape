@@ -341,6 +341,7 @@ EXPECTED_PUBLIC = {
     "obs_dashboards_create": ("post", "/api/obs/dashboards"),
     "obs_dashboards_delete": ("delete", "/api/obs/dashboards/{dashboard_id}"),
     "obs_dashboards_generate": ("post", "/api/obs/dashboards/generate"),
+    "obs_dashboards_generate_job": ("get", "/api/obs/dashboards/generate/jobs/{job_id}"),
     "obs_dashboards_get": ("get", "/api/obs/dashboards/{dashboard_id}"),
     "obs_dashboards_list": ("get", "/api/obs/dashboards"),
     "obs_dashboards_update": ("put", "/api/obs/dashboards/{dashboard_id}"),
