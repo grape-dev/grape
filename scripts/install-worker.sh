@@ -1483,6 +1483,8 @@ else
   log "Warning: no 'grape' CLI installed in $VENV/bin; 'git-repo commits --sha' is unavailable on this worker (worker keeps running)."
 fi
 
+VENV_ENTRY_DOCTOR_TIMEOUT="${GRAPE_VENV_ENTRY_DOCTOR_TIMEOUT:-30}"
+
 _verify_grape_venv_entry() {
   _doc_bin="$VENV/bin/grape"
   if [ ! -x "$_doc_bin" ]; then
@@ -1495,7 +1497,7 @@ _verify_grape_venv_entry() {
     return 0
   fi
   _doc_rc=0
-  ( cd "$INSTALL_DIR" && env -u PYTHONHOME -u PYTHONPATH PATH="$VENV/bin:$PATH" timeout 30 "$_doc_bin" doctor --json-out >"$_doc_file" 2>/dev/null ) || _doc_rc=$?
+  ( cd "$INSTALL_DIR" && env -u PYTHONHOME -u PYTHONPATH PATH="$VENV/bin:$PATH" timeout "$VENV_ENTRY_DOCTOR_TIMEOUT" "$_doc_bin" doctor --json-out >"$_doc_file" 2>/dev/null ) || _doc_rc=$?
   _doc_parsed="$(env -u PYTHONHOME -u PYTHONPATH "$VENV/bin/python" - "$_doc_file" <<'PY' 2>/dev/null || true
 import json, sys
 try:

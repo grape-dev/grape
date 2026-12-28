@@ -1108,6 +1108,26 @@ def _ensure_wheels_impl(py_version: str = "") -> str:
     return WHEELS_DIR
 
 
+def ensure_wheels(py_version: str = "") -> str:
+    """公开入口：准备 worker 依赖 wheel 缓存并返回目录路径。"""
+    return _ensure_wheels(py_version)
+
+
+def ensure_grape_cli_wheel(whl_dir: str) -> str:
+    """公开入口：确保 wheels 目录内存在满足下限的 grape-cli 轮子。"""
+    return _ensure_grape_cli_wheel(whl_dir)
+
+
+def grape_wheel_files(whl_dir: str) -> list[str]:
+    """公开入口：列出 wheels 目录中的 grape / grape_cli 轮子文件名。"""
+    return _grape_wheel_files(whl_dir)
+
+
+def wheel_version(whl_name: str) -> tuple[int, ...] | None:
+    """公开入口：解析 wheel 文件名中的发行版本号。"""
+    return _wheel_version(whl_name)
+
+
 def _wheels_fingerprint() -> str:
     h = hashlib.sha256()
     try:

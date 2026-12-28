@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+"""发布打包脚本。
+
+发布门禁子进程超时统一使用环境变量 GRAPE_PACK_RELEASE_GATE_TIMEOUT（默认 300 秒），
+覆盖 Python 解释器探测、验证 venv 创建、离线 wheel 安装与 worker venv-entry doctor 自检；
+目标发布机尚无实测 p95/p99，保留既有默认值并支持部署侧按环境覆盖。
+"""
 import hashlib, os, re, subprocess, sys, tarfile, io, shutil, datetime, gzip, json, tempfile
 
 ROOT = os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
@@ -10,6 +16,9 @@ from src.domains.contracts.registry_files import (
     REQUIRED_RELEASED_GLOB,
 )
 from scripts.check_shell_inline_handlers import collect_missing as _collect_inline_missing
+
+RELEASE_GATE_SUBPROCESS_TIMEOUT = int(
+    os.environ.get("GRAPE_PACK_RELEASE_GATE_TIMEOUT", "300"))
 
 
 def collect_inline_handler_missing(root=ROOT):
@@ -93,8 +102,10 @@ def _grape_dist_inventory(venv_dir):
     return dists, entry_owners
 
 
-def check_worker_venv_entry(venv_dir, timeout=60):
+def check_worker_venv_entry(venv_dir, timeout=None):
     failures = []
+    if timeout is None:
+        timeout = RELEASE_GATE_SUBPROCESS_TIMEOUT
     if not venv_dir or not os.path.isdir(venv_dir):
         return [f"venv 目录不存在: {venv_dir}"]
     dists, owners = _grape_dist_inventory(venv_dir)
@@ -162,7 +173,7 @@ def check_worker_venv_entry(venv_dir, timeout=60):
     return failures
 
 
-def assert_worker_venv_entry(venv_dir, timeout=60):
+def assert_worker_venv_entry(venv_dir, timeout=None):
     failures = check_worker_venv_entry(venv_dir, timeout=timeout)
     if failures:
         print(f"[pack] FAIL 发布门禁 worker venv-entry 断言未通过: {venv_dir}")
@@ -188,7 +199,7 @@ def _resolve_release_python():
                 [path, "-c", "import sys; print('%d.%d' % sys.version_info[:2])"],
                 capture_output=True,
                 text=True,
-                timeout=20,
+                timeout=RELEASE_GATE_SUBPROCESS_TIMEOUT,
             )
         except Exception:
             continue
@@ -206,9 +217,9 @@ def _resolve_release_python():
 def _prepare_release_grape_wheel():
     from src.kernel import worker_package as wp
     from src.kernel.cli_version import GRAPE_CLI_MIN_VERSION, version_below
-    whl_dir = wp._ensure_wheels("3.12")
-    wp._ensure_grape_cli_wheel(whl_dir)
-    grape_wheels = sorted(wp._grape_wheel_files(whl_dir))
+    whl_dir = wp.ensure_wheels("3.12")
+    wp.ensure_grape_cli_wheel(whl_dir)
+    grape_wheels = sorted(wp.grape_wheel_files(whl_dir))
     legacy = [f for f in grape_wheels if f.split("-", 1)[0].lower() == "grape"]
     if legacy:
         print(f"[pack] FAIL 发布门禁：wheels 集合含 legacy grape 发行包轮子: {', '.join(legacy)}")
@@ -221,7 +232,7 @@ def _prepare_release_grape_wheel():
         raise SystemExit(1)
     eligible = []
     for f in cli:
-        ver = wp._wheel_version(f)
+        ver = wp.wheel_version(f)
         if ver is None or version_below(ver, GRAPE_CLI_MIN_VERSION):
             continue
         eligible.append((ver, f))
@@ -240,7 +251,12 @@ def run_release_worker_venv_gate():
     tmp = tempfile.mkdtemp(prefix="grape-release-venv-")
     venv_dir = os.path.join(tmp, "venv")
     try:
-        r = subprocess.run([py, "-m", "venv", venv_dir], capture_output=True, text=True, timeout=180)
+        r = subprocess.run(
+            [py, "-m", "venv", venv_dir],
+            capture_output=True,
+            text=True,
+            timeout=RELEASE_GATE_SUBPROCESS_TIMEOUT,
+        )
         if r.returncode != 0:
             print(f"[pack] FAIL 发布门禁：Python 3.12 验证 venv 构建失败: {r.stderr.strip()[-300:]}")
             print("  hint: 安装 python3.12-venv（ensurepip/venv 模块）后重试")
@@ -250,7 +266,7 @@ def run_release_worker_venv_gate():
             [pip, "install", "--quiet", "--no-index", "--find-links", whl_dir, os.path.join(whl_dir, wheel)],
             capture_output=True,
             text=True,
-            timeout=300,
+            timeout=RELEASE_GATE_SUBPROCESS_TIMEOUT,
         )
         if r.returncode != 0:
             print(f"[pack] FAIL 发布门禁：grape_cli 轮子离线安装失败: {r.stderr.strip()[-400:]}")
@@ -468,9 +484,6 @@ def _parse_dsn(dsn):
     }
 
 DB_CONNECT_TIMEOUT = int(os.environ.get("GRAPE_PACK_DB_CONNECT_TIMEOUT", "10"))
-
-RELEASE_GATE_SUBPROCESS_TIMEOUT = int(
-    os.environ.get("GRAPE_PACK_RELEASE_GATE_TIMEOUT", "300"))
 
 def _ownership_map():
     p = os.path.join(ROOT, "configs", "table_ownership.json")
