@@ -1,16 +1,22 @@
 """本仓流水线观测快照（`grape_t_obs_repo_pipeline_snapshot`）。
 
-数值来源（Issue #8338 B2 台账；均可经环境变量覆盖，非法值回落默认；无实测项登记待决策占位）：
-- ACCESS_TRIGGER_SEC 默认 300s（界 30..86400）：来源=五源登记：<undecided: 缺访问触发刷新频率与陈旧容忍度测量>；待决策占位，非最终策略值；env OBS_REPO_PIPELINE_ACCESS_TRIGGER_SEC；
-- ACTIVE_REFRESH_SEC 默认 1800s（界 600..7200）：来源=五源登记：<undecided: 缺活跃仓刷新周期要求>；待决策占位，非最终策略值；env OBS_REPO_PIPELINE_ACTIVE_REFRESH_SEC；
-- ACTIVE_WINDOW_SEC 默认 86400s（界 600..604800）：来源=五源登记：<undecided: 缺活跃窗口业务定义>；待决策占位，非最终策略值；env OBS_REPO_PIPELINE_ACTIVE_WINDOW_SEC；
-- VCS_MAX_PAGES 默认 60（界 1..500）：来源=五源登记：<undecided: 缺仓库 issue/PR 规模实测>；待决策占位，非最终策略值；env OBS_REPO_PIPELINE_VCS_MAX_PAGES；
-- VCS_TIMEOUT 默认 30s（界 5..120）：来源=五源登记：<undecided: 缺 VCS 上游响应耗时实测>；待决策占位，非最终策略值；env OBS_REPO_PIPELINE_VCS_TIMEOUT；
-- EVENT_PAGE_SIZE 默认 5000（界 100..50000）：来源=五源登记：<undecided: 缺事件表单仓规模与查询耗时实测>；待决策占位，非最终策略值；env OBS_REPO_PIPELINE_EVENT_PAGE_SIZE；
-- EVENT_MAX_ROWS 默认 200000（界 1000..2000000）：来源=五源登记：<undecided: 缺单仓事件量实测>；待决策占位，非最终策略值；env OBS_REPO_PIPELINE_EVENT_MAX_ROWS；
-- VCS_ERROR_MAX_LEN 默认 500（界 100..5000）：来源=五源登记：<undecided: 缺错误日志可读性与存储约束要求>；待决策占位，非最终策略值；env OBS_REPO_PIPELINE_VCS_ERROR_MAX_LEN；
-- BATCH_PR_THRESHOLD 默认 10（界 1..1000）：来源=五源登记：<undecided: 缺批处理判定业务要求>；待决策占位，非最终策略值；env OBS_REPO_PIPELINE_BATCH_PR_THRESHOLD；
-- REFRESH_LOCK_TTL 默认 600s（界 60..3600）：来源=五源登记：<undecided: 缺刷新耗时实测>；待决策占位，非最终策略值；env OBS_REPO_PIPELINE_REFRESH_LOCK_TTL。
+数值来源（Issue #8338 B2 台账；env 未设置或非法时按占位行为运行，不落未测量默认值）：
+- ACCESS_TRIGGER_SEC：<undecided: 缺访问触发刷新频率与陈旧容忍度测量>；env OBS_REPO_PIPELINE_ACCESS_TRIGGER_SEC；未设置时不按访问陈旧度自动触发刷新（手动/强制刷新保留）。
+- ACTIVE_REFRESH_SEC：<undecided: 缺活跃仓刷新周期要求>；env OBS_REPO_PIPELINE_ACTIVE_REFRESH_SEC；未设置时不执行活跃仓后台刷新。
+- ACTIVE_WINDOW_SEC：<undecided: 缺活跃窗口业务定义>；env OBS_REPO_PIPELINE_ACTIVE_WINDOW_SEC；未设置时不执行活跃仓后台刷新。
+- LOOP_TICK_SEC：<undecided: 缺刷新耗时与调度周期要求>；env OBS_REPO_PIPELINE_LOOP_TICK_SEC；未设置时不启动后台刷新循环。
+- VCS_MAX_PAGES：<undecided: 缺仓库 issue/PR 规模实测>；env OBS_REPO_PIPELINE_VCS_MAX_PAGES；未设置时使用 VcsApiClient 默认分页上限。
+- VCS_TIMEOUT：<undecided: 缺 VCS 上游响应耗时实测>；env OBS_REPO_PIPELINE_VCS_TIMEOUT；未设置时使用 VcsApiClient 默认超时。
+- VCS_LIST_PER_PAGE：来源=平台/厂商限额（GitHub/GitLab 列表接口 per_page 上限 100），由 VcsApiClient 公共方法默认参数承载。
+- EVENT_PAGE_SIZE：<undecided: 缺事件表单仓规模与查询耗时实测>；env OBS_REPO_PIPELINE_EVENT_PAGE_SIZE；未设置时单次不分页查询。
+- EVENT_MAX_ROWS：<undecided: 缺单仓事件量实测>；env OBS_REPO_PIPELINE_EVENT_MAX_ROWS；未设置时不截断。
+- EVENT_LOOKBACK_DAYS：<undecided: 缺时区与事件入库延迟测量>；env OBS_REPO_PIPELINE_EVENT_LOOKBACK_DAYS；未设置时不额外回溯（从窗口起始日 UTC 起查）。
+- OPEN_AGE_GE2_DAYS / OPEN_AGE_GE7_DAYS：<undecided: 缺未闭环分档业务定义>；env OBS_REPO_PIPELINE_OPEN_AGE_GE2_DAYS / OBS_REPO_PIPELINE_OPEN_AGE_GE7_DAYS；未设置时不归档对应 open_ge2d / open_ge7d 分档。
+- MONTHLY_WINDOW_DAYS / MONTHLY_FUTURE_SKEW_DAYS：<undecided: 缺月度统计口径业务定义>；env OBS_REPO_PIPELINE_MONTHLY_WINDOW_DAYS / OBS_REPO_PIPELINE_MONTHLY_FUTURE_SKEW_DAYS；未设置时不统计月度 cohort/闭环/垃圾率。
+- VCS_ERROR_MAX_LEN：<undecided: 缺错误日志可读性与存储约束要求>；env OBS_REPO_PIPELINE_VCS_ERROR_MAX_LEN；未设置时保留完整错误文本。
+- BATCH_PR_THRESHOLD：<undecided: 缺批处理判定业务要求>；env OBS_REPO_PIPELINE_BATCH_PR_THRESHOLD；未设置时不判定批量关闭 PR。
+- REFRESH_LOCK_TTL：<undecided: 缺刷新耗时实测>；env OBS_REPO_PIPELINE_REFRESH_LOCK_TTL；未设置时沿用 distributed_lock 既有默认 TTL。
+- 前端轮询与分级阈值（POLL_MAX_COUNT / POLL_INTERVAL_MS / GARBAGE_RATE_ALERT / GARBAGE_RATE_WARN / SUCCESS_RATE_GOOD / SUCCESS_RATE_WARN）：<undecided: 缺刷新耗时与分级业务定义>；由 src/api/frontend_flags.py 下发（env GRAPE_FE_OBS_REPO_PIPELINE_*），未设置时不下发数值（前端关闭自动轮询并跳过分级着色）。
 """
 from __future__ import annotations
 
@@ -47,53 +53,86 @@ class VcsFetchError(RuntimeError):
     pass
 
 
-def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+def _env_positive_int(name: str) -> Optional[int]:
     raw = os.environ.get(name)
     try:
-        v = int(str(raw).strip()) if raw not in (None, "") else default
+        v = int(str(raw).strip()) if raw not in (None, "") else None
     except Exception:
-        v = default
-    return max(lo, min(hi, v))
+        v = None
+    return v if v is not None and v > 0 else None
 
 
-def access_trigger_sec() -> int:
-    return _env_int("OBS_REPO_PIPELINE_ACCESS_TRIGGER_SEC", 300, 30, 86400)
+def _env_non_negative_int(name: str) -> Optional[int]:
+    raw = os.environ.get(name)
+    try:
+        v = int(str(raw).strip()) if raw not in (None, "") else None
+    except Exception:
+        v = None
+    return v if v is not None and v >= 0 else None
 
 
-def active_refresh_sec() -> int:
-    return _env_int("OBS_REPO_PIPELINE_ACTIVE_REFRESH_SEC", 1800, 600, 7200)
+def access_trigger_sec() -> Optional[int]:
+    return _env_positive_int("OBS_REPO_PIPELINE_ACCESS_TRIGGER_SEC")
 
 
-def active_window_sec() -> int:
-    return _env_int("OBS_REPO_PIPELINE_ACTIVE_WINDOW_SEC", 86400, 600, 7 * 86400)
+def active_refresh_sec() -> Optional[int]:
+    return _env_positive_int("OBS_REPO_PIPELINE_ACTIVE_REFRESH_SEC")
 
 
-def _vcs_max_pages() -> int:
-    return _env_int("OBS_REPO_PIPELINE_VCS_MAX_PAGES", 60, 1, 500)
+def active_window_sec() -> Optional[int]:
+    return _env_positive_int("OBS_REPO_PIPELINE_ACTIVE_WINDOW_SEC")
 
 
-def _vcs_timeout() -> int:
-    return _env_int("OBS_REPO_PIPELINE_VCS_TIMEOUT", 30, 5, 120)
+def loop_tick_sec() -> Optional[int]:
+    return _env_positive_int("OBS_REPO_PIPELINE_LOOP_TICK_SEC")
 
 
-def _event_page_size() -> int:
-    return _env_int("OBS_REPO_PIPELINE_EVENT_PAGE_SIZE", 5000, 100, 50000)
+def _vcs_max_pages() -> Optional[int]:
+    return _env_positive_int("OBS_REPO_PIPELINE_VCS_MAX_PAGES")
 
 
-def _event_max_rows() -> int:
-    return _env_int("OBS_REPO_PIPELINE_EVENT_MAX_ROWS", 200000, 1000, 2000000)
+def _vcs_timeout() -> Optional[int]:
+    return _env_positive_int("OBS_REPO_PIPELINE_VCS_TIMEOUT")
 
 
-def _vcs_error_max_len() -> int:
-    return _env_int("OBS_REPO_PIPELINE_VCS_ERROR_MAX_LEN", 500, 100, 5000)
+def _event_page_size() -> Optional[int]:
+    return _env_positive_int("OBS_REPO_PIPELINE_EVENT_PAGE_SIZE")
 
 
-def _batch_pr_threshold() -> int:
-    return _env_int("OBS_REPO_PIPELINE_BATCH_PR_THRESHOLD", 10, 1, 1000)
+def _event_max_rows() -> Optional[int]:
+    return _env_positive_int("OBS_REPO_PIPELINE_EVENT_MAX_ROWS")
 
 
-def _refresh_lock_ttl() -> int:
-    return _env_int("OBS_REPO_PIPELINE_REFRESH_LOCK_TTL", 600, 60, 3600)
+def _event_lookback_days() -> Optional[int]:
+    return _env_non_negative_int("OBS_REPO_PIPELINE_EVENT_LOOKBACK_DAYS")
+
+
+def _open_age_ge2_days() -> Optional[int]:
+    return _env_non_negative_int("OBS_REPO_PIPELINE_OPEN_AGE_GE2_DAYS")
+
+
+def _open_age_ge7_days() -> Optional[int]:
+    return _env_non_negative_int("OBS_REPO_PIPELINE_OPEN_AGE_GE7_DAYS")
+
+
+def _monthly_window_days() -> Optional[int]:
+    return _env_positive_int("OBS_REPO_PIPELINE_MONTHLY_WINDOW_DAYS")
+
+
+def _monthly_future_skew_days() -> Optional[int]:
+    return _env_non_negative_int("OBS_REPO_PIPELINE_MONTHLY_FUTURE_SKEW_DAYS")
+
+
+def _vcs_error_max_len() -> Optional[int]:
+    return _env_positive_int("OBS_REPO_PIPELINE_VCS_ERROR_MAX_LEN")
+
+
+def _batch_pr_threshold() -> Optional[int]:
+    return _env_positive_int("OBS_REPO_PIPELINE_BATCH_PR_THRESHOLD")
+
+
+def _refresh_lock_ttl() -> Optional[int]:
+    return _env_positive_int("OBS_REPO_PIPELINE_REFRESH_LOCK_TTL")
 
 
 @dataclass
@@ -119,6 +158,27 @@ class _IssuePoolInputs:
     prs_by_issue: Dict[int, List[Dict[str, Any]]]
     batch_keys: Set[Any]
     window: _Window
+
+
+@dataclass
+class _StageError:
+    stage: str
+    message: str
+
+
+@dataclass
+class _PayloadInputs:
+    repo_key: str
+    snapshot_at: str
+    last_success_at: str
+    vcs_ok: int
+    vcs_error: str
+    vcs_failed_at: str
+    delivery_table: Dict[str, Any]
+    non_delivery_table: Dict[str, Any]
+    review_table: Dict[str, Any]
+    error_stage: str
+    error_message: str
 
 
 @dataclass
@@ -314,35 +374,6 @@ def _parse_vcs_prs(items: List[Any]) -> List[Dict[str, Any]]:
     return out
 
 
-def _list_all_issues(client: Any) -> List[Any]:
-    owner = getattr(client, "owner", "")
-    repo = getattr(client, "repo", "")
-    per_page = 100
-    max_pages = _vcs_max_pages()
-    timeout = _vcs_timeout()
-    out: List[Any] = []
-    for page in range(1, max_pages + 1):
-        path = client._generic_path(
-            f"/repos/{owner}/{repo}/issues?state=all&per_page={per_page}&page={page}",
-            f"/issues?state=all&per_page={per_page}&page={page}")
-        data = client._request("GET", path, timeout=timeout)
-        if isinstance(data, dict) and data.get("error"):
-            raise VcsFetchError(f"vcs issues failed: {data.get('error')}")
-        if isinstance(data, list):
-            items = data
-        elif isinstance(data, dict):
-            items = (data.get("items") or data.get("data") or data.get("list")
-                     or data.get("records") or [])
-            if not isinstance(items, list):
-                items = []
-        else:
-            items = []
-        out.extend(items)
-        if len(items) < per_page:
-            break
-    return out
-
-
 def _fetch_vcs(repo_key: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     from src.domains.mgmt.public import repo_token_for
     from src.domains.runtime import public as rt_public
@@ -355,11 +386,23 @@ def _fetch_vcs(repo_key: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]
     if not owner or not repo:
         raise VcsFetchError("invalid repo_key")
     client = rt_public.VcsApiClient(provider, token, owner, repo)
-    prs_raw = client.list_prs(state="all", max_pages=_vcs_max_pages())
+    prs_kwargs: Dict[str, Any] = {"state": "all"}
+    pages = _vcs_max_pages()
+    if pages is not None:
+        prs_kwargs["max_pages"] = pages
+    prs_raw = client.list_prs(**prs_kwargs)
     if isinstance(prs_raw, dict) or not isinstance(prs_raw, list):
         err = prs_raw.get("error") if isinstance(prs_raw, dict) else "invalid response"
         raise VcsFetchError(f"vcs prs failed: {err}")
-    issues_raw = _list_all_issues(client)
+    issues_kwargs: Dict[str, Any] = {"state": "all"}
+    if pages is not None:
+        issues_kwargs["max_pages"] = pages
+    timeout = _vcs_timeout()
+    if timeout is not None:
+        issues_kwargs["timeout"] = timeout
+    issues_raw = client.list_issues(**issues_kwargs)
+    if isinstance(issues_raw, dict):
+        raise VcsFetchError(f"vcs issues failed: {issues_raw.get('error') or issues_raw}")
     return _parse_vcs_issues(issues_raw), _parse_vcs_prs(prs_raw)
 
 
@@ -382,7 +425,11 @@ def _event_pr_number(row: Dict[str, Any]) -> str:
 
 
 def _loose_cutoff(start: datetime) -> str:
-    return (start.astimezone(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%d")
+    days = _event_lookback_days()
+    base = start.astimezone(timezone.utc)
+    if days is not None:
+        base = base - timedelta(days=days)
+    return base.strftime("%Y-%m-%d")
 
 
 def _query_today_events(repo_key: str, event_type: str, start: datetime,
@@ -403,18 +450,21 @@ def _query_today_events(repo_key: str, event_type: str, start: datetime,
     max_rows = _event_max_rows()
     out: List[Dict[str, Any]] = []
     last_seq = 0
-    while len(out) < max_rows:
+    while True:
+        if max_rows is not None and len(out) >= max_rows:
+            break
         where = f"{base_where} AND seq>?"
         params = tuple(base_params) + (last_seq,)
         rows = rt_public.query_events_any(cols, where, params,
-                                          order_by="seq ASC", limit=page_size)
+                                          order_by="seq ASC",
+                                          limit=page_size if page_size is not None else 0)
         if not rows:
             break
         out.extend(dict(zip(keys, r)) for r in rows)
-        if len(rows) < page_size:
+        if page_size is None or len(rows) < page_size:
             break
         last_seq = int(rows[-1][0] or 0)
-    if len(out) >= max_rows:
+    if max_rows is not None and len(out) >= max_rows:
         log.warning(f"repo_pipeline events truncated repo={repo_key} type={event_type} "
                     f"rows={len(out)}")
         out = out[:max_rows]
@@ -511,6 +561,9 @@ def _handoff_map(repo_key: str, start: datetime, end: datetime) -> Dict[str, Set
 
 
 def _batch_pr_keys(prs: List[Dict[str, Any]]) -> Set[Any]:
+    threshold = _batch_pr_threshold()
+    if threshold is None:
+        return set()
     buckets: Dict[Tuple[str, str], List[Any]] = {}
     for p in prs:
         if not p.get("closed_unmerged"):
@@ -522,7 +575,7 @@ def _batch_pr_keys(prs: List[Dict[str, Any]]) -> Set[Any]:
         buckets.setdefault((day, str(p.get("base_ref") or "")), []).append(p.get("key"))
     batch: Set[Any] = set()
     for keys in buckets.values():
-        if len(keys) >= _batch_pr_threshold():
+        if len(keys) >= threshold:
             batch.update(keys)
     return batch
 
@@ -553,9 +606,11 @@ def _issue_flags_for_pool(pool_nums: Set[int], ctx: _IssuePoolInputs,
             flags.open.add(num)
             if created is not None:
                 age = window.now - created.astimezone(timezone.utc)
-                if age >= timedelta(days=2):
+                ge2 = _open_age_ge2_days()
+                ge7 = _open_age_ge7_days()
+                if ge2 is not None and age >= timedelta(days=ge2):
                     flags.ge2.add(num)
-                if age >= timedelta(days=7):
+                if ge7 is not None and age >= timedelta(days=ge7):
                     flags.ge7.add(num)
         closed_at = vi.get("closed_at")
         if vi.get("state") == "closed" and _in_window(closed_at, window.start, window.end):
@@ -566,7 +621,11 @@ def _issue_flags_for_pool(pool_nums: Set[int], ctx: _IssuePoolInputs,
                 flags.in_flight.add(num)
         if record_monthly and created is not None:
             cdt = created.astimezone(timezone.utc)
-            if window.now - timedelta(days=30) <= cdt <= window.now + timedelta(days=1):
+            mdays = _monthly_window_days()
+            skew = _monthly_future_skew_days()
+            if mdays is not None and skew is not None and (
+                    window.now - timedelta(days=mdays) <= cdt
+                    <= window.now + timedelta(days=skew)):
                 flags.cohort.add(num)
                 linked = ctx.prs_by_issue.get(num) or []
                 merged_any = any(p.get("merged") for p in linked)
@@ -702,56 +761,59 @@ def _classify_scenes(scenes: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]]
     return delivery, non_delivery, review
 
 
-def _build_payload(repo_key: str, snapshot_at: str, last_success_at: str,
-                   vcs_ok: int, vcs_error: str, vcs_failed_at: str,
-                   delivery_table: Dict[str, Any], non_delivery_table: Dict[str, Any],
-                   review_table: Dict[str, Any], now: datetime) -> Dict[str, Any]:
+def _build_payload(inputs: _PayloadInputs, now: datetime) -> Dict[str, Any]:
     return {
-        "repo_key": repo_key,
-        "snapshot_at": snapshot_at,
-        "last_success_at": last_success_at,
-        "vcs_ok": vcs_ok,
-        "vcs_error": vcs_error,
-        "vcs_failed_at": vcs_failed_at,
-        "tables": {"delivery": delivery_table,
-                   "non_delivery": non_delivery_table,
-                   "review": review_table},
+        "repo_key": inputs.repo_key,
+        "snapshot_at": inputs.snapshot_at,
+        "last_success_at": inputs.last_success_at,
+        "vcs_ok": inputs.vcs_ok,
+        "vcs_error": inputs.vcs_error,
+        "vcs_failed_at": inputs.vcs_failed_at,
+        "error_stage": inputs.error_stage,
+        "error_message": inputs.error_message,
+        "tables": {"delivery": inputs.delivery_table,
+                   "non_delivery": inputs.non_delivery_table,
+                   "review": inputs.review_table},
         "generated_at": _iso(now),
     }
 
 
-def _load_scenes(repo_key: str) -> Tuple[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]], str]:
+def _load_scenes(repo_key: str) -> Tuple[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]], Optional[_StageError]]:
     from src.domains.mgmt.public import get_scenes
 
     try:
         scenes = get_scenes(repo_key=repo_key) or []
-        return _classify_scenes(scenes), ""
+        return _classify_scenes(scenes), None
     except Exception as e:
         log.warning(f"repo_pipeline scenes failed repo={repo_key}: {e}")
-        return ([], [], []), str(e) or "scenes failed"
+        return ([], [], []), _StageError("scenes", str(e) or "scenes failed")
 
 
 def _load_review_table(repo_key: str, review_scenes: List[Dict[str, Any]],
-                       window: _Window) -> Tuple[Dict[str, Any], str]:
+                       window: _Window) -> Tuple[Dict[str, Any], Optional[_StageError]]:
     try:
-        return _review_table(repo_key, review_scenes, window.start, window.end), ""
+        return _review_table(repo_key, review_scenes, window.start, window.end), None
     except Exception as e:
         log.warning(f"repo_pipeline review table failed repo={repo_key}: {e}")
-        return _unavailable_table(), str(e) or "review table failed"
+        return _unavailable_table(), _StageError("review", str(e) or "review table failed")
 
 
-def _load_vcs_tables(repo_key: str) -> Tuple[Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]], str]:
+def _load_vcs_tables(repo_key: str) -> Tuple[Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]], Optional[_StageError]]:
     try:
-        return _fetch_vcs(repo_key), ""
+        return _fetch_vcs(repo_key), None
     except Exception as e:
         log.warning(f"repo_pipeline vcs fetch failed repo={repo_key}: {e}")
-        return None, str(e)[:_vcs_error_max_len()] or "vcs fetch failed"
+        msg = str(e) or "vcs fetch failed"
+        limit = _vcs_error_max_len()
+        if limit is not None:
+            msg = msg[:limit]
+        return None, _StageError("vcs", msg)
 
 
 def _load_issue_tables(repo_key: str, delivery_scenes: List[Dict[str, Any]],
                        non_delivery_scenes: List[Dict[str, Any]],
                        vcs_pair: Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
-                       window: _Window) -> Tuple[Optional[Tuple[Dict[str, Any], Dict[str, Any]]], str]:
+                       window: _Window) -> Tuple[Optional[Tuple[Dict[str, Any], Dict[str, Any]]], Optional[_StageError]]:
     try:
         vcs_issues, vcs_prs = vcs_pair or ([], [])
         platform_map = _platform_issue_map(repo_key)
@@ -764,10 +826,10 @@ def _load_issue_tables(repo_key: str, delivery_scenes: List[Dict[str, Any]],
             window=window,
         )
         return (_issue_tables(delivery_scenes, "delivery", inputs),
-                _issue_tables(non_delivery_scenes, "non_delivery", inputs)), ""
+                _issue_tables(non_delivery_scenes, "non_delivery", inputs)), None
     except Exception as e:
         log.warning(f"repo_pipeline aggregate failed repo={repo_key}: {e}")
-        return None, str(e) or "aggregate failed"
+        return None, _StageError("aggregate", str(e) or "aggregate failed")
 
 
 def _collect_refresh_data(repo_key: str, window: _Window,
@@ -782,29 +844,26 @@ def _collect_refresh_data(repo_key: str, window: _Window,
     review_done = False
     snapshot_at = _iso(now)
     last_success_at = _iso(now)
-    (delivery_scenes, non_delivery_scenes, review_scenes), err = _load_scenes(repo_key)
-    non_vcs_failed = bool(err)
-    if not non_vcs_failed:
-        review_table, err = _load_review_table(repo_key, review_scenes, window)
-        review_done = not err
-        non_vcs_failed = bool(err)
+    stage_error: Optional[_StageError] = None
+    (delivery_scenes, non_delivery_scenes, review_scenes), stage_error = _load_scenes(repo_key)
+    if stage_error is None:
+        review_table, stage_error = _load_review_table(repo_key, review_scenes, window)
+        review_done = stage_error is None
     vcs_failed = False
-    if not non_vcs_failed and (delivery_scenes or non_delivery_scenes):
-        vcs_pair, err = _load_vcs_tables(repo_key)
-        if err:
+    if stage_error is None and (delivery_scenes or non_delivery_scenes):
+        vcs_pair, stage_error = _load_vcs_tables(repo_key)
+        if stage_error is not None:
             vcs_ok = 0
-            vcs_error = err
+            vcs_error = stage_error.message
             vcs_failed_at = _iso(now)
             vcs_failed = True
         else:
-            tables_pair, err = _load_issue_tables(
+            tables_pair, stage_error = _load_issue_tables(
                 repo_key, delivery_scenes, non_delivery_scenes, vcs_pair, window)
-            if err:
-                non_vcs_failed = True
-            else:
+            if stage_error is None:
                 delivery_table, non_delivery_table = tables_pair or (_empty_table(), _empty_table())
-    if non_vcs_failed or vcs_failed:
-        if non_vcs_failed:
+    if stage_error is not None:
+        if not vcs_failed:
             vcs_ok, vcs_error, vcs_failed_at = _previous_vcs_fields(old_row)
         (delivery_table, non_delivery_table, review_table,
          snapshot_at, last_success_at) = _fallback_tables(old_row, review_done, review_table)
@@ -817,20 +876,30 @@ def _collect_refresh_data(repo_key: str, window: _Window,
         "delivery_table": delivery_table,
         "non_delivery_table": non_delivery_table,
         "review_table": review_table,
+        "error_stage": stage_error.stage if stage_error is not None else "",
+        "error_message": stage_error.message if stage_error is not None else "",
     }
 
 
-def refresh_repo(repo_key: str) -> Dict[str, Any]:
-    now = _now()
+def _build_snapshot_row(repo_key: str, now: datetime,
+                        old_row: Optional[Dict[str, Any]]) -> _SnapshotRow:
     start, end = _day_window(now)
     window = _Window(start=start, end=end, now=now)
-    old_row = _get_row(repo_key)
     data = _collect_refresh_data(repo_key, window, old_row)
-    payload = _build_payload(repo_key, data["snapshot_at"], data["last_success_at"],
-                             data["vcs_ok"], data["vcs_error"], data["vcs_failed_at"],
-                             data["delivery_table"], data["non_delivery_table"],
-                             data["review_table"], now)
-    _upsert_row(_SnapshotRow(
+    payload = _build_payload(_PayloadInputs(
+        repo_key=repo_key,
+        snapshot_at=data["snapshot_at"],
+        last_success_at=data["last_success_at"],
+        vcs_ok=data["vcs_ok"],
+        vcs_error=data["vcs_error"],
+        vcs_failed_at=data["vcs_failed_at"],
+        delivery_table=data["delivery_table"],
+        non_delivery_table=data["non_delivery_table"],
+        review_table=data["review_table"],
+        error_stage=data["error_stage"],
+        error_message=data["error_message"],
+    ), now)
+    return _SnapshotRow(
         repo_key=repo_key,
         payload=payload,
         snapshot_at=data["snapshot_at"],
@@ -840,8 +909,15 @@ def refresh_repo(repo_key: str) -> Dict[str, Any]:
         vcs_error=data["vcs_error"],
         vcs_failed_at=data["vcs_failed_at"],
         updated_at=_iso(now),
-    ))
-    return payload
+    )
+
+
+def refresh_repo(repo_key: str) -> Dict[str, Any]:
+    now = _now()
+    old_row = _get_row(repo_key)
+    row = _build_snapshot_row(repo_key, now, old_row)
+    _upsert_row(row)
+    return row.payload
 
 
 def _unavailable_table() -> Dict[str, Any]:
@@ -926,11 +1002,18 @@ def _touch_access(repo_key: str, now_iso: str) -> None:
 async def refresh_with_lock(repo_key: str) -> bool:
     from src.domains.runtime import public as rt_public
 
-    async with rt_public.distributed_lock(f"obs_repo_pipeline_refresh:{repo_key}",
-                                          ttl=_refresh_lock_ttl()) as acquired:
+    now = _now()
+    old_row = await asyncio.to_thread(_get_row, repo_key)
+    row = await asyncio.to_thread(_build_snapshot_row, repo_key, now, old_row)
+    ttl = _refresh_lock_ttl()
+    if ttl is None:
+        lock = rt_public.distributed_lock(f"obs_repo_pipeline_refresh:{repo_key}")
+    else:
+        lock = rt_public.distributed_lock(f"obs_repo_pipeline_refresh:{repo_key}", ttl=ttl)
+    async with lock as acquired:
         if not acquired:
             return False
-        await asyncio.to_thread(refresh_repo, repo_key)
+        await asyncio.to_thread(_upsert_row, row)
         return True
 
 
@@ -967,10 +1050,13 @@ def is_refreshing(repo_key: str) -> bool:
 
 
 def _due_for_refresh(row: Dict[str, Any], now: datetime) -> bool:
+    trigger = access_trigger_sec()
+    if trigger is None:
+        return False
     last_attempt = _parse_dt(row.get("updated_at") or row.get("snapshot_at"))
     if last_attempt is None:
         return True
-    return (now - last_attempt.astimezone(timezone.utc)).total_seconds() >= access_trigger_sec()
+    return (now - last_attempt.astimezone(timezone.utc)).total_seconds() >= trigger
 
 
 def _empty_response(repo_key: str, triggered: bool) -> Dict[str, Any]:
@@ -982,6 +1068,8 @@ def _empty_response(repo_key: str, triggered: bool) -> Dict[str, Any]:
         "vcs_ok": 0,
         "vcs_error": "",
         "vcs_failed_at": "",
+        "error_stage": "",
+        "error_message": "",
         "refreshing": triggered or is_refreshing(repo_key),
         "unavailable": True,
         "tables": {"delivery": _unavailable_table(),
@@ -1010,6 +1098,8 @@ def _build_response(repo_key: str, row: Dict[str, Any], payload: Dict[str, Any],
         "vcs_ok": vcs_ok,
         "vcs_error": str(row.get("vcs_error") or payload.get("vcs_error") or ""),
         "vcs_failed_at": str(row.get("vcs_failed_at") or payload.get("vcs_failed_at") or ""),
+        "error_stage": str(payload.get("error_stage") or ""),
+        "error_message": str(payload.get("error_message") or ""),
         "refreshing": bool(triggered or is_refreshing(repo_key)),
         "unavailable": unavailable,
         "tables": {
@@ -1052,9 +1142,11 @@ def _active_rows() -> List[Dict[str, Any]]:
 
 
 async def active_refresh_tick() -> int:
-    now = _now()
     win = active_window_sec()
     interval = active_refresh_sec()
+    if win is None or interval is None:
+        return 0
+    now = _now()
     done = 0
     for row in _active_rows():
         rk = row.get("repo_key") or ""

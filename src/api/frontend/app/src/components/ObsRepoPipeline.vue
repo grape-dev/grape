@@ -197,19 +197,11 @@
 
 <script setup>
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { repoPipelineConfig } from '../lib/features'
 
 const G = window.G
 const props = defineProps({ repo: { type: String, default: '' } })
-// 五源注释：1.来源=五源登记：<undecided: 缺刷新耗时与前端等待体验要求> 2.约束=轮询上限与刷新周期匹配 3.影响=刷新未完成提前停止或长时间轮询 4.回退=常量不可覆盖 5.定案=<undecided: 待业务确认>
-const POLL_MAX_COUNT = 40
-const POLL_INTERVAL_MS = 3000
-// 五源注释：1.来源=五源登记：<undecided: 缺垃圾率分级业务定义> 2.约束=分档与看板口径一致 3.影响=分档误报或漏报 4.回退=常量不可覆盖 5.定案=<undecided: 待业务定值>
-const GARBAGE_RATE_ALERT = 0.05
-const GARBAGE_RATE_WARN = 0.03
-// 五源注释：1.来源=五源登记：<undecided: 缺成功率分级业务定义> 2.约束=分档与看板口径一致 3.影响=分档误报或漏报 4.回退=常量不可覆盖 5.定案=<undecided: 待业务定值>
-const SUCCESS_RATE_GOOD = 0.85
-const SUCCESS_RATE_WARN = 0.70
-// <undecided: pending-values>
+const RP_CFG = repoPipelineConfig()
 
 function t(key, vars) {
   const v = G.I18N.t('observability.rp.' + key, vars)
@@ -236,12 +228,13 @@ function clearPoll() {
 }
 
 function schedulePoll(seq) {
-  if (pollCount >= POLL_MAX_COUNT) return
+  if (RP_CFG.pollMaxCount === null || RP_CFG.pollIntervalMs === null) return
+  if (pollCount >= RP_CFG.pollMaxCount) return
   pollCount += 1
   pollTimer = setTimeout(() => {
     if (seq !== loadSeq) return
     fetchData(false, true)
-  }, POLL_INTERVAL_MS)
+  }, RP_CFG.pollIntervalMs)
 }
 
 function fetchData(force, keepPoll) {
@@ -329,15 +322,17 @@ function pct(v) {
 
 function garbageClass(v) {
   if (v === null || v === undefined || !isFinite(v)) return 'rp-gray'
-  if (v >= GARBAGE_RATE_ALERT) return 'rp-red'
-  if (v >= GARBAGE_RATE_WARN) return 'rp-orange'
+  if (RP_CFG.garbageRateAlert === null || RP_CFG.garbageRateWarn === null) return 'rp-gray'
+  if (v >= RP_CFG.garbageRateAlert) return 'rp-red'
+  if (v >= RP_CFG.garbageRateWarn) return 'rp-orange'
   return 'rp-gray'
 }
 
 function successClass(v) {
   if (v === null || v === undefined || !isFinite(v)) return 'rp-gray'
-  if (v >= SUCCESS_RATE_GOOD) return 'rp-green'
-  if (v >= SUCCESS_RATE_WARN) return 'rp-orange'
+  if (RP_CFG.successRateGood === null || RP_CFG.successRateWarn === null) return 'rp-gray'
+  if (v >= RP_CFG.successRateGood) return 'rp-green'
+  if (v >= RP_CFG.successRateWarn) return 'rp-orange'
   return 'rp-red'
 }
 

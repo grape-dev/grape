@@ -1307,22 +1307,22 @@ async def start_insight_tasks(app, include_table_maintenance: bool = True) -> di
         from src.domains.insight.observability import repo_pipeline as _obs_repo_pipeline
         from src.domains.insight.observability import loops as _obs_loops_rp
 
-        _rp_tick_sec = int(os.environ.get("OBS_REPO_PIPELINE_LOOP_TICK_SEC", "60") or 60)
+        _rp_tick_sec = _obs_repo_pipeline.loop_tick_sec()
+        if _rp_tick_sec is not None:
+            async def _obs_repo_pipeline_loop():
+                while True:
+                    await asyncio.sleep(_rp_tick_sec)
+                    try:
+                        n = await _obs_repo_pipeline.active_refresh_tick()
+                        if n:
+                            log.info(f"Observability repo pipeline refreshed: {n} repo(s)")
+                        _obs_loops_rp.beat("obs_repo_pipeline")
+                    except Exception as e:
+                        _obs_loops_rp.fail("obs_repo_pipeline", e)
+                        log.warning(f"Observability repo pipeline loop failed: {e}")
 
-        async def _obs_repo_pipeline_loop():
-            while True:
-                await asyncio.sleep(max(10, _rp_tick_sec))
-                try:
-                    n = await _obs_repo_pipeline.active_refresh_tick()
-                    if n:
-                        log.info(f"Observability repo pipeline refreshed: {n} repo(s)")
-                    _obs_loops_rp.beat("obs_repo_pipeline")
-                except Exception as e:
-                    _obs_loops_rp.fail("obs_repo_pipeline", e)
-                    log.warning(f"Observability repo pipeline loop failed: {e}")
-
-        h["obs_repo_pipeline_task"] = asyncio.create_task(_obs_repo_pipeline_loop())
-        log.info(f"Observability repo pipeline loop started (tick {max(10, _rp_tick_sec)}s)")
+            h["obs_repo_pipeline_task"] = asyncio.create_task(_obs_repo_pipeline_loop())
+            log.info(f"Observability repo pipeline loop started (tick {_rp_tick_sec}s)")
     except Exception as e:
         log.warning(f"Observability repo pipeline loop start failed: {e}")
 

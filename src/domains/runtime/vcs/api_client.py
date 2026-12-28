@@ -1068,6 +1068,38 @@ class VcsApiClient:
             return _fetch(int(page))
         return paginate_pages(_fetch, page_size=_size, max_pages=max_pages)
 
+    def list_issues(self, state: str = "all", max_pages: int = 20,
+                    per_page: int = 100,
+                    timeout: int | None = None) -> list | dict:
+        """分页枚举 Issue（默认 per_page 取平台列表接口上限 100）。"""
+        _card = self._platform_card()
+        if _card is None:
+            return {"error": f"unsupported provider: {self.provider}"}
+        _size = max(1, int(per_page or 100))
+        out: list = []
+        for _page in range(1, max(1, int(max_pages or 1)) + 1):
+            if self._dialect_is_gitlab():
+                path = (f"/projects/{self._project_path}/issues"
+                        f"?state={state}&per_page={_size}&page={_page}")
+            else:
+                path = (f"/repos/{self.owner}/{self.repo}/issues"
+                        f"?state={state}&per_page={_size}&page={_page}")
+            data = (self._request("GET", path) if timeout is None
+                    else self._request("GET", path, timeout=timeout))
+            if isinstance(data, dict) and data.get("error"):
+                return data
+            if isinstance(data, dict):
+                items = (data.get("items") or data.get("data") or data.get("list")
+                         or data.get("records") or [])
+            else:
+                items = data if isinstance(data, list) else []
+            if not isinstance(items, list):
+                items = []
+            out.extend(items)
+            if len(items) < _size:
+                break
+        return out
+
     def list_prs_for_issue(self, issue_number, head: str = "",
                            state: str = "all", max_pages: int = 20,
                            per_page: int = 100) -> list | dict:
