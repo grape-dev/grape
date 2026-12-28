@@ -47,6 +47,137 @@ _WORKSPACE_MISSING_DEGRADE_HINT = (
 
 ENV_NATIVE_BINARY_TARGETS = "GRAPE_NATIVE_BINARY_TARGETS"
 ENV_NATIVE_ARCH_CHECK_HOME = "GRAPE_NATIVE_ARCH_CHECK_HOME"
+LOCK_STORE_READONLY_CODE = "lock_store_readonly"
+LOCK_STORE_PROBE_FAILED_CODE = "lock_store_probe_failed"
+LOCK_STORE_RECOVERY_HINT = (
+    "锁库恢复指引：确认运行用户对锁库路径及其父目录可写（chown/chmod u+rw）、"
+    "锁库所在文件系统非只读挂载，或通过 DEVOPS_DB_PATH 指向可写卷；依赖/装配异常或"
+    "仍不可写时重装/升级 worker 包并重新执行自检")
+
+
+def _lock_store_diagnostic(probe: dict) -> dict:
+    repair = str(probe.get("repair_action") or "")
+    cause = str(probe.get("readonly_reason") or "")
+    default_code = (LOCK_STORE_READONLY_CODE if probe.get("readonly")
+                    else LOCK_STORE_PROBE_FAILED_CODE)
+    return {
+        "code": probe.get("code") or default_code,
+        "lock_store_path": str(probe.get("lock_store_path") or ""),
+        "lock_store_backend": str(probe.get("backend") or ""),
+        "readonly_reason": cause,
+        "exception_type": str(probe.get("exception_type") or ""),
+        "repair_action": repair,
+        "fallback_path": str(probe.get("fallback_path") or ""),
+        "error": str(probe.get("error") or "")[:500],
+    }
+
+
+def format_lock_store_diagnostic(diag: dict) -> str:
+    text = (
+        f"{diag.get('code') or LOCK_STORE_READONLY_CODE}: "
+        f"lock_store_path={diag.get('lock_store_path') or '-'} "
+        f"backend={diag.get('lock_store_backend') or '-'} "
+        f"readonly_reason={diag.get('readonly_reason') or '-'} "
+        f"exception_type={diag.get('exception_type') or '-'} "
+        f"repair={diag.get('repair_action') or '-'}")
+    if diag.get("error"):
+        text += f" error={diag.get('error')}"
+    return text
+
+
+def _probe_failure_health(detail: str, exception_type: str = "") -> dict:
+    diag = {
+        "code": LOCK_STORE_PROBE_FAILED_CODE,
+        "lock_store_path": "",
+        "lock_store_backend": "",
+        "readonly_reason": "",
+        "exception_type": exception_type,
+        "repair_action": LOCK_STORE_RECOVERY_HINT,
+        "fallback_path": "",
+        "error": detail[:500],
+    }
+    return {"ok": False, "status": "unknown", "lock_store_path": "",
+            "backend": "", "diagnostic": diag,
+            "detail": format_lock_store_diagnostic(diag)}
+
+
+def probe_lock_store_health(probe_fn=None) -> dict:
+    if probe_fn is None:
+        from src.domains.runtime import lock_store as _ls
+        probe_fn = _ls.probe_writable
+    try:
+        probe = probe_fn()
+    except Exception as e:
+        log.warning(f"lock store health probe failed: "
+                    f"{e.__class__.__name__}: {e}")
+        return _probe_failure_health(f"{e.__class__.__name__}: {e}",
+                                     e.__class__.__name__)
+    if not isinstance(probe, dict):
+        return _probe_failure_health("invalid_probe_result")
+    if probe.get("readonly"):
+        diag = _lock_store_diagnostic(probe)
+        msg = format_lock_store_diagnostic(diag)
+        try:
+            log.error(f"Dependency lock store unreadable: {msg}")
+        except Exception:
+            pass
+        return {"ok": False, "status": "readonly",
+                "lock_store_path": diag["lock_store_path"],
+                "backend": diag["lock_store_backend"],
+                "diagnostic": diag, "detail": msg}
+    if probe.get("writable"):
+        return {"ok": True, "status": "writable",
+                "lock_store_path": str(probe.get("lock_store_path") or ""),
+                "backend": str(probe.get("backend") or ""),
+                "diagnostic": None, "detail": ""}
+    diag = _lock_store_diagnostic(probe)
+    if not diag.get("repair_action"):
+        diag["repair_action"] = LOCK_STORE_RECOVERY_HINT
+    msg = format_lock_store_diagnostic(diag)
+    try:
+        log.warning(f"lock store health probe did not report writable: {msg}")
+    except Exception:
+        pass
+    return {"ok": False, "status": "unknown",
+            "lock_store_path": diag["lock_store_path"],
+            "backend": diag["lock_store_backend"],
+            "diagnostic": diag, "detail": msg}
+
+
+def ensure_lock_store_health(log_sink=None, attempt_repair: bool = True,
+                             probe_fn=None) -> dict:
+    if attempt_repair:
+        try:
+            from src.domains.runtime import lock_store as _ls
+            repair = _ls.ensure_main_tables()
+        except Exception as e:
+            log.warning(f"lock store table initialization failed (skipped): "
+                        f"{e.__class__.__name__}: {e}")
+            repair = {}
+        if isinstance(repair, dict) and repair.get("readonly"):
+            diag = _lock_store_diagnostic(repair)
+            msg = ("lock-store readonly: " + format_lock_store_diagnostic(diag))
+            if log_sink is not None:
+                log_sink(msg)
+            else:
+                log.error(msg)
+            return {"ok": False, "status": "readonly",
+                    "lock_store_path": diag["lock_store_path"],
+                    "backend": diag["lock_store_backend"],
+                    "diagnostic": diag, "detail": format_lock_store_diagnostic(diag)}
+        if isinstance(repair, dict) and repair.get("ok") is False and repair.get("error"):
+            log.warning(f"lock store table initialization failed: "
+                        f"{repair.get('exception_type') or 'Error'}: {repair.get('error')}")
+    result = probe_lock_store_health(probe_fn=probe_fn)
+    if not result.get("ok"):
+        label = result.get("status") or "unknown"
+        msg = (f"lock-store {label}: "
+               + format_lock_store_diagnostic(result.get("diagnostic") or {}))
+        if log_sink is not None:
+            log_sink(msg)
+        else:
+            log.error(msg)
+    return result
 
 ANDROID_TOOLCHAIN_CHECKER = "scripts/check_gradle_android_env.py"
 ANDROID_GRADLE_BUILD_FILES = (
@@ -209,6 +340,18 @@ def validate_task_dependencies(task: dict, engine_name: str = "") -> None:
                 missing.append(_msg)
         except Exception as _wce:
             log.warning(f"workdir issue consistency check failed (skipped, task={tid}): {_wce}")
+
+    if agent_type in _GIT_AGENTS:
+        _ls_health = probe_lock_store_health()
+        if not _ls_health.get("ok"):
+            _ls_diag = _ls_health.get("diagnostic") or {}
+            _ls_prefix = (
+                "分支守卫锁库只读，无法完成租约/漂移校验；task 前置健康检查阻断"
+                if _ls_diag.get("code") == LOCK_STORE_READONLY_CODE else
+                "分支守卫锁库健康检查未通过（不可写/探测失败），task 前置健康检查阻断")
+            missing.append(
+                f"{_ls_prefix}（task={tid}, agent={agent_type}）："
+                + format_lock_store_diagnostic(_ls_diag))
 
     if agent_type in _CLI_AGENTS:
         _cli = probe_cli_dependency()
