@@ -4,18 +4,26 @@ import gzip, http.client, json, math, random, re, time, urllib.request, urllib.e
 import requests as _requests
 
 from src.kernel.config import log
+
+
 from src.kernel.credential_errors import (
     WORKFLOW_CAPABILITY_KEY,
     WORKFLOW_REQUIREMENT_CRED_TYPE,
 )
-from src.kernel.hook_lookup import (
+
+from src.kernel.hook_lookup import (  
     CONFIG_URL_FIELD,
     HookLookupUncertain,
     hook_url,
     pick_hook_id,
 )
 
+
+
 WebhookLookupUncertain = HookLookupUncertain
+
+
+
 
 API_BASE = "https://gitcode.com/api/v5"
 
@@ -33,14 +41,19 @@ class UpstreamAPIError(RuntimeError):
         self.status_code = int(status_code)
         self.message = message or ""
         self.provider = provider
+        
+        
+        
         self.retry_uncertain = False
         self.retry_error = ""
         self.retry_status = 0
+        
+        
         try:
             from src.kernel.repo_archive import extract_request_id
             self.request_id = (str(request_id or "").strip()
                                or extract_request_id(self.message, headers))
-        except Exception:
+        except Exception:  
             self.request_id = str(request_id or "").strip()
         self.headers = headers
         super().__init__(
@@ -49,6 +62,10 @@ class UpstreamAPIError(RuntimeError):
 
 class TemplateSourceUnavailable(RuntimeError):
     pass
+
+
+
+
 
 
 PROBE_READABLE = "readable"
@@ -64,6 +81,8 @@ _DENIED_MARKERS = ("could not read username", "authentication failed",
 
 def _git_env() -> dict:
     _env = dict(os.environ)
+    
+    
     _env["GIT_TERMINAL_PROMPT"] = "0"
     _env["GIT_ASKPASS"] = ""
     return _env
@@ -88,7 +107,7 @@ def _probe_source_repo(source_platform: str, source_repo: str) -> str:
         url = _rp.clone_url(source_repo)
         if token:
             header = _rp.clone_auth_header(source_repo, token)
-    except Exception:
+    except Exception:  
         url = ""
     if not url:
         from src.domains.runtime.public import get_platform_card
@@ -167,7 +186,7 @@ def _probe_source_repo_api(source_platform: str, source_repo: str) -> str:
             _log_probe("api", source_platform, source_repo, _verdict,
                        int((_time.monotonic() - _t0) * 1000))
             return _verdict
-    except Exception as _probe_err:
+    except Exception as _probe_err:  
         _code = getattr(_probe_err, "code", 0) or 0
         _verdict = {404: PROBE_NOT_FOUND, 410: PROBE_NOT_FOUND,
                     401: PROBE_DENIED, 403: PROBE_DENIED}.get(
@@ -245,6 +264,8 @@ def precheck_template_source(template: dict, provider: str = "") -> None:
             f"模板源平台 '{source_platform}' 缺少可用凭据（全局 bot token），"
             f"无法拉取源仓 {source_repo}；请配置该平台 bot token 后重试")
 
+    
+    
     _verdict = _verdict or _probe_source_repo(source_platform, source_repo)
     if _verdict == PROBE_READABLE:
         log.info(f"precheck=pass template={_tid} provider={provider} "
@@ -274,6 +295,11 @@ def upstream_timeout_seconds(default: float = 25.0) -> float:
     return v if v > 0 else default
 
 
+
+
+
+
+
 _PAT_SCOPE_DENIED_HINTS = ("un_know", "unauthorized access")
 _PAT_SCOPE_DENIED_WEAK_HINTS = ("未授权",)
 
@@ -285,7 +311,7 @@ def _repo_key_from_api_url(url: str, provider: str) -> str:
         if not m:
             return ""
         return f"{provider}:{m.group(1)}/{m.group(2)}"
-    except Exception:
+    except Exception:  
         return ""
 
 
@@ -297,9 +323,13 @@ def _audit_pat_scope_fallback(token, url: str, ok: bool, write: bool = False) ->
             user_id=str(getattr(token, "user_id", "") or ""),
             credential_kind="user_credentials",
             operation="pat_403_oauth_fallback_" + ("ok" if ok else "failed"),
+            
+            
+            
+            
             executor_context="vcs_proxy_write" if write else "vcs_proxy",
             repo_key=_repo_key_from_api_url(url, "gitcode"))
-    except Exception as e:
+    except Exception as e:  
         log.debug(f"pat_403_fallback audit skipped: {e}")
 
 
@@ -308,12 +338,12 @@ def _note_unmatched(token, text: str) -> None:
         if getattr(token, "_pat_fb_unmatched", False):
             return
         token._pat_fb_unmatched = True
-    except Exception:
+    except Exception:  
         pass
     try:
         from src.kernel.pat_fallback_metrics import record as _record
         _record("unmatched")
-    except Exception as e:
+    except Exception as e:  
         log.debug(f"pat_403_fallback unmatched metric skipped: {e}")
     log.debug(f"pat_403_fallback_unmatched user={getattr(token, 'user_id', '') or '-'} "
               f"excerpt={(text or '')[:120]!r}")
@@ -335,14 +365,17 @@ def pat_403_fallback_token(token, status_code, message) -> str:
         from src.kernel.repo_archive import classify as _archive_classify
         if _archive_classify(403, text):
             return ""
-    except Exception as e:
+    except Exception as e:  
         log.debug(f"pat_403_fallback: archive classify skipped: {e}")
     try:
         from src.kernel.account_security import is_account_security_blocked
         if is_account_security_blocked(403, text):
             return ""
-    except Exception as e:
+    except Exception as e:  
         log.debug(f"pat_403_fallback: account security classify skipped: {e}")
+    
+    
+    
     getter = getattr(token, "pat_fallback", None)
     if not callable(getter):
         return ""
@@ -350,11 +383,13 @@ def pat_403_fallback_token(token, status_code, message) -> str:
     _signature = any(_hint in _low for _hint in _PAT_SCOPE_DENIED_HINTS) or (
         any(_hint in text for _hint in _PAT_SCOPE_DENIED_WEAK_HINTS) and "403" in text)
     if not _signature:
+        
+        
         _note_unmatched(token, text)
         return ""
     try:
         alt = str(getter() or "")
-    except Exception as e:
+    except Exception as e:  
         log.warning(f"pat_403_fallback: alternate token lookup failed: {e}")
         return ""
     return "" if not alt or alt == str(token) else alt
@@ -366,6 +401,8 @@ def retry_pat_scope_403(method: str, url: str, token, resp, send):
         return None
     _path = str(url).split("?", 1)[0]
     _is_write = str(method).upper() != "GET"
+    
+    
     _first = _mark_first_fallback(token)
     _line = (f"pat_403_fallback_oauth method={method} path={_path} status=403 "
              f"write={1 if _is_write else 0} "
@@ -376,7 +413,10 @@ def retry_pat_scope_403(method: str, url: str, token, resp, send):
         log.debug(_line + " repeat=1")
     try:
         _data = send(_alt)
-    except Exception as _fe:
+    except Exception as _fe:  
+        
+        
+        
         log.warning(f"pat_403_fallback_failed method={method} path={_path} "
                     f"write={1 if _is_write else 0} "
                     f"err={type(_fe).__name__} status={getattr(_fe, 'status_code', '')} "
@@ -386,6 +426,11 @@ def retry_pat_scope_403(method: str, url: str, token, resp, send):
         _record_fallback_metric(ok=False, token=token)
         _orig = UpstreamAPIError(method, url, resp.status_code, resp.text,
                                  headers=getattr(resp, "headers", None))
+        
+        
+        
+        
+        
         _fe_status = getattr(_fe, "status_code", None)
         if str(method).upper() != "GET" and (_fe_status is None or int(_fe_status) >= 500):
             _orig.retry_uncertain = True
@@ -395,10 +440,13 @@ def retry_pat_scope_403(method: str, url: str, token, resp, send):
     if _first:
         _audit_pat_scope_fallback(token, url, ok=True, write=_is_write)
     _record_fallback_metric(ok=True, token=token)
+    
+    
+    
     try:
         from src.kernel.pat_fallback_notice import record_notice as _notice
         _notice(getattr(token, "user_id", ""))
-    except Exception as e:
+    except Exception as e:  
         log.debug(f"pat_403_fallback notice skipped: {e}")
     return _data
 
@@ -409,7 +457,7 @@ def _claim_once(token, attr: str) -> bool:
             return False
         setattr(token, attr, True)
         return True
-    except Exception:
+    except Exception:  
         return True
 
 
@@ -425,7 +473,7 @@ def _record_fallback_metric(ok: bool, token=None) -> None:
         from src.kernel.pat_fallback_metrics import record_request as _record_request
         if _claim_once(token, "_pat_fb_req_" + _outcome):
             _record_request(_outcome)
-    except Exception as e:
+    except Exception as e:  
         log.debug(f"pat_403_fallback metric skipped: {e}")
 
 
@@ -457,11 +505,18 @@ def _req(method: str, url: str, token: str = "", body: dict | None = None,
         else:
             raise ValueError(f"Unsupported method: {method}")
         if resp.status_code >= 400:
+            
+            
+            
             _retried = retry_pat_scope_403(
                 method, url, token, resp,
                 lambda _t: _req(method, url, _t, body, with_headers=with_headers))
             if _retried is not None:
+                
+                
                 return _retried
+            
+            
             raise UpstreamAPIError(method, url, resp.status_code, resp.text,
                                    headers=getattr(resp, "headers", None))
         log.info(f"vcs upstream gitcode {method} {_log_path} -> {resp.status_code} "
@@ -474,6 +529,7 @@ def _req(method: str, url: str, token: str = "", body: dict | None = None,
 def _check_collaborator_admin(api_token: str, owner: str, repo: str, username: str) -> bool:
     if not username:
         return False
+    
     if username == owner:
         return True
     url = f"{API_BASE}/repos/{owner}/{urllib.parse.quote(repo, safe='')}/collaborators/{urllib.parse.quote(username, safe='')}/permission"
@@ -485,12 +541,14 @@ def _check_collaborator_admin(api_token: str, owner: str, repo: str, username: s
         access_level = int(data.get("access_level", 0) or 0)
     except (TypeError, ValueError):
         access_level = 0
-    if access_level >= 40:
+    if access_level >= 40:  
         return True
     if str(data.get("permission", "") or "").lower() == "admin":
         return True
     perm = data.get("permissions") or {}
     return bool(perm.get("admin")) if isinstance(perm, dict) else False
+
+
 
 _PERMISSION_TO_GITCODE = {
     "maintainer": "admin",
@@ -511,8 +569,10 @@ def add_collaborator(api_token: str, owner: str, repo: str, username: str,
         _req("PUT", url, api_token, {"permission": gitcode_perm})
         return True, ""
     except RuntimeError as e:
+        
         if any(k in str(e) for k in ("已经是项目中的成员", "已经是", "已存在", "已被邀请", "已邀请", "已经邀请")):
             return True, ""
+        
         code = _extract_http_code(e)
         if code == 401:
             err = "GitCode Token 已过期，请重新登录后再试"
@@ -537,6 +597,7 @@ def remove_collaborator(api_token: str, owner: str, repo: str, username: str) ->
         _req("DELETE", url, api_token)
         return True
     except RuntimeError as e:
+        
         if "404" in str(e):
             return True
         return False
@@ -615,6 +676,7 @@ def _extract_http_code(err: Exception) -> int:
     m = re.search(r"\((\d{3})\)", str(err))
     return int(m.group(1)) if m else 0
 
+
 _RETRYABLE_CODES = {429, 500, 502, 503, 504}
 
 def get_member_permission_status(token: str, owner: str, repo: str, username: str,
@@ -651,9 +713,69 @@ class _RateLimitedError(RuntimeError):
         super().__init__(message)
         self.headers = headers
 
-def fetch_repos_with_role(api_token: str) -> list[dict]:
+
+
+
+
+
+
+
+_ORG_REPO_BACKFILL_MAX_ORGS_DEFAULT = 20
+_ORG_REPO_BACKFILL_MAX_PAGES_DEFAULT = 10
+_ORG_REPO_BACKFILL_DEADLINE_DEFAULT = 20.0
+
+
+def _org_backfill_env_int(name: str, default: int, *, low: int, high: int) -> int:
+    raw = str(os.environ.get(name, "") or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        log.warning(f"invalid {name} {raw!r}, fallback to {default}")
+        return default
+    if value < low:
+        return low
+    return min(value, high)
+
+
+def _org_backfill_max_orgs() -> int:
+    return _org_backfill_env_int("USER_REPO_ORG_BACKFILL_MAX_ORGS",
+                                 _ORG_REPO_BACKFILL_MAX_ORGS_DEFAULT, low=1, high=200)
+
+
+def _org_backfill_max_pages() -> int:
+    return _org_backfill_env_int("USER_REPO_ORG_BACKFILL_MAX_PAGES",
+                                 _ORG_REPO_BACKFILL_MAX_PAGES_DEFAULT, low=1, high=200)
+
+
+def _org_backfill_deadline() -> float | None:
+    raw = str(os.environ.get("USER_REPO_ORG_BACKFILL_DEADLINE", "") or "").strip()
+    if not raw:
+        return _ORG_REPO_BACKFILL_DEADLINE_DEFAULT
+    try:
+        value = float(raw)
+    except ValueError:
+        log.warning(f"invalid USER_REPO_ORG_BACKFILL_DEADLINE {raw!r}, "
+                    f"fallback to {_ORG_REPO_BACKFILL_DEADLINE_DEFAULT:.1f}s")
+        return _ORG_REPO_BACKFILL_DEADLINE_DEFAULT
+    if value <= 0:
+        return None
+    return value
+
+
+def fetch_repos_with_role(api_token: str, *, with_status: bool = False):
     if not api_token:
         raise RuntimeError("GitCode API Token 未配置")
+    
+    
+    stage_started = time.monotonic()
+    status: dict = {"degraded": False, "reasons": []}
+
+    def _mark_degraded(reason: str) -> None:
+        status["degraded"] = True
+        status["reasons"].append(reason)
+    
     current_user = ""
     try:
         user_data = _req("GET", f"{API_BASE}/user", api_token)
@@ -665,12 +787,20 @@ def fetch_repos_with_role(api_token: str) -> list[dict]:
     expected = 0
     page = 1
 
-    def _absorb(items: list) -> None:
+    def _absorb(items: list, *, filter_no_pull: bool = False) -> None:
         for r in items:
             full_name = r.get("full_name", "")
             if not full_name or "/" not in full_name:
                 continue
             if full_name in seen:
+                continue
+            
+            perm = r.get("permission") or {}
+            
+            
+            
+            if (filter_no_pull and isinstance(perm, dict)
+                    and "pull" in perm and not perm.get("pull")):
                 continue
             seen.add(full_name)
             if not repos:
@@ -678,14 +808,18 @@ def fetch_repos_with_role(api_token: str) -> list[dict]:
             owner_obj = r.get("owner", {})
             owner_login = owner_obj.get("login", "") if isinstance(owner_obj, dict) else ""
             release_owner = full_name.split("/", 1)[0]
-            perm = r.get("permission") or {}
             is_admin = bool(perm.get("admin")) if isinstance(perm, dict) else False
             if current_user and owner_login and current_user == owner_login:
                 is_admin = True
             repos.append({"full_name": full_name, "owner": release_owner,
+                          
+                          
                           "name": full_name.split("/", 1)[1], "is_admin": is_admin,
                           "created_at": r.get("created_at", "") or ""})
 
+    
+    
+    
     while True:
         url = f"{API_BASE}/user/repos?type=all&per_page=100&page={page}"
         data, resp_headers = _req("GET", url, api_token, with_headers=True)
@@ -718,9 +852,84 @@ def fetch_repos_with_role(api_token: str) -> list[dict]:
             log.error(f"fetch_repos 复核后仍缺条 total_count={expected} unique={len(repos)} "
                       f"(current_user={current_user})")
     elif expected and len(repos) > expected:
+        
         log.info(f"fetch_repos 去重后条数多于 total_count={expected} unique={len(repos)} "
                  f"(current_user={current_user})，按上游实际返回为准")
+
+    max_orgs = _org_backfill_max_orgs()
+    max_pages = _org_backfill_max_pages()
+    deadline = _org_backfill_deadline()
+    try:
+        orgs = fetch_user_orgs(api_token, login=current_user, limit=max_orgs)
+    except Exception as e:
+        log.warning(f"fetch_repos org backfill skipped: {type(e).__name__}: {e}")
+        orgs = []
+        _mark_degraded("org_discovery_error")
+    if not isinstance(orgs, list):
+        orgs = []
+        _mark_degraded("orgs_not_list")
+    deadline_hit = False
+    deadline_org = ""
+    for org in orgs[:max_orgs]:
+        if deadline is not None and time.monotonic() - stage_started >= deadline:
+            deadline_hit = True
+            break
+        if not isinstance(org, dict):
+            continue
+        org_login = str(org.get("login") or "").strip()
+        if not org_login:
+            continue
+        fetched = 0
+        reported_total = 0
+        page_limit_hit = False
+        for org_page in range(1, max_pages + 1):
+            if deadline is not None and time.monotonic() - stage_started >= deadline:
+                deadline_hit = True
+                deadline_org = org_login
+                break
+            try:
+                org_resp = fetch_org_repos(api_token, org_login, page=org_page, per_page=100)
+            except Exception as e:
+                log.warning(f"fetch_repos org backfill skipped org={org_login} page={org_page}: "
+                            f"{type(e).__name__}: {e}")
+                _mark_degraded(f"org_error:{org_login}")
+                break
+            org_items = (org_resp or {}).get("items") or []
+            try:
+                org_total = int((org_resp or {}).get("total") or 0)
+            except (TypeError, ValueError):
+                org_total = 0
+            if org_total > reported_total:
+                reported_total = org_total
+            _absorb(org_items, filter_no_pull=True)
+            fetched += len(org_items)
+            if reported_total and fetched >= reported_total:
+                break
+            if not org_items:
+                break
+            if len(org_items) < 100 and not reported_total:
+                break
+        else:
+            page_limit_hit = True
+        if deadline_hit:
+            break
+        if page_limit_hit:
+            log.warning(f"fetch_repos org backfill page limit reached org={org_login} "
+                        f"pages={max_pages} fetched={fetched} reported_total={reported_total} "
+                        f"truncated=true")
+            _mark_degraded(f"page_limit:{org_login}")
+        elif reported_total and fetched < reported_total:
+            log.warning(f"fetch_repos org backfill incomplete org={org_login} "
+                        f"fetched={fetched} reported_total={reported_total} truncated=true")
+            _mark_degraded(f"incomplete:{org_login}")
+    if deadline_hit:
+        log.warning(f"fetch_repos org backfill deadline reached after {deadline:.1f}s "
+                    f"org={deadline_org or '-'} truncated=true (current_user={current_user})")
+        _mark_degraded("deadline")
+
     log.info(f"fetch_repos total: {len(repos)} repos (current_user={current_user})")
+    if with_status:
+        return repos, status
     return repos
 
 
@@ -788,16 +997,21 @@ def get_user_gitcode_login(api_token: str) -> str:
     login, _status = get_user_gitcode_login_status(api_token)
     return login
 
-def fetch_user_orgs(api_token: str, *, admin_only: bool = False) -> list[dict]:
+def fetch_user_orgs(api_token: str, *, admin_only: bool = False,
+                    login: str = "", limit: int = 0) -> list[dict]:
     if not api_token:
         raise RuntimeError("GitCode API Token 未配置")
 
-    user_url = f"{API_BASE}/user"
-    user_data = _req("GET", user_url, api_token)
-    login = user_data.get("login") or user_data.get("username") or ""
+    
+    login = str(login or "").strip()
+    if not login:
+        user_url = f"{API_BASE}/user"
+        user_data = _req("GET", user_url, api_token)
+        login = user_data.get("login") or user_data.get("username") or ""
     if not login:
         raise RuntimeError("无法获取当前用户 login")
 
+    
     orgs: list[dict] = []
     page = 1
     while True:
@@ -823,10 +1037,15 @@ def fetch_user_orgs(api_token: str, *, admin_only: bool = False) -> list[dict]:
                 "name": o.get("name") or o.get("nickname") or org_login,
                 "avatar_url": o.get("avatar_url") or "",
             })
+        if limit and len(orgs) >= limit:
+            if len(orgs) > limit or len(items) >= 50:
+                log.warning(f"fetch_user_orgs truncated at limit={limit} (page={page})")
+            orgs = orgs[:limit]
+            break
         if len(items) < 50:
             break
         page += 1
-        if page > 20:
+        if page > 20:  
             break
     return orgs
 
@@ -865,9 +1084,11 @@ def fetch_github_orgs(api_token: str, *, admin_only: bool = False) -> list[dict]
             if len(items) < 100:
                 break
             page += 1
-            if page > 10:
+            if page > 10:  
                 break
     except Exception as exc:
+        
+        
         log.warning(f"fetch_github_orgs memberships fallback: {exc}")
         memberships_ok = False
         orgs = []
@@ -875,6 +1096,7 @@ def fetch_github_orgs(api_token: str, *, admin_only: bool = False) -> list[dict]
     if memberships_ok:
         return orgs
 
+    
     page = 1
     while True:
         url = f"{_GITHUB_API_BASE}/user/orgs?per_page=100&page={page}"
@@ -898,6 +1120,8 @@ def fetch_github_orgs(api_token: str, *, admin_only: bool = False) -> list[dict]
         if page > 10:
             break
     return orgs
+
+
 
 
 _ORG_NAMESPACE_FETCHERS = {
@@ -957,6 +1181,7 @@ def set_default_branch(api_token: str, owner: str, repo: str, branch: str,
     from src.domains.mgmt.vcs import resolve_provider
     adapter = resolve_provider(prov)
     if adapter is None:
+        
         log.warning(f"set default branch skipped provider={prov} {owner}/{repo} -> {branch}: "
                     "no platform card/adapter")
         return False
@@ -996,6 +1221,8 @@ def delete_github_repo(api_token: str, owner: str, repo: str) -> bool:
     return True
 
 
+
+
 _REPO_DELETE_IMPL = {}
 _REPO_DELETE_IMPL["gitcode"] = "delete_gitcode_repo"
 _REPO_DELETE_IMPL["github"] = "delete_github_repo"
@@ -1013,6 +1240,7 @@ def delete_repo_for_provider(provider: str, api_token: str,
 def _run_git(args: list[str], cwd: str, timeout: int = 120) -> str:
     import subprocess
     try:
+        
         _env = _git_env()
         p = subprocess.run(
             ["git", "-c", "credential.helper="] + args,
@@ -1048,6 +1276,7 @@ def _download_and_extract_tarball(url, workdir, tmp, headers=None, token=None):
         if not members:
             raise RuntimeError("tarball 为空")
         for m in members:
+            
             parts = m.name.split("/", 1)
             if len(parts) < 2 or not parts[1]:
                 continue
@@ -1084,6 +1313,8 @@ def push_template_to_repo(template: dict, owner_login: str, target_repo: str,
         raise RuntimeError("模板配置缺失")
 
     source = template.get("source", "git")
+    
+    
     from src.domains.runtime.public import get_platform_card
     _tgt_card = get_platform_card(provider)
     if _tgt_card is None:
@@ -1098,6 +1329,7 @@ def push_template_to_repo(template: dict, owner_login: str, target_repo: str,
             template_id = template.get("id", "")
             src_dir = os.path.join(EXAMPLE_DIR, template_id)
             if not os.path.isdir(src_dir):
+                
                 src_dir = os.path.join(CONFIG_DIR, "project-templates", template_id)
             if not os.path.isdir(src_dir):
                 raise RuntimeError(f"本地模板目录不存在: {src_dir}")
@@ -1108,6 +1340,8 @@ def push_template_to_repo(template: dict, owner_login: str, target_repo: str,
         else:
             source_repo = template.get("source_repo", "")
             clone_url = template.get("clone_url", "")
+            
+            
             source_platform = resolve_template_source_platform(template, provider)
             from src.domains.runtime.public import list_vcs_platforms
             if source_platform not in set(list_vcs_platforms()):
@@ -1117,15 +1351,25 @@ def push_template_to_repo(template: dict, owner_login: str, target_repo: str,
             if not source_repo and not clone_url:
                 raise RuntimeError("git 模板缺少 source_repo / clone_url 配置")
             workdir = os.path.join(tmp, "repo")
+            
+            
             from src.domains.mgmt.user.db import get_global_bot_token_for
             _src_token = get_global_bot_token_for(source_platform) or ""
             if not _src_token:
                 if source_platform == provider:
+                    
                     _src_token = bot_token or user_token
                 else:
                     raise TemplateSourceUnavailable(
                         f"模板源平台 '{source_platform}' 缺少可用凭据（全局 bot token），"
                         f"无法拉取源仓 {source_repo or clone_url}；请配置该平台 bot token 后重试")
+            
+            
+            
+            
+            
+            
+            
             _src_downloader = _template_source_downloader(source_platform)
             try:
                 _src_downloader(
@@ -1133,18 +1377,42 @@ def push_template_to_repo(template: dict, owner_login: str, target_repo: str,
             except TemplateSourceUnavailable:
                 raise
             except Exception as _src_err:
+                
+                
                 raise TemplateSourceUnavailable(
                     f"模板源仓不可用（已下线或无权访问）: {source_repo or clone_url} "
                     f"— {type(_src_err).__name__}: {str(_src_err)[:200]}") from _src_err
 
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
         _wf = (credential_workflows_write(user_id, provider)
                if user_id else None)
         _wf_denied = _wf is False
         if _wf is None:
             log.info("push_template_to_repo: credential workflows capability unknown; "
                      "keeping .github/workflows (owner decision A, 2026-11-25)")
+        
+        
+        
+        
+        
+        
+        
+        
         target_url = f"https://oauth2:{user_token}@{_tgt_host}/{owner_login}/{target_repo}.git"
         if _wf_denied:
+            
+            
+            
+            
             _wf_dir = os.path.join(workdir, ".github", "workflows")
             if os.path.isdir(_wf_dir):
                 shutil.rmtree(_wf_dir, ignore_errors=True)
@@ -1153,8 +1421,11 @@ def push_template_to_repo(template: dict, owner_login: str, target_repo: str,
         if _run_git_has_origin(workdir):
             _run_git(["remote", "remove", "origin"], workdir)
         _run_git(["remote", "add", "origin", target_url], workdir)
+        
+        
         _bot_host = _host_of_url(target_url)
-        if not _bot_host:
+        if not _bot_host:  
+            
             raise RuntimeError("无法从模板 push 目标 URL 解析 host（fail-closed）")
         _run_git(["config", "user.email", f"devops-bot@{_bot_host}"], workdir)
         _run_git(["config", "user.name", "DevOps Bot"], workdir)
@@ -1162,6 +1433,14 @@ def push_template_to_repo(template: dict, owner_login: str, target_repo: str,
         if _git_has_changes(workdir):
             _run_git(["commit", "-m", "Init from project template"], workdir)
         _run_git(["branch", "-M", "main"], workdir)
+        
+        
+        
+        
+        
+        
+        
+        
         pushed_to = "main"
         try:
             try:
@@ -1178,6 +1457,9 @@ def push_template_to_repo(template: dict, owner_login: str, target_repo: str,
                             raise
                         pushed_to = _push_init_branch(workdir)
         except RuntimeError as _e:
+            
+            
+            
             if not _is_workflow_scope_error(str(_e)):
                 raise
             raise RuntimeError(_workflow_scope_hint(str(_e))) from _e
@@ -1185,6 +1467,7 @@ def push_template_to_repo(template: dict, owner_login: str, target_repo: str,
             log.warning(
                 f"push_template_to_repo: 默认分支受保护（{provider}，{owner_login}/{target_repo}），"
                 f"模板代码已改推分支 '{pushed_to}'；请由人工/流水线合入默认分支")
+        
         return {"ok": True, "pushed_to": pushed_to}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -1202,6 +1485,8 @@ def _is_workflow_scope_error(msg: str) -> bool:
             or "without 'workflow' scope" in m
             or "without workflow scope" in m):
         return True
+    
+    
     return "workflow" in m and ("push declined" in m or "422" in m)
 
 
@@ -1237,6 +1522,9 @@ def _git_has_changes(workdir: str) -> bool:
 
 
 
+
+
+
 def find_existing_webhook(api_token: str, owner: str, repo: str, webhook_url: str,
                           _retries: int = 3, api_base: str = API_BASE) -> int | None:
     if not webhook_url:
@@ -1258,6 +1546,8 @@ def find_existing_webhook(api_token: str, owner: str, repo: str, webhook_url: st
         _found = pick_hook_id(hooks, lambda h: h.get("url") == webhook_url,
                               label="find_existing_webhook", owner=owner, repo=repo)
         if _found is None and not hooks:
+            
+            
             _log.info(f"find_existing_webhook: no hooks for {owner}/{repo}")
         return _found
     raise WebhookLookupUncertain(
@@ -1269,7 +1559,7 @@ def get_webhook_password(api_token: str, owner: str, repo: str, hook_id: int,
     url = f"{api_base}/repos/{owner}/{urllib.parse.quote(repo, safe='')}/hooks"
     try:
         hooks = _req("GET", url, api_token)
-    except Exception as e:
+    except Exception as e:  
         from src.kernel.config import log as _log
         _log.warning(f"get_webhook_password failed for {owner}/{repo}#{hook_id}: "
                      f"{type(e).__name__}: {e}")
@@ -1289,6 +1579,8 @@ def get_webhook_password(api_token: str, owner: str, repo: str, hook_id: int,
 def setup_webhook(api_token: str, owner: str, repo: str, webhook_url: str, webhook_password: str = "",
                   _retries: int = 3, api_base: str = API_BASE) -> int:
     if not webhook_password:
+        
+        
         raise RuntimeError(
             "setup_webhook: webhook_password 为空（禁止用访问凭据充当 hook password；"
             "调用方须传仓库级随机密钥）")
@@ -1356,6 +1648,14 @@ def get_hosting_provider_config(provider: str) -> dict:
             f"未知 VCS 平台 '{provider}'：未配置平台卡，无法派生托管配置。"
             f"请在平台卡（src/vcs/platform_card）中配置该平台后重试"
         )
+    
+    
+    
+    
+    
+    
+    
+    
     import functools
     _wd = getattr(_pc, "webhook_dialect", "") or ""
     _family = _WEBHOOK_FUNC_FAMILIES.get(_wd)
@@ -1369,18 +1669,37 @@ def get_hosting_provider_config(provider: str) -> dict:
     _find_w, _setup_w, _remove_w = (
         functools.partial(_fn, api_base=_ab) for _fn in _family)
     return {
+        
+        
+        
+        
+        
+        
+        
+        
+        
         "bot_token": get_global_bot_token_for(provider),
         "webhook_path_b": bool(getattr(_pc, "webhook_path_b", False)),
+        
+        
         "webhook_query_40x_detail": bool(getattr(_pc, "webhook_query_40x_detail", False)),
+        
+        
         "webhook_dialect": _wd,
         "bot_username": resolve_bot_username(provider),
         "find_webhook": _find_w,
         "setup_webhook": _setup_w,
         "remove_webhook": _remove_w,
+        
+        
+        
+        
         "read_webhook_password": (
             functools.partial(get_webhook_password, api_base=_ab)
             if bool(getattr(_pc, "webhook_password_echo", False)) else None
         ),
+        
+        
         "verify_webhook_reuse": (
             (lambda cfg, token, owner, repo, webhook_url, hook_id, secret,
                     repo_key="", actor_user_id="": ensure_github_hook_consistent(
@@ -1388,10 +1707,19 @@ def get_hosting_provider_config(provider: str) -> dict:
                         repo_key=repo_key, actor_user_id=actor_user_id))
             if bool(getattr(_pc, "webhook_ping_selfheal", False)) else None
         ),
+        
+        
         "webhook_ping_selfheal": bool(getattr(_pc, "webhook_ping_selfheal", False)),
+        
         "webhook_url_suffix": _webhook_path_from_card(provider, f"/webhook/{provider}"),
+        
+        
+        
         "db_token_field": _pc.webhook_token_field or "webhook",
         "db_bot_token_field": _pc.token_storage_field or "bot",
+        
+        
+        
         "setup_webhook_kwargs": _setup_kwargs_fn(_wd),
     }
 
@@ -1411,8 +1739,9 @@ def remove_repo_webhook(hcfg: dict | None, token: str, owner: str, repo: str,
         raise RuntimeError("remove_webhook not available for this provider")
     try:
         remove(token, owner, repo, int(hook_id))
+        
         log.info(f"remove_repo_webhook: deleted hook {owner}/{repo}#{hook_id}")
-    except Exception as e:
+    except Exception as e:  
         if _hook_missing_error(e):
             log.info(f"remove_repo_webhook: hook {owner}/{repo}#{hook_id} already gone (404)")
             return
@@ -1429,6 +1758,7 @@ def create_repo_webhook(hcfg: dict | None, token: str, owner: str, repo: str,
     secret = new_webhook_secret()
     new_id = setup(token, owner, repo, webhook_url,
                    **kwargs_fn(secret, token, True))
+    
     log.info(f"create_repo_webhook: created hook {owner}/{repo}#{int(new_id or 0)}")
     return {"hook_id": int(new_id or 0), "secret": secret}
 
@@ -1459,7 +1789,7 @@ def build_repo_webhook_with_candidates(hcfg: dict | None, repo_key: str, owner: 
             built = create_repo_webhook(hcfg, token, owner, repo, webhook_url)
             return {"hook_id": built["hook_id"], "secret": built["secret"],
                     "token_source": source}
-        except Exception as e:
+        except Exception as e:  
             _last = e
             log.warning(f"webhook build candidate source={source} failed for {repo_key}: {e}")
     raise HookBuildError(_last or RuntimeError("no token candidate available"), _removed)
@@ -1478,24 +1808,28 @@ def ensure_github_hook_consistent(hcfg: dict | None, owner: str, repo: str,
     )
     if ping_probe is None:
         if ping_verify is not None:
-            ping_probe = lambda *a: PING_OK if ping_verify(*a) else PING_MISMATCH
+            
+            ping_probe = lambda *a: PING_OK if ping_verify(*a) else PING_MISMATCH  
         else:
             ping_probe = probe_github_webhook_ping
     try:
         _state = ping_probe(token, owner, repo, int(hook_id))
-    except Exception as e:
+    except Exception as e:  
         log.warning(f"webhook reuse ping raised ({owner}/{repo}#{hook_id}): {e}")
         _state = "unavailable"
     if _state == PING_OK:
         return {"action": "healthy", "hook_id": int(hook_id), "secret": secret}
     if _state != PING_MISMATCH:
+        
         log.warning(f"webhook reuse ping unavailable ({owner}/{repo}#{hook_id}), keep hook")
         return {"action": "unknown", "hook_id": int(hook_id), "secret": secret}
+    
+    
     _rk = repo_key or f"{owner}/{repo}"
     try:
         built = rebuild_repo_webhook(cfg, token, owner, repo, webhook_url,
                                      hook_id=int(hook_id))
-    except Exception as e:
+    except Exception as e:  
         audit_webhook_write(
             AUDIT_WEBHOOK_REBUILD,
             {"repo_key": _rk, "provider": _provider_of(_rk),
@@ -1518,6 +1852,8 @@ def _setup_kwargs_fn(dialect: str):
         return {"webhook_secret": secret} if (owner_webhook and secret) else {}
 
     def _gitee_style(secret: str, wh_token: str, owner_webhook: bool) -> dict:
+        
+        
         if not secret:
             raise RuntimeError(
                 "_gitee_style: secret 为空（禁止用方言 token 充当 hook password；"
@@ -1529,12 +1865,18 @@ def _setup_kwargs_fn(dialect: str):
     return _gitee_style
 
 
+
+
 WEBHOOK_REUSE_CREATE = "create"
 WEBHOOK_REUSE_REUSE = "reuse"
 WEBHOOK_REUSE_REBUILD = "rebuild"
 WEBHOOK_REUSE_ERROR = "error"
 
+
+
 ERR_TEXT_MAX = 200
+
+
 
 AUDIT_WEBHOOK_REBUILD = "webhook.rebuild"
 AUDIT_WEBHOOK_STALE_CLEAR = "webhook.stale_clear"
@@ -1544,9 +1886,11 @@ def audit_webhook_write(event_type: str, detail: dict, *, actor_user_id="") -> N
     try:
         from src.domains.mgmt.auth.audit import log_audit as _log_audit
 
+        
+        
         _log_audit(event_type, user_id=0,
                    operator_id=actor_user_id or 0, detail=dict(detail))
-    except Exception as e:
+    except Exception as e:  
         log.warning(f"webhook audit failed ({event_type}): {e}")
 
 
@@ -1555,7 +1899,7 @@ def _provider_of(repo_key: str) -> str:
         from src.kernel.repo_key import parse_repo_key as _parse
 
         return _parse(repo_key or "")[0]
-    except Exception:
+    except Exception:  
         return ""
 
 
@@ -1571,6 +1915,11 @@ def new_webhook_secret() -> str:
 
 
 
+
+
+
+
+
 def resolve_hosting_webhook_secret(*, generate=None) -> str:
     return (generate or new_webhook_secret)()
 
@@ -1582,6 +1931,7 @@ def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | N
                           verify_args_provider=None, actor_user_id="",
                           webhook_url: str = "") -> dict:
     cfg = hcfg or {}
+    
     _ = owner_webhook
 
     if stored_secret is None:
@@ -1589,7 +1939,7 @@ def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | N
             from src.domains.mgmt.user.db import get_webhook_secret as _stored
 
             stored_secret = _stored(repo_key) or ""
-        except Exception as e:
+        except Exception as e:  
             log.warning(f"resolve_webhook_reuse: read stored secret failed ({repo_key}): {e}")
             stored_secret = ""
     stored = str(stored_secret or "")
@@ -1598,12 +1948,15 @@ def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | N
         out = {"action": action, "secret": secret,
                "hook_id": int(hook_id or 0), "reason": reason,
                "verified": None, "rebuilt": False}
+        
+        
         if action in (WEBHOOK_REUSE_CREATE, WEBHOOK_REUSE_REBUILD, WEBHOOK_REUSE_ERROR):
             _action = {WEBHOOK_REUSE_CREATE: "create",
                        WEBHOOK_REUSE_REBUILD: "rebuild"}.get(action, "error")
             audit_webhook_write(
                 AUDIT_WEBHOOK_REBUILD,
                 {"repo_key": repo_key, "provider": _provider_of(repo_key),
+                 
                  "hook_id": int(existing_id or 0),
                  "action": _action,
                  "reason": reason},
@@ -1611,16 +1964,20 @@ def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | N
         return out
 
     if not existing_id:
+        
         return _result(WEBHOOK_REUSE_CREATE, stored or new_webhook_secret(), 0, "no_hook")
 
     _upstream_mismatch = False
     if stored:
+        
+        
+        
         _read_pw = cfg.get("read_webhook_password")
         _v_args = tuple(remove_args) if remove_args else None
         if callable(_read_pw) and _v_args and len(_v_args) >= 3:
             try:
                 _upstream_pw = _read_pw(_v_args[0], _v_args[1], _v_args[2], existing_id)
-            except Exception as e:
+            except Exception as e:  
                 log.warning(f"resolve_webhook_reuse: read upstream password failed "
                             f"({repo_key}, hook={existing_id}): {type(e).__name__}: {e}")
                 _upstream_pw = None
@@ -1635,6 +1992,7 @@ def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | N
                 _res = _result(WEBHOOK_REUSE_REUSE, stored, existing_id, "stored_secret")
                 _res["verified"] = True
                 return _res
+            
             _upstream_mismatch = True
         else:
             _verify = cfg.get("verify_webhook_reuse")
@@ -1648,7 +2006,7 @@ def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | N
                 if _vargs is None and callable(verify_args_provider):
                     try:
                         _vargs = tuple(verify_args_provider() or ())
-                    except Exception as e:
+                    except Exception as e:  
                         log.warning(f"resolve_webhook_reuse: verify token unavailable "
                                     f"({repo_key}, hook={existing_id}): {e}")
                         _vargs = None
@@ -1657,7 +2015,7 @@ def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | N
                     _health = _verify(cfg, _vargs[0], _vargs[1], _vargs[2], webhook_url,
                                       existing_id, stored, repo_key=repo_key,
                                       actor_user_id=actor_user_id) or {}
-                except Exception as e:
+                except Exception as e:  
                     log.warning(f"resolve_webhook_reuse: verify reuse raised "
                                 f"({repo_key}, hook={existing_id}): {e}")
                     _health = {"action": "unknown"}
@@ -1684,25 +2042,28 @@ def resolve_webhook_reuse(hcfg: dict | None, repo_key: str, existing_id: int | N
             _res["verified"] = None
             return _res
 
+    
     reason = "upstream_mismatch" if _upstream_mismatch else "stored_secret_missing"
     remove = cfg.get("remove_webhook")
     args = tuple(remove_args) if remove_args else None
     if args is None and callable(remove_args_provider):
+        
         try:
             args = tuple(remove_args_provider() or ())
-        except Exception as e:
+        except Exception as e:  
             log.warning(
                 f"resolve_webhook_reuse: remove_args_provider failed ({repo_key}, "
                 f"reason={reason}): {e}")
             args = None
     if not callable(remove) or not args:
+        
         log.warning(
             f"resolve_webhook_reuse: rebuild required but remove unavailable "
             f"({repo_key}, reason={reason})")
         return _result(WEBHOOK_REUSE_ERROR, "", existing_id, "remove_unavailable")
     try:
         _removed = remove(*args, existing_id)
-    except Exception as e:
+    except Exception as e:  
         log.warning(
             f"resolve_webhook_reuse: remove old webhook failed (loud fail, no secret written) "
             f"{repo_key} hook={existing_id}: {e}")
@@ -1762,7 +2123,7 @@ _GITHUB_RENAME_HINT = (
 def _api_base_of(url: str) -> str:
     try:
         parts = urllib.parse.urlsplit(url or "")
-    except Exception:
+    except Exception:  
         return ""
     if not parts.scheme or not parts.netloc:
         return ""
@@ -1772,7 +2133,7 @@ def _api_base_of(url: str) -> str:
 def _full_name_from_api_url(url: str) -> str:
     try:
         segments = [s for s in urllib.parse.urlsplit(url or "").path.split("/") if s]
-    except Exception:
+    except Exception:  
         return ""
     if len(segments) >= 3 and segments[0].lower() == "repos":
         owner = urllib.parse.unquote(segments[1])
@@ -1784,7 +2145,7 @@ def _full_name_from_api_url(url: str) -> str:
 def _repo_id_from_api_url(url: str) -> str:
     try:
         segments = [s for s in urllib.parse.urlsplit(url or "").path.split("/") if s]
-    except Exception:
+    except Exception:  
         return ""
     if len(segments) >= 2 and segments[0].lower() == "repositories":
         return segments[1] if segments[1].isdigit() else ""
@@ -1803,7 +2164,7 @@ def _canonical_from_repo_id(repo_id: str, base_url: str, token: str) -> str:
     try:
         data = _github_req("GET", f"{base}/repositories/{repo_id}", token=token,
                            _resolve_rename=False)
-    except Exception as e:
+    except Exception as e:  
         log.debug(f"_canonical_from_repo_id: lookup {repo_id} failed: {e}")
         return ""
     if not isinstance(data, dict):
@@ -1831,7 +2192,7 @@ def _remember_github_rename(requested_url: str, final_url: str, token: str) -> N
 def _redact_url_query(url: str) -> str:
     try:
         parts = urllib.parse.urlsplit(url or "")
-    except Exception:
+    except Exception:  
         return ""
     if not parts.scheme or not parts.netloc:
         return ""
@@ -1856,6 +2217,11 @@ def _redirect_actionable_message(err: urllib.error.HTTPError, url: str,
     return "；".join(parts)
 
 
+
+
+
+
+
 def _github_get_attempts() -> int | None:
     raw = str(os.environ.get("GITHUB_GET_ATTEMPTS", "")).strip()
     if not raw or not re.fullmatch(r"\d*[1-9]\d*", raw):
@@ -1877,7 +2243,7 @@ def _read_github_body(resp) -> str:
         encoding = ""
         try:
             encoding = str(resp.headers.get("Content-Encoding") or "").lower() if resp.headers else ""
-        except Exception:
+        except Exception:  
             encoding = ""
         if "gzip" in encoding or raw[:2] == b"\x1f\x8b":
             raw = gzip.decompress(raw)
@@ -1915,16 +2281,24 @@ def _github_req_with_headers(method: str, url: str, token: str = "",
         headers["Authorization"] = f"Bearer {token}"
     data = json.dumps(body).encode() if body else None
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    
+    
+    
+    
     import time as _time
     _t0 = _time.monotonic()
     from urllib.parse import urlparse as _urlparse
     _p = _urlparse(url)
+    
+    
     _span_target = "%s%s" % (_p.netloc or "", _p.path or "")
     from src.kernel.otel import external_call_span
     try:
         with external_call_span("vcs", _span_target,
                                 {"vcs.method": method, "vcs.path": _span_target}) as _span:
             from src.kernel.upstream_http import open_with_policy as _open_policy
+            
+            
             _attempts = _github_get_attempts() if method.upper() == "GET" else None
             _attempt = 1
             while True:
@@ -1947,15 +2321,16 @@ def _github_req_with_headers(method: str, url: str, token: str = "",
                         time.sleep(delay)
                     _attempt += 1
             if _resolve_rename:
+                
                 try:
                     if _final_url and _final_url != url:
                         _remember_github_rename(url, _final_url, token)
-                except Exception as _rn_e:
+                except Exception as _rn_e:  
                     log.debug(f"_github_req_with_headers: rename remember skipped: {_rn_e}")
             if _span is not None:
                 try:
                     _span.set_attribute("http.status_code", _status)
-                except Exception:
+                except Exception:  
                     pass
             log.info(f"vcs upstream github {method} {_p.path or '/'} -> "
                      f"{_status} {(_time.monotonic() - _t0) * 1000:.0f}ms")
@@ -2045,6 +2420,7 @@ def find_existing_github_webhook(api_token: str, owner: str, repo: str, webhook_
                           lambda h: hook_url(h, CONFIG_URL_FIELD) == webhook_url,
                           label="find_existing_github_webhook", owner=owner, repo=repo)
     if _found is None and not hooks:
+        
         _log.info(f"find_existing_github_webhook: no hooks for {owner}/{repo}")
     return _found
 
@@ -2072,12 +2448,13 @@ def setup_github_webhook(api_token: str, owner: str, repo: str, webhook_url: str
     if not hook_id:
         raise RuntimeError(f"Created GitHub webhook but got no id: {json.dumps(result, ensure_ascii=False)[:200]}")
     if _generated:
+        
         from src.domains.mgmt.user.db import set_managed_repo_webhook_secret
         _repo_key = f"github:{owner}/{repo}"
         if not set_managed_repo_webhook_secret(_repo_key, webhook_secret):
             try:
                 remove_github_webhook(api_token, owner, repo, hook_id)
-            except Exception as _re:
+            except Exception as _re:  
                 log.warning(f"setup_github_webhook: cleanup after persist failure failed "
                             f"{owner}/{repo}#{hook_id}: {_re}")
             raise RuntimeError(
@@ -2112,6 +2489,7 @@ def setup_gitlab_webhook(api_token: str, owner: str, repo: str, webhook_url: str
         return setup_hook(api_base, api_token, owner, repo, webhook_url, webhook_password)
     except GitLabHookError as e:
         if e.status_code == 0:
+            
             raise RuntimeError(e.message) from None
         raise UpstreamAPIError(e.method, e.url, e.status_code, e.message, provider="GitLab") from None
 
@@ -2126,6 +2504,7 @@ def remove_gitlab_webhook(api_token: str, owner: str, repo: str, webhook_id: int
 _WEBHOOK_FUNC_FAMILIES: dict[str, tuple] = {
     "github_web": (find_existing_github_webhook, setup_github_webhook, remove_github_webhook),
     "gitee_v5": (find_existing_webhook, setup_webhook, remove_webhook),
+    
     "gitlab_v4": (find_existing_gitlab_webhook, setup_gitlab_webhook, remove_gitlab_webhook),
 }
 
@@ -2147,11 +2526,19 @@ def _github_token_scopes(api_token: str) -> str | None:
 
 
 
+
+
+
+
 def workflows_write_from_scopes(scopes: "str | None") -> "bool | None":
     if scopes is None:
         return None
     parsed = parse_x_oauth_scopes({"X-OAuth-Scopes": scopes})
     return None if parsed is None else ("workflow" in parsed)
+
+
+
+
 
 
 _WORKFLOW_SCOPE_PROBES: dict[str, str] = {
@@ -2166,7 +2553,7 @@ def workflows_probe_supported(provider: str) -> bool:
     try:
         from src.domains.runtime.public import platform_gates_workflow_write
         return bool(platform_gates_workflow_write(p))
-    except Exception as e:
+    except Exception as e:  
         log.debug(f"workflows_probe_supported: gate read failed {p}: {e}")
         return False
 
@@ -2178,9 +2565,10 @@ def probe_workflow_token_scopes(provider: str, token: str) -> "set[str] | None":
         return None
     try:
         return fn(token)
-    except Exception as e:
+    except Exception as e:  
         log.warning(f"probe_workflow_token_scopes failed provider={provider}: {e}")
         return None
+
 
 
 _WORKFLOWS_BLOCKER_TEXTS = {
@@ -2201,6 +2589,7 @@ _WORKFLOWS_BLOCKER_TEXTS = {
         ".github/workflows 的推送会被 GitHub 拒绝。请管理员把登录渠道 scope 加上 "
         "workflow，用户重新授权一次；或改绑含 workflow 权限的 GitHub PAT。"),
 }
+
 
 _GLOBAL_BOT_WORKFLOWS_META = "global_bot_{provider}_workflows_write"
 
@@ -2275,13 +2664,23 @@ def push_workflows_capability(repo_key: str) -> dict:
         capability = credential_workflows_write(user_id, provider)
         if capability is not None:
             return {"capability": capability, "source": "pat"}
+        
+        
+        
+        
         if _has_user_pat(user_id, provider):
             return {"capability": None, "source": "pat"}
+    
+    
+    
+    
     if provider and workflows_probe_supported(provider):
         has = _login_channel_scope_has(provider, "workflow")
         if has is False:
             return {"capability": False, "source": "login_channel"}
         if has is True:
+            
+            
             return {"capability": None, "source": "login_channel"}
     if user_id in ("", "0"):
         return {"capability": None, "source": ""}
@@ -2294,7 +2693,7 @@ def repo_requires_workflow_write(repo_key: str) -> bool:
     try:
         from src.domains.insight.public import repo_credential_value as _rcv
         raw = str(_rcv(repo_key, WORKFLOW_REQUIREMENT_CRED_TYPE) or "").strip().lower()
-    except Exception:
+    except Exception:  
         return False
     return raw == "true"
 
@@ -2308,7 +2707,7 @@ def set_repo_requires_workflow_write(repo_key: str, required: "bool | None") -> 
             delete_repo_credential_value as _rc_del,
             upsert_repo_credential_value as _rc_upsert,
         )
-    except Exception as e:
+    except Exception as e:  
         log.warning(f"set_repo_requires_workflow_write: port unavailable: {e}")
         return False
     try:
@@ -2318,9 +2717,15 @@ def set_repo_requires_workflow_write(repo_key: str, required: "bool | None") -> 
             _rc_upsert(repo_key, WORKFLOW_REQUIREMENT_CRED_TYPE, "true",
                        datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
         return True
-    except Exception as e:
+    except Exception as e:  
         log.warning(f"set_repo_requires_workflow_write failed {repo_key}: {e}")
         return False
+
+
+
+
+
+
 
 
 _USER_CREDENTIAL_SOURCES = ("owner_user", "session_user", "user")
@@ -2335,6 +2740,7 @@ def workflows_capability_for_credential(repo_key: str, provider: str,
         return {"capability": None, "source": source,
                 "capability_key": WORKFLOW_CAPABILITY_KEY}
     if source == "bot":
+        
         cap = _repo_bot_workflows_write(repo_key)
         if cap is None and p:
             cap = _global_bot_workflows_write(p)
@@ -2343,10 +2749,12 @@ def workflows_capability_for_credential(repo_key: str, provider: str,
     if source in _USER_CREDENTIAL_SOURCES or source == "pat":
         uid = str(user_id or "").strip()
         if source != "session_user" or not uid:
+            
+            
             try:
                 from src.kernel.ports import tokens as _tokens
                 uid = str(_tokens.get_host_user_id(repo_key) or "")
-            except Exception:
+            except Exception:  
                 uid = ""
         if uid in ("", "0") or not p:
             return {"capability": None, "source": source or "pat",
@@ -2354,6 +2762,7 @@ def workflows_capability_for_credential(repo_key: str, provider: str,
         return {"capability": credential_workflows_write(uid, p),
                 "source": "pat",
                 "capability_key": WORKFLOW_CAPABILITY_KEY}
+    
     return {"capability": None, "source": source or "unknown",
             "capability_key": WORKFLOW_CAPABILITY_KEY}
 
@@ -2363,7 +2772,7 @@ def workflow_probe_token(repo_key: str) -> str:
         from src.kernel.token_resolver import resolve_exec_token
         res = resolve_exec_token(repo_key or "")
         return str(getattr(res, "token", "") or "")
-    except Exception as e:
+    except Exception as e:  
         log.debug(f"workflow_probe_token failed {repo_key}: {e}")
         return ""
 
@@ -2408,6 +2817,7 @@ def probe_github_repo_create(api_token: str, owner: str = "", private: bool = Tr
         if target else f"{_GITHUB_API_BASE}/user/repos"
     )
     try:
+        
         _github_req("POST", endpoint, api_token,
                     {"name": "invalid repo name with spaces", "private": True,
                      "auto_init": False})
@@ -2424,6 +2834,7 @@ def probe_github_repo_create(api_token: str, owner: str = "", private: bool = Tr
             return True, ""
         return None, f"GitHub 权限探测失败（不阻断创建）：{msg[:160]}"
     return None, "GitHub 权限探测未得到预期拒绝（不阻断创建）"
+
 
 
 _REPO_CREATE_PROBES = {}
@@ -2477,6 +2888,7 @@ def add_github_collaborator(api_token: str, owner: str, repo: str, username: str
         _github_req("PUT", url, api_token, {"permission": permission})
         return True
     except RuntimeError as e:
+        
         if "403" in str(e):
             return True
         log.warning(f"add_github_collaborator failed: {e}")
@@ -2527,10 +2939,11 @@ def check_github_is_collaborator(api_token: str, owner: str, repo: str, username
     url = f"{_GITHUB_API_BASE}/repos/{owner}/{urllib.parse.quote(repo, safe='')}/collaborators/{urllib.parse.quote(username, safe='')}"
     try:
         _github_req("GET", url, api_token)
-        return True
+        return True  
     except RuntimeError as e:
         if "404" in str(e):
-            return False
+            return False  
+        
         if "204" in str(e) or "No Content" in str(e):
             return True
         log.warning(f"check_github_is_collaborator failed: {e}")
@@ -2543,8 +2956,13 @@ def create_github_repo(api_token: str, name: str, description: str = "", private
         raise RuntimeError("GitHub API Token 未配置")
     owner = (owner or "").strip()
     target_branch = (default_branch or "").strip()
+    
+    
+    
     if owner and get_user_github_login(api_token).strip().lower() == owner.lower():
         owner = ""
+    
+    
     if target_branch and target_branch != "main":
         auto_init = True
     body = {
@@ -2559,9 +2977,11 @@ def create_github_repo(api_token: str, name: str, description: str = "", private
         result = _github_req("POST", endpoint, api_token, body)
     except RuntimeError as e:
         if "403" in str(e) and "Resource not accessible by integration" in str(e):
+            
             _hint = _github_check_installation(api_token)
             raise RuntimeError(_hint) from e
         if "403" in str(e) and "Resource not accessible by personal access token" in str(e):
+            
             raise RuntimeError(
                 "当前 GitHub 凭据是细粒度 PAT，缺少创建仓库权限（需 Administration: Write；"
                 "在组织下建仓还需为该组织授权）。请到设置页更新 GitHub Token 后重试；"
@@ -2586,13 +3006,14 @@ def create_github_repo(api_token: str, name: str, description: str = "", private
                     api_token,
                     {"new_name": target_branch},
                 )
+                
                 _github_req("PATCH", _repo_url, api_token,
                             {"default_branch": target_branch})
                 result["default_branch"] = target_branch
                 log.info(
                     f"create_github_repo: default branch {initial_branch} -> "
                     f"{target_branch} for {full_name}")
-            except Exception as exc:
+            except Exception as exc:  
                 log.warning(
                     f"create_github_repo: rename default branch failed "
                     f"{full_name} {initial_branch}->{target_branch}: {exc}")
@@ -2640,6 +3061,18 @@ def _card_bot_username(provider: str) -> str:
     from src.domains.mgmt.user.db import _card_bot_username as _impl
     return _impl(provider)
 
+"""GitCode 存量实现模块——平台通用能力请走 src/token_resolver 适配器端口。
+
+D105-17 治理定位：本模块只承载 GitCode 存量 API 实现（v5 家族请求、邀请制
+协作、webhook 增删查）与 GitHub 专属方言函数（github webhook 函数指针表）。
+跨平台通用能力（建仓/列仓/权限/webhook 端口）一律走 src/token_resolver 的
+VCSProvider 适配器端口（create_provider 工厂分派）。未知/未配卡平台
+fail-closed：不再静默回退 gitcode（_host_of_url / resolve_bot_username /
+get_hosting_provider_config / push_template 目标卡均为显式报错或卡派生）。
+"""
+
+
+
 
 _TEMPLATE_SOURCE_DOWNLOADERS = {
     "github": lambda source_repo, workdir, tmp, token: _download_and_extract_tarball(
@@ -2648,6 +3081,7 @@ _TEMPLATE_SOURCE_DOWNLOADERS = {
                  if os.environ.get("GITHUB_TOKEN") else {})),
     "gitcode": _download_gitcode_tarball,
 }
+
 
 _TEMPLATE_SOURCE_DEFAULT_REF = "main"
 
@@ -2692,6 +3126,12 @@ def _template_source_downloader(source_platform: str, ref: str = ""):
         card, source_repo, workdir, tmp, token, ref=ref)
 
 
+
+
+
+
+
+
 _COLLAB_FUNC_NAMES = {
     "github_web": ("add_github_collaborator", "remove_github_collaborator"),
     "gitee_v5": ("add_collaborator", "remove_collaborator"),
@@ -2713,6 +3153,7 @@ def get_collaborator_funcs(provider: str):
     return tuple(globals()[n] for n in _names)
 
 
+
 def _gh_bot_is_maintainer(bot_token: str, owner: str, repo: str, bot_username: str = "") -> bool:
     _perm = get_github_repo_permissions(bot_token, owner, repo)
     return bool(_perm and (_perm.get("admin") or _perm.get("maintain") or _perm.get("push")))
@@ -2732,7 +3173,13 @@ _BOT_MAINTAINER_NAMES = {
 }
 _INVITE_PERMISSION = {"github_web": "push", "gitee_v5": "maintainer"}
 
+
 _REPO_TOKEN_GETTERS = {
+    
+    
+    
+    
+    
     "github": {
         "bot": ("src.domains.mgmt.user.db", "get_github_token"),
         "user": ("src.api.deps", "get_user_github_token_with_refresh"),
@@ -2778,6 +3225,7 @@ def vcs_user_login(provider: str, token: str) -> str:
     info = create_provider(provider).verify_token(token)
     if not isinstance(info, dict):
         return ""
+    
     return str(info.get("login") or info.get("username") or "")
 
 
@@ -2800,7 +3248,7 @@ def repo_bot_clone_username_required(repo_key: str, provider: str,
         from src.domains.runtime import public as _runtime_public
 
         return _runtime_public.clone_auth(provider) == "basic_password"
-    except Exception:
+    except Exception:  
         return False
 
 
@@ -2810,6 +3258,8 @@ def vcs_token_login_status(provider: str, token: str) -> dict:
     from src.domains.mgmt.vcs import resolve_provider
     adapter = resolve_provider(_prov)
     if adapter is None:
+        
+        
         return {"status": 0, "login": ""}
     try:
         return adapter.token_login_status(token)
@@ -2835,6 +3285,10 @@ def _token_login_status_gitcode(token: str) -> dict:
 
 def vcs_user_permission_status(provider: str, token: str, owner: str, repo: str,
                                login: str) -> dict:
+    
+    
+    
+    
     _prov = (provider or "").strip().lower()
     from src.domains.mgmt.vcs import capabilities as _vcs_caps
     if not _vcs_caps.can_probe_permission(_prov):
@@ -2844,7 +3298,7 @@ def vcs_user_permission_status(provider: str, token: str, owner: str, repo: str,
     if _adapter is not None and getattr(_adapter, "permission_probe_returns_role_dict", False):
         try:
             res = _adapter.get_collaborator_permission(token, owner, repo, login)
-        except Exception as e:
+        except Exception as e:  
             status = int(getattr(e, "status", 0) or getattr(e, "code", 0) or 0)
             if status in (401, 403, 404):
                 return {"state": "denied", "is_maintainer": False, "role": "", "access_level": 0}
@@ -2880,7 +3334,12 @@ def vcs_user_permission_status(provider: str, token: str, owner: str, repo: str,
     return {"state": "unknown", "is_maintainer": False, "role": "", "access_level": 0}
 
 
+
+
+
 _BOT_WRITE_ROLES = ("admin", "maintain", "push")
+
+
 _BOT_WRITE_ACCESS_LEVEL = 40
 
 
@@ -2900,7 +3359,7 @@ def validate_repo_bot_credential(provider: str, token: str, owner: str,
             from src.domains.mgmt.vcs import create_provider
             info = create_provider(provider).verify_token(token) or {}
             username = str(info.get("login") or info.get("username") or "") if isinstance(info, dict) else ""
-        except Exception as e:
+        except Exception as e:  
             code = _extract_http_code(e)
             if code in (401, 403, 404):
                 return _bot_cred_result("invalid", "credential_rejected", code)
@@ -2910,7 +3369,7 @@ def validate_repo_bot_credential(provider: str, token: str, owner: str,
 
     try:
         dialect = _dialect_of(provider)
-    except Exception as e:
+    except Exception as e:  
         log.warning(f"validate_repo_bot_credential: unknown provider {provider}: {e}")
         return _bot_cred_result("unknown", "provider_unknown")
 
@@ -2921,7 +3380,7 @@ def validate_repo_bot_credential(provider: str, token: str, owner: str,
                 "GET",
                 f"{_GITHUB_API_BASE}/repos/{_up.quote(owner, safe='')}/{_up.quote(repo, safe='')}",
                 token)
-        except Exception as e:
+        except Exception as e:  
             code = _extract_http_code(e)
             if code in (401, 403, 404):
                 return _bot_cred_result("invalid", "credential_rejected", code)
@@ -2936,8 +3395,10 @@ def validate_repo_bot_credential(provider: str, token: str, owner: str,
             from src.domains.mgmt.vcs import create_provider
             perm = create_provider(provider).get_collaborator_permission(
                 token, owner, repo, username)
-        except Exception as e:
+        except Exception as e:  
             code = _extract_http_code(e)
+            
+            
             if code in (401, 403, 404):
                 return _bot_cred_result("invalid", "credential_rejected", code)
             return _bot_cred_result("unknown", "upstream_unavailable", code)
@@ -2951,6 +3412,7 @@ def validate_repo_bot_credential(provider: str, token: str, owner: str,
             return _bot_cred_result("valid", "write_permission", permission=perm)
         return _bot_cred_result("invalid", "insufficient_permission", permission=perm)
 
+    
     try:
         from src.domains.runtime.public import get_platform_card
         card = get_platform_card(provider)
@@ -2964,7 +3426,7 @@ def validate_repo_bot_credential(provider: str, token: str, owner: str,
         data = _req("GET", url, token) or {}
     except _RateLimitedError:
         return _bot_cred_result("unknown", "rate_limited", 429)
-    except Exception as e:
+    except Exception as e:  
         code = _extract_http_code(e)
         if code in (401, 403, 404):
             return _bot_cred_result("invalid", "credential_rejected", code)
@@ -2987,9 +3449,11 @@ def revoke_bot_token_best_effort(provider: str, token: str) -> bool:
         from src.domains.mgmt.vcs import create_provider
         _revoke = getattr(create_provider(provider), "revoke_token", None)
         return bool(_revoke(token)) if callable(_revoke) else False
-    except Exception as e:
+    except Exception as e:  
         log.warning(f"revoke_bot_token_best_effort failed provider={provider}: {e}")
         return False
+
+
 
 
 from src.domains.mgmt import REPO_CRED_TYPES_ALL as _REPO_CRED_TYPES_ALL
@@ -3006,10 +3470,10 @@ def purge_repo_credential_types(repo_key: str, cred_types=_REPO_CRED_TYPES_ALL,
         for ct in tuple(cred_types or ()):
             try:
                 deleted[ct] = int(_insight_public.delete_repo_credential_value(rk, ct) or 0)
-            except Exception as e:
+            except Exception as e:  
                 log.warning(f"purge_repo_credential_types: delete {ct} failed "
                             f"repo={rk}: {e}")
-    except Exception as e:
+    except Exception as e:  
         log.warning(f"purge_repo_credential_types: insight public unavailable "
                     f"repo={rk}: {e}")
     _revoked = revoke_bot_token_best_effort(prov, token) if token else False
@@ -3047,6 +3511,8 @@ def invalidate_repo_bot_credentials(repo_key: str, provider: str = "",
         if _bot_col and _re_col.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", _bot_col):
             _sets.append(f"{_bot_col}=''")
         if clear_webhook_columns:
+            
+            
             if _wh_col and _re_col.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", _wh_col):
                 _sets.append(f"{_wh_col}=''")
         if clear_webhook_secret:
@@ -3055,7 +3521,7 @@ def invalidate_repo_bot_credentials(repo_key: str, provider: str = "",
             c = _db.cursor()
             c.execute(f"UPDATE managed_repos SET {', '.join(_sets)} WHERE repo_key=?", (rk,))
             _db.commit()
-    except Exception as e:
+    except Exception as e:  
         try:
             _db.rollback()
         except Exception:
@@ -3072,7 +3538,7 @@ def invalidate_repo_bot_credentials(repo_key: str, provider: str = "",
             "webhook_columns_cleared": bool(clear_webhook_columns),
             "webhook_secret_cleared": bool(clear_webhook_secret),
         })
-    except Exception as e:
+    except Exception as e:  
         log.warning(f"invalidate_repo_bot_credentials: audit failed repo={rk}: {e}")
     return {"repo_key": rk, "deleted": deleted, "revoked": _revoked}
 

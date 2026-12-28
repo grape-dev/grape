@@ -323,7 +323,8 @@ def test_provider_token_authority_overrides_repo_key_hint(private_card):
     ) == "gitlab-imom"
 
 
-EXPECTED_SUBGROUP_WRITE_VARIANTS = 60
+
+EXPECTED_SUBGROUP_WRITE_VARIANTS = 61  
 
 
 def test_all_subgroup_write_route_variants_match():
@@ -375,6 +376,23 @@ def test_all_subgroup_write_route_variants_match():
                 f"{method} {concrete} did not reach handler: {response.status_code}"
             )
 
+def test_private_http_rejects_public_urls():
+    from src.domains.runtime.vcs.platform_card import PlatformCardError
+
+    with pytest.raises(PlatformCardError):
+        build_platform_card("gitlab-public-http", {
+            "dialect": "gitlab",
+            "host": "gitlab.example.com",
+            "scheme": "http",
+            "api_base": "http://gitlab.example.com/api/v4",
+        })
+    with pytest.raises(PlatformCardError):
+        build_platform_card("gitlab-private-public-api", {
+            "dialect": "gitlab",
+            "host": "192.168.175.208",
+            "api_base": "http://gitlab.example.com/api/v4",
+        })
+
 
 def test_subgroup_routes_do_not_shadow_issue_list_or_detail(monkeypatch):
     from src.domains.runtime.routes import issues
@@ -397,10 +415,7 @@ def test_subgroup_routes_do_not_shadow_issue_list_or_detail(monkeypatch):
         for route in issues.router.routes:
             match, child = route.matches(scope)
             if match.name == "FULL":
-                return (
-                    getattr(getattr(route, "endpoint", None), "__name__", None),
-                    child.get("path_params"),
-                )
+                return getattr(getattr(route, "endpoint", None), "__name__", None), child.get("path_params")
         return None, None
 
     assert winner("/api/issues/imom/public/imom-code/test-grape") == (
@@ -563,6 +578,55 @@ def test_subgroup_route_db_error_still_prefers_issue_list(monkeypatch):
         "get_issue_detail",
         {"owner": "imom/public/imom-code", "repo": "test-grape", "number": "7"},
     )
+
+
+def test_subgroup_routing_cache_ttl_env_controls_caching(monkeypatch):
+    import src.kernel.subgroup_routing as subgroup_routing
+    from src.domains.runtime.routes import issues
+
+    calls = []
+
+    def related(candidate, raw_path):
+        calls.append((candidate, raw_path))
+        return frozenset({candidate})
+
+    monkeypatch.setattr(subgroup_routing, "_related_managed_paths", related)
+    child = {"path_params": {"owner": "group/sub", "repo": "repo"}}
+    scope = {"path": "/api/issues/group/sub/repo", "query_string": b"", "headers": []}
+
+    monkeypatch.delenv("GRAPE_SUBGROUP_ROUTING_CACHE_TTL", raising=False)
+    subgroup_routing._PATH_DECISIONS.clear()
+    assert subgroup_routing._repo_params_allowed(child, scope) is True
+    assert subgroup_routing._repo_params_allowed(child, scope) is True
+    assert len(calls) == 2
+
+    monkeypatch.setenv("GRAPE_SUBGROUP_ROUTING_CACHE_TTL", "30")
+    subgroup_routing._PATH_DECISIONS.clear()
+    calls.clear()
+    assert subgroup_routing._repo_params_allowed(child, scope) is True
+    assert subgroup_routing._repo_params_allowed(child, scope) is True
+    assert len(calls) == 1
+
+    monkeypatch.setenv("GRAPE_SUBGROUP_ROUTING_CACHE_TTL", "not-a-number")
+    subgroup_routing._PATH_DECISIONS.clear()
+    calls.clear()
+    assert subgroup_routing._repo_params_allowed(child, scope) is True
+    assert subgroup_routing._repo_params_allowed(child, scope) is True
+    assert len(calls) == 2
+
+    monkeypatch.setenv("GRAPE_SUBGROUP_ROUTING_CACHE_TTL", "30")
+    subgroup_routing._PATH_DECISIONS.clear()
+    calls.clear()
+
+    def failing(candidate, raw_path):
+        calls.append((candidate, raw_path))
+        return None
+
+    monkeypatch.setattr(subgroup_routing, "_related_managed_paths", failing)
+    assert subgroup_routing._repo_params_allowed(child, scope) is True
+    assert subgroup_routing._repo_params_allowed(child, scope) is True
+    assert len(calls) == 2
+    
     scope = {
         "type": "http", "method": "GET",
         "path": "/api/issues/imom/public/imom-code/test-grape/7",
@@ -692,55 +756,6 @@ def test_private_http_clone_and_env_urls_follow_card_scheme(private_card):
     assert _repo_git_url(rk) == expected
 
 
-def test_subgroup_routing_cache_ttl_env_controls_caching(monkeypatch):
-    import src.kernel.subgroup_routing as subgroup_routing
-
-    calls = []
-
-    def related(candidate, raw_path):
-        calls.append((candidate, raw_path))
-        return frozenset({candidate})
-
-    monkeypatch.setattr(subgroup_routing, "_related_managed_paths", related)
-    child = {"path_params": {"owner": "group/sub", "repo": "repo"}}
-    scope = {"path": "/api/issues/group/sub/repo", "query_string": b"", "headers": []}
-
-    monkeypatch.delenv("GRAPE_SUBGROUP_ROUTING_CACHE_TTL", raising=False)
-    subgroup_routing._PATH_DECISIONS.clear()
-    assert subgroup_routing._repo_params_allowed(child, scope) is True
-    assert subgroup_routing._repo_params_allowed(child, scope) is True
-    assert len(calls) == 2
-
-    monkeypatch.setenv("GRAPE_SUBGROUP_ROUTING_CACHE_TTL", "30")
-    subgroup_routing._PATH_DECISIONS.clear()
-    calls.clear()
-    assert subgroup_routing._repo_params_allowed(child, scope) is True
-    assert subgroup_routing._repo_params_allowed(child, scope) is True
-    assert len(calls) == 1
-
-    monkeypatch.setenv("GRAPE_SUBGROUP_ROUTING_CACHE_TTL", "not-a-number")
-    subgroup_routing._PATH_DECISIONS.clear()
-    calls.clear()
-    assert subgroup_routing._repo_params_allowed(child, scope) is True
-    assert subgroup_routing._repo_params_allowed(child, scope) is True
-    assert len(calls) == 2
-
-    monkeypatch.setenv("GRAPE_SUBGROUP_ROUTING_CACHE_TTL", "30")
-    subgroup_routing._PATH_DECISIONS.clear()
-    calls.clear()
-
-    def failing(candidate, raw_path):
-        calls.append((candidate, raw_path))
-        return None
-
-    monkeypatch.setattr(subgroup_routing, "_related_managed_paths", failing)
-    assert subgroup_routing._repo_params_allowed(child, scope) is True
-    assert subgroup_routing._repo_params_allowed(child, scope) is True
-    assert len(calls) == 2
-
-
-
-
 def test_legacy_table_driven_gitee_card_keeps_pulls_pr_path():
     from src.domains.runtime.vcs import card_sources
     from src.domains.runtime.vcs.platform_card import build_platform_card
@@ -752,6 +767,7 @@ def test_legacy_table_driven_gitee_card_keeps_pulls_pr_path():
     }
     card = build_platform_card("gitee", dict(raw))
     assert card.pr_web_path == "pulls"
+    
     merged = card_sources.PlatformCardAssembler._credential_fields_from_base(
         {"host": "git.example.com", "dialect": "github"},
         {"pr_web_path": "pulls", "scheme": "http"},
@@ -801,9 +817,41 @@ def test_path_decision_cache_key_keeps_real_repo_segments():
 
 
 def test_subgroup_routing_cache_max_entries_env(monkeypatch):
+    from src.api import git_repo_api
+    from src.domains.runtime.routes import issues
     import src.kernel.subgroup_routing as subgroup_routing
 
     calls = []
+
+    def failing(candidate, raw_path):
+        calls.append((candidate, raw_path))
+        raise AssertionError("managed_repos lookup on ordinary repo path")
+
+    monkeypatch.setattr(subgroup_routing, "_related_managed_paths", failing)
+
+    def winner(routes, path):
+        scope = {
+            "type": "http", "method": "GET", "path": path,
+            "root_path": "", "scheme": "http", "query_string": b"",
+            "headers": [],
+        }
+        for route in routes:
+            match, child = route.matches(scope)
+            if match.name == "FULL":
+                return (
+                    getattr(getattr(route, "endpoint", None), "__name__", None),
+                    child.get("path_params"),
+                )
+        return None, None
+
+    assert winner(issues.router.routes, "/api/issues/owner/repo") == (
+        "list_repo_issues", {"owner": "owner", "repo": "repo"},
+    )
+    assert winner(issues.router.routes, "/api/issues/owner/repo/7") == (
+        "get_issue_detail", {"owner": "owner", "repo": "repo", "number": "7"},
+    )
+    winner(git_repo_api.router.routes, "/api/git-repo/owner/repo/issues/7")
+    assert calls == []
 
     def related(candidate, raw_path):
         calls.append(candidate)
@@ -819,6 +867,9 @@ def test_subgroup_routing_cache_max_entries_env(monkeypatch):
                  "query_string": b"", "headers": []}
         assert subgroup_routing._repo_params_allowed(child, scope) is True
     assert len(subgroup_routing._PATH_DECISIONS) <= 2
+    subgroup_routing._PATH_DECISIONS.clear()
+
+
 def test_subgroup_routing_ordinary_repo_paths_skip_managed_lookup(monkeypatch):
     from src.api import git_repo_api
     from src.domains.runtime.routes import issues
@@ -934,5 +985,3 @@ def test_subgroup_routing_ordinary_request_throughput(monkeypatch):
     p95 = latencies[int(len(latencies) * 0.95) - 1]
     assert iterations / elapsed >= 50
     assert p95 < 200
-
-

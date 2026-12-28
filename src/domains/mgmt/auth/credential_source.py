@@ -7,10 +7,12 @@ from dataclasses import dataclass
 
 from src.kernel.config import log
 
+
 ERROR_DECRYPT_FAILED = "credential_decrypt_failed"
 
 SOURCE_TABLE = "table"
 SOURCE_META = "meta"
+
 
 _TABLE_COLUMNS = {
     "client_id": "client_id_enc",
@@ -49,6 +51,8 @@ class Credential:
         return bool(self.value)
 
 
+
+
 _ALERT_WINDOW_S = 300.0
 _alert_seen: "dict[tuple[str, str, str], float]" = {}
 
@@ -77,10 +81,11 @@ def alert_decrypt_failed(provider: str, field: str, kid: str, err: Exception) ->
                 "column": _TABLE_COLUMNS.get(field, ""),
                 "kid": str(kid),
                 "error": f"{type(err).__name__}: {err}",
+                
                 "source": "grape_t_oauth_channels",
             },
         )
-    except Exception as e:
+    except Exception as e:  
         log.warning("credential_decrypt_failed audit event failed: %s", e)
 
 
@@ -120,6 +125,7 @@ class TableCredentialSource(CredentialSource):
             with Session(get_engine()) as s:
                 row = OAuthChannelRepo.get(s, str(provider))
         except Exception as e:
+            
             log.warning("credential table read failed (%s.%s), treat as not-migrated: %s",
                         provider, column, e)
             return None
@@ -130,7 +136,7 @@ class TableCredentialSource(CredentialSource):
     def resolve(self, provider: str, field: str) -> Credential:
         blob = self._blob(provider, field)
         if not blob:
-            return Credential(field=field)
+            return Credential(field=field)  
         from src.domains.mgmt.auth.credential_crypto import decrypt
 
         try:
@@ -186,4 +192,23 @@ class ProviderCredentialSource(CredentialSource):
         return cid.present
 
 
+
 provider_credentials = ProviderCredentialSource()
+
+
+def configured_from_row(provider: str, cid_enc: str, sec_enc: str) -> bool:
+    if not cid_enc and not sec_enc:
+        return provider_credentials.configured(provider)
+    from src.domains.mgmt.auth.credential_crypto import decrypt
+    try:
+        cid = decrypt(cid_enc) if cid_enc else ""
+    except Exception as e:
+        alert_decrypt_failed(provider, "client_id", _kid_of(cid_enc), e)
+        return False
+    if sec_enc:
+        try:
+            decrypt(sec_enc)
+        except Exception as e:
+            alert_decrypt_failed(provider, "client_secret", _kid_of(sec_enc), e)
+            return False
+    return bool(cid)

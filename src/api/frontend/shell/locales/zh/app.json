@@ -867,7 +867,10 @@
     "source_link_org": "组织关联（历史）",
     "source_personal": "个人空间默认",
     "source_system": "系统",
-    "source_manual": "手工授权"
+    "source_manual": "手工授权",
+    "personal_owner_missing_hint": "个人空间的人类所有者权限已缺失，可在此恢复。",
+    "restore_personal_owner": "恢复所有者权限",
+    "personal_owner_restored": "个人空间所有者权限已恢复"
   },
   "error": {
     "TOKEN_EXPIRED": "您的 Token 已过期或被撤销，请在设置页重新绑定 Token。",

@@ -27,7 +27,7 @@ from .aci import (
     ScopeInfo,
     StagedContent,
     VerifyReport,
-    ViewRole,
+    View,
     Visibility,
     VersionChanges,
     WriteOp,
@@ -106,13 +106,13 @@ class ContextService:
     def set_ceiling(self, env: Envelope, ceiling: Visibility) -> bool:
         return self.engine.set_ceiling(env, ceiling)
 
-    def read(self, env: Envelope, version: int, unit_key: str, role: str) -> Optional[Artifact]:
-        return self.engine.read(env, version, unit_key, role)
+    def read(self, env: Envelope, version: int, unit_key: str, view: str) -> Optional[Artifact]:
+        return self.engine.read(env, version, unit_key, view)
 
     def read_with_content(
-        self, env: Envelope, version: int, unit_key: str, role: str,
+        self, env: Envelope, version: int, unit_key: str, view: str,
     ) -> Optional[tuple[Artifact, bytes]]:
-        return self.engine.read_with_content(env, version, unit_key, role)
+        return self.engine.read_with_content(env, version, unit_key, view)
 
     def search(self, env: Envelope, version: int, query: str, limit: int = 32) -> list[Artifact]:
         return self.engine.search(env, version, query, limit)
@@ -129,18 +129,18 @@ class ContextService:
     ) -> list[NavigatedUnit]:
         return self.engine.navigate(env, version, start, max_hops)
 
-    def cite(self, env: Envelope, version: int, unit_key: str, role: str) -> Optional[list[CitedClaim]]:
-        return self.engine.cite(env, version, unit_key, role)
+    def cite(self, env: Envelope, version: int, unit_key: str, view: str) -> Optional[list[CitedClaim]]:
+        return self.engine.cite(env, version, unit_key, view)
 
     def materialize(
         self,
         env: Envelope,
         version: int,
         unit_key: str,
-        role: str,
+        view: str,
         content_hash_value: str,
     ) -> Optional[bytes]:
-        return self.engine.materialize(env, version, unit_key, role, content_hash_value)
+        return self.engine.materialize(env, version, unit_key, view, content_hash_value)
 
     def changes(self, env: Envelope, since_version: int) -> VersionChanges:
         return self.engine.changes(env, since_version)
@@ -395,7 +395,7 @@ class ContextService:
         pending_content: dict[str, bytes] = {}
         for record in plan.records:
             for draft in record.contents:
-                key = (record.unit_key, draft.role)
+                key = (record.unit_key, draft.view)
                 content_hash_value = staged.get(key)
                 if content_hash_value is None:
                     content_hash_value = text_hash(draft.content)
@@ -419,7 +419,7 @@ class ContextService:
             "artifacts": [
                 {
                     "unit_key": a.unit_key,
-                    "role": a.role.value,
+                    "view": a.view.value,
                     "visibility": a.visibility.value,
                     "status": a.status.value,
                     "content_hash": a.content_hash,
@@ -680,7 +680,7 @@ class ContextService:
 def _artifact_payload(data: dict) -> dict:
     return {
         "unit_key": data["unit_key"],
-        "role": ViewRole(data["role"]),
+        "view": View(data["view"]),
         "visibility": Visibility(data["visibility"]),
         "status": Lifecycle(data["status"]),
         "content_hash": data["content_hash"],

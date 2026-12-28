@@ -232,3 +232,174 @@ def test_normal_writable_store_lease_and_drift_pass_no_degrade(monkeypatch):
     bg.release_branch_lease(REPO_KEY, BRANCH, task_id="task-a")
     assert not lock_store.is_degraded()
     assert audits == []
+
+
+def test_readonly_lease_exposes_structured_lock_store_diagnostics(
+        monkeypatch, tmp_path):
+    from src.api import contracts_wiring
+    from src.kernel import session_manager as sm
+    from src.domains.runtime.schema_ddl import (
+        BRANCH_GUARD_STATE_DDL, DISTRIBUTED_LOCKS_DDL)
+
+    contracts_wiring.ensure_bound()
+    store_path = tmp_path / "sessions.db"
+    conn = sqlite3.connect(str(store_path))
+    conn.execute(DISTRIBUTED_LOCKS_DDL)
+    conn.execute(BRANCH_GUARD_STATE_DDL)
+    conn.commit()
+    conn.close()
+    ro_db = sqlite3.connect(f"file:{store_path}?mode=ro", uri=True)
+    monkeypatch.setenv("DEVOPS_DB_PATH", str(store_path))
+    monkeypatch.setattr(sm, "db", ro_db, raising=False)
+    monkeypatch.setattr(sm, "db_lock", threading.RLock(), raising=False)
+    monkeypatch.setattr(bg, "_lock_module", lambda *a, **k: __import__(
+        "src.kernel.lock", fromlist=["x"]))
+    monkeypatch.setattr(bg, "_ensure_guard_ports_bound", lambda: True)
+    audits = _capture_audit(monkeypatch)
+
+    lease = bg.acquire_branch_lease(REPO_KEY, BRANCH, task_id="t_task")
+
+    assert lease["ok"] is False
+    assert lease["reason_code"] == bg.REASON_CODE_LOCK_STORE_READONLY
+    assert lease["lock_store_path"] == str(store_path)
+    assert lease["readonly_reason"]
+    assert lease["repair_action"]
+    assert lease.get("fallback_path")
+    event, detail = audits[-1]
+    assert event == "branch_guard_fail_open"
+    assert detail["lock_store_path"] == str(store_path)
+    assert detail["readonly_reason"] == lease["readonly_reason"]
+    assert detail["repair_action"] == lease["repair_action"]
+
+
+def test_lock_store_recovery_allows_lease_and_drift_after_writable_restored(
+        monkeypatch, tmp_path):
+    from src.api import contracts_wiring
+    from src.kernel import session_manager as sm
+    from src.domains.runtime.schema_ddl import (
+        BRANCH_GUARD_STATE_DDL, DISTRIBUTED_LOCKS_DDL)
+
+    contracts_wiring.ensure_bound()
+    ro_db = _make_readonly_db(tmp_path / "main-ro.db")
+    monkeypatch.setattr(sm, "db", ro_db, raising=False)
+    monkeypatch.setattr(sm, "db_lock", threading.RLock(), raising=False)
+    monkeypatch.setattr(bg, "_lock_module", lambda *a, **k: __import__(
+        "src.kernel.lock", fromlist=["x"]))
+    monkeypatch.setattr(bg, "_ensure_guard_ports_bound", lambda: True)
+    audits = _capture_audit(monkeypatch)
+
+    blocked = bg.acquire_branch_lease(REPO_KEY, BRANCH, task_id="t_task")
+    assert blocked["ok"] is False
+    assert blocked["reason_code"] == bg.REASON_CODE_LOCK_STORE_READONLY
+    assert lock_store.is_degraded() is True
+
+    writable = sqlite3.connect(":memory:")
+    writable.execute(DISTRIBUTED_LOCKS_DDL)
+    writable.execute(BRANCH_GUARD_STATE_DDL)
+    writable.commit()
+    monkeypatch.setattr(sm, "db", writable, raising=False)
+
+    recovered = bg.acquire_branch_lease(
+        REPO_KEY, BRANCH, task_id="t_task", expected_remote_sha="remote-9")
+    assert recovered["ok"] is True
+    assert not recovered.get("degraded")
+    assert recovered["expected_remote_sha"] == "remote-9"
+    assert lock_store.is_degraded() is False
+
+    verdict = bg.check_push_allowed(
+        REPO_KEY, BRANCH, remote_sha="remote-9", expected_remote_sha="remote-9")
+    assert verdict["allowed"] is True and verdict["reason"] == "ok"
+    assert len(audits) == 1
+
+
+class _ReadonlyRaisingLock:
+    _holder = "readonly-holder"
+
+    def __init__(self, message):
+        self._message = message
+
+    def acquire_lock(self, *a, **k):
+        raise RuntimeError(self._message)
+
+    def renew_lock(self, *a, **k):
+        return False
+
+    def release_lock(self, *a, **k):
+        return None
+
+
+@pytest.mark.parametrize("message,expected_cause,expected_repair_marker", [
+    ("The MySQL server is running with the --read-only option "
+     "so it cannot execute this statement",
+     lock_store.READONLY_CAUSE_MYSQL, "read_only"),
+    ("Cannot execute statement in a read only transaction",
+     lock_store.READONLY_CAUSE_TRANSACTION, "只读事务"),
+])
+def test_lease_readonly_cause_not_masked_by_generic_reason_in_alert(
+        monkeypatch, capsys, tmp_path, message, expected_cause,
+        expected_repair_marker):
+    from src.kernel import session_manager as sm
+    from src.domains.runtime.schema_ddl import (
+        BRANCH_GUARD_STATE_DDL, DISTRIBUTED_LOCKS_DDL)
+
+    store_path = tmp_path / "sessions.db"
+    monkeypatch.setenv("DEVOPS_DB_PATH", str(store_path))
+    conn = sqlite3.connect(":memory:")
+    conn.execute(DISTRIBUTED_LOCKS_DDL)
+    conn.execute(BRANCH_GUARD_STATE_DDL)
+    conn.commit()
+    monkeypatch.setattr(sm, "db", conn, raising=False)
+    monkeypatch.setattr(sm, "db_lock", threading.RLock(), raising=False)
+    monkeypatch.setattr(bg, "_lock_module",
+                        lambda *a, **k: _ReadonlyRaisingLock(message))
+    audits = _capture_audit(monkeypatch)
+
+    lease = bg.acquire_branch_lease(REPO_KEY, BRANCH, task_id="t_task")
+
+    assert lease["ok"] is False
+    assert lease["reason_code"] == bg.REASON_CODE_LOCK_STORE_READONLY
+    assert lease["reason"] == bg.DEGRADED_REASON_LOCK_STORE_READONLY
+    assert lease["lock_store_path"] == str(store_path)
+    assert lease["readonly_reason"] == expected_cause
+    assert expected_repair_marker in lease["repair_action"]
+
+    bg._lock_store_alert_emitted = False
+    bg._emit_lock_store_degraded_alert(
+        REPO_KEY, BRANCH, lease.get("reason", ""),
+        lease.get("exception_type", ""),
+        diagnostics=bg._lease_lock_store_diagnostics(lease))
+    err = capsys.readouterr().err
+    assert f"readonly_reason={expected_cause}" in err
+    event, detail = audits[-1]
+    assert event == "branch_guard_fail_open"
+    assert detail["readonly_reason"] == expected_cause
+    assert detail["repair_action"] == lease["repair_action"]
+    assert detail["lock_store_path"] == str(store_path)
+
+    bg._lock_store_alert_emitted = False
+    bg._emit_lock_store_degraded_alert(
+        REPO_KEY, BRANCH, lease.get("reason", ""),
+        lease.get("exception_type", ""))
+    err2 = capsys.readouterr().err
+    assert f"readonly_reason={expected_cause}" in err2
+    event2, detail2 = audits[-1]
+    assert event2 == "branch_guard_fail_open"
+    assert detail2["readonly_reason"] == expected_cause
+    assert detail2["repair_action"] == lease["repair_action"]
+
+
+def test_lock_store_diagnostics_prefers_degraded_raw_text_over_generic_reason(
+        monkeypatch, tmp_path):
+    store_path = tmp_path / "sessions.db"
+    monkeypatch.setenv("DEVOPS_DB_PATH", str(store_path))
+    lock_store.reset_degraded_state()
+    lock_store.mark_degraded(
+        "Cannot execute statement in a read only transaction", "OperationalError")
+    try:
+        diag = lock_store.diagnostics(
+            reason="guard_lock_store_readonly",
+            exception_type="OperationalError")
+    finally:
+        lock_store.reset_degraded_state()
+    assert diag["readonly_reason"] == lock_store.READONLY_CAUSE_TRANSACTION
+    assert "只读事务" in diag["repair_action"]
