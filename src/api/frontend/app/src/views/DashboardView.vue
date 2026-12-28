@@ -1007,7 +1007,7 @@
             <div
               v-for="s in scenes"
               :key="s.id"
-              :class="['scn-row', { 'is-default': devScene && s.id === devScene }]"
+              :class="['scn-row', 'wb-loop-card', { 'is-default': devScene && s.id === devScene }]"
               @click="G.app.nav('scene-detail-local', s.id)"
             >
               <div
@@ -1030,11 +1030,6 @@
                     sceneUserSkillBadge(s)
                   }}</span>
                   <span v-if="sceneHasSoul(s)" class="dbv-soul-badge">{{ t('soul_mode_soul') }}</span>
-                </div>
-                <div class="dbv-scene-descrow">
-                  <span class="scn-row-desc" :title="s.description">{{
-                    s.description || '—'
-                  }}</span>
                 </div>
                 <button
                   class="scn-pin-toggle wb-loop-pin"

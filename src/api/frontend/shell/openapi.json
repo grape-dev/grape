@@ -27685,7 +27685,7 @@
           "runtime"
         ],
         "summary": "List runtime tasks",
-        "description": "Tasks of a device (front-end device view). Issue #6770: a worker session (tk_) may read the whole-device view of the runtime its own task runs on; other devices stay denied. Issue #6831: the response carries `total`/`has_more` alongside `limit`/`offset`, so callers can page the full task set instead of guessing from a silently truncated view; `total` counts the matching rows before the per-row visibility filter and `filtered_out` reports how many rows the current page dropped, so page the raw set by advancing `offset` by `limit` (not by `len(tasks)`).",
+        "description": "Tasks of a device (front-end device view). Issue #6770: a worker session (tk_) may read the whole-device view of the runtime its own task runs on; other devices stay denied. Issue #6831: the response carries `total`/`has_more` alongside `limit`/`offset`, so callers can page the full task set instead of guessing from a silently truncated view; `total` counts the matching rows before the per-row visibility filter and `filtered_out` reports how many rows the current page dropped, so page the raw set by advancing `offset` by `limit` (not by `len(tasks)`). Issue #8137: every row also carries `skill_bound` (bool) and `event_type` (the task type / domain that produced the task, e.g. `autopilot_event`, `a2a_event`). The stored `skill` column is `\"\"` when a task runs without a skill: `skill_bound=false` together with a non-empty `event_type` is a skill-less automation task, while an empty `event_type` means the task record carries no task-type metadata, so callers can tell the two apart instead of reading every empty `skill` as missing evidence.",
         "operationId": "runtime_tasks_list",
         "parameters": [
           {
@@ -27848,7 +27848,7 @@
           "runtime"
         ],
         "summary": "Tasks aggregated by credential",
-        "description": "Tasks aggregated by credential across all its engine instances.",
+        "description": "Tasks aggregated by credential across all its engine instances. Issue #8137: rows carry the same `skill_bound`/`event_type` fields as the runtime task list — an empty `skill` with `skill_bound=false` and a non-empty `event_type` is a skill-less automation task, an empty `event_type` means the task record carries no task-type metadata.",
         "operationId": "runtime_credential_tasks",
         "parameters": [
           {
@@ -54403,7 +54403,7 @@
     "track",
     "version"
   ],
-  "x-source-commit": "7f85fa4268",
+  "x-source-commit": "e49f17401baae5010820b2ffdf5b5169b662be36",
   "x-generated-at": "2026-12-28T12:19:18.484915+00:00",
   "tags": [],
   "x-contract-complete": true

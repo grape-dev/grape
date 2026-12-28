@@ -2269,6 +2269,26 @@ def _work_branch_missing_block_payload(env: dict, *, label: str = "",
     }
 
 
+
+def _resolve_import_failure_detail(exc: Exception) -> str:
+    if isinstance(exc, ImportError):
+        _missing = str(getattr(exc, "name", "") or "").strip()
+        _available: list[str] = []
+        try:
+            import pkgutil
+            from src import api as _api_pkg
+            _available = sorted(m.name for m in pkgutil.iter_modules(_api_pkg.__path__))
+        except Exception as _e:
+            log.debug(f"runtime env contract: available api modules probe failed: "
+                      f"{type(_e).__name__}: {_e}")
+        _detail = f"missing_module={_missing or '-'}"
+        if _available:
+            _detail += f" available_api_modules={','.join(_available)}"
+        return _detail
+    return f"{type(exc).__name__}: {exc}"
+
+
+
 def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str = "",
                                 repo_key: str = "", label: str = "",
                                 backend_name: str = "", event_seq: int = 0) -> dict:
@@ -2306,6 +2326,8 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
             env["ACCOUNT"] = candidate
     # Issue #5030 / #7751：条件适用变量的不适用标记——只有确实无从取值时才置位，
     # 解析异常（真故障）保持 applicable，继续按缺失告警。
+    _task_id = str(env.get("GRAPE_TASK_ID") or "").strip()
+    _task_tag = f"[task {_task_id}] " if _task_id else ""
     _not_applicable = set()
     if not (env.get("GRAPE_ISSUE_ID") or "").strip():
         issue_number = str(env.get("ISSUE_NUMBER") or "").lstrip("#").strip()
@@ -2318,16 +2340,17 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
                     _not_applicable.add("GRAPE_ISSUE_ID")
             except Exception as exc:
                 from src.kernel import issue_id_resolve_metrics as _issue_id_metrics
-                from src.domains.runtime.pipeline.event_pipeline import (
-                    emit_issue_id_env, ISSUE_ID_SOURCE_RESOLVE_FAILED)
+                from src.domains.runtime.pipeline.event_pipeline import emit_issue_id_env
                 _msg = (f"{label}runtime env contract: GRAPE_ISSUE_ID resolve failed "
-                        f"(backend={backend_name or '-'} repo={repo_key or '-'} "
-                        f"issue_number={issue_number}): {exc}")
+                        f"{_task_tag}seq={event_seq or '-'} "
+                        f"backend={backend_name or '-'} repo={repo_key or '-'} "
+                        f"issue_number={issue_number}: {_resolve_import_failure_detail(exc)}")
                 _issue_id_metrics.report_exception(log, exc, _msg)
                 if not emit_issue_id_env(
-                        env, repo_key, "", ISSUE_ID_SOURCE_RESOLVE_FAILED,
+                        env, repo_key, "", "resolve_failed",
                         issue_number, where=f"{label}runtime env contract"):
                     _not_applicable.add("GRAPE_ISSUE_ID")
+
         elif str(env.get("PR_NUMBER") or "").strip():
             _not_applicable.add("GRAPE_ISSUE_ID")
     _injected_wb = (env.get("GRAPE_WORK_BRANCH") or "").strip()
@@ -2394,6 +2417,7 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
     if _missing and str(env.get("GRAPE_WORK_BRANCH_MISSING") or "").strip() == "1":
         _missing = [n for n in _missing if n != "GRAPE_WORK_BRANCH"]
     _alert_task_id = str(env.get("GRAPE_TASK_ID") or "").strip()
+
     _alert_issue_id = str(env.get("GRAPE_ISSUE_ID") or "").strip()
     _alert_repo = str(env.get("REPO_FULL_NAME") or repo_key or "").strip()
     _alert_event_type = str(event_type or env.get("DEVOPS_EVENT_TYPE") or "").strip()
@@ -4544,7 +4568,7 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
             from pathlib import Path as _Path
             _wrapper_path = _Path(__file__).parent / "sandbox" / "wrappers" / _wrapper_name
             try:
-                _wrapper_code = _wrapper_path.read_text()
+                _wrapper_code = _wrapper_path.read_text(encoding="utf-8")
             except Exception as _e:
                 log.error(f"{label}failed to read {_wrapper_name}: {_e}")
                 raise RuntimeError(f"{_wrapper_name} not found: {_e}")
@@ -4553,7 +4577,7 @@ def _run_cloud_sandbox(sandbox, backend, prompt, cwd, proc_env, session_id,
             if backend.pty_use_ndjson_common():
                 _common_path = _Path(__file__).parent / "sandbox" / "wrappers" / "_ndjson_common.py"
                 try:
-                    _common_code = _common_path.read_text()
+                    _common_code = _common_path.read_text(encoding="utf-8")
                     sandbox.write_file("/tmp/_ndjson_common.py", _common_code)
                 except Exception as _e:
                     log.error(f"{label}failed to read _ndjson_common.py: {_e}")

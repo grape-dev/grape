@@ -69,8 +69,10 @@
 
 | Path | `{runtime_id}` int |
 | Query | `status`（可选）、`limit`（可选）、`repo`（可选） |
-| 出参 | 该引擎执行的任务列表（M4 前端设备「查看任务」） |
+| 出参 | 该引擎执行的任务列表（M4 前端设备「查看任务」）；每行含 `skill`、`skill_bound`（bool）、`event_type`（任务类型/领域标识，如 `autopilot_event`、`a2a_event`） |
 | 返回 | 200 |
+
+`skill` 空串语义：`skill_bound=false` 且 `event_type` 非空 = 未绑定技能的自动化任务；`event_type` 为空 = 任务记录缺少类型元数据（不等于「无技能」）。
 
 ### GET /api/runtime/runtimes/{runtime_id}/sessions — 引擎会话列表
 
@@ -87,7 +89,7 @@
 
 | Path | `{cid}` int |
 | Query | `status`（可选）、`limit`（可选） |
-| 出参 | 该凭据全部引擎实例的 agent_tasks 聚合 |
+| 出参 | 该凭据全部引擎实例的 agent_tasks 聚合；每行含 `skill_bound`（bool）与 `event_type`（任务类型/领域标识，语义同引擎任务列表） |
 | 返回 | 200 |
 
 ### GET /api/runtime/credentials/{cid}/worker-instances — 凭据下的活跃 Worker 实例

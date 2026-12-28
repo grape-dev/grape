@@ -1215,7 +1215,7 @@ def _ensure_and_list_local_demo_repos(request: Request | None, user: dict, org_i
 @router.get("/member", operation_id="repos_member", summary="List repos I can operate", description="Lists repositories the current user can operate (local loopback sqlite requests first upsert the local demo fixture cache rows). Reads the user_repos cache with stale-while-revalidate: fresh cache returns directly, stale cache returns immediately while a background refresh (parallel across providers) updates it; empty cache fetches once. Supports ?provider=gitcode|github to filter by platform, and ?refresh=1 to skip the cache and fetch from VCS synchronously before answering (the released contract used by write-then-read paths: the request waits up to MEMBER_REFRESH_DEADLINE and degrades to the cached rows on timeout, which then answer _cached=true plus _refresh_requested=true). Issue #4962: ?q=<substring> filters rows by project name or repo key (name / full_name / <provider>:<owner>/<repo>, case-insensitive, trimmed), every row carries is_favorite/favorite_at, and favorited rows always sort first (most recently favorited first).")
 def list_member_repos(user: dict = Depends(require_org_member), provider: str = "", refresh: int = 0, q: str = "",
                      request: Request = None):
-    from datetime import datetime
+    from datetime import datetime, timezone
 
     
     
@@ -1332,8 +1332,7 @@ def list_member_repos(user: dict = Depends(require_org_member), provider: str = 
             age = (now - t).total_seconds()
             
             if abs(age) > 6 * 3600:
-                
-                age = (datetime.utcnow() - t).total_seconds()
+                age = (datetime.now(timezone.utc).replace(tzinfo=None) - t).total_seconds()
             return age > REPOS_CACHE_TTL
         except Exception:
             return True

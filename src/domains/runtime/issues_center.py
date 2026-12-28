@@ -6660,23 +6660,8 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                             log.warning(f"create_task: no_match audit failed: {_audit_err}")
                 except Exception as _trsel_err:
                     log.warning(f"create_task: task-type scene select failed: {_trsel_err}")
-        if _scene_to_write:
-            from src.domains.runtime.scene_owner_uid import resolve_scene_owner_uid
-            scene_uid = resolve_scene_owner_uid(
-                repo_key, _scene_to_write, candidates=(_creator_login,),
-                preferred_uid=_repo_user_id(repo_key, issue_creator=_creator_login)) or None
-            set_issue_scene(repo_key, f"#{issue_num}", _scene_to_write, scene_user_id=scene_uid)
-            _scene_written = _scene_to_write
-            log.info(f"create_task: scene={_scene_to_write} set for #{issue_num} uid={scene_uid or 'preserve'}"
-                     + ("" if (body.scene_id and body.scene_id != "vod-auto") else " (repo default fallback)"))
-        if str(getattr(body, "scene_name", "") or "").strip():
-            try:
-                from src.api.session_store import set_operator_scene_name
-                set_operator_scene_name(repo_key, f"#{issue_num}", body.scene_name)
-            except Exception as _osn:
-                log.warning(f"create_task: persist operator scene name failed: {_osn}")
     except Exception as _e:
-        log.warning(f"create_task: set_issue_scene failed: {_e}")
+        log.warning(f"create_task: load scene routing failed: {_e}")
     _auto_subtask_mode = 0
     if body.scene_id and body.scene_id != "vod-auto":
         try:
@@ -6715,6 +6700,29 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
     except Exception as _att_e:  # noqa: BLE001 - 挂靠失败不阻断建单
         log.warning(f"create_task: attach process followup failed "
                     f"repo={repo_key} issue=#{issue_num}: {_att_e}")
+    # Issue #8228: write scene fields only AFTER ensure_issue_task has created the
+    # issue row. set_issue_scene(ensure_row=True) used to pre-create the row before
+    # ensure_issue_task, making _task_created False and flipping `created` to False
+    # (pipeline trigger was skipped -> no issue_opened event / no agent_tasks row).
+    try:
+        if _scene_to_write:
+            from src.api.session_store import set_issue_scene
+            from src.domains.runtime.scene_owner_uid import resolve_scene_owner_uid
+            scene_uid = resolve_scene_owner_uid(
+                repo_key, _scene_to_write, candidates=(_creator_login,),
+                preferred_uid=_repo_user_id(repo_key, issue_creator=_creator_login)) or None
+            set_issue_scene(repo_key, f"#{issue_num}", _scene_to_write, scene_user_id=scene_uid)
+            _scene_written = _scene_to_write
+            log.info(f"create_task: scene={_scene_to_write} set for #{issue_num} uid={scene_uid or 'preserve'}"
+                     + ("" if (body.scene_id and body.scene_id != "vod-auto") else " (repo default fallback)"))
+        if str(getattr(body, "scene_name", "") or "").strip():
+            try:
+                from src.api.session_store import set_operator_scene_name
+                set_operator_scene_name(repo_key, f"#{issue_num}", body.scene_name)
+            except Exception as _osn:
+                log.warning(f"create_task: persist operator scene name failed: {_osn}")
+    except Exception as _e:
+        log.warning(f"create_task: set_issue_scene failed: {_e}")
     _snap_id = str(getattr(body, "org_context_snapshot_id", "") or "")
     if _snap_id:
         with db_lock:

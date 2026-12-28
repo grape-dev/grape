@@ -13664,14 +13664,8 @@ def sync_task_session_token(task_id: str, force: bool = False,
 
                 snapshot_token = str(env.get("GRAPE_SESSION_TOKEN") or "")
                 info = verify_session_token(snapshot_token) if snapshot_token else None
-                from src.kernel.repo_key import same_repo_key as _same_rk_sync
-                token_ok = bool(
-                    info
-                    and info.get("session_key") == task_id
-                    and info.get("repo_key")
-                    and _same_rk_sync(info.get("repo_key"), repo_key)
-                    and info.get("agent_type") == agent_type
-                )
+                from src.kernel.auth_sdk.auth_token import session_token_matches_task as _token_matches_task
+                token_ok = _token_matches_task(info, task_id, repo_key, agent_type)
                 if token_ok and not force:
                     if renew_window and renew_window > 0:
                         _remain = _session_token_remaining(snapshot_token)
@@ -13766,16 +13760,10 @@ def _read_task_env_extra_for_clear(c, task_id: str, is_mysql: bool):
     return row[0], row[1] or "", row[2] or ""
 def _snapshot_token_is_valid_new(snapshot_token: str, task_id: str,
                                   task_repo_key: str, task_agent_type: str) -> bool:
-    from src.kernel.auth_sdk.auth_token import verify_session_token
-    from src.kernel.repo_key import same_repo_key as _same_rk_clear
-    info = verify_session_token(snapshot_token)
-    return bool(
-        info
-        and info.get("session_key") == task_id
-        and info.get("repo_key") and task_repo_key
-        and _same_rk_clear(info.get("repo_key"), task_repo_key)
-        and info.get("agent_type") == task_agent_type
-    )
+    from src.kernel.auth_sdk.auth_token import (
+        session_token_matches_task, verify_session_token)
+    return session_token_matches_task(
+        verify_session_token(snapshot_token), task_id, task_repo_key, task_agent_type)
 def _cas_clear_snapshot_token(c, task_id: str, env: dict, raw) -> str:
     env.pop("GRAPE_SESSION_TOKEN", None)
     sealed = _encrypt_env_extra_for_write(env)
