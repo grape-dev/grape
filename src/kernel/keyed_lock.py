@@ -53,20 +53,6 @@ class _KeyedLockHandle:
         entry.lock.release()
         self._registry._give_back(self._key, entry)
 
-    def _release_for_reacquire(self) -> None:
-        with self._registry._guard:
-            entry = self._registry._entries.get(self._key)
-        if entry is None:
-            raise RuntimeError("release unlocked keyed lock")
-        entry.lock.release()
-
-    def _acquire_for_reacquire(self) -> None:
-        with self._registry._guard:
-            entry = self._registry._entries.get(self._key)
-        if entry is None:
-            raise RuntimeError("reacquire released keyed lock")
-        entry.lock.acquire()
-
     def locked(self) -> bool:
         with self._registry._guard:
             entry = self._registry._entries.get(self._key)
