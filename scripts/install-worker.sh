@@ -1068,13 +1068,111 @@ log "Using Python: $PY ($("$PY" --version 2>&1 | awk '{print $2}'))"
 #   Level 1: ensurepip --upgrade
 #   Level 2: get-pip.py（curl 下载执行）
 #   Level 3: 删除 .venv 重建（site-packages 损坏，pip+aiohttp 都丢）
-_venv_python_ok() { "$VENV/bin/python" -c 'import sys; sys.exit(0 if sys.version_info >= (3,12) else 1)' 2>/dev/null; }
+_PY_MM="$("$PY" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || true)"
+[ -n "$_PY_MM" ] || fail "Cannot determine selected Python version: $PY"
+_realpath() { "$PY" -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1" 2>/dev/null || true; }
+_venv_python_ok() {
+  [ -x "$VENV/bin/python" ] || return 1
+  _vp_mm="$("$VENV/bin/python" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || true)"
+  [ "$_vp_mm" = "$_PY_MM" ] || return 1
+  [ -f "$VENV/pyvenv.cfg" ] || return 1
+  _cfg_ver="$(awk -F= 'tolower($1) ~ /^[[:space:]]*version[[:space:]]*$/ {gsub(/[[:space:]]/,"",$2); split($2,a,"."); print a[1]"."a[2]; exit}' "$VENV/pyvenv.cfg" 2>/dev/null || true)"
+  _cfg_ver_info="$(awk -F= 'tolower($1) ~ /^[[:space:]]*version_info[[:space:]]*$/ {gsub(/[[:space:]]/,"",$2); split($2,a,"."); print a[1]"."a[2]; exit}' "$VENV/pyvenv.cfg" 2>/dev/null || true)"
+  if [ -n "$_cfg_ver" ] && [ "$_cfg_ver" != "$_PY_MM" ]; then return 1; fi
+  if [ -n "$_cfg_ver_info" ] && [ "$_cfg_ver_info" != "$_PY_MM" ]; then return 1; fi
+  if [ -z "$_cfg_ver" ] && [ -z "$_cfg_ver_info" ]; then return 1; fi
+  [ -d "$VENV/lib/python$_PY_MM/site-packages" ] || [ -d "$VENV/lib64/python$_PY_MM/site-packages" ] || return 1
+  return 0
+}
+_cleanup_stale_venv_trees() {
+  _cur_ver="$1"
+  if [ -z "$VENV" ] || [ -z "$_cur_ver" ]; then
+    log "Warning: refusing stale venv tree cleanup with empty VENV or version"
+    return 0
+  fi
+  _venv_real="$(_realpath "$VENV")"
+  if [ -z "$_venv_real" ] || [ ! -d "$_venv_real" ]; then
+    log "Warning: refusing stale venv tree cleanup, VENV path cannot be resolved: $VENV"
+    return 0
+  fi
+  for _lib in "$VENV/lib" "$VENV/lib64"; do
+    [ -d "$_lib" ] || continue
+    _lib_real="$(_realpath "$_lib")"
+    case "$_lib_real" in
+      "$_venv_real"/lib|"$_venv_real"/lib64) ;;
+      *) log "Warning: skipping stale tree scan, lib path outside venv: $_lib"; continue ;;
+    esac
+    for _tree in "$_lib"/python*; do
+      [ -d "$_tree" ] || continue
+      _base="$(basename "$_tree")"
+      printf '%s' "$_base" | grep -Eq '^python[0-9]+\.[0-9]+$' || continue
+      _tree_ver="${_base#python}"
+      [ "$_tree_ver" != "$_cur_ver" ] || continue
+      _tree_real="$(_realpath "$_tree")"
+      if [ -z "$_tree_real" ] || [ "$_tree_real" != "$_lib_real/$_base" ]; then
+        log "Warning: skipping stale tree outside boundary: $_tree -> ${_tree_real:-unresolved}"
+        continue
+      fi
+      case "$_tree_real" in
+        "$_venv_real"/*) ;;
+        *) log "Warning: skipping stale tree outside venv: $_tree_real"; continue ;;
+      esac
+      log "Cleaning stale Python tree (python $_tree_ver != current $_cur_ver): $_tree_real"
+      rm -rf -- "$_tree_real"
+    done
+  done
+}
+_remove_legacy_grape() {
+  _cur_ver="$1"
+  _sites=""
+  for _lib in "$VENV/lib" "$VENV/lib64"; do
+    _sp="$_lib/python$_cur_ver/site-packages"
+    [ -d "$_sp" ] || continue
+    _sites="$_sites $_sp"
+  done
+  [ -n "$_sites" ] || return 0
+  _legacy_found=0
+  for _sp in $_sites; do
+    for _di in "$_sp"/*.dist-info; do
+      [ -d "$_di" ] || continue
+      _meta="$_di/METADATA"
+      [ -f "$_meta" ] || continue
+      _name="$(awk -F': *' 'tolower($1)=="name"{print $2; exit}' "$_meta" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]' || true)"
+      if [ "$_name" = "grape" ]; then _legacy_found=1; fi
+    done
+  done
+  if [ "$_legacy_found" = "1" ]; then
+    log "Removing legacy grape distribution from $VENV"
+    "$VENV/bin/python" -m pip uninstall -y grape >/dev/null 2>&1 || log "Warning: pip uninstall -y grape returned non-zero; cleaning confirmed legacy residual files"
+  fi
+  for _sp in $_sites; do
+    for _di in "$_sp"/grape-*.dist-info; do
+      [ -d "$_di" ] || continue
+      _meta="$_di/METADATA"
+      [ -f "$_meta" ] || continue
+      _name="$(awk -F': *' 'tolower($1)=="name"{print $2; exit}' "$_meta" 2>/dev/null | tr -d '\r' | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]' || true)"
+      [ "$_name" = "grape" ] || continue
+      log "Cleaning legacy grape distribution metadata: $_di"
+      rm -rf -- "$_di"
+    done
+    if [ -d "$_sp/grape" ]; then
+      log "Cleaning legacy grape module tree: $_sp/grape"
+      rm -rf -- "$_sp/grape"
+    fi
+  done
+}
 _venv_pip_ok() { "$VENV/bin/python" -m pip --version >/dev/null 2>&1; }
 
+VENV_REUSED=0
 if [ ! -x "$VENV/bin/python" ] || ! _venv_python_ok; then
+  if [ -d "$VENV" ]; then
+    log "Removing mismatched venv (interpreter/pyvenv.cfg/site-packages inconsistent with $PY $_PY_MM)"
+  fi
   log "Creating venv ($PY)"
   rm -rf "$VENV"
   "$PY" -m venv "$VENV"
+else
+  VENV_REUSED=1
 fi
 
 # 确保 venv 内有 pip 且可用（文件存在 ≠ 可用——Issue #123 pip 损坏场景）
@@ -1117,6 +1215,10 @@ else
   if [ ! -x "$PIP_CMD" ] && [ -x "$VENV/bin/pip3" ]; then
     PIP_CMD="$VENV/bin/pip3"
   fi
+fi
+if [ "$VENV_REUSED" = "1" ]; then
+  _cleanup_stale_venv_trees "$_PY_MM"
+  _remove_legacy_grape "$_PY_MM"
 fi
 # Issue #699 Phase 0: requirements-worker.txt merged into pyproject.toml [worker] extra.
 # [沙箱迁移生效性修复 2026-11-10] 列表必须与 pyproject.toml [project.optional-dependencies]
@@ -1193,7 +1295,11 @@ best = None
 best_key = ()
 for path in sys.argv[2:]:
     name = path.rsplit("/", 1)[-1]
-    m = re.match(r"^(?:grape|grape_cli)-(\d+(?:\.\d+)*)-", name, re.I)
+    legacy = re.match(r"^grape-(\d+(?:\.\d+)*)-", name, re.I)
+    if legacy:
+        print("LEGACY\t" + name)
+        continue
+    m = re.match(r"^grape_cli-(\d+(?:\.\d+)*)-", name, re.I)
     if not m:
         print("UNPARSED\t" + name)
         continue
@@ -1218,14 +1324,18 @@ if [ ${#_grape_wheels[@]} -gt 0 ]; then
   while IFS=$'\t' read -r _kind _wpath; do
     [ -n "$_kind" ] || continue
     case "$_kind" in
-      PICK)  _GRAPE_WHEEL="$_wpath" ;;
-      BELOW) log "WARN toolchain: bundled grape wheel $_wpath 低于 $GRAPE_CLI_MIN_VERSION，拒绝离线装入" ;;
-      *)     log "WARN toolchain: bundled wheel $_wpath 版本不可解析，跳过离线装入" ;;
+      PICK)   _GRAPE_WHEEL="$_wpath" ;;
+      LEGACY) log "WARN toolchain: bundled legacy grape wheel $_wpath 已拒绝（只接受发行名 grape_cli 的轮子）" ;;
+      BELOW)  log "WARN toolchain: bundled grape wheel $_wpath 低于 $GRAPE_CLI_MIN_VERSION，拒绝离线装入" ;;
+      *)      log "WARN toolchain: bundled wheel $_wpath 版本不可解析，跳过离线装入" ;;
     esac
   done <<< "$(_grape_wheel_pick "${_grape_wheels[@]}" 2>/dev/null)"
 fi
 if [ -n "$_GRAPE_WHEEL" ]; then
   if "$PIP_CMD" install -q --no-index --find-links "$INSTALL_DIR/wheels" "$_GRAPE_WHEEL" 2>/dev/null; then
+    if [ ! -x "$VENV/bin/grape" ]; then
+      "$PIP_CMD" install -q --no-index --find-links "$INSTALL_DIR/wheels" --force-reinstall --no-deps "$_GRAPE_WHEEL" >/dev/null 2>&1 || true
+    fi
     chmod +x "$VENV/bin/grape" 2>/dev/null || true
     log "grape CLI installed (offline wheel, bundled): $VENV/bin/grape"
   else
@@ -1253,8 +1363,8 @@ _install_grape_env_wrapper() {
     [ -x "$GRAPE_REAL_ENTRY" ] || { log "Warning: $GRAPE_REAL_ENTRY missing while wrapper present; reinstalling grape CLI entry"; return 1; }
     return 0
   fi
-  mv -f "$GRAPE_ENTRY" "$GRAPE_REAL_ENTRY" || return 1
-  if ! cat > "$GRAPE_ENTRY" <<EOF
+  _wrap_tmp="$GRAPE_ENTRY.tmp.$$"
+  if ! cat > "$_wrap_tmp" <<EOF
 #!/bin/sh
 # $GRAPE_WRAPPER_MARK
 # 执行前剥离 PYTHONHOME/PYTHONPATH：否则 venv 解释器会按外部 PYTHONHOME 加载异版本
@@ -1263,11 +1373,22 @@ unset PYTHONHOME PYTHONPATH
 exec "$VENV/bin/python" "$GRAPE_REAL_ENTRY" "\$@"
 EOF
   then
-    mv -f "$GRAPE_REAL_ENTRY" "$GRAPE_ENTRY" 2>/dev/null || true   # 回滚，避免入口悬空
-    log "Warning: failed to write grape env wrapper at $GRAPE_ENTRY"
+    rm -f "$_wrap_tmp" 2>/dev/null || true
+    log "Warning: failed to write grape env wrapper temp file for $GRAPE_ENTRY"
     return 1
   fi
-  chmod +x "$GRAPE_ENTRY" 2>/dev/null || true
+  chmod +x "$_wrap_tmp" 2>/dev/null || true
+  if ! mv -f "$GRAPE_ENTRY" "$GRAPE_REAL_ENTRY"; then
+    rm -f "$_wrap_tmp" 2>/dev/null || true
+    log "Warning: failed to preserve original grape entry at $GRAPE_REAL_ENTRY"
+    return 1
+  fi
+  if ! mv -f "$_wrap_tmp" "$GRAPE_ENTRY"; then
+    mv -f "$GRAPE_REAL_ENTRY" "$GRAPE_ENTRY" 2>/dev/null || cp -f "$GRAPE_REAL_ENTRY" "$GRAPE_ENTRY" 2>/dev/null || true
+    rm -f "$_wrap_tmp" 2>/dev/null || true
+    log "Warning: failed to atomically replace grape env wrapper at $GRAPE_ENTRY; rolled back original entry"
+    return 1
+  fi
   log "grape CLI env wrapper installed: $GRAPE_ENTRY -> $GRAPE_REAL_ENTRY (strips PYTHONHOME/PYTHONPATH)"
   return 0
 }
@@ -1361,6 +1482,55 @@ if [ -x "$VENV/bin/grape" ]; then
 else
   log "Warning: no 'grape' CLI installed in $VENV/bin; 'git-repo commits --sha' is unavailable on this worker (worker keeps running)."
 fi
+
+_verify_grape_venv_entry() {
+  _doc_bin="$VENV/bin/grape"
+  if [ ! -x "$_doc_bin" ]; then
+    log "Warning: grape CLI not executable at $_doc_bin; skipping venv-entry doctor self-check"
+    return 0
+  fi
+  _doc_file="$(mktemp "${TMPDIR:-/tmp}/grape-doctor-venv-entry.XXXXXX" 2>/dev/null || true)"
+  if [ -z "$_doc_file" ]; then
+    log "Warning: cannot create temp file for doctor self-check; skipping venv-entry verification"
+    return 0
+  fi
+  _doc_rc=0
+  ( cd "$INSTALL_DIR" && env -u PYTHONHOME -u PYTHONPATH PATH="$VENV/bin:$PATH" timeout 30 "$_doc_bin" doctor --json-out >"$_doc_file" 2>/dev/null ) || _doc_rc=$?
+  _doc_parsed="$(env -u PYTHONHOME -u PYTHONPATH "$VENV/bin/python" - "$_doc_file" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    obj = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    print("NONE")
+    sys.exit(0)
+data = obj.get("data") if isinstance(obj, dict) else None
+if not isinstance(data, list):
+    print("NONE")
+    sys.exit(0)
+entry = next((x for x in data if isinstance(x, dict) and x.get("name") == "venv-entry"), None)
+if entry is None:
+    print("NONE")
+    sys.exit(0)
+print(str(entry.get("status", "")).replace("\n", " "))
+print(str(entry.get("detail", "")).replace("\n", " "))
+print(str(entry.get("hint", "")).replace("\n", " "))
+PY
+)"
+  rm -f "$_doc_file" 2>/dev/null || true
+  _doc_status="$(printf '%s\n' "$_doc_parsed" | sed -n '1p')"
+  if [ -z "$_doc_status" ] || [ "$_doc_status" = "NONE" ]; then
+    log "Warning: grape CLI doctor venv-entry check unavailable (rc=$_doc_rc); continuing without venv-entry verification"
+    return 0
+  fi
+  _doc_detail="$(printf '%s\n' "$_doc_parsed" | sed -n '2p')"
+  _doc_hint="$(printf '%s\n' "$_doc_parsed" | sed -n '3p')"
+  if [ "$_doc_status" = "OK" ]; then
+    log "grape doctor venv-entry OK: $_doc_detail"
+    return 0
+  fi
+  fail "grape doctor venv-entry is $_doc_status: $_doc_detail${_doc_hint:+; hint: $_doc_hint}"
+}
+_verify_grape_venv_entry
 
 # ===== 5. 写入接入配置（凭据 + 主系统地址，权限 600）=====
 _MC_LEGACY_DEFAULT=20
