@@ -62,8 +62,8 @@
 .project-section-header-left{display:flex;align-items:center;gap:12px}
 .project-section-header-left h2{font-size:16px;font-weight:700;color:var(--t);white-space:nowrap}
 .project-section-header-right{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.project-templates-link{padding:4px 0;border:none;background:transparent;color:#8a8a8f;font-size:13px;font-weight:500;line-height:20px;cursor:pointer;white-space:nowrap;transition:color .18s}
-.project-templates-link:hover{color:var(--a)}
+.project-templates-link{display:inline-flex;align-items:center;gap:4px;padding:0;border:none;background:transparent;color:#6e6e73;font-size:14px;font-weight:400;line-height:1.55;cursor:pointer;white-space:nowrap}
+.project-templates-link:hover{color:#1d1d1f}
 .project-search{padding:7px 12px 7px 10px;border:1px solid var(--hairline);border-radius:8px;font-size:13px;outline:none;width:220px;background:var(--c);color:var(--t);transition:border-color .2s}
 .project-search:focus{border-color:var(--a);box-shadow:0 0 0 3px rgba(37,99,235,.08)}
 .project-refresh-btn{display:inline-flex;align-items:center;gap:6px;padding:4px 14px;border-radius:999px;border:1px solid color-mix(in srgb,var(--a) 42%,transparent);background:transparent;color:var(--a);font-size:12px;font-weight:600;cursor:pointer;transition:background .18s,color .18s,border-color .18s;white-space:nowrap}
