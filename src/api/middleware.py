@@ -11,8 +11,11 @@ import uuid as _uuid
 
 from fastapi import FastAPI, Request
 
-from src.kernel.config import (issue_var, path_var, request_id_var, repo_var, seq_var,
-                               span_id_var, trace_id_var, user_var, log as _log)
+from src.api.contract_headers import parse_contract_headers
+from src.kernel.config import (grape_app_id_var, grape_app_version_var,
+                               grape_contract_version_var, issue_var, path_var,
+                               request_id_var, repo_var, seq_var, span_id_var,
+                               trace_id_var, user_var, log as _log)
 from src.api.startup_selfcheck import (REQUEST_LOG_ATTR, log_install_state,
                                        mark_request_log_installed)
 
@@ -237,6 +240,16 @@ def install_request_middleware(app: FastAPI) -> None:
         token_tid = trace_id_var.set(_tid)
         token_sid = span_id_var.set(_sid)
 
+        _contract_headers = parse_contract_headers(request.headers)
+        request.state.grape_contract_version = _contract_headers["contract_version"]
+        request.state.grape_app_id = _contract_headers["app_id"]
+        request.state.grape_app_version = _contract_headers["app_version"]
+        token_grape_contract_version = grape_contract_version_var.set(
+            _contract_headers["contract_version"])
+        token_grape_app_id = grape_app_id_var.set(_contract_headers["app_id"])
+        token_grape_app_version = grape_app_version_var.set(
+            _contract_headers["app_version"])
+
         path = request.url.path
         token_path = path_var.set(path)
         _repo = ""
@@ -354,6 +367,10 @@ def install_request_middleware(app: FastAPI) -> None:
                 }
                 if error_code:
                     extra["error_code"] = error_code
+                for _field in ("grape_contract_version", "grape_app_id", "grape_app_version"):
+                    _value = _contract_headers.get(_field.replace("grape_", "", 1), "")
+                    if _value:
+                        extra[_field] = _value
                 msg = f"{request.method} {redacted_path} status={status} duration={duration:.0f}ms"
                 if error_code:
                     msg += f" error_code={error_code}"
@@ -395,6 +412,9 @@ def install_request_middleware(app: FastAPI) -> None:
             seq_var.reset(token_seq)
             trace_id_var.reset(token_tid)
             span_id_var.reset(token_sid)
+            grape_contract_version_var.reset(token_grape_contract_version)
+            grape_app_id_var.reset(token_grape_app_id)
+            grape_app_version_var.reset(token_grape_app_version)
 
     from src.api.audit_boot import maybe_install_audit
 
