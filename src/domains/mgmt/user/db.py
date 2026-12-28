@@ -7367,6 +7367,7 @@ def batch_skill_liked(user_id: int, skill_ids: list[int]) -> dict[int, bool]:
 def _load_skill_usage_stats_all() -> dict[int, dict]:
     with db_lock:
         c = _mg_db.cursor()
+        # 全表聚合（兼容旧调用）
         c.execute(
             "SELECT sr.skill_id, "
             "COUNT(DISTINCT sr.scene_id) AS scene_count, "
@@ -7382,6 +7383,7 @@ def _load_skill_usage_stats_subset(skill_ids: list[int]) -> dict[int, dict]:
     with db_lock:
         c = _mg_db.cursor()
         placeholders = ",".join(["?"] * len(skill_ids))
+        # 一条 SQL 同时拿 scene_count + repo_count
         c.execute(
             f"SELECT sr.skill_id, "
             f"COUNT(DISTINCT sr.scene_id) AS scene_count, "

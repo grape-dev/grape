@@ -584,10 +584,11 @@ def test_installed_plugins_frontend_passes_refresh():
     assert "refresh=true" in seg
 
 
-def test_ttl_cache_metrics_and_stats_export(monkeypatch, caplog):
+def test_ttl_cache_metrics_and_stats_export(monkeypatch):
     from prometheus_client import CollectorRegistry
     from src.domains.insight import observability as obs
     from src.kernel import ttl_cache_metrics as tm
+    from src.kernel.config import _JsonFormatter
     from src.kernel.ttl_cache import TTLCache, all_stats
 
     reg = CollectorRegistry()
@@ -620,20 +621,31 @@ def test_ttl_cache_metrics_and_stats_export(monkeypatch, caplog):
 
     bad = TTLCache("bad-ttl-7861", lambda: (_ for _ in ()).throw(ValueError("bad")))
     bot_logger = logging.getLogger("devops-bot")
-    bot_logger.addHandler(caplog.handler)
+    records = []
+
+    class _CaptureHandler(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    handler = _CaptureHandler(level=logging.WARNING)
+    handler.setFormatter(_JsonFormatter())
+    bot_logger.addHandler(handler)
     try:
-        with caplog.at_level(logging.WARNING, logger="devops-bot"):
-            with pytest.raises(ValueError):
-                bad.invalidate()
+        with pytest.raises(ValueError):
+            bad.invalidate()
     finally:
-        bot_logger.removeHandler(caplog.handler)
-    records = [rec for rec in caplog.records
+        bot_logger.removeHandler(handler)
+    matched = [rec for rec in records
                if "ttl_cache_invalidate_failed" in rec.getMessage()]
-    assert records
-    rec = records[-1]
+    assert matched
+    rec = matched[-1]
     assert rec.event == "ttl_cache_invalidate_failed"
     assert rec.cache == "bad-ttl-7861"
     assert rec.error_type == "ValueError"
+    assert hasattr(rec, "request_id")
+    formatted = handler.format(rec)
+    assert "ttl_cache_invalidate_failed" in formatted
+    assert '"cache": "bad-ttl-7861"' in formatted
 
 def test_skill_agent_stats_index_mysql_path(monkeypatch):
     from src.domains.runtime.migrations import skill_agent_stats_index as mig
