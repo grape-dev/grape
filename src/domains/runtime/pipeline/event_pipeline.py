@@ -3,6 +3,7 @@ import hashlib, json, os, re, time, uuid, threading
 from concurrent.futures import ThreadPoolExecutor, Future
 from datetime import datetime, timedelta, timezone
 from src.kernel.config import log, WORKSPACE_DIR, env_int
+from src.kernel.agent_roles import role_to_legacy, to_role
 from src.kernel.log_dedupe import alert_once, alert_state
 try:
     from src.kernel import prompt_builder as _pb
