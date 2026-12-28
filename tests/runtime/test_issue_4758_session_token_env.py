@@ -1103,3 +1103,37 @@ def test_stale_cleanup_unlink_failure_writes_failed_audit(tmp_path, caplog, monk
     hit = _audit_records(caplog, "stale_remove")
     assert hit and hit[0]["path"] == str(old)
     assert hit[0]["result"] == "failed" and hit[0]["detail"] == "OSError"
+
+
+def test_stale_cleanup_stat_failure_writes_failed_audit_and_continues(tmp_path, caplog, monkeypatch):
+    """CS8-02：stat 失败必须落 failed 审计（含异常类型+warning）并继续清理同批其它过期文件。"""
+    import logging
+
+    from src.domains.runtime.agents import executor
+
+    bad = tmp_path / ".grape-sess-bad12345.tok"
+    good = tmp_path / ".grape-sess-good1234.tok"
+    for p in (bad, good):
+        p.write_text("tk_stat_secret\n", encoding="utf-8")
+    started = time.time()
+    for p in (bad, good):
+        os.utime(p, (started - 7 * 3600, started - 7 * 3600))
+    real_getmtime = os.path.getmtime
+
+    def _boom(path):
+        if str(path) == str(bad):
+            raise PermissionError(13, "denied")
+        return real_getmtime(path)
+
+    monkeypatch.setattr(executor.os.path, "getmtime", _boom)
+    with caplog.at_level(logging.INFO, logger="src.domains.runtime.engine.session_token_env"):
+        executor._cleanup_session_auth_file(str(tmp_path), None, started, None, task_id="4758")
+    assert bad.exists()
+    assert not good.exists()
+    by_path = {r["path"]: r for r in _audit_records(caplog, "stale_remove")}
+    assert by_path[str(bad)]["result"] == "failed"
+    assert by_path[str(bad)]["detail"] == "PermissionError"
+    assert by_path[str(good)]["result"] == "ok"
+    assert any("failed to stat stale candidate" in r.getMessage() and str(bad) in r.getMessage()
+               for r in caplog.records)
+    assert "tk_stat_secret" not in caplog.text
