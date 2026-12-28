@@ -433,6 +433,11 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
             result["knowledge_cache"] = knowledge_cache_stats()
         except Exception as e:
             result["knowledge_cache"] = {"error": str(e)}
+        try:
+            from src.kernel.ttl_cache import all_stats as _ttl_cache_stats
+            result["ttl_caches"] = _ttl_cache_stats()
+        except Exception as e:
+            result["ttl_caches"] = {"error": str(e)}
         # Issue #7649：守卫依赖预检结果的诊断视图（未预检的进程不注入）。
         _guard = getattr(getattr(request.app, "state", None),
                          "branch_guard_dependency", None)
