@@ -14,9 +14,14 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 
 from src.kernel.config import log
@@ -30,7 +35,24 @@ from src.domains.insight.observability import dashboard_store as store
 GENERATE_TIMEOUT_ENV = "GRAPE_OBS_DASHBOARD_GENERATE_TIMEOUT_SECONDS"
 MAX_PROMPT_CHARS_ENV = "GRAPE_OBS_DASHBOARD_GENERATE_MAX_PROMPT_CHARS"
 SESSION_DELETE_TIMEOUT_ENV = "GRAPE_OBS_DASHBOARD_GENERATE_SESSION_DELETE_TIMEOUT_SECONDS"
+JOB_TTL_SECONDS_ENV = "GRAPE_OBS_DASHBOARD_GENERATE_JOB_TTL_SECONDS"
+JOB_MAX_ENTRIES_ENV = "GRAPE_OBS_DASHBOARD_GENERATE_JOB_MAX_ENTRIES"
+JOB_MAX_RUNNING_ENV = "GRAPE_OBS_DASHBOARD_GENERATE_JOB_MAX_RUNNING"
+JOB_MAX_PENDING_ENV = "GRAPE_OBS_DASHBOARD_GENERATE_JOB_MAX_PENDING"
+ERROR_MAX_CHARS_ENV = "GRAPE_OBS_DASHBOARD_GENERATE_ERROR_MAX_CHARS"
 _MAX_COMPONENTS = store.MAX_COMPONENTS
+
+JOB_STATE_OK = "ok"
+JOB_STATE_NOT_FOUND = "not_found"
+JOB_STATE_FORBIDDEN = "forbidden"
+
+_JOBS: Dict[str, Dict[str, Any]] = {}
+_JOBS_LOCK = threading.Lock()
+_EXECUTOR: Optional[ThreadPoolExecutor] = None
+
+
+class GenerateBusy(RuntimeError):
+    pass
 
 
 class GenerateError(Exception):
@@ -67,6 +89,156 @@ def _optional_positive_int(name: str) -> Optional[int]:
         log.warning(f"dashboard_generate: invalid {name}={raw!r}; cleanup disabled")
         return None
     return value
+
+
+def _non_negative_number(name: str) -> Optional[float]:
+    raw = str(os.environ.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return value
+
+
+def _non_negative_int(name: str) -> Optional[int]:
+    value = _non_negative_number(name)
+    if value is None or not value.is_integer():
+        return None
+    return int(value)
+
+
+def _job_ttl_seconds() -> Optional[float]:
+    return _non_negative_number(JOB_TTL_SECONDS_ENV)
+
+
+def _job_max_entries() -> Optional[int]:
+    return _non_negative_int(JOB_MAX_ENTRIES_ENV)
+
+
+def _job_max_running() -> int:
+    raw = _non_negative_int(JOB_MAX_RUNNING_ENV)
+    return 1 if raw is None else max(1, raw)
+
+
+def _job_max_pending() -> int:
+    raw = _non_negative_int(JOB_MAX_PENDING_ENV)
+    return 0 if raw is None else raw
+
+
+def _error_max_chars() -> Optional[int]:
+    return _non_negative_int(ERROR_MAX_CHARS_ENV)
+
+
+def _executor() -> ThreadPoolExecutor:
+    global _EXECUTOR
+    if _EXECUTOR is None:
+        with _JOBS_LOCK:
+            if _EXECUTOR is None:
+                _EXECUTOR = ThreadPoolExecutor(
+                    max_workers=_job_max_running(),
+                    thread_name_prefix="obs-dashboard-generate")
+    return _EXECUTOR
+
+
+def _prune_locked(now: float) -> None:
+    ttl = _job_ttl_seconds()
+    if ttl is not None:
+        for key, job in list(_JOBS.items()):
+            if (job.get("status") in ("done", "error")
+                    and now - float(job.get("updated_at") or 0) > ttl):
+                _JOBS.pop(key, None)
+    max_entries = _job_max_entries()
+    if max_entries is None:
+        for key, job in list(_JOBS.items()):
+            if job.get("status") in ("done", "error"):
+                _JOBS.pop(key, None)
+        return
+    overflow = len(_JOBS) - max_entries
+    if overflow > 0:
+        finished = [(k, v) for k, v in _JOBS.items()
+                    if v.get("status") in ("done", "error")]
+        for key, _job in sorted(finished, key=lambda kv: kv[1].get("created_at") or 0)[:overflow]:
+            _JOBS.pop(key, None)
+
+
+def _live_locked() -> int:
+    return sum(1 for job in _JOBS.values() if job.get("status") == "running")
+
+
+def start_generate_job(user: Dict[str, Any], user_request: str,
+                       repo_key: str = "") -> str:
+    request = str(user_request or "").strip()
+    if not request:
+        raise GenerateError("需求描述为空")
+    if not _catalog_prompt_block(user):
+        raise GenerateError("指标目录为空（无可绑定指标）")
+    _required_positive_int(GENERATE_TIMEOUT_ENV)
+    _required_positive_int(MAX_PROMPT_CHARS_ENV)
+
+    job_id = uuid.uuid4().hex
+    owner = str(user.get("id") or "")
+    now = time.time()
+    with _JOBS_LOCK:
+        _prune_locked(now)
+        if _live_locked() >= _job_max_running() + _job_max_pending():
+            raise GenerateBusy("看板生成任务繁忙，请稍后重试")
+        _JOBS[job_id] = {
+            "job_id": job_id,
+            "owner_user_id": owner,
+            "status": "running",
+            "result": None,
+            "error": "",
+            "error_status": 200,
+            "created_at": now,
+            "updated_at": now,
+        }
+
+    def _run() -> None:
+        try:
+            out = generate_dashboard(user, request, repo_key=repo_key)
+            status, result, error, error_status = "done", out, "", 200
+        except GenerateError as exc:
+            status, result, error, error_status = "error", None, exc.reason, 422
+        except Exception as exc:  # noqa: BLE001
+            log.warning(f"dashboard_generate: async job failed: {exc}")
+            status, result, error, error_status = "error", None, str(exc), 500
+        limit = _error_max_chars()
+        if error and limit is not None:
+            error = error[:limit]
+        with _JOBS_LOCK:
+            job = _JOBS.get(job_id)
+            if job is None:
+                return
+            job.update({
+                "status": status,
+                "result": result,
+                "error": error,
+                "error_status": error_status,
+                "updated_at": time.time(),
+            })
+
+    _executor().submit(_run)
+    return job_id
+
+
+def lookup_generate_job(job_id: str, user: Dict[str, Any]):
+    owner = str(user.get("id") or "")
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+        if job is None:
+            return JOB_STATE_NOT_FOUND, None
+        if str(job.get("owner_user_id") or "") != owner:
+            return JOB_STATE_FORBIDDEN, None
+        ttl = _job_ttl_seconds()
+        if (ttl is not None and job.get("status") in ("done", "error")
+                and time.time() - float(job.get("updated_at") or 0) > ttl):
+            _JOBS.pop(job_id, None)
+            return JOB_STATE_NOT_FOUND, None
+        return JOB_STATE_OK, dict(job)
 
 
 def _catalog_prompt_block(user: Dict[str, Any]) -> str:

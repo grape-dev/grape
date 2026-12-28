@@ -102,14 +102,22 @@
 | Path | `{dashboard_id}` 看板 id |
 | 返回 | 200；404 不可见/不存在；403 非创建者且非仓库管理员 |
 
-### POST /api/obs/dashboards/generate — 自然语言生成看板布局（tier 2）
+### POST /api/obs/dashboards/generate — 自然语言生成看板布局（tier 2，异步）
 
 > scope（x-token-scope）：**dual**（用户级 API Key / Web JWT / `tk_` 会话 token 三通道可用）
 > operation_id=`obs_dashboards_generate`；当前仅提供 HTTP API，无 `grape` CLI 子命令。
 
-Body `{"request", "repo_key"?}`：本地 LLM（hermes CLI）把自然语言请求转成**限定在调用者可见指标目录内**的布局声明。生成的布局必须通过与手工保存**完全相同**的服务端校验，失败 422（含原因，前端回落手工编辑器）。本端点**不落库**——客户端先预览，再经 `POST /api/obs/dashboards` 保存。
+Body `{"request", "repo_key"?}`：本地 LLM（hermes CLI）把自然语言请求转成**限定在调用者可见指标目录内**的布局声明。端点同步完成请求校验后立即返回 202（不等待生成子进程），生成在后台执行；客户端轮询下方的任务端点取结果。生成的布局必须通过与手工保存**完全相同**的服务端校验，失败在轮询端点返回 422（含原因，前端回落手工编辑器）。本端点**不落库**——客户端先预览，再经 `POST /api/obs/dashboards` 保存。
 
-| 返回 | 200 布局声明；422 生成/校验失败（含原因） |
+| 返回 | 202 `{job_id, status:"running", route:{method,path}}`；422 请求校验/引擎配置失败；429 生成任务繁忙；500 内部失败 |
+
+### GET /api/obs/dashboards/generate/jobs/{job_id} — 轮询生成任务
+
+> scope（x-token-scope）：**dual**（用户级 API Key / Web JWT / `tk_` 会话 token 三通道可用）
+> operation_id=`obs_dashboards_generate_job`；当前仅提供 HTTP API，无 `grape` CLI 子命令。
+
+| Path | `{job_id}` 生成任务 id |
+| 返回 | 200 `{job_id, status:"running"}` 或 `{job_id, status:"done", result:{name, repo_key, layout}}`；422 生成/校验失败（含原因）；403 非创建者；404 任务不存在；500 生成执行失败 |
 
 ### GET /api/obs/q/metrics/catalog — 指标目录（可见性过滤）
 
@@ -124,7 +132,7 @@ Body `{"request", "repo_key"?}`：本地 LLM（hermes CLI）把自然语言请�
 
 > scope（x-token-scope）：**dual**（用户级 API Key / Web JWT / `tk_` 会话 token 三通道可用）
 
-把任务的 `task_messages` 行按 AG-UI 1.0 事件流经 SSE 推送；鉴权同任务详情页（任务不可见 → 404）。断线重连带 `Last-Event-ID`（最后收到的 seq）即可增量续传；任务到达终态以 `RUN_FINISHED` 事件收尾（operation_id=`obs_task_events_sse`）。
+把任务的 `task_messages` 行按 AG-UI 1.0 事件流经 SSE 推送；鉴权同任务详情页（任务不可见 → 404）。断线重连带 `Last-Event-ID` 请求头（或兼容 query `last_event_id`，最后收到的 seq）即可增量续传；任务到达终态以 `RUN_FINISHED` 事件收尾（operation_id=`obs_task_events_sse`）。
 
 | Path | `{task_id}` 任务 id |
 | 返回 | 200 `text/event-stream`；404 任务不可见 |

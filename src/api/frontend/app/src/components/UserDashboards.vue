@@ -200,8 +200,18 @@ async function runGenerate() {
   genError.value = ''
   generating.value = true
   try {
-    const out = await G.API.post('/obs/dashboards/generate',
+    const start = await G.API.post('/obs/dashboards/generate',
       { request: genRequest.value.trim(), repo_key: genRepo.value })
+    const jobId = start && (start.job_id || start.task_id)
+    if (!jobId) { genError.value = t('gen_failed'); return }
+    const jobPath = '/obs/dashboards/generate/jobs/' + encodeURIComponent(jobId)
+    let out = null
+    for (let tick = 0; tick < 120; tick++) {
+      const st = await G.API.get(jobPath)
+      if (st && st.status === 'done') { out = st.result || st; break }
+      if (st && st.status === 'error') throw new Error(st.error || st.message || t('gen_failed'))
+      await new Promise(res => setTimeout(res, 1000))
+    }
     if (!out || !out.layout) { genError.value = t('gen_failed'); return }
     // 预览/编辑：生成结果仅进编辑器，用户确认后再点保存落库
     editorError.value = ''
@@ -497,18 +507,30 @@ function onMetricChange(c) {
   }
 }
 
-async function saveDashboard() {
-  editorError.value = ''
-  const comps = editorComponents.value.map((c, i) => ({
+function componentPayload(c, i) {
+  const b = c.binding || {}
+  const binding = { range: b.range || '24h' }
+  if (c.type === 'table') {
+    binding.source = b.source || 'logs'
+  } else {
+    binding.metric = b.metric
+  }
+  if (b.dims && Object.keys(b.dims).length) binding.dims = b.dims
+  if (c.type !== 'table') {
+    if (b.split_by != null && b.split_by !== '') binding.split_by = b.split_by
+    if (b.reduce != null && b.reduce !== '') binding.reduce = b.reduce
+  }
+  return {
     id: c.id || 'c' + (i + 1),
     type: c.type,
-    binding: {
-      metric: c.binding.metric,
-      range: c.binding.range || '24h',
-      ...(c.binding.dims && Object.keys(c.binding.dims).length ? { dims: c.binding.dims } : {})
-    },
+    binding,
     layout: c.layout || { x: (i % 2) * 6, y: Math.floor(i / 2) * 8, w: 6, h: 8 }
-  }))
+  }
+}
+
+async function saveDashboard() {
+  editorError.value = ''
+  const comps = editorComponents.value.map(componentPayload)
   const body = {
     name: editorName.value.trim(),
     repo_key: editorRepo.value,

@@ -223,9 +223,18 @@
 | `GRAPE_OBS_DASHBOARD_GENERATE_TIMEOUT_SECONDS` | 看板 AI 生成 hermes CLI 子进程超时秒（正整数；缺失/非法时生成端点 422 显式禁用，无隐藏默认） | 空（关闭） | `insight/observability/dashboard_generate.py` |
 | `GRAPE_OBS_DASHBOARD_GENERATE_MAX_PROMPT_CHARS` | 看板 AI 生成用户需求截断长度上限（正整数；缺失/非法时生成端点 422 显式禁用，无隐藏默认） | 空（关闭） | `insight/observability/dashboard_generate.py` |
 | `GRAPE_OBS_DASHBOARD_GENERATE_SESSION_DELETE_TIMEOUT_SECONDS` | 生成后会话清理子进程超时秒（正整数；未配置或非法时跳过清理并留痕，不阻断生成） | 空（跳过清理） | `insight/observability/dashboard_generate.py` |
+| `GRAPE_OBS_DASHBOARD_GENERATE_JOB_TTL_SECONDS` | 异步生成任务终态结果保留秒（未设/非法=不按时间过期） | `<undecided: 需要单次 hermes 生成耗时分布与客户端轮询窗口实测>`（未设=不按时间过期） | `insight/observability/dashboard_generate.py` |
+| `GRAPE_OBS_DASHBOARD_GENERATE_JOB_MAX_ENTRIES` | 异步生成任务登记上界（未设=提交前清空终态任务，进行中保留） | `<undecided: 需要并发与提交速率实测>`（未设=仅清终态） | `insight/observability/dashboard_generate.py` |
+| `GRAPE_OBS_DASHBOARD_GENERATE_JOB_MAX_RUNNING` | 异步生成并发执行数上限（未设=串行执行） | `<undecided: 需要 hermes 并发能力与资源占用实测>`（未设=串行） | `insight/observability/dashboard_generate.py` |
+| `GRAPE_OBS_DASHBOARD_GENERATE_JOB_MAX_PENDING` | 异步生成排队上限（未设=不排队，饱和 429） | `<undecided: 需要真实提交速率与可接受排队时长实测>`（未设=不排队） | `insight/observability/dashboard_generate.py` |
+| `GRAPE_OBS_DASHBOARD_GENERATE_ERROR_MAX_CHARS` | 异步生成错误文本截断长度（未设=不截断） | `<undecided: 需要网关/LLM 异常串长度分布实测>`（未设=不截断） | `insight/observability/dashboard_generate.py` |
 | `GRAPE_OBS_TASK_EVENTS_POLL_SECONDS` | 任务事件 SSE 轮询间隔秒（正数；缺失/非法时端点 503 显式禁用，无隐藏默认） | 空（关闭） | `insight/observability/task_events.py` |
-| `GRAPE_OBS_TASK_EVENTS_IDLE_CLOSE_MINUTES` | 任务事件 SSE 空闲关流窗口分钟（正数；缺失/非法时端点 503 显式禁用，无隐藏默认） | 空（关闭） | `insight/observability/task_events.py` |
+| `GRAPE_OBS_TASK_EVENTS_IDLE_CLOSE_MINUTES` | 任务事件 SSE 空闲心跳日志窗口分钟（正数；缺失/非法时端点 503 显式禁用；仅任务终态且无新消息时才关流） | 空（关闭） | `insight/observability/task_events.py` |
 | `GRAPE_OBS_TASK_EVENTS_MAX_STREAM_MINUTES` | 任务事件 SSE 单流最长订阅分钟（正数；缺失/非法时端点 503 显式禁用，无隐藏默认） | 空（关闭） | `insight/observability/task_events.py` |
+| `GRAPE_OBS_TASK_EVENTS_FETCH_LIMIT` | 任务事件 SSE 每轮增量拉取 task_messages 条数上限（正整数；未设=不限量、无 SQL LIMIT） | `<undecided: 需要任务消息增量批量与轮询负载实测>`（未设=不限量） | `insight/observability/task_events.py` |
+| `GRAPE_OBS_TASK_EVENTS_STEP_TEXT_MAX_CHARS` | 任务事件 STEP_STARTED 展示文本截断长度（正整数；未设=不截断；stepName 恒为稳定 seq 键） | `<undecided: 需要任务消息 step 文本长度分布实测>`（未设=不截断） | `insight/observability/task_events.py` |
+| `GRAPE_OBS_TASK_EVENTS_TOOL_RAW_MAX_CHARS` | 任务事件工具入参非 JSON 降级 `_raw` 截断长度（正整数；未设=不截断） | `<undecided: 需要工具入参异常串长度分布实测>`（未设=不截断） | `insight/observability/task_events.py` |
+| `GRAPE_OBS_TASK_EVENTS_RAW_CONTENT_MAX_CHARS` | 任务事件 RAW 透传 content 截断长度（正整数；未设=不截断） | `<undecided: 需要 reasoning/error/done 文本长度分布实测>`（未设=不截断） | `insight/observability/task_events.py` |
 
 ---
 

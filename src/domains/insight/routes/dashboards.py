@@ -13,7 +13,8 @@
 
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from src.api.deps import require_org_member
@@ -174,7 +175,8 @@ def obs_dashboards_delete(dashboard_id: str, user: dict = Depends(require_org_me
         " variables are missing or invalid."
     ),
 )
-async def obs_task_events_sse(task_id: str, last_event_id: str = "",
+async def obs_task_events_sse(task_id: str, request: Request,
+                              last_event_id: str = "",
                               user: dict = Depends(require_org_member)):
     """AG-UI 实时流（设计文档 §5）：授权 = 任务详情同权，越权 404。"""
     from fastapi.responses import StreamingResponse
@@ -202,8 +204,9 @@ async def obs_task_events_sse(task_id: str, last_event_id: str = "",
         te.load_stream_config()
     except te.TaskEventsConfigError as e:
         raise HTTPException(status_code=503, detail={"code": 503, "message": str(e)})
+    resume_id = (request.headers.get("last-event-id") or "").strip() or last_event_id
     return StreamingResponse(
-        te.stream_task_events(user, task_id, last_event_id=last_event_id),
+        te.stream_task_events(user, task_id, last_event_id=resume_id),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -217,23 +220,68 @@ class GenerateBody(BaseModel):
 @router.post(
     "/dashboards/generate",
     operation_id="obs_dashboards_generate",
-    summary="Generate a dashboard layout from a natural-language request (tier 2)",
+    summary="Submit an async dashboard layout generation job (tier 2)",
     description=(
-        "LLM (local hermes CLI) turns the request into a layout declaration"
-        " restricted to the caller's visible catalog. The generated layout must"
-        " pass the exact same server-side validation as manual saves; failures"
-        " return 422 with the reason (the client falls back to the manual editor)."
-        " Does NOT persist the dashboard - the client previews it and saves via"
-        " POST /obs/dashboards."
+        "Accepts a natural-language request after synchronous request validation and"
+        " enqueues an asynchronous generation job, returning 202 {job_id, status, route}"
+        " immediately. Poll GET /api/obs/dashboards/generate/jobs/{job_id} for the result."
+        " The generated layout must pass the exact same server-side validation as manual"
+        " saves; validation failures return 422 with the reason on both request acceptance"
+        " and the poll endpoint. Does NOT persist the dashboard - the client previews it"
+        " and saves via POST /obs/dashboards."
     ),
 )
 def obs_dashboards_generate(body: GenerateBody, user: dict = Depends(require_org_member)):
     from src.domains.insight.observability import dashboard_generate as gen
     try:
-        out = gen.generate_dashboard(user, body.request, repo_key=body.repo_key)
+        job_id = gen.start_generate_job(user, body.request, repo_key=body.repo_key)
     except gen.GenerateError as e:
         raise HTTPException(status_code=422, detail={"code": 422, "message": e.reason})
+    except gen.GenerateBusy as e:
+        raise HTTPException(status_code=429, detail={"code": 429, "message": str(e)})
     except Exception as e:
         log.warning(f"obs/dashboards/generate failed user={user.get('id')}: {e}")
         raise HTTPException(status_code=500, detail={"code": 500, "message": "generate failed"})
-    return out
+    return JSONResponse(status_code=202, content={
+        "job_id": job_id,
+        "status": "running",
+        "route": {
+            "method": "GET",
+            "path": f"/api/obs/dashboards/generate/jobs/{job_id}",
+        },
+    })
+
+
+@router.get(
+    "/dashboards/generate/jobs/{job_id}",
+    operation_id="obs_dashboards_generate_job",
+    summary="Poll a dashboard layout generation job",
+    description=(
+        "Returns {job_id, status: running} while the job runs,"
+        " {job_id, status: done, result: {name, repo_key, layout}} on success,"
+        " and the generation reason with HTTP 422 (or 500 for engine/runtime failure)"
+        " when the job failed validation or execution. Unknown jobs return 404;"
+        " another user's job returns 403."
+    ),
+)
+def obs_dashboards_generate_job(job_id: str, user: dict = Depends(require_org_member)):
+    from src.domains.insight.observability import dashboard_generate as gen
+    state, job = gen.lookup_generate_job(job_id, user)
+    if state == gen.JOB_STATE_FORBIDDEN:
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "message": "not creator of generate job"})
+    if state == gen.JOB_STATE_NOT_FOUND or job is None:
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "message": "generate job not found"})
+    status = str(job.get("status") or "")
+    if status == "running":
+        return {"job_id": job_id, "status": "running"}
+    if status == "done":
+        return {"job_id": job_id, "status": "done", "result": job.get("result")}
+    code = int(job.get("error_status") or 422)
+    raise HTTPException(status_code=code, detail={
+        "code": code,
+        "message": job.get("error") or "generate failed",
+        "job_id": job_id,
+        "status": "error",
+    })
