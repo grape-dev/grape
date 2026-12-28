@@ -139,6 +139,8 @@ from src.domains.runtime.schema_ddl import (
     _PR_INTERVENTION_TICKET_DDL,
     # Issue #6859：逐 (repo, PR) 审查锚点（最近被审 head 持久化）
     _PR_REVIEW_ANCHOR_DDL,
+    # Issue #7705：任务引擎会话（task 单活跃会话 + lease 归属）
+    _TASK_ENGINE_SESSIONS_DDL,
 )
 
 from src.domains.mgmt import migrations_ddl as mgmt_mig
@@ -10695,11 +10697,14 @@ register_migration(
     post_check=_post_tmp_janitor_metrics_columns,
 )
 
+# Issue #7146：会话临时根空间预检指标列。worker 无 /metrics 端点，回退/高占用/阻断
+# 计数必须随心跳落库才能由控制面按 host 转序列（同 #4445/#5370）。
 from src.domains.runtime.migrations.session_tmpdir_metrics_columns import (
     add_session_tmpdir_metrics_columns as _fn_session_tmpdir_metrics_columns,
     verify_session_tmpdir_metrics_columns as _post_session_tmpdir_metrics_columns,
 )
 register_migration(
+    # 取号 202612210004：202612210003 已被 issue7074 review-pass 快照列合入占用（同号异名台账会永久跳过）。
     version="202612210004",
     name="issue7146-session-tmpdir-metrics-columns",
     kind="safe",
@@ -10708,6 +10713,11 @@ register_migration(
     post_check=_post_session_tmpdir_metrics_columns,
 )
 
+# Issue #5370（PR #2879 第 4 轮复审 F1）：codearts per-task 目录残留指标列。
+# worker 最小依赖不含 prometheus_client（Issue #2923）且无 /metrics 端点——
+# 进程内 Gauge 在真实拓扑永不暴露，GrapeCodeartsTasksResidualHigh 永不触发。
+# 按 #4445 同型改心跳落库：worker 每轮 sweeper 扫描后随 heartbeat 上报残留
+# 目录数/字节数，insight 侧转 grape_node_codearts_tasks_residual_*{host} 序列。
 from src.domains.runtime.migrations.codearts_tasks_metrics_columns import (
     add_codearts_tasks_metrics_columns as _fn_codearts_tasks_metrics_columns,
     verify_codearts_tasks_metrics_columns as _post_codearts_tasks_metrics_columns,
@@ -10739,7 +10749,7 @@ from src.domains.runtime.migrations.vcs_legacy_auth_metrics_columns import (
     verify_vcs_legacy_auth_metrics_columns as _post_vcs_legacy_auth_metrics_columns,
 )
 register_migration(
-    version="202612180002",
+    version="202612270007",
     name="issue7455-vcs-legacy-auth-metrics-columns",
     kind="safe",
     fn=_fn_vcs_legacy_auth_metrics_columns,
@@ -12524,6 +12534,54 @@ register_migration(
     domains=("mgmt",),
     fn=_fn_fill_org_scene_template_nodes,
 )
+from src.domains.mgmt.migrations.scene_naming_column import (
+    add_scene_naming_column as _fn_scene_naming_column,
+    verify_scene_naming_column as _post_scene_naming_column,
+)
+register_migration(
+    version="202612270006",
+    name="issue8121-scene-naming-column",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_scene_naming_column,
+    post_check=_post_scene_naming_column,
+)
+from src.domains.runtime.migrations.runtime_credentials_device_state import (
+    add_runtime_credentials_device_state as _fn_runtime_credentials_device_state,
+    verify_runtime_credentials_device_state as _post_runtime_credentials_device_state,
+)
+register_migration(
+    version="202612270005",
+    name="issue7160-runtime-credentials-device-state",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_runtime_credentials_device_state,
+    post_check=_post_runtime_credentials_device_state,
+)
+from src.domains.mgmt.migrations.context_tables import (
+    ensure_context_tables as _fn_context_tables,
+    verify_context_tables as _post_context_tables,
+)
+register_migration(
+    version="202612270008",
+    name="issue-aci-context-tables",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_context_tables,
+    post_check=_post_context_tables,
+)
+from src.domains.insight.migrations.obs_log_signatures_table import (
+    ensure_obs_log_signatures_table as _fn_obs_log_signatures_table,
+    verify_obs_log_signatures_table as _post_obs_log_signatures_table,
+)
+register_migration(
+    version="202612270009",
+    name="issue-obs-log-signatures-table",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_obs_log_signatures_table,
+    post_check=_post_obs_log_signatures_table,
+)
 
 
 from src.domains.mgmt.migrations.security_keyring_table import (
@@ -12694,6 +12752,11 @@ from src.domains.runtime.migrations.event_skipped_lookup_indexes import (
 )
 register_migration(**_M_EVENT_SKIPPED_LOOKUP_INDEXES)
 
+from src.domains.runtime.migrations.skill_agent_stats_index import (
+    MIGRATION as _M_SKILL_AGENT_STATS_INDEX,
+)
+register_migration(**_M_SKILL_AGENT_STATS_INDEX)
+
 
 from src.domains.insight.observability.runtime_credential_tombstones import (
     ensure_table as _fn_grape_t_obs_runtime_credential_tombstones_table,
@@ -12720,6 +12783,18 @@ register_migration(
     fn=_fn_tombstone_scope_columns,
     post_check=_post_tombstone_scope_columns,
 )
+
+from src.domains.runtime.migrations.account_mirror_tables import (
+    MIGRATION as _M_RUNTIME_ACCOUNT_MIRROR_TABLES,
+)
+register_migration(**_M_RUNTIME_ACCOUNT_MIRROR_TABLES)
+
+from src.domains.insight.migrations.account_mirror_tables import (
+    MIGRATION as _M_INSIGHT_ACCOUNT_MIRROR_TABLES,
+)
+register_migration(**_M_INSIGHT_ACCOUNT_MIRROR_TABLES)
+
+
 def _fn_resolve_ghost_firing_events_issue4890() -> None:
     from datetime import datetime, timezone
     with db_lock:
@@ -12766,7 +12841,14 @@ register_migration(
     post_check=_postcheck_resolve_ghost_firing_events_issue4890,
 )
 
-# ===== Issue #6859：逐 (repo, PR) 审查锚点表（202612160007）=====
-# 锚点持久化「最近被审 head」，独立于工作区、跨会话可读。新装库由 runtime/schema_ddl
-# 的 _PR_REVIEW_ANCHOR_DDL 首跑建表；存量库靠本条登记式迁移补建（IF NOT EXISTS 幂等）。
-# 注册已在上方 line 12530 完成，此处勿重复注册（F1 撞号修复）。
+from src.domains.mgmt.schema_ddl import (  # noqa: E402
+    _GRAPE_CONTEXT_TARGET_DDL,
+    _GRAPE_CONTEXT_UNIT_DDL,
+    _GRAPE_CONTEXT_WEBHOOK_DDL,
+)
+_NEW_TABLES.extend([
+    ("grape_t_grape_context_target", _GRAPE_CONTEXT_TARGET_DDL),
+    ("grape_t_grape_context_unit", _GRAPE_CONTEXT_UNIT_DDL),
+    ("grape_t_grape_context_webhook", _GRAPE_CONTEXT_WEBHOOK_DDL),
+])
+

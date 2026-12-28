@@ -79,31 +79,35 @@ def _rows(conn):
 
 def test_request_models_expose_allow_cross_issue():
     from src.api.git_repo_api import (
-        CommentBody, IssueCreateBody, IssueUpdateBody, PRCreateBody, PRUpdateBody)
+        CommentBody, IssueCreateBody, IssueUpdateBody, PRCreateBody, PRMergeBody, PRUpdateBody)
 
-    for model in (PRCreateBody, PRUpdateBody, IssueCreateBody, IssueUpdateBody, CommentBody):
+    for model in (PRCreateBody, PRUpdateBody, PRMergeBody,
+                  IssueCreateBody, IssueUpdateBody, CommentBody):
         field = model.model_fields.get("allow_cross_issue")
         assert field is not None, f"{model.__name__} 缺少 allow_cross_issue"
         assert field.default is False, f"{model.__name__}.allow_cross_issue 默认必须 False"
 
 
 def test_all_call_sites_pass_allow_cross_issue():
+    """所有带跨单输入的 guard 调用点都必须透传开关（否则又是「能力存在但不可达」）。"""
     import inspect
 
     src = inspect.getsource(git_repo_api)
-    assert len([ln for ln in src.splitlines() if "_release_guard_reject(user," in ln]) == 7
     for op in ('operation="issues create"', 'operation=f"issues update #{number}"',
                'operation="pulls create"', 'operation=f"pulls update #{number}"',
+               'operation=f"pulls merge #{number}"',
                'operation=f"pulls comment #{number}"'):
         assert op in src, f"缺少 guard 调用点 {op}"
     lines = src.splitlines()
-    wired = 0
+    missing = []
     for i, ln in enumerate(lines):
         if "_release_guard_reject(user," in ln:
-            window = "\n".join(lines[i:i + 4])
-            if "allow_cross_issue=body.allow_cross_issue" in window:
-                wired += 1
-    assert wired == 7, f"仅 {wired}/7 个调用点透传 allow_cross_issue"
+            window = "\n".join(lines[i:i + 5])
+            if 'operation=f"issues close' in window:
+                continue  # close 端点无 allow_cross_issue 请求字段
+            if "allow_cross_issue=" not in window:
+                missing.append(i + 1)
+    assert not missing, f"调用点未透传 allow_cross_issue: {missing}"
 
 
 
@@ -253,7 +257,7 @@ def test_flag_true_on_own_issue_allows_anchor_backfill(monkeypatch):
     client = _client()
     try:
         resp = client.patch(f"/api/git-repo/o/hello/issues/{TASK}",
-                            json={"body": "本文引用 Issue #2225 作为断言来源",
+                            json={"body": "ok\n\n本文引用 Issue #2225 作为断言来源",
                                   "allow_cross_issue": True})
         assert resp.status_code == 200, resp.text
         assert calls

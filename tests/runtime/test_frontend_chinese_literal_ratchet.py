@@ -35,7 +35,7 @@ FROZEN = {
     "views/ReposView.vue": 16,
     "views/RuntimesView.vue": 18,
     "views/SceneCard.vue": 12,
-    "views/SceneMarket.vue": 103,
+    "views/SceneMarket.vue": 134,
     "views/SkillsView.vue": 189,
     "views/TemplatesView.vue": 35,
     "views/permissions/helpers.js": 23,

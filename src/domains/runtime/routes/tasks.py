@@ -552,6 +552,9 @@ def _dispatch_next_hop(task: dict, next_hop: str, *, source: str = "tasks_comple
                 "superseded_old": _supersede_seqs}
     log.info(f"next_hop: lightweight handoff issue={issue_id} {task.get('agent_type')}"
              f"→{hop} seq={seq} source={source}")
+    if _supersede_seqs:
+        log.info(f"next_hop: superseded old events issue={issue_id} hop={hop} "
+                 f"seqs={_supersede_seqs} new_seq={seq}")
     return {"ok": True, "seq": int(seq), "next_hop": hop, "reason": "",
             "reused": False, "superseded_old": _supersede_seqs}
 

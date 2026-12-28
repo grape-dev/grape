@@ -95,6 +95,10 @@ def has_no_recent_activity(cursor, task_id, window_seconds: int,
     return not has_recent_activity(cursor, task_id, window_seconds, now_epoch=now_epoch)
 
 
+# ── Issue #5222：有效进展（工具心跳 / 消息产出）时间戳读取 ───────────────────
+#: 多取几行让解析失败的脏行不至于抹掉真实进展（同类消息在窗口内本就很少）。
+#: B2 数值登记（docs/issue-5222/plan.md §2.2.1）：20 = 窗内单类消息量上界（工具类
+#: 实际个位数）+ 脏行容错余量；再大会无谓拉长单任务的逐行扫描。
 
 _PROGRESS_PROBE_ROWS = 20
 
@@ -144,6 +148,16 @@ def _latest_tool_row(cursor, task_id, types):
 
 
 def open_tool_epoch(cursor, task_id) -> float | None:
+    """在飞工具的起点：最后一条工具行是 `tool_use` 时它的时刻，否则 None。
+
+    「工具在飞」= 该工具已有 `tool_use`、尚无 `tool_result`/`tool_finish`。这回答的是
+    「引擎是不是正在等一条命令」，与「有进展」（工具已经产出）是两个事实，判据据此把
+    长命令/长终端输出和模型流中断区分开（`liveness.classify_progress` 的 tool_running）。
+
+    **仅测试/兼容入口**：`progress_timestamps` 用 `_latest_tool_row` 的一次扫描
+    同时给出 `last_tool_call_at` 与 `tool_open_since`。保留本函数供用例与只看在飞
+    事实的调用方，语义与合并口径一致。
+    """
     from src.domains.runtime.engine import liveness as _lv
     _row = _latest_tool_row(
         cursor, task_id, _lv.TOOL_USE_EVENT_TYPES | _lv.TOOL_RESULT_EVENT_TYPES)
@@ -155,6 +169,13 @@ def open_tool_epoch(cursor, task_id) -> float | None:
 
 def progress_timestamps(cursor, task_id, tool_types=None, progress_types=None,
                         reasoning_types=None) -> dict:
+    """判据要的四类时间戳 + 在飞起点（**四条查询**，合并工具行扫描少一次查询）。
+
+    `last_tool_call_at` 与 `tool_open_since` 由同一次工具行扫描得出（Issue #6614 复审：
+    合并后与原语义完全一致——仍是「最后一条工具行」）。只读、不加锁：调用方提供
+    持锁游标或锁外免锁读游标（`bulk_read.reader`）均可。异常返回全 None（调用方按
+    「无进展数据」保守处理）。
+    """
     from src.domains.runtime.engine import liveness
     _tool_row = _latest_tool_row(cursor, task_id, tool_types or liveness.TOOL_CALL_EVENT_TYPES)
     _tool_epoch = None if _tool_row is None else _tool_row[1]
@@ -172,11 +193,28 @@ def progress_timestamps(cursor, task_id, tool_types=None, progress_types=None,
     }
 
 
+# ── Issue #7137：批量时间戳读取（一次 GROUP BY + 一次主键取行）──────────────────
+#: 单条批量查询覆盖的任务 id 上限。running 任务远小于此，分块只为防御异常积压把
+#: 单条 SQL 撑到超长；分块不改变「每类事件取最新行」的口径。第二段按主键取行最多
+#: 5×块长 个占位符，取 150 使 SQLite 老库（变量上限 999）也不会撞上限。
 _BATCH_TASK_CHUNK = 150
 
 
 def collect_task_timestamps(cursor, task_ids, *, tool_types=None, progress_types=None,
                             reasoning_types=None) -> dict | None:
+    """批量读各任务的心跳/活动/工具/推理/有效进展时间戳，替代逐任务单查。
+
+    与逐任务 ``last_heartbeat_epoch`` / ``progress_timestamps`` 同口径：每类事件取
+    「最新 id」那一行（id 自增，最新 id 即最近写入）。返回 ``{task_id: {...}}``：
+    ``last_heartbeat_at`` / ``last_activity_at`` / ``last_tool_call_at`` /
+    ``last_reasoning_at`` / ``last_effective_progress_at`` / ``tool_open_since``；
+    另带 ``needs_fallback``——某类事件的最新行时间不可解析（脏行）时为真，调用方
+    据此回退逐任务 ``progress_timestamps``（后者会向前多取几行找回可解析时刻）。
+
+    查询失败返回 ``None``（与「任务没有消息」的空结果区分），调用方必须整批回退
+    逐任务读取，不得把读失败当成「无进展数据」——那会把所有 running 任务误判停滞。
+    只读：用锁外免锁读游标（``bulk_read.reader``）或持锁游标均可，本函数不加锁。
+    """
     from src.domains.runtime.engine import liveness
     out: dict = {}
     ids = []

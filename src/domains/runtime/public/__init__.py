@@ -930,6 +930,7 @@ def latest_task_for_event(event_seq: int) -> tuple | None:
 
 
 def latest_task_id_for_event(event_seq) -> str:
+    """事件最近一条任务的 task id（跨域只读口，供互斥提示用）；无则空串。"""
     try:
         _seq = int(event_seq or 0)
     except (TypeError, ValueError):
@@ -943,7 +944,7 @@ def latest_task_id_for_event(event_seq) -> str:
                 "ORDER BY created_at DESC LIMIT 1", (_seq,))
             row = c.fetchone()
         return str(row[0] or "") if row else ""
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - 提示读取失败不阻断互斥判定
         log.warning(f"latest_task_id_for_event failed seq={_seq}: {e}")
         return ""
 
@@ -2887,6 +2888,7 @@ __all__ = ['distributed_lock', 'reconcile_pipeline_progress', 'create_task_via_i
            "dashboard_today_status_counts", "dashboard_running_counts",
            "dashboard_avg_durations", "dashboard_workers", "dashboard_local_runtimes",
            "dashboard_runtimes_with_credential", "credential_brief", "credential_scope_owner",
+           "runtime_credential_alert_owners",
            "task_event_map", "runtime_device_map", "agent_sessions_with_runtime",
            "efficiency_issue_contrib", "task_issue_attribution",
            "efficiency_issue_rows", "efficiency_issue_detail_rows", "efficiency_task_rows",
@@ -3515,10 +3517,12 @@ _ANY_QUERIES: dict[str, str] = {
         "repo_key, im_channel_id, title, user_gitcode_token, conv_type, issue_number) "
         "VALUES (?,?,?,?,?,?,?,?,?,?)"),
     'conversations_by_user_repo': (
-        f"SELECT {_CONV_COLS_SQL} FROM chat_conversations WHERE user_id=? AND repo_key=? "
+        f"SELECT {_CONV_COLS_SQL} FROM chat_conversations "
+        "WHERE user_id=? AND repo_key=? AND deleted_at IS NULL "
         "ORDER BY updated_at DESC LIMIT ?"),
     'conversations_by_user': (
-        f"SELECT {_CONV_COLS_SQL} FROM chat_conversations WHERE user_id=? "
+        f"SELECT {_CONV_COLS_SQL} FROM chat_conversations "
+        "WHERE user_id=? AND deleted_at IS NULL "
         "ORDER BY updated_at DESC LIMIT ?"),
     'conversation_by_repo_issue_type': (
         f"SELECT {_CONV_COLS_SQL} FROM chat_conversations "
@@ -4309,6 +4313,14 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT device_name, name, acp_state_db_bytes, acp_state_db_cleanup_counts,"
         " acp_state_db_bytes_freed_total, acp_resume_skipped_total"
         " FROM runtime_credentials WHERE status != 'revoked'"),
+    # ── 节点 /tmp 水位与 janitor 清理量（insight/observability/tmp_usage.py；Issue #4445）──
+    # worker 最小依赖不含 prometheus_client，远端 agent 进程也没有 /metrics 端点 —— 心跳
+    # 落库是唯一通路；控制面 scrape 时按 host 采样并转成 grape_node_tmp_* 序列（同 #3773）。
+    # `tmp_percent` 是百分数（0~100），比率换算在 insight 侧做，本域只给原始列。
+    # QA 第二轮 Optional：多带 `last_seen_at` 供 insight 侧做时效判定——worker 下线/
+    # 失联后该行仍是 `status='active'`，若只按 host 暴露最后值，一台曾经 92% 的节点会
+    # 永久触发 GrapeWorkerTmpUsageCritical（`for: 5m` 对静态值无效）。列序保持前 6 列
+    # 不变（调用方按下标解包），新增会话临时根列追加在末尾。
     "runtime_credentials_tmp_rows": (
         "SELECT device_name, name, tmp_percent, tmp_janitor_removed_items_total,"
         " tmp_janitor_removed_bytes_total, last_seen_at,"
@@ -5527,6 +5539,22 @@ def credential_scope_owners(cred_ids) -> dict:
         c.execute("SELECT id, scope, owner_name FROM runtime_credentials "
                   "WHERE id IN (" + ph + ")", tuple(ids))
         return {int(r[0]): (r[1], r[2]) for r in (c.fetchall() or []) if r}
+
+
+def runtime_credential_alert_owners(credential_ids) -> dict[int, tuple[str, str, str]]:
+    ids = sorted({int(x) for x in (credential_ids or []) if int(x or 0) > 0})
+    if not ids:
+        return {}
+    ph = ",".join(["?"] * len(ids))
+    with _any_cursor() as c:
+        c.execute(
+            "SELECT id, COALESCE(scope,''), COALESCE(owner_name,''), COALESCE(repo_key,'') "
+            "FROM runtime_credentials WHERE id IN (" + ph + ")",
+            tuple(ids))
+        return {
+            int(r[0]): (str(r[1] or ""), str(r[2] or ""), str(r[3] or ""))
+            for r in (c.fetchall() or []) if r
+        }
 
 
 def runtime_credential_owner_context(cred_id) -> dict:
@@ -9956,6 +9984,7 @@ renew_takeover_session = _takeover_impl.renew_takeover_session
 request_finish = _takeover_impl.request_finish
 start_takeover = _takeover_impl.start_takeover
 skipped_dispatch_count = _takeover_impl.skipped_dispatch_count
+skipped_dispatch_counts = _takeover_impl.skipped_dispatch_counts
 skipped_dispatch_message = _takeover_impl.skipped_dispatch_message
 renew_takeover_lease = _takeover_impl.renew_takeover_lease
 assert_run_generation = _takeover_impl.assert_run_generation
@@ -11486,3 +11515,66 @@ def normalize_sandbox_provider_config(platform: str, row: dict):
 def sandbox_platform_supports(platform: str, capability: str) -> bool:
     adapter = get_adapter(platform)
     return bool(adapter is not None and getattr(adapter, capability, None) is not None)
+
+
+def mirror_grape_accounts(source_columns, source_rows, target_db, *,
+                          dry_run: bool = False) -> dict:
+    from src.domains.runtime.account_mirror_store import mirror_from_source
+    return mirror_from_source(source_columns, source_rows, target_db, dry_run=dry_run)
+
+
+def apply_mirrored_grape_accounts(prepared_rows, target_db, *,
+                                  dry_run: bool = False, read_count=None,
+                                  pre_skipped: int = 0, pre_errors=None,
+                                  emit_observability: bool = True) -> dict:
+    from src.domains.runtime.account_mirror_store import apply_account_rows
+    return apply_account_rows(
+        prepared_rows, target_db, dry_run=dry_run, read_count=read_count,
+        pre_skipped=pre_skipped, pre_errors=pre_errors,
+        emit_observability=emit_observability,
+    )
+
+
+def revert_grape_accounts_mirror(target_db, *, dry_run: bool = False,
+                                 emit_observability: bool = True) -> dict:
+    from src.domains.runtime.account_mirror_store import revert_mirrored_accounts
+    return revert_mirrored_accounts(
+        target_db, dry_run=dry_run, emit_observability=emit_observability
+    )
+
+
+def grape_accounts_mirror_status(source_ids, target_db, *,
+                                 emit_observability: bool = True) -> dict:
+    from src.domains.runtime.account_mirror_store import mirror_status
+    return mirror_status(
+        source_ids, target_db, emit_observability=emit_observability
+    )
+
+
+def read_mirrored_account_email(account_id: str, stored_email):
+    from src.domains.runtime.account_mirror_store import read_mirrored_account_email as _impl
+    return _impl(account_id, stored_email)
+
+
+# -- issue backfill public API (Issue #7692) -------------------------------
+# Thin delegates so mgmt domain can trigger/query backfill without importing
+# the runtime private module (A11 domain-isolation gate).
+
+def issue_backfill_start(repo_key: str, trigger: str = "manual"):
+    from src.domains.runtime.issue_backfill import start_backfill as _impl
+    return _impl(repo_key, trigger=trigger)
+
+
+def issue_backfill_get_batch(repo_key: str, batch_id: str = ""):
+    from src.domains.runtime.issue_backfill import get_batch as _impl
+    return _impl(repo_key, batch_id)
+
+
+def issue_backfill_list_items(repo_key: str, batch_id: str):
+    from src.domains.runtime.issue_backfill import list_batch_items as _impl
+    return _impl(repo_key, batch_id)
+
+
+def issue_backfill_enqueue_hosting(repo_key: str):
+    from src.domains.runtime.issue_backfill import enqueue_hosting_backfill as _impl
+    return _impl(repo_key)

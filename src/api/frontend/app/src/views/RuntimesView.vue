@@ -59,11 +59,6 @@
     </div>
 
     <!-- ═══ 加载/错误/空态 ═══ -->
-    <div v-if="archivePolicy" class="rtv-archive-policy" role="status">
-      <span>{{ t('archive_policy.title') }}</span>
-      <strong>{{ archivePolicyText }}</strong>
-      <span v-if="archivedTotal" class="rtv-archive-count">{{ t('archive_policy.archived_count', { n: archivedTotal }) }}</span>
-    </div>
     <div v-if="loadError" class="error">{{ loadError }}</div>
     <TinyLoadingTip v-else-if="!loaded" :text="tc('loading')" />
     <EmptyState v-else-if="isEmpty" :title="t('empty.no_engines_title')" :desc="t('empty.no_engines_sub')">
@@ -1982,8 +1977,6 @@ const devTotal = ref(0)
 // Issue #4952：统计口径改用服务端匹配结果集的健康分布（与分页解耦）
 const rtHealthStats = ref(null)
 const devHealthStats = ref(null)
-const archivePolicy = ref(null)
-const archivedTotal = ref(0)
 // Issue #4952：筛选档位改为服务端 facets（q/scope/range 后全量去重，翻页/选中不漂移）
 const rtFacets = ref(null)
 const devFacets = ref(null)
@@ -2370,8 +2363,6 @@ function loadRuntimesData() {
       needsReissue.value = d.needs_reissue || []
       rtHealthStats.value = d.health_stats || null
       rtFacets.value = d.facets || null
-      if (d.archive_policy) archivePolicy.value = d.archive_policy
-      archivedTotal.value = d.archived_total || 0
       runtimes.value = (d && d.runtimes) || []
       devices.value = (d && d.devices) || devices.value
       loaded.value = true
@@ -2421,7 +2412,6 @@ function loadRuntimeDevices() {
       devTotal.value = d.total || 0
       devHealthStats.value = d.health_stats || null
       devFacets.value = d.facets || null
-      if (d.archive_policy) archivePolicy.value = d.archive_policy
       devAvailScopes.value = d.avail_scopes || []
       devAvailTypes.value = d.avail_types || []
       devices.value = d.devices || []
@@ -2779,15 +2769,6 @@ function sourceItemText(s) {
   if (s.health || s.status) parts.push(healthLabel(s.health || s.status))
   return parts.join(' · ') || ('#' + (s.id || ''))
 }
-function archivePolicyText(p) {
-  const policy = p || archivePolicy.value
-  if (!policy) return ''
-  const secs = policy.enabled ? policy.after_seconds : policy.suggested_after_seconds
-  const hours = Math.max(1, Math.round((Number(secs) || 0) / 3600))
-  return policy.enabled
-    ? t('archive_policy.on', { hours: hours })
-    : t('archive_policy.off', { hours: hours })
-}
 
 function openEngineDetail(runtimeId) {
   let rt = runtimes.value.find((r) => r.id === runtimeId)
@@ -2838,7 +2819,7 @@ function renderEngineDetail(rt) {
 
 // ═══ Issue #3169 / #5490：插件面板（installed 启停 + desired 可编辑 + 缺件排队）═══
 // 契约：
-//   - GET /api/plugins/agent/installed?runtime_id={id} → 能力注入链（已剔除 disabled），
+//   - GET /api/plugins/agent/installed?runtime_id={id}&refresh=true → 能力注入链（已剔除 disabled），
 //     条目含 name/version/capabilities/hooks/status/health/fingerprint
 //   - GET /api/plugins/installed → 安装注册表全量（含 disabled，用于启停开关/可逆）
 //   - GET /api/plugins/install-requests → 缺件安装队列（排队态）
@@ -2923,7 +2904,8 @@ function loadRtPlugins(rt) {
   const qs =
     '?runtime_id=' +
     encodeURIComponent(rid) +
-    (rk ? '&repo_key=' + encodeURIComponent(rk) : '')
+    (rk ? '&repo_key=' + encodeURIComponent(rk) : '') +
+    '&refresh=true'
   let loadErr = ''
   const installedP = API()
     .get('/plugins/agent/installed' + qs)
