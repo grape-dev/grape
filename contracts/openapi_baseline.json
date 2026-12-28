@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "architecture review fixes for #8037",
-  "source_commit": "5bfb9da616"
+  "change_reason": "dev-ch sync contract alignment",
+  "source_commit": "df5951f663"
 }

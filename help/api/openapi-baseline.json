@@ -53701,8 +53701,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "5bfb9da616",
-  "x-generated-at": "2026-12-28T09:16:08.947947+00:00",
-  "change_reason": "architecture review fixes for #8037",
-  "updated_at": "2026-12-28T09:16:27.941959+00:00"
+  "x-source-commit": "df5951f663",
+  "x-generated-at": "2026-12-28T09:21:07.774769+00:00",
+  "change_reason": "dev-ch sync contract alignment",
+  "updated_at": "2026-12-28T09:21:26.755807+00:00"
 }
