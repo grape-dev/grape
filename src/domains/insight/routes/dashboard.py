@@ -355,6 +355,7 @@ def get_efficiency_flow_board(repo: str = "", weeks: int = 12,
                               group_by: str = "all",
                               user: dict = Depends(require_org_member)):
     from src.kernel.repo_key import to_repo_key
+    from src.kernel.session_manager import db, db_lock
     from src.domains.insight.observability.efficiency import build_board
 
     repo_keys = []

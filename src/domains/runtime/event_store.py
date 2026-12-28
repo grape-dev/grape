@@ -3914,7 +3914,7 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                                    or failure_info.get("pending_recheck")
                                    or _is_completion_write_error_category(
                                        failure_info.get("finish_reason")))):
-                            if _has_failure_info:
+                            if _has_failure_info_col:
                                 _failure_sql = ", failure_info=?"
                                 _failure_param = (failure_info_json(failure_info),)
                         # Issue #2432：失败终态落库失败节点名（执行失败/超时/重试耗尽统一在终态收口）
