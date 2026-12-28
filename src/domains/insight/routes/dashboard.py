@@ -387,7 +387,6 @@ def get_efficiency_flow_board(repo: str = "", weeks: int = 12,
         _group = "all"
 
     try:
-        from src.kernel.session_manager import db, db_lock
         with db_lock:
             return build_board(db.cursor(), repo_keys, repo_label=repo_key_out,
                                weeks=_weeks, age_threshold_days=_threshold,
