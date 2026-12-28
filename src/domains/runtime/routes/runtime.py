@@ -823,9 +823,13 @@ class _HeartbeatBodyBase(BaseModel):
     acp_resume_skipped_total: int = 0
     tmp_janitor_removed_items_total: int | None = None
     tmp_janitor_removed_bytes_total: float | None = None
+    # Issue #7146：会话临时根空间预检累计量（回退/高占用/启动前阻断）。None=本次心跳
+    # 未上报，不覆盖旧值（同 #4445）。
     session_tmpdir_space_fallback_total: int | None = None
     session_tmpdir_high_usage_total: int | None = None
     session_tmpdir_unavailable_total: int | None = None
+    # Issue #5370（PR #2879 第 4 轮复审 F1）：codearts per-task 数据目录残留
+    # （最近一轮 sweeper 扫描值）。None=本次心跳没上报，不覆盖旧值（口径同 #4445）。
     codearts_tasks_residual_dirs: int | None = None
     codearts_tasks_residual_bytes: float | None = None
     opencode_state_db_bytes: float | None = None

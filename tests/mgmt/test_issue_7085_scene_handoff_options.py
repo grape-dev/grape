@@ -1,3 +1,12 @@
+"""Issue #7085：场景交办尾句模板的配置写入/读取路径。
+
+覆盖产品路径（不走 SQL 直插）：
+- PUT advanced-options 声明 a2a_tail_template / evaluation_type，GET 回读；
+- 旧客户端全量保存（不带新字段）保留既有声明，显式空串清除；
+- 写入后立即失效 get_pipeline_config 的进程缓存；
+- scenes detail 回读声明且不泄露 custom_fields；
+- 节点 evaluation_type 经 create/update 落库。
+"""
 import os
 import sys
 
@@ -85,10 +94,12 @@ def test_put_and_get_handoff_template():
 def test_legacy_save_keeps_declaration_and_explicit_empty_clears():
     assert _put({"work_branch": "main", "custom_fields": [],
                  "a2a_tail_template": "case_eval"}).status_code == 200
+    # 旧客户端全量保存不带新字段：既有声明保留
     assert _put({"work_branch": "main", "custom_fields": []}).status_code == 200
     g = client.get(f"/api/scenes/{SCENE}/advanced-options",
                    params={"repo": REPO_PARAM}, headers=_headers_map).json()
     assert g["a2a_tail_template"] == "case_eval"
+    # 显式空串清除
     assert _put({"work_branch": "main", "custom_fields": [],
                  "a2a_tail_template": ""}).status_code == 200
     g = client.get(f"/api/scenes/{SCENE}/advanced-options",

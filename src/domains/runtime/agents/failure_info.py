@@ -980,10 +980,7 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
                        sandbox_id=None, engines=None,
                        termination_signal: str = "", termination_source: str = "",
                        worker_context=None, recoverable=None,
-                       root_cause: str = "",
-                       work_branch_source=None, work_branch_declared=None,
-                       work_branch_injected=None, event_type=None,
-                       backend=None) -> dict:
+                       root_cause: str = "", worktree_archive=None) -> dict:
     """构造结构化失败原因；字段统一截断，便于落库与前端分字段展示。
 
     Issue #4887：message 若带 PortNotBound / ModuleNotFoundError 特征，自动补齐
@@ -1124,51 +1121,10 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
     _rc = _normalize_root_cause(root_cause)
     if _rc:
         info["root_cause"] = _rc
-    for _wb_key, _wb_val in (("work_branch_source", work_branch_source),
-                             ("work_branch_declared", work_branch_declared),
-                             ("work_branch_injected", work_branch_injected),
-                             ("event_type", event_type),
-                             ("backend", backend)):
-        if _wb_val is None:
-            continue
-        info[_wb_key] = _clip(_wb_val, MAX_ACTOR)
-    return info
-
-
-def _normalize_timeout_snapshot(raw) -> dict:
-    if not isinstance(raw, dict):
-        return {}
-    out = {}
-    _lep = _clip(raw.get("last_effective_progress_at"), MAX_ACTOR)
-    if _lep:
-        out["last_effective_progress_at"] = _lep
-    _nodes_raw = raw.get("completed_nodes")
-    if isinstance(_nodes_raw, list):
-        _nodes = []
-        for _node in _nodes_raw[:MAX_ENGINES]:
-            _n = _clip(_node, MAX_ACTOR)
-            if _n and _n not in _nodes:
-                _nodes.append(_n)
-        out["completed_nodes"] = _nodes
-    for _key in _TIMEOUT_SNAPSHOT_NUMERIC_KEYS:
-        _val = raw.get(_key)
-        if _val is None:
-            continue
-        try:
-            _num = int(float(_val))
-        except (TypeError, ValueError):
-            continue
-        if _num >= 0:
-            out[_key] = _num
-    return out
-
-
-def merge_timeout_snapshot(info: dict, raw) -> dict:
-    if not isinstance(info, dict):
-        return info
-    _snapshot = _normalize_timeout_snapshot(raw)
-    if _snapshot:
-        info.update(_snapshot)
+    # Issue #7091：交付物归档取证（归档路径/快照标识或工作区仍保留），供恢复与审计。
+    _wa = _sanitize_worktree_archive(worktree_archive)
+    if _wa:
+        info["worktree_archive"] = _wa
     return info
 
 
@@ -1223,6 +1179,10 @@ def parse_failure_info(raw) -> dict:
     # Issue #6696：worker 上下文与可恢复标记随 failure_info 读取保留。
     if isinstance(data.get("worker_context"), dict) and data.get("worker_context"):
         out["worker_context"] = data.get("worker_context")
+    # Issue #7091：交付物归档取证随失败/取消终态保留，读侧不被丢弃。
+    _wa = _sanitize_worktree_archive(data.get("worktree_archive"))
+    if _wa:
+        out["worktree_archive"] = _wa
     if "recoverable" in data and data.get("recoverable") is not None:
         out["recoverable"] = bool(data.get("recoverable"))
     if data.get("repo_state_fault") is not None:

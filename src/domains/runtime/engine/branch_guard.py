@@ -629,13 +629,33 @@ def _peek_holder(lock_key: str) -> tuple[str, int]:
     return "", 0
 
 
-def _lease_holder(task_id: str) -> str | None:
-    if not task_id:
+def _env_session_id(session_id: str = "") -> str:
+    """Issue #7705：分支租约的 session 维度（显式入参优先，其次任务环境）。"""
+    sid = str(session_id or "").strip()
+    if sid:
+        return sid
+    return str(os.environ.get("GRAPE_ENGINE_SESSION_ID") or "").strip()
+
+
+def _lease_holder(task_id: str, session_id: str = "") -> str | None:
+    """租约 holder：``task_id:session_id:进程 holder``。
+
+    只把 ``task_id`` 当 holder 会让同一任务在不同 worker 上并发写时互相通过
+    ``renew_lock``（holder 相等即续期成功），跨实例互斥失效；拼接进程级 holder
+    后才能同时满足「同任务同进程可重入」与「同任务跨实例互斥」。
+    Issue #7705：带 session_id 时一并入 holder，同任务新旧两个会话语义互斥、
+    释放只能由原 holder 完成。
+
+    lock 不可用时返回 None（无租约降级，Issue #2706 fail-open），不上抛。
+    """
+    sid = _env_session_id(session_id)
+    if not task_id and not sid:
         return None
     _lock = _lock_module(quiet=True)
     if _lock is None:
         return None
-    return f"{task_id}:{_lock._holder}"
+    parts = [p for p in (str(task_id or ""), sid) if p]
+    return ":".join(parts + [str(_lock._holder)])
 
 
 def _lock_store_diagnostics(exc: Exception | None = None, reason: str = "",
@@ -758,25 +778,44 @@ def _release_after_blocked_acquire(lock, key: str, holder: str | None) -> None:
 
 def acquire_branch_lease(repo_key: str, head_branch: str,
                          expected_remote_sha: str | None = None,
-                         ttl: int = DEFAULT_TTL, task_id: str = "") -> dict:
-    _reset_lock_store_degraded()
+                         ttl: int = DEFAULT_TTL, task_id: str = "",
+                         session_id: str = "") -> dict:
+    """获取分支写租约；同 holder 重入视为成功（一次任务内多次 push）。
+
+    ``task_id`` 非空时与进程级 holder 组合作为租约 holder 写入 DB，争用提示可直接
+    定位到任务；缺省用进程级 holder（``src.kernel.lock._holder``），兼容手工 push 钩子等
+    无任务上下文场景。
+    返回 ``{"ok": bool, "lock_key", "holder", "reason", "message", ...}``。
+
+    Issue #2706（守卫文档契约）：lock 模块缺失/初始化异常 → fail-open：打可
+    定位 WARNING 后按「无租约」放行（``ok=True, degraded=True,
+    reason=guard_lock_unavailable``）——push 通道不得被守卫自身依赖缺陷阻断；
+    真实租约争用（branch_locked）与业务 verdict 不受降级影响。
+    """
     if not repo_key or not head_branch:
         return {"ok": False, "reason": "invalid_target",
                 "message": "分支租约参数缺失（repo_key/head_branch）"}
     _lock = _lock_module()
     key = lease_key(repo_key, head_branch)
     if _lock is None:
-        res = _blocked_guard_result(
-            REASON_CODE_DEPENDENCY_UNAVAILABLE, "guard_lock_unavailable",
-            "分支租约模块不可用，推送被阻断（分支互斥/漂移校验无法执行）；"
-            "请尽快重装/升级 worker 包", degraded=True,
-            code=ERR_CODE_DEPENDENCY_NOT_ASSEMBLED)
-        res.update({"lock_key": key, "holder": None})
-        _audit_guard_blocked(REASON_CODE_DEPENDENCY_UNAVAILABLE, res["message"],
-                             "ImportError", stage="acquire",
-                             repo_key=repo_key, head_branch=head_branch)
-        return res
-    holder = _lease_holder(task_id)
+        # Issue #2706：lock 模块不可用属守卫自身异常——fail-open 按无租约放行
+        # （ok=True + degraded），不得让 ImportError 阻断 push 交付通道；
+        # 状态表读取自身已 fail-open，能读则尽量保留漂移校验。
+        state = load_lease_state(repo_key, head_branch)
+        if expected_remote_sha is not None:
+            state = record_remote_sha(repo_key, head_branch, expected_remote_sha)
+        return {"ok": True, "degraded": True, "lock_key": key, "holder": None,
+                "reason": "guard_lock_unavailable",
+                "message": ("分支租约模块不可用，已按无租约放行（fail-open）；"
+                            "分支互斥/漂移校验降级失效，请尽快重装/升级 worker 包"),
+                "expected_remote_sha": state.get("expected_remote_sha", "")}
+    holder = _lease_holder(task_id, session_id)
+    # 新获取或同 holder 重入（renew）均视为成功；仅在两者都失败时判定他人持有。
+    # Issue #4218/#5986：PortNotBound（kernel port 未绑定 = cannot-verify）先尝试在钩子
+    # 进程内补齐装配并重试一次。
+    # Issue #6075：仍不可用则归入「依赖未装配」，返回 ``guard_unverified`` 交由调用方
+    # 做只读降级校验（任务租约有效 + 快进后代），通过才放行，不通过仍 fail-closed。
+    # 真实租约冲突仍返回 branch_locked。
     try:
         acquired = (_lock.acquire_lock(key, ttl=ttl, holder=holder)
                     or _lock.renew_lock(key, ttl=ttl, holder=holder))
@@ -793,7 +832,7 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
         if not _ensure_guard_ports_bound():
             return _unverified_lease(repo_key, head_branch, key, port_name)
         try:
-            holder = _lease_holder(task_id)
+            holder = _lease_holder(task_id, session_id)
             acquired = (_lock.acquire_lock(key, ttl=ttl, holder=holder)
                         or _lock.renew_lock(key, ttl=ttl, holder=holder))
         except Exception as e2:
@@ -879,12 +918,20 @@ def acquire_branch_lease(repo_key: str, head_branch: str,
             "expected_remote_sha": state.get("expected_remote_sha", "")}
 
 
-def release_branch_lease(repo_key: str, head_branch: str, task_id: str = "") -> None:
-    _lock = _lock_module()
+def release_branch_lease(repo_key: str, head_branch: str, task_id: str = "",
+                         session_id: str = "") -> None:
+    """释放分支写租约（Issue #2706：lock 缺失时降级告警后静默返回）。
+
+    release 无可恢复动作（租约 TTL 1800s 自然过期兜底），缺模块只打 WARNING，
+    不向上抛——否则 ``_hook_main`` 的 finally 会把真实拦截的 return 1 顶掉
+    （#2028 教训）。
+    """
+    _lock = _lock_module()  # Issue #3414: canonical src.kernel.lock via fail-open convergence point
     if _lock is None:
         return
     try:
-        _lock.release_lock(lease_key(repo_key, head_branch), holder=_lease_holder(task_id))
+        _lock.release_lock(lease_key(repo_key, head_branch),
+                           holder=_lease_holder(task_id, session_id))
     except Exception as e:
         if _unverified_port_name(e):
             _safe_debug(f"branch guard release skipped (port unbound) {repo_key}:{head_branch}: "
@@ -900,15 +947,21 @@ def release_branch_lease(repo_key: str, head_branch: str, task_id: str = "") -> 
 
 @contextmanager
 def branch_lease(repo_key: str, head_branch: str, expected_remote_sha: str | None = None,
-                 ttl: int = DEFAULT_TTL, task_id: str = ""):
+                 ttl: int = DEFAULT_TTL, task_id: str = "", session_id: str = ""):
+    """持有分支租约的上下文管理器：进入获取、退出释放（未获取不释放）。
+
+    worker 端 ``_submit_linked_repo_prs`` 与 direct 端 ``_submit_direct_linked_prs``
+    共用，避免两侧租约生命周期逻辑重复漂移。
+    """
     lease = acquire_branch_lease(repo_key, head_branch,
                                  expected_remote_sha=expected_remote_sha,
-                                 ttl=ttl, task_id=task_id)
+                                 ttl=ttl, task_id=task_id, session_id=session_id)
     try:
         yield lease
     finally:
         if lease.get("ok"):
-            release_branch_lease(repo_key, head_branch, task_id=task_id)
+            release_branch_lease(repo_key, head_branch, task_id=task_id,
+                                 session_id=session_id)
 
 
 
@@ -1077,9 +1130,9 @@ def _object_present(sha: str, repo_dir: str) -> bool:
         return False
     try:
         from src.domains.runtime.engine.repogit import _run_git
-        r = _run_git(["-C", repo_dir, "cat-file", "-e", f"{sha}^{{commit}}"],
-                     timeout=15)
-    except Exception as e:
+        r = _run_git(["-C", repo_dir, "rev-parse", "--verify", "--quiet",
+                      f"{sha}^{{commit}}"], timeout=15)
+    except Exception as e:  # noqa: BLE001 - 查询失败按不可判定处理
         log.warning(f"branch guard object probe failed {str(sha)[:12]}: {e}")
         return False
     return r is not None and r.returncode == 0
@@ -1312,6 +1365,14 @@ def check_push_allowed(repo_key: str, head_branch: str, *, remote_sha: str = "",
             "pending_prev_sha": state_row.get("pending_prev_sha", "")}
 
 
+# ===================== Issue #7120：push 前派发快照基线校验 =====================
+#
+# 背景：同一 Issue 的多个编码会话共享 `feat/issue-<n>`；若某个会话基于别的/更旧的
+# 基线提交后推送，会把分叉结果覆盖到远端。派发卡片已固化目标 base sha 快照
+# （#5514，任务 env `GRAPE_TARGET_BASE_SHA`），push 前据此校验交付分支是否仍包含
+# 该快照即可拦截分叉覆盖。
+# 判定只取快照、不查实时 tip：快照不变时同一提交的祖先关系恒定，不会像实时 tip
+# 那样在基线推进后把已通过的校验翻回 False。
 
 SNAPSHOT_ENV = "GRAPE_TARGET_BASE_SHA"
 SNAPSHOT_REF_ENV = "GRAPE_TARGET_BASE_REF"
@@ -1321,6 +1382,11 @@ _DELIVERY_BRANCH_PREFIX = "feat/"
 
 
 def _snapshot_branch_for_issue(branch: str, issue_number) -> bool:
+    """交付分支是否属于当前任务的 Issue（任务 env 的快照只描述本单基线）。
+
+    无 Issue 锚点时不做归属过滤；有锚点时按 ``feat/issue-<n>`` 边界匹配，避免同一
+    工作树 shell 推送其它 Issue 分支时被本单快照误判。
+    """
     _num = str(issue_number or "").strip().lstrip("#")
     if not _num:
         return True
@@ -1333,8 +1399,20 @@ def check_target_base_snapshot(repo_key: str, head_branch: str,
                                local_sha: str = "", repo_dir: str = "",
                                snapshot_sha: str = "",
                                snapshot_ref: str = "",
-                               issue_number: str = "",
-                               token: str = "") -> dict:
+                               issue_number: str = "") -> dict:
+    """以派发快照校验交付分支基线，防分叉覆盖（Issue #7120）。
+
+    交付分支必须包含快照提交（``merge-base --is-ancestor snapshot local``）：
+    包含则说明它基于快照或其后的基线，放行；不包含则说明它基于别的/更旧的基线，
+    继续推送会覆盖分叉结果，阻断并提示按快照 rebase。
+
+    返回 ``{allowed, reason, message, snapshot, snapshot_ref, cannot_verify}``：
+    - 非 ``feat/*`` 分支 / 无快照 → 放行（``not_delivery_branch`` /
+      ``skipped_no_snapshot``），不改变非交付推送行为；
+    - 本地对象库缺快照或祖先关系不可判定 → fail-open 放行并标 ``cannot_verify``，
+      守卫自身不可判定不吞掉正常交付；
+    - 快照不是祖先 → 阻断（``base_fork``，HTTP/CLI 错误码沿用 verification-failed）。
+    """
     branch = str(head_branch or "").strip()
     snap = str(snapshot_sha or os.environ.get(SNAPSHOT_ENV) or "").strip()
     ref = str(snapshot_ref or os.environ.get(SNAPSHOT_REF_ENV) or "").strip()
@@ -1350,8 +1428,7 @@ def check_target_base_snapshot(repo_key: str, head_branch: str,
     if not _snapshot_branch_for_issue(branch, _issue):
         out["reason"] = "not_current_issue_branch"
         return out
-    local = str(local_sha or "").strip() or _resolve_local_head(repo_dir,
-                                                                 token=token)
+    local = str(local_sha or "").strip() or _resolve_local_head(repo_dir)
     if not local or not repo_dir:
         out.update(reason="cannot_verify", cannot_verify="missing_local_or_repo")
         log.warning(f"branch guard base snapshot cannot verify "
@@ -1362,9 +1439,7 @@ def check_target_base_snapshot(repo_key: str, head_branch: str,
         log.warning(f"branch guard base snapshot not in local object db "
                     f"{repo_key}:{branch} snapshot={snap[:12]}")
         return out
-    forward = _ancestor_relation(snap, local, repo_dir,
-                                 repo_key=repo_key, target=branch,
-                                 token=token)
+    forward = _ancestor_relation(snap, local, repo_dir)
     if forward is None:
         out.update(reason="cannot_verify", cannot_verify="ancestor_undetermined")
         return out
@@ -1381,6 +1456,18 @@ def check_target_base_snapshot(repo_key: str, head_branch: str,
     return out
 
 
+# ===================== Issue #3386/#6174：workflow scope 推送预检 =====================
+#
+# 背景：托管平台对「改动 .github/workflows/**」的 push 可能强制要求推送凭据具备
+# workflow 写能力，否则远端直接拒绝（裸拒绝无指引，Agent 只会反复试错）。等推送
+# 失败再暴露成本高，因此在 pre-push 阶段（真正传输之前）做一次本地能力判定：
+#   - 门禁平台由平台卡 workflows_write 决定（Issue #6174：不再有平台名字面量分支），
+#     且本次 diff 命中 .github/workflows/**；
+#   - 显式能力位 True → 放行；显式 False → 阻断并给修复指引；
+#   - scope 未知（无 X-OAuth-Scopes 头 / 探测失败）→ 默认 fail-open + 提示；
+#     但仓库显式声明 `requires_workflow_write` 时 fail-closed（未知按不具备处理）；
+#   - 仅当 scope 明确缺少 workflow 时阻断；
+#   - 阻断回执统一带 error_code=WORKFLOW_SCOPE_REQUIRED（与换券端点同一个码）。
 
 WORKFLOW_PREFIX = ".github/workflows/"
 
@@ -1628,7 +1715,7 @@ def preflight_push(repo_key: str, head_branch: str, token: str = "",
     )
     if verdict.get("allowed"):
         _snap = check_target_base_snapshot(
-            repo_key, head_branch, local_sha, worktree_dir, token=token)
+            repo_key, head_branch, local_sha, worktree_dir)
         if not _snap.get("allowed"):
             verdict = dict(_snap)
             verdict["remote_sha"] = remote_sha
@@ -3168,7 +3255,20 @@ def _hook_main(argv: list | None = None) -> int:
                     code=_snap.get("code") or ERR_CODE_VERIFICATION_FAILED,
                     reason=str(_snap.get("reason") or "base_snapshot_mismatch"))
                 return 1
+            # Issue #7120：交付分支必须以派发快照为基线，否则推送会覆盖分叉结果。
+            _snap = check_target_base_snapshot(
+                repo_key, pushed, local_sha, repo_dir)
+            if not _snap.get("allowed"):
+                _block(
+                    f"branch guard base snapshot mismatch {repo_key}:{pushed}: "
+                    f"reason={_snap.get('reason')} "
+                    f"snapshot={str(_snap.get('snapshot') or '')[:12]}",
+                    _snap.get("message") or "base snapshot mismatch",
+                    code=_snap.get("code") or ERR_CODE_VERIFICATION_FAILED)
+                return 1
             if _snap.get("reason") == "cannot_verify":
+                # 不可判定按 fail-open：只落结构化日志，不追加 stderr 结论行
+                # （#2890：每次 push 仅一条 [branch-guard] 用户可见结论）。
                 log.warning(f"branch guard base snapshot cannot verify "
                             f"{repo_key}:{pushed}: {_snap.get('cannot_verify')}")
             if verdict.get("refresh_expected"):

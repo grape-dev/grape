@@ -30,9 +30,6 @@ def _resolve_with_stage(monkeypatch, stage, owner, event_type="issue_comment"):
     monkeypatch.setattr(ep, "is_native_issue_ident", lambda value: False)
     monkeypatch.setattr(ss, "get_issue_stage_read",
                         lambda repo_key, issue_id: ({"stage": stage, "owner_agent": owner}, False))
-    monkeypatch.setattr(
-        "src.domains.runtime.pipeline.comment_semantic_routing.classify_comment",
-        lambda text, **kwargs: {})
     return ep._resolve_issue_stage_agent("gitcode:o/r", event_type, {}, "issue")
 
 

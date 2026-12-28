@@ -1864,6 +1864,7 @@ def _task_status_map(repo_keys: list[str], numbers: list[str] = None) -> dict:
     return out
 
 def _review_point_from_row(status, references, raw_record) -> dict:
+    """同源投影：status/references 取权威行，pass 快照补充轮次/head/evidence/时间/结果。"""
     _status = ((status or "") or "").strip()
     _in_place = _status == "pending_review"
     if not _in_place and _status != "processing":
@@ -1886,22 +1887,39 @@ def _review_point_from_row(status, references, raw_record) -> dict:
         })
     return _out
 
+
 def _review_point_readonly(repo_keys: list[str], number: str, issue_id=None) -> dict:
+    """Issue #4063：审核点只读投影（review_point.status / review_point.references）。
+
+    权威源 = `issue.status`（与 detail.task_status、status get.status 同一行）：
+    - 在位（status=pending_review）→ status="pending_review"，references 取在位快照；
+    - 非在位 → status=""、references=""（不把已流转审核点的历史参考当在位态暴露）。
+    仅读，不写、不触发状态迁移；下游技能据 status 即可幂等判断是否已在位。
+
+    Issue #7074：review-pass 落库的 pass 快照（轮次/head/evidence/时间/结果）同在
+    processing / pending_review 投影回读，status 取权威行（非在位恒为 processing，
+    不采信快照里的历史状态）；其余状态与无记录行维持原有空投影形状。
+
+    Issue #4024：调用方已知内部主键（issue.id）时传入 `issue_id`，改按该行读取，
+    与 detail.task_status / pipeline.review_status 的单一事实源保持一致——多平台别名行下
+    按 repo_key+number 聚合会取到顺序不定的行，导致同源投影契约破裂。
+    """
     from src.kernel.session_manager import db_lock
     placeholders = ",".join("?" * len(repo_keys))
     try:
         with db_lock:
             c = _rt_db.cursor()
             if issue_id not in (None, "", 0):
-                c.execute("SELECT status, review_points, review_refs FROM issue WHERE id=?", (issue_id,))
+                c.execute("SELECT status, review_refs, review_pass_record FROM issue WHERE id=?", (issue_id,))
             else:
                 c.execute(
-                    f"SELECT status, review_points, review_refs FROM issue "
+                    f"SELECT status, review_refs, review_pass_record FROM issue "
                     f"WHERE repo_key IN ({placeholders}) AND issue_number=?",
                     repo_keys + [number])
             row = c.fetchone()
     except Exception as e:
         log.warning(f"issues: load review_point failed: {e}")
+        # 存量库尚未补 review_pass_record 列时降级到原两列投影，不把整条 detail 读空。
         try:
             with db_lock:
                 c = _rt_db.cursor()
@@ -1919,14 +1937,7 @@ def _review_point_readonly(repo_keys: list[str], number: str, issue_id=None) -> 
             return {"status": "", "references": ""}
     if not row:
         return {"status": "", "references": ""}
-    _result = _review_point_from_row(row[0], row[1], row[2] if len(row) > 2 else "")
-    if _result["status"] or _result["references"]:
-        return _result
-    # Non-pending_review without review_pass_record: fall back to
-    # review_refs/review_points summary so登记质疑不丢失 (Issue #7223).
-    _refs = ((row[2] if len(row) > 2 and row[2] is not None else "") or "").strip()
-    _points = ((row[1] if row[1] is not None else "") or "").strip()
-    return {"status": "", "references": _refs or _points}
+    return _review_point_from_row(row[0], row[1], row[2] if len(row) > 2 else "")
 
 
 def _issue_stage_status_by_id(issue_id) -> tuple[str, str] | None:
@@ -2844,6 +2855,8 @@ def get_issue_status(issue_id: str,
                 )
             return c.fetchone()
 
+    # Issue #7074：存量库尚未补 review_pass_record 列时降级到原列投影（同
+    # _review_point_readonly），把整条 status 轮询读空比 detail 面更窄。
     _cols = ("id, status, repo_key, issue_number, title, completed_reason, completed_at, "
              "review_refs, stage")
     try:
@@ -2891,6 +2904,9 @@ def get_issue_status(issue_id: str,
     _status = (row[1] or "")
     _stage = (row[8] or "")
     from src.domains.runtime.vcs.api_client import _native_issue_number
+    # Issue #4063：status 是权威源；review_point.status 为同一行的派生只读投影，
+    # detail.task_status/review_point.status 与本接口在读位上恒等。
+    # 与 _review_point_readonly 同口径：归一空白后再判 pending_review（避免尾随空白误判）。
     _out = _issue_status_payload(
         issue_pk=row[0], status_text=issue_status_text(row[1]), repo_key=row[2],
         issue_number=_native_issue_number(row[3]), title=row[4],
@@ -3768,11 +3784,12 @@ def _issue_transition_refusal(current_status: str, reason: str, next_action: str
 
 def _terminal_resume_hint(current_status: str, card_id: int) -> dict:
     from src.domains.runtime.issues_center import issue_transition_targets
-    """终态（completed/cancelled）的 409 指引：落到 processing 的 reopen/resume。
+    """终态的 409 指引：completed 走 user-only reopen，cancelled 走会话级 reactivate。
 
-    reopen/resume 为 user_only 人工通道，均把终态拉回 processing；
-    ``allowed_transitions`` 在矩阵目标上并入 ``processing``，使 allowed 与
-    ``next_action`` 指向同一目标。命令需用户/维护者执行，会话 token 无权调用。
+    completed 的 reopen 为 user_only 人工通道；cancelled 自 Issue #7655 起可由
+    worker 会话 token（tk_）调用 ``issues reactivate`` 重新激活，故指引指向
+    reactivate（调用方无需人工改状态）。两者 ``allowed_transitions`` 都并入
+    ``processing``，使 allowed 与 ``next_action`` 指向同一落点。
     """
     allowed = list(issue_transition_targets(current_status))
     if "processing" not in allowed:
@@ -3782,9 +3799,9 @@ def _terminal_resume_hint(current_status: str, card_id: int) -> dict:
                        "（completed → processing，随后可再声明待澄清）")
         suggestion = "completed 终态可经 reopen 退回处理中，会话 token 无权调用"
     else:
-        next_action = (f"需用户/维护者执行：grape issues resume --issue_id {card_id}"
+        next_action = (f"grape issues reactivate --issue_id {card_id}"
                        "（cancelled → processing，随后可再声明待澄清）")
-        suggestion = "cancelled 终态可经 resume 恢复，会话 token 无权调用"
+        suggestion = "cancelled 终态可经 reactivate 重新激活，会话 token 可直接调用"
     return {
         "next_action": next_action,
         "suggestion": suggestion,
@@ -3812,7 +3829,8 @@ def _issue_transition_conflict(reason: str, current_status: str, card_id: int,
                                fallback_next: str, fallback_message: str,
                                fallback_suggestion: str) -> HTTPException:
     """不可迁移 reason → 409：终态/交付终态抑制共用指引，其余用调用方兜底文案。"""
-    from src.domains.runtime.issues_center import TERMINAL_DELIVERY_SUPPRESS_REASON
+    from src.domains.runtime.issues_center import (
+        ISSUE_CLOSED_SUPPRESS_REASON, TERMINAL_DELIVERY_SUPPRESS_REASON)
     allowed = None
     if reason == "terminal_status":
         hint = _terminal_resume_hint(current_status, card_id)
@@ -3824,6 +3842,12 @@ def _issue_transition_conflict(reason: str, current_status: str, card_id: int,
                    f"当前状态 {current_status or '未知'} 无需再激活")
         suggestion = "交付已完成，无回迁动作；后续处理请重开 Issue 后重新派发"
         allowed = []
+    elif reason == ISSUE_CLOSED_SUPPRESS_REASON:
+        next_action = "需先在 Issue 页面重新打开该 Issue；当前会话 token 无法重开"
+        message = ("Issue 在仓库侧已关闭（无 merged PR，非交付终态），状态回迁被抑制，"
+                   f"当前状态 {current_status or '未知'}")
+        suggestion = "请重新打开 Issue 后重试；已关闭 Issue 不会自动恢复流程"
+        allowed = []
     else:
         next_action, message, suggestion = fallback_next, fallback_message, fallback_suggestion
     return HTTPException(status_code=409, detail=_issue_transition_refusal(
@@ -3831,27 +3855,29 @@ def _issue_transition_conflict(reason: str, current_status: str, card_id: int,
 
 
 @router.post("/{issue_id}/reactivate", operation_id="issues_reactivate",
-             summary="Reactivate a waiting or failed issue (Agent)",
-             description="Issue #6905: worker session-only (tk_) Agent recovery for middle waiting states. Moves awaiting_input / pending_review / failed -> processing through the single transition implementation (stage falls back out of pending_review). Idempotent: active/processing return 200 ok:true changed:false reason=already_active. completed/cancelled are terminal and are refused with 409 ok:false reason=terminal_status; delivery-terminal issues (carrier PR merged + issue closed, including failed) are refused with 409 ok:false reason=terminal_delivery_suppressed because the resume is intentionally suppressed; any other unsupported current status returns reason=not_transitionable. Parameter/data failures never report success: missing repo/issue -> 400, unknown issue -> 404, internal error -> 500. Every 409 writes no state or audit, echoes current_status, lists allowed_transitions derived from the transition matrix (the terminal reopen/resume landing processing is included; empty when the resume is suppressed), and carries a reason-specific next_action that never points back at this endpoint. completed/cancelled next_action names reopen/resume as user/maintainer-only, which a session token cannot call. Repo scope of the worker session token (tk_) must match the issue.",
+             summary="Reactivate a waiting, failed or cancelled issue (Agent)",
+             description="Issue #6905/#7655: worker session-only (tk_) Agent recovery. Moves awaiting_input / pending_review / failed / cancelled -> processing through the single transition implementation, falling back stage out of pending_review/awaiting_input to the owner node and syncing task status. Issue #7655 makes a platform-compensation cancelled requirement reactivatable by this session-level entry: cancelled -> processing without an implicit re-dispatch (idempotent replay of the same a2a_event carries the re-run), so an agent can recover a cancelled issue and then declare awaiting-input. Idempotent: active/processing return 200 ok:true changed:false reason=already_active. completed is terminal and refused with 409 ok:false reason=terminal_status; delivery-terminal issues (carrier PR merged + issue closed, including cancelled/failed) are refused with 409 ok:false reason=terminal_delivery_suppressed because the resume is intentionally suppressed; a cancelled issue closed on VCS without a merged PR (non-delivery terminal) is refused with reason=issue_closed, matching the dispatch gate; any other unsupported current status returns reason=not_transitionable. Parameter/data failures never report success: missing repo/issue -> 400, unknown issue -> 404, internal error -> 500. Every 409 writes no state or audit, echoes current_status, lists allowed_transitions derived from the transition matrix (the terminal reopen/reactivate landing processing is included; empty when the resume is suppressed), and carries a reason-specific next_action that never points back at this endpoint. completed next_action names reopen as user/maintainer-only, which a session token cannot call. Repo scope of the worker session token (tk_) must match the issue.",
              responses={
                  200: {"description": "ok:true; changed:true on a real transition to processing, or changed:false reason=already_active when already active/processing."},
                  400: {"description": "missing repo scope/issue number, no transition attempted"},
                  403: {"description": "not a worker session token (tk_), or repo scope mismatch"},
                  404: {"description": "issue card does not exist"},
-                 409: {"description": "ok:false; reason=terminal_status|terminal_delivery_suppressed|not_transitionable; current_status echoes the real status; allowed_transitions is derived from the transition matrix, with processing included for the terminal reopen/resume landing (empty for delivery-terminal suppression); no side effects. next_action is reason-specific and never points back at this endpoint: completed->reopen, cancelled->resume (both user/maintainer-only), delivery-terminal->no reactivation needed.",},
+                 409: {"description": "ok:false; reason=terminal_status|terminal_delivery_suppressed|issue_closed|not_transitionable; current_status echoes the real status; allowed_transitions is derived from the transition matrix, with processing included for the terminal reopen/reactivate landing (empty for delivery-terminal/closed-issue suppression); no side effects. next_action is reason-specific and never points back at this endpoint: completed->reopen (user/maintainer-only), cancelled->delivery-terminal/closed-issue->no automatic reactivation needed (reopen the Issue first).",},
                  500: {"description": "internal transition error; no state written, ok is never true"},
              })
 @audited
 async def reactivate_issue_endpoint(issue_id: int,
                                     user: dict = Depends(get_current_user_or_api_key)):
-    """把中转/失败态回迁可处理态（Agent 显式回迁入口，Issue #6905）。
+    """把中转/失败/取消态回迁可处理态（Agent 显式回迁入口，Issue #6905/#7655）。
 
-    awaiting_input / pending_review / failed → processing；迁移复用
+    awaiting_input / pending_review / failed / cancelled → processing；迁移复用
     ``issues_center.reactivate_issue``（内部仍是 ``_resume_issue_rows`` 单源）。
-    终态 completed/cancelled 返回 409，不改状态、不写会话、不发卡。
+    cancelled 的交付终态（PR merged + Issue closed）与 completed 终态返回 409，
+    不改状态、不写会话、不发卡。
     """
     from src.domains.runtime.issues_center import (
-        reactivate_issue, TERMINAL_DELIVERY_SUPPRESS_REASON)
+        ISSUE_CLOSED_SUPPRESS_REASON, reactivate_issue,
+        TERMINAL_DELIVERY_SUPPRESS_REASON)
     from src.kernel.session_manager import db_lock as _dl
 
     if not is_worker_session(user):
@@ -3880,14 +3906,15 @@ async def reactivate_issue_endpoint(issue_id: int,
     current_status = result.get("status") or cur_status
     _raise_transition_reason_error(reason, "回迁")
     if reason in ("terminal_status", "not_transitionable",
-                  TERMINAL_DELIVERY_SUPPRESS_REASON):
+                  TERMINAL_DELIVERY_SUPPRESS_REASON,
+                  ISSUE_CLOSED_SUPPRESS_REASON):
         # 各不可回迁情形的兜底动作不同：终态（completed/cancelled）、交付终态抑制
-        # （PR merged + Issue closed）、来源态本就不支持。reactivate 即回迁通道，
-        # next_action 不得指向自身。
+        # （PR merged + Issue closed）、VCS closed 抑制、来源态本就不支持。reactivate
+        # 即回迁通道，next_action 不得指向自身。
         raise _issue_transition_conflict(
             reason, current_status, card_id, "",
             f"当前状态 {current_status or '未知'} 不在可回迁来源"
-            "（awaiting_input/pending_review/failed）内",
+            "（awaiting_input/pending_review/failed/cancelled）内",
             "该状态没有可用的回迁通道，请确认 Issue 当前状态后再处理")
     log.info(f"Issue reactivate: {repo_key}/#{issue_number} issue={card_id} "
              f"status={result.get('status')} changed={result.get('changed')} "
@@ -4365,7 +4392,7 @@ def get_issue_clarifications(issue_id: int, user: dict = Depends(require_no_sess
 
 @router.post("/{issue_id}/awaiting-input", operation_id="issues_awaiting-input",
              summary="Agent declares issue awaiting-input (待澄清)",
-             description="vod/issue agent (or any agent_type in the issue's bound scene nodes, Issue #655) explicitly declares this issue needs user input: atomically moves active/processing/pending_review -> awaiting-input, writes the clarification questions to the task conversation and sends a static Feishu card. Session-only (tk_), repo scope must match the issue. Colocated with issues clarify (user reply) / issues clarifications (history). Idempotent when already awaiting_input: 200 ok:true changed:false reason=already_awaiting_input. Non-transitionable states fail distinguishably with 409 ok:false: reason=terminal_status for completed/cancelled, reason=not_transitionable for other states (e.g. failed). The failing branch echoes current_status, lists allowed_transitions derived from the transition matrix (including the processing landing of the terminal reopen/resume channel), and gives a reason-specific next_action (failed->`grape issues reactivate`, completed->`grape issues reopen`, cancelled->`grape issues resume`) with no side effects (status unchanged, no conversation write, no card). reopen/resume are user/maintainer-only and cannot be called by a session token. Parameter/data failures never report success: missing repo/issue -> 400, unknown issue -> 404, internal error -> 500.",
+             description="vod/issue agent (or any agent_type in the issue's bound scene nodes, Issue #655) explicitly declares this issue needs user input: atomically moves active/processing/pending_review -> awaiting-input, writes the clarification questions to the task conversation and sends a static Feishu card. Session-only (tk_), repo scope must match the issue. Colocated with issues clarify (user reply) / issues clarifications (history). Idempotent when already awaiting_input: 200 ok:true changed:false reason=already_awaiting_input. Non-transitionable states fail distinguishably with 409 ok:false: reason=terminal_status for completed/cancelled, reason=not_transitionable for other states (e.g. failed). The failing branch echoes current_status, lists allowed_transitions derived from the transition matrix (including the processing landing of the terminal reopen/reactivate channel), and gives a reason-specific next_action (failed->`grape issues reactivate`, completed->`grape issues reopen`, cancelled->`grape issues reactivate`) with no side effects (status unchanged, no conversation write, no card). reopen is user/maintainer-only; reactivate is callable by the worker session token (tk_), so a cancelled issue can be recovered without human intervention. Parameter/data failures never report success: missing repo/issue -> 400, unknown issue -> 404, internal error -> 500.",
              responses={
                  200: {"description": "ok:true; changed:true status=awaiting_input on real transition, or changed:false reason=already_awaiting_input when idempotently already waiting."},
                  400: {"description": "missing repo scope/issue number, no transition attempted"},
@@ -4405,9 +4432,20 @@ async def issue_awaiting_input(issue_id: int, body: TaskAwaitingInputBody,
 
     questions = str(body.questions or "").strip()
     if not questions:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "questions 必填（本次需澄清的问题）"})
-    session_repo, session_agent = _require_worker_session_scope(
-        user, action_label="声明待澄清")
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "message": "questions 必填（本次需澄清的问题）",
+            "example": {"questions": ["问题1", "问题2"]},
+            "example_string": {"questions": "问题1；问题2"},
+        })
+    if not is_worker_session(user):
+        raise HTTPException(status_code=403, detail={"code": 403, "message": "仅会话 token（tk_）可调用（Agent 执行期声明待澄清）"})
+    session_repo = user.get("repo_key") or ""
+    session_agent = user.get("agent_type") or ""
+    if not session_repo:
+        raise HTTPException(status_code=403, detail={"code": 403, "message": "会话 token 缺少仓库作用域"})
+    if session_agent not in ("vod", "issue"):
+        raise HTTPException(status_code=403, detail={"code": 403, "message": f"agent_type={session_agent} 不在本接口范围（仅 vod/issue 可声明待澄清）"})
 
     with _dl:
         c = _rt_db.cursor()
@@ -5187,10 +5225,10 @@ async def issue_review_points(issue_id: int, body: _ReviewPointsBody,
 class _ReviewPassBody(BaseModel):
     target: str = "processing"
     evidence: str = ""
-    waiver: str = ""
-    round: int = 0
-    head_sha: str = ""
-    pr_number: int = 0
+    waiver: str = ""             # Issue #7074：显式 waiver 登记（evidence 缺省时的合法来源）
+    round: int = 0               # Issue #7074：审核轮次（缺省由最新事件推导）
+    head_sha: str = ""           # Issue #7074：被审 head（缺省由最新事件推导）
+    pr_number: int = 0           # Issue #1211（#1211 移植）：QA 审查的 PR 号（透传待合入通知；缺省自动扫描关联 open PR）
 
 class _ReviewRejectBody(BaseModel):
     target: str = "processing"
@@ -5210,6 +5248,7 @@ def _review_outcome(_out: str) -> tuple:
 
 
 def _review_noop_code(_out: str) -> str:
+    """Issue #7074：noop 三分语义码——已落库 / 已是目标态 / 态不允许。"""
     if not _out.startswith("noop"):
         return ""
     if _out == "noop:already_persisted":
@@ -6672,9 +6711,15 @@ def _issue_description_from_body(body: dict) -> str:
 
 
 @router.post("/{owner}/{repo}", operation_id="issues_create", summary="Create issue (unified entry)", description="Creates an Issue (unified external entry): creates the GitCode issue, records it and triggers the pipeline. Body: repo_key?, title, description?, body?, assignee?, priority?, issue_type?, scene_id?, scene_name?, is_subtask_mode?, attachments?, trigger_pipeline? (default true; false = create without triggering pipeline, stage=created; body is an equivalent alias of description). `priority` is an enterprise priority id (integer >= 1) and `issue_type` an enterprise type name (non-empty string); both are supported on GitCode enterprise spaces and rejected with 422 on providers without a native mapping. The created issue is read back; a requested field that did not persist returns 422 with the created issue number. Issue #6789: an optional `pr_intervention` object (pr_number/event_seq/action/target/acceptance) marks an intervention-created ticket: context completeness is enforced, and the same (PR, failed event) reuses the existing ticket instead of creating a duplicate.", openapi_extra=_issues_create_openapi_extra())
-@audited
 async def create_issue(owner: str, repo: str, body: dict = None,
                        user: dict = Depends(require_org_member)):
+    """创建 Issue（对外唯一创建入口）：建 GitCode Issue + 建档 + 触发 pipeline。
+
+    body: {repo_key?, title, description?, body?, assignee?, priority?, issue_type?,
+           scene_id?, scene_name?, is_subtask_mode?, attachments?, trigger_pipeline?}
+    `description` 与 `body` 等价，任一落库为 Issue 正文（同时给定时 description 优先）。
+    repo_key 可选（缺省按 {owner}/{repo} 拼）。返回 {ok, issue_number, task_id, created, ...}
+    """
     from src.domains.runtime.issues_center import TaskCreateBody, create_task_via_issue
     from src.api.org_context import validate_org_scene_entry
     from src.domains.runtime.vcs.issue_create_fields import (
@@ -6686,7 +6731,7 @@ async def create_issue(owner: str, repo: str, body: dict = None,
         from src.domains.mgmt.public import _resolve_repo_key as _resolve_rk
         _rk_in = _resolve_rk(f"{owner}/{repo}")
     _repo_key = _rk_in
-    check_repo_write_access(user, _repo_key, "repo.issue.create")
+    # Issue #7088：字段先归一/校验（含平台原生支持判定），非法值在写前 422。
     try:
         _priority, _issue_type = validate_issue_fields(
             _parse_repo_key(_repo_key)[0],
@@ -6798,6 +6843,13 @@ def _state_labels_from_issue(issue: dict) -> tuple[str, list]:
 
 
 def _issue_vcs_readback(owner: str, repo: str, number: str, user: dict) -> dict:
+    """Issue #4092/#7088：issues detail 顶层 state/labels/priority/issue_type 的 VCS 同源取值。
+
+    QA round-13 B1（Critical）修复：原实现 import git_repo_api 后调 `_gra._vcs_issue_lookup`
+    ——该符号在 git_repo_api 不存在（真实实现是本模块 :4078），AttributeError 被
+    `except Exception` 吞掉导致 state/labels 恒 ('', [])。改调本模块实现，并把异常
+    收窄到 VCS/网络层（降级空值语义保留，但不再掩盖编码错误）。
+    """
     try:
         _vcs = _vcs_issue_lookup(owner, repo, number, user)
         _vi = (_vcs or {}).get("issue") or {}
@@ -6807,6 +6859,7 @@ def _issue_vcs_readback(owner: str, repo: str, number: str, user: dict) -> dict:
                     "priority": _vi.get("priority"),
                     "issue_type": _vi.get("issue_type")}
     except (HTTPException, ConnectionError, TimeoutError):
+        # VCS/网络层失败 → 降级空值（Issue #4092 语义：读回增强不阻断 detail 主路径）
         log.warning(f"issues detail vcs readback: vcs lookup degraded {owner}/{repo}#{number}")
     return {"state": "", "labels": [], "priority": None, "issue_type": ""}
 
@@ -7040,6 +7093,10 @@ def get_issue_detail(owner: str, repo: str, number: str,
         if _found:
             _biz_stage = _by_id_stage or _biz_stage
             _biz_status = _by_id_status
+    # Issue #4092/#7088：顶层补 state/labels/priority/issue_type（与 git-repo issues get
+    # 同数据源、同口径原值）——消费方单次 issues detail 即可复核状态/标签/字段落地，
+    # 不必再补 git-repo issues get。VCS 通道不可用时降级空值，键恒存在。
+    # Issue #5361：提前取值，把 Issue 原生终态（closed/cancelled）喂给停滞/诊断判定。
     _vcs_readback = _issue_vcs_readback(owner, repo, num, user)
     _state, _labels = _vcs_readback["state"], _vcs_readback["labels"]
     enrich_pipeline_business_status(

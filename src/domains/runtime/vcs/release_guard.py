@@ -516,7 +516,8 @@ def _audit_cross_issue(*, session_key: str, task_issue: int, target_issue: int,
 def authorize_cross_issue(*, task_issue, target_issue, scope_ok=None, issue_exists=None,
                           session_key: str = "", repo_key: str = "",
                           operation: str = "write", cross_repo: dict | None = None,
-                          source_repo_key: str = "", target_repo_key: str = "") -> tuple[bool, str, str]:
+                          source_repo_key: str = "", target_repo_key: str = "",
+                          audit_sink: list | None = None) -> tuple[bool, str, str]:
     expected = _as_int(task_issue)
     if expected is None or expected <= 0:
         return True, "", ""
@@ -560,10 +561,13 @@ def authorize_cross_issue(*, task_issue, target_issue, scope_ok=None, issue_exis
             f"发布前一致性断言失败：{operation} 目标 Issue #{target} 在{_where}不存在，"
             f"跨单放行被拒绝（allow_cross_issue 只允许写入已存在的 Issue）"), REASON_TARGET
 
-    _audit_cross_issue(session_key=session_key, task_issue=expected, target_issue=target,
-                       operation=operation, repo_key=repo_key,
-                       source_repo_key=source_repo_key or (cross_repo or {}).get("source_repo_key", ""),
-                       target_repo_key=target_repo_key or (cross_repo or {}).get("target_repo_key", ""))
+    _recorded = _audit_cross_issue(
+        session_key=session_key, task_issue=expected, target_issue=target,
+        operation=operation, repo_key=repo_key,
+        source_repo_key=source_repo_key or (cross_repo or {}).get("source_repo_key", ""),
+        target_repo_key=target_repo_key or (cross_repo or {}).get("target_repo_key", ""))
+    if audit_sink is not None:
+        audit_sink.append({"target_issue": target, "recorded": bool(_recorded)})
     return True, "", ""
 
 

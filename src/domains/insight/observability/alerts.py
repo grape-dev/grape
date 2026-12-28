@@ -239,8 +239,6 @@ SEED_RULES: List[Dict[str, Any]] = [
         "name": "runtime_silent", "kind": "gap", "level": "user", "metric": "gap_runtime",
         "comparator": "gt", "threshold": 900, "window_sec": 0, "for_sec": 0,
         "severity": "warning", "seed_source": "GrapeGapRuntimeSilent",
-        "notify_channels": "feishu",
-        "escalate_json": '{"after_sec": 86400, "severity": "critical", "channels": "feishu"}',
         "description": "引擎/设备超过静默阈值没有心跳上报（可能是 worker 掉线或网络被挡）；"
                        "从未上报过的凭证不算缺失，超过 7 天没上报视为已退役不再报",
     },
@@ -526,21 +524,6 @@ def seed_rules() -> int:
                     n += 1
         except Exception as e:
             log.warning(f"obs seed rule completed_no_handoff migrate failed: {e}")
-        try:
-            c.execute("SELECT id, notify_channels, escalate_json FROM obs_alert_rules"
-                      " WHERE seed_source='GrapeGapRuntimeSilent'")
-            _seed = next((r for r in SEED_RULES if r["name"] == "runtime_silent"), {})
-            for _rid, _chans, _esc in c.fetchall():
-                _new_chans = (_chans or "").strip() or (_seed.get("notify_channels") or "")
-                _new_esc = (_esc or "").strip() or (_seed.get("escalate_json") or "")
-                if _new_chans != (_chans or "") or _new_esc != (_esc or ""):
-                    c.execute("UPDATE obs_alert_rules SET notify_channels=?, escalate_json=?"
-                              " WHERE id=?", (_new_chans, _new_esc, _rid))
-                    if c.rowcount:
-                        log.warning("obs alert rule runtime_silent notify/escalation backfilled")
-                        n += 1
-        except Exception as e:
-            log.warning(f"obs seed rule runtime_silent backfill failed: {e}")
         for r in SEED_RULES:
             try:
                 c.execute("SELECT id FROM obs_alert_rules WHERE name=?", (r["name"],))

@@ -2018,10 +2018,9 @@ def _record_bundle_archive_notice(repo_key: str, issue_num, agent_type: str,
             agent_type=agent_type or "", source="runtime",
             summary=(f"worktree archived: unpushed={int(unpushed_count or 0)} "
                      f"dirty={int(dirty_count or 0)} "
-                     f"untracked={int(untracked_count or 0)} path={path}"),
-            payload={"archive_path": path, "archive_dir": archive_dir,
-                     "artifact": artifact, "bundle_created": bool(bundle_created),
-                     "snapshot_id": os.path.basename(archive_dir),
+                     f"untracked={int(untracked_count or 0)} path={bundle_path}"),
+            payload={"archive_path": bundle_path, "artifact": "worktree.bundle",
+                     "snapshot_id": os.path.basename(os.path.dirname(bundle_path)),
                      "unpushed_count": int(unpushed_count or 0),
                      "dirty_count": int(dirty_count or 0),
                      "untracked_count": int(untracked_count or 0),
@@ -2286,12 +2285,8 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
         record["base_ref"] = _mref
         record["base_tip"] = _mtip
     record["archive_dir"] = archive_dir
+    # Issue #7091：归档目录基名是稳定快照标识，failure_info/恢复侧据此定位。
     record["snapshot_id"] = os.path.basename(archive_dir)
-    record["bundle_head_sha"] = head_sha
-    if bundle_meta.get("base"):
-        record["bundle_base_sha"] = bundle_meta["base"]
-    _dedupe_state = _worktree_dedupe_state(wt_dir, token=token)
-    record["state_digest"] = str((_dedupe_state or {}).get("digest") or "")
     manifest_path = os.path.join(archive_dir, MANIFEST_NAME)
     if not _atomic_json_write(manifest_path, record):
         res["ok"] = False
@@ -2316,7 +2311,7 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
         return res
 
     res.update({"archived": True, "archive_dir": archive_dir,
-                "bundle_path": record["bundle_path"], "record_path": record_path,
+                "bundle_path": bundle_path, "record_path": record_path,
                 "snapshot_id": record.get("snapshot_id", ""),
                 "record": record})
     report_archive_bytes(repo_key, issue_num,
@@ -2451,6 +2446,11 @@ def load_reset_record(repo_key: str, issue_num, agent_type: str) -> dict | None:
 
 def load_deferred_reset_record(repo_key: str, issue_num, agent_type: str,
                                pr_number="") -> dict:
+    """读取该工位的推迟重置记录；缺失/损坏返回空 dict。
+
+    Issue #6508：同 Issue 不同 PR 是不同工位，推迟记录文件名带 PR 维度，读取必须
+    用同一维度，否则 PR 工位读不到自己的推迟事实。
+    """
     try:
         with open(deferred_reset_record_path(repo_key, issue_num, agent_type,
                                              pr_number=pr_number),
@@ -2463,11 +2463,22 @@ def load_deferred_reset_record(repo_key: str, issue_num, agent_type: str,
 
 def latest_worktree_archive_evidence(repo_key: str, issue_num, agent_type: str,
                                      pr_number="", worktree: str = "") -> dict:
+    """重置/回收之后交付物可恢复位置的取证（Issue #7091）。
+
+    回答「交付物在哪」：仅当归档目录仍在磁盘上时才返回 ``archive_path``/
+    ``snapshot_id``（``_prune_archive_snapshots`` 与 sweeper 保留策略会删除旧快照，
+    返回已删除路径等于虚构可恢复位置）；推迟重置的工位给出 ``reset_deferred`` 并
+    按 PR 维度判定原树是否仍在；两处都无 → 返回空 dict（不虚构）。
+
+    ``pr_number`` 与调用方使用的工位维度一致：推迟记录与 worktree 目录均按 PR 隔离，
+    缺 PR 会把现存 PR 工位误判为不存在。``worktree`` 缺省时按同一维度推导。
+    """
     ev = {"worktree_preserved": False, "archive_path": "", "snapshot_id": "",
           "archived_at": "", "reset_reason": "", "reset_deferred": False}
     rec = load_reset_record(repo_key, issue_num, agent_type) or {}
     if rec:
         archive_dir = str(rec.get("archive_dir") or "")
+        # 只承认仍存在、且仍是一份快照目录的归档；被裁剪/清空的不算可恢复位置。
         if archive_dir and os.path.isdir(archive_dir):
             ev["archive_path"] = archive_dir
             ev["snapshot_id"] = str(rec.get("snapshot_id") or "")
@@ -2483,7 +2494,7 @@ def latest_worktree_archive_evidence(repo_key: str, issue_num, agent_type: str,
             from src.domains.runtime.engine.repogit import issue_dir_for
             worktree = issue_dir_for(repo_key, agent_type, issue_num,
                                      pr_number=pr_number)
-        except Exception:
+        except Exception:  # noqa: BLE001 - 推导失败按未知处理，不阻断取证
             worktree = ""
     if worktree and os.path.isdir(worktree):
         ev["worktree_preserved"] = True
