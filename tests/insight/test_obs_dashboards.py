@@ -435,7 +435,11 @@ def test_task_message_to_agui_events():
 
     evs = te._msg_to_events("t_x", {"seq": 10, "type": "step_start", "content": "Step 1 started"})
     assert len(evs) == 1 and evs[0].type == "STEP_STARTED"
-    assert "Step 1 started" in evs[0].step_name
+    assert evs[0].step_name == "10"
+    assert evs[0].metadata["display"] == "Step 1 started"
+    fin = te._msg_to_events("t_x", {"seq": 10, "type": "step_finish", "content": "done"})
+    assert len(fin) == 1 and fin[0].type == "STEP_FINISHED"
+    assert fin[0].step_name == evs[0].step_name
 
     evs = te._msg_to_events("t_x", {"seq": 11, "type": "text", "content": "hello"})
     types = [e.type for e in evs]
@@ -601,7 +605,8 @@ def test_generate_route_registered():
             p = getattr(sr, "path", "")
             if "generate" in p:
                 found.add(p)
-    assert found == {"/api/obs/dashboards/generate"}
+    assert found == {"/api/obs/dashboards/generate",
+                     "/api/obs/dashboards/generate/jobs/{job_id}"}
 
 
 def test_task_events_store_unavailable_returns_500(monkeypatch):
@@ -824,4 +829,344 @@ def test_list_dashboards_chunks_visible_repo_keys_and_dedupes(monkeypatch, mem_d
                      "repo-next-chunk", "repo-last"):
         assert expected in ids
     assert "repo-not-visible" not in ids
+
+
+def test_validate_grid_cols_invalid_type_or_value_is_layout_error(fake_scope):
+    for bad_grid in ({"cols": "abc"}, {"cols": 0}, {"cols": 3},
+                     {"cols": None}, {"cols": []}, {"cols": True}, [], "grid"):
+        lay = json.loads(json.dumps(VALID_LAYOUT))
+        lay["grid"] = bad_grid
+        with pytest.raises(ds.LayoutValidationError) as e:
+            _validate(lay)
+        assert "grid.cols" in e.value.reason
+
+
+def test_list_dashboards_repo_filter_case_insensitive(monkeypatch, mem_db):
+    from src.domains.insight.observability import dashboard_store as ds
+    monkeypatch.setattr(ds, "_visible_repo_keys", lambda u: {"gitcode:acme/web"})
+    mem_db.execute(
+        "INSERT INTO grape_t_obs_dashboard_layouts "
+        "(id, owner_user_id, repo_key, layout_json, schema_version, is_default, name, "
+        " created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?, '', '')",
+        ("repo-mixed", "other", "gitcode:Acme/Web", json.dumps(VALID_LAYOUT), 0, "r"))
+    mem_db.commit()
+    assert [d["id"] for d in ds.list_dashboards(
+        USER, repo_key="gitcode:ACME/WEB")] == ["repo-mixed"]
+    assert [d["id"] for d in ds.list_dashboards(
+        USER, repo_key="ACME/web")] == ["repo-mixed"]
+
+
+def test_update_dashboard_name_validation(fake_scope, mem_db):
+    created = ds.create_dashboard(USER, "原名", "", VALID_LAYOUT)
+    did = created["id"]
+    with pytest.raises(ds.LayoutValidationError) as e:
+        ds.update_dashboard(USER, did, "   ", VALID_LAYOUT)
+    assert "name is required" in e.value.reason
+    with pytest.raises(ds.LayoutValidationError) as e:
+        ds.update_dashboard(USER, did, "n" * (ds.MAX_TITLE_LEN + 1), VALID_LAYOUT)
+    assert "name too long" in e.value.reason
+    out = ds.update_dashboard(USER, did, None, VALID_LAYOUT)
+    assert out["name"] == "原名"
+
+
+def test_task_events_limits_unset_are_unbounded(monkeypatch):
+    from src.domains.insight.observability import task_events as te
+    from src.domains.runtime import public as runtime_public
+    for name in (te.FETCH_LIMIT_ENV, te.STEP_TEXT_MAX_ENV,
+                 te.TOOL_RAW_MAX_ENV, te.RAW_CONTENT_MAX_ENV):
+        monkeypatch.delenv(name, raising=False)
+    long_text = "x" * 9000
+    evs = te._msg_to_events("t", {"seq": 1, "type": "step_start", "content": long_text})
+    assert evs[0].step_name == "1"
+    assert evs[0].metadata["display"] == long_text
+    evs = te._msg_to_events("t", {"seq": 2, "type": "tool_use", "tool": "x",
+                                  "input_json": "not-json-" + long_text})
+    assert json.loads(evs[1].delta)["_raw"] == "not-json-" + long_text
+    evs = te._msg_to_events("t", {"seq": 3, "type": "reasoning", "content": long_text})
+    assert evs[0].event["content"] == long_text
+    captured = []
+    monkeypatch.setattr(runtime_public, "trace_task_steps",
+                        lambda tid, limit, after: captured.append((tid, limit, after)) or [])
+    te._task_messages_after("t", 0)
+    assert captured == [("t", None, 0)]
+
+
+def test_task_events_limits_env_configured(monkeypatch):
+    from src.domains.insight.observability import task_events as te
+    from src.domains.runtime import public as runtime_public
+    monkeypatch.setenv(te.FETCH_LIMIT_ENV, "2")
+    monkeypatch.setenv(te.STEP_TEXT_MAX_ENV, "3")
+    monkeypatch.setenv(te.TOOL_RAW_MAX_ENV, "4")
+    monkeypatch.setenv(te.RAW_CONTENT_MAX_ENV, "5")
+    captured = []
+    monkeypatch.setattr(runtime_public, "trace_task_steps",
+                        lambda tid, limit, after: captured.append(limit) or [])
+    te._task_messages_after("t", 0)
+    assert captured == [2]
+    evs = te._msg_to_events("t", {"seq": 1, "type": "step_start", "content": "abcdef"})
+    assert evs[0].step_name == "1"
+    assert evs[0].metadata["display"] == "abc"
+    evs = te._msg_to_events("t", {"seq": 2, "type": "tool_use", "tool": "x",
+                                  "input_json": "raw123456"})
+    assert json.loads(evs[1].delta)["_raw"] == "raw1"
+    evs = te._msg_to_events("t", {"seq": 3, "type": "error", "content": "abcdefgh"})
+    assert evs[0].event["content"] == "abcde"
+
+
+@pytest.mark.parametrize("name", [
+    "GRAPE_OBS_TASK_EVENTS_FETCH_LIMIT",
+    "GRAPE_OBS_TASK_EVENTS_STEP_TEXT_MAX_CHARS",
+    "GRAPE_OBS_TASK_EVENTS_TOOL_RAW_MAX_CHARS",
+    "GRAPE_OBS_TASK_EVENTS_RAW_CONTENT_MAX_CHARS",
+])
+def test_task_events_limit_env_invalid_rejected(monkeypatch, name):
+    from src.domains.insight.observability import task_events as te
+    for bad in ("0", "-1", "abc", "1.5"):
+        monkeypatch.setenv(name, bad)
+        with pytest.raises(te.TaskEventsConfigError):
+            te._optional_positive_int_env(name)
+    monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GRAPE_OBS_TASK_EVENTS_POLL_SECONDS", "0.5")
+    monkeypatch.setenv("GRAPE_OBS_TASK_EVENTS_IDLE_CLOSE_MINUTES", "1")
+    monkeypatch.setenv("GRAPE_OBS_TASK_EVENTS_MAX_STREAM_MINUTES", "1")
+    monkeypatch.setenv(name, "abc")
+    with pytest.raises(te.TaskEventsConfigError):
+        te.load_stream_config()
+
+
+def test_trace_task_steps_unbounded_queries(monkeypatch):
+    from src.domains.runtime import public as runtime_public
+    calls = []
+    monkeypatch.setattr(runtime_public, "read_all_any",
+                        lambda name, params=(): calls.append((name, params)) or [])
+    runtime_public.trace_task_steps("t1", None, 5)
+    runtime_public.trace_task_steps("t1", None)
+    assert calls == [
+        ("trace_task_messages_after_all", ("t1", 5)),
+        ("trace_task_messages_all", ("t1",)),
+    ]
+
+
+def test_task_messages_after_store_unavailable_raises(monkeypatch):
+    from src.domains.insight.observability import task_events as te
+    from src.domains.runtime import public as runtime_public
+
+    def boom(_task_id):
+        raise RuntimeError("trace store down")
+
+    monkeypatch.setattr(runtime_public, "trace_task_steps", boom)
+    with pytest.raises(te.TaskEventsStoreUnavailable):
+        te._task_messages_after("t1", 0)
+
+
+def test_task_events_stream_store_failure_no_run_finished(monkeypatch):
+    import asyncio
+    from src.domains.insight.observability import task_events as te
+    monkeypatch.setattr(te, "assert_task_visible", lambda user, task_id: {})
+    monkeypatch.setattr(te, "load_stream_config",
+                        lambda: te.StreamConfig(0.001, 1, 1))
+
+    def boom(*_a, **_kw):
+        raise te.TaskEventsStoreUnavailable("t1")
+
+    monkeypatch.setattr(te, "_task_messages_after", boom)
+
+    async def collect():
+        out = []
+        async for frame in te.stream_task_events(USER, "t1", ""):
+            out.append(frame)
+        return out
+
+    frames = asyncio.run(collect())
+    assert any("RUN_STARTED" in f for f in frames)
+    assert not any("RUN_FINISHED" in f for f in frames)
+
+
+def test_task_events_idle_running_task_keeps_waiting(monkeypatch):
+    import asyncio
+    from src.domains.insight.observability import task_events as te
+    monkeypatch.setattr(te, "assert_task_visible", lambda user, task_id: {})
+    monkeypatch.setattr(te, "load_stream_config",
+                        lambda: te.StreamConfig(0.01, 0.0001, 1))
+    message_calls = {"n": 0}
+    late_msg = {"seq": 1, "type": "text", "content": "late"}
+
+    def fake_messages(task_id, after_seq, limit=None):
+        message_calls["n"] += 1
+        if message_calls["n"] == 3:
+            return [late_msg]
+        return []
+
+    monkeypatch.setattr(te, "_task_messages_after", fake_messages)
+    row_calls = {"n": 0}
+
+    def fake_row(task_id):
+        row_calls["n"] += 1
+        return {"id": task_id, "status": "running" if row_calls["n"] <= 2 else "completed"}
+
+    monkeypatch.setattr(te, "_task_row", fake_row)
+
+    async def collect():
+        out = []
+        async for frame in te.stream_task_events(USER, "t1", ""):
+            out.append(frame)
+        return out
+
+    frames = asyncio.run(collect())
+    assert any("late" in f for f in frames)
+    assert any("RUN_FINISHED" in f for f in frames)
+
+
+def test_task_events_route_accepts_last_event_id_header_and_query(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from src.domains.insight.routes import dashboards as dash_routes
+    from src.domains.insight.observability import task_events as te
+    seen = []
+
+    async def fake_stream(user, task_id, last_event_id=""):
+        seen.append((task_id, last_event_id))
+        yield "data: ok\n\n"
+
+    monkeypatch.setattr(te, "assert_task_visible", lambda user, task_id: {})
+    monkeypatch.setattr(te, "ag_ui_available", lambda: True)
+    monkeypatch.setattr(te, "load_stream_config",
+                        lambda: te.StreamConfig(0.1, 1, 1))
+    monkeypatch.setattr(te, "stream_task_events", fake_stream)
+    app = FastAPI()
+    app.include_router(dash_routes.router)
+    app.dependency_overrides[dash_routes.require_org_member] = lambda: USER
+    client = TestClient(app)
+    r = client.get("/api/obs/tasks/t1/events", headers={"Last-Event-ID": "42"},
+                   params={"last_event_id": "7"})
+    assert r.status_code == 200
+    r = client.get("/api/obs/tasks/t1/events", params={"last_event_id": "7"})
+    assert r.status_code == 200
+    r = client.get("/api/obs/tasks/t1/events", headers={"Last-Event-ID": "9"})
+    assert r.status_code == 200
+    assert seen == [("t1", "42"), ("t1", "7"), ("t1", "9")]
+
+
+def test_update_and_create_route_name_and_grid_422(fake_scope, mem_db, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from src.domains.insight.routes import dashboards as dash_routes
+    monkeypatch.setattr(ds, "_visible_repo_keys", lambda u: {"gitcode:acme/web"})
+    monkeypatch.setattr(ds, "visible_repo_of",
+                        lambda user, rk: bool(rk) and "acme/web" in str(rk))
+    app = FastAPI()
+    app.include_router(dash_routes.router)
+    app.dependency_overrides[dash_routes.require_org_member] = lambda: USER
+    client = TestClient(app)
+    created = client.post("/api/obs/dashboards",
+                          json={"name": "ok", "repo_key": "", "layout": VALID_LAYOUT})
+    assert created.status_code == 200
+    did = created.json()["id"]
+    bad_grid = json.loads(json.dumps(VALID_LAYOUT))
+    bad_grid["grid"]["cols"] = "abc"
+    r = client.post("/api/obs/dashboards", json={"name": "g", "repo_key": "", "layout": bad_grid})
+    assert r.status_code == 422
+    r = client.put(f"/api/obs/dashboards/{did}",
+                   json={"name": "", "repo_key": "", "layout": VALID_LAYOUT})
+    assert r.status_code == 422
+    r = client.put(f"/api/obs/dashboards/{did}",
+                   json={"name": "n" * (ds.MAX_TITLE_LEN + 1), "repo_key": "",
+                         "layout": VALID_LAYOUT})
+    assert r.status_code == 422
+
+
+def _generate_route_client():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from src.domains.insight.routes import dashboards as dash_routes
+    from src.domains.insight.observability import dashboard_generate as gen
+    gen._JOBS.clear()
+    app = FastAPI()
+    app.include_router(dash_routes.router)
+    app.dependency_overrides[dash_routes.require_org_member] = lambda: USER
+    return TestClient(app)
+
+
+def test_generate_request_path_does_not_call_hermes_synchronously(
+        fake_scope, generate_env, monkeypatch):
+    import threading
+    import time
+    from src.domains.insight.observability import dashboard_generate as gen
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+    good = ('{"title": "质量看板", "components": ['
+            '{"id": "c1", "type": "line", "binding": {"metric": "task_success_rate", "range": "7d"},'
+            ' "layout": {"x": 0, "y": 0, "w": 6, "h": 8}}]}')
+
+    def fake_hermes(prompt):
+        calls.append(prompt)
+        started.set()
+        release.wait(3)
+        return good
+
+    monkeypatch.setattr(gen, "_hermes_generate", fake_hermes)
+    client = _generate_route_client()
+    t0 = time.monotonic()
+    resp = client.post("/api/obs/dashboards/generate", json={"request": "看成功率"})
+    elapsed = time.monotonic() - t0
+    assert resp.status_code == 202
+    body = resp.json()
+    assert body["job_id"] and body["status"] == "running"
+    assert body["route"]["path"].endswith(body["job_id"])
+    assert elapsed < 0.2
+    assert started.wait(2)
+    release.set()
+    polled = None
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        polled = client.get(f"/api/obs/dashboards/generate/jobs/{body['job_id']}")
+        if polled.status_code != 200 or polled.json().get("status") != "running":
+            break
+        time.sleep(0.01)
+    assert polled is not None and polled.status_code == 200
+    done = polled.json()
+    assert done["status"] == "done"
+    assert done["result"]["layout"]["components"][0]["binding"]["metric"] == "task_success_rate"
+    assert len(calls) == 1
+
+
+def test_generate_async_validation_error_polls_422(fake_scope, generate_env, monkeypatch):
+    import time
+    from src.domains.insight.observability import dashboard_generate as gen
+    bad = ('{"title": "x", "components": [{"id": "c1", "type": "line", '
+           '"binding": {"metric": "no_such", "range": "24h"}, '
+           '"layout": {"x": 0, "y": 0, "w": 6, "h": 8}}]}')
+    monkeypatch.setattr(gen, "_hermes_generate", lambda p: bad)
+    client = _generate_route_client()
+    resp = client.post("/api/obs/dashboards/generate", json={"request": "x"})
+    assert resp.status_code == 202
+    job_id = resp.json()["job_id"]
+    polled = None
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        polled = client.get(f"/api/obs/dashboards/generate/jobs/{job_id}")
+        if polled.status_code != 200:
+            break
+        if polled.json().get("status") != "running":
+            break
+        time.sleep(0.01)
+    assert polled is not None and polled.status_code == 422
+    assert "保存校验" in polled.text
+
+
+def test_generate_request_acceptance_errors_return_422_without_hermes(
+        fake_scope, generate_env, monkeypatch):
+    from src.domains.insight.observability import dashboard_generate as gen
+    calls = []
+    monkeypatch.setattr(gen, "_hermes_generate", lambda p: calls.append(p) or "{}")
+    client = _generate_route_client()
+    r = client.post("/api/obs/dashboards/generate", json={"request": "   "})
+    assert r.status_code == 422
+    monkeypatch.delenv(gen.GENERATE_TIMEOUT_ENV, raising=False)
+    r2 = client.post("/api/obs/dashboards/generate", json={"request": "x"})
+    assert r2.status_code == 422
+    assert calls == []
+    r3 = client.get("/api/obs/dashboards/generate/jobs/unknown")
+    assert r3.status_code == 404
 
