@@ -9,6 +9,8 @@ from src.domains.mgmt import public as _mgmt_pub
 user_db = _mgmt_pub
 
 from src.kernel.config import log
+from src.kernel.keyed_lock import KeyedLockRegistry
+from src.kernel.ttl_cache import BoundedTTLCache
 from src.api.auth_caps import TAKEOVER
 from src.kernel.auth_sdk.auth_token import is_takeover_session
 from src.api.auth_caps import is_worker_or_api_key, is_worker_session
@@ -60,9 +62,7 @@ def _pwd_change_required_403() -> HTTPException:
 
 _pending_active: set = set()
 
-_gitcode_refresh_locks: dict[int, threading.Lock] = {}
-
-_gitcode_refresh_locks_guard = threading.Lock()
+_gitcode_refresh_locks = KeyedLockRegistry()
 
 def mark_user_active(uid: str):
     _pending_active.add(uid)
@@ -103,13 +103,14 @@ def get_current_user(authorization: str = Header(None)) -> dict:
     return {"id": uid, "username": username, "token": token, "token_type": TOKEN_TYPE_USER,
             "login_provider": login_provider}
 
-_user_status_cache: dict[int, tuple[int, int, str, float]] = {}
+_USER_STATUS_CACHE_MAX_ENTRIES = 4096
+
+_user_status_cache = BoundedTTLCache(max_entries=_USER_STATUS_CACHE_MAX_ENTRIES, ttl=5.0)
 
 def get_user_status_cached(uid: str) -> tuple[int, int, str]:
     cached = _user_status_cache.get(uid)
-    now = time.time()
-    if cached and cached[3] > now:
-        return cached[0], cached[1], cached[2]
+    if cached is not None:
+        return cached
     from src.domains.mgmt.auth.grape_account_db import get_status_and_token_version
     info = get_status_and_token_version(uid)
     if info is not None:
@@ -118,7 +119,7 @@ def get_user_status_cached(uid: str) -> tuple[int, int, str]:
         db_ver = 0
         status = 0
         username = ""
-    _user_status_cache[uid] = (db_ver, status, username, now + 5)
+    _user_status_cache.set(uid, (db_ver, status, username))
     return db_ver, status, username
 
 def invalidate_user_cache(uid: str) -> None:
@@ -555,11 +556,8 @@ def get_user_token(username: str) -> str:
 def get_user_github_token(username: str) -> str:
     return _get_oauth_token_from_identity(username, "github")
 
-def _get_user_refresh_lock(user_id: str) -> threading.Lock:
-    with _gitcode_refresh_locks_guard:
-        if user_id not in _gitcode_refresh_locks:
-            _gitcode_refresh_locks[user_id] = threading.Lock()
-        return _gitcode_refresh_locks[user_id]
+def _user_refresh_lock(user_id: str):
+    return _gitcode_refresh_locks.hold(user_id)
 
 def try_refresh_gitcode_token(user_id: str) -> str | None:
     try:
@@ -567,8 +565,7 @@ def try_refresh_gitcode_token(user_id: str) -> str | None:
         _lock_name = f"oauth_refresh:{user_id}:gitcode"
         if acquire_lock(_lock_name, ttl=30):
             try:
-                lock = _get_user_refresh_lock(user_id)
-                with lock:
+                with _user_refresh_lock(user_id):
                     return user_db.refresh_gitcode_oauth_token(user_id)
             finally:
                 release_lock(_lock_name)
@@ -586,8 +583,7 @@ def try_refresh_gitcode_token(user_id: str) -> str | None:
             return None
     except Exception as e:
         log.warning(f"try_refresh_gitcode_token: distributed lock failed: {e}")
-        lock = _get_user_refresh_lock(user_id)
-        with lock:
+        with _user_refresh_lock(user_id):
             return user_db.refresh_gitcode_oauth_token(user_id)
 
 def _try_refresh_github_token(user_id: str) -> str | None:
@@ -1060,10 +1056,6 @@ def get_user_token_for_repo(repo_key: str, username: str, user_id: str = "") -> 
     from src.kernel.repo_key import parse_repo_key
     _provider = parse_repo_key(repo_key or "")[0]
     return get_user_token_for(username, user_id=user_id, provider=_provider)
-
-_gitcode_refresh_locks: dict[str, threading.Lock] = {}
-
-_user_status_cache: dict[str, tuple[int, int, str, float]] = {}
 
 _register_refresh_impl("gitcode", try_refresh_gitcode_token)
 
