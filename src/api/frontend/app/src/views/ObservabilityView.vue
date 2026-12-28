@@ -137,6 +137,89 @@
                 <div v-else :ref="(el) => setChartEl('chartToken', el)" class="obv-chart220"></div>
               </div>
             </div>
+            <div class="obv-sec">
+              <h2>{{ t('ov.issue_tokens') }}</h2>
+              <span class="obv-sec-sub">{{ t('ov.issue_tokens_sub', { n: ovIssueTokens.length }) }}</span>
+            </div>
+            <div class="cd obv-itwrap">
+              <div v-if="!ovIssueTokens.length" class="obv-empty">{{ t('no_data') }}</div>
+              <table v-else class="obv-evtable obv-ittable">
+                <thead>
+                  <tr>
+                    <th></th>
+                    <th>{{ t('ov.col_issue') }}</th>
+                    <th>{{ t('ov.col_repo') }}</th>
+                    <th>{{ t('ov.col_tasks') }}</th>
+                    <th>{{ t('ov.col_total') }}</th>
+                    <th>{{ t('ov.col_input') }}</th>
+                    <th>{{ t('ov.col_output') }}</th>
+                    <th>{{ t('ov.col_cache_read') }}</th>
+                    <th>{{ t('ov.col_cache_write') }}</th>
+                    <th>{{ t('ov.col_cost') }}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <template v-for="it in ovIssueTokens" :key="it.issue_id">
+                    <tr class="obv-itrow" @click="toggleOvIssue(it.issue_id)">
+                      <td class="ts t3">{{ ovIssueOpen.has(it.issue_id) ? '▾' : '▸' }}</td>
+                      <td>
+                        <a
+                          v-if="issueTokenUrl(it)"
+                          :href="issueTokenUrl(it)"
+                          target="_blank"
+                          class="obv-issue-link"
+                          @click.stop
+                          >{{ it.issue_id || '—' }} ↗</a
+                        >
+                        <b v-else>{{ it.issue_id || '—' }}</b>
+                        <span v-if="it.title" class="obv-issue-title">{{ it.title }}</span>
+                      </td>
+                      <td class="ts t3">{{ it.repo_key ? shortRepo(it.repo_key) : '—' }}</td>
+                      <td class="ts t2">{{ it.tasks != null ? it.tasks : '—' }}</td>
+                      <td class="ts t2">{{ tokNum(it.total) }}</td>
+                      <td class="ts t2">{{ tokNum(it.input) }}</td>
+                      <td class="ts t2">{{ tokNum(it.output) }}</td>
+                      <td class="ts t2">{{ tokNum(it.cache_read) }}</td>
+                      <td class="ts t2">{{ tokNum(it.cache_write) }}</td>
+                      <td class="ts t2">{{ fmtCost(it.cost_usd) }}</td>
+                    </tr>
+                    <tr v-if="ovIssueOpen.has(it.issue_id)" class="obv-itdetail">
+                      <td colspan="10">
+                        <table class="obv-evtable">
+                          <thead>
+                            <tr>
+                              <th>{{ t('ov.col_stage') }}</th>
+                              <th>{{ t('ov.col_tasks') }}</th>
+                              <th>{{ t('ov.col_total') }}</th>
+                              <th>{{ t('ov.col_input') }}</th>
+                              <th>{{ t('ov.col_output') }}</th>
+                              <th>{{ t('ov.col_cache_read') }}</th>
+                              <th>{{ t('ov.col_cache_write') }}</th>
+                              <th>{{ t('ov.col_cost') }}</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            <tr v-for="st in ovIssueStages(it.issue_id)" :key="st.stage">
+                              <td>{{ st.stage || '—' }}</td>
+                              <td class="ts t2">{{ st.tasks != null ? st.tasks : 0 }}</td>
+                              <td class="ts t2">{{ tokNum(st.total) }}</td>
+                              <td class="ts t2">{{ tokNum(st.input) }}</td>
+                              <td class="ts t2">{{ tokNum(st.output) }}</td>
+                              <td class="ts t2">{{ tokNum(st.cache_read) }}</td>
+                              <td class="ts t2">{{ tokNum(st.cache_write) }}</td>
+                              <td class="ts t2">{{ fmtCost(st.cost_usd) }}</td>
+                            </tr>
+                          </tbody>
+                        </table>
+                        <button class="bt bt-o bt-s obv-itopen" @click.stop="openIssueTasks(it)">
+                          {{ t('ov.open_tasks') }}
+                        </button>
+                      </td>
+                    </tr>
+                  </template>
+                </tbody>
+              </table>
+            </div>
           </template>
         </template>
 
@@ -2387,6 +2470,9 @@ const resData = ref(null)
 const tokEngines = ref({})
 const tokTasks = ref({})
 let tokColAt = 0
+const ovIssueTokens = ref([])
+const ovIssueStagesAll = ref([])
+const ovIssueOpen = reactive(new Set())
 // 任务列表
 const timelineLoading = ref(false)
 const timelineError = ref('')
@@ -3012,10 +3098,14 @@ function loadOverview() {
     API()
       .get('/obs/alerts?' + qs)
       .catch(() => null),
+    API()
+      .get('/obs/tokens/stages?' + qs)
+      .catch(() => null),
   ])
     .then(function (results) {
       if (G.window._currentView !== 'observability' || section.value !== 'overview') return
       const d = results[0]
+      setOvIssueTokens(results[2])
       ovLoading.value = false
       if (!d) {
         ovStaleAt.value = new Date().toLocaleTimeString('zh-CN')
@@ -3788,6 +3878,73 @@ function tokForEngine(id) {
 }
 function tokForTask(id) {
   return id ? tokNum(tokTasks.value[String(id)]) : '—'
+}
+function fmtCost(v) {
+  const n = Number(v || 0)
+  if (!isFinite(n) || n <= 0) return '—'
+  return '$' + (n >= 1 ? n.toFixed(2) : n.toFixed(4))
+}
+function setOvIssueTokens(d) {
+  const raw = d || {}
+  const stages = Array.isArray(raw.stages) ? raw.stages : []
+  let issues = Array.isArray(raw.issues) ? raw.issues : []
+  if (!issues.length && stages.length) {
+    const map = {}
+    stages.forEach(function (s) {
+      const id = String((s && s.issue_id) || '')
+      if (!id) return
+      let it = map[id]
+      if (!it) {
+        it = map[id] = {
+          issue_id: id,
+          repo_key: '',
+          title: '',
+          tasks: 0,
+          input: 0,
+          output: 0,
+          cache_read: 0,
+          cache_write: 0,
+          total: 0,
+          cost_usd: 0,
+        }
+      }
+      if (!it.repo_key && s.repo_key) it.repo_key = s.repo_key
+      it.tasks += Number(s.tasks || 0)
+      it.input += Number(s.input || 0)
+      it.output += Number(s.output || 0)
+      it.cache_read += Number(s.cache_read || 0)
+      it.cache_write += Number(s.cache_write || 0)
+      it.total += Number(s.total || 0)
+      it.cost_usd += Number(s.cost_usd || 0)
+    })
+    issues = Object.keys(map).map(function (k) {
+      return map[k]
+    })
+  }
+  ovIssueTokens.value = issues
+    .slice()
+    .sort(function (a, b) {
+      return Number(b.total || 0) - Number(a.total || 0)
+    })
+    .slice(0, 100)
+  ovIssueStagesAll.value = stages
+}
+function ovIssueStages(issueId) {
+  return ovIssueStagesAll.value.filter(function (s) {
+    return String((s && s.issue_id) || '') === String(issueId || '')
+  })
+}
+function issueTokenUrl(it) {
+  return vcsIssueUrl((it && it.repo_key) || repoFull(), (it && it.issue_id) || '')
+}
+function toggleOvIssue(issueId) {
+  if (ovIssueOpen.has(issueId)) ovIssueOpen.delete(issueId)
+  else ovIssueOpen.add(issueId)
+}
+function openIssueTasks(it) {
+  timelineSearch.value = String((it && it.issue_id) || '').replace(/^#/, '')
+  timelinePage.value = 0
+  switchSection('inspect')
 }
 // 资源曲线
 function loadResHistory() {
@@ -6510,6 +6667,26 @@ onBeforeUnmount(function () {
 .obv-tokcard {
   padding: 10px 14px;
   margin-bottom: 12px;
+}
+.obv-itwrap {
+  padding: 10px 14px;
+  margin-top: 8px;
+  overflow-x: auto;
+}
+.obv-itrow {
+  cursor: pointer;
+}
+.obv-it-title {
+  margin-left: 6px;
+  color: var(--t3);
+  font-size: 11px;
+}
+.obv-itdetail td {
+  padding: 8px 10px;
+  background: rgba(127, 127, 127, 0.04);
+}
+.obv-itopen {
+  margin-top: 8px;
 }
 .obv-tokhead {
   display: flex;
