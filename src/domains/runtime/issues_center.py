@@ -3439,14 +3439,9 @@ def maybe_notify_review_point_status(repo_key: str, issue_number, new_status: st
         # 不应吞掉新一次的真实状态变更（否则 pending_review↔processing 往返后
         # 第二次置位永远无卡）。事件桶单号机制覆盖 handoff_alert 的跨周期场景，
         # 普通状态通知走 replace 直发。
-        _uid = _resolve_notify_uid(repo_key, _num)
-        _conv_id = ""
-        try:
-            _targets = _resolve_issue_notify_targets(repo_key, _num)
-            _conv_id = str(_targets.get("conv_id") or "")
-            _uid = _uid or _targets.get("user_id") or 0
-        except Exception as _te:
-            log.warning(f"[im-notify] resolve conversation {repo_key}#{_num} failed: {_te}")
+        _targets = _resolve_issue_notify_targets(repo_key, _num)
+        _uid = _targets.get("user_id") or 0
+        _conv_id = str(_targets.get("conv_id") or "")
         if new_status == "pending_review":
             _text = (f"审核点：{text or '请审核确认交付结果'}")
             enqueue_user_notify(_uid, "pending_review",
