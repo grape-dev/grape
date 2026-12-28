@@ -815,12 +815,18 @@ $prevSmokeEAP = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
 $smokeOut = $null
 $smokeCodeExit = 1
+# Issue #8227: PowerShell 5.1 strips inner double quotes when a multi-line
+# here-string is passed via `-c` as a native argument; write the code to a
+# temp .py file and invoke it as a script path instead (PS 5.1 + 7.x safe).
+$smokeFile = Join-Path ([System.IO.Path]::GetTempPath()) ("grape-import-smoke-" + [guid]::NewGuid().ToString("N") + ".py")
 Push-Location $Dir
 try {
-    $smokeOut = & $VenvPy -c $smokeCode $Dir 2>&1
+    [System.IO.File]::WriteAllText($smokeFile, $smokeCode, (New-Object System.Text.UTF8Encoding($false)))
+    $smokeOut = & $VenvPy $smokeFile $Dir 2>&1
     $smokeCodeExit = $LASTEXITCODE
 } finally {
     $ErrorActionPreference = $prevSmokeEAP
+    Remove-Item -LiteralPath $smokeFile -Force -ErrorAction SilentlyContinue
     Pop-Location
 }
 if ($smokeCodeExit -ne 0) {

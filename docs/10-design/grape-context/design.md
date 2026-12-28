@@ -246,8 +246,8 @@ webhook / explicit enqueue
 Task runtimes consume context through ACI-C rather than from Git branch state.
 
 - Task startup does not write context files into the worktree or repository. The context engine never modifies `.git`, exclusion files, or workspace trees.
-- The prompt supplies a pointer with the repository scope and the context HTTP interface. The agent calls that interface when it needs context during execution.
-- The caller authenticates with the task's session token and calls the context HTTP interface. Each call carries the scope, a pinned version if known, and the specific ACI-C parameters (`unit_key`, `view`, query, budget, or navigation bounds).
+- The prompt supplies a pointer with the repository scope and the `grape context` CLI. The agent calls those commands when it needs context during execution.
+- The CLI authenticates with the task's session token and calls the context interface. Each call carries the scope, a pinned version if known, and the specific ACI-C parameters (`unit_key`, `view`, query, budget, or navigation bounds).
 - The first `Resolve` may record its version on the task for reproducibility. The task record does not store context bytes.
 - If the scope has no published version, the unit has not been generated, or the principal cannot read it, the read returns a uniform not-found result and the task continues without context; task startup does not block on generation.
 - Because the runtime reads from the platform rather than the branch, the same view does not depend on the worktree state of the task.
