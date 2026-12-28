@@ -3439,16 +3439,19 @@ def maybe_notify_review_point_status(repo_key: str, issue_number, new_status: st
         # 不应吞掉新一次的真实状态变更（否则 pending_review↔processing 往返后
         # 第二次置位永远无卡）。事件桶单号机制覆盖 handoff_alert 的跨周期场景，
         # 普通状态通知走 replace 直发。
+        _targets = _resolve_issue_notify_targets(repo_key, _num)
+        _uid = _targets.get("user_id") or 0
+        _conv_id = str(_targets.get("conv_id") or "")
         if new_status == "pending_review":
             _text = (f"审核点：{text or '请审核确认交付结果'}")
-            enqueue_user_notify(_resolve_notify_uid(repo_key, _num), "pending_review",
-                                _text, repo_key=repo_key, issue_number=_num, dedupe=False)
+            enqueue_user_notify(_uid, "pending_review",
+                                _text, repo_key=repo_key, issue_number=_num,
+                                conv_id=_conv_id, dedupe=False)
         else:
             _text = (f"Agent 需要你补充以下信息：\n\n{text or 'Agent 需要你补充信息。'}")
-            _uid = _resolve_notify_uid(repo_key, _num)
             _out = enqueue_user_notify_outcome(
                 _uid, NOTIFY_KIND_AWAITING, _text, repo_key=repo_key, issue_number=_num,
-                dedupe=False)
+                conv_id=_conv_id, dedupe=False)
             if _out.state is not NotifyOutcomeState.QUEUED:
                 # 降级事实挂到 Issue 时间线（runtime_blocked），等待卡据此显示「通知未送达」；
                 # 成功入队不记录。
