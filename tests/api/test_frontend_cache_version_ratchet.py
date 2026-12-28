@@ -21,7 +21,7 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '494',
+        'all-views.css': '495',
         'api.js': '47',
         'app.css': '27',
         'app.js': '401',
@@ -164,8 +164,8 @@ def test_register_and_forgot_agree():
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
 # 2026-12-24（rebase 到 dev 880a3605 并集）：dev 侧与 PR 侧各自改了 view 样式（双侧同号 453）→ 并集再抬一档 453→454，重算指纹。
-# 2026-12-28（dev-ch 与 origin/dev 并集）：两侧各抬一档（ours 492 / dev 493）→ 并集抬至 494，重算指纹。
-ALL_VIEWS = ('494', 'b249574ac1096063')
+# 2026-12-28（dev-ch 与 origin/dev #8218 并集）：双侧 all-views 同为 494 但源并集指纹不同，再抬一档 494→495，重算指纹。
+ALL_VIEWS = ('495', '578bbc9e1895cc89')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 
