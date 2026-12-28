@@ -691,10 +691,12 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
                 runtime_session_id=str(oc_session_id or ""), cwd=ws)
         except Exception as _sess_e:
             _sess_res = {"ok": False, "reason": "session_register_failed",
-                         "detail": str(_sess_e)[:200]}
+                         "detail": f"{type(_sess_e).__name__}: {_sess_e}"[:200]}
         if not (_sess_res or {}).get("ok"):
-            _sess_msg = (f"[engine_session_conflict] task {task_id} 会话启动被拒绝："
-                         f"{(_sess_res or {}).get('reason') or 'old_session_active'}")
+            _sess_reason = (_sess_res or {}).get("reason") or "old_session_active"
+            _sess_detail = str((_sess_res or {}).get("detail") or "")
+            _sess_msg = (f"[engine_session_conflict] task {task_id} 会话启动被拒绝：{_sess_reason}"
+                         + (f" ({_sess_detail})" if _sess_detail else ""))
             log.error(f"Exec agent: {_sess_msg}")
             try:
                 from src.domains.runtime.engine.service import fail_task as _fail_sess
