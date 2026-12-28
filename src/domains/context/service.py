@@ -540,9 +540,9 @@ class ContextService:
     def lease_seconds_default(self) -> float:
         try:
             import os
-            return max(1.0, float(os.environ.get("GRAPE_CONTEXT_LEASE_SECONDS", "60")))
+            return max(1.0, float(os.environ.get("GRAPE_CONTEXT_LEASE_SECONDS", "450")))
         except ValueError:
-            return 60.0
+            return 450.0
 
     def _retry_at(self, attempts: int) -> float:
         import os
@@ -629,7 +629,7 @@ class ContextService:
                 self.queue.delivery_fail(row["id"], str(exc), self._retry_at(attempts), max_attempts=max_attempts)
         return processed
 
-    def due_scan(self, limit: int = 16, lease_seconds: float = 60.0) -> int:
+    def due_scan(self, limit: int = 16, lease_seconds: float = 450.0) -> int:
         import time
         from src.kernel import context_metrics as metrics
 
