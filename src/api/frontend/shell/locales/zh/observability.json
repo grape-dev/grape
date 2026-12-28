@@ -724,20 +724,22 @@
       "name": "流水线",
       "today_assigned": "今日分配",
       "open_issues": "累计issue未闭环",
-      "open_ge2d": "其中≥2天",
-      "open_ge7d": "其中≥7天",
+      "open_ge2d": "其中≥{{d}}天",
+      "open_ge7d": "其中≥{{d}}天",
       "in_flight_pr": "在途PR",
       "today_closed": "今日闭环",
-      "close_garbage": "月度闭环率 / 垃圾率",
+      "close_garbage": "闭环率 / 垃圾率",
       "today_pr": "今日处理PR",
       "today_reviews": "今日审查次数",
       "success_failed": "成功·失败",
       "success_rate": "成功率"
     },
-    "note": {
-      "delivery": "今日为本地自然日 0:00 至当前；在途 PR 按需求单去重；月度指标统计近 30 天新建的需求单。",
-      "non_delivery": "今日为本地自然日 0:00 至当前；按今日分配降序排列，含合计行，需求池为空的流水线折叠到表尾。",
-      "review": "数据来自平台事件；执行事件计审查次数，触发事件不计；取消不计失败；无合计行。"
+    "failed_stage": {
+      "default": "刷新失败",
+      "scenes": "场景加载失败",
+      "review": "审查统计失败",
+      "vcs": "代码托管平台数据获取失败",
+      "aggregate": "聚合统计失败"
     }
   }
 }

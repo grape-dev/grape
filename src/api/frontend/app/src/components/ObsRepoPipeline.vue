@@ -4,6 +4,8 @@
       <span class="rp-title">{{ t('title') }}</span>
       <span v-if="data && data.snapshot_at" class="ts t3">{{ t('snapshot_at') }}{{ fmt(data.snapshot_at) }}</span>
       <span v-if="data && data.stale" class="rp-stale">{{ t('stale') }}</span>
+      <span v-if="data && data.error_stage" class="rp-failed">{{ failedStageLabel(data.error_stage) }}</span>
+      <span v-if="data && data.error_message" class="rp-failed-msg">{{ data.error_message }}</span>
       <span v-if="data && data.refreshing" class="ts t3">{{ t('refreshing') }}</span>
       <button class="bt bt-o bt-s rp-refresh" @click="load(true)">{{ t('refresh') }}</button>
     </div>
@@ -27,8 +29,8 @@
                     <th>{{ t('col.name') }}</th>
                     <th>{{ t('col.today_assigned') }}</th>
                     <th>{{ t('col.open_issues') }}</th>
-                    <th>{{ t('col.open_ge2d') }}</th>
-                    <th>{{ t('col.open_ge7d') }}</th>
+                    <th v-if="hasGe2">{{ t('col.open_ge2d', { d: thresholds.open_ge2d_days }) }}</th>
+                    <th v-if="hasGe7">{{ t('col.open_ge7d', { d: thresholds.open_ge7d_days }) }}</th>
                     <th>{{ t('col.in_flight_pr') }}</th>
                     <th>{{ t('col.today_closed') }}</th>
                     <th>{{ t('col.close_garbage') }}</th>
@@ -39,8 +41,8 @@
                     <td>{{ r.name }}</td>
                     <td>{{ r.today_assigned }}</td>
                     <td>{{ r.open_issues }}</td>
-                    <td :class="r.open_ge2d > 0 ? 'rp-orange' : ''">{{ r.open_ge2d }}</td>
-                    <td :class="r.open_ge7d > 0 ? 'rp-red' : ''">{{ r.open_ge7d }}</td>
+                    <td v-if="hasGe2" :class="r.open_ge2d > 0 ? 'rp-orange' : ''">{{ num(r.open_ge2d) }}</td>
+                    <td v-if="hasGe7" :class="r.open_ge7d > 0 ? 'rp-red' : ''">{{ num(r.open_ge7d) }}</td>
                     <td>{{ r.in_flight_pr }}</td>
                     <td>{{ r.today_closed }}</td>
                     <td>
@@ -49,14 +51,14 @@
                     </td>
                   </tr>
                   <tr v-if="!deliveryMain.length" class="rp-emptyrow">
-                    <td colspan="8">{{ t('empty_rows') }}</td>
+                    <td :colspan="deliveryColspan">{{ t('empty_rows') }}</td>
                   </tr>
                   <tr v-if="deliveryTotal" class="rp-totalrow">
                     <td>{{ t('total') }}</td>
                     <td>{{ deliveryTotal.today_assigned }}</td>
                     <td>{{ deliveryTotal.open_issues }}</td>
-                    <td>{{ deliveryTotal.open_ge2d }}</td>
-                    <td>{{ deliveryTotal.open_ge7d }}</td>
+                    <td v-if="hasGe2">{{ num(deliveryTotal.open_ge2d) }}</td>
+                    <td v-if="hasGe7">{{ num(deliveryTotal.open_ge7d) }}</td>
                     <td>{{ deliveryTotal.in_flight_pr }}</td>
                     <td>{{ deliveryTotal.today_closed }}</td>
                     <td>
@@ -69,8 +71,8 @@
                       <td>{{ r.name }}</td>
                       <td>{{ r.today_assigned }}</td>
                       <td>{{ r.open_issues }}</td>
-                      <td>{{ r.open_ge2d }}</td>
-                      <td>{{ r.open_ge7d }}</td>
+                      <td v-if="hasGe2">{{ num(r.open_ge2d) }}</td>
+                      <td v-if="hasGe7">{{ num(r.open_ge7d) }}</td>
                       <td>{{ r.in_flight_pr }}</td>
                       <td>{{ r.today_closed }}</td>
                       <td>
@@ -86,7 +88,6 @@
               {{ deliveryEmptyOpen ? t('fold_empty_hide', { n: deliveryEmpty.length }) : t('fold_empty_show', { n: deliveryEmpty.length }) }}
             </div>
           </template>
-          <div class="rp-note">{{ t('note.delivery') }}</div>
         </div>
 
         <div class="rp-tablebox">
@@ -105,8 +106,8 @@
                       <th>{{ t('col.name') }}</th>
                       <th>{{ t('col.today_assigned') }}</th>
                       <th>{{ t('col.open_issues') }}</th>
-                      <th>{{ t('col.open_ge2d') }}</th>
-                      <th>{{ t('col.open_ge7d') }}</th>
+                      <th v-if="hasGe2">{{ t('col.open_ge2d', { d: thresholds.open_ge2d_days }) }}</th>
+                      <th v-if="hasGe7">{{ t('col.open_ge7d', { d: thresholds.open_ge7d_days }) }}</th>
                       <th>{{ t('col.today_closed') }}</th>
                     </tr>
                   </thead>
@@ -115,19 +116,19 @@
                       <td>{{ r.name }}</td>
                       <td>{{ r.today_assigned }}</td>
                       <td>{{ r.open_issues }}</td>
-                      <td :class="r.open_ge2d > 0 ? 'rp-orange' : ''">{{ r.open_ge2d }}</td>
-                      <td :class="r.open_ge7d > 0 ? 'rp-red' : ''">{{ r.open_ge7d }}</td>
+                      <td v-if="hasGe2" :class="r.open_ge2d > 0 ? 'rp-orange' : ''">{{ num(r.open_ge2d) }}</td>
+                      <td v-if="hasGe7" :class="r.open_ge7d > 0 ? 'rp-red' : ''">{{ num(r.open_ge7d) }}</td>
                       <td>{{ r.today_closed }}</td>
                     </tr>
                     <tr v-if="!nonDeliveryMain.length" class="rp-emptyrow">
-                      <td colspan="6">{{ t('empty_rows') }}</td>
+                      <td :colspan="nonDeliveryColspan">{{ t('empty_rows') }}</td>
                     </tr>
                     <tr v-if="nonDeliveryTotal" class="rp-totalrow">
                       <td>{{ t('total') }}</td>
                       <td>{{ nonDeliveryTotal.today_assigned }}</td>
                       <td>{{ nonDeliveryTotal.open_issues }}</td>
-                      <td>{{ nonDeliveryTotal.open_ge2d }}</td>
-                      <td>{{ nonDeliveryTotal.open_ge7d }}</td>
+                      <td v-if="hasGe2">{{ num(nonDeliveryTotal.open_ge2d) }}</td>
+                      <td v-if="hasGe7">{{ num(nonDeliveryTotal.open_ge7d) }}</td>
                       <td>{{ nonDeliveryTotal.today_closed }}</td>
                     </tr>
                     <template v-if="nonDeliveryEmpty.length && nonDeliveryEmptyOpen">
@@ -135,8 +136,8 @@
                         <td>{{ r.name }}</td>
                         <td>{{ r.today_assigned }}</td>
                         <td>{{ r.open_issues }}</td>
-                        <td>{{ r.open_ge2d }}</td>
-                        <td>{{ r.open_ge7d }}</td>
+                        <td v-if="hasGe2">{{ num(r.open_ge2d) }}</td>
+                        <td v-if="hasGe7">{{ num(r.open_ge7d) }}</td>
                         <td>{{ r.today_closed }}</td>
                       </tr>
                     </template>
@@ -147,7 +148,6 @@
                 {{ nonDeliveryEmptyOpen ? t('fold_empty_hide', { n: nonDeliveryEmpty.length }) : t('fold_empty_show', { n: nonDeliveryEmpty.length }) }}
               </div>
             </template>
-            <div class="rp-note">{{ t('note.non_delivery') }}</div>
           </template>
         </div>
 
@@ -186,7 +186,6 @@
                 </table>
               </div>
             </template>
-            <div class="rp-note">{{ t('note.review') }}</div>
           </template>
         </div>
       </template>
@@ -275,6 +274,21 @@ function load(force) {
 }
 
 const tables = computed(() => (data.value && data.value.tables) || {})
+const thresholds = computed(() => (data.value && data.value.thresholds) || {})
+const hasGe2 = computed(() => thresholds.value.open_ge2d_days !== null && thresholds.value.open_ge2d_days !== undefined)
+const hasGe7 = computed(() => thresholds.value.open_ge7d_days !== null && thresholds.value.open_ge7d_days !== undefined)
+const deliveryColspan = computed(() => 6 + (hasGe2.value ? 1 : 0) + (hasGe7.value ? 1 : 0))
+const nonDeliveryColspan = computed(() => 4 + (hasGe2.value ? 1 : 0) + (hasGe7.value ? 1 : 0))
+
+function failedStageLabel(stage) {
+  const v = G.I18N.t('observability.rp.failed_stage.' + stage)
+  return v && v !== 'observability.rp.failed_stage.' + stage ? v : t('failed_stage.default')
+}
+
+function num(v) {
+  return v === null || v === undefined ? '—' : v
+}
+
 const deliveryTable = computed(() => tables.value.delivery || { rows: [], total: null })
 const nonDeliveryTable = computed(() => tables.value.non_delivery || { rows: [], total: null })
 const reviewTable = computed(() => tables.value.review || { rows: [], total: null })
@@ -374,6 +388,14 @@ onBeforeUnmount(() => {
   color: var(--o);
   font-size: 11px;
 }
+.rp-failed {
+  color: var(--r);
+  font-size: 11px;
+}
+.rp-failed-msg {
+  color: var(--r);
+  font-size: 11px;
+}
 .rp-msg {
   padding: 14px 4px;
 }
@@ -441,11 +463,6 @@ onBeforeUnmount(() => {
   font-size: 11px;
   color: var(--t3);
   cursor: pointer;
-}
-.rp-note {
-  margin-top: 6px;
-  font-size: 11px;
-  color: var(--t3);
 }
 .rp-red {
   color: var(--r);

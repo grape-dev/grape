@@ -724,20 +724,22 @@
       "name": "Pipeline",
       "today_assigned": "Assigned today",
       "open_issues": "Open issues",
-      "open_ge2d": "≥2 days",
-      "open_ge7d": "≥7 days",
+      "open_ge2d": "≥{{d}} days",
+      "open_ge7d": "≥{{d}} days",
       "in_flight_pr": "In-flight PRs",
       "today_closed": "Closed today",
-      "close_garbage": "Monthly close / junk rate",
+      "close_garbage": "Close / junk rate",
       "today_pr": "PRs handled today",
       "today_reviews": "Reviews today",
       "success_failed": "Success · failed",
       "success_rate": "Success rate"
     },
-    "note": {
-      "delivery": "Today is the local calendar day from 00:00 to now; in-flight PRs are deduplicated by issue; monthly metrics cover issues created in the last 30 days.",
-      "non_delivery": "Today is the local calendar day from 00:00 to now; sorted by assigned today with a total row; empty-pool pipelines are folded to the table tail.",
-      "review": "Data comes from platform events; execution events count as reviews, trigger events are excluded; cancelled is not a failure; no total row."
+    "failed_stage": {
+      "default": "Refresh failed",
+      "scenes": "Scene load failed",
+      "review": "Review stats failed",
+      "vcs": "Repository data fetch failed",
+      "aggregate": "Aggregate stats failed"
     }
   }
 }
