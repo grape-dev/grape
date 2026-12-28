@@ -7925,6 +7925,57 @@ register_migration(
 )
 
 
+def _fn_managed_repos_agent_identity_column() -> None:
+    """Issue #8312：managed_repos.agent_identity（bot / owner_fallback 显式标记）。"""
+    from src.kernel.session_manager import db as _db
+
+    conn = _migration_conn("mgmt", default=_db)
+    c = conn.cursor()
+    _ensure_column(c, "managed_repos", "agent_identity",
+                   "TEXT DEFAULT ''", allow_copy=True, strict=True)
+    conn.commit()
+
+
+register_migration(
+    version="202612280002",
+    name="managed-repos-agent-identity-column",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_managed_repos_agent_identity_column,
+)
+
+
+def _fn_platform_agent_credential_mode_columns() -> None:
+    """Issue #8312：平台卡拆分 webhook 密钥形态与 Agent 凭据身份形态。"""
+    from src.kernel.session_manager import db as _db
+
+    cols = ("webhook_secret_mode", "agent_credential_mode")
+    conn = _migration_conn("mgmt", default=_db)
+    c = conn.cursor()
+    for col in cols:
+        _ensure_column(c, "grape_t_repo_platforms", col,
+                       "TEXT NOT NULL DEFAULT ''", allow_copy=True,
+                       strict=True, force=True)
+    _random_secret_providers = ("gitcode", "gitlab")
+    for _p in _random_secret_providers:
+        c.execute("UPDATE grape_t_repo_platforms SET webhook_secret_mode='random_secret' "
+                  "WHERE provider=? AND COALESCE(webhook_secret_mode,'')=''", (_p,))
+    c.execute("UPDATE grape_t_repo_platforms SET webhook_secret_mode='token_compare' "
+              "WHERE COALESCE(webhook_secret_mode,'')=''")
+    c.execute("UPDATE grape_t_repo_platforms SET agent_credential_mode='bot_required' "
+              "WHERE COALESCE(agent_credential_mode,'')=''")
+    conn.commit()
+
+
+register_migration(
+    version="202612290003",
+    name="platform-agent-credential-mode-columns",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_platform_agent_credential_mode_columns,
+)
+
+
 def _fn_seed_platform_bot_from_meta() -> None:
     import json as _json
 

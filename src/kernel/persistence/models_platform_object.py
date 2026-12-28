@@ -59,6 +59,8 @@ class RepoPlatformModel(Base):
     event_header = Column("event_header", Text, default="")
     webhook_verify = Column("webhook_verify", Text, default="")
     webhook_dialect = Column("webhook_dialect", Text, default="")
+    webhook_secret_mode = Column("webhook_secret_mode", Text, default="")
+    agent_credential_mode = Column("agent_credential_mode", Text, default="")
     pr_head_filter = Column("pr_head_filter", Text, default="")
     clone_auth = Column("clone_auth", Text, default="")
     issue_write_form = Column("issue_write_form", Text, default="")

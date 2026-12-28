@@ -18,6 +18,30 @@ _MAX_LIST_PAGES_WARN = (
     "vcs list pagination hit the {pages}-page cap ({rows} rows): result truncated, "
     "raise the cap or add search-based paging if this account really has more")
 
+def _owner_fallback_allowed(provider_name: str) -> bool:
+    try:
+        from src.kernel.token_resolver import agent_credential_requires_bot
+        return not agent_credential_requires_bot(provider_name)
+    except Exception:
+        return False
+
+
+def _audit_owner_identity_fallback(repo_key: str, provider_name: str, owner: str) -> None:
+    import logging as _logging
+    _logging.getLogger("base").warning(
+        "owner_identity_fallback repo=%s provider=%s owner=%s "
+        "credential_level=user agent_identity=owner",
+        repo_key, provider_name, owner)
+    try:
+        from src.domains.mgmt.auth.audit import log_audit
+        log_audit("repo_agent_identity_fallback", detail={
+            "repo_key": repo_key, "provider": provider_name, "owner": owner,
+            "credential_level": "user", "agent_identity": "owner",
+            "reason": "owner_identity_token_fallback"})
+    except Exception:
+        pass
+
+
 class TokenCapability(ABC):
 
     @property
@@ -32,6 +56,10 @@ class TokenCapability(ABC):
     @abstractmethod
     def get_user_login(self, token: str) -> str:
         pass
+
+    def agent_credential_mode(self) -> str:
+        """Agent 凭据身份形态（bot_required/owner_allowed）。"""
+        return "bot_required"
 
     def token_expiry(self, token: str) -> dict:
         return {}
@@ -159,6 +187,9 @@ class GenericVcsProvider(VCSProvider):
     def provider_name(self) -> str:
         return self._card.provider
 
+    def agent_credential_mode(self) -> str:
+        return str(getattr(self._card, "agent_credential_mode", "") or "bot_required")
+
     def _http_with_headers(self, method: str, path: str, token: str,
                            data: dict | None = None, form: bool = False,
                            ) -> "tuple[dict, dict]":
@@ -235,13 +266,18 @@ class GenericVcsProvider(VCSProvider):
             return token
         if not getattr(self._card, "owner_identity_token_fallback", False):
             return ""
+        if not _owner_fallback_allowed(self.provider_name):
+            return ""
         try:
             from src.kernel.repo_key import to_repo_key, parse_repo_key
             _rk = to_repo_key(repo_key, provider=self.provider_name)
             if not _rk:
                 return ""
             _p, owner, _name = parse_repo_key(_rk)
-            return self.fetch_owner_identity_token(owner)
+            _tok = self.fetch_owner_identity_token(owner)
+            if _tok:
+                _audit_owner_identity_fallback(repo_key, self.provider_name, owner)
+            return _tok
         except Exception as e:
             log.warning(f"resolve_repo_token fallback failed (provider={self.provider_name}, "
                         f"repo_key={repo_key}): {e}")

@@ -269,16 +269,26 @@ def compose_fallback_comment(expected_sha: str, actual_sha: str, *,
     return "\n".join(lines)
 
 
-def _resolve_bot_token(repo_key: str, token: str) -> str:
-    tok = (token or "").strip()
-    if tok:
-        return tok
+def _global_bot_identity_required(repo_key: str) -> bool:
+    try:
+        from src.kernel.token_resolver import global_bot_identity_required
+        return bool(global_bot_identity_required(repo_key))
+    except Exception:
+        return True
+
+
+def _resolve_bot_token(repo_key: str, token: str = "") -> str:
     try:
         from src.kernel.token_service import get_bot_identity_token
-        return (get_bot_identity_token(repo_key) or "").strip()
-    except Exception as e:
+        _bot = (get_bot_identity_token(repo_key) or "").strip()
+    except Exception as e:  # noqa: BLE001 - 解析失败按无 token 处理
         log.warning(f"review anchor: resolve bot identity token failed repo={repo_key}: {e}")
+        _bot = ""
+    if _bot:
+        return _bot
+    if _global_bot_identity_required(repo_key):
         return ""
+    return (token or "").strip()
 
 
 def post_fallback_pr_comment(repo_key: str, repository: str, pr_number,
@@ -292,6 +302,15 @@ def post_fallback_pr_comment(repo_key: str, repository: str, pr_number,
     if not bot_token:
         log.warning(f"review anchor: fallback comment skipped (no bot token) "
                     f"repo={repo_key} pr=#{pr_number}")
+        try:
+            from src.domains.mgmt.auth.audit import log_audit
+            log_audit("repo_comment_owner_fallback", detail={
+                "repo_key": repo_key, "number": str(pr_number),
+                "agent_type": agent_type or "",
+                "reason": "bot_identity_missing",
+                "agent_identity": "blocked"})
+        except Exception:
+            pass
         return False
     body = compose_fallback_comment(expected_sha, actual_sha,
                                     pr_number=pr_number, reason=reason,

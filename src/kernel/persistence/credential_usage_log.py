@@ -58,7 +58,13 @@ def log_usage(credential_id: str, user_id: "str | int",
               credential_kind: str = "repo_credentials",
               initiating_actor_id: "str | int" = "", executor_context: str = "",
               operation: str = "", repo_key: str = "",
-              flush: bool = False) -> str:
+              flush: bool = False, **_extra) -> str:
+    """记一条凭据使用审计（只增不改）。返回审计行 UUID。
+
+    N4-p3：默认异步——入有界队列（10000），后台线程攒批（≤50）刷写；
+    洪峰丢最旧（审计可容忍，主流程零阻塞）。flush=True 同步直写
+    （测试/回填用）。失败不抛（审计失败不阻断业务）。
+    """
     from src.kernel.config import log
     row_id = uuid7_str()
     now = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())

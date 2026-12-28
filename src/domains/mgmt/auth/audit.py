@@ -253,6 +253,11 @@ EVENT_TYPES = frozenset({
     "repos_connection_clear",       # 平台 PAT 解绑（repos.py::delete_connection）
     "repos_unmanage",               # 解除托管 + 仓库级凭据清理（Issue #5464 审计补齐）
     "repos_bot_token_bind",         # 仓库级 bot token 显式绑定（Issue #3427：PUT /{owner}/{repo}/bot-token）
+    "repo_agent_identity_resolved",
+    "repo_agent_identity_fallback",
+    "repo_comment_owner_fallback",
+    "bot_permission_required",
+    "path_b_blocked",
     "repo_workflows_capability_set",  # 能力落键（Issue #4301：/repos/bot-token 与 /settings/gitcode-repo 两入口）
     "admin_repo_platform_bot_bind",   # 平台级 bot 置位/轮换（Issue #4301 审计补齐；仓库级已有 repos_bot_token_bind）
     "repos_vcs_health_reset",       # 运维清除仓库级 VCS 熔断台账（repos.py::reset_repo_vcs_health，detail 只含状态与计数，不含 token）
@@ -398,9 +403,9 @@ def log_audit(
         log.warning(f"Audit log failed: {e}")
 
 
-
-
-
+    "provider", "name", "dialect", "host", "scheme", "pr_web_path", "api_base", "api_auth", "webhook_path",
+    "event_header", "webhook_verify", "webhook_dialect", "webhook_secret_mode",
+    "agent_credential_mode", "pr_head_filter", "clone_auth",
 
 def mask_email(email: str) -> str:
     if not email or "@" not in email:

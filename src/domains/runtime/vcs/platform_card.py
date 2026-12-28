@@ -45,6 +45,11 @@ class PlatformCard:
     webhook_verify: str = "hmac"
     webhook_dialect: str = ""
     webhook_path_b: bool = False
+    # webhook_secret_mode: random_secret（每仓随机密钥）/ token_compare（上游令牌即密钥）
+    webhook_secret_mode: str = "token_compare"
+    # agent_credential_mode: bot_required（配置全局 bot 时 Agent 必须用 bot 身份）
+    # / owner_allowed（无全局 bot 时才允许个人凭据）
+    agent_credential_mode: str = "bot_required"
     # Issue #5993 能力位（唯一定义源，provider 中立门禁）：gitee_v5 家族
     # （gitcode/gitee）的 v5 hooks 查询 401/404 上报可操作 502 详情，且支持
     # 随机密钥轮换重建（hooks 列表回显 password 才有对账/轮换面）。调用方
@@ -657,8 +662,16 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
                           or _dialect_default(dialect, "webhook_dialect", host) or "")
     if webhook_dialect and webhook_dialect not in _VALID_WEBHOOK_DIALECTS:
         raise PlatformCardError(f"{provider}: webhook_dialect 必须是 {'/'.join(_VALID_WEBHOOK_DIALECTS)}: {webhook_dialect!r}")
-    webhook_path_b = bool(raw.get("webhook_path_b", False)) or (webhook_dialect == "gitlab_v4") \
-        or (provider == "gitcode")
+    webhook_path_b = bool(raw.get("webhook_path_b", False)) or (webhook_dialect == "gitlab_v4")
+    _webhook_secret_mode = str(raw.get("webhook_secret_mode")
+                               or ("random_secret" if webhook_path_b else "token_compare")).strip()
+    if _webhook_secret_mode not in ("random_secret", "token_compare"):
+        _webhook_secret_mode = "random_secret" if webhook_path_b else "token_compare"
+    webhook_path_b = webhook_path_b or (_webhook_secret_mode == "random_secret")
+    _agent_credential_mode = str(raw.get("agent_credential_mode") or "bot_required").strip()
+    if _agent_credential_mode not in ("bot_required", "owner_allowed"):
+        raise PlatformCardError(
+            f"{provider}: agent_credential_mode 必须是 bot_required/owner_allowed: {_agent_credential_mode!r}")
     # Issue #5993 能力位：gitee_v5 家族（gitcode/gitee）派生两项 webhook 能力——
     # 查询 401/404 可操作 502 详情 + 支持随机密钥轮换重建（v5 hooks 回显
     # password）。卡 raw 可显式覆盖（新平台复用 v5 家族时自动获得，非 v5 平台
@@ -715,6 +728,8 @@ def build_platform_card(provider: str, raw: dict) -> PlatformCard:
         webhook_verify=webhook_verify,
         webhook_dialect=webhook_dialect,
         webhook_path_b=webhook_path_b,
+        webhook_secret_mode=_webhook_secret_mode,
+        agent_credential_mode=_agent_credential_mode,
         webhook_query_40x_detail=webhook_query_40x_detail,
         webhook_secret_rotation=webhook_secret_rotation,
         webhook_password_echo=webhook_password_echo,
@@ -811,6 +826,9 @@ _DEFAULT_CARDS_RAW: dict[str, dict] = {
         "webhook_verify": "hmac", "clone_auth": "x_access_token",
         "create_repo_options": True,
         "bot_username": "my_grape_bot",
+        "webhook_path_b": True,
+        "webhook_secret_mode": "random_secret",
+        "agent_credential_mode": "bot_required",
         "user_images_base": "https://raw.gitcode.com/user-images",
         "download_base": "https://raw.gitcode.com",
     },
@@ -826,6 +844,7 @@ _DEFAULT_CARDS_RAW: dict[str, dict] = {
         "pat_create_url": "https://github.com/settings/tokens",
         "pr_comment_endpoint": "issues", "pr_labels_via_issues": True,
         "git_tree_family": "github_api",
+        "agent_credential_mode": "bot_required",
     },
     "gitlab": {
         "name": "GitLab", "dialect": "gitlab", "host": "gitlab.com",
@@ -835,6 +854,8 @@ _DEFAULT_CARDS_RAW: dict[str, dict] = {
         "webhook_verify": "token_compare", "clone_auth": "oauth2",
         "download_base": "https://gitlab.com",
         "token_storage_field": "", "webhook_token_field": "",
+        "agent_credential_mode": "bot_required",
+        "webhook_secret_mode": "random_secret",
     },
 }
 
@@ -909,6 +930,8 @@ _DEFAULT_CARDS_RAW.setdefault("gitee", {
     "pat_create_url": "https://gitee.com/profile/personal_access_tokens",
     "brand_color": "#C71D23",
     "token_storage_field": "", "webhook_token_field": "",
+    "agent_credential_mode": "bot_required",
+    "webhook_secret_mode": "token_compare",
 })
 for _p, _raw in _DEFAULT_CARDS_RAW.items():
     _raw.setdefault("webhook_action_map",
@@ -967,8 +990,9 @@ def _builtin_raws_from_dir(dir_path: str) -> "dict[str, dict]":
 
 _TABLE_SKIP = {"id", "provider", "source", "config_hash", "created_at", "updated_at", "enabled"}
 _PLATFORM_CARD_COLUMNS = (
-"provider", "name", "dialect", "host", "scheme", "pr_web_path", "api_base", "api_auth", "webhook_path",
-    "event_header", "webhook_verify", "webhook_dialect", "pr_head_filter", "clone_auth",
+    "provider", "name", "dialect", "host", "scheme", "pr_web_path", "api_base", "api_auth", "webhook_path",
+    "event_header", "webhook_verify", "webhook_dialect", "webhook_secret_mode",
+    "agent_credential_mode", "pr_head_filter", "clone_auth",
     "issue_write_form", "branch_create_form", "create_repo_options", "issue_search",
     "git_tree_family",
     "pr_comment_endpoint", "pr_labels_via_issues", "workflows_write", "legacy_token_symbol",
