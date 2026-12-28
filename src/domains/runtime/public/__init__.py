@@ -930,6 +930,7 @@ def latest_task_for_event(event_seq: int) -> tuple | None:
 
 
 def latest_task_id_for_event(event_seq) -> str:
+    """事件最近一条任务的 task id（跨域只读口，供互斥提示用）；无则空串。"""
     try:
         _seq = int(event_seq or 0)
     except (TypeError, ValueError):
@@ -943,7 +944,7 @@ def latest_task_id_for_event(event_seq) -> str:
                 "ORDER BY created_at DESC LIMIT 1", (_seq,))
             row = c.fetchone()
         return str(row[0] or "") if row else ""
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - 提示读取失败不阻断互斥判定
         log.warning(f"latest_task_id_for_event failed seq={_seq}: {e}")
         return ""
 
@@ -4312,6 +4313,14 @@ _ANY_QUERIES: dict[str, str] = {
         "SELECT device_name, name, acp_state_db_bytes, acp_state_db_cleanup_counts,"
         " acp_state_db_bytes_freed_total, acp_resume_skipped_total"
         " FROM runtime_credentials WHERE status != 'revoked'"),
+    # ── 节点 /tmp 水位与 janitor 清理量（insight/observability/tmp_usage.py；Issue #4445）──
+    # worker 最小依赖不含 prometheus_client，远端 agent 进程也没有 /metrics 端点 —— 心跳
+    # 落库是唯一通路；控制面 scrape 时按 host 采样并转成 grape_node_tmp_* 序列（同 #3773）。
+    # `tmp_percent` 是百分数（0~100），比率换算在 insight 侧做，本域只给原始列。
+    # QA 第二轮 Optional：多带 `last_seen_at` 供 insight 侧做时效判定——worker 下线/
+    # 失联后该行仍是 `status='active'`，若只按 host 暴露最后值，一台曾经 92% 的节点会
+    # 永久触发 GrapeWorkerTmpUsageCritical（`for: 5m` 对静态值无效）。列序保持前 6 列
+    # 不变（调用方按下标解包），新增会话临时根列追加在末尾。
     "runtime_credentials_tmp_rows": (
         "SELECT device_name, name, tmp_percent, tmp_janitor_removed_items_total,"
         " tmp_janitor_removed_bytes_total, last_seen_at,"
@@ -11545,3 +11554,27 @@ def grape_accounts_mirror_status(source_ids, target_db, *,
 def read_mirrored_account_email(account_id: str, stored_email):
     from src.domains.runtime.account_mirror_store import read_mirrored_account_email as _impl
     return _impl(account_id, stored_email)
+
+
+# -- issue backfill public API (Issue #7692) -------------------------------
+# Thin delegates so mgmt domain can trigger/query backfill without importing
+# the runtime private module (A11 domain-isolation gate).
+
+def issue_backfill_start(repo_key: str, trigger: str = "manual"):
+    from src.domains.runtime.issue_backfill import start_backfill as _impl
+    return _impl(repo_key, trigger=trigger)
+
+
+def issue_backfill_get_batch(repo_key: str, batch_id: str = ""):
+    from src.domains.runtime.issue_backfill import get_batch as _impl
+    return _impl(repo_key, batch_id)
+
+
+def issue_backfill_list_items(repo_key: str, batch_id: str):
+    from src.domains.runtime.issue_backfill import list_batch_items as _impl
+    return _impl(repo_key, batch_id)
+
+
+def issue_backfill_enqueue_hosting(repo_key: str):
+    from src.domains.runtime.issue_backfill import enqueue_hosting_backfill as _impl
+    return _impl(repo_key)

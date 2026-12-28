@@ -12,6 +12,8 @@ from src.domains.mgmt.auth.client_ip import get_client_ip
 from src.kernel.config import log
 from src.kernel.owner_db import db_pair
 
+db, db_lock = db_pair("insight")
+
 router = APIRouter(prefix="/api/latency", tags=["latency"])
 
 _last_cleanup = 0
@@ -107,7 +109,6 @@ def _maybe_cleanup():
     try:
         from src.kernel.mysql_compat import get_db_backend
         is_mysql = get_db_backend() == "mysql"
-        db, db_lock = db_pair("insight")
         with db_lock:
             c = db.cursor()
             time_expr = (

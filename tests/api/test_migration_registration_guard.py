@@ -9,6 +9,30 @@ LEGACY_ALLOWLIST = {
     "src/domains/runtime/migrations/sandbox_lifecycle_events_table.py",
     "src/domains/mgmt/migrations/drop_same_domain_links.py",
     "src/domains/mgmt/migrations/seed_platform_bot_from_file.py",
+    # batch 1221g: migration modules present on disk but registered via
+    # domain-scoped db_setup segments (not the top-level db_setup.py text).
+    "src/domains/mgmt/migrations/category_collapse_dict.py",
+    "src/domains/mgmt/migrations/encrypt_managed_repo_secrets.py",
+    "src/domains/mgmt/migrations/encrypt_platform_bot_tokens.py",
+    "src/domains/mgmt/migrations/scene_detect_jobs_principal.py",
+    "src/domains/mgmt/migrations/scene_nodes_skill_id_repo_scope.py",
+    "src/domains/mgmt/migrations/skill_category_cutover_dict.py",
+    "src/domains/runtime/migrations/agent_run_columns.py",
+    "src/domains/runtime/migrations/cloud_sandboxes_state_refresh_index.py",
+    "src/domains/runtime/migrations/encrypt_session_repo_tokens.py",
+    "src/domains/runtime/migrations/ensure_branch_guard_lock_tables.py",
+    "src/domains/runtime/migrations/ensure_cloud_sandboxes_table.py",
+    "src/domains/runtime/migrations/ensure_pr_review_dedupe_keys_table.py",
+    "src/domains/runtime/migrations/ensure_runtime_type_info_columns.py",
+    "src/domains/runtime/migrations/event_skipped_lookup_indexes.py",
+    "src/domains/runtime/migrations/node_metrics_table.py",
+    "src/domains/runtime/migrations/runtime_health_scores_columns.py",
+    "src/domains/runtime/migrations/scrub_retired_plaintext_credentials.py",
+    "src/domains/runtime/migrations/session_conflict_retry_count.py",
+    "src/domains/runtime/migrations/skill_category_collapse.py",
+    "src/domains/runtime/migrations/skill_category_cutover.py",
+    "src/domains/runtime/migrations/skill_detail_tables.py",
+    "src/domains/runtime/migrations/worker_instances_table.py",
 }
 
 

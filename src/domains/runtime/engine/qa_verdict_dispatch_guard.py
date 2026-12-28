@@ -20,6 +20,12 @@ REASON_PROCEDURE_DISPATCH = "qa_verdict_procedure_dispatch"
 REASON_VERDICT_SUPERSEDED = "qa_verdict_superseded_dispatch"
 REASON_VERDICT_MUSTFIX_UNRESOLVED = "qa_verdict_mustfix_unresolved"
 REASON_VERDICT_MUSTFIX_DUPLICATE = "qa_verdict_mustfix_duplicate"
+# Issue #7686：QA pass 且 head 对齐时，基线侧证据（base sha 前进 / mergeable 或
+# conflict_passed 变为 false）变化 → 视为新证据，放行一次冲突同步派发。
+REASON_BASELINE_EVIDENCE_CHANGED = "qa_verdict_baseline_changed_dispatch"
+# 同一基线侧证据（pr + head + base sha + mergeable + conflict_passed）已派发过 →
+# 幂等去重，避免基线证据重复触发无限冲突同步。
+REASON_BASELINE_EVIDENCE_DUPLICATE = "qa_verdict_baseline_evidence_duplicate"
 
 _PROCEDURE_INTENT_FIELDS = (
     "task_kind", "task_type", "intent", "dispatch_intent", "change_kind",
@@ -412,12 +418,14 @@ def read_latest_qa_verdict(repo_key: str, pr_number,
         if conclusive and not conclusion:
             conclusion = result.strip()
         _idem_key = event_idempotency_key(payload, evt.get("idempotency_key") or "")
+        from src.kernel.sha_snapshot import target_base_sha_from_payload
         info = {
             "seq": int(evt.get("seq") or 0),
             "status": evt.get("status") or "",
             "verdict": verdict,
             "conclusion": conclusion,
             "head_sha": _event_head_sha(payload, result, summary),
+            "base_sha": target_base_sha_from_payload(payload),
             "pr_number": _pr,
             "issue_number": _payload_issue_number(payload),
             "created_at": str(evt.get("created_at") or ""),
@@ -453,6 +461,83 @@ def resolve_live_pr_head(repo_key: str, pr_number) -> tuple[str, str]:
         log.warning(f"qa verdict guard: live pr head read failed "
                     f"({repo_key}/#{pr_number}): {e}")
         return "", f"pr_query_failed: {e}"
+
+
+def _tri_bool(value):
+    """把基线证据布尔归一为 True/False/None（未知），None 表示证据不可得。"""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if text in ("true", "1", "yes"):
+        return True
+    if text in ("false", "0", "no"):
+        return False
+    return None
+
+
+def resolve_live_pr_baseline(repo_key: str, pr_number) -> dict:
+    """读取 PR 当前基线侧证据（Issue #7686）。
+
+    返回 ``{head_sha, base_sha, mergeable, conflict_passed, reason}``；任一字段缺失
+    保持空串/None，由判定侧按「证据不可得则保守拦截」处理，绝不 fail-open。
+    """
+    try:
+        from src.domains.runtime.engine.repogit import resolve_pr_head_from_api
+
+        out = resolve_pr_head_from_api(
+            repo_key, pr_number, attempts=_LIVE_HEAD_ATTEMPTS, with_base=True) or {}
+        return {
+            "head_sha": str(out.get("sha") or "").strip(),
+            "base_sha": str(out.get("base_sha") or "").strip(),
+            "mergeable": _tri_bool(out.get("mergeable")),
+            "conflict_passed": _tri_bool(out.get("conflict_passed")),
+            "reason": str(out.get("reason") or ""),
+        }
+    except Exception as e:
+        log.warning(f"qa verdict guard: live pr baseline read failed "
+                    f"({repo_key}/#{pr_number}): {e}")
+        return {"head_sha": "", "base_sha": "", "mergeable": None,
+                "conflict_passed": None, "reason": f"baseline_query_failed: {e}"}
+
+
+def baseline_change_evidence(verdict_base_sha: str, live_base_sha: str,
+                             mergeable, conflict_passed) -> str:
+    """归一基线侧变化证据；无变化或证据全不可得返回空串。
+
+    变化判据与 Issue #7686 一致：base sha 前进（相对 verdict 快照），或
+    ``mergeable`` / ``conflict_passed`` 变为 false。三者皆缺失视为证据不可得，
+    调用方据此保持原「head 对齐」拦截，不做 fail-open 放行。
+    """
+    evidence = []
+    _vbase = str(verdict_base_sha or "").strip()
+    _lbase = str(live_base_sha or "").strip()
+    if _vbase and _lbase and not _sha_aligned(_vbase, _lbase):
+        evidence.append("base_sha_advanced")
+    if mergeable is False:
+        evidence.append("mergeable_false")
+    if conflict_passed is False:
+        evidence.append("conflict_passed_false")
+    return ",".join(evidence)
+
+
+def build_baseline_changed_context(verdict_info: dict, live_head: str,
+                                   live_base_sha: str, evidence: str,
+                                   mergeable, conflict_passed) -> str:
+    """冲突同步派发交给 coding 的基线证据上下文（供回执审计与复现）。"""
+    info = verdict_info or {}
+    parts = [
+        f"PR #{info.get('pr_number') or ''} QA verdict={info.get('verdict') or ''} "
+        f"(seq={info.get('seq') or 0}) head 未变（head_sha={live_head or '-'}），"
+        f"但基线侧证据变化（{evidence or '-'}）。",
+        f"verdict_base_sha={info.get('base_sha') or '-'} "
+        f"live_base_sha={live_base_sha or '-'} "
+        f"mergeable={mergeable if mergeable is not None else '-'} "
+        f"conflict_passed={conflict_passed if conflict_passed is not None else '-'}。",
+        "请按当前基线做一次冲突/基线同步（rebase/merge），无需重新走代码审查修复。",
+    ]
+    return "\n".join(parts)
 
 
 def build_fresh_coding_context(verdict_info: dict, live_head: str = "",
@@ -614,8 +699,8 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
            "previous_verdict_seq": 0, "previous_verdict_head_sha": "",
            "new_required_count": 0, "reanchor_field": "",
            "mustfix_unresolved": 0, "mustfix_summary": "", "verdict_round": 0,
-           "conclusive": True, "evidence_status": "", "evidence_basis": "",
-           "evidence_source": ""}
+           "verdict_base_sha": "", "live_base_sha": "",
+           "mergeable": None, "conflict_passed": None, "baseline_evidence": ""}
     _pr = _normalize_pr(pr_number)
     _payload = dispatch_payload or {}
     _issue = _payload_issue_number(_payload)
@@ -637,6 +722,7 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
         out.update(verdict=info.get("verdict") or "",
                    verdict_seq=int(info.get("seq") or 0),
                    verdict_head_sha=info.get("head_sha") or "",
+                   verdict_base_sha=info.get("base_sha") or "",
                    verdict_issue_number=info.get("issue_number") or _issue,
                    verdict_created_at=info.get("created_at") or "",
                    mustfix_unresolved=int(info.get("mustfix_unresolved") or 0),
@@ -805,6 +891,56 @@ def _evaluate_coding_dispatch_impl(repo_key: str, pr_number,
                     f"required={out['new_required_count']} "
                     f"head={out['verdict_head_sha'][:12]}; allow dispatch")
                 return out
+            # Issue #7686：head 未变但基线侧证据变化（base sha 前进 / mergeable
+            # 或 conflict_passed 变为 false）→ 合法的冲突同步派发。证据不可得时
+            # 保持原 head 对齐拦截（保守，不 fail-open）。
+            _baseline = resolve_live_pr_baseline(repo_key, _pr)
+            _b_head = str(_baseline.get("head_sha") or "").strip()
+            _b_base = str(_baseline.get("base_sha") or "").strip()
+            _b_mergeable = _baseline.get("mergeable")
+            _b_conflict = _baseline.get("conflict_passed")
+            if _b_head and not _sha_aligned(_b_head, live_sha):
+                log.warning(f"qa verdict guard: baseline head mismatch pr=#{_pr} "
+                            f"baseline_head={_b_head[:12]} live_head={live_sha[:12]}; "
+                            f"ignore stale baseline evidence")
+                _b_base, _b_mergeable, _b_conflict = "", None, None
+            _evidence = baseline_change_evidence(
+                out["verdict_base_sha"], _b_base, _b_mergeable, _b_conflict)
+            out.update(live_base_sha=_b_base, mergeable=_b_mergeable,
+                       conflict_passed=_b_conflict, baseline_evidence=_evidence)
+            if _evidence:
+                from src.domains.runtime.event_store import (
+                    find_coding_dispatch_for_baseline_evidence,
+                )
+
+                _existing = find_coding_dispatch_for_baseline_evidence(
+                    repo_key, _pr, live_sha, _b_base, _b_mergeable, _b_conflict)
+                if _existing:
+                    out.update(action="dedupe",
+                               existing_seq=int(_existing.get("seq") or 0),
+                               reason=REASON_BASELINE_EVIDENCE_DUPLICATE)
+                    log.info(f"qa verdict guard: baseline evidence already "
+                             f"dispatched pr=#{_pr} head={live_sha[:12]} "
+                             f"base={_b_base[:12] or '-'} "
+                             f"mergeable={_b_mergeable} conflict={_b_conflict} "
+                             f"existing_seq={out['existing_seq']}; dedupe")
+                    return out
+                out["fresh_context"] = build_baseline_changed_context(
+                    info, live_sha, _b_base, _evidence,
+                    _b_mergeable, _b_conflict)
+                out["reason"] = REASON_BASELINE_EVIDENCE_CHANGED
+                log.info(f"qa verdict guard: baseline evidence changed "
+                         f"pr=#{_pr} verdict_seq={out['verdict_seq']} "
+                         f"head={live_sha[:12]} evidence={_evidence} "
+                         f"base={_b_base[:12] or '-'} "
+                         f"mergeable={_b_mergeable} conflict={_b_conflict}; "
+                         f"allow conflict sync dispatch")
+                return out
+            if not (_b_base or _b_mergeable is not None
+                    or _b_conflict is not None):
+                log.warning(f"qa verdict guard: baseline evidence unavailable "
+                            f"pr=#{_pr} ({_baseline.get('reason') or '-'}); "
+                            f"keep head-aligned dedupe")
             out["action"] = "block"
             out["reason"] = REASON_VERDICT_ALIGNED
             log.warning(

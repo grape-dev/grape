@@ -86,15 +86,18 @@ def teardown_module():
         db.commit()
 
 
-def _seed_issue(status="processing", issue_number=9, repo_key="gitcode:org/test"):
+def _seed_issue(status="processing", issue_number=9, repo_key="gitcode:org/test",
+                stage="", owner_agent=""):
+    """构造 issue 卡片；返回 issue_card_id。"""
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM issue WHERE repo_key=? AND issue_number=?", (repo_key, issue_number))
         c.execute("DELETE FROM chat_conversations WHERE repo_key=? AND title=?", (repo_key, f"Issue #{issue_number}"))
         c.execute(
-            "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, task_description, status) "
-            "VALUES (?,?,?,?,?,?,?)",
-            (_uid["id"], "await_eric", repo_key, issue_number, "需求标题", "desc", status))
+            "INSERT INTO issue (user_id, assignee, repo_key, issue_number, title, task_description, "
+            "status, stage, owner_agent) VALUES (?,?,?,?,?,?,?,?,?)",
+            (_uid["id"], "await_eric", repo_key, issue_number, "需求标题", "desc",
+             status, stage, owner_agent))
         card_id = c.lastrowid
         db.commit()
         return card_id
@@ -321,6 +324,7 @@ class TestIssuesAwaitingInput:
 
 
 class TestQuestionsFieldAcceptsStringOrArray:
+    """Issue #7155：questions 兼容字符串与字符串数组，入口归一化为单个字符串。"""
 
     def test_helper_joins_array_and_drops_blanks(self):
         from src.domains.runtime.issues_center import normalize_awaiting_questions
@@ -474,7 +478,9 @@ class TestIssue6905PendingReviewToAwaiting:
         assert row[0] == "completed"
         assert not row[1]
 
-    def test_cancelled_409_gives_resume_transition(self):
+    def test_cancelled_409_gives_reactivate_transition(self):
+        # Issue #7655：cancelled 终态的恢复指引指向会话级可用 reactivate，
+        # 不再指向 user-only 的 resume，且不要求「需用户/维护者执行」。
         card_id = _seed_issue(status="cancelled", issue_number=104)
         with patch.object(issues_mod.asyncio, "create_task", side_effect=_swallow):
             r = client.post(f"/api/issues/{card_id}/awaiting-input",
@@ -484,8 +490,9 @@ class TestIssue6905PendingReviewToAwaiting:
         assert detail["reason"] == "terminal_status"
         assert detail["current_status"] == "cancelled"
         assert detail["allowed_transitions"] == ["active", "processing"]
-        assert "grape issues resume" in detail["next_action"]
-        assert "需用户/维护者执行" in detail["next_action"]
+        assert "grape issues reactivate" in detail["next_action"]
+        assert "grape issues resume" not in detail["next_action"]
+        assert "需用户/维护者执行" not in detail["next_action"]
         row = _status("gitcode:org/test", 104)
         assert row[0] == "cancelled"
         assert not row[1]
@@ -524,20 +531,83 @@ class TestIssue6905Reactivate:
         assert r.json()["changed"] is False
         assert r.json()["reason"] == "already_active"
 
-    def test_terminal_refused_without_side_effect(self):
-        for issue_number, status, allowed, action in (
-                (115, "completed", ["pending_review", "processing"], "reopen"),
-                (116, "cancelled", ["active", "processing"], "resume")):
-            card_id = _seed_issue(status=status, issue_number=issue_number)
+    def test_completed_terminal_refused_without_side_effect(self):
+        issue_number, status = 115, "completed"
+        card_id = _seed_issue(status=status, issue_number=issue_number)
+        r = self._post(card_id)
+        assert r.status_code == 409
+        detail = r.json()["detail"]
+        assert detail["reason"] == "terminal_status"
+        assert detail["current_status"] == status
+        assert detail["allowed_transitions"] == ["pending_review", "processing"]
+        assert "grape issues reopen" in detail["next_action"]
+        assert "需用户/维护者执行" in detail["next_action"]
+        assert _status("gitcode:org/test", issue_number)[0] == status
+
+    def test_cancelled_reactivates_to_processing(self):
+        # Issue #7655：会话 token 可把补偿置 cancelled 的需求重新激活到 processing。
+        card_id = _seed_issue(status="cancelled", issue_number=116)
+        r = self._post(card_id)
+        assert r.status_code == 200, r.text
+        data = r.json()
+        assert data["changed"] is True
+        assert data["status"] == "processing"
+        assert _status("gitcode:org/test", 116)[0] == "processing"
+
+    def test_cancelled_reactivation_falls_back_waiting_stage(self):
+        # 由 pending_review / awaiting_input 取消的 Issue 重激活必须回落 stage 并同步任务状态。
+        from src.api.session_store import set_issue_stage as _real_set_issue_stage
+        for issue_number, old_stage, expected_stage in (
+                (125, "pending_review", "coding"),
+                (126, "awaiting_input", "coding")):
+            card_id = _seed_issue(status="cancelled", issue_number=issue_number,
+                                  stage=old_stage, owner_agent="coding")
+            with patch("src.api.session_store.set_issue_stage",
+                       wraps=_real_set_issue_stage) as _sync:
+                r = self._post(card_id)
+            assert r.status_code == 200, r.text
+            assert r.json()["changed"] is True
+            row = _status("gitcode:org/test", issue_number)
+            assert row is not None
+            with db_lock:
+                full = db.cursor().execute(
+                    "SELECT status, stage, owner_agent FROM issue "
+                    "WHERE repo_key=? AND issue_number=?",
+                    ("gitcode:org/test", issue_number)).fetchone()
+            assert full[0] == "processing", full
+            assert full[1] == expected_stage, full
+            assert full[2] == "coding", full
+            _sync.assert_called_once()
+            assert _sync.call_args.args[:4] == (
+                "gitcode:org/test", f"#{issue_number}", expected_stage, "coding")
+
+    def test_cancelled_vcs_closed_non_delivery_suppressed(self):
+        # cancelled + VCS closed 但无 merged PR（非交付终态）：与派发门禁 issue_closed 对齐拒绝。
+        card_id = _seed_issue(status="cancelled", issue_number=127)
+        from src.domains.runtime import issues_center as ic
+        with patch.object(ic, "is_issue_delivery_terminal", return_value=False), \
+                patch.object(ic, "_issue_repo_state_closed", return_value=True):
             r = self._post(card_id)
-            assert r.status_code == 409
-            detail = r.json()["detail"]
-            assert detail["reason"] == "terminal_status"
-            assert detail["current_status"] == status
-            assert detail["allowed_transitions"] == allowed
-            assert f"grape issues {action}" in detail["next_action"]
-            assert "需用户/维护者执行" in detail["next_action"]
-            assert _status("gitcode:org/test", issue_number)[0] == status
+        assert r.status_code == 409
+        detail = r.json()["detail"]
+        assert detail["reason"] == "issue_closed"
+        assert detail["current_status"] == "cancelled"
+        assert detail["allowed_transitions"] == []
+        assert "重新打开" in detail["next_action"]
+        assert _status("gitcode:org/test", 127)[0] == "cancelled"
+
+    def test_cancelled_delivery_terminal_suppressed(self):
+        # 交付终态（PR merged + Issue closed）的 cancelled 仍不得重新激活。
+        card_id = _seed_issue(status="cancelled", issue_number=124)
+        from src.domains.runtime import issues_center as ic
+        with patch.object(ic, "is_issue_delivery_terminal", return_value=True):
+            r = self._post(card_id)
+        assert r.status_code == 409
+        detail = r.json()["detail"]
+        assert detail["reason"] == "terminal_delivery_suppressed"
+        assert detail["current_status"] == "cancelled"
+        assert detail["allowed_transitions"] == []
+        assert _status("gitcode:org/test", 124)[0] == "cancelled"
 
     def test_failed_delivery_terminal_suppressed(self):
         # failed + PR merged + Issue closed 不得 200 回迁（交付终态抑制同样覆盖 failed）。
