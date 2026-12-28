@@ -2667,7 +2667,7 @@
           "repos"
         ],
         "summary": "Get project knowledge",
-        "description": "Reads the authoritative project-knowledge baseline for a repository. `files` is a path->content dictionary (map<string,string>, authoritative); `files_index` is the ordered list projection of the same data (path/bytes/available/reason_code) for list-style consumers. `meta` carries commit/branches/updated/degraded; when degraded=true it also carries `degraded_reason` (code/detail/stage) and `fallback` (source + executable command with `<owner>/<repo>/<branch>` placeholders, e.g. `grape git-repo tree --owner <owner> --repo <repo> --ref <branch> --depth single`) so callers get a machine-readable reason and a fallback way to fetch data. `meta.sections_available` flags section content availability (do not string-match the literal N/A). Dual: user (JWT/API key) and session token (tk_, repo scope must match).",
+        "description": "Reads the authoritative project-knowledge baseline for a repository. `files` is a path->content dictionary (map<string,string>, authoritative); `files_index` is the ordered list projection of the same data (path/bytes/available/reason_code) for list-style consumers. Optional `section` query param returns only matching `## ` sections of markdown baseline files (case-insensitive exact-or-substring title match, concatenated across matches, total section content capped by PROJECT_INFO_SECTION_QUERY_CAP with truncation marker counted in the cap; default returns everything for backward compatibility). `meta` carries commit/branches/updated/degraded; when degraded=true it also carries `degraded_reason` (code/detail/stage) and `fallback` (source + executable command with `<owner>/<repo>/<branch>` placeholders, e.g. `grape git-repo tree --owner <owner> --repo <repo> --ref <branch> --depth single`) so callers get a machine-readable reason and a fallback way to fetch data. `meta.sections_available` flags section content availability (do not string-match the literal N/A). Dual: user (JWT/API key) and session token (tk_, repo scope must match).",
         "operationId": "repos_project_info",
         "parameters": [
           {
@@ -2687,6 +2687,42 @@
               "type": "string",
               "title": "Repo"
             }
+          },
+          {
+            "name": "section",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "可选章节名，仅返回匹配的 `## ` 章节；缺省返回全量（向后兼容）",
+              "default": "",
+              "title": "Section"
+            },
+            "description": "可选章节名，仅返回匹配的 `## ` 章节；缺省返回全量（向后兼容）"
+          },
+          {
+            "name": "full",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "缺省返回全文（向后兼容）；false 返回结构边界截断摘要",
+              "default": true,
+              "title": "Full"
+            },
+            "description": "缺省返回全文（向后兼容）；false 返回结构边界截断摘要"
+          },
+          {
+            "name": "summary_chars",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "description": "摘要路径字符上限（默认 8000，<=0 不截断）",
+              "default": 8000,
+              "title": "Summary Chars"
+            },
+            "description": "摘要路径字符上限（默认 8000，<=0 不截断）"
           }
         ],
         "responses": {
@@ -8852,161 +8888,6 @@
         "x-token-scope": "dual"
       }
     },
-    "/api/dashboard/ops/probe-now": {
-      "get": {
-        "tags": [
-          "dashboard"
-        ],
-        "summary": "Probe Engines Now",
-        "operationId": "dashboard_ops_probe_now",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/dashboard/ops/error-logs/sources": {
-      "get": {
-        "tags": [
-          "dashboard"
-        ],
-        "summary": "Get Error Log Sources",
-        "operationId": "dashboard_ops_error_log_sources",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/dashboard/ops/error-logs": {
-      "get": {
-        "tags": [
-          "dashboard"
-        ],
-        "summary": "Get Error Logs",
-        "operationId": "dashboard_ops_error_logs",
-        "parameters": [
-          {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 100,
-              "title": "Limit"
-            }
-          },
-          {
-            "name": "level",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Level"
-            }
-          },
-          {
-            "name": "repo",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Repo"
-            }
-          },
-          {
-            "name": "user_id",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "User Id"
-            }
-          },
-          {
-            "name": "source",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Source"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
     "/api/dashboard/ops/timeline": {
       "get": {
         "tags": [
@@ -9042,37 +8923,6 @@
                 "schema": {
                   "$ref": "#/components/schemas/HTTPValidationError"
                 }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/dashboard/ops/a2a-health": {
-      "get": {
-        "tags": [
-          "dashboard"
-        ],
-        "summary": "Get A2A Health",
-        "operationId": "dashboard_ops_a2a_health",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
               }
             }
           }
@@ -12975,7 +12825,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       }
     },
     "/api/settings/runtime-credentials/{cid}/scope": {
@@ -13569,202 +13419,6 @@
             "schema": {
               "type": "string",
               "title": "Authorization"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      }
-    },
-    "/api/settings/event-action-filters": {
-      "get": {
-        "tags": [
-          "settings"
-        ],
-        "summary": "List event action filter rules",
-        "description": "Lists all event action filter rules (hot-reloadable).",
-        "operationId": "settings_event_action_filters",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      },
-      "post": {
-        "tags": [
-          "settings"
-        ],
-        "summary": "Add event action filter rule",
-        "description": "Adds an event action filter rule (idempotent: skips an existing event_type x action combo).",
-        "operationId": "settings_event_action_rule_create",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/EventActionFilterBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      }
-    },
-    "/api/settings/event-action-filters/{rule_id}": {
-      "put": {
-        "tags": [
-          "settings"
-        ],
-        "summary": "Update event action filter rule",
-        "description": "Updates an event action filter rule (allow/actor/changes/side-effect/priority/enabled; hot within 30s).",
-        "operationId": "settings_event_action_rule_update",
-        "parameters": [
-          {
-            "name": "rule_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Rule Id"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/EventActionFilterUpdateBody"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      },
-      "delete": {
-        "tags": [
-          "settings"
-        ],
-        "summary": "Delete event action filter rule",
-        "description": "Deletes an event action filter rule (no rules = allow all).",
-        "operationId": "settings_event_action_rule_delete",
-        "parameters": [
-          {
-            "name": "rule_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Rule Id"
             }
           }
         ],
@@ -21508,7 +21162,7 @@
           "scenes"
         ],
         "summary": "Detect custom env vars from bound skills",
-        "description": "AI-assisted detection: read each node's SKILL.md, recall candidate variables by rules, then let the platform LLM decide which ones a user must fill in scene custom config. Returns [{name, fill, placeholder, scope, skill}]. Read-only; result cached by skill content hash.",
+        "description": "AI-assisted detection: read each node's SKILL.md, recall candidate variables by rules, then let the platform LLM decide which ones a user must fill in scene custom config. Returns 202 {job_id, status, ttl_seconds, route:{method, path, query}} where route points at the poll endpoint. Read-only; result cached by skill content hash.",
         "operationId": "scenes_custom_env_detect",
         "parameters": [
           {
@@ -21583,7 +21237,7 @@
           "scenes"
         ],
         "summary": "Poll a custom-env detection job",
-        "description": "Returns {status: running|done|error, items?, skipped?, count?, trace?, error?}. Jobs expire after 10 minutes; ownership is re-checked per request.",
+        "description": "Returns {status: running|done|error|expired, items?, skipped?, count?, trace?, error?}; expired carries expired_at and ttl_seconds. Unknown jobs return 404 job_not_found; a different credential subject returns 403 job_forbidden. Jobs expire after env GRAPE_CUSTOM_ENV_DETECT_JOB_TTL seconds when set; env not set = TTL disabled (jobs never expire). ownership is re-checked per request.",
         "operationId": "scenes_custom_env_detect_job",
         "parameters": [
           {
@@ -24200,8 +23854,8 @@
         "tags": [
           "issues"
         ],
-        "summary": "Resume cancelled or failed issue",
-        "description": "Resumes a cancelled or failed requirement from its last completed stage.",
+        "summary": "Resume cancelled, failed or awaiting-input issue",
+        "description": "Resumes a cancelled, failed or awaiting-input requirement from its last completed stage: it returns to processing and the next stage is re-dispatched. The response carries the requirement's actual status and resumed=false when there is no next stage to dispatch, so callers see the state the row really holds.",
         "operationId": "issues_resume",
         "parameters": [
           {
@@ -24713,7 +24367,7 @@
           "issues"
         ],
         "summary": "Agent declares issue awaiting-input (待澄清)",
-        "description": "vod/issue agent (or any agent_type in the issue's bound scene nodes, Issue #655) explicitly declares this issue needs user input: atomically moves active/processing/failed -> awaiting-input (failed -> awaiting_input per Issue #7539), writes the clarification questions to the task conversation and sends a static Feishu card. Session-only (tk_), repo scope must match the issue. Colocated with issues clarify (user reply) / issues clarifications (history). Idempotent when already awaiting_input: 200 ok:true changed:false reason=already_awaiting_input. Non-transitionable states fail distinguishably with 409 ok:false: reason=terminal_status for completed/cancelled, reason=not_transitionable for other states (e.g. pending_review); detail echoes current_status, includes an executable suggestion with command and args plus required_scope (session_only for tk_-usable commands, user_only for reopen/resume); the failing branch has no side effects (status unchanged, no conversation write, no card). Internal transition errors return 500 with ok:false and never report success.",
+        "description": "vod/issue agent (or any agent_type in the issue's bound scene nodes, Issue #655) explicitly declares this issue needs user input: atomically moves active/processing/pending_review -> awaiting-input, writes the clarification questions to the task conversation and sends a static Feishu card. Session-only (tk_), repo scope must match the issue. Colocated with issues clarify (user reply) / issues clarifications (history). Idempotent when already awaiting_input: 200 ok:true changed:false reason=already_awaiting_input. Non-transitionable states fail distinguishably with 409 ok:false: reason=terminal_status for completed/cancelled, reason=not_transitionable for other states (e.g. failed). The failing branch echoes current_status, lists allowed_transitions derived from the transition matrix (including the processing landing of the terminal reopen/resume channel), and gives a reason-specific next_action (failed->`grape issues reactivate`, completed->`grape issues reopen`, cancelled->`grape issues resume`) with no side effects (status unchanged, no conversation write, no card). reopen/resume are user/maintainer-only and cannot be called by a session token. Parameter/data failures never report success: missing repo/issue -> 400, unknown issue -> 404, internal error -> 500.",
         "operationId": "issues_awaiting-input",
         "parameters": [
           {
@@ -24738,15 +24392,21 @@
         },
         "responses": {
           "200": {
-            "description": "ok:true; changed:true status=awaiting_input on real transition (including failed -> awaiting_input), or changed:false reason=already_awaiting_input when idempotently already waiting.",
+            "description": "ok:true; changed:true status=awaiting_input on real transition, or changed:false reason=already_awaiting_input when idempotently already waiting.",
             "content": {
               "application/json": {
                 "schema": {}
               }
             }
           },
+          "400": {
+            "description": "missing repo scope/issue number, no transition attempted"
+          },
+          "404": {
+            "description": "issue card or VCS issue does not exist"
+          },
           "409": {
-            "description": "ok:false; reason=terminal_status|not_transitionable, current_status echoes the real status; detail includes an executable suggestion and required_scope (session_only for tk_-usable commands, user_only for reopen/resume); no side effects (status unchanged, no conversation write, no card).",
+            "description": "ok:false; reason=terminal_status|not_transitionable, current_status echoes the real status; allowed_transitions lists the target statuses reachable from current_status, derived from the transition matrix plus the processing landing of the terminal reopen/resume channel; next_action gives the reason-specific command (reactivate for session callers, reopen/resume for user/maintainer); no side effects (status unchanged, no conversation write, no card).",
             "content": {
               "application/json": {
                 "schema": {
@@ -24956,14 +24616,14 @@
         "x-token-scope": "session_only"
       }
     },
-    "/api/issues/{issue_id}/review-pass": {
+    "/api/issues/{issue_id}/review-points": {
       "post": {
         "tags": [
           "issues"
         ],
-        "summary": "Agent decides review passed",
-        "description": "Agent 判定用户已通过审核，只能推进、不能终态：target=processing → pending_review→processing（继续），末节点归一 pending_review；target=done 一律 400（需求完成只能由人工 confirm-done）。响应回读 issue 表真实 status 并返回 changed(bool)；未命中附 reason（already_target/terminal/not_pending_review/agent_finalize_forbidden）。Session-only (tk_)，repo 匹配，devops agent。",
-        "operationId": "issues_review-pass",
+        "summary": "Agent registers review points without deciding review",
+        "description": "Issue #7223：非当前待审核节点 owner 的审查参与方（qa/sre/issue/coding）经会话 tk_ 只登记审核点质疑（review_points/references），merge 写入审核点快照，不改变 issue 的 stage/status/owner，也不产生 review 决策。登记成功与越权拒绝都落 events 留证并触发面向用户的飞书通知（含 Issue/PR 号、质疑摘要、登记人 agent_type）。review-pass/review-reject 的节点 owner 决策权限不变；pending-review 越权返回结构化 403（error_code=review_owner_mismatch，附 owner 与 suggested_actions）且不写任何 issue 字段。Session-only (tk_)；repo 匹配；非审查阶段或已完成/已取消的 Issue 返回 409 review_point_not_open。",
+        "operationId": "issues_review-points",
         "parameters": [
           {
             "name": "issue_id",
@@ -24980,7 +24640,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/_ReviewPassBody"
+                "$ref": "#/components/schemas/_ReviewPointsBody"
               }
             }
           }
@@ -25019,14 +24679,14 @@
         "x-token-scope": "session_only"
       }
     },
-    "/api/issues/{issue_id}/review-points": {
+    "/api/issues/{issue_id}/review-pass": {
       "post": {
         "tags": [
           "issues"
         ],
-        "summary": "Agent registers review points without deciding review",
-        "description": "Issue #7223：非当前待审核节点 owner 的审查参与方（qa/sre/issue/coding）经会话 tk_ 只登记审核点质疑（review_points/references），merge 写入审核点快照，不改变 issue 的 stage/status/owner，也不产生 review 决策。登记成功与越权拒绝都落 events 留证并触发面向用户的飞书通知（含 Issue/PR 号、质疑摘要、登记人 agent_type）。review-pass/review-reject 的节点 owner 决策权限不变；pending-review 越权返回结构化 403（error_code=review_owner_mismatch，附 owner 与 suggested_actions）且不写任何 issue 字段。Session-only (tk_)；repo 匹配；非审查阶段或已完成/已取消的 Issue 返回 409 review_point_not_open。",
-        "operationId": "issues_review-points",
+        "summary": "Agent decides review passed",
+        "description": "Agent 判定用户已通过审核，只能推进、不能终态：target=processing → pending_review→processing（继续），末节点归一 pending_review；target=done 一律 400（需求完成只能由人工 confirm-done）。响应回读 issue 表真实 status 并返回 changed(bool)；未命中附 reason（already_target/terminal/not_pending_review/agent_finalize_forbidden）。Session-only (tk_)，repo 匹配，devops agent。",
+        "operationId": "issues_review-pass",
         "parameters": [
           {
             "name": "issue_id",
@@ -25043,7 +24703,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/_ReviewPointsBody"
+                "$ref": "#/components/schemas/_ReviewPassBody"
               }
             }
           }
@@ -38037,6 +37697,1852 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/obs/alerts": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Observability alerts (banner + panel)",
+        "description": "Alert banner and panel data for the Observability overview: firing summary plus recent events and the rule list. User-facing results only ever contain level='user' events on repositories visible to the caller; platform-level rules (DB pool, aborted connects, all-runtimes-offline, HTTP 5xx) are never returned here.",
+        "operationId": "obs_alerts",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Status"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 50,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/alerts/{event_id}/silence": {
+      "post": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Silence an alert event",
+        "description": "Silence an alert event for N minutes (notifications suppressed, the event is still recorded). Only events on the caller's visible repositories can be silenced; anything else returns 404.",
+        "operationId": "obs_alert_silence",
+        "parameters": [
+          {
+            "name": "event_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Event Id"
+            }
+          },
+          {
+            "name": "minutes",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 60,
+              "title": "Minutes"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/alerts/test-notify": {
+      "post": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Send a test alert to myself",
+        "description": "Send a test alert message to the caller's own IM identity (via their own chat bot) so the notification channel can be verified end to end. Returns reason=no_open_id / no_bot / send_failed when it cannot be delivered.",
+        "operationId": "obs_alert_test_notify",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/obs/alerts/serial-pr/release": {
+      "post": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Manually release a blocked serial PR",
+        "description": "Issue #6704: manually release a PR stuck in the serial-PR blocked state. Only repositories visible to the caller can be released (404 otherwise), and only PRs currently in the blocked state are accepted (404); invalid arguments return 400 and a failed release write returns 5xx. The PR is excluded from the blocked metrics for the release TTL (GRAPE_SERIAL_PR_RELEASE_TTL_DAYS, default 30d), its firing serial-PR alert events are resolved immediately, and the release is audited (who/when/why). Returns the repository's blocked count before and after the release.",
+        "operationId": "obs_alert_serial_pr_release",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SerialPRReleaseBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/patrol/findings": {
+      "get": {
+        "tags": [
+          "patrol"
+        ],
+        "summary": "Patrol findings list",
+        "description": "Read-only anomaly list from the chain patrol scanner (broken handoff chains, zombie tasks, stalled issues). Unowned findings are pinned to the top.",
+        "operationId": "grape_t_patrol_findings_list",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "filter by status (open/claiming/compensated/dismissed/false_positive/permanent_failure/needs_human)",
+              "default": "",
+              "title": "Status"
+            },
+            "description": "filter by status (open/claiming/compensated/dismissed/false_positive/permanent_failure/needs_human)"
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "filter by kind (broken_chain/zombie_running_signal/...)",
+              "default": "",
+              "title": "Kind"
+            },
+            "description": "filter by kind (broken_chain/zombie_running_signal/...)"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 500,
+              "minimum": 1,
+              "default": 100,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/patrol/findings/{finding_id}/dismiss": {
+      "post": {
+        "tags": [
+          "patrol"
+        ],
+        "summary": "Dismiss a patrol finding",
+        "description": "Mark a finding as dismissed (false alarm acknowledged by the repo owner). Ownership enforced: only the finding owner or an admin can dismiss (unowned findings are admin-only). Read-only scan keeps re-detecting, but the unique constraint keeps the dismissed row stable.",
+        "operationId": "grape_t_patrol_findings_dismiss",
+        "parameters": [
+          {
+            "name": "finding_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Finding Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DismissBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/im/status": {
+      "get": {
+        "tags": [
+          "im"
+        ],
+        "summary": "Im Engine Status",
+        "operationId": "im_engine_status_api_im_status_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/im/outbound": {
+      "get": {
+        "tags": [
+          "im"
+        ],
+        "summary": "Im Outbound",
+        "operationId": "im_outbound_api_im_outbound_get",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Status"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/im/outbound/{out_track_id}/retry": {
+      "post": {
+        "tags": [
+          "im"
+        ],
+        "summary": "Im Outbound Retry",
+        "operationId": "im_outbound_retry_api_im_outbound__out_track_id__retry_post",
+        "parameters": [
+          {
+            "name": "out_track_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Out Track Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/im/installations": {
+      "get": {
+        "tags": [
+          "im"
+        ],
+        "summary": "Im Installations",
+        "operationId": "im_installations_api_im_installations_get",
+        "parameters": [
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/im/channels/health": {
+      "get": {
+        "tags": [
+          "im"
+        ],
+        "summary": "Im Channel Health",
+        "operationId": "im_channel_health_api_im_channels_health_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/im/installations/{installation_id}/recover": {
+      "post": {
+        "tags": [
+          "im"
+        ],
+        "summary": "Im Installation Recover",
+        "operationId": "im_installation_recover_api_im_installations__installation_id__recover_post",
+        "parameters": [
+          {
+            "name": "installation_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Installation Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecoverBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/im/notify-prefs": {
+      "get": {
+        "tags": [
+          "im"
+        ],
+        "summary": "Get user notification preferences",
+        "operationId": "im_notify_prefs_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "put": {
+        "tags": [
+          "im"
+        ],
+        "summary": "Update user notification preferences",
+        "operationId": "im_notify_prefs_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NotifyPrefBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/im/notify-prefs/repos/{repo_key}": {
+      "get": {
+        "tags": [
+          "im"
+        ],
+        "summary": "Get repository notification override",
+        "operationId": "im_notify_pref_repo_get",
+        "parameters": [
+          {
+            "name": "repo_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "put": {
+        "tags": [
+          "im"
+        ],
+        "summary": "Update repository notification override",
+        "operationId": "im_notify_pref_repo_put",
+        "parameters": [
+          {
+            "name": "repo_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NotifyPrefBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "delete": {
+        "tags": [
+          "im"
+        ],
+        "summary": "Delete repository notification override",
+        "operationId": "im_notify_pref_repo_delete",
+        "parameters": [
+          {
+            "name": "repo_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/im/notify-test": {
+      "post": {
+        "tags": [
+          "im"
+        ],
+        "summary": "Im Notify Test",
+        "operationId": "im_notify_test_api_im_notify_test_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NotifyTestBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/im/installations/{installation_id}": {
+      "put": {
+        "tags": [
+          "im"
+        ],
+        "summary": "Im Set Installation Status",
+        "operationId": "im_set_installation_status_api_im_installations__installation_id__put",
+        "parameters": [
+          {
+            "name": "installation_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Installation Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InstallationStatusBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/im/dingtalk/card-setup": {
+      "get": {
+        "tags": [
+          "im"
+        ],
+        "summary": "Im Dingtalk Card Setup",
+        "description": "互动卡片接入状态（前端「卡片按钮」一栏读它）。",
+        "operationId": "im_dingtalk_card_setup_api_im_dingtalk_card_setup_get",
+        "parameters": [
+          {
+            "name": "installation_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "钉钉安装 id",
+              "title": "Installation Id"
+            },
+            "description": "钉钉安装 id"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      },
+      "post": {
+        "tags": [
+          "im"
+        ],
+        "summary": "Im Dingtalk Card Setup Save",
+        "description": "一键启用：校验模板 + 权限 → 写安装配置 → 引擎 ≤30s 热重建生效。\n\nA2（当前）：用户先在卡片平台导入 `docs/weekly-09/templates/im_card_v1.json` 并发布，\n把 cardTemplateId 交给这里；本接口调一次 create 探活，成功才算配置正确\n（探活只建实例不投放，用户侧无感知）。\nA1（后续增强）：template_id 传空 + `auto=true` 时改为调「卡片平台模板复制」自动开模板。",
+        "operationId": "im_dingtalk_card_setup_save_api_im_dingtalk_card_setup_post",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DingtalkCardSetupBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/track/collect": {
+      "post": {
+        "tags": [
+          "track"
+        ],
+        "summary": "上报埋点批次（认证通道）",
+        "operationId": "track_collect",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Payload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "202": {
+            "description": "已接收"
+          },
+          "400": {
+            "description": "报文非法"
+          },
+          "403": {
+            "description": "凭证类型不允许"
+          },
+          "429": {
+            "description": "配额用尽"
+          },
+          "503": {
+            "description": "过载"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/track/device-token": {
+      "post": {
+        "tags": [
+          "track"
+        ],
+        "summary": "为设备换取上报令牌",
+        "operationId": "track_device_token",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "type": "object",
+                "title": "Payload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "签发成功",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "description": "参数缺失"
+          },
+          "403": {
+            "description": "凭证类型不允许"
+          },
+          "404": {
+            "description": "通道未启用"
+          },
+          "429": {
+            "description": "签发配额用尽"
+          },
+          "503": {
+            "description": "过载"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/version-gate": {
+      "get": {
+        "tags": [
+          "version-gate"
+        ],
+        "summary": "Version gate for grape clients",
+        "description": "Read-only version gate for the two first-party clients (grape-dsh, grape-kit). Values come from runtime meta (version_gate:<service>:<recommend|required>_min_version) and take effect on the next request without a redeploy. Comparison rule for clients: parse the first three numeric segments (1.1.9+track2 -> 1.1.9, 1.1 -> 1.1.0); installed < required_min_version means the client must upgrade (feature unavailable); installed < recommend_min_version means an upgrade is suggested (dismissible). An empty string means no limit for that tier. Fail-open: missing keys, malformed values or a meta read error return empty strings, never 5xx.",
+        "operationId": "version_gate_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Version Gate Get"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/devbox/credentials/status": {
+      "get": {
+        "tags": [
+          "devbox"
+        ],
+        "summary": "Check current user's existing auto-provisioned DevBox credential",
+        "description": "Returns whether the current user already holds an active auto-provisioned DevBox sandbox credential (one per user), plus its id/name/scope for display. No secrets returned. The UI uses this to show the existing credential instead of the generation form.",
+        "operationId": "devbox_credentials_status",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/devbox/credentials/install-status": {
+      "get": {
+        "tags": [
+          "devbox"
+        ],
+        "summary": "Poll the current user's latest auto-install record state",
+        "description": "Second-phase fourth-card polling: after POST /api/devbox/credentials queues an install record, the UI polls this endpoint for the record's lifecycle state (queued/dispatched/succeeded/failed/aborted) plus failure_reason and a log_excerpt tail when terminal. Owner-scoped: only the record's own user can read it; no secrets returned.",
+        "operationId": "devbox_credentials_install_status",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/devbox/credentials": {
+      "post": {
+        "tags": [
+          "devbox"
+        ],
+        "summary": "Create DevBox sandbox credential via AK/SK auto-provision",
+        "description": "Resolves the DevBox credential source for the current user: an already-bound DevBox API key is reused as-is; otherwise the user's Huawei Cloud AK/SK (from General Settings) is signed against the admin-configured relay endpoint to mint a new DevBox API key. The credential is stored with the standard sandbox credential chain (encrypted) and a validate_cred Worker job is queued. Returns 200 with validation pending (contract-stable): the control plane never calls the sandbox API. Limit: one auto-provisioned devbox credential per user; revoke first to regenerate. Relay keys are rolled back (deleted) if the credential cannot be stored. Contract: HTTP 200 + additive {job_id, status}; templates_detected is deprecated, always 0 (int), and removed in 2.4.0.",
+        "operationId": "devbox_credentials_auto_create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DevBoxAutoCredBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DevBoxCredentialCreateResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/devbox/credentials/revalidate": {
+      "post": {
+        "tags": [
+          "devbox"
+        ],
+        "summary": "Re-queue DevBox credential validation via a Worker job",
+        "description": "Re-runs the deferred credential validation for the current user's DevBox credential. Personal/repo credentials are probed first: valid credentials are kept (409 already_valid), pending ones stay queued, and invalid/missing ones are re-minted via AK/SK only after the old relay key is reclaimed (409 reissue_requires_revoke when it cannot be reclaimed; 400 aksk_missing when no AK/SK is configured). Optionally, admins may pass provider_id (global path): it only probes the Provider's already-bound API key and never exchanges credentials. The control plane never calls the sandbox API: the job stays queued until a bound Worker claims it. 409 when already valid or validating, or when the provider's credential reference is broken (credential_missing / api_key_missing).",
+        "operationId": "devbox_credentials_revalidate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DevBoxRevalidateBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/dashboard/ops/probe-now": {
+      "get": {
+        "tags": [
+          "dashboard"
+        ],
+        "summary": "Probe Engines Now",
+        "operationId": "dashboard_ops_probe_now",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/dashboard/ops/error-logs/sources": {
+      "get": {
+        "tags": [
+          "dashboard"
+        ],
+        "summary": "Get Error Log Sources",
+        "operationId": "dashboard_ops_error_log_sources",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/dashboard/ops/error-logs": {
+      "get": {
+        "tags": [
+          "dashboard"
+        ],
+        "summary": "Get Error Logs",
+        "operationId": "dashboard_ops_error_logs",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 100,
+              "title": "Limit"
+            }
+          },
+          {
+            "name": "level",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Level"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "user_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "User Id"
+            }
+          },
+          {
+            "name": "source",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "",
+              "title": "Source"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/dashboard/ops/a2a-health": {
+      "get": {
+        "tags": [
+          "dashboard"
+        ],
+        "summary": "Get A2A Health",
+        "operationId": "dashboard_ops_a2a_health",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "dual"
+      }
+    },
+    "/api/settings/event-action-filters": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "List event action filter rules",
+        "description": "Lists all event action filter rules (hot-reloadable).",
+        "operationId": "settings_event_action_filters",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      },
+      "post": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Add event action filter rule",
+        "description": "Adds an event action filter rule (idempotent: skips an existing event_type x action combo).",
+        "operationId": "settings_event_action_rule_create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EventActionFilterBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
+    "/api/settings/event-action-filters/{rule_id}": {
+      "put": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Update event action filter rule",
+        "description": "Updates an event action filter rule (allow/actor/changes/side-effect/priority/enabled; hot within 30s).",
+        "operationId": "settings_event_action_rule_update",
+        "parameters": [
+          {
+            "name": "rule_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Rule Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EventActionFilterUpdateBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      },
+      "delete": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Delete event action filter rule",
+        "description": "Deletes an event action filter rule (no rules = allow all).",
+        "operationId": "settings_event_action_rule_delete",
+        "parameters": [
+          {
+            "name": "rule_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Rule Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/obs/overview": {
       "get": {
         "tags": [
@@ -38182,143 +39688,6 @@
                 }
               ],
               "title": "Limit"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/alerts": {
-      "get": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Observability alerts (banner + panel)",
-        "description": "Alert banner and panel data for the Observability overview: firing summary plus recent events and the rule list. User-facing results only ever contain level='user' events on repositories visible to the caller; platform-level rules (DB pool, aborted connects, all-runtimes-offline, HTTP 5xx) are never returned here.",
-        "operationId": "obs_alerts",
-        "parameters": [
-          {
-            "name": "status",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Status"
-            }
-          },
-          {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 50,
-              "title": "Limit"
-            }
-          },
-          {
-            "name": "repo",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Repo"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/alerts/{event_id}/silence": {
-      "post": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Silence an alert event",
-        "description": "Silence an alert event for N minutes (notifications suppressed, the event is still recorded). Only events on the caller's visible repositories can be silenced; anything else returns 404.",
-        "operationId": "obs_alert_silence",
-        "parameters": [
-          {
-            "name": "event_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Event Id"
-            }
-          },
-          {
-            "name": "minutes",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 60,
-              "title": "Minutes"
             }
           }
         ],
@@ -38510,90 +39879,6 @@
             }
           }
         ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/alerts/test-notify": {
-      "post": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Send a test alert to myself",
-        "description": "Send a test alert message to the caller's own IM identity (via their own chat bot) so the notification channel can be verified end to end. Returns reason=no_open_id / no_bot / send_failed when it cannot be delivered.",
-        "operationId": "obs_alert_test_notify",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/obs/alerts/serial-pr/release": {
-      "post": {
-        "tags": [
-          "observability"
-        ],
-        "summary": "Manually release a blocked serial PR",
-        "description": "Issue #6704: manually release a PR stuck in the serial-PR blocked state. Only repositories visible to the caller can be released (404 otherwise), and only PRs currently in the blocked state are accepted (404); invalid arguments return 400 and a failed release write returns 5xx. The PR is excluded from the blocked metrics for the release TTL (GRAPE_SERIAL_PR_RELEASE_TTL_DAYS, default 30d), its firing serial-PR alert events are resolved immediately, and the release is audited (who/when/why). Returns the repository's blocked count before and after the release.",
-        "operationId": "obs_alert_serial_pr_release",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SerialPRReleaseBody"
-              }
-            }
-          },
-          "required": true
-        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -40409,148 +41694,6 @@
         "x-token-scope": "dual"
       }
     },
-    "/api/patrol/findings": {
-      "get": {
-        "tags": [
-          "patrol"
-        ],
-        "summary": "Patrol findings list",
-        "description": "Read-only anomaly list from the chain patrol scanner (broken handoff chains, zombie tasks, stalled issues). Unowned findings are pinned to the top.",
-        "operationId": "grape_t_patrol_findings_list",
-        "parameters": [
-          {
-            "name": "status",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "description": "filter by status (open/claiming/compensated/dismissed/false_positive/permanent_failure/needs_human)",
-              "default": "",
-              "title": "Status"
-            },
-            "description": "filter by status (open/claiming/compensated/dismissed/false_positive/permanent_failure/needs_human)"
-          },
-          {
-            "name": "kind",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "description": "filter by kind (broken_chain/zombie_running_signal/...)",
-              "default": "",
-              "title": "Kind"
-            },
-            "description": "filter by kind (broken_chain/zombie_running_signal/...)"
-          },
-          {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "maximum": 500,
-              "minimum": 1,
-              "default": 100,
-              "title": "Limit"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      }
-    },
-    "/api/patrol/findings/{finding_id}/dismiss": {
-      "post": {
-        "tags": [
-          "patrol"
-        ],
-        "summary": "Dismiss a patrol finding",
-        "description": "Mark a finding as dismissed (false alarm acknowledged by the repo owner). Ownership enforced: only the finding owner or an admin can dismiss (unowned findings are admin-only). Read-only scan keeps re-detecting, but the unique constraint keeps the dismissed row stable.",
-        "operationId": "grape_t_patrol_findings_dismiss",
-        "parameters": [
-          {
-            "name": "finding_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Finding Id"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/DismissBody"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "user_only"
-      }
-    },
     "/api/patrol/scan": {
       "post": {
         "tags": [
@@ -40632,1107 +41775,6 @@
           }
         ],
         "x-token-scope": "user_only"
-      }
-    },
-    "/api/im/status": {
-      "get": {
-        "tags": [
-          "im"
-        ],
-        "summary": "Im Engine Status",
-        "operationId": "im_engine_status_api_im_status_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/im/outbound": {
-      "get": {
-        "tags": [
-          "im"
-        ],
-        "summary": "Im Outbound",
-        "operationId": "im_outbound_api_im_outbound_get",
-        "parameters": [
-          {
-            "name": "status",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Status"
-            }
-          },
-          {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "default": 50,
-              "title": "Limit"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/im/outbound/{out_track_id}/retry": {
-      "post": {
-        "tags": [
-          "im"
-        ],
-        "summary": "Im Outbound Retry",
-        "operationId": "im_outbound_retry_api_im_outbound__out_track_id__retry_post",
-        "parameters": [
-          {
-            "name": "out_track_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Out Track Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/im/installations": {
-      "get": {
-        "tags": [
-          "im"
-        ],
-        "summary": "Im Installations",
-        "operationId": "im_installations_api_im_installations_get",
-        "parameters": [
-          {
-            "name": "repo",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Repo"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/im/channels/health": {
-      "get": {
-        "tags": [
-          "im"
-        ],
-        "summary": "Im Channel Health",
-        "operationId": "im_channel_health_api_im_channels_health_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/im/installations/{installation_id}/recover": {
-      "post": {
-        "tags": [
-          "im"
-        ],
-        "summary": "Im Installation Recover",
-        "operationId": "im_installation_recover_api_im_installations__installation_id__recover_post",
-        "parameters": [
-          {
-            "name": "installation_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Installation Id"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/RecoverBody"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/im/notify-prefs": {
-      "get": {
-        "tags": [
-          "im"
-        ],
-        "summary": "Get user notification preferences",
-        "operationId": "im_notify_prefs_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      },
-      "put": {
-        "tags": [
-          "im"
-        ],
-        "summary": "Update user notification preferences",
-        "operationId": "im_notify_prefs_put",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/NotifyPrefBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/im/notify-prefs/repos/{repo_key}": {
-      "get": {
-        "tags": [
-          "im"
-        ],
-        "summary": "Get repository notification override",
-        "operationId": "im_notify_pref_repo_get",
-        "parameters": [
-          {
-            "name": "repo_key",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Repo Key"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      },
-      "put": {
-        "tags": [
-          "im"
-        ],
-        "summary": "Update repository notification override",
-        "operationId": "im_notify_pref_repo_put",
-        "parameters": [
-          {
-            "name": "repo_key",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Repo Key"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/NotifyPrefBody"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      },
-      "delete": {
-        "tags": [
-          "im"
-        ],
-        "summary": "Delete repository notification override",
-        "operationId": "im_notify_pref_repo_delete",
-        "parameters": [
-          {
-            "name": "repo_key",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Repo Key"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/im/notify-test": {
-      "post": {
-        "tags": [
-          "im"
-        ],
-        "summary": "Im Notify Test",
-        "operationId": "im_notify_test_api_im_notify_test_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/NotifyTestBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/im/installations/{installation_id}": {
-      "put": {
-        "tags": [
-          "im"
-        ],
-        "summary": "Im Set Installation Status",
-        "operationId": "im_set_installation_status_api_im_installations__installation_id__put",
-        "parameters": [
-          {
-            "name": "installation_id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Installation Id"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/InstallationStatusBody"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/im/dingtalk/card-setup": {
-      "get": {
-        "tags": [
-          "im"
-        ],
-        "summary": "Im Dingtalk Card Setup",
-        "description": "互动卡片接入状态（前端「卡片按钮」一栏读它）。",
-        "operationId": "im_dingtalk_card_setup_api_im_dingtalk_card_setup_get",
-        "parameters": [
-          {
-            "name": "installation_id",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "description": "钉钉安装 id",
-              "title": "Installation Id"
-            },
-            "description": "钉钉安装 id"
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      },
-      "post": {
-        "tags": [
-          "im"
-        ],
-        "summary": "Im Dingtalk Card Setup Save",
-        "description": "一键启用：校验模板 + 权限 → 写安装配置 → 引擎 ≤30s 热重建生效。\n\nA2（当前）：用户先在卡片平台导入 `docs/weekly-09/templates/im_card_v1.json` 并发布，\n把 cardTemplateId 交给这里；本接口调一次 create 探活，成功才算配置正确\n（探活只建实例不投放，用户侧无感知）。\nA1（后续增强）：template_id 传空 + `auto=true` 时改为调「卡片平台模板复制」自动开模板。",
-        "operationId": "im_dingtalk_card_setup_save_api_im_dingtalk_card_setup_post",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/DingtalkCardSetupBody"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/track/collect": {
-      "post": {
-        "tags": [
-          "track"
-        ],
-        "summary": "上报埋点批次（认证通道）",
-        "operationId": "track_collect",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "additionalProperties": true,
-                "type": "object",
-                "title": "Payload"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "202": {
-            "description": "已接收"
-          },
-          "400": {
-            "description": "报文非法"
-          },
-          "403": {
-            "description": "凭证类型不允许"
-          },
-          "429": {
-            "description": "配额用尽"
-          },
-          "503": {
-            "description": "过载"
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/track/device-token": {
-      "post": {
-        "tags": [
-          "track"
-        ],
-        "summary": "为设备换取上报令牌",
-        "operationId": "track_device_token",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "additionalProperties": true,
-                "type": "object",
-                "title": "Payload"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "签发成功",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "400": {
-            "description": "参数缺失"
-          },
-          "403": {
-            "description": "凭证类型不允许"
-          },
-          "404": {
-            "description": "通道未启用"
-          },
-          "429": {
-            "description": "签发配额用尽"
-          },
-          "503": {
-            "description": "过载"
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/version-gate": {
-      "get": {
-        "tags": [
-          "version-gate"
-        ],
-        "summary": "Version gate for grape clients",
-        "description": "Read-only version gate for the two first-party clients (grape-dsh, grape-kit). Values come from runtime meta (version_gate:<service>:<recommend|required>_min_version) and take effect on the next request without a redeploy. Comparison rule for clients: parse the first three numeric segments (1.1.9+track2 -> 1.1.9, 1.1 -> 1.1.0); installed < required_min_version means the client must upgrade (feature unavailable); installed < recommend_min_version means an upgrade is suggested (dismissible). An empty string means no limit for that tier. Fail-open: missing keys, malformed values or a meta read error return empty strings, never 5xx.",
-        "operationId": "version_gate_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "type": "object",
-                  "title": "Response Version Gate Get"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/devbox/credentials/status": {
-      "get": {
-        "tags": [
-          "devbox"
-        ],
-        "summary": "Check current user's existing auto-provisioned DevBox credential",
-        "description": "Returns whether the current user already holds an active auto-provisioned DevBox sandbox credential (one per user), plus its id/name/scope for display. No secrets returned. The UI uses this to show the existing credential instead of the generation form.",
-        "operationId": "devbox_credentials_status",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/devbox/credentials/install-status": {
-      "get": {
-        "tags": [
-          "devbox"
-        ],
-        "summary": "Poll the current user's latest auto-install record state",
-        "description": "Second-phase fourth-card polling: after POST /api/devbox/credentials queues an install record, the UI polls this endpoint for the record's lifecycle state (queued/dispatched/succeeded/failed/aborted) plus failure_reason and a log_excerpt tail when terminal. Owner-scoped: only the record's own user can read it; no secrets returned.",
-        "operationId": "devbox_credentials_install_status",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/devbox/credentials": {
-      "post": {
-        "tags": [
-          "devbox"
-        ],
-        "summary": "Create DevBox sandbox credential via AK/SK auto-provision",
-        "description": "Resolves the DevBox credential source for the current user: an already-bound DevBox API key is reused as-is; otherwise the user's Huawei Cloud AK/SK (from General Settings) is signed against the admin-configured relay endpoint to mint a new DevBox API key. The credential is stored with the standard sandbox credential chain (encrypted) and a validate_cred Worker job is queued. Returns 200 with validation pending (contract-stable): the control plane never calls the sandbox API. Limit: one auto-provisioned devbox credential per user; revoke first to regenerate. Relay keys are rolled back (deleted) if the credential cannot be stored. Contract: HTTP 200 + additive {job_id, status}; templates_detected is deprecated, always 0 (int), and removed in 2.4.0.",
-        "operationId": "devbox_credentials_auto_create",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/DevBoxAutoCredBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DevBoxCredentialCreateResponse"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
-    "/api/devbox/credentials/revalidate": {
-      "post": {
-        "tags": [
-          "devbox"
-        ],
-        "summary": "Re-queue DevBox credential validation via a Worker job",
-        "description": "Re-runs the deferred credential validation for the current user's DevBox credential. Personal/repo credentials are probed first: valid credentials are kept (409 already_valid), pending ones stay queued, and invalid/missing ones are re-minted via AK/SK only after the old relay key is reclaimed (409 reissue_requires_revoke when it cannot be reclaimed; 400 aksk_missing when no AK/SK is configured). Optionally, admins may pass provider_id (global path): it only probes the Provider's already-bound API key and never exchanges credentials. The control plane never calls the sandbox API: the job stays queued until a bound Worker claims it. 409 when already valid or validating, or when the provider's credential reference is broken (credential_missing / api_key_missing).",
-        "operationId": "devbox_credentials_revalidate",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/DevBoxRevalidateBody"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "title": "Body"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
       }
     }
   },
@@ -45325,6 +45367,39 @@
             "title": "Spec",
             "default": ""
           },
+          "mem_available_mb": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mem Available Mb"
+          },
+          "busy_slots": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Busy Slots"
+          },
+          "max_concurrent": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Concurrent"
+          },
           "acp_state_db_bytes": {
             "type": "number",
             "title": "Acp State Db Bytes",
@@ -45841,6 +45916,39 @@
             "type": "string",
             "title": "Spec",
             "default": ""
+          },
+          "mem_available_mb": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mem Available Mb"
+          },
+          "busy_slots": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Busy Slots"
+          },
+          "max_concurrent": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Concurrent"
           },
           "acp_state_db_bytes": {
             "type": "number",
@@ -47380,6 +47488,24 @@
         "title": "OAuthRegisterBody",
         "description": "OAuth 未绑定用户注册新 Grape 账号。"
       },
+      "ObsLogsBackfillBody": {
+        "properties": {
+          "since": {
+            "type": "string",
+            "title": "Since"
+          },
+          "until": {
+            "type": "string",
+            "title": "Until",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "since"
+        ],
+        "title": "ObsLogsBackfillBody"
+      },
       "OrgDefault": {
         "properties": {
           "org_id": {
@@ -47954,6 +48080,32 @@
           },
           "meta": {
             "$ref": "#/components/schemas/ProjectInfoMeta"
+          },
+          "full": {
+            "type": "boolean",
+            "title": "Full",
+            "default": true
+          },
+          "summary": {
+            "type": "boolean",
+            "title": "Summary",
+            "default": false
+          },
+          "truncated": {
+            "type": "boolean",
+            "title": "Truncated",
+            "default": false
+          },
+          "summary_chars": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Summary Chars"
           }
         },
         "type": "object",
@@ -49057,6 +49209,22 @@
             "type": "integer",
             "title": "Pid",
             "default": 0
+          },
+          "spec": {
+            "type": "string",
+            "title": "Spec",
+            "default": ""
+          },
+          "max_concurrent": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Concurrent"
           }
         },
         "type": "object",
@@ -51411,6 +51579,22 @@
         "type": "object",
         "title": "_ReviewPassBody"
       },
+      "_ReviewPointsBody": {
+        "properties": {
+          "review_points": {
+            "type": "string",
+            "title": "Review Points",
+            "default": ""
+          },
+          "references": {
+            "type": "string",
+            "title": "References",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "_ReviewPointsBody"
+      },
       "_ReviewRejectBody": {
         "properties": {
           "target": {
@@ -52270,21 +52454,82 @@
         "type": "object",
         "title": "DevBoxRevalidateBody"
       },
-      "_ReviewPointsBody": {
+      "FeedbackBody": {
         "properties": {
-          "review_points": {
-            "type": "string",
-            "title": "Review Points",
-            "default": ""
+          "seq": {
+            "type": "integer",
+            "title": "Seq"
           },
-          "references": {
+          "feedback_type": {
             "type": "string",
-            "title": "References",
+            "title": "Feedback Type",
+            "default": "create_issue"
+          },
+          "comment": {
+            "type": "string",
+            "title": "Comment",
             "default": ""
           }
         },
         "type": "object",
-        "title": "_ReviewPointsBody"
+        "required": [
+          "seq"
+        ],
+        "title": "FeedbackBody"
+      },
+      "ConfigBody": {
+        "properties": {
+          "sandbox_mode": {
+            "type": "string",
+            "title": "Sandbox Mode",
+            "default": "required"
+          },
+          "degrade_policy": {
+            "type": "string",
+            "title": "Degrade Policy",
+            "default": "compatible"
+          }
+        },
+        "type": "object",
+        "title": "ConfigBody"
+      },
+      "WhitelistBody": {
+        "properties": {
+          "backend_name": {
+            "type": "string",
+            "title": "Backend Name"
+          },
+          "domain": {
+            "type": "string",
+            "title": "Domain"
+          },
+          "method": {
+            "type": "string",
+            "title": "Method"
+          },
+          "path_prefix": {
+            "type": "string",
+            "title": "Path Prefix",
+            "default": "*"
+          },
+          "scheme": {
+            "type": "string",
+            "title": "Scheme",
+            "default": "https"
+          },
+          "port": {
+            "type": "integer",
+            "title": "Port",
+            "default": 443
+          }
+        },
+        "type": "object",
+        "required": [
+          "backend_name",
+          "domain",
+          "method"
+        ],
+        "title": "WhitelistBody"
       }
     },
     "securitySchemes": {
@@ -52381,6 +52626,7 @@
       "/api/issues/{issue_id}/qa-conclusion",
       "/api/issues/{issue_id}/reactivate",
       "/api/issues/{issue_id}/recover-failed",
+      "/api/issues/{issue_id}/review-points",
       "/api/issues/{issue_id}/workspace/rebuild",
       "/api/issues/{issue_id}/workspace/repush",
       "/api/issues/{issue_id}/workspace/reset",
@@ -52390,16 +52636,6 @@
       "/api/issues/{owner}/{repo}/scene-options",
       "/api/latency/report",
       "/api/obs/alerts/serial-pr/release",
-      "/api/obs/incident-issue",
-      "/api/obs/lock-hold",
-      "/api/obs/plugin-calls",
-      "/api/obs/plugin-calls/summary",
-      "/api/obs/plugin-coverage",
-      "/api/obs/pr-family",
-      "/api/obs/pr-family/recurrence",
-      "/api/obs/queue-triage",
-      "/api/obs/sandbox-resource",
-      "/api/obs/sandbox-setup",
       "/api/orgs/{org_id}/dispatches/{dispatch_id}/context/files",
       "/api/orgs/{org_id}/provision/upgrade",
       "/api/orgs/{org_id}/transfer-owner",
@@ -52445,7 +52681,35 @@
       "/api/track/device-token",
       "/api/version-gate"
     ],
-    "removed": [],
+    "removed": [
+      "/api/dashboard/ops/a2a-health",
+      "/api/dashboard/ops/error-logs",
+      "/api/dashboard/ops/error-logs/sources",
+      "/api/dashboard/ops/probe-now",
+      "/api/obs/alerts/rules/{rule_id}/notify",
+      "/api/obs/alerts/rules/{rule_id}/threshold",
+      "/api/obs/alerts/rules/{rule_id}/toggle",
+      "/api/obs/events",
+      "/api/obs/events/failed-result-gap",
+      "/api/obs/logs",
+      "/api/obs/logs/sources",
+      "/api/obs/metrics/series",
+      "/api/obs/overview",
+      "/api/obs/runtimes/history",
+      "/api/obs/slo",
+      "/api/obs/slo/{slo_id}",
+      "/api/obs/tokens/engines",
+      "/api/obs/tokens/issues/{issue_id}/stages",
+      "/api/obs/tokens/stages",
+      "/api/obs/tokens/tasks",
+      "/api/obs/trace",
+      "/api/obs/trace/stamp",
+      "/api/obs/trace/{trace}",
+      "/api/patrol/pipeline-advance",
+      "/api/patrol/scan",
+      "/api/settings/event-action-filters",
+      "/api/settings/event-action-filters/{rule_id}"
+    ],
     "deprecated": [
       "/api/dashboard/efficiency"
     ],
@@ -52664,7 +52928,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 548,
+  "x-endpoint-count": 549,
   "x-groups": [
     "a2a",
     "agents",
@@ -52711,6 +52975,13 @@
     "track",
     "version"
   ],
-  "x-source-commit": "e5348c985f",
-  "x-generated-at": "2026-12-26T19:52:53.216066+00:00"
+  "x-source-commit": "e48585f515",
+  "x-generated-at": "2026-12-28T01:49:00.098254+00:00",
+  "tags": [],
+  "x-contract-missing-groups": [
+    "patrol"
+  ],
+  "x-contract-missing-operations": 0,
+  "x-contract-complete": false,
+  "x-contract-degraded-reason": "OpenAPI contract degraded: missing command groups [patrol]; endpoint_count=512 (baseline exact=549, baseline groups=44). Refusing to serve a contract that deviates from the baseline (see contracts/openapi_baseline.json and contracts/required_operations.json). For intentional changes, re-baseline: python scripts/regenerate_openapi.py --update-baseline --reason '<contract change note>'"
 }
