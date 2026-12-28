@@ -10,8 +10,9 @@
 3. `src/domains/runtime/agents/executor.py`：ACP 与通用两条流式执行链在 env_extra 合并后归一；
    `prepare_env` 成功后安装 shell shim；收尾清理 auth 文件、shim 与陈旧 shim。
 4. 启动脚本：
-   - `scripts/start-worker.sh`、`start-worker.sh`、`scripts/start-worker.ps1` 在 daemon 分支前
-     归一导出，文件异常非零退出。
+   - `scripts/start-worker.sh`、`scripts/start-worker.ps1` 在 daemon 分支前归一导出
+     （runtime.env 先按三口径加载），文件异常非零退出。dev 已合并根目录启动器，不再维护
+     单独 `start-worker.sh` 副本。
    - `scripts/install-worker.sh` 内嵌生成脚本同步（生产 root/systemd 路径）。
 5. 文档：`docs/issue-4758/*`、`grape-cli-reference.md` 凭据通道登记。
 
@@ -26,6 +27,23 @@
 
 回归：`test_dsh_runtime.py`、`test_issue_3424_task_env_file.py`、`test_executor_token_env.py`、
 `test_issue_5370_codearts_wrapper_provision.py`、`test_legacy_entrypoint_compat.py`。
+
+## 第三轮整改（PR #3256 架构守护 3.0，12-23）
+
+- **F1/A9 凭据隔离**：`normalize_session_token_env(..., cwd=...)` 只把任务自建（任务 cwd 下
+  常规 `.grape-sess-*.tok`，拒绝 symlink）的 `GRAPE_AUTH_FILE` 刷新为显式 token；worker 注入的
+  共享凭据文件只告警、保持原内容，并从任务 env 移除 `GRAPE_AUTH_FILE` 使显式 token 生效。
+  `agent.py` / executor 两条执行链均传入任务 `cwd` 与 `task_id`。补共享文件不被覆写、跨 cwd
+  同名文件不被覆写、并发任务不串写等回归用例。
+- **F3/C3 结构化审计**：新增 `audit_credential_file_event`（`credential_file_audit` JSON，
+  含 source/task_id/path/action/result，不含 token 明文/密文），覆盖凭据文件刷新成功/跳过/
+  失败、shim 创建、凭据/shim/任务 env 清理、任务 env 文件落盘成功路径。
+- **CS4-21 临时文件清理**：`_sync_auth_file_to_explicit` 在 `finally` 清理 `.sync` 副本，
+  失败路径不再残留；补 `os.replace` 失败用例。
+- **CS2-01 前缀复用**：`_hook_bash_env` 改用 `task_env_file.ENV_FILE_PREFIX`。
+- **范围收敛**：分支 rebase 到 gitcode `dev` 尖端，仅保留 3 个 #4758 提交；#5371 的
+  `probe_dispatch` 300s 预算与 #3424 的 `task_env_file` 均已在 dev 基线（F2 不再由本 PR
+  引入，数值待多引擎冷启动 p95 实测另单决策）。
 
 ## 复审整改（PR #3256 QA 第二轮）
 

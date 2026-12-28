@@ -3,6 +3,7 @@
 覆盖四态：仅文件 / 仅显式 / 两者并存 / 文件异常；并验证 shell shim 与启动脚本行为。
 """
 import os
+import time
 import stat
 import subprocess
 
@@ -336,7 +337,7 @@ def test_worker_start_credential_matrix(tmp_path, lifecycle):
 
 
 @pytest.mark.parametrize(
-    "relpath", ["scripts/start-worker.sh", "start-worker.sh", "scripts/start-worker.ps1"]
+    "relpath", ["scripts/start-worker.sh", "scripts/start-worker.ps1"]
 )
 def test_credential_block_precedes_identity_branch(relpath):
     """F6：凭据归一在所有启动脚本里都先于 daemon/身份分支执行（口径不因身份而变）。"""
@@ -347,3 +348,191 @@ def test_credential_block_precedes_identity_branch(relpath):
     else:
         identity = text.index('if [ "$1" != "--no-daemon" ]')
     assert cred < identity, f"{relpath} 凭据归一必须在 daemon/身份分支之前"
+
+
+# ---------------------------------------------------------------------------
+# QA 架构守护 3.0 整改（PR #3256 第三轮）：F1 凭据隔离 / F3 审计 / CS4-21 临时文件
+# ---------------------------------------------------------------------------
+
+def test_explicit_token_leaves_inherited_worker_auth_file_untouched(tmp_path, caplog):
+    """F1/A9：worker 注入的共享凭据文件不得被任务 token 覆写，且任务 env 不再指向它。"""
+    import json
+    import logging
+
+    worker_dir = tmp_path / "worker"
+    worker_dir.mkdir()
+    shared = worker_dir / "worker.tok"
+    shared.write_text("tk_worker_shared\n", encoding="utf-8")
+    os.chmod(shared, 0o600)
+    task_cwd = tmp_path / "task"
+    task_cwd.mkdir()
+    env = {SESSION_TOKEN_ENV: "tk_explicit_task", AUTH_FILE_ENV: str(shared)}
+
+    with caplog.at_level(logging.INFO, logger="src.domains.runtime.engine.session_token_env"):
+        assert normalize_session_token_env(
+            env, source="task 4758 env", cwd=str(task_cwd), task_id="4758") is True
+
+    assert shared.read_text(encoding="utf-8") == "tk_worker_shared\n"
+    assert env[SESSION_TOKEN_ENV] == "tk_explicit_task"
+    assert AUTH_FILE_ENV not in env, "非任务归属凭据文件不得继续压过显式 token"
+    audit_lines = [r.message for r in caplog.records if "credential_file_audit" in r.message]
+    assert audit_lines, "必须产生结构化审计条目"
+    rec = json.loads(audit_lines[0].split("credential_file_audit ", 1)[1])
+    assert rec["source"] == "task 4758 env"
+    assert rec["task_id"] == "4758"
+    assert rec["path"] == str(shared)
+    assert rec["action"] == "auth_file_refresh"
+    assert rec["result"] == "skipped_non_task_owned"
+    assert "tk_worker_shared" not in caplog.text
+    assert "tk_explicit_task" not in caplog.text
+
+
+def test_task_named_auth_file_outside_task_cwd_is_not_overwritten(tmp_path):
+    """F1：即使文件名匹配 .grape-sess-*.tok，只要不在任务 cwd 也不得覆写。"""
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    auth = other_dir / ".grape-sess-stolen.tok"
+    auth.write_text("tk_other_task\n", encoding="utf-8")
+    task_cwd = tmp_path / "task"
+    task_cwd.mkdir()
+    env = {SESSION_TOKEN_ENV: "tk_explicit_task", AUTH_FILE_ENV: str(auth)}
+    assert normalize_session_token_env(env, cwd=str(task_cwd)) is True
+    assert auth.read_text(encoding="utf-8") == "tk_other_task\n"
+    assert AUTH_FILE_ENV not in env
+
+
+def test_task_owned_auth_file_in_cwd_is_refreshed_with_audit(tmp_path, caplog):
+    """F1/F3：任务自建凭据文件位于任务 cwd 时照常刷新并写成功审计。"""
+    import json
+    import logging
+
+    auth = _auth_file(tmp_path, "tk_stale\n")
+    env = {SESSION_TOKEN_ENV: "tk_explicit", AUTH_FILE_ENV: auth,
+           "GRAPE_TASK_ID": "4758"}
+    with caplog.at_level(logging.INFO, logger="src.domains.runtime.engine.session_token_env"):
+        assert normalize_session_token_env(env, source="task 4758 env", cwd=str(tmp_path)) is True
+
+    assert open(auth, encoding="utf-8").read().strip() == "tk_explicit"
+    recs = [json.loads(r.message.split("credential_file_audit ", 1)[1])
+            for r in caplog.records if "credential_file_audit" in r.message]
+    ok = [r for r in recs if r["action"] == "auth_file_refresh" and r["result"] == "ok"]
+    assert ok and ok[0]["path"] == auth and ok[0]["task_id"] == "4758"
+    assert "tk_explicit" not in caplog.text and "tk_stale" not in caplog.text
+
+
+def test_concurrent_tasks_never_overwrite_shared_worker_auth_file(tmp_path):
+    """F1 并发展景：多任务显式 token 并发归一，共享 worker 凭据文件保持不变。"""
+    shared = tmp_path / "worker-auth.tok"
+    shared.write_text("tk_worker_shared\n", encoding="utf-8")
+    results = []
+    for i in range(8):
+        task_cwd = tmp_path / f"task-{i}"
+        task_cwd.mkdir()
+        env = {SESSION_TOKEN_ENV: f"tk_task_{i}", AUTH_FILE_ENV: str(shared)}
+        results.append((normalize_session_token_env(
+            env, source=f"task {i} env", cwd=str(task_cwd), task_id=str(i)),
+            env.get(SESSION_TOKEN_ENV), AUTH_FILE_ENV in env))
+    assert all(ok and tok == f"tk_task_{i}" and not has_auth
+               for i, (ok, tok, has_auth) in enumerate(results))
+    assert shared.read_text(encoding="utf-8") == "tk_worker_shared\n"
+
+
+def test_sync_failure_cleans_up_tmp_credential_copy(tmp_path, monkeypatch, caplog):
+    """CS4-21：os.replace 失败时不得残留 .sync 凭据副本，且记录失败审计。"""
+    import json
+    import logging
+
+    from src.domains.runtime.engine import session_token_env as ste
+
+    auth = _auth_file(tmp_path, "tk_stale\n")
+    env = {SESSION_TOKEN_ENV: "tk_new", AUTH_FILE_ENV: auth}
+
+    def _boom(_src, _dst):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(ste.os, "replace", _boom)
+    with caplog.at_level(logging.INFO, logger="src.domains.runtime.engine.session_token_env"):
+        assert normalize_session_token_env(env, source="task 9 env", cwd=str(tmp_path)) is True
+    leftovers = list(tmp_path.glob("*.sync"))
+    assert leftovers == [], f"临时凭据副本泄漏: {leftovers}"
+    recs = [json.loads(r.message.split("credential_file_audit ", 1)[1])
+            for r in caplog.records if "credential_file_audit" in r.message]
+    assert any(r["action"] == "auth_file_refresh" and r["result"] == "failed" for r in recs)
+
+
+def test_shim_create_writes_structured_audit(tmp_path, caplog):
+    """F3：shim 创建成功路径写结构化审计（含 source/task_id/path/result，不含 token）。"""
+    import json
+    import logging
+
+    auth = _auth_file(tmp_path, "tk_shim_secret\n")
+    env = {AUTH_FILE_ENV: auth, "GRAPE_TASK_ID": "4758"}
+    with caplog.at_level(logging.INFO, logger="src.domains.runtime.engine.session_token_env"):
+        shim = ensure_auth_file_shell_shim(env, str(tmp_path), source="acp task env")
+    assert shim
+    recs = [json.loads(r.message.split("credential_file_audit ", 1)[1])
+            for r in caplog.records if "credential_file_audit" in r.message]
+    hit = [r for r in recs if r["action"] == "shim_create"]
+    assert hit and hit[0]["path"] == shim and hit[0]["result"] == "ok"
+    assert hit[0]["task_id"] == "4758" and hit[0]["source"] == "acp task env"
+    assert "tk_shim_secret" not in caplog.text
+
+
+def test_cleanup_removal_writes_structured_audit(tmp_path, caplog):
+    """F3：凭据文件/shim/任务 env 文件删除成功路径写结构化审计。"""
+    import json
+    import logging
+
+    from src.domains.runtime.agents.executor import _cleanup_session_auth_file
+
+    auth = _auth_file(tmp_path, "tk_cleanup_secret\n")
+    shim = auth[:-4] + ".sh"
+    with open(shim, "w", encoding="utf-8") as fh:
+        fh.write("# shim\n")
+    env_file = tmp_path / ".grape-task-1234.env"
+    env_file.write_text("export FOO='bar'\n", encoding="utf-8")
+
+    with caplog.at_level(logging.INFO, logger="src.domains.runtime.engine.session_token_env"):
+        _cleanup_session_auth_file(str(tmp_path), auth, time.time(), str(env_file),
+                                   task_id="4758")
+    assert not os.path.exists(auth) and not os.path.exists(shim)
+    assert not env_file.exists()
+    recs = [json.loads(r.message.split("credential_file_audit ", 1)[1])
+            for r in caplog.records if "credential_file_audit" in r.message]
+    removed = {r["path"] for r in recs if r["action"] == "cleanup_remove" and r["result"] == "ok"}
+    shims = {r["path"] for r in recs if r["action"] == "shim_remove" and r["result"] == "ok"}
+    assert auth in removed and str(env_file) in removed and shim in shims
+    assert any(r["task_id"] == "4758" for r in recs)
+    assert "tk_cleanup_secret" not in caplog.text
+
+
+def test_task_env_file_write_writes_structured_audit(tmp_path, caplog):
+    """F3：任务 env 文件落盘成功路径写结构化审计（不含敏感值）。"""
+    import json
+    import logging
+
+    from src.domains.runtime.engine.task_env_file import write_task_env_file
+
+    with caplog.at_level(logging.INFO, logger="src.domains.runtime.engine.session_token_env"):
+        path = write_task_env_file(str(tmp_path), {"VOD_API_TOKEN": "tk_task_env_secret"})
+    assert path and os.path.isfile(path)
+    recs = [json.loads(r.message.split("credential_file_audit ", 1)[1])
+            for r in caplog.records if "credential_file_audit" in r.message]
+    hit = [r for r in recs if r["action"] == "task_env_file_write"]
+    assert hit and hit[0]["path"] == path and hit[0]["result"] == "ok"
+    assert "tk_task_env_secret" not in caplog.text
+
+
+def test_hook_bash_env_uses_task_env_file_prefix(tmp_path):
+    """CS2-01：BASH_ENV 挂接判定复用 task_env_file.ENV_FILE_PREFIX，前缀不漂移。"""
+    from src.domains.runtime.engine.session_token_env import _hook_bash_env
+    from src.domains.runtime.engine.task_env_file import ENV_FILE_PREFIX
+
+    auth = _auth_file(tmp_path, "tk_prefix\n")
+    shim = ensure_auth_file_shell_shim({AUTH_FILE_ENV: auth}, str(tmp_path))
+    assert shim
+    env_file = tmp_path / (ENV_FILE_PREFIX + "beef.env")
+    env_file.write_text("export X=1\n", encoding="utf-8")
+    env = {"BASH_ENV": str(env_file)}
+    _hook_bash_env(env, shim)
+    assert shim in env_file.read_text(encoding="utf-8")

@@ -4724,7 +4724,8 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     # 显式 token 优先；文件异常只留痕不判死任务（worker 启动脚本侧才严格非零退出）。
     try:
         from src.domains.runtime.engine.session_token_env import normalize_session_token_env as _norm_token
-        _norm_token(env, source=f"task {tid} env")
+        _norm_token(env, source=f"task {tid} env", cwd=cwd,
+                    task_id=str(tid))
     except Exception as e:
         log.warning(f"task {tid} session token normalize skipped: {e}")
     try:

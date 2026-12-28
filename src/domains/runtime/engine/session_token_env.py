@@ -15,23 +15,75 @@ worker 任务/接管链路里存在两种凭据通道：显式 ``GRAPE_SESSION_T
   启动脚本重新导出。写一个 0600 shim 并经 ``BASH_ENV`` 在非交互 bash 启动时执行，
   从 ``GRAPE_AUTH_FILE`` 重新导出 token，使技能前置检查与 CLI 口径一致。
 
-导出过程不回显 token、不写日志、不进命令行参数。
+导入过程不回显 token、不写日志、不进命令行参数；凭据文件改写与 shim 创建/清理只写
+结构化审计事件（source/task_id、路径、动作、结果），事件中不含任何 token 明文或密文。
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shlex
+import time
 
-from .task_env_file import register_git_exclude
+from .task_env_file import ENV_FILE_PREFIX, register_git_exclude
 
 log = logging.getLogger(__name__)
 
 SESSION_TOKEN_ENV = "GRAPE_SESSION_TOKEN"
 AUTH_FILE_ENV = "GRAPE_AUTH_FILE"
 AUTH_SHIM_GLOB = ".grape-sess-*.sh"
+_TASK_AUTH_FILE_PREFIX = ".grape-sess-"
+_TASK_AUTH_FILE_SUFFIX = ".tok"
 _AUTH_SHIM_SUFFIX = ".sh"
 _AUTH_SHIM_MODE = 0o600
+
+
+def audit_credential_file_event(action: str, *, source: str = "",
+                                task_id: str = "", path: str = "",
+                                result: str = "ok", detail: str = "") -> None:
+    """凭据/env 文件生命周期结构化审计（C3）：永不包含 token 明文或密文。"""
+    payload = {
+        "event": "credential_file_audit",
+        "ts": round(time.time(), 3),
+        "source": str(source or ""),
+        "task_id": str(task_id or ""),
+        "path": str(path or ""),
+        "action": str(action or ""),
+        "result": str(result or ""),
+        "detail": str(detail or ""),
+    }
+    try:
+        log.info("credential_file_audit %s",
+                 json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    except Exception:  # noqa: BLE001 - 审计序列化失败不得影响主流程
+        pass
+
+
+def _is_task_owned_auth_file(auth_path: str, cwd: str = "") -> bool:
+    """凭据文件归属判定（A9/F1）：只认任务 cwd 下的常规 ``.grape-sess-*.tok``。
+
+    worker 启动环境继承来的共享 ``GRAPE_AUTH_FILE``（任意文件名/目录）不属于任务，
+    绝不能由任务 token 覆写；cwd 为空时仅按任务凭据文件名口径判定，仍拒绝共享文件。
+    """
+    if not auth_path:
+        return False
+    try:
+        if os.path.islink(auth_path):
+            return False
+    except OSError:
+        return False
+    base = os.path.basename(auth_path)
+    if not (base.startswith(_TASK_AUTH_FILE_PREFIX)
+            and base.endswith(_TASK_AUTH_FILE_SUFFIX)):
+        return False
+    if not cwd:
+        return True
+    try:
+        parent = os.path.dirname(os.path.abspath(auth_path))
+        return os.path.realpath(parent) == os.path.realpath(cwd)
+    except OSError:
+        return False
 
 _SHIM_MARKER = "# grape-session-token-shim (Issue #4758)"
 
@@ -59,51 +111,84 @@ def read_auth_file_token(path: str) -> str:
         return "".join(fh.read().split())
 
 
-def _sync_auth_file_to_explicit(auth_path: str, token: str, *, source: str) -> bool:
-    """显式 token 与 ``GRAPE_AUTH_FILE`` 并存时，把文件内容刷新为显式 token。
+def _sync_auth_file_to_explicit(auth_path: str, token: str, *, source: str,
+                                task_id: str = "") -> bool:
+    """显式 token 与任务自建 ``GRAPE_AUTH_FILE`` 并存时，把文件刷新为显式 token。
 
     grape CLI 的通道顺序是 ``--token`` > ``GRAPE_AUTH_FILE`` > ``GRAPE_SESSION_TOKEN``，
     陈旧凭据文件会压过显式 token；dsh 的 shell shim 也只从文件取值。因此两者值不同时
     必须把文件校正到显式 token，否则「显式优先」只在进程 env 内成立、下游 CLI/shell
-    仍拿到旧值。只改写已存在的普通文件，失败留痕不判死任务（显式 token 本身可用）。
+    仍拿到旧值。只改写调用方已确认属于任务的常规文件（见
+    :func:`_is_task_owned_auth_file`），失败留痕不判死任务（显式 token 本身可用）。
     """
+    tmp = f"{auth_path}.{os.getpid()}.sync"
     try:
-        if not os.path.isfile(auth_path):
+        if not os.path.isfile(auth_path) or os.path.islink(auth_path):
             return False
         current = read_auth_file_token(auth_path)
         if current == token:
+            audit_credential_file_event("auth_file_refresh", source=source,
+                                        task_id=task_id, path=auth_path,
+                                        result="unchanged")
             return True
-        tmp = f"{auth_path}.{os.getpid()}.sync"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, _AUTH_SHIM_MODE)
         try:
             os.write(fd, (token + "\n").encode("utf-8"))
         finally:
             os.close(fd)
         os.replace(tmp, auth_path)
+        audit_credential_file_event("auth_file_refresh", source=source,
+                                    task_id=task_id, path=auth_path, result="ok")
         return True
     except Exception as exc:  # noqa: BLE001 - 只暴露异常类型，不带文件内容
+        audit_credential_file_event("auth_file_refresh", source=source,
+                                    task_id=task_id, path=auth_path,
+                                    result="failed", detail=type(exc).__name__)
         log.warning("%s: failed to refresh %s (%s): %s", source, AUTH_FILE_ENV,
                     type(exc).__name__, auth_path)
         return False
+    finally:
+        # CS4-21：失败/中断路径清理 .sync 临时凭据副本，避免残留工作区被 git status 纳入。
+        try:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
 
 
 def normalize_session_token_env(env: dict, *, strict: bool = False,
-                                source: str = "task") -> bool:
+                                source: str = "task", cwd: str = "",
+                                task_id: str = "") -> bool:
     """把 ``GRAPE_AUTH_FILE`` 归一为 ``GRAPE_SESSION_TOKEN``（就地修改 ``env``）。
 
     优先级：显式 ``GRAPE_SESSION_TOKEN`` > ``GRAPE_AUTH_FILE``。返回是否已有可用 token。
-    两者并存且文件值不同时，会把文件刷新为显式 token（见 :func:`_sync_auth_file_to_explicit`），
-    保证 CLI 文件优先通道与 dsh shim 也解析到显式 token。
+    两者并存且值不同时，仅当 ``GRAPE_AUTH_FILE`` 是任务自建（任务 cwd 下的
+    ``.grape-sess-*.tok``）才刷新文件；继承来的共享 worker 凭据文件只告警并保留原内容，
+    同时从该任务 env 移除 ``GRAPE_AUTH_FILE`` 让显式 token 生效（F1）。
 
     ``strict=True`` 时，文件缺失/不可读/为空抛 :class:`SessionTokenFileError`——worker
     启动脚本据此非零退出；``strict=False``（任务进程）只记 error 并返回 False，避免
     历史残留路径把整个任务判死。
     """
+    if not task_id:
+        task_id = str(env.get("GRAPE_TASK_ID") or "")
     explicit = (env.get(SESSION_TOKEN_ENV) or "").strip()
     if explicit:
         auth_file = (env.get(AUTH_FILE_ENV) or "").strip()
         if auth_file:
-            _sync_auth_file_to_explicit(auth_file, explicit, source=source)
+            if _is_task_owned_auth_file(auth_file, cwd):
+                _sync_auth_file_to_explicit(auth_file, explicit, source=source,
+                                            task_id=task_id)
+            else:
+                env.pop(AUTH_FILE_ENV, None)
+                audit_credential_file_event(
+                    "auth_file_refresh", source=source, task_id=task_id,
+                    path=auth_file, result="skipped_non_task_owned",
+                    detail="shared credential file left untouched; explicit token used")
+                log.warning(
+                    "%s: skip refresh of non-task-owned %s: %s "
+                    "(left untouched; explicit %s used)",
+                    source, AUTH_FILE_ENV, auth_file, SESSION_TOKEN_ENV)
         return True
     auth_file = (env.get(AUTH_FILE_ENV) or "").strip()
     if not auth_file:
@@ -167,7 +252,7 @@ def _hook_bash_env(env: dict, shim_path: str) -> None:
     if not current:
         env["BASH_ENV"] = shim_path
         return
-    if os.path.basename(current).startswith(".grape-task-"):
+    if os.path.basename(current).startswith(ENV_FILE_PREFIX):
         try:
             with open(current, "r", encoding="utf-8") as fh:
                 existing = fh.read()
@@ -181,19 +266,29 @@ def _hook_bash_env(env: dict, shim_path: str) -> None:
                 current)
 
 
-def ensure_auth_file_shell_shim(env: dict, cwd: str = "") -> "str | None":
+def ensure_auth_file_shell_shim(env: dict, cwd: str = "", *,
+                                source: str = "task", task_id: str = "") -> "str | None":
     """为已有 ``GRAPE_AUTH_FILE`` 的任务 env 安装 shell 重新导出 shim。
 
     返回 shim 路径（供收尾清理）；无凭据文件或写失败返回 None，不阻断任务。
+    创建成功/失败均写结构化审计（C3，仅路径与结果，不含 token）。
     """
     if not (env.get(AUTH_FILE_ENV) or "").strip():
         return None
+    if not task_id:
+        task_id = str(env.get("GRAPE_TASK_ID") or "")
+    auth_path = env.get(AUTH_FILE_ENV) or ""
     try:
-        path = _write_shim(cwd, env.get(AUTH_FILE_ENV) or "")
+        path = _write_shim(cwd, auth_path)
     except Exception as exc:  # noqa: BLE001 - 写失败不阻断任务，但必须留痕
+        audit_credential_file_event("shim_create", source=source, task_id=task_id,
+                                    path=auth_path, result="failed",
+                                    detail=type(exc).__name__)
         log.warning("session_token_env: failed to write auth shim under cwd=%s: %s",
                     cwd or "<empty>", exc)
         return None
+    audit_credential_file_event("shim_create", source=source, task_id=task_id,
+                                path=path, result="ok")
     try:
         register_git_exclude(cwd, [AUTH_SHIM_GLOB])
     except Exception as exc:  # noqa: BLE001
