@@ -14,6 +14,7 @@ from src.domains.runtime.engine.session_token_env import (
     AUTH_SHIM_GLOB,
     SESSION_TOKEN_ENV,
     SessionTokenFileError,
+    boot_normalize_session_token_env,
     ensure_auth_file_shell_shim,
     normalize_session_token_env,
 )
@@ -181,6 +182,78 @@ def test_install_worker_generated_script_has_credential_normalization():
     assert "GRAPE_AUTH_FILE is not readable" in text
     assert "GRAPE_AUTH_FILE is empty" in text
     assert 'export GRAPE_SESSION_TOKEN=' in text
+
+
+def test_install_worker_generated_script_sources_env_file_once():
+    """D3 回归：生成版 start-worker.sh 只 source runtime.env 一次（先于凭据归一）。
+
+    二次 source 会让 ``runtime.env`` 里的空 ``GRAPE_SESSION_TOKEN=`` 行覆盖
+    归一导出的 token（repo 版 start-worker.sh 已为单次 source）。
+    """
+    text = open(INSTALL_SH, encoding="utf-8").read()
+    start = text.index('cat > "$START_SCRIPT" <<EOF')
+    end = text.index("\nEOF\n", start) + len("\nEOF\n")
+    heredoc = text[start:end]
+    assert heredoc.count('set -a; . "$ENV_FILE"') == 1, "生成版存在二次 source runtime.env"
+    assert heredoc.count('. "$ENV_FILE"') == 1
+    cred = heredoc.index('if [ -z "\\${GRAPE_SESSION_TOKEN:-}" ] && [ -n "\\${GRAPE_AUTH_FILE:-}" ]')
+    src = heredoc.index('set -a; . "$ENV_FILE"')
+    assert src < cred, "唯一一次 source 必须在凭据归一之前"
+    repo = open(os.path.join(ROOT, "scripts", "start-worker.sh"), encoding="utf-8").read()
+    assert repo.count('. "$ENV_FILE"') == 1, "repo 版应保持单次 source"
+
+
+def test_boot_normalize_exports_file_only_token(tmp_path):
+    """D1：agent.main 启动级归一——仅 GRAPE_AUTH_FILE 时导出 GRAPE_SESSION_TOKEN。"""
+    auth = _auth_file(tmp_path, "tk_boot_file\n")
+    env = {AUTH_FILE_ENV: auth}
+    assert boot_normalize_session_token_env(env) is True
+    assert env[SESSION_TOKEN_ENV] == "tk_boot_file"
+
+
+def test_boot_normalize_explicit_token_wins(tmp_path):
+    """D1：显式 token 优先，不依赖凭据文件内容。"""
+    auth = _auth_file(tmp_path, "tk_stale_file\n")
+    env = {SESSION_TOKEN_ENV: "tk_explicit_boot", AUTH_FILE_ENV: auth}
+    assert boot_normalize_session_token_env(env) is True
+    assert env[SESSION_TOKEN_ENV] == "tk_explicit_boot"
+
+
+def test_boot_normalize_missing_file_exits_78(capsys, caplog):
+    """D1：文件缺失 → 启动严检明确报错并非零退出（78=CONFIG），不回显 token。"""
+    import logging
+
+    env = {AUTH_FILE_ENV: "/no/such/grape/auth-file"}
+    with caplog.at_level(logging.ERROR, logger="src.domains.runtime.engine.session_token_env"):
+        with pytest.raises(SystemExit) as excinfo:
+            boot_normalize_session_token_env(env)
+    assert excinfo.value.code == 78
+    assert SESSION_TOKEN_ENV not in env
+    err = capsys.readouterr().err
+    assert "GRAPE_AUTH_FILE is not a readable file" in err
+    assert "agent boot:" in caplog.text
+
+
+def test_boot_normalize_empty_file_exits_78(tmp_path, capsys):
+    """D1：文件为空 → 启动严检明确报错并 exit 78。"""
+    auth = _auth_file(tmp_path, "  \n")
+    env = {AUTH_FILE_ENV: auth}
+    with pytest.raises(SystemExit) as excinfo:
+        boot_normalize_session_token_env(env)
+    assert excinfo.value.code == 78
+    assert "GRAPE_AUTH_FILE is empty" in capsys.readouterr().err
+
+
+def test_agent_main_invokes_boot_normalization_before_network():
+    """D1：agent.main() 在 RUNTIME_TOKEN 检查之后、联网之前调用 boot 严检。"""
+    text = open(os.path.join(ROOT, "src", "domains", "runtime", "engine", "agent.py"),
+                encoding="utf-8").read()
+    main_start = text.index("def main():")
+    main_src = text[main_start:]
+    rt_check = main_src.index('print("RUNTIME_TOKEN not set"')
+    boot = main_src.index("_boot_norm_session_token(os.environ)")
+    guard = main_src.index("_startup_credential_guard(token)")
+    assert rt_check < boot < guard
 
 
 # ---------------------------------------------------------------------------
@@ -484,6 +557,37 @@ def test_sync_failure_cleans_up_tmp_credential_copy(tmp_path, monkeypatch, caplo
     recs = [json.loads(r.message.split("credential_file_audit ", 1)[1])
             for r in caplog.records if "credential_file_audit" in r.message]
     assert any(r["action"] == "auth_file_refresh" and r["result"] == "failed" for r in recs)
+
+
+def test_refresh_failure_drops_auth_file_and_does_not_resurrect_stale_token(
+        tmp_path, monkeypatch, caplog):
+    """D2 回归：刷新失败移除 AUTH_FILE_ENV，显式 token 保留且二次 normalize 不复活旧值。"""
+    import logging
+
+    from src.domains.runtime.engine import session_token_env as ste
+
+    auth = _auth_file(tmp_path, "tk_stale_other\n")
+    env = {SESSION_TOKEN_ENV: "tk_explicit_task", AUTH_FILE_ENV: auth,
+           "GRAPE_TASK_ID": "4758"}
+
+    def _boom(_src, _dst):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(ste.os, "replace", _boom)
+    with caplog.at_level(logging.WARNING,
+                         logger="src.domains.runtime.engine.session_token_env"):
+        assert normalize_session_token_env(
+            env, source="task 4758 env", cwd=str(tmp_path)) is True
+    assert AUTH_FILE_ENV not in env, "刷新失败必须移除任务 env 的陈旧文件通道"
+    assert env[SESSION_TOKEN_ENV] == "tk_explicit_task"
+    assert "refresh failed for task-owned" in caplog.text
+    assert "tk_stale_other" not in caplog.text and "tk_explicit_task" not in caplog.text
+
+    # 二次 normalize 不得从残留 AUTH_FILE_ENV 复活旧 token。
+    assert normalize_session_token_env(
+        env, source="task 4758 env resync", cwd=str(tmp_path)) is True
+    assert env[SESSION_TOKEN_ENV] == "tk_explicit_task"
+    assert AUTH_FILE_ENV not in env
 
 
 def test_shim_create_writes_structured_audit(tmp_path, caplog):

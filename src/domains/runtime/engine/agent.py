@@ -7123,6 +7123,14 @@ def main():
         print("RUNTIME_TOKEN not set", file=sys.stderr)
         sys.exit(1)
 
+    # Issue #4758：启动级严格归一（systemd ExecStart 直跑本模块也覆盖）。与
+    # start-worker.sh 同口径：仅 GRAPE_AUTH_FILE 时导出 GRAPE_SESSION_TOKEN；
+    # 文件缺失/为空明确报错并以 78 退出，发生在联网/干活之前。
+    from src.domains.runtime.engine.session_token_env import (
+        boot_normalize_session_token_env as _boot_norm_session_token,
+    )
+    _boot_norm_session_token(os.environ)
+
     if _startup_credential_guard(token):
         raise SystemExit(42)
 

@@ -13,7 +13,13 @@
    - `scripts/start-worker.sh`、`scripts/start-worker.ps1` 在 daemon 分支前归一导出
      （runtime.env 先按三口径加载），文件异常非零退出。dev 已合并根目录启动器，不再维护
      单独 `start-worker.sh` 副本。
-   - `scripts/install-worker.sh` 内嵌生成脚本同步（生产 root/systemd 路径）。
+   - `scripts/install-worker.sh` 内嵌生成脚本同步（非 systemd 安装分支）；生成版只在
+     凭据归一之前单次 source runtime.env（避免空 token 行覆盖归一值）。
+   - systemd 安装形态（`ExecStart` 直跑 `python -m src.domains.runtime.engine.agent` +
+     `EnvironmentFile`，不生成/不执行 start-worker.sh）由 `agent.main()` 入口调用
+     `boot_normalize_session_token_env(os.environ)` 完成同口径启动级归一与严检
+     （仅文件 → 导出 token；文件缺失/为空 → 明确报错并以 78 退出），不改 unit 模板
+     为 `ExecStartPre`（无法向 ExecStart 导出 env）。
 5. 文档：`docs/issue-4758/*`、`grape-cli-reference.md` 凭据通道登记。
 
 ## 测试
@@ -64,4 +70,24 @@
   （install-worker 生成版/root-systemd 与 repo 版/user-nohup）× 生命周期
   （全新 / 升级重启 / 配置变更重启）6 格；`test_credential_block_precedes_identity_branch`
   断言凭据归一先于 daemon/身份分支，证明身份维度的等价性。真实 sudo/systemd 安装无法在
-  单测内复现，需在受控主机上补一轮人工安装验证（本 PR 不覆盖）。
+  单测内复现，需在受控主机上补一轮人工安装验证（本 PR 不覆盖）；该路径的启动级归一/严检
+  现由 `agent.main()` 入口的 `boot_normalize_session_token_env` 覆盖（见下节 D1）。
+
+## 真机 E2E 整改（PR #3256 tb-20261229-0100，D1-D3）
+
+- **D1 启动级覆盖 systemd 路径**：`session_token_env.boot_normalize_session_token_env(env)`
+  包装 `normalize_session_token_env(env, strict=True, source="agent boot")`；`agent.main()`
+  在 `RUNTIME_TOKEN` 检查之后、联网/干活之前调用它（`os.environ`）。文件缺失/不可读/为空
+  时写 error 日志 + stderr 报错（不回显 token）并以退出码 78（CONFIG）退出。systemd
+  `ExecStart` 直跑 agent 模块也获得与 start-worker 脚本同口径的启动归一与严检；unit
+  模板不放 `ExecStartPre`（无法导出 env 给 `ExecStart`）。测试三态：仅文件导出、
+  显式 token 优先、缺失/为空 exit 78，另加 main 调用顺序源级断言。
+- **D2 刷新失败移除陈旧文件通道**：显式 token + 任务自有 `.tok` 且
+  `_sync_auth_file_to_explicit` 返回 False 时，`env.pop(AUTH_FILE_ENV, None)` + 失败审计
+  （detail 注明已移除文件通道）+ warning 日志（与 F1 共享文件同口径只留显式 token）。
+  回归用例覆盖：`os.replace` 注入失败后 `AUTH_FILE_ENV` 不在 env、`GRAPE_SESSION_TOKEN`
+  仍为显式值，二次 normalize 不复活旧 token。
+- **D3 生成版脚本单次 source**：`scripts/install-worker.sh` 生成版 start-worker.sh 删除
+  旧块二次 `set -a; . "$ENV_FILE"; set +a`（保留凭据归一之前头部唯一一次 source），
+  与 repo 版一致。回归断言抽取生成 heredoc，`set -a; . "$ENV_FILE"` 计数 = 1 且位于
+  凭据归一之前。

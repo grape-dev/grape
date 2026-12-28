@@ -2686,7 +2686,8 @@ if [ "\$(id -u)" = "0" ]; then export GRAPE_ALLOW_ROOT_ENGINE=1; fi
 # 配置目录事实键：start-worker.sh 路径同样注入（读侧只消费不推导；仅自定义
 # 目录实例——模板脚本本就位于安装目录内，读侧脚本位置派生口径同效，双保险）。
 ${_FACT_EXPORT_LINE}
-set -a; . "$ENV_FILE"; set +a
+# Issue #4758：runtime.env 已在脚本头部（凭据归一之前）加载，此处不再二次 source，
+# 避免空 GRAPE_SESSION_TOKEN= 行覆盖归一导出的 token（与 repo 版 start-worker.sh 同序）。
 unset JWT_SECRET
 if [ -d "\${PWSH_HOME:-/opt/pwsh}" ]; then
   export PATH="\$PATH:\${PWSH_HOME:-/opt/pwsh}"

@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import shlex
+import sys
 import tempfile
 import time
 
@@ -186,8 +187,21 @@ def normalize_session_token_env(env: dict, *, strict: bool = False,
         auth_file = (env.get(AUTH_FILE_ENV) or "").strip()
         if auth_file:
             if _is_task_owned_auth_file(auth_file, cwd):
-                _sync_auth_file_to_explicit(auth_file, explicit, source=source,
-                                            task_id=task_id)
+                if not _sync_auth_file_to_explicit(auth_file, explicit, source=source,
+                                                    task_id=task_id):
+                    # 刷新失败时陈旧文件仍指向旧 token；下游 CLI 的通道顺序是
+                    # --token > GRAPE_AUTH_FILE > GRAPE_SESSION_TOKEN，保留它会
+                    # 压过显式 token，并让二次 normalize 从旧文件复活旧值。
+                    # 与 F1 共享文件同口径：只留显式 token，移除文件通道。
+                    env.pop(AUTH_FILE_ENV, None)
+                    audit_credential_file_event(
+                        "auth_file_refresh", source=source, task_id=task_id,
+                        path=auth_file, result="failed",
+                        detail="refresh failed; AUTH_FILE_ENV removed so explicit token wins")
+                    log.warning(
+                        "%s: refresh failed for task-owned %s: %s "
+                        "(removed from env; explicit %s used)",
+                        source, AUTH_FILE_ENV, auth_file, SESSION_TOKEN_ENV)
             else:
                 env.pop(AUTH_FILE_ENV, None)
                 audit_credential_file_event(
@@ -227,6 +241,28 @@ def normalize_session_token_env(env: dict, *, strict: bool = False,
         return False
     env[SESSION_TOKEN_ENV] = token
     return True
+
+
+def boot_normalize_session_token_env(env=None) -> bool:
+    """Worker 启动级严格归一：供 agent.main() 入口使用，与 start-worker 脚本同口径。
+
+    ``strict=True``：``GRAPE_AUTH_FILE`` 缺失/不可读/为空时明确报错并非零退出
+    （退出码 78 = CONFIG，与 agent 配置错误一致），错误信息不回显 token 内容。
+    systemd 安装形态（ExecStart 直跑 ``python -m ...agent``，不执行 start-worker.sh）
+    也因此在联网/干活之前完成启动级归一与严检。
+    """
+    target = os.environ if env is None else env  # type: ignore[assignment]
+    try:
+        return normalize_session_token_env(target, strict=True, source="agent boot")
+    except SessionTokenFileError as exc:
+        log.error("agent boot: %s", exc)
+        print(f"[agent] ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(78) from exc
+    except Exception as exc:  # noqa: BLE001 - 只暴露异常类型，不回显环境/凭据值
+        log.error("agent boot: credential normalization failed (%s)", type(exc).__name__)
+        print(f"[agent] ERROR: credential normalization failed ({type(exc).__name__})",
+              file=sys.stderr)
+        raise SystemExit(78) from exc
 
 
 def render_auth_file_shell_shim() -> str:
