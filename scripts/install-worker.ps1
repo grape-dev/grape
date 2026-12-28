@@ -815,12 +815,18 @@ $prevSmokeEAP = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
 $smokeOut = $null
 $smokeCodeExit = 1
+# Issue #8227: PowerShell 5.1 strips inner double quotes when a multi-line
+# here-string is passed via `-c` as a native argument; write the code to a
+# temp .py file and invoke it as a script path instead (PS 5.1 + 7.x safe).
+$smokeFile = Join-Path ([System.IO.Path]::GetTempPath()) ("grape-import-smoke-" + [guid]::NewGuid().ToString("N") + ".py")
 Push-Location $Dir
 try {
-    $smokeOut = & $VenvPy -c $smokeCode $Dir 2>&1
+    [System.IO.File]::WriteAllText($smokeFile, $smokeCode, (New-Object System.Text.UTF8Encoding($false)))
+    $smokeOut = & $VenvPy $smokeFile $Dir 2>&1
     $smokeCodeExit = $LASTEXITCODE
 } finally {
     $ErrorActionPreference = $prevSmokeEAP
+    Remove-Item -LiteralPath $smokeFile -Force -ErrorAction SilentlyContinue
     Pop-Location
 }
 if ($smokeCodeExit -ne 0) {
@@ -867,7 +873,9 @@ $preservedKeys = @()
 if (Test-Path $EnvFile) {
     $lines = Get-Content $EnvFile -ErrorAction SilentlyContinue
     foreach ($line in $lines) {
-        if ($line -match '^HERMES_CUSTOM') {
+        # Issue #8285：RUNTIME_UPGRADE_INSTALL_TIMEOUT 是运维调参键（不在受管块内），
+        # 升级时必须随文件保留——否则大包升级会退回默认 600s，下次升级再次被 kill。
+        if ($line -match '^HERMES_CUSTOM' -or $line -match '^RUNTIME_UPGRADE_INSTALL_TIMEOUT=') {
             $preservedKeys += $line
         }
     }
