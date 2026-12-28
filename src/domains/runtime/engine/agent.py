@@ -4565,6 +4565,7 @@ async def _refresh_session_token_before_execution(client, tid: str, task: dict, 
         log.info(f"task {tid}: session token refreshed before execution")
         return True
     env.pop("GRAPE_SESSION_TOKEN", None)
+    env.pop("GRAPE_AUTH_FILE", None)
     log.warning(f"task {tid}: session token still invalid after refresh attempts; cleared for execution")
     return False
 

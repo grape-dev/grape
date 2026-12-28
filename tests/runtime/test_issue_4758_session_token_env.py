@@ -2,6 +2,7 @@
 
 覆盖四态：仅文件 / 仅显式 / 两者并存 / 文件异常；并验证 shell shim 与启动脚本行为。
 """
+import asyncio
 import os
 import time
 import stat
@@ -666,3 +667,55 @@ def test_hook_bash_env_uses_task_env_file_prefix(tmp_path):
     env = {"BASH_ENV": str(env_file)}
     _hook_bash_env(env, shim)
     assert shim in env_file.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# 真机 E2E 整改 R2（PR #3256 tb-20261229-0200）：D2-R1 刷新失败 / D1-R1 boot 边界
+# ---------------------------------------------------------------------------
+
+
+class _EmptyEnvClient:
+    async def get_task_env_with_extra(self, tid):
+        return {}, True, {}
+
+    async def get_task_env(self, tid):
+        return {}
+
+
+@pytest.mark.parametrize("path", ["file_only", "explicit_same_task_file"])
+def test_preflight_refresh_failure_clears_file_channel_and_does_not_resurrect(
+        tmp_path, monkeypatch, path):
+    """D2-R1：预检刷新失败必须一并清掉文件通道，二次 normalize 不得复活陈旧 token。"""
+    auth = _auth_file(tmp_path, "tk_stale_refresh\n")
+    if path == "file_only":
+        env = {AUTH_FILE_ENV: auth}
+    else:
+        env = {SESSION_TOKEN_ENV: "tk_stale_refresh", AUTH_FILE_ENV: auth,
+               "GRAPE_TASK_ID": "4758"}
+    assert normalize_session_token_env(
+        env, source="task 4758 env", cwd=str(tmp_path)) is True
+    assert env[SESSION_TOKEN_ENV] == "tk_stale_refresh"
+    assert env[AUTH_FILE_ENV] == auth
+
+    from src.domains.runtime.engine import agent as ag
+    monkeypatch.setattr(ag, "_session_token_verify_state", lambda *a, **k: False)
+    task = {"id": "t_4758", "repo_key": "gitcode:o/r", "agent_type": "coding",
+            "env_extra": {}}
+    assert asyncio.run(ag._refresh_session_token_before_execution(
+        _EmptyEnvClient(), "t_4758", task, env)) is False
+    assert SESSION_TOKEN_ENV not in env
+    assert AUTH_FILE_ENV not in env
+
+    assert normalize_session_token_env(
+        env, source="task 4758 env resync", cwd=str(tmp_path)) is False
+    assert SESSION_TOKEN_ENV not in env
+
+
+def test_boot_normalize_keeps_explicit_token_and_shared_auth_file(tmp_path):
+    """D1-R1：boot 与启动脚本同口径——显式 token 存在时不动共享文件、不摘 AUTH_FILE。"""
+    auth = _auth_file(tmp_path, "tk_shared_stale\n")
+    env = {SESSION_TOKEN_ENV: "tk_explicit_boot", AUTH_FILE_ENV: auth}
+    assert boot_normalize_session_token_env(env) is True
+    assert env[SESSION_TOKEN_ENV] == "tk_explicit_boot"
+    assert env[AUTH_FILE_ENV] == auth
+    assert open(auth, encoding="utf-8").read().strip() == "tk_shared_stale"

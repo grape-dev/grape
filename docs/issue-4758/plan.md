@@ -91,3 +91,16 @@
   旧块二次 `set -a; . "$ENV_FILE"; set +a`（保留凭据归一之前头部唯一一次 source），
   与 repo 版一致。回归断言抽取生成 heredoc，`set -a; . "$ENV_FILE"` 计数 = 1 且位于
   凭据归一之前。
+
+## 真机 E2E 整改 R2（PR #3256 tb-20261229-0200，D2-R1 / D1-R1）
+
+- **D2-R1 刷新失败一并清文件通道**：`_refresh_session_token_before_execution` 刷新无果时
+  除清 `GRAPE_SESSION_TOKEN` 外一并 `env.pop("GRAPE_AUTH_FILE")`；file-only 与显式 token +
+  任务自有同值文件两条路径都补参数化回归用例
+  `test_preflight_refresh_failure_clears_file_channel_and_does_not_resurrect`，二次
+  `normalize_session_token_env` 不再从残留文件复活陈旧 token。
+- **D1-R1 boot 路径边界与启动脚本对齐**：`boot_normalize_session_token_env` 在显式
+  `GRAPE_SESSION_TOKEN` 已存在时直接返回——不进入空 cwd 的任务自有文件判定、不改写凭据
+  文件、不移除 `GRAPE_AUTH_FILE`，与 `start-worker.sh` / `start-worker.ps1`「显式 token
+  存在不进归一」同口径；补回归用例
+  `test_boot_normalize_keeps_explicit_token_and_shared_auth_file`。

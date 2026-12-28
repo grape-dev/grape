@@ -252,6 +252,8 @@ def boot_normalize_session_token_env(env=None) -> bool:
     也因此在联网/干活之前完成启动级归一与严检。
     """
     target = os.environ if env is None else env  # type: ignore[assignment]
+    if (target.get(SESSION_TOKEN_ENV) or "").strip():
+        return True
     try:
         return normalize_session_token_env(target, strict=True, source="agent boot")
     except SessionTokenFileError as exc:
