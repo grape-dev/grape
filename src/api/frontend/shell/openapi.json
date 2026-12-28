@@ -1344,6 +1344,97 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/repos/{owner}/{repo}/vcs-role/refresh": {
+      "post": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Refresh VCS role binding for a repository",
+        "description": "Probes the provider with the target user's credential, persists the snapshot and converges the repo-level authz binding. Refreshing the caller is always allowed; refreshing another user requires organization or platform admin.",
+        "operationId": "repos_vcs_role_refresh",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台；空则按 managed_repos 解析",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台；空则按 managed_repos 解析"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/VcsRoleRefreshBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_or_admin"
+      }
+    },
     "/api/repos/{owner}/{repo}/host-failure": {
       "get": {
         "tags": [
@@ -2667,7 +2758,7 @@
           "repos"
         ],
         "summary": "Get project knowledge",
-        "description": "Reads the authoritative project-knowledge baseline for a repository. `files` is a path->content dictionary (map<string,string>, authoritative); `files_index` is the ordered list projection of the same data (path/bytes/available/reason_code) for list-style consumers. `meta` carries commit/branches/updated/degraded; when degraded=true it also carries `degraded_reason` (code/detail/stage) and `fallback` (source + executable command with `<owner>/<repo>/<branch>` placeholders, e.g. `grape git-repo tree --owner <owner> --repo <repo> --ref <branch> --depth single`) so callers get a machine-readable reason and a fallback way to fetch data. `meta.sections_available` flags section content availability (do not string-match the literal N/A). Dual: user (JWT/API key) and session token (tk_, repo scope must match).",
+        "description": "Reads the authoritative project-knowledge baseline for a repository. `files` is a path->content dictionary (map<string,string>, authoritative); `files_index` is the ordered list projection of the same data (path/bytes/available/reason_code) for list-style consumers. Optional `section` query param returns only matching `## ` sections of markdown baseline files (case-insensitive exact-or-substring title match, concatenated across matches, total section content capped by PROJECT_INFO_SECTION_QUERY_CAP with truncation marker counted in the cap; default returns everything for backward compatibility). `meta` carries commit/branches/updated/degraded; when degraded=true it also carries `degraded_reason` (code/detail/stage) and `fallback` (source + executable command with `<owner>/<repo>/<branch>` placeholders, e.g. `grape git-repo tree --owner <owner> --repo <repo> --ref <branch> --depth single`) so callers get a machine-readable reason and a fallback way to fetch data. `meta.sections_available` flags section content availability (do not string-match the literal N/A). Dual: user (JWT/API key) and session token (tk_, repo scope must match).",
         "operationId": "repos_project_info",
         "parameters": [
           {
@@ -2687,6 +2778,42 @@
               "type": "string",
               "title": "Repo"
             }
+          },
+          {
+            "name": "section",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "可选章节名，仅返回匹配的 `## ` 章节；缺省返回全量（向后兼容）",
+              "default": "",
+              "title": "Section"
+            },
+            "description": "可选章节名，仅返回匹配的 `## ` 章节；缺省返回全量（向后兼容）"
+          },
+          {
+            "name": "full",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "缺省返回全文（向后兼容）；false 返回结构边界截断摘要",
+              "default": true,
+              "title": "Full"
+            },
+            "description": "缺省返回全文（向后兼容）；false 返回结构边界截断摘要"
+          },
+          {
+            "name": "summary_chars",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "description": "摘要路径字符上限（默认 8000，<=0 不截断）",
+              "default": 8000,
+              "title": "Summary Chars"
+            },
+            "description": "摘要路径字符上限（默认 8000，<=0 不截断）"
           }
         ],
         "responses": {
@@ -8859,12 +8986,33 @@
         ],
         "summary": "Probe Engines Now",
         "operationId": "dashboard_ops_probe_now",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -8890,12 +9038,33 @@
         ],
         "summary": "Get Error Log Sources",
         "operationId": "dashboard_ops_error_log_sources",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -8970,6 +9139,15 @@
               "type": "string",
               "default": "",
               "title": "Source"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -9067,12 +9245,33 @@
         ],
         "summary": "Get A2A Health",
         "operationId": "dashboard_ops_a2a_health",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -12975,7 +13174,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "user_only"
       }
     },
     "/api/settings/runtime-credentials/{cid}/scope": {
@@ -13614,12 +13813,33 @@
         "summary": "List event action filter rules",
         "description": "Lists all event action filter rules (hot-reloadable).",
         "operationId": "settings_event_action_filters",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -13635,7 +13855,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       },
       "post": {
         "tags": [
@@ -13644,15 +13864,26 @@
         "summary": "Add event action filter rule",
         "description": "Adds an event action filter rule (idempotent: skips an existing event_type x action combo).",
         "operationId": "settings_event_action_rule_create",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/EventActionFilterBody"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
@@ -13685,7 +13916,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/settings/event-action-filters/{rule_id}": {
@@ -13704,6 +13935,15 @@
             "schema": {
               "type": "integer",
               "title": "Rule Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -13748,7 +13988,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       },
       "delete": {
         "tags": [
@@ -13765,6 +14005,15 @@
             "schema": {
               "type": "integer",
               "title": "Rule Id"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -13799,7 +14048,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/settings/sandbox-templates": {
@@ -21508,7 +21757,7 @@
           "scenes"
         ],
         "summary": "Detect custom env vars from bound skills",
-        "description": "AI-assisted detection: read each node's SKILL.md, recall candidate variables by rules, then let the platform LLM decide which ones a user must fill in scene custom config. Returns [{name, fill, placeholder, scope, skill}]. Read-only; result cached by skill content hash.",
+        "description": "AI-assisted detection: read each node's SKILL.md, recall candidate variables by rules, then let the platform LLM decide which ones a user must fill in scene custom config. Returns 202 {job_id, status, ttl_seconds, route:{method, path, query}} where route points at the poll endpoint. Read-only; result cached by skill content hash.",
         "operationId": "scenes_custom_env_detect",
         "parameters": [
           {
@@ -21583,7 +21832,7 @@
           "scenes"
         ],
         "summary": "Poll a custom-env detection job",
-        "description": "Returns {status: running|done|error, items?, skipped?, count?, trace?, error?}. Jobs expire after 10 minutes; ownership is re-checked per request.",
+        "description": "Returns {status: running|done|error|expired, items?, skipped?, count?, trace?, error?}; expired carries expired_at and ttl_seconds. Unknown jobs return 404 job_not_found; a different credential subject returns 403 job_forbidden. Jobs expire after env GRAPE_CUSTOM_ENV_DETECT_JOB_TTL seconds when set; env not set = TTL disabled (jobs never expire). ownership is re-checked per request.",
         "operationId": "scenes_custom_env_detect_job",
         "parameters": [
           {
@@ -24200,8 +24449,8 @@
         "tags": [
           "issues"
         ],
-        "summary": "Resume cancelled or failed issue",
-        "description": "Resumes a cancelled or failed requirement from its last completed stage.",
+        "summary": "Resume cancelled, failed or awaiting-input issue",
+        "description": "Resumes a cancelled, failed or awaiting-input requirement from its last completed stage: it returns to processing and the next stage is re-dispatched. The response carries the requirement's actual status and resumed=false when there is no next stage to dispatch, so callers see the state the row really holds.",
         "operationId": "issues_resume",
         "parameters": [
           {
@@ -24713,7 +24962,7 @@
           "issues"
         ],
         "summary": "Agent declares issue awaiting-input (待澄清)",
-        "description": "vod/issue agent (or any agent_type in the issue's bound scene nodes, Issue #655) explicitly declares this issue needs user input: atomically moves active/processing/failed -> awaiting-input (failed -> awaiting_input per Issue #7539), writes the clarification questions to the task conversation and sends a static Feishu card. Session-only (tk_), repo scope must match the issue. Colocated with issues clarify (user reply) / issues clarifications (history). Idempotent when already awaiting_input: 200 ok:true changed:false reason=already_awaiting_input. Non-transitionable states fail distinguishably with 409 ok:false: reason=terminal_status for completed/cancelled, reason=not_transitionable for other states (e.g. pending_review); detail echoes current_status, includes an executable suggestion with command and args plus required_scope (session_only for tk_-usable commands, user_only for reopen/resume); the failing branch has no side effects (status unchanged, no conversation write, no card). Internal transition errors return 500 with ok:false and never report success.",
+        "description": "vod/issue agent (or any agent_type in the issue's bound scene nodes, Issue #655) explicitly declares this issue needs user input: atomically moves active/processing/pending_review -> awaiting-input, writes the clarification questions to the task conversation and sends a static Feishu card. Session-only (tk_), repo scope must match the issue. Colocated with issues clarify (user reply) / issues clarifications (history). Idempotent when already awaiting_input: 200 ok:true changed:false reason=already_awaiting_input. Non-transitionable states fail distinguishably with 409 ok:false: reason=terminal_status for completed/cancelled, reason=not_transitionable for other states (e.g. failed). The failing branch echoes current_status, lists allowed_transitions derived from the transition matrix (including the processing landing of the terminal reopen/resume channel), and gives a reason-specific next_action (failed->`grape issues reactivate`, completed->`grape issues reopen`, cancelled->`grape issues resume`) with no side effects (status unchanged, no conversation write, no card). reopen/resume are user/maintainer-only and cannot be called by a session token. Parameter/data failures never report success: missing repo/issue -> 400, unknown issue -> 404, internal error -> 500.",
         "operationId": "issues_awaiting-input",
         "parameters": [
           {
@@ -24738,15 +24987,21 @@
         },
         "responses": {
           "200": {
-            "description": "ok:true; changed:true status=awaiting_input on real transition (including failed -> awaiting_input), or changed:false reason=already_awaiting_input when idempotently already waiting.",
+            "description": "ok:true; changed:true status=awaiting_input on real transition, or changed:false reason=already_awaiting_input when idempotently already waiting.",
             "content": {
               "application/json": {
                 "schema": {}
               }
             }
           },
+          "400": {
+            "description": "missing repo scope/issue number, no transition attempted"
+          },
+          "404": {
+            "description": "issue card or VCS issue does not exist"
+          },
           "409": {
-            "description": "ok:false; reason=terminal_status|not_transitionable, current_status echoes the real status; detail includes an executable suggestion and required_scope (session_only for tk_-usable commands, user_only for reopen/resume); no side effects (status unchanged, no conversation write, no card).",
+            "description": "ok:false; reason=terminal_status|not_transitionable, current_status echoes the real status; allowed_transitions lists the target statuses reachable from current_status, derived from the transition matrix plus the processing landing of the terminal reopen/resume channel; next_action gives the reason-specific command (reactivate for session callers, reopen/resume for user/maintainer); no side effects (status unchanged, no conversation write, no card).",
             "content": {
               "application/json": {
                 "schema": {
@@ -24956,14 +25211,14 @@
         "x-token-scope": "session_only"
       }
     },
-    "/api/issues/{issue_id}/review-pass": {
+    "/api/issues/{issue_id}/review-points": {
       "post": {
         "tags": [
           "issues"
         ],
-        "summary": "Agent decides review passed",
-        "description": "Agent 判定用户已通过审核，只能推进、不能终态：target=processing → pending_review→processing（继续），末节点归一 pending_review；target=done 一律 400（需求完成只能由人工 confirm-done）。响应回读 issue 表真实 status 并返回 changed(bool)；未命中附 reason（already_target/terminal/not_pending_review/agent_finalize_forbidden）。Session-only (tk_)，repo 匹配，devops agent。",
-        "operationId": "issues_review-pass",
+        "summary": "Agent registers review points without deciding review",
+        "description": "Issue #7223：非当前待审核节点 owner 的审查参与方（qa/sre/issue/coding）经会话 tk_ 只登记审核点质疑（review_points/references），merge 写入审核点快照，不改变 issue 的 stage/status/owner，也不产生 review 决策。登记成功与越权拒绝都落 events 留证并触发面向用户的飞书通知（含 Issue/PR 号、质疑摘要、登记人 agent_type）。review-pass/review-reject 的节点 owner 决策权限不变；pending-review 越权返回结构化 403（error_code=review_owner_mismatch，附 owner 与 suggested_actions）且不写任何 issue 字段。Session-only (tk_)；repo 匹配；非审查阶段或已完成/已取消的 Issue 返回 409 review_point_not_open。",
+        "operationId": "issues_review-points",
         "parameters": [
           {
             "name": "issue_id",
@@ -24980,7 +25235,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/_ReviewPassBody"
+                "$ref": "#/components/schemas/_ReviewPointsBody"
               }
             }
           }
@@ -25019,14 +25274,14 @@
         "x-token-scope": "session_only"
       }
     },
-    "/api/issues/{issue_id}/review-points": {
+    "/api/issues/{issue_id}/review-pass": {
       "post": {
         "tags": [
           "issues"
         ],
-        "summary": "Agent registers review points without deciding review",
-        "description": "Issue #7223：非当前待审核节点 owner 的审查参与方（qa/sre/issue/coding）经会话 tk_ 只登记审核点质疑（review_points/references），merge 写入审核点快照，不改变 issue 的 stage/status/owner，也不产生 review 决策。登记成功与越权拒绝都落 events 留证并触发面向用户的飞书通知（含 Issue/PR 号、质疑摘要、登记人 agent_type）。review-pass/review-reject 的节点 owner 决策权限不变；pending-review 越权返回结构化 403（error_code=review_owner_mismatch，附 owner 与 suggested_actions）且不写任何 issue 字段。Session-only (tk_)；repo 匹配；非审查阶段或已完成/已取消的 Issue 返回 409 review_point_not_open。",
-        "operationId": "issues_review-points",
+        "summary": "Agent decides review passed",
+        "description": "Agent 判定用户已通过审核，只能推进、不能终态：target=processing → pending_review→processing（继续），末节点归一 pending_review；target=done 一律 400（需求完成只能由人工 confirm-done）。响应回读 issue 表真实 status 并返回 changed(bool)；未命中附 reason（already_target/terminal/not_pending_review/agent_finalize_forbidden）。Session-only (tk_)，repo 匹配，devops agent。",
+        "operationId": "issues_review-pass",
         "parameters": [
           {
             "name": "issue_id",
@@ -25043,7 +25298,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/_ReviewPointsBody"
+                "$ref": "#/components/schemas/_ReviewPassBody"
               }
             }
           }
@@ -34253,6 +34508,110 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/orgs/{org_id}/personal-owner": {
+      "get": {
+        "tags": [
+          "orgs"
+        ],
+        "summary": "Get personal space owner status",
+        "operationId": "orgs_personal_owner_get",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Org Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_or_admin"
+      }
+    },
+    "/api/orgs/{org_id}/personal-owner/restore": {
+      "post": {
+        "tags": [
+          "orgs"
+        ],
+        "summary": "Restore personal space owner",
+        "operationId": "orgs_personal_owner_restore",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Org Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_or_admin"
+      }
+    },
     "/api/orgs/{org_id}/provision": {
       "get": {
         "tags": [
@@ -38065,6 +38424,15 @@
               "default": "24h",
               "title": "Range"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -38182,6 +38550,15 @@
                 }
               ],
               "title": "Limit"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -38383,6 +38760,15 @@
               "default": true,
               "title": "Enabled"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -38444,6 +38830,15 @@
             "schema": {
               "type": "number",
               "title": "Threshold"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -38507,6 +38902,15 @@
               "type": "string",
               "default": "",
               "title": "Channels"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -38746,6 +39150,15 @@
               "default": 0,
               "title": "Offset"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -38790,12 +39203,33 @@
         "summary": "Log sources available in the caller's scope",
         "description": "Distinct log sources (master / worker names) present in the caller's visible scope.",
         "operationId": "obs_logs_sources",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -38840,6 +39274,15 @@
               "type": "boolean",
               "default": true,
               "title": "With Steps"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -38903,6 +39346,15 @@
               "type": "string",
               "title": "Issue Id"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -38947,12 +39399,33 @@
         "summary": "Backfill trace ids for legacy tasks",
         "description": "Backfill trace_id / pipeline_trace_id for tasks created before tracing existed.",
         "operationId": "obs_trace_stamp",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -39008,6 +39481,15 @@
               "type": "string",
               "default": "",
               "title": "Repo"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -39083,6 +39565,15 @@
               "default": 6,
               "title": "Hours"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -39127,15 +39618,26 @@
         "summary": "Register the issue covering an incident",
         "description": "Attach the link of the issue that already covers this incident to the incident ledger row (Issue #6809). The link is also backfilled onto same-upstream ledger rows inside the 6h family window, so subsequent joint alerts and fallback filing reuse it instead of prompting a duplicate issue. Unknown dedup_key returns 404.",
         "operationId": "obs_incident_issue_register",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
         "requestBody": {
+          "required": true,
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/IncidentIssueBody"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
@@ -39239,6 +39741,15 @@
               "default": "",
               "title": "Before"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -39313,6 +39824,15 @@
               "default": 0,
               "title": "Promotion Age Hours"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -39377,6 +39897,15 @@
               "default": "",
               "title": "Issue"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -39430,6 +39959,15 @@
               "type": "integer",
               "default": 20,
               "title": "Limit"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -39515,6 +40053,15 @@
               "default": "minute",
               "title": "Resolution"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -39568,6 +40115,15 @@
               "type": "string",
               "default": "",
               "title": "Repo"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -39632,6 +40188,15 @@
               "default": "",
               "title": "Repo"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -39694,6 +40259,15 @@
               "type": "string",
               "default": "",
               "title": "Repo"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -39778,6 +40352,15 @@
               "default": "",
               "title": "Run Kind"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -39850,6 +40433,15 @@
               "default": "",
               "title": "Repo"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -39912,6 +40504,15 @@
               "type": "string",
               "default": "",
               "title": "Repo"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -39996,6 +40597,15 @@
               "type": "integer",
               "default": 24,
               "title": "Buckets"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -40183,6 +40793,15 @@
               "default": 0,
               "title": "Offset"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -40247,6 +40866,15 @@
               "default": "",
               "title": "Repo"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -40310,6 +40938,15 @@
               "default": "",
               "title": "Repo"
             }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
           }
         ],
         "responses": {
@@ -40372,6 +41009,15 @@
               "type": "string",
               "default": "",
               "title": "Repo"
+            }
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
             }
           }
         ],
@@ -40559,12 +41205,33 @@
         "summary": "Trigger one patrol scan round manually",
         "description": "Manually run one detection round (scan-only: detection + findings insert + terminal-findings retention cleanup; NO compensation and NO leader claim — compensation stays on the automatic leader-gated loop). The synchronous scan runs off the event loop via asyncio.to_thread. Single-flight: a scan already in progress returns 409 (the automatic leader-gated loop is the symmetric gate for automatic rounds).",
         "operationId": "patrol_scan_run",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -40580,7 +41247,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/patrol/pipeline-advance": {
@@ -40591,6 +41258,17 @@
         "summary": "Run one deterministic pipeline advance round",
         "description": "Manually run the DB-driven convergence pass: completed tasks whose Issue stage is still the completed agent are advanced by scene next/handoff (idempotent, independent of skills or in-process completion hooks). Does not require an explicit agent handoff; safe to call repeatedly.",
         "operationId": "patrol_pipeline_advance_run",
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "title": "Authorization"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -40631,7 +41309,7 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "user_only"
+        "x-token-scope": "dual"
       }
     },
     "/api/im/status": {
@@ -42589,7 +43267,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -42604,7 +43281,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -42619,7 +43295,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -42639,7 +43314,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -42684,7 +43358,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -42719,7 +43392,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -42750,7 +43422,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -42765,7 +43436,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -42826,7 +43496,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           },
@@ -42908,7 +43577,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -42923,7 +43591,6 @@
         "properties": {
           "file": {
             "type": "string",
-            "format": "binary",
             "contentMediaType": "application/octet-stream",
             "title": "File"
           }
@@ -45325,6 +45992,39 @@
             "title": "Spec",
             "default": ""
           },
+          "mem_available_mb": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mem Available Mb"
+          },
+          "busy_slots": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Busy Slots"
+          },
+          "max_concurrent": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Concurrent"
+          },
           "acp_state_db_bytes": {
             "type": "number",
             "title": "Acp State Db Bytes",
@@ -45841,6 +46541,39 @@
             "type": "string",
             "title": "Spec",
             "default": ""
+          },
+          "mem_available_mb": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mem Available Mb"
+          },
+          "busy_slots": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Busy Slots"
+          },
+          "max_concurrent": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Concurrent"
           },
           "acp_state_db_bytes": {
             "type": "number",
@@ -47380,6 +48113,24 @@
         "title": "OAuthRegisterBody",
         "description": "OAuth 未绑定用户注册新 Grape 账号。"
       },
+      "ObsLogsBackfillBody": {
+        "properties": {
+          "since": {
+            "type": "string",
+            "title": "Since"
+          },
+          "until": {
+            "type": "string",
+            "title": "Until",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "since"
+        ],
+        "title": "ObsLogsBackfillBody"
+      },
       "OrgDefault": {
         "properties": {
           "org_id": {
@@ -47954,6 +48705,32 @@
           },
           "meta": {
             "$ref": "#/components/schemas/ProjectInfoMeta"
+          },
+          "full": {
+            "type": "boolean",
+            "title": "Full",
+            "default": true
+          },
+          "summary": {
+            "type": "boolean",
+            "title": "Summary",
+            "default": false
+          },
+          "truncated": {
+            "type": "boolean",
+            "title": "Truncated",
+            "default": false
+          },
+          "summary_chars": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Summary Chars"
           }
         },
         "type": "object",
@@ -49057,6 +49834,22 @@
             "type": "integer",
             "title": "Pid",
             "default": 0
+          },
+          "spec": {
+            "type": "string",
+            "title": "Spec",
+            "default": ""
+          },
+          "max_concurrent": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Concurrent"
           }
         },
         "type": "object",
@@ -51209,6 +52002,17 @@
         ],
         "title": "VcsPlatformCardBody"
       },
+      "VcsRoleRefreshBody": {
+        "properties": {
+          "user_id": {
+            "type": "string",
+            "title": "User Id",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "VcsRoleRefreshBody"
+      },
       "VerifyTokenBody": {
         "properties": {
           "provider": {
@@ -51410,6 +52214,22 @@
         },
         "type": "object",
         "title": "_ReviewPassBody"
+      },
+      "_ReviewPointsBody": {
+        "properties": {
+          "review_points": {
+            "type": "string",
+            "title": "Review Points",
+            "default": ""
+          },
+          "references": {
+            "type": "string",
+            "title": "References",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "_ReviewPointsBody"
       },
       "_ReviewRejectBody": {
         "properties": {
@@ -52269,22 +53089,6 @@
         },
         "type": "object",
         "title": "DevBoxRevalidateBody"
-      },
-      "_ReviewPointsBody": {
-        "properties": {
-          "review_points": {
-            "type": "string",
-            "title": "Review Points",
-            "default": ""
-          },
-          "references": {
-            "type": "string",
-            "title": "References",
-            "default": ""
-          }
-        },
-        "type": "object",
-        "title": "_ReviewPointsBody"
       }
     },
     "securitySchemes": {
@@ -52381,6 +53185,7 @@
       "/api/issues/{issue_id}/qa-conclusion",
       "/api/issues/{issue_id}/reactivate",
       "/api/issues/{issue_id}/recover-failed",
+      "/api/issues/{issue_id}/review-points",
       "/api/issues/{issue_id}/workspace/rebuild",
       "/api/issues/{issue_id}/workspace/repush",
       "/api/issues/{issue_id}/workspace/reset",
@@ -52401,6 +53206,8 @@
       "/api/obs/sandbox-resource",
       "/api/obs/sandbox-setup",
       "/api/orgs/{org_id}/dispatches/{dispatch_id}/context/files",
+      "/api/orgs/{org_id}/personal-owner",
+      "/api/orgs/{org_id}/personal-owner/restore",
       "/api/orgs/{org_id}/provision/upgrade",
       "/api/orgs/{org_id}/transfer-owner",
       "/api/plugin-market/convert",
@@ -52414,6 +53221,7 @@
       "/api/repos/{owner}/{repo}/issue-closed-autoclose",
       "/api/repos/{owner}/{repo}/sre-merge-exempt",
       "/api/repos/{owner}/{repo}/vcs-role",
+      "/api/repos/{owner}/{repo}/vcs-role/refresh",
       "/api/runtime/admin/machine-health/{runtime_id}/recalc",
       "/api/runtime/credentials/{cid}/worker-instances",
       "/api/runtime/pr-review-anchor",
@@ -52664,7 +53472,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 548,
+  "x-endpoint-count": 552,
   "x-groups": [
     "a2a",
     "agents",
@@ -52711,6 +53519,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "e5348c985f",
-  "x-generated-at": "2026-12-26T19:52:53.216066+00:00"
+  "x-source-commit": "0599618e85",
+  "x-generated-at": "2026-12-28T02:09:20.469059+00:00"
 }

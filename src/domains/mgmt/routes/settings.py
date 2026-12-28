@@ -19,14 +19,15 @@ from datetime import datetime, timedelta
 
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Depends, Request, Response, Query
+from fastapi import APIRouter, HTTPException, Depends, Header, Request, Response, Query
 
 from pydantic import BaseModel
 
 from src.kernel.host_identity import engine_host
 from src.domains.mgmt.user import db as user_db
 
-from src.api.deps import (require_admin, require_no_session_token, require_org_member,
+from src.api.deps import (get_user_or_none, require_admin as _require_admin,
+                          require_no_session_token, require_org_member,
                           require_org_member_or_admin,
                           require_org_member_or_platform_admin,
                           require_settings_runtime_owner_or_admin,
@@ -52,6 +53,14 @@ from src.domains.mgmt.runtime_dedupe import (
     runtime_effective_online as _runtime_effective_online,
     runtime_source_view as _runtime_source_view,
 )
+
+
+def require_admin(
+    request: Request = None,
+    authorization: str = Header(None),
+    _contract_visibility: dict | None = Depends(get_user_or_none),
+) -> dict:
+    return _require_admin(request=request, authorization=authorization)
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 

@@ -3,15 +3,24 @@ from src.kernel.audit.decorators import audited
 
 import asyncio
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from src.api.exception_handlers import INTERNAL_ERROR_MESSAGE
 from pydantic import BaseModel
 
-from src.api.deps import require_admin, require_no_session_token
+from src.api.deps import (get_user_or_none, require_admin as _require_admin,
+                          require_no_session_token)
 from src.api.patrol import PatrolScanInProgress, run_patrol_once
 from src.kernel.session_manager import db, db_lock
 
 router = APIRouter(prefix="/api/patrol", tags=["patrol"])
+
+def require_admin(
+    request: Request = None,
+    authorization: str = Header(None),
+    _contract_visibility: dict | None = Depends(get_user_or_none),
+) -> dict:
+    return _require_admin(request=request, authorization=authorization)
+
 
 
 @router.get("/findings", operation_id="grape_t_patrol_findings_list",
