@@ -148,6 +148,20 @@ def invalidate_scene_cache(scene_id: str = "", repo_key: str = ""):
                 "error": str(exc)[:200],
             },
         )
+    try:
+        from src.domains.mgmt.routes.skills import invalidate_skill_read_caches
+        invalidate_skill_read_caches()
+    except Exception as exc:
+        log.warning(
+            "invalidate skill read caches failed: %s",
+            exc,
+            extra={
+                "event": "ttl_cache_invalidate_failed",
+                "cache": "skills-featured,skill-agent-stats",
+                "error_type": type(exc).__name__,
+                "error": str(exc)[:200],
+            },
+        )
 
 
 def _db():

@@ -2838,7 +2838,7 @@ function renderEngineDetail(rt) {
 
 // ═══ Issue #3169 / #5490：插件面板（installed 启停 + desired 可编辑 + 缺件排队）═══
 // 契约：
-//   - GET /api/plugins/agent/installed?runtime_id={id} → 能力注入链（已剔除 disabled），
+//   - GET /api/plugins/agent/installed?runtime_id={id}&refresh=true → 能力注入链（已剔除 disabled），
 //     条目含 name/version/capabilities/hooks/status/health/fingerprint
 //   - GET /api/plugins/installed → 安装注册表全量（含 disabled，用于启停开关/可逆）
 //   - GET /api/plugins/install-requests → 缺件安装队列（排队态）
@@ -2923,7 +2923,8 @@ function loadRtPlugins(rt) {
   const qs =
     '?runtime_id=' +
     encodeURIComponent(rid) +
-    (rk ? '&repo_key=' + encodeURIComponent(rk) : '')
+    (rk ? '&repo_key=' + encodeURIComponent(rk) : '') +
+    '&refresh=true'
   let loadErr = ''
   const installedP = API()
     .get('/plugins/agent/installed' + qs)

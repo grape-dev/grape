@@ -6657,6 +6657,7 @@ def _load_skill_categories() -> list[dict]:
 
 
 def list_skill_categories() -> list[dict]:
+    """返回启用的技能分类列表，按 order_num 排序"""
     return SKILL_CATEGORY_CACHE.get_or_compute("all", _load_skill_categories)
 
 def get_skill_category(category_id: int) -> dict | None:
@@ -6688,6 +6689,10 @@ def _load_category_dict(scope: str = "") -> list[dict]:
 
 
 def list_category_dict(scope: str = "") -> list[dict]:
+    """返回启用的统一分类字典（Issue #2761）。
+
+    scope: scene / skill / 空（全部）。applies_to='both' 的行对两种 scope 都可见。
+    """
     key = (scope or "").strip().lower()
     return CATEGORY_DICT_CACHE.get_or_compute(key, lambda: _load_category_dict(key))
 
@@ -7391,6 +7396,13 @@ def _load_skill_usage_stats_subset(skill_ids: list[int]) -> dict[int, dict]:
 
 
 def get_skill_usage_stats(skill_ids: list[int] | None = None) -> dict[int, dict]:
+    """返回技能的使用统计 {skill_id: {scene_count, repo_count}}。
+
+    skill_ids 不传时查全表（兼容）；传时只查指定技能（分页场景只聚合本页）。
+
+    scene_count: 被多少场景使用（scene_skill_ref 聚合）
+    repo_count:  被多少仓库间接使用（scene_skill_ref JOIN devops_pipeline_scene）
+    """
     if not skill_ids:
         return SKILL_SCENE_STATS_CACHE.get_or_compute(
             "usage:all", _load_skill_usage_stats_all)
@@ -7432,10 +7444,12 @@ def _load_skill_scenes_subset(skill_ids: list[int]) -> dict[int, list[dict]]:
 
 
 def get_skill_scenes(skill_id: int) -> list[dict]:
+    """返回某技能所属的场景列表 [{id, name, display_name}]"""
     return batch_skill_scenes([skill_id]).get(skill_id, [])
 
 
 def batch_skill_scenes(skill_ids: list[int]) -> dict[int, list[dict]]:
+    """批量查询多个技能所属的场景列表，返回 {skill_id: [{id, name, display_name}]}"""
     if not skill_ids:
         return {}
     unique_ids = list(dict.fromkeys(skill_ids))

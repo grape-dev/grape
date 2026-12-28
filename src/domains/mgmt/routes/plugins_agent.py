@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 
 from src.api.deps import get_current_user_or_api_key
-from src.api.auth_caps import is_worker_session
+from src.api.auth_caps import is_worker_session, is_repo_session
 from src.api.errors import (ERROR_NOT_IMPLEMENTED, NOT_IMPLEMENTED, api_error)
 
 logger = logging.getLogger(__name__)
@@ -96,7 +96,7 @@ def installed_plugins(repo_key: str = "", runtime_id: int = 0, scene_id: str = "
     from src.domains.runtime.engine.plugin_state import (
         collect_plugin_capabilities, invalidate_plugin_cache)
     repo_key, _agent_type = _resolve_scope(user, repo_key)
-    if refresh:
+    if refresh or is_repo_session(user):
         invalidate_plugin_cache()
     plugins = collect_plugin_capabilities(
         repo_key, runtime_id=runtime_id, scene_id=scene_id,

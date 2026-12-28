@@ -1,7 +1,7 @@
-"""skill 按 agent_type 统计的查询索引（迁移 202612260003，Issue #7861）。"""
+"""skill 按 agent_type 统计的查询索引（迁移 202612270003，Issue #7861）。"""
 from __future__ import annotations
 
-VERSION = "202612260003"
+VERSION = "202612270003"
 TABLE = "skill"
 INDEX_NAME = "idx_skill_agent_stats"
 

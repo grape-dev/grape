@@ -26,3 +26,8 @@
 - 失效失败输出结构化日志事件 `ttl_cache_invalidate_failed`（`cache` / `error_type` / `error`）。
 
 Owner / next step: 运维显式配置 TTL 并上线后，按上述指标采集命中率、条目数与陈旧反馈，决定是否把 TTL 变成默认值并给出上界依据。
+## 已接受的陈旧边界（既有 `PLUGIN_CAP_CACHE_TTL`，非本次新增 env）
+
+- `GET /api/plugins/agent/installed` 默认读取进程内能力缓存（`PLUGIN_CAP_CACHE_TTL`，默认 60s，上界 600s）；仅在**同进程**安装/启停/卸载/同步版本写路径上显式失效。
+- 会话作用域请求（`tk_`/`tko_`，Agent 执行路径）强制绕过缓存；运行时插件面板统一带 `?refresh=true`；`prompt_builder` 的补装恢复指引固定带 `?refresh=true`。
+- 其余用户级 / API Key 调用者默认接受不超过 TTL 的跨进程陈旧窗口（不保证跨进程即时可见）。待采集命中率与实际陈旧反馈后再决定是否收紧或调整默认 TTL。
