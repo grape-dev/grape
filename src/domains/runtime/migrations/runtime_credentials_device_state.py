@@ -1,4 +1,4 @@
-"""runtime_credentials 设备生命周期 advisory 列（迁移 202612240010）。
+"""runtime_credentials 设备生命周期 advisory 列（迁移 202612270005）。
 
 Issue #7160：长期静默设备需要独立于凭据吊销状态的生命周期标记，供 gap 探测收敛
 僵尸 `runtime_silent` 告警：
@@ -54,12 +54,12 @@ def verify_runtime_credentials_device_state(conn=None) -> None:
     missing = [col for col, _ddl in COLUMNS if col not in _columns_of(c)]
     if missing:
         raise RuntimeError(
-            f"202612240010 post_check 未收敛：{TABLE} 缺列 {missing}"
+            f"202612270005 post_check 未收敛：{TABLE} 缺列 {missing}"
             f"（不盖章，下次启动重试）")
 
 
 MIGRATION = {
-    "version": "202612240010",
+    "version": "202612270005",
     "name": "issue7160-runtime-credentials-device-state",
     "kind": "safe",
     "fn": add_runtime_credentials_device_state,

@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 
 from src.api.deps import get_current_user_or_api_key
-from src.api.auth_caps import is_worker_session
+from src.api.auth_caps import is_worker_session, is_repo_session
 from src.api.errors import (ERROR_NOT_IMPLEMENTED, NOT_IMPLEMENTED, api_error)
 
 logger = logging.getLogger(__name__)
@@ -87,15 +87,17 @@ def report_missing(body: ReportMissingBody, user: dict = Depends(get_current_use
             description=(
                  "Returns the currently available plugin capability list (B5-materialized "
                  "state, degrade-first). Used by the agent to refresh capabilities within "
-                 "the same task after a confirmed install; bypasses the TTL cache to reflect "
-                 "the latest materialized state. Session-token requests are repo-scoped by "
-                 "the token itself."))
+                 "the same task after a confirmed install: pass refresh=true to bypass the "
+                 "TTL cache and read the latest materialized state; default uses the TTL "
+                 "cache. Session-token requests are repo-scoped by the token itself."))
 def installed_plugins(repo_key: str = "", runtime_id: int = 0, scene_id: str = "",
+                      refresh: bool = False,
                       user: dict = Depends(get_current_user_or_api_key)):
     from src.domains.runtime.engine.plugin_state import (
         collect_plugin_capabilities, invalidate_plugin_cache)
     repo_key, _agent_type = _resolve_scope(user, repo_key)
-    invalidate_plugin_cache()
+    if refresh or is_repo_session(user):
+        invalidate_plugin_cache()
     plugins = collect_plugin_capabilities(
         repo_key, runtime_id=runtime_id, scene_id=scene_id,
         user_id=str(user.get("id") or ""))

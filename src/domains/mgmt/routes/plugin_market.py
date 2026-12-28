@@ -10,7 +10,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
 
-from src.api.deps import get_current_user_or_api_key
+from src.api.deps import get_current_user_or_api_key, get_current_user_or_api_key_or_admin
 from src.kernel.archive_limits import (
     PLUGIN_MAX_EXTRACT_BYTES,
     PLUGIN_MAX_PACKAGE_ENTRIES,
@@ -53,6 +53,18 @@ class ManifestValidateBody(BaseModel):
     probe: bool = False
 
 
+def _require_probe_admin(probe: bool, user: dict) -> None:
+    """过渡期闸门：探测会以子进程执行命令，仅管理台身份可开启 probe。
+
+    普通登录用户仍可做纯静态校验；probe=true 一律 403，不因缺少沙箱而放行。
+    """
+    if probe and str(user.get("token_type") or "") != "admin":
+        raise HTTPException(status_code=403, detail={
+            "code": 403,
+            "message": "probe 探测仅限管理员开启（过渡期防护）",
+        })
+
+
 def _authz_manifest_check(manifest: dict) -> dict:
     from scripts.authz_plugin_lint import CODE_RE
     from scripts.authz_capability_coverage import catalog_codes
@@ -81,9 +93,16 @@ def _authz_manifest_check(manifest: dict) -> dict:
     return {"declared": True, "errors": errors, "warnings": []}
 
 
+# 桶B B4：显式 OID（auto 生成含 api_ 被 OID 校验拒）
 @router.post("/validate", operation_id="plugin_market_validate")
 @audited
-def validate_plugin(body: ManifestValidateBody, _user: dict = Depends(get_current_user_or_api_key)):
+def validate_plugin(body: ManifestValidateBody, user: dict = Depends(get_current_user_or_api_key_or_admin)):
+    """上架前 manifest 门禁：schema 结构校验；probe=true 时附带免凭据命令探测。
+
+    直接复用校验器公开入口 validate_manifest（探测 exec 白名单强制），
+    路由层不自行拼装报告/反 import 校验器私有件。
+    """
+    _require_probe_admin(body.probe, user)
     authz = _authz_manifest_check(body.manifest)
     if authz["declared"] and authz["errors"]:
         raise HTTPException(status_code=400, detail={
@@ -131,8 +150,15 @@ def _read_upload_limited(file: UploadFile, limit: int) -> bytes:
 def validate_plugin_package(
     file: UploadFile = File(...),
     probe: bool = Form(False),
-    _user: dict = Depends(get_current_user_or_api_key),
+    user: dict = Depends(get_current_user_or_api_key_or_admin),
 ):
+    """上传门禁：插件包 zip 解包后做 schema + 禁二进制（+ 可选探测）。
+
+    同步 def 路由（FastAPI 自动进线程池）：zip 校验/解压/子进程探测均为阻塞
+    操作，不占用事件循环；上传流分块读取，累计超限立即 413，不全量缓冲。
+    probe 缺省 False（仅静态校验）；probe=true 需管理员身份。
+    """
+    _require_probe_admin(probe, user)
     content = _read_upload_limited(file, MAX_PACKAGE_BYTES)
     try:
         zf = zipfile.ZipFile(io.BytesIO(content))

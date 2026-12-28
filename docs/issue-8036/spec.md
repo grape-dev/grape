@@ -1,5 +1,7 @@
 # Spec: Issue #8036 — 封堵 3 处服务端 SSRF 与 file:// 任意本地文件读取
 
+> This doc contains no real IP, domain, password, account or token.
+
 ## Objective
 
 统一复用 `src/kernel/endpoint_guard.py` 的协议白名单、DNS 解析与私网地址拦截、禁用重定向能力，封堵 `attachment_materialize`、`deploy_evidence`、`plugin_runner` 三处服务端出网链路的 SSRF、`file://` 任意本地文件读取与重定向绕过风险。
@@ -57,6 +59,7 @@
 - `PLUGIN_RUNNER_ALLOWED_HOSTS=<host1>,<host2>`：插件运行时出网的主机级白名单。
 
 白名单按主机名精确匹配，未列出的主机仍按默认拒绝处理。
+插件运行时兼容既有 exec 白名单 `PLUGIN_ALLOWED_BASE_URLS`：其中逗号分隔 base URL 的主机名并入 `plugin_runner` 主机白名单（仅这些旧白名单主机放行私网，仍要求 DNS 可解析并钉扎连接，3xx/`file://`/userinfo/未列主机继续拒绝）；新 `PLUGIN_RUNNER_ALLOWED_HOSTS` / `PLUGIN_RUNNER_ALLOW_PRIVATE_ENDPOINT` 语义与优先级不变，exec 层 base_url 精确白名单校验保留为第一道门。
 
 ## Affected Modules
 

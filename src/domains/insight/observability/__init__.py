@@ -1479,6 +1479,10 @@ def on_metrics_scrape():
 
 from src.kernel.security_rotation_metrics import install as _install_security_rotation_metrics
 from src.kernel.endpoint_guard_metrics import install as _install_endpoint_guard_metrics
+from src.kernel.account_mirror_metrics import install as _install_account_mirror_metrics
+from src.kernel.ttl_cache_metrics import install as _install_ttl_cache_metrics
 
 _install_security_rotation_metrics(registry)
 _install_endpoint_guard_metrics(registry)
+_install_account_mirror_metrics(registry)
+_install_ttl_cache_metrics(registry)
