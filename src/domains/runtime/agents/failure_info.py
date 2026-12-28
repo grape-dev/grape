@@ -1005,8 +1005,11 @@ def _redact_evidence_text(value) -> str:
     try:
         from src.domains.runtime.agents.sandbox.redact import RedactEngine
         text = RedactEngine().redact(text).text
-    except Exception:  # noqa: BLE001 - 脱敏失败不得阻断失败落库
-        pass
+    except Exception as _e:  # noqa: BLE001 - 脱敏失败不得阻断失败落库，fail-closed 返回占位符
+        import logging
+        logging.getLogger("devops-bot").warning(
+            "evidence redact engine failed: %s", type(_e).__name__)
+        return "[REDACTED]"
     return _clip(text, MAX_EVIDENCE_TEXT)
 
 

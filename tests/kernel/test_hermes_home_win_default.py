@@ -36,8 +36,43 @@ class TestHermesHomeDefault:
         monkeypatch.setattr(sys, "platform", "linux")
         assert hermes_home({"HERMES_DATA_DIR_SUFFIX": "-dev"}).endswith(".hermes-dev")
 
-    def test_overlay_src_home_uses_helper(self):
-        path = os.path.join(ROOT, "src", "domains", "runtime", "agents", "hermes_acp.py")
-        with open(path, "r", encoding="utf-8") as f:
-            src = f.read()
-        assert "src_home = _hermes_home()" in src
+    def test_overlay_src_home_uses_helper(self, tmp_path, monkeypatch):
+        from src.domains.runtime.agents import hermes_acp as ha
+        from src.kernel import hermes_home as hh
+        import src.kernel.config as config
+
+        home = tmp_path / "custom-hermes-home"
+        home.mkdir()
+        (home / "config.yaml").write_text("model: test\n", encoding="utf-8")
+        monkeypatch.setattr(hh, "hermes_home", lambda *a, **k: str(home))
+        monkeypatch.setattr(ha.shutil, "which", lambda binary: "/bin/true")
+        monkeypatch.setattr(ha, "_overlay_supported", lambda: False)
+        monkeypatch.setattr(config, "GRAPE_AGENT_SANDBOX", False)
+        for key in ("RUNTIME_TASK_TIMEOUT", "HERMES_INIT_TIMEOUT",
+                    "HERMES_INIT_RETRIES", "HERMES_SILENT_TIMEOUT"):
+            monkeypatch.delenv(key, raising=False)
+
+        class _NoopLock:
+            def acquire(self, *a, **k):
+                return True
+
+            def release(self, *a, **k):
+                return None
+
+        monkeypatch.setattr(ha, "_SHARED_HOME_LOCK", _NoopLock())
+        captured = {}
+
+        class _Stop(Exception):
+            pass
+
+        def _fake_spawn(cmd, **kwargs):
+            captured["env"] = kwargs.get("env")
+            raise _Stop()
+
+        monkeypatch.setattr(ha, "spawn_popen", _fake_spawn)
+
+        with pytest.raises(_Stop):
+            list(ha.HermesACPBackend().stream_execute(
+                "prompt", str(tmp_path), max_exec_seconds=10))
+
+        assert captured["env"]["HERMES_HOME"] == str(home)

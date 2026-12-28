@@ -2,7 +2,8 @@
 
 数值来源（Issue #4921 B2 台账）：
 - _reap_and_close_proc 的 proc.wait(timeout=1) 默认 1s：来源=五源登记：<undecided: 缺子进程退出后 reap 收尾耗时实测>；待决策占位，非最终策略值；
-- _terminate_proc 进程组宽限轮询 0.05s 起步指数退避至 0.5s：来源=五源登记：<undecided: 缺进程组清空耗时分布实测>；待决策占位，非最终策略值。
+- _terminate_proc 进程组宽限轮询 0.05s 起步指数退避至 0.5s：来源=五源登记：<undecided: 缺进程组清空耗时分布实测>；待决策占位，非最终策略值；
+- _ATOMCODE_VERSION_PROBE_TIMEOUT_SEC 负责 atomcode 版本探针的 3s 上限：来源=厂商 CLI 行为+实测（版本探针为本地亚秒级调用，3s 为卡死兜底；超时即回退空版本，不阻断执行）。
 """
 from src.kernel.user_ids import has_user_id
 import os, subprocess, json, time, signal, contextlib, contextvars, shutil, threading, tempfile, uuid
@@ -1085,42 +1086,86 @@ _RUNTIME_HEALTH_WINDOW_SEC = _env_float(
 _RUNTIME_HEALTH_THRESHOLD = max(
     1, _env_int("GRAPE_RUNTIME_ZERO_OUTPUT_THRESHOLD", _RUNTIME_HEALTH_THRESHOLD_DEFAULT))
 _ATOMCODE_VERSION_CACHE: dict[str, str] = {}
+# Vendor CLI behavior: ``atomcode --version`` is a local version probe; measured sub-second
+# on target hosts, 3s cap bounds worst-case startup without blocking task execution.
+_ATOMCODE_VERSION_PROBE_TIMEOUT_SEC = 3
 
 # Issue #5362 复审 F3（REQ-C2/C3）：degraded 只写不读 → 补 Prometheus 指标（#4082 probe 先例）
 # 供 /metrics 与告警规则消费。worker 包闭包内无 prometheus_client/insight → 首次命中时
-# 惰性构造并在失败后永久降级为 None（不阻断执行），与 stale_uid._obs_counter 同模式。
+# 惰性构造；仅 import/registry 不可用时永久降级为 None（不阻断执行），并发首调由锁保护。
 _RUNTIME_ZERO_OUTPUT_DEGRADED_ANCHOR = "_grape_runtime_zero_output_degraded_total"
 _runtime_zero_output_degraded_total = None
 _runtime_zero_output_degraded_unavailable = False
+_RUNTIME_ZERO_OUTPUT_DEGRADED_LOCK = threading.Lock()
+_DEGRADED_COUNTER_NAMES = (
+    "grape_runtime_zero_output_degraded_total",
+    "grape_runtime_zero_output_degraded",
+)
+
+
+def _find_existing_degraded_counter(_reg):
+    """复用 registry 中已有的同名 Counter（并发首调/重复注册场景）。"""
+    for _name in (_RUNTIME_ZERO_OUTPUT_DEGRADED_ANCHOR,) + _DEGRADED_COUNTER_NAMES:
+        _got = getattr(_reg, _name, None)
+        if _got is not None:
+            return _got
+    _mapping = getattr(_reg, "_names_to_collectors", None)
+    if isinstance(_mapping, dict):
+        for _name in _DEGRADED_COUNTER_NAMES:
+            _got = _mapping.get(_name)
+            if _got is not None:
+                return _got
+    _collectors = getattr(_reg, "_collector_to_names", None)
+    if isinstance(_collectors, dict):
+        for _collector, _names in _collectors.items():
+            if any(n in _DEGRADED_COUNTER_NAMES for n in (_names or ())):
+                return _collector
+    return None
 
 
 def _degraded_metric():
     global _runtime_zero_output_degraded_total, _runtime_zero_output_degraded_unavailable
-    if _runtime_zero_output_degraded_total is not None or _runtime_zero_output_degraded_unavailable:
-        return _runtime_zero_output_degraded_total
-    try:
-        from src.domains.insight import public as _obs_public
-        _reg = _obs_public.prometheus_registry()
-        _existing = getattr(_reg, _RUNTIME_ZERO_OUTPUT_DEGRADED_ANCHOR, None)
+    with _RUNTIME_ZERO_OUTPUT_DEGRADED_LOCK:
+        if _runtime_zero_output_degraded_total is not None or _runtime_zero_output_degraded_unavailable:
+            return _runtime_zero_output_degraded_total
+        try:
+            from src.domains.insight import public as _obs_public
+            _reg = _obs_public.prometheus_registry()
+            from prometheus_client import Counter
+        except Exception as _e:  # noqa: BLE001 - worker 闭包无 prometheus/insight
+            _runtime_zero_output_degraded_unavailable = True
+            _runtime_zero_output_degraded_total = None
+            log.warning(
+                f"runtime zero-output degraded metric unavailable: {type(_e).__name__}: {_e}")
+            return None
+        _existing = _find_existing_degraded_counter(_reg)
         if _existing is not None:
             _runtime_zero_output_degraded_total = _existing
             return _existing
-        from prometheus_client import Counter
-        _counter = Counter(
-            "grape_runtime_zero_output_degraded_total",
-            "Runtime zero-output transient exits per runtime identity within the health window "
-            "(issue #5362); a window reaching the threshold marks runtime_health=degraded.",
-            ["runtime"], registry=_reg)
+        try:
+            _counter = Counter(
+                "grape_runtime_zero_output_degraded_total",
+                "Runtime zero-output transient exits per runtime identity within the health window "
+                "(issue #5362); a window reaching the threshold marks runtime_health=degraded.",
+                ["runtime"], registry=_reg)
+        except ValueError as _dup_e:
+            _existing = _find_existing_degraded_counter(_reg)
+            if _existing is not None:
+                _runtime_zero_output_degraded_total = _existing
+                return _existing
+            log.warning(
+                f"runtime zero-output degraded metric duplicate registration: {type(_dup_e).__name__}")
+            return None
+        except Exception as _e:  # noqa: BLE001 - 指标构造失败不阻断执行，也非永久不可用
+            log.warning(
+                f"runtime zero-output degraded metric build failed: {type(_e).__name__}")
+            return None
         try:
             setattr(_reg, _RUNTIME_ZERO_OUTPUT_DEGRADED_ANCHOR, _counter)
         except Exception as _anchor_e:  # noqa: BLE001 - 只读 registry 时退化为原行为
             log.debug(f"obs counter anchor unavailable: {type(_anchor_e).__name__}: {_anchor_e}")
         _runtime_zero_output_degraded_total = _counter
-    except Exception as _e:  # noqa: BLE001 - worker 闭包无 prometheus/insight
-        _runtime_zero_output_degraded_unavailable = True
-        _runtime_zero_output_degraded_total = None
-        log.debug(f"runtime zero-output degraded metric unavailable: {type(_e).__name__}: {_e}")
-    return _runtime_zero_output_degraded_total
+        return _runtime_zero_output_degraded_total
 
 
 def _runtime_health_key(env: dict | None = None) -> str:
@@ -1181,6 +1226,12 @@ def record_runtime_zero_output(env: dict | None = None,
     key = _runtime_health_key(env)
     ts = float(now if now is not None else time.time())
     with _RUNTIME_HEALTH_LOCK:
+        for _stale_key in list(_RUNTIME_ZERO_OUTPUT_HITS):
+            if _stale_key == key:
+                continue
+            if not any(ts - t < _RUNTIME_HEALTH_WINDOW_SEC
+                       for t in _RUNTIME_ZERO_OUTPUT_HITS.get(_stale_key, [])):
+                _RUNTIME_ZERO_OUTPUT_HITS.pop(_stale_key, None)
         hits = [t for t in _RUNTIME_ZERO_OUTPUT_HITS.get(key, [])
                 if ts - t < _RUNTIME_HEALTH_WINDOW_SEC]
         hits.append(ts)
@@ -1221,7 +1272,8 @@ def _atomcode_cli_version(env: dict | None = None, binary: str = "atomcode") -> 
     version = ""
     try:
         proc = subprocess.run(
-            [binary, "--version"], capture_output=True, text=True, timeout=3,
+            [binary, "--version"], capture_output=True, text=True,
+            timeout=_ATOMCODE_VERSION_PROBE_TIMEOUT_SEC,
             stdin=subprocess.DEVNULL)
         if proc.returncode == 0:
             version = (proc.stdout or proc.stderr or "").strip().splitlines()[0][:120]
@@ -1245,6 +1297,16 @@ def _classify_atomcode_failure(*, exit_code, parsed_count: int,
     return "ENGINE_NO_TERMINAL_EVENT", "EngineProtocolError"
 
 
+def _redact_failure_text(value, tokens, *, field: str) -> str:
+    """Fail-closed 脱敏：脱敏异常时绝不回退未脱敏明文。"""
+    try:
+        return _redact(value, tokens)
+    except Exception as _e:  # noqa: BLE001 - 脱敏失败返回占位符
+        log.warning(
+            f"failure evidence redaction failed for {field}: {type(_e).__name__}")
+        return "[REDACTED]"
+
+
 def _build_failure_evidence(*, exit_code, duration_ms, reader_total: int,
                             parsed_count: int, stderr_output: str,
                             log_tail: list, launch_args, tokens,
@@ -1255,20 +1317,15 @@ def _build_failure_evidence(*, exit_code, duration_ms, reader_total: int,
 
     文本统一走 ``_redact``（脱敏 token），JSONL 尾采复用既有的末 50 行/4KB 环形
     缓冲；该函数无条件采集，不再依赖「stderr 为空」这一单一触发条件。
+    脱敏异常时 fail-closed 返回占位符，绝不把未脱敏明文写入 failure_info。
     """
-    try:
-        stderr_text = _redact(stderr_output or "", tokens)
-    except Exception:  # noqa: BLE001
-        stderr_text = str(stderr_output or "")
+    stderr_text = _redact_failure_text(
+        stderr_output or "", tokens, field="stderr_tail")
     jsonl_tail = "\n".join(list(log_tail or [])[-_LOG_TAIL_MAX_LINES:])
-    try:
-        jsonl_tail = _redact(jsonl_tail[:_LOG_TAIL_MAX_BYTES], tokens)
-    except Exception:  # noqa: BLE001
-        jsonl_tail = jsonl_tail[:_LOG_TAIL_MAX_BYTES]
-    try:
-        launch = _redact(" ".join(str(a) for a in (launch_args or [])), tokens)
-    except Exception:  # noqa: BLE001
-        launch = " ".join(str(a) for a in (launch_args or []))
+    jsonl_tail = _redact_failure_text(
+        jsonl_tail[:_LOG_TAIL_MAX_BYTES], tokens, field="jsonl_tail")
+    launch = _redact_failure_text(
+        " ".join(str(a) for a in (launch_args or [])), tokens, field="launch_args")
     return {
         "exit_code": exit_code,
         "duration_ms": int(duration_ms),
@@ -1286,32 +1343,7 @@ def _build_failure_evidence(*, exit_code, duration_ms, reader_total: int,
     }
 
 
-def _oom_kill_evidence() -> bool:
-    """启发式检查系统日志中是否有内核 OOM killer 记录（仅 POSIX；5s 超时，异常静默）。"""
-    if not hasattr(os, "getpgid"):
-        return False
-    # ① dmesg / journalctl（容器内可能无权限，逐项降级）
-    for cmd in (["dmesg"], ["journalctl", "-k", "--no-pager", "-n", "200"]):
-        try:
-            _out = subprocess.run(cmd, capture_output=True, timeout=5).stdout
-            _txt = _out.decode("utf-8", "replace").lower()
-            if any(k in _txt for k in _OOM_KEYWORDS):
-                return True
-        except Exception:
-            continue
-    # ② 内核/系统日志文件兜底（读尾部 4KB）
-    for _path in ("/var/log/syslog", "/var/log/messages", "/var/log/kern.log"):
-        try:
-            with open(_path, "rb") as _f:
-                _f.seek(0, 2)
-                _size = _f.tell()
-                _f.seek(max(0, _size - _LOG_TAIL_MAX_BYTES))
-                _txt = _f.read().decode("utf-8", "replace").lower()
-            if any(k in _txt for k in _OOM_KEYWORDS):
-                return True
-        except Exception:
-            continue
-    return False
+
 
 
 def _active_marker_dir() -> "str | None":

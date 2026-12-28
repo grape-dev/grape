@@ -42,7 +42,7 @@ def _empty_session_sharing(tmp_path, source):
                           capture_output=True, check=False, text=True).returncode == 0
     info = session / "objects" / "info"
     info.mkdir(parents=True, exist_ok=True)
-    (info / "alternates").write_text(str(source / "objects") + "\n", encoding="utf-8")
+    (info / "alternates").write_bytes(str(source / "objects").encode("utf-8") + b"\n")
     return session
 
 
@@ -103,7 +103,7 @@ def test_reuse_gate_repairs_dangling_alternates(workspace):
     assert moved.get("ok"), moved
     session = moved["gitdir"]
     alt = os.path.join(session, "objects", "info", "alternates")
-    with open(alt, "w", encoding="utf-8") as f:
+    with open(alt, "w", encoding="utf-8", newline="\n") as f:
         f.write("/nonexistent/grape-alternates/objects\n")
 
     status = repogit.ensure_worktree_git_writable(REPO, wt)
@@ -121,7 +121,7 @@ def test_reuse_gate_degrades_readonly_when_alternates_and_base_unavailable(
     assert moved.get("ok"), moved
     session = moved["gitdir"]
     with open(os.path.join(session, "objects", "info", "alternates"),
-              "w", encoding="utf-8") as f:
+              "w", encoding="utf-8", newline="\n") as f:
         f.write("/nonexistent/grape-alternates/objects\n")
     monkeypatch.setattr(repogit, "repo_base_dir",
                         lambda repo_key: str(tmp_path / "missing-base"))
@@ -300,7 +300,7 @@ def test_repair_session_alternates_refuses_shared_base_rewrite(tmp_path, monkeyp
     base = tmp_path / "codebase"
     (base / "objects" / "info").mkdir(parents=True)
     alt = base / "objects" / "info" / "alternates"
-    alt.write_text("/upstream/objects\n", encoding="utf-8")
+    alt.write_text("/upstream/objects\n", encoding="utf-8", newline="\n")
     monkeypatch.setattr(repogit, "repo_base_dir", lambda _key: str(base))
 
     reason = repogit._repair_session_alternates(REPO, str(base), "")

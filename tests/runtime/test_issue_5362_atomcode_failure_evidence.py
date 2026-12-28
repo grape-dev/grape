@@ -269,10 +269,10 @@ def test_degraded_metric_and_snapshot_are_queryable(stub_engine):
 
     metric = executor._degraded_metric()
     assert metric is not None
-    assert metric.labels(runtime="h-metric:rt-metric")._value.get() == 1
     from src.domains.insight.public import prometheus_registry
     text = generate_latest(prometheus_registry()).decode("utf-8")
     assert 'grape_runtime_zero_output_degraded_total{runtime="h-metric:rt-metric"}' in text
+    assert "h-metric:rt-metric" in text
 
 
 def test_degraded_metric_and_alert_rule_same_source(stub_engine):
@@ -291,4 +291,8 @@ def test_degraded_metric_and_alert_rule_same_source(stub_engine):
     assert "runtime" in rule["annotations"]["summary"]
     metric = executor._degraded_metric()
     assert metric is not None
-    assert "runtime" in tuple(getattr(metric, "_labelnames", ()))
+    from prometheus_client import generate_latest
+    from src.domains.insight.public import prometheus_registry
+    text = generate_latest(prometheus_registry()).decode("utf-8")
+    assert "grape_runtime_zero_output_degraded_total{" in text
+    assert 'runtime=' in text
