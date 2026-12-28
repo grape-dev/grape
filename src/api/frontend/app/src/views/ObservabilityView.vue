@@ -143,7 +143,7 @@
             </div>
             <div class="cd obv-itwrap">
               <div v-if="!ovIssueTokens.length" class="obv-empty">{{ t('no_data') }}</div>
-              <table v-else class="obv-evtable obv-ittable">
+              <table v-else class="obv-evtable">
                 <thead>
                   <tr>
                     <th></th>
@@ -159,9 +159,9 @@
                   </tr>
                 </thead>
                 <tbody>
-                  <template v-for="it in ovIssueTokens" :key="it.issue_id">
-                    <tr class="obv-itrow" @click="toggleOvIssue(it.issue_id)">
-                      <td class="ts t3">{{ ovIssueOpen.has(it.issue_id) ? '▾' : '▸' }}</td>
+                  <template v-for="it in ovIssueTokens" :key="ovIssueKey(it)">
+                    <tr class="obv-itrow" @click="toggleOvIssue(ovIssueKey(it))">
+                      <td class="ts t3">{{ ovIssueOpen.has(ovIssueKey(it)) ? '▾' : '▸' }}</td>
                       <td>
                         <a
                           v-if="issueTokenUrl(it)"
@@ -172,7 +172,7 @@
                           >{{ it.issue_id || '—' }} ↗</a
                         >
                         <b v-else>{{ it.issue_id || '—' }}</b>
-                        <span v-if="it.title" class="obv-issue-title">{{ it.title }}</span>
+                        <span v-if="it.title" class="obv-it-title">{{ it.title }}</span>
                       </td>
                       <td class="ts t3">{{ it.repo_key ? shortRepo(it.repo_key) : '—' }}</td>
                       <td class="ts t2">{{ it.tasks != null ? it.tasks : '—' }}</td>
@@ -183,7 +183,7 @@
                       <td class="ts t2">{{ tokNum(it.cache_write) }}</td>
                       <td class="ts t2">{{ fmtCost(it.cost_usd) }}</td>
                     </tr>
-                    <tr v-if="ovIssueOpen.has(it.issue_id)" class="obv-itdetail">
+                    <tr v-if="ovIssueOpen.has(ovIssueKey(it))" class="obv-itdetail">
                       <td colspan="10">
                         <table class="obv-evtable">
                           <thead>
@@ -199,7 +199,7 @@
                             </tr>
                           </thead>
                           <tbody>
-                            <tr v-for="st in ovIssueStages(it.issue_id)" :key="st.stage">
+                            <tr v-for="st in ovIssueStages(it)" :key="st.stage">
                               <td>{{ st.stage || '—' }}</td>
                               <td class="ts t2">{{ st.tasks != null ? st.tasks : 0 }}</td>
                               <td class="ts t2">{{ tokNum(st.total) }}</td>
@@ -3884,62 +3884,34 @@ function fmtCost(v) {
   if (!isFinite(n) || n <= 0) return '—'
   return '$' + (n >= 1 ? n.toFixed(2) : n.toFixed(4))
 }
+function ovIssueKey(it) {
+  return String((it && it.repo_key) || '') + '|' + String((it && it.issue_id) || '')
+}
 function setOvIssueTokens(d) {
-  const raw = d || {}
-  const stages = Array.isArray(raw.stages) ? raw.stages : []
-  let issues = Array.isArray(raw.issues) ? raw.issues : []
-  if (!issues.length && stages.length) {
-    const map = {}
-    stages.forEach(function (s) {
-      const id = String((s && s.issue_id) || '')
-      if (!id) return
-      let it = map[id]
-      if (!it) {
-        it = map[id] = {
-          issue_id: id,
-          repo_key: '',
-          title: '',
-          tasks: 0,
-          input: 0,
-          output: 0,
-          cache_read: 0,
-          cache_write: 0,
-          total: 0,
-          cost_usd: 0,
-        }
-      }
-      if (!it.repo_key && s.repo_key) it.repo_key = s.repo_key
-      it.tasks += Number(s.tasks || 0)
-      it.input += Number(s.input || 0)
-      it.output += Number(s.output || 0)
-      it.cache_read += Number(s.cache_read || 0)
-      it.cache_write += Number(s.cache_write || 0)
-      it.total += Number(s.total || 0)
-      it.cost_usd += Number(s.cost_usd || 0)
-    })
-    issues = Object.keys(map).map(function (k) {
-      return map[k]
-    })
-  }
+  if (!d || typeof d !== 'object') return
+  const stages = Array.isArray(d.stages) ? d.stages : []
+  const issues = Array.isArray(d.issues) ? d.issues : []
   ovIssueTokens.value = issues
     .slice()
     .sort(function (a, b) {
       return Number(b.total || 0) - Number(a.total || 0)
     })
-    .slice(0, 100)
   ovIssueStagesAll.value = stages
 }
-function ovIssueStages(issueId) {
+function ovIssueStages(it) {
+  const key = ovIssueKey(it)
   return ovIssueStagesAll.value.filter(function (s) {
-    return String((s && s.issue_id) || '') === String(issueId || '')
+    return ovIssueKey(s) === key
   })
 }
 function issueTokenUrl(it) {
-  return vcsIssueUrl((it && it.repo_key) || repoFull(), (it && it.issue_id) || '')
+  const ref = String((it && it.issue_id) || '').replace(/^#/, '')
+  if (!/^\d+$/.test(ref)) return ''
+  return vcsIssueUrl((it && it.repo_key) || repoFull(), ref)
 }
-function toggleOvIssue(issueId) {
-  if (ovIssueOpen.has(issueId)) ovIssueOpen.delete(issueId)
-  else ovIssueOpen.add(issueId)
+function toggleOvIssue(key) {
+  if (ovIssueOpen.has(key)) ovIssueOpen.delete(key)
+  else ovIssueOpen.add(key)
 }
 function openIssueTasks(it) {
   timelineSearch.value = String((it && it.issue_id) || '').replace(/^#/, '')

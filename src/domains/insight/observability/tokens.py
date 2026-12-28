@@ -271,27 +271,12 @@ def _issue_title_map(items: List[Tuple[str, str]]) -> Dict[Tuple[str, int], str]
     return out
 
 def _issue_totals(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    groups: Dict[str, _Agg] = {}
-    order: List[str] = []
-    repo_of: Dict[str, str] = {}
-    for r in rows:
-        iid = str(r.get("issue_id") or "")
-        if not iid:
-            continue
-        agg = groups.get(iid)
-        if agg is None:
-            agg = groups[iid] = _Agg(with_tasks=True)
-            order.append(iid)
-            repo_of[iid] = str(r.get("repo_key") or "")
-        elif not repo_of.get(iid):
-            repo_of[iid] = str(r.get("repo_key") or "")
-        agg.add(r)
-    items: List[Dict[str, Any]] = []
-    for iid in order:
-        item: Dict[str, Any] = {"issue_id": iid, "repo_key": repo_of.get(iid, "")}
-        item.update(groups[iid].out())
-        item["tasks"] = groups[iid].task_count()
-        items.append(item)
+    items, _ = _collect(
+        iter(rows),
+        lambda r: (str(r.get("repo_key") or ""), str(r.get("issue_id") or "")),
+        ("repo_key", "issue_id"),
+        keep=lambda r: bool(str(r.get("issue_id") or "")),
+        group_tasks=True)
     items.sort(key=lambda x: x["total"], reverse=True)
     items = items[:MAX_ROWS]
     titles = _issue_title_map([(it["issue_id"], it.get("repo_key") or "") for it in items])
@@ -310,15 +295,12 @@ def stage_totals(user=None, repo: str = "", range_str: str = DEFAULT_RANGE,
     if not ok:
         out.update({"stages": [], "issues": [], "total": _Agg().out()})
         return out
-    try:
-        rows = list(_iter_window(start, end, scope_keys, scope_ids, issue_id=issue_id))
-    except Exception as e:
-        log.warning(f"obs tokens fetch failed: {e}")
-        rows = []
+    rows = _fetch(start, end, scope_keys, scope_ids, issue_id=issue_id)
     stages, total = _collect(iter(rows),
-                             lambda r: (str(r.get("issue_id") or ""), str(r.get("agent_type") or "")),
-                             ("issue_id", "stage"), group_tasks=True)
-    stages.sort(key=lambda x: (x["issue_id"], x["stage"]))
+                             lambda r: (str(r.get("repo_key") or ""), str(r.get("issue_id") or ""),
+                                        str(r.get("agent_type") or "")),
+                             ("repo_key", "issue_id", "stage"), group_tasks=True)
+    stages.sort(key=lambda x: (x["repo_key"], x["issue_id"], x["stage"]))
     out.update({"stages": stages, "issues": _issue_totals(rows) if stages else [],
                 "total": total, "rows": total["rows"]})
     return out
