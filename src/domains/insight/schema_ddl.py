@@ -357,6 +357,26 @@ _OBS_BROKER_CTRL_TASK_INDEX = (
     "ON grape_t_obs_broker_ctrl (task_id, ts)"
 )
 
+# ===== 用户自定义看板 =====
+# layout_json 以 TEXT 存（SQLite/MySQL 双方言），读取走应用层 json.loads + 结构校验；
+# 约束（作用域内命名唯一 / 预置唯一 / 软删）由应用层 dashboard_store 保证，
+# 不用方言性部分索引。
+# A12：id 弃用自增主键，改 VARCHAR(36) + 应用侧
+# uuid 生成（与 grape_t_issue_review_point 同口径）；A6：表名 grape_t_ 前缀。
+_OBS_DASHBOARD_LAYOUTS_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_obs_dashboard_layouts (
+    id             VARCHAR(36)  NOT NULL PRIMARY KEY,
+    owner_user_id  VARCHAR(64)  NOT NULL DEFAULT '',
+    repo_key       VARCHAR(128) NOT NULL DEFAULT '',
+    name           VARCHAR(128) NOT NULL DEFAULT '',
+    layout_json    TEXT NOT NULL DEFAULT '{}',
+    schema_version INTEGER NOT NULL DEFAULT 1,
+    is_default     INTEGER NOT NULL DEFAULT 0,
+    deleted_at     TEXT,
+    created_at     TEXT NOT NULL DEFAULT '',
+    updated_at     TEXT NOT NULL DEFAULT ''
+)
+"""
 
 _OBS_LOG_SIGNATURES_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_obs_log_signatures (
@@ -374,4 +394,3 @@ CREATE TABLE IF NOT EXISTS grape_t_obs_log_signatures (
     updated_at    TEXT NOT NULL DEFAULT ''
 )
 """
-

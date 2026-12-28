@@ -63,9 +63,10 @@ app = server_common.build_app(
 from src.api.middleware import install_request_middleware
 install_request_middleware(app)
 
-from src.domains.insight.routes import dashboard, observability, search, latency, health
+from src.domains.insight.routes import dashboard, dashboards, observability, search, latency, health
 app.include_router(dashboard.router)
 app.include_router(observability.router)
+app.include_router(dashboards.router)
 app.include_router(search.router)
 app.include_router(latency.router)
 app.include_router(health.router)

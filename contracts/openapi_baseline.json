@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 554,
-  "min_endpoint_count": 498,
+  "endpoint_count": 560,
+  "min_endpoint_count": 504,
   "groups": [
     "a2a",
     "agents",
@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "voice unified feedback contract sync (#8142) on dev: FeedbackBody app_id/origin/kind, feedback_mine app_id/origin filters, feedback_delete voice withdrawal, track_voice retired 410 (new public path); version 2.3.1rc1 kept",
-  "source_commit": "a7e6d94ac7"
+  "change_reason": "sync dev tip 0300cc55fc with user-defined observability dashboards and voice feedback (#8142) contract",
+  "source_commit": "75cea3c841"
 }

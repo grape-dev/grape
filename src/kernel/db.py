@@ -49,6 +49,7 @@ _INSIGHT_TABLES = (
     "obs_log", "obs_metric_rollup", "obs_runtime_samples", "obs_slo", "obs_slo_snapshots",
     "obs_alert_rules", "obs_alert_events", "obs_llm_usage", "obs_llm_usage_archive",
     "api_latency_log", "runtime_health_scores",
+    "grape_t_obs_dashboard_layouts",
 )
 
 TABLE_REGISTRY: dict[str, str] = {}
