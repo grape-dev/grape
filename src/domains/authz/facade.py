@@ -76,8 +76,16 @@ def grant(*, subject: str, bundle: str, scope: str,
                          granted_by=granted_by, valid_until=valid_until)
 
 
-def revoke(*, subject: str, bundle: str, scope: str, org_id: str = "") -> dict:
-    return service.revoke(subject, bundle, scope, org_id=org_id)
+def operator_identity(operator_id: str = "", operator_source: str = "api") -> dict:
+    return service.operator_identity(operator_id, operator_source)
+
+
+def revoke(*, subject: str, bundle: str, scope: str, org_id: str = "",
+           operator_id: str = "", operator_type: str = "user",
+           operator_source: str = "api") -> dict:
+    return service.revoke(subject, bundle, scope, org_id=org_id,
+                          operator_id=operator_id, operator_type=operator_type,
+                          operator_source=operator_source)
 
 
 def list_subjects(kind: str = "", q: str = "", limit: int | None = None) -> list[dict]:
@@ -104,6 +112,21 @@ def sync_owner_binding(org_id: str, user_id: str) -> None:
 def sync_vcs_role(user_id, repo_key: str, *, trigger: str = "") -> dict:
     from src.domains.authz import vcs_role_sync
     return vcs_role_sync.sync_user_repo(user_id, repo_key, trigger=trigger)
+
+
+def refresh_vcs_role(user_id, repo_key: str, *, trigger: str = "") -> dict:
+    from src.domains.authz import vcs_role_sync
+    return vcs_role_sync.refresh_user_role(user_id, repo_key, trigger=trigger or "manual")
+
+
+def vcs_sync_status() -> dict:
+    from src.domains.authz import vcs_role_sync
+    return vcs_role_sync.sync_status()
+
+
+def vcs_sync_gate() -> dict:
+    from src.domains.authz import vcs_role_sync
+    return vcs_role_sync.enforce_gate()
 
 
 def backfill_vcs_roles(*, dry_run: bool = False, limit: int = 0) -> dict:

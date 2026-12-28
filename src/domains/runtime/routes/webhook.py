@@ -11,7 +11,7 @@ from src.domains.runtime.event_store import REPLAYABLE_EVENT_STATUSES
 from src.kernel.issue_ident import (
     is_native_issue_ident, is_actionable_issue_number, native_issue_number,
 )
-from src.kernel.repo_key import (
+from src.kernel.repo_key import (  
     A2A_AGENT_NOT_IN_SCENE,
     A2A_ALREADY_TAKEN_OVER,
     A2A_ISSUE_CLOSED,
@@ -200,7 +200,7 @@ def _skip_no_dispatch_issue_opened(repo_key: str, provider: str, event_header: s
         log.info(f"Webhook: issue_opened #{_num} suppressed — trigger_pipeline=false "
                  f"no-dispatch marker, repo={repo_key}")
         return True
-    except Exception as _e:
+    except Exception as _e:  
         log.warning(f"Webhook: no-dispatch ingress check failed (allow-through): {_e}")
         return False
 
@@ -227,7 +227,7 @@ def _record_webhook_reject(repo: str, provider: str, event: str, ip: str,
         from src.domains.insight.public import record_webhook_reject
         record_webhook_reject(repo_key=f"{provider}:{repo}", provider=provider,
                               event=event, ip=ip, token=token, expected=expected)
-    except Exception as e:
+    except Exception as e:  
         log.debug(f"webhook reject ledger skipped repo={repo}: {e}")
 
 
@@ -251,7 +251,7 @@ def _header_get(headers, name: str) -> str:
         for k, v in headers.items():
             if str(k).lower() == name and v:
                 return str(v)
-    except Exception:
+    except Exception:  
         pass
     return ""
 
@@ -341,7 +341,7 @@ def _handle_repo_deleted(repo: str, provider: str, trigger_detail: str) -> dict:
         row = _mg_pub_b939bc.repo_owner_name_any(repo_key)
         if row and row[0] and row[1]:
             _owner, _repo_name = row[0], row[1]
-    except Exception:
+    except Exception:  
         pass
 
     try:
@@ -360,70 +360,37 @@ def _handle_repo_deleted(repo: str, provider: str, trigger_detail: str) -> dict:
     return {"status": "repo_deleted", "message": "repository deleted, cascade cleanup done"}
 
 
-_REPO_RENAME_ACTION_EVENTS = {"renamed"}
-
-
 def _is_repo_rename_event(event_header: str, payload: dict) -> bool:
-    header = (event_header or "").strip().lower()
-    action = ""
-    if isinstance(payload, dict):
-        action = str(payload.get("action", "") or payload.get("event", "") or "").strip().lower()
-    if ("repo" in header or "project" in header) and "rename" in header:
-        return True
-    _repo_family = "repo" in header or "project" in header
-    if not _repo_family:
-        return False
-    return action in _REPO_RENAME_ACTION_EVENTS
+    from src.kernel.webhook_events import is_repo_rename_event
+
+    return is_repo_rename_event(event_header, payload)
 
 
 def _handle_repo_renamed(payload: dict, provider: str) -> dict:
-    repo_obj = payload.get("repository") if isinstance(payload, dict) else None
-    if not isinstance(repo_obj, dict):
-        return {"status": "repo_renamed_skipped", "message": "missing repository object"}
-    new_full = str(repo_obj.get("full_name") or "").strip()
-    repo_id = str(repo_obj.get("id") or "").strip()
-    if not new_full or "/" not in new_full:
-        return {"status": "repo_renamed_skipped", "message": "missing repository.full_name"}
-
-    changes = payload.get("changes") if isinstance(payload.get("changes"), dict) else {}
-    change_repo = changes.get("repository") if isinstance(changes.get("repository"), dict) else {}
-    old_name = ""
-    for key in ("name", "full_name"):
-        _val = change_repo.get(key)
-        if isinstance(_val, dict):
-            old_name = str(_val.get("from") or "").strip()
-            if old_name:
-                break
-    if not old_name:
-        return {"status": "repo_renamed_skipped",
-                "message": "missing changes.repository.name.from"}
-    if "/" in old_name:
-        old_full = old_name
-    else:
-        _owner_change = change_repo.get("owner") if isinstance(change_repo.get("owner"), dict) else {}
-        old_owner = str(_owner_change.get("from") or "").strip()
-        if not old_owner:
-            _owner_obj = repo_obj.get("owner") if isinstance(repo_obj.get("owner"), dict) else {}
-            old_owner = str(_owner_obj.get("login") or "").strip()
-        if not old_owner:
-            return {"status": "repo_renamed_skipped", "message": "missing old owner"}
-        old_full = f"{old_owner}/{old_name}"
-
-    prov = str(provider or "").strip().lower()
     from src.kernel import repo_rename
+    from src.kernel.repo_key import to_repo_key
+    from src.kernel.webhook_events import parse_repo_rename_payload
 
+    info = parse_repo_rename_payload(payload, provider)
+    if info.get("status") != "repo_renamed":
+        return {"status": info.get("status", "repo_renamed_skipped"),
+                "message": info.get("message", "")}
+
+    prov = info["provider"]
+    old_full = info["old_full_name"]
+    new_full = info["new_full_name"]
+    repo_id = info["repo_id"]
+    old_repo_key = info["old_repo_key"]
     new_owner, _, new_repo = new_full.partition("/")
-    old_repo_key = f"{prov}:{old_full}"
     result = {"status": "repo_renamed", "repo_key": f"{prov}:{new_full}",
               "old_repo_key": old_repo_key, "new_full_name": new_full}
     try:
-        from src.kernel.repo_key import to_repo_key
         from src.kernel.repo_migrate import migrate_repo_key
 
         stats = migrate_repo_key(to_repo_key(old_repo_key), new_owner, new_repo,
                                  operator_id=0)
         result["migrated"] = stats
-    except Exception as e:
+    except Exception as e:  
         log.warning(f"Webhook repo-renamed: refresh managed repo {old_repo_key} -> "
                     f"{prov}:{new_full} failed: {e}")
         result.update({"status": "rename_refresh_failed", "message": str(e)[:200]})
@@ -584,7 +551,7 @@ def _duplicate_a2a_original_refs(repo_key: str, existing_seq: int) -> dict:
         try:
             from src.kernel import db_registry as _dbreg
             _route = _dbreg.route_of("runtime")
-        except Exception as _rr:
+        except Exception as _rr:  
             _route = f"unavailable:{type(_rr).__name__}"
         log.warning(
             f"A2A #729: load original event failed seq={existing_seq}: "
@@ -771,6 +738,7 @@ def _a2a_idempotent_dispatch_response(
         "ok": True,
         "handoff_result": HANDOFF_RESULT_OK,
         "source_seq": 0,
+        
         "dispatched": False,
         "idempotent": True,
         "duplicated": True,
@@ -829,6 +797,9 @@ def _a2a_guard_skip_response(repo_key: str, issue_number, agent_name: str,
         _resp_detail.update({"downstream_agent": info.get("agent", ""),
                              "status": info.get("status", ""),
                              "existing_status": info.get("status", "")})
+        
+        
+        
         _status = "not_queued"
         _extra.update(
             downstream_event=info, queueable=True, retry_with_queue=True,
@@ -1248,6 +1219,7 @@ def _a2a_qa_verdict_skip_response(repo_key: str, issue_number, agent_name: str,
             "duration": gate.get("infra_duration"),
             "retry_agent": "qa",
         }
+        
         skip_message = ("QA session was interrupted by infrastructure "
                         "(SIGHUP/sandbox_evict/exit_code=-1), not a review "
                         "verdict; coding remediation was NOT dispatched, retry QA.")
@@ -1772,6 +1744,7 @@ _A2A_SKIP_REASON_CODES = {
     "sre_subscribed": "sre_subscribed",
     "dispatch_failed": "dispatch_failed",
 }
+"""跳过码 → 稳定 reason 枚举；未登记的码按原字面量透传（新增码不回退）。"""
 
 _A2A_NON_RETRYABLE_SKIPS = {
     "not_in_scene", "node_disabled", "skill_unresolvable",
@@ -1783,20 +1756,38 @@ _A2A_NON_RETRYABLE_SKIPS = {
     "qa_verdict_duplicate", "qa_verdict_head_aligned",
     "issue_sync_already_handed_off",
 }
+"""这些跳过原因需修正目标/单号/权限后才能重试，直接重试无意义。"""
 
 _A2A_QUEUEABLE_SKIPS = {"downstream_running", "active_dispatch", "duplicate_a2a",
                         "cross_channel_active"}
+"""可排队场景：响应 `queue=true` 仅作提示，绝不隐式调度（显式 queue=true 才入队）。
+
+Issue #5119 P2：`cross_channel_active` 也支持显式 queue=true 排队（落 queued 行，
+等持守卫的前序终态后由 drain 补派），避免跨流水线同 agent 的合法 handoff 被 409
+硬拒断链。
+"""
 
 
 _A2A_IDEMPOTENT_DISPATCH_KINDS = {
     "duplicate_key", "active_dispatch", "duplicate_fingerprint",
     "duplicate_dispatch_key",
 }
+"""Issue #6531：命中去重门禁时派发已达登记/进行中，按幂等成功返回而非失败。
+
+这三类的语义是「同一个 handoff 已经在册」——completed 的窗口重复、同上下文的
+活跃事件、同 payload 指纹。调用方据 `already_dispatched=true` + `retryable=false`
+判定「已派发、勿重试」，不再从 `active_dispatch` / `duplicate_key` 的失败语义猜测。
+不在此列的两类仍按失败/冲突处理：
+- `downstream_running`：目标 handoff 尚未派发（被下游挡住），可排队等待；
+- `cross_channel_active`：另一触发通道持有阶段守卫、复用其执行，本 handoff 并未派发，
+  静默当作成功会丢掉合法交办，保留 #5119 的 409 + queue 语义。
+"""
 
 _A2A_CONFLICT_SKIPS = {
     "not_in_scene",
     "cross_channel_active",
 }
+"""Issue #4811 envelope fields stay; legacy skip codes keep HTTP 200 per platform A14 ruling."""
 
 
 def _repo_key_to_repository(repo_key: str) -> str:
@@ -1858,6 +1849,7 @@ _A2A_DEGRADED_ACTIONS = {
 _A2A_SKIP_RESERVED_KEYS = (
     "status", "seq", "agent", "ok", "skipped", "reason", "detail", "message",
     "handoff_result", "source_seq", "dispatched",
+    
     "error_code", "repo_key", "resolution_source", "idempotency_key",
     "error_message", "missing_fields", "hint", "example",
     "task_status", "issue_state", "state_source",
@@ -1905,7 +1897,7 @@ def _a2a_issue_has_merged_pr(repo_key: str, issue_number) -> bool:
     try:
         from src.domains.runtime.issues_center import _issue_has_merged_pr
         return bool(_issue_has_merged_pr(repo_key, issue_number))
-    except Exception as exc:
+    except Exception as exc:  
         log.debug(f"A2A #6386: merged-PR evidence probe failed "
                   f"repo={repo_key} issue=#{issue_number}: {exc}")
         return False
@@ -2010,6 +2002,8 @@ def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = 
     content = {
         "status": status, "seq": 0, "agent": agent,
         "ok": False, "skipped": skipped,
+        
+        
         "dispatched": False,
         "reason": reason, "detail": _detail,
         "code": int(status_code),
@@ -2063,6 +2057,7 @@ def _a2a_skip_response(skipped: str, *, reason: str = "", detail: dict | None = 
     for _ek in ("existing_seq", "existing_status"):
         if _ek not in content and _ek in _detail:
             content[_ek] = _detail[_ek]
+    
     _degraded_actions = _A2A_DEGRADED_ACTIONS.get(skipped)
     if _degraded_actions:
         content["degraded_actions"] = list(_degraded_actions)
@@ -2139,7 +2134,7 @@ def _a2a_gate_degraded(flag: str, *, repo_key: str = "", issue_id: str = "",
 
     try:
         _route = _dbreg.route_of("runtime")
-    except Exception as _re:
+    except Exception as _re:  
         _route = f"unavailable:{type(_re).__name__}"
     marks = {flag: True}
     log.warning(
@@ -2163,7 +2158,7 @@ def _a2a_stamp_degraded(resp, degraded: dict | None):
             if isinstance(_raw, (bytes, bytearray, memoryview)):
                 _raw = bytes(_raw).decode("utf-8")
             content = json.loads(_raw)
-        except Exception as _e:
+        except Exception as _e:  
             log.debug(f"A2A: cannot stamp degraded detail: {_e}")
             return resp
         if not isinstance(content, dict):
@@ -2264,6 +2259,7 @@ def _a2a_idempotent_hit_response(existing: dict, *, agent_name: str,
         "status": "ok", "seq": _seq, "agent": existing.get("agent_type") or agent_name,
         "idempotent": True, "handoff_result": HANDOFF_RESULT_OK,
         "source_seq": int(source_seq or 0),
+        
         "dispatched": False,
         "existing_seq": _seq,
         "existing_status": _status,
@@ -2306,7 +2302,9 @@ def _queued_a2a_response(agent_name: str, issue_number, *, reason: str,
         existing_status = str((downstream_event or {}).get("status") or "") or existing_status
     if existing_status:
         _content["existing_status"] = existing_status
+    
     _content.setdefault("dispatched", False)
+    
     from src.api.a2a_dispatch_rate_limit import build_summary
     _item = {"seq": int(queue_seq or 0), "status": "queued", "reason": reason}
     _content.setdefault("items", [_item])
@@ -2324,7 +2322,7 @@ def _handoff_result_of(status: str, seq, skipped: bool = False) -> str:
     try:
         if int(seq or 0) > 0:
             return HANDOFF_RESULT_OK
-    except (TypeError, ValueError):
+    except (TypeError, ValueError):  
         pass
     return HANDOFF_RESULT_FAILED
 
@@ -2375,6 +2373,8 @@ def _augment_a2a_dispatch_response(result, agent_name: str, issue_number,
             _result_seq = int(result.get("seq") or 0)
         except (TypeError, ValueError):
             _result_seq = 0
+        
+        
         result.setdefault("dispatched", bool(
             _result_seq > 0 and not result.get("skipped")
             and _result_status in ("ok", "dispatched")))
@@ -2558,7 +2558,7 @@ def _enqueue_a2a_queued(repo_key: str, issue_number, agent_name: str, *,
     try:
         from src.domains.runtime.issues_center import _get_issue_title
         _title = _get_issue_title(repo_key, native_issue_number(issue_number)) or ""
-    except Exception:
+    except Exception:  
         pass
     if not _title:
         _title = f"A2A: {agent_name}"
@@ -2641,7 +2641,7 @@ async def gitcode_webhook_method_reject():
 def _webhook_repo_hint(body: bytes) -> str:
     try:
         payload = json.loads(body or b"")
-    except Exception:
+    except Exception:  
         return ""
     if isinstance(payload, dict):
         repo = payload.get("repository") if isinstance(payload.get("repository"), dict) else None
@@ -2665,14 +2665,14 @@ def _record_webhook_5xx(request: Request, body: bytes, exc: BaseException,
         from src.kernel.repo_key import canonicalize_repo_full_name
         try:
             repo = canonicalize_repo_full_name(repo, provider) or repo
-        except Exception:
+        except Exception:  
             pass
         record_webhook_failure(
             repo_key=f"{provider}:{repo}", provider=provider,
             headers=dict(request.headers), body=body,
             error=f"{type(exc).__name__}: {exc!r}")
         request.scope["webhook_failure_recorded"] = True
-    except Exception:
+    except Exception:  
         pass
 
 
@@ -2680,7 +2680,7 @@ def _log_webhook_5xx(request: Request, exc: BaseException, reason: str = "") -> 
     try:
         from src.api.exception_handlers import log_api_error
         return log_api_error(request, exc, reason=reason)
-    except Exception:
+    except Exception:  
         return str(request.scope.get("request_id") or "")
 
 
@@ -2764,6 +2764,7 @@ async def _gitcode_webhook_impl(request: Request, body: bytes):
 
     log.info(f"Webhook: token OK, repo={repo}, event={event_header}")
 
+    _repo_key = f"gitcode:{repo}"
     if _is_repo_delete_event(event_header, payload):
         result = _handle_repo_deleted(repo, "gitcode", f"event={event_header}")
         if result.get("status") == "repo_deleted":
@@ -2774,6 +2775,16 @@ async def _gitcode_webhook_impl(request: Request, body: bytes):
 
     if _is_repo_rename_event(event_header, payload):
         _rn_result = _handle_repo_renamed(payload, "gitcode")
+        if _rn_result.get("status") == "repo_renamed":
+            try:
+                _enq = persist_webhook_event(_repo_key, "gitcode", event_header,
+                                             body, dict(request.headers))
+                _rn_result["inbox_id"] = _enq.get("id")
+            except Exception as _e:
+                log.warning(f"Webhook repo-renamed enqueue failed repo={repo}: {_e}")
+                return _webhook_5xx_response(
+                    request, body, _e,
+                    {"message": "event store failed, retry webhook"}, reason="enqueue_failed")
         log.info(f"Webhook repo-renamed: repo={repo} provider=gitcode "
                  f"status={_rn_result.get('status')}")
         return JSONResponse(status_code=200, content=_rn_result)
@@ -2886,6 +2897,7 @@ async def _process_github_webhook(body: bytes, headers, request: Optional[Reques
 
     log.info(f"GitHub Webhook: verified, repo={repo}, event={event_header}")
 
+    _gh_repo_key = f"github:{repo}"
     try:
         _gh_payload = json.loads(body)
     except Exception:
@@ -2897,6 +2909,15 @@ async def _process_github_webhook(body: bytes, headers, request: Optional[Reques
 
     if _is_repo_rename_event(event_header, _gh_payload):
         _rn_result = _handle_repo_renamed(_gh_payload, "github")
+        if _rn_result.get("status") == "repo_renamed":
+            try:
+                _enq = persist_webhook_event(_gh_repo_key, "github", event_header,
+                                             body, dict(headers))
+                _rn_result["inbox_id"] = _enq.get("id")
+            except Exception as _e:
+                log.warning(f"GitHub Webhook repo-renamed enqueue failed repo={repo}: {_e}")
+                return JSONResponse(status_code=500, content={
+                    "code": 500, "message": "event store failed, retry webhook"})
         log.info(f"GitHub Webhook repo-renamed: repo={repo} status={_rn_result.get('status')}")
         return JSONResponse(status_code=200, content=_rn_result)
 
@@ -2960,7 +2981,7 @@ def _a2a_target_failure(*, repo_key: str, repository: str, issue_number="",
             repo_key, error=_error, repository=repository,
             issue_number=str(issue_number or ""), agent_type=agent_name, actor=account,
             context=context, idempotency_key=idempotency_key, fingerprint=fingerprint)
-    except Exception as _fe:
+    except Exception as _fe:  
         log.warning(f"A2A #4091: failure trace write failed: {_fe}")
     _traced = _seq > 0
     log.info(f"A2A #4091: target resolution failed — error_code={error_code} "
@@ -3053,7 +3074,7 @@ def _authorize_a2a(request: Request, repo_key: str) -> dict | None:
                 if _session_host not in ("", "0") and _session_host == _target_host:
                     log.info(f"A2A: trust domain (same host_user_id={_session_host}) session_repo={_session_repo} → target_repo={repo_key}")
                     return None
-            except Exception:
+            except Exception:  
                 pass
             try:
                 from src.domains.mgmt import public as _mg_pub_lr
@@ -3625,7 +3646,7 @@ def _handoff_update_issue_state(state):
     try:
         from src.api.session_store import get_issue_assignee
         _old_assignee = get_issue_assignee(state.repo_key, f"#{state.issue_number}") or ""
-    except Exception as _oe:
+    except Exception as _oe:  
         log.debug(f"A2A #329: read old assignee failed (audit only): {_oe}")
 
     try:
@@ -3658,7 +3679,7 @@ def _handoff_persist_context_and_audit(state):
         _tgt_num_755 = str(state.issue_number).strip().lstrip("#")
         if is_native_issue_ident(_tgt_num_755):
             _cc["target_issue_number"] = native_issue_number(_tgt_num_755)
-    except Exception:
+    except Exception:  
         pass
     if _cc:
         try:
@@ -3666,7 +3687,7 @@ def _handoff_persist_context_and_audit(state):
             _sync_issue_fields(
                 state.repo_key, f"#{state.issue_number}",
                 {"carried_context": json.dumps(_cc)}, touch_updated_at=False)
-        except Exception as _ce:
+        except Exception as _ce:  
             log.warning(f"A2A #329: carried_context persist failed: {_ce}")
 
     if state.target_assignee:
@@ -3830,7 +3851,7 @@ def _handoff_append_event(state):
     try:
         from src.domains.runtime.issues_center import _get_issue_title
         _a2a_title = _get_issue_title(state.repo_key, native_issue_number(state.issue_number)) or _a2a_title
-    except Exception:
+    except Exception:  
         pass
     from src.domains.runtime.event_store import (
         close_inflight_events_for_handoff_on_cursor as _close_on_cursor_6892,
@@ -4461,7 +4482,7 @@ def _a2a_mutate_event(request: Request, user: dict | None, body: "A2ASupersedeBo
                          *_queued_seqs))
                     _runtime_db().commit()
                     _cleared = [s for s in _queued_seqs if s != _seq]
-        except Exception as _cq_e:
+        except Exception as _cq_e:  
             log.warning(f"A2A #7178: cancel clear queued failed seq={_seq}: {_cq_e}")
         update_event_status(_seq, "cancelled", result=_reason or "a2a cancel")
     log.info(f"A2A #7178: {action} seq={_seq} issue=#{_issue} agent={_agent} "
@@ -4556,7 +4577,7 @@ def _a2a_base_sha_latest_event(repo_key: str, issue_query: str = "",
                 row = _latest_issue_row(c)
             else:
                 return {}
-    except Exception as e:
+    except Exception as e:  
         log.warning(f"A2A base-sha resolve: locate event failed repo={repo_key}: {e}")
         return {}
     if not row:
@@ -4582,7 +4603,7 @@ def _a2a_task_anchor(task_id: str) -> dict:
                 "SELECT repo_key, issue_id, agent_type, event_seq FROM agent_tasks "
                 "WHERE id=? LIMIT 1", (tid,))
             row = c.fetchone()
-    except Exception as e:
+    except Exception as e:  
         log.warning(f"A2A base-sha resolve: task anchor lookup failed task={tid}: {e}")
         return {}
     if not row:
@@ -4692,7 +4713,7 @@ def a2a_base_sha_resolve_endpoint(request: Request,
             _pr_base_sha = str(_pr_info.get("base_sha") or "").strip()
             _pr_base_ref = str(_pr_info.get("base_ref") or "").strip()
             _pr_error = str(_pr_info.get("reason") or "").strip()
-        except Exception as e:
+        except Exception as e:  
             _pr_error = f"pr_query_failed: {e}"
 
     _target_branch = str(body.target_branch or "").strip()
@@ -4703,7 +4724,7 @@ def a2a_base_sha_resolve_endpoint(request: Request,
             from src.api.session_store import get_scene_work_branch
             _target_branch = str(get_scene_work_branch(
                 repo_key, issue_id=f"#{_issue_query}") or "").strip()
-        except Exception as e:
+        except Exception as e:  
             log.debug(f"A2A base-sha resolve: scene work branch lookup failed "
                       f"repo={repo_key}: {e}")
 
@@ -4712,7 +4733,7 @@ def a2a_base_sha_resolve_endpoint(request: Request,
             resolve_issue_open_pr_base as _open_pr_base,
             resolve_repo_default_branch as _default_branch,
         )
-    except Exception as _rb_e:
+    except Exception as _rb_e:  
         log.warning(f"A2A base-sha resolve: repogit resolvers unavailable: {_rb_e}")
         _open_pr_base = None
         _default_branch = None
@@ -4732,13 +4753,14 @@ def a2a_base_sha_resolve_endpoint(request: Request,
             SNAPSHOT_FIELD, SNAPSHOT_REF_FIELD, SNAPSHOT_SOURCE_FIELD,
             SNAPSHOT_AT_FIELD, SNAPSHOT_ERROR_FIELD,
             SNAPSHOT_UNRESOLVED_FIELD)}
+        
         _fields[SNAPSHOT_PR_FIELD] = str(resolved.get(SNAPSHOT_PR_FIELD) or "")
         try:
             from src.domains.runtime.event_store import merge_event_payload
             _backfilled = bool(merge_event_payload(
                 int(_target.get("seq") or 0), _fields))
             _backfill_seq = int(_target.get("seq") or 0) if _backfilled else 0
-        except Exception as e:
+        except Exception as e:  
             log.warning(f"A2A base-sha resolve: backfill failed seq="
                         f"{_target.get('seq')}: {e}")
 
@@ -4759,7 +4781,7 @@ def a2a_base_sha_resolve_endpoint(request: Request,
                 "workspace_id": str(_cb.get("workspace_id") or ""),
                 "task_sha": str(_cb.get("task_sha") or ""),
             }
-        except Exception as e:
+        except Exception as e:  
             log.warning(f"A2A base-sha resolve: binding readback failed "
                         f"task={_task_id}: {e}")
             _runtime = {
@@ -4878,7 +4900,7 @@ def _issue_exists_in_db(repo_key: str, issue_number) -> bool:
         try:
             from src.kernel import db_registry as _dbreg
             _route = _dbreg.route_of("runtime")
-        except Exception as _re:
+        except Exception as _re:  
             _route = f"unavailable:{type(_re).__name__}"
         log.warning(
             f"A2A #755: issue existence check degraded — runtime domain read failed: "
@@ -4970,6 +4992,7 @@ def _a2a_issue_vcs_check(repo_key: str, issue_number) -> str:
 def _a2a_register_repo(repo_key: str) -> bool:
     from src.kernel.repo_key import parse_repo_key
     _provider, _owner, _name = parse_repo_key(repo_key)
+    
     from src.kernel.domain_read import mgmt_lib as _mgmt_lib_a2a
     _mg_a2a = _mgmt_lib_a2a(foreign_only=True)
     if _mg_a2a is not None:
@@ -5053,7 +5076,7 @@ def _a2a_manual_compensation(*, payload: dict, issue_number, pr_number,
     from src.domains.runtime import public as _rt_public_src
     try:
         src_row = _rt_public_src.event_routing_payload(explicit_seq)
-    except Exception as _src_e:
+    except Exception as _src_e:  
         raise _a2a_http_error(
             503, reason_code="source_event_unavailable", retryable=True,
             message=f"source event seq={explicit_seq} unreadable: {_src_e}",
@@ -5140,7 +5163,7 @@ def _a2a_attach_compensation_notice(result, info: dict | None):
             if isinstance(_raw, (bytes, bytearray, memoryview)):
                 _raw = bytes(_raw).decode("utf-8")
             content = json.loads(_raw)
-        except Exception as _e:
+        except Exception as _e:  
             log.debug(f"A2A #5168: cannot attach compensation notice: {_e}")
             return result
         if not isinstance(content, dict):
@@ -5368,6 +5391,16 @@ async def generic_vcs_webhook(provider: str, request: Request):
 
     if _is_repo_rename_event(event_header, _raw_payload if isinstance(_raw_payload, dict) else {}):
         _rn_result = _handle_repo_renamed(_raw_payload, provider)
+        if _rn_result.get("status") == "repo_renamed":
+            try:
+                _enq = persist_webhook_event(_repo_key, str(provider or "").lower(),
+                                             event_header, body, headers)
+                _rn_result["inbox_id"] = _enq.get("id")
+            except Exception as _e:
+                log.warning(f"generic webhook repo-renamed enqueue failed provider={provider} "
+                            f"repo={repo}: {_e}")
+                return JSONResponse(status_code=500, content={
+                    "code": 500, "message": "event store failed, retry webhook"})
         log.info(f"generic webhook: provider={provider} repo={repo} repo-renamed handled: "
                  f"{_rn_result.get('status')}")
         return JSONResponse(status_code=200, content=_rn_result)

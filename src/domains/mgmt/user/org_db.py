@@ -9,10 +9,15 @@ from src.kernel.lock import (
 )
 
 
-_ORG_REPO_BIND_LEASE_TTL = 30
-_ORG_REPO_BIND_LOCK_ATTEMPTS = 20
-_ORG_REPO_BIND_LOCK_INTERVAL = 0.05
-_REPO_DISPATCH_LEASE_TTL = 30
+
+
+
+
+
+_ORG_REPO_BIND_LEASE_TTL = 30  
+_ORG_REPO_BIND_LOCK_ATTEMPTS = 20  
+_ORG_REPO_BIND_LOCK_INTERVAL = 0.05  
+_REPO_DISPATCH_LEASE_TTL = 30  
 
 
 def _seed_org_overview_basic(org: dict) -> None:
@@ -104,7 +109,7 @@ def _authz_sync():
     try:
         from src.domains.authz import membership_sync
         return membership_sync
-    except Exception as _e:
+    except Exception as _e:  
         log.debug(f"authz membership_sync unavailable: {_e}")
         return None
 
@@ -149,22 +154,23 @@ def create_org(name: str, slug: str, owner_id: str, description: str = "",
 
 
 def get_org(org_id: str) -> dict | None:
-    with db_lock:
-        c = db.cursor()
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         c.execute("SELECT * FROM organization WHERE id=?", (org_id,))
         row = c.fetchone()
         if not row:
             return None
         cols = [d[0] for d in c.description]
         data = dict(zip(cols, row))
+        
         if str(data.get("org_id") or "") in ("", "0"):
             data["org_id"] = ""
         return data
 
 
 def get_org_by_slug(slug: str) -> dict | None:
-    with db_lock:
-        c = db.cursor()
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         c.execute("SELECT * FROM organization WHERE slug=?", (slug,))
         row = c.fetchone()
         if not row:
@@ -177,8 +183,8 @@ def get_org_ids_by_repo_key(repo_key: str) -> list[str]:
     rk = str(repo_key or "").strip()
     if not rk:
         return []
-    with db_lock:
-        c = db.cursor()
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         c.execute(
             "SELECT id FROM organization "
             "WHERE LOWER(COALESCE(org_repo_key,''))=LOWER(?) AND COALESCE(id,'')<>''",
@@ -188,8 +194,8 @@ def get_org_ids_by_repo_key(repo_key: str) -> list[str]:
 
 
 def list_user_orgs(user_id: str) -> list[dict]:
-    with db_lock:
-        c = db.cursor()
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         c.execute(
             "SELECT o.*, m.role as my_role, "
             "(SELECT count(*) FROM org_member WHERE org_id=o.id) as member_count "
@@ -245,6 +251,7 @@ def update_org(org_id: str, name: str | None = None,
         db.commit()
         if c.rowcount > 0:
             return True
+        
         c.execute("SELECT 1 FROM organization WHERE id=?", (org_id,))
         return c.fetchone() is not None
 
@@ -252,12 +259,13 @@ def update_org(org_id: str, name: str | None = None,
 def delete_org(org_id: str, operator_id: str = "system") -> bool:
     with db_lock:
         c = db.cursor()
+        
         c.execute("SELECT is_personal FROM organization WHERE id=?", (org_id,))
         row = c.fetchone()
         if not row:
             return False
         if row[0]:
-            return False
+            return False  
         c.execute("DELETE FROM org_member WHERE org_id=?", (org_id,))
         c.execute("DELETE FROM organization WHERE id=?", (org_id,))
         db.commit()
@@ -268,8 +276,8 @@ def delete_org(org_id: str, operator_id: str = "system") -> bool:
 
 
 def get_org_members(org_id: str) -> list[dict]:
-    with db_lock:
-        c = db.cursor()
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         c.execute(
             "SELECT m.*, u.username, u.nickname "
             "FROM org_member m "
@@ -308,6 +316,15 @@ def update_member_role(org_id: str, user_id: str, role: str) -> bool:
     with db_lock:
         c = db.cursor()
         c.execute(
+            "SELECT role FROM org_member WHERE org_id=? AND user_id=?",
+            (org_id, user_id)
+        )
+        row = c.fetchone()
+        if not row:
+            return False
+        if str(row[0] or "") == "owner":
+            raise ValueError("OWNER_ROLE_IMMUTABLE")
+        c.execute(
             "UPDATE org_member SET role=? WHERE org_id=? AND user_id=?",
             (role, org_id, user_id)
         )
@@ -318,6 +335,34 @@ def update_member_role(org_id: str, user_id: str, role: str) -> bool:
             if _sync:
                 _sync.sync_member(org_id, user_id, role)
         return ok
+
+
+def restore_personal_owner(org_id: str, owner_id: str) -> bool:
+    if not org_id or not owner_id:
+        return False
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "SELECT role FROM org_member WHERE org_id=? AND user_id=?",
+            (org_id, owner_id)
+        )
+        row = c.fetchone()
+        if row:
+            if str(row[0] or "") != "owner":
+                c.execute(
+                    "UPDATE org_member SET role='owner' WHERE org_id=? AND user_id=?",
+                    (org_id, owner_id)
+                )
+        else:
+            c.execute(
+                "INSERT OR IGNORE INTO org_member (org_id, user_id, role) VALUES (?, ?, 'owner')",
+                (org_id, owner_id)
+            )
+        db.commit()
+    sync = _authz_sync()
+    if sync:
+        sync.sync_owner(org_id, owner_id)
+    return True
 
 
 def transfer_owner_atomic(org_id: str, current_owner_id: str, target_user_id: str) -> str:
@@ -360,6 +405,7 @@ def transfer_owner_atomic(org_id: str, current_owner_id: str, target_user_id: st
 def remove_org_member(org_id: str, user_id: str) -> bool:
     with db_lock:
         c = db.cursor()
+        
         c.execute(
             "SELECT role FROM org_member WHERE org_id=? AND user_id=?",
             (org_id, user_id)
@@ -368,7 +414,7 @@ def remove_org_member(org_id: str, user_id: str) -> bool:
         if not row:
             return False
         if row[0] == "owner":
-            return False
+            return False  
         c.execute(
             "DELETE FROM org_member WHERE org_id=? AND user_id=?",
             (org_id, user_id)
@@ -381,8 +427,8 @@ def remove_org_member(org_id: str, user_id: str) -> bool:
 
 
 def get_member_role(user_id: str, org_id: str) -> str:
-    with db_lock:
-        c = db.cursor()
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         c.execute(
             "SELECT role FROM org_member WHERE org_id=? AND user_id=?",
             (org_id, user_id)
@@ -396,8 +442,8 @@ def is_org_member(user_id: str, org_id: str) -> bool:
 
 
 def get_personal_org_id(user_id: str) -> str:
-    with db_lock:
-        c = db.cursor()
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         c.execute(
             "SELECT id FROM organization WHERE owner_id=? AND is_personal=1",
             (str(user_id),)
@@ -440,15 +486,15 @@ def is_org_personal_read(org_id: str) -> bool:
 def org_exists(org_id: str) -> bool:
     if not org_id:
         return False
-    with db_lock:
-        c = db.cursor()
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         c.execute("SELECT 1 FROM organization WHERE id=?", (org_id,))
         return c.fetchone() is not None
 
 
 def get_org_id_by_repo_key(repo_key: str) -> str:
-    with db_lock:
-        c = db.cursor()
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         c.execute(
             "SELECT org_id FROM managed_repos WHERE repo_key=?", (repo_key,)
         )
@@ -575,6 +621,8 @@ def get_managed_repo_bindings(repo_keys) -> dict[str, dict]:
                 "SELECT m.repo_key, m.repo_owner, m.repo_name, m.full_name, m.webhook_id, "
                 "m.org_id, m.is_org_repo, m.linked_by, m.linked_at, m.created_at, "
                 "COALESCE(m.analysis_branch,'') AS analysis_branch, "
+                
+                
                 "COALESCE(m.host_status,'') AS host_status, "
                 "COALESCE(o.name,'') AS org_name, COALESCE(o.slug,'') AS org_slug, "
                 "COALESCE(o.is_personal,0) AS org_personal "
@@ -680,8 +728,8 @@ def has_running_org_dispatch(org_id: str, repo_key: str,
 
 
 def list_org_repos(org_id: str) -> list[dict]:
-    with db_lock:
-        c = db.cursor()
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         c.execute(
             "SELECT repo_key, repo_owner, repo_name, full_name, webhook_id, "
             "org_id, is_org_repo, linked_by, linked_at, created_at, "
@@ -697,8 +745,8 @@ def list_org_repos(org_id: str) -> list[dict]:
 
 
 def list_bindable_repos(org_id: str, user_id: str) -> list[dict]:
-    with db_lock:
-        c = db.cursor()
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         c.execute(
             "SELECT m.repo_key, m.repo_owner, m.repo_name, m.full_name, m.webhook_id, "
             "m.org_id, COALESCE(m.is_org_repo, 0) AS is_org_repo, "
@@ -722,8 +770,8 @@ def list_bindable_repos(org_id: str, user_id: str) -> list[dict]:
 
 
 def count_org_repos(org_id: str) -> int:
-    with db_lock:
-        c = db.cursor()
+    from src.kernel.bulk_read import reader
+    with reader("mgmt") as c:
         row = c.execute(
             "SELECT COUNT(*) FROM managed_repos WHERE org_id=?",
             (org_id,),
@@ -747,6 +795,7 @@ def bind_managed_repo_to_org(repo_key: str, org_id: str, user_id: str,
     current_org = str(row[0] or "")
     current_is_org_repo = int(row[1] or 0)
     if current_org and not org_exists(current_org):
+        
         current_org = ""
         current_is_org_repo = 0
     target_org_id = str(org_id)
@@ -782,6 +831,7 @@ def bind_managed_repo_to_org(repo_key: str, org_id: str, user_id: str,
             latest_org = latest_org_raw
             latest_is_org_repo = int(row[1] or 0)
             if latest_org and not org_exists(latest_org):
+                
                 latest_org = ""
                 latest_is_org_repo = 0
             force_org_repo = bool(is_org_repo) and not latest_is_org_repo
@@ -893,6 +943,8 @@ def transfer_managed_repo_to_org(repo_key: str, source_org_id: str,
                                  target_org_id: str, user_id: str,
                                  *, max_repos: int = 0,
                                  include_rows: bool = False) -> str | tuple[str, int]:
+    
+    
     local_tables = (
         "devops_pipeline_scene", "events", "agent_shared_knowledge",
         "scene_market", "session_api_tokens",
@@ -962,6 +1014,7 @@ def transfer_managed_repo_to_org(repo_key: str, source_org_id: str,
                     except Exception as exc:
                         log.warning(f"transfer_managed_repo_to_org: update {table} skipped: {exc}")
                 db.commit()
+                
                 _rt_foreign = None
                 try:
                     from src.kernel.domain_read import runtime_lib as _rt_lib

@@ -68,6 +68,7 @@ fi
 if [ -f "$ENV_FILE" ]; then
   set -a; . "$ENV_FILE"; set +a
 fi
+unset JWT_SECRET
 if [ -d "${PWSH_HOME:-/opt/pwsh}" ]; then
   export PATH="$PATH:${PWSH_HOME:-/opt/pwsh}"
 fi

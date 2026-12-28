@@ -9,7 +9,7 @@ ACI_VERSION = "v1"
 ACI_SUPPORTED_VERSIONS = (ACI_VERSION,)
 
 
-class ViewRole(str, Enum):
+class View(str, Enum):
     INDEX = "index"
     SUMMARY = "summary"
     OVERVIEW = "overview"
@@ -107,7 +107,7 @@ class Envelope:
 @dataclass(frozen=True)
 class Artifact:
     unit_key: str
-    role: ViewRole
+    view: View
     visibility: Visibility
     status: Lifecycle
     content_hash: str
@@ -214,7 +214,7 @@ class AccessEvent:
     version: Optional[int]
     outcome: AccessOutcome
     unit_key: str = ""
-    role: str = ""
+    view: str = ""
     query: str = ""
     result_count: int = 0
     content_hash: str = ""
@@ -273,7 +273,7 @@ class Capabilities:
     api_version: str = ACI_VERSION
     supported_versions: tuple[str, ...] = ACI_SUPPORTED_VERSIONS
     hcap: int = 2
-    roles: tuple[ViewRole, ...] = tuple(ViewRole)
+    views: tuple[View, ...] = tuple(View)
     visibilities: tuple[Visibility, ...] = tuple(Visibility)
     max_budget: int = 32
     max_search_limit: int = 64
@@ -298,7 +298,7 @@ class StagedContent:
 
 @dataclass(frozen=True)
 class ContentDraft:
-    role: ViewRole
+    view: View
     content: str
 
 

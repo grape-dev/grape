@@ -261,14 +261,14 @@ def _run_checks() -> dict:
     _assert(status == 200 and any(a["unit_key"] == "issue:88" for a in search.get("items", [])), "search failed")
     status, read = _call(
         "GET",
-        f"/api/context/read?scope={SCOPE}&unit_key=issue:88&role=summary&version={version}&clearance=team",
+        f"/api/context/read?scope={SCOPE}&unit_key=issue:88&view=summary&version={version}&clearance=team",
     )
     _assert(status == 200 and read.get("content") == "退款重试采用指数退避", "read summary failed")
     status, assembled = _call("GET", f"/api/context/assemble?scope={SCOPE}&version={version}&budget=2&clearance=team")
     _assert(status == 200 and len(assembled.get("items", [])) <= 2, "assemble failed")
     status, cited = _call(
         "GET",
-        f"/api/context/cite?scope={SCOPE}&unit_key=issue:88&role=summary&version={version}&clearance=team",
+        f"/api/context/cite?scope={SCOPE}&unit_key=issue:88&view=summary&version={version}&clearance=team",
     )
     _assert(status == 200 and cited.get("items"), "cite failed")
     status, navigated = _call(
@@ -278,7 +278,7 @@ def _run_checks() -> dict:
     _assert(status == 200 and any(i["unit_key"] == "issue:88" for i in navigated.get("items", [])), "navigate failed")
     status, _ = _call(
         "GET",
-        f"/api/context/materialize?scope={SCOPE}&unit_key=issue:88&role=summary&version={version}"
+        f"/api/context/materialize?scope={SCOPE}&unit_key=issue:88&view=summary&version={version}"
         f"&content_hash={read['artifact']['content_hash']}&clearance=team",
     )
     _assert(status == 200, "materialize failed")
@@ -295,7 +295,7 @@ def _run_checks() -> dict:
     read_item = next(
         (item for item in access.get("items", [])
          if item.get("operation") == "read" and item.get("unit_key") == "issue:88"
-         and item.get("role") == "summary" and item.get("outcome") == "found"),
+         and item.get("view") == "summary" and item.get("outcome") == "found"),
         None,
     )
     _assert(read_item and read_item.get("result_count") == 1, "access ledger read detail missing")
@@ -340,7 +340,7 @@ def _run_checks() -> dict:
     uploaded_version = upload["version"]
     status, read_upload = _call(
         "GET",
-        f"/api/context/read?scope={SCOPE}&unit_key=doc:manual&role=source&version={uploaded_version}&clearance=team",
+        f"/api/context/read?scope={SCOPE}&unit_key=doc:manual&view=source&version={uploaded_version}&clearance=team",
     )
     _assert(status == 200, "uploaded read failed")
     uploaded_hash = read_upload["artifact"]["content_hash"]
@@ -372,7 +372,7 @@ def _run_checks() -> dict:
     redacted_version = redact["version"]
     status, redacted_read = _call(
         "GET",
-        f"/api/context/read?scope={SCOPE}&unit_key=doc:manual&role=source&version={redacted_version}&clearance=team",
+        f"/api/context/read?scope={SCOPE}&unit_key=doc:manual&view=source&version={redacted_version}&clearance=team",
     )
     _assert(status == 404, "redacted artifact must not be readable")
 
@@ -396,7 +396,7 @@ def _run_checks() -> dict:
     restored_version = restore["version"]
     status, restored_read = _call(
         "GET",
-        f"/api/context/read?scope={SCOPE}&unit_key=doc:manual&role=source&version={restored_version}&clearance=team",
+        f"/api/context/read?scope={SCOPE}&unit_key=doc:manual&view=source&version={restored_version}&clearance=team",
     )
     _assert(status == 200 and restored_read.get("content") == "排障手册内容", "restored read failed")
 
@@ -424,7 +424,7 @@ def _run_checks() -> dict:
     _assert(state.get("current_version") is not None, "u3 resolve leaked or failed")
     status, u3_read = _call(
         "GET",
-        f"/api/context/read?scope={SCOPE}&unit_key=issue:88&role=summary&version={version}&clearance=team",
+        f"/api/context/read?scope={SCOPE}&unit_key=issue:88&view=summary&version={version}&clearance=team",
         token=TOKEN_U3,
     )
     _assert(status == 404, "non-member read must be 404")
@@ -447,7 +447,7 @@ def _run_checks() -> dict:
     _assert(status == 403, "publish must be denied for ordinary callers")
     status, cite_missing = _call(
         "GET",
-        f"/api/context/cite?scope={SCOPE}&unit_key=does:notexist&role=source&version={version}&clearance=team",
+        f"/api/context/cite?scope={SCOPE}&unit_key=does:notexist&view=source&version={version}&clearance=team",
     )
     _assert(status == 404, "cite missing artifact must be 404")
     status, retire_owned = _call(
@@ -471,7 +471,7 @@ def _run_checks() -> dict:
     _assert(status == 200 and retired.get("outcome") == "ok", "retire failed")
     status, retired_read = _call(
         "GET",
-        f"/api/context/read?scope={SCOPE}&unit_key=doc:staged&role=source&version={retired['version']}&clearance=team",
+        f"/api/context/read?scope={SCOPE}&unit_key=doc:staged&view=source&version={retired['version']}&clearance=team",
     )
     _assert(status == 404, "retired unit must be 404")
 

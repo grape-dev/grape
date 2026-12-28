@@ -21,6 +21,10 @@
         <div class="cd" v-if="isPersonal">
           <div class="cd-h"><h2>{{ t('personal_space_title') }}</h2></div>
           <p class="tx t2">{{ t('personal_space_owner_hint') }}</p>
+          <div v-if="personalOwner && personalOwner.needs_restore" class="perm-restore">
+            <p class="tx t2">{{ t('personal_owner_missing_hint') }}</p>
+            <button class="bt bt-p" :disabled="restoringOwner" @click="restorePersonalOwner">{{ t('restore_personal_owner') }}</button>
+          </div>
           <div v-if="repos.length" class="perm-caps">
             <span v-for="repo in repos" :key="repo" class="perm-chip">{{ repo }}</span>
           </div>
@@ -90,6 +94,7 @@
         <div class="cd" v-if="isPersonal || (canRead && (!canRole || orgSub === 'members'))">
           <div class="cd-h"><h2>{{ t('member_management') }}</h2></div>
           <p class="tx t2">{{ orgDesc }}</p>
+          <p v-if="isPersonal" class="tx t2">{{ t('personal_space_readonly_hint') }}</p>
           <div class="cd">
             <div class="cd-h"><h2>{{ t('member_list') }}</h2></div>
             <table class="tbl">
@@ -102,19 +107,19 @@
                     <span v-if="memberOrgConflicts(m).length" class="perm-chip perm-warn">{{ t('role_conflict') }}</span>
                     <span v-for="b in memberOrgExtras(m)" :key="b.scope_ref + b.bundle_code" class="perm-chip">
                       {{ b.bundle_code }}
-                      <a v-if="canMember" @click="revoke(m.user_id, b.bundle_code, b.scope_ref)">{{ t('remove') }}</a>
+                      <a v-if="canMember && !isPersonal" @click="revoke(m.user_id, b.bundle_code, b.scope_ref)">{{ t('remove') }}</a>
                     </span>
                   </td>
                   <td>
                     <span v-for="b in memberRepoGrants(m)" :key="b.scope_ref + b.bundle_code" class="perm-chip">
                       {{ b.bundle_code }}<small class="perm-scope"> · {{ scopeRepo(b.scope_ref) }}</small>
-                      <a v-if="canMember" @click="revoke(m.user_id, b.bundle_code, b.scope_ref)">{{ t('remove') }}</a>
+                      <a v-if="canMember && !isPersonal" @click="revoke(m.user_id, b.bundle_code, b.scope_ref)">{{ t('remove') }}</a>
                     </span>
                     <span v-if="!memberRepoGrants(m).length" class="tx t2">{{ t('none') }}</span>
                   </td>
                   <td>
-                    <button v-if="canMember" class="bt bt-s bt-o" @click="removeMemberGrants(m.user_id)">{{ t('clear_additional_roles') }}</button>
-                    <button v-if="canChangeRole && m.role !== 'owner'" class="bt bt-s bt-o" @click="changeMemberRole(m)">
+                    <button v-if="canMember && !isPersonal" class="bt bt-s bt-o" @click="removeMemberGrants(m.user_id)">{{ t('clear_additional_roles') }}</button>
+                    <button v-if="canChangeRole && !isPersonal && m.role !== 'owner'" class="bt bt-s bt-o" @click="changeMemberRole(m)">
                       {{ m.role === 'admin' ? t('set_as_member') : t('set_as_admin') }}
                     </button>
                   </td>
@@ -196,38 +201,69 @@
           <p class="tx t2">{{ t('apikey_intro') }}</p>
           <div class="cd">
             <div class="cd-h"><h2>{{ t('apikey_list') }}</h2></div>
-            <table class="tbl">
-              <thead><tr><th>{{ t('col_name') }}</th><th>{{ t('col_grant_scope') }}</th><th>{{ t('col_created') }}</th><th>{{ t('col_actions') }}</th></tr></thead>
-              <tbody>
-                <tr v-for="k in tokens" :key="k.id">
-                  <td>{{ k.name || t('unnamed') }}</td>
-                  <td>
-                    <button v-for="s in keyScopes[k.id] || []" :key="s" type="button"
-                      class="perm-chip perm-chip-btn" :class="{ 'is-active': keyDetailId === k.id && keyDetailScope === s }"
-                      :aria-expanded="keyDetailId === k.id && keyDetailScope === s"
-                      :title="t('scope_permissions_tip')"
-                      @click="showKeyScope(k.id, s)">{{ scopeLabel(s) }}</button>
-                    <span v-if="!(keyScopes[k.id] || []).length" class="tx t2">{{ t('ungranted') }}</span>
-                  </td>
-                  <td class="tx t2">{{ k.created_at || '—' }}</td>
-                  <td>
-                    <button class="bt bt-s bt-o" @click="toggleKey(k.id)">{{ t('view') }}</button>
-                    <button class="bt bt-s bt-o" @click="editKey(k.id)">{{ t('edit') }}</button>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-            <div v-if="keyDetailId" class="perm-detail">
-              <div v-for="g in keyDetailShown" :key="g.scope_ref + g.bundle_code" class="perm-kv">
-                <span class="tx t2">{{ scopeLabel(g.scope_ref) }}</span>
-                <span v-for="c in g.caps" :key="c.code" class="perm-chip">{{ capName(c) }}</span>
-                <span v-if="!(g.caps || []).length" class="tx t2">{{ t('none') }}</span>
-              </div>
+            <div class="tw">
+              <table class="tbl">
+                <thead><tr><th>{{ t('col_name') }}</th><th>{{ t('col_grant_scope') }}</th><th>{{ t('col_created') }}</th><th>{{ t('col_actions') }}</th></tr></thead>
+                <tbody>
+                  <template v-for="k in tokens" :key="k.id">
+                    <tr>
+                      <td>{{ k.name || t('unnamed') }}</td>
+                      <td>
+                        <button v-for="s in keyScopes[k.id] || []" :key="s" type="button"
+                          class="perm-chip perm-chip-btn" :class="{ 'is-active': keyDetailId === k.id && keyDetailScope === s }"
+                          :aria-expanded="keyDetailId === k.id && keyDetailScope === s"
+                          :title="t('scope_permissions_tip')"
+                          @click="showKeyScope(k.id, s)">{{ scopeLabel(s) }}</button>
+                        <span v-if="!(keyScopes[k.id] || []).length" class="tx t2">{{ t('ungranted') }}</span>
+                      </td>
+                      <td class="tx t2">{{ k.created_at || '—' }}</td>
+                      <td>
+                        <button class="bt bt-s bt-o"
+                          :aria-expanded="keyDetailId === k.id"
+                          :aria-controls="'key-detail-' + k.id"
+                          @click="toggleKey(k.id)">{{ t('view') }}</button>
+                        <button class="bt bt-s bt-o"
+                          :aria-expanded="keyEditorOpen && String(keyId) === String(k.id)"
+                          aria-controls="key-editor-panel"
+                          @click="editKey(k.id)">{{ t('edit') }}</button>
+                      </td>
+                    </tr>
+                    <tr v-if="keyDetailId === k.id" class="perm-expand-row">
+                      <td :colspan="4">
+                        <div :id="'key-detail-' + k.id" class="perm-inline-panel" role="region" :aria-label="t('key_detail')">
+                          <template v-if="!(keyScopes[k.id] || []).length">
+                            <span class="tx t2">{{ t('ungranted') }}</span>
+                            <button type="button" class="bt bt-s bt-p" @click="editKey(k.id)">{{ t('go_grant') }}</button>
+                          </template>
+                          <span v-else-if="keyDetailLoading" class="tx t2">{{ t('loading') }}</span>
+                          <template v-else>
+                            <div v-for="g in keyDetailShown" :key="g.scope_ref + g.bundle_code" class="perm-kv">
+                              <span class="tx t2">{{ scopeLabel(g.scope_ref) }}</span>
+                              <span v-for="c in g.caps" :key="c.code" class="perm-chip">{{ capName(c) }}</span>
+                              <span v-if="!(g.caps || []).length" class="tx t2">{{ t('none') }}</span>
+                            </div>
+                          </template>
+                        </div>
+                      </td>
+                    </tr>
+                  </template>
+                </tbody>
+              </table>
             </div>
           </div>
 
-          <div class="cd" v-if="keyEditorOpen">
-            <div class="cd-h"><h2>{{ t('grant_apikey') }}</h2></div>
+          <div v-if="keyEditorOpen"
+            id="key-editor-panel"
+            ref="keyEditorEl"
+            class="cd key-editor"
+            :class="{ 'is-highlight': keyEditorHighlight }"
+            role="region"
+            :aria-label="editingKeyName ? t('editing_key', { name: editingKeyName }) : t('grant_apikey')"
+            tabindex="-1">
+            <div class="cd-h">
+              <h2>{{ t('grant_apikey') }}</h2>
+              <span v-if="editingKeyName" class="perm-editing-key" role="status">{{ t('editing_key', { name: editingKeyName }) }}</span>
+            </div>
             <div class="srow">
               <label>{{ t('key') }}</label>
               <select v-model="keyId" class="ipt" @change="loadKeySelection">
@@ -238,17 +274,17 @@
             <div v-for="row in keyRows" :key="row.uid" class="key-scope">
               <div class="srow">
                 <label>{{ t('organization') }}</label>
-                <select v-model="row.org_id" class="ipt" @change="loadKeyOrgRepos(row.org_id)">
+                <select v-model="row.org_id" class="ipt" @change="changeKeyRowOrg(row)">
                   <option v-for="o in orgs" :key="o.id" :value="o.id">{{ o.name || o.slug || o.id }}</option>
                 </select>
               </div>
               <div class="srow">
                 <label>{{ t('scope_short') }}</label>
-                <select v-model="row.kind" class="ipt" @change="row.repo = ''">
+                <select v-model="row.kind" class="ipt" @change="changeKeyRowKind(row)">
                   <option value="org">{{ t('org_level') }}</option>
                   <option value="repo">{{ t('repo_level') }}</option>
                 </select>
-                <select v-if="row.kind === 'repo'" v-model="row.repo" class="ipt">
+                <select v-if="row.kind === 'repo'" v-model="row.repo" class="ipt" @change="changeKeyRowRepo(row)">
                   <option value="">{{ t('select_repo') }}</option>
                   <option value="__all__">{{ t('all_repos') }}</option>
                   <option v-for="repo in keyOrgRepos[row.org_id] || []" :key="repo" :value="repo">{{ repo }}</option>
@@ -258,9 +294,11 @@
               <div class="perm-caps">
                 <template v-for="g in grouped(keyCapsFor(row))" :key="g.name">
                   <div class="perm-cat">{{ g.name }}</div>
-                  <label v-for="c in g.items" :key="c.code" class="perm-cap">
-                    <input type="checkbox" :value="c.code" v-model="row.capabilities" />
-                    <span>{{ capName(c) }}<small>{{ c.code }} · {{ c.mutating ? t('write') : t('read') }}</small></span>
+                  <label v-for="c in g.items" :key="c.code" class="perm-cap" :class="{ 'is-disabled': isKeyCapDisabled(row, c.code) }">
+                    <input type="checkbox" :value="c.code" v-model="row.capabilities" :disabled="isKeyCapDisabled(row, c.code)" :title="keyCapHint(row, c.code)" />
+                    <span>{{ capName(c) }}<small>{{ c.code }} · {{ c.mutating ? t('write') : t('read') }}</small>
+                      <small v-if="isKeyCapDisabled(row, c.code)" class="perm-deny">{{ keyCapHint(row, c.code) }}</small>
+                    </span>
                   </label>
                 </template>
               </div>
@@ -311,7 +349,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onMounted, watch, nextTick } from 'vue'
 import {
   createPermissionLabels,
   scopeRepo as _scopeRepo,
@@ -376,9 +414,11 @@ function scopeLabel(scope) {
 }
 const preselectKey = ref('')
 const preselectMember = ref('')
+const personalOwner = ref(null)
+const restoringOwner = ref(false)
 const scopeRepo = _scopeRepo
 const { grouped, scopeOf: _fallbackScopeOf, roleName, memberOrgExtras, memberOrgConflicts, memberRepoGrants } =
-  createPermissionHelpers({ t, bindings, orgId, categoryLabel })
+  createPermissionHelpers({ t, bindings, orgId, categoryLabel, isPersonal })
 const scopeOf = (kind, repo) => (
   (kind === 'repo' && repo && repoScopeMap.value[repo]) || _fallbackScopeOf(kind, repo)
 )
@@ -497,11 +537,33 @@ async function loadOrg() {
   }
 }
 const {
-  keyId, keyEditorOpen, keyRows, keyOrgRepos, keyDetailId, keyDetail, keyDetailScope, keyScopes,
+  keyId, keyEditorOpen, keyRows, keyOrgRepos, keyDetailId, keyDetail, keyDetailScope, keyDetailLoading,
+  keyScopes, keyEditorHighlight, keyEditSeq,
   fetchKeyBindings, toggleKey, showKeyScope, loadKeyScopes, keyNewRow, keyRowScope, keyRowLabel,
-  keyCapsFor, loadKeyOrgRepos, addKeyRow, selectAllKeyRow, saveKeyRow, removeKeyRow,
-  loadKeySelection, editKey,
+  keyCapsFor, addKeyRow, selectAllKeyRow, saveKeyRow, removeKeyRow,
+  loadKeySelection, editKey, isKeyCapDisabled, keyCapHint,
+  changeKeyRowOrg, changeKeyRowKind, changeKeyRowRepo,
 } = useKeyAdmin({ API, orgId, tokens, caps, call, t, G, orgNameOf, scopeLabel, setTab })
+const keyEditorEl = ref(null)
+const editingKeyName = computed(() => {
+  const k = tokens.value.find((x) => String(x.id) === String(keyId.value))
+  if (k) return k.name || t('unnamed')
+  return keyId.value ? t('unnamed') : ''
+})
+function prefersReducedMotion() {
+  return typeof window !== 'undefined'
+    && typeof window.matchMedia === 'function'
+    && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+}
+watch(keyEditSeq, async () => {
+  await nextTick()
+  const el = keyEditorEl.value
+  if (!el) return
+  if (typeof el.scrollIntoView === 'function') {
+    el.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' })
+  }
+  if (typeof el.focus === 'function') el.focus({ preventScroll: true })
+})
 const keyDetailShown = computed(() => {
   const rows = keyDetail.value || []
   const scope = keyDetailScope.value
@@ -515,13 +577,38 @@ const {
   onVerifyKindChange, selectAllRoleCaps, previewRole, saveRole, removeRole, showRole, editRole,
   copyRole, previewGrant, grantSelected, changeMemberRole, removeMemberGrants, verifyOrg, revoke, verify,
 } = useRoleAdmin({
-  API, G, orgId, caps, roles, bindings, members, repos, loadOrg, scopeOf,
-  memberAdditionalGrants: _memberAdditionalGrants, reasonText, t, call, error,
+  API, G, orgId, caps, roles, bindings, members, repos, loadOrg, scopeOf, isPersonal,
+  memberAdditionalGrants: (m, b) => _memberAdditionalGrants(m, b, isPersonal.value),
+  reasonText, t, call, error,
 })
+async function loadPersonalOwnerState() {
+  if (!isPersonal.value || !orgId.value) {
+    personalOwner.value = null
+    return
+  }
+  try {
+    personalOwner.value = await API.get('/orgs/' + encodeURIComponent(orgId.value) + '/personal-owner')
+  } catch (e) {
+    personalOwner.value = null
+  }
+}
+async function restorePersonalOwner() {
+  if (restoringOwner.value) return
+  restoringOwner.value = true
+  error.value = ''
+  try {
+    await call('POST', '/orgs/' + encodeURIComponent(orgId.value) + '/personal-owner/restore', {})
+    if (G.app && typeof G.app.showToast === 'function') G.app.showToast(t('personal_owner_restored'))
+    await refreshAccess()
+  } catch (e) { /* error already set */ } finally {
+    restoringOwner.value = false
+  }
+}
 async function refreshAccess() {
   error.value = ''
   await loadAccess()
   accessChecked.value = true
+  await loadPersonalOwnerState()
   if (!canRead.value) {
     members.value = []
     roles.value = []
@@ -557,9 +644,13 @@ watch(orgId, () => { refreshAccess().catch(() => {}) })
 .stabs a.ac { flex: 0 0 auto; }
 .ac__back { margin-left: auto; font-size: 12px; padding: 4px 12px; }
 .perm-err { margin: 0 0 12px; padding: 10px 14px; border-radius: 10px; background: var(--c-danger-soft); color: var(--c-danger); font-size: 12px; }
+.perm-restore { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 10px 0; padding: 10px 12px; border: 1px solid var(--c-danger); border-radius: 10px; background: var(--c-danger-soft); }
 .perm-caps { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 2px 16px; max-height: 320px; overflow: auto; padding: 10px 12px; border: 1px solid var(--b); border-radius: 10px; background: var(--bg); }
 .perm-cap { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; padding: 5px 2px; color: var(--t); }
 .perm-cap small { display: block; color: var(--t2); font-size: 11px; }
+.perm-cap.is-disabled { color: var(--t2); }
+.perm-cap.is-disabled input { cursor: not-allowed; }
+.perm-cap .perm-deny { color: var(--c-danger); }
 .perm-cat { grid-column: 1 / -1; padding: 8px 0 2px; border-bottom: 1px solid var(--b); color: var(--t2); font-size: 12px; font-weight: 600; }
 .perm-actions { display: flex; gap: 10px; align-items: center; margin-top: 12px; }
 .perm-detail { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: var(--bg); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
@@ -577,10 +668,19 @@ watch(orgId, () => { refreshAccess().catch(() => {}) })
 .perm-inline { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .perm-inline input { width: 14px; height: 14px; margin: 0; }
 .key-scope { margin: 10px 0; padding: 10px 12px; border: 1px solid var(--b); border-radius: 10px; background: var(--bg); }
+.perm-expand-row td { padding: 0 10px 10px; background: var(--bg); }
+.perm-expand-row:hover td { background: var(--bg); }
+.perm-inline-panel { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; padding: 10px 12px; border: 1px solid var(--b); border-radius: 10px; background: var(--c); }
+.key-editor { scroll-margin-top: 16px; transition: border-color .2s, box-shadow .2s; }
+.key-editor:focus { outline: none; }
+.key-editor:focus-visible { outline: 2px solid var(--c-accent); outline-offset: 2px; }
+.key-editor.is-highlight { border-color: var(--c-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--c-accent) 22%, transparent); }
+.perm-editing-key { font-size: 12px; font-weight: 600; color: var(--c-accent); }
 .perm-kv { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; width: 100%; padding: 4px 0; }
 .perm-result { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--b); border-radius: 10px; background: var(--bg); font-size: 13px; }
 .ipt { min-height: 32px; padding: 6px 10px; border: 1px solid var(--b); border-radius: 8px; background: var(--c); color: var(--t); font-size: 13px; }
 .tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
 .tbl th, .tbl td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--b); }
 .tbl th { color: var(--t2); font-weight: 500; }
+@media (prefers-reduced-motion: reduce) { .key-editor { transition: none; } }
 </style>

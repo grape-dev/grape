@@ -46,6 +46,7 @@ class TransferRepoBody(BaseModel):
 
 
 def _schedule_repo_map_analysis(org_id: str, repo_key: str, actor_id: str | int = 0) -> None:
+    
     try:
         from src.domains.mgmt.org_provision import org_hub_capabilities
         from src.domains.mgmt.user.org_db import get_org
@@ -53,24 +54,30 @@ def _schedule_repo_map_analysis(org_id: str, repo_key: str, actor_id: str | int 
         _org = get_org(org_id)
         _caps = org_hub_capabilities(_org) if _org else {}
         if _caps.get("capability_probe_errors"):
+            
+            
             log.warning(f"org repo map capability probe degraded org={org_id}: "
                         f"{_caps.get('capability_probe_errors')}")
         elif not _org or _caps.get("upgrade_required"):
             return
-    except Exception as exc:
+    except Exception as exc:  
         log.warning(f"org repo map capability check failed org={org_id}: {exc}")
         return
 
+    
+    
     try:
         from src.domains.mgmt.org_repo_map import (
             NO_ENGINE_ANALYSIS_ERROR, analysis_engine_ready, mark_ai_status)
 
+        
+        
         if analysis_engine_ready() is False:
             mark_ai_status(org_id, repo_key, "failed", error=NO_ENGINE_ANALYSIS_ERROR,
                            triggered_by="link")
         else:
             mark_ai_status(org_id, repo_key, "queued", triggered_by="link")
-    except Exception as exc:
+    except Exception as exc:  
         log.warning(f"org repo map mark queued failed org={org_id} repo={repo_key}: {exc}")
 
     def _run():
@@ -81,7 +88,7 @@ def _schedule_repo_map_analysis(org_id: str, repo_key: str, actor_id: str | int 
             org_analysis.schedule_all_analysis(
                 org_id, trigger="link", delay=org_analysis.ANALYSIS_LINK_DEBOUNCE_SECONDS,
                 fallback_repo_key=repo_key, actor_id=actor_id)
-        except Exception as exc:
+        except Exception as exc:  
             from src.kernel.config import log
 
             log.warning(f"org repo map auto-analyze failed org={org_id} repo={repo_key}: {exc}")
@@ -92,13 +99,30 @@ def _schedule_repo_map_analysis(org_id: str, repo_key: str, actor_id: str | int 
                     org_id, repo_key, "failed",
                     error=f"auto analyze schedule failed: {exc}"[:500],
                     triggered_by="link")
-            except Exception as exc2:
+            except Exception as exc2:  
                 log.warning(f"org repo map failed-status write failed "
                             f"org={org_id} repo={repo_key}: {exc2}")
 
     threading.Thread(
         target=_run, name=f"org-repo-map-{org_id}-{repo_key}", daemon=True,
     ).start()
+
+
+def _current_repo_scope(repo_key: str) -> str:
+    try:
+        from src.domains.authz.vcs_role_sync import repo_scope_for
+        return repo_scope_for(repo_key)
+    except Exception as exc:  
+        log.warning(f"org repo resolve scope failed repo={repo_key}: {exc}")
+        return ""
+
+
+def _org_repo_scope(org_id: str, repo_key: str) -> str:
+    try:
+        _provider, _owner, repo_name = parse_repo_key(repo_key)
+    except Exception:  
+        repo_name = ""
+    return f"org:{org_id}/repo:{repo_name}" if org_id and repo_name else ""
 
 
 def _audit_branch_set(org_id: str, repo_key: str, user: dict, old_branch: str,
@@ -257,6 +281,8 @@ def list_available_repos(org_id: str, user: dict = Depends(require_no_session_to
     rows = list_bindable_repos(org_id, str(user["id"]))
     org_repo_key = str(org.get("org_repo_key") or "")
 
+    
+    
     sync: dict = {}
     inventory_rows: list[dict] = []
     summary_fn = None
@@ -269,7 +295,7 @@ def list_available_repos(org_id: str, user: dict = Depends(require_no_session_to
 
         sync = maybe_sync_inventory(org_id, refresh=bool(refresh)) or {}
         inventory_rows = list_inventory_repos(org_id) or []
-    except Exception as exc:
+    except Exception as exc:  
         log.warning(f"org_repos available inventory unavailable org={org_id}: {exc}")
         sync = {"state": {}, "pending": False}
 
@@ -283,7 +309,7 @@ def list_available_repos(org_id: str, user: dict = Depends(require_no_session_to
         item["is_org_repo"] = (str(item.get("repo_key") or "") == org_repo_key
                               or item["is_org_repo"])
         item["hosted"] = True
-        item["org_visible"] = False
+        item["org_visible"] = False  
         item["bindable"] = bool(not item["bound_here"] and not item["is_org_repo"])
         item["state"] = ("bound" if item["bound_here"]
                          else ("org_repo" if item["is_org_repo"] else "bindable"))
@@ -292,6 +318,10 @@ def list_available_repos(org_id: str, user: dict = Depends(require_no_session_to
         out.append(item)
         index[str(item.get("repo_key") or "")] = item
 
+    
+    
+    
+    
     managed = get_managed_repo_bindings(
         [*(str(x.get("repo_key") or "") for x in out),
          *(str(inv.get("repo_key") or "") for inv in inventory_rows)])
@@ -344,6 +374,8 @@ def list_available_repos(org_id: str, user: dict = Depends(require_no_session_to
                 item["reason"] = (f"该仓库已托管并归属组织「{other}」："
                                   "请先在源组织解绑/转移，再关联到本组织。")
             else:
+                
+                
                 item["state"] = "hosted"
                 item["reason_code"] = "REPO_ACCESS_REQUIRED"
                 item["reason"] = ("该仓库已托管，但当前账号不在其成员/管理员列表中："
@@ -364,7 +396,7 @@ def list_available_repos(org_id: str, user: dict = Depends(require_no_session_to
     if callable(summary_fn):
         try:
             inventory = summary_fn(org_id, state=(sync or {}).get("state"))
-        except Exception as exc:
+        except Exception as exc:  
             log.warning(f"org_repos available inventory summary failed org={org_id}: {exc}")
             inventory = {}
     inventory["pending"] = bool((sync or {}).get("pending"))
@@ -372,7 +404,11 @@ def list_available_repos(org_id: str, user: dict = Depends(require_no_session_to
     return {"repos": out, "org_repo_key": org_repo_key, "inventory": inventory}
 
 
+
+
 _BRANCH_LIST_MAX_PAGES = 20
+
+
 _BATCH_BIND_WORKERS = 4
 
 
@@ -394,7 +430,7 @@ def _repo_branch_names(repo_key: str) -> list[str]:
     try:
         branches = VcsApiClient(provider, token, owner, name).list_branches(
             max_pages=_BRANCH_LIST_MAX_PAGES, with_truncation=True)
-    except Exception as exc:
+    except Exception as exc:  
         log.warning(f"org_repos: list branches failed repo={repo_key}: {exc}")
         raise _error(502, "BRANCH_LIST_FAILED", "查询仓库分支失败，请稍后重试") from exc
     truncated = False
@@ -478,11 +514,13 @@ def _bind_one(org: dict, org_id: str, user: dict, repo_key: str,
     allowed_source_org_id = ""
     if current_org:
         if is_org_personal(current_org) or not org_exists(current_org):
+            
             allowed_source_org_id = current_org
         else:
             raise _error(409, "REPO_ALREADY_BOUND", "Repository is already bound to another organization")
     resolved_branch = (pre_resolved_branch if pre_resolved_branch is not None
                        else _resolve_analysis_branch(repo_key, branch))
+    old_scope = _current_repo_scope(repo_key)
     bind_result = bind_managed_repo_to_org(
         repo_key,
         org_id,
@@ -522,9 +560,14 @@ def _bind_one(org: dict, org_id: str, user: dict, repo_key: str,
     _schedule_context_sync(org_id)
     _schedule_repo_map_analysis(org_id, repo_key, user["id"])
     try:
-        from src.domains.authz.vcs_role_sync import sync_user_repo
-        sync_user_repo(user["id"], repo_key, trigger="org-bind")
-    except Exception as exc:
+        from src.domains.authz.vcs_role_sync import (
+            enqueue_repo_users, migrate_scope_authz,
+        )
+        new_scope = _org_repo_scope(org_id, repo_key)
+        if old_scope and new_scope and old_scope != new_scope:
+            migrate_scope_authz(old_scope, new_scope)
+        enqueue_repo_users(repo_key, trigger="org-bind", extra_users=[user["id"]])
+    except Exception as exc:  
         log.warning(f"org repo bind vcs role sync failed org={org_id} repo={repo_key}: {exc}")
     return _repo_payload(row)
 
@@ -588,6 +631,8 @@ def bind_repos_batch(org_id: str, body: BindReposBatchBody,
         with ThreadPoolExecutor(
                 max_workers=min(_BATCH_BIND_WORKERS, len(pending))) as pool:
             def _prepare(slot):
+                
+                
                 _require_repo_maintainer(user, slot["repo_key"])
                 return _resolve_analysis_branch(slot["repo_key"], slot["branch"])
 
@@ -607,7 +652,7 @@ def bind_repos_batch(org_id: str, body: BindReposBatchBody,
                                 "message": detail.get("message") or str(exc.detail),
                             }
                             break
-                except Exception as exc:
+                except Exception as exc:  
                     for s in pending:
                         if s["repo_key"] == repo_key:
                             s["error"] = {
@@ -659,6 +704,7 @@ def update_repo_branch(org_id: str, repo_key: str, body: RepoBranchBody,
     if bool(row.get("is_org_repo")):
         raise _error(400, "ORG_REPO_NOT_ANALYZED", "组织自动仓库不参与仓库地图分析")
     repo_key = str(row.get("repo_key") or repo_key)
+    
     _require_repo_maintainer(user, repo_key)
     resolved = _resolve_analysis_branch(repo_key, body.branch)
     old_branch = str(row.get("analysis_branch") or "")
@@ -706,6 +752,7 @@ def transfer_repo(org_id: str, repo_key: str, body: TransferRepoBody,
     if bool(row.get("is_org_repo")):
         raise _error(409, "ORG_REPO_PROTECTED", "The organization repository cannot be transferred")
     _require_repo_maintainer(user, source_key)
+    old_scope = _current_repo_scope(source_key)
     transfer_result = transfer_managed_repo_to_org(
         source_key,
         org_id,
@@ -731,13 +778,23 @@ def transfer_repo(org_id: str, repo_key: str, body: TransferRepoBody,
             "target_org_id": target_org_id,
         },
     )
+    try:
+        from src.domains.authz.vcs_role_sync import (
+            enqueue_repo_users, migrate_scope_authz,
+        )
+        new_scope = _org_repo_scope(target_org_id, source_key)
+        if old_scope and new_scope and old_scope != new_scope:
+            migrate_scope_authz(old_scope, new_scope)
+        enqueue_repo_users(source_key, trigger="org-transfer", extra_users=[user["id"]])
+    except Exception as exc:  
+        log.warning(f"org repo transfer vcs role sync failed repo={source_key}: {exc}")
     _schedule_context_sync(org_id)
     _schedule_context_sync(target_org_id)
     try:
         from src.domains.mgmt import org_analysis
 
         org_analysis.ensure_analysis_automation(target_org_id, actor_id=user["id"])
-    except Exception as ensure_exc:
+    except Exception as ensure_exc:  
         from src.kernel.config import log as _log
 
         _log.warning(f"org analysis automation ensure failed org={target_org_id}: {ensure_exc}")
@@ -777,6 +834,7 @@ def unbind_repo(org_id: str, repo_key: str,
     )
     _schedule_context_sync(org_id)
     return {"ok": True, "repo_key": normalized, "org_id": ""}
+
 
 
 

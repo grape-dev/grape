@@ -154,6 +154,7 @@ def _build_plan(membership_sync, desired: dict, orgs: list, conn, only_add: bool
                 if only_add and action == "remove":
                     continue
                 changes.append({"action": action, "scope": scope, "subject": ref, "bundle": code})
+    
     changes.sort(key=lambda c: 0 if c["action"] == "add" else 1)
     return _mark_protected(changes, owner_counts)
 
@@ -185,7 +186,7 @@ def _json_list(raw) -> list[str]:
         return []
     try:
         value = json.loads(raw) if isinstance(raw, str) else raw
-    except Exception:
+    except Exception:  
         return []
     return [str(x) for x in value] if isinstance(value, list) else []
 
@@ -194,7 +195,7 @@ def _write_json(path: str, data: dict) -> bool:
     try:
         Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         return True
-    except Exception as exc:
+    except Exception as exc:  
         print(f"备份/报告写入失败 {path}: {exc}")
         return False
 
@@ -216,7 +217,7 @@ def _apply_subjects(service, plan: list[dict]) -> tuple[dict, int]:
                 service.upsert_subject(ref, "human")
                 service.set_subject_status(ref, "disabled")
                 counts["subject_disable"] += 1
-        except Exception as exc:
+        except Exception as exc:  
             failed += 1
             print(f"  WARN subject {op} {ref}: {exc}")
     return counts, failed
@@ -234,21 +235,22 @@ def _apply_changes(service, changes: list[dict]) -> tuple[dict, list[dict], int]
                     service.upsert_subject(ref, "human")
                 service.grant(ref, code, scope, granted_by="system")
                 counts["add"] += 1
-            except Exception as exc:
+            except Exception as exc:  
                 failed += 1
                 print(f"  WARN grant {ref} {code} {scope}: {exc}")
             continue
         try:
-            service.revoke(ref, code, scope)
+            service.revoke(ref, code, scope, operator_id="system", operator_type="system",
+                           operator_source="system:authz_reconcile")
             counts["remove"] += 1
-        except ValueError as exc:
-            if str(exc) == "LAST_OWNER_PROTECTED":
+        except ValueError as exc:  
+            if str(exc) in ("LAST_OWNER_PROTECTED", "PERSONAL_OWNER_PROTECTED"):
                 protected.append({"scope": scope, "subject": ref, "bundle": code,
-                                  "reason": "LAST_OWNER_PROTECTED"})
+                                  "reason": str(exc)})
                 continue
             failed += 1
             print(f"  WARN revoke {ref} {code} {scope}: {exc}")
-        except Exception as exc:
+        except Exception as exc:  
             failed += 1
             print(f"  WARN revoke {ref} {code} {scope}: {exc}")
     return counts, protected, failed
@@ -257,7 +259,7 @@ def _apply_changes(service, changes: list[dict]) -> tuple[dict, list[dict], int]
 def _restore(service, conn, path: str) -> int:
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except Exception as exc:
+    except Exception as exc:  
         print(f"备份不可读 {path}: {exc}")
         return EXIT_BACKUP
     bindings = data.get("bindings") if isinstance(data, dict) else None
@@ -286,7 +288,7 @@ def _restore(service, conn, path: str) -> int:
                           exclusions=[str(x) for x in (item.get("exclusions") or [])],
                           granted_by="system", valid_until=item.get("valid_until"))
             restored += 1
-        except Exception as exc:
+        except Exception as exc:  
             failed += 1
             print(f"  WARN restore {ref} {bundle} {scope}: {exc}")
     print(json.dumps({"mode": "restore", "from": path, "restored": restored, "skipped": skipped,
@@ -343,10 +345,12 @@ def main() -> int:
     subject_plan = _subject_plan(service, accounts, args.only_add)
     changes, protected = _build_plan(membership_sync, desired, orgs, conn, args.only_add)
 
+    
     if mode == "apply-full" and not args.backup_out:
         print("--apply-full 需要 --backup-out <file>")
         return EXIT_BACKUP
     if write and args.backup_out:
+        
         scopes = {f"org:{org['id']}" for org in orgs} | {c["scope"] for c in changes}
         snapshot = _snapshot(conn, scopes)
         if not _write_json(args.backup_out, snapshot):
@@ -412,7 +416,7 @@ def _apply_personal_repo_admin(service, conn, facts: dict, owner_of: dict) -> in
             continue
         try:
             service.grant(ref, "repo-admin", scope, granted_by="system")
-        except Exception as exc:
+        except Exception as exc:  
             failed += 1
             print(f"  WARN repo grant {ref} {scope}: {exc}")
     return failed

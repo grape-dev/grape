@@ -31,6 +31,7 @@ def _write_config(path, data=None, *, text=None):
 @pytest.fixture
 def user_pool_config(monkeypatch, tmp_path):
     for name in ("JWT_SECRET", "ADMIN_JWT_SECRET", "GRAPE_LLM_TOKEN_SECRET",
+                 "JWT_ALLOW_LEGACY_NOKID",
                  "DEVOPS_DB_NAME", "DEVOPS_DB_URL", "GRAPE_DSN_RUNTIME",
                  "GRAPE_DSN_MGMT", "GRAPE_DSN_INSIGHT", "GRAPE_RUNTIME_DB_NAME",
                  "GRAPE_HOST_ENV", "RUNTIME_TASK_TIMEOUT"):
@@ -45,6 +46,7 @@ def user_pool_config(monkeypatch, tmp_path):
                         ("_last_load_warn_key", "")):
         monkeypatch.setattr(sc, name, value)
 
+    
     for name, value in (("_POOL_SNAPSHOT", ("", "")),
                         ("_SECRET_KEYS_RAW", ""),
                         ("JWT_KID_CURRENT", ""),
@@ -53,6 +55,7 @@ def user_pool_config(monkeypatch, tmp_path):
                         ("_SIGNING_SECRET", ""),
                         ("_USER_POOL_ERROR", ""),
                         ("_DEV_EPHEMERAL_SECRET", ""),
+                        ("_LEGACY_NOKID_FALLBACK_COUNT", 0),
                         ("JWT_SECRET", "")):
         monkeypatch.setattr(ju, name, value)
 
@@ -64,6 +67,15 @@ def user_pool_config(monkeypatch, tmp_path):
 def _strong_env(monkeypatch):
     monkeypatch.setenv("JWT_SECRET", _ENV_JWT)
     monkeypatch.setattr(ju, "JWT_SECRET", _ENV_JWT)
+
+
+def _legacy_nokid_token(secret: str = _ENV_JWT, sub: str = "1") -> str:
+    now = int(time.time())
+    return jose_jwt.encode({
+        "sub": sub, "username": "alice", "type": "access", "ver": 0,
+        "iat": now, "exp": now + 600,
+    }, secret, algorithm=ju.JWT_ALGORITHM)
+
 
 
 
@@ -109,6 +121,7 @@ def test_short_other_key_invalidates_signing_but_keeps_old_kid_verify(
     assert ju._SIGNING_KID == "" and ju._SIGNING_SECRET == ""
     assert ju.verify_access_token(old_token)["kid"] == "k1"
     assert ju.verify_refresh_token(refresh_token)["kid"] == "k1"
+    
     assert ju._get_verify_secret("k2") is None
     now = int(time.time())
     forged = jose_jwt.encode({
@@ -138,6 +151,7 @@ def test_old_kid_tokens_still_verify_when_kid_current_broken(
     assert ju.verify_access_token(old_access)["kid"] == "k1"
     assert ju.verify_refresh_token(old_refresh)["kid"] == "k1"
     assert ju._get_verify_secret("k-unknown") is None
+
 
 
 
@@ -188,6 +202,7 @@ def test_production_criteria_without_pool_fails_closed(
         "kid": "k1", "iat": now, "exp": now + 600,
     }, _ENV_JWT, algorithm=ju.JWT_ALGORITHM)
     assert ju.verify_access_token(forged_kid) is None, "无池时 kid token 无验签密钥"
+    
     legacy = jose_jwt.encode({
         "sub": "1", "username": "alice", "type": "access", "ver": 0,
         "iat": now, "exp": now + 600,
@@ -204,6 +219,82 @@ def test_production_criteria_no_pool_no_env_no_ephemeral_verify(
     assert ju._DEV_EPHEMERAL_SECRET == ""
 
 
+@pytest.mark.parametrize("cfg,env", [
+    ({"env": "production"}, {}),
+    ({"env": "development"}, {"DEVOPS_DB_NAME": "sample_prod_db"}),
+    ({"env": "development"}, {"GRAPE_HOST_ENV": "production"}),
+])
+def test_production_pool_rejects_legacy_nokid_by_default(
+        user_pool_config, monkeypatch, cfg, env):
+    _strong_env(monkeypatch)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    cfg_data = dict(cfg)
+    cfg_data["jwt"] = {"secret_keys": f"k1:{_POOL_A}", "kid_current": "k1"}
+    _write_config(user_pool_config, cfg_data)
+
+    forged = _legacy_nokid_token()
+    assert ju._get_verify_secret("") is None
+    assert ju.verify_access_token(forged) is None
+    assert ju.verify_refresh_token(jose_jwt.encode({
+        "sub": "1", "username": "alice", "type": "refresh", "ver": 0,
+        "max_exp": int(time.time()) + 3600,
+        "iat": int(time.time()), "exp": int(time.time()) + 600,
+    }, _ENV_JWT, algorithm=ju.JWT_ALGORITHM)) is None
+
+    normal = ju.create_access_token("1", "alice", 1)
+    payload = ju.verify_access_token(normal)
+    assert payload and payload["kid"] == "k1" and payload["sub"] == "1"
+    assert ju._LEGACY_NOKID_FALLBACK_COUNT == 0
+
+
+@pytest.mark.parametrize("bad_cfg", [
+    {"secret_keys": f"k1:{_POOL_A}", "kid_current": "k2"},
+    {"secret_keys": f"k1:{'a' * 10}", "kid_current": "k1"},
+])
+def test_production_hot_reload_bad_pool_still_rejects_legacy_nokid(
+        user_pool_config, monkeypatch, bad_cfg):
+    _strong_env(monkeypatch)
+    _write_config(user_pool_config, {"env": "production", "jwt": {
+        "secret_keys": f"k1:{_POOL_A}", "kid_current": "k1"}})
+    forged = _legacy_nokid_token()
+    assert ju.verify_access_token(forged) is None
+
+    _write_config(user_pool_config, {"env": "production", "jwt": bad_cfg})
+    assert ju.user_pool_config_error() != ""
+    assert ju._get_verify_secret("") is None
+    assert ju.verify_access_token(forged) is None
+    assert ju._LEGACY_NOKID_FALLBACK_COUNT == 0
+
+
+def test_legacy_nokid_switch_warns_and_counts(user_pool_config, monkeypatch, caplog):
+    _strong_env(monkeypatch)
+    monkeypatch.setenv("JWT_ALLOW_LEGACY_NOKID", "1")
+    _write_config(user_pool_config, {"env": "production", "jwt": {
+        "secret_keys": f"k1:{_POOL_A}", "kid_current": "k1"}})
+
+    forged = _legacy_nokid_token(sub="42")
+    with caplog.at_level("WARNING", logger="devops-bot"):
+        assert ju.verify_access_token(forged)["sub"] == "42"
+    assert ju._LEGACY_NOKID_FALLBACK_COUNT == 1
+    assert any("JWT_ALLOW_LEGACY_NOKID" in r.message for r in caplog.records)
+
+    with caplog.at_level("WARNING", logger="devops-bot"):
+        assert ju.verify_access_token(forged)["sub"] == "42"
+    assert ju._LEGACY_NOKID_FALLBACK_COUNT == 2
+
+
+def test_non_production_pool_keeps_legacy_nokid_fallback(user_pool_config, monkeypatch):
+    _strong_env(monkeypatch)
+    _write_config(user_pool_config, {
+        "env": "development",
+        "jwt": {"secret_keys": f"k1:{_POOL_A}", "kid_current": "k1"},
+    })
+    legacy = _legacy_nokid_token()
+    assert ju.verify_access_token(legacy)["sub"] == "1"
+    assert ju._LEGACY_NOKID_FALLBACK_COUNT == 0
+
+
 def test_module_hook_compat_without_pool(user_pool_config, monkeypatch):
     monkeypatch.setattr(ju, "_SIGNING_SECRET", "s" * 40, raising=False)
     monkeypatch.setattr(ju, "_SIGNING_KID", "k1", raising=False)
@@ -213,6 +304,7 @@ def test_module_hook_compat_without_pool(user_pool_config, monkeypatch):
     assert ju.validate_jwt_secret() is True
     assert ju._get_signing_secret() == ("s" * 40, "k1")
     assert ju._get_verify_secret("k1") == "s" * 40
+
 
 
 
@@ -243,6 +335,7 @@ def test_hot_reload_good_bad_good(user_pool_config, monkeypatch):
 
 
 
+
 @pytest.mark.parametrize("module_name", ["src.api.main", "src.api.grape_server"])
 @pytest.mark.parametrize("production", [True, False])
 def test_startup_gate_reports_user_pool_error(user_pool_config, monkeypatch,
@@ -250,6 +343,7 @@ def test_startup_gate_reports_user_pool_error(user_pool_config, monkeypatch,
     from src.domains.mgmt.auth import providers as prov
     from src.api import db_setup as dbs
 
+    
     mod = importlib.import_module(module_name)
     monkeypatch.setattr(prov, "list_providers", lambda: [])
     monkeypatch.setattr(prov, "get_provider", lambda _p: {})

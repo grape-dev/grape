@@ -12,7 +12,7 @@ from src.domains.context.aci import (
     ContentDraft,
     ProductionPlan,
     ProductionContribution,
-    ViewRole,
+    View,
     Visibility,
     contribution_from_plan,
 )
@@ -92,9 +92,9 @@ class IssueKind:
             overview_text = str(extracted.get("overview") or "").strip() or summary_text
             claims = list(extracted.get("claims") or claims)
         contents = (
-            ContentDraft(role=ViewRole.SOURCE, content=source_text),
-            ContentDraft(role=ViewRole.SUMMARY, content=summary_text),
-            ContentDraft(role=ViewRole.OVERVIEW, content=overview_text),
+            ContentDraft(view=View.SOURCE, content=source_text),
+            ContentDraft(view=View.SUMMARY, content=summary_text),
+            ContentDraft(view=View.OVERVIEW, content=overview_text),
         )
         citation_id = f"cite:{unit}:{snapshot_hash[:12]}"
         return ArtifactRecord(
