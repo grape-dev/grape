@@ -158,6 +158,17 @@ def _default_base() -> str:
     return ""
 
 
+def run_diff_scan(base: str):
+    try:
+        hits, stats = scan_diff(base)
+    except Exception:
+        print("docs-redaction: FAILED (cannot compute diff; check base ref / shallow clone)",
+              file=sys.stderr)
+        return None
+    print(f"docs-redaction: 扫描范围 diff {base}..HEAD 扫 {stats['files']} 个文件 / {stats['added']} 行新增")
+    return hits, stats
+
+
 def main() -> int:
     args = sys.argv[1:]
     if args and args[0] == "--diff":
@@ -169,13 +180,10 @@ def main() -> int:
             )
             return 2
         base = args[1].strip()
-        try:
-            hits, stats = scan_diff(base)
-        except Exception:
-            print("docs-redaction: FAILED (cannot compute diff; check base ref / shallow clone)",
-                  file=sys.stderr)
+        result = run_diff_scan(base)
+        if result is None:
             return 2
-        print(f"docs-redaction: 扫描范围 diff {base}..HEAD 扫 {stats['files']} 个文件 / {stats['added']} 行新增")
+        hits, stats = result
     elif args and args[0] == "--files":
         files = args[1:]
         if not files:
@@ -201,11 +209,8 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 2
-        try:
-            hits, stats = scan_diff(base)
-        except Exception:
-            print("docs-redaction: FAILED (cannot compute diff; check base ref / shallow clone)",
-                  file=sys.stderr)
+        result = run_diff_scan(base)
+        if result is None:
             print(
                 "  python3 scripts/check-doc-redaction.py --diff <base-sha>\n"
                 "  python3 scripts/check-doc-redaction.py --files <paths>\n"
@@ -213,7 +218,7 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 2
-        print(f"docs-redaction: 扫描范围 diff {base}..HEAD 扫 {stats['files']} 个文件 / {stats['added']} 行新增")
+        hits, stats = result
     if hits:
         print("docs 敏感值检查未通过（禁止将下列内容合入开源分支）：")
         for h in hits:
