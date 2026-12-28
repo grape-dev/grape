@@ -183,7 +183,7 @@ def test_same_host_redirect_keeps_credentials(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("location", [
     "http://127.0.0.1/evil.tar.gz",
-    "http://10.0.0.5/evil.tar.gz",
+    "http://198.51.100.5/evil.tar.gz",
     "http://localhost/evil.tar.gz",
 ])
 def test_redirect_to_private_address_rejected(monkeypatch, tmp_path, location):
