@@ -82,7 +82,7 @@ Cross-scope relationships do not become manifest edges. A manifest's edges are c
 - An organization scope may publish a local proxy unit that represents an external target, so consumers can navigate from an organization manifest to the proxy in the same manifest; the proxy carries its own visibility and lifecycle, and the external content is not copied into the organization manifest.
 - Cross-scope redaction does not automatically propagate. A producer or governance process that copies content across scopes is responsible for reconciling redaction state in each scope.
 
-Unit keys identify addressing within a scope. `ViewRole` values are `index`, `summary`, `overview`, `source`, `evidence`, and `aggregate`. A unit has separate artifacts per role. A manifest artifact entry is unique by `(unit_key, role)`.
+Unit keys identify addressing within a scope. `View` values are `index`, `summary`, `overview`, `source`, `evidence`, and `aggregate`. A unit has separate artifacts per view. A manifest artifact entry is unique by `(unit_key, view)`.
 
 ## 4. ACI object model and persisted state
 
@@ -92,7 +92,7 @@ The engine persists the ACI objects as bounded rows, not as one manifest documen
 |---|---|---|
 | `t_context_scope` | `scope`, `ceiling`, `current_version`, `next_version` | One row per scope; pointer advanced by compare-and-set |
 | `t_context_version` | `scope`, `version`, `ceiling`, `manifest_hash`, `created_at` | Immutable version header; unique on `(scope, version)` |
-| `t_context_artifact` | `scope`, `version`, `unit_key`, `role`, `visibility`, `status`, `content_hash` | Unique on `(scope, version, unit_key, role)` |
+| `t_context_artifact` | `scope`, `version`, `unit_key`, `view`, `visibility`, `status`, `content_hash` | Unique on `(scope, version, unit_key, view)` |
 | `t_context_content` | `content_hash`, `encoding`, `content` | Content-addressed text/bytes, deduplicated across versions and scopes |
 | `t_context_search_term` | `content_hash`, `term`, `tf` | Token index over content-addressed text used by `Search`; terms are lowercased words and CJK bigrams |
 | `t_context_search_doc` | `content_hash`, `doc_len` | Document token length for BM25 ranking; shared across versions through content-addressed hashes |
@@ -103,7 +103,7 @@ The engine persists the ACI objects as bounded rows, not as one manifest documen
 | `t_context_approval` | global `approval_id`, `scope`, `action`, `target_hash`, `requester`, `approver`, `state` | State machine transitions with compare-and-set |
 | `t_context_redaction` | `scope`, `content_hash`, `action`, `reason`, `approval_id`, `actor`, `version` | Append-only ledger |
 | `t_context_audit` | `actor`, `action`, `scope`, `purpose`, `base_version`, `new_version`, `idem_key`, `outcome`, `approval_id`, `reason` | Append-only write-attempt log |
-| `t_context_access` | `actor`, `operation`, `scope`, `purpose`, `version`, `outcome`, `unit_key`, `role`, `query`, `result_count`, `content_hash`, `created_at` | Append-only read-access ledger |
+| `t_context_access` | `actor`, `operation`, `scope`, `purpose`, `version`, `outcome`, `unit_key`, `view`, `query`, `result_count`, `content_hash`, `created_at` | Append-only read-access ledger |
 | `t_context_staged` | `scope`, `content_hash`, `principal`, `created_at` | Staging metadata; not readable until published; publish requires content staged in the same scope |
 | `t_context_source_hash` | `scope`, `unit_key`, `source_hash` | Change detection for automatic producers |
 
@@ -136,7 +136,7 @@ Publish transaction order:
 2. Check the idempotency key. A replay with the same `payload_hash` returns the recorded version without changing state; a reused key with a different `payload_hash` is rejected.
 3. Require `base == current`, `manifest.version == next`, and `manifest.scope == scope`.
 4. Require the manifest ceiling to equal the scope ceiling.
-5. Require the candidate manifest to be well-formed: valid unit keys, roles, visibility, lifecycle, claim states, unique `(unit_key, role)`, verified claim evidence, closed edges.
+5. Require the candidate manifest to be well-formed: valid unit keys, views, visibility, lifecycle, claim states, unique `(unit_key, view)`, verified claim evidence, closed edges.
 6. Apply the active redaction set to artifact lifecycle.
 7. Write artifact, claim, citation, edge, content and version rows; advance `current_version` and `next_version` by compare-and-set; insert the idempotency entry; consume an approval if the operation requires one; append one audit event.
 8. On any failure, roll back and leave the previous state unchanged.
@@ -186,22 +186,22 @@ Any failure returns the same `NotFound` outcome, whether the artifact is absent 
 ACI-C operations (`ContextConsumer`):
 
 - `Resolve(Envelope)` returns `ScopeInfo`: current published version and ceiling; redaction state belongs to governance/verify and is not exposed to consumers.
-- `Read(Envelope, version, unit_key, role)` returns one artifact.
+- `Read(Envelope, version, unit_key, view)` returns one artifact.
 - `Search(Envelope, version, q, limit)` returns readable artifacts matching the query, at most `limit`; visibility, ceiling, clearance, lifecycle, and active-redaction filters are applied inside the bounded search query rather than after truncation.
 - `Assemble(Envelope, version, budget)` returns at most the budget in search order; no ranking or synthesis is performed by the engine. A non-positive `limit` or `budget` returns no items, and negative values are invalid.
 - `Navigate(Envelope, version, start, max_hops)` walks explicit manifest edges through visible units and returns `(unit_key, hops)` pairs for every visible unit reachable within each hop bound from `0` through `max_hops`; a hidden unit is never traversed or returned, an unknown version returns an empty result, `max_hops` above `Capabilities.hcap` returns an empty result, and a negative `max_hops` is invalid. It loads only the frontier units needed for each hop.
-- `Cite(Envelope, version, unit_key, role)` returns `CitedClaim` entries (claim plus its citations) for a readable artifact; an unreadable or absent artifact returns the same `NotFound`, while a readable artifact without claims returns an empty list.
-- `Materialize(Envelope, version, unit_key, role, content_hash)` re-checks readability and the active redaction set and returns bytes for a matching content hash.
+- `Cite(Envelope, version, unit_key, view)` returns `CitedClaim` entries (claim plus its citations) for a readable artifact; an unreadable or absent artifact returns the same `NotFound`, while a readable artifact without claims returns an empty list.
+- `Materialize(Envelope, version, unit_key, view, content_hash)` re-checks readability and the active redaction set and returns bytes for a matching content hash.
 
-HTTP read endpoints accept an omitted `version` by resolving the current version and then read one role through the same gates; callers that already have a pinned version pass it explicitly and the gate does not substitute a different version.
+HTTP read endpoints accept an omitted `version` by resolving the current version and then read one view through the same gates; callers that already have a pinned version pass it explicitly and the gate does not substitute a different version.
 
-Every ACI-C read operation appends one access event to `t_context_access` with the actor, operation, scope, purpose, version, outcome (`found`, `empty`, `not_found`), addressed unit/role or query, result count, and returned content hash. The ledger is append-only and does not participate in read decisions: a failed append is logged and does not fail the read. `Access.List(scope, limit)` requires review permission and is used for engine-level optimization (hot units, unseen units, denial mix, pinned-version usage).
+Every ACI-C read operation appends one access event to `t_context_access` with the actor, operation, scope, purpose, version, outcome (`found`, `empty`, `not_found`), addressed unit/view or query, result count, and returned content hash. The ledger is append-only and does not participate in read decisions: a failed append is logged and does not fail the read. `Access.List(scope, limit)` requires review permission and is used for engine-level optimization (hot units, unseen units, denial mix, pinned-version usage).
 
 ## 7. Generation contract (ACI-K)
 
-Producers implement a `ContextKind` whose pure contract is `owns`, `unit_keys_from_event`, `snapshot_hash`, `plan`, and `resolve_plan`. `plan` returns a `ProductionPlan` of per-unit `ArtifactRecord` entries plus explicit edges, retired unit keys, and dropped edges; `resolve_plan` maps staged `(unit_key, role)` content hashes to a `ProductionContribution`.
+Producers implement a `ContextKind` whose pure contract is `owns`, `unit_keys_from_event`, `snapshot_hash`, `plan`, and `resolve_plan`. `plan` returns a `ProductionPlan` of per-unit `ArtifactRecord` entries plus explicit edges, retired unit keys, and dropped edges; `resolve_plan` maps staged `(unit_key, view)` content hashes to a `ProductionContribution`.
 
-Validation requires every evidence citation to be verified in the same contribution, every artifact visibility to be within the ceiling, and unique `(unit_key, role)` pairs. A kind owns a unit-key namespace through `owns(unit_key)`; every record unit key and retired unit key in its plan must satisfy that predicate, so a producer cannot overwrite or retire another producer's units. Edges are validated against the merged manifest: `Produce` merges the contribution onto the current manifest and then requires the complete candidate manifest to be well-formed, so an edge may connect to a unit already published by another producer in the same scope.
+Validation requires every evidence citation to be verified in the same contribution, every artifact visibility to be within the ceiling, and unique `(unit_key, view)` pairs. A kind owns a unit-key namespace through `owns(unit_key)`; every record unit key and retired unit key in its plan must satisfy that predicate, so a producer cannot overwrite or retire another producer's units. Edges are validated against the merged manifest: `Produce` merges the contribution onto the current manifest and then requires the complete candidate manifest to be well-formed, so an edge may connect to a unit already published by another producer in the same scope.
 
 The transport-neutral protocol is `ContextKind` in `src/domains/context/aci/protocols.py`; `AgentContextInterface` combines `ContextConsumer`, `ContextProducer`, and `ContextGovernance`. The only extractor implementation in this delivery is the HTTP LLM extractor behind the extractor port; worker-task extraction is not part of the engine.
 
@@ -211,15 +211,15 @@ The issue kind maps issue webhook events to `issue:<number>` unit keys, hashes t
 
 A repository scope aggregates multiple producers and unit families. The repository kind is the ingestion skeleton, not a fixed repository document model.
 
-- `repo` is the repository root unit, the anchor other units attach to; its role is not fixed to `index`. A repository overview or directory index is an optional view, not the shape of the repository itself.
+- `repo` is the repository root unit, the anchor other units attach to; its view is not fixed to `index`. A repository overview or directory index is an optional view, not the shape of the repository itself.
 - Repository content is addressed by separate units owned by their producer: `file:<path>` for files, and later `symbol:<...>`, `callchain:<...>`, or `graph:<...>` for derived code semantics. Unit keys stay opaque to ACI-C.
 - Derived code semantics are separate units connected with edges to `file:` or `repo` (`contains`, `defines`, `calls`, `implements`, `references`) instead of being packed into the root repository unit.
-- A unit's role follows its content shape: source artifacts use `source`, extracted or derived evidence uses `evidence`, aggregated views such as call chains or code graphs use `aggregate` where the content fits, and new role values are added to ACI only when the standard defines them.
+- A unit's view follows its content shape: source artifacts use `source`, extracted or derived evidence uses `evidence`, aggregated views such as call chains or code graphs use `aggregate` where the content fits, and new view values are added to ACI only when the standard defines them.
 - New unit families and edge relations are the producer's choice; the standard does not fix repository-derived schemas, and a future producer adds its own units and edges without changing the repository ingestion producer.
 - Consumers traverse the graph with `Navigate` (`repo` -> `file:` -> `symbol:` -> `callchain:` / `graph:`) and ground claims with `Cite`, which links derived units back to the source citation.
 - Any producer may publish derived units into the same repository scope; merged-manifest edge validation lets their edges target units already published by the repository ingestion producer.
 
-No repository ingestion producer is registered in this delivery. A repository producer adds the `repo` root unit, file or derived units, and their edges as described above; symbol, call-chain, and code-graph units belong to separate producers, not fixed roles of a repository kind.
+No repository ingestion producer is registered in this delivery. A repository producer adds the `repo` root unit, file or derived units, and their edges as described above; symbol, call-chain, and code-graph units belong to separate producers, not fixed views of a repository kind.
 
 ## 8. Automatic production lifecycle
 
@@ -247,7 +247,7 @@ Task runtimes consume context through ACI-C rather than from Git branch state.
 
 - Task startup does not write context files into the worktree or repository. The context engine never modifies `.git`, exclusion files, or workspace trees.
 - The prompt supplies a pointer with the repository scope and the context HTTP interface. The agent calls that interface when it needs context during execution.
-- The caller authenticates with the task's session token and calls the context HTTP interface. Each call carries the scope, a pinned version if known, and the specific ACI-C parameters (`unit_key`, `role`, query, budget, or navigation bounds).
+- The caller authenticates with the task's session token and calls the context HTTP interface. Each call carries the scope, a pinned version if known, and the specific ACI-C parameters (`unit_key`, `view`, query, budget, or navigation bounds).
 - The first `Resolve` may record its version on the task for reproducibility. The task record does not store context bytes.
 - If the scope has no published version, the unit has not been generated, or the principal cannot read it, the read returns a uniform not-found result and the task continues without context; task startup does not block on generation.
 - Because the runtime reads from the platform rather than the branch, the same view does not depend on the worktree state of the task.
@@ -299,7 +299,7 @@ These constraints apply to storage and access paths, not only to tuning:
 ### Reads
 
 - `Resolve` reads one scope row.
-- `Read` is a point lookup on `(scope, version, unit_key, role)`; the version scope ceiling, manifest ceiling, and latest redaction state for the artifact are read in the same query.
+- `Read` is a point lookup on `(scope, version, unit_key, view)`; the version scope ceiling, manifest ceiling, and latest redaction state for the artifact are read in the same query.
 - `Search` is constrained to a scope and version and bounded by a result limit; unit-key prefix matches are checked first, then a bounded SQL candidate set from content-addressed token postings ranked by BM25, and optional term expansion over the same scope and version. It does not scan all versions or all scopes or fetch unbounded postings into the application. Corpus statistics and term document frequencies are cached per `(scope, version)` for a short TTL and invalidated when the scope publishes or the index changes.
 - `Assemble` is bounded by its budget and a hard upper limit.
 - `Navigate` walks edges through the `(scope, version, src)` index for at most `max_hops` hops, returning an empty result before walking when `max_hops` exceeds `Capabilities.hcap`, and loading only visible unit endpoints.
@@ -336,7 +336,7 @@ These constraints apply to storage and access paths, not only to tuning:
 | Condition | Result |
 |---|---|
 | Missing, unauthorized, or redacted artifact read | `NotFound` (uniform; no distinction) |
-| Invalid manifest, invalid enum, duplicate unit/role, stale version, bad ceiling | `invalid` publish result; state unchanged |
+| Invalid manifest, invalid enum, duplicate unit/view, stale version, bad ceiling | `invalid` publish result; state unchanged |
 | Stale base or version mismatch | `conflict`; state unchanged |
 | Missing `write` permission or no effective approval, including self-approval | `denied`; state unchanged |
 | Idempotent replay with same hash | original version returned |

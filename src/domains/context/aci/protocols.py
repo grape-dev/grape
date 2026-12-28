@@ -20,7 +20,7 @@ from .models import (
     ScopeInfo,
     StagedContent,
     VerifyReport,
-    ViewRole,
+    View,
     Visibility,
     WriteOp,
 )
@@ -31,7 +31,7 @@ class ContextConsumer(Protocol):
 
     def resolve(self, envelope: Envelope) -> ScopeInfo | None: ...
 
-    def read(self, envelope: Envelope, version: int, unit_key: str, role: str) -> Artifact | None: ...
+    def read(self, envelope: Envelope, version: int, unit_key: str, view: str) -> Artifact | None: ...
 
     def search(self, envelope: Envelope, version: int, query: str, limit: int = 32) -> list[Artifact]: ...
 
@@ -45,14 +45,14 @@ class ContextConsumer(Protocol):
         max_hops: int,
     ) -> list[NavigatedUnit]: ...
 
-    def cite(self, envelope: Envelope, version: int, unit_key: str, role: str) -> list[CitedClaim] | None: ...
+    def cite(self, envelope: Envelope, version: int, unit_key: str, view: str) -> list[CitedClaim] | None: ...
 
     def materialize(
         self,
         envelope: Envelope,
         version: int,
         unit_key: str,
-        role: str,
+        view: str,
         content_hash: str,
     ) -> bytes | None: ...
 
@@ -175,7 +175,7 @@ class ContextKind(Protocol):
 
     def resolve_plan(
         self,
-        staged: dict[tuple[str, ViewRole], str],
+        staged: dict[tuple[str, View], str],
         plan: ProductionPlan,
     ) -> ProductionContribution: ...
 

@@ -22,7 +22,7 @@
 
 > scope：dual
 
-| 出参 | `{api_version, supported_versions, hcap, roles, visibilities, max_budget, max_search_limit}` |
+| 出参 | `{api_version, supported_versions, hcap, views, visibilities, max_budget, max_search_limit}` |
 | 返回 | 200 |
 
 ## POST /api/context/resolve — 解析当前发布版本（operation_id=context_resolve）
@@ -49,16 +49,16 @@
 
 > scope：dual
 
-| 入参 | 查询参数：`scope`、`unit_key`、`role`（`index`/`summary`/`overview`/`source`/`evidence`/`aggregate`）、`version?`、`purpose?`、`clearance?` |
-| 出参 | `{version, artifact, content}`；`artifact` 含 `{unit_key, role, visibility, status, content_hash}`；文档内容为文本，非 UTF-8 时按 base64 |
+| 入参 | 查询参数：`scope`、`unit_key`、`view`（`index`/`summary`/`overview`/`source`/`evidence`/`aggregate`）、`version?`、`purpose?`、`clearance?` |
+| 出参 | `{version, artifact, content}`；`artifact` 含 `{unit_key, view, visibility, status, content_hash}`；文档内容为文本，非 UTF-8 时按 base64 |
 | 返回 | 200；404 `CONTEXT_NOT_FOUND` |
 
 ## GET /api/context/search — 搜索可读制品（operation_id=context_search）
 
 > scope：dual
 
-| 入参 | 查询参数：`scope`、`version?`、`q`、`limit`（默认 20，须 ≥ 0；0 返回空）、`purpose?`、`clearance?` |
-| 出参 | `{version, items: [artifact, ...]}`；无版本时 `{version: null, items: []}` |
+| 入参 | 查询参数：`scope`、`version?`、`q`（省略时列出全部可读 artifact，受 `limit` 与 `max_search_limit` 限制；按 `unit_key` 前缀与内容词匹配，`q=<unit_key>` 返回该 unit 的所有 view）、`limit`（默认 20，须 ≥ 0；0 返回空）、`purpose?`、`clearance?` |
+| 出参 | `{version, items: [artifact, ...]}`，item 含 `{unit_key, view, visibility, status, content_hash}`；按 `unit_key`、`view` 排序；无版本时 `{version: null, items: []}` |
 | 返回 | 200；422（`limit` 为负） |
 
 ## GET /api/context/assemble — 按预算聚合可读制品（operation_id=context_assemble）
@@ -66,7 +66,7 @@
 > scope：dual
 
 | 入参 | 查询参数：`scope`、`version?`、`budget`（默认 8，须 ≥ 0；0 返回空）、`purpose?`、`clearance?` |
-| 出参 | `{version, items: [artifact, ...]}`；按搜索顺序取至多 `budget` 条，不做排序或合成 |
+| 出参 | `{version, items: [artifact, ...]}`，item 含 `{unit_key, view, visibility, status, content_hash}`；按搜索顺序取至多 `budget` 条，不做排序或合成 |
 | 返回 | 200；422（`budget` 为负） |
 
 ## GET /api/context/navigate — 沿显式边遍历（operation_id=context_navigate）
@@ -81,15 +81,15 @@
 
 > scope：dual
 
-| 入参 | 查询参数：`scope`、`unit_key`、`role`、`version?`、`purpose?`、`clearance?` |
+| 入参 | 查询参数：`scope`、`unit_key`、`view`、`version?`、`purpose?`、`clearance?` |
 | 出参 | `{version, items: [{claim: {id, state, evidence}, citations: [{id, source_ref, source_hash, verified}]}]}` |
-| 返回 | 200；404 `CONTEXT_NOT_FOUND`（未知 unit/role 或不可读）；可读但无 claim 时返回 200 且 `items=[]` |
+| 返回 | 200；404 `CONTEXT_NOT_FOUND`（未知 unit/view 或不可读）；可读但无 claim 时返回 200 且 `items=[]` |
 
 ## GET /api/context/materialize — 物化制品字节（operation_id=context_materialize）
 
 > scope：dual
 
-| 入参 | 查询参数：`scope`、`unit_key`、`role`、`content_hash`、`version?`、`purpose?`、`clearance?` |
+| 入参 | 查询参数：`scope`、`unit_key`、`view`、`content_hash`、`version?`、`purpose?`、`clearance?` |
 | 出参 | 二进制正文（`application/octet-stream`），校验哈希与脱敏集 |
 | 返回 | 200；404 `CONTEXT_NOT_FOUND` |
 
@@ -222,7 +222,7 @@
 > scope：dual；需要 `repo.context.review`，非审阅者返回空列表。
 
 | 入参 | 查询参数：`scope`、`limit`（默认 100，最大 500）、`purpose?`、`clearance?` |
-| 出参 | `{items: [{actor, operation, scope, purpose, version, outcome, unit_key, role, query, result_count, content_hash}]}`；`operation` 为 resolve/read/search/assemble/navigate/cite/materialize/changes，`outcome` 为 found/empty/not_found |
+| 出参 | `{items: [{actor, operation, scope, purpose, version, outcome, unit_key, view, query, result_count, content_hash}]}`；`operation` 为 resolve/read/search/assemble/navigate/cite/materialize/changes，`outcome` 为 found/empty/not_found |
 | 返回 | 200 |
 
 > 每次 ACI-C 读操作追加一条访问记录（只追加），用于后续优化热点单元、未见单元、拒绝分布与版本钉住情况。
