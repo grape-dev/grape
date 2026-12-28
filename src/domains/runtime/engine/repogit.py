@@ -11,6 +11,7 @@ from src.kernel.git_limits import (
     resolve_clone_timeout,
     resolve_watchdog_margin,
 )
+from src.kernel.keyed_lock import KeyedLockRegistry
 from src.kernel.baseline_naming import (
     expected_baseline_source,
     is_local_baseline_sentinel,
@@ -2023,18 +2024,13 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
                                token=token, tip_info=tip_info,
                                baseline_source=baseline_source)
 
-_lock_guard = threading.Lock()
+_repo_locks = KeyedLockRegistry()
 
-_repo_locks = {}
-
-def _lock_for(repo_key: str) -> threading.Lock:
-    with _lock_guard:
-        if repo_key not in _repo_locks:
-            _repo_locks[repo_key] = threading.Lock()
-        return _repo_locks[repo_key]
+def _lock_for(repo_key: str):
+    return _repo_locks.handle(repo_key)
 
 
-def _repo_lock(base: str) -> threading.Lock:
+def _repo_lock(base: str):
     return _lock_for(os.path.realpath(base))
 
 class _RepoLockStateChanged(RuntimeError):
@@ -2044,11 +2040,19 @@ class _RepoLockStateChanged(RuntimeError):
 @contextlib.contextmanager
 def _repo_lock_released(base: str):
     lock = _repo_lock(base)
-    lock.release()
-    try:
-        yield
-    finally:
-        lock.acquire()
+    release_for_reacquire = getattr(lock, "_release_for_reacquire", None)
+    if callable(release_for_reacquire):
+        release_for_reacquire()
+        try:
+            yield
+        finally:
+            lock._acquire_for_reacquire()
+    else:
+        lock.release()
+        try:
+            yield
+        finally:
+            lock.acquire()
 
 
 def _repo_lock_released_retry(base: str, operation, revalidate):

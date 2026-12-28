@@ -14,6 +14,7 @@ from src.domains.runtime.pr_subscription_summary import (
     mark_pr_subscription_dirty,
     mark_pr_subscription_dirty_by_seq,
 )
+from src.kernel.keyed_lock import KeyedAsyncLockRegistry
 from src.kernel.lock_instrument import task_lock, lock_owner, event_lock
 from src.kernel.config import log
 from src.kernel.runtime_swallow_metrics import record_swallowed as _record_swallowed
@@ -102,15 +103,11 @@ def _events_columns(c) -> set:
     return cols
 
 
-_repo_locks = {}
-_repo_locks_lock = threading.Lock()
+_repo_locks = KeyedAsyncLockRegistry()
 
 
 def acquire_repo_lock(repo_key: str) -> asyncio.Lock:
-    with _repo_locks_lock:
-        if repo_key not in _repo_locks:
-            _repo_locks[repo_key] = asyncio.Lock()
-        return _repo_locks[repo_key]
+    return _repo_locks.lock_for(repo_key)
 
 
 def _extract_issue_id_from_text(text: str) -> str:

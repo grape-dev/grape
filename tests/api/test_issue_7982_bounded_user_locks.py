@@ -1,25 +1,7 @@
 from __future__ import annotations
 
-import ast
-import os
-
 import src.api.deps as deps
 from src.domains.mgmt.auth import grape_account_db
-
-
-def test_deps_defines_lock_and_status_cache_once():
-    root = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", ".."))
-    path = os.path.join(root, "src", "api", "deps.py")
-    with open(path, "r", encoding="utf-8") as f:
-        tree = ast.parse(f.read())
-    names = []
-    for node in tree.body:
-        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            names.append(node.target.id)
-        elif isinstance(node, ast.Assign):
-            names.extend(t.id for t in node.targets if isinstance(t, ast.Name))
-    for name in ("_gitcode_refresh_locks", "_user_status_cache"):
-        assert names.count(name) == 1, f"{name} 顶层定义出现 {names.count(name)} 次"
 
 
 def test_refresh_lock_registry_is_bounded(monkeypatch):

@@ -37,6 +37,7 @@ from src.domains.mgmt.user.org_db import (
     update_org_provision_fields,
 )
 from src.kernel.config import log
+from src.kernel.keyed_lock import KeyedRLockRegistry
 from src.kernel.lock import acquire_lock, release_lock, renew_lock
 from src.kernel.repo_key import from_repo_key, to_repo_key
 
@@ -53,8 +54,7 @@ def _inventory_sync_delay_seconds() -> float:
     return max(0.0, min(value, 60.0))
 
 
-_ORG_LOCKS: dict[str, threading.RLock] = {}
-_ORG_LOCKS_GUARD = threading.Lock()
+_ORG_LOCKS = KeyedRLockRegistry()
 _ORG_LEASE_TTL = 600
 
 
@@ -62,13 +62,8 @@ class _LeaseLost(RuntimeError):
     pass
 
 
-def _org_lock(org_id: str) -> threading.RLock:
-    with _ORG_LOCKS_GUARD:
-        lock = _ORG_LOCKS.get(org_id)
-        if lock is None:
-            lock = threading.RLock()
-            _ORG_LOCKS[org_id] = lock
-        return lock
+def _org_lock(org_id: str):
+    return _ORG_LOCKS.handle(str(org_id))
 
 
 def _org_lease_key(org_id: str) -> str:
