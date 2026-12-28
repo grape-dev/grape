@@ -16,7 +16,7 @@ def stamped_db(monkeypatch):
     conn.execute(
         "CREATE TABLE user_feedback ("
         "id INTEGER PRIMARY KEY, repo_key TEXT, title TEXT, issue_url TEXT, "
-        "is_deleted INTEGER NOT NULL DEFAULT 0)")
+        "is_deleted INTEGER NOT NULL DEFAULT 0, created_at TEXT)")
     conn.execute(
         "INSERT INTO user_feedback (repo_key, title, issue_url) "
         "VALUES ('gitcode:grape-dev/grape', 't', '')")
@@ -62,6 +62,9 @@ def test_post_check_fails_before_and_passes_after_migration(stamped_db):
     ds._run_migrations_with_conn(stamped_db, registry=[mig])
     mig.post_check(stamped_db)
     assert set(COLUMNS) <= _columns(stamped_db)
+    assert stamped_db.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' "
+        "AND name='idx_user_feedback_voice_origin_created'").fetchone()[0] == 1
 
 
 def test_stamped_db_gets_columns_and_is_stamped(stamped_db):
@@ -83,3 +86,6 @@ def test_second_run_is_idempotent(stamped_db):
         "SELECT COUNT(*) FROM grape_t_schema_migrations WHERE version=?",
         (MIG_VERSION,)).fetchone()[0] == 1
     assert set(COLUMNS) <= _columns(stamped_db)
+    assert stamped_db.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' "
+        "AND name='idx_user_feedback_voice_origin_created'").fetchone()[0] == 1

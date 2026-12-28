@@ -2845,7 +2845,7 @@ _ANY_QUERIES: dict[str, str] = {
     
     
     "feedback_voice_purge": (
-        "DELETE FROM user_feedback WHERE LOWER(COALESCE(origin,'')) IN "
+        "DELETE FROM user_feedback WHERE origin IN "
         f"{_FEEDBACK_VOICE_ORIGIN_SQL} AND created_at < ?"),
     "feedback_mark_converted": (
         "UPDATE user_feedback SET issue_url=?, issue_number=?, converted_at=?, "
