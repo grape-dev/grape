@@ -34,8 +34,7 @@ LOCALES = SHELL / "locales"
 # (index 289 / admin 20261224-15 / register,forgot 242), fingerprint recomputed.
 # 2026-12-28（同步 dev 77d25e0f51）：dev 侧 permissions/dashboard/app 词条并入，语言包指纹变化，
 # 四页 cacheVer 再抬一档（index 296→297 / admin 20261226-2→20261228-1 / register,forgot 248→249），重算指纹。
-# 2026-12-28（同步 dev 7d717a1bf3）：dev 侧统一角色/节点显示名相关词条（agents/pipeline 语言包）并入，语言包指纹变化，四页 cacheVer 再抬一档（index 302→303 / admin 20261228-4→20261228-5 / register,forgot 255→256），重算指纹。
-LOCALE_FINGERPRINT = '838d0432e153c230'
+LOCALE_FINGERPRINT = '1f0f1a78e51ef636'
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
@@ -91,7 +90,7 @@ LOCALE_FINGERPRINT = '838d0432e153c230'
 # 2026-12-25（#4547）：llm-broker 新增词条，index 286→287 / register,forgot 239→240
 # （admin 已在同 PR 抬至 20261224-13），指纹不变。
 CACHE_VER = {
-    'index.html': ('303', '53'),
+'index.html': ('303', '53'),
     'admin.html': ('20261228-5', '20261114-23'),
     'register.html': ('256', '45'),
     'forgot.html': ('256', '45'),

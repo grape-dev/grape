@@ -38,8 +38,10 @@ grape git-repo contents --owner {owner} --repo {repo} --path {file} --ref {new_h
 | 口径 | 子命令 |
 |------|--------|
 | `--owner` + `--repo`（`detail` / `pipeline` / `events` 另需 `--number`） | `issues list` · `issues detail` · `issues create` · `issues pipeline` · `issues events` |
-| **仅 `--issue_id`**（平台内部 id，不是 Issue 编号） | `issues status get` · `issues pending-review` · `issues review-pass` · `issues review-reject` · `issues awaiting-input` · `issues list attachments` |
+| **仅 `--issue_id`**（平台内部 id，不是 Issue 编号） | `issues status get` · `issues pending-review` · `issues review-pass` · `issues review-reject` · `issues awaiting-input` · `issues qa-conclusion` · `issues list attachments` |
 | **仅 `--repo_key`**（仓库键，无 owner/repo） | `issues mine` |
+
+- **`issues qa-conclusion`**：仅收 `--issue_id`，body 字段 `verdict`（`pass`/`fail`/`clear`）/`pr_number`（整数，无 PR 传 0）/`reason`；A2A handoff 前须先登记（未登记 handoff 报 `qa_verdict_inconclusive`），示例见 `grape-cli-reference.md`。
 
 - **判据**：报 `No such option '--owner'` → 该子命令属口径②，改传 `--issue_id`（补 `--repo` 无用、不要重试）。
 - **取内部 id**：优先用注入的 `$GRAPE_ISSUE_ID`；未注入时才 `grape issues detail --owner {owner} --repo {repo} --number {number} --json-out`，返回字段是 **`issue_id`**（不是 `id`），`| jq -r '.issue_id'` 取值。
@@ -51,7 +53,7 @@ grape git-repo contents --owner {owner} --repo {repo} --path {file} --ref {new_h
 
 > **状态：登记（target contract），不是当前实列。** 本段登记 Issue #5043 的 A/B/C 目标契约与上游边界口径，作为上游 `grape-cli` 的承接输入。
 > **上游未落地前不要按本段拼命令**：读侧仍按上文「常用命令」的实列口径执行，本段参数/子命令一律视为**尚未提供**。
-> 落地判据：CLI 版本 > 0.3.4，且 `grape <组> <动词> --help` 的 Options 中实列下列参数/子命令（契约版本以平台发布记录为准，本仓无版本锚点）。
+> 落地判据：CLI 版本 > 0.3.4，且 `grape {组} {动词} --help` 的 Options 中实列下列参数/子命令（契约版本以平台发布记录为准，本仓无版本锚点）。
 
 ### A/B/C 目标契约
 
@@ -86,7 +88,7 @@ grape git-repo contents --owner {owner} --repo {repo} --path {file} --ref {new_h
 |--------|--------------------|-----------|---------------------|
 | 1 检索与路径过滤 | `No such option '--path'. Did you mean '--depth'?`；`No such command 'search'`；`HTTP 400: 该平台（gitcode）暂不支持递归树` | `git-repo tree` 仅 `--depth single`；`contents` 只能逐层列举；无全仓内容检索 | `grape git-repo tree --owner {owner} --repo {repo} --depth single --json-out` 定层 → `grape git-repo contents --owner {owner} --repo {repo} --path {dir} --ref {sha} --json-out` 逐层列举 → `grape git-repo contents --owner {owner} --repo {repo} --path {file} --raw` 读单文件；落点以 `--ref {sha}` 锚定；本地已物化仓可用 grep。tree/contents 细则只加指针，见 #12386 |
 | 2 分支比对 | `No such command 'diff'`；`No such command 'compare'` | `pulls` 仅 comments/create/files/get/issues/list/merge/update，无 diff/patch/compare；无 ahead/behind | `grape git-repo commits --owner {owner} --repo {repo} --sha {head} --per_page 100 --json-out` 与 `--sha {base}` 两列表做集合差（列表顺序非父序，仅判领先/落后集合）→ `grape git-repo pulls files --owner {owner} --repo {repo} --number {pr} --json-out` 取变更文件集/计数；祖先关系无法机械判定时标 `unobserved(no-compare)`，不臆断 |
-| 3 参数位 | `No such option '--timeout'`；`cannot read --json file '...'`；`HTTP 422 ... string_pattern_mismatch`（`--status open`） | `--timeout` 仅根级；`--json` 已支持 `@file` / `--json-file`；`issues list --status` 只收生命周期枚举 | 超时用根级 `grape --timeout {N} <子命令> ...`；长 body 用 `grape git-repo issues update --json-file {path}`（缺文件报 `cannot read --json file`）；`issues list --status` 取 `active`/`processing`/`awaiting_input`/`pending_review`/`completed`/`cancelled`/`failed` 或留空；`git-repo issues list --state open|closed|all` 属另一套，勿混用 |
+| 3 参数位 | `No such option '--timeout'`；`cannot read --json file '...'`；`HTTP 422 ... string_pattern_mismatch`（`--status open`） | `--timeout` 仅根级；`--json` 已支持 `@file` / `--json-file`；`issues list --status` 只收生命周期枚举 | 超时用根级 `grape --timeout {N} {子命令} ...`；长 body 用 `grape git-repo issues update --json-file {path}`（缺文件报 `cannot read --json file`）；`issues list --status` 取 `active`/`processing`/`awaiting_input`/`pending_review`/`completed`/`cancelled`/`failed` 或留空；`git-repo issues list --state open|closed|all` 属另一套，勿混用 |
 | 4 组命令裸调用与输出形态 | 裸调用 `grape git-repo pulls` → rc=2 且输出 `Usage:` 帮助文本；`No such option '--per_page'`（labels list） | 裸调用 exit 2、help 落 stdout/stderr；`labels list` 无分页；`--json-out` 遇正文裸控制字符时可能非法 JSON | 必须显式到动词（`grape git-repo pulls list` / `grape git-repo labels list`）；禁止裸调用重定向落盘当 JSON；`labels list` 一次全量；解析 `--json-out` 用 `json.loads(..., strict=False)` 兜底裸控制字符（#9310），不判命令失败 |
 | 5 元数据与凭据 | `No such command 'tags'`；`No such command 'releases'. Did you mean: milestones?`；`No such command 'credentials'` | 无 tags/releases/credentials；发布状态只能读包内版本文件；凭据异常看 401 | 发布状态：`grape git-repo commits --per_page 20 --json-out` + `grape git-repo contents --path CHANGES.md --raw` + 包内 `__version__`；里程碑用 `grape git-repo milestones --state all --json-out`；凭据按 `HTTP 401` / `grape tasks current --json-out` 判定，不查 credentials |
 | 6 标签数组（同族新增） | `HTTP 422 ... 'labels' must be an array of strings`（传 `"a,b"`） | `--help` 仍写 `labels` 为 string，但 0.3.4 服务端要求 JSON 数组 | `grape git-repo issues update --owner {owner} --repo {repo} --number {n} --json '{"labels":["a","b"]}'`（只传数组）；先 `git-repo issues get` 回填 body 防覆盖；标签不存在/无权限按 400/403 降级说明 |
@@ -100,9 +102,9 @@ grape git-repo contents --owner {owner} --repo {repo} --path {file} --ref {new_h
 | `No such option '--event_id'` | 参数名写错（`events detail` 仅接受 `--seq`，事件台账主键口径） | 改用 `grape events detail --seq {seq}`；参数名错误不代表事件不存在，勿据此误判 404/不可复核 |
 | `HTTP 404: 事件未找到`（`events detail --seq`） | seq 不在本后端台账（写错或属其他后端实例）；可读性随会话漂移，**非**「不属于本域」的否证 | 用 `grape issues events`（`--owner`/`--repo`/`--number`）取本域 seq 复核；不得判「不属于本域 / 对方读数错误」（见 `qa-runbook-analysis.md` Step A4） |
 | `HTTP 403: 会话 token 无权访问该仓库事件`（`issues events`） | 跨仓权限边界（目标仓不在本会话可见域） | 说明需权限；不判「事件不存在」，不换 token 不绕行 |
-| `No such command 'X'. Did you mean: A, B?` | 命令名写错 | 按建议改；或 `grape commands <关键词>` 查 |
+| `No such command 'X'. Did you mean: A, B?` | 命令名写错 | 按建议改；或 `grape commands {关键词}` 查 |
 | `No such option '--owner'` | 该 `issues` 子命令只收内部 id（口径②：`status get`/`pending-review`/`review-pass`/`review-reject`/`awaiting-input`/`list attachments`） | 改传 `--issue_id`（见「issues 子命令参数口径（三套）」，内部 id 取法同节） |
-| `unknown request field(s): ... allowed for ...` | `--json` 字段不在请求体允许集 | 先走降级链 ①：`tools/contract/grape_cli_contract.json` 的 `body_fields` 对允许集；字段级细节才用守卫内探测 `timeout 20 grape <group> <verb> --help`（`exit 124` / 空输出 = 探测不可用 → 降级链 ③ 照抄本文样例，**禁止原样重试**） |
+| `unknown request field(s): ... allowed for ...` | `--json` 字段不在请求体允许集 | 先走降级链 ①：`tools/contract/grape_cli_contract.json` 的 `body_fields` 对允许集；字段级细节才用守卫内探测 `timeout 20 grape {group} {verb} --help`（`exit 124` / 空输出 = 探测不可用 → 降级链 ③ 照抄本文样例，**禁止原样重试**） |
 | `HTTP 422 ... body Field required` | 该端点请求体必填，命令未带 `--json`（空 body） | 按降级链 ① 契约快照 `body_fields` 的必填项补 `--json` 请求体（样例见 `qa-runbook.md` Step 6c / Step 7）；不是 token/权限问题，勿换凭据重试 |
 | `(path not found; try --path '' to list root)` | `contents` 路径不存在 | 先 `grape git-repo tree` / `--path ""` 看根列表定位 |
 | `pulls comments create` 405 | GitCode v5 API 端点方法级拒绝（open/merged PR 均可触发，非 PR 状态问题，不要归因为「PR 已合并」） | 降级 `grape git-repo issues comments create` 发关联 Issue 评论（body 注明 PR 编号 + 降级原因）；无关联 Issue → 结论写入 tasks complete result_text |
@@ -150,8 +152,8 @@ RUN="$(mktemp -d "$TMP/run.XXXXXX")" || exit 1
 ### 判定命令（照抄；窗口条数写实测量，不写常量）
 
 ```bash
-ANCHOR_ID=<派发内容里的 comment id>
-ANCHOR_TS=<可选：锚点时间戳，无则留空>
+ANCHOR_ID={派发内容里的 comment id}
+ANCHOR_TS={可选：锚点时间戳，无则留空}
 TOTAL=$(grape git-repo issues get --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$ISSUE_NUMBER" --json-out 2>/dev/null | jq -r '.comments | numbers' 2>/dev/null)
 grape git-repo issues comments list --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$ISSUE_NUMBER" --json-out > "$RUN/c.json" 2>/dev/null; LIST_RC=$?
 case "$ANCHOR_ID" in ''|*[!0-9]*) ANCHOR_OK=0 ;; *) ANCHOR_OK=1 ;; esac

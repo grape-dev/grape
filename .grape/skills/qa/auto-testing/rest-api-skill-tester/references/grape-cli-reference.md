@@ -49,29 +49,43 @@ grape git-repo branches   --owner "$OWNER" --repo "$REPO" --per_page 100 --json-
 
 ### 3.3 A2A 交棒（步骤 5/失败路径）
 
+**A2A 前置核验（必做，J3a/J3b）**：
+```bash
+grape scenes detail --scene_id "$GRAPE_SCENE_ID" --repo "$REPO_FULL_NAME" --json-out
+# 读 nodes[]：目标 agent 节点（sre/coding）存在、resolvable=true、scope_check.ok=true 才派发；缺 --repo 会 404
+# 核验失败 → 不派发 A2A，评论说明 + next_step=reply_comment
+```
+
 ```bash
 grape a2a handoff --json '{"agent":"sre","payload":{"repository":"'$REPO_FULL_NAME'","account":"'$ACCOUNT'","issue_number":'$ISSUE_NUMBER',"pr_number":'$PR_NUMBER',"context":"测试通过，已自动合并。Skill：{name}，请发布到 ClawHub/GitHub/GitCode"}}'
 grape a2a handoff --json '{"agent":"coding","payload":{"repository":"'$REPO_FULL_NAME'","account":"'$ACCOUNT'","issue_number":'$ISSUE_NUMBER',"pr_number":'$PR_NUMBER',"context":"测试失败：{原因摘要}。请修复后重新 push"}}'
 ```
+> `$ACCOUNT` 仅作 payload `account` 字段，**不作 `--owner`**（owner 一律用 `$REPO_OWNER`）。
 
 ### 3.4 任务管理
 
 ```bash
-grape tasks current          # 可选，确认当前任务
-grape tasks complete --json '{"result_text":"<处理结论>","actions":[...],"conclusion":"...","artifacts":[...],"next_step":"..."}'
+grape tasks current --json-out   # 可选，确认当前任务
+grape tasks complete --json '{"result_text":"{处理结论}","actions":["..."],"conclusion":"...","artifacts":["..."],"issue_summary":"...","next_step":"a2a_sre"}'
+# actions/conclusion/artifacts/issue_summary 四字段必填非空；next_step ∈ done / reply_comment / a2a_{agent} / cross_scene_handoff
 # 收尾协议：业务动作完成后先调 tasks complete，再输出 JSON 块（见 SKILL 4.8 任务收尾）
 ```
+
+### 3.5 本地 git 透传与事件详情（存在，按需使用）
+
+| 命令 | 说明 |
+|------|------|
+| `grape git {git_args}` | 存在（本地透传）；本技能 worktree 操作用原生 git |
+| `grape events detail --seq {seq} --json-out` | 存在（读取事件详情 payload/日志/结果）|
 
 ## 4. ❌ 不存在的命令（防误用，禁止尝试）
 
 | 命令 | 说明 |
 |------|------|
 | `grape tasks close / mine / start / status / clarify` | tasks 组仅有 complete/current/notify/wait |
-| `grape git xxx`（透传） | git 操作不存在透传，worktree 操作用原生 git |
 | `grape api` | 已移除（0.2.2 起），且平台禁止直连 API |
 | `grape knowledge context/content` | 不存在，知识基线由 prompt 内联注入 |
 | `grape git-repo branches delete` | 不存在（仅 list），分支删除需人工 |
-| `grape events detail --seq` | --seq 平台不注入，勿用 |
 
 ## 5. 退出码 与 安全边界
 

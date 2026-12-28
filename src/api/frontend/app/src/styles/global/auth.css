@@ -1008,3 +1008,18 @@ html[data-theme-mode="light"] .oauth-btn.icon-only svg[data-brand="huawei"] {
   color: transparent !important;
   fill: transparent !important;
 }
+:root[data-theme-mode="dark"] .auth-page {
+  --auth-text-secondary: #a1a1a6;
+  --auth-text-tertiary: #98989d;
+  --auth-error-text: #ff6961;
+}
+:root[data-theme-mode="dark"] .auth-card .subtitle { color: var(--auth-text-secondary); }
+:root[data-theme-mode="dark"] .auth-page .field-input::placeholder { color: #98989d; }
+:root[data-theme-mode="dark"] .auth-page .auth-links .dot { color: #98989d; }
+:root[data-theme-mode="dark"] .auth-page .auth-links a { color: #5cb2ff; }
+:root[data-theme-mode="dark"] .auth-page .auth-links a:hover { color: #7ab8ff; }
+:root[data-theme-mode="dark"] .auth-page .auth-links a:not([href]),
+:root[data-theme-mode="dark"] .auth-page .auth-links a[href="/admin"] { color: #a1a1a6 !important; }
+:root[data-theme-mode="dark"] .auth-page .oauth-unconfigured-hint a,
+:root[data-theme-mode="dark"] .auth-page .oauth-info b { color: #5cb2ff; }
+:root[data-theme-mode="dark"] .lang-switch { color: #a1a1a6; }

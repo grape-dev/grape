@@ -26,11 +26,17 @@ export function uiConfig() {
     ? ui.page_sizes.filter(n => typeof n === 'number' && Number.isFinite(n))
     : []
   const defaultSize = configuredNumber(ui.page_size_default)
+  const templateSizes = Array.isArray(ui.template_page_sizes)
+    ? ui.template_page_sizes.filter(n => typeof n === 'number' && Number.isFinite(n))
+    : []
+  const templateDefaultSize = configuredNumber(ui.template_page_size_default)
   return {
     hoverCloseDelayMs: configuredNumber(ui.hover_close_delay_ms),
     dragThresholdPx: configuredNumber(ui.drag_threshold_px),
     pageSizeDefault: sizes.length ? defaultSize : null,
     pageSizes: sizes,
+    templatePageSizeDefault: templateSizes.length ? templateDefaultSize : null,
+    templatePageSizes: templateSizes,
   }
 }
 // PR #4659 B2：Loop「AI 快速编辑」的轮询节奏由服务端 window.__FEATURES__.scene_ai 下发。

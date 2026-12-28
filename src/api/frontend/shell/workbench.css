@@ -60,10 +60,10 @@ body[style*="padding-top: 44px"] { --wb-banner: 44px; }
 }
 #tb .bc, #tbUserBtn { display: none !important; }
 .wb-toolbar-left { display: flex; align-items: center; gap: 9px; flex: none; }
-.wb-brand { display: flex; align-items: center; gap: 9px; text-decoration: none; color: var(--wb-ink); }
-.wb-brand-logo { display: block; width: 32px; height: 32px; flex: none; border-radius: 8px; object-fit: contain; }
-.wb-brand b { font-size: 24px; font-weight: 700; letter-spacing: -.4px; line-height: 1.1; }
-.wb-brand > span { font-size: 10px; font-weight: 600; letter-spacing: 1.5px; color: var(--wb-muted); }
+.wb-brand { display: flex; align-items: center; gap: 8px; text-decoration: none; color: var(--wb-ink); }
+.wb-brand-logo { display: block; width: 24px; height: 24px; flex: none; border-radius: 6px; object-fit: contain; }
+.wb-brand b { flex: none; font-size: 19px; font-weight: 700; letter-spacing: -.2px; line-height: normal; white-space: nowrap; }
+.wb-brand > span { flex: 0 1 auto; min-width: 0; margin-top: 1px; overflow: hidden; color: var(--wb-subtle); font-size: 12px; font-weight: 600; letter-spacing: 1.2px; text-transform: uppercase; text-overflow: ellipsis; white-space: nowrap; }
 #tb .sb-toggle {
   width: 30px;
   height: 30px;
@@ -381,6 +381,15 @@ body[style*="padding-top: 44px"] { --wb-banner: 44px; }
   stroke-linejoin: round;
 }
 .wb-discover { position: relative; }
+.wb-discover:has(.wb-discover-panel:not([hidden]))::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 100%;
+  z-index: 1001;
+  width: 8px;
+  height: 100vh;
+}
 .wb-discover-panel {
   position: absolute;
   z-index: 1002;

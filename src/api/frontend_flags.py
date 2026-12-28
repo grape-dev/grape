@@ -10,10 +10,13 @@ env：
 - ``GRAPE_FEATURE_PLUGINS``：默认 ``1``（开启）。仅 ``0/false/no/off`` 视为关闭。
 - ``GRAPE_FE_SIDEBAR_FILL_FIRST_DELAY_MS`` / ``_INTERVAL_MS`` / ``_MAX_TRIES``：
   侧边栏仓库下拉首屏兜底填充的节奏（Issue #4962），默认 900 / 1200 / 4。
-- ``GRAPE_FE_UI_HOVER_CLOSE_DELAY_MS`` / ``GRAPE_FE_UI_DRAG_THRESHOLD_PX`` /
-  ``GRAPE_FE_PAGE_SIZE_DEFAULT`` / ``GRAPE_FE_PAGE_SIZES``：
-  前端交互阈值与分页档位（B2 待定数值）；未配置或非法时下发
+- ``GRAPE_FE_UI_HOVER_CLOSE_DELAY_MS`` / ``GRAPE_FE_UI_DRAG_THRESHOLD_PX``：
+  前端交互阈值（B2 待定数值）；未配置或非法时下发
   ``<undecided: ...>`` 占位，不写入具体默认值。
+- ``GRAPE_FE_PAGE_SIZE_DEFAULT`` / ``GRAPE_FE_PAGE_SIZES``：
+  列表分页默认档位，已明确产品要求为默认 12、选项 12/24/48；env 仍可覆盖。
+- ``GRAPE_FE_TEMPLATE_PAGE_SIZE_DEFAULT`` / ``GRAPE_FE_TEMPLATE_PAGE_SIZES``：
+  模板页分页默认档位，与需求表格一致默认 10、选项 10/20/50/100；env 仍可覆盖。
 - ``GRAPE_FE_SCENE_AI_POLL_INTERVAL_MS`` / ``GRAPE_FE_SCENE_AI_POLL_MAX_MS``：
   Loop「AI 快速编辑」的轮询节奏（PR #4659 B2）；未配置时下发占位，前端把该能力
   置为不可用，而不是按代码里的默认节奏硬跑未测量值。
@@ -92,8 +95,6 @@ def sidebar_fill_config() -> dict:
 # docs/10-design/grape-context/pending-values.md。
 _UI_UNDECIDED_HOVER = "<undecided: 需要交互可用性测试/明确产品要求>"
 _UI_UNDECIDED_DRAG = "<undecided: 需要交互可用性测试/明确产品要求>"
-_UI_UNDECIDED_PAGE_DEFAULT = "<undecided: 需要列表页性能与可用性测试/明确产品要求>"
-_UI_UNDECIDED_PAGE_SIZES = "<undecided: 需要列表页性能与可用性测试/明确产品要求>"
 
 # ---- PR #4659 B2：Loop「AI 快速编辑」的轮询节奏 ----
 # 这两项原先写死在前端（1200ms / 90000ms），没有实测也没有带编号的产品要求支撑，
@@ -120,9 +121,15 @@ def scene_ai_config() -> dict:
 _UI_INT_ENV = (
     ("hover_close_delay_ms", "GRAPE_FE_UI_HOVER_CLOSE_DELAY_MS", _UI_UNDECIDED_HOVER),
     ("drag_threshold_px", "GRAPE_FE_UI_DRAG_THRESHOLD_PX", _UI_UNDECIDED_DRAG),
-    ("page_size_default", "GRAPE_FE_PAGE_SIZE_DEFAULT", _UI_UNDECIDED_PAGE_DEFAULT),
 )
+_PAGE_SIZE_DEFAULT_ENV = "GRAPE_FE_PAGE_SIZE_DEFAULT"
 _PAGE_SIZES_ENV = "GRAPE_FE_PAGE_SIZES"
+_DEFAULT_PAGE_SIZE = 12
+_DEFAULT_PAGE_SIZES = (12, 24, 48)
+_TEMPLATE_PAGE_SIZE_DEFAULT_ENV = "GRAPE_FE_TEMPLATE_PAGE_SIZE_DEFAULT"
+_TEMPLATE_PAGE_SIZES_ENV = "GRAPE_FE_TEMPLATE_PAGE_SIZES"
+_DEFAULT_TEMPLATE_PAGE_SIZE = 10
+_DEFAULT_TEMPLATE_PAGE_SIZES = (10, 20, 50, 100)
 
 _NON_NEGATIVE_INT_RE = re.compile(r"\d+")
 _POSITIVE_INT_RE = re.compile(r"\d*[1-9]\d*")
@@ -142,32 +149,48 @@ def _env_positive_int(env_name: str) -> int | None:
     return int(raw)
 
 
-def page_sizes_config() -> list[int] | str:
-    raw = str(os.environ.get(_PAGE_SIZES_ENV, "")).strip()
+def _parse_page_sizes(env_name: str, defaults: tuple[int, ...]) -> list[int]:
+    raw = str(os.environ.get(env_name, "")).strip()
     if not raw:
-        return _UI_UNDECIDED_PAGE_SIZES
+        return list(defaults)
     out: list[int] = []
     for part in raw.split(","):
         token = part.strip()
         if not token or not _POSITIVE_INT_RE.fullmatch(token):
-            return _UI_UNDECIDED_PAGE_SIZES
+            return list(defaults)
         value = int(token)
         if value not in out:
             out.append(value)
-    return out if out else _UI_UNDECIDED_PAGE_SIZES
+    return out if out else list(defaults)
+
+
+def page_sizes_config() -> list[int]:
+    return _parse_page_sizes(_PAGE_SIZES_ENV, _DEFAULT_PAGE_SIZES)
+
+
+def template_page_sizes_config() -> list[int]:
+    return _parse_page_sizes(_TEMPLATE_PAGE_SIZES_ENV, _DEFAULT_TEMPLATE_PAGE_SIZES)
 
 
 def ui_config() -> dict:
     out: dict = {}
     for key, env_name, placeholder in _UI_INT_ENV:
-        value = (_env_positive_int(env_name)
-                 if key == "page_size_default" else _env_non_negative_int(env_name))
+        value = _env_non_negative_int(env_name)
         out[key] = value if value is not None else placeholder
+    page_default = _env_positive_int(_PAGE_SIZE_DEFAULT_ENV)
+    out["page_size_default"] = page_default if page_default is not None else _DEFAULT_PAGE_SIZE
     sizes = page_sizes_config()
     out["page_sizes"] = sizes
-    if isinstance(sizes, list) and isinstance(out["page_size_default"], int):
-        if out["page_size_default"] not in sizes:
-            out["page_sizes"] = sorted(sizes + [out["page_size_default"]])
+    if out["page_size_default"] not in sizes:
+        out["page_sizes"] = sorted(sizes + [out["page_size_default"]])
+    template_default = _env_positive_int(_TEMPLATE_PAGE_SIZE_DEFAULT_ENV)
+    out["template_page_size_default"] = (
+        template_default if template_default is not None else _DEFAULT_TEMPLATE_PAGE_SIZE
+    )
+    template_sizes = template_page_sizes_config()
+    out["template_page_sizes"] = template_sizes
+    if out["template_page_size_default"] not in template_sizes:
+        out["template_page_sizes"] = sorted(template_sizes + [out["template_page_size_default"]])
     return out
 
 
