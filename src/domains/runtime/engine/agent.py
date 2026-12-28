@@ -6987,6 +6987,7 @@ def main():
     from src.domains.runtime.engine.client import RuntimeClient
 
     async def _amain():
+        nonlocal max_concurrent
         client = RuntimeClient(server, token)
 
         try:
