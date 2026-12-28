@@ -94,6 +94,8 @@
   --project-card-meta-fg: #86868b;
   --project-card-star: #d6d6dc;
   --project-card-star-on: #ff9f0a;
+  --project-card-pin: #8b929e;
+  --project-card-pin-on: #8145b5;
   --project-card-action: #1d1d1f;
   --project-card-action-hover: #0071e3;
   --project-card-status-hosted-bg: #e6f6ec;
@@ -200,6 +202,8 @@
   --project-card-meta-fg: #86868b;
   --project-card-star: #d6d6dc;
   --project-card-star-on: #ff9f0a;
+  --project-card-pin: #8b929e;
+  --project-card-pin-on: #8145b5;
   --project-card-action: #1d1d1f;
   --project-card-action-hover: #0071e3;
   --project-card-status-hosted-bg: #e6f6ec;

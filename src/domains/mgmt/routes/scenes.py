@@ -1563,7 +1563,7 @@ def list_scenes_market(user: dict = Depends(get_current_user_or_api_key),
                        scope: str = "", repo: str = "",
                        featured_only: int = 0, limit: int = 0,
                        page: int = Query(default=1, ge=1),
-                       page_size: int = Query(default=20, ge=1),
+                       page_size: int = Query(default=20, ge=1, le=100),
                        cat_l1_id: int = 0, cat_l2_id: int = 0):
     """场景市场列表：支持搜索 + 分类过滤 + 排序 + 精选过滤 + 分页 + scope 过滤。
     limit>0 时不分页（精选场景用），否则按 page/page_size 分页。

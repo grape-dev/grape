@@ -21,9 +21,9 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-'all-views.css': '517',
+'all-views.css': '522',
         'api.js': '47',
-        'app.css': '32',
+        'app.css': '33',
         'app.js': '405',
         'auth.css': '3',
         'auto-recovery.js': '2',
@@ -40,7 +40,7 @@ FROZEN = {
         'pwd-blocklist.js': '3',
         'qrcode.min.js': '1',
         'repo-search.js': '1',
-        'tokens.css': '12',
+        'tokens.css': '13',
         'vue.global.prod.min.js': '1',
         'workbench-navigation.js': '19',
         'workbench-views.css': '185',
@@ -51,18 +51,18 @@ FROZEN = {
         'admin-view.css': '13',
         'ag-ui.css': '1',
         'pwd-blocklist.js': '3',
-        'tokens.css': '12',
+        'tokens.css': '13',
     },
     'register.html': {
         'api.js': '47',
-        'app.css': '32',
+        'app.css': '33',
         'auth.css': '3',
         'auth.js': '8',
         'pwd-blocklist.js': '3',
     },
     'forgot.html': {
         'api.js': '47',
-        'app.css': '32',
+        'app.css': '33',
         'auth.css': '3',
         'auth.js': '8',
         'pwd-blocklist.js': '3',
@@ -165,7 +165,7 @@ def test_register_and_forgot_agree():
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
 # 2026-12-24（rebase 到 dev 880a3605 并集）：dev 侧与 PR 侧各自改了 view 样式（双侧同号 453）→ 并集再抬一档 453→454，重算指纹。
 # 2026-12-28（同步 dev 77d25e0f51 并集）：dev 侧 view 样式改动与 492 档并集，再抬一档 492→493，重算指纹。
-ALL_VIEWS = ('517', 'e1b7e8315deebf91')
+ALL_VIEWS = ('522', '5c85b71d41428ac0')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 

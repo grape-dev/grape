@@ -59,6 +59,9 @@ class TestSceneMarketPaginationValidation:
     def test_page_size_zero_rejected_422(self):
         self._assert_rejected({"page": 1, "page_size": 0})
 
+    def test_page_size_above_cap_rejected_422(self):
+        self._assert_rejected({"page": 1, "page_size": 101})
+
     def test_page_zero_rejected_422(self):
         self._assert_rejected({"page": 0, "page_size": 20})
 

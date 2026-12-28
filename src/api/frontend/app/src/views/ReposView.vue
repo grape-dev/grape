@@ -1812,8 +1812,8 @@ defineExpose({
   padding: 4px 8px 4px 5px;
   border: 0;
   border-radius: 8px;
-  background: #2563eb;
-  color: #fff;
+  background: var(--a);
+  color: var(--on-accent);
   font-size: 14px;
   font-weight: 600;
   line-height: 1.55;
@@ -1821,8 +1821,8 @@ defineExpose({
   transition: background 0.14s;
 }
 :global(#pageContent .lobby-head .rv-head-right .rv-dd > .rv-dd-btn.rv-user-btn:hover) {
-  background: #1d4ed8;
-  color: #fff;
+  background: var(--ah);
+  color: var(--on-accent);
 }
 :global(#pageContent .lobby-head .rv-head-right .rv-dd > .rv-dd-btn.rv-user-btn > svg) {
   width: 9px;
@@ -1833,21 +1833,21 @@ defineExpose({
   stroke-width: 2.6;
   stroke-linecap: round;
   stroke-linejoin: round;
-  color: #fff;
+  color: var(--on-accent);
 }
 .rv-user-btn .lobby-avatar {
   width: 22px;
   height: 22px;
   border-radius: 6px;
-  background: linear-gradient(135deg, #3b82f6, #6366f1);
-  color: #fff;
+  background: linear-gradient(135deg, var(--a), var(--pu));
+  color: var(--on-accent);
   font-size: 14px;
   font-weight: 700;
   line-height: 1;
   box-shadow: none;
 }
 .rv-user-btn .lobby-user-name {
-  color: #fff;
+  color: var(--on-accent);
   font-size: 14px;
   font-weight: 600;
   line-height: inherit;

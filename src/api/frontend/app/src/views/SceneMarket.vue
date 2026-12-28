@@ -59,15 +59,6 @@
               @keyup.enter="doSearch"
             />
             <button class="bt bt-p bt-s" @click="doSearch">{{ tt('query') }}</button>
-            <div class="sm__scope-row">
-              <button
-                v-for="a in scopeAgents"
-                :key="a"
-                class="bt bt-ghost bt-s sm__scope-chip"
-                :class="{ 'is-active': scopeFilter === a }"
-                @click="scopeFilter = (scopeFilter === a ? 'all' : a)"
-              >{{ scopeAgentLabel(a) }}</button>
-            </div>
             <button
               :class="['bt bt-s', sort === 'latest' ? 'bt-tg' : 'bt-o']"
               @click="setSort('latest')"
@@ -139,25 +130,92 @@
               />
             </div>
             <!-- 分页器 -->
-            <div v-if="loopTab === 'personal' && scenes.length" class="sm__pager">
-              <button class="bt bt-o bt-s" :disabled="page <= 1" @click="goPage(page - 1)">
-                ‹
-              </button>
-              <span class="sm__pginfo"
-                >{{ page }} / {{ totalPages }} ({{ total }}{{ tt('items_count_suffix') }})</span
+            <div
+              v-if="pagerVisible"
+              class="tiny-pager tiny-pager__number"
+              role="navigation"
+              :aria-label="pt('nav')"
+            >
+              <div class="tiny-pager__group tiny-pager__pull-left">
+                <div class="tiny-pager__total">
+                  <span>{{ pt('total') }}</span>
+                  <span class="tiny-pager__total-num">{{ total }}</span>
+                </div>
+              </div>
+              <div class="tiny-pager__group tiny-pager__sizes">
+                <select
+                  class="tiny-pager__size-select"
+                  :value="pageSize"
+                  :aria-label="pt('size')"
+                  :title="pt('size')"
+                  @change="onPageSizeChange"
+                >
+                  <option v-for="s in PAGE_SIZES" :key="s" :value="s">{{ s }}</option>
+                </select>
+              </div>
+              <button
+                type="button"
+                class="tiny-pager__btn-prev"
+                :title="pt('prev')"
+                :aria-label="pt('prev')"
+                :disabled="page <= 1"
+                @click="prevPage"
               >
-              <button class="bt bt-o bt-s" :disabled="page >= totalPages" @click="goPage(page + 1)">
-                ›
+                <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                  <path
+                    d="M5.42 7.42c-.31.32-.31.83 0 1.14l4.1 4.1c.23.23.62.23.85 0a.61.61 0 0 0 0-.85L6.56 8l3.81-3.83c.21-.2.23-.53.06-.76-.23-.24-.67-.3-.91-.08l-4.1 4.09Z"
+                  ></path>
+                </svg>
               </button>
-              <select
-                :value="pageSize"
-                class="sm__pgsize"
-                @change="setPageSize($event.target.value)"
+              <div class="tiny-pager__group">
+                <ul class="tiny-pager__pages">
+                  <template v-for="(pn, i) in pageNums" :key="i">
+                    <li v-if="pn === '…'" class="is-ellipsis">…</li>
+                    <li
+                      v-else
+                      role="button"
+                      tabindex="0"
+                      :class="{ 'is-active': pn === page }"
+                      :aria-label="pt('page_label', { page: pn })"
+                      :aria-current="pn === page ? 'page' : undefined"
+                      @click="goToPage(pn)"
+                      @keydown.enter.prevent="goToPage(pn)"
+                    >
+                      {{ pn }}
+                    </li>
+                  </template>
+                </ul>
+              </div>
+              <button
+                type="button"
+                class="tiny-pager__btn-next"
+                :title="pt('next')"
+                :aria-label="pt('next')"
+                :disabled="page >= totalPages"
+                @click="nextPage"
               >
-                <option value="20">20{{ tt('per_page_suffix') }}</option>
-                <option value="50">50{{ tt('per_page_suffix') }}</option>
-                <option value="100">100{{ tt('per_page_suffix') }}</option>
-              </select>
+                <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                  <path
+                    d="M10.56 7.43c.32.31.32.82 0 1.13l-4.1 4.1c-.23.24-.61.24-.85 0a.61.61 0 0 1 0-.85L9.43 8 5.61 4.18a.607.607 0 0 1-.06-.78l.06-.07c.24-.24.62-.24.85 0l4.1 4.1Z"
+                  ></path>
+                </svg>
+              </button>
+              <div class="tiny-pager__group">
+                <div class="tiny-pager__goto">
+                  <span class="tiny-pager__goto-text">{{ pt('goto') }}</span>
+                  <input
+                    v-model="gotoDraft"
+                    type="text"
+                    inputmode="numeric"
+                    :aria-label="pt('goto_page')"
+                    @change="applyGoto"
+                    @keydown.enter.prevent="applyGoto"
+                  />
+                  <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">{{
+                    pt('unit')
+                  }}</span>
+                </div>
+              </div>
             </div>
           </div>
         </section>
@@ -788,7 +846,7 @@
 
 <script setup>
 import { toRole, agentText } from '../lib/roles.js'
-import { ref, reactive, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import SceneCard from './SceneCard.vue'
 import AGButton from '@/components/ui/AGButton.vue'
 import AGBreadcrumb from '@/components/ui/AGBreadcrumb.vue'
@@ -800,7 +858,7 @@ import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import SceneApplyGuideDialog from './SceneApplyGuideDialog.vue'
 import { buildGuide } from './scene-apply-guide'
-import { pluginsEnabled, sceneAiConfig } from '@/lib/features'
+import { pluginsEnabled, sceneAiConfig, uiConfig } from '@/lib/features'
 import { nextSceneName as pickSceneName } from '@/lib/scene-name'
 import { sceneSummary } from '../lib/plainTextSummary.js'
 
@@ -871,8 +929,6 @@ const keyDefaults = {
   sort_latest: '最新',
   sort_hot: '最热',
   no_scenes: '暂无 Loop',
-  items_count_suffix: '条',
-  per_page_suffix: '/页',
   all_categories: '全部',
   apply_scene: '应用',
   experience: '体验',
@@ -961,14 +1017,6 @@ function td2(key) {
 }
 
 // ── Agent 图标+颜色映射（按角色键索引；旧 tag 经 toRole 归一后查询）──
-// 筛选值域保持旧 tag（后端出入参旧值域，M1 红线）；展示文案走角色解析
-const scopeAgents = ['all', 'vod', 'issue', 'coding', 'qa', 'sre']
-const scopeFilter = ref('all')
-function scopeAgentLabel(tag) {
-  const roleKey = toRole(tag)
-  const meta = AGENT_META[roleKey] || {}
-  return agentText(tt, roleKey, 'name') || meta.label || tag
-}
 const AGENT_META = {
   aligner: { icon: '🔍', label: 'Aligner', color: '#B07A8B' },
   planner: { icon: '📋', label: 'Planner', color: '#B8857A' },
@@ -1037,26 +1085,65 @@ const featured = computed(function () {
   for (let i = 0; i < FEAT_WINDOW; i++) out.push(src[(featOffset.value + i) % src.length])
   return out
 })
+const PAGER_FALLBACK = {
+  nav: '分页',
+  total: '总条数：',
+  size: '每页显示条数',
+  prev: '上一页',
+  next: '下一页',
+  page_label: '第 {{page}} 页',
+  goto: '跳至',
+  goto_page: '跳至页码',
+  unit: '页',
+}
+function pt(key, params) {
+  const full = 'tasks.pager.' + key
+  const v = G.I18N && typeof G.I18N.t === 'function' ? G.I18N.t(full, params) : ''
+  if (v && v !== full) return v
+  return String(PAGER_FALLBACK[key] || key).replace(/\{\{(\w+)\}\}/g, function (_, k) {
+    return params && params[k] != null ? params[k] : ''
+  })
+}
 const scenes = ref([])
 const total = ref(0)
 const qDraft = ref('')
 const q = ref('')
 const sort = ref('latest')
+const _UI = uiConfig()
+const PAGE_SIZES = _UI.pageSizes
 const page = ref(1)
-const pageSize = ref(20)
+const pageSize = ref(_UI.pageSizeDefault)
+const gotoDraft = ref('1')
 const listLoading = ref(false)
-const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
+const totalPages = computed(() => {
+  if (!pageSize.value) return 1
+  return Math.max(1, Math.ceil(total.value / pageSize.value))
+})
+const pagerVisible = computed(
+  () => scenes.value.length > 0 && PAGE_SIZES.length > 0 && pageSize.value != null
+)
+const pageNums = computed(() => {
+  const tp = totalPages.value
+  if (tp <= 7) return Array.from({ length: tp }, (_, i) => i + 1)
+  const cur = Math.min(Math.max(1, page.value), tp)
+  const wanted = new Set([1, tp, cur, cur - 1, cur + 1])
+  const sorted = [...wanted].filter((n) => n >= 1 && n <= tp).sort((a, b) => a - b)
+  const out = []
+  sorted.forEach((n, i) => {
+    if (i > 0 && n - sorted[i - 1] > 1) out.push('…')
+    out.push(n)
+  })
+  return out
+})
+watch(page, (p) => {
+  gotoDraft.value = String(p)
+})
 
 const loopTab = ref('market') // market=Loop 市场（精选+官方模板） personal=个人 Loop 仓库
 function loadList() {
   listLoading.value = true
   const isPersonalTab = loopTab.value === 'personal'
-  let qs = '?sort=' + sort.value
-  if (isPersonalTab) {
-    qs += '&page=' + page.value + '&page_size=' + pageSize.value
-  } else {
-    qs += '&limit=100000'
-  }
+  let qs = '?sort=' + sort.value + '&page=' + page.value + '&page_size=' + pageSize.value
   qs += '&scope=' + (isPersonalTab ? 'user' : 'official')
   if (q.value) qs += '&q=' + encodeURIComponent(q.value)
   if (!isPersonalTab && activeL1.value) qs += '&cat_l1_id=' + activeL1.value
@@ -1178,13 +1265,36 @@ function setL2(id) {
   page.value = 1
   loadList()
 }
-function goPage(p) {
-  page.value = Math.min(totalPages.value, Math.max(1, p))
+function changePage(n) {
+  const tp = totalPages.value
+  const target = Math.min(Math.max(1, Number(n) || 1), tp)
+  page.value = target
+  gotoDraft.value = String(target)
   loadList()
 }
-function setPageSize(v) {
-  pageSize.value = parseInt(v, 10)
+function goToPage(n) {
+  changePage(n)
+}
+function prevPage() {
+  if (page.value > 1) changePage(page.value - 1)
+}
+function nextPage() {
+  if (page.value < totalPages.value) changePage(page.value + 1)
+}
+function applyGoto() {
+  const digits = String(gotoDraft.value == null ? '' : gotoDraft.value).replace(/\D/g, '')
+  if (!digits) {
+    gotoDraft.value = String(page.value)
+    return
+  }
+  changePage(parseInt(digits, 10))
+}
+function onPageSizeChange(ev) {
+  const size = Number(ev.target.value)
+  if (!PAGE_SIZES.includes(size) || size === pageSize.value) return
+  pageSize.value = size
   page.value = 1
+  gotoDraft.value = '1'
   loadList()
 }
 
@@ -2221,25 +2331,216 @@ onMounted(function () {
   padding: 20px;
   text-align: center;
 }
-.sm__pager {
+.tiny-pager {
   display: flex;
   align-items: center;
-  justify-content: center;
-  gap: 12px;
-  margin-top: 16px;
+  flex-wrap: wrap;
   padding: 12px 0;
+  font-size: 14px;
+  color: #1d1d1f;
+  row-gap: 8px;
 }
-.sm__pginfo {
-  font-size: 12px;
-  color: var(--t2);
+.tiny-pager__group {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
 }
-.sm__pgsize {
-  padding: 4px 8px;
-  border-radius: 999px;
-  font-size: 11px;
-  background: var(--bg);
-  color: var(--t);
+.tiny-pager__pull-left {
+  margin-right: auto;
+}
+.tiny-pager__total {
+  display: inline-flex;
+  align-items: center;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+  color: #1d1d1f;
+}
+.tiny-pager__total-num {
+  margin-left: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.tiny-pager__sizes {
+  display: inline-flex;
+  align-items: center;
+  margin-right: 16px;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+}
+.tiny-pager__size-select {
+  height: 32px;
+  min-width: 70px;
+  padding: 0 26px 0 12px;
+  border: 1px solid #e3e3e7;
+  border-radius: 6px;
+  background-color: #fff;
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2016%2016'%20fill='%23595959'%3E%3Cpath%20d='M3.16%205.36a.61.61%200%200%201%20.79-.07l.09.07L8%209.32l3.96-3.96a.61.61%200%200%201%20.79-.07l.09.07c.22.22.24.55.07.79l-.07.09-4.4%204.4a.61.61%200%200%201-.79.07l-.09-.07-4.4-4.4a.628.628%200%200%201%200-.88z'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  background-size: 12px;
+  box-shadow: none;
+  font-size: 14px;
+  color: #1d1d1f;
   outline: none;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s;
+}
+.tiny-pager__size-select:hover {
+  border-color: #c2c2c2;
+}
+.tiny-pager__size-select:focus {
+  border-color: #1d1d1f;
+  box-shadow: none;
+}
+.tiny-pager__btn-prev,
+.tiny-pager__btn-next {
+  width: 22px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: none;
+  color: #c2c2c2;
+  flex: none;
+  transition: color 0.15s;
+}
+.tiny-pager__btn-prev {
+  margin-left: 6px;
+}
+.tiny-pager__btn-next {
+  margin-left: 10px;
+  margin-right: 10px;
+}
+.tiny-pager__btn-prev:hover:not(:disabled),
+.tiny-pager__btn-next:hover:not(:disabled) {
+  background: none;
+  color: #1d1d1f;
+}
+.tiny-pager__btn-prev svg,
+.tiny-pager__btn-next svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+  fill: currentColor;
+}
+.tiny-pager__btn-prev:disabled,
+.tiny-pager__btn-next:disabled {
+  color: #e0e0e0;
+  cursor: not-allowed;
+  background: none;
+}
+.tiny-pager__pages {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.tiny-pager__pages li {
+  min-width: 32px;
+  height: 32px;
+  padding: 0 9px;
+  margin-right: 2px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+  color: #595959;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.15s, color 0.15s;
+}
+.tiny-pager__pages li:last-child {
+  margin-right: 0;
+}
+.tiny-pager__pages li:hover {
+  background: #f5f5f5;
+  color: #1d1d1f;
+}
+.tiny-pager__pages li.is-active {
+  background: #f0f0f0;
+  color: #1d1d1f;
+  font-weight: 700;
+}
+.tiny-pager__pages li.is-active:hover {
+  background: #f0f0f0;
+  color: #1d1d1f;
+}
+.tiny-pager__pages li.is-ellipsis {
+  cursor: default;
+  color: #a1a1a6;
+}
+.tiny-pager__pages li.is-ellipsis:hover {
+  background: none;
+  color: #a1a1a6;
+}
+.tiny-pager__goto {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+  color: #1d1d1f;
+}
+.tiny-pager__goto input {
+  width: 44px;
+  height: 32px;
+  padding: 0 6px;
+  border: 1px solid #e3e3e7;
+  border-radius: 6px;
+  background: #fff;
+  box-shadow: none;
+  font-size: 14px;
+  line-height: 30px;
+  text-align: center;
+  color: #1d1d1f;
+  outline: none;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s;
+}
+.tiny-pager__goto input:hover {
+  border-color: #c2c2c2;
+}
+.tiny-pager__goto input:focus {
+  border-color: #1d1d1f;
+  box-shadow: none;
+}
+@media (max-width: 760px) {
+  .tiny-pager {
+    padding: 12px 0 4px;
+    justify-content: center;
+  }
+  .tiny-pager__pull-left {
+    margin-right: 0;
+    width: 100%;
+    justify-content: center;
+  }
+  .tiny-pager__sizes {
+    width: 100%;
+    justify-content: center;
+    margin-right: 0;
+  }
+  .tiny-pager__goto {
+    margin-left: 0;
+  }
+  .tiny-pager__btn-prev {
+    margin-left: 0;
+  }
+  .tiny-pager__btn-next {
+    margin-right: 0;
+  }
 }
 
 /* ── 详情页 ── */

@@ -93,7 +93,7 @@
             </div>
           </div>
           <div
-            v-if="filteredTemplates.length > 0"
+            v-if="pagerVisible"
             class="tiny-pager tiny-pager__number"
             role="navigation"
             :aria-label="t('tasks.pager.nav')"
@@ -429,6 +429,7 @@
 // (templates is a sub-tab of the repos lobby, one component so one vite chunk keeps the contract simple).
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { platformChoices, repoKeyOf } from '../lib/repo-provider.js'
+import { uiConfig } from '../lib/features.js'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 
 const G = globalThis
@@ -438,9 +439,10 @@ const loaded = ref(false)
 const error = ref('')
 const rawCats = ref([])
 const activeCat = ref(0)
-const PAGE_SIZES = [10, 20, 50, 100]
+const _UI = uiConfig()
+const PAGE_SIZES = _UI.templatePageSizes
 const page = ref(1)
-const pageSize = ref(10)
+const pageSize = ref(_UI.templatePageSizeDefault)
 const gotoDraft = ref('1')
 const search = ref('')
 const searchInput = ref('')
@@ -549,8 +551,12 @@ const filteredTemplates = computed(() => {
       (x.name || '').toLowerCase().includes(kw) || (x.description || '').toLowerCase().includes(kw)
   )
 })
-const totalPages = computed(() =>
-  Math.max(1, Math.ceil(filteredTemplates.value.length / pageSize.value))
+const totalPages = computed(() => {
+  if (!pageSize.value) return 1
+  return Math.max(1, Math.ceil(filteredTemplates.value.length / pageSize.value))
+})
+const pagerVisible = computed(
+  () => filteredTemplates.value.length > 0 && PAGE_SIZES.length > 0 && pageSize.value != null
 )
 const pagerTotal = computed(() => filteredTemplates.value.length)
 const pageNums = computed(() => {
@@ -570,6 +576,7 @@ watch(page, (p) => {
   gotoDraft.value = String(p)
 })
 const pageTemplates = computed(() => {
+  if (!pageSize.value) return filteredTemplates.value
   const p = Math.min(Math.max(1, page.value), totalPages.value)
   const start = (p - 1) * pageSize.value
   return filteredTemplates.value.slice(start, start + pageSize.value)
@@ -1328,7 +1335,7 @@ defineExpose({ findTemplateById, openCreate })
   height: 15px;
   flex: none;
   padding: 0 !important;
-  color: #d6d6dc !important;
+  color: var(--project-card-star) !important;
   font-size: 15px !important;
   line-height: 1;
   cursor: pointer;
@@ -1336,11 +1343,11 @@ defineExpose({ findTemplateById, openCreate })
   transition: color 0.14s !important;
 }
 :root .template-list .template-card-item .tmpl-fav-btn:hover {
-  color: #ff9f0a !important;
+  color: var(--project-card-star-on) !important;
   transform: none !important;
 }
 :root .template-list .template-card-item .tmpl-fav-btn.tmpl-fav-act {
-  color: #ff9f0a !important;
+  color: var(--project-card-star-on) !important;
 }
 .template-list .template-card-item-act {
   display: flex;
@@ -1358,9 +1365,9 @@ defineExpose({ findTemplateById, openCreate })
   min-height: 0 !important;
   padding: 0 9px !important;
   border-radius: 6px !important;
-  border: 1px solid #ded4f7 !important;
-  background: #fff !important;
-  color: #8145b5 !important;
+  border: 1px solid var(--template-card-border) !important;
+  background: var(--template-card-bg) !important;
+  color: var(--template-card-icon-fg) !important;
   font-size: 12.5px !important;
   font-weight: 400 !important;
   line-height: 1.55 !important;
@@ -1383,9 +1390,9 @@ defineExpose({ findTemplateById, openCreate })
   transform: translateX(0);
 }
 :root #mainView #pageContent .template-list .template-card-item .template-card-item-btn:hover {
-  border-color: #8145b5 !important;
-  background: #f7f3ff !important;
-  color: #6d34a0 !important;
+  border-color: var(--template-card-icon-fg) !important;
+  background: var(--template-card-icon-bg) !important;
+  color: var(--template-card-icon-fg) !important;
 }
 :root .template-layout {
   gap: 16px;
