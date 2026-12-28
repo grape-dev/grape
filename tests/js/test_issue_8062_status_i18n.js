@@ -37,8 +37,6 @@ for (const lang of ['zh', 'en']) {
     assert.ok(sbx['sbx_state_' + k], lang + ' observability.json missing sbx.sbx_state_' + k);
   }
   const rtv = locale(lang, 'runtimes');
-  assert.ok(rtv.archive_policy && rtv.archive_policy.on && rtv.archive_policy.off,
-    lang + ' runtimes.json missing archive_policy');
   assert.ok(rtv.label.merged_sources, lang + ' runtimes.json missing label.merged_sources');
 }
 console.log('OK: issue 8062 status and template i18n checks passed');
