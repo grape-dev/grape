@@ -35,7 +35,7 @@ from .models import (
     StagedContent,
     VerifyReport,
     Visibility,
-    ViewRole,
+    View,
     WriteOp,
 )
 from .rules import (
@@ -114,7 +114,7 @@ __all__ = [
     "StagedBlob",
     "StagedContent",
     "VerifyReport",
-    "ViewRole",
+    "View",
     "Visibility",
     "WriteOp",
     "aci_version_supported",
