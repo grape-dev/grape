@@ -421,20 +421,46 @@ def test_task_owned_auth_file_in_cwd_is_refreshed_with_audit(tmp_path, caplog):
 
 
 def test_concurrent_tasks_never_overwrite_shared_worker_auth_file(tmp_path):
-    """F1 并发展景：多任务显式 token 并发归一，共享 worker 凭据文件保持不变。"""
+    """F1 并发展景：多任务显式 token 真并发归一，共享 worker 凭据文件保持不变。"""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
     shared = tmp_path / "worker-auth.tok"
     shared.write_text("tk_worker_shared\n", encoding="utf-8")
-    results = []
     for i in range(8):
-        task_cwd = tmp_path / f"task-{i}"
-        task_cwd.mkdir()
+        (tmp_path / f"task-{i}").mkdir()
+    barrier = threading.Barrier(8)
+
+    def _run(i):
         env = {SESSION_TOKEN_ENV: f"tk_task_{i}", AUTH_FILE_ENV: str(shared)}
-        results.append((normalize_session_token_env(
-            env, source=f"task {i} env", cwd=str(task_cwd), task_id=str(i)),
-            env.get(SESSION_TOKEN_ENV), AUTH_FILE_ENV in env))
+        barrier.wait(timeout=10)
+        ok = normalize_session_token_env(
+            env, source=f"task {i} env", cwd=str(tmp_path / f"task-{i}"), task_id=str(i))
+        return ok, env.get(SESSION_TOKEN_ENV), AUTH_FILE_ENV in env
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_run, range(8)))
     assert all(ok and tok == f"tk_task_{i}" and not has_auth
                for i, (ok, tok, has_auth) in enumerate(results))
     assert shared.read_text(encoding="utf-8") == "tk_worker_shared\n"
+
+
+def test_sync_tmp_file_ignores_planted_predictable_symlink(tmp_path):
+    """CS3-08 回归：预置旧的可预测 `<auth>.<pid>.sync` symlink 不得被跟随写穿。
+
+    旧实现用可预测路径 + O_CREAT|O_TRUNC, 任务工作区预置同名 symlink 会把 token
+    写入 symlink 指向的受害者文件; 现改为 mkstemp 随机名 + O_EXCL。
+    """
+    auth = _auth_file(tmp_path, "tk_stale\n")
+    victim = tmp_path / "victim.txt"
+    victim.write_text("untouched\n", encoding="utf-8")
+    planted = tmp_path / f".grape-sess-abcd.tok.{os.getpid()}.sync"
+    os.symlink(victim, planted)
+    env = {SESSION_TOKEN_ENV: "tk_new", AUTH_FILE_ENV: auth}
+    assert normalize_session_token_env(env, source="task 77 env", cwd=str(tmp_path)) is True
+    assert open(auth, encoding="utf-8").read().strip() == "tk_new"
+    assert victim.read_text(encoding="utf-8") == "untouched\n"
+    assert planted.is_symlink()  # only symlink kept, never treated as tmp
 
 
 def test_sync_failure_cleans_up_tmp_credential_copy(tmp_path, monkeypatch, caplog):

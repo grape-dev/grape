@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import shlex
+import tempfile
 import time
 
 from .task_env_file import ENV_FILE_PREFIX, register_git_exclude
@@ -121,7 +122,7 @@ def _sync_auth_file_to_explicit(auth_path: str, token: str, *, source: str,
     仍拿到旧值。只改写调用方已确认属于任务的常规文件（见
     :func:`_is_task_owned_auth_file`），失败留痕不判死任务（显式 token 本身可用）。
     """
-    tmp = f"{auth_path}.{os.getpid()}.sync"
+    tmp = ""
     try:
         if not os.path.isfile(auth_path) or os.path.islink(auth_path):
             return False
@@ -131,12 +132,20 @@ def _sync_auth_file_to_explicit(auth_path: str, token: str, *, source: str,
                                         task_id=task_id, path=auth_path,
                                         result="unchanged")
             return True
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, _AUTH_SHIM_MODE)
+        # CS3-08：临时副本用 mkstemp（O_EXCL + 随机名 + 0600），避免可预测
+        # `<auth>.<pid>.sync` 路径被预置 symlink 跟随写入非预期目标。
+        fd, tmp = tempfile.mkstemp(
+            dir=os.path.dirname(auth_path) or ".",
+            prefix=f".{os.path.basename(auth_path)}.",
+            suffix=".sync",
+        )
         try:
+            os.fchmod(fd, _AUTH_SHIM_MODE)
             os.write(fd, (token + "\n").encode("utf-8"))
         finally:
             os.close(fd)
         os.replace(tmp, auth_path)
+        tmp = ""
         audit_credential_file_event("auth_file_refresh", source=source,
                                     task_id=task_id, path=auth_path, result="ok")
         return True
@@ -150,7 +159,7 @@ def _sync_auth_file_to_explicit(auth_path: str, token: str, *, source: str,
     finally:
         # CS4-21：失败/中断路径清理 .sync 临时凭据副本，避免残留工作区被 git status 纳入。
         try:
-            if os.path.lexists(tmp):
+            if tmp and os.path.lexists(tmp):
                 os.unlink(tmp)
         except OSError:
             pass
