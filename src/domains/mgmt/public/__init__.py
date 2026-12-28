@@ -692,9 +692,19 @@ def repo_issue_url(repo_key: str, issue_number) -> str:
 
 _OFFICIAL_FEEDBACK_SCOPES = ("official",)
 _OFFICIAL_FEEDBACK_KINDS = ("cli", "platform")
+FEEDBACK_APP_IDS = ("grape-dsh", "grape-kit", "grape-cli")
+FEEDBACK_VOICE_ORIGINS = ("manual_form", "conversation", "client_telemetry")
+_FEEDBACK_VOICE_ORIGIN_SQL = "(" + ",".join(
+    f"'{origin}'" for origin in FEEDBACK_VOICE_ORIGINS) + ")"
 
 
-def feedback_routes_to_official(source, skill_scope, feedback_kind) -> bool:
+def feedback_is_voice(origin) -> bool:
+    return str(origin or "").strip().lower() in FEEDBACK_VOICE_ORIGINS
+
+
+def feedback_routes_to_official(source, skill_scope, feedback_kind, origin="") -> bool:
+    if feedback_is_voice(origin):
+        return False
     is_user = (source or "agent") == "user"
     scope = (skill_scope or "").lower()
     kind = (feedback_kind or "").lower()
@@ -1378,6 +1388,9 @@ __all__ = ['get_node_by_tag', 'installation_active_row', 'installation_config_by
            "feedback_claim_row", "feedback_release_claim", "feedback_list_claims",
            "feedback_mark_converted_from_claim", "feedback_bump_convert_fail",
            
+           "feedback_purge_voice_rows",
+           "feedback_is_voice", "FEEDBACK_APP_IDS", "FEEDBACK_VOICE_ORIGINS", "feedback_routes_to_official",
+
            "count_active_scenes_any",
            
            "login_whitelist_count", "login_whitelist_row_match",
@@ -1630,7 +1643,8 @@ def add_user_feedback(fields: dict[str, Any], created_at: str) -> int:
                         "repo_key", "user_agent", "attachment_url", "attachment_name",
                         "event_seq", "task_id", "issue_id", "issue_number", "agent_type",
                         "engine_info", "fail_summary", "source", "skill_id", "skill_name",
-                        "skill_scope", "issue_url", "feedback_kind") if c in fields]
+                        "skill_scope", "issue_url", "feedback_kind", "app_id", "origin")
+            if c in fields]
     cols += ["created_at", "updated_at"]
     vals = [fields[c] for c in cols[:-2]] + [created_at, created_at]
     with db_registry.cursor("mgmt") as c:
@@ -2785,7 +2799,8 @@ _ANY_QUERIES: dict[str, str] = {
     "feedback_external_sync_rows": (
         "SELECT f.id, f.status, f.repo_key, f.issue_number, f.issue_url, f.handler_name "
         "FROM user_feedback f "
-        "WHERE f.source='user' AND f.issue_url!='' "
+        f"WHERE (f.source='user' OR LOWER(COALESCE(f.origin,'')) IN {_FEEDBACK_VOICE_ORIGIN_SQL}) "
+        "AND f.issue_url!='' "
         "AND (f.issue_id IS NULL OR f.issue_id=0) AND f.is_deleted=0 "
         "AND f.status NOT IN ('closed') "
         "AND f.id > ? ORDER BY f.id LIMIT ?"),
@@ -2816,16 +2831,22 @@ _ANY_QUERIES: dict[str, str] = {
     "feedback_pending_rows": (
         "SELECT id, repo_key, task_id, agent_type, skill_name, skill_scope, "
         "title, description, fail_summary, event_seq, issue_id, issue_number, feedback_kind, "
-        "source, username, convert_fail_count "
+        "source, username, convert_fail_count, app_id, origin "
         "FROM user_feedback WHERE issue_url='' AND is_deleted=0 "
         "AND COALESCE(conversion_state,'')='' "
         "AND ((issue_id IS NULL OR issue_id=0) "
         f"     OR (source='agent' AND ({_official_scope_clause} "
-        f"         OR LOWER(COALESCE(feedback_kind,'')) IN ({_official_kind_list})))) "
-        "AND (source='agent' OR (source='user' AND COALESCE(repo_key,'')!='')) "
+        f"         OR LOWER(COALESCE(feedback_kind,'')) IN ({_official_kind_list}))) "
+        f"     OR LOWER(COALESCE(origin,'')) IN {_FEEDBACK_VOICE_ORIGIN_SQL}) "
+        "AND (source='agent' OR (source='user' AND COALESCE(repo_key,'')!='') "
+        f"     OR LOWER(COALESCE(origin,'')) IN {_FEEDBACK_VOICE_ORIGIN_SQL}) "
+        "AND COALESCE(feedback_kind,'') NOT IN ('scenario_block') "
         "ORDER BY id LIMIT ?"),
     
     
+    "feedback_voice_purge": (
+        "DELETE FROM user_feedback WHERE origin IN "
+        f"{_FEEDBACK_VOICE_ORIGIN_SQL} AND created_at < ?"),
     "feedback_mark_converted": (
         "UPDATE user_feedback SET issue_url=?, issue_number=?, converted_at=?, "
         "convert_fail_count=0 "
@@ -2834,8 +2855,7 @@ _ANY_QUERIES: dict[str, str] = {
     
     "feedback_claim_row": (
         "UPDATE user_feedback SET issue_url=? "
-        "WHERE id=? AND COALESCE(issue_url,'')=''"),
-    
+        "WHERE id=? AND COALESCE(issue_url,'')='' AND is_deleted=0"),
     "feedback_release_claim": (
         "UPDATE user_feedback SET issue_url='' WHERE id=? AND issue_url LIKE ?"),
     
@@ -6751,6 +6771,13 @@ def feedback_apply_statuses(pairs: list[tuple]) -> int:
 
 def feedback_pending_conversions(limit: int) -> list[tuple]:
     return [tuple(r) for r in read_all_any("feedback_pending_rows", (int(limit),))]
+
+
+def feedback_purge_voice_rows(cutoff: str) -> int:
+    tag = str(cutoff or "").strip()
+    if not tag:
+        return 0
+    return int(exec_any("feedback_voice_purge", (tag,)) or 0)
 
 
 def feedback_mark_converted(items: list[tuple]) -> int:
