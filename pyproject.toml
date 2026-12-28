@@ -45,7 +45,7 @@ dependencies = [
     # pyroscope-io 2.x 只发布 Requires-Python >= 3.11 的轮子：标记后 3.10 环境
     # 不装该包（SDK 惰性 import、endpoint 门控——3.10 上 profile 项保持零成本关闭，
     # 不再让 pip 解析失败把整个安装面打崩）。
-    "pyroscope-io>=2.0; python_version >= \"3.11\"",
+    "pyroscope-io>=2.0; python_version >= \"3.11\" and sys_platform != \"win32\"",
     "psutil>=5.9",
     "croniter>=3.0",
     # --- Plugin manifest schema validation (plugin_market validator, Draft 2020-12) ---
@@ -107,6 +107,9 @@ worker = [
     # QA 会话复用 worker venv，故把 ruff 随 worker 依赖预置，避免 QA 环境因缺工具恒红。
     # 版本带与 [dev] 上限一致：F811 基线受 ruff 规则版本影响。
     "ruff>=0.6,<0.18",
+    "opentelemetry-sdk>=1.27,<2",
+    "opentelemetry-exporter-otlp-proto-http>=1.27,<2",
+    "lark-oapi>=1.0",
     "pytest>=7.4",
     "pytest-asyncio>=0.23",
     "pytest-timeout>=2.2",

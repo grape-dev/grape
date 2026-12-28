@@ -127,6 +127,7 @@ scripts/check_*.py
 !scripts/check_declared_deps.py
 !scripts/check_gradle_android_env.py
 !scripts/check_table_ownership_residency.py
+!scripts/check_jq_contract.py
 scripts/clean_*.py
 !scripts/clean_empty_strings_to_null.py
 scripts/batch_*.py
@@ -180,6 +181,9 @@ skills/
 !.grape/skills/org/**
 !.grape/skills/qa/
 !.grape/skills/qa/**
+# Re-exclude compiled Python even under un-ignored skill dirs (§73-4)
+.grape/skills/**/*.pyc
+.grape/skills/**/__pycache__/
 # 由 grape-skills 同步，源码在上游维护。
 /.grape/skills/qa/auto-testing/proj-qa/
 /.grape/skills/qa/code-quality/open-source-compliance-review/
@@ -266,9 +270,13 @@ scripts/grape-arch-run.sh
 # openapi 生成本地产物（sqlite 迁移报告），不入库
 genapi.db*.json
 
+# authz 运行时库（本机属主/授权绑定，运行即变），不入库
+grape_authz.sqlite
 # 测试运行产物（sqlite 迁移报告/临时库），不入库
 tests/data/
 e2e-tests/**/.work/
 
 # e2e screenshots are runtime artifacts, not source
 tests/e2e/artifacts/
+grape_authz.sqlite
+*.sqlite

@@ -1,3 +1,9 @@
+"""Worktree 归档与工作区守卫。
+
+数值来源（Issue #4921 B2 台账；可经环境变量覆盖，非法值回落默认；无实测项登记待决策占位）：
+- _ARCHIVE_USAGE_CACHE_TTL_SEC 默认 60s：来源=五源登记：<undecided: 缺归档扫盘耗时与容量判断新鲜度测量>；待决策占位，非最终策略值；env GRAPE_WORKTREE_ARCHIVE_USAGE_CACHE_TTL_SEC；
+- _ARCHIVE_USAGE_CACHE_SAFE_RATIO 默认 0.9：来源=五源登记：<undecided: 缺缓存误差分布测量>；待决策占位，非最终策略值；env GRAPE_WORKTREE_ARCHIVE_USAGE_CACHE_SAFE_RATIO。
+"""
 from __future__ import annotations
 
 import fnmatch
@@ -7,6 +13,7 @@ import math
 import os
 import re
 import shutil
+import time
 import uuid
 from dataclasses import dataclass
 
@@ -37,12 +44,18 @@ _SENSITIVE_PREFIXES = (
 )
 _GRAPE_ASSET_PREFIXES = (".grape/docs/", ".grape/skills/")
 _SESSION_TOKEN_GLOB = ".grape-sess-*.tok"
+#: Issue #7035：`.grape/skills` 下只有随仓分发的资产口径可见，其余（运行时物化的
+#: 技能目录）一律排除——否则物化产物会让工作区变脏、阻断 rebase/commit。
+#: 白名单与仓库根 `.gitignore` 同源，两侧需一起调整。
+_GRAPE_ASSET_SKILL_DIRS = ("dev-workflow", "org", "qa")
 WORKSPACE_EXCLUDE_PATTERNS = (
     ".git-session/",
     ".git-session-original-*/",
     ".grape/*",
     "!.grape/docs/",
     "!.grape/skills/",
+    ".grape/skills/*",
+    *tuple(f"!.grape/skills/{_d}/" for _d in _GRAPE_ASSET_SKILL_DIRS),
     _SESSION_TOKEN_GLOB,
     ".grape-workspace.json",
     ".grape-workspace-lease.json",
@@ -688,6 +701,269 @@ def _archive_keep_limit() -> int:
         return _ARCHIVE_KEEP_DEFAULT
 
 
+_ARCHIVE_TOTAL_MAX_MB_DEFAULT = 3072
+_ARCHIVE_CAPACITY_RATIO = 0.05
+_ARCHIVE_ACTIVE_TASK_STATUSES = ("queued", "dispatched", "running")
+_ARCHIVE_USAGE_CACHE: dict = {}
+
+
+def _env_pos_float(name: str, default: float) -> float:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+_ARCHIVE_USAGE_CACHE_TTL_SEC = _env_pos_float(
+    "GRAPE_WORKTREE_ARCHIVE_USAGE_CACHE_TTL_SEC", 60.0)
+_ARCHIVE_USAGE_CACHE_SAFE_RATIO = _env_pos_float(
+    "GRAPE_WORKTREE_ARCHIVE_USAGE_CACHE_SAFE_RATIO", 0.9)
+if _ARCHIVE_USAGE_CACHE_SAFE_RATIO > 1.0:
+    _ARCHIVE_USAGE_CACHE_SAFE_RATIO = 0.9
+
+
+def _archive_entries_sig(entries: list) -> tuple:
+    return tuple((name, round(mtime, 6)) for name, _path, mtime in entries)
+
+
+def _prune_archive_usage_cache(now_m: float) -> None:
+    for root, rec in list(_ARCHIVE_USAGE_CACHE.items()):
+        ts = float((rec or {}).get("ts") or 0)
+        if now_m - ts >= _ARCHIVE_USAGE_CACHE_TTL_SEC or not os.path.isdir(root):
+            _ARCHIVE_USAGE_CACHE.pop(root, None)
+
+
+def _archive_total_max_mb() -> int:
+    val = int(_env_finite_float("GRAPE_WORKTREE_ARCHIVE_TOTAL_MAX_MB",
+                                float(_ARCHIVE_TOTAL_MAX_MB_DEFAULT)))
+    return val if val > 0 else _ARCHIVE_TOTAL_MAX_MB_DEFAULT
+
+
+def _normalize_active_issue_key(raw) -> str:
+    value = str(raw or "").strip().lstrip("#")
+    if not value:
+        return ""
+    if value.startswith("pr_"):
+        match = re.match(r"^pr_(\d+)", value)
+        return f"pr-{match.group(1)}" if match else value
+    return value
+
+
+def _active_issue_keys(repo_key: str = "") -> tuple:
+    keys: set = set()
+    try:
+        from src.kernel.bulk_read import reader
+        with reader() as c:
+            ph = ",".join("?" * len(_ARCHIVE_ACTIVE_TASK_STATUSES))
+            params: list = list(_ARCHIVE_ACTIVE_TASK_STATUSES)
+            sql = (f"SELECT DISTINCT issue_id FROM agent_tasks "
+                   f"WHERE status IN ({ph})")
+            if repo_key:
+                sql += " AND repo_key=?"
+                params.append(repo_key)
+            c.execute(sql, tuple(params))
+            keys = {k for k in (_normalize_active_issue_key(r[0])
+                                for r in c.fetchall() if r and r[0]) if k}
+        return True, keys
+    except Exception as e:
+        from src.kernel.db_errors import missing_schema
+        if missing_schema(e):
+            log.warning("worktree reset guard: local agent_tasks unavailable, "
+                        f"refusing archive capacity prune: {e}")
+            return False, keys
+        log.warning(f"worktree reset guard: active-issue lookup failed: {e}")
+        return False, keys
+
+
+def _archive_dir_in_use(path: str) -> bool:
+    try:
+        entries = os.listdir("/proc")
+    except Exception:
+        return True
+    target = os.path.realpath(path)
+    for name in entries:
+        if not name.isdigit():
+            continue
+        try:
+            cwd = os.path.realpath(f"/proc/{name}/cwd")
+        except Exception:
+            continue
+        if cwd == target or cwd.startswith(target.rstrip(os.sep) + os.sep):
+            return True
+    return False
+
+
+def _iter_repo_archive_issue_dirs(archive_root: str) -> list:
+    out: list = []
+    try:
+        names = os.listdir(archive_root)
+    except OSError:
+        return out
+    for name in names:
+        path = os.path.join(archive_root, name)
+        if not os.path.isdir(path):
+            continue
+        if not (name.isdigit() or name.startswith("pr_")
+                or name.startswith("pr-")):
+            continue
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError as e:
+            log.debug(f"worktree reset guard: archive dir mtime unreadable, "
+                      f"skip {path}: {e}")
+            continue
+        out.append((name, path, mtime))
+    out.sort(key=lambda t: t[2])
+    return out
+
+
+def _archive_dir_deletable(name: str, path: str, mtime_seen: float,
+                           active_keys: set) -> tuple:
+    if name in active_keys:
+        return False, "skipped_active"
+    if _archive_dir_in_use(path):
+        return False, "skipped_in_use"
+    try:
+        if os.path.getmtime(path) != mtime_seen:
+            return False, "skipped_touched"
+    except OSError:
+        return False, "skipped_touched"
+    return True, ""
+
+
+def _archive_usage_index(paths: list) -> tuple:
+    info: dict = {}
+    path_keys: dict = {p: [] for p in paths}
+    for path in paths:
+        seen: set = set()
+        for dirpath, _dirnames, filenames in os.walk(path):
+            for name in filenames:
+                full = os.path.join(dirpath, name)
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    log.debug("suppressed exception")
+                    continue
+                key = (st.st_dev, st.st_ino)
+                if key in seen:
+                    continue
+                seen.add(key)
+                rec = info.get(key)
+                if rec is None:
+                    info[key] = [st.st_size, {path}]
+                else:
+                    rec[1].add(path)
+                path_keys[path].append(key)
+    total = sum(rec[0] for rec in info.values())
+    return total, info, path_keys
+
+
+def _enforce_archive_capacity(archive_root: str, ratio: float | None = None,
+                              total_max_bytes: int | None = None,
+                              active: tuple | None = None,
+                              repo_key: str = "") -> dict:
+    stats = {"removed": 0, "bytes_freed": 0, "pruned_issues": [],
+             "limit_bytes": 0, "total_bytes": 0, "skipped": {}}
+    if not archive_root or not os.path.isdir(archive_root):
+        return stats
+    _ratio = _ARCHIVE_CAPACITY_RATIO if ratio is None else float(ratio)
+    _total_max = (_archive_total_max_mb() * 1024 * 1024
+                  if total_max_bytes is None else int(total_max_bytes))
+    limits: list = []
+    if _total_max > 0:
+        limits.append(_total_max)
+    if _ratio > 0:
+        try:
+            usage = shutil.disk_usage(archive_root)
+        except OSError as e:
+            if _total_max <= 0:
+                return stats
+            log.debug(f"worktree reset guard: archive disk_usage failed "
+                      f"{archive_root}: {e}")
+        else:
+            limits.append(int(usage.total * _ratio))
+    if not limits:
+        return stats
+    limit = min(limits)
+    stats["limit_bytes"] = limit
+    entries = _iter_repo_archive_issue_dirs(archive_root)
+    sig = _archive_entries_sig(entries)
+    now_m = time.monotonic()
+    _prune_archive_usage_cache(now_m)
+    cached = _ARCHIVE_USAGE_CACHE.get(archive_root)
+    fresh = bool(cached and cached.get("sig") == sig
+                 and (now_m - float(cached.get("ts") or 0))
+                 < _ARCHIVE_USAGE_CACHE_TTL_SEC)
+    if fresh:
+        cached_total = float(cached.get("total") or 0)
+        if cached_total <= limit * _ARCHIVE_USAGE_CACHE_SAFE_RATIO:
+            stats["total_bytes"] = cached_total
+            return stats
+    total_bytes, inode_info, path_keys = _archive_usage_index(
+        [path for _name, path, _mtime in entries])
+    stats["total_bytes"] = total_bytes
+    if total_bytes <= limit:
+        _ARCHIVE_USAGE_CACHE[archive_root] = {
+            "sig": sig, "ts": now_m, "total": total_bytes}
+        return stats
+    _ARCHIVE_USAGE_CACHE.pop(archive_root, None)
+    if active is None:
+        active = _active_issue_keys(repo_key)
+    ok, active_keys = active
+    if not ok:
+        return stats
+    floor_path = entries[-1][1] if entries else ""
+    for name, path, mtime in entries[:-1] if floor_path else entries:
+        if total_bytes <= limit:
+            break
+        deletable, reason = _archive_dir_deletable(name, path, mtime, active_keys)
+        if not deletable:
+            stats["skipped"][reason] = stats["skipped"].get(reason, 0) + 1
+            continue
+        snap_count = len(archive_snapshot_dirs(path))
+        try:
+            shutil.rmtree(path, ignore_errors=False)
+        except Exception as e:
+            log.warning(f"worktree reset guard: archive capacity rmtree failed "
+                        f"{path}: {e}")
+            stats["skipped"]["failed"] = stats["skipped"].get("failed", 0) + 1
+            continue
+        freed = 0
+        for key in path_keys.get(path, ()):
+            rec = inode_info.pop(key, None)
+            if rec is None:
+                continue
+            rec[1].discard(path)
+            if not rec[1]:
+                freed += rec[0]
+            else:
+                inode_info[key] = rec
+        stats["removed"] += 1
+        stats["bytes_freed"] += freed
+        total_bytes -= freed
+        stats["pruned_issues"].append(
+            {"issue": name, "snapshots": snap_count, "bytes": freed})
+    if stats["removed"] or stats["skipped"]:
+        pruned_desc = ", ".join(
+            f"#{p['issue']}({p['snapshots']}份,{p['bytes']}B)"
+            for p in stats["pruned_issues"])
+        log.info(f"worktree reset guard: archive total-capacity pruned "
+                 f"{stats['removed']} issue dir(s) ({stats['bytes_freed']}B, "
+                 f"{stats['total_bytes']}B > {limit}B limit) under "
+                 f"{archive_root}"
+                 + (f" pruned=[{pruned_desc}]" if pruned_desc else "")
+                 + (f" skipped={stats['skipped']}" if stats["skipped"] else ""))
+    return stats
+
+
+def enforce_archive_capacity(archive_root: str, repo_key: str = "") -> dict:
+    return _enforce_archive_capacity(archive_root, repo_key=repo_key)
+
+
 from src.domains.runtime.engine import archive_gc as _archive_gc
 
 _ARCHIVE_GC_MAX_BYTES_DEFAULT = _archive_gc.ARCHIVE_GC_MAX_BYTES_DEFAULT
@@ -892,6 +1168,29 @@ def _collect_unpushed(out: dict, wt_dir: str, token: str = "",
         out["lost_commits"] = []
 
 
+def _classify_porcelain_entries(entries) -> dict:
+    """把 porcelain 条目分流为 dirty/untracked 并计算计数、截断与溢出。
+
+    可重建目录（.venv/node_modules/__pycache__ 等）必须在计数与
+    ``_MAX_UNTRACKED_FILES`` 截断**之前**剔除，否则它们既占配额、又推高
+    untracked_overflow → 归档被判不完整 → 仍然拒绝重置。
+    """
+    dirty, untracked, excluded = [], [], 0
+    for xy, path in entries:
+        if _is_reset_ignored_path(path):
+            continue
+        if xy == "??" and _is_snapshot_excluded(path):
+            excluded += 1
+            continue
+        (untracked if xy == "??" else dirty).append(path)
+    return {"dirty": dirty[:_MAX_DIRTY_LIST],
+            "untracked": untracked[:_MAX_UNTRACKED_FILES],
+            "dirty_count": len(dirty),
+            "untracked_count": len(untracked),
+            "untracked_overflow": max(0, len(untracked) - _MAX_UNTRACKED_FILES),
+            "untracked_excluded_count": excluded}
+
+
 def collect_reset_risk(wt_dir: str, token: str = "", base_branch: str = "",
                        repo_key: str = "", include_unpushed: bool = True) -> dict:
     out = {"risk": False, "dirty": [], "untracked": [], "unpushed_count": 0,
@@ -938,6 +1237,7 @@ def collect_reset_risk(wt_dir: str, token: str = "", base_branch: str = "",
         out["dirty"] = dirty[:_MAX_DIRTY_LIST]
         out["untracked"] = untracked[:_MAX_UNTRACKED_FILES]
         out["untracked_overflow"] = max(0, len(untracked) - _MAX_UNTRACKED_FILES)
+        out.update(_classify_porcelain_entries(entries))
         out["risk"] = bool(out["dirty"] or out["untracked"]
                            or out["untracked_overflow"]
                            or out["unpushed_count"] != 0)
@@ -947,6 +1247,48 @@ def collect_reset_risk(wt_dir: str, token: str = "", base_branch: str = "",
         out["risk"] = True
         out["scan_failed"] = True
         return out
+
+
+def _worktree_dedupe_state(wt_dir: str, token: str = "") -> dict | None:
+    """当前工作区去重指纹：HEAD + dirty/untracked 清单 + 内容摘要。
+
+    归档去重不能只看任务/工作区：同一任务在工作区再次产生提交或未提交改动时，
+    复用旧快照会让清理删掉新内容。扫描失败或摘要不可读返回 None（调用方不复用）。
+    """
+    from src.domains.runtime.engine.repogit import _run_git
+
+    try:
+        head = _run_git(["-C", wt_dir, "rev-parse", "HEAD"], token=token)
+        head_sha = ((head.stdout or "").strip()
+                    if head is not None and head.returncode == 0 else "")
+        entries = _porcelain_entries_all(wt_dir, token=token)
+        if entries is None:
+            return None
+        cls = _classify_porcelain_entries(entries)
+        dirty, untracked = cls["dirty"], cls["untracked"]
+        overflow, excluded = cls["untracked_overflow"], cls["untracked_excluded_count"]
+        h = hashlib.sha256()
+        h.update(f"head={head_sha}\n".encode())
+        h.update(json.dumps(dirty, ensure_ascii=False).encode())
+        h.update(json.dumps(untracked, ensure_ascii=False).encode())
+        h.update(f"excluded={excluded}\noverflow={overflow}\n".encode())
+        diff = _run_git(["-C", wt_dir, "diff", "HEAD", "--binary"], token=token)
+        if diff is not None and diff.returncode == 0:
+            h.update((diff.stdout or "").encode("utf-8", "replace"))
+        for rel in untracked:
+            p = os.path.join(wt_dir, rel)
+            try:
+                with open(p, "rb") as f:
+                    h.update(f"{rel}:".encode())
+                    h.update(f.read(_MAX_UNTRACKED_FILE_BYTES + 1))
+            except OSError:
+                h.update(f"{rel}:missing".encode())
+        return {"head": head_sha, "dirty": dirty, "untracked": untracked,
+                "untracked_overflow": overflow,
+                "untracked_excluded_count": excluded, "digest": h.hexdigest()}
+    except Exception as e:  # noqa: BLE001 - 去重探测失败退回正常归档
+        log.warning(f"worktree reset guard: dedupe state failed {wt_dir}: {e}")
+        return None
 
 
 def reset_archive_root(repo_key: str) -> str:
@@ -979,7 +1321,17 @@ def deferred_reset_record_path(repo_key: str, issue_num, agent_type: str,
 def record_deferred_reset(worktree: str, repo_key: str, issue_num, agent_type: str,
                           *, reason: str, active_sessions, pr_number="",
                           task_id: str = "",
-                          trigger: str = TRIGGER_SUCCESSOR_SESSION_TERMINAL) -> dict:
+                          trigger: str = TRIGGER_SUCCESSOR_SESSION_TERMINAL,
+                          archive: "dict | None" = None) -> dict:
+    """登记一次因活跃会话而推迟的 worktree 重置（机器可读、可追溯）。
+
+    Issue #6508：终态清理命中同工位在飞任务/有效租约时保留现场，只登记「推迟」事实。
+    真正的重置由触发者终态清理或巡检 TTL 兜底执行，因此记录给出确定的触发口径，
+    不另建重置队列。
+
+    `scheduled_reset_trigger` 是触发口径（谁将执行重置）；`deferred_until` 只承载
+    可观测上界——触发口径为租约到期时取租约到期 ISO 时间，否则为 null。
+    """
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc)
     rec = {
@@ -996,6 +1348,13 @@ def record_deferred_reset(worktree: str, repo_key: str, issue_num, agent_type: s
         "deferred_until": None,
         "task_id": task_id or "",
     }
+    if archive:
+        rec["archive_ok"] = bool(archive.get("ok"))
+        rec["archive_dir"] = str(archive.get("archive_dir") or "")
+        rec["bundle_path"] = str(archive.get("bundle_path") or "")
+        rec["archive_error"] = str(archive.get("error") or "")
+        if archive.get("deduplicated"):
+            rec["archive_deduplicated"] = True
     if rec["scheduled_reset_trigger"] == TRIGGER_LEASE_EXPIRY:
         try:
             from src.domains.runtime.engine.repogit import _read_workspace_lease
@@ -1580,7 +1939,9 @@ def _build_reset_record(risk: dict, repo_key: str, issue_num, agent_type: str,
                         bundle_info: "dict | None" = None,
                         archive_dir: str = "",
                         bundle_mode: str = "", bundle_commits: int = 0,
-                        bundle_base: str = "") -> dict:
+                        bundle_base: str = "",
+                        worktree: str = "") -> dict:
+    """归档 manifest / 机器可读记录（同一份内容，落两处）。"""
     try:
         bundle_size = os.path.getsize(bundle_path) if bundle_path else 0
     except Exception:
@@ -1622,6 +1983,7 @@ def _build_reset_record(risk: dict, repo_key: str, issue_num, agent_type: str,
         "repo_key": repo_key,
         "issue_number": str(issue_num or ""),
         "agent": agent_type or "",
+        "worktree": os.path.abspath(worktree) if worktree else "",
         "branch": risk["branch"],
         "head": risk["head"],
         "head_missing": bool(risk.get("head_missing")),
@@ -1685,6 +2047,34 @@ def _archive_bundle_tier_base(risk: dict) -> str:
         return ref
     return str(risk.get("remote_head") or "")
 
+
+
+def _previous_bundle_fingerprint(issue_archive_dir: str) -> tuple:
+    try:
+        snapshots = archive_snapshot_dirs(issue_archive_dir)
+    except Exception as e:
+        log.warning(f"worktree reset guard: archive snapshot scan failed "
+                    f"{issue_archive_dir}: {e}")
+        return "", "", ""
+    for snap in reversed(snapshots):
+        manifest_path = os.path.join(snap, MANIFEST_NAME)
+        if not os.path.isfile(manifest_path):
+            continue
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError) as e:
+            log.debug(f"worktree reset guard: bundle manifest unreadable "
+                      f"{manifest_path}: {e}")
+            continue
+        if not isinstance(data, dict) or data.get("bundle_mode") == "patch_only":
+            continue
+        head = str(data.get("bundle_head_sha") or data.get("head") or "")
+        bundle = str(data.get("bundle_path") or "")
+        base = str(data.get("bundle_base_sha") or data.get("bundle_base") or "")
+        if head and bundle and os.path.isfile(bundle):
+            return head, bundle, base
+    return "", "", ""
 
 
 def _create_archive_bundle(wt_dir: str, bundle_path: str, risk: dict,
@@ -1802,7 +2192,32 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
         res["error"] = f"archive mkdir failed: {e}"
         return res
 
-    bundle_meta = _create_archive_bundle(wt_dir, bundle_path, risk, token=token)
+    bundle_meta = None
+    head_sha = str(risk.get("head") or "")
+    prev_head, prev_bundle, prev_base = _previous_bundle_fingerprint(
+        os.path.dirname(archive_dir))
+    if head_sha and prev_head == head_sha and prev_bundle and os.path.isfile(
+            prev_bundle):
+        from src.domains.runtime.engine.repogit import bundle_verify
+        for fallback in ("link", "copy"):
+            try:
+                if fallback == "link":
+                    os.link(prev_bundle, bundle_path)
+                else:
+                    shutil.copy2(prev_bundle, bundle_path)
+            except OSError:
+                continue
+            if bundle_verify(wt_dir, bundle_path, token=token):
+                bundle_meta = {"mode": "reused", "commits": 0,
+                               "base": prev_base, "err": ""}
+                break
+            try:
+                os.remove(bundle_path)
+            except OSError:
+                pass
+    if bundle_meta is None:
+        bundle_meta = _create_archive_bundle(wt_dir, bundle_path, risk,
+                                             token=token)
     if bundle_meta["err"]:
         res.update({"ok": False, "archive_dir": archive_dir,
                     "error": bundle_meta["err"]})
@@ -1861,7 +2276,8 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
                                  bundle_info=binfo, archive_dir=archive_dir,
                                  bundle_mode=bundle_mode,
                                  bundle_commits=bundle_meta["commits"],
-                                 bundle_base=bundle_meta["base"])
+                                 bundle_base=bundle_meta["base"],
+                                 worktree=wt_dir)
     record["platform_assets"] = plat_entries
     record["platform_snapshot"] = PLATFORM_SNAPSHOT_DIR if plat_entries else ""
     _mb, _mref, _mtip = _archive_base_identity(wt_dir, base_branch, token=token)
@@ -1871,6 +2287,11 @@ def _archive_worktree_before_reset_impl(wt_dir: str, repo_key: str, issue_num,
         record["base_tip"] = _mtip
     record["archive_dir"] = archive_dir
     record["snapshot_id"] = os.path.basename(archive_dir)
+    record["bundle_head_sha"] = head_sha
+    if bundle_meta.get("base"):
+        record["bundle_base_sha"] = bundle_meta["base"]
+    _dedupe_state = _worktree_dedupe_state(wt_dir, token=token)
+    record["state_digest"] = str((_dedupe_state or {}).get("digest") or "")
     manifest_path = os.path.join(archive_dir, MANIFEST_NAME)
     if not _atomic_json_write(manifest_path, record):
         res["ok"] = False
@@ -1933,11 +2354,89 @@ def archive_worktree_before_reset(wt_dir: str, repo_key: str, issue_num,
                 shutil.rmtree(_archive_dir, ignore_errors=True)
                 res["discarded_archive_dir"] = _archive_dir
                 res["archive_dir"] = ""
-            res["pruned"] = prune_archive_retention(
-                os.path.dirname(os.path.dirname(_archive_dir)))
+            _root = os.path.dirname(os.path.dirname(_archive_dir))
+            res["pruned"] = prune_archive_retention(_root)
+            try:
+                res["capacity_pruned"] = _enforce_archive_capacity(
+                    _root, repo_key=repo_key)
+            except Exception as e:
+                log.warning(f"worktree reset guard: archive capacity check "
+                            f"failed {_archive_dir}: {e}")
         except Exception as e:
             log.warning(f"worktree reset guard: archive cleanup failed {_archive_dir}: {e}")
     return res
+
+
+def find_archived_worktree_snapshot(repo_key: str, issue_num, agent_type: str,
+                                    *, task_id: str, worktree: str,
+                                    token: str = "") -> dict | None:
+    """按「任务 + 工作区 + 当前 head/脏状态」查找可复用的归档快照。
+
+    同一任务再次产生提交或未提交改动时，旧快照的 head/dirty 指纹不匹配，
+    必须重新归档，避免清理复用旧 bundle 后丢掉新内容。
+    """
+    if not task_id or not worktree:
+        return None
+    want_wt = os.path.abspath(worktree)
+    state = _worktree_dedupe_state(want_wt, token=token)
+    if state is None:
+        return None
+    for archive_dir in reversed(issue_archive_dirs(repo_key, issue_num, agent_type)):
+        try:
+            with open(os.path.join(archive_dir, MANIFEST_NAME),
+                      "r", encoding="utf-8") as f:
+                manifest = json.load(f)
+        except Exception as e:  # noqa: BLE001 - manifest 缺失/损坏不参与去重
+            log.warning(f"worktree reset guard: dedupe manifest unreadable "
+                        f"{archive_dir}: {e}")
+            continue
+        if str(manifest.get("task_id") or "") != str(task_id):
+            continue
+        if str(manifest.get("worktree") or "") != want_wt:
+            continue
+        if str(manifest.get("head") or "") != state["head"]:
+            continue
+        if list(manifest.get("dirty") or []) != state["dirty"]:
+            continue
+        if list(manifest.get("untracked") or []) != state["untracked"]:
+            continue
+        stored_digest = str(manifest.get("state_digest") or "")
+        if not stored_digest or stored_digest != state["digest"]:
+            continue
+        bundle = str(manifest.get("bundle_path")
+                     or os.path.join(archive_dir, BUNDLE_NAME))
+        if not os.path.isfile(bundle):
+            continue
+        return {"risk": True, "archived": True, "ok": True, "error": "",
+                "archive_dir": archive_dir, "bundle_path": bundle,
+                "record_path": reset_record_path(repo_key, issue_num, agent_type),
+                "record": manifest, "skipped": [], "deduplicated": True}
+    return None
+
+
+def archive_worktree_before_reset_idempotent(
+        wt_dir: str, repo_key: str, issue_num, agent_type: str,
+        token: str = "", base_branch: str = "", reason: str = "",
+        task_id: str = "") -> dict:
+    """「先归档、后清理/登记」统一前置入口：按任务+工作区+现场指纹幂等去重。
+
+    同一任务同一工作区且 head/dirty 状态未变时复用既有快照，避免推迟登记与后续
+    清理重复写整份归档；现场已变化或无 task_id（巡检/人工路径）时重新归档。
+    """
+    if wt_dir and task_id:
+        try:
+            existing = find_archived_worktree_snapshot(
+                repo_key, issue_num, agent_type, task_id=task_id,
+                worktree=wt_dir, token=token)
+        except Exception as e:  # noqa: BLE001 - 去重探测失败退回正常归档
+            log.warning(f"worktree reset guard: archive dedupe probe failed "
+                        f"{repo_key} issue={issue_num}: {e}")
+            existing = None
+        if existing:
+            return existing
+    return archive_worktree_before_reset(
+        wt_dir, repo_key, issue_num, agent_type, token=token,
+        base_branch=base_branch, reason=reason, task_id=task_id)
 
 
 def load_reset_record(repo_key: str, issue_num, agent_type: str) -> dict | None:

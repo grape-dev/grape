@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 
 from src.api.deps import get_current_user_or_api_key
+from src.domains.mgmt.auth.client_ip import get_client_ip
 from src.kernel.config import log
 from src.kernel.owner_db import db_pair
 
@@ -38,18 +39,6 @@ _write_queue: Queue = Queue(maxsize=_QUEUE_MAX)
 _writer_lock = threading.Lock()
 _writer_started = False
 _dropped_count = 0
-
-
-def _client_ip(request: Request) -> str:
-    peer = request.client.host if request.client else ""
-    if peer in ("127.0.0.1", "::1"):
-        real = (request.headers.get("x-real-ip") or "").strip()
-        if real:
-            return real
-        fwd = (request.headers.get("x-forwarded-for") or "").strip()
-        if fwd:
-            return fwd.split(",")[-1].strip()
-    return peer
 
 
 def _rate_allow(key: str) -> bool:
@@ -233,7 +222,7 @@ def _enqueue(entries: list[dict]) -> tuple[int, int]:
 
 @router.post("/report", operation_id="latency_report")
 async def report_latency(request: Request, user: dict = Depends(get_current_user_or_api_key)):
-    if not _rate_allow(_client_ip(request)):
+    if not _rate_allow(get_client_ip(request)):
         return JSONResponse(status_code=429, content={"ok": False, "error": "rate limited"})
 
     content_length = request.headers.get("content-length")
@@ -245,9 +234,14 @@ async def report_latency(request: Request, user: dict = Depends(get_current_user
         if declared > MAX_BODY_BYTES:
             return JSONResponse(status_code=413, content={"ok": False, "error": "payload too large"})
 
-    raw = await request.body()
-    if len(raw) > MAX_BODY_BYTES:
-        return JSONResponse(status_code=413, content={"ok": False, "error": "payload too large"})
+    chunks = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > MAX_BODY_BYTES:
+            return JSONResponse(status_code=413, content={"ok": False, "error": "payload too large"})
+        chunks.append(chunk)
+    raw = b"".join(chunks)
 
     try:
         body = json.loads(raw)

@@ -40,6 +40,7 @@ from src.domains.runtime.task_access import (
     ensure_task_user_access, load_user_visibility, task_visible,
 )
 from src.domains.runtime.engine.health import apply_runtime_state, parse_dt
+from src.domains.runtime.db_read import runtime_read
 
 _PROBE_SPAWN_FAIL_TRIP = max(1, int(os.environ.get("RUNTIME_PROBE_SPAWN_FAIL_TRIP", "50")))
 
@@ -341,7 +342,24 @@ def _cred_reject_metrics():
     return _CRED_REJECT_METRICS
 
 
-def _record_credential_rejection(ip: str, hash8: str, diag: str, now_ts: float | None = None) -> dict:
+def _record_credential_rejection(ip: str, hash8: str, diag: str, now_ts: float | None = None,
+                                  *, credential_id: int = 0, cred_hint: str = "",
+                                  device_name: str = "", engines: list | None = None,
+                                  runtime_ids: list | None = None,
+                                  candidate_engines: list | None = None,
+                                  token_hash: str = "") -> dict:
+    """滑动窗口计数 + 阈值聚合告警（双层抑制 + 归因字段，Issue #7375）。
+
+    返回 `{"count_in_window": int, "burst_alarm": bool}`——`burst_alarm=True` 表示本次
+    恰好触发一条聚合 ERROR。两层抑制：
+
+    - 第一层（既有）：per-master 进程内 (ip, hash8) 每窗口至多一条；
+    - 第二层（Issue #7375）：仅对墓碑命中 hash（diag=revoked_deleted）经 insight 墓碑表
+      `last_burst_alarm_at` 行内 CAS，同 hash 24h 全局一条（跨 master 单赢家）。
+      键空间有界：墓碑行只能由登录态 revoke 写入，公网 token 洪泛借不到这层键。
+
+    墓碑/抑制/指标任何失败都不得吞掉告警或改变 401（红线）：第二层异常按放行处理。
+    """
     import time as _time
     _now = _time.time() if now_ts is None else float(now_ts)
     _window = _cred_reject_window()
@@ -371,10 +389,30 @@ def _record_credential_rejection(ip: str, hash8: str, diag: str, now_ts: float |
             _m.labels(ip_bucket=_ipb, hash_bucket=_hb, diag=_d).inc()
         except Exception as _me:
             log.debug(f"credential reject metric inc failed: {_me}")
+    if _due and diag == "revoked_deleted" and token_hash:
+        try:
+            from src.domains.insight.public import burst_alarm_accept as _burst_accept
+            if not _burst_accept(token_hash):
+                _due = False
+        except Exception as _se:
+            log.debug(f"credential reject burst suppress skipped: {_se}")
     if _due:
+        _attr = ""
+        if credential_id:
+            _attr += f" credential={credential_id}"
+        if device_name:
+            _attr += f" device_name={_log_safe(device_name, 80)}"
+        if runtime_ids:
+            _attr += f" runtime_ids={list(runtime_ids)}"
+        if engines:
+            _attr += f" engines={list(engines)}"
+        if cred_hint:
+            _attr += f" {_log_safe(cred_hint, 200)}"
+        if candidate_engines:
+            _attr += f" candidate_engines={candidate_engines}"
         log.error(
             f"runtime credential rejected burst: {_count} rejection(s) within {_window:.0f}s "
-            f"from ip={ip} hash={hash8} diag={diag} — likely a revoked/rotated credential "
+            f"from ip={ip} hash={hash8} diag={diag}{_attr} — likely a revoked/rotated credential "
             f"still retrying register/heartbeat on one worker; re-issue it on the console "
             f"(device/credential matched by hash prefix) or stop that worker")
     return {"count_in_window": _count, "burst_alarm": _due}
@@ -412,15 +450,31 @@ def _credential_row_by_hash(h: str):
         return c.fetchone()
 
 
-def _credential_reject_diag(row) -> tuple[str, str, list]:
+def _credential_reject_diag(row, tombstone: dict | None = None) -> tuple[str, str, list]:
+    """由**已查出的**凭据行构造拒绝诊断：返回 (diag, cred_hint, candidate_engines)。
+
+    - 未命中（row=None）→ 先反查 insight 墓碑（Issue #7375，调用方已完成查询并传入
+      `tombstone`）：命中 → `diag=revoked_deleted`，带出吊销时快照的凭据 id/name/
+      device_name——凭据被吊销（物理删除）与 token 抄错从此可分。无墓碑/查询失败 →
+      `diag=unknown`（token 抄错或从未签发）。
+    - 命中非 active 行 → `diag=revoked`，带出凭据 id/name/device_name 与其引擎行
+      （id+name，运维对表引擎）；命中的 status 其它值原样带出。
+    - 引擎行只在命中凭据时才查一次（未知 token 的洪泛不会额外打库）；
+      墓碑命中时引擎行已随吊销级联删除，不再回查。
+    """
     if not row:
+        if tombstone:
+            _tb_id = int(tombstone.get("credential_id") or 0)
+            _hint = (f"cred id={_tb_id} name={tombstone.get('name')!r} "
+                     f"device={_log_safe(tombstone.get('device_name'), 80) or '-'} "
+                     f"status=deleted(revoked)")
+            return "revoked_deleted", _hint, []
         return "unknown", "", []
     try:
         _status = (row[3] or "").strip().lower() or "unknown"
         _hint = (f"cred id={row[0]} name={row[1]!r} device={_log_safe(row[2], 80) or '-'} "
                  f"status={row[3]}")
-        with db_lock:
-            c = db.cursor()
+        with _dbreg.read_cursor_for("runtime") as c:
             c.execute("SELECT id, name FROM agent_runtimes WHERE credential_id=? "
                       "ORDER BY id LIMIT 8", (row[0],))
             _engines = [[e[0], e[1]] for e in c.fetchall()]
@@ -431,16 +485,30 @@ def _credential_reject_diag(row) -> tuple[str, str, list]:
 
 
 def _credential_reject_fields(request: Request, token: str, hash8: str, row=None,
-                              diag_override: str | None = None) -> str:
+                              diag_override: str | None = None,
+                              token_hash: str = "",
+                              tombstone: dict | None = None) -> str:
+    """拒绝留痕的 #3878 定位字段串（**不写日志**，由 `_reject_credential` 并入摘要）。
+
+    顺带把本次拒绝计入 (ip, hash8) 滑动窗口与 Prometheus 计数——指标/告警独立于
+    #4347 的日志节流，被摘要抑制掉的拒绝仍在计数里可见（burst 阈值照常出声）。
+    `row` 为 `_auth_credential` 已查出的凭据行（同一次查询复用，不重复打库）；
+    `tombstone` 为 row=None 时 insight 墓碑反查结果（Issue #7375，调用方查好传入，
+    diag=revoked_deleted 的唯一来源）；`token_hash` 供跨 master 24h 持久抑制层寻键。
+    """
     ip = _client_ip(request)
     ua = (request.headers.get("User-Agent", "") or "")[:120]
     device_name, engines, runtime_ids = _request_body_fields(request)
     if diag_override is None:
-        diag, cred_hint, cand_engines = _credential_reject_diag(row)
+        diag, cred_hint, cand_engines = _credential_reject_diag(row, tombstone=tombstone)
     else:
         diag, cred_hint, cand_engines = diag_override, "", []
+    _cred_attr_id = int(row[0]) if row else int((tombstone or {}).get("credential_id") or 0)
     try:
-        _record_credential_rejection(ip, hash8, diag)
+        _record_credential_rejection(
+            ip, hash8, diag, credential_id=_cred_attr_id, cred_hint=cred_hint,
+            device_name=device_name, engines=engines, runtime_ids=runtime_ids,
+            candidate_engines=cand_engines, token_hash=token_hash)
     except Exception as _me:
         log.debug(f"credential reject metric/count skipped: {_me}")
     if diag_override == "bad_prefix":
@@ -478,15 +546,50 @@ def _credential_reject_fields(request: Request, token: str, hash8: str, row=None
 
 
 def _reject_credential(request: Request, ip: str, token: str, row, hash8: str,
-                       diag_override: str | None, detail_401: dict) -> NoReturn:
+                       diag_override: str | None, detail_401: dict,
+                       token_hash: str = "") -> NoReturn:
+    """401 拒绝统一出口：Issue #4347 预算/封禁 + Issue #3878 定位字段与聚合告警。
+
+    两条既有能力**合成一条 WARNING**：
+    - #4347 侧：计入 IP 失败预算（>10/min → 429 + Retry-After；>60/h → 短期封禁），
+      拒绝日志每 IP 每 60s 至多一条摘要（窗口累计次数 / 首末时间 / prefix / endpoint
+      集合），保留 `runtime credential rejected` 前缀兼容既有 Loki/Grafana 检索；
+    - #3878 侧：摘要追加 hash 前 8 位 / UA / device_name / 引擎名 / runtime_ids /
+      候选凭据诊断与引擎行，并按 (ip, hash8) 做滑动窗口聚合告警与 Prometheus 计数。
+    同一事件只写一条：分别写两条既破坏 #3878 复审要求的「拒绝日志恰好一条」，也会把
+    #4347 刚压下去的 741 条/小时刷屏重新放大。
+
+    `hash8` 由调用方给定（真实凭据取 sha256 前 8 位；非 `rta_` 前缀固定 `badprefix`，
+    不拿任意字符串当聚合/指标标签，避免键空间无界）。
+
+    Issue #7375（撤销归因 + 收口信号，全部 best-effort、**401 语义不变**）：
+    - `row=None` 且带 `token_hash` 时先反查 insight 墓碑（吊销=物理删除，行没了但
+      hash 快照还在）：命中 → `diag=revoked_deleted`、日志/台账带出凭据与设备，
+      并在 `detail_401` 增嵌 `credential_signal`（code=credential_revoked_deleted +
+      credential_id）——`code:401` 与 message 原样保留，旧消费方零感知；
+      新版 worker 识别该信号后立即 retire（不等 5 轮）。
+    - 墓碑查询/写入任何失败都回落 unknown / 不加信号：观测缺位绝不改变 401 返回。
+    """
+    _tombstone = None
+    if row is None and diag_override is None and token_hash:
+        try:
+            from src.domains.insight.public import lookup_tombstone as _lookup_tb
+            _tombstone = _lookup_tb(token_hash)
+        except Exception as _te:
+            log.debug(f"credential reject tombstone lookup skipped: {_te}")
     if diag_override == "bad_prefix":
         reason = "bad_prefix"
     elif row is None:
         reason = "not_found"
     else:
         reason = "inactive"
-    credential_id = int(row[0]) if row else 0
-    credential_status = str(row[3] or "") if row else ""
+    credential_id = int(row[0]) if row else int((_tombstone or {}).get("credential_id") or 0)
+    credential_status = (str(row[3] or "") if row
+                         else ("deleted" if _tombstone else ""))
+    if _tombstone and isinstance(detail_401, dict) and "credential_signal" not in detail_401:
+        detail_401 = {**detail_401,
+                      "credential_signal": {"code": "credential_revoked_deleted",
+                                            "credential_id": credential_id}}
     method = (request.method or "").upper()
     ip_log = _client_ip(request)
     _path = request.url.path if request.url else ""
@@ -505,7 +608,8 @@ def _reject_credential(request: Request, ip: str, token: str, row, hash8: str,
         _record = record_runtime_credential_reject
     except Exception as _ie:
         log.debug(f"runtime credential reject diagnostics unavailable: {_ie}")
-    fields = _credential_reject_fields(request, token, hash8, row, diag_override)
+    fields = _credential_reject_fields(request, token, hash8, row, diag_override,
+                                       token_hash=token_hash, tombstone=_tombstone)
     outcome = auth_failure_gate.record_failure(ip, fp, request.url.path)
     if outcome.log_line:
         log.warning(outcome.log_line + fields)
@@ -516,7 +620,8 @@ def _reject_credential(request: Request, ip: str, token: str, row, hash8: str,
         except Exception as _le:
             log.debug(f"runtime credential reject ledger skipped: {_le}")
     if outcome.retry_after:
-        raise _auth_throttled_exc(outcome.retry_after)
+        raise _auth_throttled_exc(outcome.retry_after, ban_key=ip,
+                                  peer=_peer_ip(request))
     raise HTTPException(status_code=401, detail=detail_401)
 
 
@@ -525,7 +630,7 @@ def _auth_credential(request: Request) -> int:
     ip = _auth_failure_key(request)
     _banned = auth_failure_gate.check_banned(ip)
     if _banned:
-        raise _auth_throttled_exc(_banned)
+        raise _auth_throttled_exc(_banned, ban_key=ip, peer=_peer_ip(request))
     if not token:
         try:
             log.debug(f"runtime credential rejected: anonymous request ip={_client_ip(request)}")
@@ -541,7 +646,8 @@ def _auth_credential(request: Request) -> int:
     if row and (row[3] or "") == "active":
         return row[0]
     _reject_credential(request, ip, token, row, h[:8], None,
-                       {"code": 401, "message": "runtime credential revoked or not found"})
+                       {"code": 401, "message": "runtime credential revoked or not found"},
+                       token_hash=h)
 
 
 @dataclass
@@ -558,7 +664,7 @@ def _require_credential_ctx(request: Request) -> CredentialContext:
     ip = _auth_failure_key(request)
     _banned = auth_failure_gate.check_banned(ip)
     if _banned:
-        raise _auth_throttled_exc(_banned)
+        raise _auth_throttled_exc(_banned, ban_key=ip, peer=_peer_ip(request))
     if not token:
         try:
             log.debug(f"runtime credential rejected: anonymous request ip={_client_ip(request)}")
@@ -570,25 +676,26 @@ def _require_credential_ctx(request: Request) -> CredentialContext:
         _reject_credential(request, ip, token, None, "badprefix", "bad_prefix",
                            {"code": 401, "message": "invalid runtime credential"})
     h = hashlib.sha256(token.encode()).hexdigest()
-    with db_lock:
-        c = db.cursor()
+    # runtime_credentials 归运行域：走域感知只读游标（单库/测试回落主库，三库走 runtime 连接）。
+    with _dbreg.read_cursor_for("runtime") as c:
         c.execute(
             "SELECT id, scope, owner_name, owner_id, repo_key "
             "FROM runtime_credentials WHERE token_hash=? AND status='active'", (h,))
         row = c.fetchone()
-        _ua_id = None
-        if row and (row[1] or "").strip().lower() == "user" and (row[2] or ""):
-            try:
-                from src.domains.mgmt import public as _mg_ua
-                _ua_id = _mg_ua.active_account_id_by_username(row[2]) or None
-            except Exception as _e_ua:
-                log.warning(f"whoami ctx: owner id resolution failed ({_e_ua})")
-        if row:
-            row = (row[0], row[1], row[2], row[3], row[4], _ua_id)
+    _ua_id = None
+    if row and (row[1] or "").strip().lower() == "user" and (row[2] or ""):
+        try:
+            from src.domains.mgmt import public as _mg_ua
+            _ua_id = _mg_ua.active_account_id_by_username(row[2]) or None
+        except Exception as _e_ua:  # noqa: BLE001
+            log.warning(f"whoami ctx: owner id resolution failed ({_e_ua})")
+    if row:
+        row = (row[0], row[1], row[2], row[3], row[4], _ua_id)
     if not row:
         _diag_row = _credential_row_by_hash(h)
         _reject_credential(request, ip, token, _diag_row, h[:8], None,
-                           {"code": 401, "message": "runtime credential revoked or not found"})
+                           {"code": 401, "message": "runtime credential revoked or not found"},
+                           token_hash=h)
     _scope = (row[1] or "global").strip().lower()
     if _scope == "user" and row[5]:
         _owner_id = str(row[5])
@@ -612,74 +719,56 @@ def _valid_ip_literal(value: str) -> str:
 
 
 def _cred_trusted_proxies() -> list:
+    from src.kernel.provider import get_mgmt_service as _get_mgmt_service
+
     try:
-        import ipaddress
-        _nets = []
-        for _item in (os.environ.get("TRUSTED_PROXY_IPS", "127.0.0.0/8,::1")
-                      or "").split(","):
-            _s = _item.strip()
-            if not _s:
-                continue
-            try:
-                _nets.append(ipaddress.ip_network(_s, strict=False))
-            except (ValueError, TypeError):
-                continue
-        return _nets
-    except Exception as _pe:
-        log.debug(f"trusted proxy list skipped: {_pe}")
+        return list(_get_mgmt_service().trusted_proxies() or [])
+    except Exception:
         return []
 
 
-def _is_trusted_proxy(ip: str, nets: list) -> bool:
+def _resolve_contract_client_ip(request: Request) -> str:
+    from src.kernel.provider import get_mgmt_service as _get_mgmt_service
+
+    peer = request.client.host if request.client else ""
     try:
-        import ipaddress
-        _a = ipaddress.ip_address(ip)
-    except (ValueError, TypeError):
-        return False
-    return any(_a in _n for _n in nets)
+        return _get_mgmt_service().resolve_client_ip(
+            peer or "",
+            request.headers.get("X-Forwarded-For", "") or "",
+            request.headers.get("X-Grape-Proxy-Mark", "") or "")
+    except Exception:
+        return peer
 
 
 def _client_ip(request: Request) -> str:
-    _peer = _valid_ip_literal(request.client.host if request.client else "")
-    xff = (request.headers.get("X-Forwarded-For", "") or "").strip()
-    if not _peer:
-        return "unknown"
-    if not xff:
-        return _peer
-    _nets = _cred_trusted_proxies()
-    if not _nets or not _is_trusted_proxy(_peer, _nets):
-        return _peer
-    _hops = [_h for _h in (_valid_ip_literal(_p) for _p in xff.split(",")) if _h]
-    for _hop in reversed(_hops):
-        if not _is_trusted_proxy(_hop, _nets):
-            return _hop
-    return _peer
+    return _valid_ip_literal(_resolve_contract_client_ip(request)) or "unknown"
+
+
+def _peer_ip(request: Request) -> str:
+    host = request.client.host if request.client else ""
+    return _valid_ip_literal(host) or host
 
 
 def _auth_failure_key(request: Request) -> str:
     peer = request.client.host if request.client else ""
     if not peer:
         return ""
-    _peer = _valid_ip_literal(peer)
-    if not _peer:
+    if not _valid_ip_literal(peer):
         return peer
-    xff = (request.headers.get("X-Forwarded-For", "") or "").strip()
-    _nets = _cred_trusted_proxies()
-    if not xff or not _nets or not _is_trusted_proxy(_peer, _nets):
-        return _peer
-    _hops = [_h for _h in (_valid_ip_literal(_p) for _p in xff.split(",")) if _h]
-    for _hop in reversed(_hops):
-        if not _is_trusted_proxy(_hop, _nets):
-            return _hop
-    return _peer
+    return _valid_ip_literal(_resolve_contract_client_ip(request)) or _valid_ip_literal(peer)
 
 
-def _auth_throttled_exc(retry_after: int) -> HTTPException:
+def _auth_throttled_exc(retry_after: int, ban_key: str = "", peer: str = "") -> HTTPException:
+    detail = {"code": 429,
+              "message": "too many runtime auth failures from this address, retry later",
+              "retry_after": retry_after}
+    if ban_key:
+        detail["ban_key"] = ban_key
+    if peer:
+        detail["peer"] = peer
     return HTTPException(
         status_code=429,
-        detail={"code": 429,
-                "message": "too many runtime auth failures from this address, retry later",
-                "retry_after": retry_after},
+        detail=detail,
         headers={"Retry-After": str(retry_after)})
 
 
@@ -692,6 +781,8 @@ class RuntimeRegBody(BaseModel):
     host_name: str = ""
     workdir: str = ""
     pid: int = 0
+    spec: str = ""
+    max_concurrent: int | None = None
 
 
 class RuntimeInfo(BaseModel):
@@ -723,6 +814,9 @@ class _HeartbeatBodyBase(BaseModel):
     bandwidth_mbps: float | None = None
     load_avg: str | None = None
     spec: str = ""
+    mem_available_mb: int | None = None
+    busy_slots: int | None = None
+    max_concurrent: int | None = None
     acp_state_db_bytes: float = 0.0
     acp_state_db_cleanup_counts: str = ""
     acp_state_db_bytes_freed_total: float = 0.0
@@ -856,6 +950,11 @@ def _require_credential(request: Request) -> int:
 
 
 def _credential_max_concurrent(cursor, credential_id) -> int:
+    """凭据的 worker 总并发上限用于回显（0/缺列=不限额，Issue #6734）。
+
+    register/heartbeat/whoami 让 worker 端感知服务端下发的上限；未迁移老库缺列时回退
+    0（不限额），不阻断主链路。
+    """
     try:
         cursor.execute(
             "SELECT COALESCE(max_concurrent, 0) FROM runtime_credentials WHERE id=?",
@@ -864,6 +963,115 @@ def _credential_max_concurrent(cursor, credential_id) -> int:
         return int(row[0] or 0) if row else 0
     except Exception:
         return 0
+
+
+def _spec_cores(spec) -> int | None:
+    import re as _re
+    match = _re.match(r"^\s*(\d+)\s*C", str(spec or ""), _re.IGNORECASE)
+    return int(match.group(1)) if match else None
+
+
+def _spec_max_concurrent_quota(spec) -> int | None:
+    cores = _spec_cores(spec)
+    if cores is None or cores < 1:
+        return None
+    return min(20, max(2, cores))
+
+
+def _runtime_credential_columns(c) -> set:
+    from src.kernel.ddl_safety import table_columns_probe
+    cols, err = table_columns_probe(c, "runtime_credentials")
+    return set() if err else set(cols)
+
+
+def _device_concurrency_correction(c, credential_id: int,
+                                   reported_override: int | None = None) -> int | None:
+    try:
+        cols = _runtime_credential_columns(c)
+        if "spec" not in cols:
+            return None
+        spec_expr = "COALESCE(spec, '')"
+        if "device_name" in cols:
+            row = c.execute(
+                f"SELECT COALESCE(device_name, ''), {spec_expr} FROM runtime_credentials WHERE id=?",
+                (int(credential_id),)).fetchone()
+        else:
+            row = c.execute(
+                f"SELECT '', {spec_expr} FROM runtime_credentials WHERE id=?",
+                (int(credential_id),)).fetchone()
+        if not row:
+            return None
+        device_key = str(row[0] or "").strip()
+        spec = row[1] or ""
+        worker_expr = ("COALESCE(rc.worker_max_concurrent, 0)"
+                       if "worker_max_concurrent" in cols else "0")
+        if device_key and "device_name" in cols:
+            c.execute(
+                f"SELECT rc.id, {worker_expr}, COUNT(ar.id), COALESCE(rc.spec, '') "
+                "FROM runtime_credentials rc "
+                "LEFT JOIN agent_runtimes ar ON ar.credential_id=rc.id "
+                "WHERE TRIM(COALESCE(rc.device_name, ''))=? "
+                f"GROUP BY rc.id, COALESCE(rc.spec, ''), {worker_expr}",
+                (device_key,))
+        else:
+            c.execute(
+                f"SELECT rc.id, {worker_expr}, COUNT(ar.id), COALESCE(rc.spec, '') "
+                "FROM runtime_credentials rc "
+                "LEFT JOIN agent_runtimes ar ON ar.credential_id=rc.id "
+                "WHERE rc.id=? "
+                f"GROUP BY rc.id, COALESCE(rc.spec, ''), {worker_expr}",
+                (int(credential_id),))
+        rows = c.fetchall() or []
+    except Exception as e:
+        log.debug(f"device concurrency check query failed cred={credential_id}: {e}")
+        return None
+    engines = 0
+    reported_total = 0
+    max_reported = 0
+    fallback_spec = ""
+    for row in rows:
+        try:
+            row_cid = int(row[0] or 0)
+            engines += max(0, int(row[2] or 0))
+            if row_cid == int(credential_id) and reported_override is not None:
+                reported = max(0, int(reported_override))
+            else:
+                reported = max(0, int(row[1] or 0))
+            reported_total += reported * max(0, int(row[2] or 0))
+            max_reported = max(max_reported, reported)
+            if not fallback_spec and row[3]:
+                fallback_spec = str(row[3])
+        except (TypeError, ValueError):
+            continue
+    quota = _spec_max_concurrent_quota(spec or fallback_spec)
+    if quota is None or engines <= 0 or reported_total <= quota:
+        return None
+    correction = max(2, quota // engines)
+    if correction >= max_reported:
+        log.warning(f"max_concurrent overprovision cannot be reduced further: "
+                    f"cred={credential_id} engines={engines} reported_total={reported_total} "
+                    f"quota={quota} floor={correction}")
+        return None
+    log.warning(
+        f"max_concurrent overprovision: cred={credential_id} engines={engines} "
+        f"reported_total={reported_total} > quota={quota}, correction={correction}")
+    return correction
+
+
+def _store_worker_concurrency_report(c, credential_id: int,
+                                     reported_max_concurrent: int | None,
+                                     spec: str = "") -> None:
+    try:
+        cols = _runtime_credential_columns(c)
+        if reported_max_concurrent is not None and "worker_max_concurrent" in cols:
+            c.execute(
+                "UPDATE runtime_credentials SET worker_max_concurrent=? WHERE id=?",
+                (max(0, int(reported_max_concurrent)), int(credential_id)))
+        if spec and "spec" in cols:
+            c.execute("UPDATE runtime_credentials SET spec=? WHERE id=?",
+                      (str(spec), int(credential_id)))
+    except Exception as e:
+        log.warning(f"worker concurrency report store failed cred={credential_id}: {e}")
 
 
 def _resolve_probe_fresh_window() -> int:
@@ -896,6 +1104,40 @@ def _parse_ri_platform(ri_raw) -> str:
     from src.domains.runtime.public import runtime_info_platform
     return runtime_info_platform(ri_raw)
 
+
+def _credential_runtime_type(c, credential_id: int) -> tuple[str, str]:
+    row = c.execute(
+        "SELECT cred_type, platform FROM runtime_credentials WHERE id=?",
+        (credential_id,)).fetchone()
+    cred_type = (str(row[0] or "").strip().lower() if row else "") or "worker"
+    platform = (str(row[1] or "").strip().lower() if row else "")
+    if cred_type == "sandbox":
+        return "cloud", "credential.cred_type"
+    if platform:
+        return "cloud", "credential.platform"
+    try:
+        from src.domains.contracts.sandbox_control import sandbox_provider_ids_by_credential
+        if sandbox_provider_ids_by_credential(int(credential_id)):
+            return "cloud", "provider_binding"
+    except Exception as _pb_e:
+        log.warning(f"runtime_register: provider binding lookup failed "
+                    f"credential={credential_id}: {_pb_e}")
+    return "local", "credential"
+
+
+def _provider_health_only_failure(rt: dict) -> bool:
+    if bool(rt.get("healthy", True)):
+        return False
+    llm = rt.get("llm_provider")
+    if not isinstance(llm, dict) or "ok" not in llm or bool(llm.get("ok")):
+        return False
+    alignment = rt.get("model_alignment")
+    if isinstance(alignment, dict) and str(alignment.get("status") or "").strip().lower() == "misaligned":
+        return False
+    if "healthy_without_provider" in rt:
+        return bool(rt.get("healthy_without_provider"))
+    return bool(str(rt.get("version") or "").strip())
+
 def _sanitize_ri_provider_id(ri_val, credential_id: int):
     try:
         obj = (json.loads(ri_val) if isinstance(ri_val, str) and ri_val.strip()
@@ -927,6 +1169,7 @@ def _sanitize_ri_provider_id(ri_val, credential_id: int):
 def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int = Depends(_require_credential)):
     registered = []
     instance_conflicts: list[dict] = []
+    registered_correction = None
     client_ip = _client_ip(request)
     _device_governance = "legacy"
     try:
@@ -999,6 +1242,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 log.debug(f"register owner_id align by username skipped ({cred_row[1]}): {_acc_e}")
         from src.domains.runtime.public import ensure_credential_uid, rebase_engine_uid_references
         from src.kernel.engine_uid import derive_engine_uid, cloud_anchor_from_runtime_info
+        _auth_runtime_type, _auth_runtime_source = _credential_runtime_type(c, credential_id)
         if not _cred_uid:
             _cred_uid = ensure_credential_uid(credential_id, c)
         skills_by_name = {}
@@ -1081,7 +1325,18 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
             _model_name = str(rt.get("model") or "").strip()[:120]
             _ri_val = _ri_sanitized
             _ri_platform = (rt.get("provider") or "").strip() or _parse_ri_platform(_ri_val)
-            _ri_type = (rt.get("runtime_type") or "").strip() or ("cloud" if _ri_platform else "local")
+            _payload_rt_raw = str(rt.get("runtime_type") or "").strip().lower()
+            if _payload_rt_raw:
+                from src.domains.runtime.engine.provider_check import normalize_runtime_type
+                if normalize_runtime_type(_payload_rt_raw) != _auth_runtime_type:
+                    log.warning(f"runtime_register: runtime_type mismatch engine={name} "
+                                f"credential={credential_id} payload={_payload_rt_raw} "
+                                f"server={_auth_runtime_type} source={_auth_runtime_source}; "
+                                f"using server value")
+            _ri_type = _auth_runtime_type
+            _reported_healthy = bool(rt.get("healthy", True))
+            if _auth_runtime_type == "cloud" and _provider_health_only_failure(rt):
+                _reported_healthy = True
             _prior_cloud = False
             if row:
                 rid = row[0]
@@ -1094,7 +1349,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                               + (", role_tags=?" if _role_tags_json else "")
                               + (", model_name=?, model_source='worker_report', model_reported_at=?" if _model_name else "")
                               + " WHERE id=?",
-                              (name, rt.get("version", ""), _register_healthy_guard(c, rid, bool(rt.get("healthy", True))),
+                              (name, rt.get("version", ""), _register_healthy_guard(c, rid, _reported_healthy),
                                rt.get("cli_path", ""), _ls_json, body.cli_version,
                                _engine_uid, _cred_uid,
                                _ri_val if isinstance(_ri_val, str) and _ri_val.strip() else "{}",
@@ -1109,7 +1364,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                               + (", role_tags=?" if _role_tags_json else "")
                               + (", model_name=?, model_source='worker_report', model_reported_at=?" if _model_name else "")
                               + " WHERE id=?",
-                              (name, rt.get("version", ""), _register_healthy_guard(c, rid, bool(rt.get("healthy", True))),
+                              (name, rt.get("version", ""), _register_healthy_guard(c, rid, _reported_healthy),
                                rt.get("cli_path", ""), _ls_json, body.cli_version)
                               + ((_role_tags_json,) if _role_tags_json else ())
                               + (( _model_name, datetime.now(timezone.utc).isoformat()) if _model_name else ())
@@ -1142,7 +1397,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
 
                         "INSERT INTO agent_runtimes (credential_id, name, display_name, `binary`, version, healthy, installed, status, last_seen_at, cli_path, scope, owner_id, local_skills, repo_key, worker_version, org_id, role_tags, engine_uid, credential_uid, runtime_info, provider, runtime_type, model_name, model_source, model_reported_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (credential_id, name, rt.get("display_name") or _display_fallback, name, rt.get("version", ""),
-                         1 if rt.get("healthy", True) else 0, 1, "online",
+                         _reported_healthy, 1, "online",
                          datetime.now(timezone.utc).isoformat(), rt.get("cli_path", ""), cred_scope, owner_id, _ls_json, cred_repo_key, body.cli_version, cred_org_id, _role_tags_json, _engine_uid, _cred_uid,
                          _ri_val if isinstance(_ri_val, str) and _ri_val.strip() else "{}",
                          _ri_platform, _ri_type,
@@ -1152,7 +1407,7 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                     c.execute(
                         "INSERT INTO agent_runtimes (credential_id, name, display_name, `binary`, version, healthy, installed, status, last_seen_at, cli_path, scope, owner_id, local_skills, repo_key, worker_version, org_id, role_tags, model_name, model_source, model_reported_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (credential_id, name, rt.get("display_name") or _display_fallback, name, rt.get("version", ""),
-                         1 if rt.get("healthy", True) else 0, 1, "online",
+                         _reported_healthy, 1, "online",
                          datetime.now(timezone.utc).isoformat(), rt.get("cli_path", ""), cred_scope, owner_id, _ls_json, cred_repo_key, body.cli_version, cred_org_id, _role_tags_json,
                          _model_name, "worker_report" if _model_name else "",
                          datetime.now(timezone.utc).isoformat() if _model_name else ""))
@@ -1185,7 +1440,9 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
             try:
                 from src.domains.runtime.engine import provider_check as _pc_reg
                 _pc_reg.apply_registration_state(
-                    c, rid, name, rt.get("llm_provider") if isinstance(rt.get("llm_provider"), dict) else None)
+                    c, rid, name,
+                    rt.get("llm_provider") if isinstance(rt.get("llm_provider"), dict) else None,
+                    runtime_type=_auth_runtime_type)
             except Exception as _pc_e:
                 log.warning(f"register: llm provider check failed for {name}: {_pc_e}")
             try:
@@ -1283,6 +1540,11 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
                 pass
             registered.append({"id": rid, "name": name,
                                "desired_plugins": _desired_plugins, "engine_uid": _engine_uid})
+        if body.max_concurrent is not None or body.spec:
+            _store_worker_concurrency_report(c, credential_id, body.max_concurrent, body.spec)
+        if body.max_concurrent is not None:
+            registered_correction = _device_concurrency_correction(
+                c, credential_id, int(body.max_concurrent))
         _cred_max = _credential_max_concurrent(c, credential_id)
         db.commit()
     probe_url = ""
@@ -1302,6 +1564,8 @@ def runtime_register(body: RuntimeRegBody, request: Request, credential_id: int 
              "max_concurrent": _cred_max}
     if instance_conflicts:
         _resp["instance_conflicts"] = instance_conflicts
+    if registered_correction is not None:
+        _resp["corrected_max_concurrent"] = registered_correction
     return _resp
 
 
@@ -1314,6 +1578,7 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
     now = datetime.now(timezone.utc).isoformat()
     client_ip = _client_ip(request)
     cancelled_tasks = []
+    _corrected = None
     with _runtime_cursor() as c:
         _set = ["last_seen_at=?", "last_ip=?"]
         _vals: list = [now, client_ip]
@@ -1337,9 +1602,19 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
         if _disk_reported:
             _set.append("disk_reported_at=?")
             _vals.append(now)
+        if body.mem_available_mb is not None:
+            _set.append("mem_available_mb=?")
+            _vals.append(body.mem_available_mb)
+            _set.append("mem_reported_at=?")
+            _vals.append(now)
         if body.spec:
             _set.append("spec=?")
             _vals.append(body.spec)
+        if body.max_concurrent is not None:
+            _mc_cols = _runtime_credential_columns(c)
+            if "worker_max_concurrent" in _mc_cols:
+                _set.append("worker_max_concurrent=?")
+                _vals.append(max(0, int(body.max_concurrent)))
         for _acp_col, _acp_val in (("acp_state_db_bytes", body.acp_state_db_bytes),
                                    ("acp_state_db_cleanup_counts", body.acp_state_db_cleanup_counts),
                                    ("acp_state_db_bytes_freed_total", body.acp_state_db_bytes_freed_total),
@@ -1588,19 +1863,27 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
             cancelled_tasks = [r[0] for r in rows]
 
             try:
-                for _rid in body.runtime_ids:
-                    c.execute(
-                        "SELECT COUNT(*) FROM agent_tasks "
-                        "WHERE runtime_id=? AND status IN ('dispatched','running')",
-                        (_rid,))
-                    _actual = c.fetchone()[0] or 0
-                    c.execute("SELECT busy_slots FROM agent_runtimes WHERE id=?", (_rid,))
-                    _busy = c.fetchone()[0] or 0
-                    if _busy != _actual:
-                        log.info(f"heartbeat busy_slots reconcile: runtime={_rid} "
-                                 f"busy={_busy} actual={_actual} -> reset")
-                        c.execute("UPDATE agent_runtimes SET busy_slots=? WHERE id=?",
-                                  (_actual, _rid))
+                if body.busy_slots is not None:
+                    _reported_busy = max(0, int(body.busy_slots))
+                    for _rid in body.runtime_ids:
+                        c.execute(
+                            "UPDATE agent_runtimes SET busy_slots=? "
+                            "WHERE id=? AND credential_id=?",
+                            (_reported_busy, _rid, credential_id))
+                else:
+                    for _rid in body.runtime_ids:
+                        c.execute(
+                            "SELECT COUNT(*) FROM agent_tasks "
+                            "WHERE runtime_id=? AND status IN ('dispatched','running')",
+                            (_rid,))
+                        _actual = c.fetchone()[0] or 0
+                        c.execute("SELECT busy_slots FROM agent_runtimes WHERE id=?", (_rid,))
+                        _busy = c.fetchone()[0] or 0
+                        if _busy != _actual:
+                            log.info(f"heartbeat busy_slots reconcile: runtime={_rid} "
+                                     f"busy={_busy} actual={_actual} -> reset")
+                            c.execute("UPDATE agent_runtimes SET busy_slots=? WHERE id=?",
+                                      (_actual, _rid))
             except Exception as _bre:
                 log.warning(f"heartbeat busy_slots reconcile failed: {_bre}")
             try:
@@ -1637,12 +1920,16 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                                  engine_type=_et_hb)
             except Exception as _at_e:
                 log.warning(f"heartbeat agent_tags derive failed: {_at_e}")
+        if body.max_concurrent is not None:
+            _corrected = _device_concurrency_correction(
+                c, credential_id, int(body.max_concurrent))
         _cred_max = _credential_max_concurrent(c, credential_id)
         try:
             c.connection.commit()
         except Exception:
             db.commit()
 
+    _log_ingest: dict | None = None
     if body.log_lines:
         import os as _os, json as _json
         from src.kernel.config import LOG_DIR
@@ -1672,6 +1959,8 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                 }
                 _wf_fp.write(_json.dumps(_entry, ensure_ascii=False) + "\n")
         _fb_rid = _log_line_rid_fallback(body.runtime_ids)
+        _log_ingest = {"received": len(body.log_lines), "stored": 0,
+                       "failed": len(body.log_lines), "ok": False}
         try:
             import re as _re
             from src.domains.insight import public as _obs_public
@@ -1700,9 +1989,18 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
                       "task_id": ll.task_id or "",
                       "runtime_id": (ll.runtime_id or 0) or _rid_for_log(ll.message or "")}
                      for ll in body.log_lines]
-            _obs_public.ingest_logs(_recs, default_source=_wname or f"worker-{credential_id}")
+            _ingested = _obs_public.ingest_logs_result(
+                _recs, default_source=_wname or f"worker-{credential_id}")
+            _log_ingest.update({
+                "stored": int(_ingested.get("stored") or 0),
+                "failed": int(_ingested.get("failed") or 0),
+                "ok": bool(_ingested.get("ok")),
+            })
+            if _ingested.get("error"):
+                _log_ingest["error"] = str(_ingested.get("error"))[:200]
         except Exception as _ole:
             log.warning(f"obs_log worker ingest failed: {_ole}")
+            _log_ingest["error"] = str(_ole)[:200]
 
     _declared_fields = getattr(body, "model_fields_set", ())
     if "capabilities" in _declared_fields or "worker_version" in _declared_fields:
@@ -1726,9 +2024,12 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
     _wake_claim_runtimes = [int(_c.get("runtime_id") or 0) for _c in _wake_claims
                             if _c.get("task_id")]
 
-    return {"status": "ok", "cancelled_tasks": cancelled_tasks, "latest_version": _latest_ver,
-            "wake_claim_runtimes": _wake_claim_runtimes, "wake_claims": _wake_claims,
-            "max_concurrent": _cred_max}
+    _resp = {"status": "ok", "cancelled_tasks": cancelled_tasks, "latest_version": _latest_ver,
+             "wake_claim_runtimes": _wake_claim_runtimes, "wake_claims": _wake_claims,
+             "max_concurrent": _cred_max, "log_ingest": _log_ingest}
+    if _corrected is not None:
+        _resp["corrected_max_concurrent"] = _corrected
+    return _resp
 
 
 @router.get("/admin/event-bus", operation_id="runtime_event_bus", summary="Event bus debug")
@@ -1874,6 +2175,7 @@ def _attach_dispatch_block(rows: list[dict]) -> None:
             "dispatch_blocked": bool(_dec.get("dispatch_blocked")),
             "dispatch_block_reason": _dec.get("dispatch_block_reason") or "",
             "dispatch_block_detail": _dec.get("dispatch_block_detail") or {},
+            # Issue #6734：worker（凭据）维度 active/max 与认领链同尺子暴露。
             "worker_active": _dec.get("worker_active"),
             "worker_max_concurrent": _dec.get("worker_max_concurrent") or 0,
         }
@@ -2389,6 +2691,9 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
                 _ee_env = {}
     except Exception as _ee_err:
         log.warning(f"runtime_task_env: env_extra merge failed task={task_id}: {_ee_err}")
+    # Issue #6913：任务环境组装是默认未绑定场景（engine_runtime_ids=[]）的实际执行点——
+    # 派发期池为空时 reconcile 无法确定目标，这里按任务的真实 runtime 把节点声明合并进
+    # desired_plugins，覆盖默认配置。失败不阻断 env 下发。
     _scene_6913 = str(env.get("GRAPE_SCENE_ID") or "").strip()
     if _scene_6913 and _task_runtime_id:
         try:
@@ -2396,7 +2701,7 @@ def runtime_task_env(task_id: str, credential_id: int = Depends(_require_credent
             reconcile_declared_plugins(
                 [_task_runtime_id], _scene_6913, repo_key=task_repo_key,
                 agent_type=_task_agent_type, user_id=str(user_id or 0))
-        except Exception as _plg_e:
+        except Exception as _plg_e:  # noqa: BLE001 - 插件 reconcile 失败不得阻断任务执行
             log.warning(f"runtime_task_env plugin reconcile failed for task={task_id}: {_plg_e}")
 
     _llm_payload = _assemble_llm_credentials(env, task_id, user_id, task_repo_key)
@@ -3434,6 +3739,8 @@ def get_task_detail(task_id: str, user: dict = Depends(require_no_session_token_
     from src.domains.runtime.engine.env_extra_security import redact_env_extra
     _raw_env = task.get("env_extra") or {}
     _env_extra = redact_env_extra(_raw_env)
+    # Issue #6890：派发期声明注入审计（仅变量名/状态，无值）随快照返回，
+    # 任务卡片据此展示「缺失变量」，而不是等任务执行途中报错。
     from src.domains.runtime.pipeline.dispatch_env_declaration import (
         parse_dispatch_env_audit,
     )
@@ -4163,10 +4470,7 @@ def _scan_engine_skills_detail(engine_name: str) -> list[dict]:
 @router.post("/runtimes/{runtime_id}/refresh-skills", operation_id="runtime_refresh_skills", summary="Rescan runtime skills", description="Rescans an engine's local skills and returns the detail list. Local engines scan directly; remote workers set pending_skill_scan and report on the next claim.")
 @audited
 def runtime_refresh_skills(runtime_id: int, force: bool = False, user: dict = Depends(require_no_session_token)):
-    from src.kernel.session_manager import db, db_lock
-
-    with db_lock:
-        c = db.cursor()
+    with _runtime_cursor() as c:
         c.execute("SELECT name, credential_id, pending_skill_scan, skill_scan_result FROM agent_runtimes WHERE id=?", (runtime_id,))
         row = c.fetchone()
     if not row:
@@ -4176,11 +4480,11 @@ def runtime_refresh_skills(runtime_id: int, force: bool = False, user: dict = De
     if cred_id == 0:
         skill_details = _scan_engine_skills_detail(engine_name)
         _ls_json = json.dumps([s["name"] for s in skill_details], ensure_ascii=False)
-        with db_lock:
-            c = db.cursor()
+        with _runtime_cursor() as c:
             c.execute("UPDATE agent_runtimes SET local_skills=?, skill_scan_result=?, pending_skill_scan=0 WHERE id=?",
                       (_ls_json, json.dumps(skill_details, ensure_ascii=False), runtime_id))
-            db.commit()
+            if not _dbreg.uses_own_dsn("runtime"):
+                db.commit()
         return {"skills": skill_details, "count": len(skill_details), "status": "done"}
 
     if pending:
@@ -4193,19 +4497,16 @@ def runtime_refresh_skills(runtime_id: int, force: bool = False, user: dict = De
         _cached = json.loads(scan_result)
         return {"skills": _cached, "count": len(_cached), "status": "done", "cached": True}
 
-    with db_lock:
-        c = db.cursor()
+    with _runtime_cursor() as c:
         c.execute("UPDATE agent_runtimes SET pending_skill_scan=1, skill_scan_result='' WHERE id=?", (runtime_id,))
-        db.commit()
+        if not _dbreg.uses_own_dsn("runtime"):
+            db.commit()
     return {"status": "pending", "skills": [], "count": 0}
 
 
 @router.post("/runtimes/{runtime_id}/skills-report")
 def runtime_skills_report(runtime_id: int, body: dict, credential_id: int = Depends(_require_credential)):
-    from src.kernel.session_manager import db, db_lock
-
-    with db_lock:
-        c = db.cursor()
+    with _runtime_cursor() as c:
         c.execute("SELECT credential_id FROM agent_runtimes WHERE id=?", (runtime_id,))
         row = c.fetchone()
     if not row or row[0] != credential_id:
@@ -4216,11 +4517,11 @@ def runtime_skills_report(runtime_id: int, body: dict, credential_id: int = Depe
     _ls_json = json.dumps(skill_names, ensure_ascii=False)
     _result_json = json.dumps(skills, ensure_ascii=False)
 
-    with db_lock:
-        c = db.cursor()
+    with _runtime_cursor() as c:
         c.execute("UPDATE agent_runtimes SET local_skills=?, skill_scan_result=?, pending_skill_scan=0 WHERE id=?",
                   (_ls_json, _result_json, runtime_id))
-        db.commit()
+        if not _dbreg.uses_own_dsn("runtime"):
+            db.commit()
     return {"status": "ok"}
 
 
@@ -4430,8 +4731,7 @@ def set_runtime_scene_tags(runtime_id: int, body: SceneTagsBody,
         if t not in seen:
             seen.add(t)
             deduped.append(t)
-    with db_lock:
-        c = db.cursor()
+    with _runtime_cursor() as c:
         c.execute("SELECT 1 FROM agent_runtimes WHERE id=?", (runtime_id,))
         if not c.fetchone():
             raise HTTPException(status_code=404, detail={"code": 404, "message": "runtime not found"})
@@ -4451,7 +4751,8 @@ def set_runtime_scene_tags(runtime_id: int, body: SceneTagsBody,
                 _et_c = ""
             sync_derived_agent_tags(c, runtime_id, row[0], _cred_scope, deduped, row[3] or "",
                                     engine_type=_et_c)
-        db.commit()
+        if not _dbreg.uses_own_dsn("runtime"):
+            db.commit()
     log.info(f"Runtime scene_tags set: rid={runtime_id} scene_tags={deduped} (derived tags synced)")
     return {"scene_tags": deduped}
 
@@ -4469,13 +4770,13 @@ def set_runtime_alias(runtime_id: int, body: AliasBody,
     alias = (body.alias or "").strip()
     if len(alias) > 64:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "alias 最长 64 字符"})
-    with db_lock:
-        c = db.cursor()
+    with _runtime_cursor() as c:
         c.execute("SELECT 1 FROM agent_runtimes WHERE id=?", (runtime_id,))
         if not c.fetchone():
             raise HTTPException(status_code=404, detail={"code": 404, "message": "runtime not found"})
         c.execute("UPDATE agent_runtimes SET alias=? WHERE id=?", (alias, runtime_id))
-        db.commit()
+        if not _dbreg.uses_own_dsn("runtime"):
+            db.commit()
     log.info(f"Runtime alias set: rid={runtime_id} alias={alias!r}")
     return {"alias": alias}
 
@@ -5110,8 +5411,7 @@ def _task_provider_context(task_id: str) -> dict:
     if not str(task_id or "").strip():
         return {}
     try:
-        with db_lock:
-            c = db.cursor()
+        with runtime_read(db) as c:
             c.execute("SELECT t.issue_id, t.repo_key, t.runtime_id, r.provider_id "
                       "FROM agent_tasks t LEFT JOIN agent_runtimes r ON r.id=t.runtime_id "
                       "WHERE t.id=?", (str(task_id),))
@@ -6733,6 +7033,8 @@ def runtime_tags_probe_signal(body: RuntimeTagsProbeSignalBody,
                 f"scene={body.scene or '-'} code={body.code or '-'}")
     return {"status": "ok"}
 
-from src.domains.runtime.routes import pr_review_anchor as _pr_review_anchor_routes
+# Issue #6859：逐 (repo, PR) 审查锚点读写（GET / PUT /api/runtime/pr-review-anchor）。
+# 并入 runtime.router，使 main/worker 进程与合并契约同时获得该端点，无需各处重复挂载。
+from src.domains.runtime.routes import pr_review_anchor as _pr_review_anchor_routes  # noqa: E402
 
 router.include_router(_pr_review_anchor_routes.router)

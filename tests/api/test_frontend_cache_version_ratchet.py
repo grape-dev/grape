@@ -21,10 +21,10 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '488',
-        'api.js': '46',
+        'all-views.css': '491',
+        'api.js': '47',
         'app.css': '27',
-        'app.js': '397',
+        'app.js': '399',
         'auth.css': '1',
         'auto-recovery.js': '2',
         'browser-check.js': '1',
@@ -32,7 +32,7 @@ FROZEN = {
         'echarts.min.js': '1',
         'faro-web-sdk.iife.js': '1',
         'faro-web-tracing.iife.js': '1',
-        'faro.js': '9',
+        'faro.js': '10',
         'host-status.js': '1',
         'marked.min.js': '1',
         'oauth-buttons.js': '2',
@@ -54,14 +54,14 @@ FROZEN = {
         'tokens.css': '10',
     },
     'register.html': {
-        'api.js': '46',
+        'api.js': '47',
         'app.css': '27',
         'auth.css': '1',
         'auth.js': '8',
         'pwd-blocklist.js': '3',
     },
     'forgot.html': {
-        'api.js': '46',
+        'api.js': '47',
         'app.css': '27',
         'auth.css': '1',
         'auth.js': '8',
@@ -164,7 +164,7 @@ def test_register_and_forgot_agree():
 
 # all-views.css 与其源的（页面版本, 内容指纹）配对登记
 # 2026-12-24（rebase 到 dev 880a3605 并集）：dev 侧与 PR 侧各自改了 view 样式（双侧同号 453）→ 并集再抬一档 453→454，重算指纹。
-ALL_VIEWS = ('488', '22d33452b780283a')
+ALL_VIEWS = ('491', '8bafb306a252a648')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 
@@ -196,7 +196,7 @@ def _all_views_fingerprint() -> str:
 # app.js 是壳页最后一块「整数计数」键：内容一改就必须抬号，否则同号 URL 会命中旧
 # 缓存（工作台收不到切仓事件、提示不刷新）——与 #7036 要治的「同号下发两份」同一类。
 # 这里按（版本, 内容指纹）配对钉住，改内容不抬号即红。
-APP_JS = ('397', 'fd732b55563249bc')
+APP_JS = ('399', 'c1ea3aedba8930c8')
 
 def _app_js_fingerprint() -> str:
     import hashlib

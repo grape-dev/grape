@@ -208,7 +208,7 @@ def materialize_skill_files_atomic(skills_root: str, skill_name: str, files: dic
                 return _fail(f"illegal relative path: {rel}")
             dest = os.path.join(tmp_dir, rel)
             os.makedirs(os.path.dirname(dest), exist_ok=True)
-            with open(dest, "w", encoding="utf-8") as f:
+            with open(dest, "w", encoding="utf-8", newline="") as f:
                 f.write(content if isinstance(content, str) else str(content))
             expected.append(rel)
         ok, missing, _extra, _vd = validate_skill_dir(tmp_dir, expected)
@@ -427,7 +427,7 @@ def write_skill_fallback(skills_root: str, skill_name: str,
             return False
         os.makedirs(dst, exist_ok=True)
         content = skill_fallback_notice_text(skill_name, reason, stage, skills_root)
-        with open(os.path.join(dst, FALLBACK_FILENAME), "w", encoding="utf-8") as f:
+        with open(os.path.join(dst, FALLBACK_FILENAME), "w", encoding="utf-8", newline="") as f:
             f.write(content)
         _log_fallback.warning(
             f"[skill] fallback file written: skill={skill_name} "
@@ -670,7 +670,7 @@ def _atomic_write_text(dest: str, content: str) -> None:
     os.makedirs(parent, exist_ok=True)
     tmp = f"{dest}.tmp-{uuid.uuid4().hex[:8]}"
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
+        with open(tmp, "w", encoding="utf-8", newline="") as f:
             f.write(content)
         os.replace(tmp, dest)
     except Exception:

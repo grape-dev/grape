@@ -922,6 +922,8 @@
     "repo_not_found": "Cannot open this link: the repository does not exist, is not managed, or you lack access"
   },
   "boot": {
+    "watchdog_error_title": "Page failed to load",
+    "watchdog_error_body": "A startup error was detected. Please retry or clear the cache and reload.",
     "watchdog_title": "Still loading",
     "watchdog_body": "The server is responding slowly after {secs} seconds. You can wait a bit longer, or retry below.",
     "watchdog_retry": "Retry",

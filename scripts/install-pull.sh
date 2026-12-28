@@ -270,7 +270,7 @@ else
   PIP_CMD="$VENV/bin/pip"
 fi
 
-WORKER_DEPS="aiohttp bcrypt click httpx cubesandbox devbox-sdk requests cryptography fastapi pyyaml pymysql dbutils prometheus-client ruff pytest pytest-asyncio pytest-timeout sqlalchemy"
+WORKER_DEPS="aiohttp bcrypt click httpx cubesandbox devbox-sdk requests cryptography fastapi pyyaml pymysql dbutils prometheus-client ruff pytest pytest-asyncio pytest-timeout sqlalchemy opentelemetry-sdk opentelemetry-exporter-otlp-proto-http lark-oapi"
 PIP_INDEX="${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
 _deps_installed() { "$VENV/bin/python" -c 'import aiohttp' >/dev/null 2>&1; }
 if _deps_installed; then
@@ -288,6 +288,44 @@ else
   if ! "$PIP_CMD" install --quiet -i "$PIP_INDEX" --retries 3 --timeout 30 $WORKER_DEPS; then
     fail "Dependency install failed -- set PIP_INDEX_URL to a reachable pip mirror and retry"
   fi
+fi
+
+if _smoke_err="$("$VENV/bin/python" - "$INSTALL_DIR" 2>&1 <<'PY'
+import importlib
+import sys
+
+install_dir = sys.argv[1]
+sys.path.insert(0, install_dir)
+modules = (
+    "src.kernel.config",
+    "src.kernel.lock",
+    "src.lock",
+    "src.kernel.session_manager",
+    "src.domains.runtime.engine.agent",
+    "src.domains.runtime.engine.branch_guard",
+    "src.domains.runtime.vcs.api_client",
+    "src.kernel.otel",
+    "src.api.deps",
+    "src.api.auth_caps",
+    "src.api.contracts_wiring",
+    "opentelemetry.sdk",
+    "lark_oapi",
+)
+missing = []
+for name in modules:
+    try:
+        importlib.import_module(name)
+    except Exception as exc:
+        missing.append("%s (%s: %s)" % (name, exc.__class__.__name__, exc))
+if missing:
+    print("; ".join(missing))
+    raise SystemExit(1)
+PY
+)"; then
+  log "New code import smoke check passed"
+else
+  log "!!! New code import smoke check failed: $_smoke_err"
+  fail "New worker package import smoke check failed (bad package or missing capability dependency); install/upgrade aborted, old code untouched"
 fi
 
 # ===== 4. env file (whoami-derived trio; the worker never recomputes identity) =====

@@ -19,6 +19,9 @@ CASCADE_NOTICE = "系统补偿，原始回报丢失"
 
 CASCADE_CAUSE_NOTICE = "系统补偿"
 
+_CANCELLED = "cancelled"
+_CANCELLED_ERROR_TYPE = "CancelledByUser"
+
 MAX_ORIGINAL_ERROR_CHARS = 320
 
 FAILURE_PHASE_CASCADE_CONVERGE = "cascade_converge"
@@ -194,6 +197,8 @@ def build_cascade_result(*, task_status: str, prev_event_status: str,
     _st = (task_status or "").strip()
     _err = (original_error or "").strip()
     _reason = (original_reason or "").strip()
+    if not _reason and _st == _CANCELLED:
+        _reason = _CANCELLED
     _head = CASCADE_CAUSE_NOTICE if (_err or _reason) else CASCADE_NOTICE
     _parts = [
         _head,
@@ -203,7 +208,7 @@ def build_cascade_result(*, task_status: str, prev_event_status: str,
     ]
     if _err:
         _parts.append(f"原始错误={_err}")
-    elif not _reason:
+    elif not (_reason or _st == _CANCELLED):
         _parts.append("原始错误=缺失")
     if _reason and _reason != _err:
         _parts.append(f"{UNCONVERGED_REASON_MARKER}{_reason}")
@@ -276,15 +281,20 @@ def is_lock_aborted_compensation(*, result_text: str = "",
 
 
 def is_sourceless_compensation(*, result_text: str = "", cascade_reason: str = "",
-                               failure_info: Any = None) -> bool:
+                               failure_info: Any = None, task_status: str = "") -> bool:
     if (cascade_reason or "").strip() != REASON_SYNTHESIZED:
         return False
     if is_lock_aborted_compensation(result_text=result_text, failure_info=failure_info):
+        return False
+    if (task_status or "").strip() == _CANCELLED:
         return False
     _info = failure_info if isinstance(failure_info, dict) else {}
     if _info:
         if (_info.get("error_code") == ERROR_CODE_CASCADE_CONVERGE
                 or _info.get("phase") == FAILURE_PHASE_CASCADE_CONVERGE):
+            return False
+        if (str(_info.get("phase") or "").strip() == _CANCELLED
+                or str(_info.get("error_type") or "").strip() == _CANCELLED_ERROR_TYPE):
             return False
         if _info.get("original_report_missing") is True:
             return True

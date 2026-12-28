@@ -13,9 +13,14 @@ from src.domains.runtime.a2a_repo_scope import (
     normalize_a2a_repository,
 )
 from src.domains.runtime.slotted_state import build_annotations, init_slotted
+from src.domains.runtime.engine.qa_review_dispatch_guard import ancestor_memo_scope
 
 
-_DEFAULT_DISPATCH_TIMEOUT_SECONDS = 30.0
+# Issue #5434：dispatch timeout 纯 env 驱动，无硬编默认值。
+# GRAPE_A2A_DISPATCH_TIMEOUT 显式设置才生效；未设/None=禁用（不超时，wait_for 等到完成）。
+# 数值口径：需 bus.emit(handoff) 端到端 p99 实测后收敛，登记于
+# docs/issue-5418/pending-values.md 代登记节。
+_DEFAULT_DISPATCH_TIMEOUT_SECONDS = None
 _DEFAULT_TARGET_NODE = role_to_legacy(ENTRY_ROLE)
 
 
@@ -23,13 +28,15 @@ class A2ADispatchTimeout(RuntimeError):
     pass
 
 
-def _dispatch_timeout_seconds() -> float:
+def _dispatch_timeout_seconds() -> float | None:
+    _env = os.environ.get("GRAPE_A2A_DISPATCH_TIMEOUT")
+    if not _env:
+        return None  # env 未设 = 禁用超时
     try:
-        _v = float(os.environ.get("GRAPE_A2A_DISPATCH_TIMEOUT",
-                                  str(_DEFAULT_DISPATCH_TIMEOUT_SECONDS)))
+        _v = float(_env)
     except Exception:
-        _v = _DEFAULT_DISPATCH_TIMEOUT_SECONDS
-    return _v if _v > 0 else _DEFAULT_DISPATCH_TIMEOUT_SECONDS
+        return None
+    return _v if _v > 0 else None
 
 
 _HANDOFF_DEFER_EXECUTOR = ThreadPoolExecutor(max_workers=2,
@@ -280,18 +287,44 @@ def _queued_dispatch_response(seq: int, agent_name: str, info: dict, reason: str
 def requeue_a2a_on_engine_unreachable(
         repo_key: str, seq: int, agent_name: str, evt: dict, issue_number="",
         reason: str = "engine_unreachable", runtime_id: int = 0, backend: str = "",
-        skill_name: str = "", skill_id: int = 0, skill_path: str = "") -> dict | None:
+        skill_name: str = "", skill_id: int = 0, skill_path: str = "",
+        defer_seconds: float = 0) -> dict | None:
     from src.domains.runtime.event_store import requeue_a2a_event_engine_unreachable
     info = requeue_a2a_event_engine_unreachable(
         int(seq or 0), reason=reason or "engine_unreachable",
         dispatch_evt=evt if isinstance(evt, dict) else None,
         runtime_id=runtime_id, backend=backend, skill_name=skill_name,
-        skill_id=skill_id, skill_path=skill_path)
+        skill_id=skill_id, skill_path=skill_path, defer_seconds=defer_seconds)
     if not info:
         return None
     return _queued_dispatch_response(
         seq, agent_name, info, reason or "engine_unreachable",
         "目标引擎当前不可达；事件已进入持久排队，引擎恢复后自动续投，无需人工 redispatch")
+
+
+def _a2a_capacity_busy_response(repo_key: str, seq: int, agent_name: str, evt: dict,
+                               issue_number="", reason: str = "engine_capacity_busy",
+                               runtime_id: int = 0, backend: str = "",
+                               skill_name: str = "", skill_id: int = 0,
+                               skill_path: str = "") -> dict:
+    q = requeue_a2a_on_engine_unreachable(
+        repo_key, seq, agent_name, evt, issue_number, reason,
+        runtime_id=runtime_id, backend=backend, skill_name=skill_name,
+        skill_id=skill_id, skill_path=skill_path, defer_seconds=30)
+    if q:
+        return q
+    log.warning(f"A2A #4516: capacity busy requeue failed seq={seq}, skip round")
+    if int(seq or 0) > 0:
+        try:
+            from src.domains.runtime.event_store import update_event_status
+            update_event_status(
+                int(seq), "skipped",
+                result=(f"engine_capacity_busy: {reason}")[:500])
+        except Exception as _ue:
+            log.warning(f"A2A #4516: mark capacity busy skipped failed seq={seq}: {_ue}")
+    return {"status": "skipped", "seq": int(seq or 0),
+            "agent": agent_name, "skipped": "engine_capacity_busy",
+            "reason": reason}
 
 
 def requeue_a2a_on_rate_limited(
@@ -959,6 +992,8 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
             ext["GRAPE_TARGET_BASE_SHA"] = fields["target_base_sha"]
             if fields.get("target_base_ref"):
                 ext["GRAPE_TARGET_BASE_REF"] = fields["target_base_ref"]
+                from src.kernel.sha_snapshot import inject_article_target_branch_env
+                inject_article_target_branch_env(ext, base_ref=fields["target_base_ref"])
             evt["_env_extra"] = ext
     if int(seq or 0) > 0:
         try:
@@ -1092,6 +1127,7 @@ def _enforce_dispatch_pre_gates(repo_key: str, seq: int, agent_name: str,
                         "session. Use force=true or reissue to override manually.")}
 
 
+@ancestor_memo_scope
 def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                      skill_name: str = "", skill_id: int = 0, skill_path: str = "",
                      runtime_id: int = 0, backend: str = "", issue_number="",
@@ -1615,8 +1651,18 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                  f"({_directive.get('engine_name') or '-'}) locked, "
                  f"pick_engine/scene pool skipped, seq={seq}")
     else:
+        _a2a_pick_out: dict = {}
         engine_id = pick_engine(repo_key, agent_name, fallback_runtime_id=runtime_id or 0,
-                                scene_id=_a2a_scene, user_id=_a2a_scene_uid)
+                                scene_id=_a2a_scene, user_id=_a2a_scene_uid,
+                                decision_out=_a2a_pick_out)
+        if engine_id is None and _a2a_pick_out.get("capacity_blocked"):
+            _busy_reason = (f"所有可用 device 容量超阈值（CPU/负载/内存/槽位，agent={agent_name}），"
+                            f"任务保持排队等待下一周期")
+            log.info(f"A2A #4558: {_busy_reason}, seq={seq}")
+            return _a2a_capacity_busy_response(
+                repo_key, seq, agent_name, evt, issue_number, _busy_reason,
+                runtime_id=runtime_id, backend=backend,
+                skill_name=skill_name, skill_id=skill_id, skill_path=skill_path)
     from src.domains.runtime.pipeline.event_pipeline import (
         _resolve_transient_dispatch_retry_5098 as _resolve_retry_5098)
     from src.domains.runtime.engine.engine_select import POOL_SOURCE_SCENE_MISSING as _PSM_5098
@@ -1653,10 +1699,20 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                     "确认目标引擎在线后使用同一 payload 重试；事件已带目标节点与失败阶段")))
         except Exception as _swallow_e:
             log.warning(f"run_a2a_dispatch: swallowed exception: {_swallow_e}")
-            _record_swallowed("a2a_dispatch.run_a2a_dispatch")
+            _record_swallowed("a2a_dispatch.run_a2a_dispatch.no_engine")
         return {"status": "failed", "seq": int(seq or 0), "agent": agent_name, "error": f"no available engine for agent '{agent_name}' (repo={repository}): 目标引擎不可用，任务未派发，请按失败降级流程处理"}
     from src.domains.runtime.pipeline.event_pipeline import is_plugin_mode as _is_plugin
     from src.domains.runtime.engine.service import get_execution_mode, EXEC_MODE_DIRECT
+    if engine_id and engine_id != 0:
+        from src.domains.runtime.pipeline.event_pipeline import _engine_capacity_ok as _a2a_cap_ok
+        if not _a2a_cap_ok(int(engine_id)):
+            _busy_reason = (f"引擎容量超阈值（满载/低内存，engine={engine_id}, "
+                            f"agent={agent_name}），跳过本轮派发等待下一周期")
+            log.info(f"A2A #4516: {_busy_reason}, seq={seq}")
+            return _a2a_capacity_busy_response(
+                repo_key, seq, agent_name, evt, issue_number, _busy_reason,
+                runtime_id=runtime_id, backend=backend,
+                skill_name=skill_name, skill_id=skill_id, skill_path=skill_path)
     if engine_id == 0 and _is_plugin() and get_execution_mode() != EXEC_MODE_DIRECT:
         from src.domains.runtime.pipeline.event_pipeline import _enqueue_pipeline_task
         _be = backend or "opencode"
@@ -1774,6 +1830,15 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                 log.info(f"A2A: auto-selected local engine id={engine_id} name={_be}, seq={seq}")
             else:
                 log.info(f"A2A: engine_id=0 no online engine for {agent_name}, seq={seq}, skip")
+                _busy_row = _rt_eng.first_online_runtime(include_capacity_busy=True)
+                if _busy_row:
+                    _busy_reason = (f"所有在线引擎容量超阈值（满载/低内存，agent={agent_name}），"
+                                    f"跳过本轮派发等待下一周期")
+                    log.info(f"A2A #4516: {_busy_reason}, seq={seq}")
+                    return _a2a_capacity_busy_response(
+                        repo_key, seq, agent_name, evt, issue_number, _busy_reason,
+                        runtime_id=runtime_id, backend=backend,
+                        skill_name=skill_name, skill_id=skill_id, skill_path=skill_path)
                 if _requeue_on_engine_unreachable(queue_requested, queue_explicit, from_queue_drain):
                     _q_resp = requeue_a2a_on_engine_unreachable(
                         repo_key, seq, agent_name, evt, issue_number,
@@ -1800,7 +1865,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                             "启动本机直连引擎或改配 worker 引擎后，使用同一 payload 重试")))
                 except Exception as _swallow_e:
                     log.warning(f"run_a2a_dispatch: swallowed exception: {_swallow_e}")
-                    _record_swallowed("a2a_dispatch.run_a2a_dispatch")
+                    _record_swallowed("a2a_dispatch.run_a2a_dispatch.no_local_engine")
                 return {"status": "failed", "seq": int(seq or 0), "agent": agent_name}
         except Exception as _ae:
             log.warning(f"A2A: auto-select engine failed: {_ae}")
@@ -1823,7 +1888,7 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
                                     "检查本机引擎注册与可达性后使用同一 payload 重试")))
             except Exception as _swallow_e:
                 log.warning(f"run_a2a_dispatch: swallowed exception: {_swallow_e}")
-                _record_swallowed("a2a_dispatch.run_a2a_dispatch")
+                _record_swallowed("a2a_dispatch.run_a2a_dispatch.engine_select_error")
             return {"status": "failed", "seq": int(seq or 0), "agent": agent_name}
     kind = runtime_execution_kind(engine_id)
     _refresh_dispatch_context()
@@ -3284,6 +3349,15 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                     _skip_code, ("", []))
                 if _skip_code in ("target_scene_not_found", "target_scene_missing_node"):
                     _skip_detail = {"target_node": target_node or _DEFAULT_TARGET_NODE}
+                # #7498(45748)：重复交办把既有记录 seq 放进 detail 与顶层同名键，
+                # 调用方无需拆 original_event 即可核对是否已送达。
+                _skip_extra = {}
+                if _skip_code == "duplicate_handoff":
+                    _dup_seq = int(_redirect.get("existing_seq") or 0)
+                    _skip_detail = {"existing_seq": _dup_seq, "duplicate_of": _dup_seq}
+                    _skip_extra = {"existing_seq": _dup_seq, "duplicate_of": _dup_seq}
+                # A2A scene gate：仓外场景交办 → 409，并把本仓库可用场景清单回传，
+                # 调用方据此直接改对（不再去历史事件抄 target_scene_id）。
                 _avail_scenes: list = []
                 if _skip_code == "target_scene_not_in_repo":
                     _avail_scenes = _redirect.get("available_scenes") or []
@@ -3323,6 +3397,8 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                     detail=_skip_detail,
                     status_code=409 if _skip_code == "target_scene_not_in_repo" else 200,
                     original_event=_redirect.get("original_event"),
+                    # Issue #4922：跨流水线跳过同样透出结构化错误码/缺失字段/样例，
+                    # 调用方可直接修正 target_scene_id / target_node 后重试。
                     error_code=_skip_error_code,
                     error_message=_err_msg,
                     missing_fields=_skip_missing,
@@ -3331,9 +3407,9 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                     repo_key=repo_key,
                     resolution_source=_a2a_resolution_source,
                     idempotency_key=_idem_key,
-                    extra={k: v for k, v in _build_handoff_endpoint_hint(
+                    extra={**_skip_extra, **{k: v for k, v in _build_handoff_endpoint_hint(
                         available_endpoint=_PIPELINE_HANDOFF_PATH).items()
-                        if k != "reason"},
+                        if k != "reason"}},
                 ), _a2a_degraded)
 
         _issue_vcs_verdict_cache = ""
@@ -4453,7 +4529,22 @@ async def a2a_endpoint(request, body, user, deps: "A2ADispatchDeps"):
                         message="terminal idempotency key hit; replay is queued and will be "
                                 "dispatched automatically after the old event is superseded"),
                     _compensation_info), _a2a_degraded)
-            _existing_seq = 0 if _round_dedup_active else _has_active_a2a_event(
+            _cross_scene_takeover = False
+            if not _round_dedup_active and issue_number and _a2a_issue_scene:
+                try:
+                    from src.domains.runtime.event_store import (
+                        find_cross_scene_handoff_for_scene,
+                    )
+                    _handoff = find_cross_scene_handoff_for_scene(
+                        repo_key, f"#{issue_number}", _a2a_issue_scene)
+                    if _handoff:
+                        _cross_scene_takeover = True
+                        log.info(f"A2A #7613: cross_scene_handoff found for "
+                                 f"issue=#{issue_number} scene={_a2a_issue_scene} "
+                                 f"handoff_seq={_handoff.get('seq')} — bypass active dedup for takeover")
+                except Exception as _cs_e:
+                    log.warning(f"A2A #7613: cross_scene_handoff check failed: {_cs_e}")
+            _existing_seq = 0 if (_round_dedup_active or _cross_scene_takeover) else _has_active_a2a_event(
                 repo_key, f"#{issue_number}", agent_name, context_key=_a2a_ctx_key,
                 degraded=_a2a_degraded)
             if _existing_seq and _force:

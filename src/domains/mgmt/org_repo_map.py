@@ -210,6 +210,11 @@ ANALYSIS_QUEUE_GRACE_SECONDS = _window_seconds(
     "GRAPE_ANALYSIS_QUEUE_GRACE_SECONDS", ANALYSIS_DISPATCH_GRACE_SECONDS)
 
 def analysis_engine_ready() -> bool | None:
+    """分析任务只能由已配置凭据的在线引擎认领；探测故障或空聚合返回 None（未知）。
+
+    空 dict 与「确证 0 台」不可区分，按未知处理；仅当聚合有行且所有在线数均为 0
+    时才返回 False。
+    """
     try:
         from src.domains.runtime import public as _rt
 

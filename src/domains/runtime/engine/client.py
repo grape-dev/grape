@@ -21,6 +21,7 @@ _DEFAULT_RETRY_BUDGET_SECONDS = 90.0
 
 _CONNECT_TIMEOUT_CAP_SECONDS = 10.0
 _CLAIM_TIMEOUT_GRACE_SECONDS = _CONNECT_TIMEOUT_CAP_SECONDS
+_ERR_BODY_PARSE_LIMIT = 4096
 
 
 def _timeout_kwargs(request_timeout: float | None) -> dict:
@@ -73,7 +74,46 @@ class RuntimeGoneError(Exception):
 
 
 class CredentialRevokedError(Exception):
-    pass
+    """401 凭据拒绝（不可恢复）。
+
+    Issue #7375：撤销（=物理删除）后的 401 会带结构化信号
+    ``credential_signal.code=credential_revoked_deleted``（detail 增量键）。
+    `revoked_deleted=True` 表示这是**确定性的撤销信号**（非网络抖动误判的 401），
+    捕获方应立即 retire，不再等 5 轮 streak 兜底；无信号时两个属性为 False/0，
+    旧语义（N 轮 401 兜底）完全不变。
+    """
+
+    def __init__(self, path: str = "", text: str = ""):
+        super().__init__(path or text)
+        self.path = path
+        self.text = text
+        self.revoked_deleted, self.credential_id = _revoked_deleted_signal(text)
+
+
+def _revoked_deleted_signal(text: str) -> tuple[bool, int]:
+    """解析 401 响应体里的撤销信号（`credential_signal.code=credential_revoked_deleted`）。
+
+    兼容三种形态：FastAPI 401 的 `{"detail": {...}}` 包装、裸 detail dict、顶层
+    `code` 字符串。任何解析失败 → (False, 0)（与旧版无信号行为一致）。
+    """
+    try:
+        _d = json.loads(text) if text and str(text).strip().startswith("{") else None
+        if not isinstance(_d, dict):
+            return False, 0
+        _sig = (_d.get("detail") or {}) if isinstance(_d.get("detail"), dict) else _d
+        _inner = _sig.get("credential_signal") or {}
+        if not isinstance(_inner, dict):
+            return False, 0
+        if str(_inner.get("code") or "") == "credential_revoked_deleted":
+            try:
+                return True, int(_inner.get("credential_id") or 0)
+            except (TypeError, ValueError):
+                return True, 0
+        if str(_sig.get("code") or "") == "credential_revoked_deleted":
+            return True, 0
+    except Exception:
+        return False, 0
+    return False, 0
 
 
 class ReportBatchError(Exception):
@@ -459,9 +499,9 @@ class RuntimeClient:
                             log.debug(f"runtime 404 body read failed: {_e}")
                         raise RuntimeGoneError(path, _404txt)
                     if resp.status == 401:
-                        txt = (await resp.text())[:200]
-                        log.warning(f"RuntimeClient {method} {path} -> 401 (credential revoked): {txt}")
-                        raise CredentialRevokedError(path)
+                        txt = (await resp.text())[:_ERR_BODY_PARSE_LIMIT]
+                        log.warning(f"RuntimeClient {method} {path} -> 401 (credential revoked): {txt[:200]}")
+                        raise CredentialRevokedError(path, txt)
                     if resp.status >= 400:
                         txt = (await resp.text())[:200]
                         _record(resp.status, txt,
@@ -524,11 +564,19 @@ class RuntimeClient:
         payload = {"device_name": device_name, "cli_version": cli_version,
                    "runtimes": attach_env_visibility(runtimes)}
         payload.update(self._worker_instance_identity())
+        _mc_report = getattr(self, "worker_max_concurrent_report", None)
+        if _mc_report:
+            payload["max_concurrent"] = int(_mc_report)
+        _spec_report = str(getattr(self, "worker_spec_report", "") or "")
+        if _spec_report:
+            payload["spec"] = _spec_report
         if local_skills is not None:
             payload["local_skills"] = local_skills
         if provider:
             payload["provider"] = provider
         data = await self._request("POST", "/api/runtime/register", payload)
+        self.last_register_correction = (
+            (data or {}).get("corrected_max_concurrent") if isinstance(data, dict) else None)
         for _conflict in ((data or {}).get("instance_conflicts") or []):
             if isinstance(_conflict, dict) and _conflict.get("message"):
                 log.warning("worker_identity_conflict: " + str(_conflict["message"]))

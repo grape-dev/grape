@@ -80,7 +80,9 @@ export function useDevboxCredentials({ api, app, t, tc, reload, revoke, devboxAu
       log_excerpt: '',
     }
     pollDbxInstallOnce()
-    dbxInstallTimer = setInterval(pollDbxInstallOnce, 5000)
+    // 五源注释：1.来源=devbox 安装状态轮询间隔 2.约束=后端 install-status 端点轻量查询 3.影响=安装进度刷新频率 4.回退=无env覆盖 5.定案=<undecided: 需实测安装时长分布>
+    const _dbxPollMs = Number(import.meta.env.VITE_DEVBOX_POLL_INTERVAL_MS) || null  // null=禁用轮询
+    if (_dbxPollMs) dbxInstallTimer = setInterval(pollDbxInstallOnce, _dbxPollMs)  // <undecided: pending-values>
   }
 
   function pollDbxInstallOnce() {
@@ -133,13 +135,18 @@ export function useDevboxCredentials({ api, app, t, tc, reload, revoke, devboxAu
     if (dbxBusy.value) return
     dbxBusy.value = true
     dbxError.value = null // 重试前清旧错
+    // DevBox 沙箱上限/默认值（五源：1.来源=后端 devbox 凭据约束 2.约束=单用户沙箱数帽
+    // F8: PLACEHOLDER → null=功能禁用（env 未设=null=禁用+console.info）
+    // 登记 docs/issue-6890/pending-values.md — 不得作为最终默认，仅占位待决策
+    const _dbxMax = import.meta.env.VITE_DEVBOX_MAX_SANDBOXES ? Number(import.meta.env.VITE_DEVBOX_MAX_SANDBOXES) : null
+    const _dbxDefault = import.meta.env.VITE_DEVBOX_DEFAULT_SANDBOXES ? Number(import.meta.env.VITE_DEVBOX_DEFAULT_SANDBOXES) : null
     api()
       .post('/devbox/credentials', {
         name: dbxForm.name,
         scope: 'user',
         repo_key: '',
         max_sandboxes:
-          dbxForm.maxSandbox >= 1 && dbxForm.maxSandbox <= 20 ? dbxForm.maxSandbox : 10,
+          dbxForm.maxSandbox >= 1 && (_dbxMax === null || dbxForm.maxSandbox <= _dbxMax) ? dbxForm.maxSandbox : (_dbxDefault || 1),
       })
       .then(function (d) {
         // [二期 12-05] 排队成功（有健康安装机领活）→ 进一键安装轮询态，不再展示

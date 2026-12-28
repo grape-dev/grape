@@ -238,7 +238,8 @@ class TestAishellAdapter:
             "content": [{"type": "content", "content": {"type": "text", "text": "done"}}],
         }))
         results = [m for m in messages if m[0] == "tool_result"]
-        assert results == [("tool_result", "done")]
+        assert results == [("tool_result", {"text": "done", "tool": "bash_tool",
+                                            "tool_call_id": "t1"})]
 
 
 
@@ -270,8 +271,9 @@ class TestACPWrapper:
                                 {"kind": "tool_finish", "content": content,
                                  "tool": tool, "tool_call_id": tid}))
         monkeypatch.setattr(aw, "emit_tool_result",
-                            lambda c: emitted.append(
-                                {"kind": "tool_result", "content": c}))
+                            lambda c, tool="", tid="": emitted.append(
+                                {"kind": "tool_result", "content": c,
+                                 "tool": tool, "tool_call_id": tid}))
         monkeypatch.setattr(aw, "emit_text", lambda c: emitted.append(
             {"kind": "text", "content": c}))
         wrapper = aw.ACPWrapper(prompt="p", cwd=".", timeout=10)
@@ -316,14 +318,16 @@ class TestACPWrapper:
         self._notify(wrapper, _tool_call(title="terminal"))
         self._notify(wrapper, _tool_call_update(status="completed", title=None))
         results = [e for e in emitted if e["kind"] == "tool_result"]
-        assert results == [{"kind": "tool_result", "content": "Tool terminal completed"}]
+        assert results == [{"kind": "tool_result", "content": "Tool terminal completed",
+                            "tool": "terminal", "tool_call_id": "t1"}]
 
     def test_update_failed_without_output_emits_tool_result(self, wrapper_env):
         wrapper, emitted = wrapper_env
         self._notify(wrapper, _tool_call(title="write_file"))
         self._notify(wrapper, _tool_call_update(status="failed", title=None))
         results = [e for e in emitted if e["kind"] == "tool_result"]
-        assert results == [{"kind": "tool_result", "content": "Tool write_file failed"}]
+        assert results == [{"kind": "tool_result", "content": "Tool write_file failed",
+                            "tool": "write_file", "tool_call_id": "t1"}]
 
     def test_update_with_output_keeps_single_result_no_duplicate(self, wrapper_env):
         wrapper, emitted = wrapper_env
@@ -333,7 +337,8 @@ class TestACPWrapper:
             "status": "completed", "rawOutput": "ok",
         })
         results = [e for e in emitted if e["kind"] == "tool_result"]
-        assert results == [{"kind": "tool_result", "content": "ok"}]
+        assert results == [{"kind": "tool_result", "content": "ok",
+                            "tool": "terminal", "tool_call_id": "t1"}]
 
 
 

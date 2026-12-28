@@ -48,6 +48,11 @@ def normalize_plugin_names(names) -> list[str]:
 
 
 def parse_plugin_names(raw) -> list[str]:
+    """期望/已装插件列（JSON 串 / 列表，条目可为 dict）→ 保序去重名称列表。
+
+    ``agent_runtimes.desired_plugins`` 等列以 JSON 串落库，调用侧既可能拿到原始串
+    也可能拿到已解析列表；统一在此解码，避免多处各写一份 JSON 解析。
+    """
     if isinstance(raw, str):
         try:
             import json
@@ -61,18 +66,9 @@ def parse_plugin_names(raw) -> list[str]:
 
 
 def _load_agent_description() -> dict:
-    import json
-    import os
-    try:
-        from src.kernel.config import CONFIG_DIR
-        path = os.path.join(CONFIG_DIR, "agent-description.json")
-        if not os.path.isfile(path):
-            return {}
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    # CS1-14（Issue #8141）：复用 kernel 唯一加载入口（mtime 缓存），不再独立读盘
+    from src.kernel.agent_roles import load_agent_description
+    return load_agent_description()
 
 
 def get_agent_plugins(agent_type: str) -> list[str]:

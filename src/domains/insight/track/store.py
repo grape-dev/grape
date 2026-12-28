@@ -212,6 +212,8 @@ def audit(event_type: str, *, actor_user_id: str = "", app_id: str = "",
         log.warning(f"obs-track: 审计写入失败 event={event_type}: {e}")
 
 
+# ── B2 C5-1: cleanup retention/batch — <undecided> placeholder ──
+# <undecided: 需真实清理批量性能/保留窗口测量，env 可覆盖>
 def cleanup(days: int = RETENTION_DAYS, batch: int = 5000) -> int:
     cutoff = (datetime.now(CST) - timedelta(days=int(days))).strftime("%Y-%m-%d")
     removed = 0

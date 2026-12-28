@@ -17,7 +17,7 @@ def main():
     parser.add_argument("--host", default=os.environ.get("GRAPE_HOST", "0.0.0.0"))
     parser.add_argument("--workers", type=int, default=int(os.environ.get("GRAPE_WORKERS", "1")))
     args = parser.parse_args()
-    uvicorn.run(app, host=args.host, port=args.port, workers=args.workers, log_level="info")
+    uvicorn.run(app, host=args.host, port=args.port, workers=args.workers, log_level="info", proxy_headers=False)
 
 
 if __name__ == "__main__":

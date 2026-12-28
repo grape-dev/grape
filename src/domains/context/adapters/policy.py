@@ -222,24 +222,30 @@ class RepoPolicy:
             return False
         return bool(self._cached(("readable", uid, repo_key), lambda: self._repo_readable(uid, repo_key)))
 
+    def readable_visibilities(self, envelope: Envelope) -> tuple[Visibility, ...]:
+        uid, _session_key, is_agent = _principal_parts(envelope.principal)
+        if is_agent:
+            return (Visibility.TEAM, Visibility.ORG)
+        repo_key = repo_key_from_scope(envelope.scope)
+        from src.domains.mgmt import public as mgmt
+        try:
+            if self._cached(("manage", uid, repo_key), lambda: bool(mgmt.user_can_manage_repo(uid, repo_key))):
+                return (Visibility.PRIV, Visibility.TEAM, Visibility.ORG)
+        except Exception as exc:
+            log.warning(f"context policy priv read check failed repo={repo_key}: {exc}")
+        return (Visibility.TEAM, Visibility.ORG)
+
     def allows_read(self, envelope: Envelope, artifact: Artifact) -> bool:
-        uid, session_key, is_agent = _principal_parts(envelope.principal)
         if artifact.visibility == Visibility.PRIV:
-            if is_agent:
-                return False
-            repo_key = repo_key_from_scope(envelope.scope)
-            from src.domains.mgmt import public as mgmt
-            try:
-                return bool(self._cached(("manage", uid, repo_key), lambda: bool(mgmt.user_can_manage_repo(uid, repo_key))))
-            except Exception as exc:
-                log.warning(f"context policy priv read check failed repo={repo_key}: {exc}")
-                return False
+            return Visibility.PRIV in self.readable_visibilities(envelope)
         return True
 
-    def allows_write(self, envelope: Envelope, op: WriteOp, scope: str) -> bool:
+    def allows_upload(self, envelope: Envelope, scope: str) -> bool:
         if not scope.startswith("repo:"):
             return False
         repo_key = repo_key_from_scope(scope)
+        if not repo_key:
+            return False
         if envelope.principal.startswith("service:"):
             return envelope.principal.split(":", 1)[1] in self.allow_services
         uid, session_key, is_agent = _principal_parts(envelope.principal)
@@ -247,7 +253,26 @@ class RepoPolicy:
             if not session_key:
                 return False
             if self._cached(("session_bound", session_key, repo_key), lambda: same_repo_key(self._session_repo(session_key), repo_key)):
-                return op in (WriteOp.STAGE, WriteOp.PUBLISH)
+                return True
+            return bool(self._cached(("cap", "agent", uid, session_key, "write", repo_key), lambda: self._capability(uid, session_key, True, "repo.context.write", repo_key)))
+        if session_key and not self._cached(("session_bound", session_key, repo_key), lambda: same_repo_key(self._session_repo(session_key), repo_key)):
+            return False
+        return bool(self._repo_writable(uid, repo_key))
+
+    def allows_write(self, envelope: Envelope, op: WriteOp, scope: str) -> bool:
+        if not scope.startswith("repo:"):
+            return False
+        repo_key = repo_key_from_scope(scope)
+        if envelope.principal.startswith("service:"):
+            return envelope.principal.split(":", 1)[1] in self.allow_services
+        if op in (WriteOp.STAGE, WriteOp.PUBLISH):
+            return False
+        uid, session_key, is_agent = _principal_parts(envelope.principal)
+        if is_agent:
+            if not session_key:
+                return False
+            if self._cached(("session_bound", session_key, repo_key), lambda: same_repo_key(self._session_repo(session_key), repo_key)):
+                return False
             return bool(self._cached(("cap", "agent", uid, session_key, "write", repo_key), lambda: self._capability(uid, session_key, True, "repo.context.write", repo_key)))
         if session_key and not self._cached(("session_bound", session_key, repo_key), lambda: same_repo_key(self._session_repo(session_key), repo_key)):
             return False

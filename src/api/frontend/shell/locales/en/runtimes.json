@@ -459,5 +459,9 @@
   "clear": "Clear",
   "health_score": "Health score",
   "health_lost": " · offline",
-  "health_failures": "{{n}} consecutive failures"
+  "health_failures": "{{n}} consecutive failures",
+  "reissue": {
+    "title": "Re-issue required",
+    "unnamed": "(unnamed device)"
+  }
 }

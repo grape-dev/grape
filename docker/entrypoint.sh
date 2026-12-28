@@ -64,12 +64,6 @@ if [ "${DEVOPS_DB_BACKEND:-mysql}" = "mysql" ] && [ -z "${DEVOPS_DB_HOST:-}" ]; 
   exit 4
 fi
 
-# 跨域信任的代理来源：只信任负载均衡器/网关，不信任任意来源。
-# 应用侧 is_loopback() 会读 X-Forwarded-For 判定内网，代理地址放宽到任意来源
-# 等于让任何能直连容器的人伪造内网身份，绕过 /metrics 与内部端点。
-# 默认只信回环与 RFC1918，部署到别处时用 GRAPE_FORWARDED_ALLOW_IPS 显式覆盖。
-FORWARDED_IPS="${GRAPE_FORWARDED_ALLOW_IPS:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
-
 # 运行期目录在启动时创建。这些目录是应用启动的前提，缺一个就起不来
 # （/app/src/api/data 是指向 /app/data 的软链，父目录在卷上、子目录不在就
 # FileNotFoundError）。/app/data 是命名卷，卷内容独立于镜像，不能靠镜像层提供。
@@ -121,8 +115,7 @@ exec uvicorn "$APP" \
   --host 0.0.0.0 \
   --port "$PORT" \
   --workers "$WORKERS" \
-  --proxy-headers \
-  --forwarded-allow-ips "$FORWARDED_IPS" \
+  --no-proxy-headers \
   --timeout-graceful-shutdown 30 \
   --no-server-header \
   ${GRAPE_EXTRA_ARGS:-}

@@ -663,6 +663,11 @@ modules = (
     "src.domains.runtime.engine.branch_guard",
     "src.domains.runtime.vcs.api_client",    # PR 查询依赖（Issue #2923）
     "src.kernel.otel",                       # worker 侧埋点依赖（零第三方依赖，canonical 入口）
+    "src.api.deps",
+    "src.api.auth_caps",
+    "src.api.contracts_wiring",
+    "opentelemetry.sdk",
+    "lark_oapi",
 )
 missing = []
 for name in modules:
@@ -687,7 +692,7 @@ PY
     # Issue #2292：告警给出可执行修复动作，而不是只留裸栈让运维/Agent 猜。
     log "!!! New code import smoke check failed: $_smoke_err"
     log "!!! Upgrade rejected (old code untouched, worker keeps running the current version) -- please report this log to the controller maintainer"
-    log "!!! Fix: the downloaded package is incomplete (missing src/kernel/lock.py, src/domains/runtime/engine/branch_guard.py or src/kernel/otel.py). Re-run install-worker.sh to fetch a rebuilt package, and report the missing module above to the controller maintainer."
+    log "!!! Fix: the downloaded package is incomplete (missing src/kernel/lock.py, src/domains/runtime/engine/branch_guard.py, src/kernel/otel.py, src/api/deps.py, src/api/auth_caps.py) or the worker venv is missing a required capability package (opentelemetry.sdk, lark_oapi). Re-run install-worker.sh to fetch a rebuilt package, verify the pip mirror carries the missing packages, and report the missing module above to the controller maintainer."
     return 1
   fi
 }
@@ -719,8 +724,33 @@ PY
 # 函数）→ AttributeError 秒退 → daemon 重试 10 次后退出 → 设备升级完就离线。
 # 这里跑与真实启动相同的入口（--self-check 在 root 守卫之后立刻退出，不连服务端）：
 # 失败则拒绝升级，旧进程仍在跑，零中断。
+_runtime_mode_env_selfcheck() {
+  [ "${CRED_TYPE:-}" = "sandbox" ] || return 0
+  _rme_mode=""
+  _rme_provider=""
+  if [ -n "${ENV_FILE:-}" ] && [ -f "$ENV_FILE" ]; then
+    _rme_mode="$(sed -n 's/^[[:space:]]*GRAPE_RUNTIME_MODE=//p' "$ENV_FILE" 2>/dev/null | tail -1 | tr -d "\"' \t\r")"
+    _rme_provider="$(sed -n 's/^[[:space:]]*CLOUD_WORKER_PROVIDER=//p' "$ENV_FILE" 2>/dev/null | tail -1 | tr -d "\"' \t\r")"
+  fi
+  if [ -z "${_rme_mode:-}" ] && [ -z "${GRAPE_RUNTIME_MODE:-}" ]; then
+    _rme_mode=""
+  else
+    _rme_mode="${_rme_mode:-${GRAPE_RUNTIME_MODE:-}}"
+  fi
+  if [ -z "${_rme_provider:-}" ] && [ -z "${CLOUD_WORKER_PROVIDER:-}" ]; then
+    _rme_provider=""
+  else
+    _rme_provider="${_rme_provider:-${CLOUD_WORKER_PROVIDER:-}}"
+  fi
+  if [ -z "$_rme_mode" ] && [ -z "$_rme_provider" ]; then
+    log "WARN: startup self-check: managed worker missing GRAPE_RUNTIME_MODE / CLOUD_WORKER_PROVIDER (provider-check falls back to local validation; not blocking)"
+  fi
+  return 0
+}
+
 _start_check() {
   [ -x "$VENV/bin/python" ] || return 0   # venv 未建（首次安装）：由第 6 步启动验证兜底
+  _runtime_mode_env_selfcheck
   ( cd "$INSTALL_DIR" && { if [ -f "$ENV_FILE" ]; then set -a; . "$ENV_FILE" >/dev/null 2>&1 || true; set +a; fi; "$VENV/bin/python" -m src.domains.runtime.engine.agent --self-check; } >/tmp/.grape-self-check.$$ 2>&1 )
   _sc_rc=$?
   if [ "$_sc_rc" -eq 0 ]; then
@@ -1069,7 +1099,7 @@ fi
 # 缺 SDK 时模板扫描静默跳过（"platform 'devbox' SDK not installed"）→ 引擎
 # 永远注册不上（离线包装了 wheel 但这份 bash 清单漏了它，实测 venv 仍缺——
 # 两份清单须同步改）。wheel 已在离线包 wheels/（py3-none-any 全平台通用）。
-WORKER_DEPS="aiohttp bcrypt click httpx cubesandbox devbox-sdk requests cryptography fastapi pyyaml pymysql dbutils prometheus-client ruff pytest pytest-asyncio pytest-timeout sqlalchemy"
+WORKER_DEPS="aiohttp bcrypt click httpx cubesandbox devbox-sdk requests cryptography fastapi pyyaml pymysql dbutils prometheus-client ruff pytest pytest-asyncio pytest-timeout sqlalchemy opentelemetry-sdk opentelemetry-exporter-otlp-proto-http lark-oapi"
 if [ -f "$INSTALL_DIR/pyproject.toml" ]; then
   # pip 镜像：默认清华（国内网络 pypi.org 直连常超时），可用 PIP_INDEX_URL 或 --pip-index 覆盖
   PIP_INDEX="${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
@@ -1212,6 +1242,36 @@ if ! _install_grape_env_wrapper; then
 fi
 # #4479 wrapper end
 
+_verify_grape_cli_deploy_gate() {
+  _gate_bin="$VENV/bin/grape"
+  if [ ! -x "$_gate_bin" ]; then
+    log "Warning: no '$_gate_bin' installed; deploy gate $GRAPE_CLI_MIN_VERSION not verified (worker keeps running)."
+    return 0
+  fi
+  _gate_out="$("$_gate_bin" --version 2>/dev/null || true)"
+  _gate_line="$(printf '%s\n' "$_gate_out" | awk 'NF { line = $0 } END { if (line != "") print line }')"
+  _gate_actual="$(printf '%s' "$_gate_line" | grep -oE '[0-9]+(\.[0-9]+)*' | head -n 1 || true)"
+  if [ -z "$_gate_actual" ]; then
+    log "Warning: installed grape CLI version is unparsable (${_gate_line}); deploy gate $GRAPE_CLI_MIN_VERSION not verified (worker keeps running)."
+    return 0
+  fi
+  if awk -v have="$_gate_actual" -v want="$GRAPE_CLI_MIN_VERSION" 'BEGIN {
+        n = split(have, a, "."); m = split(want, b, ".")
+        k = (n > m ? n : m)
+        for (i = 1; i <= k; i++) {
+          av = (i <= n ? a[i] + 0 : 0); bv = (i <= m ? b[i] + 0 : 0)
+          if (av < bv) exit 1
+          if (av > bv) exit 0
+        }
+        exit 0
+      }'; then
+    log "grape CLI deploy gate verified: ${_gate_actual} >= $GRAPE_CLI_MIN_VERSION"
+  else
+    fail "grape CLI ${_gate_actual} is below deploy gate $GRAPE_CLI_MIN_VERSION (missing GRAPE_AUTH_FILE fallback); upgrade: pip install --upgrade git+https://gitcode.com/grape-dev/grape-cli.git (or rebuild the worker package so wheels/ carries a newer grape_cli wheel), then re-run install-worker.sh"
+  fi
+}
+_verify_grape_cli_deploy_gate
+
 # ===== 4.6 安装后 CLI smoke（#2789 P0-1，#4479 扩展）=====
 # 显式带污染环境跑一次（脚本顶部 unset 只作用于本进程，不能证明污染下可用）：
 # - PYTHONPATH=/app：容器基线污染（#2789）
@@ -1270,6 +1330,7 @@ fi
 
 # ===== 5. 写入接入配置（凭据 + 主系统地址，权限 600）=====
 _MC_LEGACY_DEFAULT=20
+_MC_MIN_CONCURRENT=2
 _MC_BYTES_PER_SLOT_KB=1572864
 _MC_MEMINFO="${_MC_MEMINFO:-/proc/meminfo}"
 _MC_SOURCE_KEY=RUNTIME_MAX_CONCURRENT_SOURCE
@@ -1303,9 +1364,26 @@ _derive_max_concurrent() {
   case "$_mc_kb" in
     ''|*[!0-9]*) printf '%s derived' "$_MC_LEGACY_DEFAULT"; return 0 ;;
   esac
-  _mc=$(( _mc_kb / _MC_BYTES_PER_SLOT_KB ))
-  [ "$_mc" -lt 1 ] && _mc=1
+  _mc_cpu=""
+  if command -v nproc >/dev/null 2>&1; then
+    _mc_cpu="$(nproc 2>/dev/null | tr -d '[:space:]')"
+  fi
+  if [ -z "$_mc_cpu" ] && [ -r /proc/cpuinfo ]; then
+    _mc_cpu="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || true)"
+  fi
+  case "$_mc_cpu" in
+    ''|*[!0-9]*) printf '%s derived' "$_MC_LEGACY_DEFAULT"; return 0 ;;
+  esac
+  _mc_mem=$(( _mc_kb / _MC_BYTES_PER_SLOT_KB ))
+  _mc_cpu2=$(( _mc_cpu * 2 ))
+  _mc_nproc=$_mc_cpu
+  [ "$_mc_nproc" -gt "$_MC_LEGACY_DEFAULT" ] && _mc_nproc="$_MC_LEGACY_DEFAULT"
+  [ "$_mc_nproc" -lt "$_MC_MIN_CONCURRENT" ] && _mc_nproc="$_MC_MIN_CONCURRENT"
+  _mc="$_mc_mem"
+  [ "$_mc_cpu2" -lt "$_mc" ] && _mc="$_mc_cpu2"
+  [ "$_mc_nproc" -lt "$_mc" ] && _mc="$_mc_nproc"
   [ "$_mc" -gt "$_MC_LEGACY_DEFAULT" ] && _mc="$_MC_LEGACY_DEFAULT"
+  [ "$_mc" -lt "$_MC_MIN_CONCURRENT" ] && _mc="$_MC_MIN_CONCURRENT"
   printf '%s derived' "$_mc"
 }
 _MC_RESOLVED="$(_derive_max_concurrent)"
@@ -1323,7 +1401,7 @@ fi
 umask 077
 _PRESERVED_KEYS=""
 # 受管键清单（受管块整段重写；未带入键告警用全表）。
-_MANAGED_KEYS_RE='^(RUNTIME_TOKEN|RUNTIME_SERVER_URL|RUNTIME_DEVICE_NAME|RUNTIME_MAX_CONCURRENT_TASKS|RUNTIME_MAX_CONCURRENT_SOURCE|RUNTIME_POLL_INTERVAL|RUNTIME_HEARTBEAT_INTERVAL|CLOUD_WORKER_PROVIDER|CLOUD_WORKER_SERVER_URL|CLOUD_WORKER_TOKEN|CLOUD_WORKER_DEVICE_NAME|CLOUD_WORKER_POLL_INTERVAL|CLOUD_WORKER_HEARTBEAT_INTERVAL|CLOUD_WORKER_CREDENTIAL_ID|CLOUD_WORKER_CREDENTIAL_UID|GRAPESANDBOX_DISABLED_PLATFORMS|GRAPE_ALLOW_ROOT_ENGINE|GRAPE_WORKER_CONFIG_DIR|GRAPE_WORKER_SERVICE_UNIT_NAME|PUPPETEER_CACHE_DIR|PLAYWRIGHT_BROWSERS_PATH)='
+_MANAGED_KEYS_RE='^(RUNTIME_TOKEN|RUNTIME_SERVER_URL|RUNTIME_DEVICE_NAME|RUNTIME_MAX_CONCURRENT_TASKS|RUNTIME_MAX_CONCURRENT_SOURCE|RUNTIME_POLL_INTERVAL|RUNTIME_HEARTBEAT_INTERVAL|GRAPE_RUNTIME_MODE|CLOUD_WORKER_PROVIDER|CLOUD_WORKER_SERVER_URL|CLOUD_WORKER_TOKEN|CLOUD_WORKER_DEVICE_NAME|CLOUD_WORKER_POLL_INTERVAL|CLOUD_WORKER_HEARTBEAT_INTERVAL|CLOUD_WORKER_CREDENTIAL_ID|CLOUD_WORKER_CREDENTIAL_UID|GRAPESANDBOX_DISABLED_PLATFORMS|GRAPE_ALLOW_ROOT_ENGINE|GRAPE_WORKER_CONFIG_DIR|GRAPE_WORKER_SERVICE_UNIT_NAME|PUPPETEER_CACHE_DIR|PLAYWRIGHT_BROWSERS_PATH)='
 # [配置目录实例化 · 用户裁定 2026-12-10] 不做共享→实例的迁移（错误配置也会被
 # 带过来）；保证的是「重写不丢键」：非受管键由下方 _PRESERVED_KEYS 从实例
 # ENV_FILE 保留（实例文件在=升级/重装场景，键在文件里），全新首装（实例文件
@@ -1363,6 +1441,7 @@ if [ "$CRED_TYPE" = "sandbox" ]; then
   # [沙箱迁移] 沙箱 worker：cloud_worker 配置（rta_ token 直用 Bearer 鉴权；
   # platform 决定 Provider 适配器；引擎注册从服务端模板拉取）
   cat > "$ENV_FILE" <<EOF
+GRAPE_RUNTIME_MODE=cloud_worker
 CLOUD_WORKER_PROVIDER=$PLATFORM
 CLOUD_WORKER_SERVER_URL=$SERVER
 CLOUD_WORKER_TOKEN=$TOKEN
@@ -1659,17 +1738,42 @@ fi
 # 两处各写一份判据时，探针输入或期望值一改就只剩一处生效（PR #3427 F2 / REQ-D14）。
 # 都不看 `command -v jq`：exit-3 占位桩同样命中 which，只查存在性测不出桩。
 _jq_probe_py() {
-  # 退出码：0=可用、10=不可用、其它=无法复用包内探针（调用方据此退回内联判据）
   [ -x "$VENV/bin/python" ] || return 2
   "$VENV/bin/python" -c '
 import sys
 sys.path.insert(0, sys.argv[1])
 try:
-    from src.domains.runtime.engine.jq_guard import STATUS_OK, probe
+    from src.domains.runtime.engine.jq_guard import STATUS_OK, contract_probe
 except ImportError:
     raise SystemExit(2)
-raise SystemExit(0 if probe().get("status") == STATUS_OK else 10)
+raise SystemExit(0 if contract_probe().get("status") == STATUS_OK else 10)
 ' "$INSTALL_DIR" >/dev/null 2>&1
+}
+_jq_bin_contract() {
+  _exe="$1"
+  [ -n "$_exe" ] && [ -x "$_exe" ] || return 1
+  "$_exe" --version >/dev/null 2>&1 || return 1
+  [ "$(printf '{"a":1}' | "$_exe" -r .a 2>/dev/null)" = "1" ] || return 1
+  _jq_dir="${TMPDIR:-/tmp}/grape-jq-contract-$$"
+  mkdir -p "$_jq_dir" || return 1
+  printf '%s\n' '{"number": 1, "title": "demo", "labels": ["auto-pr"]}' > "$_jq_dir/want.json"
+  printf '%s\n' '{"number": 1, "title": "demo", "labels": ["auto-pr"]}' > "$_jq_dir/target.json"
+  printf '%s\n' '{"number": 1, "title": "other", "labels": ["auto-pr"]}' > "$_jq_dir/neg.json"
+  _jq_expr='has("number") and .title == $want[0].title and .labels == $want[0].labels'
+  _jq_rc_pos=0
+  "$_exe" -e --slurpfile want "$_jq_dir/want.json" "$_jq_expr" "$_jq_dir/target.json" >/dev/null 2>&1 || _jq_rc_pos=$?
+  _jq_rc_neg=0
+  "$_exe" -e --slurpfile want "$_jq_dir/want.json" "$_jq_expr" "$_jq_dir/neg.json" >/dev/null 2>&1 || _jq_rc_neg=$?
+  _jq_rc_arg=0
+  "$_exe" -n -e --argjson want '{"a": 1}' '$want.a == 1' >/dev/null 2>&1 || _jq_rc_arg=$?
+  _jq_rc_unk=0
+  _jq_unk_out="$("$_exe" --grape-unsupported-jq-option -n . 2>&1)" || _jq_rc_unk=$?
+  rm -f "$_jq_dir/want.json" "$_jq_dir/target.json" "$_jq_dir/neg.json"
+  rmdir "$_jq_dir" 2>/dev/null || true
+  [ "$_jq_rc_pos" = "0" ] && [ "$_jq_rc_neg" = "1" ] && [ "$_jq_rc_arg" = "0" ] || return 1
+  [ "$_jq_rc_unk" != "0" ] || return 1
+  case "$_jq_unk_out" in *Traceback*) return 1 ;; esac
+  return 0
 }
 _jq_ok() {
   _jq_rc=0
@@ -1677,10 +1781,27 @@ _jq_ok() {
   case "$_jq_rc" in
     0|10) return "$_jq_rc" ;;
   esac
-  # 内联兜底与包内探针同口径：`--version` 成功 + 最小取值还原 1。
-  command -v jq >/dev/null 2>&1 \
-    && jq --version >/dev/null 2>&1 \
-    && [ "$(echo '{"a":1}' | jq -r .a 2>/dev/null)" = "1" ]
+  _jq_bin_contract "$(command -v jq 2>/dev/null || true)"
+}
+_real_jq_path() {
+  for _cand in "$INSTALL_DIR/bin/jq" /usr/local/bin/jq /usr/bin/jq /bin/jq; do
+    if [ -x "$_cand" ] && _jq_bin_contract "$_cand"; then echo "$_cand"; return 0; fi
+  done
+  return 1
+}
+_clean_jq_shim() {
+  _real="$(_real_jq_path 2>/dev/null || true)"
+  [ -n "$_real" ] || return 0
+  for _shim in "$HOME/.local/bin/jq" /root/.local/bin/jq; do
+    [ -e "$_shim" ] || continue
+    [ "$_shim" = "$_real" ] && continue
+    if _jq_bin_contract "$_shim"; then continue; fi
+    if ln -sf "$_real" "$_shim" 2>/dev/null || rm -f "$_shim" 2>/dev/null; then
+      log "Replaced unusable jq shim at $_shim -> $_real"
+    else
+      log "Warning: unusable jq shim at $_shim could not be replaced"
+    fi
+  done
 }
 # 受限网络兜底：安装包按架构携带静态 jq（jq-<arch>/jq，沿用 python-<arch>/ 布局）。
 # 在线包管理器路径被镜像不可达阻断时，主控下发的包本身仍可完成升级。
@@ -1706,6 +1827,7 @@ _install_bundled_jq() {
   log "jq installed from bundled binary ($TARGET_ARCH -> $INSTALL_DIR/bin/jq)"
 }
 install_jq() {
+  _clean_jq_shim
   if _jq_ok; then
     log "jq already usable ($(jq --version 2>/dev/null))"
     return 0
@@ -1716,13 +1838,14 @@ install_jq() {
     if ! _jq_ok; then
       _install_bundled_jq || true
     fi
+    _clean_jq_shim
     if _jq_ok; then
       log "jq installed ($(jq --version 2>/dev/null))"
     else
       log "Warning: jq still unusable after install -- skill pipelines will warn at worker startup (Issue #6422)"
     fi
   else
-    if _install_bundled_jq && _jq_ok; then
+    if _install_bundled_jq && _clean_jq_shim && _jq_ok; then
       log "Hint: bundled jq installed at $INSTALL_DIR/bin/jq; add it to PATH for skill pipelines:"
       log "  export PATH=\"$INSTALL_DIR/bin:\$PATH\""
     else
@@ -2018,6 +2141,23 @@ fi
 hermes_model_gate || log "Warning: model gate internal error (ignored, install continues; see Issue #4526)"
 
 _db_schema_check || fail "Worker runtime database schema self-check failed (missing or drifted distributed_locks / branch_guard_state); install/upgrade aborted before stopping the old worker, see the recovery fix above"
+pwsh_unit_path_suffix() {
+  local _home="${PWSH_HOME:-/opt/pwsh}"
+  [ -d "$_home" ] || return 0
+  printf ':%s' "$_home"
+}
+provision_pwsh_toolchain() {
+  local _home="${PWSH_HOME:-/opt/pwsh}"
+  local _link="${PWSH_LINK:-/usr/local/bin/pwsh}"
+  [ -x "$_home/pwsh" ] || return 0
+  if ln -sf "$_home/pwsh" "$_link" 2>/dev/null; then
+    log "Linked $_link -> $_home/pwsh (pwsh toolchain; PATH baseline injection still primary)"
+  else
+    log "Warning: cannot link $_link -> $_home/pwsh (best-effort: non-root or read-only fs; PATH baseline injection still applies)"
+  fi
+  return 0
+}
+provision_pwsh_toolchain
 
 # ===== 6. 生成启动脚本并启动（Issue #3418：只作用于本实例）=====
 # _has_systemd 已在第 0 节定义（容器环境 PID 1 非 systemd → root 也回退 nohup）。
@@ -2100,8 +2240,9 @@ Restart=$_RESTART_POLICY
 RestartSec=5
 LimitNOFILE=524288
 Environment=PYTHONUNBUFFERED=1
-Environment=PATH=$INSTALL_DIR/.venv/bin:$HOME/.local/bin:$HOME/.local/npm-global/bin:$HOME/.local/share/pnpm:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=PATH=$INSTALL_DIR/.venv/bin:$HOME/.local/bin:$HOME/.local/npm-global/bin:$HOME/.local/share/pnpm:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin$(pwsh_unit_path_suffix)
 ExecStartPre=-/bin/sh -c '"$VENV/bin/python" "$INSTALL_DIR/scripts/go_toolchain_probe.py" --dir "\$\${DEVOPS_WORKSPACE_DIR:-\$HOME/grape-workspaces}" 2>&1 | sed "s/^/[go-probe] /"'
+ExecStartPre=-$INSTALL_DIR/scripts/pwsh_toolchain_probe.sh
 # Issue #4479：systemd 会继承管理器/EnvironmentFile 里的 PYTHONHOME/PYTHONPATH，
 # 异版本 PYTHONHOME 让 worker 与 agent 里的 grape 启动即 SRE module mismatch。
 # UnsetEnvironment 在 fork 出的进程里移除这两个变量（systemd >= 235）。
@@ -2319,6 +2460,13 @@ if [ "\$(id -u)" = "0" ]; then export GRAPE_ALLOW_ROOT_ENGINE=1; fi
 # 目录实例——模板脚本本就位于安装目录内，读侧脚本位置派生口径同效，双保险）。
 ${_FACT_EXPORT_LINE}
 set -a; . "$ENV_FILE"; set +a
+if [ -d "\${PWSH_HOME:-/opt/pwsh}" ]; then
+  export PATH="\$PATH:\${PWSH_HOME:-/opt/pwsh}"
+fi
+if [ -f "$INSTALL_DIR/scripts/pwsh_toolchain_probe.sh" ]; then
+  . "$INSTALL_DIR/scripts/pwsh_toolchain_probe.sh"
+  pwsh_toolchain_probe
+fi
 # Issue #5370：每次启动自愈 codearts 安装器 wrapper 的 KERNEL_DATA_DIR 行
 # （codearts 重装/镜像重建会覆盖为无条件 export）。单一实现：
 # scripts/codearts_cli_data_provision.sh（与 systemd ExecStartPre 同源）。

@@ -762,7 +762,8 @@ function doCreate() {
         '/project-templates/create',
         { template_id: tp.id, repo_name: repoName, provider, owner: (modal.space || '').trim(),
           private: !!modal.private },
-        300000
+        // 五源注释：1.来源=模板创建 API 超时 2.约束=后端 git push + hook 触发可达数分钟 3.影响=创建超时后用户重试 4.回退=无env覆盖 5.定案=<undecided: 需实测模板创建 p99>
+        Number(import.meta.env.VITE_TEMPLATE_CREATE_TIMEOUT_MS) || null  // null=无超时 // <undecided: pending-values>
       )
         .then((r) => {
           stopProgressTimer()
@@ -845,7 +846,8 @@ function forkOne() {
   }, 6000)
   forkModal.progress.pct = 15
   forkModal.progress.text = steps[0].text
-  G.API.post('/project-templates/fork', { template_id: tp.id }, 300000)
+  // 五源注释：1.来源=模板 fork API 超时 2.约束=后端 git fork + push 可达数分钟 3.影响=fork 超时后用户重试 4.回退=无env覆盖 5.定案=<undecided: 需实测 fork p99>
+  G.API.post('/project-templates/fork', { template_id: tp.id }, Number(import.meta.env.VITE_TEMPLATE_FORK_TIMEOUT_MS) || null)  // null=无超时 // <undecided: pending-values>
     .then((r) => {
       if (forkTimer) clearInterval(forkTimer)
       forkModal.progress.pct = 100

@@ -42,6 +42,13 @@ def build_service(*, store=None, policy=None, source=None, extractor=None, blobs
                 "GRAPE_CONTEXT_SEARCH_EXPAND_CANDIDATE_MULTIPLIER", 8),
             expand_candidate_floor=_env_int("GRAPE_CONTEXT_SEARCH_EXPAND_CANDIDATE_FLOOR", 32),
             sql_chunk_size=_env_int("GRAPE_CONTEXT_SQL_CHUNK_SIZE", 200),
+            search_stats_cache_ttl=_env_float("GRAPE_CONTEXT_SEARCH_STATS_CACHE_TTL", 60.0),
+            search_stats_cache_max=_env_int("GRAPE_CONTEXT_SEARCH_STATS_CACHE_MAX", 256),
+            access_flush_threshold=_env_int("GRAPE_CONTEXT_ACCESS_FLUSH_THRESHOLD", 64),
+            access_flush_interval=_env_float("GRAPE_CONTEXT_ACCESS_FLUSH_INTERVAL", 5.0),
+            access_buffer_max=_env_int("GRAPE_CONTEXT_ACCESS_BUFFER_MAX", 4096),
+            redaction_cache_ttl=_env_float("GRAPE_CONTEXT_REDACTION_CACHE_TTL", 5.0),
+            redaction_cache_max=_env_int("GRAPE_CONTEXT_REDACTION_CACHE_MAX", 256),
         )
     if blobs is None:
         from .adapters.blob_store import build_blob_store
