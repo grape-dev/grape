@@ -1251,7 +1251,7 @@ const HUAWEI_DEFAULTS = {
 
 // ── Agent meta / 渐变（与老 _AGENT_META / _FEAT_GRADIENT 一致）──
 const AGENT_META = {
-  vod: { icon: '🔍', label: 'VOD' },
+  vod: { icon: '🔍', label: 'Aligner' },
   issue: { icon: '📋', label: 'Issue' },
   coding: { icon: '💻', label: 'Coding' },
   qa: { icon: '🧪', label: 'QA' },

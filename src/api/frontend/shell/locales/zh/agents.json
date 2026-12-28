@@ -98,7 +98,7 @@
     },
     "generator": {
       "name": "Coding Agent",
-      "desc": "编写代码、修改文件、运行构建与测试"
+      "desc": "编写代码、修改文件、实现功能与修复问题"
     },
     "validator": {
       "name": "QA Agent",

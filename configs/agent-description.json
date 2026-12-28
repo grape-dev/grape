@@ -28,7 +28,7 @@
     "icon": "💻",
     "color": "var(--a)",
     "bg": "#e3edfd",
-    "description": "编写代码、修改文件、运行构建与测试",
+    "description": "编写代码、修改文件、实现功能与修复问题",
     "backend": "opencode",
     "order_num": 3,
     "subscribe_events": [],

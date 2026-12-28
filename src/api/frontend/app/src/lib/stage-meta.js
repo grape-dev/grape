@@ -30,11 +30,11 @@ export const STAGE_I18N_KEYS = {
 }
 
 export const STAGE_LABELS = {
-  aligner: 'VOD',
-  planner: 'Issue',
-  generator: 'Coding',
-  validator: 'QA',
-  releaser: 'SRE',
+  aligner: 'Aligner',
+  planner: 'Planner',
+  generator: 'Generator',
+  validator: 'Validator',
+  releaser: 'Releaser',
   done: 'Done',
 }
 

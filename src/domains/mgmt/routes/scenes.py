@@ -1543,12 +1543,29 @@ def _parse_scene_nodes(nodes_json) -> list[dict]:
 
 
 def _parse_scene_skills(nodes_json: str) -> list[str]:
-    """从 nodes_json 提取技能名称列表"""
+    """从 nodes_json 提取节点显示名列表（市场卡片环形图标签）。
+
+    2026-12-28 用户拍板：环形图节点名与场景详情页一致——display_name 优先，
+    缺省回落角色名（vod→Aligner 等，与前端 nodeDisplayName 同口径）；
+    不再显示技能名（技能与节点同名时曾造成 vod/issue/... 的观感混乱）。
+    """
+    from src.kernel.agent_roles import to_role
     try:
         nodes = json.loads(nodes_json) if nodes_json else []
     except Exception:
         return []
-    return [n.get("skill", "") for n in nodes if n.get("skill")]
+    out = []
+    for n in nodes:
+        if not isinstance(n, dict) or n.get("enabled") is False:
+            continue
+        custom = str(n.get("display_name") or "").strip()
+        if custom:
+            out.append(custom)
+            continue
+        role = to_role(str(n.get("tag") or n.get("id") or "").strip())
+        if role and role not in ("chat", "auto", "org"):
+            out.append(role.capitalize())
+    return out
 
 @router.get("/market/categories", operation_id="scenes_market_categories", summary="List scene market categories", description="Scene categories ordered by order_num; only is_active=1.")
 def list_scene_categories(user: dict = Depends(get_current_user_or_api_key)):

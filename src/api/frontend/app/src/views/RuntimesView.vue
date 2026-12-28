@@ -2197,7 +2197,7 @@ function scopeBadgeLabel(rt) {
 function rtTagLabel(tg) {
   return tg === 'all'
     ? t('tag.all')
-    : { vod: 'VOD', issue: 'Issue', coding: 'Coding', qa: 'QA', sre: 'SRE', chat: 'Chat' }[tg] || tg
+    : { vod: 'Aligner', issue: 'Planner', coding: 'Generator', qa: 'Validator', sre: 'Releaser', chat: 'Chat' }[tg] || tg
 }
 function sceneDisplayName(name) {
   if (!sceneTagsCache.value) return name

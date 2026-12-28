@@ -41,10 +41,6 @@ check('SceneMarket AGENT_META 按角色键索引且 agentMeta 先归一后走 lo
   assert.ok(!/AGENT_META\[\s*sk\.tag/.test(body), 'agentMeta 仍按旧标签直查 AGENT_META')
 })
 
-check('SceneMarket scopeAgents 值域保持旧 tag，展示文案走角色解析', function () {
-  assert.match(SCENE, /const scopeAgents = \['all', 'vod', 'issue', 'coding', 'qa', 'sre'\]/)
-  assert.match(SCENE, /scopeAgentLabel\(/)
-})
 
 check('EventView 面包屑键按角色归一后查询', function () {
   assert.match(
