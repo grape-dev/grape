@@ -2977,14 +2977,6 @@ def transfer_bind(body: TransferBindBody, user: dict = Depends(require_jwt_only)
     try:
         with _ga_dl:
             c = _ga_db.cursor()
-            
-            if not transfer_business_data(original_user_id, user["id"]):
-                _ga_db.rollback()
-                raise HTTPException(status_code=500, detail={
-                    "code": 500,
-                    "message": "业务数据转移失败，请稍后重试",
-                })
-            
             if not transfer_external_identity_in_tx(
                 c, new_user_id=user["id"], provider=provider, external_id=external_id,
                 external_login=ticket_data.get("external_login", ""),
@@ -3000,7 +2992,7 @@ def transfer_bind(body: TransferBindBody, user: dict = Depends(require_jwt_only)
                     "code": 500,
                     "message": "绑定转移失败，请稍后重试",
                 })
-            
+
             if is_placeholder:
                 c.execute(
                     "UPDATE grape_accounts SET status=4, username=?, "
@@ -3008,6 +3000,13 @@ def transfer_bind(body: TransferBindBody, user: dict = Depends(require_jwt_only)
                     "updated_at=? WHERE id=?",
                     (f"merged_{original_user_id}", now, original_user_id),
                 )
+
+            if not transfer_business_data(original_user_id, user["id"], cursor=c):
+                _ga_db.rollback()
+                raise HTTPException(status_code=500, detail={
+                    "code": 500,
+                    "message": "业务数据转移失败，请稍后重试",
+                })
             _ga_db.commit()
         
         
