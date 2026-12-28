@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from src.domains.insight.observability.repo_pipeline import (
     TABLE,
-    _COLUMNS as REQUIRED_COLUMNS,
+    COLUMNS as REQUIRED_COLUMNS,
 )
 
 MIGRATION = {
@@ -37,12 +37,12 @@ def _table_exists(cursor, name: str) -> bool:
 
 
 def ensure_obs_repo_pipeline_snapshot_table() -> None:
-    from src.domains.insight.schema_ddl import _OBS_REPO_PIPELINE_SNAPSHOT_DDL
+    from src.domains.insight.schema_ddl import OBS_REPO_PIPELINE_SNAPSHOT_DDL
     from src.kernel.config import log
 
     target = _migration_conn()
     c = target.cursor()
-    c.execute(_OBS_REPO_PIPELINE_SNAPSHOT_DDL)
+    c.execute(OBS_REPO_PIPELINE_SNAPSHOT_DDL)
     target.commit()
     log.info(f"202612280002: ensured {TABLE} (CREATE TABLE IF NOT EXISTS)")
 

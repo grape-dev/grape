@@ -1045,7 +1045,7 @@ class VcsApiClient:
 
     def list_prs(self, state: str = "all", head: str = "",
                  max_pages: int = 20, page: int = 0,
-                 per_page: int = 100) -> list | dict:
+                 per_page: int = 100, timeout: int | None = None) -> list | dict:
         _card = self._platform_card()
         if _card is None:
             return {"error": f"unsupported provider: {self.provider}"}
@@ -1054,7 +1054,8 @@ class VcsApiClient:
             def _fetch(_page):
                 path = (f"/projects/{self._project_path}/merge_requests"
                         f"?state={state}&per_page={_size}&page={_page}")
-                return self._request("GET", path)
+                return (self._request("GET", path) if timeout is None
+                        else self._request("GET", path, timeout=timeout))
         else:
             _head_val = (f"{self.owner}:{head}"
                          if getattr(_card, "pr_head_filter", "owner_ref") == "owner_ref"
@@ -1063,7 +1064,8 @@ class VcsApiClient:
             def _fetch(_page):
                 path = (f"/repos/{self.owner}/{self.repo}/pulls?state={state}"
                         f"{_head_q}&per_page={_size}&page={_page}")
-                return self._request("GET", path)
+                return (self._request("GET", path) if timeout is None
+                        else self._request("GET", path, timeout=timeout))
         if page and int(page) > 0:
             return _fetch(int(page))
         return paginate_pages(_fetch, page_size=_size, max_pages=max_pages)
@@ -1076,8 +1078,8 @@ class VcsApiClient:
         if _card is None:
             return {"error": f"unsupported provider: {self.provider}"}
         _size = max(1, int(per_page or 100))
-        out: list = []
-        for _page in range(1, max(1, int(max_pages or 1)) + 1):
+
+        def _fetch(_page):
             if self._dialect_is_gitlab():
                 path = (f"/projects/{self._project_path}/issues"
                         f"?state={state}&per_page={_size}&page={_page}")
@@ -1086,19 +1088,15 @@ class VcsApiClient:
                         f"?state={state}&per_page={_size}&page={_page}")
             data = (self._request("GET", path) if timeout is None
                     else self._request("GET", path, timeout=timeout))
-            if isinstance(data, dict) and data.get("error"):
-                return data
             if isinstance(data, dict):
+                if data.get("error"):
+                    return data
                 items = (data.get("items") or data.get("data") or data.get("list")
                          or data.get("records") or [])
-            else:
-                items = data if isinstance(data, list) else []
-            if not isinstance(items, list):
-                items = []
-            out.extend(items)
-            if len(items) < _size:
-                break
-        return out
+                return items if isinstance(items, list) else []
+            return data
+
+        return paginate_pages(_fetch, page_size=_size, max_pages=max_pages)
 
     def list_prs_for_issue(self, issue_number, head: str = "",
                            state: str = "all", max_pages: int = 20,

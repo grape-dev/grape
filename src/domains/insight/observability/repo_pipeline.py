@@ -5,8 +5,8 @@
 - ACTIVE_REFRESH_SEC：<undecided: 缺活跃仓刷新周期要求>；env OBS_REPO_PIPELINE_ACTIVE_REFRESH_SEC；未设置时不执行活跃仓后台刷新。
 - ACTIVE_WINDOW_SEC：<undecided: 缺活跃窗口业务定义>；env OBS_REPO_PIPELINE_ACTIVE_WINDOW_SEC；未设置时不执行活跃仓后台刷新。
 - LOOP_TICK_SEC：<undecided: 缺刷新耗时与调度周期要求>；env OBS_REPO_PIPELINE_LOOP_TICK_SEC；未设置时不启动后台刷新循环。
-- VCS_MAX_PAGES：<undecided: 缺仓库 issue/PR 规模实测>；env OBS_REPO_PIPELINE_VCS_MAX_PAGES；未设置时使用 VcsApiClient 默认分页上限。
-- VCS_TIMEOUT：<undecided: 缺 VCS 上游响应耗时实测>；env OBS_REPO_PIPELINE_VCS_TIMEOUT；未设置时使用 VcsApiClient 默认超时。
+- VCS_MAX_PAGES：<undecided: 缺仓库 issue/PR 规模实测>；env OBS_REPO_PIPELINE_VCS_MAX_PAGES；未设置时沿用 VcsApiClient/paginate_pages 既有默认分页上限（与 list_prs 同口径，来源=既有 API 客户端默认，非本模块新定值）。
+- VCS_TIMEOUT：<undecided: 缺 VCS 上游响应耗时实测>；env OBS_REPO_PIPELINE_VCS_TIMEOUT；未设置时使用 VcsApiClient 默认超时，同时作用于 list_prs 与 list_issues。
 - VCS_LIST_PER_PAGE：来源=平台/厂商限额（GitHub/GitLab 列表接口 per_page 上限 100），由 VcsApiClient 公共方法默认参数承载。
 - EVENT_PAGE_SIZE：<undecided: 缺事件表单仓规模与查询耗时实测>；env OBS_REPO_PIPELINE_EVENT_PAGE_SIZE；未设置时单次不分页查询。
 - EVENT_MAX_ROWS：<undecided: 缺单仓事件量实测>；env OBS_REPO_PIPELINE_EVENT_MAX_ROWS；未设置时不截断。
@@ -15,7 +15,7 @@
 - MONTHLY_WINDOW_DAYS / MONTHLY_FUTURE_SKEW_DAYS：<undecided: 缺月度统计口径业务定义>；env OBS_REPO_PIPELINE_MONTHLY_WINDOW_DAYS / OBS_REPO_PIPELINE_MONTHLY_FUTURE_SKEW_DAYS；未设置时不统计月度 cohort/闭环/垃圾率。
 - VCS_ERROR_MAX_LEN：<undecided: 缺错误日志可读性与存储约束要求>；env OBS_REPO_PIPELINE_VCS_ERROR_MAX_LEN；未设置时保留完整错误文本。
 - BATCH_PR_THRESHOLD：<undecided: 缺批处理判定业务要求>；env OBS_REPO_PIPELINE_BATCH_PR_THRESHOLD；未设置时不判定批量关闭 PR。
-- REFRESH_LOCK_TTL：<undecided: 缺刷新耗时实测>；env OBS_REPO_PIPELINE_REFRESH_LOCK_TTL；未设置时沿用 distributed_lock 既有默认 TTL。
+- REFRESH_LOCK_TTL：<undecided: 缺刷新耗时实测>；env OBS_REPO_PIPELINE_REFRESH_LOCK_TTL；未设置时沿用 runtime.public.distributed_lock 既有默认 TTL（来源=既有锁机制默认，非本模块新定值）；锁覆盖「读旧快照 + 抓取聚合 + 写快照」全程以保持互斥。
 - 前端轮询与分级阈值（POLL_MAX_COUNT / POLL_INTERVAL_MS / GARBAGE_RATE_ALERT / GARBAGE_RATE_WARN / SUCCESS_RATE_GOOD / SUCCESS_RATE_WARN）：<undecided: 缺刷新耗时与分级业务定义>；由 src/api/frontend_flags.py 下发（env GRAPE_FE_OBS_REPO_PIPELINE_*），未设置时不下发数值（前端关闭自动轮询并跳过分级着色）。
 """
 from __future__ import annotations
@@ -35,11 +35,10 @@ from src.kernel.time_utils import normalize_event_time
 TABLE = "grape_t_obs_repo_pipeline_snapshot"
 SCHEMA_VERSION = 1
 CST = timezone(timedelta(hours=8))
-MISSING = object()
 
-_COLUMNS = ("repo_key", "snapshot_json", "snapshot_at", "last_success_at",
-            "last_access_at", "vcs_ok", "vcs_error", "vcs_failed_at",
-            "schema_version", "updated_at")
+COLUMNS = ("repo_key", "snapshot_json", "snapshot_at", "last_success_at",
+           "last_access_at", "vcs_ok", "vcs_error", "vcs_failed_at",
+           "schema_version", "updated_at")
 
 _REFRESHING_LOCK = threading.Lock()
 _REFRESHING: Set[str] = set()
@@ -158,6 +157,10 @@ class _IssuePoolInputs:
     prs_by_issue: Dict[int, List[Dict[str, Any]]]
     batch_keys: Set[Any]
     window: _Window
+    open_age_ge2_days: Optional[int]
+    open_age_ge7_days: Optional[int]
+    monthly_window_days: Optional[int]
+    monthly_future_skew_days: Optional[int]
 
 
 @dataclass
@@ -179,6 +182,7 @@ class _PayloadInputs:
     review_table: Dict[str, Any]
     error_stage: str
     error_message: str
+    thresholds: Dict[str, Any]
 
 
 @dataclass
@@ -386,10 +390,13 @@ def _fetch_vcs(repo_key: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]
     if not owner or not repo:
         raise VcsFetchError("invalid repo_key")
     client = rt_public.VcsApiClient(provider, token, owner, repo)
+    timeout = _vcs_timeout()
     prs_kwargs: Dict[str, Any] = {"state": "all"}
     pages = _vcs_max_pages()
     if pages is not None:
         prs_kwargs["max_pages"] = pages
+    if timeout is not None:
+        prs_kwargs["timeout"] = timeout
     prs_raw = client.list_prs(**prs_kwargs)
     if isinstance(prs_raw, dict) or not isinstance(prs_raw, list):
         err = prs_raw.get("error") if isinstance(prs_raw, dict) else "invalid response"
@@ -397,7 +404,6 @@ def _fetch_vcs(repo_key: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]
     issues_kwargs: Dict[str, Any] = {"state": "all"}
     if pages is not None:
         issues_kwargs["max_pages"] = pages
-    timeout = _vcs_timeout()
     if timeout is not None:
         issues_kwargs["timeout"] = timeout
     issues_raw = client.list_issues(**issues_kwargs)
@@ -582,7 +588,6 @@ def _batch_pr_keys(prs: List[Dict[str, Any]]) -> Set[Any]:
 
 class _IssueFlags:
     def __init__(self) -> None:
-        self.today_assigned: Set[int] = set()
         self.open: Set[int] = set()
         self.ge2: Set[int] = set()
         self.ge7: Set[int] = set()
@@ -606,8 +611,8 @@ def _issue_flags_for_pool(pool_nums: Set[int], ctx: _IssuePoolInputs,
             flags.open.add(num)
             if created is not None:
                 age = window.now - created.astimezone(timezone.utc)
-                ge2 = _open_age_ge2_days()
-                ge7 = _open_age_ge7_days()
+                ge2 = ctx.open_age_ge2_days
+                ge7 = ctx.open_age_ge7_days
                 if ge2 is not None and age >= timedelta(days=ge2):
                     flags.ge2.add(num)
                 if ge7 is not None and age >= timedelta(days=ge7):
@@ -621,8 +626,8 @@ def _issue_flags_for_pool(pool_nums: Set[int], ctx: _IssuePoolInputs,
                 flags.in_flight.add(num)
         if record_monthly and created is not None:
             cdt = created.astimezone(timezone.utc)
-            mdays = _monthly_window_days()
-            skew = _monthly_future_skew_days()
+            mdays = ctx.monthly_window_days
+            skew = ctx.monthly_future_skew_days
             if mdays is not None and skew is not None and (
                     window.now - timedelta(days=mdays) <= cdt
                     <= window.now + timedelta(days=skew)):
@@ -637,20 +642,23 @@ def _issue_flags_for_pool(pool_nums: Set[int], ctx: _IssuePoolInputs,
                     flags.garbage.add(num)
 
 
-def _flags_to_metrics(flags: _IssueFlags) -> Dict[str, Any]:
+def _flags_to_metrics(flags: _IssueFlags, ge2_enabled: bool,
+                      ge7_enabled: bool, monthly_enabled: bool) -> Dict[str, Any]:
     denom = len(flags.cohort) - len(flags.garbage)
     return {
         "today_assigned": 0,
         "open_issues": len(flags.open),
-        "open_ge2d": len(flags.ge2),
-        "open_ge7d": len(flags.ge7),
+        "open_ge2d": len(flags.ge2) if ge2_enabled else None,
+        "open_ge7d": len(flags.ge7) if ge7_enabled else None,
         "in_flight_pr": len(flags.in_flight),
         "today_closed": len(flags.today_closed),
-        "monthly_total": len(flags.cohort),
-        "monthly_closed": len(flags.monthly_closed),
-        "monthly_garbage": len(flags.garbage),
-        "close_rate": (len(flags.monthly_closed) / denom) if denom > 0 else None,
-        "garbage_rate": (len(flags.garbage) / len(flags.cohort)) if flags.cohort else None,
+        "monthly_total": len(flags.cohort) if monthly_enabled else None,
+        "monthly_closed": len(flags.monthly_closed) if monthly_enabled else None,
+        "monthly_garbage": len(flags.garbage) if monthly_enabled else None,
+        "close_rate": (len(flags.monthly_closed) / denom)
+        if monthly_enabled and denom > 0 else None,
+        "garbage_rate": (len(flags.garbage) / len(flags.cohort))
+        if monthly_enabled and flags.cohort else None,
     }
 
 
@@ -663,16 +671,26 @@ def _issue_tables(scenes: List[Dict[str, Any]], kind: str,
         for num in p.get("linked_issues") or ():
             prs_by_issue.setdefault(num, []).append(p)
     batch_keys = _batch_pr_keys(inputs.vcs_prs)
+    ge2 = _open_age_ge2_days()
+    ge7 = _open_age_ge7_days()
+    mdays = _monthly_window_days()
+    skew = _monthly_future_skew_days()
+    monthly_enabled = mdays is not None and skew is not None
     pool_inputs = _IssuePoolInputs(
         platform_map=inputs.platform_map,
         vcs_issue_map=vcs_issue_map,
         prs_by_issue=prs_by_issue,
         batch_keys=batch_keys,
         window=window,
+        open_age_ge2_days=ge2,
+        open_age_ge7_days=ge7,
+        monthly_window_days=mdays,
+        monthly_future_skew_days=skew,
     )
     record_pr = kind == "delivery"
     record_monthly = kind == "delivery"
     total_flags = _IssueFlags()
+    total_today_assigned: Set[int] = set()
     rows: List[Dict[str, Any]] = []
     empty_rows: List[Dict[str, Any]] = []
     for s in scenes:
@@ -684,7 +702,7 @@ def _issue_tables(scenes: List[Dict[str, Any]], kind: str,
             if _in_window((inputs.platform_map.get(n) or {}).get("created_at"), window.start, window.end):
                 today_assigned.add(n)
         today_assigned |= set(inputs.handoff_map.get(sid) or set())
-        total_flags.today_assigned |= today_assigned
+        total_today_assigned |= today_assigned
         flags = _IssueFlags()
         _issue_flags_for_pool(pool_nums, pool_inputs, flags,
                               record_pr=record_pr, record_monthly=record_monthly)
@@ -696,7 +714,7 @@ def _issue_tables(scenes: List[Dict[str, Any]], kind: str,
         total_flags.cohort |= flags.cohort
         total_flags.monthly_closed |= flags.monthly_closed
         total_flags.garbage |= flags.garbage
-        metrics = _flags_to_metrics(flags)
+        metrics = _flags_to_metrics(flags, ge2 is not None, ge7 is not None, monthly_enabled)
         metrics["today_assigned"] = len(today_assigned)
         row = {"scene_id": sid, "name": _scene_name(s), "pool_empty": len(pool_nums) == 0}
         row.update(metrics)
@@ -710,8 +728,9 @@ def _issue_tables(scenes: List[Dict[str, Any]], kind: str,
     else:
         rows.sort(key=lambda r: (-r["today_assigned"], r["name"]))
         empty_rows.sort(key=lambda r: r["name"])
-    total_metrics = _flags_to_metrics(total_flags)
-    total_metrics["today_assigned"] = len(total_flags.today_assigned)
+    total_metrics = _flags_to_metrics(total_flags, ge2 is not None, ge7 is not None,
+                                     monthly_enabled)
+    total_metrics["today_assigned"] = len(total_today_assigned)
     total = {"pool_empty": False}
     total.update(total_metrics)
     return {"rows": rows + empty_rows, "total": total}
@@ -771,10 +790,19 @@ def _build_payload(inputs: _PayloadInputs, now: datetime) -> Dict[str, Any]:
         "vcs_failed_at": inputs.vcs_failed_at,
         "error_stage": inputs.error_stage,
         "error_message": inputs.error_message,
+        "thresholds": inputs.thresholds,
         "tables": {"delivery": inputs.delivery_table,
                    "non_delivery": inputs.non_delivery_table,
                    "review": inputs.review_table},
         "generated_at": _iso(now),
+    }
+
+
+def _thresholds() -> Dict[str, Any]:
+    return {
+        "open_ge2d_days": _open_age_ge2_days(),
+        "open_ge7d_days": _open_age_ge7_days(),
+        "monthly_window_days": _monthly_window_days(),
     }
 
 
@@ -898,6 +926,7 @@ def _build_snapshot_row(repo_key: str, now: datetime,
         review_table=data["review_table"],
         error_stage=data["error_stage"],
         error_message=data["error_message"],
+        thresholds=_thresholds(),
     ), now)
     return _SnapshotRow(
         repo_key=repo_key,
@@ -957,7 +986,7 @@ def _row_dict(row: Any) -> Dict[str, Any]:
 def _get_row(repo_key: str) -> Optional[Dict[str, Any]]:
     from src.kernel.db_registry import cursor_for
 
-    cols = ", ".join(_COLUMNS)
+    cols = ", ".join(COLUMNS)
     try:
         with cursor_for("insight") as c:
             c.execute(f"SELECT {cols} FROM {TABLE} WHERE repo_key=?", (repo_key,))
@@ -979,7 +1008,7 @@ def _upsert_row(row: _SnapshotRow) -> None:
             "VALUES (?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(repo_key) DO UPDATE SET "
             "snapshot_json=excluded.snapshot_json, snapshot_at=excluded.snapshot_at, "
-            "last_success_at=excluded.last_success_at, last_access_at=excluded.last_access_at, "
+            "last_success_at=excluded.last_success_at, "
             "vcs_ok=excluded.vcs_ok, vcs_error=excluded.vcs_error, "
             "vcs_failed_at=excluded.vcs_failed_at, schema_version=excluded.schema_version, "
             "updated_at=excluded.updated_at",
@@ -1002,9 +1031,6 @@ def _touch_access(repo_key: str, now_iso: str) -> None:
 async def refresh_with_lock(repo_key: str) -> bool:
     from src.domains.runtime import public as rt_public
 
-    now = _now()
-    old_row = await asyncio.to_thread(_get_row, repo_key)
-    row = await asyncio.to_thread(_build_snapshot_row, repo_key, now, old_row)
     ttl = _refresh_lock_ttl()
     if ttl is None:
         lock = rt_public.distributed_lock(f"obs_repo_pipeline_refresh:{repo_key}")
@@ -1013,7 +1039,7 @@ async def refresh_with_lock(repo_key: str) -> bool:
     async with lock as acquired:
         if not acquired:
             return False
-        await asyncio.to_thread(_upsert_row, row)
+        await asyncio.to_thread(refresh_repo, repo_key)
         return True
 
 
@@ -1070,6 +1096,7 @@ def _empty_response(repo_key: str, triggered: bool) -> Dict[str, Any]:
         "vcs_failed_at": "",
         "error_stage": "",
         "error_message": "",
+        "thresholds": _thresholds(),
         "refreshing": triggered or is_refreshing(repo_key),
         "unavailable": True,
         "tables": {"delivery": _unavailable_table(),
@@ -1083,13 +1110,17 @@ def _build_response(repo_key: str, row: Dict[str, Any], payload: Dict[str, Any],
     vcs_ok = int(row.get("vcs_ok") if row.get("vcs_ok") is not None else 1)
     snapshot_at = str(row.get("snapshot_at") or payload.get("snapshot_at") or "")
     last_success = str(row.get("last_success_at") or payload.get("last_success_at") or "")
-    stale = bool(vcs_ok == 0 and last_success)
+    error_stage = str(payload.get("error_stage") or "")
+    error_message = str(payload.get("error_message") or "")
+    stale = bool(vcs_ok == 0 or error_stage)
     delivery_table = tables.get("delivery") or _empty_table()
     non_delivery_table = tables.get("non_delivery") or _empty_table()
     review_table = tables.get("review") or _empty_table()
     unavailable = bool(delivery_table.get("unavailable")
                        and non_delivery_table.get("unavailable")
                        and review_table.get("unavailable"))
+    raw_thresholds = payload.get("thresholds")
+    thresholds = raw_thresholds if isinstance(raw_thresholds, dict) else _thresholds()
     return {
         "repo_key": repo_key,
         "snapshot_at": snapshot_at,
@@ -1098,8 +1129,9 @@ def _build_response(repo_key: str, row: Dict[str, Any], payload: Dict[str, Any],
         "vcs_ok": vcs_ok,
         "vcs_error": str(row.get("vcs_error") or payload.get("vcs_error") or ""),
         "vcs_failed_at": str(row.get("vcs_failed_at") or payload.get("vcs_failed_at") or ""),
-        "error_stage": str(payload.get("error_stage") or ""),
-        "error_message": str(payload.get("error_message") or ""),
+        "error_stage": error_stage,
+        "error_message": error_message,
+        "thresholds": thresholds,
         "refreshing": bool(triggered or is_refreshing(repo_key)),
         "unavailable": unavailable,
         "tables": {
@@ -1130,7 +1162,7 @@ def response_for_repo(repo_key: str, force: bool = False) -> Dict[str, Any]:
 def _active_rows() -> List[Dict[str, Any]]:
     from src.kernel.db_registry import cursor_for
 
-    cols = ", ".join(_COLUMNS)
+    cols = ", ".join(COLUMNS)
     try:
         with cursor_for("insight") as c:
             c.execute(f"SELECT {cols} FROM {TABLE}")

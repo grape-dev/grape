@@ -395,7 +395,7 @@ CREATE TABLE IF NOT EXISTS grape_t_obs_log_signatures (
 )
 """
 
-_OBS_REPO_PIPELINE_SNAPSHOT_DDL = """
+OBS_REPO_PIPELINE_SNAPSHOT_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_obs_repo_pipeline_snapshot (
     repo_key        VARCHAR(128) NOT NULL PRIMARY KEY,
     snapshot_json   MEDIUMTEXT DEFAULT '',
