@@ -46,7 +46,13 @@ def _pr(num, issue=4440):
 
 @pytest.fixture(autouse=True)
 def _env_default(monkeypatch):
+    monkeypatch.delenv("GRAPE_DELIVERY_VERIFY_ENABLED", raising=False)
     monkeypatch.delenv("GRAPE_DELIVERY_VERIFY_SKILLS", raising=False)
+
+
+@pytest.fixture()
+def _gate_enabled(monkeypatch):
+    monkeypatch.setenv("GRAPE_DELIVERY_VERIFY_ENABLED", "1")
 
 
 @pytest.fixture()
@@ -64,6 +70,7 @@ def _vcs(monkeypatch):
 
 
 
+@pytest.mark.usefixtures("_gate_enabled")
 class TestVerifyCodingDelivery:
     def _verify(self, issue_id="#4440", skill=VERIFY_SKILL, agent_type="coding"):
         from src.domains.runtime.engine.delivery_verify import verify_coding_delivery
@@ -236,6 +243,7 @@ def _complete(skill=VERIFY_SKILL, issue_id="#4440", agent_type="coding", exit_co
                   exit_code=exit_code)
 
 
+@pytest.mark.usefixtures("_gate_enabled")
 class TestWorkerCompleteTaskPath:
     def test_no_pr_marks_not_delivered_and_blocks_advance(self, _vcs, _worker_hooks):
         _vcs(REPO, prs=[])
@@ -321,6 +329,7 @@ class TestWorkerCompleteTaskPath:
         assert len(_worker_hooks["advances"]) == 1
 
 
+@pytest.mark.usefixtures("_gate_enabled")
 class TestTransientDegradeDeliveryGate:
 
     def _degrade(self):
@@ -380,6 +389,7 @@ class TestTransientDegradeDeliveryGate:
         assert not _worker_hooks["notes"]
 
 
+@pytest.mark.usefixtures("_gate_enabled")
 class TestLateReportPromotionGate:
 
     def _seed_failed_placeholder(self):
@@ -529,6 +539,7 @@ def _run_direct(skill=VERIFY_SKILL, issue_id="#4440", event_type="a2a_event"):
     de._execute_agent_inner(REPO, DSEQ, "coding", "opencode", skill, evt, 0, DTASK)
 
 
+@pytest.mark.usefixtures("_gate_enabled")
 class TestDirectExecPath:
     def test_no_pr_marks_not_delivered(self, _vcs, _direct_env):
         _vcs(REPO, prs=[])
@@ -652,6 +663,7 @@ class TestSharedEntrySourceGuard:
 A2A_ISSUE = "#6390"
 
 
+@pytest.mark.usefixtures("_gate_enabled")
 class TestA2AEnteredZeroDelivery:
 
     def _verify(self, entered_via_a2a, skill="coding-cli-1", issue_id=A2A_ISSUE):
@@ -726,6 +738,7 @@ class TestA2AEnteredZeroDelivery:
         assert _direct_env["advances"]
 
 
+@pytest.mark.usefixtures("_gate_enabled")
 class TestDeliveryAttribution:
 
     def test_worker_attribution_ignores_timeout_text(self, _vcs, _worker_hooks):
@@ -774,6 +787,7 @@ class TestDeliveryAttribution:
 GITEE_IDENT = "#IL2G9R"
 
 
+@pytest.mark.usefixtures("_gate_enabled")
 class TestGiteeAlnumIssueIdent:
 
     def _verify(self, issue_id=GITEE_IDENT):
@@ -827,3 +841,47 @@ class TestGiteeAlnumIssueIdent:
         assert _task_row()[0] == "failed"
         assert "Issue #IL2G9R" in (_event_row()[2] or "")
         assert "Issue #29" not in (_event_row()[2] or "")
+
+
+class TestDeliveryGateDisabledByDefault:
+    def test_switch_defaults_off_and_truthy_values_enable(self, monkeypatch):
+        from src.domains.runtime.engine.delivery_verify import (
+            delivery_verify_applies, delivery_verify_enabled)
+        monkeypatch.delenv("GRAPE_DELIVERY_VERIFY_ENABLED", raising=False)
+        assert delivery_verify_enabled() is False
+        assert delivery_verify_applies("coding", VERIFY_SKILL) is False
+        assert delivery_verify_applies("coding", "coding-cli-1", entered_via_a2a=True) is False
+        assert delivery_verify_applies("coding", "org-dispatch-cli") is False
+        assert delivery_verify_applies("qa", VERIFY_SKILL) is False
+        for value in ("1", "true", "YES", "on"):
+            monkeypatch.setenv("GRAPE_DELIVERY_VERIFY_ENABLED", value)
+            assert delivery_verify_enabled() is True
+            assert delivery_verify_applies("coding", VERIFY_SKILL) is True
+        for value in ("0", "false", "off", ""):
+            monkeypatch.setenv("GRAPE_DELIVERY_VERIFY_ENABLED", value)
+            assert delivery_verify_enabled() is False
+            assert delivery_verify_applies("coding", VERIFY_SKILL) is False
+
+    def test_helper_is_not_applicable_without_query(self, _vcs):
+        calls = _vcs(REPO, prs=[])
+        from src.domains.runtime.engine.delivery_verify import verify_coding_delivery_safe
+        r = verify_coding_delivery_safe(
+            REPO, "#4440", "coding", VERIFY_SKILL, entered_via_a2a=True)
+        assert r["applies"] is False and r["delivered"] is True
+        assert calls["n"] == 0
+
+    def test_worker_no_pr_completes_without_query(self, _vcs, _worker_hooks):
+        calls = _vcs(REPO, prs=[])
+        _complete(issue_id="#4440", event_type="a2a_event")
+        row = _task_row()
+        assert row[0] == "completed" and row[1] == 0
+        assert calls["n"] == 0
+        assert _worker_hooks["advances"] and _worker_hooks["notes"]
+
+    def test_direct_no_pr_completes_without_query(self, _vcs, _direct_env):
+        calls = _vcs(REPO, prs=[])
+        _run_direct(issue_id="#4440", event_type="a2a_event")
+        tid, status, kw = _direct_env["statuses"][-1]
+        assert status == "completed" and kw.get("exit_code") == 0
+        assert calls["n"] == 0
+        assert _direct_env["advances"] and _direct_env["idles"]
