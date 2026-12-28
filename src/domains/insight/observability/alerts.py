@@ -1926,36 +1926,104 @@ def _rule_by_name(name: str) -> Dict[str, Any]:
     return {}
 
 
-def _recipients_for_event(event: Dict[str, Any]) -> List[tuple]:
-    from src.domains.runtime.issues_center import _get_feishu_open_id_by_user_id
-    from src.kernel.owner_db import db_pair
-    db, db_lock = db_pair("insight")
-    uids: List[int] = []
+def _normalize_alert_uids(values) -> list[Any]:
+    from src.kernel.user_ids import has_user_id, norm_uid
+    out: list[Any] = []
+    seen = set()
+    for value in values:
+        uid = norm_uid(value)
+        if not has_user_id(uid):
+            continue
+        key = str(uid)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(uid)
+    return out
+
+
+def _owner_uid_from_username(owner_name: Any) -> Any:
+    username = str(owner_name or "").strip()
+    if username.lower().startswith("admin:"):
+        username = username.split(":", 1)[1].strip()
+    if not username:
+        return None
+    uids = _normalize_alert_uids([_mgmt_alerts.active_account_id_by_username(username)])
+    return uids[0] if uids else None
+
+
+def _recipient_scopes(event: dict[str, Any]) -> list[tuple[str, str]]:
+    if "_scopes" in event:
+        return [(str(rk or ""), str(dk or "")) for rk, dk in (event.get("_scopes") or [])]
+    repo_key = str(event.get("repo_key") or "").strip()
+    dim_key = str(event.get("dim_key") or "").strip()
+    if dim_key:
+        return [(repo_key, dim_key)]
+    if repo_key:
+        return [(repo_key, "")]
+    return [(str(rk or "").strip(), "") for rk in (event.get("repo_keys") or [])
+            if str(rk or "").strip()]
+
+
+def _recipient_uids_for_event(event: dict[str, Any],
+                              rule: dict[str, Any] | None = None) -> tuple[list[Any], bool]:
     try:
-        rk = event.get("repo_key") or ""
-        _lib_uids = None
-        if not rk and not event.get("repo_keys"):
-            from src.kernel.domain_read import mgmt_lib
-            _mg = mgmt_lib()
-            if _mg is not None:
-                _lib_uids = _mg.list_alert_user_ids()
-        if _lib_uids is not None:
-            uids = _lib_uids
-        else:
-            with db_lock:
-                c = db.cursor()
-                if rk:
-                    uids = _mgmt_alerts.repo_member_user_ids([rk])
-                elif event.get("repo_keys"):
-                    uids = _mgmt_alerts.repo_member_user_ids(event.get("repo_keys"))
+        level = str((rule or {}).get("level") or event.get("level") or "").strip().lower()
+        if level == "platform":
+            return _normalize_alert_uids(_mgmt_alerts.platform_admin_user_ids()), False
+        if level != "user":
+            return [], False
+        repo_keys = set()
+        runtime_ids = set()
+        want_admins = False
+        for repo_key, dim_key in _recipient_scopes(event):
+            if dim_key.startswith("runtime:"):
+                try:
+                    runtime_id = int(dim_key.split(":", 1)[1])
+                except (TypeError, ValueError):
+                    continue
+                if runtime_id > 0:
+                    runtime_ids.add(runtime_id)
+                continue
+            if dim_key.startswith("cred:"):
+                continue
+            if dim_key.startswith("repo:"):
+                repo_key = dim_key.split(":", 1)[1].strip() or repo_key
+            if repo_key:
+                repo_keys.add(repo_key)
+        uids: list[Any] = []
+        if repo_keys:
+            uids.extend(_mgmt_alerts.repo_member_user_ids(sorted(repo_keys)))
+        if runtime_ids:
+            owners = _rt_alerts.runtime_credential_alert_owners(sorted(runtime_ids))
+            for runtime_id in sorted(runtime_ids):
+                owner = owners.get(runtime_id)
+                if not owner:
+                    continue
+                scope, owner_name, cred_repo = owner
+                scope = str(scope or "").strip().lower()
+                if scope == "global":
+                    want_admins = True
+                elif scope == "repo" and cred_repo:
+                    uids.extend(_mgmt_alerts.repo_member_user_ids([cred_repo]))
                 else:
-                    uids = _mgmt_alerts.mapped_feishu_user_ids()
+                    uid = _owner_uid_from_username(owner_name)
+                    if uid is not None:
+                        uids.append(uid)
+        if want_admins:
+            uids.extend(_mgmt_alerts.platform_admin_user_ids())
+        return _normalize_alert_uids(uids), False
     except Exception as e:
         log.warning(f"obs alert recipients lookup failed: {e}")
         return [], True
+
+
+def _recipients_for_event(event: dict[str, Any],
+                          rule: dict[str, Any] | None = None) -> list[tuple]:
+    from src.domains.runtime.issues_center import _get_feishu_open_id_by_user_id
+    uids, lookup_failed = _recipient_uids_for_event(event, rule)
     out: List[tuple] = []
-    lookup_failed = False
-    for uid in uids[:20]:
+    for uid in uids:
         try:
             oid = _get_feishu_open_id_by_user_id(uid)
         except Exception as e:
@@ -2028,14 +2096,15 @@ async def _send_event_text(rule: Dict[str, Any], ev: Dict[str, Any], text: str,
     chans = (rule.get("notify_channels") or "").strip()
     did_send = False
     if "feishu" in chans:
-        recipients, lookup_failed = _recipients_for_event(ev)
+        recipients, lookup_failed = _recipients_for_event(ev, rule)
         if lookup_failed:
             stats["failed"] += 1
         if not recipients:
             if not lookup_failed:
                 stats["no_recipient"] += 1
-                log.info(f"obs alert feishu: 无可用收件人（仓库 {ev.get('repo_key') or 'global'} "
-                         f"无成员绑定飞书），仅记录: {text}")
+                target = (ev.get("repo_key") or ev.get("dim_key")
+                          or rule.get("level") or "unscoped")
+                log.info(f"obs alert feishu: 无可用收件人（范围 {target}），仅记录: {text}")
         for uid, open_id in recipients:
             try:
                 from src.domains.runtime.issues_center import _resolve_user_chat_bot
@@ -2146,7 +2215,7 @@ async def flush_aggregates() -> Dict[str, int]:
                                                 g.get("rule_name"), "", now_iso)
             continue
         text = _aggregate_text(g)
-        ev_like = {"repo_key": "", "repo_keys": g.get("repos") or [],
+        ev_like = {"_scopes": list(g.get("scopes") or []),
                    "rule_name": g.get("rule_name"), "level": g.get("level")}
         before_failed = int(stats.get("failed") or 0)
         did_send = await _send_event_text(rule, ev_like, text, stats)

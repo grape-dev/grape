@@ -6944,6 +6944,23 @@ def main():
     # `jq -r` 静默取空；启动期实测并在不可用时显式告警（warn-only，不阻断启动）。
     _start_jq_check(log_sink=lambda m: log.warning(m))
     _start_cli_version_check()
+    try:
+        from src.domains.runtime.engine.dependency_check import (
+            ensure_lock_store_health as _ensure_lock_store_health,
+        )
+        _ls_res = _ensure_lock_store_health(
+            log_sink=lambda m: log.warning(m), attempt_repair=True)
+        _ls_status = str(_ls_res.get("status") or "unknown")
+        if _ls_res.get("ok") and _ls_status == "writable":
+            log.info(f"lock store health: status={_ls_status} "
+                     f"path={_ls_res.get('lock_store_path') or '-'}")
+        else:
+            _ls_diag = _ls_res.get("diagnostic") or {}
+            log.warning(f"lock store health warning: status={_ls_status} "
+                        f"path={_ls_res.get('lock_store_path') or '-'} "
+                        f"repair={_ls_diag.get('repair_action') or '-'}")
+    except Exception as _lse:
+        log.warning(f"lock store startup health check failed: {_lse}")
 
     try:
         from src.domains.runtime.engine.contract_guard import (GUARD_DISABLE_ENV, http_alert_sink,
@@ -7136,8 +7153,34 @@ if __name__ == "__main__":
                       "python -m src.domains.runtime.distributed_locks_schema --ensure "
                       "in the worker install root", file=sys.stderr)
             raise SystemExit(_EXIT_PREFLIGHT_FAILED)
-        print(f"self-check ok: platform={sys.platform} euid_guard={'root' if _euid_is_root else 'nonroot'} "
-              f"task_path_imports=5 schema=ok")
+        _ls_status = "unknown"
+        _ls_ok = False
+        _ls_recovery = "确认锁库路径及其父目录对运行用户可写、文件系统非只读挂载，或通过 DEVOPS_DB_PATH 指向可写卷；仍失败时重装/升级 worker 包"
+        try:
+            from src.domains.runtime.engine.dependency_check import (
+                ensure_lock_store_health as _ensure_lock_store_health,
+                format_lock_store_diagnostic as _fmt_ls_diag,
+                LOCK_STORE_RECOVERY_HINT as _ls_recovery,
+            )
+            _ls_res = _ensure_lock_store_health(
+                log_sink=lambda m: print(m, file=sys.stderr),
+                attempt_repair=True)
+            _ls_status = str(_ls_res.get("status") or "unknown")
+            _ls_ok = bool(_ls_res.get("ok")) and _ls_status == "writable"
+            if not _ls_ok:
+                _ls_diag = _ls_res.get("diagnostic") or {}
+                print(f"self-check WARNING lock-store status={_ls_status}: "
+                      + _fmt_ls_diag(_ls_diag), file=sys.stderr)
+                print(f"self-check WARNING lock-store recovery: {_ls_recovery}",
+                      file=sys.stderr)
+        except Exception as _ls_err:
+            print(f"self-check WARNING lock-store probe failed: "
+                  f"{type(_ls_err).__name__}: {_ls_err}", file=sys.stderr)
+            print(f"self-check WARNING lock-store recovery: {_ls_recovery}",
+                  file=sys.stderr)
+        _selfcheck_head = ("self-check ok" if _ls_ok else "self-check warning")
+        print(f"{_selfcheck_head}: platform={sys.platform} euid_guard={'root' if _euid_is_root else 'nonroot'} "
+              f"task_path_imports=5 schema=ok lock_store={_ls_status}")
         raise SystemExit(0)
     if _euid_is_root and os.environ.get("GRAPE_ALLOW_ROOT_ENGINE") != "1":
         print("refusing to run the engine as root: workspace files would be root-owned and "

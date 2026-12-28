@@ -1345,7 +1345,7 @@ def _build_plugin_capability_section(repo_key: str, agent_type: str = "",
         "always requires explicit user confirmation; if the response reports a degraded/comment channel, "
         "include its degraded_comment text in your issue comment so the negotiation is user-visible.\n"
         "4. Restore: after the install is confirmed, re-check the current list via "
-        "`GET {{SERVER_URL}}/api/plugins/agent/installed` (same-task refresh, Authorization header as above) "
+        "`GET {{SERVER_URL}}/api/plugins/agent/installed?refresh=true` (same-task refresh, Authorization header as above) "
         "or continue to the next task dispatch; then retry the degraded step to restore full capability."
     )
     return "\n".join(lines)

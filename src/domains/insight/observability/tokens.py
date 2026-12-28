@@ -236,6 +236,56 @@ def task_totals(user=None, repo: str = "", range_str: str = DEFAULT_RANGE,
     out.update({"tasks": tasks[:max(1, int(limit))], "total": total, "rows": total["rows"]})
     return out
 
+def _issue_num(value: Any) -> Optional[int]:
+    from src.kernel.issue_ident import normalize_issue_ident
+    s = normalize_issue_ident(value)
+    return int(s) if s.isdigit() else None
+
+def _issue_title_map(items: List[Tuple[str, str]]) -> Dict[Tuple[str, int], str]:
+    wanted: Dict[str, set] = {}
+    for iid, rk in items:
+        if not rk:
+            continue
+        num = _issue_num(iid)
+        if num is None:
+            continue
+        wanted.setdefault(rk, set()).add(num)
+    out: Dict[Tuple[str, int], str] = {}
+    if not wanted:
+        return out
+    from src.domains.runtime import public as runtime_public
+    for rk, nums in wanted.items():
+        try:
+            briefs = runtime_public.issue_brief_many(rk, sorted(nums)) or {}
+        except Exception as e:
+            log.warning(f"obs tokens issue titles failed: {e}")
+            continue
+        for n, brief in briefs.items():
+            title = str((brief or {}).get("title") or "")
+            try:
+                num = int(n)
+            except (TypeError, ValueError):
+                continue
+            if title:
+                out[(rk, num)] = title
+    return out
+
+def _issue_totals(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    items, _ = _collect(
+        iter(rows),
+        lambda r: (str(r.get("repo_key") or ""), str(r.get("issue_id") or "")),
+        ("repo_key", "issue_id"),
+        keep=lambda r: bool(str(r.get("issue_id") or "")),
+        group_tasks=True)
+    items.sort(key=lambda x: x["total"], reverse=True)
+    items = items[:MAX_ROWS]
+    titles = _issue_title_map([(it["issue_id"], it.get("repo_key") or "") for it in items])
+    for it in items:
+        num = _issue_num(it["issue_id"])
+        rk = it.get("repo_key") or ""
+        it["title"] = titles.get((rk, num), "") if num is not None else ""
+    return items
+
 def stage_totals(user=None, repo: str = "", range_str: str = DEFAULT_RANGE,
                  global_scope: bool = False, issue_id: str = "",
                  now: Optional[datetime] = None) -> Dict[str, Any]:
@@ -243,14 +293,16 @@ def stage_totals(user=None, repo: str = "", range_str: str = DEFAULT_RANGE,
     scope_keys, scope_ids, ok = _scope(user, repo, global_scope)
     out: Dict[str, Any] = {"window": {"start": _iso(start), "end": _iso(end), "range": range_str}}
     if not ok:
-        out.update({"stages": [], "total": _Agg().out()})
+        out.update({"stages": [], "issues": [], "total": _Agg().out()})
         return out
-    stages, total = _collect(
-        _iter_window(start, end, scope_keys, scope_ids, issue_id=issue_id),
-        lambda r: (str(r.get("issue_id") or ""), str(r.get("agent_type") or "")),
-        ("issue_id", "stage"), group_tasks=True)
-    stages.sort(key=lambda x: (x["issue_id"], x["stage"]))
-    out.update({"stages": stages, "total": total, "rows": total["rows"]})
+    rows = _fetch(start, end, scope_keys, scope_ids, issue_id=issue_id)
+    stages, total = _collect(iter(rows),
+                             lambda r: (str(r.get("repo_key") or ""), str(r.get("issue_id") or ""),
+                                        str(r.get("agent_type") or "")),
+                             ("repo_key", "issue_id", "stage"), group_tasks=True)
+    stages.sort(key=lambda x: (x["repo_key"], x["issue_id"], x["stage"]))
+    out.update({"stages": stages, "issues": _issue_totals(rows) if stages else [],
+                "total": total, "rows": total["rows"]})
     return out
 
 def issue_stages(issue_id: str, user=None, repo: str = "", range_str: str = "30d",

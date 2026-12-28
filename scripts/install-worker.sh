@@ -794,6 +794,40 @@ _db_schema_check() {
   return 1
 }
 
+_lock_store_check() {
+  [ -x "$VENV/bin/python" ] || return 0
+  _ls_db="$(read_env_flag DEVOPS_DB_PATH "${ENV_FILE:-}" 2>/dev/null || true)"
+  _ls_out="$(
+    cd "$INSTALL_DIR" || exit 0
+    export DEVOPS_DB_PATH="${_ls_db:-$INSTALL_DIR/data/sessions.db}"
+    "$VENV/bin/python" - "$INSTALL_DIR" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from src.domains.runtime.engine.dependency_check import (
+    ensure_lock_store_health, format_lock_store_diagnostic)
+res = ensure_lock_store_health(attempt_repair=True)
+status = res.get("status") or "unknown"
+if res.get("ok") and status == "writable":
+    print("health=ok status=writable path=%s backend=%s" % (
+        res.get("lock_store_path") or "-",
+        res.get("backend") or "-"))
+else:
+    print("health=warn status=%s %s" % (
+        status, format_lock_store_diagnostic(res.get("diagnostic") or {})))
+PY
+  )" || _ls_out="health=warn status=unknown probe failed"
+  case "$_ls_out" in
+    health=ok\ status=writable*)
+      log "Lock store health: ${_ls_out#health=ok }"
+      ;;
+    *)
+      log "Warning: lock store health check did not report writable: $_ls_out"
+      log "Warning: lock store recovery guidance: make the lock store path and its parent directory writable by the worker user (chown/chmod u+rw), remount writable or point DEVOPS_DB_PATH at a writable volume, then re-run install-worker.sh to restore branch guard lease/drift checks"
+      ;;
+  esac
+  return 0
+}
+
 # restore_upgrade_backup <起服务方式>：恢复备份的旧代码并按传入方式重启 agent。
 # systemd: restore_upgrade_backup systemd；nohup: restore_upgrade_backup nohup
 rollback_reason_label() {
@@ -2139,6 +2173,7 @@ if [ -z "${GRAPE_MODEL_CHECK_DISABLED:-}" ] && [ -f "$ENV_FILE" ]; then
   unset _hg_disabled
 fi
 hermes_model_gate || log "Warning: model gate internal error (ignored, install continues; see Issue #4526)"
+_lock_store_check || log "Warning: lock store health check internal error (ignored, install continues)"
 
 _db_schema_check || fail "Worker runtime database schema self-check failed (missing or drifted distributed_locks / branch_guard_state); install/upgrade aborted before stopping the old worker, see the recovery fix above"
 pwsh_unit_path_suffix() {

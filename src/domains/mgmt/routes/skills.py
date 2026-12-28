@@ -45,6 +45,27 @@ SESSION_SCOPE_NOT_REPO_ERROR = "REPO_SCOPE_NOT_SESSION_WRITABLE"
 
 router = APIRouter(prefix="/api/skills", tags=["skills"])
 
+from src.kernel.ttl_cache import TTLCache, env_ttl_seconds
+
+SKILL_FEATURED_CACHE = TTLCache(
+    "skills-featured",
+    ttl_provider=lambda: env_ttl_seconds("SKILL_FEATURED_CACHE_TTL"),
+)
+SKILL_AGENT_STATS_CACHE = TTLCache(
+    "skill-agent-stats",
+    ttl_provider=lambda: env_ttl_seconds("SKILL_AGENT_STATS_CACHE_TTL"),
+)
+AI_FILL_CACHE = TTLCache(
+    "skill-ai-fill",
+    ttl_provider=lambda: env_ttl_seconds("SKILL_AI_FILL_CACHE_TTL"),
+)
+
+
+def invalidate_skill_read_caches() -> None:
+    SKILL_FEATURED_CACHE.invalidate()
+    SKILL_AGENT_STATS_CACHE.invalidate()
+
+
 # 解压后总大小上限（zip 炸弹防护，见 obs-skill-storage-design.md §7）
 MAX_EXTRACT_BYTES = env_int("SKILL_MAX_EXTRACT_BYTES", 100 * 1024 * 1024,
                             why="zip 解压后总字节上限（zip 炸弹防护，见 obs-skill-storage-design.md §7）")
@@ -154,8 +175,9 @@ def _resolve_repo_key(repo: str, strict: bool = False) -> str:
 
 def _skill_category_payload(cat_l1_id: int = 0, cat_l2_id: int = 0) -> dict:
     """分类路径 {l1, l2}（Issue #2761）。"""
-    from src.domains.mgmt.user.db import category_path
-    return category_path(int(cat_l1_id or 0), int(cat_l2_id or 0))
+    from src.domains.mgmt.user.db import list_category_dict, category_path_from_map
+    cat_map = {c["id"]: c for c in list_category_dict("")}
+    return category_path_from_map(cat_map, int(cat_l1_id or 0), int(cat_l2_id or 0))
 
 
 def _normalize_skill_category(cat_l1_id: int, cat_l2_id: int) -> tuple[int, int]:
@@ -1042,22 +1064,17 @@ def toggle_skill_like(skill_id: int, user: dict = Depends(require_no_session_tok
         raise HTTPException(status_code=404, detail={"code": 404, "message": "技能未找到"})
 
     liked, like_count = _toggle(str(user.get("id") or ""), skill_id)
+    invalidate_skill_read_caches()
     return {"liked": liked, "like_count": like_count}
 
-@router.get("/featured", operation_id="skills_featured", summary="List featured skills", description="Featured skills: is_featured=1 official skills ordered by like_count desc (default limit 5).")
-def list_featured_skills(user: dict = Depends(get_current_user_or_api_key), limit: int = 0):
-    """精选技能：is_featured=1 的 official 技能，按 like_count 降序。limit=0 时默认 5"""
-    from src.domains.mgmt.user.db import (get_featured_skills, batch_skill_liked,
-                             get_skill_usage_stats, batch_skill_scenes,
-                             list_skill_categories)
+def _load_featured_skill_items(limit: int) -> list[dict]:
+    from src.domains.mgmt.user.db import (get_featured_skills, get_skill_usage_stats,
+                                          batch_skill_scenes, list_skill_categories)
 
-    skills = get_featured_skills(limit=limit if limit > 0 else 5)
+    skills = get_featured_skills(limit=limit)
     if not skills:
-        return {"skills": []}
-
+        return []
     skill_ids = [s["id"] for s in skills]
-    # 补充 liked_by_me
-    liked_map = batch_skill_liked(str(user.get("id") or ""), skill_ids)
     # 补充使用统计和所属场景（按 skill_id 关联）
     usage_stats = get_skill_usage_stats(skill_ids) if skill_ids else {}
     scenes_map = batch_skill_scenes(skill_ids) if skill_ids else {}
@@ -1071,7 +1088,7 @@ def list_featured_skills(user: dict = Depends(get_current_user_or_api_key), limi
     for s in skills:
         s["name"] = s["skill_name"]  # 前端用 name 字段
         s["scope"] = "official"
-        s["liked_by_me"] = liked_map.get(s["id"], False)
+        s["liked_by_me"] = False
         stats = usage_stats.get(s["id"], {})
         s["scene_count"] = stats.get("scene_count", 0)
         s["repo_count"] = stats.get("repo_count", 0)
@@ -1083,15 +1100,31 @@ def list_featured_skills(user: dict = Depends(get_current_user_or_api_key), limi
         s["tags"] = parse_tags(s.get("tags", ""), limit=SKILL_MAX_TAGS)
         s["summary"] = _clean_summary(s.get("summary") or s.get("description") or "")
     # 精选技能按 admin 管理台设置的顺序排列
-    if skills:
-        try:
-            from src.kernel.featured_order import get_featured_order
-            _order = get_featured_order("skill")
-            if _order:
-                _order_map = {sid: i for i, sid in enumerate(_order)}
-                skills.sort(key=lambda x: _order_map.get(x["id"], 9999))
-        except Exception:
-            pass
+    try:
+        from src.kernel.featured_order import get_featured_order
+        _order = get_featured_order("skill")
+        if _order:
+            _order_map = {sid: i for i, sid in enumerate(_order)}
+            skills.sort(key=lambda x: _order_map.get(x["id"], 9999))
+    except Exception:
+        pass
+    return skills
+
+
+@router.get("/featured", operation_id="skills_featured", summary="List featured skills", description="Featured skills: is_featured=1 official skills ordered by like_count desc (default limit 5).")
+def list_featured_skills(user: dict = Depends(get_current_user_or_api_key), limit: int = 0):
+    """精选技能：is_featured=1 的 official 技能，按 like_count 降序。limit=0 时默认 5"""
+    from src.domains.mgmt.user.db import batch_skill_liked
+
+    limit_n = limit if limit > 0 else 5
+    skills = SKILL_FEATURED_CACHE.get_or_compute(
+        limit_n, lambda: _load_featured_skill_items(limit_n))
+    if not skills:
+        return {"skills": []}
+    # 补充 liked_by_me
+    liked_map = batch_skill_liked(str(user.get("id") or ""), [s["id"] for s in skills])
+    for s in skills:
+        s["liked_by_me"] = liked_map.get(s["id"], False)
     return {"skills": skills}
 
 @router.get("/agent-stats", operation_id="skills_agent_stats", summary="Skill stats (total + by agent_type)", description="Skill total + per agent_type counts; scope/repo filters match list_skills. User-only (web UI stats).")
@@ -1110,16 +1143,22 @@ def get_agent_stats(user: dict = Depends(get_current_user_or_api_key), scope: st
     if scope == "repo" and not repo:
         return {"total": 0, "agents": []}
 
-    agents = []
-    total = 0
-    # 可见范围条件与列表接口同一套（owner 域）
-    try:
-        for r in _rt_skills.skill_agent_counts(scope=scope, user_id=user.get("id"),
-                                               repo_key=repo_key):
-            agents.append({"agent_type": r[0] or "", "count": r[1]})
-            total += r[1]
-    except Exception:
-        pass
+    key = (scope, str(user.get("id") or ""), repo_key)
+    agents = SKILL_AGENT_STATS_CACHE.get(key)
+    if agents is None:
+        # 可见范围条件与列表接口同一套（owner 域）
+        try:
+            agents = [{"agent_type": r[0] or "", "count": r[1]} for r in
+                      _rt_skills.skill_agent_counts(scope=scope, user_id=user.get("id"),
+                                                     repo_key=repo_key)]
+        except Exception as exc:
+            logger.warning(
+                "skills: agent_stats query failed (scope=%s user=%s repo=%s err=%s)",
+                scope, user.get("id"), repo_key, type(exc).__name__)
+            agents = []
+        else:
+            SKILL_AGENT_STATS_CACHE.set(key, agents)
+    total = sum(r["count"] for r in agents)
     return {"total": total, "agents": agents}
 
 @router.get("/stats", operation_id="skills_stats", summary="Skill usage stats (scene/repo aggregation)", description="Skill usage stats aggregated from scene_skill_ref: {skill_name: {scene_count, repo_count}}.")
@@ -1810,6 +1849,7 @@ async def upload_skill(file: UploadFile = File(...), user: dict = Depends(get_cu
                     log.warning(f"skill upload: detail metadata write failed: {_de}")
                 zip_cache_put(object_key, zip_bytes, content_hash, skill_id or 0)  # put 覆盖同名 key + hash + id 锚点供读时校验
                 mem_cache_invalidate(object_key)      # 覆盖后显式失效内存提取缓存（object_key 口径，P49）
+                invalidate_skill_read_caches()
                 log.info(f"skill uploaded (storage={storage.backend_name()}, key={object_key})")
             except HTTPException:
                 raise
@@ -1908,6 +1948,7 @@ def delete_skill_by_id(skill_id: int, user: dict = Depends(require_no_session_to
             pass
         invalidate_skill_caches(object_key)
 
+    invalidate_skill_read_caches()
     return {"message": f"技能 {skill_name} 已删除"}
 
 VALID_SKILL_AGENT_TYPES = set(role_to_legacy(r) for r in ROLES) | {"chat", "auto"}
@@ -2111,6 +2152,7 @@ async def update_skill_by_id(skill_id: int, file: UploadFile = File(...),
                 log.warning(f"skill update: detail metadata write failed: {_de}")
             zip_cache_put(object_key, zip_bytes, content_hash, int(new_id))
             mem_cache_invalidate(object_key)
+            invalidate_skill_read_caches()
             log.info(f"skill updated (storage={storage.backend_name()}, key={object_key}, skill_id={skill_id})")
         except HTTPException:
             raise
@@ -2279,6 +2321,7 @@ def patch_skill_meta(skill_id: int, body: dict = Body(...),
         new_desc, new_agent, int(new_category_id or 0), int(target_l1 or 0),
         int(target_l2 or 0), tags_json, new_summary, new_display,
         str(user.get("username") or user.get("id") or "")[:_UPLOADER_MAX], int(skill_id)))
+    invalidate_skill_read_caches()
     # C3 非查询操作审计：元信息免传包更新留痕（detail 只记字段名，不记值）
     from src.domains.mgmt.auth import audit as _skill_audit
     _skill_audit.log_audit("skill_meta_patched",
@@ -2411,6 +2454,7 @@ def convert_skill(body: ConvertSkillRequest, user: dict = Depends(require_no_ses
         if src_zip:
             zip_cache_put(dst_key, src_zip, content_hash, skill_id or 0)
         mem_cache_invalidate(dst_key)  # Issue #444 (P49)：object_key 口径（原 skill_name 会失效错键）
+        invalidate_skill_read_caches()
         dst_label = f"仓库 {repo}" if dst_scope == "repo" else "个人技能"
         return {"message": f"技能 {skill_name} 已复制到{dst_label}", "skill_name": skill_name, "scope": dst_scope, "repo": repo if dst_scope == "repo" else ""}
 
@@ -2879,6 +2923,7 @@ def convert_skill_scope(skill_id: int, body: ConvertScopeRequest,
         raise HTTPException(status_code=502, detail={"code": 502, "message": f"技能归属更新失败: {e}"})
 
     _drop_source_and_warm_cache(storage, src_key, dst_key, skill_id)
+    invalidate_skill_read_caches()
 
     from src.domains.mgmt.auth import audit as _skill_audit
     _skill_audit.log_audit("skill_scope_converted",
@@ -2937,6 +2982,8 @@ def copy_skill_to_user(skill_id: int, user: dict = Depends(require_no_session_to
                 reason, "skills.toast.copy_to_user_failed_unknown"),
             "message_params": {},
             "message": f"copy to the personal skill repo failed ({reason})"})
+    if res.get("copied"):
+        invalidate_skill_read_caches()
     from src.domains.mgmt.auth import audit as _skill_audit
     _skill_audit.log_audit("skill_copied_to_user", user_id=user_id, operator_id=user_id,
                            detail={"source_skill_id": int(skill_id),
@@ -2994,6 +3041,7 @@ def copy_skill_to_repo(skill_id: int, body: CopySkillToRepoRequest,
         return {"message": f"仓库已存在同名技能 {skill_name}，无需复制",
                 "skill_id": new_id, "target_skill_id": new_id,
                 "copied": False, "scope": "repo", "repo": repo}
+    invalidate_skill_read_caches()
     return {"message": f"技能 {skill_name} 已复制为仓库 {repo} 的技能",
             "skill_id": new_id, "target_skill_id": new_id,
             "copied": True, "scope": "repo", "repo": repo}
@@ -3051,6 +3099,7 @@ def save_skill_content(skill_id: int, body: SkillContentRequest,
     from src.domains.runtime.public import zip_cache_put, mem_cache_invalidate
     zip_cache_put(object_key, new_zip, content_hash, int(skill_id))
     mem_cache_invalidate(object_key)
+    invalidate_skill_read_caches()
 
     latest = _rt_skills.read_one_any("skill_version_latest", (int(skill_id),))
     from src.domains.mgmt.auth import audit as _skill_audit
@@ -3072,10 +3121,13 @@ async def ai_fill_skill_meta(skill_id: int, body: dict = Body(default=None),
 
     body.instruction 可选：把编写者的额外要求拼进提示词（如「语气更专业」「关键步骤拆成 4 条」），
     只影响本次生成，不落库。
+    body.force=true 可选：跳过 AI_FILL_CACHE 读取，强制重新调用 LLM（「全部重新生成」使用）。
     """
     instruction = ""
+    force = False
     if isinstance(body, dict):
         instruction = str(body.get("instruction") or "").strip()[:AI_INSTRUCTION_MAX_CHARS]
+        force = bool(body.get("force"))
     import asyncio
     # QA A4：async handler 内不做同步 DB / OBS 读——全部卸载到线程，避免阻塞事件循环。
     row = await asyncio.to_thread(_rt_skills.read_one_any, "skill_meta_row", (int(skill_id),))
@@ -3099,6 +3151,10 @@ async def ai_fill_skill_meta(skill_id: int, body: dict = Body(default=None),
             logger.warning("ai_fill: category tree unavailable, degrade to empty: %s", e)
             return []
     cat_tree = await asyncio.to_thread(_cat_options)
+    cache_key = _ai_fill_cache_key(int(skill_id), row[0] if row else "", content, instruction, cat_tree)
+    cached_meta = None if force else AI_FILL_CACHE.get(cache_key)
+    if cached_meta is not None:
+        return cached_meta
     # Issue #6776：提示词/LLM/规整/分类校验统一走 generate_skill_meta，
     # 批量脚本与详情页「全部重新生成」共用同一内核（同源可断言）。
     meta, _fill_meta = await asyncio.to_thread(
@@ -3106,7 +3162,16 @@ async def ai_fill_skill_meta(skill_id: int, body: dict = Body(default=None),
     if not meta:
         raise HTTPException(status_code=502, detail={
             "code": 502, "message": "AI 填写失败：模型未返回有效字段"})
+    AI_FILL_CACHE.set(cache_key, meta)
     return meta
+
+
+def _ai_fill_cache_key(skill_id: int, skill_name: str, content: str, instruction: str, cat_tree) -> tuple:
+    content_hash = hashlib.sha256((content or "").encode("utf-8")).hexdigest()[:32]
+    cat_hash = hashlib.sha256(
+        json.dumps(cat_tree or [], sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()[:16]
+    return (int(skill_id), str(skill_name or ""), content_hash, instruction or "", cat_hash)
 
 
 def _get_sub_skill_zip(skill_id: int, skill_name: str) -> bytes | None:

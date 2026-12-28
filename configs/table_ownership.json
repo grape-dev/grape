@@ -4,6 +4,8 @@
   "generated_from": "configs/table_ownership.json (P0 frozen, 101 unique base tables) + configs/table_ownership_notes.md adjudication",
   "tables": {
     "admin_accounts": "mgmt",
+    "grape_t_insight_account_mirror": "insight",
+    "grape_t_runtime_account_mirror": "runtime",
     "grape_t_auth_binding": "mgmt",
     "grape_t_auth_bundle": "mgmt",
     "grape_t_auth_bundle_capability": "mgmt",
@@ -801,7 +803,8 @@
     "_comment": "以下名字在每个域库里都有一份【本域自建】的表，不属于跨域引用，归属检查与跨域扫描都应跳过它们。grape_t_schema_migrations 是每域迁移台账（见 db_setup.run_domain_migrations）；grape_t_xwrite_log 是每域自己的跨域写审计日志（按库分片，不互相读）。",
     "tables": [
       "grape_t_schema_migrations",
-      "grape_t_xwrite_log"
+      "grape_t_xwrite_log",
+      "grape_t_account_mirror_ledger"
     ]
   },
   "_residency_sample_exclude": {

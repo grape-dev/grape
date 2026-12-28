@@ -3050,6 +3050,7 @@ function aiFillMeta(target, instruction) {
   // 前端超时完全取后端契约 timeout_seconds（无前端自造余量）；
   // glm 系模型完整产出实测 ~90s，默认契约 180s 足够，可用 env 调整
   var payload = extra ? { instruction: extra } : {}
+  if (scope === 'all') payload.force = true
   // 「全部重新生成」：先清空概述/描述/五段/标签，再回填；失败时原样恢复，避免白丢内容
   var snapshot = scope === 'all' ? {
     summary: metaCtx.summary,

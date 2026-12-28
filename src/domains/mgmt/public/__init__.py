@@ -1173,22 +1173,6 @@ def find_repo_key_in(candidates: list[str]) -> str | None:
     return rows[0][0] if rows else None
 
 
-def list_alert_user_ids(limit: int = 200) -> list[int]:
-    rows = fetch_rows(
-        "unified_user_mapping", ["user_id"],
-        "feishu_open_id<>'' AND user_id IS NOT NULL AND user_id<>'' AND user_id<>'0'",
-        (), "", limit,
-    )
-    out: list[int] = []
-    for r in rows:
-        try:
-            out.append(int(r[0]))
-        except Exception as _e:
-            log.debug(f"src/domains/mgmt/public/__init__.py best-effort skipped: {_e}")
-            continue
-    return sorted(set(out))
-
-
 def get_user_id_by_mapping_column(column: str, value: str) -> str | None:
     row = fetch_one(
         "unified_user_mapping", ["user_id"],
@@ -1314,7 +1298,7 @@ def health() -> dict[str, Any]:
 
 __all__ = ['get_node_by_tag', 'installation_active_row', 'installation_config_by_app', 'installation_activate', 'installation_revoke', 'installation_active_configs', 'installation_set_config', 'installation_active_installs', "unified_user_mapping_ddl", "available", "fetch_rows", "fetch_one", "get_repo_field", "get_repo_org_id",
            "list_user_ids_by_open_id", "get_feishu_open_id", "list_all_user_ids",
-           "find_repo_key_in", "list_alert_user_ids", "get_user_id_by_mapping_column",
+           "find_repo_key_in", "get_user_id_by_mapping_column",
            "get_account_id_by_username", "get_account_username_by_id",
            "nicknames_by_usernames",
            
@@ -6273,23 +6257,36 @@ def installation_active_rows(cursor: str = "", limit: int = 500) -> list[tuple]:
 
 
 
-
-def repo_member_user_ids(repo_keys) -> list[int]:
+def repo_member_user_ids(repo_keys) -> list:
+    from src.kernel.user_ids import has_user_id, norm_uid
     keys = [str(k) for k in (repo_keys or []) if k]
     if not keys:
         return []
     ph = ",".join(["?"] * len(keys))
     with _any_cursor() as c:
         c.execute(f"SELECT DISTINCT user_id FROM user_repos WHERE repo_key IN ({ph})", keys)
-        return [int(r[0]) for r in (c.fetchall() or []) if r and r[0]]
+        out = []
+        for r in c.fetchall() or []:
+            uid = norm_uid(r[0]) if r else None
+            if has_user_id(uid) and uid not in out:
+                out.append(uid)
+        return out
 
 
-def mapped_feishu_user_ids() -> list[int]:
+def platform_admin_user_ids() -> list:
+    from src.kernel.user_ids import has_user_id, norm_uid
     with _any_cursor() as c:
-        c.execute("SELECT DISTINCT user_id FROM unified_user_mapping"
-                  " WHERE feishu_open_id!='' AND user_id IS NOT NULL "
-                  "AND user_id NOT IN ('', '0')")
-        return [int(r[0]) for r in (c.fetchall() or []) if r and r[0]]
+        c.execute(
+            "SELECT DISTINCT ga.id FROM admin_accounts a "
+            "JOIN grape_accounts ga ON LOWER(a.username)=LOWER(ga.username) "
+            "WHERE a.is_super=1 AND ga.status=1"
+        )
+        out = []
+        for row in c.fetchall() or []:
+            uid = norm_uid(row[0]) if row else None
+            if has_user_id(uid):
+                out.append(uid)
+        return sorted(set(out), key=str)
 
 
 
@@ -9497,3 +9494,16 @@ def get_client_ip(request) -> str:
     from src.domains.mgmt.auth.client_ip import get_client_ip as _impl
 
     return _impl(request)
+
+
+def read_grape_accounts_mirror_source(source_cursor_factory) -> dict:
+    from src.domains.mgmt.auth.account_mirror import read_source_account_rows
+    return read_source_account_rows(source_cursor_factory)
+
+
+def prepare_grape_accounts_mirror_rows(source_columns, source_rows, *,
+                                       domain: str, protect: bool = True) -> dict:
+    from src.domains.mgmt.auth.account_mirror import prepare_account_mirror_rows
+    return prepare_account_mirror_rows(
+        source_columns, source_rows, domain=domain, protect=protect
+    )

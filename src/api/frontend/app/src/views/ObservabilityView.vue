@@ -906,8 +906,6 @@
                 <div class="obv-kpiv">{{ kpiVal(taskStats.failed) }}</div>
               </div>
             </div>
-            <!-- Token 卡 -->
-            <div v-html="tokCardHtml"></div>
             <!-- Issue 任务列表 -->
             <TinyLoadingTip v-if="timelineLoading" :text="t('loading_tasks')" />
             <div v-else-if="timelineError" class="error">{{ timelineError }}</div>
@@ -917,6 +915,21 @@
                 <span class="obv-sec-sub">{{
                   t('task_list_subtitle', { count: timelineIssues.length })
                 }}</span>
+                <span class="stabs obv-rangbar obv-taskrangbar">
+                  <a
+                    v-for="r in ['1h', '6h', '24h', '7d']"
+                    :key="r"
+                    :class="{ ac: taskTokRange === r }"
+                    @click="switchTaskTokRange(r)"
+                    >{{ r }}</a
+                  >
+                </span>
+              </div>
+              <div v-if="taskIssueTokensError" class="error">
+                {{ taskIssueTokensError }}
+                <button class="bt bt-s bt-o" @click="loadTaskIssueTokens">
+                  {{ t('refresh') }}
+                </button>
               </div>
               <input
                 v-model="timelineSearch"
@@ -951,6 +964,9 @@
                     <b v-else class="obv-issue-id">{{ iss.issueId }}</b>
                     <span v-if="iss.title" class="obv-issue-title">{{ iss.title }}</span>
                     <span v-else style="flex: 1"></span>
+                    <span class="ts t2 obv-issue-tok"
+                      >{{ t('col_token') }}: {{ issueTokenTotal(iss) }}</span
+                    >
                     <span class="ts t3">{{ t('events_count', { count: iss.eventCount }) }}</span>
                     <span
                       :class="
@@ -966,6 +982,31 @@
                     <span class="ts t3">{{ fmtLocal(iss.lastAt || '').substring(0, 16) }}</span>
                   </div>
                   <div v-if="expandedIssues.has(iss.issueId)" class="obv-issue-body">
+                    <div v-if="issueTokenStages(iss).length" class="obv-issue-tokdetail">
+                      <div class="obv-sec">
+                        <h2>{{ t('tok_title') }}</h2>
+                      </div>
+                      <table class="obv-evtable">
+                        <thead>
+                          <tr>
+                            <th>{{ t('tok_col_stage') }}</th>
+                            <th>{{ t('tok_col_tasks') }}</th>
+                            <th>{{ t('ov.s_input') }}</th>
+                            <th>{{ t('ov.s_output') }}</th>
+                            <th>{{ t('tok_col_total') }}</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          <tr v-for="st in issueTokenStages(iss)" :key="st.stage">
+                            <td>{{ st.stage || '—' }}</td>
+                            <td class="ts t2">{{ st.tasks != null ? st.tasks : 0 }}</td>
+                            <td class="ts t2">{{ tokNum(st.input) }}</td>
+                            <td class="ts t2">{{ tokNum(st.output) }}</td>
+                            <td class="ts t2">{{ tokNum(st.total) }}</td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
                     <div class="obv-viewmode">
                       <button
                         :class="[
@@ -2393,6 +2434,11 @@ const resData = ref(null)
 const tokEngines = ref({})
 const tokTasks = ref({})
 let tokColAt = 0
+const taskTokRange = ref('24h')
+const taskIssueTokens = ref([])
+const taskIssueStagesAll = ref([])
+const taskIssueTokensError = ref('')
+let taskIssueTokensSeq = 0
 // 任务列表
 const timelineLoading = ref(false)
 const timelineError = ref('')
@@ -3797,6 +3843,73 @@ function tokForEngine(id) {
 function tokForTask(id) {
   return id ? tokNum(tokTasks.value[String(id)]) : '—'
 }
+function tokKey(repoKey, issueId) {
+  return String(repoKey || '') + '|' + String(issueId || '').replace(/^#/, '')
+}
+function issueTokenKey(iss) {
+  return tokKey(iss && iss.repoKey, iss && iss.issueId)
+}
+function tokRowKey(it) {
+  return tokKey(it && it.repo_key, it && it.issue_id)
+}
+const taskIssueTokenMap = computed(() => {
+  const m = {}
+  taskIssueTokens.value.forEach(function (it) {
+    m[tokRowKey(it)] = it
+  })
+  return m
+})
+const taskIssueStagesMap = computed(() => {
+  const m = {}
+  taskIssueStagesAll.value.forEach(function (st) {
+    const k = tokRowKey(st)
+    if (!m[k]) m[k] = []
+    m[k].push(st)
+  })
+  return m
+})
+function issueTokenTotal(iss) {
+  const it = taskIssueTokenMap.value[issueTokenKey(iss)]
+  return tokNum(it && it.total)
+}
+function issueTokenStages(iss) {
+  return taskIssueStagesMap.value[issueTokenKey(iss)] || []
+}
+function setTaskIssueTokens(d) {
+  if (!d || typeof d !== 'object') return
+  const stages = Array.isArray(d.stages) ? d.stages : []
+  const issues = Array.isArray(d.issues) ? d.issues : []
+  taskIssueTokens.value = issues.slice().sort(function (a, b) {
+    return Number(b.total || 0) - Number(a.total || 0)
+  })
+  taskIssueStagesAll.value = stages
+}
+function loadTaskIssueTokens() {
+  const full = repoFull()
+  const qs =
+    (full ? 'repo=' + encodeURIComponent(full) + '&' : '') +
+    'range=' +
+    encodeURIComponent(taskTokRange.value)
+  const seq = ++taskIssueTokensSeq
+  taskIssueTokensError.value = ''
+  API()
+    .get('/obs/tokens/stages?' + qs)
+    .then(function (d) {
+      if (seq !== taskIssueTokensSeq) return
+      setTaskIssueTokens(d)
+    })
+    .catch(function (e) {
+      if (seq !== taskIssueTokensSeq) return
+      taskIssueTokens.value = []
+      taskIssueStagesAll.value = []
+      taskIssueTokensError.value = t('load_failed', { msg: (e && e.message) || e })
+      console.error('[obs_tokens] load failed:', (e && e.message) || e)
+    })
+}
+function switchTaskTokRange(r) {
+  taskTokRange.value = r
+  loadTaskIssueTokens()
+}
 // 资源曲线
 function loadResHistory() {
   const repo = currentRepo()
@@ -3907,6 +4020,7 @@ watch(resRt, function () {
 function loadTimeline() {
   timelineLoading.value = true
   timelineError.value = ''
+  loadTaskIssueTokens()
   const full = repoFull()
   if (timelineCache && timelineCache.repo === full && Date.now() - timelineCache.ts < 30000) {
     timelineIssues.value = timelineCache.issues
@@ -4716,33 +4830,7 @@ function renderPgTrend() {
   }
 }
 
-// ═══ Token 卡（tasks Tab） ═══
-const tokCardHtml = computed(() => {
-  const items = Object.keys(tokEngines.value).map(function (id) {
-    return { id: id, total: tokEngines.value[id] }
-  })
-  if (!items.length) return ''
-  const rows = items
-    .map(function (it) {
-      return (
-        '<tr><td>engine #' +
-        esc(it.id) +
-        '</td><td class="ts t2">' +
-        tokNum(it.total) +
-        '</td></tr>'
-      )
-    })
-    .join('')
-  return (
-    '<div class="cd obv-tokcard"><div class="obv-tokhead"><span style="font-weight:600">' +
-    t('tok_title') +
-    '</span><span class="ts t3">' +
-    t('tok_hint', { n: tokNum(items.reduce((s, i) => s + Number(i.total || 0), 0)) }) +
-    '</span></div><div class="tw"><table><tbody>' +
-    rows +
-    '</tbody></table></div></div>'
-  )
-})
+
 
 // ═══ 弹窗：任务日志 ═══
 function openTaskLogModal(taskId, info) {
