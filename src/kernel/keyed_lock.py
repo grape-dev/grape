@@ -30,11 +30,14 @@ class KeyedLockRegistry:
                 entry = _Entry()
                 self._entries[key] = entry
             entry.refs += 1
-        entry.lock.acquire()
+        acquired = False
         try:
+            entry.lock.acquire()
+            acquired = True
             yield entry.lock
         finally:
-            entry.lock.release()
+            if acquired:
+                entry.lock.release()
             with self._guard:
                 entry.refs -= 1
                 if entry.refs <= 0:
