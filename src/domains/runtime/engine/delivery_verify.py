@@ -10,6 +10,7 @@ import time
 log = logging.getLogger("devops-bot")
 
 DEFAULT_DELIVERY_VERIFY_SKILLS = ("atomcode-bug-fix",)
+ENV_DELIVERY_VERIFY_ENABLED = "GRAPE_DELIVERY_VERIFY_ENABLED"
 ENV_DELIVERY_VERIFY_SKILLS = "GRAPE_DELIVERY_VERIFY_SKILLS"
 ENV_DELIVERY_VERIFY_TIMEOUT = "GRAPE_DELIVERY_VERIFY_TIMEOUT_SECONDS"
 DEFAULT_DELIVERY_VERIFY_TIMEOUT_SECONDS = 15.0
@@ -728,9 +729,27 @@ def is_a2a_entered(event_type) -> bool:
     return str(event_type or "").strip().lower() == A2A_ENTRY_EVENT_TYPE
 
 
+def delivery_verify_enabled() -> bool:
+    raw = (os.environ.get(ENV_DELIVERY_VERIFY_ENABLED) or "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
 def delivery_verify_applies(agent_type: str, skill: str,
                             entered_via_a2a: bool = False) -> bool:
-    return False
+    if not delivery_verify_enabled():
+        return False
+    if (agent_type or "").strip().lower() != "coding":
+        return False
+    s = (skill or "").strip().lower()
+    if s in DISPATCH_ONLY_SKILLS:
+        return False
+    if entered_via_a2a:
+        return True
+    if not s:
+        log.warning("delivery verify: empty skill for coding task; "
+                    "skip verification (fail-open)")
+        return False
+    return s in delivery_verify_skills()
 
 
 def _issue_text(issue_id) -> str:

@@ -1680,6 +1680,7 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
     resolved = resolve_failure_message(
         error_frames=error_frames, errors=errors, result=result, exit_code=exit_code)
     message = resolved["message"]
+    _explicit = _explicit_attribution_entry(error_frames, errors)
     _error_kind, _frame_retriable = _structured_frame_fields(error_frames)
     _frame_cls = _structured_frame_classification(error_frames)
     # 真实信号终止时帧分类描述的是 worker 死因，不是可重试的任务失败分类。
@@ -1726,11 +1727,21 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
             _req_id = extract_request_id(_ev)
             if _req_id:
                 break
-    phase, error_type, upstream, cause_text = _resolve_attribution(
-        message, exit_code,
-        cause_label=_cause if _cause in TERM_CAUSES else "",
-        stage_text=stage_text, full_cause=True, structured=_frame_cls)
-    if _cause in TERM_CAUSES and _is_real_termination(exit_code):
+    phase, error_type, upstream, cause_text = "", "", "", ""
+    if _explicit:
+        phase = str(_explicit.get("phase") or "").strip() or "completion_gate"
+        error_type = (str(_explicit.get("error_type") or "").strip()
+                      or "DeliveryVerificationUnverified")
+        _explicit_message = str(
+            _explicit.get("message") or _explicit.get("reason") or "").strip()
+        if _explicit_message:
+            message = _explicit_message
+    else:
+        phase, error_type, upstream, cause_text = _resolve_attribution(
+            message, exit_code,
+            cause_label=_cause if _cause in TERM_CAUSES else "",
+            stage_text=stage_text, full_cause=True, structured=_frame_cls)
+    if not _explicit and _cause in TERM_CAUSES and _is_real_termination(exit_code):
         if f"cause={_cause}" not in message:
             message = f"{cause_text} | {message}"
         # Issue #5432：终止摘要附 sandbox_id（缺值显式 null），供跨仓对账。
@@ -1758,19 +1769,22 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
         cause=cause_text,
         sandbox_id=sandbox_id,
         error_kind=_error_kind or str(_frame_cls.get("error_kind") or ""),
-        error_code=(str(_structured.get("error_code") or "")
+        error_code=(str(_explicit.get("error_code") or "")
+                    or str(_structured.get("error_code") or "")
                     or str(_frame_cls.get("error_code") or "")),
         request_id=_req_id,
         failed_at=str(_structured.get("failed_at") or ""),
         failure_layer=str(_structured.get("failure_layer") or ""),
         recovery=str(_structured.get("recovery") or ""),
-        reason=str(_structured.get("reason") or ""),
+        reason=str(_explicit.get("reason") or _structured.get("reason") or ""),
         root_cause=_root_cause,
         error_class=(str(_term_retry.get("error_class") or "")
                      or str(error_class or "").strip()
                      or str(_frame_cls.get("error_class") or "")),
-        retryable=_frame_retriable,
-        suggested_action=(str(_frame_cls.get("suggested_action") or "")
+        retryable=(_explicit.get("retryable") if "retryable" in _explicit
+                   else _frame_retriable),
+        suggested_action=(str(_explicit.get("suggested_action") or "")
+                          or str(_frame_cls.get("suggested_action") or "")
                           or str(_term_retry.get("suggested_action") or "")),
         action_label=(str(_frame_cls.get("action_label") or "")
                       or str(_term_retry.get("action_label") or "")),

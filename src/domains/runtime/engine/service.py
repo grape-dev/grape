@@ -5228,22 +5228,106 @@ def _cascade_real_result(cursor, event_seq: int, task_result_text: str = None,
     return _cand
 
 
-def _last_agent_message_text(cursor, task_id: str) -> str:
+def _last_agent_message_text(cursor, task_id: str, *, skip_post_error: bool = False,
+                             limit: int = 1, max_len: int = 2000) -> str:
+    _classify = None
+    if skip_post_error:
+        from src.domains.runtime.engine.result_validity import (
+            classify_completion_write_error)
+        _classify = classify_completion_write_error
     _base = ("SELECT content FROM task_messages WHERE task_id=? AND type='text' "
              "AND content IS NOT NULL AND content!='' ")
-    for _where in ("AND (actor IS NULL OR actor='' OR lower(actor)='agent') ",
-                   ""):
-        try:
-            _sql = _base + _where + "ORDER BY seq DESC, id DESC LIMIT 1"
-            _assert_sql_arity(_sql, (task_id,), context="task message fallback",
-                              columns=["content"])
-            _row = cursor.execute(_sql, (task_id,)).fetchone()
+    _order = f"ORDER BY seq DESC, id DESC LIMIT {int(limit)}"
+
+    def _pick(rows) -> str:
+        for _row in (rows or []):
             _text = str((_row[0] if _row else "") or "").strip()
-            if _text:
-                return _text[:2000]
-        except Exception:
-            continue
-    return ""
+            if not _text:
+                continue
+            if _classify and _classify(_text):
+                continue
+            return _text[:max_len]
+        return ""
+
+    _actor_sql = (_base
+                  + "AND (actor IS NULL OR actor='' OR lower(actor)='agent') "
+                  + _order)
+    try:
+        _assert_sql_arity(_actor_sql, (task_id,), context="task message fallback",
+                          columns=["content"])
+        _rows = cursor.execute(_actor_sql, (task_id,)).fetchall()
+    except Exception:
+        _rows = None
+    if _rows is not None:
+        return _pick(_rows)
+    _fallback_sql = _base + _order
+    try:
+        _assert_sql_arity(_fallback_sql, (task_id,), context="task message fallback",
+                          columns=["content"])
+        return _pick(cursor.execute(_fallback_sql, (task_id,)).fetchall())
+    except Exception:
+        return ""
+
+
+_COMPLETION_CIRCUIT_KEYS = (
+    "session_circuit_open", "session_circuit_until",
+    "session_circuit_half_open", "session_last_error_code",
+    "session_last_failure_at", "session_last_success_at",
+    "credential_circuit_open", "credential_circuit_opened_at",
+    "credential_circuit_closed_at")
+
+
+def _attach_completion_circuit(post_error, runtime_id, *, task_id=""):
+    rid = int(runtime_id or 0)
+    if not rid or not isinstance(post_error, dict):
+        return
+    try:
+        from src.domains.runtime.engine import session_guard
+        window = {}
+        if post_error.get("credential_circuit"):
+            window = session_guard.note_credential_circuit_open(rid) or {}
+        state = session_guard.session_state(rid)
+        circuit = {k: state.get(k) for k in _COMPLETION_CIRCUIT_KEYS
+                   if state.get(k) not in (None, "", False)}
+        if window:
+            circuit.update(window)
+            post_error.update(window)
+        if circuit:
+            post_error["session_circuit"] = circuit
+    except Exception as exc:
+        log.debug(f"complete_task: circuit state lookup failed task={task_id}: {exc}")
+
+
+def _recover_completion_write_error(result_text, *, runtime_id=0, task_id="",
+                                    pre_output=None) -> dict:
+    from src.domains.runtime.engine.result_validity import (
+        classify_completion_write_error)
+    post_error = classify_completion_write_error(result_text)
+    if not post_error:
+        return {"post_error": None, "result_text": result_text,
+                "pre_output": pre_output, "preserved": False}
+    _attach_completion_circuit(post_error, runtime_id, task_id=task_id or "")
+    preserved = ""
+    if not pre_output and task_id:
+        try:
+            with db_lock:
+                preserved = _last_agent_message_text(
+                    _rt_db.cursor(), task_id,
+                    skip_post_error=True, limit=20, max_len=4000)
+        except Exception as _pe_msg:  # noqa: BLE001 - 回读失败保留错误文本
+            preserved = ""
+            log.debug(f"completion write error: preserved output lookup failed "
+                      f"task={task_id}: {_pe_msg}")
+        if preserved:
+            result_text = preserved
+            from src.domains.runtime.event_store import parse_agent_output_json
+            pre_output = parse_agent_output_json(result_text)
+    log.warning(f"Task {task_id}: completion write error "
+                f"({post_error.get('error_code')}), result preserved from "
+                f"task messages={bool(preserved)}: "
+                f"{str(post_error.get('message') or '')[:160]}")
+    return {"post_error": post_error, "result_text": result_text,
+            "pre_output": pre_output, "preserved": bool(preserved)}
 
 
 _ORIGINAL_FAILURE_STATUSES = ("completed", "failed", "cancelled",
