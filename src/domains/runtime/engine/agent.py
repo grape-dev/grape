@@ -4687,10 +4687,12 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
                 cwd=cwd)
         except Exception as _sess_e:
             _sess_res = {"ok": False, "reason": "session_register_failed",
-                         "detail": str(_sess_e)[:200]}
+                         "detail": f"{type(_sess_e).__name__}: {_sess_e}"[:200]}
         if not (_sess_res or {}).get("ok"):
-            _sess_msg = (f"[engine_session_conflict] task {tid} 会话启动被拒绝："
-                         f"{(_sess_res or {}).get('reason') or 'old_session_active'}")
+            _sess_reason = (_sess_res or {}).get("reason") or "old_session_active"
+            _sess_detail = str((_sess_res or {}).get("detail") or "")
+            _sess_msg = (f"[engine_session_conflict] task {tid} 会话启动被拒绝：{_sess_reason}"
+                         + (f" ({_sess_detail})" if _sess_detail else ""))
             log.error(_sess_msg)
             try:
                 _res.dispose()
