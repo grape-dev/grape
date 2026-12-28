@@ -40,7 +40,9 @@ Prerequisites 的 `${GRAPE_SESSION_TOKEN:+ok}` 口径一致，消除仅注入文
    文件一并清理。`cwd` 为空时 shim 落到凭据文件所在目录（不再因 `makedirs("")` 静默失败）。
 4. **CLI 兼容回退（实测顺序）**：`--token` > `GRAPE_AUTH_FILE` > `DSH_GRAPE_SESSION_TOKEN` >
    `GRAPE_SESSION_TOKEN` > `GRAPE_API_TOKEN` > config.json；登记到 `grape-cli-reference.md`。
-   四个归一实现（Python / POSIX / PowerShell / 生成版脚本）统一按「去除全部空白字符」口径读取文件。
+   五个归一实现（Python / POSIX 启动脚本 / PowerShell / 生成版脚本 / shell shim）统一按「仅 ASCII
+   空白（space/tab/CR/LF/VT/FF）视为空白、Unicode 空白（如 NBSP）保留为 token 内容」口径读取文件；
+   显式 token 仅含 ASCII 空白时判为未设并回退文件，non-strict 路径移除残留空白 `GRAPE_SESSION_TOKEN`。
 5. **安全**：导出链路不回显 token，不写入日志/命令行参数；shim 文件仅含读取指令，不含 token。
    凭据文件刷新/跳过、shim 创建、凭据文件与任务 env 文件清理、任务 env 文件落盘成功路径均写
    结构化审计事件（source/task_id、路径、动作、结果，绝不包含 token 明文/密文）。

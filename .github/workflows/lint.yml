@@ -572,7 +572,8 @@ jobs:
       - name: Session token env normalization regression (issue #4758)
         # Issue #4758（PR #3256 复审 F5/REQ-D15）：worker 仅注入 GRAPE_AUTH_FILE 时的
         # 凭据归一、dsh shell shim、显式 token 优先与陈旧文件刷新、空 cwd 回退、
-        # 四实现空白口径一致、启动脚本 root/systemd 生成版 × 生命周期矩阵此前只在本地跑；
+        # 五实现 ASCII 空白口径一致（Unicode 空白如 NBSP 保留为 token 内容）、显式 token 优先、
+        # 非 strict 清理空白 token、启动脚本与生成版跨实现空白边界用例此前只在本地跑；
         # 本 job 是逐文件白名单、无目录兜底，不登记则该断言面在 CI 不可复算。
         run: |
           python -m pytest -q tests/runtime/test_issue_4758_session_token_env.py
