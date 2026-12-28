@@ -24,7 +24,7 @@
   --chip-bg:rgba(0,0,0,.05);             /* 中性小标签/分段底 */
   --on-accent:#fff;                      /* 彩色底上的字（两主题同值） */
   --scrim:rgba(0,0,0,.28);               /* 弹窗遮罩 */
-  --a-text:#0071e3;                      /* 强调「文字」色：light=填充同色，dark 提亮到 #2997ff */
+  --a-text:#0071e3;                      /* 强调「文字」色：light=填充同色，dark 提亮到 #5cb2ff */
   --glass:rgba(255,255,255,.72);          /* 玻璃面：light 白 72% / dark 卡片色 62% */
   --glass-strong:rgba(255,255,255,.85);   /* 强玻璃：弹窗/浮层 */
   --glass-solid:#ffffff;                  /* 玻璃实心档：需要完全不透的地方 */
@@ -231,14 +231,15 @@
   --b: #3e3e42;
   --b-strong: #4e4e52;
   --t: #ececf1;
+  --t1: var(--t);
   --t2: rgba(235,235,245,.70);
   --t3: rgba(235,235,245,.62);
   --a: #0a84ff;
-  --a-text: #2997ff;
+  --a-text: #5cb2ff;
   --ah: #0077ed;
   --g: #30d158;
   --y: #ff9f0a;
-  --r: #ff453a;
+  --r: #ff6961;
   --pu: #bf5af2;
   --sk: #64d2ff;
   --result-fg: #e0e6f0;
@@ -336,6 +337,13 @@
   --template-card-icon-fg: #c9a6e3;
   --template-card-name: #ececf1;
   --template-card-desc: rgba(235,235,245,.62);
+  --template-side-bg: var(--c);
+  --template-side-line: var(--b);
+  --template-side-name: var(--t);
+  --template-side-cat: var(--t2);
+  --template-side-hover: var(--b);
+  --template-side-icon-bg: rgba(131,69,181,.22);
+  --template-side-icon-fg: #c9a6e3;
 }
 @media (prefers-color-scheme: dark) {
   :root[data-theme-mode="auto"] {
@@ -347,13 +355,15 @@
     --b: #3e3e42;
     --b-strong: #4e4e52;
     --t: #ececf1;
+    --t1: var(--t);
     --t2: rgba(235,235,245,.70);
     --t3: rgba(235,235,245,.62);
     --a: #0a84ff;
+    --a-text: #5cb2ff;
     --ah: #0077ed;
     --g: #30d158;
     --y: #ff9f0a;
-    --r: #ff453a;
+    --r: #ff6961;
     --pu: #bf5af2;
     --sk: #64d2ff;
     --result-fg: #e0e6f0;
@@ -450,5 +460,12 @@
   --template-card-icon-fg: #c9a6e3;
   --template-card-name: #ececf1;
   --template-card-desc: rgba(235,235,245,.62);
+  --template-side-bg: var(--c);
+  --template-side-line: var(--b);
+  --template-side-name: var(--t);
+  --template-side-cat: var(--t2);
+  --template-side-hover: var(--b);
+  --template-side-icon-bg: rgba(131,69,181,.22);
+  --template-side-icon-fg: #c9a6e3;
 }
 }

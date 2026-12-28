@@ -1001,9 +1001,6 @@
                     >{{ loopStatById[s.id].rate }}<i>%</i></b
                   >
                 </div>
-                <span v-if="sceneUserSkillBadgeById[s.id]" class="dbv-skill-badge">{{
-                  sceneUserSkillBadgeById[s.id]
-                }}</span>
                 <span v-if="sceneHasSoulById[s.id]" class="dbv-soul-badge">{{ t('soul_mode_soul') }}</span>
                 <span
                   v-for="(n, ni) in loopExtraNodesById[s.id] || []"
