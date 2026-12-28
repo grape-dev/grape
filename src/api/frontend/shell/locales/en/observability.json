@@ -704,6 +704,7 @@
     "loading": "Loading…",
     "error": "Failed to load repo pipelines",
     "unavailable": "No repo pipeline snapshot available yet",
+    "table_unavailable": "This table is temporarily unavailable, refresh and try again later",
     "empty": "No scenes configured for this repository",
     "empty_rows": "No data",
     "stale": "Stale / unreliable data",
@@ -734,8 +735,8 @@
       "success_rate": "Success rate"
     },
     "note": {
-      "delivery": "Today = local calendar day 00:00→now; in-flight PRs are deduplicated by issue pool, PR↔issue matched by source-branch regex (about 95% accuracy); monthly metrics use a 30-day creation cohort.",
-      "non_delivery": "Today = local calendar day 00:00→now; sorted by assigned today, with a total row; empty-pool pipelines are folded to the table tail.",
+      "delivery": "Today is the local calendar day from 00:00 to now; in-flight PRs are deduplicated by issue; monthly metrics cover issues created in the last 30 days.",
+      "non_delivery": "Today is the local calendar day from 00:00 to now; sorted by assigned today with a total row; empty-pool pipelines are folded to the table tail.",
       "review": "Data comes from platform events; execution events count as reviews, trigger events are excluded; cancelled is not a failure; no total row."
     }
   }

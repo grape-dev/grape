@@ -1184,6 +1184,7 @@ def obs_sandbox_resource(window_sec: int = 300, repo: str = "",
 )
 def obs_repo_pipeline(
     repo: str = "",
+    force: bool = False,
     user: dict = Depends(require_org_member),
 ):
     from src.domains.insight.observability import repo_pipeline as rp
@@ -1197,7 +1198,7 @@ def obs_repo_pipeline(
     if not keys:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "repo not found"})
     try:
-        return rp.response_for_repo(keys[0])
+        return rp.response_for_repo(keys[0], force=bool(force))
     except LockAcquireTimeout:
         raise
     except Exception as e:

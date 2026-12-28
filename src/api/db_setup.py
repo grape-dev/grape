@@ -20,6 +20,7 @@ from src.domains.insight.schema_ddl import (
     _OBS_SLO_SNAPSHOTS_DDL,
     _OBS_LOG_DDL,
     _OBS_LOG_SIGNATURES_DDL,
+    _OBS_REPO_PIPELINE_SNAPSHOT_DDL,
     _OBS_WEBHOOK_REJECTS_DDL,
     _OBS_DASHBOARD_LAYOUTS_DDL,
     _OBS_RUNTIME_CREDENTIAL_REJECTS_DDL,
@@ -618,6 +619,7 @@ _NEW_TABLES.extend([
     ("obs_log", _OBS_LOG_DDL),
     ("grape_t_obs_dashboard_layouts", _OBS_DASHBOARD_LAYOUTS_DDL),
     ("grape_t_obs_log_signatures", _OBS_LOG_SIGNATURES_DDL),
+    ("grape_t_obs_repo_pipeline_snapshot", _OBS_REPO_PIPELINE_SNAPSHOT_DDL),
 ])
 
 _NEW_TABLES.extend([

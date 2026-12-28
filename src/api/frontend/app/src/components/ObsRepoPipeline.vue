@@ -5,70 +5,42 @@
       <span v-if="data && data.snapshot_at" class="ts t3">{{ t('snapshot_at') }}{{ fmt(data.snapshot_at) }}</span>
       <span v-if="data && data.stale" class="rp-stale">{{ t('stale') }}</span>
       <span v-if="data && data.refreshing" class="ts t3">{{ t('refreshing') }}</span>
-      <button class="bt bt-o bt-s rp-refresh" @click="load">{{ t('refresh') }}</button>
+      <button class="bt bt-o bt-s rp-refresh" @click="load(true)">{{ t('refresh') }}</button>
     </div>
     <div v-if="loading && !data" class="ts t3 rp-msg">{{ t('loading') }}</div>
     <div v-else-if="error" class="rp-error">{{ error }}</div>
-    <div v-else-if="data && data.unavailable" class="ts t3 rp-msg">{{ t('unavailable') }}</div>
+    <div v-else-if="data && allUnavailable" class="ts t3 rp-msg">{{ t('unavailable') }}</div>
     <template v-else-if="data">
-      <div v-if="!hasAnyRows" class="ts t3 rp-msg">{{ t('empty') }}</div>
+      <div v-if="!hasAnyContent" class="ts t3 rp-msg">{{ t('empty') }}</div>
       <template v-else>
         <div class="rp-tablebox">
           <div class="rp-thead">
             <span class="rp-tname">{{ t('table.delivery') }}</span>
             <span class="ts t3">{{ t('count', { n: deliveryTotalCount }) }}</span>
           </div>
-          <div class="rp-scroll">
-            <table class="rp-table">
-              <thead>
-                <tr>
-                  <th>{{ t('col.name') }}</th>
-                  <th>{{ t('col.today_assigned') }}</th>
-                  <th>{{ t('col.open_issues') }}</th>
-                  <th>{{ t('col.open_ge2d') }}</th>
-                  <th>{{ t('col.open_ge7d') }}</th>
-                  <th>{{ t('col.in_flight_pr') }}</th>
-                  <th>{{ t('col.today_closed') }}</th>
-                  <th>{{ t('col.close_garbage') }}</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="r in deliveryMain" :key="r.scene_id">
-                  <td>{{ r.name }}</td>
-                  <td>{{ r.today_assigned }}</td>
-                  <td>{{ r.open_issues }}</td>
-                  <td :class="r.open_ge2d > 0 ? 'rp-orange' : ''">{{ r.open_ge2d }}</td>
-                  <td :class="r.open_ge7d > 0 ? 'rp-red' : ''">{{ r.open_ge7d }}</td>
-                  <td>{{ r.in_flight_pr }}</td>
-                  <td>{{ r.today_closed }}</td>
-                  <td>
-                    <span>{{ pct(r.close_rate) }}</span>
-                    <span :class="garbageClass(r.garbage_rate)"> / {{ pct(r.garbage_rate) }}</span>
-                  </td>
-                </tr>
-                <tr v-if="!deliveryMain.length" class="rp-emptyrow">
-                  <td colspan="8">{{ t('empty_rows') }}</td>
-                </tr>
-                <tr v-if="deliveryTotal" class="rp-totalrow">
-                  <td>{{ t('total') }}</td>
-                  <td>{{ deliveryTotal.today_assigned }}</td>
-                  <td>{{ deliveryTotal.open_issues }}</td>
-                  <td>{{ deliveryTotal.open_ge2d }}</td>
-                  <td>{{ deliveryTotal.open_ge7d }}</td>
-                  <td>{{ deliveryTotal.in_flight_pr }}</td>
-                  <td>{{ deliveryTotal.today_closed }}</td>
-                  <td>
-                    <span>{{ pct(deliveryTotal.close_rate) }}</span>
-                    <span :class="garbageClass(deliveryTotal.garbage_rate)"> / {{ pct(deliveryTotal.garbage_rate) }}</span>
-                  </td>
-                </tr>
-                <template v-if="deliveryEmpty.length && deliveryEmptyOpen">
-                  <tr v-for="r in deliveryEmpty" :key="'e-' + r.scene_id">
+          <div v-if="deliveryTable.unavailable" class="ts t3 rp-msg">{{ t('table_unavailable') }}</div>
+          <template v-else>
+            <div class="rp-scroll">
+              <table class="rp-table">
+                <thead>
+                  <tr>
+                    <th>{{ t('col.name') }}</th>
+                    <th>{{ t('col.today_assigned') }}</th>
+                    <th>{{ t('col.open_issues') }}</th>
+                    <th>{{ t('col.open_ge2d') }}</th>
+                    <th>{{ t('col.open_ge7d') }}</th>
+                    <th>{{ t('col.in_flight_pr') }}</th>
+                    <th>{{ t('col.today_closed') }}</th>
+                    <th>{{ t('col.close_garbage') }}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="r in deliveryMain" :key="r.scene_id">
                     <td>{{ r.name }}</td>
                     <td>{{ r.today_assigned }}</td>
                     <td>{{ r.open_issues }}</td>
-                    <td>{{ r.open_ge2d }}</td>
-                    <td>{{ r.open_ge7d }}</td>
+                    <td :class="r.open_ge2d > 0 ? 'rp-orange' : ''">{{ r.open_ge2d }}</td>
+                    <td :class="r.open_ge7d > 0 ? 'rp-red' : ''">{{ r.open_ge7d }}</td>
                     <td>{{ r.in_flight_pr }}</td>
                     <td>{{ r.today_closed }}</td>
                     <td>
@@ -76,13 +48,44 @@
                       <span :class="garbageClass(r.garbage_rate)"> / {{ pct(r.garbage_rate) }}</span>
                     </td>
                   </tr>
-                </template>
-              </tbody>
-            </table>
-          </div>
-          <div v-if="deliveryEmpty.length" class="rp-fold" @click="deliveryEmptyOpen = !deliveryEmptyOpen">
-            {{ deliveryEmptyOpen ? t('fold_empty_hide', { n: deliveryEmpty.length }) : t('fold_empty_show', { n: deliveryEmpty.length }) }}
-          </div>
+                  <tr v-if="!deliveryMain.length" class="rp-emptyrow">
+                    <td colspan="8">{{ t('empty_rows') }}</td>
+                  </tr>
+                  <tr v-if="deliveryTotal" class="rp-totalrow">
+                    <td>{{ t('total') }}</td>
+                    <td>{{ deliveryTotal.today_assigned }}</td>
+                    <td>{{ deliveryTotal.open_issues }}</td>
+                    <td>{{ deliveryTotal.open_ge2d }}</td>
+                    <td>{{ deliveryTotal.open_ge7d }}</td>
+                    <td>{{ deliveryTotal.in_flight_pr }}</td>
+                    <td>{{ deliveryTotal.today_closed }}</td>
+                    <td>
+                      <span>{{ pct(deliveryTotal.close_rate) }}</span>
+                      <span :class="garbageClass(deliveryTotal.garbage_rate)"> / {{ pct(deliveryTotal.garbage_rate) }}</span>
+                    </td>
+                  </tr>
+                  <template v-if="deliveryEmpty.length && deliveryEmptyOpen">
+                    <tr v-for="r in deliveryEmpty" :key="'e-' + r.scene_id">
+                      <td>{{ r.name }}</td>
+                      <td>{{ r.today_assigned }}</td>
+                      <td>{{ r.open_issues }}</td>
+                      <td>{{ r.open_ge2d }}</td>
+                      <td>{{ r.open_ge7d }}</td>
+                      <td>{{ r.in_flight_pr }}</td>
+                      <td>{{ r.today_closed }}</td>
+                      <td>
+                        <span>{{ pct(r.close_rate) }}</span>
+                        <span :class="garbageClass(r.garbage_rate)"> / {{ pct(r.garbage_rate) }}</span>
+                      </td>
+                    </tr>
+                  </template>
+                </tbody>
+              </table>
+            </div>
+            <div v-if="deliveryEmpty.length" class="rp-fold" @click="deliveryEmptyOpen = !deliveryEmptyOpen">
+              {{ deliveryEmptyOpen ? t('fold_empty_hide', { n: deliveryEmpty.length }) : t('fold_empty_show', { n: deliveryEmpty.length }) }}
+            </div>
+          </template>
           <div class="rp-note">{{ t('note.delivery') }}</div>
         </div>
 
@@ -93,54 +96,57 @@
             <span class="ts t3 rp-toggle">{{ nonDeliveryOpen ? t('collapse') : t('expand') }}</span>
           </div>
           <template v-if="nonDeliveryOpen">
-            <div class="rp-scroll">
-              <table class="rp-table">
-                <thead>
-                  <tr>
-                    <th>{{ t('col.name') }}</th>
-                    <th>{{ t('col.today_assigned') }}</th>
-                    <th>{{ t('col.open_issues') }}</th>
-                    <th>{{ t('col.open_ge2d') }}</th>
-                    <th>{{ t('col.open_ge7d') }}</th>
-                    <th>{{ t('col.today_closed') }}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr v-for="r in nonDeliveryMain" :key="r.scene_id">
-                    <td>{{ r.name }}</td>
-                    <td>{{ r.today_assigned }}</td>
-                    <td>{{ r.open_issues }}</td>
-                    <td :class="r.open_ge2d > 0 ? 'rp-orange' : ''">{{ r.open_ge2d }}</td>
-                    <td :class="r.open_ge7d > 0 ? 'rp-red' : ''">{{ r.open_ge7d }}</td>
-                    <td>{{ r.today_closed }}</td>
-                  </tr>
-                  <tr v-if="!nonDeliveryMain.length" class="rp-emptyrow">
-                    <td colspan="6">{{ t('empty_rows') }}</td>
-                  </tr>
-                  <tr v-if="nonDeliveryTotal" class="rp-totalrow">
-                    <td>{{ t('total') }}</td>
-                    <td>{{ nonDeliveryTotal.today_assigned }}</td>
-                    <td>{{ nonDeliveryTotal.open_issues }}</td>
-                    <td>{{ nonDeliveryTotal.open_ge2d }}</td>
-                    <td>{{ nonDeliveryTotal.open_ge7d }}</td>
-                    <td>{{ nonDeliveryTotal.today_closed }}</td>
-                  </tr>
-                  <template v-if="nonDeliveryEmpty.length && nonDeliveryEmptyOpen">
-                    <tr v-for="r in nonDeliveryEmpty" :key="'ne-' + r.scene_id">
+            <div v-if="nonDeliveryTable.unavailable" class="ts t3 rp-msg">{{ t('table_unavailable') }}</div>
+            <template v-else>
+              <div class="rp-scroll">
+                <table class="rp-table">
+                  <thead>
+                    <tr>
+                      <th>{{ t('col.name') }}</th>
+                      <th>{{ t('col.today_assigned') }}</th>
+                      <th>{{ t('col.open_issues') }}</th>
+                      <th>{{ t('col.open_ge2d') }}</th>
+                      <th>{{ t('col.open_ge7d') }}</th>
+                      <th>{{ t('col.today_closed') }}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="r in nonDeliveryMain" :key="r.scene_id">
                       <td>{{ r.name }}</td>
                       <td>{{ r.today_assigned }}</td>
                       <td>{{ r.open_issues }}</td>
-                      <td>{{ r.open_ge2d }}</td>
-                      <td>{{ r.open_ge7d }}</td>
+                      <td :class="r.open_ge2d > 0 ? 'rp-orange' : ''">{{ r.open_ge2d }}</td>
+                      <td :class="r.open_ge7d > 0 ? 'rp-red' : ''">{{ r.open_ge7d }}</td>
                       <td>{{ r.today_closed }}</td>
                     </tr>
-                  </template>
-                </tbody>
-              </table>
-            </div>
-            <div v-if="nonDeliveryEmpty.length" class="rp-fold" @click.stop="nonDeliveryEmptyOpen = !nonDeliveryEmptyOpen">
-              {{ nonDeliveryEmptyOpen ? t('fold_empty_hide', { n: nonDeliveryEmpty.length }) : t('fold_empty_show', { n: nonDeliveryEmpty.length }) }}
-            </div>
+                    <tr v-if="!nonDeliveryMain.length" class="rp-emptyrow">
+                      <td colspan="6">{{ t('empty_rows') }}</td>
+                    </tr>
+                    <tr v-if="nonDeliveryTotal" class="rp-totalrow">
+                      <td>{{ t('total') }}</td>
+                      <td>{{ nonDeliveryTotal.today_assigned }}</td>
+                      <td>{{ nonDeliveryTotal.open_issues }}</td>
+                      <td>{{ nonDeliveryTotal.open_ge2d }}</td>
+                      <td>{{ nonDeliveryTotal.open_ge7d }}</td>
+                      <td>{{ nonDeliveryTotal.today_closed }}</td>
+                    </tr>
+                    <template v-if="nonDeliveryEmpty.length && nonDeliveryEmptyOpen">
+                      <tr v-for="r in nonDeliveryEmpty" :key="'ne-' + r.scene_id">
+                        <td>{{ r.name }}</td>
+                        <td>{{ r.today_assigned }}</td>
+                        <td>{{ r.open_issues }}</td>
+                        <td>{{ r.open_ge2d }}</td>
+                        <td>{{ r.open_ge7d }}</td>
+                        <td>{{ r.today_closed }}</td>
+                      </tr>
+                    </template>
+                  </tbody>
+                </table>
+              </div>
+              <div v-if="nonDeliveryEmpty.length" class="rp-fold" @click.stop="nonDeliveryEmptyOpen = !nonDeliveryEmptyOpen">
+                {{ nonDeliveryEmptyOpen ? t('fold_empty_hide', { n: nonDeliveryEmpty.length }) : t('fold_empty_show', { n: nonDeliveryEmpty.length }) }}
+              </div>
+            </template>
             <div class="rp-note">{{ t('note.non_delivery') }}</div>
           </template>
         </div>
@@ -152,31 +158,34 @@
             <span class="ts t3 rp-toggle">{{ reviewOpen ? t('collapse') : t('expand') }}</span>
           </div>
           <template v-if="reviewOpen">
-            <div class="rp-scroll">
-              <table class="rp-table">
-                <thead>
-                  <tr>
-                    <th>{{ t('col.name') }}</th>
-                    <th>{{ t('col.today_pr') }}</th>
-                    <th>{{ t('col.today_reviews') }}</th>
-                    <th>{{ t('col.success_failed') }}</th>
-                    <th>{{ t('col.success_rate') }}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr v-for="r in reviewRows" :key="r.scene_id">
-                    <td>{{ r.name }}</td>
-                    <td>{{ r.today_pr }}</td>
-                    <td>{{ r.today_reviews }}</td>
-                    <td>{{ r.completed }} · {{ r.failed }}</td>
-                    <td :class="successClass(r.success_rate)">{{ pct(r.success_rate) }}</td>
-                  </tr>
-                  <tr v-if="!reviewRows.length" class="rp-emptyrow">
-                    <td colspan="5">{{ t('empty_rows') }}</td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
+            <div v-if="reviewTable.unavailable" class="ts t3 rp-msg">{{ t('table_unavailable') }}</div>
+            <template v-else>
+              <div class="rp-scroll">
+                <table class="rp-table">
+                  <thead>
+                    <tr>
+                      <th>{{ t('col.name') }}</th>
+                      <th>{{ t('col.today_pr') }}</th>
+                      <th>{{ t('col.today_reviews') }}</th>
+                      <th>{{ t('col.success_failed') }}</th>
+                      <th>{{ t('col.success_rate') }}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="r in reviewRows" :key="r.scene_id">
+                      <td>{{ r.name }}</td>
+                      <td>{{ r.today_pr }}</td>
+                      <td>{{ r.today_reviews }}</td>
+                      <td>{{ r.completed }} · {{ r.failed }}</td>
+                      <td :class="successClass(r.success_rate)">{{ pct(r.success_rate) }}</td>
+                    </tr>
+                    <tr v-if="!reviewRows.length" class="rp-emptyrow">
+                      <td colspan="5">{{ t('empty_rows') }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </template>
             <div class="rp-note">{{ t('note.review') }}</div>
           </template>
         </div>
@@ -187,7 +196,7 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, onMounted } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 
 const G = window.G
 const props = defineProps({ repo: { type: String, default: '' } })
@@ -205,25 +214,61 @@ const reviewOpen = ref(false)
 const deliveryEmptyOpen = ref(false)
 const nonDeliveryEmptyOpen = ref(false)
 
-function load() {
+let loadSeq = 0
+let pollTimer = null
+let pollCount = 0
+
+function clearPoll() {
+  if (pollTimer) {
+    clearTimeout(pollTimer)
+    pollTimer = null
+  }
+}
+
+function schedulePoll(seq) {
+  if (pollCount >= 40) return
+  pollCount += 1
+  pollTimer = setTimeout(() => {
+    if (seq !== loadSeq) return
+    fetchData(false, true)
+  }, 3000)
+}
+
+function fetchData(force, keepPoll) {
   const r = String(props.repo || '').trim()
   if (!r) {
+    clearPoll()
+    loadSeq += 1
     data.value = null
     error.value = ''
+    loading.value = false
     return Promise.resolve()
   }
+  if (!keepPoll) {
+    clearPoll()
+    pollCount = 0
+  }
+  const seq = ++loadSeq
   loading.value = true
   error.value = ''
-  return G.API.get('/obs/repo-pipeline?repo=' + encodeURIComponent(r))
+  let url = '/obs/repo-pipeline?repo=' + encodeURIComponent(r)
+  if (force) url += '&force=1'
+  return G.API.get(url)
     .then((d) => {
+      if (seq !== loadSeq) return
       data.value = d || null
+      if (d && d.refreshing) schedulePoll(seq)
     })
     .catch(() => {
-      error.value = t('error')
+      if (seq === loadSeq) error.value = t('error')
     })
     .finally(() => {
-      loading.value = false
+      if (seq === loadSeq) loading.value = false
     })
+}
+
+function load(force) {
+  return fetchData(!!force, false)
 }
 
 const tables = computed(() => (data.value && data.value.tables) || {})
@@ -247,6 +292,15 @@ const reviewRows = computed(() => reviewTable.value.rows || [])
 
 const hasAnyRows = computed(
   () => deliveryRows.value.length > 0 || nonDeliveryRows.value.length > 0 || reviewRows.value.length > 0
+)
+
+const allUnavailable = computed(
+  () => !!deliveryTable.value.unavailable && !!nonDeliveryTable.value.unavailable && !!reviewTable.value.unavailable
+)
+
+const hasAnyContent = computed(
+  () => hasAnyRows.value || allUnavailable.value || !!deliveryTable.value.unavailable
+    || !!nonDeliveryTable.value.unavailable || !!reviewTable.value.unavailable
 )
 
 function fmt(s) {
@@ -287,6 +341,10 @@ watch(() => props.repo, () => {
 })
 
 onMounted(load)
+onBeforeUnmount(() => {
+  clearPoll()
+  loadSeq += 1
+})
 </script>
 
 <style scoped>

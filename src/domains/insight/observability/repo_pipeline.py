@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import threading
 from datetime import datetime, timedelta, timezone
@@ -32,17 +33,12 @@ class VcsFetchError(RuntimeError):
 
 
 def _env_int(name: str, default: int, lo: int, hi: int) -> int:
-    raw = os_environ(name)
+    raw = os.environ.get(name)
     try:
         v = int(str(raw).strip()) if raw not in (None, "") else default
     except Exception:
         v = default
     return max(lo, min(hi, v))
-
-
-def os_environ(name: str) -> Optional[str]:
-    import os
-    return os.environ.get(name)
 
 
 def access_trigger_sec() -> int:
@@ -322,17 +318,34 @@ def _query_today_events(repo_key: str, event_type: str, start: datetime,
 
     cols = ("seq, issue_id, event_type, agent_type, status, scene_id, pr_number, "
             "payload, created_at")
-    where = "repo_key=? AND event_type=? AND created_at>=?"
-    params: List[Any] = [repo_key, event_type, _loose_cutoff(start)]
+    base_where = "repo_key=? AND event_type=? AND created_at>=?"
+    base_params: List[Any] = [repo_key, event_type, _loose_cutoff(start)]
     if statuses:
         ph = ",".join("?" * len(statuses))
-        where += f" AND status IN ({ph})"
-        params.extend(statuses)
-    rows = rt_public.query_events_any(cols, where, tuple(params),
-                                      order_by="seq ASC", limit=20000)
+        base_where += f" AND status IN ({ph})"
+        base_params.extend(statuses)
     keys = ("seq", "issue_id", "event_type", "agent_type", "status",
             "scene_id", "pr_number", "payload", "created_at")
-    return [dict(zip(keys, r)) for r in rows]
+    page_size = 5000
+    max_rows = 200000
+    out: List[Dict[str, Any]] = []
+    last_seq = 0
+    while len(out) < max_rows:
+        where = f"{base_where} AND seq>?"
+        params = tuple(base_params) + (last_seq,)
+        rows = rt_public.query_events_any(cols, where, params,
+                                          order_by="seq ASC", limit=page_size)
+        if not rows:
+            break
+        out.extend(dict(zip(keys, r)) for r in rows)
+        if len(rows) < page_size:
+            break
+        last_seq = int(rows[-1][0] or 0)
+    if len(out) >= max_rows:
+        log.warning(f"repo_pipeline events truncated repo={repo_key} type={event_type} "
+                    f"rows={len(out)}")
+        out = out[:max_rows]
+    return out
 
 
 def _review_table(repo_key: str, review_scenes: List[Dict[str, Any]],
@@ -384,11 +397,7 @@ def _platform_issue_map(repo_key: str) -> Dict[int, Dict[str, Any]]:
     from src.domains.runtime import public as rt_public
 
     out: Dict[int, Dict[str, Any]] = {}
-    try:
-        rows = rt_public.repo_issue_pool_rows(repo_key)
-    except Exception as e:
-        log.warning(f"repo_pipeline platform issue rows failed repo={repo_key}: {e}")
-        return out
+    rows = rt_public.repo_issue_pool_rows(repo_key)
     for r in rows:
         num = _issue_num(r[0])
         if not num or num in out:
@@ -404,11 +413,7 @@ def _platform_issue_map(repo_key: str) -> Dict[int, Dict[str, Any]]:
 
 def _handoff_map(repo_key: str, start: datetime, end: datetime) -> Dict[str, Set[int]]:
     out: Dict[str, Set[int]] = {}
-    try:
-        events = _query_today_events(repo_key, "cross_scene_handoff", start)
-    except Exception as e:
-        log.warning(f"repo_pipeline handoff events failed repo={repo_key}: {e}")
-        return out
+    events = _query_today_events(repo_key, "cross_scene_handoff", start)
     for ev in events:
         if not _in_window(_parse_dt(ev.get("created_at")), start, end):
             continue
@@ -496,7 +501,7 @@ def _issue_flags_for_pool(pool_nums: Set[int], platform_map: Dict[int, Dict[str,
                 merged_any = any(p.get("merged") for p in linked)
                 effective = [p for p in linked
                              if not (p.get("closed_unmerged") and p.get("key") in batch_keys)]
-                if merged_any:
+                if merged_any and vi.get("state") == "closed":
                     flags.monthly_closed.add(num)
                 elif effective and all(p.get("closed_unmerged") for p in effective):
                     flags.garbage.add(num)
@@ -578,9 +583,7 @@ def _issue_tables(scenes: List[Dict[str, Any]], kind: str,
     return {"rows": rows + empty_rows, "total": total}
 
 
-def _empty_table(kind: str) -> Dict[str, Any]:
-    if kind == "review":
-        return {"rows": [], "total": None}
+def _empty_table() -> Dict[str, Any]:
     return {"rows": [], "total": None}
 
 
@@ -589,34 +592,32 @@ def refresh_repo(repo_key: str) -> Dict[str, Any]:
 
     now = _now()
     start, end = _day_window(now)
-    try:
-        scenes = get_scenes(repo_key=repo_key) or []
-    except Exception as e:
-        log.warning(f"repo_pipeline get_scenes failed repo={repo_key}: {e}")
-        scenes = []
-    delivery_scenes: List[Dict[str, Any]] = []
-    non_delivery_scenes: List[Dict[str, Any]] = []
-    review_scenes: List[Dict[str, Any]] = []
-    for s in scenes:
-        k = classify_scene(s)
-        if k == "delivery":
-            delivery_scenes.append(s)
-        elif k == "non_delivery":
-            non_delivery_scenes.append(s)
-        elif k == "review":
-            review_scenes.append(s)
-    review_table = _review_table(repo_key, review_scenes, start, end)
     old_row = _get_row(repo_key)
-    need_vcs = bool(delivery_scenes or non_delivery_scenes)
     vcs_ok = 1
     vcs_error = ""
     vcs_failed_at = ""
-    delivery_table: Dict[str, Any] = _empty_table("delivery")
-    non_delivery_table: Dict[str, Any] = _empty_table("non_delivery")
+    delivery_table: Dict[str, Any] = _empty_table()
+    non_delivery_table: Dict[str, Any] = _empty_table()
+    review_table: Dict[str, Any] = _unavailable_table()
+    review_done = False
     snapshot_at = _iso(now)
     last_success_at = _iso(now)
-    if need_vcs:
-        try:
+    try:
+        scenes = get_scenes(repo_key=repo_key) or []
+        delivery_scenes: List[Dict[str, Any]] = []
+        non_delivery_scenes: List[Dict[str, Any]] = []
+        review_scenes: List[Dict[str, Any]] = []
+        for s in scenes:
+            k = classify_scene(s)
+            if k == "delivery":
+                delivery_scenes.append(s)
+            elif k == "non_delivery":
+                non_delivery_scenes.append(s)
+            elif k == "review":
+                review_scenes.append(s)
+        review_table = _review_table(repo_key, review_scenes, start, end)
+        review_done = True
+        if delivery_scenes or non_delivery_scenes:
             vcs_issues, vcs_prs = _fetch_vcs(repo_key)
             platform_map = _platform_issue_map(repo_key)
             handoff_map = _handoff_map(repo_key, start, end)
@@ -626,25 +627,28 @@ def refresh_repo(repo_key: str) -> Dict[str, Any]:
             non_delivery_table = _issue_tables(non_delivery_scenes, "non_delivery",
                                                platform_map, handoff_map,
                                                vcs_issues, vcs_prs, start, end, now)
-        except Exception as e:
-            vcs_ok = 0
-            vcs_error = str(e)[:500]
-            vcs_failed_at = _iso(now)
-            prev_payload = _payload_from_row(old_row)
-            prev_tables = prev_payload.get("tables") if isinstance(prev_payload, dict) else None
-            prev_success = str((old_row or {}).get("last_success_at") or
-                               (old_row or {}).get("snapshot_at") or "")
-            if isinstance(prev_tables, dict) and prev_success:
-                delivery_table = prev_tables.get("delivery") or _empty_table("delivery")
-                non_delivery_table = (prev_tables.get("non_delivery")
-                                      or _empty_table("non_delivery"))
-                snapshot_at = str((old_row or {}).get("snapshot_at") or prev_success)
-                last_success_at = prev_success
-            else:
-                delivery_table = _unavailable_table()
-                non_delivery_table = _unavailable_table()
-                snapshot_at = ""
-                last_success_at = ""
+    except Exception as e:
+        vcs_ok = 0
+        vcs_error = str(e)[:500]
+        vcs_failed_at = _iso(now)
+        prev_payload = _payload_from_row(old_row)
+        prev_tables = prev_payload.get("tables") if isinstance(prev_payload, dict) else None
+        prev_success = str((old_row or {}).get("last_success_at") or
+                           (old_row or {}).get("snapshot_at") or "")
+        if isinstance(prev_tables, dict) and prev_success:
+            delivery_table = prev_tables.get("delivery") or _empty_table()
+            non_delivery_table = prev_tables.get("non_delivery") or _empty_table()
+            if not review_done:
+                review_table = prev_tables.get("review") or review_table
+            snapshot_at = str((old_row or {}).get("snapshot_at") or prev_success)
+            last_success_at = prev_success
+        else:
+            delivery_table = _unavailable_table()
+            non_delivery_table = _unavailable_table()
+            if not review_done:
+                review_table = _unavailable_table()
+            snapshot_at = ""
+            last_success_at = ""
     tables = {"delivery": delivery_table,
               "non_delivery": non_delivery_table,
               "review": review_table}
@@ -787,7 +791,7 @@ def is_refreshing(repo_key: str) -> bool:
         return repo_key in _REFRESHING
 
 
-def response_for_repo(repo_key: str) -> Dict[str, Any]:
+def response_for_repo(repo_key: str, force: bool = False) -> Dict[str, Any]:
     now = _now()
     now_iso = _iso(now)
     row = _get_row(repo_key)
@@ -806,22 +810,28 @@ def response_for_repo(repo_key: str) -> Dict[str, Any]:
             "unavailable": True,
             "tables": {"delivery": _unavailable_table(),
                        "non_delivery": _unavailable_table(),
-                       "review": _empty_table("review")},
+                       "review": _unavailable_table()},
         }
     payload = _payload_from_row(row)
-    tables = payload.get("tables") if isinstance(payload.get("tables"), dict) else {}
+    raw_tables = payload.get("tables")
+    tables: Dict[str, Any] = raw_tables if isinstance(raw_tables, dict) else {}
     last_attempt = _parse_dt(row.get("updated_at") or row.get("snapshot_at"))
     due = True
     if last_attempt is not None:
         due = (now - last_attempt.astimezone(timezone.utc)).total_seconds() >= access_trigger_sec()
-    if due:
+    if due or force:
         triggered = trigger_refresh(repo_key)
     _touch_access(repo_key, now_iso)
     vcs_ok = int(row.get("vcs_ok") if row.get("vcs_ok") is not None else 1)
     snapshot_at = str(row.get("snapshot_at") or payload.get("snapshot_at") or "")
     last_success = str(row.get("last_success_at") or payload.get("last_success_at") or "")
     stale = bool(vcs_ok == 0 and last_success)
-    unavailable = bool(vcs_ok == 0 and not snapshot_at)
+    delivery_table = tables.get("delivery") or _empty_table()
+    non_delivery_table = tables.get("non_delivery") or _empty_table()
+    review_table = tables.get("review") or _empty_table()
+    unavailable = bool(delivery_table.get("unavailable")
+                       and non_delivery_table.get("unavailable")
+                       and review_table.get("unavailable"))
     return {
         "repo_key": repo_key,
         "snapshot_at": snapshot_at,
@@ -833,9 +843,9 @@ def response_for_repo(repo_key: str) -> Dict[str, Any]:
         "refreshing": bool(triggered or is_refreshing(repo_key)),
         "unavailable": unavailable,
         "tables": {
-            "delivery": tables.get("delivery") or _empty_table("delivery"),
-            "non_delivery": tables.get("non_delivery") or _empty_table("non_delivery"),
-            "review": tables.get("review") or _empty_table("review"),
+            "delivery": delivery_table,
+            "non_delivery": non_delivery_table,
+            "review": review_table,
         },
     }
 
