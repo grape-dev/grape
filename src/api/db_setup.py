@@ -21,6 +21,7 @@ from src.domains.insight.schema_ddl import (
     _OBS_LOG_DDL,
     _OBS_LOG_SIGNATURES_DDL,
     _OBS_WEBHOOK_REJECTS_DDL,
+    _OBS_DASHBOARD_LAYOUTS_DDL,
     _OBS_RUNTIME_CREDENTIAL_REJECTS_DDL,
     _OBS_INCIDENT_WINDOWS_DDL,
     _OBS_INCIDENT_ISSUES_DDL,
@@ -615,6 +616,7 @@ _NEW_TABLES.extend([
 
 _NEW_TABLES.extend([
     ("obs_log", _OBS_LOG_DDL),
+    ("grape_t_obs_dashboard_layouts", _OBS_DASHBOARD_LAYOUTS_DDL),
     ("grape_t_obs_log_signatures", _OBS_LOG_SIGNATURES_DDL),
 ])
 
@@ -12734,6 +12736,33 @@ register_migration(
     fn=migrate_audit_operator_width,
 )
 
+
+
+def _fn_create_obs_dashboard_layouts() -> None:
+    with db_lock:
+        db.execute(_OBS_DASHBOARD_LAYOUTS_DDL)
+
+
+def _postcheck_create_obs_dashboard_layouts() -> None:
+    from src.kernel.session_manager import db as _db
+    conn = _migration_conn("insight", default=_db)
+    c = conn.cursor()
+    if not _table_present(c, "grape_t_obs_dashboard_layouts"):
+        raise RuntimeError(
+            "202612090005 post_check 未收敛：grape_t_obs_dashboard_layouts 缺表"
+            "（不盖章，下次启动重试）")
+    log.info("202612090005 post_check 通过：grape_t_obs_dashboard_layouts 在位")
+
+
+register_migration(
+    version="202612090005",
+    name="create-obs-dashboard-layouts",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_create_obs_dashboard_layouts,
+    post_check=_postcheck_create_obs_dashboard_layouts,
+)
+
 from src.domains.runtime.migrations.agent_tasks_repo_indexes import (
     ensure_agent_tasks_repo_indexes as _fn_agent_tasks_repo_indexes,
     verify_agent_tasks_repo_indexes as _agent_tasks_repo_indexes_post_check,
@@ -12839,4 +12868,17 @@ register_migration(
     domains=("insight",),
     fn=_fn_resolve_ghost_firing_events_issue4890,
     post_check=_postcheck_resolve_ghost_firing_events_issue4890,
+)
+
+from src.domains.mgmt.migrations.feedback_voice_columns import (
+    add_feedback_voice_columns as _fn_feedback_voice_columns,
+    verify_feedback_voice_columns as _postcheck_feedback_voice_columns,
+)
+register_migration(
+    version="202612280001",
+    name="voice-unified-feedback-columns",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_feedback_voice_columns,
+    post_check=_postcheck_feedback_voice_columns,
 )

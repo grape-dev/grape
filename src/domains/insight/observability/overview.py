@@ -120,6 +120,22 @@ def visible_repo_keys(user: Dict[str, Any]) -> List[str]:
             log.warning(f"obs visible_repo_keys owned fallback failed user={uid}: {e}")
     return sorted({k for k in keys if k})
 
+def is_repo_visible(user: Dict[str, Any], repo_key: str) -> bool:
+    """Whether caller can see repo_key under the same visibility rules used by queries."""
+    try:
+        _scope_keys(user, repo_key)
+        return True
+    except RepoNotVisible:
+        return False
+    except Exception as e:  # noqa: BLE001 - visibility lookup failure is fail-closed
+        try:
+            from src.kernel.config import log
+            log.warning(f"overview.is_repo_visible failed for {repo_key}: {e}")
+        except Exception:
+            pass
+        return False
+
+
 def _scope_keys(user: Dict[str, Any], repo: str) -> List[str]:
     visible = visible_repo_keys(user)
     if not repo:

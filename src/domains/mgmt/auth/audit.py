@@ -130,6 +130,7 @@ EVENT_TYPES = frozenset({
     "a2a_qa_verdict_force_bypass",  
     
     "table_copy_cleanup",           
+    "feedback_voice_ttl_cleanup",
     "session_token_key_widen",      
     "dead_table_retirement",        
     

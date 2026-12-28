@@ -34,9 +34,9 @@ LOCALES = SHELL / "locales"
 # (index 289 / admin 20261224-15 / register,forgot 242), fingerprint recomputed.
 # 2026-12-28（同步 dev 77d25e0f51）：dev 侧 permissions/dashboard/app 词条并入，语言包指纹变化，
 # 四页 cacheVer 再抬一档（index 296→297 / admin 20261226-2→20261228-1 / register,forgot 248→249），重算指纹。
-# 2026-12-28（dev-ch 与 origin/dev 并集）：双侧均相对 736a 抬档，语言包并集后四页再抬一档：
-# index 300 / admin 20261228-4 / register,forgot 253，重算指纹。
-LOCALE_FINGERPRINT = '979d5f7e47ddcb5e'
+# 2026-12-28（dev-ch 与 origin/dev 二次并集）：dev 侧改 observability/templates、dev-ch 侧改 organizations，
+# 合并后为第三种指纹，四页再抬一档：index 303 / admin 20261228-5 / register,forgot 256，重算指纹。
+LOCALE_FINGERPRINT = '2791f787082cfde6'
 # 页面 → (当前 cacheVer, 历史下界=base 分支 arch-weekly-11 取值)
 # 2026-12-04 D1：#5462/#5515 语言包新增词条（chat.plugin.*/plugins.deeplink_not_found/
 # skills.scene_apply_guide.*）入库后指纹变化，四页 cacheVer 同步抬档。
@@ -91,13 +91,11 @@ LOCALE_FINGERPRINT = '979d5f7e47ddcb5e'
 # （index 285→286 / admin 20261224-11→-12 / register,forgot 238→239），重算指纹。
 # 2026-12-25（#4547）：llm-broker 新增词条，index 286→287 / register,forgot 239→240
 # （admin 已在同 PR 抬至 20261224-13），指纹不变。
-# 2026-12-28（#8218）：删除 zh/en runtimes.json 的 archive_policy 词条；dev 侧同轮已把四页抬到
-# index 297 / admin 20261228-1 / register,forgot 249，并集再抬一档到 298 / 20261228-2 / 250，重算指纹。
 CACHE_VER = {
-    'index.html': ('300', '53'),
-    'admin.html': ('20261228-4', '20261114-23'),
-    'register.html': ('253', '45'),
-    'forgot.html': ('253', '45'),
+    'index.html': ('303', '53'),
+    'admin.html': ('20261228-5', '20261114-23'),
+    'register.html': ('256', '45'),
+    'forgot.html': ('256', '45'),
 }
 # 各页面 cacheVer 的取法（三份 auth 页是内联 IIFE，admin 走 I18N.init）
 PAGE_PATTERN = {

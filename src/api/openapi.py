@@ -107,18 +107,41 @@ _SESSION_ONLY_OPERATIONS = frozenset({
 
 _SESSION_ONLY_PATH_PREFIXES = ("/api/git-repo/",)
 
+_CONTRACT_ADMIN_DUAL_PREFIXES = ("/api/obs/", "/api/dashboard/ops/")
+_CONTRACT_ADMIN_USER_ONLY_PREFIXES = (
+    "/api/patrol/scan", "/api/patrol/pipeline-advance",
+    "/api/settings/event-action-filters",
+)
+
+
+def _route_dependency_names(route) -> set:
+    if getattr(route, "dependant", None) is None:
+        return set()
+    return {getattr(d.call, "__name__", "") for d in _iter_deps(route.dependant)}
+
+
+def _contract_admin_scope(route) -> str | None:
+    if "require_admin" not in _route_dependency_names(route):
+        return None
+    path = getattr(route, "path", "") or ""
+    if any(path.startswith(prefix) for prefix in _CONTRACT_ADMIN_DUAL_PREFIXES):
+        return "dual"
+    if any(path.startswith(prefix) for prefix in _CONTRACT_ADMIN_USER_ONLY_PREFIXES):
+        return "user_only"
+    return None
+
 
 def route_is_public(route) -> bool:
     if getattr(route, "dependant", None) is None:
         return False
-    names = {getattr(d.call, "__name__", "") for d in _iter_deps(route.dependant)}
-    return bool(names & _PUBLIC_AUTH_DEPS)
+    names = _route_dependency_names(route)
+    return bool(names & _PUBLIC_AUTH_DEPS) or bool(_contract_admin_scope(route))
 
 
 def token_scope(route) -> str | None:
     if getattr(route, "dependant", None) is None:
         return None
-    names = {getattr(d.call, "__name__", "") for d in _iter_deps(route.dependant)}
+    names = _route_dependency_names(route)
     op_id = getattr(route, "operation_id", "") or ""
     path = getattr(route, "path", "") or ""
     if op_id in _SESSION_ONLY_OPERATIONS or path.startswith(_SESSION_ONLY_PATH_PREFIXES):
@@ -129,6 +152,9 @@ def token_scope(route) -> str | None:
         return "user_only"
     if "_resolve_user_or_platform_admin" in names:
         return "user_only"
+    contract_scope = _contract_admin_scope(route)
+    if contract_scope:
+        return contract_scope
     if names & _PUBLIC_AUTH_DEPS:
         return "dual"
     return None

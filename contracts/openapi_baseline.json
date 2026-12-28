@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 553,
-  "min_endpoint_count": 497,
+  "endpoint_count": 560,
+  "min_endpoint_count": 504,
   "groups": [
     "a2a",
     "agents",
@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "dev-ch sync contract alignment",
-  "source_commit": "df5951f663"
+  "change_reason": "sync dev 3dc38356ae into dev-ch (resolve ratchet/openapi conflicts)",
+  "source_commit": "3dc38356ae"
 }
