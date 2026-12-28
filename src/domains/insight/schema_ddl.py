@@ -394,3 +394,18 @@ CREATE TABLE IF NOT EXISTS grape_t_obs_log_signatures (
     updated_at    TEXT NOT NULL DEFAULT ''
 )
 """
+
+_OBS_REPO_PIPELINE_SNAPSHOT_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_obs_repo_pipeline_snapshot (
+    repo_key        VARCHAR(128) NOT NULL PRIMARY KEY,
+    snapshot_json   MEDIUMTEXT DEFAULT '',
+    snapshot_at     TEXT DEFAULT '',
+    last_success_at TEXT DEFAULT '',
+    last_access_at  TEXT DEFAULT '',
+    vcs_ok          INTEGER DEFAULT 1,
+    vcs_error       TEXT DEFAULT '',
+    vcs_failed_at   TEXT DEFAULT '',
+    schema_version  INTEGER DEFAULT 1,
+    updated_at      TEXT DEFAULT ''
+)
+"""
