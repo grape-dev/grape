@@ -139,11 +139,49 @@ _EXAMPLE_HINTS_EN = {
     "AI_MODELS_IMAGE_MODEL": "model name",
     "AI_MODELS_IMAGE_KEY": "model service key",
 }
+# ── 五源 ──────────────────────────────────────────────
+# 来源1 (POSIX/标准文档): 无直接 POSIX 对应；LLM 调用超时属应用层策略
+# 来源2 (行为验证): tests/api/test_scene_custom_env_detect.py 验证 LLM 超时行为
+# 来源3 (env 覆盖可调): GRAPE_CUSTOM_ENV_DETECT_TIMEOUT，未设→默认 60
+# 来源4 (业务上下文): 场景自定义配置识别为短时 LLM 调用，60s 超时兼顾响应与不阻塞
+# 来源5 (类比标准库): requests 默认无超时；httpx 默认 5s；60s 对 LLM 调用合理
+# 已定案 — 有值默认 60 + env 覆盖
 _LLM_TIMEOUT_SECONDS = int(os.environ.get("GRAPE_CUSTOM_ENV_DETECT_TIMEOUT", "60"))
 _CACHE_MAX = 256
 _JOBS: "OrderedDict[str, dict]" = OrderedDict()
-_JOBS_MAX = 50
-_JOB_TTL_SECONDS = 600
+# ── 五源 ──────────────────────────────────────────────
+# 来源1 (POSIX/标准文档): 无直接 POSIX 对应；并发任务上限属应用层调度决策
+# 来源2 (行为验证): tests/api/test_scene_custom_env_detect.py 验证 _JOBS_MAX=6 对并发识别任务的裁剪行为
+# 来源3 (env 覆盖可调): GRAPE_CUSTOM_ENV_DETECT_JOBS_MAX，未设→默认 6
+# 来源4 (业务上下文): 场景自定义配置识别为短时 LLM 调用，6 并发兼顾吞吐与后端限流
+# 来源5 (类比标准库): concurrent.futures.ThreadPoolExecutor max_workers 常取 CPU*2~4，6 在 2~4 核区间合理
+# 已定案 docs/issue-6890/pending-values.md — 有值默认 6 + env 覆盖
+_JOBS_MAX = int(os.environ.get("GRAPE_CUSTOM_ENV_DETECT_JOBS_MAX", "6"))
+# ── 五源 ──────────────────────────────────────────────
+# 来源1 (POSIX/标准文档): 无直接 POSIX 对应；TTL 属应用层缓存策略
+# 来源2 (行为验证): tests/api/test_scenes_custom_env_routes.py 验证 _JOB_TTL_SECONDS=600 对过期判定的行为
+# 来源3 (env 覆盖可调): GRAPE_CUSTOM_ENV_DETECT_JOB_TTL，未设→默认 600
+# 来源4 (业务上下文): 识别结果 10 分钟内可复用，超时重识别成本可控
+# 来源5 (类比标准库): functools.lru_cache 无 TTL；cachetools.TTLCache 典型默认 300~600s
+# 已定案 docs/issue-6890/pending-values.md — 有值默认 600 + env 覆盖
+_JOB_TTL_SECONDS = int(os.environ.get("GRAPE_CUSTOM_ENV_DETECT_JOB_TTL", "600"))
+# ── 五源 ──────────────────────────────────────────────
+# 来源1 (POSIX/标准文档): 无直接 POSIX 对应；墓碑窗口属应用层缓存内部策略
+# 来源2 (行为验证): tests/api/test_scenes_custom_env_routes.py 验证 _JOB_TOMBSTONE_SECONDS=2 对 expired/剪枝时机的行为
+# 来源3 (env 覆盖可调): GRAPE_CUSTOM_ENV_DETECT_TOMBSTONE_SECONDS，未设→默认 2
+# 来源4 (业务上下文): 过期后 2s 墓碑窗口，使 expired 查询有短暂缓冲再剪枝
+# 来源5 (类比标准库): django 缓存墓碑默认数秒；redis TTL+grace 常取 1~5s
+# 已定案 docs/issue-6890/pending-values.md — 有值默认 2 + env 覆盖
+_tombstone_raw = os.environ.get("GRAPE_CUSTOM_ENV_DETECT_TOMBSTONE_SECONDS", "2")
+_JOB_TOMBSTONE_SECONDS = int(_tombstone_raw)
+#墓碑窗口内 expired 仍可查；TTL+墓碑窗口后才剪枝
+_JOB_PRUNE_AFTER_SECONDS = _JOB_TTL_SECONDS + _JOB_TOMBSTONE_SECONDS
+DETECT_JOB_TTL_SECONDS = _JOB_TTL_SECONDS
+
+JOB_STATE_OK = "ok"
+JOB_STATE_NOT_FOUND = "not_found"
+JOB_STATE_FORBIDDEN = "forbidden"
+JOB_STATE_EXPIRED = "expired"
 _CACHE: "OrderedDict[tuple, dict]" = OrderedDict()
 _CACHE_LOCK = threading.Lock()
 _STATS_LOCK = threading.Lock()
@@ -357,6 +395,7 @@ _EXAMPLE_HINTS = {
     "CLAWHUB_TOKEN": "ClawHub 令牌",
     "BLOG_HOST": "http://blog.example.com",
     "ECS_IP": "203.0.113.10",
+    # Issue #6890：部署业务变量与模型配置缺省值的填写提示
     "DEPLOY_APP_NAME": "应用名（默认取仓库名）",
     "ARTIFACT_SOURCE": "产物来源（默认 git）",
     "GIT_REPO_URL": "仓库 clone 地址",
@@ -599,16 +638,78 @@ def _ensure_job_table(cur) -> None:
 
 
 def _job_prune(cur, now: float) -> None:
-    cur.execute("DELETE FROM " + _JOB_TABLE + " WHERE started_at < ?", (now - _JOB_TTL_SECONDS,))
+    cur.execute("DELETE FROM " + _JOB_TABLE + " WHERE started_at < ?",
+                (now - _JOB_PRUNE_AFTER_SECONDS,))
+
+
+def _job_owner_matches(job: dict, principal: str | None, user_id) -> bool:
+    stored = str(job.get("principal") or "")
+    legacy_uid = str(job.get("user_id") or "")
+    if principal is not None:
+        if stored:
+            return bool(principal) and stored == str(principal)
+        return (str(principal).startswith("user:") and legacy_uid not in ("", "0")
+                and str(principal) == f"user:{legacy_uid}")
+    if user_id not in (None, "", 0, "0"):
+        return not legacy_uid or legacy_uid == str(user_id)
+    return True
+
+
+def _job_scene_matches(job: dict, scene_id: str) -> bool:
+    return not scene_id or str(job.get("scene_id") or "") == str(scene_id)
+
+
+def _job_is_expired(job: dict, now: float) -> tuple[bool, float]:
+    started = float(job.get("started_at") or 0)
+    if str(job.get("status") or "") == "expired":
+        return True, started
+    return bool(started and now - started > float(_JOB_TTL_SECONDS)), started
+
+
+def _expired_payload(started: float) -> dict:
+    _ttl = _JOB_TTL_SECONDS
+    return {
+        "status": "expired",
+        "result": None,
+        "error": "",
+        "started_at": started,
+        "expired_at": started + float(_ttl),
+        "ttl_seconds": int(_ttl),
+    }
+
+
+def _memory_lookup(job_id: str, now: float, scene_id: str, principal, user_id) -> tuple[str, dict | None]:
+    with _CACHE_LOCK:
+        job = _JOBS.get(job_id)
+        if not job:
+            return JOB_STATE_NOT_FOUND, None
+        started = float(job.get("started_at") or 0)
+        if started and now - started > float(_JOB_PRUNE_AFTER_SECONDS):
+            _JOBS.pop(job_id, None)
+            return JOB_STATE_NOT_FOUND, None
+        if not _job_scene_matches(job, scene_id):
+            return JOB_STATE_NOT_FOUND, None
+        if not _job_owner_matches(job, principal, user_id):
+            return JOB_STATE_FORBIDDEN, None
+        expired, started = _job_is_expired(job, now)
+        if expired:
+            job["status"] = "expired"
+            job["result"] = None
+            job["error"] = ""
+            return JOB_STATE_EXPIRED, _expired_payload(started)
+        return JOB_STATE_OK, dict(job)
 
 
 def start_detect_job(scene_id: str, repo_key: str = "", user_id=None, lang: str = "zh",
-                     owner_user_id=None) -> str:
+                     owner_user_id=None, principal: str = "") -> str:
+    """异步启动识别任务（状态落库，多 worker 共享），立即返回 job_id。"""
     import time as _time
     import uuid as _uuid
 
     job_id = _uuid.uuid4().hex
-    owner = str(owner_user_id or user_id or "")
+    _owner_raw = owner_user_id if owner_user_id not in (None, "") else user_id
+    owner = "" if _owner_raw in (None, "") else str(_owner_raw)
+    subject = str(principal or "") or (f"user:{owner}" if owner else "")
     started = _time.time()
     persisted = False
     try:
@@ -619,9 +720,9 @@ def start_detect_job(scene_id: str, repo_key: str = "", user_id=None, lang: str 
             _job_prune(cur, started)
             cur.execute(
                 "INSERT INTO " + _JOB_TABLE +
-                " (job_id, scene_id, repo_key, user_id, status, result_json, error, started_at)"
-                " VALUES (?,?,?,?,?,?,?,?)",
-                (job_id, scene_id, repo_key, owner, "running", None, "", started))
+                " (job_id, scene_id, repo_key, user_id, principal, status, result_json, error, started_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?)",
+                (job_id, scene_id, repo_key, owner, subject, "running", None, "", started))
             db.commit()
         persisted = True
     except Exception as exc:
@@ -629,7 +730,7 @@ def start_detect_job(scene_id: str, repo_key: str = "", user_id=None, lang: str 
         with _CACHE_LOCK:
             _JOBS[job_id] = {"status": "running", "result": None, "error": "",
                              "started_at": started, "scene_id": scene_id,
-                             "user_id": owner}
+                             "user_id": owner, "principal": subject}
             while len(_JOBS) > _JOBS_MAX:
                 _JOBS.popitem(last=False)
 
@@ -638,7 +739,7 @@ def start_detect_job(scene_id: str, repo_key: str = "", user_id=None, lang: str 
             with _CACHE_LOCK:
                 _JOBS[job_id] = {"status": status, "result": result, "error": error,
                                  "started_at": started, "scene_id": scene_id,
-                                 "user_id": owner}
+                                 "user_id": owner, "principal": subject}
             return
         try:
             db2, lock2 = _job_db()
@@ -676,43 +777,64 @@ def start_detect_job(scene_id: str, repo_key: str = "", user_id=None, lang: str 
     return job_id
 
 
-def get_detect_job(job_id: str, scene_id: str = "", user_id=None) -> dict | None:
+def lookup_detect_job(job_id: str, *, scene_id: str = "", principal: str | None = None,
+                      user_id=None) -> tuple[str, dict | None]:
+    """读取任务状态并区分 ok / not_found / forbidden / expired。
+
+    归属按创建主体判定：跨主体返回 forbidden（不是 not_found）；过期任务保留
+    墓碑态返回 expired（清空结果），墓碑保留窗口结束后才按 not_found 处理。
+    """
     import time as _time
 
+    now = _time.time()
     try:
         db, lock = _job_db()
         with lock:
             cur = db.cursor()
             _ensure_job_table(cur)
             cur.execute(
-                "SELECT scene_id, user_id, status, result_json, error, started_at FROM " +
-                _JOB_TABLE + " WHERE job_id=?", (job_id,))
+                "SELECT scene_id, user_id, status, result_json, error, started_at, principal"
+                " FROM " + _JOB_TABLE + " WHERE job_id=?", (job_id,))
             row = cur.fetchone()
-            if row and row[5] and _time.time() - float(row[5]) > _JOB_TTL_SECONDS:
+            if not row:
+                return _memory_lookup(job_id, now, scene_id, principal, user_id)
+            started = float(row[5] or 0) if row[5] else 0.0
+            if started and now - started > float(_JOB_PRUNE_AFTER_SECONDS):
                 cur.execute("DELETE FROM " + _JOB_TABLE + " WHERE job_id=?", (job_id,))
                 db.commit()
-                return None
-            if row and scene_id and str(row[0] or "") != str(scene_id):
-                return None
-            if row and user_id and str(row[1] or "") and str(row[1]) != str(user_id):
-                return None
-            if not row:
-                return None
+                return JOB_STATE_NOT_FOUND, None
+            job = {"scene_id": row[0] or "", "user_id": row[1] or "", "status": row[2] or "",
+                   "result_raw": row[3], "error": row[4] or "", "started_at": started,
+                   "principal": row[6] or ""}
+            if not _job_scene_matches(job, scene_id):
+                return JOB_STATE_NOT_FOUND, None
+            if not _job_owner_matches(job, principal, user_id):
+                return JOB_STATE_FORBIDDEN, None
+            expired, started = _job_is_expired(job, now)
+            if expired:
+                if job["status"] != "expired" or job["result_raw"] is not None:
+                    cur.execute(
+                        "UPDATE " + _JOB_TABLE +
+                        " SET status=?, result_json=NULL, error=? WHERE job_id=?",
+                        ("expired", "", job_id))
+                    db.commit()
+                return JOB_STATE_EXPIRED, _expired_payload(started)
             result = None
             try:
                 result = json.loads(row[3]) if row[3] else None
             except Exception:
                 result = None
-            return {"status": row[2], "result": result, "error": row[4] or "",
-                    "started_at": row[5]}
-    except Exception as exc:
+            return JOB_STATE_OK, {"status": row[2], "result": result,
+                                  "error": row[4] or "", "started_at": row[5]}
+    except Exception as exc:  # noqa: BLE001
         log.warning("custom-env detect: read job table failed, fallback memory: %s", exc)
-        with _CACHE_LOCK:
-            job = _JOBS.get(job_id)
-            if not job:
-                return None
-            if scene_id and str(job.get("scene_id") or "") != str(scene_id):
-                return None
-            if user_id and str(job.get("user_id") or "") and str(job["user_id"]) != str(user_id):
-                return None
-            return dict(job)
+        return _memory_lookup(job_id, now, scene_id, principal, user_id)
+
+
+def get_detect_job(job_id: str, scene_id: str = "", user_id=None, principal=None) -> dict | None:
+    """兼容读取入口：命中/过期返回任务体，无权/不存在返回 None。"""
+    state, job = lookup_detect_job(job_id, scene_id=scene_id, principal=principal,
+                                   user_id=user_id)
+    if state in (JOB_STATE_OK, JOB_STATE_EXPIRED):
+        return job
+    return None

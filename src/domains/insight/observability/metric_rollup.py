@@ -1,5 +1,11 @@
+"""观测指标 rollup。
+
+数值来源（Issue #4921 B2 台账）：
+- FETCH_SLOW_SECONDS 默认 2.0s：来源=五源登记：<undecided: 缺生产 rollup 取数耗时分布实测>；待决策占位，非最终策略值；env GRAPE_OBS_METRIC_FETCH_SLOW_SECONDS 可覆盖。
+"""
 from __future__ import annotations
 
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -35,6 +41,21 @@ LOCK_OVER_MIN_HITS = 3
 FALLBACK_LOOKBACK_SEC = 6 * 3600
 
 _LOCK_SAMPLES_PER_BUCKET = 5000
+
+
+def _env_fetch_slow_seconds(default: float = 2.0) -> float:
+    import os
+    raw = (os.environ.get("GRAPE_OBS_METRIC_FETCH_SLOW_SECONDS") or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+FETCH_SLOW_SECONDS = _env_fetch_slow_seconds()
 
 _INCIDENT_WINDOWS_TABLE = "grape_t_obs_incident_windows"
 _LOCK_BUCKETS: Dict[Tuple[str, str, str], List[float]] = {}
@@ -316,21 +337,81 @@ def _local_str(dt: datetime) -> str:
     return (dt.astimezone(timezone.utc) + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def fetch_usage_rows(start: datetime, end: datetime) -> List[tuple]:
-    from src.kernel.owner_db import db_pair
-    db, db_lock = db_pair("insight")
+def fetch_usage_rows(start: datetime, end: datetime, resolution: str = "") -> List[tuple]:
+    """取窗口内的 token 用量行（粗筛用本地时间字符串，±1 天放宽；精确分桶在 Python 侧做）。
+
+    窗口由 `catch_up` 按缺口段给出（`_fetch_runs`），锁内只覆盖一段。
+
+    读连接：未持进程锁时走 `read_cursor_for` 的线程本地只读连接（不进 db_lock）；
+    单库/测试拓扑、`GRAPE_DOMAIN_LIB=0`、域无自有 DSN、DSN 库名 ≠ 主库名时由
+    `read_cursor_for` 自身回落 `cursor_for`（仍持锁，行为与改造前一致）。
+    """
+    from src.kernel import db_registry
     lo = _local_str(start - timedelta(days=1))
     hi = _local_str(end + timedelta(days=1))
+    sql = ("SELECT repo_key, created_at, input_tokens, output_tokens,"
+           " cache_read_tokens, cache_write_tokens, reasoning_tokens"
+           " FROM obs_llm_usage WHERE created_at >= ? AND created_at <= ?")
+    t0 = time.monotonic()
+    rows: List[tuple] = []
     try:
-        with db_lock:
-            c = db.cursor()
-            c.execute("SELECT repo_key, created_at, input_tokens, output_tokens,"
-                      " cache_read_tokens, cache_write_tokens, reasoning_tokens"
-                      " FROM obs_llm_usage WHERE created_at >= ? AND created_at <= ?", (lo, hi))
-            return list(c.fetchall())
+        if db_registry.db_lock_held():
+            from src.kernel.owner_db import db_pair
+            db, db_lock = db_pair("insight")
+            with db_lock:
+                c = db.cursor()
+                c.execute(sql, (lo, hi))
+                rows = list(c.fetchall())
+        else:
+            with db_registry.read_cursor_for("insight") as c:
+                c.execute(sql, (lo, hi))
+                rows = list(c.fetchall())
     except Exception as e:
         log.warning(f"obs rollup: usage fetch failed: {e}")
         return []
+    finally:
+        _record_fetch_metrics(resolution, time.monotonic() - t0, len(rows))
+    return rows
+
+
+def _record_fetch_metrics(resolution: str, seconds: float, rows: int) -> None:
+    """上报单次取数时长/行数，超 `FETCH_SLOW_SECONDS` 打 WARN。
+
+    指标只在 `observability` 可导入的进程存在（worker 包为 no-op 桩），失败不影响取数。
+    """
+    label = resolution or "unknown"
+    try:
+        from src.domains.insight.observability import (OBS_ROLLUP_USAGE_FETCH_ROWS,
+                                                      OBS_ROLLUP_USAGE_FETCH_SECONDS)
+        OBS_ROLLUP_USAGE_FETCH_SECONDS.labels(label).observe(seconds)
+        OBS_ROLLUP_USAGE_FETCH_ROWS.labels(label).inc(rows)
+    except Exception as e:
+        log.debug(f"obs rollup: fetch metrics unavailable: {e}")
+    if seconds >= FETCH_SLOW_SECONDS:
+        log.warning(f"obs rollup: usage fetch slow: resolution={label} "
+                    f"seconds={seconds:.2f} rows={rows}")
+
+
+def _fetch_runs(resolution: str,
+                buckets: Sequence[datetime]) -> List[Tuple[datetime, datetime, List[datetime]]]:
+    """把待算桶按「相邻即同段」归并成取数窗口，返回 `[(窗口起, 窗口止, 桶列表)]`（新到旧）。
+
+    窗口止 = 最新桶 + step，即只覆盖缺口本身。不按固定步长切块：`fetch_usage_rows`
+    两端各放宽 1 天，切成 N 块后每块都要重扫放宽后的整段，行数按块数放大；缺口跨度
+    已由 `max_minutes` / `max_hours` 限流。
+    """
+    step = timedelta(hours=1) if resolution == RES_HOUR else timedelta(minutes=1)
+    ordered = sorted(set(buckets), reverse=True)
+    runs: List[List[datetime]] = []
+    cur: List[datetime] = []
+    for b in ordered:
+        if cur and cur[-1] - step != b:
+            runs.append(cur)
+            cur = []
+        cur.append(b)
+    if cur:
+        runs.append(cur)
+    return [(run[-1], run[0] + step, run) for run in runs]
 
 
 def compute_bucket(start: datetime, end: datetime, usage_rows: Optional[List[tuple]] = None
@@ -376,8 +457,10 @@ def compute_bucket(start: datetime, end: datetime, usage_rows: Optional[List[tup
         if sdt and edt and edt >= sdt:
             m.setdefault("_duration", []).append((edt - sdt).total_seconds())
 
-    for repo_key, created_at, ti, to, tcr, tcw, tr in (usage_rows if usage_rows is not None
-                                                       else fetch_usage_rows(start, end)):
+    if usage_rows is None:
+        _res = RES_HOUR if end - start >= timedelta(hours=1) else RES_MINUTE
+        usage_rows = fetch_usage_rows(start, end, _res)
+    for repo_key, created_at, ti, to, tcr, tcw, tr in usage_rows:
         cdt = _dt(created_at)
         if not cdt or not (start <= cdt < end):
             continue
@@ -567,57 +650,57 @@ def catch_up(now: Optional[datetime] = None, minute_back_min: int = 24 * 60,
     oldest_m = cur_minute - timedelta(minutes=minute_back_min)
     newest_m = cur_minute - timedelta(minutes=1)
     if newest_m >= oldest_m:
-        _usage = fetch_usage_rows(oldest_m, newest_m + timedelta(minutes=1))
         missing = missing_buckets(RES_MINUTE, oldest_m, newest_m, max_minutes)
-        for b in missing:
-            try:
-                rows = compute_bucket(b, b + timedelta(minutes=1), _usage)
-                stats["rows"] += write_bucket(RES_MINUTE, b, rows)
-                stats["minute_done"] += 1
-            except Exception as e:
-                log.warning(f"obs rollup minute {b} failed: {e}")
-                break
         _missing = set(missing)
         zero_oldest_m = max(oldest_m, newest_m - timedelta(
             minutes=max(1, max_recompute_minutes) + 5))
-        for b in zero_activity_buckets(RES_MINUTE, zero_oldest_m, newest_m,
-                                       max_recompute_minutes):
-            if b in _missing:
-                continue
-            try:
-                rows = compute_bucket(b, b + timedelta(minutes=1), _usage)
-                write_bucket(RES_MINUTE, b, rows)
-                stats["minute_recomputed"] += 1
-            except Exception as e:
-                log.warning(f"obs rollup minute {b} recompute failed: {e}")
+        zero_m = [b for b in zero_activity_buckets(RES_MINUTE, zero_oldest_m, newest_m,
+                                                   max_recompute_minutes) if b not in _missing]
+        for win_start, win_end, run in _fetch_runs(RES_MINUTE, list(missing) + zero_m):
+            _usage = fetch_usage_rows(win_start, win_end, RES_MINUTE)
+            failed = False
+            for b in run:
+                try:
+                    rows = compute_bucket(b, b + timedelta(minutes=1), _usage)
+                    n = write_bucket(RES_MINUTE, b, rows)
+                    if b in _missing:
+                        stats["rows"] += n
+                        stats["minute_done"] += 1
+                    else:
+                        stats["minute_recomputed"] += 1
+                except Exception as e:
+                    log.warning(f"obs rollup minute {b} failed: {e}")
+                    failed = True
+                    break
+            if failed:
                 break
     cur_hour = floor_bucket(now, RES_HOUR)
     oldest_h = cur_hour - timedelta(hours=hour_back_hours)
     newest_h = cur_hour - timedelta(hours=1)
     if newest_h >= oldest_h:
-        _usage_h = fetch_usage_rows(oldest_h, newest_h + timedelta(hours=1))
         missing_h = missing_buckets(RES_HOUR, oldest_h, newest_h, max_hours)
-        for b in missing_h:
-            try:
-                rows = compute_bucket(b, b + timedelta(hours=1), _usage_h)
-                stats["rows"] += write_bucket(RES_HOUR, b, rows)
-                stats["hour_done"] += 1
-            except Exception as e:
-                log.warning(f"obs rollup hour {b} failed: {e}")
-                break
         _missing_h = set(missing_h)
         zero_oldest_h = max(oldest_h, newest_h - timedelta(
             hours=max(1, max_recompute_hours) + 2))
-        for b in zero_activity_buckets(RES_HOUR, zero_oldest_h, newest_h,
-                                       max_recompute_hours):
-            if b in _missing_h:
-                continue
-            try:
-                rows = compute_bucket(b, b + timedelta(hours=1), _usage_h)
-                write_bucket(RES_HOUR, b, rows)
-                stats["hour_recomputed"] += 1
-            except Exception as e:
-                log.warning(f"obs rollup hour {b} recompute failed: {e}")
+        zero_h = [b for b in zero_activity_buckets(RES_HOUR, zero_oldest_h, newest_h,
+                                                   max_recompute_hours) if b not in _missing_h]
+        for win_start, win_end, run in _fetch_runs(RES_HOUR, list(missing_h) + zero_h):
+            _usage_h = fetch_usage_rows(win_start, win_end, RES_HOUR)
+            failed = False
+            for b in run:
+                try:
+                    rows = compute_bucket(b, b + timedelta(hours=1), _usage_h)
+                    n = write_bucket(RES_HOUR, b, rows)
+                    if b in _missing_h:
+                        stats["rows"] += n
+                        stats["hour_done"] += 1
+                    else:
+                        stats["hour_recomputed"] += 1
+                except Exception as e:
+                    log.warning(f"obs rollup hour {b} failed: {e}")
+                    failed = True
+                    break
+            if failed:
                 break
     stats["lag_minutes"] = rollup_lag_minutes(now)
     if (stats["minute_done"] or stats["hour_done"] or stats["minute_recomputed"]
@@ -678,9 +761,17 @@ def series(metrics: Iterable[str], dim_keys: Iterable[str], start: datetime, end
     except Exception as e:
         log.warning(f"obs rollup series failed: {e}")
         return out
+    agg = _aggregate_series_rows(rows)
+    for metric in mets:
+        out[metric] = agg.get(metric, [])
+    return out
+
+
+def _aggregate_series_rows(rows: Iterable[tuple]) -> Dict[str, List[Dict[str, Any]]]:
     agg: Dict[Tuple[str, str], List[Tuple[float, int]]] = {}
     for metric, b_start, value, cnt in rows:
         agg.setdefault((metric, b_start), []).append((float(value or 0), int(cnt or 0)))
+    out: Dict[str, List[Dict[str, Any]]] = {}
     for (metric, b_start), items in sorted(agg.items(), key=lambda kv: kv[0][1]):
         if metric in P95_METRICS:
             v = max(x[0] for x in items)
@@ -692,8 +783,82 @@ def series(metrics: Iterable[str], dim_keys: Iterable[str], start: datetime, end
         else:
             v = round(sum(x[0] for x in items), 3)
             n = sum(x[1] for x in items)
-        out[metric].append({"bucket": b_start, "value": v, "cnt": n})
+        out.setdefault(metric, []).append({"bucket": b_start, "value": v, "cnt": n})
     return out
+
+
+def series_multi(specs: List[Dict[str, Any]]) -> List[Dict[str, List[Dict[str, Any]]]]:
+    results: List[Dict[str, List[Dict[str, Any]]]] = []
+    norm: List[Dict[str, Any]] = []
+    all_mets: List[str] = []
+    all_dims: List[str] = []
+    all_res: List[str] = []
+    lo: Optional[str] = None
+    hi: Optional[str] = None
+    for spec in specs or []:
+        dims = [d for d in (spec.get("dim_keys") or []) if d]
+        mets = [m for m in (spec.get("metrics") or []) if m]
+        res = spec.get("resolution") or RES_MINUTE
+        start = spec.get("start")
+        end = spec.get("end")
+        norm.append({"dims": set(dims), "mets": set(mets), "resolution": res,
+                     "start": _iso(start) if start else "", "end": _iso(end) if end else ""})
+        for m in mets:
+            if m not in all_mets:
+                all_mets.append(m)
+        for d in dims:
+            if d not in all_dims:
+                all_dims.append(d)
+        if res not in all_res:
+            all_res.append(res)
+        if start:
+            s_iso = _iso(start)
+            lo = s_iso if lo is None or s_iso < lo else lo
+        if end:
+            e_iso = _iso(end)
+            hi = e_iso if hi is None or e_iso > hi else hi
+    if not norm:
+        return []
+    empty_result = lambda s: {m: [] for m in (s.get("metrics") or []) if m}
+    if not all_mets or not all_dims:
+        return [empty_result(s) for s in specs]
+    from src.kernel.owner_db import OwnerDomainUnavailable, db_pair_strict
+    try:
+        db, db_lock = db_pair_strict("insight")
+    except OwnerDomainUnavailable as e:
+        log.error(f"obs rollup series_multi: insight owner DB unavailable, refusing silence: {e}")
+        return [empty_result(s) for s in specs]
+    ph_d = ",".join("?" * len(all_dims))
+    ph_m = ",".join("?" * len(all_mets))
+    ph_r = ",".join("?" * len(all_res))
+    sql = (f"SELECT metric, bucket_start, value, cnt, dim_key, resolution FROM obs_metric_rollup"
+           f" WHERE resolution IN ({ph_r}) AND metric IN ({ph_m}) AND dim_key IN ({ph_d})")
+    args: List[Any] = [*all_res, *all_mets, *all_dims]
+    if lo is not None:
+        sql += " AND bucket_start >= ?"
+        args.append(lo)
+    if hi is not None:
+        sql += " AND bucket_start <= ?"
+        args.append(hi)
+    sql += " ORDER BY bucket_start"
+    rows: List[tuple] = []
+    try:
+        c = db.cursor()
+        with db_lock:
+            c.execute(sql, tuple(args))
+        rows = list(c.fetchall())
+    except Exception as e:
+        log.warning(f"obs rollup series_multi failed: {e}")
+        return [empty_result(s) for s in specs]
+    for spec, info in zip(specs, norm):
+        sel = [r[:4] for r in rows
+               if r[0] in info["mets"] and r[4] in info["dims"]
+               and r[5] == info["resolution"]
+               and r[1] and info["start"] <= r[1] <= info["end"]]
+        agg = _aggregate_series_rows(sel)
+        out = {m: agg.get(m, []) for m in (spec.get("metrics") or []) if m}
+        results.append(out)
+    return results
 
 
 def has_data(resolution: str, start: datetime, end: datetime) -> bool:

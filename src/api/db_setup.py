@@ -19,11 +19,13 @@ from src.domains.insight.schema_ddl import (
     _OBS_SLO_DDL,
     _OBS_SLO_SNAPSHOTS_DDL,
     _OBS_LOG_DDL,
+    _OBS_LOG_SIGNATURES_DDL,
     _OBS_WEBHOOK_REJECTS_DDL,
     _OBS_RUNTIME_CREDENTIAL_REJECTS_DDL,
     _OBS_INCIDENT_WINDOWS_DDL,
     _OBS_INCIDENT_ISSUES_DDL,
     _OBS_BROKER_CTRL_DDL,
+    _OBS_RUNTIME_CREDENTIAL_TOMBSTONES_DDL,
 )
 
 from src.domains.insight.track.ddl import OBS_TRACK_DDL_LIST
@@ -86,9 +88,13 @@ from src.domains.mgmt.scene_market_detail_schema import (
     _SCENE_WISH_DDL,
     _SCENE_COMMENT_DDL,
 )
+from src.domains.runtime.migrations.ensure_distributed_locks_table import (
+    MIGRATION as _M_DISTRIBUTED_LOCKS,
+)
 from src.domains.runtime.schema_ddl import (
     _EVENTS_TABLE_DDL,
     _EVENT_SKIPPED_DDL,
+    _SERIAL_PR_RELEASES_DDL,
     _AGENT_SESSIONS_TABLE_DDL,
     _AGENT_TYPE_DDL,
     _SKILL_DDL,
@@ -131,12 +137,14 @@ from src.domains.runtime.schema_ddl import (
     _AGENT_TASK_COMMIT_BINDINGS_DDL,
     _PR_FAILURE_DISPOSITION_DDL,
     _PR_INTERVENTION_TICKET_DDL,
+    # Issue #6859：逐 (repo, PR) 审查锚点（最近被审 head 持久化）
     _PR_REVIEW_ANCHOR_DDL,
 )
 
 from src.domains.mgmt import migrations_ddl as mgmt_mig
 from src.domains.mgmt.admin.db import DEFAULT_ADMIN_PASSWORD
 from src.domains.runtime import migrations_ddl as runtime_mig
+from src.kernel.agent_roles import role_to_legacy
 from src.domains.runtime.event_terminal import TERMINAL_EVENT_STATUSES as _TERMINAL_EVENT_STATUSES
 from src.domains.insight import migrations_ddl as insight_mig
 from src.kernel.session_manager import db, db_lock
@@ -366,6 +374,7 @@ _NEW_TABLES = [
     ("events", _EVENTS_TABLE_DDL),
     ("grape_t_webhook_inbox", _WEBHOOK_INBOX_DDL),
     ("event_skipped", _EVENT_SKIPPED_DDL),
+    ("grape_t_serial_pr_releases", _SERIAL_PR_RELEASES_DDL),
     ("engine_capabilities", _ENGINE_CAPABILITIES_DDL),
     ("event_action_filter", _EVENT_ACTION_FILTER_DDL),
     ("chat_conversations", _CHAT_CONVERSATIONS_DDL),
@@ -498,6 +507,8 @@ CREATE TABLE IF NOT EXISTS runtime_health_scores (
     failed_tasks        INTEGER NOT NULL DEFAULT 0,    -- 近 N 天失败数
     completed_tasks     INTEGER NOT NULL DEFAULT 0,    -- 近 N 天完成数
     consecutive_failures INTEGER NOT NULL DEFAULT 0,   -- 连续失败次数
+    failed_tasks_effective INTEGER NOT NULL DEFAULT 0,  -- Issue #498：失败衰减窗口有效失败数
+    last_failure_at      VARCHAR(64) NOT NULL DEFAULT '', -- Issue #498：最近失败时间（存量库由迁移 202612150001 补列）
     zero_delivery_tasks INTEGER NOT NULL DEFAULT 0,    -- Issue #6405：零有效交付计数（独立维度，不参与健康分）
     failure_rate        REAL NOT NULL DEFAULT 0.0,     -- 失败率 (0-1)
     last_status         TEXT DEFAULT '',               -- 最近一条任务状态
@@ -537,6 +548,7 @@ CREATE TABLE IF NOT EXISTS user_feedback (
     ("grape_t_task_commit_bindings", _AGENT_TASK_COMMIT_BINDINGS_DDL),
     ("grape_t_pr_failure_disposition", _PR_FAILURE_DISPOSITION_DDL),
     ("grape_t_pr_intervention_ticket", _PR_INTERVENTION_TICKET_DDL),
+    # Issue #6859：逐 (repo, PR) 审查锚点表（新装库首跑建表）
     ("grape_t_pr_review_anchor", _PR_REVIEW_ANCHOR_DDL),
 ]
 
@@ -601,6 +613,7 @@ _NEW_TABLES.extend([
 
 _NEW_TABLES.extend([
     ("obs_log", _OBS_LOG_DDL),
+    ("grape_t_obs_log_signatures", _OBS_LOG_SIGNATURES_DDL),
 ])
 
 _NEW_TABLES.extend([
@@ -615,7 +628,25 @@ _NEW_TABLES.extend([
     ("grape_t_obs_broker_ctrl", _OBS_BROKER_CTRL_DDL),
 ])
 
+_NEW_TABLES.extend([
+    ("grape_t_obs_runtime_credential_tombstones", _OBS_RUNTIME_CREDENTIAL_TOMBSTONES_DDL),
+])
+
 _NEW_TABLES.extend(OBS_TRACK_DDL_LIST)
+
+from src.domains.mgmt.schema_ddl import _CONTEXT_DDL, _CONTEXT_INDEXES  # noqa: E402
+_CONTEXT_TABLE_NAMES = (
+    "t_context_scope", "t_context_version", "t_context_artifact", "t_context_content",
+    "t_context_search_term", "t_context_search_doc",
+    "t_context_claim", "t_context_citation", "t_context_edge", "t_context_idem",
+    "t_context_approval", "t_context_redaction", "t_context_audit", "t_context_access",
+    "t_context_staged",
+    "t_context_source_hash", "t_context_job", "t_context_delivery",
+)
+_NEW_TABLES.extend(zip(_CONTEXT_TABLE_NAMES, _CONTEXT_DDL))
+_NEW_TABLES.extend(
+    (sql.split("INDEX IF NOT EXISTS ", 1)[1].split()[0], sql) for sql in _CONTEXT_INDEXES
+)
 
 _NEW_TABLES.extend([
     ("grape_t_obs_incident_windows", _OBS_INCIDENT_WINDOWS_DDL),
@@ -1295,6 +1326,7 @@ def _fn_seed_agent_types_from_config() -> None:
         c = conn.cursor()
         for agent_type, info in data.items():
             info = info or {}
+            agent_type = role_to_legacy(agent_type)
             c.execute(
                 runtime_mig.INSERT_IGNORE_AGENT_TYPE,
                 (
@@ -1377,6 +1409,7 @@ def _insert_seed_data(table: str, data: dict):
 
         elif table == "agent_type":
             for agent_type, info in data.items():
+                agent_type = role_to_legacy(agent_type)
                 display_name = info.get("name", agent_type)
                 description = info.get("description", "")
                 icon = info.get("icon", "")
@@ -2230,8 +2263,8 @@ _LEGACY_DOMAIN_LABELS = {
     "202611060004": ("runtime",),
     "202611070001": ("runtime",),
     "202611080004": ("runtime",),
-    "202611182015": ("runtime",),
     "202611100001": ("runtime",),
+    "202611182015": ("runtime",),
     "202611110004": ("runtime",),
     "202611110006": ("runtime",),
     "202611130001": ("runtime",),
@@ -3502,6 +3535,11 @@ register_migration(
     domains=("mgmt",),
 )
 
+from src.domains.mgmt.migrations.scene_detect_jobs_principal import (  # noqa: E402
+    MIGRATION as _M_SCENE_DETECT_JOBS_PRINCIPAL,
+)
+register_migration(**_M_SCENE_DETECT_JOBS_PRINCIPAL)
+
 
 register_migration(
     version="202611190101",
@@ -3799,6 +3837,13 @@ def verify_migration_targets(conn=None, domain: Optional[str] = None,
                 state_column_defaults_converged(conn=conn)
             except Exception as e:
                 failures.append(f"mgmt autopilot 状态列默认值后置校验失败: {e}")
+            try:
+                from src.domains.mgmt.migrations.install_pool_text_defaults import (
+                    verify_install_pool_text_defaults,
+                )
+                verify_install_pool_text_defaults(conn=conn)
+            except Exception as e:
+                failures.append(f"mgmt install-pool TEXT 默认值后置校验失败: {e}")
         if dom in ("", "runtime"):
             try:
                 from src.domains.runtime.migrations.skill_detail_tables import (
@@ -4372,29 +4417,27 @@ def _run_with_migrate_lock(runner) -> None:
     _factory = getattr(db, "dedicated_connection", None)
     if _factory is None:
         log.error("migrate lock UNAVAILABLE (db 后端为 mysql 但无 dedicated_connection 支持)；"
-                  "以无锁方式继续迁移（迁移幂等，但同库多实例可能并发迁移，请关注）")
-        with db_lock:
-            runner()
-        return
+                  "锁状态不确定，拒绝无锁执行迁移")
+        raise RuntimeError("migrate lock unavailable: dedicated_connection missing")
     try:
         _dconn = _factory()
     except Exception as _lock_err:
         log.error(f"migrate lock UNAVAILABLE (dedicated conn failed: {_lock_err})；"
-                  f"以无锁方式继续迁移（迁移幂等，但同库多实例可能并发迁移，请关注）")
-        with db_lock:
-            runner()
-        return
+                  f"锁状态不确定，拒绝无锁执行迁移")
+        raise RuntimeError(f"migrate lock unavailable: dedicated conn failed: {_lock_err}")
 
     try:
         _acquired = False
         try:
             _acquired, _waited = _acquire_migrate_lock(_dconn, _lock_name)
         except Exception as _ae:
-            log.error(f"migrate lock acquire failed: {_ae}；以无锁方式继续迁移（迁移幂等）")
+            log.error(f"migrate lock acquire failed: {_ae}；锁状态不确定，拒绝执行迁移")
+            raise RuntimeError(f"migrate lock acquire failed: {_ae}")
         if not _acquired:
             _holder = _query_lock_holder_info(_dconn, _lock_name)
-            log.error(f"migrate lock NOT acquired: {_lock_name}，继续迁移（迁移幂等）"
+            log.error(f"migrate lock NOT acquired: {_lock_name}，拒绝执行迁移"
                       + (f"；holder: {_holder}" if _holder else "（无持锁者信息）"))
+            raise RuntimeError(f"migrate lock not acquired: {_lock_name}")
         _set_migration_session_lock_timeout(_dconn, 10)
         try:
             with db_lock:
@@ -4563,6 +4606,77 @@ def _check_index_creation() -> list[str]:
             "remediation: 按同进程 'Create index failed' 日志定位 SQL 并手工重建缺失索引",
             len(failed), ",".join(failed))
     return failed
+_SCHEMA_CONTRACTS = (
+    {"table": "grape_t_plugin_registry", "columns": ("scope", "owner_id"),
+     "migration": "202612040006", "via": "main"},
+    {"table": "grape_t_repo_credentials", "columns": ("id", "repo_key", "cred_type", "value"),
+     "migration": "202611220001", "via": "insight"},
+)
+_SCHEMA_SELFCHECK_REMEDIATION = (
+    "owner 库执行对应迁移/建表后，跑 python3 scripts/domain_view_freshness.py "
+    "--repair 重建非 owner 库跨域视图（scripts/view_create_missing_allowlist.txt "
+    "已登记），再重启进程；rc 回填走 scripts/backfill_repo_bot_credentials.py")
+
+
+def _schema_selfcheck_strict() -> bool:
+    """``GRAPE_SCHEMA_SELFCHECK_STRICT=1`` → 缺契约 fail-fast（默认只 ERROR 不阻断）。"""
+    return (os.environ.get("GRAPE_SCHEMA_SELFCHECK_STRICT") or "").strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+def _check_schema_contracts(column_exists=None, relation_kind=None) -> list:
+    """启动期自检：当前读路径上的契约列是否在位（返回缺失清单，探测异常不抛）。
+
+    每契约一条 ERROR（表名/列名/期望迁移版本/修复命令）；strict 模式抛错 fail-fast。
+    探测自身异常只 WARN（不伪装成缺列——#3897 同口径，方言/权限差异不得误报）。
+    """
+    from src.domains.runtime.schema_probe import column_exists as _default_col
+    from src.domains.runtime.schema_probe import relation_kind as _default_rel
+
+    probe_col = column_exists or _default_col
+    probe_rel = relation_kind or _default_rel
+    missing: list[str] = []
+    for contract in _SCHEMA_CONTRACTS:
+        table = contract["table"]
+        try:
+            if contract["via"] == "insight":
+                from src.kernel import db_registry
+
+                with db_registry.cursor_for("insight") as c:
+                    _missing = _contract_columns_missing(c, contract, probe_col, probe_rel)
+            else:
+                with db_lock:
+                    c = db.cursor()
+                    _missing = _contract_columns_missing(c, contract, probe_col, probe_rel)
+        except Exception as _e:
+            log.warning(f"schema self-check (contracts) skipped for {table}: {_e}")
+            continue
+        missing.extend(_missing)
+        if _missing:
+            log.error(
+                "schema self-check: contract drift — %s 缺列 %s（期望迁移 %s，探测路由 "
+                "%s）；该表读路径将降级/停用；remediation: %s",
+                table, ",".join(_missing), contract["migration"], contract["via"],
+                _SCHEMA_SELFCHECK_REMEDIATION)
+    if missing and _schema_selfcheck_strict():
+        raise RuntimeError(
+            f"schema self-check failed (GRAPE_SCHEMA_SELFCHECK_STRICT): {missing}")
+    if not missing:
+        log.info("schema self-check: contracts present (%s)",
+                 ",".join(c["table"] for c in _SCHEMA_CONTRACTS))
+    return missing
+
+
+def _contract_columns_missing(c, contract, probe_col, probe_rel) -> list:
+    """单契约探测：关系在位与否 + 契约列逐一探测（返回缺失描述清单）。"""
+    table = contract["table"]
+    out: list[str] = []
+    if probe_rel(c, table) is None:
+        return [f"{table}(relation)"]
+    for col in contract["columns"]:
+        if not probe_col(c, table, col):
+            out.append(f"{table}.{col}")
+    return out
 
 _DISTRIBUTED_LOCKS_REMEDIATION = (
     "在 worker/主控进程执行启动迁移 "
@@ -5688,6 +5802,14 @@ def _migrate_tables():
     try:
         with db_lock:
             c = db.cursor()
+            _ensure_column(c, "devops_pipeline_scene", "naming", "TEXT DEFAULT '{}'")
+            db.commit()
+            log.info("Added devops_pipeline_scene.naming column")
+    except Exception as e:
+        log.warning(f"Add devops_pipeline_scene.naming column failed: {e}")
+    try:
+        with db_lock:
+            c = db.cursor()
             _ensure_column(c, "devops_pipeline_scene", "deploy_url", "VARCHAR(512) DEFAULT ''")
             db.commit()
             log.info("Added devops_pipeline_scene.deploy_url column")
@@ -6019,13 +6141,44 @@ def _rebuild_scene_market_unique():
             if not need_rebuild:
                 return
 
+            # 表重建：重命名旧表 → 建新表 → 按旧表实际列动态复制（缺列用新表默认值）
+            # → 校验行数后删旧表；复制失败还原旧表，绝不丢数据。
             log.info("Scene market: rebuilding table for new UNIQUE constraint (SQLite)")
+            _old_cols = [r[1] for r in c.execute("PRAGMA table_info(scene_market)").fetchall()]
             c.execute(mgmt_mig.ALTER_SCENE_MARKET)
-            c.execute(_SCENE_MARKET_DDL)
-            c.execute(
-                mgmt_mig.INSERT_SCENE_MARKET
-            )
-            c.execute("DROP TABLE scene_market_old")
+            try:
+                c.execute(_SCENE_MARKET_DDL)
+                _new_cols = [r[1] for r in c.execute("PRAGMA table_info(scene_market)").fetchall()]
+                _defaults = {
+                    "cat_l1_id": "0", "cat_l2_id": "0", "dislike_count": "0",
+                    "intro_override": "NULL", "preset_custom_fields": "'[]'",
+                    "scope": "'official'", "repo_key": "''",
+                    "created_by": "''", "updated_by": "''", "tags": "''",
+                    "author": "''", "content_hash": "''", "obs_icon_key": "''",
+                }
+                _sel = []
+                for _col in _new_cols:
+                    if _col in _old_cols:
+                        _sel.append(f'"{_col}"')
+                    else:
+                        _sel.append(_defaults.get(_col, "NULL"))
+                _cols_sql = ", ".join(f'"{_x}"' for _x in _new_cols)
+                c.execute(f"INSERT INTO scene_market ({_cols_sql}) "
+                          f"SELECT {', '.join(_sel)} FROM scene_market_old")
+                _old_n = int(c.execute("SELECT COUNT(*) FROM scene_market_old").fetchone()[0] or 0)
+                _new_n = int(c.execute("SELECT COUNT(*) FROM scene_market").fetchone()[0] or 0)
+                if _new_n != _old_n:
+                    raise RuntimeError(
+                        f"scene_market rebuild row mismatch: old={_old_n} new={_new_n}")
+                c.execute("DROP TABLE scene_market_old")
+            except Exception:
+                # 还原旧表（复制中途失败时新表为空/不完整，旧表仍完整保留）
+                try:
+                    c.execute("DROP TABLE IF EXISTS scene_market")
+                    c.execute("ALTER TABLE scene_market_old RENAME TO scene_market")
+                except Exception as _restore_e:
+                    log.warning(f"Scene market: restore old table failed: {_restore_e}")
+                raise
             db.commit()
             log.info("Scene market: table rebuilt with new UNIQUE constraint (SQLite)")
 
@@ -8495,6 +8648,36 @@ CREATE TABLE IF NOT EXISTS grape_t_egress_admin_exception (
     is_active     INTEGER NOT NULL DEFAULT 1,
     UNIQUE(host, host_type, ports, scope, scope_target)
 )"""),
+    ("grape_t_system_llm_credentials", """CREATE TABLE IF NOT EXISTS grape_t_system_llm_credentials (
+    id TEXT PRIMARY KEY,
+    engine_type VARCHAR(64) NOT NULL DEFAULT 'common',
+    provider VARCHAR(64) NOT NULL,
+    api_key_enc TEXT NOT NULL,
+    base_url VARCHAR(512) DEFAULT '',
+    model VARCHAR(128) DEFAULT '',
+    enabled INTEGER DEFAULT 1,
+    created_by VARCHAR(64) DEFAULT '',
+    updated_by VARCHAR(64) DEFAULT '',
+    created_at TEXT DEFAULT (datetime('now')),
+    updated_at TEXT DEFAULT (datetime('now')),
+    UNIQUE(engine_type))"""),
+    ("grape_t_sandbox_template_tombstones", """CREATE TABLE IF NOT EXISTS grape_t_sandbox_template_tombstones (
+    id TEXT PRIMARY KEY,
+    provider_id TEXT NOT NULL,
+    template_id VARCHAR(255) NOT NULL,
+    created_at VARCHAR(64) NOT NULL,
+    created_by VARCHAR(64) DEFAULT '',
+    UNIQUE(provider_id, template_id)
+)"""),
+    ("grape_t_engine_template_binding_suppressions", """CREATE TABLE IF NOT EXISTS grape_t_engine_template_binding_suppressions (
+    id TEXT PRIMARY KEY,
+    provider_id TEXT NOT NULL,
+    engine_type VARCHAR(64) NOT NULL,
+    template_id TEXT NOT NULL,
+    created_at VARCHAR(64) NOT NULL,
+    created_by VARCHAR(64) DEFAULT '',
+    UNIQUE(provider_id, engine_type, template_id)
+)"""),
 ]
 
 
@@ -10438,6 +10621,28 @@ register_migration(
     post_check=_post_feedback_convert_fail_count,
 )
 
+# ===== Issue #7518：user_feedback 表字符集收敛 utf8mb4（反馈原文 CJK 落库为 '?'）=====
+# 连接 utf8mb4 + 表 latin1 → 服端把 CJK 转成 0x3F 落库。存量表继承建库默认字符集，
+# 本迁移把表转 utf8mb4（SQLite 空操作），与新建表的显式 utf8mb4 口径统一。
+from src.domains.mgmt.migrations.feedback_utf8mb4 import (
+    convert_user_feedback_utf8mb4 as _fn_feedback_utf8mb4,
+    verify_user_feedback_utf8mb4 as _post_feedback_utf8mb4,
+)
+register_migration(
+    version="202612180001",
+    name="issue7518-user-feedback-utf8mb4",
+    kind="safe",
+    fn=_fn_feedback_utf8mb4,
+    domains=("mgmt",),
+    post_check=_post_feedback_utf8mb4,
+)
+
+# ===== Issue #4588：user_feedback 客户端上下文三列（反馈渠道 / 插件版本 / 系统）=====
+# 同 #3731/#3773 口径：新列只登记注册式迁移，**不**追加到冻结老轨
+# `mgmt/migrations_ddl.py::ALTERS_USER_FEEDBACK_COLUMNS`（只被 _migrate_tables() 消费，
+# 已盖 legacy-stamp 的存量库整段不执行 → 读写侧 1054 Unknown column）。
+# 版本号取 202611270007：合入 weekly-13 时与主分支 feedback-issue-dedupe-quota（202611270005）
+# 撞号，按「现网已执行的保持原号、未上线的顺延」口径改为 007（当日已占 001/003/004/005/006）。
 from src.domains.mgmt.migrations.feedback_client_context_columns import (
     add_feedback_client_context_columns as _fn_feedback_client_context_columns,
     verify_feedback_client_context_columns as _post_feedback_client_context_columns,
@@ -10534,7 +10739,7 @@ from src.domains.runtime.migrations.vcs_legacy_auth_metrics_columns import (
     verify_vcs_legacy_auth_metrics_columns as _post_vcs_legacy_auth_metrics_columns,
 )
 register_migration(
-    version="202612180001",
+    version="202612180002",
     name="issue7455-vcs-legacy-auth-metrics-columns",
     kind="safe",
     fn=_fn_vcs_legacy_auth_metrics_columns,
@@ -10558,6 +10763,32 @@ register_migration(
     fn=_fn_node_disk_capacity_columns,
     domains=("runtime",),
     post_check=_post_node_disk_capacity_columns,
+)
+
+from src.domains.runtime.migrations.node_mem_capacity_columns import (
+    add_node_mem_capacity_columns as _fn_node_mem_capacity_columns,
+    verify_node_mem_capacity_columns as _post_node_mem_capacity_columns,
+)
+register_migration(
+    version="202612260003",
+    name="issue4516-node-mem-capacity-columns",
+    kind="safe",
+    fn=_fn_node_mem_capacity_columns,
+    domains=("runtime",),
+    post_check=_post_node_mem_capacity_columns,
+)
+
+from src.domains.runtime.migrations.worker_max_concurrent_column import (
+    add_worker_max_concurrent_column as _fn_worker_max_concurrent_column,
+    verify_worker_max_concurrent_column as _post_worker_max_concurrent_column,
+)
+register_migration(
+    version="202612270002",
+    name="issue4558-worker-max-concurrent-column",
+    kind="safe",
+    fn=_fn_worker_max_concurrent_column,
+    domains=("runtime",),
+    post_check=_post_worker_max_concurrent_column,
 )
 
 
@@ -11929,7 +12160,20 @@ register_migration(
     fn=_fn_bindings_backfill,
     post_check=_post_bindings_backfill,
 )
-from src.domains.mgmt.migrations.template_governance import (
+
+from src.domains.mgmt.migrations.sandbox_template_columns import (  # noqa: E402
+    ensure_sandbox_template_columns as _fn_sandbox_template_columns,
+    verify_sandbox_template_columns as _post_sandbox_template_columns,
+)
+register_migration(
+    version="202612250008",
+    name="sandbox-template-governance-columns-and-guards",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_sandbox_template_columns,
+    post_check=_post_sandbox_template_columns,
+)
+from src.domains.mgmt.migrations.template_governance import (  # noqa: E402
     ensure_template_governance as _fn_template_governance,
     verify_template_governance as _post_template_governance,
 )
@@ -12297,7 +12541,7 @@ register_migration(
 from src.kernel.security_keyring_store import TABLE_DDL as _SECURITY_KEYRING_DDL
 _NEW_TABLES.append(("grape_t_security_keyring", _SECURITY_KEYRING_DDL))
 
-from src.domains.runtime.migrations.runtime_credential_max_concurrent import (
+from src.domains.runtime.migrations.runtime_credential_max_concurrent import (  # noqa: E402
     add_runtime_credential_max_concurrent as _fn_rt_cred_max_concurrent,
     verify_runtime_credential_max_concurrent as _post_rt_cred_max_concurrent,
 )
@@ -12314,28 +12558,6 @@ from src.domains.runtime.migrations.pr_review_anchor_table import (
 )
 register_migration(**_M_PR_REVIEW_ANCHOR)
 
-from src.domains.mgmt.migrations.grape_context_tables import (
-    ensure_grape_context_tables as _fn_grape_context_tables,
-    verify_grape_context_tables as _post_grape_context_tables,
-)
-register_migration(
-    version="202612200002",
-    name="create-grape-context-tables",
-    kind="safe",
-    domains=("mgmt",),
-    fn=_fn_grape_context_tables,
-    post_check=_post_grape_context_tables,
-)
-from src.domains.mgmt.schema_ddl import (
-    _GRAPE_CONTEXT_TARGET_DDL,
-    _GRAPE_CONTEXT_UNIT_DDL,
-    _GRAPE_CONTEXT_WEBHOOK_DDL,
-)
-_NEW_TABLES.extend([
-    ("grape_t_grape_context_target", _GRAPE_CONTEXT_TARGET_DDL),
-    ("grape_t_grape_context_unit", _GRAPE_CONTEXT_UNIT_DDL),
-    ("grape_t_grape_context_webhook", _GRAPE_CONTEXT_WEBHOOK_DDL),
-])
 from src.domains.runtime.migrations.issue_review_pass_record import (
     add_review_pass_record_column as _fn_review_pass_record,
     verify_review_pass_record_column as _post_review_pass_record,
@@ -12379,19 +12601,6 @@ from src.domains.runtime.migrations.events_pr_number_column import (
     MIGRATION as _M_EVENTS_PR_NUMBER,
 )
 register_migration(**_M_EVENTS_PR_NUMBER)
-
-from src.domains.mgmt.migrations.grape_context_target_base_branch import (
-    ensure_grape_context_target_base_branch as _fn_gc_target_base_branch,
-    verify_grape_context_target_base_branch as _post_gc_target_base_branch,
-)
-register_migration(
-    version="202612240001",
-    name="issue7716-grape-context-target-base-branch",
-    kind="safe",
-    domains=("mgmt",),
-    fn=_fn_gc_target_base_branch,
-    post_check=_post_gc_target_base_branch,
-)
 
 
 from src.domains.runtime.migrations.opencode_probe_metrics_columns import (
@@ -12466,3 +12675,98 @@ register_migration(
     domains=("mgmt",),
     fn=migrate_audit_operator_width,
 )
+
+from src.domains.runtime.migrations.agent_tasks_repo_indexes import (
+    ensure_agent_tasks_repo_indexes as _fn_agent_tasks_repo_indexes,
+    verify_agent_tasks_repo_indexes as _agent_tasks_repo_indexes_post_check,
+)
+register_migration(
+    version="202612260001",
+    name="agent-tasks-repo-composite-indexes",
+    kind="safe",
+    domains=("runtime",),
+    fn=_fn_agent_tasks_repo_indexes,
+    post_check=_agent_tasks_repo_indexes_post_check,
+)
+
+from src.domains.runtime.migrations.event_skipped_lookup_indexes import (
+    MIGRATION as _M_EVENT_SKIPPED_LOOKUP_INDEXES,
+)
+register_migration(**_M_EVENT_SKIPPED_LOOKUP_INDEXES)
+
+
+from src.domains.insight.observability.runtime_credential_tombstones import (
+    ensure_table as _fn_grape_t_obs_runtime_credential_tombstones_table,
+    verify_table as _postcheck_grape_t_obs_runtime_credential_tombstones_table,
+)
+register_migration(
+    version="202612170003",
+    name="issue7375-obs-runtime-credential-tombstones-table",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_grape_t_obs_runtime_credential_tombstones_table,
+    post_check=_postcheck_grape_t_obs_runtime_credential_tombstones_table,
+)
+
+from src.domains.insight.public import (
+    ensure_runtime_credential_tombstone_scope_columns as _fn_tombstone_scope_columns,
+    verify_runtime_credential_tombstone_scope_columns as _post_tombstone_scope_columns,
+)
+register_migration(
+    version="202612180001",
+    name="issue7375-obs-runtime-credential-tombstones-scope-columns",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_tombstone_scope_columns,
+    post_check=_post_tombstone_scope_columns,
+)
+def _fn_resolve_ghost_firing_events_issue4890() -> None:
+    from datetime import datetime, timezone
+    with db_lock:
+        c = db.cursor()
+        if not _table_present(c, "obs_alert_events"):
+            log.info("obs_alert_events 本库不存在，Issue #4890 幽灵 firing 存量清理跳过")
+            return
+        now_iso = datetime.now(timezone.utc).isoformat()
+        c.execute(
+            "UPDATE obs_alert_events SET status='resolved', resolved_at=?"
+            " WHERE id IN (1009, 1933, 3350) AND status='firing'",
+            (now_iso,))
+        db.commit()
+
+
+def _postcheck_resolve_ghost_firing_events_issue4890() -> None:
+    """后置校验：三条目标事件若存在则不得仍 firing（不存在 = 新库/无历史，放行）。"""
+    from src.kernel.domain_read import insight_lib
+    lib = insight_lib()
+    if lib is not None:
+        remaining = lib.count_firing_alert_events((1009, 1933, 3350))
+    else:
+        with db_lock:
+            c = db.cursor()
+            if not _table_present(c, "obs_alert_events"):
+                return
+            c.execute("SELECT COUNT(*) FROM obs_alert_events"
+                      " WHERE id IN (1009, 1933, 3350) AND status='firing'")
+            row = c.fetchone()
+            remaining = (row[0] if row else 0) or 0
+    if remaining > 0:
+        raise RuntimeError(
+            "202612270001 post_check 未收敛：alert:1009/1933/3350 仍 firing"
+            "（不盖章，下次启动重试）")
+    log.info("202612270001 post_check 通过：Issue #4890 幽灵 firing 存量事件已收敛")
+
+
+register_migration(
+    version="202612270001",
+    name="issue4890-resolve-ghost-firing-events",
+    kind="safe",
+    domains=("insight",),
+    fn=_fn_resolve_ghost_firing_events_issue4890,
+    post_check=_postcheck_resolve_ghost_firing_events_issue4890,
+)
+
+# ===== Issue #6859：逐 (repo, PR) 审查锚点表（202612160007）=====
+# 锚点持久化「最近被审 head」，独立于工作区、跨会话可读。新装库由 runtime/schema_ddl
+# 的 _PR_REVIEW_ANCHOR_DDL 首跑建表；存量库靠本条登记式迁移补建（IF NOT EXISTS 幂等）。
+# 注册已在上方 line 12530 完成，此处勿重复注册（F1 撞号修复）。

@@ -49,6 +49,11 @@ jobs:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_3892_install_worker_register_window.py -v
 
+      - name: Windows worker reinstall identity regression (pytest)
+        env:
+          GITCODE_API_TOKEN: test_token
+        run: python -m pytest tests/runtime/test_windows_worker_reinstall_identity.py -v
+
       - name: Worker boot registration tests (issue #7690)
         # 该用例带 skipif(win32)：Linux 恒 skip，只有本 job 能真正执行
         # -RegisterAtStartup 的开机触发器、S4U 身份、旧任务迁移、单实例守卫，
@@ -74,6 +79,12 @@ jobs:
         env:
           GITCODE_API_TOKEN: test_token
         run: python -m pytest tests/runtime/test_issue_7691_windows_tmpdir.py -v
+
+
+      - name: "Skill materialization line-ending fidelity (issue #8145)"
+        env:
+          GITCODE_API_TOKEN: test_token
+        run: python -m pytest "tests/mgmt/test_skill_materialize.py::test_materialize_files_preserves_lf_script_and_runs_bash" "tests/mgmt/test_skill_materialize.py::test_materialize_files_preserves_crlf_bytes" "tests/mgmt/test_skill_materialize.py::test_pack_skill_dir_preserves_line_endings" -v
 
 
   linux-backend:
@@ -455,8 +466,8 @@ jobs:
         env:
           GITCODE_API_TOKEN: test_token
         run: |
-          python -m pytest tests/test_issue_3822_engine_model_prefix.py \
-            tests/test_issue_3822_hermes_fallback.py \
+          python -m pytest tests/runtime/test_issue_3822_engine_model_prefix.py \
+            tests/runtime/test_issue_3822_hermes_fallback.py \
             tests/runtime/test_issue_3822_model_config_alert.py \
             tests/insight/test_issue_3822_obs_model_config_alert.py -v
       - name: Deploy gateway upstream guard (issue #3764)

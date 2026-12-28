@@ -8,7 +8,10 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from src.api.deps import require_admin
-from src.domains.mgmt.schema_ddl import INSTALL_HOST_DEFAULT_MAX_INSTANCES
+from src.domains.mgmt.schema_ddl import (
+    INSTALL_HOST_DEFAULT_MAX_INSTANCES,
+    INSTALL_HOST_DEFAULT_PLATFORM,
+)
 from src.kernel.config import log
 
 
@@ -127,6 +130,17 @@ _DETECT_LOCAL_IPS = True
 _PROBE_LOCAL_PORTS = True
 _LAST_PROBES: list = []
 _LAST_DECISION: tuple = ()
+_LAST_REJECT_WARN: dict = {}
+
+
+def _host_is_loopback(host: str) -> bool:
+    if host in ("localhost", "::1", "0.0.0.0", "[::1]"):
+        return True
+    import ipaddress
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def _port_open(host: str, port: int, timeout: float = 0.4) -> bool:
@@ -194,6 +208,40 @@ def _primary_base(cfg: dict) -> str:
     return ""
 
 
+def _explicit_base_configured(cfg: dict) -> bool:
+    """四个 install 键任一有非空白值 = 显式配置（与 `_primary_base` 同口径：
+    纯空白不算，否则会抑制 meta 回落）。"""
+    lst = cfg.get("install_host_base_urls")
+    if isinstance(lst, str) and lst.strip():
+        return True
+    if isinstance(lst, (list, tuple)) and any(str(p).strip() for p in lst):
+        return True
+    return any((cfg.get(k) or "").strip() for k in
+               ("install_host_base_url", "browser_callback_url", "server_base_url"))
+
+
+def _fallback_base() -> str:
+    """server-config.json 四个 install 键都未显式配置时的回落基址。
+
+    与全仓统一口径同源（get_server_base_url()：meta.server_base_url >
+    webhook_url 派生），不另造解析；回环地址对远端安装机不可达，视为未
+    配置（Issue #6667：生产只配 meta 时白名单不再恒空）。
+    """
+    try:
+        from src.domains.mgmt.user.db import get_server_base_url
+        raw = (get_server_base_url() or "").strip()
+    except Exception as e:
+        log.warning(f"install: meta server_base_url unreadable, fallback empty: "
+                    f"{type(e).__name__}: {e}")
+        return ""
+    if not raw:
+        return ""
+    base = _norm_origin(raw)
+    if base and not _host_is_loopback(_origin_host(base)):
+        return raw
+    return ""
+
+
 def _derived_internal_origins(cfg: dict, primary_raw: str) -> list:
     global _LAST_PROBES
     _LAST_PROBES = []
@@ -226,6 +274,10 @@ def _install_base_decision() -> "tuple[list, str]":
     global _LAST_DECISION
     cfg = _server_config()
     primary_raw = _primary_base(cfg)
+    explicit = _explicit_base_configured(cfg)
+    fallback = "" if explicit else _fallback_base()
+    if not primary_raw and fallback:
+        primary_raw = fallback
     allow_raw = []
     lst = cfg.get("install_host_base_urls")
     if isinstance(lst, str):
@@ -235,6 +287,8 @@ def _install_base_decision() -> "tuple[list, str]":
     for key in ("install_host_base_url", "browser_callback_url", "server_base_url"):
         if cfg.get(key):
             allow_raw.append(str(cfg[key]))
+    if fallback:
+        allow_raw.append(fallback)
     allow_raw += _derived_internal_origins(cfg, primary_raw)
     probes = list(_LAST_PROBES)
     allow = []
@@ -254,10 +308,15 @@ def _install_base_decision() -> "tuple[list, str]":
         cb = (cfg.get("browser_callback_url") or "").strip().rstrip("/")
         default = cb or ""
     sig = (primary_raw, kind, tuple(allow), default)
-    if sig != _LAST_DECISION:
+    if kind == "unset":
+        log.warning(f"install: base decision primary={primary_raw!r} kind=unset "
+                    f"allowlist={allow} -> default={default!r}; no external base "
+                    f"configured (install_host_base_urls / browser_callback_url / "
+                    f"server_base_url / meta.server_base_url)")
+    elif sig != _LAST_DECISION:
         log.info(f"install: base decision primary={primary_raw!r} kind={kind} "
                  f"allowlist={allow} probes={probes} -> default={default!r}")
-        _LAST_DECISION = sig
+    _LAST_DECISION = sig
     return allow, default
 
 
@@ -444,8 +503,9 @@ def _queue_install_record(owner_name: str, credential_id: int, token: str,
             c = db.cursor()
             c.execute(
                 "INSERT INTO grape_t_install_records "
-                "(id, owner_name, host_id, credential_id, token_cipher, device_name, status) "
-                "VALUES (?,?,?,?,?,?,'pending')",
+                "(id, owner_name, host_id, credential_id, token_cipher, device_name, status, "
+                "failure_reason, log_excerpt, dispatched_at, finished_at) "
+                "VALUES (?,?,?,?,?,?,'pending','','','','')",
                 (rid, owner_name or "", host["id"], credential_id, encrypt(token), device_name))
             db.commit()
     except Exception as e:
@@ -501,6 +561,13 @@ def create_install_host(body: InstallHostBody, user: dict = Depends(require_admi
                 "message": f"server_url not in the install allowlist; add it to "
                            f"install_host_base_urls first ({', '.join(_allowed)})"})
         base = _want
+    if not base:
+        raise HTTPException(status_code=400, detail={
+            "code": 400,
+            "message": "no external controller base URL configured for the install "
+                       "bootstrap command; set install_host_base_urls / "
+                       "install_host_base_url / server_base_url in "
+                       "configs/server-config.json, or meta.server_base_url"})
     uid, token, _ = _mint_pull_credential(name, user)
     cred_id = 0
     try:
@@ -515,8 +582,11 @@ def create_install_host(body: InstallHostBody, user: dict = Depends(require_admi
         with db_lock:
             c = db.cursor()
             c.execute(
-                "INSERT INTO grape_t_install_hosts (id, name, credential_id, max_instances) "
-                "VALUES (?,?,?,?)", (hid, name, cred_id, max_instances))
+                "INSERT INTO grape_t_install_hosts "
+                "(id, name, credential_id, max_instances, platform, "
+                "last_install_at, last_error, last_server_url) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (hid, name, cred_id, max_instances, INSTALL_HOST_DEFAULT_PLATFORM, "", "", ""))
             db.commit()
     except Exception:
         from src.kernel.session_manager import db as _db
@@ -640,13 +710,29 @@ def delete_install_host(hid: str, user: dict = Depends(require_admin)):
         raise HTTPException(status_code=404, detail={"code": 404, "message": "host not found"})
     cred_id = row[2]
     from src.kernel.session_manager import db, db_lock
+    from src.domains.runtime import public as _rt_pub
+    _revoke_snap = None
+    try:
+        _revoke_snap = _rt_pub.runtime_credential_revoke_snapshot(cred_id)
+    except Exception as e:
+        log.warning(f"install: host delete tombstone snapshot failed (host={hid} cred={cred_id}): {e}")
     revoked = False
     try:
-        from src.domains.runtime import public as _rt_pub
         _rt_pub.delete_runtime_credential(str(cred_id))
         revoked = True
     except Exception as e:
         log.warning(f"install: machine credential revoke failed (host={hid} cred={cred_id}): {e}")
+    if revoked and _revoke_snap and _revoke_snap.get("token_hash"):
+        try:
+            from src.domains.insight.public import write_tombstone as _write_tb
+            _write_tb(int(cred_id or 0), _revoke_snap["token_hash"],
+                      name=_revoke_snap["name"], device_name=_revoke_snap["device_name"],
+                      owner_name=_revoke_snap["owner_name"], org_id=_revoke_snap["org_id"],
+                      scope=_revoke_snap["scope"], owner_id=_revoke_snap["owner_id"],
+                      repo_key=_revoke_snap["repo_key"])
+        except Exception as _tb_e:
+            log.warning(f"install: host delete tombstone write failed "
+                        f"(host={hid} cred={cred_id}): {_tb_e}")
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM grape_t_install_hosts WHERE id=?", (hid,))
@@ -752,7 +838,11 @@ def install_pending(ctx: dict = Depends(_require_pull_credential),
         c = db.cursor()
         _store, _warn = _resolve_reported(_reported, _allowed)
         if _warn:
-            log.warning(f"host {hid} {_warn}")
+            if _LAST_REJECT_WARN.get(hid) != _reported:
+                log.warning(f"host {hid} {_warn}")
+                _LAST_REJECT_WARN[hid] = _reported
+        else:
+            _LAST_REJECT_WARN.pop(hid, None)
         if _store:
             c.execute("UPDATE grape_t_install_hosts SET last_server_url=? WHERE id=?",
                       (_store, hid))

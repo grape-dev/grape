@@ -118,16 +118,37 @@ def _inc_error_frame_empty(engine: str, error_code: str) -> None:
 
 
 def _normalize_error_code(code) -> str:
-    _c = str(code or "").strip().lower()
+    # 先折别名再按白名单收敛：``sigkill`` / ``oom_killed`` 必须落到 ``killed`` /
+    # ``oom``，否则在语义判定前就被折成 ``other``，真实信号与 OOM 会退化为空帧。
+    from src.domains.runtime.engine.result_flags import canonical_engine_code
+    _c = canonical_engine_code(code)
     return _c if _c in _ERROR_CODE_ALLOWLIST else "other"
 
 
 def _build_error_frame_result(data) -> dict:
     from src.domains.runtime.engine.payload_guard import redact as _redact
+    from src.domains.runtime.engine.result_flags import (
+        EMPTY_ERROR_FRAME_REASON, EMPTY_PAYLOAD_CODE)
+    _raw_type = type(data).__name__
     _raw_frame = _redact(repr(data))[:500]
+    _engine_kind = ""
+    _upstream_retriable = None
+    _upstream_action = ""
+    _upstream_label = ""
     if isinstance(data, dict):
         _raw_text = str(data.get("message") or data.get("error") or "").strip()
         _error_code = str(data.get("error_code") or "").strip()
+        _engine_kind = str(data.get("error_kind") or "").strip()
+        # 引擎显式给出的重试侧（含 retriable=False）是有效结论，产出帧原样保留，
+        # 收口不因退出码或错误码语义覆盖它。
+        if isinstance(data.get("retriable"), bool):
+            _upstream_retriable = data["retriable"]
+        _upstream_action = str(data.get("suggested_action") or "").strip()
+        _upstream_label = str(data.get("action_label") or "").strip()
+        # [PR #2744 复审 Optional-1 脱敏顺序] 必须「先全文打码再取尾部」：先截断后打码时，
+        # 截断点若落在凭据值内部，键名被截掉，而键值规则依赖键名匹配 →
+        # 值片段原样外泄（实跑 stderr="token=<18 位值>"+1990×"z" 复现）。
+        # 打码后的尾部天然 ≤2000B（占位符不含凭据），长度上限不变。
         _stderr_hint = _redact(str(data.get("stderr") or "").strip())[-2000:]
     else:
         _blank = data is None or (
@@ -137,20 +158,59 @@ def _build_error_frame_result(data) -> dict:
         _stderr_hint = ""
     _empty = not _raw_text
     if _empty:
-        _error_code = _error_code or "empty_payload"
-        _msg = (f"engine error frame with empty payload "
-                f"(raw_type={type(data).__name__}, raw={_raw_frame})")
+        _error_code = _error_code or EMPTY_PAYLOAD_CODE
+        _msg = (f"{EMPTY_ERROR_FRAME_REASON} "
+                f"(raw_type={_raw_type}, raw={_raw_frame})")
     else:
         _error_code = _error_code or "engine_error"
         _msg = _redact(_raw_text)
     if _stderr_hint:
         _msg = f"{_msg} | stderr: {_stderr_hint}"
+    _code = _normalize_error_code(_error_code)
+    # Issue #7173：引擎给出的错误码/分类是失败归因的一手证据；exit_code=-1 只是
+    # fail_task 的哨兵，不携带信号证据，收口按帧分类归因而不是按 -1 推断。
+    # 只会把帧分类落到可识别的引擎码上，未识别码仍交回退出码与文案推断。
+    from src.domains.runtime.engine.result_flags import engine_error_frame_hints
+    _semantics = engine_error_frame_hints(_code, _engine_kind)
+    _kind = _engine_kind or (
+        _code if _code not in (EMPTY_PAYLOAD_CODE, "engine_error", "other")
+        else (EMPTY_PAYLOAD_CODE if _empty else "engine_error"))
+    _frame = {
+        "frame_type": "error",
+        "error_code": _code,
+        "raw_type": _raw_type,
+        "message": _msg,
+        "error_source": "turn_error",
+        "synthetic": False,
+        "error_kind": _kind,
+    }
+    _frame.update(_semantics)
+    if _upstream_retriable is not None:
+        _frame["retriable"] = _upstream_retriable
+        if not _upstream_action:
+            from src.domains.runtime.engine.transient_retry import (
+                TASK_FAILURE, TRANSIENT, failure_hints)
+            _hints = failure_hints(TRANSIENT if _upstream_retriable else TASK_FAILURE)
+            _frame["suggested_action"] = _hints["suggested_action"]
+            _frame["action_label"] = _hints["action_label"]
+    if _upstream_action:
+        _frame["suggested_action"] = _upstream_action
+    if _upstream_label:
+        _frame["action_label"] = _upstream_label
+    if _stderr_hint:
+        _frame["stderr"] = _stderr_hint
     return {
         "_error": _msg,
         "_raw_frame": _raw_frame,
         "_error_frame": True,
         "_error_frame_empty": _empty,
-        "_error_code": _normalize_error_code(_error_code),
+        "_error_code": _code,
+        "error_type": _frame.get("error_type", ""),
+        "error_source": "turn_error",
+        "raw_type": _raw_type,
+        # 一手错误帧交给上报链路（agent._report_error_evidence）随 fail 透传，
+        # 服务端 failure_info 据此按结构化分类码归因，而不是只看文案与退出码。
+        "error_frames": [_frame],
     }
 
 
@@ -275,6 +335,15 @@ def _expand_templates(templates: list[dict]) -> list[dict]:
         if _scope == "system":
             _scope = "global"
         if not _platform or _platform == "disabled":
+            continue
+        # 平台扫描已标记缺失/失败的模板不再展开；调用方若带统一模型派生字段，
+        # 以同一可用性口径兜底（旧 Worker 列表缺这些字段时仍按 source_status 过滤）。
+        if str(t.get("source_status") or "").strip().lower() in ("missing", "failed"):
+            continue
+        if t.get("available_for_task") is False:
+            continue
+        _eff_status = str(t.get("effective_status") or "").strip().lower()
+        if _eff_status and _eff_status != "published":
             continue
         engines_raw = t.get("engines", "[]")
         try:
@@ -2428,6 +2497,17 @@ async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed,
     _probe_fail_count = 0
     _last_platform_tids: dict = {}
 
+    def _retire_and_exit(message: str, note_reason: str, retire_reason: str) -> None:
+        """401 收口：log → 落终态 → 退役 unit → 退出。
+
+        whoami 与 refresh 两条入口共用：终态先落库，重启后由启动闸门零 HTTP 拦下；
+        unit 退场（disable --now）挡住 systemd 的 Restart 与开机 wants 软链。
+        """
+        log.error(message)
+        _note_credential_invalid(client, device_name, installed, reason=note_reason)
+        _retire_revoked_credential(retire_reason)
+        sys.exit(1)
+
     async def _template_refresh_loop():
         nonlocal _whoami_401_streak, _whoami_tick, _probe_fail_count
         _fail_streak = 0
@@ -2501,15 +2581,17 @@ async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed,
                     except RuntimeError:
                         raise
                     except _CRE as _we:
+                        if getattr(_we, "revoked_deleted", False):
+                            _retire_and_exit(
+                                f"credential revoked-deleted (credential id="
+                                f"{getattr(_we, 'credential_id', 0)}), retiring",
+                                "revoked-deleted signal on whoami",
+                                "whoami 401 revoked-deleted signal")
                         _whoami_401_streak += 1
                         log.warning(f"[whoami] auth failure streak={_whoami_401_streak}: {_we}")
                         if _whoami_401_streak >= 5:
-                            log.error("credential revoked (whoami 401/403 x5), retiring")
-                            _note_credential_invalid(client, device_name, installed,
-                                                     reason="401/403 on whoami x5")
-                            _retire_revoked_credential("whoami 401/403 x5")
-                            import sys as _sys
-                            _sys.exit(1)
+                            _retire_and_exit("credential revoked (whoami 401/403 x5), retiring",
+                                             "401/403 on whoami x5", "whoami 401/403 x5")
                     except Exception as _we:
                         log.warning(f"[whoami] follow failed: {_we}")
                 from src.domains.runtime.engine.instances import instance_name as _insn
@@ -2526,16 +2608,18 @@ async def _cloud_run_loop(client, runtime_ids, config, engine_by_rid, installed,
                         runtime_ids.remove(_rid)
                         _installed_live[:] = [r for r in _installed_live if r.get("name") != _dn]
                         log.info(f"runtime {_dn} (rid={_rid}) removed from heartbeat list")
-            except _CRE:
+            except _CRE as _we_sig:
+                if getattr(_we_sig, "revoked_deleted", False):
+                    _retire_and_exit(
+                        f"credential revoked-deleted (credential id="
+                        f"{getattr(_we_sig, 'credential_id', 0)}), retiring",
+                        "revoked-deleted signal on refresh",
+                        "refresh 401 revoked-deleted signal")
                 _whoami_401_streak += 1
                 log.warning(f"[refresh] credential revoked streak={_whoami_401_streak}")
                 if _whoami_401_streak >= 5:
-                    log.error("credential revoked (refresh 401 x5), retiring")
-                    _note_credential_invalid(client, device_name, installed,
-                                             reason="401 on template refresh x5")
-                    _retire_revoked_credential("refresh 401 x5")
-                    import sys as _sys
-                    _sys.exit(1)
+                    _retire_and_exit("credential revoked (refresh 401 x5), retiring",
+                                     "401 on template refresh x5", "refresh 401 x5")
             except Exception as e:
                 _fail_streak += 1
                 log.warning(f"template refresh failed (streak={_fail_streak}): {e}")
@@ -3126,22 +3210,6 @@ def main():
                         template_engines=_tpl_engines,
                     )
                     if _rep and _rep.get("status", "ok") == "ok":
-                        if _auto_probe and _rep.get("auto_probe") and not _tpl_engines:
-                            try:
-                                _tpl_engines, _auto_failed = await _probe_templates_engines(
-                                    _adapter, _pcfg, _tpl_list, device)
-                                _failed += _auto_failed
-                                if _tpl_engines:
-                                    await client.sandbox_provider_report(
-                                        platform=_pcfg.get("platform", ""),
-                                        device_name=device,
-                                        templates=[],
-                                        template_engines=_tpl_engines,
-                                    )
-                                    log.info(f"user provisioning probe reported: "
-                                             f"engines={len(_tpl_engines)}")
-                            except Exception as _upe:
-                                log.warning(f"user provisioning probe failed: {_upe}")
                         log.info(f"sandbox provider reported: provider_id={_rep.get('provider_id', '')} "
                                  f"templates={_rep.get('templates_upserted', 0)} "
                                  f"engines_detected={_rep.get('engines_detected', 0)}")
@@ -3239,8 +3307,7 @@ def main():
             await _whoami_follow_and_guard(client)
         except RuntimeError as _ge:
             log.error(f"startup guard failed: {_ge}")
-            import sys as _sys
-            _sys.exit(1)
+            sys.exit(1)
         except Exception as _we:
             log.warning(f"startup whoami follow failed: {_we}")
 

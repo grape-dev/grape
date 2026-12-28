@@ -133,6 +133,14 @@ def _health_snapshot(runtime_id: int, allow_compute: bool,
 
 
 def _worker_task_busy(credential_id: int) -> dict | None:
+    """worker（凭据）总并发占用（Issue #6734，与认领链同尺子）。
+
+    规则唯一真源在 ``worker_capacity.worker_verdict``（service 认领链同调）：按
+    ``runtime_credentials.max_concurrent`` 与 ``agent_tasks`` 真实 active 合计（同
+    ``credential_id`` 下全部引擎）判定。``credential_id=0``（本机直连）/ 上限列缺失
+    （未迁移老库）/ 凭据行缺失 → None（不限额，存量行为不变）；上限已配置但计数不可读
+    → 判阻断。``count_when_unlimited=True`` 让未配置上限时仍带出 active 供观测面展示。
+    """
     cid = int(credential_id or 0)
     if cid <= 0:
         return None
@@ -141,12 +149,17 @@ def _worker_task_busy(credential_id: int) -> dict | None:
         from src.kernel.domain_db import cursor
         with cursor("runtime") as c:
             return worker_verdict(c, cid, count_when_unlimited=True)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         log.warning(f"dispatch_decision: worker busy read failed cred={cid}: {e}")
         return None
 
 
 def _worker_task_busy_batch(credential_ids) -> dict:
+    """批量 worker 占用（machine-health 用）：规则真源 ``worker_capacity.worker_verdicts``。
+
+    返回 ``{credential_id: {active, max_concurrent, blocked[, query_failed]}}``；
+    列缺失（未迁移老库）→ 空 dict（不限额）。计数失败按配置态判阻断。
+    """
     from src.domains.runtime.engine.worker_capacity import worker_verdicts
     try:
         from src.kernel.domain_db import cursor
@@ -197,6 +210,15 @@ def evaluate_engine_dispatch(runtime_id: int, thresholds: dict | None = None,
 def _dispatch_verdict(rid: int, row: dict | None, query_failed: bool,
                       th: dict, health: dict | None, busy_fn=None, *,
                       worker_fn=None, cap_fn=None) -> dict:
+    """判定本体（纯计算 + 经 ``busy_fn``/``worker_fn``/``cap_fn`` 取外部事实，无 mgmt 读）。
+
+    ``busy_fn(runtime_id, max_concurrent) -> dict``、
+    ``worker_fn(credential_id) -> dict | None``（worker 维度 active/max，Issue #6734）与
+    ``cap_fn(runtime_id, runtime_type, runtime_info) -> dict | None`` 均为惰性调用：只在
+    健康档/执行器闸全部通过后才取值（成本从低到高，QA R4）；批量路径传入查表闭包
+    （零查询）。
+    ``row`` 为 None 时按 engine_missing / health_unavailable 收口（``health`` 不消费）。
+    """
     heartbeat = {"last_seen_at": "", "age_seconds": None,
                  "timeout_seconds": int(th.get("heartbeat_stale_seconds") or 0),
                  "overdue": None}
@@ -222,6 +244,8 @@ def _dispatch_verdict(rid: int, row: dict | None, query_failed: bool,
         "dispatch_blocked": False,
         "dispatch_block_reason": "",
         "dispatch_block_detail": {},
+        # Issue #6734：worker（凭据）维度 active/max；无 worker（本机直连 credential_id=0）
+        # 或未配置时为 None/0。
         "worker_active": None,
         "worker_max_concurrent": 0,
     }
@@ -334,6 +358,7 @@ def _dispatch_verdict(rid: int, row: dict | None, query_failed: bool,
             dispatch_reason = REASON_DISPATCH_ENGINE_SATURATED
             block_detail = dict(busy, runtime_id=rid)
         else:
+            # Issue #6734：引擎有空槽后，再看同凭据下全部引擎合计是否已到 worker 上限。
             worker = (worker_fn(row.get("credential_id") or 0)
                       if worker_fn else None)
             if worker:
@@ -428,6 +453,7 @@ def evaluate_engine_dispatch_batch(runtime_ids: list, thresholds: dict | None = 
         rids.append(_rid)
     rows_map, failed_map = _load_engine_rows(rids)
     busy_map = _engine_task_busy_batch(rows_map)
+    # Issue #6734：worker 维度按凭据批量取（一次上限 + 一次分组计数）。
     worker_map = _worker_task_busy_batch(
         {row.get("credential_id") for row in rows_map.values() if row})
     caps_map: dict = {}

@@ -2,10 +2,12 @@ import contextlib
 import json
 import logging
 import os
+import re
 import shutil
 import socket
 import subprocess
 import sys
+from pathlib import Path
 from typing import Optional
 
 log = logging.getLogger("devops-bot")
@@ -45,6 +47,154 @@ _WORKSPACE_MISSING_DEGRADE_HINT = (
 
 ENV_NATIVE_BINARY_TARGETS = "GRAPE_NATIVE_BINARY_TARGETS"
 ENV_NATIVE_ARCH_CHECK_HOME = "GRAPE_NATIVE_ARCH_CHECK_HOME"
+LOCK_STORE_READONLY_CODE = "lock_store_readonly"
+LOCK_STORE_PROBE_FAILED_CODE = "lock_store_probe_failed"
+LOCK_STORE_RECOVERY_HINT = (
+    "锁库恢复指引：确认运行用户对锁库路径及其父目录可写（chown/chmod u+rw）、"
+    "锁库所在文件系统非只读挂载，或通过 DEVOPS_DB_PATH 指向可写卷；依赖/装配异常或"
+    "仍不可写时重装/升级 worker 包并重新执行自检")
+
+
+def _lock_store_diagnostic(probe: dict) -> dict:
+    repair = str(probe.get("repair_action") or "")
+    cause = str(probe.get("readonly_reason") or "")
+    default_code = (LOCK_STORE_READONLY_CODE if probe.get("readonly")
+                    else LOCK_STORE_PROBE_FAILED_CODE)
+    return {
+        "code": probe.get("code") or default_code,
+        "lock_store_path": str(probe.get("lock_store_path") or ""),
+        "lock_store_backend": str(probe.get("backend") or ""),
+        "readonly_reason": cause,
+        "exception_type": str(probe.get("exception_type") or ""),
+        "repair_action": repair,
+        "fallback_path": str(probe.get("fallback_path") or ""),
+        "error": str(probe.get("error") or "")[:500],
+    }
+
+
+def format_lock_store_diagnostic(diag: dict) -> str:
+    text = (
+        f"{diag.get('code') or LOCK_STORE_READONLY_CODE}: "
+        f"lock_store_path={diag.get('lock_store_path') or '-'} "
+        f"backend={diag.get('lock_store_backend') or '-'} "
+        f"readonly_reason={diag.get('readonly_reason') or '-'} "
+        f"exception_type={diag.get('exception_type') or '-'} "
+        f"repair={diag.get('repair_action') or '-'}")
+    if diag.get("error"):
+        text += f" error={diag.get('error')}"
+    return text
+
+
+def _probe_failure_health(detail: str, exception_type: str = "") -> dict:
+    diag = {
+        "code": LOCK_STORE_PROBE_FAILED_CODE,
+        "lock_store_path": "",
+        "lock_store_backend": "",
+        "readonly_reason": "",
+        "exception_type": exception_type,
+        "repair_action": LOCK_STORE_RECOVERY_HINT,
+        "fallback_path": "",
+        "error": detail[:500],
+    }
+    return {"ok": False, "status": "unknown", "lock_store_path": "",
+            "backend": "", "diagnostic": diag,
+            "detail": format_lock_store_diagnostic(diag)}
+
+
+def probe_lock_store_health(probe_fn=None) -> dict:
+    if probe_fn is None:
+        from src.domains.runtime import lock_store as _ls
+        probe_fn = _ls.probe_writable
+    try:
+        probe = probe_fn()
+    except Exception as e:
+        log.warning(f"lock store health probe failed: "
+                    f"{e.__class__.__name__}: {e}")
+        return _probe_failure_health(f"{e.__class__.__name__}: {e}",
+                                     e.__class__.__name__)
+    if not isinstance(probe, dict):
+        return _probe_failure_health("invalid_probe_result")
+    if probe.get("readonly"):
+        diag = _lock_store_diagnostic(probe)
+        msg = format_lock_store_diagnostic(diag)
+        try:
+            log.error(f"Dependency lock store unreadable: {msg}")
+        except Exception:
+            pass
+        return {"ok": False, "status": "readonly",
+                "lock_store_path": diag["lock_store_path"],
+                "backend": diag["lock_store_backend"],
+                "diagnostic": diag, "detail": msg}
+    if probe.get("writable"):
+        return {"ok": True, "status": "writable",
+                "lock_store_path": str(probe.get("lock_store_path") or ""),
+                "backend": str(probe.get("backend") or ""),
+                "diagnostic": None, "detail": ""}
+    diag = _lock_store_diagnostic(probe)
+    if not diag.get("repair_action"):
+        diag["repair_action"] = LOCK_STORE_RECOVERY_HINT
+    msg = format_lock_store_diagnostic(diag)
+    try:
+        log.warning(f"lock store health probe did not report writable: {msg}")
+    except Exception:
+        pass
+    return {"ok": False, "status": "unknown",
+            "lock_store_path": diag["lock_store_path"],
+            "backend": diag["lock_store_backend"],
+            "diagnostic": diag, "detail": msg}
+
+
+def ensure_lock_store_health(log_sink=None, attempt_repair: bool = True,
+                             probe_fn=None) -> dict:
+    if attempt_repair:
+        try:
+            from src.domains.runtime import lock_store as _ls
+            repair = _ls.ensure_main_tables()
+        except Exception as e:
+            log.warning(f"lock store table initialization failed (skipped): "
+                        f"{e.__class__.__name__}: {e}")
+            repair = {}
+        if isinstance(repair, dict) and repair.get("readonly"):
+            diag = _lock_store_diagnostic(repair)
+            msg = ("lock-store readonly: " + format_lock_store_diagnostic(diag))
+            if log_sink is not None:
+                log_sink(msg)
+            else:
+                log.error(msg)
+            return {"ok": False, "status": "readonly",
+                    "lock_store_path": diag["lock_store_path"],
+                    "backend": diag["lock_store_backend"],
+                    "diagnostic": diag, "detail": format_lock_store_diagnostic(diag)}
+        if isinstance(repair, dict) and repair.get("ok") is False and repair.get("error"):
+            log.warning(f"lock store table initialization failed: "
+                        f"{repair.get('exception_type') or 'Error'}: {repair.get('error')}")
+    result = probe_lock_store_health(probe_fn=probe_fn)
+    if not result.get("ok"):
+        label = result.get("status") or "unknown"
+        msg = (f"lock-store {label}: "
+               + format_lock_store_diagnostic(result.get("diagnostic") or {}))
+        if log_sink is not None:
+            log_sink(msg)
+        else:
+            log.error(msg)
+    return result
+
+ANDROID_TOOLCHAIN_CHECKER = "scripts/check_gradle_android_env.py"
+ANDROID_GRADLE_BUILD_FILES = (
+    "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts")
+ANDROID_GRADLE_PLUGINS = (
+    "com.android.application", "com.android.library", "com.android.test",
+    "com.android.dynamic-feature")
+ANDROID_PROJECT_SCAN_DEPTH = 2
+ANDROID_PROJECT_SKIP_DIRS = ("build", "node_modules")
+ANDROID_BUILD_FILE_READ_LIMIT = 256 * 1024
+ANDROID_TOOLCHAIN_CHECK_TIMEOUT = 30.0
+ANDROID_VERSION_CATALOG = "gradle/libs.versions.toml"
+ANDROID_VERSION_CATALOG_ALIAS_REF = re.compile(
+    r"alias\s*\(\s*libs\s*\.\s*plugins\s*\.([A-Za-z0-9_.]+)\s*\)")
+_TOML_SECTION = re.compile(r"^\[([^\]]+)\]$")
+_TOML_PLUGIN_ID = re.compile(r"\bid\s*=\s*[\"']([^\"']+)[\"']")
+_TOML_QUOTED = re.compile(r"[\"']([^\"']+)[\"']")
 
 
 class LLMCredentialInjectionError(Exception):
@@ -191,6 +341,18 @@ def validate_task_dependencies(task: dict, engine_name: str = "") -> None:
         except Exception as _wce:
             log.warning(f"workdir issue consistency check failed (skipped, task={tid}): {_wce}")
 
+    if agent_type in _GIT_AGENTS:
+        _ls_health = probe_lock_store_health()
+        if not _ls_health.get("ok"):
+            _ls_diag = _ls_health.get("diagnostic") or {}
+            _ls_prefix = (
+                "分支守卫锁库只读，无法完成租约/漂移校验；task 前置健康检查阻断"
+                if _ls_diag.get("code") == LOCK_STORE_READONLY_CODE else
+                "分支守卫锁库健康检查未通过（不可写/探测失败），task 前置健康检查阻断")
+            missing.append(
+                f"{_ls_prefix}（task={tid}, agent={agent_type}）："
+                + format_lock_store_diagnostic(_ls_diag))
+
     if agent_type in _CLI_AGENTS:
         _cli = probe_cli_dependency()
         if _cli.get("status") == "missing":
@@ -271,7 +433,172 @@ def _native_arch_missing(task: dict, env: dict) -> list:
     return missing
 
 
-def validate_workspace_execution_env(task: dict, env: dict | None = None) -> None:
+def _android_checker_path() -> str:
+    """定位镜像/源码树里的预检脚本；找不到返回空串（调用方跳过，不据此判缺失）。"""
+    marker = Path(ANDROID_TOOLCHAIN_CHECKER)
+    candidates: list[Path] = []
+    app_root = str(os.environ.get("GRAPE_APP_ROOT") or "").strip()
+    if app_root:
+        candidates.append(Path(app_root) / marker)
+    candidates.extend(parent / marker for parent in Path(__file__).resolve().parents)
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return ""
+
+
+def _version_catalog_path(base: Path) -> Path | None:
+    """版本目录文件的落点：工作区根，或工作区所在仓库根的 ``gradle/libs.versions.toml``。
+
+    工作区可能是仓库里的模块目录（别名指向的目录在仓库根），因此按仓库根再找一次。
+    """
+    direct = base / ANDROID_VERSION_CATALOG
+    if direct.is_file():
+        return direct
+    for parent in base.parents:
+        if (parent / ".git").exists():
+            candidate = parent / ANDROID_VERSION_CATALOG
+            return candidate if candidate.is_file() else None
+    return None
+
+
+def _accessor_path(key: str) -> str:
+    """目录键 → Gradle 访问器路径：``-``/``_``/``.`` 在 ``libs.plugins.<path>`` 里都成点。"""
+    return re.sub(r"[-_.]+", ".", key.strip().strip("'\""))
+
+
+def _catalog_android_aliases(catalog: Path) -> set[str]:
+    """版本目录 ``[plugins]`` 里插件 id 属于 Android 的条目，按访问器路径返回。
+
+    条目有 ``key = "id"`` 与 ``key = { id = "…" }`` 两种写法，内联表允许跨行。
+    """
+    try:
+        with open(catalog, "r", encoding="utf-8", errors="replace") as fh:
+            lines = fh.read(ANDROID_BUILD_FILE_READ_LIMIT).splitlines()
+    except OSError:
+        return set()
+    aliases: set[str] = set()
+    section = ""
+    entry = ""
+    for raw in lines:
+        line = raw.strip()
+        if entry:
+            entry = f"{entry} {line}"
+        else:
+            if not line or line.startswith("#"):
+                continue
+            header = _TOML_SECTION.match(line)
+            if header:
+                section = header.group(1).strip()
+                continue
+            entry = line
+        if entry.count("{") > entry.count("}"):
+            continue
+        key, sep, value = entry.partition("=")
+        entry = ""
+        if section != "plugins" or not sep:
+            continue
+        ids = _TOML_PLUGIN_ID.findall(value) or _TOML_QUOTED.findall(value)[:1]
+        if any(plugin in plugin_id for plugin_id in ids for plugin in ANDROID_GRADLE_PLUGINS):
+            aliases.add(_accessor_path(key))
+    return aliases
+
+
+def is_android_gradle_project(cwd: str, depth: int = ANDROID_PROJECT_SCAN_DEPTH) -> bool:
+    """工作区是否是 Android 构建：Gradle 构建脚本里声明了 Android 插件。
+
+    插件既可能写成字面量 ``id "com.android.application"``，也可能经版本目录别名
+    ``alias(libs.plugins.android.application)`` 声明——后者的判据是目录里登记的 id。
+    只看插件声明，不看目录名与仓库名——判定对象是「这次构建需不需要 Android SDK」，
+    项目叫什么与它无关。
+    """
+    try:
+        base = Path(cwd)
+    except TypeError:
+        return False
+    if not base.is_dir():
+        return False
+    catalog = _version_catalog_path(base)
+    aliases = _catalog_android_aliases(catalog) if catalog else set()
+    level = [base]
+    remaining = max(depth, 1)
+    while level:
+        next_level: list[Path] = []
+        for cur in level:
+            for name in ANDROID_GRADLE_BUILD_FILES:
+                build_file = cur / name
+                if not build_file.is_file():
+                    continue
+                try:
+                    with open(build_file, "r", encoding="utf-8", errors="replace") as fh:
+                        text = fh.read(ANDROID_BUILD_FILE_READ_LIMIT)
+                except OSError:
+                    log.debug("suppressed exception")
+                    continue
+                if any(plugin in text for plugin in ANDROID_GRADLE_PLUGINS):
+                    return True
+                if aliases:
+                    for alias in ANDROID_VERSION_CATALOG_ALIAS_REF.findall(text):
+                        if _accessor_path(alias) in aliases:
+                            return True
+            if remaining:
+                try:
+                    for entry in cur.iterdir():
+                        if (entry.is_dir() and not entry.name.startswith(".")
+                                and entry.name not in ANDROID_PROJECT_SKIP_DIRS):
+                            next_level.append(entry)
+                except OSError:
+                    log.debug("suppressed exception")
+                    continue
+        level = next_level
+        remaining -= 1
+    return False
+
+
+def android_toolchain_missing(task: dict, env: dict | None = None, cwd: str = "",
+                              run=None) -> str:
+    """Android 构建任务缺工具链时返回一条诊断，否则返回空串。
+
+    诊断带上预检脚本给出的 component/expected/hint 与 ``code=env_missing``，让任务失败原因
+    与容器入口那条告警同源；其余工程（含普通 JVM Gradle）零副作用，不做任何判定。
+    """
+    env = env if isinstance(env, dict) else {}
+    cwd = cwd or str(task.get("cwd") or "")
+    if not cwd or not is_android_gradle_project(cwd):
+        return ""
+    checker = _android_checker_path()
+    if not checker:
+        log.warning(f"android toolchain preflight skipped: {ANDROID_TOOLCHAIN_CHECKER} "
+                    f"not found (task={task.get('id', '')})")
+        return ""
+    if run is None:
+        def run(argv, timeout):
+            return subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                                  check=False, env={**os.environ, **env})
+    try:
+        proc = run([sys.executable, checker, "--json"], ANDROID_TOOLCHAIN_CHECK_TIMEOUT)
+    except Exception as exc:
+        log.warning(f"android toolchain preflight failed to run (skipped, "
+                    f"task={task.get('id', '')}): {exc}")
+        return ""
+    if int(getattr(proc, "returncode", 1) or 0) == 0:
+        return ""
+    detail = {}
+    try:
+        detail = json.loads(getattr(proc, "stdout", "") or "{}")
+    except Exception:
+        detail = {}
+    component = str(detail.get("component") or "toolchain")
+    expected = str(detail.get("expected") or "")
+    hint = str(detail.get("hint") or (getattr(proc, "stdout", "") or "").strip()[:200])
+    return (
+        f"Android build toolchain unavailable (code=env_missing, component={component}, "
+        f"expected={expected}, exit={getattr(proc, 'returncode', '?')}, task={task.get('id', '')}, "
+        f"agent={task.get('agent_type', '')}): {hint}")
+
+
+def validate_workspace_execution_env(task: dict, env: dict | None = None,
+                                     cwd: str = "") -> None:
     env = env if isinstance(env, dict) else {}
     tid = task.get("id", "")
     agent_type = task.get("agent_type") or ""
@@ -310,6 +637,10 @@ def validate_workspace_execution_env(task: dict, env: dict | None = None) -> Non
         missing.extend(_native_arch_missing(task, env))
     except Exception as _nae:
         log.warning(f"native arch preflight skipped (task={tid}): {_nae}")
+
+    _android_missing = android_toolchain_missing(task, env, cwd=cwd)
+    if _android_missing:
+        missing.append(_android_missing)
 
     if missing:
         log.error(f"Workspace preflight FAILED for task={tid} agent={agent_type}: "
@@ -502,7 +833,7 @@ def pre_push_degrade_corroborated(missing: list, local_rc, output_tail: str) -> 
         if int(local_rc) in PRE_PUSH_EVIDENCE_RC:
             return True
     except (TypeError, ValueError):
-        pass
+        log.debug("suppressed: %s", sys.exc_info()[1])
     tail = (output_tail or "").lower()
     if not tail:
         return False

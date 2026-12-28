@@ -29,6 +29,13 @@ HEARTBEAT_INTERVAL = max(5.0, _env_float("PULL_WORKER_HEARTBEAT_INTERVAL", 15.0)
 REVOKED_EXIT_ROUNDS = 5
 _UPGRADE_COOLDOWN, _UPGRADE_SCRIPT, _REPORT_LOG_TAIL = 600, "/api/runtime/install-pull", 40
 
+
+def _retire_and_stop(message: str, reason: str) -> None:
+    """401 收口：log + 退役 unit，退出原语留给调用循环（心跳直接退出、claim 返回码）。"""
+    log.error(message)
+    retire_unit(reason)
+
+
 def _heartbeat_metrics() -> dict:
     m: dict = {}
     try:
@@ -242,12 +249,20 @@ async def _heartbeat_loop(client: RuntimeClient) -> None:
             await _whoami_once(client)
         except Exception as e:
             if type(e).__name__ == "CredentialRevokedError":
+                if getattr(e, "revoked_deleted", False):
+                    _retire_and_stop(
+                        "[pull] credential revoked-deleted signal (credential "
+                        f"id={getattr(e, 'credential_id', 0)}), exiting immediately",
+                        f"credential revoked-deleted (credential "
+                        f"id={getattr(e, 'credential_id', 0)})")
+                    os._exit(1)
                 revoked += 1
                 log.warning(f"[pull] heartbeat revoked streak={revoked}")
                 if revoked >= REVOKED_EXIT_ROUNDS:
-                    log.error("[pull] machine credential revoked (401 x5), exiting -- "
-                               "the host was removed from the install pool")
-                    retire_unit("machine credential revoked (401 x5)")
+                    _retire_and_stop(
+                        "[pull] machine credential revoked (401 x5), exiting -- "
+                        "the host was removed from the install pool",
+                        "machine credential revoked (401 x5)")
                     os._exit(1)
             else:
                 log.warning(f"[pull] heartbeat error ({type(e).__name__}: {e}); "
@@ -277,12 +292,20 @@ async def _claim_loop(client: RuntimeClient) -> int:
         except Exception as e:
             name = type(e).__name__
             if name == "CredentialRevokedError":
+                if getattr(e, "revoked_deleted", False):
+                    _retire_and_stop(
+                        "[pull] credential revoked-deleted signal (credential "
+                        f"id={getattr(e, 'credential_id', 0)}), exiting immediately",
+                        f"credential revoked-deleted (credential "
+                        f"id={getattr(e, 'credential_id', 0)})")
+                    return 1
                 revoked_streak += 1
                 log.warning(f"[pull] credential revoked streak={revoked_streak}")
                 if revoked_streak >= REVOKED_EXIT_ROUNDS:
-                    log.error("[pull] machine credential revoked (401 x5), exiting -- "
-                              "the host was removed from the install pool")
-                    retire_unit("machine credential revoked (401 x5)")
+                    _retire_and_stop(
+                        "[pull] machine credential revoked (401 x5), exiting -- "
+                        "the host was removed from the install pool",
+                        "machine credential revoked (401 x5)")
                     return 1
             else:
                 poll_fail_streak += 1

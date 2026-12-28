@@ -40,3 +40,27 @@ def test_probe_reports_single_config_mismatch_when_ports_disagree(tmp_path):
     assert r.returncode != 0, r.stdout
     assert "config-mismatch" in r.stdout
     assert r.stdout.count("config-mismatch") <= 2
+    assert r.stdout.count("config-mismatch") <= 2  # 单条结论，不刷屏
+
+def test_probe_routes_a2a_base_sha_resolve_to_worker():
+    """Issue #7649：探针通用循环必须把 base-sha resolve 判到 worker，且不误伤 /api/a2a。
+
+    这条路径由 worker OpenAPI 自动进入探针受检集合；这里用真实四进程模板校验 nginx
+    分流口径，location 缺失或改指 event 时即失败。
+    """
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("route_contract_probe", PROBE)
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+
+    conf = PROBE.parents[2] / "deploy" / "nginx-grape-four-process.conf"
+    rules, upstreams = probe.parse_nginx(str(conf))
+    cases = (
+        ("/api/a2a/base-sha/resolve", 38083),  # worker
+        ("/api/a2a", 38082),                   # event
+        ("/api/a2a/status", 38082),            # event
+    )
+    for path, want in cases:
+        target, why = probe.pick(path, rules, probe.DEFAULT_PORTS, upstreams)
+        assert target == want, (path, target, want, why)

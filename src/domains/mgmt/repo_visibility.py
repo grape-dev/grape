@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from src.kernel.config import log
+from src.kernel.db_lock_metrics import LockAcquireTimeout
 
 
 def _mgmt_cursor():

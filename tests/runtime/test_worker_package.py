@@ -32,6 +32,9 @@ def _clean_pkg_cache(monkeypatch, tmp_path):
 
     monkeypatch.setattr(wp, "WHEELS_DIR", wheels_dir)
     monkeypatch.setattr(wp, "_pip_download_wheels", _fake_download)
+    # 静态 jq 同样不联网：目录隔离到临时目录并关闭补下载（包内无 jq 时安装端回退在线包管理器）
+    monkeypatch.setattr(wp, "JQ_BIN_DIR", os.path.join(str(tmp_path), "jq"))
+    monkeypatch.setenv("GRAPE_JQ_BUNDLE", "0")
     yield
 
 class TestWorkerPackage:

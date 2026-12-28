@@ -107,14 +107,37 @@ function Start-Process {
 }
 function Get-CimInstance {
     param($ClassName, $Filter, $ErrorAction)
-    if ($Filter -like '*python.exe*') {
-        return [pscustomobject]@{
-            ProcessId = 4242
-            ExecutablePath = (Join-Path $env:TEST_DIR '.venv\Scripts\python.exe')
-            CommandLine = 'python.exe -m src.domains.runtime.engine.agent'
+    $startScriptStub = Join-Path $env:TEST_DIR 'start-worker.ps1'
+    $snapshot = @(
+        [pscustomobject]@{
+            Name = 'powershell.exe'
+            ProcessId = 1000
+            ParentProcessId = 0
+            ExecutablePath = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+            CommandLine = ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $startScriptStub)
         }
+        [pscustomobject]@{
+            Name = 'python.exe'
+            ProcessId = 4242
+            ParentProcessId = 1000
+            ExecutablePath = (Join-Path $env:TEST_DIR '.venv\Scripts\python.exe')
+            CommandLine = ('python.exe -m src.domains.runtime.engine.agent --dir "{0}"' -f $env:TEST_DIR)
+        }
+        [pscustomobject]@{
+            Name = 'python.exe'
+            ProcessId = 4343
+            ParentProcessId = 0
+            ExecutablePath = 'C:\Python\python.exe'
+            CommandLine = 'python.exe -m unrelated'
+        }
+    )
+    if ($Filter -like '*python.exe*') {
+        return @($snapshot | Where-Object { $_.Name -eq 'python.exe' })
     }
-    return $null
+    if ($Filter -like '*powershell.exe*') {
+        return @($snapshot | Where-Object { $_.Name -eq 'powershell.exe' })
+    }
+    return $snapshot
 }
 function Stop-Process { param($Id, [switch]$Force, $ErrorAction) }
 function Start-Sleep { param($Seconds) }

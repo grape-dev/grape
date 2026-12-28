@@ -559,26 +559,141 @@ def list_feedback(
         return {"items": [], "total": 0, "error": str(e)}
 
 
+_FEEDBACK_STATUS_SKILL_MARKERS = ("技能自身问题",)
+
+
+def _issue_number_from_link(url: str) -> str:
+    """复用状态同步的统一 Issue URL 解析口径，避免本处正则弱于既有解析。"""
+    from src.api.feedback_status import _issue_number_from_issue_url
+    return _issue_number_from_issue_url(url)
+
+
+def _is_skill_feedback(row: dict, handler_remark: str = "") -> bool:
+    """技能类反馈判定：带技能上下文，或 remark 明示技能自身问题。"""
+    if row.get("skill_id") not in (None, 0, "0", "") or str(row.get("skill_name") or "").strip():
+        return True
+    remarks = f"{row.get('handler_remark') or ''} {handler_remark or ''}"
+    return any(marker in remarks for marker in _FEEDBACK_STATUS_SKILL_MARKERS)
+
+
+def _resolve_feedback_issue_link(row: dict, issue_number="", issue_url="",
+                                 issue_repo_key="") -> tuple:
+    """解析反馈关联 Issue，返回 `(issue_url, issue_number, error_code, message)`。
+
+    显式传入的 `issue_url` 与 `issue_number` 必须同源一致；只给单号时按目标仓
+    （`issue_repo_key` 优先，缺省反馈行 `repo_key`）派生链接。未显式传参时沿用
+    行内已有链接；非官方支路的历史行可由 `repo_key`+`issue_number` 派生。
+    """
+    raw_num = str(issue_number or "").strip().lstrip("#")
+    raw_url = str(issue_url or "").strip()
+    if raw_url:
+        tail = _issue_number_from_link(raw_url)
+        if not tail:
+            return "", "", "ISSUE_LINK_INVALID", "issue_url 不是有效的 Issue 链接"
+        if raw_num and raw_num != tail:
+            return "", "", "ISSUE_LINK_MISMATCH", "issue_number 与 issue_url 指向不一致"
+        return raw_url, (raw_num or tail), "", ""
+    if raw_num:
+        if not raw_num.isdigit() or int(raw_num) <= 0:
+            return "", "", "ISSUE_LINK_INVALID", "issue_number 必须为正整数"
+        target_repo = str(issue_repo_key or row.get("repo_key") or "").strip()
+        computed = _feedback_issue_url(target_repo, raw_num)
+        if not computed:
+            return "", "", "ISSUE_LINK_INVALID", \
+                "无法由目标仓库与 issue_number 派生 issue_url，请显式提供 issue_url"
+        return computed, raw_num, "", ""
+    existing_url = str(row.get("issue_url") or "").strip()
+    existing_num = str(row.get("issue_number") or "").strip()
+    if existing_url:
+        tail = _issue_number_from_link(existing_url)
+        if not tail:
+            return "", "", "ISSUE_LINK_INVALID", "已有 issue_url 不是有效的 Issue 链接"
+        if existing_num and existing_num != tail:
+            return "", "", "ISSUE_LINK_MISMATCH", "已有 issue_url 与 issue_number 指向不一致"
+        return existing_url, (existing_num or tail), "", ""
+    if existing_num:
+        from src.domains.mgmt.public import feedback_routes_to_official
+        if not feedback_routes_to_official(
+                row.get("source"), row.get("skill_scope"), row.get("feedback_kind")):
+            computed = _feedback_issue_url(row.get("repo_key") or "", existing_num)
+            if computed:
+                return computed, existing_num, "", ""
+    return "", "", "", ""
+
+
+def _fetch_feedback_link_row(fid: int):
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "SELECT issue_id, repo_key, issue_number, issue_url, skill_id, skill_name, "
+            "source, skill_scope, feedback_kind, handler_remark "
+            "FROM user_feedback WHERE id=? AND is_deleted=0", (fid,))
+        r = c.fetchone()
+    if not r:
+        return None
+    return {
+        "issue_id": r[0], "repo_key": r[1] or "", "issue_number": r[2] or "",
+        "issue_url": r[3] or "", "skill_id": r[4], "skill_name": r[5] or "",
+        "source": r[6] or "", "skill_scope": r[7] or "", "feedback_kind": r[8] or "",
+        "handler_remark": r[9] or "",
+    }
+
+
+def _body_link_fields(body: dict) -> tuple:
+    return (
+        str(body.get("issue_number") or body.get("issueNumber") or "").strip(),
+        str(body.get("issue_url") or body.get("issueUrl") or "").strip(),
+        str(body.get("issue_repo_key") or body.get("target_repo_key")
+            or body.get("repo_key") or "").strip(),
+    )
+
+
 @router.put('/feedback/{fid}/status', operation_id="feedback_status",
             summary="Update feedback status (admin)", description="Updates feedback status/priority/handler (admin-only).",
             tags=["feedback"])
 @audited
 def update_feedback_status(fid: int, body: dict, user: dict = Depends(require_admin)):
+    """更新反馈状态（仅 admin 管理台调用）。
+
+    handler_name 以 admin JWT 的 username 为权威值（不信任请求体任意值）。
+    Issue #7527：技能类反馈置 resolved 前必须关联真实 Issue（`issue_url` 非空）；
+    请求可带 `issue_number`/`issue_url`/`issue_repo_key` 挂接既有单并回填两列。
+    """
     new_status = body.get("status", "")
     priority = body.get("priority")
     handler_name = user.get("username") or body.get("handler_name", "")
     handler_remark = body.get("handler_remark", "")
     if new_status not in ("open", "in_progress", "resolved", "closed"):
-        return {"error": "无效状态"}
+        return {"success": False, "code": "INVALID_STATUS",
+                "error": "无效状态", "message": "无效状态"}
+    row = _fetch_feedback_link_row(fid)
+    if not row:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "反馈记录不存在"})
+    raw_num, raw_url, raw_repo = _body_link_fields(body or {})
+    explicit_link = bool(raw_num or raw_url)
+    effective_url, effective_num, link_code, link_msg = _resolve_feedback_issue_link(
+        row, raw_num, raw_url, raw_repo)
+    if link_code and (explicit_link or new_status == FEEDBACK_STATUS_RESOLVED):
+        return {"success": False, "code": link_code, "message": link_msg}
+    if link_code:
+        effective_url, effective_num = str(row.get("issue_url") or ""), str(
+            row.get("issue_number") or "")
     if new_status == FEEDBACK_STATUS_RESOLVED:
-        with db_lock:
-            c = db.cursor()
-            c.execute("SELECT issue_id, repo_key, issue_number, issue_url "
-                      "FROM user_feedback WHERE id=? AND is_deleted=0", (fid,))
-            row = c.fetchone()
-        if not row:
-            raise HTTPException(status_code=404, detail={"code": 404, "message": "反馈记录不存在"})
-        _internal = internal_issue_state_by_number(row[1] or "", row[2] or "")
+        if _is_skill_feedback(row, handler_remark) and not effective_url:
+            return {
+                "success": False,
+                "code": "ISSUE_LINK_REQUIRED",
+                "message": "技能类反馈置已解决前必须新建或挂接真实 Issue 并回填 issue_url，"
+                           "不能仅凭 handler_remark 直接 resolved",
+            }
+        # Issue #5216：置 resolved 前校验关联 Issue 真实终态；非终态要求二次确认
+        # Issue #5214：无 issue_id 但带 repo_key+issue_number 的内部关联同样要守——
+        # 内部 Issue 卡状态权威，非终态直接拒绝（success=False / ISSUE_NOT_TERMINAL）。
+        from src.api.feedback_status import _repo_key_from_issue_url
+        target_repo = (raw_repo or _repo_key_from_issue_url(effective_url)
+                       or row.get("repo_key") or "")
+        _internal = internal_issue_state_by_number(
+            target_repo, effective_num or row.get("issue_number") or "")
         if _internal is not None and not issue_is_terminal(*_internal) \
                 and not body.get("confirm"):
             return {
@@ -590,7 +705,9 @@ def update_feedback_status(fid: int, body: dict, user: dict = Depends(require_ad
                 "issue_status": _internal[1],
             }
         stage, issue_status, known = load_issue_state(
-            row[0], row[1] or "", row[2] or "", row[3] or "")
+            None if explicit_link else row.get("issue_id"), target_repo,
+            effective_num or row.get("issue_number") or "",
+            effective_url or row.get("issue_url") or "")
         if known and not issue_is_terminal(stage, issue_status) and not body.get("confirm"):
             raise HTTPException(status_code=409, detail={
                 "code": 409,
@@ -601,6 +718,7 @@ def update_feedback_status(fid: int, body: dict, user: dict = Depends(require_ad
                 "needs_confirmation": True,
             })
     try:
+        from src.domains.mgmt.public import feedback_routes_to_official
         with db_lock:
             c = db.cursor()
             sets = ["status=?", "handler_name=?", "handler_remark=?"]
@@ -611,6 +729,13 @@ def update_feedback_status(fid: int, body: dict, user: dict = Depends(require_ad
             if new_status in ("resolved", "closed"):
                 sets.append("handled_at=?")
                 params.append(datetime.now(timezone.utc).isoformat())
+            store_link = explicit_link or bool(
+                effective_url and not str(row.get("issue_url") or "").strip()
+                and not feedback_routes_to_official(
+                    row.get("source"), row.get("skill_scope"), row.get("feedback_kind")))
+            if explicit_link or store_link:
+                sets.extend(["issue_url=?", "issue_number=?"])
+                params.extend([effective_url, effective_num])
             params.append(fid)
             c.execute(
                 f"UPDATE user_feedback SET {', '.join(sets)} WHERE id=? AND is_deleted=0",
@@ -619,12 +744,97 @@ def update_feedback_status(fid: int, body: dict, user: dict = Depends(require_ad
             if c.rowcount == 0:
                 raise HTTPException(status_code=404, detail={"code": 404, "message": "反馈记录不存在"})
         log.info(f"feedback: updated id={fid} status={new_status} by={handler_name}")
-        return {"success": True, "message": "状态已更新"}
+        return {"success": True, "message": "状态已更新",
+                "issue_url": effective_url, "issue_number": effective_num}
     except HTTPException:
         raise
     except Exception as e:
         log.warning(f"feedback update failed: {e}")
-        return {"error": "更新失败"}
+        return {"success": False, "code": "UPDATE_FAILED",
+                "error": "更新失败", "message": "更新失败"}
+
+
+@router.post('/feedback/link-issue', operation_id="feedback_batch_link_issue",
+             summary="Link feedback rows to one issue (admin)",
+             description="Admin batch-links feedback rows to the same Issue, "
+                         "writing issue_url and issue_number from one source.",
+             tags=["feedback"])
+@audited
+def batch_link_feedback_issue(body: dict, user: dict = Depends(require_admin)):
+    """批量把反馈挂接到同一 Issue（Issue #7527）。
+
+    每条反馈在同一 UPDATE 中写入同源的 `issue_url` 与 `issue_number`，避免批量
+    汇总转单只写单号、不写链接；`issue_url` 尾号必须与 `issue_number` 一致。
+    """
+    raw_ids = body.get("feedback_ids")
+    if raw_ids is None:
+        raw_ids = body.get("fids")
+    if raw_ids is None:
+        raw_ids = body.get("ids")
+    if isinstance(raw_ids, (int, str)):
+        raw_ids = [raw_ids]
+    ids = []
+    for raw in raw_ids or []:
+        try:
+            fid = int(raw)
+        except (TypeError, ValueError):
+            return {"success": False, "code": "INVALID_FEEDBACK_IDS", "message": "feedback_ids 必须为整数数组"}
+        if fid not in ids:
+            ids.append(fid)
+    if not ids:
+        return {"success": False, "code": "INVALID_FEEDBACK_IDS", "message": "缺少 feedback_ids"}
+    raw_num, raw_url, raw_repo = _body_link_fields(body or {})
+    if not (raw_num or raw_url):
+        return {"success": False, "code": "ISSUE_LINK_REQUIRED",
+                "message": "批量挂接必须提供 issue_url，或 issue_number 与目标仓库 issue_repo_key"}
+    plan, conflicts = [], []
+    for fid in ids:
+        row = _fetch_feedback_link_row(fid)
+        if not row:
+            raise HTTPException(status_code=404, detail={
+                "code": 404, "message": f"反馈记录不存在: {fid}"})
+        url, num, code, msg = _resolve_feedback_issue_link(row, raw_num, raw_url, raw_repo)
+        if code:
+            return {"success": False, "code": code, "message": msg}
+        old_url = str(row.get("issue_url") or "").strip()
+        old_num = str(row.get("issue_number") or "").strip()
+        if (old_url and old_url != url) or (old_num and old_num != num):
+            conflicts.append(fid)
+        plan.append((url, num, fid))
+    if conflicts:
+        return {"success": False, "code": "ISSUE_LINK_CONFLICT",
+                "message": "部分反馈已关联不同的 Issue，拒绝批量覆写",
+                "conflicts": conflicts}
+    try:
+        updated = 0
+        with db_lock:
+            c = db.cursor()
+            try:
+                for url, num, fid in plan:
+                    c.execute(
+                        "UPDATE user_feedback SET issue_url=?, issue_number=? "
+                        "WHERE id=? AND is_deleted=0", (url, num, fid))
+                    updated += int(c.rowcount or 0)
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
+        log.info(f"feedback: batch linked ids={ids} issue={plan[0][1]} -> {plan[0][0]} "
+                 f"by={user.get('username')}")
+        return {
+            "success": True,
+            "updated": updated,
+            "issue_number": plan[0][1],
+            "issue_url": plan[0][0],
+            "items": [{"id": fid, "issue_number": num, "issue_url": url}
+                      for url, num, fid in plan],
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        log.warning(f"feedback batch link failed: {e}")
+        return {"success": False, "code": "LINK_FAILED",
+                "error": "挂接失败", "message": "挂接失败"}
 
 
 @router.delete('/feedback/{fid}', operation_id="feedback_delete",

@@ -86,7 +86,11 @@ def scan_diff(base: str) -> list:
 
     try:
         out = subprocess.run(
-            ["git", "diff", "-U0", base, "--", "."],
+            ["git", "diff", "-U0", base, "HEAD", "--", "."],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        changed = subprocess.run(
+            ["git", "diff", "--name-only", base, "HEAD", "--", "."],
             capture_output=True, text=True, check=True,
         ).stdout
     except Exception as e:
@@ -95,6 +99,7 @@ def scan_diff(base: str) -> list:
     hits = []
     cur_file = ""
     new_ln = 0
+    added = 0
     for line in out.splitlines():
         if line.startswith("+++ b/"):
             cur_file = line[6:]
@@ -106,6 +111,7 @@ def scan_diff(base: str) -> list:
                 new_ln = 0
             continue
         if line.startswith("+") and not line.startswith("+++"):
+            added += 1
             if _exempt(cur_file):
                 new_ln += 1
                 continue
@@ -119,19 +125,27 @@ def scan_diff(base: str) -> list:
             continue
         else:
             new_ln += 1
-    return hits
+    return hits, {"files": len([p for p in changed.splitlines() if p.strip()]), "added": added}
 
 
 def main() -> int:
     args = sys.argv[1:]
     if args and args[0] == "--diff":
-        base = args[1] if len(args) > 1 else "HEAD~1"
+        if len(args) < 2 or not args[1].strip():
+            print(
+                "--diff 需要 base 引用（如 PR 的 base sha），缺参不扫描会让门禁空转：\n"
+                "  python3 scripts/check-doc-redaction.py --diff <base-sha>",
+                file=sys.stderr,
+            )
+            return 2
+        base = args[1].strip()
         try:
-            hits = scan_diff(base)
+            hits, stats = scan_diff(base)
         except Exception:
             print("docs-redaction: FAILED (cannot compute diff; check base ref / shallow clone)",
                   file=sys.stderr)
             return 2
+        print(f"docs-redaction: 扫描范围 diff {base}..HEAD 扫 {stats['files']} 个文件 / {stats['added']} 行新增")
     elif args and args[0] == "--files":
         files = args[1:]
         if not files:

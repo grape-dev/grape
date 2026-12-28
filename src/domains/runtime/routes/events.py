@@ -2,9 +2,12 @@ from src.kernel.audit.decorators import audited
 import asyncio
 import json
 import os
+import re
+import threading
 from typing import Annotated
 from fastapi import APIRouter, HTTPException, Depends, Query, Request
 from pydantic import BaseModel
+from src.kernel.log_dedupe import WindowDeduper
 from src.api.deps import get_current_user_or_api_key, require_no_session_token, require_org_member
 from src.kernel.config import log
 from src.kernel.runtime_swallow_metrics import record_swallowed as _record_swallowed
@@ -648,6 +651,129 @@ class EventEngineAttribution:
         return state
 
 
+_AUTOPILOT_EXECUTION_PAYLOAD_KEYS = (
+    "id", "task_id", "status", "retry_count", "error", "error_code",
+    "started_at", "completed_at", "created_at", "agent_type", "agent_task_id",
+)
+
+
+def _load_autopilot_execution_detail(seq: int = 0, agent_task_id: str = "") -> dict | None:
+    """autopilot 合成 seq 的域路由详情（Issue #7546）。
+
+    autopilot 任务的 ``agent_tasks.event_seq`` 落在 ``AUTOPILOT_EVENT_SEQ_BASE``
+    高位域，只记 ``autopilot_executions``、不写 events 表，events detail 直查
+    live 表恒无行。本函数按 ``seq - BASE = execution.id`` 或任务关联
+    ``agent_task_id`` 回读执行记录，合成与 live detail 同形的只读视图，供
+    ``--seq`` / ``--task_id`` 两条审计路径定位；不写入、不改写历史 seq。
+    """
+    from src.kernel.issue_ident import AUTOPILOT_EVENT_SEQ_BASE, event_seq_domain
+
+    seq_int = int(seq or 0)
+    exec_id = (seq_int - AUTOPILOT_EVENT_SEQ_BASE
+               if seq_int and event_seq_domain(seq_int) == "autopilot" else 0)
+    _atid = str(agent_task_id or "").strip()
+    if exec_id <= 0 and not _atid:
+        return None
+
+    execution: dict = {}
+    linked_task: dict = {}
+    from src.kernel.session_manager import db_lock
+    with db_lock:
+        c = _rt_db.cursor()
+        try:
+            c.execute("SELECT * FROM autopilot_executions LIMIT 0")
+            cols = [str(d[0]) for d in (c.description or [])]
+            if not cols:
+                return None
+            if exec_id > 0:
+                c.execute("SELECT * FROM autopilot_executions WHERE id=? LIMIT 1",
+                          (exec_id,))
+            else:
+                c.execute("SELECT * FROM autopilot_executions WHERE agent_task_id=? "
+                          "ORDER BY id DESC LIMIT 1", (_atid,))
+            row = c.fetchone()
+            if not row:
+                return None
+            execution = dict(zip(cols, tuple(row)))
+            _linked_id = str(execution.get("agent_task_id") or _atid or "").strip()
+            if _linked_id:
+                try:
+                    _t = c.execute(
+                        "SELECT issue_id, repo_key FROM agent_tasks WHERE id=?",
+                        (_linked_id,)).fetchone()
+                    if _t:
+                        linked_task = {"issue_id": _t[0] or "", "repo_key": _t[1] or ""}
+                except Exception as _te:  # noqa: BLE001 - 任务回链缺失不阻断执行记录回读
+                    log.debug(f"autopilot detail linked task lookup failed id={_linked_id}: {_te}")
+        except Exception as _e:  # noqa: BLE001 - 域路由失败按未找到降级，不改变 404 语义
+            log.debug(f"autopilot detail execution lookup failed seq={seq_int} "
+                      f"task={_atid}: {_e}")
+            return None
+
+    autopilot_task_id = int(execution.get("task_id") or 0)
+    repo_key = linked_task.get("repo_key") or ""
+    task_name = ""
+    try:
+        from src.domains.mgmt.public import autopilot_task_brief_any
+        brief = autopilot_task_brief_any(autopilot_task_id) if autopilot_task_id else None
+        if brief:
+            repo_key = repo_key or (brief[0] or "")
+            task_name = brief[1] or ""
+    except Exception as _te:  # noqa: BLE001 - 任务简报缺失只影响标题，不阻断域路由
+        log.debug(f"autopilot detail task brief failed id={autopilot_task_id}: {_te}")
+
+    _status = str(execution.get("status") or "")
+    _result_text = execution.get("result") or ""
+    _error_text = execution.get("error") or ""
+    _resolved_seq = (seq_int if seq_int
+                     else AUTOPILOT_EVENT_SEQ_BASE + int(execution.get("id") or 0))
+    return {
+        "seq": _resolved_seq,
+        "seq_scope": "autopilot",
+        "seq_domain": "autopilot",
+        "repo_key": repo_key,
+        "issue_id": linked_task.get("issue_id") or "",
+        "event_type": "autopilot_event",
+        "source": "autopilot",
+        "agent_type": execution.get("agent_type") or "",
+        "title": task_name or "autopilot",
+        "actor": "",
+        "summary": _result_text or _error_text,
+        "payload": {"autopilot_execution": {
+            k: execution.get(k) for k in _AUTOPILOT_EXECUTION_PAYLOAD_KEYS if k in execution
+        }},
+        "status": _status,
+        "created_at": normalize_event_time(execution.get("created_at") or ""),
+        "runtime": "",
+        "skill": "",
+        "exit_code": None,
+        "duration": None,
+        "agent_logs": [],
+        "agent_logs_truncated": False,
+        "started_at": normalize_event_time(execution.get("started_at") or ""),
+        "completed_at": normalize_event_time(execution.get("completed_at") or ""),
+        "result": _result_text,
+        "error": _error_text,
+        "scene_id": "",
+        "task_id": execution.get("agent_task_id") or _atid,
+        "autopilot": {
+            "execution_id": execution.get("id"),
+            "task_id": autopilot_task_id,
+            "name": task_name,
+            "retry_count": execution.get("retry_count"),
+            "error_code": execution.get("error_code") or "",
+        },
+        "failure_info": None,
+        "completion_reason": "",
+        "prev_seq": 0,
+        "next_seq": 0,
+        "prev_agent": "",
+        "next_agent": "",
+        "nav_scope": "autopilot",
+        "nav_issue_id": "",
+    }
+
+
 @router.get("/detail/{seq}", operation_id="events_detail", summary="Event detail (result/log)", description="Event detail with payload/agent_logs/result for a seq.")
 def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key),
                      task_id: str = ""):
@@ -664,7 +790,22 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
         row = c.fetchone()
         _col_names = [d[0] for d in (c.description or [])]
 
-    from src.api.deps import guard_repo_read
+    from src.api.deps import check_repo_access, guard_repo_read
+    from src.kernel.issue_ident import event_seq_domain
+
+    # Issue #7546：autopilot 合成 seq 不落 live events 表，按其高位域路由到
+    # autopilot_executions 回读执行记录；命中即返回同形只读详情，不裸 404。
+    if not row and event_seq_domain(seq) == "autopilot":
+        _ap_detail = _load_autopilot_execution_detail(seq=seq)
+        if _ap_detail:
+            check_repo_access(user, _ap_detail.get("repo_key") or "")
+            return _ap_detail
+
+    # Issue #6617：任务行可能保留了非 live 域的 event_seq（历史脏数据），按该 seq
+    # 定位恒 404。请求带 task_id 时按其实际 event_seq 反查 live 事件，闭合审计链；
+    # 仍查不到则在 404 里回带 task_id_fallback 结构化提示，不静默丢失定位线索。
+    # 回退数据与成功分支同口径：写入 detail 前先按任务所属仓库校验访问权，未授权
+    # 随 403 收口，不把 repo_key/resolved_seq 暴露给无权用户。
     _task_id_fallback = None
     if not row and task_id:
         _task_id_fallback = {"requested_seq": seq, "task_id": task_id,
@@ -680,14 +821,31 @@ def get_event_detail(seq: int, user: dict = Depends(get_current_user_or_api_key)
                         _enforce_repo_session_read_scope(user, [_fb_repo])
                         guard_repo_read(user, "repo.pipeline.read", _fb_repo)
                     _task_id_fallback.update({"repo_key": _fb_repo, "resolved_seq": _fb_seq})
+                    _fb_domain = event_seq_domain(_fb_seq)
                     if _fb_seq > 0:
                         c.execute(f"SELECT {_select_cols} FROM events WHERE seq=?", (_fb_seq,))
                         row = c.fetchone()
                         _col_names = [d[0] for d in (c.description or [])]
                         _task_id_fallback["status"] = (
                             "resolved" if row else "event_not_found")
+                        _task_id_fallback["event_seq_domain"] = _fb_domain
                     else:
                         _task_id_fallback["status"] = "task_event_seq_missing"
+                    if not row and (_fb_domain == "autopilot" or _fb_seq <= 0):
+                        # Issue #7546：任务行的 seq 属 autopilot 高位域（或已缺 seq）时，
+                        # 按 seq 域路由/agent_task_id 回链读执行记录，而不是二次查 live 表。
+                        _ap_detail = _load_autopilot_execution_detail(
+                            seq=_fb_seq if _fb_domain == "autopilot" else 0,
+                            agent_task_id=task_id if _fb_seq <= 0 else "")
+                        if _ap_detail:
+                            _task_id_fallback["status"] = "resolved"
+                            _task_id_fallback["event_seq_domain"] = "autopilot"
+                            _task_id_fallback["resolved_seq"] = _ap_detail.get("seq") or _fb_seq
+                            _ap_detail["task_id_fallback"] = _task_id_fallback
+                            check_repo_access(user, _ap_detail.get("repo_key") or _fb_repo)
+                            return _ap_detail
+                        if _fb_domain == "autopilot":
+                            _task_id_fallback["event_seq_domain"] = "autopilot"
         except HTTPException:
             raise
         except Exception as _fb_e:
@@ -1420,6 +1578,95 @@ def _redispatch_audit_fields(detail) -> dict:
     return fields
 
 
+REDISPATCH_409_METRIC = "grape_redispatch_409_total"
+REDISPATCH_409_FALLBACK_ERROR_CODE = "UNCLASSIFIED"
+REDISPATCH_409_STORM_WINDOW_SECONDS = 60.0
+REDISPATCH_409_STORM_THRESHOLD = 3
+REDISPATCH_409_DEDUPER_MAX_KEYS = 1024
+_REDISPATCH_409_CODE_RE = re.compile(r"^[A-Z0-9_]{1,64}$")
+
+
+def _ensure_redispatch_409_counter():
+    try:
+        from src.domains.insight import public as _obs_public
+        registry = _obs_public.prometheus_registry()
+    except Exception as e:
+        log.warning(f"redispatch 409 counter unavailable: "
+                    f"{type(e).__name__}: {e}")
+        return None
+    existing = getattr(registry, "_names_to_collectors", {}).get(
+        REDISPATCH_409_METRIC)
+    if existing is not None:
+        return existing
+    try:
+        from prometheus_client import Counter as _Redispatch409Counter
+        return _Redispatch409Counter(
+            REDISPATCH_409_METRIC,
+            "Redispatch 409 failures by normalized error_code "
+            "(seq is never a label; per-seq storms are folded into a WARNING window).",
+            ["error_code"], registry=registry)
+    except Exception as _metric_e:
+        log.warning(f"redispatch 409 counter unavailable: "
+                    f"{type(_metric_e).__name__}: {_metric_e}")
+        return None
+
+
+redispatch_409_total = _ensure_redispatch_409_counter()
+_redispatch_409_deduper = WindowDeduper(
+    window_seconds=REDISPATCH_409_STORM_WINDOW_SECONDS,
+    max_keys=REDISPATCH_409_DEDUPER_MAX_KEYS)
+_redispatch_409_lock = threading.Lock()
+_redispatch_409_warned_windows: dict[str, float] = {}
+
+
+def _redispatch_409_error_code(detail) -> str:
+    if isinstance(detail, dict):
+        raw = detail.get("error_code")
+        if isinstance(raw, str):
+            code = raw.strip().upper()
+            if _REDISPATCH_409_CODE_RE.match(code):
+                return code
+    return REDISPATCH_409_FALLBACK_ERROR_CODE
+
+
+def _redispatch_409_inc(error_code: str) -> None:
+    global redispatch_409_total
+    try:
+        counter = redispatch_409_total
+        if counter is None:
+            counter = redispatch_409_total = _ensure_redispatch_409_counter()
+        if counter is None:
+            return
+        counter.labels(error_code=error_code).inc()
+    except Exception:
+        pass
+
+
+def _redispatch_409_note_storm(seq: int, error_code: str) -> None:
+    key = str(seq)
+    with _redispatch_409_lock:
+        decision = _redispatch_409_deduper.note(key)
+        count = 1 if decision.emit_full else decision.folded + 1
+        if count < REDISPATCH_409_STORM_THRESHOLD:
+            return
+        if _redispatch_409_warned_windows.get(key) == decision.window_start:
+            return
+        _redispatch_409_warned_windows[key] = decision.window_start
+        if len(_redispatch_409_warned_windows) > REDISPATCH_409_DEDUPER_MAX_KEYS:
+            active = set(_redispatch_409_deduper.active_keys())
+            for stale in [k for k in _redispatch_409_warned_windows if k not in active]:
+                _redispatch_409_warned_windows.pop(stale, None)
+    log.warning(f"[redispatch] 409-storm seq={seq} error_code={error_code} "
+                f"count={count} window={int(REDISPATCH_409_STORM_WINDOW_SECONDS)}s "
+                f"threshold={REDISPATCH_409_STORM_THRESHOLD}")
+
+
+def _record_redispatch_409(seq: int, detail) -> None:
+    error_code = _redispatch_409_error_code(detail)
+    _redispatch_409_inc(error_code)
+    _redispatch_409_note_storm(seq, error_code)
+
+
 PIPELINE_EVENT_EMIT_FAIL_METRIC = "grape_pipeline_event_emit_fail_total"
 
 PIPELINE_EVENT_EMIT_FAIL_REASONS = ("no_running_loop", "emit_error")
@@ -1647,17 +1894,27 @@ def _guard_trace_target(seq: int) -> None:
 def redispatch_event(seq: int, local_only: bool = False, refresh_binding: bool = True,
                      body: RedispatchBody | None = None,
                      user: dict = Depends(require_no_session_token)):
-    _guard_trace_target(seq)
-    return _run_redispatch(
-        seq, local_only=local_only, user=user, skip_debounce=False,
-        clear_self_loop=bool(getattr(body, "clear_self_loop", False)),
-        reason=str(getattr(body, "reason", "") or ""),
-        refresh_binding=refresh_binding)
+    try:
+        _guard_trace_target(seq)
+        return _run_redispatch(
+            seq, local_only=local_only, user=user, skip_debounce=False,
+            clear_self_loop=bool(getattr(body, "clear_self_loop", False)),
+            reason=str(getattr(body, "reason", "") or ""),
+            refresh_binding=refresh_binding)
+    except HTTPException as _he:
+        if _he.status_code == 409:
+            _record_redispatch_409(seq, _he.detail)
+        raise
 
 
 def redispatch_event_internal(seq: int, user: dict, refresh_binding: bool = True):
-    return _run_redispatch(seq, local_only=False, user=user, skip_debounce=True,
-                           refresh_binding=refresh_binding)
+    try:
+        return _run_redispatch(seq, local_only=False, user=user, skip_debounce=True,
+                               refresh_binding=refresh_binding)
+    except HTTPException as _he:
+        if _he.status_code == 409:
+            _record_redispatch_409(seq, _he.detail)
+        raise
 
 
 def _redispatch_audit_repo_key(seq: int) -> str:
@@ -2222,11 +2479,12 @@ async def a2a_redo_event(seq: int, body: A2ARedoBody, user: dict = Depends(requi
     except ValueError:
         pass
 
+    from src.kernel.repo_key import account_from_repo_key, from_repo_key
     repo_key = evt.get("repo_key", "") or ""
-    repository = repo_key.split(":", 1)[1] if ":" in repo_key else repo_key
+    repository = from_repo_key(repo_key)
     actor = evt.get("actor") or ""
     if not actor:
-        actor = repository.split("/", 1)[0]
+        actor = account_from_repo_key(repo_key) or repository
     _redo_user = dict(user or {})
     _redo_user["auth_type"] = "jwt"
     from src.domains.runtime.routes.webhook import a2a_endpoint, A2AHandoffBody
@@ -3240,7 +3498,6 @@ def list_events(owner: str, repo: str,
     _cand = set(repo_key_candidates_ci(f"{owner}/{repo}"))
 
     _enforce_repo_session_read_scope(user, _cand)
-
     from src.api.deps import guard_repo_read
     guard_repo_read(user, "repo.pipeline.read", repo_key)
 

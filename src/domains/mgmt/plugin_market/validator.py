@@ -6,16 +6,35 @@ import json
 import os
 import re
 import socket
-import ssl
 import subprocess
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
 from src.domains.mgmt.plugin_market.schema import load_plugin_schema
+from src.kernel.endpoint_guard import PinnedHTTPSConnection, default_ssl_context
 
 CHECK_SCHEMA = "schema"
 SEVERITY_ERROR = "error"
 SEVERITY_WARNING = "warning"
+PLUGIN_VALIDATOR_UNAVAILABLE = "PLUGIN_VALIDATOR_UNAVAILABLE"
+
+
+class SchemaDependencyUnavailable(RuntimeError):
+
+    error_code = PLUGIN_VALIDATOR_UNAVAILABLE
+
+    def __init__(self, package: str, reason: str):
+        self.package = package
+        self.reason = reason
+        super().__init__(f"插件校验依赖缺失: {package}（{reason}）")
+
+    def as_detail(self) -> dict:
+        return {
+            "error_code": self.error_code,
+            "missing_package": self.package,
+            "message": f"插件校验依赖缺失，暂时无法完成校验：{self.package}",
+            "hint": f"在 mgmt 运行时环境安装 {self.package} 后重试",
+        }
 
 
 @dataclass
@@ -76,7 +95,10 @@ def _hint_for(message: str) -> str:
 def _raw_schema_errors(manifest: dict) -> list[ValidationError]:
     import re
 
-    from jsonschema import Draft202012Validator
+    try:
+        from jsonschema import Draft202012Validator
+    except ImportError as exc:
+        raise SchemaDependencyUnavailable("jsonschema", f"{type(exc).__name__}: {exc}") from exc
 
     schema = load_plugin_schema()
     validator = Draft202012Validator(schema)
@@ -475,21 +497,6 @@ def probe_mcp_stdio(command: str, args: list | None = None, cwd: str | None = No
         hint="确认 MCP server 能启动并响应 tools/list（连接失败/无响应/非 JSON-RPC 输出视为命令无效）")
 
 
-class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-
-    def __init__(self, pinned_ip: str, hostname: str, **kwargs):
-        super().__init__(pinned_ip, **kwargs)
-        self._pinned_ip = pinned_ip
-        self._pinned_hostname = hostname
-
-    def connect(self):
-        sock = socket.create_connection((self._pinned_ip, self.port), timeout=self.timeout)
-        self.sock = self._context.wrap_socket(sock, server_hostname=self._pinned_hostname)
-
-
-PinnedHTTPSConnection = _PinnedHTTPSConnection
-
-
 @dataclass
 class RemoteTarget:
 
@@ -555,26 +562,16 @@ def _resolve_probe_target(url: str, allow_private: bool) -> RemoteTarget | Probe
         return ProbeResult(PROBE_INVALID, reason=e.error.reason, hint=e.error.hint)
 
 
-_SSL_CTX_CACHE = None
-
-
-def _probe_ssl_context():
-    global _SSL_CTX_CACHE
-    if _SSL_CTX_CACHE is None:
-        _SSL_CTX_CACHE = ssl.create_default_context()
-    return _SSL_CTX_CACHE
-
-
-probe_ssl_context = _probe_ssl_context
+probe_ssl_context = default_ssl_context
 
 
 def _probe_request_once(target: _ProbeTarget, method: str,
                         timeout: float) -> tuple[int | None, str]:
     try:
         if target.scheme == "https":
-            conn = _PinnedHTTPSConnection(
+            conn = PinnedHTTPSConnection(
                 target.pinned_ip, target.host, port=target.port, timeout=timeout,
-                context=_probe_ssl_context())
+                context=probe_ssl_context())
         else:
             conn = http.client.HTTPConnection(target.pinned_ip, port=target.port, timeout=timeout)
         try:

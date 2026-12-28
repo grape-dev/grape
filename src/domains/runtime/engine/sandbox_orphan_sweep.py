@@ -149,6 +149,15 @@ def _collect_rows(cursor_factory, max_rows: int, now_iso: str,
         "AND last_refresh_at >= ? "
         "ORDER BY last_refresh_at DESC LIMIT " + str(int(max_rows)),
         _ACTIONABLE_TERMINAL_STATES + (_cutoff_iso(now_iso, lookback_s),)))
+    raw.extend(_fetch_rows(
+        cursor_factory,
+        "SELECT id, sandbox_id, task_id, state, last_refresh_at, provider_id, created_at "
+        "FROM grape_t_cloud_sandboxes "
+        "WHERE task_id IS NOT NULL AND task_id <> '' "
+        f"AND state IN ({_placeholders(len(KILL_RETRY_SANDBOX_STATES))}) "
+        "AND last_refresh_at < ? "
+        "ORDER BY last_refresh_at ASC LIMIT " + str(int(max_rows)),
+        tuple(sorted(KILL_RETRY_SANDBOX_STATES)) + (_cutoff_iso(now_iso, lookback_s),)))
     seen: set = set()
     out: list[dict] = []
     for r in raw:

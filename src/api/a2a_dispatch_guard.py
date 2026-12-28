@@ -393,7 +393,32 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
                              exclude_seq: int = 0, entity_type: str = "",
                              skill: str = "",
                              allow_round_supersede: bool = True):
-    from src.kernel.session_manager import db_lock
+    """原子「门禁复查 + 事件落库」（Issue #1770 审查 P4）。
+
+    在同一 ``db_lock``（RLock）内先复查时间窗/活跃重复，再调用 ``append_event``
+    落库，消除「门禁查询」与「事件插入」分属不同锁段导致的并发同键双落库。
+    ``exclude_seq`` 透传到三次复查，确保手动补发（a2a-redo）在原子阶段仍能
+    排除源事件自身（Issue #1962）。
+    返回 ``(kind, value)``：
+
+    - ``("ok", seq)``：已落库；
+    - ``("duplicate_key", {...})``：时间窗内已有 completed 或同上下文活跃事件；
+    - ``("active_dispatch", {...})``：短窗内已有不同上下文的活跃事件；
+    - ``("duplicate_fingerprint", {...})``：Issue #4909 同 payload fingerprint
+      在窗口内已派发（含并发同键只有一路落库）；
+    - ``("cross_channel_active", {...})``：Issue #5119 同 Issue 同阶段已有
+      issue_updated/a2a 在跑事件持有阶段守卫，复用已有执行、不新建事件。
+      Issue #6892：目标为 issue 节点且同单任意场景存在在途 issue 节点时同样命中
+      该 kind（holding 由 ``event_skipped`` 的 ``issue_node_inflight_mutex`` 留痕）。
+      Issue #7613：本单存在目标场景等于当前派发场景的 ``cross_scene_handoff``
+      记录时，旧场景同阶段非终态事件先在同事务内收口为 ``superseded`` 再正常
+      落库接管；只有非移交冲突才保持上述拒绝语义。
+
+    Issue #4909：``fingerprint`` 非空时在落库前做台账原子占位
+    （``UNIQUE(repo_key, fingerprint)``），成功后绑定本次事件 seq；落库失败释放
+    占位，避免空占位在窗口内阻塞后续派发。
+    """
+    from src.kernel.session_manager import db, db_lock
     from src.domains.runtime.event_store import append_event
     with db_lock:
         from src.domains.runtime.event_store import prepare_a2a_round_dedup
@@ -452,162 +477,241 @@ def append_guarded_a2a_event(repo_key: str, issue_number, target_agent: str,
                 window_seconds, exclude_seq=exclude_seq)
             if _active:
                 return "active_dispatch", _active
+            # 并发复查：同上下文活跃事件已存在 → 按重复处理，禁止第二次落库。
             _same = find_active_duplicate(
                 repo_key, issue_number, target_agent, scene_id, context_key,
                 window_seconds, include_same_context=True, exclude_seq=exclude_seq)
             if _same:
                 return "duplicate_key", _same
+
+            _target_scene = str(scene_id or "").strip()
+            _takeover = False
+            _takeover_holder_seq = 0
+            # Issue #6892：Issue 粒度在途互斥。目标为 issue 节点时，同单任意场景已有
+            # 在途 issue 节点（running/dispatched/queued）即拒绝并结构化留痕；不占阶段
+            # 守卫、不落事件，待旧节点终态后正常重派。返回 cross_channel_active 形态，
+            # 复用既有 409 + existing_seq + queue 语义。
+            # 本查询是审计/补漏：真正的原子互斥由随后的 claim_stage_guard（同单同阶段
+            # 唯一约束）承担；此查询失败时 find_inflight_issue_node 返回 {} 放行，不误杀。
             if str(target_agent or "").strip().lower() == _ISSUE_NODE_AGENT:
                 from src.domains.runtime.event_store import (
                     find_inflight_issue_node, make_stage_guard_holder)
                 _inflight_issue = find_inflight_issue_node(
                     repo_key, f"#{issue_number}", exclude_seq=exclude_seq) or {}
                 if _inflight_issue:
-                    _holder = make_stage_guard_holder(
-                        repo_key, f"#{issue_number}", _ISSUE_NODE_AGENT,
-                        seq=_inflight_issue.get("seq") or 0,
-                        created_at=_inflight_issue.get("created_at", ""),
-                        event_type=_inflight_issue.get("event_type", ""),
-                        status=_inflight_issue.get("status", ""))
-                    if str(_inflight_issue.get("event_type") or "") != "issue_updated":
-                        _holder["mutex_reason"] = ISSUE_NODE_INFLIGHT_REASON
-                    record_skip(
-                        repo_key, issue_number, _ISSUE_NODE_AGENT,
-                        ISSUE_NODE_INFLIGHT_REASON,
-                        detail=(f"target={target_agent} "
-                                f"held_by_seq={_holder['seq']} "
-                                f"status={_holder['status']} "
-                                f"event_type={_holder['event_type']} "
-                                f"scene={_inflight_issue.get('scene_id', '')}"))
-                    return "cross_channel_active", _holder
-            if str(target_agent or "").strip().lower() == _CODING_AGENT:
-                _holder = _inflight_coding_holder(
-                    repo_key, issue_number,
-                    _find_inflight_coding_node(repo_key, issue_number, exclude_seq))
-                if _holder:
-                    record_skip(
-                        repo_key, issue_number, _CODING_AGENT,
-                        CODING_NODE_INFLIGHT_REASON,
-                        detail=(f"target={target_agent} "
-                                f"held_by_seq={_holder.get('seq', 0)} "
-                                f"task_id={_holder.get('inflight_task_id', '')} "
-                                f"branch={_holder.get('inflight_branch', '')} "
-                                f"status={_holder.get('status', '')} "
-                                f"event_type={_holder.get('event_type', '')}"))
-                    return "cross_channel_active", _holder
-        _issue_ref = f"#{issue_number}" if issue_number else "#0"
-        _guard_claimed = False
-        if target_agent and not _supersede_seqs:
-            from src.domains.runtime.event_store import claim_stage_guard
-            _guard_ok, _guard_holder = claim_stage_guard(
-                repo_key, _issue_ref, target_agent)
-            if not _guard_ok:
-                return "cross_channel_active", _guard_holder
-            _guard_claimed = True
-        _fp_kind, _fp_info = "claimed", 0
-        if fingerprint and not _supersede_seqs:
-            from src.api.a2a_dispatch_idempotency import (
-                A2A_ACTIVE_FINGERPRINT_STATUSES,
-                claim_dispatch_fingerprint,
-            )
-            _fp_kind, _fp_info = claim_dispatch_fingerprint(
-                repo_key, issue_number, target_agent, fingerprint,
-                hit_statuses=A2A_ACTIVE_FINGERPRINT_STATUSES)
-            if _fp_kind == "duplicate":
-                if _guard_claimed:
-                    from src.domains.runtime.event_store import release_event_guard
-                    release_event_guard(repo_key, _issue_ref, target_agent, 0)
-                return "duplicate_fingerprint", _fp_info
-        _dk_kind = "no_key"
-        _dk_ident = {"pr_number": "", "head_sha": ""}
-        if dispatch_key:
-            from src.domains.runtime.a2a_event_dispatch_dedupe import (
-                a2a_dispatch_identity, claim_a2a_event_dispatch)
-            _dk_ident = a2a_dispatch_identity(payload if isinstance(payload, dict) else {})
-            _dk_kind, _dk_info = claim_a2a_event_dispatch(
-                repo_key, dispatch_key,
-                pr_number=_dk_ident["pr_number"],
-                head_sha=_dk_ident["head_sha"],
-                agent=target_agent)
-            if _dk_kind == "duplicate":
+                    _inflight_scene = str(_inflight_issue.get("scene_id") or "").strip()
+                    _handoff_rec = {}
+                    if _target_scene and _inflight_scene != _target_scene:
+                        from src.domains.runtime.event_store import (
+                            find_cross_scene_handoff_for_scene)
+                        _handoff_rec = find_cross_scene_handoff_for_scene(
+                            repo_key, f"#{issue_number}", _target_scene,
+                            holder_seq=int(_inflight_issue.get("seq") or 0))
+                    if _handoff_rec:
+                        _takeover = True
+                        _takeover_holder_seq = int(_inflight_issue.get("seq") or 0)
+                    else:
+                        _holder = make_stage_guard_holder(
+                            repo_key, f"#{issue_number}", _ISSUE_NODE_AGENT,
+                            seq=_inflight_issue.get("seq") or 0,
+                            created_at=_inflight_issue.get("created_at", ""),
+                            event_type=_inflight_issue.get("event_type", ""),
+                            status=_inflight_issue.get("status", ""))
+                        # Issue #6892：标记互斥来源，调用方据此对 Issue 级在途互斥拒绝排队
+                        # （排队会再落一个在途 issue 节点）。issue_updated 持有阶段守卫属
+                        # #5119 跨通道等待，保留其排队语义，不标记为不可排队。
+                        if str(_inflight_issue.get("event_type") or "") != "issue_updated":
+                            _holder["mutex_reason"] = ISSUE_NODE_INFLIGHT_REASON
+                        record_skip(
+                            repo_key, issue_number, _ISSUE_NODE_AGENT,
+                            ISSUE_NODE_INFLIGHT_REASON,
+                            detail=(f"target={target_agent} "
+                                    f"held_by_seq={_holder['seq']} "
+                                    f"status={_holder['status']} "
+                                    f"event_type={_holder['event_type']} "
+                                    f"scene={_inflight_issue.get('scene_id', '')}"))
+                        return "cross_channel_active", _holder
+            # Issue #5119：跨通道阶段在跑互斥。issue_updated 落库侧已抢占同一张
+            # event_active_guard；a2a 通道此前无条件豁免，导致双通道可各起一个
+            # runtime。这里与 issue_updated 共用 claim_stage_guard：抢不到即复用已有
+            # 执行（返回 cross_channel_active + holder），不再新建事件/任务。
+            _issue_ref = f"#{issue_number}" if issue_number else "#0"
+            _guard_claimed = False
+            if target_agent and not _takeover:
+                from src.domains.runtime.event_store import claim_stage_guard
+                _guard_ok, _guard_holder = claim_stage_guard(
+                    repo_key, _issue_ref, target_agent)
+                if not _guard_ok:
+                    # Issue #7613：只有 issue 阶段在同阶段被旧域占用且已明确移交到当前
+                    # 派发场景时允许接管；其余阶段与冲突保持 409。
+                    _holder_seq = int((_guard_holder or {}).get("seq") or 0)
+                    _holder_scene = ""
+                    _handoff_rec = {}
+                    if (_target_scene and _holder_seq > 0
+                            and str(target_agent or "").strip().lower()
+                            == _ISSUE_NODE_AGENT):
+                        from src.domains.runtime.event_store import find_event_by_seq
+                        _holder_ev = find_event_by_seq(repo_key, _holder_seq) or {}
+                        _holder_scene = str(_holder_ev.get("scene_id") or "").strip()
+                        if _holder_scene != _target_scene:
+                            from src.domains.runtime.event_store import (
+                                find_cross_scene_handoff_for_scene)
+                            _handoff_rec = find_cross_scene_handoff_for_scene(
+                                repo_key, _issue_ref, _target_scene,
+                                holder_seq=_holder_seq)
+                    if _handoff_rec:
+                        _takeover = True
+                        _takeover_holder_seq = _holder_seq
+                    else:
+                        return "cross_channel_active", _guard_holder
+                else:
+                    _guard_claimed = True
+            # Issue #4909：fingerprint 台账原子占位（唯一约束兜底并发同键双落库）。
+            _fp_kind, _fp_info = "claimed", 0
+            if fingerprint:
+                from src.api.a2a_dispatch_idempotency import claim_dispatch_fingerprint
+                _fp_kind, _fp_info = claim_dispatch_fingerprint(
+                    repo_key, issue_number, target_agent, fingerprint)
+                if _fp_kind == "duplicate":
+                    if _guard_claimed:
+                        from src.domains.runtime.event_store import release_event_guard
+                        release_event_guard(repo_key, _issue_ref, target_agent, 0)
+                    return "duplicate_fingerprint", _fp_info
+
+            _takeover_snaps = []
+            _takeover_reason = (f"cross-scene handoff takeover → "
+                                f"{_target_scene or target_agent}")
+            if _takeover:
+                # Issue #7613：接管与收口、守卫绑定、新事件落库同一事务。先在同事务
+                # 撤销旧域阶段守卫的占用并收口旧事件，随后新守卫绑定到本次 seq。
+                from src.domains.runtime.event_store import (
+                    claim_stage_guard_on_cursor,
+                    close_inflight_events_for_handoff_on_cursor,
+                )
+                if fingerprint:
+                    from src.api.a2a_dispatch_idempotency import (
+                        release_dispatch_fingerprint)
+                    _release_fp_on_fail = release_dispatch_fingerprint
+                else:
+                    _release_fp_on_fail = None
+                try:
+                    _tk_cursor = db.cursor()
+                    _takeover_snaps = close_inflight_events_for_handoff_on_cursor(
+                        _tk_cursor, repo_key, _issue_ref,
+                        target_scene_id=_target_scene,
+                        target_node=str(target_agent or "").strip(),
+                        reason=_takeover_reason,
+                        exclude_seqs=(int(exclude_seq or 0),) if exclude_seq else (),
+                        agent_type=str(target_agent or "").strip(),
+                        superseded_by_seq=0)
+                    _tk_ok, _tk_holder = claim_stage_guard_on_cursor(
+                        _tk_cursor, repo_key, _issue_ref, target_agent)
+                    if not _tk_ok:
+                        db.rollback()
+                        if _release_fp_on_fail:
+                            _release_fp_on_fail(repo_key, fingerprint)
+                        _tk_holder = _tk_holder or {}
+                        _tk_holder.setdefault("mutex_reason", ISSUE_NODE_INFLIGHT_REASON)
+                        record_skip(
+                            repo_key, issue_number, target_agent,
+                            ISSUE_NODE_INFLIGHT_REASON,
+                            detail=(f"takeover held by seq={int(_tk_holder.get('seq') or 0)} "
+                                    f"status={_tk_holder.get('status', '')} "
+                                    f"scene={_target_scene}"))
+                        return "cross_channel_active", _tk_holder
+                except Exception as _tk_err:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+                    if _release_fp_on_fail:
+                        _release_fp_on_fail(repo_key, fingerprint)
+                    log.warning(f"A2A #7613: takeover closing failed "
+                                f"issue=#{issue_number} agent={target_agent}: {_tk_err}")
+                    return "cross_channel_active", {
+                        "seq": int(_takeover_holder_seq or 0),
+                        "agent": target_agent,
+                        "status": "",
+                        "mutex_reason": ISSUE_NODE_INFLIGHT_REASON,
+                    }
+
+            def _on_insert_7613(_c, _new_seq):
+                from src.domains.runtime.event_store import (
+                    bind_stage_guard_seq_on_cursor,
+                    close_inflight_events_for_handoff_on_cursor,
+                    stamp_superseded_by_seq_on_cursor,
+                )
+                _seqs = [int(s.get("seq") or 0) for s in _takeover_snaps
+                         if int(s.get("seq") or 0) > 0]
+                _excl = [int(_new_seq)]
+                if exclude_seq:
+                    _excl.append(int(exclude_seq))
+                try:
+                    _more = close_inflight_events_for_handoff_on_cursor(
+                        _c, repo_key, _issue_ref,
+                        target_scene_id=_target_scene,
+                        target_node=str(target_agent or "").strip(),
+                        reason=_takeover_reason,
+                        exclude_seqs=tuple(_excl),
+                        agent_type=str(target_agent or "").strip(),
+                        superseded_by_seq=int(_new_seq))
+                    _seqs = sorted(set(_seqs + [
+                        int(s.get("seq") or 0) for s in _more
+                        if int(s.get("seq") or 0) > 0]))
+                    stamp_superseded_by_seq_on_cursor(_c, _seqs, int(_new_seq))
+                    bind_stage_guard_seq_on_cursor(
+                        _c, repo_key, _issue_ref, target_agent, int(_new_seq),
+                        previous_seq=int(_takeover_holder_seq or 0))
+                except Exception as _ie:
+                    log.warning(f"A2A #7613: takeover on_insert failed "
+                                f"issue=#{issue_number} agent={target_agent}: {_ie}")
+                    raise
+
+            try:
+                seq = append_event(
+                    repo_key=repo_key,
+                    event_type="a2a_event",
+                    title=title,
+                    issue_id=f"#{issue_number}" if issue_number else "#0",
+                    source="a2a",
+                    agent_type=target_agent,
+                    actor=actor,
+                    summary=summary,
+                    payload=payload,
+                    status=status,
+                    scene_id=scene_id,
+                    entity_type=entity_type,
+                    idempotency_key=idempotency_key,
+                    on_insert=(_on_insert_7613 if _takeover else None),
+                )
+            except Exception:
                 if fingerprint:
                     from src.api.a2a_dispatch_idempotency import release_dispatch_fingerprint
                     release_dispatch_fingerprint(repo_key, fingerprint)
                 if _guard_claimed:
                     from src.domains.runtime.event_store import release_event_guard
                     release_event_guard(repo_key, _issue_ref, target_agent, 0)
-                return "duplicate_dispatch_key", _dk_info
-        try:
-            seq = append_event(
-                repo_key=repo_key,
-                event_type="a2a_event",
-                title=title,
-                issue_id=f"#{issue_number}" if issue_number else "#0",
-                source="a2a",
-                agent_type=target_agent,
-                actor=actor,
-                summary=summary,
-                payload=payload,
-                status=status,
-                scene_id=scene_id,
-                entity_type=entity_type,
-                idempotency_key=idempotency_key,
-                skill=skill,
-            )
-        except Exception:
-            if fingerprint:
+                raise
+            if fingerprint and int(seq or 0) > 0:
+                from src.api.a2a_dispatch_idempotency import bind_dispatch_fingerprint
+                bind_dispatch_fingerprint(repo_key, fingerprint, seq, status=status)
+            elif fingerprint and int(seq or 0) <= 0:
                 from src.api.a2a_dispatch_idempotency import release_dispatch_fingerprint
                 release_dispatch_fingerprint(repo_key, fingerprint)
-            if _dk_kind == "claimed":
-                from src.domains.runtime.a2a_event_dispatch_dedupe import (
-                    release_a2a_event_dispatch)
-                release_a2a_event_dispatch(repo_key, dispatch_key)
             if _guard_claimed:
-                from src.domains.runtime.event_store import release_event_guard
-                release_event_guard(repo_key, _issue_ref, target_agent, 0)
-            raise
-        if fingerprint and not _supersede_seqs and int(seq or 0) > 0:
-            from src.api.a2a_dispatch_idempotency import bind_dispatch_fingerprint
-            bind_dispatch_fingerprint(repo_key, fingerprint, seq, status=status)
-        elif fingerprint and not _supersede_seqs and int(seq or 0) <= 0:
-            from src.api.a2a_dispatch_idempotency import release_dispatch_fingerprint
-            release_dispatch_fingerprint(repo_key, fingerprint)
-        if _dk_kind == "claimed":
-            from src.domains.runtime.a2a_event_dispatch_dedupe import (
-                bind_a2a_event_dispatch, release_a2a_event_dispatch)
-            if int(seq or 0) > 0:
-                _bound = bind_a2a_event_dispatch(
-                    repo_key, dispatch_key, int(seq), status="registered",
-                    pr_number=_dk_ident["pr_number"],
-                    head_sha=_dk_ident["head_sha"], agent=target_agent)
-                if not _bound:
-                    release_a2a_event_dispatch(repo_key, dispatch_key)
-            else:
-                release_a2a_event_dispatch(repo_key, dispatch_key)
-        if _guard_claimed:
-            from src.domains.runtime.event_store import update_event_guard_seq, release_event_guard
-            if int(seq or 0) > 0:
-                update_event_guard_seq(repo_key, _issue_ref, target_agent, int(seq))
-            else:
-                release_event_guard(repo_key, _issue_ref, target_agent, 0)
-        if _supersede_seqs:
-            from src.domains.runtime.event_store import supersede_a2a_round
-            _new_seq = int(seq or 0)
-            if _new_seq < 0:
-                _new_seq = -_new_seq
-            _done = supersede_a2a_round(
-                _supersede_seqs, _new_seq, reason="same_issue_agent_new_round")
-            if isinstance(payload, dict) and _done:
-                payload["superseded_old"] = list(_done)
-            if target_agent and _new_seq > 0:
-                from src.domains.runtime.event_store import (
-                    claim_stage_guard, update_event_guard_seq)
-                _guard_ok, _ = claim_stage_guard(repo_key, _issue_ref, target_agent)
-                if _guard_ok:
-                    update_event_guard_seq(repo_key, _issue_ref, target_agent, _new_seq)
-            log.info(f"A2A #7178: new round seq={seq} superseded old={_done} "
-                     f"issue=#{issue_number} agent={target_agent}")
-        return "ok", seq
+                from src.domains.runtime.event_store import update_event_guard_seq, release_event_guard
+                if int(seq or 0) > 0:
+                    update_event_guard_seq(repo_key, _issue_ref, target_agent, int(seq))
+                else:
+                    release_event_guard(repo_key, _issue_ref, target_agent, 0)
+            if _takeover and int(seq or 0) > 0:
+                log.info(f"A2A #7613: cross-scene handoff takeover "
+                         f"issue=#{issue_number} agent={target_agent} "
+                         f"scene={_target_scene} seq={seq} "
+                         f"closed={sorted({int(s.get('seq') or 0) for s in _takeover_snaps})}")
+            return "ok", seq
+
+
 
 
 def claim_stage_guard_or_record_override(repo_key: str, issue_number,

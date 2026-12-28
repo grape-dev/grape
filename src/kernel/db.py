@@ -30,6 +30,7 @@ _MGMT_TABLES = (
     "user_credentials", "outbound_content_ledger",
     "grape_t_credential_reveal_log", "grape_t_schema_migrations", "unified_user_mapping",
     "grape_t_security_keyring",
+    "grape_t_scene_custom_env_jobs",
 )
 _RUNTIME_TABLES = (
     "events", "event_skipped", "event_active_guard", "grape_t_comment_dispatch_guard",

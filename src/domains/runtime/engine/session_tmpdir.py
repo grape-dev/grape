@@ -24,9 +24,14 @@ ENV_FALLBACK = "GRAPE_SESSION_TMPDIR_FALLBACK"
 ENV_SCOPE = "GRAPE_SESSION_TMPDIR_SCOPE"
 ENV_ORIGINAL = "GRAPE_TASK_TMPDIR_ORIGINAL"
 ENV_WORKSPACE = "GRAPE_SESSION_TMPDIR_WORKSPACE"
+# Issue #7580：任务级持久日志目录。长时命令（如全量门禁）的后台日志写在这里，
+# 它在会话工作区内、随任务生命周期持久，与 TASK_TMPDIR「每执行块重建」的语义解耦：
+# 日志目录按任务标识独立命名，任务结束（含失败/取消）随工作区暂存目录一并回收。
+ENV_TASK_LOG_DIR = "GRAPE_TASK_LOG_DIR"
 ENV_ENGINE = "GRAPE_ENGINE_NAME"
 STAGING_DIR_NAME = "opencode"
 WORKSPACE_TMP_DIR_NAME = ".tmp"
+WORKSPACE_LOG_DIR_NAME = "logs"
 _MARKER_NAME = ".grape-session-tmpdir"
 _PERSIST_PROBE_NAME = ".grape-session-persist-probe"
 _PERSIST_EXPECT_NAME = ".grape-session-persist-expect"
@@ -100,6 +105,10 @@ def workspace_tmpdir(workspace: str) -> str:
 
 def workspace_session_tmpdir(workspace: str, task_id: str) -> str:
     return os.path.join(workspace_tmpdir(workspace), _safe_name(task_id))
+
+
+def workspace_task_logdir(workspace: str, task_id: str) -> str:
+    return os.path.join(workspace_session_tmpdir(workspace, task_id), WORKSPACE_LOG_DIR_NAME)
 
 
 def inject_session_tmpdir_env(env: dict, task_id: str, *, root: str | None = None) -> dict:
@@ -580,6 +589,26 @@ def ensure_session_tmpdir(env: dict, task_id: str, *, root: str | None = None,
     ws_tmp = workspace_session_tmpdir(workspace, key) if (declared and workspace) else ""
     if workspace:
         env[ENV_WORKSPACE] = workspace
+    # Issue #7580：持久日志目录优先落会话工作区（与工作区同生命周期），工作区不可写时
+    # 才回退到任务暂存目录下的 `logs/`；两条路径都经环境变量下发，长时命令据此定位。
+    log_dir = ""
+    if workspace:
+        candidate = workspace_task_logdir(workspace, key)
+        if _try_prepare(candidate, private=True):
+            # 日志目录位于 <workspace>/.tmp/<key>/logs，任务结束由
+            # cleanup_session_tmpdir 回收 <workspace>/.tmp/<key>。父目录未准备/登记时
+            # is_staging_path 拒绝删除它，logs/ 会残留；因此创建日志目录时同步准备
+            # 父目录（写入 marker）并登记，使同进程与跨进程清理都能删除该目录。
+            parent = workspace_session_tmpdir(workspace, key)
+            if _try_prepare(parent, private=True):
+                _WORKSPACE_CREATED.add(os.path.realpath(parent))
+            log_dir = candidate
+    if not log_dir and declared:
+        candidate = os.path.join(declared, WORKSPACE_LOG_DIR_NAME)
+        if _try_prepare(candidate, private=True):
+            log_dir = candidate
+    if log_dir:
+        env[ENV_TASK_LOG_DIR] = log_dir
     prior_nonpersist = _workspace_marked_nonpersist(ws_tmp)
     fallback_reason = ""
     probes: list[dict] = []
@@ -813,6 +842,9 @@ def session_tmpdir_fact_items(env: dict) -> dict:
     ws = str(env.get(ENV_WORKSPACE) or "").strip()
     if ws:
         items[ENV_WORKSPACE] = ws
+    log_dir = str(env.get(ENV_TASK_LOG_DIR) or "").strip()
+    if log_dir:
+        items[ENV_TASK_LOG_DIR] = log_dir
     original = str(env.get(ENV_ORIGINAL) or "").strip()
     if original:
         items[ENV_ORIGINAL] = original
@@ -1063,6 +1095,7 @@ def cleanup_session_tmpdir(env: dict, *, root: str | None = None) -> bool:
     env.pop(ENV_SCOPE, None)
     env.pop(ENV_ORIGINAL, None)
     env.pop(ENV_WORKSPACE, None)
+    env.pop(ENV_TASK_LOG_DIR, None)
     return cleaned
 
 

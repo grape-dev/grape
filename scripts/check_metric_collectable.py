@@ -16,21 +16,45 @@ COLLECT_NAME_RE = re.compile(r"^collect", re.IGNORECASE)
 def added_lines(diff_text: str) -> list[str]:
     lines = []
     current = ""
+    pending: list[str] = []
+
+    def flush() -> None:
+        if pending:
+            blocks.append("\n".join(pending))
+            pending.clear()
+
     for line in (diff_text or "").splitlines():
-        if line.startswith("+++ b/"):
-            current = line[len("+++ b/"):]
+        if line.startswith("diff --git "):
+            flush()
+            current = ""
             continue
-        if line.startswith("+++") or line.startswith("---"):
+        if line.startswith("--- "):
+            old_path = _header_path(line, "--- ", "a/")
+            if old_path is not None:
+                flush()
+                current = ""
+                continue
+        if line.startswith("+++ "):
+            new_path = _header_path(line, "+++ ", "b/")
+            if new_path is not None:
+                flush()
+                current = new_path
+                continue
+        if line.startswith("@@"):
+            flush()
             continue
         if line.startswith("+") and current.startswith("src/") and current.endswith(".py"):
-            lines.append(line[1:])
-    return lines
+            pending.append(line[1:])
+        else:
+            flush()
+    flush()
+    return blocks
 
 
 def new_counter_names(diff_text: str) -> list[str]:
     names = []
-    for line in added_lines(diff_text):
-        names.extend(COUNTER_RE.findall(line))
+    for block in added_blocks(diff_text):
+        names.extend(COUNTER_RE.findall(block))
     return sorted(set(names))
 
 

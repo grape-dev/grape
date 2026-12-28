@@ -169,6 +169,8 @@ class TestPendingReview:
         assert r.status_code == 403
         detail = r.json()["detail"]
         assert detail["error_code"] == "review_owner_mismatch"
+        assert detail["owner"] == "coding"
+        assert detail["suggested_actions"]
         assert detail["next_step"]
         assert detail["expected_agent"] == "coding"
 

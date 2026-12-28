@@ -91,7 +91,8 @@ class TestNotificationParsing:
         client.handle_line(UPDATE_TOOL_DONE)
         assert ("tool_finish", {"text": "Tool terminal completed", "tool": "terminal",
                                 "tool_call_id": ""}) in messages
-        assert ("tool_result", "file.txt") in messages
+        assert any(t == "tool_result" and c["text"] == "file.txt"
+                   for t, c in messages)
 
     def test_noise_updates_are_ignored(self):
         client, messages, _ = _make_client()

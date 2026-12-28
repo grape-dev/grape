@@ -28,6 +28,8 @@ user_var: contextvars.ContextVar = contextvars.ContextVar("user_id", default="")
 path_var: contextvars.ContextVar = contextvars.ContextVar("path", default="")
 issue_var: contextvars.ContextVar = contextvars.ContextVar("issue_id", default="")
 seq_var: contextvars.ContextVar = contextvars.ContextVar("seq", default="")
+task_id_var: contextvars.ContextVar = contextvars.ContextVar("task_id", default="")
+runtime_id_var: contextvars.ContextVar = contextvars.ContextVar("runtime_id", default=0)
 trace_id_var: contextvars.ContextVar = contextvars.ContextVar("trace_id", default="")
 span_id_var: contextvars.ContextVar = contextvars.ContextVar("span_id", default="")
 
@@ -52,6 +54,8 @@ class _RequestIdFilter(logging.Filter):
         record.user_id = user_var.get()
         record.issue_id = issue_var.get()
         record.seq = seq_var.get()
+        record.task_id = task_id_var.get()
+        record.runtime_id = runtime_id_var.get()
         _tid, _sid = _current_span_ids()
         record.trace_id = _tid or trace_id_var.get()
         record.span_id = _sid or span_id_var.get()
@@ -63,7 +67,7 @@ class _JsonFormatter(logging.Formatter):
     _EXTRA_FIELDS = (
         "method", "path", "status", "duration_ms",
         "user_id", "repo_key", "issue_id", "seq",
-        "trace_id", "span_id",
+        "trace_id", "span_id", "task_id", "runtime_id",
         "alias", "role", "hit_count",
     )
 
@@ -153,7 +157,7 @@ if _log_dir_error:
         "已降级为仅 stderr 输出，不影响业务功能\n")
 del _log_init_stage, _log_dir_error
 
-_stream_handler = logging.StreamHandler()
+_stream_handler = logging.StreamHandler(sys.stderr)
 _stream_handler.setLevel(_LOG_LEVEL)
 _stream_handler.setFormatter(_JsonFormatter())
 _stream_handler.addFilter(_RequestIdFilter())
@@ -162,12 +166,21 @@ _handlers = [_h for _h in (_file_handler, _stream_handler) if _h is not None]
 if not _handlers:
     _handlers = [logging.NullHandler()]
 
-logging.basicConfig(
-    level=_LOG_LEVEL,
-    handlers=_handlers,
-)
+_root_logger = logging.getLogger()
+_root_configured = bool(_root_logger.handlers)
+if not _root_configured:
+    logging.basicConfig(
+        level=_LOG_LEVEL,
+        handlers=_handlers,
+    )
 log = logging.getLogger("devops-bot")
+log.setLevel(_LOG_LEVEL)
+if _root_configured:
+    for _h in _handlers:
+        log.addHandler(_h)
+    log.propagate = False
 log.addFilter(_RequestIdFilter())
+del _root_logger, _root_configured
 
 
 def env_int(name: str, default: int, *, minimum: int = 1,
@@ -471,7 +484,9 @@ _WL_CACHE_TTL = 60.0
 RUNTIME_CONFIG_PATH = os.path.join(CONFIG_DIR, "runtime-config.json")
 
 _DEFAULT_TASK_TIMEOUT = 3600
-_DEFAULT_ISSUE_TARGET_ALLOWED_ORGS: tuple = ()
+# Issue 正文声明目标仓的默认白名单：内容仓所属 org（Issue #6853 跨仓内容任务）。
+# 只登记 provider:owner，跨平台同名 owner 不在此默认信任内（需显式登记）。
+_DEFAULT_ISSUE_TARGET_ALLOWED_ORGS = ("gitcode:Lingxi-HandsOn",)
 _DEFAULT_DEVSTAGE = {
     "template_id": "4ef59a2b4d3d4909aacd80f6007c00b2",
     "flavor_id": "23ebdfe3b2d34cc4b34a1aaf03d27c54",
@@ -539,6 +554,13 @@ def _first_nonempty(*vals) -> str:
 
 
 def get_issue_target_allowed_orgs() -> tuple:
+    """Issue 正文声明目标仓的信任白名单（provider:owner 或裸 owner 条目）。
+
+    正文是外部可控输入，正文声明的目标内容仓仅在「与宿主仓同平台同 org」或落在
+    本白名单内才并入换券授权面（Issue #6853 安全边界）。优先级：env
+    ``GRAPE_ISSUE_TARGET_ALLOWED_ORGS``（逗号分隔，``*`` 表示显式接受全量风险）>
+    runtime-config.json ``issue_target.allowed_orgs`` > 默认（内容仓所属 org）。
+    """
     raw = os.environ.get("GRAPE_ISSUE_TARGET_ALLOWED_ORGS", "").strip()
     if raw:
         return tuple(part.strip() for part in raw.split(",") if part.strip())
@@ -552,6 +574,7 @@ def get_issue_target_allowed_orgs() -> tuple:
 
 
 def get_runtime_task_timeout() -> int:
+    """任务超时家族单一来源（秒）。"""
     env = os.environ.get("RUNTIME_TASK_TIMEOUT", "").strip()
     if env:
         try:
@@ -585,6 +608,10 @@ def get_task_recover_stale_seconds() -> int:
 def get_stuck_threshold_minutes() -> int:
     t = get_runtime_task_timeout()
     return max(1, round(t / 60.0 * 22.0 / 60.0))
+
+
+def get_task_no_progress_threshold_minutes() -> int:
+    return get_stuck_threshold_minutes()
 
 
 def get_orphan_threshold_minutes() -> int:
@@ -803,7 +830,7 @@ ADMIN_BETA_APPLY_API_KEY = os.environ.get("ADMIN_BETA_APPLY_API_KEY", "")
 
 
 @contextlib.contextmanager
-def log_context(repo_key=None, issue_id=None, seq=None, user_id=None):
+def log_context(repo_key=None, issue_id=None, seq=None, user_id=None, task_id=None, runtime_id=None):
     tokens = []
     if repo_key is not None:
         tokens.append((repo_var, repo_var.set(str(repo_key))))
@@ -813,6 +840,14 @@ def log_context(repo_key=None, issue_id=None, seq=None, user_id=None):
         tokens.append((seq_var, seq_var.set(str(seq))))
     if user_id is not None:
         tokens.append((user_var, user_var.set(str(user_id))))
+    if task_id is not None:
+        tokens.append((task_id_var, task_id_var.set(str(task_id))))
+    if runtime_id is not None:
+        try:
+            _rid = int(runtime_id)
+        except (TypeError, ValueError):
+            _rid = 0
+        tokens.append((runtime_id_var, runtime_id_var.set(_rid)))
     try:
         yield
     finally:

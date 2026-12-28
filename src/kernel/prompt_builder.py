@@ -11,6 +11,7 @@ from src.kernel.a2a_redispatch_fields import (
     STALE_FIELD,
 )
 from src.kernel.config import SKILLS_DIR, resolve_official_skill_path
+from src.kernel.agent_roles import CONTEXT_CONSUMERS, to_role
 from src.kernel.issue_ident import native_issue_number
 from src.kernel.ports import engines as _engines
 from src.kernel.ports import tokens as _tokens
@@ -19,6 +20,7 @@ from src.kernel.ports import plugins as _plugins
 from src.kernel.ports import repos as _repos
 from src.kernel import business_api_probe_metrics as _probe_metrics
 from src.kernel.log_dedupe import WindowDeduper
+from src.kernel.markdown_truncate import DEFAULT_SUMMARY_CHARS, truncate_markdown
 from src.kernel.prompt_untrusted import (
     DEFAULT_MEDIA_ANALYSIS_MAX_CHARS,
     KNOWLEDGE_TRUNCATION_MARKER,
@@ -214,7 +216,8 @@ def ensure_task_business_base_env(env: dict, *, fallback: str = "",
         f"resolve_task_server_env 重新注入；RUNTIME_SERVER_URL={_redact_url(runtime_url) or '-'}。")
     return False, message
 
-_PROJECT_INFO_SUMMARY_CHARS = 400
+_PROJECT_INFO_SUMMARY_CHARS = DEFAULT_SUMMARY_CHARS
+_PROJECT_INFO_SUMMARY_CHARS_DEGRADED = 900
 
 _KNOWLEDGE_INJECT_MAX_CHARS = 8000
 
@@ -348,6 +351,11 @@ def _split_leading_quote_block(note: str) -> tuple[str, str]:
 
 _CHAT_PROMPT_SUFFIX = "\nAssistant:"
 
+def _project_info_summary_chars(degraded: bool = False) -> int:
+    from src.kernel.env_values import env_int
+    default = _PROJECT_INFO_SUMMARY_CHARS_DEGRADED if degraded else _PROJECT_INFO_SUMMARY_CHARS
+    return env_int("PROJECT_INFO_SUMMARY_CHARS", default)
+
 def _build_project_info_section(repo_key: str, agent_type: str = "",
                                 issue_num: int = 0, scene_id: str = "") -> str:
     try:
@@ -374,12 +382,14 @@ def _build_project_info_section(repo_key: str, agent_type: str = "",
     _upd = _meta.get("last_updated") or ""
     if _sha or _upd:
         lines.append(f"> 基线 commit={_sha or '-'} updated={_upd or '-'}")
+    _summary_chars = _project_info_summary_chars(bool(_meta.get("degraded")))
     for rel, label in (("project-graph.md", "Project Graph"), ("project-capabilities.md", "Project Capabilities")):
         content = files.get(rel, "")
         if not content:
             continue
-        truncated = len(content) > _PROJECT_INFO_SUMMARY_CHARS
-        body = content[:_PROJECT_INFO_SUMMARY_CHARS] + ("\n...(已截断)" if truncated else "")
+        body = truncate_markdown(
+            content, _summary_chars,
+            f"\n...(已截断：摘要按结构边界截断，原文共 {len(content)} 字符)")
         lines.append(f"### {label}\n{body}")
     lines.append("> 全文副本已落地：{{PROJECT_INFO_DIR}}/project-graph.md 与 {{PROJECT_INFO_DIR}}/project-capabilities.md，可用 read tool 读取全文。")
     if _has_manual_ref(repo_key, agent_type, issue_num, scene_id):
@@ -640,24 +650,27 @@ def build_agent_directory_section(agent_type: str, repo_key: str = "",
         return ""
     rule = str(reg.get("routing_rule_en") or reg.get("routing_rule") or "").strip()
     tags = _scene_nodes_for_issue(repo_key, issue_id)
+    role_tags = ({to_role(t) for t in tags} if tags is not None else None)
+    self_role = to_role(agent_type)
     lines = ["\n## Agent Directory (who to route to)", "",
              "| Agent | Duty | When to route to it | This scene |", "|---|---|---|---|"]
     for name, info in agents.items():
         meta = info if isinstance(info, dict) else {}
         duty = str(meta.get("duty_en") or meta.get("duty") or "").strip()
         seek = str(meta.get("seek_en") or meta.get("seek") or "").strip()
-        me = "(this node)" if name == agent_type else ""
+        name_role = to_role(name)
+        me = "(this node)" if name_role == self_role else ""
         if tags is None:
             reach = ("scene config not captured at assembly: verify with"
                      " `grape scenes detail` before any A2A")
-        elif name == agent_type:
+        elif name_role == self_role:
             reach = "this node"
-        elif name in tags:
+        elif name_role in role_tags:
             reach = "dispatchable"
         else:
             reach = ("not configured in this scene: honestly tell the user this scene"
                      " cannot handle such requests; do NOT initiate A2A")
-        lines.append(f"| {name}{me} | {duty} | {seek} | {reach} |")
+        lines.append(f"| {name_role}{me} | {duty} | {seek} | {reach} |")
     lines.append("")
     lines.append(f"Routing rule: {rule}")
     lines.append("Handoff command and validation script: see the matching runbook"
@@ -858,6 +871,12 @@ def _review_head_sha_from_payload(payload) -> str:
 
 
 def _pr_head_ref_from_payload(payload) -> str:
+    """派发卡片里的 PR head 分支 ref 解析（Issue #6873）。
+
+    优先取派发侧落库的权威字段 ``pr_head_ref`` / ``delivery_ref``；缺省回落到
+    webhook payload 的 ``pull_request.head.ref`` / ``merge_request.source_branch`` /
+    ``object_attributes.source_branch``。取不到返回空串。
+    """
     if not isinstance(payload, dict):
         return ""
     for key in ("pr_head_ref", "delivery_ref"):
@@ -1089,7 +1108,7 @@ def _is_comment_auto_attachment(name: str) -> bool:
 def _collect_comment_files_for_injection(repo_key: str, owner: str, repo: str, issue_num: str,
                                          agent_type: str) -> str:
     import time as _time
-    if agent_type not in ("vod", "issue", "coding"):
+    if to_role(agent_type) not in CONTEXT_CONSUMERS:
         return ""
     if not repo_key or not str(issue_num or "").strip():
         return ""
@@ -1155,7 +1174,7 @@ def _attachment_url_suffix(att) -> str:
 
 
 def _inject_attachments_by_role(parts, repo_key, issue_id, agent_type, runtime_id=0, evt=None):
-    if agent_type not in ("vod", "issue", "coding"):
+    if to_role(agent_type) not in CONTEXT_CONSUMERS:
         return
 
     if not repo_key or not issue_id:
@@ -1548,6 +1567,9 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
                      " no repo worktree in this task — fall back to read-only API evidence;"
                      " the conclusion must record the reviewed head sha and why the checkout"
                      " did not happen.\n")
+    # Issue #6873：coding 承接 PR 优化时必须知道目标 PR head ref——预置 worktree 的
+    # 本地分支名应与之一致；不一致时按 `HEAD:<ref>` 推送，否则会在远端新建游离分支、
+    # PR head 不前进。ref 缺失时由 `pulls get` 的 head.ref 兜底。
     if _review_pr and agent_type == "coding":
         _payload_c = evt.get("payload") if isinstance(evt.get("payload"), dict) else {}
         _pr_head_ref_c = _pr_head_ref_from_payload(_payload_c)
@@ -1561,6 +1583,8 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
                      "请按关联仓 worktree 当前实际分支推送（先用 `git branch --show-current` 确认），"
                      "禁止把该 ref 推到关联仓（会在关联仓新建游离分支）。\n")
         parts.append("- push 后以 `grape git-repo pulls get` 复核 head.sha 已前移。\n")
+    # Issue #5514：派发（变基）卡片的目标 base sha 快照。下游 non_ff/conflict
+    # 必须以该快照为基准；实时 tip 推进不得静默推翻已通过的结论。
     _payload_base = evt.get("payload") if isinstance(evt.get("payload"), dict) else {}
     _target_base_sha = _target_base_sha_from_payload(_payload_base)
     _target_base_ref = _target_base_ref_from_payload(_payload_base)
@@ -1825,7 +1849,9 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
             f"**MANDATORY**: Read this SKILL.md with the read tool and strictly follow its instructions (do not skip reading or guess from the name).\n"
             f"If the SKILL.md instructs reading reference files under references/, read them as needed before you proceed.\n"
             f"If the skill directory is empty or files are missing (degraded delivery, see [Skill Materialization Notice] if present), "
-            f"fetch the skill content via `grape skills detail` or the platform skills API instead of proceeding without the skill.\n"
+            f"note that `grape skills detail` returns the SKILL.md body in `content` and a `files` manifest (paths/sizes) without script/reference bodies (`--skill_id` accepts a skill name or id); "
+            f"restore scripts and references from the `zip_url` package in that detail response (download, extract into the skills directory preserving Unix permissions) "
+            f"instead of proceeding without the skill.\n"
             f"Execute the instructions directly - do not analyze or propose; just execute."
         )
 
@@ -1896,6 +1922,16 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
         except Exception as _e:
             _log_safe("debug", f"prompt_builder: inject runtime engine name failed: {_e}")
 
+    if repo_key:
+        parts.append(
+            "\n## Context Interface\n"
+            f"Repository context scope: repo:{repo_key}\n"
+            "Published context is available through the HTTP context API "
+            "(POST /api/context/resolve, GET /api/context/read, GET /api/context/search, "
+            "GET /api/context/materialize). Call POST /api/context/resolve once at task start "
+            "and pass the returned current_version on subsequent read/search/materialize calls. "
+            "Context is read through the API, not files."
+        )
     parts.append(_build_output_contract(_rk, has_soul=bool(_soul_text)))
     if _soul_text:
         parts.append("\n## Soul Boundary (MUST FOLLOW)\n"
@@ -2419,11 +2455,11 @@ class _StageOutcome:
 
 def _classify_stage_rejection(status: int, payload) -> str:
     if status == 403:
-        return "denied"
+        return _ATTRIBUTION_DENIED
     if status in (301, 302, 307, 308, 404, 405) or status >= 500:
-        return "frontend_takeover"
+        return _ATTRIBUTION_FRONTEND_TAKEOVER
     if status and not isinstance(payload, dict):
-        return "frontend_takeover"
+        return _ATTRIBUTION_FRONTEND_TAKEOVER
     return ""
 
 
@@ -2523,6 +2559,16 @@ def _classify_probe_error(elapsed: float, budget: float,
         return "timeout"
     return "connect_error"
 
+def _is_budget_exhausted_only(stages: list[dict]) -> bool:
+    """所有阶段都未发起探测（均 ``budget_exhausted``）→ 没测出，不是候选被拒。
+
+    混合路径（某阶段真实失败耗尽预算、后续阶段未发起）不满足该判定：已发生真实
+    判定，必须按实测失败计数与分级（Issue #7602）。
+    """
+    return bool(stages) and all(
+        (s.get("error_type") or "") == _ERROR_BUDGET_EXHAUSTED for s in stages)
+
+
 def _is_transient_probe_failure(detail: dict) -> bool:
     for stage in (detail or {}).get("stages") or []:
         if stage.get("ok") or stage.get("skipped"):
@@ -2539,35 +2585,50 @@ def _is_transient_probe_failure(detail: dict) -> bool:
 def _run_business_probe_attempt(base: str, budget: float) -> tuple[bool, dict]:
     now = time.monotonic()
     deadline = now + budget
+    health_budget = min(_HEALTH_STAGE_BUDGET_CAP, budget / 3.0)
     stages: list[dict] = []
     ok = False
-    for stage_name, stage_fn in (("health", _probe_health),
-                                 ("issues", _probe_business_issues)):
-        remaining = deadline - time.monotonic()
-        if remaining < 0.05:
-            stages.append({"stage": stage_name, "ok": False, "skipped": True,
-                           "elapsed_ms": 0.0, "status": 0,
-                           "error_type": "budget_exhausted", "attribution": ""})
+    for stage_name, stage_fn, stage_budget in (
+            (_probe_metrics.STAGE_HEALTH, _probe_health, health_budget),
+            (_probe_metrics.STAGE_ISSUES, _probe_business_issues, budget)):
+        stage_timeout = min(stage_budget, deadline - time.monotonic())
+        if stage_timeout < _STAGE_MIN_BUDGET:
+            stage = {
+                "stage": stage_name, "ok": False, "elapsed_ms": 0.0, "status": 0,
+                "error_type": _ERROR_BUDGET_EXHAUSTED,
+                "attribution": _ATTRIBUTION_PROBE_BUDGET,
+            }
+            stages.append(stage)
+            _probe_metrics.observe_probe_stage(
+                stage_name, _probe_metrics.STAGE_OUTCOME_BUDGET_EXHAUSTED,
+                _probe_metrics.STAGE_ATTRIBUTION_BUDGET_EXHAUSTED)
+            _probe_metrics.observe_stage_budget_exhausted(stage_name)
             continue
         started = time.monotonic()
         try:
-            result = stage_fn(base, remaining)
+            result = stage_fn(base, stage_timeout)
             ok = bool(result)
             status = int(getattr(result, "status", 0) or 0)
             attribution = getattr(result, "attribution", "")
             error_type = "" if ok else _classify_probe_error(
-                time.monotonic() - started, remaining, status=status)
+                time.monotonic() - started, stage_timeout, status=status)
         except Exception as exc:
             ok = False
             status = 0
             attribution = ""
             error_type = type(exc).__name__
-        stages.append({
-            "stage": stage_name, "ok": ok, "skipped": False,
+        stage = {
+            "stage": stage_name, "ok": ok,
             "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
             "status": status, "error_type": error_type,
             "attribution": attribution,
-        })
+        }
+        stages.append(stage)
+        _probe_metrics.observe_probe_stage(
+            stage_name,
+            _probe_metrics.STAGE_OUTCOME_REACHABLE if ok
+            else _probe_metrics.STAGE_OUTCOME_UNREACHABLE,
+            _stage_metric_attribution(stage))
         if ok:
             break
     detail = {
@@ -2578,10 +2639,7 @@ def _run_business_probe_attempt(base: str, budget: float) -> tuple[bool, dict]:
     attribution = ""
     for stage in stages:
         stage_attr = stage.get("attribution") or ""
-        if stage_attr == "denied":
-            attribution = "denied"
-            break
-        if stage_attr:
+        if _ATTRIBUTION_RANK.get(stage_attr, 0) > _ATTRIBUTION_RANK.get(attribution, 0):
             attribution = stage_attr
     if attribution and not ok:
         detail["attribution"] = attribution
@@ -2616,22 +2674,48 @@ def _probe_business_api(base_url: str) -> bool:
     detail["retries"] = retries
     detail["elapsed_ms"] = round((time.monotonic() - overall_start) * 1000, 1)
     _remember_probe_result(base, ok, detail)
+    budget_exhausted_only = _is_budget_exhausted_only(detail.get("stages") or [])
     with _business_probe_lock:
         if ok:
             _business_probe_fail_streak.pop(base, None)
-        else:
+        elif not budget_exhausted_only:
             _business_probe_fail_streak[base] = _business_probe_fail_streak.get(base, 0) + 1
     return ok
+
+
+def _stage_metric_attribution(stage: dict) -> str:
+    """把阶段明细折叠成指标的 `attribution` 标签值（Issue #7602，基数有界）。"""
+    attribution = stage.get("attribution") or ""
+    if attribution == _ATTRIBUTION_PROBE_BUDGET:
+        return _probe_metrics.STAGE_ATTRIBUTION_BUDGET_EXHAUSTED
+    if attribution in (_ATTRIBUTION_DENIED, _ATTRIBUTION_FRONTEND_TAKEOVER):
+        return attribution
+    if stage.get("ok"):
+        return _probe_metrics.STAGE_ATTRIBUTION_NONE
+    error_type = stage.get("error_type") or ""
+    if error_type == _ERROR_BUDGET_EXHAUSTED:
+        return _probe_metrics.STAGE_ATTRIBUTION_BUDGET_EXHAUSTED
+    if error_type in (_probe_metrics.STAGE_ATTRIBUTION_TIMEOUT,
+                      _probe_metrics.STAGE_ATTRIBUTION_CONNECT_ERROR):
+        return error_type
+    if error_type.startswith("http_"):
+        return _probe_metrics.STAGE_ATTRIBUTION_HTTP_ERROR
+    if error_type:
+        return _probe_metrics.STAGE_ATTRIBUTION_EXCEPTION
+    return _probe_metrics.STAGE_ATTRIBUTION_OTHER
 
 def _should_log_probe_failure(base: str) -> bool:
     return _guard_log_deduper.note(f"guard-failed:{base}").emit_full
 
 
-def _probe_log_level(base: str, streak: int, attribution: str) -> str:
+def _probe_log_level(base: str, streak: int, attribution: str,
+                     *, measured: bool = True) -> str:
     threshold = _business_probe_fail_threshold()
     with _business_probe_lock:
         last_attr = _business_probe_last_attribution.get(base)
         _business_probe_last_attribution[base] = attribution
+        if not measured:
+            return "warning"
         if streak <= 1:
             return "error"
         if streak >= threshold and base not in _business_probe_error_announced:
@@ -2650,8 +2734,6 @@ def _format_probe_stages(detail: dict) -> str:
     for stage in stages:
         if stage.get("ok"):
             result = "ok"
-        elif stage.get("skipped"):
-            result = f"skipped:{stage.get('error_type') or 'budget_exhausted'}"
         else:
             result = stage.get("error_type") or "fail"
             if stage.get("attribution"):
@@ -2904,22 +2986,43 @@ def _resolve_business_base(runtime_id: int = 0,
                     f"{_redact_url(origin)}({s}"
                     f"{', ' + d['attribution'] if d.get('attribution') else ''})")
             checked = ", ".join(_checked_parts)
-            message = (
-                "prompt_builder: business API injection guard failed — no reachable "
-                "business API candidate (checked: " + checked
-                + f"; {stage_detail}; fail_streak={max_streak}/"
-                f"{_business_probe_fail_threshold()}). "
-                "No business API base injected (degraded): every candidate was probed "
-                "and rejected. Fix task_business_api_url / gateway routing so "
-                "/api/issues/mine no longer returns 301→404 (Issue #3766) or "
-                "403 access forbidden by rule (Issue #6672)."
-            )
+            exhausted_only = bool(failed) and all(
+                _is_budget_exhausted_only(d.get("stages") or [])
+                for _u, _s, d in failed)
+            if exhausted_only:
+                message = (
+                    "prompt_builder: business API injection guard failed — candidate "
+                    "reachability undetermined (checked: " + checked
+                    + f"; {stage_detail}; fail_streak={max_streak}/"
+                    f"{_business_probe_fail_threshold()}). "
+                    "No business API base injected (degraded): the probe budget was "
+                    "exhausted before any stage could decide reachability, so no "
+                    "rejection cause is known. Check network latency and "
+                    "GRAPE_BUSINESS_API_PROBE_TIMEOUT (health stage is capped at "
+                    "min(1.0, budget/3); issues stage uses the rest)."
+                )
+            else:
+                message = (
+                    "prompt_builder: business API injection guard failed — no reachable "
+                    "business API candidate (checked: " + checked
+                    + f"; {stage_detail}; fail_streak={max_streak}/"
+                    f"{_business_probe_fail_threshold()}). "
+                    "No business API base injected (degraded): every candidate was probed "
+                    "and rejected. Fix task_business_api_url / gateway routing so "
+                    "/api/issues/mine no longer returns 301→404 (Issue #3766) or "
+                    "403 access forbidden by rule (Issue #6672)."
+                )
             if mode == "strict":
                 _probe_metrics.observe_fallback(_probe_metrics.REASON_STRICT_BLOCKED)
                 raise BusinessApiGuardError(message)
             if _should_log_probe_failure(chain_key):
-                _log_safe(_probe_log_level(chain_key, max_streak, attribution), message)
-            _probe_metrics.observe_fallback(_probe_metrics.REASON_DEGRADED)
+                _log_safe(_probe_log_level(chain_key, max_streak, attribution,
+                                           measured=not exhausted_only), message)
+            denied_only = all(d.get("attribution") == _ATTRIBUTION_DENIED
+                              for _u, _s, d in failed)
+            _probe_metrics.observe_fallback(
+                _probe_metrics.REASON_DENIED_DEGRADED if denied_only
+                else _probe_metrics.REASON_DEGRADED)
             if fail_out is not None:
                 fail_out["reason"] = _probe_metrics.REASON_CANDIDATES_REJECTED
                 fail_out["probe_detail"] = _probe_forensic(failed)
@@ -3084,6 +3187,18 @@ def _collect_comment_media_for_injection(repo_key: str, owner: str, repo: str, i
         lines.append("\n### 附件采集异常（降级说明，非静默丢失）")
         lines.append(f"- ⚠️ attachment collection failed: {collect_error}")
     return "\n".join(lines) + "\n"
+
+_HEALTH_STAGE_BUDGET_CAP = 1.0
+_STAGE_MIN_BUDGET = 0.05
+_ATTRIBUTION_DENIED = _probe_metrics.ATTRIBUTION_DENIED
+_ATTRIBUTION_FRONTEND_TAKEOVER = _probe_metrics.ATTRIBUTION_FRONTEND_TAKEOVER
+_ATTRIBUTION_PROBE_BUDGET = _probe_metrics.ATTRIBUTION_PROBE_BUDGET
+_ERROR_BUDGET_EXHAUSTED = _probe_metrics.ERROR_BUDGET_EXHAUSTED
+_ATTRIBUTION_RANK = {
+    _ATTRIBUTION_DENIED: 3,
+    _ATTRIBUTION_FRONTEND_TAKEOVER: 2,
+    _ATTRIBUTION_PROBE_BUDGET: 1,
+}
 
 _BUSINESS_PROBE_DEFAULT_TIMEOUT = 3.0
 

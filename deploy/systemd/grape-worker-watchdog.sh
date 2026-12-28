@@ -30,6 +30,11 @@
 #       不再与 restarts_total 相加（相加会重复计看门狗那部分）。
 #     grape_watchdog_probe_timestamp_seconds{unit=…}
 #       每个探活周期写入的存活心跳（看门狗 hang 但未 exit 时可观测）
+#     grape_unit_nrestarts_total{unit=…,role=…}
+#       四角色单元（grape@{mgmt,event,worker,insight}.service）的 systemd NRestarts，
+#       Issue #4567「业务进程死亡」P1 判据源，独立于业务 /metrics scrape。
+#       systemctl 瞬态失败时沿用 $STATE_DIR/nrestarts.<unit> 的上一有效值，
+#       无历史则不输出该样本，绝不写 0（避免 3→0→3 被 increase() 误判为重启）。
 #
 # 状态目录 fail-closed（QA 复审 Required）：启动即探测 $STATE_DIR / PROM 目录可写，
 # 不可写直接 `exit 1`（unit Restart=on-failure 会拉起并经 journal 暴露）；运行期
@@ -58,6 +63,9 @@
 #   GRAPE_WATCHDOG_GIVEUP_LOG_INTERVAL 熔断态重复日志间隔秒（默认 300）
 #   GRAPE_WATCHDOG_STATE_DIR       状态目录（默认 /var/lib/grape/watchdog）
 #   GRAPE_WATCHDOG_LOG_FILE        追加日志文件（默认空 = 仅 journal）
+#   GRAPE_WATCHDOG_NRESTARTS_UNITS 导出 NRestarts 的单元清单（空格分隔；默认四角色
+#                                 grape@{mgmt,event,worker,insight}.service）
+#   GRAPE_WATCHDOG_SYSTEMCTL_TIMEOUT 单次 systemctl show 超时秒（默认 3）
 #
 # 测试：tests/deploy/test_issue_4438_worker_watchdog.py 以 PATH shim 假体驱动本脚本
 # 的 cycle() 状态机；main_loop 以 BASH_SOURCE 守卫，支持 source 复用。
@@ -70,19 +78,27 @@ num_or() { # num_or <value> <default>：非正整数回落默认值
 UNIT="${GRAPE_WATCHDOG_UNIT:-grape@worker.service}"
 HOST="${GRAPE_WATCHDOG_HOST:-127.0.0.1}"
 PORT="${GRAPE_WATCHDOG_PORT:-38083}"
+HOST_LABEL="${GRAPE_WATCHDOG_HOST_LABEL:-$(hostname 2>/dev/null || echo unknown)}"
 PING_PATH="${GRAPE_WATCHDOG_PING_PATH:-/api/ping}"
 PROBE_INTERVAL="$(num_or "${GRAPE_WATCHDOG_INTERVAL:-20}" 20)"
 TCP_TIMEOUT="$(num_or "${GRAPE_WATCHDOG_TCP_TIMEOUT:-3}" 3)"
 HTTP_TIMEOUT="$(num_or "${GRAPE_WATCHDOG_HTTP_TIMEOUT:-5}" 5)"
+SYSTEMCTL_TIMEOUT="$(num_or "${GRAPE_WATCHDOG_SYSTEMCTL_TIMEOUT:-3}" 3)"
 THRESHOLD="$(num_or "${GRAPE_WATCHDOG_THRESHOLD:-3}" 3)"
+SHARED_EVAL_AT=$(( THRESHOLD - 1 )); [ "$SHARED_EVAL_AT" -lt 1 ] && SHARED_EVAL_AT=1 || true
 GRACE="$(num_or "${GRAPE_WATCHDOG_GRACE:-90}" 90)"
 READY_TIMEOUT="$(num_or "${GRAPE_WATCHDOG_READY_TIMEOUT:-120}" 120)"
 GIVEUP_ROUNDS="$(num_or "${GRAPE_WATCHDOG_GIVEUP_ROUNDS:-4}" 4)"
 GIVEUP_LOG_INTERVAL="$(num_or "${GRAPE_WATCHDOG_GIVEUP_LOG_INTERVAL:-300}" 300)"
 BACKOFF="${GRAPE_WATCHDOG_BACKOFF:-5 30 120 600}"
+JITTER="$(num_or "${GRAPE_WATCHDOG_JITTER:-60}" 60)"
+PEERS="${GRAPE_WATCHDOG_PEERS:-}"
+DB_PROBE_CMD="${GRAPE_WATCHDOG_DB_PROBE_CMD:-}"
+DB_PROBE_TIMEOUT="$(num_or "${GRAPE_WATCHDOG_DB_PROBE_TIMEOUT:-5}" 5)"
 STATE_DIR="${GRAPE_WATCHDOG_STATE_DIR:-/var/lib/grape/watchdog}"
 PROM_FILE="${GRAPE_WATCHDOG_PROM_FILE:-$STATE_DIR/watchdog.prom}"
 LOG_FILE="${GRAPE_WATCHDOG_LOG_FILE:-}"
+NRESTARTS_UNITS="${GRAPE_WATCHDOG_NRESTARTS_UNITS:-grape@mgmt.service grape@event.service grape@worker.service grape@insight.service}"
 
 CNT_FILE="$STATE_DIR/fail_count"
 ROUNDS_FILE="$STATE_DIR/rounds"
@@ -90,6 +106,8 @@ RST_TS_FILE="$STATE_DIR/last_restart_ts"
 RESTARTS_FILE="$STATE_DIR/restarts_total"
 GIVEUPS_FILE="$STATE_DIR/giveup_total"
 GIVEUP_LOG_FILE="$STATE_DIR/giveup_last_log"
+PROBE_OK_FILE="$STATE_DIR/probe_ok"
+PENDING_RESTART_FILE="$STATE_DIR/pending_restart"
 
 log() { # log <LEVEL> <message...>：stdout（→journal）+ 可选 LOG_FILE
     local level="$1"; shift
@@ -107,14 +125,33 @@ read_num() { # read_num <file>：读正整数，缺文件/非法回落 0
     case "$v" in '' | *[!0-9]*) echo 0 ;; *) echo "$v" ;; esac
 }
 
-read_unit_nrestarts() { # systemd 累计重启次数（含看门狗发起 + Restart=always 自愈）
-    local n
-    n="$(systemctl show "$UNIT" -p NRestarts --value 2>/dev/null | head -n1)"
-    case "$n" in '' | *[!0-9]*) echo 0 ;; *) echo "$n" ;; esac
+NRESTARTS_VALUE=""
+
+read_unit_nrestarts() {
+    local unit="${1:-$UNIT}" cache="$STATE_DIR/nrestarts.${1:-$UNIT}" n
+    n="$(timeout "$SYSTEMCTL_TIMEOUT" systemctl show "$unit" -p NRestarts --value 2>/dev/null | head -n1)"
+    case "$n" in
+        '' | *[!0-9]*) ;;
+        *)
+            write_num "$cache" "$n"
+            NRESTARTS_VALUE="$n"
+            return 0
+            ;;
+    esac
+    n="$(cat -- "$cache" 2>/dev/null || true)"
+    case "$n" in
+        '' | *[!0-9]*) return 1 ;;
+        *)
+            NRESTARTS_VALUE="$n"
+            return 0
+            ;;
+    esac
 }
 
 write_num() { # write_num <file> <value>：state 不可写 → fail-closed（旧版 fail-open）
-    if ! printf '%s\n' "$2" >"$1" 2>/dev/null; then
+    local tmp="$1.tmp.$$"
+    if ! printf '%s\n' "$2" >"$tmp" 2>/dev/null || ! mv "$tmp" "$1" 2>/dev/null; then
+        rm -f "$tmp" 2>/dev/null || true
         log ERROR "STATE_DIR not writable: failed to persist $1 - watchdog state would fail open, exiting"
         exit 1
     fi
@@ -122,6 +159,32 @@ write_num() { # write_num <file> <value>：state 不可写 → fail-closed（旧
 
 bump() { # bump <file>：计数 +1
     write_num "$1" "$(( $(read_num "$1") + 1 ))"
+}
+
+normalize_reason() {
+    case "$1" in
+        tcp-fail) echo "probe_tcp_fail" ;;
+        http-timeout | http-noreply) echo "probe_timeout" ;;
+        http-error:*) echo "probe_http_error" ;;
+        *) echo "probe_other" ;;
+    esac
+}
+
+wd_restart_count() {
+    read_num "$STATE_DIR/wd_restarts_$1_$2"
+}
+
+settle_pending_restart() {
+    local restored="$1" reason
+    [ -s "$PENDING_RESTART_FILE" ] || return 0
+    reason="$(cat -- "$PENDING_RESTART_FILE" 2>/dev/null || true)"
+    case "$reason" in
+        probe_tcp_fail | probe_timeout | probe_http_error | probe_other) ;;
+        *) reason="probe_other" ;;
+    esac
+    rm -f "$PENDING_RESTART_FILE" 2>/dev/null || true
+    bump "$STATE_DIR/wd_restarts_${reason}_${restored}"
+    write_prom || true
 }
 
 ensure_state_dir() { # 启动期可写探测：不可写直接失败，避免「看似在跑但保护完全失效」
@@ -147,6 +210,7 @@ ensure_state_dir() { # 启动期可写探测：不可写直接失败，避免「
         exit 1
     fi
     rm -f "$probe" 2>/dev/null || true
+    settle_pending_restart 0
     # 首启 last_restart_ts 缺失时补一个宽限基准（首次探活也能落在 grace 内）
     if [ ! -s "$RST_TS_FILE" ]; then
         write_num "$RST_TS_FILE" "$(date +%s)"
@@ -154,20 +218,53 @@ ensure_state_dir() { # 启动期可写探测：不可写直接失败，避免「
 }
 
 write_prom() { # 导出 textfile 指标（原子替换）；每轮 cycle 调用以刷新心跳/NRestarts
-    local tmp="$PROM_FILE.tmp"
+    local tmp="$PROM_FILE.tmp" r s n u role worker_valid=0 worker_nrestarts=""
     if ! {
         echo "# HELP restarts_total Worker restarts issued by grape-worker-watchdog (Issue #4438)"
         echo "# TYPE restarts_total counter"
         echo "restarts_total{unit=\"$UNIT\"} $(read_num "$RESTARTS_FILE")"
+        echo "# HELP grape_worker_probe_success Whether the last watchdog probe succeeded (1/0)"
+        echo "# TYPE grape_worker_probe_success gauge"
+        echo "grape_worker_probe_success{host=\"$HOST_LABEL\",unit=\"$UNIT\"} $(read_num "$PROBE_OK_FILE")"
+        echo "# HELP grape_worker_consecutive_failures Consecutive probe failures (reset on restart/success)"
+        echo "# TYPE grape_worker_consecutive_failures gauge"
+        echo "grape_worker_consecutive_failures{host=\"$HOST_LABEL\",unit=\"$UNIT\"} $(read_num "$CNT_FILE")"
+        echo "# HELP grape_worker_watchdog_restarts_total Watchdog restarts by probe reason and restored outcome"
+        echo "# TYPE grape_worker_watchdog_restarts_total counter"
+        for r in probe_tcp_fail probe_timeout probe_http_error probe_other; do
+            for s in 0 1; do
+                n="$(wd_restart_count "$r" "$s")"
+                echo "grape_worker_watchdog_restarts_total{unit=\"$UNIT\",reason=\"$r\",restored=\"$s\"} $n"
+            done
+        done
         echo "# HELP grape_watchdog_giveup_total Watchdog give-ups after backoff rounds exhausted (Issue #4438)"
         echo "# TYPE grape_watchdog_giveup_total counter"
         echo "grape_watchdog_giveup_total{unit=\"$UNIT\"} $(read_num "$GIVEUPS_FILE")"
         echo "# HELP grape_worker_unit_nrestarts_total systemd NRestarts for the worker unit (watchdog + self-healing restarts, Issue #4438)"
         echo "# TYPE grape_worker_unit_nrestarts_total counter"
-        echo "grape_worker_unit_nrestarts_total{unit=\"$UNIT\"} $(read_unit_nrestarts)"
+        if read_unit_nrestarts "$UNIT"; then
+            worker_valid=1
+            worker_nrestarts="$NRESTARTS_VALUE"
+            echo "grape_worker_unit_nrestarts_total{unit=\"$UNIT\"} $worker_nrestarts"
+        fi
         echo "# HELP grape_watchdog_probe_timestamp_seconds Last watchdog probe-cycle timestamp (liveness heartbeat, Issue #4438)"
         echo "# TYPE grape_watchdog_probe_timestamp_seconds gauge"
         echo "grape_watchdog_probe_timestamp_seconds{unit=\"$UNIT\"} $(date +%s)"
+        echo "# HELP grape_unit_nrestarts_total systemd NRestarts per grape role unit (four-role process-death probe, Issue #4567)"
+        echo "# TYPE grape_unit_nrestarts_total counter"
+        for u in $NRESTARTS_UNITS; do
+            role="${u#grape@}"
+            role="${role%.service}"
+            if [ "$u" = "$UNIT" ]; then
+                if [ "$worker_valid" = "1" ]; then
+                    echo "grape_unit_nrestarts_total{unit=\"$u\",role=\"$role\"} $worker_nrestarts"
+                fi
+                continue
+            fi
+            if read_unit_nrestarts "$u"; then
+                echo "grape_unit_nrestarts_total{unit=\"$u\",role=\"$role\"} $NRESTARTS_VALUE"
+            fi
+        done
     } >"$tmp" 2>/dev/null; then
         log ERROR "failed to write metrics textfile $tmp - metrics may be missing (Issue #4438)"
         return 1
@@ -178,10 +275,29 @@ write_prom() { # 导出 textfile 指标（原子替换）；每轮 cycle 调用�
     }
 }
 
+tcp_open() {
+    timeout "$3" bash -c "exec 3<>/dev/tcp/$1/$2" >/dev/null 2>&1
+}
+
+peer_probe() {
+    local hp="$1" host port code
+    host="${hp%%:*}"
+    port="${hp##*:}"
+    case "$port" in '' | *[!0-9]*)
+        log WARN "PEERS 条目畸形：${hp}（期望 host:port 且端口为数字），已计为失败"
+        return 1
+        ;;
+    esac
+    tcp_open "$host" "$port" "$TCP_TIMEOUT" || return 1
+    code="$(curl -s -m "$HTTP_TIMEOUT" -o /dev/null -w '%{http_code}' \
+        "http://${host}:${port}${PING_PATH}" 2>/dev/null)"
+    [ "$code" = "200" ]
+}
+
 probe() { # 设置 PROBE_STATUS：ok | tcp-fail | http-timeout | http-noreply | http-error:<code>
     PROBE_STATUS=""
     # 第一步 tcp 探活（与旧版一致）；启动期监听未就绪时恒 tcp-fail —— 由 grace 区分
-    if ! timeout "$TCP_TIMEOUT" bash -c "exec 3<>/dev/tcp/${HOST}/${PORT}" >/dev/null 2>&1; then
+    if ! tcp_open "$HOST" "$PORT" "$TCP_TIMEOUT"; then
         PROBE_STATUS="tcp-fail"
         return 1
     fi
@@ -224,7 +340,7 @@ wait_ready() { # 重启后轮询 /api/ping 直到 200（最长 READY_TIMEOUT 秒
 
 grace_ref() { # grace 基准：单元最近一次进入 active 的时间与 last_restart_ts 取较新者
     local unit_ts=""
-    unit_ts="$(systemctl show "$UNIT" -p ActiveEnterTimestamp --value 2>/dev/null | head -n1)"
+    unit_ts="$(timeout "$SYSTEMCTL_TIMEOUT" systemctl show "$UNIT" -p ActiveEnterTimestamp --value 2>/dev/null | head -n1)"
     if [ -n "$unit_ts" ] && [ "$unit_ts" != "0" ]; then
         unit_ts="$(date -d "$unit_ts" +%s 2>/dev/null)" || unit_ts=""
     else
@@ -236,6 +352,31 @@ grace_ref() { # grace 基准：单元最近一次进入 active 的时间与 last
     case "$unit_ts" in '' | *[!0-9]*) ;; *) [ "$unit_ts" -gt "$ref" ] && ref="$unit_ts" ;; esac
     [ "$local_ts" -gt "$ref" ] && ref="$local_ts" || true
     echo "$ref"
+}
+
+shared_dependency_reason() {
+    local status="$1" p
+    if [ -n "$PEERS" ]; then
+        local IFS=','
+        for p in $PEERS; do
+            [ -n "$p" ] || continue
+            if ! peer_probe "$p"; then
+                echo "peer ${p} 探活失败/事件循环冻结（含本机 ≥2 台）"
+                return 0
+            fi
+        done
+    fi
+    if [ -n "$DB_PROBE_CMD" ]; then
+        if ! timeout "$DB_PROBE_TIMEOUT" bash -c "$DB_PROBE_CMD" >/dev/null 2>&1; then
+            echo "共享 DB 探活命令失败/超时（DB 延迟/锁等待可疑）"
+            return 0
+        fi
+    fi
+    if [ "$status" = "http-timeout" ]; then
+        echo "探活形态 http-timeout（事件循环冻结，db_lock 拥塞事故签名）"
+        return 0
+    fi
+    return 1
 }
 
 backoff_for() { # backoff_for <rounds_done>：第 rounds_done 轮失败后的退避秒数（序列封顶）
@@ -265,12 +406,20 @@ on_probe_ok() { # 探活成功：计数复位；若处于重启轮次/熔断状�
     return 0
 }
 
-restart_round() { # restart_round <probe_status> <fail_count>：单轮重启 + 就绪轮询 + 退避/熔断
-    local status="$1" fail="$2"
-    local round
+restart_round() {
+    local status="$1" fail="$2" shared_reason="${3:-}"
+    local round restarted=0 jitter
     round="$(( $(read_num "$ROUNDS_FILE") + 1 ))"
     log ERROR "worker wedged for ${fail} probes (${status}) -> restarting ${UNIT} (round ${round}/${GIVEUP_ROUNDS})"
-    if ! systemctl restart "$UNIT" >/dev/null 2>&1; then
+    if [ -n "$shared_reason" ] && [ "$JITTER" -gt 0 ]; then
+        jitter=$(( (RANDOM % JITTER) + 1 ))
+        log WARN "共享依赖可疑（判据: ${shared_reason}）- 随机错峰 ${jitter}s 后再重启 ${UNIT}"
+        sleep "$jitter"
+    fi
+    write_num "$PENDING_RESTART_FILE" "$(normalize_reason "$status")"
+    if systemctl restart "$UNIT" >/dev/null 2>&1; then
+        restarted=1
+    else
         log ERROR "systemctl restart ${UNIT} failed (check unit state / journalctl -u ${UNIT})"
     fi
     # 根因②修复：发出 restart 后立即把 fail_count 归零，下一轮从 0 重新累积
@@ -279,11 +428,17 @@ restart_round() { # restart_round <probe_status> <fail_count>：单轮重启 + �
     bump "$RESTARTS_FILE"
     write_prom
     # 根因③修复：轮询就绪而非固定 sleep 5 后立即二启
-    if wait_ready; then
-        log INFO "restart restored service (${PING_PATH} ok after ~${READY_ELAPSED}s)"
-        write_num "$ROUNDS_FILE" 0
-        return 0
+    if [ "$restarted" = "1" ]; then
+        if wait_ready; then
+            log INFO "restart restored service (${PING_PATH} ok after ~${READY_ELAPSED}s)"
+            settle_pending_restart 1
+            write_num "$ROUNDS_FILE" 0
+            return 0
+        fi
+    else
+        log ERROR "systemctl restart ${UNIT} failed; marking restart as NOT restored"
     fi
+    settle_pending_restart 0
     write_num "$ROUNDS_FILE" "$round"
     log ERROR "restart did NOT restore service (no ${PING_PATH} 200 within ${READY_TIMEOUT}s, last=${status}) - round ${round}/${GIVEUP_ROUNDS}"
     if [ "$round" -ge "$GIVEUP_ROUNDS" ]; then
@@ -299,16 +454,17 @@ restart_round() { # restart_round <probe_status> <fail_count>：单轮重启 + �
     sleep "$delay"
 }
 
-cycle() { # 单个探活周期（测试直接驱动本函数）
-    local status now ref age rounds fail_count last_notice
-    # 每轮刷新 textfile：心跳时间戳 + systemd NRestarts（自愈重启也能被采集）
+cycle() {
+    local status now ref age rounds fail_count last_notice shared_reason
     write_prom || true
     if probe; then
         PROBE_STATUS="ok"
+        write_num "$PROBE_OK_FILE" 1
         on_probe_ok
         return 0
     fi
     status="$PROBE_STATUS"
+    write_num "$PROBE_OK_FILE" 0
     now="$(date +%s)"
     ref="$(grace_ref)"
     rounds="$(read_num "$ROUNDS_FILE")"
@@ -331,16 +487,28 @@ cycle() { # 单个探活周期（测试直接驱动本函数）
     fail_count="$(( $(read_num "$CNT_FILE") + 1 ))"
     write_num "$CNT_FILE" "$fail_count"
     log WARN "probe failed (${status}), consecutive=${fail_count}/${THRESHOLD}"
+    shared_reason=""
+    if [ "$fail_count" -ge "$SHARED_EVAL_AT" ]; then
+        shared_reason="$(shared_dependency_reason "$status")"
+        if [ -n "$shared_reason" ]; then
+            log WARN "共享依赖可疑（判据: ${shared_reason}）- 先按共享依赖拥塞处理，升级重启前将随机错峰 ${JITTER}s 以内"
+        fi
+    fi
     if [ "$fail_count" -lt "$THRESHOLD" ]; then
         return 0
     fi
-    restart_round "$status" "$fail_count"
+    restart_round "$status" "$fail_count" "$shared_reason"
 }
 
 main_loop() {
     ensure_state_dir
+    if probe; then
+        write_num "$PROBE_OK_FILE" 1
+    else
+        write_num "$PROBE_OK_FILE" 0
+    fi
     write_prom || true
-    log INFO "grape-worker-watchdog started (unit=${UNIT} probe=${HOST}:${PORT}${PING_PATH} interval=${PROBE_INTERVAL}s grace=${GRACE}s threshold=${THRESHOLD} ready_timeout=${READY_TIMEOUT}s giveup_rounds=${GIVEUP_ROUNDS} backoff=\"${BACKOFF}\")"
+    log INFO "grape-worker-watchdog started (unit=${UNIT} probe=${HOST}:${PORT}${PING_PATH} interval=${PROBE_INTERVAL}s grace=${GRACE}s threshold=${THRESHOLD} ready_timeout=${READY_TIMEOUT}s giveup_rounds=${GIVEUP_ROUNDS} backoff=\"${BACKOFF}\" jitter=${JITTER}s peers=${PEERS:-none})"
     while :; do
         cycle
         sleep "$PROBE_INTERVAL"

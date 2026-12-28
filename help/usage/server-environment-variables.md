@@ -23,7 +23,8 @@
 | `GRAPE_FORBID_DERIVED_CREDENTIAL_READ` | 派生只读开关（默认关；`1/true/yes/on` 开启；env 变更需重启）：开启后凭据密钥环未命中不再按 `JWT_SECRET` 派生回落（`UnknownKeyError`/凭据缺失）；须等 011 清零+未登记扫描通过后逐台 canary 开启（`--no-scan-unlisted` 不证明覆盖完整；目标 kid 材料复用/dev 公钥/DB 异常等见 credential-key-separation） | 空（关） | `domains/mgmt/auth/credential_crypto.py` |
 | `COOKIE_SECURE` | refresh_token cookie 的 Secure 标志。生产 HTTPS 必须 `true`；开发 HTTP 配 `false` | `true` | `config.py`、`api/main.py` |
 | `TRUSTED_HOSTS` | Host 白名单（逗号分隔）。OAuth redirect_uri fallback 时校验 Host header，防开放重定向；不在白名单回退首个可信 Host | 空（不校验） | `auth/providers.py` |
-| `TRUSTED_PROXY_IPS` | 可信反向代理 IP（用于客户端来源判定） | 空 | `api/routes/grape_auth.py` |
+| `TRUSTED_PROXY_IPS` | 可信反向代理 IP（逗号分隔，支持 CIDR；用于客户端来源判定）。未显式配置时不采信任何 `X-Forwarded-For`（fail-closed），来源一律取 TCP 对端 | 空 | `domains/mgmt/auth/client_ip.py` |
+| `TRUSTED_PROXY_MARK` | 反代身份标记头 `X-Grape-Proxy-Mark` 的密钥。配置后，仅「对端在 `TRUSTED_PROXY_IPS` 内 且 标记头匹配」才采信 `X-Forwarded-For`；由 `deploy/install-nginx-grape-gateway.sh` 生成并同时写入 nginx 片段与 `grape.env`（env 为权威） | 空 | `domains/mgmt/auth/client_ip.py` |
 | `GRAPE_DEV_VERIFICATION_CODE` | 开发/测试固定验证码（非生产可用）；生产启用会绕过真实邮件验证码 | 空 | `config.py`、`auth/email_service.py` |
 
 > 安全启动门禁只在 mgmt（`api/main.py` / `api/grape_server.py`）执行：用户 `jwt` 池配置非法在**任何环境**都拒绝启动；生产判据 = `configs/security.json` 的 `env=production` **或** DB/主机 prod 标记（`GRAPE_HOST_ENV`、prod DSN/库名/主机），命中时检查 JWT 池/强密钥、管理端密钥（池或 env）、凭据加密、邮件、COOKIE_SECURE、OAuth redirect_uri 等；**生产判据且无 `jwt` 池禁止签发、生产门禁要求配池（强 `JWT_SECRET` 也不放行）**。管理端运行时签发/验签/热加载复用 `admin_jwt_config_error` 材料校验；凭据运行时（含未经启动门禁的 worker/runtime）拒绝复用 JWT 材料/dev 公钥/非法环签发（`KeyringConfigError`）。runtime/event/insight 不跑该门禁，缺凭据密钥/坏池在首次读写/签发验签时才失败；**last-known-good**：已成功加载后，读取/解析失败、文件缺失、顶层非对象或字段类型错误会保留旧配置（不清空/不降级），首次启动无 last-good 时缺失按空配置、坏 JSON 返回空并重试。上线前需逐进程核对配置一致（见 `docs/security/credential-key-separation.md` §3.5、`docs/security/key-rotation.md` §6/§9）。`JWT_SECRET` 与 `security.json` 相互独立：前者决定签名密钥是否稳定，后者决定判据/门禁配置。
@@ -84,7 +85,8 @@
 | `RUNTIME_DEVICE_NAME` | Worker 设备名 | 空 | `runtime/agent.py` |
 | `RUNTIME_ROOT_MODE` / `GRAPE_AGENT_SANDBOX` | 特权/沙箱模式开关 | `off` | `runtime/agent.py`、`config.py` |
 | `RUNTIME_EXTRA_SKILL_DIRS` | 额外技能目录（冒号分隔） | 空 | `runtime/agent.py` |
-| `TRUSTED_PROXY_IPS` | 可信反向代理 IP（逗号分隔）：仅这些代理的 `X-Forwarded-For` 才用于 runtime 鉴权失败预算/封禁键；缺省信任回环，其它来源取 TCP 对端 | `127.0.0.1,::1` | `domains/runtime/routes/runtime.py` |
+| `TRUSTED_PROXY_IPS` | 可信反向代理 IP（逗号分隔，支持 CIDR）：仅这些代理的 `X-Forwarded-For` 才用于 runtime 鉴权失败预算/封禁键；**未显式配置时 fail-closed**（不采信任何 XFF，来源取 TCP 对端） | 空 | `domains/mgmt/auth/client_ip.py` |
+| `TRUSTED_PROXY_MARK` | 反代身份标记头 `X-Grape-Proxy-Mark` 的密钥：配置后 XFF 采信须「对端在 `TRUSTED_PROXY_IPS` 内 且 标记头匹配」；由 `deploy/install-nginx-grape-gateway.sh` 生成，nginx 片段与 `grape.env` 同值（env 为权威） | 空 | `domains/mgmt/auth/client_ip.py` |
 | `RUNTIME_AUTH_FAIL_MINUTE_LIMIT` | 同 IP 每 60s 鉴权失败上限，超过返回 429 | `10` | `domains/runtime/routes/auth_failure_budget.py` |
 | `RUNTIME_AUTH_FAIL_HOUR_LIMIT` | 同 IP 每 3600s 鉴权失败上限，超过进入短期封禁 | `60` | `domains/runtime/routes/auth_failure_budget.py` |
 | `RUNTIME_AUTH_BAN_SECONDS` | 短期封禁时长（秒），封禁期内入口直接 429 | `600` | `domains/runtime/routes/auth_failure_budget.py` |
@@ -154,7 +156,8 @@
 | `GRAPE_ADMIN_PASSWORD` | admin 初始化密码（首启） | 代码默认提示 | `api/db_setup.py` |
 | `ADMIN_CONSOLE_URL` / `ADMIN_BETA_APPLY_API_KEY` | 管理台地址 / 申请 API key | 空 | `config.py` |
 | `ADMIN_DB_HOST` / `PORT` / `USER` / `PASSWORD` / `NAME` | 管理台独立库（admin-db-split） | 空 | `featured_order.py` |
-| `GIT_COMMIT` | 构建时注入的提交号（监控展示） | 空 | `observability/__init__.py` |
+| `GIT_COMMIT` | 构建时注入的提交号（监控展示 / 前端 RUM 版本） | 空 | `observability/__init__.py`、`api/frontend_rum.py` |
+| `GRAPE_VERSION` | 发布标识（tag 或构建号），渲染 shell 时写入 `<html data-version>` 与 Faro `app_version`；取值优先级最高 | 空（回落 `GIT_COMMIT` > 安装包版本） | `api/frontend_rum.py` |
 | `METRICS_ADDR` | 监控指标暴露地址 | 代码默认 | `observability/__init__.py` |
 | `GRAPE_DRAIN_FILE` | worker 停机摘流标记路径（存在即 `/readyz` 503） | `/tmp/grape-worker-draining` | `api/drain_state.py` |
 | `GRAPE_MAIN_DRAIN_FILE` | main+webhook 停机摘流标记路径（与 worker 隔离） | `/tmp/grape-main-webhook-draining` | `api/drain_state.py` |

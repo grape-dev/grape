@@ -1,4 +1,10 @@
 
+"""Runtime Agent 主流程。
+
+数值来源（Issue #4921 B2 台账）：
+- _SWEEP_BG_INTERVAL 默认 2s：来源=五源登记：<undecided: 缺孤儿 sweep 合并批频率与 /proc 扫描耗时实测>；待决策占位，非最终策略值；env GRAPE_SWEEP_BG_INTERVAL_SEC 可覆盖。
+"""
+
 from src.kernel.user_ids import has_user_id
 import sys
 
@@ -9,6 +15,7 @@ if sys.version_info < (3, 10):
     sys.exit(1)
 
 import asyncio, json, os, random, re, time
+import threading as _threading_sweep
 import contextlib
 import base64 as _b64
 import urllib.request as _urllib
@@ -38,6 +45,7 @@ from src.domains.runtime.engine.metrics_collect import (
 from src.domains.runtime.engine.runtime_id_guard import RuntimeIdMissingError, RUNTIME_ID_MISSING
 from src.domains.runtime.engine.acp_bootstrap import _is_spawn_failure
 from src.domains.runtime.engine.probe_defaults import resolve_probe_interval_seconds
+from src.domains.runtime.engine.skill_materialize import skill_recovery_hint_text
 from src.domains.runtime.engine import obs_counter as _obs_counter_mod
 from src.domains.runtime.engine.repogit import (
     QA_DELIVERY_ENV_BUILD_FAILED_METRIC,
@@ -160,6 +168,10 @@ import time as _time_mod
 import threading as _threading
 import subprocess as _subprocess
 import datetime as _datetime
+from src.domains.runtime.engine.child_process_ownership import (
+    spawn_popen as _spawn_popen,
+    release_popen as _release_popen,
+)
 
 
 _ACP_PROBE_TIMEOUT = 30
@@ -836,7 +848,7 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
     _probe_cwd_is_temp = False
     _session_step = "session/new"
     try:
-        proc = _subprocess.Popen(
+        proc = _spawn_popen(
             [agent_cmd, "acp"],
             stdin=_subprocess.PIPE,
             stdout=_subprocess.PIPE,
@@ -1037,6 +1049,7 @@ def _probe_hermes_acp_once(cli_path: str, deadline=None) -> dict:
         if proc:
             _terminate_proc_tree(proc, grace=5.0)
             _close_proc_pipes(proc)
+            _release_popen(proc)
         if _probe_cwd_is_temp and _probe_cwd:
             try:
                 _shutil.rmtree(_probe_cwd, ignore_errors=True)
@@ -1057,7 +1070,7 @@ def _probe_hwcloud_acp(cli_path: str, deadline=None) -> dict:
     start = _time_mod.time()
     proc = None
     try:
-        proc = _subprocess.Popen(
+        proc = _spawn_popen(
             [agent_cmd, "serve", "--acp"],
             stdin=_subprocess.PIPE,
             stdout=_subprocess.PIPE,
@@ -1184,6 +1197,7 @@ def _probe_hwcloud_acp(cli_path: str, deadline=None) -> dict:
         if proc:
             _terminate_proc_tree(proc, grace=5.0)
             _close_proc_pipes(proc)
+            _release_popen(proc)
 
 
 
@@ -1203,7 +1217,7 @@ def _probe_aishell_dsh_acp(cli_path: str, deadline=None) -> dict:
     start = _time_mod.time()
     proc = None
     try:
-        proc = _subprocess.Popen(
+        proc = _spawn_popen(
             [agent_cmd, "acp"],
             stdin=_subprocess.PIPE,
             stdout=_subprocess.PIPE,
@@ -1355,6 +1369,7 @@ def _probe_aishell_dsh_acp(cli_path: str, deadline=None) -> dict:
         if proc is not None:
             _terminate_proc_tree(proc, grace=5.0)
             _close_proc_pipes(proc)
+            _release_popen(proc)
 
 
 def _attach_backend_capability(result: dict, engine_name: str) -> dict:
@@ -1512,6 +1527,108 @@ def _is_cloud_worker_mode() -> bool:
     if (os.environ.get("GRAPE_RUNTIME_MODE", "") or "").strip().lower() == "cloud_worker":
         return True
     return bool((os.environ.get("CLOUD_WORKER_PROVIDER", "") or "").strip())
+
+
+_PROVIDER_CHECK_STATE: dict = {}
+_PROVIDER_CHECK_STATE_MAX = 128
+_PROVIDER_CHECK_ERROR_INTERVAL_S = 3600.0
+
+
+def _provider_check_redact(value) -> str:
+    import re
+    from urllib.parse import urlsplit, urlunsplit
+    text = str(value or "").strip()
+    if not text:
+        return ""
+
+    def _clean_url(match) -> str:
+        raw = match.group(0)
+        trailing = ""
+        while raw and raw[-1] in ").,;'\"<>]":
+            trailing = raw[-1] + trailing
+            raw = raw[:-1]
+        try:
+            parts = urlsplit(raw)
+            host = parts.hostname or ""
+            try:
+                port = parts.port
+            except ValueError:
+                port = None
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            if port:
+                host = f"{host}:{port}"
+            cleaned = urlunsplit((parts.scheme, host, parts.path, "", ""))
+            return cleaned + trailing
+        except Exception:
+            return "***" + trailing
+
+    text = re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s<>'\"]+", _clean_url, text)
+    text = re.sub(r"(?i)\bauthorization\b\s*[:=]\s*(?:(?:bearer|basic|token)\s+)?(?:\"[^\"]*\"|'[^']*'|\S+)",
+                  "authorization=***", text)
+    text = re.sub(r"(?i)\b(api[_-]?key|access[_-]?key|secret|token|password|passwd)\b\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|\S+)",
+                  r"\1=***", text)
+    text = re.sub(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+", "Bearer ***", text)
+    text = re.sub(r"(?i)sk-[a-z0-9_-]{6,}", "sk-***", text)
+    return text[:160]
+
+
+def _provider_check_target(engine_name: str, state: dict) -> tuple:
+    state = state if isinstance(state, dict) else {}
+    engine = str(engine_name or "").strip().lower()
+    gateway = _provider_check_redact(state.get("provider") or "")
+    source = _provider_check_redact(state.get("source") or "")
+    return engine, gateway, source
+
+
+def _provider_check_evict(now: float) -> None:
+    ttl = _PROVIDER_CHECK_ERROR_INTERVAL_S * 24
+    for stale_key, stale in list(_PROVIDER_CHECK_STATE.items()):
+        if now - float(stale.get("seen_at") or 0.0) > ttl:
+            _PROVIDER_CHECK_STATE.pop(stale_key, None)
+    while len(_PROVIDER_CHECK_STATE) > _PROVIDER_CHECK_STATE_MAX:
+        oldest = min(_PROVIDER_CHECK_STATE,
+                     key=lambda k: float(_PROVIDER_CHECK_STATE[k].get("seen_at") or 0.0))
+        _PROVIDER_CHECK_STATE.pop(oldest, None)
+
+
+def _provider_check_log_failure(engine_name: str, state: dict) -> None:
+    now = _time_mod.monotonic()
+    _provider_check_evict(now)
+    engine, gateway, source = _provider_check_target(engine_name, state)
+    key = (engine, gateway, source)
+    engine_key = ("engine", engine)
+    engine_entry = _PROVIDER_CHECK_STATE.get(engine_key)
+    flipped = engine_entry is None or bool(engine_entry.get("ok"))
+    entry = _PROVIDER_CHECK_STATE.get(key)
+    same_cause_recent = bool(
+        entry is not None and not entry.get("ok")
+        and now - float(entry.get("error_at") or 0.0) < _PROVIDER_CHECK_ERROR_INTERVAL_S)
+    reason = _provider_check_redact((state or {}).get("reason") or "")
+    if flipped or not same_cause_recent:
+        log.error(f"[provider-check] {engine} rejected healthy registration: "
+                  f"gateway={gateway or '-'} source={source or '-'} {reason[:240]}")
+        error_at = now
+    else:
+        log.warning(f"[provider-check] {engine} provider still unusable: "
+                    f"gateway={gateway or '-'} source={source or '-'} {reason[:240]}")
+        error_at = float(entry.get("error_at") or now)
+    _PROVIDER_CHECK_STATE[key] = {"ok": False, "error_at": error_at, "seen_at": now}
+    _PROVIDER_CHECK_STATE[engine_key] = {"ok": False, "seen_at": now}
+    _provider_check_evict(now)
+
+
+def _provider_check_log_available(engine_name: str, state: dict) -> None:
+    now = _time_mod.monotonic()
+    engine, gateway, source = _provider_check_target(engine_name, state)
+    engine_key = ("engine", engine)
+    engine_entry = _PROVIDER_CHECK_STATE.get(engine_key)
+    if engine_entry is not None and not engine_entry.get("ok"):
+        log.info(f"[provider-check] {engine} provider recovered: "
+                 f"gateway={gateway or '-'} source={source or '-'}")
+    _PROVIDER_CHECK_STATE[(engine, gateway, source)] = {"ok": True, "seen_at": now}
+    _PROVIDER_CHECK_STATE[engine_key] = {"ok": True, "seen_at": now}
+    _provider_check_evict(now)
 
 
 EMPTY_IDS_WARN_INTERVAL_DEFAULT = 60.0
@@ -1925,9 +2042,27 @@ def _merge_state_db_and_probe_metrics(metrics: dict) -> None:
         log.debug("policy metrics heartbeat snapshot skipped: %s", type(_pm_e).__name__)
 
 
+def _derive_max_concurrent() -> int:
+    from src.domains.runtime.engine.concurrency import resolve_max_concurrent
+    return resolve_max_concurrent()
+
+
+def _shard_max_concurrent(per_engine_quota: int, engine_count: int) -> int:
+    from src.domains.runtime.engine.concurrency import shard_max_concurrent
+    return shard_max_concurrent(per_engine_quota, engine_count)
+
+
+def _reap_defunct_children() -> int:
+    from src.domains.runtime.engine.child_process_ownership import reap_orphan_zombies
+    reaped = reap_orphan_zombies()
+    if reaped:
+        log.info(f"defunct reap: {reaped} orphan child process(es) reaped")
+    return reaped
+
+
 def _collect_worker_metrics() -> dict:
     from src.domains.runtime.engine.os_adapter import is_windows, temp_dir as _os_temp
-    metrics = {"cpu_percent": 0.0, "memory_percent": 0.0, "disk_percent": 0.0, "tmp_percent": 0.0, "bandwidth_percent": 0.0, "bandwidth_mbps": 0.0, "load_avg": "", "spec": ""}
+    metrics = {"cpu_percent": 0.0, "memory_percent": 0.0, "disk_percent": 0.0, "tmp_percent": 0.0, "bandwidth_percent": 0.0, "bandwidth_mbps": 0.0, "load_avg": "", "spec": "", "mem_available_mb": None}
 
     if is_windows():
         if not hasattr(_collect_worker_metrics, "_spec"):
@@ -1976,6 +2111,7 @@ def _collect_worker_metrics() -> dict:
                     break
             if len(_vals) == 2 and _vals[1] > 0:
                 metrics["memory_percent"] = round((_vals[1] - _vals[0]) / _vals[1] * 100, 1)
+                metrics["mem_available_mb"] = _vals[0] // 1024
         except Exception:
             pass
 
@@ -2057,6 +2193,8 @@ def _collect_worker_metrics() -> dict:
             sreclaimable = mi.get("SReclaimable", 0)
             used = total_mem - free - buffers - cached - sreclaimable
             metrics["memory_percent"] = round(used / total_mem * 100, 1)
+            if "MemAvailable" in mi:
+                metrics["mem_available_mb"] = mi["MemAvailable"] // (1024 * 1024)
     except Exception:
         pass
 
@@ -2125,17 +2263,20 @@ def _collect_worker_metrics() -> dict:
 
 import logging as _logging_mod
 _worker_log_buffer = _collections.deque(maxlen=50)
-_last_sent_log_ts = 0.0
+_worker_log_lock = _threading.Lock()
 
 class _WorkerLogHandler(_logging_mod.Handler):
     def emit(self, record):
         try:
             if record.levelno >= _logging_mod.WARNING:
-                _worker_log_buffer.append({
-                    "ts": _time_mod.strftime("%Y-%m-%d %H:%M:%S", _time_mod.localtime(record.created)),
-                    "level": record.levelname,
-                    "message": self.format(record)[:500],
-                })
+                with _worker_log_lock:
+                    _worker_log_buffer.append({
+                        "ts": _time_mod.strftime("%Y-%m-%d %H:%M:%S", _time_mod.localtime(record.created)),
+                        "level": record.levelname,
+                        "message": self.format(record)[:500],
+                        "task_id": str(getattr(record, "task_id", "") or ""),
+                        "runtime_id": int(getattr(record, "runtime_id", 0) or 0),
+                    })
         except Exception:
             pass
 
@@ -2148,16 +2289,33 @@ except Exception:
 
 
 def _collect_recent_logs():
-    global _last_sent_log_ts
-    if not _worker_log_buffer:
-        return []
-    result = []
-    max_ts = 0.0
-    for ll in _worker_log_buffer:
-        result.append(ll)
-    result = result[-20:]
-    _worker_log_buffer.clear()
-    return result
+    with _worker_log_lock:
+        if not _worker_log_buffer:
+            return []
+        return list(_worker_log_buffer)[-20:]
+
+
+def _ack_sent_logs(sent):
+    if not sent:
+        return
+    sent_ids = {id(ll) for ll in sent}
+    with _worker_log_lock:
+        remaining = list(_worker_log_buffer)
+        _worker_log_buffer.clear()
+        for ll in remaining:
+            if id(ll) in sent_ids:
+                sent_ids.discard(id(ll))
+                continue
+            _worker_log_buffer.append(ll)
+
+
+def _heartbeat_logs_accepted(ok):
+    if not isinstance(ok, dict) or ok.get("status") != "ok":
+        return False
+    state = ok.get("log_ingest")
+    if isinstance(state, dict):
+        return bool(state.get("ok"))
+    return True
 
 _OBS_SUPPORT = False
 _OBS_FALLBACK = False
@@ -2178,11 +2336,140 @@ def _workspace_patrol_interval() -> float:
 
 
 async def _run_workspace_patrol(active_cwds, label: str = "dispatch") -> None:
+    """先清扫巡检基线下的逃逸进程，再回收工作副本。"""
+    cwds = set(active_cwds or ())
+    try:
+        await asyncio.to_thread(_kill_workspace_stray_processes, cwds)
+    except Exception as e:
+        log.warning(f"workspace {label} stray-process sweep failed: {e}")
     try:
         from src.domains.runtime.engine import repogit
-        await asyncio.to_thread(repogit.patrol_workspaces, set(active_cwds or ()))
+        await asyncio.to_thread(repogit.patrol_workspaces, cwds)
     except Exception as e:
         log.warning(f"workspace {label} patrol failed: {e}")
+
+
+def _stray_live_engine_pids() -> set:
+    try:
+        from src.domains.runtime.agents.executor import active_proc_pids
+        return set(active_proc_pids())
+    except Exception:
+        return set()
+
+
+def _stray_proc_identity(pid):
+    from src.domains.runtime.engine.os_adapter import _proc_start_ticks, proc_stat_info
+    info = proc_stat_info(pid)
+    if info is None:
+        return None
+    _pid, ppid, _pgrp, sess = info
+    start = _proc_start_ticks(pid)
+    if start is None:
+        return None
+    return ppid, sess, start
+
+
+def _stray_cwd_norm(pid):
+    from src.domains.runtime.engine.os_adapter import proc_cwd
+    cwd = proc_cwd(pid)
+    if not cwd:
+        return None
+    if cwd.endswith(" (deleted)"):
+        cwd = cwd[:-len(" (deleted)")]
+    return os.path.realpath(cwd)
+
+
+def _stray_owned_cwd(path: str, base: str) -> bool:
+    return path == base or path.startswith(base + os.sep)
+
+
+def _stray_under_active(path: str, active) -> bool:
+    return any(path == a or path.startswith(a + os.sep) for a in active)
+
+
+def _stray_same_uid(pid: int, uid) -> bool:
+    if uid is None:
+        return True
+    try:
+        return os.stat(f"/proc/{pid}").st_uid == uid
+    except OSError:
+        return False
+
+
+def _stray_sweep_round(base: str, active, live_engines, me: int,
+                       my_session: int, uid) -> int:
+    import signal
+    from src.domains.runtime.engine.os_adapter import iter_proc_pids, proc_alive
+    snapshot = set(iter_proc_pids())
+    candidates = []
+    for pid in snapshot:
+        if pid == me or pid in live_engines or not _stray_same_uid(pid, uid):
+            continue
+        info = _stray_proc_identity(pid)
+        if info is None:
+            continue
+        ppid, sess, start = info
+        if sess == my_session or not (ppid == 1 or ppid == me or ppid not in snapshot):
+            continue
+        if not proc_alive(pid):
+            continue
+        path = _stray_cwd_norm(pid)
+        if not path or not _stray_owned_cwd(path, base) or _stray_under_active(path, active):
+            continue
+        candidates.append((pid, ppid, sess, start, path))
+    killed = 0
+    for pid, ppid, sess, start, path in candidates:
+        engines = _stray_live_engine_pids()
+        if pid in engines or _stray_proc_identity(pid) != (ppid, sess, start):
+            continue
+        if not _stray_same_uid(pid, uid) or not proc_alive(pid):
+            continue
+        if _stray_cwd_norm(pid) != path or _stray_under_active(path, active):
+            continue
+        if not (ppid == 1 or ppid == me or ppid not in set(iter_proc_pids())):
+            continue
+        try:
+            os.kill(pid, signal.SIGKILL)
+            killed += 1
+            log.info(f"workspace stray process killed pid={pid} cwd={path}")
+        except ProcessLookupError:
+            pass
+        except Exception as e:
+            log.debug(f"workspace stray sweep skip pid={pid}: {e}")
+    return killed
+
+
+def _kill_workspace_stray_processes(active_dirs=None, base_dir=None) -> int:
+    """按 cwd 前缀清理巡检基线下的逃逸进程，仅命中无人接管的孤儿且避开活跃任务。"""
+    from src.domains.runtime.engine.os_adapter import is_windows
+    if is_windows() or not os.path.isdir("/proc") or not hasattr(os, "killpg"):
+        return 0
+    from src.kernel.config import WORKSPACE_DIR
+    raw_base = base_dir or WORKSPACE_DIR or ""
+    if not raw_base:
+        return 0
+    base = os.path.realpath(os.path.abspath(raw_base))
+    active = [os.path.realpath(os.path.abspath(a))
+              for a in (active_dirs or []) if a]
+    try:
+        from src.domains.runtime.agents.executor import _marker_active_cwds
+        active.extend(os.path.realpath(c) for c in _marker_active_cwds() if c)
+    except Exception:
+        pass
+    live_engines = _stray_live_engine_pids()
+    me = os.getpid()
+    try:
+        my_session = os.getsid(0)
+    except Exception:
+        return 0
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    total = _stray_sweep_round(base, active, live_engines, me, my_session, uid)
+    if total:
+        time.sleep(0.2)
+        total += _stray_sweep_round(base, active, live_engines, me, my_session, uid)
+    if total:
+        log.info(f"workspace stray-process sweep killed {total} orphan(s) under {base}")
+    return total
 
 
 async def _patrol_workspaces_startup() -> None:
@@ -2266,7 +2553,8 @@ async def _await_exec_with_progress(coro, *, task_id: str, task_timeout: float,
                 {"renewal_count": 0,
                  "renewal_cap": round(float(policy.get("renewal_cap")
                                            or task_timeout)),
-                 "renewed_task_timeout": round(float(task_timeout))})
+                 "renewed_task_timeout": round(float(task_timeout)),
+                 "elapsed_sec": 0.0})
         while True:
             now = loop.time()
             wait_until = min(now + poll, start + max(total_budget, 0.0))
@@ -2301,6 +2589,7 @@ async def _await_exec_with_progress(coro, *, task_id: str, task_timeout: float,
                 "renewal_cap": round(renewal["renewal_cap"]),
                 "renewed_task_timeout": round(renewal["renewed_task_timeout"]),
                 "last_effective_progress_at": last_effective_at,
+                "elapsed_sec": round(elapsed, 3),
             }
             silent_elapsed = now - last_progress
             progress_active = (age is not None
@@ -2392,6 +2681,7 @@ def _discover_local_runtimes() -> list[dict]:
     from src.domains.runtime.engine.registry import discover_runtimes
     from src.domains.runtime.agents.executor import local_discovery_bypass
     from src.domains.runtime.engine.acp_bootstrap import _ensure_hermes_acp
+    from src.domains.runtime.engine.concurrency import resolve_max_concurrent as _resolve_max_concurrent
     out = []
     with local_discovery_bypass():
         rows = discover_runtimes() or []
@@ -2421,15 +2711,19 @@ def _discover_local_runtimes() -> list[dict]:
             if _reg_status == "misaligned":
                 healthy = False
             _model_alignment = _model_alignment_payload(_reg_status, _reg_msg)
+        _healthy_without_provider = healthy
         _llm_state = None
         try:
-            from src.domains.runtime.engine.provider_check import validate_engine_llm_provider
-            _runtime_type = r.get("runtime_type") or ("cloud" if _is_cloud_worker_mode() else "")
+            from src.domains.runtime.engine.provider_check import (
+                resolve_runtime_type, validate_engine_llm_provider,
+            )
+            _runtime_type = resolve_runtime_type(r.get("runtime_type"))
             _llm_state = validate_engine_llm_provider(r["name"], runtime_type=_runtime_type)
             if not _llm_state.get("ok"):
                 healthy = False
-                log.error(f"[provider-check] {r['name']} rejected healthy registration: "
-                          f"{str(_llm_state.get('reason') or '')[:240]}")
+                _provider_check_log_failure(r["name"], _llm_state)
+            else:
+                _provider_check_log_available(r["name"], _llm_state)
         except Exception as _pe:
             log.warning(f"[provider-check] {r.get('name')} validation skipped: {_pe}")
             _llm_state = None
@@ -2450,11 +2744,13 @@ def _discover_local_runtimes() -> list[dict]:
             _logging_mod.getLogger("engine.agent").debug(
                 "model detect failed for %s: %s", r["name"], _e)
             _model = ""
+        _engine_mc = _resolve_max_concurrent()
         out.append({"name": r["name"], "display_name": (_dn.capitalize() if _dn else r["name"]),
                     "version": version, "healthy": healthy, "cli_path": cli,
+                    "healthy_without_provider": _healthy_without_provider,
                     "installed": r.get("installed", False), "backend_capability": _cap,
                     "llm_provider": _llm_state, "model_alignment": _model_alignment,
-                    "model": _model})
+                    "model": _model, "max_concurrent": _engine_mc})
     return out
 
 
@@ -2910,6 +3206,75 @@ def _kill_stale_engine(task: dict, backend: str = "opencode",
         log.info(f"_kill_stale_engine({backend}): no matching process found for cwd={cwd}")
 
 
+_SWEEP_BG_LOCK = _threading_sweep.Lock()
+_SWEEP_BG_STATE = {"running": False, "pending": {}, "last": 0.0}
+
+
+def _env_sweep_interval(default: float = 2.0) -> float:
+    raw = (os.environ.get("GRAPE_SWEEP_BG_INTERVAL_SEC") or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
+_SWEEP_BG_INTERVAL = _env_sweep_interval()
+
+
+def _sweep_orphans_bg(workspace_root: str, label: str, active_cwds=None):
+    """Issue #5048 B：后台 daemon 线程执行孤儿进程兜底回收。"""
+    if not workspace_root:
+        return
+    import threading as _threading
+    import time as _time
+
+    lock = _SWEEP_BG_LOCK
+
+    with lock:
+        _SWEEP_BG_STATE["pending"][workspace_root] = (label, active_cwds)
+        if _SWEEP_BG_STATE["running"]:
+            return
+        _SWEEP_BG_STATE["running"] = True
+
+    def _worker():
+        while True:
+            with lock:
+                batch = _SWEEP_BG_STATE["pending"]
+                _SWEEP_BG_STATE["pending"] = {}
+                if not batch:
+                    _SWEEP_BG_STATE["running"] = False
+                    return
+            wait = _SWEEP_BG_INTERVAL - (_time.monotonic() - _SWEEP_BG_STATE["last"])
+            if wait > 0:
+                _time.sleep(wait)
+            for root, (lbl, cwds) in batch.items():
+                try:
+                    from src.domains.runtime.agents.executor import sweep_orphan_processes
+                    _counts = sweep_orphan_processes(root, cwds)
+                    if any(_counts.values()):
+                        log.info(f"sweep_orphan_processes[{lbl}]: {_counts} "
+                                 f"(root={root})")
+                except Exception as _e:
+                    log.warning(f"sweep_orphan_processes[{lbl}] failed: {_e}")
+            with lock:
+                _SWEEP_BG_STATE["last"] = _time.monotonic()
+
+    _threading.Thread(target=_worker, name="orphan-sweep-bg", daemon=True).start()
+
+
+def _select_obs_ref_key(skill_files, skill: str) -> str:
+    """引用单写格式按绑定技能名取 ``__obs_key__``（与 local_claimer 同源判定）。
+
+    多技能载荷下不能取首个键：那会拉到非绑定技能的包，随后校验失败并被归为
+    可重派（Issue #7463）。
+    """
+    from src.domains.runtime.engine.local_claimer import _obs_key_from_skill_files
+    return _obs_key_from_skill_files(skill_files, skill)
+
+
 def _fetch_skill_zip_by_key(obs_key: str, task_id: str = "") -> bytes | None:
     timeout = float(os.environ.get("RUNTIME_OBS_FETCH_TIMEOUT", "10"))
     server = os.environ.get("RUNTIME_SERVER_URL", "http://localhost:3000")
@@ -2973,8 +3338,10 @@ async def _stream_runtime_async(*args, **kwargs):
     sentinel = object()
 
     def _produce():
+        _yielded = False
         try:
             for evt in stream_runtime(*args, **kwargs):
+                _yielded = True
                 while True:
                     try:
                         q.put_nowait(evt)
@@ -2983,7 +3350,15 @@ async def _stream_runtime_async(*args, **kwargs):
                         import time as _t
                         _t.sleep(0.001)
         except Exception as e:
-            log.warning(f"stream_runtime producer error: {e}")
+            _prefix = "engine stream crashed" if _yielded else "engine start failed"
+            _reason = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            log.error(f"stream_runtime producer error: {_prefix}: {_reason}")
+            q.put(("done", {
+                "_error": f"{_prefix}: {_reason}",
+                "exit_code": -1,
+                "text": "",
+                "errors": [f"{_prefix}: {_reason}"],
+            }))
         finally:
             q.put(sentinel)
 
@@ -3106,16 +3481,24 @@ def _cleanup_task_workdir(task: dict, env: dict | None = None):
         cleanup_session_tmpdir(env or {})
     except Exception as _tmp_e:
         log.warning(f"session tmpdir cleanup failed for task {task.get('id')}: {_tmp_e}")
+    try:
+        from src.domains.runtime.agents.executor import note_task_done
+        note_task_done(task.get("id") or "")
+    except Exception:
+        pass
     cwd = task.get("cwd") or ""
     if not cwd or not _os.path.isdir(cwd):
-        return
-    for _sub in (".skills", ".project-info", ".knowledge", ".org-context", "attachments"):
-        _p = _os.path.join(cwd, _sub)
         try:
-            if _os.path.isdir(_p):
-                _shutil.rmtree(_p, ignore_errors=True)
+            _sweep_orphans_bg(cwd, f"task-finalize-{task.get('id') or '?'}")
         except Exception:
             pass
+        return
+    # 同一 cwd 仍有其它未终态任务（共享工位/后继会话）→ 不删 .skills 等物化目录：
+    # 运行中任务的技能与脚本必须持续可读，清理只在该目录引用归零后执行。
+    from src.domains.runtime.engine.cleanup import drop_task_materialized_dirs
+    _mat_kept = drop_task_materialized_dirs(cwd, exclude_task_id=task.get("id") or "")
+    if _mat_kept:
+        return
     try:
         from src.domains.runtime.engine import repogit
         _num = repogit.issue_num_from(task.get("issue_id") or "")
@@ -3155,6 +3538,10 @@ def _cleanup_task_workdir(task: dict, env: dict | None = None):
     try:
         if _os.path.isdir(cwd) and not _os.listdir(cwd):
             _shutil.rmtree(cwd, ignore_errors=True)
+    except Exception:
+        pass
+    try:
+        _sweep_orphans_bg(cwd, f"task-finalize-{task.get('id') or '?'}")
     except Exception:
         pass
 
@@ -3479,8 +3866,8 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
                     f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir} "
                     f"({_fb_status.get('status')}): zip materialize failed ({_reason}); "
                     f"{_fb_status.get('detail', '')}. If skill files under this path are "
-                    f"missing, fetch the skill via `grape skills detail` or the platform "
-                    f"skills API before proceeding.")
+                    f"missing, recover the full skill package using the steps below. "
+                    f"{skill_recovery_hint_text(_target_skill, skill_dir)}")
                 if _fb_status.get("status") == "degraded":
                     write_skill_fallback(skill_dir, _target_skill,
                                          f"zip materialize failed: {_reason}",
@@ -3488,11 +3875,11 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
         else:
             from src.domains.runtime.engine.skill_materialize import materialize_skill_files_atomic
             skill_files = json.loads(task.get("skill_files") or "{}")
-            _ref_key = ""
-            for _sn, files in skill_files.items():
-                if isinstance(files, dict) and "__obs_key__" in files:
-                    _ref_key = str(files["__obs_key__"])
-                    break
+            # 引用单写格式 {"<skill>": {"__obs_key__": ...}}：内容不内联 DB，
+            # 按对象键现拉原始 zip（含二进制，优于文本物化）。老 worker 不识别此
+            # 标记时（物化出一个 __obs_key__ 文件，无害），实际任务仍走
+            # skill_obs_url 直连 / 服务端代拉，本分支只在 ①② 都失败时到达。
+            _ref_key = _select_obs_ref_key(skill_files, task.get("skill") or "")
             if _ref_key:
                 raw = _fetch_skill_zip_by_key(_ref_key, task_id=task.get("id", ""))
                 if raw:
@@ -3531,8 +3918,8 @@ def _materialize_worker_skill(task: dict, env: dict, prompt: str, skill_dir: str
                     f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir} "
                     f"({_fb_status.get('status')}): skill_files materialize failed ({_reason}); "
                     f"{_fb_status.get('detail', '')}. If skill files under this path are "
-                    f"missing, fetch the skill via `grape skills detail` or the platform "
-                    f"skills API before proceeding.")
+                    f"missing, recover the full skill package using the steps below. "
+                    f"{skill_recovery_hint_text(task.get('skill') or '', skill_dir)}")
                 if _fb_status.get("status") == "degraded":
                     write_skill_fallback(skill_dir, task.get("skill") or "",
                                          _reason, stage="skill_files")
@@ -3674,8 +4061,8 @@ def _normalize_prompt_skill_path(task: dict, env: dict, prompt: str,
             f"(degraded): skill '{_skill_name}' SKILL.md is not readable under the "
             f"injected skill path or DEVOPS_SKILLS_DIR on this worker; the injected "
             f"path may point to a directory that was never materialized here. "
-            f"Fetch the skill via `grape skills detail` or the platform skills API "
-            f"before proceeding.")
+            f"Recover the full skill package using the steps below. "
+            f"{skill_recovery_hint_text(_skill_name, _fallback_dir)}")
         log.warning(f"[skill] #4186 no readable SKILL.md for '{_skill_name}' "
                     f"(skill_dir={skill_dir}, DEVOPS_SKILLS_DIR={_env_dir or 'unset'})")
         return prompt
@@ -3685,12 +4072,16 @@ def _normalize_prompt_skill_path(task: dict, env: dict, prompt: str,
             _exc_dir = str((env or {}).get("DEVOPS_SKILLS_DIR") or "").strip() \
                 or skill_dir
             if "[Skill Materialization Notice]" not in prompt:
+                try:
+                    _exc_skill = str(task.get("skill") or "").strip()
+                except Exception:
+                    _exc_skill = ""
                 prompt += (
                     f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={_exc_dir} "
                     f"(degraded): prompt skill path normalization failed "
                     f"({_e}); the injected skill path may be unreadable. "
-                    f"Fetch the skill via `grape skills detail` or the platform "
-                    f"skills API before proceeding.")
+                    f"Recover the full skill package using the steps below. "
+                    f"{skill_recovery_hint_text(_exc_skill, _exc_dir)}")
         except Exception as _e2:
             log.warning(f"[skill] #4186 degraded note append failed: {_e2}")
         return prompt
@@ -3699,18 +4090,11 @@ def _normalize_prompt_skill_path(task: dict, env: dict, prompt: str,
 def _repull_bound_skill(task: dict, skill_dir: str, tid: str = "",
                         engine_name: str = "") -> dict:
     from src.domains.runtime.engine.skill_materialize import (
-        build_repull_fetch, repull_registered_skill, split_obs_reference)
+        build_repull_fetch, repull_registered_skill)
     _name = (task.get("skill") or "").strip()
     _obs_url = str(task.get("skill_obs_url") or "")
-    _obs_key = ""
-    try:
-        for _sn, _f in (json.loads(task.get("skill_files") or "{}") or {}).items():
-            _body, _key = split_obs_reference(_f)
-            if _key:
-                _obs_key = _key
-                break
-    except Exception as _fe:
-        log.warning(f"[skill] task {tid}: skill_files parse failed: {_fe}")
+    # 与物化路径同一取键判据：多技能载荷只认绑定技能名，不取首个键。
+    _obs_key = _select_obs_ref_key(task.get("skill_files"), _name)
     _task_id = str(task.get("id") or tid or "")
     _path = str(task.get("skill_path") or "")
     if _path and os.path.isfile(_path):
@@ -3731,7 +4115,7 @@ def _repull_bound_skill(task: dict, skill_dir: str, tid: str = "",
         from src.domains.runtime.engine.transient_retry import _append_task_error
         _append_task_error(_task_id, {
             "error_code": "SKILL_REPULL",
-            "ts": _datetime.datetime.utcnow().isoformat(),
+            "ts": _datetime.datetime.now(_datetime.timezone.utc).isoformat(),
             "skill": _name,
             "skill_id": int(_out.get("skill_id") or 0),
             "scope": _out.get("scope") or "",
@@ -3964,10 +4348,23 @@ async def _flush_report_batch(client, tid: str, batch: list) -> str:
     return "retry"
 
 
+def _abort_usage_collector(task) -> None:
+    if not isinstance(task, dict):
+        return
+    _col = task.pop("__usage_col__", None)
+    if _col is None:
+        return
+    try:
+        _col.abort()
+    except Exception as _ue:
+        log.warning(f"task {task.get('id', '')}: usage collector abort failed: {_ue}")
+
+
 def _abort_task_terminal(task, engine_name, env, res, started: bool, reason: str) -> dict:
     tid = task.get("id", "")
     log.warning(f"task {tid} report_messages returned None (task terminated?), aborting: {reason}")
     record_task_term_cause(tid, "user_cancel", f"server terminal (410), {reason}")
+    _abort_usage_collector(task)
     _kill_stale_engine(task, _backend_for_engine(engine_name))
     res.dispose()
     _cleanup_task_workdir(task, env)
@@ -3994,15 +4391,33 @@ def _task_span(task: dict, engine_name: str = ""):
 
 
 async def _execute_task(client, task, engine_name: str = ""):
+    """执行单个任务的外层包装：把 repo / issue / seq 绑进日志上下文。
+
+    绑定后，任务执行期间的所有日志行都会带上 repo_key / issue_id / seq 三个字段，
+    Grafana(Loki) 可以直接按仓库名、Issue 号或事件 seq 过滤排障。
+
+    Issue #6492：task_id / runtime_id 一并绑定——worker 侧 WARNING/ERROR 行经
+    _WorkerLogHandler → 心跳 log_lines 落 obs_log 时逐行带出归属键，`obs logs
+    --task_id` 下钻不再恒空。runtime_id 取 task 行值（claim 响应携带）。
+    """
     _seq = task.get("event_seq")
+    try:
+        _rid = int(task.get("runtime_id") or 0)
+    except (TypeError, ValueError):
+        _rid = 0
     with log_context(
         repo_key=task.get("repo_key") or "",
         issue_id=task.get("issue_id") or "",
         seq="" if _seq is None else _seq,
         user_id=task.get("user_id") if task.get("user_id") is not None else None,
+        task_id=task.get("id") or "",
+        runtime_id=_rid,
     ):
         with _task_span(task, engine_name):
-            return await _execute_task_impl(client, task, engine_name)
+            try:
+                return await _execute_task_impl(client, task, engine_name)
+            finally:
+                _abort_usage_collector(task)
 
 
 def platform_card_block_result(tid: str, repo_key: str, exc) -> dict:
@@ -4080,6 +4495,15 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
         log.warning(f"task {tid}: cwd derived from {_cwd_src} "
                     f"(repo={(task.get('repo_key') or '') or '-'}) -> {cwd}")
     task["cwd"] = cwd
+    try:
+        _sweep_orphans_bg(cwd, f"task-start-{tid}")
+    except Exception:
+        pass
+    try:
+        from src.domains.runtime.agents.executor import note_task_active
+        note_task_active(tid, cwd)
+    except Exception as _mne:
+        log.warning(f"note_task_active({tid}) failed: {_mne}")
     _engine_tag = f"|engine:{engine_name}" if engine_name else ""
 
     _exec_span = None
@@ -4097,6 +4521,7 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
 
     from src.domains.runtime.engine.usage_collect import UsageCollector
     _usage_col = UsageCollector(_backend_for_engine(engine_name), cwd=cwd)
+    task["__usage_col__"] = _usage_col
     try:
         _usage_col.start()
     except Exception as _ue:
@@ -4253,6 +4678,33 @@ async def _execute_task_impl(client, task, engine_name: str = ""):
     _num = 0
     _is_inspector = False
     _delivery_info: dict = {}
+    _wb_early_block = {}
+    if _wt_agent.strip().lower() == "coding" and \
+            not str(env.get("GRAPE_WORK_BRANCH") or "").strip():
+        try:
+            from src.domains.runtime.agents import executor as _agents_executor
+            _ag_label = f"[Agent:{_wt_agent}|repo:{_wt_repo_key or '-'}|engine:{engine_name or '-'}] "
+            _early_et = str(task.get("event_type") or "")
+            _early_backend = _backend_for_engine(engine_name) or ""
+            _agents_executor._apply_runtime_env_contract(
+                env, event_type=_early_et, account=task.get("account") or "",
+                repo_key=_wt_repo_key, label=_ag_label,
+                backend_name=_early_backend,
+                event_seq=task.get("event_seq") or 0)
+            _wb_early_block = _agents_executor._work_branch_missing_block_payload(
+                env, label=_ag_label, backend_name=_early_backend,
+                event_type=_early_et, event_seq=task.get("event_seq") or 0,
+                repo_key=_wt_repo_key) or {}
+        except Exception as _wb_check_e:
+            log.warning(f"task {tid}: work branch contract check failed: {_wb_check_e}")
+    if _wb_early_block:
+        _wb_msg = str(_wb_early_block.get("text") or "")
+        log.error(f"task {tid} {_wb_msg}")
+        _res.dispose()
+        return {"_error": _wb_msg, "_error_code": "WORK_BRANCH_MISSING",
+                "_started": False,
+                "errors": _wb_early_block.get("errors") or [],
+                "error_frames": _wb_early_block.get("error_frames") or []}
     try:
         _num = repogit.issue_num_from(task.get("issue_id") or "")
         _wt_wanted = bool(repogit.is_git_agent(task.get("agent_type") or "") and _num)
@@ -4470,6 +4922,13 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
             tid, task.get("repo_key", ""), task.get("agent_type", ""), e,
             issue_number=task.get("issue_id") or "")
     skill_dir = _os.path.join(cwd, ".skills")
+    # Issue #7035：工位是 git 工作树且 `.skills` 会被跟踪时改道运行时旁路目录，
+    # 物化不再污染工作区；后续写入、DEVOPS_SKILLS_DIR 与 {{SKILL_DIR}} 同用此值。
+    # 裁决含只读 git 子进程，放线程池执行（不在事件循环内同步跑 git）；裁决失败
+    # 已在 resolve_skill_dir 内降级为原目标并记 WARNING。
+    from src.domains.runtime.agents.materializer.skill_dir_guard import resolve_skill_dir
+    skill_dir = await asyncio.to_thread(
+        resolve_skill_dir, skill_dir, repo_dir=cwd, log_tag="worker")
     prompt = (task.get("prompt") or "").replace("{{SKILL_DIR}}", skill_dir)
     from src.kernel.prompt_builder import is_task_business_base_degraded as _is_biz_degraded
     _prompt_biz_url = ("" if _is_biz_degraded(env)
@@ -4535,6 +4994,14 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
             log.info(f"task {tid}: maven workspace cache wired "
                      f"repo={_mvn.get('repo_local') or '-'} "
                      f"seeded={(_mvn.get('preseed') or {}).get('copied') or []}")
+            if _mvn.get("jdk17_home"):
+                log.info(f"task {tid}: jdk17 available: "
+                         f"JAVA_HOME={_mvn.get('jdk17_home')} "
+                         f"candidates={_mvn.get('jdk_candidates')}")
+            elif _mvn.get("jdk_candidates") is not None and not _mvn.get("jdk_java_home_respected"):
+                log.warning(f"task {tid}: no JDK>=17 candidate found on this host "
+                            f"(jvm root scan empty); target>=17 mvn builds will fail "
+                            f"with 'invalid target release' (Issue #6568)")
     except Exception as _mv_e:
         log.warning(f"task {tid}: maven workspace env inject failed: {_mv_e}")
     try:
@@ -4826,6 +5293,7 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
     except CredentialRevokedError:
         log.error(f"task {tid}: credential revoked during execution, killing engine and aborting")
         _kill_stale_engine(task, _backend_for_engine(engine_name))
+        _usage_col.abort()
         _res.dispose()
         _cleanup_task_workdir(task, env)
         raise
@@ -5071,11 +5539,14 @@ async def _startup_liveness():
 
 
 async def _presence_heartbeat_loop(client, runtime_ids, interval: float,
-                                   on_heartbeat=None) -> None:
+                                   on_heartbeat=None, busy_slots_fn=None) -> None:
     while True:
         _touch_liveness_heartbeat()
         try:
-            _resp = await client.heartbeat(runtime_ids)
+            _metrics = None
+            if busy_slots_fn is not None:
+                _metrics = {"busy_slots": int(busy_slots_fn())}
+            _resp = await client.heartbeat(runtime_ids, metrics=_metrics)
             if on_heartbeat is not None:
                 on_heartbeat(_resp)
         except Exception as _e:
@@ -5159,12 +5630,14 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
     _stale_tokens: set = set()
     hermes_active_tids = set()
     _requeue_cooldown = {}
+    _busy_log_at = -1.0e9
     _sid_watchdog_last = 0.0
     _workspace_patrol_last = asyncio.get_running_loop().time()
     last_heartbeat = 0.0
     _empty_ids_warn_at = 0.0
     _empty_ids_warn_interval_s = _empty_ids_warn_interval()
     _capacity_warn_at = -_empty_ids_warn_interval_s
+    _server_engine_cap = 0
     if claim_wait_seconds is None:
         claim_wait_seconds = _claim_wait_seconds_env()
     claim_wait_seconds = max(0.0, float(claim_wait_seconds or 0))
@@ -5176,6 +5649,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
         if _old_tok:
             _stale_tokens.add((tid, _old_tok))
         if _obj:
+            _abort_usage_collector(_obj)
             try:
                 _bk = _backend_for_engine(_obj.get("_engine_name") or "")
                 await asyncio.get_running_loop().run_in_executor(
@@ -5191,8 +5665,26 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
         except Exception as _qe:
             log.debug(f"purge {tid}: drop pending reports skipped: {_qe}")
 
-    def _has_free_slot(engine_name: str = "") -> bool:
+    def _effective_engine_cap() -> int:
+        _count = max(1, len(runtime_ids or []))
+        _cap = _shard_max_concurrent(int(max_concurrent), _count)
+        if _server_engine_cap > 0:
+            _cap = min(_cap, _server_engine_cap)
+        return max(1, int(_cap))
+
+    def _engine_active_count(rid) -> int:
+        try:
+            _rid = int(rid)
+        except (TypeError, ValueError):
+            return 0
+        return sum(1 for _obj in active_task_objs.values()
+                   if isinstance(_obj, dict)
+                   and int(_obj.get("_runtime_id") or 0) == _rid)
+
+    def _has_free_slot(engine_name: str = "", rid=None) -> bool:
         if len(active_sessions) >= max_concurrent:
+            return False
+        if rid is not None and _engine_active_count(rid) >= _effective_engine_cap():
             return False
         if engine_name == "hermes" and hermes_active_tids:
             return False
@@ -5225,9 +5717,11 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
         asyncio.create_task(_report_replay_loop(client), name="worker-report-replay")
     except Exception as e:
         log.warning(f"start report replay loop failed: {e}")
-    asyncio.create_task(_presence_heartbeat_loop(client, runtime_ids, heartbeat_interval,
-                                                 on_heartbeat=_absorb_wake_claims),
-                        name="worker-presence-heartbeat")
+    asyncio.create_task(_presence_heartbeat_loop(
+        client, runtime_ids, heartbeat_interval,
+        on_heartbeat=_absorb_wake_claims,
+        busy_slots_fn=lambda: min(len(active_sessions), int(max_concurrent))),
+        name="worker-presence-heartbeat")
     heartbeat_fail_streak = 0
     HEARTBEAT_FAIL_THRESHOLD = 3
     RE_REGISTER_INTERVAL = _REREGISTER_INTERVAL
@@ -5253,6 +5747,10 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
     VERSION_CHECK_INTERVAL = float(os.environ.get("RUNTIME_VERSION_CHECK_INTERVAL", "3600"))
 
     while True:
+        try:
+            _reap_defunct_children()
+        except Exception as _re:
+            log.debug(f"defunct reap in poll loop failed: {_re}")
         now = asyncio.get_running_loop().time()
         if now - _workspace_patrol_last >= _workspace_patrol_interval():
             _workspace_patrol_last = now
@@ -5284,8 +5782,11 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
         _round_t0 = asyncio.get_running_loop().time()
         _claimed_any = False
         _capacity_skipped = False
+        _busy_this_round = False
         _round_claim_wait = claim_wait_seconds if len(runtime_ids) <= 1 else 0.0
         for rid in _shuffled_rids:
+            if _busy_this_round:
+                break
             try:
                 _claim_resp = None
                 _db_tags = []
@@ -5304,8 +5805,10 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                     _reregister_due = True
                 if _probe_reason == "id_missing":
                     continue
-                if not _has_free_slot(engine_by_rid.get(rid, "")):
+                if not _has_free_slot(engine_by_rid.get(rid, ""), rid):
                     _capacity_skipped = True
+                    if len(active_sessions) >= max_concurrent:
+                        _busy_this_round = True
                     if now - _capacity_warn_at >= _empty_ids_warn_interval_s:
                         _capacity_warn_at = now
                         log.info(
@@ -5409,7 +5912,8 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                        run_token=_run_token)
                 continue
             _block_reason = ""
-            if len(active_sessions) >= max_concurrent:
+            if (len(active_sessions) >= max_concurrent
+                    or _engine_active_count(rid) >= _effective_engine_cap()):
                 _block_reason = "worker_capacity"
             elif e == "hermes" and hermes_active_tids:
                 _block_reason = "hermes_serial"
@@ -5421,12 +5925,21 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 log.warning(
                     f"claimed task {tid} cannot execute ({_block_reason}: sessions "
                     f"{len(active_sessions)}/{max_concurrent}), requeue{_pc_hint}")
+                if _block_reason == "worker_capacity":
+                    _busy_this_round = True
+                    _busy_now = asyncio.get_running_loop().time()
+                    if _busy_now - _busy_log_at >= 60.0:
+                        _busy_log_at = _busy_now
+                        log.info(
+                            f"worker busy: slots {len(active_sessions)}/{max_concurrent}, "
+                            f"requeue {tid}")
                 await _requeue_claimed(tid, sid, _WORKER_CAPACITY_QUEUE_REASON,
                                        run_token=_run_token)
                 continue
             active_sessions.add(sid)
             active_tasks[tid] = sid
             task["_engine_name"] = e
+            task["_runtime_id"] = rid
             task["_claim_time"] = asyncio.get_running_loop().time()
             active_task_objs[tid] = task
             active_run_tokens[tid] = str((task or {}).get("started_at") or "")
@@ -5492,6 +6005,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                 f"reason={_timeout_reason or 'timeout'}), "
                                 f"killing sandbox and failing")
                             _kill_stale_engine(t, _backend_for_engine(e))
+                            _abort_usage_collector(t)
                             record_task_term_cause(
                                 _tid, "task_timeout",
                                 f"cloud watchdog kill after {task_timeout}s")
@@ -5547,6 +6061,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                                     f"child processes and failing" +
                                     (", will retry" if _will_retry else ""))
                                 _kill_stale_engine(t, _backend_for_engine(e))
+                                _abort_usage_collector(t)
                                 if _will_retry:
                                     from src.domains.runtime.engine.worktree_guard import (
                                         wip_snapshot_for_task,
@@ -5803,12 +6318,34 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
         if now - last_heartbeat >= heartbeat_interval:
             _recent_logs = _collect_recent_logs()
             _metrics = _collect_worker_metrics()
+            _metrics["busy_slots"] = min(len(active_sessions), int(max_concurrent))
+            _metrics["max_concurrent"] = _effective_engine_cap()
             _probe_results = _collect_worker_probe_results()
             ok = await client.heartbeat(runtime_ids, log_lines=_recent_logs, metrics=_metrics, probe_results=_probe_results)
             _absorb_wake_claims(ok)
             if ok is not None and ok.get("status") == "ok":
+                if _recent_logs and _heartbeat_logs_accepted(ok):
+                    _ack_sent_logs(_recent_logs)
                 heartbeat_fail_streak = 0
                 log.debug(f"heartbeat ok, ids={runtime_ids}")
+                try:
+                    _corr = ok.get("corrected_max_concurrent")
+                    if _corr is not None and int(_corr) > 0:
+                        _corr_int = max(2, int(_corr))
+                        _server_engine_cap = _corr_int
+                        _total_cap = _corr_int * max(1, len(runtime_ids or []))
+                        if _total_cap < int(max_concurrent):
+                            log.warning(
+                                f"max_concurrent corrected by server: per_engine="
+                                f"{_effective_engine_cap()} total={max_concurrent} -> "
+                                f"{_total_cap}")
+                            max_concurrent = _total_cap
+                        try:
+                            client.worker_max_concurrent_report = _effective_engine_cap()
+                        except Exception as _cre:
+                            log.debug(f"worker max_concurrent report sync skipped: {_cre}")
+                except (TypeError, ValueError) as _ce:
+                    log.debug(f"max_concurrent correction ignored: {_ce}")
                 if _probe_results:
                     _mark_probe_fingerprint_sent(_probe_results)
                 cancelled_tasks = ok.get("cancelled_tasks", [])
@@ -5819,6 +6356,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             _task = active_task_objs.get(_tid)
                             log.warning(f"heartbeat: task {_tid} cancelled, killing engine")
                             if _task:
+                                _abort_usage_collector(_task)
                                 _kill_stale_engine(_task, _backend_for_engine(_task.get("_engine_name", "")))
                             active_sessions.discard(_sid)
                             active_tasks.pop(_tid, None)
@@ -5936,6 +6474,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 hermes_active_tids.discard(_ztid)
                 _zt = active_task_objs.pop(_ztid, None)
                 if _zt:
+                    _abort_usage_collector(_zt)
                     _backend = _backend_for_engine(_zt.get("_engine_name") or "")
                     try:
                         _kill_stale_engine(_zt, _backend)
@@ -5999,6 +6538,7 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 hermes_active_tids.discard(_tid)
                 _task = active_task_objs.pop(_tid, None)
                 if _task:
+                    _abort_usage_collector(_task)
                     _backend = _backend_for_engine(_task.get("_engine_name") or "")
                     try:
                         record_task_term_cause(
@@ -6012,7 +6552,10 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                 else:
                     log.warning(f"sid watchdog: cleaned ghost tid={_tid} sid={_sid} (server status={_state}, no task obj for kill)")
 
-        _idle_interval = _claim_idle_interval(_claimed_any or _capacity_skipped, poll_interval)
+        if _busy_this_round:
+            _idle_interval = max(0.0, float(poll_interval or 0)) * 2
+        else:
+            _idle_interval = _claim_idle_interval(_claimed_any or _capacity_skipped, poll_interval)
         _idle_elapsed = asyncio.get_running_loop().time() - _round_t0
         _idle_sleep = max(0.0, _idle_interval - _idle_elapsed)
         if _wake_event.is_set():
@@ -6143,6 +6686,7 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
             _upgrade_env["SSL_CERT_FILE"] = _ca
         elif _insecure:
             _upgrade_env["CURL_CA_BUNDLE"] = ""
+        _upgrade_env.pop("RUNTIME_MAX_CONCURRENT_TASKS", None)
 
         if is_win:
             log.info(f"Auto-upgrade: running install-worker.ps1 (dir={_install_dir})")
@@ -6266,7 +6810,8 @@ def _start_cli_version_check(log_sink=None):
     def _run():
         try:
             from src.domains.runtime.engine.cli_version_guard import check as _cli_version_check
-            out = _cli_version_check(log=say)
+            _py = "%d.%d.%d" % sys.version_info[:3]
+            out = _cli_version_check(log=say, python_version=_py)
             if out.get("status") == "ok":
                 log.info(f"grape CLI version check ok: {out.get('version')}")
         except Exception as e:
@@ -6311,6 +6856,30 @@ def _ensure_policy_manager_or_exit():
         raise SystemExit(1)
 
 
+def _start_jq_check(log_sink=None):
+    """Issue #6422：运行时 jq 可用性自检，返回探活线程。
+
+    - 技能链路普遍以 `jq -r` 取字段；运行时镜像可能是仅 `exit 3` 的占位桩，
+      非零退出未上报 → 链路静默取空（PR_HEAD 为空 → fetch invalid refspec）。
+    - 实测 `jq --version` + 一次最小取值，不可用时打印显式告警（含退出码与修复建议）。
+    - 探活起子进程，走 daemon 线程不占启动关键路径；warn-only，不阻断 worker 启动。
+    """
+    say = log_sink or (lambda m: log.warning(m))
+
+    def _run():
+        try:
+            from src.domains.runtime.engine.jq_guard import check as _jq_check
+            out = _jq_check(log=say)
+            if out.get("status") == "ok":
+                log.info(f"jq runtime check ok: {out.get('version')}")
+        except Exception as e:  # 任何异常都不得影响 worker 启动
+            log.warning(f"jq runtime check failed (non-blocking): {e}")
+
+    t = _threading.Thread(target=_run, name="jq-runtime-check", daemon=True)
+    t.start()
+    return t
+
+
 def main():
     if sys.platform == "win32":
         try:
@@ -6333,12 +6902,20 @@ def main():
             f.write(str(os.getpid()))
     except Exception:
         pass
+    try:
+        from src.domains.runtime.engine.usage_collect import sweep_dead_snapshots
+        _swept = sweep_dead_snapshots()
+        if _swept:
+            log.info(f"usage snapshot sweep removed {_swept} dead-owner snapshot(s)")
+    except Exception as _sweep_e:
+        log.warning(f"usage snapshot sweep failed: {_sweep_e}")
 
     token = os.environ.get("RUNTIME_TOKEN", "")
     server = os.environ.get("RUNTIME_SERVER_URL", "http://localhost:3000")
     poll = _env_float("RUNTIME_POLL_INTERVAL", 3)
     heartbeat = _env_float("RUNTIME_HEARTBEAT_INTERVAL", 15)
-    max_concurrent = _env_int("RUNTIME_MAX_CONCURRENT_TASKS", 20)
+    from src.domains.runtime.engine.concurrency import resolve_max_concurrent as _resolve_mc
+    max_concurrent = _resolve_mc()
 
     if not token:
         print("RUNTIME_TOKEN not set", file=sys.stderr)
@@ -6363,7 +6940,27 @@ def main():
     except Exception:
         pass
     _start_cli_env_check(log_sink=lambda m: log.warning(m))
+    # 运行时 jq 可用性自检：镜像内 jq 为 exit-3 占位桩时技能链路
+    # `jq -r` 静默取空；启动期实测并在不可用时显式告警（warn-only，不阻断启动）。
+    _start_jq_check(log_sink=lambda m: log.warning(m))
     _start_cli_version_check()
+    try:
+        from src.domains.runtime.engine.dependency_check import (
+            ensure_lock_store_health as _ensure_lock_store_health,
+        )
+        _ls_res = _ensure_lock_store_health(
+            log_sink=lambda m: log.warning(m), attempt_repair=True)
+        _ls_status = str(_ls_res.get("status") or "unknown")
+        if _ls_res.get("ok") and _ls_status == "writable":
+            log.info(f"lock store health: status={_ls_status} "
+                     f"path={_ls_res.get('lock_store_path') or '-'}")
+        else:
+            _ls_diag = _ls_res.get("diagnostic") or {}
+            log.warning(f"lock store health warning: status={_ls_status} "
+                        f"path={_ls_res.get('lock_store_path') or '-'} "
+                        f"repair={_ls_diag.get('repair_action') or '-'}")
+    except Exception as _lse:
+        log.warning(f"lock store startup health check failed: {_lse}")
 
     try:
         from src.domains.runtime.engine.contract_guard import (GUARD_DISABLE_ENV, http_alert_sink,
@@ -6407,6 +7004,7 @@ def main():
     from src.domains.runtime.engine.client import RuntimeClient
 
     async def _amain():
+        nonlocal max_concurrent
         client = RuntimeClient(server, token)
 
         try:
@@ -6436,6 +7034,12 @@ def main():
         _local_skills = _scan_local_skills()
         _touch_liveness_heartbeat()
         try:
+            client.worker_spec_report = str(_collect_worker_metrics().get("spec") or "")
+            client.worker_max_concurrent_report = _shard_max_concurrent(
+                max_concurrent, max(1, len(installed)))
+        except Exception as _wcr_e:
+            log.debug(f"worker concurrency report build skipped: {_wcr_e}")
+        try:
             ids, probe_url = await client.register(installed, device_name=device,
                                                    cli_version=_read_local_worker_version(),
                                                    local_skills=_local_skills)
@@ -6449,6 +7053,18 @@ def main():
         if _register_failed(ids, installed):
             log.error("Register failed (check RUNTIME_TOKEN / server URL)")
             return
+        try:
+            _reg_corr = getattr(client, "last_register_correction", None)
+            if _reg_corr is not None and int(_reg_corr) > 0:
+                _reg_cap = max(2, int(_reg_corr))
+                _reg_total = _reg_cap * max(1, len(ids or []))
+                if _reg_total < int(max_concurrent):
+                    log.warning(
+                        f"max_concurrent corrected by server at register: "
+                        f"total={max_concurrent} -> {_reg_total}")
+                    max_concurrent = _reg_total
+        except (TypeError, ValueError) as _rce:
+            log.debug(f"register max_concurrent correction ignored: {_rce}")
         _clear_credential_terminal()
         global _OBS_SUPPORT
         if probe_url:
@@ -6477,6 +7093,12 @@ def main():
             log.info("Worker sweeper loop started")
         except Exception as e:
             log.warning(f"Worker sweeper loop start failed: {e}")
+
+        try:
+            from src.kernel.config import WORKSPACE_DIR as _ws_dir
+            _sweep_orphans_bg(_ws_dir, "worker-startup")
+        except Exception as _oe:
+            log.warning(f"worker startup orphan sweep dispatch failed: {_oe}")
 
         try:
             await _run_loop(client, ids, poll, heartbeat, max_concurrent, engine_by_rid,
@@ -6516,8 +7138,49 @@ if __name__ == "__main__":
             for _line in _missing:
                 print(f"  - {_line}", file=sys.stderr)
             raise SystemExit(_EXIT_PREFLIGHT_FAILED)
-        print(f"self-check ok: platform={sys.platform} euid_guard={'root' if _euid_is_root else 'nonroot'} "
-              f"task_path_imports=5")
+        try:
+            from src.kernel.session_manager import db as _schema_db
+            from src.domains.runtime.distributed_locks_schema import (
+                REPAIR_HINT as _schema_hint, startup_selfcheck)
+            startup_selfcheck(_schema_db)
+        except Exception as _schema_e:
+            print("self-check FAILED: branch guard runtime schema not ready:", file=sys.stderr)
+            print(f"  - {_schema_e.__class__.__name__}: {_schema_e}", file=sys.stderr)
+            try:
+                print(f"  fix: {_schema_hint}", file=sys.stderr)
+            except Exception:
+                print("  fix: reinstall/upgrade the worker package and run "
+                      "python -m src.domains.runtime.distributed_locks_schema --ensure "
+                      "in the worker install root", file=sys.stderr)
+            raise SystemExit(_EXIT_PREFLIGHT_FAILED)
+        _ls_status = "unknown"
+        _ls_ok = False
+        _ls_recovery = "确认锁库路径及其父目录对运行用户可写、文件系统非只读挂载，或通过 DEVOPS_DB_PATH 指向可写卷；仍失败时重装/升级 worker 包"
+        try:
+            from src.domains.runtime.engine.dependency_check import (
+                ensure_lock_store_health as _ensure_lock_store_health,
+                format_lock_store_diagnostic as _fmt_ls_diag,
+                LOCK_STORE_RECOVERY_HINT as _ls_recovery,
+            )
+            _ls_res = _ensure_lock_store_health(
+                log_sink=lambda m: print(m, file=sys.stderr),
+                attempt_repair=True)
+            _ls_status = str(_ls_res.get("status") or "unknown")
+            _ls_ok = bool(_ls_res.get("ok")) and _ls_status == "writable"
+            if not _ls_ok:
+                _ls_diag = _ls_res.get("diagnostic") or {}
+                print(f"self-check WARNING lock-store status={_ls_status}: "
+                      + _fmt_ls_diag(_ls_diag), file=sys.stderr)
+                print(f"self-check WARNING lock-store recovery: {_ls_recovery}",
+                      file=sys.stderr)
+        except Exception as _ls_err:
+            print(f"self-check WARNING lock-store probe failed: "
+                  f"{type(_ls_err).__name__}: {_ls_err}", file=sys.stderr)
+            print(f"self-check WARNING lock-store recovery: {_ls_recovery}",
+                  file=sys.stderr)
+        _selfcheck_head = ("self-check ok" if _ls_ok else "self-check warning")
+        print(f"{_selfcheck_head}: platform={sys.platform} euid_guard={'root' if _euid_is_root else 'nonroot'} "
+              f"task_path_imports=5 schema=ok lock_store={_ls_status}")
         raise SystemExit(0)
     if _euid_is_root and os.environ.get("GRAPE_ALLOW_ROOT_ENGINE") != "1":
         print("refusing to run the engine as root: workspace files would be root-owned and "

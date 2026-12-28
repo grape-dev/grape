@@ -1,4 +1,4 @@
-import contextlib, errno, hashlib, io, os, re, shutil, subprocess, sys, tarfile, threading
+import ast, contextlib, errno, hashlib, io, os, re, shutil, subprocess, sys, tarfile, threading, urllib.request
 
 try:
     import fcntl
@@ -6,8 +6,9 @@ except Exception:
     fcntl = None
 
 from src.kernel.config import log
-from src.kernel.cli_version import GRAPE_CLI_MIN_VERSION
-from src.kernel.hook_deps import HOOK_DEP_MODULES
+from src.kernel.cli_version import (
+    GRAPE_CLI_MIN_VERSION, parse_version, version_below)
+from src.kernel.hook_deps import HOOK_DEP_MODULES, HOOK_RUNTIME_MODULES
 
 ROOT = os.path.abspath(os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 CACHE_DIR = os.path.join(ROOT, "data", "cache", "worker-package")
@@ -66,6 +67,24 @@ MANIFEST = [
     "src/domains/mgmt/knowledge.py",
     "src/api/merge_gate.py",
     "src/api/contracts_wiring.py",
+    "src/api/deps.py",
+    "src/api/auth_caps.py",
+    "src/api/a2a_dispatch_idempotency.py",
+    "src/api/a2a_skip_nodes.py",
+    "src/api/authz_local.py",
+    "src/api/chat_session_env.py",
+    "src/api/code_version.py",
+    "src/api/contract_versioning.py",
+    "src/api/errors.py",
+    "src/api/event_rule.py",
+    "src/api/exception_handlers.py",
+    "src/api/feedback_status.py",
+    "src/api/health_capabilities.py",
+    "src/api/oauth_token.py",
+    "src/api/patrol.py",
+    "src/api/scene_targets.py",
+    "src/api/session_repo_scope.py",
+    "src/api/startup_selfcheck.py",
     "src/domains/runtime/agents/",
     "src/domains/runtime/engine/",
     "src/domains/runtime/vcs/",
@@ -75,6 +94,8 @@ MANIFEST = [
     "pyproject.toml",
     "scripts/install-codegraph.sh",
     "scripts/codearts_cli_data_provision.sh",
+    "scripts/go_toolchain_probe.py",
+    "scripts/pwsh_toolchain_probe.sh",
 ]
 
 _DEFAULT_MANIFEST = MANIFEST
@@ -263,13 +284,13 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
-def _cleanup_stale_tmp() -> None:
+def _cleanup_stale_tmp(pkg_path: str = PKG_PATH) -> None:
     try:
         names = os.listdir(CACHE_DIR)
     except OSError:
         return
     prefixes = (
-        os.path.basename(f"{PKG_PATH}.tmp."),
+        os.path.basename(f"{pkg_path}.tmp."),
         os.path.basename(f"{WHEELS_DIR}.snap."),
         os.path.basename(f"{WHEELS_DIR}.stage."),
         os.path.basename(f"{WHEELS_DIR}.grape-stage."),
@@ -348,16 +369,28 @@ def _git_retry(args: list[str], retries: int = 3, base_delay: float = 1.0) -> No
                 raise
 
 
+def _grape_wheel_files(whl_dir: str) -> list[str]:
+    """wheels/ 下的 grape CLI 轮子（发行名 `grape` 或 `grape_cli`），排除依赖轮子。"""
+    out = []
+    for f in os.listdir(whl_dir):
+        if not f.endswith(".whl"):
+            continue
+        base = f.split("-", 1)[0].lower()
+        if base in ("grape", "grape_cli"):
+            out.append(f)
+    return out
+def _below_floor_grape_wheels(whl_dir: str) -> list[str]:
+    return [f for f in _grape_wheel_files(whl_dir)
+            if version_below(_wheel_version(f), GRAPE_CLI_MIN_VERSION)]
+
+
 def _ensure_grape_cli_wheel(whl_dir: str) -> str:
     return _ensure_grape_cli_wheel_impl(whl_dir)
 
 
 def _ensure_grape_cli_wheel_impl(whl_dir: str) -> str:
     marker = os.path.join(whl_dir, ".grape-cli-built")
-    try:
-        have = any(f.startswith("grape-") and f.endswith(".whl") for f in os.listdir(whl_dir))
-    except OSError:
-        have = False
+    have = bool(_grape_wheel_files(whl_dir)) and not _below_floor_grape_wheels(whl_dir)
     if have and os.path.isfile(marker):
         return whl_dir
     src = os.path.join(CACHE_DIR, "grape-cli-src")
@@ -383,6 +416,14 @@ def _ensure_grape_cli_wheel_impl(whl_dir: str) -> str:
             _promote_wheels(stage, whl_dir)
         finally:
             shutil.rmtree(stage, ignore_errors=True)
+        for f in _below_floor_grape_wheels(whl_dir):
+            try:
+                os.remove(os.path.join(whl_dir, f))
+                log.warning(
+                    f"worker_package: removed grape wheel below deploy floor "
+                    f"{f} (< {'.'.join(map(str, GRAPE_CLI_MIN_VERSION))})")
+            except Exception as e:
+                log.warning(f"worker_package: failed to remove below-floor grape wheel {f}: {e}")
         with open(marker, "w", encoding="utf-8") as f:
             f.write("built")
         log.info(f"worker_package: grape-cli wheel built into {whl_dir}")
@@ -533,6 +574,30 @@ PY_ARCH_ALIASES = {
 }
 _UV_INSTALL_REQUEST = "3.12"
 
+#: 受限网络兜底：运行包按架构携带静态 jq（包内 jq-<arch>/jq，沿用 python-<arch>/ 布局）。
+#: 包管理器路径被镜像不可达阻断时，安装脚本仍能用包内 jq 完成升级（Issue #6422 复审）。
+#: 构建机有 GitHub 出口且希望随包下发时置 GRAPE_JQ_BUNDLE=1（默认不下载：构建机常无
+#: 该出口，硬等下载会把「打包」变成新的挂起点）。GRAPE_JQ_BIN_DIR 内已存在的二进制
+#: 无论开关都会打包。
+JQ_BIN_DIR = os.path.expanduser(os.environ.get("GRAPE_JQ_BIN_DIR", "~/.local/share/grape/jq"))
+JQ_VERSION = os.environ.get("GRAPE_JQ_VERSION", "1.7.1")
+_JQ_RELEASE_URL = "https://github.com/jqlang/jq/releases/download/jq-{ver}/jq-linux-{suffix}"
+_JQ_ARCH_SUFFIX = {"x86_64": "amd64", "aarch64": "arm64"}
+_JQ_ELF_MACHINE = {"x86_64": 0x3E, "aarch64": 0xB7}
+# ELF 规范常量（source: ELF specification：e_ident EI_MAG 位于偏移 0 长 4 字节；
+# e_machine 位于偏移 18 起 2 字节小端；ELF32/ELF64 头布局一致）。
+_ELF_MAGIC = b"\x7fELF"     # 魔数（EI_MAG，偏移 0 起 4 字节）
+_ELF_HEADER_BYTES = 20      # 覆盖至 e_machine 末端（18 + 2）
+_ELF_MAGIC_OFFSET = 0       # 魔数起始偏移
+_ELF_MACHINE_OFFSET = 18    # e_machine 起始偏移
+_ELF_MACHINE_BYTES = 2      # e_machine 字段长度
+# 来源=五源登记：<undecided: 需要 jq 1.7.1 各架构发布二进制实际体积分布的测量>。
+# INSUFFICIENT DATA TO VERIFY。当前值仅作安全兼容默认（挡 HTML 错误页/半截下载），
+# 无 env 覆盖；登记见 docs/issue-6422/pending-values.md。
+_JQ_MIN_BYTES = 500_000
+#: 进程内短路：首轮补下载失败后，同进程其余打包不再重复等待网络（构建机常无 GitHub 出口）。
+_JQ_FETCH_DISABLED = False
+
 
 def _py_ver_key(py_root: str) -> tuple:
     try:
@@ -646,6 +711,124 @@ def _pythons_fingerprint(pythons: dict[str, str]) -> str:
     return h.hexdigest()[:8]
 
 
+def _jq_binary_ok(path: str, arch: str) -> bool:
+    """静态 jq 是否为该架构的完整体：ELF 魔数 + e_machine 与架构一致 + 体积下界。
+
+    构建机无法执行交叉架构的二进制（aarch64 机跑不了 x86_64 jq），只能静态校验；
+    体积下界挡住 HTML 错误页/半截下载。
+    """
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) < _JQ_MIN_BYTES:
+            return False
+        with open(path, "rb") as fh:
+            head = fh.read(_ELF_HEADER_BYTES)
+        magic_end = _ELF_MAGIC_OFFSET + len(_ELF_MAGIC)
+        if len(head) < _ELF_HEADER_BYTES or head[_ELF_MAGIC_OFFSET:magic_end] != _ELF_MAGIC:
+            return False
+        machine = int.from_bytes(
+            head[_ELF_MACHINE_OFFSET:_ELF_MACHINE_OFFSET + _ELF_MACHINE_BYTES], "little")
+        return machine == _JQ_ELF_MACHINE.get(arch)
+    except Exception:
+        return False
+
+
+def _scan_jq_binaries() -> dict[str, str]:
+    """扫描 GRAPE_JQ_BIN_DIR，返回 {arch: jq 路径}（支持 jq-<arch> 与 <arch>/jq 两种布局）。"""
+    found: dict[str, str] = {}
+    if not os.path.isdir(JQ_BIN_DIR):
+        return found
+    for arch in sorted(_JQ_ARCH_SUFFIX):
+        for cand in (os.path.join(JQ_BIN_DIR, f"jq-{arch}"),
+                     os.path.join(JQ_BIN_DIR, arch, "jq")):
+            if _jq_binary_ok(cand, arch):
+                found[arch] = cand
+                break
+    return found
+
+
+def _fetch_jq(url: str, dest: str, timeout: int = 60) -> None:
+    """下载静态 jq 到 dest：优先 curl（--max-time 硬上界），无 curl 退回 urllib。
+
+    来源=五源登记：timeout=60 / curl --connect-timeout 5 / 子进程 timeout+10 均
+    <undecided: 需要 GitHub release 下载在受限网络下的时延分布测量>，
+    INSUFFICIENT DATA TO VERIFY。当前值仅作安全兼容默认（单次下载封顶），
+    无 env 覆盖（内部默认参数）；登记见 docs/issue-6422/pending-values.md。
+    """
+    curl = shutil.which("curl")
+    if curl:
+        # --connect-timeout 5（undecided，无 env 覆盖）；子进程 timeout+10 为
+        # 给 curl 在 --max-time 后留出报错退出余量的下限（undecided，无 env 覆盖），
+        # 两者登记见函数 docstring 与本文件 _JQ_MIN_BYTES 同款 docs/issue-6422/pending-values.md。
+        r = subprocess.run(
+            [curl, "-fsSL", "--connect-timeout", "5", "--max-time", str(timeout), "-o", dest, url],
+            check=False, capture_output=True, text=True, timeout=timeout + 10)
+        if r.returncode != 0:
+            raise RuntimeError(f"curl rc={r.returncode}: {(r.stderr or '')[-200:]}")
+        return
+    req = urllib.request.Request(url, headers={"User-Agent": "grape-worker-packager"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, "wb") as out:
+        shutil.copyfileobj(resp, out)
+
+
+def _find_jq_binaries() -> dict[str, str]:
+    """定位可打包的静态 jq（按架构）；缺失架构尝试从官方 release 补下载，失败仅告警。
+
+    下载/校验失败不阻断打包：安装脚本在包内无 jq 时回退在线包管理器，仍可完成升级。
+    """
+    global _JQ_FETCH_DISABLED
+    found = _scan_jq_binaries()
+    missing = [a for a in sorted(_JQ_ARCH_SUFFIX) if a not in found]
+    if not missing or _JQ_FETCH_DISABLED \
+            or (os.environ.get("GRAPE_JQ_BUNDLE", "").strip().lower() not in ("1", "true", "yes")):
+        return found
+    try:
+        os.makedirs(JQ_BIN_DIR, exist_ok=True)
+    except Exception as e:
+        log.warning(f"worker_package: cannot create jq dir {JQ_BIN_DIR}: {e}")
+        return found
+    for arch in missing:
+        if _JQ_FETCH_DISABLED:
+            break
+        url = _JQ_RELEASE_URL.format(ver=JQ_VERSION, suffix=_JQ_ARCH_SUFFIX[arch])
+        dest = os.path.join(JQ_BIN_DIR, f"jq-{arch}")
+        tmp = f"{dest}.tmp.{os.getpid()}"
+        try:
+            _fetch_jq(url, tmp)
+            os.replace(tmp, dest)
+            os.chmod(dest, 0o755)
+            if _jq_binary_ok(dest, arch):
+                found[arch] = dest
+                log.info(f"worker_package: fetched static jq {arch} from {url}")
+            else:
+                log.warning(f"worker_package: static jq {arch} failed ELF check ({url})")
+                try:
+                    os.remove(dest)
+                except OSError:
+                    pass
+        except Exception as e:
+            _JQ_FETCH_DISABLED = True
+            log.warning(f"worker_package: fetch static jq {arch} failed: {e}")
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    return found
+
+
+def _jq_fingerprint(bins: dict[str, str]) -> str:
+    """静态 jq 指纹（架构 + 文件 size/mtime），任一变化触发包重建。"""
+    h = hashlib.sha256()
+    for arch in sorted(bins):
+        try:
+            st = os.stat(bins[arch])
+        except Exception:
+            continue
+        h.update(arch.encode("utf-8"))
+        h.update(str(st.st_size).encode())
+        h.update(str(int(st.st_mtime)).encode())
+    return h.hexdigest()[:8]
+
+
 WHEEL_PLATFORMS = [
     ("manylinux2014_x86_64", "linux x86_64"),
     ("manylinux2014_aarch64", "linux aarch64"),
@@ -661,7 +844,10 @@ WORKER_DEPS = ["aiohttp>=3.9", "bcrypt>=4.0", "click>=8.0", "httpx>=0.24",
                "devbox-sdk>=0.1",
                "DBUtils>=3.0",
                "prometheus_client>=0.20",
-               "ruff>=0.6,<0.18"]
+               "ruff>=0.6,<0.18",
+               "opentelemetry-sdk>=1.27,<2",
+               "opentelemetry-exporter-otlp-proto-http>=1.27,<2",
+               "lark-oapi>=1.0"]
 
 _GIT_WHEEL_SOURCES: dict[str, str] = {
     "devbox-sdk":
@@ -937,16 +1123,63 @@ def _wheels_fingerprint() -> str:
     return h.hexdigest()[:8]
 
 
+_VARIANT_DEFAULT = "linux"
+
+
+def normalize_variant(platform: str | None) -> str:
+    """把请求平台归一为打包变体（空/未知 → 默认 Linux 双架构）。"""
+    p = (platform or "").strip().lower()
+    if p in ("windows", "win", "win32", "win64", "win_amd64", "windows_amd64"):
+        return "windows"
+    return _VARIANT_DEFAULT
+
+
+def _bundles_pythons(variant: str) -> bool:
+    """该变体是否捆绑 Linux standalone Python（仅 Windows 变体剥离）。"""
+    return variant != "windows"
+
+
+def _variant_artifact(variant: str) -> tuple[str, str]:
+    """变体对应的缓存包与 VERSION 锚点。
+
+    默认 Linux 变体沿用既有的 PKG_PATH/VERSION_PATH（存量缓存与预热链路不变）；
+    其它变体各自独立文件，防止两个变体互相覆盖缓存。
+    """
+    if variant == _VARIANT_DEFAULT:
+        return PKG_PATH, VERSION_PATH
+    return (os.path.join(CACHE_DIR, f"grape-worker-{variant}.tar.gz"),
+            os.path.join(CACHE_DIR, f"VERSION-{variant}"))
+
+
+def _bundle_py_version(pythons: dict[str, str]) -> str:
+    """包内解释器版本（取最高，如 "3.12"）；无内置解释器返回空串（按构建机版本）。"""
+    import re as _re
+    _vers = []
+    for py_root in pythons.values():
+        _m = _re.search(r"(\d+\.\d+)", os.path.basename(os.path.normpath(py_root)) or "")
+        if _m:
+            _vers.append(tuple(int(x) for x in _m.group(1).split(".")))
+    return ".".join(str(x) for x in max(_vers)) if _vers else ""
+
+
+def _package_version_for(variant: str, force: bool = False) -> str:
+    """按变体取包版本；默认变体走 ``package_version``（保持单参调用契约）。"""
+    if variant == _VARIANT_DEFAULT:
+        return package_version(force=force)
+    return package_version(force=force, variant=variant)
+
+
 _cached_package_version = ""
 _cached_package_version_ts = 0.0
 _PACKAGE_VERSION_TTL = float(os.environ.get("PACKAGE_VERSION_TTL", "60"))
 
 
-def package_version(force: bool = False) -> str:
+def package_version(force: bool = False, *, variant: str = _VARIANT_DEFAULT) -> str:
     import time
     global _cached_package_version, _cached_package_version_ts
     _now = time.monotonic()
-    if not force and _cached_package_version and (_now - _cached_package_version_ts) < _PACKAGE_VERSION_TTL:
+    if variant == _VARIANT_DEFAULT and not force and _cached_package_version \
+            and (_now - _cached_package_version_ts) < _PACKAGE_VERSION_TTL:
         return _cached_package_version
     base = ""
     try:
@@ -961,12 +1194,15 @@ def package_version(force: bool = False) -> str:
         pass
     if not base:
         base = "h-" + _manifest_version()
-    py = _pythons_fingerprint(_scan_pythons())
-    ver = f"{base}-w{_wheels_fingerprint()}-p{py}"
-    _cached_package_version = ver
-    _cached_package_version_ts = _now
+    if _bundles_pythons(variant):
+        py = _pythons_fingerprint(_scan_pythons())
+        ver = f"{base}-w{_wheels_fingerprint()}-p{py}"
+    else:
+        ver = f"{base}-w{_wheels_fingerprint()}-{variant}"
+    if variant == _VARIANT_DEFAULT:
+        _cached_package_version = ver
+        _cached_package_version_ts = _now
     return ver
-
 
 _cached_code_version = ""
 _cached_code_version_ts = 0.0
@@ -1010,33 +1246,100 @@ def _write_sha256sums(tar: tarfile.TarFile, members: list[tuple[str, bytes]]):
     tar.addfile(info, io.BytesIO(content))
 
 
-def _build_async():
+_BUILD_SLOW_SECONDS = float(os.environ.get("WORKER_PACKAGE_BUILD_SLOW_SECONDS", "10"))
+
+
+def _rebuild_trigger_stamp() -> str:
+    h = hashlib.sha256()
+    try:
+        with open(__file__, "rb") as fh:
+            h.update(hashlib.sha256(fh.read()).hexdigest().encode("utf-8"))
+    except Exception:
+        h.update(b"unreadable")
+    h.update(_pythons_fingerprint(_scan_pythons()).encode("utf-8"))
+    h.update(_wheels_fingerprint().encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
+def _stamp_marker_path() -> str:
+    return os.path.join(CACHE_DIR, ".rebuild-stamp")
+
+
+def _current_stamp_value() -> str:
+    return f"{_rebuild_trigger_stamp()}:{worker_code_version()}"
+
+
+def cache_stamp_stale() -> bool:
+    if not os.path.isfile(PKG_PATH):
+        return True
+    try:
+        with open(_stamp_marker_path(), encoding="utf-8") as f:
+            cur = f.read().strip()
+    except Exception:
+        return True
+    return cur != _current_stamp_value()
+
+
+_bg_build_lock = threading.Lock()
+_bg_build_state = {"state": "idle", "since": 0.0, "gen": 0, "error": ""}
+_BG_BUILD_STALE_SECONDS = float(os.environ.get("WORKER_PACKAGE_BG_BUILD_STALE_SECONDS", "900"))
+
+
+def background_build_status() -> dict:
+    with _bg_build_lock:
+        return dict(_bg_build_state)
+
+
+def _finish_bg_build(gen: int, state: str, error: str) -> None:
+    with _bg_build_lock:
+        if _bg_build_state.get("gen") == gen:
+            _bg_build_state.update(state=state, error=error)
+
+
+def _bg_build_worker(gen: int) -> None:
     try:
         build_package()
-        log.info(f"worker_package: async prebuild done -> {PKG_PATH}")
     except Exception as e:
-        log.warning(f"worker_package: async prebuild failed: {e}")
+        log.error(
+            f"worker_package: background build failed: {e}"
+            f" (code={_compute_worker_code_version()})")
+        _finish_bg_build(gen, "failed", str(e)[:200])
+    except BaseException as e:
+        log.error(f"worker_package: background build aborted: {type(e).__name__}: {e}")
+        _finish_bg_build(gen, "failed", f"{type(e).__name__}: {e}"[:200])
+        raise
+    else:
+        _finish_bg_build(gen, "ok", "")
+
+
+def start_background_build() -> dict:
+    import time as _time
+    with _bg_build_lock:
+        if _bg_build_state["state"] == "building":
+            age = _time.monotonic() - float(_bg_build_state.get("since") or 0.0)
+            if age <= _BG_BUILD_STALE_SECONDS:
+                return dict(_bg_build_state)
+            log.warning(
+                f"worker_package: background build running {age:.0f}s > "
+                f"{_BG_BUILD_STALE_SECONDS:.0f}s, treat as stuck and take over")
+        gen = int(_bg_build_state.get("gen") or 0) + 1
+        _bg_build_state.update(state="building", since=_time.monotonic(), gen=gen, error="")
+        snapshot = dict(_bg_build_state)
+    threading.Thread(target=_bg_build_worker, args=(gen,), daemon=True,
+                     name="worker-pkg-bgbuild").start()
+    return snapshot
 
 
 def ensure_package_ready():
-    if os.path.isfile(PKG_PATH):
-        try:
-            with open(VERSION_PATH, encoding="utf-8") as f:
-                cur = f.read().strip()
-        except Exception:
-            cur = ""
-        try:
-            if cur == package_version():
-                return
-        except Exception:
-            pass
-    threading.Thread(target=_build_async, daemon=True, name="worker-pkg-prebuild").start()
+    if os.path.isfile(PKG_PATH) and not cache_stamp_stale():
+        return
+    start_background_build()
 
 
-def _cached_pkg_code_version() -> str:
+def _cached_pkg_code_version(pkg_path: str = PKG_PATH) -> str:
     try:
         import gzip
-        with tarfile.open(PKG_PATH, "r:gz") as tar:
+        with tarfile.open(pkg_path, "r:gz") as tar:
             member = tar.extractfile("grape-worker/VERSION")
             if member is None:
                 return ""
@@ -1045,10 +1348,14 @@ def _cached_pkg_code_version() -> str:
         return ""
 
 
+WORKER_ENTRY_MODULE = "src.domains.runtime.engine.agent"
+
 WORKER_REQUIRED_IMPORTS = (
     "src.domains.runtime.pipeline_status",
-    "src.api.contracts_wiring",
-    *HOOK_DEP_MODULES,
+    *HOOK_RUNTIME_MODULES,
+    "src.api.event_rule",
+    "src.api.deps",
+    "src.api.auth_caps",
 )
 
 
@@ -1070,6 +1377,214 @@ def assert_worker_import_coverage(manifest=None) -> None:
     if missing:
         raise RuntimeError(
             "worker_package: MANIFEST 未覆盖运行期必需模块：" + ", ".join(missing)
+            + "（仓库有文件≠运行进程可 import；补齐 MANIFEST 后再打包）")
+
+
+def _worker_module_file(dotted: str) -> str | None:
+    base = os.path.join(ROOT, *dotted.split("."))
+    for cand in (base + ".py", os.path.join(base, "__init__.py")):
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _worker_modules_from_import(node) -> list[str]:
+    out: list[str] = []
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            if alias.name == "src" or alias.name.startswith("src."):
+                out.append(alias.name)
+        return out
+    if not isinstance(node, ast.ImportFrom) or node.level != 0 or not node.module:
+        return out
+    module = node.module
+    if module == "src":
+        for alias in node.names:
+            cand = "src." + alias.name
+            if _worker_module_file(cand):
+                out.append(cand)
+        return out
+    if not module.startswith("src."):
+        return out
+    resolved = False
+    for alias in node.names:
+        cand = module + "." + alias.name
+        if _worker_module_file(cand):
+            out.append(cand)
+            resolved = True
+    if not resolved:
+        out.append(module)
+    return out
+
+
+def _worker_api_import_edges(path: str) -> tuple[list[str], list[str]]:
+    strict: list[str] = []
+    lazy: list[str] = []
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        tree = ast.parse(fh.read())
+
+    def _collect(stmts, bucket: list[str]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.Try):
+                for handler in stmt.handlers:
+                    _collect(handler.body, lazy)
+                _collect(stmt.orelse, lazy)
+                _collect(stmt.finalbody, lazy)
+                _collect(stmt.body, lazy)
+                continue
+            if isinstance(stmt, ast.If):
+                if "TYPE_CHECKING" in ast.unparse(stmt.test):
+                    continue
+                _collect(stmt.body, bucket)
+                _collect(stmt.orelse, bucket)
+                continue
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                for node in ast.walk(stmt):
+                    lazy.extend(_worker_modules_from_import(node))
+                continue
+            for node in ast.walk(stmt):
+                bucket.extend(_worker_modules_from_import(node))
+
+    _collect(tree.body, strict)
+    lazy_api = [m for m in lazy if m == "src.api" or m.startswith("src.api.")]
+    return sorted(set(strict)), sorted(set(lazy_api))
+
+
+def _worker_api_import_graph() -> tuple[list[str], list[str]]:
+    seen: set[str] = set()
+    queue: list[str] = [WORKER_ENTRY_MODULE, *WORKER_REQUIRED_IMPORTS]
+    api_mods: list[str] = []
+    lazy_mods: set[str] = set()
+    while queue:
+        dotted = queue.pop(0)
+        if dotted in seen:
+            continue
+        seen.add(dotted)
+        fp = _worker_module_file(dotted)
+        if not fp:
+            continue
+        strict, lazy = _worker_api_import_edges(fp)
+        lazy_mods.update(lazy)
+        if dotted == "src" or dotted.startswith("src."):
+            api_mods.append(dotted)
+        for child in strict:
+            if child not in seen:
+                queue.append(child)
+    return sorted(api_mods), sorted(lazy_mods)
+
+
+def worker_api_import_closure(manifest=None) -> list[tuple[str, str]]:
+    api_mods, _lazy = _worker_api_import_graph()
+    missing: list[tuple[str, str]] = []
+    for dotted in api_mods:
+        fp = _worker_module_file(dotted)
+        if not fp:
+            continue
+        rel = os.path.relpath(fp, ROOT).replace(os.sep, "/")
+        if not _manifest_covers(rel, manifest):
+            missing.append((dotted, rel))
+    return sorted(missing)
+
+
+def worker_api_lazy_imports() -> list[str]:
+    _api_mods, lazy = _worker_api_import_graph()
+    return lazy
+
+
+def assert_worker_api_import_closure(manifest=None) -> None:
+    missing = worker_api_import_closure(manifest)
+    if missing:
+        raise RuntimeError(
+            "worker_package: MANIFEST 未覆盖运行期必需模块："
+            + ", ".join(f"{dotted} -> {rel}" for dotted, rel in missing)
+            + "（仓库有文件≠运行进程可 import；补齐 MANIFEST 后再打包）")
+    lazy = worker_api_lazy_imports()
+    if lazy:
+        log.info(f"worker_package: src.api lazy imports (not fail-fast): {lazy}")
+
+
+WORKER_MANIFEST_IMPORT_PREFIXES = ("src.api", "src.kernel")
+
+
+def _worker_manifest_py_files(manifest=None) -> list[str]:
+    items = manifest if manifest is not None else MANIFEST
+    files: set[str] = set()
+    for item in items:
+        path = os.path.join(ROOT, item)
+        if os.path.isdir(path):
+            for root, dirs, names in os.walk(path):
+                dirs[:] = sorted(d for d in dirs if d not in _EXCLUDE_DIR_NAMES)
+                for name in sorted(names):
+                    if name.endswith(".py"):
+                        files.add(os.path.join(root, name))
+        elif item.endswith(".py") and os.path.isfile(path):
+            files.add(path)
+    return sorted(files)
+
+
+def _worker_manifest_top_level_imports(path: str) -> list[str]:
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        tree = ast.parse(fh.read())
+    found: set[str] = set()
+
+    def _matches(name: str) -> bool:
+        return any(name == p or name.startswith(p + ".")
+                   for p in WORKER_MANIFEST_IMPORT_PREFIXES)
+
+    def _collect(stmts) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.Try):
+                continue
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(stmt, ast.If):
+                if "TYPE_CHECKING" in ast.unparse(stmt.test):
+                    continue
+                _collect(stmt.body)
+                _collect(stmt.orelse)
+                continue
+            if isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    if _matches(alias.name):
+                        found.add(alias.name)
+                continue
+            if isinstance(stmt, ast.ImportFrom):
+                if stmt.level != 0 or not stmt.module:
+                    continue
+                module = stmt.module
+                if module in WORKER_MANIFEST_IMPORT_PREFIXES:
+                    for alias in stmt.names:
+                        cand = module + "." + alias.name
+                        if _worker_module_file(cand):
+                            found.add(cand)
+                elif _matches(module):
+                    found.add(module)
+
+    _collect(tree.body)
+    return sorted(found)
+
+
+def worker_manifest_import_closure(manifest=None) -> list[tuple[str, str, str]]:
+    missing: list[tuple[str, str, str]] = []
+    for fp in _worker_manifest_py_files(manifest):
+        rel = os.path.relpath(fp, ROOT).replace(os.sep, "/")
+        for dotted in _worker_manifest_top_level_imports(fp):
+            target = _worker_module_file(dotted)
+            if not target:
+                continue
+            target_rel = os.path.relpath(target, ROOT).replace(os.sep, "/")
+            if not _manifest_covers(target_rel, manifest):
+                missing.append((rel, dotted, target_rel))
+    return sorted(missing)
+
+
+def assert_worker_manifest_import_closure(manifest=None) -> None:
+    missing = worker_manifest_import_closure(manifest)
+    if missing:
+        raise RuntimeError(
+            "worker_package: MANIFEST 未覆盖顶层依赖模块："
+            + ", ".join(f"{src} -> {dotted} -> {rel}"
+                        for src, dotted, rel in missing)
             + "（仓库有文件≠运行进程可 import；补齐 MANIFEST 后再打包）")
 
 
@@ -1102,7 +1617,7 @@ def _verify_hook_dep_closure(pkg_path: str) -> None:
         try:
             r = subprocess.run(
                 [sys.executable, "-I", "-c", code, os.path.join(tmp, "grape-worker"),
-                 *HOOK_DEP_MODULES],
+                 *HOOK_RUNTIME_MODULES],
                 check=False, capture_output=True, text=True, timeout=180,
             )
         except Exception as e:
@@ -1112,17 +1627,17 @@ def _verify_hook_dep_closure(pkg_path: str) -> None:
         if r.returncode != 0:
             raise RuntimeError(
                 "worker package closure check failed: hook deps "
-                f"{HOOK_DEP_MODULES} not importable from built package "
+                f"{HOOK_RUNTIME_MODULES} not importable from built package "
                 f"(rc={r.returncode}): {(r.stderr or r.stdout or '').strip()[-500:]}")
 
 
 def _cache_is_current() -> bool:
     try:
-        with open(VERSION_PATH, encoding="utf-8") as f:
+        with open(_stamp_marker_path(), encoding="utf-8") as f:
             cur = f.read().strip()
     except Exception:
         cur = ""
-    if not (os.path.isfile(PKG_PATH) and cur == package_version()):
+    if not (os.path.isfile(PKG_PATH) and cur == _current_stamp_value()):
         return False
     _stamp = _cached_pkg_code_version()
     _code = _compute_worker_code_version()
@@ -1167,18 +1682,26 @@ def _snapshot_dep_gaps(whl_snap: str, whl_dir: str,
     return sorted(snap_missing - shared_missing), sorted(snap_missing & shared_missing)
 
 
-def build_package(*, validate_manifest: bool = True) -> str:
+def build_package(*, validate_manifest: bool = True, platform: str | None = None) -> str:
+    variant = normalize_variant(platform)
+    bundles_py = _bundles_pythons(variant)
+    pkg_path, version_path = _variant_artifact(variant)
     if validate_manifest and MANIFEST is _DEFAULT_MANIFEST:
         assert_worker_import_coverage()
+        assert_worker_api_import_closure()
+        assert_worker_manifest_import_closure()
     os.makedirs(CACHE_DIR, exist_ok=True)
-    if _cache_is_current():
+    if variant == _VARIANT_DEFAULT and _cache_is_current():
         return PKG_PATH
+    import time as _time
+    _t0 = _time.monotonic()
 
-    pythons = _find_pythons()
-    ver = package_version(force=True)
+    pythons = _find_pythons() if bundles_py else {}
+    jq_bins = _find_jq_binaries()
+    ver = _package_version_for(variant, force=True)
     code_ver = _compute_worker_code_version()
 
-    tmp = f"{PKG_PATH}.tmp.{os.getpid()}.{threading.get_ident()}"
+    tmp = f"{pkg_path}.tmp.{os.getpid()}.{threading.get_ident()}"
     members: list = []
     py_ver = ""
     if pythons:
@@ -1206,8 +1729,10 @@ def build_package(*, validate_manifest: bool = True) -> str:
             f"{_whl_unavailable_deps} (offline installs of these will fall back online)")
     if pythons:
         log.info(f"worker_package: bundling python per-arch: {sorted(pythons)}")
-    else:
+    elif bundles_py:
         log.warning("worker_package: no python to bundle (system python required on worker)")
+    else:
+        log.info(f"worker_package: {variant} variant bundles no python (host python + wheels)")
     try:
         with tarfile.open(tmp, "w:gz") as tar:
             _seen: set[str] = set()
@@ -1265,6 +1790,17 @@ def build_package(*, validate_manifest: bool = True) -> str:
                                 members.append((arc, fh.read()))
                     except Exception as e:
                         log.warning(f"worker_package: add python {arch}/{r} failed: {e}")
+            # 静态 jq（按架构分目录 jq-<arch>/jq）：包管理器镜像不可达时的兜底，
+            # install-worker.sh 的 _install_bundled_jq 按 TARGET_ARCH 取。
+            for arch in sorted(jq_bins):
+                fp = jq_bins[arch]
+                arc = f"grape-worker/jq-{arch}/jq"
+                try:
+                    tar.add(fp, arcname=arc, filter=_tar_filter)
+                    with open(fp, "rb") as fh:
+                        members.append((arc, fh.read()))
+                except Exception as e:
+                    log.warning(f"worker_package: add jq {arch} failed: {e}")
             _write_sha256sums(tar, members)
         if validate_manifest and MANIFEST is _DEFAULT_MANIFEST:
             _verify_hook_dep_closure(tmp)
@@ -1273,22 +1809,26 @@ def build_package(*, validate_manifest: bool = True) -> str:
         if _pkg_file_token(PKG_PATH) != pkg_token:
             pkg_token, pkg_stamp = None, ""
         with _build_lock, _crossproc_lock():
-            _cleanup_stale_tmp()
+            _cleanup_stale_tmp(pkg_path)
             if _cache_usable_cheap(ver, code_ver, pkg_stamp, pkg_token):
                 try:
                     os.remove(tmp)
                 except OSError:
                     pass
                 return PKG_PATH
-            os.replace(tmp, PKG_PATH)
-            with open(VERSION_PATH, "w", encoding="utf-8") as f:
+            os.replace(tmp, pkg_path)
+            with open(version_path, "w", encoding="utf-8") as f:
                 f.write(ver)
         return PKG_PATH
-    except BaseException:
+    except BaseException as e:
         try:
             os.remove(tmp)
         except OSError:
             pass
+        log.error(
+            f"worker_package: build failed after {_time.monotonic() - _t0:.1f}s: "
+            f"pkg={_cached_pkg_code_version() or 'none'} "
+            f"code={_compute_worker_code_version()} err={e}")
         raise
     finally:
         shutil.rmtree(whl_snap, ignore_errors=True)

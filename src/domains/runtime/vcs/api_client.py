@@ -57,6 +57,7 @@ _REF_404_TTL_MIN = 60
 _REF_404_TTL_MAX = 300
 _REF_404_MAX_ENTRIES_ENV = "GRAPE_VCS_REF_404_MAX_ENTRIES"
 _REF_404_MAX_ENTRIES_DEFAULT = 10000
+REF_404_PERMANENT_TTL = 24 * 60 * 60
 
 
 def _ref_404_max_entries() -> int:
@@ -99,8 +100,9 @@ def get_cached_ref_404(repo_key: str, ident) -> "dict | None":
     return None
 
 
-def remember_ref_404(repo_key: str, ident, detail: str = "", *, warn: bool = True) -> dict:
-    ttl = ref_404_neg_cache_ttl()
+def remember_ref_404(repo_key: str, ident, detail: str = "", *, warn: bool = True,
+                     ttl: "int | None" = None) -> dict:
+    ttl = ref_404_neg_cache_ttl() if ttl is None else max(_REF_404_TTL_MIN, int(ttl))
     payload = {"error": "HTTP 404", "status_code": 404, "error_code": "ref_not_found",
                "detail": str(detail or "")[:_LOG_BODY_MAX], "neg_cached": True}
     now = time.monotonic()
@@ -548,9 +550,12 @@ class VcsApiClient:
 
     def list_pr_comments(self, pr_number: int, per_page: int = 100,
                          max_pages: int = 20, timeout: int = 30) -> list:
+        if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
+            raise ValueError(f"PR number must be a positive integer: {pr_number!r}")
         card = self._platform_card()
         if card is None:
-            return []
+            raise RuntimeError(
+                f"PR comments unavailable: provider {self.provider!r} has no platform card")
         if card.dialect == "gitlab":
             _base = f"/projects/{self._project_path}/merge_requests/{pr_number}/notes"
         elif (getattr(card, "pr_comment_endpoint", "") or "pulls") == "issues":
@@ -562,7 +567,11 @@ class VcsApiClient:
         for _page in range(1, max_pages + 1):
             _resp = self._request(
                 "GET", f"{_base}?per_page={per_page}&page={_page}", timeout=timeout)
-            if not isinstance(_resp, list) or not _resp:
+            if not isinstance(_resp, list):
+                raise RuntimeError(
+                    f"PR comments unavailable: provider {self.provider!r} "
+                    f"returned {type(_resp).__name__} for PR #{pr_number} page {_page}")
+            if not _resp:
                 break
             if _resp == _prev:
                 break
@@ -603,7 +612,9 @@ class VcsApiClient:
             f"/repos/{self.owner}/{self.repo}/issues", "/issues"), data,
             form=_form, timeout=timeout)
 
-    def get_issue(self, issue_number: int, timeout: float = 30.0) -> dict:
+    def get_issue(self, issue_number: int, timeout: float = 30.0, *,
+                  quiet_404: bool = False,
+                  neg_cache_ttl: "int | None" = None) -> dict:
         from src.kernel.repo_key import to_repo_key
         _rk = to_repo_key(f"{self.owner}/{self.repo}", self.provider)
         _cached = get_cached_ref_404(_rk, issue_number)
@@ -616,7 +627,8 @@ class VcsApiClient:
             return d
         if isinstance(d, dict) and str(d.get("status_code", "")) == "404":
             return remember_ref_404(_rk, issue_number,
-                                    str(d.get("detail", "") or ""))
+                                    str(d.get("detail", "") or ""),
+                                    warn=not quiet_404, ttl=neg_cache_ttl)
         return d
 
     def _ability(self, name: str, default: bool = False) -> bool:

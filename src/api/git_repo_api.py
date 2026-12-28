@@ -22,7 +22,7 @@ from src.api.auth_caps import (ISSUE_CLOSE, ISSUE_COMMENT, ISSUE_WRITE, PR_COMME
                                 REPO_MERGE, REPO_READ, auth_type_of,
                                 SESSION_TOKEN, SESSION_TOKEN_SCOPE_DENIED, TAKEOVER,
                                 USER_SCOPE, has_capability,
-                                has_scope)
+                                has_scope, is_api_key)
 from src.api.session_repo_scope import (
     CAP_ARTIFACTS_CLEAN,
     CAP_ISSUES_COMMENT,
@@ -45,6 +45,7 @@ from src.kernel.credential_errors import (
     CredentialFailureLayer,
     attribute_message,
     auth_failure_fields,
+    repo_key_label,
 )
 from src.kernel import config as _kconfig
 from src.kernel.config import log
@@ -61,6 +62,13 @@ from src.domains.runtime.vcs.providers import (
     translate_query_state,
 )
 from src.domains.runtime.vcs.providers import _MODULES as _PROVIDER_MODULES
+from src.domains.runtime.vcs.comment_id import (
+    extract_hex_comment_id,
+    is_hex_comment_id,
+    normalize_comment_id,
+    normalize_comment_record,
+    normalize_comment_records,
+)
 
 from src.domains.runtime.vcs.git_repo_support import (
     _LABELS_WRITE_ACTION_HINT,
@@ -705,20 +713,50 @@ _PR_COMMENTS_FETCH_CAP = 20
 
 
 def _pull_comment_numeric_id(obj) -> int | None:
-    if not isinstance(obj, dict):
-        return None
-    for key in ("note_id", "id"):
-        v = obj.get(key)
-        if v is None or isinstance(v, bool):
-            continue
-        if isinstance(v, int):
-            if v > 0:
-                return v
-        elif isinstance(v, str) and v.strip().isdigit():
-            n = int(v.strip())
-            if n > 0:
-                return n
-    return None
+    """从评论对象取合法数字 id（note_id/id/comment_id 数字/纯数字串）。
+
+    Issue #3608/#7497：十六进制 id 不是落库凭据，此处不认。
+    """
+    return normalize_comment_id(obj) if isinstance(obj, dict) else None
+
+
+def _normalize_pull_comment(obj):
+    return normalize_comment_record(obj, ensure_note_id=True)
+
+
+def _project_pull_comments(resp):
+    return normalize_comment_records(resp, ensure_note_id=True)
+
+
+def _pr_comment_list_path(p: str, number) -> str:
+    """PR comment listing follows the same channel create writes to (github=issues)."""
+    _endpoint = _pr_comment_endpoint(p)
+    if _endpoint not in ("pulls", "issues"):
+        raise HTTPException(status_code=502, detail={
+            "code": 502,
+            "error_code": "pr_comments_unavailable",
+            "reason": "unsupported_pr_comment_endpoint",
+            "message": f"PR 评论检索不可用：provider {p} 的评论通道配置非法（{_endpoint!r}）",
+        })
+    return f"/{_endpoint}/{number}/comments"
+
+
+def _require_pr_comments_list(resp, p: str, owner: str, repo: str, number):
+    if isinstance(resp, list):
+        return resp
+    _snippet = _redact_upstream_snippet(resp)
+    raise HTTPException(status_code=502, detail={
+        "code": 502,
+        "error_code": "pr_comments_unavailable",
+        "reason": "pr_comments_list_unavailable",
+        "provider": p,
+        "repository": f"{owner}/{repo}",
+        "number": number,
+        "upstream_type": type(resp).__name__,
+        "message": (f"PR 评论检索不可用：provider {p} 返回了非列表响应，"
+                    "不能视为该 PR 没有评论"),
+        "upstream_snippet": _snippet,
+    })
 
 
 def _pull_comment_sort_key(item: dict) -> tuple:
@@ -728,11 +766,12 @@ def _pull_comment_sort_key(item: dict) -> tuple:
 
 def _fetch_pull_comments(p: str, owner: str, repo: str, number: int, token: str):
     _cache: dict[int, object] = {}
+    _list_path = _pr_comment_list_path(p, number)
 
     def _page(page_no: int):
         if page_no not in _cache:
             _cache[page_no] = _vcs_req(
-                p, "GET", _vcs_url(owner, repo, f"/pulls/{number}/comments",
+                p, "GET", _vcs_url(owner, repo, _list_path,
                                    {"page": page_no,
                                     "per_page": _PR_COMMENTS_MAX_PER_PAGE}, p), token)
         return _cache[page_no]
@@ -828,14 +867,19 @@ def _comment_matches_id(comment, comment_id) -> bool:
     if not cid:
         return False
     return any(str(comment.get(k)).strip() == cid
-               for k in ("note_id", "id", "comment_id")
+               for k in ("note_id", "id", "comment_id", "id_hex", "node_id",
+                         "hex_id", "discussion_id")
                if comment.get(k) is not None)
 
 
 def _comment_readback_id(resp) -> str:
+    """create 响应里可用于回读的 id（优先规范化后的数字 id，其次原始兼容字段）。"""
     if not isinstance(resp, dict):
         return ""
-    for key in ("note_id", "id", "comment_id"):
+    numeric = normalize_comment_id(resp)
+    if numeric is not None:
+        return str(numeric)
+    for key in ("note_id", "id", "comment_id", "id_hex", "node_id", "hex_id"):
         value = resp.get(key)
         if value is None or isinstance(value, bool):
             continue
@@ -947,22 +991,35 @@ def _pr_labels_via_issues(provider: str) -> bool:
     card = get_platform_card(provider)
     return bool(getattr(card, "pr_labels_via_issues", False))
 
-def _provider(request: Request,
-              user: dict = Depends(get_current_user_or_api_key)) -> str:
-    from src.kernel.repo_key import parse_repo_key, provider_for_repo
-    p = ""
-    raw_rk = str(user.get("repo_key") or "")
-    if ":" in raw_rk:
-        p = parse_repo_key(raw_rk)[0] or ""
-    if not p and request is not None:
-        owner = str(request.path_params.get("owner") or "")
-        repo = str(request.path_params.get("repo") or "")
-        if owner and repo:
-            repo_key_hint = (str(request.query_params.get("repo_key") or "")
-                             or str(request.headers.get("X-Repo-Key") or ""))
-            p = provider_for_repo(f"{owner}/{repo}", repo_key_hint)
-    if not p:
-        p = "gitcode"
+def _validate_comment_number(number, label: str, provider: str) -> None:
+    """Issue #7497: reject non-positive comment targets before any upstream call."""
+    if isinstance(number, bool) or number is None:
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "invalid_comment_number",
+            "message": f"{label} 编号必须是正整数（实际：{number!r}）"})
+    if isinstance(number, int):
+        if number > 0:
+            return
+    else:
+        text = str(number).strip()
+        if text.isdigit() and int(text) > 0:
+            return
+        if label == "Issue" and _pflag(provider, "ISSUE_IDENT_STR", False):
+            return
+    raise HTTPException(status_code=400, detail={
+        "code": 400, "error_code": "invalid_comment_number",
+        "message": f"{label} 编号必须是正整数（实际：{number!r}）"})
+
+
+def _provider(user: dict = Depends(get_current_user_or_api_key)) -> str:
+    """Git provider（gitcode/github）：由认证 token 的 repo_key 前缀派生，不接受调用方参数。
+
+    单一信息源：token 签发时 repo_key 即带前缀（gitcode:/github:），
+    不需要也不再接受 X-Git-Provider / provider query——消除双信息源错配
+    （见 docs/weekly-02/git-repo-provider-from-token-design.md）。
+    """
+    from src.kernel.repo_key import parse_repo_key
+    p = parse_repo_key(user.get("repo_key") or "")[0] or "gitcode"
     if not _is_supported_provider(p):
         raise HTTPException(status_code=403, detail={"code": 403, "message": f"Git provider 未接入: {p}"})
     return p
@@ -1843,9 +1900,27 @@ def _repo_token(owner: str, repo: str, user: dict, provider: str = "",
             return ""
 
     if has_capability(user, USER_SCOPE):
+        # 安全门 A：用户级身份（grape_ API Key / Web JWT）先做平台级仓库归属校验——
+        # managed_repos 不含目标仓即 403 repo_scope（未到达上游）；tk_/tko_ 不走本分支。
+        from src.api.deps import user_manages_repo
+        if not user_manages_repo(str(user.get("id") or ""), rk):
+            _noown_msg = (f"仓库 {repo_key_label(rk)} 不在你的托管/成员列表，"
+                          "用户级凭据不能操作他人仓库")
+            _noown_detail = {"code": 403, "error_code": "repo_scope_denied",
+                             "message": _noown_msg}
+            _noown_detail.update(auth_failure_fields(
+                403, _noown_msg, layer=CredentialFailureLayer.REPO_SCOPE.value))
+            raise HTTPException(status_code=403, detail=_noown_detail)
         tok = _user()
         if tok:
             return _IdentToken(tok, _ident, "user")
+        # 归属校验已在分支入口放行：API Key 本人 token 缺失时回退仓库 bot，
+        # 回退只发生在用户自己托管的仓上，并留审计 provenance=bot + repo_key。
+        if is_api_key(user):
+            tok = _bot()
+            if tok:
+                _audit_bot_credential(user, rk, provider)
+                return _IdentToken(tok, _ident, "user")
         raise HTTPException(status_code=424, detail={
             "code": 424, "error_code": "CREDENTIAL_NOT_CONFIGURED",
             "message": f"用户未配置可用的 {provider} token，无法以本人身份执行该仓库操作"})
@@ -3840,7 +3915,10 @@ def _attach_credential_notice(payload, user, p: str, owner: str, repo: str):
                         "default (GitCode/GitHub: creation ascending), so the newest comment is the "
                         "last item of the last page — stable for 'latest' determination. A "
                         "non-array upstream shape is reported as 502 (never silently degraded to "
-                        "an empty comment list).",
+                        "an empty comment list). Issue #7497: each item's `id` is a numeric JSON "
+                        "integer matching `comments create`; the original hex id (if any) is kept "
+                        "in `id_hex`. The issue number must be a positive integer (non-positive "
+                        "returns 400 before any upstream call).",
             openapi_extra=_comments_envelope_schema())
 def list_issue_comments(owner: str, repo: str, number: int | str,
                         page: int = Query(1, ge=1, description="页码（1-based）"),
@@ -3851,9 +3929,17 @@ def list_issue_comments(owner: str, repo: str, number: int | str,
                                                        "array=顶层数组全量（兼容期逃生口，jq '.[]' 直接可用）"),
                         user: dict = Depends(get_current_user_or_api_key),
                         p: str = Depends(_provider)):
-    _reset_credential_notice()
+    """Issue #4092：issue 评论分页（终结「单次固定 20 条且无 total」的定位困难）。
+
+    - 上游逐页拉全量 → total/has_more 基于全量集合（不静默截断）
+    - per_page=0 → 显式全量（逃生口）；超 100 夹取 100（不 400，防流水线中断）
+    - shape=array → 顶层数组全量（兼容期，既有 `jq '.[]'` 消费方零回归）
+    """
+    _validate_comment_number(number, "Issue", p)
+    _reset_credential_notice()      # #7347：请求入口清空，防线程复用时上一请求的提示串场
     items, truncated = _fetch_all_issue_comments(owner, repo, number,
                                                  _repo_token(owner, repo, user, p), p)
+    items = normalize_comment_records(items)
     if shape == "array":
         return items
     page = max(1, int(page))
@@ -3918,6 +4004,15 @@ def _comment_issue_ref(comment: dict) -> "str | None":
 def get_issue_comment(owner: str, repo: str, number: int | str, comment_id: str,
                       user: dict = Depends(get_current_user_or_api_key),
                       p: str = Depends(_provider)):
+    """Issue #4092：按 comment id 精读单条评论（id 级取证 / 回执去重）。
+
+    ① 扁平单条端点优先（一次调用，但仅当归属可证明且等于 {number} 时采信）；
+    ② 平台不提供（404/405/501）、归属不匹配或无归属字段 → 回退本 Issue 逐页扫描
+    （与 comments list 同口径，任何 provider 都能按 id 定位）；
+    ③ 仍未命中 → 404 带 id；若扁平端点证明该 id 属于同仓其它 Issue，文案点名该 Issue。
+    权限类错误（401/403 等）直接透传，不回退成 404。
+    """
+    _validate_comment_number(number, "Issue", p)
     target_ref = _normalize_issue_ref(number)
     token = _repo_token(owner, repo, user, p)
     flat_comment = None
@@ -3931,11 +4026,12 @@ def get_issue_comment(owner: str, repo: str, number: int | str, comment_id: str,
         if isinstance(resp, dict) and str(comment_id) in _comment_id_candidates(resp):
             flat_comment = resp
             if _comment_issue_ref(resp) == target_ref:
-                return resp
+                return normalize_comment_record(resp)  # 归属可证明且属于本 Issue → 一次命中
+            # 归属不匹配 / 无归属字段 → 不采信（扁平端点是仓库范围的），走本 Issue 扫描
     for _page_no, data in _iter_issue_comment_pages(owner, repo, number, token, p):
         for item in data:
             if isinstance(item, dict) and str(comment_id) in _comment_id_candidates(item):
-                return item
+                return normalize_comment_record(item)
     other_ref = _comment_issue_ref(flat_comment) if flat_comment else None
     if other_ref and other_ref != target_ref:
         raise HTTPException(status_code=404, detail={
@@ -3949,10 +4045,17 @@ def get_issue_comment(owner: str, repo: str, number: int | str, comment_id: str,
                    f"--repo {repo} --number {number} --per_page 100` 逐页遍历定位。"})
 
 
-@router.post("/{owner}/{repo}/issues/{number}/comments", operation_id="gitrepo_issues_comments_create", summary="Create issue comment", description="Creates a comment on an issue (body required).", openapi_extra=_write_idempotency_contract())
+@router.post("/{owner}/{repo}/issues/{number}/comments", operation_id="gitrepo_issues_comments_create",
+             summary="Create issue comment",
+             description="Creates a comment on an issue (body required). Issue #7497: the response `id` retains its original (hex string) form for backward compatibility; the numeric id is in `note_id` (use it for update/delete); `id_hex` is an alias for the hex id. The issue number must be a positive integer (non-positive/non-numeric returns 400 with a readable message before any upstream call).",
+             openapi_extra=_write_idempotency_contract())
 @audited
 def create_issue_comment(owner: str, repo: str, number: int | str, body: CommentBody,
                          user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
+    _validate_comment_number(number, "Issue", p)
+    # Issue #2225 P1（QA 裁定 11-16）：评论正文落上游前过一致性断言——目标 Issue 或正文
+    # 主语锚点与当前会话任务不一致（暂存被覆写）→ 409 且无线上写入。讨论区 chat 会话
+    # 代发的用户真实回复不经断言（resolve 对 chat fail-open）。
     _capability_guard(owner, repo, user, p, CAP_ISSUES_COMMENT)
     _guard_ctx = _release_guard_reject(user, operation=f"issues comment #{number}",
                                        target_issue=number,
@@ -4022,17 +4125,34 @@ def create_issue_comment(owner: str, repo: str, number: int | str, body: Comment
             "issue", number, _comment_id, fallback={"used": False,
                                                     "target_object": "issue"},
             upstream=resp))
-    _report_slot_bind(_slot_repo_key, _report_slot, _comment_id, "issues", number)
+    # Issue #453 代发台账（S12 写入点1）：评论入账，webhook 回流按评论 ID 对账。
+    # 写侧语义净化（issue-comment-resume-outbound-ledger-fix-design.md §2.2）：台账本质是「系统自回帖
+    # 回声抑制」。讨论区经 chat agent 会话（agent_type=chat，_repo_token 解析为**用户 token**）代发的评论
+    # 是用户真实回复（正遭受 awaiting_input 恢复所需），必须留回声 → 不记账；devops 事件 agent
+    # （agent_type≠chat，bot token 仓库身份）系统回帖 → 记账。git-repo API 仅接受 tk_ 会话 token
+    # （_repo_token 403 非 session），故无 jwt/api_key 分支。
+    _normalized_resp = resp if isinstance(resp, dict) else resp
+    if isinstance(resp, dict) and normalize_comment_id(resp) is None:
+        _rb_numeric = normalize_comment_id(_readback)
+        if _rb_numeric is not None:
+            _normalized_resp = dict(resp)
+            _raw_id = _normalized_resp.get("id")
+            if is_hex_comment_id(_raw_id):
+                _normalized_resp["id_hex"] = _raw_id
+            _normalized_resp["note_id"] = _rb_numeric
+            # A14 B1: keep original id (hex string) — do NOT override with numeric.
+    _normalized_resp = normalize_comment_record(_normalized_resp)
+    _canonical_id = str(normalize_comment_id(_normalized_resp) or _comment_id)
     if user.get("agent_type") != "chat":
         try:
             from src.kernel.outbound_ledger import record_outbound, extract_content_id, content_hash_md5
             _rk = _repo_key_for(p, owner, repo)
-            record_outbound(p, _rk, "issue_comment", extract_content_id(resp, "issue_comment"),
+            record_outbound(p, _rk, "issue_comment", extract_content_id(_normalized_resp, "issue_comment"),
                             issue_number=str(number), content_hash=content_hash_md5(_comment_body),
                             actor_identity=user.get("username") or "")
         except Exception as _e:
             log.warning(f"outbound_ledger record (create_issue_comment) failed: {_e}")
-    return resp
+    return _normalized_resp
 
 
 @router.patch("/{owner}/{repo}/issues/{number}/comments/{comment_id}", operation_id="gitrepo_issues_comments_update",
@@ -4042,6 +4162,7 @@ def create_issue_comment(owner: str, repo: str, number: int | str, body: Comment
 @audited
 def update_issue_comment(owner: str, repo: str, number: int | str, comment_id: str, body: CommentBody,
                          user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
+    _validate_comment_number(number, "Issue", p)
     _capability_guard(owner, repo, user, p, CAP_ISSUES_COMMENT_EDIT)
     _guard_ctx = _release_guard_reject(user, operation=f"issues comment #{number}",
                                        target_issue=number,
@@ -4068,6 +4189,7 @@ def update_issue_comment(owner: str, repo: str, number: int | str, comment_id: s
 @audited
 def delete_issue_comment(owner: str, repo: str, number: int | str, comment_id: str,
                          user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
+    _validate_comment_number(number, "Issue", p)
     _capability_guard(owner, repo, user, p, CAP_ISSUES_COMMENT_EDIT)
     _token = _repo_token(owner, repo, user, p)
     note_id = _resolve_comment_note_id(p, owner, repo, number, comment_id, _token, scope="issues")
@@ -4795,6 +4917,11 @@ def _pre_merge_qa_gate(owner: str, repo: str, number: int, p: str, token: str,
     try:
         _pr = pr_detail if detail_loaded else _fetch_pull_detail(
             owner, repo, number, p, token)
+        if isinstance(_pr, dict) and (
+                str(_pr.get("state") or "").strip().lower() == "merged"
+                or _pr.get("merged_at")):
+            log.info(f"qa gate: pr {owner}/{repo}#{number} already merged, skip gate")
+            return
         _pr_body = ""
         _rel_nums: list[int] = []
         if isinstance(_pr, dict):
@@ -5295,7 +5422,13 @@ def merge_pull(owner: str, repo: str, number: int, body: PRMergeBody | None = No
                         "plus order=asc|desc. Default order=desc returns the newest page first, so a comment just "
                         "created on a long (>20) PR can be read back; order=asc keeps the legacy oldest-first "
                         "paging passthrough (only explicitly supplied page/per_page are sent upstream, so a bare "
-                        "order=asc keeps the provider's own default window).")
+                        "order=asc keeps the provider's own default window). Issue #7497: listing follows the "
+                        "provider's create-time PR comment channel (GitHub uses the issues channel, so created PR "
+                        "comments are locatable); when the channel is unavailable a structured 502 "
+                        "pr_comments_unavailable is returned instead of a silent empty list. Each item's `id` and "
+                        "`note_id` are numeric JSON integers (same as comments create), with the original hex id "
+                        "kept in `id_hex` (and legacy `node_id`/`hex_id`). The PR number must be a positive integer "
+                        "(non-positive returns 400 before any upstream call).")
 def list_pull_comments(owner: str, repo: str, number: int, request: Request,
                        page: int = Query(1, ge=1, description="页码（1-based）；order=desc 时为「最新页」起点"),
                        per_page: int = Query(20, ge=1,
@@ -5305,35 +5438,28 @@ def list_pull_comments(owner: str, repo: str, number: int, request: Request,
                                                                          "desc=按时间倒序（默认，回读最新评论）"),
                        user: dict = Depends(get_current_user_or_api_key),
                        p: str = Depends(_provider)):
+    _validate_comment_number(number, "PR", p)
     _per_page = min(per_page, _PR_COMMENTS_MAX_PER_PAGE)
     if order == "desc" and os.environ.get("GRAPE_PR_COMMENTS_ORDER_DEFAULT", "desc").strip().lower() == "asc":
         order = "asc"
     _token = _repo_token(owner, repo, user, p)
-    _rk, _caller = _pr_read_precheck(owner, repo, number, user, p, "list_pull_comments")
+    _list_path = _pr_comment_list_path(p, number)
     if order == "asc":
         _params: dict = {}
         if "page" in request.query_params:
             _params["page"] = page
         if "per_page" in request.query_params:
             _params["per_page"] = _per_page
-        try:
-            _resp = _vcs_req(p, "GET", _vcs_url(owner, repo, f"/pulls/{number}/comments",
-                                                _params or None, p), _token)
-        except HTTPException as _exc:
-            _pr_read_note_failure(_rk, number, _caller, "list_pull_comments",
-                                  _exc.status_code)
-            raise
-        _pr_read_note_recovery(_rk, number, _caller, "list_pull_comments")
-        return _resp
-    try:
-        collected = _fetch_pull_comments(p, owner, repo, number, _token)
-    except HTTPException as _exc:
-        _pr_read_note_failure(_rk, number, _caller, "list_pull_comments",
-                              _exc.status_code)
-        raise
-    _pr_read_note_recovery(_rk, number, _caller, "list_pull_comments")
-    if not isinstance(collected, list):
-        return collected
+        _resp = _vcs_req(p, "GET", _vcs_url(owner, repo, _list_path,
+                                            _params or None, p), _token)
+        _resp = _require_pr_comments_list(_resp, p, owner, repo, number)
+        return _project_pull_comments(_resp)
+    # Issue #3608：默认倒序——本地按时间排序后再切片。上游（gitcode/gitee/github）PR 评论
+    # 列表不提供通用的排序参数，逐页拉全量（每页 100，安全上限 20 页）后倒序是最小闭环；
+    # 逐页短页终止，避免依赖上游 total/静默钳制（同 #1076 判末页口径）。
+    collected = _fetch_pull_comments(p, owner, repo, number, _token)
+    collected = _require_pr_comments_list(collected, p, owner, repo, number)
+    collected = _project_pull_comments(collected)
     ordered = sorted(collected, key=_pull_comment_sort_key, reverse=True)
     return ordered[(page - 1) * _per_page: page * _per_page]
 
@@ -5410,10 +5536,17 @@ def _pr_comment_channel_closed_detail(number: int, *, linked_number: int | None,
                          "(note_id numeric, or id numeric / digit-only string). A hex-only id is NOT proof of "
                          "persistence (update/delete with it returns 422) and now fails with 502 + reason + redacted "
                          "upstream snippet instead of a silent success; read back with pulls comments list before "
-                         "resending.")
+                         "Issue #7497: the response `id` retains its original (hex string) form "
+                         "for backward compatibility; the numeric id is in `note_id` (use it for "
+                         "update/delete); `id_hex` (plus legacy `node_id`/`hex_id`) is an alias "
+                         "for the hex id. "
+                         "The PR number must be a positive integer (non-positive returns 400 before any "
+                         "upstream call).")
 @audited
 def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
                         user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
+    _validate_comment_number(number, "PR", p)
+    # Issue #372 R4.1: PR 评论同样追加标记
     _capability_guard(owner, repo, user, p, CAP_PULLS_COMMENT)
     _body = separate_bare_url_description(body.body or "")
     _release_guard_reject(user, operation=f"pulls comment #{number}", body=body.body or "",
@@ -5503,8 +5636,11 @@ def create_pull_comment(owner: str, repo: str, number: int, body: CommentBody,
     if _fallback_info.get("used"):
         resp = {**resp, "comment_target": _fallback_info, "degraded": True,
                 "degraded_reason": "pr_merged_405"}
-    _report_slot_bind(_slot_repo_key, _report_slot, _comment_id, _target_scope,
-                      _readback_number)
+    resp = _normalize_pull_comment(resp)
+    # Issue #453 台账（S29-G1，网关 PR 端点族补全）：PR 评论入账——系统内部发 PR 评论
+    # 走 event_pipeline 裸 urllib 路径（已入账），此网关端点原先漏账，仅剩外部 API 调用者
+    # 的理论路径无台账防线。回流按 note_hook_pr 评论 ID 对账；系统内部 QA 回帖 PR 的
+    # note_hook_pr 回声即命中。best-effort 不阻断。
     try:
         from src.kernel.outbound_ledger import record_outbound, extract_content_id, content_hash_md5
         _rk = _repo_key_for(p, owner, repo)
@@ -5707,6 +5843,7 @@ def _write_pull_comment_note(p: str, method: str, owner: str, repo: str, number:
 @audited
 def update_pull_comment(owner: str, repo: str, number: int, comment_id: str, body: CommentBody,
                         user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
+    _validate_comment_number(number, "PR", p)
     _capability_guard(owner, repo, user, p, CAP_PULLS_COMMENT)
     _token = _repo_token(owner, repo, user, p)
     note_id, scope = _resolve_pull_comment_target(p, owner, repo, number, comment_id, _token)
@@ -5718,6 +5855,7 @@ def update_pull_comment(owner: str, repo: str, number: int, comment_id: str, bod
 @audited
 def delete_pull_comment(owner: str, repo: str, number: int, comment_id: str,
                         user: dict = Depends(get_current_user_or_api_key), p: str = Depends(_provider)):
+    _validate_comment_number(number, "PR", p)
     _capability_guard(owner, repo, user, p, CAP_PULLS_COMMENT)
     _token = _repo_token(owner, repo, user, p)
     note_id, scope = _resolve_pull_comment_target(p, owner, repo, number, comment_id, _token)

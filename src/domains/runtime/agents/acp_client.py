@@ -502,7 +502,9 @@ class _ACPSimpleClient:
                     finish.update(extra)
                 self.on_message("tool_finish", finish)
                 if output_text:
-                    self.on_message("tool_result", output_text)
+                    self.on_message("tool_result", {
+                        "text": output_text, "tool": tool_name,
+                        "tool_call_id": tool_call_id})
         elif update_type_norm == "turn_end":
             stop_reason = update.get("stopReason", "")
             self.on_prompt_done({"stopReason": stop_reason, "result": update})
