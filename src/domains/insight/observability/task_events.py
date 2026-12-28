@@ -71,12 +71,20 @@ class TaskEventsConfigError(Exception):
     """SSE 流控参数未配置或非法（缺省时端点显式禁用，不使用隐藏默认值）。"""
 
 
+_UNSET = object()
+
+
 class StreamConfig:
     def __init__(self, poll_seconds: float, idle_close_minutes: float,
-                 max_stream_minutes: float):
+                 max_stream_minutes: float, *, fetch_limit=None,
+                 step_text_max=None, tool_raw_max=None, raw_content_max=None):
         self.poll_seconds = poll_seconds
         self.idle_close_minutes = idle_close_minutes
         self.max_stream_minutes = max_stream_minutes
+        self.fetch_limit = fetch_limit
+        self.step_text_max = step_text_max
+        self.tool_raw_max = tool_raw_max
+        self.raw_content_max = raw_content_max
 
 
 def _positive_env(name: str, parser):
@@ -105,8 +113,9 @@ def _optional_positive_int_env(name: str) -> Optional[int]:
     return value
 
 
-def _truncate_env(value: str, name: str) -> str:
-    limit = _optional_positive_int_env(name)
+def _truncate_env(value: str, name: str, limit=_UNSET) -> str:
+    if limit is _UNSET:
+        limit = _optional_positive_int_env(name)
     if limit is None:
         return value
     return value[:limit]
@@ -125,10 +134,18 @@ def load_stream_config() -> StreamConfig:
         raise TaskEventsConfigError(
             "task event stream disabled: missing configuration "
             + ", ".join(missing))
-    for name in (FETCH_LIMIT_ENV, STEP_TEXT_MAX_ENV,
-                 TOOL_RAW_MAX_ENV, RAW_CONTENT_MAX_ENV):
-        _optional_positive_int_env(name)
-    return StreamConfig(poll, idle, max_stream)
+    limits = {
+        name: _optional_positive_int_env(name)
+        for name in (FETCH_LIMIT_ENV, STEP_TEXT_MAX_ENV,
+                     TOOL_RAW_MAX_ENV, RAW_CONTENT_MAX_ENV)
+    }
+    return StreamConfig(
+        poll, idle, max_stream,
+        fetch_limit=limits[FETCH_LIMIT_ENV],
+        step_text_max=limits[STEP_TEXT_MAX_ENV],
+        tool_raw_max=limits[TOOL_RAW_MAX_ENV],
+        raw_content_max=limits[RAW_CONTENT_MAX_ENV],
+    )
 
 
 def _now_ms() -> int:
@@ -136,10 +153,10 @@ def _now_ms() -> int:
 
 
 def _task_messages_after(task_id: str, after_seq: int,
-                         limit: Optional[int] = None) -> List[Dict[str, Any]]:
+                         limit: Optional[int] = _UNSET) -> List[Dict[str, Any]]:
     """增量拉取 task_messages（runtime 域原语转发；seq>after_seq 由 SQL 保证升序）。"""
     from src.domains.runtime import public as runtime_public
-    if limit is None:
+    if limit is _UNSET:
         limit = _optional_positive_int_env(FETCH_LIMIT_ENV)
     try:
         rows = runtime_public.trace_task_steps(task_id, limit, after_seq)
@@ -194,7 +211,9 @@ class TaskNotVisible(Exception):
 _TERMINAL_STATUSES = {"completed", "failed", "cancelled", "timeout"}
 
 
-def _msg_to_events(task_id: str, msg: Dict[str, Any]) -> List[Any]:
+def _msg_to_events(task_id: str, msg: Dict[str, Any], *,
+                   step_text_max=_UNSET, tool_raw_max=_UNSET,
+                   raw_content_max=_UNSET) -> List[Any]:
     """一条 task_messages 行 → 0..n 个 AG-UI 事件。"""
     mtype = str(msg.get("type") or "")
     seq = int(msg.get("seq") or 0)
@@ -202,7 +221,8 @@ def _msg_to_events(task_id: str, msg: Dict[str, Any]) -> List[Any]:
     mid = f"{task_id}:{seq}"
 
     if mtype == "step_start":
-        display = _truncate_env(str(msg.get("content") or ""), STEP_TEXT_MAX_ENV)
+        display = _truncate_env(str(msg.get("content") or ""),
+                                STEP_TEXT_MAX_ENV, step_text_max)
         return [StepStartedEvent(stepName=str(seq),
                                  metadata={"display": display}, timestamp=ts)]
     if mtype == "step_finish":
@@ -217,7 +237,8 @@ def _msg_to_events(task_id: str, msg: Dict[str, Any]) -> List[Any]:
             try:
                 args = json.loads(raw_input)
             except Exception:
-                args = {"_raw": _truncate_env(str(raw_input), TOOL_RAW_MAX_ENV)}
+                args = {"_raw": _truncate_env(str(raw_input), TOOL_RAW_MAX_ENV,
+                                              tool_raw_max)}
         events.append(ToolCallArgsEvent(toolCallId=call_id, delta=json.dumps(args, ensure_ascii=False), timestamp=ts))
         events.append(ToolCallEndEvent(toolCallId=call_id, timestamp=ts))
         return events
@@ -230,7 +251,8 @@ def _msg_to_events(task_id: str, msg: Dict[str, Any]) -> List[Any]:
         return events
     if mtype in ("reasoning", "error", "done"):
         content = _truncate_env(
-            str(msg.get("content") or msg.get("output") or ""), RAW_CONTENT_MAX_ENV)
+            str(msg.get("content") or msg.get("output") or ""),
+            RAW_CONTENT_MAX_ENV, raw_content_max)
         payload = {"kind": mtype, "task_id": task_id, "seq": seq,
                    "content": content}
         return [RawEvent(event=payload, source="task_messages", timestamp=ts)]
@@ -270,7 +292,7 @@ async def stream_task_events(user: Dict[str, Any], task_id: str,
                       f"{cfg.max_stream_minutes}, closing stream")
             break
         try:
-            msgs = _task_messages_after(task_id, last_seq_sent)
+            msgs = _task_messages_after(task_id, last_seq_sent, cfg.fetch_limit)
         except TaskEventsStoreUnavailable as e:
             log.warning(f"obs task events: {task_id} message fetch unavailable, "
                         f"closing stream without RUN_FINISHED: {e}")
@@ -280,7 +302,10 @@ async def stream_task_events(user: Dict[str, Any], task_id: str,
             idle_since = time.monotonic()
             idle_logged = False
             for m in msgs:
-                for ev in _msg_to_events(task_id, m):
+                for ev in _msg_to_events(
+                        task_id, m, step_text_max=cfg.step_text_max,
+                        tool_raw_max=cfg.tool_raw_max,
+                        raw_content_max=cfg.raw_content_max):
                     frame = encoder.encode(ev)
                     yield frame
                 last_seq_sent = max(last_seq_sent, int(m.get("seq") or 0))
@@ -296,7 +321,8 @@ async def stream_task_events(user: Dict[str, Any], task_id: str,
             if status in _TERMINAL_STATUSES:
                 await asyncio.sleep(cfg.poll_seconds)
                 try:
-                    tail = _task_messages_after(task_id, last_seq_sent)
+                    tail = _task_messages_after(task_id, last_seq_sent,
+                                                 cfg.fetch_limit)
                 except TaskEventsStoreUnavailable as e:
                     log.warning(f"obs task events: {task_id} tail fetch unavailable, "
                                 f"closing stream without RUN_FINISHED: {e}")
@@ -304,7 +330,10 @@ async def stream_task_events(user: Dict[str, Any], task_id: str,
                     break
                 if tail:
                     for m in tail:
-                        for ev in _msg_to_events(task_id, m):
+                        for ev in _msg_to_events(
+                                task_id, m, step_text_max=cfg.step_text_max,
+                                tool_raw_max=cfg.tool_raw_max,
+                                raw_content_max=cfg.raw_content_max):
                             yield encoder.encode(ev)
                         last_seq_sent = max(last_seq_sent, int(m.get("seq") or 0))
                 finished = True
