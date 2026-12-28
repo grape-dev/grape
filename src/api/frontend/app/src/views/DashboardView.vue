@@ -63,7 +63,24 @@
                   :style="{ background: agentColor(node.id) + '22', color: agentColor(node.id) }"
                   >{{ i + 1 }}</span
                 >
-                <span class="ap-nd-name">{{ agentIcon(node.id) }} {{ agentLabel(node.id) }}</span>
+                <template v-if="nodeInlineEditing === node.id + ':display_name'">
+                  <span class="ap-nd-icon">{{ agentIcon(node.id) }}</span>
+                  <input
+                    v-model="nodeInlineVal"
+                    class="ap-nd-name-input"
+                    maxlength="50"
+                    @click.stop
+                    @keyup.enter="saveCreateNodeInline(node, 'display_name')"
+                    @blur="saveCreateNodeInline(node, 'display_name')"
+                  />
+                </template>
+                <span
+                  v-else
+                  class="ap-nd-name ap-nd-editable"
+                  title="点击编辑名称"
+                  @click.stop="enterNodeInline(node, 'display_name')"
+                  >{{ agentIcon(node.id) }} {{ nodeDisplayName(node) }}</span
+                >
                 <span v-if="nodeSoulActive(node)" class="dbv-soul-badge soul-badge-btn"
                   :title="nodeSoulTitle(node)" @click.stop="openSoulModal(node.id)"
                   >Soul</span
@@ -76,7 +93,25 @@
                   >{{ node.enabled === false ? '✓' : '✕' }}</span
                 >
               </div>
-              <div v-if="node.enabled !== false" class="ap-nd-desc">{{ agentDesc(node.id) }}</div>
+              <div v-if="node.enabled !== false" class="ap-nd-desc">
+                <textarea
+                  v-if="nodeInlineEditing === node.id + ':duty'"
+                  v-model="nodeInlineVal"
+                  class="ap-nd-duty-input"
+                  maxlength="200"
+                  rows="2"
+                  @click.stop
+                  @keyup.enter="saveCreateNodeInline(node, 'duty')"
+                  @blur="saveCreateNodeInline(node, 'duty')"
+                ></textarea>
+                <span
+                  v-else
+                  class="ap-nd-editable"
+                  title="点击编辑职责"
+                  @click.stop="enterNodeInline(node, 'duty')"
+                  >{{ nodeDuty(node) }}</span
+                >
+              </div>
               <div v-else class="ap-nd-off-lbl">{{ t('not_needed_in_scene') }}</div>
               <div class="ap-nd-hr"></div>
               <div class="ap-nd-skillbox">
@@ -368,20 +403,7 @@
               </button>
             </div>
           </div>
-          <div v-if="detail.scope !== 'official'" class="dbv-namingbar">
-            <span class="dbv-namingbar-t">{{ t('naming_title') }}</span>
-            <select v-model="namingPresetId" class="dbv-naming-select">
-              <option v-for="p in NAMING_PRESETS" :key="p.id" :value="p.id">
-                {{ namingPresetLabel(p) }}
-              </option>
-            </select>
-            <button class="ap-btn bt-mini" @click="applySceneNaming(namingPresetId)">
-              {{ t('naming_apply') }}
-            </button>
-            <button class="ap-btn bt-mini" @click="restoreDefaultNaming()">
-              {{ t('naming_restore_default') }}
-            </button>
-          </div>
+          
           <div class="ap-grid">
             <template
               v-for="(node, i) in flowEditing ? editNodes : viewNodes"
@@ -407,9 +429,31 @@
                     }"
                     >{{ i + 1 }}</span
                   >
-                  <span class="ap-nd-name"
+                  <template v-if="nodeInlineEditing === node.id + ':display_name'">
+                    <span class="ap-nd-icon">{{ agentIcon(node.tag || node.id) }}</span>
+                    <input
+                      v-model="nodeInlineVal"
+                      class="ap-nd-name-input"
+                      maxlength="50"
+                      @click.stop
+                      @keyup.enter="saveNodeInline(node, 'display_name')"
+                      @blur="onNodeInlineBlur(node, 'display_name')"
+                    />
+                  </template>
+                  <span
+                    v-else
+                    class="ap-nd-name"
+                    :class="{ 'ap-nd-editable': flowEditing && node.enabled !== false }"
+                    :title="flowEditing ? '点击编辑名称' : ''"
+                    @click.stop="flowEditing && enterNodeInline(node, 'display_name')"
                     >{{ agentIcon(node.tag || node.id) }}
                     {{ nodeDisplayName(node) }}</span
+                  >
+                  <span
+                    v-if="nodeRoleTag(node)"
+                    class="ap-nd-role"
+                    :style="{ color: agentColor(node.tag || node.id), borderColor: agentColor(node.tag || node.id) }"
+                    >{{ nodeRoleTag(node) }}</span
                   >
                   <span v-if="nodeSoulActive(node)" class="dbv-soul-badge"
                     :class="{ 'soul-badge-btn': flowEditing }" :title="nodeSoulTitle(node)"
@@ -424,23 +468,26 @@
                   >
                 </div>
                 <div v-if="node.enabled !== false" class="ap-nd-desc">
-                  {{ nodeDuty(node) }}
+                  <textarea
+                    v-if="nodeInlineEditing === node.id + ':duty'"
+                    v-model="nodeInlineVal"
+                    class="ap-nd-duty-input"
+                    maxlength="200"
+                    rows="2"
+                    @click.stop
+                    @keyup.enter="saveNodeInline(node, 'duty')"
+                    @blur="onNodeInlineBlur(node, 'duty')"
+                  ></textarea>
+                  <span
+                    v-else
+                    :class="{ 'ap-nd-editable': flowEditing && node.enabled !== false }"
+                    :title="flowEditing ? '点击编辑职责' : ''"
+                    @click.stop="flowEditing && enterNodeInline(node, 'duty')"
+                    >{{ nodeDuty(node) }}</span
+                  >
                 </div>
                 <div v-else class="ap-nd-off-lbl">{{ t('not_needed_in_scene') }}</div>
-                <div v-if="flowEditing && node.enabled !== false" class="ap-nd-naming">
-                  <input
-                    v-model="node.display_name"
-                    class="dbv-naming-input"
-                    maxlength="50"
-                    :placeholder="t('naming_display_name')"
-                  />
-                  <input
-                    v-model="node.duty"
-                    class="dbv-naming-input"
-                    maxlength="200"
-                    :placeholder="t('naming_duty')"
-                  />
-                </div>
+                
                 <div v-if="scopeViolationOf(node)" class="ap-nd-violation">
                   {{ scopeViolationHint(scopeViolationOf(node)) }}
                 </div>
@@ -1998,11 +2045,11 @@ const G = globalThis
 
 // ═══ 常量 ═══
 const AGENT_META = {
-  vod: { icon: '🔍', label: 'VOD', color: '#ff2d92' },
-  issue: { icon: '📋', label: 'Issue', color: 'var(--r)' },
-  coding: { icon: '💻', label: 'Coding', color: 'var(--a-text)' },
-  qa: { icon: '🧪', label: 'QA', color: '#af52de' },
-  sre: { icon: '⚙️', label: 'SRE', color: '#ff9f0a' },
+  vod: { icon: '🔍', label: 'Aligner', color: '#ff2d92' },
+  issue: { icon: '📋', label: 'Planner', color: 'var(--r)' },
+  coding: { icon: '💻', label: 'Generator', color: 'var(--a-text)' },
+  qa: { icon: '🧪', label: 'Validator', color: '#af52de' },
+  sre: { icon: '⚙️', label: 'Releaser', color: '#ff9f0a' },
   chat: { icon: '💬', label: 'Chat', color: 'var(--g)' },
 }
 const SCENE_ICONS = {
@@ -3189,7 +3236,9 @@ function agentIcon(tag) {
   return (AGENT_META[tag] || {}).icon || '◈'
 }
 function agentLabel(tag) {
-  return (AGENT_META[tag] || {}).label || tag
+  // 2026-12-28 用户拍板：新建场景节点默认显示角色名（vod→Aligner），用户可改
+  const role = toRole(tag)
+  return role.charAt(0).toUpperCase() + role.slice(1)
 }
 function agentDesc(tag) {
   const role = toRole(tag)
@@ -3217,6 +3266,10 @@ function nodeDisplayName(node) {
   return resolveNodeDisplayName(node, namingT, function () {
     return agentLabel(tag)
   })
+}
+function nodeRoleTag(node) {
+  const tag = node && (node.tag || node.id) ? node.tag || node.id : ''
+  return agentLabel(tag)
 }
 function nodeDuty(node) {
   const tag = node && (node.tag || node.id) ? node.tag || node.id : ''
@@ -3902,7 +3955,7 @@ function loopRingHtml(nodes) {
   const stages = phases
     .map((p) => {
       const tags = p.nodes
-        .map((n) => `<span class="wb-lr-tag">${esc(loopNodeTag(n))}</span>`)
+        .map((n) => `<span class="wb-lr-tag">${esc(nodeDisplayName(n))}</span>`)
         .join('')
       return (
         `<div class="wb-lr-stage ${p.slot}${p.nodes.length ? '' : ' off'}">` +
@@ -4466,6 +4519,9 @@ function enterCreateMode() {
   editNodes.value = ALL_AGENTS.map((at) => ({
     id: at,
     tag: at,
+    // 2026-12-28 用户拍板：新建场景节点默认显示角色名（vod→Aligner），用户可改
+    display_name: toRole(at).charAt(0).toUpperCase() + toRole(at).slice(1),
+    duty: '',
     skill: '',
     skill_id: 0,
     soul: '',
@@ -5715,6 +5771,72 @@ function onInlineBlur(field) {
   }
   saveInlineEdit(field)
 }
+// ── 节点级原位编辑（仿场景名/描述模式）：点击变输入框，点外面/回车即保存 ──
+const nodeInlineEditing = ref('')
+
+// 退出编辑模式时，若节点内联编辑还开着（如 QA 标题正在编辑），一并关闭
+watch(flowEditing, function (on) {
+  if (!on) {
+    nodeInlineEditing.value = ''
+    nodeInlineVal.value = ''
+    nodeInlineNodeId.value = ''
+  }
+})
+const nodeInlineVal = ref('')
+const nodeInlineNodeId = ref('')
+
+// 新建场景模式：内联编辑只写回本地 editNodes（点创建时随 nodes payload 一次提交）
+function saveCreateNodeInline(node, field) {
+  if (nodeInlineEditing.value !== node.id + ':' + field) return
+  const trimmed = String(nodeInlineVal.value || '').trim()
+  nodeInlineEditing.value = ''
+  if (field === 'display_name' && !trimmed) return
+  const target = editNodes.value.find(function (n) { return n.id === node.id })
+  if (target) target[field] = trimmed
+}
+
+function enterNodeInline(node, field) {
+  nodeInlineEditing.value = node.id + ':' + field
+  nodeInlineNodeId.value = node.id
+  nodeInlineVal.value =
+    field === 'display_name'
+      ? node.display_name || nodeDisplayName(node) || ''
+      : node.duty || nodeDuty(node) || ''
+}
+
+function onNodeInlineBlur(node, field) {
+  if (nodeInlineEditing.value !== node.id + ':' + field) return
+  saveNodeInline(node, field)
+}
+
+function saveNodeInline(node, field) {
+  const trimmed = String(nodeInlineVal.value || '').trim()
+  const editing = nodeInlineEditing.value
+  nodeInlineEditing.value = ''
+  if (editing !== node.id + ':' + field) return
+  if (field === 'display_name' && !trimmed) return
+  // 写回本地节点对象
+  const target = (flowEditing.value ? editNodes.value : viewNodes.value).find(
+    function (n) { return n.id === node.id }
+  )
+  if (target) target[field] = trimmed
+  // 走既有场景更新（不新增端点）：把改后的 display_name/duty 放进 nodes payload 提交
+  API()
+    .put(
+      '/scenes/' +
+        encodeURIComponent(detail.value.id) +
+        '?repo=' +
+        encodeURIComponent(dashOwner.value + '/' + dashName.value),
+      { nodes: buildNodesPayload(flowEditing.value ? editNodes.value : viewNodes.value) }
+    )
+    .then(function () {
+      app().showToast(t('saved_ok') || '已保存')
+    })
+    .catch(function (e) {
+      app().showToast(e.detail?.message || e.message || (t('save_failed') || '保存失败'))
+    })
+}
+
 function enterInlineEdit(field) {
   if (field === 'name') {
     inlineName.value = detail.value.display_name || detail.value.name || ''
@@ -6284,7 +6406,7 @@ function loadScenePipePage(sceneId, page) {
     })
 }
 function stageLabel(stage) {
-  const map = { vod: 'VOD', issue: 'Issue', coding: 'Coding', qa: 'QA', sre: 'SRE', done: t('dv2.stage_done') }
+  const map = { vod: 'Aligner', issue: 'Planner', coding: 'Generator', qa: 'Validator', sre: 'Releaser', done: t('dv2.stage_done') }
   return map[stage] || stage
 }
 function pipeDuration(p) {
@@ -7360,6 +7482,17 @@ onBeforeUnmount(function () {
 }
 .dbv-soul-error {
   font-size: 10px;
+}
+.ap-nd-role {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 16px;
+  border: 1px solid currentColor;
+  white-space: nowrap;
+  vertical-align: middle;
+  flex-shrink: 0;
 }
 .dbv-soul-badge {
   display: inline-block;
@@ -10060,6 +10193,54 @@ onBeforeUnmount(function () {
   color: var(--t1);
   font-size: 12px;
   padding: 4px 8px;
+}
+
+/* 原位编辑：节点名/职责（编辑模式点击即改） */
+
+/* 节点原位点击编辑（编辑模式下） */
+.ap-nd-editable {
+  cursor: text;
+  padding: 1px 5px;
+  margin: -1px -5px;
+  border-radius: 6px;
+  transition: background 0.15s;
+}
+.ap-nd-editable:hover {
+  background: var(--bg2, rgba(0, 0, 0, 0.04));
+}
+.ap-nd-name-input {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border: 1px solid var(--line, rgba(127,127,127,.3));
+  border-radius: 6px;
+  background: var(--bg2, rgba(127,127,127,.08));
+  color: inherit;
+  outline: none;
+}
+.ap-nd-name-input:focus {
+  border-color: var(--a-text, #4c7ef1);
+  background: var(--bg2, rgba(127,127,127,.14));
+}
+.ap-nd-icon { flex: none; }
+.ap-nd-duty-input {
+  width: 100%;
+  font-size: 12px;
+  line-height: 1.4;
+  padding: 4px 6px;
+  border: 1px solid var(--line, rgba(127,127,127,.3));
+  border-radius: 6px;
+  background: var(--bg2, rgba(127,127,127,.08));
+  color: inherit;
+  outline: none;
+  resize: vertical;
+  font-family: inherit;
+}
+.ap-nd-duty-input:focus {
+  border-color: var(--a-text, #4c7ef1);
+  background: var(--bg2, rgba(127,127,127,.14));
 }
 .ap-nd-naming {
   display: flex;

@@ -17,9 +17,9 @@ agents:
     duty_en: design implementation plans and break down tasks
     seek_en: requirements are clear and need a plan and task breakdown
   generator:
-    duty: 编写代码、修改文件、运行构建与测试
+    duty: 编写代码、修改文件、实现功能与修复问题
     seek: 需要动手实现的工作——写代码、修问题、改文件、写脚本
-    duty_en: write code, edit files, run builds and tests
+    duty_en: write code, edit files, implement features and fix issues
     seek_en: hands-on work — coding, fixing issues, changing files, writing scripts
   validator:
     duty: 审查代码与交付物，核对验收标准

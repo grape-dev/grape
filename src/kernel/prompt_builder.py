@@ -1926,11 +1926,15 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
         parts.append(
             "\n## Context Interface\n"
             f"Repository context scope: repo:{repo_key}\n"
-            "Published context is available through the HTTP context API "
-            "(POST /api/context/resolve, GET /api/context/read, GET /api/context/search, "
-            "GET /api/context/materialize). Call POST /api/context/resolve once at task start "
-            "and pass the returned current_version on subsequent read/search/materialize calls. "
-            "Context is read through the API, not files."
+            "Published context is available through the `grape context` CLI: "
+            "`grape context search --json-out` lists readable unit_key/view pairs, "
+            "`grape context read --unit-key <unit_key> --view <view> --json-out` reads one "
+            "artifact, `grape context search --q <query> --with-content --json-out` searches "
+            "content, and `grape context materialize --unit-key <unit_key> --view <view> "
+            "--content-hash <hash> --out <file>` writes raw bytes. Call "
+            "`grape context resolve --json-out` once at task start and pass "
+            "`--version <current_version>` on subsequent calls. "
+            "Context is read through the CLI, not files."
         )
     parts.append(_build_output_contract(_rk, has_soul=bool(_soul_text)))
     if _soul_text:

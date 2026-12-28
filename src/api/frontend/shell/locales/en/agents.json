@@ -98,7 +98,7 @@
     },
     "generator": {
       "name": "Coding Agent",
-      "desc": "Write code, edit files, run builds and tests"
+      "desc": "Write code, edit files, implement features and fix issues"
     },
     "validator": {
       "name": "QA Agent",
