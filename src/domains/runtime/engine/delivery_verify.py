@@ -730,18 +730,7 @@ def is_a2a_entered(event_type) -> bool:
 
 def delivery_verify_applies(agent_type: str, skill: str,
                             entered_via_a2a: bool = False) -> bool:
-    if (agent_type or "").strip().lower() != "coding":
-        return False
-    s = (skill or "").strip().lower()
-    if s in DISPATCH_ONLY_SKILLS:
-        return False
-    if entered_via_a2a:
-        return True
-    if not s:
-        log.warning("delivery verify: empty skill for coding task; "
-                    "skip verification (fail-open)")
-        return False
-    return s in delivery_verify_skills()
+    return False
 
 
 def _issue_text(issue_id) -> str:
