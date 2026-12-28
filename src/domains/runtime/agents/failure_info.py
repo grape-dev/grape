@@ -1729,9 +1729,11 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
                 break
     phase, error_type, upstream, cause_text = "", "", "", ""
     if _explicit:
-        phase = str(_explicit.get("phase") or "").strip() or "completion_gate"
+        from src.domains.runtime.engine.delivery_verify import (
+            COMPLETION_GATE_PHASE, DELIVERY_UNVERIFIED_ERROR_TYPE)
+        phase = str(_explicit.get("phase") or "").strip() or COMPLETION_GATE_PHASE
         error_type = (str(_explicit.get("error_type") or "").strip()
-                      or "DeliveryVerificationUnverified")
+                      or DELIVERY_UNVERIFIED_ERROR_TYPE)
         _explicit_message = str(
             _explicit.get("message") or _explicit.get("reason") or "").strip()
         if _explicit_message:

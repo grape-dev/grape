@@ -5237,7 +5237,8 @@ def _last_agent_message_text(cursor, task_id: str, *, skip_post_error: bool = Fa
         _classify = classify_completion_write_error
     _base = ("SELECT content FROM task_messages WHERE task_id=? AND type='text' "
              "AND content IS NOT NULL AND content!='' ")
-    _order = f"ORDER BY seq DESC, id DESC LIMIT {int(limit)}"
+    _order = "ORDER BY seq DESC, id DESC LIMIT ?"
+    _params = (task_id, max(1, int(limit)))
 
     def _pick(rows) -> str:
         for _row in (rows or []):
@@ -5253,18 +5254,18 @@ def _last_agent_message_text(cursor, task_id: str, *, skip_post_error: bool = Fa
                   + "AND (actor IS NULL OR actor='' OR lower(actor)='agent') "
                   + _order)
     try:
-        _assert_sql_arity(_actor_sql, (task_id,), context="task message fallback",
+        _assert_sql_arity(_actor_sql, _params, context="task message fallback",
                           columns=["content"])
-        _rows = cursor.execute(_actor_sql, (task_id,)).fetchall()
+        _rows = cursor.execute(_actor_sql, _params).fetchall()
     except Exception:
         _rows = None
     if _rows is not None:
         return _pick(_rows)
     _fallback_sql = _base + _order
     try:
-        _assert_sql_arity(_fallback_sql, (task_id,), context="task message fallback",
+        _assert_sql_arity(_fallback_sql, _params, context="task message fallback",
                           columns=["content"])
-        return _pick(cursor.execute(_fallback_sql, (task_id,)).fetchall())
+        return _pick(cursor.execute(_fallback_sql, _params).fetchall())
     except Exception:
         return ""
 
@@ -5280,22 +5281,25 @@ _COMPLETION_CIRCUIT_KEYS = (
 def _attach_completion_circuit(post_error, runtime_id, *, task_id=""):
     rid = int(runtime_id or 0)
     if not rid or not isinstance(post_error, dict):
-        return
+        return post_error
     try:
         from src.domains.runtime.engine import session_guard
+        state = session_guard.session_state(rid)
         window = {}
         if post_error.get("credential_circuit"):
             window = session_guard.note_credential_circuit_open(rid) or {}
-        state = session_guard.session_state(rid)
+        merged = dict(post_error)
         circuit = {k: state.get(k) for k in _COMPLETION_CIRCUIT_KEYS
                    if state.get(k) not in (None, "", False)}
         if window:
             circuit.update(window)
-            post_error.update(window)
+            merged.update(window)
         if circuit:
-            post_error["session_circuit"] = circuit
+            merged["session_circuit"] = circuit
+        return merged
     except Exception as exc:
         log.debug(f"complete_task: circuit state lookup failed task={task_id}: {exc}")
+        return post_error
 
 
 def _recover_completion_write_error(result_text, *, runtime_id=0, task_id="",
@@ -5306,7 +5310,8 @@ def _recover_completion_write_error(result_text, *, runtime_id=0, task_id="",
     if not post_error:
         return {"post_error": None, "result_text": result_text,
                 "pre_output": pre_output, "preserved": False}
-    _attach_completion_circuit(post_error, runtime_id, task_id=task_id or "")
+    post_error = _attach_completion_circuit(
+        post_error, runtime_id, task_id=task_id or "")
     preserved = ""
     if not pre_output and task_id:
         try:
@@ -5314,7 +5319,7 @@ def _recover_completion_write_error(result_text, *, runtime_id=0, task_id="",
                 preserved = _last_agent_message_text(
                     _rt_db.cursor(), task_id,
                     skip_post_error=True, limit=20, max_len=4000)
-        except Exception as _pe_msg:  # noqa: BLE001 - 回读失败保留错误文本
+        except Exception as _pe_msg:  # noqa: BLE001
             preserved = ""
             log.debug(f"completion write error: preserved output lookup failed "
                       f"task={task_id}: {_pe_msg}")
@@ -5324,10 +5329,52 @@ def _recover_completion_write_error(result_text, *, runtime_id=0, task_id="",
             pre_output = parse_agent_output_json(result_text)
     log.warning(f"Task {task_id}: completion write error "
                 f"({post_error.get('error_code')}), result preserved from "
-                f"task messages={bool(preserved)}: "
-                f"{str(post_error.get('message') or '')[:160]}")
+                f"task messages={bool(preserved)}")
     return {"post_error": post_error, "result_text": result_text,
             "pre_output": pre_output, "preserved": bool(preserved)}
+
+
+def _merge_preserving_failure_info(base, extra):
+    if not isinstance(extra, dict) or not extra:
+        return base
+    if not isinstance(base, dict):
+        return dict(extra)
+    merged = dict(base)
+    for _k, _v in extra.items():
+        if _k not in merged or merged.get(_k) in (None, "", [], {}):
+            merged[_k] = _v
+    return merged
+
+
+def _completion_post_error_failure_info(post_error):
+    from src.domains.runtime.engine.finish_reason_terms import (
+        FINISH_COMPLETED_WITH_ERRORS)
+    from src.domains.runtime.engine.result_validity import CODE_POST_UPSTREAM_ERROR
+    info = {
+        "finish_reason": FINISH_COMPLETED_WITH_ERRORS,
+        "phase": "finish",
+        "error_code": post_error.get("error_code") or CODE_POST_UPSTREAM_ERROR,
+        "reason": post_error.get("reason") or "",
+        "message": post_error.get("message") or "",
+        "retryable": False,
+    }
+    for key in ("credential_circuit_open", "credential_circuit_opened_at",
+                "credential_circuit_closed_at"):
+        if key in post_error:
+            info[key] = post_error[key]
+    if isinstance(post_error.get("session_circuit"), dict):
+        info.update(post_error["session_circuit"])
+    return info
+
+
+def _completion_post_error_error_entry(post_error, agent_type=""):
+    from src.domains.runtime.engine.result_validity import CODE_POST_UPSTREAM_ERROR
+    return {
+        "error_code": post_error.get("error_code") or CODE_POST_UPSTREAM_ERROR,
+        "message": post_error.get("message") or "",
+        "reason": post_error.get("reason") or "",
+        "agent_type": agent_type or "",
+    }
 
 
 _ORIGINAL_FAILURE_STATUSES = ("completed", "failed", "cancelled",
@@ -7983,6 +8030,15 @@ def _node_declares_auto_advance(node: dict) -> bool:
 def _auto_advance_after_complete(task: dict, output: dict | None = None,
                                  result_text: str = "", idem_suffix: str = "",
                                  retry_attempt: int = 0) -> dict:
+    from src.domains.runtime.engine.result_validity import (
+        has_completion_write_error_signal)
+    if ((task or {}).get("post_error")
+            or has_completion_write_error_signal(
+                failure_category=(task or {}).get("failure_category") or "",
+                result_text=result_text or "")):
+        log.info(f"auto-advance: skip issue={(task or {}).get('issue_id')} "
+                 f"agent={(task or {}).get('agent_type')} (completion write error)")
+        return {"action": "none", "reason": "completion_write_error"}
     repo_key = (task or {}).get("repo_key") or ""
     issue_id = (task or {}).get("issue_id") or ""
     agent_type = (task or {}).get("agent_type") or ""
@@ -8117,11 +8173,14 @@ def _auto_advance_after_complete(task: dict, output: dict | None = None,
 def run_auto_advance_hook(task_id: str, repo_key: str, issue_id: str,
                           agent_type: str, event_seq: int,
                           result_text: str = "", idem_suffix: str = "",
-                          retry_attempt: int = 0) -> dict:
+                          retry_attempt: int = 0,
+                          failure_category: str = "") -> dict:
     from src.domains.runtime.event_store import parse_agent_output_json
 
     task = {"id": task_id or "", "repo_key": repo_key, "issue_id": issue_id,
             "agent_type": agent_type, "event_seq": event_seq or 0}
+    if failure_category:
+        task["failure_category"] = failure_category
     return _auto_advance_after_complete(
         task, output=parse_agent_output_json(result_text or ""),
         result_text=result_text or "", idem_suffix=idem_suffix,
@@ -8667,6 +8726,16 @@ def _complete_task_redispatch_and_provider(state):
 
 
 def _complete_task_result_validity_and_health(state):
+    state.post_error = None
+    _rid = int((state.task or {}).get("runtime_id") or 0)
+    if state.task and state.exit_code == 0:
+        _recovered = _recover_completion_write_error(
+            state.result_text, runtime_id=_rid, task_id=state.task_id,
+            pre_output=state.pre_output)
+        state.post_error = _recovered["post_error"]
+        state.result_text = _recovered["result_text"]
+        state.pre_output = _recovered["pre_output"]
+
     from src.domains.runtime.engine.delivery_verify import is_a2a_entered as _rv_is_a2a
     if (state.task and state.exit_code == 0 and not state.dv_failed and not state.wd_failed
             and not state.asb_reason):
@@ -8696,7 +8765,8 @@ def _complete_task_result_validity_and_health(state):
             log.warning(f"Task {state.task_id}: result validity rejected "
                         f"(outcome={state.rv_outcome} code={state.rv_result.get('code')}), "
                         f"overriding exit_code to 1")
-    if state.task and state.exit_code == 0 and not state.completion_override:
+    if (state.task and state.exit_code == 0 and not state.completion_override
+            and not state.post_error):
         try:
             from src.domains.runtime.engine import backend_health as _bh_done
             _bh_done.note_task_success(int(state.task.get("runtime_id") or 0))
@@ -8832,13 +8902,18 @@ def _complete_task_event_complete(state):
                 merge_delivery_unverified_failure_info)
             _failure_info = merge_delivery_unverified_failure_info(
                 _failure_info, state.dv_result)
+    if state.post_error and state.status == "completed":
+        _failure_info = _merge_preserving_failure_info(
+            _failure_info, _completion_post_error_failure_info(state.post_error))
     if state.dv_pending:
         from src.domains.runtime.engine.delivery_verify import (
             pending_recheck_failure_info)
-        _failure_info = pending_recheck_failure_info(state.dv_result)
+        _failure_info = _merge_preserving_failure_info(
+            _failure_info, pending_recheck_failure_info(state.dv_result))
     if state.asb_reason:
         from src.kernel.account_security import block_failure_info
-        _failure_info = block_failure_info(state.asb_reason, state.exit_code)
+        _failure_info = _merge_preserving_failure_info(
+            _failure_info, block_failure_info(state.asb_reason, state.exit_code))
     _failure_info = _merge_engine_anomaly_summary(_failure_info, state.task_errors)
     if isinstance(state.term_rd, dict) and state.term_rd.get("attribution"):
         from src.domains.runtime.agents.failure_info import apply_termination_attribution
@@ -8855,7 +8930,8 @@ def _complete_task_event_complete(state):
                           task_id=state.task_id,
                           repo_key=state.task.get("repo_key") or "",
                           issue_id=state.task.get("issue_id") or "")
-    if state.status == "completed" and state.task.get("issue_id"):
+    if (state.status == "completed" and state.task.get("issue_id")
+            and not state.post_error):
         try:
             _fold_rep = _consume_fold_terminal_report(state.task, state.status, state.result_text or "")
             state.fold_consumed = True
@@ -8880,7 +8956,7 @@ def _complete_task_event_finalize(state):
 
 
 def _complete_task_fold_fallback(state):
-    if not state.fold_consumed:
+    if not state.fold_consumed and not state.post_error:
         try:
             _fold_rep = _consume_fold_terminal_report(state.task, state.status, state.result_text or "")
             if (_fold_rep or {}).get("status") not in (
@@ -8892,11 +8968,14 @@ def _complete_task_fold_fallback(state):
 
 
 def _complete_task_build_errors(state):
+    def _stored_task_errors():
+        from src.domains.runtime.engine.sandbox_setup_retry import parse_task_errors
+        return [e for e in parse_task_errors(_task_errors_json(state.task_id))
+                if e not in (None, "", [])]
+
     _err_items = []
     if state.completion_override and state.exit_code == 0:
-        from src.domains.runtime.engine.sandbox_setup_retry import parse_task_errors
-        _err_items = [e for e in parse_task_errors(_task_errors_json(state.task_id))
-                      if e not in (None, "", [])]
+        _err_items = _stored_task_errors()
         from src.domains.runtime.engine.completion_evidence import completion_error_entry
         _ce_entry = completion_error_entry(state.completion_verdict)
         if _ce_entry and _ce_entry not in _err_items:
@@ -8906,6 +8985,11 @@ def _complete_task_build_errors(state):
     if state.premature:
         _err_items.append(
             f"{state.pm} 未检测到收尾记录（actions/conclusion），疑似提前结束；工作可能未完成")
+    if state.post_error and state.exit_code == 0:
+        if not _err_items:
+            _err_items = _stored_task_errors()
+        _err_items.append(_completion_post_error_error_entry(
+            state.post_error, (state.task or {}).get("agent_type") or ""))
     if (isinstance(state.exit_code, int) and state.exit_code < 0 and state.sig_cause
             and not (state.output_structured and state.output_structured.get("actions")
                      and state.output_structured.get("conclusion"))):
@@ -8964,6 +9048,10 @@ def _complete_task_write_terminal(state):
         TASK_BLOCKED if (state.asb_reason or _rv_blocked)
         else ("completed" if state.exit_code == 0 else "failed"))
     _category_kw = {}
+    if state.post_error and state.exit_code == 0:
+        from src.domains.runtime.engine.finish_reason_terms import (
+            FINISH_COMPLETED_WITH_ERRORS)
+        _category_kw["failure_category"] = FINISH_COMPLETED_WITH_ERRORS
     if state.rv_failed:
         from src.domains.runtime.engine.result_validity import (
             result_validity_demotion)
@@ -8978,7 +9066,7 @@ def _complete_task_write_terminal(state):
             mark_handoff_recovered(state.task)
         except Exception as _hr:
             log.warning(f"complete_task: handoff recovered mark failed task={state.task_id}: {_hr}")
-    if state.exit_code == 0 and state.task:
+    if state.exit_code == 0 and not state.post_error and state.task:
         try:
             _reset_baseline_failure(state.task.get("issue_id"))
         except Exception as e:
@@ -9037,7 +9125,7 @@ def _complete_task_post_hooks(state):
                     _concl = ""
                 from src.kernel.account_security import block_post_text
                 _post_text = block_post_text(state.asb_reason, _concl or _result_text)
-            if _agent_type == "issue" and not state.asb_reason:
+            if _agent_type == "issue" and not state.asb_reason and not state.post_error:
                 try:
                     from src.api.session_store import is_subtask_mode_enabled, set_issue_stage
                     if is_subtask_mode_enabled(_repo_key, _issue_id):
@@ -9124,7 +9212,9 @@ def _complete_task_post_hooks(state):
 def _complete_task_observability(state):
     try:
         from src.domains.insight.public import record_task_terminal
-        _terminal = "completed" if state.exit_code == 0 else "failed"
+        _terminal = ("completed"
+                     if state.exit_code == 0 and not state.post_error
+                     else "failed")
         _run_s = -1
         _total_s = -1
         if state.task:
@@ -9145,8 +9235,10 @@ def _complete_task_observability(state):
         pass
     try:
         from src.domains.insight import public as _obs_public
-        _obs_public.emit_event("task:completed" if state.exit_code == 0 else "task:failed",
-                               task_id=state.task_id, payload={"exit_code": state.exit_code})
+        _obs_public.emit_event(
+            "task:completed"
+            if state.exit_code == 0 and not state.post_error else "task:failed",
+            task_id=state.task_id, payload={"exit_code": state.exit_code})
     except Exception:
         pass
 
@@ -9208,6 +9300,7 @@ _COMPLETE_TASK_ANNOTATIONS = dict(
     duration=float | None,
     result_show=str | None,
     err_kw=dict | None,
+    post_error=dict | None,
 )
 
 class CompleteTaskState:
@@ -9246,6 +9339,7 @@ class CompleteTaskState:
         'duration',
         'result_show',
         'err_kw',
+        'post_error',
     )
     __annotations__ = build_annotations(__slots__, _COMPLETE_TASK_ANNOTATIONS)
     __required__ = frozenset({'task_id', 'result_text', 'exit_code', 'usage', 'revive_from_timeout_failed', 'task_errors'})
