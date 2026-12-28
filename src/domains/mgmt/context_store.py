@@ -31,7 +31,7 @@ from src.domains.context.aci import (
     RedactionAction,
     RedactionRecord,
     ScopeState,
-    ViewRole,
+    View,
     Visibility,
     WriteOp,
 )
@@ -389,7 +389,7 @@ class DbContextStore:
     def _artifact_from_row(self, row) -> Artifact:
         return Artifact(
             unit_key=str(row[0]),
-            role=ViewRole(str(row[1])),
+            view=View(str(row[1])),
             visibility=Visibility(str(row[2])),
             status=Lifecycle(str(row[3])),
             content_hash=str(row[4]),
@@ -404,8 +404,8 @@ class DbContextStore:
 
     def _artifacts(self, c, scope: str, version: int) -> list[Artifact]:
         c.execute(
-            "SELECT unit_key, role, visibility, status, content_hash FROM t_context_artifact "
-            "WHERE scope=? AND version=? ORDER BY unit_key, role",
+            "SELECT unit_key, view, visibility, status, content_hash FROM t_context_artifact "
+            "WHERE scope=? AND version=? ORDER BY unit_key, view",
             (scope, version),
         )
         return [self._artifact_from_row(row) for row in (c.fetchall() or [])]
@@ -423,9 +423,9 @@ class DbContextStore:
                 chunk = wanted[i:i + self.sql_chunk_size]
                 marks = ",".join("?" for _ in chunk)
                 c.execute(
-                    "SELECT unit_key, role, visibility, status, content_hash "
+                    "SELECT unit_key, view, visibility, status, content_hash "
                     "FROM t_context_artifact WHERE scope=? AND version=? "
-                    f"AND unit_key IN ({marks}) ORDER BY unit_key, role",
+                    f"AND unit_key IN ({marks}) ORDER BY unit_key, view",
                     (scope, version, *chunk),
                 )
                 out.extend(self._artifact_from_row(row) for row in (c.fetchall() or []))
@@ -433,13 +433,13 @@ class DbContextStore:
         finally:
             c.close()
 
-    def get_artifact(self, scope: str, version: int, unit_key: str, role: str) -> Optional[Artifact]:
+    def get_artifact(self, scope: str, version: int, unit_key: str, view: str) -> Optional[Artifact]:
         c = self._cursor()
         try:
             c.execute(
-                "SELECT unit_key, role, visibility, status, content_hash FROM t_context_artifact "
-                "WHERE scope=? AND version=? AND unit_key=? AND role=?",
-                (scope, version, unit_key, role),
+                "SELECT unit_key, view, visibility, status, content_hash FROM t_context_artifact "
+                "WHERE scope=? AND version=? AND unit_key=? AND view=?",
+                (scope, version, unit_key, view),
             )
             row = c.fetchone()
             return self._artifact_from_row(row) if row else None
@@ -447,12 +447,12 @@ class DbContextStore:
             c.close()
 
     def get_artifact_read_state(
-        self, scope: str, version: int, unit_key: str, role: str
+        self, scope: str, version: int, unit_key: str, view: str
     ) -> Optional[tuple[Artifact, Visibility, bool]]:
         c = self._cursor()
         try:
             c.execute(
-                "SELECT a.unit_key, a.role, a.visibility, a.status, a.content_hash, "
+                "SELECT a.unit_key, a.view, a.visibility, a.status, a.content_hash, "
                 "v.ceiling, s.ceiling, "
                 "(SELECT r.action FROM t_context_redaction r "
                 "WHERE r.scope=a.scope AND r.content_hash=a.content_hash "
@@ -460,8 +460,8 @@ class DbContextStore:
                 "FROM t_context_artifact a "
                 "JOIN t_context_version v ON v.scope=a.scope AND v.version=a.version "
                 "LEFT JOIN t_context_scope s ON s.scope=a.scope "
-                "WHERE a.scope=? AND a.version=? AND a.unit_key=? AND a.role=?",
-                (scope, version, unit_key, role),
+                "WHERE a.scope=? AND a.version=? AND a.unit_key=? AND a.view=?",
+                (scope, version, unit_key, view),
             )
             row = c.fetchone()
             if not row:
@@ -516,19 +516,19 @@ class DbContextStore:
                 escaped = _escape_like(q)
                 prefix = f"{escaped}%"
                 c.execute(
-                    "SELECT a.unit_key, a.role, a.visibility, a.status, a.content_hash "
+                    "SELECT a.unit_key, a.view, a.visibility, a.status, a.content_hash "
                     "FROM t_context_artifact a "
                     f"WHERE a.scope=? AND a.version=? AND a.status='active' "
                     f"AND (a.unit_key=? OR a.unit_key LIKE ? ESCAPE '!'){filter_sql} "
-                    "ORDER BY a.unit_key, a.role LIMIT ?",
+                    "ORDER BY a.unit_key, a.view LIMIT ?",
                     (scope, version, q, prefix, *filter_values, limit),
                 )
             else:
                 c.execute(
-                    "SELECT a.unit_key, a.role, a.visibility, a.status, a.content_hash "
+                    "SELECT a.unit_key, a.view, a.visibility, a.status, a.content_hash "
                     "FROM t_context_artifact a "
                     f"WHERE a.scope=? AND a.version=? AND a.status='active'{filter_sql} "
-                    "ORDER BY a.unit_key, a.role LIMIT ?",
+                    "ORDER BY a.unit_key, a.view LIMIT ?",
                     (scope, version, *filter_values, limit),
                 )
             return [self._artifact_from_row(row) for row in (c.fetchall() or [])]
@@ -633,7 +633,7 @@ class DbContextStore:
         candidate_limit = max(
             limit * self.search_candidate_multiplier, self.search_candidate_floor)
         sql = (
-            "SELECT a.unit_key, a.role, a.visibility, a.status, a.content_hash, "
+            "SELECT a.unit_key, a.view, a.visibility, a.status, a.content_hash, "
             "SUM(t.tf) AS total_tf, COALESCE(MAX(d.doc_len), 0) AS doc_len "
             "FROM t_context_search_term t "
             "JOIN t_context_artifact a ON a.content_hash=t.content_hash "
@@ -654,8 +654,8 @@ class DbContextStore:
             sql += f"AND a.content_hash NOT IN ({emarks}) "
             params.extend(excluded)
         sql += (
-            "GROUP BY a.unit_key, a.role, a.visibility, a.status, a.content_hash "
-            "ORDER BY total_tf DESC, a.unit_key ASC, a.role ASC LIMIT ?"
+            "GROUP BY a.unit_key, a.view, a.visibility, a.status, a.content_hash "
+            "ORDER BY total_tf DESC, a.unit_key ASC, a.view ASC LIMIT ?"
         )
         params.append(candidate_limit)
         c.execute(sql, tuple(params))
@@ -694,7 +694,7 @@ class DbContextStore:
         ranked = sorted(
             scores.values(),
             key=lambda item: (-item["score"], -len(item["hits"]),
-                              item["artifact"].unit_key, item["artifact"].role.value),
+                              item["artifact"].unit_key, item["artifact"].view.value),
         )
         return [item["artifact"] for item in ranked[:limit]]
 
@@ -1241,14 +1241,14 @@ class DbContextStore:
                 )
                 c.executemany(
                     "INSERT INTO t_context_artifact "
-                    "(scope, version, unit_key, role, visibility, status, content_hash) "
+                    "(scope, version, unit_key, view, visibility, status, content_hash) "
                     "VALUES (?,?,?,?,?,?,?)",
                     [
                         (
                             scope,
                             manifest.version,
                             artifact.unit_key,
-                            artifact.role.value,
+                            artifact.view.value,
                             artifact.visibility.value,
                             artifact.status.value,
                             artifact.content_hash,
@@ -1417,7 +1417,7 @@ class DbContextStore:
                 event.version,
                 event.outcome.value,
                 event.unit_key,
-                event.role,
+                event.view,
                 event.query,
                 int(event.result_count or 0),
                 event.content_hash,
@@ -1434,7 +1434,7 @@ class DbContextStore:
             try:
                 c.executemany(
                     "INSERT INTO t_context_access "
-                    "(id, scope, actor, operation, purpose, version, outcome, unit_key, role, query, result_count, content_hash, created_at) "
+                    "(id, scope, actor, operation, purpose, version, outcome, unit_key, view, query, result_count, content_hash, created_at) "
                     "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     rows,
                 )
@@ -1519,7 +1519,7 @@ class DbContextStore:
         c = self._cursor()
         try:
             c.execute(
-                "SELECT actor, operation, scope, purpose, version, outcome, unit_key, role, query, result_count, content_hash "
+                "SELECT actor, operation, scope, purpose, version, outcome, unit_key, view, query, result_count, content_hash "
                 "FROM t_context_access WHERE scope=? ORDER BY created_at DESC, id DESC LIMIT ?",
                 (scope, int(limit)),
             )
@@ -1532,7 +1532,7 @@ class DbContextStore:
                     version=int(row[4]) if row[4] is not None else None,
                     outcome=AccessOutcome(str(row[5])),
                     unit_key=str(row[6] or ""),
-                    role=str(row[7] or ""),
+                    view=str(row[7] or ""),
                     query=str(row[8] or ""),
                     result_count=int(row[9] or 0),
                     content_hash=str(row[10] or ""),

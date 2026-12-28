@@ -16,7 +16,7 @@ from src.domains.context.aci import (
     Manifest,
     WriteOutcome,
     WriteResult,
-    ViewRole,
+    View,
     Visibility,
     WriteOp,
     negotiate_aci_version,
@@ -124,7 +124,7 @@ def _publish_body(result: WriteResult) -> dict:
 def _artifact_dict(artifact: Artifact) -> dict:
     return {
         "unit_key": artifact.unit_key,
-        "role": artifact.role.value,
+        "view": artifact.view.value,
         "visibility": artifact.visibility.value,
         "status": artifact.status.value,
         "content_hash": artifact.content_hash,
@@ -228,7 +228,7 @@ def _decode_content(content: str, encoding: str) -> bytes:
 def _artifact_from_dict(data: dict) -> Artifact:
     return Artifact(
         unit_key=str(data["unit_key"]),
-        role=ViewRole(str(data["role"])),
+        view=View(str(data["view"])),
         visibility=Visibility(str(data.get("visibility", "team"))),
         status=Lifecycle(str(data.get("status", "active"))),
         content_hash=str(data["content_hash"]),
@@ -279,7 +279,7 @@ def capabilities(request: Request, user: dict = Depends(get_current_user_or_api_
         "api_version": caps.api_version,
         "supported_versions": list(caps.supported_versions),
         "hcap": caps.hcap,
-        "roles": [role.value for role in caps.roles],
+        "views": [view.value for view in caps.views],
         "visibilities": [v.value for v in caps.visibilities],
         "max_budget": caps.max_budget,
         "max_search_limit": caps.max_search_limit,
@@ -331,7 +331,7 @@ def ceiling(body: CeilingBody, request: Request, user: dict = Depends(get_curren
 def read(
     scope: str,
     unit_key: str,
-    role: str,
+    view: str,
     request: Request,
     version: Optional[int] = Query(None),
     purpose: str = "",
@@ -345,7 +345,7 @@ def read(
         if state is None or state.current_version is None:
             raise HTTPException(404, detail={"code": 404, "error_code": "CONTEXT_NOT_FOUND"})
         version = state.current_version
-    result = service.read_with_content(env, int(version), unit_key, role)
+    result = service.read_with_content(env, int(version), unit_key, view)
     if result is None:
         raise HTTPException(404, detail={"code": 404, "error_code": "CONTEXT_NOT_FOUND"})
     artifact, data = result
@@ -360,7 +360,11 @@ def read(
     }
 
 
-@router.get("/search", operation_id="context_search", summary="Search readable context artifacts")
+@router.get("/search", operation_id="context_search", summary="Search readable context artifacts",
+           description="Returns readable active artifacts at the version, ordered by unit_key and view. "
+                       "Omit q to list every readable artifact (bounded by limit and max_search_limit). "
+                       "q matches a unit_key prefix first, then ranked content terms; "
+                       "q=<unit_key> returns all views of that unit.")
 def search(
     scope: str,
     request: Request,
@@ -385,7 +389,9 @@ def search(
     return {"version": int(version), "items": [_artifact_dict(a) for a in items]}
 
 
-@router.get("/assemble", operation_id="context_assemble", summary="Assemble bounded readable context artifacts")
+@router.get("/assemble", operation_id="context_assemble", summary="Assemble bounded readable context artifacts",
+           description="Returns up to budget readable active artifacts in search order; "
+                       "no ranking and no synthesis.")
 def assemble(
     scope: str,
     request: Request,
@@ -441,7 +447,7 @@ def navigate(
 def cite(
     scope: str,
     unit_key: str,
-    role: str,
+    view: str,
     request: Request,
     version: Optional[int] = Query(None),
     purpose: str = "",
@@ -455,7 +461,7 @@ def cite(
         if state is None or state.current_version is None:
             raise HTTPException(404, detail={"code": 404, "error_code": "CONTEXT_NOT_FOUND"})
         version = state.current_version
-    result = service.cite(env, int(version), unit_key, role)
+    result = service.cite(env, int(version), unit_key, view)
     if result is None:
         raise HTTPException(404, detail={"code": 404, "error_code": "CONTEXT_NOT_FOUND"})
     return {
@@ -486,7 +492,7 @@ def cite(
 def materialize(
     scope: str,
     unit_key: str,
-    role: str,
+    view: str,
     content_hash: str,
     request: Request,
     version: Optional[int] = Query(None),
@@ -501,7 +507,7 @@ def materialize(
         if state is None or state.current_version is None:
             raise HTTPException(404, detail={"code": 404, "error_code": "CONTEXT_NOT_FOUND"})
         version = state.current_version
-    data = service.materialize(env, int(version), unit_key, role, content_hash)
+    data = service.materialize(env, int(version), unit_key, view, content_hash)
     if data is None:
         raise HTTPException(404, detail={"code": 404, "error_code": "CONTEXT_NOT_FOUND"})
     return Response(content=data, media_type="application/octet-stream")
@@ -755,7 +761,7 @@ def access_list(
                 "version": event.version,
                 "outcome": event.outcome.value,
                 "unit_key": event.unit_key,
-                "role": event.role,
+                "view": event.view,
                 "query": event.query,
                 "result_count": event.result_count,
                 "content_hash": event.content_hash,

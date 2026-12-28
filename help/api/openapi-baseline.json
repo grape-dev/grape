@@ -30207,7 +30207,7 @@
             }
           },
           {
-            "name": "role",
+            "name": "view",
             "in": "query",
             "required": true,
             "schema": {
@@ -30392,7 +30392,8 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "dual",
+        "description": "Returns readable active artifacts at the version, ordered by unit_key and view. Omit q to list every readable artifact (bounded by limit and max_search_limit). q matches a unit_key prefix first, then ranked content terms; q=<unit_key> returns all views of that unit."
       }
     },
     "/api/context/assemble": {
@@ -30491,7 +30492,8 @@
             "accessToken": []
           }
         ],
-        "x-token-scope": "dual"
+        "x-token-scope": "dual",
+        "description": "Returns up to budget readable active artifacts in search order; no ranking and no synthesis."
       }
     },
     "/api/context/navigate": {
@@ -30629,7 +30631,7 @@
             }
           },
           {
-            "name": "role",
+            "name": "view",
             "in": "query",
             "required": true,
             "schema": {
@@ -30735,7 +30737,7 @@
             }
           },
           {
-            "name": "role",
+            "name": "view",
             "in": "query",
             "required": true,
             "schema": {
