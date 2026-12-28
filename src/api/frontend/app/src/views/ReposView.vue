@@ -994,7 +994,7 @@ function toggleFavorite(r, event) {
           })
         )
       } catch (e) {
-        /* ignore */
+        console.warn('grape:repo-favorite dispatch failed', e)
       }
     })
     .catch((e) => {
