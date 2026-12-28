@@ -1103,20 +1103,24 @@ def obs_plugin_coverage(
 from src.kernel.repo_key import repo_key_candidates
 
 
+def _visible_repo_keys_or_404(user: dict, repo: str) -> set:
+    from src.domains.insight.observability.overview import RepoNotVisible, _scope_keys
+    try:
+        return set(_scope_keys(user, repo))
+    except RepoNotVisible:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "repo not found"})
+
+
 @router.get("/sandbox-setup", operation_id="obs_sandbox_setup",
             summary="Cloud sandbox setup failures/retries by reason and provider (visible scope)")
 def obs_sandbox_setup(window_sec: int = 300, repo: str = "",
                       user: dict = Depends(require_org_member)):
     from datetime import datetime, timedelta, timezone
-    from src.domains.insight.observability.overview import RepoNotVisible, _scope_keys
     from src.domains.runtime import public as _rt_obs
     try:
         _win = max(60, min(int(window_sec or 300), 86400))
         _cutoff = (datetime.now(timezone.utc) - timedelta(seconds=_win)).isoformat()
-        try:
-            _visible = set(_scope_keys(user, repo))
-        except RepoNotVisible:
-            raise HTTPException(status_code=404, detail={"code": 404, "message": "repo not found"})
+        _visible = _visible_repo_keys_or_404(user, repo)
         _rows = []
         for (repo_key, reason, provider, failed, retried, exhausted) in \
                 _rt_obs.alerts_sandbox_setup_metrics(_cutoff):
@@ -1141,15 +1145,11 @@ def obs_sandbox_setup(window_sec: int = 300, repo: str = "",
 def obs_sandbox_resource(window_sec: int = 300, repo: str = "",
                          user: dict = Depends(require_org_member)):
     from datetime import datetime, timedelta, timezone
-    from src.domains.insight.observability.overview import RepoNotVisible, _scope_keys
     from src.domains.runtime import public as _rt_obs
     try:
         _win = max(60, min(int(window_sec or 300), 86400))
         _cutoff = (datetime.now(timezone.utc) - timedelta(seconds=_win)).isoformat()
-        try:
-            _visible = set(_scope_keys(user, repo))
-        except RepoNotVisible:
-            raise HTTPException(status_code=404, detail={"code": 404, "message": "repo not found"})
+        _visible = _visible_repo_keys_or_404(user, repo)
         _rows = []
         for (repo_key, reason, provider, requeued, throttled, resource) in \
                 _rt_obs.alerts_sandbox_resource_metrics(_cutoff):
