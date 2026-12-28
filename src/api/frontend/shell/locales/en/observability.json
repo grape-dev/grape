@@ -38,20 +38,7 @@
     "s_task_count": "Tasks",
     "s_call_share": "Call share",
     "charts_unavailable": "Chart library not loaded (static/vendor/echarts.min.js missing)",
-    "chart_failed": "Chart failed to render",
-    "issue_tokens": "Token usage by issue",
-    "issue_tokens_sub": "{n} issue(s)",
-    "col_issue": "Issue",
-    "col_repo": "Repo",
-    "col_tasks": "Tasks",
-    "col_total": "Total",
-    "col_input": "Input",
-    "col_output": "Output",
-    "col_cache_read": "Cache read",
-    "col_cache_write": "Cache write",
-    "col_cost": "Cost",
-    "col_stage": "Stage",
-    "open_tasks": "View tasks"
+    "chart_failed": "Chart failed to render"
   },
   "banner": {
     "ok": "No active alerts",

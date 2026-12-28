@@ -38,20 +38,7 @@
     "s_task_count": "任务数",
     "s_call_share": "调用占比",
     "charts_unavailable": "图表库未加载（缺少 static/vendor/echarts.min.js）",
-    "chart_failed": "图表渲染失败",
-    "issue_tokens": "按 Issue Token 消耗",
-    "issue_tokens_sub": "{n} 个 Issue",
-    "col_issue": "Issue",
-    "col_repo": "仓库",
-    "col_tasks": "任务数",
-    "col_total": "总计",
-    "col_input": "输入",
-    "col_output": "输出",
-    "col_cache_read": "缓存读",
-    "col_cache_write": "缓存写",
-    "col_cost": "费用",
-    "col_stage": "阶段",
-    "open_tasks": "查看任务"
+    "chart_failed": "图表渲染失败"
   },
   "banner": {
     "ok": "当前无告警",
