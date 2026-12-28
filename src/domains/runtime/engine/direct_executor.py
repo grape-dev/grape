@@ -585,6 +585,13 @@ def _execute_agent_inner(repo_key: str, seq: int, agent_type: str,
     _exec_done_error_frames = []
     _exec_term_attr = None
     _exec_done_stderr = ""
+    # Issue #5362：引擎协议失败面与证据包随 done 事件透传到 failure_info。
+    _exec_done_evidence: dict = {}
+    _exec_done_error_code = ""
+    _exec_done_error_type = ""
+    _exec_done_phase = ""
+    _exec_done_runtime_health = ""
+    _exec_done_attempt = None
     tool_uses = []
     agent_logs = []
     from src.kernel.repo_key import derive_repo_identity as _derive_env
@@ -1293,6 +1300,12 @@ if (_delivery_ctx or _pr_num) else "",
                     _exec_done_error_frames = (list(_exec_done_error_frames)
                                                + list(_exec_done_diagnostics))
                 _exec_done_stderr = d.get("stderr") or ""
+                _exec_done_evidence = d.get("evidence") or {}
+                _exec_done_error_code = d.get("error_code") or ""
+                _exec_done_error_type = d.get("error_type") or ""
+                _exec_done_phase = d.get("phase") or ""
+                _exec_done_runtime_health = d.get("runtime_health") or ""
+                _exec_done_attempt = d.get("attempt")
                 log.info(f"Agent done: [Agent:{agent_type}|repo:{repo_name}] exit={exit_code}, text_len={len(final_text)}, new_oc_session={new_oc_session_id[:20] if new_oc_session_id else 'none'}")
                 if agent_type == "vod" and final_text and issue_id:
                     _task_prompt = ""
@@ -1729,7 +1742,15 @@ if (_delivery_ctx or _pr_num) else "",
     _failure_info_arg = failure_info_for_stream(
         new_status, _fi_errors, result_text, exit_code,
         fake_completion=_fake_completion, error_frames=_exec_done_error_frames,
-        error_class=_retry_info.get("error_class", ""))
+        error_class=_retry_info.get("error_class", ""),
+        error_code=_exec_done_error_code, error_type=_exec_done_error_type,
+        phase=_exec_done_phase, evidence=_exec_done_evidence,
+        runtime_health=_exec_done_runtime_health, attempt=_exec_done_attempt)
+    try:
+        from src.domains.runtime.engine.transient_retry import attach_retry_context
+        attach_retry_context(_failure_info_arg, _retry_info)
+    except Exception as _rce:
+        log.warning(f"Exec agent: attach retry context failed for task={task_id}: {_rce}")
     if new_status == "failed" and isinstance(_exec_term_attr, dict) and _exec_term_attr:
         from src.domains.runtime.agents.failure_info import apply_termination_attribution
         _failure_info_arg = apply_termination_attribution(

@@ -2145,3 +2145,16 @@ jobs:
       - name: "tests/runtime known-failure baseline (issue #5177)"
         run: |
           python scripts/run_runtime_tests.py tests/runtime
+      - name: "Atomcode failure evidence and zero-output retry regression (issue #5362)"
+        # Issue #5362 QA 复审 F1（REQ-D15）：新增套件此前只在本地跑过，CI 无入口；合入后
+        # 「退出证据包透传 / 零输出瞬退分类与受控重试 / 健康窗口降级」三块新行为静默回归不可见。
+        # 与 PR 描述「测试」段同一组命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_5362_atomcode_failure_evidence.py
+      - name: "AtomCode recoverable stop_reason retry regression (issue #6236)"
+        # PR #3170 QA Required F1：本单新增回归套件此前只在本地跑过，lint.yml 为显式
+        # 文件清单式 pytest，无本文件入口——可恢复 stop_reason 分类、requeue 与
+        # attempts 递增、耗尽终态 failure_info 保留 stop_reason/重试次数、写副作用
+        # 证据闸门任一回归都会静默。与 PR 描述「测试」段同一命令，PR 上可直接复算用例数。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_6236_recoverable_stop.py

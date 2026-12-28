@@ -140,12 +140,20 @@ class AtomCodeRuntime(AgentRuntime):
                 out.update(error_kind=kind_tag, retriable=True)
             return out
         if kind == "turn.completed":
+            stop_reason = str(event.get("stop_reason") or "")
             if event.get("exit_code") != 0 or event.get("snapshot_error"):
+                # Issue #6236：循环守卫/无进展是可恢复的「模型自陷」，不置 terminal，
+                # 交由 transient_retry 走 attempts/退避/写副作用证据闸门 requeue；
+                # 真实执行错误（含 snapshot_error）维持既有的 terminal 语义。
+                from .transient_retry import is_recoverable_stop_reason_value
+                recoverable = (not event.get("snapshot_error")
+                               and is_recoverable_stop_reason_value(stop_reason))
                 message = str(event.get("snapshot_error") or
-                              f"AtomCode turn failed: {event.get('stop_reason')} "
+                              f"AtomCode turn failed: {stop_reason} "
                               f"(exit={event.get('exit_code')})")
-                out = {"type": "error", "terminal": True, "message": message,
-                       "usage_total": split_usage(event)}
+                out = {"type": "error", "terminal": not recoverable,
+                       "recoverable": recoverable, "stop_reason": stop_reason,
+                       "message": message, "usage_total": split_usage(event)}
                 kind_tag = self._classify_provider_empty(event, message)
                 if kind_tag:
                     out.update(error_kind=kind_tag, retriable=True)

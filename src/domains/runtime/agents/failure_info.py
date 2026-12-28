@@ -2,6 +2,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
+
+# Issue #5362：引擎协议层失败面（非零退出 + JSONL 无终态）。两个码可处置动作不同：
+# 零输出瞬退可受控重试，有帧无终态需排查引擎协议/输出截断。
+ENGINE_PROTOCOL_PHASE = "engine_protocol"
+ENGINE_PROTOCOL_ERROR_TYPE = "EngineProtocolError"
+ERROR_CODE_ENGINE_EXITED_NO_OUTPUT = "ENGINE_EXITED_NO_OUTPUT"
+ERROR_CODE_ENGINE_NO_TERMINAL_EVENT = "ENGINE_NO_TERMINAL_EVENT"
 
 from src.kernel.workspace_errors import (
     WorkspaceErrorCode as _WorkspaceErrorCode,
@@ -57,6 +65,20 @@ MAX_ACTOR = _env_int("GRAPE_FAILURE_INFO_MAX_ACTOR", 200)
 MAX_FIRST_FRAME = _env_int("GRAPE_FAILURE_INFO_MAX_FIRST_FRAME", 300)
 MAX_MODULE = _env_int("GRAPE_FAILURE_INFO_MAX_MODULE", 300)
 MAX_ENGINES = _env_int("GRAPE_FAILURE_INFO_MAX_ENGINES", 50)
+# Issue #5362：证据区单条文本上限（JSONL/stderr 尾采 ≤4KB，与 executor 尾采同量级）。
+MAX_EVIDENCE_TEXT = _env_int("GRAPE_FAILURE_INFO_MAX_EVIDENCE", 4096)
+# 证据区只透传已知标量字段，防止把任意大对象/私有字段反序列化进 failure_info。
+_EVIDENCE_SCALAR_KEYS = (
+    "exit_code", "duration_ms", "reader_total", "parsed_count", "stderr_bytes",
+    "terminal_seen", "attempt", "first_exit_code", "first_parsed_count",
+    "first_reader_total", "first_stderr_bytes", "first_duration_ms",
+    "backend", "atomcode_version", "error_code", "runtime_health",
+)
+_EVIDENCE_TEXT_KEYS = ("stderr_tail", "jsonl_tail", "launch_args", "agent_logs_tail")
+_INLINE_SECRET_RE = re.compile(
+    r"(?i)(token|secret|password|passwd|api[_-]?key|authorization|bearer)"
+    r"([\"']?\s*[=:]\s*)([^\s,;\"'}]+)")
+_BEARER_RE = re.compile(r"(?i)\b(bearer|token)\s+([A-Za-z0-9._\-]{6,})")
 
 _ATTRIBUTION_KEYS = ("module", "port", "first_frame")
 
@@ -72,6 +94,7 @@ PHASE_LABELS = {
     "workspace": "工作区准备阶段",
     "delivery": "交付阶段",
     "execution": "执行阶段",
+    "engine_protocol": "引擎协议异常",
     "exception": "派发异常",
     "stream": "结果收尾阶段",
     "timeout": "执行超时",
@@ -970,6 +993,50 @@ def apply_termination_attribution(info, attribution) -> dict:
     return info
 
 
+def _redact_evidence_text(value) -> str:
+    """证据文本统一脱敏 + 截断（token/密码等键值对，以及已知敏感模式）。"""
+    try:
+        text = str(value or "")
+    except Exception:  # noqa: BLE001 - 异常对象降级为空证据
+        return ""
+    text = _INLINE_SECRET_RE.sub(
+        lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", text)
+    text = _BEARER_RE.sub(lambda m: f"{m.group(1)} [REDACTED]", text)
+    try:
+        from src.domains.runtime.agents.sandbox.redact import RedactEngine
+        text = RedactEngine().redact(text).text
+    except Exception:  # noqa: BLE001 - 脱敏失败不得阻断失败落库
+        pass
+    return _clip(text, MAX_EVIDENCE_TEXT)
+
+
+def sanitize_evidence(evidence) -> dict:
+    """归一化失败证据区：只保留已知字段，文本脱敏/截断，标量原样。
+
+    Issue #5362：evidence 由 executor 退出收敛点产出（stderr 尾部 / JSONL 尾部 /
+    计数 / 耗时 / 脱敏启动参数等），本函数是落库前的最后一道边界，确保新字段不会
+    把超长或敏感内容带进 events.failure_info。
+    """
+    if not isinstance(evidence, dict) or not evidence:
+        return {}
+    out: dict = {}
+    for key in _EVIDENCE_SCALAR_KEYS:
+        if key not in evidence or evidence.get(key) is None:
+            continue
+        value = evidence.get(key)
+        if isinstance(value, bool):
+            out[key] = value
+        elif isinstance(value, (int, float)):
+            out[key] = value
+        else:
+            out[key] = _clip(value, MAX_ERROR_TYPE)
+    for key in _EVIDENCE_TEXT_KEYS:
+        value = evidence.get(key)
+        if value:
+            out[key] = _redact_evidence_text(value)
+    return out
+
+
 def build_failure_info(*, error_type: str = "", phase: str = "", message: str = "",
                        runtime: str = "", agent: str = "", exit_code=None,
                        phase_label: str = "", module: str = "", port: str = "",
@@ -994,7 +1061,9 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
                        root_cause: str = "", worktree_archive=None,
                        http_status=None, vcs_error_code: str = "",
                        ledger_vcs_mismatch=None, repo_key: str = "",
-                       patch_delivery=None) -> dict:
+                       patch_delivery=None,
+                       evidence=None, runtime_health: str = "",
+                       attempt=None) -> dict:
     """构造结构化失败原因；字段统一截断，便于落库与前端分字段展示。
 
     Issue #4887：message 若带 PortNotBound / ModuleNotFoundError 特征，自动补齐
@@ -1015,6 +1084,9 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
 
     Issue #6564：``engines`` 为逐引擎失败诊断（id/名/归类桶/device/instance），
     仅非空时写入，供失败事件定位具体引擎。
+
+    Issue #5362：``evidence``（退出证据包）与 ``runtime_health``（normal/degraded）
+    仅在非空时写入；``attempt`` 为重试序号（1 为首跑，2 为受控重试），既有字段语义不变。
     """
     _phase = _clip(phase, MAX_PHASE) or "unknown"
     _message = _clip(message, MAX_MESSAGE) or DEFAULT_MESSAGE
@@ -1156,6 +1228,17 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
     _wa = _sanitize_worktree_archive(worktree_archive)
     if _wa:
         info["worktree_archive"] = _wa
+    _evidence = sanitize_evidence(evidence)
+    if _evidence:
+        info["evidence"] = _evidence
+    _rh = _clip(runtime_health, MAX_PHASE)
+    if _rh:
+        info["runtime_health"] = _rh
+    if attempt is not None:
+        try:
+            info["attempt"] = int(attempt)
+        except (TypeError, ValueError):
+            pass
     return info
 
 
@@ -1202,7 +1285,9 @@ def parse_failure_info(raw) -> dict:
                 # no_progress_heartbeat_alive）随 failure_info 一并保留。
                 "root_cause",
                 # Issue #7713：上游仓库不可用诊断字段随失败原因保留。
-                "vcs_error_code", "repo_key"):
+                "vcs_error_code", "repo_key",
+                # Issue #5362：运行时健康随失败归因保留。
+                "runtime_health"):
         val = data.get(key)
         if val is not None and str(val).strip():
             out[key] = _clip(
@@ -1255,6 +1340,15 @@ def parse_failure_info(raw) -> dict:
         _sid = data.get("sandbox_id")
         out["sandbox_id"] = (_clip(_sid, MAX_ACTOR)
                              if _sid not in (None, "") else None)
+    # Issue #5362：证据区与重试序号随失败归因落库，读取侧原样保留。
+    _evidence = sanitize_evidence(data.get("evidence"))
+    if _evidence:
+        out["evidence"] = _evidence
+    if "attempt" in data and data.get("attempt") is not None:
+        try:
+            out["attempt"] = int(data.get("attempt"))
+        except (TypeError, ValueError):
+            pass
     # Issue #4902：终态三元组（finish_reason/terminal/stalled）随失败归因落库，
     # 读取侧必须原样保留，否则会被 parse 丢成「无终态语义」。
     if data.get("finish_reason"):
@@ -1457,6 +1551,9 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
                   or str(_entry.get("repo_key") or "")),
         patch_delivery=(info.get("patch_delivery")
                         or _entry.get("patch_delivery")),
+        evidence=info.get("evidence"),
+        runtime_health=info.get("runtime_health", ""),
+        attempt=info.get("attempt"),
     )
     # Issue #6511：收尾兜底重建时必须保留补偿路径附加的原始 task/event 关联与最后
     # 已知事件；否则 update_event_complete 会把它们从 failure_info 里洗掉。
@@ -1682,7 +1779,10 @@ def _work_branch_attribution(errors, error_frames=None) -> dict:
 def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
                           fake_completion: bool = False, cause: str = "",
                           error_class: str = "", error_frames=None,
-                          sandbox_id=None) -> dict:
+                          sandbox_id=None, *,
+                          error_code: str = "", error_type: str = "",
+                          phase: str = "", evidence=None, runtime_health: str = "",
+                          attempt=None) -> dict:
     """执行流结束失败时构造归因：区分假完成 / 超时 / 被 kill / 普通非零退出。
 
     Issue #4448：``cause`` 显式传入或 result 文本携带 ``cause=`` 标签时，用标签
@@ -1695,6 +1795,9 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
 
     Issue #5068：``error_class`` 显式传入时按该类固定可重试建议；否则按失败文案
     推断（network error / 流中断 → upstream_transient 可重试）。
+
+    Issue #5362：调用方可显式传入引擎协议失败面（error_code/error_type/phase）与
+    证据包/运行时健康/重试序号，显式值优先于文本推断；未传时既有推断不变。
     """
     resolved = resolve_failure_message(
         error_frames=error_frames, errors=errors, result=result, exit_code=exit_code)
@@ -1736,7 +1839,9 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
         return build_failure_info(
             error_type="FakeCompletion", phase="completion_gate",
             message=(str(result or "").strip() or "引擎正常退出但无可信产出，判定为未完成"),
-            exit_code=exit_code, error_class=_ec, root_cause=_root_cause)
+            exit_code=exit_code, error_class=_ec, root_cause=_root_cause,
+            error_code=error_code, evidence=evidence,
+            runtime_health=runtime_health, attempt=attempt)
     _cause = str(cause or "").strip() or parse_term_cause(result, errors)
     stage_text = _stage_evidence(errors, result)
     # Issue #6045：展示文本可能被截断掉 request-id，从完整 errors 兜底提取。
@@ -1746,6 +1851,7 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
             _req_id = extract_request_id(_ev)
             if _req_id:
                 break
+    _in_phase, _in_error_type = str(phase or "").strip(), str(error_type or "").strip()
     phase, error_type, upstream, cause_text = "", "", "", ""
     if _explicit:
         from src.domains.runtime.engine.delivery_verify import (
@@ -1762,6 +1868,10 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
             message, exit_code,
             cause_label=_cause if _cause in TERM_CAUSES else "",
             stage_text=stage_text, full_cause=True, structured=_frame_cls)
+    if _in_phase:
+        phase = _in_phase
+    if _in_error_type:
+        error_type = _in_error_type
     if not _explicit and _cause in TERM_CAUSES and _is_real_termination(exit_code):
         if f"cause={_cause}" not in message:
             message = f"{cause_text} | {message}"
@@ -1791,6 +1901,7 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
         sandbox_id=sandbox_id,
         error_kind=_error_kind or str(_frame_cls.get("error_kind") or ""),
         error_code=(str(_explicit.get("error_code") or "")
+                    or str(error_code or "")
                     or str(_structured.get("error_code") or "")
                     or str(_frame_cls.get("error_code") or "")),
         request_id=_req_id,
@@ -1817,7 +1928,8 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
         vcs_error_code=str(_structured.get("vcs_error_code") or ""),
         ledger_vcs_mismatch=_structured.get("ledger_vcs_mismatch"),
         repo_key=str(_structured.get("repo_key") or ""),
-        patch_delivery=_structured.get("patch_delivery"))
+        patch_delivery=_structured.get("patch_delivery"),
+        evidence=evidence, runtime_health=runtime_health, attempt=attempt)
     _wb_attr = _work_branch_attribution(errors, error_frames)
     if _wb_attr:
         _info.update(_wb_attr)
@@ -1826,18 +1938,24 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
 
 def failure_info_for_stream(status: str, errors=None, result: str = "",
                             exit_code=None, fake_completion: bool = False,
-                            error_frames=None, error_class: str = ""):
+                            error_frames=None, error_class: str = "",
+                            *, error_code: str = "", error_type: str = "",
+                            phase: str = "", evidence=None,
+                            runtime_health: str = "", attempt=None):
     """执行流收尾按终态判定归因：非 failed（completed/cancelled）返回 None。
 
     direct / pipeline 两条执行链的终态收尾块共用，避免各自重复「status==failed
     才构造」的判定与调用。Issue #5281：``error_frames`` 为引擎 turn/stream 级
-    error 帧（一手证据），优先级高于 errors 与本任务自述。
+    error 帧（一手证据），优先级高于 errors 与本任务自述。Issue #5362：引擎协议
+    字段与证据透传到 failure_info。
     """
     if status != "failed":
         return None
     return failure_info_for_exit(
         errors, result, exit_code, fake_completion=fake_completion,
-        error_frames=error_frames, error_class=error_class)
+        error_frames=error_frames, error_class=error_class,
+        error_code=error_code, error_type=error_type, phase=phase,
+        evidence=evidence, runtime_health=runtime_health, attempt=attempt)
 
 
 def failure_info_from_exception(exc, tb: str = "", *, phase: str = "execution",

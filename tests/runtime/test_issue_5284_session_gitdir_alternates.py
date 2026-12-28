@@ -35,6 +35,17 @@ def _src_repo(tmp_path):
     return src
 
 
+def _empty_session_sharing(tmp_path, source):
+    """空的 bare gitdir，经 alternates 共享 source 对象库（对齐 clone --shared 形态）。"""
+    session = tmp_path / "session.git"
+    assert subprocess.run(["git", "init", "--bare", str(session)],
+                          capture_output=True, check=False, text=True).returncode == 0
+    info = session / "objects" / "info"
+    info.mkdir(parents=True, exist_ok=True)
+    (info / "alternates").write_text(str(source / "objects") + "\n", encoding="utf-8")
+    return session
+
+
 def _mock_readonly_prefix(monkeypatch, prefixes):
     real_open = os.open
     if isinstance(prefixes, (str, bytes, os.PathLike)):
@@ -333,3 +344,79 @@ def test_missing_baseline_ref_returns_reason_when_base_has_no_ref(tmp_path):
     assert "missing and not repairable" in err
     assert _git(["rev-parse", "--verify", "--quiet",
                  "refs/remotes/origin/weekly-13"], str(issue)).returncode != 0
+
+def test_write_session_alternates_uses_lf_only(tmp_path):
+    """alternates 由 git 按字节解析，必须显式 LF，不能随平台写成 CRLF。"""
+    source = tmp_path / "base"
+    (source / "objects").mkdir(parents=True)
+    session = tmp_path / "session"
+    assert repogit._write_session_alternates(str(session), str(source)) == ""
+    data = (session / "objects" / "info" / "alternates").read_bytes()
+    assert data.endswith(b"\n")
+    assert b"\r" not in data
+
+
+def test_copy_base_tracking_refs_rebuilds_symbolic_ref(tmp_path):
+    """clone 形态的 refs/remotes/origin/HEAD 是 symref，须过滤后单独重建。
+
+    直接 update 同一目标会被 git 整批拒绝，导致所有 ref 都不落盘。
+    """
+    src = _src_repo(tmp_path)
+    sha = _git(["rev-parse", "HEAD"], str(src)).stdout.strip()
+    source = tmp_path / "base.git"
+    assert subprocess.run(["git", "clone", "--bare", str(src), str(source)],
+                          capture_output=True, check=False, text=True).returncode == 0
+    assert _git(["update-ref", "refs/remotes/origin/main", sha],
+                str(source)).returncode == 0
+    assert _git(["symbolic-ref", "refs/remotes/origin/HEAD",
+                 "refs/remotes/origin/main"], str(source)).returncode == 0
+    session = _empty_session_sharing(tmp_path, source)
+
+    repogit._copy_base_tracking_refs(str(session), str(source))
+
+    assert _git(["rev-parse", "refs/remotes/origin/main"],
+                str(session)).stdout.strip() == sha
+    assert _git(["symbolic-ref", "refs/remotes/origin/HEAD"],
+                str(session)).stdout.strip() == "refs/remotes/origin/main"
+
+
+def test_copy_base_tracking_refs_falls_back_when_batch_has_bad_ref(tmp_path):
+    """批量是单事务，一个坏 ref 不能把可用 ref 一起丢掉；失败分支逐条重试。"""
+    src = _src_repo(tmp_path)
+    sha = _git(["rev-parse", "HEAD"], str(src)).stdout.strip()
+    source = tmp_path / "base.git"
+    assert subprocess.run(["git", "clone", "--bare", str(src), str(source)],
+                          capture_output=True, check=False, text=True).returncode == 0
+    assert _git(["update-ref", "refs/remotes/origin/main", sha],
+                str(source)).returncode == 0
+    broken = source / "refs" / "remotes" / "origin" / "broken"
+    broken.parent.mkdir(parents=True, exist_ok=True)
+    broken.write_text("1" * 40 + "\n", encoding="ascii")
+    session = _empty_session_sharing(tmp_path, source)
+
+    repogit._copy_base_tracking_refs(str(session), str(source))
+
+    assert _git(["rev-parse", "refs/remotes/origin/main"],
+                str(session)).stdout.strip() == sha
+    assert _git(["rev-parse", "--verify", "--quiet",
+                 "refs/remotes/origin/broken"], str(session)).returncode != 0
+
+
+def test_reuse_gate_repairs_crlf_alternates(workspace):
+    """存量 CRLF 脏 alternates 必须被复用闸门识别并以 LF 重写（自愈）。"""
+    _src, wt = workspace
+    gitdir = repogit.resolve_gitdir(wt)
+    common = repogit.git_common_dir(gitdir)
+    moved = repogit._relocate_gitdir_to_session(REPO, wt, gitdir, common)
+    assert moved.get("ok"), moved
+    session = moved["gitdir"]
+    alt = os.path.join(session, "objects", "info", "alternates")
+    with open(alt, "wb") as f:
+        f.write((os.path.join(common, "objects") + "\r\n").encode("utf-8"))
+
+    status = repogit.ensure_worktree_git_writable(REPO, wt)
+    assert status["writable"] is True, status
+    with open(alt, "rb") as f:
+        data = f.read()
+    assert data.endswith(b"\n")
+    assert b"\r" not in data

@@ -146,7 +146,8 @@ class HermesACPBackend:
             return
 
         import hashlib
-        src_home = os.path.expanduser(os.environ.get("HERMES_HOME", "~/.hermes"))
+        from src.kernel.hermes_home import hermes_home as _hermes_home
+        src_home = _hermes_home()
         _use_overlay = _overlay_supported()
         _shared_home_mode = False
         if _use_overlay:
