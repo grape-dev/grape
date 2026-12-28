@@ -81,7 +81,7 @@ def _authz_manifest_check(manifest: dict) -> dict:
     return {"declared": True, "errors": errors, "warnings": []}
 
 
-# 桶B B4：显式 OID（auto 生成含 api_ 被 #1259 校验拒）
+# 桶B B4：显式 OID（auto 生成含 api_ 被 OID 校验拒）
 @router.post("/validate", operation_id="plugin_market_validate")
 @audited
 def validate_plugin(body: ManifestValidateBody, user: dict = Depends(get_current_user_or_api_key_or_admin)):
