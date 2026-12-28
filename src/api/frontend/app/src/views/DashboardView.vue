@@ -1031,11 +1031,6 @@
                   }}</span>
                   <span v-if="sceneHasSoul(s)" class="dbv-soul-badge">{{ t('soul_mode_soul') }}</span>
                 </div>
-                <div class="dbv-scene-descrow">
-                  <span class="scn-row-desc" :title="s.description">{{
-                    s.description || '—'
-                  }}</span>
-                </div>
                 <button
                   class="scn-pin-toggle wb-loop-pin"
                   :class="{ on: s.is_pinned }"
