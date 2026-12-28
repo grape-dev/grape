@@ -12840,3 +12840,16 @@ register_migration(
     fn=_fn_resolve_ghost_firing_events_issue4890,
     post_check=_postcheck_resolve_ghost_firing_events_issue4890,
 )
+
+from src.domains.mgmt.migrations.feedback_voice_columns import (
+    add_feedback_voice_columns as _fn_feedback_voice_columns,
+    verify_feedback_voice_columns as _postcheck_feedback_voice_columns,
+)
+register_migration(
+    version="202612280001",
+    name="voice-unified-feedback-columns",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_feedback_voice_columns,
+    post_check=_postcheck_feedback_voice_columns,
+)
