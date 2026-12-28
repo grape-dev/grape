@@ -90,7 +90,7 @@ LOCALE_FINGERPRINT = '1f0f1a78e51ef636'
 # 2026-12-25（#4547）：llm-broker 新增词条，index 286→287 / register,forgot 239→240
 # （admin 已在同 PR 抬至 20261224-13），指纹不变。
 CACHE_VER = {
-'index.html': ('303', '53'),
+    'index.html': ('303', '53'),
     'admin.html': ('20261228-5', '20261114-23'),
     'register.html': ('256', '45'),
     'forgot.html': ('256', '45'),

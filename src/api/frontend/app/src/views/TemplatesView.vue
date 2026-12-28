@@ -92,93 +92,15 @@
               </div>
             </div>
           </div>
-          <div
-            v-if="pagerVisible"
-            class="tiny-pager tiny-pager__number"
-            role="navigation"
-            :aria-label="t('tasks.pager.nav')"
-          >
-            <div class="tiny-pager__group tiny-pager__pull-left">
-              <div class="tiny-pager__total">
-                <span>{{ t('tasks.pager.total') }}</span>
-                <span class="tiny-pager__total-num">{{ pagerTotal }}</span>
-              </div>
-            </div>
-            <div class="tiny-pager__group tiny-pager__sizes">
-              <select
-                class="tiny-pager__size-select"
-                :value="pageSize"
-                :aria-label="t('tasks.pager.size')"
-                :title="t('tasks.pager.size')"
-                @change="onPageSizeChange"
-              >
-                <option v-for="s in PAGE_SIZES" :key="s" :value="s">{{ s }}</option>
-              </select>
-            </div>
-            <button
-              type="button"
-              class="tiny-pager__btn-prev"
-              :title="t('tasks.pager.prev')"
-              :aria-label="t('tasks.pager.prev')"
-              :disabled="page <= 1"
-              @click="prevPage"
-            >
-              <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-                <path
-                  d="M5.42 7.42c-.31.32-.31.83 0 1.14l4.1 4.1c.23.23.62.23.85 0a.61.61 0 0 0 0-.85L6.56 8l3.81-3.83c.21-.2.23-.53.06-.76-.23-.24-.67-.3-.91-.08l-4.1 4.09Z"
-                ></path>
-              </svg>
-            </button>
-            <div class="tiny-pager__group">
-              <ul class="tiny-pager__pages">
-                <template v-for="(pn, i) in pageNums" :key="i">
-                  <li v-if="pn === '…'" class="is-ellipsis">…</li>
-                  <li
-                    v-else
-                    role="button"
-                    tabindex="0"
-                    :class="{ 'is-active': pn === page }"
-                    :aria-label="t('tasks.pager.page_label', { page: pn })"
-                    :aria-current="pn === page ? 'page' : undefined"
-                    @click="goToPage(pn)"
-                    @keydown.enter.prevent="goToPage(pn)"
-                  >
-                    {{ pn }}
-                  </li>
-                </template>
-              </ul>
-            </div>
-            <button
-              type="button"
-              class="tiny-pager__btn-next"
-              :title="t('tasks.pager.next')"
-              :aria-label="t('tasks.pager.next')"
-              :disabled="page >= totalPages"
-              @click="nextPage"
-            >
-              <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-                <path
-                  d="M10.56 7.43c.32.31.32.82 0 1.13l-4.1 4.1c-.23.24-.61.24-.85 0a.61.61 0 0 1 0-.85L9.43 8 5.61 4.18a.607.607 0 0 1-.06-.78l.06-.07c.24-.24.62-.24.85 0l4.1 4.1Z"
-                ></path>
-              </svg>
-            </button>
-            <div class="tiny-pager__group">
-              <div class="tiny-pager__goto">
-                <span class="tiny-pager__goto-text">{{ t('tasks.pager.goto') }}</span>
-                <input
-                  v-model="gotoDraft"
-                  type="text"
-                  inputmode="numeric"
-                  :aria-label="t('tasks.pager.goto_page')"
-                  @change="applyGoto"
-                  @keydown.enter.prevent="applyGoto"
-                />
-                <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">{{
-                  t('tasks.pager.unit')
-                }}</span>
-              </div>
-            </div>
-          </div>
+          <TinyPager
+            :page="page"
+            :page-size="pageSize"
+            :page-sizes="PAGE_SIZES"
+            :total="pagerTotal"
+            :visible="pagerVisible"
+            @change-page="changePage"
+            @change-page-size="onPageSizeChange"
+          />
         </div>
         <div class="template-layout-side">
           <div class="feat-single">
@@ -427,10 +349,12 @@
 <script setup>
 // Batch 14 (templates): legacy templates.js gallery — rendered inside the ReposView lobby shell
 // (templates is a sub-tab of the repos lobby, one component so one vite chunk keeps the contract simple).
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { platformChoices, repoKeyOf } from '../lib/repo-provider.js'
 import { uiConfig } from '../lib/features.js'
+import { usePagination } from '../composables/usePagination.js'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
+import TinyPager from '@/components/ui/TinyPager.vue'
 
 const G = globalThis
 const emit = defineEmits(['create'])
@@ -441,9 +365,6 @@ const rawCats = ref([])
 const activeCat = ref(0)
 const _UI = uiConfig()
 const PAGE_SIZES = _UI.templatePageSizes
-const page = ref(1)
-const pageSize = ref(_UI.templatePageSizeDefault)
-const gotoDraft = ref('1')
 const search = ref('')
 const searchInput = ref('')
 const featuredIdx = ref(null)
@@ -493,21 +414,36 @@ function catName(name) {
   return v !== 'templates.cat.' + name ? v : name
 }
 
+const SIDE_ICON_BY_SCENE = {
+  'skill-dev': 'skill',
+  'api-skill-dev': 'skill',
+  'agent-dev': 'agent',
+  'blog-publish': 'pdf',
+  iac: 'iac',
+  'cloud-native': 'cloud',
+  harmony: 'mobile',
+}
+const SIDE_ICON_BY_TEMPLATE = {
+  'hello-flask': 'tracker',
+  'hello-demo': 'tracker',
+  'hello-skill': 'skill',
+  'ai-assistant': 'agent',
+  'micro-svc': 'cloud',
+  'tf-infra': 'iac',
+}
+function iconTypeOf(tp, cat) {
+  const explicit = (tp && tp.icon_type) || (cat && cat.icon_type)
+  if (explicit && SIDE_ICON_SVGS[explicit]) return explicit
+  const byScene =
+    SIDE_ICON_BY_SCENE[(tp && tp.scene_id) || ''] || SIDE_ICON_BY_SCENE[(cat && cat.scene_id) || '']
+  if (byScene) return byScene
+  const byId = SIDE_ICON_BY_TEMPLATE[(tp && tp.id) || '']
+  if (byId) return byId
+  return 'office'
+}
 function sideIcon(cat) {
   const tp = cat && cat.templates && cat.templates[0]
-  const name = tp ? tp.name || tp.display_name || tp.id || '' : ''
-  const s = `${name} ${catName(cat && cat.name)}`.toLowerCase()
-  if (s.includes('mood') || s.includes('hello world')) return SIDE_ICON_SVGS.tracker
-  if (s.includes('traefik')) return SIDE_ICON_SVGS.infra
-  if (s.includes('harmony') || s.includes('移动')) return SIDE_ICON_SVGS.mobile
-  if (s.includes('micro service')) return SIDE_ICON_SVGS.cloud
-  if (s.includes('terraform') || s.includes('iac')) return SIDE_ICON_SVGS.iac
-  if (s.includes('skill') || s.includes('技能')) return SIDE_ICON_SVGS.skill
-  if (s.includes('小红书') || s.includes('ai')) return SIDE_ICON_SVGS.agent
-  if (s.includes('stirling') || s.includes('pdf') || s.includes('内容创作')) {
-    return SIDE_ICON_SVGS.pdf
-  }
-  return SIDE_ICON_SVGS.office
+  return SIDE_ICON_SVGS[iconTypeOf(tp, cat)] || SIDE_ICON_SVGS.office
 }
 
 const categories = computed(() => {
@@ -551,30 +487,15 @@ const filteredTemplates = computed(() => {
       (x.name || '').toLowerCase().includes(kw) || (x.description || '').toLowerCase().includes(kw)
   )
 })
-const totalPages = computed(() => {
-  if (!pageSize.value) return 1
-  return Math.max(1, Math.ceil(filteredTemplates.value.length / pageSize.value))
+const pagerTotal = computed(() => filteredTemplates.value.length)
+const { page, pageSize, totalPages, changePage, resetPage, onPageSizeChange } = usePagination({
+  initialPageSize: _UI.templatePageSizeDefault,
+  pageSizes: PAGE_SIZES,
+  total: pagerTotal,
 })
 const pagerVisible = computed(
   () => filteredTemplates.value.length > 0 && PAGE_SIZES.length > 0 && pageSize.value != null
 )
-const pagerTotal = computed(() => filteredTemplates.value.length)
-const pageNums = computed(() => {
-  const tp = totalPages.value
-  if (tp <= 7) return Array.from({ length: tp }, (_, i) => i + 1)
-  const cur = Math.min(Math.max(1, page.value), tp)
-  const wanted = new Set([1, tp, cur, cur - 1, cur + 1])
-  const sorted = [...wanted].filter((n) => n >= 1 && n <= tp).sort((a, b) => a - b)
-  const out = []
-  sorted.forEach((n, i) => {
-    if (i > 0 && n - sorted[i - 1] > 1) out.push('…')
-    out.push(n)
-  })
-  return out
-})
-watch(page, (p) => {
-  gotoDraft.value = String(p)
-})
 const pageTemplates = computed(() => {
   if (!pageSize.value) return filteredTemplates.value
   const p = Math.min(Math.max(1, page.value), totalPages.value)
@@ -582,42 +503,12 @@ const pageTemplates = computed(() => {
   return filteredTemplates.value.slice(start, start + pageSize.value)
 })
 
-function changePage(n) {
-  const tp = totalPages.value
-  const target = Math.min(Math.max(1, Number(n) || 1), tp)
-  page.value = target
-  gotoDraft.value = String(target)
-}
 function switchCat(idx) {
   activeCat.value = idx
   changePage(1)
   const cat = categories.value[idx]
   if (cat.id === '_fav' || cat.id === 'all') featuredIdx.value = null
   else featuredIdx.value = idx - 2
-}
-function goToPage(n) {
-  changePage(n)
-}
-function prevPage() {
-  if (page.value > 1) changePage(page.value - 1)
-}
-function nextPage() {
-  if (page.value < totalPages.value) changePage(page.value + 1)
-}
-function applyGoto() {
-  const digits = String(gotoDraft.value == null ? '' : gotoDraft.value).replace(/\D/g, '')
-  if (!digits) {
-    gotoDraft.value = String(page.value)
-    return
-  }
-  changePage(parseInt(digits, 10))
-}
-function onPageSizeChange(ev) {
-  const size = Number(ev.target.value)
-  if (!PAGE_SIZES.includes(size) || size === pageSize.value) return
-  pageSize.value = size
-  page.value = 1
-  gotoDraft.value = '1'
 }
 function doSearch() {
   search.value = searchInput.value.trim()
@@ -1094,7 +985,7 @@ onMounted(() => {
     .then((data) => {
       rawCats.value = data.categories || []
       activeCat.value = 0
-      page.value = 1
+      resetPage()
       search.value = ''
       searchInput.value = ''
       loaded.value = true
@@ -1140,12 +1031,12 @@ defineExpose({ findTemplateById, openCreate })
   border-color: color-mix(in srgb, var(--t, #1d1d1f) 16%, var(--hairline, #e3e3e7));
 }
 .tmpl-search-wide .tmpl-search-field:focus-within {
-  border-color: #8b5cf6;
+  border-color: var(--pu);
   background: var(--c);
-  box-shadow: 0 0 0 2px rgba(139, 92, 246, 0.1);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--pu) 10%, transparent);
 }
 .tmpl-search-wide .tmpl-search-field:focus-within svg {
-  color: #8b5cf6;
+  color: var(--pu);
 }
 .tmpl-search-wide .tmpl-search-field svg {
   width: 13px;
@@ -1487,217 +1378,6 @@ defineExpose({ findTemplateById, openCreate })
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-.tiny-pager {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  padding: 12px 0;
-  font-size: 14px;
-  color: #1d1d1f;
-  row-gap: 8px;
-}
-.tiny-pager__group {
-  display: inline-flex;
-  align-items: center;
-  min-width: 0;
-}
-.tiny-pager__pull-left {
-  margin-right: auto;
-}
-.tiny-pager__total {
-  display: inline-flex;
-  align-items: center;
-  font-size: 14px;
-  line-height: 32px;
-  white-space: nowrap;
-  color: #1d1d1f;
-}
-.tiny-pager__total-num {
-  margin-left: 8px;
-  font-variant-numeric: tabular-nums;
-}
-.tiny-pager__sizes {
-  display: inline-flex;
-  align-items: center;
-  margin-right: 16px;
-  font-size: 14px;
-  line-height: 32px;
-  white-space: nowrap;
-}
-.tiny-pager__size-select {
-  height: 32px;
-  min-width: 70px;
-  padding: 0 26px 0 12px;
-  border: 1px solid #e3e3e7;
-  border-radius: 6px;
-  background-color: #fff;
-  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2016%2016'%20fill='%23595959'%3E%3Cpath%20d='M3.16%205.36a.61.61%200%200%201%20.79-.07l.09.07L8%209.32l3.96-3.96a.61.61%200%200%201%20.79-.07l.09.07c.22.22.24.55.07.79l-.07.09-4.4%204.4a.61.61%200%200%201-.79.07l-.09-.07-4.4-4.4a.628.628%200%200%201%200-.88z'/%3E%3C/svg%3E");
-  background-repeat: no-repeat;
-  background-position: right 9px center;
-  background-size: 12px;
-  box-shadow: none;
-  font-size: 14px;
-  color: #1d1d1f;
-  outline: none;
-  cursor: pointer;
-  appearance: none;
-  -webkit-appearance: none;
-  font-variant-numeric: tabular-nums;
-  transition: border-color 0.15s;
-}
-.tiny-pager__size-select:hover {
-  border-color: #c2c2c2;
-}
-.tiny-pager__size-select:focus {
-  border-color: #1d1d1f;
-  box-shadow: none;
-}
-.tiny-pager__btn-prev,
-.tiny-pager__btn-next {
-  width: 22px;
-  height: 32px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0;
-  border: none;
-  border-radius: 0;
-  background: none;
-  color: #c2c2c2;
-  flex: none;
-  transition: color 0.15s;
-}
-.tiny-pager__btn-prev {
-  margin-left: 6px;
-}
-.tiny-pager__btn-next {
-  margin-left: 10px;
-  margin-right: 10px;
-}
-.tiny-pager__btn-prev:hover:not(:disabled),
-.tiny-pager__btn-next:hover:not(:disabled) {
-  background: none;
-  color: #1d1d1f;
-}
-.tiny-pager__btn-prev svg,
-.tiny-pager__btn-next svg {
-  width: 16px;
-  height: 16px;
-  display: block;
-  fill: currentColor;
-}
-.tiny-pager__btn-prev:disabled,
-.tiny-pager__btn-next:disabled {
-  color: #e0e0e0;
-  cursor: not-allowed;
-  background: none;
-}
-.tiny-pager__pages {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-.tiny-pager__pages li {
-  min-width: 32px;
-  height: 32px;
-  padding: 0 9px;
-  margin-right: 2px;
-  border-radius: 999px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 14px;
-  line-height: 1;
-  color: #595959;
-  font-variant-numeric: tabular-nums;
-  cursor: pointer;
-  user-select: none;
-  transition: background 0.15s, color 0.15s;
-}
-.tiny-pager__pages li:last-child {
-  margin-right: 0;
-}
-.tiny-pager__pages li:hover {
-  background: #f5f5f5;
-  color: #1d1d1f;
-}
-.tiny-pager__pages li.is-active {
-  background: #f0f0f0;
-  color: #1d1d1f;
-  font-weight: 700;
-}
-.tiny-pager__pages li.is-active:hover {
-  background: #f0f0f0;
-  color: #1d1d1f;
-}
-.tiny-pager__pages li.is-ellipsis {
-  cursor: default;
-  color: #a1a1a6;
-}
-.tiny-pager__pages li.is-ellipsis:hover {
-  background: none;
-  color: #a1a1a6;
-}
-.tiny-pager__goto {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 14px;
-  line-height: 32px;
-  white-space: nowrap;
-  color: #1d1d1f;
-}
-.tiny-pager__goto input {
-  width: 44px;
-  height: 32px;
-  padding: 0 6px;
-  border: 1px solid #e3e3e7;
-  border-radius: 6px;
-  background: #fff;
-  box-shadow: none;
-  font-size: 14px;
-  line-height: 30px;
-  text-align: center;
-  color: #1d1d1f;
-  outline: none;
-  font-variant-numeric: tabular-nums;
-  transition: border-color 0.15s;
-}
-.tiny-pager__goto input:hover {
-  border-color: #c2c2c2;
-}
-.tiny-pager__goto input:focus {
-  border-color: #1d1d1f;
-  box-shadow: none;
-}
-@media (max-width: 760px) {
-  .tiny-pager {
-    padding: 12px 0 4px;
-    justify-content: center;
-  }
-  .tiny-pager__pull-left {
-    margin-right: 0;
-    width: 100%;
-    justify-content: center;
-  }
-  .tiny-pager__sizes {
-    width: 100%;
-    justify-content: center;
-    margin-right: 0;
-  }
-  .tiny-pager__goto {
-    margin-left: 0;
-  }
-  .tiny-pager__btn-prev {
-    margin-left: 0;
-  }
-  .tiny-pager__btn-next {
-    margin-right: 0;
-  }
 }
 @media (max-width: 768px) {
   .tmpl-search-wide .tmpl-search-bar-inline {
