@@ -1010,26 +1010,14 @@
               :class="['scn-row', 'wb-loop-card', { 'is-default': devScene && s.id === devScene }]"
               @click="G.app.nav('scene-detail-local', s.id)"
             >
-              <div
-                class="scn-row-icon"
-                :style="{ background: morandiColors[idx % morandiColors.length] }"
-              >
-                {{ sceneIcon(s) }}
-              </div>
-              <div class="scn-row-mid">
-                <div style="display: flex; align-items: center; gap: 8px">
-                  <span class="scn-row-name">{{ s.display_name || s.name }}</span>
+              <div class="wb-loop-head">
+                <div class="wb-loop-ttl">
+                  <h3 class="wb-loop-title" :title="s.display_name || s.name">
+                    {{ s.display_name || s.name }}
+                  </h3>
                   <span v-if="devScene && s.id === devScene" class="dbv-default-badge">
                     {{ t('current_default') }}
                   </span>
-                  <span v-if="s.is_pinned" class="dbv-pin-badge" :title="t('scene_pinned')">
-                    {{ t('scene_pinned') }}
-                  </span>
-                  <span v-if="s.created_by" class="dbv-scene-owner">@{{ s.created_by }}</span>
-                  <span v-if="sceneUserSkillBadge(s)" class="dbv-skill-badge">{{
-                    sceneUserSkillBadge(s)
-                  }}</span>
-                  <span v-if="sceneHasSoul(s)" class="dbv-soul-badge">{{ t('soul_mode_soul') }}</span>
                 </div>
                 <button
                   class="scn-pin-toggle wb-loop-pin"
