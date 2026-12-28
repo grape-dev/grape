@@ -559,3 +559,93 @@ class TestDegradedModuleCandidates:
         assert len(full) == 0
         short = [r for r in caplog.records if "codegraph unavailable" in r.getMessage()]
         assert len(short) == 1
+
+
+class TestDegradedReadmeFallback:
+    """Issue #7590：codegraph 不可用时 README + tree 兜底填充 capabilities。"""
+
+    @pytest.fixture(autouse=True)
+    def _reset_warned(self):
+        import src.domains.runtime.project_info.builder as b
+        old = b._codegraph_warned
+        b._codegraph_warned = False
+        yield
+        b._codegraph_warned = old
+
+    def test_degraded_with_readme_fills_capabilities(self, _tmp_workspace, monkeypatch):
+        import src.domains.runtime.project_info.builder as b
+        work = b._analysis_dir("gitcode:org/test")
+        os.makedirs(work, exist_ok=True)
+        with open(os.path.join(work, "README.md"), "w", encoding="utf-8") as f:
+            f.write(
+                "# Demo App\n\n"
+                "A FastAPI service backed by PostgreSQL and Redis.\n\n"
+                "## Features\n\n"
+                "- User authentication\n"
+                "- Task scheduling\n\n"
+                "## Project Structure\n\n"
+                "- `src/`: application code\n"
+                "- `tests/`: test suite\n\n"
+                "## API\n\n"
+                "- POST /api/tasks\n"
+                "- GET /api/tasks/{id}\n"
+            )
+        monkeypatch.setattr(b, "_codegraph_available", lambda: False)
+        monkeypatch.setattr(b, "_git_tree_paths",
+                            lambda repo_key: ["README.md", "src", "src/main.py", "requirements.txt", "tests"])
+        monkeypatch.setattr(b, "_api_tree_paths", lambda repo_key, owner, rname, token="": [])
+        r = b.build_project_info("gitcode:org/test")
+        assert r["degraded"] is True
+        from src.kernel.repo_key import workspace_repo_dir
+        pi = os.path.join(workspace_repo_dir("gitcode:org/test"), "project-info")
+        caps = open(os.path.join(pi, "project-capabilities.md"), encoding="utf-8").read()
+        graph = open(os.path.join(pi, "project-graph.md"), encoding="utf-8").read()
+        assert "FastAPI" in caps and "PostgreSQL" in caps
+        assert "User authentication" in caps
+        assert "POST /api/tasks" in caps
+        assert "Demo App" in caps
+        assert "README 标题：Demo App" in graph
+        assert "src/" in graph and "src/main.py" in graph
+        assert "README 目录说明" in graph
+        meta = json.load(open(os.path.join(pi, ".metadata.json"), encoding="utf-8"))
+        assert meta["degraded"] is True
+        assert "建议安装 codegraph 获取完整图谱" in meta["note"]
+        assert "local git worktree" in meta["note"]
+
+    def test_degraded_without_readme_marks_not_fetched(self, _tmp_workspace, monkeypatch):
+        import src.domains.runtime.project_info.builder as b
+        monkeypatch.setattr(b, "_codegraph_available", lambda: False)
+        monkeypatch.setattr(b, "_git_tree_paths", lambda repo_key: [])
+        monkeypatch.setattr(b, "_api_tree_paths", lambda repo_key, owner, rname, token="": [])
+        monkeypatch.setattr(b, "_api_readme", lambda repo_key, owner, rname, token="": "")
+        r = b.build_project_info("gitcode:org/test", token="")
+        assert r["degraded"] is True
+        from src.kernel.repo_key import workspace_repo_dir
+        pi = os.path.join(workspace_repo_dir("gitcode:org/test"), "project-info")
+        caps = open(os.path.join(pi, "project-capabilities.md"), encoding="utf-8").read()
+        meta = json.load(open(os.path.join(pi, ".metadata.json"), encoding="utf-8"))
+        assert caps.count("未获取到 README") >= 3
+        assert meta["degraded"] is True
+        assert "未获取到 README" in meta["note"]
+        assert "建议安装 codegraph 获取完整图谱" in meta["note"]
+
+    def test_codegraph_normal_path_does_not_fallback(self, _tmp_workspace, monkeypatch):
+        import src.domains.runtime.project_info.builder as b
+        monkeypatch.setattr(b, "_codegraph_available", lambda: True)
+        monkeypatch.setattr(b, "_ensure_analysis_worktree",
+                            lambda repo_key, token="", default_branch="": "/fake/work")
+        monkeypatch.setattr(b, "_codegraph_explore", lambda work, q, max_files=10: f"explore:{q}")
+        monkeypatch.setattr(b, "_codegraph_files", lambda work: "file-tree")
+        monkeypatch.setattr(b, "_codegraph_files_section", lambda work, directory, max_depth=3: "")
+        monkeypatch.setattr(b, "_fetch_branches",
+                            lambda repo_key, owner, rname, token="": (["main"], "main"))
+        r = b.build_project_info("gitcode:org/test")
+        assert r == {"ok": True, "degraded": False, "reason": "codegraph"}
+        from src.kernel.repo_key import workspace_repo_dir
+        pi = os.path.join(workspace_repo_dir("gitcode:org/test"), "project-info")
+        caps = open(os.path.join(pi, "project-capabilities.md"), encoding="utf-8").read()
+        meta = json.load(open(os.path.join(pi, ".metadata.json"), encoding="utf-8"))
+        assert "未获取到 README" not in caps
+        assert "降级" not in caps
+        assert meta["degraded"] is False
+        assert meta["note"] == ""

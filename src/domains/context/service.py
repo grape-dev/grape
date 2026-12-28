@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from typing import Optional
 
 from .aci import (
@@ -78,6 +79,7 @@ class ContextService:
             store,
             blobs,
             self.policy,
+            kinds=self.kinds,
             hcap=hcap,
             max_budget=max_budget,
             max_search_limit=max_search_limit,
@@ -127,7 +129,7 @@ class ContextService:
     ) -> list[NavigatedUnit]:
         return self.engine.navigate(env, version, start, max_hops)
 
-    def cite(self, env: Envelope, version: int, unit_key: str, role: str) -> list[CitedClaim]:
+    def cite(self, env: Envelope, version: int, unit_key: str, role: str) -> Optional[list[CitedClaim]]:
         return self.engine.cite(env, version, unit_key, role)
 
     def materialize(
@@ -207,9 +209,6 @@ class ContextService:
         *,
         idem_key: Optional[str] = None,
     ) -> WriteResult:
-        unit = str(unit_key or "").strip()
-        if any(kind.owns(unit) for kind in self.kinds.values()):
-            raise Invalid("unit_key is owned by a registered context kind")
         return self._observed_publish(
             lambda: self.engine.upload(
                 env, data, unit_key, title, visibility, idem_key=idem_key)
@@ -413,12 +412,7 @@ class ContextService:
             self.queue.job_fail(job_id, "empty production contribution", int(job.get("attempts") or 1), self._retry_at(int(job.get("attempts") or 1)), permanent=True)
             return
         payload = {
-            "idem_key": operation_payload_hash({
-                "op": kind,
-                "scope": scope,
-                "unit_key": unit_key,
-                "source_hash": source_hash,
-            }),
+            "idem_key": uuid.uuid4().hex,
             "scope": scope,
             "unit_key": unit_key,
             "source_hash": source_hash,
@@ -487,11 +481,7 @@ class ContextService:
             result = self.produce(
                 env,
                 contribution,
-                idem_key=operation_payload_hash({
-                    "op": "retire_missing",
-                    "scope": scope,
-                    "unit_key": unit_key,
-                }),
+                idem_key=uuid.uuid4().hex,
             )
             if result.outcome != WriteOutcome.OK:
                 permanent = attempts >= self._max_attempts()
@@ -673,6 +663,9 @@ class ContextService:
         from src.kernel import context_metrics as metrics
 
         try:
+            flush = getattr(self.queue, "flush_access", None)
+            if callable(flush):
+                flush()
             result = self.queue.purge_terminal(retention_seconds)
             hashes = result.pop("content_hashes", []) if isinstance(result, dict) else []
             if hashes and self.engine.blobs is not None:

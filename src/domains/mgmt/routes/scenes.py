@@ -6,7 +6,10 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 from fastapi.responses import JSONResponse
-from src.domains.mgmt.scene_env_detect import start_detect_job as _start_detect_job  # noqa: E402
+from src.domains.mgmt.scene_env_detect import (  # noqa: E402
+    DETECT_JOB_TTL_SECONDS as _DETECT_JOB_TTL_SECONDS,
+    start_detect_job as _start_detect_job,
+)
 from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Query, Request, Response
 from src.api.exception_handlers import INTERNAL_ERROR_MESSAGE
 
@@ -16,7 +19,7 @@ from src.kernel.domain_db import cursor as _domain_cursor
 from src.kernel.user_ids import norm_uid
 from src.kernel.org_scope import engine_visible_for_org
 from src.api.deps import get_current_user_or_api_key, require_no_session_token, require_org_member
-from src.api.auth_caps import bound_repo_key, is_repo_session, is_worker_or_api_key
+from src.api.auth_caps import bound_repo_key, is_repo_session, is_worker_or_api_key, principal_key
 from src.api.oauth_token import with_oauth_token
 
 from src.kernel.config import log
@@ -284,6 +287,24 @@ def _scene_row_exists(scene_id: str, repo_key: str) -> bool:
             return c.fetchone() is not None
     except Exception:
         return False
+
+
+def _scene_repo_key_for_scene(scene_id: str) -> str:
+    """按 scene_id 反查活跃场景的 repo_key（用户凭据未显式传 repo 时的作用域解析）。"""
+    if not scene_id:
+        return ""
+    try:
+        from src.kernel.session_manager import db, db_lock
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT repo_key FROM devops_pipeline_scene "
+                "WHERE scene_id=? AND is_active=1 ORDER BY repo_key LIMIT 1",
+                (scene_id,))
+            row = c.fetchone()
+            return str(row[0] or "") if row else ""
+    except Exception:
+        return ""
 
 # ===== Issue #4502：场景解析失败语义可区分（单一来源） =====
 # scenes detail 与 a2a handoff 共用同一解析链（get_pipeline_config +
@@ -3594,50 +3615,93 @@ def repair_scene_skill_scope(repo: str = "",
     }
 
 
-@router.post("/{scene_id}/custom-env/detect",
-             operation_id="scenes_custom_env_detect",
-             summary="Detect custom env vars from bound skills",
-             description="AI-assisted detection: read each node's SKILL.md, recall candidate variables by rules, "
-                         "then let the platform LLM decide which ones a user must fill in scene custom config. "
-                         "Returns [{name, fill, placeholder, scope, skill}]. Read-only; result cached by skill content hash.")
-@audited
-def detect_scene_custom_env(scene_id: str, repo: str = "",
-                            lang: str = Query(default="zh", description="提示语言：zh | en"),
-                            user: dict = Depends(get_current_user_or_api_key)):
-    """启动「配置项智能识别」任务，立即返回 job_id（A4：不受模型调用阻塞）。"""
+def _resolve_detect_scene_scope(scene_id: str, repo: str, user: dict) -> str:
+    """detect 创建与轮询共用的场景作用域解析（tk_ 会话 / grape_ Key 同口径）。"""
     from src.api.deps import check_repo_access
 
     repo_key = _resolve_scene_repo_key(repo, user)
+    if not repo_key and not is_repo_session(user):
+        repo_key = _scene_repo_key_for_scene(scene_id)
+        if not repo_key:
+            raise _scene_error("scene_not_found", "场景不存在")
     if repo_key:
         check_repo_access(user, repo_key)
     if not _scene_row_exists(scene_id, repo_key):
         if _scene_row_exists_in_other_repo(scene_id, repo_key):
             raise _scene_error("scene_forbidden", "场景不属于当前仓库")
         raise _scene_error("scene_not_found", "场景不存在")
+    return repo_key
+
+
+@router.post("/{scene_id}/custom-env/detect",
+             operation_id="scenes_custom_env_detect",
+             summary="Detect custom env vars from bound skills",
+             description="AI-assisted detection: read each node's SKILL.md, recall candidate variables by rules, "
+                         "then let the platform LLM decide which ones a user must fill in scene custom config. "
+                         "Returns 202 {job_id, status, ttl_seconds, route:{method, path, query}} where route "
+                         "points at the poll endpoint. Read-only; result cached by skill content hash.")
+@audited
+def detect_scene_custom_env(scene_id: str, repo: str = "",
+                            lang: str = Query(default="zh", description="提示语言：zh | en"),
+                            user: dict = Depends(get_current_user_or_api_key)):
+    """启动「配置项智能识别」任务，立即返回 job_id（A4：不受模型调用阻塞）。"""
+    repo_key = _resolve_detect_scene_scope(scene_id, repo, user)
     job_id = _start_detect_job(scene_id, repo_key, user.get("id"), lang,
-                               owner_user_id=user.get("id"))
-    return JSONResponse(status_code=202, content={"job_id": job_id, "status": "running"})
+                               owner_user_id=user.get("id"),
+                               principal=principal_key(user))
+    from urllib.parse import quote
+    _path = (f"/api/scenes/{quote(str(scene_id), safe='')}/custom-env/detect/jobs/"
+             f"{quote(str(job_id), safe='')}")
+    return JSONResponse(status_code=202, content={
+        "job_id": job_id,
+        "status": "running",
+        "ttl_seconds": int(_DETECT_JOB_TTL_SECONDS) if _DETECT_JOB_TTL_SECONDS is not None else None,  # F8: None=TTL disabled
+        "route": {
+            "method": "GET",
+            "path": _path,
+            "query": {"repo": repo_key} if repo_key else {},
+        },
+    })
 
 
 @router.get("/{scene_id}/custom-env/detect/jobs/{job_id}",
             operation_id="scenes_custom_env_detect_job",
             summary="Poll a custom-env detection job",
-            description="Returns {status: running|done|error, items?, skipped?, count?, trace?, error?}. "
-                        "Jobs expire after 10 minutes; ownership is re-checked per request.")
+            description="Returns {status: running|done|error|expired, items?, skipped?, count?, trace?, error?}; "
+                        "expired carries expired_at and ttl_seconds. Unknown jobs return 404 job_not_found; "
+                        "a different credential subject returns 403 job_forbidden. "
+                        "Jobs expire after env GRAPE_CUSTOM_ENV_DETECT_JOB_TTL seconds when set; "
+                        "env not set = TTL disabled (jobs never expire). "
+                        "ownership is re-checked per request.")
 def poll_scene_custom_env(scene_id: str, job_id: str, repo: str = "",
                           user: dict = Depends(get_current_user_or_api_key)):
     """轮询识别任务结果。"""
-    from src.api.deps import check_repo_access
-    from src.domains.mgmt.scene_env_detect import get_detect_job
+    from src.domains.mgmt.scene_env_detect import (
+        JOB_STATE_EXPIRED, JOB_STATE_FORBIDDEN, JOB_STATE_NOT_FOUND, lookup_detect_job,
+    )
 
-    repo_key = _resolve_scene_repo_key(repo, user)
-    if repo_key:
-        check_repo_access(user, repo_key)
-    if not _scene_row_exists(scene_id, repo_key):
-        raise _scene_error("scene_not_found", "场景不存在")
-    job = get_detect_job(job_id, scene_id=scene_id, user_id=user.get("id"))
-    if not job:
-        raise HTTPException(status_code=404, detail={"code": 404, "message": "识别任务不存在或已过期"})
+    _resolve_detect_scene_scope(scene_id, repo, user)
+    state, job = lookup_detect_job(job_id, scene_id=scene_id,
+                                   principal=principal_key(user))
+    if state == JOB_STATE_FORBIDDEN:
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "job_forbidden",
+            "message": "识别任务不存在或无权访问（仅创建凭据主体可查询）"})
+    if state == JOB_STATE_NOT_FOUND or job is None:
+        raise HTTPException(status_code=404, detail={
+            "code": 404, "error_code": "job_not_found", "message": "识别任务不存在"})
+    if state == JOB_STATE_EXPIRED:
+        _expired_at = ""
+        if job.get("expired_at"):
+            from datetime import datetime, timezone
+            _expired_at = datetime.fromtimestamp(
+                float(job["expired_at"]), timezone.utc).isoformat()
+        return {
+            "status": "expired",
+            "error": "",
+            "expired_at": _expired_at,
+            "ttl_seconds": int(job.get("ttl_seconds") or _DETECT_JOB_TTL_SECONDS) if (job.get("ttl_seconds") or _DETECT_JOB_TTL_SECONDS) is not None else None,  # F8: None=TTL disabled
+        }
     out = {"status": job.get("status"), "error": job.get("error") or ""}
     if job.get("result"):
         out.update(job["result"])

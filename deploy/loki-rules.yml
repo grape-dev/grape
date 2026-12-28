@@ -53,6 +53,38 @@ groups:
           summary: "Gateway 502 rate > 2% (nginx access log)"
           description: "More than 2% of nginx access-log requests are 502 in the last 5m; roll back the release and check upstream drain/keepalive."
 
+      - alert: GrapeGateway499CountLogs
+        expr: |
+          sum(count_over_time({job="nginx-access", status="499"}[10m])) > 50
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Gateway 499 count > 50 in 10m (nginx access log)"
+          description: "More than 50 client-closed requests (nginx status label 499) in the last 10m, stable for 5m. 499 means the client gave up before the gateway answered; it is not an upstream failure. Calibrated 2026-12-27 from the Issue #7065 Loki window 2026-12-17 12:03-12:33 CST (499=3446 of 4673 requests, 73.7% => ~1149/10m incident rate, threshold ~4% of incident count; logcli not available in the session, so this is derived from the cited Loki evidence, not a live re-run). Check upstream latency and client timeouts before treating it as upstream unavailability."
+
+      - alert: GrapeGateway499RatioHigh
+        expr: |
+          sum(count_over_time({job="nginx-access", status="499"}[10m]))
+          /
+          clamp_min(sum(count_over_time({job="nginx-access"}[10m])), 1) > 0.1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Gateway 499 ratio > 10% in 10m (nginx access log)"
+          description: "More than 10% of nginx access-log requests are client-closed 499 in the last 10m, stable for 5m. Sustained client aborts point at upstream blocking/hang rather than connection refusal. Calibrated 2026-12-27 from the Issue #7065 Loki window 2026-12-17 12:03-12:33 CST (499=3446/4673=73.7%, threshold ~1/7 of incident ratio and 20x the 0.5% 502 warning baseline; logcli not available in the session, so this is derived from the cited Loki evidence, not a live re-run). Split with GrapeGateway502Rate* and GrapeGateway504TimeoutLogs instead of counting 499 as upstream errors."
+
+      - alert: GrapeGateway504TimeoutLogs
+        expr: |
+          sum(count_over_time({job="nginx-access", status="504"}[10m])) > 5
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Gateway 504 count > 5 in 10m (nginx access log)"
+          description: "More than 5 nginx gateway timeouts (status label 504) in the last 10m, stable for 5m. nginx emits 504 only after the upstream exceeds proxy_read_timeout (300s/600s in deploy/nginx-grape*.conf); access.log is combined format without request_time, so status=504 is the timeout signal and 499 is excluded. Calibrated 2026-12-27 from the Issue #7065 Loki window 2026-12-17 12:03-12:33 CST (504=645 => ~215/10m incident rate, threshold ~2.3% of incident count; logcli not available in the session, so this is derived from the cited Loki evidence, not a live re-run)."
+
       - alert: GrapeNginxGatewayOtlpExportErrorLogs
         expr: |
           sum(count_over_time({job="nginx-error"} |~ "OTLP.*(ERROR|request send failed)" [5m])) > 0
@@ -178,3 +210,36 @@ groups:
         annotations:
           summary: "db_lock global/domain nesting observed (lock-order hazard)"
           description: "Some thread acquired the global session db_lock while holding a domain owner lock (or the reverse). This is the ABBA precondition behind Issue #6711; find the nesting pair in the log (from/to) and move the cross-domain read out of the lock section. See Issue #6711."
+
+      - alert: GrapeEventLoopStalledLogs
+        expr: |
+          sum(count_over_time({job=~"grape-.*"} |= "event loop stalled" [5m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Event loop stalled in a long-running Grape process"
+          description: "diagnostics.install reported `[diag] event loop stalled` on a worker/event/insight/main process: the asyncio loop stopped responding for longer than the stall threshold and a full thread stack dump was written to stderr next to the same log line. Read the dump to find the blocking frame, and check host/upstream health if several processes stall together. See Issue #6949."
+  - name: grape-worker-fd
+    rules:
+      - alert: GrapeWorkerAcceptEmfileLogs
+        expr: |
+          sum(count_over_time({job=~"grape-.*"} |~ "out of system resource|Too many open files" [5m])) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "worker accept failures caused by fd exhaustion (EMFILE/ENFILE)"
+          description: "The worker logged `socket.accept() out of system resource` / `Too many open files` within the last 5m: the process ran out of file descriptors and rejected inbound connections, so heartbeat/claim/complete calls return 5xx. Check `grape_process_fd_ratio` and `/proc/<pid>/limits`; sample fd types with scripts/diag/fd_snapshot.py to tell a slow leak (socket/pipe growth) from a connection burst. See Issue #6868."
+
+  - name: grape-frontend-rum
+    rules:
+      - alert: GrapeFrontendAppNotDefinedLogs
+        expr: |
+          sum(count_over_time({kind="exception"} |= "app is not defined" [24h])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Frontend ReferenceError 'app is not defined' in Faro exception stream (24h)"
+          description: "The Faro exception stream saw at least one 'app is not defined' in the last 24h — an inline onclick handler ran before app.js (defer) finished loading and the head stub from Issue #5313 was missing or regressed on some node. Cross-check app_version for per-build attribution (build sha injection tracked by #5303). See Issue #5313."

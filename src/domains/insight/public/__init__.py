@@ -729,6 +729,21 @@ def ingest_logs(records: list, default_source: str = "master") -> int:
     return _impl.ingest(list(records or []), default_source=default_source)
 
 
+def ingest_logs_result(records: list, default_source: str = "master") -> dict:
+    from src.domains.insight.observability import logs as _impl
+    return _impl.ingest_result(list(records or []), default_source=default_source)
+
+
+def obs_logs_ingest_stats() -> dict:
+    from src.domains.insight.observability import logs as _impl
+    return _impl.ingest_stats()
+
+
+def obs_logs_backfill(since: str, until: str = "") -> dict:
+    from src.domains.insight.observability import logs as _impl
+    return _impl.backfill_from_worker_files(since, until)
+
+
 def prometheus_registry():
     from src.domains.insight.observability import registry as _reg
     return _reg
@@ -795,14 +810,86 @@ def clean_runtime_credential_path(path: str = "") -> str:
     return _impl(path)
 
 
+
+
+def write_tombstone(credential_id: int, token_hash: str, *, name: str = "",
+                    device_name: str = "", owner_name: str = "", org_id=None,
+                    scope: str = "", owner_id=None, repo_key: str = "") -> bool:
+    """吊销删行后写墓碑（幂等 upsert，键=token_hash）。失败只告警，绝不阻断吊销。"""
+    from src.domains.insight.observability.runtime_credential_tombstones import (
+        write_tombstone as _impl,
+    )
+    return _impl(credential_id, token_hash, name=name, device_name=device_name,
+                 owner_name=owner_name, org_id=org_id, scope=scope,
+                 owner_id=owner_id, repo_key=repo_key)
+
+
+def lookup_tombstone(token_hash: str) -> dict | None:
+    """按 sha256(token) 全量 hex 反查墓碑；无命中/失败 → None（401 照常）。"""
+    from src.domains.insight.observability.runtime_credential_tombstones import (
+        lookup_tombstone as _impl,
+    )
+    return _impl(token_hash)
+
+
+def burst_alarm_accept(token_hash: str, window_sec: float | None = None) -> bool:
+    """同 hash 跨 master burst 聚合抑制（行内 CAS 单赢家）。失败按放行处理。"""
+    from src.domains.insight.observability.runtime_credential_tombstones import (
+        BURST_ALARM_WINDOW_SEC,
+        burst_alarm_accept as _impl,
+    )
+    return _impl(token_hash, window_sec=BURST_ALARM_WINDOW_SEC if window_sec is None else window_sec)
+
+
+def runtime_credential_reissue_todos(window_sec: float | None = None) -> list[dict]:
+    """「需重新签发」待办：墓碑命中且近窗口拒绝台账仍有活动的凭据（失败 → 空表）。
+
+    返回行含吊销时的可见性快照（org_id/scope/owner_id/repo_key），调用方须按当前
+    登录身份收窄后才可下发。
+    """
+    from src.domains.insight.observability.runtime_credential_tombstones import (
+        REISSUE_WINDOW_SEC,
+        reissue_todos as _impl,
+    )
+    return _impl(window_sec=REISSUE_WINDOW_SEC if window_sec is None else window_sec)
+
+
+def ensure_runtime_credential_tombstone_scope_columns(conn=None) -> None:
+    """迁移 202612180001：存量墓碑补租户可见性快照列（幂等）。"""
+    from src.domains.insight.observability.runtime_credential_tombstones import (
+        ensure_scope_columns as _impl,
+    )
+    _impl(conn)
+
+
+def verify_runtime_credential_tombstone_scope_columns(conn=None) -> None:
+    """迁移 202612180001 post_check：快照列齐全才揭章。"""
+    from src.domains.insight.observability.runtime_credential_tombstones import (
+        verify_scope_columns as _impl,
+    )
+    _impl(conn)
+
+
+def count_firing_alert_events(ids) -> int:
+    """Still-firing alert event count among ids (migration post_check)."""
+    from src.domains.insight.observability import alerts as _impl
+    return _impl.count_firing_alert_events(ids)
+
+
 __all__ += ["list_alert_rules", "set_alert_rule_policy", "alert_severities",
+            "count_firing_alert_events",
             "alert_aggregate_modes", "obs_loop_snapshot", "obs_silent_targets",
             "unified_events", "metric_series", "metric_resolutions", "all_metrics",
             "metric_rollup_status",
             "metric_global_dim", "list_slo_summaries", "slo_detail", "create_slo",
-            "update_slo", "get_slo", "ingest_logs", "prometheus_registry", "emit_event",
+            "update_slo", "get_slo", "ingest_logs", "ingest_logs_result",
+            "obs_logs_ingest_stats", "obs_logs_backfill", "prometheus_registry", "emit_event",
             "resolve_error_messages", "token_fingerprint", "reject_reason",
             "record_webhook_reject", "webhook_reject_aggregates",
             "audit_track_event", "record_runtime_credential_reject",
             "accept_runtime_credential_log_sample", "clean_runtime_credential_ip",
-            "clean_runtime_credential_path"]
+            "clean_runtime_credential_path",
+            "write_tombstone", "lookup_tombstone", "burst_alarm_accept",
+            "runtime_credential_reissue_todos",
+            "ensure_runtime_credential_tombstone_scope_columns",
+            "verify_runtime_credential_tombstone_scope_columns"]

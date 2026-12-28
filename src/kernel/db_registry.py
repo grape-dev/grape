@@ -595,12 +595,57 @@ def conn_facts(domain: str) -> str:
 
 
 @contextmanager
-def cursor_for(domain: str, write: bool = False):
+def cursor_for(domain: str, write: bool = False, hold_process_lock: bool = True):
+    """按 route_of 取游标：域连接（未提交由连接自身 autocommit）或主库（带进程锁）。
+
+    域侧 public 模块一律用这个原语，禁止各自再写 ``uses_own_dsn ? DSN : 主库`` 的回落。
+
+    Issue #4501 M2a：``hold_process_lock=False``（仅限只读）时 local 分支**不进
+    ``with db_lock:``** —— DDL 排队期进程内不得有「锁内读热表」的采样链把 DB 排队
+    放大成整进程假死：
+
+    - MySQL 后端：主库是 MySQLCompatDB 连接池，每 cursor 独立借还连接，
+      锁外读没有共享连接竞争；
+    - SQLite 后端：走 ``new_sqlite_connection()`` 一次性独立连接（#4366 先例），
+      WAL + busy_timeout 保证跨连接读写安全；
+    - 拿不到独立连接（兜底）→ 回退旧带锁路径（fail-safe，绝不因新参数失败）。
+
+    ``write=True`` 恒走带锁路径：写路径锁语义不变，全部既有调用零回归
+    （默认 ``hold_process_lock=True``）。
+    """
     route = route_of(domain)
     if route == "domain":
         with cursor(domain) as c:
             yield c
         return
+    if not write and not hold_process_lock:
+        from src.kernel import session_manager as _sm
+        if _sm._is_mysql_backend():
+            c = _sm.db.cursor()
+            try:
+                yield c
+            finally:
+                try:
+                    c.close()
+                except Exception as _e:
+                    log.debug(f"close lock-free cursor failed: {_e}")
+            return
+        try:
+            conn = _sm.new_sqlite_connection()
+        except Exception as _e:
+            conn = None
+            log.debug(f"lock-free sqlite conn unavailable, fallback to locked path: {_e}")
+        if conn is not None:
+            c = conn.cursor()
+            try:
+                yield c
+            finally:
+                for closer, _what in ((c, "cursor"), (conn, "conn")):
+                    try:
+                        closer.close()
+                    except Exception as _e:
+                        log.debug(f"close lock-free sqlite {_what} failed: {_e}")
+            return
     from src.kernel.session_manager import db as _pdb, db_lock as _plock
 
     with _plock:

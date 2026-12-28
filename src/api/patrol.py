@@ -483,8 +483,12 @@ def issue_terminal(repo_key: str, issue_id: str) -> str:
         status = (row[0] or "").strip() if row else ""
     else:
         status = str(_cached or "").strip()
-    if status in TERMINAL_TASK_STATUSES or status in PAUSED_ISSUE_STATUSES:
+    if status in TERMINAL_TASK_STATUSES:
         return status
+    if status in PAUSED_ISSUE_STATUSES:
+        from src.domains.runtime.awaiting_input import is_awaiting_input_exempt
+        if is_awaiting_input_exempt(repo_key, native):
+            return status
     return ""
 
 def issue_stage_value(repo_key: str, issue_id: str) -> str:

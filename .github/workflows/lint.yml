@@ -69,6 +69,9 @@ jobs:
         # 都会静默。与 PR 描述「测试」段同一组命令。
         run: |
           python -m pytest -q tests/runtime/test_7470_health_regrade_reconnect.py
+      - name: Worker closing scope free variable regression (issue #8188)
+        run: |
+          python -m pytest -q tests/runtime/test_worker_closing_scope_freevars.py
       - name: Organization frontend source-level regression (tests/js)
         # PR #2337 QA I-1：组织下派/分支选择等源级断言此前只在本地跑，CI 无入口。
         # 仅登记本 PR 相关套件，避免把既有基线红的全量 tests/js 拖进 CI。
@@ -93,6 +96,7 @@ jobs:
           # Issue #5415：事件页阶段徽标/迷你进度条 + 流水线阶段入口
           node tests/js/test_issue_5415_event_stage_badge.js
           node tests/js/test_issue_8094_role_chain.js
+          node tests/js/test_issue_8141_role_views.js
           node tests/js/test_issue8121_scene_naming.js
           # Issue #6693：事件返回需求详情——PR/#0 不得解析为 Issue 号，回列表前给提示
           node tests/js/test_issue_6693_event_back_issue_detail.js
@@ -219,6 +223,12 @@ jobs:
         # 大小写分叉、探针名精确匹配漏落库都会静默回归。
         run: |
           python -m pytest -q tests/runtime/test_issue_7041_runtime_name_canonical.py
+      - name: "Issue #7035 skill dir guard regression (pytest)"
+        # 守卫不变式：受跟踪/将被跟踪的物化目标改道 .grape/runtime-skills 并登记
+        # info/exclude；物化后自检只清本次写入清单内未跟踪产物、探针失败/异常按
+        # 未检查返回（clean=False, checked=False），不得误报干净。任一退化本 step 变红。
+        run: |
+          python -m pytest -q tests/runtime/agents/test_issue_7035_skill_dir_guard.py
       - name: "Issue #7638 skill materialization lifecycle and recovery guidance (pytest)"
         # 守卫不变式：活跃任务仍引用工位时不得清理 .skills 等物化目录；探测失败
         # fail-closed；降级指引与 skills detail 实际出参对齐（content / files /
@@ -323,6 +333,9 @@ jobs:
       - name: Scene naming pack regression (issue #8121)
         run: |
           python -m pytest -q tests/mgmt/test_issue8121_scene_naming.py
+      - name: Role display chain regression (issue #8141)
+        run: |
+          python -m pytest -q tests/runtime/im/test_issue8141_role_notify.py tests/mgmt/test_issue8141_knowledge_roles.py
       - name: Multi-repo credential regression (issue #5237)
         # 凭据多仓绑定的读取与展示口径（设备行 repo_keys、场景保存归属集合、
         # 作用域弹窗读写、认领集合匹配）集中在本套件；CI 显式清单制下不登记即无守卫。
@@ -1454,6 +1467,10 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_6422_jq_bundle.py
 
+      - name: "jq capability contract gate (issue #7934)"
+        run: |
+          python scripts/check_jq_contract.py
+
 
   frontend-browser-baseline:
     runs-on: ubuntu-latest
@@ -1842,6 +1859,14 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_3424_task_env_file.py
 
+      - name: "dsh task-level env file channel regression (issue #7464)"
+        # Issue #7464：dsh 原生后端自报 task_env_file_channel，命中 /KEY|PASSWORD|SECRET|TOKEN/i
+        # 的场景自定义变量经任务级 env 文件下发（父 env 无明文、agent shell 可读、任务结束清理、
+        # 0600）。lint.yml 是逐文件白名单（无目录级兜底），未登记即 CI 零命中：能力位被摘除后
+        # 变量重新被 dsh 清洗的回归不会变红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7464_dsh_task_env_channel.py
+
       - name: "Session tmpdir cross-call persistence regression (issue #6872)"
         # Issue #6872：TASK_TMPDIR/SESSION_DIR 决策并入任务环境文件、经 BASH_ENV 每次
         # shell 调用复校验、tmpfs 判定不依赖沙箱开关、切换/不可切换结构化告警。lint.yml
@@ -1877,6 +1902,13 @@ jobs:
         # （dsh scrub token）的落盘失败不得报就绪。未登记则「假就绪」退化不会变红。
         run: |
           python -m pytest -q tests/runtime/test_issue_6562_auth_ready.py tests/runtime/test_issue_6562_env_visibility_gate.py tests/runtime/test_issue_6562_token_extend.py tests/runtime/test_issue_6562_leak_guard.py tests/runtime/test_issue_6562_token_audit.py tests/runtime/test_issue_6562_producer_audit.py tests/runtime/test_issue_6562_gate_integration.py tests/runtime/test_issue_6562_mgmt_token_queries.py tests/runtime/test_issue_6562_env_visibility_payload.py tests/runtime/test_issue_6562_http_e2e.py tests/runtime/test_issue_6562_revoke_guards.py
+
+      - name: "npm global bin PATH injection regression (issue #7066)"
+        # Issue #7066：会话 PATH 缺 npm 全局 bin 时注入，探测失败不固化、装配不中断，
+        # 声明 CLI 自检分「目录不在 PATH」与「命令未安装」。lint.yml 逐文件列举、无全量
+        # 兜底，未登记即 CI 零命中——幂等/降级/分态告警退化都不会变红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7066_npm_global_path.py
 
       - name: "Sandbox provider health-check failure reason regression (issue #5009)"
         # 上游单复审 Required：health=false 的 reason 必须区分平台不可达/平台异常/检查侧异常，

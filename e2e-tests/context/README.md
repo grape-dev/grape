@@ -47,5 +47,5 @@ The suite verifies:
 - approval request/review separation and self-approval denial;
 - redaction across versions, restore redaction, claim state transitions;
 - non-member isolation, ceiling clamping and ceiling enforcement;
-- staged content publish, stale base conflict and retire;
+- protocol primitive denial for ordinary callers, upload, retire and kind-owned unit protection;
 - HTTP API authentication paths.

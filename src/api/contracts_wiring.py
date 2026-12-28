@@ -20,14 +20,30 @@ from src.kernel.ports import (
 log = logging.getLogger(__name__)
 
 
+def _disabled_reason(exc: BaseException) -> str:
+    name = getattr(exc, "name", None)
+    if name:
+        return str(name)
+    msg = str(exc)
+    marker = "No module named '"
+    idx = msg.find(marker)
+    if idx >= 0:
+        end = msg.find("'", idx + len(marker))
+        if end > idx:
+            return msg[idx + len(marker):end]
+    return type(exc).__name__
+
+
 class _Aggregate:
 
-    __slots__ = ("_loaders", "_names", "_cache")
+    __slots__ = ("_loaders", "_names", "_cache", "_capability")
 
-    def __init__(self, loaders: Sequence[tuple[str, Callable[[], Any]]]) -> None:
+    def __init__(self, loaders: Sequence[tuple[str, Callable[[], Any]]],
+                 capability: str = "") -> None:
         self._loaders = list(loaders)
         self._names = [n for n, _ in loaders]
         self._cache: dict[str, Any] = {}
+        self._capability = capability
 
     def _module(self, label: str) -> Any:
         mod = self._cache.get(label)
@@ -35,6 +51,8 @@ class _Aggregate:
             loader = dict(self._loaders)[label]
             mod = loader()
             self._cache[label] = mod
+            if self._capability == "im":
+                log.info("port candidate %s loaded: capability=im state=enabled", label)
         return mod
 
     def __getattr__(self, name: str) -> Any:
@@ -44,7 +62,13 @@ class _Aggregate:
             try:
                 mod = self._module(label)
             except Exception as exc:
-                log.warning("port candidate %s failed to load: %s", label, exc)
+                if self._capability:
+                    log.warning(
+                        "port candidate %s failed to load: capability=%s state=disabled "
+                        "disabled_reason=%s: %s",
+                        label, self._capability, _disabled_reason(exc), exc)
+                else:
+                    log.warning("port candidate %s failed to load: %s", label, exc)
                 continue
             try:
                 return getattr(mod, name)
@@ -149,7 +173,7 @@ def bind_all(*, replace: bool = True) -> list[str]:
     bound: list[str] = []
     for name, port in _PORTS.items():
         targets = PORT_TARGETS[name]
-        agg = _Aggregate([(t, _lazy(t)) for t in targets])
+        agg = _Aggregate([(t, _lazy(t)) for t in targets], capability=name)
         port.bind(agg, replace=replace)
         bound.append(name)
     try:

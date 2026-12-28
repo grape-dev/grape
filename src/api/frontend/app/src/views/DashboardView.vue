@@ -1866,7 +1866,7 @@ import { pluginsEnabled, uiConfig } from '../lib/features.js'
 import { CREDENTIAL_HOST_STATUS, PUSH_HEALTH } from '../lib/credential-health.js'
 import { isRepoManaged } from '../lib/repos-managed.js'
 import { stashCurrentRepo, stashReposBind } from '../lib/repos-bind-handoff.js'
-import { toRole } from '../lib/roles.js'
+import { toLegacy, toRole, agentText } from '../lib/roles.js'
 import {
   NAMING_PRESETS,
   applyNamingPreset as applyNamingPresetToNodes,
@@ -3042,7 +3042,15 @@ function agentLabel(tag) {
   return (AGENT_META[tag] || {}).label || tag
 }
 function agentDesc(tag) {
-  return t('desc_' + tag)
+  const role = toRole(tag)
+  const localized = agentText(
+    function (key) {
+      return G.I18N.t(key)
+    },
+    role,
+    'desc'
+  )
+  return localized || t('desc_' + toLegacy(role))
 }
 function namingT(key, params) {
   if (!G.I18N || typeof G.I18N.t !== 'function') return key

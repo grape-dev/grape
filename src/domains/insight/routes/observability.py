@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from pydantic import BaseModel
 
-from src.api.deps import require_org_admin, require_org_member
+from src.api.deps import check_repo_access, require_admin, require_org_member
 
 from src.domains.runtime import public as _rt_auth
 _require_credential = _rt_auth.require_credential
@@ -34,7 +34,7 @@ router = APIRouter(prefix="/api/obs", tags=["observability"])
 def obs_overview(
     repo: str = "",
     range: str = DEFAULT_RANGE,
-    user: dict = Depends(require_org_member),
+    user: dict = Depends(require_admin),
 ):
     _range = range if range in RANGE_SPECS else DEFAULT_RANGE
     try:
@@ -66,7 +66,7 @@ def obs_queue_triage(
     no_session_timeout_seconds: int | None = None,
     idle_threshold_seconds: int | None = None,
     limit: int | None = None,
-    user: dict = Depends(require_org_member),
+    user: dict = Depends(require_admin),
 ):
     from src.domains.insight.observability.overview import (
         RepoNotVisible, _scope_keys, is_personal_scope,
@@ -139,13 +139,21 @@ def obs_alerts(
     user: dict = Depends(require_org_member),
 ):
     from src.domains.insight.observability import alerts as alerts_mod
+    from src.kernel.repo_key import to_repo_key
     try:
+        if repo:
+            try:
+                check_repo_access(user, to_repo_key(repo))
+            except HTTPException:
+                raise HTTPException(status_code=404, detail={"code": 404, "message": "repo not found"})
         _limit = max(1, min(int(limit or 50), 200))
         return {
             "summary": alerts_mod.firing_summary(user, repo=repo),
             "events": alerts_mod.list_events(user, status=status, limit=_limit, repo=repo),
             "rules": alerts_mod.list_rules(level="user"),
         }
+    except HTTPException:
+        raise
     except RepoNotVisible:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "repo not found"})
     except LockAcquireTimeout:
@@ -184,7 +192,7 @@ def obs_alert_silence(
 def obs_alert_rule_toggle(
     rule_id: int,
     enabled: bool = True,
-    user: dict = Depends(require_org_admin),
+    user: dict = Depends(require_admin),
 ):
     from src.domains.insight.observability import alerts as alerts_mod
     ids = {int(r["id"]) for r in alerts_mod.list_rules(level="user")}
@@ -204,7 +212,7 @@ def obs_alert_rule_toggle(
 def obs_alert_rule_threshold(
     rule_id: int,
     threshold: float,
-    user: dict = Depends(require_org_admin),
+    user: dict = Depends(require_admin),
 ):
     from src.domains.insight.observability import alerts as alerts_mod
     ids = {int(r["id"]) for r in alerts_mod.list_rules(level="user")}
@@ -226,7 +234,7 @@ def obs_alert_rule_threshold(
 def obs_alert_rule_notify(
     rule_id: int,
     channels: str = "",
-    user: dict = Depends(require_org_admin),
+    user: dict = Depends(require_admin),
 ):
     from src.domains.insight.observability import alerts as alerts_mod
     ids = {int(r["id"]) for r in alerts_mod.list_rules(level="user")}
@@ -383,7 +391,7 @@ def obs_logs(
     until: str = "",
     limit: int = 100,
     offset: int = 0,
-    user: dict = Depends(require_org_member),
+    user: dict = Depends(require_admin),
 ):
     from src.domains.insight.observability import logs as logs_mod
     from src.domains.insight.observability.time_window import InvalidTimeRange
@@ -407,7 +415,7 @@ def obs_logs(
     summary="Log sources available in the caller's scope",
     description="Distinct log sources (master / worker names) present in the caller's visible scope.",
 )
-def obs_logs_sources(user: dict = Depends(require_org_member)):
+def obs_logs_sources(user: dict = Depends(require_admin)):
     from src.domains.insight.observability import logs as logs_mod
     try:
         res = logs_mod.query(user, limit=1)
@@ -431,7 +439,7 @@ def obs_logs_sources(user: dict = Depends(require_org_member)):
         "an unknown or out-of-scope trace returns 404."
     ),
 )
-def obs_trace(trace: str, with_steps: bool = True, user: dict = Depends(require_org_member)):
+def obs_trace(trace: str, with_steps: bool = True, user: dict = Depends(require_admin)):
     from src.domains.insight.observability import trace as trace_mod
     try:
         data = trace_mod.timeline(user, trace, with_steps=with_steps)
@@ -456,7 +464,7 @@ def obs_trace(trace: str, with_steps: bool = True, user: dict = Depends(require_
 def obs_trace_by_issue(
     repo: str = Query(...),
     issue_id: str = Query(...),
-    user: dict = Depends(require_org_member),
+    user: dict = Depends(require_admin),
 ):
     from src.domains.insight.observability import trace as trace_mod
     try:
@@ -476,7 +484,7 @@ def obs_trace_by_issue(
     summary="Backfill trace ids for legacy tasks",
     description="Backfill trace_id / pipeline_trace_id for tasks created before tracing existed.",
 )
-def obs_trace_stamp(user: dict = Depends(require_org_member)):
+def obs_trace_stamp(user: dict = Depends(require_admin)):
     from src.domains.insight.observability import trace as trace_mod
     n = trace_mod.stamp_missing(trigger="manual", op="manual_stamp")
     return {"ok": True, "stamped": n}
@@ -496,7 +504,7 @@ def obs_runtime_history(
     range: str = "6h",
     runtime_id: int = 0,
     repo: str = "",
-    user: dict = Depends(require_org_member),
+    user: dict = Depends(require_admin),
 ):
     from src.domains.insight.observability import rollup
     from src.domains.insight.observability.overview import RepoNotVisible, _scope_keys
@@ -563,7 +571,7 @@ def obs_lock_hold(
     owner: str = "",
     service: str = "",
     hours: int = 6,
-    user: dict = Depends(require_org_member),
+    user: dict = Depends(require_admin),
 ):
     from datetime import datetime, timedelta, timezone
     from src.domains.insight.observability import metric_rollup
@@ -603,7 +611,7 @@ class IncidentIssueBody(BaseModel):
 )
 def obs_incident_issue_register(
     payload: IncidentIssueBody,
-    user: dict = Depends(require_org_member),
+    user: dict = Depends(require_admin),
 ):
     from src.domains.insight.observability import alerts as alerts_mod
     try:
@@ -645,7 +653,15 @@ def obs_incident_issue_register(
         "title/actor/issue, task fields) — it searches the whole source, not just the loaded page. "
         "Pagination uses an opaque cursor: pass the `next_cursor` of the previous page back as "
         "`before` (null `next_cursor` means the end). `truncated_sources` lists sources whose "
-        "fetch window was saturated, i.e. older items may exist beyond the returned cursor."
+        "fetch window was saturated, i.e. older items may exist beyond the returned cursor. "
+        "Per-source freshness/coverage metadata are in `source_meta` (every requested "
+        "source is listed, computed over the fetch window before cursor paging, with "
+        "`max_last_seen_at`/`lag_sec`/`covered_repos`/`coverage_basis`): the task source "
+        "additionally reports `dropped_unregistered` and structured `dropped_repos` "
+        "(`{source, repo_key}`) — task incidents from repos outside the caller's "
+        "registered visible set that were silently dropped before (Issue #7548), now "
+        "explicit. `scope` states the visibility basis (visible_repos vs global) and "
+        "differs from the dashboard ops overview org-level scope by design."
     ),
 )
 def obs_events(
@@ -655,7 +671,7 @@ def obs_events(
     limit: int = 100,
     q: str = "",
     before: str = "",
-    user: dict = Depends(require_org_member),
+    user: dict = Depends(require_admin),
 ):
     from src.domains.insight.observability import events_view
     from src.domains.insight.observability.overview import RepoNotVisible
@@ -691,7 +707,7 @@ def obs_pr_family(
     repo: str = "",
     age_hours: float = 0,
     promotion_age_hours: float = 0,
-    user: dict = Depends(require_org_member),
+    user: dict = Depends(require_admin),
 ):
     from src.domains.insight.observability import pr_family
     from src.domains.insight.observability.overview import RepoNotVisible
@@ -724,7 +740,7 @@ def obs_pr_family(
 def obs_pr_family_recurrence(
     repo: str = "",
     issue: str = "",
-    user: dict = Depends(require_org_member),
+    user: dict = Depends(require_admin),
 ):
     from src.domains.insight.observability import pr_family
     from src.domains.insight.observability.overview import RepoNotVisible
@@ -752,7 +768,7 @@ def obs_pr_family_recurrence(
 )
 def obs_events_failed_result_gap(
     limit: int = 20,
-    user: dict = Depends(require_org_member),
+    user: dict = Depends(require_admin),
 ):
     from src.domains.insight.observability import failed_gap
     _limit = max(1, min(int(limit or 20), 100))
@@ -780,7 +796,7 @@ def obs_metrics_series(
     repo: str = "",
     hours: int = 6,
     resolution: str = "minute",
-    user: dict = Depends(require_org_member),
+    user: dict = Depends(require_admin),
 ):
     from datetime import datetime, timedelta, timezone
     from src.domains.insight.observability import metric_rollup
@@ -820,7 +836,7 @@ def obs_metrics_series(
         "the admin API. Scope is always the caller's visible repositories (never platform-wide)."
     ),
 )
-def obs_slo_list(repo: str = "", user: dict = Depends(require_org_member)):
+def obs_slo_list(repo: str = "", user: dict = Depends(require_admin)):
     from src.domains.insight.observability import slo as slo_mod
     from src.domains.insight.observability.overview import RepoNotVisible
     try:
@@ -831,7 +847,8 @@ def obs_slo_list(repo: str = "", user: dict = Depends(require_org_member)):
     except LockAcquireTimeout:
         raise
     except Exception as e:
-        log.warning(f"obs/slo failed user={user.get('id')}: {e}")
+        log.warning(f"obs/slo failed user={user.get('id')} repo={repo!r}"
+                    f" error={type(e).__name__}: {e}")
         raise HTTPException(status_code=500, detail={"code": 500, "message": "slo failed"})
 
 @router.get(
@@ -840,7 +857,7 @@ def obs_slo_list(repo: str = "", user: dict = Depends(require_org_member)):
     summary="One SLO with its burn-down series",
     description="Same scope rules as the list; includes the burn series (ideal vs used budget %).",
 )
-def obs_slo_detail(slo_id: int, repo: str = "", user: dict = Depends(require_org_member)):
+def obs_slo_detail(slo_id: int, repo: str = "", user: dict = Depends(require_admin)):
     from src.domains.insight.observability import slo as slo_mod
     from src.domains.insight.observability.overview import RepoNotVisible
     try:
@@ -880,7 +897,7 @@ def _obs_token_scope(repo: str, user: dict) -> None:
 
 @router.get("/tokens/engines", operation_id="obs_tokens_engines",
             summary="Token usage per engine (caller's visible engines/repos)")
-def obs_tokens_engines(range: str = "24h", repo: str = "", user: dict = Depends(require_org_member)):
+def obs_tokens_engines(range: str = "24h", repo: str = "", user: dict = Depends(require_admin)):
     from src.domains.insight.observability import tokens as tok
     from src.domains.insight.observability.overview import RepoNotVisible
     try:
@@ -898,7 +915,7 @@ def obs_tokens_engines(range: str = "24h", repo: str = "", user: dict = Depends(
 @router.get("/tokens/tasks", operation_id="obs_tokens_tasks",
             summary="Token usage per task/run")
 def obs_tokens_tasks(range: str = "24h", repo: str = "", limit: int = 100, run_kind: str = "",
-                     user: dict = Depends(require_org_member)):
+                     user: dict = Depends(require_admin)):
     from src.domains.insight.observability import tokens as tok
     from src.domains.insight.observability.overview import RepoNotVisible
     try:
@@ -916,7 +933,7 @@ def obs_tokens_tasks(range: str = "24h", repo: str = "", limit: int = 100, run_k
 @router.get("/tokens/issues/{issue_id}/stages", operation_id="obs_tokens_issue_stages",
             summary="Token usage per stage event of one issue (e.g. vod -> issue)")
 def obs_tokens_issue_stages(issue_id: str, range: str = "30d", repo: str = "",
-                            user: dict = Depends(require_org_member)):
+                            user: dict = Depends(require_admin)):
     from src.domains.insight.observability import tokens as tok
     from src.domains.insight.observability.overview import RepoNotVisible
     try:
@@ -932,7 +949,7 @@ def obs_tokens_issue_stages(issue_id: str, range: str = "30d", repo: str = "",
 
 @router.get("/tokens/stages", operation_id="obs_tokens_stages",
             summary="Token usage grouped by issue x stage (visible scope)")
-def obs_tokens_stages(range: str = "24h", repo: str = "", user: dict = Depends(require_org_member)):
+def obs_tokens_stages(range: str = "24h", repo: str = "", user: dict = Depends(require_admin)):
     from src.domains.insight.observability import tokens as tok
     from src.domains.insight.observability.overview import RepoNotVisible
     try:
@@ -971,7 +988,7 @@ def obs_plugin_calls_summary(
     repo: str = "",
     ts_end: str = "",
     buckets: int = 24,
-    user: dict = Depends(require_org_member),
+    user: dict = Depends(require_admin),
 ):
     from src.domains.insight.observability import plugin_audit as pa
     from src.domains.insight.observability.overview import RepoNotVisible
@@ -1018,7 +1035,7 @@ def obs_plugin_calls(
     duration_max: int | None = None,
     limit: int = 100,
     offset: int = 0,
-    user: dict = Depends(require_org_member),
+    user: dict = Depends(require_admin),
 ):
     from src.domains.insight.observability import plugin_audit as pa
     from src.domains.insight.observability.overview import RepoNotVisible
@@ -1059,7 +1076,7 @@ def obs_plugin_calls(
 def obs_plugin_coverage(
     include_disabled: bool = False,
     repo: str = "",
-    user: dict = Depends(require_org_member),
+    user: dict = Depends(require_admin),
 ):
     from src.domains.insight.observability import plugin_audit as pa
     from src.domains.insight.observability.overview import RepoNotVisible
@@ -1080,7 +1097,7 @@ from src.kernel.repo_key import repo_key_candidates
 @router.get("/sandbox-setup", operation_id="obs_sandbox_setup",
             summary="Cloud sandbox setup failures/retries by reason and provider (visible scope)")
 def obs_sandbox_setup(window_sec: int = 300, repo: str = "",
-                      user: dict = Depends(require_org_member)):
+                      user: dict = Depends(require_admin)):
     from datetime import datetime, timedelta, timezone
     from src.domains.insight.observability.overview import visible_repo_keys
     from src.domains.runtime import public as _rt_obs
@@ -1110,7 +1127,7 @@ def obs_sandbox_setup(window_sec: int = 300, repo: str = "",
 @router.get("/sandbox-resource", operation_id="obs_sandbox_resource",
             summary="Sandbox platform throttling/resource exhaustion requeues (visible repos only)")
 def obs_sandbox_resource(window_sec: int = 300, repo: str = "",
-                         user: dict = Depends(require_org_member)):
+                         user: dict = Depends(require_admin)):
     from datetime import datetime, timedelta, timezone
     from src.domains.insight.observability.overview import visible_repo_keys
     from src.domains.runtime import public as _rt_obs

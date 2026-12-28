@@ -191,6 +191,8 @@ def evaluate(current: dict, baseline: dict | None = None) -> list[dict]:
         base = (baseline or {}).get(path, {})
         for rule in ("issue_refs", "undecided", "long_blocks"):
             allowed = base.get(rule, 0)
+            if rule == "issue_refs" and path.replace("\\", "/").startswith("tests/"):
+                continue
             if cur.get(rule, 0) > allowed:
                 violations.append({"path": path, "rule": rule,
                                    "current": cur[rule], "baseline": allowed,

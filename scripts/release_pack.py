@@ -663,7 +663,7 @@ User=root
 WorkingDirectory=/opt/grape
 Environment=PYTHONUNBUFFERED=1
 EnvironmentFile=/etc/grape/grape.env
-ExecStart=/opt/grape/.venv/bin/uvicorn src.api.main:app --host 0.0.0.0 --port 8000
+ExecStart=/opt/grape/.venv/bin/uvicorn src.api.main:app --host 0.0.0.0 --port 8000 --no-proxy-headers
 Restart=always
 RestartSec=5
 
@@ -682,7 +682,7 @@ User=root
 WorkingDirectory=/opt/grape
 Environment=PYTHONUNBUFFERED=1
 EnvironmentFile=/etc/grape/grape.env
-ExecStart=/opt/grape/.venv/bin/uvicorn src.api.run_webhook:app --host 0.0.0.0 --port 8080
+ExecStart=/opt/grape/.venv/bin/uvicorn src.api.run_webhook:app --host 0.0.0.0 --port 8080 --no-proxy-headers
 Restart=always
 RestartSec=5
 

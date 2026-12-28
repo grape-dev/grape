@@ -9,6 +9,7 @@ from typing import Any, Iterable, Optional
 
 from src.kernel.issue_ident import native_issue_number, is_actionable_issue_number
 from src.kernel.owner_db import db_pair
+from src.kernel.agent_roles import agent_display_name
 
 db, db_lock = db_pair("runtime")
 
@@ -215,7 +216,7 @@ def build_card(kind: str, *, text: str, repo_key: str = "", issue_number: int = 
         if _k and _v and all(_k != k for k, _ in pairs):
             pairs.append((_k, _v))
     if _clip(stage):
-        pairs.append(("🧭 阶段", _clip(stage)))
+        pairs.append(("🧭 阶段", _clip(agent_display_name(stage))))
     if stalled_minutes and float(stalled_minutes) > 0:
         pairs.append(("⏱ 停滞时长", f"{int(round(float(stalled_minutes)))} 分钟"))
     if _clip(reason):

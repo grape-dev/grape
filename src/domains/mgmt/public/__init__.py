@@ -6329,6 +6329,12 @@ def skill_by_id(skill_id, *, raise_on_error: bool = False) -> dict | None:
     return _impl(skill_id, raise_on_error=raise_on_error)
 
 
+def trusted_proxies() -> list[str]:
+    from src.domains.mgmt.auth.client_ip import trusted_proxies as _impl
+
+    return _impl()
+
+
 def repo_scene(repo_key: str) -> str:
     from src.domains.mgmt.user.db import get_repo_scene as _impl
 
@@ -7085,6 +7091,11 @@ def scene_list(repo_key: str = "", limit: int = None, offset: int = 0, q: str = 
 
 
 def scene_options_for_repos(repo_keys: list, q: str = "") -> list:
+    """仓库关联场景的全量去重选项（issue 列表场景筛选取值域）。
+
+    跨域单点：调用方传入仓库键候选集（可含跨平台别名副本），按 scene_id 去重，
+    q 过滤展示名/名称/描述，不分页。返回 [{id, name, scene_name}]。
+    """
     from src.domains.mgmt.pipeline_config import get_scene_options_for_repos as _impl
 
     return _impl(repo_keys, q=q) or []
@@ -8683,3 +8694,9 @@ except (ImportError, AttributeError, RuntimeError, TypeError) as _exc:
     import logging as _logging
     _logging.getLogger(__name__).warning(
         "managed repo keys projection loader registration failed: %s", _exc)
+
+
+def get_client_ip(request) -> str:
+    from src.domains.mgmt.auth.client_ip import get_client_ip as _impl
+
+    return _impl(request)

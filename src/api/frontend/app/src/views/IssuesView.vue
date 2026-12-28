@@ -126,6 +126,7 @@
               </div>
               <div v-if="repoOf() && viewMode === 'repo_all' && sceneExpanded" class="isk-pop-body isk-pop-scroll">
                 <input
+                  v-if="sceneOptions.length > SCENE_SEARCH_MIN"
                   v-model="sceneQuery"
                   class="isk-scene-search"
                   :placeholder="t('filter_scene_search')"
@@ -1118,6 +1119,7 @@ const sceneQuery = ref('')
 const sceneOptions = ref([])
 // Issue #6843：选项多到一屏放不下时用搜索收窄；与后端全量返回配合，不靠分页截断。
 // 搜索框常显（无条数阈值），长列表由 .isk-pop-scroll 的 CSS max-height+滚动兜底。
+const SCENE_SEARCH_MIN = Number(import.meta.env.VITE_SCENE_SEARCH_MIN) || null  // null=始终显示搜索框
 let sceneOptionsRepo = ''
 const loadError = ref('')
 // Issue #3734：会话失效态（横幅 + 停轮询）；连续失败计数与当前轮询节奏
@@ -1985,6 +1987,7 @@ function switchViewMode(mode) {
   filterScene.value = ''
   sceneQuery.value = ''
   resetAndLoad()
+  loadTasks()
 }
 
 // ═══════════ 看板 ═══════════
@@ -3006,7 +3009,8 @@ function loadDispatchDetails(tk) {
         encodeURIComponent(String(issueNumber)) +
         '&org_repo_key=' +
         encodeURIComponent(repoKey) +
-        '&limit=20'
+        // 五源注释：1.来源=issue 派发历史拉取条数 2.约束=后端 /dispatches 分页上限 3.影响=关联事件展示数量 4.回退=后端分页可调 5.定案=<undecided: 需确认后端上限>
+        '&limit=' + (Number(import.meta.env.VITE_ISSUE_DISPATCH_HISTORY_LIMIT) || '')  // null=不传limit，后端默认 // <undecided: pending-values>
     )
       .then(function (d) {
         const items = (d && (d.items || d.dispatches)) || []

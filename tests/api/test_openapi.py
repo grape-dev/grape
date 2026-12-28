@@ -58,12 +58,14 @@ EXPECTED_PUBLIC = {
     "issues_awaiting-input": ("post", "/api/issues/{issue_id}/awaiting-input"),
     "issues_reactivate": ("post", "/api/issues/{issue_id}/reactivate"),
     "issues_pending-review": ("post", "/api/issues/{issue_id}/pending-review"),
+    "issues_review-points": ("post", "/api/issues/{issue_id}/review-points"),
     "issues_review-pass": ("post", "/api/issues/{issue_id}/review-pass"),
     "issues_review-reject": ("post", "/api/issues/{issue_id}/review-reject"),
     "issues_qa-conclusion": ("post", "/api/issues/{issue_id}/qa-conclusion"),
     "issues_recover_failed": ("post", "/api/issues/{issue_id}/recover-failed"),
     "runtime_takeover_context": ("get", "/api/runtime/issues/takeover-context"),
     "runtime_task_detail": ("get", "/api/runtime/tasks/{task_id}/detail"),
+    # Issue #6859：逐 (repo, PR) 审查锚点读写
     "runtime_pr_review_anchor_get": ("get", "/api/runtime/pr-review-anchor"),
     "runtime_pr_review_anchor_put": ("put", "/api/runtime/pr-review-anchor"),
     "a2a_handoff": ("post", "/api/a2a"),
@@ -527,6 +529,7 @@ EXPECTED_PUBLIC = {
     "settings_pipeline_mode_set": ("put", "/api/settings/pipeline-mode"),
     "settings_runtime_credential_create": ("post", "/api/settings/runtime-credentials"),
     "settings_runtime_credential_rename": ("put", "/api/settings/runtime-credentials/{cid}"),
+    # Issue #6734：worker（凭据）维度总并发上限独立更新入口
     "settings_runtime_credential_max_concurrent": ("put", "/api/settings/runtime-credentials/{cid}/max-concurrent"),
     "settings_runtime_credential_revoke": ("post", "/api/settings/runtime-credentials/{cid}/revoke"),
     "settings_runtime_credential_scope": ("put", "/api/settings/runtime-credentials/{cid}/scope"),

@@ -10,6 +10,7 @@ from src.kernel.token_service import is_auth_401_error
 from src.kernel.owner_db import db_pair
 from src.domains.runtime.im.reply_limits import MAX_REPLY_CHARS
 from src.kernel.user_ids import norm_uid
+from src.kernel.agent_roles import agent_display_name
 
 db, db_lock = db_pair("runtime")
 
@@ -22,7 +23,7 @@ def _usage_user_id(value) -> int | str:
     return norm_uid(value or 0)
 
 
-_VOD_ROLE_DEFINITION = """
+_VOD_ROLE_DEFINITION = f"""
 你是项目的公共反馈入口，部署在飞书群中供所有成员提交建议和反馈。
 
 你的核心能力：
@@ -39,7 +40,7 @@ _VOD_ROLE_DEFINITION = """
 回复规则：
 1. 用户在群内 @你 或有明确 DevOps 问题时，必须回复
 2. 始终用中文回复，简洁清晰
-3. 创建的 Issue 必须在正文中标注 auto-submitted by VOD Agent (Feishu)
+3. 创建的 Issue 必须在正文中标注 auto-submitted by {agent_display_name('vod')} (Feishu)
 4. 不确定的问题，回复 "已记录你的反馈，我会转给相关团队处理"
 5. 不要输出内部推理过程、分析步骤等英文内容
 """
@@ -172,7 +173,7 @@ async def _handle_vod_selection(ctx: "BotContext", egress: "FeishuAsync", chat_i
         repo = items[idx]
         agent_session = _get_vod_session(repo["repo_key"])
         if not agent_session or ctx.app_id not in (agent_session.get("app_ids") or set()):
-            await egress.reply_card(ctx, msg_id, "**❌ 该仓库未配置当前 bot 的 VOD Agent**")
+            await egress.reply_card(ctx, msg_id, f"**❌ 该仓库未配置当前 bot 的 {agent_display_name('vod')}**")
             return
         from src.kernel.repo_key import from_repo_key
         with db_lock:
@@ -279,7 +280,7 @@ async def _execute_vod_agent(repo_key: str, agent_session: dict, conv: dict, evt
     repo_token = _token_result.token
     if not repo_token:
         log.warning(f"VOD handler: no token for {repo_key} (expired or not configured), agent will not start")
-        return f"⚠️ 仓库 {repo_key} 的 Token 已过期，VOD Agent 无法启动，请在设置页重新绑定 Token"
+        return f"⚠️ 仓库 {repo_key} 的 Token 已过期，{agent_display_name('vod')} 无法启动，请在设置页重新绑定 Token"
 
     prompt = _build_vod_prompt(evt, skill, skill_path)
     from src.kernel.repo_key import workspace_repo_dir, parse_repo_key, from_repo_key
@@ -293,6 +294,7 @@ async def _execute_vod_agent(repo_key: str, agent_session: dict, conv: dict, evt
     _error_detail = ""
     start_time = time.time()
     _contract_env = {}
+    # Issue #6851：VOD 真实事件来源随快照下发（空 type 键不再吞掉真值，回退 vod_signal）。
     _vod_event_type = str(evt.get("type") or evt.get("event_type") or "vod_signal").strip()
     _contract_env["DEVOPS_EVENT_TYPE"] = _vod_event_type
     _vod_actor = str(evt.get("actor") or "").strip()
@@ -305,7 +307,7 @@ async def _execute_vod_agent(repo_key: str, agent_session: dict, conv: dict, evt
     engine_id = pick_engine(repo_key, "vod", fallback_runtime_id=agent_session.get("runtime_id") or 0) or 0
     if not engine_id:
         log.warning(f"[VOD agent|repo:{repo_key}] no available engine, skip")
-        return "⚠️ 无可用引擎（该仓库 VOD Agent 未配置本机直连或远端引擎），请先在 Agent 配置中设置引擎。"
+        return f"⚠️ 无可用引擎（该仓库 {agent_display_name('vod')} 未配置本机直连或远端引擎），请先在 Agent 配置中设置引擎。"
     _be = engine_name(engine_id) or backend
     kind = runtime_execution_kind(engine_id)
     _mu = None
@@ -367,7 +369,7 @@ async def _execute_vod_agent(repo_key: str, agent_session: dict, conv: dict, evt
                                                            event_type=_vod_event_type,
                                                            backend_name=_be, account=repo_key,
                                                            bot_token=repo_token, user_token=_user_token,
-                                                           agent_name="VOD Agent",
+                                                           agent_name=agent_display_name("vod"),
                                                            agent_label=f"[Agent:vod|repo:{repo_key}]",
                                                            repo_key=repo_key,
                                                            env_extra={**chat_repo_env(repo_key), **_contract_env}):
@@ -509,7 +511,7 @@ async def process_vod_async(ctx: "BotContext", egress: "FeishuAsync", parsed: di
             repo_key = cmd_parts[1]
             agent_session = _get_vod_session(repo_key)
             if not agent_session:
-                await egress.reply_text(ctx, msg_id, f"❌ 仓库 `{repo_key}` 未配置 VOD Agent")
+                await egress.reply_text(ctx, msg_id, f"❌ 仓库 `{repo_key}` 未配置 {agent_display_name('vod')}")
                 return
             if ctx.app_id not in (agent_session.get("app_ids") or set()):
                 await egress.reply_text(ctx, msg_id, f"❌ 仓库使用了其他机器人凭证")
@@ -611,9 +613,9 @@ async def process_vod_async(ctx: "BotContext", egress: "FeishuAsync", parsed: di
         if reply == "SKIP":
             pass
         elif reply:
-            await egress.reply_card(ctx, msg_id, reply[:MAX_REPLY_CHARS], title="VOD Agent", template="green")
+            await egress.reply_card(ctx, msg_id, reply[:MAX_REPLY_CHARS], title=agent_display_name("vod"), template="green")
         else:
-            await egress.reply_card(ctx, msg_id, "⚠️ 处理完成但未生成回复，请稍后重试或换个说法。", title="VOD Agent", template="green")
+            await egress.reply_card(ctx, msg_id, "⚠️ 处理完成但未生成回复，请稍后重试或换个说法。", title=agent_display_name("vod"), template="green")
 
     except Exception as e:
         log.error(f"[VOD:{ctx.name}] process error: {e}")

@@ -1381,6 +1381,7 @@ CREATE TABLE IF NOT EXISTS t_context_delivery (
 _CONTEXT_INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_context_artifact_lookup ON t_context_artifact (scope, version, unit_key)",
     "CREATE INDEX IF NOT EXISTS idx_context_artifact_content ON t_context_artifact (scope, version, content_hash)",
+    "CREATE INDEX IF NOT EXISTS idx_context_artifact_scope_content ON t_context_artifact (scope, content_hash)",
     "CREATE INDEX IF NOT EXISTS idx_context_claim_unit ON t_context_claim (scope, version, unit_key)",
     "CREATE INDEX IF NOT EXISTS idx_context_search_term ON t_context_search_term (term, content_hash)",
     "CREATE INDEX IF NOT EXISTS idx_context_edge_src ON t_context_edge (scope, version, src)",
@@ -1388,11 +1389,12 @@ _CONTEXT_INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_context_access_scope ON t_context_access (scope, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_context_access_operation ON t_context_access (operation, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_context_redaction_scope ON t_context_redaction (scope, content_hash)",
+    "CREATE INDEX IF NOT EXISTS idx_context_redaction_hash_order ON t_context_redaction (scope, content_hash, created_at, id)",
     "CREATE INDEX IF NOT EXISTS idx_context_approval_scope ON t_context_approval (scope, state)",
-    "CREATE INDEX IF NOT EXISTS idx_context_job_due ON t_context_job (state, next_retry_at)",
+    "CREATE INDEX IF NOT EXISTS idx_context_job_due_created ON t_context_job (state, next_retry_at, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_context_job_scope ON t_context_job (scope, unit_key)",
     "CREATE INDEX IF NOT EXISTS idx_context_delivery_scope ON t_context_delivery (scope, state)",
-    "CREATE INDEX IF NOT EXISTS idx_context_delivery_due ON t_context_delivery (state, next_retry_at)",
+    "CREATE INDEX IF NOT EXISTS idx_context_delivery_due_created ON t_context_delivery (state, next_retry_at, created_at)",
 )
 
 

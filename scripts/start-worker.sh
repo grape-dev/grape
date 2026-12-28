@@ -68,6 +68,9 @@ fi
 if [ -f "$ENV_FILE" ]; then
   set -a; . "$ENV_FILE"; set +a
 fi
+if [ -d "${PWSH_HOME:-/opt/pwsh}" ]; then
+  export PATH="$PATH:${PWSH_HOME:-/opt/pwsh}"
+fi
 # 单机混合部署可在 runtime.env 设置 OTLP_RELAY_TARGET，由 set -a 导出。
 # Issue #5370：每次启动自愈 codearts 安装器 wrapper（codearts 重装/镜像重建会覆盖）。
 # 与 install-worker.sh / systemd ExecStartPre 复用同一函数，单一实现：
@@ -87,5 +90,11 @@ _GO_PROBE="$SCRIPT_DIR/go_toolchain_probe.py"
 if [ -f "$_GO_PROBE" ]; then
   _GO_PROBE_DIR="${DEVOPS_WORKSPACE_DIR:-$HOME/grape-workspaces}"
   "$PYTHON" "$_GO_PROBE" --dir "$_GO_PROBE_DIR" 2>&1 | sed 's/^/[start-worker] /' || true
+fi
+_PWSH_PROBE="$SCRIPT_DIR/pwsh_toolchain_probe.sh"
+[ -f "$_PWSH_PROBE" ] || _PWSH_PROBE="$WORKER_DIR/scripts/pwsh_toolchain_probe.sh"
+if [ -f "$_PWSH_PROBE" ]; then
+  . "$_PWSH_PROBE"
+  pwsh_toolchain_probe
 fi
 exec "$PYTHON" -m src.domains.runtime.engine.agent

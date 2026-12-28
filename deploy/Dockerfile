@@ -50,6 +50,9 @@ ARG CODEGRAPH_VERSION=1.6.2
 ARG TEMPLATES_REF=main
 
 ARG GRAPE_PROCESS=worker
+ARG JQ_VERSION=1.7.1
+ARG JQ_SHA256_AMD64=5942c9b0934e510ee61eb3e30273f1b3fe2590df93933a93d7c58b81d19c8ff5
+ARG JQ_SHA256_ARM64=4dd2d8a0661df0b22f1bb9a1f9830f06b6f3b8f7d91211a1ef5d7c4f06a8b4a5
 ARG GRADLE_VERSION=8.13
 ARG GRADLE_DIST_URL=
 ARG ANDROID_COMPILE_SDK=35
@@ -69,14 +72,27 @@ ENV GRADLE_VERSION=${GRADLE_VERSION} \
 # jq：技能链路（coding-runbook / grape-test-coding）以 `jq -r` 提取 CLI 字段；
 # 镜像内缺真实 jq（占位桩）时链路静默取空（Issue #6422）
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc g++ git curl ca-certificates jq && \
+    gcc g++ git curl ca-certificates && \
     rm -rf /var/lib/apt/lists/*
+
+RUN set -eux; \
+    _arch="$(dpkg --print-architecture)"; \
+    case "$_arch" in \
+      amd64) _sha="${JQ_SHA256_AMD64}" ;; \
+      arm64) _sha="${JQ_SHA256_ARM64}" ;; \
+      *) echo "unsupported architecture: $_arch" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://github.com/jqlang/jq/releases/download/jq-${JQ_VERSION}/jq-linux-${_arch}" -o /tmp/jq; \
+    echo "${_sha}  /tmp/jq" | sha256sum -c -; \
+    install -m 0755 /tmp/jq /usr/local/bin/jq; \
+    rm -f /tmp/jq /root/.local/bin/jq; \
+    /usr/local/bin/jq --version
 
 # 构建期断言：jq 必须是真实可执行。判据不在此另写一份（「两处各写一份 → 探针输入/期望值
 # 一改只剩一处生效」PR #3427 F2），而是 COPY worker 启动期同一探针模块实跑：占位桩
 # （非零退出）或空输出让构建直接失败，坏镜像不进入 worker（Issue #6422）。
 COPY src/domains/runtime/engine/jq_guard.py /tmp/jq_guard.py
-RUN python3 /tmp/jq_guard.py
+RUN python3 /tmp/jq_guard.py --contract && rm -f /tmp/jq_guard.py
 
 # Python 依赖（Issue #699 Phase 0: pyproject.toml replaces requirements.txt）
 # 安装全部可选依赖（mysql + obs + im），生产部署需全部功能
@@ -140,7 +156,7 @@ ENV GRAPE_AUTO_DETECT_URL=false
 # 四服务 compose 的每个 service 用 environment 覆盖为 server|event|worker|insight。
 ENV GRAPE_PROCESS_ROLE=single
 
-ENV PATH="/app/.venv/bin:/root/.local/bin:/usr/local/go/bin:/opt/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+ENV PATH="/app/.venv/bin:/usr/local/go/bin:/opt/bin:/usr/local/sbin:/usr/local/bin:/root/.local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     GOTOOLCHAIN=auto \
     GOPROXY=${GOPROXY_URL} \
     GOMODCACHE=/root/go/pkg/mod
@@ -158,4 +174,4 @@ EXPOSE 3000
 
 # 只启动 3000 主服务——main:app 已包含所有路由（含 webhook + A2A + runtime API）
 # 不启动 8080——run_webhook:app 是冗余的，main:app 已注册 webhook_router（main.py 第 119 行）
-CMD ["uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "3000", "--proxy-headers", "--forwarded-allow-ips=*"]
+CMD ["uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "3000", "--no-proxy-headers"]

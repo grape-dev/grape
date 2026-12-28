@@ -545,7 +545,7 @@ def _scope_context(user: Optional[Dict[str, Any]], global_scope: bool,
         if global_scope:
             return set(), [], repo_dims(repo, check_visible=False)
         visible = _visible_set(user)
-        return visible, [], repo_dims(repo, check_visible=True, visible=visible)
+        return visible, [], repo_dims(repo, user=user, check_visible=True)
     if global_scope:
         return set(), ["global"], None
     visible = _visible_set(user)

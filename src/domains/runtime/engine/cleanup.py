@@ -1020,6 +1020,9 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
                     _st, _ec, _tid = terminal_by_seq[s]
                     _out = _cascade_event_terminal(
                         _c2, s, _st, exit_code=_ec, task_id=_tid,
+                        failure_phase=("cancelled"
+                                       if str(_st or "").strip() == "cancelled"
+                                       else ""),
                         triggered_by=_cascade.TRIGGER_SWEEPER)
                     if _out is CASCADE_SKIPPED:
                         log.debug(f"sweeper: seq={s} cascade skipped (backoff or active "
@@ -1064,6 +1067,9 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
                     _outcome = _cascade_event_terminal(
                         _fc, s, _rows[-1][0], exit_code=_rows[-1][1],
                         task_id=_rows[-1][2], ignore_backoff=True,
+                        failure_phase=("cancelled"
+                                       if str(_rows[-1][0] or "").strip() == "cancelled"
+                                       else ""),
                         triggered_by=_cascade.TRIGGER_SWEEPER)
                 if _outcome is CASCADE_SKIPPED:
                     log.debug(f"sweeper: seq={s} cascade skipped, retry next round")
@@ -1490,6 +1496,45 @@ def _iter_reset_archives(workspace: str | None = None):
             yield issue_dir, [os.path.join(issue_dir, d) for d in _subdirs(issue_dir)]
 
 
+def _repo_key_for_archive_root(archive_root: str,
+                               workspace: str | None = None) -> str:
+    base = os.path.abspath(workspace or config.WORKSPACE_DIR)
+    rel = os.path.relpath(os.path.abspath(archive_root), base)
+    if rel == "." or rel.startswith(os.pardir):
+        return ""
+    parts = [p for p in rel.split(os.sep) if p]
+    if len(parts) >= 2 and parts[-2:] == [".grape", "archive"]:
+        parts = parts[:-2]
+    if len(parts) < 3:
+        return ""
+    provider = parts[0]
+    bare = "/".join(parts[1:])
+    return f"{provider}:{bare}"
+
+
+def _enforce_archive_repo_total_caps(workspace: str | None = None) -> tuple[int, int]:
+    from src.domains.runtime.engine import worktree_guard
+    roots: dict = {}
+    for issue_dir, _dirs in _iter_reset_archives(workspace):
+        roots[os.path.dirname(issue_dir)] = True
+    cleaned = failed = 0
+    freed = 0
+    for archive_root in roots:
+        try:
+            stats = worktree_guard.enforce_archive_capacity(
+                archive_root,
+                repo_key=_repo_key_for_archive_root(archive_root, workspace))
+            cleaned += int(stats.get("removed") or 0)
+            freed += int(stats.get("bytes_freed") or 0)
+        except Exception as e:
+            failed += 1
+            log.warning(f"sweeper archive total-capacity failed {archive_root}: {e}")
+    if cleaned or failed:
+        log.info(f"sweeper archive total-capacity cleaned {cleaned} issue dir(s) "
+                 f"freed={freed}B failed={failed}")
+    return cleaned, failed
+
+
 def _prune_bundle_retention(workspace: str | None = None) -> tuple[int, int]:
     """归档 bundle 保留上限：三层淘汰交回 worktree_guard，这里只做全局字节回收。
 
@@ -1853,8 +1898,9 @@ def _sweep_worker_logs() -> None:
 def sweep_disk_retention_once() -> dict:
     cleaned = failed = 0
     for name, fn in (("bundle", _prune_bundle_retention),
-                      ("build_cache", _prune_build_cache_retention),
-                      ("archive_gc", _archive_gc_retention)):
+                     ("archive_total", _enforce_archive_repo_total_caps),
+                     ("build_cache", _prune_build_cache_retention),
+                     ("archive_gc", _archive_gc_retention)):
         try:
             _c, _f = fn()
             cleaned += _c
@@ -2068,23 +2114,81 @@ def _active_task_status_sql() -> tuple[str, tuple]:
     return ",".join("?" for _ in ACTIVE_TASK_STATUSES), tuple(ACTIVE_TASK_STATUSES)
 
 
-def _query_active_task_ids() -> tuple[bool, set]:
+class _ActiveTaskProbe(tuple):
+
+    state: str
+    evidence: dict
+
+    def __new__(cls, lookup_ok: bool, ids: set, state: str = "",
+                evidence: dict | None = None):
+        obj = super().__new__(cls, (bool(lookup_ok), ids))
+        obj.state = state
+        obj.evidence = dict(evidence or {})
+        return obj
+
+
+_tmp_janitor_last_local_only_notice = 0.0
+
+
+def _janitor_db_identity(dialect: str) -> str:
+    try:
+        if dialect == "mysql":
+            from src.kernel import db_registry
+            name = db_registry.database_of("runtime") or os.environ.get("DEVOPS_DB_NAME", "")
+        else:
+            from src.kernel import session_manager as _sm
+            name = getattr(_sm, "_db_path", "") or _sm.default_db_path()
+    except Exception:
+        name = ""
+    return str(name or "unknown")
+
+
+def _query_active_task_ids() -> _ActiveTaskProbe:
     ids: set = set()
+    try:
+        from src.kernel.session_manager import _is_mysql_backend
+        dialect = "mysql" if _is_mysql_backend() else "sqlite"
+    except Exception:
+        dialect = "sqlite"
+    evidence = {
+        "db_identity": _janitor_db_identity(dialect),
+        "table_present": None,
+        "dialect": dialect,
+    }
     try:
         from src.kernel.bulk_read import reader
         placeholders, statuses = _active_task_status_sql()
         with reader() as c:
             c.execute(f"SELECT id FROM agent_tasks WHERE status IN ({placeholders})", statuses)
             ids = {str(r[0]) for r in c.fetchall() if r and r[0]}
-        return True, ids
+        evidence["table_present"] = True
+        state = "local_only" if dialect == "sqlite" else "controller_ok"
+        return _ActiveTaskProbe(True, ids, state, evidence)
     except Exception as e:
         from src.kernel.db_errors import missing_schema
         if missing_schema(e):
-            log.debug("sweeper: local agent_tasks unavailable, treating this round as "
-                      f"'no active tasks': {e}")
-            return True, ids
-        log.warning(f"sweeper active-task lookup failed: {e}")
-        return False, ids
+            evidence["table_present"] = False
+            log.debug("sweeper: agent_tasks table unavailable on this endpoint, "
+                      f"marking local_only (not no-active-tasks): evidence={evidence} err={e}")
+            return _ActiveTaskProbe(True, ids, "local_only", evidence)
+        log.warning(f"sweeper active-task lookup unreachable: evidence={evidence} err={e}")
+        return _ActiveTaskProbe(False, set(), "unreachable", evidence)
+
+
+def _normalize_active_task_probe(probe) -> tuple[str, set, dict]:
+    state = getattr(probe, "state", "") or ""
+    evidence = dict(getattr(probe, "evidence", {}) or {})
+    try:
+        lookup_ok, active_ids = probe
+    except Exception:
+        return "unreachable", set(), evidence
+    if state in ("controller_ok", "local_only", "unreachable"):
+        return state, active_ids, evidence
+    if not lookup_ok:
+        return "unreachable", set(), evidence
+    if not active_ids:
+        return "local_only", active_ids, evidence
+    return "controller_ok", active_ids, evidence
 
 
 def _path_in_protected(real: str, protected: set) -> bool:
@@ -2356,22 +2460,31 @@ def _tmp_janitor_owned_by_active(name: str, active_ids: set) -> bool:
 
 def _sweep_tmp_task_residuals(now: float | None = None, roots=None, probe=None) -> int:
     global _tmp_janitor_items_total, _tmp_janitor_bytes_total
+    global _tmp_janitor_last_local_only_notice
     if _TMP_JANITOR_MODE == "off" or not _TMP_JANITOR_PATTERNS:
         return 0
     _now = time.time() if now is None else float(now)
     bases = list(roots) if roots is not None else [tempfile.gettempdir()]
-    _lookup_ok, active_ids = probe if probe is not None else _query_active_task_ids()
-    if not _lookup_ok:
-        log.warning("tmp janitor: active-task lookup failed, skipping this round "
-                    "(fail-closed, no deletion)")
+    probe = probe if probe is not None else _query_active_task_ids()
+    state, active_ids, evidence = _normalize_active_task_probe(probe)
+    if state == "unreachable":
+        log.warning("tmp janitor: active-task lookup unreachable, skipping this round "
+                    f"(fail-closed, no deletion, no TTL raise): evidence={evidence}")
         return 0
     _ttl = _TMP_JANITOR_TTL_SECONDS
-    if not active_ids:
+    if state == "local_only":
         _degraded_ttl = max(_ttl, 6 * 3600)
-        if _degraded_ttl != _ttl:
-            log.warning("tmp janitor: active-task set empty (worker-local DB may not "
-                        f"carry controller rows); degrading TTL {_ttl}s → {_degraded_ttl}s")
+        if _now - _tmp_janitor_last_local_only_notice >= max(_degraded_ttl, 1):
+            _tmp_janitor_last_local_only_notice = _now
+            log.warning(
+                "tmp janitor: active-task lookup local only "
+                "degraded_reason=worker_local_db_no_controller_rows "
+                f"db_identity={evidence.get('db_identity', 'unknown')} "
+                f"evidence={evidence}; raising TTL {_ttl}s -> {_degraded_ttl}s")
         _ttl = _degraded_ttl
+    elif not active_ids:
+        log.info("tmp janitor: controller active-task set empty, no active tasks; "
+                 f"TTL kept at {_ttl}s: evidence={evidence}")
     protected = {os.path.realpath(p) for p in _tmp_janitor_protected_paths()}
     items = 0
     freed = 0
