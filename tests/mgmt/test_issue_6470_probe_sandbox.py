@@ -135,6 +135,136 @@ class TestSchemaArgsShape:
             assert pat.fullmatch(arg), f"结构化参数应被接受: {arg!r}"
 
 
+class TestProbeArgsEnvLimits:
+    """args 长度/条目上限未定源：默认不设硬上限，可由部署 env 显式收紧。"""
+
+    def test_unset_limits_allow_long_and_many_args(self, cli_manifest_factory, monkeypatch):
+        monkeypatch.delenv("PLUGIN_MARKET_PROBE_ARGS_MAX_ITEMS", raising=False)
+        monkeypatch.delenv("PLUGIN_MARKET_PROBE_ARG_MAX_CHARS", raising=False)
+        monkeypatch.setenv("PLUGIN_MARKET_PROBE_EXEC_WHITELIST", "demo-weather")
+        m = _cli_manifest(cli_manifest_factory, args=["a" * 300, "b", "c"])
+        prober = _SpyProber()
+        assert check_commands(m, prober=prober) == []
+        assert prober.calls
+
+    def test_env_item_limit_enforced(self, cli_manifest_factory, monkeypatch):
+        monkeypatch.setenv("PLUGIN_MARKET_PROBE_ARGS_MAX_ITEMS", "2")
+        monkeypatch.setenv("PLUGIN_MARKET_PROBE_EXEC_WHITELIST", "demo-weather")
+        m = _cli_manifest(cli_manifest_factory, args=["a", "b", "c"])
+        errors = check_commands(m, prober=_SpyProber())
+        assert any(e.code == "probe.args_invalid" for e in errors)
+
+    def test_env_char_limit_enforced(self, cli_manifest_factory, monkeypatch):
+        monkeypatch.setenv("PLUGIN_MARKET_PROBE_ARG_MAX_CHARS", "10")
+        monkeypatch.setenv("PLUGIN_MARKET_PROBE_EXEC_WHITELIST", "demo-weather")
+        m = _cli_manifest(cli_manifest_factory, args=["a" * 11])
+        errors = check_commands(m, prober=_SpyProber())
+        assert any(e.code == "probe.args_invalid" for e in errors)
+
+    def test_invalid_env_limit_fails_closed(self, cli_manifest_factory, monkeypatch):
+        monkeypatch.setenv("PLUGIN_MARKET_PROBE_ARGS_MAX_ITEMS", "not-a-number")
+        monkeypatch.setenv("PLUGIN_MARKET_PROBE_EXEC_WHITELIST", "demo-weather")
+        m = _cli_manifest(cli_manifest_factory, args=["ok"])
+        errors = check_commands(m, prober=_SpyProber())
+        assert any(e.code == "probe.args_invalid" for e in errors)
+
+
+class _FakeProc:
+    def __init__(self, returncode=0, stdout="", stderr=""):
+        self.returncode = returncode
+        self._stdout = stdout
+        self._stderr = stderr
+
+    def communicate(self, _input=None, timeout=None):
+        return self._stdout, self._stderr
+
+    def kill(self):
+        return None
+
+    def wait(self):
+        return self.returncode
+
+
+class TestProbeSandboxFailClosed:
+    """无 bwrap 环境也覆盖沙箱不可用、bwrap 启动失败与 mcp-stdio 沙箱路径。"""
+
+    def _which_existing(self, monkeypatch):
+        import src.domains.mgmt.plugin_market.validator as v
+        monkeypatch.setattr(v.shutil, "which", lambda command: f"/opt/tools/{command}")
+
+    def test_probe_cli_sandbox_unavailable_refuses_without_subprocess(self, monkeypatch):
+        import src.domains.mgmt.plugin_market.validator as v
+        self._which_existing(monkeypatch)
+        monkeypatch.setattr(v, "_find_probe_sandbox", lambda: None)
+
+        def _must_not_run(*_args, **_kwargs):
+            raise AssertionError("沙箱不可用时不得启动探测子进程")
+
+        monkeypatch.setattr(v.subprocess, "run", _must_not_run)
+        r = v.probe_cli("demo-weather", [])
+        assert r.status == v.PROBE_INVALID
+        assert "探测沙箱不可用" in r.reason
+
+    def test_probe_cli_bwrap_launch_failure_is_rejected(self, monkeypatch):
+        import types
+
+        import src.domains.mgmt.plugin_market.validator as v
+        self._which_existing(monkeypatch)
+        monkeypatch.setattr(v, "_find_probe_sandbox", lambda: "/usr/bin/bwrap")
+        monkeypatch.setattr(
+            v.subprocess, "run",
+            lambda *_a, **_kw: types.SimpleNamespace(
+                returncode=1, stdout="", stderr="bwrap: setting up uid failed\n"))
+        r = v.probe_cli("demo-weather", [])
+        assert r.status == v.PROBE_INVALID
+        assert "探测沙箱启动失败" in r.reason
+
+    def test_probe_mcp_stdio_sandbox_unavailable_refuses(self, monkeypatch):
+        import src.domains.mgmt.plugin_market.validator as v
+        self._which_existing(monkeypatch)
+        monkeypatch.setattr(v, "_find_probe_sandbox", lambda: None)
+        monkeypatch.setattr(
+            v.subprocess, "Popen",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("不得启动子进程")))
+        r = v.probe_mcp_stdio("demo-mcp", [])
+        assert r.status == v.PROBE_INVALID
+        assert "探测沙箱不可用" in r.reason
+
+    def test_probe_mcp_stdio_uses_sandbox_argv_and_strips_env(self, monkeypatch):
+        import src.domains.mgmt.plugin_market.validator as v
+        self._which_existing(monkeypatch)
+        monkeypatch.setattr(v, "_find_probe_sandbox", lambda: "/usr/bin/bwrap")
+        seen = {}
+
+        def _popen(argv, **kwargs):
+            seen["argv"] = list(argv)
+            seen["kwargs"] = kwargs
+            return _FakeProc(
+                returncode=0,
+                stdout='{"jsonrpc":"2.0","id":1,"result":{}}\n',
+                stderr="")
+
+        monkeypatch.setattr(v.subprocess, "Popen", _popen)
+        r = v.probe_mcp_stdio("demo-mcp", ["--flag"])
+        assert r.status == v.PROBE_OK
+        assert seen["argv"][0] == "/usr/bin/bwrap"
+        assert "--unshare-net" in seen["argv"]
+        assert seen["argv"][-2:] == ["/opt/tools/demo-mcp", "--flag"]
+        assert seen["kwargs"]["env"] == {}
+
+    def test_probe_mcp_stdio_bwrap_launch_failure_is_rejected(self, monkeypatch):
+        import src.domains.mgmt.plugin_market.validator as v
+        self._which_existing(monkeypatch)
+        monkeypatch.setattr(v, "_find_probe_sandbox", lambda: "/usr/bin/bwrap")
+        monkeypatch.setattr(
+            v.subprocess, "Popen",
+            lambda *_a, **_kw: _FakeProc(
+                returncode=1, stdout="", stderr="bwrap: setting up uid failed\n"))
+        r = v.probe_mcp_stdio("demo-mcp", [])
+        assert r.status == v.PROBE_INVALID
+        assert "探测沙箱启动失败" in r.reason
+
+
 class TestProbeSandbox:
     """探测子进程在剥离环境变量的沙箱内执行。"""
 
