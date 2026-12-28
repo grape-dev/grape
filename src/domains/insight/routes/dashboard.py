@@ -386,13 +386,14 @@ def get_efficiency_flow_board(repo: str = "", weeks: int = 12,
         _group = "all"
 
     try:
+        from src.kernel.session_manager import db, db_lock
         with db_lock:
             return build_board(db.cursor(), repo_keys, repo_label=repo_key_out,
                                weeks=_weeks, age_threshold_days=_threshold,
                                bot_names=_efficiency_bot_usernames(),
                                delivery_group=_group)
     except Exception as e:
-        log.warning(f"Dashboard efficiency board failed: {e}")
+        log.error(f"Dashboard efficiency board failed: {e}", exc_info=True)
         return {
             "repo": repo_key_out, "empty": True, "error": "aggregation_failed",
             "summary": {}, "net_flow": {}, "throughput": {},
