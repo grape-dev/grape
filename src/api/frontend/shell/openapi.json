@@ -1598,6 +1598,164 @@
         "x-token-scope": "user_only"
       }
     },
+    "/api/repos/{owner}/{repo}/issue-backfill": {
+      "post": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Batch sync historical issues",
+        "description": "Issue #7692: enqueue (or reuse) a batch that re-emits issue_opened for open issues not yet in the pipeline. Same repo runs at most one batch at a time; re-running skips already-backfilled issues via idempotency keys.",
+        "operationId": "repos_issue_backfill_start",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      },
+      "get": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Get historical issue backfill result",
+        "description": "Issue #7692: returns a batch (latest when batch_id empty) with per-issue success/failed/skipped status and reason.",
+        "operationId": "repos_issue_backfill_get",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台（同名仓跨平台隔离用，可空）",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台（同名仓跨平台隔离用，可空）"
+          },
+          {
+            "name": "batch_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "批次 ID；空=最近一条",
+              "default": "",
+              "title": "Batch Id"
+            },
+            "description": "批次 ID；空=最近一条"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_only"
+      }
+    },
     "/api/repos/managed": {
       "get": {
         "tags": [
@@ -17124,6 +17282,7 @@
           "plugin-market"
         ],
         "summary": "Validate Plugin",
+        "description": "上架前 manifest 门禁：schema 结构校验；probe=true 时附带免凭据命令探测。\n\n直接复用校验器公开入口 validate_manifest（探测 exec 白名单强制），\n路由层不自行拼装报告/反 import 校验器私有件。",
         "operationId": "plugin_market_validate",
         "requestBody": {
           "content": {
@@ -17175,6 +17334,7 @@
           "plugin-market"
         ],
         "summary": "Validate Plugin Package",
+        "description": "上传门禁：插件包 zip 解包后做 schema + 禁二进制（+ 可选探测）。\n\n同步 def 路由（FastAPI 自动进线程池）：zip 校验/解压/子进程探测均为阻塞\n操作，不占用事件循环；上传流分块读取，累计超限立即 413，不全量缓冲。\nprobe 缺省 False（仅静态校验）；probe=true 需管理员身份。",
         "operationId": "plugin_market_validate_package",
         "requestBody": {
           "content": {
@@ -24512,8 +24672,8 @@
         "tags": [
           "issues"
         ],
-        "summary": "Reactivate a waiting or failed issue (Agent)",
-        "description": "Issue #6905: worker session-only (tk_) Agent recovery for middle waiting states. Moves awaiting_input / pending_review / failed -> processing through the single transition implementation (stage falls back out of pending_review). Idempotent: active/processing return 200 ok:true changed:false reason=already_active. completed/cancelled are terminal and are refused with 409 ok:false reason=terminal_status; delivery-terminal issues (carrier PR merged + issue closed, including failed) are refused with 409 ok:false reason=terminal_delivery_suppressed because the resume is intentionally suppressed; any other unsupported current status returns reason=not_transitionable. Parameter/data failures never report success: missing repo/issue -> 400, unknown issue -> 404, internal error -> 500. Every 409 writes no state or audit, echoes current_status, lists allowed_transitions derived from the transition matrix (the terminal reopen/resume landing processing is included; empty when the resume is suppressed), and carries a reason-specific next_action that never points back at this endpoint. completed/cancelled next_action names reopen/resume as user/maintainer-only, which a session token cannot call. Repo scope of the worker session token (tk_) must match the issue.",
+        "summary": "Reactivate a waiting, failed or cancelled issue (Agent)",
+        "description": "Issue #6905/#7655: worker session-only (tk_) Agent recovery. Moves awaiting_input / pending_review / failed / cancelled -> processing through the single transition implementation, falling back stage out of pending_review/awaiting_input to the owner node and syncing task status. Issue #7655 makes a platform-compensation cancelled requirement reactivatable by this session-level entry: cancelled -> processing without an implicit re-dispatch (idempotent replay of the same a2a_event carries the re-run), so an agent can recover a cancelled issue and then declare awaiting-input. Idempotent: active/processing return 200 ok:true changed:false reason=already_active. completed is terminal and refused with 409 ok:false reason=terminal_status; delivery-terminal issues (carrier PR merged + issue closed, including cancelled/failed) are refused with 409 ok:false reason=terminal_delivery_suppressed because the resume is intentionally suppressed; a cancelled issue closed on VCS without a merged PR (non-delivery terminal) is refused with reason=issue_closed, matching the dispatch gate; any other unsupported current status returns reason=not_transitionable. Parameter/data failures never report success: missing repo/issue -> 400, unknown issue -> 404, internal error -> 500. Every 409 writes no state or audit, echoes current_status, lists allowed_transitions derived from the transition matrix (the terminal reopen/reactivate landing processing is included; empty when the resume is suppressed), and carries a reason-specific next_action that never points back at this endpoint. completed next_action names reopen as user/maintainer-only, which a session token cannot call. Repo scope of the worker session token (tk_) must match the issue.",
         "operationId": "issues_reactivate",
         "parameters": [
           {
@@ -24545,7 +24705,7 @@
             "description": "issue card does not exist"
           },
           "409": {
-            "description": "ok:false; reason=terminal_status|terminal_delivery_suppressed|not_transitionable; current_status echoes the real status; allowed_transitions is derived from the transition matrix, with processing included for the terminal reopen/resume landing (empty for delivery-terminal suppression); no side effects. next_action is reason-specific and never points back at this endpoint: completed->reopen, cancelled->resume (both user/maintainer-only), delivery-terminal->no reactivation needed."
+            "description": "ok:false; reason=terminal_status|terminal_delivery_suppressed|issue_closed|not_transitionable; current_status echoes the real status; allowed_transitions is derived from the transition matrix, with processing included for the terminal reopen/reactivate landing (empty for delivery-terminal/closed-issue suppression); no side effects. next_action is reason-specific and never points back at this endpoint: completed->reopen (user/maintainer-only), cancelled->delivery-terminal/closed-issue->no automatic reactivation needed (reopen the Issue first)."
           },
           "500": {
             "description": "internal transition error; no state written, ok is never true"
@@ -24972,7 +25132,7 @@
           "issues"
         ],
         "summary": "Agent declares issue awaiting-input (待澄清)",
-        "description": "vod/issue agent (or any agent_type in the issue's bound scene nodes, Issue #655) explicitly declares this issue needs user input: atomically moves active/processing/pending_review -> awaiting-input, writes the clarification questions to the task conversation and sends a static Feishu card. Session-only (tk_), repo scope must match the issue. Colocated with issues clarify (user reply) / issues clarifications (history). Idempotent when already awaiting_input: 200 ok:true changed:false reason=already_awaiting_input. Non-transitionable states fail distinguishably with 409 ok:false: reason=terminal_status for completed/cancelled, reason=not_transitionable for other states (e.g. failed). The failing branch echoes current_status, lists allowed_transitions derived from the transition matrix (including the processing landing of the terminal reopen/resume channel), and gives a reason-specific next_action (failed->`grape issues reactivate`, completed->`grape issues reopen`, cancelled->`grape issues resume`) with no side effects (status unchanged, no conversation write, no card). reopen/resume are user/maintainer-only and cannot be called by a session token. Parameter/data failures never report success: missing repo/issue -> 400, unknown issue -> 404, internal error -> 500.",
+        "description": "vod/issue agent (or any agent_type in the issue's bound scene nodes, Issue #655) explicitly declares this issue needs user input: atomically moves active/processing/pending_review -> awaiting-input, writes the clarification questions to the task conversation and sends a static Feishu card. Session-only (tk_), repo scope must match the issue. Colocated with issues clarify (user reply) / issues clarifications (history). Idempotent when already awaiting_input: 200 ok:true changed:false reason=already_awaiting_input. Non-transitionable states fail distinguishably with 409 ok:false: reason=terminal_status for completed/cancelled, reason=not_transitionable for other states (e.g. failed). The failing branch echoes current_status, lists allowed_transitions derived from the transition matrix (including the processing landing of the terminal reopen/reactivate channel), and gives a reason-specific next_action (failed->`grape issues reactivate`, completed->`grape issues reopen`, cancelled->`grape issues reactivate`) with no side effects (status unchanged, no conversation write, no card). reopen is user/maintainer-only; reactivate is callable by the worker session token (tk_), so a cancelled issue can be recovered without human intervention. Parameter/data failures never report success: missing repo/issue -> 400, unknown issue -> 404, internal error -> 500.",
         "operationId": "issues_awaiting-input",
         "parameters": [
           {
@@ -48760,6 +48920,15 @@
             "type": "string",
             "title": "Target Base Sha",
             "default": ""
+          },
+          "allow_cross_issue": {
+            "type": "boolean",
+            "title": "Allow cross-issue merge",
+            "description": "Explicit opt-in for writing to an Issue/PR whose number differs from the current task Issue (parent/child/sibling/collaborating issues). Default false keeps the pre-release consistency guard. When true the guard re-authorizes instead of bypassing: the session token must belong to this repository and the target Issue must exist here (probe failure is fail-closed), and the allowed write is recorded in grape_t_release_guard_cross_issue_audit. Does not change body-anchor semantics for other issues beyond opting out for this request.",
+            "default": false,
+            "examples": [
+              true
+            ]
           }
         },
         "type": "object",
@@ -53753,6 +53922,7 @@
       "/api/repos/{owner}/{repo_name}/host-user",
       "/api/repos/{owner}/{repo_name}/rehost",
       "/api/repos/{owner}/{repo}/host-failure",
+      "/api/repos/{owner}/{repo}/issue-backfill",
       "/api/repos/{owner}/{repo}/issue-closed-autoclose",
       "/api/repos/{owner}/{repo}/sre-merge-exempt",
       "/api/repos/{owner}/{repo}/vcs-role",
@@ -54007,7 +54177,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 558,
+  "x-endpoint-count": 559,
   "x-groups": [
     "a2a",
     "agents",
@@ -54054,6 +54224,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "a2364ac097",
-  "x-generated-at": "2026-12-28T02:47:58.536105+00:00"
+  "x-source-commit": "64323da2d0",
+  "x-generated-at": "2026-12-28T07:37:56.406685+00:00"
 }
