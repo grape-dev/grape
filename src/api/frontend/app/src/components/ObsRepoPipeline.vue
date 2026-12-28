@@ -200,6 +200,12 @@ import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 
 const G = window.G
 const props = defineProps({ repo: { type: String, default: '' } })
+const POLL_MAX_COUNT = 40
+const POLL_INTERVAL_MS = 3000
+const GARBAGE_RATE_ALERT = 0.05
+const GARBAGE_RATE_WARN = 0.03
+const SUCCESS_RATE_GOOD = 0.85
+const SUCCESS_RATE_WARN = 0.70
 
 function t(key, vars) {
   const v = G.I18N.t('observability.rp.' + key, vars)
@@ -226,12 +232,12 @@ function clearPoll() {
 }
 
 function schedulePoll(seq) {
-  if (pollCount >= 40) return
+  if (pollCount >= POLL_MAX_COUNT) return
   pollCount += 1
   pollTimer = setTimeout(() => {
     if (seq !== loadSeq) return
     fetchData(false, true)
-  }, 3000)
+  }, POLL_INTERVAL_MS)
 }
 
 function fetchData(force, keepPoll) {
@@ -319,15 +325,15 @@ function pct(v) {
 
 function garbageClass(v) {
   if (v === null || v === undefined || !isFinite(v)) return 'rp-gray'
-  if (v >= 0.05) return 'rp-red'
-  if (v >= 0.03) return 'rp-orange'
+  if (v >= GARBAGE_RATE_ALERT) return 'rp-red'
+  if (v >= GARBAGE_RATE_WARN) return 'rp-orange'
   return 'rp-gray'
 }
 
 function successClass(v) {
   if (v === null || v === undefined || !isFinite(v)) return 'rp-gray'
-  if (v >= 0.85) return 'rp-green'
-  if (v >= 0.70) return 'rp-orange'
+  if (v >= SUCCESS_RATE_GOOD) return 'rp-green'
+  if (v >= SUCCESS_RATE_WARN) return 'rp-orange'
   return 'rp-red'
 }
 

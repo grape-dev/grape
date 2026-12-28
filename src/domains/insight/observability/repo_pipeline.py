@@ -5,6 +5,7 @@ import json
 import os
 import re
 import threading
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -59,6 +60,64 @@ def _vcs_max_pages() -> int:
 
 def _vcs_timeout() -> int:
     return _env_int("OBS_REPO_PIPELINE_VCS_TIMEOUT", 30, 5, 120)
+
+
+def _event_page_size() -> int:
+    return _env_int("OBS_REPO_PIPELINE_EVENT_PAGE_SIZE", 5000, 100, 50000)
+
+
+def _event_max_rows() -> int:
+    return _env_int("OBS_REPO_PIPELINE_EVENT_MAX_ROWS", 200000, 1000, 2000000)
+
+
+def _vcs_error_max_len() -> int:
+    return _env_int("OBS_REPO_PIPELINE_VCS_ERROR_MAX_LEN", 500, 100, 5000)
+
+
+def _batch_pr_threshold() -> int:
+    return _env_int("OBS_REPO_PIPELINE_BATCH_PR_THRESHOLD", 10, 1, 1000)
+
+
+def _refresh_lock_ttl() -> int:
+    return _env_int("OBS_REPO_PIPELINE_REFRESH_LOCK_TTL", 600, 60, 3600)
+
+
+@dataclass
+class _Window:
+    start: datetime
+    end: datetime
+    now: datetime
+
+
+@dataclass
+class _IssueTablesInputs:
+    platform_map: Dict[int, Dict[str, Any]]
+    handoff_map: Dict[str, Set[int]]
+    vcs_issues: List[Dict[str, Any]]
+    vcs_prs: List[Dict[str, Any]]
+    window: _Window
+
+
+@dataclass
+class _IssuePoolInputs:
+    platform_map: Dict[int, Dict[str, Any]]
+    vcs_issue_map: Dict[int, Dict[str, Any]]
+    prs_by_issue: Dict[int, List[Dict[str, Any]]]
+    batch_keys: Set[Any]
+    window: _Window
+
+
+@dataclass
+class _SnapshotRow:
+    repo_key: str
+    payload: Dict[str, Any]
+    snapshot_at: str
+    last_success_at: str
+    last_access_at: str
+    vcs_ok: int
+    vcs_error: str
+    vcs_failed_at: str
+    updated_at: str
 
 
 def _now() -> datetime:
@@ -215,7 +274,7 @@ def _parse_vcs_issues(items: List[Any]) -> List[Dict[str, Any]]:
 def _parse_vcs_prs(items: List[Any]) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     seen: Set[int] = set()
-    for idx, it in enumerate(items or []):
+    for it in items or []:
         if not isinstance(it, dict):
             continue
         num = _issue_num(it.get("number") or it.get("iid") or it.get("id"))
@@ -229,7 +288,7 @@ def _parse_vcs_prs(items: List[Any]) -> List[Dict[str, Any]]:
                                          ("closed" if state_raw in ("closed", "close") else state_raw))
         out.append({
             "number": num,
-            "key": num if num else f"idx:{idx}",
+            "key": num,
             "state": state,
             "merged": merged,
             "open": state == "open",
@@ -326,8 +385,8 @@ def _query_today_events(repo_key: str, event_type: str, start: datetime,
         base_params.extend(statuses)
     keys = ("seq", "issue_id", "event_type", "agent_type", "status",
             "scene_id", "pr_number", "payload", "created_at")
-    page_size = 5000
-    max_rows = 200000
+    page_size = _event_page_size()
+    max_rows = _event_max_rows()
     out: List[Dict[str, Any]] = []
     last_seq = 0
     while len(out) < max_rows:
@@ -449,7 +508,7 @@ def _batch_pr_keys(prs: List[Dict[str, Any]]) -> Set[Any]:
         buckets.setdefault((day, str(p.get("base_ref") or "")), []).append(p.get("key"))
     batch: Set[Any] = set()
     for keys in buckets.values():
-        if len(keys) >= 10:
+        if len(keys) >= _batch_pr_threshold():
             batch.update(keys)
     return batch
 
@@ -467,40 +526,38 @@ class _IssueFlags:
         self.garbage: Set[int] = set()
 
 
-def _issue_flags_for_pool(pool_nums: Set[int], platform_map: Dict[int, Dict[str, Any]],
-                          vcs_issue_map: Dict[int, Dict[str, Any]],
-                          prs_by_issue: Dict[int, List[Dict[str, Any]]],
-                          batch_keys: Set[Any], start: datetime, end: datetime,
-                          now: datetime, flags: _IssueFlags,
-                          record_pr: bool, record_monthly: bool) -> None:
+def _issue_flags_for_pool(pool_nums: Set[int], ctx: _IssuePoolInputs,
+                          flags: _IssueFlags, record_pr: bool,
+                          record_monthly: bool) -> None:
+    window = ctx.window
     for num in pool_nums:
-        vi = vcs_issue_map.get(num)
+        vi = ctx.vcs_issue_map.get(num)
         if not vi:
             continue
-        created = vi.get("created_at") or (platform_map.get(num) or {}).get("created_at")
+        created = vi.get("created_at") or (ctx.platform_map.get(num) or {}).get("created_at")
         if vi.get("state") == "open":
             flags.open.add(num)
             if created is not None:
-                age = now - created.astimezone(timezone.utc)
+                age = window.now - created.astimezone(timezone.utc)
                 if age >= timedelta(days=2):
                     flags.ge2.add(num)
                 if age >= timedelta(days=7):
                     flags.ge7.add(num)
         closed_at = vi.get("closed_at")
-        if vi.get("state") == "closed" and _in_window(closed_at, start, end):
+        if vi.get("state") == "closed" and _in_window(closed_at, window.start, window.end):
             flags.today_closed.add(num)
         if record_pr:
-            linked = prs_by_issue.get(num) or []
+            linked = ctx.prs_by_issue.get(num) or []
             if any(p.get("open") for p in linked):
                 flags.in_flight.add(num)
         if record_monthly and created is not None:
             cdt = created.astimezone(timezone.utc)
-            if now - timedelta(days=30) <= cdt <= now + timedelta(days=1):
+            if window.now - timedelta(days=30) <= cdt <= window.now + timedelta(days=1):
                 flags.cohort.add(num)
-                linked = prs_by_issue.get(num) or []
+                linked = ctx.prs_by_issue.get(num) or []
                 merged_any = any(p.get("merged") for p in linked)
                 effective = [p for p in linked
-                             if not (p.get("closed_unmerged") and p.get("key") in batch_keys)]
+                             if not (p.get("closed_unmerged") and p.get("key") in ctx.batch_keys)]
                 if merged_any and vi.get("state") == "closed":
                     flags.monthly_closed.add(num)
                 elif effective and all(p.get("closed_unmerged") for p in effective):
@@ -525,16 +582,21 @@ def _flags_to_metrics(flags: _IssueFlags) -> Dict[str, Any]:
 
 
 def _issue_tables(scenes: List[Dict[str, Any]], kind: str,
-                  platform_map: Dict[int, Dict[str, Any]],
-                  handoff_map: Dict[str, Set[int]],
-                  vcs_issues: List[Dict[str, Any]], vcs_prs: List[Dict[str, Any]],
-                  start: datetime, end: datetime, now: datetime) -> Dict[str, Any]:
-    vcs_issue_map = {i["number"]: i for i in vcs_issues}
+                  inputs: _IssueTablesInputs) -> Dict[str, Any]:
+    window = inputs.window
+    vcs_issue_map = {i["number"]: i for i in inputs.vcs_issues}
     prs_by_issue: Dict[int, List[Dict[str, Any]]] = {}
-    for p in vcs_prs:
+    for p in inputs.vcs_prs:
         for num in p.get("linked_issues") or ():
             prs_by_issue.setdefault(num, []).append(p)
-    batch_keys = _batch_pr_keys(vcs_prs)
+    batch_keys = _batch_pr_keys(inputs.vcs_prs)
+    pool_inputs = _IssuePoolInputs(
+        platform_map=inputs.platform_map,
+        vcs_issue_map=vcs_issue_map,
+        prs_by_issue=prs_by_issue,
+        batch_keys=batch_keys,
+        window=window,
+    )
     record_pr = kind == "delivery"
     record_monthly = kind == "delivery"
     total_flags = _IssueFlags()
@@ -542,17 +604,16 @@ def _issue_tables(scenes: List[Dict[str, Any]], kind: str,
     empty_rows: List[Dict[str, Any]] = []
     for s in scenes:
         sid = str(s.get("id") or "")
-        pool_nums = {n for n, info in platform_map.items()
+        pool_nums = {n for n, info in inputs.platform_map.items()
                      if str(info.get("scene_id") or "") == sid}
         today_assigned: Set[int] = set()
         for n in pool_nums:
-            if _in_window((platform_map.get(n) or {}).get("created_at"), start, end):
+            if _in_window((inputs.platform_map.get(n) or {}).get("created_at"), window.start, window.end):
                 today_assigned.add(n)
-        today_assigned |= set(handoff_map.get(sid) or set())
+        today_assigned |= set(inputs.handoff_map.get(sid) or set())
         total_flags.today_assigned |= today_assigned
         flags = _IssueFlags()
-        _issue_flags_for_pool(pool_nums, platform_map, vcs_issue_map, prs_by_issue,
-                              batch_keys, start, end, now, flags,
+        _issue_flags_for_pool(pool_nums, pool_inputs, flags,
                               record_pr=record_pr, record_monthly=record_monthly)
         total_flags.open |= flags.open
         total_flags.ge2 |= flags.ge2
@@ -587,12 +648,117 @@ def _empty_table() -> Dict[str, Any]:
     return {"rows": [], "total": None}
 
 
-def refresh_repo(repo_key: str) -> Dict[str, Any]:
+def _previous_vcs_fields(old_row: Optional[Dict[str, Any]]) -> Tuple[int, str, str]:
+    if not old_row:
+        return 1, "", ""
+    v = old_row.get("vcs_ok")
+    return (int(v) if v is not None else 1,
+            str(old_row.get("vcs_error") or ""),
+            str(old_row.get("vcs_failed_at") or ""))
+
+
+def _fallback_tables(old_row: Optional[Dict[str, Any]], review_done: bool,
+                     review_table: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], str, str]:
+    prev_payload = _payload_from_row(old_row)
+    prev_tables = prev_payload.get("tables") if isinstance(prev_payload, dict) else None
+    prev_success = str((old_row or {}).get("last_success_at") or
+                       (old_row or {}).get("snapshot_at") or "")
+    if isinstance(prev_tables, dict) and prev_success:
+        delivery = prev_tables.get("delivery") or _empty_table()
+        non_delivery = prev_tables.get("non_delivery") or _empty_table()
+        review = review_table if review_done else (prev_tables.get("review") or review_table)
+        return (delivery, non_delivery, review,
+                str((old_row or {}).get("snapshot_at") or prev_success), prev_success)
+    review = review_table if review_done else _unavailable_table()
+    return _unavailable_table(), _unavailable_table(), review, "", ""
+
+
+def _classify_scenes(scenes: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    delivery: List[Dict[str, Any]] = []
+    non_delivery: List[Dict[str, Any]] = []
+    review: List[Dict[str, Any]] = []
+    for s in scenes:
+        k = classify_scene(s)
+        if k == "delivery":
+            delivery.append(s)
+        elif k == "non_delivery":
+            non_delivery.append(s)
+        elif k == "review":
+            review.append(s)
+    return delivery, non_delivery, review
+
+
+def _build_payload(repo_key: str, snapshot_at: str, last_success_at: str,
+                   vcs_ok: int, vcs_error: str, vcs_failed_at: str,
+                   delivery_table: Dict[str, Any], non_delivery_table: Dict[str, Any],
+                   review_table: Dict[str, Any], now: datetime) -> Dict[str, Any]:
+    return {
+        "repo_key": repo_key,
+        "snapshot_at": snapshot_at,
+        "last_success_at": last_success_at,
+        "vcs_ok": vcs_ok,
+        "vcs_error": vcs_error,
+        "vcs_failed_at": vcs_failed_at,
+        "tables": {"delivery": delivery_table,
+                   "non_delivery": non_delivery_table,
+                   "review": review_table},
+        "generated_at": _iso(now),
+    }
+
+
+def _load_scenes(repo_key: str) -> Tuple[Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]], str]:
     from src.domains.mgmt.public import get_scenes
 
-    now = _now()
-    start, end = _day_window(now)
-    old_row = _get_row(repo_key)
+    try:
+        scenes = get_scenes(repo_key=repo_key) or []
+        return _classify_scenes(scenes), ""
+    except Exception as e:
+        log.warning(f"repo_pipeline scenes failed repo={repo_key}: {e}")
+        return ([], [], []), str(e) or "scenes failed"
+
+
+def _load_review_table(repo_key: str, review_scenes: List[Dict[str, Any]],
+                       window: _Window) -> Tuple[Dict[str, Any], str]:
+    try:
+        return _review_table(repo_key, review_scenes, window.start, window.end), ""
+    except Exception as e:
+        log.warning(f"repo_pipeline review table failed repo={repo_key}: {e}")
+        return _unavailable_table(), str(e) or "review table failed"
+
+
+def _load_vcs_tables(repo_key: str) -> Tuple[Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]], str]:
+    try:
+        return _fetch_vcs(repo_key), ""
+    except Exception as e:
+        log.warning(f"repo_pipeline vcs fetch failed repo={repo_key}: {e}")
+        return None, str(e)[:_vcs_error_max_len()] or "vcs fetch failed"
+
+
+def _load_issue_tables(repo_key: str, delivery_scenes: List[Dict[str, Any]],
+                       non_delivery_scenes: List[Dict[str, Any]],
+                       vcs_pair: Optional[Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
+                       window: _Window) -> Tuple[Optional[Tuple[Dict[str, Any], Dict[str, Any]]], str]:
+    try:
+        vcs_issues, vcs_prs = vcs_pair or ([], [])
+        platform_map = _platform_issue_map(repo_key)
+        handoff_map = _handoff_map(repo_key, window.start, window.end)
+        inputs = _IssueTablesInputs(
+            platform_map=platform_map,
+            handoff_map=handoff_map,
+            vcs_issues=vcs_issues,
+            vcs_prs=vcs_prs,
+            window=window,
+        )
+        return (_issue_tables(delivery_scenes, "delivery", inputs),
+                _issue_tables(non_delivery_scenes, "non_delivery", inputs)), ""
+    except Exception as e:
+        log.warning(f"repo_pipeline aggregate failed repo={repo_key}: {e}")
+        return None, str(e) or "aggregate failed"
+
+
+def _collect_refresh_data(repo_key: str, window: _Window,
+                          old_row: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    now = window.now
     vcs_ok = 1
     vcs_error = ""
     vcs_failed_at = ""
@@ -602,69 +768,65 @@ def refresh_repo(repo_key: str) -> Dict[str, Any]:
     review_done = False
     snapshot_at = _iso(now)
     last_success_at = _iso(now)
-    try:
-        scenes = get_scenes(repo_key=repo_key) or []
-        delivery_scenes: List[Dict[str, Any]] = []
-        non_delivery_scenes: List[Dict[str, Any]] = []
-        review_scenes: List[Dict[str, Any]] = []
-        for s in scenes:
-            k = classify_scene(s)
-            if k == "delivery":
-                delivery_scenes.append(s)
-            elif k == "non_delivery":
-                non_delivery_scenes.append(s)
-            elif k == "review":
-                review_scenes.append(s)
-        review_table = _review_table(repo_key, review_scenes, start, end)
-        review_done = True
-        if delivery_scenes or non_delivery_scenes:
-            vcs_issues, vcs_prs = _fetch_vcs(repo_key)
-            platform_map = _platform_issue_map(repo_key)
-            handoff_map = _handoff_map(repo_key, start, end)
-            delivery_table = _issue_tables(delivery_scenes, "delivery", platform_map,
-                                           handoff_map, vcs_issues, vcs_prs,
-                                           start, end, now)
-            non_delivery_table = _issue_tables(non_delivery_scenes, "non_delivery",
-                                               platform_map, handoff_map,
-                                               vcs_issues, vcs_prs, start, end, now)
-    except Exception as e:
-        vcs_ok = 0
-        vcs_error = str(e)[:500]
-        vcs_failed_at = _iso(now)
-        prev_payload = _payload_from_row(old_row)
-        prev_tables = prev_payload.get("tables") if isinstance(prev_payload, dict) else None
-        prev_success = str((old_row or {}).get("last_success_at") or
-                           (old_row or {}).get("snapshot_at") or "")
-        if isinstance(prev_tables, dict) and prev_success:
-            delivery_table = prev_tables.get("delivery") or _empty_table()
-            non_delivery_table = prev_tables.get("non_delivery") or _empty_table()
-            if not review_done:
-                review_table = prev_tables.get("review") or review_table
-            snapshot_at = str((old_row or {}).get("snapshot_at") or prev_success)
-            last_success_at = prev_success
+    (delivery_scenes, non_delivery_scenes, review_scenes), err = _load_scenes(repo_key)
+    non_vcs_failed = bool(err)
+    if not non_vcs_failed:
+        review_table, err = _load_review_table(repo_key, review_scenes, window)
+        review_done = not err
+        non_vcs_failed = bool(err)
+    vcs_failed = False
+    if not non_vcs_failed and (delivery_scenes or non_delivery_scenes):
+        vcs_pair, err = _load_vcs_tables(repo_key)
+        if err:
+            vcs_ok = 0
+            vcs_error = err
+            vcs_failed_at = _iso(now)
+            vcs_failed = True
         else:
-            delivery_table = _unavailable_table()
-            non_delivery_table = _unavailable_table()
-            if not review_done:
-                review_table = _unavailable_table()
-            snapshot_at = ""
-            last_success_at = ""
-    tables = {"delivery": delivery_table,
-              "non_delivery": non_delivery_table,
-              "review": review_table}
-    payload = {
-        "repo_key": repo_key,
+            tables_pair, err = _load_issue_tables(
+                repo_key, delivery_scenes, non_delivery_scenes, vcs_pair, window)
+            if err:
+                non_vcs_failed = True
+            else:
+                delivery_table, non_delivery_table = tables_pair or (_empty_table(), _empty_table())
+    if non_vcs_failed or vcs_failed:
+        if non_vcs_failed:
+            vcs_ok, vcs_error, vcs_failed_at = _previous_vcs_fields(old_row)
+        (delivery_table, non_delivery_table, review_table,
+         snapshot_at, last_success_at) = _fallback_tables(old_row, review_done, review_table)
+    return {
         "snapshot_at": snapshot_at,
         "last_success_at": last_success_at,
         "vcs_ok": vcs_ok,
         "vcs_error": vcs_error,
         "vcs_failed_at": vcs_failed_at,
-        "tables": tables,
-        "generated_at": _iso(now),
+        "delivery_table": delivery_table,
+        "non_delivery_table": non_delivery_table,
+        "review_table": review_table,
     }
-    last_access = str((old_row or {}).get("last_access_at") or "")
-    _upsert_row(repo_key, payload, snapshot_at, last_success_at, last_access,
-                vcs_ok, vcs_error, vcs_failed_at, _iso(now))
+
+
+def refresh_repo(repo_key: str) -> Dict[str, Any]:
+    now = _now()
+    start, end = _day_window(now)
+    window = _Window(start=start, end=end, now=now)
+    old_row = _get_row(repo_key)
+    data = _collect_refresh_data(repo_key, window, old_row)
+    payload = _build_payload(repo_key, data["snapshot_at"], data["last_success_at"],
+                             data["vcs_ok"], data["vcs_error"], data["vcs_failed_at"],
+                             data["delivery_table"], data["non_delivery_table"],
+                             data["review_table"], now)
+    _upsert_row(_SnapshotRow(
+        repo_key=repo_key,
+        payload=payload,
+        snapshot_at=data["snapshot_at"],
+        last_success_at=data["last_success_at"],
+        last_access_at=str((old_row or {}).get("last_access_at") or ""),
+        vcs_ok=data["vcs_ok"],
+        vcs_error=data["vcs_error"],
+        vcs_failed_at=data["vcs_failed_at"],
+        updated_at=_iso(now),
+    ))
     return payload
 
 
@@ -712,16 +874,14 @@ def _get_row(repo_key: str) -> Optional[Dict[str, Any]]:
             row = c.fetchone()
         return _row_dict(row) if row else None
     except Exception as e:
-        log.debug(f"repo_pipeline read row failed repo={repo_key}: {e}")
+        log.warning(f"repo_pipeline read row failed repo={repo_key}: {e}")
         return None
 
 
-def _upsert_row(repo_key: str, payload: Dict[str, Any], snapshot_at: str,
-                last_success_at: str, last_access_at: str, vcs_ok: int,
-                vcs_error: str, vcs_failed_at: str, updated_at: str) -> None:
+def _upsert_row(row: _SnapshotRow) -> None:
     from src.kernel.db_registry import cursor_for
 
-    snapshot_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    snapshot_json = json.dumps(row.payload, ensure_ascii=False, separators=(",", ":"))
     with cursor_for("insight", write=True) as c:
         c.execute(
             f"INSERT INTO {TABLE} (repo_key, snapshot_json, snapshot_at, last_success_at, "
@@ -733,8 +893,9 @@ def _upsert_row(repo_key: str, payload: Dict[str, Any], snapshot_at: str,
             "vcs_ok=excluded.vcs_ok, vcs_error=excluded.vcs_error, "
             "vcs_failed_at=excluded.vcs_failed_at, schema_version=excluded.schema_version, "
             "updated_at=excluded.updated_at",
-            (repo_key, snapshot_json, snapshot_at, last_success_at, last_access_at,
-             int(vcs_ok), vcs_error, vcs_failed_at, SCHEMA_VERSION, updated_at))
+            (row.repo_key, snapshot_json, row.snapshot_at, row.last_success_at,
+             row.last_access_at, int(row.vcs_ok), row.vcs_error, row.vcs_failed_at,
+             SCHEMA_VERSION, row.updated_at))
 
 
 def _touch_access(repo_key: str, now_iso: str) -> None:
@@ -745,14 +906,14 @@ def _touch_access(repo_key: str, now_iso: str) -> None:
             c.execute(f"UPDATE {TABLE} SET last_access_at=? WHERE repo_key=?",
                       (now_iso, repo_key))
     except Exception as e:
-        log.debug(f"repo_pipeline touch access failed repo={repo_key}: {e}")
+        log.warning(f"repo_pipeline touch access failed repo={repo_key}: {e}")
 
 
 async def refresh_with_lock(repo_key: str) -> bool:
     from src.domains.runtime import public as rt_public
 
     async with rt_public.distributed_lock(f"obs_repo_pipeline_refresh:{repo_key}",
-                                          ttl=600) as acquired:
+                                          ttl=_refresh_lock_ttl()) as acquired:
         if not acquired:
             return False
         await asyncio.to_thread(refresh_repo, repo_key)
@@ -791,37 +952,32 @@ def is_refreshing(repo_key: str) -> bool:
         return repo_key in _REFRESHING
 
 
-def response_for_repo(repo_key: str, force: bool = False) -> Dict[str, Any]:
-    now = _now()
-    now_iso = _iso(now)
-    row = _get_row(repo_key)
-    triggered = False
-    if not row:
-        triggered = trigger_refresh(repo_key)
-        return {
-            "repo_key": repo_key,
-            "snapshot_at": "",
-            "last_success_at": "",
-            "stale": True,
-            "vcs_ok": 0,
-            "vcs_error": "",
-            "vcs_failed_at": "",
-            "refreshing": triggered or is_refreshing(repo_key),
-            "unavailable": True,
-            "tables": {"delivery": _unavailable_table(),
-                       "non_delivery": _unavailable_table(),
-                       "review": _unavailable_table()},
-        }
-    payload = _payload_from_row(row)
-    raw_tables = payload.get("tables")
-    tables: Dict[str, Any] = raw_tables if isinstance(raw_tables, dict) else {}
+def _due_for_refresh(row: Dict[str, Any], now: datetime) -> bool:
     last_attempt = _parse_dt(row.get("updated_at") or row.get("snapshot_at"))
-    due = True
-    if last_attempt is not None:
-        due = (now - last_attempt.astimezone(timezone.utc)).total_seconds() >= access_trigger_sec()
-    if due or force:
-        triggered = trigger_refresh(repo_key)
-    _touch_access(repo_key, now_iso)
+    if last_attempt is None:
+        return True
+    return (now - last_attempt.astimezone(timezone.utc)).total_seconds() >= access_trigger_sec()
+
+
+def _empty_response(repo_key: str, triggered: bool) -> Dict[str, Any]:
+    return {
+        "repo_key": repo_key,
+        "snapshot_at": "",
+        "last_success_at": "",
+        "stale": True,
+        "vcs_ok": 0,
+        "vcs_error": "",
+        "vcs_failed_at": "",
+        "refreshing": triggered or is_refreshing(repo_key),
+        "unavailable": True,
+        "tables": {"delivery": _unavailable_table(),
+                   "non_delivery": _unavailable_table(),
+                   "review": _unavailable_table()},
+    }
+
+
+def _build_response(repo_key: str, row: Dict[str, Any], payload: Dict[str, Any],
+                    tables: Dict[str, Any], triggered: bool) -> Dict[str, Any]:
     vcs_ok = int(row.get("vcs_ok") if row.get("vcs_ok") is not None else 1)
     snapshot_at = str(row.get("snapshot_at") or payload.get("snapshot_at") or "")
     last_success = str(row.get("last_success_at") or payload.get("last_success_at") or "")
@@ -848,6 +1004,23 @@ def response_for_repo(repo_key: str, force: bool = False) -> Dict[str, Any]:
             "review": review_table,
         },
     }
+
+
+def response_for_repo(repo_key: str, force: bool = False) -> Dict[str, Any]:
+    now = _now()
+    now_iso = _iso(now)
+    row = _get_row(repo_key)
+    triggered = False
+    if not row:
+        triggered = trigger_refresh(repo_key)
+        return _empty_response(repo_key, triggered)
+    payload = _payload_from_row(row)
+    raw_tables = payload.get("tables")
+    tables: Dict[str, Any] = raw_tables if isinstance(raw_tables, dict) else {}
+    if force or _due_for_refresh(row, now):
+        triggered = trigger_refresh(repo_key)
+    _touch_access(repo_key, now_iso)
+    return _build_response(repo_key, row, payload, tables, triggered)
 
 
 def _active_rows() -> List[Dict[str, Any]]:
