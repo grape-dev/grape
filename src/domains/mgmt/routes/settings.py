@@ -26,7 +26,7 @@ from pydantic import BaseModel
 from src.kernel.host_identity import engine_host
 from src.domains.mgmt.user import db as user_db
 
-from src.api.deps import (get_user_or_none, require_admin as _require_admin,
+from src.api.deps import (get_user_or_none, require_admin as _deps_require_admin,
                           require_no_session_token, require_org_member,
                           require_org_member_or_admin,
                           require_org_member_or_platform_admin,
@@ -60,7 +60,7 @@ def require_admin(
     authorization: str = Header(None),
     _contract_visibility: dict | None = Depends(get_user_or_none),
 ) -> dict:
-    return _require_admin(request=request, authorization=authorization)
+    return _deps_require_admin(request=request, authorization=authorization)
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
