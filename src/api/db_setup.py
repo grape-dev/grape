@@ -12840,15 +12840,3 @@ register_migration(
     fn=_fn_resolve_ghost_firing_events_issue4890,
     post_check=_postcheck_resolve_ghost_firing_events_issue4890,
 )
-
-from src.domains.mgmt.schema_ddl import (  # noqa: E402
-    _GRAPE_CONTEXT_TARGET_DDL,
-    _GRAPE_CONTEXT_UNIT_DDL,
-    _GRAPE_CONTEXT_WEBHOOK_DDL,
-)
-_NEW_TABLES.extend([
-    ("grape_t_grape_context_target", _GRAPE_CONTEXT_TARGET_DDL),
-    ("grape_t_grape_context_unit", _GRAPE_CONTEXT_UNIT_DDL),
-    ("grape_t_grape_context_webhook", _GRAPE_CONTEXT_WEBHOOK_DDL),
-])
-
