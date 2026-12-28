@@ -381,6 +381,15 @@ body[style*="padding-top: 44px"] { --wb-banner: 44px; }
   stroke-linejoin: round;
 }
 .wb-discover { position: relative; }
+.wb-discover:has(.wb-discover-panel:not([hidden]))::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 100%;
+  z-index: 1001;
+  width: 8px;
+  height: 100vh;
+}
 .wb-discover-panel {
   position: absolute;
   z-index: 1002;
