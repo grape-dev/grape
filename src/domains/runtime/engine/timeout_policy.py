@@ -123,9 +123,11 @@ def qa_action_tier(task: Optional[Dict[str, Any]] = None,
 TIMEOUT_SNAPSHOT_KEYS = (
     "last_effective_progress_at", "completed_nodes",
     "renewal_count", "renewal_cap", "renewed_task_timeout",
+    "elapsed_sec",
 )
 TIMEOUT_SNAPSHOT_NUMERIC_KEYS = (
     "renewal_count", "renewal_cap", "renewed_task_timeout",
+    "elapsed_sec",
 )
 
 
@@ -693,6 +695,9 @@ def build_timeout_failure_message(task: Optional[Dict[str, Any]],
     if attempts > 1:
         msg += f" (attempts: {attempts}, retries: {retries})"
     msg += (f" (timeout attribution{timeout_attribution(task, base_task_timeout=task_timeout, cfg=cfg, env=env, timeout_snapshot=timeout_snapshot)})")
+    _elapsed = (timeout_snapshot or {}).get("elapsed_sec")
+    if _elapsed is not None:
+        msg += f", elapsed={_elapsed}s"
     if phase:
         msg += f", phase={phase}"
     if timeout_reason:

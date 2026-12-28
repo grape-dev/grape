@@ -87,6 +87,28 @@
   "toast": {
     "select_repo_first": "Please select a repository first"
   },
+  "role": {
+    "aligner": {
+      "name": "VOD Agent",
+      "desc": "Collect requirements, guide clarification, and converge them into clear goals"
+    },
+    "planner": {
+      "name": "Issue Agent",
+      "desc": "Design implementation plans and break down tasks"
+    },
+    "generator": {
+      "name": "Coding Agent",
+      "desc": "Write code, edit files, run builds and tests"
+    },
+    "validator": {
+      "name": "QA Agent",
+      "desc": "Review code and deliverables, verify acceptance criteria"
+    },
+    "releaser": {
+      "name": "SRE Agent",
+      "desc": "Build and deploy, manage releases, roll back, and troubleshoot"
+    }
+  },
   "type": {
     "vod": {
       "name": "VOD Agent",

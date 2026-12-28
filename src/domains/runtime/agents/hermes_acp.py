@@ -22,6 +22,10 @@ from typing import Generator
 import shlex
 import select as _select_mod
 from typing import Generator, Protocol, Callable
+from src.domains.runtime.engine.child_process_ownership import (
+    spawn_popen,
+    release_popen,
+)
 from src.kernel.config import log
 from src.domains.runtime.engine.session_guard import format_session_error as _format_session_error
 from src.domains.runtime.engine.transient_retry import (
@@ -30,6 +34,8 @@ from src.domains.runtime.engine.transient_retry import (
     is_gateway_disconnect as _is_gateway_disconnect,
 )
 from src.domains.runtime.vcs.redact import redact_text as _redact_text
+
+from .sandbox import env_policy
 
 _bwrap_fail_notified = False
 
@@ -213,7 +219,9 @@ class HermesACPBackend:
                 _note_bwrap_fail_once(
                     f"{label}hermes ACP bwrap wrap failed, running unsandboxed: {_bw_e}")
 
-        proc = subprocess.Popen(
+        proc_env = env_policy.build_agent_env(proc_env)
+
+        proc = spawn_popen(
             _acp_cmd,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             cwd=cwd, env=proc_env, bufsize=0, **_popen_kwargs
@@ -705,6 +713,7 @@ class HermesACPBackend:
                 pass
             if proc.poll() is None:
                 _safe_terminate(proc, f"{label}hermes ACP")
+            release_popen(proc)
             _res.dispose(kill_procs=False, keep_overlays=True)
             try:
                 if _locked:
@@ -2038,4 +2047,3 @@ def _run_acp_session(
         })
     finally:
         client.close()
-

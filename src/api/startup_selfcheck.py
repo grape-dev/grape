@@ -25,6 +25,18 @@ def install_checks(app) -> dict:
     }
 
 
+def git_proxy_readiness_check(checks: dict, status: str) -> str:
+    from src.api.d109_startup import git_proxy_configured
+
+    if git_proxy_configured():
+        checks["git_proxy_configured"] = "ok"
+        return status
+    checks["git_proxy_configured"] = "missing: GRAPE_GIT_PROXY_BASE"
+    if status == "ok":
+        return "degraded"
+    return status
+
+
 def readiness_install_fields(app, checks: dict, status: str) -> tuple[str, dict]:
     info = install_checks(app)
     checks["observability_install"] = info["observability_install"]

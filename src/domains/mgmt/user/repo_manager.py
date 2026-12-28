@@ -485,17 +485,23 @@ def _req(method: str, url: str, token: str = "", body: dict | None = None,
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    from src.kernel.ca_bundle import verify_option
     try:
         if method == "GET":
-            resp = _requests.get(url, headers=headers, timeout=upstream_timeout_seconds())
+            resp = _requests.get(url, headers=headers, timeout=upstream_timeout_seconds(),
+                                 verify=verify_option())
         elif method == "POST":
-            resp = _requests.post(url, json=body, headers=headers, timeout=upstream_timeout_seconds())
+            resp = _requests.post(url, json=body, headers=headers,
+                                  timeout=upstream_timeout_seconds(), verify=verify_option())
         elif method == "DELETE":
-            resp = _requests.delete(url, headers=headers, timeout=upstream_timeout_seconds())
+            resp = _requests.delete(url, headers=headers,
+                                    timeout=upstream_timeout_seconds(), verify=verify_option())
         elif method == "PUT":
-            resp = _requests.put(url, json=body, headers=headers, timeout=upstream_timeout_seconds())
+            resp = _requests.put(url, json=body, headers=headers,
+                                 timeout=upstream_timeout_seconds(), verify=verify_option())
         elif method == "PATCH":
-            resp = _requests.patch(url, json=body, headers=headers, timeout=upstream_timeout_seconds())
+            resp = _requests.patch(url, json=body, headers=headers,
+                                   timeout=upstream_timeout_seconds(), verify=verify_option())
         else:
             raise ValueError(f"Unsupported method: {method}")
         if resp.status_code >= 400:

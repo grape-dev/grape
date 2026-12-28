@@ -1,4 +1,5 @@
 from src.kernel.config import log
+from src.kernel.agent_roles import ENTRY_ROLE, role_to_legacy
 from src.domains.runtime.vcs.event_types import (
     ALL_ISSUE_EVENTS, ALL_PR_EVENTS,
     ISSUE_OPENED, ISSUE_CLOSED, ISSUE_REOPENED, ISSUE_ASSIGNED,
@@ -30,7 +31,7 @@ NON_ISSUE_EVENT_ROUTE = {
 
 def get_domain_agent(event_type: str) -> str:
     if event_type == ISSUE_OPENED:
-        return "vod"
+        return role_to_legacy(ENTRY_ROLE)
     if event_type in NON_ROUTABLE_EVENTS:
         return ""
     if event_type in ISSUE_EVENT_TYPES:
@@ -45,7 +46,7 @@ def get_agent_skill_map() -> dict[str, str]:
     for evt in ISSUE_EVENT_TYPES - {ISSUE_OPENED}:
         if evt not in NON_ROUTABLE_EVENTS:
             result[evt] = "issue"
-    result[ISSUE_OPENED] = "vod"
+    result[ISSUE_OPENED] = role_to_legacy(ENTRY_ROLE)
     for evt in PR_EVENT_TYPES:
         if evt not in NON_ROUTABLE_EVENTS:
             result[evt] = PR_DEFAULT_AGENT

@@ -179,7 +179,13 @@ def _pick_platform_token(user: dict) -> tuple[str, str]:
             _tok = ""
         if _tok:
             return _p, _tok
-    return "", ""
+    # 身份行/PAT 绑定行缺失时回落到既有自动选平台入口（登录来源 → 默认优先序）。
+    try:
+        from src.domains.mgmt.routes.repos import get_user_provider_and_token
+        return get_user_provider_and_token(_uname, _login, _uid)
+    except Exception as _e:  # noqa: BLE001 - 目录/凭据读取失败按无可用平台返回
+        log.warning(f"pick_platform_token fallback failed: {type(_e).__name__}: {_e}")
+        return "", ""
 
 @router.post("/create", operation_id="project_template_create", summary="Create project from template", description="One-shot create: create repo -> write template code -> auto-host -> apply dev scene.")
 @audited
@@ -227,7 +233,7 @@ async def create_from_template(body: CreateTemplateRequest,
             f"(template={body.template_id}, provider={provider}): {_src_unavail}")
         raise HTTPException(status_code=400, detail={
             "code": 400, "error_code": "TEMPLATE_SOURCE_UNAVAILABLE",
-            "message": f"{_src_unavail}"})
+            "message": f"平台/模板门禁：{_src_unavail}"})
     from src.api.oauth_token import with_oauth_token, sanitize_upstream_error
     repo_created = False
     owner_login = ""

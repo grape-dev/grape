@@ -1,4 +1,5 @@
 
+import re
 from dataclasses import dataclass, field
 
 from src.kernel.config import log
@@ -7,10 +8,13 @@ from src.kernel.repo_key import (
     A2A_TARGET_NOT_MANAGED,
     outbound_repo_key_error,
 )
+from src.kernel.repo_path import RepoPathError, validate_repo_path
 
 __all__ = [
+    "InvalidRepositoryError",
     "ResolutionError",
     "RepoKeyResolution",
+    "normalize_a2a_repository",
     "resolve_a2a_repo_key",
     "resolve_a2a_repo_scope",
     "resolve_a2a_target",
@@ -19,6 +23,36 @@ __all__ = [
     "IssueRepoScope",
     "IssueRepoLookupError",
 ]
+
+A2A_REPOSITORY_FORMAT_MESSAGE = (
+    "repository must be at least 'owner/repo' format (nested namespace allowed)"
+)
+_PROVIDER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+class InvalidRepositoryError(ValueError):
+    """A2A repository value is missing, malformed, or contains an illegal path segment."""
+
+
+def normalize_a2a_repository(value) -> str:
+    if not isinstance(value, str):
+        raise InvalidRepositoryError(A2A_REPOSITORY_FORMAT_MESSAGE)
+    raw = value.strip()
+    if not raw:
+        raise InvalidRepositoryError(A2A_REPOSITORY_FORMAT_MESSAGE)
+    provider = ""
+    path = raw
+    if ":" in raw:
+        provider, _, path = raw.partition(":")
+        if not _PROVIDER_ID_PATTERN.fullmatch(provider):
+            raise InvalidRepositoryError(A2A_REPOSITORY_FORMAT_MESSAGE)
+    if ":" in path or path.startswith("/") or path.endswith("/"):
+        raise InvalidRepositoryError(A2A_REPOSITORY_FORMAT_MESSAGE)
+    try:
+        normalized_path = validate_repo_path(path)
+    except RepoPathError:
+        raise InvalidRepositoryError(A2A_REPOSITORY_FORMAT_MESSAGE) from None
+    return f"{provider}:{normalized_path}" if provider else normalized_path
 
 RESOLUTION_SOURCE_EXPLICIT = "explicit"
 RESOLUTION_SOURCE_MANAGED = "managed_repos"

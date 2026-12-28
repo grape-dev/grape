@@ -1,5 +1,6 @@
 from src.kernel.audit.decorators import audited
 import json
+import os as _os_devbox
 import secrets
 import threading
 import time
@@ -8,6 +9,10 @@ from dataclasses import dataclass, field
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
+
+# 纯 env：未设=None（禁用上限）；与 settings.py 同源 GRAPE_MAX_SANDBOXES_CAP
+_devbox_sb_cap_raw = _os_devbox.environ.get("GRAPE_MAX_SANDBOXES_CAP")
+_DEVBOX_MAX_SANDBOXES_CAP = int(_devbox_sb_cap_raw) if _devbox_sb_cap_raw else None  # None=禁用上限
 
 from src.api.deps import TOKEN_TYPE_ADMIN, require_jwt_only, require_org_member_or_admin
 from src.kernel.config import log
@@ -842,7 +847,7 @@ class CredentialService:
             _ms = int(spec.get("max_sandboxes", 10))
         except (TypeError, ValueError):
             _ms = 10
-        if _ms < 1 or _ms > 20:
+        if _ms < 1 or (_DEVBOX_MAX_SANDBOXES_CAP and _ms > _DEVBOX_MAX_SANDBOXES_CAP):
             _ms = 10
         try:
             cred = create_runtime_credential(

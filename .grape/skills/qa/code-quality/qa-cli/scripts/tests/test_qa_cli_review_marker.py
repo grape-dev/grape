@@ -1,3 +1,21 @@
+"""Unit tests for qa-cli review-marker / report contract (Issue #13365).
+
+被验对象：`skills/qa/code-quality/qa-cli/` 下的 runbook / analysis / SKILL / troubleshooting 文档口径。
+本测试只做文档不变式校验 + 把 Step A2 的可执行片段抽出来复跑（零第三方依赖、零运行时副作用）。
+
+覆盖口径：
+  1. 复核标记读写对称，主判据 = 报告 `review_head_sha`，本地标记降级为可选缓存。
+  2. Step A2 三分支收束（首审 / 复评 / 无新变更）：`review_decision` 唯一出口，报告与标记同权参与等值判定。
+  3. 写缓存失败记 `marker=unwritable`，禁止静默退化为全量首审。
+  4. 报告模板含六态节点执行表（未执行/执行中/已完成/失败/跳过/阻断），且模板与自检同源。
+  5. 发布前重读 head/base，收尾后回读 status/merged。
+  6. 409 一致性断言按正文首句主语判定，禁按频次判定。
+  7. F-2 读通道：裸数组 / 信封 / items 三态归一，取「最近一条」报告（不依赖列表排序）。
+  8. 纯 PR 事件（`ISSUE_NUMBER` 为空）不得把 Issue 回退通道当成读失败。
+  9. A2A 非 2xx / 超时记「失败」+ `retry={n}`，不得记「跳过」。
+
+Run: python3 -m unittest discover -s skills/qa/code-quality/qa-cli/scripts/tests
+"""
 
 import re
 import subprocess
@@ -33,10 +51,12 @@ class ReviewMarkerContract(unittest.TestCase):
         self.assertIn("review_decision=first", text)
         self.assertIn("review_decision=recheck", text)
         self.assertIn("review_decision=unchanged", text)
+        # 三分支必须由同一处脚本产出（文本与脚本不得各持一套结论）
         self.assertIn('print("first")', text)
         self.assertIn('print("recheck")', text)
 
     def test_cache_variable_is_not_shell_special(self):
+        # `$_QADIR` 缺首字母，照抄为非法赋值
         text = read(ANALYSIS)
         self.assertNotIn("$_QADIR=", text)
         self.assertIn('_QADIR="', text)
@@ -55,6 +75,7 @@ class ReportTemplateContract(unittest.TestCase):
         self.assertIn("只列", text)
 
     def test_template_has_node_execution_section(self):
+        # 模板本体必须有该节，否则「照模板产出必然过不了自检」（Spec 验收项 4）
         block = self._template_block()
         self.assertIn("### 节点执行表", block)
         self.assertIn("| 节点 | 状态 | 说明 |", block)
@@ -82,6 +103,7 @@ class ReportTemplateContract(unittest.TestCase):
 
 
 class ReportReadChannelContract(unittest.TestCase):
+    """F-2: pulls comments list 出参两态（信封 / 裸数组）都必须可解析，且失败不得静默首审。"""
 
     def _parse_script(self):
         text = read(ANALYSIS)
@@ -118,6 +140,7 @@ class ReportReadChannelContract(unittest.TestCase):
         self.assertEqual(r.stdout.strip(), "2f397ce6")
 
     def test_newest_report_wins_on_desc_order(self):
+        # pulls comments list 默认 --order=desc：首位=最新。取「最近一条」报告，不得取列表末位（最旧）。
         payload = (
             '[{"body":"review_head_sha=bbbbbbb","created_at":"2026-12-10T02:00:00+08:00"},'
             '{"body":"review_head_sha=aaaaaaa","created_at":"2026-12-09T02:00:00+08:00"}]'
@@ -127,6 +150,7 @@ class ReportReadChannelContract(unittest.TestCase):
         self.assertEqual(r.stdout.strip(), "bbbbbbb", "列表末位是最旧报告，不得当基准")
 
     def test_newest_report_wins_on_asc_order(self):
+        # 通道若给 asc（旧→新）也必须命中最新，判定不依赖列表排序
         payload = (
             '[{"body":"review_head_sha=aaaaaaa","created_at":"2026-12-09T02:00:00+08:00"},'
             '{"body":"review_head_sha=bbbbbbb","created_at":"2026-12-10T02:00:00+08:00"}]'
@@ -157,15 +181,18 @@ class ReportReadChannelContract(unittest.TestCase):
         self.assertIn("_fetch_comments", text)
 
     def test_retry_backoff_gradient(self):
+        # 与全仓只读重试口径一致：1s → 2s → 4s
         text = read(ANALYSIS)
         self.assertIn("for d in 1 2 4; do", text)
         self.assertNotIn("for i in 1 2 3; do", text)
 
     def test_executable_blocks_are_jq_free(self):
+        # base #13399 已把 qa-runbook-analysis.md 的可执行块改为 python3，本改动不得回退
         self.assertNotIn("| jq", read(ANALYSIS))
 
 
 class PurePrEventContract(unittest.TestCase):
+    """纯 PR 事件（无关联单）：Issue 回退通道不得把「号为空」判成读失败。"""
 
     def test_issue_fallback_has_empty_guard(self):
         text = read(ANALYSIS)
@@ -173,12 +200,14 @@ class PurePrEventContract(unittest.TestCase):
         self.assertIn("issue_channel=skipped", text)
 
     def test_issue_fallback_guard_before_command(self):
+        # 空值围栏必须出现在 issues 回退取数之前，否则 `--number ""` 直接 400 → 误判 unreadable
         text = read(ANALYSIS)
         guard = text.index('[ -n "${ISSUE_NUMBER:-}" ]')
         call = text.index('_fetch_comments issues "$ISSUE_NUMBER"')
         self.assertLess(guard, call)
 
     def test_issue_fallback_not_fatal(self):
+        # 空号分支只打日志、不 exit 1（与 report=unreadable 的 fatal 分支区分）
         text = read(ANALYSIS)
         seg = text[text.index('[ -n "${ISSUE_NUMBER:-}" ]'):]
         seg = seg[: seg.index('[ "$_REPORT_UNREADABLE" -eq 0 ] ||')]

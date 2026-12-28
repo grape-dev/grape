@@ -51,7 +51,7 @@
     "iac_desc": "Infrastructure as Code template"
   },
   "card": {
-    "enter_project": "Enter Project",
+    "enter_project": "Enter Workbench",
     "join_and_host": "Join & Host",
     "status_hosted": "Hosted",
     "status_joined": "Joined",

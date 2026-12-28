@@ -489,6 +489,19 @@ def _relay_exporter(relay: dict):
         return OTLPSpanExporter(**relay)
 
 
+def _capability_disabled_reason(exc: BaseException) -> str:
+    name = getattr(exc, "name", None)
+    if name:
+        return str(name)
+    try:
+        m = re.search(r"No module named '([^']+)'", str(exc))
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return type(exc).__name__
+
+
 def init_otel(service_name: str):
     global _inited_service, _inited_provider
     try:
@@ -528,11 +541,18 @@ def init_otel(service_name: str):
 
         _inited_service = service_name
         _inited_provider = provider
+        try:
+            from src.kernel.config import log
+            log.info(f"OTel init ok (service={service_name}, capability=otel state=enabled)")
+        except Exception:
+            pass
         return provider
     except Exception as e:
         try:
             from src.kernel.config import log
-            log.warning(f"OTel init failed (service={service_name}, tracing disabled): {e}")
+            log.warning(
+                f"OTel init failed (service={service_name}, capability=otel "
+                f"state=disabled disabled_reason={_capability_disabled_reason(e)}): {e}")
         except Exception:
             pass
         return None

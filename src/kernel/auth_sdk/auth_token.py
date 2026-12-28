@@ -127,7 +127,8 @@ SESSION_TOKEN_FAILURE_HINTS = {
     ),
     SNAPSHOT_EXPIRED: (
         "Invalid or expired session token; the shell environment snapshot is stale, "
-        "re-read GRAPE_SESSION_TOKEN from the agent runtime process environment and retry"
+        "re-fetch the platform-delivered task env (GET /api/runtime/tasks/{id}/env, "
+        "sync_task_session_token) for a fresh GRAPE_SESSION_TOKEN and retry"
     ),
     MISSING_TOKEN: (
         "Missing session token; GRAPE_SESSION_TOKEN was not injected by the dispatcher, "
@@ -243,7 +244,8 @@ def purge_expired_session_tokens() -> int:
 
 SESSION_TOKEN_RECOVERY_HINT = (
     "Invalid or expired session token; if the shell environment snapshot is stale, "
-    "re-read GRAPE_SESSION_TOKEN from the agent runtime process environment and retry"
+    "re-fetch the platform-delivered task env (GET /api/runtime/tasks/{id}/env, "
+    "sync_task_session_token) for a fresh GRAPE_SESSION_TOKEN and retry"
 )
 
 

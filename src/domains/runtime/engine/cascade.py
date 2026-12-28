@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import threading
 from typing import Any, Dict, Optional, Tuple
 
 TRIGGER_UPDATE_TASK_STATUS = "update_task_status"
@@ -17,6 +18,9 @@ CASCADE_REASONS = (REASON_SYNTHESIZED, REASON_BACKFILLED)
 CASCADE_NOTICE = "系统补偿，原始回报丢失"
 
 CASCADE_CAUSE_NOTICE = "系统补偿"
+
+_CANCELLED = "cancelled"
+_CANCELLED_ERROR_TYPE = "CancelledByUser"
 
 MAX_ORIGINAL_ERROR_CHARS = 320
 
@@ -193,6 +197,8 @@ def build_cascade_result(*, task_status: str, prev_event_status: str,
     _st = (task_status or "").strip()
     _err = (original_error or "").strip()
     _reason = (original_reason or "").strip()
+    if not _reason and _st == _CANCELLED:
+        _reason = _CANCELLED
     _head = CASCADE_CAUSE_NOTICE if (_err or _reason) else CASCADE_NOTICE
     _parts = [
         _head,
@@ -202,7 +208,7 @@ def build_cascade_result(*, task_status: str, prev_event_status: str,
     ]
     if _err:
         _parts.append(f"原始错误={_err}")
-    elif not _reason:
+    elif not (_reason or _st == _CANCELLED):
         _parts.append("原始错误=缺失")
     if _reason and _reason != _err:
         _parts.append(f"{UNCONVERGED_REASON_MARKER}{_reason}")
@@ -275,15 +281,20 @@ def is_lock_aborted_compensation(*, result_text: str = "",
 
 
 def is_sourceless_compensation(*, result_text: str = "", cascade_reason: str = "",
-                               failure_info: Any = None) -> bool:
+                               failure_info: Any = None, task_status: str = "") -> bool:
     if (cascade_reason or "").strip() != REASON_SYNTHESIZED:
         return False
     if is_lock_aborted_compensation(result_text=result_text, failure_info=failure_info):
+        return False
+    if (task_status or "").strip() == _CANCELLED:
         return False
     _info = failure_info if isinstance(failure_info, dict) else {}
     if _info:
         if (_info.get("error_code") == ERROR_CODE_CASCADE_CONVERGE
                 or _info.get("phase") == FAILURE_PHASE_CASCADE_CONVERGE):
+            return False
+        if (str(_info.get("phase") or "").strip() == _CANCELLED
+                or str(_info.get("error_type") or "").strip() == _CANCELLED_ERROR_TYPE):
             return False
         if _info.get("original_report_missing") is True:
             return True
@@ -394,3 +405,39 @@ def fetch_display_meta(cursor, seqs, result_by_seq: Optional[Dict[Any, str]] = N
 def record_compensation(*, agent_type: str, scene_id: str, triggered_by: str,
                         task_status: str) -> None:
     return None
+
+
+_detailed_terminal_lock = threading.Lock()
+_detailed_terminal_tasks: Dict[str, int] = {}
+
+
+def detailed_terminal_begin(task_id: str) -> bool:
+    """登记「该 task 的详写终态正在本进程提交中」。
+
+    返回是否登记成功（空 task_id 恒 False，调用方据此跳过配对的 end）。
+    """
+    if not task_id:
+        return False
+    with _detailed_terminal_lock:
+        _detailed_terminal_tasks[task_id] = _detailed_terminal_tasks.get(task_id, 0) + 1
+    return True
+
+
+def detailed_terminal_end(task_id: str) -> None:
+    """撤销登记（与 begin 严格配对；嵌套时计数递减，减到 0 才清除）。"""
+    if not task_id:
+        return
+    with _detailed_terminal_lock:
+        _n = _detailed_terminal_tasks.get(task_id, 0) - 1
+        if _n > 0:
+            _detailed_terminal_tasks[task_id] = _n
+        else:
+            _detailed_terminal_tasks.pop(task_id, None)
+
+
+def is_detailed_terminal_in_progress(task_id: str) -> bool:
+    """该 task 的详写终态是否正在本进程提交中（无标记/空 task_id 恒 False）。"""
+    if not task_id:
+        return False
+    with _detailed_terminal_lock:
+        return _detailed_terminal_tasks.get(task_id, 0) > 0

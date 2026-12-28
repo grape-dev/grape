@@ -51,7 +51,7 @@ unset PYTHONPATH
 # 启动前剥离，后续子进程不再继承。
 unset PYTHONHOME
 # .venv/bin 前置：agent shell 里的 `grape` 命中安装期生成的净化包装入口（#4479）。
-export PATH="$WORKER_DIR/.venv/bin:$HOME/.local/bin:$HOME/.local/npm-global/bin:$HOME/.local/share/pnpm:$PATH"
+export PATH="$WORKER_DIR/.venv/bin:$HOME/.local/bin:$HOME/.local/npm-global/bin:$HOME/.local/share/pnpm:${GRAPE_GO_BIN_DIR:-/usr/local/go/bin}:$PATH"
 # runtime.env 位置三口径（写侧事实键 → 脚本位置派生 → 共享家目录）：
 # ① GRAPE_WORKER_CONFIG_DIR：安装器注入的专有事实键（安装/自动升级路径；
 #   不复用仓内已有别语义消费者的 GRAPE_CONFIG_DIR）。
@@ -69,6 +69,9 @@ if [ -f "$ENV_FILE" ]; then
   set -a; . "$ENV_FILE"; set +a
 fi
 unset JWT_SECRET
+if [ -d "${PWSH_HOME:-/opt/pwsh}" ]; then
+  export PATH="$PATH:${PWSH_HOME:-/opt/pwsh}"
+fi
 # 单机混合部署可在 runtime.env 设置 OTLP_RELAY_TARGET，由 set -a 导出。
 # Issue #5370：每次启动自愈 codearts 安装器 wrapper（codearts 重装/镜像重建会覆盖）。
 # 与 install-worker.sh / systemd ExecStartPre 复用同一函数，单一实现：
@@ -82,5 +85,17 @@ if [ -f "$_CODEARTS_PROVISION" ]; then
     echo "[start-worker] warning: codearts KERNEL_DATA_DIR provisioning failed (worker still starts)"
 else
   echo "[start-worker] warning: codearts_cli_data_provision.sh missing, skip KERNEL_DATA_DIR provisioning"
+fi
+_GO_PROBE="$SCRIPT_DIR/go_toolchain_probe.py"
+[ -f "$_GO_PROBE" ] || _GO_PROBE="$WORKER_DIR/scripts/go_toolchain_probe.py"
+if [ -f "$_GO_PROBE" ]; then
+  _GO_PROBE_DIR="${DEVOPS_WORKSPACE_DIR:-$HOME/grape-workspaces}"
+  "$PYTHON" "$_GO_PROBE" --dir "$_GO_PROBE_DIR" 2>&1 | sed 's/^/[start-worker] /' || true
+fi
+_PWSH_PROBE="$SCRIPT_DIR/pwsh_toolchain_probe.sh"
+[ -f "$_PWSH_PROBE" ] || _PWSH_PROBE="$WORKER_DIR/scripts/pwsh_toolchain_probe.sh"
+if [ -f "$_PWSH_PROBE" ]; then
+  . "$_PWSH_PROBE"
+  pwsh_toolchain_probe
 fi
 exec "$PYTHON" -m src.domains.runtime.engine.agent

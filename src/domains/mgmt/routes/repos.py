@@ -7,6 +7,7 @@ import time
 from fastapi import APIRouter, Body, HTTPException, Depends, Request, Query
 from pydantic import BaseModel, ConfigDict, Field
 from src.kernel.config import log, WORKSPACE_DIR
+from src.kernel.db_lock_metrics import LockAcquireTimeout
 from src.domains.mgmt.user import db as user_db
 from src.domains.mgmt.user.repo_manager import (
     fetch_repos_with_role, setup_webhook, find_existing_webhook, create_repo,
@@ -24,7 +25,8 @@ from src.kernel.auth_sdk.auth_token import is_takeover_session
 
 from src.domains.mgmt.git_credential_grant import GIT_CREDENTIAL_TTL as _CREDENTIAL_TTL
 from src.domains.mgmt.auth.audit import log_audit
-from src.domains.mgmt.user.repo_ownership import (  
+from src.kernel import probe_stale_observability as _probe_stale_obs
+from src.domains.mgmt.user.repo_ownership import (
     _HOST_PERMISSION_CODES,
     _VCS_DENY,
     _VCS_PASS,
@@ -53,7 +55,8 @@ from src.kernel.credential_errors import (
     workflow_scope_required_detail as _workflow_scope_required_detail,
 )
 from src.api.auth_caps import is_worker_or_api_key, is_worker_session, has_capability, CRITERIA_REPO_WRITE
-from src.kernel.subgroup_routing import add_subgroup_routes  
+from src.kernel.subgroup_routing import add_subgroup_routes
+from src.kernel.markdown_truncate import DEFAULT_SUMMARY_CHARS, truncate_markdown
 
 router = APIRouter(prefix="/api/repos", tags=["repos"])
 
@@ -101,6 +104,22 @@ _MEMBER_REFRESH_WAIT_GRACE = 5.0
 
 
 REPO_PROBE_INTERVAL = int(os.environ.get("REPO_PROBE_INTERVAL", "300") or 0)
+
+PROBE_STALE_BATCH_DEFAULT = 2
+PROBE_STALE_BATCH_MAX = 20
+
+
+def _resolve_probe_stale_batch(raw=None) -> int:
+    if raw is None:
+        raw = os.environ.get("PROBE_STALE_BATCH")
+    try:
+        value = int(raw) if raw not in (None, "") else PROBE_STALE_BATCH_DEFAULT
+    except (TypeError, ValueError):
+        value = PROBE_STALE_BATCH_DEFAULT
+    return max(1, min(PROBE_STALE_BATCH_MAX, value))
+
+
+PROBE_STALE_BATCH = _resolve_probe_stale_batch()
 
 
 
@@ -861,6 +880,65 @@ def _probe_repo_token(username: str, user_id, provider: str) -> str:
         return ""
 
 
+def _probe_stale_signals(stale_hits):
+    signals = []
+    from src.kernel.token_resolver import TokenResolver
+    from src.domains.mgmt.vcs import create_provider
+    for repo_key, provider, owner, repo_name in stale_hits:
+        bot_token = ""
+        try:
+            bot_token = TokenResolver(create_provider(provider)).read_stored_token(repo_key)
+        except Exception as e:
+            log.warning(
+                f"probe: bot token read failed repo={repo_key} provider={provider}: "
+                f"{type(e).__name__}: {e}")
+            bot_token = ""
+        bot_token_404 = False
+        if bot_token:
+            try:
+                import urllib.error
+                with _platform_api_get(provider, bot_token,
+                                       _platform_api_root(provider, owner, repo_name)) as resp:
+                    status = getattr(resp, "status", 200)
+                log.info(
+                    f"probe: vcs api repo={repo_key} provider={provider} "
+                    f"status={status} outcome=ok")
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    bot_token_404 = True
+                    log.info(
+                        f"probe: vcs api repo={repo_key} provider={provider} "
+                        f"status=404 outcome=not_found")
+                else:
+                    log.warning(
+                        f"probe: vcs api repo={repo_key} provider={provider} "
+                        f"status={e.code} outcome=http_error")
+            except Exception as e:
+                log.warning(
+                    f"probe: vcs api repo={repo_key} provider={provider} "
+                    f"status=error outcome=error error={type(e).__name__}")
+        signals.append({
+            "repo_key": repo_key,
+            "user_token_404": True,
+            "bot_token_404": bot_token_404,
+        })
+    return signals
+
+
+def _emit_stale_fuse(user_id, stale_repos):
+    stale_count = len(stale_repos)
+    payload = {
+        "stale_count": stale_count,
+        "batch": PROBE_STALE_BATCH,
+        "pending": stale_count,
+        "repos": stale_repos,
+    }
+    from src.domains.insight.observability.events import Event, bus
+    bus.publish(Event(type="probe_stale_fuse", payload=payload))
+    _probe_stale_obs.observe_fuse(stale_count)
+    log_audit("probe_stale_fuse", user_id=user_id, detail=dict(payload))
+
+
 def _probe_stale_repos(user_id):
     import concurrent.futures, urllib.request, urllib.error, json as _json
     
@@ -869,6 +947,7 @@ def _probe_stale_repos(user_id):
 
     all_repos = user_db.get_managed_repos(user_id)
     if not all_repos:
+        _probe_stale_obs.set_pending(0)
         return
 
     
@@ -916,6 +995,7 @@ def _probe_stale_repos(user_id):
                 
                 log.warning(f"probe: {repo_key} unreachable (404, unverifiable) — "
                             f"keep managed row, owner action required")
+                return repo_key, provider, owner, repo_name
         except Exception:
             pass  
 
@@ -5948,6 +6028,70 @@ def remove_managed_repo(body: RepoAction, user: dict = Depends(require_no_sessio
     return {"message": "已移除仓库，并已清空全部相关数据"}
 
 
+def _split_md_sections(text: str) -> list[tuple[str, str]]:
+    sections: list[tuple[str, str]] = []
+    cur_title = ""
+    cur_lines: list[str] = []
+    for line in (text or "").splitlines():
+        if line.startswith("## "):
+            if cur_title:
+                sections.append((cur_title, "\n".join(cur_lines)))
+            cur_title = line[3:].strip()
+            cur_lines = [line]
+        elif cur_title:
+            cur_lines.append(line)
+    if cur_title:
+        sections.append((cur_title, "\n".join(cur_lines)))
+    return sections
+
+
+_SECTION_QUERY_CAP_DEFAULT = 8000
+_SECTION_TRUNC_MARKER = "\n...(已截断，完整内容用不带 section 参数的全量读取获取)"
+
+
+def _section_query_cap() -> int:
+    """project-info section 查询截断上限（默认 8000 字符）。
+
+    来源=五源登记：<undecided: 缺 project-info 响应体大小与 section 截断需求测量>；待决策占位，非最终策略值，env PROJECT_INFO_SECTION_QUERY_CAP 可覆盖。
+    """
+    try:
+        return int(os.environ.get("PROJECT_INFO_SECTION_QUERY_CAP", str(_SECTION_QUERY_CAP_DEFAULT)))
+    except (TypeError, ValueError):
+        log.warning(
+            f"repos: invalid PROJECT_INFO_SECTION_QUERY_CAP "
+            f"{os.environ.get('PROJECT_INFO_SECTION_QUERY_CAP')!r}, "
+            f"falling back to default {_SECTION_QUERY_CAP_DEFAULT}")
+        return _SECTION_QUERY_CAP_DEFAULT
+
+
+def _filter_project_info_section(files: dict, section: str) -> dict:
+    key = (section or "").strip().lower()
+    if not key:
+        return dict(files or {})
+    remaining = max(0, _section_query_cap())
+    out: dict = {}
+    for name, content in (files or {}).items():
+        if not name.endswith(".md") or not isinstance(content, str):
+            continue
+        matched = [body for title, body in _split_md_sections(content)
+                   if title.strip().lower() == key or key in title.strip().lower()]
+        if not matched:
+            continue
+        joined = "\n\n".join(matched)
+        if remaining <= 0:
+            break
+        if len(joined) > remaining:
+            if remaining >= len(_SECTION_TRUNC_MARKER):
+                out[name] = joined[:remaining - len(_SECTION_TRUNC_MARKER)] + _SECTION_TRUNC_MARKER
+            else:
+                out[name] = joined[:remaining]
+            remaining = 0
+            break
+        out[name] = joined
+        remaining -= len(joined)
+    return out
+
+
 class ProjectInfoFileEntry(BaseModel):
     path: str
     bytes: int
@@ -5981,10 +6125,18 @@ class ProjectInfoResponse(BaseModel):
     files: dict[str, str] = Field(default_factory=dict)
     files_index: list[ProjectInfoFileEntry] = Field(default_factory=list)
     meta: ProjectInfoMeta = Field(default_factory=ProjectInfoMeta)
+    full: bool = True
+    summary: bool = False
+    truncated: bool = False
+    summary_chars: int | None = None
 
 
-@router.get("/{owner}/{repo}/project-info", operation_id="repos_project_info", summary="Get project knowledge", response_model=ProjectInfoResponse, response_model_exclude_none=True, description="Reads the authoritative project-knowledge baseline for a repository. `files` is a path->content dictionary (map<string,string>, authoritative); `files_index` is the ordered list projection of the same data (path/bytes/available/reason_code) for list-style consumers. `meta` carries commit/branches/updated/degraded; when degraded=true it also carries `degraded_reason` (code/detail/stage) and `fallback` (source + executable command with `<owner>/<repo>/<branch>` placeholders, e.g. `grape git-repo tree --owner <owner> --repo <repo> --ref <branch> --depth single`) so callers get a machine-readable reason and a fallback way to fetch data. `meta.sections_available` flags section content availability (do not string-match the literal N/A). Dual: user (JWT/API key) and session token (tk_, repo scope must match).")
-def get_repo_project_info(owner: str, repo: str, user: dict = Depends(get_current_user_or_api_key)):
+@router.get("/{owner}/{repo}/project-info", operation_id="repos_project_info", summary="Get project knowledge", response_model=ProjectInfoResponse, response_model_exclude_none=True, description="Reads the authoritative project-knowledge baseline for a repository. `files` is a path->content dictionary (map<string,string>, authoritative); `files_index` is the ordered list projection of the same data (path/bytes/available/reason_code) for list-style consumers. Optional `section` query param returns only matching `## ` sections of markdown baseline files (case-insensitive exact-or-substring title match, concatenated across matches, total section content capped by PROJECT_INFO_SECTION_QUERY_CAP with truncation marker counted in the cap; default returns everything for backward compatibility). `meta` carries commit/branches/updated/degraded; when degraded=true it also carries `degraded_reason` (code/detail/stage) and `fallback` (source + executable command with `<owner>/<repo>/<branch>` placeholders, e.g. `grape git-repo tree --owner <owner> --repo <repo> --ref <branch> --depth single`) so callers get a machine-readable reason and a fallback way to fetch data. `meta.sections_available` flags section content availability (do not string-match the literal N/A). Dual: user (JWT/API key) and session token (tk_, repo scope must match).")
+def get_repo_project_info(owner: str, repo: str,
+                          section: str = Query("", description="可选章节名，仅返回匹配的 `## ` 章节；缺省返回全量（向后兼容）"),
+                          full: bool = Query(True, description="缺省返回全文（向后兼容）；false 返回结构边界截断摘要"),
+                          summary_chars: int = Query(DEFAULT_SUMMARY_CHARS, description="摘要路径字符上限（默认 8000，<=0 不截断）"),
+                          user: dict = Depends(get_current_user_or_api_key)):
     from src.kernel.repo_key import split_owner_repo, to_repo_key
     from src.domains.runtime.public import (
         build_project_info_files_index,
@@ -6012,8 +6164,26 @@ def get_repo_project_info(owner: str, repo: str, user: dict = Depends(get_curren
     ensure_repo_hosted(owner, repo)
     files, meta = load_project_info(repo_key)
     files, meta = normalize_project_info_response(files, meta)
+    if (section or "").strip():
+        files = _filter_project_info_section(files, section)
+    truncated = False
+    if not full:
+        summary_files = {}
+        for name, content in files.items():
+            if name.endswith(".md") and isinstance(content, str):
+                summarized = truncate_markdown(
+                    content, summary_chars,
+                    "\n...(已截断，完整内容用 full=true 获取)")
+                if summarized != content:
+                    truncated = True
+                summary_files[name] = summarized
+            else:
+                summary_files[name] = content
+        files = summary_files
     files_index = build_project_info_files_index(files, meta)
-    return {"repo_key": repo_key, "files": files, "files_index": files_index, "meta": meta}
+    return {"repo_key": repo_key, "files": files, "files_index": files_index, "meta": meta,
+            "full": bool(full), "summary": not full, "truncated": truncated,
+            "summary_chars": None if full else summary_chars}
 
 
 class SceneRecommendConfigBody(BaseModel):
@@ -6345,6 +6515,20 @@ def _issue_implementation_repo_key(user: dict) -> str:
 
 
 def _session_scene_linked_repo_keys(user: dict, carried: str = "") -> dict:
+    """会话的换券授权集合：``{repo_key: 来源}``（Issue #4393/#6471/#6853）。
+
+    链路：session_key → agent_tasks(issue_id, repo_key) → issue 绑定场景 →
+    devops_pipeline_scene.linked_repos（独立列优先，advanced_options 回退）+ 场景
+    声明的目标实现仓（``target_repo`` / role=target 的 linked_repos，Issue #6101）
+    + Issue 上下文声明的目标内容仓（A2A carried_context / Issue 正文，Issue #6853）。
+    值是该成员进入集合的来源，随签发日志与 403 诊断下发，供审计追溯。
+
+    容错口径：解析失败的放宽面仅限任务行的 Issue 归属仓——无会话/无任务行返回空集合
+    （换券按原「仅本仓」作用域拒绝）；有任务行即纳入其 ``repo_key``，``scene_id`` 缺失
+    或场景仓库读取异常时仍保留该归属仓，绝不因场景解析失败而丢弃它。takeover 会话 key
+    带 `takeover:` 前缀，先剥离再查任务。``scene_id`` 缺失时不解析场景/上下文目标仓
+    （无场景即无其来源），避免认证热路径为无关会话同步读 Issue 正文。
+    """
     try:
         session_key = str(user.get("session_key") or "").strip()
         if session_key.startswith("takeover:"):
@@ -6361,16 +6545,16 @@ def _session_scene_linked_repo_keys(user: dict, carried: str = "") -> dict:
             return {}
         from src.kernel.repo_key import to_repo_key
         members: dict[str, str] = {}
-        
-        
+        # Issue #6471：任务行的 repo_key 是 Issue 实际归属仓（跨仓实现时会话仓 ≠ 归属仓）。
+        # 归属仓必须可换券，否则 agent 只能在会话仓开工、目标仓仅 patch 降级。
         _task_repo = str(row[1] or "").strip()
         if _task_repo:
             members.setdefault(to_repo_key(_task_repo), "task_repo")
         from src.api.session_store import resolve_scene_id
         scene_id = resolve_scene_id(repo_key, issue_id)
-        
-        
-        
+        # 无场景即无场景关联仓、也无场景内 Issue 目标仓的来源，且换券是认证热路径：
+        # 直接返回任务归属仓，避免对无关会话做同步正文网络读（目标仓解析只在场景内
+        # 未显式声明时才回退正文）。读取失败另有短 TTL 负缓存，热路径不重复付费。
         if not scene_id:
             return members
         from src.domains.mgmt import public as _mgmt_public
@@ -6392,10 +6576,10 @@ def _session_scene_linked_repo_keys(user: dict, carried: str = "") -> dict:
                 rk = str(rk).strip()
                 if rk:
                     members.setdefault(to_repo_key(rk), "scene_linked_repos")
-        
-        
-        
-        
+        # Issue #6471/#6853：场景目标仓与 Issue 声明目标仓也在换券授权面内。跨仓任务
+        # （target_repo ≠ 会话仓）需要目标仓换券才能 clone/push，否则恒 403「仓库作用域
+        # 不匹配」、只能只读。目标仓与 linked 一样受限：仅按本仓凭据写。carried_context
+        # 优先于正文声明，故随目标仓解析一并传入。
         _carried = str(carried or "").strip() or _issue_implementation_repo_key(user)
         _target = _rt_public.resolve_target_repo_any(
             repo_key, issue_id, scene_id,
@@ -6561,9 +6745,9 @@ def _repo_platform_token(owner: str, repo: str, user: dict, provider: str = "git
     from src.kernel.scene_policy import Scene as _Scene, decide as _decide_scene
 
     _target_rk = _trk(f"{provider}:{_strip_provider_prefix(owner)}/{repo}")
-    
-    
-    
+    # Issue #4393/#4996/#6853：换券授权 = 本仓 ∪ 场景 linked_repos ∪ 场景目标仓 ∪
+    # Issue 上下文声明的实现仓（takeover 会话已做仓级严格校验，这里只对 worker
+    # 会话生效）。集合成员带来源，随签发日志与 403 诊断下发，供审计追溯。
     _linked_repo_keys: set = set()
     _scope_members: dict = {}
     _implementation_repo = ""
@@ -6929,7 +7113,7 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
             raise HTTPException(status_code=503, detail={
                 "code": 503, "error_code": "GIT_PROXY_NOT_CONFIGURED",
                 "message": "接管 token 只能走 Git 代理；未配置 GRAPE_GIT_PROXY_BASE，"
-                           "已拒绝下发 bot PAT"})
+                           "已拒绝下发 bot PAT。请联系运维在主控进程配置 GRAPE_GIT_PROXY_BASE 后重试"})
         from src.domains.runtime import public as _rt_proxy
         
         
@@ -6983,7 +7167,8 @@ def get_repo_git_credential(owner: str, repo: str, user: dict = Depends(get_curr
             raise HTTPException(status_code=503, detail={
                 "code": 503, "error_code": "GIT_PROXY_NOT_CONFIGURED",
                 "message": "一次性券只能由 Git 代理校验 TTL；未配置 GRAPE_GIT_PROXY_BASE，"
-                           "已拒绝签发无法在鉴权层失效的券"})
+                           "已拒绝签发无法在鉴权层失效的券。请联系运维在主控进程配置 "
+                           "GRAPE_GIT_PROXY_BASE，或改用非一次性直取模式"})
 
     from src.domains.mgmt import git_credential_cache
     from src.domains.mgmt import repo_bot_status as _rbs

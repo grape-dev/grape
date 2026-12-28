@@ -41,6 +41,7 @@ requests>=2.31
 # compatible minor band: the otel python ecosystem ships breaking changes monthly.
 opentelemetry-sdk>=1.27,<2
 opentelemetry-exporter-otlp-proto-http>=1.27,<2
+lark-oapi>=1.0
 
 # Issue #2092 / upstream #11: MANIFEST ships src/kernel/mysql_compat.py, which does a
 # module-level `import pymysql`, and the MySQL backend connection pool lazily does
@@ -49,6 +50,7 @@ opentelemetry-exporter-otlp-proto-http>=1.27,<2
 pymysql>=1.1
 DBUtils>=3.0
 prometheus_client>=0.20
+devbox-sdk>=0.1
 # Issue #2092: cryptography is required at runtime for MySQL 8
 # caching_sha2_password authentication (PyMySQL has no hard dependency on it);
 # also backs credential decryption on the worker task path. Keep in sync with
@@ -71,3 +73,7 @@ openpyxl>=3.1
 # ruff with the worker deps. Version band mirrors pyproject [dev]/[worker]: the F811
 # baseline is tied to the ruff rule version, so keep it pinned (ruff>=0.6,<0.18).
 ruff>=0.6,<0.18
+
+pytest>=7.4
+pytest-asyncio>=0.23
+pytest-timeout>=2.2

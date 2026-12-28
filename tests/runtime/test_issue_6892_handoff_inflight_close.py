@@ -1,3 +1,15 @@
+"""Issue #6892：跨流水线移交收口原场景 issue 节点 + 同单在途 issue 节点互斥。
+
+端到端覆盖（真实 ``POST /api/a2a`` 路由 + 真实 ``run_a2a_dispatch``，仅替换引擎选择/
+入队这类外设）：
+- 移交由源在途 issue 节点自身发起时，该节点在目标事件落库的同一事务内被收口，
+  派发前不再有双节点窗口；收口后同单在途 issue 节点数为 1；
+- 旧的 failed issue 节点同样被收口（异常路径不遗留悬挂终态节点）；
+- queued（目标引擎不可达）同样收口源节点；
+- 派发失败时还原源节点（移交失败不收口）；
+- 并发发起同单 issue 节点派发，只有一路落库，其余结构化留痕，在途节点恒为 1；
+- 跨流水线移交接续排队时，前序 running 节点仍为唯一执行位，目标 queued 节点等待终态。
+"""
 import json
 import threading
 
@@ -280,7 +292,10 @@ class TestIssueNodeInflightMutex(A2AGuardTestBase):
         assert "issue_node_inflight_mutex" in reasons, reasons
         assert len(_inflight_issue_nodes("302")) == 1
 
-    def test_queue_true_rejected_does_not_enqueue_second_inflight_node(self):
+    def test_queue_true_queues_cross_pipeline_issue_node(self):
+        # Issue #7520：跨流水线移交接续命中另一流水线在途同 issue+agent 事件时
+        # 排队等待终态；#6892 单执行位不变量保留：前序 running 为唯一执行节点，
+        # 目标 queued 节点只占等待位，不与 running 并发执行。
         client = self._setup()
         _seed_issue("303", TARGET_SCENE)
         _seed_scene(TARGET_SCENE, [{"id": "issue", "skill": "implementation"}])
@@ -292,13 +307,20 @@ class TestIssueNodeInflightMutex(A2AGuardTestBase):
             "payload": {"repository": REPO_FULL, "account": "owner/repo",
                         "issue_number": "303",
                         "context": "queued while issue node inflight"}})
-        assert resp.status_code == 409, resp.text
+        assert resp.status_code == 200, resp.text
         data = resp.json()
-        assert data.get("skipped") == "cross_channel_active", data
+        assert data.get("skipped") == "queued", data
         assert data.get("existing_seq") == holder_seq, data
-        assert data.get("queued") is not True, data
-        inflight = _inflight_issue_nodes("303")
-        assert len(inflight) == 1 and inflight[0][0] == holder_seq, inflight
+        assert data.get("existing_state") == "running", data
+        assert data.get("existing_scene_id") == SOURCE_SCENE, data
+        assert data.get("queued") is True, data
+        queue_seq = int(data.get("queue_seq") or 0)
+        assert queue_seq > 0, data
+        nodes = _inflight_issue_nodes("303")
+        executing = [r for r in nodes if r[1] in ("running", "dispatched")]
+        queued = [r for r in nodes if r[1] == "queued"]
+        assert len(executing) == 1 and executing[0][0] == holder_seq, nodes
+        assert len(queued) == 1 and queued[0][0] == queue_seq, nodes
 
     def test_concurrent_issue_dispatch_yields_single_inflight_node(self):
         self._setup()

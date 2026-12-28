@@ -36,4 +36,12 @@ def missing_schema(exc: BaseException) -> bool:
     return any(marker in lowered for marker in _MISSING_TABLE_MARKERS)
 
 
-__all__ = ["DB_ERRORS", "missing_schema"]
+def duplicate_key(exc: BaseException) -> bool:
+    args = getattr(exc, "args", ()) or ()
+    if args and isinstance(args[0], int) and args[0] == 1062:
+        return True
+    lowered = str(exc).lower()
+    return "1062" in lowered or "duplicate" in lowered or "unique" in lowered
+
+
+__all__ = ["DB_ERRORS", "duplicate_key", "missing_schema"]

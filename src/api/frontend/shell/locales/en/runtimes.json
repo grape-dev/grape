@@ -47,6 +47,12 @@
     "unit": "page"
   },
   "search_placeholder": "Search name, device or tag…",
+  "archive_policy": {
+    "title": "Auto archive",
+    "on": "Enabled: archive after {hours}h offline",
+    "off": "Disabled (suggested {hours}h threshold)",
+    "archived_count": "{n} archived hidden by default"
+  },
   "tab": {
     "engines": "Engines",
     "workers": "Workers"
@@ -78,6 +84,8 @@
     "tags": "Tags",
     "credential": "Credential",
     "hosted_engines": "Hosted Engines",
+    "offline_engines": "Offline",
+    "merged_sources": "Sources {n}",
     "more_engines": "more",
     "all_engines": "All engines",
     "cred_name": "Credential Name",
@@ -451,5 +459,9 @@
   "clear": "Clear",
   "health_score": "Health score",
   "health_lost": " · offline",
-  "health_failures": "{{n}} consecutive failures"
+  "health_failures": "{{n}} consecutive failures",
+  "reissue": {
+    "title": "Re-issue required",
+    "unnamed": "(unnamed device)"
+  }
 }

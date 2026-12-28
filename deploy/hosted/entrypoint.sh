@@ -10,6 +10,26 @@
 # 然后交回原始 CMD。
 set -eu
 
+DEFAULT_ROLE="single"
+ROLE="$(printf '%s' "${GRAPE_PROCESS_ROLE:-}" | tr '[:upper:]' '[:lower:]')"
+if [ -z "$ROLE" ]; then ROLE="$DEFAULT_ROLE"; fi
+case "$ROLE" in
+  server|event|worker|insight|single) ;;
+  *)
+    echo "[entrypoint] ERROR: invalid GRAPE_PROCESS_ROLE='${GRAPE_PROCESS_ROLE}' (expected server|event|worker|insight|single, empty defaults to single)" >&2
+    exit 1 ;;
+esac
+export GRAPE_PROCESS_ROLE="$ROLE"
+if [ "$ROLE" = "worker" ]; then WRITES_CONFIGS=0; else WRITES_CONFIGS=1; fi
+
+_ANDROID_PREFLIGHT_SH="${GRAPE_APP_ROOT:-/app}/scripts/android_preflight.sh"
+if [ -f "$_ANDROID_PREFLIGHT_SH" ]; then
+  . "$_ANDROID_PREFLIGHT_SH"
+  android_toolchain_preflight "$ROLE"
+elif [ "$ROLE" = "worker" ]; then
+  echo "[entrypoint] warning: android toolchain preflight helper missing at $_ANDROID_PREFLIGHT_SH" >&2
+fi
+
 # 托管引导默认惰性：1 = 总是执行，0 = 从不，未设置 = 自动探测。
 # 自动探测只看「平台信号」（平台注入的域名 / PUBLIC_DOMAIN / SERVER_BASE_URL），
 # **不看 LLM_API_KEY**：自建用户为了跑任务必然要设 LLM_API_KEY，若据此判定托管，
@@ -38,27 +58,6 @@ if [ -d /app/data ]; then
   export HOME="${GRAPE_ENGINE_HOME:-/app/data/engine-home}"
 fi
 
-# 角色分流（C5 灰度阶段一）：worker 执行容器对 /app/configs 是只读挂载，任何写 configs 的
-# 引导都必须跳过；其余角色维持原逻辑。角色是托管引导的必要事实源，非法值直接报错——
-# 静默继续会把只读冲突推迟到运行期才暴露。missing 归属单容器入口（见 DEFAULT_ROLE）。
-# 四服务 compose/systemd 显式声明 server|event|worker|insight。
-#
-# 单容器入口 = deploy/Dockerfile 的 main:app：它同时承载 mgmt/event/insight 全部路由，
-# 不属于四进程任一角色，但必须照常写 configs（server-config.json/模板/种子），否则模板页与
-# OAuth 回调起不来。`single` 只是托管引导的写盘口径，不改 main:app 的域/DDL/契约归属：
-# 它在 kernel 的域判定里判不出域（与未设角色一致），openapi_merge 仍按 legacy 合并四进程契约。
-DEFAULT_ROLE="single"
-ROLE="$(printf '%s' "${GRAPE_PROCESS_ROLE:-}" | tr '[:upper:]' '[:lower:]')"
-if [ -z "$ROLE" ]; then ROLE="$DEFAULT_ROLE"; fi
-case "$ROLE" in
-  server|event|worker|insight|single) ;;
-  *)
-    echo "[entrypoint] ERROR: invalid GRAPE_PROCESS_ROLE='${GRAPE_PROCESS_ROLE}' (expected server|event|worker|insight|single, empty defaults to single)" >&2
-    exit 1 ;;
-esac
-export GRAPE_PROCESS_ROLE="$ROLE"
-# worker 只读 configs → 跳过一切 configs 写盘；其余角色照旧。
-if [ "$ROLE" = "worker" ]; then WRITES_CONFIGS=0; else WRITES_CONFIGS=1; fi
 
 DATA="${DEVOPS_DATA_DIR:-/app/data}"
 # 写盘目录可注入，仅为让分流可被测试隔离；生产默认即 /app/configs、/app/examples。

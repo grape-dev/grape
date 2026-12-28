@@ -1,0 +1,737 @@
+diff --git a/skills/coding/content-generation/article-coding/grape/scripts/_handoff_kernel/git_archive.py b/skills/coding/content-generation/article-coding/grape/scripts/_handoff_kernel/git_archive.py
+index d749abfd..05c106a9 100644
+--- a/skills/coding/content-generation/article-coding/grape/scripts/_handoff_kernel/git_archive.py
++++ b/skills/coding/content-generation/article-coding/grape/scripts/_handoff_kernel/git_archive.py
+@@ -55,7 +55,7 @@ ARCHIVE_POLICY = {
+     "qa": {"scope": "all", "safe_copy": False, "label": "rel_dir", "archive_dir": ".grape/article"},
+     "sre": {"scope": "all", "safe_copy": True, "label": "rel_dir", "archive_dir": ".grape/article"},
+ }
+-DEFAULT_POLICY = {"scope": "all", "safe_copy": False, "label": "topic",
++DEFAULT_POLICY = {"scope": "all", "safe_copy": False, "label": "rel_dir",
+                   "archive_dir": DEFAULT_ARCHIVE_DIR}
+ 
+ 
+@@ -467,11 +467,9 @@ def git_archive(tdir, stage, prep, cwd=None, git=None, policy=None, base_sha=Non
+                 "archive": archive_status(prep, stage)}
+ 
+     repo = Path(prep["repo"])
+-    topic = tdir.name
+-    rel_dir = topic if pol.get("label") == "topic" or pol.get("scope") == "stage" else archive_rel(tdir)
+-    if pol.get("scope") == "stage":
+-        # vod 历史行为：归档相对目录直接取 tdir 名（不落 issue-{N}/ 前缀）
+-        rel_dir = topic
++    # 归档相对目录只取 archive_rel(tdir)：写入侧与门禁前缀同源，禁止按 label/scope
++    # 回落旧 tdir 名基线（Issue #7154 两套口径导致 merge gate 必挂）。
++    rel_dir = archive_rel(tdir)
+     dest = repo / archive_dir / rel_dir
+     target = dest / stage
+ 
+@@ -522,13 +520,31 @@ def git_archive(tdir, stage, prep, cwd=None, git=None, policy=None, base_sha=Non
+                     return {**failed, "skipped": True, "files": [], "skipped_files": [],
+                             "archive": archive_status(failed, stage)}
+         elif remote_head and remote_head != snapshot and head == snapshot:
+-            # 远端 tip 已前进：不静默改基线，留旧快照/实时 tip/时点证据并阻断。
+-            failed = {**prep, "ok": False, "reason": "base_sha_mismatch",
+-                      "base": snapshot, "base_source": snapshot_source,
+-                      "remote_head": remote_head,
+-                      "detail": base_sha_mismatch_detail(snapshot, head, remote_head, stage)}
+-            return {**failed, "skipped": True, "files": [], "skipped_files": [],
+-                    "archive": archive_status(failed, stage)}
++            # Issue #7154：重跑 done 时本地仍停在旧快照、远端 tip 已前进。先做一次有界自愈
++            # （fetch + ff-only 到远端 tip），成功则把旧快照留作 base_declared 并按实际 tip
++            # 继续归档；ff 失败（远端分叉/本地未推送提交）仍阻断，不静默改写本地现场。
++            healed_fetch, heal_fetch_detail = fetch_branch(repo, branch, run)
++            if healed_fetch:
++                code, out = run(["merge", "--ff-only", f"origin/{branch}"], cwd=repo)
++            else:
++                code, out = 1, heal_fetch_detail
++            healed = _rev(repo, "HEAD", run) if code == 0 else ""
++            if healed and healed != snapshot:
++                base = healed
++                base_declared = snapshot
++                base_degraded = True
++                stage_arg = f"--stage {stage} " if stage else ""
++                base_detail = (f"base 快照自愈（重跑，远端已前进）：旧快照={snapshot}，"
++                               f"已快进到 {healed}；时点={now_iso()}；"
++                               f"需要显式口径时用 `done {stage_arg}--base-sha {healed}` 重派")
++            else:
++                failed = {**prep, "ok": False, "reason": "base_sha_mismatch",
++                          "base": snapshot, "base_source": snapshot_source,
++                          "remote_head": remote_head,
++                          "detail": base_sha_mismatch_detail(snapshot, head, remote_head, stage),
++                          "heal_detail": str(out or "")[:400]}
++                return {**failed, "skipped": True, "files": [], "skipped_files": [],
++                        "archive": archive_status(failed, stage)}
+ 
+     files = []
+     skipped_files = []
+diff --git a/skills/issue/feedback-loop/article-issue/grape/scripts/_handoff_kernel/git_archive.py b/skills/issue/feedback-loop/article-issue/grape/scripts/_handoff_kernel/git_archive.py
+index d749abfd..05c106a9 100644
+--- a/skills/issue/feedback-loop/article-issue/grape/scripts/_handoff_kernel/git_archive.py
++++ b/skills/issue/feedback-loop/article-issue/grape/scripts/_handoff_kernel/git_archive.py
+@@ -55,7 +55,7 @@ ARCHIVE_POLICY = {
+     "qa": {"scope": "all", "safe_copy": False, "label": "rel_dir", "archive_dir": ".grape/article"},
+     "sre": {"scope": "all", "safe_copy": True, "label": "rel_dir", "archive_dir": ".grape/article"},
+ }
+-DEFAULT_POLICY = {"scope": "all", "safe_copy": False, "label": "topic",
++DEFAULT_POLICY = {"scope": "all", "safe_copy": False, "label": "rel_dir",
+                   "archive_dir": DEFAULT_ARCHIVE_DIR}
+ 
+ 
+@@ -467,11 +467,9 @@ def git_archive(tdir, stage, prep, cwd=None, git=None, policy=None, base_sha=Non
+                 "archive": archive_status(prep, stage)}
+ 
+     repo = Path(prep["repo"])
+-    topic = tdir.name
+-    rel_dir = topic if pol.get("label") == "topic" or pol.get("scope") == "stage" else archive_rel(tdir)
+-    if pol.get("scope") == "stage":
+-        # vod 历史行为：归档相对目录直接取 tdir 名（不落 issue-{N}/ 前缀）
+-        rel_dir = topic
++    # 归档相对目录只取 archive_rel(tdir)：写入侧与门禁前缀同源，禁止按 label/scope
++    # 回落旧 tdir 名基线（Issue #7154 两套口径导致 merge gate 必挂）。
++    rel_dir = archive_rel(tdir)
+     dest = repo / archive_dir / rel_dir
+     target = dest / stage
+ 
+@@ -522,13 +520,31 @@ def git_archive(tdir, stage, prep, cwd=None, git=None, policy=None, base_sha=Non
+                     return {**failed, "skipped": True, "files": [], "skipped_files": [],
+                             "archive": archive_status(failed, stage)}
+         elif remote_head and remote_head != snapshot and head == snapshot:
+-            # 远端 tip 已前进：不静默改基线，留旧快照/实时 tip/时点证据并阻断。
+-            failed = {**prep, "ok": False, "reason": "base_sha_mismatch",
+-                      "base": snapshot, "base_source": snapshot_source,
+-                      "remote_head": remote_head,
+-                      "detail": base_sha_mismatch_detail(snapshot, head, remote_head, stage)}
+-            return {**failed, "skipped": True, "files": [], "skipped_files": [],
+-                    "archive": archive_status(failed, stage)}
++            # Issue #7154：重跑 done 时本地仍停在旧快照、远端 tip 已前进。先做一次有界自愈
++            # （fetch + ff-only 到远端 tip），成功则把旧快照留作 base_declared 并按实际 tip
++            # 继续归档；ff 失败（远端分叉/本地未推送提交）仍阻断，不静默改写本地现场。
++            healed_fetch, heal_fetch_detail = fetch_branch(repo, branch, run)
++            if healed_fetch:
++                code, out = run(["merge", "--ff-only", f"origin/{branch}"], cwd=repo)
++            else:
++                code, out = 1, heal_fetch_detail
++            healed = _rev(repo, "HEAD", run) if code == 0 else ""
++            if healed and healed != snapshot:
++                base = healed
++                base_declared = snapshot
++                base_degraded = True
++                stage_arg = f"--stage {stage} " if stage else ""
++                base_detail = (f"base 快照自愈（重跑，远端已前进）：旧快照={snapshot}，"
++                               f"已快进到 {healed}；时点={now_iso()}；"
++                               f"需要显式口径时用 `done {stage_arg}--base-sha {healed}` 重派")
++            else:
++                failed = {**prep, "ok": False, "reason": "base_sha_mismatch",
++                          "base": snapshot, "base_source": snapshot_source,
++                          "remote_head": remote_head,
++                          "detail": base_sha_mismatch_detail(snapshot, head, remote_head, stage),
++                          "heal_detail": str(out or "")[:400]}
++                return {**failed, "skipped": True, "files": [], "skipped_files": [],
++                        "archive": archive_status(failed, stage)}
+ 
+     files = []
+     skipped_files = []
+diff --git a/skills/issue/feedback-loop/article-issue/scripts/article_common.py b/skills/issue/feedback-loop/article-issue/scripts/article_common.py
+index aedc4067..7e31a807 100644
+--- a/skills/issue/feedback-loop/article-issue/scripts/article_common.py
++++ b/skills/issue/feedback-loop/article-issue/scripts/article_common.py
+@@ -1473,21 +1473,55 @@ def pr_file_paths(payload) -> set:
+     return paths
+ 
+ 
++def archive_prefixes(tdir: Path) -> list:
++    """归档前缀候选（含尾斜杠）：规范 issue-{N}/{topic}/ 在前，旧 {topic}/ 仅读兼容。"""
++    canonical = f"{GIT_ARCHIVE_DIR}/{archive_rel(tdir)}/"
++    legacy = f"{GIT_ARCHIVE_DIR}/{tdir.name}/"
++    return [canonical] if legacy == canonical else [canonical, legacy]
++
++
++def archive_prefix(repo: Path, tdir: Path) -> str:
++    """实际生效的归档前缀：规范目录存在时用它，否则回落旧布局（迁移期只读兼容）。"""
++    prefixes = archive_prefixes(tdir)
++    for prefix in prefixes:
++        if (repo / prefix).is_dir():
++            return prefix
++    return prefixes[0]
++
++
+ def artifact_manifest(repo: Path, tdir: Path) -> list:
+-    dest = repo / GIT_ARCHIVE_DIR / archive_rel(tdir)
+-    if not dest.is_dir():
+-        # Issue #95 R2：迁移期双读——新前缀 issue-{N}/{topic} 缺失时回退旧 {topic} 布局（只读）
+-        legacy = repo / GIT_ARCHIVE_DIR / tdir.name
+-        if legacy.is_dir():
+-            dest = legacy
++    """归档产物清单：并集规范 issue-{N}/{topic}/ 与旧 {topic}/（迁移期双目录共存）。"""
+     out = []
+-    if dest.is_dir():
++    for prefix in archive_prefixes(tdir):
++        dest = repo / prefix
++        if not dest.is_dir():
++            continue
+         for p in sorted(dest.rglob("*")):
+             if p.is_file() and p.suffix != ".tmp":
+-                out.append(p.relative_to(repo).as_posix())
++                rel = p.relative_to(repo).as_posix()
++                if rel not in out:
++                    out.append(rel)
+     return out
+ 
+ 
++def pr_changes_match_manifest(repo: Path, tdir: Path, pr_files, manifest) -> tuple:
++    """PR 变更必须落在归档产物体内，且 QA 必需产物全部出现在 PR 里。
++
++    前缀与写入侧 archive_rel 同源；PR 文件同时接受规范 issue-{N}/{topic}/ 与迁移期
++    旧 {topic}/（只读兼容）。旧归档已在分支、重跑写入规范目录时两份目录共存，
++    产物清单按两前缀并集计算，QA 必需产物命中任一前缀即算齐备。
++    """
++    prefixes = archive_prefixes(tdir)
++    actual = {p for p in pr_files if any(p.startswith(x) for x in prefixes)}
++    expected = set(manifest)
++    missing = [rel for rel in REQUIRED_ARTIFACTS["qa"]
++               if not any(f"{prefix}{rel}" in actual for prefix in prefixes)]
++    match = actual.issubset(expected) and not missing
++    detail = (f"PR {len(actual)} / 清单 {len(expected)} / QA 必需 {len(REQUIRED_ARTIFACTS['qa'])}"
++              f"{'' if match else '（不一致）'}")
++    return match, detail
++
++
+ def current_branch(repo: Path) -> str:
+     code, out = run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=repo)
+     return out.splitlines()[0].strip() if code == 0 and out else ""
+@@ -1658,7 +1692,7 @@ def qa_deliver(root: Path, tdir: Path, state: dict, args, handoff: dict) -> dict
+     manifest = artifact_manifest(repo, tdir)
+     if not manifest:
+         record["checks"].append({"name": "manifest", "ok": False,
+-                                 "detail": f"仓库内没有 {GIT_ARCHIVE_DIR}/{archive_rel(tdir)} 产物"})
++                                 "detail": f"仓库内没有 {archive_prefix(repo, tdir).rstrip('/')} 产物"})
+         record.update({"ok": False, "reason": "manifest_missing",
+                        "detail": "产物清单为空，拒绝合并"})
+         _save_delivery(tdir, record)
+@@ -1735,20 +1769,14 @@ def qa_deliver(root: Path, tdir: Path, state: dict, args, handoff: dict) -> dict
+         "name": "pr_mergeable", "ok": bool(merge_ok),
+         "detail": f"mergeable={mergeable!r} state={pr_status!r} conflict={conflict!r}"})
+ 
+-    # 6) PR 变更文件与产物清单相符（只看 .grape/article/issue-{N}/{topic}/ 范围）
++    # 6) PR 变更文件与产物清单相符（前缀与写入侧 archive_rel 同源，兼容旧 {topic}/ 只读回退）
+     files_res = run_grape_cli(["git-repo", "pulls", "files", "--owner", owner,
+                                "--repo", repo_name, "--number", str(pr_number), "--json-out"])
+     pr_files = pr_file_paths(json_out(files_res, {})) if files_res["ok"] else set()
+-    prefix = f"{GIT_ARCHIVE_DIR}/{archive_rel(tdir)}/"
+-    actual = {p for p in pr_files if p.startswith(prefix)}
+-    expected = {p for p in manifest if p.startswith(prefix)}
+-    qa_required = {f"{prefix}{rel}" for rel in REQUIRED_ARTIFACTS["qa"]}
+-    # 不允许多余变更；本次 QA 产物必须在 PR 里（清单完整性已由 done 前置校验）。
+-    match = actual.issubset(expected) and qa_required.issubset(actual)
++    match, match_detail = pr_changes_match_manifest(repo, tdir, pr_files, manifest)
+     record["checks"].append({
+         "name": "pr_changes_match_manifest", "ok": bool(files_res["ok"] and match),
+-        "detail": f"PR {len(actual)} / 清单 {len(expected)} / QA 必需 {len(qa_required)}"
+-                  f"{'' if match else '（不一致）'}"})
++        "detail": match_detail})
+ 
+     # 6b) 合并前冲突标记检查（产物范围，命中即停）
+     markers = conflict_markers(repo, tdir)
+diff --git a/skills/issue/feedback-loop/article-issue/tests/test_archive_caliber_issue_7154.py b/skills/issue/feedback-loop/article-issue/tests/test_archive_caliber_issue_7154.py
+new file mode 100644
+index 00000000..4927e40a
+--- /dev/null
++++ b/skills/issue/feedback-loop/article-issue/tests/test_archive_caliber_issue_7154.py
+@@ -0,0 +1,94 @@
++#!/usr/bin/env python3
++# -*- coding: utf-8 -*-
++"""Issue #7154 归档口径回归：门禁前缀与 artifact_manifest 同源，旧 {topic}/ 只读兼容。
++
++Run: python3 tests/test_archive_caliber_issue_7154.py
++"""
++
++import importlib.util
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++HERE = Path(__file__).resolve().parent
++SCRIPTS = HERE.parent / "scripts"
++sys.dont_write_bytecode = True
++if str(SCRIPTS) not in sys.path:
++    sys.path.insert(0, str(SCRIPTS))
++
++
++def load(name):
++    spec = importlib.util.spec_from_file_location(name, SCRIPTS / f"{name}.py")
++    mod = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(mod)
++    return mod
++
++
++C = load("article_common")
++
++
++class GateCaliberTest(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.repo = Path(self.tmp.name) / "repo"
++        self.repo.mkdir()
++        self.tdir = self.repo / "issue-7" / "topic"
++        (self.tdir / "qa").mkdir(parents=True)
++        for rel in C.REQUIRED_ARTIFACTS["qa"]:
++            p = self.tdir / rel
++            p.parent.mkdir(parents=True, exist_ok=True)
++            p.write_text("x", encoding="utf-8")
++
++    def tearDown(self):
++        self.tmp.cleanup()
++
++    def _write_archive(self, root: Path):
++        for rel in C.REQUIRED_ARTIFACTS["qa"]:
++            p = root / rel
++            p.parent.mkdir(parents=True, exist_ok=True)
++            p.write_text("x", encoding="utf-8")
++
++    def test_canonical_layout(self):
++        root = self.repo / ".grape/article/issue-7/topic"
++        self._write_archive(root)
++        manifest = C.artifact_manifest(self.repo, self.tdir)
++        self.assertEqual(len(manifest), len(C.REQUIRED_ARTIFACTS["qa"]))
++        self.assertTrue(all(p.startswith(".grape/article/issue-7/topic/") for p in manifest))
++        ok, _ = C.pr_changes_match_manifest(self.repo, self.tdir, set(manifest), manifest)
++        self.assertTrue(ok)
++
++    def test_legacy_layout_is_read_and_matched(self):
++        root = self.repo / ".grape/article/topic"
++        self._write_archive(root)
++        manifest = C.artifact_manifest(self.repo, self.tdir)
++        self.assertEqual(len(manifest), len(C.REQUIRED_ARTIFACTS["qa"]))
++        self.assertTrue(all(p.startswith(".grape/article/topic/") for p in manifest))
++        # 旧口径只按 issue-{N}/{topic} 取前缀时，qa_required 一个都命不中。
++        canonical_only = {
++            f".grape/article/issue-7/topic/{rel}" for rel in C.REQUIRED_ARTIFACTS["qa"]
++        }
++        self.assertFalse(canonical_only.issubset(set(manifest)))
++        ok, detail = C.pr_changes_match_manifest(self.repo, self.tdir, set(manifest), manifest)
++        self.assertTrue(ok, detail)
++
++    def test_mixed_layout_matches(self):
++        self._write_archive(self.repo / ".grape/article/issue-7/topic")
++        self._write_archive(self.repo / ".grape/article/topic")
++        manifest = C.artifact_manifest(self.repo, self.tdir)
++        self.assertEqual(len(manifest), 2 * len(C.REQUIRED_ARTIFACTS["qa"]))
++        pr_files = set(manifest)
++        ok, detail = C.pr_changes_match_manifest(self.repo, self.tdir, pr_files, manifest)
++        self.assertTrue(ok, detail)
++
++    def test_extra_file_outside_manifest_fails(self):
++        root = self.repo / ".grape/article/issue-7/topic"
++        self._write_archive(root)
++        manifest = C.artifact_manifest(self.repo, self.tdir)
++        pr_files = set(manifest) | {".grape/article/issue-7/topic/qa/extra.json"}
++        ok, _ = C.pr_changes_match_manifest(self.repo, self.tdir, pr_files, manifest)
++        self.assertFalse(ok)
++
++
++if __name__ == "__main__":
++    unittest.main(verbosity=2)
+diff --git a/skills/sre/app-release/article-sre/grape/scripts/_handoff_kernel/git_archive.py b/skills/sre/app-release/article-sre/grape/scripts/_handoff_kernel/git_archive.py
+index d749abfd..05c106a9 100644
+--- a/skills/sre/app-release/article-sre/grape/scripts/_handoff_kernel/git_archive.py
++++ b/skills/sre/app-release/article-sre/grape/scripts/_handoff_kernel/git_archive.py
+@@ -55,7 +55,7 @@ ARCHIVE_POLICY = {
+     "qa": {"scope": "all", "safe_copy": False, "label": "rel_dir", "archive_dir": ".grape/article"},
+     "sre": {"scope": "all", "safe_copy": True, "label": "rel_dir", "archive_dir": ".grape/article"},
+ }
+-DEFAULT_POLICY = {"scope": "all", "safe_copy": False, "label": "topic",
++DEFAULT_POLICY = {"scope": "all", "safe_copy": False, "label": "rel_dir",
+                   "archive_dir": DEFAULT_ARCHIVE_DIR}
+ 
+ 
+@@ -467,11 +467,9 @@ def git_archive(tdir, stage, prep, cwd=None, git=None, policy=None, base_sha=Non
+                 "archive": archive_status(prep, stage)}
+ 
+     repo = Path(prep["repo"])
+-    topic = tdir.name
+-    rel_dir = topic if pol.get("label") == "topic" or pol.get("scope") == "stage" else archive_rel(tdir)
+-    if pol.get("scope") == "stage":
+-        # vod 历史行为：归档相对目录直接取 tdir 名（不落 issue-{N}/ 前缀）
+-        rel_dir = topic
++    # 归档相对目录只取 archive_rel(tdir)：写入侧与门禁前缀同源，禁止按 label/scope
++    # 回落旧 tdir 名基线（Issue #7154 两套口径导致 merge gate 必挂）。
++    rel_dir = archive_rel(tdir)
+     dest = repo / archive_dir / rel_dir
+     target = dest / stage
+ 
+@@ -522,13 +520,31 @@ def git_archive(tdir, stage, prep, cwd=None, git=None, policy=None, base_sha=Non
+                     return {**failed, "skipped": True, "files": [], "skipped_files": [],
+                             "archive": archive_status(failed, stage)}
+         elif remote_head and remote_head != snapshot and head == snapshot:
+-            # 远端 tip 已前进：不静默改基线，留旧快照/实时 tip/时点证据并阻断。
+-            failed = {**prep, "ok": False, "reason": "base_sha_mismatch",
+-                      "base": snapshot, "base_source": snapshot_source,
+-                      "remote_head": remote_head,
+-                      "detail": base_sha_mismatch_detail(snapshot, head, remote_head, stage)}
+-            return {**failed, "skipped": True, "files": [], "skipped_files": [],
+-                    "archive": archive_status(failed, stage)}
++            # Issue #7154：重跑 done 时本地仍停在旧快照、远端 tip 已前进。先做一次有界自愈
++            # （fetch + ff-only 到远端 tip），成功则把旧快照留作 base_declared 并按实际 tip
++            # 继续归档；ff 失败（远端分叉/本地未推送提交）仍阻断，不静默改写本地现场。
++            healed_fetch, heal_fetch_detail = fetch_branch(repo, branch, run)
++            if healed_fetch:
++                code, out = run(["merge", "--ff-only", f"origin/{branch}"], cwd=repo)
++            else:
++                code, out = 1, heal_fetch_detail
++            healed = _rev(repo, "HEAD", run) if code == 0 else ""
++            if healed and healed != snapshot:
++                base = healed
++                base_declared = snapshot
++                base_degraded = True
++                stage_arg = f"--stage {stage} " if stage else ""
++                base_detail = (f"base 快照自愈（重跑，远端已前进）：旧快照={snapshot}，"
++                               f"已快进到 {healed}；时点={now_iso()}；"
++                               f"需要显式口径时用 `done {stage_arg}--base-sha {healed}` 重派")
++            else:
++                failed = {**prep, "ok": False, "reason": "base_sha_mismatch",
++                          "base": snapshot, "base_source": snapshot_source,
++                          "remote_head": remote_head,
++                          "detail": base_sha_mismatch_detail(snapshot, head, remote_head, stage),
++                          "heal_detail": str(out or "")[:400]}
++                return {**failed, "skipped": True, "files": [], "skipped_files": [],
++                        "archive": archive_status(failed, stage)}
+ 
+     files = []
+     skipped_files = []
+diff --git a/skills/sre/app-release/article-sre/scripts/article_common.py b/skills/sre/app-release/article-sre/scripts/article_common.py
+index ff5a1c32..8aa4295e 100644
+--- a/skills/sre/app-release/article-sre/scripts/article_common.py
++++ b/skills/sre/app-release/article-sre/scripts/article_common.py
+@@ -1503,21 +1503,55 @@ def pr_file_paths(payload) -> set:
+     return paths
+ 
+ 
++def archive_prefixes(tdir: Path) -> list:
++    """归档前缀候选（含尾斜杠）：规范 issue-{N}/{topic}/ 在前，旧 {topic}/ 仅读兼容。"""
++    canonical = f"{GIT_ARCHIVE_DIR}/{archive_rel(tdir)}/"
++    legacy = f"{GIT_ARCHIVE_DIR}/{tdir.name}/"
++    return [canonical] if legacy == canonical else [canonical, legacy]
++
++
++def archive_prefix(repo: Path, tdir: Path) -> str:
++    """实际生效的归档前缀：规范目录存在时用它，否则回落旧布局（迁移期只读兼容）。"""
++    prefixes = archive_prefixes(tdir)
++    for prefix in prefixes:
++        if (repo / prefix).is_dir():
++            return prefix
++    return prefixes[0]
++
++
+ def artifact_manifest(repo: Path, tdir: Path) -> list:
+-    dest = repo / GIT_ARCHIVE_DIR / archive_rel(tdir)
+-    if not dest.is_dir():
+-        # Issue #95 R2：迁移期双读——新前缀 issue-{N}/{topic} 缺失时回退旧 {topic} 布局（只读）
+-        legacy = repo / GIT_ARCHIVE_DIR / tdir.name
+-        if legacy.is_dir():
+-            dest = legacy
++    """归档产物清单：并集规范 issue-{N}/{topic}/ 与旧 {topic}/（迁移期双目录共存）。"""
+     out = []
+-    if dest.is_dir():
++    for prefix in archive_prefixes(tdir):
++        dest = repo / prefix
++        if not dest.is_dir():
++            continue
+         for p in sorted(dest.rglob("*")):
+             if p.is_file() and p.suffix != ".tmp":
+-                out.append(p.relative_to(repo).as_posix())
++                rel = p.relative_to(repo).as_posix()
++                if rel not in out:
++                    out.append(rel)
+     return out
+ 
+ 
++def pr_changes_match_manifest(repo: Path, tdir: Path, pr_files, manifest) -> tuple:
++    """PR 变更必须落在归档产物体内，且 QA 必需产物全部出现在 PR 里。
++
++    前缀与写入侧 archive_rel 同源；PR 文件同时接受规范 issue-{N}/{topic}/ 与迁移期
++    旧 {topic}/（只读兼容）。旧归档已在分支、重跑写入规范目录时两份目录共存，
++    产物清单按两前缀并集计算，QA 必需产物命中任一前缀即算齐备。
++    """
++    prefixes = archive_prefixes(tdir)
++    actual = {p for p in pr_files if any(p.startswith(x) for x in prefixes)}
++    expected = set(manifest)
++    missing = [rel for rel in REQUIRED_ARTIFACTS["qa"]
++               if not any(f"{prefix}{rel}" in actual for prefix in prefixes)]
++    match = actual.issubset(expected) and not missing
++    detail = (f"PR {len(actual)} / 清单 {len(expected)} / QA 必需 {len(REQUIRED_ARTIFACTS['qa'])}"
++              f"{'' if match else '（不一致）'}")
++    return match, detail
++
++
+ def current_branch(repo: Path) -> str:
+     code, out = run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=repo)
+     return out.splitlines()[0].strip() if code == 0 and out else ""
+@@ -1688,7 +1722,7 @@ def qa_deliver(root: Path, tdir: Path, state: dict, args, handoff: dict) -> dict
+     manifest = artifact_manifest(repo, tdir)
+     if not manifest:
+         record["checks"].append({"name": "manifest", "ok": False,
+-                                 "detail": f"仓库内没有 {GIT_ARCHIVE_DIR}/{archive_rel(tdir)} 产物"})
++                                 "detail": f"仓库内没有 {archive_prefix(repo, tdir).rstrip('/')} 产物"})
+         record.update({"ok": False, "reason": "manifest_missing",
+                        "detail": "产物清单为空，拒绝合并"})
+         _save_delivery(tdir, record)
+@@ -1765,20 +1799,14 @@ def qa_deliver(root: Path, tdir: Path, state: dict, args, handoff: dict) -> dict
+         "name": "pr_mergeable", "ok": bool(merge_ok),
+         "detail": f"mergeable={mergeable!r} state={pr_status!r} conflict={conflict!r}"})
+ 
+-    # 6) PR 变更文件与产物清单相符（只看 .grape/article/issue-{N}/{topic}/ 范围）
++    # 6) PR 变更文件与产物清单相符（前缀与写入侧 archive_rel 同源，兼容旧 {topic}/ 只读回退）
+     files_res = run_grape_cli(["git-repo", "pulls", "files", "--owner", owner,
+                                "--repo", repo_name, "--number", str(pr_number), "--json-out"])
+     pr_files = pr_file_paths(json_out(files_res, {})) if files_res["ok"] else set()
+-    prefix = f"{GIT_ARCHIVE_DIR}/{archive_rel(tdir)}/"
+-    actual = {p for p in pr_files if p.startswith(prefix)}
+-    expected = {p for p in manifest if p.startswith(prefix)}
+-    qa_required = {f"{prefix}{rel}" for rel in REQUIRED_ARTIFACTS["qa"]}
+-    # 不允许多余变更；本次 QA 产物必须在 PR 里（清单完整性已由 done 前置校验）。
+-    match = actual.issubset(expected) and qa_required.issubset(actual)
++    match, match_detail = pr_changes_match_manifest(repo, tdir, pr_files, manifest)
+     record["checks"].append({
+         "name": "pr_changes_match_manifest", "ok": bool(files_res["ok"] and match),
+-        "detail": f"PR {len(actual)} / 清单 {len(expected)} / QA 必需 {len(qa_required)}"
+-                  f"{'' if match else '（不一致）'}"})
++        "detail": match_detail})
+ 
+     # 6b) 合并前冲突标记检查（产物范围，命中即停）
+     markers = conflict_markers(repo, tdir)
+diff --git a/skills/sre/app-release/article-sre/tests/test_archive_caliber_issue_7154.py b/skills/sre/app-release/article-sre/tests/test_archive_caliber_issue_7154.py
+new file mode 100644
+index 00000000..89f4db9b
+--- /dev/null
++++ b/skills/sre/app-release/article-sre/tests/test_archive_caliber_issue_7154.py
+@@ -0,0 +1,161 @@
++#!/usr/bin/env python3
++# -*- coding: utf-8 -*-
++"""Issue #7154 归档口径与重跑自愈回归。
++
++覆盖：
++- 写入侧只落 issue-{N}/{topic}/，不再回落 tdir 名；
++- 门禁前缀与 artifact_manifest 同源，旧 {topic}/ 布局可读且能通过 pr_changes_match_manifest；
++- base_sha_mismatch 重跑（本地仍停旧快照、远端已前进）在一次 ff 内自愈。
++
++Run: python3 tests/test_archive_caliber_issue_7154.py
++"""
++
++import importlib.util
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++HERE = Path(__file__).resolve().parent
++SCRIPTS = HERE.parent / "scripts"
++sys.dont_write_bytecode = True
++if str(SCRIPTS) not in sys.path:
++    sys.path.insert(0, str(SCRIPTS))
++
++
++def load(name):
++    spec = importlib.util.spec_from_file_location(name, SCRIPTS / f"{name}.py")
++    mod = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(mod)
++    return mod
++
++
++C = load("article_common")
++
++
++def git(args, cwd=None):
++    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
++    return p.returncode, p.stdout if p.returncode == 0 else (p.stdout + p.stderr)
++
++
++def rev(cwd):
++    return git(["rev-parse", "HEAD"], cwd)[1].strip()
++
++
++class GateCaliberTest(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.repo = Path(self.tmp.name) / "repo"
++        self.repo.mkdir()
++        self.tdir = self.repo / "issue-7" / "topic"
++        (self.tdir / "qa").mkdir(parents=True)
++        for rel in C.REQUIRED_ARTIFACTS["qa"]:
++            p = self.tdir / rel
++            p.parent.mkdir(parents=True, exist_ok=True)
++            p.write_text("x", encoding="utf-8")
++
++    def tearDown(self):
++        self.tmp.cleanup()
++
++    def _write_archive(self, root: Path):
++        for rel in C.REQUIRED_ARTIFACTS["qa"]:
++            p = root / rel
++            p.parent.mkdir(parents=True, exist_ok=True)
++            p.write_text("x", encoding="utf-8")
++
++    def test_canonical_layout(self):
++        root = self.repo / ".grape/article/issue-7/topic"
++        self._write_archive(root)
++        manifest = C.artifact_manifest(self.repo, self.tdir)
++        self.assertEqual(len(manifest), len(C.REQUIRED_ARTIFACTS["qa"]))
++        self.assertTrue(all(p.startswith(".grape/article/issue-7/topic/") for p in manifest))
++        ok, _ = C.pr_changes_match_manifest(self.repo, self.tdir, set(manifest), manifest)
++        self.assertTrue(ok)
++
++    def test_legacy_layout_is_read_and_matched(self):
++        root = self.repo / ".grape/article/topic"
++        self._write_archive(root)
++        manifest = C.artifact_manifest(self.repo, self.tdir)
++        self.assertEqual(len(manifest), len(C.REQUIRED_ARTIFACTS["qa"]))
++        self.assertTrue(all(p.startswith(".grape/article/topic/") for p in manifest))
++        # 旧口径只按 issue-{N}/{topic} 取前缀时，qa_required 一个都命不中。
++        canonical_only = {
++            f".grape/article/issue-7/topic/{rel}" for rel in C.REQUIRED_ARTIFACTS["qa"]
++        }
++        self.assertFalse(canonical_only.issubset(set(manifest)))
++        ok, detail = C.pr_changes_match_manifest(self.repo, self.tdir, set(manifest), manifest)
++        self.assertTrue(ok, detail)
++
++    def test_mixed_layout_matches(self):
++        self._write_archive(self.repo / ".grape/article/issue-7/topic")
++        self._write_archive(self.repo / ".grape/article/topic")
++        manifest = C.artifact_manifest(self.repo, self.tdir)
++        self.assertEqual(len(manifest), 2 * len(C.REQUIRED_ARTIFACTS["qa"]))
++        pr_files = set(manifest)
++        ok, detail = C.pr_changes_match_manifest(self.repo, self.tdir, pr_files, manifest)
++        self.assertTrue(ok, detail)
++
++    def test_extra_file_outside_manifest_fails(self):
++        root = self.repo / ".grape/article/issue-7/topic"
++        self._write_archive(root)
++        manifest = C.artifact_manifest(self.repo, self.tdir)
++        pr_files = set(manifest) | {".grape/article/issue-7/topic/qa/extra.json"}
++        ok, _ = C.pr_changes_match_manifest(self.repo, self.tdir, pr_files, manifest)
++        self.assertFalse(ok)
++
++
++class KernelSelfHealTest(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.root = Path(self.tmp.name)
++        self.remote = self.root / "remote.git"
++        self.assertEqual(git(["init", "--bare", str(self.remote)])[0], 0)
++        self.repo = self.root / "repo"
++        self.repo.mkdir()
++        self.assertEqual(git(["init", "-b", "feat/issue-7"], self.repo)[0], 0)
++        git(["config", "user.email", "t@example.com"], self.repo)
++        git(["config", "user.name", "t"], self.repo)
++        (self.repo / "seed.txt").write_text("seed", encoding="utf-8")
++        git(["add", "seed.txt"], self.repo)
++        git(["commit", "-m", "seed"], self.repo)
++        git(["remote", "add", "origin", str(self.remote)], self.repo)
++        git(["push", "-u", "origin", "feat/issue-7"], self.repo)
++        self.snapshot = rev(self.repo)
++        self.tdir = self.root / "work" / "issue-7" / "topic"
++        (self.tdir / "qa").mkdir(parents=True)
++        (self.tdir / "qa" / "scan.json").write_text("{}", encoding="utf-8")
++
++    def tearDown(self):
++        self.tmp.cleanup()
++
++    def test_archive_writes_canonical_rel_and_heals_remote_advance(self):
++        # 另一个工作副本把远端推前，本地仓库仍停在旧快照。
++        other = self.root / "other"
++        git(["clone", "-b", "feat/issue-7", str(self.remote), str(other)])
++        git(["config", "user.email", "t@example.com"], other)
++        git(["config", "user.name", "t"], other)
++        (other / "advance.txt").write_text("advance", encoding="utf-8")
++        git(["add", "advance.txt"], other)
++        git(["commit", "-m", "advance"], other)
++        git(["push", "origin", "feat/issue-7"], other)
++        new_tip = rev(other)
++        self.assertNotEqual(self.snapshot, new_tip)
++
++        kernel = C._shared_kernel()
++        self.assertIsNotNone(kernel)
++        res = kernel.git_archive.git_archive(
++            self.tdir, "qa",
++            {"ok": True, "repo": str(self.repo), "branch": "feat/issue-7"},
++            git=git, policy=kernel.archive_policy("qa"), base_sha=self.snapshot)
++
++        self.assertTrue(res.get("ok"), res)
++        self.assertEqual(res.get("base"), new_tip)
++        self.assertEqual(res.get("base_declared"), self.snapshot)
++        self.assertTrue(res.get("base_degraded"))
++        self.assertTrue((self.repo / ".grape/article/issue-7/topic/qa/scan.json").is_file())
++        self.assertFalse((self.repo / ".grape/article/topic").exists())
++
++
++if __name__ == "__main__":
++    unittest.main(verbosity=2)
+diff --git a/skills/vod/feedback-loop/article-vod/grape/scripts/_handoff_kernel/git_archive.py b/skills/vod/feedback-loop/article-vod/grape/scripts/_handoff_kernel/git_archive.py
+index d749abfd..05c106a9 100644
+--- a/skills/vod/feedback-loop/article-vod/grape/scripts/_handoff_kernel/git_archive.py
++++ b/skills/vod/feedback-loop/article-vod/grape/scripts/_handoff_kernel/git_archive.py
+@@ -55,7 +55,7 @@ ARCHIVE_POLICY = {
+     "qa": {"scope": "all", "safe_copy": False, "label": "rel_dir", "archive_dir": ".grape/article"},
+     "sre": {"scope": "all", "safe_copy": True, "label": "rel_dir", "archive_dir": ".grape/article"},
+ }
+-DEFAULT_POLICY = {"scope": "all", "safe_copy": False, "label": "topic",
++DEFAULT_POLICY = {"scope": "all", "safe_copy": False, "label": "rel_dir",
+                   "archive_dir": DEFAULT_ARCHIVE_DIR}
+ 
+ 
+@@ -467,11 +467,9 @@ def git_archive(tdir, stage, prep, cwd=None, git=None, policy=None, base_sha=Non
+                 "archive": archive_status(prep, stage)}
+ 
+     repo = Path(prep["repo"])
+-    topic = tdir.name
+-    rel_dir = topic if pol.get("label") == "topic" or pol.get("scope") == "stage" else archive_rel(tdir)
+-    if pol.get("scope") == "stage":
+-        # vod 历史行为：归档相对目录直接取 tdir 名（不落 issue-{N}/ 前缀）
+-        rel_dir = topic
++    # 归档相对目录只取 archive_rel(tdir)：写入侧与门禁前缀同源，禁止按 label/scope
++    # 回落旧 tdir 名基线（Issue #7154 两套口径导致 merge gate 必挂）。
++    rel_dir = archive_rel(tdir)
+     dest = repo / archive_dir / rel_dir
+     target = dest / stage
+ 
+@@ -522,13 +520,31 @@ def git_archive(tdir, stage, prep, cwd=None, git=None, policy=None, base_sha=Non
+                     return {**failed, "skipped": True, "files": [], "skipped_files": [],
+                             "archive": archive_status(failed, stage)}
+         elif remote_head and remote_head != snapshot and head == snapshot:
+-            # 远端 tip 已前进：不静默改基线，留旧快照/实时 tip/时点证据并阻断。
+-            failed = {**prep, "ok": False, "reason": "base_sha_mismatch",
+-                      "base": snapshot, "base_source": snapshot_source,
+-                      "remote_head": remote_head,
+-                      "detail": base_sha_mismatch_detail(snapshot, head, remote_head, stage)}
+-            return {**failed, "skipped": True, "files": [], "skipped_files": [],
+-                    "archive": archive_status(failed, stage)}
++            # Issue #7154：重跑 done 时本地仍停在旧快照、远端 tip 已前进。先做一次有界自愈
++            # （fetch + ff-only 到远端 tip），成功则把旧快照留作 base_declared 并按实际 tip
++            # 继续归档；ff 失败（远端分叉/本地未推送提交）仍阻断，不静默改写本地现场。
++            healed_fetch, heal_fetch_detail = fetch_branch(repo, branch, run)
++            if healed_fetch:
++                code, out = run(["merge", "--ff-only", f"origin/{branch}"], cwd=repo)
++            else:
++                code, out = 1, heal_fetch_detail
++            healed = _rev(repo, "HEAD", run) if code == 0 else ""
++            if healed and healed != snapshot:
++                base = healed
++                base_declared = snapshot
++                base_degraded = True
++                stage_arg = f"--stage {stage} " if stage else ""
++                base_detail = (f"base 快照自愈（重跑，远端已前进）：旧快照={snapshot}，"
++                               f"已快进到 {healed}；时点={now_iso()}；"
++                               f"需要显式口径时用 `done {stage_arg}--base-sha {healed}` 重派")
++            else:
++                failed = {**prep, "ok": False, "reason": "base_sha_mismatch",
++                          "base": snapshot, "base_source": snapshot_source,
++                          "remote_head": remote_head,
++                          "detail": base_sha_mismatch_detail(snapshot, head, remote_head, stage),
++                          "heal_detail": str(out or "")[:400]}
++                return {**failed, "skipped": True, "files": [], "skipped_files": [],
++                        "archive": archive_status(failed, stage)}
+ 
+     files = []
+     skipped_files = []

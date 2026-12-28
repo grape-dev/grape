@@ -3,6 +3,11 @@ from concurrent.futures import ThreadPoolExecutor, Future
 from datetime import datetime, timedelta, timezone
 from src.domains.runtime.slotted_state import build_annotations, init_slotted
 from src.kernel.config import log, WORKSPACE_DIR, env_int
+from src.kernel.agent_roles import (
+    CONTEXT_CONSUMERS, ENTRY_ROLE, RELEASE_EVIDENCE, REVIEW_OWNERS,
+    ROLE_ALIGNER, ROLE_GENERATOR, ROLE_PLANNER, ROLE_VALIDATOR,
+    resolve_agent_meta, role_to_legacy, to_role,
+)
 from src.kernel.runtime_swallow_metrics import record_swallowed as _record_swallowed
 from src.kernel.log_dedupe import alert_once, alert_state
 try:
@@ -21,6 +26,7 @@ from src.domains.runtime.engine.a2a_sha_authority import (
     DELIVERY_SHA_SOURCE_API,
     DELIVERY_SHA_SOURCE_ANCHOR,
 )
+from src.domains.runtime.engine.qa_review_dispatch_guard import ancestor_memo_scope
 
 
 def _apply_skill_dispatch_payload(evt: dict, res: dict) -> None:
@@ -434,6 +440,17 @@ def event_type_from_evt(evt: dict) -> str:
 
 
 def resolve_dispatch_event_type(evt: dict, seq=None, agent_type: str = "") -> str:
+    """派发侧真实事件类型（Issue #6851）：evt → events 行 → 内在来源兜底。
+
+    direct 与 worker（入队/重派）共用的唯一取值口径。evt 缺 ``type``/``event_type``
+    时按 ``seq`` 回查 events 行；chat 任务无事件行，按其内在来源回填 ``chat``，避免
+    DEVOPS_EVENT_TYPE 落空让运行侧反推入口、误判身份。解析不到返回空串，交由
+    executor 契约告警暴露，绝不臆造其它事件类型。
+
+    与运行侧 ``executor._resolve_event_type`` 的分叉：派发侧在**建任务之前**能确认
+    chat 任务的确无事件行，故可按其内在来源回填 ``chat``；运行侧只面对已建任务，
+    无法区分「chat 且快照丢了 chat」与「非 chat 任务丢了值」，故不做该兜底。
+    """
     _et = event_type_from_evt(evt)
     if _et:
         return _et
@@ -441,7 +458,7 @@ def resolve_dispatch_event_type(evt: dict, seq=None, agent_type: str = "") -> st
         try:
             from src.domains.runtime.event_store import event_type_for_seq
             _et = str(event_type_for_seq(seq) or "").strip()
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - 查询失败只降级，不阻断派发
             log.warning(f"resolve_dispatch_event_type: events lookup failed seq={seq}: {e}")
         if _et:
             return _et
@@ -1580,18 +1597,140 @@ def _normalize_task_event_seq_for_write(repo_key, seq, evt, runtime_id,
         log.warning(f"task write: event_seq domain check failed repo={repo_key}: {e}")
         return seq, None, ""
 
-def _select_online_engine_for_org(rows, repo_org_id, is_personal_org):
+def _select_online_engine_for_org(rows, repo_org_id, is_personal_org, org_of=None):
     from src.kernel.org_scope import normalize_org_id as _org_key
     self_key = _org_key(repo_org_id)
     strict = bool(repo_org_id) and not is_personal_org
     for row in rows or []:
-        row_key = _org_key(row[2] if len(row) > 2 else None)
+        raw_org = org_of(row) if org_of else (row[2] if len(row) > 2 else None)
+        row_key = _org_key(raw_org)
         if strict:
             if row_key == self_key:
                 return row
         elif row_key in ("", self_key):
             return row
     return None
+
+
+def _capacity_row_org_id(row):
+    return getattr(row, "org_id", None)
+
+
+def _capacity_runtime_rows(c, where_sql: str, params: tuple, order_sql: str | None = None):
+    from src.domains.runtime.public import capacity_candidate_rows
+
+    return capacity_candidate_rows(c, where_sql, params, order_sql=order_sql)
+
+
+def pick_online_runtime_with_capacity(c, where_sql: str, params: tuple):
+    rows = _capacity_runtime_rows(c, where_sql, params)
+    ok_rows = _filter_capacity_rows(rows)
+    if not ok_rows:
+        return None
+    return (ok_rows[0].runtime_id, ok_rows[0].name)
+
+
+def _filter_capacity_rows(rows):
+    from src.domains.runtime.public import (
+        capacity_device_key, device_capacity_snapshot, device_capacity_verdicts_from_rows,
+        log_device_capacity_skip, runtime_capacity_ok)
+    row_list = list(rows or [])
+    try:
+        snapshot = device_capacity_snapshot()
+    except Exception:
+        snapshot = {}
+    fallback_snapshot = None
+    ok_rows = []
+    skipped = set()
+    for cand in row_list:
+        key = capacity_device_key(getattr(cand, "device_name", ""),
+                                  getattr(cand, "credential_id", 0))
+        info = snapshot.get(key)
+        if info is None:
+            if fallback_snapshot is None:
+                fallback_snapshot = device_capacity_verdicts_from_rows(row_list)
+            info = fallback_snapshot.get(key)
+        if info is not None:
+            ok = bool(info.get("capacity_ok", True))
+            reason = str(info.get("capacity_reason") or "")
+        else:
+            ok, reason = runtime_capacity_ok(cand)
+        if ok:
+            ok_rows.append(cand)
+        else:
+            if key not in skipped:
+                skipped.add(key)
+                log_device_capacity_skip(key, info or {"capacity_reason": reason},
+                                         "event_pipeline")
+            log.info(f"Pipeline: engine {getattr(cand, 'runtime_id', None)}"
+                     f"({getattr(cand, 'name', None)}) skipped"
+                     f" by device capacity guard (device={key} reason={reason})")
+    return ok_rows
+
+
+def _engine_capacity_ok(engine_id: int) -> bool:
+    try:
+        from src.domains.runtime.public import runtime_device_verdict
+        ok, reason = runtime_device_verdict(int(engine_id))
+        if not ok:
+            log.info(f"Pipeline: engine {engine_id} skipped by device capacity guard "
+                     f"(reason={reason})")
+        return bool(ok)
+    except Exception as _e:
+        log.warning(f"Pipeline: capacity check failed engine={engine_id}: {_e}")
+        return True
+
+
+def _capacity_dispatch_params(state):
+    return {
+        "repo_key": state.repo_key or "",
+        "seq": int(state.seq or 0),
+        "agent_type": state.agent_type or "",
+        "backend": state.backend or "",
+        "skill_name": state.skill_name or "",
+        "skill_id": int(state.skill_id or 0),
+        "skill_path": state.skill_path or "",
+        "evt": state.evt if isinstance(state.evt, dict) else {},
+        "issue_id": state.issue_id or "",
+        "runtime_id": int(state.runtime_id or 0),
+        "pool_engine_ids": state._pool_engine_ids,
+        "user_id": int(state._issue_scene_uid or 0),
+        "is_scene_recommend": bool(state._is_scene_recommend),
+        "pool_engine_source": state._pool_source or "",
+        "pool_selector": getattr(state, "_pool_selector", "") or "",
+        "scene_id": state._issue_scene or "",
+        "pool_explicit": state._pool_explicit,
+    }
+
+
+def _defer_capacity_busy(state, reason: str = "engine_capacity_busy"):
+    log.info(f"Pipeline: all online engines capacity busy, skip dispatch round, "
+             f"seq={state.seq}, reason={reason}")
+    state.result["skipped"] = "engine_capacity_busy"
+    if state.seq and state.event_type == "a2a_event":
+        try:
+            from src.domains.runtime.event_store import requeue_a2a_event_engine_unreachable
+            info = requeue_a2a_event_engine_unreachable(
+                int(state.seq), reason=reason, queue_kind="engine_unreachable",
+                dispatch_evt=state.evt if isinstance(state.evt, dict) else None,
+                runtime_id=state.runtime_id or 0, backend=state.backend or "",
+                skill_name=state.skill_name or "", skill_id=state.skill_id or 0,
+                skill_path=state.skill_path or "", defer_seconds=30)
+            if info:
+                log.info(f"Pipeline: capacity busy event queued seq={state.seq}")
+        except Exception as _qe:
+            log.warning(f"Pipeline: capacity busy requeue failed seq={state.seq}: {_qe}")
+    elif state.seq:
+        try:
+            from src.domains.runtime.event_store import defer_event_capacity_busy
+            info = defer_event_capacity_busy(
+                int(state.seq), dispatch=_capacity_dispatch_params(state),
+                reason=reason, defer_seconds=30)
+            if info:
+                log.info(f"Pipeline: capacity busy event deferred seq={state.seq}")
+        except Exception as _qe:
+            log.warning(f"Pipeline: capacity busy defer failed seq={state.seq}: {_qe}")
+    return _PIPELINE_STOP, state
 
 
 def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
@@ -1661,6 +1800,17 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
         _snap = engine_ref_snapshot(engine_id, "")
     except Exception:
         _snap = (None, "", "")
+    # Issue #3770 审查 R2：写入侧收口——direct 快照行不再落明文 "{}"（命中验收口径
+    # 「非空且非 enc:v1:」）；空对象也落 enc:v1 信封，加密失败降级空串 + 计数
+    # write_refused，绝不回落明文。
+    #
+    # Issue #3905：快照内容不再为空——direct 快照是重派 / 接管 / 超时收口等读侧的唯一
+    # env 来源（worker 侧 decrypt_env_extra(task.env_extra) 直接吃这份快照），写空对象
+    # 等于让整条 issue 任务链在消费端「degraded env」（ACCOUNT / GRAPE_ISSUE_ID /
+    # GRAPE_WORK_BRANCH 全缺）。改为与 build_task_env 同源组装，再补事件级扩展与
+    # Issue/PR 编号（含内部卡片 id），杜绝第二套实现漂移。
+    # Issue #6190 / #6851：事件类型解析（type/event_type → events 行按 seq → chat 内在
+    # 来源），同时用于 env 快照与任务行，避免 DEVOPS_EVENT_TYPE 随复派发丢失。
     _direct_event_type = resolve_dispatch_event_type(evt, seq, agent_type)
     _snapshot_env = {}
     try:
@@ -1669,7 +1819,7 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
             repo_key, agent_type, issue_id, runtime_id=engine_id or 0,
             account=_dispatch_acct, suppress_account_alerts=True,
             workspace_strict=_ws_from_evt(evt) or "",
-            event_type=_direct_event_type,
+            event_type=_direct_event_type, evt=evt,
         )
         _ext_env = evt.get("_env_extra") or {}
         if isinstance(_ext_env, dict):
@@ -1677,6 +1827,7 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
         if repo_key:
             _snapshot_env.setdefault("REPO_KEY", repo_key)
         _inject_issue_pr_env(_snapshot_env, evt, repo_key, agent_type)
+        _persist_event_a2a_baseline_payload(_snapshot_env, evt, seq, repo_key)
         _inject_qa_action_env(_snapshot_env, agent_type, _direct_event_type, evt)
         if str(evt.get("_soul") or "").strip() and not str(skill_name or "").strip():
             _snapshot_env["GRAPE_SOUL_NODE"] = "1"
@@ -1768,7 +1919,7 @@ def _create_direct_task(repo_key, seq, agent_type, backend, skill_name,
     try:
         _create_task_metrics.observe_success(repo_key)
     except Exception:
-        pass
+        log.debug("suppressed exception")
     return task_id
 
 
@@ -1882,7 +2033,8 @@ def _create_failed_task(repo_key, seq, agent_type, backend, skill_name,
                                    account=_resolved_account,
                                    suppress_account_alerts=True,
                                    workspace_strict=_ws_from_evt(evt) or "",
-                                   event_type=event_type_from_evt(evt))
+                                   event_type=event_type_from_evt(evt),
+                                   evt=evt)
         if repo_key:
             env_extra.setdefault("REPO_KEY", repo_key)
         _inject_issue_pr_env(env_extra, evt, repo_key, agent_type)
@@ -2070,12 +2222,12 @@ def cancel_direct_task(seq: int) -> bool:
 
 
 def get_agent_display_name(agent_type: str) -> str:
+    # CS1-14（Issue #8141）：复用 kernel 唯一加载入口（mtime 缓存），不再独立读盘
     try:
-        _path = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "configs", "agent-description.json")
-        if os.path.exists(_path):
-            with open(_path, "r", encoding="utf-8") as _f:
-                _data = json.load(_f)
-            return (_data.get(agent_type) or {}).get("name", "") or agent_type
+        from src.kernel.agent_roles import load_agent_description
+        _meta = resolve_agent_meta(load_agent_description(), agent_type)
+        if _meta:
+            return _meta.get("name", "") or agent_type
     except Exception as e:
         log.warning(f"get_agent_display_name failed for {agent_type}: {e}")
     return agent_type
@@ -2093,18 +2245,24 @@ def _is_pr_payload(payload: dict) -> bool:
     return False
 
 
-def resolve_issue_card_id(repo_key: str, issue_number, *, strict: bool = False) -> str:
+def resolve_issue_card_id(repo_key: str, issue_number, *, strict: bool = False,
+                          status: dict | None = None) -> str:
     try:
-        from src.kernel.session_manager import db as _db, db_lock as _dl
         _n = str(issue_number or "").lstrip("#")
         if not _n:
             return ""
-        with _dl:
-            _r = _rt_db.cursor().execute(
-                "SELECT id FROM issue WHERE repo_key=? AND issue_number=? LIMIT 1",
-                (repo_key, _native_issue_number(_n))).fetchone()
-        return str(_r[0]) if _r else ""
-    except Exception:
+        from src.domains.runtime.issues_center import resolve_issue_card_ids
+        _info = resolve_issue_card_ids(repo_key, _native_issue_number(_n),
+                                       propagate_errors=True)
+        _cid = _info.get("issue_id")
+        return str(_cid) if _cid is not None else ""
+    except Exception as e:
+        from src.kernel import issue_id_resolve_metrics as _issue_id_metrics
+        _msg = (f"Pipeline env: GRAPE_ISSUE_ID resolve failed "
+                f"(repo={repo_key or '-'} issue_number={issue_number}): {e}")
+        _issue_id_metrics.report_exception(log, e, _msg)
+        if status is not None:
+            status["failed"] = True
         if strict:
             raise
         return ""
@@ -2113,12 +2271,19 @@ def resolve_issue_card_id(repo_key: str, issue_number, *, strict: bool = False) 
 ISSUE_ID_SOURCE_DB_NUMBER = "db:number"
 ISSUE_ID_SOURCE_DB_CARD = "db:card"
 ISSUE_ID_SOURCE_DB_BACKFILL = "db:backfill"
+ISSUE_ID_SOURCE_RESOLVE_FAILED = "resolve_failed"
 
 
 def resolve_issue_card_id_traced(repo_key: str, issue_number,
                                  *, strict: bool = False) -> tuple[str, str]:
-    _card_id = resolve_issue_card_id(repo_key, issue_number, strict=strict)
-    return (_card_id, ISSUE_ID_SOURCE_DB_NUMBER if _card_id else "")
+    _status: dict = {}
+    _card_id = resolve_issue_card_id(repo_key, issue_number, strict=strict,
+                                     status=_status)
+    if _card_id:
+        return (_card_id, ISSUE_ID_SOURCE_DB_NUMBER)
+    if _status.get("failed"):
+        return ("", ISSUE_ID_SOURCE_RESOLVE_FAILED)
+    return ("", "")
 
 
 def read_issue_number_by_card_id(repo_key: str, card_id) -> str:
@@ -2201,8 +2366,9 @@ def emit_issue_id_env(env: dict, repo_key: str, card_id: str, source: str,
     if issue_number:
         env.pop("GRAPE_ISSUE_ID", None)
         env["GRAPE_ISSUE_ID_RESOLVE_FAILED"] = "1"
-        log.warning(f"{where or 'Issue id'}: GRAPE_ISSUE_ID resolve failed "
-                    f"(repo={repo_key or '-'} issue_number={issue_number})")
+        if source != ISSUE_ID_SOURCE_RESOLVE_FAILED:
+            log.warning(f"{where or 'Issue id'}: GRAPE_ISSUE_ID resolve failed "
+                        f"(repo={repo_key or '-'} issue_number={issue_number})")
     return False
 
 
@@ -2849,6 +3015,7 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
                 env_extra["GRAPE_REVIEW_HEAD_REF"] = _final_ref
         try:
             from src.kernel.sha_snapshot import (
+                TARGET_BASE_REF_ENV, inject_article_target_branch_env,
                 non_ff_basis, target_base_ref_from_payload,
             )
             _base_sha = (non_ff_basis(_payload)
@@ -2858,9 +3025,20 @@ def _inject_issue_pr_env(env_extra: dict, evt: dict, repo_key: str,
             if _base_sha:
                 env_extra.setdefault("GRAPE_TARGET_BASE_SHA", _base_sha)
             if _base_ref:
-                env_extra.setdefault("GRAPE_TARGET_BASE_REF", _base_ref)
-        except Exception as _base_e:
+                env_extra.setdefault(TARGET_BASE_REF_ENV, _base_ref)
+            inject_article_target_branch_env(
+                env_extra,
+                _base_ref or str(env_extra.get(TARGET_BASE_REF_ENV) or ""),
+            )
+        except Exception as _base_e:  # noqa: BLE001 - 快照缺失不阻断 env 组装
             log.debug(f"Pipeline env: target base sha resolve failed: {_base_e}")
+    elif _pr_sub_ctx:
+        # #7498(45759)：PR 订阅上下文仍取不到 PR 号（伪 id 也无法反解）→ 显式标注，
+        # 消费方据 PR_NUMBER_MISSING 判定缺号，而不是把「缺失」读成「无 PR」。
+        env_extra["PR_NUMBER_MISSING"] = "1"
+        env_extra["PR_NUMBER_MISSING_REASON"] = "pr_sub_unresolved"
+        log.warning(f"Pipeline env: PR subscription PR number unresolved "
+                    f"(issue_id='{_issue_num or '-'}', repo={repo_key})")
     elif _is_pr_entity_event(_event_type, _payload):
         log.warning(f"Pipeline env: {_event_type or 'pr'} PR number parse failed "
                     f"(issue=#{_issue_num or '-'}, title={evt.get('title', '') or '-'})")
@@ -2902,23 +3080,180 @@ def _set_work_branch_env(env_extra: dict, work_branch: str) -> None:
     env_extra.pop("GRAPE_WORK_BRANCH_RESOLVE_FAILED", None)
 
 
+def _resolve_dispatch_scene_id(repo_key: str, issue_id: str = "",
+                               explicit: str = "", evt: dict | None = None) -> tuple:
+    _cand = str(explicit or "").strip()
+    if not _cand and isinstance(evt, dict):
+        for _k in ("_pr_sub_scene_id", "scene_id", "_scene_id"):
+            _cand = str(evt.get(_k) or "").strip()
+            if _cand:
+                break
+    if _cand:
+        try:
+            from src.kernel.provider import get_mgmt_service as _get_mgmt_service
+            _resolved = _get_mgmt_service().resolve_registered_scene_id(_cand, repo_key)
+        except Exception:
+            _resolved = ""
+        if _resolved:
+            return _resolved, "scene_override"
+    if repo_key:
+        _bound = ""
+        if issue_id:
+            try:
+                _bound = _issue_authoritative_scene(repo_key, issue_id) or ""
+            except Exception:
+                _bound = ""
+        try:
+            from src.api.session_store import resolve_scene_id as _resolve_scene
+            _resolved = _resolve_scene(repo_key, issue_id) or ""
+        except Exception:
+            _resolved = ""
+        if _resolved:
+            return _resolved, ("issue_scene" if _bound else "scene_declared")
+        if _cand:
+            try:
+                from src.api.session_store import get_scene_work_branch
+                if str(get_scene_work_branch(repo_key, scene_id=_cand) or "").strip():
+                    return _cand, "scene_override"
+            except Exception:
+                pass
+        try:
+            from src.kernel.provider import get_mgmt_service as _get_mgmt_service
+            _mgmt_contract = _get_mgmt_service()
+            _dev = _mgmt_contract.get_repo_scene(repo_key) or ""
+            if not _dev:
+                _dev = _mgmt_contract.get_default_fallback_scene(repo_key) or ""
+        except Exception:
+            _dev = ""
+        if _dev:
+            return _dev, "scene_declared"
+    return "", ""
+
+
+def _event_a2a_payload(evt: dict | None) -> dict:
+    if not isinstance(evt, dict):
+        return {}
+    _event_type = str(evt.get("type") or evt.get("event_type") or "").strip().lower()
+    if _event_type not in ("a2a_event", "cross_scene_handoff"):
+        return {}
+    _payload = evt.get("payload")
+    return _payload if isinstance(_payload, dict) else {}
+
+
+def _event_payload_work_branch(evt: dict | None) -> str:
+    _payload = _event_a2a_payload(evt)
+    if not _payload:
+        return ""
+    _wb = str(_payload.get("work_branch") or "").strip()
+    if _wb:
+        return _wb
+    _cc = _payload.get("carried_context")
+    if isinstance(_cc, dict):
+        return str(_cc.get("work_branch") or "").strip()
+    return ""
+
+
+def _event_payload_source_scene(evt: dict | None) -> str:
+    _payload = _event_a2a_payload(evt)
+    if not _payload:
+        return ""
+    _sid = str(_payload.get("source_scene_id") or "").strip()
+    if _sid:
+        return _sid
+    _cc = _payload.get("carried_context")
+    if isinstance(_cc, dict):
+        return str(_cc.get("source_scene_id") or "").strip()
+    return ""
+
+
+def _persist_event_a2a_baseline_payload(env_extra: dict, evt: dict | None,
+                                     seq, repo_key: str = "") -> None:
+    if not seq:
+        return
+    _payload = _event_a2a_payload(evt)
+    if not _payload:
+        return
+    _updates = {}
+    _sid = str(_payload.get("source_scene_id") or "").strip() or str(
+        (env_extra or {}).get("GRAPE_WORK_BRANCH_SOURCE_SCENE_ID") or "").strip() or str(
+        (env_extra or {}).get("GRAPE_SCENE_ID") or "").strip()
+    _wb = str(_payload.get("work_branch") or "").strip() or str(
+        (env_extra or {}).get("GRAPE_WORK_BRANCH") or "").strip()
+    if _sid and not str(_payload.get("source_scene_id") or "").strip():
+        _payload["source_scene_id"] = _sid
+        _updates["source_scene_id"] = _sid
+    if _wb and not str(_payload.get("work_branch") or "").strip():
+        _payload["work_branch"] = _wb
+        _updates["work_branch"] = _wb
+    if _updates:
+        try:
+            from src.domains.runtime.event_store import merge_event_payload
+            merge_event_payload(int(seq), _updates)
+        except Exception as _pe:
+            log.warning(f"Pipeline: a2a baseline payload sync failed seq={seq} "
+                        f"repo={repo_key or '-'}: {_pe}")
+
+
 def _inject_work_branch_env(env_extra: dict, repo_key: str, issue_id: str = "",
-                            where: str = "") -> None:
+                            where: str = "", scene_id: str = "",
+                            scene_id_override: str = "",
+                            evt: dict | None = None) -> None:
     _where = f" ({where})" if where else ""
+    _payload_wb = _event_payload_work_branch(evt)
+    _payload_scene = _event_payload_source_scene(evt)
+    if _payload_wb:
+        env_extra["GRAPE_WORK_BRANCH_PAYLOAD"] = _payload_wb
+    if _payload_scene:
+        env_extra["GRAPE_WORK_BRANCH_SOURCE_SCENE_ID"] = _payload_scene
+    _declared_wb = ""
+    _declared_source = ""
     try:
-        from src.domains.runtime.engine.repogit import _read_scene_work_branch
-        _wb = _read_scene_work_branch(repo_key, issue_id)
+        if repo_key:
+            _sid, _src = _resolve_dispatch_scene_id(
+                repo_key, issue_id,
+                explicit=(scene_id or scene_id_override or _payload_scene), evt=evt)
+            if _sid:
+                try:
+                    from src.api.session_store import get_scene_work_branch
+                    _declared_wb = str(get_scene_work_branch(repo_key, scene_id=_sid) or "").strip()
+                except Exception:
+                    _declared_wb = ""
+                if _declared_wb:
+                    _declared_source = _src or "scene_declared"
+        if not _declared_wb:
+            from src.domains.runtime.engine.repogit import _read_scene_work_branch
+            _declared_wb = str(_read_scene_work_branch(repo_key, issue_id) or "").strip()
+            if _declared_wb:
+                _declared_source = _declared_source or "issue_scene"
     except Exception as _wb_e:
+        if _payload_wb:
+            _set_work_branch_env(env_extra, _payload_wb)
+            env_extra["GRAPE_WORK_BRANCH_SOURCE"] = "payload"
+            env_extra.pop("GRAPE_WORK_BRANCH_MISSING", None)
+            env_extra.pop("GRAPE_WORK_BRANCH_RESOLVE_FAILED", None)
+            log.warning(f"Pipeline env{_where}: GRAPE_WORK_BRANCH declared resolve failed "
+                        f"(repo={repo_key or '-'}, issue={issue_id or '-'}): {_wb_e}; "
+                        f"using payload baseline '{_payload_wb}'")
+            return
         env_extra["GRAPE_WORK_BRANCH_RESOLVE_FAILED"] = "1"
         env_extra.pop("GRAPE_WORK_BRANCH_MISSING", None)
         log.warning(f"Pipeline env{_where}: GRAPE_WORK_BRANCH resolve failed "
                     f"(repo={repo_key or '-'}, issue={issue_id or '-'}): {_wb_e}")
         return
-    if _wb:
-        _set_work_branch_env(env_extra, _wb)
+    if _declared_wb:
+        if _payload_wb and _payload_wb != _declared_wb:
+            log.warning(f"Pipeline env{_where}: GRAPE_WORK_BRANCH inconsistent "
+                        f"(payload='{_payload_wb}', declared='{_declared_wb}'); "
+                        f"using declared scene baseline")
+        _set_work_branch_env(env_extra, _declared_wb)
+        env_extra["GRAPE_WORK_BRANCH_SOURCE"] = _declared_source or "scene_declared"
+    elif _payload_wb:
+        _set_work_branch_env(env_extra, _payload_wb)
+        env_extra["GRAPE_WORK_BRANCH_SOURCE"] = "payload"
     else:
         env_extra["GRAPE_WORK_BRANCH_MISSING"] = "1"
         env_extra.pop("GRAPE_WORK_BRANCH_RESOLVE_FAILED", None)
+        env_extra.pop("GRAPE_WORK_BRANCH_SOURCE", None)
 
 
 def _inject_baseline_resolution_env(env_extra: dict, evt: dict, repo_key: str,
@@ -3006,10 +3341,24 @@ def _resolve_task_python() -> str:
         _val = (os.environ.get(_key) or "").strip()
         if _val:
             return _val
+    try:
+        from src.domains.runtime.engine.os_adapter import install_dir, venv_python
+        _cand = venv_python(install_dir())
+        if _cand and os.path.isfile(_cand):
+            return _cand
+    except Exception:
+        pass
     return DEFAULT_TASK_PYTHON
 
 
 def _inject_task_python_env(env_extra: dict, agent_type: str = "") -> None:
+    """向 qa 任务 env 注入 GRAPE_PYTHON（Issue #5317，不覆盖显式值）。
+
+    仅 qa 任务需要解释器口径（静态取证脚本 / CI 复算用），避免影响其它 agent 的 env 契约。
+    Issue #6890：派发侧只注入候选路径，存在性/可执行性由执行侧 ``validate_task_interpreter``
+    在真正运行任务的主机上校验——派发主机与 worker/沙箱不一定是同一台，按派发主机判定会
+    误回退到沙箱里不存在的路径。
+    """
     if str(agent_type or "").strip().lower() != "qa":
         return
     from src.domains.runtime.pipeline.dispatch_env_declaration import (
@@ -3580,15 +3929,43 @@ def resolve_merged_issue_id(payload: dict, repo_key: str = "",
 
 
 _STAGE_EVENT_AGENT_MAP = {
-    "issue_opened":        {"vod": "vod", "issue": "issue", "coding": "issue", "qa": "issue", "sre": "issue", "pending_review": "", "done": ""},
-    "issue_comment":       {"vod": "vod", "issue": "issue", "coding": "coding", "qa": "qa", "sre": "sre", "pending_review": "issue", "done": ""},
-    "issue_updated":       {"vod": "vod", "issue": "issue", "coding": "issue", "qa": "issue", "sre": "issue", "pending_review": "", "done": ""},
-    "issue_labeled":       {"vod": "vod", "issue": "issue", "coding": "issue", "qa": "issue", "sre": "issue", "pending_review": "", "done": ""},
-    "pull_request_opened": {"vod": "issue", "issue": "issue", "coding": "coding", "qa": "qa", "sre": "sre", "pending_review": "", "done": ""},
-    "pull_request_updated": {"vod": "issue", "issue": "issue", "coding": "qa", "qa": "qa", "sre": "sre", "pending_review": "", "done": ""},
-    "pull_request_merged": {"vod": "issue", "issue": "issue", "coding": "coding", "qa": "sre", "sre": "sre", "pending_review": "", "done": ""},
-    "note_hook_pr":        {"vod": "issue", "issue": "issue", "coding": "coding", "qa": "qa", "sre": "sre", "pending_review": "", "done": ""},
-    "pull_request_review": {"vod": "issue", "issue": "issue", "coding": "coding", "qa": "qa", "sre": "sre", "pending_review": "", "done": ""},
+    "issue_opened": {
+        "vod": ROLE_ALIGNER, "issue": ROLE_PLANNER, "coding": ROLE_PLANNER,
+        "qa": ROLE_PLANNER, "sre": ROLE_PLANNER, "pending_review": "", "done": "",
+    },
+    "issue_comment": {
+        "vod": ROLE_ALIGNER, "issue": ROLE_PLANNER, "coding": ROLE_GENERATOR,
+        "qa": ROLE_VALIDATOR, "sre": RELEASE_EVIDENCE,
+        "pending_review": ROLE_PLANNER, "done": "",
+    },
+    "issue_updated": {
+        "vod": ROLE_ALIGNER, "issue": ROLE_PLANNER, "coding": ROLE_PLANNER,
+        "qa": ROLE_PLANNER, "sre": ROLE_PLANNER, "pending_review": "", "done": "",
+    },
+    "issue_labeled": {
+        "vod": ROLE_ALIGNER, "issue": ROLE_PLANNER, "coding": ROLE_PLANNER,
+        "qa": ROLE_PLANNER, "sre": ROLE_PLANNER, "pending_review": "", "done": "",
+    },
+    "pull_request_opened": {
+        "vod": ROLE_PLANNER, "issue": ROLE_PLANNER, "coding": ROLE_GENERATOR,
+        "qa": ROLE_VALIDATOR, "sre": RELEASE_EVIDENCE, "pending_review": "", "done": "",
+    },
+    "pull_request_updated": {
+        "vod": ROLE_PLANNER, "issue": ROLE_PLANNER, "coding": ROLE_VALIDATOR,
+        "qa": ROLE_VALIDATOR, "sre": RELEASE_EVIDENCE, "pending_review": "", "done": "",
+    },
+    "pull_request_merged": {
+        "vod": ROLE_PLANNER, "issue": ROLE_PLANNER, "coding": ROLE_GENERATOR,
+        "qa": RELEASE_EVIDENCE, "sre": RELEASE_EVIDENCE, "pending_review": "", "done": "",
+    },
+    "note_hook_pr": {
+        "vod": ROLE_PLANNER, "issue": ROLE_PLANNER, "coding": ROLE_GENERATOR,
+        "qa": ROLE_VALIDATOR, "sre": RELEASE_EVIDENCE, "pending_review": "", "done": "",
+    },
+    "pull_request_review": {
+        "vod": ROLE_PLANNER, "issue": ROLE_PLANNER, "coding": ROLE_GENERATOR,
+        "qa": ROLE_VALIDATOR, "sre": RELEASE_EVIDENCE, "pending_review": "", "done": "",
+    },
 }
 
 
@@ -3597,7 +3974,7 @@ def _resolve_issue_stage_agent(repo_key: str, event_type: str, payload: dict,
     from src.api.session_store import get_issue_stage_read
 
     if event_type == "issue_opened":
-        return "vod"
+        return role_to_legacy(ENTRY_ROLE)
 
     if event_type not in ISSUE_EVENT_TYPES and event_type not in PR_EVENT_TYPES:
         return default_agent
@@ -3613,7 +3990,7 @@ def _resolve_issue_stage_agent(repo_key: str, event_type: str, payload: dict,
     if not st:
         if event_type in _COMMENT_EVENT_TYPES and not _stage_read_failed:
             return ""
-        return "vod" if event_type in ISSUE_EVENT_TYPES else default_agent
+        return role_to_legacy(ENTRY_ROLE) if event_type in ISSUE_EVENT_TYPES else default_agent
     stage = st["stage"]
 
     from src.kernel.session_manager import db as _ck_db, db_lock as _ck_lock
@@ -3635,26 +4012,26 @@ def _resolve_issue_stage_agent(repo_key: str, event_type: str, payload: dict,
 
     if stage == "pending_review":
         _owner = (st.get("owner_agent") or "")
-        _review_owner_agents = ("vod", "issue", "coding", "qa", "sre")
+        _owner_role = to_role(_owner)
         if event_type == "note_hook_pr":
-            if _owner in _review_owner_agents:
+            if _owner_role in REVIEW_OWNERS:
                 _agent = _owner
             elif not _owner:
-                _agent = "qa"
+                _agent = ROLE_VALIDATOR
             else:
                 _agent = ""
-        elif _agent and _owner in _review_owner_agents:
+        elif _agent and _owner_role in REVIEW_OWNERS:
             _agent = _owner
-        elif event_type in _COMMENT_EVENT_TYPES and _owner and _owner not in _review_owner_agents:
+        elif event_type in _COMMENT_EVENT_TYPES and _owner and _owner_role not in REVIEW_OWNERS:
             _agent = ""
 
     if event_type == "pull_request_merged" and _merged_release_pending(repo_key, issue_id, st):
-        if stage == "coding" and _agent == "coding":
-            _agent = "sre"
+        if stage == "coding" and to_role(_agent) == ROLE_GENERATOR:
+            _agent = RELEASE_EVIDENCE
             log.info(f"Pipeline: PR merged at coding stage + release pending "
                      f"→ route sre (issue={issue_id})")
         elif not _agent and stage == "pending_review":
-            _agent = "sre"
+            _agent = RELEASE_EVIDENCE
             log.info(f"Pipeline: PR merged + auto-closed issue still pending release "
                      f"→ route sre (issue={issue_id})")
 
@@ -3672,8 +4049,7 @@ def _resolve_issue_stage_agent(repo_key: str, event_type: str, payload: dict,
         except Exception as _sem_e:
             log.warning(f"Pipeline: comment semantic route failed issue={issue_id}: {_sem_e}")
 
-
-    return _agent
+    return role_to_legacy(to_role(_agent))
 
 
 def _merged_release_pending(repo_key: str, issue_id: str, stage_info: dict | None) -> bool:
@@ -3802,6 +4178,15 @@ def _dispatch_pr_subscription_extra(repo_key: str, evt: dict, event_type: str, m
             _payload_with_account(evt.get("payload"), _a2a_actor))
         if _linked_issue:
             _qa_payload["_pr_sub_linked_issue"] = _linked_issue
+        _sub_wb = ""
+        try:
+            from src.api.session_store import get_scene_work_branch
+            _sub_wb = str(get_scene_work_branch(repo_key, scene_id=scene_id) or "").strip()
+        except Exception:
+            _sub_wb = ""
+        _qa_payload.setdefault("source_scene_id", scene_id)
+        if _sub_wb:
+            _qa_payload.setdefault("work_branch", _sub_wb)
         seq = append_event(
             repo_key=repo_key, event_type="a2a_event",
             title=_title, issue_id=_pseudo_id, source="a2a",
@@ -4048,6 +4433,19 @@ def _dispatch_subscription_agent(repo_key: str, evt: dict, event_type: str,
         if agent_type == "qa":
             from src.domains.runtime.engine.qa_verdict_dispatch_guard import ensure_pr_review_meta
             _sub_payload = ensure_pr_review_meta(_sub_payload)
+        _sub_scene_id, _ = _resolve_dispatch_scene_id(repo_key, issue_id)
+        _sub_wb = ""
+        if _sub_scene_id:
+            try:
+                from src.api.session_store import get_scene_work_branch
+                _sub_wb = str(get_scene_work_branch(
+                    repo_key, scene_id=_sub_scene_id) or "").strip()
+            except Exception:
+                _sub_wb = ""
+        if _sub_scene_id:
+            _sub_payload.setdefault("source_scene_id", _sub_scene_id)
+        if _sub_wb:
+            _sub_payload.setdefault("work_branch", _sub_wb)
         seq = append_event(
             repo_key=repo_key, event_type="a2a_event",
             title=_sub_title, issue_id=issue_id, source="a2a",
@@ -4248,10 +4646,11 @@ def _local_engine_hidden_5294() -> bool:
     return disable_recognize_local_engine()
 
 
-def _auto_pick_excl_local_sql_5294(hidden: bool | None = None) -> str:
+def _auto_pick_excl_local_sql_5294(hidden: bool | None = None,
+                                   column_prefix: str = "") -> str:
     if hidden is None:
         hidden = _local_engine_hidden_5294()
-    return " AND credential_id<>0" if hidden else ""
+    return f" AND {column_prefix}credential_id<>0" if hidden else ""
 
 
 def _engine_unavailable_reason_5294(hidden: bool | None = None) -> str:
@@ -5447,11 +5846,11 @@ def _stage_route(state):
                                                 pre_issue_id=state._pre_issue_id)
         if state.evt.get("_sre_merge_exempt"):
             state._scene_route_agent = state.agent_type
-            state.agent_type = "sre"
+            state.agent_type = role_to_legacy(RELEASE_EVIDENCE)
             log.info(f"Pipeline: sre exempt-after-close routing override "
                      f"'{state._scene_route_agent}' -> 'sre' (repo={state.repo_key})")
         log.info(f"Pipeline: routing result -> agent_type='{state.agent_type}'")
-    if (state.event_type == "pull_request_merged" and state.agent_type == "sre"
+    if (state.event_type == "pull_request_merged" and to_role(state.agent_type) == RELEASE_EVIDENCE
             and state.evt.get("_sre_exempt_reason") in ("sre_already_ran", "release_done")):
         log.info(f"Pipeline: merge replay for {state._pre_issue_id or ''} -> skip sre dispatch "
                  f"(reason={state.evt.get('_sre_exempt_reason')})")
@@ -5582,7 +5981,7 @@ def _stage_route(state):
         if state._rid2 and not get_issue_stage(state.repo_key, state._rid2):
             set_issue_stage(state.repo_key, state._rid2, "vod", "vod")
             log.info(f"Pipeline: issue_state init vod for {state._rid2}")
-    if state.event_type == "pull_request_merged" and state.agent_type == "sre":
+    if state.event_type == "pull_request_merged" and to_role(state.agent_type) == RELEASE_EVIDENCE:
         try:
             from src.domains.mgmt.public import get_repo_token_with_refresh
             state._sre_api_token = get_repo_token_with_refresh(state.repo_key) or ""
@@ -6542,9 +6941,11 @@ def _stage_dispatch_3(state):
     state._scene_missing = state._pool_source == POOL_SOURCE_SCENE_MISSING
     if state._scene_missing:
         _land_scene_missing_payload(state.seq, state.repo_key, state._issue_scene, state.agent_type)
+    _pick_capacity_out: dict = {}
     try:
         state.engine_id = pick_engine(state.repo_key, state.agent_type, fallback_runtime_id=state.runtime_id or 0,
-                                scene_id=state._issue_scene, user_id=state._issue_scene_uid)
+                                scene_id=state._issue_scene, user_id=state._issue_scene_uid,
+                                decision_out=_pick_capacity_out)
         log.info(f"Pipeline: pick_engine returned engine_id={state.engine_id} for repo={state.repo_key} agent={state.agent_type} seq={state.seq}")
     except Exception as _pe:
         log.warning(f"Pipeline: pick_engine exception: {_pe}")
@@ -6553,6 +6954,8 @@ def _stage_dispatch_3(state):
         state.engine_id, state._pool_engine_ids, state._issue_scene or "", state.agent_type, state.repo_key,
         state._issue_scene_uid, state._scene_missing)
     if state.engine_id is None:
+        if _pick_capacity_out.get("capacity_blocked"):
+            return _defer_capacity_busy(state, reason="device_capacity_busy")
         log.info(f"Pipeline: no available engine for repo={state.repo_key} agent={state.agent_type}, seq={state.seq}, skip")
         _create_failed_task(state.repo_key, state.seq, state.agent_type, state.backend or "", state.skill_name,
                             state.skill_path, state.skill_id, state.evt, state.issue_id, state.runtime_id or 0,
@@ -6597,7 +7000,7 @@ def _stage_dispatch_3(state):
             log.warning(f"Pipeline: dispatch detail build failed (Issue #5208): {_e5208}")
         if state._scene_missing:
             state._reason_offline = _scene_missing_failure_reason(state._issue_scene, state.agent_type, state.repo_key)
-        if state.event_type == "pull_request_merged" and state.agent_type == "sre":
+        if state.event_type == "pull_request_merged" and to_role(state.agent_type) == RELEASE_EVIDENCE:
             state._retry_scheduled = False
             try:
                 from src.domains.runtime.pr_merged_sre_retry import schedule_pr_merged_sre_retry
@@ -6676,7 +7079,6 @@ def _stage_dispatch_3(state):
     if not state.skill_name and not state._is_scene_recommend:
         return _PIPELINE_STOP, state
     return _stage_dispatch_4(state)
-
 def _stage_dispatch_4(state):
     if not state.engine_id:
         state._local_off_5294 = _local_engine_hidden_5294()
@@ -6697,25 +7099,31 @@ def _stage_dispatch_4(state):
             except Exception:
                 state._bind_names_253 = [str(x) for x in state._pool_ids_253]
             state._picked_253 = 0
+            _cap_busy_253 = False
             try:
                 from src.kernel.session_manager import db as _db, db_lock as _dbl
                 with _dbl:
                     state._c = _rt_db.cursor()
                     state._ph253 = ",".join("?" * len(state._pool_ids_253))
-                    state._c.execute(
-                        f"SELECT id, name FROM agent_runtimes WHERE status='online' AND healthy=1 "
-                        f"AND id IN ({state._ph253}){state._excl_local_5294} "
-                        f"ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END LIMIT 1",
+                    _excl253 = _auto_pick_excl_local_sql_5294(
+                        state._local_off_5294, column_prefix="ar.")
+                    _rows_253 = _capacity_runtime_rows(
+                        state._c,
+                        f"ar.status='online' AND ar.healthy=1 AND ar.id IN ({state._ph253}){_excl253}",
                         tuple(state._pool_ids_253))
-                    state._row = state._c.fetchone()
+                    _ok_253 = _filter_capacity_rows(_rows_253)
+                    _cap_busy_253 = bool(_rows_253) and not _ok_253
+                    state._row = _ok_253[0] if _ok_253 else None
                 if state._row:
-                    state._picked_253 = state._row[0]
-                    state.engine_id = state._row[0]
-                    state._be = state._row[1] or state._be
+                    state._picked_253 = state._row.runtime_id
+                    state.engine_id = state._row.runtime_id
+                    state._be = state._row.name or state._be
                     log.info(f"Pipeline: direct auto-select within scene binding {list(set(state._bind_names_253))} "
                              f"-> id={state.engine_id} name={state._be}, seq={state.seq} (grape#253)")
             except Exception as _e:
                 log.warning(f"Pipeline: binding-constrained engine query failed: {_e}, seq={state.seq}")
+            if _cap_busy_253:
+                return _defer_capacity_busy(state)
             if not state._picked_253:
                 log.info(f"Pipeline: scene binding {list(set(state._bind_names_253))} all offline for direct "
                          f"auto-select, seq={state.seq}, skip (grape#253)")
@@ -6734,21 +7142,39 @@ def _stage_dispatch_4(state):
             from src.domains.mgmt.public import get_meta_value as _gmv
             try:
                 from src.kernel.session_manager import db as _db, db_lock as _dbl
-                from src.domains.mgmt.public import is_org_personal
+                from src.kernel.provider import get_mgmt_service as _get_mgmt_service_5294
                 log.info(f"Pipeline: acquiring db_lock for engine query, seq={state.seq}")
-                from src.domains.mgmt import public as _mgmt_public_org
+                _cap_busy_org = False
+                _mgmt_contract_5294 = _get_mgmt_service_5294()
+                _mr_org_5294 = str(_mgmt_contract_5294.repo_org_id(state.repo_key) or "")
+                _mr_org_id_5294 = int(_mr_org_5294) if _mr_org_5294 and _mr_org_5294.isdigit() else 0
+                _is_personal_5294 = (bool(_mgmt_contract_5294.is_org_personal(_mr_org_id_5294))
+                                     if _mr_org_id_5294 else True)
                 with _dbl:
                     state._c = _rt_db.cursor()
-                    state._mr_org = _mgmt_public_org.repo_org_id_any(state.repo_key)
+                    state._mr_org = _mr_org_5294
                     state._mr = (state._mr_org,) if state._mr_org else None
-                    state._mr_org_id = (state._mr[0] if state._mr and state._mr[0] else 0)
-                    state._is_personal = is_org_personal(state._mr_org_id) if state._mr_org_id else True
-                    state._c.execute(f"SELECT id, name, org_id FROM agent_runtimes WHERE status='online' AND healthy=1{state._excl_local_5294} ORDER BY CASE name WHEN 'opencode' THEN 0 WHEN 'codearts' THEN 1 ELSE 2 END")
-                    state._row = _select_online_engine_for_org(state._c.fetchall(), state._mr_org_id, state._is_personal)
+                    state._mr_org_id = _mr_org_id_5294
+                    state._is_personal = _is_personal_5294
+                    _excl_org = _auto_pick_excl_local_sql_5294(
+                        state._local_off_5294, column_prefix="ar.")
+                    _rows_org = _capacity_runtime_rows(
+                        state._c,
+                        f"ar.status='online' AND ar.healthy=1{_excl_org}", ())
+                    _rows_org_ok = _filter_capacity_rows(_rows_org)
+                    state._row = _select_online_engine_for_org(
+                        _rows_org_ok, state._mr_org_id, state._is_personal,
+                        org_of=_capacity_row_org_id)
+                    _scope_org_row = _select_online_engine_for_org(
+                        _rows_org, state._mr_org_id, state._is_personal,
+                        org_of=_capacity_row_org_id)
+                    _cap_busy_org = _scope_org_row is not None and state._row is None
                 log.info(f"Pipeline: engine query done, row={state._row}, seq={state.seq}")
+                if _cap_busy_org:
+                    return _defer_capacity_busy(state)
                 if state._row:
-                    state.engine_id = state._row[0]
-                    state._be = state._row[1] or state._be
+                    state.engine_id = state._row.runtime_id
+                    state._be = state._row.name or state._be
                     log.info(f"Pipeline: auto-selected local engine id={state.engine_id} name={state._be}, seq={state.seq}")
                 else:
                     log.info(f"Pipeline: engine_id=0 no online engine, seq={state.seq}, skip")
@@ -6768,6 +7194,8 @@ def _stage_dispatch_4(state):
                                     pool_engine_ids=state._pool_engine_ids or "")
                 _fail_event(state.seq, state._no_engine_msg_5294)
                 return _PIPELINE_STOP, state
+    if state.engine_id and not _engine_capacity_ok(int(state.engine_id)):
+        return _defer_capacity_busy(state)
     try:
         if state._be and state.seq > 0 and (state.skill_name or state._is_scene_recommend):
             _rec_6913 = _reconcile_scene_plugin_declarations(
@@ -7159,7 +7587,12 @@ def _fail_event(seq: int, reason: str, exit_code: int = 1, diag: dict = None):
             compensation_attempted=_comp_attempted,
             compensation_exhausted=_comp_exhausted,
             suggested_command=_suggested_command,
-            failure_category=str((diag or {}).get("root_cause") or ""))
+            failure_category=str((diag or {}).get("root_cause") or ""),
+            work_branch_source=diag.get("work_branch_source"),
+            work_branch_declared=diag.get("work_branch_declared"),
+            work_branch_injected=diag.get("work_branch_injected"),
+            event_type=diag.get("event_type"),
+            backend=diag.get("backend"))
         if _has_diag and diag.get("retryable") is None and "retryable" in _fi:
             diag["retryable"] = _fi["retryable"]
         _now = datetime.now(timezone.utc).isoformat()
@@ -7731,6 +8164,7 @@ def dispatch_delayed_recheck(seq: int) -> bool:
         return False
 
 
+@ancestor_memo_scope
 def drain_queued_a2a(prior_seq: int) -> list:
     if not prior_seq:
         return []
@@ -7792,6 +8226,213 @@ def drain_queued_a2a(prior_seq: int) -> list:
         _drain_reentry.active = _prev_reentry
 
 
+def _capacity_busy_expired(qinfo) -> bool:
+    raw = str((qinfo or {}).get("expires_at") or "").strip()
+    if not raw:
+        return False
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except Exception as _e:
+        log.debug(f"capacity retry: invalid expires_at {raw!r}: {_e}")
+        return False
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt <= datetime.now(timezone.utc)
+
+
+def _capacity_busy_retry_due(qinfo) -> bool:
+    raw = str((qinfo or {}).get("next_attempt_at") or "").strip()
+    if not raw:
+        return True
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except Exception as _e:
+        log.debug(f"capacity retry: invalid next_attempt_at {raw!r}: {_e}")
+        return True
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) >= dt
+
+
+def _pick_capacity_busy_engine(params):
+    repo_key = str((params or {}).get("repo_key") or "")
+    raw_pool = (params or {}).get("pool_engine_ids")
+    pool_ids = []
+    if isinstance(raw_pool, str) and raw_pool.strip():
+        try:
+            pool_ids = [int(x) for x in json.loads(raw_pool) if x]
+        except Exception:
+            pool_ids = []
+    elif isinstance(raw_pool, (list, tuple)):
+        for x in raw_pool:
+            try:
+                pool_ids.append(int(x))
+            except Exception as _xe:
+                log.debug(f"capacity retry: invalid pool runtime id {x!r}: {_xe}")
+    excl = _auto_pick_excl_local_sql_5294(
+        _local_engine_hidden_5294(), column_prefix="ar.")
+    runtime_id = 0
+    _runtime_raw = (params or {}).get("runtime_id")
+    try:
+        runtime_id = int(_runtime_raw or 0)
+    except (TypeError, ValueError) as _re:
+        log.debug(f"capacity retry: invalid runtime id {_runtime_raw!r}: {_re}")
+        runtime_id = 0
+    org = ""
+    org_id = 0
+    is_personal = True
+    try:
+        from src.kernel.provider import get_mgmt_service as _get_mgmt_service
+        _mgmt_contract = _get_mgmt_service()
+        org = str(_mgmt_contract.repo_org_id(repo_key) or "")
+        org_id = int(org) if org and org.isdigit() else 0
+        is_personal = bool(_mgmt_contract.is_org_personal(org_id)) if org_id else True
+    except Exception as _oe:
+        log.debug(f"capacity retry: org ownership lookup failed repo={repo_key}: {_oe}")
+        org, org_id, is_personal = "", 0, True
+    with db_lock:
+        c = _rt_db.cursor()
+        try:
+            if runtime_id > 0:
+                rows = _capacity_runtime_rows(
+                    c, f"ar.status='online' AND ar.healthy=1 AND ar.id=?{excl}",
+                    (runtime_id,))
+                ok_rows = _filter_capacity_rows(rows)
+                row = ok_rows[0] if ok_rows else None
+                return row, row is None
+            if pool_ids:
+                ph = ",".join("?" * len(pool_ids))
+                rows = _capacity_runtime_rows(
+                    c, f"ar.status='online' AND ar.healthy=1 AND ar.id IN ({ph}){excl}",
+                    tuple(pool_ids))
+                ok_rows = _filter_capacity_rows(rows)
+                row = ok_rows[0] if ok_rows else None
+                return row, row is None
+            rows = _capacity_runtime_rows(
+                c, f"ar.status='online' AND ar.healthy=1{excl}", ())
+            ok_rows = _filter_capacity_rows(rows)
+            row = _select_online_engine_for_org(
+                ok_rows, org_id, is_personal, org_of=_capacity_row_org_id)
+            scope_row = _select_online_engine_for_org(
+                rows, org_id, is_personal, org_of=_capacity_row_org_id)
+            return row, row is None and scope_row is not None
+        finally:
+            try:
+                c.close()
+            except Exception:
+                pass
+
+
+def _dispatch_capacity_busy_queued(qseq, repo_key, agent_type, issue_id, payload, qinfo):
+    from src.domains.runtime.event_store import defer_event_capacity_busy
+
+    if _capacity_busy_expired(qinfo):
+        reason = str((qinfo or {}).get("reason") or "engine_capacity_busy")
+        _fail_event(qseq, f"容量满载等待超时，未派发（{reason}）", diag={
+            "code": "capacity_busy_ttl_expired", "phase": "queue_expired",
+            "attempts": int((qinfo or {}).get("attempts") or 0),
+            "expires_at": (qinfo or {}).get("expires_at") or ""})
+        return False
+    params = (qinfo or {}).get("dispatch")
+    if not isinstance(params, dict) or not params:
+        params = {"repo_key": repo_key}
+    if not params.get("repo_key"):
+        params = dict(params, repo_key=repo_key)
+    row, _busy = _pick_capacity_busy_engine(params)
+    if row is None:
+        attempts = int((qinfo or {}).get("attempts") or 0) + 1
+        delay = min(30 * attempts, 300)
+        updated = defer_event_capacity_busy(
+            int(qseq), dispatch=params,
+            reason=str((qinfo or {}).get("reason") or "engine_capacity_busy"),
+            defer_seconds=delay, bump_attempts=True)
+        if updated:
+            log.info(f"Pipeline: capacity busy still waiting seq={qseq} "
+                     f"next_delay={delay}s attempts={updated.get('attempts')}")
+        return False
+    engine_id = int(row.runtime_id or 0)
+    backend = row.name or params.get("backend") or ""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            try:
+                c.execute(
+                    "UPDATE events SET status='running', started_at=? "
+                    "WHERE seq=? AND status='queued'", (now_iso, int(qseq)))
+                claimed = c.rowcount == 1
+                _rt_db.commit()
+            finally:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+    except Exception as _ce:
+        log.warning(f"Pipeline: capacity busy claim failed seq={qseq}: {_ce}")
+        return False
+    if not claimed:
+        return False
+    try:
+        evt = params.get("evt") if isinstance(params.get("evt"), dict) else {}
+        task_id = _enqueue_pipeline_task(
+            repo_key, int(qseq), agent_type or "", backend,
+            params.get("skill_name") or "", evt,
+            params.get("skill_id") or 0, params.get("skill_path") or "",
+            engine_id, params.get("issue_id") or issue_id or "",
+            pool_engine_ids=params.get("pool_engine_ids") if params.get("pool_engine_ids") is not None else "",
+            user_id=params.get("user_id") or 0,
+            is_scene_recommend=bool(params.get("is_scene_recommend")),
+            pool_engine_source=params.get("pool_engine_source") or "",
+            pool_selector=params.get("pool_selector") or "",
+            scene_id=params.get("scene_id") or "",
+            pool_explicit=params.get("pool_explicit"))
+    except Exception as _de:
+        log.warning(f"Pipeline: capacity busy dispatch failed seq={qseq}: {_de}")
+        defer_event_capacity_busy(
+            int(qseq), dispatch=params,
+            reason=str((qinfo or {}).get("reason") or "engine_capacity_busy"),
+            defer_seconds=30, bump_attempts=True)
+        return False
+    if not task_id:
+        log.warning(f"Pipeline: capacity busy enqueue returned empty seq={qseq}")
+        defer_event_capacity_busy(
+            int(qseq), dispatch=params,
+            reason=str((qinfo or {}).get("reason") or "engine_capacity_busy"),
+            defer_seconds=30, bump_attempts=True)
+        return False
+    try:
+        from src.kernel.lock_instrument import event_lock as _capacity_event_lock
+        with db_lock, _capacity_event_lock(int(qseq)):
+            c = _rt_db.cursor()
+            try:
+                c.execute("SELECT payload FROM events WHERE seq=? AND status='running'",
+                          (int(qseq),))
+                _cur_payload_row = c.fetchone()
+                if _cur_payload_row is not None:
+                    try:
+                        _cleaned = json.loads(_cur_payload_row[0] or "{}")
+                    except Exception as _ce:
+                        log.debug(f"capacity busy payload parse failed seq={qseq}: {_ce}")
+                        _cleaned = dict(payload) if isinstance(payload, dict) else {}
+                    if not isinstance(_cleaned, dict):
+                        _cleaned = dict(payload) if isinstance(payload, dict) else {}
+                    _cleaned.pop("_capacity_busy", None)
+                    _cleaned.pop("_not_before", None)
+                    c.execute("UPDATE events SET payload=? WHERE seq=? AND status='running'",
+                              (json.dumps(_cleaned, ensure_ascii=False), int(qseq)))
+                    _rt_db.commit()
+            finally:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+    except Exception as _pe:
+        log.warning(f"Pipeline: capacity busy payload cleanup failed seq={qseq}: {_pe}")
+    log.info(f"Pipeline: capacity busy event dispatched seq={qseq} engine={engine_id}")
+    return True
+
+
+@ancestor_memo_scope
 def reconcile_queued_a2a(repo_key: str = "") -> list:
     if _in_a2a_drain():
         log.info(f"a2a queue reconcile: re-entrant call skipped repo={repo_key or '*'}")
@@ -7799,6 +8440,7 @@ def reconcile_queued_a2a(repo_key: str = "") -> list:
     if not _A2A_DRAIN_LOCK.acquire(blocking=False):
         log.info("a2a queue reconcile: another drain/reconcile in progress, skip")
         return []
+    capacity_rows = []
     try:
         with db_lock:
             c = _rt_db.cursor()
@@ -7812,6 +8454,17 @@ def reconcile_queued_a2a(repo_key: str = "") -> list:
                     "SELECT seq, repo_key, agent_type, issue_id, payload FROM events "
                     "WHERE event_type='a2a_event' AND status='queued' ORDER BY seq ASC")
             rows = c.fetchall() or []
+            if repo_key:
+                c.execute(
+                    "SELECT seq, repo_key, agent_type, issue_id, payload FROM events "
+                    "WHERE repo_key=? AND event_type<>'a2a_event' AND status='queued' "
+                    "AND payload LIKE '%\"_capacity_busy\"%' ORDER BY seq ASC", (repo_key,))
+            else:
+                c.execute(
+                    "SELECT seq, repo_key, agent_type, issue_id, payload FROM events "
+                    "WHERE event_type<>'a2a_event' AND status='queued' "
+                    "AND payload LIKE '%\"_capacity_busy\"%' ORDER BY seq ASC")
+            capacity_rows = c.fetchall() or []
     except Exception as _e:
         log.warning(f"a2a queue reconcile: query failed repo={repo_key or '*'}: {_e}")
         return []
@@ -7820,7 +8473,7 @@ def reconcile_queued_a2a(repo_key: str = "") -> list:
     _prev_reentry = getattr(_drain_reentry, "active", False)
     try:
         parsed_rows = [p for p in (_parse_queued_row(r) for r in rows) if p]
-        if not parsed_rows:
+        if not parsed_rows and not capacity_rows:
             return []
         _drain_reentry.active = True
         _prior_seqs = sorted({s for p in parsed_rows for s in p[6]})
@@ -7853,6 +8506,22 @@ def reconcile_queued_a2a(repo_key: str = "") -> list:
             _prior = _linked_seqs[0]
             if _claim_and_dispatch_queued(qseq, _repo, agent_type, issue_id,
                                           payload, qinfo, _prior):
+                dispatched.append(qseq)
+        for row in capacity_rows:
+            qseq, _repo, agent_type, issue_id, payload_raw = row
+            try:
+                payload = json.loads(payload_raw or "{}")
+            except Exception:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            qinfo = payload.get("_capacity_busy")
+            if not isinstance(qinfo, dict) or not qseq or not _repo:
+                continue
+            if not _capacity_busy_retry_due(qinfo):
+                continue
+            if _dispatch_capacity_busy_queued(
+                    qseq, _repo, agent_type or "", issue_id or "", payload, qinfo):
                 dispatched.append(qseq)
         if dispatched:
             log.info(f"a2a queue reconcile: dispatched {len(dispatched)} stranded queued "
@@ -8260,6 +8929,13 @@ def _run_card_node_backoff_retry(params: dict) -> bool:
 
 def _reconcile_scene_plugin_declarations(seq, scene_id, agent_type, repo_key,
                                          engine_id, pool_engine_ids, user_id=0):
+    """把场景节点声明的插件合并进本次派发目标 runtime 的期望插件列（Issue #6913）。
+
+    必须在引擎/池最终确定之后调用：智能推荐路径的池在推荐分支才派生，提前调用会
+    漏掉推荐派发的目标。合并幂等且走 CAS，失败不阻断派发主链。目标集为空（默认
+    未绑定场景）时由 reconcile 按角色广播候选解析。返回显式信号
+    ``{"reconciled", "declared_not_loaded"}``，供派发结果留痕。
+    """
     out = {"reconciled": 0, "declared_not_loaded": []}
     if not scene_id:
         return out
@@ -8267,6 +8943,8 @@ def _reconcile_scene_plugin_declarations(seq, scene_id, agent_type, repo_key,
     try:
         from src.domains.runtime.engine.plugin_state import (
             parse_runtime_ids, reconcile_declared_plugins)
+        # parse_runtime_ids 自身接受 JSON 串/列表且丢弃脏条目，不抛异常；
+        # 非法的 engine_id 解析为空后回落 pool_engine_ids，不静默丢掉池目标。
         if engine_id:
             ids = parse_runtime_ids([engine_id])
         if not ids and pool_engine_ids:
@@ -8327,6 +9005,7 @@ def _qa_review_pipeline_dedupe(repo_key: str, seq: int, evt: dict,
                     f"seq={seq} pr=#{_pr}: {e}")
         return {}
     return _out if isinstance(_out, dict) and _out.get("fold") else {}
+
 
 
 def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
@@ -8621,7 +9300,6 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
         "ACCOUNT": _resolved_account,
         **resolve_task_server_env(runtime_id),
     }
-    _inject_work_branch_env(env_extra, repo_key, issue_id, where="enqueue")
     _pr_sub_scene_id = str(evt.get("_pr_sub_scene_id", "") or "")
     _pr_target_scene_id = ""
     _pr_target_scene_name = ""
@@ -8634,10 +9312,15 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
             evt["_pr_target_scene_id"] = _pr_target_scene_id
             evt["_pr_target_scene_name"] = _pr_target_scene_name
             evt["_pr_target_scene_resolved"] = True
+    _inject_work_branch_env(env_extra, repo_key, issue_id, where="enqueue",
+                            scene_id=scene_id,
+                            scene_id_override=_pr_sub_scene_id or scene_id,
+                            evt=evt)
     _inject_scene_env(env_extra, repo_key, issue_id, agent_type,
-                      scene_id_override=_pr_sub_scene_id,
+                      scene_id_override=(_pr_sub_scene_id or scene_id),
                       target_scene_id=_pr_target_scene_id,
                       target_scene_name=_pr_target_scene_name)
+    _persist_event_a2a_baseline_payload(env_extra, evt, seq, repo_key)
     try:
         _payload_in = evt.get("payload") if isinstance(evt.get("payload"), dict) else evt
         _disp_id = (evt.get("dispatch_id") or (_payload_in.get("dispatch_id") if isinstance(_payload_in, dict) else 0))
@@ -8713,6 +9396,12 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
 
     try:
         _pool_tag = agent_type if is_plugin_mode() else ""
+        # Issue #5030 / #6190：取键口径统一 type / event_type——从 events 表重建的 evt
+        # 只有 event_type 键，单读 type 会让直派/重派的任务行 event_type 落空，进而使
+        # DEVOPS_EVENT_TYPE 为空（enqueue_task 内部另有按 event_seq 兜底，两者互补）。
+        # Issue #6851：改用统一解析（evt → events 行 → chat 内在来源），把真值同时写进
+        # 任务行与 env 快照，使 direct 与 worker 同源——快照带值后即使任务行/回查都落空，
+        # 运行侧仍能拿到事件类型，不再反推入口。
         _task_event_type = resolve_dispatch_event_type(evt, seq, agent_type)
         if takeover_placeholder:
             from src.domains.runtime.engine.takeover_window import (
@@ -8742,6 +9431,11 @@ def _enqueue_pipeline_task(repo_key, seq, agent_type, backend, skill_name, evt,
         if _task_event_type and not takeover_placeholder:
             env_extra["DEVOPS_EVENT_TYPE"] = _task_event_type
         _inject_qa_action_env(env_extra, agent_type, _task_event_type, evt)
+        # Issue #6851：任务行与 env 快照同源写入真实事件类型（空值不写空串，交由
+        # executor 契约告警），worker/direct 直接从快照读取，无需再反查。接管占位
+        # 任务用的是占位事件类型而非真实来源，不写入快照。
+        if _task_event_type and not takeover_placeholder:
+            env_extra["DEVOPS_EVENT_TYPE"] = _task_event_type
         tid = enqueue_task(
             agent_session_id=session.get("id") or "",
             runtime_id=runtime_id,
@@ -8801,6 +9495,11 @@ def _resolve_scene_id(repo_key: str, issue_id: str = "") -> str:
 
 def _apply_dispatch_declaration_tail(env_extra: dict, *, repo_key: str, issue_id: str,
                                      agent_type: str, scene_id: str, fields) -> None:
+    """Issue #6890：在场景注入之后统一执行「声明→注入→校验→审计」。
+
+    部署/模型声明来自场景 custom_fields；组织成对注入按场景归属判定。
+    审计记录（仅变量名/状态）并入同一份快照，任务详情无需回查场景即可展示。
+    """
     from src.domains.runtime.pipeline.dispatch_env_declaration import (
         append_dispatch_env_audit,
         apply_dispatch_env_declarations,
@@ -8830,6 +9529,8 @@ def _apply_dispatch_declaration_tail(env_extra: dict, *, repo_key: str, issue_id
     except Exception as _oae:
         log.warning(f"dispatch env org apply failed scene={scene_id}: {_oae}")
     append_dispatch_env_audit(env_extra, records)
+    # 组装出的 AI_MODELS 携带密钥组件，名字不带敏感后缀，hermes ACP 白名单不会按
+    # GRAPE_/REPO_ 前缀放行；登记到注入侧 allow 清单才能到达执行侧。
     if env_extra.get("AI_MODELS"):
         try:
             import json as _allow_json
@@ -8858,9 +9559,29 @@ def _inject_qa_action_env(env_extra: dict, agent_type: str = "",
         env_extra["RUNTIME_QA_NODE_ACTION"] = act
 
 
+
 def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
                       agent_type: str = "", scene_id_override: str = "",
                       target_scene_id: str = "", target_scene_name: str = "") -> None:
+    """注入场景相关环境变量：GRAPE_SCENE_ID + 高级选项 custom_fields（Issue #236 直接注入）。
+
+    值不暴露在 prompt 文本里，agent 通过 printenv / os.environ 直接读取。
+    - GRAPE_SCENE_ID：当前 Issue 绑定的场景标识；未选定注入空串（不回落 default，agent 判「未判定」）。
+    - TARGET_SCENE_ID / TARGET_SCENE（Issue #5984）：PR 订阅派发解析出的「本次回归要验证
+      的目标场景」，仅非空时注入；普通 Issue 派发不传这两个参数 → 不注入，语义不变。
+    - custom_fields：以自定义变量名（name）直接作为环境变量名注入（如 MY_API_KEY=xxx）。
+      注入前做二次冲突/大写校验（兜底存量或旁路数据），冲突项跳过并告警。
+      scope 过滤：字段 scope 含 "all" 或含当前 agent_type 才注入；scope 为空/未传
+      agent_type 时全量注入（保持现状行为）。
+    - scene_id_override（Issue #427）：PR 订阅派发任务的订阅场景。PR 有关联 Issue 时
+      issue_id 会解析为真实 Issue 编号，场景被误判为 Issue 场景，订阅场景 custom_fields
+      （口令/IP 等）全部丢失；显式传入订阅场景（evt._pr_sub_scene_id）短路 issue_id
+      解析。空串/未传 → 回退现有 _resolve_scene_id 逻辑，普通任务零破坏。
+    Issue #6007：订阅场景被重建/删除后，override 旧 id 同样会 404。此处先经注册表
+    统一入口复核并接续同名替代；无法接续时回退普通 Issue 场景解析，绝不注入旧 id。
+    （`reconcile_task_scene_env` 仍跳过 PR 订阅任务：订阅场景语义由订阅配置决定，
+    不按 Issue 归属改写，属本 Issue 范围外的显式豁免，见同名回归用例。）
+    """
     scene_id = ""
     fields: list = []
     try:
@@ -8883,6 +9604,9 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
                 env_extra, repo_key=repo_key, issue_id=issue_id,
                 agent_type=agent_type, scene_id="", fields=[])
             return
+        # Issue #2266：组织流水线技能需要 org 上下文（org-intake/org-dispatch 读 ORG_ID）。
+        # 成对注入统一在 _apply_dispatch_declaration_tail 的 apply_org_env 单点完成，此处不再
+        # 重复解析，否则同一份 ORG_ID/GRAPE_ORG_ID 会被写两次、口径分散。
         from src.kernel.scene_custom_env import (
             audit_custom_field_injection,
             is_upper_name,
@@ -8900,6 +9624,11 @@ def _inject_scene_env(env_extra: dict, repo_key: str, issue_id: str = "",
             env_extra["GRAPE_WORK_BRANCH"] = _declared_wb
             env_extra.pop("GRAPE_WORK_BRANCH_MISSING", None)
             env_extra.pop("GRAPE_WORK_BRANCH_RESOLVE_FAILED", None)
+            if not str(env_extra.get("GRAPE_WORK_BRANCH_SOURCE") or "").strip() or \
+                    env_extra.get("GRAPE_WORK_BRANCH_SOURCE") == "payload":
+                env_extra["GRAPE_WORK_BRANCH_SOURCE"] = (
+                    "scene_override" if scene_id_override else "scene_declared")
+            env_extra.pop("GRAPE_WORK_BRANCH_PAYLOAD", None)
         opts = get_scene_advanced_options(repo_key, scene_id)
         if not opts:
             _apply_dispatch_declaration_tail(
@@ -9105,7 +9834,8 @@ def _issue_implementation_repo_from_evt(evt: dict) -> dict:
 def build_task_env(repo_key: str, agent_type: str, issue_id: str, runtime_id: int = 0,
                    account: str = "", issue_number: str = "", pr_number: str = "",
                    scene_id_override: str = "", suppress_account_alerts: bool = False,
-                   workspace_strict: str = "", event_type: str = "") -> dict:
+                   workspace_strict: str = "", event_type: str = "",
+                   evt: dict | None = None) -> dict:
     import json as _json
     env = {}
     from src.kernel.repo_key import derive_repo_identity as _derive_env
@@ -9132,9 +9862,14 @@ def build_task_env(repo_key: str, agent_type: str, issue_id: str, runtime_id: in
     from src.kernel.prompt_builder import resolve_task_server_env
     env.update(resolve_task_server_env(runtime_id))
 
-    _inject_work_branch_env(env, repo_key, issue_id, where="build_task_env")
+    _scene_override = str(scene_id_override or "").strip()
+    if not _scene_override and isinstance(evt, dict):
+        _scene_override = str(evt.get("_pr_sub_scene_id") or evt.get("scene_id")
+                              or evt.get("_scene_id") or "").strip()
+    _inject_work_branch_env(env, repo_key, issue_id, where="build_task_env",
+                            scene_id_override=_scene_override, evt=evt)
     _inject_scene_env(env, repo_key, issue_id, agent_type,
-                      scene_id_override=scene_id_override)
+                      scene_id_override=_scene_override)
     _inject_baseline_resolution_env(env, {}, repo_key, issue_id, agent_type,
                                     where="build_task_env")
     try:
@@ -9142,6 +9877,7 @@ def build_task_env(repo_key: str, agent_type: str, issue_id: str, runtime_id: in
             augment_and_inject_target,
             resolve_dispatch_context,
         )
+        # Issue #6853：Issue 级实现仓声明（carried_context）也要成为目标落点。
         _tctx = resolve_dispatch_context(
             repo_key, issue_id, "", carried=_issue_implementation_repo(repo_key, issue_id))
         _linked = _task_linked_repos(repo_key, issue_id, {}, _tctx)
@@ -9251,7 +9987,7 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
             apply_attachment_prompt, materialize_attachments, parse_attachments,
         )
         _atts = parse_attachments(evt.get("attachments"))
-        if agent_type not in ("vod", "issue", "coding"):
+        if to_role(agent_type) not in CONTEXT_CONSUMERS:
             _atts = []
         if not _atts:
             from src.domains.runtime.issues_center import collect_task_attachments
@@ -9270,6 +10006,11 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
         log.warning(f"direct attachment materialize failed for {repo_key}: {e}")
 
     skill_dir = os.path.join(ws, ".skills")
+    # Issue #7035：与 worker/云沙箱共用同一落盘裁决——工位若本身是 git 工作树且该
+    # 目录会被跟踪，则改道运行时旁路目录，后续所有写入与 {{SKILL_DIR}} 都用它。
+    # 裁决失败已在 resolve_skill_dir 内降级为原目标并记 WARNING。
+    from src.domains.runtime.agents.materializer.skill_dir_guard import resolve_skill_dir
+    skill_dir = resolve_skill_dir(skill_dir, repo_dir=ws, log_tag="direct")
     from src.domains.runtime.engine.skill_materialize import (
         SKILL_CONSISTENCY_KEY,
         emit_cli_card_pointer,
@@ -9377,10 +10118,12 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                 if _mat.get("skill_id"):
                     _id_hint = (f" (fallback checker: "
                                 f"`grape skills detail --skill_id {_mat.get('skill_id')}`)")
+                from src.domains.runtime.engine.skill_materialize import skill_recovery_hint_text
                 _note = (f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir} "
                          f"({_mat.get('status')}): {_mat.get('detail')}.{_id_hint} "
-                         f"If skill files under this path are missing, fetch the skill via "
-                         f"`grape skills detail` or the platform skills API before proceeding.")
+                         f"If skill files under this path are missing, recover the full "
+                         f"skill package using the steps below. "
+                         f"{skill_recovery_hint_text(skill_name, skill_dir)}")
                 prompt += _note
                 log.warning(f"direct skill materialize {skill_name}: {_mat.get('status')} "
                             f"({_mat.get('detail')})")
@@ -9593,13 +10336,11 @@ def _cleanup_direct_workdir(repo_key: str, agent_type: str, issue_id: str = "",
     try:
         ws = get_agent_workdir(repo_key, agent_type, issue_id or "", pr_number)
         import shutil as _shutil
-        for _sub in (".skills", ".project-info", ".knowledge", ".org-context", "attachments"):
-            _p = os.path.join(ws, _sub)
-            try:
-                if os.path.isdir(_p):
-                    _shutil.rmtree(_p, ignore_errors=True)
-            except Exception:
-                pass
+        # 运行中任务仍引用该工位（含共享 cwd/后继会话）→ 保留 .skills 等物化目录。
+        from src.domains.runtime.engine.cleanup import drop_task_materialized_dirs
+        _mat_kept = drop_task_materialized_dirs(ws, exclude_task_id=task_id or "")
+        if _mat_kept:
+            return
         from src.domains.runtime.engine import repogit
         _num = repogit.issue_num_from(issue_id or "")
         _pr = _numeric_value(pr_number)
@@ -10559,6 +11300,18 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
         _title = f"{_role} redispatch: {_entry_skill}"
 
     _a2a_actor = _a2a_actor_for(evt, issue_id, repo_key)
+    _redispatch_wb = ""
+    try:
+        from src.api.session_store import get_scene_work_branch as _gswb_red
+        _redispatch_wb = str(_gswb_red(repo_key, scene_id=_scene_id) or "").strip()
+    except Exception:
+        _redispatch_wb = ""
+    _redispatch_payload = {"repository": evt.get("repository", ""), "issue_number": _issue_num,
+                           "account": _a2a_actor,
+                           "source_scene_id": _scene_id,
+                           "context": "智能推荐完成，重派执行完整工作流"}
+    if _redispatch_wb:
+        _redispatch_payload["work_branch"] = _redispatch_wb
     seq = append_event(
         repo_key=repo_key,
         event_type="a2a_event",
@@ -10568,9 +11321,7 @@ def _redispatch_vod_after_recommend(repo_key: str, issue_id: str, vod_skill: str
         agent_type=_role,
         actor=_a2a_actor,
         summary=f"智能推荐完成 → {_role.upper()} ({_entry_skill})",
-        payload={"repository": evt.get("repository", ""), "issue_number": _issue_num,
-                 "account": _a2a_actor,
-                 "context": "智能推荐完成，重派执行完整工作流"},
+        payload=_redispatch_payload,
         status="pending",
         entity_type="issue",
         skill=_entry_skill,
@@ -11307,6 +12058,14 @@ def _vcs_get_issue(repo_key: str, num: str, client=None, timeout: float = 30.0) 
                 pass
             return ("missing", {})
         _code = d.get("status_code") if isinstance(d, dict) else None
+        _text = ""
+        if isinstance(d, dict):
+            _text = str(d.get("error") or d.get("message") or d.get("detail") or "")
+        try:
+            from src.kernel import repo_archive as _archive
+            _archive_reason = _archive.classify(_code, _text) if _text else ""
+        except Exception:
+            _archive_reason = ""
         try:
             if _breaker.is_permanent_status(_code):
                 _breaker.note_permanent_failure(_rk, _code, operation="issue_read")
@@ -11315,5 +12074,3 @@ def _vcs_get_issue(repo_key: str, num: str, client=None, timeout: float = 30.0) 
         return ("unknown", {})
     except Exception:
         return ("unknown", {})
-
-

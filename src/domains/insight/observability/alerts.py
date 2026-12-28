@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import os
+import re
 import time
+import threading
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from src.kernel.config import log
+from src.kernel.env_values import env_positive_float, env_positive_int
 
 from src.domains.runtime import public as _rt_alerts
 from src.domains.mgmt import public as _mgmt_alerts
@@ -21,12 +24,55 @@ JOINT_LEDGER_TABLE = "grape_t_obs_incident_issues"
 JOINT_FAMILY_LOOKBACK_SEC = 6 * 3600
 _joint_fallback_last_hour: str = ""
 
+SERIAL_PR_AGE_WARNING_HOURS = 24.0
+SERIAL_PR_AGE_SEVERE_HOURS = 72.0
+SERIAL_PR_AGE_CRITICAL_HOURS = 168.0
+SERIAL_PR_AGE_TIERS = (SERIAL_PR_AGE_WARNING_HOURS,
+                       SERIAL_PR_AGE_SEVERE_HOURS,
+                       SERIAL_PR_AGE_CRITICAL_HOURS)
+
+_SHORT_CACHE_LOCK = threading.RLock()
+_SHORT_CACHE_TTL: float = env_positive_float("OBS_ALERT_SHORT_CACHE_TTL", 10.0)
+_SHORT_CACHE_MAX: int = env_positive_int("OBS_ALERT_SHORT_CACHE_MAX", 512)
+_SHORT_CACHE: Dict[str, Dict[Any, Tuple[float, Any]]] = {"rules": {}, "firing": {}}
+
+
+def _short_cache_get(bucket: str, key: Any) -> Tuple[Any, bool]:
+    with _SHORT_CACHE_LOCK:
+        hit = _SHORT_CACHE[bucket].get(key)
+        if hit is None:
+            return None, False
+        if (time.monotonic() - hit[0]) > _SHORT_CACHE_TTL:
+            _SHORT_CACHE[bucket].pop(key, None)
+            return None, False
+        return hit[1], True
+
+
+def _short_cache_put(bucket: str, key: Any, val: Any) -> Any:
+    now = time.monotonic()
+    with _SHORT_CACHE_LOCK:
+        table = _SHORT_CACHE[bucket]
+        table[key] = (now, val)
+        stale = [k for k, (ts, _) in list(table.items()) if (now - ts) > _SHORT_CACHE_TTL]
+        for k in stale:
+            table.pop(k, None)
+        while len(table) > _SHORT_CACHE_MAX:
+            table.pop(next(iter(table)))
+    return val
+
+
+def _short_cache_clear(bucket: str) -> None:
+    with _SHORT_CACHE_LOCK:
+        _SHORT_CACHE[bucket].clear()
+
+
 SEED_RULES: List[Dict[str, Any]] = [
     {
         "name": "task_stuck", "kind": "metric", "level": "user", "metric": "task_stuck",
         "comparator": "gt", "threshold": 0, "window_sec": 300, "for_sec": 300,
         "severity": "warning", "seed_source": "GrapeTaskStuck",
-        "description": "有任务运行超过 22 分钟（worker 默认单任务超时 1h，提前预警）",
+        "description": "有任务运行超过派生卡住阈值且持续无进展（双下界：运行时长 + 无进展时长，"
+                       "阈值随任务超时配置派生，口径同 grape_task_stuck 指标）",
     },
     {
         "name": "task_failure_rate", "kind": "metric", "level": "user", "metric": "task_failure_rate",
@@ -94,7 +140,35 @@ SEED_RULES: List[Dict[str, Any]] = [
         "comparator": "gt", "threshold": 0, "window_sec": 1800, "for_sec": 1800,
         "severity": "warning", "seed_source": "GrapeSerialPRBlocked",
         "description": "同仓库存在超过阈值（默认 4h）仍未合入/关闭的在途 PR，后序 issue 被串行阻塞；"
-                       "可开启 GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT 超时解除串行",
+                       "可开启 GRAPE_SERIAL_PR_RELEASE_ON_TIMEOUT 超时解除串行，或调人工放行端点"
+                       "（POST /api/obs/alerts/serial-pr/release）",
+    },
+    {
+        "name": "serial_pr_max_age_24h", "kind": "metric", "level": "user",
+        "metric": "serial_pr_max_age_hours",
+        "comparator": "gte", "threshold": SERIAL_PR_AGE_WARNING_HOURS,
+        "window_sec": 1800, "for_sec": 0,
+        "severity": "warning", "seed_source": "GrapeSerialPRMaxAge24h",
+        "description": "串行 PR 最长阻塞超过 24 小时（分级第一档）——待 review 的在途 PR 已拖过一天，"
+                       "需仓库责任人跟进",
+    },
+    {
+        "name": "serial_pr_max_age_72h", "kind": "metric", "level": "user",
+        "metric": "serial_pr_max_age_hours",
+        "comparator": "gte", "threshold": SERIAL_PR_AGE_SEVERE_HOURS,
+        "window_sec": 1800, "for_sec": 0,
+        "severity": "severe", "seed_source": "GrapeSerialPRMaxAge72h",
+        "description": "串行 PR 最长阻塞超过 72 小时（分级第二档）——后序 issue 已被串行卡住三天，"
+                       "需责任人升级处理",
+    },
+    {
+        "name": "serial_pr_max_age_168h", "kind": "metric", "level": "user",
+        "metric": "serial_pr_max_age_hours",
+        "comparator": "gte", "threshold": SERIAL_PR_AGE_CRITICAL_HOURS,
+        "window_sec": 1800, "for_sec": 0,
+        "severity": "critical", "seed_source": "GrapeSerialPRMaxAge168h",
+        "description": "串行 PR 最长阻塞超过 7 天（分级第三档）——串行发布门形同卡死，"
+                       "需人工放行或关闭该 PR",
     },
     {
         "name": "task_queue_backlog", "kind": "metric", "level": "user", "metric": "task_queued",
@@ -165,7 +239,9 @@ SEED_RULES: List[Dict[str, Any]] = [
         "name": "runtime_silent", "kind": "gap", "level": "user", "metric": "gap_runtime",
         "comparator": "gt", "threshold": 900, "window_sec": 0, "for_sec": 0,
         "severity": "warning", "seed_source": "GrapeGapRuntimeSilent",
-        "description": "引擎/设备超过 15 分钟没有心跳上报（可能是 worker 掉线或网络被挡）；"
+        "notify_channels": "feishu",
+        "escalate_json": '{"after_sec": 86400, "severity": "critical", "channels": "feishu"}',
+        "description": "引擎/设备超过静默阈值没有心跳上报（可能是 worker 掉线或网络被挡）；"
                        "从未上报过的凭证不算缺失，超过 7 天没上报视为已退役不再报",
     },
     {
@@ -174,6 +250,14 @@ SEED_RULES: List[Dict[str, Any]] = [
         "severity": "warning", "seed_source": "GrapeGapRepoSilent", "enabled": 0,
         "description": "近 6 小时有任务活动的仓库，最近 1 小时没有任何任务活动"
                        "（默认关闭：低活跃仓库天然长期无任务，开启前先看该仓库历史频率）",
+    },
+    {
+        "name": "logs_last_seen_at", "kind": "gap", "level": "platform",
+        "metric": "gap_logs_last_seen_at", "comparator": "gt", "threshold": 900,
+        "window_sec": 900, "for_sec": 0, "severity": "warning",
+        "seed_source": "GrapeLogsLastSeenAt",
+        "description": "obs_log 最新日志行距现在超过阈值且窗口内仍有任务终态"
+                       "（日志采集/入库可能断流）",
     },
     {
         "name": "task_success_rate_drop", "kind": "metric", "level": "user",
@@ -220,8 +304,25 @@ SEED_RULES: List[Dict[str, Any]] = [
         "metric": "completed_no_handoff",
         "comparator": "gt", "threshold": 0, "window_sec": 3600, "for_sec": 0,
         "severity": "warning", "seed_source": "GrapeCompletedNoHandoff",
-        "description": "近 1 小时同仓库有任务自报完成但既没交下一棒、也没挂待审核/待澄清"
-                       "（平台默认已自动补派下游；计数持续升高说明补派失败或无托管身份，需人工核查）",
+        "description": "近 1 小时同仓库有任务自报完成但既没交下一棒、也没挂待审核/待澄清，"
+                       "且没有被原会话续跑兜底自愈（已自愈不计入）；持续升高说明续跑"
+                       "不可用/被跳过或补派失败，需人工核查",
+    },
+    {
+        "name": "issue_awaiting_input_stale_warning", "kind": "metric", "level": "user",
+        "metric": "issue_awaiting_input_stale_24h",
+        "comparator": "gt", "threshold": 0, "window_sec": 300, "for_sec": 0,
+        "severity": "warning", "seed_source": "GrapeIssueAwaitingInputStale24h",
+        "description": "同仓库有需求停在 awaiting_input 超过 24 小时（等待用户输入超告警线，"
+                       "需核对是否真有待答问题并跟进指派人）",
+    },
+    {
+        "name": "issue_awaiting_input_stale_critical", "kind": "metric", "level": "user",
+        "metric": "issue_awaiting_input_stale_72h",
+        "comparator": "gt", "threshold": 0, "window_sec": 300, "for_sec": 0,
+        "severity": "critical", "seed_source": "GrapeIssueAwaitingInputStale72h",
+        "description": "同仓库有需求停在 awaiting_input 超过 72 小时（超过 SLA）：无待答问题的单"
+                       "由超时推进自动续办，确有待答问题的单需升级指派人/创建人处理",
     },
     {
         "name": "gsb_write_ambiguous_repeat", "kind": "metric", "level": "platform",
@@ -247,6 +348,10 @@ SEED_RULES: List[Dict[str, Any]] = [
                        "（联合事故：全局锁长持有把多上游一起拖成 5xx，需按事故建档处理）",
     },
 ]
+
+COMPLETED_NO_HANDOFF_LEGACY_DESC = (
+    "近 1 小时同仓库有任务自报完成但既没交下一棒、也没挂待审核/待澄清"
+    "（平台默认已自动补派下游；计数持续升高说明补派失败或无托管身份，需人工核查）")
 
 _COMPARATORS = {
     "gt": lambda v, t: v > t,
@@ -277,7 +382,12 @@ def _stale_window_default() -> int:
 STALE_FIRING_SECONDS = _stale_window_default()
 _SWEEP_UPDATE_CHUNK = 500
 
-STUCK_MINUTES = 22
+_RULE_DESCRIPTION_ALIGNMENT = {
+    "task_stuck": (
+        re.compile(r"^有任务运行超过\s*[0-9]+\s*分钟（worker 默认单任务超时 1h，提前预警）$"),
+    ),
+}
+
 FAILURE_WINDOW_SEC = 300
 MUTATION_WINDOW_SEC = 1800
 MUTATION_MIN_SAMPLES = 3
@@ -297,6 +407,23 @@ def _event_source(rule: Dict[str, Any]) -> str:
     if (rule.get("kind") or "metric") == "gap":
         return "gap"
     return "mutation" if str(rule.get("metric") or "").endswith("_mutation") else "monitor"
+
+
+_SERIAL_PR_LOG_STATE: Dict[str, Tuple[frozenset, int]] = {}
+
+
+def _serial_pr_age_tier(max_age_hours: float) -> int:
+    """Issue #6704：阻塞年龄落入的分级档位（0=未过 24h；1/2/3=24h/72h/7d）。"""
+    tier = 0
+    for t in SERIAL_PR_AGE_TIERS:
+        if float(max_age_hours or 0) >= t:
+            tier += 1
+    return tier
+
+
+SERIAL_PR_RULE_NAMES = frozenset({
+    "serial_pr_blocked", "serial_pr_max_age_24h", "serial_pr_max_age_72h",
+    "serial_pr_max_age_168h"})
 
 
 def _serial_pr_detail_text(repo_m: Dict[str, Dict], repo_key: str) -> str:
@@ -385,6 +512,35 @@ def seed_rules() -> int:
                     n += 1
         except Exception as e:
             log.warning(f"obs seed rule legacy migrate failed: {e}")
+        try:
+            c.execute("SELECT id, description FROM obs_alert_rules "
+                      "WHERE name='completed_no_handoff'")
+            stale = c.fetchone()
+            current = next((r["description"] for r in SEED_RULES
+                            if r["name"] == "completed_no_handoff"), "")
+            if stale and current and stale[1] == COMPLETED_NO_HANDOFF_LEGACY_DESC:
+                c.execute("UPDATE obs_alert_rules SET description=? WHERE id=?",
+                          (current, stale[0]))
+                if c.rowcount:
+                    log.warning("obs alert rule completed_no_handoff description migrated")
+                    n += 1
+        except Exception as e:
+            log.warning(f"obs seed rule completed_no_handoff migrate failed: {e}")
+        try:
+            c.execute("SELECT id, notify_channels, escalate_json FROM obs_alert_rules"
+                      " WHERE seed_source='GrapeGapRuntimeSilent'")
+            _seed = next((r for r in SEED_RULES if r["name"] == "runtime_silent"), {})
+            for _rid, _chans, _esc in c.fetchall():
+                _new_chans = (_chans or "").strip() or (_seed.get("notify_channels") or "")
+                _new_esc = (_esc or "").strip() or (_seed.get("escalate_json") or "")
+                if _new_chans != (_chans or "") or _new_esc != (_esc or ""):
+                    c.execute("UPDATE obs_alert_rules SET notify_channels=?, escalate_json=?"
+                              " WHERE id=?", (_new_chans, _new_esc, _rid))
+                    if c.rowcount:
+                        log.warning("obs alert rule runtime_silent notify/escalation backfilled")
+                        n += 1
+        except Exception as e:
+            log.warning(f"obs seed rule runtime_silent backfill failed: {e}")
         for r in SEED_RULES:
             try:
                 c.execute("SELECT id FROM obs_alert_rules WHERE name=?", (r["name"],))
@@ -393,18 +549,39 @@ def seed_rules() -> int:
                 c.execute(
                     "INSERT INTO obs_alert_rules (name, kind, level, metric, comparator, threshold,"
                     " window_sec, for_sec, severity, dim_filter, enabled, notify_channels,"
-                    " description, seed_source) VALUES (?,?,?,?,?,?,?,?,?,'',?,'',?,?)",
+                    " description, seed_source, escalate_json)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,'',?,?,?,?,?)",
                     (r["name"], r.get("kind") or "metric", r["level"], r["metric"],
                      r["comparator"], r["threshold"], r["window_sec"], r["for_sec"],
-                     r["severity"], int(r.get("enabled", 1)), r["description"], r["seed_source"]))
+                     r["severity"], int(r.get("enabled", 1)),
+                     r.get("notify_channels") or "", r["description"], r["seed_source"],
+                     r.get("escalate_json") or ""))
                 n += 1
             except Exception as e:
                 log.warning(f"obs seed rule {r['name']} failed: {e}")
+        for r in SEED_RULES:
+            patterns = _RULE_DESCRIPTION_ALIGNMENT.get(r["name"])
+            if not patterns:
+                continue
+            try:
+                c.execute("SELECT id, description FROM obs_alert_rules WHERE name=?",
+                          (r["name"],))
+                for rid, desc in c.fetchall():
+                    if not any(p.match(desc or "") for p in patterns):
+                        continue
+                    c.execute("UPDATE obs_alert_rules SET description=?, updated_at=?"
+                              " WHERE id=? AND description=?",
+                              (r["description"], _iso(_now()), rid, desc))
+            except Exception as e:
+                log.warning(f"obs align rule {r['name']} description failed: {e}")
         db.commit()
     return n
 
 
 def list_rules(level: str = "") -> List[Dict[str, Any]]:
+    cached, hit = _short_cache_get("rules", level)
+    if hit:
+        return [dict(r) for r in cached]
     from src.kernel.owner_db import db_pair
     db, db_lock = db_pair("insight")
     out: List[Dict[str, Any]] = []
@@ -425,7 +602,9 @@ def list_rules(level: str = "") -> List[Dict[str, Any]]:
             out = [dict(zip(cols, r)) for r in c.fetchall()]
     except Exception as e:
         log.warning(f"obs list_rules failed: {e}")
-    return out
+        return out
+    _short_cache_put("rules", level, out)
+    return [dict(r) for r in out]
 
 
 def set_rule_enabled(rule_id: int, enabled: bool) -> bool:
@@ -437,6 +616,7 @@ def set_rule_enabled(rule_id: int, enabled: bool) -> bool:
             c.execute("UPDATE obs_alert_rules SET enabled=?, updated_at=? WHERE id=?",
                       (1 if enabled else 0, _iso(_now()), int(rule_id)))
             db.commit()
+        _short_cache_clear("rules")
         return True
     except Exception as e:
         log.warning(f"obs set_rule_enabled failed: {e}")
@@ -452,6 +632,7 @@ def set_rule_threshold(rule_id: int, threshold: float) -> bool:
             c.execute("UPDATE obs_alert_rules SET threshold=?, updated_at=? WHERE id=?",
                       (float(threshold), _iso(_now()), int(rule_id)))
             db.commit()
+        _short_cache_clear("rules")
         return True
     except Exception as e:
         log.warning(f"obs set_rule_threshold failed: {e}")
@@ -467,6 +648,7 @@ def set_rule_notify(rule_id: int, channels: str) -> bool:
             c.execute("UPDATE obs_alert_rules SET notify_channels=?, updated_at=? WHERE id=?",
                       (channels or "", _iso(_now()), int(rule_id)))
             db.commit()
+        _short_cache_clear("rules")
         return True
     except Exception as e:
         log.warning(f"obs set_rule_notify failed: {e}")
@@ -499,6 +681,7 @@ def set_rule_policy(rule_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
             c.execute(f"UPDATE obs_alert_rules SET {sets}, updated_at=? WHERE id=?",
                       tuple(clean.values()) + (_iso(_now()), int(rule_id)))
             db.commit()
+        _short_cache_clear("rules")
         log.info(f"obs alert policy updated: rule={rule_id} {clean}")
         return {"ok": True, "errors": [], "applied": clean}
     except Exception as e:
@@ -506,27 +689,47 @@ def set_rule_policy(rule_id: int, payload: Dict[str, Any]) -> Dict[str, Any]:
         return {"ok": False, "errors": [str(e)], "applied": {}}
 
 
+def _default_repo_dims() -> dict[str, float]:
+    """仓库维度指标的默认全零底账（Issue #4890）。
 
-def _repo_metrics() -> Dict[str, Dict[str, float]]:
+    任何一个维度建立（仓库本轮有活动）就必须带上 `task_timeout` / `task_model_config_alert`
+    两键的 0.0——对齐 ②d `webhook_token_mismatch`（#3750）已验证口径「存在期内一律写 0.0」：
+    若无命中即键缺失，`evaluate_rules()` 会把该维度当"缺省"跳过，已 firing 的事件永远等不到
+    resolved（#4890 幽灵 firing 4–25 天的根因）。现有规则均为 `gt` 且阈值 ≥ 0，全 0 不会触发。
+    """
+    return {"task_stuck": 0.0, "task_queued": 0.0,
+            "task_timeout": 0.0, "task_model_config_alert": 0.0,
+            "issue_awaiting_input_stale_24h": 0.0,
+            "issue_awaiting_input_stale_72h": 0.0,
+            "_done": 0.0, "_bad": 0.0,
+            "_mut0_tot": 0.0, "_mut0_bad": 0.0,
+            "_mut1_tot": 0.0, "_mut1_bad": 0.0}
+
+
+def _repo_metrics_state() -> tuple[Dict[str, Dict[str, float]], bool, Dict[str, bool]]:
     from src.kernel.owner_db import db_pair
+    from src.kernel.config import (get_stuck_threshold_minutes,
+                                   get_task_no_progress_threshold_minutes)
     db, db_lock = db_pair("insight")
     now = _now()
-    stuck_bound = _iso(now - timedelta(minutes=STUCK_MINUTES))
+    sources_ok: Dict[str, bool] = {}
+    stuck_bound = _iso(now - timedelta(minutes=get_stuck_threshold_minutes()))
+    progress_bound = _iso(now - timedelta(minutes=get_task_no_progress_threshold_minutes()))
     fail_cutoff = _iso(now - timedelta(seconds=FAILURE_WINDOW_SEC))
     mut0_cutoff = _iso(now - timedelta(seconds=MUTATION_WINDOW_SEC))
     mut1_cutoff = _iso(now - timedelta(seconds=2 * MUTATION_WINDOW_SEC))
     model_config_cutoff = _iso(now - timedelta(seconds=MODEL_CONFIG_ALERT_WINDOW_SEC))
+
+    ok = True
 
     def _row(m: Dict[str, float]) -> Dict[str, float]:
         return m
 
     out: Dict[str, Dict[str, float]] = {}
     try:
-        for repo_key, queued, stuck in _rt_alerts.alerts_task_inflight(stuck_bound):
-            m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
-                                          "_done": 0.0, "_bad": 0.0,
-                                          "_mut0_tot": 0.0, "_mut0_bad": 0.0,
-                                          "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+        for repo_key, queued, stuck in _rt_alerts.alerts_task_inflight(
+                stuck_bound, progress_bound):
+            m = out.setdefault(repo_key, _default_repo_dims())
             _row(m)
             m["task_queued"] += float(queued or 0)
             m["task_stuck"] += float(stuck or 0)
@@ -537,45 +740,32 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
                 for repo_key, n in _rt_alerts.alerts_task_waiting_claim(
                         _iso(now - timedelta(seconds=_wc_wait)),
                         _iso(now - timedelta(seconds=_wc_no_session))):
-                    m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
-                                                  "_done": 0.0, "_bad": 0.0,
-                                                  "_mut0_tot": 0.0, "_mut0_bad": 0.0,
-                                                  "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+                    m = out.setdefault(repo_key, _default_repo_dims())
                     m["task_waiting_claim"] = (m.get("task_waiting_claim", 0.0)
                                                + float(n or 0))
         except Exception as _e:
+            ok = False
             log.warning(f"obs waiting-claim metric skipped: {_e}")
         for repo_key, status, n in _rt_alerts.alerts_task_terminal(fail_cutoff):
-            m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
-                                          "_done": 0.0, "_bad": 0.0,
-                                          "_mut0_tot": 0.0, "_mut0_bad": 0.0,
-                                          "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+            m = out.setdefault(repo_key, _default_repo_dims())
             cnt = float(n or 0)
             m["_done"] += cnt
             if (status or "").lower() != "completed":
                 m["_bad"] += cnt
         for repo_key, n in _rt_alerts.alerts_task_timeout(fail_cutoff, _TIMEOUT_FAIL_SIGNATURE):
-            m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
-                                          "_done": 0.0, "_bad": 0.0,
-                                          "_mut0_tot": 0.0, "_mut0_bad": 0.0,
-                                          "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+            m = out.setdefault(repo_key, _default_repo_dims())
             m["task_timeout"] = m.get("task_timeout", 0.0) + float(n or 0)
         for repo_key, n in _rt_alerts.alerts_task_model_config_alert(model_config_cutoff):
-            m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
-                                          "_done": 0.0, "_bad": 0.0,
-                                          "_mut0_tot": 0.0, "_mut0_bad": 0.0,
-                                          "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+            m = out.setdefault(repo_key, _default_repo_dims())
             m["task_model_config_alert"] = m.get("task_model_config_alert", 0.0) + float(n or 0)
         try:
             for repo_key, n in _rt_alerts.alerts_completed_no_handoff_split(
                     _iso(now - timedelta(seconds=COMPLETED_NO_HANDOFF_WINDOW_SEC)),
                     _iso(now - timedelta(seconds=COMPLETED_NO_HANDOFF_PRESENCE_SEC))):
-                m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
-                                              "_done": 0.0, "_bad": 0.0,
-                                              "_mut0_tot": 0.0, "_mut0_bad": 0.0,
-                                              "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+                m = out.setdefault(repo_key, _default_repo_dims())
                 m["completed_no_handoff"] = m.get("completed_no_handoff", 0.0) + float(n or 0)
         except Exception as cz:
+            ok = False
             log.warning(f"obs repo metric completed_no_handoff failed: {cz}")
         try:
             from src.domains.insight.observability import webhook_rejects as _wr
@@ -583,57 +773,46 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
                 _split = _wr.count_recent_split(db.cursor(), WEBHOOK_REJECT_WINDOW_SEC,
                                                 WEBHOOK_REJECT_PRESENCE_SEC)
             for repo_key, _n in _split.items():
-                m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
-                                              "_done": 0.0, "_bad": 0.0,
-                                              "_mut0_tot": 0.0, "_mut0_bad": 0.0,
-                                              "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+                m = out.setdefault(repo_key, _default_repo_dims())
                 m["webhook_token_mismatch"] = float(_n or 0)
         except Exception as _e:
+            ok = False
             log.warning(f"obs webhook reject metrics skipped: {_e}")
         try:
             _sb_cutoff = _iso(now - timedelta(seconds=SANDBOX_SETUP_WINDOW_SEC))
             for (repo_key, _reason, _provider, _failed, _retry, _exh) in \
                     _rt_alerts.alerts_sandbox_setup_metrics(_sb_cutoff):
-                m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
-                                              "_done": 0.0, "_bad": 0.0,
-                                              "_mut0_tot": 0.0, "_mut0_bad": 0.0,
-                                              "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+                m = out.setdefault(repo_key, _default_repo_dims())
                 m["sandbox_setup_failed"] = m.get("sandbox_setup_failed", 0.0) + float(_failed or 0)
                 m["sandbox_setup_retry_total"] = (m.get("sandbox_setup_retry_total", 0.0)
                                                   + float(_retry or 0))
                 m["sandbox_setup_retry_exhausted"] = (m.get("sandbox_setup_retry_exhausted", 0.0)
                                                       + float(_exh or 0))
         except Exception as _e:
+            ok = False
             log.warning(f"obs sandbox setup metrics skipped: {_e}")
         try:
             _sr_cutoff = _iso(now - timedelta(seconds=SANDBOX_SETUP_WINDOW_SEC))
             for (repo_key, _reason, _provider, _rq, _thr, _res) in \
                     _rt_alerts.alerts_sandbox_resource_metrics(_sr_cutoff):
-                m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
-                                              "_done": 0.0, "_bad": 0.0,
-                                              "_mut0_tot": 0.0, "_mut0_bad": 0.0,
-                                              "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+                m = out.setdefault(repo_key, _default_repo_dims())
                 m["sandbox_resource_requeued"] = (
                     m.get("sandbox_resource_requeued", 0.0) + float(_rq or 0))
         except Exception as _e:
+            ok = False
             log.warning(f"obs sandbox resource metrics skipped: {_e}")
         try:
             _ci_cutoff = _iso(now - timedelta(seconds=SANDBOX_SETUP_WINDOW_SEC))
             for (repo_key, _provider, _n) in \
                     _rt_alerts.alerts_sandbox_capacity_inconsistent(_ci_cutoff):
-                m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
-                                              "_done": 0.0, "_bad": 0.0,
-                                              "_mut0_tot": 0.0, "_mut0_bad": 0.0,
-                                              "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+                m = out.setdefault(repo_key, _default_repo_dims())
                 m["sandbox_capacity_inconsistent"] = (
                     m.get("sandbox_capacity_inconsistent", 0.0) + float(_n or 0))
         except Exception as _e:
+            ok = False
             log.warning(f"obs sandbox capacity inconsistent metrics skipped: {_e}")
         for repo_key, status, n0, n1 in _rt_alerts.alerts_task_mutation(mut0_cutoff, mut1_cutoff):
-            m = out.setdefault(repo_key, {"task_stuck": 0.0, "task_queued": 0.0,
-                                          "_done": 0.0, "_bad": 0.0,
-                                          "_mut0_tot": 0.0, "_mut0_bad": 0.0,
-                                          "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+            m = out.setdefault(repo_key, _default_repo_dims())
             bad = (status or "").lower() != "completed"
             m["_mut0_tot"] += float(n0 or 0)
             m["_mut1_tot"] += float(n1 or 0)
@@ -641,32 +820,79 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
                 m["_mut0_bad"] += float(n0 or 0)
                 m["_mut1_bad"] += float(n1 or 0)
     except Exception as e:
+        ok = False
         log.warning(f"obs repo metrics failed: {e}")
     try:
         _serial_metrics = _rt_alerts.serial_pr_block_metrics()
         if _serial_metrics is not None:
+            _sum_repos = 0
+            _sum_prs = 0
+            _oldest_repo = ""
+            _oldest_age = 0.0
             for _rk, _sm in _serial_metrics.items():
-                m = out.setdefault(_rk, {"task_stuck": 0.0, "task_queued": 0.0,
-                                         "_done": 0.0, "_bad": 0.0,
-                                         "_mut0_tot": 0.0, "_mut0_bad": 0.0,
-                                         "_mut1_tot": 0.0, "_mut1_bad": 0.0})
+                m = out.setdefault(_rk, _default_repo_dims())
                 m["serial_pr_blocked"] = float(_sm.get("serial_pr_blocked") or 0)
+                m["serial_pr_max_age_hours"] = float(_sm.get("max_age_hours") or 0)
                 m["_serial_pr_detail"] = _sm.get("blocked_items") or []
                 if m["serial_pr_blocked"] > 0:
                     _items = m["_serial_pr_detail"]
-                    log.info(
-                        f"serial_pr_blocked: repo={_rk} count={int(m['serial_pr_blocked'])} "
-                        f"prs={_sm.get('pr_numbers') or []} "
-                        f"issues={[it.get('issue_id') for it in _items if it.get('issue_id')]} "
-                        f"reasons={sorted({it.get('reason') for it in _items if it.get('reason')})} "
-                        f"oldest_pr={_sm.get('oldest_pr') or 0} "
-                        f"oldest_age_hours={_sm.get('max_age_hours') or 0} "
-                        f"release_on_timeout={_rt_alerts.serial_pr_release_allowed()}")
+                    _age = float(_sm.get("max_age_hours") or 0)
+                    _sum_repos += 1
+                    _sum_prs += int(m["serial_pr_blocked"])
+                    if _age > _oldest_age:
+                        _oldest_age = _age
+                        _oldest_repo = _rk
+                    _fp = frozenset(
+                        (it.get("pr_number"), it.get("reason")) for it in _items)
+                    _tier = _serial_pr_age_tier(_age)
+                    _prev = _SERIAL_PR_LOG_STATE.get(_rk)
+                    _line = (f"serial_pr_blocked: repo={_rk} "
+                             f"count={int(m['serial_pr_blocked'])} "
+                             f"prs={_sm.get('pr_numbers') or []} "
+                             f"issues={[it.get('issue_id') for it in _items if it.get('issue_id')]} "
+                             f"reasons={sorted({it.get('reason') for it in _items if it.get('reason')})} "
+                             f"oldest_pr={_sm.get('oldest_pr') or 0} "
+                             f"oldest_age_hours={_age} "
+                             f"release_on_timeout={_rt_alerts.serial_pr_release_allowed()}")
+                    if _prev is not None and _tier > _prev[1]:
+                        log.warning(_line)
+                    elif _prev is None or _fp != _prev[0]:
+                        log.info(_line)
+                    _SERIAL_PR_LOG_STATE[_rk] = (_fp, _tier)
+                else:
+                    _SERIAL_PR_LOG_STATE.pop(_rk, None)
+            if _sum_repos:
+                log.info(
+                    f"serial_pr_blocked_summary: blocked_repos={_sum_repos} "
+                    f"blocked_prs={_sum_prs} oldest_repo={_oldest_repo} "
+                    f"oldest_age_hours={_oldest_age} "
+                    f"release_on_timeout={_rt_alerts.serial_pr_release_allowed()}")
+            _seen = set(_serial_metrics.keys())
+            for _stale_rk in [k for k in _SERIAL_PR_LOG_STATE if k not in _seen]:
+                _SERIAL_PR_LOG_STATE.pop(_stale_rk, None)
             for _m in out.values():
                 _m.setdefault("serial_pr_blocked", 0.0)
+                _m.setdefault("serial_pr_max_age_hours", 0.0)
                 _m.setdefault("_serial_pr_detail", [])
+        else:
+            ok = False
     except Exception as _e:
+        ok = False
         log.warning(f"obs serial pr block metric skipped: {_e}")
+    try:
+        _aw_stale = _rt_alerts.alerts_issue_awaiting_input_stale()
+        if _aw_stale is not None:
+            for _metric in _REPO_DIM_METRICS:
+                sources_ok[_metric] = True
+            for _rk, _aw in _aw_stale.items():
+                m = out.setdefault(_rk, _default_repo_dims())
+                m["issue_awaiting_input_stale_24h"] = float(_aw.get("over_warn") or 0)
+                m["issue_awaiting_input_stale_72h"] = float(_aw.get("over_sla") or 0)
+            for _m in out.values():
+                _m.setdefault("issue_awaiting_input_stale_24h", 0.0)
+                _m.setdefault("issue_awaiting_input_stale_72h", 0.0)
+    except Exception as _e:  # noqa: BLE001
+        log.warning(f"obs awaiting-input stale metric skipped: {_e}")
     for m in out.values():
         tot = m["_done"]
         m["task_failure_rate"] = round(m["_bad"] / tot, 4) if tot else 0.0
@@ -678,7 +904,20 @@ def _repo_metrics() -> Dict[str, Dict[str, float]]:
             m.pop("task_success_rate_mutation", None)
     for _m in out.values():
         _m.setdefault("completed_no_handoff", 0.0)
+    return out, ok, sources_ok
+
+
+def _repo_metrics() -> Dict[str, Dict[str, float]]:
+    """采集仓库维度指标（保留模块级状态镜像以兼容既有调用方与测试）。"""
+    global _repo_metrics_ok
+    out, ok, sources_ok = _repo_metrics_state()
+    _repo_metrics_ok = ok
+    _repo_metric_sources_ok.clear()
+    _repo_metric_sources_ok.update(sources_ok)
     return out
+
+
+_repo_metrics_ok = True
 
 
 def _pool_usage(threads_connected, max_connections) -> float:
@@ -830,6 +1069,10 @@ def _platform_dim_metrics() -> Dict[str, Dict[str, float]]:
 
 _platform_dim_metrics_ok = True
 _PLATFORM_DIM_METRICS = frozenset({"runtime_credential_rejected"})
+_SILENCE_RESOLVE_USER_METRICS = frozenset({"task_timeout", "task_model_config_alert"})
+_REPO_DIM_METRICS = frozenset({"issue_awaiting_input_stale_24h",
+                               "issue_awaiting_input_stale_72h"})
+_repo_metric_sources_ok: dict[str, bool] = {}
 
 
 def cleanup_events(days: int = EVENT_RETENTION_DAYS) -> int:
@@ -1018,6 +1261,60 @@ def _resolve_open(c, rule_id: int, dim_key: str, now: datetime,
     c.execute("UPDATE obs_alert_events SET status='resolved', resolved_at=?, last_seen_at=?,"
               " updated_at=? WHERE id=?", (now_iso, now_iso, now_iso, int(row[0])))
     return True
+
+
+def _resolve_open_event(c, rule_id: int, dim_key: str, ev_id, now_iso: str,
+                        open_cache: dict, open_by_rule: dict,
+                        seen_ids: set | None = None) -> None:
+    """开放事件收口共口（#3750 val=None / else 未命中 / #3751 平台维兜底 / #4890
+    用户面静默兜底四处同型收敛）：置 resolved（仅动 status/resolved_at/last_seen_at/
+    updated_at，first_fired_at 历史口径不动）并同步本轮预取缓存；兜底路径传
+    seen_ids 时记入本轮已见集合（防同 tick 重复提名）。"""
+    c.execute("UPDATE obs_alert_events SET status='resolved', resolved_at=?, last_seen_at=?,"
+              " updated_at=? WHERE id=?", (now_iso, now_iso, now_iso, int(ev_id)))
+    open_cache.pop((rule_id, dim_key), None)
+    open_by_rule.get(rule_id, {}).pop(dim_key, None)
+    if seen_ids is not None:
+        seen_ids.add(int(ev_id))
+
+
+def _scan_open_event_policy(rule: Dict[str, Any], open_evs: Dict[str, Dict[str, Any]],
+                            new_events: List[Dict[str, Any]], seen_ids: set,
+                            now: datetime, detail_fn=None) -> None:
+    name = rule["name"]
+    metric = rule["metric"]
+    thr = float(rule["threshold"])
+    for _cached in list(open_evs.values()):
+        open_ev = dict(_cached)
+        open_ev.update({"rule_name": name, "level": rule.get("level") or "user",
+                        "metric": metric, "threshold": thr,
+                        "severity": rule.get("severity") or "warning"})
+        if int(open_ev["id"]) in seen_ids:
+            continue
+        esc = _policy.escalation_due(rule, open_ev, now)
+        if esc:
+            open_ev["escalated"] = True
+            open_ev["severity"] = esc["severity"]
+            open_ev["_escalate_channels"] = esc.get("channels") or ""
+            if detail_fn:
+                open_ev["detail"] = detail_fn(open_ev.get("repo_key") or "")
+            seen_ids.add(int(open_ev["id"]))
+            new_events.append(open_ev)
+            log.info(f"obs alert escalated: rule={name} dim={open_ev['dim_key']} "
+                     f"after={esc['after_sec']}s → {esc['severity']}")
+            continue
+        renominate = False
+        if int(open_ev.get("notify_deferred") or 0) == 1:
+            renominate = (not open_ev.get("last_notified_at")) and \
+                _policy.in_notify_window(
+                    _policy.parse_notify_window(rule.get("notify_window_json")), now)
+        elif _policy.repeat_due(rule, open_ev, now):
+            renominate = True
+        if renominate:
+            if detail_fn:
+                open_ev["detail"] = detail_fn(open_ev.get("repo_key") or "")
+            seen_ids.add(int(open_ev["id"]))
+            new_events.append(open_ev)
 
 
 
@@ -1321,8 +1618,48 @@ def fallback_scan_6h(now: Optional[datetime] = None) -> Dict[str, Any]:
     return out
 
 
+def _scan_gap_open_events(rules: List[Dict[str, Any]],
+                          open_cache: Dict[Tuple[int, str], Dict[str, Any]],
+                          new_events: List[Dict[str, Any]], seen_ids: set,
+                          now: datetime) -> None:
+    by_rule: Dict[int, Dict[str, Dict[str, Any]]] = {}
+    for (_rid, _dim), _ev in open_cache.items():
+        by_rule.setdefault(_rid, {})[_dim] = _ev
+    for r in rules:
+        if (r.get("kind") or "metric") != "gap":
+            continue
+        _scan_open_event_policy(
+            r, by_rule.get(int(r["id"]), {}), new_events, seen_ids, now)
+
+
+def count_firing_alert_events(ids: tuple[int, ...]) -> int:
+    """Count still-firing alert events among the given ids."""
+    from src.kernel.owner_db import db_pair
+    from src.kernel.session_manager import _is_mysql_backend
+    ids = tuple(int(i) for i in ids)
+    if not ids:
+        return 0
+    db, db_lock = db_pair("insight")
+    placeholders = ",".join("?" for _ in ids)
+    with db_lock:
+        c = db.cursor()
+        if _is_mysql_backend():
+            c.execute("SELECT 1 FROM information_schema.tables "
+                      "WHERE table_schema=DATABASE() AND table_name='obs_alert_events'")
+        else:
+            c.execute("SELECT 1 FROM sqlite_master WHERE name='obs_alert_events' "
+                      "AND type IN ('table','view')")
+        if c.fetchone() is None:
+            return 0
+        c.execute(
+            f"SELECT COUNT(*) FROM obs_alert_events WHERE id IN ({placeholders})"
+            " AND status='firing'", ids)
+        row = c.fetchone()
+    return int(row[0] or 0) if row else 0
+
+
 def evaluate_rules() -> Dict[str, Any]:
-    global _joint_fallback_last_hour
+    global _joint_fallback_last_hour, _repo_metrics_ok
     from src.kernel.owner_db import db_pair
     db, db_lock = db_pair("insight")
     now = _now()
@@ -1338,7 +1675,10 @@ def evaluate_rules() -> Dict[str, Any]:
         log.warning(f"obs evaluate: load rules failed: {e}")
         return {"fired": 0, "resolved": 0, "evaluated": 0, "skipped": 0}
 
-    repo_m = _repo_metrics()
+    repo_m, _repo_ok, _repo_src_ok = _repo_metrics_state()
+    _repo_metrics_ok = _repo_ok
+    _repo_metric_sources_ok.clear()
+    _repo_metric_sources_ok.update(_repo_src_ok)
     plat_m = _platform_metrics()
     plat_dims = _platform_dim_metrics()
 
@@ -1396,6 +1736,12 @@ def evaluate_rules() -> Dict[str, Any]:
 
                 if val is None:
                     _pending.pop(key, None)
+                    open_ev = _open_event(c, rule_id, dim_key, _open_cache)
+                    if (open_ev is not None and r.get("level") != "platform"
+                            and _repo_ok):
+                        _resolve_open_event(c, rule_id, dim_key, open_ev["id"], now_iso,
+                                            _open_cache, _open_by_rule)
+                        resolved += 1
                     skipped += 1
                     continue
 
@@ -1443,12 +1789,9 @@ def evaluate_rules() -> Dict[str, Any]:
                 else:
                     _pending.pop(key, None)
                     open_ev = _open_event(c, rule_id, dim_key, _open_cache)
-                    if open_ev is not None:
-                        _open_cache.pop((rule_id, dim_key), None)
-                        _open_by_rule.get(rule_id, {}).pop(dim_key, None)
-                        c.execute("UPDATE obs_alert_events SET status='resolved', resolved_at=?,"
-                                  " last_seen_at=?, updated_at=? WHERE id=?",
-                                  (now_iso, now_iso, now_iso, open_ev["id"]))
+                    if open_ev is not None and (r.get("level") == "platform" or _repo_ok):
+                        _resolve_open_event(c, rule_id, dim_key, open_ev["id"], now_iso,
+                                            _open_cache, _open_by_rule)
                         resolved += 1
 
             _prefix = f"{name}|"
@@ -1461,13 +1804,27 @@ def evaluate_rules() -> Dict[str, Any]:
                 for _odim, _oev in list(_open_by_rule.get(rule_id, {}).items()):
                     if _odim in _evaluated_dim_keys:
                         continue
-                    c.execute("UPDATE obs_alert_events SET status='resolved', resolved_at=?,"
-                              " last_seen_at=?, updated_at=? WHERE id=?",
-                              (now_iso, now_iso, now_iso, _oev["id"]))
+                    _resolve_open_event(c, rule_id, _odim, _oev["id"], now_iso,
+                                        _open_cache, _open_by_rule, _seen_ids)
                     resolved += 1
-                    _open_cache.pop((rule_id, _odim), None)
-                    _open_by_rule.get(rule_id, {}).pop(_odim, None)
-                    _seen_ids.add(int(_oev["id"]))
+
+            if (r.get("level") != "platform" and metric in _SILENCE_RESOLVE_USER_METRICS
+                    and _repo_ok):
+                for _odim, _oev in list(_open_by_rule.get(rule_id, {}).items()):
+                    if _odim in _evaluated_dim_keys:
+                        continue
+                    _resolve_open_event(c, rule_id, _odim, _oev["id"], now_iso,
+                                        _open_cache, _open_by_rule, _seen_ids)
+                    resolved += 1
+
+            if (r.get("level") != "platform" and metric in _REPO_DIM_METRICS
+                    and _repo_src_ok.get(metric)):
+                for _odim, _oev in list(_open_by_rule.get(rule_id, {}).items()):
+                    if _odim in _evaluated_dim_keys:
+                        continue
+                    _resolve_open_event(c, rule_id, _odim, _oev["id"], now_iso,
+                                        _open_cache, _open_by_rule, _seen_ids)
+                    resolved += 1
 
             try:
                 for _cached in list(_open_by_rule.get(rule_id, {}).values()):
@@ -1518,6 +1875,15 @@ def evaluate_rules() -> Dict[str, Any]:
         gap_stats = _gap.probe_all(_open_cache)
     except Exception as e:
         log.warning(f"obs gap probe failed: {e}")
+    _gap_events = gap_stats.get("events") or []
+    for _ge in _gap_events:
+        if int(_ge.get("id") or 0):
+            _seen_ids.add(int(_ge["id"]))
+    new_events.extend(_gap_events)
+    try:
+        _scan_gap_open_events(rules, _open_cache, new_events, _seen_ids, now)
+    except Exception as e:
+        log.warning(f"obs alert policy scan failed (gap): {e}")
 
     joint_stats: Dict[str, Any] = {"bucket": "", "http_5xx": 0, "lock_over": 0, "hit": False,
                                     "alert_new": 0, "ledger_new": 0, "replay": 0}
@@ -1586,16 +1952,19 @@ def _recipients_for_event(event: Dict[str, Any]) -> List[tuple]:
                     uids = _mgmt_alerts.mapped_feishu_user_ids()
     except Exception as e:
         log.warning(f"obs alert recipients lookup failed: {e}")
-        return []
+        return [], True
     out: List[tuple] = []
+    lookup_failed = False
     for uid in uids[:20]:
         try:
             oid = _get_feishu_open_id_by_user_id(uid)
-        except Exception:
-            oid = ""
+        except Exception as e:
+            lookup_failed = True
+            log.warning(f"obs alert feishu open_id lookup failed for user={uid}: {e}")
+            continue
         if oid:
             out.append((uid, oid))
-    return out
+    return out, lookup_failed
 
 
 def _mark_notified(event_ids: List[int], now_iso: str) -> None:
@@ -1615,6 +1984,22 @@ def _mark_notified(event_ids: List[int], now_iso: str) -> None:
         log.warning(f"obs mark notified failed: {e}")
 
 
+def _mark_escalated(event_ids: List[int], now_iso: str) -> None:
+    if not event_ids:
+        return
+    from src.kernel.owner_db import db_pair
+    db, db_lock = db_pair("insight")
+    try:
+        with db_lock:
+            c = db.cursor()
+            for eid in event_ids:
+                c.execute("UPDATE obs_alert_events SET escalated_at=?, updated_at=? WHERE id=?",
+                          (now_iso, now_iso, int(eid)))
+            db.commit()
+    except Exception as e:
+        log.warning(f"obs mark escalated failed: {e}")
+
+
 def _mark_deferred(event_id: int, now_iso: str) -> None:
     from src.kernel.owner_db import db_pair
     db, db_lock = db_pair("insight")
@@ -1628,16 +2013,29 @@ def _mark_deferred(event_id: int, now_iso: str) -> None:
         log.warning(f"obs mark deferred failed: {e}")
 
 
+def _mark_escalation_undeliverable(event_ids: List[int], rule_name: Any,
+                                   dim_key: Any, now_iso: str) -> None:
+    _mark_escalated(event_ids, now_iso)
+    log.info(f"obs alert escalation undeliverable: {rule_name} {dim_key}")
+
+
+def escalation_pending(rule: Dict[str, Any], ev: Dict[str, Any], now: Optional[datetime] = None) -> bool:
+    return _policy.escalation_pending(rule, ev, now)
+
+
 async def _send_event_text(rule: Dict[str, Any], ev: Dict[str, Any], text: str,
                            stats: Dict[str, int]) -> bool:
     chans = (rule.get("notify_channels") or "").strip()
     did_send = False
     if "feishu" in chans:
-        recipients = _recipients_for_event(ev)
+        recipients, lookup_failed = _recipients_for_event(ev)
+        if lookup_failed:
+            stats["failed"] += 1
         if not recipients:
-            stats["no_recipient"] += 1
-            log.info(f"obs alert feishu: 无可用收件人（仓库 {ev.get('repo_key') or 'global'} "
-                     f"无成员绑定飞书），仅记录: {text}")
+            if not lookup_failed:
+                stats["no_recipient"] += 1
+                log.info(f"obs alert feishu: 无可用收件人（仓库 {ev.get('repo_key') or 'global'} "
+                         f"无成员绑定飞书），仅记录: {text}")
         for uid, open_id in recipients:
             try:
                 from src.domains.runtime.issues_center import _resolve_user_chat_bot
@@ -1694,6 +2092,9 @@ async def notify_fired_events(events: List[Dict[str, Any]]) -> Dict[str, int]:
                         _db.commit()
                 except Exception:
                     pass
+                if ev.get("escalated"):
+                    _mark_escalation_undeliverable([int(ev["id"])], ev.get("rule_name"),
+                                                    ev.get("dim_key"), now_iso)
             continue
         if action == "defer":
             stats["deferred"] += 1
@@ -1708,11 +2109,18 @@ async def notify_fired_events(events: List[Dict[str, Any]]) -> Dict[str, int]:
             continue
 
         text = _event_text(ev, rule)
+        before_failed = int(stats.get("failed") or 0)
         did_send = await _send_event_text(rule, ev, text, stats)
         if did_send:
             log.info(f"obs alert notified: {text}")
             if int(ev.get("id") or 0):
                 _mark_notified([int(ev["id"])], now_iso)
+                if ev.get("escalated"):
+                    _mark_escalated([int(ev["id"])], now_iso)
+        elif (ev.get("escalated") and int(ev.get("id") or 0)
+              and int(stats.get("failed") or 0) <= before_failed):
+            _mark_escalation_undeliverable([int(ev["id"])], ev.get("rule_name"),
+                                            ev.get("dim_key"), now_iso)
     return stats
 
 
@@ -1728,18 +2136,30 @@ async def flush_aggregates() -> Dict[str, int]:
     now_iso = _iso(_now())
     for g in due:
         rule = _rule_by_name(g.get("rule_name") or "") or {}
+        if g.get("escalated") and g.get("escalate_channels"):
+            rule = {**rule, "notify_channels": g["escalate_channels"]}
         if not (rule.get("notify_channels") or "").strip():
-            stats["failed"] += 0
             log.info(f"obs aggregate summary (无渠道，仅记录): {_aggregate_text(g)}")
+            _mark_notified([int(x) for x in (g.get("event_ids") or [])], now_iso)
+            if g.get("escalated_ids"):
+                _mark_escalation_undeliverable([int(x) for x in g["escalated_ids"]],
+                                                g.get("rule_name"), "", now_iso)
             continue
         text = _aggregate_text(g)
         ev_like = {"repo_key": "", "repo_keys": g.get("repos") or [],
                    "rule_name": g.get("rule_name"), "level": g.get("level")}
+        before_failed = int(stats.get("failed") or 0)
         did_send = await _send_event_text(rule, ev_like, text, stats)
         stats["summaries"] += 1
         if did_send:
             log.info(f"obs aggregate notified: {text}")
         _mark_notified([int(x) for x in (g.get("event_ids") or [])], now_iso)
+        if g.get("escalated_ids"):
+            if did_send:
+                _mark_escalated([int(x) for x in g["escalated_ids"]], now_iso)
+            elif int(stats.get("failed") or 0) <= before_failed:
+                _mark_escalation_undeliverable([int(x) for x in g["escalated_ids"]],
+                                                g.get("rule_name"), "", now_iso)
     return stats
 
 
@@ -1985,6 +2405,33 @@ def list_events_all(status: str = "", limit: int = 100, repo: str = "",
     except Exception as e:
         log.warning(f"obs list_events_all failed: {e}")
     return out
+
+
+def resolve_serial_pr_events(repo_key: str) -> int:
+    """人工放行后收口该仓库的串行 PR firing 事件（Issue #6704）。返回收口条数。
+
+    覆盖 SERIAL_PR_RULE_NAMES 家族规则（明细 + 年龄分级三档）。下一轮求值指标归 0
+    也会自然 resolved，这里显式收口让放行动作立即生效（接口返回值可回显）。
+    """
+    from src.kernel.owner_db import db_pair
+    db, db_lock = db_pair("insight")
+    now_iso = _iso(_now())
+    try:
+        with db_lock:
+            c = db.cursor()
+            ph = ",".join("?" * len(SERIAL_PR_RULE_NAMES))
+            c.execute(
+                "UPDATE obs_alert_events SET status='resolved', resolved_at=?, last_seen_at=?,"
+                f" updated_at=? WHERE status='firing' AND rule_name IN ({ph}) AND repo_key=?",
+                (now_iso, now_iso, now_iso, *sorted(SERIAL_PR_RULE_NAMES), str(repo_key or "")))
+            n = int(getattr(c, "rowcount", 0) or 0)
+            db.commit()
+        if n:
+            log.info(f"serial pr release: resolved {n} firing events repo={repo_key}")
+        return n
+    except Exception as e:
+        log.warning(f"serial pr release: resolve events failed repo={repo_key}: {e}")
+        return 0
 
 
 def silence_event(event_id: int, minutes: int, user: Dict[str, Any]) -> bool:

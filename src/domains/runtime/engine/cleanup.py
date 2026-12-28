@@ -1,4 +1,4 @@
-import asyncio, contextlib, fnmatch, json, os, re, shutil, tempfile, time
+import asyncio, contextlib, fnmatch, json, math, os, re, shutil, tempfile, time
 
 from src.kernel import config, db_registry
 from src.kernel.agent_roles import ROLES, role_to_legacy
@@ -36,6 +36,17 @@ def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
                     f"falling back to {default}")
         return default
     return value
+
+
+def _env_int_opt(name: str) -> int | None:
+    """Env int with no hardcoded default — None when env unset."""
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        return int(float(raw))
+    except (TypeError, ValueError):
+        return None
 
 
 _TMP_JANITOR_MODES = ("on", "dry", "off")
@@ -90,6 +101,26 @@ _TMP_JANITOR_PATTERNS = _sanitize_tmp_patterns(
         _TMP_JANITOR_DEFAULT_PATTERNS,
     ) or "").split(","))
 _TMP_JANITOR_MAX_ITEMS = _env_int("SWEEPER_TMP_MAX_ITEMS", 2000)
+# Issue #7580：占用判定（子项 mtime 扫描）的单目录条目上限。扫描覆盖全部条目且均
+# 过期才能判定非占用；未穷尽扫描时保守保留，直到根目录年龄超过兜底 TTL 才回收，
+# 避免超大残留目录把单轮 sweeper 拖住又被永久保留；env 可调。
+# ── B2 C5-2: two sweeper constants — purely env-driven, NO hardcoded defaults (Issue #7537) ──
+# Override via SWEEPER_TMP_IN_USE_SCAN_LIMIT / SWEEPER_TMP_IN_USE_FALLBACK_TTL_SECONDS.
+# When env is unset the constant is None: scan limit None → exhaustive scan;
+# fallback TTL None → conservatively treat dir as in-use (safe).
+# This is NOT fail-open: the operator intentionally left these unconfigured;
+# production deployments MUST set both env variables
+# (see docs/issue-7520/pending-values.md).
+#
+# Five-source rationale (per B2 Gate 6):
+#   1. POSIX/标准: no standard defines tmp dir scan limits or reclaim TTL
+#   2. 仓内计数: no existing /tmp directory entry count distribution measurement
+#   3. 业务: Issue #7580 requires conservative reclaim to avoid killing active tasks
+#   4. 类比: OS getdents64 batch ~2048 entries; max task runtime ~2h → 7d TTL is ~84x headroom
+# 5. 实测: INSUFFICIENT DATA — no线上任务 /tmp 目录条目数分布与最长执行时长测量
+# No hardcoded default: operator tunes per environment after deployment measurement.
+_TMP_IN_USE_SCAN_LIMIT = _env_int_opt("SWEEPER_TMP_IN_USE_SCAN_LIMIT")  # None = no limit
+_TMP_IN_USE_FALLBACK_TTL_SECONDS = _env_int_opt("SWEEPER_TMP_IN_USE_FALLBACK_TTL_SECONDS")  # None = conservative
 
 _tmp_janitor_items_total = 0
 _tmp_janitor_bytes_total = 0
@@ -421,6 +452,57 @@ def _active_issue_sibling_tasks(repo_key: str, agent_type: str, issue_num,
                 and normalize_pr_number(_pr) == want_pr):
             out.add(str(rid))
     return out
+
+
+_MATERIALIZED_WORKDIR_SUBDIRS = (
+    ".skills", ".project-info", ".knowledge", ".org-context", "attachments",
+)
+
+
+def _paths_overlap(one: str, two: str) -> bool:
+    a = os.path.realpath(one).rstrip(os.sep)
+    b = os.path.realpath(two).rstrip(os.sep)
+    if not a or not b:
+        return False
+    return a == b or a.startswith(b + os.sep) or b.startswith(a + os.sep)
+
+
+def workdir_has_active_task(path: str, exclude_task_id: str = "") -> bool:
+    """该目录是否仍被未终态任务引用（任务 cwd 与目录相等或互为子目录）。
+
+    探测失败 fail-closed 返回 True：不确定是否仍有任务引用时保留目录，
+    避免任务执行中途 ``.skills`` 被清理。``exclude_task_id`` 用于任务自身终态
+    清理排除自己（调用清理时自身状态可能尚未落终态）。
+    """
+    if not path:
+        return False
+    ok, cwds = _query_active_task_cwds(exclude_task_id)
+    if not ok:
+        return True
+    return any(_paths_overlap(path, cwd) for cwd in cwds)
+
+
+def drop_task_materialized_dirs(cwd: str, exclude_task_id: str = "") -> bool:
+    """清理工位物化目录；仍被活跃任务引用或探测失败时返回 True 表示保留现场。"""
+    if not cwd or not os.path.isdir(cwd):
+        return False
+    try:
+        if workdir_has_active_task(cwd, exclude_task_id=exclude_task_id or ""):
+            log.info(f"workspace materialized dirs kept: active task reference "
+                     f"path={cwd}")
+            return True
+    except Exception as e:
+        log.warning(f"workspace materialized dirs kept: active task probe error "
+                    f"path={cwd}: {e}")
+        return True
+    for sub in _MATERIALIZED_WORKDIR_SUBDIRS:
+        p = os.path.join(cwd, sub)
+        try:
+            if os.path.isdir(p):
+                shutil.rmtree(p, ignore_errors=True)
+        except Exception as e:
+            log.warning(f"workspace materialized dir cleanup failed path={p}: {e}")
+    return False
 
 
 def _resolve_repo_git_token(repo_key: str) -> str:
@@ -938,6 +1020,9 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
                     _st, _ec, _tid = terminal_by_seq[s]
                     _out = _cascade_event_terminal(
                         _c2, s, _st, exit_code=_ec, task_id=_tid,
+                        failure_phase=("cancelled"
+                                       if str(_st or "").strip() == "cancelled"
+                                       else ""),
                         triggered_by=_cascade.TRIGGER_SWEEPER)
                     if _out is CASCADE_SKIPPED:
                         log.debug(f"sweeper: seq={s} cascade skipped (backoff or active "
@@ -982,6 +1067,9 @@ def _recover_stuck_events(dead: list, terminal_by_seq: dict, now_iso: str) -> in
                     _outcome = _cascade_event_terminal(
                         _fc, s, _rows[-1][0], exit_code=_rows[-1][1],
                         task_id=_rows[-1][2], ignore_backoff=True,
+                        failure_phase=("cancelled"
+                                       if str(_rows[-1][0] or "").strip() == "cancelled"
+                                       else ""),
                         triggered_by=_cascade.TRIGGER_SWEEPER)
                 if _outcome is CASCADE_SKIPPED:
                     log.debug(f"sweeper: seq={s} cascade skipped, retry next round")
@@ -1349,29 +1437,26 @@ _DEFAULT_BUILD_CACHE_MAX_BYTES = 2 * 1024 ** 3
 
 
 def _sweeper_env_int(name: str, default: int, minimum: int = 0) -> int:
+    """env 整数（``minimum`` 下限）；非数字与非有限值（inf/nan）一律回退默认。"""
     raw = (os.environ.get(name) or "").strip()
     if not raw:
         return default
     try:
-        return max(minimum, int(float(raw)))
+        val = float(raw)
     except (TypeError, ValueError):
         return default
+    if not math.isfinite(val):
+        return default
+    return max(minimum, int(val))
 
 
 def _path_size_bytes(path: str) -> int:
-    try:
-        if os.path.isfile(path):
-            return os.path.getsize(path)
-    except OSError:
-        return 0
-    total = 0
-    for dirpath, _dirnames, filenames in os.walk(path):
-        for name in filenames:
-            try:
-                total += os.path.getsize(os.path.join(dirpath, name))
-            except OSError:
-                continue
-    return total
+    """目录/文件体积（canonical 实现在 ``worktree_guard.path_size_bytes``）。
+
+    Issue #5263 QA Dedupe：与归档回收侧共用同一实现，不再各写一份。
+    """
+    from src.domains.runtime.engine import worktree_guard
+    return worktree_guard.path_size_bytes(path)
 
 
 def _iter_reset_archives(workspace: str | None = None):
@@ -1411,36 +1496,102 @@ def _iter_reset_archives(workspace: str | None = None):
             yield issue_dir, [os.path.join(issue_dir, d) for d in _subdirs(issue_dir)]
 
 
+def _repo_key_for_archive_root(archive_root: str,
+                               workspace: str | None = None) -> str:
+    base = os.path.abspath(workspace or config.WORKSPACE_DIR)
+    rel = os.path.relpath(os.path.abspath(archive_root), base)
+    if rel == "." or rel.startswith(os.pardir):
+        return ""
+    parts = [p for p in rel.split(os.sep) if p]
+    if len(parts) >= 2 and parts[-2:] == [".grape", "archive"]:
+        parts = parts[:-2]
+    if len(parts) < 3:
+        return ""
+    provider = parts[0]
+    bare = "/".join(parts[1:])
+    return f"{provider}:{bare}"
+
+
+def _enforce_archive_repo_total_caps(workspace: str | None = None) -> tuple[int, int]:
+    from src.domains.runtime.engine import worktree_guard
+    roots: dict = {}
+    for issue_dir, _dirs in _iter_reset_archives(workspace):
+        roots[os.path.dirname(issue_dir)] = True
+    cleaned = failed = 0
+    freed = 0
+    for archive_root in roots:
+        try:
+            stats = worktree_guard.enforce_archive_capacity(
+                archive_root,
+                repo_key=_repo_key_for_archive_root(archive_root, workspace))
+            cleaned += int(stats.get("removed") or 0)
+            freed += int(stats.get("bytes_freed") or 0)
+        except Exception as e:
+            failed += 1
+            log.warning(f"sweeper archive total-capacity failed {archive_root}: {e}")
+    if cleaned or failed:
+        log.info(f"sweeper archive total-capacity cleaned {cleaned} issue dir(s) "
+                 f"freed={freed}B failed={failed}")
+    return cleaned, failed
+
+
 def _prune_bundle_retention(workspace: str | None = None) -> tuple[int, int]:
+    """归档 bundle 保留上限：三层淘汰交回 worktree_guard，这里只做全局字节回收。
+
+    - 年龄 / 单工作区总量 / 份数三层保留（``GRAPE_WORKTREE_ARCHIVE_KEEP_DAYS``
+      / ``_MAX_MB`` / ``_KEEP``）只存在于归档侧 canonical 实现
+      ``worktree_guard.prune_archive_retention``，本 sweeper 每个 archive root
+      直接复用，**不另立 ``SWEEPER_*`` 开关**：两个 env 控同一策略必然分叉
+      （QA #2259 Required-1）。
+    - 只处理 ``worktree_guard.archive_snapshot_dirs``（``_SNAPSHOT_NAME_RE`` 命中）的
+      时间戳快照目录；bundle/patch/manifest 文件与运维手工放在同层的目录一律不碰。
+    - 全局字节上限回收时 **每 issue 最新一份永不删除**：bundle 是 reset 后未推送
+      commit / 未提交改动 / 未跟踪文件的唯一副本，磁盘压力下宁超上限也不丢副本
+      （QA #2259 Required-2）。
+    - 删除的份随后交 ``worktree_guard.repoint_issue_records`` 重指向：记录不得
+      引用已删快照（无幸存者则清空该字段）。
+
+    返回 ``(cleaned, failed)``。
+    """
     max_bytes = _sweeper_env_int("SWEEPER_BUNDLE_MAX_BYTES",
                                  _DEFAULT_BUNDLE_MAX_BYTES)
     cleaned = 0
     failed = 0
     from src.domains.runtime.engine import worktree_guard
-    entries: list[tuple[float, str, bool]] = []
+    _roots = set()
     for issue_dir, _dirs in _iter_reset_archives(workspace):
+        _roots.add(os.path.dirname(issue_dir))
         try:
-            cleaned += worktree_guard._prune_archive_snapshots(issue_dir)
             cleaned += worktree_guard.prune_wip_snapshots(issue_dir)
         except Exception as e:
             failed += 1
-            log.warning(f"sweeper bundle keep prune failed {issue_dir}: {e}")
+            log.warning(f"sweeper wip prune failed {issue_dir}: {e}")
+    for root in sorted(_roots):
+        try:
+            cleaned += worktree_guard.prune_archive_retention(root)
+        except Exception as e:
+            failed += 1
+            log.warning(f"sweeper archive retention failed {root}: {e}")
+    entries: list[tuple[float, str, str, bool]] = []
+    deleted: dict = {}
+    for issue_dir, _dirs in _iter_reset_archives(workspace):
         snapshots = worktree_guard.archive_snapshot_dirs(issue_dir)
         if not snapshots:
             continue
-        try:
-            newest = max(snapshots, key=os.path.getmtime)
-        except OSError:
-            newest = snapshots[-1]
+        newest = ""
+        for path in reversed(snapshots):
+            if worktree_guard._dir_size_bytes(path):
+                newest = path
+                break
         for path in snapshots:
             try:
                 ts = os.path.getmtime(path)
             except OSError:
                 ts = 0.0
-            entries.append((ts, path, path == newest))
+            entries.append((ts, path, issue_dir, path == newest))
     if max_bytes > 0 and entries:
-        total = sum(_path_size_bytes(p) for _ts, p, _keep in entries)
-        for _ts, path, protected in sorted(entries, key=lambda t: t[0]):
+        total = sum(_path_size_bytes(path) for _ts, path, _i, _keep in entries)
+        for _ts, path, issue_dir, protected in sorted(entries, key=lambda t: t[0]):
             if total <= max_bytes:
                 break
             if protected:
@@ -1450,9 +1601,16 @@ def _prune_bundle_retention(workspace: str | None = None) -> tuple[int, int]:
                 shutil.rmtree(path, ignore_errors=False)
                 total -= size
                 cleaned += 1
+                deleted.setdefault(issue_dir, set()).add(os.path.abspath(path))
             except Exception as e:
                 failed += 1
                 log.warning(f"sweeper bundle max-bytes prune failed {path}: {e}")
+        for issue_dir, gone in deleted.items():
+            try:
+                worktree_guard.repoint_issue_records(issue_dir, gone)
+            except Exception as e:
+                failed += 1
+                log.warning(f"sweeper archive record repoint failed {issue_dir}: {e}")
         if total > max_bytes:
             log.info(f"sweeper bundle retention stops at per-issue floor: "
                      f"{total}B > max {max_bytes}B (newest bundle per issue is kept)")
@@ -1460,7 +1618,6 @@ def _prune_bundle_retention(workspace: str | None = None) -> tuple[int, int]:
         log.info(f"sweeper bundle retention cleaned {cleaned} archive snapshot(s) "
                  f"(max={max_bytes}B)")
     return cleaned, failed
-
 
 def _archive_gc_retention(workspace: str | None = None) -> tuple[int, int]:
     from src.domains.runtime.engine import worktree_guard
@@ -1649,6 +1806,67 @@ def _sweep_opencode_state_db() -> dict:
             "freed_bytes": result.freed_bytes}
 
 
+def _prune_issue_archive_retention(workspace: str | None = None,
+                                   now: float | None = None) -> dict:
+    res = {"per_issue_dirs": 0, "per_issue_bytes": 0, "issue_dirs": 0,
+           "issue_bytes": 0, "ttl_dirs": 0, "ttl_bytes": 0, "cap_dirs": 0,
+           "cap_bytes": 0, "skipped_active": 0, "skipped_in_use": 0,
+           "skipped_touched": 0, "failed": 0, "active_probe_ok": True}
+    from src.domains.runtime.engine import worktree_guard
+    roots: set = set()
+    for issue_dir, _dirs in _iter_reset_archives(workspace):
+        roots.add(os.path.dirname(issue_dir))
+        try:
+            snap = worktree_guard._prune_archive_snapshots_stats(issue_dir)
+        except Exception as e:
+            res["failed"] += 1
+            log.warning(f"sweeper archive keep prune failed {issue_dir}: {e}")
+            continue
+        res["per_issue_dirs"] += snap.get("dirs", 0)
+        res["per_issue_bytes"] += snap.get("bytes", 0)
+        res["failed"] += snap.get("failed", 0)
+    if roots:
+        try:
+            stats = worktree_guard.archive_recycle_roots(sorted(roots), now=now)
+        except Exception as e:
+            res["failed"] += 1
+            res["active_probe_ok"] = False
+            log.warning(f"sweeper archive recycle failed "
+                        f"roots={len(roots)}: {e}")
+        else:
+            res["ttl_dirs"] += stats.get("ttl_dirs", 0)
+            res["ttl_bytes"] += stats.get("ttl_bytes", 0)
+            res["cap_dirs"] += stats.get("cap_dirs", 0)
+            res["cap_bytes"] += stats.get("cap_bytes", 0)
+            for key in ("skipped_active", "skipped_in_use", "skipped_touched",
+                        "failed"):
+                res[key] += stats.get(key, 0)
+            res["active_probe_ok"] = bool(
+                res["active_probe_ok"] and stats.get("active_probe_ok", True))
+    res["issue_dirs"] = res["ttl_dirs"] + res["cap_dirs"]
+    res["issue_bytes"] = res["ttl_bytes"] + res["cap_bytes"]
+    if res["per_issue_dirs"] or res["per_issue_bytes"]:
+        log.info(f"sweeper archive per-issue snapshots pruned "
+                 f"{res['per_issue_dirs']} snapshot(s) "
+                 f"{res['per_issue_bytes']}B")
+    if res["issue_dirs"] or not res["active_probe_ok"] or res["failed"]:
+        log.info(f"sweeper archive issue dirs pruned {res['issue_dirs']} "
+                 f"dir(s) {res['issue_bytes']}B "
+                 f"(ttl={res['ttl_dirs']} capacity={res['cap_dirs']}) "
+                 f"skipped_active={res['skipped_active']} "
+                 f"skipped_in_use={res['skipped_in_use']} "
+                 f"skipped_touched={res['skipped_touched']} "
+                 f"failed={res['failed']} "
+                 f"active_probe_ok={res['active_probe_ok']}")
+    return res
+
+
+def _archive_retention_counts() -> tuple:
+    """``_prune_issue_archive_retention`` 的 dict 结果折算成 (cleaned, failed)。"""
+    res = _prune_issue_archive_retention()
+    cleaned = int(res.get("per_issue_dirs", 0)) + int(res.get("issue_dirs", 0))
+    return cleaned, int(res.get("failed", 0))
+
 def _worker_log_files() -> list[str]:
     files: list[str] = [os.path.join(os.path.dirname(config.LOG_DIR), "worker.log")]
     gl = os.path.expanduser("~/grape-logs")
@@ -1680,8 +1898,9 @@ def _sweep_worker_logs() -> None:
 def sweep_disk_retention_once() -> dict:
     cleaned = failed = 0
     for name, fn in (("bundle", _prune_bundle_retention),
-                      ("build_cache", _prune_build_cache_retention),
-                      ("archive_gc", _archive_gc_retention)):
+                     ("archive_total", _enforce_archive_repo_total_caps),
+                     ("build_cache", _prune_build_cache_retention),
+                     ("archive_gc", _archive_gc_retention)):
         try:
             _c, _f = fn()
             cleaned += _c
@@ -1895,23 +2114,138 @@ def _active_task_status_sql() -> tuple[str, tuple]:
     return ",".join("?" for _ in ACTIVE_TASK_STATUSES), tuple(ACTIVE_TASK_STATUSES)
 
 
-def _query_active_task_ids() -> tuple[bool, set]:
+class _ActiveTaskProbe(tuple):
+
+    state: str
+    evidence: dict
+
+    def __new__(cls, lookup_ok: bool, ids: set, state: str = "",
+                evidence: dict | None = None):
+        obj = super().__new__(cls, (bool(lookup_ok), ids))
+        obj.state = state
+        obj.evidence = dict(evidence or {})
+        return obj
+
+
+_tmp_janitor_last_local_only_notice = 0.0
+
+
+def _janitor_db_identity(dialect: str) -> str:
+    try:
+        if dialect == "mysql":
+            from src.kernel import db_registry
+            name = db_registry.database_of("runtime") or os.environ.get("DEVOPS_DB_NAME", "")
+        else:
+            from src.kernel import session_manager as _sm
+            name = getattr(_sm, "_db_path", "") or _sm.default_db_path()
+    except Exception:
+        name = ""
+    return str(name or "unknown")
+
+
+def _query_active_task_ids() -> _ActiveTaskProbe:
     ids: set = set()
+    try:
+        from src.kernel.session_manager import _is_mysql_backend
+        dialect = "mysql" if _is_mysql_backend() else "sqlite"
+    except Exception:
+        dialect = "sqlite"
+    evidence = {
+        "db_identity": _janitor_db_identity(dialect),
+        "table_present": None,
+        "dialect": dialect,
+    }
     try:
         from src.kernel.bulk_read import reader
         placeholders, statuses = _active_task_status_sql()
         with reader() as c:
             c.execute(f"SELECT id FROM agent_tasks WHERE status IN ({placeholders})", statuses)
             ids = {str(r[0]) for r in c.fetchall() if r and r[0]}
-        return True, ids
+        evidence["table_present"] = True
+        state = "local_only" if dialect == "sqlite" else "controller_ok"
+        return _ActiveTaskProbe(True, ids, state, evidence)
     except Exception as e:
         from src.kernel.db_errors import missing_schema
         if missing_schema(e):
-            log.debug("sweeper: local agent_tasks unavailable, treating this round as "
-                      f"'no active tasks': {e}")
-            return True, ids
-        log.warning(f"sweeper active-task lookup failed: {e}")
-        return False, ids
+            evidence["table_present"] = False
+            log.debug("sweeper: agent_tasks table unavailable on this endpoint, "
+                      f"marking local_only (not no-active-tasks): evidence={evidence} err={e}")
+            return _ActiveTaskProbe(True, ids, "local_only", evidence)
+        log.warning(f"sweeper active-task lookup unreachable: evidence={evidence} err={e}")
+        return _ActiveTaskProbe(False, set(), "unreachable", evidence)
+
+
+def _normalize_active_task_probe(probe) -> tuple[str, set, dict]:
+    state = getattr(probe, "state", "") or ""
+    evidence = dict(getattr(probe, "evidence", {}) or {})
+    try:
+        lookup_ok, active_ids = probe
+    except Exception:
+        return "unreachable", set(), evidence
+    if state in ("controller_ok", "local_only", "unreachable"):
+        return state, active_ids, evidence
+    if not lookup_ok:
+        return "unreachable", set(), evidence
+    if not active_ids:
+        return "local_only", active_ids, evidence
+    return "controller_ok", active_ids, evidence
+
+
+def _path_in_protected(real: str, protected: set) -> bool:
+    """候选路径（realpath）是否落在受保护路径集合内（含其子路径）。
+
+    固定前缀清理与任务派生残留清理共用同一份保护口径，避免两套判定各自演进。
+    """
+    if real in protected:
+        return True
+    return any(real.startswith(base + os.sep) for base in protected)
+
+
+def _tmp_dir_in_use(path: str, now: float, ttl: int) -> bool:
+    """判定目录在 ttl 窗口内是否仍有写入（占用）。
+
+    Issue #7580：目录 mtime 只在增删条目时更新，长时命令持续**追加**日志不会改动
+    目录 mtime；只看根目录 mtime 会把仍在写的任务 /tmp 当残留删掉（门禁汇总行丢失）。
+    因此连带看子项 mtime，命中任一近期写入即视为占用。扫描设条目上限，未穷尽扫描
+    无法证明目录已无写入，保守判为占用；根目录年龄超过兜底 TTL 后允许兜底回收。
+    """
+    if ttl <= 0:
+        return False
+    cutoff = float(now) - float(ttl)
+    seen = 0
+    exhausted = False
+
+    def _mark_incomplete(_err) -> None:
+        nonlocal exhausted
+        exhausted = True
+
+    try:
+        for root, dirs, files in os.walk(path, followlinks=False,
+                                          onerror=_mark_incomplete):
+            for name in dirs + files:
+                seen += 1
+                if _TMP_IN_USE_SCAN_LIMIT is not None and seen > _TMP_IN_USE_SCAN_LIMIT:
+                    exhausted = True
+                    break
+                try:
+                    if os.lstat(os.path.join(root, name)).st_mtime >= cutoff:
+                        return True
+                except OSError:
+                    exhausted = True
+                    break
+            if exhausted:
+                break
+    except OSError:
+        exhausted = True
+    if not exhausted:
+        return False
+    try:
+        dir_mtime = os.path.getmtime(path)
+    except OSError:
+        return True
+    if _TMP_IN_USE_FALLBACK_TTL_SECONDS is None:
+        return True
+    return float(now) - dir_mtime < _TMP_IN_USE_FALLBACK_TTL_SECONDS
 
 
 def _sweep_opencode_tmpdirs(now: float, roots=None, probe=None) -> int:
@@ -1940,6 +2274,8 @@ def _sweep_opencode_tmpdirs(now: float, roots=None, probe=None) -> int:
                             continue
                         if not os.path.isfile(os.path.join(p, _SESSION_DIR_MARKER)):
                             continue
+                        if _tmp_dir_in_use(p, now, _TASK_TMPDIR_TTL_SECONDS):
+                            continue
                         _shutil.rmtree(p, ignore_errors=True)
                         cleaned += 1
                     elif os.path.isfile(p) or os.path.islink(p):
@@ -1954,13 +2290,21 @@ def _sweep_opencode_tmpdirs(now: float, roots=None, probe=None) -> int:
     return cleaned
 
 
-def _sweep_tmp_residuals() -> int:
+def _sweep_tmp_residuals(now: float | None = None, dir_prefixes=None,
+                         file_targets=None) -> int:
     import glob as _glob
     import time as _time
 
-    _TMP_TTL_SECONDS = 3600
-    _now = _time.time()
+    _TMP_TTL_SECONDS = _TMP_JANITOR_TTL_SECONDS
+    _now = _time.time() if now is None else float(now)
     cleaned = 0
+    # Issue #7580：固定前缀目录只在根 mtime 超 TTL 时才进入候选，但活跃任务可能持续向
+    # 其子项追加日志（如全量门禁的 pytest / 后台日志），根 mtime 不再更新 → 执行期被误删。
+    # 候选目录若仍有 ttl 内的子项写入即保留，任务结束后下一轮再统一回收。
+    _protected = {os.path.realpath(p) for p in _tmp_janitor_protected_paths()}
+
+    def _is_protected(candidate: str) -> bool:
+        return _path_in_protected(os.path.realpath(candidate), _protected)
 
     _cache_home = os.path.expanduser("~/.cache")
     _dir_prefixes = [
@@ -1983,13 +2327,19 @@ def _sweep_tmp_residuals() -> int:
         "/tmp/tirith-install-*",
         "/tmp/scene_sync_zip_*",
     ]
+    if dir_prefixes is not None:
+        _dir_prefixes = list(dir_prefixes)
     for pattern in _dir_prefixes:
         for path in _glob.glob(pattern):
             try:
                 mtime = os.path.getmtime(path)
                 if _now - mtime < _TMP_TTL_SECONDS:
                     continue
+                if _is_protected(path):
+                    continue
                 if os.path.isdir(path):
+                    if _tmp_dir_in_use(path, _now, _TMP_TTL_SECONDS):
+                        continue
                     shutil.rmtree(path, ignore_errors=True)
                     cleaned += 1
                 elif os.path.isfile(path):
@@ -2010,6 +2360,8 @@ def _sweep_tmp_residuals() -> int:
         "/tmp/blog-sys-*.tar.gz",
         "/tmp/.*.so",
     ]
+    if file_targets is not None:
+        _file_targets = list(file_targets)
     for pattern in _file_targets:
         for path in _glob.glob(pattern):
             try:
@@ -2108,32 +2460,38 @@ def _tmp_janitor_owned_by_active(name: str, active_ids: set) -> bool:
 
 def _sweep_tmp_task_residuals(now: float | None = None, roots=None, probe=None) -> int:
     global _tmp_janitor_items_total, _tmp_janitor_bytes_total
+    global _tmp_janitor_last_local_only_notice
     if _TMP_JANITOR_MODE == "off" or not _TMP_JANITOR_PATTERNS:
         return 0
     _now = time.time() if now is None else float(now)
     bases = list(roots) if roots is not None else [tempfile.gettempdir()]
-    _lookup_ok, active_ids = probe if probe is not None else _query_active_task_ids()
-    if not _lookup_ok:
-        log.warning("tmp janitor: active-task lookup failed, skipping this round "
-                    "(fail-closed, no deletion)")
+    probe = probe if probe is not None else _query_active_task_ids()
+    state, active_ids, evidence = _normalize_active_task_probe(probe)
+    if state == "unreachable":
+        log.warning("tmp janitor: active-task lookup unreachable, skipping this round "
+                    f"(fail-closed, no deletion, no TTL raise): evidence={evidence}")
         return 0
     _ttl = _TMP_JANITOR_TTL_SECONDS
-    if not active_ids:
+    if state == "local_only":
         _degraded_ttl = max(_ttl, 6 * 3600)
-        if _degraded_ttl != _ttl:
-            log.warning("tmp janitor: active-task set empty (worker-local DB may not "
-                        f"carry controller rows); degrading TTL {_ttl}s → {_degraded_ttl}s")
+        if _now - _tmp_janitor_last_local_only_notice >= max(_degraded_ttl, 1):
+            _tmp_janitor_last_local_only_notice = _now
+            log.warning(
+                "tmp janitor: active-task lookup local only "
+                "degraded_reason=worker_local_db_no_controller_rows "
+                f"db_identity={evidence.get('db_identity', 'unknown')} "
+                f"evidence={evidence}; raising TTL {_ttl}s -> {_degraded_ttl}s")
         _ttl = _degraded_ttl
+    elif not active_ids:
+        log.info("tmp janitor: controller active-task set empty, no active tasks; "
+                 f"TTL kept at {_ttl}s: evidence={evidence}")
     protected = {os.path.realpath(p) for p in _tmp_janitor_protected_paths()}
     items = 0
     freed = 0
     skipped = 0
 
     def _is_protected(p: str) -> bool:
-        real = os.path.realpath(p)
-        if real in protected:
-            return True
-        return any(real.startswith(base + os.sep) for base in protected)
+        return _path_in_protected(os.path.realpath(p), protected)
 
     for base in bases:
         if not os.path.isdir(base):
@@ -2162,6 +2520,11 @@ def _sweep_tmp_task_residuals(now: float | None = None, roots=None, probe=None) 
                     skipped += 1
                     continue
                 if _now - os.path.getmtime(p) < _ttl:
+                    continue
+                # Issue #7580：任务派生目录（qa*/pr*/verify* 等）根 mtime 可能已超 TTL，
+                # 但活跃任务仍向其子项追加日志 → 删除前复用子项占用判定，避免误删活跃目录。
+                if os.path.isdir(p) and _tmp_dir_in_use(p, _now, _ttl):
+                    skipped += 1
                     continue
                 size = _tmp_janitor_size(p)
                 if _TMP_JANITOR_MODE == "dry":
@@ -2221,6 +2584,12 @@ def _sweep_stale_workspace_repos() -> int:
     if not os.path.isdir(workspace):
         return 0
 
+    active_ok, active_cwds = _query_active_task_cwds()
+    if not active_ok:
+        log.warning("sweeper stale workspace sweep deferred: active-task lookup failed "
+                    "(fail-closed)")
+        return 0
+
     try:
         for owner in os.listdir(workspace):
             owner_dir = os.path.join(workspace, owner)
@@ -2233,6 +2602,8 @@ def _sweep_stale_workspace_repos() -> int:
                 _base_key = f"{owner}/{repo_name}"
                 from src.kernel.repo_key import repo_key_candidates
                 if any(_rk in active_repos for _rk in repo_key_candidates(_base_key)):
+                    continue
+                if any(_paths_overlap(repo_dir, cwd) for cwd in active_cwds):
                     continue
                 issues_root = os.path.join(repo_dir, "issues")
                 has_active_issue = False
@@ -2295,13 +2666,18 @@ def proc_orphan_metrics_snapshot() -> dict:
     return dict(_PROC_ORPHAN_SNAPSHOT)
 
 
-def _query_active_task_cwds() -> tuple[bool, set]:
+def _query_active_task_cwds(exclude_task_id: str = "") -> tuple[bool, set]:
     cwds: set = set()
     try:
         from src.kernel.bulk_read import reader
         placeholders, statuses = _active_task_status_sql()
+        sql = f"SELECT cwd FROM agent_tasks WHERE status IN ({placeholders})"
+        params = list(statuses)
+        if exclude_task_id:
+            sql += " AND id != ?"
+            params.append(str(exclude_task_id))
         with reader() as c:
-            c.execute(f"SELECT cwd FROM agent_tasks WHERE status IN ({placeholders})", statuses)
+            c.execute(sql, tuple(params))
             for row in c.fetchall():
                 if row and row[0]:
                     cwds.add(os.path.realpath(str(row[0])).rstrip(os.sep))
@@ -2309,9 +2685,9 @@ def _query_active_task_cwds() -> tuple[bool, set]:
     except Exception as e:
         from src.kernel.db_errors import missing_schema
         if missing_schema(e):
-            log.warning("sweeper proc-orphan active-task lookup failed (schema lag): %s", e)
+            log.warning("sweeper active-task cwd lookup failed (schema lag): %s", e)
         else:
-            log.warning(f"sweeper proc-orphan active-task lookup failed: {e}")
+            log.warning(f"sweeper active-task cwd lookup failed: {e}")
         return False, cwds
 
 

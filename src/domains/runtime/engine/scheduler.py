@@ -361,7 +361,11 @@ def _build_autopilot_prompt(task: dict, repo_key: str, repository: str) -> str:
                      f"布局为 {skill_name}/SKILL.md（主文件）与 {skill_name}/references/ 参考文件（同目录下）。\n")
         parts.append("**必须先执行**：用 read tool 读取该 SKILL.md，并严格执行其中的指令。\n")
         parts.append("若技能目录为空或文件缺失（降级下发，见 [Skill Materialization Notice]），"
-                     "改用 `grape skills detail` 或平台 skills API 取回技能内容，禁止无技能继续执行。\n")
+                     "`grape skills detail` 在 `content` 返回 SKILL.md 正文、`files` 仅为清单"
+                     "（不含脚本/references 正文），`--skill_id` 支持技能名或 id；需用响应里的 "
+                     "`zip_url` 整包下载解压恢复脚本与 references 并保留 Unix 权限位"
+                     "（`grape skills search --q <skill>` -> `grape skills detail --skill_id "
+                     "<skill> --json-out`），禁止无技能继续执行。\n")
 
     env_lines = []
     wb = task.get("work_branch", "")
@@ -1964,6 +1968,10 @@ def _classify_poll_timeout(c, exec_id: int, task_id, status: str,
         if _probe_row:
             _tag = (_probe_row[0] or _probe_row[1] or "").strip()
             _repo = _probe_row[2] or ""
+            # user_id 可能是 UUID 字符串（D105），裸 int() 抛 ValueError 会被下方
+            # queue_starve 探测的整段 except 吞成 warning，导致归因提前中断；
+            # 原始串直接传 probe_claim_candidates，由其内部 norm_uid 归一、
+            # has_user_id 拒空并保留 UUID 供 scope=user 匹配。
             _uid = _probe_row[3] or 0
             _created2 = _parse_iso_aware(_probe_row[4])
             if _created2:
@@ -2787,8 +2795,6 @@ def _requeue_workspace_preflight(*, task_id: str, repo_key: str, agent_type: str
                                  issue_id: str, skill: str = "", skill_id: int = 0,
                                  skill_files: str = "", cwd: str = "",
                                  env_extra: str = "", exec_mode: str = "") -> dict:
-    import json as _json
-
     out = {"status": "skipped", "cwd": cwd or "", "detail": "", "missing": []}
     try:
         from src.domains.runtime.engine import repogit
@@ -2835,7 +2841,10 @@ def _requeue_workspace_preflight(*, task_id: str, repo_key: str, agent_type: str
             base = repogit.repo_base_dir(repo_key)
         except Exception:
             base = ""
-        skill_root = os.path.join(ws, ".skills")
+        from src.domains.runtime.agents.materializer.skill_dir_guard import (
+            resolve_skill_dir)
+        skill_root = resolve_skill_dir(os.path.join(ws, ".skills"), repo_dir=ws,
+                                       log_tag="requeue_preflight")
         if not _assert_requeue_workspace_ready(
                 ws, is_git=_is_git, skill_root=skill_root, skill_name=skill,
                 base=base):
@@ -2867,7 +2876,8 @@ delivery_info=_delivery_info if _delivery_ctx else None,
                 return out
             ws = _wt
             out["cwd"] = ws
-            skill_root = os.path.join(ws, ".skills")
+            skill_root = resolve_skill_dir(os.path.join(ws, ".skills"), repo_dir=ws,
+                                           log_tag="requeue_preflight")
             _rebuilt = True
         else:
             try:
@@ -2891,11 +2901,10 @@ delivery_info=_delivery_info if _delivery_ctx else None,
             if _skill_origin:
                 evt["_skill_origin"] = _skill_origin
             try:
-                _sf = _json.loads(skill_files or "{}")
-                for _sn, _files in (_sf or {}).items():
-                    if isinstance(_files, dict) and "__obs_key__" in _files:
-                        evt["_skill_obs_key"] = _files["__obs_key__"]
-                        break
+                from src.domains.runtime.engine.agent import _select_obs_ref_key
+                _okey = _select_obs_ref_key(skill_files, skill)
+                if _okey:
+                    evt["_skill_obs_key"] = _okey
             except Exception:
                 pass
             try:

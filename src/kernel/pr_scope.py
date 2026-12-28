@@ -29,6 +29,11 @@ def pr_number_from_env_extra(value) -> str:
 
 
 def source_branch_from_payload(payload) -> str:
+    """事件 payload 的 PR head 分支 ref 解析（Issue #6873 收口，全仓唯一实现）。
+
+    兼容 ``pull_request.head.ref`` / ``merge_request.source_branch`` /
+    ``object_attributes.source_branch``；取不到返回空串。
+    """
     if not isinstance(payload, dict):
         return ""
     pr_obj = {}

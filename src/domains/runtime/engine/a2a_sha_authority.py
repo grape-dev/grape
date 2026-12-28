@@ -342,6 +342,7 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
             fields[SNAPSHOT_ERROR_FIELD] = base_error or ERROR_NO_BASE_SHA
     if delivery_ref:
         fields["delivery_ref"] = delivery_ref
+        # Issue #6873：显式携带 PR head ref，供下游工具核对本地分支与目标一致性。
         fields["pr_head_ref"] = delivery_ref
     if original_sha:
         fields["context_sha_original"] = original_sha
