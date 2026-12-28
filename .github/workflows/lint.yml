@@ -145,6 +145,8 @@ jobs:
           node tests/js/test_runtimes_device_effective_liveness.js
           # Sandbox template probe/effective status labels must stay localized (zh/en).
           node tests/js/test_sandbox_status_i18n.js
+          # Issue #8021: Loop skill picker scope filter, bounded preview cache, stale-response guard & 503 fallback.
+          node tests/js/test_issue_8021_skill_picker_preview.js
           node tests/js/test_issue_8062_status_i18n.js
       - name: "Issue #8062 runtime governance and device credential primitive (pytest)"
         # 逐文件白名单、无目录级兜底：去重仅展示层、归档过滤与恢复、凭据合并
