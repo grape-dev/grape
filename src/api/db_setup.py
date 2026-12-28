@@ -12867,6 +12867,14 @@ _NEW_TABLES.extend([
 ])
 
 from src.domains.mgmt.migrations.feedback_voice_columns import (
-    MIGRATION as _M_FEEDBACK_VOICE_COLUMNS,
+    add_feedback_voice_columns as _fn_feedback_voice_columns,
+    verify_feedback_voice_columns as _postcheck_feedback_voice_columns,
 )
-register_migration(**_M_FEEDBACK_VOICE_COLUMNS)
+register_migration(
+    version="202612280001",
+    name="voice-unified-feedback-columns",
+    kind="safe",
+    domains=("mgmt",),
+    fn=_fn_feedback_voice_columns,
+    post_check=_postcheck_feedback_voice_columns,
+)

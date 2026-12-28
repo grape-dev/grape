@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 553,
-  "min_endpoint_count": 497,
+  "endpoint_count": 554,
+  "min_endpoint_count": 498,
   "groups": [
     "a2a",
     "agents",
@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "Issue #7521/#7692/#7665: regenerate from current tree after a2a dispatch fix, issue backfill, pr rework bypass, and patrol group restoration",
-  "source_commit": "87509d22c4"
+  "change_reason": "voice unified feedback contract sync (#8142) on dev: FeedbackBody app_id/origin/kind, feedback_mine app_id/origin filters, feedback_delete voice withdrawal, track_voice retired 410 (new public path); version 2.3.1rc1 kept",
+  "source_commit": "9fb74037f0"
 }

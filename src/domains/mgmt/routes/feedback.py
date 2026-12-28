@@ -1069,7 +1069,7 @@ def my_feedback(
             select_cols += ["app_id", "origin"]
         with db_lock:
             c = db.cursor()
-            c.execute("SELECT COUNT(*) FROM user_feedback WHERE user_id=? AND is_deleted=0", (uid,))
+            c.execute("SELECT COUNT(*) FROM user_feedback" + where, tuple(params))
             total = c.fetchone()[0]
             c.execute(
                 f"SELECT {', '.join(select_cols)} FROM user_feedback{where} "

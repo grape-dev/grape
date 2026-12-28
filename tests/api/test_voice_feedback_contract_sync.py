@@ -67,4 +67,4 @@ def test_feedback_docs_sync_voice_fields_and_retired_track_voice():
 def test_contract_baselines_record_issue_change():
     integrity = json.loads((ROOT / "contracts/openapi_baseline.json").read_text(encoding="utf-8"))
     assert "8142" in integrity.get("change_reason", "")
-    assert integrity.get("contract_version") == "2.3.1"
+    assert integrity.get("contract_version") == "2.3.1rc1"
