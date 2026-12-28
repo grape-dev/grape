@@ -19,8 +19,8 @@ NORMALIZED_HELPERS = ("_a2a_guard_skip_response(", "_augment_a2a_dispatch_respon
                       "_a2a_skip_binding_mismatch(")
 
 INDIRECT = {
-    '_redirect["response"]': "_cross_pipeline_handoff",
-    '_a2a_stamp_degraded(_redirect["response"], _a2a_degraded)': "_cross_pipeline_handoff",
+    '_redirect["response"]': "_handoff_dispatch_and_respond",
+    '_a2a_stamp_degraded(_redirect["response"], _a2a_degraded)': "_handoff_dispatch_and_respond",
 }
 
 REQUIRED_FIELDS = ("handoff_result", "source_seq")

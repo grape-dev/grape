@@ -17,6 +17,13 @@ from src.kernel.repo_archive import (
     extract_request_id,
     recovery_guidance,
 )
+from src.kernel.upstream_repo import (
+    FAILURE_CATEGORY_UPSTREAM_REPO,
+    UPSTREAM_REPO_UNAVAILABLE,
+    UPSTREAM_REPO_UNAVAILABLE_ERROR_TYPE,
+    failure_enrichment as _upstream_failure_enrichment,
+    is_upstream_repo_unavailable as _is_upstream_repo_unavailable,
+)
 from src.domains.runtime.engine.timeout_policy import (
     ROOT_CAUSE_NO_PROGRESS_HEARTBEAT_ALIVE as _ROOT_CAUSE_NO_PROGRESS,
     TIMEOUT_SNAPSHOT_KEYS as _TIMEOUT_SNAPSHOT_KEYS,
@@ -414,6 +421,10 @@ def _resolve_attribution(message: str, exit_code=None, *, cause_label: str = "",
                 stage.get("upstream_error_type", upstream), stage.get("cause", ""))
     # Issue #6045：仓库归档是外部状态故障，优先于退出码推断（fail_task 的 -1
     # 哨兵不得把它误判成 ProcessKilled/terminated）。
+    if _is_upstream_repo_unavailable(stage_text or message):
+        _cause = (_term_cause_text(message, exit_code)
+                  if _is_real_termination(exit_code) else "")
+        return "execution", UPSTREAM_REPO_UNAVAILABLE_ERROR_TYPE, upstream, _cause
     if is_repo_archived_error(stage_text or message):
         _cause = (_term_cause_text(message, exit_code)
                   if _is_real_termination(exit_code) else "")
@@ -980,7 +991,10 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
                        sandbox_id=None, engines=None,
                        termination_signal: str = "", termination_source: str = "",
                        worker_context=None, recoverable=None,
-                       root_cause: str = "", worktree_archive=None) -> dict:
+                       root_cause: str = "", worktree_archive=None,
+                       http_status=None, vcs_error_code: str = "",
+                       ledger_vcs_mismatch=None, repo_key: str = "",
+                       patch_delivery=None) -> dict:
     """构造结构化失败原因；字段统一截断，便于落库与前端分字段展示。
 
     Issue #4887：message 若带 PortNotBound / ModuleNotFoundError 特征，自动补齐
@@ -1070,8 +1084,25 @@ def build_failure_info(*, error_type: str = "", phase: str = "", message: str = 
         info["suggested_command"] = _cmd
     if exit_code is not None:
         info["exit_code"] = exit_code
+    # Issue #7713：上游仓库不可用优先于通用分类，补齐结构化诊断（repo_key / HTTP /
+    # VCS 错误码 / 台账不一致标志）与补丁降级交付通道。
+    _is_upstream = (
+        _ec == UPSTREAM_REPO_UNAVAILABLE
+        or str(failure_category or "") == FAILURE_CATEGORY_UPSTREAM_REPO
+        or _is_upstream_repo_unavailable(_message))
+    if _is_upstream:
+        info.update(_upstream_failure_enrichment(
+            _message, error_code=_ec, reason=reason, http_status=http_status or 0,
+            vcs_error_code=vcs_error_code, ledger_vcs_mismatch=ledger_vcs_mismatch,
+            repo_key=repo_key, failure_layer=failure_layer,
+            request_id=request_id, failed_at=failed_at, recovery=recovery,
+            worktree_dir=""))
+        if patch_delivery and isinstance(patch_delivery, dict):
+            info["patch_delivery"] = patch_delivery
+        info["phase"] = "execution"
+        info["phase_label"] = PHASE_LABELS.get("execution", "执行阶段")
     # Issue #6045：归档失败优先于通用分类，统一补齐结构化证据字段。
-    if is_repo_archived_error(_message) or _ec == REPO_ARCHIVED:
+    elif is_repo_archived_error(_message) or _ec == REPO_ARCHIVED:
         info.update(_repo_archived_enrichment(
             _message, error_code=_ec, request_id=request_id,
             failure_layer=failure_layer, failed_at=failed_at,
@@ -1169,7 +1200,9 @@ def parse_failure_info(raw) -> dict:
                 "termination_signal", "termination_source",
                 # Issue #6705：调度侧收口根因（timeout/engine_death/worker_death/
                 # no_progress_heartbeat_alive）随 failure_info 一并保留。
-                "root_cause"):
+                "root_cause",
+                # Issue #7713：上游仓库不可用诊断字段随失败原因保留。
+                "vcs_error_code", "repo_key"):
         val = data.get(key)
         if val is not None and str(val).strip():
             out[key] = _clip(
@@ -1187,6 +1220,19 @@ def parse_failure_info(raw) -> dict:
         out["recoverable"] = bool(data.get("recoverable"))
     if data.get("repo_state_fault") is not None:
         out["repo_state_fault"] = bool(data.get("repo_state_fault"))
+    if data.get("upstream_repo_unavailable") is not None:
+        out["upstream_repo_unavailable"] = bool(data.get("upstream_repo_unavailable"))
+    if data.get("ledger_vcs_mismatch") is not None:
+        out["ledger_vcs_mismatch"] = bool(data.get("ledger_vcs_mismatch"))
+    if data.get("http_status") is not None:
+        try:
+            out["http_status"] = int(data.get("http_status"))
+        except (TypeError, ValueError):
+            pass
+    if isinstance(data.get("patch_delivery"), dict) and data.get("patch_delivery"):
+        out["patch_delivery"] = data.get("patch_delivery")
+    if isinstance(data.get("diagnostic"), dict) and data.get("diagnostic"):
+        out["diagnostic"] = data.get("diagnostic")
     _attr_caps = {"module": MAX_MODULE, "port": MAX_ACTOR,
                   "first_frame": MAX_FIRST_FRAME}
     for key in _ATTRIBUTION_KEYS:
@@ -1399,6 +1445,18 @@ def finalize_failure_info(raw, *, result: str = "", exit_code=None,
         termination_source=info.get("termination_source", ""),
         worker_context=info.get("worker_context"),
         recoverable=info.get("recoverable"),
+        http_status=(info.get("http_status")
+                     if info.get("http_status") is not None
+                     else _entry.get("http_status")),
+        vcs_error_code=(info.get("vcs_error_code")
+                        or str(_entry.get("vcs_error_code") or "")),
+        ledger_vcs_mismatch=(info.get("ledger_vcs_mismatch")
+                             if info.get("ledger_vcs_mismatch") is not None
+                             else _entry.get("ledger_vcs_mismatch")),
+        repo_key=(info.get("repo_key")
+                  or str(_entry.get("repo_key") or "")),
+        patch_delivery=(info.get("patch_delivery")
+                        or _entry.get("patch_delivery")),
     )
     # Issue #6511：收尾兜底重建时必须保留补偿路径附加的原始 task/event 关联与最后
     # 已知事件；否则 update_event_complete 会把它们从 failure_info 里洗掉。
@@ -1554,7 +1612,8 @@ def _attribution_entry(errors):
     只认推送/凭据/仓库归档这几类写终态的稳定码，避免中间诊断条目把 error_code
     覆盖成别的码。返回空 dict 表示无结构化证据。
     """
-    settle = (REPO_ARCHIVED, DELIVERY_FAILED_CODE, CREDENTIAL_UNAVAILABLE_CODE)
+    settle = (REPO_ARCHIVED, UPSTREAM_REPO_UNAVAILABLE,
+              DELIVERY_FAILED_CODE, CREDENTIAL_UNAVAILABLE_CODE)
     for _ev in (errors or []):
         if not isinstance(_ev, dict):
             continue
@@ -1753,7 +1812,12 @@ def failure_info_for_exit(errors=None, result: str = "", exit_code=None,
         termination_signal=str((_term_attr or {}).get("termination_signal") or ""),
         termination_source=str((_term_attr or {}).get("termination_source") or ""),
         worker_context=(_term_attr or {}).get("worker_context"),
-        recoverable=(_term_attr or {}).get("recoverable"))
+        recoverable=(_term_attr or {}).get("recoverable"),
+        http_status=_structured.get("http_status"),
+        vcs_error_code=str(_structured.get("vcs_error_code") or ""),
+        ledger_vcs_mismatch=_structured.get("ledger_vcs_mismatch"),
+        repo_key=str(_structured.get("repo_key") or ""),
+        patch_delivery=_structured.get("patch_delivery"))
     _wb_attr = _work_branch_attribution(errors, error_frames)
     if _wb_attr:
         _info.update(_wb_attr)
@@ -1824,7 +1888,17 @@ def failure_info_for_cascade(*, task_status: str = "", result: str = "",
         exit_code=exit_code,
         upstream_error_type=upstream,
         cause=cause,
-        error_code=str(_entry.get("error_code") or ""))
+        error_code=str(_entry.get("error_code") or ""),
+        reason=str(_entry.get("reason") or ""),
+        failure_layer=str(_entry.get("failure_layer") or ""),
+        request_id=str(_entry.get("request_id") or ""),
+        failed_at=str(_entry.get("failed_at") or ""),
+        recovery=str(_entry.get("recovery") or ""),
+        http_status=_entry.get("http_status"),
+        vcs_error_code=str(_entry.get("vcs_error_code") or ""),
+        ledger_vcs_mismatch=_entry.get("ledger_vcs_mismatch"),
+        repo_key=str(_entry.get("repo_key") or ""),
+        patch_delivery=_entry.get("patch_delivery"))
 
 
 def normalize_task_errors(errors) -> list:

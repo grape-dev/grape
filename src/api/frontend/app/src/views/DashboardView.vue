@@ -1007,14 +1007,34 @@
             <div
               v-for="s in scenes"
               :key="s.id"
-              class="scn-row wb-loop-card"
+              :class="['scn-row', { 'is-default': devScene && s.id === devScene }]"
               @click="G.app.nav('scene-detail-local', s.id)"
             >
-              <div class="wb-loop-head">
-                <div class="wb-loop-ttl">
-                  <h3 class="wb-loop-title" :title="s.display_name || s.name">
-                    {{ s.display_name || s.name }}
-                  </h3>
+              <div
+                class="scn-row-icon"
+                :style="{ background: morandiColors[idx % morandiColors.length] }"
+              >
+                {{ sceneIcon(s) }}
+              </div>
+              <div class="scn-row-mid">
+                <div style="display: flex; align-items: center; gap: 8px">
+                  <span class="scn-row-name">{{ s.display_name || s.name }}</span>
+                  <span v-if="devScene && s.id === devScene" class="dbv-default-badge">
+                    {{ t('current_default') }}
+                  </span>
+                  <span v-if="s.is_pinned" class="dbv-pin-badge" :title="t('scene_pinned')">
+                    {{ t('scene_pinned') }}
+                  </span>
+                  <span v-if="s.created_by" class="dbv-scene-owner">@{{ s.created_by }}</span>
+                  <span v-if="sceneUserSkillBadge(s)" class="dbv-skill-badge">{{
+                    sceneUserSkillBadge(s)
+                  }}</span>
+                  <span v-if="sceneHasSoul(s)" class="dbv-soul-badge">{{ t('soul_mode_soul') }}</span>
+                </div>
+                <div class="dbv-scene-descrow">
+                  <span class="scn-row-desc" :title="s.description">{{
+                    s.description || '—'
+                  }}</span>
                 </div>
                 <button
                   class="scn-pin-toggle wb-loop-pin"
@@ -2120,6 +2140,9 @@ const loadError = ref('')
 // 主页
 const dashData = ref(null)
 const scenes = ref([])
+const devScene = computed(() =>
+  String((dashData.value || {}).dev_scene || '').trim()
+)
 // Issue #501：场景列表分页/检索（页码与检索词以 window._sceneList* 为准，app.js loadDash 读取）
 const sceneTotal = ref(0)
 const scenePage = ref(1)
@@ -6484,7 +6507,8 @@ function openSceneRecommendModal() {
     .then(function (cfg) {
       if (!cfg) cfg = { fallback_scene: '', rules: [] }
       if (cfg.fallback_scene) recDlg.fallback = cfg.fallback_scene
-      else if (recDlg.scenes.length) recDlg.fallback = recDlg.scenes[0].id
+      else if (devScene.value && recDlg.scenes.some((s) => s.id === devScene.value))
+        recDlg.fallback = devScene.value
       recDlg.rules = (cfg.rules || []).map(function (r) {
         return { scene_id: r.scene_id, condition: r.condition }
       })
@@ -6943,6 +6967,19 @@ onBeforeUnmount(function () {
 .scn-row:hover {
   background: color-mix(in srgb, var(--c) 82%, transparent);
   box-shadow: 0 3px 16px rgba(0, 0, 0, 0.08);
+}
+.scn-row.is-default {
+  box-shadow: inset 3px 0 0 var(--a), 0 1px 4px rgba(0, 0, 0, 0.05);
+}
+.dbv-default-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--a) 12%, transparent);
+  color: var(--a-text);
+  border: 1px solid color-mix(in srgb, var(--a) 35%, transparent);
+  white-space: nowrap;
 }
 .scn-row-icon {
   width: 36px;

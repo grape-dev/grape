@@ -1953,46 +1953,88 @@ def set_repo_scene(repo_key: str, scene_id: str) -> str:
             log.warning(f"Set repo scene: scene pool validation failed: {e}")
         if _warning:
             log.warning(f"Set repo scene: {_warning} (repo={repo_key}, pool_engine_source=scene_missing)")
+    written = False
     try:
         with db_lock:
             c = _mg_db.cursor()
             c.execute("UPDATE managed_repos SET dev_scene=? WHERE repo_key=?", (scene_id or "", repo_key))
             _mg_db.commit()
+            written = True
     except Exception as e:
         log.warning(f"Set repo scene failed: {e}")
+    if written:
+        try:
+            from src.domains.mgmt.pipeline_config import invalidate_scene_cache
+            invalidate_scene_cache("", repo_key)
+        except Exception as e:
+            log.warning(f"Set repo scene: invalidate scene cache failed: {e}")
     return _warning
 
-def get_repo_scene(repo_key: str) -> str:
-    """读取仓库开发场景（managed_repos.dev_scene），无记录或未设置返回空字符串。
 
-    悬空防护：dev_scene 指向的场景已被删除/从未存在时返回空串（按未配置处理）。
-    典型成因是删除场景不清 dev_scene，悬空 id 会让建单预校验和派发读到幽灵场景
-    （或回落内置 default 被其 sre 节点拦死）。解析查询本身失败时保持原值返回，
-    不改变既有行为。
+def get_repo_scene_raw(repo_key: str) -> str:
+    """读取 managed_repos.dev_scene 原始值（不校验、不解析场景有效性）；读取失败上抛。"""
+    from src.kernel.repo_key import to_repo_key
+    repo_key = to_repo_key(repo_key)
+    from src.kernel.bulk_read import reader
+    try:
+        with reader("mgmt") as c:
+            c.execute("SELECT dev_scene FROM managed_repos WHERE repo_key=?", (repo_key,))
+            row = c.fetchone()
+            return (row[0] or "") if row else ""
+    except Exception as e:
+        log.warning(f"Get repo scene raw failed: {e}")
+        raise
+
+
+def set_repo_scene_verified(repo_key: str, scene_id: str) -> dict:
+    """Validate the target is an in-repo scene copy, write and read back.
+
+    空串 = 清空（总是允许）。缓存失效由 ``set_repo_scene`` 统一完成。
+    返回 ``{"ok": bool, "dev_scene": str, "error": str}``。
+    """
+    from src.kernel.repo_key import to_repo_key
+    repo_key = to_repo_key(repo_key)
+    sid = str(scene_id or "").strip()
+
+    def _raw():
+        try:
+            return get_repo_scene_raw(repo_key)
+        except Exception as e:
+            log.warning(f"set_repo_scene_verified: raw read failed ({repo_key}): {e}")
+            return ""
+
+    if sid:
+        try:
+            from src.domains.mgmt.pipeline_config import scene_exists_in_repo
+            if not scene_exists_in_repo(sid, repo_key):
+                return {"ok": False, "dev_scene": _raw(), "error": "scene_not_in_repo"}
+        except Exception as e:
+            log.warning(f"set_repo_scene_verified: scene check failed ({repo_key}/{sid}): {e}")
+            return {"ok": False, "dev_scene": _raw(), "error": "scene_check_failed"}
+    set_repo_scene(repo_key, sid)
+    readback = _raw()
+    if readback != sid:
+        log.warning(f"set_repo_scene_verified: readback mismatch repo={repo_key} "
+                    f"want={sid!r} got={readback!r}")
+        return {"ok": False, "dev_scene": readback, "error": "readback_mismatch"}
+    return {"ok": True, "dev_scene": readback, "error": ""}
+
+
+def get_repo_scene(repo_key: str) -> str:
+    """仓库默认开发场景的有效值（仅认仓内 devops_pipeline_scene 副本）。
+
+    失效/非本仓场景按未配置回退为空串（source=invalid_default），统一由
+    ``pipeline_config.resolve_repo_default_scene`` 解析。
     """
     from src.kernel.repo_key import to_repo_key
     repo_key = to_repo_key(repo_key)
     try:
-        from src.kernel.bulk_read import reader
-        with reader("mgmt") as c:
-            c.execute("SELECT dev_scene FROM managed_repos WHERE repo_key=?", (repo_key,))
-            row = c.fetchone()
-            _scene = (row[0] or "") if row else ""
+        from src.domains.mgmt.pipeline_config import resolve_repo_default_scene
+        return str((resolve_repo_default_scene(repo_key) or {}).get("scene_id") or "")
     except Exception as e:
         log.warning(f"Get repo scene failed: {e}")
         return ""
-    if not _scene:
-        return ""
-    try:
-        from src.domains.mgmt.pipeline_config import get_pipeline_config
-        _cfg = get_pipeline_config(_scene, repo_key=repo_key, use_cache=False)
-        if not _cfg or _cfg.get("fallback"):
-            log.warning(f"Repo dev_scene dangling: repo={repo_key} scene={_scene}"
-                        f" -> treated as unset")
-            return ""
-    except Exception as e:
-        log.warning(f"Repo dev_scene validity check failed ({repo_key}/{_scene}): {e}")
-    return _scene
+
 
 def get_scene_recommend_config(repo_key: str) -> dict:
     """读取仓库智能推荐配置（managed_repos.scene_recommend_config）。

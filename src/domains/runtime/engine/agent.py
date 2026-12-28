@@ -5053,6 +5053,20 @@ if (_delivery_ctx or env.get("PR_NUMBER")) else "",
                             f"with 'invalid target release' (Issue #6568)")
     except Exception as _mv_e:
         log.warning(f"task {tid}: maven workspace env inject failed: {_mv_e}")
+    # Issue #7735：npm/pnpm/yarn 依赖源覆盖 + 可写缓存 + 按锁文件 seed；不可达时预检告警。
+    try:
+        from src.domains.runtime.engine.workspace_cache_env import maybe_inject_npm_env
+        _npm = maybe_inject_npm_env(env, cwd)
+        if _npm.get("applicable"):
+            log.info(f"task {tid}: npm workspace cache wired "
+                     f"cache={_npm.get('cache_dir') or '-'} "
+                     f"registry={_npm.get('effective_registry') or '-'} "
+                     f"source={_npm.get('registry_source') or '-'}")
+            from src.domains.runtime.engine.dependency_check import preflight_npm_registry
+            preflight_npm_registry(task, env, workdir=cwd)
+    except Exception as _npm_e:
+        log.warning(f"task {tid}: npm workspace env inject failed: {_npm_e}")
+    # Issue #7358：原生二进制缓存按架构分目录，并清理与主机架构不符的存量分发副本。
     try:
         from src.domains.runtime.engine.workspace_cache_env import (
             maybe_inject_native_cache_env_logged,
@@ -6150,6 +6164,10 @@ async def _run_loop(client, runtime_ids, poll_interval, heartbeat_interval, max_
                             annotate_task_result_text,
                         )
                         text = annotate_task_result_text(t, text)
+                        from src.domains.runtime.engine.dependency_check import (
+                            annotate_npm_degrade_text,
+                        )
+                        text = annotate_npm_degrade_text(t, text)
                     except Exception as _ann_e:
                         log.warning(f"task {_tid}: prerender degrade annotation failed: {_ann_e}")
                     _cur_tok = str(active_run_tokens.get(_tid, "") or "")

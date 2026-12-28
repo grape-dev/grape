@@ -1865,7 +1865,11 @@ _RUNTIME_CONTRACT_ENV = env_policy.RUNTIME_CONTRACT_ENV_KEYS
 
 _RUNTIME_CONTRACT_ISSUE_VARS = ("ACCOUNT", "GRAPE_ISSUE_ID", "GRAPE_WORK_BRANCH")
 
-_RUNTIME_CONTRACT_NOT_APPLICABLE_ENV = ("GRAPE_ISSUE_ID",)
+# Issue #5030 / #7751：按适用性降级的条件变量——GRAPE_ISSUE_ID 在 PR 伪卡片（PR 域任务、
+# 事件无 issue 行）/ 卡片未建时确无卡片 id 可取；GRAPE_WORK_BRANCH 在无场景声明且无
+# 注入/回退基线的 PR 任务或派发侧标不适用的推荐任务上降级，只打 debug 并计独立
+# not-applicable；有场景声明时仍按声明补齐并告警不一致。
+_RUNTIME_CONTRACT_NOT_APPLICABLE_ENV = ("GRAPE_ISSUE_ID", "GRAPE_WORK_BRANCH")
 
 RUNTIME_CONTRACT_STREAK_ALERT = int(os.environ.get("GRAPE_ENV_CONTRACT_STREAK_ALERT", "10") or 10)
 
@@ -2054,8 +2058,36 @@ def _fill_repo_identity_env(env: dict, *, repo_key: str = "", label: str = "",
     return changed
 
 
+def _work_branch_not_applicable(env: dict, issue_ctx: bool,
+                                declared_wb: str, injected_wb: str) -> bool:
+    """Issue #7751：GRAPE_WORK_BRANCH 在结构上无场景基线的任务上不适用。
+
+    有声明或注入/回退基线时始终适用，继续补齐与不一致告警；否则只认派发侧显式
+    不适用标记与无 Issue 上下文的 PR 票据结构形态。缺显式标记且非 PR 票据形态的
+    任务始终按适用处理，由缺失告警暴露。
+    """
+    from src.domains.runtime.pipeline.event_pipeline import WORK_BRANCH_NOT_APPLICABLE_ENV
+    if injected_wb or declared_wb:
+        return False
+    if str(env.get(WORK_BRANCH_NOT_APPLICABLE_ENV) or "").strip():
+        return True
+    if (not issue_ctx
+            and (str(env.get("PR_NUMBER") or "").strip()
+                 or str(env.get("GRAPE_PR_TICKET_ID") or "").strip())):
+        return True
+    return False
+
+
 def _grade_contract_vars(env: dict, scope, not_applicable,
                         *, repo_key: str = "") -> tuple[list[str], list[str]]:
+    """按适用性对契约变量分级，返回 ``(missing, skipped)``。
+
+    - ``missing``：真正缺失、须 WARNING 并计入缺失指标；
+    - ``skipped``：条件不适用（PR 伪卡片 / 卡片未建的 GRAPE_ISSUE_ID、无场景基线的
+      PR 伪卡片/scene_recommend GRAPE_WORK_BRANCH），只打 debug 并计入独立「不适用」计数；
+    无仓库上下文的通用 chat 任务不把仓库三变量视为必需；仓库三变量在有仓库上下文时
+    仍属必需，缺失进 ``missing``。
+    """
     _has_repo_context = bool(
         any((env.get(k) or "").strip() for k in _REPO_IDENTITY_ENV)
         or ((repo_key or "").strip()
@@ -2256,10 +2288,12 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
     Issue #3905 / #6299：非 Issue 域任务（autopilot / chat）只校验 DEVOPS_EVENT_TYPE +
     ACCOUNT（见 ``_runtime_contract_scope`` 显式 agent_type/label_kind 分级），缺失同时
     进结构化指标，连续三变量全缺升级 ERROR。
-    Issue #5030：**告警按适用性分级**——GRAPE_ISSUE_ID 在 PR 伪卡片（PR 域任务、事件
-    无 issue 行）/卡片未建时视为「不适用」，只打 debug、不计缺失，另记独立结构化计数；
-    其余变量（DEVOPS_EVENT_TYPE / ACCOUNT / 仓库三元组 / GRAPE_WORK_BRANCH）缺失仍打
-    WARNING，文案带 seq / task_id / issue / backend 便于定位。
+    Issue #5030 / #7751：**告警按适用性分级**——GRAPE_ISSUE_ID 在 PR 伪卡片（PR 域
+    任务、事件无 issue 行）/卡片未建时视为「不适用」；GRAPE_WORK_BRANCH 在 PR 伪卡片 /
+    场景未选定的推荐任务上无场景基线且无可回退基线时同样不适用，只打 debug、不计缺失，
+    另记独立结构化计数；其余变量（DEVOPS_EVENT_TYPE / ACCOUNT / 仓库三元组 / 有场景
+    声明的 GRAPE_WORK_BRANCH）缺失仍打 WARNING，文案带 seq / task_id / issue / backend
+    便于定位。
     """
     # Issue #6851：本次真实 event_type 优先，其次 env 快照、最后 events 行按 seq 回查；
     # 解析结果回写 env，保证 direct 与 worker 两条路径同源同口径。
@@ -2270,6 +2304,8 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
         candidate = (account or "").strip()
         if candidate and "/" not in candidate and ":" not in candidate:
             env["ACCOUNT"] = candidate
+    # Issue #5030 / #7751：条件适用变量的不适用标记——只有确实无从取值时才置位，
+    # 解析异常（真故障）保持 applicable，继续按缺失告警。
     _not_applicable = set()
     if not (env.get("GRAPE_ISSUE_ID") or "").strip():
         issue_number = str(env.get("ISSUE_NUMBER") or "").lstrip("#").strip()
@@ -2295,11 +2331,7 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
         elif str(env.get("PR_NUMBER") or "").strip():
             _not_applicable.add("GRAPE_ISSUE_ID")
     _injected_wb = (env.get("GRAPE_WORK_BRANCH") or "").strip()
-    _payload_wb = str(env.get("GRAPE_WORK_BRANCH_PAYLOAD") or "").strip()
-    if not _injected_wb and _payload_wb:
-        _injected_wb = _payload_wb
-        env["GRAPE_WORK_BRANCH"] = _payload_wb
-        env["GRAPE_WORK_BRANCH_SOURCE"] = "payload"
+    _agent_type = _runtime_agent_type(label)
     _issue_ctx = bool(str(env.get("ISSUE_NUMBER") or "").strip()) or \
         bool(str(env.get("GRAPE_ISSUE_ID") or "").strip())
     _declared_wb = ""
@@ -2319,81 +2351,27 @@ def _apply_runtime_env_contract(env: dict, *, event_type: str = "", account: str
             _declared_lookup_failed = True
             log.warning(f"{label}runtime env contract: GRAPE_WORK_BRANCH declared lookup failed "
                         f"(backend={backend_name or '-'}): {exc}")
-    _agent_type = _runtime_agent_type(label)
-    if _issue_ctx:
-        if _declared_wb and not _injected_wb:
-            log.warning(f"{label}runtime env contract: GRAPE_WORK_BRANCH missing from dispatch; "
-                        f"using declared scene baseline '{_declared_wb}' instead of repo default "
-                        f"branch (backend={backend_name or '-'})")
-            env["GRAPE_WORK_BRANCH"] = _declared_wb
-            env.pop("GRAPE_WORK_BRANCH_SOURCE", None)
-        elif _declared_wb and _injected_wb != _declared_wb:
-            log.warning(f"{label}runtime env contract: GRAPE_WORK_BRANCH inconsistent "
-                        f"(dispatch='{_injected_wb}', declared='{_declared_wb}'); "
-                        f"using declared scene baseline (backend={backend_name or '-'})")
-            env["GRAPE_WORK_BRANCH"] = _declared_wb
-            env.pop("GRAPE_WORK_BRANCH_SOURCE", None)
-        elif not _declared_wb and not _injected_wb:
-            _agent_is_coding = _agent_type.strip().lower() == "coding"
-            _exempt_reason = (_work_branch_missing_exempt(env, repo_key)
-                              if _agent_is_coding else "")
-            if _declared_lookup_failed or str(
-                    env.get("GRAPE_WORK_BRANCH_RESOLVE_FAILED") or "").strip() == "1":
-                env["GRAPE_WORK_BRANCH_SOURCE"] = "repo_default"
-                _fallback_note = (
-                    f"{label}runtime env contract: no declared scene baseline and no "
-                    f"GRAPE_WORK_BRANCH injected; worktree will fall back to repo "
-                    f"default branch (work_branch_source=repo_default, "
-                    f"backend={backend_name or '-'})")
-                if _agent_type in ("coding", "qa"):
-                    log.warning(_fallback_note)
-                else:
-                    log.info(_fallback_note)
-            elif _agent_type.strip().lower() == "coding" and not _exempt_reason:
-                env["GRAPE_WORK_BRANCH_MISSING"] = "1"
-                env["GRAPE_WORK_BRANCH_SOURCE"] = "missing"
-                env["GRAPE_WORK_BRANCH_DECLARED"] = _declared_wb
-                env["GRAPE_WORK_BRANCH_INJECTED"] = _injected_wb
-                env["GRAPE_WORK_BRANCH_BLOCKED"] = "1"
-                _fallback_note = (
-                    f"{label}runtime env contract: no declared scene baseline and no "
-                    f"GRAPE_WORK_BRANCH injected; worktree will not fall back to repo "
-                    f"default branch (work_branch_source=missing, coding blocked, "
-                    f"backend={backend_name or '-'}, event_type={event_type or '-'})")
-                log.warning(_fallback_note)
-            else:
-                _code_note = (f"exempt={_exempt_reason}" if _exempt_reason
-                              else "baseline_unknown=1")
-                env["GRAPE_WORK_BRANCH_MISSING"] = "1"
-                env["GRAPE_BASELINE_UNKNOWN"] = "1"
-                env["GRAPE_WORK_BRANCH_SOURCE"] = "repo_default"
-                env["GRAPE_WORK_BRANCH_DECLARED"] = _declared_wb
-                env["GRAPE_WORK_BRANCH_INJECTED"] = _injected_wb
-                if _exempt_reason:
-                    env["GRAPE_WORK_BRANCH_EXEMPT"] = _exempt_reason
-                _fallback_note = (
-                    f"{label}runtime env contract: no declared scene baseline and no "
-                    f"GRAPE_WORK_BRANCH injected; worktree will fall back to repo "
-                    f"default branch (work_branch_source=repo_default, "
-                    f"backend={backend_name or '-'}); {_code_note}")
-                if _agent_type in ("coding", "qa"):
-                    log.warning(_fallback_note)
-                else:
-                    log.info(_fallback_note)
-        else:
-            env.pop("GRAPE_WORK_BRANCH_MISSING", None)
-            env.pop("GRAPE_BASELINE_UNKNOWN", None)
-            env.pop("GRAPE_WORK_BRANCH_BLOCKED", None)
-            if _declared_lookup_failed:
-                env.pop("GRAPE_WORK_BRANCH_RESOLVE_FAILED", None)
+    _wb_not_applicable = _work_branch_not_applicable(
+        env, _issue_ctx, _declared_wb, _injected_wb)
+    if _wb_not_applicable:
+        _not_applicable.add("GRAPE_WORK_BRANCH")
     elif _declared_wb and not _injected_wb:
+        log.warning(f"{label}runtime env contract: GRAPE_WORK_BRANCH missing from dispatch; "
+                    f"using declared scene baseline '{_declared_wb}' instead of repo default "
+                    f"branch (backend={backend_name or '-'})")
         env["GRAPE_WORK_BRANCH"] = _declared_wb
-        env.pop("GRAPE_WORK_BRANCH_SOURCE", None)
-    elif _injected_wb:
-        env.pop("GRAPE_WORK_BRANCH_MISSING", None)
-        env.pop("GRAPE_BASELINE_UNKNOWN", None)
-        env.pop("GRAPE_WORK_BRANCH_BLOCKED", None)
-    _agent_type = _runtime_agent_type(label)
+    elif _declared_wb and _injected_wb != _declared_wb:
+        log.warning(f"{label}runtime env contract: GRAPE_WORK_BRANCH inconsistent "
+                    f"(dispatch='{_injected_wb}', declared='{_declared_wb}'); "
+                    f"using declared scene baseline (backend={backend_name or '-'})")
+        env["GRAPE_WORK_BRANCH"] = _declared_wb
+    elif _issue_ctx and not _injected_wb:
+        log.warning(f"{label}runtime env contract: no declared scene baseline and no "
+                    f"GRAPE_WORK_BRANCH injected; worktree will fall back to repo default "
+                    f"branch (backend={backend_name or '-'})")
+    # Issue #4363 / #4819：仓库身份三变量逐变量补齐（同源 derive_repo_identity），
+    # 不覆盖 env_extra 显式值；补齐后由同一入口做一致性收敛并留告警/标记。
+    # chat 的显式 REPO_* 视为用户意图（#4363），不参与收敛。
     # Issue #6890：解释器路径按「执行侧主机」校验，派发主机与 worker/沙箱可能不同。
     if _agent_type.strip().lower() == "qa":
         try:
@@ -4167,7 +4145,13 @@ _ACP_CONTEXT_ENV_KEYS = (
     "GRAPE_AUTH_READY",
 )
 
-_ACP_PLAIN_ENV_KEYS = ("NO_COLOR", "TERM", "HERMES_YOLO_MODE", "PYTHONUNBUFFERED")
+_ACP_PLAIN_ENV_KEYS = (
+    "NO_COLOR", "TERM", "HERMES_YOLO_MODE", "PYTHONUNBUFFERED",
+    "npm_config_registry", "npm_config_cache", "NPM_CONFIG_REGISTRY",
+    "NPM_CONFIG_CACHE", "YARN_REGISTRY", "YARN_NPM_REGISTRY_SERVER",
+    "YARN_CACHE_FOLDER", "pnpm_config_registry", "pnpm_config_store_dir",
+    "PNPM_CONFIG_REGISTRY", "PNPM_CONFIG_STORE_DIR",
+)
 
 
 def _drop_long_lived_vcs_tokens(env: dict) -> None:

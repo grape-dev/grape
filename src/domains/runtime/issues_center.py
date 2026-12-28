@@ -800,6 +800,14 @@ def ensure_issue_task(repo_key: str, issue_number: int, title: str = "",
                     _rt_db.commit()
         except Exception as e:
             log.warning(f"ensure_issue_task conversation link failed: {e}")
+    if title or description:
+        try:
+            from src.domains.runtime.issue_intake import attach_process_followup
+            attach_process_followup(
+                repo_key, issue_number, title or "", description or "")
+        except (RuntimeError, ValueError, TypeError, OSError) as _af_e:
+            log.warning(f"ensure_issue_task: process followup attach skipped "
+                        f"{repo_key}#{issue_number}: {_af_e}")
     return (task_id, _created_new) if return_created else task_id
 
 def close_issue_tasks(repo_key: str, issue_number: int) -> int:
@@ -2233,6 +2241,81 @@ def _issue_ident_variants(issue_number) -> tuple:
     return tuple(dict.fromkeys([f"#{_s}", _s]))
 
 
+# events.status 的在途派发词表：派发落 pending/queued，认领后 running/dispatched。
+# 系统留痕不计入（不是执行载体，不能顶替原节点的失败/在途状态）。
+_INFLIGHT_EVENT_STATUSES = ("pending", "queued", "dispatched", "running")
+_FAILED_EVENT_STATUSES = ("failed", "timeout_failed")
+
+
+def _issue_event_brief(row) -> dict:
+    seq, status, agent_type, created_at, started_at, completed_at = row
+    return {
+        "seq": int(seq or 0),
+        "status": str(status or ""),
+        "agent_type": str(agent_type or ""),
+        "created_at": normalize_event_time(created_at or ""),
+        "started_at": normalize_event_time(started_at or ""),
+        "completed_at": normalize_event_time(completed_at or ""),
+    }
+
+
+def issue_status_event_readout(repo_key: str, issue_number) -> dict:
+    """Issue #7718：issues status get 的事件读数。
+
+    返回 ``inflight_event``（最新在途派发）、``last_failed_event``（最近失败事件，
+    含 seq 与时间戳）、``current_event``/``current_event_seq``（驱动主状态的事件）
+    与 ``as_of``（读数时点）。与 a2a status / events detail 同读 events 权威状态；
+    读失败返回空读数，调用方保持 issue 行既有状态。
+    """
+    from datetime import datetime, timezone
+
+    out = {
+        "inflight_event": None,
+        "last_failed_event": None,
+        "current_event": None,
+        "current_event_seq": None,
+        "as_of": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    ident_variants = _issue_ident_variants(issue_number)
+    if not repo_key or not ident_variants:
+        return out
+    _cols = "seq, status, agent_type, created_at, started_at, completed_at"
+    _where = (
+        "repo_key=? AND issue_id IN ("
+        + ",".join("?" * len(ident_variants))
+        + ") AND event_type NOT IN ("
+        + ",".join("?" * len(SYSTEM_TRACE_EVENT_TYPES))
+        + ")")
+    _base_params = [str(repo_key), *ident_variants, *SYSTEM_TRACE_EVENT_TYPES]
+
+    def _latest(cursor, statuses=()):
+        sql = f"SELECT {_cols} FROM events WHERE {_where}"
+        params = list(_base_params)
+        if statuses:
+            sql += " AND status IN (" + ",".join("?" * len(statuses)) + ")"
+            params.extend(statuses)
+        cursor.execute(sql + " ORDER BY seq DESC LIMIT 1", params)
+        return cursor.fetchone()
+
+    try:
+        with db_lock:
+            c = _rt_db.cursor()
+            _inflight_row = _latest(c, _INFLIGHT_EVENT_STATUSES)
+            _failed_row = _latest(c, _FAILED_EVENT_STATUSES)
+            _latest_row = _inflight_row or _latest(c)
+        _inflight = _issue_event_brief(_inflight_row) if _inflight_row else None
+        _current = _inflight or (_issue_event_brief(_latest_row) if _latest_row else None)
+        out.update({
+            "inflight_event": _inflight,
+            "last_failed_event": _issue_event_brief(_failed_row) if _failed_row else None,
+            "current_event": _current,
+            "current_event_seq": (_current or {}).get("seq"),
+        })
+    except Exception as e:
+        log.warning(f"issue status event readout failed {repo_key}/#{issue_number}: {e}")
+    return out
+
+
 @contextlib.contextmanager
 def _reconcile_cursor(cursor=None):
     if cursor is not None:
@@ -3545,6 +3628,35 @@ def _pr_vcs_client(repo_key: str):
         return None
 
 
+def post_issue_comment_public(repo_key: str, issue_number, body: str) -> bool:
+    """跨模块入口：用仓库 bot 身份在 Issue 下回帖；无凭据返回 False。"""
+    from src.kernel.issue_ident import native_issue_number
+    client = _pr_vcs_client(repo_key)
+    if client is None or not hasattr(client, "post_issue_comment"):
+        return False
+    num = native_issue_number(issue_number) or issue_number
+    resp = client.post_issue_comment(int(num), body)
+    return isinstance(resp, dict) and "error" not in resp
+
+
+def close_issue_vcs_public(repo_key: str, issue_number) -> bool:
+    """跨模块入口：在 VCS 侧关闭 Issue；无凭据返回 False。"""
+    from src.kernel.issue_ident import native_issue_number
+    client = _pr_vcs_client(repo_key)
+    if client is None or not hasattr(client, "close_issue"):
+        return False
+    resp = client.close_issue(int(native_issue_number(issue_number) or issue_number))
+    return isinstance(resp, dict) and "error" not in resp
+
+
+def confirm_process_issue_done_public(repo_key: str, issue_number, reason: str) -> int:
+    """跨模块入口：过程单终态收尾，允许从可恢复暂停态一并收敛。"""
+    return confirm_issue_done(
+        repo_key, issue_number, confirmed_by=reason, completed_reason=reason,
+        stage_agent="issue", extra_statuses=CONFIRMABLE_ISSUE_STATUSES,
+        skip_stage_if_no_change=True)
+
+
 def _pr_ref_of(side) -> str:
     if isinstance(side, dict):
         return str(side.get("ref") or side.get("label") or "")
@@ -3621,6 +3733,18 @@ def _resolve_pr_titles(repo_key: str, *texts) -> list:
 
 
 def _pr_related_issue_nums(pr: dict) -> set:
+    """PR ↔ Issue 关联信号（结构化关联、标题/正文显式关联与 ``/issues/N``）。
+
+    由 `issue_ref_filter.extract_pr_issue_nums` 单点解析：`issues` 数组、
+    `inner_issue_nums` 编码串、源分支 `issue-N` 三者取并集，再叠加标题/正文中的
+    声明式关联与 `/issues/N` 链接（同号显式关联保留）；仅标题中的裸 `#N` 自引用
+    按弱信号排除。
+
+    正文与评论里的裸 `#N` 是背景引用，会混入被巡检关闭的旧 PR 号与同号 PR/Issue；
+    以它推断关联会把对账事件派发到无关 Issue（Issue #6615），故裸 `#N` 不参与判定。
+    待合入扫描的 `list_prs`/`get_pr` 详情不拉取 PR 评论，评论显式关联不在该扫描口径内；
+    `delivery_verify` 与 405 回退由调用方显式传入评论后复用同一解析。
+    """
     nums = set()
     try:
         if not isinstance(pr, dict):
@@ -3795,6 +3919,17 @@ async def _pr_pending_merge_notify_task(repo_key: str, issue_number: int,
 
 def maybe_notify_prs_pending_merge(repo_key: str, issue_number: int,
                                    qa_summary: str = "", pr_number_hint: int = 0) -> int:
+    """Issue #1211 挂钩点：QA 通过/自动结单后检测关联 open PR → 调度「📮 有 PR 待合入」通知。
+
+    - pr_number_hint>0（review-pass 端点显式透传）→ 直接取 PR 详情，state open 才通知；
+      =0 → 扫描仓库 open PR 列表按关联匹配（结构化 `issues`/`inner_issue_nums`/源分支
+      `issue-N`、标题/正文声明式与 `/issues/N`、标题裸 `#N` 除自身号外；该扫描不拉取
+      PR 评论，评论显式关联不参与）。
+    - (repo_key, pr_number, issue_number) 进程级去重：同一 PR × Issue 复审/双路径不重复
+      （skipped_duplicate 计数），同一 PR 关联多个 Issue 时各通知一次。
+    - 无关联 open PR → skipped_no_open_pr；无 bot token → skipped_no_client。
+    - 全链 best-effort：任一步失败仅日志，不影响调用方主流程。返回本次调度通知的 PR 数。
+    """
     scheduled = 0
     try:
         from src.kernel.repo_key import to_repo_key, parse_repo_key
@@ -5807,6 +5942,12 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
     assert_text_integrity(body.title, body.description)
     repo_key = to_repo_key(body.repo_key)
     _require_task_git_token(repo_key, user)
+    from src.domains.runtime.issue_intake import handle_incoming_ticket
+    _merged = await asyncio.to_thread(
+        handle_incoming_ticket, repo_key, body.title, body.description or "",
+        user, shape="task")
+    if _merged:
+        return _merged
     owner, rname = split_owner_repo(repo_key)
     _is_github = repo_key.startswith("github:")
     from src.kernel.repo_key import parse_repo_key as _prk_d35
@@ -6006,6 +6147,7 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
         _scene_for_precheck = body.scene_id if (body.scene_id and body.scene_id != "vod-auto") else ""
         _default_fallback_scene = None
         _default_switch_on = False
+        _default_dangling = False
         _scene_is_explicit = bool(_scene_for_precheck)
         if not _scene_for_precheck:
             try:
@@ -6028,6 +6170,15 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
                 else:
                     _scene_for_precheck = ""
                 if not _scene_for_precheck:
+                    try:
+                        from src.domains.mgmt.public import resolve_repo_default_scene
+                        _resolved_default = resolve_repo_default_scene(repo_key) or {}
+                        _scene_for_precheck = str(_resolved_default.get("scene_id") or "")
+                        _default_dangling = (not _scene_for_precheck
+                                             and bool(_resolved_default.get("configured")))
+                    except Exception:
+                        pass
+                if not _scene_for_precheck and not _default_dangling:
                     from src.domains.mgmt.pipeline_config import get_scenes
                     if not get_scenes(repo_key=repo_key):
                         raise HTTPException(status_code=400, detail={
@@ -6432,11 +6583,20 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
         if body.scene_id and body.scene_id != "vod-auto":
             _scene_to_write = body.scene_id
             _route_info["mode"] = "explicit"
+            _route_info["scene_source"] = "explicit"
         else:
-            if _default_switch_on:
-                _scene_to_write = _default_fallback_scene or ""
-                if _scene_to_write:
-                    _route_info["mode"] = "fallback_default"
+            # 无显式场景 → 仓库默认场景兜底（与 dashboard 共用同一 resolver；未配置则保持空，走智能推荐）
+            try:
+                from src.domains.mgmt.public import resolve_repo_default_scene
+                _resolved_scene = resolve_repo_default_scene(repo_key) or {}
+                _scene_to_write = str(_resolved_scene.get("scene_id") or "")
+                _route_info["scene_source"] = str(_resolved_scene.get("source") or "")
+            except Exception as _re:
+                log.warning(f"create_task: resolve_repo_default_scene failed: {_re}")
+                _scene_to_write = ""
+                _route_info["scene_source"] = ""
+            # Issue #6092 B：任务类型前缀约束 → 默认场景不满足节点链时改派到
+            # 满足链路的场景（不废弃单据；显式场景已在建单前被严格校验）。
             if _route_info.get("prefix"):
                 try:
                     from src.domains.runtime.task_type_routing import select_scene_for_task
@@ -6507,7 +6667,20 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
         return_created=True)
     if not task_id:
         raise HTTPException(status_code=500, detail={"code": 500, "message": "任务建档失败"})
+    # A14: restore created semantics — if ensure_issue_task reused an existing
+    # task (_task_created=False), created must be False to avoid triggering
+    # pipelines/error receipts on reuse.
     created = created and _task_created
+    # Issue #7714：过程/监控类单挂靠目标任务单，目标 PR 终态时由终态事件自动收尾。
+    try:
+        from src.domains.runtime.issue_intake import classify_process_issue, attach_process_followup
+        _intake_proc = classify_process_issue(body.title, body.description or "")
+        if _intake_proc.get("is_process"):
+            attach_process_followup(
+                repo_key, issue_num, body.title, body.description or "")
+    except Exception as _att_e:  # noqa: BLE001 - 挂靠失败不阻断建单
+        log.warning(f"create_task: attach process followup failed "
+                    f"repo={repo_key} issue=#{issue_num}: {_att_e}")
     _snap_id = str(getattr(body, "org_context_snapshot_id", "") or "")
     if _snap_id:
         with db_lock:
@@ -6593,6 +6766,7 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
              "issue_number": issue_num, "created": created,
              "assignee": assignee, "is_subtask_mode": _auto_subtask_mode,
              "scene_id": _scene_to_write,
+             "scene_source": str((_route_info or {}).get("scene_source") or ""),
              "scene_name": _create_scene_name,
              "scene_name_source": _create_scene_name_source,
              "credential_identity": _cred_identity,
@@ -6608,6 +6782,7 @@ async def create_task_via_issue(body: TaskCreateBody, user: dict = Depends(get_c
         _resp["node_chain"] = _echo.get("node_chain", [])
         _resp["routing"] = {
             "mode": (_route_info or {}).get("mode", "auto"),
+            "scene_source": str((_route_info or {}).get("scene_source") or ""),
             "task_prefix": _echo.get("task_prefix", ""),
             "required_nodes": _echo.get("required_nodes", []),
             "missing_nodes": _echo.get("missing_nodes", []),

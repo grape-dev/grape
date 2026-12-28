@@ -2,6 +2,7 @@ from src.kernel.user_ids import has_user_id, norm_uid
 from src.kernel.db_errors import DB_ERRORS
 import contextlib, hashlib, json, os, re, threading, time, uuid
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
 from src.kernel.session_manager import db, db_lock
 from src.kernel.config import log, env_int as _env_int
@@ -2798,6 +2799,147 @@ class TaskEnvInjectBlocked(RuntimeError):
     pass
 
 
+ENQUEUE_PARAM_INVALID = "ENQUEUE_PARAM_INVALID"
+DISPATCH_ROUTE_MISSING = "DISPATCH_ROUTE_MISSING"
+
+
+class EnqueueParamError(ValueError):
+    """入队参数校验的结构化错误（Issue #7747）。
+
+    保留 ValueError 基类兼容既有调用方 ``except ValueError``；携带稳定 error_code
+    与 retryable，事件管道据此按具体错误码收口。
+    """
+
+    error_code = ENQUEUE_PARAM_INVALID
+    retryable = False
+
+    def __init__(self, message, *, error_code=None, retryable=False, **detail):
+        if error_code:
+            self.error_code = error_code
+        self.retryable = bool(retryable)
+        self.detail = dict(detail)
+        for key, value in self.detail.items():
+            setattr(self, key, value)
+        super().__init__(message)
+
+
+class DispatchRouteError(EnqueueParamError):
+    """派发路由缺失引发的结构化 dispatching 错误（Issue #7747）。"""
+
+    error_code = DISPATCH_ROUTE_MISSING
+
+
+def _positive_pool_engine_ids(value) -> list:
+    """解析 pool_engine_ids JSON 列表，仅保留正整数引擎 id（保持顺序）。"""
+    if not isinstance(value, str) or not value.strip():
+        return []
+    try:
+        parsed = json.loads(value)
+    except Exception:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    ids = []
+    for item in parsed:
+        try:
+            rid = int(item)
+        except (TypeError, ValueError):
+            continue
+        if rid > 0 and rid not in ids:
+            ids.append(rid)
+    return ids
+
+
+@dataclass
+class DispatchRouteContext:
+    """派发路由校验入参集合。"""
+
+    runtime_id: object
+    pool_agent_type: str = ""
+    agent_type: str = ""
+    repo_key: str = ""
+    issue_id: str = ""
+    scene_id: str = ""
+    user_id: int = 0
+    pool_engine_ids: str = ""
+    pool_engine_source: str = ""
+    env: dict = None
+
+
+def _positive_runtime_id(runtime_id) -> int:
+    """校验显式 runtime_id：0/空表示未指定，其余必须为正整数。"""
+    if runtime_id is None:
+        return 0
+    if isinstance(runtime_id, bool):
+        raise EnqueueParamError("runtime_id must be a positive integer",
+                                error_code=ENQUEUE_PARAM_INVALID,
+                                runtime_id=runtime_id)
+    if isinstance(runtime_id, str):
+        raw = runtime_id.strip()
+        if not raw or raw == "0":
+            return 0
+        if not raw.lstrip("+-").isdigit():
+            raise EnqueueParamError("runtime_id must be a positive integer",
+                                    error_code=ENQUEUE_PARAM_INVALID,
+                                    runtime_id=runtime_id)
+        rid = int(raw)
+    elif isinstance(runtime_id, int):
+        rid = runtime_id
+    else:
+        raise EnqueueParamError("runtime_id must be a positive integer",
+                                error_code=ENQUEUE_PARAM_INVALID,
+                                runtime_id=runtime_id)
+    if rid < 0:
+        raise EnqueueParamError("runtime_id must be a positive integer",
+                                error_code=ENQUEUE_PARAM_INVALID,
+                                runtime_id=runtime_id)
+    return rid
+
+
+def ensure_dispatch_route(ctx: DispatchRouteContext):
+    """校验派发路由参数；缺参时回退场景绑定引擎池（Issue #7747）。
+
+    返回 ``(runtime_id, pool_agent_type, pool_engine_ids, pool_engine_source)``。
+    显式正整数 runtime_id 或非空 pool_agent_type 原样放行；两者都缺失时，仅在
+    agent_type 非空时回退场景绑定引擎池，池 id 经正整数过滤后回写；agent_type
+    为空或池不可用则抛 DispatchRouteError（结构化 error_code）。
+    """
+    from src.domains.runtime.engine.engine_select import (
+        POOL_SOURCE_SCENE, get_scene_pool_engine_ids)
+    _rid = _positive_runtime_id(ctx.runtime_id)
+    _pool_type = str(ctx.pool_agent_type or "").strip()
+    _agent_type = str(ctx.agent_type or "").strip()
+    if _rid or _pool_type:
+        return _rid, _pool_type, ctx.pool_engine_ids, ctx.pool_engine_source
+    _ids = _positive_pool_engine_ids(ctx.pool_engine_ids)
+    _scene = str(ctx.scene_id or (ctx.env or {}).get("GRAPE_SCENE_ID") or "").strip()
+    if not _ids and not _scene and ctx.repo_key:
+        try:
+            from src.api.session_store import resolve_scene_id as _rsid
+            _scene = str(_rsid(ctx.repo_key, ctx.issue_id or "") or "").strip()
+        except Exception as _rs_e:
+            log.warning(f"ensure_dispatch_route: resolve scene failed repo={ctx.repo_key}: {_rs_e}")
+    if not _ids and _scene and _agent_type:
+        try:
+            _pool = get_scene_pool_engine_ids(
+                _scene, _agent_type, repo_key=ctx.repo_key or "", user_id=ctx.user_id or 0)
+            _ids = _positive_pool_engine_ids(_pool)
+        except Exception as _pool_e:
+            log.warning(f"ensure_dispatch_route: scene pool fallback failed "
+                        f"scene={_scene} agent={_agent_type}: {_pool_e}")
+    if _ids and _agent_type:
+        return (0, _agent_type, json.dumps(_ids),
+                ctx.pool_engine_source or POOL_SOURCE_SCENE)
+    raise DispatchRouteError(
+        "runtime_id or pool_agent_type is required (确定路由 D3)",
+        runtime_id=_rid,
+        pool_agent_type=_pool_type,
+        agent_type=_agent_type,
+        repo_key=ctx.repo_key or "",
+        scene_id=_scene,
+        retryable=False)
+
+
 def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
                  runtime_session_id="", event_type="", account="", user_id=0,
                  repo_gitcode_token="", user_gitcode_token="", env_extra=None,
@@ -2810,9 +2952,18 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
                  pool_engine_source="", pool_selector="", engine_priorities="",
                  pool_explicit=None, allow_user=True):
     if not agent_session_id:
-        raise ValueError("agent_session_id is required")
-    if not runtime_id and not pool_agent_type:
-        raise ValueError("runtime_id or pool_agent_type is required (确定路由 D3)")
+        raise EnqueueParamError("agent_session_id is required",
+                                error_code=ENQUEUE_PARAM_INVALID)
+    runtime_id, pool_agent_type, pool_engine_ids, pool_engine_source = \
+        ensure_dispatch_route(DispatchRouteContext(
+            runtime_id=runtime_id, pool_agent_type=pool_agent_type,
+            agent_type=agent_type, repo_key=repo_key, issue_id=issue_id,
+            user_id=user_id, pool_engine_ids=pool_engine_ids,
+            pool_engine_source=pool_engine_source, env=env_extra))
+    # Issue #653 / #2791 回归复核：入队前置空候选校验——pool_engine_ids 为 JSON 空数组 "[]" 时：
+    # '[]' 是 truthy 字符串但没有任何引擎能通过 claim 守卫，任务会卡死无人认领。
+    # 任何来源（含 auto）空名单一律拒绝入队（宁失败不跑飞，#253 硬约束）：
+    # 绑定全空说明绑定本身失效，不降级为 "" 全量广播，交由人工改绑/扩池。
     _pei_653 = None
     if pool_engine_ids:
         try:
@@ -2820,10 +2971,15 @@ def enqueue_task(*, agent_session_id, runtime_id, prompt, cwd="",
         except Exception:
             _pei_653 = None
         if isinstance(_pei_653, list) and not _pei_653:
-            raise ValueError(
+            raise EnqueueParamError(
                 "pool_engine_ids resolved to an empty engine list (source="
                 f"{pool_engine_source or 'scene'}, agent={pool_agent_type}); refusing enqueue "
-                "to avoid silent global-pool fallback (Issue #653/#6990)")
+                "to avoid silent global-pool fallback (Issue #653/#6990)",
+                error_code=ENQUEUE_PARAM_INVALID)
+    # Issue #5978：显式引擎集合标记——仅记录 pool_engine_ids 的来源（用户显式圈定 vs
+    # 无约束广播/自动选择）；认领侧不据此放行，集合非空即为判据（见 #6719）。调用方未
+    # 显式传时按来源推导（scene/directed → 1；auto/空池 → 0），推导单点在
+    # engine_select.resolve_pool_explicit，避免各入队入口各写一套。
     try:
         from src.domains.runtime.engine.engine_select import resolve_pool_explicit as _rpe_5978
         pool_explicit = _rpe_5978(pool_engine_ids, pool_engine_source, hint=pool_explicit)
@@ -10836,6 +10992,15 @@ def _fail_task_archive_and_summary(state):
         _has_structured = bool(_structured_archive) or _structured_ec == REPO_ARCHIVED
         _arch_reason = (str(_structured_archive.get("reason") or "")
                         or _archive_reason(404, _arch_text))
+        if _arch_reason == REASON_PROJECT_NOT_FOUND and not _structured_archive:
+            # Issue #7713：403 Project not found 属 upstream_repo_unavailable，
+            # 不得被 #6045 的 404 归档兜底吞掉；仍保留真实 404 Project not found 的归档语义。
+            try:
+                from src.kernel.upstream_repo import classify as _up_cls_7713
+                if _up_cls_7713(0, _arch_text) == "project_not_found":
+                    _arch_reason = ""
+            except Exception:  # noqa: BLE001 - 分类器不可用时保持既有语义
+                pass
         if not _arch_reason and _has_structured:
             _arch_reason = REASON_ARCHIVED
         if _arch_reason:
@@ -10855,10 +11020,89 @@ def _fail_task_archive_and_summary(state):
                     (state.task or {}).get("repo_key") or "",
                     source="execution_fail", payload=state.archived_hint,
                     evidence=f"task={state.task_id}")
-            except Exception as _oae:
+            except Exception as _oae:  # noqa: BLE001 - 观测失败不阻断判死
                 log.warning(f"fail_task: repo_archive observe failed {state.task_id}: {_oae}")
-    except Exception as _ae:
+    except Exception as _ae:  # noqa: BLE001 - 识别失败保持既有失败语义
         log.warning(f"fail_task: repo_archive detect failed {state.task_id}: {_ae}")
+    # Issue #7713：上游仓库不可用（403 Project not found / VCS_ISSUE_MISSING）归一化，
+    # 终态写入结构化诊断（repo_key / HTTP 状态 / VCS 错误码 / 台账不一致标志）与补丁降级通道。
+    state.upstream_hint = {}
+    try:
+        from src.kernel.upstream_repo import (
+            FAILURE_CATEGORY_UPSTREAM_REPO,
+            FAILURE_LAYER_EXECUTION_WRITE,
+            REASON_PROJECT_NOT_FOUND,
+            UPSTREAM_REPO_UNAVAILABLE,
+            build_error_payload as _build_upstream_payload,
+            classify as _upstream_reason_fn,
+            failure_enrichment,
+        )
+        from src.domains.runtime.vcs.upstream_repo_runtime import (
+            observe_upstream_repo_unavailable,
+        )
+        _up_parts = [str(state.error or "")]
+        _structured_up: dict = {}
+        try:
+            for _e in _task_errors_json(state.task_id) or []:
+                if isinstance(_e, dict):
+                    _up_parts.append(str(_e.get("message") or ""))
+                    if (str(_e.get("error_code") or "") == UPSTREAM_REPO_UNAVAILABLE
+                            or bool(_e.get("upstream_repo_unavailable"))
+                            or str(_e.get("failure_category") or "")
+                            == FAILURE_CATEGORY_UPSTREAM_REPO):
+                        _structured_up = _structured_up or _e
+                else:
+                    _up_parts.append(str(_e or ""))
+        except Exception:  # noqa: BLE001 - 历史错误读取失败不阻断归因
+            pass
+        _up_text = "\n".join(p for p in _up_parts if p)
+        _up_vcs_code = str(_structured_up.get("vcs_error_code") or "")
+        _up_reason = (str(_structured_up.get("reason") or "")
+                      or _upstream_reason_fn(0, _up_text, _up_vcs_code))
+        if not _up_reason and (
+                bool(_structured_up)
+                or str(state.error_code or "").strip() == UPSTREAM_REPO_UNAVAILABLE):
+            _up_reason = REASON_PROJECT_NOT_FOUND
+        if _up_reason:
+            _up_status = (_structured_up.get("http_status")
+                          or (404 if _up_reason == "vcs_issue_missing" else 403))
+            _up_rk = str((state.task or {}).get("repo_key") or "")
+            _up_issue = str((state.task or {}).get("issue_id") or "").lstrip("#")
+            _up_wt = str((state.task or {}).get("cwd") or "")
+            state.upstream_hint = _build_upstream_payload(
+                status_code=_up_status, text=_up_text, repo_key=_up_rk,
+                layer=str(_structured_up.get("failure_layer") or "")
+                or FAILURE_LAYER_EXECUTION_WRITE,
+                reason=_up_reason, vcs_error_code=_up_vcs_code,
+                platform_issue_exists=_up_reason == "vcs_issue_missing",
+                ledger_vcs_mismatch=_structured_up.get("ledger_vcs_mismatch"),
+                request_id=str(_structured_up.get("request_id") or ""),
+                failed_at=str(_structured_up.get("failed_at") or ""),
+                issue_number=_up_issue, worktree_dir=_up_wt)
+            state.upstream_hint.update(failure_enrichment(
+                _up_text, error_code=UPSTREAM_REPO_UNAVAILABLE, reason=_up_reason,
+                http_status=_up_status, vcs_error_code=_up_vcs_code,
+                ledger_vcs_mismatch=state.upstream_hint.get("ledger_vcs_mismatch"),
+                repo_key=_up_rk, failure_layer=state.upstream_hint.get("failure_layer") or "",
+                request_id=str(_structured_up.get("request_id") or ""),
+                failed_at=str(_structured_up.get("failed_at") or ""),
+                issue_number=_up_issue, worktree_dir=_up_wt))
+            state.upstream_hint["patch_delivery"] = _build_upstream_payload(
+                status_code=_up_status, text=_up_text, repo_key=_up_rk,
+                layer=state.upstream_hint.get("failure_layer") or "",
+                reason=_up_reason, vcs_error_code=_up_vcs_code,
+                platform_issue_exists=_up_reason == "vcs_issue_missing",
+                ledger_vcs_mismatch=state.upstream_hint.get("ledger_vcs_mismatch"),
+                issue_number=_up_issue, worktree_dir=_up_wt)["patch_delivery"]
+            try:
+                observe_upstream_repo_unavailable(
+                    _up_rk, source="execution_fail", payload=state.upstream_hint,
+                    evidence=f"task={state.task_id}")
+            except Exception as _ooe:  # noqa: BLE001 - 观测失败不阻断判死
+                log.warning(f"fail_task: upstream_repo observe failed {state.task_id}: {_ooe}")
+    except Exception as _upe:  # noqa: BLE001 - 识别失败保持既有失败语义
+        log.warning(f"fail_task: upstream_repo detect failed {state.task_id}: {_upe}")
+    # Issue #4449：建箱容量类失败耗尽 → `retry_exhausted` 明确结论（带 reason/provider/次数）
     try:
         from src.domains.runtime.engine import sandbox_setup_retry as _ssr2
         _ssx = _ssr2.exhausted_summary(state.task_id)
@@ -10872,9 +11116,15 @@ def _fail_task_archive_and_summary(state):
             "仓库状态故障（repo_archived）：目标仓库当前不可写，本次并非代码交付失败。"
             f"{state.archived_hint.get('recovery') or ''} "
             f"request-id={state.archived_hint.get('request_id') or '-'}")
-
-
-def _fail_task_event_finalize(state):
+    if state.upstream_hint and not state.result_show:
+        # Issue #7713：上游仓库不可用是不可恢复错误，明确终态并给出补丁降级通道。
+        state.result_show = (
+            "上游仓库不可用（upstream_repo_unavailable）："
+            f"{state.upstream_hint.get('recovery') or ''} "
+            f"repo_key={state.upstream_hint.get('repo_key') or '-'} "
+            f"http_status={state.upstream_hint.get('http_status') or '-'} "
+            f"vcs_error_code={state.upstream_hint.get('vcs_error_code') or '-'} "
+            f"ledger_vcs_mismatch={bool(state.upstream_hint.get('ledger_vcs_mismatch'))}")
     if state.task and state.task.get("event_seq"):
         try:
             from src.domains.runtime.event_store import update_event_complete
@@ -10934,6 +11184,20 @@ def _fail_task_event_finalize(state):
                     **archive_failure_fields(state.archived_hint),
                     "message": str(state.error or "")[:800],
                 })
+            if state.upstream_hint:
+                # Issue #7713：上游不可用证据随失败上报进入归因链（结构化诊断完整保留）。
+                _fail_evidence.append({
+                    **{k: state.upstream_hint.get(k) for k in (
+                        "error_type", "error_code", "reason", "http_status",
+                        "vcs_error_code", "ledger_vcs_mismatch",
+                        "upstream_repo_unavailable", "failure_category",
+                        "repo_state_fault", "failure_layer", "retryable",
+                        "repo_key", "request_id", "failed_at", "recovery",
+                        "patch_delivery") if state.upstream_hint.get(k) is not None},
+                    "message": str(state.error or "")[:800],
+                })
+            # Issue #4767：worker 显式上报的 error_code 写入 failure_info，
+            # events detail 可区分 LLM_CRED_MISSING 与 ENV_ASSEMBLY_*。
             _fail_info = failure_info_for_exit(_fail_evidence or None,
                                                _fail_full, state.exit_code,
                                                error_class=state.fail_error_class,
@@ -10947,6 +11211,20 @@ def _fail_task_event_finalize(state):
             if state.archived_hint:
                 _fail_info.update(archive_failure_fields(state.archived_hint))
                 _fail_info.update({"phase": "execution", "phase_label": "执行阶段"})
+            if state.upstream_hint:
+                # Issue #7713：上游仓库不可用优先，保留结构化诊断与补丁通道字段。
+                _fail_info.update({
+                    k: state.upstream_hint.get(k) for k in (
+                        "error_type", "error_code", "reason", "http_status",
+                        "vcs_error_code", "ledger_vcs_mismatch",
+                        "upstream_repo_unavailable", "failure_category",
+                        "repo_state_fault", "failure_layer", "retryable",
+                        "repo_key", "request_id", "failed_at", "recovery",
+                        "patch_delivery") if state.upstream_hint.get(k) is not None
+                })
+                _fail_info.update({"phase": "execution", "phase_label": "执行阶段"})
+            # Issue #6511：失败终态也要带上最后已知事件（状态/seq）与原始 task/event
+            # 关联，与补偿路径同口径，详情可直接定位原始回报与关联记录。
             try:
                 from src.domains.runtime.agents.failure_info import attach_failure_context
                 from src.domains.runtime.db_read import runtime_read
@@ -11006,8 +11284,26 @@ def _fail_task_errors_and_status_update(state):
         }
         if state.error_code:
             _new_err["worker_error_code"] = str(state.error_code)
+    elif state.upstream_hint:
+        # Issue #7713：上游仓库不可用入库为结构化 errors 条目，保留诊断与补丁通道。
+        _new_err = {
+            **{k: state.upstream_hint.get(k) for k in (
+                "error_type", "error_code", "reason", "http_status",
+                "vcs_error_code", "ledger_vcs_mismatch",
+                "upstream_repo_unavailable", "failure_category",
+                "repo_state_fault", "failure_layer", "retryable",
+                "repo_key", "request_id", "failed_at", "recovery",
+                "patch_delivery") if state.upstream_hint.get(k) is not None},
+            "message": state.err_log,
+            "repo": state.upstream_hint.get("repo") or (state.task or {}).get("repo_key") or "",
+        }
+        if state.error_code:
+            _new_err["worker_error_code"] = str(state.error_code)
     elif state.error_code:
+        # Issue #4767：无结构化异常对象时，worker 显式上报的 error_code 升级为
+        # 结构化 errors 条目（与 TRANSIENT_RETRY_* 同构，可按 error_code 检索）。
         _new_err = {"error_code": str(state.error_code), "message": state.err_log}
+    # Issue #6696：信号终止归因与重派判定落 agent_tasks.errors（只新增结构化条目）。
     _term_extra = []
     try:
         from src.domains.runtime.agents.termination_attribution import (
@@ -11396,6 +11692,7 @@ def _fail_task_observability_and_notify(state):
         log.warning(f"fail_task: terminal failure notify failed task={state.task_id}: {_tne}")
 
 
+
 FAIL_TASK_STAGE_FUNCS = (
     _fail_task_span,
     _fail_task_load_and_guard,
@@ -11405,7 +11702,6 @@ FAIL_TASK_STAGE_FUNCS = (
     _fail_task_resource_and_transient_retry,
     _fail_task_blocked_status_and_span,
     _fail_task_archive_and_summary,
-    _fail_task_event_finalize,
     _fail_task_skill_mismatch_converge,
     _fail_task_errors_and_status_update,
     _fail_task_token_expiry_check,
@@ -11431,6 +11727,7 @@ _FAIL_TASK_ANNOTATIONS = dict(
     terminal_status=str | None,
     result_show=str | None,
     archived_hint=dict | None,
+    upstream_hint=dict | None,
     fail_error_class=str | None,
     err_log=str | None,
     err_struct=dict | None,
@@ -11451,6 +11748,7 @@ class FailTaskState:
         'terminal_status',
         'result_show',
         'archived_hint',
+        'upstream_hint',
         'fail_error_class',
         'err_log',
         'err_struct',
@@ -13672,3 +13970,5 @@ def _drop_locked_connection():
             conn.close()
         except Exception as _e:
             log.debug(f"service: locked connection close failed on discard: {_e}")
+
+

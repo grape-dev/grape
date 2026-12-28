@@ -1071,6 +1071,20 @@ class VcsApiClient:
     def list_prs_for_issue(self, issue_number, head: str = "",
                            state: str = "all", max_pages: int = 20,
                            per_page: int = 100) -> list | dict:
+        """按 Issue 定向反查关联 PR（优先 head 精确分支，再分页扫描命中即停）。
+
+        数万 PR 的仓库全量翻页会拖到墙钟超时，把已关联的 PR 漏成「无 PR」（Issue
+        #6813）。交付 PR 新建后坐落于列表最前，且多数 head 分支即 ``feat/issue-N``，
+        命中即停能把查询钉在极少请求内。未命中时回退有界分页扫描，覆盖与改造前
+        ``list_prs(state="all")`` 的全量路径（默认 20 页）一致，避免分支已合并/删除
+        或 head 非精确 ``feat/issue-N`` 的关联 PR 落在后页被漏判。PR↔Issue 关联口径
+        复用 ``extract_pr_issue_nums``（声明式关联、``/issues/N`` 与标题非自身裸
+        ``#N`` 参与；正文裸 ``#N`` 与评论背景不参与，且本方法不拉取 PR 评论），
+        与通知/对账同源。
+
+        head 探测失败（平台过滤报错）降级为未命中并继续扫描，仅当扫描同样失败才
+        返回 error：head 过滤异常不应把已交付任务判成查询失败（同 #6813 误杀族）。
+        """
         try:
             issue_number = int(issue_number)
         except (TypeError, ValueError):

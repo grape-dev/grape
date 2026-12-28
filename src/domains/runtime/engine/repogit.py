@@ -1977,6 +1977,10 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
             issue_dir, issue_num, agent_type, expected,
             requested=requested, repo_key=repo_key)
         return
+    if empty_repo_baseline_state(repo_key, token=token, worktree_dir=issue_dir):
+        log.info(f"workspace.baseline_gate_skipped issue={issue_num} "
+                 f"agent={agent_type} reason=empty_repo baseline={expected}")
+        return
     if is_inspector_agent(agent_type):
         if baseline_refreshed:
             log.info(f"workspace baseline gate skipped for inspector agent={agent_type} "
@@ -1994,6 +1998,16 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
         _run_git_retry(["-C", issue_dir, "fetch", "origin", expected], token=token, timeout=120,
                        repo_key=repo_key)
     tip_info = _baseline_tip_info(issue_dir, expected, token)
+    if not tip_info[0]:
+        # Issue #7722：origin/<expected> 尚不存在时若远端为空仓，跳过
+        # HEAD...origin/<expected> 比较，避免 ambiguous argument 失败；首次 push
+        # 后远端引用出现，下一次校验自然恢复默认分支基线口径。
+        if repo_remote_is_empty(repo_key, token=token,
+                                worktree_dir=issue_dir) is True:
+            log.info(f"workspace.baseline_gate_skipped issue={issue_num} "
+                     f"agent={agent_type} reason=empty_repo baseline={expected} "
+                     f"(origin ref absent; remote has no refs)")
+            return
     r = _run_git(["-C", issue_dir, "rev-list", "--left-right", "--count",
                   f"HEAD...origin/{expected}"], token=token)
     head = "unknown"
@@ -3877,7 +3891,9 @@ def _fetch_remote_branch_names(repo_key: str, token: str = ""):
         return None, ""
     branches = {r["name"] for r in records if r.get("name")}
     default = _fetch_remote_default_branch(repo_key, token=token)
-    return (branches or None), default
+    # Issue #7722：成功的空分支列表是「远端确实无引用」的确定事实，不是
+    # 「不可核实」；返回空集合让空仓识别与默认分支判定走确定性口径。
+    return branches, default
 
 
 def list_repo_branches(repo_key: str, token: str = "", refresh: bool = False,
@@ -4352,9 +4368,84 @@ def resolve_delivery_baseline(repo_key: str, token: str = "",
     return {"ok": True, "baseline": baseline, "sha": sha, "reason": ""}
 
 
+def _remote_url_has_any_refs(url: str, token: str = "", repo_key: str = "",
+                             worktree_dir: str = "",
+                             run_git=None) -> "bool | None":
+    """远端是否已有任何引用：True/False；探测失败 None（Issue #7722）。
+
+    以远端任意引用（HEAD/分支/标签）是否存在为退出空仓态的唯一判据：先探
+    ``HEAD``（单条引用、大仓也只有一个响应条目），空响应再以 ``--heads`` /
+    ``--tags`` 兜底确认确实无任何引用。任一步探测失败返回 None，调用方不得把
+    「探测失败」误判为空仓。给定工作树时直接探测其 ``origin``（与 push 同源）。
+    """
+    _g = run_git or _run_git
+    use_wt = bool(worktree_dir) and (
+        _is_git_dir(worktree_dir)
+        or os.path.isdir(os.path.join(worktree_dir, ".git")))
+    if use_wt:
+        prefix, remote = ["-C", worktree_dir], "origin"
+    else:
+        prefix, remote = [], url
+
+    def _probe(args):
+        try:
+            return _g(prefix + args, token=token, timeout=_GIT_TIMEOUT_SECONDS, repo_key=repo_key)
+        except Exception:  # noqa: BLE001 - probe failure is not empty
+            return None
+
+    # Issue #7722: interface log for each probe — redact token/credentials from URL.
+    _log_target = worktree_dir or repo_key or "<remote>"
+
+    r = _probe(["ls-remote", "--symref", remote, "HEAD"])
+    if r is None or r.returncode != 0:
+        log.info(f"ls-remote probe: target={_log_target} ref=HEAD "
+                 f"result={'timeout/error' if r is None else f'rc={r.returncode}'}")
+        return None
+    if (r.stdout or "").strip():
+        log.info(f"ls-remote probe: target={_log_target} ref=HEAD has_refs=True")
+        return True
+    for flag in ("--heads", "--tags"):
+        r2 = _probe(["ls-remote", flag, remote])
+        if r2 is None or r2.returncode != 0:
+            log.info(f"ls-remote probe: target={_log_target} flag={flag} "
+                     f"result={'timeout/error' if r2 is None else f'rc={r2.returncode}'}")
+            return None
+        if (r2.stdout or "").strip():
+            log.info(f"ls-remote probe: target={_log_target} flag={flag} has_refs=True")
+            return True
+    log.info(f"ls-remote probe: target={_log_target} has_refs=False (empty repo)")
+    return False
+
+
+def repo_remote_is_empty(repo_key: str, token: str = "", worktree_dir: str = "",
+                         run_git=None) -> "bool | None":
+    """探测远端仓库是否为空仓（无任何引用）：True/False/None (Issue #7722)。"""
+    try:
+        url = clone_url_for(repo_key)
+    except Exception:  # noqa: BLE001 - caller may still have a worktree origin
+        url = ""
+    if not url and not worktree_dir:
+        return None
+    return _remote_url_has_any_refs(
+        url, token=token, repo_key=repo_key, worktree_dir=worktree_dir,
+        run_git=run_git)
+
+
 def resolve_branch_tip_sha(repo_key: str, branch: str, token: str = "") -> dict:
+    """解析远端目标分支 tip sha（Issue #6609，复用于派发 base 快照）。
+
+    `pr_number=0` 的建 PR 类派发卡片没有 PR 可作为 base 来源，只能按目标分支 tip
+    解析。只读 ``git ls-remote``，返回 ``{sha, ref, source, error}``：
+    - 分支名为空 → ``target_branch_unresolved``；
+    - 平台卡缺失/URL 派生失败 → ``repo_not_found``；
+    - 网络/鉴权/进程失败 → ``vcs_unreachable``；
+    - 远端无任何引用（空仓）→ ``empty_repo``（Issue #7722：显式基线状态，不是
+      ``target_branch_not_found``）；
+    - 远端非空但无该分支 → ``target_branch_not_found``。
+    失败不抛异常、不回落仓库默认分支，由调用方显式落错误码。
+    """
     from src.kernel.sha_snapshot import (
-        ERROR_REPO_NOT_FOUND, ERROR_TARGET_BRANCH_NOT_FOUND,
+        ERROR_EMPTY_REPO, ERROR_REPO_NOT_FOUND, ERROR_TARGET_BRANCH_NOT_FOUND,
         ERROR_TARGET_BRANCH_UNRESOLVED, ERROR_VCS_UNREACHABLE, SOURCE_BRANCH_TIP,
     )
 
@@ -4393,6 +4484,17 @@ def resolve_branch_tip_sha(repo_key: str, branch: str, token: str = "") -> dict:
                 out["sha"] = sha
                 out["error"] = ""
                 return out
+    # 目标分支缺失：先区分「远端尚无任何引用（空仓库）」与「非空仓缺该分支」。
+    try:
+        _has_refs = _remote_url_has_any_refs(url, token=tok, repo_key=repo_key)
+    except Exception as _e:  # noqa: BLE001 - 探测异常不误判空仓
+        log.warning(f"repogit: empty-repo probe failed repo={repo_key} "
+                    f"branch={ref}: {_e}")
+        _has_refs = None
+    if _has_refs is False:
+        out["error"] = ERROR_EMPTY_REPO
+        out["empty_repo"] = True
+        return out
     out["error"] = ERROR_TARGET_BRANCH_NOT_FOUND
     return out
 
@@ -8165,6 +8267,20 @@ def align_diverged_worktree(work_dir: str, issue_num, agent_type: str, base_bran
     return out
 
 
+def empty_repo_baseline_state(repo_key: str, token: str = "",
+                              worktree_dir: str = "") -> bool:
+    """当前是否处于空仓基线口径（Issue #7722）：env 标记 + 远端确实无引用。
+
+    首次 push 建立远端分支后远端探测为 False（非空），即使同进程 env 仍残留
+    标记也会自动退出空仓口径，恢复默认分支基线比较。
+    """
+    from src.kernel.sha_snapshot import empty_repo_env_enabled
+    if not empty_repo_env_enabled():
+        return False
+    return repo_remote_is_empty(repo_key, token=token,
+                                worktree_dir=worktree_dir) is True
+
+
 def precheck_baseline_alignment(repo_key: str, agent_type: str, issue_num, base_branch: str,
                                 base: str = "", work_branch: str = "", token: str = "",
                                 threshold=None, work_dir: str = "", pr_number="",
@@ -8179,6 +8295,17 @@ def precheck_baseline_alignment(repo_key: str, agent_type: str, issue_num, base_
         out["reason"] = "inspector"
         log.info(f"workspace.precheck_skipped issue={issue_num} agent={agent_type} "
                  f"reason=inspector (head aligned to delivery, no baseline gate)")
+        return out
+    _empty_repo = empty_repo_baseline_state(
+        repo_key, token=token, worktree_dir=work_dir)
+    if not _empty_repo and base and os.path.isdir(base) \
+            and not _has_any_origin_ref(base, token=token):
+        _empty_repo = (repo_remote_is_empty(
+            repo_key, token=token, worktree_dir=work_dir) is True)
+    if _empty_repo:
+        out["reason"] = "empty_repo"
+        log.info(f"workspace.precheck_skipped issue={issue_num} agent={agent_type} "
+                 f"reason=empty_repo (no remote refs yet; skip origin/<baseline> comparison)")
         return out
     branch = _issue_branch(issue_num, pr_number)
     st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key)

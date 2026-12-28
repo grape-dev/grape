@@ -1064,6 +1064,23 @@ if (_delivery_ctx or _pr_num) else "",
                             f"with 'invalid target release' (Issue #6568)")
     except Exception as _mv_e:
         log.warning(f"Exec agent: maven workspace env inject failed: {_mv_e}")
+    # Issue #7735：npm/pnpm/yarn 依赖源覆盖 + 可写缓存 + 按锁文件 seed；不可达时预检告警。
+    try:
+        from src.domains.runtime.engine.workspace_cache_env import maybe_inject_npm_env
+        _npm = maybe_inject_npm_env(env_extra, ws)
+        if _npm.get("applicable"):
+            log.info(f"Exec agent: npm workspace cache wired "
+                     f"cache={_npm.get('cache_dir') or '-'} "
+                     f"registry={_npm.get('effective_registry') or '-'} "
+                     f"source={_npm.get('registry_source') or '-'}")
+            from src.domains.runtime.engine.dependency_check import preflight_npm_registry
+            preflight_npm_registry(
+                {"id": task_id, "agent_type": agent_type, "issue_id": issue_id,
+                 "worktree_dir": ws, "repo_key": repo_key},
+                env_extra, workdir=ws)
+    except Exception as _npm_e:
+        log.warning(f"Exec agent: npm workspace env inject failed: {_npm_e}")
+    # Issue #7358：direct 路径同样按架构分目录并清理异架构存量浏览器缓存。
     try:
         from src.domains.runtime.engine.workspace_cache_env import (
             maybe_inject_native_cache_env_logged,
@@ -1393,6 +1410,8 @@ if (_delivery_ctx or _pr_num) else "",
     try:
         from src.domains.runtime.engine.prerender_skip import annotate_result_text
         result_text = annotate_result_text(env_extra, result_text or "")
+        from src.domains.runtime.engine.dependency_check import annotate_npm_degrade_text
+        result_text = annotate_npm_degrade_text(env_extra, result_text)
     except Exception as _ann_e:
         log.warning(f"Exec agent: seq={seq} prerender degrade annotation failed: {_ann_e}")
     completed_at = datetime.now(timezone.utc).isoformat()

@@ -499,7 +499,8 @@ def release_event_guard_on_cursor(c, repo_key: str, issue_id: str,
 def close_inflight_events_for_handoff_on_cursor(
         c, repo_key: str, issue_id: str, *, target_scene_id: str = "",
         source_scene_id: str = "", target_node: str = "",
-        reason: str = "", exclude_seqs=()) -> list:
+        reason: str = "", exclude_seqs=(),
+        superseded_by_seq: int = 0) -> list:
     """在调用方事务内把原场景在途 issue 节点迁到 ``superseded``，返回回滚快照。
 
     调用方负责 ``commit``/``rollback``：本函数抛出的异常由调用方回滚整个事务，
@@ -569,6 +570,9 @@ def close_inflight_events_for_handoff_on_cursor(
             "payload": payload_raw or "{}", "result": result_raw or "",
             "completed_at": completed_at or "",
         })
+    if snapshots and superseded_by_seq:
+        stamp_superseded_by_seq_on_cursor(
+            c, [s["seq"] for s in snapshots], superseded_by_seq)
     return snapshots
 
 

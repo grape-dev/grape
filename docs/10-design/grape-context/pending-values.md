@@ -22,7 +22,7 @@ Status legend: `<undecided: ...>` means no final source has been established and
 | `asset_timeout_seconds` | 20 s | config file | Provisional per-image download timeout | Image host response-time P99 |
 | `asset_max_images` | 8 | config file | Provisional image count cap | Issue image count distribution and vision token budget |
 | `asset_max_bytes` | 10485760 B (10 MiB) | config file | Provisional image byte cap | Issue image size distribution and memory budget under concurrent extraction |
-| `llm.timeout` | 120 s | config file | Provisional LLM request timeout | Configured LLM provider response-time P99 |
+| `llm.timeout` | 120 s | config file | Provisional LLM request timeout; keep at or below the upstream gateway timeout (measured about 60 s in deployment; 120 s exceeds it and lets the gateway return 504 first) | Configured LLM provider response-time P99 |
 | `llm.max_images` | 8 | config file | Provisional vision image cap | Vision token budget and issue image count distribution |
 | `worker.timeout_seconds` | 600 s | config file | Provisional worker task timeout | Worker extraction P99 duration and task timeout policy |
 | `worker.poll_interval` | 2 s | config file | Provisional result polling interval | Acceptable task-result latency versus poll load on `agent_tasks` |
