@@ -62,8 +62,10 @@
   grape_cli 未安装时 skip）。
 - **F2 空 cwd**：`_write_shim` 先算目标路径再 `makedirs(dirname)`，空 cwd 回退到凭据文件
   同目录；补 `test_empty_cwd_writes_shim_next_to_auth_file`。
-- **F3 四实现口径**：Python / POSIX 启动脚本 / shim / PowerShell 统一为「去除全部空白字符」
-  （`"".join(split())`、`tr -d '[:space:]'`、`-replace '\s',''`），补跨实现一致性用例。
+- **F3 五实现口径**：Python / repo POSIX 启动脚本 / 生成版 / shim / PowerShell 统一为
+  「仅 ASCII 空白（space/tab/CR/LF/VT/FF）视为空白，Unicode 空白（如 NBSP）不视为空白、
+  保留为显式 token」；对应 `strip(_ASCII_WHITESPACE)`、ASCII 空白过滤、
+  `LC_ALL=C tr -d '[:space:]'`、`-replace '[ \t\r\n\v\f]',''`，补跨实现一致性用例。
 - **F5 CI 注册**：`tests/runtime/test_issue_4758_session_token_env.py` 登记到
   `.github/workflows/lint.yml` 的显式 pytest 清单。
 - **F6 启动矩阵**：新增 `test_worker_start_credential_matrix`，覆盖脚本形态
@@ -107,10 +109,17 @@
 
 ## D14 gate 整改（PR #3256 QA 设备域轨，12-29）
 
-- **F1 空白显式 token 边界统一**：显式 `GRAPE_SESSION_TOKEN` 仅含空白字符视为未设，
-  回退 `GRAPE_AUTH_FILE`；文件缺失/为空时各实现统一失败。同步修 repo POSIX
-  `scripts/start-worker.sh`、`scripts/start-worker.ps1`（`-replace '\s',''` 判空）、
-  `scripts/install-worker.sh` 生成版 heredoc 与 shell shim（Python 原已 `strip()` 判空）。
-  逐实现边界用例：
+- **F1 空白显式 token 边界统一（仅 ASCII 空白）**：显式 `GRAPE_SESSION_TOKEN` 仅含
+  ASCII 空白（space/tab/CR/LF/VT/FF）视为未设，回退 `GRAPE_AUTH_FILE`；Unicode 空白
+  （如 NBSP U+00A0）不视为空白、五份实现一致保留为显式 token。文件缺失/为空时各实现
+  统一失败。同步修 repo POSIX `scripts/start-worker.sh`、`scripts/start-worker.ps1`
+  （`-replace '[ \t\r\n\v\f]',''` 判空）、`scripts/install-worker.sh` 生成版 heredoc 与
+  shell shim 为 locale 无关的 ASCII 口径（`LC_ALL=C tr -d '[:space:]'`）；Python 判空
+  `.strip(_ASCII_WHITESPACE)`、读文件只去 ASCII 空白。逐实现边界用例：
   `test_whitespace_only_explicit_token_falls_back_to_file_across_implementations`、
-  `test_whitespace_only_explicit_token_missing_or_empty_file_fails_across_implementations`。
+  `test_whitespace_only_explicit_token_missing_or_empty_file_fails_across_implementations`、
+  `test_nbsp_explicit_token_not_treated_as_whitespace_across_implementations` 等。
+- **non-strict 清理空白显式值**：空白显式 token 在回退前从 env 移除并写结构化审计/
+  warning（不泄 token）；文件缺失/不可读/为空时 non-strict 不留下「已设但空白」的
+  `GRAPE_SESSION_TOKEN`（`${TOKEN:+ok}` 为假），shim/启动脚本同样先 `unset`；strict
+  路径保持明确报错/非零退出。

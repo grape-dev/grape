@@ -2630,16 +2630,21 @@ RESTART_DELAY=5
 # Issue #4758：只注入 GRAPE_AUTH_FILE 时，启动阶段归一导出 GRAPE_SESSION_TOKEN，
 # 使 grape CLI 与技能 Prerequisites 口径一致。显式 token 优先；文件不可读/为空 → 明确
 # 报错并非零退出。不回显 token。
+# 口径（D14）：仅 ASCII 空白（space/tab/CR/LF/VT/FF）视为空白，经 LC_ALL=C tr 处理
+# （locale 无关）；Unicode 空白（如 NBSP）保留为显式 token，与 repo 版/Python/ps1/shim 一致。
 if [ -f "$ENV_FILE" ]; then
   set -a; . "$ENV_FILE"; set +a
 fi
-_grape_explicit_tok="\$(printf %s "\${GRAPE_SESSION_TOKEN:-}" | tr -d '[:space:]')"
+_grape_explicit_tok="\$(printf %s "\${GRAPE_SESSION_TOKEN:-}" | LC_ALL=C tr -d '[:space:]')"
+if [ -z "\$_grape_explicit_tok" ]; then
+  unset GRAPE_SESSION_TOKEN
+fi
 if [ -z "\$_grape_explicit_tok" ] && [ -n "\${GRAPE_AUTH_FILE:-}" ]; then
   if [ ! -f "\$GRAPE_AUTH_FILE" ]; then
     echo "[start-worker] ERROR: GRAPE_AUTH_FILE is not readable: \$GRAPE_AUTH_FILE (export GRAPE_SESSION_TOKEN or fix the credential file)" >&2
     exit 1
   fi
-  _grape_auth_tok="\$(cat "\$GRAPE_AUTH_FILE" 2>/dev/null | tr -d '[:space:]')"
+  _grape_auth_tok="\$(cat "\$GRAPE_AUTH_FILE" 2>/dev/null | LC_ALL=C tr -d '[:space:]')"
   if [ -z "\$_grape_auth_tok" ]; then
     echo "[start-worker] ERROR: GRAPE_AUTH_FILE is empty: \$GRAPE_AUTH_FILE (export GRAPE_SESSION_TOKEN or fix the credential file)" >&2
     exit 1

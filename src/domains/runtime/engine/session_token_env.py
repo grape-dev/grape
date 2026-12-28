@@ -18,11 +18,15 @@ worker 任务/接管链路里存在两种凭据通道：显式 ``GRAPE_SESSION_T
 导入过程不回显 token、不写日志、不进命令行参数；凭据文件改写与 shim 创建/清理只写
 结构化审计事件（source/task_id、路径、动作、结果），事件中不含任何 token 明文或密文。
 
-边界口径：显式 ``GRAPE_SESSION_TOKEN`` 仅含空白视为未设，回退 ``GRAPE_AUTH_FILE``。
-Python / repo POSIX ``start-worker.sh`` / generated ``start-worker.sh``（``install-worker.sh``）/
-PowerShell ``start-worker.ps1`` / shell shim 五份实现同此口径，由
-``tests/runtime/test_issue_4758_session_token_env.py`` 中的跨实现边界用例
-（``test_whitespace_only_explicit_token_falls_back_to_file_across_implementations`` 等）锁定。
+边界口径（D14，五实现一致）：显式 ``GRAPE_SESSION_TOKEN`` 仅含 **ASCII 空白**
+（space/tab/CR/LF/VT/FF，即 ``" \\t\\r\\n\\v\\f"``）视为未设，回退 ``GRAPE_AUTH_FILE``；
+Unicode 空白（如 NBSP U+00A0）不视为空白，保留为显式 token 内容。凭据文件读值同样只去除
+ASCII 空白，多行/内部 ASCII 空白归一为单个连续 token。Python / repo POSIX
+``start-worker.sh`` / generated ``start-worker.sh``（``install-worker.sh``）/
+PowerShell ``start-worker.ps1`` / shell shim 五份实现同此口径；显式 token 仅为 ASCII
+空白且文件不可用（缺失/不可读/为空）时，非 strict 路径移除残留空白 ``GRAPE_SESSION_TOKEN``
+（不留「已设但空白」的值），strict 路径保持明确报错/非零退出。由
+``tests/runtime/test_issue_4758_session_token_env.py`` 中的跨实现边界用例锁定。
 """
 from __future__ import annotations
 
@@ -45,6 +49,18 @@ _TASK_AUTH_FILE_PREFIX = ".grape-sess-"
 _TASK_AUTH_FILE_SUFFIX = ".tok"
 _AUTH_SHIM_SUFFIX = ".sh"
 _AUTH_SHIM_MODE = 0o600
+# D14：空白边界统一为 ASCII 空白（space/tab/CR/LF/VT/FF）；Unicode 空白（如 NBSP U+00A0）
+# 不视为空白，保留为 token 内容。与 POSIX `LC_ALL=C tr -d '[:space:]'`、PowerShell
+# `-replace '[ \t\r\n\v\f]'`、shell shim 与启动脚本保持逐字同口径。
+_ASCII_WHITESPACE = " \t\r\n\v\f"
+
+
+def _strip_ascii_ws(value: str) -> str:
+    return value.strip(_ASCII_WHITESPACE)
+
+
+def _remove_ascii_ws(value: str) -> str:
+    return "".join(ch for ch in value if ch not in _ASCII_WHITESPACE)
 
 
 def audit_credential_file_event(action: str, *, source: str = "",
@@ -98,10 +114,22 @@ _SHIM_MARKER = "# grape-session-token-shim (Issue #4758)"
 _SHIM_TEMPLATE = """{marker}
 # dsh scrubs GRAPE_SESSION_TOKEN from the parent env; re-export it from the
 # credential file before any non-interactive command runs.
-if [ -z "$(printf %s "${{GRAPE_SESSION_TOKEN:-}}" | tr -d '[:space:]')" ] && [ -n "${{GRAPE_AUTH_FILE:-}}" ] && [ -r "${{GRAPE_AUTH_FILE}}" ]; then
-  GRAPE_SESSION_TOKEN="$(cat "${{GRAPE_AUTH_FILE}}" 2>/dev/null | tr -d '[:space:]')"
-  export GRAPE_SESSION_TOKEN
+# D14: whitespace boundary is ASCII-only (space/tab/CR/LF/VT/FF) via
+# LC_ALL=C tr; Unicode whitespace such as NBSP is token content, not blank.
+# A whitespace-only explicit token is unset so it never stays "set but blank".
+_grape_explicit_ws="$(printf %s "${{GRAPE_SESSION_TOKEN:-}}" | LC_ALL=C tr -d '[:space:]')"
+if [ -z "$_grape_explicit_ws" ]; then
+  unset GRAPE_SESSION_TOKEN
+  if [ -n "${{GRAPE_AUTH_FILE:-}}" ] && [ -r "${{GRAPE_AUTH_FILE}}" ]; then
+    _grape_auth_tok="$(cat "${{GRAPE_AUTH_FILE}}" 2>/dev/null | LC_ALL=C tr -d '[:space:]')"
+    if [ -n "$_grape_auth_tok" ]; then
+      GRAPE_SESSION_TOKEN="$_grape_auth_tok"
+      export GRAPE_SESSION_TOKEN
+    fi
+    unset _grape_auth_tok
+  fi
 fi
+unset _grape_explicit_ws
 """
 
 
@@ -110,13 +138,15 @@ class SessionTokenFileError(RuntimeError):
 
 
 def read_auth_file_token(path: str) -> str:
-    """读取凭据文件并去除全部空白字符；不抛文件内容相关异常细节。
+    """读取凭据文件并去除 ASCII 空白字符；不抛文件内容相关异常细节。
 
-    与 POSIX ``tr -d '[:space:]'`` / PowerShell ``-replace '\\s',''`` 保持同一口径：
-    多行或带内部空白的文件归一为单个连续 token，避免四份实现各写一套 trim 后漂移。
+    与 POSIX ``LC_ALL=C tr -d '[:space:]'`` / PowerShell ASCII 字符类
+    （space/tab/CR/LF/VT/FF）保持同一口径（D14）：只去除 ASCII 空白，Unicode 空白
+    （如 NBSP U+00A0）保留为 token 内容；多行或带内部 ASCII 空白的文件归一为单个
+    连续 token，避免五份实现各写一套 trim 后漂移。
     """
     with open(path, "r", encoding="utf-8") as fh:
-        return "".join(fh.read().split())
+        return _remove_ascii_ws(fh.read())
 
 
 def _sync_auth_file_to_explicit(auth_path: str, token: str, *, source: str,
@@ -185,12 +215,25 @@ def normalize_session_token_env(env: dict, *, strict: bool = False,
     ``strict=True`` 时，文件缺失/不可读/为空抛 :class:`SessionTokenFileError`——worker
     启动脚本据此非零退出；``strict=False``（任务进程）只记 error 并返回 False，避免
     历史残留路径把整个任务判死。
+
+    D14：显式 token 仅含 ASCII 空白（space/tab/CR/LF/VT/FF）视为未设，Unicode 空白
+    （如 NBSP）保留为显式 token。空白显式 token 在回退前从 ``env`` 移除并写结构化审计，
+    避免文件不可用时留下「已设但空白」的 ``GRAPE_SESSION_TOKEN``（``${TOKEN:+ok}`` 为假）。
     """
     if not task_id:
         task_id = str(env.get("GRAPE_TASK_ID") or "")
-    explicit = (env.get(SESSION_TOKEN_ENV) or "").strip()
+    raw_explicit = env.get(SESSION_TOKEN_ENV)
+    explicit = _strip_ascii_ws(str(raw_explicit or ""))
+    if not explicit and SESSION_TOKEN_ENV in env:
+        env.pop(SESSION_TOKEN_ENV, None)
+        audit_credential_file_event(
+            "explicit_token_clear", source=source, task_id=task_id, path="",
+            result="cleared_ascii_whitespace_only",
+            detail="blank explicit token removed from env before file fallback")
+        log.warning("%s: %s was ASCII whitespace only; cleared before file fallback",
+                    source, SESSION_TOKEN_ENV)
     if explicit:
-        auth_file = (env.get(AUTH_FILE_ENV) or "").strip()
+        auth_file = _strip_ascii_ws(str(env.get(AUTH_FILE_ENV) or ""))
         if auth_file:
             if _is_task_owned_auth_file(auth_file, cwd):
                 if not _sync_auth_file_to_explicit(auth_file, explicit, source=source,
@@ -219,7 +262,7 @@ def normalize_session_token_env(env: dict, *, strict: bool = False,
                     "(left untouched; explicit %s used)",
                     source, AUTH_FILE_ENV, auth_file, SESSION_TOKEN_ENV)
         return True
-    auth_file = (env.get(AUTH_FILE_ENV) or "").strip()
+    auth_file = _strip_ascii_ws(str(env.get(AUTH_FILE_ENV) or ""))
     if not auth_file:
         return False
     if not os.path.isfile(auth_file) or not os.access(auth_file, os.R_OK):
@@ -258,7 +301,7 @@ def boot_normalize_session_token_env(env=None) -> bool:
     也因此在联网/干活之前完成启动级归一与严检。
     """
     target = os.environ if env is None else env  # type: ignore[assignment]
-    if (target.get(SESSION_TOKEN_ENV) or "").strip():
+    if _strip_ascii_ws(str(target.get(SESSION_TOKEN_ENV) or "")):
         return True
     try:
         return normalize_session_token_env(target, strict=True, source="agent boot")
@@ -301,7 +344,7 @@ def _write_shim(cwd: str, auth_path: str) -> str:
 
 def _hook_bash_env(env: dict, shim_path: str) -> None:
     """让非交互 bash 启动时 source shim；不覆盖他人 ``BASH_ENV``。"""
-    current = (env.get("BASH_ENV") or "").strip()
+    current = _strip_ascii_ws(str(env.get("BASH_ENV") or ""))
     if not current:
         env["BASH_ENV"] = shim_path
         return
@@ -326,7 +369,7 @@ def ensure_auth_file_shell_shim(env: dict, cwd: str = "", *,
     返回 shim 路径（供收尾清理）；无凭据文件或写失败返回 None，不阻断任务。
     创建成功/失败均写结构化审计（C3，仅路径与结果，不含 token）。
     """
-    if not (env.get(AUTH_FILE_ENV) or "").strip():
+    if not _strip_ascii_ws(str(env.get(AUTH_FILE_ENV) or "")):
         return None
     if not task_id:
         task_id = str(env.get("GRAPE_TASK_ID") or "")

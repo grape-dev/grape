@@ -107,9 +107,11 @@ try {
 # Issue #4758：只注入 GRAPE_AUTH_FILE 时，启动阶段归一导出 GRAPE_SESSION_TOKEN，
 # 使 grape CLI 与技能 Prerequisites 口径一致。显式 token 优先；文件不可读/为空 →
 # 明确报错并非零退出。不回显 token。
-# 口径：显式 token 去全部空白后为空视为未设，回退文件通道（与 Python strip / POSIX
-# `tr -d '[:space:]'` / 生成版一致）；文件不可读/为空 → 明确报错并非零退出。
-$explicitToken = if ($null -ne $env:GRAPE_SESSION_TOKEN) { $env:GRAPE_SESSION_TOKEN -replace '\s', '' } else { '' }
+# 口径（D14）：仅 ASCII 空白（space/tab/CR/LF/VT/FF）视为空白（.NET 字符类
+# `[ \t\r\n\v\f]`，不匹配 NBSP 等 Unicode 空白）；Unicode 空白保留为显式 token，
+# 与 Python / POSIX `LC_ALL=C tr -d '[:space:]'` / shell shim / 生成版一致。
+$explicitToken = if ($null -ne $env:GRAPE_SESSION_TOKEN) { $env:GRAPE_SESSION_TOKEN -replace '[ \t\r\n\v\f]', '' } else { '' }
+if (-not $explicitToken) { Remove-Item Env:GRAPE_SESSION_TOKEN -ErrorAction SilentlyContinue }
 if (-not $explicitToken -and $env:GRAPE_AUTH_FILE) {
     $authFile = $env:GRAPE_AUTH_FILE
     if (-not (Test-Path -LiteralPath $authFile -PathType Leaf)) {
@@ -117,8 +119,8 @@ if (-not $explicitToken -and $env:GRAPE_AUTH_FILE) {
         exit 1
     }
     $authToken = (Get-Content -LiteralPath $authFile -Raw -ErrorAction SilentlyContinue)
-    # 与 POSIX `tr -d '[:space:]'` / Python `"".join(split())` 同一口径：去除全部空白字符。
-    if ($null -ne $authToken) { $authToken = $authToken -replace '\s', '' }
+    # 与 POSIX `LC_ALL=C tr -d '[:space:]'` / Python ASCII 空白过滤同一口径（D14）。
+    if ($null -ne $authToken) { $authToken = $authToken -replace '[ \t\r\n\v\f]', '' }
     if (-not $authToken) {
         [Console]::Error.WriteLine("[start-worker] ERROR: GRAPE_AUTH_FILE is empty: $authFile (export GRAPE_SESSION_TOKEN or fix the credential file)")
         exit 1

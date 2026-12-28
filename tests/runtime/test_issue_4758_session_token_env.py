@@ -764,9 +764,10 @@ def test_whitespace_only_explicit_token_falls_back_to_file_across_implementation
     assert generated.returncode == 0, generated.stderr
     assert "match=ok" in generated.stdout, generated.stdout
 
-    # 4) PowerShell（源码断言 trim 语义，与 Python/POSIX/生成版同口径）
+    # 4) PowerShell（源码断言 ASCII 空白字符类，与 Python/POSIX/生成版同口径）
     ps1 = open(os.path.join(ROOT, "scripts", "start-worker.ps1"), encoding="utf-8").read()
-    assert "$env:GRAPE_SESSION_TOKEN -replace '\\s', ''" in ps1
+    assert "$env:GRAPE_SESSION_TOKEN -replace '[ \\t\\r\\n\\v\\f]', ''" in ps1
+    assert "-replace '\\s', ''" not in ps1
     assert "if (-not $explicitToken -and $env:GRAPE_AUTH_FILE)" in ps1
 
     # 5) shell shim
@@ -812,3 +813,222 @@ def test_whitespace_only_explicit_token_missing_or_empty_file_fails_across_imple
         tmp_path, auth, {SESSION_TOKEN_ENV: whitespace_token}, expect="tk_from_file")
     assert generated.returncode != 0
     assert expect_msg in generated.stderr, generated.stderr
+
+
+# ---------------------------------------------------------------------------
+# D14 gate F1 remediation (PR #3256 QA device track 12-29): ASCII-only whitespace
+# boundary across five implementations + non-strict blank token cleanup.
+# ---------------------------------------------------------------------------
+
+_ASCII_WS_TOKENS = [" ", "\t", "\n", "\r", "\f", "\v", " \t\r\n\v\f "]
+_NBSP_TOKEN = " \u00a0\t "
+
+
+def _fake_python_expect(dirpath):
+    p = dirpath / "fake-python-expect.sh"
+    p.write_text(
+        "#!/bin/sh\n"
+        'echo "token=${GRAPE_SESSION_TOKEN:+ok}"\n'
+        'if [ "${GRAPE_SESSION_TOKEN:-}" = "${EXPECT_TOKEN:-}" ]; then echo "match=ok"; '
+        'else echo "match=no"; fi\n',
+        encoding="utf-8")
+    os.chmod(p, stat.S_IRWXU)
+    return str(p)
+
+
+def _run_shim_token_check(tmp_path, auth, token_value, expect):
+    shim = ensure_auth_file_shell_shim({AUTH_FILE_ENV: auth}, str(tmp_path))
+    child_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "BASH_ENV": shim,
+        AUTH_FILE_ENV: auth,
+        "EXPECT_TOKEN": expect,
+    }
+    if token_value is not None:
+        child_env[SESSION_TOKEN_ENV] = token_value
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c",
+         'printf "token=%s\\n" "${GRAPE_SESSION_TOKEN:+ok}"; '
+         'if [ "${GRAPE_SESSION_TOKEN:-}" = "${EXPECT_TOKEN:-}" ]; then echo match=ok; '
+         'else echo match=no; fi'],
+        env=child_env, capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    return proc
+
+
+@pytest.mark.parametrize("ws_token", _ASCII_WS_TOKENS)
+def test_ascii_whitespace_only_explicit_token_falls_back_across_implementations(
+        tmp_path, ws_token):
+    """D14 F1：ASCII 空白（space/tab/CR/LF/VT/FF）显式 token 判空回退文件（五实现一致）。"""
+    auth = _auth_file(tmp_path, "  tk_from_file \n")
+
+    # 1) Python
+    env = {SESSION_TOKEN_ENV: ws_token, AUTH_FILE_ENV: auth}
+    assert normalize_session_token_env(env, strict=True) is True
+    assert env[SESSION_TOKEN_ENV] == "tk_from_file"
+
+    # 2) repo POSIX start-worker.sh
+    repo = _run_start_worker(tmp_path, {SESSION_TOKEN_ENV: ws_token,
+                                        AUTH_FILE_ENV: auth})
+    assert repo.returncode == 0, repo.stderr
+    assert "token=ok" in repo.stdout, repo.stdout
+    assert "file=ok" in repo.stdout, repo.stdout
+    assert "explicit=ok" not in repo.stdout, repo.stdout
+
+    # 3) install-worker.sh generated block
+    generated = _run_generated_block_with_env(
+        tmp_path, auth, {SESSION_TOKEN_ENV: ws_token}, expect="tk_from_file")
+    assert generated.returncode == 0, generated.stderr
+    assert "match=ok" in generated.stdout, generated.stdout
+
+    # 4) shell shim
+    proc = _run_shim_token_check(tmp_path, auth, ws_token, "tk_from_file")
+    assert "match=ok" in proc.stdout, proc.stdout
+
+
+@pytest.mark.parametrize("ws_token", ["\f", "\v", "\r\n"])
+@pytest.mark.parametrize("kind", ["missing", "empty"])
+def test_ascii_whitespace_only_explicit_token_missing_or_empty_file_fails(
+        tmp_path, ws_token, kind):
+    """D14 F1：ASCII 空白显式 token + 缺失/空文件——strict/启动脚本统一报错非零退出。"""
+    auth = (str(tmp_path / "gone.tok") if kind == "missing"
+            else _auth_file(tmp_path, " \n"))
+    expect_msg = ("GRAPE_AUTH_FILE is not readable" if kind == "missing"
+                  else "GRAPE_AUTH_FILE is empty")
+
+    env = {SESSION_TOKEN_ENV: ws_token, AUTH_FILE_ENV: auth}
+    with pytest.raises(SessionTokenFileError,
+                       match=("not a readable file" if kind == "missing" else "empty")):
+        normalize_session_token_env(env, strict=True)
+    assert SESSION_TOKEN_ENV not in env
+
+    repo = _run_start_worker(tmp_path, {SESSION_TOKEN_ENV: ws_token,
+                                        AUTH_FILE_ENV: auth})
+    assert repo.returncode != 0
+    assert expect_msg in repo.stderr, repo.stderr
+
+    generated = _run_generated_block_with_env(
+        tmp_path, auth, {SESSION_TOKEN_ENV: ws_token}, expect="tk_from_file")
+    assert generated.returncode != 0
+    assert expect_msg in generated.stderr, generated.stderr
+
+
+def test_nbsp_explicit_token_not_treated_as_whitespace_across_implementations(tmp_path):
+    """D14 F1：NBSP（U+00A0）等 Unicode 空白不算空白，五实现一致保留为显式 token。"""
+    nbsp_token = _NBSP_TOKEN
+    auth = tmp_path / "auth.tok"  # non-task-owned name: Python must not rewrite it
+    auth.write_text("tk_from_file\n", encoding="utf-8")
+    os.chmod(auth, 0o600)
+    auth = str(auth)
+
+    # 1) Python
+    env = {SESSION_TOKEN_ENV: nbsp_token, AUTH_FILE_ENV: auth}
+    assert normalize_session_token_env(env, strict=True) is True
+    assert env[SESSION_TOKEN_ENV] == nbsp_token
+    assert open(auth, encoding="utf-8").read() == "tk_from_file\n"
+
+    # 2) repo POSIX start-worker.sh
+    repo = _run_start_worker(tmp_path, {
+        SESSION_TOKEN_ENV: nbsp_token, AUTH_FILE_ENV: auth,
+        "GRAPE_PYTHON": _fake_python_expect(tmp_path),
+        "EXPECT_TOKEN": nbsp_token})
+    assert repo.returncode == 0, repo.stderr
+    assert "token=ok" in repo.stdout and "match=ok" in repo.stdout, repo.stdout
+
+    # 3) install-worker.sh generated block
+    generated = _run_generated_block_with_env(
+        tmp_path, auth, {SESSION_TOKEN_ENV: nbsp_token}, expect=nbsp_token)
+    assert generated.returncode == 0, generated.stderr
+    assert "match=ok" in generated.stdout, generated.stdout
+
+    # 4) shell shim
+    proc = _run_shim_token_check(tmp_path, auth, nbsp_token, nbsp_token)
+    assert "match=ok" in proc.stdout, proc.stdout
+
+    # 5) PowerShell source assertion (ASCII char class, never \s)
+    ps1 = open(os.path.join(ROOT, "scripts", "start-worker.ps1"), encoding="utf-8").read()
+    assert "-replace '[ \\t\\r\\n\\v\\f]', ''" in ps1
+    assert "-replace '\\s', ''" not in ps1
+
+
+def test_nbsp_in_auth_file_preserved_across_implementations(tmp_path):
+    """D14 F1：凭据文件内 NBSP 不是空白，读值五实现一致保留（只去 ASCII 空白）。"""
+    auth = str(tmp_path / "auth.tok")
+    with open(auth, "w", encoding="utf-8") as fh:
+        fh.write(" tk\u00a0x \n")
+    os.chmod(auth, 0o600)
+    expected = "tk\u00a0x"
+
+    env = {AUTH_FILE_ENV: auth}
+    assert normalize_session_token_env(env) is True
+    assert env[SESSION_TOKEN_ENV] == expected
+
+    repo = _run_start_worker(tmp_path, {
+        AUTH_FILE_ENV: auth, "GRAPE_PYTHON": _fake_python_expect(tmp_path),
+        "EXPECT_TOKEN": expected})
+    assert repo.returncode == 0, repo.stderr
+    assert "match=ok" in repo.stdout, repo.stdout
+
+    generated = _run_generated_block_with_env(tmp_path, auth, {}, expect=expected)
+    assert generated.returncode == 0, generated.stderr
+    assert "match=ok" in generated.stdout, generated.stdout
+
+    proc = _run_shim_token_check(tmp_path, auth, None, expected)
+    assert "match=ok" in proc.stdout, proc.stdout
+
+
+@pytest.mark.parametrize("kind", ["missing", "empty", "no_auth_file"])
+def test_non_strict_whitespace_only_explicit_token_cleared_without_valid_file(
+        tmp_path, kind, caplog):
+    """D14 F1：non-strict 空白显式 token + 文件不可用时移除空白值，并保留审计/告警。"""
+    import json
+    import logging
+
+    ws_token = " \t\r\n\v\f "
+    if kind == "missing":
+        auth = str(tmp_path / "gone.tok")
+        env = {SESSION_TOKEN_ENV: ws_token, AUTH_FILE_ENV: auth}
+        expect_msg = "not a readable file"
+    elif kind == "empty":
+        auth = _auth_file(tmp_path, "  \n")
+        env = {SESSION_TOKEN_ENV: ws_token, AUTH_FILE_ENV: auth}
+        expect_msg = "is empty"
+    else:
+        env = {SESSION_TOKEN_ENV: ws_token}
+        expect_msg = None
+
+    with caplog.at_level(logging.INFO,
+                         logger="src.domains.runtime.engine.session_token_env"):
+        assert normalize_session_token_env(
+            env, source="unit d14", task_id="4758") is False
+    assert SESSION_TOKEN_ENV not in env, "blank explicit token must not stay set"
+    assert not env.get(SESSION_TOKEN_ENV)
+    recs = [json.loads(r.message.split("credential_file_audit ", 1)[1])
+            for r in caplog.records if "credential_file_audit" in r.message]
+    assert any(r["action"] == "explicit_token_clear" and r["task_id"] == "4758"
+               for r in recs), "must record structured audit for cleared blank token"
+    assert "was ASCII whitespace only; cleared" in caplog.text
+    if expect_msg:
+        assert expect_msg in caplog.text
+    assert "tk_" not in caplog.text
+
+
+@pytest.mark.parametrize("kind", ["missing", "empty"])
+def test_shim_whitespace_only_explicit_token_does_not_leave_blank_value(tmp_path, kind):
+    """D14 F1：shim 在空白显式 token + 不可读/空文件时不留下已设空白值。"""
+    ws_token = " \t\r\n\v\f "
+    auth = (str(tmp_path / "gone.tok") if kind == "missing"
+            else _auth_file(tmp_path, " \n"))
+    shim = ensure_auth_file_shell_shim({AUTH_FILE_ENV: auth}, str(tmp_path))
+    child_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "BASH_ENV": shim,
+        SESSION_TOKEN_ENV: ws_token,
+        AUTH_FILE_ENV: auth,
+    }
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c",
+         'printf "%s" "${GRAPE_SESSION_TOKEN:+ok}"'],
+        env=child_env, capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == "", f"blank token stayed set: {proc.stdout!r}"
