@@ -354,11 +354,16 @@ def test_github_get_retry_zero_or_negative_is_unset(monkeypatch):
 
 def test_ui_config_unset_uses_undecided_placeholders(monkeypatch):
     for name in ("GRAPE_FE_UI_HOVER_CLOSE_DELAY_MS", "GRAPE_FE_UI_DRAG_THRESHOLD_PX",
-                 "GRAPE_FE_PAGE_SIZE_DEFAULT", "GRAPE_FE_PAGE_SIZES"):
+                 "GRAPE_FE_PAGE_SIZE_DEFAULT", "GRAPE_FE_PAGE_SIZES",
+                 "GRAPE_FE_TEMPLATE_PAGE_SIZE_DEFAULT", "GRAPE_FE_TEMPLATE_PAGE_SIZES"):
         monkeypatch.delenv(name, raising=False)
     cfg = ff.ui_config()
-    for key in ("hover_close_delay_ms", "drag_threshold_px", "page_size_default", "page_sizes"):
+    for key in ("hover_close_delay_ms", "drag_threshold_px"):
         assert isinstance(cfg[key], str) and cfg[key].startswith("<undecided:")
+    assert cfg["page_size_default"] == 12
+    assert cfg["page_sizes"] == [12, 24, 48]
+    assert cfg["template_page_size_default"] == 10
+    assert cfg["template_page_sizes"] == [10, 20, 50, 100]
 
 
 def test_ui_config_env_override(monkeypatch):
@@ -366,11 +371,15 @@ def test_ui_config_env_override(monkeypatch):
     monkeypatch.setenv("GRAPE_FE_UI_DRAG_THRESHOLD_PX", "6")
     monkeypatch.setenv("GRAPE_FE_PAGE_SIZE_DEFAULT", "16")
     monkeypatch.setenv("GRAPE_FE_PAGE_SIZES", "16,32")
+    monkeypatch.setenv("GRAPE_FE_TEMPLATE_PAGE_SIZE_DEFAULT", "20")
+    monkeypatch.setenv("GRAPE_FE_TEMPLATE_PAGE_SIZES", "10,20,60")
     cfg = ff.ui_config()
     assert cfg["hover_close_delay_ms"] == 250
     assert cfg["drag_threshold_px"] == 6
     assert cfg["page_size_default"] == 16
     assert cfg["page_sizes"] == [16, 32]
+    assert cfg["template_page_size_default"] == 20
+    assert cfg["template_page_sizes"] == [10, 20, 60]
 
 
 def test_ui_config_invalid_env_keeps_placeholders(monkeypatch):
@@ -378,8 +387,12 @@ def test_ui_config_invalid_env_keeps_placeholders(monkeypatch):
     monkeypatch.setenv("GRAPE_FE_UI_DRAG_THRESHOLD_PX", "abc")
     monkeypatch.setenv("GRAPE_FE_PAGE_SIZE_DEFAULT", "0")
     monkeypatch.setenv("GRAPE_FE_PAGE_SIZES", "16,abc")
+    monkeypatch.setenv("GRAPE_FE_TEMPLATE_PAGE_SIZE_DEFAULT", "0")
+    monkeypatch.setenv("GRAPE_FE_TEMPLATE_PAGE_SIZES", "10,abc")
     cfg = ff.ui_config()
     assert isinstance(cfg["hover_close_delay_ms"], str)
     assert isinstance(cfg["drag_threshold_px"], str)
-    assert isinstance(cfg["page_size_default"], str)
-    assert isinstance(cfg["page_sizes"], str)
+    assert cfg["page_size_default"] == 12
+    assert cfg["page_sizes"] == [12, 24, 48]
+    assert cfg["template_page_size_default"] == 10
+    assert cfg["template_page_sizes"] == [10, 20, 50, 100]

@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "sync dev tip 0300cc55fc with user-defined observability dashboards and voice feedback (#8142) contract; absorb origin/dev 3484670176 into dev-ch (resolve ratchet/openapi conflicts)",
-  "source_commit": "3484670176"
+  "change_reason": "sync dev tip 0300cc55fc with user-defined observability dashboards and voice feedback (#8142) contract; absorb origin/dev e49f17401b into dev-ch (resolve ratchet/openapi conflicts)",
+  "source_commit": "e49f17401b"
 }

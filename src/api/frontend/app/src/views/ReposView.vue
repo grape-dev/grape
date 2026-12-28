@@ -23,7 +23,6 @@
             v-for="lg in ['zh', 'en']"
             :key="lg"
             :class="langCls(lg)"
-            :style="langStyle(lg)"
             @click="setAppLang(lg)"
           >
             {{ lg === 'zh' ? '中' : 'EN' }}
@@ -31,7 +30,7 @@
         </div>
         <div class="rv-dd">
           <button class="rv-dd-btn" :title="spaceLabel" @click="toggleOrgMenu">
-            <span class="rv-org-ic">🏢</span>
+            <span class="rv-org-ic">{{ spaceInitials }}</span>
             <span class="lobby-org-name">{{ spaceLabel }}</span>
             <svg
               width="10"
@@ -51,7 +50,7 @@
           </div>
         </div>
         <div class="rv-dd">
-          <button class="rv-dd-btn" :title="userName" @click="toggleUserMenu">
+          <button class="rv-dd-btn rv-user-btn" :title="userName" @click="toggleUserMenu">
             <span class="lobby-avatar">{{ avatar }}</span>
             <span class="lobby-user-name">{{ userName }}</span>
             <svg
@@ -192,7 +191,11 @@
                         :aria-label="r.is_favorite ? t('repos.card.unfavorite') : t('repos.card.favorite')"
                         @click.stop="toggleFavorite(r, $event)"
                       >
-                        {{ r.is_favorite ? '★' : '☆' }}
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                          <path
+                            d="M16 9V4h1c.55 0 1-.45 1-1s-.45-1-1-1H7c-.55 0-1 .45-1 1s.45 1 1 1h1v5c0 1.66-1.34 3-3 3v2h5.97v7l1 1 1-1v-7H19v-2c-1.66 0-3-1.34-3-3z"
+                          />
+                        </svg>
                       </button>
                     </div>
                     <span class="project-card-meta"
@@ -271,6 +274,13 @@
               <div class="project-section-header">
                 <div class="project-section-header-left">
                   <h2>{{ t('repos.lobby.from_template') }}</h2>
+                </div>
+                <div class="project-section-header-right">
+                  <button
+                    type="button"
+                    class="project-templates-link"
+                    @click="switchTab('templates')"
+                  >{{ t('repos.lobby.view_all_templates') }}</button>
                 </div>
               </div>
               <div class="template-grid">
@@ -547,14 +557,34 @@ function _spaceLabelText() {
   const v = t('organizations.detail.personal_space')
   return v === 'organizations.detail.personal_space' ? '' : v
 }
+function _spaceInitials(org) {
+  const label = org.is_personal ? org.name : org.slug || org.name
+  const words = String(label || '')
+    .trim()
+    .split(/[\s_-]+/)
+    .filter(Boolean)
+  const prefix =
+    words.length > 1
+      ? words
+          .slice(0, 2)
+          .map((word) => Array.from(word)[0])
+          .join('')
+      : Array.from(words[0] || '')
+          .slice(0, 2)
+          .join('')
+  return prefix.toUpperCase() || 'G'
+}
 const spaceLabel = ref(_spaceLabelText())
+const spaceInitials = ref('G')
 function _refreshSpaceLabel() {
+  spaceInitials.value = 'G'
   try {
     const id = String(
       (typeof localStorage !== 'undefined' && localStorage.getItem('current_org_id')) || ''
     )
     const orgs = (G.window && G.window.__orgsList) || []
     const cur = orgs.find((o) => String(o.id) === id)
+    if (cur) spaceInitials.value = _spaceInitials(cur)
     if (cur && cur.is_personal) {
       spaceLabel.value = cur.name || _spaceLabelText()
       return
@@ -820,11 +850,6 @@ function setAppLang(lg) {
 function langCls(lg) {
   return 'lang-btn' + (G.I18N.getLang() === lg ? ' active' : '')
 }
-function langStyle(lg) {
-  return G.I18N.getLang() === lg
-    ? 'background:var(--a);color: var(--on-accent)'
-    : 'background:none;color:var(--t3)'
-}
 function toggleOrgMenu() {
   orgMenu.open = !orgMenu.open
   if (orgMenu.open) {
@@ -962,6 +987,15 @@ function toggleFavorite(r, event) {
     .then((d) => {
       r.is_favorite = !!(d && d.is_favorite)
       r.favorite_at = (d && d.favorite_at) || ''
+      try {
+        G.window.dispatchEvent(
+          new CustomEvent('grape:repo-favorite', {
+            detail: { repo_key: rk, is_favorite: r.is_favorite, favorite_at: r.favorite_at }
+          })
+        )
+      } catch (e) {
+        /* ignore */
+      }
     })
     .catch((e) => {
       G.app.showToast(
@@ -1454,10 +1488,21 @@ function showTemplatesTab() {
   localStorage.setItem('sidebarTab', 'templates')
 }
 
+function _onRepoFavorite(ev) {
+  const d = (ev && ev.detail) || {}
+  const rk = String(d.repo_key || '')
+  if (!rk) return
+  const hit = repos.value.find((r) => repoIdentity(r) === rk)
+  if (!hit) return
+  hit.is_favorite = !!d.is_favorite
+  hit.favorite_at = d.favorite_at || ''
+}
+
 onMounted(() => {
   _refreshSpaceLabel()
   try {
     G.window.addEventListener('grape:lobby-space', _refreshSpaceLabel)
+    G.window.addEventListener('grape:repo-favorite', _onRepoFavorite)
   } catch (e) {
     /* ignore */
   }
@@ -1493,6 +1538,7 @@ onMounted(() => {
 onUnmounted(() => {
   try {
     G.window.removeEventListener('grape:lobby-space', _refreshSpaceLabel)
+    G.window.removeEventListener('grape:repo-favorite', _onRepoFavorite)
   } catch (e) {
     /* ignore */
   }
@@ -1541,15 +1587,39 @@ defineExpose({
   border-color: var(--a);
   color: var(--a);
 }
+.lobby-head {
+  height: 56px;
+  gap: 14px;
+  padding: 0 24px;
+  background: var(--c);
+  border-bottom: 1px solid var(--hairline);
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
 .lobby-head > .lobby-brand {
   flex: 1 1 0;
   min-width: 0;
+  gap: 8px;
   overflow: hidden;
+}
+.lobby-logo {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  object-fit: contain;
+  box-shadow: none;
 }
 .lobby-logo,
 .lobby-brand-name {
   flex: 0 0 auto;
   white-space: nowrap;
+}
+.lobby-brand-name {
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: -0.2px;
+  color: var(--t);
 }
 .lobby-brand-sub {
   flex: 0 1 auto;
@@ -1557,12 +1627,45 @@ defineExpose({
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  margin-top: 1px;
+  padding-left: 0;
+  border-left: 0;
+  color: var(--t3);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
 }
 .lobby-tabs {
   flex: 0 0 auto;
+  gap: 2px;
+  margin: 0 auto;
+  padding: 3px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--chip-bg);
+  box-shadow: none;
 }
 .lobby-tabs .rs-tab {
+  padding: 5px 14px;
+  border-radius: 6px;
+  color: var(--t2);
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.6;
   white-space: nowrap;
+  transition: background 0.14s, color 0.14s;
+}
+.lobby-tabs .rs-tab:hover {
+  color: var(--t);
+  background: transparent;
+}
+.lobby-tabs .rs-tab-act {
+  color: var(--t);
+  font-weight: 500;
+}
+.lobby-tabs .rs-tab-act:hover {
+  color: var(--t);
 }
 .rv-head-right {
   display: flex;
@@ -1575,19 +1678,40 @@ defineExpose({
   flex: 0 0 auto;
   align-items: center;
   gap: 2px;
-  padding: 3px;
+  padding: 2px;
+  border: 0;
   border-radius: 8px;
-  border: 1px solid var(--b);
-  background: var(--c);
+  background: var(--wb-hover, var(--chip-bg));
 }
-.rv-lang button {
-  padding: 3px 10px;
+:global(#pageContent .lobby-head .rv-lang button) {
+  min-width: 0;
+  padding: 6px 16px;
+  border: 0;
   border-radius: 6px;
-  font-size: 12px;
-  font-weight: 500;
-  border: none;
+  background: transparent;
+  color: var(--wb-muted, var(--t2));
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 18px;
+  text-align: center;
   cursor: pointer;
   white-space: nowrap;
+  box-shadow: none;
+}
+:global(#pageContent .lobby-head .rv-lang button:hover) {
+  background: transparent;
+  color: var(--wb-ink, var(--t));
+}
+:global(#pageContent .lobby-head .rv-lang button.active),
+:global(#pageContent .lobby-head .rv-lang button.active:hover) {
+  background: var(--c);
+  color: var(--wb-ink, var(--t));
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+:global([data-theme-mode="dark"] #pageContent .lobby-head .rv-lang button.active),
+:global([data-theme-mode="dark"] #pageContent .lobby-head .rv-lang button.active:hover) {
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
 }
 .rv-dd {
   position: relative;
@@ -1596,27 +1720,38 @@ defineExpose({
   min-width: 0;
   max-width: 100%;
 }
-.rv-dd-btn {
+:global(#pageContent .lobby-head .rv-dd-btn) {
   display: flex;
   flex: 0 1 auto;
   align-items: center;
   gap: 6px;
   min-width: 0;
   max-width: 100%;
-  padding: 5px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--b);
-  background: var(--c);
-  color: var(--t);
-  font-size: 13px;
-  font-weight: 600;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--t2);
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.6;
   cursor: pointer;
   white-space: nowrap;
+  transition: background 0.14s, color 0.14s;
+}
+:global(#pageContent .lobby-head .rv-dd-btn:hover) {
+  background: var(--chip-bg);
+  color: var(--t);
 }
 .rv-dd-btn > svg,
 .rv-org-ic,
 .lobby-avatar {
   flex: 0 0 auto;
+}
+.rv-dd-btn > svg {
+  width: 9px;
+  height: 9px;
+  stroke-width: 2.6;
 }
 .lobby-org-name,
 .lobby-user-name {
@@ -1626,9 +1761,96 @@ defineExpose({
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.rv-dd-btn:hover {
-  background: var(--hover-row);
-  border-color: var(--t3);
+:global(#pageContent .lobby-head .lobby-org-name) {
+  color: var(--t);
+  font-weight: 600;
+}
+.lobby-avatar {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: #8b5cf6;
+  color: #fff;
+  display: grid;
+  place-items: center;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  box-shadow: none;
+}
+:global(#pageContent .lobby-head .rv-head-right .rv-dd > .rv-dd-btn) {
+  justify-content: flex-start;
+  gap: 7px;
+  max-width: 280px;
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--wb-line, var(--hairline));
+  border-radius: 9px;
+  background: var(--c);
+  color: var(--wb-ink, var(--t));
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+}
+:global(#pageContent .lobby-head .rv-head-right .rv-dd > .rv-dd-btn:hover) {
+  background: var(--hover-row, var(--c));
+  color: var(--wb-ink, var(--t));
+}
+:global(#pageContent .lobby-head .rv-head-right .rv-dd > .rv-dd-btn > svg) {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  color: var(--wb-subtle, var(--t3));
+}
+:global(#pageContent .lobby-head .rv-head-right .rv-dd > .rv-dd-btn.rv-user-btn) {
+  gap: 6px;
+  height: auto;
+  min-height: 0;
+  padding: 4px 8px 4px 5px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--a);
+  color: var(--on-accent);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.55;
+  box-shadow: none;
+  transition: background 0.14s;
+}
+:global(#pageContent .lobby-head .rv-head-right .rv-dd > .rv-dd-btn.rv-user-btn:hover) {
+  background: var(--ah);
+  color: var(--on-accent);
+}
+:global(#pageContent .lobby-head .rv-head-right .rv-dd > .rv-dd-btn.rv-user-btn > svg) {
+  width: 9px;
+  height: 9px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  color: var(--on-accent);
+}
+.rv-user-btn .lobby-avatar {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: linear-gradient(135deg, var(--a), var(--pu));
+  color: var(--on-accent);
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1;
+  box-shadow: none;
+}
+.rv-user-btn .lobby-user-name {
+  color: var(--on-accent);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: inherit;
 }
 .rv-dd-menu {
   position: absolute;
@@ -1645,39 +1867,62 @@ defineExpose({
   z-index: 9999;
   padding: 4px;
 }
+#lobbyOrgMenu {
+  top: calc(100% + 8px);
+  margin-top: 0;
+  box-sizing: border-box;
+  width: min(320px, calc(100vw - 32px));
+  min-width: 0;
+  max-height: calc(100dvh - 170px);
+  padding: 5px 12px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--c);
+  box-shadow: 0 6px 24px -10px rgba(0, 0, 0, 0.16), 0 0 0 1px rgba(0, 0, 0, 0.06);
+}
 .rv-dd-empty {
   color: var(--t3);
   font-size: 12px;
   padding: 6px 10px;
 }
 .rv-org-ic {
-  font-size: 14px;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  flex: 0 0 auto;
+  border-radius: 6px;
+  background: #8b5cf6;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
 }
 /* 顶栏随宽度收缩：压缩留白和次要文案，窄到放不下时把导航换行独占一行，避免控件互相覆盖 */
 @media (max-width: 1280px) {
   .lobby-head {
     gap: 14px;
-    padding: 14px 24px;
+    padding: 0 24px;
   }
   .lobby-brand-sub {
     display: none;
   }
   .lobby-tabs .rs-tab {
-    padding: 7px 14px;
+    padding: 5px 12px;
   }
   .rv-head-right {
     gap: 8px;
   }
   :global(#pageContent .lobby-head .rv-lang button) {
-    padding: 3px 8px;
+    padding: 5px 12px;
   }
   :global(#pageContent .lobby-head .rv-dd-btn) {
-    padding: 5px 10px;
+    padding: 5px 8px;
   }
 }
 @media (max-width: 1024px) {
   .lobby-tabs .rs-tab {
-    padding: 7px 12px;
+    padding: 5px 10px;
   }
   .lobby-user-name {
     display: none;
@@ -1687,7 +1932,10 @@ defineExpose({
   .lobby-head {
     flex-wrap: wrap;
     justify-content: space-between;
-    row-gap: 10px;
+    height: auto;
+    min-height: 56px;
+    padding: 8px 24px;
+    row-gap: 8px;
   }
   .lobby-head > .lobby-brand,
   .lobby-head > .rv-head-right {
@@ -1700,26 +1948,27 @@ defineExpose({
   }
   .lobby-tabs .rs-tab {
     flex: 1 1 0;
+    padding: 5px 8px;
     text-align: center;
   }
 }
 @media (max-width: 600px) {
   .lobby-head {
-    gap: 10px;
-    padding: 12px 14px;
+    gap: 8px;
+    padding: 8px 12px;
   }
   .lobby-brand {
     gap: 8px;
   }
   .lobby-tabs .rs-tab {
-    padding: 6px 8px;
-    font-size: 12px;
+    padding: 5px 9px;
+    font-size: 14px;
   }
   :global(#pageContent .lobby-head .rv-lang button) {
-    padding: 3px 7px;
+    padding: 4px 10px;
   }
   :global(#pageContent .lobby-head .rv-dd-btn) {
-    padding: 4px 8px;
+    padding: 5px 6px;
   }
 }
 @media (max-width: 520px) {
@@ -1729,24 +1978,19 @@ defineExpose({
 }
 @media (max-width: 420px) {
   .lobby-head {
-    gap: 8px;
-    padding: 10px 12px;
+    gap: 6px;
+    padding: 8px 10px;
   }
   .lobby-logo {
-    width: 26px;
-    height: 26px;
-    border-radius: 8px;
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
   }
   .lobby-brand {
-    gap: 7px;
+    gap: 6px;
   }
   .lobby-brand-name {
-    font-size: 15px;
-  }
-  .lobby-avatar {
-    width: 26px;
-    height: 26px;
-    border-radius: 8px;
+    font-size: 17px;
   }
   .rv-head-right {
     gap: 6px;
@@ -1755,11 +1999,11 @@ defineExpose({
     padding: 2px;
   }
   :global(#pageContent .lobby-head .rv-lang button) {
-    padding: 2px 6px;
+    padding: 4px 8px;
   }
   :global(#pageContent .lobby-head .rv-dd-btn) {
     gap: 5px;
-    padding: 4px 7px;
+    padding: 4px 5px;
   }
 }
 .rv-platform-bar {

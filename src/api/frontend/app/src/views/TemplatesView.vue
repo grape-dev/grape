@@ -15,12 +15,18 @@
       <div class="tmpl-search-wide">
         <h2>{{ t('templates.gallery_title') }}</h2>
         <div class="tmpl-search-bar-inline">
-          <input
-            v-model="searchInput"
-            type="text"
-            :placeholder="t('templates.search_placeholder')"
-            @keydown.enter="doSearch"
-          />
+          <label class="tmpl-search-field">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="11" cy="11" r="7" />
+              <path d="M21 21l-4.3-4.3" />
+            </svg>
+            <input
+              v-model="searchInput"
+              type="text"
+              :placeholder="t('templates.search_placeholder')"
+              @keydown.enter="doSearch"
+            />
+          </label>
           <button @click="doSearch">{{ t('templates.search_btn') }}</button>
         </div>
       </div>
@@ -35,7 +41,6 @@
               :title="catName(x.name)"
               @click="switchCat(i)"
             >
-              <span class="tmpl-tab-ic">{{ x.icon || '📦' }}</span>
               <span class="tmpl-tab-name">{{ catName(x.name) }}</span>
               <span class="tmpl-tab-cnt">{{ (x.templates || []).length }}</span>
             </button>
@@ -49,16 +54,27 @@
             >
               <span class="template-card-item-ic">{{ tp.icon || '📦' }}</span>
               <div class="template-card-item-info">
-                <div class="template-card-item-name" :title="tp.name || ''">
-                  {{ tp.name || tp.id || '' }}
+                <div class="template-card-item-name">
+                  <span class="template-card-item-title" :title="tp.name || ''">{{
+                    tp.name || tp.id || ''
+                  }}</span>
                   <span v-if="platformLabel(tp)" class="tg tg-d tmpl-platform-tag">{{
                     platformLabel(tp)
                   }}</span>
+                  <span
+                    class="tmpl-fav-btn"
+                    :class="{ 'tmpl-fav-act': isFav(tp.id) }"
+                    @click.stop="toggleFav(tp.id)"
+                    >{{ isFav(tp.id) ? '★' : '☆' }}</span
+                  >
                 </div>
                 <div class="template-card-item-cat">
                   {{ catName(tp._cat_name || activeCategory.name || '') }}
                 </div>
-                <div class="template-card-item-desc">
+                <div
+                  class="template-card-item-desc"
+                  :title="tp.description || t('templates.no_description')"
+                >
                   {{ tp.description || t('templates.no_description') }}
                 </div>
                 <div
@@ -69,27 +85,98 @@
                   💡 {{ tp.recommend_reason }}
                 </div>
               </div>
-              <span
-                class="tmpl-fav-btn"
-                :class="{ 'tmpl-fav-act': isFav(tp.id) }"
-                style="
-                  font-size: 16px;
-                  cursor: pointer;
-                  flex-shrink: 0;
-                  padding: 0 2px;
-                  line-height: 1;
-                "
-                @click.stop="toggleFav(tp.id)"
-                >{{ isFav(tp.id) ? '★' : '☆' }}</span
-              >
-              <button class="template-card-item-btn" @click.stop="openCreate(tp)">
-                {{ t('templates.create_from_template_arrow') }}
-              </button>
+              <div class="template-card-item-act">
+                <button class="template-card-item-btn" @click.stop="openCreate(tp)">
+                  {{ t('templates.create_from_template_arrow') }}
+                </button>
+              </div>
             </div>
-            <div v-if="pages > 1" class="top1000-pager" style="grid-column: 1/-1">
-              <button :disabled="page === 0" @click="goPage(-1)">‹</button>
-              <span>{{ page + 1 }} / {{ pages }}</span>
-              <button :disabled="page >= pages - 1" @click="goPage(1)">›</button>
+          </div>
+          <div
+            v-if="pagerVisible"
+            class="tiny-pager tiny-pager__number"
+            role="navigation"
+            :aria-label="t('tasks.pager.nav')"
+          >
+            <div class="tiny-pager__group tiny-pager__pull-left">
+              <div class="tiny-pager__total">
+                <span>{{ t('tasks.pager.total') }}</span>
+                <span class="tiny-pager__total-num">{{ pagerTotal }}</span>
+              </div>
+            </div>
+            <div class="tiny-pager__group tiny-pager__sizes">
+              <select
+                class="tiny-pager__size-select"
+                :value="pageSize"
+                :aria-label="t('tasks.pager.size')"
+                :title="t('tasks.pager.size')"
+                @change="onPageSizeChange"
+              >
+                <option v-for="s in PAGE_SIZES" :key="s" :value="s">{{ s }}</option>
+              </select>
+            </div>
+            <button
+              type="button"
+              class="tiny-pager__btn-prev"
+              :title="t('tasks.pager.prev')"
+              :aria-label="t('tasks.pager.prev')"
+              :disabled="page <= 1"
+              @click="prevPage"
+            >
+              <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                <path
+                  d="M5.42 7.42c-.31.32-.31.83 0 1.14l4.1 4.1c.23.23.62.23.85 0a.61.61 0 0 0 0-.85L6.56 8l3.81-3.83c.21-.2.23-.53.06-.76-.23-.24-.67-.3-.91-.08l-4.1 4.09Z"
+                ></path>
+              </svg>
+            </button>
+            <div class="tiny-pager__group">
+              <ul class="tiny-pager__pages">
+                <template v-for="(pn, i) in pageNums" :key="i">
+                  <li v-if="pn === '…'" class="is-ellipsis">…</li>
+                  <li
+                    v-else
+                    role="button"
+                    tabindex="0"
+                    :class="{ 'is-active': pn === page }"
+                    :aria-label="t('tasks.pager.page_label', { page: pn })"
+                    :aria-current="pn === page ? 'page' : undefined"
+                    @click="goToPage(pn)"
+                    @keydown.enter.prevent="goToPage(pn)"
+                  >
+                    {{ pn }}
+                  </li>
+                </template>
+              </ul>
+            </div>
+            <button
+              type="button"
+              class="tiny-pager__btn-next"
+              :title="t('tasks.pager.next')"
+              :aria-label="t('tasks.pager.next')"
+              :disabled="page >= totalPages"
+              @click="nextPage"
+            >
+              <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                <path
+                  d="M10.56 7.43c.32.31.32.82 0 1.13l-4.1 4.1c-.23.24-.61.24-.85 0a.61.61 0 0 1 0-.85L9.43 8 5.61 4.18a.607.607 0 0 1-.06-.78l.06-.07c.24-.24.62-.24.85 0l4.1 4.1Z"
+                ></path>
+              </svg>
+            </button>
+            <div class="tiny-pager__group">
+              <div class="tiny-pager__goto">
+                <span class="tiny-pager__goto-text">{{ t('tasks.pager.goto') }}</span>
+                <input
+                  v-model="gotoDraft"
+                  type="text"
+                  inputmode="numeric"
+                  :aria-label="t('tasks.pager.goto_page')"
+                  @change="applyGoto"
+                  @keydown.enter.prevent="applyGoto"
+                />
+                <span class="tiny-pager__goto-text tiny-pager__goto-text-sufix">{{
+                  t('tasks.pager.unit')
+                }}</span>
+              </div>
             </div>
           </div>
         </div>
@@ -104,7 +191,7 @@
                 @click="onFeaturedClick(si)"
               >
                 <template v-if="x.templates && x.templates.length > 0">
-                  <span class="feat-item-ic">{{ x.templates[0].icon || '📄' }}</span>
+                  <span class="feat-item-ic" v-html="sideIcon(x)"></span>
                   <div class="feat-item-info">
                     <span class="feat-item-name">{{
                       x.templates[0].name || x.templates[0].display_name || x.templates[0].id || ''
@@ -113,7 +200,7 @@
                   </div>
                 </template>
                 <template v-else>
-                  <span class="feat-item-ic">⏳</span>
+                  <span class="feat-item-ic" v-html="sideIcon(x)"></span>
                   <div class="feat-item-info">
                     <span class="feat-item-name" style="color: var(--t3); font-size: 12px">{{
                       t('templates.loading')
@@ -210,38 +297,44 @@
             <div v-if="localPreview(modal.t.id)" v-html="localPreview(modal.t.id)"></div>
             <div v-else-if="modal.fetchedPreview" v-html="modal.fetchedPreview"></div>
             <div v-else class="tv-preview-fallback">
-              <span style="font-size: 48px; opacity: 0.3">{{ modal.t.icon || '📦' }}</span>
+              <span style="font-size: 40px; opacity: 0.3">{{ modal.t.icon || '📦' }}</span>
             </div>
           </div>
-          <div class="tv-section-title">📝 {{ t('templates.section_desc') }}</div>
-          <p class="tv-desc">{{ modal.t.description || '' }}</p>
-          <template v-if="modal.highlights.length">
-            <div class="tv-section-title">✨ {{ t('templates.section_highlights') }}</div>
-            <div v-for="h in modal.highlights" :key="h" class="tv-highlight">
-              <span class="tv-hi-dot">◆</span><span>{{ h }}</span>
+          <div class="tv-sec">
+            <div class="tv-section-title">{{ t('templates.section_desc') }}</div>
+            <p class="tv-desc">{{ modal.t.description || '' }}</p>
+          </div>
+          <div v-if="modal.highlights.length" class="tv-sec">
+            <div class="tv-section-title">{{ t('templates.section_highlights') }}</div>
+            <div class="tv-highlights">
+              <div v-for="h in modal.highlights" :key="h" class="tv-highlight">
+                <span class="tv-hi-dot"></span><span>{{ h }}</span>
+              </div>
             </div>
-          </template>
-          <div class="tv-readme-wrap">
-            <div class="tv-section-title">📖 {{ t('templates.section_readme') }}</div>
+          </div>
+          <div class="tv-sec tv-readme-wrap">
+            <div class="tv-section-title">{{ t('templates.section_readme') }}</div>
             <div class="tv-readme">{{ modal.readme || t('templates.readme_loading') }}</div>
           </div>
-          <div class="tv-section-title">💡 {{ t('templates.section_pipeline', { id: modal.t.scene_id || 'default' }) }}</div>
-          <div class="tv-stages">
-            <template v-for="(s, i) in pipelineStages(modal.t)" :key="i">
-              <span class="tv-stage"
-                ><span class="tv-stage-num">{{ i + 1 }}</span
-                ><span class="tv-stage-txt">{{ s }}</span></span
-              >
-              <span v-if="i < pipelineStages(modal.t).length - 1" class="tv-stage-arrow">→</span>
-            </template>
-          </div>
-          <div v-if="(modal.t.tags || []).length" class="tv-tags">
-            <span v-for="tg in modal.t.tags" :key="tg" class="tg tg-d" style="font-size: 11px"
-              >#{{ tg }}</span
-            >
+          <div class="tv-sec">
+            <div class="tv-section-title">
+              {{ t('templates.section_pipeline', { id: modal.t.scene_id || 'default' }) }}
+            </div>
+            <div class="tv-stages">
+              <template v-for="(s, i) in pipelineStages(modal.t)" :key="i">
+                <span class="tv-stage"
+                  ><span class="tv-stage-num">{{ i + 1 }}</span
+                  ><span class="tv-stage-txt">{{ s }}</span></span
+                >
+                <span v-if="i < pipelineStages(modal.t).length - 1" class="tv-stage-arrow">→</span>
+              </template>
+            </div>
+            <div v-if="(modal.t.tags || []).length" class="tv-tags">
+              <span v-for="tg in modal.t.tags" :key="tg" class="tg tg-d">#{{ tg }}</span>
+            </div>
           </div>
           <div v-if="modal.t.recommend_reason" class="tv-reason">
-            💡 {{ modal.t.recommend_reason }}
+            {{ modal.t.recommend_reason }}
           </div>
         </div>
         <div class="tv-modal-foot">
@@ -297,25 +390,25 @@
               </select>
             </div>
             <div class="tv-foot-right">
-            <button v-if="tplUrl(modal.t)" class="bt bt-o bt-s" @click="openUrl(tplUrl(modal.t))">
-              {{ t('templates.view_source') }}
-            </button>
-            <button class="bt bt-o bt-s" @click="closeModal">{{ t('templates.cancel') }}</button>
-            <button v-if="modal.t.source === 'git'" class="bt bt-o bt-s" @click="forkOne">
-              {{ t('templates.fork_one_click') }}
-            </button>
-            <button
-              class="bt bt-p bt-s tv-create-btn"
-              :disabled="modal.submitting"
-              @click="doCreate"
-            >
-              {{
-                modal.submitting
-                  ? t('templates.creating')
-                  : t('templates.create_from_template_arrow')
-              }}
-            </button>
-          </div>
+              <button v-if="tplUrl(modal.t)" class="bt bt-o bt-s" @click="openUrl(tplUrl(modal.t))">
+                {{ t('templates.view_source') }}
+              </button>
+              <button class="bt bt-o bt-s" @click="closeModal">{{ t('templates.cancel') }}</button>
+              <button v-if="modal.t.source === 'git'" class="bt bt-o bt-s" @click="forkOne">
+                {{ t('templates.fork_one_click') }}
+              </button>
+              <button
+                class="bt bt-p bt-s tv-create-btn"
+                :disabled="modal.submitting"
+                @click="doCreate"
+              >
+                {{
+                  modal.submitting
+                    ? t('templates.creating')
+                    : t('templates.create_from_template_arrow')
+                }}
+              </button>
+            </div>
           </div>
         </div>
         <div v-if="modal.progress.pct !== null" class="tv-progress">
@@ -334,8 +427,9 @@
 <script setup>
 // Batch 14 (templates): legacy templates.js gallery — rendered inside the ReposView lobby shell
 // (templates is a sub-tab of the repos lobby, one component so one vite chunk keeps the contract simple).
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { platformChoices, repoKeyOf } from '../lib/repo-provider.js'
+import { uiConfig } from '../lib/features.js'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
 
 const G = globalThis
@@ -344,8 +438,12 @@ const emit = defineEmits(['create'])
 const loaded = ref(false)
 const error = ref('')
 const rawCats = ref([])
-const activeCat = ref(1)
-const page = ref(0)
+const activeCat = ref(0)
+const _UI = uiConfig()
+const PAGE_SIZES = _UI.templatePageSizes
+const page = ref(1)
+const pageSize = ref(_UI.templatePageSizeDefault)
+const gotoDraft = ref('1')
 const search = ref('')
 const searchInput = ref('')
 const featuredIdx = ref(null)
@@ -368,13 +466,50 @@ const favState = reactive(
   })()
 )
 
+const SIDE_ICON_SVGS = {
+  tracker:
+    '<svg viewBox="0 0 24 24"><path d="M3 12h4l2.5-7 4 14 2.5-7h5"/></svg>',
+  infra:
+    '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><path d="M7 7h.01M7 17h.01"/></svg>',
+  mobile:
+    '<svg viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 19h2"/></svg>',
+  cloud:
+    '<svg viewBox="0 0 24 24"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9z"/></svg>',
+  iac:
+    '<svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2"/><circle cx="6" cy="18" r="2"/><circle cx="18" cy="8" r="2"/><path d="M6 8v8"/><path d="M18 10c0 4-5 4-9 5.5"/></svg>',
+  skill:
+    '<svg viewBox="0 0 24 24"><path d="M12 3l2.2 4.6 5 .7-3.6 3.5.9 5-4.5-2.4-4.5 2.4.9-5L4.8 8.3l5-.7z"/></svg>',
+  agent:
+    '<svg viewBox="0 0 24 24"><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M12 8V4"/><circle cx="12" cy="3" r="1"/><path d="M9 14h.01M15 14h.01"/><path d="M9 17h6"/></svg>',
+  pdf:
+    '<svg viewBox="0 0 24 24"><path d="M14 2H7a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7z"/><path d="M14 2v5h5"/><path d="M9 17v-4h1.5a1.5 1.5 0 0 1 0 3H9"/></svg>',
+  office:
+    '<svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 21V9"/></svg>',
+}
+
 function catName(name) {
   if (!name) return ''
   const v = t('templates.cat.' + name)
   return v !== 'templates.cat.' + name ? v : name
 }
 
-// categories: favorites + all + raw (same as legacy)
+function sideIcon(cat) {
+  const tp = cat && cat.templates && cat.templates[0]
+  const name = tp ? tp.name || tp.display_name || tp.id || '' : ''
+  const s = `${name} ${catName(cat && cat.name)}`.toLowerCase()
+  if (s.includes('mood') || s.includes('hello world')) return SIDE_ICON_SVGS.tracker
+  if (s.includes('traefik')) return SIDE_ICON_SVGS.infra
+  if (s.includes('harmony') || s.includes('移动')) return SIDE_ICON_SVGS.mobile
+  if (s.includes('micro service')) return SIDE_ICON_SVGS.cloud
+  if (s.includes('terraform') || s.includes('iac')) return SIDE_ICON_SVGS.iac
+  if (s.includes('skill') || s.includes('技能')) return SIDE_ICON_SVGS.skill
+  if (s.includes('小红书') || s.includes('ai')) return SIDE_ICON_SVGS.agent
+  if (s.includes('stirling') || s.includes('pdf') || s.includes('内容创作')) {
+    return SIDE_ICON_SVGS.pdf
+  }
+  return SIDE_ICON_SVGS.office
+}
+
 const categories = computed(() => {
   const allT = rawCats.value.flatMap((cat) =>
     (cat.templates || []).map((x) => ({ ...x, _cat_name: cat.name, _cat_icon: cat.icon || '📦' }))
@@ -382,22 +517,22 @@ const categories = computed(() => {
   const favT = allT.filter((x) => favState[x.id])
   return [
     {
-      id: '_fav',
-      name: t('templates.fav_cat'),
-      icon: '⭐',
-      description: t('templates.fav_cat_desc'),
-      scene_id: 'default',
-      page_size: 9,
-      templates: favT,
-    },
-    {
       id: 'all',
       name: t('templates.all'),
       icon: '📋',
       description: t('templates.all_desc'),
       scene_id: 'default',
-      page_size: 9,
+      page_size: 10,
       templates: allT,
+    },
+    {
+      id: '_fav',
+      name: t('templates.fav_cat'),
+      icon: '⭐',
+      description: t('templates.fav_cat_desc'),
+      scene_id: 'default',
+      page_size: 10,
+      templates: favT,
     },
     ...rawCats.value,
   ]
@@ -416,26 +551,77 @@ const filteredTemplates = computed(() => {
       (x.name || '').toLowerCase().includes(kw) || (x.description || '').toLowerCase().includes(kw)
   )
 })
-const pages = computed(() => Math.max(1, Math.ceil(filteredTemplates.value.length / 12)))
+const totalPages = computed(() => {
+  if (!pageSize.value) return 1
+  return Math.max(1, Math.ceil(filteredTemplates.value.length / pageSize.value))
+})
+const pagerVisible = computed(
+  () => filteredTemplates.value.length > 0 && PAGE_SIZES.length > 0 && pageSize.value != null
+)
+const pagerTotal = computed(() => filteredTemplates.value.length)
+const pageNums = computed(() => {
+  const tp = totalPages.value
+  if (tp <= 7) return Array.from({ length: tp }, (_, i) => i + 1)
+  const cur = Math.min(Math.max(1, page.value), tp)
+  const wanted = new Set([1, tp, cur, cur - 1, cur + 1])
+  const sorted = [...wanted].filter((n) => n >= 1 && n <= tp).sort((a, b) => a - b)
+  const out = []
+  sorted.forEach((n, i) => {
+    if (i > 0 && n - sorted[i - 1] > 1) out.push('…')
+    out.push(n)
+  })
+  return out
+})
+watch(page, (p) => {
+  gotoDraft.value = String(p)
+})
 const pageTemplates = computed(() => {
-  let p = page.value
-  if (p >= pages.value) p = 0
-  return filteredTemplates.value.slice(p * 12, (p + 1) * 12)
+  if (!pageSize.value) return filteredTemplates.value
+  const p = Math.min(Math.max(1, page.value), totalPages.value)
+  const start = (p - 1) * pageSize.value
+  return filteredTemplates.value.slice(start, start + pageSize.value)
 })
 
+function changePage(n) {
+  const tp = totalPages.value
+  const target = Math.min(Math.max(1, Number(n) || 1), tp)
+  page.value = target
+  gotoDraft.value = String(target)
+}
 function switchCat(idx) {
   activeCat.value = idx
-  page.value = 0
+  changePage(1)
   const cat = categories.value[idx]
   if (cat.id === '_fav' || cat.id === 'all') featuredIdx.value = null
   else featuredIdx.value = idx - 2
 }
-function goPage(dir) {
-  page.value = (page.value + dir + pages.value) % pages.value
+function goToPage(n) {
+  changePage(n)
+}
+function prevPage() {
+  if (page.value > 1) changePage(page.value - 1)
+}
+function nextPage() {
+  if (page.value < totalPages.value) changePage(page.value + 1)
+}
+function applyGoto() {
+  const digits = String(gotoDraft.value == null ? '' : gotoDraft.value).replace(/\D/g, '')
+  if (!digits) {
+    gotoDraft.value = String(page.value)
+    return
+  }
+  changePage(parseInt(digits, 10))
+}
+function onPageSizeChange(ev) {
+  const size = Number(ev.target.value)
+  if (!PAGE_SIZES.includes(size) || size === pageSize.value) return
+  pageSize.value = size
+  page.value = 1
+  gotoDraft.value = '1'
 }
 function doSearch() {
   search.value = searchInput.value.trim()
-  page.value = 0
+  changePage(1)
 }
 function onFeaturedClick(idx) {
   if (featuredIdx.value === idx) {
@@ -907,8 +1093,8 @@ onMounted(() => {
   G.API.get('/project-templates')
     .then((data) => {
       rawCats.value = data.categories || []
-      activeCat.value = 1
-      page.value = 0
+      activeCat.value = 0
+      page.value = 1
       search.value = ''
       searchInput.value = ''
       loaded.value = true
@@ -923,6 +1109,606 @@ defineExpose({ findTemplateById, openCreate })
 </script>
 
 <style scoped>
+.tmpl-search-wide {
+  margin-bottom: 18px;
+  gap: 14px;
+}
+.tmpl-search-wide h2 {
+  white-space: nowrap;
+}
+.tmpl-search-wide .tmpl-search-bar-inline {
+  gap: 14px;
+}
+.tmpl-search-wide .tmpl-search-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 280px;
+  height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--hairline, #e3e3e7);
+  border-radius: 8px;
+  background: var(--c);
+  color: var(--t3);
+  font-size: 14px;
+  transition:
+    border-color 0.14s,
+    box-shadow 0.14s,
+    background 0.14s;
+}
+.tmpl-search-wide .tmpl-search-field:hover {
+  border-color: color-mix(in srgb, var(--t, #1d1d1f) 16%, var(--hairline, #e3e3e7));
+}
+.tmpl-search-wide .tmpl-search-field:focus-within {
+  border-color: #8b5cf6;
+  background: var(--c);
+  box-shadow: 0 0 0 2px rgba(139, 92, 246, 0.1);
+}
+.tmpl-search-wide .tmpl-search-field:focus-within svg {
+  color: #8b5cf6;
+}
+.tmpl-search-wide .tmpl-search-field svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+}
+:root .tmpl-search-wide .tmpl-search-field input {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+  height: auto;
+  padding: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  outline: none;
+  background: none !important;
+  box-shadow: none !important;
+  color: var(--t);
+  font-size: 14px !important;
+}
+:root .tmpl-search-wide .tmpl-search-field input:focus {
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+.tmpl-search-wide .tmpl-search-field input::placeholder {
+  color: var(--t3);
+}
+.tmpl-tabs {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+:root .tmpl-tabs .tmpl-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 13px !important;
+  min-width: 0;
+  max-width: 100%;
+  flex: none;
+  border-radius: 999px !important;
+  border: 1px solid var(--hairline, #e3e3e7) !important;
+  background: var(--c) !important;
+  color: var(--t2) !important;
+  font-size: 13px !important;
+  font-weight: 400 !important;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    border-color 0.14s,
+    color 0.14s,
+    background 0.14s !important;
+}
+:root .tmpl-tabs .tmpl-tab:hover {
+  border-color: color-mix(in srgb, var(--t, #1d1d1f) 22%, var(--hairline, #e3e3e7)) !important;
+  color: var(--t) !important;
+  background: var(--c) !important;
+  transform: none !important;
+}
+:root .tmpl-tabs .tmpl-tab.tmpl-tab-act {
+  background: var(--t) !important;
+  border-color: var(--t) !important;
+  color: var(--c) !important;
+  font-weight: 600 !important;
+  box-shadow: none !important;
+}
+:root .tmpl-tabs .tmpl-tab.tmpl-tab-act:hover {
+  background: var(--t) !important;
+  border-color: var(--t) !important;
+  color: var(--c) !important;
+  transform: none !important;
+}
+.tmpl-tabs .tmpl-tab .tmpl-tab-name {
+  font-weight: inherit;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+:root .tmpl-tabs .tmpl-tab .tmpl-tab-cnt {
+  background: transparent !important;
+  color: var(--t3) !important;
+  font-size: 12px !important;
+  font-style: normal;
+  font-weight: inherit !important;
+  padding: 0 !important;
+  border-radius: 0 !important;
+  line-height: inherit !important;
+}
+:root .tmpl-tabs .tmpl-tab.tmpl-tab-act .tmpl-tab-cnt {
+  background: transparent !important;
+  color: color-mix(in srgb, var(--c, #fff) 72%, transparent) !important;
+}
+.template-list .template-card-item {
+  align-items: flex-start;
+  gap: 10px;
+  height: auto;
+  padding: 11px 12px;
+  text-align: left;
+}
+:root .template-list .template-card-item {
+  border-radius: 10px !important;
+  border: 1px solid var(--template-card-border, #ececee) !important;
+  background: var(--template-card-bg, #fff) !important;
+  box-shadow: none !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  transition:
+    border-color 0.14s,
+    box-shadow 0.14s !important;
+}
+:root .template-list .template-card-item:hover {
+  border-color: var(--template-card-border-hover, #d5d5e2) !important;
+  background: var(--template-card-bg, #fff) !important;
+  box-shadow: var(--template-card-shadow-hover, 0 4px 14px -10px rgba(0, 0, 0, 0.18)) !important;
+}
+:root .template-list .template-card-item .template-card-item-ic {
+  width: 30px !important;
+  height: 30px !important;
+  flex: none;
+  display: grid !important;
+  place-items: center;
+  border-radius: 8px !important;
+  background: var(--template-card-icon-bg, #f3eefb) !important;
+  color: var(--template-card-icon-fg, #8145b5) !important;
+  font-size: 16px;
+  line-height: 1;
+}
+.template-list .template-card-item-info {
+  display: block;
+  flex: 1;
+  min-width: 0;
+  overflow: visible;
+}
+:root .template-list .template-card-item .template-card-item-name {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: visible;
+  color: var(--template-card-name, #1d1d1f);
+  font-size: 14px !important;
+  font-weight: 700 !important;
+  line-height: 1.35;
+  letter-spacing: normal !important;
+  text-overflow: clip;
+  white-space: nowrap;
+}
+.template-list .template-card-item-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.template-list .template-card-item-cat {
+  display: block;
+  margin-top: 2px;
+  color: var(--t3);
+  font-size: 12.5px;
+  line-height: 1.55;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.template-list .template-card-item-desc {
+  display: block;
+  margin-top: 3px;
+  color: var(--t2);
+  font-size: 12.5px;
+  line-height: 1.55;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+:root .template-list .template-card-item .tmpl-fav-btn {
+  position: static !important;
+  display: grid;
+  place-items: center;
+  width: 15px;
+  height: 15px;
+  flex: none;
+  padding: 0 !important;
+  color: var(--project-card-star) !important;
+  font-size: 15px !important;
+  line-height: 1;
+  cursor: pointer;
+  transform: none !important;
+  transition: color 0.14s !important;
+}
+:root .template-list .template-card-item .tmpl-fav-btn:hover {
+  color: var(--project-card-star-on) !important;
+  transform: none !important;
+}
+:root .template-list .template-card-item .tmpl-fav-btn.tmpl-fav-act {
+  color: var(--project-card-star-on) !important;
+}
+.template-list .template-card-item-act {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding-top: 0;
+}
+:root #mainView #pageContent .template-list .template-card-item .template-card-item-btn {
+  display: inline-flex !important;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 3px;
+  height: 26px !important;
+  min-height: 0 !important;
+  padding: 0 9px !important;
+  border-radius: 6px !important;
+  border: 1px solid var(--template-card-border) !important;
+  background: var(--template-card-bg) !important;
+  color: var(--template-card-icon-fg) !important;
+  font-size: 12.5px !important;
+  font-weight: 400 !important;
+  line-height: 1.55 !important;
+  white-space: nowrap;
+  opacity: 0;
+  visibility: hidden;
+  transform: translateX(4px);
+  transition:
+    opacity 0.16s ease,
+    transform 0.16s ease,
+    visibility 0.16s,
+    border-color 0.14s,
+    background 0.14s,
+    color 0.14s !important;
+}
+:root #mainView #pageContent .template-list .template-card-item:hover .template-card-item-btn,
+:root #mainView #pageContent .template-list .template-card-item .template-card-item-btn:focus-visible {
+  opacity: 1;
+  visibility: visible;
+  transform: translateX(0);
+}
+:root #mainView #pageContent .template-list .template-card-item .template-card-item-btn:hover {
+  border-color: var(--template-card-icon-fg) !important;
+  background: var(--template-card-icon-bg) !important;
+  color: var(--template-card-icon-fg) !important;
+}
+:root .template-layout {
+  gap: 16px;
+}
+@media (min-width: 1025px) {
+  :root .template-layout .template-layout-side {
+    width: 246px !important;
+  }
+}
+:root .template-layout-side .feat-single {
+  width: 100%;
+  padding: 12px !important;
+  border: 1px solid var(--template-side-line, #ececee) !important;
+  border-radius: 12px !important;
+  background: var(--template-side-bg, #fff) !important;
+  box-shadow: none !important;
+  overflow: visible !important;
+}
+:root .template-layout-side .feat-single-h {
+  margin: 0 0 10px !important;
+  padding: 0 !important;
+  border-bottom: none !important;
+  background: transparent !important;
+  color: var(--template-side-name, #1d1d1f) !important;
+  font-size: 14px !important;
+  font-weight: 700 !important;
+  line-height: 1.55 !important;
+  letter-spacing: normal !important;
+}
+:root .template-layout-side .feat-single-body {
+  max-height: none !important;
+  overflow: visible !important;
+}
+:root .template-layout-side .feat-item {
+  gap: 9px !important;
+  margin: 0 !important;
+  padding: 7px 6px !important;
+  border-left: none !important;
+  border-radius: 8px !important;
+  background: transparent !important;
+  text-align: left !important;
+  transition: background 0.14s ease !important;
+}
+:root .template-layout-side .feat-item:hover {
+  background: var(--template-side-hover, #ececee) !important;
+}
+:root .template-layout-side .feat-item .feat-item-ic {
+  width: 26px !important;
+  height: 26px !important;
+  flex: none !important;
+  display: grid !important;
+  place-items: center !important;
+  padding: 0 !important;
+  border-radius: 7px !important;
+  background: var(--template-side-icon-bg, #f3eefb) !important;
+  color: var(--template-side-icon-fg, #8145b5) !important;
+  font-size: inherit !important;
+  line-height: 1 !important;
+}
+:root .template-layout-side .feat-item .feat-item-ic :deep(svg) {
+  width: 14px !important;
+  height: 14px !important;
+  display: block !important;
+  fill: none !important;
+  stroke: currentColor !important;
+  stroke-width: 1.8 !important;
+  stroke-linecap: round !important;
+  stroke-linejoin: round !important;
+}
+:root .template-layout-side .feat-item .feat-item-info {
+  flex: 1;
+  min-width: 0;
+  display: block !important;
+}
+:root .template-layout-side .feat-item .feat-item-name {
+  display: block !important;
+  color: var(--template-side-name, #1d1d1f) !important;
+  font-size: 13px !important;
+  font-weight: 600 !important;
+  line-height: 1.3 !important;
+  letter-spacing: normal !important;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+:root .template-layout-side .feat-item .feat-item-cat {
+  display: block !important;
+  margin-top: 1px !important;
+  color: var(--template-side-cat, #86868b) !important;
+  font-size: 12px !important;
+  line-height: 1.55 !important;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tiny-pager {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 12px 0;
+  font-size: 14px;
+  color: #1d1d1f;
+  row-gap: 8px;
+}
+.tiny-pager__group {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+.tiny-pager__pull-left {
+  margin-right: auto;
+}
+.tiny-pager__total {
+  display: inline-flex;
+  align-items: center;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+  color: #1d1d1f;
+}
+.tiny-pager__total-num {
+  margin-left: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.tiny-pager__sizes {
+  display: inline-flex;
+  align-items: center;
+  margin-right: 16px;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+}
+.tiny-pager__size-select {
+  height: 32px;
+  min-width: 70px;
+  padding: 0 26px 0 12px;
+  border: 1px solid #e3e3e7;
+  border-radius: 6px;
+  background-color: #fff;
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2016%2016'%20fill='%23595959'%3E%3Cpath%20d='M3.16%205.36a.61.61%200%200%201%20.79-.07l.09.07L8%209.32l3.96-3.96a.61.61%200%200%201%20.79-.07l.09.07c.22.22.24.55.07.79l-.07.09-4.4%204.4a.61.61%200%200%201-.79.07l-.09-.07-4.4-4.4a.628.628%200%200%201%200-.88z'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 9px center;
+  background-size: 12px;
+  box-shadow: none;
+  font-size: 14px;
+  color: #1d1d1f;
+  outline: none;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s;
+}
+.tiny-pager__size-select:hover {
+  border-color: #c2c2c2;
+}
+.tiny-pager__size-select:focus {
+  border-color: #1d1d1f;
+  box-shadow: none;
+}
+.tiny-pager__btn-prev,
+.tiny-pager__btn-next {
+  width: 22px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: none;
+  color: #c2c2c2;
+  flex: none;
+  transition: color 0.15s;
+}
+.tiny-pager__btn-prev {
+  margin-left: 6px;
+}
+.tiny-pager__btn-next {
+  margin-left: 10px;
+  margin-right: 10px;
+}
+.tiny-pager__btn-prev:hover:not(:disabled),
+.tiny-pager__btn-next:hover:not(:disabled) {
+  background: none;
+  color: #1d1d1f;
+}
+.tiny-pager__btn-prev svg,
+.tiny-pager__btn-next svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+  fill: currentColor;
+}
+.tiny-pager__btn-prev:disabled,
+.tiny-pager__btn-next:disabled {
+  color: #e0e0e0;
+  cursor: not-allowed;
+  background: none;
+}
+.tiny-pager__pages {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.tiny-pager__pages li {
+  min-width: 32px;
+  height: 32px;
+  padding: 0 9px;
+  margin-right: 2px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+  color: #595959;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.15s, color 0.15s;
+}
+.tiny-pager__pages li:last-child {
+  margin-right: 0;
+}
+.tiny-pager__pages li:hover {
+  background: #f5f5f5;
+  color: #1d1d1f;
+}
+.tiny-pager__pages li.is-active {
+  background: #f0f0f0;
+  color: #1d1d1f;
+  font-weight: 700;
+}
+.tiny-pager__pages li.is-active:hover {
+  background: #f0f0f0;
+  color: #1d1d1f;
+}
+.tiny-pager__pages li.is-ellipsis {
+  cursor: default;
+  color: #a1a1a6;
+}
+.tiny-pager__pages li.is-ellipsis:hover {
+  background: none;
+  color: #a1a1a6;
+}
+.tiny-pager__goto {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 32px;
+  white-space: nowrap;
+  color: #1d1d1f;
+}
+.tiny-pager__goto input {
+  width: 44px;
+  height: 32px;
+  padding: 0 6px;
+  border: 1px solid #e3e3e7;
+  border-radius: 6px;
+  background: #fff;
+  box-shadow: none;
+  font-size: 14px;
+  line-height: 30px;
+  text-align: center;
+  color: #1d1d1f;
+  outline: none;
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.15s;
+}
+.tiny-pager__goto input:hover {
+  border-color: #c2c2c2;
+}
+.tiny-pager__goto input:focus {
+  border-color: #1d1d1f;
+  box-shadow: none;
+}
+@media (max-width: 760px) {
+  .tiny-pager {
+    padding: 12px 0 4px;
+    justify-content: center;
+  }
+  .tiny-pager__pull-left {
+    margin-right: 0;
+    width: 100%;
+    justify-content: center;
+  }
+  .tiny-pager__sizes {
+    width: 100%;
+    justify-content: center;
+    margin-right: 0;
+  }
+  .tiny-pager__goto {
+    margin-left: 0;
+  }
+  .tiny-pager__btn-prev {
+    margin-left: 0;
+  }
+  .tiny-pager__btn-next {
+    margin-right: 0;
+  }
+}
+@media (max-width: 768px) {
+  .tmpl-search-wide .tmpl-search-bar-inline {
+    width: 100%;
+  }
+  .tmpl-search-wide .tmpl-search-field {
+    flex: 1;
+    width: auto;
+    min-width: 0;
+  }
+}
 .tv-empty {
   border: none;
   background: none;
@@ -931,50 +1717,43 @@ defineExpose({ findTemplateById, openCreate })
 .tv-modal-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.5);
-  backdrop-filter: blur(6px);
   display: flex;
-  /* 满高排版：弹窗贴满上下边缘、只在两侧居中（对齐迁移前 weekly-11 的口径），
-     内容多时不再把弹窗挤成"中间一块"，滚动的只有正文区。 */
-  align-items: stretch;
+  align-items: center;
   justify-content: center;
-  padding: 0 24px;
+  padding: 24px;
   z-index: 1200;
 }
-/* 弹窗材质：实心白底（浅色 #fff / 暗色 #2c2c2e），与列表卡片同一材质。
-   不再吃 §23 的 --glass-strong 玻璃——玻璃在浅色下会把背后的卡片透出来，显脏。
-   全局 §23 的规则带 !important，这里用 :root 前缀 + !important 压过它。 */
-:root .tv-modal,
-:root .tv-fork-modal {
-  border-radius: 16px !important;
+:root body .tv-modal-overlay {
+  background: rgba(0, 0, 0, 0.28) !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+:root .tv-modal-overlay .tv-modal,
+:root .tv-modal-overlay .tv-fork-modal {
+  padding: 0 !important;
+  border-radius: 14px !important;
   background: var(--glass-solid) !important;
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
   border: 1px solid var(--hairline) !important;
-  box-shadow:
-    0 24px 60px rgba(0, 0, 0, 0.18),
-    0 2px 8px rgba(0, 0, 0, 0.06) !important;
+  box-shadow: 0 24px 60px -20px rgba(0, 0, 0, 0.4) !important;
 }
-.tv-modal {
-  width: 100%;
-  max-width: 900px;
-  margin: 0 auto;
-  padding: 0;
-  border-radius: 16px;
+:root .tv-modal-overlay .tv-modal {
+  width: 780px;
+  max-width: 92vw;
+  height: auto;
+  max-height: 86vh;
+  margin: 0;
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  height: 100vh;
-  max-height: 100vh;
 }
-/* 头部：图标+标题一块、关闭按钮固定在右上角。
-   原来 .tv-modal-head 是块级，关闭按钮被挤到第二行（120px 高的"排版错位"）。 */
 .tv-modal-head {
   position: relative;
   display: flex;
   align-items: flex-start;
-  gap: 10px;
-  padding: 20px 56px 14px 32px;
+  gap: 12px;
+  padding: 16px 52px 16px 20px;
   flex-shrink: 0;
   border-bottom: 1px solid var(--hairline);
 }
@@ -986,8 +1765,16 @@ defineExpose({ findTemplateById, openCreate })
   min-width: 0;
 }
 .tv-modal-ic {
-  font-size: 36px;
+  width: 40px;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   flex-shrink: 0;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--a) 10%, transparent);
+  font-size: 22px;
+  line-height: 1;
 }
 .tv-modal-title {
   flex: 1;
@@ -1000,20 +1787,23 @@ defineExpose({ findTemplateById, openCreate })
   gap: 6px;
 }
 .tv-modal-name {
-  font-size: 20px;
+  font-size: 17px;
   font-weight: 700;
+  line-height: 1.3;
   color: var(--t);
 }
 .tv-modal-meta {
   display: flex;
   align-items: center;
-  gap: 12px;
-  margin-top: 5px;
+  gap: 8px;
+  margin-top: 4px;
   flex-wrap: wrap;
 }
 .tv-badge {
-  font-size: 10px;
-  padding: 3px 9px;
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.5;
+  padding: 2px 8px;
   border-radius: 999px;
 }
 .tv-badge-local {
@@ -1025,114 +1815,146 @@ defineExpose({ findTemplateById, openCreate })
   background: color-mix(in srgb, var(--a) 12%, transparent);
 }
 .tv-stars {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--y);
 }
 .tv-lang-txt {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--t3);
 }
 .tv-external {
-  font-size: 10px;
+  font-size: 12px;
   color: var(--a-text);
   text-decoration: none;
-  margin-left: 8px;
+  margin-left: 0;
+}
+.tv-external:hover {
+  text-decoration: underline;
 }
 .tv-close {
   position: absolute;
-  top: 10px;
-  right: 12px;
-  width: 30px;
-  height: 30px;
+  top: 16px;
+  right: 16px;
+  width: 28px;
+  height: 28px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  border: 1px solid var(--hairline);
   border-radius: 8px;
-  font-size: 22px;
+  font-size: 18px;
   line-height: 1;
   color: var(--t3);
   cursor: pointer;
   transition:
     background 0.18s,
-    color 0.18s;
+    color 0.18s,
+    border-color 0.18s;
 }
 .tv-close:hover {
   background: var(--chip-bg);
+  border-color: var(--b);
   color: var(--t);
 }
 .tv-modal-body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 20px 32px;
+  padding: 18px 20px;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 16px;
 }
 .tv-preview-wrap {
   flex-shrink: 0;
+  padding: 8px;
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+  background: var(--bg);
+}
+.tv-preview-wrap > div {
+  border-radius: 8px;
+  overflow: hidden;
 }
 .tv-preview-fallback {
   background: var(--bg);
-  border-radius: 10px;
-  padding: 40px 20px;
+  border-radius: 8px;
+  padding: 24px 20px;
   text-align: center;
-  height: 220px;
+  height: 140px;
   display: flex;
   align-items: center;
   justify-content: center;
 }
+.tv-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
 .tv-section-title {
-  font-size: 13px;
+  margin: 0;
+  font-size: 14px;
   font-weight: 600;
+  line-height: 1.4;
   color: var(--t);
-  margin-bottom: 8px;
 }
 .tv-desc {
+  margin: 0;
   font-size: 13px;
   color: var(--t2);
   line-height: 1.7;
+}
+.tv-highlights {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 16px;
 }
 .tv-highlight {
   display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-bottom: 4px;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0;
 }
 .tv-hi-dot {
-  color: var(--a);
-  font-size: 10px;
+  width: 4px;
+  height: 4px;
+  margin-top: 7px;
+  border-radius: 50%;
+  background: var(--a);
+  font-size: 0;
   flex-shrink: 0;
 }
 .tv-highlight span:last-child {
-  font-size: 11px;
+  font-size: 13px;
   color: var(--t2);
-  line-height: 1.5;
+  line-height: 1.55;
 }
 .tv-readme-wrap {
-  flex: 1;
-  min-height: 120px;
-  display: flex;
-  flex-direction: column;
+  flex: none;
+  min-height: 0;
 }
 .tv-readme {
   background: var(--bg);
+  border: 1px solid var(--hairline);
   border-radius: 10px;
-  padding: 14px 16px;
-  flex: 1;
+  padding: 12px 14px;
+  max-height: 240px;
   overflow-y: auto;
-  font-size: 12px;
+  font-size: 12.5px;
   line-height: 1.7;
   color: var(--t2);
   white-space: pre-wrap;
+  word-break: break-word;
 }
 .tv-stages {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0;
+  row-gap: 8px;
   background: var(--bg);
-  padding: 12px 14px;
+  border: 1px solid var(--hairline);
+  padding: 10px 12px;
   border-radius: 10px;
 }
 .tv-stage {
@@ -1140,44 +1962,51 @@ defineExpose({ findTemplateById, openCreate })
   align-items: center;
 }
 .tv-stage-num {
-  width: 16px;
-  height: 16px;
+  width: 18px;
+  height: 18px;
   border-radius: 50%;
   background: var(--a);
   color: var(--on-accent);
-  font-size: 9px;
+  font-size: 10px;
+  font-weight: 600;
   display: flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
 }
 .tv-stage-txt {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--t2);
-  margin-left: 3px;
+  margin-left: 4px;
 }
 .tv-stage-arrow {
   color: var(--t3);
-  font-size: 10px;
-  margin: 0 3px;
+  font-size: 11px;
+  margin: 0 6px;
 }
 .tv-tags {
   display: flex;
-  gap: 5px;
+  gap: 6px;
   flex-wrap: wrap;
   flex-shrink: 0;
+  margin-top: 10px;
+}
+.tv-tags .tg {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 4px;
 }
 .tv-reason {
   flex-shrink: 0;
-  margin-top: 6px;
-  font-size: 11px;
+  font-size: 12px;
+  line-height: 1.55;
   color: var(--a-text);
-  background: color-mix(in srgb, var(--a) 10%, transparent);
-  padding: 6px 10px;
-  border-radius: 6px;
+  background: color-mix(in srgb, var(--a) 8%, transparent);
+  padding: 8px 12px;
+  border-radius: 8px;
 }
 .tv-modal-foot {
-  padding: 14px 32px 18px;
+  padding: 14px 20px;
   flex-shrink: 0;
   border-top: 1px solid var(--hairline);
   display: flex;
@@ -1189,68 +2018,53 @@ defineExpose({ findTemplateById, openCreate })
     'Microsoft YaHei', system-ui, sans-serif;
   letter-spacing: -0.01em;
 }
-/* ===== Apple 风：inset grouped 表单 =====
-   1) 平台/空间 一张分组卡，每行「标签左、控件右」，行间 hairline 分隔
-   2) 仓库名 + 按钮 第二行；按钮 pill 形状
-   窄屏（<640px）行内标签折叠为上下排，不挤压控件。 */
 .tv-create-form,
 .tv-create-row {
-  background: var(--c);
-  border: 1px solid var(--hairline);
-  border-radius: 14px;
-  overflow: hidden;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  overflow: visible;
 }
 .tv-create-form {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-}
-.tv-create-form .tv-field + .tv-field {
-  border-left: 1px solid var(--hairline);
-}
-.tv-create-row {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  padding: 12px 18px;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 14px;
 }
 .tv-field {
   display: flex;
-  align-items: center;
-  gap: 12px;
-  min-width: 0;
-  padding: 12px 18px;
-  min-height: 50px;
-  box-sizing: border-box;
-}
-.tv-field-grow {
-  flex: 1;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
   min-width: 0;
   padding: 0;
   min-height: 0;
 }
+.tv-field-grow {
+  flex: 1;
+  min-width: 0;
+}
 .tv-field-vis {
-  flex: 0 0 auto;
+  flex: 0 0 132px;
   min-width: 132px;
 }
 .tv-field-label {
-  flex: 0 0 auto;
-  min-width: 84px;
-  font-size: 13px;
-  font-weight: 400;
+  flex: none;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
   color: var(--t2);
   white-space: nowrap;
 }
 .tv-field-input {
-  flex: 1 1 auto;
-  min-width: 0;
   width: 100%;
   height: 34px;
   padding: 0 11px;
-  border: 1px solid var(--hairline);
-  border-radius: 9px;
+  border: 1px solid var(--b);
+  border-radius: 8px;
   font: inherit;
   font-size: 13px;
-  background: var(--bg);
+  background: var(--c);
   color: var(--t);
   outline: none;
   box-sizing: border-box;
@@ -1262,7 +2076,7 @@ defineExpose({ findTemplateById, openCreate })
   appearance: none;
 }
 .tv-field-input:hover {
-  border-color: var(--b);
+  border-color: var(--t3);
 }
 input.tv-field-input::placeholder {
   color: var(--t3);
@@ -1314,99 +2128,61 @@ select.tv-field-input {
   border-color: var(--a);
   color: var(--a);
 }
-.tv-modal-foot .bt:active {
-  transform: scale(0.98);
-}
-@media (max-width: 640px) {
-  .tv-create-form {
-    grid-template-columns: 1fr;
-  }
-  .tv-create-form .tv-field + .tv-field {
-    border-left: 0;
-    border-top: 1px solid var(--hairline);
-  }
-  .tv-field {
-    flex-wrap: wrap;
-  }
-  .tv-create-row {
-    flex-wrap: wrap;
-  }
-  .tv-foot-right {
-    width: 100%;
-    justify-content: flex-end;
-  }
-  .tv-field-vis {
-    flex: 1 0 100%;
-  }
-}
-.tv-foot-left {
-  flex: 1;
-  min-width: 0;
+.tv-create-row {
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   gap: 12px;
-}
-.tv-repo-label {
-  font-size: 13px;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-/* 输入框/下拉原来没写 color → 继承浏览器默认的纯黑，暗色下发黑看不清 */
-.tv-repo-input {
-  flex: 1;
-  min-width: 0;
-  padding: 10px 14px;
-  border: 1px solid var(--b);
-  border-radius: 10px;
-  font-size: 14px;
-  outline: none;
-  background: var(--bg);
-  color: var(--t);
-  box-sizing: border-box;
-  transition:
-    border-color 0.18s,
-    box-shadow 0.18s;
-}
-.tv-repo-input::placeholder {
-  color: var(--t3);
-}
-.tv-repo-input:focus {
-  border-color: var(--a);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--a) 14%, transparent);
-}
-.tv-provider {
-  padding: 9px 12px;
-  border: 1px solid var(--b);
-  border-radius: 10px;
-  font-size: 13px;
-  background: var(--c);
-  color: var(--t);
-  outline: none;
-  flex-shrink: 0;
-}
-.tv-provider:focus {
-  border-color: var(--a);
+  padding: 0;
 }
 .tv-foot-right {
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 10px;
+  gap: 8px;
   flex-shrink: 0;
-  padding-left: 4px;
+  padding: 0;
 }
-.tv-create-btn {
-  padding: 8px 24px;
+:root .tv-modal-foot .bt {
+  height: 32px;
+  min-height: 32px !important;
+  padding: 0 16px !important;
+  font-size: 13px !important;
+  font-weight: 400 !important;
+  border-radius: 10px !important;
+}
+.tv-modal-foot .bt:active {
+  transform: scale(0.98);
+}
+@media (max-width: 640px) {
+  .tv-modal-overlay {
+    padding: 16px;
+  }
+  .tv-create-form {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+  .tv-create-row {
+    flex-wrap: wrap;
+  }
+  .tv-field-vis {
+    flex: 1 0 100%;
+    min-width: 0;
+  }
+  .tv-foot-right {
+    width: 100%;
+  }
+  .tv-highlights {
+    grid-template-columns: 1fr;
+  }
 }
 .tv-fork-modal {
   width: 100%;
   max-width: 460px;
-  border-radius: 16px;
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  max-height: 90vh;
-  margin: auto;
+  max-height: 86vh;
+  margin: 0;
 }
 .tv-progress {
   margin-top: 14px;

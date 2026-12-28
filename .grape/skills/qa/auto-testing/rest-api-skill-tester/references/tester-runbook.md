@@ -3,7 +3,7 @@
 > 目的：把 rest-api-skill-tester 每一步**要做什么 + 用哪条确切命令**固化下来，Agent **照着执行、不要查 `--help` / `grape commands`**。
 > **CLI 纪律**：平台交互（读 Issue/PR/评论/合并/A2A/任务）一律走 grape CLI——**禁止 curl 直连平台 API**；curl 仅用于**被测 skill 目标系统探测**（测试执行域——合法）。
 > **只读纪律**：本技能是 QA 门控——**只读验证，绝不修改 skill 内容**；发现需修复 → A2A 回 Coding Agent，不自己修。
-> 环境变量直接使用：`$ACCOUNT`、`$REPO_NAME`（= `${REPO_FULL_NAME#*/}`）、`$ISSUE_NUMBER`、`$PR_NUMBER`；被测凭据 `{PREFIX}_BASE_URL` 等（PREFIX 从被测 skill 的 test-vars.json skill_name 推导）。
+> 环境变量直接使用：`$REPO_OWNER`（`--owner`）、`$REPO_NAME`（= `${REPO_FULL_NAME#*/}`）、`$ISSUE_NUMBER`、`$PR_NUMBER`、`$GRAPE_SCENE_ID`（A2A 核验）；`$ACCOUNT` 仅用于 A2A payload 的 account 字段（**不作 `--owner`**）；被测凭据 `{PREFIX}_BASE_URL` 等（PREFIX 从被测 skill 的 test-vars.json skill_name 推导）。
 > **评论前缀硬规**：所有评论 body 必须以 `[QA Agent]` 开头；测试结果固定标记放 body 开头独立行（✅ 测试通过 / 🔴 测试失败——保证可检索性）。
 
 ---
@@ -13,7 +13,7 @@
 ```bash
 # ⚠️ CLI 前置自愈（最先）：`grape --version` ≥0.3.2；未装/版本过低 → 按 references/grape-cli-installation.md
 #    自动安装/升级（timeout 300 pip install git+https://gitcode.com/grape-dev/grape-cli.git）→ 装好再验证一次
-#    → 仍不可用 → 输出「前置检查未通过：<原因>」并结束任务（不降级直连）
+#    → 仍不可用 → 输出「前置检查未通过：{原因}」并结束任务（不降级直连）
 grape --version
 grape refresh 2>&1 && echo REFRESH_OK        # 契约保鲜；失败重试 ≤2 次后回退内置快照继续
 python3 -c "import requests" 2>&1 && echo REQUESTS_OK   # Python 环境（≥3.8 + requests——被测 skill 依赖）
@@ -42,11 +42,11 @@ cat templates/test-vars.json                       # test_cases[]（id/name/comm
 # ② API 地址获取（从项目知识/环境变量——不从 test-vars.json 读）：
 #    前缀从 test-vars.json skill_name 推导（blog-manager → BLOG_MANAGER）
 #    优先 .project-info/ 下 JSON config.{PREFIX}_BASE_URL → 回退环境变量 {PREFIX}_BASE_URL → 都空 → ⛔ 终止
-export {PREFIX}_BASE_URL="<获取到的地址>"          # ⚠️ 必须 export——否则脚本卡交互输入
+export {PREFIX}_BASE_URL="{获取到的地址}"          # ⚠️ 必须 export——否则脚本卡交互输入
 # ③ 凭据检测（auth_type=none 跳过）：
 #    项目知识 .project-info/ JSON secrets.{PREFIX}_* → 回退扫描 {PREFIX} 开头含 USERNAME/PASSWORD/TOKEN/API_KEY 的环境变量
 #    ⚠️ 值存在但为空也算缺失——必须检查非空；凭据缺失 → ⛔ 终止测试
-export {PREFIX}_TOKEN="<获取到的令牌>"             # （按认证方式对应变量）
+export {PREFIX}_TOKEN="{获取到的令牌}"             # （按认证方式对应变量）
 # ④ 跑测试用例（按 method 分类动态适配）：
 python3 scripts/{name}.py health-check             # 只读：真实调用验证返回数据（非空/字段完整）
 python3 scripts/{name}.py list-articles --page 1 --size 10
@@ -63,7 +63,7 @@ python3 scripts/{name}.py delete-article --id "$ID"     # 清理不留垃圾数�
 ## 流程 2 · 规范检查（脚本化）
 
 ```bash
-python3 {{SKILL_DIR}}/rest-api-skill-tester/scripts/spec_check.py <skill_dir>
+python3 {{SKILL_DIR}}/rest-api-skill-tester/scripts/spec_check.py {skill_dir}
 # 退出码 0 = 通过（frontmatter/文件结构/version 格式/无 mock/必填段落【场景/知识/步骤】全在——对齐 references/skill-spec.md）
 # 必填段落缺失 = spec_check 失败（🔴）
 ```
@@ -71,7 +71,7 @@ python3 {{SKILL_DIR}}/rest-api-skill-tester/scripts/spec_check.py <skill_dir>
 ## 流程 3 · 安全扫描（gitleaks）
 
 ```bash
-gitleaks detect --source <skill_dir> --no-git
+gitleaks detect --source {skill_dir} --no-git
 # 已装才跑；未装 → 降级人工检查（非阻断）；发现密钥 → 🔴 失败
 ```
 
@@ -122,6 +122,13 @@ grape git-repo pulls comments create --owner "$REPO_OWNER" --repo "$REPO_NAME" \
 bash {{SKILL_DIR}}/rest-api-skill-tester/scripts/merge_skill_pr.sh "$PR_NUMBER"
 # 脚本输出：MERGED=1/0 + BRANCH_DELETED=1/0 + MESSAGE
 ```
+
+**A2A 前置核验（每次 A2A handoff 前必做，不得跳过；J3a/J3b）**：
+```bash
+SCENE_NODES="$(grape scenes detail --scene_id "$GRAPE_SCENE_ID" --repo "$REPO_FULL_NAME" --json-out)"
+# 确认目标 agent 节点命中，且 resolvable=true、scope_check.ok=true（双真）；缺 --repo 会 404，不得当作「场景无节点」
+# 核验通过（目标节点命中且双真）→ 才允许下方 A2A；失败 → 不发 A2A，Issue/PR 评论写明原因 + next_step=reply_comment
+```
 - **MERGED=1 且 BRANCH_DELETED=1** → A2A SRE Agent（发布）
 - **MERGED=1 且 BRANCH_DELETED=0** → Issue 评论告警「分支未删除，请手动清理」→ 仍 A2A SRE Agent
 - **MERGED=0** → 评论 PR + Issue：「✅ 测试通过，自动合并失败，请手动合并」——**不 A2A SRE**
@@ -171,13 +178,15 @@ grape a2a handoff --json '{
 
 ```bash
 grape tasks complete --json '{
-  "result_text": "<处理结论>",
+  "result_text": "{处理结论}",
   "actions": ["做了什么，如 tested:rest-api-skill-xxx / merged:PR#N / a2a:sre / a2a:coding"],
-  "conclusion": "<处理结论（测试通过已自动合并 / 测试失败 / 自动合并失败）>",
+  "conclusion": "测试通过已自动合并 / 测试失败 / 自动合并失败",
   "artifacts": ["产生的产物：测试报告评论 / PR 评论 / 合并状态"],
-  "next_step": "<下一步建议>"
+  "issue_summary": "Issue 最新聚合结论（紧凑文本，用 | 分隔）",
+  "next_step": "a2a_sre"
 }'
-# 最终答复末尾输出结构化 JSON 块（actions/conclusion/artifacts/issue_summary must 真实填充）
+# next_step 取单一合法枚举：done / reply_comment / a2a_{agent} / cross_scene_handoff（禁止自由文本）
+# 最终答复末尾输出结构化 JSON 块（actions/conclusion/artifacts/next_step/issue_summary must 真实填充）
 ```
 
 > ⚠️ **结束信号**：complete 后立即结束任务，不要继续思考或等待输入。

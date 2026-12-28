@@ -706,7 +706,7 @@ const G = globalThis
 
 const AGENT_TYPES = [
   { value: '', label_key: 'agent_all', desc_key: '' },
-  { value: 'aligner', label: 'VOD', desc_key: 'agent_desc_vod' },
+  { value: 'aligner', label: 'Aligner', desc_key: 'agent_desc_vod' },
   { value: 'planner', label: 'Issue', desc_key: 'agent_desc_issue' },
   { value: 'generator', label: 'Coding', desc_key: 'agent_desc_coding' },
   { value: 'validator', label: 'QA', desc_key: 'agent_desc_qa' },

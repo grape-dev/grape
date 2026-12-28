@@ -101,13 +101,13 @@ grape --version      # 确认版本（≥0.3.4）
     "repository": "$ACCOUNT/$REPO_NAME",
     "account": "$ACCOUNT",
     "issue_number": {真实编号},
-    "pr_number": {被审查 PR 编号},
-    "context": "{审查问题汇总}"
+    "pr_number": 0,
+    "context": "{审查问题汇总（如有 PR：#N）}"
   }
 }
 ```
 
-- `issue_number` 必填（本 PR 关联的真实 Issue 编号，无法确定则不调用 A2A）；`pr_number` 必填（被审查的 PR 编号）；两者严禁混用；`repository` 与 `account` 必填。
+- `issue_number` 必填（本 PR 关联的真实 Issue 编号，无法确定则不调用 A2A）；`pr_number` **固定 `0`**（PR 编号只写进 `context`；非空 `pr_number` 实测触发平台 `KeyError('payload')`，表现为 `failure_info.error_type=DispatchError`）；`issue_number` 与 `pr_number` 严禁混用；`repository` 与 `account` 必填。边界：`issue-cli`「载体语义」场景需复用既有载体 PR 时 `pr_number` 仍填载体编号，不一刀切为 `0`。
 - 分支 A（Request Changes）`agent="coding"`；分支 B（LGTM 已合并）`agent="sre"`，context 改「PR #n 已合并，QA 审查通过，交办部署验证」。
 
 ---

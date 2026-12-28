@@ -1274,8 +1274,8 @@
   background: var(--c);
   box-shadow: var(--wb-card-shadow);
 }
-#pageContent .lobby .lobby-tabs { border: 0; background: var(--wb-side); box-shadow: none; }
-#pageContent .lobby .rs-tab-act { background: var(--c); color: var(--wb-ink); box-shadow: 0 1px 2px #0002; }
+#pageContent .lobby .lobby-tabs { border: 0; background: var(--chip-bg); box-shadow: none; }
+#pageContent .lobby .rs-tab-act { background: var(--c); color: var(--wb-ink); box-shadow: 0 1px 2px rgba(0, 0, 0, .07); }
 
 @media (min-width: 1120px) {
   #pageContent .obv .obv-shell {
@@ -2813,13 +2813,16 @@ body {
   --wb-btn-danger-hover: #fdf1f1;
 }
 [data-theme-mode="dark"] body {
+  --c-danger: var(--r);
+  --c-danger-soft: color-mix(in srgb, var(--r) 16%, transparent);
+  --c-accent: var(--a-text);
   --wb-btn-line: var(--b);
   --wb-btn-fill: var(--t);
   --wb-btn-fill-hover: color-mix(in srgb, var(--t) 84%, var(--c));
   --wb-btn-on-fill: var(--c);
-  --wb-btn-danger: #ff453a;
-  --wb-btn-danger-line: color-mix(in srgb, #ff453a 46%, var(--c));
-  --wb-btn-danger-hover: color-mix(in srgb, #ff453a 14%, var(--c));
+  --wb-btn-danger: var(--r);
+  --wb-btn-danger-line: color-mix(in srgb, var(--r) 46%, var(--c));
+  --wb-btn-danger-hover: color-mix(in srgb, var(--r) 14%, var(--c));
 }
 
 :is(#mainView #pageContent, #adminVueHost)
@@ -2833,7 +2836,7 @@ body {
     .kb-page-btn, .wb-scene-apply, .wb-loop-create, .dbv-addbtn-sm, .dbv-rec-add, .dbv-rec-btn, .dbv-rec-btn-p, .dbv-detect-btn,
     .apv-logbtn, .apv-tpl-more, .apv-cf-add,
     .rtv-addbtn, .rtv-wbtn, .rtv-wbtn-scope, .rtv-cred-fullbtn, .rtv-cred-gen, .rtv-ed-alias, .rtv-plat-btn, .rtv-plugin-add, .rtv-plugin-request,
-    .rtv-readd, .rtv-reset-btn, .rv-dd-btn, .rv-cred-hint-btn, .sv__unhost-btn,
+    .rtv-readd, .rtv-reset-btn, .rv-cred-hint-btn, .sv__unhost-btn,
     .ac__back, .ac__betabtn, .ac__keybtn, .ac__revoke-btn, .ac__unbind-btn, .ac__modebtn, .admv-gcred-revoke, .ag__back,
     .sk__back-btn, .sk__pkg-viewmd, .sk__upload-btn, .skm-cta, .skm-ghost, .skd-back, .skd-btn, .skd-btn-primary, .skd-btn-danger, .skd-dl,
     .template-card-item-btn, .ws-empty-btn2, .pm__create-btn, .pm__credadd, .pm__del-btn, .pm__upload-btn, .pm-detail-back,
@@ -2899,7 +2902,7 @@ body {
     .kb-page-btn, .wb-scene-apply, .wb-loop-create, .dbv-addbtn-sm, .dbv-rec-add, .dbv-rec-btn, .dbv-rec-btn-p, .dbv-detect-btn,
     .apv-logbtn, .apv-tpl-more, .apv-cf-add,
     .rtv-addbtn, .rtv-wbtn, .rtv-wbtn-scope, .rtv-cred-fullbtn, .rtv-cred-gen, .rtv-ed-alias, .rtv-plat-btn, .rtv-plugin-add, .rtv-plugin-request,
-    .rtv-readd, .rtv-reset-btn, .rv-dd-btn, .rv-cred-hint-btn, .sv__unhost-btn,
+    .rtv-readd, .rtv-reset-btn, .rv-cred-hint-btn, .sv__unhost-btn,
     .ac__back, .ac__betabtn, .ac__keybtn, .ac__revoke-btn, .ac__unbind-btn, .ac__modebtn, .admv-gcred-revoke, .ag__back,
     .sk__back-btn, .sk__pkg-viewmd, .sk__upload-btn, .skm-cta, .skm-ghost, .skd-back, .skd-btn, .skd-btn-primary, .skd-btn-danger, .skd-dl,
     .template-card-item-btn, .ws-empty-btn2, .pm__create-btn, .pm__credadd, .pm__del-btn, .pm__upload-btn, .pm-detail-back,
@@ -2951,7 +2954,7 @@ body {
     .kb-page-btn, .wb-scene-apply, .wb-loop-create, .dbv-addbtn-sm, .dbv-rec-add, .dbv-rec-btn, .dbv-rec-btn-p, .dbv-detect-btn,
     .apv-logbtn, .apv-tpl-more, .apv-cf-add,
     .rtv-addbtn, .rtv-wbtn, .rtv-wbtn-scope, .rtv-cred-fullbtn, .rtv-cred-gen, .rtv-ed-alias, .rtv-plat-btn, .rtv-plugin-add, .rtv-plugin-request,
-    .rtv-readd, .rtv-reset-btn, .rv-dd-btn, .rv-cred-hint-btn, .sv__unhost-btn,
+    .rtv-readd, .rtv-reset-btn, .rv-cred-hint-btn, .sv__unhost-btn,
     .ac__back, .ac__betabtn, .ac__keybtn, .ac__revoke-btn, .ac__unbind-btn, .ac__modebtn, .admv-gcred-revoke, .ag__back,
     .sk__back-btn, .sk__pkg-viewmd, .sk__upload-btn, .skm-cta, .skm-ghost, .skd-back, .skd-btn, .skd-btn-primary, .skd-btn-danger, .skd-dl,
     .template-card-item-btn, .ws-empty-btn2, .pm__create-btn, .pm__credadd, .pm__del-btn, .pm__upload-btn, .pm-detail-back,
@@ -2974,7 +2977,7 @@ body {
     .kb-page-btn, .wb-scene-apply, .wb-loop-create, .dbv-addbtn-sm, .dbv-rec-add, .dbv-rec-btn, .dbv-rec-btn-p, .dbv-detect-btn,
     .apv-logbtn, .apv-tpl-more, .apv-cf-add,
     .rtv-addbtn, .rtv-wbtn, .rtv-wbtn-scope, .rtv-cred-fullbtn, .rtv-cred-gen, .rtv-ed-alias, .rtv-plat-btn, .rtv-plugin-add, .rtv-plugin-request,
-    .rtv-readd, .rtv-reset-btn, .rv-dd-btn, .rv-cred-hint-btn, .sv__unhost-btn,
+    .rtv-readd, .rtv-reset-btn, .rv-cred-hint-btn, .sv__unhost-btn,
     .ac__back, .ac__betabtn, .ac__keybtn, .ac__revoke-btn, .ac__unbind-btn, .ac__modebtn, .admv-gcred-revoke, .ag__back,
     .sk__back-btn, .sk__pkg-viewmd, .sk__upload-btn, .skm-cta, .skm-ghost, .skd-back, .skd-btn, .skd-btn-primary, .skd-btn-danger, .skd-dl,
     .template-card-item-btn, .ws-empty-btn2, .pm__create-btn, .pm__credadd, .pm__del-btn, .pm__upload-btn, .pm-detail-back,
@@ -4017,7 +4020,6 @@ body {
   background: var(--wb-hover) !important;
   color: var(--wb-ink) !important;
 }
-#mainView #pageContent .sm .sm__pager { display: none; }
 
 /* 技能市场页沿用 Loop 市场页的扁平分区与卡片，另配搜索条、计数与排序分段。 */
 #mainView #pageContent .sm .wb-market-section .sk-toolbar {
@@ -8086,3 +8088,111 @@ body .ac__modal .ac__err {
 #pageContent .tiny-loading__parent-relative { position: relative !important; }
 #pageContent .tiny-loading-fade-enter,
 #pageContent .tiny-loading-fade-leave-active { opacity: 0; }
+:root[data-theme-mode="dark"] #pageContent .tiny-pager { color: var(--wb-ink); }
+:root[data-theme-mode="dark"] #pageContent .tiny-pager .tiny-pager__total,
+:root[data-theme-mode="dark"] #pageContent .tiny-pager .tiny-pager__goto-text { color: var(--wb-muted); }
+:root[data-theme-mode="dark"] #pageContent .tiny-pager .tiny-pager__total-num { color: var(--wb-ink); }
+:root[data-theme-mode="dark"] #pageContent .tiny-pager .tiny-pager__size-select,
+:root[data-theme-mode="dark"] #pageContent .tiny-pager .tiny-pager__goto input { background-color: var(--c); border-color: var(--wb-field-line); color: var(--wb-ink); }
+:root[data-theme-mode="dark"] #pageContent .tiny-pager .tiny-pager__goto input:focus { border-color: var(--a); }
+:root[data-theme-mode="dark"] #pageContent .tiny-pager .tiny-pager__pages > li { background: transparent; color: var(--wb-muted); }
+:root[data-theme-mode="dark"] #pageContent .tiny-pager .tiny-pager__pages > li:hover { background: var(--wb-hover); color: var(--wb-ink); }
+:root[data-theme-mode="dark"] #pageContent .tiny-pager .tiny-pager__pages > li.is-active { background: var(--wb-active); color: var(--wb-ink); }
+:root[data-theme-mode="dark"] #pageContent .tiny-pager .tiny-pager__pages > li.is-disabled,
+:root[data-theme-mode="dark"] #pageContent .tiny-pager .tiny-pager__pages > li.disabled { color: var(--wb-subtle); }
+:root[data-theme-mode="dark"] #pageContent .dbv .wb-loop-title,
+:root[data-theme-mode="dark"] #pageContent .dbv .wb-loop-stat .v,
+:root[data-theme-mode="dark"] #pageContent .dbv .wb-lr .wb-lr-center b,
+:root[data-theme-mode="dark"] #pageContent .dbv .wb-lr .wb-lr-name,
+:root[data-theme-mode="dark"] #pageContent .dbv .lp-tit b,
+:root[data-theme-mode="dark"] #pageContent .dbv .lp-stat .v { color: var(--wb-ink); }
+:root[data-theme-mode="dark"] #pageContent .dbv .wb-loop-desc,
+:root[data-theme-mode="dark"] #pageContent .dbv .wb-loop-owner,
+:root[data-theme-mode="dark"] #pageContent .dbv .wb-loop-stat .k,
+:root[data-theme-mode="dark"] #pageContent .dbv .wb-lr-tag,
+:root[data-theme-mode="dark"] #pageContent .dbv .lp-owner,
+:root[data-theme-mode="dark"] #pageContent .dbv .lp-desc,
+:root[data-theme-mode="dark"] #pageContent .dbv .lp-branch,
+:root[data-theme-mode="dark"] #pageContent .dbv .lp-stat .k,
+:root[data-theme-mode="dark"] #pageContent .dbv .lp-empty { color: var(--wb-muted); }
+:root[data-theme-mode="dark"] #pageContent .dbv .wb-lr .wb-lr-center span,
+:root[data-theme-mode="dark"] #pageContent .dbv .wb-loop-stat .v.rate,
+:root[data-theme-mode="dark"] #pageContent .dbv .wb-loop-stat .v.rate i { color: #d8a8ff; }
+:root[data-theme-mode="dark"] #pageContent .dbv .wb-lr-tag,
+:root[data-theme-mode="dark"] #pageContent .dbv .lp-flow .node { background: var(--b); color: var(--wb-ink); }
+:root[data-theme-mode="dark"] #pageContent .dbv .lp-ic { background: rgba(191,90,242,.18); color: #d4a6ff; }
+:root[data-theme-mode="dark"] #pageContent .dbv .lp-row { border-color: var(--wb-line); }
+:root[data-theme-mode="dark"] #pageContent .dbv .apple-card.dbv-marketcard { border-color: rgba(191,90,242,.24); background: linear-gradient(90deg, rgba(145,92,214,.22) 0%, rgba(145,92,214,.14) 55%, rgba(145,92,214,.10) 100%), var(--c); }
+:root[data-theme-mode="dark"] #pageContent .dbv .dbv-market-t { color: var(--wb-ink); }
+:root[data-theme-mode="dark"] #pageContent .dbv .dbv-market-d { color: var(--wb-muted); }
+:root[data-theme-mode="dark"] #pageContent .dbv .dbv-loop-icon { background: rgba(191,90,242,.22); color: #e3c8ff; }
+:root[data-theme-mode="dark"] #pageContent .dbv .dbv-marketrow .ap-btn { border-color: var(--wb-field-line); background: rgba(235,235,245,.06); color: var(--wb-ink); }
+:root[data-theme-mode="dark"] #pageContent .dbv .dbv-marketrow .ap-btn:hover { border-color: var(--wb-ink); background: var(--wb-ink); color: var(--c); }
+:root[data-theme-mode="dark"] #pageContent .isk .isk-board-col,
+:root[data-theme-mode="dark"] #pageContent .isk .isk-bcard { border-color: var(--wb-line); }
+:root[data-theme-mode="dark"] #pageContent .isk .isk-board-head .isk-board-name,
+:root[data-theme-mode="dark"] #pageContent .isk .isk-bcard-title { color: var(--wb-ink); }
+:root[data-theme-mode="dark"] #pageContent .isk .isk-bcard-title:hover { color: var(--a-text); }
+:root[data-theme-mode="dark"] #pageContent .isk .isk-board-head .isk-board-cnt,
+:root[data-theme-mode="dark"] #pageContent .isk .isk-card-owner,
+:root[data-theme-mode="dark"] #pageContent .isk .isk-card-number,
+:root[data-theme-mode="dark"] #pageContent .isk .isk-bcard-meta,
+:root[data-theme-mode="dark"] #pageContent .isk .isk-board-empty { color: var(--wb-muted); }
+:root[data-theme-mode="dark"] #pageContent .isk .isk-stage[style*="var(--t3)"] { color: var(--wb-muted) !important; background: rgba(235,235,245,.10) !important; }
+:root[data-theme-mode="dark"] #pageContent .isk .isk-stage[style*="var(--pk)"] { color: #70b7ff !important; background: rgba(10,132,255,.16) !important; }
+:root[data-theme-mode="dark"] #pageContent .isk .isk-stage[style*="var(--r)"] { color: #ff9188 !important; background: rgba(255,105,97,.16) !important; }
+:root[data-theme-mode="dark"] #pageContent .isk .isk-stage[style*="var(--a)"] { color: #ffbd66 !important; background: rgba(255,159,10,.16) !important; }
+:root[data-theme-mode="dark"] #pageContent .isk .isk-stage[style*="var(--pu)"] { color: #d4a6ff !important; background: rgba(191,90,242,.16) !important; }
+:root[data-theme-mode="dark"] #pageContent .isk .isk-stage[style*="var(--or)"],
+:root[data-theme-mode="dark"] #pageContent .isk .isk-stage[style*="var(--g)"] { color: #6ee7a0 !important; background: rgba(48,209,88,.16) !important; }
+:root[data-theme-mode="dark"] #pageContent .apv .apv-c-name,
+:root[data-theme-mode="dark"] #pageContent .apv .apv-c-name > span { color: var(--wb-ink); }
+:root[data-theme-mode="dark"] #pageContent .apv .apv-card-label,
+:root[data-theme-mode="dark"] #pageContent .apv .apv-kebab { color: var(--wb-muted); }
+:root[data-theme-mode="dark"] #pageContent .apv .apv-kebab:hover { background: var(--wb-hover); color: var(--wb-ink); }
+:root[data-theme-mode="dark"] #pageContent .apv .apv-c-cron { background: transparent; color: var(--wb-muted); }
+:root[data-theme-mode="dark"] #pageContent .apv .apv-trig-label { background: rgba(235,235,245,.14); color: var(--wb-ink); }
+:root[data-theme-mode="dark"] #pageContent .apv .apv-grid--cards .apv-c-cron > span:not(.apv-trig-label) { border-color: var(--wb-line); background: rgba(0,0,0,.24); color: var(--wb-ink); }
+:root[data-theme-mode="dark"] #pageContent .apv .apv-grid--cards .apv-gridrow:not(.apv-gridhead) { border-color: var(--wb-line); background: var(--c); }
+:root[data-theme-mode="dark"] #pageContent .apv .apv-grid--cards .apv-gridrow:not(.apv-gridhead):hover { border-color: var(--wb-field-line); }
+:root[data-theme-mode="dark"] #pageContent .apv .apv-grid--cards .apv-gridrow:not(.apv-gridhead) .apv-c-last,
+:root[data-theme-mode="dark"] #pageContent .apv .apv-grid--cards .apv-gridrow:not(.apv-gridhead) .apv-c-next,
+:root[data-theme-mode="dark"] #pageContent .apv .apv-grid--cards .apv-gridrow:not(.apv-gridhead) .apv-c-act { border-top-color: var(--wb-line); }
+:root[data-theme-mode="dark"] #pageContent .apv .apv-state-on { background: rgba(48,209,88,.16); color: #6ee7a0; }
+:root[data-theme-mode="dark"] #pageContent .apv .apv-state-off { background: rgba(255,159,10,.16); color: #ffbd66; }
+:root[data-theme-mode="dark"] #pageContent .apv .apv-card-icon,
+:root[data-theme-mode="dark"] #pageContent .apv .apv-tpl-ic { background: rgba(191,90,242,.16); color: #d4a6ff; }
+:root[data-theme-mode="dark"] #pageContent .apv .apv-tplcard { border-color: var(--wb-line); background: var(--c); }
+:root[data-theme-mode="dark"] #pageContent .apv .apv-tpl-t { color: var(--wb-ink); }
+:root[data-theme-mode="dark"] #mainView #pageContent .sm .wb-market-section .wb-scene-card .ring-center > span { color: #d8a8ff; }
+:root[data-theme-mode="dark"] #pageContent .sm .wb-scene-card .scn-cat.bg-default { background: rgba(13,116,206,.20); color: #70b7ff; }
+:root[data-theme-mode="dark"] #pageContent .sm .wb-scene-card .scn-cat.bg-harmony { background: rgba(71,194,255,.18); color: #5cd5f2; }
+:root[data-theme-mode="dark"] #pageContent .sm .wb-scene-card .scn-cat.bg-iac { background: rgba(26,127,55,.22); color: #5fd97c; }
+:root[data-theme-mode="dark"] #pageContent .sm .wb-scene-card .scn-cat.bg-skill { background: rgba(129,69,181,.25); color: #d4a6ff; }
+:root[data-theme-mode="dark"] #pageContent .sm .wb-scene-card .scn-cat.bg-agent { background: rgba(71,108,255,.22); color: #8eabff; }
+:root[data-theme-mode="dark"] #pageContent .sm .wb-scene-card .scn-cat.bg-blog { background: rgba(171,100,0,.24); color: #ffbd66; }
+:root[data-theme-mode="dark"] #pageContent .sm .wb-scene-card .scn-cat.bg-rose { background: rgba(192,45,94,.22); color: #ff78a2; }
+:root[data-theme-mode="dark"] #pageContent .sm .sm__cta { border-color: var(--wb-line); background: linear-gradient(135deg, #252b38 0%, #272930 50%, #2d2a26 100%); }
+:root[data-theme-mode="dark"] #pageContent .sm .sm__cta .sm__cta-title { color: var(--wb-ink); }
+:root[data-theme-mode="dark"] #pageContent .sm .sm__cta .sm__cta-desc { color: var(--wb-muted); }
+:root[data-theme-mode="dark"] #pageContent .sm .sm__cta .sm__cta-ic { color: var(--a-text); }
+:root[data-theme-mode="dark"] #pageContent .rtv { --r: #ff6961; }
+:root[data-theme-mode="dark"] #pageContent .rtv .rtv-sunset-banner-ic { color: #1f1402; }
+:root[data-theme-mode="dark"] #pageContent .rtv .rtv-filters > .rtv-chip.on { border-color: #0b63c5; background: #0b63c5; color: #fff; }
+:root[data-theme-mode="dark"] #pageContent .rtv .rtv-ecard-head .rtv-hhelp { color: var(--wb-ink); }
+:root[data-theme-mode="dark"] #pageContent .rh .pm__cat-tag { background: rgba(10,132,255,.16); color: #70b7ff; }
+:root[data-theme-mode="dark"] #pageContent .imc .imc__active,
+:root[data-theme-mode="dark"] #pageContent .imc .imc__st-ok,
+:root[data-theme-mode="dark"] #pageContent .imc .imc__cfg-ok { background: rgba(48,209,88,.16) !important; color: #6ee7a0 !important; box-shadow: none; }
+:root[data-theme-mode="dark"] #pageContent .imc .imc__st-no { background: var(--b) !important; color: var(--wb-muted) !important; }
+:root[data-theme-mode="dark"] #pageContent .imc .imc__guide-link { color: var(--a-text) !important; }
+:root[data-theme-mode="dark"] #pageContent .ac .ac__cur,
+:root[data-theme-mode="dark"] #pageContent .ac .ac__helplink { color: var(--a-text); }
+:root[data-theme-mode="dark"] #tbOrgBtn .wb-space-icon,
+:root[data-theme-mode="dark"] #pageContent .rv-org-ic { background: #6f46d6; color: #fff; }
+:root[data-theme-mode="dark"] #mainView .wb-crumb__sep { color: var(--wb-subtle); }
+:root[data-theme-mode="dark"] #pageContent .project-templates-link { color: var(--wb-muted); }
+:root[data-theme-mode="dark"] #pageContent .project-templates-link:hover { color: var(--a-text); }
+:root[data-theme-mode="dark"] #pageContent .ac .ac__keyperm-warn { color: #ffbd66; }
+:root[data-theme-mode="dark"] #gotoReposOverlay { background: rgba(20,20,22,.55) !important; color: var(--wb-ink) !important; }
+:root[data-theme-mode="dark"] .auth-page #oauthSection div > span { color: #98989d !important; }

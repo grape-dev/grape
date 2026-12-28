@@ -1543,12 +1543,29 @@ def _parse_scene_nodes(nodes_json) -> list[dict]:
 
 
 def _parse_scene_skills(nodes_json: str) -> list[str]:
-    """从 nodes_json 提取技能名称列表"""
+    """从 nodes_json 提取节点显示名列表（市场卡片环形图标签）。
+
+    2026-12-28 用户拍板：环形图节点名与场景详情页一致——display_name 优先，
+    缺省回落角色名（vod→Aligner 等，与前端 nodeDisplayName 同口径）；
+    不再显示技能名（技能与节点同名时曾造成 vod/issue/... 的观感混乱）。
+    """
+    from src.kernel.agent_roles import to_role
     try:
         nodes = json.loads(nodes_json) if nodes_json else []
     except Exception:
         return []
-    return [n.get("skill", "") for n in nodes if n.get("skill")]
+    out = []
+    for n in nodes:
+        if not isinstance(n, dict) or n.get("enabled") is False:
+            continue
+        custom = str(n.get("display_name") or "").strip()
+        if custom:
+            out.append(custom)
+            continue
+        role = to_role(str(n.get("tag") or n.get("id") or "").strip())
+        if role and role not in ("chat", "auto", "org"):
+            out.append(role.capitalize())
+    return out
 
 @router.get("/market/categories", operation_id="scenes_market_categories", summary="List scene market categories", description="Scene categories ordered by order_num; only is_active=1.")
 def list_scene_categories(user: dict = Depends(get_current_user_or_api_key)):
@@ -2793,7 +2810,8 @@ def _fetch_branch_pages_rolling(client, path: str, first_page: int, append_page)
 @router.get("/branches/{owner}/{repo}", operation_id="scenes_branches", summary="List repo branches", description="Lists all repo branches (for the advanced-options work-branch picker). Optional provider/repo_key query param overrides platform detection (2026-10-24: same-name GitHub repos could shadow managed GitCode repos). Issue #542: results are cached in-process for 90s; pass refresh=1 to bypass the cache (response carries a `cached` flag).")
 def list_repo_branches(owner: str, repo: str, provider: str = "", repo_key: str = "",
                        refresh: int = Query(0, description="1=绕过缓存强制刷新（手动刷新入口）"),
-                       user: dict = Depends(require_no_session_token)):
+                       user: dict = Depends(require_no_session_token),
+                       request: Request = None):
     """列出仓库所有分支（供高级选项工作分支选择）
 
     provider/repo_key（可选，2026-10-24 新增）：显式指定平台，跳过猜测逻辑。
@@ -2840,6 +2858,22 @@ def list_repo_branches(owner: str, repo: str, provider: str = "", repo_key: str 
     # R12.13: get_repo_token_with_refresh（路径 B 仓库返回用户 token，不会 403）
     token = get_repo_token_with_refresh(_rk) or ""
     if not token:
+        _local_fixture = False
+        if request is not None and request.client is not None:
+            if request.client.host in {"127.0.0.1", "::1"} and request.url.hostname in {"127.0.0.1", "localhost"}:
+                from src.kernel.mysql_compat import get_db_backend
+                from src.kernel.security_config import is_production
+                _local_fixture = not is_production() and get_db_backend() == "sqlite"
+        if _local_fixture:
+            payload = {
+                "branches": [
+                    {"name": "main", "protected": True},
+                    {"name": "develop", "protected": False},
+                    {"name": "feature/loop-edit-demo", "protected": False},
+                ],
+                "truncated": False,
+            }
+            return {**payload, "cached": False}
         raise HTTPException(status_code=503, detail={"code": 503, "message": f"{_pname} Bot Token 未配置，无法查询分支"})
 
     # 卡驱动（VcsApiClient）：dialect 决定路径（gitlab 走 /projects/{o}%2F{r}/repository/branches），

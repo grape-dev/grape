@@ -17,6 +17,7 @@
     "my_projects": "我的项目",
     "search_placeholder": "搜索项目",
     "from_template": "从模版创建",
+    "view_all_templates": "查看全部模板 →",
     "refresh_btn": "↻ 刷新",
     "refresh_title": "从 GitCode 刷新仓库列表",
     "hello": "你好，",
@@ -158,7 +159,7 @@
     "retry": "重试",
     "err_no_platform": "暂无可建仓的平台，请先绑定平台或配置凭据"
   },
-  "brand_sub": "Agentic DevOps",
+  "brand_sub": "AI NATIVE DEVOPS",
   "repositories": "仓库",
   "sync_from_gitcode": "同步仓库",
   "hosted": "已托管",
