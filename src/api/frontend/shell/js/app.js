@@ -2532,7 +2532,11 @@ if (!o.is_personal && (o.role === 'owner' || o.role === 'admin')) {
           var cleanUrl0 = window.location.pathname + window.location.hash;
           window.history.replaceState({}, '', cleanUrl0);
           return;
-        } catch (e) {}
+} catch (e) {
+        if (window.console && typeof window.console.warn === 'function') {
+          window.console.warn('grape:repo-favorite dispatch failed', e);
+        }
+      }
       }
       // 清除 URL 参数
       var cleanUrl = window.location.pathname + window.location.hash;

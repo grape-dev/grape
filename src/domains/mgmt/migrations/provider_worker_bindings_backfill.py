@@ -3,6 +3,7 @@ from __future__ import annotations
 from src.domains.mgmt.migrations.worker_core import (
     PROVIDER_CONFIG,
     PROVIDER_WORKERS,
+    align_legacy_text,
     ensure_provider_worker_bindings,
     provider_config_columns,
     provider_shared_credential_ids,
@@ -38,7 +39,7 @@ def verify_provider_worker_bindings_backfill(conn=None) -> None:
         f"SELECT p.id, COALESCE(p.runtime_credential_id, 0) FROM {PROVIDER_CONFIG} p "
         f"WHERE COALESCE(p.runtime_credential_id, 0) > 0 AND NOT EXISTS ("
         f"SELECT 1 FROM {PROVIDER_WORKERS} w "
-        f"WHERE w.provider_id = p.id AND w.credential_id = p.runtime_credential_id)"
+        f"WHERE w.provider_id = {align_legacy_text('p.id')} AND w.credential_id = p.runtime_credential_id)"
     ).fetchall() or []
     missing = [str(r[0]) for r in rows if int(r[1] or 0) not in shared_creds]
     if missing:
