@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "sync dev-ch with origin/dev 29a0019033; merge contract artifacts",
-  "source_commit": "a8bf662473"
+  "change_reason": "sync dev-ch with origin/dev 736a22b269; align OpenAPI artifacts",
+  "source_commit": "3e481042e5"
 }
