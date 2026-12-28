@@ -21,7 +21,7 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '497',
+        'all-views.css': '498',
         'api.js': '47',
         'app.css': '27',
         'app.js': '400',
@@ -166,7 +166,8 @@ def test_register_and_forgot_agree():
 # 2026-12-24（rebase 到 dev 880a3605 并集）：dev 侧与 PR 侧各自改了 view 样式（双侧同号 453）→ 并集再抬一档 453→454，重算指纹。
 # 2026-12-28（同步 dev 77d25e0f51 并集）：dev 侧 view 样式改动与 492 档并集，再抬一档 492→493，重算指纹。
 # 2026-12-28（同步 dev 814cdffc 并集）：dev 侧 #3086 仪表盘(UserDashboards.vue)样式与 dev-liufei 侧 ObservabilityView 样式（双侧同号 496）→ 并集再抬一档 496→497，重算指纹。
-ALL_VIEWS = ('497', '70981fe6fa95cfca')
+# 2026-12-28（同步 dev 7d717a1bf3 并集）：dev 侧统一角色/节点显示名（DashboardView.vue 等）样式改动与 dev-liufei 侧 497 档并集 → 再抬一档 497→498，重算指纹。
+ALL_VIEWS = ('498', '9e8201ff62046acb')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 
