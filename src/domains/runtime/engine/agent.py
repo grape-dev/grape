@@ -6658,11 +6658,43 @@ def _normalize_worker_version(ver: str) -> str:
     return ver
 
 
+_UPGRADE_INSTALL_TIMEOUT_ENV = "RUNTIME_UPGRADE_INSTALL_TIMEOUT"
+_UPGRADE_INSTALL_TIMEOUT_DEFAULT = 600.0
+_UPGRADE_INSTALL_TIMEOUT_MIN = 60.0
+_UPGRADE_INSTALL_TIMEOUT_MAX = 7200.0
+
+
+def _upgrade_install_timeout() -> float:
+    """安装脚本执行超时（秒）。
+
+    默认 600s 保持既有行为；`RUNTIME_UPGRADE_INSTALL_TIMEOUT` 供包体大、带宽低的网络
+    调高——超时被 kill 时包只下到一半，自动升级在该网络下必然失败。非数字或越界只告警
+    并回落默认值，避免误配成 0/负数把升级路径彻底堵死。
+    """
+    raw = (os.environ.get(_UPGRADE_INSTALL_TIMEOUT_ENV) or "").strip()
+    if not raw:
+        return _UPGRADE_INSTALL_TIMEOUT_DEFAULT
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        log.warning(f"{_UPGRADE_INSTALL_TIMEOUT_ENV}={raw!r} is not numeric; "
+                    f"using default {_UPGRADE_INSTALL_TIMEOUT_DEFAULT:.0f}s")
+        return _UPGRADE_INSTALL_TIMEOUT_DEFAULT
+    if not (_UPGRADE_INSTALL_TIMEOUT_MIN <= val <= _UPGRADE_INSTALL_TIMEOUT_MAX):
+        log.warning(f"{_UPGRADE_INSTALL_TIMEOUT_ENV}={raw!r} outside "
+                    f"[{_UPGRADE_INSTALL_TIMEOUT_MIN:.0f}, {_UPGRADE_INSTALL_TIMEOUT_MAX:.0f}]; "
+                    f"using default {_UPGRADE_INSTALL_TIMEOUT_DEFAULT:.0f}s")
+        return _UPGRADE_INSTALL_TIMEOUT_DEFAULT
+    return val
+
+
 async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bool:
     import subprocess, tempfile, sys as _sys
     if not server or not token:
         log.error("Auto-upgrade: missing server or token, skipping upgrade")
         return False
+
+    _install_timeout = _upgrade_install_timeout()
 
     is_win = _sys.platform == "win32"
     if is_win:
@@ -6736,21 +6768,25 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
         _upgrade_env.pop("RUNTIME_MAX_CONCURRENT_TASKS", None)
 
         if is_win:
-            log.info(f"Auto-upgrade: running install-worker.ps1 (dir={_install_dir})")
+            log.info(f"Auto-upgrade: running install-worker.ps1 "
+                     f"(dir={_install_dir}, timeout={_install_timeout:.0f}s)")
             result = await asyncio.to_thread(
                 subprocess.run,
                 ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", tmp_script,
                  "-Token", token, "-Server", server] + (["-Dir", _install_dir] if _install_has_version else [])
                 + (["-Device", device_name] if device_name else []),
-                capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=600, env=_upgrade_env
+                capture_output=True, text=True, encoding='utf-8', errors='replace',
+                timeout=_install_timeout, env=_upgrade_env
             )
         else:
-            log.info(f"Auto-upgrade: running install-worker.sh (dir={_install_dir})")
+            log.info(f"Auto-upgrade: running install-worker.sh "
+                     f"(dir={_install_dir}, timeout={_install_timeout:.0f}s)")
             result = await asyncio.to_thread(
                 subprocess.run,
                 ["bash", tmp_script, "--server", server] + (["--dir", _install_dir] if _install_has_version else [])
                 + (["--device", device_name] if device_name else []),
-                capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=600, env=_upgrade_env
+                capture_output=True, text=True, encoding='utf-8', errors='replace',
+                timeout=_install_timeout, env=_upgrade_env
             )
 
         if result.returncode == 0:
@@ -6759,7 +6795,7 @@ async def _perform_upgrade(server: str, token: str, device_name: str = "") -> bo
         log.error(f"Auto-upgrade: install script failed rc={result.returncode}: stderr={result.stderr[-500:]}")
         return False
     except subprocess.TimeoutExpired:
-        log.error("Auto-upgrade: install script timed out (600s)")
+        log.error(f"Auto-upgrade: install script timed out ({_install_timeout:.0f}s)")
         return False
     except Exception as e:
         log.error(f"Auto-upgrade failed: {e}")

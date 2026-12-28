@@ -873,7 +873,9 @@ $preservedKeys = @()
 if (Test-Path $EnvFile) {
     $lines = Get-Content $EnvFile -ErrorAction SilentlyContinue
     foreach ($line in $lines) {
-        if ($line -match '^HERMES_CUSTOM') {
+        # Issue #8285：RUNTIME_UPGRADE_INSTALL_TIMEOUT 是运维调参键（不在受管块内），
+        # 升级时必须随文件保留——否则大包升级会退回默认 600s，下次升级再次被 kill。
+        if ($line -match '^HERMES_CUSTOM' -or $line -match '^RUNTIME_UPGRADE_INSTALL_TIMEOUT=') {
             $preservedKeys += $line
         }
     }
