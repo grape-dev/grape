@@ -6,32 +6,6 @@ export const NAMING_PRESETS = [
     labelKey: 'dashboard.naming_preset_default',
     nodes: {},
   },
-  {
-    id: 'video',
-    labelKey: 'dashboard.naming_preset_video',
-    nodes: {
-      aligner: {
-        nameKey: 'dashboard.naming_video_aligner_name',
-        dutyKey: 'dashboard.naming_video_aligner_duty',
-      },
-      planner: {
-        nameKey: 'dashboard.naming_video_planner_name',
-        dutyKey: 'dashboard.naming_video_planner_duty',
-      },
-      generator: {
-        nameKey: 'dashboard.naming_video_generator_name',
-        dutyKey: 'dashboard.naming_video_generator_duty',
-      },
-      validator: {
-        nameKey: 'dashboard.naming_video_validator_name',
-        dutyKey: 'dashboard.naming_video_validator_duty',
-      },
-      releaser: {
-        nameKey: 'dashboard.naming_video_releaser_name',
-        dutyKey: 'dashboard.naming_video_releaser_duty',
-      },
-    },
-  },
 ]
 
 export function getNamingPreset(presetId) {
@@ -80,6 +54,8 @@ function resolveFallback(fallback) {
 export function resolveNodeDisplayName(node, translate, fallback) {
   const custom = node && typeof node.display_name === 'string' ? node.display_name.trim() : ''
   if (custom) return custom
+  // 历史场景（无 display_name）回落旧文案（VOD/Issue/...）——历史零改变；
+  // 新建场景在创建时预填 display_name（角色名），只影响新场景。
   const tag = node && (node.tag || node.id) ? String(node.tag || node.id) : ''
   const localized = tag ? agentText(translate, tag, 'name') : ''
   if (localized) return localized

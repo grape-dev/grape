@@ -216,6 +216,7 @@
 <script setup>
 import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { stripRepoPrefix } from '../lib/repo-key.js'
+import { toRole } from '../lib/roles.js'
 import {
   STAGE_ORDER,
   TAG_COLORS,
@@ -431,10 +432,15 @@ function nodeRadarStyle(node, i) {
   return { background: 'conic-gradient(from 0deg, transparent 0deg, ' + c + '22 40deg, transparent 90deg)' }
 }
 function nodeLabel(node) {
+  // 2026-12-28 用户拍板：节点自定义名（display_name）优先，
+  // 无自定义名时显示角色名（Aligner/Planner/...），不再显示 node.id 原值
+  const dn = String((node && node.display_name) || '').trim()
+  if (dn) return dn
   const tag = node.tag || node.id || ''
   const label = stageLabelFn(tag)
   if (label && label !== String(tag).toLowerCase()) return label
-  return String(node.id || tag).charAt(0).toUpperCase() + String(node.id || tag).slice(1)
+  const role = toRole(tag)
+  return role ? role.charAt(0).toUpperCase() + role.slice(1) : String(node.id || tag)
 }
 function modeIcon(node) {
   return MODE_ICONS[node.mode] || MODE_ICONS.emit

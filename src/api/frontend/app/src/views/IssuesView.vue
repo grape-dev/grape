@@ -1580,11 +1580,11 @@ const STATUS_LABELS = computed(() => {
 // 进行中=accent、待输入=橙、待审核/完成=绿、未开始/已取消=次级文本色。
 
 const STAGE_LABELS = computed(() => ({
-  vod: 'VOD',
-  issue: 'ISSUE',
-  coding: 'Coding',
-  qa: 'QA',
-  sre: 'SRE',
+  vod: 'Aligner',
+  issue: 'Planner',
+  coding: 'Generator',
+  qa: 'Validator',
+  sre: 'Releaser',
   pending_review: t('status.tag_pending_review') || '待审核',
   done: t('status.tag_completed') || '已完成',
   created: '—',
@@ -2402,6 +2402,18 @@ function hasStage(tk) {
 }
 function stageLabel(tk) {
   const st = tk.stage || ''
+  // 2026-12-28 用户拍板：详情上下文优先显示场景节点的自定义名（display_name），
+  // 无自定义名回落固定角色名（Aligner/...）。仅详情卡（有 scene 上下文）走此分支。
+  const sameTask = pipeline.data && String(pipeline.taskId) === String(tk.id)
+  if (sameTask) {
+    const node = (pipeline.data.nodes || []).find(function (n) {
+      return (n.tag || n.id) === st
+    })
+    if (node) {
+      const dn = typeof node.display_name === 'string' ? node.display_name.trim() : ''
+      if (dn) return dn
+    }
+  }
   return STAGE_LABELS.value[st] || st || '—'
 }
 function stageColor(tk) {
@@ -2697,7 +2709,7 @@ const pipelineCardHtml = computed(() => {
                   : i + 1
         html += `<div class="isk-fnode"${clickAttr} style="cursor:${jumpable ? 'pointer' : 'default'}">`
         html += `<div class="isk-fdot${pulseCls}" style="background:${bg}">${icon}</div>`
-        html += `<span class="isk-flbl" style="color:${col}${cursor}">${esc(n.name || n.id || '')}`
+        html += `<span class="isk-flbl" style="color:${col}${cursor}">${esc((typeof n.display_name === 'string' && n.display_name.trim()) || (toRole(n.tag || n.id || '').charAt(0).toUpperCase() + toRole(n.tag || n.id || '').slice(1)) || n.name || n.id || '')}`
         if (isPassedFail) {
           html += `<span style="font-size:10px;color:var(--chart-warn);margin-left:4px">${esc(tp('status_failed_passed'))}</span>`
         }
