@@ -4219,9 +4219,15 @@ _ANY_QUERIES: dict[str, str] = {
     "trace_task_messages": (
         "SELECT seq, type, tool, content, input_json, output, created_at "
         "FROM task_messages WHERE task_id=? ORDER BY seq LIMIT ?"),
+    "trace_task_messages_all": (
+        "SELECT seq, type, tool, content, input_json, output, created_at "
+        "FROM task_messages WHERE task_id=? ORDER BY seq"),
     "trace_task_messages_after": (
         "SELECT seq, type, tool, content, input_json, output, created_at "
         "FROM task_messages WHERE task_id=? AND seq>? ORDER BY seq LIMIT ?"),
+    "trace_task_messages_after_all": (
+        "SELECT seq, type, tool, content, input_json, output, created_at "
+        "FROM task_messages WHERE task_id=? AND seq>? ORDER BY seq"),
     "trace_runtime_label": (
         "SELECT COALESCE(NULLIF(r.name,''), NULLIF(r.provider,''), ''), "
         "COALESCE(rc.device_name, rc.name, '') FROM agent_runtimes r "
@@ -5917,13 +5923,21 @@ def trace_tasks_for_task(task_id: str) -> list[dict[str, Any]]:
         return _trace_dicts(_TRACE_TASK_COLS, c.fetchall())
 
 
-def trace_task_steps(task_id: str, limit: int, after_seq: "int | None" = None) -> list[dict[str, Any]]:
+def trace_task_steps(task_id: str, limit: "int | None",
+                     after_seq: "int | None" = None) -> list[dict[str, Any]]:
     if after_seq is None:
-        return _trace_dicts(_TRACE_STEP_COLS,
-                            read_all_any("trace_task_messages", (str(task_id), int(limit))))
-    return _trace_dicts(_TRACE_STEP_COLS,
-                        read_all_any("trace_task_messages_after",
-                                     (str(task_id), int(after_seq), int(limit))))
+        if limit is None:
+            rows = read_all_any("trace_task_messages_all", (str(task_id),))
+        else:
+            rows = read_all_any("trace_task_messages", (str(task_id), int(limit)))
+        return _trace_dicts(_TRACE_STEP_COLS, rows)
+    if limit is None:
+        rows = read_all_any("trace_task_messages_after_all",
+                            (str(task_id), int(after_seq)))
+    else:
+        rows = read_all_any("trace_task_messages_after",
+                            (str(task_id), int(after_seq), int(limit)))
+    return _trace_dicts(_TRACE_STEP_COLS, rows)
 
 
 def ensure_task_user_access(task_id: str, user: dict) -> None:

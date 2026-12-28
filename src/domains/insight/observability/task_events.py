@@ -61,6 +61,10 @@ def ag_ui_available() -> bool:
 POLL_SECONDS_ENV = "GRAPE_OBS_TASK_EVENTS_POLL_SECONDS"
 IDLE_CLOSE_MINUTES_ENV = "GRAPE_OBS_TASK_EVENTS_IDLE_CLOSE_MINUTES"
 MAX_STREAM_MINUTES_ENV = "GRAPE_OBS_TASK_EVENTS_MAX_STREAM_MINUTES"
+FETCH_LIMIT_ENV = "GRAPE_OBS_TASK_EVENTS_FETCH_LIMIT"
+STEP_TEXT_MAX_ENV = "GRAPE_OBS_TASK_EVENTS_STEP_TEXT_MAX_CHARS"
+TOOL_RAW_MAX_ENV = "GRAPE_OBS_TASK_EVENTS_TOOL_RAW_MAX_CHARS"
+RAW_CONTENT_MAX_ENV = "GRAPE_OBS_TASK_EVENTS_RAW_CONTENT_MAX_CHARS"
 
 
 class TaskEventsConfigError(Exception):
@@ -88,6 +92,26 @@ def _positive_env(name: str, parser):
     return value
 
 
+def _optional_positive_int_env(name: str) -> Optional[int]:
+    raw = str(os.environ.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise TaskEventsConfigError(f"{name} must be a positive integer")
+    if value <= 0:
+        raise TaskEventsConfigError(f"{name} must be a positive integer")
+    return value
+
+
+def _truncate_env(value: str, name: str) -> str:
+    limit = _optional_positive_int_env(name)
+    if limit is None:
+        return value
+    return value[:limit]
+
+
 def load_stream_config() -> StreamConfig:
     poll = _positive_env(POLL_SECONDS_ENV, float)
     idle = _positive_env(IDLE_CLOSE_MINUTES_ENV, float)
@@ -101,6 +125,9 @@ def load_stream_config() -> StreamConfig:
         raise TaskEventsConfigError(
             "task event stream disabled: missing configuration "
             + ", ".join(missing))
+    for name in (FETCH_LIMIT_ENV, STEP_TEXT_MAX_ENV,
+                 TOOL_RAW_MAX_ENV, RAW_CONTENT_MAX_ENV):
+        _optional_positive_int_env(name)
     return StreamConfig(poll, idle, max_stream)
 
 
@@ -108,14 +135,17 @@ def _now_ms() -> int:
     return int(datetime.now(timezone.utc).timestamp() * 1000)
 
 
-def _task_messages_after(task_id: str, after_seq: int, limit: int = 500) -> List[Dict[str, Any]]:
+def _task_messages_after(task_id: str, after_seq: int,
+                         limit: Optional[int] = None) -> List[Dict[str, Any]]:
     """增量拉取 task_messages（runtime 域原语转发；seq>after_seq 由 SQL 保证升序）。"""
     from src.domains.runtime import public as runtime_public
+    if limit is None:
+        limit = _optional_positive_int_env(FETCH_LIMIT_ENV)
     try:
         rows = runtime_public.trace_task_steps(task_id, limit, after_seq)
     except Exception as e:
         log.warning(f"obs task events fetch failed task={task_id}: {e}")
-        return []
+        raise TaskEventsStoreUnavailable(task_id) from e
     return list(rows or [])
 
 
@@ -171,9 +201,10 @@ def _msg_to_events(task_id: str, msg: Dict[str, Any]) -> List[Any]:
     ts = _now_ms()
     mid = f"{task_id}:{seq}"
 
-    # AG-UI 1.0 事件无 step_id 字段；step 序号放 stepName 前缀（客户端可解析）
     if mtype == "step_start":
-        return [StepStartedEvent(stepName=f"[{seq}] {str(msg.get('content') or '')[:100]}", timestamp=ts)]
+        display = _truncate_env(str(msg.get("content") or ""), STEP_TEXT_MAX_ENV)
+        return [StepStartedEvent(stepName=str(seq),
+                                 metadata={"display": display}, timestamp=ts)]
     if mtype == "step_finish":
         return [StepFinishedEvent(stepName=str(seq), timestamp=ts)]
     if mtype == "tool_use":
@@ -186,7 +217,7 @@ def _msg_to_events(task_id: str, msg: Dict[str, Any]) -> List[Any]:
             try:
                 args = json.loads(raw_input)
             except Exception:
-                args = {"_raw": str(raw_input)[:2048]}
+                args = {"_raw": _truncate_env(str(raw_input), TOOL_RAW_MAX_ENV)}
         events.append(ToolCallArgsEvent(toolCallId=call_id, delta=json.dumps(args, ensure_ascii=False), timestamp=ts))
         events.append(ToolCallEndEvent(toolCallId=call_id, timestamp=ts))
         return events
@@ -198,8 +229,10 @@ def _msg_to_events(task_id: str, msg: Dict[str, Any]) -> List[Any]:
         events.append(TextMessageEndEvent(messageId=mid, timestamp=ts))
         return events
     if mtype in ("reasoning", "error", "done"):
+        content = _truncate_env(
+            str(msg.get("content") or msg.get("output") or ""), RAW_CONTENT_MAX_ENV)
         payload = {"kind": mtype, "task_id": task_id, "seq": seq,
-                   "content": str(msg.get("content") or msg.get("output") or "")[:8192]}
+                   "content": content}
         return [RawEvent(event=payload, source="task_messages", timestamp=ts)]
     return []
 
@@ -228,21 +261,24 @@ async def stream_task_events(user: Dict[str, Any], task_id: str,
     idle_since = time.monotonic()
     last_seq_sent = after_seq
     finished = False
+    store_failed = False
+    idle_logged = False
 
     while not finished:
-        # CS3-08：时长/空闲上限统一在循环顶部判定——
-        # 有消息持续流入时也必须检查，SSE 不得超过配置的流时长上限。
         if time.monotonic() - started > cfg.max_stream_minutes * 60:
             log.info(f"obs task events: {task_id} hit {MAX_STREAM_MINUTES_ENV} "
                       f"{cfg.max_stream_minutes}, closing stream")
             break
-        if time.monotonic() - idle_since > cfg.idle_close_minutes * 60:
-            log.info(f"obs task events: {task_id} idle {cfg.idle_close_minutes}min "
-                      f"and not running, closing stream")
+        try:
+            msgs = _task_messages_after(task_id, last_seq_sent)
+        except TaskEventsStoreUnavailable as e:
+            log.warning(f"obs task events: {task_id} message fetch unavailable, "
+                        f"closing stream without RUN_FINISHED: {e}")
+            store_failed = True
             break
-        msgs = _task_messages_after(task_id, last_seq_sent)
         if msgs:
             idle_since = time.monotonic()
+            idle_logged = False
             for m in msgs:
                 for ev in _msg_to_events(task_id, m):
                     frame = encoder.encode(ev)
@@ -251,13 +287,21 @@ async def stream_task_events(user: Dict[str, Any], task_id: str,
         else:
             try:
                 row = _task_row(task_id)
-            except TaskEventsStoreUnavailable:
-                row = None
+            except TaskEventsStoreUnavailable as e:
+                log.warning(f"obs task events: {task_id} task status unavailable, "
+                            f"closing stream without RUN_FINISHED: {e}")
+                store_failed = True
+                break
             status = str((row or {}).get("status") or "").lower()
             if status in _TERMINAL_STATUSES:
-                # 终态且无新消息 → 再确认一轮（收尾消息可能延迟落库）后关流
                 await asyncio.sleep(cfg.poll_seconds)
-                tail = _task_messages_after(task_id, last_seq_sent)
+                try:
+                    tail = _task_messages_after(task_id, last_seq_sent)
+                except TaskEventsStoreUnavailable as e:
+                    log.warning(f"obs task events: {task_id} tail fetch unavailable, "
+                                f"closing stream without RUN_FINISHED: {e}")
+                    store_failed = True
+                    break
                 if tail:
                     for m in tail:
                         for ev in _msg_to_events(task_id, m):
@@ -265,14 +309,26 @@ async def stream_task_events(user: Dict[str, Any], task_id: str,
                         last_seq_sent = max(last_seq_sent, int(m.get("seq") or 0))
                 finished = True
                 break
+            if time.monotonic() - idle_since > cfg.idle_close_minutes * 60:
+                if not idle_logged:
+                    log.info(f"obs task events: {task_id} idle {cfg.idle_close_minutes}min "
+                              f"but task still running (status={status or 'unknown'}), "
+                              f"keep waiting")
+                    idle_logged = True
         if not finished:
             await asyncio.sleep(cfg.poll_seconds)
 
-    status = ""
-    try:
-        row = _task_row(task_id)
-        status = str((row or {}).get("status") or "")
-    except Exception as _fe:  # noqa: BLE001 - 收尾状态读取尽力而为（留痕）
-        log.debug(f"obs task events: final status read failed task={task_id}: {_fe}")
-    yield encoder.encode(RunFinishedEvent(threadId=task_id, runId=run_id,
-                                          timestamp=_now_ms()))
+    if not store_failed:
+        status = ""
+        try:
+            row = _task_row(task_id)
+            status = str((row or {}).get("status") or "")
+        except TaskEventsStoreUnavailable as e:
+            log.warning(f"obs task events: {task_id} final status unavailable, "
+                        f"skipping RUN_FINISHED: {e}")
+            store_failed = True
+        except Exception as _fe:  # noqa: BLE001 - 收尾状态读取尽力而为（留痕）
+            log.debug(f"obs task events: final status read failed task={task_id}: {_fe}")
+        if not store_failed:
+            yield encoder.encode(RunFinishedEvent(threadId=task_id, runId=run_id,
+                                                  timestamp=_now_ms()))

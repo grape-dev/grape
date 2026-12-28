@@ -142,9 +142,17 @@ def validate_layout(user: Dict[str, Any], layout: Dict[str, Any]) -> Dict[str, A
     if len(title) > MAX_TITLE_LEN:
         raise LayoutValidationError(f"title too long (max {MAX_TITLE_LEN})")
 
-    grid = layout.get("grid") or {}
-    if not isinstance(grid, dict) or int(grid.get("cols") or GRID_COLS) != GRID_COLS:
+    grid = layout.get("grid")
+    if grid is None:
+        grid = {}
+    if not isinstance(grid, dict):
         raise LayoutValidationError(f"grid.cols must be {GRID_COLS}")
+    if "cols" in grid:
+        raw_cols = grid.get("cols")
+        if isinstance(raw_cols, bool) or not isinstance(raw_cols, int):
+            raise LayoutValidationError(f"grid.cols must be {GRID_COLS}")
+        if raw_cols != GRID_COLS:
+            raise LayoutValidationError(f"grid.cols must be {GRID_COLS}")
 
     components = layout.get("components")
     if not isinstance(components, list) or not components:
@@ -337,6 +345,29 @@ def _repo_key_or_sentinel(repo_key: str) -> str:
     return (repo_key or "").strip()
 
 
+def _filter_repo_key(repo_key: str) -> str:
+    raw = _repo_key_or_sentinel(repo_key)
+    if not raw:
+        return ""
+    from src.kernel.repo_key import to_repo_key
+    try:
+        return to_repo_key(raw).lower()
+    except Exception:
+        return raw.lower()
+
+
+def _validate_name(raw: Any, fallback: str = "") -> str:
+    if raw is None:
+        name = str(fallback or "").strip()
+    else:
+        name = str(raw).strip()
+    if not name:
+        raise LayoutValidationError("name is required")
+    if len(name) > MAX_TITLE_LEN:
+        raise LayoutValidationError(f"name too long (max {MAX_TITLE_LEN})")
+    return name
+
+
 def _visible_repo_sql_keys(user: Dict[str, Any]) -> set:
     from src.kernel.repo_key import from_repo_key, repo_key_candidates, to_repo_key
     out = set()
@@ -387,11 +418,12 @@ def list_dashboards(user: Dict[str, Any], repo_key: str = "") -> List[Dict[str, 
         unique_rows.append(r)
     rows = unique_rows
     out = []
+    want_repo = _filter_repo_key(repo_key) if repo_key else ""
     for r in rows or []:
         d = _row_to_dict(r)
         if not d:
             continue
-        if repo_key and d["repo_key"] != _repo_key_or_sentinel(repo_key):
+        if want_repo and _filter_repo_key(d["repo_key"]) != want_repo:
             continue
         out.append(d)
     out.sort(key=lambda d: (not d["is_default"], d["repo_key"], d["name"]))
@@ -426,11 +458,7 @@ def _audit(event: str, user: Dict[str, Any], detail: Dict[str, Any]) -> None:
 def create_dashboard(user: Dict[str, Any], name: str, repo_key: str,
                      layout: Dict[str, Any]) -> Dict[str, Any]:
     uid = str(user.get("id") or "")
-    name = str(name or "").strip()
-    if not name:
-        raise LayoutValidationError("name is required")
-    if len(name) > MAX_TITLE_LEN:
-        raise LayoutValidationError(f"name too long (max {MAX_TITLE_LEN})")
+    name = _validate_name(name)
     rk = _repo_key_or_sentinel(repo_key)
     if rk and not visible_repo_of(user, rk):
         raise LayoutValidationError(f"repo not visible: {rk}")
@@ -466,8 +494,8 @@ def update_dashboard(user: Dict[str, Any], dashboard_id: str, name: Optional[str
     existing = get_dashboard(user, dashboard_id)
     if not _can_write(user, existing):
         raise LayoutForbidden(dashboard_id)   # 403：可见但非创建者且非仓库管理员
+    new_name = _validate_name(name, existing["name"])
     norm = validate_layout(user, layout)
-    new_name = str(name or existing["name"]).strip()
     now = _now_iso()
     with db_lock:
         c = db.cursor()
