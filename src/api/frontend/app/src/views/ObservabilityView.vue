@@ -920,6 +920,12 @@
                   >
                 </span>
               </div>
+              <div v-if="taskIssueTokensError" class="error">
+                {{ taskIssueTokensError }}
+                <button class="bt bt-s bt-o" @click="loadTaskIssueTokens">
+                  {{ t('refresh') }}
+                </button>
+              </div>
               <input
                 v-model="timelineSearch"
                 type="text"
@@ -2425,6 +2431,8 @@ let tokColAt = 0
 const taskTokRange = ref('24h')
 const taskIssueTokens = ref([])
 const taskIssueStagesAll = ref([])
+const taskIssueTokensError = ref('')
+let taskIssueTokensSeq = 0
 // 任务列表
 const timelineLoading = ref(false)
 const timelineError = ref('')
@@ -3874,12 +3882,21 @@ function loadTaskIssueTokens() {
     (full ? 'repo=' + encodeURIComponent(full) + '&' : '') +
     'range=' +
     encodeURIComponent(taskTokRange.value)
+  const seq = ++taskIssueTokensSeq
+  taskIssueTokensError.value = ''
   API()
     .get('/obs/tokens/stages?' + qs)
     .then(function (d) {
+      if (seq !== taskIssueTokensSeq) return
       setTaskIssueTokens(d)
     })
-    .catch(function () {})
+    .catch(function (e) {
+      if (seq !== taskIssueTokensSeq) return
+      taskIssueTokens.value = []
+      taskIssueStagesAll.value = []
+      taskIssueTokensError.value = t('load_failed', { msg: (e && e.message) || e })
+      console.error('[obs_tokens] load failed:', (e && e.message) || e)
+    })
 }
 function switchTaskTokRange(r) {
   taskTokRange.value = r
@@ -6581,26 +6598,6 @@ onBeforeUnmount(function () {
 .obv-tokcard {
   padding: 10px 14px;
   margin-bottom: 12px;
-}
-.obv-itwrap {
-  padding: 10px 14px;
-  margin-top: 8px;
-  overflow-x: auto;
-}
-.obv-itrow {
-  cursor: pointer;
-}
-.obv-it-title {
-  margin-left: 6px;
-  color: var(--t3);
-  font-size: 11px;
-}
-.obv-itdetail td {
-  padding: 8px 10px;
-  background: rgba(127, 127, 127, 0.04);
-}
-.obv-itopen {
-  margin-top: 8px;
 }
 .obv-tokhead {
   display: flex;
