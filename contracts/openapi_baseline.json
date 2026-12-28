@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "sync dev 3dc38356ae into dev-ch (resolve ratchet/openapi conflicts)",
+  "change_reason": "sync dev tip 0300cc55fc with user-defined observability dashboards and voice feedback (#8142) contract; absorb origin/dev 3dc38356ae into dev-ch (resolve ratchet/openapi conflicts)",
   "source_commit": "3dc38356ae"
 }
