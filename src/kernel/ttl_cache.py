@@ -3,7 +3,55 @@ from __future__ import annotations
 import copy
 import threading
 import time
+from collections import OrderedDict
 from typing import Any, Callable, Hashable
+
+
+class BoundedTTLCache:
+
+    __slots__ = ("_max_entries", "_ttl", "_clock", "_store", "_lock")
+
+    def __init__(self, max_entries: int, ttl: float,
+                 clock: Callable[[], float] = time.time) -> None:
+        self._max_entries = max(1, int(max_entries))
+        self._ttl = max(0.0, float(ttl))
+        self._clock = clock
+        self._store: OrderedDict[Hashable, tuple[float, Any]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, key: Hashable) -> Any | None:
+        now = self._clock()
+        with self._lock:
+            entry = self._store.get(key)
+            if entry is None:
+                return None
+            expires_at, value = entry
+            if now >= expires_at:
+                self._store.pop(key, None)
+                return None
+            self._store.move_to_end(key)
+            return value
+
+    def set(self, key: Hashable, value: Any) -> None:
+        expires_at = self._clock() + self._ttl
+        with self._lock:
+            self._store[key] = (expires_at, value)
+            self._store.move_to_end(key)
+            while len(self._store) > self._max_entries:
+                self._store.popitem(last=False)
+
+    def pop(self, key: Hashable, default: Any = None) -> Any:
+        with self._lock:
+            entry = self._store.pop(key, None)
+        return default if entry is None else entry[1]
+
+    def clear(self) -> None:
+        with self._lock:
+            self._store.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._store)
 
 
 class TTLCache:
