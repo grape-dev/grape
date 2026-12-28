@@ -150,7 +150,7 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
    浅色/深色的取值差异收在每个面板自己的 --rp-* 变量里，其余规则只引用变量。 */
 .sb-repopanel{--rp-max-h:460px;--rp-min-w:280px;--rp-edge:8px;--rp-gap:8px;
   --rp-fg:#1d1d1f;--rp-line:#e7e7e7;--rp-sel:#f0f5ff;--rp-hover:#f5f5f7;--rp-muted:#86868b;
-  --rp-blue:#0071e3;--rp-pin:#f0b429;
+  --rp-blue:#0071e3;--rp-pin:#8145b5;--rp-pin-idle:#8b929e;
   position:fixed;z-index:10001;display:flex;flex-direction:column;max-height:var(--rp-max-h);
   box-sizing:border-box;padding:16px 12px 12px;border:1px solid var(--rp-line);border-radius:14px;background:var(--c);
   color:var(--rp-fg);box-shadow:0 1px 2px rgba(0,0,0,.04),0 8px 24px -12px rgba(0,0,0,.18);overflow:hidden}
@@ -208,12 +208,12 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
   stroke-linecap:round;stroke-linejoin:round}
 .sb-repoopt-empty{padding:12px 6px;font-size:12px;color:var(--rp-muted)}
 .sb-repoopt-pin{flex-shrink:0;width:24px;height:24px;display:inline-flex;align-items:center;justify-content:center;
-  border:none;border-radius:6px;background:transparent;color:#c7c7cc;line-height:1;cursor:pointer}
+  border:none;border-radius:6px;background:transparent;color:var(--rp-pin-idle);line-height:1;cursor:pointer}
 .sb-repoopt-pin svg{width:16px;height:16px;display:block;fill:none;stroke:currentColor;
   stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
-.sb-repoopt-pin:hover{background:rgba(0,0,0,.06);color:var(--rp-pin)}
+.sb-repoopt-pin:hover{background:rgba(0,0,0,.06);color:var(--rp-fg)}
 .sb-repoopt-pin.on{color:var(--rp-pin)}
-.sb-repoopt-pin.on svg{width:18px;height:18px;fill:currentColor;stroke:none}
+.sb-repoopt-pin.on svg{fill:currentColor;stroke:none}
 [data-theme-mode="dark"] .sb-repoopt-open:hover,
 [data-theme-mode="dark"] .sb-repoopt-pin:hover,
 [data-theme-mode="dark"] .sb-repofoot-item:hover{background:var(--b)}
