@@ -1344,6 +1344,97 @@
         "x-token-scope": "dual"
       }
     },
+    "/api/repos/{owner}/{repo}/vcs-role/refresh": {
+      "post": {
+        "tags": [
+          "repos"
+        ],
+        "summary": "Refresh VCS role binding for a repository",
+        "description": "Probes the provider with the target user's credential, persists the snapshot and converges the repo-level authz binding. Refreshing the caller is always allowed; refreshing another user requires organization or platform admin.",
+        "operationId": "repos_vcs_role_refresh",
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Owner"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Repo"
+            }
+          },
+          {
+            "name": "provider",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "平台；空则按 managed_repos 解析",
+              "default": "",
+              "title": "Provider"
+            },
+            "description": "平台；空则按 managed_repos 解析"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/VcsRoleRefreshBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_or_admin"
+      }
+    },
     "/api/repos/{owner}/{repo}/host-failure": {
       "get": {
         "tags": [
@@ -30365,12 +30456,12 @@
             }
           },
           {
-            "name": "role",
+            "name": "view",
             "in": "query",
             "required": true,
             "schema": {
               "type": "string",
-              "title": "Role"
+              "title": "View"
             }
           },
           {
@@ -30450,6 +30541,7 @@
           "context"
         ],
         "summary": "Search readable context artifacts",
+        "description": "Returns readable active artifacts at the version, ordered by unit_key and view. Omit q to list every readable artifact (bounded by limit and max_search_limit). q matches a unit_key prefix first, then ranked content terms; q=<unit_key> returns all views of that unit.",
         "operationId": "context_search",
         "parameters": [
           {
@@ -30559,6 +30651,7 @@
           "context"
         ],
         "summary": "Assemble bounded readable context artifacts",
+        "description": "Returns up to budget readable active artifacts in search order; no ranking and no synthesis.",
         "operationId": "context_assemble",
         "parameters": [
           {
@@ -30787,12 +30880,12 @@
             }
           },
           {
-            "name": "role",
+            "name": "view",
             "in": "query",
             "required": true,
             "schema": {
               "type": "string",
-              "title": "Role"
+              "title": "View"
             }
           },
           {
@@ -30893,12 +30986,12 @@
             }
           },
           {
-            "name": "role",
+            "name": "view",
             "in": "query",
             "required": true,
             "schema": {
               "type": "string",
-              "title": "Role"
+              "title": "View"
             }
           },
           {
@@ -34415,6 +34508,110 @@
           }
         ],
         "x-token-scope": "user_only"
+      }
+    },
+    "/api/orgs/{org_id}/personal-owner": {
+      "get": {
+        "tags": [
+          "orgs"
+        ],
+        "summary": "Get personal space owner status",
+        "operationId": "orgs_personal_owner_get",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Org Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_or_admin"
+      }
+    },
+    "/api/orgs/{org_id}/personal-owner/restore": {
+      "post": {
+        "tags": [
+          "orgs"
+        ],
+        "summary": "Restore personal space owner",
+        "operationId": "orgs_personal_owner_restore",
+        "parameters": [
+          {
+            "name": "org_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Org Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "apiKey": []
+          },
+          {
+            "privateKey": []
+          },
+          {
+            "accessToken": []
+          }
+        ],
+        "x-token-scope": "user_or_admin"
       }
     },
     "/api/orgs/{org_id}/provision": {
@@ -52324,6 +52521,17 @@
         ],
         "title": "VcsPlatformCardBody"
       },
+      "VcsRoleRefreshBody": {
+        "properties": {
+          "user_id": {
+            "type": "string",
+            "title": "User Id",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "title": "VcsRoleRefreshBody"
+      },
       "VerifyTokenBody": {
         "properties": {
           "provider": {
@@ -53523,6 +53731,8 @@
       "/api/obs/sandbox-setup",
       "/api/obs/tasks/{task_id}/events",
       "/api/orgs/{org_id}/dispatches/{dispatch_id}/context/files",
+      "/api/orgs/{org_id}/personal-owner",
+      "/api/orgs/{org_id}/personal-owner/restore",
       "/api/orgs/{org_id}/provision/upgrade",
       "/api/orgs/{org_id}/transfer-owner",
       "/api/plugin-market/convert",
@@ -53536,6 +53746,7 @@
       "/api/repos/{owner}/{repo}/issue-closed-autoclose",
       "/api/repos/{owner}/{repo}/sre-merge-exempt",
       "/api/repos/{owner}/{repo}/vcs-role",
+      "/api/repos/{owner}/{repo}/vcs-role/refresh",
       "/api/runtime/admin/machine-health/{runtime_id}/recalc",
       "/api/runtime/credentials/{cid}/worker-instances",
       "/api/runtime/pr-review-anchor",
@@ -53786,7 +53997,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 555,
+  "x-endpoint-count": 558,
   "x-groups": [
     "a2a",
     "agents",
@@ -53833,8 +54044,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "229ef1b815",
-  "x-generated-at": "2026-12-28T02:02:12.617637+00:00",
-  "change_reason": "add user-defined observability dashboards and task event stream (async generate job)",
-  "updated_at": "2026-12-28T02:02:53.513007+00:00"
+  "x-source-commit": "a2364ac097",
+  "x-generated-at": "2026-12-28T02:46:59.712764+00:00",
+  "change_reason": "sync origin/dev 77d25e0f51 with user-defined observability dashboards async generate job and dev orgs/repos visibility endpoints",
+  "updated_at": "2026-12-28T02:47:39.425261+00:00"
 }

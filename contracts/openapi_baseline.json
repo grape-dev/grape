@@ -1,7 +1,7 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 555,
-  "min_endpoint_count": 499,
+  "endpoint_count": 558,
+  "min_endpoint_count": 502,
   "groups": [
     "a2a",
     "agents",
@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "add user-defined observability dashboards and task event stream (async generate job)",
-  "source_commit": "229ef1b815"
+  "change_reason": "sync origin/dev 77d25e0f51 with user-defined observability dashboards async generate job and dev orgs/repos visibility endpoints",
+  "source_commit": "a2364ac097"
 }
