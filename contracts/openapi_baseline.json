@@ -1,6 +1,6 @@
 {
   "contract_version": "2.3.1rc1",
-  "endpoint_count": 561,
+  "endpoint_count": 560,
   "min_endpoint_count": 504,
   "groups": [
     "a2a",
@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "Issue #8312: lock identity caches and audit repair success",
-  "source_commit": "de2eee120f"
+  "change_reason": "Remove unused agent-identity management HTTP endpoints",
+  "source_commit": "6ab4fea50f"
 }

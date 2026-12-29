@@ -1756,88 +1756,6 @@
         "x-token-scope": "user_only"
       }
     },
-    "/api/repos/agent-identity/blocked": {
-      "get": {
-        "tags": [
-          "repos"
-        ],
-        "summary": "List blocked agent identities",
-        "description": "Management visibility for path B upgrade blocked repos.",
-        "operationId": "repos_blocked_identities",
-        "parameters": [
-          {
-            "name": "provider",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "string",
-              "default": "",
-              "title": "Provider"
-            }
-          },
-          {
-            "name": "offset",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "minimum": 0,
-              "default": 0,
-              "title": "Offset"
-            }
-          },
-          {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "integer",
-                  "minimum": 1
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Limit"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "apiKey": []
-          },
-          {
-            "privateKey": []
-          },
-          {
-            "accessToken": []
-          }
-        ],
-        "x-token-scope": "dual"
-      }
-    },
     "/api/repos/managed": {
       "get": {
         "tags": [
@@ -53890,7 +53808,6 @@
       "/api/plugin-market/convert",
       "/api/plugins/install-requests",
       "/api/plugins/{name}/status",
-      "/api/repos/agent-identity/blocked",
       "/api/repos/favorite",
       "/api/repos/{owner}/{repo_name}/host-request",
       "/api/repos/{owner}/{repo_name}/host-user",
@@ -54152,7 +54069,7 @@
     ],
     "breaking_version": "2.3.1rc1"
   },
-  "x-endpoint-count": 561,
+  "x-endpoint-count": 560,
   "x-groups": [
     "a2a",
     "agents",
@@ -54199,6 +54116,6 @@
     "track",
     "version"
   ],
-  "x-source-commit": "de2eee120f",
-  "x-generated-at": "2026-12-29T06:52:16.712582+00:00"
+  "x-source-commit": "6ab4fea50f",
+  "x-generated-at": "2026-12-29T07:04:44.133013+00:00"
 }
