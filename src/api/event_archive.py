@@ -1,16 +1,13 @@
-import json, os, threading, tempfile, re
+import json, os, tempfile, re
 from datetime import datetime, timezone
 from src.kernel.config import WORKSPACE_DIR, log
+from src.kernel.keyed_lock import KeyedLockRegistry
 
-_repo_locks: dict[str, threading.Lock] = {}
-_lock_guard = threading.Lock()
+_repo_locks = KeyedLockRegistry()
 
 
-def _lock_for(repo_key: str) -> threading.Lock:
-    with _lock_guard:
-        if repo_key not in _repo_locks:
-            _repo_locks[repo_key] = threading.Lock()
-        return _repo_locks[repo_key]
+def _lock_for(repo_key: str):
+    return _repo_locks.handle(repo_key)
 
 
 def _now() -> str:

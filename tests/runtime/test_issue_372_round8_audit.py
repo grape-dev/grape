@@ -11,17 +11,17 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 class TestT21DetectWebhookFromHost:
 
-    def test_t21_01_no_trusted_hosts_ignores_forwarded_host(self):
+    def test_t21_01_no_trusted_hosts_ignores_host_and_forwarded_host(self):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("TRUSTED_HOSTS", None)
             from src.domains.mgmt.user.db import detect_webhook_from_host
-            result = detect_webhook_from_host(
+            assert detect_webhook_from_host(
                 host="1.2.3.4:3000",
                 forwarded_host="evil.com",
                 forwarded_proto="http",
-            )
-            assert "evil.com" not in result
-            assert "1.2.3.4" in result
+            ) == ""
+            assert detect_webhook_from_host("1.2.3.4:3000") == ""
+            assert detect_webhook_from_host("evil.com") == ""
 
     def test_t21_02_trusted_hosts_set_accepts_forwarded_host(self):
         with patch.dict(os.environ, {"TRUSTED_HOSTS": "example.com"}, clear=False):

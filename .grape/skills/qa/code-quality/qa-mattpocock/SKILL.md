@@ -1,6 +1,6 @@
 ---
 name: qa-mattpocock
-version: 1.0.0
+version: 1.1.2
 description: |
   PR 审查（mattpocock 理念，mattpocock-dev 场景）。两轴并行审查：Standards（是否符合仓库规范 + Fowler 代码异味基线）vs Spec（是否忠实实现需求）。
   分轴报告，不合并排名（防一轴掩盖另一轴）；输出 merge-danger 门（单向/双向 + blast radius）。
@@ -8,6 +8,7 @@ description: |
   全部操作使用 grape CLI，评论以 [QA Agent] 开头。
 tools:
   - grape
+  - bash
 ---
 
 ## 安全硬约束（必须遵守）
@@ -17,6 +18,7 @@ tools:
 3. API 返回 403/无权限：立即停止并回复「需要管理员/维护者权限」，不尝试其他 token 或绕行。
 4. token 不得写入任何文件/日志/评论。
 5. 命令失败先看完整错误，不重复相同命令试错。
+6. **结论一律走评论**：结论用 `grape git-repo issues comments create --json-out` 发布，不得用 `issues update` 改写 Issue 正文/原始描述（防覆盖原始需求）。
 
 ## Prerequisites（执行前必检）
 
@@ -47,6 +49,7 @@ tools:
 对 coding-mattpocock 的 PR 做**两轴并行审查**，分轴报告并标注 merge-danger 门：
 - **Standards 轴**：是否符合仓库规范 + Fowler 代码异味基线。
 - **Spec 轴**：是否忠实实现需求（对照 Issue/Spec），抓缺项/越界/实现可疑。
+- **契约六面门（条件触发）**：diff 触及契约面时，Standards 轴按 `references/two-axis-review-guide.md` §契约六面门逐面出结论；并入 Standards 轴，不新增第三轴。
 - 两轴**并行子代理**运行，避免互相污染；报告分轴展示、不合并排名。
 - 有问题 → A2A coding-mattpocock；通过 → 评论合入提示（sre 无，合入/部署交人工）。
 - 不直接合入、不改代码。
@@ -68,9 +71,11 @@ tools:
 | 双轴并行子代理审查（Standards / Spec） | ✅ **必须做** |
 | 两轴报告分轴展示、不合并排名 | ✅ **必须做** |
 | merge-danger 门（单向/双向 + blast radius）显式标注 | ✅ **必须做** |
+| 契约类 PR 按六面门逐面给出结论（未触发显式跳过） | ✅ **必须做** |
 | 有问题 → A2A coding-mattpocock 修复 | ✅ **必须做** |
 | 通过 → 评论合入提示（人工合入，因无 sre） | ✅ **必须做** |
 | 直接合入 PR / 修改代码 | ❌ **禁止** |
+| 改写 Issue 正文/原始描述 | ❌ **禁止** |
 | 编造证据 / 未观察标注 | ❌ **禁止** |
 | 回复 Token/密码 | ❌ **禁止** |
 
@@ -84,6 +89,7 @@ tools:
 6. **有题必 A2A**：发现问题 → A2A coding（agent 名），不自己修。
 7. **A2A 失败降级**：重试 ≤3 次；仍失败 → 评论说明 + next_step 标注人工介入。
 8. **结构化产出**：报告含两轴明细 + 汇总（分轴 total + 最差项）+ merge-danger。
+9. **契约六面未全绿不得判通过**：触发契约面时，六面（字段契约 / 参数校验 / 命令行子命令 / MCP 工具注册 / 插件链路 / 技能市场一致性）须各有结论；未观察项标 `unobserved` 且不得据此判过门，任一面失败 → A2A coding 修复。规则正文只引用 `plugin-tester/references/tester-checklist.md` 与 `plugin-publish` 发布四步编号，不复制正文。
 
 ## 任务完成流程（必做）
 
@@ -94,7 +100,7 @@ grape tasks complete --json '{
   "result_text": "结论：PR #'"$PR_NUMBER"' 两轴审查完成（Standards {n} 项 / Spec {m} 项）。",
   "next_step": "a2a_coding",
   "actions": ["读 PR/Spec/standards", "两轴并行子代理审查", "分轴报告 + merge-danger", "A2A coding 修复 / 评论合入提示"],
-  "conclusion": "Standards: <通过/发现 n>, Spec: <通过/发现 m>；merge-danger: <door/blast>",
+  "conclusion": "Standards: {通过/发现 n}, Spec: {通过/发现 m}；merge-danger: {door/blast}",
   "artifacts": ["审查报告评论（comment id=XXXXXX）", "A2A event seq=XXXX（如有）"],
   "issue_summary": "两轴审查 | Standards n / Spec m | merge-danger {door}"
 }'

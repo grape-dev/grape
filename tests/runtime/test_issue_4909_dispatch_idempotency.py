@@ -108,7 +108,7 @@ class TestIssueClosedGate(A2AGuardTestBase):
         assert closed is False and state == "open"
 
     def test_closed_issue_dispatch_rejected(self, monkeypatch):
-        import src.api.a2a_dispatch_idempotency as idi
+        import src.domains.runtime.a2a_dispatch_idempotency as idi
         monkeypatch.setattr(idi, "check_issue_closed",
                             lambda rk, n: (True, "closed", "vcs"))
         client = self._setup()

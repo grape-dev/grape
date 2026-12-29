@@ -91,6 +91,9 @@ FROM python:${PYTHON_VERSION}-slim-bookworm AS runtime
 
 ARG GRAPE_PROCESS=mgmt
 ARG GRAPE_REVISION=dev
+ARG JQ_VERSION=1.7.1
+ARG JQ_SHA256_AMD64=5942c9b0934e510ee61eb3e30273f1b3fe2590df93933a93d7c58b81d19c8ff5
+ARG JQ_SHA256_ARM64=4dd2d8a0661df0b22f1bb9a1f9830f06b6f3b8f7d91211a1ef5d7c4f06a8b4a5
 
 # 运行时系统包：
 #   git        worker 建 worktree、提交、推送；mgmt 的仓库托管
@@ -105,13 +108,30 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # 非 root 运行。固定 UID/GID：容器与宿主共享卷时属主必须对得上。
 RUN groupadd --gid 10001 grape \
-    && useradd --uid 10001 --gid grape --create-home --shell /usr/sbin/nologin grape
+    && useradd --uid 10001 --gid grape --create-home --shell /usr/sbin/nologin grape \
+    && rm -f /home/grape/.local/bin/jq /root/.local/bin/jq
+
+RUN set -eux; \
+    _arch="$(dpkg --print-architecture)"; \
+    case "$_arch" in \
+      amd64) _sha="${JQ_SHA256_AMD64}" ;; \
+      arm64) _sha="${JQ_SHA256_ARM64}" ;; \
+      *) echo "unsupported architecture: $_arch" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://github.com/jqlang/jq/releases/download/jq-${JQ_VERSION}/jq-linux-${_arch}" -o /tmp/jq; \
+    echo "${_sha}  /tmp/jq" | sha256sum -c -; \
+    install -m 0755 /tmp/jq /usr/local/bin/jq; \
+    rm -f /tmp/jq; \
+    /usr/local/bin/jq --version
+
+COPY --chown=root:root src/domains/runtime/engine/jq_guard.py /tmp/jq_guard.py
+RUN python3 /tmp/jq_guard.py --contract && rm -f /tmp/jq_guard.py
 
 ENV TZ=Asia/Shanghai \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/app \
-    PATH=/opt/engines/bin:/home/grape/.local/bin:/usr/local/bin:/usr/bin:/bin \
+    PATH=/opt/bin:/opt/engines/bin:/usr/local/bin:/usr/bin:/bin \
     HOME=/home/grape \
     GRAPE_PROCESS_ROLE=${GRAPE_PROCESS} \
     GRAPE_REVISION=${GRAPE_REVISION} \
@@ -171,6 +191,34 @@ RUN mkdir -p /app/data/community_uploads /home/grape/.config/opencode \
     && chown grape:grape /home/grape \
     && chmod 0750 /home/grape \
     && chmod -R 0750 /app/data
+
+ARG GRADLE_VERSION=8.13
+ARG ANDROID_COMPILE_SDK=35
+ARG ANDROID_BUILD_TOOLS=35.0.0
+ARG GRADLE_DIST_URL=
+ARG ANDROID_CMDLINE_TOOLS_URL=
+ARG HTTP_TIMEOUT=120
+ARG HTTP_RETRY=3
+ARG INSTALL_ANDROID_TOOLCHAIN=true
+ENV GRADLE_USER_HOME=/opt/gradle-user-home \
+    ANDROID_HOME=/opt/android-sdk \
+    ANDROID_SDK_ROOT=/opt/android-sdk \
+    GRADLE_VERSION=${GRADLE_VERSION} \
+    ANDROID_COMPILE_SDK=${ANDROID_COMPILE_SDK} \
+    ANDROID_BUILD_TOOLS=${ANDROID_BUILD_TOOLS}
+
+RUN if [ "${GRAPE_PROCESS}" = "worker" ] && [ "${INSTALL_ANDROID_TOOLCHAIN}" = "true" ]; then \
+      apt-get update \
+      && apt-get install -y --no-install-recommends openjdk-17-jdk-headless unzip \
+      && rm -rf /var/lib/apt/lists/* \
+      && { GRADLE_DIST_URL="${GRADLE_DIST_URL}" \
+           ANDROID_CMDLINE_TOOLS_URL="${ANDROID_CMDLINE_TOOLS_URL}" \
+           HTTP_TIMEOUT="${HTTP_TIMEOUT}" HTTP_RETRY="${HTTP_RETRY}" \
+             bash /app/scripts/install-android-toolchain.sh --prefix /opt \
+           || echo "warning: android toolchain layer failed; runtime preflight will report env_missing"; } \
+      && if [ -d /opt/gradle-user-home ]; then chown -R grape:grape /opt/gradle-user-home; fi \
+      && if [ -d /opt/android-sdk ]; then chown -R grape:grape /opt/android-sdk; fi \
+    fi
 
 USER grape
 

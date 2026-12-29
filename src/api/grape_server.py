@@ -174,6 +174,9 @@ async def lifespan(app: FastAPI):
     from src.domains.mgmt.auth.credential_crypto import startup_audit
     startup_audit()
 
+    from src.domains.runtime.routes.chat_files import chat_file_enc_selfcheck
+    chat_file_enc_selfcheck()
+
     _gsb = getattr(app.state, "gsb", None)
     if _gsb is not None:
         try:
@@ -618,6 +621,23 @@ async def _pipeline_handoff_mgmt_proxy(request: Request):
 
 app.include_router(task_logs.router)
 
+from src.kernel.runtime_claim_hint import (
+    V1_CLAIM_ROUTES as _V1_CLAIM_ROUTES,
+    build_mgmt_runtime_claim_redirect as _build_runtime_claim_redirect,
+)
+
+
+def _runtime_claim_hint():
+    async def _hint(request: Request):
+        from fastapi.responses import JSONResponse
+        return JSONResponse(status_code=405,
+                            content=_build_runtime_claim_redirect(request.url.path))
+    return _hint
+
+
+for _claim_path in _V1_CLAIM_ROUTES:
+    app.add_api_route(_claim_path, _runtime_claim_hint(),
+                      methods=["POST"], include_in_schema=False)
 _RUNTIME_VIEW_OPS = {
     (str(m).upper(), r.path)
     for r in runtime_view_router.routes
@@ -648,9 +668,9 @@ from src.domains.insight.routes import observability
 
 app.include_router(observability.router)
 
-from src.domains.grape_context.routes import admin as grape_context_admin
+from src.domains.context import routes as context_routes
 
-app.include_router(grape_context_admin.router)
+app.include_router(context_routes.router)
 
 
 from src.api.openapi import custom_openapi
@@ -701,10 +721,6 @@ from src.api import authz_global
 authz_global.install(app)
 server_common.attach_frontend(app)
 
-from fastapi.middleware.cors import CORSMiddleware
-
-from src.domains.insight.observability import metrics_middleware, start_metrics_server, metrics_enabled
-
 from src.api.middleware import install_request_middleware
 
 from src.api.db_setup import init_database
@@ -723,20 +739,6 @@ def _check_and_sync_templates() -> bool:
 
 
 im_engine = None
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
-metrics_middleware(app)
-
-if metrics_enabled():
-    start_metrics_server()
 
 try:
     from src.domains.insight.observability.otel import instrument_fastapi
@@ -758,4 +760,5 @@ server_common.assert_route_registry_unique(app)
 if __name__ == "__main__":
     import uvicorn
     _port = int(os.environ.get("GRAPE_PORT", "38080"))
-    uvicorn.run("src.api.grape_server:app", host="0.0.0.0", port=_port, workers=1)
+    uvicorn.run("src.api.grape_server:app", host="0.0.0.0", port=_port, workers=1,
+                proxy_headers=False)

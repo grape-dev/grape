@@ -5,17 +5,37 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import socket
-import ssl
 import subprocess
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
 from src.domains.mgmt.plugin_market.schema import load_plugin_schema
+from src.kernel.endpoint_guard import PinnedHTTPSConnection, default_ssl_context
 
 CHECK_SCHEMA = "schema"
 SEVERITY_ERROR = "error"
 SEVERITY_WARNING = "warning"
+PLUGIN_VALIDATOR_UNAVAILABLE = "PLUGIN_VALIDATOR_UNAVAILABLE"
+
+
+class SchemaDependencyUnavailable(RuntimeError):
+
+    error_code = PLUGIN_VALIDATOR_UNAVAILABLE
+
+    def __init__(self, package: str, reason: str):
+        self.package = package
+        self.reason = reason
+        super().__init__(f"插件校验依赖缺失: {package}（{reason}）")
+
+    def as_detail(self) -> dict:
+        return {
+            "error_code": self.error_code,
+            "missing_package": self.package,
+            "message": f"插件校验依赖缺失，暂时无法完成校验：{self.package}",
+            "hint": f"在 mgmt 运行时环境安装 {self.package} 后重试",
+        }
 
 
 @dataclass
@@ -76,7 +96,10 @@ def _hint_for(message: str) -> str:
 def _raw_schema_errors(manifest: dict) -> list[ValidationError]:
     import re
 
-    from jsonschema import Draft202012Validator
+    try:
+        from jsonschema import Draft202012Validator
+    except ImportError as exc:
+        raise SchemaDependencyUnavailable("jsonschema", f"{type(exc).__name__}: {exc}") from exc
 
     schema = load_plugin_schema()
     validator = Draft202012Validator(schema)
@@ -386,6 +409,71 @@ PROBE_OK = "ok"
 PROBE_AUTH_REQUIRED = "auth_required"
 PROBE_INVALID = "invalid"
 
+# 服务端可执行命令白名单（受信配置）。manifest 的 permissions.exec 只能在其中收缩，
+# 不得扩张；未列入者探测前即拒绝，绝不进入子进程。缺省空 = 不探测任何命令（fail-closed），
+# 部署侧通过环境变量显式放开受信命令。
+SERVER_EXEC_WHITELIST_ENV = "PLUGIN_MARKET_PROBE_EXEC_WHITELIST"
+PROBE_ARGS_MAX_ITEMS_ENV = "PLUGIN_MARKET_PROBE_ARGS_MAX_ITEMS"
+PROBE_ARG_MAX_CHARS_ENV = "PLUGIN_MARKET_PROBE_ARG_MAX_CHARS"
+
+
+def server_exec_whitelist() -> frozenset[str]:
+    raw = os.environ.get(SERVER_EXEC_WHITELIST_ENV, "")
+    return frozenset(part.strip() for part in raw.split(",") if part.strip())
+
+
+def _probe_positive_int_env(name: str) -> int | None:
+    raw = str(os.environ.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} 必须为正整数") from exc
+    if value <= 0:
+        raise ValueError(f"{name} 必须为正整数")
+    return value
+
+
+# 探测 args 结构化白名单：仅受信字符集，无空白/引号/shell 元字符。
+# 解释器代码执行原语另判：argv 直连 exec 时这些 flag 会改变被执行的程序，
+# 长短名变体（--eval=…）与模块执行（-m）按前缀/精确名拒绝，'=' 载荷不得穿透。
+_PROBE_ARG_RE = re.compile(r"[A-Za-z0-9_.:/=@+,-]+")
+_PROBE_DENIED_ARG_TOKENS = frozenset({"-c", "-e", "-m"})
+_PROBE_DENIED_ARG_PREFIXES = ("--eval", "--exec", "--command", "--script", "--module",
+                              "-eval", "-exec", "-command", "-script")
+
+
+def _arg_is_code_exec(arg: str) -> bool:
+    """token 是否为解释器代码执行原语（精确短名或长名前缀，含 = 载荷变体）。"""
+    return (arg in _PROBE_DENIED_ARG_TOKENS
+            or any(arg.startswith(prefix) for prefix in _PROBE_DENIED_ARG_PREFIXES))
+
+
+def _probe_args_unsafe_reason(args) -> str | None:
+    """args 结构化核验；返回拒绝原因，合法返回 None。"""
+    if args is None:
+        return None
+    if not isinstance(args, list):
+        return "args 必须为字符串数组"
+    try:
+        max_items = _probe_positive_int_env(PROBE_ARGS_MAX_ITEMS_ENV)
+        max_chars = _probe_positive_int_env(PROBE_ARG_MAX_CHARS_ENV)
+    except ValueError as exc:
+        return f"args 上限配置非法: {exc}"
+    if max_items is not None and len(args) > max_items:
+        return "args 条目过多"
+    for arg in args:
+        if not isinstance(arg, str):
+            return "args 含非字符串条目"
+        if max_chars is not None and len(arg) > max_chars:
+            return f"args 条目过长（>{max_chars} 字符）"
+        if not _PROBE_ARG_RE.fullmatch(arg):
+            return f"args 含自由字符串/非法字符: {arg!r}"
+        if _arg_is_code_exec(arg):
+            return f"args 含代码执行原语: {arg!r}"
+    return None
+
 
 @dataclass
 class ProbeResult:
@@ -419,21 +507,120 @@ def _addr_is_private(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> boo
     return any(addr in net for net in _PRIVATE_NETS)
 
 
+# 探测子进程沙箱：bubblewrap 进程级隔离——清空继承环境（仅保留 PATH）、
+# 独立网络命名空间（无出站）、独立 PID 命名空间（不可见/不可信号宿主进程）、
+# 系统目录只读、/tmp 为随进程消亡的 tmpfs。
+# 不复用 bwrap 任务沙箱构造器：那个为长驻引擎构建（引擎安装前缀、DB 路径、
+# 持久 HOME、网络桥接），探测只需要一次 `--help` 的剥环境禁网最小沙箱；
+# cubesandbox 后端是依赖 provider 配置的云端 MicroVM，mgmt 同步路由不可用。
+# 沙箱不可用或启动失败即拒绝探测，绝不回退为直接执行。
+_PROBE_BWRAP_CANDIDATES = (
+    "bwrap", "/usr/bin/bwrap", "/usr/local/bin/bwrap", "/opt/bubblewrap/bin/bwrap",
+)
+_PROBE_SANDBOX_RO_BINDS = ("/bin", "/usr", "/lib", "/lib64")
+
+
+def _find_probe_sandbox() -> str | None:
+    for candidate in _PROBE_BWRAP_CANDIDATES:
+        if os.path.basename(candidate) == candidate:
+            found = shutil.which(candidate)
+        else:
+            found = candidate if os.path.isfile(candidate) and os.access(candidate, os.X_OK) else None
+        if found:
+            return found
+    return None
+
+
+def _under(path: str, roots: tuple[str, ...]) -> bool:
+    return any(path == root or path.startswith(root + os.sep) for root in roots)
+
+
+def _probe_sandbox_argv(argv: list[str], cwd: str | None) -> list[str] | None:
+    """构造沙箱 argv；沙箱不可用时返回 None（调用方 fail-closed）。"""
+    sandbox = _find_probe_sandbox()
+    if not sandbox or not argv:
+        return None
+    opts = [sandbox, "--die-with-parent", "--unshare-user", "--unshare-uts",
+            "--unshare-pid", "--unshare-net",
+            "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+    for root in _PROBE_SANDBOX_RO_BINDS:
+        if os.path.isdir(root):
+            opts += ["--ro-bind", root, root]
+    # 命令解析到系统目录之外的安装前缀时，单独只读挂载其目录（随包挂载根不被遮蔽）
+    exe_dir = os.path.dirname(argv[0])
+    if exe_dir and not _under(exe_dir, _PROBE_SANDBOX_RO_BINDS):
+        opts += ["--ro-bind", exe_dir, exe_dir]
+    if cwd and os.path.isdir(cwd):
+        opts += ["--ro-bind", cwd, cwd, "--chdir", cwd]
+    else:
+        opts += ["--chdir", "/tmp"]
+    opts += ["--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin", "--"]
+    return opts + list(argv)
+
+
+def _sandbox_launch_failed(returncode: int, stderr: str | None) -> bool:
+    """bwrap 自身启动失败（区别于被探测命令的退出码）——stderr 以 bwrap: 开头。"""
+    return returncode != 0 and (stderr or "").lstrip().startswith("bwrap:")
+
+
+def _probe_sandbox_unavailable_result() -> ProbeResult:
+    return ProbeResult(
+        PROBE_INVALID, reason="探测沙箱不可用，已拒绝执行（不回退直接执行）",
+        hint="在服务端部署 bubblewrap 沙箱后重试探测")
+
+
+def _probe_sandbox_launch_failed_result() -> ProbeResult:
+    return ProbeResult(
+        PROBE_INVALID, reason="探测沙箱启动失败，已拒绝执行（不回退直接执行）",
+        hint="检查 bubblewrap 沙箱安装与权限")
+
+
+def _probe_spawn_error_result(exc: OSError) -> ProbeResult:
+    if isinstance(exc, FileNotFoundError):
+        return _probe_sandbox_unavailable_result()
+    return ProbeResult(
+        PROBE_INVALID, reason=f"探测沙箱执行失败: {exc}",
+        hint="确认沙箱对服务端运行用户可用；沙箱不可用时探测 fail-closed")
+
+
+def _prepare_probe_argv(command: str, args: list | None, cwd: str | None, *,
+                        missing_hint: str,
+                        extra_args: tuple[str, ...] = ()) -> tuple[list[str] | None, ProbeResult | None]:
+    exe = shutil.which(command)
+    if not exe:
+        return None, ProbeResult(
+            PROBE_INVALID, reason=f"命令不存在: {command}", hint=missing_hint)
+    sandbox_argv = _probe_sandbox_argv([exe, *(args or []), *extra_args], cwd)
+    if sandbox_argv is None:
+        return None, _probe_sandbox_unavailable_result()
+    return sandbox_argv, None
+
+
 def probe_cli(command: str, args: list | None = None, cwd: str | None = None,
               timeout: float = 10.0) -> ProbeResult:
-    argv = [command, *(args or []), "--help"]
+    """cli 方法名探测：`command --help`，在剥离环境/禁网的沙箱内执行。
+
+    命令能在超时内响应 --help → ok；进程能启动但超时无响应/不存在/不可执行 → invalid
+    （挂死进程不能证明命令有效，与 http 探测白名单式严格判定一致）。
+    沙箱不可用即 invalid，不降级为直接执行。
+    """
+    sandbox_argv, unavailable = _prepare_probe_argv(
+        command, args, cwd,
+        missing_hint="确认 CLI 已安装或已在 PATH 中（免凭据探测以 --help 方法名探测）",
+        extra_args=("--help",))
+    if unavailable is not None:
+        return unavailable
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, cwd=cwd)
-    except FileNotFoundError:
-        return ProbeResult(PROBE_INVALID, reason=f"命令不存在: {command}",
-                           hint="确认 CLI 已安装或已在 PATH 中（免凭据探测以 --help 方法名探测）")
+        proc = subprocess.run(sandbox_argv, capture_output=True, text=True,
+                              timeout=timeout, env={})
     except subprocess.TimeoutExpired:
         return ProbeResult(
             PROBE_INVALID, reason=f"--help 探测超时（{timeout}s 无响应）",
             hint="命令能启动但未在超时内响应 --help，不能证明命令有效；请检查命令是否挂起")
     except OSError as e:
-        return ProbeResult(PROBE_INVALID, reason=f"命令不可执行: {e}",
-                           hint="确认该命令对服务端运行用户可执行")
+        return _probe_spawn_error_result(e)
+    if _sandbox_launch_failed(proc.returncode, proc.stderr):
+        return _probe_sandbox_launch_failed_result()
     first = (proc.stdout or proc.stderr or "").strip().splitlines()
     return ProbeResult(PROBE_OK, evidence=f"exit={proc.returncode} {first[0][:120] if first else ''}")
 
@@ -448,17 +635,24 @@ def _looks_like_jsonrpc(text: str) -> bool:
 
 def probe_mcp_stdio(command: str, args: list | None = None, cwd: str | None = None,
                     timeout: float = 10.0) -> ProbeResult:
+    """mcp-stdio 方法名探测：stdin 发送 `tools/list` JSON-RPC。
+
+    有 JSON-RPC 响应 → ok；启动失败/异常退出无响应/超时无响应 → invalid
+    （常驻但未响应 tools/list 不能证明命令可用，与 exit=0 无响应同口径）。
+    与 cli 探测同口径在剥离环境/禁网的沙箱内执行，沙箱不可用即 fail-closed。
+    """
+    sandbox_argv, unavailable = _prepare_probe_argv(
+        command, args, cwd,
+        missing_hint="确认 MCP server 命令已安装或已在 PATH 中")
+    if unavailable is not None:
+        return unavailable
     req = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
     try:
-        proc = subprocess.Popen([command, *(args or [])], stdin=subprocess.PIPE,
+        proc = subprocess.Popen(sandbox_argv, stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, cwd=cwd)
-    except FileNotFoundError:
-        return ProbeResult(PROBE_INVALID, reason=f"命令不存在: {command}",
-                           hint="确认 MCP server 命令已安装或已在 PATH 中")
+                                text=True, env={})
     except OSError as e:
-        return ProbeResult(PROBE_INVALID, reason=f"命令不可执行: {e}",
-                           hint="确认该命令对服务端运行用户可执行")
+        return _probe_spawn_error_result(e)
     try:
         out, err = proc.communicate(req + "\n", timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -467,27 +661,14 @@ def probe_mcp_stdio(command: str, args: list | None = None, cwd: str | None = No
         return ProbeResult(
             PROBE_INVALID, reason=f"tools/list 探测超时（{timeout}s 无 JSON-RPC 响应）",
             hint="确认 MCP server 能在超时内响应 tools/list（挂起/无响应视为命令无效）")
+    if _sandbox_launch_failed(proc.returncode, err):
+        return _probe_sandbox_launch_failed_result()
     if _looks_like_jsonrpc(out):
         return ProbeResult(PROBE_OK, evidence="tools/list JSON-RPC 响应")
     tail = (err or out or "").strip().replace("\n", " ")[:200]
     return ProbeResult(
         PROBE_INVALID, reason=f"无 JSON-RPC 响应: exit={proc.returncode} {tail}",
         hint="确认 MCP server 能启动并响应 tools/list（连接失败/无响应/非 JSON-RPC 输出视为命令无效）")
-
-
-class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-
-    def __init__(self, pinned_ip: str, hostname: str, **kwargs):
-        super().__init__(pinned_ip, **kwargs)
-        self._pinned_ip = pinned_ip
-        self._pinned_hostname = hostname
-
-    def connect(self):
-        sock = socket.create_connection((self._pinned_ip, self.port), timeout=self.timeout)
-        self.sock = self._context.wrap_socket(sock, server_hostname=self._pinned_hostname)
-
-
-PinnedHTTPSConnection = _PinnedHTTPSConnection
 
 
 @dataclass
@@ -555,26 +736,16 @@ def _resolve_probe_target(url: str, allow_private: bool) -> RemoteTarget | Probe
         return ProbeResult(PROBE_INVALID, reason=e.error.reason, hint=e.error.hint)
 
 
-_SSL_CTX_CACHE = None
-
-
-def _probe_ssl_context():
-    global _SSL_CTX_CACHE
-    if _SSL_CTX_CACHE is None:
-        _SSL_CTX_CACHE = ssl.create_default_context()
-    return _SSL_CTX_CACHE
-
-
-probe_ssl_context = _probe_ssl_context
+probe_ssl_context = default_ssl_context
 
 
 def _probe_request_once(target: _ProbeTarget, method: str,
                         timeout: float) -> tuple[int | None, str]:
     try:
         if target.scheme == "https":
-            conn = _PinnedHTTPSConnection(
+            conn = PinnedHTTPSConnection(
                 target.pinned_ip, target.host, port=target.port, timeout=timeout,
-                context=_probe_ssl_context())
+                context=probe_ssl_context())
         else:
             conn = http.client.HTTPConnection(target.pinned_ip, port=target.port, timeout=timeout)
         try:
@@ -652,10 +823,20 @@ def _make_default_prober(allow_private: bool = False, timeout: float = 10.0):
 
 def check_commands(manifest: dict, prober=None, allow_private: bool = False,
                    timeout: float = 10.0) -> list[ValidationError]:
+    """③ 命令有效性免凭据探测：对每个 command × adapter 组合做方法名探测。
+
+    prober 可注入（上架前自检/测试用 stub）；缺省用默认探测器。
+    安全门禁：cli/mcp-stdio 的 command 会被探测器以子进程真实执行，
+    permissions.exec 白名单未声明或未覆盖该 command、command 未列入服务端白名单、
+    args 未通过结构化核验时均拒绝探测（不调用探测器）。
+    401 分层：401/403 → 命令存在仅缺凭据 → 视为通过（warning 提示补凭据）；
+    连接失败/404 → 命令无效 → 拒绝（error）。
+    """
     if prober is None:
         prober = _make_default_prober(allow_private=allow_private, timeout=timeout)
     adapters = {a.get("id"): a for a in (manifest.get("adapters") or [])}
     exec_list = (manifest.get("permissions") or {}).get("exec") or []
+    server_exec = server_exec_whitelist()
     out: list[ValidationError] = []
     for i, cmd in enumerate(manifest.get("commands") or []):
         for j, ref in enumerate(cmd.get("adapters") or []):
@@ -672,6 +853,21 @@ def check_commands(manifest: dict, prober=None, allow_private: bool = False,
                             if not exec_list else
                             f"命令探测已拒绝执行：command 未落入 permissions.exec 白名单: {command}"),
                     hint="免凭据探测会以子进程真实执行 command；仅在 permissions.exec 声明白名单后探测",
+                ))
+                continue
+            if transport in ("cli", "mcp-stdio") and command not in server_exec:
+                out.append(ValidationError(
+                    CHECK_PROBE, "probe.exec_not_allowed", path,
+                    reason=f"命令探测已拒绝执行：command 未列入服务端可执行白名单: {command}",
+                    hint="permissions.exec 只能收缩服务端白名单；部署侧将受信命令加入服务端白名单后探测",
+                ))
+                continue
+            args_reason = _probe_args_unsafe_reason(ad.get("args"))
+            if transport in ("cli", "mcp-stdio") and args_reason:
+                out.append(ValidationError(
+                    CHECK_PROBE, "probe.args_invalid", path,
+                    reason=f"命令探测已拒绝执行：{args_reason}",
+                    hint="探测 args 只允许结构化白名单（受信字符集、拒 shell 执行原语）",
                 ))
                 continue
             result = prober(cmd, ad)
@@ -762,7 +958,7 @@ def validate(plugin_dir: str, prober=None, allow_private: bool = False,
     return ValidationReport(valid=not errors, errors=errors, warnings=warnings, manifest=manifest)
 
 
-def validate_for_publish(plugin_dir: str, probe: bool = True,
+def validate_for_publish(plugin_dir: str, probe: bool = False,
                          allow_private: bool = False, timeout: float = 10.0) -> dict:
     prober = None if probe else _make_skip_prober()
     report = validate(plugin_dir, prober=prober, allow_private=allow_private, timeout=timeout)

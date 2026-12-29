@@ -4,12 +4,19 @@ import json as _json
 import urllib.request
 
 from src.domains.runtime import a2a_dispatch as _a2ad
+from src.domains.runtime.awaiting_input import AWAITING_INPUT_STATUS
 from src.domains.runtime.event_store import get_events
 from src.domains.mgmt.pipeline_config import get_pipeline_config
 from src.api.session_store import get_issue_scene, set_issue_stage
 from src.domains.runtime.engine.terminal_replay import replay_terminal_comments
 from src.kernel.config import log
 from src.kernel.owner_db import db_pair
+from src.kernel.prompt_builder import format_base_url_candidates, resolve_a2a_base
+from src.api.pipeline_constants import NON_PIPELINE_EVENT_TYPES
+from src.kernel.system_trace_events import SYSTEM_TRACE_EVENT_TYPES
+
+
+RESUME_SOURCE_STATUSES = ("cancelled", "failed", AWAITING_INPUT_STATUS)
 
 
 def issue_resume_core(repo_key: str, issue_number, *, issue_id: int | None = None,
@@ -17,35 +24,27 @@ def issue_resume_core(repo_key: str, issue_number, *, issue_id: int | None = Non
     db, db_lock = db_pair("runtime")
     affected = 0
     _terminal_rows = []
+    _status_sql = ",".join("?" for _ in RESUME_SOURCE_STATUSES)
     with db_lock:
         c = db.cursor()
         if repo_key and issue_number:
             c.execute(
                 "SELECT id, status, completed_reason, completed_at FROM issue "
-                "WHERE repo_key=? AND issue_number=? AND status IN ('cancelled','failed')",
-                (repo_key, issue_number))
+                f"WHERE repo_key=? AND issue_number=? AND status IN ({_status_sql})",
+                (repo_key, issue_number) + RESUME_SOURCE_STATUSES)
             _terminal_rows = c.fetchall()
-            c.execute(
-                "UPDATE issue SET status='processing', completed_reason=NULL, completed_at=NULL "
-                "WHERE repo_key=? AND issue_number=? AND status IN ('cancelled','failed')",
-                (repo_key, issue_number))
         elif issue_id is not None:
             c.execute(
                 "SELECT id, status, completed_reason, completed_at FROM issue "
-                "WHERE id=? AND status IN ('cancelled','failed')",
-                (issue_id,))
+                f"WHERE id=? AND status IN ({_status_sql})",
+                (issue_id,) + RESUME_SOURCE_STATUSES)
             _terminal_rows = c.fetchall()
-            c.execute(
-                "UPDATE issue SET status='processing', completed_reason=NULL, completed_at=NULL "
-                "WHERE id=? AND status IN ('cancelled','failed')",
-                (issue_id,))
-        affected = int(c.rowcount or 0)
-        db.commit()
 
     out = {"affected": affected, "resume_stage": "", "dispatch": "skipped", "replayed": 0,
            "error_status": None, "error_detail": None}
-    if not affected:
-        log.info(f"Issue {repo_key}/#{issue_number} resume noop (not cancelled/failed)")
+    if not _terminal_rows:
+        log.info(f"Issue {repo_key}/#{issue_number} resume noop "
+                 f"(not {'/'.join(RESUME_SOURCE_STATUSES)})")
         return out
 
     _issue_id = f"#{issue_number}" if issue_number else ""
@@ -53,8 +52,12 @@ def issue_resume_core(repo_key: str, issue_number, *, issue_id: int | None = Non
         return out
 
     _events = get_events(repo_key, issue_id=_issue_id, limit=50)
+    # 审计/元数据与系统留痕事件不是执行载体，不能顶替最后完成节点（Issue #7539）。
+    _non_execution = set(NON_PIPELINE_EVENT_TYPES) | set(SYSTEM_TRACE_EVENT_TYPES)
     _last_completed_agent = ""
-    for _e in _events:
+    for _e in reversed(_events):
+        if str(_e.get("event_type") or "") in _non_execution:
+            continue
         if _e.get("status") == "completed" and _e.get("agent_type"):
             _last_completed_agent = _e["agent_type"]
             break
@@ -78,6 +81,25 @@ def issue_resume_core(repo_key: str, issue_number, *, issue_id: int | None = Non
     if not _resume_stage or _resume_stage == "done":
         log.info(f"Issue {repo_key}/#{issue_number} resume has no next stage "
                  f"(stage={_resume_stage or '-'}, last_completed={_last_completed_agent or '-'})")
+        return out
+
+    with db_lock:
+        c = db.cursor()
+        if repo_key and issue_number:
+            c.execute(
+                "UPDATE issue SET status='processing', completed_reason=NULL, completed_at=NULL "
+                f"WHERE repo_key=? AND issue_number=? AND status IN ({_status_sql})",
+                (repo_key, issue_number) + RESUME_SOURCE_STATUSES)
+        else:
+            c.execute(
+                "UPDATE issue SET status='processing', completed_reason=NULL, completed_at=NULL "
+                f"WHERE id=? AND status IN ({_status_sql})",
+                (issue_id,) + RESUME_SOURCE_STATUSES)
+        affected = int(c.rowcount or 0)
+        db.commit()
+    out["affected"] = affected
+    if not affected:
+        log.info(f"Issue {repo_key}/#{issue_number} resume noop (already resumed)")
         return out
 
     def _rollback_terminal_rows() -> None:

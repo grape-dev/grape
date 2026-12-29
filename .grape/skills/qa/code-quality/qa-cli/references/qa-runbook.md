@@ -1,7 +1,6 @@
 # QA-CLI 执行走查表（runbook · Step 1–7）
 
-> 本文件承载 **Step 1–7 执行阶段**；下文引用的 **Step A0–A4 均定义在 `qa-runbook-analysis.md`**，「命令发现降级」与「错误排查速查（含 429 重试口径）」均在 `qa-troubleshooting.md`。
->
+> 本文件承载 **Step 1–7 执行阶段**；下文引用的 **Step A0–A4 均定义在 `qa-runbook-analysis.md`**，「命令发现降级」与「错误排查速查（含 429 归因报文与重试口径）」均在 `qa-troubleshooting.md`。
 > **版本来源（version_source）**：以 `$GRAPE_WORK_BRANCH` 为开发基线；注入副本若与本基线不一致，以基线为准重读（`grape git-repo contents --owner "$REPO_OWNER" --repo "$REPO_NAME" --path "skills/qa/code-quality/qa-cli/references/qa-runbook.md" --ref "$GRAPE_WORK_BRANCH" --json-out`）。
 > ⚠️ **python3 必备、不依赖 jq（#13399）**：本 runbook 全部 JSON 取数均为 `python3 -c 'import json,sys; …'` 等价实现（裸数组/信封两态兼容），可执行块**不含任何 `| jq` 管道**，无 jq 的沙箱照抄不会 rc=127。进 Step 1 前先过前置检查（探测 + 功能探活双检，坏桩也能拦下）：
 > ```bash
@@ -29,8 +28,6 @@
 > }
 > ```
 > 后续步骤可直接照抄 `--owner "$REPO_OWNER" --repo "$REPO_NAME"`（均取派生值）；若在新开的 shell 会话中执行，先重跑本片段再继续。
-
----
 
 ## 执行（能力项）
 
@@ -111,14 +108,14 @@ grape git-repo pulls get --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR
 PR_HEAD="$(grape git-repo pulls get --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" --json-out | python3 -c 'import json,sys; d=json.load(sys.stdin); print((d.get("head") or {}).get("sha",""))')"
 python3 skills/qa/code-quality/qa-cli/scripts/check_line_refs.py \
   --repo "$REPO_FULL_NAME" --ref "$PR_HEAD" \
-  --md skills/qa/code-quality/qa-cli/references/qa-runbook.md [--md <本次改动的其它 .md> ...]
+  --md skills/qa/code-quality/qa-cli/references/qa-runbook.md [--md {本次改动的其它 .md} ...]
 echo "exit=$?"   # 0=全部通过 / 1=存在 Critical·Required（走 Step 5 A2A 打回）/ 2=输入或环境错误（如实说明，不判缺陷）
 
 # 本地自查（改完文档、push 之前；被引文件读本地工作区）
-python3 skills/qa/code-quality/qa-cli/scripts/check_line_refs.py --repo-root . --md <本次改动的 .md ...>
+python3 skills/qa/code-quality/qa-cli/scripts/check_line_refs.py --repo-root . --md {本次改动的 .md ...}
 ```
 
-- **提取形态**：`path:L123` / `path L123` / `[..](<path>#L123)` 三类；区间 `L123-L130` 首尾各校验一次；`./`、`../` 按文档所在目录解析（普通相对链接在仓库根未命中时回退文档目录）。
+- **提取形态**：`path:L123` / `path L123` / `[..]（<path>#L123）` 三类；区间 `L123-L130` 首尾各校验一次；`./`、`../` 按文档所在目录解析（普通相对链接在仓库根未命中时回退文档目录）。
 - **判定分档**（A3 / 本步 / Step 5 / Step 6 同一口径，SKILL.md 硬规则同款）：
 
   | 等级 | 判据 | 处置 |
@@ -202,14 +199,15 @@ grape git-repo pulls files --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$
 - ⚠️ **CI 取证硬口径（三档，按序，前档命中即停）**：① `checks list --ref "$HEAD_SHA"`（`total_count>0` 记 `CI 门禁 observed（证据=checks list --ref，N 项）`；命中即止，不进 ②③）；② `total_count=0`（`checks-empty`）/ 通道不可读 → 取工作流定义（`.github/workflows`；隐藏目录 `contents` 404 时先 `tree --depth single` 证明存在，再逐层取；结论记 `evidence=workflow-file`，**不等于 CI 通过**）；③ 仍无 → 在本工位物化 PR head 后按仓门禁入口复算（`scripts/run-checks.sh` → `scripts/check-all.sh` → 组成门禁），结论记 `evidence=local-recompute({cmd},rc={n})`。三档都不可用才写 `CI 门禁 unobserved（原因：{code}）`，原因码闭集 `empty`/`404`/`403`/`checks-empty`/`checks-unreadable`/`workflow-unreadable`/`materialize-failed`。
 - **结论必须带证据来源**：任一 CI 结论行都写 `CI 门禁 {observed|unobserved}（证据={checks:N|workflow-file|local-recompute:cmd,rc=N|无}；原因={code|->）`；PR 评论/commit message 的 CI 说法仅作参考性证据，不得升级为 observed、不得据此判「CI 通过」；`local-recompute`/workflow 文件只证明「本工位复算结果/门禁定义」，不冒充平台 CI 观测。红线：不得把通道失败写成 CI 通过、不得编造，unobserved ≠「没有 CI」。
 - 发现按 `references/findings-format.md` 契约记录（维度/证据/严重度/影响/修复/验收）。
-
+### Step 4a · 变更验证 · 按 PR head 复跑仓库自带测试
+> 复用 `$HEAD_SHA`（`pulls get` 的 `head.sha`，禁 `$WORK_BRANCH` HEAD 冒充、禁 `git checkout`），逐文件 `contents --ref "$HEAD_SHA" --raw` 落地任务私有 `$REPRO_DIR` 后跑受检仓库自带入口（`scripts/run-checks.sh` → `scripts/check-all.sh`），结束 `rm -rf "$REPRO_DIR"`；属合法取证，五档 `unobserved` 降级不判失败，完整脚本与降级表见 `references/qa-pr-head-repro.md`。
 ### Step 4b · 复跑命令核对（claim 复跑前置）
 > 复跑脚本与路径（`scripts/foreign_table_refs.py`、`configs/table_ownership.json`、`docs/weekly-11/foreign-refs-allowlist.csv`）位于**受检仓库**，须在其工作目录执行；本仓不含这些文件，不要在本仓照抄。
 > PR 自述/历史报告里的复跑命令是 **claim**，不是已执行证据：先与脚本 `--help` 核对，再写入/执行。
 
 **规则**
-1. **先核对再执行**：自述/清单里的复跑命令，执行前先 `python3 <script> --help` 核对子命令与**必填参数**；`--check` 不是独立命令，必须同时给出归属来源。
-2. **`--owner-json` 与 `--owner` 为互斥必填组**（二选一）：离线/CI 口径**必须**用 `--owner-json configs/table_ownership.json`；`--owner` 是 TSV 解析器（`schema<TAB>table`），喂 JSON 会解析出空归属 → **假绿灯**。
+1. **先核对再执行**：自述/清单里的复跑命令，执行前先 `python3 {script} --help` 核对子命令与**必填参数**；`--check` 不是独立命令，必须同时给出归属来源。
+2. **`--owner-json` 与 `--owner` 为互斥必填组**（二选一）：离线/CI 口径**必须**用 `--owner-json configs/table_ownership.json`；`--owner` 是 TSV 解析器（`schema{TAB}table`），喂 JSON 会解析出空归属 → **假绿灯**。
 3. **首跑/基线缺失先确认 `--baseline` 路径存在**（如 `docs/weekly-11/foreign-refs-allowlist.csv`）；基线不存在时先盘点生成，再跑棘轮守卫。
 4. **脚本/路径 404 或参数报错**（如 `one of the arguments --owner --owner-json is required`）→ 记 `unobserved`，不得按自述判「已复跑通过」。
 
@@ -237,11 +235,12 @@ else
   echo "BLOCK: scene (id=$GRAPE_SCENE_ID) 无可解析且 scope 校验通过的 coding 节点 → 不发起 coding A2A"
 fi
 ```
-- **命中 coding 节点 / 场景未注入** → 发起 A2A：
+- **命中 coding 节点 / 场景未注入** → 发起 A2A（**前置必做**：先调用 `grape issues qa-conclusion` 登记 QA 结论（门禁校验的是**当前 qa 事件**的结构化 verdict：登记成功、或该事件已产出 verdict 才算满足；当前 qa 事件仍 running / 尚无结构化 verdict 时 handoff 返回 rc=1 `Error: a2a handoff failed: qa_verdict_inconclusive`）；`verdict` 取 `pass`（审查通过）/`fail`（打回修改）/`clear`（清除登记），body 字段 `verdict`/`pr_number`（整数，无 PR 传 0）/`reason`，`--issue_id` 用 `$ISSUE_ID` 非 `$ISSUE_NUMBER`；交办 sre 改用 `verdict=pass`）：
 ```bash
-# issue_number 必填，pr_number 填 PR 编号，禁止混用；无法确定 issue_number 则不调 A2A，在评论说明
+grape issues qa-conclusion --issue_id "$ISSUE_ID" --json '{"verdict":"fail","pr_number":'"${PR_NUMBER:-0}"',"reason":"PR #'"${PR_NUMBER:-0}"' 审查发现问题需修改"}' --json-out
 grape a2a handoff --json '{"agent":"coding","payload":{"repository":"'"$REPO_FULL_NAME"'","account":"'"$ACCOUNT"'","issue_number":"'"$ISSUE_NUMBER"'","pr_number":"'"$PR_NUMBER"'","context":"PR #'"$PR_NUMBER"' 审查发现问题需要修改：'"$REVIEW_SUMMARY"'"}}' --json-out
 ```
+- ⚠️ **`qa_verdict_inconclusive` 门禁**：当前 qa 事件尚无结构化 verdict 时，`grape a2a handoff` 返回 rc=1 `Error: a2a handoff failed: qa_verdict_inconclusive`——不重试（同参 / 换 agent / 换幂等键均无效），按路径 B 轻量交棒（Step 6 照常发结论评论 → Step 7 `tasks complete` 传 `"verdict":"fail"` 与 `"next_hop":"coding"`）；两条路径（A 直接 handoff / B 轻量交棒，单轮择一禁双发）与回读见 `references/qa-verdict-handoff.md`。
 - ⚠️ `issue_number` 必填，`pr_number` 填 PR 编号，禁止混用；无法确定 issue_number 则不调 A2A，在评论说明。
 - **PR 订阅无关联 Issue → 跳过 A2A + 固定回执（本块只补回执，不改 Step A0b）**：
   - **触发**：`issue_number` 无法确定（PR 订阅事件 / `pull_request_updated` / `push` / `note_hook_pr` 等）→ **不调 `a2a handoff`、不置 pending-review**。
@@ -279,7 +278,7 @@ grape a2a handoff --json '{"agent":"coding","payload":{"repository":"'"$REPO_FUL
 > 汇总审查报告统一用 `scripts/post_pr_report.sh` 发布为同一 PR 的**单槽**评论（marker `[QA Agent] 🧪`）；只走 grape CLI，临时文件写 `$RUN/...`，不直连平台 HTTP API。
 > ⚠️ **触发轮分流（与 Step 6 同源，禁止双通道重复发布）**：`issue_comment` 触发轮（Step A0 判据 A 命中）**不适用本节的 PR 单槽发布**——审查报告改按 Step 6「`issue_comment` 触发轮分支」发至触发 Issue 评论（唯一主通道），本节脚本与 PR 行内单槽对其一律跳过；同一轮只能在「本节 PR 单槽」与「Step 6 Issue 主回执」之间二选一。非 `issue_comment` 触发轮（`pull_request_*` / `a2a_event` 等）仍以本节脚本为唯一 PR 单槽发布通道。
 ```bash
-# body 从 stdin 传入；--archive-note 追加「报告已存归档仓：<note>」
+# body 从 stdin 传入；--archive-note 追加「报告已存归档仓：{note}」
 printf '%s\n' "$REPORT_BODY" | bash skills/qa/code-quality/qa-cli/scripts/post_pr_report.sh --repo "$REPO_FULL_NAME" --pr "$PR_NUMBER" --archive-note "{归档路径}"
 bash skills/qa/code-quality/qa-cli/scripts/post_pr_report.sh --self-check   # 0/1/2 条三种构造断言
 ```
@@ -293,7 +292,7 @@ bash skills/qa/code-quality/qa-cli/scripts/post_pr_report.sh --self-check   # 0/
 
 > ⚠️ **结论出口单一（B5）**：审查/整改结论一律以评论承载，**不得改写 Issue 正文或原始需求描述**；确需变更需求只在评论中提出建议，由人工决定。Issue 正文是原始输入，只读引用、不写回。
 
-> ⚠️ **读命令 429/读抖动同值重试口径（只读，写命令禁止盲重试）**：`pulls get` / `pulls files` / `pulls comments list` / `issues get` / `git-repo issues comments list` / `commits` / `branches` / `contents` / `tree` / `events list|detail` 等**幂等只读**命令遇 `HTTP 429` 或读抖动超时，可按**同值**（同一 owner/repo/number/ref，不改参数）重试，退避梯度 `1s → 2s → 4s`（带随机抖动，最多 3 次）；响应含 `Retry-After` 时按该值等待。**技能读端点 404↔200 抖动**同属只读抖动：同值重试并以**结果指纹比对**（同一 `--json-out` 出参关键字段串联哈希，如 `state|head.sha|total_count`）确认读数已稳定，指纹一致且非 404 才取证完成；3 次退避后仍未稳定或仍 404 → 标 `[degraded:404-200-jitter]` 记 `unobserved(404↔200-jitter)`，**不判「对象不存在」**。写命令（`comments create|update|delete`、`pulls merge`、`a2a handoff`、`tasks complete`、`pending-review` / `review-pass` / `review-reject`、`feedback submit`、`issues update`）**不得**盲重试——429/超时后先只读回读判定是否已落地，再决定补发。判据与降频写法见 `qa-troubleshooting.md`「429 / 读抖动重试口径」。
+> ⚠️ **读命令 429/读抖动同值重试口径（只读，写命令禁止盲重试）**：`pulls get` / `pulls files` / `pulls comments list` / `issues get` / `git-repo issues comments list` / `commits` / `branches` / `contents` / `tree` / `events list|detail` 等**幂等只读**命令遇 `HTTP 429` 或读抖动超时，可按**同值**（同一 owner/repo/number/ref，不改参数）重试，退避梯度 `1s → 2s → 4s`（带随机抖动，最多 3 次）；响应含 `Retry-After` 时按该值等待。**技能读端点 404↔200 抖动**同属只读抖动：同值重试并以**结果指纹比对**（同一 `--json-out` 出参关键字段串联哈希，如 `state|head.sha|total_count`）确认读数已稳定，指纹一致且非 404 才取证完成；3 次退避后仍未稳定或仍 404 → 标 `[degraded:404-200-jitter]` 记 `unobserved(404↔200-jitter)`，**不判「对象不存在」**。写命令（`comments create|update|delete`、`pulls merge`、`a2a handoff`、`tasks complete`、`pending-review` / `review-pass` / `review-reject`、`feedback submit`、`issues update`）**不得**盲重试——429/超时后先只读回读判定是否已落地，再决定补发。判据与降频写法见 `qa-troubleshooting.md`「429 / 读抖动重试口径」。归因判据（上游配额报文原文）与影响面边界同 `qa-troubleshooting.md` 速查表 429 行，不得另设退避参数（全仓唯一一套 `1s→2s→4s`）。
 - ① **唯一折叠出口**：Step A0b 判定 `folded=true`（任一 `reason`）→ **不调** `pulls comments create` / `git-repo issues comments create`、**不置** pending-review、**不 A2A**；直接跳 Step 7，并在 `actions` 记 `A0b 折叠：reason={reason} key={sha8}`。折叠轮**不违反**「所有评论统一在最后发送」硬规则（折叠轮 0 次 comments create / 0 次 pending-review / 0 次 A2A）。**同状态回执止链与之同一出口、不另立键集**：同一来件 `comment_id` 只回一条（Step A0 幂等闸命中 → 0 评论）；同状态锚点重投（`head_sha`/`conclusion_fp` 不变且无新证据）按 A0b 档 2/3 折叠；同一串 `receipts ≤ 2`、`terminus ≤ 1`，置 `terminus=true` 后同串来件一律静默（0 评论 / 0 A2A / 不 awaiting-input），`next_step=done`，止链轮不索取对方再确认。
 > ⚠️ **评论事件会把 Issue 任务态从 `pending_review` 打回 `active`（发评论后必须复核）**：`pulls comments create`（含 405 降级到 `grape git-repo issues comments create`）都会产生评论事件，实测该事件会把已置的 `pending_review` 打回 `active`。因此 **Step 6 只发评论、不在此处置点**；发完后必须用 `grape issues status get --issue_id` 复核任务态，`status=active` 则由 Step 6b 重新置 `pending-review`。**顺序固定：先评论（Step 6）→ 复核 status → 再置点（Step 6b）**，禁止先置点后发评论（评论会把点打回 `active`）。
 
@@ -316,7 +315,7 @@ grape git-repo pulls comments create --owner "$REPO_OWNER" --repo "$REPO_NAME" -
 ```
 - body 以 `[$AGENT_NAME]` 开头；按「输出规范」逐节组织；全部通过则评论「审查通过，所有检查项均正常」。
 - **固定小节 `### 文档行号引用校验`（本次改动含 `.md` 时必含，尤其纯文档 PR）**：内容为 Step 1b 的命中清单（引用原文 / 被引路径 / 行号 / 实际行数 / 等级），全部通过则写 `✅ 全部通过（N 条引用）`；降级项与裸行号只作计数说明，不计缺陷。该小节缺失按「审查未完成」处理，由下方「输出自检」拦下（Step A3 / Step 1b / 本步三处口径一致）。
-- **发帖后复核（必做；主判据 = `comments create` 返回的非空 `id`）**：`pulls comments list` / `git-repo issues comments list` 在 0.3.3 及以下为**固定窗口（实测最近 20 条左右）**、无 `--page`/`--per_page`，0.3.4 起实测支持 `--page`/`--per_page`（`--per_page` 上限 100）。复核前先 `timeout 20 grape git-repo <issues|pulls> comments list --help` 探测：支持分页则按页读回，不支持则只作**窗口内辅助交叉核对**、**不得**以首屏缺注记判发布失败，也**不得**在参数不存在时重试分页参数。发布与复核按 ①②③ 一次完成；同一序列对 Step 1 的新问题评论发布同样适用，但 `issue_comment` 触发轮的问题评论按 Step 1「新问题 → 评论」的触发轮分支改落 `grape git-repo issues comments create --number "$ISSUE_NUMBER"`，其余（含 405 降级、非空 `id` 判据）不变：
+- **发帖后复核（必做；主判据 = `comments create` 返回的非空 `id`）**：`pulls comments list` / `git-repo issues comments list` 在 0.3.3 及以下为**固定窗口（实测最近 20 条左右）**、无 `--page`/`--per_page`，0.3.4 起实测支持 `--page`/`--per_page`（`--per_page` 上限 100）。复核前先 `timeout 20 grape git-repo {issues|pulls} comments list --help` 探测：支持分页则按页读回，不支持则只作**窗口内辅助交叉核对**、**不得**以首屏缺注记判发布失败，也**不得**在参数不存在时重试分页参数。发布与复核按 ①②③ 一次完成；同一序列对 Step 1 的新问题评论发布同样适用，但 `issue_comment` 触发轮的问题评论按 Step 1「新问题 → 评论」的触发轮分支改落 `grape git-repo issues comments create --number "$ISSUE_NUMBER"`，其余（含 405 降级、非空 `id` 判据）不变：
   ```bash
   # --- 临时目录统一片段（仓库根 references/temp-dir-snippet.md）---
   TMP="${TASK_TMPDIR:-${SESSION_DIR:-}}"
@@ -409,7 +408,7 @@ grape issues status get --issue_id "$ISSUE_ID" --json-out
     grape issues review-pass --issue_id "$ISSUE_ID" --json '{"target":"done","evidence":"用户确认合入（评论 {id}）"}' --json-out
     # ② 合入 PR（走 grape git-repo 合入流程；合并后在 Issue/PR 评论告知）
     grape git-repo pulls merge --owner "$REPO_OWNER" --repo "$REPO_NAME" --number "$PR_NUMBER" --json-out
-    # ③ 合入成功 → A2A 通知 sre agent（否则 SRE 收不到后续部署/发布任务）
+    # ③ 合入成功 → 先登记 QA 结论（grape issues qa-conclusion --issue_id "$ISSUE_ID" --json '{"verdict":"pass","pr_number":0,"reason":"PR 审查通过并已合入"}' --json-out，否则 handoff 报 qa_verdict_inconclusive）再 A2A 通知 sre agent（否则 SRE 收不到后续部署/发布任务）
     grape a2a handoff --json '{"agent":"sre","payload":{"repository":"'"$REPO_FULL_NAME"'","account":"'"$ACCOUNT"'","issue_number":"'"$ISSUE_NUMBER"'","pr_number":"${PR_NUMBER:-0}","context":"PR #'"${PR_NUMBER:-0}"' 审查通过，用户确认合入且 PR 已合入。请执行部署/发布流程。"}}' --json-out
     ```
     - 若 `pulls merge` 失败（如 409 不可合并/冲突）→ 评论说明不可合入原因，不强行合并，**不 A2A sre**。
@@ -437,7 +436,7 @@ grape feedback submit --json '{
   "category": "suggestion",
   "feedback_kind": "skill_quality",
   "title": "[Agent feedback] grape 命令与文档不符：关于 --xxx",
-  "description": "source_agent=qa; skill=qa-cli; skill_version=<当前技能版本|unknown>; env=<GRAPE_SERVER_URL|unknown>; cli=<grape --version|unknown>; os=<os|unknown>; repo=<owner/repo|unknown>; evidence=<file:line>; repro=<steps>; expected=<...>; actual=<...>"
+  "description": "source_agent=qa; skill=qa-cli; skill_version={当前技能版本|unknown}; env={GRAPE_SERVER_URL|unknown}; cli={grape --version|unknown}; os={os|unknown}; repo={owner/repo|unknown}; evidence={file:line}; repro={steps}; expected={...}; actual={...}"
 }' --json-out
 # 溯源模板（单源）：env=$GRAPE_SERVER_URL；skill_version=当前技能 SKILL.md 的 version；cli=grape --version；os=uname -srm
 # 契约 body 无这些字段 → 写入 description 文本；缺值写 unknown；不写 contract/snapshot_sha/branch/commit/package
@@ -456,13 +455,14 @@ grape feedback submit --json '{
 grape tasks complete --json '{
   "result_text": "结论：PR #'"$PR_NUMBER"' 审查完成（配置检查通过 / 发现 X 项问题）。回执落点：{issue_comment 触发轮写 location=issue#$ISSUE_NUMBER comment_id={comment_id}；其它轮写 location=pr#$PR_NUMBER comment_id={comment_id}；折叠轮写 location=none}。折叠轮追加：folded={bool} reason={reason} incoming_comment_id={id} key={sha8} chain_epoch={n} receipts={n} terminus={bool}",
   "next_step": "done",
+  "verdict": "{pass|fail|clear}",
   "actions": ["代码审查 + 工作流审查", "发布问题评论 + 汇总评论", "A2A 交办 coding Agent 修复", "A0b 折叠：{reason}（非折叠轮写「无」）", "Agent feedback 审视：{无建议 / 已提交 #xxx}"],
   "conclusion": "PR #'"$PR_NUMBER"' 审查结论：{通过 / 需修改}；发现问题 {n} 项；A2A 交办 coding",
-  "artifacts": ["审查报告回执（location={issue|pr}#{N}，comment id=XXXXXX）", "A2A event seq=XXXX"],
+  "artifacts": ["审查报告回执（location={issue|pr}#{N}，comment id=XXXXXX）", "A2A event seq=XXXX / 轻量交棒 next_hop.seq=XXXX"],
   "issue_summary": "PR #'"$PR_NUMBER"' 审查完成 | 结论 {通过/需修改} | 发现 {n} 项 | A2A {已/未}交办"
 }'
 ```
-> **回执落点口径（与 Step 6 同源）**：`issue_comment` 触发轮（判据 A 命中）写 `location=issue#$ISSUE_NUMBER`、回执命令为 `grape git-repo issues comments create`；PR 触发轮写 `location=pr#$PR_NUMBER`；折叠轮写 `location=none`。`artifacts` 的 comment id 取 `create --json-out` 返回的非空 `id`（不取 list 序号/本地计数），与 Step 6 成功判据一致。
+> **回执落点口径（与 Step 6 同源）**：`issue_comment` 触发轮（判据 A 命中）写 `location=issue#$ISSUE_NUMBER`、回执命令为 `grape git-repo issues comments create`；PR 触发轮写 `location=pr#$PR_NUMBER`；折叠轮写 `location=none`。`artifacts` 的 comment id 取 `create --json-out` 返回的非空 `id`（不取 list 序号/本地计数），与 Step 6 成功判据一致。`verdict` 按审查结论传 `pass`（通过）/ `fail`（需修改）/ `clear`；`next_hop` **只在需修改分支且 Step 5 路径 A 被 `qa_verdict_inconclusive` 拦截时**传 `coding`（其它分支不传该字段），回执返回 `next_hop.seq`（取不到用 `a2a status` 回读 `events[].seq` 核验）并记入 `artifacts`，同轮不得再补发 `a2a handoff`；完整路径 B 模板见 `references/qa-verdict-handoff.md`。
 
 ```bash
 # 回读 ① 任务态（complete 之后）：status=done/已完成；不一致 → 记 unobserved，不宣称完成
@@ -471,4 +471,4 @@ grape issues status get --issue_id "$ISSUE_ID" --json-out
 grape git-repo pulls get --owner "${REPO_FULL_NAME%/*}" --repo "${REPO_FULL_NAME#*/}" --number "$PR_NUMBER" --json-out
 # 期望：merged / open-待拍板；不得恒记 unmerged，也不得在 complete 前用 status=done 判等
 ```
-> `next_step` 值域：`done` / `reply_comment` / `a2a_{agent}`（如 `a2a_coding`）；不要用 `a2a_issue` / `a2a_need_clarify` 等旧名。`already:true` 忽略。折叠轮（`folded=true`）`next_step=done`，不再交办、不再等待回复。**然后结束任务**
+> `next_step` 值域：`done` / `reply_comment` / `a2a_{agent}`（如 `a2a_coding`）；不要用 `a2a_issue` / `a2a_need_clarify` 等旧名。`already:true` 忽略。折叠轮（`folded=true`）`next_step=done`，不再交办、不再等待回复。路径 B 轻量交棒（`next_hop=coding`）`next_step=a2a_coding`，以回执 `next_hop.seq` 为交办证据。**然后结束任务**

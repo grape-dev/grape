@@ -13,9 +13,23 @@ from pydantic import BaseModel
 
 from src.api.deps import (get_current_user_or_api_key, require_admin,
                           require_no_session_token, require_org_member)
+from src.kernel.archive_limits import PLUGIN_MAX_EXTRACT_BYTES
 from src.kernel.config import log
 from src.kernel.id_gen import uuid7_str
 from src.kernel.plugin_scope import MARKET_SCOPE_BY_INSTALL
+from src.kernel.safe_zip import (
+    UnsafeZipEntryError,
+    ZipEntryLimitError,
+    ZipExtractLimitError,
+    safe_extract_zip,
+)
+from src.domains.mgmt.plugins.read_cache import (
+    PLUGIN_CATEGORY_CACHE,
+    PLUGIN_USAGE_CACHE,
+    invalidate_plugin_usage_cache,
+    plugin_categories as _cached_plugin_categories,
+    plugin_usage_map as _cached_plugin_usage_map,
+)
 from src.domains.mgmt.plugin_market.l0_adapter import validate_plugin_l0, l0_degraded_hint
 from src.domains.mgmt.plugin_market.security import certification_projection as _certification_projection
 from src.domains.mgmt.plugin_market.source_consistency import is_commit_sha40 as _is_commit_sha40
@@ -23,7 +37,7 @@ from src.api.auth_caps import is_worker_session
 
 router = APIRouter(prefix="/api/plugins", tags=["plugins"])
 
-MAX_EXTRACT_BYTES = int(os.environ.get("PLUGIN_MAX_EXTRACT_BYTES", str(100 * 1024 * 1024)))
+MAX_EXTRACT_BYTES = PLUGIN_MAX_EXTRACT_BYTES
 MAX_UPLOAD_BYTES = int(os.environ.get("PLUGIN_MAX_UPLOAD_BYTES", str(50 * 1024 * 1024)))
 
 _RE_KEY_SEG = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -175,14 +189,7 @@ def _demote_other_active(c, name: str, scope: str, owner_id: str, keep_id: int) 
 
 
 def _list_plugin_categories() -> list[dict]:
-    from src.kernel.session_manager import db, db_lock
-    with db_lock:
-        c = db.cursor()
-        rows = c.execute(
-            "SELECT id, name, slug, icon, order_num FROM grape_t_plugin_category "
-            "WHERE is_active=1 ORDER BY order_num, id").fetchall()
-    return [{"id": r[0], "name": r[1], "slug": r[2] or "", "icon": r[3] or "",
-             "order_num": r[4] or 0} for r in rows]
+    return _cached_plugin_categories()
 
 
 def _get_plugin_category(category_id: "int | str") -> dict | None:
@@ -423,25 +430,7 @@ def list_plugins(user: dict = Depends(require_org_member), repo: str = "", scope
         except Exception:
             pass
 
-    usage_map = {}
-    try:
-        with db_lock:
-            _uc = db.cursor()
-            _usage_rows = _uc.execute(
-                "SELECT nodes_json FROM devops_pipeline_scene").fetchall()
-        for _r in _usage_rows:
-            try:
-                _nodes = json.loads(_r[0]) if _r[0] else []
-            except Exception:
-                continue
-            for _n in (_nodes or []):
-                for _pn in ((_n.get("plugins") if isinstance(_n, dict) else None) or []):
-                    _pn = str(_pn).strip()
-                    if _pn:
-                        usage_map[_pn] = usage_map.get(_pn, 0) + 1
-    except Exception as _ue:
-        from src.kernel.config import log as _ulog
-        _ulog.warning(f"plugins usage_map build failed: {_ue}")
+    usage_map = _cached_plugin_usage_map()
 
     liked_map = {}
     if plugin_ids and user.get("id"):
@@ -886,23 +875,35 @@ def _extract_plugin_package(content: bytes, filename: str) -> tuple:
             "code": 400,
             "message": f"插件包不能超过 {MAX_UPLOAD_BYTES // (1024 * 1024)}MB"})
     tmp_dir = tempfile.mkdtemp()
-    zip_path = os.path.join(tmp_dir, filename or "plugin.zip")
-    with open(zip_path, "wb") as f:
-        f.write(content)
-    extract_dir = os.path.join(tmp_dir, "extracted")
     try:
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            total = sum((i.file_size or 0) for i in zf.infolist())
-            if total > MAX_EXTRACT_BYTES:
-                raise HTTPException(status_code=400, detail={
-                    "code": 400,
-                    "message": f"ZIP 解压后总大小超过 {MAX_EXTRACT_BYTES // (1024 * 1024)}MB 上限"})
-            zf.extractall(extract_dir)
-    except HTTPException:
+        zip_path = os.path.join(tmp_dir, "upload.zip")
+        with open(zip_path, "wb") as f:
+            f.write(content)
+        extract_dir = os.path.join(tmp_dir, "extracted")
+        try:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                safe_extract_zip(zf, extract_dir, max_bytes=MAX_EXTRACT_BYTES)
+        except HTTPException:
+            raise
+        except UnsafeZipEntryError as e:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "error_code": "ZIP_UNSAFE_ENTRY",
+                "message": f"ZIP 含不安全条目（{e.reason}）：{e.entry}"})
+        except ZipEntryLimitError as e:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "error_code": "ZIP_ENTRY_LIMIT",
+                "message": f"ZIP 条目数超过 {e.limit_entries} 上限"})
+        except ZipExtractLimitError:
+            raise HTTPException(status_code=400, detail={
+                "code": 400,
+                "message": f"ZIP 解压后总大小超过 {MAX_EXTRACT_BYTES // (1024 * 1024)}MB 上限"})
+        except zipfile.BadZipFile:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "message": "不是有效的 ZIP 文件，请上传 .zip 格式"})
+    except Exception:
+        import shutil
+        shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
-    except zipfile.BadZipFile:
-        raise HTTPException(status_code=400, detail={
-            "code": 400, "message": "不是有效的 ZIP 文件，请上传 .zip 格式"})
 
     entries = os.listdir(extract_dir)
     if not entries:
@@ -1309,8 +1310,9 @@ def install_runtime_plugin_api(body: PluginInstallBody, user: dict = Depends(req
             description="Issue #1089 hook ③ frontend selector data: agent-description.json agent.plugins per agent type (seed defaults pushed to runtimes via register desired_plugins).")
 def runtime_plugins_agent_defaults_api(user: dict = Depends(require_org_member)):
     from src.domains.mgmt.plugins.resolver import _load_agent_description, get_agent_plugins
+    from src.kernel.agent_roles import role_to_legacy
     try:
-        types = sorted((_load_agent_description() or {}).keys())
+        types = sorted({role_to_legacy(t) for t in (_load_agent_description() or {}).keys()})
     except Exception:
         types = []
     return {"defaults": [{"agent_type": t, "plugins": get_agent_plugins(t)} for t in types]}
@@ -1326,7 +1328,7 @@ def list_grape_t_plugin_install_requests_api(repo_key: str = "", runtime_id: int
                                      plugin_name: str = "",
                                      user: dict = Depends(require_org_member)):
     from src.api.deps import check_repo_access
-    from src.domains.mgmt.user.db import get_managed_repos
+    from src.domains.mgmt.user.db import get_managed_repo_keys
     from src.domains.runtime.engine.plugin_negotiation import list_install_requests
     rk = str(repo_key or "").strip()
     allowed: set | None = None
@@ -1334,8 +1336,7 @@ def list_grape_t_plugin_install_requests_api(repo_key: str = "", runtime_id: int
         check_repo_access(user, rk)
     else:
         uid = str((user or {}).get("id") or "")
-        allowed = ({r.get("repo_key") for r in (get_managed_repos(uid) or [])}
-                   if uid else set())
+        allowed = get_managed_repo_keys(uid) if uid else set()
     rows = list_install_requests(repo_key=rk, runtime_id=runtime_id,
                                  plugin_name=plugin_name, repo_keys=allowed)
     return {"requests": rows, "total": len(rows)}

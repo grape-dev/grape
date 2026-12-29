@@ -12,3 +12,5 @@ grape_t_repo_credentials
 # 带 token 的身份解析、群成员映射、派发身份判定全部依赖这两张表的跨域视图。
 external_identities
 grape_accounts
+grape_t_plugin_registry
+grape_t_plugin_call_logs

@@ -42,7 +42,12 @@ def _register_runtime_views() -> None:
         ("get", "/runtimes/{runtime_id}/tasks", "list_runtime_tasks", dict(
             operation_id="runtime_tasks_list",
             summary="List runtime tasks",
-            description="Tasks of a device (front-end device view).")),
+            description=(
+                "Tasks of a device (front-end device view). Issue #8137: each row carries "
+                "`skill_bound` (bool) and `event_type` (task type / domain, e.g. "
+                "`autopilot_event`); an empty `skill` with `skill_bound=false` and a "
+                "non-empty `event_type` is a skill-less automation task, an empty "
+                "`event_type` means the task record carries no task-type metadata."))),
         ("get", "/runtimes/{runtime_id}/sessions", "list_runtime_sessions", dict(
             operation_id="runtime_sessions_list",
             summary="List runtime sessions",
@@ -52,7 +57,11 @@ def _register_runtime_views() -> None:
         ("get", "/credentials/{cid}/tasks", "list_credential_tasks", dict(
             operation_id="runtime_credential_tasks",
             summary="Tasks aggregated by credential",
-            description="Tasks aggregated by credential across all its engine instances.")),
+            description=(
+                "Tasks aggregated by credential across all its engine instances. "
+                "Issue #8137: rows carry the same `skill_bound`/`event_type` fields as the "
+                "runtime task list, so an empty `skill` is distinguishable from missing "
+                "task-type metadata."))),
         ("get", "/install", "runtime_install_script", {}),
         ("get", "/install.ps1", "runtime_install_script_ps1", {}),
         ("get", "/start-worker.ps1", "runtime_start_worker_script_ps1", {}),

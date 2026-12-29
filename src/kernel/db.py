@@ -30,6 +30,7 @@ _MGMT_TABLES = (
     "user_credentials", "outbound_content_ledger",
     "grape_t_credential_reveal_log", "grape_t_schema_migrations", "unified_user_mapping",
     "grape_t_security_keyring",
+    "grape_t_scene_custom_env_jobs",
 )
 _RUNTIME_TABLES = (
     "events", "event_skipped", "event_active_guard", "grape_t_comment_dispatch_guard",
@@ -48,6 +49,7 @@ _INSIGHT_TABLES = (
     "obs_log", "obs_metric_rollup", "obs_runtime_samples", "obs_slo", "obs_slo_snapshots",
     "obs_alert_rules", "obs_alert_events", "obs_llm_usage", "obs_llm_usage_archive",
     "api_latency_log", "runtime_health_scores",
+    "grape_t_obs_dashboard_layouts",
 )
 
 TABLE_REGISTRY: dict[str, str] = {}

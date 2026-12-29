@@ -4,7 +4,7 @@
 
 ## 版本要求
 
-- 最低版本：**0.3.2**（本技能依赖 `issues detail/list/pipeline`、`git-repo issues get/comments`、`tasks current/notify/wait/complete`、`a2a handoff` 等命令（`knowledge context/content` 已随 v2.1.0 契约移除——知识基线由 prompt 内联；`tasks close` 不存在——完成任务用 `tasks complete`））。
+- 最低版本：**0.3.2**（本技能依赖 `issues detail/pipeline`、`git-repo issues get/list/comments`、`tasks current/complete`、`scenes detail`、`a2a handoff` 等命令（`knowledge context/content` 已随 v2.1.0 契约移除——知识基线由 prompt 内联；`tasks close` 不存在——完成任务用 `tasks complete`））。
 - 检查：`grape --version`。
 
 ## 安装方式（pip 直装，无需手动 clone）
@@ -12,7 +12,7 @@
 ### ① 全新安装（首选）
 
 ```bash
-# `git+<URL>` = pip 的 VCS 直装协议：从 Git 仓库（而非 PyPI）克隆并安装
+# `git+{URL}` = pip 的 VCS 直装协议：从 Git 仓库（而非 PyPI）克隆并安装
 pip install git+https://gitcode.com/grape-dev/grape-cli.git
 grape --version
 ```
@@ -56,5 +56,5 @@ grape refresh              # 契约过期时重拉最新契约（或回退内置
 
 - ⚠️ **禁止 `pip3 install grape`**：PyPI 上的 `grape` 是**第三方公有包**，不是本项目的 CLI，装错会误导命令执行。必须用 `pip install git+https://gitcode.com/grape-dev/grape-cli.git`。
 - agent 环境通常已安装并注入环境变量，仅确认 `grape --version` 即可；未装才执行安装。
-- 安装与验证后仍失败（如 Python 版本 < 3.10 无法装依赖）→ 输出「前置检查未通过：<原因>」并结束任务，不无限重试。
+- 安装与验证后仍失败（如 Python 版本 < 3.10 无法装依赖）→ 输出「前置检查未通过：{原因}」并结束任务，不无限重试。
 - 认证不需要配置：`$GRAPE_SESSION_TOKEN` 由服务端注入，`grape` 自动读取（详见 SKILL「二、环境变量表」与 `references/grape-cli-reference.md`）。

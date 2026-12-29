@@ -1,7 +1,7 @@
 from src.kernel.time_utils import utc_now_iso
 
 
-TERMINAL_EVENT_STATUSES = ("completed", "failed", "cancelled", "timeout")
+TERMINAL_EVENT_STATUSES = ("completed", "failed", "cancelled", "timeout", "skipped")
 
 COMPLETED_AT_FILL = ("completed_at=CASE WHEN completed_at IS NULL "
                      "OR completed_at='' THEN ? ELSE completed_at END")

@@ -4,6 +4,7 @@
 # 探测，全不可用时打印装包指引并 exit 1，本脚本据此中止。
 PY="${PY:-$(bash "$(dirname "$0")/grape-python.sh")}" || exit 1
 echo "=== Running all contract checks ==="
+"$PY" scripts/check_declared_deps.py --check-install-scripts || exit 1
 ./scripts/check-shared-versions.sh || exit 1
 "$PY" scripts/check-i18n-keys.py || exit 1
 # Issue #4239：调用方差集卡点——静态 t('<ns>.<key>') 必须在语言包有词条，
@@ -24,11 +25,32 @@ echo "=== Running all contract checks ==="
 "$PY" scripts/check_change_size.py --warn || exit 1
 "$PY" scripts/check_metric_collectable.py --warn || exit 1
 # Issue #536：危险 DDL 卡点——db_setup.py 新增 DROP/RENAME/MODIFY COLUMN 必须收口
-"$PY" scripts/check-destructive-ddl.py || exit 1
+DDL_BASE="${GRAPE_PR_DIFF:-}"
+DDL_BASE_SOURCE=pr_metadata
+if [ -z "$DDL_BASE" ]; then
+  _pr="${PR_NUMBER:-${GRAPE_PR_NUMBER:-}}"
+  _owner="${REPO_OWNER:-${REPO_FULL_NAME%%/*}}"
+  _repo="${REPO_NAME:-${REPO_FULL_NAME#*/}}"
+  _grape="${GRAPE_CLI_BIN:-grape}"
+  if [ -n "$_pr" ] && [ -n "$_owner" ] && [ -n "$_repo" ] \
+     && command -v "$_grape" >/dev/null 2>&1; then
+    DDL_BASE="$("$_grape" git-repo pulls get --owner "$_owner" --repo "$_repo" \
+      --number "$_pr" --json-out 2>/dev/null \
+      | "$PY" -c 'import sys,json; b=json.load(sys.stdin).get("base") or {}; print((b.get("sha") or b.get("ref") or "").strip())' 2>/dev/null)"
+  fi
+  [ -n "$DDL_BASE" ] || DDL_BASE_SOURCE=default_branch
+fi
+if [ -n "$DDL_BASE" ]; then
+  "$PY" scripts/check-destructive-ddl.py --base "$DDL_BASE" --base-source "$DDL_BASE_SOURCE" || exit 1
+else
+  "$PY" scripts/check-destructive-ddl.py || exit 1
+fi
 # Issue #2227：grape CLI 能力漂移卡点——部署线必须支持 `git-repo commits --sha`
 # （按分支/SHA 核验目标分支是否已实现）。无 grape 环境显式 SKIP 不误报；存在但缺
 # `--sha` 时 FAIL 并输出实际版本与缺失项。可用 GRAPE_CLI_BIN 指定被测二进制。
 "$PY" scripts/check_grape_cli_drift.py || exit 1
+"$PY" scripts/check_runtime_baseline.py || exit 1
+"$PY" scripts/check_jq_contract.py || exit 1
 # Issue #2462 A3：跨域读查询名闭包——代码引用的 lib 函数与命名查询必须都在
 # 目标域 public 模块的注册面内（lib 开关关闭时这类漂移在测试里不可见，
 # 只会在三库三机切换时以 AttributeError/KeyError 暴露，因此做成静态门禁）。
@@ -73,7 +95,7 @@ else
 fi
 # check-doc-redaction.py 是针对开源清洗分支（weekly-07-clean）的 docs 门禁：
 # 内部周分支的 docs 合法保留内部信息，直接跑会整片报错，故全仓扫描只作开源合入前手工门禁：
-#   "$PY" scripts/check-doc-redaction.py
+#   "$PY" scripts/check-doc-redaction.py --dir docs
 # PR 门禁（2026-11-09 PR #1077 评审）：两条入口，让规则有真实执行点且不阻断历史存量：
 #   1) GRAPE_PR_DIFF=<base-sha>：只扫 base..HEAD 的新增行（推荐，口径 = 只审本次引入）
 #   2) GRAPE_PR_FILES="a.md b.js"：整文件扫描指定清单（文档专项排查用）
@@ -85,6 +107,15 @@ if [ -n "${GRAPE_PR_FILES:-}" ]; then
   echo "--- doc-redaction (changed files) ---"
   # shellcheck disable=SC2086
   "$PY" scripts/check-doc-redaction.py --files $GRAPE_PR_FILES || exit 1
+fi
+if [ -z "${GRAPE_PR_DIFF:-}" ] && [ -z "${GRAPE_PR_FILES:-}" ]; then
+  if [ -n "${DDL_BASE:-}" ]; then
+    echo "--- doc-redaction (diff vs $DDL_BASE) ---"
+    "$PY" scripts/check-doc-redaction.py --diff "$DDL_BASE" || exit 1
+  else
+    echo "--- doc-redaction (default base) ---"
+    "$PY" scripts/check-doc-redaction.py || exit 1
+  fi
 fi
 # Issue #7146：会话临时根注入前的剩余空间预检、逐档回退复检、候选全不可用启动前
 # fail-fast 的回归入口。本门禁与 CI 为逐文件清单，未登记即零命中；与 lint.yml 同名

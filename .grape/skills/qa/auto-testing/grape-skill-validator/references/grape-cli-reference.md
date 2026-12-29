@@ -17,7 +17,7 @@
 | 契约路径 | 58 paths / 68 operations（GET 48 / POST 15 / PUT 1 / PATCH 2 / DELETE 1） |
 | 能力边界 | 只读 48 / 变更 19 / 异步轮询 1（wait）/ 本地透传 1（git） |
 | 认证三通道 | Bearer（默认）/ PRIVATE-TOKEN / access_token（query） |
-| Token 优先级 | `--token` > `GRAPE_SESSION_TOKEN`（tk_）> `GRAPE_API_TOKEN`（grape_）> config.json |
+| Token 优先级 | `--token` > `GRAPE_AUTH_FILE`（CLI 文件回退，实测优先级高于环境变量）> `DSH_GRAPE_SESSION_TOKEN` > `GRAPE_SESSION_TOKEN`（tk_）> `GRAPE_API_TOKEN`（grape_）> config.json |
 | base_url 优先级 | `--base-url` > `GRAPE_BASE_URL` > `GRAPE_SERVER_URL` > config.json > localhost:8000 |
 
 ---
@@ -227,5 +227,7 @@ grape commands     # 验证命令树可用
 **退出码**：0 成功 · 1 通用错误 · 2 用法错误 · ≥400 HTTP 透传 · 130 Ctrl+C · git 退出码透传
 
 **认证**：`$GRAPE_SESSION_TOKEN` 服务端注入自动读取；`$GRAPE_SERVER_URL` 服务端注入；token 任务级临时；`GRAPE_CLI_MODE`（WORKER/USER/ALL）过滤可见命令；grape 未安装且无法安装时输出「任务无法完成」理由，不 curl 直连。
+
+**凭据回退（Issue #4758）**：仅注入 `$GRAPE_AUTH_FILE`（tk_ 凭据文件）时，worker 启动脚本会把文件内容归一导出为 `$GRAPE_SESSION_TOKEN`（显式 token 优先，文件不可读/为空非零退出）；dsh 任务里 shell shim 也会在每次非交互 bash 启动时从文件重新导出，使 `${GRAPE_SESSION_TOKEN:+ok}` 为 `ok`。CLI 侧通道顺序是 `--token` > `GRAPE_AUTH_FILE` > `DSH_GRAPE_SESSION_TOKEN` > `GRAPE_SESSION_TOKEN` > `GRAPE_API_TOKEN` > config.json：**文件通道优先级高于显式环境变量**，因此两者并存且值不同时，worker 归一逻辑会把陈旧凭据文件刷新为显式 token，避免旧值压过显式 token。
 
 **命令验证**：`grape commands | grep <关键词>` 或 `grape <group> <verb> --help`

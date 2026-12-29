@@ -70,11 +70,18 @@ def apply_runtime_state(c, runtime_id: int, status: str, last_seen_at: str) -> N
             (status, last_seen_at, runtime_id))
 
 
+def parse_iso_datetime(value: str) -> datetime:
+    """Parse an ISO timestamp accepting a trailing ``Z`` as UTC."""
+    if value.endswith("Z"):
+        value = value[:-1] + "+00:00"
+    return datetime.fromisoformat(value)
+
+
 def parse_dt(s: str) -> float | None:
     if not s:
         return None
     try:
-        dt = datetime.fromisoformat(s)
+        dt = parse_iso_datetime(s)
         if dt.tzinfo is None:
             from src.kernel.time_utils import _db_backend
             if _db_backend() == "mysql":

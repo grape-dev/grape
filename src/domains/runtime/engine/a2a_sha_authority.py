@@ -4,12 +4,13 @@ import re
 from datetime import datetime, timezone
 
 from src.kernel.sha_snapshot import (
-    ERROR_NO_BASE_SHA, ERROR_TARGET_BRANCH_UNRESOLVED, ERROR_VCS,
+    EMPTY_REPO_FIELD, ERROR_EMPTY_REPO, ERROR_NO_BASE_SHA,
+    ERROR_TARGET_BRANCH_UNRESOLVED, ERROR_VCS,
     SNAPSHOT_ERROR_FIELD, SNAPSHOT_FIELD, SNAPSHOT_NOT_APPLICABLE_FIELD,
     SNAPSHOT_PR_FIELD, SNAPSHOT_REF_FIELD, SNAPSHOT_SOURCE_FIELD,
     SOURCE_API, SOURCE_BRANCH_TIP, SOURCE_EXISTING_SNAPSHOT, SOURCE_OPEN_PR,
-    SOURCE_UNRESOLVED, classify_base_sha_error, not_applicable_snapshot_fields,
-    resolved_snapshot_fields,
+    SOURCE_UNRESOLVED, classify_base_sha_error, empty_repo_snapshot_fields,
+    not_applicable_snapshot_fields, resolved_snapshot_fields,
     same_commit as _same_commit, snapshot_fields,
 )
 
@@ -129,7 +130,28 @@ def resolve_target_base_sha(repo_key: str, *, pr_base_sha: str = "",
                             branch_resolver=None,
                             open_pr_resolver=None,
                             default_branch_resolver=None,
+                            empty_repo_probe=None,
                             not_applicable: bool = False) -> dict:
+    """按确定性优先级解析目标 base sha（Issue #6609 / #6874 / #7191）。
+
+    优先级：PR ``base.sha`` → 同 Issue open PR 的 ``base.sha`` → open PR ``base.ref`` /
+    PR ``base.ref`` / 目标分支的 tip → 已有快照。命中返回 ``resolved_snapshot_fields``
+    （已清除 unresolved/error），并在来源 PR 可知时附带 ``target_base_sha_pr``；
+    全部失败把低层错误归并为 ``no_associated_pr`` / ``pr_base_missing`` / ``vcs_error``，
+    **不回落到仓库默认分支**；失败态若 ``target_base_ref`` 为空，用默认分支作候选提示
+    （sha 仍为空、unresolved 保持真）。
+
+    ``not_applicable=True`` 时（非代码/文档类卡片，Issue #7177）直接返回显式
+    not_applicable 字段并短路整条解析链；不进入 open PR / 分支 tip 查询。
+
+    ``associated_pr_number`` 为调用方已知的关联 PR（显式派发 PR 或 open PR 预检结果），
+    ``associated_pr_error`` 为查询该 PR 时的低层错误（由本函数统一归类，调用方不再各自
+    判定 VCS 语义）；``branch_resolver(repo_key, branch) -> {sha, ref, source, error}`` 可注入，
+    默认 ``repogit.resolve_branch_tip_sha``；``open_pr_resolver(repo_key, issue_number)
+    -> {base_sha, base_ref, ...}`` 默认不启用，由派发/只读入口显式传入。
+    Issue #7722：``empty_repo_probe(repo_key) -> bool | None`` 探测远端是否无任何
+    引用；未提供目标分支时命中空仓也返回确定性 ``empty_repo`` 而非 unresolved。
+    """
     stamp = str(resolved_at or "").strip() or datetime.now(timezone.utc).isoformat()
     ref = str(target_branch or pr_base_ref or "").strip()
     if not_applicable:
@@ -182,6 +204,11 @@ def resolve_target_base_sha(repo_key: str, *, pr_base_sha: str = "",
                     tip["sha"], str(tip.get("ref") or ref).strip(),
                     _tip_source, stamp), source_pr, _tip_source)
             branch_error = str(tip.get("error") or "target_branch_not_found")
+            if (tip.get(EMPTY_REPO_FIELD)
+                    or branch_error == ERROR_EMPTY_REPO):
+                # Issue #7722：空仓是无引用合法初始态，不是 target_base_sha_unresolved。
+                return empty_repo_snapshot_fields(
+                    str(tip.get("ref") or ref).strip(), stamp)
     else:
         branch_error = ERROR_TARGET_BRANCH_UNRESOLVED
     existing = str(existing_base_sha or "").strip()
@@ -189,6 +216,22 @@ def resolve_target_base_sha(repo_key: str, *, pr_base_sha: str = "",
         return _with_source_pr(resolved_snapshot_fields(
             existing, str(existing_base_ref or ref).strip(),
             SOURCE_EXISTING_SNAPSHOT, stamp), source_pr, SOURCE_EXISTING_SNAPSHOT)
+    if not ref:
+        _probe = empty_repo_probe
+        if _probe is None:
+            try:
+                from src.domains.runtime.engine.repogit import (
+                    repo_remote_is_empty as _probe,
+                )
+            except Exception:  # noqa: BLE001 - probe unavailable stays unresolved
+                _probe = None
+        if _probe is not None:
+            try:
+                if _probe(repo_key) is True:
+                    return empty_repo_snapshot_fields(
+                        str(existing_base_ref or "").strip(), stamp)
+            except Exception:  # noqa: BLE001 - probe failure is not empty
+                _probe = None
     out = snapshot_fields("", ref, source=SOURCE_UNRESOLVED, resolved_at=stamp)
     if not str(out.get(SNAPSHOT_REF_FIELD) or "").strip() \
             and default_branch_resolver is not None:
@@ -288,6 +331,7 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
     base_error = ""
     base_ref_out = base_ref
     base_pr = pr
+    base_empty = False
     if capture_base and not base_sha:
         _fallback_branch = str(target_branch or base_ref or "").strip()
         _resolved = resolve_target_base_sha(
@@ -306,6 +350,9 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
             base_source = str(_resolved.get(SNAPSHOT_SOURCE_FIELD)
                               or SOURCE_BRANCH_TIP)
             base_pr = str(_resolved.get(SNAPSHOT_PR_FIELD) or "")
+        elif _resolved.get(EMPTY_REPO_FIELD):
+            base_empty = True
+            base_ref_out = str(_resolved.get(SNAPSHOT_REF_FIELD) or base_ref)
         else:
             base_error = str(_resolved.get(SNAPSHOT_ERROR_FIELD)
                              or ERROR_NO_BASE_SHA)
@@ -336,12 +383,15 @@ def build_sha_authority_payload(context: str, pr_number, repo_key: str,
             _with_source_pr(fields, base_pr, base_source)
             if SNAPSHOT_PR_FIELD not in fields:
                 fields[SNAPSHOT_PR_FIELD] = ""
+        elif base_empty:
+            fields.update(empty_repo_snapshot_fields(base_ref_out, resolved))
         else:
             fields.update(snapshot_fields(base_sha, base_ref_out,
                                           resolved_at=resolved))
             fields[SNAPSHOT_ERROR_FIELD] = base_error or ERROR_NO_BASE_SHA
     if delivery_ref:
         fields["delivery_ref"] = delivery_ref
+        # Issue #6873：显式携带 PR head ref，供下游工具核对本地分支与目标一致性。
         fields["pr_head_ref"] = delivery_ref
     if original_sha:
         fields["context_sha_original"] = original_sha
@@ -364,7 +414,7 @@ def build_event_sha_echo(payload: dict) -> dict | None:
             "context_sha_original", "delivery_sha_error", "pr_head_ref",
             "target_base_sha", "target_base_sha_error",
             "target_base_sha_unresolved", "target_base_sha_not_applicable",
-            "base_sha_mismatch",
+            "empty_repo", "base_sha_mismatch",
             "reviewed_head_sha")
     if not any(str(payload.get(k) or "").strip() for k in keys):
         return None
@@ -396,12 +446,14 @@ def build_event_sha_echo(payload: dict) -> dict | None:
         "target_base_sha_unresolved": bool(payload.get("target_base_sha_unresolved")),
         "target_base_sha_not_applicable": bool(
             payload.get("target_base_sha_not_applicable")),
+        "empty_repo": bool(payload.get("empty_repo")),
         "base_sha_mismatch": bool(payload.get("base_sha_mismatch")),
         "base_sha_snapshot": str(payload.get("base_sha_snapshot") or ""),
         "base_sha_live": str(payload.get("base_sha_live") or ""),
         "base_sha_mismatch_reason": str(payload.get("base_sha_mismatch_reason") or ""),
         "base_sha_mismatch_at": str(payload.get("base_sha_mismatch_at") or ""),
         "base_sha_redispatched": bool(payload.get("base_sha_redispatched")),
+        # Issue #7017：基线三元一致性解析标注（冲突 / 未声明 / sha 不可解析）。
         "baseline_reason": str(payload.get("baseline_reason") or ""),
         "baseline_source": str(payload.get("baseline_source") or ""),
         "baseline_conflict": bool(payload.get("baseline_conflict")),

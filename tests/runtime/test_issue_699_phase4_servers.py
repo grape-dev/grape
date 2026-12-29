@@ -29,7 +29,7 @@ SERVICE_NAMES = {
     "insight": "insight-server",
 }
 
-_LOOPBACK_HEADERS = {"X-Forwarded-For": "127.0.0.1"}
+_LOOPBACK_CLIENT = ("127.0.0.1", 50000)
 
 
 def _code(app, method, path, headers=None):
@@ -75,7 +75,7 @@ class TestTC41ProcessStartup:
 
     @pytest.mark.parametrize("name", ["mgmt", "event", "worker", "insight"])
     def test_health_ok_per_process(self, name):
-        c = TestClient(SERVERS[name], headers=_LOOPBACK_HEADERS)
+        c = TestClient(SERVERS[name], client=_LOOPBACK_CLIENT)
         r = c.get("/health")
         assert r.status_code == 200, (name, r.status_code, r.text)
         data = r.json()

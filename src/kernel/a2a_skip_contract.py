@@ -40,6 +40,7 @@ A2A_SKIP_REASONS = frozenset({
     "qa_verdict_infra_error_retry",
     "qa_verdict_inconclusive",
     "qa_verdict_mustfix_duplicate",
+    "qa_verdict_baseline_evidence_duplicate",
     "qa_review_same_head_duplicate",
     "qa_review_downstream_coding_active",
     "target_repo_capability_mismatch",

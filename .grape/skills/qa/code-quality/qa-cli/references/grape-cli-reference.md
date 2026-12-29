@@ -6,7 +6,7 @@
 
 ## 核心原则（先读）
 
-1. **命令是契约驱动的**：`grape <group> <verb> [--参数]` 由服务端 `/openapi.json`（或内置快照）动态生成。**不确定命令 → 先发现，别猜名字。**
+1. **命令是契约驱动的**：`grape {group} {verb} [--参数]` 由服务端 `/openapi.json`（或内置快照）动态生成。**不确定命令 → 先发现，别猜名字。**
 2. **token 决定你能做什么**：`GRAPE_SESSION_TOKEN`（`tk_`）= 会话级，任务环境默认注入，覆盖本技能全部日常操作（workflows / Agent Context / git-repo）。账户/平台管理类（skills/auth/repos-managed…）对 `tk_` 返回 **403**，需 `GRAPE_API_TOKEN`（`grape_`）或 Web JWT——**本技能一般用不到**。
 3. **读仓库用 `git-repo`，动工作流用 `tasks`/`a2a`，查 Issue/事件/上下文用 `issues`/`events`/`knowledge`。**
 4. **结构化内容放评论，不硬改 Issue/PR 状态**：审查结论以 PR 评论 + 汇总评论落地；Issue 阶段/状态属 user 层，agent 不改。
@@ -20,8 +20,8 @@ grape commands [pattern]           # 列出可调用命令；过滤：grape comm
 grape refresh                      # 重拉最新契约（或回退内置快照）
 
 # ⚠️ 动词级 --help 慢（现场实测 2333ms 量级；慢 worker 会放大成「>120s 无输出」挂死）→ 一律包超时守卫
-timeout 20 grape <group> --help        # 该组动词（含方法/body/Token scope/示例）
-timeout 20 grape <group> <verb> --help # 完整：参数 + Body fields + Examples
+timeout 20 grape {group} --help        # 该组动词（含方法/body/Token scope/示例）
+timeout 20 grape {group} {verb} --help # 完整：参数 + Body fields + Examples
 ```
 
 > ⚠️ **命令名以契约为准，不要猜测**：不许 `grape commands | grep pulls`（用 `grape commands pulls`）；不许凭印象拼写，契约里不存在会报 `No such command`。
@@ -44,7 +44,7 @@ timeout 20 grape <group> <verb> --help # 完整：参数 + Body fields + Example
 
 ### 三级降级链（前一级够用即停，全程零阻塞）
 
-1. **① 仓库内契约快照（离线、零网络）**：`tools/contract/grape_cli_contract.json` 的 `commands["<组> <动词>"]` → `body_fields` / `options`。查必填 body 字段照抄：
+1. **① 仓库内契约快照（离线、零网络）**：`tools/contract/grape_cli_contract.json` 的 `commands["{组} {动词}"]` → `body_fields` / `options`。查必填 body 字段照抄：
    ```bash
    python3 - <<'PY'
    import json
@@ -57,7 +57,7 @@ timeout 20 grape <group> <verb> --help # 完整：参数 + Body fields + Example
    PY
    ```
    快照是**只读证据源**，版本可能差一档（本仓快照 `cli_version=grape 0.3.3`）：够判「body 是否必填、哪些字段必填、命令有没有 `--json`」即停；字段级细节要以 live 口径为准时再走 ②/③。
-2. **② `grape commands <pattern>`（本机命令面，实测 375ms 量级）**：只回答**命令是否存在**，不列参数与 body；命中即证明命令名合法，参数/body 仍取 ① 或 ③。
+2. **② `grape commands {pattern}`（本机命令面，实测 375ms 量级）**：只回答**命令是否存在**，不列参数与 body；命中即证明命令名合法，参数/body 仍取 ① 或 ③。
 3. **③ 文档已固化样例**：本文「常用命令」与「写端 body 契约（--json 四态）」的样例即最终兜底——**照抄样例发请求**，不要为了确认参数再探一次 `--help`。
 
 ### 耗时登记与复现命令（grape 0.3.4 现场实测）
@@ -65,7 +65,7 @@ timeout 20 grape <group> <verb> --help # 完整：参数 + Body fields + Example
 | 探测 | 实测耗时 | 说明 |
 |------|----------|------|
 | 组级 `git-repo --help` | **274ms** | 毫秒级，可直接跑 |
-| `commands <pattern>` | **375ms** | 降级链 ② 的证据源 |
+| `commands {pattern}` | **375ms** | 降级链 ② 的证据源 |
 | 动词级 `git-repo issues comments create --help` | **2333ms** | ≈8.5x 组级；慢 worker 放大为「>120s 无输出」 |
 
 ```bash
@@ -81,7 +81,7 @@ done
 
 ## 全局选项（根级，必须写在子命令之前）
 
-> `--no-proxy` 为**根级全局选项**，位置固定在 `grape` 与子命令之间：`grape --no-proxy <子命令> ...`；写在子命令之后不会被识别/不生效。
+> `--no-proxy` 为**根级全局选项**，位置固定在 `grape` 与子命令之间：`grape --no-proxy {子命令} ...`；写在子命令之后不会被识别/不生效。
 
 - 语义：本次请求忽略环境中的 `*_proxy`（`http_proxy`/`https_proxy`/`all_proxy`）与 `NO_PROXY`，绕过代理直连。
 - 触发场景：环境带上述代理变量时 grape 默认走代理，`issues detail`、`git-repo pulls get` 等请求可能 `request timeout (>30s)`；加 `--no-proxy` 后同命令 1-2s 返回。
@@ -239,12 +239,12 @@ grape issues events --owner {owner} --repo {repo} --number {n} --json-out   # �
 # 域口径：seq 归属不作为判据——只采信「本域当轮可读 + 返回 repo_key/issue_id 与目标一致」的 seq；
 #   可读性随会话漂移，跨轮/跨会话不互证；404 只表示「不在本后端台账」，不得推断「不属于本域/对方读数错误」（见 qa-runbook-analysis.md Step A4）
 
-# 审核点（pending_review）：审查通过需合入确认/用户拍板时；session_only；--issue_id=需求卡片内部 id（优先 $GRAPE_ISSUE_ID，未注入降级 issues detail 的 id）；changed:true=成功
-grape issues pending-review --issue_id ${GRAPE_ISSUE_ID:-{id}} \
-  --json '{"review_points":"PR #N 审查通过，请确认是否合入","references":"PR #N"}'
-# 审核通过（用户确认后）：target=done（最终合入）/ processing（继续）
+# A2A handoff 前置：先登记 QA 结论（verdict=pass|fail|clear，pr_number 整数无 PR 传 0，reason 必给；未登记 handoff 报 qa_verdict_inconclusive）
+grape issues qa-conclusion --issue_id ${GRAPE_ISSUE_ID:-{id}} --json '{"verdict":"fail","pr_number":0,"reason":"PR 审查发现问题需修改"}'
+# 审核点（pending_review）：--issue_id=需求卡片内部 id（优先 $GRAPE_ISSUE_ID，未注入降级 issues detail 的 id）；changed:true=成功
+grape issues pending-review --issue_id ${GRAPE_ISSUE_ID:-{id}} --json '{"review_points":"PR #N 审查通过，请确认是否合入","references":"PR #N"}'
+# 审核结果（用户确认后）：review-pass target=done/processing；review-reject target=processing（打回）
 grape issues review-pass --issue_id ${GRAPE_ISSUE_ID:-{id}} --json '{"target":"done","evidence":"用户确认合入（评论 id）"}'
-# 审核打回（用户要求修改）：target=processing / awaiting_input
 grape issues review-reject --issue_id ${GRAPE_ISSUE_ID:-{id}} --json '{"target":"processing","reason":"用户要求修改：{要点}"}'
 
 # 任务自报完成（收尾必做，见 runbook Step 7；会话 token 自动定位任务，无需 --task_id；⚠️ 结构化字段必填，服务端据此组装 archive）
@@ -261,12 +261,12 @@ grape tasks complete --json '{
 grape tasks wait --task-id t_xxx --timeout 120 --interval 3 --json-out
 ```
 
-- 所有命令支持 `--json-out`（机器可读单行 JSON）；出参结构 = GitCode 平台实际结构。**分页能力按命令实列而异（不是全局断言）**，以守卫内探测 `timeout 20 grape git-repo <verb> --help` 为准（`exit 124` / 空输出 = 探测不可用 → 按「--help 探测守卫与免阻塞降级链」降级，禁止原样重试；实测 grape 0.3.4 / 契约 v2.3.0a1）：
+- 所有命令支持 `--json-out`（机器可读单行 JSON）；出参结构 = GitCode 平台实际结构。**分页能力按命令实列而异（不是全局断言）**，以守卫内探测 `timeout 20 grape git-repo {verb} --help` 为准（`exit 124` / 空输出 = 探测不可用 → 按「--help 探测守卫与免阻塞降级链」降级，禁止原样重试；实测 grape 0.3.4 / 契约 v2.3.0a1）：
   - `git-repo issues list` / `git-repo pulls list` / `git-repo milestones`：`--page` + `--per_page`（真分页；`--page` 自 1 递增，本页条数 < `--per_page` 即末页）。
   - `git-repo branches` / `git-repo commits`：仅 `--per_page`（**无 `--page`**，单页内取）。
   - `git-repo issues comments list` / `git-repo pulls comments list`：**0.3.3 及以下无任何分页 / 游标入参**（固定窗口，实测最近 20 条；上限由上游 provider 决定，不写死条数）；**0.3.4 起实测支持 `--page` + `--per_page`（`--per_page` 上限 100）**，先 `--help` 探测，支持则分页拉全。能力边界见上方 comments list 注记；参数不存在时报 rc=2，不要靠试错确认。
 - 契约不可达时 CLI 自动回退**内置契约快照**（`grape refresh` 显示来源）。
-- **请求体必填类端点**（`tasks complete` / `feedback submit` / `a2a handoff` / `issues pending-review` 等）：不带 `--json` 时 CLI 只发空 body（`--dry-run` 可见 `body: (none)`），平台返回 **HTTP 422 `body Field required`**。即「`grape <cmd>` 裸命令」不可执行，必须按契约快照 `tools/contract/grape_cli_contract.json` 的 `body_fields` 补 `--json`（样例：`qa-runbook.md` Step 6c / Step 7）；确需 live 字段细节才 `timeout 20 grape <group> <verb> --help`，`rc=124` 或空输出立即降级、不重试（见「--help 探测守卫与免阻塞降级链」）。此类 422 不是 token/权限问题，勿换凭据重试。
+- **请求体必填类端点**（`tasks complete` / `feedback submit` / `a2a handoff` / `issues pending-review` 等）：不带 `--json` 时 CLI 只发空 body（`--dry-run` 可见 `body: (none)`），平台返回 **HTTP 422 `body Field required`**。即「`grape {cmd}` 裸命令」不可执行，必须按契约快照 `tools/contract/grape_cli_contract.json` 的 `body_fields` 补 `--json`（样例：`qa-runbook.md` Step 6c / Step 7）；确需 live 字段细节才 `timeout 20 grape {group} {verb} --help`，`rc=124` 或空输出立即降级、不重试（见「--help 探测守卫与免阻塞降级链」）。此类 422 不是 token/权限问题，勿换凭据重试。
 
 ### pulls files 出参（信封 + 字段 + 两态取数）
 
@@ -296,7 +296,7 @@ F | jq -r 'if type=="array" then .[] else .files[] end | .filename'    # 两态�
 
 > 口径来源 = `git-repo issues comments create` 的 **0.3.4 live `--help`** 实列（逐字）：
 > `Body fields: allow_cross_issue (boolean), allow_platform_fallback (boolean), body* (required string)`；
-> `Long JSON body hint: use --json-file <path> (recommended), --json @file.json, or --json - for stdin (multi-line, no escaping)`；
+> `Long JSON body hint: use --json-file {path} (recommended), --json @file.json, or --json - for stdin (multi-line, no escaping)`；
 > `Options: --owner / --repo / --number / --json / --json-file / --json-out / --dry-run`。
 > 即 body 面三个字段：**`body`（required string）**、**`allow_cross_issue`（boolean，可选）**、**`allow_platform_fallback`（boolean，可选）**；`pulls comments create` 同样接受这三个字段（0.3.4 live `--help` 实列同为 `allow_cross_issue (boolean), allow_platform_fallback (boolean), body* (required string)`），两命令 body 面同构。
 > 请求体必填 ≠ 命令行必填：这两个端点的 `--json` 系列是**投递方式**，`body` 是**请求体字段**——丢了 `body` 得 `HTTP 422 body Field required`，字段名写错得 `unknown request field(s)`。
@@ -359,8 +359,8 @@ grape git show {sha}                 # 单 commit 行级 diff hunk（复评增�
 
 ## 反模式（禁止）
 
-- ❌ 凭印象/经验拼命令名或 `--参数` —— 先走降级链 ① 契约快照 / `grape commands <pattern>`；`--help` 只在 `timeout 20` 守卫内用，`exit 124` 或空输出即降级，不得原样重试。
-- ❌ `grape commands | grep ...` —— 用 `grape commands <pattern>`。
+- ❌ 凭印象/经验拼命令名或 `--参数` —— 先走降级链 ① 契约快照 / `grape commands {pattern}`；`--help` 只在 `timeout 20` 守卫内用，`exit 124` 或空输出即降级，不得原样重试。
+- ❌ `grape commands | grep ...` —— 用 `grape commands {pattern}`。
 - ❌ `grape api ...` —— 该命令**已移除**（曾是逃生舱），一律走契约命令。
 - ❌ 大 JSON 手拼内联 —— 用 `--json @file.json`。
 - ❌ 用 `tk_` 会话 token 打账户/平台管理接口（会 403）—— 需要时切换 `grape_`/JWT。

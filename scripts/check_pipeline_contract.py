@@ -79,6 +79,7 @@ SPLIT_LEGACY_LONG_FUNCS = {
         "_recover_stale_dispatched", "_create_auto_advance_a2a", "requeue_task",
         "report_messages", "_auto_advance_after_complete",
         "sync_task_session_token", "reap_stale_runtimes",
+        "_claim_by_tag_impl",
     }),
     "src/domains/runtime/routes/events.py": frozenset({
         "get_event_detail", "_run_conversation", "_execute_conv_task", "list_events",
@@ -207,7 +208,7 @@ def _allow_kwarg(rel: str) -> set[str]:
 
 
 _LEGACY_LOCALS = {
-    "src/domains/runtime/engine/service.py": {"claim", "claim_by_tag", "report_messages"},
+    "src/domains/runtime/engine/service.py": {"claim", "claim_by_tag", "report_messages", "_claim_by_tag_impl"},
 }
 
 

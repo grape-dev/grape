@@ -44,6 +44,7 @@ def test_structured_link_wins_over_body():
 
 
 def test_title_self_number_is_not_a_link():
+    """标题写 #<本 PR 号> 不得把 PR 关联到同号 Issue（Issue #6615 同号碰撞）。"""
     pr = {"number": 700, "title": "fix: #700 自引用", "body": "",
           "source_branch": "chore/rebuild"}
     assert ic._pr_related_issue_nums(pr) == set()

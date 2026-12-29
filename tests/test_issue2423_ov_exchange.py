@@ -61,29 +61,32 @@ def _marker_manifest():
     return m
 
 
-class _FakeResp:
-    def __init__(self, status_code=200, payload=None):
-        self.status_code = status_code
-        self.ok = status_code < 400
-        self._payload = payload if payload is not None else {}
-        self.text = json.dumps(self._payload, ensure_ascii=False)
-
-    def json(self):
-        return self._payload
-
-
 @pytest.fixture()
 def ov_mock(monkeypatch):
+    from urllib.parse import urlsplit
+
+    from src.domains.mgmt.plugin_runner import adapters as runner_adapters
+    from src.kernel.endpoint_guard import PinnedTarget
+
     calls = []
 
-    def fake_request(method, url, **kw):
-        calls.append({"method": method, "url": url, "headers": kw.get("headers") or {}})
-        return _FakeResp(200, {"status": "ok"})
+    def fake_target(url, *, operation="call_http", span=None):
+        parts = urlsplit(url)
+        path = parts.path or "/"
+        if parts.query:
+            path += "?" + parts.query
+        return PinnedTarget(
+            url=url, scheme=parts.scheme, host=parts.hostname or "",
+            port=parts.port or (443 if parts.scheme == "https" else 80),
+            netloc=parts.netloc, pinned_ip="127.0.0.1", request_path=path)
 
-    import requests as requests_mod
-    monkeypatch.setattr(requests_mod, "request", fake_request)
-    monkeypatch.setattr(requests_mod, "get", lambda url, **kw: fake_request("GET", url, **kw))
-    monkeypatch.setattr(requests_mod, "post", lambda url, **kw: fake_request("POST", url, **kw))
+    def fake_pinned_request(target, method, *, path=None, headers=None, body=None, **kw):
+        calls.append({"method": method, "url": getattr(target, "url", ""),
+                      "headers": dict(headers or {})})
+        return 200, {}, json.dumps({"status": "ok"}).encode("utf-8")
+
+    monkeypatch.setattr(runner_adapters, "_plugin_target", fake_target)
+    monkeypatch.setattr(runner_adapters, "_pinned_request", fake_pinned_request)
     return calls
 
 

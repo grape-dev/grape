@@ -62,9 +62,10 @@ def emit_tool_finish(content: str, tool: str = "", tool_call_id: str = ""):
         emit({"type": "tool_finish", "content": content, "tool": tool,
               "tool_call_id": tool_call_id})
 
-def emit_tool_result(content: str):
+def emit_tool_result(content: str, tool: str = "", tool_call_id: str = ""):
     if content:
-        emit({"type": "tool_result", "content": content})
+        emit({"type": "tool_result", "content": content, "tool": tool,
+              "tool_call_id": tool_call_id})
 
 def emit_done(exit_code: int, stop_reason: str = "", session_id: str = "", errors: list | None = None):
     emit({"type": "done", "exit_code": exit_code, "stop_reason": stop_reason,
@@ -346,9 +347,9 @@ class ACPWrapper:
                 output = update.get("rawOutput") or update.get("output")
                 if output:
                     output_text = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)[:500]
-                    emit_tool_result(output_text)
+                    emit_tool_result(output_text, tool_name, tool_call_id)
                 else:
-                    emit_tool_result(f"Tool {tool_name} {status}")
+                    emit_tool_result(f"Tool {tool_name} {status}", tool_name, tool_call_id)
         elif update_type_norm == "turn_end":
             stop_reason = update.get("stopReason", "")
             self._prompt_result = {"stopReason": stop_reason}
