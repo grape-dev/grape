@@ -196,6 +196,7 @@ def check_payload(payload, anon: bool = False):
     meta = {
         "app_id": str(applied.get("id") or "")[:32],
         "app_version": str(applied.get("version") or "")[:32],
+        "contract_version": "",
         "channel": str(applied.get("channel") or "")[:16],
         "device_id": str(device.get("device_id") or "")[:40],
         "session_id": str(device.get("session_id") or "")[:40],
