@@ -41,7 +41,7 @@
 
 ## 1. What Grape is
 
-Grape turns any Git project into an autonomous AI development team. Work is organised as **Loops**: a Loop is one closed cycle of **understand → execute → verify → feedback**, made of reusable stages you pick from the Loop Marketplace or define yourself. The default Loop runs five agents in order — VOD (collect the requirement) → Issue (triage and assign) → Coding (implement and open a PR) → QA (review and security scan) → SRE (build, deploy, operate) — and stops at the merge gate for your approval. People write requirements and review; agents do the delivery.
+Grape turns any Git project into an autonomous AI development team. Work is organised as **Loops**: a Loop is one closed cycle of **understand → execute → verify → feedback**, made of reusable stages you pick from the Loop Marketplace or define yourself. The default Loop runs five agents in order — Aligner (align the requirement) → Planner (plan and assign) → Generator (implement and open a PR) → Validator (review and security scan) → Releaser (build, deploy, operate) — and stops at the merge gate for your approval. People write requirements and review; agents do the delivery.
 
 **In one line: turn your Git project into a team of AI agents that run your Loops.**
 
@@ -61,7 +61,7 @@ Grape turns any Git project into an autonomous AI development team. Work is orga
 | Capability | What you get |
 | --- | --- |
 | **Loops as the unit of work** | A Loop is one *understand → execute → verify → feedback* cycle. Pick a template from the Loop Marketplace (cloud-native, IaC, agent development …) or click **New Loop** and compose your own; every stage binds its own agent, skill and engine, and dozens of Loops can sit side by side in one project. |
-| **Default five-stage Loop** | The default Loop runs VOD (collects voice, files issues) → Issue (triages and assigns) → Coding (implements, opens PRs) → QA (reviews, security scan) → SRE (builds, deploys, operates) and stops at the merge gate for your approval; the Chat agent answers anytime. Any incoming event runs the whole Loop. |
+| **Default five-stage Loop** | The default Loop runs Aligner (aligns the demand, files issues) → Planner (plans and assigns) → Generator (implements, opens PRs) → Validator (reviews, security scan) → Releaser (builds, deploys, operates) and stops at the merge gate for your approval; the Chat agent answers anytime. Any incoming event runs the whole Loop. |
 | **One-click hosting for any Git project** | Pick a template or point at an existing repo → a Loop is applied to it and its stages are bound to agents, skills and engines → async onboarding analyses the project and files trial-deployment and exploration issues → from then on every issue / PR is handled by that Loop. |
 | **Skills library** | Preconfigured slots for six official skills (VOD / Issue / Coding / QA / SRE / Chat) plus one template, synced from the separate skills repository by the skill registry; the rest are distributed as official, repository-scoped or personal skills. |
 | **Multi-tenant and auditable** | GitHub/GitCode OAuth sign-up, login allowlist, per-user credentials; every agent run is logged (logs, duration, verdict) and traceable inside the Loop. |
@@ -78,11 +78,11 @@ Each row below is one stage of the default Loop; your own Loop can swap, split o
 
 | Loop stage | Traditional | Inside the Loop |
 |-------|-----------|-----------------|
-| Issue Triage | Manual classification & assignment | VOD / Issue Agent auto-classify & assign |
-| Implementation | Developer writes code | Coding Agent auto-implements & submits PR |
-| Code Review | Human review | QA Agent auto-review & security scan |
-| Build & Deploy | Manual / CI trigger | SRE Agent auto-build, deploy, monitor |
-| Requirements | Manual feedback collection | VOD Agent gathers developer voice, clusters insights |
+| Issue Triage | Manual classification & assignment | Aligner / Planner Agent auto-classify & assign |
+| Implementation | Developer writes code | Generator Agent auto-implements & submits PR |
+| Code Review | Human review | Validator Agent auto-review & security scan |
+| Build & Deploy | Manual / CI trigger | Releaser Agent auto-build, deploy, monitor |
+| Requirements | Manual feedback collection | Aligner Agent gathers developer voice, clusters insights |
 
 ## 4. Efficiency, Measured in Production
 
@@ -104,12 +104,12 @@ Monthly average agent tasks per day: 171 -> 200 -> 901 -> 3,072, a further 3.4x 
   <img src="assets/metrics/en/speedup.svg" alt="Monthly average agent tasks per day 171 -> 200 -> 901 -> 3,072; task failure rate 9.1% -> 8.0%">
 </p>
 
-### 3. Where the gain originates - VOD clarification and QA verification
+### 3. Where the gain originates - Aligner clarification and Validator verification
 
-59% of agent tasks sit at the two ends of the default Loop: VOD converges a vague demand into an executable task (<=3 rounds) before handing it over via A2A, and QA verification must pass before merge (8,386 test cases, 90.3% task completion). Coding accounts for only 12%, which indicates the bottleneck is not code production but whether these two ends are delegated to agents.
+59% of agent tasks sit at the two ends of the default Loop: Aligner converges a vague demand into an executable task (<=3 rounds) before handing it over via A2A, and Validator verification must pass before merge (8,386 test cases, 90.3% task completion). Generator accounts for only 12%, which indicates the bottleneck is not code production but whether these two ends are delegated to agents.
 
 <p align="center">
-  <img src="assets/metrics/en/gate.svg" alt="Agent task mix: qa verify 16,545 (33%), vod clarify demand 13,019 (26%), issue 11,073, coding 6,217 (12%), sre 2,918; VOD and QA together 59%">
+  <img src="assets/metrics/en/gate.svg" alt="Agent task mix: validator verify 16,545 (33%), aligner clarify demand 13,019 (26%), planner 11,073, generator 6,217 (12%), releaser 2,918; aligner and validator together 59%">
 </p>
 
 ## 5. Quick Start
@@ -176,7 +176,7 @@ Once the server is up, sign in and open **Loop** in the left navigation.
 
 1. Pick a template from **Explore Loops** (the Loop Marketplace — cloud-native, IaC, agent development and more) or click **New Loop** to compose your own.
 2. Point the Loop at a repository and confirm the stage bindings — each stage shows the agent, skill and engine it will use.
-3. File one requirement. The Loop runs VOD → Issue → Coding → QA → SRE and stops at the merge gate for your approval.
+3. File one requirement. The Loop runs Aligner → Planner → Generator → Validator → Releaser and stops at the merge gate for your approval.
 
 ### Two required steps (self-hosting)
 
