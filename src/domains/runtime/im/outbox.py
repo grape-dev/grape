@@ -230,8 +230,9 @@ def owned_installations(instance_id: str) -> list[tuple]:
     return [(str(r[0]), str(r[1] or "")) for r in rows or []]
 
 
-def claim_batch(instance_id: str, *, now: Optional[str] = None,
-                limit: int = BATCH_LIMIT, owned: Optional[list] = None) -> list[dict]:
+def claim_batch(instance_id: str, *, now: Optional[str] = None, limit: int = BATCH_LIMIT,
+                expired_out: Optional[list[dict]] = None,
+                owned: Optional[list] = None) -> list[dict]:
     now = now or _now_str()
     if owned is None:
         owned = owned_installations(instance_id)
@@ -259,6 +260,8 @@ def claim_batch(instance_id: str, *, now: Optional[str] = None,
                     f"UPDATE {_TABLE} SET status='expired', updated_at=? "
                     "WHERE out_track_id=? AND status IN ('pending','sending')",
                     (now, row["out_track_id"]))
+                if expired_out is not None:
+                    expired_out.append(row)
                 continue
             cur = conn.execute(
                 f"UPDATE {_TABLE} SET status='sending', updated_at=? "
@@ -411,10 +414,17 @@ def purge_old_rows(retention_days: Optional[int] = None,
         conn.close()
 
 
-def expire_overdue(now: Optional[str] = None) -> int:
+def expire_overdue(now: Optional[str] = None, *,
+                   expired_out: Optional[list[dict]] = None) -> int:
     now = now or _now_str()
     conn = _conn()
     try:
+        if expired_out is not None:
+            rows = conn.execute(
+                f"SELECT {_COLS} FROM {_TABLE} "
+                "WHERE status IN ('pending','sending') AND expires_at<>'' AND expires_at<=?",
+                (now,)).fetchall()
+            expired_out.extend(_row_to_dict(r) for r in rows or [])
         cur = conn.execute(
             f"UPDATE {_TABLE} SET status='expired', updated_at=? "
             "WHERE status IN ('pending','sending') AND expires_at<>'' AND expires_at<=?",
@@ -671,6 +681,27 @@ def consumer_backoff_seconds(poll_interval: float, fail_streak: int) -> float:
     return poll_interval * CONSUMER_BACKOFF_STEPS[idx]
 
 
+def _record_terminal_degradation(row: dict) -> None:
+    """awaiting 通知终态未送达（重试耗尽/过期）时落降级事实，其他 kind 不记录。"""
+    payload = row.get("payload") or {}
+    if not isinstance(payload, dict):
+        return
+    from src.domains.runtime.im.notify import NOTIFY_KIND_AWAITING
+    if str(payload.get("kind") or "") != NOTIFY_KIND_AWAITING:
+        return
+    repo_key = str(payload.get("repo_key") or "")
+    if not repo_key:
+        return
+    from src.domains.insight.observability.notify_degraded import (
+        NOTIFY_DEGRADED_KIND_AWAITING_INPUT, REASON_SEND_FAILED, record_notify_degraded)
+    record_notify_degraded(
+        repo_key=repo_key,
+        issue_number=payload.get("issue_number") or 0,
+        user_id=payload.get("user_id") or 0,
+        reason=REASON_SEND_FAILED,
+        kind=NOTIFY_DEGRADED_KIND_AWAITING_INPUT)
+
+
 class OutboxConsumer:
 
     def __init__(self, engine, instance_id: str = "", *, poll_interval: float = POLL_INTERVAL):
@@ -759,8 +790,13 @@ class OutboxConsumer:
 
     async def _run_once_impl(self) -> int:
         self._round = getattr(self, "_round", 0) + 1
-        if self._round % EXPIRE_EVERY_ROUNDS == 1:
-            expire_overdue()
+        expired_rows: list[dict] = []
+        await asyncio.to_thread(expire_overdue, expired_out=expired_rows)
+        for row in expired_rows:
+            try:
+                await asyncio.to_thread(_record_terminal_degradation, row)
+            except Exception as e:
+                log.warning("[outbox] record expired degradation failed: %s", e)
         if PURGE_EVERY_ROUNDS > 0 and self._round % PURGE_EVERY_ROUNDS == 0:
             try:
                 deleted = await asyncio.to_thread(purge_old_rows)
@@ -779,13 +815,13 @@ class OutboxConsumer:
         instance_id = self.instance_id or getattr(engine, "instance_id", "")
         if not instance_id:
             return 0
-        now = time.monotonic()
-        if now - self._owned_at >= OWNED_CACHE_TTL_SECONDS:
-            self._owned_cache = await asyncio.to_thread(
-                owned_installations, instance_id)
-            self._owned_at = now
-        rows = await asyncio.to_thread(
-            claim_batch, instance_id, owned=self._owned_cache)
+        claim_expired: list[dict] = []
+        rows = await asyncio.to_thread(claim_batch, instance_id, expired_out=claim_expired)
+        for row in claim_expired:
+            try:
+                await asyncio.to_thread(_record_terminal_degradation, row)
+            except Exception as e:
+                log.warning("[outbox] record expired degradation failed: %s", e)
         if not rows:
             dedup_metrics.outbox_poll_inc("idle")
             return 0
@@ -869,9 +905,18 @@ class OutboxConsumer:
             self._log_paused(len(paused_skips), delay)
         if failed:
             statuses = await asyncio.to_thread(mark_failed_many, failed)
+            row_by_track = {row["out_track_id"]: row for row, *_ in results}
             for track, reason in failed:
+                status = statuses.get(track, "")
                 log.info("[outbox] deliver failed track=%s reason=%s -> %s",
-                         track, reason, statuses.get(track, ""))
+                         track, reason, status)
+                if status == "failed" and track in row_by_track:
+                    try:
+                        await asyncio.to_thread(_record_terminal_degradation,
+                                                row_by_track[track])
+                    except Exception as e:
+                        log.warning("[outbox] record terminal degradation failed track=%s: %s",
+                                    track, e)
         for m in degraded_marks:
             try:
                 from src.domains.runtime.im.notify import _register_numbered_reply

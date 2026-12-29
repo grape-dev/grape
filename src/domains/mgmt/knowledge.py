@@ -17,11 +17,40 @@ from src.kernel.lock import acquire_lock, release_lock, renew_lock
 from src.kernel.repo_key import knowledge_obs_prefix, BASELINE_NAME_MAP, BASELINE_DESC_MAP, BASELINE_NAME_FALLBACK, BASELINE_DESC_FALLBACK
 
 from src.kernel.session_manager import db, db_lock
+from src.kernel.agent_roles import (
+    agent_meta_description, agent_meta_name, load_agent_description,
+    role_to_legacy, resolve_agent_meta, to_role,
+)
 
 _AGENT_NAME_MAP = {
     "vod": "VOD", "issue": "Issue", "coding": "Coding",
     "qa": "QA", "sre": "SRE", "chat": "Chat",
 }
+
+def _agent_name_value(agent_type: str) -> str:
+    if not agent_type:
+        return ""
+    data = load_agent_description()
+    if data:
+        role = to_role(agent_type)
+        meta = resolve_agent_meta(data, role)
+        name = meta.get("name") if isinstance(meta, dict) else ""
+        name = name.strip() if isinstance(name, str) else ""
+        return name or role
+    legacy = role_to_legacy(to_role(agent_type))
+    return _AGENT_NAME_MAP.get(agent_type) or _AGENT_NAME_MAP.get(legacy) or ""
+
+def _agent_desc_value(agent_type: str) -> str:
+    if not agent_type:
+        return "Agent"
+    data = load_agent_description()
+    if data:
+        role = to_role(agent_type)
+        name = agent_meta_name(agent_type, data) or role
+        desc = agent_meta_description(agent_type, data)
+        return f"{name}：{desc}" if desc else name
+    legacy = role_to_legacy(to_role(agent_type))
+    return _AGENT_DESC_MAP.get(agent_type) or _AGENT_DESC_MAP.get(legacy) or agent_type
 
 def derive_knowledge_name(scope: str, agent_type: str = "",
                           issue_num: int = 0, file_path: str = "") -> str:
@@ -41,12 +70,12 @@ def derive_knowledge_name(scope: str, agent_type: str = "",
     if scope == "member":
         return os.path.splitext(os.path.basename(file_path or ""))[0] or "未命名知识"
     if scope == "project":
-        _an = _AGENT_NAME_MAP.get(agent_type or "")
+        _an = _agent_name_value(agent_type or "")
         return f"项目知识 - {_an}" if _an else "项目知识"
     if scope == "issue":
         return f"Issue #{issue_num or 0} 知识"
     if scope == "issue_agent":
-        _an = _AGENT_NAME_MAP.get(agent_type or "", agent_type or "Agent")
+        _an = _agent_name_value(agent_type or "") or (agent_type or "Agent")
         return f"Issue #{issue_num or 0} - {_an} 知识"
     return "未命名知识"
 
@@ -73,12 +102,12 @@ def derive_knowledge_description(scope: str, agent_type: str = "",
                 break
         return BASELINE_DESC_MAP.get(_fname, BASELINE_DESC_FALLBACK)
     if scope == "project":
-        _role = _AGENT_DESC_MAP.get(agent_type or "", "Agent")
+        _role = _agent_desc_value(agent_type or "")
         return f"{_role} 沉淀的项目级经验"
     if scope == "issue":
         return f"Issue #{issue_num or 0} 对话沉淀的经验"
     if scope == "issue_agent":
-        _role = _AGENT_DESC_MAP.get(agent_type or "", agent_type or "Agent")
+        _role = _agent_desc_value(agent_type or "")
         return f"Issue #{issue_num or 0} {_role} 沉淀的经验"
     if scope == "member":
         return ""

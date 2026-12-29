@@ -110,6 +110,10 @@ def test_duplicate_handoff_intercepted():
     )
     assert result["ok"] is False
     assert result["error"] == "duplicate_handoff"
+    # #7498(45748)：重复交办必须回既有记录 seq，调用方可核对是否已送达。
+    _seq = result.get("existing_seq")
+    assert isinstance(_seq, int) and _seq > 0, result
+    assert (result.get("original_event") or {}).get("seq") == _seq
 
 
 def test_target_scene_missing_vod():

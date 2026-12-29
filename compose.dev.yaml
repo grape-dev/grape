@@ -93,6 +93,7 @@ services:
       DEVOPS_DB_NAME: ${MYSQL_DATABASE:-grape_db}
       GRAPE_PROCESS: mgmt
       GRAPE_MIGRATION_OWNER: mgmt
+      GRAPE_GIT_PROXY_BASE: ${GRAPE_GIT_PROXY_BASE:-}
     volumes:
       - grape-dev-data:/app/data
       - grape-dev-configs:/app/configs
@@ -162,6 +163,7 @@ services:
       GRAPE_PROCESS: worker
       GRAPE_MIGRATION_OWNER: ""
       RUNTIME_MAX_CONCURRENT_TASKS: ${RUNTIME_MAX_CONCURRENT_TASKS:-20}
+      GRAPE_GIT_PROXY_BASE: ${GRAPE_GIT_PROXY_BASE:-}
     volumes:
       - grape-dev-data:/app/data
       # Issue #7417（C5 灰度阶段一）：worker 跑 agent 执行环境，只读消费 configs。

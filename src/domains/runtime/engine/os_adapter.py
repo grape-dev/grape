@@ -620,7 +620,8 @@ _TASK_CMDLINE_RE = _re.compile(
     r"(?<![A-Za-z0-9_])(?:%s)(?![A-Za-z_])"
     % "|".join(_re.escape(m) for m in _TASK_CMDLINE_MARKERS))
 
-_STATE_FIELD, _PPID_FIELD, _PGID_FIELD, _STARTTIME_FIELD = 0, 1, 2, 19
+_STATE_FIELD, _PPID_FIELD, _PGID_FIELD, _SESSION_FIELD = 0, 1, 2, 3
+_STARTTIME_FIELD = 19
 _STAT_TAIL_MIN_FIELDS = _STARTTIME_FIELD + 1
 
 _DELETED_SUFFIX = " (deleted)"
@@ -648,12 +649,42 @@ def _proc_stat_tail(pid: int) -> list | None:
         return None
 
 
+def parse_proc_stat(raw: str) -> "tuple[int, int, int, int] | None":
+    try:
+        head, tail = raw.rsplit(")", 1)
+        pid = int(head.split("(", 1)[0].strip())
+        fields = tail.split()
+        return pid, int(fields[1]), int(fields[2]), int(fields[3])
+    except Exception:
+        return None
+
+
+def proc_stat_info(pid: int) -> "tuple[int, int, int, int] | None":
+    if _IS_WINDOWS or not os.path.isdir("/proc"):
+        return None
+    try:
+        with open(f"/proc/{int(pid)}/stat", "rb") as f:
+            return parse_proc_stat(f.read().decode("utf-8", "replace"))
+    except Exception:
+        return None
+
+
 def proc_ppid(pid: int) -> int:
     tail = _proc_stat_tail(pid)
     try:
         return int(tail[_PPID_FIELD]) if tail else 0
     except Exception:
         return 0
+
+
+def proc_session(pid: int) -> int | None:
+    info = proc_stat_info(pid)
+    return info[3] if info else None
+
+
+def proc_pgrp(pid: int) -> int | None:
+    info = proc_stat_info(pid)
+    return info[2] if info else None
 
 
 def proc_pgid(pid: int) -> int | None:
@@ -702,6 +733,23 @@ def proc_cmdline(pid: int) -> str:
         return ""
 
 
+def proc_environ(pid: int) -> dict:
+    if _IS_WINDOWS:
+        return {}
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            raw = f.read()
+    except Exception:
+        return {}
+    out = {}
+    for entry in raw.split(b"\x00"):
+        key, sep, value = entry.partition(b"=")
+        if not sep or not key:
+            continue
+        out[key.decode("utf-8", "replace")] = value.decode("utf-8", "replace")
+    return out
+
+
 def ancestor_pids(pid: int, limit: int = 64) -> set:
     seen = set()
     cur = int(pid or 0)
@@ -711,11 +759,15 @@ def ancestor_pids(pid: int, limit: int = 64) -> set:
     return seen
 
 
-def _live_pids() -> list:
+def iter_proc_pids() -> list:
     try:
         return [int(n) for n in os.listdir("/proc") if n.isdigit()]
     except OSError:
         return []
+
+
+def _live_pids() -> list:
+    return iter_proc_pids()
 
 
 def _proc_snapshot() -> list:

@@ -7,14 +7,14 @@
 <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png">
 <link rel="icon" type="image/png" sizes="48x48" href="/static/favicon-48.png">
 <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon-180.png">
-<link rel="stylesheet" href="/static-vue/assets/css/tokens.css?v=3">
-<link rel="stylesheet" href="/static-vue/assets/css/app.css?v=18">
+<link rel="stylesheet" href="/static-vue/assets/css/tokens.css?v=13">
+<link rel="stylesheet" href="/static-vue/assets/css/app.css?v=33">
 <!-- view 级样式合并产物：阻塞加载，避免首帧无样式（见 vite closeBundle）-->
-<link rel="stylesheet" href="/static-vue/assets/viewcss/all-views.css?v=478">
-<link rel="stylesheet" href="/static-vue/assets/css/auth.css?v=1">
+<link rel="stylesheet" href="/static-vue/assets/viewcss/all-views.css?v=531">
+<link rel="stylesheet" href="/static-vue/assets/css/auth.css?v=3">
 <link rel="stylesheet" href="/static-vue/vendor/select2.min.css?v=1">
-<link rel="stylesheet" href="/static/workbench.css?v=49">
-<link rel="stylesheet" href="/static/workbench-views.css?v=175">
+<link rel="stylesheet" href="/static/workbench.css?v=51">
+<link rel="stylesheet" href="/static/workbench-views.css?v=185">
 <script>
 // Early theme application — prevents flash of unstyled content (FOUC).
 // Reads localStorage 'grapeTheme' before DOM renders. Default: Liquid Glass (apple).
@@ -24,9 +24,82 @@
 (function(){var p=new URLSearchParams(location.search);if(localStorage.getItem('token')||p.get('token')||p.get('exchange_code'))document.documentElement.setAttribute('data-logged-in','1');})();
 // Early i18n loading — hide [data-i18n] elements until i18n.js applies translations.
 // Only for non-zh users (zh fallback text in HTML is already correct).
-(function(){var lang=localStorage.getItem('grapeLang')||((location.pathname.indexOf('/en')===0)?'en':'zh');if(lang!='zh')document.documentElement.classList.add('i18n-loading');window.__I18N_CACHE_VER__='290';})();
+(function(){var lang=localStorage.getItem('grapeLang')||((location.pathname.indexOf('/en')===0)?'en':'zh');if(lang!='zh')document.documentElement.classList.add('i18n-loading');window.__I18N_CACHE_VER__='305';})();
 // i18n 加载超时兜底：5 秒后强制移除隐藏状态
 setTimeout(function(){document.documentElement.classList.remove('i18n-loading');},5000);
+</script>
+<script>
+(function () {
+  try {
+    if (!window.__bootErrors) window.__bootErrors = [];
+    var _bootRec = function (info) {
+      try {
+        if (!info || typeof info !== 'object') return;
+        window.__bootErrors.push({
+          type: info.type || 'error',
+          source: info.source || '',
+          message: info.message || '',
+          ts: new Date().getTime()
+        });
+        console.error('[boot-error] 启动异常登记（type=' + (info.type || 'error') + ' source=' + (info.source || 'unknown') + '）：' + (info.message || '(no message)'));
+      } catch (e) {}
+    };
+    var BOOT_CRITICAL_SRC = /(^|\/)(i18n|browser-check|faro|api|pwd-blocklist|worker-name|deeplink|platform-icons|repo-search|app|auto-recovery|host-status)\.js(\?|$)/;
+    var _isBootCritical = function (src) {
+      try { return !!src && BOOT_CRITICAL_SRC.test(String(src)); } catch (e) { return false; }
+    };
+    window.addEventListener('error', function (ev) {
+      try {
+        if (!ev) return;
+        var t = ev.target;
+        if (t && t !== window && (t.src || t.href)) {
+          if (t.__bootErrCounted) return;
+          if (String(t.tagName || '').toLowerCase() !== 'script') return;
+          if (!_isBootCritical(t.src)) return;
+          t.__bootErrCounted = true;
+          _bootRec({ type: 'script', source: (t.src || ''), message: '启动关键脚本加载失败：' + (t.src || '') });
+          return;
+        }
+        var msg = (ev.message || (ev.error && ev.error.message) || 'unknown error');
+        _bootRec({ type: 'error', source: (ev.filename || 'inline'), message: msg });
+      } catch (e) {}
+    }, true);
+    window.addEventListener('unhandledrejection', function (ev) {
+      try {
+        var r = (ev && (ev.reason || (ev.promise && ev.promise.reason))) || null;
+        _bootRec({
+          type: 'unhandledrejection',
+          source: 'promise',
+          message: (r && (r.message || String(r))) || 'unhandled rejection'
+        });
+      } catch (e) {}
+    });
+  } catch (e) {}
+})();
+window.app = window.app || (function () {
+  function _hashNav(view, param) {
+    try {
+      var h = '#' + view + (param !== undefined && param !== null ? '/' + encodeURIComponent(param) : '');
+      if (window.location.hash !== h) window.location.hash = h;
+    } catch (e) {}
+  }
+  return {
+    nav: _hashNav,
+    goToRepos: function () { _hashNav('repos'); },
+    toggleSidebar: function () {},
+    toggleRepoPicker: function () {},
+    _toggleUserMenu: function () {},
+    _toggleOrgDropdown: function () {},
+    _toggleTbUserMenu: function () {},
+    clearSidebarRepoSearch: function () {},
+    switchRepo: function () {},
+    pickSidebarRepo: function () {},
+    filterSidebarRepos: function () {},
+    closeHelp: function () {},
+    openHelpNewTab: function () {},
+    toggleHelpFullscreen: function () {}
+  };
+})();
 </script>
 <style>
 /* Default: show login overlay, hide workbench (sidebar+mainView) */
@@ -77,7 +150,7 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
    浅色/深色的取值差异收在每个面板自己的 --rp-* 变量里，其余规则只引用变量。 */
 .sb-repopanel{--rp-max-h:460px;--rp-min-w:280px;--rp-edge:8px;--rp-gap:8px;
   --rp-fg:#1d1d1f;--rp-line:#e7e7e7;--rp-sel:#f0f5ff;--rp-hover:#f5f5f7;--rp-muted:#86868b;
-  --rp-blue:#0071e3;--rp-pin:#f0b429;
+  --rp-blue:#0071e3;--rp-pin:#8145b5;--rp-pin-idle:#8b929e;
   position:fixed;z-index:10001;display:flex;flex-direction:column;max-height:var(--rp-max-h);
   box-sizing:border-box;padding:16px 12px 12px;border:1px solid var(--rp-line);border-radius:14px;background:var(--c);
   color:var(--rp-fg);box-shadow:0 1px 2px rgba(0,0,0,.04),0 8px 24px -12px rgba(0,0,0,.18);overflow:hidden}
@@ -135,12 +208,12 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
   stroke-linecap:round;stroke-linejoin:round}
 .sb-repoopt-empty{padding:12px 6px;font-size:12px;color:var(--rp-muted)}
 .sb-repoopt-pin{flex-shrink:0;width:24px;height:24px;display:inline-flex;align-items:center;justify-content:center;
-  border:none;border-radius:6px;background:transparent;color:#c7c7cc;line-height:1;cursor:pointer}
+  border:none;border-radius:6px;background:transparent;color:var(--rp-pin-idle);line-height:1;cursor:pointer}
 .sb-repoopt-pin svg{width:16px;height:16px;display:block;fill:none;stroke:currentColor;
   stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
-.sb-repoopt-pin:hover{background:rgba(0,0,0,.06);color:var(--rp-pin)}
+.sb-repoopt-pin:hover{background:rgba(0,0,0,.06);color:var(--rp-fg)}
 .sb-repoopt-pin.on{color:var(--rp-pin)}
-.sb-repoopt-pin.on svg{width:18px;height:18px;fill:currentColor;stroke:none}
+.sb-repoopt-pin.on svg{fill:currentColor;stroke:none}
 [data-theme-mode="dark"] .sb-repoopt-open:hover,
 [data-theme-mode="dark"] .sb-repoopt-pin:hover,
 [data-theme-mode="dark"] .sb-repofoot-item:hover{background:var(--b)}
@@ -306,52 +379,141 @@ html.i18n-loading [data-i18n-placeholder]::placeholder{color:transparent}
   var _t = function (k, fb, vars) {
     try { return (window.I18N && I18N.t) ? I18N.t(k, vars || null, fb) : fb; } catch (e) { return fb; }
   };
-  setTimeout(function () {
+  var _timer = null;
+  function _arm(delay) {
+    if (_timer && typeof clearTimeout === 'function') { try { clearTimeout(_timer); } catch (e) {} }
+    var wait = (typeof delay === 'number' && delay > 0) ? delay : 0;
+    _timer = setTimeout(function () {
+      _timer = null;
+      _checkBoot();
+    }, wait);
+    return _timer;
+  }
+  window.__bootWatchdogRearm = function () { return _arm(BOOT_WATCHDOG_MS); };
+  function _hasLoggedInAttr() {
+    try { return !!(document.documentElement && document.documentElement.hasAttribute('data-logged-in')); } catch (e) { return false; }
+  }
+  function _mainViewVisible() {
     try {
-      // 只在应用内页（/app/...）启用；登录/注册页没有 #pageContent.loading，误报会挡住表单
-      if (location.pathname.indexOf('/app') !== 0) return;
-      // Issue #4338：低于基线的浏览器已由 browser-check.js 给出升级提示页，
-      // 不再叠加 30s「重试」入口（重试必然复现）。
-      if (window.__GRAPE_BROWSER_UNSUPPORTED__) return;
-      // 登录页不是「加载中」：showLogin() 已进入登录路径（__grapeLoginShown），
-      // 且登录卡真的渲染出了内容（#loginVueHost 由 static-vue/viewjs/login-view.js 挂载）。
-      // 只看标志不够：登录卡模块加载失败时只剩空容器，跳过就变成静默白屏（无提示、
-      // 无 [boot-watchdog] 日志、无 RUM 工单）；这时必须继续走下面的判据给出重试入口。
-      // 不用 #loginView 可见性做兜底：该节点默认没有 hid，只有 showApp() 会加，
-      // 「没有 hid」等价于「入口脚本没跑到 showApp」，会把 app.js 没执行这类故障一起放过。
-      try {
-        if (window.__grapeLoginShown) {
-          var _lh = document.getElementById('loginVueHost');
-          if (_lh && _lh.children.length) return;
-        }
-      } catch (e) {}
-      if (window._currentView) return;
-      var pc = document.getElementById('pageContent');
-      if (!pc || !pc.querySelector('.loading')) return;
-      // 登录路径上 #pageContent 在 #mainView 里，showLogin() 已把它 display:none：
-      // 重试入口必须落到可见的登录容器，否则只有日志和 RUM、用户看不到任何提示。
-      var _target = pc;
-      if (window.__grapeLoginShown) {
-        var _lv2 = document.getElementById('loginView');
-        if (_lv2) _target = _lv2;
+      var mv = document.getElementById('mainView');
+      if (!mv) return false;
+      if (!window.getComputedStyle) return true;
+      return window.getComputedStyle(mv).display !== 'none';
+    } catch (e) { return true; }
+  }
+  function _pcIsLoadingOnly(pc) {
+    if (!pc) return false;
+    if (pc.children && typeof pc.children.length === 'number') {
+      if (pc.children.length !== 1) return false;
+      var only = pc.children[0];
+      if (only && only.classList && typeof only.classList.contains === 'function') {
+        return only.classList.contains('loading') || only.classList.contains('tiny-loading-tip');
       }
-      var _secs = Math.round(BOOT_WATCHDOG_MS / 1000);
-      console.warn('[boot-watchdog] 页面初始化超过 ' + _secs + ' 秒，显示重试入口（不自动重载）');
-      _target.innerHTML = '<div style="padding:32px;max-width:520px;margin:0 auto;font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center">' +
-        '<div style="font-size:15px;font-weight:600;color:var(--t1,#1d1d1f);margin-bottom:8px">' + _t('app.boot.watchdog_title', '页面还在加载') + '</div>' +
-        '<div style="font-size:13px;color:var(--t3,#6e6e73);line-height:1.6;margin-bottom:16px">' + _t('app.boot.watchdog_body', '服务端响应较慢，已等待 ' + _secs + ' 秒。可以再等一下，或点下方按钮重试。', { secs: _secs }) + '</div>' +
-        '<button id="bwRetry" style="padding:10px 18px;border:none;border-radius:10px;background:var(--a,#0071e3);color:#fff;font-size:13px;font-weight:600;cursor:pointer;margin-right:8px">' + _t('app.boot.watchdog_retry', '重试') + '</button>' +
-        '<button id="bwClear" style="padding:10px 18px;border:1px solid var(--bd,#d2d2d7);border-radius:10px;background:var(--bg,#fff);color:var(--t1,#1d1d1f);font-size:13px;font-weight:600;cursor:pointer">' + _t('app.boot.watchdog_clear', '清除缓存并重载') + '</button>' +
-        '</div>';
-      var r = document.getElementById('bwRetry');
-      if (r) r.onclick = function () { window.location.reload(); };
-      var c = document.getElementById('bwClear');
-      if (c) c.onclick = function () {
-        try { localStorage.clear(); } catch (e) {}
-        try { sessionStorage.clear(); } catch (e) {}
-        window.location.reload();
-      };
-    } catch (e) { /* 看门狗不得影响页面 */ }
+    }
+    if (typeof pc.querySelector === 'function') {
+      return !!(pc.querySelector('.loading') || pc.querySelector('.tiny-loading-tip'));
+    }
+    return false;
+  }
+  function _bootClassify() {
+    if (location.pathname.indexOf('/app') !== 0) return null;
+    if (window.__GRAPE_BROWSER_UNSUPPORTED__) return null;
+    var loginShown = !!window.__grapeLoginShown;
+    if (loginShown) {
+      var _lh = document.getElementById('loginVueHost');
+      if (_lh && _lh.children && _lh.children.length) return null;
+    }
+    var pc = document.getElementById('pageContent');
+    var pcLoading = _pcIsLoadingOnly(pc);
+    if (window._currentView && !pcLoading) return null;
+    if (_hasLoggedInAttr()) {
+      if (!_mainViewVisible() || !pcLoading) return null;
+      return { bootState: 'app_boot', target: pc };
+    }
+    if (loginShown) {
+      return { bootState: 'login_card', target: document.getElementById('loginView') || pc };
+    }
+    if (pcLoading) {
+      var _lv2 = document.getElementById('loginView');
+      return { bootState: 'entry_script',
+               target: (_lv2 && !(_lv2.children && _lv2.children.length)) ? _lv2 : pc };
+    }
+    return null;
+  }
+  function _bootReschedule() {
+    var startedAt = window.__bootStartedAt;
+    if (typeof startedAt === 'number' && startedAt > 0) {
+      var elapsed = Date.now() - startedAt;
+      if (elapsed < BOOT_WATCHDOG_MS) { _arm(BOOT_WATCHDOG_MS - elapsed); return true; }
+    }
+    return false;
+  }
+  function _bootCollectErrors() {
+    var errs = (window.__bootErrors && window.__bootErrors.length) ? window.__bootErrors : null;
+    var firstType = errs ? (errs[0].type || 'unknown') : '';
+    var list = [];
+    if (errs) {
+      for (var i = 0; i < errs.length; i++) {
+        var be = errs[i] || {};
+        list.push(be.message || be.source || 'unknown');
+      }
+    }
+    return { errs: errs, firstType: firstType, errList: list.join(' | ') };
+  }
+  function _bootReportFaro(errs, firstErrType) {
+    try {
+      var _faroApi = (window.faro && window.faro.api) || (window.__faro && window.__faro.api) || null;
+      if (_faroApi && typeof _faroApi.pushEvent === 'function') {
+        _faroApi.pushEvent('boot_watchdog_triggered', {
+          boot_errors_present: errs ? 1 : 0,
+          boot_error_count: errs ? errs.length : 0,
+          first_error_type: firstErrType,
+        });
+      }
+    } catch (eFaro) {}
+  }
+  function _bootRender(target, bootState, info) {
+    var _secs = Math.round(BOOT_WATCHDOG_MS / 1000);
+    var _bootErrs = info.errs;
+    var _titleKey = _bootErrs ? 'app.boot.watchdog_error_title' : 'app.boot.watchdog_title';
+    var _titleFb = _bootErrs ? '页面加载出错' : '页面还在加载';
+    var _bodyKey = _bootErrs ? 'app.boot.watchdog_error_body' : 'app.boot.watchdog_body';
+    var _bodyFb = _bootErrs
+      ? '检测到页面启动异常，请重试或清除缓存后重新加载。'
+      : '服务端响应较慢，已等待 ' + _secs + ' 秒。可以再等一下，或点下方按钮重试。';
+    console.warn('[boot-watchdog] 页面初始化超过 ' + _secs + ' 秒，显示重试入口（不自动重载） boot_state=' + bootState +
+      (_bootErrs ? '；启动异常存在（boot_errors_present=1，共 ' + _bootErrs.length + ' 条）：' + info.errList
+                 : '；未观测到启动异常（boot_errors_present=0）'));
+    target.innerHTML = '<div style="padding:32px;max-width:520px;margin:0 auto;font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center">' +
+      '<div style="font-size:15px;font-weight:600;color:var(--t1,#1d1d1f);margin-bottom:8px">' + _t(_titleKey, _titleFb) + '</div>' +
+      '<div style="font-size:13px;color:var(--t3,#6e6e73);line-height:1.6;margin-bottom:16px">' + _t(_bodyKey, _bodyFb, _bootErrs ? null : { secs: _secs }) + '</div>' +
+      '<button id="bwRetry" style="padding:10px 18px;border:none;border-radius:10px;background:var(--a,#0071e3);color:#fff;font-size:13px;font-weight:600;cursor:pointer;margin-right:8px">' + _t('app.boot.watchdog_retry', '重试') + '</button>' +
+      '<button id="bwClear" style="padding:10px 18px;border:1px solid var(--bd,#d2d2d7);border-radius:10px;background:var(--bg,#fff);color:var(--t1,#1d1d1f);font-size:13px;font-weight:600;cursor:pointer">' + _t('app.boot.watchdog_clear', '清除缓存并重载') + '</button>' +
+      '</div>';
+    var r = document.getElementById('bwRetry');
+    if (r) r.onclick = function () { window.location.reload(); };
+    var c = document.getElementById('bwClear');
+    if (c) c.onclick = function () {
+      try { localStorage.clear(); } catch (e) {}
+      try { sessionStorage.clear(); } catch (e) {}
+      window.location.reload();
+    };
+  }
+  function _checkBoot() {
+    try {
+      var state = _bootClassify();
+      if (!state || !state.target) return;
+      if (_bootReschedule()) return;
+      if (window.__bootWatchdogReported) return;
+      window.__bootWatchdogReported = true;
+      var info = _bootCollectErrors();
+      _bootReportFaro(info.errs, info.firstType);
+      _bootRender(state.target, state.bootState, info);
+    } catch (e) {}
+  }
+  _timer = setTimeout(function () {
+    _timer = null;
+    _checkBoot();
   }, BOOT_WATCHDOG_MS);
 })();
 document.addEventListener('DOMContentLoaded', function(){
@@ -363,10 +525,25 @@ document.addEventListener('DOMContentLoaded', function(){
 // （内部取 I18N.getLang() 已提交状态），不得用 event.detail.lang——首个派发早于
 // loadPacks，语言包全失败时状态不提交，detail.lang 会点亮未生效语言。
 window.addEventListener('grape:langchange', function(){ _updateAppLangLabel(); });
+function _i18nOk(){
+  return typeof I18N!=='undefined' && I18N && typeof I18N.getLang==='function'
+    && typeof I18N.t==='function';
+}
+function _langNoI18N(){
+  try{
+    var l=localStorage.getItem('grapeLang');
+    if(!l) l=(location.pathname.indexOf('/en')===0)?'en':'zh';
+    return l==='en'?'en':'zh';
+  }catch(e){ return 'zh'; }
+}
 // 语言切换按钮：根据当前语言显示"EN"或"中文"（与 auth.js _updateLangSwitch 逻辑一致）
 function _updateLoginLangLabel(){
   var el=document.getElementById('langSwitchLabel');
   if(!el)return;
+  if(!_i18nOk()){
+    el.textContent=_langNoI18N()==='zh'?'EN':'中文';
+    return;
+  }
   var lang=I18N.getLang();
   var key='app.login.'+(lang==='zh'?'lang_switch_en':'lang_switch_zh');
   var val=I18N.t(key);
@@ -374,6 +551,13 @@ function _updateLoginLangLabel(){
   el.textContent=val;
 }
 function _toggleLoginLang(){
+  if(!_i18nOk()){
+    var l=_langNoI18N();
+    var newLang0=l==='zh'?'en':'zh';
+    try{ localStorage.setItem('grapeLang',newLang0); }catch(e){}
+    _updateLoginLangLabel();
+    return;
+  }
   var newLang=I18N.getLang()==='zh'?'en':'zh';
   I18N.setLang(newLang).then(function(){
     _updateLoginLangLabel();
@@ -381,7 +565,7 @@ function _toggleLoginLang(){
 }
 // 应用内语言切换（双按钮模式，借鉴 grape.example.com）
 function _updateAppLangLabel(){
-  var lang = I18N.getLang();
+  var lang = _i18nOk() ? I18N.getLang() : _langNoI18N();
   // 更新所有语言切换组件的 active 状态
   ['tbLangToggle', 'lobbyLangToggle'].forEach(function(toggleId) {
     var toggle = document.getElementById(toggleId);
@@ -399,6 +583,11 @@ function _updateAppLangLabel(){
   }
 }
 function _setAppLang(lang){
+  if (!_i18nOk()) {
+    try { localStorage.setItem('grapeLang', lang === 'en' ? 'en' : 'zh'); } catch (e) {}
+    _updateAppLangLabel();
+    return;
+  }
   if (lang === I18N.getLang()) return;
   // I18N.setLang 内部调 applyI18nToDOM 更新所有 [data-i18n] 元素文本
   // 引导页动态内容已加 data-i18n 标记，不需要重新渲染
@@ -407,7 +596,7 @@ function _setAppLang(lang){
   });
 }
 function _toggleAppLang(){
-  var newLang = I18N.getLang() === 'zh' ? 'en' : 'zh';
+  var newLang = (_i18nOk() ? I18N.getLang() : _langNoI18N()) === 'zh' ? 'en' : 'zh';
   _setAppLang(newLang);
 }
 // 需求3: 重置密码成功后跳转登录页时显示提示
@@ -422,12 +611,12 @@ function _toggleAppLang(){
     function _showResetNotice(){
       // 用 Toast 而不是错误元素（避免误导用户以为输入有错）
       if(typeof app!=='undefined' && app.showToast){
-        app.showToast(I18N.t('app.login.toast_password_reset_notice'), '', 5000);
+        app.showToast((typeof I18N !== 'undefined' && I18N && typeof I18N.t === 'function') ? I18N.t('app.login.toast_password_reset_notice') : (_langNoI18N()==='zh' ? '密码已重置，请使用新密码登录' : 'Password has been reset. Please sign in with your new password.'), '', 5000);
       } else {
         // app.js 尚未加载（登录页场景）— 用 inline toast 兜底
         var t=document.createElement('div');
         t.style.cssText='position:fixed;top:24px;left:50%;transform:translateX(-50%);z-index:9999;padding:12px 24px;border-radius:10px;background:rgba(0,0,0,0.8);color:#fff;font-size:14px;font-weight:500;box-shadow:0 4px 16px rgba(0,0,0,0.2);max-width:90vw;text-align:center';
-        t.textContent=I18N.t('app.login.toast_password_reset_notice');
+        t.textContent=(typeof I18N !== 'undefined' && I18N && typeof I18N.t === 'function') ? I18N.t('app.login.toast_password_reset_notice') : (_langNoI18N()==='zh' ? '密码已重置，请使用新密码登录' : 'Password has been reset. Please sign in with your new password.');
         document.body.appendChild(t);
         setTimeout(function(){if(t.parentNode)t.parentNode.removeChild(t);},5000);
       }
@@ -455,37 +644,37 @@ function _toggleAppLang(){
 <script src="/static-vue/vendor/echarts.min.js?v=1" defer></script><!-- 可观测性图表（vendored，不走 CDN） -->
 <script src="/static/js/vendor/faro-web-sdk.iife.js?v=1" defer></script><!-- Faro RUM（vendored，上报走 /faro/collect 反代，端点常量见 faro.js；线上旧产物 /api/faro/collect 由后端双前缀兼容；服务端未配 GRAPE_FARO_UPSTREAM 时整块移除，见 frontend_flags.apply_faro_toggle） -->
 <script src="/static/js/vendor/faro-web-tracing.iife.js?v=1" defer></script><!-- Faro 追踪（fetch 注入 traceparent，前后端 trace 关联） -->
-<script src="/static/js/faro.js?v=9" defer></script><!-- Faro 初始化（在 app.js 之前，尽早捕获异常/日志） -->
-<script src="/static/js/api.js?v=46" defer></script>
+<script src="/static/js/faro.js?v=10" defer></script><!-- Faro 初始化（在 app.js 之前，尽早捕获异常/日志） -->
+<script src="/static/js/api.js?v=47" defer></script>
 <script src="/static/js/pwd-blocklist.js?v=3" defer></script><!-- 改密/设密预检消费（复核 #3） -->
 <script src="/static/js/worker-name.js?v=2" defer></script><!-- worker 显示名统一取值（Issue #701：rc.name 唯一来源 + 空名占位） -->
-<script type="module" src="/static-vue/viewjs/dashboard-view.js?v=bd43fbc4"></script>
-<script type="module" src="/static-vue/viewjs/pipeline.js?v=ca81f1ad"></script>
-<script type="module" src="/static-vue/viewjs/agent-view.js?v=0958722d"></script>
-<script type="module" src="/static-vue/viewjs/event-view.js?v=480b8780"></script><script type="module" src="/static-vue/viewjs/chat-view.js?v=ebb60956"></script><script type="module" src="/static-vue/viewjs/im-channel.js?v=a80d8ef4"></script>
-<script type="module" src="/static-vue/viewjs/repos-view.js?v=0a6e9821"></script>
-<script type="module" src="/static-vue/viewjs/issues-view.js?v=f831316b"></script>
-<script type="module" src="/static-vue/viewjs/account-view.js?v=0442ad53"></script>
+<script type="module" src="/static-vue/viewjs/dashboard-view.js?v=897cba8a"></script>
+<script type="module" src="/static-vue/viewjs/pipeline.js?v=f741a74b"></script>
+<script type="module" src="/static-vue/viewjs/agent-view.js?v=e21ee0e7"></script>
+<script type="module" src="/static-vue/viewjs/event-view.js?v=ed91ea44"></script><script type="module" src="/static-vue/viewjs/chat-view.js?v=2c07a34f"></script><script type="module" src="/static-vue/viewjs/im-channel.js?v=a80d8ef4"></script>
+<script type="module" src="/static-vue/viewjs/repos-view.js?v=a54cff73"></script>
+<script type="module" src="/static-vue/viewjs/issues-view.js?v=73c0d056"></script>
+<script type="module" src="/static-vue/viewjs/account-view.js?v=218f52eb"></script>
 <script type="module" src="/static-vue/viewjs/permissions-view.js?v=780f18de"></script>
-<script type="module" src="/static-vue/viewjs/scene-market.js?v=a3332c91"></script>
-<script type="module" src="/static-vue/viewjs/skills-view.js?v=6c3dfd79"></script>
-<script type="module" src="/static-vue/viewjs/plugins.js?v=4545b561"></script>
-<script type="module" src="/static-vue/viewjs/knowledge-view.js?v=761315b5"></script>
-<script type="module" src="/static-vue/viewjs/runtimes-view.js?v=375c6d70"></script>
-<script type="module" src="/static-vue/viewjs/observability-view.js?v=6ffabec8"></script>
-<script type="module" src="/static-vue/viewjs/organizations.js?v=f145b2bc"></script>
+<script type="module" src="/static-vue/viewjs/scene-market.js?v=df2a1544"></script>
+<script type="module" src="/static-vue/viewjs/skills-view.js?v=0b0a733a"></script>
+<script type="module" src="/static-vue/viewjs/plugins.js?v=5fb323ab"></script>
+<script type="module" src="/static-vue/viewjs/knowledge-view.js?v=c6546dbe"></script>
+<script type="module" src="/static-vue/viewjs/runtimes-view.js?v=28e53417"></script>
+<script type="module" src="/static-vue/viewjs/observability-view.js?v=6d55f273"></script>
+<script type="module" src="/static-vue/viewjs/organizations.js?v=295a3f1b"></script>
 <script type="module" src="/static-vue/viewjs/feedback-dialog.js?v=889fca0c"></script>
 <script type="module" src="/static-vue/viewjs/my-feedback.js?v=ab1be5a4"></script>
 <script type="module" src="/static-vue/viewjs/my-feedback-detail.js?v=f2bc0e2a"></script>
-<script type="module" src="/static-vue/viewjs/autopilot-view.js?v=3ed5efb5"></script>
-<script type="module" src="/static-vue/viewjs/sandbox-view.js?v=f331ed4e"></script>
+<script type="module" src="/static-vue/viewjs/autopilot-view.js?v=21b742e0"></script>
+<script type="module" src="/static-vue/viewjs/sandbox-view.js?v=009944b4"></script>
 <script src="/static/js/deeplink.js?v=1" defer></script><!-- 深链解析 /app/<owner>/<repo>/#tasks/N -->
 <script src="/static/js/platform-icons.js?v=3" defer></script><!-- 平台图标卡派生（D109 解耦：不写死 gitcode/github） -->
 <script src="/static/js/repo-search.js?v=1" defer></script><!-- Issue #4962：仓库名称搜索唯一匹配实现（侧边栏/工作台/服务端同口径），见 window.grapeRepoMatchesQuery -->
 <script src="/static/js/workbench-navigation.js?v=19" defer></script>
-<script src="/static/js/app.js?v=394" defer></script>
+<script src="/static/js/app.js?v=407" defer></script>
 <script type="module" src="/static-vue/viewjs/login-view.js?v=d2bee52d"></script>
-<script type="module" src="/static-vue/viewjs/onboarding-view.js?v=b6dc49c6"></script><script src="/static/js/auto-recovery.js?v=2" defer></script>
+<script type="module" src="/static-vue/viewjs/onboarding-view.js?v=ef3d877d"></script><script src="/static/js/auto-recovery.js?v=2" defer></script>
 <!-- Help Drawer -->
 <div class="help-overlay" id="helpOverlay" onclick="app.closeHelp()"></div>
 <div class="help-drawer" id="helpDrawer">

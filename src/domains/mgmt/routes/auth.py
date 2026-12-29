@@ -41,7 +41,8 @@ def refresh_token(request: Request, response: Response):
 
     
     from src.api.deps import get_user_status_cached, invalidate_user_cache
-    db_ver, status, _ = get_user_status_cached(uid)
+    invalidate_user_cache(uid)
+    db_ver, status, db_username = get_user_status_cached(uid)
     if token_ver != db_ver:
         raise HTTPException(status_code=401, detail={"code": 401, "error_code": "SESSION_REVOKED", "message": "会话已失效"})
     if status != 1:
@@ -51,7 +52,9 @@ def refresh_token(request: Request, response: Response):
             raise HTTPException(status_code=401, detail={"code": 401, "error_code": "ACCOUNT_DEACTIVATING", "message": "该账号正在注销中，暂时无法登录"})
         raise HTTPException(status_code=401, detail={"code": 401, "error_code": "ACCOUNT_DEACTIVATED", "message": "该账号已被停用，请联系管理员"})
 
-    
+    if db_username:
+        username = db_username
+
     old_max_exp = int(payload.get("max_exp", 0))
     old_login_provider = payload.get("login_provider", "")
     new_access_token = create_access_token(uid, username, db_ver, login_provider=old_login_provider)

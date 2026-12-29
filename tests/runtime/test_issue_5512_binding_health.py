@@ -285,6 +285,7 @@ def test_consecutive_unclaimed_keeps_binding(monkeypatch):
     _mk_task("t_i5512_deg", "queued",
              ago=svc._STALE_QUEUED_HARD_THRESHOLD + 60,
              pool=[55121], seq=EVT_BASE + 2, scene=SCENE, tag="qa")
+    # 绑定仍有效（避免走 unbound 快速失败分支）
     monkeypatch.setattr(bh, "scene_binding_state", lambda *a, **kw: {
         "scene_id": SCENE, "agent_type": "qa", "status": bh.BOUND,
         "declared_count": 1, "resolved_count": 1,

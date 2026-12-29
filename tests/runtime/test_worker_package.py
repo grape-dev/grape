@@ -32,6 +32,9 @@ def _clean_pkg_cache(monkeypatch, tmp_path):
 
     monkeypatch.setattr(wp, "WHEELS_DIR", wheels_dir)
     monkeypatch.setattr(wp, "_pip_download_wheels", _fake_download)
+    # 静态 jq 同样不联网：目录隔离到临时目录并关闭补下载（包内无 jq 时安装端回退在线包管理器）
+    monkeypatch.setattr(wp, "JQ_BIN_DIR", os.path.join(str(tmp_path), "jq"))
+    monkeypatch.setenv("GRAPE_JQ_BUNDLE", "0")
     yield
 
 class TestWorkerPackage:
@@ -52,6 +55,7 @@ class TestWorkerPackage:
         assert "grape-worker/scripts/codearts_cli_data_provision.sh" in names
         assert "grape-worker/src/api/merge_gate.py" in names
         assert "grape-worker/src/api/contracts_wiring.py" in names
+        assert "grape-worker/src/api/event_rule.py" in names
         assert "grape-worker/src/domains/runtime/engine/worktree_guard.py" in names
         assert "grape-worker/src/domains/runtime/agents/executor.py" in names
         assert "grape-worker/pyproject.toml" in names
@@ -332,6 +336,11 @@ class TestWorkerDependencyConsistency:
         declarations = self._declarations()
         for source, specs in declarations.items():
             assert "cryptography" in self._names(specs), f"{source} 未声明 cryptography"
+
+    def test_psutil_declared_in_all_worker_install_paths(self):
+        declarations = self._declarations()
+        for source, specs in declarations.items():
+            assert "psutil" in self._names(specs), f"{source} 未声明 psutil"
 
     def test_ruff_declared_in_all_worker_install_paths(self):
         declarations = self._declarations()

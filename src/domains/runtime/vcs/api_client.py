@@ -57,6 +57,7 @@ _REF_404_TTL_MIN = 60
 _REF_404_TTL_MAX = 300
 _REF_404_MAX_ENTRIES_ENV = "GRAPE_VCS_REF_404_MAX_ENTRIES"
 _REF_404_MAX_ENTRIES_DEFAULT = 10000
+REF_404_PERMANENT_TTL = 24 * 60 * 60
 
 
 def _ref_404_max_entries() -> int:
@@ -99,8 +100,9 @@ def get_cached_ref_404(repo_key: str, ident) -> "dict | None":
     return None
 
 
-def remember_ref_404(repo_key: str, ident, detail: str = "", *, warn: bool = True) -> dict:
-    ttl = ref_404_neg_cache_ttl()
+def remember_ref_404(repo_key: str, ident, detail: str = "", *, warn: bool = True,
+                     ttl: "int | None" = None) -> dict:
+    ttl = ref_404_neg_cache_ttl() if ttl is None else max(_REF_404_TTL_MIN, int(ttl))
     payload = {"error": "HTTP 404", "status_code": 404, "error_code": "ref_not_found",
                "detail": str(detail or "")[:_LOG_BODY_MAX], "neg_cached": True}
     now = time.monotonic()
@@ -456,6 +458,54 @@ def _native_issue_number(n):
     return native_issue_number(n)
 
 
+# open Issue 枚举的分页参数（Issue #7692 回填）。
+# B2 Critical：无硬编码默认值——env 未设时为 None（调用方必须显式传参或设 env）。
+# 生产部署必须设置以下 env 变量（见 docs/issue-7692/pending-values.md）。
+_OPEN_ISSUES_DEFAULT_PER_PAGE = (
+    int(_v) if (_v := os.environ.get("OPEN_ISSUES_PER_PAGE")) and _v.strip() else None
+)
+_OPEN_ISSUES_DEFAULT_MAX_PAGES = (
+    int(_v) if (_v := os.environ.get("OPEN_ISSUES_MAX_PAGES")) and _v.strip() else None
+)
+_OPEN_ISSUES_DEFAULT_TIMEOUT = (
+    int(_v) if (_v := os.environ.get("OPEN_ISSUES_TIMEOUT")) and _v.strip() else None
+)
+_OPEN_ISSUE_STATES = ("open", "opened", "active")
+
+
+def _open_issue_page_items(data) -> list:
+    """归一上游分页响应；带 error 即抛（不把故障伪装成没有 Issue）。"""
+    if isinstance(data, dict):
+        if "error" in data:
+            raise RuntimeError(_dedup_error_text(data))
+        _cand = data.get("data") if isinstance(data.get("data"), list) else (
+            data.get("items") or data.get("records") or [])
+        return _cand or []
+    return data if isinstance(data, list) else []
+
+
+def _open_issue_from_item(it) -> dict | None:
+    """单条归一为 number/title/user_login；PR、关闭态、缺少编号返回 None。"""
+    if not isinstance(it, dict):
+        return None
+    # GitHub 的 /issues 会同时返回 PR（带 pull_request），必须排除，否则 PR 号被当 Issue 补发。
+    if it.get("pull_request") or it.get("merge_request"):
+        return None
+    st = str(it.get("state") or "").lower()
+    if st and st not in _OPEN_ISSUE_STATES:
+        return None
+    n = it.get("number") or it.get("iid") or it.get("id")
+    if not n:
+        return None
+    _user = it.get("user") or it.get("author") or {}
+    _login = ""
+    if isinstance(_user, dict):
+        _login = str(_user.get("login") or _user.get("username") or "")
+    return {"number": _native_issue_number(n),
+            "title": str(it.get("title") or ""),
+            "user_login": _login}
+
+
 def _issue_label_names(issue) -> list:
     if not isinstance(issue, dict):
         return []
@@ -548,9 +598,12 @@ class VcsApiClient:
 
     def list_pr_comments(self, pr_number: int, per_page: int = 100,
                          max_pages: int = 20, timeout: int = 30) -> list:
+        if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
+            raise ValueError(f"PR number must be a positive integer: {pr_number!r}")
         card = self._platform_card()
         if card is None:
-            return []
+            raise RuntimeError(
+                f"PR comments unavailable: provider {self.provider!r} has no platform card")
         if card.dialect == "gitlab":
             _base = f"/projects/{self._project_path}/merge_requests/{pr_number}/notes"
         elif (getattr(card, "pr_comment_endpoint", "") or "pulls") == "issues":
@@ -562,7 +615,11 @@ class VcsApiClient:
         for _page in range(1, max_pages + 1):
             _resp = self._request(
                 "GET", f"{_base}?per_page={per_page}&page={_page}", timeout=timeout)
-            if not isinstance(_resp, list) or not _resp:
+            if not isinstance(_resp, list):
+                raise RuntimeError(
+                    f"PR comments unavailable: provider {self.provider!r} "
+                    f"returned {type(_resp).__name__} for PR #{pr_number} page {_page}")
+            if not _resp:
                 break
             if _resp == _prev:
                 break
@@ -593,6 +650,7 @@ class VcsApiClient:
             from src.domains.runtime.vcs.issue_create_fields import (
                 issue_create_native_fields)
             data.update(issue_create_native_fields(self.provider, priority, issue_type))
+        # D41/S61：issue 写端点形态按卡能力位派生（gitee 实弹观测：
         _form = card.api_auth == "query_token"
         if card.issue_write_form == "owner_param":
             data = dict(data)
@@ -603,7 +661,9 @@ class VcsApiClient:
             f"/repos/{self.owner}/{self.repo}/issues", "/issues"), data,
             form=_form, timeout=timeout)
 
-    def get_issue(self, issue_number: int, timeout: float = 30.0) -> dict:
+    def get_issue(self, issue_number: int, timeout: float = 30.0, *,
+                  quiet_404: bool = False,
+                  neg_cache_ttl: "int | None" = None) -> dict:
         from src.kernel.repo_key import to_repo_key
         _rk = to_repo_key(f"{self.owner}/{self.repo}", self.provider)
         _cached = get_cached_ref_404(_rk, issue_number)
@@ -616,7 +676,8 @@ class VcsApiClient:
             return d
         if isinstance(d, dict) and str(d.get("status_code", "")) == "404":
             return remember_ref_404(_rk, issue_number,
-                                    str(d.get("detail", "") or ""))
+                                    str(d.get("detail", "") or ""),
+                                    warn=not quiet_404, ttl=neg_cache_ttl)
         return d
 
     def _ability(self, name: str, default: bool = False) -> bool:
@@ -856,6 +917,51 @@ class VcsApiClient:
             return str(resp.get("state", "")).lower()
         return ""
 
+    def list_open_issues(self, max_pages: int | None = _OPEN_ISSUES_DEFAULT_MAX_PAGES,
+                         per_page: int | None = _OPEN_ISSUES_DEFAULT_PER_PAGE,
+                         timeout: int | None = _OPEN_ISSUES_DEFAULT_TIMEOUT,
+                         on_page=None) -> list:
+        """分页枚举 open Issue（Issue #7692 历史回填，只读）。
+
+        形态兼容 {data:[]}/items/records/list；state 只保留 open/opened/active；
+        PR 项（``pull_request``/``merge_request``）排除。上游错误抛 RuntimeError
+        （不把鉴权/运行故障伪装成「没有 Issue」）。``on_page(page)`` 在每页响应
+        到达后回调，供长枚举的调用方刷新活性心跳。
+
+        ``max_pages``/``per_page``/``timeout`` 为 None 时抛 ValueError——
+        生产部署必须通过 env 或显式传参设置（B2 Critical）。
+        """
+        if max_pages is None or per_page is None or timeout is None:
+            raise ValueError(
+                "list_open_issues requires max_pages, per_page, timeout — "
+                "set OPEN_ISSUES_MAX_PAGES / OPEN_ISSUES_PER_PAGE / OPEN_ISSUES_TIMEOUT "
+                "env vars or pass explicitly")
+        _out: list = []
+        _seen: set = set()
+        page = 1
+        while page <= max_pages:
+            data = self._request(
+                "GET",
+                self._generic_path(
+                    f"/repos/{self.owner}/{self.repo}/issues"
+                    f"?state=open&per_page={per_page}&page={page}",
+                    f"/issues?state=opened&per_page={per_page}&page={page}",
+                ), timeout=timeout)
+            items = _open_issue_page_items(data)
+            if on_page is not None:
+                on_page(page)
+            if not items:
+                break
+            for it in items:
+                issue = _open_issue_from_item(it)
+                if issue is None or issue["number"] in _seen:
+                    continue
+                _seen.add(issue["number"])
+                _out.append(issue)
+            if len(items) < per_page:
+                break
+            page += 1
+        return _out
 
     def create_pr(self, title: str, head: str, base: str, body: str = "",
                   origin_task: str = "") -> dict:
@@ -965,6 +1071,20 @@ class VcsApiClient:
     def list_prs_for_issue(self, issue_number, head: str = "",
                            state: str = "all", max_pages: int = 20,
                            per_page: int = 100) -> list | dict:
+        """按 Issue 定向反查关联 PR（优先 head 精确分支，再分页扫描命中即停）。
+
+        数万 PR 的仓库全量翻页会拖到墙钟超时，把已关联的 PR 漏成「无 PR」（Issue
+        #6813）。交付 PR 新建后坐落于列表最前，且多数 head 分支即 ``feat/issue-N``，
+        命中即停能把查询钉在极少请求内。未命中时回退有界分页扫描，覆盖与改造前
+        ``list_prs(state="all")`` 的全量路径（默认 20 页）一致，避免分支已合并/删除
+        或 head 非精确 ``feat/issue-N`` 的关联 PR 落在后页被漏判。PR↔Issue 关联口径
+        复用 ``extract_pr_issue_nums``（声明式关联、``/issues/N`` 与标题非自身裸
+        ``#N`` 参与；正文裸 ``#N`` 与评论背景不参与，且本方法不拉取 PR 评论），
+        与通知/对账同源。
+
+        head 探测失败（平台过滤报错）降级为未命中并继续扫描，仅当扫描同样失败才
+        返回 error：head 过滤异常不应把已交付任务判成查询失败（同 #6813 误杀族）。
+        """
         try:
             issue_number = int(issue_number)
         except (TypeError, ValueError):

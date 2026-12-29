@@ -17,6 +17,8 @@ from ..isolation.seccomp import SeccompProgram, NullSeccompProgram
 from ..alert import AlertEngine, NullAlertEngine
 from src.domains.runtime.agents.common.audit import AuditListener, NullAuditLogger, AuditEvent, AuditKind
 
+from .. import env_policy
+
 log = logging.getLogger("devops-bot")
 
 
@@ -133,10 +135,15 @@ def build_bwrap_argv(
         _all_env_keys |= set(proc_env.keys())
     for k in _all_env_keys:
         opts += ["--unsetenv", k]
+    _task_rw_raw = (proc_env or {}).get("GRAPE_TASK_RW_DIRS", "")
     if proc_env is not None:
         for k in safe_env:
+            if k == "GRAPE_TASK_RW_DIRS":
+                continue
             proc_env.pop(k, None)
     for k, v in safe_env.items():
+        if k == "GRAPE_TASK_RW_DIRS":
+            continue
         opts += ["--setenv", k, v]
 
     if seccomp_fd >= 0:
@@ -224,7 +231,6 @@ def build_bwrap_argv(
 
 
     _task_rw_dirs = {}
-    _task_rw_raw = (proc_env or {}).get("GRAPE_TASK_RW_DIRS", "")
     if _task_rw_raw:
         import json as _json
         try:
@@ -525,36 +531,14 @@ class BwrapSandbox:
         for k in ("PATH", "LANG", "PYTHONDONTWRITEBYTECODE", "PYTHONIOENCODING"):
             if k in os.environ:
                 env[k] = os.environ[k]
-        env.update(self._network.env())
         env["OTEL_TRACES_EXPORTER"] = "none"
         env["OTEL_LOGS_EXPORTER"] = "none"
         env["OTEL_METRICS_EXPORTER"] = "none"
-        if proc_env:
-            _BLOCKED_VARS = {
-                "GIT_SSH_COMMAND",
-                "HOME",
-                "GRAPE_TASK_RW_DIRS",
-            }
-            for k, v in proc_env.items():
-                if k not in _BLOCKED_VARS:
-                    env[k] = v
+        env.update(env_policy.build_agent_env(proc_env or {}))
+        env.pop("GIT_SSH_COMMAND", None)
+        env.update(self._network.env())
+        env.pop("GRAPE_TASK_RW_DIRS", None)
         env = self._credential.protect(env, self._get_credentials())
-        for k in list(env.keys()):
-            if k.endswith(("_TOKEN", "_SECRET", "_KEY", "_PASSWORD", "_CREDENTIALS")):
-                if k not in env:
-                    continue
-                _SAFE_TOKENS = {"GRAPE_API_KEY", "GRAPE_SESSION_TOKEN",
-                                "BOT_GITCODE_TOKEN", "USER_GITCODE_TOKEN",
-                                "HERMES_API_KEY",
-                                "HERMES_CUSTOM_OPENGW_CLOUDDEVELOPER_CLUB_API_KEY",
-                                "OPENCODE_API_KEY",
-                                "CODEARTS_API_KEY",
-                                "CODEARTS_CLI_AK", "CODEARTS_CLI_SK",
-                                "HUAWEICLOUD_SDK_AK", "HUAWEICLOUD_SDK_SK"}
-                _is_platform_token = (
-                    (k.startswith("BOT_") or k.startswith("USER_")) and k.endswith("_TOKEN"))
-                if k not in _SAFE_TOKENS and not _is_platform_token:
-                    env.pop(k, None)
         return env
 
     def _get_credentials(self) -> dict:

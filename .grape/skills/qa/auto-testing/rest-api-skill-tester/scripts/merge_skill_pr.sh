@@ -7,7 +7,7 @@
 # 测试通过后统一自动合并，不再区分只读/变更类。
 #
 # 用法：
-#   merge_skill_pr.sh <pr_number>
+#   merge_skill_pr.sh {pr_number}
 #
 # 环境变量（已由系统注入）：
 #   REPO_FULL_NAME     仓库全名 owner/repo（必填）

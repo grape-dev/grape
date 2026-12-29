@@ -1,5 +1,7 @@
 # Events 事件接口（/api/events）
 
+> This doc contains no real IP, domain, password, account or token.
+
 > 对外公开，认证：`get_current_user_or_api_key`。worker agent 结果获取核心。
 > scope（x-token-scope）：`GET /api/events/detail/{seq}` = **dual**；操作类
 > （terminate/redispatch/thread/chat/knowledge/stream） = **user_only**（`grape_` API Key / JWT；`tk_` → 403）。
@@ -196,6 +198,15 @@ Event 行引擎字段（Issue #6537）：`runtime_id / engine_type / task_id`。
 | 4xx | 400 `BAD_REQUEST` / `APP_REQUIRED`；403 `TOKEN_TYPE_NOT_ALLOWED`；413 `TOO_LARGE`；429 `RATE_LIMITED`；503 `OVERLOADED`（带 `retry_after`） |
 | 去重 | 同一 `event_id` 重复上报由 `INSERT IGNORE` 吞掉，`accepted` 仍计客户端视角已接收 |
 | 事件名 | 取 `src/domains/insight/track/catalog.py` 的 `EVENT_CATALOG`（如 `config.save`、`sys.heartbeat`、`ui.error`） |
+
+## POST /api/track/voice — 上报声音正文（已下线，统一走 POST /api/feedback）
+> scope（x-token-scope）：**dual**（`grape_` API Key / Web JWT；`tk_` → 403）
+> operation_id：`track_voice`
+
+> 用途：声音接入已下线，保留兼容路由；不再接收/写入声音正文，也不再作为建单来源。客户端统一改走 `POST /api/feedback`（传 `app_id` / `origin` / 必填 `repo_key`）。
+
+| 出参 | 410 `{"code": "VOICE_INGEST_RETIRED", "message": "...", "replacement": "/api/feedback"}`；不写入数据库，不建单 |
+| 4xx | 401 未认证；403 `TOKEN_TYPE_NOT_ALLOWED`（会话 token 不允许）；410 `VOICE_INGEST_RETIRED`（声音接入已下线） |
 
 ## POST /api/track/device-token — 为设备换取匿名上报令牌
 > scope（x-token-scope）：**dual**（`grape_` API Key / Web JWT / 会话 token）

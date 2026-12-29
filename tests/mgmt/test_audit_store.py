@@ -5,6 +5,8 @@ import threading
 import time
 import uuid
 
+import pytest
+
 from src.domains.mgmt.audit import queue as audit_queue
 from src.domains.mgmt.audit.queue import drain_once
 from src.domains.mgmt.audit.retention import cleanup
@@ -24,6 +26,90 @@ def _store(tmp_path):
     conn = sqlite3.connect(str(tmp_path / "audit.db"), check_same_thread=False)
     ensure_schema(conn, "sqlite")
     return conn, AuditStore(conn, dialect="sqlite")
+
+
+class _FakeMySQLCursor:
+    def __init__(self, state):
+        self.state = state
+        self.description = None
+        self._one = None
+        self._all = []
+
+    def execute(self, sql, params=None):
+        self.state["queries"].append((sql, params))
+        normalized = sql.strip().upper()
+        if normalized.startswith("SELECT * FROM AUDIT_LOGS LIMIT"):
+            self.description = [(name,) for name in self.state["columns"]]
+        elif "INFORMATION_SCHEMA.VIEWS" in normalized:
+            self._one = (1,) if self.state["view_exists"] else None
+        elif "INFORMATION_SCHEMA.STATISTICS" in normalized:
+            self._all = []
+        elif normalized.startswith("CREATE VIEW") and self.state["create_error"] is not None:
+            raise self.state["create_error"]
+        return None
+
+    def fetchone(self):
+        return self._one
+
+    def fetchall(self):
+        return self._all
+
+    def close(self):
+        pass
+
+
+class _FakeMySQLConnection:
+    def __init__(self, state):
+        self.state = state
+
+    def cursor(self):
+        return _FakeMySQLCursor(self.state)
+
+    def commit(self):
+        self.state["commits"] += 1
+
+
+def _mysql_state(view_exists=False, create_error=None):
+    from src.domains.mgmt.audit.store import _V2_COLUMNS
+
+    return {
+        "queries": [],
+        "view_exists": view_exists,
+        "create_error": create_error,
+        "columns": list(_V2_COLUMNS),
+        "commits": 0,
+    }
+
+
+def test_mysql_view_bootstrap_creates_only_when_absent_and_tolerates_race():
+    state = _mysql_state(view_exists=False)
+    ensure_schema(_FakeMySQLConnection(state), "mysql")
+    creates = [sql for sql, _ in state["queries"] if sql.upper().startswith("CREATE VIEW")]
+    assert len(creates) == 1
+    assert "audit_logs_admin_v" in creates[0]
+    assert all("OR REPLACE" not in sql.upper() for sql, _ in state["queries"])
+    assert state["commits"] == 1
+
+    state = _mysql_state(view_exists=True)
+    ensure_schema(_FakeMySQLConnection(state), "mysql")
+    creates = [sql for sql, _ in state["queries"] if sql.upper().startswith("CREATE VIEW")]
+    assert creates == []
+    assert state["commits"] == 1
+
+    state = _mysql_state(
+        view_exists=False,
+        create_error=RuntimeError(1050, "Table 'audit_logs_admin_v' already exists"),
+    )
+    ensure_schema(_FakeMySQLConnection(state), "mysql")
+    assert state["commits"] == 1
+
+    state = _mysql_state(
+        view_exists=False,
+        create_error=RuntimeError(1142, "CREATE VIEW command denied"),
+    )
+    with pytest.raises(RuntimeError):
+        ensure_schema(_FakeMySQLConnection(state), "mysql")
+    assert state["commits"] == 0
 
 
 def test_audit_store_concurrent_chain(tmp_path):

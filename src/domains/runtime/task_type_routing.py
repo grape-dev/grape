@@ -4,6 +4,7 @@ import re
 from typing import Iterable
 
 from src.kernel.config import log
+from src.kernel.agent_roles import ROLE_GENERATOR, ROLE_RELEASER, role_to_legacy, to_role
 
 from src.domains.runtime.pipeline.dispatch_closure import (
     decision_fail,
@@ -12,9 +13,9 @@ from src.domains.runtime.pipeline.dispatch_closure import (
 )
 
 TASK_TYPE_REQUIRED_NODES: dict[str, tuple[str, ...]] = {
-    "deploy-verify": ("sre",),
-    "fix": ("coding",),
-    "release": ("sre",),
+    "deploy-verify": (ROLE_RELEASER,),
+    "fix": (ROLE_GENERATOR,),
+    "release": (ROLE_RELEASER,),
 }
 
 TASK_TYPE_LABELS: dict[str, str] = {
@@ -34,8 +35,12 @@ def task_type_prefix(title: str) -> str:
     return prefix if prefix in TASK_TYPE_REQUIRED_NODES else ""
 
 
+def _required_legacy(required: Iterable[str]) -> tuple[str, ...]:
+    return tuple(role_to_legacy(to_role(req)) for req in required)
+
+
 def required_nodes_for_title(title: str) -> tuple[str, ...]:
-    return TASK_TYPE_REQUIRED_NODES.get(task_type_prefix(title), ())
+    return _required_legacy(TASK_TYPE_REQUIRED_NODES.get(task_type_prefix(title), ()))
 
 
 def _node_id(node: dict) -> str:
@@ -59,8 +64,9 @@ def scene_nodes(scene_id: str, repo_key: str = "") -> list[dict]:
 
 
 def _missing_nodes(nodes: Iterable[dict], required: Iterable[str]) -> list[str]:
-    present = {_node_id(n) for n in nodes}
-    return [req for req in required if req not in present]
+    present = {to_role(_node_id(n)) for n in nodes}
+    return [role_to_legacy(to_role(req)) for req in required
+            if to_role(req) not in present]
 
 
 def check_scene_for_task(title: str, scene_id: str, repo_key: str = "") -> dict:
@@ -69,7 +75,7 @@ def check_scene_for_task(title: str, scene_id: str, repo_key: str = "") -> dict:
     out = {
         "ok": True, "prefix": prefix,
         "label": TASK_TYPE_LABELS.get(prefix, ""),
-        "required": list(required), "missing": [],
+        "required": list(_required_legacy(required)), "missing": [],
         "scene_id": scene_id or "", "scene_found": bool(scene_id),
     }
     if not required:
@@ -88,7 +94,7 @@ def check_scene_for_task(title: str, scene_id: str, repo_key: str = "") -> dict:
 
 def matching_scenes_for_task(title: str, repo_key: str,
                              preferred_scene_id: str = "") -> list[dict]:
-    required = required_nodes_for_title(title)
+    required = TASK_TYPE_REQUIRED_NODES.get(task_type_prefix(title), ())
     if not required:
         return []
     try:
@@ -126,7 +132,7 @@ def select_scene_for_task(title: str, repo_key: str,
     prefix = task_type_prefix(title)
     required = TASK_TYPE_REQUIRED_NODES.get(prefix, ())
     out = {"mode": "preferred", "scene_id": preferred_scene_id or "",
-           "prefix": prefix, "required": list(required), "matched": []}
+           "prefix": prefix, "required": list(_required_legacy(required)), "matched": []}
     if not required:
         return out
     if preferred_scene_id:
@@ -143,7 +149,7 @@ def select_scene_for_task(title: str, repo_key: str,
     out["decision"] = (
         decision_proceed("scene_routing") if out["mode"] != "no_match"
         else decision_fail(
-            f"任务类型 [{prefix}] 未找到包含节点 {', '.join(required)} 的场景",
+            f"任务类型 [{prefix}] 未找到包含节点 {', '.join(_required_legacy(required))} 的场景",
             "scene_routing"))
     return out
 
