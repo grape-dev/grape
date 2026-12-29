@@ -515,6 +515,7 @@
             <button
               v-if="detailView.status === 'cancelled' || detailView.status === 'failed'"
               class="tsk-btn tsk-btn-primary"
+              :disabled="actionBusy"
               @click="resumeTask(detailView)"
             >
               <svg class="isk-act-ic" viewBox="0 0 24 24" aria-hidden="true">
@@ -3606,6 +3607,7 @@ function cancelTask(tk, event) {
   )
 }
 function resumeTask(tk) {
+  if (actionBusy.value) return
   withTaskLoading(
     function () {
       return API().post('/issues/' + tk.id + '/resume')
