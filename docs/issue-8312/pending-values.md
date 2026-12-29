@@ -11,7 +11,7 @@ When an optional variable is not set, the code uses a safe non-numeric behavior
 | Global bot config cache max entries | `GRAPE_GLOBAL_BOT_CONFIG_CACHE_MAX` | Reuse existing baseline repo-bot cache max entries |
 | Identity audit dedupe TTL | `GRAPE_USER_IDENTITY_AUDIT_TTL` | Reuse existing baseline repo-bot cache TTL |
 | Identity audit dedupe max entries | `GRAPE_USER_IDENTITY_AUDIT_MAX` | Reuse existing baseline repo-bot cache max entries |
-| Batch repair throttle | `GRAPE_IDENTITY_REPAIR_THROTTLE_SECONDS` | 0 (disabled; execute repair runs asynchronously) |
+| Batch repair throttle | `GRAPE_IDENTITY_REPAIR_THROTTLE_SECONDS` | 0 (disabled) |
 | Auto-upgrade blocked delay | `GRAPE_AUTO_UPGRADE_BLOCK_DELAY_SECONDS` | 0 (disabled) |
 | Auto-upgrade success delay | `GRAPE_AUTO_UPGRADE_SUCCESS_DELAY_SECONDS` | 0 (disabled) |
 | Metric outcome label max chars | `GRAPE_AGENT_IDENTITY_METRIC_LABEL_MAX_CHARS` | No truncation |

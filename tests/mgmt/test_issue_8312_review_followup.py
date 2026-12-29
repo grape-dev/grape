@@ -319,3 +319,33 @@ def test_repair_success_writes_audit_with_operator(monkeypatch):
     resolved = [c for c in calls if c[0] and c[0][0] == "repo_agent_identity_resolved"]
     assert resolved and resolved[0][1]["operator_id"] == "7"
     assert resolved[0][1]["detail"]["repo_key"] == "gitcode:acme/demo"
+
+
+def test_global_bot_cache_skips_stale_write_when_cleared_during_compute(monkeypatch):
+    import src.kernel.token_resolver as tr
+    tr.clear_global_bot_config_cache()
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def _uncached(provider, name):
+        calls.append(name)
+        if len(calls) == 1:
+            started.set()
+            release.wait(2.0)
+            return False
+        return True
+
+    monkeypatch.setattr(tr, "_global_bot_configured_uncached", _uncached)
+    monkeypatch.setattr(tr, "_tokens_port_identity", lambda: -999)
+    result = {}
+    th = threading.Thread(
+        target=lambda: result.setdefault("v", tr.global_bot_configured("gitcode")))
+    th.start()
+    assert started.wait(2.0)
+    tr.clear_global_bot_config_cache()
+    release.set()
+    th.join(2.0)
+    assert result.get("v") is True
+    assert len(calls) == 2
+    tr.clear_global_bot_config_cache()

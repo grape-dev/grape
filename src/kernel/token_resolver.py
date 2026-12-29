@@ -172,11 +172,14 @@ def _global_bot_config_cache_max() -> int:
 
 _GLOBAL_BOT_CONFIG_CACHE: dict = {}
 _GLOBAL_BOT_CONFIG_LOCK = threading.RLock()
+_GLOBAL_BOT_CONFIG_GEN = 0
 
 
 def clear_global_bot_config_cache() -> None:
+    global _GLOBAL_BOT_CONFIG_GEN
     with _GLOBAL_BOT_CONFIG_LOCK:
         _GLOBAL_BOT_CONFIG_CACHE.clear()
+        _GLOBAL_BOT_CONFIG_GEN += 1
 
 
 def _tokens_port_identity() -> int:
@@ -237,14 +240,18 @@ def global_bot_configured(provider) -> bool:
         entry = _GLOBAL_BOT_CONFIG_CACHE.get(key)
         if entry and entry[0] > now:
             return bool(entry[1])
+        gen = _GLOBAL_BOT_CONFIG_GEN
     result = _global_bot_configured_uncached(provider, name)
     ttl = _global_bot_config_cache_ttl(bool(result))
     _max = _global_bot_config_cache_max()
     with _GLOBAL_BOT_CONFIG_LOCK:
+        if gen != _GLOBAL_BOT_CONFIG_GEN:
+            result = _global_bot_configured_uncached(provider, name)
+            ttl = _global_bot_config_cache_ttl(bool(result))
         if len(_GLOBAL_BOT_CONFIG_CACHE) >= _max:
             _GLOBAL_BOT_CONFIG_CACHE.clear()
-        _GLOBAL_BOT_CONFIG_CACHE[key] = (now + ttl, bool(result))
-    return result
+        _GLOBAL_BOT_CONFIG_CACHE[key] = (time.monotonic() + ttl, bool(result))
+    return bool(result)
 
 
 def agent_credential_requires_bot(provider) -> bool:
@@ -316,10 +323,10 @@ def _audit_identity_event(repo_key: str, provider_name: str,
             str(credential_level or ""), str(agent_identity or ""))
     _now = time.monotonic()
     with _USER_IDENTITY_AUDIT_LOCK:
-        _prune_user_identity_audit(_now)
         _last = _USER_IDENTITY_AUDIT_AT.get(_key)
         if _last is not None and (_now - _last) < _user_identity_audit_ttl():
             return
+        _prune_user_identity_audit(_now)
         _USER_IDENTITY_AUDIT_AT[_key] = _now
     try:
         from src.kernel.security_audit import emit as _emit
