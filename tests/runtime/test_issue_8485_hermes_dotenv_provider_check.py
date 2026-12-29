@@ -145,13 +145,15 @@ def test_dotenv_unquoted_value_keeps_hash_before_comment(tmp_path):
     assert cfg["targets"][0]["api_key"] == "sk-issue-8485#hash"
 
 
-def test_linux_does_not_load_dotenv_for_now(tmp_path, monkeypatch):
+def test_linux_also_loads_dotenv_key_for_key_env(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "platform", "linux")
     _write_provider_config(tmp_path, f"    key_env: {KEY_ENV}\n")
     _write_dotenv(tmp_path, f"{KEY_ENV}={SECRET}\n")
 
     cfg = engine_model.read_hermes_model_config(str(tmp_path), env={})
 
-    assert cfg["targets"] == []
-    assert any("has no resolvable api_key" in w for w in cfg["warnings"])
-    assert SECRET not in json.dumps(cfg)
+    assert cfg["targets"] == [
+        {"base_url": "https://gateway.example.test/v1", "api_key": SECRET,
+         "models": ["deepseek-test-model"]},
+    ]
+    assert cfg["warnings"] == []
