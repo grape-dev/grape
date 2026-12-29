@@ -3427,10 +3427,38 @@ def get_task_token(task: dict) -> str:
       ④ 原链：github: → get_github_token / 其他 → get_repo_token_with_refresh
 
     """
+    repo_key = task.get("repo_key") or ""
+    _preferred = False
+    if repo_key:
+        # Issue #8312：只要平台配置了全局 bot 或仓库有可用 bot 凭据，先解析 bot，
+        # 不再让 task 行里的历史个人 token 先命中；硬阻断档下拿不到 bot 直接返回空。
+        try:
+            from src.kernel.token_resolver import (
+                global_bot_identity_preferred,
+                global_bot_identity_required,
+                resolve_exec_token,
+            )
+            _preferred = global_bot_identity_preferred(repo_key)
+            _res = resolve_exec_token(repo_key)
+            if _res.token and getattr(_res, "agent_identity", "") == "bot":
+                return _res.token
+            if global_bot_identity_required(repo_key):
+                return ""
+        except Exception as e:  # noqa: BLE001 - 解析异常不拦截旧降级，但硬阻断由下方兜底
+            log.debug(f"get_task_token: bot identity resolve skipped: {e}")
     tok = task.get("repo_gitcode_token") or ""
     if tok:
+        if repo_key and _preferred:
+            try:
+                from src.domains.mgmt.auth.audit import log_audit as _log_audit
+                _log_audit("repo_agent_identity_fallback", detail={
+                    "repo_key": repo_key, "credential_level": "task_row",
+                    "agent_identity": "owner", "reason": "task_row_fallback",
+                    "operation": "get_task_token",
+                })
+            except Exception:
+                pass
         return tok
-    repo_key = task.get("repo_key") or ""
     # ① 显式配置的仓库 bot 行优先（D101 后任务行不再存 bot token，
     #    "任务自带的仓库 bot 令牌"的现行形态就是 rc 行）。用链首这一级精确读一次：
     #    可用 → 直接用；不可用 → 记一条 warning 并继续往下（不在这里硬失败，
@@ -4450,12 +4478,29 @@ def get_github_token(repo_key: str = "") -> str:
         if not repo_key:
             return ""
         _prov, owner, _name = parse_repo_key(repo_key)
+        # Issue #8312：硬阻断档下禁止静默回落到仓库 owner 的个人 GitHub identity。
+        try:
+            from src.kernel.token_resolver import global_bot_identity_required
+            if global_bot_identity_required(repo_key):
+                return ""
+        except Exception:
+            pass
         if owner:
             from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_username, get_user_identities_with_tokens
             acc = get_grape_account_by_username(owner)
             if acc:
                 for i in get_user_identities_with_tokens(acc["id"], strict=True):
                     if i.get("provider") == "github" and i.get("access_token"):
+                        try:
+                            from src.domains.mgmt.auth.audit import log_audit as _log_audit
+                            _log_audit("repo_agent_identity_fallback", detail={
+                                "repo_key": repo_key, "provider": "github",
+                                "credential_level": "user", "agent_identity": "owner",
+                                "reason": "github_owner_identity_fallback",
+                                "operation": "get_github_token",
+                            })
+                        except Exception:
+                            pass
                         return i["access_token"]
     except Exception as e:
         log.warning(f"get_github_token: D32-patch fallback failed "

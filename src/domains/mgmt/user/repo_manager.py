@@ -3882,6 +3882,23 @@ def repair_owner_fallback_repos(provider: str = "gitcode", *, dry_run: bool = Tr
             set_managed_repo_agent_identities(updates)
         except Exception:
             pass
+    if not dry_run:
+        try:
+            import json as _json
+            from src.domains.mgmt.user.db import set_meta_value as _set_meta
+            _set_meta(f"path_b_blocked_repos_{provider}",
+                      _json.dumps(result["fallback"], ensure_ascii=False))
+        except Exception:
+            pass
+        if result["fallback"]:
+            try:
+                from src.domains.mgmt.auth.audit import log_audit as _log_audit
+                _log_audit("path_b_blocked", detail={
+                    "provider": provider, "blocked": len(result["fallback"]),
+                    "reason": "repair_owner_fallback",
+                })
+            except Exception:
+                pass
     return result
 
 

@@ -4148,6 +4148,9 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
     _cfg = get_hosting_provider_config(_provider)
     bot_token = _cfg["bot_token"]
     bot_username = _cfg["bot_username"]
+    _rc_bot_ready = False
+    _rc_bot_token = ""
+    _rc_bot_username = ""
 
     
     
@@ -4194,6 +4197,11 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
                             credential_level="rc_bot",
                             mark=lambda *a, **k: _mark("bot_missing", "check_bot",
                                                        "全局机器人已配置但凭据不可用"))
+                    _rc_maint = True
+                if _rc_maint:
+                    _rc_bot_ready = True
+                    _rc_bot_token = _rc_token
+                    _rc_bot_username = _rc_user
     except HTTPException:
         raise
     except Exception as _rc_val_err:  # noqa: BLE001 - 校验失败不阻断修复主流程
@@ -4201,7 +4209,9 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
 
     
     
-    _use_path_b = resolve_use_path_b(_cfg, bot_token)
+    _effective_bot_token = _rc_bot_token if _rc_bot_ready else bot_token
+    _effective_bot_username = _rc_bot_username if _rc_bot_ready else bot_username
+    _use_path_b = resolve_use_path_b(_cfg, _effective_bot_token)
     
     
     _owner_webhook = _owner_webhook_mode(_cfg, _use_path_b)
@@ -4245,11 +4255,15 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
 
     _global_bot_required = agent_credential_requires_bot(_provider)
     _global_bot_ready = bool(bot_token and bot_username)
-    if _global_bot_required and not _global_bot_ready:
+    if _rc_bot_ready:
+        bot_ok = True
+        _repair_agent_identity = "bot"
+        _repair_credential_level = "rc_bot"
+    elif _global_bot_required and not _global_bot_ready:
         _raise_bot_permission_required(
             repo_key, _provider, "credentials_unavailable",
             credential_level="global_bot", mark=_repair_mark)
-    if _global_bot_ready:
+    elif _global_bot_ready:
         try:
             _ensure_bot_identity_for_hosting(
                 repo_key, owner, repo, bot_token, bot_username, api_token, _provider)
@@ -4287,7 +4301,7 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
 
     
     
-    _wh_token = api_token if _owner_webhook else bot_token
+    _wh_token = api_token if _owner_webhook else _effective_bot_token
     
     
     _wh_password = _webhook_password_for_entry(_webhook_secret)
@@ -4364,7 +4378,7 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
     if not hid:
         try:
             hid = _setup_fn(_wh_token, owner, repo, webhook_url,
-                            **_cfg["setup_webhook_kwargs"](_wh_password, bot_token, _owner_webhook))
+                            **_cfg["setup_webhook_kwargs"](_wh_password, _effective_bot_token, _owner_webhook))
             _audit_hook_created(repo_key, _provider, hid, user.get("id") or 0,
                                 entry="repair_host",
                                 after_rebuild=_hook_rebuilt)
@@ -4402,6 +4416,9 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
         # owner 模式（路径 B / github_web）写空串（不写 stale 用户 token），验签依赖 webhook_secret
         _db_wh_token = "" if _owner_webhook else _wh_token
         _bot_tok_db, _bot_name_db = _bot_db_fields(_cfg, usable=bot_ok)
+        if _rc_bot_ready:
+            _bot_tok_db = _rc_bot_token
+            _bot_name_db = _rc_bot_username
         _db_kwargs = {
             "webhook_id": hid,
             "bot_username": _bot_name_db,

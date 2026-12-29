@@ -12147,14 +12147,31 @@ def _post_result_to_issue(repository: str, issue_number, result_text: str, bot_t
     """
     if not repository or not issue_number:
         return
-    if not bot_token:
-        _rk_early = repo_key or repository
-        if _global_bot_identity_required(_rk_early):
-            _record_post_suppressed(task_id, seq, repo_key, issue_number, agent_type,
-                                    "bot_identity_missing", result_text)
-            _audit_comment_identity_block(_rk_early, issue_number, agent_type,
-                                          "bot_identity_missing")
+    # Issue #8312：回帖身份一律优先 bot（仓库 bot → 全局 bot）。调用方传入的 token
+    # 可能是 task 行/执行链里的 owner 个人 token，不能让结论以 owner 发出。
+    _rk_early = repo_key or repository
+    _bot_tok_issue = ""
+    try:
+        from src.kernel.token_service import get_bot_identity_token
+        _bot_tok_issue = get_bot_identity_token(_rk_early) or ""
+    except Exception as _e:  # noqa: BLE001
+        log.debug(f"Issue 回帖 bot 身份解析失败 ({_rk_early}): {_e}")
+    if _bot_tok_issue:
+        bot_token = _bot_tok_issue
+    elif _global_bot_identity_required(_rk_early):
+        _record_post_suppressed(task_id, seq, repo_key, issue_number, agent_type,
+                                "bot_identity_missing", result_text)
+        _audit_comment_identity_block(_rk_early, issue_number, agent_type,
+                                      "bot_identity_missing")
         return
+    if not bot_token:
+        _record_post_suppressed(task_id, seq, repo_key, issue_number, agent_type,
+                                "bot_identity_missing", result_text)
+        _audit_comment_identity_block(_rk_early, issue_number, agent_type,
+                                      "bot_identity_missing")
+        return
+    if not _bot_tok_issue:
+        _audit_comment_identity_block(_rk_early, issue_number, agent_type, "owner_allowed")
     # 跳过场景推荐结果（借 VOD 身份做的推荐，非真正工作产出，不应发到 Issue）
     try:
         import json as _json
@@ -12311,6 +12328,13 @@ def _post_result_to_issue_from_exec_done(repository, issue_id, result_text, repo
     _issue_num = _issue_num_from(issue_id)
     if not _issue_num:
         return
+    if not repo_gitcode_token:
+        _rk_early = repo_key or repository
+        try:
+            from src.kernel.token_service import get_bot_identity_token
+            repo_gitcode_token = get_bot_identity_token(_rk_early) or ""
+        except Exception:
+            repo_gitcode_token = ""
     if not repo_gitcode_token:
         _rk_early = repo_key or repository
         if _global_bot_identity_required(_rk_early):

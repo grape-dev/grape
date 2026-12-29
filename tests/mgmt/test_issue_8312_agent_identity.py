@@ -24,6 +24,8 @@ def _isolate_ports_and_caches(monkeypatch):
     from issue_3713_fakes import restore_ports, snapshot_ports
     import src.kernel.token_resolver as tr
 
+    # 默认观测档下验证硬阻断契约的用例统一显式开启强制档；观测档行为单独覆盖。
+    monkeypatch.setenv("GRAPE_AGENT_IDENTITY_ENFORCE", "1")
     snap = snapshot_ports()
     if hasattr(tr, "clear_global_bot_config_cache"):
         tr.clear_global_bot_config_cache()
@@ -120,11 +122,11 @@ def test_token_resolver_global_bot_expired_blocks_owner_fallback(monkeypatch):
 def test_token_resolver_no_global_bot_marks_user_owner_and_audits(monkeypatch):
     from issue_3713_fakes import CredWorld
     from src.kernel.token_resolver import resolve_exec_token
-    import src.kernel.persistence.credential_usage_log as usage_log
+    import src.domains.mgmt.auth.audit as audit
 
     audit_calls = []
-    monkeypatch.setattr(usage_log, "log_usage",
-                        lambda *a, **kw: audit_calls.append(kw))
+    monkeypatch.setattr(audit, "log_audit",
+                        lambda _evt, **kw: audit_calls.append(kw.get("detail") or {}))
     world = CredWorld(rc_value=None, host_user_id="owner-1",
                       user_tokens={"owner-1": "OWNER_PAT"},
                       global_bot="", host_username="grape_bot")
@@ -485,3 +487,100 @@ def test_owner_fallback_audit_structured(monkeypatch):
     B._audit_owner_identity_fallback("gitcode:o/r", "gitcode", "o")
     assert audits and audits[-1][1]["credential_level"] == "user"
     assert audits[-1][1]["agent_identity"] == "owner"
+
+
+def test_enforcement_default_is_observe_until_explicitly_enabled(monkeypatch):
+    import src.kernel.token_resolver as tr
+    from issue_3713_fakes import CredWorld
+
+    monkeypatch.delenv("GRAPE_AGENT_IDENTITY_ENFORCE", raising=False)
+    assert tr.agent_identity_enforcement_enabled() is False
+    world = CredWorld(rc_value=None, host_user_id="owner-1",
+                      user_tokens={"owner-1": "OWNER_PAT"},
+                      global_bot="GLOBAL_BOT", global_status="expired",
+                      host_username="grape_bot")
+    _install(monkeypatch, world)
+    res = tr.resolve_exec_token("gitcode:acme/demo")
+    # 观测档不硬阻断，可回落 owner 并保留身份字段
+    assert res.token == "OWNER_PAT"
+    assert res.credential_level == "user" and res.agent_identity == "owner"
+
+    monkeypatch.setenv("GRAPE_AGENT_IDENTITY_ENFORCE", "1")
+    tr.clear_global_bot_config_cache()
+    res2 = tr.resolve_exec_token("gitcode:acme/demo")
+    assert res2.token == "" and res2.stage == "bot_permission_required"
+
+
+def test_get_task_token_prefers_bot_and_blocks_owner_bypass(monkeypatch):
+    from issue_3713_fakes import CredWorld
+    import src.domains.mgmt.user.db as udb
+
+    world = CredWorld(rc_value=None, host_user_id="owner-1",
+                      user_tokens={"owner-1": "OWNER_PAT"},
+                      global_bot="GLOBAL_BOT", host_username="grape_bot")
+    _install(monkeypatch, world)
+    task = {"repo_key": "gitcode:acme/demo", "repo_gitcode_token": "OWNER_PAT"}
+    assert udb.get_task_token(task) == "GLOBAL_BOT"
+
+    world2 = CredWorld(rc_value=None, host_user_id="owner-1",
+                       user_tokens={"owner-1": "OWNER_PAT"},
+                       global_bot="GLOBAL_BOT", global_status="expired",
+                       host_username="grape_bot")
+    _install(monkeypatch, world2)
+    assert udb.get_task_token(task) == ""
+
+
+def test_bot_resolution_audit_has_credential_level_and_identity(monkeypatch):
+    from issue_3713_fakes import CredWorld
+    import src.domains.mgmt.auth.audit as audit
+    from src.kernel.token_resolver import resolve_exec_token
+
+    audits = []
+    monkeypatch.setattr(audit, "log_audit",
+                        lambda evt, **kw: audits.append((evt, kw.get("detail") or {})))
+    world = CredWorld(rc_value=None, host_user_id="owner-1",
+                      user_tokens={"owner-1": "OWNER_PAT"},
+                      global_bot="GLOBAL_BOT", host_username="grape_bot")
+    _install(monkeypatch, world)
+    resolve_exec_token("gitcode:acme/demo")
+    assert any(d.get("credential_level") == "global_bot"
+               and d.get("agent_identity") == "bot" for _, d in audits)
+
+
+def test_repair_owner_fallback_writes_blocked_meta(monkeypatch):
+    import src.domains.mgmt.user.repo_manager as rm
+    import src.domains.mgmt.user.db as udb
+    import src.domains.mgmt.auth.audit as audit
+
+    metas, audits = [], []
+    monkeypatch.setattr(rm, "inventory_owner_fallback_repos", lambda p: [{
+        "repo_key": "gitcode:o/r", "repo_owner": "o", "repo_name": "r",
+        "host_user_id": "10"}])
+    monkeypatch.setattr(rm, "get_hosting_provider_config", lambda p: {
+        "bot_token": "GLOBAL_BOT", "bot_username": "grape_bot",
+        "db_bot_token_field": "bot", "db_token_field": "webhook"})
+    monkeypatch.setattr(rm, "ensure_bot_maintainer",
+                        lambda *a, **k: {"ok": False, "reason": "permission_probe_failed"})
+    monkeypatch.setattr(udb, "set_managed_repo_agent_identities", lambda updates: True)
+    monkeypatch.setattr(udb, "set_meta_value", lambda k, v: metas.append((k, v)))
+    monkeypatch.setattr(audit, "log_audit",
+                        lambda evt, **kw: audits.append((evt, kw.get("detail") or {})))
+    out = rm.repair_owner_fallback_repos(
+        "gitcode", dry_run=False, host_token_getter=lambda uid: "OWNER")
+    assert out["fallback"][0]["repo_key"] == "gitcode:o/r"
+    assert any(k == "path_b_blocked_repos_gitcode" and "gitcode:o/r" in v
+               for k, v in metas)
+
+
+def test_get_github_token_blocks_owner_fallback_under_enforcement(monkeypatch):
+    import src.domains.mgmt.user.db as udb
+    import src.kernel.token_resolver as tr
+    import src.domains.mgmt.auth.grape_account_db as gdb
+
+    monkeypatch.setattr(tr.TokenResolver, "get_token", lambda self, rk: "")
+    monkeypatch.setattr(tr, "global_bot_identity_required", lambda rk: True)
+    hit = []
+    monkeypatch.setattr(gdb, "get_grape_account_by_username",
+                        lambda u: hit.append(u) or None)
+    assert udb.get_github_token("github:acme/demo") == ""
+    assert hit == []
