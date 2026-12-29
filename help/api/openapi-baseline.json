@@ -54194,8 +54194,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "b60730e9ed",
-  "x-generated-at": "2026-12-29T02:09:58.066761+00:00",
-  "change_reason": "sync latest dev 4bc4938058 into feat/issue-8312",
-  "updated_at": "2026-12-29T02:10:31.333799+00:00"
+  "x-source-commit": "7adf1fdf0a",
+  "x-generated-at": "2026-12-29T04:27:13.546114+00:00",
+  "change_reason": "Issue #8312: agent identity inventory/repair/blocked endpoints, sync dev",
+  "updated_at": "2026-12-29T04:27:47.624824+00:00"
 }

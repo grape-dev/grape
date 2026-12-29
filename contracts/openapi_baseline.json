@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "sync latest dev 4bc4938058 into feat/issue-8312",
-  "source_commit": "b60730e9ed"
+  "change_reason": "Issue #8312: agent identity inventory/repair/blocked endpoints, sync dev",
+  "source_commit": "7adf1fdf0a"
 }
