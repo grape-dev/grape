@@ -449,3 +449,58 @@ def test_create_api_key_applies_owner_allowed_scoped_grants(monkeypatch):
     assert len(grant_calls) == 1
     assert grant_calls[0]["scope"] == "org:org-1/repo:demo"
     assert grant_calls[0]["subject"] == f"key:{data['id']}"
+
+
+def test_create_api_key_grants_validate_against_calling_key_subject(monkeypatch):
+    from src.api import authz_local
+
+    user = _make_user()
+    bootstrap = client.post(
+        "/api/settings/api-keys",
+        json={"name": "bootstrap", "valid_until": _VALID_UNTIL},
+        headers={"Authorization": f"Bearer {_jwt_token(user)}"},
+    )
+    assert bootstrap.status_code == 200
+    key_id = bootstrap.json()["id"]
+    seen = []
+
+    def fake_effective(*, subject, capability, scope):
+        seen.append((subject, capability, scope))
+        return {"allow": False}
+
+    monkeypatch.setattr(authz_local, "get_effective", fake_effective)
+    resp = client.post(
+        "/api/settings/api-keys",
+        json={
+            "name": "child",
+            "valid_until": _VALID_UNTIL,
+            "grants": [{
+                "org_id": "org-1",
+                "scope": "org:org-1/repo:demo",
+                "capabilities": ["org.settings.write"],
+            }],
+        },
+        headers={"Authorization": f"Bearer {bootstrap.json()['key']}"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["grant_count"] == 0
+    assert seen == [(f"key:{key_id}", "org.settings.write", "org:org-1/repo:demo")]
+
+
+def test_create_api_key_rejects_grant_scope_outside_org_boundary():
+    user = _make_user()
+    resp = client.post(
+        "/api/settings/api-keys",
+        json={
+            "name": "bad-scope",
+            "valid_until": _VALID_UNTIL,
+            "grants": [{
+                "org_id": "org-1",
+                "scope": "org:org-10/repo:demo",
+                "capabilities": ["repo.code.read"],
+            }],
+        },
+        headers={"Authorization": f"Bearer {_jwt_token(user)}"},
+    )
+    assert resp.status_code == 400
+    assert resp.json()["detail"]["error_code"] == "API_KEY_GRANT_SCOPE_INVALID"

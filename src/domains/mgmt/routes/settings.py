@@ -751,6 +751,24 @@ detail={"code": 400, "error_code": "TOKEN_INVALID", "message": "GitCode token �
     return _resp_body
 
 DEFAULT_API_KEY_TTL_DAYS = 90
+_API_KEY_GRANTS_TOTAL = None
+
+
+def _record_api_key_grants(outcome: str) -> None:
+    global _API_KEY_GRANTS_TOTAL
+    try:
+        from prometheus_client import Counter as _PCounter
+        from src.domains.insight.observability import registry as _obs_reg
+        if _API_KEY_GRANTS_TOTAL is None:
+            _API_KEY_GRANTS_TOTAL = _PCounter(
+                "grape_settings_api_key_grants_total",
+                "API key creation grant outcomes.",
+                ["outcome"],
+                registry=_obs_reg,
+            )
+        _API_KEY_GRANTS_TOTAL.labels(outcome=outcome).inc()
+    except Exception:
+        pass
 
 
 class CreateApiKeyGrant(BaseModel):
@@ -784,13 +802,20 @@ def _normalize_api_key_expiry(raw: str) -> str | None:
 
 def _normalize_create_grants(user: dict, grants: list[CreateApiKeyGrant]) -> list[dict]:
     from src.api import authz_local
+    from src.api.authz_pep_guard import subject_for
 
-    uid = str(user.get("id") or "")
+    subject = subject_for(user)[0]
     merged: dict[tuple[str, str], list[str]] = {}
     for grant in grants or []:
         org_id = str(grant.org_id or "").strip()
         scope = str(grant.scope or "").strip()
-        if not org_id or not scope.startswith(f"org:{org_id}"):
+        if not org_id:
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "error_code": "API_KEY_GRANT_SCOPE_INVALID",
+                "message": "scope 与 org_id 不匹配",
+            })
+        org_prefix = f"org:{org_id}"
+        if not (scope == org_prefix or scope.startswith(org_prefix + "/repo:")):
             raise HTTPException(status_code=400, detail={
                 "code": 400, "error_code": "API_KEY_GRANT_SCOPE_INVALID",
                 "message": "scope 与 org_id 不匹配",
@@ -801,7 +826,7 @@ def _normalize_create_grants(user: dict, grants: list[CreateApiKeyGrant]) -> lis
             cap = str(raw or "").strip()
             if not cap or cap in bucket:
                 continue
-            eff = authz_local.get_effective(subject=f"grape:{uid}", capability=cap, scope=scope)
+            eff = authz_local.get_effective(subject=subject, capability=cap, scope=scope)
             if eff.get("allow"):
                 bucket.append(cap)
     return [
@@ -847,12 +872,23 @@ def create_api_key(body: CreateApiKeyBody, user: dict = Depends(require_no_sessi
         raise HTTPException(status_code=500, detail={"code": 500, "message": "生成 API Key 失败（同名 key 可能已存在）"})
 
     try:
+        from src.kernel.otel import feature_span
         from src.domains.authz.service import upsert_subject
-        upsert_subject(f"key:{result['id']}", kind="service",
-                       accountable=str(user.get("id") or ""), origin="user")
-        _apply_create_grants(result["id"], str(user.get("id") or ""), normalized_grants)
+        with feature_span("settings.api_key.create", {
+            "grant_count": len(normalized_grants),
+            "grant_scopes": len({g["scope"] for g in normalized_grants}),
+        }):
+            upsert_subject(f"key:{result['id']}", kind="service",
+                           accountable=str(user.get("id") or ""), origin="user")
+            if normalized_grants:
+                with feature_span("settings.api_key.apply_grants", {"grant_count": len(normalized_grants)}):
+                    _apply_create_grants(result["id"], str(user.get("id") or ""), normalized_grants)
+                _record_api_key_grants("applied")
+            else:
+                _record_api_key_grants("ungranted")
     except Exception as exc:
         log.exception(f"API key initial grants failed: id={result.get('id')} err={exc}")
+        _record_api_key_grants("failed")
         try:
             from src.kernel.auth_sdk.auth_token import revoke_api_token
             revoke_api_token(user["id"], result["id"])

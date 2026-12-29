@@ -17,6 +17,20 @@ def test_derive_org_route():
     assert derive("/api/orgs/7e92/members/9/roles", "POST") == ("org.member.create", "org")
 
 
+def test_runtime_settings_routes_not_exempt_from_global_pep():
+    from src.api import authz_global
+
+    for path in (
+        "/api/settings/agent-runtimes",
+        "/api/settings/agent-runtimes/rid-1/tags",
+        "/api/settings/runtime-devices",
+        "/api/settings/backend-agents",
+    ):
+        assert authz_global._exempt(path) is False
+    assert authz_global._EXPLICIT_ROUTES[("/api/settings/agent-runtimes/{rid}/tags", "POST")] == \
+        ("self.runtime.write", "self")
+
+
 def test_derive_platform_route():
     assert derive("/api/scenes/9/apply", "POST") == ("repo.scene.apply", "repo")
     assert derive("/health", "GET") is None
