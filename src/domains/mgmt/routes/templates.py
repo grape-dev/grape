@@ -187,6 +187,27 @@ def _pick_platform_token(user: dict) -> tuple[str, str]:
         log.warning(f"pick_platform_token fallback failed: {type(_e).__name__}: {_e}")
         return "", ""
 
+def _template_host_error_code(status_code: int, detail) -> str:
+    _mapping = {
+        400: "HOST_REQUEST_INVALID",
+        401: "AUTH_REQUIRED",
+        403: "PERMISSION_DENIED",
+        404: "REPO_NOT_FOUND",
+        409: "WEBHOOK_MISMATCH",
+        429: "RATE_LIMITED",
+        502: "UPSTREAM_UNAVAILABLE",
+        503: "REPO_OWNERSHIP_CHECK_UNAVAILABLE",
+        504: "UPSTREAM_TIMEOUT",
+    }
+    _status = status_code
+    if isinstance(detail, dict):
+        try:
+            _status = int(detail.get("code") or status_code)
+        except (TypeError, ValueError):
+            _status = status_code
+    return _mapping.get(_status, "HOST_FAILED")
+
+
 @router.post("/create", operation_id="project_template_create", summary="Create project from template", description="One-shot create: create repo -> write template code -> auto-host -> apply dev scene.")
 @audited
 async def create_from_template(body: CreateTemplateRequest,
@@ -301,17 +322,31 @@ async def create_from_template(body: CreateTemplateRequest,
 
     webhook_id = 0
     host_warning = ""
+    host_error_code = ""
+    host_step = ""
     bot_username = ""
     try:
         from src.domains.mgmt.routes.repos import RepoAction, host_repo
         host_result = await asyncio.to_thread(host_repo, RepoAction(full_name=full_name), user, provider=provider)
         webhook_id = host_result.get("webhook_id", 0) or 0
     except HTTPException as e:
-        detail = e.detail if isinstance(e.detail, str) else (e.detail.get("message", "") if isinstance(e.detail, dict) else str(e.detail))
-        log.warning(f"template host failed (non-fatal): {detail}")
-        host_warning = detail or "托管配置失败"
+        _detail_raw = getattr(e, "detail", None)
+        if isinstance(_detail_raw, dict):
+            host_error_code = str(_detail_raw.get("error_code") or "").strip()
+            host_step = str(_detail_raw.get("step") or "").strip()
+            detail = str(_detail_raw.get("message") or _detail_raw.get("error") or "").strip()
+        else:
+            detail = str(_detail_raw or "").strip()
+        if not host_error_code:
+            host_error_code = _template_host_error_code(e.status_code, _detail_raw)
+        if not host_step:
+            host_step = "host_repo"
+        log.warning(f"template host failed (non-fatal): {detail or host_error_code}")
+        host_warning = detail
     except Exception as e:
         log.warning(f"template host failed (non-fatal): {e}")
+        host_error_code = "HOST_FAILED"
+        host_step = "host_repo"
         host_warning = str(e)
 
     if webhook_id and host_warning:
@@ -326,8 +361,12 @@ async def create_from_template(body: CreateTemplateRequest,
         if host_warning:
             log.info(f"template host: webhook_id={webhook_id} exists, suppressing host_warning: {host_warning}")
         host_warning = ""
+        host_error_code = ""
+        host_step = ""
         msg = f"项目 {full_name} 创建并托管成功"
     else:
+        host_error_code = host_error_code or "HOST_FAILED"
+        host_step = host_step or "host_repo"
         msg = f"项目 {full_name} 创建成功"
         if host_warning:
             host_warning = f"托管配置失败：{host_warning}"
@@ -380,6 +419,9 @@ async def create_from_template(body: CreateTemplateRequest,
 
     from src.kernel.repo_key import to_repo_key as _to_rk
     return {"full_name": full_name, "webhook_id": webhook_id,
+            "hosted": bool(webhook_id),
+            "error_code": host_error_code,
+            "step": host_step,
             "host_warning": host_warning,
             "onboarding": _onb_result,
             "pushed_to": pushed_to,

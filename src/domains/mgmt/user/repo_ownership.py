@@ -14,6 +14,9 @@ _VCS_PASS = "pass"
 _VCS_DENY = "deny"
 _VCS_UNKNOWN = "unknown"
 
+REPO_CLAIM_PROBE_RATE_LIMITED = "REPO_CLAIM_PROBE_RATE_LIMITED"
+REPO_CLAIM_PROBE_UNAVAILABLE = "REPO_CLAIM_PROBE_UNAVAILABLE"
+
 
 def _probe_vcs_maintainer(user: dict, provider: str, owner: str,
                           repo_name: str, *, require_admin: bool = False) -> dict:
@@ -240,12 +243,14 @@ def _repo_takeover_override(user: dict, repo_key: str, *,
             user, *_parse_repo_key_for_probe(repo_key), require_admin=True)
         if _probe.get("exc") is not None:
             raise _probe["exc"]
-        if _probe["state"] != _VCS_PASS:
-            return False
-        _audit_repo_takeover(repo_key, rec["row"], rec["uid"], tier="vcs_maintainer",
-                             vcs_role=_probe["role"] or "",
-                             vcs_tier_enabled=True)
-        return True
+        if _probe["state"] == _VCS_PASS:
+            _audit_repo_takeover(repo_key, rec["row"], rec["uid"], tier="vcs_maintainer",
+                                 vcs_role=_probe["role"] or "",
+                                 vcs_tier_enabled=True)
+            return True
+        if _probe["state"] == _VCS_UNKNOWN and _probe_unknown_is_retryable(_probe):
+            _raise_probe_indeterminate(_probe, repo_key)
+        return False
     except HTTPException:
         raise
     except Exception as e:
@@ -272,7 +277,11 @@ def _claim_allowed(user: dict, repo_key: str) -> bool:
     log.info(f"repo claim probe: repo={repo_key} user_id={rec['uid']} "
              f"state={_probe['state']} role={_probe['role'] or '-'} "
              f"reason={_probe['reason'] or '-'}")
-    return _probe["state"] == _VCS_PASS
+    if _probe["state"] == _VCS_PASS:
+        return True
+    if _probe["state"] == _VCS_UNKNOWN and _probe_unknown_is_retryable(_probe):
+        _raise_probe_indeterminate(_probe, repo_key)
+    return False
 
 
 def _raise_claim_forbidden(user: dict, repo_key: str) -> None:
@@ -280,6 +289,31 @@ def _raise_claim_forbidden(user: dict, repo_key: str) -> None:
         "code": 403, "error_code": "REPO_CLAIM_FORBIDDEN",
         "message": "该仓库尚未登记托管人，认领需要你在这个仓库的上游平台拥有"
                    "仓库管理员或组织所有者（admin/owner）权限",
+        "repo_key": repo_key,
+    })
+
+
+def _probe_unknown_is_retryable(probe: dict) -> bool:
+    return str((probe or {}).get("reason") or "") != "no_credential"
+
+
+def _raise_probe_indeterminate(probe: dict, repo_key: str) -> None:
+    _reason = str((probe or {}).get("reason") or "unknown")
+    if _reason == "rate_limited":
+        raise HTTPException(status_code=429, detail={
+            "code": 429,
+            "error_code": REPO_CLAIM_PROBE_RATE_LIMITED,
+            "message": "上游接口正在限流，暂时无法确认你的仓库权限，请稍后重试",
+            "retryable": True,
+            "reason": _reason,
+            "repo_key": repo_key,
+        })
+    raise HTTPException(status_code=503, detail={
+        "code": 503,
+        "error_code": REPO_CLAIM_PROBE_UNAVAILABLE,
+        "message": "暂时无法确认你的仓库权限，请稍后重试",
+        "retryable": True,
+        "reason": _reason,
         "repo_key": repo_key,
     })
 

@@ -167,7 +167,7 @@ class CreateRepoBody(BaseModel):
     auto_init: bool = True
     default_branch: str = "main"
     org: str = ""
-    host_after_create: bool = False
+    host_after_create: bool = True
     provider: str = ""  
     owner: str = ""     
     path: str = ""      
@@ -1702,7 +1702,10 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
     else:
         provider, api_token = _get_user_provider_and_token(user["username"], user.get("login_provider", ""), user.get("id", 0))
     if not api_token:
-        raise HTTPException(status_code=400, detail={"code": 400, "message": "API Token 未配置，请先通过 OAuth 登录或配置个人 Token"})
+        raise HTTPException(status_code=400, detail={
+            "code": 400, "error_code": "TOKEN_NOT_BOUND",
+            "message": "API Token 未配置，请先通过 OAuth 登录或配置个人 Token",
+            "missing": ["token"], "step": "resolve_token"})
 
     
     
@@ -1755,7 +1758,14 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
                 _fetch_and_cache(user["id"], api_token, provider)
             except Exception:
                 pass
-            return {"repo": repo_info, "full_name": full_name, "owner": owner, "name": repo_name, "hosted": False, "message": "仓库已创建，但 webhook_url 未配置，请稍后手动托管"}
+            _webhook_missing_warning = _host_error_text("webhook_url_missing")
+            return {
+                "repo": repo_info, "full_name": full_name, "owner": owner, "name": repo_name,
+                "provider": provider, "hosted": False, "host_status": "webhook_missing",
+                "error_code": "WEBHOOK_URL_NOT_CONFIGURED", "step": "configure_webhook_url",
+                "host_warning": _webhook_missing_warning, "host_error": _webhook_missing_warning,
+                "message": "仓库已创建，但 webhook_url 未配置，请稍后手动托管",
+            }
         
         
         from src.domains.mgmt.user.repo_manager import get_hosting_provider_config
@@ -1890,10 +1900,14 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
             
             _post_failure_reconcile(_repo_key, provider, owner, repo_name,
                                     _wh_token, webhook_url, _host_err)
-            _result = {"repo": repo_info, "full_name": full_name, "owner": owner, "name": repo_name, "provider": provider,
-                       "hosted": False, "host_status": _fail_status, "host_error": _host_err,
-                       "retry_count": _retry_count,
-                       "message": f"仓库已创建，但托管失败: {_host_err}"}
+            _result = {
+                "repo": repo_info, "full_name": full_name, "owner": owner, "name": repo_name,
+                "provider": provider, "hosted": False, "host_status": _fail_status,
+                "host_error": _host_err, "host_warning": _host_err,
+                "error_code": _create_host_error_code(_last_code, _reuse_failed),
+                "step": _fail_step, "retry_count": _retry_count,
+                "message": f"仓库已创建，但托管失败: {_host_err}",
+            }
             if _rate_limited:
                 
                 _result["retryable"] = True
@@ -1918,10 +1932,12 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
         return {"repo": repo_info, "full_name": full_name, "owner": owner, "name": repo_name, "provider": provider,
                 "hosted": True, "webhook_id": _hook_id,
                 "webhook_verified": _webhook_verified,
+                "error_code": "", "step": "", "host_warning": "",
                 "web_url": _repo_web_url(to_repo_key(full_name, provider=provider)),
                 "message": "仓库创建并托管成功"}
 
     return {"repo": repo_info, "full_name": full_name, "owner": owner, "name": repo_name, "provider": provider, "hosted": False, "message": "仓库创建成功",
+                "error_code": "", "step": "", "host_warning": "",
                 "web_url": _repo_web_url(to_repo_key(full_name, provider=provider))}
 
 
@@ -2365,6 +2381,26 @@ def _validate_and_maybe_invalidate_rc(provider: str, token: str, owner: str,
                     f"http={val.get('http_code')} -> keep credential, fall back")
     return val
 
+
+
+_CREATE_HOST_ERROR_CODES = {
+    "rate_limited": "RATE_LIMITED",
+    "permission_denied": "PERMISSION_DENIED",
+    "webhook_permission_denied": "PERMISSION_DENIED",
+    "webhook_permission_denied_owner": "PERMISSION_DENIED",
+    "webhook_credential_expired": "TOKEN_PERMISSION_INSUFFICIENT",
+    "repo_not_found": "REPO_NOT_FOUND",
+    "upstream_unavailable": "UPSTREAM_UNAVAILABLE",
+    "webhook_url_missing": "WEBHOOK_URL_NOT_CONFIGURED",
+    "token_missing": "TOKEN_NOT_BOUND",
+    "webhook_mismatch": "WEBHOOK_MISMATCH",
+}
+
+
+def _create_host_error_code(code: str, reuse_failed: str = "") -> str:
+    if reuse_failed:
+        return "WEBHOOK_MISMATCH"
+    return _CREATE_HOST_ERROR_CODES.get(str(code or ""), "HOST_FAILED")
 
 
 _HOST_AFTER_CREATE_RETRY_DELAYS = (5, 15, 45)
