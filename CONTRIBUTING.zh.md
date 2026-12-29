@@ -80,7 +80,7 @@
 - **`daily` 名字固定，版本靠 tag 区分**：例如 `daily-2026-12-01`、`daily-2026-12-02`；需要回退时直接按 tag 检出，不要依赖分支名区分版本。
 - **一般 bug 修在 `dev`**：走常规 MR，随当天的 `daily` 构建进入测试与生产。
 - **严重 bug 修在 `daily`**：影响开发者正常使用的缺陷，直接从 `daily` 拉 `hotfix/xxx` 修复并合入 `daily`，**同时向 `dev` 提交 PR 同步同一修复**，避免下次 `dev → daily` 刷新时把修复覆盖掉。
-- 分支名用 `前缀/简短描述`（小写 kebab-case），例：`feat/issue-37-repo-template`。
+- 分支名用 `<前缀>/<issue 号>-<简短描述>`（小写 kebab-case），例：`feat/issue-37-repo-template`。
 
 ### 2.4 每日节奏
 
@@ -131,7 +131,7 @@ Issue 确认 → 认领 → 从 dev 拉分支 → 开发+提交 → 本地测试
 
 ## 5. 提交信息规范
 
-**提交信息统一使用英文**，采用 **Conventional Commits** + 关联 Issue：
+提交信息采用 **Conventional Commits** + 关联 Issue + DCO 签署；**中英文均可**，与仓库全中文提交的既有实践保持一致：
 
 ```
 <type>(<scope>): <subject>
@@ -140,8 +140,8 @@ Issue 确认 → 认领 → 从 dev 拉分支 → 开发+提交 → 本地测试
 ```
 
 - type：`feat`、`fix`、`refactor`、`docs`、`chore`、`style`、`test`、`perf`、`security`。
-- scope 可选（模块/后台），subject 全部小写、简洁、动词开头。
-- **关联 Issue**（推荐）：`fix(issue-37): fix template auth`。
+- scope 可选（模块/后台），subject 简洁、动词开头；英文 subject 全部小写，中文 subject 与仓库既有术语一致。
+- **关联 Issue**（推荐）：`fix(issue-37): fix template auth` 或 `fix(issue-37): 修复模板鉴权缺陷`。
 - 一条提交只做一件事；不做「顺手改别处」。
 
 ```bash
@@ -159,19 +159,20 @@ Closes #37"
 
 正面 / 反面示例：
 
-``` 
+```
 # 好
 feat(skill): add xxx skill description
 fix(issue-37): 修复模板鉴权缺陷
 docs: 新增双语 README
 ```
-```bash
+```
 # 不好
 # "update stuff"、大提交混着 UI+DB+文档、没有 issue 引用、没有说明
 ```
 
-> 注：本节曾要求「提交信息统一使用英文」，与仓库全中文提交的既有实践长期冲突
-> （Issue #2547 QA 复审 Standards 硬违规项裁决为「修订文档」，基线实践保持不变）。
+> 注：本节曾要求「提交信息统一使用英文」，与仓库全中文提交的既有实践长期冲突；
+> 依据 Issue #2547 QA 复审 Standards 硬违规项「修订文档」裁决，已将正文调整为中英文均可，
+> 基线实践保持不变。
 
 ## 6. MR 描述模板
 
@@ -215,12 +216,7 @@ CI 会在每次 MR push 自动执行：lint + 单测 + 覆盖率门槛 + 构建�
 
 ## 9. 每日构建与发版节奏
 
-### 9.1 预发布基线与发布快照
-
-- 预发布 a/b 不入基线（默认写盘口拒绝）；rc 允许随演进线入基线（`formal_only` 通道拒绝一切预发布）。
-- 冻结发布快照（`contracts/released/`，如 2.2.0.json / 2.3.0.json）只随正式转正落盘，不高于当时基线；水位以快照集内 `info.version` 最大值 + `src/api/contract_versioning.py::PRODUCTION_VERSION` 对账（单一事实源口径，见 §9.4）。
-
-### 9.1b 每天 15:00：构建与同步
+### 9.1 每天 15:00：构建与同步
 
 1. **`daily` → `main`**：由 `grape_bot` 强推（`main` 内容与前一天验证过的最新 `daily` 一致），不经过 PR。
 2. **`main` → GitHub `main`**：同步到 GitHub，作为外部开发者与周版本发布的唯一来源。
@@ -237,7 +233,12 @@ CI 会在每次 MR push 自动执行：lint + 单测 + 覆盖率门槛 + 构建�
 2. 打 tag 并生成 `Release Note`（用 Grape `changelog-gen` Skill 或手写），关联本期收编的 Issue。
 3. 归档：周版本分支可只保留在 GitHub，GitCode 侧以 tag 追溯即可。
 
-### 9.4 契约版本号策略
+### 9.4 预发布基线与发布快照
+
+- 预发布 a/b 不入基线（默认写盘口拒绝）；rc 允许随演进线入基线（`formal_only` 通道拒绝一切预发布）。
+- 冻结发布快照（`contracts/released/`，如 2.2.0.json / 2.3.0.json）只随正式转正落盘，不高于当时基线；水位以快照集内 `info.version` 最大值 + `src/api/contract_versioning.py::PRODUCTION_VERSION` 对账（单一事实源口径，见 §9.5）。
+
+### 9.5 契约版本号策略
 
 对外契约（`/openapi.json` 的 `info.version`）的版本号只有一个事实源：
 `src/api/contract_versioning.py::CONTRACT_VERSION`。进程入口、契约聚合、健康探针、
