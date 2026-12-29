@@ -67,6 +67,11 @@ def _seed_user(username_suffix, repos):
             key = repo if ":" in repo else "gitcode:" + repo
             c.execute("INSERT INTO user_repos (user_id, repo_key, is_join) VALUES (?,?,1)",
                       (uid, key))
+            full = key.split(":", 1)[-1]
+            owner, name = full.split("/", 1)
+            c.execute("INSERT OR IGNORE INTO managed_repos "
+                      "(repo_key, repo_owner, repo_name, full_name, org_id) VALUES (?,?,?,?,'')",
+                      (key, owner, name, full))
         db.commit()
     return {"id": uid, "username": username, "auth_type": "jwt", "org_id": ""}
 
@@ -414,10 +419,11 @@ def test_update_credential_repos_auth_matrix():
         _call(owner, ["acme/a", "acme/other-org"])
     assert ei.value.status_code == 403
 
+    # 成功：全量替换；未显式指定主仓时保留原主仓（仍在集合），不依赖输入顺序
     out = _call(owner, ["acme/b", "acme/a"])
-    assert out["repo_key"] == "acme/b"
-    assert out["repo_keys"] == ["acme/b", "acme/a"]
-    assert _cred_row(cid)[0] == "gitcode:acme/b"
+    assert out["repo_key"] == "gitcode:acme/a"
+    assert out["repo_keys"] == ["gitcode:acme/a", "gitcode:acme/b"]
+    assert _cred_row(cid)[0] == "gitcode:acme/a"
 
 
 def test_update_credential_repos_requires_repo_scope_and_active():

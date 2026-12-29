@@ -188,7 +188,17 @@
     "engine_uid_stale_tip": "引擎上报的 engine_uid 未命中平台记录（近期失效上报：{{uids}}）。重新注册引擎可回填新 UID。",
     "plugin_global_badge": "全局",
     "plugin_global_hint": "安装注册表为全局状态，启停会影响所有引擎",
-    "plugin_global_confirm": "插件 {name} 是全局安装状态，启停会影响所有引擎，确定继续？"
+    "plugin_global_confirm": "插件 {name} 是全局安装状态，启停会影响所有引擎，确定继续？",
+    "repo_picker_all_projects": "全部项目",
+    "repo_picker_search": "搜索仓库",
+    "repo_picker_select_all": "全选",
+    "repo_picker_clear": "清空",
+    "repo_picker_loading": "加载可选仓库…",
+    "repo_picker_empty": "没有可选的仓库",
+    "repo_picker_bound": "已绑定",
+    "repo_picker_default": "默认仓库",
+    "repo_picker_personal_space": "个人空间",
+    "repo_picker_load_failed": "加载可选仓库失败"
   },
   "empty": {
     "no_engines": "暂无引擎",
