@@ -156,6 +156,13 @@ def write_task_env_file(cwd: str, items: dict, suffix: str = "",
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(content)
             register_git_exclude(cwd, [ENV_FILE_GLOB])
+            try:
+                from src.domains.runtime.engine.session_token_env import audit_credential_file_event
+                audit_credential_file_event("task_env_file_write", source="task_env_file",
+                                            task_id=os.environ.get("GRAPE_TASK_ID", ""),
+                                            path=path, result="ok")
+            except Exception:
+                pass
             return path
         import tempfile
         fd, path = tempfile.mkstemp(prefix=ENV_FILE_PREFIX, suffix=ENV_FILE_SUFFIX)
@@ -164,6 +171,13 @@ def write_task_env_file(cwd: str, items: dict, suffix: str = "",
         finally:
             os.close(fd)
         os.chmod(path, _ENV_FILE_MODE)
+        try:
+            from src.domains.runtime.engine.session_token_env import audit_credential_file_event
+            audit_credential_file_event("task_env_file_write", source="task_env_file",
+                                        task_id=os.environ.get("GRAPE_TASK_ID", ""),
+                                        path=path, result="ok")
+        except Exception:
+            pass
         return path
     except Exception as exc:
         log.warning("task_env_file: write failed (fallback to env): %s", exc)

@@ -4,6 +4,7 @@ import ssl
 from src.kernel.ports import accounts as _accounts
 from src.kernel.ports import tokens as _tokens
 from src.kernel.agent_roles import NON_ROLE_AGENTS, ROLES, role_to_legacy
+from src.kernel.hermes_home import hermes_home as _hermes_home_path
 
 _ssl_ctx = ssl.create_default_context()
 _ssl_ctx.check_hostname = False
@@ -798,7 +799,7 @@ BWRAP_RO_ENGINE = {
     "hwcloud": ("~/.local",),
 }
 
-_hermes_home = os.path.expanduser(os.environ.get("HERMES_HOME", "~/.hermes"))
+_hermes_home = _hermes_home_path()
 BWRAP_RW_ENGINE = {
     "opencode": ("/var/cache/bun-compile",),
     "codearts": ("~/.codeartsdoer", "~/.cache/codearts-tasks", "/var/cache/codearts-tasks", "/var/cache/bun-compile"),

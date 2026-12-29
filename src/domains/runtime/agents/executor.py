@@ -2,7 +2,8 @@
 
 数值来源（Issue #4921 B2 台账）：
 - _reap_and_close_proc 的 proc.wait(timeout=1) 默认 1s：来源=五源登记：<undecided: 缺子进程退出后 reap 收尾耗时实测>；待决策占位，非最终策略值；
-- _terminate_proc 进程组宽限轮询 0.05s 起步指数退避至 0.5s：来源=五源登记：<undecided: 缺进程组清空耗时分布实测>；待决策占位，非最终策略值。
+- _terminate_proc 进程组宽限轮询 0.05s 起步指数退避至 0.5s：来源=五源登记：<undecided: 缺进程组清空耗时分布实测>；待决策占位，非最终策略值；
+- _ATOMCODE_VERSION_PROBE_TIMEOUT_SEC 负责 atomcode 版本探针的 3s 上限：来源=厂商 CLI 行为+实测（版本探针为本地亚秒级调用，3s 为卡死兜底；超时即回退空版本，不阻断执行）。
 """
 from src.kernel.user_ids import has_user_id
 import os, subprocess, json, time, signal, contextlib, contextvars, shutil, threading, tempfile, uuid
@@ -18,6 +19,7 @@ from src.kernel.prompt_untrusted import (
     COMMAND_BLOCKED_ERROR_CODE,
     POLICY_BLOCKED_ERROR_CODE,
 )
+from src.kernel.host_identity import engine_host  # Issue #5362 F2：引擎/设备身份唯一入口
 from .base import AgentBackend
 from .npm_global_path import finalize_agent_path
 from .opencode import OpencodeBackend
@@ -36,6 +38,12 @@ from ..engine.child_process_ownership import (
     register_popen,
     release_popen,
     spawn_popen,
+)
+from ..engine.session_token_env import (
+    AUTH_SHIM_GLOB,
+    audit_credential_file_event,
+    ensure_auth_file_shell_shim,
+    normalize_session_token_env,
 )
 
 _bwrap_fail_notified = False
@@ -138,7 +146,8 @@ def engine_anomaly_record(*, message: str, backend_name: str, exit_code,
 
 def _cleanup_session_auth_file(cwd: str, auth_file: "str | None",
                                task_started_at: "float | None" = None,
-                               task_env_file: "str | None" = None) -> None:
+                               task_env_file: "str | None" = None,
+                               task_id: str = "") -> None:
     for _path in (auth_file, task_env_file):
         if not _path:
             continue
@@ -151,18 +160,62 @@ def _cleanup_session_auth_file(cwd: str, auth_file: "str | None",
             pass
         except OSError as _exc:
             log.warning("cleanup: failed to remove task file %s: %s", _path, _exc)
+            audit_credential_file_event("cleanup_remove", source="cleanup",
+                                        task_id=task_id, path=_path,
+                                        result="failed", detail=type(_exc).__name__)
+        else:
+            audit_credential_file_event("cleanup_remove", source="cleanup",
+                                        task_id=task_id, path=_path, result="ok")
+        # Issue #4758：shim 与凭据文件同 stem（<auth>.sh），随本任务文件一并收口。
+        if _path.endswith(".tok"):
+            _shim = _path[:-4] + ".sh"
+            try:
+                os.unlink(_shim)
+            except FileNotFoundError:
+                pass
+            except OSError as _exc:
+                log.warning("cleanup: failed to remove auth shim %s: %s", _shim, _exc)
+                audit_credential_file_event("shim_remove", source="cleanup",
+                                            task_id=task_id, path=_shim,
+                                            result="failed",
+                                            detail=type(_exc).__name__)
+            else:
+                audit_credential_file_event("shim_remove", source="cleanup",
+                                            task_id=task_id, path=_shim,
+                                            result="ok")
     if not cwd or not os.path.isdir(cwd):
         return
     import glob as _glob
     cutoff = (task_started_at if task_started_at is not None else time.time()) \
         - _SESSION_AUTH_FILE_STALE_SECONDS
     for _stale in _glob.glob(os.path.join(cwd, _SESSION_AUTH_FILE_GLOB)) + \
+            _glob.glob(os.path.join(cwd, AUTH_SHIM_GLOB)) + \
             _glob.glob(os.path.join(cwd, ENV_FILE_GLOB)):
         try:
-            if os.path.getmtime(_stale) < cutoff:
-                os.unlink(_stale)
-        except OSError:
+            if os.path.getmtime(_stale) >= cutoff:
+                continue
+        except FileNotFoundError:
+            continue
+        except OSError as _exc:
+            log.warning("cleanup: failed to stat stale candidate %s: %s", _stale, _exc)
+            audit_credential_file_event("stale_remove", source="cleanup",
+                                        task_id=task_id, path=_stale,
+                                        result="failed",
+                                        detail=type(_exc).__name__)
+            continue
+        try:
+            os.unlink(_stale)
+        except FileNotFoundError:
             pass
+        except OSError as _exc:
+            log.warning("cleanup: failed to remove stale file %s: %s", _stale, _exc)
+            audit_credential_file_event("stale_remove", source="cleanup",
+                                        task_id=task_id, path=_stale,
+                                        result="failed",
+                                        detail=type(_exc).__name__)
+        else:
+            audit_credential_file_event("stale_remove", source="cleanup",
+                                        task_id=task_id, path=_stale, result="ok")
 
 
 def _call_prepare_env(prepare_env, env: dict, cwd: str,
@@ -1038,6 +1091,311 @@ def _wait_group_gone(pgid: int, deadline: float, step: float = 0.1) -> bool:
 
 _ACTIVE_MARKER_SUBDIR = ".grape-active-tasks"
 
+# ── Issue #5362：引擎协议失败证据与运行时健康 ──
+# 零输出瞬退（exit!=0、parsed=0、stderr 空、短耗时）与有帧无终态是两种可处置动作；
+# 同 runtime 窗口内连续命中零输出形态 → runtime_health=degraded 并告警。
+_RUNTIME_HEALTH_LOCK = threading.Lock()
+_RUNTIME_ZERO_OUTPUT_HITS: dict[str, list[float]] = {}
+_RUNTIME_HEALTH_WINDOW_DEFAULT = 600.0
+_RUNTIME_HEALTH_THRESHOLD_DEFAULT = 3
+
+
+def _env_float(name: str, default: float) -> float:
+    """可选浮点环境变量：缺省/非法回退默认值并告警（不阻断模块导入）。
+
+    与 ``failure_info._env_int`` 同款兜底：运维把窗口写成 ``10m`` 之类时只回退默认，
+    绝不因 ValueError/TypeError 打断 ``executor`` 模块导入（否则进程内全部 agent 执行不可用）。
+    """
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        log.warning("invalid %s %r, fallback to %s", name, raw, default)
+        return default
+    if value <= 0:
+        log.warning("non-positive %s %r, fallback to %s", name, raw, default)
+        return default
+    return value
+
+
+def _env_int(name: str, default: int) -> int:
+    """可选整数环境变量：缺省/非法回退默认值并告警（不阻断模块导入）。"""
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        log.warning("invalid %s %r, fallback to %d", name, raw, default)
+        return default
+
+
+_RUNTIME_HEALTH_WINDOW_SEC = _env_float(
+    "GRAPE_RUNTIME_ZERO_OUTPUT_WINDOW", _RUNTIME_HEALTH_WINDOW_DEFAULT)
+_RUNTIME_HEALTH_THRESHOLD = max(
+    1, _env_int("GRAPE_RUNTIME_ZERO_OUTPUT_THRESHOLD", _RUNTIME_HEALTH_THRESHOLD_DEFAULT))
+_ATOMCODE_VERSION_CACHE: dict[str, str] = {}
+# Vendor CLI behavior: ``atomcode --version`` is a local version probe; measured sub-second
+# on target hosts, 3s cap bounds worst-case startup without blocking task execution.
+_ATOMCODE_VERSION_PROBE_TIMEOUT_SEC = 3
+
+# Issue #5362 复审 F3（REQ-C2/C3）：degraded 只写不读 → 补 Prometheus 指标（#4082 probe 先例）
+# 供 /metrics 与告警规则消费。worker 包闭包内无 prometheus_client/insight → 首次命中时
+# 惰性构造；仅 import/registry 不可用时永久降级为 None（不阻断执行），并发首调由锁保护。
+_RUNTIME_ZERO_OUTPUT_DEGRADED_ANCHOR = "_grape_runtime_zero_output_degraded_total"
+_runtime_zero_output_degraded_total = None
+_runtime_zero_output_degraded_unavailable = False
+_RUNTIME_ZERO_OUTPUT_DEGRADED_LOCK = threading.Lock()
+_DEGRADED_COUNTER_NAMES = (
+    "grape_runtime_zero_output_degraded_total",
+    "grape_runtime_zero_output_degraded",
+)
+
+
+def _find_existing_degraded_counter(_reg):
+    """复用 registry 中已有的同名 Counter（并发首调/重复注册场景）。"""
+    for _name in (_RUNTIME_ZERO_OUTPUT_DEGRADED_ANCHOR,) + _DEGRADED_COUNTER_NAMES:
+        _got = getattr(_reg, _name, None)
+        if _got is not None:
+            return _got
+    _mapping = getattr(_reg, "_names_to_collectors", None)
+    if isinstance(_mapping, dict):
+        for _name in _DEGRADED_COUNTER_NAMES:
+            _got = _mapping.get(_name)
+            if _got is not None:
+                return _got
+    _collectors = getattr(_reg, "_collector_to_names", None)
+    if isinstance(_collectors, dict):
+        for _collector, _names in _collectors.items():
+            if any(n in _DEGRADED_COUNTER_NAMES for n in (_names or ())):
+                return _collector
+    return None
+
+
+def _degraded_metric():
+    global _runtime_zero_output_degraded_total, _runtime_zero_output_degraded_unavailable
+    with _RUNTIME_ZERO_OUTPUT_DEGRADED_LOCK:
+        if _runtime_zero_output_degraded_total is not None or _runtime_zero_output_degraded_unavailable:
+            return _runtime_zero_output_degraded_total
+        try:
+            from src.domains.insight import public as _obs_public
+            _reg = _obs_public.prometheus_registry()
+            from prometheus_client import Counter
+        except Exception as _e:  # noqa: BLE001 - worker 闭包无 prometheus/insight
+            _runtime_zero_output_degraded_unavailable = True
+            _runtime_zero_output_degraded_total = None
+            log.warning(
+                f"runtime zero-output degraded metric unavailable: {type(_e).__name__}: {_e}")
+            return None
+        _existing = _find_existing_degraded_counter(_reg)
+        if _existing is not None:
+            _runtime_zero_output_degraded_total = _existing
+            return _existing
+        try:
+            _counter = Counter(
+                "grape_runtime_zero_output_degraded_total",
+                "Runtime zero-output transient exits per runtime identity within the health window "
+                "(issue #5362); a window reaching the threshold marks runtime_health=degraded.",
+                ["runtime"], registry=_reg)
+        except ValueError as _dup_e:
+            _existing = _find_existing_degraded_counter(_reg)
+            if _existing is not None:
+                _runtime_zero_output_degraded_total = _existing
+                return _existing
+            log.warning(
+                f"runtime zero-output degraded metric duplicate registration: {type(_dup_e).__name__}")
+            return None
+        except Exception as _e:  # noqa: BLE001 - 指标构造失败不阻断执行，也非永久不可用
+            log.warning(
+                f"runtime zero-output degraded metric build failed: {type(_e).__name__}")
+            return None
+        try:
+            setattr(_reg, _RUNTIME_ZERO_OUTPUT_DEGRADED_ANCHOR, _counter)
+        except Exception as _anchor_e:  # noqa: BLE001 - 只读 registry 时退化为原行为
+            log.debug(f"obs counter anchor unavailable: {type(_anchor_e).__name__}: {_anchor_e}")
+        _runtime_zero_output_degraded_total = _counter
+        return _runtime_zero_output_degraded_total
+
+
+def _runtime_health_key(env: dict | None = None) -> str:
+    """健康窗口身份键：``engine_host()``（GRAPE_HOSTNAME 优先）+ ``GRAPE_RUNTIME_ID``（同源判据）。
+
+    Issue #5362 复审 F2（REQ-D14/C1）：身份必须复用 ``src/kernel/host_identity.engine_host()``
+    （容器/Pod 重建后 GRAPE_HOSTNAME 保持不变），不得自建 HOSTNAME/uname 回退链；同 host 上
+    多 runtime 并跑时必须靠平台运行态身份 ``GRAPE_RUNTIME_ID`` 区分计数。两来源均为
+    「任务 env 优先、进程 env 同源兜底」，不读非同一来源的第三套 host 判据。
+    """
+    e = env if isinstance(env, dict) else {}
+    rid = str(e.get("GRAPE_RUNTIME_ID") or os.environ.get("GRAPE_RUNTIME_ID") or "").strip()
+    host = str(e.get("GRAPE_HOSTNAME") or "").strip() or engine_host()
+    host = host or "unknown"
+    return f"{host}:{rid}" if rid else host
+
+
+def reset_runtime_health_state() -> None:
+    """清空窗口计数（测试隔离；生产不调用）。"""
+    with _RUNTIME_HEALTH_LOCK:
+        _RUNTIME_ZERO_OUTPUT_HITS.clear()
+
+
+def runtime_health_snapshot(now: float | None = None) -> dict:
+    """当前窗口内各 runtime 的零输出命中数（可查询面；只读，不改变状态）。
+
+    Issue #5362 复审 F3（REQ-C2）：degraded 此前只剩一条 ``log.warning``，进程内亦无可查询
+    入口；本函数让运维/巡检可直接读取窗口态，与 ``grape_runtime_zero_output_degraded_total``
+    指标（跨进程汇总）互补。
+    """
+    ts = float(now if now is not None else time.time())
+    runtimes: dict[str, dict] = {}
+    with _RUNTIME_HEALTH_LOCK:
+        for key, hits in list(_RUNTIME_ZERO_OUTPUT_HITS.items()):
+            live = [t for t in hits if ts - t < _RUNTIME_HEALTH_WINDOW_SEC]
+            if not live:
+                continue
+            runtimes[key] = {
+                "zero_output_hits": len(live),
+                "runtime_health": ("degraded" if len(live) >= _RUNTIME_HEALTH_THRESHOLD
+                                   else "normal"),
+            }
+    return {
+        "window_sec": int(_RUNTIME_HEALTH_WINDOW_SEC),
+        "threshold": _RUNTIME_HEALTH_THRESHOLD,
+        "runtimes": runtimes,
+    }
+
+
+def record_runtime_zero_output(env: dict | None = None,
+                               now: float | None = None) -> dict:
+    """登记一次零输出瞬退，返回窗口内命中次数与健康标记。
+
+    Issue #5362：同一 runtime 在 10 分钟内累计 3 次命中 → ``runtime_health=degraded``
+    并写告警日志。每次命中都会登记（即使受控重试成功），因为瞬退本身是运行时
+    不稳定的信号，需要可见。
+    """
+    key = _runtime_health_key(env)
+    ts = float(now if now is not None else time.time())
+    with _RUNTIME_HEALTH_LOCK:
+        for _stale_key in list(_RUNTIME_ZERO_OUTPUT_HITS):
+            if _stale_key == key:
+                continue
+            if not any(ts - t < _RUNTIME_HEALTH_WINDOW_SEC
+                       for t in _RUNTIME_ZERO_OUTPUT_HITS.get(_stale_key, [])):
+                _RUNTIME_ZERO_OUTPUT_HITS.pop(_stale_key, None)
+        hits = [t for t in _RUNTIME_ZERO_OUTPUT_HITS.get(key, [])
+                if ts - t < _RUNTIME_HEALTH_WINDOW_SEC]
+        hits.append(ts)
+        _RUNTIME_ZERO_OUTPUT_HITS[key] = hits
+        count = len(hits)
+    degraded = count >= _RUNTIME_HEALTH_THRESHOLD
+    if degraded:
+        log.warning(
+            f"runtime health degraded: runtime={key} zero-output exits={count}"
+            f" within {_RUNTIME_HEALTH_WINDOW_SEC:.0f}s"
+            f" (threshold={_RUNTIME_HEALTH_THRESHOLD})")
+        _metric = _degraded_metric()
+        if _metric is not None:
+            try:
+                _metric.labels(runtime=key).inc()
+            except Exception as _me:  # noqa: BLE001 - 指标失败不阻断执行
+                log.debug(f"runtime zero-output degraded metric bump failed: {_me}")
+    return {
+        "runtime": key,
+        "zero_output_hits": count,
+        "window_sec": int(_RUNTIME_HEALTH_WINDOW_SEC),
+        "runtime_health": "degraded" if degraded else "normal",
+    }
+
+
+def _atomcode_cli_version(env: dict | None = None, binary: str = "atomcode") -> str:
+    """采集 atomcode CLI 版本（失败路径尽力而为，不阻断执行）。"""
+    env = env or {}
+    explicit = (env.get("ATOMCODE_VERSION") or env.get("ATOMCODE_CLI_VERSION")
+                or os.environ.get("ATOMCODE_VERSION") or "")
+    if explicit:
+        return str(explicit)[:120]
+    if env.get("ATOMCODE_TEST_MODE") or os.environ.get("ATOMCODE_TEST_MODE"):
+        return ""
+    cache_key = str(binary or "")
+    if cache_key in _ATOMCODE_VERSION_CACHE:
+        return _ATOMCODE_VERSION_CACHE[cache_key]
+    version = ""
+    try:
+        proc = subprocess.run(
+            [binary, "--version"], capture_output=True, text=True,
+            timeout=_ATOMCODE_VERSION_PROBE_TIMEOUT_SEC,
+            stdin=subprocess.DEVNULL)
+        if proc.returncode == 0:
+            version = (proc.stdout or proc.stderr or "").strip().splitlines()[0][:120]
+    except Exception:  # noqa: BLE001 - 版本采集失败只留空
+        version = ""
+    _ATOMCODE_VERSION_CACHE[cache_key] = version
+    return version
+
+
+def _classify_atomcode_failure(*, exit_code, parsed_count: int,
+                               terminal_seen: bool) -> tuple[str, str]:
+    """按退出码/解析帧数/终态标记判定引擎协议失败面；非失败返回 ('','')."""
+    try:
+        code = int(exit_code)
+    except (TypeError, ValueError):
+        code = -1
+    if code == 0 or terminal_seen:
+        return "", ""
+    if parsed_count <= 0:
+        return "ENGINE_EXITED_NO_OUTPUT", "EngineProtocolError"
+    return "ENGINE_NO_TERMINAL_EVENT", "EngineProtocolError"
+
+
+def _redact_failure_text(value, tokens, *, field: str) -> str:
+    """Fail-closed 脱敏：脱敏异常时绝不回退未脱敏明文。"""
+    try:
+        return _redact(value, tokens)
+    except Exception as _e:  # noqa: BLE001 - 脱敏失败返回占位符
+        log.warning(
+            f"failure evidence redaction failed for {field}: {type(_e).__name__}")
+        return "[REDACTED]"
+
+
+def _build_failure_evidence(*, exit_code, duration_ms, reader_total: int,
+                            parsed_count: int, stderr_output: str,
+                            log_tail: list, launch_args, tokens,
+                            terminal_seen: bool, atomcode_version: str = "",
+                            attempt: int = 1, error_code: str = "",
+                            runtime_health: str = "") -> dict:
+    """构造退出证据包（stderr/JSONL 尾采、计数、耗时、脱敏启动参数等）。
+
+    文本统一走 ``_redact``（脱敏 token），JSONL 尾采复用既有的末 50 行/4KB 环形
+    缓冲；该函数无条件采集，不再依赖「stderr 为空」这一单一触发条件。
+    脱敏异常时 fail-closed 返回占位符，绝不把未脱敏明文写入 failure_info。
+    """
+    stderr_text = _redact_failure_text(
+        stderr_output or "", tokens, field="stderr_tail")
+    jsonl_tail = "\n".join(list(log_tail or [])[-_LOG_TAIL_MAX_LINES:])
+    jsonl_tail = _redact_failure_text(
+        jsonl_tail[:_LOG_TAIL_MAX_BYTES], tokens, field="jsonl_tail")
+    launch = _redact_failure_text(
+        " ".join(str(a) for a in (launch_args or [])), tokens, field="launch_args")
+    return {
+        "exit_code": exit_code,
+        "duration_ms": int(duration_ms),
+        "reader_total": int(reader_total),
+        "parsed_count": int(parsed_count),
+        "stderr_bytes": len(str(stderr_output or "").encode("utf-8")),
+        "terminal_seen": bool(terminal_seen),
+        "attempt": int(attempt),
+        "stderr_tail": stderr_text,
+        "jsonl_tail": jsonl_tail,
+        "launch_args": launch[:2048],
+        "atomcode_version": atomcode_version,
+        "error_code": error_code,
+        "runtime_health": runtime_health,
+    }
+
+
+
+
 
 def _active_marker_dir() -> "str | None":
     """活跃工位登记目录（WORKSPACE_DIR/<.grape-active-tasks>）；取不到返回 None。"""
@@ -1638,6 +1996,9 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                 _task_env_items.setdefault(_k, _v)
         except Exception as _sfe:
             log.warning(f"{label}session tmpdir fact items failed: {_sfe}")
+    # Issue #4758：仅注入 GRAPE_AUTH_FILE 时归一导出 GRAPE_SESSION_TOKEN（显式 token 优先）。
+    normalize_session_token_env(env, source=f"{label}task env", cwd=cwd,
+                                task_id=str(env.get("GRAPE_TASK_ID") or ""))
     from src.domains.runtime.engine.cli_env_guard import sanitize_engine_env
     sanitize_engine_env(env)
     _apply_runtime_env_contract(env, event_type=event_type, account=account,
@@ -1685,7 +2046,9 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
                         backend_name=(getattr(backend, "name", "") or ""))
     _check_auth_env_contract(env, file_channel=_auth_file_channel, label=label,
                              backend_name=(getattr(backend, "name", "") or ""))
-
+    if _auth_file:
+        ensure_auth_file_shell_shim(env, cwd, source=f"{label}task env",
+                                    task_id=str(env.get("GRAPE_TASK_ID") or ""))
     try:
         from src.kernel.config import replace_skill_dir_placeholders
         prompt = replace_skill_dir_placeholders(prompt)
@@ -1772,7 +2135,9 @@ def _stream_acp(prompt, cwd, session_id, event_type, backend,
             else:
                 yield (evt_type, _redact_text(data) if isinstance(data, str) else data)
     finally:
-        _cleanup_session_auth_file(cwd, _auth_file, task_started_at, _task_env_file)
+        _cleanup_session_auth_file(
+            cwd, _auth_file, task_started_at, _task_env_file,
+            task_id=str(env.get("GRAPE_TASK_ID") or ""))
 
 
 def _assemble_env(env: dict, *, kind: str, label: str = "",
@@ -2730,7 +3095,8 @@ def stream_agent(prompt: str, cwd: str, session_id: str = "",
         if _auth_state.get("prepare_env_attempted") or _auth_state.get("task_env_file"):
             _cleanup_session_auth_file(
                 cwd, _auth_state.get("auth_file"), _auth_state.get("started_at"),
-                _auth_state.get("task_env_file"))
+                _auth_state.get("task_env_file"),
+                task_id=str(_auth_state.get("task_id") or ""))
         _close_exec_scope(prev_scope)
 
 
@@ -2828,6 +3194,9 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 _task_env_items.setdefault(_k, _v)
         except Exception as _sfe:
             log.warning(f"{label}session tmpdir fact items failed: {_sfe}")
+    # Issue #4758：仅注入 GRAPE_AUTH_FILE 时归一导出 GRAPE_SESSION_TOKEN（显式 token 优先）。
+    normalize_session_token_env(env, source=f"{label}task env", cwd=cwd,
+                                task_id=str(env.get("GRAPE_TASK_ID") or ""))
     # Issue #7320：临时目录事件按引擎归属。
     env.setdefault("GRAPE_ENGINE_NAME", getattr(backend, "name", "") or "")
     from src.domains.runtime.engine.cli_env_guard import sanitize_engine_env
@@ -2849,6 +3218,7 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         _prepare_env = getattr(backend, "prepare_env", None)
         if callable(_prepare_env):
             if _auth_state is not None:
+                _auth_state["task_id"] = str(env.get("GRAPE_TASK_ID") or "")
                 _auth_state["prepare_env_attempted"] = True
             _auth_file = _call_prepare_env(_prepare_env, env, cwd, _task_env_items)
             if _auth_state is not None:
@@ -2866,6 +3236,9 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                                       f"{type(_mtime_err).__name__}: {_mtime_err}")
     except Exception as _pe:
         log.warning(f"{label}prepare_env failed: {_pe}")
+    if _auth_file:
+        ensure_auth_file_shell_shim(env, cwd, source=f"{label}task env",
+                                    task_id=str(env.get("GRAPE_TASK_ID") or ""))
 
     # Issue #6851：prepare_env 之后才记录，清单才包含它落盘的
     # GRAPE_AUTH_FILE / GRAPE_TASK_ENV_FILE 等最终注入键。
@@ -2932,14 +3305,14 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
         except Exception as _eee_e:
             log.debug(f"{label}engine exit evidence skipped: {_eee_e}")
 
-    def _run_once(use_session_id: str):
+    def _run_once(use_session_id: str, attempt: int = 1):
         _prepare = getattr(backend, "prepare_prompt", None)
         if _prepare is None:
             with contextlib.nullcontext(prompt) as invocation_prompt:
-                yield from _run_once_impl(use_session_id, invocation_prompt, _text_sep=_text_sep, _tokens=_tokens, agent_cmd=agent_cmd, backend=backend, cwd=cwd, env=env, label=label, max_exec_seconds=max_exec_seconds, prompt=prompt)
+                yield from _run_once_impl(use_session_id, invocation_prompt, _text_sep=_text_sep, _tokens=_tokens, agent_cmd=agent_cmd, backend=backend, cwd=cwd, env=env, label=label, max_exec_seconds=max_exec_seconds, prompt=prompt, attempt=attempt)
         else:
             with _prepare(prompt, cwd) as invocation_prompt:
-                yield from _run_once_impl(use_session_id, invocation_prompt, _text_sep=_text_sep, _tokens=_tokens, agent_cmd=agent_cmd, backend=backend, cwd=cwd, env=env, label=label, max_exec_seconds=max_exec_seconds, prompt=prompt)
+                yield from _run_once_impl(use_session_id, invocation_prompt, _text_sep=_text_sep, _tokens=_tokens, agent_cmd=agent_cmd, backend=backend, cwd=cwd, env=env, label=label, max_exec_seconds=max_exec_seconds, prompt=prompt, attempt=attempt)
 
 
     run_gen = _run_once(session_id)
@@ -3005,6 +3378,47 @@ def _stream_agent_impl(prompt: str, cwd: str, session_id: str = "",
                 f"(final exit={done.get('exit_code')})",
                 backend_name=backend.name, exit_code=done.get("exit_code"),
                 kind="session_retry_result")
+
+    # ── Issue #5362：零输出瞬退受控重试（最多 1 次）──
+    # 仅当「非零退出 + parsed_count==0 + stderr 空 + 耗时 <60s」时重试；有真实
+    # stderr/长耗时/有帧无终态一律不重试，避免对真实错误做无效重试。
+    # 幂等：重试复用同一事件执行（event_active_guard 已原子抢占），不新建事件/
+    # 不重复调度；只追加 attempt 标记，usage/task_messages 由各轮自身事件流驱动。
+    _zero_output_transient = (
+        backend.name == "atomcode"
+        and done.get("error_code") == "ENGINE_EXITED_NO_OUTPUT"
+        and done.get("exit_code", 0) != 0
+        and (done.get("parsed_count") or 0) == 0
+        and not (done.get("stderr") or "").strip()
+        and (done.get("duration_ms") or 0) < 60000
+    )
+    if _zero_output_transient:
+        _first_attempt = {
+            "first_exit_code": done.get("exit_code"),
+            "first_parsed_count": done.get("parsed_count") or 0,
+            "first_reader_total": done.get("reader_total") or 0,
+            "first_stderr_bytes": (done.get("evidence") or {}).get("stderr_bytes", 0),
+            "first_duration_ms": done.get("duration_ms") or 0,
+        }
+        _first_runtime_health = done.get("runtime_health") or ""
+        log.warning(f"{label}{backend.name} zero-output transient exit="
+                    f"{done.get('exit_code')} (parsed=0 stderr=0 "
+                    f"duration={done.get('duration_ms')}ms), retrying once")
+        run_gen_z = _run_once("", attempt=2)
+        done_z = None
+        for evt_type, data in run_gen_z:
+            if evt_type == "done":
+                done_z = data
+            else:
+                yield (evt_type, data)
+        if done_z is not None:
+            done = done_z
+            done["attempt"] = 2
+            if _first_runtime_health and not done.get("runtime_health"):
+                done["runtime_health"] = _first_runtime_health
+            if isinstance(done.get("evidence"), dict):
+                done["evidence"].update(_first_attempt)
+                done["evidence"]["attempt"] = 2
 
     _abrupt_exit = (
         backend.name != "atomcode"
@@ -3210,6 +3624,7 @@ _EXEC_CONTEXT_ANNOTATIONS = dict(
     _tokens=dict,
     agent_cmd=list,
     args=list,
+    attempt=int,
     collected_text=list,
     cwd=str,
     diagnostics=list,
@@ -3303,6 +3718,7 @@ class ExecutionContext:
         "_wrap",
         "agent_cmd",
         "args",
+        "attempt",
         "backend",
         "build_bwrap_cmd",
         "build_termination_attribution",
@@ -3583,7 +3999,8 @@ def _run_once_stream_2(ctx):
                         yield ("raw", _redact(line, ctx._tokens))
                     continue
                 ctx._parsed_count += 1
-                ctx._terminal_seen = ctx._terminal_seen or ctx.parsed.get("terminal", False)
+                ctx._terminal_seen = (ctx._terminal_seen or ctx.parsed.get("terminal", False)
+                                   or bool(ctx.parsed.get("recoverable")))
                 if ctx.backend.name == "atomcode" and ctx.parsed.get("usage_total"):
                     ctx._usage_fallback = ctx.parsed["usage_total"]
                 ctx.et = ctx.parsed["type"]
@@ -3701,7 +4118,8 @@ def _run_once_stream_2(ctx):
                     if ctx._parsed:
                         ctx._parsed_count += 1
                         if ctx.backend.name == "atomcode":
-                            ctx._terminal_seen = ctx._terminal_seen or ctx._parsed.get("terminal", False)
+                            ctx._terminal_seen = (ctx._terminal_seen or ctx._parsed.get("terminal", False)
+                                   or bool(ctx._parsed.get("recoverable")))
                             if ctx._parsed.get("usage_total"):
                                 ctx._usage_fallback = ctx._parsed["usage_total"]
                             if ctx._parsed["type"] == "error":
@@ -3850,7 +4268,8 @@ def _run_once_terminal(ctx):
                 continue
             ctx.parsed = ctx.backend.parse_output(line)
             if ctx.parsed and ctx.backend.name == "atomcode":
-                ctx._terminal_seen = ctx._terminal_seen or ctx.parsed.get("terminal", False)
+                ctx._terminal_seen = (ctx._terminal_seen or ctx.parsed.get("terminal", False)
+                                   or bool(ctx.parsed.get("recoverable")))
                 if ctx.parsed.get("usage_total"):
                     ctx._usage_fallback = ctx.parsed["usage_total"]
                 if ctx.parsed["type"] == "error":
@@ -3981,7 +4400,27 @@ def _run_once_terminal(ctx):
                      f"signal={ctx._termination_attr.get('termination_signal')} "
                      f"source={ctx._termination_attr.get('termination_source')}")
 
-    yield ("done", {
+    # Issue #5362：退出收敛点无条件采集结构化证据包，并判定引擎协议失败面。
+    _duration_ms = int((time.monotonic() - ctx._run_started_at) * 1000)
+    _evidence_error_code = ""
+    _evidence_error_type = ""
+    _runtime_health = ""
+    if ctx.backend.name == "atomcode":
+        _evidence_error_code, _evidence_error_type = _classify_atomcode_failure(
+            exit_code=ctx._exit_code, parsed_count=ctx._parsed_count,
+            terminal_seen=ctx._terminal_seen)
+        if _evidence_error_code == "ENGINE_EXITED_NO_OUTPUT" and ctx.attempt <= 1:
+            _runtime_health = record_runtime_zero_output(ctx.env)["runtime_health"]
+    _evidence = _build_failure_evidence(
+        exit_code=ctx._exit_code, duration_ms=_duration_ms,
+        reader_total=_reader_total, parsed_count=ctx._parsed_count,
+        stderr_output=ctx.stderr_output, log_tail=ctx._log_tail, launch_args=ctx.args,
+        tokens=ctx._tokens, terminal_seen=ctx._terminal_seen,
+        atomcode_version=(_atomcode_cli_version(ctx.env, ctx.backend.binary)
+                          if ctx.backend.name == "atomcode" else ""),
+        attempt=ctx.attempt, error_code=_evidence_error_code,
+        runtime_health=_runtime_health)
+    _done_payload = {
         "exit_code": ctx._exit_code, "text": _redact(ctx.full_text, ctx._tokens),
         "oc_session_id": ctx.new_session_id,
         "errors": ctx._final_errors, "stderr": _redact(ctx.stderr_output, ctx._tokens),
@@ -3993,7 +4432,15 @@ def _run_once_terminal(ctx):
         "termination_attribution": ctx._termination_attr,
         "backend": ctx.backend.name, "reader_total": _reader_total, "parsed_count": ctx._parsed_count,
         "text_count": ctx._text_count, "tool_count": ctx._tool_count,
-    })
+        "duration_ms": _duration_ms, "evidence": _evidence, "attempt": ctx.attempt,
+    }
+    if _evidence_error_code:
+        _done_payload["error_code"] = _evidence_error_code
+        _done_payload["error_type"] = _evidence_error_type
+        _done_payload["phase"] = "engine_protocol"
+    if _runtime_health:
+        _done_payload["runtime_health"] = _runtime_health
+    yield ("done", _done_payload)
     ctx._diag = _diag
     ctx._reader_total = _reader_total
     ctx._record_error = _record_error
@@ -4005,8 +4452,8 @@ EXEC_CONTEXT_STAGE_FUNCS = (_run_once_env, _run_once_start, _run_once_stream,
                             _run_once_stream_2, _run_once_terminal)
 
 
-def _run_once_impl(use_session_id, invocation_prompt, _text_sep=None, _tokens=None, agent_cmd=None, backend=None, cwd=None, env=None, label=None, max_exec_seconds=None, prompt=None):
-    ctx = ExecutionContext(_text_sep=_text_sep, _tokens=_tokens, agent_cmd=agent_cmd, backend=backend, cwd=cwd, env=env, invocation_prompt=invocation_prompt, label=label, max_exec_seconds=max_exec_seconds, prompt=prompt, use_session_id=use_session_id)
+def _run_once_impl(use_session_id, invocation_prompt, _text_sep=None, _tokens=None, agent_cmd=None, backend=None, cwd=None, env=None, label=None, max_exec_seconds=None, prompt=None, attempt=1):
+    ctx = ExecutionContext(_text_sep=_text_sep, _tokens=_tokens, agent_cmd=agent_cmd, backend=backend, cwd=cwd, env=env, invocation_prompt=invocation_prompt, label=label, max_exec_seconds=max_exec_seconds, prompt=prompt, use_session_id=use_session_id, attempt=attempt)
     
     for _seg in EXEC_CONTEXT_STAGE_FUNCS:
         yield from _seg(ctx)
