@@ -499,6 +499,12 @@ def _run_create_task(repo_key: str):
     raise AssertionError("create_task_via_issue should raise HTTPException")
 
 
+def _patch_scene_available(monkeypatch):
+    monkeypatch.setattr(
+        "src.domains.mgmt.pipeline_config.get_scenes",
+        lambda **kwargs: [{"scene_id": "i3427-test-scene"}], raising=False)
+
+
 def test_create_task_missing_layered_code(monkeypatch):
     _add_managed(RK2, "i3427/sample2")
     monkeypatch.setattr("src.api.deps.get_user_token_for_repo", lambda *a, **k: "")
@@ -615,6 +621,7 @@ def test_create_task_rejected_upstream_beats_legacy_user_token(monkeypatch):
 
 
 def test_create_task_missing_falls_back_to_legacy_user_token(monkeypatch):
+    _patch_scene_available(monkeypatch)
     _add_managed(RK2, "i3427/sample2")
     monkeypatch.setattr("src.api.deps.get_user_token_for_repo",
                         lambda *a, **k: "legacy-user-token")
@@ -634,7 +641,7 @@ def test_create_task_missing_falls_back_to_legacy_user_token(monkeypatch):
     monkeypatch.setattr(
         "src.domains.runtime.vcs.api_client.VcsApiClient.create_issue", _fake_create)
     monkeypatch.setattr(_ic, "ensure_issue_task",
-                        lambda *a, **k: 3427)
+                        lambda *a, **k: (3427, True))
     from src.domains.runtime.issues_center import create_task_via_issue, TaskCreateBody
     body = TaskCreateBody(repo_key=RK2, title="issue-3427-fallback",
                           description="test", assignee="", scene_id="",
@@ -699,6 +706,7 @@ def test_create_task_global_bot_dedup_401_no_user_reauth(monkeypatch):
 
 
 def test_create_task_rc_bot_create_401_no_user_reauth(monkeypatch):
+    _patch_scene_available(monkeypatch)
     _add_managed(RK_GC, "i3427/bot401")
     _upsert_rc(RK_GC, _encrypt("rc-bot-token"))
     _patch_gitcode_resolver_ok(monkeypatch)
