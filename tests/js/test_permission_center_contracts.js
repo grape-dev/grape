@@ -1,4 +1,5 @@
 const assert = require('assert');
+const fs = require('fs');
 const path = require('path');
 const { pathToFileURL } = require('url');
 
@@ -38,6 +39,47 @@ function translator(prefix) {
       assert.ok(!('desc' in item), `${item.id} 不应内联 desc`);
     });
     assert.ok(!('catalogDefaultCodes' in catalog), '未使用导出 catalogDefaultCodes 应已删除');
+  });
+
+  await check('范围整体加载失败时同样标记 partial 并阻断提交', async () => {
+    const builder = { loading: false, error: '', partial: false, orgs: [], repos: [] };
+    await keyOps.loadKeyBuilderScopes({
+      builder,
+      API: { async get() { throw new Error('orgs api failed'); } },
+      t: (key) => key,
+      reposByOrg: new Map(),
+    });
+    assert.strictEqual(builder.partial, true);
+    assert.strictEqual(builder.loading, false);
+    assert.notStrictEqual(keyOps.keyBuilderCanSubmit(builder, catalog.PERMISSION_CATALOGS), true);
+  });
+
+  await check('common.operation_failed 与 api_keys_title 在 zh/en 语言包可解析', async () => {
+    const helpers = await imp('permissions/helpers.js');
+    for (const lang of ['zh', 'en']) {
+      const appPack = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../src/api/frontend/shell/locales/' + lang + '/app.json'), 'utf8'));
+      const commonPack = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../src/api/frontend/shell/locales/' + lang + '/common.json'), 'utf8'));
+      assert.ok(appPack.account && appPack.account.api_keys_title, lang + '.account.api_keys_title 缺失');
+      assert.ok(commonPack.operation_failed, lang + '.common.operation_failed 缺失');
+      const G = {
+        I18N: {
+          t(fullKey) {
+            const parts = String(fullKey).split('.');
+            let node = parts[0] === 'app' ? appPack : parts[0] === 'common' ? commonPack : null;
+            if (!node) return fullKey;
+            for (const part of parts.slice(1)) {
+              if (!node || typeof node !== 'object' || !(part in node)) return fullKey;
+              node = node[part];
+            }
+            return typeof node === 'string' ? node : fullKey;
+          },
+        },
+      };
+      const t = helpers.createTranslator(G, { accountFirst: true });
+      assert.strictEqual(t('api_keys_title'), appPack.account.api_keys_title);
+      assert.strictEqual(t('common.operation_failed'), commonPack.operation_failed);
+      assert.notStrictEqual(t('common.operation_failed'), 'common.operation_failed');
+    }
   });
 
   await check('范围加载部分失败时标记 partial 并给出错误提示，不静默吞掉', async () => {

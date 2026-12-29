@@ -10,6 +10,7 @@ from src.api.main import app
 
 
 FROZEN: dict[str, str] = {
+    "settings_engine_tags": "/api/settings/agent-runtimes/{rid}/tags",
     "settings_keys": "/api/settings/api-keys",
     "settings_credentials_get": "/api/settings/credentials",
     "settings_event_action_filters": "/api/settings/event-action-filters",

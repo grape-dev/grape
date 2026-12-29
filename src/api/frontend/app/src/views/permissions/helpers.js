@@ -211,6 +211,10 @@ function lower(method) { return String(method || '').toLowerCase() }
 export function createTranslator(G, opts) {
   const prefixes = opts && opts.accountFirst ? ['app.account.', 'permissions.'] : ['permissions.', 'app.account.']
   return function t(key, params) {
+    if (String(key).indexOf('.') >= 0) {
+      const direct = G.I18N.t(key, params)
+      if (direct && direct !== key) return direct
+    }
     for (let i = 0; i < prefixes.length; i += 1) {
       const full = prefixes[i] + key
       const v = G.I18N.t(full, params)

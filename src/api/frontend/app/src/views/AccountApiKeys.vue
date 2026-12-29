@@ -16,7 +16,7 @@
 
     <div class="keys-head">
       <div>
-        <h2>API Keys</h2>
+        <h2>{{ t('api_keys_title') }}</h2>
         <p class="keys-sub">{{ summaryText() }}</p>
       </div>
       <div class="key-header-actions">
@@ -255,14 +255,11 @@ import {
   catalogLevelLabel,
   catalogSummaries,
   catalogState,
-  catalogSelectedCount,
-  catalogsForDomain,
 } from './permissions/permissionCatalog.js'
 import { createTranslator } from './permissions/helpers.js'
 import {
   keyBuilderIssue,
   keyBuilderCanSubmit,
-  buildKeyGrants,
   submitKeyBuilder,
   revokeKeyFlow,
   loadKeyBuilderScopes,
@@ -346,7 +343,7 @@ function expiryForecast(key) {
 }
 
 function summaryText() {
-  const counts = { active: 0, expiring: 0, expired: 0, epxiring: 0, ungranted: 0 }
+  const counts = { active: 0, expiring: 0, expired: 0, ungranted: 0 }
   keys.value.forEach(function (k) { counts[keyStatus(k)] = (counts[keyStatus(k)] || 0) + 1 })
   const parts = [t('ux_key_count', { n: keys.value.length })]
   if (counts.active) parts.push(t('ux_key_count_active', { n: counts.active }))
@@ -520,10 +517,6 @@ const footerSummary = computed(function () {
 })
 const builderExpiresAt = computed(function () { return new Date(Date.now() + Number(builder.validity) * DAY).toISOString() })
 
-function buildGrants() {
-  return buildKeyGrants(builder, applicableCatalogs.value)
-}
-
 function submitBuilder() {
   return submitKeyBuilder({
     builder: builder,
@@ -538,11 +531,36 @@ function submitBuilder() {
   })
 }
 
+function fallbackCopy(value) {
+  const doc = (G.window && G.window.document) || G.document
+  if (!doc || !doc.body || typeof doc.createElement !== 'function' || typeof doc.execCommand !== 'function') return false
+  try {
+    const area = doc.createElement('textarea')
+    area.value = value
+    area.setAttribute('readonly', '')
+    area.style.position = 'fixed'
+    area.style.opacity = '0'
+    doc.body.appendChild(area)
+    area.select()
+    const ok = doc.execCommand('copy')
+    doc.body.removeChild(area)
+    return !!ok
+  } catch (e) {
+    return false
+  }
+}
 function copySecret() {
   const value = secret.plaintext
-  if (G.window && G.window.navigator && G.window.navigator.clipboard) {
-    G.window.navigator.clipboard.writeText(value).then(function () { G.app.showToast(t('copied')) }).catch(function () { G.app.showToast(t('operation_failed')) })
+  const nav = G.window && G.window.navigator
+  const done = function () { G.app.showToast(t('copied')) }
+  const fail = function () { G.app.showToast(t('common.operation_failed')) }
+  if (nav && nav.clipboard && typeof nav.clipboard.writeText === 'function') {
+    nav.clipboard.writeText(value).then(done).catch(function () {
+      if (fallbackCopy(value)) done(); else fail()
+    })
+    return
   }
+  if (fallbackCopy(value)) done(); else fail()
 }
 function onKeydown(e) {
   if (e.key === 'Escape') {
