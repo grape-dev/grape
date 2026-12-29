@@ -54116,8 +54116,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "731a20e6ed",
-  "x-generated-at": "2026-12-29T07:19:45.635498+00:00",
-  "change_reason": "Sync latest dev (Issue #8312)",
-  "updated_at": "2026-12-29T07:20:11.367536+00:00"
+  "x-source-commit": "41b04a7528",
+  "x-generated-at": "2026-12-29T07:24:22.009083+00:00",
+  "change_reason": "Harden identity cache and repair CLI follow-up (Issue #8312)",
+  "updated_at": "2026-12-29T07:24:48.286473+00:00"
 }
