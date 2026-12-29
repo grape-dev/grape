@@ -336,6 +336,15 @@ def _collect_key_env_names(cfg: dict) -> list[str]:
             if v and v not in seen:
                 seen.add(v)
                 names.append(v)
+        _api = entry.get("api_key")
+        if _api is None:
+            return
+        m = ENV_PATTERN.match(str(_api).strip())
+        if m:
+            v = m.group(1)
+            if v and v not in seen:
+                seen.add(v)
+                names.append(v)
 
     _add(cfg.get("model"))
     for _key in ("providers", "model_aliases", "custom_providers"):
@@ -353,8 +362,38 @@ def _collect_key_env_names(cfg: dict) -> list[str]:
     return names
 
 
+def _read_hermes_dotenv(home: str, names: list[str]) -> dict[str, str]:
+    wanted = {str(n).strip() for n in names if str(n or "").strip()}
+    if not wanted:
+        return {}
+    path = os.path.join(home, ".env")
+    if not os.path.isfile(path):
+        return {}
+    values: dict[str, str] = {}
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].lstrip()
+                if "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                key = key.strip()
+                if key not in wanted:
+                    continue
+                value = _unquote(_strip_comment(value.strip()))
+                if value:
+                    values[key] = value
+    except OSError:
+        return {}
+    return values
+
+
 def read_hermes_model_config(hermes_home: str | None = None, env: dict | None = None) -> dict | None:
-    env = dict(os.environ) if env is None else env
+    env = dict(os.environ) if env is None else dict(env)
     from src.kernel.hermes_home import hermes_home as _hermes_home_path
     home = hermes_home or _hermes_home_path(env)
     config_path = os.path.join(home, "config.yaml")
@@ -368,6 +407,11 @@ def read_hermes_model_config(hermes_home: str | None = None, env: dict | None = 
         return {"config_path": config_path, "default_model": "", "targets": [],
                 "warnings": [f"cannot parse config.yaml ({e}); validation skipped"],
                 "key_env_names": []}
+
+    key_env_names = _collect_key_env_names(cfg)
+    for _k, _v in _read_hermes_dotenv(home, key_env_names).items():
+        if not str(env.get(_k) or "").strip():
+            env[_k] = _v
 
     model_cfg = cfg.get("model")
     if isinstance(model_cfg, str):
@@ -448,7 +492,7 @@ def read_hermes_model_config(hermes_home: str | None = None, env: dict | None = 
 
     return {"config_path": config_path, "default_model": default_model,
             "targets": targets, "warnings": warnings,
-            "key_env_names": _collect_key_env_names(cfg)}
+            "key_env_names": key_env_names}
 
 
 def gateway_models_url(base_url: str) -> str:
