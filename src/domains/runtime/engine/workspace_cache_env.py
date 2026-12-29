@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import shutil
+import socket
 
 from src.domains.runtime.engine import native_arch
 from src.kernel.config import log
@@ -618,9 +619,92 @@ def native_cache_dir(workdir: str, arch: str | None = None) -> str:
     return native_arch.native_cache_dir(workdir, arch)
 
 
+ENV_HOME = "HOME"
+ENV_NATIVE_CACHE_ALLOW_LOCAL = "GRAPE_NATIVE_CACHE_ALLOW_LOCAL"
+_NATIVE_FRAMEWORK_ENV_VARS = {
+    "puppeteer": ENV_PUPPETEER_CACHE_DIR,
+    "playwright": ENV_PLAYWRIGHT_BROWSERS_PATH,
+}
+_LOCAL_CACHE_TRUTHY = ("1", "true", "yes", "on", "y")
+
+
+def native_cache_host_id() -> str:
+    """Identify the host whose HOME-local browser cache would be injected."""
+    return (str(os.environ.get("GRAPE_HOSTNAME") or "").strip()
+            or (socket.gethostname() or "").strip() or "unknown")
+
+
+def _local_cache_allowed(env: dict, allow_local: bool) -> bool:
+    if allow_local:
+        return True
+    raw = str(env.get(ENV_NATIVE_CACHE_ALLOW_LOCAL) or "").strip().lower()
+    return raw in _LOCAL_CACHE_TRUTHY
+
+
+def resolve_native_framework_dir(env: dict, framework: str, *,
+                                 workdir: str = "",
+                                 host: str | None = None,
+                                 platform_id: str | None = None,
+                                 allow_local: bool = False) -> tuple[str, str]:
+    with feature_span(
+            "workspace_cache.browser_cache_resolve",
+            {"feature": "workspace_cache",
+             "operation": "browser_cache_resolve",
+             "framework": str(framework or "")}), \
+         feature_profile({"feature": "workspace_cache",
+                          "operation": "browser_cache_resolve",
+                          "framework": str(framework or "")}):
+        path, source = _resolve_native_framework_dir_impl(
+            env, framework, workdir=workdir, host=host,
+            platform_id=platform_id, allow_local=allow_local)
+        _record_browser_cache_resolve(framework, source)
+        return path, source
+
+
+def _record_browser_cache_resolve(framework: str, source: str) -> None:
+    try:
+        from src.kernel.runtime_obs_metrics import record_browser_cache_resolve
+    except ImportError as _e:
+        log.debug("browser cache resolve metrics unavailable: %s",
+                  type(_e).__name__)
+        return
+    record_browser_cache_resolve(str(framework or ""), str(source or ""))
+
+
+def _resolve_native_framework_dir_impl(
+        env: dict, framework: str, *, workdir: str = "",
+        host: str | None = None, platform_id: str | None = None,
+        allow_local: bool = False) -> tuple[str, str]:
+    env_name = _NATIVE_FRAMEWORK_ENV_VARS[framework]
+    expected = host or native_arch.host_arch()
+    existing = str(env.get(env_name) or "").strip()
+    if existing and native_arch.usable_browser_binary(
+            existing, host=expected, platform_id=platform_id):
+        return existing, "existing"
+    default_dir = ""
+    if workdir:
+        default_dir = native_arch.native_framework_cache_dirs(
+            workdir, expected)[framework]
+        if default_dir and native_arch.usable_browser_binary(
+                default_dir, host=expected, platform_id=platform_id):
+            return default_dir, "workspace"
+    # Issue #8289 / CS5-16: the HOME-local cache path is only visible on the
+    # host that runs this injection process. It must never be injected into a
+    # task env by default (tasks may run on a remote/sandbox worker); callers
+    # opt in explicitly via allow_local or GRAPE_NATIVE_CACHE_ALLOW_LOCAL.
+    if _local_cache_allowed(env, allow_local):
+        home = str(env.get(ENV_HOME) or "").strip() or None
+        local = native_arch.detect_local_browser_cache(
+            framework, home=home, host=expected, platform_id=platform_id)
+        if local:
+            return local, "local"
+    return "", "default"
+
+
 def inject_native_cache_env(env: dict, workdir: str) -> dict:
     env = env if isinstance(env, dict) else {}
-    out = {"applicable": False, "arch": "", "root": "", "dir": ""}
+    out = {"applicable": False, "arch": "", "root": "", "dir": "",
+           "playwright": "", "puppeteer": "", "sources": {}}
     if not workdir:
         return out
     arch = native_arch.host_arch()
@@ -632,8 +716,17 @@ def inject_native_cache_env(env: dict, workdir: str) -> dict:
         "root": native_cache_root(workdir),
         "dir": cache_dir,
     })
-    env[ENV_PUPPETEER_CACHE_DIR] = framework_dirs["puppeteer"]
-    env[ENV_PLAYWRIGHT_BROWSERS_PATH] = framework_dirs["playwright"]
+    for framework, env_name in _NATIVE_FRAMEWORK_ENV_VARS.items():
+        resolved, source = resolve_native_framework_dir(
+            env, framework, workdir=workdir, host=arch)
+        target = resolved or framework_dirs[framework]
+        if target:
+            env[env_name] = target
+        # CS2-04: out[framework] mirrors the value actually injected into env
+        # (including the default workspace fallback path).
+        out[framework] = target
+        out["sources"][framework] = source
+    out["sources"]["host"] = native_cache_host_id()
     return out
 
 

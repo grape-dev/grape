@@ -28,6 +28,9 @@ from src.kernel.auth_sdk.auth_token import (
 )
 from src.kernel.config import log
 from src.kernel.credential_errors import classify_failure_layer
+from src.kernel.db_errors import DB_ERRORS
+_TOKEN_PROBE_EXPECTED_ERRORS = (
+    ImportError, AttributeError, RuntimeError) + DB_ERRORS
 from src.kernel.repo_archive import (
     FAILURE_LAYER_GIT_PROXY,
     build_error_payload,
@@ -105,9 +108,37 @@ async def _body_with_prefix(prefix: bytes, rest) -> AsyncIterator[bytes]:
         yield chunk
 
 
+def _receive_pack_pr_query_token(repo_key: str) -> str:
+    try:
+        from src.domains.mgmt.public import workflow_probe_token
+        tok = str(workflow_probe_token(repo_key) or "")
+        if tok:
+            return tok
+    except _TOKEN_PROBE_EXPECTED_ERRORS as e:
+        log.debug(f"git_proxy workflow_probe_token fallback failed repo={repo_key}: {e}")
+    except Exception as e:
+        log.warning(
+            f"git_proxy workflow_probe_token unexpected failure "
+            f"repo={repo_key} type={e.__class__.__name__}: {e}")
+    try:
+        from src.domains.mgmt.user.db import get_gitcode_token
+        return str(get_gitcode_token(repo_key) or "")
+    except _TOKEN_PROBE_EXPECTED_ERRORS as e:
+        log.debug(f"git_proxy get_gitcode_token fallback failed repo={repo_key}: {e}")
+        return ""
+    except Exception as e:
+        log.warning(
+            f"git_proxy get_gitcode_token unexpected failure "
+            f"repo={repo_key} type={e.__class__.__name__}: {e}")
+        return ""
+
+
 async def _receive_pack_head_ref_check(user: dict, repo_key: str,
-                                       ref_names: list[str]) -> dict:
-    from src.domains.runtime.engine.branch_guard import check_receive_pack_refs
+                                       ref_names: list[str],
+                                       token: str = "") -> dict:
+    from src.domains.runtime.engine.branch_guard import (
+        MARKER_PR_HEAD_CLEANUP_KEY, apply_marker_pr_head_cleanup,
+        check_receive_pack_refs, clear_pr_query_cache)
     task_id = _session_task_id(user)
     if not task_id:
         return {"blocked": False}
@@ -126,16 +157,26 @@ async def _receive_pack_head_ref_check(user: dict, repo_key: str,
     cwd = str(task.get("cwd") or "")
     if not cwd:
         return {"blocked": False}
+    _pr_token = str(token or "").strip() or _receive_pack_pr_query_token(repo_key)
     try:
-        verdict = await asyncio.to_thread(check_receive_pack_refs, ref_names, cwd)
+        verdict = await asyncio.to_thread(
+            check_receive_pack_refs, ref_names, cwd, repo_key,
+            token=_pr_token)
     except Exception as e:
+        clear_pr_query_cache()
         log.warning(f"git_proxy receive-pack head.ref check failed repo={repo_key}: {e}")
         return {"blocked": True, "reason": "consistency_check_failed",
                 "message": "推送分支一致性校验异常，已阻断本次推送（fail-closed）"}
-    if verdict.get("checked") and not verdict.get("ok"):
-        return {"blocked": True, "reason": verdict.get("reason"),
-                "message": verdict.get("message") or "branch head.ref mismatch"}
-    return {"blocked": False}
+    try:
+        if verdict.get(MARKER_PR_HEAD_CLEANUP_KEY):
+            await asyncio.to_thread(
+                apply_marker_pr_head_cleanup, verdict, cwd, repo_key)
+        if verdict.get("checked") and not verdict.get("ok"):
+            return {"blocked": True, "reason": verdict.get("reason"),
+                    "message": verdict.get("message") or "branch head.ref mismatch"}
+        return {"blocked": False}
+    finally:
+        clear_pr_query_cache()
 
 
 def _basic_password(request: Request) -> str:
@@ -349,7 +390,8 @@ async def _proxy(request: Request, owner: str, repo: str, suffix: str) -> Respon
         from src.domains.runtime.engine.branch_guard import parse_receive_pack_refs
         _prefix, _rest = await _buffer_receive_pack_head(request.stream())
         _ref_names = parse_receive_pack_refs(_prefix)
-        _verdict = await _receive_pack_head_ref_check(user, repo_key, _ref_names)
+        _verdict = await _receive_pack_head_ref_check(
+            user, repo_key, _ref_names, token=upstream_token)
         if _verdict.get("blocked"):
             _audit_access(user, repo_key, request, 403)
             return JSONResponse(status_code=403, content={

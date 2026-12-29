@@ -28,7 +28,10 @@ def test_unknown_name_still_404_not_400(monkeypatch):
     with pytest.raises(HTTPException) as ei:
         skills_route.get_skill_detail_by_id("no-such-skill-4260xyz", user={"id": "1"})
     assert ei.value.status_code == 404
-    assert ei.value.detail == {"code": 404, "message": "技能未找到"}
+    detail = ei.value.detail
+    assert detail["code"] == 404
+    assert "技能未找到" in detail["message"]
+    assert "--repo" in detail["message"] and "skill_id" in detail["message"]
 
 
 def test_empty_path_route_returns_400():
