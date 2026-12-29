@@ -45,6 +45,10 @@ Grape turns any Git project into an autonomous AI development team. Work is orga
 
 **In one line: turn your Git project into a team of AI agents that run your Loops.**
 
+<p align="center">
+  <img src="assets/screenshots/loop-list.png" alt="Grape Loop page: Loop = Planner + Generator + Validator + Feedback, the Explore Loops banner leading to the Loop Marketplace, and 44 Loops in one workspace">
+</p>
+
 > **Four design principles**
 >
 > - **The repository is the source of truth** — requirements, decisions, review evidence and delivery records all live in the repo, so context survives personnel changes
