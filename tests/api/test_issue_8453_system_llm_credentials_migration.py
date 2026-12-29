@@ -1,5 +1,7 @@
 import sqlite3
 
+import pytest
+
 from src.api import db_setup as D
 
 VERSION = "202612290003"
@@ -79,7 +81,7 @@ def test_startup_self_heal_recreates_missing_table_idempotently(monkeypatch):
     conn.commit()
     monkeypatch.setattr(sm, "db", conn)
 
-    D._self_heal_required_tables(conn=conn)
+    D._self_heal_system_llm_credentials_table(conn=conn)
     assert _table_exists(conn)
     conn.execute(
         "INSERT INTO grape_t_system_llm_credentials "
@@ -87,6 +89,21 @@ def test_startup_self_heal_recreates_missing_table_idempotently(monkeypatch):
         "VALUES ('c1', 'common', 'openai', '', '', 'gpt-4o', 1)")
     conn.commit()
 
-    D._self_heal_required_tables(conn=conn)
+    D._self_heal_system_llm_credentials_table(conn=conn)
     assert conn.execute(
         "SELECT provider FROM grape_t_system_llm_credentials WHERE id='c1'").fetchone() == ("openai",)
+
+
+def test_verify_table_skips_when_table_owned_by_other_domain(monkeypatch):
+    mig = next(m for m in D._MIGRATIONS if m.version == VERSION)
+    conn = _stamped_conn()
+    monkeypatch.setattr(D, "_owned_skip", lambda *a, **k: True)
+    mig.post_check(conn=conn)
+
+
+def test_verify_table_raises_when_owned_and_table_missing(monkeypatch):
+    mig = next(m for m in D._MIGRATIONS if m.version == VERSION)
+    conn = _stamped_conn()
+    monkeypatch.setattr(D, "_owned_skip", lambda *a, **k: False)
+    with pytest.raises(RuntimeError):
+        mig.post_check(conn=conn)

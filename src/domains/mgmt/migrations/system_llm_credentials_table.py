@@ -43,6 +43,8 @@ def verify_table(conn=None) -> None:
     target = _target_conn(conn)
     with db_lock:
         c = target.cursor()
+        if ds._owned_skip(TABLE, "post_check"):
+            return
         if not ds._base_table_present(c, TABLE):
             raise RuntimeError(
                 f"{VERSION} post_check 未收敛：{TABLE} 缺表（不盖章，下次启动重试）")

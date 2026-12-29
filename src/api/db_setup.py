@@ -3879,7 +3879,7 @@ def _now_iso() -> str:
     return _time_mod.strftime("%Y-%m-%d %H:%M:%S", _time_mod.localtime())
 
 
-def _self_heal_required_tables(conn=None) -> None:
+def _self_heal_system_llm_credentials_table(conn=None) -> None:
     try:
         from src.domains.mgmt.migrations.system_llm_credentials_table import (
             ensure_table as _ensure_system_llm_credentials_table,
@@ -3897,7 +3897,7 @@ def run_pending_migrations() -> None:
     except Exception as e:
         log.warning(f"run_pending_migrations 执行器异常，退回全量 _run_all_migrations: {e}")
         _run_all_migrations()
-    _self_heal_required_tables()
+    _self_heal_system_llm_credentials_table()
     verify_migration_targets()
     try:
         _backfill_missing_migration_reports()
