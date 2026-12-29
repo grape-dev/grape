@@ -128,16 +128,7 @@ def main(argv=None):
         with open(args.comments, encoding="utf-8") as handle:
             payload = json.load(handle)
         result = evaluate(payload, args.head)
-    except OSError as exc:
-        print(f"gate-comment-error: cannot read {args.comments}: {exc}", file=sys.stderr)
-        print("gate-comment-error")
-        return 2
-    except json.JSONDecodeError as exc:
-        print(f"gate-comment-error: invalid json in {args.comments}: {exc}", file=sys.stderr)
-        print("gate-comment-error")
-        return 2
-    except EnvelopeError as exc:
-        print(f"gate-comment-error: bad comments envelope in {args.comments}: {exc}", file=sys.stderr)
+    except Exception:
         print("gate-comment-error")
         return 2
     print(result)
