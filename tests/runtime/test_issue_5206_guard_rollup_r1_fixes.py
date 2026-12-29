@@ -1,6 +1,4 @@
-import ast
 import asyncio
-import inspect
 import json
 import subprocess
 import types
@@ -58,46 +56,69 @@ def _wire_query_env(monkeypatch, ttl="30"):
     monkeypatch.setenv("BRANCH_GUARD_PR_QUERY_CACHE_TTL_SECONDS", ttl)
 
 
-def test_pr_query_cache_evicts_entries_past_stale_window(monkeypatch):
+def test_pr_query_cache_stops_serving_entry_past_ttl(monkeypatch):
     _wire_query_env(monkeypatch)
     clock = {"now": 100.0}
     monkeypatch.setattr(bg.time, "monotonic", lambda: clock["now"])
+    calls = []
     monkeypatch.setattr(
-        bg.subprocess, "run", lambda *a, **k: _Ran(stdout=_pulls_payload()))
+        bg.subprocess, "run",
+        lambda *a, **k: calls.append(1) or _Ran(stdout=_pulls_payload("feat/one")))
 
     bg._fetch_pr_state_via_grape(REPO_KEY, "feat/one")
-    assert (REPO_KEY, "feat/one") in bg.PR_QUERY_CACHE
+    bg._fetch_pr_state_via_grape(REPO_KEY, "feat/one")
+    assert len(calls) == 1
 
     clock["now"] = 400.0
-    bg._fetch_pr_state_via_grape(REPO_KEY, "feat/two")
-    assert (REPO_KEY, "feat/one") not in bg.PR_QUERY_CACHE
+    bg._fetch_pr_state_via_grape(REPO_KEY, "feat/one")
+    assert len(calls) == 2
 
 
 def test_pr_query_cache_is_bounded_on_put(monkeypatch):
     _wire_query_env(monkeypatch)
-    monkeypatch.setattr(bg, "PR_QUERY_CACHE_MAX_ENTRIES", 2, raising=False)
-    branches = ["feat/b0", "feat/b1", "feat/b2"]
-    responses = iter([_pulls_payload(b) for b in branches])
-    monkeypatch.setattr(
-        bg.subprocess, "run",
-        lambda *a, **k: _Ran(stdout=next(responses)))
+    clock = {"now": 100.0}
+    monkeypatch.setattr(bg.time, "monotonic", lambda: clock["now"])
+    branches = [f"feat/b{i}" for i in range(600)]
+    current = {"branch": branches[0]}
+    calls = []
 
+    def _run(cmd, **kwargs):
+        calls.append(current["branch"])
+        return _Ran(stdout=_pulls_payload(current["branch"]))
+
+    monkeypatch.setattr(bg.subprocess, "run", _run)
     for branch in branches:
+        current["branch"] = branch
         bg._fetch_pr_state_via_grape(REPO_KEY, branch)
+    assert len(calls) == len(branches)
 
-    assert len(bg.PR_QUERY_CACHE) <= 2
-    assert (REPO_KEY, branches[-1]) in bg.PR_QUERY_CACHE
+    current["branch"] = branches[-1]
+    bg._fetch_pr_state_via_grape(REPO_KEY, branches[-1])
+    assert len(calls) == len(branches)
+
+    current["branch"] = branches[0]
+    bg._fetch_pr_state_via_grape(REPO_KEY, branches[0])
+    assert len(calls) == len(branches) + 1
 
 
 def test_git_proxy_head_ref_check_clears_query_cache(tmp_path, monkeypatch):
     import src.domains.runtime.engine.service as svc
     from src.api import git_proxy as gp
 
+    _wire_query_env(monkeypatch)
     monkeypatch.setattr(svc, "get_task", lambda task_id: {
         "id": task_id, "repo_key": REPO_KEY, "cwd": str(tmp_path)})
+    calls = []
+
+    def _ok(cmd, **kwargs):
+        calls.append("ok")
+        return _Ran(stdout=_pulls_payload("feat/x"))
+
+    monkeypatch.setattr(bg.subprocess, "run", _ok)
+    bg._fetch_pr_state_via_grape(REPO_KEY, "feat/x")
+    assert len(calls) == 1
 
     def _check(ref_names, cwd, repo_key, token=""):
-        bg._pr_query_cache_put(repo_key, "feat/x", {"state": "open"}, 30)
         return {"checked": True, "ok": True}
 
     monkeypatch.setattr(bg, "check_receive_pack_refs", _check)
@@ -105,39 +126,73 @@ def test_git_proxy_head_ref_check_clears_query_cache(tmp_path, monkeypatch):
     verdict = asyncio.run(gp._receive_pack_head_ref_check(
         user, REPO_KEY, ["refs/heads/feat/x"], token="tok"))
     assert verdict["blocked"] is False
-    assert (REPO_KEY, "feat/x") not in bg.PR_QUERY_CACHE
+
+    def _timeout(cmd, **kwargs):
+        calls.append("timeout")
+        raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+
+    monkeypatch.setattr(bg.subprocess, "run", _timeout)
+    with pytest.raises(bg.BranchGuardStateError) as ei:
+        bg._fetch_pr_state_via_grape(REPO_KEY, "feat/x")
+    assert ei.value.reason_code == bg.REASON_CODE_DEPENDENCY_TIMEOUT
+    assert calls == ["ok", "timeout"]
 
 
-def test_pr_query_failure_paths_use_shared_helper():
-    assert hasattr(bg, "_pr_query_failure")
-    tree = ast.parse(inspect.getsource(bg))
-    page_fn = next(
-        n for n in tree.body
-        if isinstance(n, ast.FunctionDef) and n.name == "_grape_pulls_list_page")
-    assert page_fn.end_lineno - page_fn.lineno + 1 <= 60
-    page_src = inspect.getsource(bg._grape_pulls_list_page)
-    assert "raise BranchGuardStateError" not in page_src
-    assert page_src.count("_pr_query_failure(") >= 5
-    api_src = inspect.getsource(bg._fetch_pr_state_via_api)
-    assert "raise BranchGuardStateError" not in api_src
-    assert api_src.count("_pr_query_failure(") >= 2
+def test_pr_query_failure_paths_classify_and_log_errors(monkeypatch):
+    from src.domains.runtime.vcs.api_client import VcsApiClient
+
+    _wire_query_env(monkeypatch, ttl="0")
+    capture = _LogCapture()
+    monkeypatch.setattr(bg, "log", capture)
+
+    def _cli_timeout(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+
+    monkeypatch.setattr(bg.subprocess, "run", _cli_timeout)
+    with pytest.raises(bg.BranchGuardStateError) as ei:
+        bg._fetch_pr_state_via_grape(REPO_KEY, BRANCH)
+    assert ei.value.reason_code == bg.REASON_CODE_DEPENDENCY_TIMEOUT
+    cli_events = [json.loads(m.split(" ", 1)[1]) for m in capture.infos
+                  if m.startswith("branch_guard_pr_query ")]
+    assert cli_events and cli_events[-1]["source"] == "grape"
+    assert cli_events[-1]["outcome"] == "error"
+    assert cli_events[-1]["reason_code"] == bg.REASON_CODE_DEPENDENCY_TIMEOUT
+
+    capture.infos.clear()
+
+    def _api_timeout(self, state="all", head="", **kwargs):
+        raise subprocess.TimeoutExpired("pulls", kwargs.get("timeout"))
+
+    monkeypatch.setattr(VcsApiClient, "list_prs", _api_timeout)
+    with pytest.raises(bg.BranchGuardStateError) as ei:
+        bg.fetch_pr_state(REPO_KEY, BRANCH, token="tok")
+    assert ei.value.reason_code == bg.REASON_CODE_DEPENDENCY_TIMEOUT
+    api_events = [json.loads(m.split(" ", 1)[1]) for m in capture.infos
+                  if m.startswith("branch_guard_pr_query ")]
+    assert api_events and api_events[-1]["source"] == "api"
+    assert api_events[-1]["outcome"] == "error"
+    assert api_events[-1]["reason_code"] == bg.REASON_CODE_DEPENDENCY_TIMEOUT
 
 
-def test_branch_guard_uses_repogit_public_marker_api():
+def test_branch_guard_uses_repogit_public_marker_api(tmp_path):
     from src.domains.runtime.engine import repogit as rg
 
-    assert hasattr(rg, "workspace_marker_lock")
-    assert hasattr(rg, "read_workspace_marker")
-    assert hasattr(rg, "clear_workspace_pr_head_marker")
-    assert rg.PR_HEAD_MARKER_KEYS == (
-        "pr_head_available", "pr_head_ref", "pr_head_sha",
-        "pr_head_head_check", "pr_head_hint")
-    src = inspect.getsource(bg)
-    assert "_PR_HEAD_MARKER_KEYS" not in src
-    assert "_repogit._repo_lock" not in src
-    assert "_repogit._read_workspace_marker" not in src
-    assert 'getattr(_repogit, "PR_HEAD_MARKER_KEYS"' not in src
-
+    marker = {
+        "pr_head_available": True,
+        "pr_head_ref": "feat/x",
+        "pr_head_sha": "abc123",
+        "pr_head_head_check": "ok",
+        "pr_head_hint": "",
+        "issue": 8280,
+    }
+    (tmp_path / ".grape-workspace.json").write_text(
+        json.dumps(marker), encoding="utf-8")
+    assert bg.apply_marker_pr_head_cleanup(
+        {"marker_pr_head_cleanup": "feat/x"}, str(tmp_path)) is True
+    remaining = rg.read_workspace_marker(str(tmp_path))
+    for key in rg.PR_HEAD_MARKER_KEYS:
+        assert key not in remaining
+    assert remaining.get("issue") == 8280
 
 def test_receive_pack_pr_query_token_warns_on_unexpected_probe_error(monkeypatch):
     from src.api import git_proxy as gp
@@ -378,7 +433,6 @@ def test_pr_query_unset_env_disables_timeout_retry_and_cache(monkeypatch):
     bg._fetch_pr_state_via_grape(REPO_KEY, BRANCH)
     assert len(calls) == 2
     assert all(c.get("timeout") is None for c in calls)
-    assert not bg.PR_QUERY_CACHE
 
 
 def test_pr_query_stale_fallback_disabled_without_stale_env(monkeypatch):
@@ -399,8 +453,9 @@ def test_pr_query_stale_fallback_disabled_without_stale_env(monkeypatch):
     assert ei.value.reason_code == bg.REASON_CODE_DEPENDENCY_TIMEOUT
 
 
-def test_engine_diag_constants_unset_mean_no_truncation(monkeypatch):
+def test_engine_diag_unset_uses_structural_bound_and_env_override(monkeypatch):
     from src.domains.runtime.agents import executor as ex
+    from src.domains.runtime.agents.failure_info import MAX_ENGINES, MAX_MESSAGE
     for name in ("GRAPE_ENGINE_DIAG_TAIL_CHARS",
                  "GRAPE_ENGINE_DIAG_STDOUT_TAIL_CHARS",
                  "GRAPE_ENGINE_DIAG_TOOL_INPUT_CHARS",
@@ -408,13 +463,32 @@ def test_engine_diag_constants_unset_mean_no_truncation(monkeypatch):
                  "GRAPE_ENGINE_DIAG_ERROR_CHARS"):
         monkeypatch.delenv(name, raising=False)
     assert ex._env_int_optional("GRAPE_ENGINE_DIAG_TAIL_CHARS") is None
-    monkeypatch.setattr(ex, "ENGINE_DIAG_TAIL_CHARS", None)
-    monkeypatch.setattr(ex, "ENGINE_DIAG_STDOUT_TAIL_CHARS", None)
+    for attr in ("ENGINE_DIAG_TAIL_CHARS",
+                 "ENGINE_DIAG_STDOUT_TAIL_CHARS",
+                 "ENGINE_DIAG_TOOL_INPUT_CHARS",
+                 "ENGINE_DIAG_TOOL_NAME_CHARS",
+                 "ENGINE_DIAG_ERROR_CHARS"):
+        monkeypatch.setattr(ex, attr, None)
     rec = ex.engine_anomaly_record(
-        message="m", backend_name="opencode", exit_code=1,
-        diagnostics={"stderr_tail": "y" * 2000, "stdout_tail": "z" * 2000})
-    assert rec["stderr_tail"] == "y" * 2000
-    assert rec["stdout_tail"] == "z" * 2000
+        message="m" * 2000, backend_name="opencode", exit_code=1,
+        diagnostics={
+            "stderr_tail": "y" * 2000,
+            "stdout_tail": "z" * 2000,
+            "recent_tool_call": {"tool": "t" * 2000, "input": "i" * 2000},
+            "state_db_probe": {"probe_error": "e" * 2000},
+        })
+    assert len(rec["stderr_tail"]) == MAX_MESSAGE
+    assert len(rec["stdout_tail"]) == MAX_MESSAGE
+    assert len(rec["message"]) == MAX_MESSAGE
+    assert len(rec["recent_tool_call"]["tool"]) == MAX_MESSAGE
+    assert len(rec["recent_tool_call"]["input"]) == MAX_MESSAGE
+    assert len(rec["state_db_probe"]["probe_error"]) == MAX_MESSAGE
+
+    bounded = ex._bound_diagnostics(
+        [{"message": "x" * 2000} for _ in range(MAX_ENGINES + 5)])
+    assert len(bounded) == MAX_ENGINES
+    assert all(len(item["message"]) <= MAX_MESSAGE for item in bounded)
+
     monkeypatch.setattr(ex, "ENGINE_DIAG_TAIL_CHARS", 4)
     monkeypatch.setattr(ex, "ENGINE_DIAG_STDOUT_TAIL_CHARS", 4)
     rec2 = ex.engine_anomaly_record(

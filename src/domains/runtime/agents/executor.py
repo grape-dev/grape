@@ -4,11 +4,11 @@
 - _reap_and_close_proc 的 proc.wait(timeout=1) 默认 1s：来源=五源登记：<undecided: 缺子进程退出后 reap 收尾耗时实测>；待决策占位，非最终策略值；
 - _terminate_proc 进程组宽限轮询 0.05s 起步指数退避至 0.5s：来源=五源登记：<undecided: 缺进程组清空耗时分布实测>；待决策占位，非最终策略值；
 - _ATOMCODE_VERSION_PROBE_TIMEOUT_SEC 负责 atomcode 版本探针的 3s 上限：来源=厂商 CLI 行为+实测（版本探针为本地亚秒级调用，3s 为卡死兜底；超时即回退空版本，不阻断执行）。
-- ENGINE_DIAG_TAIL_CHARS（GRAPE_ENGINE_DIAG_TAIL_CHARS）：未配置=不截断（None）；来源=五源登记：<undecided: 需测量崩溃现场 stderr/stdout 尾部所需诊断长度分布>；待决策占位（docs/issue-8330/pending-values.md）；
-- ENGINE_DIAG_STDOUT_TAIL_CHARS（GRAPE_ENGINE_DIAG_STDOUT_TAIL_CHARS）：未配置=不截断（None）；来源=五源登记：<undecided: 需测量崩溃现场 stdout 尾部所需诊断长度分布>；待决策占位；
-- ENGINE_DIAG_TOOL_INPUT_CHARS（GRAPE_ENGINE_DIAG_TOOL_INPUT_CHARS）：未配置=不截断（None）；来源=五源登记：<undecided: 需测量最近工具调用输入长度>；待决策占位；
-- ENGINE_DIAG_TOOL_NAME_CHARS（GRAPE_ENGINE_DIAG_TOOL_NAME_CHARS）：未配置=不截断（None）；来源=五源登记：<undecided: 需测量最近工具调用名称长度>；待决策占位；
-- ENGINE_DIAG_ERROR_CHARS（GRAPE_ENGINE_DIAG_ERROR_CHARS）：未配置=不截断（None）；来源=五源登记：<undecided: 需确认诊断展示字段长度约束或测量实际错误文本长度>；待决策占位；
+- ENGINE_DIAG_TAIL_CHARS（GRAPE_ENGINE_DIAG_TAIL_CHARS）：未配置=回退既有结构上界 failure_info.MAX_MESSAGE；来源=五源登记：<undecided: 需测量崩溃现场 stderr/stdout 尾部所需诊断长度分布>；待决策占位（docs/issue-8330/pending-values.md）；
+- ENGINE_DIAG_STDOUT_TAIL_CHARS（GRAPE_ENGINE_DIAG_STDOUT_TAIL_CHARS）：未配置=回退既有结构上界 failure_info.MAX_MESSAGE；来源=五源登记：<undecided: 需测量崩溃现场 stdout 尾部所需诊断长度分布>；待决策占位；
+- ENGINE_DIAG_TOOL_INPUT_CHARS（GRAPE_ENGINE_DIAG_TOOL_INPUT_CHARS）：未配置=回退既有结构上界 failure_info.MAX_MESSAGE；来源=五源登记：<undecided: 需测量最近工具调用输入长度>；待决策占位；
+- ENGINE_DIAG_TOOL_NAME_CHARS（GRAPE_ENGINE_DIAG_TOOL_NAME_CHARS）：未配置=回退既有结构上界 failure_info.MAX_MESSAGE；来源=五源登记：<undecided: 需测量最近工具调用名称长度>；待决策占位；
+- ENGINE_DIAG_ERROR_CHARS（GRAPE_ENGINE_DIAG_ERROR_CHARS）：未配置=回退既有结构上界 failure_info.MAX_MESSAGE；来源=五源登记：<undecided: 需确认诊断展示字段长度约束或测量实际错误文本长度>；待决策占位；
 - GRAPE_OPENCODE_STATE_PROBE_MAX_BYTES：未配置=跳过状态库探测；来源=五源登记：<undecided: 需测量 opencode 状态库大小分布与探测耗时>；待决策占位；
 - GRAPE_OPENCODE_STATE_PROBE_TIMEOUT_SECONDS：未配置=不传 sqlite timeout（None）；来源=五源登记：<undecided: 需测量各部署盘型下状态库探测时延>；待决策占位。
 """
@@ -36,6 +36,8 @@ from .failure_info import (
     ENGINE_FAILURE_CATEGORY_ENGINE_CRASH,
     ENGINE_FAILURE_CATEGORY_MODEL_STREAM_ANOMALY,
     ENGINE_FAILURE_CATEGORY_PROMPT_PARAM_ERROR,
+    MAX_ENGINES,
+    MAX_MESSAGE,
     signal_name_for_exit,
 )
 from .npm_global_path import finalize_agent_path
@@ -94,12 +96,13 @@ def _note_bwrap_fail_once(message: str) -> None:
 
 
 def _env_int_optional(name: str) -> "int | None":
-    """Optional positive int env: unset/invalid = disabled (no numeric default).
+    """Optional positive int env: unset/invalid = no explicit measurement value.
 
     Issue #8330 / PR #5206 B2: pending five-source evidence, see
-    docs/issue-8330/pending-values.md.  Unset means the corresponding
-    truncation/probe limit is not applied instead of imposing an unverified
-    value.
+    docs/issue-8330/pending-values.md.  Explicit env values override the
+    structural diagnostics bounds; when unset the serialization boundary still
+    applies the existing failure_info.MAX_MESSAGE bound so diagnostics and
+    done payloads stay bounded under the default deployment.
     """
     raw = (os.environ.get(name) or "").strip()
     if not raw:
@@ -129,6 +132,88 @@ ENGINE_DIAG_STDOUT_TAIL_CHARS = _env_int_optional("GRAPE_ENGINE_DIAG_STDOUT_TAIL
 ENGINE_DIAG_TOOL_INPUT_CHARS = _env_int_optional("GRAPE_ENGINE_DIAG_TOOL_INPUT_CHARS")
 ENGINE_DIAG_TOOL_NAME_CHARS = _env_int_optional("GRAPE_ENGINE_DIAG_TOOL_NAME_CHARS")
 ENGINE_DIAG_ERROR_CHARS = _env_int_optional("GRAPE_ENGINE_DIAG_ERROR_CHARS")
+
+
+def _engine_diag_limit(configured: "int | None") -> int:
+    """Explicit env override wins; unset falls back to failure_info.MAX_MESSAGE."""
+    return int(configured) if configured else int(MAX_MESSAGE)
+
+
+def _engine_diag_tail_limit() -> int:
+    return _engine_diag_limit(ENGINE_DIAG_TAIL_CHARS)
+
+
+def _engine_diag_stdout_tail_limit() -> int:
+    return _engine_diag_limit(ENGINE_DIAG_STDOUT_TAIL_CHARS)
+
+
+def _engine_diag_tool_input_limit() -> int:
+    return _engine_diag_limit(ENGINE_DIAG_TOOL_INPUT_CHARS)
+
+
+def _engine_diag_tool_name_limit() -> int:
+    return _engine_diag_limit(ENGINE_DIAG_TOOL_NAME_CHARS)
+
+
+def _engine_diag_error_limit() -> int:
+    return _engine_diag_limit(ENGINE_DIAG_ERROR_CHARS)
+
+
+def _diag_max_items() -> int:
+    return max(0, int(MAX_ENGINES))
+
+
+def _bound_diag_text(text, *, limit: int, tail: bool = False) -> str:
+    value = "" if text is None else str(text)
+    limit = max(0, int(limit))
+    if len(value) <= limit:
+        return value
+    return value[-limit:] if tail and limit else value[:limit]
+
+
+def _bound_diag_value(value, key: str = "", depth: int = 0):
+    if depth > 4:
+        return _bound_diag_text(value, limit=MAX_MESSAGE)
+    if isinstance(value, str):
+        if key == "stdout_tail":
+            return _bound_diag_text(
+                value, limit=_engine_diag_stdout_tail_limit(), tail=True)
+        if key == "stderr_tail":
+            return _bound_diag_text(
+                value, limit=_engine_diag_tail_limit(), tail=True)
+        if key == "input":
+            return _bound_diag_text(
+                value, limit=_engine_diag_tool_input_limit())
+        if key == "tool":
+            return _bound_diag_text(
+                value, limit=_engine_diag_tool_name_limit())
+        if key in ("error", "probe_error", "integrity"):
+            return _bound_diag_text(
+                value, limit=_engine_diag_error_limit())
+        return _bound_diag_text(value, limit=MAX_MESSAGE)
+    if isinstance(value, dict):
+        return {k: _bound_diag_value(v, key=str(k), depth=depth + 1)
+                for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        limit = _diag_max_items()
+        items = list(value)[-limit:] if limit else []
+        return [_bound_diag_value(v, key=key, depth=depth + 1) for v in items]
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return _bound_diag_text(value, limit=MAX_MESSAGE)
+
+
+def _bound_diag_record(record):
+    return _bound_diag_value(record, depth=0)
+
+
+def _bound_diagnostics(records) -> list:
+    """Bound diagnostics list length and every field before serialization."""
+    if not isinstance(records, (list, tuple)):
+        return []
+    limit = _diag_max_items()
+    items = list(records)[-limit:] if limit else []
+    return [_bound_diag_value(r, depth=0) for r in items]
 _OPENCODE_STATE_PROBE_MAX_BYTES_ENV = "GRAPE_OPENCODE_STATE_PROBE_MAX_BYTES"
 _OPENCODE_STATE_PROBE_TIMEOUT_ENV = "GRAPE_OPENCODE_STATE_PROBE_TIMEOUT_SECONDS"
 _ENGINE_PROMPT_PARAM_RE = re.compile(
@@ -220,7 +305,7 @@ def _probe_opencode_state_db() -> dict:
     except OSError as e:
         out["db_exists"] = False
         out["db_bytes"] = 0
-        out["error"] = _truncate_head(f"db probe failed: {e}", ENGINE_DIAG_ERROR_CHARS)
+        out["error"] = _truncate_head(f"db probe failed: {e}", _engine_diag_error_limit())
     try:
         out["wal_bytes"] = int(os.path.getsize(db_path + "-wal"))
     except OSError as e:
@@ -232,7 +317,7 @@ def _probe_opencode_state_db() -> dict:
         out["backup_exists"] = False
         prev = str(out.get("error") or "")
         out["error"] = _truncate_head(
-            (f"{prev} backup probe failed: {e}").strip(), ENGINE_DIAG_ERROR_CHARS)
+            (f"{prev} backup probe failed: {e}").strip(), _engine_diag_error_limit())
     if out.get("db_exists"):
         if int(out.get("db_bytes") or 0) > max_bytes:
             out["integrity"] = "skipped_large"
@@ -242,7 +327,7 @@ def _probe_opencode_state_db() -> dict:
                 import sqlite3
             except ImportError as e:
                 out["probe_error"] = _truncate_head(
-                    f"unavailable: {type(e).__name__}: {e}", ENGINE_DIAG_ERROR_CHARS)
+                    f"unavailable: {type(e).__name__}: {e}", _engine_diag_error_limit())
                 return out
             try:
                 timeout_val = _opencode_state_probe_timeout()
@@ -258,13 +343,13 @@ def _probe_opencode_state_db() -> dict:
                 out["integrity"] = "ok"
             except sqlite3.OperationalError as e:
                 out["probe_error"] = _truncate_head(
-                    f"unavailable: {type(e).__name__}: {e}", ENGINE_DIAG_ERROR_CHARS)
+                    f"unavailable: {type(e).__name__}: {e}", _engine_diag_error_limit())
             except sqlite3.DatabaseError as e:
                 out["integrity"] = _truncate_head(
-                    f"error: {type(e).__name__}: {e}", ENGINE_DIAG_ERROR_CHARS)
+                    f"error: {type(e).__name__}: {e}", _engine_diag_error_limit())
             except OSError as e:
                 out["probe_error"] = _truncate_head(
-                    f"unavailable: {type(e).__name__}: {e}", ENGINE_DIAG_ERROR_CHARS)
+                    f"unavailable: {type(e).__name__}: {e}", _engine_diag_error_limit())
     return out
 
 
@@ -362,10 +447,12 @@ def engine_anomaly_record(*, message: str, backend_name: str, exit_code,
         "parsed_count": int(parsed_count or 0),
         "text_count": int(text_count or 0),
         "tool_count": int(tool_count or 0),
-        "stdout_tail": _truncate_tail(str(diag.get("stdout_tail") or ""),
-                                      ENGINE_DIAG_STDOUT_TAIL_CHARS),
-        "stderr_tail": _truncate_tail(str(diag.get("stderr_tail") or ""),
-                                      ENGINE_DIAG_TAIL_CHARS),
+        "stdout_tail": _bound_diag_text(
+            str(diag.get("stdout_tail") or ""),
+            limit=_engine_diag_stdout_tail_limit(), tail=True),
+        "stderr_tail": _bound_diag_text(
+            str(diag.get("stderr_tail") or ""),
+            limit=_engine_diag_tail_limit(), tail=True),
         "signal": str(diag.get("signal") or ""),
     }
     if isinstance(termination_attr, dict) and termination_attr:
@@ -390,7 +477,7 @@ def engine_anomaly_record(*, message: str, backend_name: str, exit_code,
         record["retry_outcome"] = retry_outcome
     if side_effects:
         record["side_effects"] = side_effects
-    return record
+    return _bound_diag_record(record)
 
 
 def _cleanup_session_auth_file(cwd: str, auth_file: "str | None",
@@ -4138,7 +4225,7 @@ def _run_once_stream(ctx):
             if not isinstance(ctx.frame, dict):
                 ctx.frame = {"message": ctx.frame}
             ctx.frame["synthetic"] = True
-            ctx.diagnostics.append(ctx.frame)
+            ctx.diagnostics.append(_bound_diag_record(ctx.frame))
         else:
             ctx.error_frames.append(ctx.frame)
     ctx._terminal_seen = False
@@ -4299,8 +4386,9 @@ def _run_once_stream_2(ctx):
                         ctx._tokens)
                     ctx._recent_tool_call = {
                         "tool": _truncate_head(str(ctx.parsed.get("tool") or ""),
-                                               ENGINE_DIAG_TOOL_NAME_CHARS),
-                        "input": _truncate_head(_tool_input, ENGINE_DIAG_TOOL_INPUT_CHARS),
+                                               _engine_diag_tool_name_limit()),
+                        "input": _truncate_head(_tool_input,
+                                                _engine_diag_tool_input_limit()),
                     }
                     yield ("tool_use", {
                         "tool": ctx.parsed.get("tool", ""),
@@ -4452,9 +4540,10 @@ def _run_once_stream_2(ctx):
                     "oc_session_id": ctx.new_session_id,
                     "errors": ctx.error_events + ([ctx._timeout_txt] if ctx._timeout_txt else []),
                     "error_frames": list(ctx.error_frames),
-                    "diagnostics": list(ctx.diagnostics) + (
-                        [{"message": ctx._timeout_txt, "synthetic": True}]
-                        if ctx._timeout_txt else []),
+                    "diagnostics": _bound_diagnostics(
+                        list(ctx.diagnostics) + (
+                            [{"message": ctx._timeout_txt, "synthetic": True}]
+                            if ctx._timeout_txt else [])),
                     "stderr": _redact(ctx._stderr_tail.text(), ctx._tokens),
                     "backend": ctx.backend.name, "parsed_count": ctx._parsed_count,
                     "text_count": ctx._text_count, "tool_count": ctx._tool_count,
@@ -4571,9 +4660,12 @@ def _collect_engine_exit_diagnostics_impl(ctx) -> dict:
         text_count=ctx._text_count, state_db_probe=state_db_probe,
         signal_name=signal_name)
     return {
-        "stdout_tail": tail_text,
-        "stderr_tail": _truncate_tail(
-            _redact(ctx.stderr_output, ctx._tokens), ENGINE_DIAG_TAIL_CHARS),
+        "stdout_tail": _bound_diag_text(tail_text,
+                                        limit=_engine_diag_stdout_tail_limit(),
+                                        tail=True),
+        "stderr_tail": _bound_diag_text(
+            _redact(ctx.stderr_output, ctx._tokens),
+            limit=_engine_diag_tail_limit(), tail=True),
         "signal": signal_name,
         "state_db_probe": state_db_probe,
         "recent_tool_call": (ctx._recent_tool_call
@@ -4713,7 +4805,8 @@ def _run_once_terminal(ctx):
 
     def _diag(text: str) -> None:
         ctx._final_errors.append(text)
-        ctx.diagnostics.append({"message": text, "synthetic": True})
+        ctx.diagnostics.append(_bound_diag_record(
+            {"message": text, "synthetic": True}))
 
     _engine_diag_meta: dict = {
         "stdout_tail": "",
@@ -4748,7 +4841,8 @@ def _run_once_terminal(ctx):
                         f"total={_oom_ev['oom_kill_total']})")
                 else:
                     _diag("killed by SIGKILL")
-            _engine_diag_meta.update(_collect_engine_exit_diagnostics(ctx))
+            _engine_diag_meta.update(_bound_diag_record(
+                _collect_engine_exit_diagnostics(ctx)))
             _diag_cat = str(_engine_diag_meta.get("engine_failure_category") or "")
             _diag_act = str(_engine_diag_meta.get("engine_failure_action") or "")
             _tail_text = str(_engine_diag_meta.get("stdout_tail") or "")
@@ -4837,12 +4931,15 @@ def _run_once_terminal(ctx):
         "progress_snapshot": _redact_progress_snapshot(
             ctx._progress_snapshot, ctx._tokens),
         "error_frames": list(ctx.error_frames),
-        "diagnostics": list(ctx.diagnostics),
-        "stdout_tail": _redact("\n".join(ctx._log_tail), ctx._tokens),
+        "diagnostics": _bound_diagnostics(list(ctx.diagnostics)),
+        "stdout_tail": _bound_diag_text(
+            _redact("\n".join(ctx._log_tail), ctx._tokens),
+            limit=_engine_diag_stdout_tail_limit(), tail=True),
         "stderr_tail": _engine_diag_meta["stderr_tail"],
         "signal": _engine_diag_meta["signal"],
-        "state_db_probe": _engine_diag_meta["state_db_probe"],
-        "recent_tool_call": _engine_diag_meta["recent_tool_call"],
+        "state_db_probe": _bound_diag_record(_engine_diag_meta["state_db_probe"]),
+        "recent_tool_call": _bound_diag_record(
+            _engine_diag_meta["recent_tool_call"]),
         "engine_failure_category": _engine_diag_meta["engine_failure_category"],
         "engine_failure_action": _engine_diag_meta["engine_failure_action"],
         "termination_attribution": ctx._termination_attr,
