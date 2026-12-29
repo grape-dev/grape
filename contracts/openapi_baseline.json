@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "Sync dev and test behavior assertion follow-up (Issue #8312)",
-  "source_commit": "4be62cce10"
+  "change_reason": "Sync latest dev (Issue #8312)",
+  "source_commit": "9e76c2b150"
 }
