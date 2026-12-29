@@ -288,13 +288,15 @@ class TestR10IssueCommentBestEffort:
 class TestCreateNewRepoGithubPathB:
 
     def test_t2_20_create_new_repo_github_with_global_bot_uses_path_a(self):
-        """T2-20: create_new_repo 通过平台卡配置派生全局 bot 与 webhook 形态。"""
-        import inspect
-        from src.domains.mgmt.routes.repos import create_new_repo
-        source = inspect.getsource(create_new_repo)
-        assert "get_hosting_provider_config" in source
-        assert "resolve_use_path_b" in source
-        assert "_owner_webhook_mode" in source
+        """T2-20: 平台卡 webhook 形态派生 path B 与 owner webhook 模式。"""
+        from src.domains.mgmt.user.repo_manager import (
+            owner_webhook_mode, resolve_use_path_b)
+        assert resolve_use_path_b({"webhook_secret_mode": "random_secret"}, "") is True
+        assert resolve_use_path_b({"webhook_secret_mode": "token_compare"},
+                                  "bot-token") is False
+        assert resolve_use_path_b({"webhook_secret_mode": "token_compare"}, "") is True
+        assert owner_webhook_mode({"webhook_dialect": "github_web"}, False) is True
+        assert owner_webhook_mode({"webhook_dialect": "gitcode_standard"}, False) is False
 
     def test_t2_21_create_new_repo_github_without_global_bot_uses_path_b(self):
         """T2-21: 随机 webhook 密钥每次不同；webhook 模式按平台卡方言派生。"""
