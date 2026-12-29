@@ -133,21 +133,42 @@ class TestServiceGetTaskToken:
 
 class TestRepairHostGithubBotInvite:
 
-    def test_t2_09_github_bot_no_permission_calls_add_collaborator(self):
-        """T2-09: repair_host 通过统一 ensure_bot_maintainer 编排邀请/接受/复核。"""
-        import inspect
-        from src.domains.mgmt.routes.repos import repair_host
-        source = inspect.getsource(repair_host)
-        assert "ensure_bot_maintainer" in source or "_ensure_bot_identity_for_hosting" in source
-        assert "_raise_bot_permission_required" in source
+    def test_t2_09_github_bot_no_permission_calls_add_collaborator(self, monkeypatch):
+        """T2-09: 编排层调用 ensure_bot_maintainer 成功时返回 bot 身份并持久化绑定。"""
+        import src.domains.mgmt.routes.repos as repos_mod
+        import src.domains.mgmt.user.repo_manager as rm
+        calls, persisted = [], []
+        monkeypatch.setattr(rm, "ensure_bot_maintainer",
+                            lambda *a, **kw: calls.append((a, kw)) or {
+                                "ok": True, "access_level": 30})
+        monkeypatch.setattr(repos_mod, "_persist_repo_bot_binding",
+                            lambda *a, **kw: persisted.append((a, kw)) or True)
+        out = repos_mod._ensure_bot_identity_for_hosting(
+            "gitcode:o/r", "o", "r", "BT", "bot", "OT", "gitcode")
+        assert out["identity"] == "bot" and out["bot_username"] == "bot"
+        assert calls and persisted
 
-    def test_t2_10_github_bot_still_missing_fallback_to_path_b(self):
-        """T2-10: 全局 bot 已配置且管理档复核失败必须显式阻断，不再静默回落 owner。"""
-        import inspect
-        from src.domains.mgmt.routes.repos import repair_host
-        source = inspect.getsource(repair_host)
-        assert "bot_permission_required" in source or "_raise_bot_permission_required" in source
-        assert "falling back to path B" not in source
+    def test_t2_10_github_bot_still_missing_fallback_to_path_b(self, monkeypatch):
+        """T2-10: 全局 bot 管理档复核失败必须抛 409 bot_permission_required，不落绑定。"""
+        import pytest
+        from fastapi import HTTPException
+        import src.domains.mgmt.routes.repos as repos_mod
+        import src.domains.mgmt.user.repo_manager as rm
+        persisted = []
+        monkeypatch.setattr(rm, "ensure_bot_maintainer",
+                            lambda *a, **kw: {"ok": False,
+                                              "bot_status": "bot_missing",
+                                              "access_level": 0})
+        monkeypatch.setattr(repos_mod, "_persist_repo_bot_binding",
+                            lambda *a, **kw: persisted.append(a) or True)
+        monkeypatch.setattr("src.domains.mgmt.auth.audit.log_audit",
+                            lambda *a, **kw: None)
+        with pytest.raises(HTTPException) as ei:
+            repos_mod._ensure_bot_identity_for_hosting(
+                "gitcode:o/r", "o", "r", "BT", "bot", "OT", "gitcode")
+        assert ei.value.status_code == 409
+        assert ei.value.detail["error_code"] == "bot_permission_required"
+        assert not persisted
 
 class TestHasRefreshTokenStatus4:
 
@@ -276,12 +297,17 @@ class TestCreateNewRepoGithubPathB:
         assert "_owner_webhook_mode" in source
 
     def test_t2_21_create_new_repo_github_without_global_bot_uses_path_b(self):
-        """T2-21: create_new_repo 条件生成随机 webhook 密钥。"""
-        import inspect
-        from src.domains.mgmt.routes.repos import create_new_repo
-        source = inspect.getsource(create_new_repo)
-        assert "_new_webhook_secret()" in source
-        assert "_owner_webhook" in source
+        """T2-21: 随机 webhook 密钥每次不同；webhook 模式按平台卡方言派生。"""
+        from src.domains.mgmt.routes.repos import _new_webhook_secret
+        from src.domains.mgmt.user.repo_manager import owner_webhook_mode
+        a = _new_webhook_secret()
+        b = _new_webhook_secret()
+        assert a and b and a != b and len(a) >= 32
+        assert owner_webhook_mode({"webhook_dialect": "github_web"}, False) is True
+        assert owner_webhook_mode(
+            {"webhook_dialect": "gitcode_standard",
+             "webhook_secret_mode": "token_compare",
+             "webhook_owner_required": True}, False) is False
 
 class TestGithubUserTokenWorktreePr:
 
@@ -441,12 +467,16 @@ class TestR10IssueCommentDedup:
                 break
         assert _already_notified is False, "should not detect existing Token expired notification"
 
-    def test_t4_04_fetch_issue_comments_provider_dispatch(self):
-        """T4-04: _fetch_issue_comments 走卡驱动统一读评论入口。"""
-        import inspect
+    def test_t4_04_fetch_issue_comments_provider_dispatch(self, monkeypatch):
+        """T4-04: _fetch_issue_comments 委托卡驱动读评论入口并透传参数。"""
+        import src.domains.runtime.pipeline.event_pipeline as ep
         from src.domains.runtime.engine.service import _fetch_issue_comments
-        source = inspect.getsource(_fetch_issue_comments)
-        assert "_list_issue_comments_card" in source
+        got = []
+        monkeypatch.setattr(ep, "_list_issue_comments_card",
+                            lambda *a: got.append(a) or [{"id": 1, "body": "x"}])
+        out = _fetch_issue_comments("gitcode:o/r", "o/r", "42", "tok")
+        assert out == [{"id": 1, "body": "x"}]
+        assert got == [("gitcode:o/r", "o/r", "42", "tok")]
 
     def test_t4_05_fetch_issue_comments_failure_returns_empty_list(self):
         from src.domains.runtime.engine.service import _fetch_issue_comments

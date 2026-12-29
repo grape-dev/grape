@@ -12396,6 +12396,9 @@ def _post_result_to_issue_from_exec_done(repository, issue_id, result_text, repo
                                     "bot_identity_missing", result_text)
             _audit_comment_identity_block(_rk_early, _issue_num, agent_type,
                                           "bot_identity_missing")
+        else:
+            _record_post_suppressed(task_id, seq, repo_key, _issue_num, agent_type,
+                                    "token_missing", result_text)
         return
     try:
         # 直连执行路径无结构化 agent_result：#1545 策略按无结论处理
@@ -12444,7 +12447,13 @@ def _global_bot_identity_required(repo_key: str) -> bool:
         return True
 
 
-COMMENT_AUDIT_LOOKBACK_SECONDS = 86400  # 来源=业务口径：同仓 24 小时 owner fallback 审计观察窗
+def _comment_audit_lookback_seconds() -> int:
+    try:
+        import os
+        return max(0, int(str(os.environ.get(
+            "GRAPE_COMMENT_AUDIT_LOOKBACK_SECONDS", "") or "").strip() or 86400))
+    except (TypeError, ValueError):
+        return 86400
 
 
 def _audit_comment_identity_block(repo_key: str, ident, agent_type: str = "",
@@ -12470,7 +12479,7 @@ def _audit_comment_identity_block(repo_key: str, ident, agent_type: str = "",
                 from src.domains.mgmt.public import count_recent_events
                 _lookback = count_recent_events(
                     "repo_comment_owner_fallback",
-                    since_seconds=COMMENT_AUDIT_LOOKBACK_SECONDS, repo_key=repo_key)
+                    since_seconds=_comment_audit_lookback_seconds(), repo_key=repo_key)
             except Exception:
                 _lookback = 0
             log.warning(

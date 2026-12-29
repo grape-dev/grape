@@ -25,7 +25,7 @@ def test_agent_identity_inventory_blocked_and_repair_endpoints(monkeypatch):
     repair_calls = []
 
     monkeypatch.setattr(repo_manager, "inventory_owner_fallback_repos",
-                        lambda provider: inv if provider == "gitee" else [])
+                        lambda provider: {"gitee": inv}.get(provider, []))
     monkeypatch.setattr(user_db, "get_path_b_blocked_repos",
                         lambda *a, **kw: blocked)
     def _repair(provider, dry_run=True, **kw):

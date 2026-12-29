@@ -171,10 +171,12 @@ def _global_bot_config_cache_max() -> int:
 
 
 _GLOBAL_BOT_CONFIG_CACHE: dict = {}
+_GLOBAL_BOT_CONFIG_LOCK = threading.RLock()
 
 
 def clear_global_bot_config_cache() -> None:
-    _GLOBAL_BOT_CONFIG_CACHE.clear()
+    with _GLOBAL_BOT_CONFIG_LOCK:
+        _GLOBAL_BOT_CONFIG_CACHE.clear()
 
 
 def _tokens_port_identity() -> int:
@@ -230,16 +232,18 @@ def global_bot_configured(provider) -> bool:
     if not name:
         return False
     key = (name, _tokens_port_identity())
-    entry = _GLOBAL_BOT_CONFIG_CACHE.get(key)
     now = time.monotonic()
-    if entry and entry[0] > now:
-        return bool(entry[1])
+    with _GLOBAL_BOT_CONFIG_LOCK:
+        entry = _GLOBAL_BOT_CONFIG_CACHE.get(key)
+        if entry and entry[0] > now:
+            return bool(entry[1])
     result = _global_bot_configured_uncached(provider, name)
     ttl = _global_bot_config_cache_ttl(bool(result))
     _max = _global_bot_config_cache_max()
-    if len(_GLOBAL_BOT_CONFIG_CACHE) >= _max:
-        _GLOBAL_BOT_CONFIG_CACHE.clear()
-    _GLOBAL_BOT_CONFIG_CACHE[key] = (now + ttl, bool(result))
+    with _GLOBAL_BOT_CONFIG_LOCK:
+        if len(_GLOBAL_BOT_CONFIG_CACHE) >= _max:
+            _GLOBAL_BOT_CONFIG_CACHE.clear()
+        _GLOBAL_BOT_CONFIG_CACHE[key] = (now + ttl, bool(result))
     return result
 
 
@@ -272,6 +276,7 @@ def global_bot_identity_preferred(repo_key: str) -> bool:
 
 
 _USER_IDENTITY_AUDIT_AT: dict = {}
+_USER_IDENTITY_AUDIT_LOCK = threading.RLock()
 
 
 def _user_identity_audit_ttl() -> float:
@@ -285,7 +290,8 @@ def _user_identity_audit_max() -> int:
 
 
 def clear_user_identity_audit_state() -> None:
-    _USER_IDENTITY_AUDIT_AT.clear()
+    with _USER_IDENTITY_AUDIT_LOCK:
+        _USER_IDENTITY_AUDIT_AT.clear()
 
 
 def _prune_user_identity_audit(now: float) -> None:
@@ -309,11 +315,12 @@ def _audit_identity_event(repo_key: str, provider_name: str,
     _key = (str(repo_key or ""), str(provider_name or ""),
             str(credential_level or ""), str(agent_identity or ""))
     _now = time.monotonic()
-    _prune_user_identity_audit(_now)
-    _last = _USER_IDENTITY_AUDIT_AT.get(_key)
-    if _last is not None and (_now - _last) < _user_identity_audit_ttl():
-        return
-    _USER_IDENTITY_AUDIT_AT[_key] = _now
+    with _USER_IDENTITY_AUDIT_LOCK:
+        _prune_user_identity_audit(_now)
+        _last = _USER_IDENTITY_AUDIT_AT.get(_key)
+        if _last is not None and (_now - _last) < _user_identity_audit_ttl():
+            return
+        _USER_IDENTITY_AUDIT_AT[_key] = _now
     try:
         from src.kernel.security_audit import emit as _emit
         _evt = ("repo_agent_identity_fallback"

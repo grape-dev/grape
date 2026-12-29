@@ -2734,7 +2734,6 @@ def get_path_b_blocked_repos(provider: str = "", *, user_id="", org_id: str = ""
                     _rk = to_repo_key(str(_r[0] or "")) or str(_r[0] or "")
                     if _rk:
                         accessible.add(_rk)
-                _mg_db.commit()
         except Exception as e:
             log.debug(f"get_path_b_blocked_repos accessible set failed: {e}")
             accessible = set()
@@ -2743,8 +2742,9 @@ def get_path_b_blocked_repos(provider: str = "", *, user_id="", org_id: str = ""
         try:
             from src.domains.platform.public import known_providers
             providers = list(known_providers())
-        except Exception:
-            providers = ["gitcode", "github", "gitee", "gitlab"]
+        except Exception as e:
+            log.warning(f"get_path_b_blocked_repos known_providers failed: {e}")
+            providers = []
     for _p in providers:
         raw = ""
         try:

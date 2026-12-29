@@ -17,6 +17,7 @@ When an optional variable is not set, the code uses a safe non-numeric behavior
 | Blocked list default limit | `GRAPE_BLOCKED_LIST_DEFAULT_LIMIT` | 0 (no default truncation) |
 | Blocked list max limit | `GRAPE_BLOCKED_LIST_MAX_LIMIT` | 0 (no upper limit) |
 | Metric outcome label max chars | `GRAPE_AGENT_IDENTITY_METRIC_LABEL_MAX_CHARS` | No truncation |
+| Comment identity audit lookback seconds | `GRAPE_COMMENT_AUDIT_LOOKBACK_SECONDS` | 86400 (24h 观察窗) |
 
 All values remain subject to production measurement before operators choose to set
 explicit non-zero limits; no unverified numeric default is baked into the code.

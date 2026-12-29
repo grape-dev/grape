@@ -4219,7 +4219,8 @@ _REPAIR_RUNNING: set[str] = set()
 _REPAIR_BATCHES: dict[str, dict] = {}
 
 
-def start_repair_owner_fallback_repos(provider: str = "gitcode") -> dict:
+def start_repair_owner_fallback_repos(provider: str = "gitcode", *,
+                                      actor_user_id: str = "") -> dict:
     with _REPAIR_STATE_LOCK:
         if provider in _REPAIR_RUNNING:
             _cur = _REPAIR_BATCHES.get(provider) or {}
@@ -4237,7 +4238,8 @@ def start_repair_owner_fallback_repos(provider: str = "gitcode") -> dict:
         _error = ""
         _status = "completed"
         try:
-            _result = repair_owner_fallback_repos(provider, dry_run=False)
+            _result = repair_owner_fallback_repos(
+                provider, dry_run=False, actor_user_id=actor_user_id)
         except Exception as e:
             _status = "failed"
             _error = f"{type(e).__name__}: {e}"
@@ -4262,7 +4264,8 @@ def get_repair_batch_state(provider: str = "gitcode") -> dict:
 
 
 def repair_owner_fallback_repos(provider: str = "gitcode", *, dry_run: bool = True,
-                                host_token_getter=None) -> dict:
+                                host_token_getter=None,
+                                actor_user_id: str = "") -> dict:
     from src.kernel.otel import feature_span
     from src.kernel.profiling import feature_profile
     from src.kernel.agent_identity_metrics import observe
@@ -4275,7 +4278,8 @@ def repair_owner_fallback_repos(provider: str = "gitcode", *, dry_run: bool = Tr
                                  "operation": "repair",
                                  "provider": provider}):
             result = _repair_owner_fallback_repos_impl(
-                provider, dry_run=dry_run, host_token_getter=host_token_getter)
+                provider, dry_run=dry_run, host_token_getter=host_token_getter,
+                actor_user_id=actor_user_id)
             if result.get("repaired"):
                 _outcome = "repaired"
             elif result.get("fallback"):
@@ -4289,7 +4293,8 @@ def repair_owner_fallback_repos(provider: str = "gitcode", *, dry_run: bool = Tr
 
 
 def _repair_owner_fallback_repos_impl(provider: str = "gitcode", *, dry_run: bool = True,
-                                      host_token_getter=None) -> dict:
+                                      host_token_getter=None,
+                                      actor_user_id: str = "") -> dict:
     """存量个人托管仓批量补齐 bot 维护者；补不齐的落入 fallback 清单。"""
     rows = inventory_owner_fallback_repos(provider)
     result = {"mode": "dry-run" if dry_run else "execute", "provider": provider,
@@ -4325,6 +4330,18 @@ def _repair_owner_fallback_repos_impl(provider: str = "gitcode", *, dry_run: boo
                 host_token_getter=host_token_getter, persist_cb=_persist)
             if out.get("ok"):
                 result["repaired"].append({"repo_key": rk, "bot_status": "ok"})
+                try:
+                    from src.domains.mgmt.auth.audit import log_audit as _audit
+                    _audit("repo_agent_identity_resolved",
+                           user_id=str(actor_user_id or ""),
+                           operator_id=str(actor_user_id or ""),
+                           detail={"repo_key": rk, "provider": provider,
+                                   "mode": "execute",
+                                   "credential_level": "repo_bot",
+                                   "agent_identity": "bot",
+                                   "source": "repair_batch"})
+                except Exception as _ae:
+                    log.warning(f"repair audit failed repo={rk}: {_ae}")
             else:
                 result["fallback"].append({
                     "repo_key": rk, "reason": str(out.get("reason") or "")})

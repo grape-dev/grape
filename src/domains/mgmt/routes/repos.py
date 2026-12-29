@@ -2856,7 +2856,10 @@ def _raise_bot_permission_required(repo_key: str, provider: str, step: str, *,
     except Exception as e:
         log.warning(f"bot permission audit failed repo={repo_key} provider={provider}: {e}")
     if mark is not None:
-        mark("bot_missing", "check_bot", "全局机器人已配置但凭据不可用")
+        _bot_text = ("仓库机器人已配置但凭据不可用"
+                     if credential_level in ("rc_bot", "repo_bot")
+                     else "全局机器人已配置但凭据不可用")
+        mark("bot_missing", "check_bot", _bot_text)
     raise HTTPException(
         status_code=409,
         detail={"error_code": "bot_permission_required",
@@ -4181,8 +4184,9 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
                             str(_out.get("bot_status") or _out.get("reason") or "verify"),
                             access_level=int(_out.get("access_level") or 0),
                             credential_level="rc_bot",
-                            mark=lambda *a, **k: _mark("bot_missing", "check_bot",
-                                                       "全局机器人已配置但凭据不可用"))
+                            mark=lambda *a, **k: _mark(
+                                "bot_missing", "check_rc_bot",
+                                "仓库机器人已配置但凭据不可用"))
                     _rc_maint = True
                 if _rc_maint:
                     _rc_bot_ready = True
@@ -4515,7 +4519,8 @@ def run_agent_identity_repair(body: dict, user: dict = Depends(require_admin)):
     dry_run = bool((body or {}).get("dry_run", True))
     if dry_run:
         return repair_owner_fallback_repos(provider, dry_run=True)
-    _state = start_repair_owner_fallback_repos(provider)
+    _state = start_repair_owner_fallback_repos(
+        provider, actor_user_id=str(user.get("id") or ""))
     return {"mode": "execute", "provider": provider, "accepted": True,
             "started": bool(_state.get("started")),
             "batch_id": _state.get("batch_id", "")}
@@ -4536,6 +4541,8 @@ def list_blocked_agent_identity_repos(provider: str = "",
         raise HTTPException(status_code=422, detail={
             "code": 422, "error_code": "BLOCKED_LIST_LIMIT_EXCEEDED",
             "message": f"limit 超过配置上限 {_max_limit}"})
+    if not str((user or {}).get("id") or "").strip():
+        return {"provider": provider, "blocked_repos": [], "count": 0}
     _start = time.monotonic()
     _outcome = "error"
     try:

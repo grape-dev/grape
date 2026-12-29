@@ -181,8 +181,8 @@ def test_execute_repair_returns_accepted_and_runs_in_background(monkeypatch):
     release = threading.Event()
     seen = []
 
-    def _fake(provider, *, dry_run=True, host_token_getter=None):
-        seen.append((provider, dry_run))
+    def _fake(provider, *, dry_run=True, host_token_getter=None, actor_user_id=""):
+        seen.append((provider, dry_run, actor_user_id))
         started.set()
         release.wait(2.0)
         return {"mode": "execute", "provider": provider, "repaired": [], "fallback": []}
@@ -197,7 +197,7 @@ def test_execute_repair_returns_accepted_and_runs_in_background(monkeypatch):
     out2 = R.run_agent_identity_repair(
         {"provider": "gitcode", "dry_run": False}, user={"id": "admin"})
     assert out2["started"] is False and out2["batch_id"] == out["batch_id"]
-    assert seen == [("gitcode", False)]
+    assert seen == [("gitcode", False, "admin")]
     release.set()
     state = {}
     for _ in range(100):
@@ -307,3 +307,27 @@ def test_webhook_secret_mode_is_card_field_not_written_to_row(monkeypatch):
     rpo._apply_fields(row, {"webhook_secret_mode": "none", "other": "v"})
     assert row.webhook_secret_mode == "keep"
     assert row.other == "v"
+
+
+def test_repair_success_writes_audit_with_operator(monkeypatch):
+    from src.domains.mgmt.user import repo_manager as rm
+    import src.domains.mgmt.auth.audit as audit
+    monkeypatch.setattr(rm, "inventory_owner_fallback_repos", lambda provider: [
+        {"repo_key": "gitcode:acme/demo", "repo_owner": "acme",
+         "repo_name": "demo", "host_user_id": 5}])
+    monkeypatch.setattr(rm, "get_hosting_provider_config", lambda provider: {
+        "bot_token": "bt", "bot_username": "bot",
+        "db_bot_token_field": "bot_gitcode_token"})
+    monkeypatch.setattr(rm, "repair_path_b_repo_identity",
+                        lambda *a, **kw: {"ok": True})
+    monkeypatch.setattr(rm, "persist_path_b_blocked_reports",
+                        lambda *a, **kw: None)
+    calls = []
+    monkeypatch.setattr(audit, "log_audit",
+                        lambda *a, **kw: calls.append((a, kw)))
+    out = rm._repair_owner_fallback_repos_impl(
+        "gitcode", dry_run=False, actor_user_id="7")
+    assert out["repaired"] == [{"repo_key": "gitcode:acme/demo", "bot_status": "ok"}]
+    resolved = [c for c in calls if c[0] and c[0][0] == "repo_agent_identity_resolved"]
+    assert resolved and resolved[0][1]["operator_id"] == "7"
+    assert resolved[0][1]["detail"]["repo_key"] == "gitcode:acme/demo"
