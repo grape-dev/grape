@@ -21,3 +21,4 @@
 | Agent 与技能 | [Agent 接口](openapi/03-agents.md) · [技能接口](openapi/05-skills.md) · [技能使用](../help/usage/skills.md) |
 | 系统设计 | [沙箱](sandbox/README.md) · [锁获取顺序](lock-ordering.md) · [版本更新闸门](version-gate.md) |
 | 参与贡献 | [贡献指南](../CONTRIBUTING.md) · [文档安全与敏感信息规范](DOCUMENTATION-GUIDE.md) |
+| 标准对标 | [GB/T 42892-2023 项目管理敏捷化指南映射](compliance/gbt-42892-2023-agile-mapping.md) |
