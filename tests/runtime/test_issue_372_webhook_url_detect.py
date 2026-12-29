@@ -72,7 +72,7 @@ class TestDetectWebhookFromHost:
 
     def test_forwarded_host_takes_priority_over_host(self):
         result = self._detect(
-            host="10.0.0.1:3000",
+            host="198.51.100.7:3000",
             forwarded_host="public.example.com",
             trusted="public.example.com",
         )
