@@ -474,18 +474,23 @@ def _legacy_fingerprint_members() -> list[tuple[str, str]]:
     build_members = legacy_entry_members()
     if build_members:
         return sorted(build_members)
-    installed = os.path.join(ROOT, "src", "runtime")
-    out: list[tuple[str, str]] = []
-    if os.path.isdir(installed):
-        for root, dirs, files in os.walk(installed):
+    installed_root = os.path.join(ROOT, "src")
+    installed_runtime = os.path.join(installed_root, "runtime")
+    out: dict[str, str] = {}
+    if os.path.isdir(installed_runtime):
+        for root, dirs, files in os.walk(installed_runtime):
             dirs[:] = sorted(d for d in dirs if d not in _EXCLUDE_DIR_NAMES)
             for f in sorted(files):
                 if _is_runtime_state_file(root, f):
                     continue
                 fp = os.path.join(root, f)
                 arc = os.path.relpath(fp, ROOT).replace(os.sep, "/")
-                out.append((arc, fp))
-    return sorted(out)
+                out[arc] = fp
+    for rel in LEGACY_ENTRY_FILES:
+        fp = os.path.join(installed_root, rel)
+        if os.path.isfile(fp):
+            out[f"src/{rel}"] = fp
+    return sorted(out.items())
 
 
 def _manifest_version() -> str:
