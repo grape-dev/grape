@@ -2,7 +2,7 @@ import sqlite3
 
 from src.api import db_setup as D
 
-VERSION = "202612290001"
+VERSION = "202612290003"
 NAME = "ensure-system-llm-credentials-table"
 TABLE = "grape_t_system_llm_credentials"
 
