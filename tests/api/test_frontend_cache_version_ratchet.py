@@ -21,7 +21,7 @@ FROZEN = {
     'index.html': {
         '.min.css': '1',
         '.min.js': '1',
-        'all-views.css': '564',
+        'all-views.css': '565',
         'api.js': '47',
         'app.css': '33',
         'app.js': '408',
@@ -167,7 +167,7 @@ def test_register_and_forgot_agree():
 # 2026-12-28（同步 dev 77d25e0f51 并集）：dev 侧 view 样式改动与 492 档并集，再抬一档 492→493，重算指纹。
 # 2026-12-28（同步 dev 49ac40e637 并集）：dev 侧 TinyPager/分页器共享 CSS 与 PR 侧 ObservabilityView 样式并集，525→526，重算指纹。
 # 2026-12-29（第 6 轮复审整改）：删除 AccountView/AccountApiKeys 未引用模板与旧个人权限块，源指纹变化，抬一档 563→564，重算指纹。
-ALL_VIEWS = ('564', 'f4aaa8cd2c1c1cd6')
+ALL_VIEWS = ('565', '1c8fa4a7d8c47227')
 # 引用的 AdminChannels/AdminPlatforms（其 CSS 并入 admin-view.css，不进 all-views）
 ALL_VIEWS_EXCLUDED = {"AdminView.vue", "AdminChannels.vue", "AdminPlatforms.vue"}
 
