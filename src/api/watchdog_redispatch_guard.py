@@ -264,18 +264,56 @@ UNREVIEWED_HEAD_REASON = "unreviewed_new_head"
 UNPROCESSED_REVIEW_REASON = "unprocessed_review"
 
 INFRA_EVICT_CAUSE = "sandbox_evict"
-_INFRA_EVICTION_ERROR_TYPES = frozenset(
-    {"sandboxevicted", "unknowntermination", "daemonshutdown"})
+_INFRA_EVICTION_ERROR_TYPES = frozenset({"sandboxevicted"})
+_AMBIGUOUS_EVICTION_ERROR_TYPES = frozenset({"unknowntermination", "daemonshutdown"})
 _INFRA_EVICTION_MARKS = (
     "sandbox_evict", "sandbox evict", "sandboxevicted", "sandbox evicted",
     "suspected oom", "oom-killer", "oom_reaper", "oom_killed", "oom killed",
     "out of memory", "killed by sigkill", "cause=sandbox_evict",
+)
+_AMBIGUOUS_EVICTION_MARKS = (
     "cause=unknown_termination", "host shutdown", "host_shutdown",
 )
+_LOCAL_SANDBOX_MARKS = frozenset({"", "bwrap", "local", "none", "disabled"})
+_MANAGED_RUNTIME_TYPES = frozenset(
+    {"cloud", "cloud_worker", "cloud-worker", "sandbox", "managed", "provider-managed"})
 _OOM_WORD_RE = re.compile(r"(?<![a-z])oom(?![a-z])")
 
 
-def classify_infra_failure(failure_info=None, exit_code=None, result="") -> dict:
+def _task_sandbox_evidence(task) -> bool:
+    t = task if isinstance(task, dict) else {}
+    provider = str(t.get("sandbox_provider") or t.get("provider") or "").strip().lower()
+    if provider not in _LOCAL_SANDBOX_MARKS:
+        return True
+    runtime_type = str(t.get("runtime_type") or "").strip().lower()
+    if runtime_type in _MANAGED_RUNTIME_TYPES:
+        return True
+    raw = t.get("runtime_info")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw or "{}")
+        except Exception:
+            raw = {}
+    return isinstance(raw, dict) and any(
+        raw.get(k) for k in ("provider_id", "platform", "template_id"))
+
+
+def _has_sandbox_evidence(failure_info, task=None, sandbox_record=None) -> bool:
+    info = failure_info if isinstance(failure_info, dict) else {}
+    if str(info.get("sandbox_id") or "").strip():
+        return True
+    if _task_sandbox_evidence(task):
+        return True
+    if callable(sandbox_record):
+        try:
+            return bool(sandbox_record())
+        except Exception:
+            return False
+    return bool(sandbox_record)
+
+
+def classify_infra_failure(failure_info=None, exit_code=None, result="",
+                           task=None, sandbox_record=None) -> dict:
     info = failure_info if isinstance(failure_info, dict) else {}
     error_type = str(info.get("error_type") or "").strip().lower()
     message = str(info.get("message") or "")
@@ -290,10 +328,18 @@ def classify_infra_failure(failure_info=None, exit_code=None, result="") -> dict
             return {"infra": True, "cause": "oom", "evidence": "text:oom"}
         return {"infra": True, "cause": INFRA_EVICT_CAUSE,
                 "evidence": f"error_type={info.get('error_type')}"}
+    if error_type in _AMBIGUOUS_EVICTION_ERROR_TYPES and _has_sandbox_evidence(
+            info, task=task, sandbox_record=sandbox_record):
+        return {"infra": True, "cause": INFRA_EVICT_CAUSE,
+                "evidence": f"error_type={info.get('error_type')}"}
     for mark in _INFRA_EVICTION_MARKS:
         if mark in text:
             cause = "oom" if "oom" in mark or "out of memory" in mark else INFRA_EVICT_CAUSE
             return {"infra": True, "cause": cause, "evidence": f"text:{mark}"}
+    for mark in _AMBIGUOUS_EVICTION_MARKS:
+        if mark in text and _has_sandbox_evidence(
+                info, task=task, sandbox_record=sandbox_record):
+            return {"infra": True, "cause": INFRA_EVICT_CAUSE, "evidence": f"text:{mark}"}
 
     code = exit_code
     if code is None:

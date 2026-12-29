@@ -89,6 +89,9 @@ jobs:
             tests/runtime/test_issue_8280_branch_guard_pr_query_resilience.py \
             tests/runtime/test_issue_8330_engine_crash_diagnostics.py \
             tests/runtime/test_issue_5206_guard_rollup_r1_fixes.py
+      - name: "Issue #8473 local runtime unknown termination gate (pytest)"
+        run: |
+          python -m pytest -q tests/runtime/test_issue_8473_unknown_termination_local_gate.py
       - name: "Issue #8113 workspace submodule .gitmodules guard (pytest)"
         run: |
           python -m pytest -q tests/runtime/test_issue_8113_submodule_gitmodules_guard.py
