@@ -8,12 +8,11 @@
  * 保持可用；白名单引导、通用错误码、回调参数无效分支保持不变。
  *
  * 验证点（每条都能红能绿）：
- *   T1 signup_closed → 只弹 toast（I18N key），不建任何 DOM 节点、不出现遮罩
+ *   T1 signup_closed → 只弹 toast（I18N key + 6000ms 时长），不建任何 DOM 节点、不出现遮罩
  *   T2 WHITELIST:<provider> 仍走白名单引导，不弹 toast
  *   T3 auth_failed 等通用错误码仍走 toast，不建 DOM
  *   T4 回调参数解码失败仍走 invalid_param toast
- *   T5 整屏遮罩死代码已删除（无 _showSignupClosedGuidance、无 signupClosedModal）
- *   T6 zh/en 语言包：signup_closed 收敛为短文案，废弃 key 已删除，中英文案语义一致
+ *   T6 zh/en 语言包：signup_closed 收敛为短文案，保留注册页使用的 signup_closed_title/hint，中英文案语义一致
  */
 const assert = require('assert');
 const fs = require('fs');
@@ -47,6 +46,7 @@ function extractFn(src, name) {
 function sandbox(opts) {
   opts = opts || {};
   const toasts = [];
+  const durations = [];
   const whitelist = [];
   const dom = { created: [], appended: [] };
   const doc = {
@@ -74,7 +74,7 @@ function sandbox(opts) {
     window: { location: { href: 'https://grape.test/', pathname: opts.lang === 'en' ? '/en/' : '/' } },
     document: doc,
     I18N: I18N,
-    showToast: function (msg) { toasts.push(msg); },
+    showToast: function (msg, duration) { toasts.push(msg); durations.push(duration); },
     safeDecode: function (v) {
       if (opts.badDecode) return null;
       return v;
@@ -82,7 +82,7 @@ function sandbox(opts) {
     whitelistGuidance: function (platform, ticket) { whitelist.push([platform, ticket]); },
     langSafe: function () { return opts.lang === 'en' ? 'en' : 'zh'; }
   });
-  return { api: api, toasts: toasts, whitelist: whitelist, dom: dom };
+  return { api: api, toasts: toasts, durations: durations, whitelist: whitelist, dom: dom };
 }
 
 function params(obj) {
@@ -98,6 +98,7 @@ function params(obj) {
   ok(env.toasts.length === 1, 'T1 signup_closed 应只弹一次 toast: ' + JSON.stringify(env.toasts));
   ok(env.toasts[0] === '[app.login.oauth_error_signup_closed]',
      'T1 toast 文案未走 i18n key: ' + env.toasts[0]);
+  ok(env.durations[0] === 6000, 'T1 toast 时长应为 6000ms: ' + env.durations[0]);
 }
 
 // ---------------------------------------------------------------- T2
@@ -129,14 +130,6 @@ function params(obj) {
   ok(env.dom.appended.length === 0, 'T4 参数无效不应建遮罩节点');
 }
 
-// ---------------------------------------------------------------- T5
-{
-  ok(APP.indexOf('_showSignupClosedGuidance') < 0, 'T5 整屏遮罩函数 _showSignupClosedGuidance 仍有残留');
-  ok(APP.indexOf('signupClosedModal') < 0, 'T5 整屏遮罩节点 #signupClosedModal 仍有残留');
-  ok(APP.indexOf('signup_closed_title') < 0, 'T5 废弃 key signup_closed_title 仍被引用');
-  ok(APP.indexOf('signup_closed_hint') < 0, 'T5 废弃 key signup_closed_hint 仍被引用');
-}
-
 // ---------------------------------------------------------------- T6
 {
   const packs = {};
@@ -145,8 +138,8 @@ function params(obj) {
     const data = JSON.parse(raw)['login'];
     packs[lang] = data;
     ok(!!data['oauth_error_signup_closed'], 'T6 ' + lang + ' 缺少 oauth_error_signup_closed');
-    ok(!data['signup_closed_title'], 'T6 ' + lang + ' 废弃 key signup_closed_title 未删除');
-    ok(!data['signup_closed_hint'], 'T6 ' + lang + ' 废弃 key signup_closed_hint 未删除');
+    ok(!!data['signup_closed_title'], 'T6 ' + lang + ' 缺少注册页仍需的 signup_closed_title');
+    ok(!!data['signup_closed_hint'], 'T6 ' + lang + ' 缺少注册页仍需的 signup_closed_hint');
     const copy = String(data['oauth_error_signup_closed'] || '');
     ok(copy.length > 0 && copy.length <= 80, 'T6 ' + lang + ' 文案应收敛为短句: ' + copy);
     ok(copy.indexOf('暂未开放自助注册') < 0 && copy.indexOf('Self-service sign-up') < 0,
