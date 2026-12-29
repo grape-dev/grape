@@ -48,6 +48,6 @@
     "track",
     "version"
   ],
-  "change_reason": "Issue #8312: close QA round 4 findings",
-  "source_commit": "b8b92f3a68"
+  "change_reason": "Issue #8312: close QA round 5 findings",
+  "source_commit": "475cb4990e"
 }
