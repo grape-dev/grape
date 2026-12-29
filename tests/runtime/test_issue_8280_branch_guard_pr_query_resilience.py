@@ -441,8 +441,8 @@ def test_cli_error_object_is_dependency_unavailable(monkeypatch):
 
     assert ei.value.reason_code == bg.REASON_CODE_DEPENDENCY_UNAVAILABLE
     assert len(calls) == 2
-    assert bg.PR_QUERY_CACHE == {}
     events = _query_events(records)
+    assert not any(e.get("cache_hit") for e in events)
     assert events
     assert all(e["outcome"] == "error" for e in events)
     assert all(e["reason_code"] == bg.REASON_CODE_DEPENDENCY_UNAVAILABLE
@@ -473,18 +473,28 @@ def test_cli_error_object_does_not_cache_empty_pr_result(monkeypatch):
     monkeypatch.setenv("BRANCH_GUARD_PR_QUERY_RETRIES", "0")
     monkeypatch.setenv("BRANCH_GUARD_PR_QUERY_BACKOFF_SECONDS", "0")
     monkeypatch.setenv("BRANCH_GUARD_PR_QUERY_CACHE_TTL_SECONDS", "30")
-    monkeypatch.setattr(
-        bg.subprocess, "run",
-        lambda *a, **k: _Ran(stdout=json.dumps({"error": "gateway down"})))
+    records = _capture_query_log(monkeypatch)
+    calls = []
 
+    def _error_run(*a, **k):
+        calls.append("error")
+        return _Ran(stdout=json.dumps({"error": "gateway down"}))
+
+    monkeypatch.setattr(bg.subprocess, "run", _error_run)
     with pytest.raises(bg.BranchGuardStateError):
         bg._fetch_pr_state_via_grape(REPO_KEY, BRANCH)
 
-    assert bg.PR_QUERY_CACHE == {}
-    monkeypatch.setattr(
-        bg.subprocess, "run", lambda *a, **k: _Ran(stdout=_pulls_payload()))
+    def _ok_run(*a, **k):
+        calls.append("ok")
+        return _Ran(stdout=_pulls_payload())
+
+    monkeypatch.setattr(bg.subprocess, "run", _ok_run)
     result = bg._fetch_pr_state_via_grape(REPO_KEY, BRANCH)
     assert result == {"state": "open", "number": 7, "base": "dev"}
+    assert calls == ["error", "ok"]
+    events = _query_events(records)
+    assert any(e["outcome"] == "ok" for e in events)
+    assert not any(e["outcome"] == "cache_hit" for e in events)
 
 
 def test_cli_error_object_fail_open_audit_allows_push(monkeypatch, capsys):

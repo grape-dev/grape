@@ -11334,8 +11334,12 @@ def _fail_task_errors_and_status_update(state):
         _engine_entry = engine_anomaly_task_entry(state.task_errors)
         if _engine_entry:
             _term_extra.append(_engine_entry)
-    except Exception as _eae:
+    except (ImportError, AttributeError, RuntimeError, TypeError, ValueError) as _eae:
         log.debug(f"_fail_task_errors_and_status_update: engine anomaly entry skipped: {_eae}")
+    except Exception as _eae:
+        log.warning(
+            f"_fail_task_errors_and_status_update: engine anomaly entry unexpected "
+            f"failure type={_eae.__class__.__name__}: {_eae}")
     _fail_errors = json.dumps((_term_extra + ([_new_err] if _new_err else [])))
     try:
         _prior = _task_errors_json(state.task_id)

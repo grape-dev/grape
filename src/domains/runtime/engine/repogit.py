@@ -369,13 +369,51 @@ def _marker_path(issue_dir: str) -> str:
     return os.path.join(issue_dir, WORKSPACE_MARKER)
 
 
-def _read_workspace_marker(issue_dir: str) -> dict:
+def read_workspace_marker(issue_dir: str) -> dict:
     try:
         with open(_marker_path(issue_dir), "r", encoding="utf-8") as f:
             m = json.load(f)
         return m if isinstance(m, dict) else {}
     except Exception:
         return {}
+
+
+def _read_workspace_marker(issue_dir: str) -> dict:
+    return read_workspace_marker(issue_dir)
+
+
+def workspace_marker_lock(base: str):
+    return _repo_lock(base)
+
+
+def clear_workspace_pr_head_marker(issue_dir: str, head_branch: str = "",
+                                   lock_base: str = "") -> bool:
+    if not issue_dir:
+        return False
+    path = _marker_path(issue_dir)
+    with workspace_marker_lock(lock_base or issue_dir):
+        marker = read_workspace_marker(issue_dir)
+        if not marker or not marker.get("pr_head_ref"):
+            return False
+        if head_branch and str(marker.get("pr_head_ref") or "").strip() != head_branch:
+            return False
+        for key in PR_HEAD_MARKER_KEYS:
+            marker.pop(key, None)
+        tmp_path = ""
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix=".grape-workspace-",
+                                            suffix=".tmp", dir=issue_dir)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(marker, f, ensure_ascii=False, indent=1)
+            os.replace(tmp_path, path)
+            tmp_path = ""
+            return True
+        except Exception as e:
+            log.warning(f"workspace marker pr_head clear failed {path}: {e}")
+            if tmp_path:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_path)
+            return False
 
 
 def read_workspace_pr_head(issue_dir: str) -> dict:

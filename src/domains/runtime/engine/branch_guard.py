@@ -14,6 +14,7 @@ import time
 import contextlib
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from typing import TypedDict
 
 from src.domains.runtime.engine import branch_guard_deps as _deps
 
@@ -1259,8 +1260,6 @@ def read_workspace_head_ref(repo_dir: str) -> tuple[str, str]:
     return "ok", str(marker.get("pr_head_ref") or "").strip()
 
 
-_PR_HEAD_MARKER_KEYS = ("pr_head_available", "pr_head_ref", "pr_head_sha",
-                        "pr_head_head_check", "pr_head_hint")
 MARKER_PR_HEAD_CLEANUP_KEY = "marker_pr_head_cleanup"
 
 
@@ -1280,37 +1279,14 @@ def _clear_marker_pr_head(repo_dir: str, head_branch: str = "",
                           repo_key: str = "") -> bool:
     if not repo_dir:
         return False
-    import tempfile
     try:
-        from src.domains.runtime.engine import repogit as _repogit
+        from src.domains.runtime.engine.repogit import (
+            clear_workspace_pr_head_marker)
     except Exception as e:
         log.warning(f"branch guard workspace marker helpers unavailable: {e}")
         return False
-    path = os.path.join(repo_dir, WORKSPACE_MARKER_FILE)
-    keys = getattr(_repogit, "PR_HEAD_MARKER_KEYS", _PR_HEAD_MARKER_KEYS)
-    with _repogit._repo_lock(_marker_lock_base(repo_dir, repo_key)):
-        marker = _repogit._read_workspace_marker(repo_dir)
-        if not isinstance(marker, dict) or not marker.get("pr_head_ref"):
-            return False
-        if head_branch and str(marker.get("pr_head_ref") or "").strip() != head_branch:
-            return False
-        for key in keys:
-            marker.pop(key, None)
-        tmp_path = ""
-        try:
-            fd, tmp_path = tempfile.mkstemp(prefix=".grape-workspace-",
-                                            suffix=".tmp", dir=repo_dir)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(marker, f, ensure_ascii=False, indent=1)
-            os.replace(tmp_path, path)
-            tmp_path = ""
-            return True
-        except Exception as e:
-            log.warning(f"branch guard workspace marker pr_head clear failed {path}: {e}")
-            if tmp_path:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_path)
-            return False
+    return clear_workspace_pr_head_marker(
+        repo_dir, head_branch, lock_base=_marker_lock_base(repo_dir, repo_key))
 
 
 def apply_marker_pr_head_cleanup(verdict: dict, repo_dir: str,
@@ -2167,12 +2143,29 @@ def fetch_pr_state(repo_key: str, head_branch: str, token: str = "") -> dict:
 
 PR_QUERY_CACHE: dict = {}
 PR_QUERY_CACHE_LOCK = threading.Lock()
-PR_QUERY_CACHE_STALE_FACTOR = 2  # 来源=五源登记：<undecided: 缺陈旧结果容忍度实测>
+PR_QUERY_CACHE_STALE_FACTOR = 2
+PR_QUERY_CACHE_MAX_ENTRIES = 512
 
 
 def clear_pr_query_cache() -> None:
     with PR_QUERY_CACHE_LOCK:
         PR_QUERY_CACHE.clear()
+
+
+def _prune_pr_query_cache_locked(now: float) -> None:
+    expired = []
+    for key, entry in PR_QUERY_CACHE.items():
+        stored_at = float(entry.get("stored_at", 0.0))
+        ttl = int(entry.get("ttl", 0) or 0)
+        if ttl <= 0 or now - stored_at > ttl * PR_QUERY_CACHE_STALE_FACTOR:
+            expired.append(key)
+    for key in expired:
+        PR_QUERY_CACHE.pop(key, None)
+    max_entries = max(1, int(PR_QUERY_CACHE_MAX_ENTRIES))
+    while len(PR_QUERY_CACHE) > max_entries:
+        oldest = min(PR_QUERY_CACHE,
+                     key=lambda k: float(PR_QUERY_CACHE[k].get("stored_at", 0.0)))
+        PR_QUERY_CACHE.pop(oldest, None)
 
 
 def _pr_query_cache_get(repo_key: str, head_branch: str, ttl: int, *,
@@ -2181,109 +2174,120 @@ def _pr_query_cache_get(repo_key: str, head_branch: str, ttl: int, *,
         return None
     now = time.monotonic()
     with PR_QUERY_CACHE_LOCK:
+        _prune_pr_query_cache_locked(now)
         entry = PR_QUERY_CACHE.get((repo_key, head_branch))
-    if not entry:
-        return None
-    limit = ttl * PR_QUERY_CACHE_STALE_FACTOR if stale else ttl
-    if now - float(entry.get("stored_at", 0.0)) > limit:
-        return None
-    return dict(entry.get("value") or {})
+        if not entry:
+            return None
+        limit = ttl * PR_QUERY_CACHE_STALE_FACTOR if stale else ttl
+        if now - float(entry.get("stored_at", 0.0)) > limit:
+            return None
+        return dict(entry.get("value") or {})
 
 
 def _pr_query_cache_put(repo_key: str, head_branch: str, value: dict,
                         ttl: int) -> None:
     if ttl <= 0:
         return
+    now = time.monotonic()
     with PR_QUERY_CACHE_LOCK:
         PR_QUERY_CACHE[(repo_key, head_branch)] = {
-            "stored_at": time.monotonic(),
+            "stored_at": now,
+            "ttl": int(ttl),
             "value": dict(value or {}),
         }
+        _prune_pr_query_cache_locked(now)
+
+
+class _PrQueryCtx(TypedDict):
+    source: str
+    repo_key: str
+    head_branch: str
+    page: int
+    attempt: int
+    started: float
+
+
+def _pr_query_failure(*, source: str, repo_key: str, head_branch: str,
+                      reason_code: str, message: str, started: float,
+                      attempt: int, page: int = 0, rc=None,
+                      exception_type: str = "",
+                      cause: Exception | None = None):
+    exc_type = exception_type or (
+        cause.__class__.__name__ if cause is not None else "")
+    _log_pr_query_interface(
+        source=source, repo_key=repo_key, head_branch=head_branch,
+        page=page, attempt=attempt, outcome="error",
+        elapsed_ms=(time.monotonic() - started) * 1000.0,
+        rc=rc, reason_code=reason_code, exception_type=exc_type)
+    err = BranchGuardStateError(reason_code, message, exc_type)
+    if cause is not None:
+        raise err from cause
+    raise err
+
+
+def _grape_pulls_list_cmd(owner: str, repo: str, page: int) -> list:
+    return ["grape", "git-repo", "pulls", "list", "--owner", owner,
+            "--repo", repo, "--state", "all", "--per_page", "100",
+            "--page", str(page), "--json-out"]
+
+
+def _classify_grape_pulls_error(parsed: dict) -> tuple:
+    error_code = str(parsed.get("error_code") or "").strip()
+    message = " ".join(
+        str(item) for item in (parsed.get("error"), parsed.get("message"),
+                               parsed.get("detail")) if item)
+    if not error_code:
+        lowered = message.lower()
+        error_code = ("timeout" if ("timeout" in lowered
+                                    or "timed out" in lowered)
+                      else "upstream_error")
+    return error_code, message
 
 
 def _grape_pulls_list_page(repo_key: str, head_branch: str, owner: str,
                            repo: str, page: int, timeout: float,
                            attempt: int = 1) -> list:
-    cmd = ["grape", "git-repo", "pulls", "list", "--owner", owner, "--repo", repo,
-           "--state", "all", "--per_page", "100", "--page", str(page), "--json-out"]
+    cmd = _grape_pulls_list_cmd(owner, repo, page)
     started = time.monotonic()
+    common: _PrQueryCtx = dict(
+        source="grape", repo_key=repo_key, head_branch=head_branch,
+        page=page, attempt=attempt, started=started)
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired as e:
-        code = _pr_query_reason_code(exc=e)
-        _log_pr_query_interface(
-            source="grape", repo_key=repo_key, head_branch=head_branch,
-            page=page, attempt=attempt, outcome="error",
-            elapsed_ms=(time.monotonic() - started) * 1000.0,
-            reason_code=code, exception_type=e.__class__.__name__)
-        raise BranchGuardStateError(
-            code,
-            f"branch guard grape PR query timed out {repo_key}:{head_branch} "
-            f"page={page} timeout={timeout}s",
-            e.__class__.__name__) from e
+        _pr_query_failure(
+            **common, reason_code=_pr_query_reason_code(exc=e), cause=e,
+            message=(f"branch guard grape PR query timed out "
+                     f"{repo_key}:{head_branch} page={page} timeout={timeout}s"))
     except OSError as e:
-        code = _pr_query_reason_code(exc=e)
-        _log_pr_query_interface(
-            source="grape", repo_key=repo_key, head_branch=head_branch,
-            page=page, attempt=attempt, outcome="error",
-            elapsed_ms=(time.monotonic() - started) * 1000.0,
-            reason_code=code, exception_type=e.__class__.__name__)
-        raise BranchGuardStateError(
-            code,
-            f"branch guard grape PR query unavailable {repo_key}:{head_branch}: {e}",
-            e.__class__.__name__) from e
+        _pr_query_failure(
+            **common, reason_code=_pr_query_reason_code(exc=e), cause=e,
+            message=(f"branch guard grape PR query unavailable "
+                     f"{repo_key}:{head_branch}: {e}"))
     if r.returncode != 0:
-        code = _pr_query_reason_code(error_code="upstream_error")
-        _log_pr_query_interface(
-            source="grape", repo_key=repo_key, head_branch=head_branch,
-            page=page, attempt=attempt, outcome="error",
-            elapsed_ms=(time.monotonic() - started) * 1000.0,
-            rc=r.returncode, reason_code=code,
-            exception_type="GraperCliError")
-        raise BranchGuardStateError(
-            code,
-            f"branch guard grape PR query failed {repo_key}:{head_branch} "
-            f"page={page} rc={r.returncode}: {(r.stderr or '')[:200]}",
-            "GraperCliError")
+        _pr_query_failure(
+            **common, rc=r.returncode, exception_type="GraperCliError",
+            reason_code=_pr_query_reason_code(error_code="upstream_error"),
+            message=(f"branch guard grape PR query failed {repo_key}:{head_branch} "
+                     f"page={page} rc={r.returncode}: {(r.stderr or '')[:200]}"))
     try:
         parsed = json.loads(r.stdout or "[]")
     except ValueError as e:
-        code = _pr_query_reason_code(exc=e)
-        _log_pr_query_interface(
-            source="grape", repo_key=repo_key, head_branch=head_branch,
-            page=page, attempt=attempt, outcome="error",
-            elapsed_ms=(time.monotonic() - started) * 1000.0,
-            rc=r.returncode, reason_code=code,
-            exception_type=e.__class__.__name__)
-        raise BranchGuardStateError(
-            code,
-            f"branch guard grape PR query invalid response {repo_key}:{head_branch} "
-            f"page={page}: {e}",
-            e.__class__.__name__) from e
+        _pr_query_failure(
+            **common, rc=r.returncode, cause=e,
+            reason_code=_pr_query_reason_code(exc=e),
+            message=(f"branch guard grape PR query invalid response "
+                     f"{repo_key}:{head_branch} page={page}: {e}"))
     if isinstance(parsed, dict) and parsed.get("error"):
-        error_code = str(parsed.get("error_code") or "").strip()
-        message = " ".join(
-            str(item) for item in (parsed.get("error"), parsed.get("message"),
-                                   parsed.get("detail")) if item)
-        if not error_code:
-            lowered = message.lower()
-            error_code = ("timeout" if ("timeout" in lowered
-                                        or "timed out" in lowered)
-                          else "upstream_error")
-        code = _pr_query_reason_code(
-            error_code=error_code, status_code=parsed.get("status_code"),
-            message=message)
-        _log_pr_query_interface(
-            source="grape", repo_key=repo_key, head_branch=head_branch,
-            page=page, attempt=attempt, outcome="error",
-            elapsed_ms=(time.monotonic() - started) * 1000.0,
-            rc=r.returncode, reason_code=code,
-            exception_type=str(parsed.get("error_code") or "GraperCliError"))
-        raise BranchGuardStateError(
-            code,
-            f"branch guard grape PR query failed {repo_key}:{head_branch} "
-            f"page={page}: {parsed.get('error')}",
-            str(parsed.get("error_code") or "GraperCliError"))
+        error_code, error_text = _classify_grape_pulls_error(parsed)
+        _pr_query_failure(
+            **common, rc=r.returncode,
+            exception_type=str(parsed.get("error_code") or "GraperCliError"),
+            reason_code=_pr_query_reason_code(
+                error_code=error_code, status_code=parsed.get("status_code"),
+                message=error_text),
+            message=(f"branch guard grape PR query failed {repo_key}:{head_branch} "
+                     f"page={page}: {parsed.get('error')}"))
     _log_pr_query_interface(
         source="grape", repo_key=repo_key, head_branch=head_branch,
         page=page, attempt=attempt, outcome="ok",
@@ -2384,32 +2388,22 @@ def _fetch_pr_state_via_api(repo_key: str, head_branch: str,
         except BranchGuardStateError:
             raise
         except Exception as e:
-            code = _pr_query_reason_code(exc=e, message=str(e))
-            _log_pr_query_interface(
+            _pr_query_failure(
                 source="api", repo_key=repo_key, head_branch=head_branch,
-                page=1, attempt=attempt, outcome="error",
-                elapsed_ms=(time.monotonic() - started) * 1000.0,
-                reason_code=code, exception_type=e.__class__.__name__)
-            raise BranchGuardStateError(
-                code,
-                f"branch guard PR query failed {repo_key}:{head_branch}: {e}",
-                e.__class__.__name__) from e
+                page=1, attempt=attempt, started=started, cause=e,
+                reason_code=_pr_query_reason_code(exc=e, message=str(e)),
+                message=(f"branch guard PR query failed {repo_key}:{head_branch}: {e}"))
         if isinstance(items, dict) and items.get("error"):
-            code = _pr_query_reason_code(
-                error_code=items.get("error_code", ""),
-                status_code=items.get("status_code"),
-                message=f"{items.get('error')} {items.get('detail', '')}")
-            _log_pr_query_interface(
+            _pr_query_failure(
                 source="api", repo_key=repo_key, head_branch=head_branch,
-                page=1, attempt=attempt, outcome="error",
-                elapsed_ms=(time.monotonic() - started) * 1000.0,
-                reason_code=code,
-                exception_type=str(items.get("error_code") or "VcsApiError"))
-            raise BranchGuardStateError(
-                code,
-                f"branch guard PR query failed {repo_key}:{head_branch}: "
-                f"{items.get('error')}",
-                str(items.get("error_code") or "VcsApiError"))
+                page=1, attempt=attempt, started=started,
+                exception_type=str(items.get("error_code") or "VcsApiError"),
+                reason_code=_pr_query_reason_code(
+                    error_code=items.get("error_code", ""),
+                    status_code=items.get("status_code"),
+                    message=f"{items.get('error')} {items.get('detail', '')}"),
+                message=(f"branch guard PR query failed {repo_key}:{head_branch}: "
+                         f"{items.get('error')}"))
         _log_pr_query_interface(
             source="api", repo_key=repo_key, head_branch=head_branch,
             page=1, attempt=attempt, outcome="ok",
