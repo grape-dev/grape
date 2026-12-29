@@ -1,6 +1,13 @@
 import { ref, computed, watch } from 'vue'
+import { PERMISSION_CATALOGS, capabilityDomainOf } from './permissionCatalog.js'
 
 /** 角色/成员授权与有效判定验证（组织权限页职责拆分）。 */
+function showConfirmAboveOverlay(message, onConfirm) {
+  globalThis.app.showConfirm(message, onConfirm)
+  const overlay = document.getElementById('grapeConfirmOverlay')
+  if (overlay) overlay.style.zIndex = '2200'
+}
+
 export function useRoleAdmin({
   API, G, orgId, caps, roles, bindings, members, repos,
   loadOrg, scopeOf, memberAdditionalGrants, reasonText, t, call, error,
@@ -26,7 +33,8 @@ export function useRoleAdmin({
   const verifyRepo = ref('')
   const verifyResult = ref('')
 
-  const roleCaps = computed(() => caps.value.filter((c) => c.domain === roleDomain.value))
+  const roleCapCodes = new Set(PERMISSION_CATALOGS.flatMap((c) => [...c.read, ...c.write]).filter((code) => capabilityDomainOf(code) === 'repo'))
+  const roleCaps = computed(() => caps.value.filter((c) => roleCapCodes.has(c.code)))
   // Grants from this page are repository roles only. Organization roles change through
   // the member list (primary role) and ownership transfer; custom roles are repo-domain.
   const grantRoles = computed(() => roles.value.filter((r) => r.role_domain === 'repo'))
@@ -53,22 +61,24 @@ export function useRoleAdmin({
   }
   async function saveRole() {
     const url = '/authz/roles/' + encodeURIComponent(roleCode.value)
-    await call('PUT', url, { code: roleCode.value, org_id: orgId.value, selector: null, capabilities: picked.value })
+    const capabilities = picked.value.filter((code) => roleCapCodes.has(code))
+    await call('PUT', url, { code: roleCode.value, org_id: orgId.value, selector: null, capabilities: capabilities })
     G.app.showToast(t('role_saved', { code: roleCode.value }))
     picked.value = []
     previewRoleResult.value = null
     await loadOrg()
   }
-  async function removeRole(code) {
-    if (!window.confirm(t('confirm_delete_role', { code: code }))) return
-    let failed = ''
-    try {
-      await call('DEL', '/authz/roles/' + encodeURIComponent(code) + '?org_id=' + encodeURIComponent(orgId.value))
-    } catch (e) {
-      failed = e && (e.error_code || e.message) || t('delete_failed')
-    }
-    await loadOrg()
-    if (failed) error.value = failed
+  function removeRole(code) {
+    showConfirmAboveOverlay(t('confirm_delete_role', { code: code }), async function () {
+      let failed = ''
+      try {
+        await call('DEL', '/authz/roles/' + encodeURIComponent(code) + '?org_id=' + encodeURIComponent(orgId.value))
+      } catch (e) {
+        failed = e && (e.error_code || e.message) || t('delete_failed')
+      }
+      await loadOrg()
+      if (failed) error.value = failed
+    })
   }
   async function showRole(code) {
     roleDetail.value = await call('GET', '/authz/roles/' + encodeURIComponent(code) + '/capabilities?org_id=' + encodeURIComponent(orgId.value))
@@ -78,13 +88,13 @@ export function useRoleAdmin({
     roleDomain.value = 'repo'
     previewRoleResult.value = null
     call('GET', '/authz/roles/' + encodeURIComponent(r.code) + '/capabilities?org_id=' + encodeURIComponent(orgId.value))
-      .then((d) => { picked.value = (d.items || []).map((x) => x.code) })
+      .then((d) => { picked.value = (d.items || []).map((x) => x.code).filter((code) => roleCapCodes.has(code)) })
   }
   function copyRole(code) {
     roleCode.value = code + '-copy'
     roleDomain.value = 'repo'
     call('GET', '/authz/roles/' + encodeURIComponent(code) + '/capabilities?org_id=' + encodeURIComponent(orgId.value))
-      .then((d) => { picked.value = (d.items || []).filter((x) => x.domain === 'repo').map((x) => x.code) })
+      .then((d) => { picked.value = (d.items || []).map((x) => x.code).filter((code) => roleCapCodes.has(code)) })
   }
   async function previewGrant() {
     if (!grantMember.value || !grantRoleCode.value) return
@@ -133,10 +143,11 @@ export function useRoleAdmin({
   async function changeMemberRole(m) {
     const next = m.role === 'admin' ? 'member' : 'admin'
     const label = next === 'admin' ? t('admin_role') : t('member_role')
-    if (!window.confirm(t('confirm_set_role', { name: m.username || m.user_id, label: label }))) return
-    await call('PATCH', '/orgs/' + encodeURIComponent(orgId.value) + '/members/' + encodeURIComponent(m.user_id), { role: next })
-    G.app.showToast(t('role_updated', { label: label }))
-    await loadOrg()
+    showConfirmAboveOverlay(t('confirm_set_role', { name: m.username || m.user_id, label: label }), async function () {
+      await call('PATCH', '/orgs/' + encodeURIComponent(orgId.value) + '/members/' + encodeURIComponent(m.user_id), { role: next })
+      G.app.showToast(t('role_updated', { label: label }))
+      await loadOrg()
+    })
   }
   async function removeMemberGrants(uid) {
     const member = members.value.find((x) => String(x.user_id) === String(uid))

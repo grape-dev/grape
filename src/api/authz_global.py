@@ -23,6 +23,7 @@ EXEMPT_PREFIXES = (
     "/health", "/api/auth/", "/api/authz/", "/api/admin/", "/internal/",
     "/static/", "/assets/", "/docs", "/redoc", "/openapi", "/api/frontend/",
     "/org-permissions", "/favicon", "/api/context/capabilities",
+    "/api/settings/agent-runtimes", "/api/settings/runtime-devices", "/api/settings/backend-agents",
 )
 
 RESOURCE_MAP = {
@@ -260,19 +261,6 @@ _EXPLICIT_ROUTES: dict[tuple[str, str], tuple[str, str]] = {
     ("/api/settings/oauth-github", "GET"): ("self.credential.read", "self"),
     ("/api/settings/oauth-github", "PUT"): ("self.credential.write", "self"),
     ("/api/settings/notifications", "PUT"): ("self.notification.write", "self"),
-    ("/api/settings/agent-runtimes", "GET"): ("self.runtime.read", "self"),
-    ("/api/settings/runtime-devices", "GET"): ("self.runtime.read", "self"),
-    ("/api/settings/backend-agents", "GET"): ("self.runtime.read", "self"),
-    ("/api/settings/agent-runtimes/{rid}", "GET"): ("self.runtime.read", "self"),
-    ("/api/settings/agent-runtimes/{rid}/tags", "GET"): ("self.runtime.read", "self"),
-    ("/api/settings/agent-runtimes/{rid}/desired-plugins", "PUT"): ("self.runtime.write", "self"),
-    ("/api/settings/agent-runtimes/{rid}/health-reset", "POST"): ("self.runtime.write", "self"),
-    ("/api/settings/agent-runtimes/{rid}/readd", "POST"): ("self.runtime.write", "self"),
-    ("/api/settings/agent-runtimes/refresh", "POST"): ("self.runtime.write", "self"),
-    ("/api/settings/backend-agents/refresh", "POST"): ("self.runtime.write", "self"),
-    ("/api/settings/agent-runtimes/{rid}/tags", "POST"): ("self.runtime.write", "self"),
-    ("/api/settings/agent-runtimes/{rid}/tags/{tag}", "PUT"): ("self.runtime.write", "self"),
-    ("/api/settings/agent-runtimes/{rid}/tags/{tag}", "DELETE"): ("self.runtime.write", "self"),
 }
 
 

@@ -49,7 +49,7 @@
           <span>{{ tb.label }}</span>
         </a>
       </nav>
-      <div id="accountTabContent" class="ac__content" :class="{ 'ac__content--wide': tab === 'im' }">
+      <div id="accountTabContent" class="ac__content" :class="{ 'ac__content--wide': tab === 'im', 'ac__content--keys': tab === 'apikeys' }">
         <TinyLoadingTip v-if="tabLoading" :text="t('loading')" />
         <div v-else-if="tabError" class="error">{{ tabError }}</div>
 
@@ -424,113 +424,11 @@
           </div>
         </template>
 
-        <!-- ═══ apikeys ═══ -->
-        <template v-else-if="tab === 'apikeys'">
-          <div class="cd">
-            <div class="cd-h">
-              <h2>API Keys</h2>
-              <div class="ac__keyactions">
-                <select v-model="newKeyValidity" class="ac__validity" :aria-label="t('validity_label')">
-                  <option value="today">{{ t('validity_today') }}</option>
-                  <option value="30">{{ t('validity_30') }}</option>
-                  <option value="90">{{ t('validity_90') }}</option>
-                  <option value="180">{{ t('validity_180') }}</option>
-                  <option value="365">{{ t('validity_365') }}</option>
-                  <!-- 新建 Key 必须设置有效期；存量永久 Key 的展示仍用 validity_forever -->
-                </select>
-                <button class="bt bt-p ac__keybtn" @click="showCreateApiKey">
-                  {{ t('generate_key_btn') }}
-                </button>
-                <button class="bt bt-s bt-o ac__keybtn" @click="openPermissionSettings">
-                  {{ t('permission_settings_btn') }}
-                </button>
-              </div>
-            </div>
-            <div v-if="!apiKeys.length" class="tx t2 ac__keyempty">
-              {{ t('no_api_keys_short') }}
-            </div>
-            <div v-for="k in apiKeys" :key="k.id" class="ac__keyrow">
-              <div class="ac__flex1 ac__min0">
-                <div class="ac__keyname">{{ k.name }}</div>
-                <div class="ac__keyprefix">{{ k.prefix }}</div>
-                <div class="ac__keymeta">
-                  {{ t('created') }}: {{ fmtKeyTime(k.created_at) }}
-                  <template v-if="k.last_used_at">
-                    · {{ t('last_used') }}: {{ fmtKeyTime(k.last_used_at) }}</template
-                  >
-                  <template v-else>
-                    · {{ t('last_used') }}: {{ t('last_used_never') }}</template
-                  >
-                </div>
-                <div class="ac__keymeta">
-                  {{ t('valid_until') }}:
-                  {{ k.status === 'permanent' ? t('validity_forever') : fmtKeyTime(k.valid_until) }}
-                  <span v-if="k.status === 'expired'" class="ac__keyexpired">{{ t('expired') }}</span>
-                </div>
-                <div class="ac__keyperm">
-                  <template v-if="k.permission_status === 'ungranted'">
-                    <span class="ac__keyperm-warn">{{ t('permission_key_ungranted') }}</span>
-                    <a class="ac__keyperm-link" @click="configureKey(k)">{{ t('permission_configure') }}</a>
-                  </template>
-                  <span v-else class="ac__keyperm-ok">
-                    {{ t('permission_key_granted', { count: k.grant_count || 0 }) }}
-                  </span>
-                </div>
-              </div>
-              <button class="bt bt-s bt-r ac__revoke-btn" @click="revokeApiKey(k)">
-                {{ t('revoke') }}
-              </button>
-            </div>
-          </div>
-        </template>
+        <AccountApiKeys v-else-if="tab === 'apikeys'" />
 
 <!-- ═══ im（原 IM 渠道配置页，收进用户设置）═══ -->
         <template v-else-if="tab === 'im'">
           <ImChannel />
-        </template>
-        <template v-else-if="tab === 'permissions'">
-          <div class="cd">
-            <div class="cd-h">
-              <h2>{{ t('my_permissions_title') }}</h2>
-            </div>
-            <div v-if="personalOwnerState && personalOwnerState.needs_restore" class="ac__permrestore">
-              <p class="tx t2">{{ t('personal_owner_missing_hint') }}</p>
-              <button class="bt bt-p" :disabled="restoringOwner" @click="restorePersonalOwner">
-                {{ t('restore_personal_owner') }}
-              </button>
-            </div>
-            <div v-if="!myPermissions.length" class="tx t2 ac__keyempty">
-              {{ t('my_permissions_empty') }}
-            </div>
-            <template v-if="myPermissions.length">
-              <template v-for="(group, orgName) in myPermissionGroups" :key="orgName">
-                <div class="myperm-section">{{ orgName }}</div>
-                <details v-for="b in group.roles" :key="b.scope_ref + b.bundle_code" class="myperm-role">
-                  <summary class="myperm-role-name">
-                    {{ b.bundle_name || b.bundle_code }}
-                    <span class="myperm-source">{{ bindingSource(b.granted_by) }}</span>
-                    <span class="myperm-count">{{ t('capability_count', { n: (b.capabilities || []).length }) }}</span>
-                  </summary>
-                  <div class="myperm-caps">
-                    <span v-for="c in b.capabilities || []" :key="c.code" class="myperm-cap">{{ capName(c) }}</span>
-                  </div>
-                </details>
-                <template v-for="(items, repo) in group.repos" :key="repo">
-                  <div class="myperm-repo">{{ repo }}</div>
-                  <details v-for="b in items" :key="b.scope_ref + b.bundle_code" class="myperm-role">
-                    <summary class="myperm-role-name">
-                      {{ b.bundle_name || b.bundle_code }}
-                      <span class="myperm-source">{{ bindingSource(b.granted_by) }}</span>
-                      <span class="myperm-count">{{ t('capability_count', { n: (b.capabilities || []).length }) }}</span>
-                    </summary>
-                    <div class="myperm-caps">
-                      <span v-for="c in b.capabilities || []" :key="c.code" class="myperm-cap">{{ capName(c) }}</span>
-                    </div>
-                  </details>
-                </template>
-              </template>
-            </template>
-          </div>
         </template>
       </div>
     </div>
@@ -575,9 +473,6 @@
           <p class="tx t2 ac__keyperm-hint">{{ t('api_key_permission_hint') }}</p>
           <div class="ac__modal-btns">
             <button class="bt bt-p" @click="copyApiKey(apiKeyModal.key)">{{ t('copy') }}</button>
-            <button v-if="apiKeyModal.id" class="bt bt-s" @click="configureApiKeyPermissions">
-              {{ t('permission_configure') }}
-            </button>
             <button class="bt bt-o" @click="apiKeyModal.open = false">{{ t('close') }}</button>
           </div>
         </div>
@@ -652,6 +547,7 @@ import CredRepoRow from '../components/CredRepoRow.vue'
 import LlmCredManager from './LlmCredManager.vue'
 import ImChannel from './ImChannel.vue'
 import TinyLoadingTip from '@/components/ui/TinyLoadingTip.vue'
+import AccountApiKeys from './AccountApiKeys.vue'
 
 const G = globalThis
 
@@ -825,7 +721,6 @@ const tabs = [
   { id: 'appearance', label: t('appearance_tab') },
   { id: 'apikeys', label: 'API Keys' },
 { id: 'im', label: t('im_tab') },
-  { id: 'permissions', label: t('permissions_tab') },
 ]
 const tab = ref('profile')
 const tabLoading = ref(false)
@@ -2440,23 +2335,7 @@ function loadTab() {
 } else if (tab.value === 'im') {
     // IM 配置由 ImChannel 自行请求 /chat/config，外层不拉账号接口
     tabLoading.value = false
-  } else if (tab.value === 'permissions') {
-    loadMyPermissions()
   }
-}
-function openPermissionSettings() {
-  G.app.nav('permissions', 'personal')
-}
-function configureKey(k) {
-  if (!k || !k.id) return
-  try {
-    localStorage.setItem('permission_preselect_key', String(k.id))
-  } catch (e) { /* ignore */ }
-  G.app.nav('permissions', 'personal')
-}
-function configureApiKeyPermissions() {
-  configureKey({ id: apiKeyModal.id })
-  apiKeyModal.open = false
 }
 function orgNameOf(orgId) {
   const id = String(orgId || '')
@@ -3121,5 +3000,17 @@ onMounted(function () {
 }
 .ac__disabled {
   background: var(--chip-bg);
+}
+
+
+.ac__content--keys {
+  box-sizing: border-box;
+  background: #fff;
+  border: 1px solid #e7e7e7;
+  border-radius: 16px;
+  padding: 18px 22px 16px;
+}
+@media (max-width: 767px) {
+  .ac__content--keys { padding: 16px 14px 14px; }
 }
 </style>
