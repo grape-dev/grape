@@ -170,6 +170,14 @@ const API = G.API
 const logoUrl = '/static/img/grape-logo.jpg?v=1'
 
 const emailConfigured = ref(typeof G.__EMAIL_CONFIGURED__ !== 'undefined' ? !!G.__EMAIL_CONFIGURED__ : false)
+function normalizeSignupMode(v) {
+  if (v === 'open' || v === 'whitelist' || v === 'closed' || v === 'unknown') return v
+  return 'open'
+}
+const signupMode = ref(normalizeSignupMode(G.__SIGNUP_MODE__))
+function applySignupMode(mode) {
+  if (mode === 'open' || mode === 'whitelist' || mode === 'closed' || mode === 'unknown') signupMode.value = mode
+}
 const step = ref(emailConfigured.value ? 1 : 0)
 const lang = ref((G.I18N && G.I18N.getLang && G.I18N.getLang()) || 'zh')
 
@@ -290,6 +298,11 @@ function resetPassword() {
 }
 
 onMounted(() => {
+  try {
+    if (API && API.get) {
+      API.get('/auth/providers').then((d) => applySignupMode(d && d.signup_mode)).catch(() => {})
+    }
+  } catch (e) {}
   if (G.I18N && G.I18N.applyI18nToDOM) G.I18N.applyI18nToDOM()
   if (emailConfigured.value) {
     const el = $('forgotEmail')
@@ -297,5 +310,5 @@ onMounted(() => {
   }
 })
 
-defineExpose({ step })
+defineExpose({ step, signupMode })
 </script>

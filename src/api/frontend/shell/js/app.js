@@ -6193,7 +6193,7 @@ function submitBetaApply() {
       '<div style="background:var(--c,#fff);border-radius:20px;padding:40px;text-align:center;width:400px;max-width:90vw;box-shadow:0 16px 64px rgba(0,0,0,0.25)">'
         + '<div style="font-size:48px;margin-bottom:16px">🔒</div>'
         + '<h2 style="font-size:18px;font-weight:700;color:var(--t,#1d1d1f);margin-bottom:8px">' + _lt('app.login.signup_closed_title', null, _fb('暂未开放自助注册', 'Self-service sign-up is not available')) + '</h2>'
-        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:6px">' + _lt('app.login.oauth_error_signup_closed', null, _fb('当前环境未开放第三方登录自动建号：注册通道关闭，或所用邮箱不在允许注册范围内', 'Third-party sign-in cannot create an account in this environment: registration is closed, or this mailbox is outside the allowed range')) + '</p>'
+        + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:6px">' + _lt('app.login.oauth_error_signup_closed', null, _fb('当前环境已关闭第三方登录自动建号：注册通道已关闭', 'Third-party sign-in cannot create an account in this environment: registration is closed')) + '</p>'
         + '<p style="font-size:14px;color:var(--t2,#86868b);margin-bottom:24px">' + _lt('app.login.signup_closed_hint', null, _fb('本环境无法自助注册，如需开通账号请联系管理员。', 'Self-registration is unavailable here; contact the administrator to have an account provisioned.')) + '</p>'
         + '<div style="display:flex;justify-content:center">'
           + '<button onclick="document.getElementById(\'signupClosedModal\').remove()" style="padding:12px 32px;border:1px solid var(--b,#e3e6ee);border-radius:12px;background:var(--c,#fff);color:var(--t,#1d1d1f);font-size:14px;font-weight:500;cursor:pointer">' + _lt('common.close', null, _fb('关闭', 'Close')) + '</button>'

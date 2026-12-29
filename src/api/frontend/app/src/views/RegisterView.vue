@@ -4,8 +4,18 @@
     <h1 id="pageTitle">{{ pageTitle }}</h1>
     <p class="subtitle" id="pageSub">{{ pageSub }}</p>
 
+    <div id="signupWhitelistHint" class="auth-signup-mode-notice" v-if="signupMode === 'whitelist' && !signupClosed && !oauthMode" role="status">
+      <b data-i18n="app.login.signup_whitelist_title">{{ t('app.login.signup_whitelist_title') }}</b>
+      <span data-i18n="app.login.signup_whitelist_hint">{{ t('app.login.signup_whitelist_hint') }}</span>
+    </div>
+
+    <div id="signupClosedPanel" class="auth-signup-mode-notice" v-if="signupClosed && !oauthMode" role="status">
+      <b data-i18n="app.login.signup_closed_title">{{ t('app.login.signup_closed_title') }}</b>
+      <span data-i18n="app.login.signup_closed_hint">{{ t('app.login.signup_closed_hint') }}</span>
+    </div>
+
     <!-- 步骤指示器（有邮箱配置时显示） -->
-    <div class="step-items" id="stepIndicator" v-show="showSteps">
+    <div class="step-items" id="stepIndicator" v-show="showSteps && !signupClosed">
       <div :class="stepClass(1)" id="dot1">
         <div class="step-item-circle">1</div>
         <span data-i18n="app.login.step_label_info">填写信息</span>
@@ -18,7 +28,7 @@
     </div>
 
     <!-- OAuth 关联模式 -->
-    <div id="oauthTabs" v-show="oauthMode">
+    <div id="oauthTabs" v-show="oauthMode && !signupClosed">
       <div class="oauth-tabs">
         <div :class="tab === 'register' ? 'oauth-tab active' : 'oauth-tab'" id="tabRegister" @click="switchTab('register')" data-i18n="app.login.register_new">注册新账号</div>
         <div :class="tab === 'associate' ? 'oauth-tab active' : 'oauth-tab'" id="tabAssociate" @click="switchTab('associate')" data-i18n="app.login.associate_existing">关联已有账号</div>
@@ -27,7 +37,7 @@
     </div>
 
     <!-- ============ 注册表单 ============ -->
-    <form id="registerPanel" class="auth-panel" v-show="tab === 'register'" @submit.prevent="onRegisterSubmit">
+    <form id="registerPanel" class="auth-panel" v-show="tab === 'register' && !signupClosed" @submit.prevent="onRegisterSubmit">
       <div class="field-group">
         <label class="field-label" for="regUsername" data-i18n="app.login.username">用户名</label>
         <div class="field-input-wrap">
@@ -160,7 +170,7 @@
     </form>
 
     <!-- ============ 关联已有账号表单 ============ -->
-    <form id="associatePanel" class="auth-panel" v-show="oauthMode && tab === 'associate'" @submit.prevent="associateAccount">
+    <form id="associatePanel" class="auth-panel" v-show="oauthMode && (signupClosed || tab === 'associate')" @submit.prevent="associateAccount">
       <div class="field-group">
         <label class="field-label" for="assocIdentifier" data-i18n="app.login.account_or_email">用户名或邮箱</label>
         <div class="field-input-wrap">
@@ -235,6 +245,18 @@ const oauthState = params.get('state') || ''
 const oauthProvider = params.get('provider') || ''
 const oauthExternalLogin = params.get('external_login') || ''
 const emailConfigured = ref(typeof G.__EMAIL_CONFIGURED__ !== 'undefined' ? !!G.__EMAIL_CONFIGURED__ : false)
+function normalizeSignupMode(v) {
+  if (v === 'open' || v === 'whitelist' || v === 'closed' || v === 'unknown') return v
+  return 'open'
+}
+const signupMode = ref(normalizeSignupMode(G.__SIGNUP_MODE__))
+const signupClosed = computed(() => signupMode.value === 'closed' || signupMode.value === 'unknown')
+function applySignupMode(mode) {
+  if (mode === 'open' || mode === 'whitelist' || mode === 'closed' || mode === 'unknown') {
+    signupMode.value = mode
+    if (signupClosed.value && oauthMode.value) tab.value = 'associate'
+  }
+}
 
 const tab = ref('register')
 const codeStep = ref(false)
@@ -280,10 +302,11 @@ function $(id) {
   return document.getElementById(id)
 }
 function switchTab(next) {
+  if (next === 'register' && signupClosed.value) return
   tab.value = next
 }
 function onRegisterSubmit() {
-  // 无邮箱模式：注册即提交（旧页把 onsubmit 换成 registerVerify）
+  if (signupClosed.value) return
   if (!emailConfigured.value || oauthMode.value) return registerVerify()
   return goToStep2()
 }
@@ -347,6 +370,7 @@ function onPwdInput() {
 
 // ============ 步骤管理 ============
 function goToStep2() {
+  if (signupClosed.value) return
   let valid = true
   if (!Auth.submitValidate('regUsername', RULES.regUsername)) valid = false
   if (!oauthMode.value && emailConfigured.value) {
@@ -378,10 +402,11 @@ function goToStep2() {
     .catch((err) => {
       Auth.setBtnLoading(btn, false)
       const code = (err && err.error_code) || ''
+      if (code === 'SIGNUP_CLOSED') applySignupMode('closed')
       const field = { USERNAME_INVALID: 'regUsername', USERNAME_TAKEN: 'regUsername', EMAIL_INVALID: 'regEmail', EMAIL_NOT_ALLOWED: 'regEmail', PASSWORD_WEAK: 'regPassword' }[code]
       const msg = t('app.error.' + code, t('common.server_error', (err && err.message) || t('app.login.toast_send_failed', '发送失败')))
-      if (field) Auth.showFieldError(field, msg)
-      else Auth.showToast(msg)
+      if (code === 'SIGNUP_CLOSED' || code === 'SIGNUP_POLICY_UNAVAILABLE' || !field) Auth.showToast(msg)
+      else Auth.showFieldError(field, msg)
     })
 }
 
@@ -407,7 +432,7 @@ function resendCode() {
 }
 
 function registerVerify() {
-  // 无邮箱模式（含 OAuth 关联）跳过验证码校验；有邮箱时第二步校验
+  if (signupClosed.value && !oauthMode.value) return
   let valid = true
   if (!Auth.submitValidate('regUsername', RULES.regUsername)) valid = false
   if (!Auth.submitValidate('regPassword', RULES.regPassword)) valid = false
@@ -448,9 +473,12 @@ function registerVerify() {
     .catch((err) => {
       Auth.setBtnLoading(btn, false)
       const code = (err && err.error_code) || ''
+      if (code === 'SIGNUP_CLOSED') applySignupMode('closed')
       const field = { CODE_INVALID: 'regCode', USERNAME_INVALID: 'regUsername', USERNAME_TAKEN: 'regUsername', EMAIL_ALREADY_REGISTERED: 'regEmail', PASSWORD_WEAK: 'regPassword' }[code]
       const msg = t('app.error.' + code, t('common.server_error', (err && err.message) || t('app.login.toast_register_failed', '注册失败')))
-      if (field) {
+      if (code === 'SIGNUP_CLOSED' || code === 'SIGNUP_POLICY_UNAVAILABLE') {
+        Auth.showToast(msg)
+      } else if (field) {
         Auth.showFieldError(field, msg)
         if (field === 'regCode' && $('regCode')) $('regCode').focus()
       } else {
@@ -487,9 +515,11 @@ function doOAuthRegister() {
     .catch((err) => {
       Auth.setBtnLoading(btn, false)
       const code = (err && err.error_code) || ''
+      if (code === 'SIGNUP_CLOSED') applySignupMode('closed')
       const field = { USERNAME_INVALID: 'regUsername', USERNAME_TAKEN: 'regUsername' }[code]
       const msg = t('app.error.' + code, t('common.server_error', (err && err.message) || t('app.login.toast_register_failed', '注册失败')))
-      if (field) Auth.showFieldError(field, msg)
+      if (code === 'SIGNUP_CLOSED' || code === 'SIGNUP_POLICY_UNAVAILABLE') Auth.showToast(msg)
+      else if (field) Auth.showFieldError(field, msg)
       else Auth.showToast(msg)
     })
 }
@@ -525,6 +555,12 @@ function associateAccount() {
 }
 
 onMounted(() => {
+  if (signupClosed.value && oauthMode.value) tab.value = 'associate'
+  try {
+    if (API && API.get) {
+      API.get('/auth/providers').then((d) => applySignupMode(d && d.signup_mode)).catch(() => {})
+    }
+  } catch (e) {}
   // 语言包晚到/已就绪两种场景都刷一次 data-i18n（组件文案已渲染）
   if (G.I18N && G.I18N.applyI18nToDOM) G.I18N.applyI18nToDOM()
   // 语言切换后动态文案（密码强度标签等）需要重算
@@ -539,5 +575,5 @@ onMounted(() => {
   }
 })
 
-defineExpose({ tab, codeStep, success })
+defineExpose({ tab, codeStep, success, signupMode })
 </script>

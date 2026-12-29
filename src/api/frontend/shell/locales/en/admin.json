@@ -257,7 +257,7 @@
     "signup_off": "Off",
     "signup_on": "On",
     "save": "Save",
-    "signup_hint": "When off, only whitelisted emails can register; when on, any email can register",
+    "signup_hint": "When the whitelist is non-empty, only whitelisted emails can register and the registration toggle has no effect; when the whitelist is empty, on allows any email and off closes self-registration",
     "list": "Whitelist",
     "col_id": "ID",
     "col_type": "Type",

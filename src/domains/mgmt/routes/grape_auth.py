@@ -96,6 +96,29 @@ def _email_not_configured(scene: str) -> HTTPException:
         "message": "Email service not configured, please contact administrator"})
 
 
+def _signup_policy_error(decision: str) -> HTTPException:
+    if decision == signup_policy.SIGNUP_DECISION_SIGNUP_CLOSED:
+        return HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "SIGNUP_CLOSED",
+            "message": "当前环境已关闭自助注册"})
+    if decision == signup_policy.SIGNUP_DECISION_EMAIL_NOT_ALLOWED:
+        return HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "EMAIL_NOT_ALLOWED",
+            "message": "该邮箱不在允许注册范围内"})
+    if decision == signup_policy.SIGNUP_DECISION_POLICY_UNAVAILABLE:
+        return HTTPException(status_code=503, detail={
+            "code": 503, "error_code": "SIGNUP_POLICY_UNAVAILABLE",
+            "message": "注册策略暂时不可用，请稍后重试"})
+    return HTTPException(status_code=500, detail={
+        "code": 500, "error_code": "SIGNUP_POLICY_ERROR",
+        "message": "注册策略判定失败"})
+
+
+def _raise_signup_decision(decision: str) -> None:
+    if decision != signup_policy.SIGNUP_DECISION_ALLOWED:
+        raise _signup_policy_error(decision)
+
+
 def _raise_send_code_failure(verdict: dict, scene: str) -> None:
     """Issue #6292：发码失败按原因分流（限流 429 / 服务端故障 503）+ 结构化日志。
 
@@ -326,37 +349,29 @@ def register_send_code(body: RegisterSendCodeBody, request: Request):
     email = body.email.lower().strip()
     ip = _get_client_ip(request)
 
-    
-    from src.domains.mgmt.auth.email_service import is_email_configured, is_production_env
+    from src.domains.mgmt.auth.email_service import is_email_configured
     if not is_email_configured():
-        if is_production_env():
-            
-            
-            raise _email_not_configured("register")
-        return {"error_code": "EMAIL_NOT_CONFIGURED",
-                "message": "Email service not configured, please register with username and password directly"}
+        raise _email_not_configured("register")
 
-    
-    username_err = _validate_username(body.username)
-    if username_err:
-        raise HTTPException(status_code=400, detail={"code": 400, "error_code": "USERNAME_INVALID", "message": username_err})
+    policy_result = signup_policy.evaluate_signup_policy(email)
+    if policy_result["mode"] == signup_policy.SIGNUP_MODE_CLOSED:
+        _raise_signup_decision(signup_policy.SIGNUP_DECISION_SIGNUP_CLOSED)
+    if policy_result["mode"] == signup_policy.SIGNUP_MODE_UNKNOWN:
+        _raise_signup_decision(signup_policy.SIGNUP_DECISION_POLICY_UNAVAILABLE)
 
-    
-    if is_username_taken(body.username):
-        raise HTTPException(status_code=400, detail={"code": 400, "error_code": "USERNAME_TAKEN", "message": "用户名已被占用"})
-
-    
     from src.domains.mgmt.auth.identity_email import ProviderEmailPolicy
     if not ProviderEmailPolicy.is_valid(email):
         raise HTTPException(status_code=400, detail={"code": 400, "error_code": "EMAIL_INVALID", "message": "邮箱格式不正确"})
 
-    
-    if not signup_policy.check_signup_allowed(email):
-        raise HTTPException(status_code=403, detail={"code": 403, "error_code": "EMAIL_NOT_ALLOWED", "message": "该邮箱不在允许注册范围内"})
+    _raise_signup_decision(policy_result["decision"])
 
-    
-    
-    
+    username_err = _validate_username(body.username)
+    if username_err:
+        raise HTTPException(status_code=400, detail={"code": 400, "error_code": "USERNAME_INVALID", "message": username_err})
+
+    if is_username_taken(body.username):
+        raise HTTPException(status_code=400, detail={"code": 400, "error_code": "USERNAME_TAKEN", "message": "用户名已被占用"})
+
     already_registered = is_email_registered(email)
 
     if not already_registered:
@@ -364,11 +379,9 @@ def register_send_code(body: RegisterSendCodeBody, request: Request):
         if not result["ok"]:
             _raise_send_code_failure(result, "register")
     else:
-        
         rl_result = auth_verification.check_rate_limit(email, "register", ip)
         if not rl_result["ok"]:
             raise HTTPException(status_code=429, detail=_rate_limit_detail(rl_result))
-        
         try:
             from src.domains.mgmt.auth.email_service import get_email_service
             _svc = get_email_service()
@@ -389,15 +402,28 @@ def register_verify(body: RegisterVerifyBody, request: Request, response: Respon
     email = body.email.lower().strip()
     ip = _get_client_ip(request)
 
-    
     from src.domains.mgmt.auth.email_service import is_email_configured, is_production_env
     email_configured = is_email_configured()
-    
-    
     if not email_configured and is_production_env():
-        raise HTTPException(status_code=503, detail={"code": 503, "error_code": "EMAIL_NOT_CONFIGURED", "message": "Email service not configured, please contact administrator"})
+        raise _email_not_configured("register")
 
-    
+    policy_result = (
+        signup_policy.evaluate_signup_policy(email)
+        if email
+        else signup_policy.evaluate_oauth_signup_policy("", False)
+    )
+    if policy_result["mode"] == signup_policy.SIGNUP_MODE_CLOSED:
+        _raise_signup_decision(signup_policy.SIGNUP_DECISION_SIGNUP_CLOSED)
+    if policy_result["mode"] == signup_policy.SIGNUP_MODE_UNKNOWN:
+        _raise_signup_decision(signup_policy.SIGNUP_DECISION_POLICY_UNAVAILABLE)
+
+    if email:
+        from src.domains.mgmt.auth.identity_email import ProviderEmailPolicy
+        if not ProviderEmailPolicy.is_valid(email):
+            raise HTTPException(status_code=400, detail={"code": 400, "error_code": "EMAIL_INVALID", "message": "邮箱格式不正确"})
+
+    _raise_signup_decision(policy_result["decision"])
+
     username_err = _validate_username(body.username)
     if username_err:
         raise HTTPException(status_code=400, detail={"code": 400, "error_code": "USERNAME_INVALID", "message": username_err})
@@ -407,35 +433,26 @@ def register_verify(body: RegisterVerifyBody, request: Request, response: Respon
     if pwd_err:
         raise HTTPException(status_code=400, detail={"code": 400, "error_code": "PASSWORD_WEAK", "message": pwd_err})
 
-    
     if email_configured:
         result = auth_verification.verify_code(email, "register", body.code)
         if not result["ok"]:
             raise HTTPException(status_code=400, detail={"code": 400, "error_code": "CODE_INVALID", "message": result["message"]})
 
-    
     account = create_grape_account(body.username, email, body.password,
                                    email_verified=email_configured)
     if not isinstance(account, dict):
-        
         if account == "email_conflict" or is_email_registered(email):
             raise HTTPException(status_code=409, detail={"code": 409, "error_code": "EMAIL_ALREADY_REGISTERED", "message": "该邮箱已注册，请直接登录或重置密码"})
         if account == "username_conflict" or is_username_taken(body.username):
             raise HTTPException(status_code=409, detail={"code": 409, "error_code": "USERNAME_TAKEN", "message": "用户名已被占用"})
         raise HTTPException(status_code=500, detail={"code": 500, "error_code": "ACCOUNT_CREATE_FAILED", "message": "创建账号失败"})
 
-    
     _ensure_personal_org(account["id"], body.username, _get_request_lang(request, body.lang))
 
-    
     token_version = get_token_version(account["id"])
     access, refresh = _issue_jwt(account["id"], account["username"], token_version)
     _set_refresh_cookie(response, refresh)
-
-    
     update_last_login_at(account["id"])
-
-    
     auth_audit.log_audit("register", user_id=account["id"], ip=ip,
                          detail={"source": "email", "email": email})
 
@@ -1313,26 +1330,26 @@ def _check_whitelist(provider: str, external_login: str) -> bool:
     return is_user_allowed(provider, external_login)
 
 
-def _oauth_auto_create_allowed(provider: str, external_login: str,
-                               oauth_email: str, email_verified: bool) -> bool:
-    """OAuth 首次自动建号是否放行（#4468）。
-
-    白名单即审批：login_whitelist 启用且 `(provider, external_login)` 命中，说明运营
-    已明确批准此人进门，直接放行——否则审批通过但还没建号的人会卡在注册策略上报
-    `signup_closed`（白名单管"谁能进"，注册策略管"能不能自助注册"，语义不同）。
-    未命中才回落原注册策略 `check_oauth_signup_allowed`；白名单查询异常不改变原语义
-    （继续走注册策略，由它 fail-closed）。
-    """
+def _oauth_auto_create_decision(provider: str, external_login: str,
+                                oauth_email: str, email_verified: bool) -> str:
     if external_login:
         try:
             from src.kernel.config import is_user_allowed, _is_login_whitelist_enabled
             if _is_login_whitelist_enabled() and is_user_allowed(provider, external_login):
                 log.info(f"OAuth auto-create allowed by login whitelist: provider={provider}")
-                return True
+                return signup_policy.SIGNUP_DECISION_ALLOWED
         except Exception as e:
             log.warning(f"OAuth auto-create whitelist check failed: provider={provider}: {e}")
-    from src.domains.mgmt.auth import signup_policy as _signup_policy
-    return _signup_policy.check_oauth_signup_allowed(oauth_email, bool(email_verified))
+    return signup_policy.evaluate_oauth_signup_policy(
+        oauth_email, bool(email_verified)
+    )["decision"]
+
+
+def _oauth_auto_create_allowed(provider: str, external_login: str,
+                               oauth_email: str, email_verified: bool) -> bool:
+    return _oauth_auto_create_decision(
+        provider, external_login, oauth_email, email_verified
+    ) == signup_policy.SIGNUP_DECISION_ALLOWED
 
 
 def _bind_whitelist_allows(provider: str, external_id: str, external_login: str,
@@ -2234,10 +2251,17 @@ def _handle_oauth_login(request, provider, external_id, user_info, access_token,
     
 
     
-    if not _oauth_auto_create_allowed(
+    _oauth_decision = _oauth_auto_create_decision(
         provider, external_login, oauth_email, bool(oauth_email_verified)
-    ):
-        log.warning(f"OAuth auto-create blocked by signup policy: provider={provider}")
+    )
+    if _oauth_decision != signup_policy.SIGNUP_DECISION_ALLOWED:
+        log.warning(
+            f"OAuth auto-create blocked by signup policy: provider={provider} decision={_oauth_decision}"
+        )
+        if _oauth_decision == signup_policy.SIGNUP_DECISION_EMAIL_NOT_ALLOWED:
+            return _oauth_error_redirect(request, "email_not_allowed", popup=popup)
+        if _oauth_decision == signup_policy.SIGNUP_DECISION_POLICY_UNAVAILABLE:
+            return _oauth_error_redirect(request, "policy_unavailable", popup=popup)
         return _oauth_error_redirect(request, "signup_closed", popup=popup)
     account = create_grape_account_oauth(
         username=username,
@@ -2700,19 +2724,11 @@ class OAuthRegisterBody(BaseModel):
 @router.post("/login/{provider}/register")
 @audited
 def oauth_register(provider: str, body: OAuthRegisterBody, request: Request, response: Response):
-    """OAuth 未绑定用户注册新 Grape 账号并绑定。
-
-    有密码（邮箱注册）或无密码（纯 OAuth 注册）。
-    """
-
-    
+    """OAuth 未绑定用户注册新 Grape 账号并绑定。"""
     ChannelGate.raise_if_disabled(provider)
-
-    
     ip = _get_client_ip(request)
     LoginThrottlePolicy.enforce_ip_rate_limit(ip)
 
-    
     state_data = OAuthStateStore.peek(body.state, provider)
     if state_data is None:
         raise HTTPException(status_code=400, detail={"code": 400, "error_code": "OAUTH_STATE_EXPIRED", "message": "关联会话已过期，请重新登录"})
@@ -2721,28 +2737,12 @@ def oauth_register(provider: str, body: OAuthRegisterBody, request: Request, res
     if _t.time() > state_data.get("expires", 0):
         raise HTTPException(status_code=400, detail={"code": 400, "error_code": "OAUTH_STATE_EXPIRED", "message": "关联会话已过期，请重新登录"})
 
-    
-
-    
-    username_err = _validate_username(body.username)
-    if username_err:
-        raise HTTPException(status_code=400, detail={"code": 400, "error_code": "USERNAME_INVALID", "message": username_err})
-    if is_username_taken(body.username):
-        
-        LoginThrottlePolicy.record_registration_failure(provider, ip)
-        raise HTTPException(status_code=400, detail={"code": 400, "error_code": "USERNAME_TAKEN", "message": "用户名已被占用"})
-
     external_id = state_data.get("external_id", "")
     external_login = state_data.get("external_login", "")
 
-    
     if not _check_whitelist(provider, external_login):
         raise HTTPException(status_code=403, detail={"code": 403, "error_code": "OAUTH_NOT_WHITELISTED", "message": "您不在平台白名单中，无法注册"})
 
-    
-    
-    
-    
     existing = get_external_identity(provider, external_id, statuses=(1, 4))
     if existing:
         raise HTTPException(status_code=409, detail={"code": 409, "error_code": "OAUTH_ALREADY_BOUND", "message": "该平台账号已绑定其他账号"})
@@ -2750,33 +2750,42 @@ def oauth_register(provider: str, body: OAuthRegisterBody, request: Request, res
     oauth_email = body.email or state_data.get("email", "")
     has_pwd = bool(body.password)
 
+    policy_result = (
+        signup_policy.evaluate_signup_policy(oauth_email)
+        if has_pwd or oauth_email
+        else signup_policy.evaluate_oauth_signup_policy("", False)
+    )
+    if policy_result["mode"] == signup_policy.SIGNUP_MODE_CLOSED:
+        _raise_signup_decision(signup_policy.SIGNUP_DECISION_SIGNUP_CLOSED)
+    if policy_result["mode"] == signup_policy.SIGNUP_MODE_UNKNOWN:
+        _raise_signup_decision(signup_policy.SIGNUP_DECISION_POLICY_UNAVAILABLE)
+
     if has_pwd:
-        
         if not oauth_email or "@" not in oauth_email:
             raise HTTPException(status_code=400, detail={"code": 400, "error_code": "EMAIL_INVALID", "message": "邮箱格式不正确"})
+        _raise_signup_decision(policy_result["decision"])
         pwd_err = auth_password.check_password_strength(body.password, body.username, oauth_email)
         if pwd_err:
             raise HTTPException(status_code=400, detail={"code": 400, "error_code": "PASSWORD_WEAK", "message": pwd_err})
-        if not signup_policy.check_signup_allowed(oauth_email):
-            raise HTTPException(status_code=403, detail={"code": 403, "error_code": "EMAIL_NOT_ALLOWED", "message": "该邮箱不在允许注册范围内"})
-        if oauth_email and is_email_registered(oauth_email):
+    else:
+        _raise_signup_decision(policy_result["decision"])
+
+    username_err = _validate_username(body.username)
+    if username_err:
+        raise HTTPException(status_code=400, detail={"code": 400, "error_code": "USERNAME_INVALID", "message": username_err})
+    if is_username_taken(body.username):
+        LoginThrottlePolicy.record_registration_failure(provider, ip)
+        raise HTTPException(status_code=400, detail={"code": 400, "error_code": "USERNAME_TAKEN", "message": "用户名已被占用"})
+
+    if has_pwd:
+        if is_email_registered(oauth_email):
             raise HTTPException(status_code=409, detail={"code": 409, "error_code": "EMAIL_ALREADY_REGISTERED", "message": "该邮箱已注册，请直接登录或关联账号"})
-        
         if OAuthStateStore.consume_state(body.state, provider) is None:
             raise HTTPException(status_code=400, detail={"code": 400, "error_code": "OAUTH_STATE_EXPIRED", "message": "关联会话已过期，请重新登录"})
         account = create_grape_account(body.username, oauth_email, body.password)
     else:
-        
-        
-        
-        
-        
-        if oauth_email:
-            if not signup_policy.check_signup_allowed(oauth_email):
-                raise HTTPException(status_code=403, detail={"code": 403, "error_code": "EMAIL_NOT_ALLOWED", "message": "该邮箱不在允许注册范围内"})
-            if is_email_registered(oauth_email):
-                raise HTTPException(status_code=409, detail={"code": 409, "error_code": "EMAIL_ALREADY_REGISTERED", "message": "该邮箱已注册，请直接登录或关联账号"})
-        
+        if oauth_email and is_email_registered(oauth_email):
+            raise HTTPException(status_code=409, detail={"code": 409, "error_code": "EMAIL_ALREADY_REGISTERED", "message": "该邮箱已注册，请直接登录或关联账号"})
         if OAuthStateStore.consume_state(body.state, provider) is None:
             raise HTTPException(status_code=400, detail={"code": 400, "error_code": "OAUTH_STATE_EXPIRED", "message": "关联会话已过期，请重新登录"})
         account = create_grape_account_oauth(
@@ -2788,7 +2797,6 @@ def oauth_register(provider: str, body: OAuthRegisterBody, request: Request, res
         )
 
     if not isinstance(account, dict):
-        
         if account == "email_conflict":
             raise HTTPException(status_code=409, detail={"code": 409, "error_code": "EMAIL_ALREADY_REGISTERED", "message": "该邮箱已注册，请直接登录或关联账号"})
         if account == "username_conflict":
@@ -2796,13 +2804,11 @@ def oauth_register(provider: str, body: OAuthRegisterBody, request: Request, res
             raise HTTPException(status_code=409, detail={"code": 409, "error_code": "USERNAME_TAKEN", "message": "用户名已被占用"})
         raise HTTPException(status_code=500, detail={"code": 500, "error_code": "ACCOUNT_CREATE_FAILED", "message": "创建账号失败"})
 
-    
-    
     _state_token, _token_ok = _get_state_access_token(state_data)
     if not _token_ok:
         AccountDeactivationCascade.rollback_signup(account["id"])
         raise HTTPException(status_code=500, detail={"code": 500, "error_code": "OAUTH_TOKEN_DECRYPT_FAILED", "message": "凭据解密失败，请重新发起"})
-    
+
     bind_ok = create_external_identity(
         grape_user_id=account["id"],
         provider=provider,
@@ -2818,16 +2824,10 @@ def oauth_register(provider: str, body: OAuthRegisterBody, request: Request, res
         LoginThrottlePolicy.record_registration_failure(provider, ip)
         raise HTTPException(status_code=409, detail={"code": 409, "error_code": "OAUTH_ALREADY_BOUND", "message": "该平台账号已被绑定"})
 
-    
     _sync_um_platform_col(account["id"], provider, state_data.get("external_login", ""))
-
-    
     _ensure_personal_org(account["id"], body.username, _get_request_lang(request, body.lang))
-
-    
     _clear_user_repos_cache(account["id"])
 
-    
     token_version = get_token_version(account["id"])
     access, refresh = _issue_jwt(account["id"], account["username"],
                                   token_version, login_provider=provider)
@@ -2839,8 +2839,6 @@ def oauth_register(provider: str, body: OAuthRegisterBody, request: Request, res
                          detail={"provider": provider, "external_id": external_id, "via": "oauth_register"})
     _sync_beta_apply_email_safe(account["id"], provider,
                                 state_data.get("external_login", ""),
-                                
-                                
                                 state_data.get("email", ""))
 
     return {
@@ -2852,9 +2850,12 @@ def oauth_register(provider: str, body: OAuthRegisterBody, request: Request, res
 def list_oauth_providers():
     """列出已配置的 OAuth provider（供前端动态渲染登录按钮）。"""
     from src.domains.mgmt.auth.providers import providers_catalog
-    
     from src.domains.mgmt.auth.email_service import is_email_configured
-    return {"providers": providers_catalog(), "email_configured": is_email_configured()}
+    return {
+        "providers": providers_catalog(),
+        "email_configured": is_email_configured(),
+        "signup_mode": signup_policy.get_signup_mode(),
+    }
 
 @router.get("/transfer-context", operation_id="grape_auth_transfer_context")
 def get_transfer_context(user: dict = Depends(require_jwt_only)):

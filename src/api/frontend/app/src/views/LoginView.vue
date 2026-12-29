@@ -4,6 +4,11 @@
     <h1>Grape</h1>
     <p class="subtitle" data-i18n="app.login.register_sub">{{ t('app.login.register_sub', 'AI Native DevOps') }}</p>
 
+    <div id="signupModeNotice" class="auth-signup-mode-notice" v-if="signupNoticeKey" role="status">
+      <b v-if="signupNoticeTitleKey" :data-i18n="signupNoticeTitleKey">{{ t(signupNoticeTitleKey) }}</b>
+      <span :data-i18n="signupNoticeKey">{{ t(signupNoticeKey) }}</span>
+    </div>
+
     <!-- 登录表单：保持旧壳的 id/name 契约，app.js 的 pwdLogin/校验函数按 id 取元素，行为零改动 -->
     <form id="pwdLogin" @submit.prevent="onSubmit">
       <div class="field-group">
@@ -62,8 +67,8 @@
 
     <!-- 主链接（忘记密码按服务端邮箱配置显隐，零闪动：注入值同步读取） -->
     <div class="auth-links">
-      <a href="/register" data-i18n="app.login.register">{{ t('app.login.register', '注册账号') }}</a>
-      <span class="dot" id="forgotDot" v-show="emailConfigured">·</span>
+      <a href="/register" v-if="!signupClosed" data-i18n="app.login.register">{{ t('app.login.register', '注册账号') }}</a>
+      <span class="dot" id="forgotDot" v-show="emailConfigured && !signupClosed">·</span>
       <a href="/forgot" id="forgotLink" data-i18n="app.login.forgot_password" v-show="emailConfigured">{{ t('app.login.forgot_password', '忘记密码') }}</a>
     </div>
 
@@ -133,6 +138,18 @@ const providers = ref(
     : []
 )
 const emailConfigured = !!G.__EMAIL_CONFIGURED__
+function normalizeSignupMode(v) {
+  if (v === 'open' || v === 'whitelist' || v === 'closed' || v === 'unknown') return v
+  return 'open'
+}
+const signupMode = ref(normalizeSignupMode(G.__SIGNUP_MODE__))
+const signupClosed = computed(() => signupMode.value === 'closed' || signupMode.value === 'unknown')
+const signupNoticeTitleKey = computed(() =>
+  signupClosed.value ? 'app.login.signup_closed_title' : signupMode.value === 'whitelist' ? 'app.login.signup_whitelist_title' : ''
+)
+const signupNoticeKey = computed(() =>
+  signupClosed.value ? 'app.login.signup_closed_hint' : signupMode.value === 'whitelist' ? 'app.login.signup_whitelist_hint' : ''
+)
 
 const NAME_MAP = { hwcloud: '华为云', huawei: '华为云', gitcode: 'GitCode', gitee: 'Gitee', github: 'GitHub', gitlab: 'GitLab' }
 
@@ -202,18 +219,24 @@ function applyProviders(list) {
   if (!Array.isArray(list) || !list.length) return
   providers.value = list.map((p) => ({ ...p }))
 }
+function applySignupMode(mode) {
+  if (mode === 'open' || mode === 'whitelist' || mode === 'closed' || mode === 'unknown') {
+    signupMode.value = mode
+  }
+}
 function onProvidersEvent(ev) {
   applyProviders(ev && ev.detail && ev.detail.providers)
 }
 function refreshProviders() {
-  // 对账：服务端注入是首帧快照，运行时状态以 API 为准（配置可能在页面存活期变更）
   try {
     const api = G.API
     if (api && api.get) {
-      api.get('/auth/providers').then((d) => applyProviders(d && d.providers)).catch(() => {})
+      api.get('/auth/providers').then((d) => {
+        applyProviders(d && d.providers)
+        applySignupMode(d && d.signup_mode)
+      }).catch(() => {})
     }
   } catch (e) {
-    /* 目录不可用时保留注入快照 */
   }
 }
 
@@ -244,7 +267,7 @@ function showResetNotice() {
   }
 }
 
-defineExpose({ providers })
+defineExpose({ providers, signupMode })
 </script>
 
 <style>
@@ -266,5 +289,20 @@ defineExpose({ providers })
 }
 .oauth-btn.icon-only[data-provider='github'] svg {
   color: #fff !important;
+}
+.auth-signup-mode-notice {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(120, 120, 128, 0.1);
+  color: var(--t2, #6e6e73);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.auth-signup-mode-notice b {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--t, #1d1d1f);
+  font-size: 13px;
 }
 </style>

@@ -250,10 +250,18 @@ document.documentElement.classList.remove('i18n-loading');})();
         )
         oauth_json = _json_mod.dumps(oauth_map)
         faro_flag = 'true' if faro_enabled() else 'false'
+        try:
+            from src.domains.mgmt.auth.signup_policy import get_signup_mode
+            signup_mode = get_signup_mode()
+        except Exception:
+            signup_mode = 'unknown'
+        signup_mode_json = _json_mod.dumps(signup_mode)
+        signup_class = f'signup-mode-{signup_mode}'
         head_inject = (
-            f'<script>window.__EMAIL_CONFIGURED__={val};document.documentElement.className+=" {cls} {oauth_classes}";'
+            f'<script>window.__EMAIL_CONFIGURED__={val};document.documentElement.className+=" {cls} {oauth_classes} {signup_class}";'
             f'window.__OAUTH_CONFIGURED__={oauth_json};'
             f'window.__OAUTH_PROVIDERS__={_json_mod.dumps(catalog)};'
+            f'window.__SIGNUP_MODE__={signup_mode_json};'
             f'window.__FARO_ENABLED__={faro_flag};'
             f'window.__I18N_BOOST__={boost_json};'
             + _grape_version_script()
