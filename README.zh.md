@@ -44,10 +44,6 @@ Grape 把任意 Git 项目变成一支 AI 自主开发团队。工作以 **Loop*
 
 **一句话：把你的 Git 项目变成一组会自己交付的 AI Loop。**
 
-<p align="center">
-  <img src="assets/screenshots/loop-list-zh.png" alt="Grape Loop 页：一个项目里有 44 条 Loop，每条由 VOD / Issue / Coding / QA / SRE Agent 组成，上方「探索Loop」横幅通往 Loop 市场">
-</p>
-
 > **四条设计原则**
 >
 > - **仓是事实来源** —— 需求、决策、评审证据、交付记录都落在仓上，人员变动也不断档
@@ -62,7 +58,7 @@ Grape 把任意 Git 项目变成一支 AI 自主开发团队。工作以 **Loop*
 | **以 Loop 为工作单元** | 一条 Loop 就是「理解 → 执行 → 验证 → 反馈」的一次闭环：从 Loop 市场挑模板（云原生、IaC、Agent 开发等），或点「新建 Loop」自己搭；每个环节各自绑定 Agent、技能与引擎，一个项目里可以并存几十条 Loop。 |
 | **默认五段 Loop** | 默认 Loop 依次跑 VOD（收集声音、建单）→ Issue（分类指派）→ Coding（编码、提 PR）→ QA（审查、安全扫描）→ SRE（构建、部署、运维），到合入闸门停下等你确认；Chat Agent 随时问答。事件进来，整条 Loop 自动跑完。 |
 | **一键托管任意 Git 项目** | 选模板或喂现有仓库 → 把一条 Loop 套到它上面，各环节绑好 Agent、技能与引擎 → 异步首次引导（分析项目、建体验部署与探索 Issue）→ 此后每个 Issue / PR 都由这条 Loop 自动处理。 |
-| **Skills 技能库** | 仓库内置 6 个技能（VOD / Issue / Coding / QA / SRE + Chat）和 1 个模板；其余由注册表托管，分官方 / 仓库级 / 个人级三态，可按项目挂载。 |
+| **Skills 技能库** | 产品预置 VOD / Issue / Coding / QA / SRE / Chat 六类官方技能槽位与 1 个模板，由技能注册表从独立技能仓同步；其余技能按官方 / 仓库级 / 个人级分发。 |
 | **多租户与可审计** | GitHub / GitCode OAuth 动态建号、登录白名单、凭据按用户隔离；每次 Agent 执行留痕（日志 / 耗时 / 结论），在 Loop 内可追踪。 |
 | **引擎可插拔** | opencode / hermes / codearts / codex / dsh / hwcloud 六种后端，按在线、健康、已安装的顺序选型。 |
 | **插件与技能市场** | 技能或插件可直接打包上架，先按引擎兼容性校验（就是上面这六种引擎），再分发到某个仓库或个人。 |

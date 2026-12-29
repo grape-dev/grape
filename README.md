@@ -44,10 +44,6 @@ Grape turns any Git project into an autonomous AI development team. Work is orga
 
 **In one line: turn your Git project into a team of AI agents that run your Loops.**
 
-<p align="center">
-  <img src="assets/screenshots/loop-list.png" alt="Grape Loop page: 44 Loops in one project, each Loop composed of VOD / Issue / Coding / QA / SRE agents, with the Explore Loops banner leading to the Loop Marketplace">
-</p>
-
 > **Four design principles**
 >
 > - **The repository is the source of truth** — requirements, decisions, review evidence and delivery records all live in the repo, so context survives personnel changes
@@ -62,7 +58,7 @@ Grape turns any Git project into an autonomous AI development team. Work is orga
 | **Loops as the unit of work** | A Loop is one *understand → execute → verify → feedback* cycle. Pick a template from the Loop Marketplace (cloud-native, IaC, agent development …) or click **New Loop** and compose your own; every stage binds its own agent, skill and engine, and dozens of Loops can sit side by side in one project. |
 | **Default five-stage Loop** | The default Loop runs VOD (collects voice, files issues) → Issue (triages and assigns) → Coding (implements, opens PRs) → QA (reviews, security scan) → SRE (builds, deploys, operates) and stops at the merge gate for your approval; the Chat agent answers anytime. Any incoming event runs the whole Loop. |
 | **One-click hosting for any Git project** | Pick a template or point at an existing repo → a Loop is applied to it and its stages are bound to agents, skills and engines → async onboarding analyses the project and files trial-deployment and exploration issues → from then on every issue / PR is handled by that Loop. |
-| **Skills library** | Six built-in skills ship with the repo (VOD / Issue / Coding / QA / SRE + Chat) plus a template for writing your own; the registry hosts the rest as official, repository-scoped or personal skills. |
+| **Skills library** | Preconfigured slots for six official skills (VOD / Issue / Coding / QA / SRE / Chat) plus one template, synced from the separate skills repository by the skill registry; the rest are distributed as official, repository-scoped or personal skills. |
 | **Multi-tenant and auditable** | GitHub/GitCode OAuth sign-up, login allowlist, per-user credentials; every agent run is logged (logs, duration, verdict) and traceable inside the Loop. |
 | **Pluggable engines** | opencode / hermes / codearts / codex / dsh / hwcloud, chosen by online-healthy-installed. |
 | **Plugin and skill marketplace** | Package a skill or plugin and publish it to the registry; it is validated against engine compatibility (the six engines above) and then distributed to a repository or to one person. |
