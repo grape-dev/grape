@@ -28,6 +28,7 @@
   "api_auth": "token_header",
   "webhook_verify": "hmac",
   "webhook_dialect": "github_web",
+  "webhook_secret_mode": "token_compare",
   "workflows_write": false,
   "clone_auth": "x_access_token",
   "create_repo_options": true,

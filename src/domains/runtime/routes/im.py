@@ -52,8 +52,7 @@ def _engine():
             _ie = getattr(_m, "im_engine", None)
             if _ie is not None:
                 return _ie
-    from src.api import main as _main_mod
-    return getattr(_main_mod, "im_engine", None)
+    return None
 
 
 def _masked_config(raw: str) -> dict:

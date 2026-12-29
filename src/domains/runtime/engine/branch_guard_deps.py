@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import math
 import os
 import re
 import shutil
@@ -11,6 +12,22 @@ import uuid
 WINDOWSAPPS_PATH_RE = re.compile(r"windowsapps", re.IGNORECASE)
 INTERPRETER_PROBE_TIMEOUT_ENV = "GRAPE_INTERPRETER_PROBE_TIMEOUT_SECONDS"
 LOCK_PROBE_TTL_ENV = "GRAPE_LOCK_PROBE_TTL_SECONDS"
+PR_QUERY_TIMEOUT_ENV = "BRANCH_GUARD_PR_QUERY_TIMEOUT_SECONDS"
+PR_QUERY_RETRIES_ENV = "BRANCH_GUARD_PR_QUERY_RETRIES"
+PR_QUERY_BACKOFF_ENV = "BRANCH_GUARD_PR_QUERY_BACKOFF_SECONDS"
+PR_QUERY_CACHE_TTL_ENV = "BRANCH_GUARD_PR_QUERY_CACHE_TTL_SECONDS"
+PR_QUERY_CACHE_STALE_TTL_ENV = "BRANCH_GUARD_PR_QUERY_STALE_TTL_SECONDS"
+PR_QUERY_CACHE_MAX_ENTRIES_ENV = "BRANCH_GUARD_PR_QUERY_CACHE_MAX_ENTRIES"
+# Issue #8280 / PR #5206 B2: no numeric defaults enter runtime behaviour before
+# five-source evidence exists.  Unset or invalid environment variables disable
+# the corresponding resilience feature instead of imposing an unverified value:
+#   timeout unset -> no subprocess/API timeout imposed (subprocess timeout=None)
+#   retries unset -> 0 (single attempt, no retry)
+#   backoff unset -> no sleep between attempts
+#   cache ttl unset -> PR query cache disabled
+#   stale ttl unset -> stale-cache fallback disabled
+#   cache max entries unset -> no entry cap (TTL/stale-window pruning only)
+# Pending measurements: docs/issue-8280/pending-values.md.
 GUARD_DEP_UNAVAILABLE_REASON = "guard_dependency_unavailable"
 GUARD_TABLE_NAMES = ("distributed_locks", "branch_guard_state")
 
@@ -63,6 +80,68 @@ def lock_probe_ttl() -> "int | None":
     except ValueError:
         return None
     return value if value > 0 else None
+
+
+def _env_optional_positive_float(name: str) -> "float | None":
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    if not math.isfinite(value) or value <= 0:
+        return None
+    return value
+
+
+def _env_optional_nonnegative_float(name: str) -> "float | None":
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return value
+
+
+def _env_optional_positive_int(name: str) -> "int | None":
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def pr_query_timeout() -> "float | None":
+    return _env_optional_positive_float(PR_QUERY_TIMEOUT_ENV)
+
+
+def pr_query_retries() -> int:
+    value = _env_optional_positive_int(PR_QUERY_RETRIES_ENV)
+    return 0 if value is None else value
+
+
+def pr_query_backoff() -> "float | None":
+    return _env_optional_nonnegative_float(PR_QUERY_BACKOFF_ENV)
+
+
+def pr_query_cache_ttl() -> "int | None":
+    return _env_optional_positive_int(PR_QUERY_CACHE_TTL_ENV)
+
+
+def pr_query_cache_stale_ttl() -> "int | None":
+    return _env_optional_positive_int(PR_QUERY_CACHE_STALE_TTL_ENV)
+
+
+def pr_query_cache_max_entries() -> "int | None":
+    return _env_optional_positive_int(PR_QUERY_CACHE_MAX_ENTRIES_ENV)
 
 
 def _lock_probe_call_kwargs(holder: str) -> dict:

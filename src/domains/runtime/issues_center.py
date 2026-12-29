@@ -1583,7 +1583,8 @@ _REACTIVATE_IDEMPOTENT_STATUSES = ("active", "processing")
 
 def declare_issue_awaiting_input(repo_key: str, issue_number: int,
                                  questions: object = "", notify: bool = True,
-                                 issue_id: int = 0) -> dict:
+                                 issue_id: int = 0, actor: str = "",
+                                 reason: str = "") -> dict:
     """把需要用户判断的等待显式落到既有 ``awaiting_input`` 状态（唯一实现）。
 
     「提问即进入等待确认」的服务端落点，与 ``POST /api/issues/{id}/awaiting-input``
@@ -1672,6 +1673,9 @@ def declare_issue_awaiting_input(repo_key: str, issue_number: int,
         if changed:
             log.info(f"Issue awaiting-input declared: {repo_key}/#{num} -> awaiting_input "
                      f"issue={issue_id} (questions={text[:60]})")
+            _record_issue_status_transition(
+                repo_key, num, cur_status, "awaiting_input",
+                action="awaiting_input", actor=actor, reason=reason)
             if notify:
                 maybe_notify_review_point_status(repo_key, num, "awaiting_input", text)
             return {"changed": True, "status": status or "awaiting_input",
@@ -3489,7 +3493,8 @@ def _fire_notify_coro(coro) -> None:
                 loop = _lp
                 break
         if loop is None:
-            from src.api import main as _api_main
+            import sys as _sys
+            _api_main = _sys.modules.get("src.api.main")
             _sup = getattr(getattr(_api_main, "im_engine", None), "supervisor", None)
             _lp = getattr(_sup, "_loop", None)
             if _lp is not None and _lp.is_running():
@@ -4064,8 +4069,9 @@ def _resolve_issue_notify_targets(repo_key: str, issue_number: int) -> dict:
         out["open_id"] = (_get_feishu_open_id_by_user_id(out["user_id"])
                           if _uid_ok else "") or _get_feishu_open_id(out["assignee"], repo_key)
         try:
-            from src.api import main as api_main
-            bm = api_main.bot_manager
+            import sys as _sys
+            api_main = _sys.modules.get("src.api.main")
+            bm = getattr(api_main, "bot_manager", None) if api_main is not None else None
             if bm:
                 out["ctx"] = _resolve_user_chat_bot(bm, out["user_id"])
                 out["api"] = bm.api

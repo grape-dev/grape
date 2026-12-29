@@ -103,6 +103,11 @@ def test_validate_v5_permission_matrix(monkeypatch):
 
     monkeypatch.setattr(rm, "_req", lambda *_a, **_k: {"access_level": 30})
     val = rm.validate_repo_bot_credential("gitcode", "t", "o", "r", "bot")
+    # Issue #8312：Agent 写门槛为 30（Maintainer 可写），管理门槛仍是 40。
+    assert val["state"] == "valid"
+
+    monkeypatch.setattr(rm, "_req", lambda *_a, **_k: {"access_level": 20})
+    val = rm.validate_repo_bot_credential("gitcode", "t", "o", "r", "bot")
     assert val["state"] == "invalid" and val["reason"] == "insufficient_permission"
 
     for code in (401, 403, 404):

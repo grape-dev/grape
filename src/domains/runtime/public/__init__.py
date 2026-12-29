@@ -8453,13 +8453,13 @@ def dashboard_recent_events_any(repo_keys, agent_types, per_type_limit: int = 2,
     lim = max(1, int(per_type_limit))
     ol = max(1, int(overall_limit))
     parts: list[str] = [
-        "SELECT 'all' AS k, * FROM ("
+        f"SELECT 'all' AS k, {sel} FROM ("
         f"SELECT {sel} FROM events WHERE repo_key IN ({ph})"
         f" ORDER BY seq DESC LIMIT {ol}) AS overall_events"]
     args: list[Any] = list(keys)
     for atype in types:
         parts.append(
-            "SELECT 'type' AS k, * FROM ("
+            f"SELECT 'type' AS k, {sel} FROM ("
             f"SELECT {sel} FROM events WHERE repo_key IN ({ph}) AND agent_type=?"
             f" ORDER BY seq DESC LIMIT {lim}) AS type_events")
         args.extend(keys)
@@ -11656,3 +11656,12 @@ def issue_backfill_list_items(repo_key: str, batch_id: str):
 def issue_backfill_enqueue_hosting(repo_key: str):
     from src.domains.runtime.issue_backfill import enqueue_hosting_backfill as _impl
     return _impl(repo_key)
+
+
+__all__ += [
+    "apply_mirrored_grape_accounts",
+    "grape_accounts_mirror_status",
+    "mirror_grape_accounts",
+    "read_mirrored_account_email",
+    "revert_grape_accounts_mirror",
+]

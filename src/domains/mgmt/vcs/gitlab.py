@@ -13,7 +13,8 @@ class GitLabProvider(GenericVcsProvider):
     _GL_MAINTAINER = 40
 
     supports_fetch_archive = False
-    supports_permission_probe = False
+    supports_permission_probe = True
+    permission_probe_returns_role_dict = True
 
     def fetch_archive(self, owner, repo, branch="", token=""):
         return {"ok": False, "unsupported": True,
@@ -77,6 +78,9 @@ class GitLabProvider(GenericVcsProvider):
             return True
         except Exception:
             return False
+
+    def accept_collaborator_invite(self, bot_token, owner, repo) -> bool:
+        return True
 
     def list_create_spaces(self, api_token: str) -> "list[dict]":
         try:

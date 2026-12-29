@@ -79,9 +79,23 @@
     },
     {
       "domain": "mgmt",
+      "method": "POST",
+      "path": "/internal/client-ip",
+      "operation_id": "mgmt_client_ip",
+      "summary": ""
+    },
+    {
+      "domain": "mgmt",
       "method": "GET",
       "path": "/internal/knowledge/{knowledge_id}",
       "operation_id": "mgmt_knowledge_get",
+      "summary": ""
+    },
+    {
+      "domain": "mgmt",
+      "method": "GET",
+      "path": "/internal/orgs/{org_id}/personal",
+      "operation_id": "mgmt_org_personal",
       "summary": ""
     },
     {
@@ -108,8 +122,29 @@
     {
       "domain": "mgmt",
       "method": "GET",
+      "path": "/internal/repos/{repo_key}/org-id",
+      "operation_id": "mgmt_repo_org_id",
+      "summary": ""
+    },
+    {
+      "domain": "mgmt",
+      "method": "GET",
+      "path": "/internal/repos/{repo_key}/scene-id",
+      "operation_id": "mgmt_repo_scene_id",
+      "summary": ""
+    },
+    {
+      "domain": "mgmt",
+      "method": "GET",
       "path": "/internal/repos/{repo_key}/webhook-config",
       "operation_id": "mgmt_repo_webhook_config",
+      "summary": ""
+    },
+    {
+      "domain": "mgmt",
+      "method": "GET",
+      "path": "/internal/scene-resolve/{scene_id}",
+      "operation_id": "mgmt_scene_resolve",
       "summary": ""
     },
     {
@@ -145,6 +180,13 @@
       "method": "POST",
       "path": "/internal/tokens/verify",
       "operation_id": "mgmt_token_verify",
+      "summary": ""
+    },
+    {
+      "domain": "mgmt",
+      "method": "GET",
+      "path": "/internal/trusted-proxies",
+      "operation_id": "mgmt_trusted_proxies",
       "summary": ""
     },
     {
@@ -367,7 +409,7 @@
   ],
   "counts": {
     "insight": 9,
-    "mgmt": 14,
+    "mgmt": 20,
     "runtime": 29
   }
 }

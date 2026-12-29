@@ -112,7 +112,10 @@ def _seed_market(owner_id=OWNER_ID, repo_key=RK):
 
 def test_scene_update_delete_and_advanced_options_reject_non_member():
     from src.domains.mgmt.routes.scenes import (
-        UpdateSceneRequest, delete_scene, get_advanced_options, save_advanced_options,
+        UpdateSceneRequest,
+        delete_scene,
+        get_advanced_options,
+        save_advanced_options,
         update_scene,
     )
     _seed_repo()
@@ -140,7 +143,9 @@ def test_scene_update_delete_and_advanced_options_reject_non_member():
 
 def test_empty_repo_key_update_and_delete_rejected():
     from src.domains.mgmt.routes.scenes import (
-        UpdateSceneRequest, delete_scene, update_scene,
+        UpdateSceneRequest,
+        delete_scene,
+        update_scene,
     )
     with db_lock:
         c = db.cursor()
@@ -169,8 +174,12 @@ def test_empty_repo_key_update_and_delete_rejected():
 
 def test_non_member_gets_403_before_input_validation():
     from src.domains.mgmt.routes.scenes import (
-        SceneNodeInput, UpdateMarketSceneRequest, UpdateSceneRequest,
-        save_advanced_options, update_market_scene, update_scene,
+        SceneNodeInput,
+        UpdateMarketSceneRequest,
+        UpdateSceneRequest,
+        save_advanced_options,
+        update_market_scene,
+        update_scene,
     )
     _seed_repo()
     _seed_scene()
@@ -196,10 +205,11 @@ def test_non_member_gets_403_before_input_validation():
 
 
 def test_corrupt_secret_value_not_returned_as_ciphertext():
-    from src.domains.mgmt.routes.scenes import (
-        SceneAdvancedOptionsRevealBody, reveal_advanced_options_secret,
-    )
     from src.domains.mgmt.auth.password import hash_password
+    from src.domains.mgmt.routes.scenes import (
+        SceneAdvancedOptionsRevealBody,
+        reveal_advanced_options_secret,
+    )
     _seed_repo()
     corrupt = "enc:not-a-valid-ciphertext"
     _seed_scene(json.dumps({
@@ -239,7 +249,10 @@ def test_corrupt_secret_value_not_returned_as_ciphertext():
 
 def test_member_can_update_scene_and_advanced_options():
     from src.domains.mgmt.routes.scenes import (
-        UpdateSceneRequest, get_advanced_options, save_advanced_options, update_scene,
+        UpdateSceneRequest,
+        get_advanced_options,
+        save_advanced_options,
+        update_scene,
     )
     _seed_repo()
     _seed_scene()
@@ -253,11 +266,13 @@ def test_member_can_update_scene_and_advanced_options():
 
 
 def test_new_secret_values_are_encrypted_at_rest_and_reveal_decrypts():
-    from src.domains.mgmt.routes.scenes import (
-        SceneAdvancedOptionsRevealBody, get_advanced_options,
-        reveal_advanced_options_secret, save_advanced_options,
-    )
     from src.domains.mgmt.auth.password import hash_password
+    from src.domains.mgmt.routes.scenes import (
+        SceneAdvancedOptionsRevealBody,
+        get_advanced_options,
+        reveal_advanced_options_secret,
+        save_advanced_options,
+    )
     _seed_repo()
     _seed_scene()
     uid = f"8148{uuid.uuid4().hex[:8]}"
@@ -299,10 +314,11 @@ def test_new_secret_values_are_encrypted_at_rest_and_reveal_decrypts():
 
 
 def test_legacy_plaintext_secret_still_reveals_and_injects():
-    from src.domains.mgmt.routes.scenes import (
-        SceneAdvancedOptionsRevealBody, reveal_advanced_options_secret,
-    )
     from src.domains.mgmt.auth.password import hash_password
+    from src.domains.mgmt.routes.scenes import (
+        SceneAdvancedOptionsRevealBody,
+        reveal_advanced_options_secret,
+    )
     _seed_repo()
     _seed_scene(json.dumps({
         "work_branch": "main",
@@ -348,7 +364,8 @@ def test_legacy_plaintext_secret_still_reveals_and_injects():
 
 def test_secret_preset_default_value_not_stored_in_plaintext():
     from src.domains.mgmt.routes.scenes import (
-        _merge_preset_custom_fields, save_advanced_options,
+        _merge_preset_custom_fields,
+        save_advanced_options,
     )
     _seed_repo()
     _seed_scene()
@@ -377,7 +394,9 @@ def test_secret_preset_default_value_not_stored_in_plaintext():
 
 def test_market_scene_update_and_delete_require_owner_repo_write_or_admin():
     from src.domains.mgmt.routes.scenes import (
-        UpdateMarketSceneRequest, delete_market_scene, update_market_scene,
+        UpdateMarketSceneRequest,
+        delete_market_scene,
+        update_market_scene,
     )
     _seed_repo()
     mid = _seed_market(owner_id=OWNER_ID, repo_key=RK)
@@ -398,3 +417,38 @@ def test_market_scene_update_and_delete_require_owner_repo_write_or_admin():
     member = _user(OWNER_ID)
     res = delete_market_scene(mid, user=member)
     assert res["message"] == "场景已删除"
+
+
+def test_market_scene_admin_check_uses_shared_platform_admin_account():
+    """CS5-05 反例：仅 role=admin 不再视为平台管理员；admin_accounts.is_super 应被认可。"""
+    from src.domains.mgmt.routes.scenes import (
+        UpdateMarketSceneRequest,
+        update_market_scene,
+    )
+    username = "8148superadmin"
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM admin_accounts WHERE username=?", (username,))
+        c.execute(
+            "INSERT INTO admin_accounts (username, password_hash, is_super) VALUES (?,?,1)",
+            (username, "x"))
+        db.commit()
+    try:
+        _seed_repo()
+        mid = _seed_market(owner_id=OWNER_ID, repo_key=RK)
+
+        role_only = _user(OTHER_ID, role="admin")
+        with pytest.raises(HTTPException) as ei:
+            update_market_scene(mid, UpdateMarketSceneRequest(display_name="role-only"),
+                                user=role_only)
+        assert ei.value.status_code == 403
+
+        acct_admin = {"id": OTHER_ID, "username": username, "auth_type": "jwt"}
+        res = update_market_scene(mid, UpdateMarketSceneRequest(display_name="super-ok"),
+                                  user=acct_admin)
+        assert res["message"] == "场景更新成功"
+    finally:
+        with db_lock:
+            c = db.cursor()
+            c.execute("DELETE FROM admin_accounts WHERE username=?", (username,))
+            db.commit()

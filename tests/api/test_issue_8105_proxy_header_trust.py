@@ -13,7 +13,8 @@ from starlette.datastructures import Headers
 
 from src.api.server_common import attach_health, is_direct_loopback, is_loopback
 from src.domains.authz import routes as authz_routes
-from src.domains.authz.routes import require_service, router as authz_router
+from src.domains.authz.routes import require_service
+from src.domains.authz.routes import router as authz_router
 from src.domains.mgmt.auth.client_ip import get_client_ip
 from src.kernel.auth_sdk import service_token
 from src.kernel.auth_sdk.internal_middleware import InternalAuthMiddleware
@@ -48,7 +49,7 @@ class TestLoopbackTrust:
     def test_direct_loopback_still_trusted(self):
         assert is_loopback(_req("127.0.0.1")) is True
         assert is_loopback(_req("::1")) is True
-        assert is_loopback(_req("10.1.2.3")) is False
+        assert is_loopback(_req("198.51.100.7")) is False
 
     def test_health_realtime_rejects_forged_loopback(self):
         app = FastAPI()
@@ -245,10 +246,10 @@ class TestSingleContainerProxyTrustDefaults:
         assert args[args.index("--forwarded-allow-ips") + 1] == "127.0.0.1"
 
     def test_entrypoint_honors_controlled_env_override(self, tmp_path):
-        proc = self._run_entrypoint(tmp_path, env_overrides={"GRAPE_FORWARDED_ALLOW_IPS": "172.28.250.10"})
+        proc = self._run_entrypoint(tmp_path, env_overrides={"GRAPE_FORWARDED_ALLOW_IPS": "203.0.113.10"})
         assert proc.returncode == 0, proc.stderr
         args = proc.stdout.split()
-        assert args[args.index("--forwarded-allow-ips") + 1] == "172.28.250.10"
+        assert args[args.index("--forwarded-allow-ips") + 1] == "203.0.113.10"
 
     def test_entrypoint_does_not_duplicate_explicit_proxy_source(self, tmp_path):
         proc = self._run_entrypoint(

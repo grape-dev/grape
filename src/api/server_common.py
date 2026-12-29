@@ -405,14 +405,12 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
             "pid": _os2.getpid(),
         }
         try:
-            from src.api import main as _main_mod
-            _bm = getattr(_main_mod, "bot_manager", None)
+            import sys as _sys
+            _main_mod = _sys.modules.get("src.api.main")
+            _bm = getattr(_main_mod, "bot_manager", None) if _main_mod is not None else None
             if not _bm:
-                try:
-                    from src.api import grape_server as _gs_mod
-                    _bm = getattr(_gs_mod, "bot_manager", None)
-                except Exception:
-                    _bm = None
+                _gs_mod = _sys.modules.get("src.api.grape_server")
+                _bm = getattr(_gs_mod, "bot_manager", None) if _gs_mod is not None else None
             if _bm:
                 result["im"] = _bm.health_check()
         except Exception:
