@@ -203,3 +203,32 @@ export function createPermissionHelpers({ t, bindings, orgId, categoryLabel, isP
     memberRepoGrants: (m) => memberRepoGrants(m, bindings.value, personal()),
   }
 }
+
+const SUPPORTED_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DEL']
+
+function lower(method) { return String(method || '').toLowerCase() }
+
+export function createTranslator(G, opts) {
+  const prefixes = opts && opts.accountFirst ? ['app.account.', 'permissions.'] : ['permissions.', 'app.account.']
+  return function t(key, params) {
+    for (let i = 0; i < prefixes.length; i += 1) {
+      const full = prefixes[i] + key
+      const v = G.I18N.t(full, params)
+      if (v && v !== full) return v
+    }
+    return key
+  }
+}
+
+export function langIsEn(G) {
+  return !!(G.I18N && G.I18N.getLang && G.I18N.getLang() === 'en')
+}
+
+export function apiCall(G, method, url, body, onError) {
+  if (SUPPORTED_METHODS.indexOf(method) < 0) return Promise.reject(new Error('unsupported method: ' + method))
+  const run = method === 'GET' ? G.API.get(url)
+    : method === 'DEL' ? G.API.del(url)
+      : G.API[lower(method)](url, body)
+  if (!onError) return run
+  return run.catch(function (e) { onError(e); throw e })
+}

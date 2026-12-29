@@ -259,19 +259,10 @@ import {
   catalogsForDomain,
 } from './permissions/permissionCatalog.js'
 import { useKeyAdmin } from './permissions/useKeyAdmin.js'
-import { createPermissionLabels } from './permissions/helpers.js'
+import { createPermissionLabels, createTranslator, apiCall } from './permissions/helpers.js'
 
 const G = globalThis
-const _ = (key, params) => G.I18N.t('app.account.' + key, params)
-
-function t(key, params) {
-  const full = 'app.account.' + key
-  const v = G.I18N.t(full, params)
-  if (v && v !== full) return v
-  const permissionKey = 'permissions.' + key
-  const p = G.I18N.t(permissionKey, params)
-  return p && p !== permissionKey ? p : key
-}
+const t = createTranslator(G, { accountFirst: true })
 function levelLabel(level) { return catalogLevelLabel(level, t) }
 function levelAllowed(catalog, level) { return catalogLevelAllowed(catalog, level) }
 function capLabel(code) {
@@ -290,13 +281,7 @@ const DAY = 86400000
 const editOrgs = ref([])
 const editCaps = ref([])
 const editOrgId = ref(String(G.window.localStorage.getItem('current_org_id') || ''))
-function editCall(method, url, body) {
-  if (method === 'GET') return G.API.get(url)
-  if (method === 'PUT') return G.API.put(url, body)
-  if (method === 'POST') return G.API.post(url, body)
-  if (method === 'PATCH') return G.API.patch(url, body)
-  if (method === 'DEL') return G.API.del(url)
-}
+function editCall(method, url, body) { return apiCall(G, method, url, body) }
 function editOrgNameOf(id) {
   const org = editOrgs.value.find(function (o) { return String(o.id) === String(id) })
   return (org && (org.name || org.slug)) || String(id || '')
@@ -336,23 +321,26 @@ function toggleEditDetail(row, catalogId) {
   editExpanded[k] = !editExpanded[k]
 }
 function resetEditRowCatalog(row) {
-  const defaults = { member: 'rw', orgAdmin: 'rw', audit: 'ro', codeReview: 'rw', automation: 'rw', repoConfig: 'rw', knowledgeScene: 'rw', danger: 'none' }
   keyCatalogRows(row).forEach(function (item) {
-    const level = defaults[item.catalog.id] || 'none'
     const allowed = item.catalog.read.concat(item.catalog.write).filter(function (code) { return !isKeyCapDisabled(row, code) })
-    row.capabilities = applyCatalogLevel(row.capabilities, item.catalog, level, allowed)
+    row.capabilities = applyCatalogLevel(row.capabilities, item.catalog, item.catalog.defaultLevel || 'none', allowed)
   })
 }
 async function ensureEditMeta() {
   if (editCaps.value.length && editOrgs.value.length) return
-  const res = await Promise.all([
-    G.API.get('/orgs').catch(function () { return { orgs: [] } }),
-    G.API.get('/authz/capabilities').catch(function () { return { items: [] } }),
-  ])
-  const raw = (res[0] && (res[0].orgs || res[0].items)) || res[0] || []
-  editOrgs.value = Array.isArray(raw) ? raw : []
-  editCaps.value = (res[1] && res[1].items) || []
-  if (!editOrgId.value && editOrgs.value.length) editOrgId.value = String(editOrgs.value[0].id)
+  try {
+    const res = await Promise.all([
+      G.API.get('/orgs'),
+      G.API.get('/authz/capabilities'),
+    ])
+    const raw = (res[0] && (res[0].orgs || res[0].items)) || res[0] || []
+    editOrgs.value = Array.isArray(raw) ? raw : []
+    editCaps.value = (res[1] && res[1].items) || []
+    if (!editOrgId.value && editOrgs.value.length) editOrgId.value = String(editOrgs.value[0].id)
+  } catch (e) {
+    if (G.app && typeof G.app.showToast === 'function') G.app.showToast(t('load_failed'))
+    throw e
+  }
 }
 
 function keyStatus(key) {
@@ -471,7 +459,8 @@ async function load() {
 
 async function editKey(key) {
   if (!key || !key.id) return
-  try { await ensureEditMeta() } catch (e) {}
+  const metaReady = await ensureEditMeta().then(function () { return true }).catch(function () { return false })
+  if (!metaReady) return
   originalBodyOverflow = document.body.style.overflow
   document.body.style.overflow = 'hidden'
   openEditKeyState(key.id)
@@ -501,7 +490,8 @@ function revokeKey(key) {
   )
 }
 
-const builder = reactive({ open: false, name: '', validity: '90', orgId: '', repoRef: '', orgs: [], repos: [], loading: false, busy: false, error: '', caps: [], levels: {}, expanded: {} })
+const builder = reactive({ open: false, name: '', validity: '90', orgId: '', repoRef: '', orgs: [], repos: [], loading: false, busy: false, error: '', partial: false, caps: [], levels: {}, expanded: {} })
+const reposByOrg = new Map()
 const secret = reactive({ open: false, plaintext: '', name: '', granted: '' })
 let originalBodyOverflow = ''
 
@@ -566,22 +556,36 @@ function scopeNote() {
 async function loadBuilderScopes() {
   builder.loading = true
   builder.error = ''
+  builder.partial = false
   try {
     const od = await G.API.get('/orgs')
     const orgs = Array.isArray(od) ? od : (od && (od.orgs || od.items)) || []
     const repos = []
+    let failed = 0
     await Promise.all(orgs.map(async function (org) {
+      const orgKey = String(org.id)
       try {
-        const rd = await G.API.get('/authz/repos?org_id=' + encodeURIComponent(org.id))
-        const items = (rd && (rd.items || rd.repos)) || []
+        let items = reposByOrg.get(orgKey)
+        if (!items) {
+          const rd = await G.API.get('/authz/repos?org_id=' + encodeURIComponent(org.id))
+          items = (rd && (rd.items || rd.repos)) || []
+          reposByOrg.set(orgKey, items)
+        }
         items.forEach(function (r) {
           const name = r.name || r.repo_name || r.full_name || ''
-          if (name) repos.push({ orgId: String(org.id), name: name })
+          if (name) repos.push({ orgId: orgKey, name: name })
         })
-      } catch (e) {}
+      } catch (e) {
+        failed += 1
+        console.warn('[api-keys] load repos failed for org', orgKey, e)
+      }
     }))
     builder.orgs = orgs.map(function (o) { return { id: String(o.id), name: o.name || o.slug || String(o.id) } })
     builder.repos = repos
+    if (failed) {
+      builder.partial = true
+      builder.error = t('load_failed')
+    }
   } catch (e) {
     builder.error = (e && e.message) || t('operation_failed')
   } finally { builder.loading = false }
@@ -596,6 +600,7 @@ function openCreate() {
   builder.orgs = []
   builder.repos = []
   builder.error = ''
+  builder.partial = false
   builder.busy = false
   builder.caps = recommendedCaps()
   builder.expanded = {}
@@ -623,6 +628,7 @@ function onRepoChange() {
 }
 
 const builderIssue = computed(function () {
+  if (builder.partial) return true
   if (!builder.name) return true
   if (!applicableCatalogs.value.some(function (c) { return catalogState(builder.caps, c) !== 'none' })) return true
   return false
