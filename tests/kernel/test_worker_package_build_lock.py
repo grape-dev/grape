@@ -51,7 +51,7 @@ def test_same_process_threads_use_distinct_tmp(monkeypatch, tmp_path):
     monkeypatch.setattr(wp, "_find_pythons", lambda: {})
     monkeypatch.setattr(wp, "_ensure_wheels", lambda py_version="": str(cache / "wheels"))
     monkeypatch.setattr(wp, "_ensure_grape_cli_wheel", lambda d: d)
-    monkeypatch.setattr(wp, "package_version", lambda force=False: "h-fixed")
+    monkeypatch.setattr(wp, "package_version", lambda force=False, **kw: "h-fixed")
     monkeypatch.setattr(wp, "_compute_worker_code_version", lambda: "h-fixed")
     monkeypatch.setattr(wp, "_cache_is_current", lambda: False)
     monkeypatch.setattr(wp, "_cache_usable_cheap", lambda *a, **k: False)
@@ -103,7 +103,7 @@ def _isolated_wp(monkeypatch, cache):
     monkeypatch.setattr(wp, "_find_pythons", lambda: {})
     monkeypatch.setattr(wp, "_ensure_wheels", lambda py_version="": str(cache / "wheels"))
     monkeypatch.setattr(wp, "_ensure_grape_cli_wheel", lambda d: d)
-    monkeypatch.setattr(wp, "package_version", lambda force=False: "h-fixed")
+    monkeypatch.setattr(wp, "package_version", lambda force=False, **kw: "h-fixed")
     monkeypatch.setattr(wp, "_compute_worker_code_version", lambda: "h-fixed")
     return wp
 
@@ -144,7 +144,7 @@ def test_cache_usable_cheap_rejects_replaced_pkg_file(monkeypatch, tmp_path):
 
     real_cleanup = wp._cleanup_stale_tmp
 
-    def _cleanup_and_swap():
+    def _cleanup_and_swap(*a, **k):
         real_cleanup()
         tmp_bad = str(tmp_path / "other.tar.gz")
         _bad_pkg(tmp_bad)
@@ -219,3 +219,85 @@ print('archive-ok', flush=True)
         names = set(tar.getnames())
     assert "grape-worker/VERSION" in names, names
     assert "grape-worker/SHA256SUMS" in names, names
+
+
+def test_build_writes_stamp_marker_and_fast_hit_skips_tar_scan(monkeypatch, tmp_path):
+    wp = _isolated_wp(monkeypatch, tmp_path)
+    monkeypatch.setattr(wp, "_cached_code_version", "")
+    monkeypatch.setattr(wp, "_cached_code_version_ts", 0.0)
+    calls: list[str] = []
+    orig_open = wp.tarfile.open
+
+    def _open(name, mode="r", *a, **k):
+        calls.append(mode)
+        return orig_open(name, mode, *a, **k)
+
+    monkeypatch.setattr(wp.tarfile, "open", _open)
+    p1 = wp.build_package()
+    marker = wp._stamp_marker_path()
+    assert os.path.isfile(marker) and os.path.getsize(marker) > 0, "构建后未写缓存戳"
+    mtime1 = os.path.getmtime(p1)
+    n_before = len(calls)
+    p2 = wp.build_package()
+    assert p2 == p1 and os.path.getmtime(p2) == mtime1
+    assert len(calls) == n_before, f"缓存命中路径仍打开 tar: {calls[n_before:]}"
+
+
+def test_concurrent_cache_miss_builds_package_once(monkeypatch, tmp_path):
+    """单飞行为：两个线程同时缓存未命中，只构建一次，双方复用同一结果。"""
+    wp = _isolated_wp(monkeypatch, tmp_path)
+    builds = []
+    lock = threading.Lock()
+    orig_open = wp.tarfile.open
+
+    def _open(name, mode="r", *a, **k):
+        if mode == "w:gz":
+            with lock:
+                builds.append(str(name))
+        return orig_open(name, mode, *a, **k)
+
+    monkeypatch.setattr(wp.tarfile, "open", _open)
+
+    barrier = threading.Barrier(2)
+    results, errors = [], []
+
+    def _run():
+        try:
+            barrier.wait(timeout=10)
+            results.append(wp.build_package())
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+
+    threads = [threading.Thread(target=_run) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    assert not errors, errors
+    assert len(results) == 2 and len(set(results)) == 1, results
+    assert len(builds) == 1, f"缓存未命中并发触发了多次构建: {builds}"
+
+
+def test_variant_marker_does_not_overwrite_default_marker(monkeypatch, tmp_path):
+    """windows 变体只写自己的 marker，不能刷新默认 Linux 缓存戳。"""
+    wp = _isolated_wp(monkeypatch, tmp_path)
+    default_pkg = wp.build_package()
+    default_marker = tmp_path / ".rebuild-stamp"
+    marker_before = default_marker.read_text(encoding="utf-8")
+    mtime_before = os.path.getmtime(default_pkg)
+
+    win_pkg = wp.build_package(platform="windows")
+    assert win_pkg.endswith("grape-worker-windows.tar.gz")
+    assert Path(win_pkg).is_file()
+    assert (tmp_path / ".rebuild-stamp-windows").read_text(encoding="utf-8")
+    assert default_marker.read_text(encoding="utf-8") == marker_before
+    assert os.path.getmtime(default_pkg) == mtime_before
+
+
+def test_marker_and_package_version_use_same_built_code_version(monkeypatch, tmp_path):
+    wp = _isolated_wp(monkeypatch, tmp_path)
+    pkg = wp.build_package()
+    marker = (tmp_path / ".rebuild-stamp").read_text(encoding="utf-8").strip()
+    with tarfile.open(pkg, "r:gz") as tar:
+        version = tar.extractfile("grape-worker/VERSION").read().decode("utf-8").strip()
+    assert marker.endswith(":" + version), (marker, version)
