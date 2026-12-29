@@ -13,3 +13,15 @@ export function reconcileSignupMode(api, applySignupMode, onProviders) {
     })
     .catch(() => {})
 }
+
+export function signupNoticeKeys(mode, enabled = true) {
+  if (!enabled) return { titleKey: '', key: '' }
+  const normalized = normalizeSignupMode(mode)
+  if (normalized === 'closed' || normalized === 'unknown') {
+    return { titleKey: 'app.login.signup_closed_title', key: 'app.login.signup_closed_hint' }
+  }
+  if (normalized === 'whitelist') {
+    return { titleKey: 'app.login.signup_whitelist_title', key: 'app.login.signup_whitelist_hint' }
+  }
+  return { titleKey: '', key: '' }
+}

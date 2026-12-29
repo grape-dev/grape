@@ -179,7 +179,7 @@ const API = G.API
 const logoUrl = '/static/img/grape-logo.jpg?v=1'
 
 const emailConfigured = ref(typeof G.__EMAIL_CONFIGURED__ !== 'undefined' ? !!G.__EMAIL_CONFIGURED__ : false)
-const { signupMode, signupClosed, reconcileSignupMode } = useSignupMode()
+const { signupMode, signupClosed, signupNoticeTitleKey: signupNoticeTitleKeyRaw, signupNoticeKey: signupNoticeKeyRaw, reconcileSignupMode } = useSignupMode()
 const step = ref(emailConfigured.value ? 1 : 0)
 const lang = ref((G.I18N && G.I18N.getLang && G.I18N.getLang()) || 'zh')
 
@@ -190,14 +190,8 @@ function t(key, fallback) {
 }
 
 const stepsVisible = computed(() => emailConfigured.value && step.value !== 3)
-const signupNoticeTitleKey = computed(() => {
-  if (!emailConfigured.value) return ''
-  return signupClosed.value ? 'app.login.signup_closed_title' : signupMode.value === 'whitelist' ? 'app.login.signup_whitelist_title' : ''
-})
-const signupNoticeKey = computed(() => {
-  if (!emailConfigured.value) return ''
-  return signupClosed.value ? 'app.login.signup_closed_hint' : signupMode.value === 'whitelist' ? 'app.login.signup_whitelist_hint' : ''
-})
+const signupNoticeTitleKey = computed(() => (emailConfigured.value ? signupNoticeTitleKeyRaw.value : ''))
+const signupNoticeKey = computed(() => (emailConfigured.value ? signupNoticeKeyRaw.value : ''))
 function stepClass(n) {
   if (step.value > n) return 'step-item done'
   if (step.value === n) return 'step-item active'

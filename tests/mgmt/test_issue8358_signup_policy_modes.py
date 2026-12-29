@@ -303,3 +303,13 @@ def test_oauth_register_maps_structured_decisions(monkeypatch, decision, mode, s
             "query_params": {}, "cookies": {}})(), JSONResponse({}))
     assert ei.value.status_code == status
     assert ei.value.detail["error_code"] == error_code
+
+
+def test_admin_whitelist_response_reports_effective_signup_mode(monkeypatch):
+    from src.domains.mgmt.admin import routes as admin_routes
+
+    monkeypatch.setattr(admin_routes.admin_db, "list_signup_whitelist", lambda: [{"type": "email", "value": "i8358@example.com"}])
+    monkeypatch.setattr(sp, "get_signup_mode", lambda: sp.SIGNUP_MODE_WHITELIST)
+    data = admin_routes.admin_list_whitelist(admin={})
+    assert data["signup_mode"] == sp.SIGNUP_MODE_WHITELIST
+    assert data["whitelist"][0]["value"] == "i8358@example.com"

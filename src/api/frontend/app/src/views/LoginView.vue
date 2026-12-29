@@ -139,13 +139,7 @@ const providers = ref(
     : []
 )
 const emailConfigured = !!G.__EMAIL_CONFIGURED__
-const { signupMode, signupClosed, reconcileSignupMode } = useSignupMode()
-const signupNoticeTitleKey = computed(() =>
-  signupClosed.value ? 'app.login.signup_closed_title' : signupMode.value === 'whitelist' ? 'app.login.signup_whitelist_title' : ''
-)
-const signupNoticeKey = computed(() =>
-  signupClosed.value ? 'app.login.signup_closed_hint' : signupMode.value === 'whitelist' ? 'app.login.signup_whitelist_hint' : ''
-)
+const { signupMode, signupClosed, signupNoticeTitleKey, signupNoticeKey, reconcileSignupMode } = useSignupMode()
 
 const NAME_MAP = { hwcloud: '华为云', huawei: '华为云', gitcode: 'GitCode', gitee: 'Gitee', github: 'GitHub', gitlab: 'GitLab' }
 
