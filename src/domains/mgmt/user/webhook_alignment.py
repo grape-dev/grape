@@ -8,6 +8,27 @@ from datetime import datetime, timedelta, timezone
 
 from src.kernel.config import log
 
+from src.domains.mgmt.user.hosting_alignment import (
+    ALIGN_COOLDOWN_TTL_SECONDS,
+    ALIGN_LEASE_TTL_SECONDS,
+    _acquire_align_lease,
+    _align_cooldown_ttl,
+    _align_lease_ttl,
+    _cooldown_active,
+    _org_member_ok,
+    _org_membership_lookup_failed,
+    _owner_facts_from_maps,
+    _owner_mode_rows,
+    _paged_scan,
+    _release_align_lease,
+    _renew_align_lease,
+    _row_owner_facts,
+    _set_align_cooldown,
+    _structured_upstream_status,
+    webhook_align_cooldown_key,
+    webhook_align_lease_key,
+)
+
 COOLDOWN_SEC = 3600
 
 PENDING_STATUS = "webhook_pending"
@@ -73,7 +94,6 @@ SIGNATURE_REASONS = ("mismatch", "signature_mismatch", "token_mismatch")
 _PING_ATTEMPTS = 3
 _DELIVERY_PAGE_SIZE = 5
 _PING_POLL_INTERVAL_SEC = 1.0
-_PAGED_SCAN_SIZE = 200
 from src.domains.mgmt.user.repo_manager import ERR_TEXT_MAX as _ERR_TEXT_MAX
 
 RECONCILE_WINDOW_SEC = 900
@@ -207,7 +227,7 @@ def _apply_reconcile_missing(rk: str, owner: str, repo: str, provider: str,
     upsert_host_status(
         rk, "webhook_missing", "webhook_reconcile_missing",
         "上游确认无匹配 webhook，已清除本地 hook id（webhook_secret 保留为可恢复副本）"
-        f"{_reconcile_reason(reason)}")
+        f"{_reconcile_reason(reason)}", touch=False)
     _audit_webhook_event("webhook.failure_reconcile", {
         "repo_key": rk, "provider": provider, "action": "missing",
     })
@@ -234,16 +254,18 @@ def _apply_reconcile_hit(rk: str, owner: str, repo: str, provider: str, hook_id:
         add_managed_repo, managed_repo_exists, upsert_host_status,
     )
 
+    from src.domains.mgmt.user.db import update_host_diagnostics
     _registered = managed_repo_exists(rk)
     if _registered:
         add_managed_repo(rk, owner, repo, webhook_id=hook_id,
                          webhook_secret=secret_restored,
                          dev_scene=None, bot_username=None)
-    upsert_host_status(
-        rk, PENDING_STATUS, "webhook_reconcile",
-        f"上游 webhook 仍存在（id={hook_id}），已复用本地记录"
-        f"{'，已从上游回读验签密钥' if secret_restored else ''}"
-        f"{_reconcile_reason(reason)}")
+    if _registered:
+        update_host_diagnostics(
+            rk, "webhook_reconcile",
+            f"上游 webhook 仍存在（id={hook_id}），已复用本地记录"
+            f"{'，已从上游回读验签密钥' if secret_restored else ''}"
+            f"{_reconcile_reason(reason)}")
     _audit_webhook_event("webhook.failure_reconcile", {
         "repo_key": rk, "provider": provider, "action": "reused",
         "webhook_id": hook_id, "secret_restored": bool(secret_restored),
@@ -506,74 +528,6 @@ def candidates_with_caller_token(repo_key: str, token: str) -> list[tuple[str, s
     return out
 
 
-def _paged_scan(sql: str, params: tuple = (), page_size: int = _PAGED_SCAN_SIZE) -> list[tuple]:
-    from src.domains.mgmt.user.db import db, db_lock
-
-    out: list[tuple] = []
-    last_key = ""
-    while True:
-        _sql = sql + (" AND repo_key > ?" if last_key else "") + " ORDER BY repo_key LIMIT ?"
-        _args = tuple(params) + ((last_key, page_size) if last_key else (page_size,))
-        with db_lock:
-            c = db.cursor()
-            c.execute(_sql, _args)
-            page: list[tuple] = []
-            while True:
-                row = c.fetchone()
-                if not row:
-                    break
-                page.append(tuple(row))
-        if not page:
-            break
-        out.extend(page)
-        last_key = str(page[-1][0] or "")
-        if len(page) < page_size or not last_key:
-            break
-    return out
-
-
-def _owner_mode_rows(providers: set[str] | None = None) -> list[dict]:
-    from src.domains.mgmt.user.repo_manager import (
-        get_hosting_provider_config,
-        owner_webhook_mode,
-        resolve_use_path_b,
-    )
-    from src.domains.mgmt.user.host_status import TERMINAL
-    from src.kernel.repo_key import parse_repo_key
-
-    _terminal_ph = ",".join("?" for _ in TERMINAL)
-    raw = _paged_scan(
-        "SELECT repo_key, webhook_id, host_status FROM managed_repos "
-        "WHERE (COALESCE(webhook_id, 0) > 0 OR COALESCE(host_status, '') = ?) "
-        "AND COALESCE(host_status, '') NOT IN (" + _terminal_ph + ") "
-        "AND COALESCE(webhook_secret, '') = ''",
-        (PENDING_STATUS, *TERMINAL))
-    _pending_rows: list[dict] = []
-    rows: list[dict] = []
-    for repo_key, hook_id, host_status in raw:
-        try:
-            provider, owner, repo = parse_repo_key(repo_key)
-        except Exception as e:
-            log.warning(f"webhook alignment: parse repo_key failed ({repo_key}): {e}")
-            continue
-        if providers and provider not in providers:
-            continue
-        try:
-            cfg = get_hosting_provider_config(provider)
-        except Exception as e:
-            log.warning(f"webhook alignment: provider config failed ({provider}): {e}")
-            continue
-        if not owner_webhook_mode(cfg, resolve_use_path_b(cfg, cfg.get("bot_token") or "")):
-            continue
-        _row = {"repo_key": repo_key, "provider": provider, "owner": owner,
-                "repo": repo, "hook_id": int(hook_id or 0), "cfg": cfg}
-        if host_status == PENDING_STATUS:
-            _pending_rows.append(_row)
-        else:
-            rows.append(_row)
-    return rows + _pending_rows
-
-
 def clear_path_a_stale_secrets(*, providers: set[str] | None = None, apply: bool = True,
                                rows_provider=None, legacy_clear: bool = False) -> dict:
     if not legacy_clear:
@@ -673,7 +627,7 @@ def _align_one(row: dict, authority: str, resolver) -> dict:
         _candidates = _candidate_tokens(resolver, repo_key)
         if _github_without_admin(repo_key, cfg, _candidates):
             set_host_status(repo_key, ADMIN_REQUIRED_STATUS, ADMIN_REQUIRED_STEP,
-                            "repository admin authorization required")
+                            "repository admin authorization required", touch=False)
             log.info(f"webhook alignment: {repo_key} admin authorization required")
             return {"repo_key": repo_key, "action": ADMIN_REQUIRED_STATUS,
                     "provider": row["provider"], "old_hook_id": _hook_id}
@@ -693,7 +647,8 @@ def _align_one(row: dict, authority: str, resolver) -> dict:
                          webhook_secret=secret, webhook_url=_url,
                          dev_scene=None, bot_username=None)
         clear_managed_repo_webhook_token(repo_key, row["provider"])
-        set_host_status(repo_key, "")
+        from src.domains.mgmt.user.db import clear_host_status_no_touch
+        clear_host_status_no_touch(repo_key)
         log.info(f"webhook alignment: aligned {repo_key} hook={new_id}")
         return {"repo_key": repo_key, "action": "aligned", "provider": row["provider"],
                 "hook_id": new_id, "old_hook_id": _hook_id, "token_source": _src_used}
@@ -701,28 +656,37 @@ def _align_one(row: dict, authority: str, resolver) -> dict:
         _terminal = {}
         try:
             from src.domains.mgmt.user.upstream_error import (
-                classify_repo_failure, upstream_status_code,
+                classify_repo_failure, RESULT_HOST_STATUS,
             )
-            _code = upstream_status_code(e)
-            if _code == 404:
+            _code = _structured_upstream_status(e)
+            if _code in (401, 403, 404):
                 _terminal = classify_repo_failure(_code, str(e))
+                if not _terminal:
+                    _res = {401: "credential_rejected", 403: "no_admin",
+                            404: "repo_deleted"}[_code]
+                    _terminal = {"result": _res, "message": str(e)[:_ERR_TEXT_MAX],
+                                 "host_status": RESULT_HOST_STATUS[_res],
+                                 "upstream_status": _code}
         except Exception:
             _terminal = {}
         if _terminal:
             log.warning(f"webhook alignment: {repo_key} terminal "
                         f"result={_terminal['result']} ({_terminal['message']})")
         else:
-            log.warning(f"webhook alignment: {repo_key} pending ({e})")
+            log.warning(f"webhook alignment: {repo_key} transient failure ({e})")
         try:
             if _terminal:
                 set_host_status(repo_key, _terminal["host_status"],
                                 "webhook_" + _terminal["result"],
-                                _terminal["message"])
+                                _terminal["message"], touch=False)
             else:
-                set_host_status(repo_key, PENDING_STATUS, PENDING_STEP,
-                                str(e)[:_ERR_TEXT_MAX])
+                from src.domains.mgmt.user.db import update_host_diagnostics
+                update_host_diagnostics(repo_key, PENDING_STEP,
+                                        str(e)[:_ERR_TEXT_MAX])
         except Exception as _se:
-            log.warning(f"webhook alignment: mark pending failed ({repo_key}): {_se}")
+            log.warning(f"webhook alignment: mark failure failed ({repo_key}): {_se}")
+        if not _terminal:
+            _set_align_cooldown(repo_key)
         if not _terminal:
             _reconcile_action = _reconcile_after_failed_build(
                 repo_key, _candidates, _url, e)
@@ -742,10 +706,26 @@ def align_webhook_secrets(*, providers: set[str] | None = None, apply: bool = Tr
     from src.domains.mgmt.user.db import get_webhook_url
 
     rows = rows_provider() if rows_provider else _owner_mode_rows(providers)
+    _cooldown_cache: dict[str, bool] = {}
     if limit is not None and limit > 0:
-        rows = rows[:limit]
+        _eligible = []
+        for _row in rows:
+            _rk0 = str((_row or {}).get("repo_key") or "")
+            if _row.get("skipped_reason") == "cross_org":
+                _eligible.append(_row)
+                continue
+            if _rk0:
+                _cooled = _cooldown_active(_rk0)
+                _cooldown_cache[_rk0] = _cooled
+                if _cooled:
+                    continue
+            _eligible.append(_row)
+            if len(_eligible) >= limit:
+                break
+        rows = _eligible[:limit]
     summary = {"total": len(rows), "aligned": 0, "pending": 0, "skipped": 0,
-               "admin_required": 0, "terminal": 0, "items": []}
+               "admin_required": 0, "terminal": 0, "cooldown": 0,
+               "lease_busy": 0, "items": []}
     if not rows:
         return summary
 
@@ -763,10 +743,58 @@ def align_webhook_secrets(*, providers: set[str] | None = None, apply: bool = Tr
             summary["skipped"] += 1
             continue
         seen.add(repo_key)
+        _has_owner_fields = ("host_user_id" in row or "org_id" in row
+                             or "effective_host_user_id" in row)
+        _pre_facts = row.get("_owner_facts")
+        _row_facts = (dict(_pre_facts) if isinstance(_pre_facts, dict)
+                      else (_row_owner_facts(row) if _has_owner_fields else {
+                          "owner_known": True, "cross_org": False,
+                          "lookup_failed": False}))
+        _prov_row = str(row.get("provider") or "")
+        if not _prov_row and ":" in str(repo_key):
+            _prov_row = str(repo_key).split(":", 1)[0]
+        if _row_facts.get("lookup_failed"):
+            summary["skipped"] += 1
+            summary["items"].append({"repo_key": repo_key, "action": "skipped",
+                                     "skipped_reason": "ownership_unknown"})
+            _record_outcome(_prov_row, "skipped_ownership_unknown")
+            continue
+        if row.get("skipped_reason") == "cross_org" or _row_facts["cross_org"]:
+            summary["skipped"] += 1
+            summary["items"].append({"repo_key": repo_key, "action": "skipped",
+                                     "skipped_reason": "cross_org"})
+            _record_outcome(_prov_row, "skipped_cross_org")
+            continue
+        if not _row_facts["owner_known"] and not row.get("allow_unowned"):
+            summary["skipped"] += 1
+            summary["items"].append({"repo_key": repo_key, "action": "skipped",
+                                     "skipped_reason": "unowned"})
+            _record_outcome(_prov_row, "skipped_unowned")
+            continue
         if not apply:
             summary["items"].append({"repo_key": repo_key, "action": "pending-align"})
             continue
-        outcome = _align_one(row, _authority, resolver)
+        if _has_owner_fields and (_cooldown_cache[repo_key]
+                                  if repo_key in _cooldown_cache
+                                  else _cooldown_active(repo_key)):
+            summary["cooldown"] += 1
+            summary["skipped"] += 1
+            summary["items"].append({"repo_key": repo_key, "action": "skipped",
+                                     "skipped_reason": "cooldown"})
+            _record_outcome(_prov_row, "skipped_cooldown")
+            continue
+        if not _acquire_align_lease(repo_key):
+            summary["lease_busy"] += 1
+            summary["skipped"] += 1
+            summary["items"].append({"repo_key": repo_key, "action": "skipped",
+                                     "skipped_reason": "lease_busy"})
+            _record_outcome(_prov_row, "skipped_lease_busy")
+            continue
+        try:
+            outcome = _align_one(row, _authority, resolver)
+            _renew_align_lease(repo_key)
+        finally:
+            _release_align_lease(repo_key)
         if outcome["action"] in _TERMINAL_ALIGN_ACTIONS:
             if outcome["action"] == ADMIN_REQUIRED_STATUS:
                 summary["admin_required"] += 1
@@ -928,7 +956,7 @@ def rebuild_managed_webhook(repo_key: str, *, token_resolver=None,
     _candidates = _candidate_tokens(_resolver, repo_key)
     if _github_without_admin(repo_key, cfg, _candidates):
         set_host_status(repo_key, ADMIN_REQUIRED_STATUS, ADMIN_REQUIRED_STEP,
-                        "repository admin authorization required")
+                        "repository admin authorization required", touch=False)
         _record_outcome(provider, ADMIN_REQUIRED_STATUS)
         _audit_webhook_event("webhook.rebuild", {
             "repo_key": repo_key, "provider": provider,

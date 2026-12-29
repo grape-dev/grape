@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from src.domains.mgmt.user import hosting_alignment as HA
+
+from src.domains.mgmt.user import hosting_repair as HR
+
 import inspect
 
 import pytest
@@ -317,7 +321,9 @@ def _patch_alignment_io(monkeypatch, *, token="tok", setup_fail=()):
     def _setup(tok, owner, repo, url, **kw):
         calls["setup"].append((owner, repo, kw))
         if repo in setup_fail:
-            raise RuntimeError("403 no admin")
+            err = RuntimeError("403 no admin")
+            err.status_code = 403
+            raise err
         return 900
 
     cfg = {"remove_webhook": _remove, "setup_webhook": _setup,
@@ -325,7 +331,7 @@ def _patch_alignment_io(monkeypatch, *, token="tok", setup_fail=()):
     monkeypatch.setattr(mgmt_db, "add_managed_repo",
                         lambda *a, **kw: added.append((a, kw)))
     monkeypatch.setattr(mgmt_db, "set_host_status",
-                        lambda repo_key, st="", step="", err="": status.append(
+                        lambda repo_key, st="", step="", err="", **kw: status.append(
                             (repo_key, st, step)))
     monkeypatch.setattr(mgmt_db, "clear_managed_repo_webhook_token",
                         lambda repo_key, provider="": cleared.append(repo_key))
@@ -350,11 +356,12 @@ def test_align_backfills_secret_and_isolates_failures(monkeypatch):
                                           token_resolver=lambda rk: token)
     assert summary["total"] == 2
     assert summary["aligned"] == 1
-    assert summary["pending"] == 1, "单仓失败必须隔离，不阻塞其余仓"
+    assert summary["admin_required"] == 1, "403 落终态，不阻塞其余仓"
+    assert summary["pending"] == 0
     assert ("o", "good", 55) in calls["remove"]
     assert added and added[0][1]["webhook_secret"]
     assert "github:o/good" in cleared
-    assert ("github:o/bad", align.PENDING_STATUS, align.PENDING_STEP) in status
+    assert not any(s[0] == "github:o/bad" and s[1] == align.PENDING_STATUS for s in status)
     assert all(a[0][0] != "gitcode:x" for a in added)
     assert _state == [], "无法确认上游状态时不得清空库内 hook 记录"
 
@@ -363,14 +370,17 @@ def test_align_keeps_state_when_remove_itself_fails(monkeypatch):
     cfg, added, status, cleared, calls, token, _state = _patch_alignment_io(monkeypatch)
 
     def _remove_fail(tok, owner, repo, hook_id):
-        raise RuntimeError("403 no admin")
+        err = RuntimeError("403 no admin")
+        err.status_code = 403
+        raise err
 
     cfg["remove_webhook"] = _remove_fail
     rows = [{"repo_key": "github:o/r", "provider": "github", "owner": "o",
              "repo": "r", "hook_id": 1, "cfg": cfg}]
     summary = align.align_webhook_secrets(rows_provider=lambda: rows,
                                           token_resolver=lambda rk: token)
-    assert summary["pending"] == 1
+    assert summary["admin_required"] == 1
+    assert summary["pending"] == 0
     assert _state == [], "删旧失败时不能把库内 hook 状态清掉"
 
 
@@ -509,8 +519,17 @@ def _repair_cfg(*, dialect="gitee_v5", bot_token="bot-token", find_id=61,
                 created_id=701, removed=None):
     removed = removed if removed is not None else []
 
+    hook = {"id": find_id}
+
     def _remove(tok, owner, repo, hook_id):
         removed.append(hook_id)
+
+    def _find(tok, o, r, u):
+        return hook["id"]
+
+    def _setup(tok, o, r, u, **kw):
+        hook["id"] = created_id
+        return created_id
 
     return {
         "webhook_dialect": dialect,
@@ -518,8 +537,8 @@ def _repair_cfg(*, dialect="gitee_v5", bot_token="bot-token", find_id=61,
         "bot_username": "grape-bot",
         "db_token_field": "gitcode_webhook_token",
         "db_bot_token_field": "bot_gitcode_token",
-        "find_webhook": lambda tok, o, r, u: find_id,
-        "setup_webhook": lambda tok, o, r, u, **kw: created_id,
+        "find_webhook": _find,
+        "setup_webhook": _setup,
         "setup_webhook_kwargs": lambda secret, tok, owner: {
             "webhook_password": secret or tok},
         "remove_webhook": _remove,
@@ -533,6 +552,8 @@ def _patch_repair_host(monkeypatch, *, cfg, stored_secret, clear_ok=True):
     import src.domains.mgmt.user.repo_manager as rm2
 
     added, cleared = [], []
+    if cfg.get("webhook_dialect") == "github_web":
+        cfg.setdefault("webhook_ping_selfheal", True)
     monkeypatch.setattr(repos_mod, "get_user_token_for", lambda *a, **kw: "owner-token")
     monkeypatch.setattr(repos_mod, "resolve_use_path_b",
                         lambda c, tok: "github_web" == c.get("webhook_dialect"))
@@ -552,9 +573,20 @@ def _patch_repair_host(monkeypatch, *, cfg, stored_secret, clear_ok=True):
                         lambda rk, **kw: cleared.append(rk) or clear_ok)
     monkeypatch.setattr(mgmt_db, "get_webhook_secret", lambda rk: stored_secret)
     monkeypatch.setattr(deps, "check_repo_access", lambda u, rk: None)
+    monkeypatch.setattr(deps, "check_repo_write_access", lambda *a, **k: None)
     monkeypatch.setattr(rm2, "get_hosting_provider_config", lambda p: cfg)
     monkeypatch.setattr(rm2, "bot_is_maintainer", lambda *a: True)
+    monkeypatch.setattr(rm2, "ensure_bot_maintainer",
+                        lambda *a, **kw: {"ok": True, "access_level": 40})
+    monkeypatch.setattr(mgmt_db, "update_managed_repo_bot_username",
+                        lambda *a, **kw: True)
+    monkeypatch.setattr(mgmt_db, "set_repo_bot_credential_encrypted",
+                        lambda *a, **kw: True)
     monkeypatch.setattr(repos_mod, "_claim_allowed", lambda user, repo_key: True)
+    monkeypatch.setattr(HR, "can_repair_hosting", lambda *a, **k: {
+        "allowed": True, "allowed_actions": ["repair", "rehost"],
+        "reason_code": "HOST_SELF", "retryable": False,
+        "required_action": ""})
     return added, cleared
 
 
@@ -812,26 +844,31 @@ def test_repair_host_ping_unavailable_keeps_hook(monkeypatch):
 
     monkeypatch.setattr(align_mod, "probe_github_webhook_ping",
                         lambda *a, **kw: align_mod.PING_UNAVAILABLE)
-    out = repos_mod.repair_host(owner="o", repo="r", provider="github",
-                                user={"id": "u1", "username": "alice"})
-    assert out["status"] == "ok", out
+    import pytest
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException) as _ei:
+        repos_mod.repair_host(owner="o", repo="r", provider="github",
+                              user={"id": "u1", "username": "alice"})
+    assert _ei.value.status_code == 502
     assert removed == [], "不可用不得删健康 hook"
 
 
-def test_owner_rows_include_pending_without_hook_id(monkeypatch):
+def test_owner_rows_exclude_unowned_pending_and_include_owned(monkeypatch):
     seen_sql = []
 
     def _fake_scan(sql, params=(), page_size=200):
         seen_sql.append(sql)
-        return [("github:o/r", 0, "webhook_pending")]
+        return [("github:o/unowned", 0, "webhook_pending", "", ""),
+                ("github:o/owned", 0, "webhook_pending", "u1", "")]
 
     import src.domains.mgmt.user.repo_manager as rm_mod
-    monkeypatch.setattr(align, "_paged_scan", _fake_scan)
+    monkeypatch.setattr(HA, "_paged_scan", _fake_scan)
     monkeypatch.setattr(rm_mod, "get_hosting_provider_config",
                         lambda p: {"webhook_dialect": "github_web", "bot_token": "g"})
     rows = align._owner_mode_rows()
-    assert "host_status" in seen_sql[0], "筛选必须包含 pending 行"
-    assert rows and int(rows[0]["hook_id"]) == 0
+    assert "host_status" in seen_sql[0]
+    assert [r["repo_key"] for r in rows] == ["github:o/owned"]
+    assert int(rows[0]["hook_id"]) == 0
 
 
 def test_rc_webhook_candidate_is_decrypted(monkeypatch):
@@ -1214,6 +1251,9 @@ def test_github_http_call_emits_client_span(monkeypatch):
         def __exit__(self, *a):
             return False
 
+    import src.kernel.upstream_http as _uh
+    monkeypatch.setattr(_uh, "open_with_policy",
+                        lambda req, timeout=None, **kw: _Resp())
     monkeypatch.setattr(_ur, "urlopen", lambda req, timeout=None: _Resp())
     monkeypatch.setattr(rm, "upstream_timeout_seconds", lambda: 1.0)
     data, _headers = rm._github_req_with_headers(

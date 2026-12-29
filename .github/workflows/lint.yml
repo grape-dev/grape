@@ -2160,6 +2160,19 @@ jobs:
       - name: "Hermes session task env refresh regression (issue #8048)"
         run: |
           python -m pytest -q tests/runtime/test_issue_8048_hermes_session_task_env_refresh.py
+      - name: "Hosting repair permission/audit regression (issue #8322)"
+        # Explicit per-file workflow: register new and modified tests so CI does
+        # not silently skip this issue's hosting repair and serialized audit suite.
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_8322_hosting_repair.py \
+                            tests/mgmt/test_issue_8322_audit_concurrency.py \
+                            tests/mgmt/test_issue_8322_review_finds.py \
+                            tests/mgmt/test_issue_7632_takeover_by_vcs_role.py \
+                            tests/mgmt/test_issue_7632_host_error_status.py \
+                            tests/mgmt/test_issue_7632_claim_gate.py \
+                            tests/mgmt/test_issue_7632_host_failure_preserve.py \
+                            tests/mgmt/test_issue_7632_hosting_guard.py \
+                            tests/mgmt/test_3580_gitlab_host_precheck.py
       - name: "A2A baseline payload restore regression (issue #8345)"
         # PR #5177 QA CS8-02: new suite must be registered here or CI stays green
         # if _persist_event_a2a_baseline_payload (or either call site) is dropped again.

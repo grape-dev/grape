@@ -1,3 +1,5 @@
+
+from src.domains.mgmt.user import hosting_repair as HR
 import uuid
 
 import pytest
@@ -142,10 +144,11 @@ class TestRepairHostUnbindResidue:
         repo_key = f"gitcode:{owner}/{repo_name}"
         add_managed_repo(repo_key, owner, repo_name, webhook_id=321)
         calls = {"find": 0, "remove": 0, "setup": 0}
+        state = {"created": False}
 
         def _find(token, o, r, url):
             calls["find"] += 1
-            return 321
+            return 654 if state["created"] else 321
 
         def _remove(token, o, r, hid):
             calls["remove"] += 1
@@ -154,11 +157,17 @@ class TestRepairHostUnbindResidue:
 
         def _setup(token, o, r, url, **kwargs):
             calls["setup"] += 1
+            state["created"] = True
             return 654
 
         monkeypatch.setattr(repos_mod, "get_user_token_for", lambda *a, **k: "owner-token")
         monkeypatch.setattr(repos_mod, "_claim_allowed", lambda *a, **k: True)
+        monkeypatch.setattr(HR, "can_repair_hosting", lambda *a, **k: {
+            "allowed": True, "allowed_actions": ["repair"],
+            "reason_code": "HOST_SELF", "retryable": False,
+            "required_action": ""})
         monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
+        monkeypatch.setattr("src.api.deps.check_repo_write_access", lambda *a, **k: None)
         monkeypatch.setattr("src.domains.mgmt.user.db.get_webhook_url",
                             lambda: "https://grape.example.com/webhook/gitcode")
         monkeypatch.setattr("src.domains.mgmt.user.db.get_webhook_secret", lambda rk: "")
@@ -178,7 +187,7 @@ class TestRepairHostUnbindResidue:
                                            {"id": 999, "username": "repair-user"})
             assert result["status"] == "ok"
             assert result["webhook_id"] == 654
-            assert calls == {"find": 1, "remove": 1, "setup": 1}
+            assert calls == {"find": 2, "remove": 1, "setup": 1}
             assert managed_repo_exists(repo_key) is True
         finally:
             _cleanup(repo_key)
