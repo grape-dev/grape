@@ -25,6 +25,7 @@ from pydantic import BaseModel
 
 from src.kernel.host_identity import engine_host
 from src.domains.mgmt.user import db as user_db
+from src.domains.mgmt.ownership import user_owns_identity
 
 from src.api.deps import (get_user_or_none, require_admin as _deps_require_admin,
                           require_no_session_token, require_org_member,
@@ -2233,6 +2234,58 @@ def _normalize_desired_plugin_names(names) -> list[str]:
     return norm
 
 
+def _caller_owns_runtime(user: dict, rt: dict) -> bool:
+    uname = str(user.get("username") or "").strip()
+    uid = str(user.get("id") or "").strip()
+    owner = str(rt.get("owner") or "").strip()
+    if owner:
+        return user_owns_identity(uname, "", owner_name=owner)
+    local_owner = str(rt.get("owner_id") or "").strip()
+    if not local_owner:
+        return False
+    return user_owns_identity(uname, uid, owner_name=local_owner, owner_id=local_owner)
+
+
+def _runtime_repo_key_for_authz(rt: dict) -> str:
+    bare = str(rt.get("repo_key") or "").strip()
+    try:
+        cid = int(rt.get("credential_id") or 0)
+    except (TypeError, ValueError):
+        cid = 0
+    keys = []
+    if cid > 0:
+        try:
+            keys = _rt.credential_repo_keys(cid) or []
+        except Exception as _e:
+            log.warning(f"desired-plugins repo key lookup failed runtime={rt.get('id')}: {_e}")
+    for key in keys:
+        if bare and from_repo_key(key).strip().lower() == bare.lower():
+            return key
+    if keys and not bare:
+        return keys[0]
+    return bare
+
+
+def _check_runtime_desired_plugins_write(user: dict, rt: dict) -> None:
+    scope = str(rt.get("scope") or "global").strip().lower() or "global"
+    if scope == "global":
+        if _is_platform_admin(user):
+            return
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "message": "仅平台管理员可修改全局引擎的期望插件"})
+    if scope == "user":
+        if _caller_owns_runtime(user, rt):
+            return
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "message": "仅引擎所有者本人可修改期望插件"})
+    if scope == "repo":
+        from src.api.deps import check_repo_write_access as _check_repo_write
+        _check_repo_write(user, _runtime_repo_key_for_authz(rt), "repo.settings.write")
+        return
+    raise HTTPException(status_code=403, detail={
+        "code": 403, "message": "该引擎不支持修改期望插件"})
+
+
 @router.put("/agent-runtimes/{rid}/desired-plugins",
             operation_id="settings_agent_runtime_desired_plugins_put",
             summary="Overwrite agent runtime desired plugins",
@@ -2248,8 +2301,14 @@ def put_agent_runtime_desired_plugins(rid: int, body: AgentRuntimeDesiredPlugins
     names = _normalize_desired_plugin_names(body.plugins)
     result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo,
                                 include_archived=1)
-    if not any(rt.get("id") == rid for rt in result.get("runtimes", [])):
+    rt = None
+    for item in result.get("runtimes", []):
+        if item.get("id") == rid:
+            rt = item
+            break
+    if rt is None:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "引擎不存在或不可见"})
+    _check_runtime_desired_plugins_write(user, rt)
     try:
         _rt.set_desired_plugins(int(rid), names)
     except Exception as _we:
@@ -2717,9 +2776,23 @@ def create_runtime_credential(body: RuntimeCredBody,
         resp["warnings"] = _sb_warnings
     return resp
 
+def _require_credential_owner_or_admin(
+        cid: str, user: dict = Depends(require_no_session_token)) -> dict:
+    st = _rt.read_one_any("runtime_credential_owner_status", (cid,))
+    if not st:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "凭据不存在"})
+    owner = str(st[0] or "").strip()
+    uname = str(user.get("username") or "").strip()
+    if _is_platform_admin(user):
+        return user
+    if owner and uname and owner.lower() == uname.lower():
+        return user
+    raise HTTPException(status_code=403, detail={"code": 403, "message": "仅凭据 owner 或平台管理员可修改凭据"})
+
+
 @router.put("/runtime-credentials/{cid}", operation_id="settings_runtime_credential_rename", summary="Rename runtime credential", description="Renames a credential (worker name); globally unique, duplicates rejected. owner/scope unchanged.")
 @audited
-def rename_runtime_credential(cid: str, body: RuntimeCredBody, user: dict = Depends(require_no_session_token)):
+def rename_runtime_credential(cid: str, body: RuntimeCredBody, user: dict = Depends(_require_credential_owner_or_admin)):
     from src.kernel.session_manager import db, db_lock
     name = (body.name or "").strip()
     if not name:
@@ -3272,9 +3345,9 @@ def _audit_engine_tag_change(action: str, rid: int, tag: str, user: dict,
 
 
 @router.get("/agent-runtimes/{rid}/tags", operation_id="settings_engine_tags", summary="List engine tags", description="Lists an engine's tags.")
-def get_engine_tags(rid: int, user: dict = Depends(require_org_member_or_platform_admin)):
-    if _visible_runtime(rid, user) is None:
-        raise HTTPException(status_code=404, detail={"code": 404, "message": "引擎不存在或不可见"})
+def get_engine_tags(rid: int, user: dict = Depends(require_no_session_token)):
+    from src.api.deps import assert_runtime_visible
+    assert_runtime_visible(rid, user)
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         c = db.cursor()

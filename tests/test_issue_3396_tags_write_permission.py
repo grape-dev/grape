@@ -150,15 +150,14 @@ class TestPutTagsPermissionMatrix:
         r = _put_tags(_client_as(_owner_user()), 999999999)
         assert r.status_code == 404, r.text
 
-    def test_role_tags_read_stays_public(self):
+    def test_role_tags_read_requires_runtime_visibility(self):
         from src.api.deps import get_current_user_or_api_key
         rid = _mk_engine(owner_name="owner_alice", credential=True, cap="chat")
         app.dependency_overrides[get_current_user_or_api_key] = lambda: {"id": 4002, "username": "mallory"}
         try:
             client = TestClient(app)
             r = client.get(f"/api/runtime/runtimes/{rid}/role-tags")
-            assert r.status_code == 200, r.text
-            assert "chat" in (r.json().get("tags") or [])
+            assert r.status_code == 403, r.text
         finally:
             app.dependency_overrides.pop(get_current_user_or_api_key, None)
 

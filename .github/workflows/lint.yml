@@ -89,6 +89,13 @@ jobs:
             tests/runtime/test_issue_8280_branch_guard_pr_query_resilience.py \
             tests/runtime/test_issue_8330_engine_crash_diagnostics.py \
             tests/runtime/test_issue_5206_guard_rollup_r1_fixes.py
+      - name: "Issue #8113 workspace submodule .gitmodules guard (pytest)"
+        run: |
+          python -m pytest -q tests/runtime/test_issue_8113_submodule_gitmodules_guard.py
+      - name: "Security rollup regression suites (issues #8095 #8111)"
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_8111_idor_authz.py \
+            tests/runtime/test_issue_8095_sandbox_isolation.py
       - name: Organization frontend source-level regression (tests/js)
         # PR #2337 QA I-1：组织下派/分支选择等源级断言此前只在本地跑，CI 无入口。
         # 仅登记本 PR 相关套件，避免把既有基线红的全量 tests/js 拖进 CI。
@@ -209,6 +216,14 @@ jobs:
         # 同一套件同时守 old takeover-context 端点（同类未收口明文面）的归属校验与脱敏。
         run: |
           python -m pytest -q tests/runtime/test_issue_6083_task_detail_access.py
+      - name: "Issue #7542 nested env redaction in task/event detail (pytest)"
+        # QA REQ-D15（PR #4298 复审）：新增回归文件此前只在本地跑（5 passed），显式清单制
+        # CI 无入口。守卫不变式：env 快照以 JSON 字符串内嵌在 env_extra 与 events
+        # payload/agent_logs/result 里，内层键名同口径脱敏；已判为 JSON 形态的截断/畸形串
+        # 与超深链按占位收口（fail-closed），普通文本原样、顶层契约键不被误伤。
+        # 任一退化（内层明文出网、异常回退原值、契约键被打码）时本 step 变红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7542_nested_env_redaction.py
       - name: "Issue #4848 sandbox engine health self-heal (pytest)"
         # PR #3232 QA REQ-D15：新增自愈/双维度回归套件此前只在本地跑；显式清单制
         # CI 无入口，自愈五条件与 dispatch_blocked 两向断言静默回归不可见。
