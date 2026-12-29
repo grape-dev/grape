@@ -108,6 +108,7 @@ from src.kernel.im_notify_pref_metrics import install as _install_im_notify_pref
 from src.kernel.codearts_metrics import install as _install_codearts_metrics
 from src.kernel.audit.metrics import install as _install_audit_metrics
 from src.kernel.scene_skill_scope_metrics import install as _install_scene_skill_scope_metrics
+from src.kernel.runtime_obs_metrics import install as _install_runtime_obs_metrics
 
 _install_gsb_metrics(registry)
 _install_org_metrics(registry)
@@ -282,6 +283,7 @@ _install_claim_disk_metrics(registry)
 
 _install_codearts_metrics(registry)
 _install_scene_skill_scope_metrics(registry)
+_install_runtime_obs_metrics(registry)
 
 from src.domains.insight.observability.context_engine import (
     install as _install_context_metrics,

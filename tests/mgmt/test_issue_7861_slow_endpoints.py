@@ -265,6 +265,25 @@ def test_skills_featured_cached(monkeypatch):
     assert S.SKILL_FEATURED_CACHE.stats()["hits"] >= 1
 
 
+def test_skills_featured_cache_does_not_leak_liked_by_me(monkeypatch):
+    import src.domains.mgmt.routes.skills as S
+    import src.domains.mgmt.user.db as udb
+
+    S.SKILL_FEATURED_CACHE.invalidate()
+    cached = [{"id": 786101, "skill_name": "sk7861-feat"}]
+    monkeypatch.setattr(S, "_load_featured_skill_items", lambda limit: cached)
+    monkeypatch.setattr(
+        udb, "batch_skill_liked",
+        lambda uid, ids: {786101: uid == "u1"},
+    )
+
+    first = S.list_featured_skills(user={"id": "u1"})
+    second = S.list_featured_skills(user={"id": "u2"})
+    assert first["skills"][0]["liked_by_me"] is True
+    assert second["skills"][0]["liked_by_me"] is False
+    assert "liked_by_me" not in cached[0]
+
+
 def test_skill_agent_stats_cached(monkeypatch):
     import src.domains.mgmt.routes.skills as S
     import src.domains.runtime.public as rt

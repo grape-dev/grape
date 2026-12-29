@@ -1123,9 +1123,8 @@ def list_featured_skills(user: dict = Depends(get_current_user_or_api_key), limi
         return {"skills": []}
     # 补充 liked_by_me
     liked_map = batch_skill_liked(str(user.get("id") or ""), [s["id"] for s in skills])
-    for s in skills:
-        s["liked_by_me"] = liked_map.get(s["id"], False)
-    return {"skills": skills}
+    items = [{**s, "liked_by_me": liked_map.get(s["id"], False)} for s in skills]
+    return {"skills": items}
 
 @router.get("/agent-stats", operation_id="skills_agent_stats", summary="Skill stats (total + by agent_type)", description="Skill total + per agent_type counts; scope/repo filters match list_skills. User-only (web UI stats).")
 def get_agent_stats(user: dict = Depends(get_current_user_or_api_key), scope: str = "", repo: str = ""):

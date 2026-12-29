@@ -1591,14 +1591,26 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
     _base_unresolved = bool(_payload_base.get("target_base_sha_unresolved"))
     _base_not_applicable = bool(
         _payload_base.get("target_base_sha_not_applicable"))
+    _empty_repo = bool(_payload_base.get("empty_repo"))
     if (_target_base_sha or _payload_base.get("base_sha_mismatch")
-            or _base_unresolved or _base_not_applicable):
+            or _base_unresolved or _base_not_applicable or _empty_repo):
         parts.append("\n## Target base sha (snapshot at dispatch, Issue #5514)\n")
         if _base_not_applicable:
             parts.append("- Target base sha is **not applicable**"
                          " (`target_base_sha_not_applicable`): this card does not deliver"
                          " code or open a PR, so **downstream skips base resolution** and"
                          " never resolves the target branch tip on its own.\n")
+        elif _empty_repo and not _target_base_sha:
+            parts.append("- This repository is empty at dispatch (`empty_repo`): the remote has"
+                         " no refs yet, so there is no target base sha snapshot — this is a"
+                         " valid initial state, NOT `target_base_sha_unresolved`.\n")
+            parts.append("- Before the first push, skip incremental/pre-pr gates that compare"
+                         " against `origin/<default>...HEAD` (do not run diff/rev-list/merge-base"
+                         " against a missing `origin/<default>`); treat all current worktree"
+                         " changes as the incremental change set.\n")
+            parts.append("- The first normal delivery push creates the remote default branch;"
+                         " afterwards refetch and the regular `origin/<default>...HEAD` baseline"
+                         " checks resume automatically (`empty_repo` clears on redispatch).\n")
         elif _base_unresolved and not _target_base_sha:
             parts.append("- ⚠️ No target base sha was resolved this time (the card is explicitly"
                          " marked `target_base_sha_unresolved`); **do NOT fall back to the live"

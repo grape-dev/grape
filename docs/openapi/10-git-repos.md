@@ -411,6 +411,15 @@ provider 透传（GitHub/GitCode 字段一致，Issue #632 对齐 #577）。
 
 **返回（201）**：创建后的 Issue 对象（同 GET 单个结构）。请求带 `priority`/`issue_type` 时写后回读核验，上游 200 未落地返回 422（附已建 Issue 号）。
 
+> **幂等合并（Issue #7714）**：当入站来单匹配到既有开放 Issue（同题/同源），返回 **201** + 既有 Issue 对象，并增补以下增量字段：
+> - `created`（bool，false）— 未实际新建
+> - `merged`（bool，true）— 已合并入既有 Issue
+> - `merged_into`（int）— 目标 Issue 号
+> - `matched_by`（string）— 匹配依据
+> - `merge_note_posted`（bool）— 合并说明是否回写成功
+>
+> 回读失败时返回 **502** `merged_issue_readback_failed`（附 `merged_into`/`matched_by`）。
+
 ### GET /api/git-repo/{owner}/{repo}/issues/{number}
 
 **返回（200）**：单个 Issue 对象（结构同上）。**错误**：404。

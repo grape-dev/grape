@@ -95,7 +95,7 @@ else
 fi
 # check-doc-redaction.py 是针对开源清洗分支（weekly-07-clean）的 docs 门禁：
 # 内部周分支的 docs 合法保留内部信息，直接跑会整片报错，故全仓扫描只作开源合入前手工门禁：
-#   "$PY" scripts/check-doc-redaction.py
+#   "$PY" scripts/check-doc-redaction.py --dir docs
 # PR 门禁（2026-11-09 PR #1077 评审）：两条入口，让规则有真实执行点且不阻断历史存量：
 #   1) GRAPE_PR_DIFF=<base-sha>：只扫 base..HEAD 的新增行（推荐，口径 = 只审本次引入）
 #   2) GRAPE_PR_FILES="a.md b.js"：整文件扫描指定清单（文档专项排查用）
@@ -107,6 +107,15 @@ if [ -n "${GRAPE_PR_FILES:-}" ]; then
   echo "--- doc-redaction (changed files) ---"
   # shellcheck disable=SC2086
   "$PY" scripts/check-doc-redaction.py --files $GRAPE_PR_FILES || exit 1
+fi
+if [ -z "${GRAPE_PR_DIFF:-}" ] && [ -z "${GRAPE_PR_FILES:-}" ]; then
+  if [ -n "${DDL_BASE:-}" ]; then
+    echo "--- doc-redaction (diff vs $DDL_BASE) ---"
+    "$PY" scripts/check-doc-redaction.py --diff "$DDL_BASE" || exit 1
+  else
+    echo "--- doc-redaction (default base) ---"
+    "$PY" scripts/check-doc-redaction.py || exit 1
+  fi
 fi
 # Issue #7146：会话临时根注入前的剩余空间预检、逐档回退复检、候选全不可用启动前
 # fail-fast 的回归入口。本门禁与 CI 为逐文件清单，未登记即零命中；与 lint.yml 同名

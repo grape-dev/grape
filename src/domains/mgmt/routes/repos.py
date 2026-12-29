@@ -1215,7 +1215,7 @@ def _ensure_and_list_local_demo_repos(request: Request | None, user: dict, org_i
 @router.get("/member", operation_id="repos_member", summary="List repos I can operate", description="Lists repositories the current user can operate (local loopback sqlite requests first upsert the local demo fixture cache rows). Reads the user_repos cache with stale-while-revalidate: fresh cache returns directly, stale cache returns immediately while a background refresh (parallel across providers) updates it; empty cache fetches once. Supports ?provider=gitcode|github to filter by platform, and ?refresh=1 to skip the cache and fetch from VCS synchronously before answering (the released contract used by write-then-read paths: the request waits up to MEMBER_REFRESH_DEADLINE and degrades to the cached rows on timeout, which then answer _cached=true plus _refresh_requested=true). Issue #4962: ?q=<substring> filters rows by project name or repo key (name / full_name / <provider>:<owner>/<repo>, case-insensitive, trimmed), every row carries is_favorite/favorite_at, and favorited rows always sort first (most recently favorited first).")
 def list_member_repos(user: dict = Depends(require_org_member), provider: str = "", refresh: int = 0, q: str = "",
                      request: Request = None):
-    from datetime import datetime
+    from datetime import datetime, timezone
 
     
     
@@ -1332,8 +1332,7 @@ def list_member_repos(user: dict = Depends(require_org_member), provider: str = 
             age = (now - t).total_seconds()
             
             if abs(age) > 6 * 3600:
-                
-                age = (datetime.utcnow() - t).total_seconds()
+                age = (datetime.now(timezone.utc).replace(tzinfo=None) - t).total_seconds()
             return age > REPOS_CACHE_TTL
         except Exception:
             return True
@@ -3562,8 +3561,8 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
             
             
             _fe_status = _upstream_status_code(_fe)
-            
-            
+            # Issue #5993 能力位（原 #7632 的方言分支收敛）：gitee_v5 家族的
+            # 401/404 上报可操作 502 详情，读 hcfg 能力位（卡派生），不写方言二元分支。
             if _hcfg.get("webhook_query_40x_detail") and _fe_status in (401, 404):
                 raise HTTPException(status_code=502,
                                     detail=_gitcode_webhook_502_detail(_fe_status, owner, repo_name))
@@ -6447,6 +6446,16 @@ class SetDefaultSceneBody(BaseModel):
 @audited
 def set_default_scene(owner: str, repo: str, body: SetDefaultSceneBody,
                       user: dict = Depends(require_no_session_token)):
+    """把仓库默认场景（managed_repos.dev_scene）设为指定场景副本。
+
+    语义定死三条：
+    1. 只接受本仓库内已存在的场景副本（scene_exists_in_repo），否则 404 并列可用 id；
+       空串 = 清空（回落智能推荐），与 set_repo_scene 的幂等语义一致。
+    2. 写后回读校验，返回真实 dev_scene（不信接口回执）。
+    3. 只影响「新建 issue 的默认场景」，不改已存在 issue 的 scene_id 快照。
+    「应用市场场景」（只创建副本）与「scenes/apply」（只写节点技能+引擎绑定）不写
+    dev_scene，切换默认场景走本端点。
+    """
     from src.domains.mgmt.user.db import set_repo_scene, get_repo_scene
     from src.domains.mgmt.pipeline_config import scene_exists_in_repo, get_scenes
     

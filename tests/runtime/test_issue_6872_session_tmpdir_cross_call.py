@@ -22,10 +22,12 @@ def _expected_workspace_tmp(workspace, task_id):
 def _source_env_file(path, extra_script="", path_prefix=""):
     script = ". %s; %s" % (path, extra_script)
     env = dict(os.environ)
+    env.pop("BASH_ENV", None)
+    env.pop("ENV", None)
     if path_prefix:
         env["PATH"] = path_prefix + os.pathsep + env.get("PATH", "")
     return subprocess.run(
-        ["sh", "-c", script], capture_output=True, text=True, timeout=20, env=env)
+        ["/bin/sh", "-c", script], capture_output=True, text=True, timeout=20, env=env)
 
 
 def _fake_tmpfs_stat(tmp_path):
@@ -164,11 +166,13 @@ def test_guard_switches_and_warns_after_declared_cleared(tmp_path, monkeypatch):
     lines = proc.stdout.splitlines()
     assert lines[0] == expected
     assert lines[1] == expected
-    assert "session tmpdir switched" in proc.stderr
-    assert "t_6872_switch" in proc.stderr
-    assert declared in proc.stderr
-    assert expected in proc.stderr
-    assert "cleared-between-calls" in proc.stderr
+    assert "session tmpdir" not in proc.stderr
+    events = _read(st.session_tmpdir_events_path(out))
+    assert "session tmpdir switched" in events
+    assert "t_6872_switch" in events
+    assert declared in events
+    assert expected in events
+    assert "cleared-between-calls" in events
     state = os.path.join(expected, st._STATE_NAME)
     assert os.path.isfile(state)
     assert ("TASK_TMPDIR=%s" % expected) in _read(state)
@@ -193,7 +197,8 @@ def test_bash_env_sources_guard_on_each_call(tmp_path, monkeypatch):
     expected = _expected_workspace_tmp(workspace, "t_6872_bashenv")
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == expected
-    assert "session tmpdir switched" in proc.stderr
+    assert "session tmpdir" not in proc.stderr
+    assert "session tmpdir switched" in _read(st.session_tmpdir_events_path(out))
 
 
 def test_guard_warns_when_fallback_not_creatable(tmp_path, monkeypatch):
@@ -235,7 +240,8 @@ def test_guard_detects_tmpfs_without_sandbox_flag(tmp_path, monkeypatch):
     expected = _expected_workspace_tmp(workspace, "t_6872_tmpfs")
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == expected
-    assert "sandbox-tmpfs" in proc.stderr
+    assert "session tmpdir" not in proc.stderr
+    assert "sandbox-tmpfs" in _read(st.session_tmpdir_events_path(out))
 
 
 def test_three_calls_plus_background_share_persistent_dir(tmp_path, monkeypatch):
@@ -253,7 +259,7 @@ def test_three_calls_plus_background_share_persistent_dir(tmp_path, monkeypatch)
     bg_script = tmp_path / "bg.sh"
     bg_script.write_text('printf B > "$TASK_TMPDIR/coding-46/bg.txt"\n', encoding="utf-8")
     _source_env_file(
-        path, "nohup sh %s >/dev/null 2>&1 &" % shlex.quote(str(bg_script)))
+        path, "nohup /bin/sh %s >/dev/null 2>&1 &" % shlex.quote(str(bg_script)))
     bg_path = os.path.join(expected, "coding-46", "bg.txt")
     deadline = time.time() + 5
     while time.time() < deadline and not os.path.exists(bg_path):
@@ -266,7 +272,8 @@ def test_three_calls_plus_background_share_persistent_dir(tmp_path, monkeypatch)
         lines = proc.stdout.splitlines()
         assert lines[0] == "A"
         assert lines[1] == expected
-        assert proc.stderr.count("session tmpdir switched") == 1
+        assert "session tmpdir switched" not in proc.stderr
+    assert _read(st.session_tmpdir_events_path(out)).count("session tmpdir switched") == 1
 
     assert _read(os.path.join(expected, "coding-46", "bg.txt")) == "B"
 

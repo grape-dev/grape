@@ -64,7 +64,7 @@ def _build_auth_header(method, url, body, ak, sk):
     else:
         body_hash = hashlib.sha256(body_str.encode("utf-8")).hexdigest()
 
-    now = datetime.datetime.utcnow()
+    now = datetime.datetime.now(datetime.timezone.utc)
     x_sdk_date = now.strftime("%Y%m%dT%H%M%SZ")
 
     canonical_headers = "content-type:application/json\nhost:{}\nx-sdk-date:{}\n".format(host, x_sdk_date)

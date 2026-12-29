@@ -100,11 +100,14 @@ def decision_from_scene_check(check: dict | None) -> dict:
 
 def evaluate_target_base_sha_gate(payload: dict | None, *, agent_name: str = "") -> dict:
     from src.kernel.sha_snapshot import (
-        ERROR_TARGET_BRANCH_UNRESOLVED, SNAPSHOT_ERROR_FIELD, SNAPSHOT_FIELD,
-        SNAPSHOT_REF_FIELD, SNAPSHOT_UNRESOLVED_FIELD,
+        EMPTY_REPO_FIELD, ERROR_TARGET_BRANCH_UNRESOLVED, SNAPSHOT_ERROR_FIELD,
+        SNAPSHOT_FIELD, SNAPSHOT_REF_FIELD, SNAPSHOT_UNRESOLVED_FIELD,
     )
 
     p = payload if isinstance(payload, dict) else {}
+    # Issue #7722：空仓是无引用合法初始态，不属于基线解析失败，放行。
+    if bool(p.get(EMPTY_REPO_FIELD)):
+        return decision_proceed(PHASE_BASE_SHA_CHECK)
     sha = str(p.get(SNAPSHOT_FIELD) or "").strip()
     if sha or not bool(p.get(SNAPSHOT_UNRESOLVED_FIELD)):
         return decision_proceed(PHASE_BASE_SHA_CHECK)

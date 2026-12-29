@@ -499,7 +499,8 @@ def release_event_guard_on_cursor(c, repo_key: str, issue_id: str,
 def close_inflight_events_for_handoff_on_cursor(
         c, repo_key: str, issue_id: str, *, target_scene_id: str = "",
         source_scene_id: str = "", target_node: str = "",
-        reason: str = "", exclude_seqs=()) -> list:
+        reason: str = "", exclude_seqs=(),
+        superseded_by_seq: int = 0) -> list:
     """在调用方事务内把原场景在途 issue 节点迁到 ``superseded``，返回回滚快照。
 
     调用方负责 ``commit``/``rollback``：本函数抛出的异常由调用方回滚整个事务，
@@ -569,6 +570,9 @@ def close_inflight_events_for_handoff_on_cursor(
             "payload": payload_raw or "{}", "result": result_raw or "",
             "completed_at": completed_at or "",
         })
+    if snapshots and superseded_by_seq:
+        stamp_superseded_by_seq_on_cursor(
+            c, [s["seq"] for s in snapshots], superseded_by_seq)
     return snapshots
 
 
@@ -3910,7 +3914,7 @@ def update_event_complete(seq: int, status: str, exit_code: int = None,
                                    or failure_info.get("pending_recheck")
                                    or _is_completion_write_error_category(
                                        failure_info.get("finish_reason")))):
-                            if _has_failure_info:
+                            if _has_failure_info_col:
                                 _failure_sql = ", failure_info=?"
                                 _failure_param = (failure_info_json(failure_info),)
                         # Issue #2432：失败终态落库失败节点名（执行失败/超时/重试耗尽统一在终态收口）
@@ -5671,7 +5675,7 @@ def _merge_agent_logs(legacy_items: list, sub_items: list,
 
 
 def get_agent_logs(event_seq: int, max_bytes: int = AGENT_LOGS_MAX_BYTES,
-                   max_rows: int = AGENT_LOGS_MAX_ROWS) -> tuple[list, bool]:
+                   max_rows: int = AGENT_LOGS_MAX_ROWS, reader=None) -> tuple[list, bool]:
     """读事件处理记录（Issue #4366）：子表 + 旧列**合并**后按上限投影。
 
     返回 (logs, truncated)。单次读 <= max_rows 条且 <= max_bytes 字节（先到为准）。
@@ -5680,15 +5684,23 @@ def get_agent_logs(event_seq: int, max_bytes: int = AGENT_LOGS_MAX_BYTES,
     """
     if not event_seq:
         return [], False
+
+    def _read_logs(c):
+        rows = c.execute(
+            f"SELECT idx, type, ts, data, truncated FROM {EVENT_AGENT_LOGS_TABLE} "
+            "WHERE event_seq=? ORDER BY idx DESC LIMIT ?",
+            (event_seq, max_rows + 1)).fetchall()
+        row = c.execute(
+            "SELECT agent_logs FROM events WHERE seq=?", (event_seq,)).fetchone()
+        return rows, row
+
     try:
-        with db_lock:
-            c = db.cursor()
-            rows = c.execute(
-                f"SELECT idx, type, ts, data, truncated FROM {EVENT_AGENT_LOGS_TABLE} "
-                "WHERE event_seq=? ORDER BY idx DESC LIMIT ?",
-                (event_seq, max_rows + 1)).fetchall()
-            row = c.execute(
-                "SELECT agent_logs FROM events WHERE seq=?", (event_seq,)).fetchone()
+        if reader is not None:
+            with reader() as c:
+                rows, row = _read_logs(c)
+        else:
+            with db_lock:
+                rows, row = _read_logs(db.cursor())
         sub_items = [_agent_log_row_item(r) for r in reversed(rows)]
         legacy_items = _agent_logs_from_legacy_items(row[0] if row else None)
         return _merge_agent_logs(legacy_items, sub_items, max_bytes, max_rows)

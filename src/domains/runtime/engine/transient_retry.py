@@ -100,13 +100,52 @@ QUOTA_EXHAUSTED = "quota_exhausted"
 TASK_FAILURE = "task_failure"
 SKILL_MATERIALIZE = SKILL_REPULL_CAUSE
 
+# ── Issue #6236：可恢复 stop_reason（模型自陷，独立于上游抖动）──────────
+# 循环守卫（ToolLoopDetected）/ 无进展（NoProgress）是可自愈的「模型自陷」，
+# 与 TRANSIENT_PATTERNS 的「上游抖动」语义不同，单独维护白名单，避免两类重试
+# 口径混淆。命中后交由同一 attempts/退避/写副作用证据闸门收敛。
+RECOVERABLE_STOP = "recoverable_stop_reason"   # 可恢复 stop_reason → 可重试
+RECOVERABLE_STOP_REASONS = ("ToolLoopDetected", "NoProgress")
+# 文案回放兜底：整词匹配，避免 `NoProgressDetected` 之类被 `NoProgress` 子串误命中。
+_RECOVERABLE_STOP_RE = re.compile(
+    r"(?<!\w)(?:" + "|".join(re.escape(_reason) for _reason in RECOVERABLE_STOP_REASONS)
+    + r")(?!\w)", re.I)
+
+
+def recoverable_stop_reason(text) -> str:
+    """文本中命中的可恢复 stop_reason（返回规范大小写），未命中返回空串。
+
+    仅作日志/文案回放兜底；结构化 `stop_reason` 走
+    `is_recoverable_stop_reason_value` 精确匹配。
+    """
+    _m = _RECOVERABLE_STOP_RE.search(str(text or ""))
+    if not _m:
+        return ""
+    _hit = _m.group(0).lower()
+    for _reason in RECOVERABLE_STOP_REASONS:
+        if _reason.lower() == _hit:
+            return _reason
+    return _m.group(0)
+
+
+def is_recoverable_stop_reason_value(stop_reason) -> bool:
+    """结构化 stop_reason 白名单精确匹配（大小写敏感，供适配层复用）。"""
+    return str(stop_reason or "") in RECOVERABLE_STOP_REASONS
+
+
+def is_recoverable_stop_reason(text) -> bool:
+    """文案回放兜底：文本是否整词命中可恢复 stop_reason 白名单。"""
+    return bool(recoverable_stop_reason(text))
+
+# ── Issue #3822 轨 C-1：同一 task 24h 内 Model not found ≥2 次 → 配置故障告警 ──
+#: 累计计数载体（agent_tasks.errors 的结构化条目，同一 task 只保留一条）
 MODEL_CONFIG_ALERT = "MODEL_CONFIG_ALERT"
 MODEL_CONFIG_ALERT_WINDOW_SEC = 24 * 3600
 MODEL_CONFIG_ALERT_ESCALATE_AT = 2
 MODEL_CONFIG_ALERT_LOG_TAG = "[MODEL_CONFIG_ALERT]"
 
 _RETRYABLE = (TRANSIENT, INFRA, EMPTY_OUTPUT, DISPATCH_UNREACHABLE,
-              SKILL_MATERIALIZE)
+              SKILL_MATERIALIZE, RECOVERABLE_STOP)
 
 EXHAUSTED_ERROR_CODES = ("TRANSIENT_RETRY_EXHAUSTED",
                          "DISPATCH_TRANSIENT_RETRY_EXHAUSTED")
@@ -130,7 +169,29 @@ def resolve_failure_retry_record(errors) -> dict:
         "reason": _ex.get("reason") or "",
         "error_code": _ex.get("error_code") or "",
         "exhausted": _ex.get("error_code") in EXHAUSTED_ERROR_CODES,
+        "stop_reason": _ex.get("stop_reason") or "",
     }
+
+
+def attach_retry_context(failure_info, record) -> dict:
+    """把可恢复 stop_reason 与重试次数附到 failure_info（看板/回放可见）。
+
+    Issue #6236：耗尽后落终态时，failure_info 需要保留 stop_reason 与 attempts，
+    供排障区分「循环守卫耗尽」与普通执行失败。无分类记录时原样返回。
+    """
+    if not isinstance(failure_info, dict) or not record:
+        return failure_info
+    _sr = str(record.get("stop_reason") or "").strip()
+    if _sr:
+        failure_info["stop_reason"] = _sr
+    try:
+        if record.get("attempts") is not None:
+            failure_info["retry_attempts"] = int(record.get("attempts") or 0)
+        if record.get("max") is not None:
+            failure_info["retry_max"] = int(record.get("max") or 0)
+    except (TypeError, ValueError):
+        pass
+    return failure_info
 
 _NON_TRANSIENT_RECORD_CODES = {
     AUTH_CONFIG: "TRANSIENT_RETRY",
@@ -227,6 +288,14 @@ def classify_stream_failure(exit_code, error_text: str, has_output: bool) -> dic
     if _txt and is_quota_exhausted_error(_txt):
         return {"error_class": QUOTA_EXHAUSTED, "transient": False, "reason": _txt[:300],
                 "category": _category}
+    # Issue #6236：可恢复 stop_reason（ToolLoopDetected / NoProgress）是模型自陷，
+    # 优先于「永久原因」判定——守卫文案不得被当成真实执行错误判死。
+    if _txt:
+        _stop_hit = recoverable_stop_reason(_txt)
+        if _stop_hit:
+            return {"error_class": RECOVERABLE_STOP, "transient": True,
+                    "reason": _txt[:300], "category": _category,
+                    "stop_reason": _stop_hit}
     if _txt and _PERMANENT_CAUSE_RE.search(_txt):
         return {"error_class": TASK_FAILURE, "transient": False, "reason": _txt[:300],
                 "category": _category}
@@ -395,6 +464,7 @@ _CLASS_LABELS = {
     DISPATCH_UNREACHABLE: "派发期引擎瞬时不可达",
     GATEWAY_DISCONNECTED: "引擎网关断连（turn 结果未知，需按 session id 确认后续做）",
     DISPATCH_PERMANENT: "派发期引擎配置性不可用",
+    RECOVERABLE_STOP: "循环守卫/无进展（可恢复）",
     AUTH_CONFIG: "配置类错误（鉴权/凭据）",
     CONFIG_ERROR: "模型配置错误（不可重试）",
     TASK_FAILURE: "任务执行失败",
@@ -432,6 +502,8 @@ def format_stream_failure_result(error_class: str, attempts: int, max_retries: i
             "API-Key 后继续使用（未自动重试）")
     elif error_class in (AUTH_CONFIG, CONFIG_ERROR):
         parts.append(f"{_label}，未自动重试")
+    elif error_class == RECOVERABLE_STOP:
+        parts.append(f"{_label}，自动重试 {attempts}/{max_retries} 次后仍失败")
     elif attempts:
         parts.append(f"上游瞬时抖动（{_label}），自动重试 {attempts}/{max_retries} 次后仍失败")
     else:
@@ -841,6 +913,7 @@ def retry_transient_task(task_id, exit_code, error_text: str, has_output: bool =
             "error_code": "TRANSIENT_RETRY_EXHAUSTED",
             "attempts": _attempts, "max": retry_max(),
             "error_class": _cls["error_class"],
+            "stop_reason": _cls.get("stop_reason", ""),
             "reason": _reason,
             "budget_exhausted": bool(_budget_exhausted),
             "budget_sec": retry_budget(),
@@ -854,6 +927,7 @@ def retry_transient_task(task_id, exit_code, error_text: str, has_output: bool =
     _append_task_error(task_id, {
         "error_code": "TRANSIENT_RETRY", "attempts": _attempts + 1,
         "max": retry_max(), "error_class": _cls["error_class"],
+        "stop_reason": _cls.get("stop_reason", ""),
         "reason": _cls["reason"][:200],
         **failure_hints(_cls["error_class"])})
     _notify_retry(task_id, _attempts + 1, retry_max(),

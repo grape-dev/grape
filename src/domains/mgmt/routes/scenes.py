@@ -671,6 +671,9 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
                    "naming": s.get("naming") or {}}
         else:
             cfg = get_pipeline_config(s["id"], repo_key=repo_key) or {}
+        cfg["node_count"] = len(cfg.get("nodes") or [])
+        # 给每个 node 补 skill_display_name（Issue #980：node 带 skill_id 时
+        # 精确解析；否则按共用映射（含 user/repo/official 档位优先级））
         for n in (cfg.get("nodes") or []):
             _sk = n.get("skill", "")
             if not _sk:
@@ -714,6 +717,7 @@ def list_scenes_with_pipeline(user: dict = Depends(get_current_user_or_api_key),
                        "naming": s.get("naming") or {},
                        "is_pinned": int(s.get("is_pinned") or 0),
                        "pinned_at": s.get("pinned_at") or "",
+                       "node_count": int(s.get("node_count") if s.get("node_count") is not None else cfg["node_count"]),
                        "pipeline": cfg})
     if not _total:
         _total = len(result)

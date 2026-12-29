@@ -1977,6 +1977,10 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
             issue_dir, issue_num, agent_type, expected,
             requested=requested, repo_key=repo_key)
         return
+    if empty_repo_baseline_state(repo_key, token=token, worktree_dir=issue_dir):
+        log.info(f"workspace.baseline_gate_skipped issue={issue_num} "
+                 f"agent={agent_type} reason=empty_repo baseline={expected}")
+        return
     if is_inspector_agent(agent_type):
         if baseline_refreshed:
             log.info(f"workspace baseline gate skipped for inspector agent={agent_type} "
@@ -1994,6 +1998,16 @@ def _validate_issue_baseline(issue_dir, issue_num, agent_type, expected,
         _run_git_retry(["-C", issue_dir, "fetch", "origin", expected], token=token, timeout=120,
                        repo_key=repo_key)
     tip_info = _baseline_tip_info(issue_dir, expected, token)
+    if not tip_info[0]:
+        # Issue #7722：origin/<expected> 尚不存在时若远端为空仓，跳过
+        # HEAD...origin/<expected> 比较，避免 ambiguous argument 失败；首次 push
+        # 后远端引用出现，下一次校验自然恢复默认分支基线口径。
+        if repo_remote_is_empty(repo_key, token=token,
+                                worktree_dir=issue_dir) is True:
+            log.info(f"workspace.baseline_gate_skipped issue={issue_num} "
+                     f"agent={agent_type} reason=empty_repo baseline={expected} "
+                     f"(origin ref absent; remote has no refs)")
+            return
     r = _run_git(["-C", issue_dir, "rev-list", "--left-right", "--count",
                   f"HEAD...origin/{expected}"], token=token)
     head = "unknown"
@@ -2669,7 +2683,22 @@ _GIT_TIMEOUT_RETURN_CODE = 124
 
 def _run_git(args: list, token: str = "", timeout: int = 900, scheme: str = "",
              provider: str = "", username: str = "", repo_key: str = "",
-             ca_bundle: str = "", binary: bool = False):
+             ca_bundle: str = "", binary: bool = False, input_text: str = ""):
+    """执行 git；凭据/TLS 经环境（GIT_CONFIG_COUNT）注入，不进 argv、不进日志。
+
+    ``input_text`` 作为 stdin 送入（`update-ref --stdin` 这类批量写入用），默认空串
+    表示不写 stdin。
+
+    鉴权来源沿用 arch-weekly-11 的派生链（clone_params / clone_identity），
+    注入机制承接 Issue #3580/R9：token 不落进程参数（`ps`/错误输出均不可见）；
+    R4：自建实例 CA 以 `http.sslCAInfo` 注入，`http.followRedirects=false`
+    防止凭据随重定向外泄。
+
+    scheme 由平台卡 clone_auth 决定（gitcode/github=x-access-token 现状，
+    gitlab=oauth2，gitee=basic_password）；传 repo_key 时自动按卡解析 scheme 与 CA。
+    ``binary=True`` 时以字节返回 stdout/stderr（凭据扫描需原始字节，避免文本解码
+    漏掉 UTF-16/二进制内容）；默认仍为文本，保持既有调用方语义不变。
+    """
     from src.domains.runtime.vcs.clone_endpoint import (
         CloneEndpointError as _CloneEndpointError,
     )
@@ -2719,8 +2748,16 @@ def _run_git(args: list, token: str = "", timeout: int = 900, scheme: str = "",
         env[f"GIT_CONFIG_VALUE_{_i}"] = _v
     env["GIT_CONFIG_COUNT"] = str(_offset + len(_pairs))
     try:
-        return subprocess.run(cmd, env=env, capture_output=True, text=not binary,
-                              timeout=timeout)
+        _stdin = None
+        _text_kwargs = {"text": not binary}
+        if input_text:
+            # refname 必须是 UTF-8；文本模式默认按 locale（Windows zh-CN 为 cp936）
+            # 编码 stdin，与 git 期望的编码不一致，故显式固定。
+            _stdin = input_text.encode("utf-8") if binary else input_text
+            if not binary:
+                _text_kwargs["encoding"] = "utf-8"
+        return subprocess.run(cmd, env=env, capture_output=True,
+                              input=_stdin, timeout=timeout, **_text_kwargs)
     except subprocess.TimeoutExpired as e:
         def _timeout_text(v) -> str:
             if not v:
@@ -3877,7 +3914,9 @@ def _fetch_remote_branch_names(repo_key: str, token: str = ""):
         return None, ""
     branches = {r["name"] for r in records if r.get("name")}
     default = _fetch_remote_default_branch(repo_key, token=token)
-    return (branches or None), default
+    # Issue #7722：成功的空分支列表是「远端确实无引用」的确定事实，不是
+    # 「不可核实」；返回空集合让空仓识别与默认分支判定走确定性口径。
+    return branches, default
 
 
 def list_repo_branches(repo_key: str, token: str = "", refresh: bool = False,
@@ -4352,9 +4391,84 @@ def resolve_delivery_baseline(repo_key: str, token: str = "",
     return {"ok": True, "baseline": baseline, "sha": sha, "reason": ""}
 
 
+def _remote_url_has_any_refs(url: str, token: str = "", repo_key: str = "",
+                             worktree_dir: str = "",
+                             run_git=None) -> "bool | None":
+    """远端是否已有任何引用：True/False；探测失败 None（Issue #7722）。
+
+    以远端任意引用（HEAD/分支/标签）是否存在为退出空仓态的唯一判据：先探
+    ``HEAD``（单条引用、大仓也只有一个响应条目），空响应再以 ``--heads`` /
+    ``--tags`` 兜底确认确实无任何引用。任一步探测失败返回 None，调用方不得把
+    「探测失败」误判为空仓。给定工作树时直接探测其 ``origin``（与 push 同源）。
+    """
+    _g = run_git or _run_git
+    use_wt = bool(worktree_dir) and (
+        _is_git_dir(worktree_dir)
+        or os.path.isdir(os.path.join(worktree_dir, ".git")))
+    if use_wt:
+        prefix, remote = ["-C", worktree_dir], "origin"
+    else:
+        prefix, remote = [], url
+
+    def _probe(args):
+        try:
+            return _g(prefix + args, token=token, timeout=_GIT_TIMEOUT_SECONDS, repo_key=repo_key)
+        except Exception:  # noqa: BLE001 - probe failure is not empty
+            return None
+
+    # Issue #7722: interface log for each probe — redact token/credentials from URL.
+    _log_target = worktree_dir or repo_key or "<remote>"
+
+    r = _probe(["ls-remote", "--symref", remote, "HEAD"])
+    if r is None or r.returncode != 0:
+        log.info(f"ls-remote probe: target={_log_target} ref=HEAD "
+                 f"result={'timeout/error' if r is None else f'rc={r.returncode}'}")
+        return None
+    if (r.stdout or "").strip():
+        log.info(f"ls-remote probe: target={_log_target} ref=HEAD has_refs=True")
+        return True
+    for flag in ("--heads", "--tags"):
+        r2 = _probe(["ls-remote", flag, remote])
+        if r2 is None or r2.returncode != 0:
+            log.info(f"ls-remote probe: target={_log_target} flag={flag} "
+                     f"result={'timeout/error' if r2 is None else f'rc={r2.returncode}'}")
+            return None
+        if (r2.stdout or "").strip():
+            log.info(f"ls-remote probe: target={_log_target} flag={flag} has_refs=True")
+            return True
+    log.info(f"ls-remote probe: target={_log_target} has_refs=False (empty repo)")
+    return False
+
+
+def repo_remote_is_empty(repo_key: str, token: str = "", worktree_dir: str = "",
+                         run_git=None) -> "bool | None":
+    """探测远端仓库是否为空仓（无任何引用）：True/False/None (Issue #7722)。"""
+    try:
+        url = clone_url_for(repo_key)
+    except Exception:  # noqa: BLE001 - caller may still have a worktree origin
+        url = ""
+    if not url and not worktree_dir:
+        return None
+    return _remote_url_has_any_refs(
+        url, token=token, repo_key=repo_key, worktree_dir=worktree_dir,
+        run_git=run_git)
+
+
 def resolve_branch_tip_sha(repo_key: str, branch: str, token: str = "") -> dict:
+    """解析远端目标分支 tip sha（Issue #6609，复用于派发 base 快照）。
+
+    `pr_number=0` 的建 PR 类派发卡片没有 PR 可作为 base 来源，只能按目标分支 tip
+    解析。只读 ``git ls-remote``，返回 ``{sha, ref, source, error}``：
+    - 分支名为空 → ``target_branch_unresolved``；
+    - 平台卡缺失/URL 派生失败 → ``repo_not_found``；
+    - 网络/鉴权/进程失败 → ``vcs_unreachable``；
+    - 远端无任何引用（空仓）→ ``empty_repo``（Issue #7722：显式基线状态，不是
+      ``target_branch_not_found``）；
+    - 远端非空但无该分支 → ``target_branch_not_found``。
+    失败不抛异常、不回落仓库默认分支，由调用方显式落错误码。
+    """
     from src.kernel.sha_snapshot import (
-        ERROR_REPO_NOT_FOUND, ERROR_TARGET_BRANCH_NOT_FOUND,
+        ERROR_EMPTY_REPO, ERROR_REPO_NOT_FOUND, ERROR_TARGET_BRANCH_NOT_FOUND,
         ERROR_TARGET_BRANCH_UNRESOLVED, ERROR_VCS_UNREACHABLE, SOURCE_BRANCH_TIP,
     )
 
@@ -4393,6 +4507,17 @@ def resolve_branch_tip_sha(repo_key: str, branch: str, token: str = "") -> dict:
                 out["sha"] = sha
                 out["error"] = ""
                 return out
+    # 目标分支缺失：先区分「远端尚无任何引用（空仓库）」与「非空仓缺该分支」。
+    try:
+        _has_refs = _remote_url_has_any_refs(url, token=tok, repo_key=repo_key)
+    except Exception as _e:  # noqa: BLE001 - 探测异常不误判空仓
+        log.warning(f"repogit: empty-repo probe failed repo={repo_key} "
+                    f"branch={ref}: {_e}")
+        _has_refs = None
+    if _has_refs is False:
+        out["error"] = ERROR_EMPTY_REPO
+        out["empty_repo"] = True
+        return out
     out["error"] = ERROR_TARGET_BRANCH_NOT_FOUND
     return out
 
@@ -5277,7 +5402,10 @@ def _write_session_alternates(session: str, source_common: str) -> str:
     try:
         os.makedirs(os.path.dirname(alt_path), exist_ok=True)
         tmp = alt_path + ".grape-tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
+        # 行尾必须只有 LF：Windows 文本模式会把换行写成 CRLF，而 git 解析
+        # alternates 时只按 LF 断行、不裁尾随的 CR，路径多带一个 CR 会让整个
+        # 对象库被判为不存在（对象查询全失败）。
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             f.write(target + "\n")
         os.replace(tmp, alt_path)
     except OSError as e:
@@ -5288,7 +5416,7 @@ def _write_session_alternates(session: str, source_common: str) -> str:
 def _copy_base_tracking_refs(session: str, source_common: str,
                              token: str = "") -> None:
     r = _run_git(["-C", source_common, "for-each-ref",
-                  "--format=%(objectname) %(refname)",
+                  "--format=%(objectname) %(refname) %(symref)",
                   "refs/remotes", "refs/tags", "refs/grape-preserved"],
                  token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
     if r is None or r.returncode != 0:
@@ -5296,18 +5424,55 @@ def _copy_base_tracking_refs(session: str, source_common: str,
                     f"{source_common}: "
                     f"{((r.stderr if r is not None else 'git exec failed') or '')[:200]}")
         return
+    # 逐条 update-ref 会在单个会话上拉起上千个 git 进程（Windows 下密集进程创建
+    # 偶发 DLL 初始化失败，弹硬错误框并卡住），改为 `--stdin` 批量写入。命令用
+    # `-z` 的 NUL 分隔形式，因为文本模式的 stdin 会把换行写成 CRLF、git 不认。
+    updates = []
+    symrefs = []
     for line in (r.stdout or "").splitlines():
         parts = line.split()
-        if len(parts) != 2:
+        if len(parts) < 2:
             continue
-        sha, ref = parts
+        sha, ref = parts[0], parts[1]
         if not ref.startswith(("refs/remotes/", "refs/tags/", "refs/grape-preserved/")):
             continue
-        upd = _run_git(["-C", session, "update-ref", ref, sha],
-                       token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+        # 符号引用（clone 形态的 refs/remotes/origin/HEAD）不能直接 update：同一
+        # 事务里经 symref 解引用更新同一目标会被 git 整批拒绝，故先把目标 ref
+        # 写入，再用 symbolic-ref 重建指针。见下方 symrefs。
+        if len(parts) >= 3 and parts[2]:
+            symrefs.append((ref, parts[2]))
+            continue
+        updates.append((ref, sha))
+    if not updates and not symrefs:
+        return
+    # `-z` 下 update 需给出 oldvalue，空值表示不校验当前指向。
+    cmds = [f"update {ref}\0{sha}\0\0" for ref, sha in updates]
+    if cmds:
+        upd = _run_git(["-C", session, "update-ref", "--stdin", "-z"],
+                       token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT,
+                       input_text="".join(cmds))
         if upd is None or upd.returncode != 0:
-            _err = ((upd.stderr if upd is not None else "git exec failed") or "").strip()
-            log.warning(f"repogit relocate: copy base tracking ref failed {ref} "
+            # --stdin 是单事务：任一条失败整批都不落盘。回退到逐条写入，让一个坏
+            # ref（对象缺失/名字非法）只丢自身，而不是把可用 ref 一起丢掉。
+            _batch_err = ((upd.stderr if upd is not None else "git exec failed") or "")[:200]
+            failed = []
+            for ref, sha in updates:
+                u = _run_git(["-C", session, "update-ref", ref, sha],
+                             token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+                if u is None or u.returncode != 0:
+                    failed.append(ref)
+            if failed:
+                log.warning(f"repogit relocate: copy base tracking refs failed "
+                            f"session={session}: {len(failed)} refs: "
+                            f"batch={_batch_err} first={failed[0]}")
+    # 目标 ref 已写入后再重建符号引用，避免 clone 形态下 origin/HEAD 连同目标
+    # 一起被整批拒绝。
+    for ref, target in symrefs:
+        sr = _run_git(["-C", session, "symbolic-ref", ref, target],
+                      token=token, timeout=_GIT_WRITE_PROBE_TIMEOUT)
+        if sr is None or sr.returncode != 0:
+            _err = ((sr.stderr if sr is not None else "git exec failed") or "").strip()
+            log.warning(f"repogit relocate: recreate symbolic ref failed {ref} "
                         f"session={session}: {_err[:200]}")
 
 
@@ -5323,16 +5488,18 @@ def _alternates_missing_targets(gitdir: str, common_dir: str = "") -> list:
             continue
         objects_dir = os.path.join(d, "objects")
         try:
-            with open(alt_path, "r", encoding="utf-8") as f:
-                lines = f.read().splitlines()
+            # newline="" 保留 CR：git 只按 LF 断行、不裁尾随 CR，文本模式的通用换行
+            # 会在判定前吃掉 CR，使仅由 CRLF 造成的脏行逃过闸门。尾随 CR 视为需
+            # 修复，交给 _repair_session_alternates 以 LF 重写。
+            with open(alt_path, "r", encoding="utf-8", newline="") as f:
+                raw = f.read()
         except OSError:
             continue
-        for line in lines:
-            line = (line or "").strip()
+        for line in raw.split("\n"):
             if not line or line.startswith("#"):
                 continue
             target = line if os.path.isabs(line) else os.path.join(objects_dir, line)
-            if not os.path.isdir(target):
+            if line.endswith("\r") or not os.path.isdir(target):
                 missing.append(target)
     return missing
 
@@ -5667,7 +5834,9 @@ def _ensure_object_reachable(session: str, wt_dir: str, sha: str, token: str = "
         try:
             info = os.path.join(session, "objects", "info")
             os.makedirs(info, exist_ok=True)
-            with open(os.path.join(info, "alternates"), "a", encoding="utf-8") as f:
+            # 追加行同样只能带 LF：CRLF 会让 git 把整行当成不存在的对象库路径。
+            with open(os.path.join(info, "alternates"), "a", encoding="utf-8",
+                      newline="\n") as f:
                 f.write(os.path.join(old_common, "objects") + "\n")
         except OSError:
             return False
@@ -8165,6 +8334,20 @@ def align_diverged_worktree(work_dir: str, issue_num, agent_type: str, base_bran
     return out
 
 
+def empty_repo_baseline_state(repo_key: str, token: str = "",
+                              worktree_dir: str = "") -> bool:
+    """当前是否处于空仓基线口径（Issue #7722）：env 标记 + 远端确实无引用。
+
+    首次 push 建立远端分支后远端探测为 False（非空），即使同进程 env 仍残留
+    标记也会自动退出空仓口径，恢复默认分支基线比较。
+    """
+    from src.kernel.sha_snapshot import empty_repo_env_enabled
+    if not empty_repo_env_enabled():
+        return False
+    return repo_remote_is_empty(repo_key, token=token,
+                                worktree_dir=worktree_dir) is True
+
+
 def precheck_baseline_alignment(repo_key: str, agent_type: str, issue_num, base_branch: str,
                                 base: str = "", work_branch: str = "", token: str = "",
                                 threshold=None, work_dir: str = "", pr_number="",
@@ -8179,6 +8362,17 @@ def precheck_baseline_alignment(repo_key: str, agent_type: str, issue_num, base_
         out["reason"] = "inspector"
         log.info(f"workspace.precheck_skipped issue={issue_num} agent={agent_type} "
                  f"reason=inspector (head aligned to delivery, no baseline gate)")
+        return out
+    _empty_repo = empty_repo_baseline_state(
+        repo_key, token=token, worktree_dir=work_dir)
+    if not _empty_repo and base and os.path.isdir(base) \
+            and not _has_any_origin_ref(base, token=token):
+        _empty_repo = (repo_remote_is_empty(
+            repo_key, token=token, worktree_dir=work_dir) is True)
+    if _empty_repo:
+        out["reason"] = "empty_repo"
+        log.info(f"workspace.precheck_skipped issue={issue_num} agent={agent_type} "
+                 f"reason=empty_repo (no remote refs yet; skip origin/<baseline> comparison)")
         return out
     branch = _issue_branch(issue_num, pr_number)
     st = _branch_vs_baseline(base, branch, base_branch, token=token, repo_key=repo_key)

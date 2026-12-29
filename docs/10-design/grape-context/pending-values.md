@@ -22,7 +22,7 @@ Status legend: `<undecided: ...>` means no final source has been established and
 | `asset_timeout_seconds` | 20 s | config file | Provisional per-image download timeout | Image host response-time P99 |
 | `asset_max_images` | 8 | config file | Provisional image count cap | Issue image count distribution and vision token budget |
 | `asset_max_bytes` | 10485760 B (10 MiB) | config file | Provisional image byte cap | Issue image size distribution and memory budget under concurrent extraction |
-| `llm.timeout` | 120 s | config file | Provisional LLM request timeout | Configured LLM provider response-time P99 |
+| `llm.timeout` | 120 s | config file | Provisional LLM request timeout; keep at or below the upstream gateway timeout (measured about 60 s in deployment; 120 s exceeds it and lets the gateway return 504 first) | Configured LLM provider response-time P99 |
 | `llm.max_images` | 8 | config file | Provisional vision image cap | Vision token budget and issue image count distribution |
 | `worker.timeout_seconds` | 600 s | config file | Provisional worker task timeout | Worker extraction P99 duration and task timeout policy |
 | `worker.poll_interval` | 2 s | config file | Provisional result polling interval | Acceptable task-result latency versus poll load on `agent_tasks` |
@@ -59,3 +59,5 @@ Status legend: `<undecided: ...>` means no final source has been established and
 | `PERSONAL_LOOP_NAME_TRY_MAX` | `<undecided: 需要同名复制次数分布实测>` | `GRAPE_PERSONAL_LOOP_NAME_TRY_MAX` | Placeholder only; unset skips deterministic suffixes and appends a random one immediately | Same-name copy count distribution per user |
 | `SCENE_AI_POLL_INTERVAL_MS` / `SCENE_AI_POLL_MAX_MS` | `<undecided: 需要单次 LLM 生成耗时分布与网关限流阈值实测>` | `GRAPE_FE_SCENE_AI_POLL_INTERVAL_MS` / `GRAPE_FE_SCENE_AI_POLL_MAX_MS` | Placeholder only; unset disables Loop "AI quick edit" in the UI (buttons greyed, toast explains) | Single LLM round-trip distribution, gateway rate-limit budget |
 | `_REPO_PIN_LIMIT` | 10 | none | Provisional pin cap | Repository pin count distribution and list-page usability |
+| `GRAPE_SESSION_TOKEN_REFRESH_ATTEMPTS` | `<undecided: 需要 /env 失败率与恢复延迟测量>` | `GRAPE_SESSION_TOKEN_REFRESH_ATTEMPTS` | Placeholder only; unset performs a single refresh attempt | Sustained `/api/runtime/tasks/{id}/env` failure rate and recovery latency |
+| `GRAPE_SESSION_TOKEN_REFRESH_DELAY_SECONDS` | `<undecided: 需要 /env 失败率与恢复延迟测量>` | `GRAPE_SESSION_TOKEN_REFRESH_DELAY_SECONDS` | Placeholder only; unset performs no backoff sleep | Sustained `/api/runtime/tasks/{id}/env` failure rate and recovery latency |

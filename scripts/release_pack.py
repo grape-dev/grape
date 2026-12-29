@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-import hashlib, os, re, subprocess, sys, tarfile, io, shutil, datetime, gzip, json
+"""发布打包脚本。
+
+发布门禁子进程超时统一使用环境变量 GRAPE_PACK_RELEASE_GATE_TIMEOUT（默认 300 秒），
+覆盖 Python 解释器探测、验证 venv 创建、离线 wheel 安装与 worker venv-entry doctor 自检；
+目标发布机尚无实测 p95/p99，保留既有默认值并支持部署侧按环境覆盖。
+"""
+import hashlib, os, re, subprocess, sys, tarfile, io, shutil, datetime, gzip, json, tempfile
 
 ROOT = os.path.abspath(os.path.dirname(os.path.dirname(__file__)))
 if ROOT not in sys.path:
@@ -11,10 +17,264 @@ from src.domains.contracts.registry_files import (
 )
 from scripts.check_shell_inline_handlers import collect_missing as _collect_inline_missing
 
+RELEASE_GATE_SUBPROCESS_TIMEOUT = int(
+    os.environ.get("GRAPE_PACK_RELEASE_GATE_TIMEOUT", "300"))
+
 
 def collect_inline_handler_missing(root=ROOT):
     """出包断言入口：返回壳页 onclick app.* 与 app.js 导出表的缺失符号清单。"""
     return _collect_inline_missing(root)
+
+
+def _normalized_dist_name(name):
+    return re.sub(r"[-_.]+", "-", name or "").strip().lower()
+
+
+def _venv_site_package_dirs(venv_dir):
+    dirs = []
+    seen = set()
+    for base in ("lib", "lib64"):
+        root = os.path.join(venv_dir, base)
+        if not os.path.isdir(root):
+            continue
+        for entry in sorted(os.listdir(root)):
+            m = re.match(r"^python(\d+\.\d+)$", entry)
+            if not m:
+                continue
+            sp = os.path.join(root, entry, "site-packages")
+            if not os.path.isdir(sp):
+                continue
+            real = os.path.realpath(sp)
+            if real in seen:
+                continue
+            seen.add(real)
+            dirs.append((m.group(1), sp))
+    return dirs
+
+
+def _grape_dist_inventory(venv_dir):
+    dists = []
+    entry_owners = []
+    for py_ver, sp in _venv_site_package_dirs(venv_dir):
+        for name in sorted(os.listdir(sp)):
+            if not name.endswith(".dist-info"):
+                continue
+            dist_dir = os.path.join(sp, name)
+            meta = os.path.join(dist_dir, "METADATA")
+            dist_name = ""
+            dist_version = ""
+            if os.path.isfile(meta):
+                with open(meta, encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        low = line.lower()
+                        if low.startswith("name:") and not dist_name:
+                            dist_name = line.split(":", 1)[1].strip()
+                        elif low.startswith("version:") and not dist_version:
+                            dist_version = line.split(":", 1)[1].strip()
+                        if dist_name and dist_version:
+                            break
+            norm = _normalized_dist_name(dist_name)
+            owns = False
+            ep = os.path.join(dist_dir, "entry_points.txt")
+            if os.path.isfile(ep):
+                section = ""
+                with open(ep, encoding="utf-8", errors="replace") as f:
+                    for raw in f:
+                        line = raw.strip()
+                        if line.startswith("[") and line.endswith("]"):
+                            section = line[1:-1].strip().lower()
+                            continue
+                        if section == "console_scripts" and "=" in line:
+                            key = _normalized_dist_name(line.split("=", 1)[0].strip())
+                            if key == "grape":
+                                owns = True
+            if norm in ("grape", "grape-cli") or owns:
+                dists.append({
+                    "name": dist_name,
+                    "normalized": norm,
+                    "version": dist_version,
+                    "python": py_ver,
+                    "path": dist_dir,
+                    "owns_grape_entry": owns,
+                })
+            if owns:
+                entry_owners.append((dist_name, dist_version, py_ver))
+    return dists, entry_owners
+
+
+def check_worker_venv_entry(venv_dir, timeout=None):
+    failures = []
+    if timeout is None:
+        timeout = RELEASE_GATE_SUBPROCESS_TIMEOUT
+    if not venv_dir or not os.path.isdir(venv_dir):
+        return [f"venv 目录不存在: {venv_dir}"]
+    dists, owners = _grape_dist_inventory(venv_dir)
+    grape_dists = [d for d in dists if d["normalized"] in ("grape", "grape-cli")]
+    if len(grape_dists) != 1:
+        found = ", ".join(
+            f"{d['name'] or '?'} {d['version'] or '?'} (python{d['python']})" for d in grape_dists
+        ) or "无"
+        failures.append(f"grape 发行版数量异常（应为 1 个 grape-cli）: {found}")
+    elif grape_dists[0]["normalized"] != "grape-cli":
+        failures.append(
+            f"仅存在非 grape-cli 发行版: {grape_dists[0]['name']} {grape_dists[0]['version']}"
+        )
+    if len(owners) != 1:
+        found = ", ".join(f"{n} {v} (python{p})" for n, v, p in owners) or "无"
+        failures.append(f"grape 入口 console script 归属数量异常（应为 1）: {found}")
+    elif _normalized_dist_name(owners[0][0]) != "grape-cli":
+        failures.append(f"grape 入口归属非 grape-cli 发行版: {owners[0][0]} {owners[0][1]}")
+    grape = os.path.join(venv_dir, "bin", "grape")
+    if not os.path.isfile(grape) or not os.access(grape, os.X_OK):
+        failures.append(f"grape 入口不可执行: {grape}")
+    else:
+        env = dict(os.environ)
+        env.pop("PYTHONHOME", None)
+        env.pop("PYTHONPATH", None)
+        env["PATH"] = os.path.join(venv_dir, "bin") + os.pathsep + env.get("PATH", "")
+        proc = None
+        try:
+            proc = subprocess.run(
+                [grape, "doctor", "--json-out"],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env=env,
+            )
+        except Exception as e:
+            failures.append(f"grape doctor 执行失败: {e}")
+        if proc is not None:
+            obj = None
+            try:
+                obj = json.loads(proc.stdout or "")
+            except Exception:
+                obj = None
+            if not isinstance(obj, dict) or not isinstance(obj.get("data"), list):
+                excerpt = ((proc.stdout or "") + " " + (proc.stderr or "")).strip()[:240]
+                failures.append(
+                    f"grape doctor --json-out 输出不符合 0.4.x 信封契约（rc={proc.returncode}）: {excerpt}"
+                )
+            else:
+                entry = next(
+                    (x for x in obj["data"] if isinstance(x, dict) and x.get("name") == "venv-entry"),
+                    None,
+                )
+                if entry is None:
+                    failures.append("grape doctor 输出缺少 venv-entry 项")
+                else:
+                    status = str(entry.get("status", ""))
+                    detail = str(entry.get("detail", ""))
+                    hint = str(entry.get("hint", ""))
+                    if status != "OK":
+                        msg = f"grape doctor venv-entry status={status}: {detail}"
+                        if hint:
+                            msg += f" | hint: {hint}"
+                        failures.append(msg)
+    return failures
+
+
+def assert_worker_venv_entry(venv_dir, timeout=None):
+    failures = check_worker_venv_entry(venv_dir, timeout=timeout)
+    if failures:
+        print(f"[pack] FAIL 发布门禁 worker venv-entry 断言未通过: {venv_dir}")
+        for msg in failures:
+            print(f"  - {msg}")
+        print("  hint: 重建干净 venv 仅安装 grape-cli，卸载 legacy grape 并清理非当前 pythonX.Y 树后重试")
+        raise SystemExit(1)
+    print(f"[pack] OK 发布门禁 worker venv-entry 断言通过: {venv_dir}")
+    return True
+
+
+def _resolve_release_python():
+    override = os.environ.get("GRAPE_RELEASE_PYTHON", "").strip()
+    candidates = [override] if override else ["python3.12", sys.executable]
+    for cand in candidates:
+        if not cand:
+            continue
+        path = cand if os.path.sep in cand else (shutil.which(cand) or "")
+        if not path or not os.path.isfile(path) or not os.access(path, os.X_OK):
+            continue
+        try:
+            r = subprocess.run(
+                [path, "-c", "import sys; print('%d.%d' % sys.version_info[:2])"],
+                capture_output=True,
+                text=True,
+                timeout=RELEASE_GATE_SUBPROCESS_TIMEOUT,
+            )
+        except Exception:
+            continue
+        if r.returncode == 0 and r.stdout.strip() == "3.12":
+            return path
+        if override and r.returncode == 0:
+            print(f"[pack] FAIL 发布门禁：GRAPE_RELEASE_PYTHON={path} 版本为 {r.stdout.strip()}，要求 3.12")
+            print("  hint: 将 GRAPE_RELEASE_PYTHON 指向 Python 3.12 解释器路径后重试")
+            raise SystemExit(1)
+    print("[pack] FAIL 发布门禁：未找到 Python 3.12 解释器构建 worker 验证 venv")
+    print("  hint: 安装 python3.12（含 python3.12-venv），或设置 GRAPE_RELEASE_PYTHON=/path/to/python3.12")
+    raise SystemExit(1)
+
+
+def _prepare_release_grape_wheel():
+    from src.kernel import worker_package as wp
+    from src.kernel.cli_version import GRAPE_CLI_MIN_VERSION, version_below
+    whl_dir = wp.ensure_wheels("3.12")
+    wp.ensure_grape_cli_wheel(whl_dir)
+    grape_wheels = sorted(wp.grape_wheel_files(whl_dir))
+    legacy = [f for f in grape_wheels if f.split("-", 1)[0].lower() == "grape"]
+    if legacy:
+        print(f"[pack] FAIL 发布门禁：wheels 集合含 legacy grape 发行包轮子: {', '.join(legacy)}")
+        print(f"  hint: 删除 {whl_dir} 下 legacy grape-*.whl，仅保留 grape_cli-*.whl 后重试")
+        raise SystemExit(1)
+    cli = [f for f in grape_wheels if f.split("-", 1)[0].lower() == "grape_cli"]
+    if not cli:
+        print(f"[pack] FAIL 发布门禁：wheels 集合缺少 grape_cli 轮子（{whl_dir}）")
+        print("  hint: 重新构建 worker 包以生成 grape_cli wheel（检查 grape-cli 仓库可达）后重试")
+        raise SystemExit(1)
+    eligible = []
+    for f in cli:
+        ver = wp.wheel_version(f)
+        if ver is None or version_below(ver, GRAPE_CLI_MIN_VERSION):
+            continue
+        eligible.append((ver, f))
+    if not eligible:
+        floor = ".".join(str(x) for x in GRAPE_CLI_MIN_VERSION)
+        print(f"[pack] FAIL 发布门禁：grape_cli 轮子版本低于下限 {floor}: {', '.join(cli)}")
+        print(f"  hint: 升级 grape-cli 并重新生成 >= {floor} 的 grape_cli wheel 后重试")
+        raise SystemExit(1)
+    eligible.sort()
+    return whl_dir, eligible[-1][1]
+
+
+def run_release_worker_venv_gate():
+    py = _resolve_release_python()
+    whl_dir, wheel = _prepare_release_grape_wheel()
+    tmp = tempfile.mkdtemp(prefix="grape-release-venv-")
+    venv_dir = os.path.join(tmp, "venv")
+    try:
+        r = subprocess.run(
+            [py, "-m", "venv", venv_dir],
+            capture_output=True,
+            text=True,
+            timeout=RELEASE_GATE_SUBPROCESS_TIMEOUT,
+        )
+        if r.returncode != 0:
+            print(f"[pack] FAIL 发布门禁：Python 3.12 验证 venv 构建失败: {r.stderr.strip()[-300:]}")
+            print("  hint: 安装 python3.12-venv（ensurepip/venv 模块）后重试")
+            raise SystemExit(1)
+        pip = os.path.join(venv_dir, "bin", "pip")
+        r = subprocess.run(
+            [pip, "install", "--quiet", "--no-index", "--find-links", whl_dir, os.path.join(whl_dir, wheel)],
+            capture_output=True,
+            text=True,
+            timeout=RELEASE_GATE_SUBPROCESS_TIMEOUT,
+        )
+        if r.returncode != 0:
+            print(f"[pack] FAIL 发布门禁：grape_cli 轮子离线安装失败: {r.stderr.strip()[-400:]}")
+            print(f"  hint: 检查 wheels 集合 ({whl_dir}) 是否包含 grape_cli 及完整依赖轮子")
+            raise SystemExit(1)
+        assert_worker_venv_entry(venv_dir)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 OUT_DIR = os.environ.get(
@@ -224,9 +484,6 @@ def _parse_dsn(dsn):
     }
 
 DB_CONNECT_TIMEOUT = int(os.environ.get("GRAPE_PACK_DB_CONNECT_TIMEOUT", "10"))
-
-RELEASE_GATE_SUBPROCESS_TIMEOUT = int(
-    os.environ.get("GRAPE_PACK_RELEASE_GATE_TIMEOUT", "300"))
 
 def _ownership_map():
     p = os.path.join(ROOT, "configs", "table_ownership.json")
@@ -764,6 +1021,8 @@ def main():
 
     print(f"[pack] 时间戳: {ts}")
     print(f"[pack] 前缀: {prefix}")
+    print("[pack] 发布门禁：worker venv-entry 断言...")
+    run_release_worker_venv_gate()
     os.makedirs(os.path.join(OUT_DIR, "staging"), exist_ok=True)
 
     print("[pack] 1/5 构建后端子包...")

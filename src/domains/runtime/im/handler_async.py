@@ -2,7 +2,7 @@
 from src.kernel.user_ids import has_user_id, norm_uid
 import re, os, asyncio, time, json, uuid
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 from typing import TYPE_CHECKING
 
@@ -1943,7 +1943,7 @@ async def _process_chat_inner_async(ctx: "BotContext", egress: "HandlerEgress",
                     _mu.finish(session_id=new_oc_session_id)
 
         record = {
-            "type": "chat", "time": datetime.utcnow().isoformat(),
+            "type": "chat", "time": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
             "success": exit_code == 0, "exit_code": exit_code,
             "actor": parsed.get("sender_id", ""),
             "account": exec_account,

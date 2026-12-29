@@ -39,6 +39,18 @@ def _insert_event(seq, status="running", event_type="a2a_event", agent_type="cod
         db.commit()
 
 
+def _seed_default_scene():
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM devops_pipeline_scene WHERE repo_key=? AND scene_id='default'",
+                  (REPO,))
+        c.execute(
+            "INSERT INTO devops_pipeline_scene (scene_id, name, repo_key, nodes_json, is_active) "
+            "VALUES ('default', 'default', ?, ?, 1)",
+            (REPO, json.dumps([{"id": "vod"}, {"id": "issue"}])))
+        db.commit()
+
+
 def _insert_task(task_id, event_seq, status="running", result_text="", created_at=None):
     with db_lock:
         c = db.cursor()
@@ -132,15 +144,8 @@ class TestCrossPipelineDedup:
 
     def test_duplicate_handoff_returns_original_event(self):
         from src.domains.runtime.routes.webhook import _cross_pipeline_handoff
-        # 目标场景须在本仓库已应用（A2A scene gate），否则在去重前即被拦截。
-        with db_lock:
-            c = db.cursor()
-            c.execute(
-                "INSERT INTO devops_pipeline_scene (scene_id, name, repo_key, "
-                "nodes_json, is_active) VALUES (?,?,?,?,1)",
-                ("default", "default", REPO, json.dumps([{"id": "vod"}])))
-            db.commit()
-        _insert_event(7306, status="running", agent_type="issue", scene_id="default")
+        _seed_default_scene()
+        _insert_event(7306, status="running", agent_type="vod", scene_id="default")
         _insert_task("task-729-cross", 7306, status="completed",
                      result_text=json.dumps({"conclusion": "Spec 已确认，交办 coding"}))
         res = _cross_pipeline_handoff(
@@ -148,17 +153,20 @@ class TestCrossPipelineDedup:
             {}, "", None, "ctx", "test729/repo", "actor")
         assert res["ok"] is False
         assert res["error"] == "duplicate_handoff"
-        # #7498(45748)：既有记录 seq 同时出现在顶层与 original_event。
         assert res["existing_seq"] == 7306
+        assert res["existing_agent"] == "vod"
+        assert "issue" in res["checked_dimensions"]
+        assert "target_agent" in res["checked_dimensions"]
         oe = res["original_event"]
         assert oe["seq"] == 7306
-        assert oe["agent"] == "issue"
+        assert oe["agent"] == "vod"
         assert oe["task_ref"]["task_id"] == "task-729-cross"
         assert oe["result_ref"]["status"] == "available"
         assert "Spec" in oe["result_ref"]["summary"]
 
     def test_non_duplicate_handoff_unaffected(self):
         from src.domains.runtime.routes.webhook import _cross_pipeline_handoff
+        _seed_default_scene()
         _insert_event(7307, status="completed", agent_type="issue", scene_id="default")
         res = _cross_pipeline_handoff(
             REPO, "729", "default", "vod",

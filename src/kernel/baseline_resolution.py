@@ -14,6 +14,8 @@
 from __future__ import annotations
 
 from src.kernel.sha_snapshot import (
+    EMPTY_REPO_FIELD,
+    ERROR_EMPTY_REPO,
     ERROR_NO_BASE_SHA,
     SNAPSHOT_FIELD,
     SNAPSHOT_REF_FIELD,
@@ -25,6 +27,7 @@ REASON_ALIGNED = "baseline_aligned"
 REASON_CONFLICT = "baseline_conflict"
 REASON_UNDECLARED = "baseline_undeclared"
 REASON_SHA_UNRESOLVED = "base_sha_unresolved"
+REASON_EMPTY_REPO = "empty_repo"
 
 SOURCE_DELIVERY = "delivery_target"
 SOURCE_SCENE_WORK_BRANCH = "scene_work_branch"
@@ -48,7 +51,7 @@ def _clean(value) -> str:
 def resolve_dispatch_baseline(*, delivery_ref: str = "", work_branch: str = "",
                               target_base_ref: str = "", repo_default: str = "",
                               resolved_sha: str = "", sha_source: str = "",
-                              sha_error: str = "") -> dict:
+                              sha_error: str = "", empty_repo: bool = False) -> dict:
     """按显式优先级解析派发基线三元并返回确定性结果与冲突标注。
 
     ``delivery_ref`` 是场景声明的需求目标交付分支，``work_branch`` 是注入到任务的
@@ -58,7 +61,9 @@ def resolve_dispatch_baseline(*, delivery_ref: str = "", work_branch: str = "",
 
     ``resolved_sha`` 为已解析到的目标 base sha；为空时按签名区分：三元全未声明归
     ``baseline_undeclared``（#7005），已有基线但 sha 不可解析归 ``base_sha_unresolved``
-    （#6874）。返回结构可直接并入卡片 payload / 任务 env。
+    （#6874）。``empty_repo=True`` 表示远端尚无任何引用（#7722）：空仓没有 base sha
+    是合法初始态，返回 ``empty_repo`` 状态且不置 unresolved。返回结构可直接并入卡片
+    payload / 任务 env。
     """
     delivery = _clean(delivery_ref)
     scene = _clean(work_branch)
@@ -83,7 +88,9 @@ def resolve_dispatch_baseline(*, delivery_ref: str = "", work_branch: str = "",
     else:
         resolved_ref, source = "", SOURCE_NONE
 
-    if conflict:
+    if empty_repo:
+        reason = REASON_EMPTY_REPO
+    elif conflict:
         reason = REASON_CONFLICT
     elif not any(candidates):
         reason = REASON_UNDECLARED
@@ -93,6 +100,9 @@ def resolve_dispatch_baseline(*, delivery_ref: str = "", work_branch: str = "",
     sha = _clean(resolved_sha)
     if sha:
         error = ""
+        unresolved = False
+    elif reason == REASON_EMPTY_REPO:
+        error = _clean(sha_error) or ERROR_EMPTY_REPO
         unresolved = False
     elif reason == REASON_UNDECLARED:
         error = _clean(sha_error) or ERROR_NO_BASE_SHA
@@ -114,6 +124,7 @@ def resolve_dispatch_baseline(*, delivery_ref: str = "", work_branch: str = "",
         SNAPSHOT_SOURCE_FIELD: _clean(sha_source) if sha else SOURCE_UNRESOLVED,
         "target_base_sha_unresolved": unresolved,
         "target_base_sha_error": error,
+        EMPTY_REPO_FIELD: bool(empty_repo),
         ANNOTATION_REASON_FIELD: reason,
         ANNOTATION_SOURCE_FIELD: source,
         ANNOTATION_CONFLICT_FIELD: conflict,
