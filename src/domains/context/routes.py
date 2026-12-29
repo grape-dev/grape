@@ -60,26 +60,43 @@ router = APIRouter(prefix="/api/context", tags=["context"],
                    route_class=_ACIRoute)
 
 
-def _envelope(request: Request, user: dict, scope: str, purpose: str, clearance: str) -> Envelope:
+def _principal(user: dict) -> str:
     auth = str(user.get("auth_type") or user.get("token_type") or "")
     uid = str(user.get("id") or "")
     if auth == "session_token":
-        principal = f"agent:{user.get('session_key') or ''}:u:{uid}"
-    elif auth == "takeover":
-        principal = f"takeover:{user.get('session_key') or ''}:u:{uid}"
-    elif auth == "internal":
-        principal = f"service:{user.get('username') or 'internal'}"
-    else:
-        principal = f"u:{uid}"
+        return f"agent:{user.get('session_key') or ''}:u:{uid}"
+    if auth == "takeover":
+        return f"takeover:{user.get('session_key') or ''}:u:{uid}"
+    if auth == "internal":
+        return f"service:{user.get('username') or 'internal'}"
+    return f"u:{uid}"
+
+
+def _envelope(request: Request, user: dict, scope: str, purpose: str, clearance: str) -> Envelope:
+    principal = _principal(user)
     try:
         requested = Visibility(clearance or Visibility.TEAM.value)
     except ValueError as exc:
         raise HTTPException(400, detail={"code": 400, "error_code": "INVALID_CLEARANCE"}) from exc
     if not scope:
         raise HTTPException(400, detail={"code": 400, "error_code": "SCOPE_REQUIRED"})
+    from src.domains.context.domain.scope import is_valid_scope
+    if not is_valid_scope(scope):
+        raise HTTPException(400, detail={"code": 400, "error_code": "INVALID_SCOPE",
+                                          "message": "scope must be repo:<provider>:<owner>/<repo> or org:<org_id>"})
+    scope = _canonical_scope(scope)
     service = _service(request)
     visibility = service.policy.resolve_clearance(user, scope, requested)
     return Envelope(principal=principal, scope=scope, purpose=purpose or "", clearance=visibility)
+
+
+def _canonical_scope(scope: str) -> str:
+    from src.domains.context.domain.scope import org_id_from_scope, repo_key_from_scope, scope_for_org, scope_for_repo
+    repo_key = repo_key_from_scope(scope)
+    if repo_key:
+        return scope_for_repo(repo_key)
+    org_id = org_id_from_scope(scope)
+    return scope_for_org(org_id) if org_id else scope
 
 
 def _service(request: Request) -> ContextService:
@@ -272,6 +289,45 @@ def _manifest_from_dict(data: dict) -> Manifest:
     )
 
 
+@router.get("/scopes", operation_id="context_scopes",
+            summary="List readable context scopes (host discovery, paged)")
+def scopes(
+    request: Request,
+    kind: str = "",
+    cursor: str = "",
+    limit: int = 50,
+    user: dict = Depends(get_current_user_or_api_key),
+):
+    from src.domains.context.adapters.scope_directory import InvalidCursor, ScopeDirectory
+
+    uid = str((user or {}).get("id") or "").strip()
+    if not uid:
+        raise HTTPException(400, detail={"code": 400, "error_code": "IDENTITY_REQUIRED"})
+    directory = getattr(request.app.state, "context_scope_directory", None)
+    if directory is None:
+        directory = ScopeDirectory(_service(request).store)
+        request.app.state.context_scope_directory = directory
+    service = _service(request)
+    principal = _principal(user) if user and user.get("id") else ""
+    filter_by = (lambda scope: service.policy.allows_discover_scope(
+        Envelope(principal=principal, scope=scope, purpose="scopes",
+                 clearance=Visibility.TEAM), scope)) if principal else None
+    try:
+        items, next_cursor, has_more = directory.list_scopes(
+            uid, kind=kind, cursor=cursor, limit=limit, scope_filter=filter_by)
+    except InvalidCursor as exc:
+        raise HTTPException(400, detail={"code": 400, "error_code": "INVALID_CURSOR",
+                                          "message": str(exc)}) from exc
+    except ValueError as exc:
+        raise HTTPException(400, detail={"code": 400, "error_code": "INVALID_SCOPE_KIND",
+                                          "message": str(exc)}) from exc
+    return {
+        "items": items,
+        "next_cursor": next_cursor,
+        "has_more": has_more,
+    }
+
+
 @router.get("/capabilities", operation_id="context_capabilities", summary="Context engine capabilities")
 def capabilities(request: Request, user: dict = Depends(get_current_user_or_api_key)):
     caps = _service(request).capabilities()
@@ -292,7 +348,7 @@ def resolve(body: ResolveBody, request: Request, user: dict = Depends(get_curren
     env = _envelope(request, user, body.scope, body.purpose or "resolve", body.clearance)
     state = service.resolve(env)
     if state is None:
-        return {"scope": body.scope, "current_version": None, "ceiling": None}
+        return {"scope": env.scope, "current_version": None, "ceiling": None}
     session_key = str(user.get("session_key") or "").strip()
     if session_key.startswith("takeover:"):
         session_key = session_key[len("takeover:"):]
@@ -324,7 +380,7 @@ def ceiling(body: CeilingBody, request: Request, user: dict = Depends(get_curren
         raise _error(exc) from exc
     if not changed:
         raise HTTPException(403, detail={"code": 403, "error_code": "CONTEXT_DENIED"})
-    return {"scope": body.scope, "ceiling": value.value}
+    return {"scope": env.scope, "ceiling": value.value}
 
 
 @router.get("/read", operation_id="context_read", summary="Read one context artifact")

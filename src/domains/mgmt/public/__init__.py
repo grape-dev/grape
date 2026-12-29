@@ -7203,6 +7203,18 @@ def member_org_ids(user_id) -> set:
     return _impl(user_id)
 
 
+def repo_org_ids(repo_key: str) -> list[str]:
+    from src.domains.mgmt.user.org_db import repo_org_ids as _impl
+
+    return _impl(repo_key)
+
+
+def user_context_repo_keys(user_id) -> set:
+    from src.domains.mgmt.repo_visibility import user_context_repo_keys as _impl
+
+    return _impl(user_id)
+
+
 def org_managed_repos(user_id, org_id: str = "") -> list[dict]:
     from src.domains.mgmt.repo_visibility import org_managed_repos as _impl
 

@@ -270,7 +270,7 @@ PUBLIC_PRIMITIVES: dict[str, tuple[str, ...]] = {
         "platform_login_by_user_id_any_read", "inbound_dedup_load", "inbound_dedup_apply_batch", "notify_pref_rows_any",
         "notify_pref_list_by_user_any", "notify_pref_list_by_users_any", "notify_pref_save_any", "notify_pref_delete_repo_any",
         "default_fallback_scene", "scene_recommend_config", "repo_secret_encrypt", "is_org_personal_read",
-        "member_org_ids", "org_managed_repos", "repo_readable_by_membership", "has_user_repo_relation",
+        "member_org_ids", "repo_org_ids", "user_context_repo_keys", "org_managed_repos", "repo_readable_by_membership", "has_user_repo_relation",
         "visible_repo_keys", "get_node_by_tag", "skill_dispatch_binding_error", "get_grape_account_by_id_read",
         "scene_options_for_repos", "sandbox_provider_governance_by_credential", "update_sandbox_worker_capabilities", "claim_sandbox_probe_job",
         "report_sandbox_probe_job", "sandbox_probe_job_provider", "sandbox_probe_job_context", "renew_sandbox_probe_job",

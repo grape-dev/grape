@@ -12881,3 +12881,7 @@ register_migration(
     fn=_fn_feedback_voice_columns,
     post_check=_postcheck_feedback_voice_columns,
 )
+from src.domains.mgmt.migrations.context_scope_indexes import (
+    MIGRATION as _M_CONTEXT_SCOPE_INDEXES,
+)
+register_migration(**_M_CONTEXT_SCOPE_INDEXES)
