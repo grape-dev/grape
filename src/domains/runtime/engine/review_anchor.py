@@ -303,7 +303,7 @@ def post_fallback_pr_comment(repo_key: str, repository: str, pr_number,
         log.warning(f"review anchor: fallback comment skipped (no bot token) "
                     f"repo={repo_key} pr=#{pr_number}")
         try:
-            from src.domains.mgmt.auth.audit import log_audit
+            from src.domains.mgmt.public import log_audit
             log_audit("repo_comment_owner_fallback", detail={
                 "repo_key": repo_key, "number": str(pr_number),
                 "agent_type": agent_type or "",

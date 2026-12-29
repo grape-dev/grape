@@ -51,6 +51,34 @@ _SOURCE_TO_LEVEL = {"rc": "repo_bot", "global": "global_bot", "user": "user"}
 
 def resolve_credential_detailed(repo_key: str, provider: "VCSProviderPort | None" = None,
                                 probe: bool = False) -> "CredentialResolution | None":
+    import time
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    from src.kernel.agent_identity_metrics import observe
+    _start = time.monotonic()
+    _outcome = "error"
+    _prov = str(repo_key or "").split(":", 1)[0].strip().lower()
+    try:
+        with feature_span("repo.agent_identity.credential_resolve",
+                          {"provider": _prov}), \
+                feature_profile({"feature": "repo_agent_identity",
+                                 "operation": "credential_resolve",
+                                 "provider": _prov}):
+            res = _resolve_credential_detailed_impl(
+                repo_key, provider=provider, probe=probe)
+            _outcome = str(
+                (getattr(res, "agent_identity", "") if res else "")
+                or (getattr(res, "error_code", "") if res else "")
+                or "none")
+            return res
+    finally:
+        observe("credential_resolve", outcome=_outcome, provider=_prov,
+                elapsed=time.monotonic() - _start)
+
+
+def _resolve_credential_detailed_impl(
+        repo_key: str, provider: "VCSProviderPort | None" = None,
+        probe: bool = False) -> "CredentialResolution | None":
     """凭据读侧单点解析器（固定顺序 + 原因码 + 来源日志）。
 
     固定顺序（Spec，与执行链策略序一致）：仓库级 bot（grape_t_repo_credentials,

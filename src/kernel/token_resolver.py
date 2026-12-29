@@ -136,14 +136,14 @@ def _provider_status_meta_key(provider, name: str) -> str:
             key = provider.global_bot_status_meta_key()
             if key:
                 return str(key)
-        except Exception:
-            pass
+        except Exception as e:
+            log.warning(f"provider status meta key lookup failed provider={name}: {e}")
     return f"global_{name}_bot_token_status" if name else ""
 
 
-_GLOBAL_BOT_CONFIG_CACHE_TTL = 5.0
-_GLOBAL_BOT_CONFIG_CACHE_NEG_TTL = 1.0
-_GLOBAL_BOT_CONFIG_CACHE_MAX = 256
+_GLOBAL_BOT_CONFIG_CACHE_TTL = 5.0  # 来源=五源登记：<undecided: 需要全局 bot 配置变更频率与缓存陈旧容忍度测量>。登记见 docs/issue-8312/pending-values.md。
+_GLOBAL_BOT_CONFIG_CACHE_NEG_TTL = 1.0  # 来源=五源登记：<undecided: 需要全局 bot 未配置状态变更频率与缓存陈旧容忍度测量>。登记见 docs/issue-8312/pending-values.md。
+_GLOBAL_BOT_CONFIG_CACHE_MAX = 256  # 来源=五源登记：<undecided: 需要全局 bot 配置缓存条目规模与内存预算测量>。登记见 docs/issue-8312/pending-values.md。
 _GLOBAL_BOT_CONFIG_CACHE: dict = {}
 
 
@@ -244,8 +244,8 @@ def global_bot_identity_preferred(repo_key: str) -> bool:
         return False
 
 
-_USER_IDENTITY_AUDIT_TTL = 60.0
-_USER_IDENTITY_AUDIT_MAX = 1024
+_USER_IDENTITY_AUDIT_TTL = 60.0  # 来源=五源登记：<undecided: 需要身份回退事件频率统计与审计完整性要求测量>。登记见 docs/issue-8312/pending-values.md。
+_USER_IDENTITY_AUDIT_MAX = 1024  # 来源=五源登记：<undecided: 需要身份审计去重键规模与内存预算测量>。登记见 docs/issue-8312/pending-values.md。
 _USER_IDENTITY_AUDIT_AT: dict = {}
 
 
@@ -307,6 +307,27 @@ def get_bot_identity_token(repo_key: str) -> str:
     Agent 身份链不看 host_user_id：先仓库级 bot 行，再已配置的全局 bot；
     两者都取不到即返回空串，由调用方按平台 bot 配置决定阻断或显式个人身份。
     """
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    from src.kernel.agent_identity_metrics import observe
+    _start = time.monotonic()
+    _outcome = "error"
+    _prov = str(repo_key or "").split(":", 1)[0].strip().lower()
+    try:
+        with feature_span("repo.agent_identity.bot_identity_token",
+                          {"provider": _prov}), \
+                feature_profile({"feature": "repo_agent_identity",
+                                 "operation": "bot_identity_token",
+                                 "provider": _prov}):
+            token = _get_bot_identity_token_impl(repo_key)
+            _outcome = "bot" if token else "missing"
+            return token
+    finally:
+        observe("token_resolve", outcome=_outcome, provider=_prov,
+                elapsed=time.monotonic() - _start)
+
+
+def _get_bot_identity_token_impl(repo_key: str) -> str:
     from src.kernel.repo_key import to_repo_key
     rk = to_repo_key(repo_key or "")
     if not rk:
@@ -825,6 +846,27 @@ def detect_and_mark_expired(repo_key: str) -> str:
 
 
 def resolve_exec_token(repo_key: str) -> TokenResult:
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    from src.kernel.agent_identity_metrics import observe
+    _start = time.monotonic()
+    _outcome = "error"
+    _prov = str(repo_key or "").split(":", 1)[0].strip().lower()
+    try:
+        with feature_span("repo.agent_identity.token_resolve",
+                          {"provider": _prov}), \
+                feature_profile({"feature": "repo_agent_identity",
+                                 "operation": "token_resolve",
+                                 "provider": _prov}):
+            res = _resolve_exec_token_impl(repo_key)
+            _outcome = str(res.agent_identity or res.stage or "none")
+            return res
+    finally:
+        observe("token_resolve", outcome=_outcome, provider=_prov,
+                elapsed=time.monotonic() - _start)
+
+
+def _resolve_exec_token_impl(repo_key: str) -> TokenResult:
     if not repo_key:
         return TokenResult(token="", level="", repo_key="",
                            attribution=CREDENTIAL_ATTRIBUTION_UNATTRIBUTED,

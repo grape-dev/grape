@@ -1,4 +1,3 @@
-import inspect
 from fastapi.testclient import TestClient
 
 from src.api.main import app
@@ -48,9 +47,6 @@ def test_agent_identity_inventory_blocked_and_repair_endpoints(monkeypatch):
         assert repair_calls == [("gitee", True)]
     finally:
         _cleanup()
-
-    src = inspect.getsource(repos_mod.host_repo)
-    assert "agent_identity=_gh_agent_identity" not in src
 
 
 def test_add_managed_repo_preserves_host_and_secret_when_extra_column_unknown():

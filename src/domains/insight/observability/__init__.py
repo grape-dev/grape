@@ -162,6 +162,9 @@ _install_provider_empty_metrics(registry)
 from src.kernel.repo_identity_metrics import install as _install_repo_identity_metrics
 
 _install_repo_identity_metrics(registry)
+from src.kernel.agent_identity_metrics import install as _install_agent_identity_metrics
+
+_install_agent_identity_metrics(registry)
 from src.kernel.webhook_metrics import install as _install_webhook_metrics
 
 _install_webhook_metrics(registry)

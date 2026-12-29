@@ -44,6 +44,9 @@ from src.domains.mgmt.user.repo_ownership import (
     _vcs_tier_enabled,
 )
 from src.kernel.vcs_token_metrics import record_auth_failure_safe
+from src.kernel.otel import feature_span
+from src.kernel.profiling import feature_profile
+from src.kernel.agent_identity_metrics import observe as _observe_agent_identity
 from src.domains.mgmt.user.org_db import transfer_managed_repo_to_org
 from src.domains.mgmt.user.db import update_managed_repo_bot_token, update_managed_repo_bot_username, repo_has_bot_credential, resolve_managed_repo_key
 from src.domains.mgmt.user.repo_naming import validate_repo_name
@@ -107,6 +110,8 @@ REPO_PROBE_INTERVAL = int(os.environ.get("REPO_PROBE_INTERVAL", "300") or 0)
 
 PROBE_STALE_BATCH_DEFAULT = 2
 PROBE_STALE_BATCH_MAX = 20
+BLOCKED_LIST_DEFAULT_LIMIT = 200  # 来源=五源登记：<undecided: 需要存量阻断仓规模分布与接口响应大小预算测量>。登记见 docs/issue-8312/pending-values.md。
+BLOCKED_LIST_MAX_LIMIT = 500  # 来源=五源登记：<undecided: 需要存量阻断仓规模分布与接口响应大小预算测量>。登记见 docs/issue-8312/pending-values.md。
 
 
 def _resolve_probe_stale_batch(raw=None) -> int:
@@ -1770,7 +1775,6 @@ def create_new_repo(body: CreateRepoBody, user: dict = Depends(require_no_sessio
         
         
         
-        import secrets as _secrets
         _repo_key = to_repo_key(full_name, provider=provider)
         _create_global_bot_token = _hcfg["bot_token"]
         _use_path_b = resolve_use_path_b(_hcfg, _create_global_bot_token)
@@ -2809,9 +2813,6 @@ def _audit_agent_identity_event(repo_key: str, provider: str, agent_identity: st
         log.warning(f"audit agent identity failed repo={repo_key}: {e}")
 
 
-_MAINTAINER_ACCESS_LEVEL = 40
-
-
 def _new_webhook_secret() -> str:
     """#5374: per-repo random webhook secret, never the bot token."""
     import secrets
@@ -2824,27 +2825,6 @@ def _persist_repo_bot_binding(repo_key: str, bot_username: str, bot_token: str) 
     update_managed_repo_bot_username(repo_key, bot_username)
     set_repo_bot_credential_encrypted(repo_key, bot_token)
     return True
-
-
-def _bot_permission_maintainer(provider, bot_token: str, owner: str, repo_name: str,
-                               bot_username: str) -> "tuple[bool, int]":
-    try:
-        _perm = provider.get_collaborator_permission(
-            bot_token, owner, repo_name, bot_username)
-    except Exception:
-        return False, 0
-    if isinstance(_perm, dict):
-        try:
-            _level = int(_perm.get("access_level") or 0)
-        except (TypeError, ValueError):
-            _level = 0
-        _role = str(_perm.get("role") or _perm.get("role_name") or "").lower()
-        _ok = bool(_perm.get("is_maintainer")) or _level >= _MAINTAINER_ACCESS_LEVEL \
-            or _role in ("admin", "maintain", "maintainer")
-        return _ok, _level
-    if isinstance(_perm, str):
-        return _perm.strip().lower() in ("admin", "maintain", "maintainer"), 0
-    return False, 0
 
 
 def _raise_bot_permission_required(repo_key: str, provider: str, step: str, *,
@@ -2860,8 +2840,8 @@ def _raise_bot_permission_required(repo_key: str, provider: str, step: str, *,
             "access_level": int(access_level or 0),
             "credential_level": credential_level,
             "agent_identity": "blocked"})
-    except Exception:
-        pass
+    except Exception as e:
+        log.warning(f"bot permission audit failed repo={repo_key} provider={provider}: {e}")
     if mark is not None:
         mark("bot_missing", "check_bot", "全局机器人已配置但凭据不可用")
     raise HTTPException(
@@ -3233,7 +3213,6 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
                 credential_level="global_bot", mark=_gh_mark)
 
         _gh_use_path_b = not _gh_bot_token
-        import secrets as _secrets
         from src.domains.mgmt.user.db import (
             clear_managed_repo_webhook_token as _clear_gh_webhook_token,
             get_webhook_secret as _gh_stored_secret_of)
@@ -3522,7 +3501,6 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
         
         webhook_token = _path_b_owner_token()
         
-        import secrets as _secrets
         _webhook_secret = _new_webhook_secret()
     else:
         
@@ -3586,7 +3564,6 @@ def host_repo(body: RepoAction, user: dict = Depends(require_no_session_token), 
         
         
         
-        import secrets as _secrets
         
         
         
@@ -4211,7 +4188,6 @@ def repair_host(owner: str, repo: str, provider: str = Query("", description="�
     
     
     _owner_webhook = _owner_webhook_mode(_cfg, _use_path_b)
-    import secrets as _secrets
     _webhook_secret = _new_webhook_secret() if _owner_webhook else ""
 
     
@@ -4510,8 +4486,19 @@ def _schedule_managed_repo_metadata_refresh(user: dict, repos: list[dict]) -> No
 def list_agent_identity_inventory(provider: str = "gitcode",
                                   user: dict = Depends(require_admin)):
     from src.domains.mgmt.user.repo_manager import inventory_owner_fallback_repos
-    rows = inventory_owner_fallback_repos(provider)
-    return {"provider": provider, "repos": rows, "count": len(rows)}
+    _start = time.monotonic()
+    _outcome = "error"
+    try:
+        with feature_span("repo.agent_identity.inventory", {"provider": provider}), \
+                feature_profile({"feature": "repo_agent_identity",
+                                 "operation": "inventory",
+                                 "provider": provider}):
+            rows = inventory_owner_fallback_repos(provider)
+            _outcome = "ok"
+            return {"provider": provider, "repos": rows, "count": len(rows)}
+    finally:
+        _observe_agent_identity("inventory", outcome=_outcome, provider=provider,
+                                elapsed=time.monotonic() - _start)
 
 
 @router.post("/agent-identity/repair", operation_id="repos_identity_repair",
@@ -4521,7 +4508,19 @@ def run_agent_identity_repair(body: dict, user: dict = Depends(require_admin)):
     from src.domains.mgmt.user.repo_manager import repair_owner_fallback_repos
     provider = str((body or {}).get("provider") or "gitcode")
     dry_run = bool((body or {}).get("dry_run", True))
-    return repair_owner_fallback_repos(provider, dry_run=dry_run)
+    _start = time.monotonic()
+    _outcome = "error"
+    try:
+        with feature_span("repo.agent_identity.repair", {"provider": provider}), \
+                feature_profile({"feature": "repo_agent_identity",
+                                 "operation": "repair",
+                                 "provider": provider}):
+            result = repair_owner_fallback_repos(provider, dry_run=dry_run)
+            _outcome = "ok"
+            return result
+    finally:
+        _observe_agent_identity("repair", outcome=_outcome, provider=provider,
+                                elapsed=time.monotonic() - _start)
 
 
 @router.get("/agent-identity/blocked", operation_id="repos_blocked_identities",
@@ -4529,22 +4528,32 @@ def run_agent_identity_repair(body: dict, user: dict = Depends(require_admin)):
             description="Management visibility for path B upgrade blocked repos.")
 def list_blocked_agent_identity_repos(provider: str = "",
                                       offset: int = Query(0, ge=0),
-                                      limit: int = Query(200, ge=1, le=500),
+                                      limit: int = Query(BLOCKED_LIST_DEFAULT_LIMIT, ge=1, le=BLOCKED_LIST_MAX_LIMIT),
                                       user: dict = Depends(require_org_member)):
-    org_id = str(user.get("org_id", "") or "")
-    _personal_org = False
-    if org_id:
-        try:
-            from src.domains.mgmt.user.org_db import is_org_personal
-            _personal_org = bool(is_org_personal(org_id))
-        except Exception:
+    _start = time.monotonic()
+    _outcome = "error"
+    try:
+        with feature_span("repo.agent_identity.blocked", {"provider": provider}), \
+                feature_profile({"feature": "repo_agent_identity",
+                                 "operation": "blocked",
+                                 "provider": provider}):
+            org_id = str(user.get("org_id", "") or "")
             _personal_org = False
-    rows = user_db.get_path_b_blocked_repos(
-        provider, user_id=str(user.get("id") or ""), org_id=org_id,
-        personal_org=_personal_org, offset=offset, limit=limit)
-    return {"provider": provider, "blocked_repos": rows,
-            "count": len(rows)}
-
+            if org_id:
+                try:
+                    from src.domains.mgmt.user.org_db import is_org_personal
+                    _personal_org = bool(is_org_personal(org_id))
+                except Exception:
+                    _personal_org = False
+            rows = user_db.get_path_b_blocked_repos(
+                provider, user_id=str(user.get("id") or ""), org_id=org_id,
+                personal_org=_personal_org, offset=offset, limit=limit)
+            _outcome = "ok"
+            return {"provider": provider, "blocked_repos": rows,
+                    "count": len(rows)}
+    finally:
+        _observe_agent_identity("blocked", outcome=_outcome, provider=provider,
+                                elapsed=time.monotonic() - _start)
 
 def _derived_agent_identity(repo_key: str, has_bot: bool, hosted: bool,
                             blocked_keys: set) -> str:

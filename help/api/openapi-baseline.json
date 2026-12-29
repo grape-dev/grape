@@ -54183,8 +54183,8 @@
     "track",
     "version"
   ],
-  "x-source-commit": "34724a28c5",
-  "x-generated-at": "2026-12-29T00:55:51.418590+00:00",
-  "change_reason": "sync dev tip 3dc38356ae (batch incl. Issue #8137 skill_bound/event_type, with user-defined observability dashboards and voice feedback (#8142)) contract | Issue #8312: agent identity inventory/repair/blocked endpoints",
-  "updated_at": "2026-12-29T00:56:25.492246+00:00"
+  "x-source-commit": "78892434dac99f031eafdd78fbd9d7f25e346f13",
+  "x-generated-at": "2026-12-29T01:24:48.429019+00:00",
+  "change_reason": "Issue #8312: agent identity inventory/repair/blocked endpoints; preserves #8142 voice feedback contract note",
+  "updated_at": "2026-12-29T01:25:12.280977+00:00"
 }

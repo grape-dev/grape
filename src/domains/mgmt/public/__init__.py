@@ -7682,6 +7682,13 @@ def log_audit(event_type: str, user_id: 'str | int' = 0, operator_id: 'str | int
     return _impl(event_type, user_id=user_id, operator_id=operator_id, ip=ip, detail=detail)
 
 
+def count_recent_events(event_type: str, since_seconds: float = 86400,
+                        repo_key: str = "") -> int:
+    from src.domains.mgmt.auth.audit import count_recent_events as _impl
+
+    return _impl(event_type, since_seconds=since_seconds, repo_key=repo_key)
+
+
 def encrypt(plaintext: str) -> str:
     from src.domains.mgmt.auth.credential_crypto import encrypt as _impl
 

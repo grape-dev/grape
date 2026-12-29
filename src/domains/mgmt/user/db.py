@@ -4415,8 +4415,8 @@ def get_github_token(repo_key: str = "") -> str:
             from src.kernel.token_resolver import global_bot_identity_required
             if global_bot_identity_required(repo_key):
                 return ""
-        except Exception:
-            pass
+        except Exception as e:
+            log.warning(f"get_github_token: global bot identity check failed repo={repo_key}: {e}")
         if owner:
             from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_username, get_user_identities_with_tokens
             acc = get_grape_account_by_username(owner)
@@ -4639,19 +4639,42 @@ def _update_repo_bot_token(repo_key: str, bot_token: str, provider: str = "gitco
     except Exception as e:
         log.warning(f"_update_repo_bot_token: update failed: {e}")
 
+AUTO_UPGRADE_BLOCK_DELAY_SECONDS = 0.5  # 来源=五源登记：<undecided: 需要上游 429 限流阈值与单次权限探测耗时分布测量>。登记见 docs/issue-8312/pending-values.md。
+AUTO_UPGRADE_SUCCESS_DELAY_SECONDS = 1.0  # 来源=五源登记：<undecided: 需要上游 429 限流阈值与单次升级写入耗时分布测量>。登记见 docs/issue-8312/pending-values.md。
+
+
 def auto_upgrade_path_b_repos(provider: str, bot_token: str, bot_username: str):
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    from src.kernel.agent_identity_metrics import observe
+    import time as _time
+    _start = _time.monotonic()
+    _outcome = "error"
+    try:
+        with feature_span("repo.agent_identity.auto_upgrade",
+                          {"provider": provider}), \
+                feature_profile({"feature": "repo_agent_identity",
+                                 "operation": "auto_upgrade",
+                                 "provider": provider}):
+            result = _auto_upgrade_path_b_repos_impl(provider, bot_token, bot_username)
+            _outcome = "blocked" if result.get("blocked") else (
+                "upgraded" if result.get("upgraded") else "ok")
+            return result
+    finally:
+        observe("auto_upgrade", outcome=_outcome, provider=provider,
+                elapsed=_time.monotonic() - _start)
+
+
+def _auto_upgrade_path_b_repos_impl(provider: str, bot_token: str, bot_username: str):
     """存量 path B 仓库补齐 bot 身份；补不齐的进入阻断清单并写审计。"""
     import time
-    from src.domains.mgmt.auth.audit import log_audit
-    from src.domains.mgmt.user.repo_manager import ensure_bot_maintainer
+    from src.domains.mgmt.user.repo_manager import (
+        persist_path_b_blocked_reports, repair_path_b_repo_identity)
     log.info(f"auto_upgrade_path_b_repos: starting for provider={provider}, repos to check")
     repos = _query_path_b_repos(provider)
     if not repos:
         log.info(f"auto_upgrade_path_b_repos: no path B repos to upgrade for {provider}")
-        try:
-            set_meta_value(f"path_b_blocked_repos_{provider}", "[]")
-        except Exception as e:
-            log.warning(f"auto_upgrade_path_b_repos: clear blocked meta failed provider={provider}: {e}")
+        persist_path_b_blocked_reports(provider, [], audit_reason="auto_upgrade")
         return {"upgraded": [], "blocked": []}
     log.info(f"auto_upgrade_path_b_repos: {len(repos)} path B repos to upgrade for {provider}")
     upgraded = 0
@@ -4659,50 +4682,33 @@ def auto_upgrade_path_b_repos(provider: str, bot_token: str, bot_username: str):
 
     def _block(_repo_key: str, _reason: str) -> None:
         blocked.append({"repo_key": _repo_key, "reason": _reason})
-        log_audit("path_b_blocked", detail={
-            "repo_key": _repo_key, "provider": provider, "reason": _reason,
-            "mode": "enforce", "credential_level": "none", "agent_identity": "blocked"})
-        time.sleep(0.5)
+        time.sleep(AUTO_UPGRADE_BLOCK_DELAY_SECONDS)
 
     for repo in repos:
         _rk = repo.get("repo_key") or ""
         try:
-            host_user_id = repo["host_user_id"]
-            host_token = ""
-            from src.api.deps import get_user_token_for
-            from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
-            acc = get_grape_account_by_id(host_user_id)
-            if acc and acc.get("username"):
-                host_token = get_user_token_for(acc["username"], host_user_id, provider=provider) or ""
-            if not host_token:
-                _block(_rk, "host_token_missing")
-                continue
+            def _persist(_provider, _row, _host_token, _rk=_rk):
+                _new_hook_id = _rebuild_webhook_with_bot_token(_rk, bot_token, provider)
+                if not _new_hook_id:
+                    return "webhook_rebuild_failed"
+                _update_repo_bot_token(
+                    _rk, bot_token, provider,
+                    webhook_token=bot_token, webhook_id=_new_hook_id,
+                    preserve_webhook_secret=True,
+                    webhook_url=_webhook_url_for_provider(get_webhook_url(), provider))
+                return True
 
-            owner = repo["repo_owner"]
-            repo_name = repo["repo_name"]
-            out = ensure_bot_maintainer(provider, owner, repo_name, bot_token,
-                                        bot_username, host_token)
+            out = repair_path_b_repo_identity(
+                provider, repo, bot_token, bot_username, persist_cb=_persist)
             if not out.get("ok"):
-                _reason = str(out.get("reason") or out.get("bot_status") or "bot_permission_required")
-                if _reason not in ("host_token_missing",):
-                    _reason = "bot_permission_required"
-                _block(_rk, _reason)
+                _block(_rk, str(out.get("reason") or "bot_permission_required"))
                 continue
-
-            _new_hook_id = _rebuild_webhook_with_bot_token(_rk, bot_token, provider)
-            if not _new_hook_id:
-                _block(_rk, "webhook_rebuild_failed")
-                continue
-            _update_repo_bot_token(_rk, bot_token, provider,
-                                   webhook_token=bot_token, webhook_id=_new_hook_id,
-                                   preserve_webhook_secret=True,
-                                   webhook_url=_webhook_url_for_provider(get_webhook_url(), provider))
             upgraded += 1
             try:
                 update_managed_repo_bot_username(_rk, bot_username)
             except Exception as e:
                 log.warning(f"auto_upgrade_path_b_repos: update bot username failed repo={_rk}: {e}")
-            time.sleep(1)
+            time.sleep(AUTO_UPGRADE_SUCCESS_DELAY_SECONDS)
         except Exception as e:
             _block(_rk, f"upgrade_failed:{type(e).__name__}")
             log.warning(f"auto_upgrade_path_b_repos: upgrade failed for {_rk}: {type(e).__name__}")
@@ -4711,14 +4717,8 @@ def auto_upgrade_path_b_repos(provider: str, bot_token: str, bot_username: str):
              f"blocked={len(blocked)}")
     if upgraded > 0:
         log.info(f"auto_upgrade_path_b_repos: {upgraded} repos upgraded to bot identity for {provider}.")
-    try:
-        import json as _json
-        set_meta_value(f"path_b_blocked_repos_{provider}",
-                       _json.dumps(blocked, ensure_ascii=False))
-    except Exception as e:
-        log.warning(f"auto_upgrade_path_b_repos: persist blocked meta failed provider={provider}: {e}")
+    persist_path_b_blocked_reports(provider, blocked, audit_reason="auto_upgrade")
     return {"upgraded": upgraded, "blocked": blocked}
-
 
 def get_agent_bot_token(repo_key: str) -> str:
     """获取 Agent 执行的 GitCode Bot Token（兼容包装，统一走 get_gitcode_token）"""

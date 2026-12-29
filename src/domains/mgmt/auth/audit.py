@@ -403,6 +403,33 @@ def log_audit(
         log.warning(f"Audit log failed: {e}")
 
 
+def count_recent_events(event_type: str, since_seconds: float = 86400,
+                        repo_key: str = "") -> int:
+    try:
+        import time
+        cutoff = time.strftime(
+            "%Y-%m-%d %H:%M:%S",
+            time.localtime(time.time() - float(since_seconds or 0)))
+        with db_lock:
+            c = db.cursor()
+            c.execute(
+                "SELECT detail FROM audit_logs WHERE event_type=? AND created_at>=?",
+                (event_type, cutoff))
+            rows = c.fetchall()
+        total = 0
+        for (raw,) in rows:
+            try:
+                detail = json.loads(raw) if raw else {}
+            except (TypeError, ValueError):
+                detail = {}
+            if repo_key and str((detail or {}).get("repo_key") or "") != str(repo_key):
+                continue
+            total += 1
+        return total
+    except Exception:
+        return 0
+
+
 def mask_email(email: str) -> str:
     if not email or "@" not in email:
         return email

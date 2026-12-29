@@ -452,6 +452,8 @@ class TestHostRepoGithubBehavior:
             f"github_webhook_token 列应写空串（验签走 secret），实际 {row!r}")
         assert row.get("webhook_secret") == secret, "落库 secret 必须与建 hook 用的一致"
         assert row.get("webhook_id") == 4787
+        assert "agent_identity" not in row, (
+            f"github 托管不得向 managed_repos 传未知 agent_identity 列: {row!r}")
 
         self._clean()
 

@@ -3175,8 +3175,8 @@ def _collab_family(provider: str) -> str:
         _fam = str(getattr(_ad, "collaborator_family", "") or "")
         if _fam:
             return _fam
-    except Exception:
-        pass
+    except Exception as e:
+        log.warning(f"collaborator family resolve failed provider={provider}: {e}")
     return _dialect_of(provider)
 
 
@@ -3198,6 +3198,7 @@ def get_collaborator_funcs(provider: str):
 
 # ── bot 权限判定 / 邀请接受家族（B 批续，2026-11-13）：与协作者家族同轴分派 ──
 _BOT_MAINTAINER_ROLES = ("admin", "maintain")
+REPAIR_THROTTLE_SECONDS = 0.2  # 来源=五源登记：<undecided: 需要上游 429 限流阈值与实测单次邀请/权限探测耗时分布测量>。登记见 docs/issue-8312/pending-values.md。
 _BOT_MAINTAINER_ACCESS_LEVEL = 40
 _BOT_AGENT_WRITE_ROLES = ("push", "maintain", "admin")
 _BOT_AGENT_WRITE_ACCESS_LEVEL = 30
@@ -3787,6 +3788,30 @@ def vcs_user_permission(provider: str, token: str, owner: str, repo: str, login:
 def ensure_bot_maintainer(provider: str, owner: str, repo: str,
                           bot_token: str, bot_username: str, owner_token: str,
                           accept_fn=None) -> dict:
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    from src.kernel.agent_identity_metrics import observe
+    _start = time.monotonic()
+    _outcome = "error"
+    try:
+        with feature_span("repo.agent_identity.ensure_bot_maintainer",
+                          {"provider": provider}), \
+                feature_profile({"feature": "repo_agent_identity",
+                                 "operation": "ensure_bot_maintainer",
+                                 "provider": provider}):
+            out = _ensure_bot_maintainer_impl(
+                provider, owner, repo, bot_token, bot_username, owner_token,
+                accept_fn=accept_fn)
+            _outcome = str(out.get("bot_status") or "ok")
+            return out
+    finally:
+        observe("ensure_bot_maintainer", outcome=_outcome, provider=provider,
+                elapsed=time.monotonic() - _start)
+
+
+def _ensure_bot_maintainer_impl(provider: str, owner: str, repo: str,
+                                bot_token: str, bot_username: str,
+                                owner_token: str, accept_fn=None) -> dict:
     """owner 令牌邀请 bot → 接受邀请 → 复核 Maintainer（>=40 或 GitHub maintain/admin）。"""
     out = {"ok": False, "bot_status": "not_configured",
            "access_level": 0, "reason": ""}
@@ -3869,7 +3894,88 @@ def ensure_bot_maintainer(provider: str, owner: str, repo: str,
     return out
 
 
+def resolve_path_b_host_token(host_user_id, provider: str,
+                              host_token_getter=None) -> str:
+    if callable(host_token_getter):
+        return host_token_getter(host_user_id) or ""
+    from src.api.deps import get_user_token_for
+    from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
+    acc = get_grape_account_by_id(host_user_id)
+    if acc and acc.get("username"):
+        return get_user_token_for(acc["username"], host_user_id, provider=provider) or ""
+    return ""
+
+
+def repair_path_b_repo_identity(provider: str, repo_row: dict, bot_token: str,
+                                bot_username: str, *, host_token_getter=None,
+                                persist_cb=None) -> dict:
+    host_token = resolve_path_b_host_token(
+        repo_row.get("host_user_id"), provider, host_token_getter)
+    if not host_token:
+        return {"ok": False, "reason": "host_token_missing"}
+    owner = str(repo_row.get("repo_owner") or "")
+    repo = str(repo_row.get("repo_name") or "")
+    out = ensure_bot_maintainer(provider, owner, repo, bot_token,
+                                bot_username, host_token)
+    if not out.get("ok"):
+        reason = str(out.get("reason") or out.get("bot_status") or "bot_permission_required")
+        if reason not in ("host_token_missing",):
+            reason = "bot_permission_required"
+        return {"ok": False, "reason": reason}
+    if callable(persist_cb):
+        persisted = persist_cb(provider, repo_row, host_token)
+        if isinstance(persisted, str) and persisted:
+            return {"ok": False, "reason": persisted}
+        if persisted is False:
+            return {"ok": False, "reason": "persist_failed"}
+    return {"ok": True, "reason": "", "host_token": host_token}
+
+
+def persist_path_b_blocked_reports(provider: str, blocked: list[dict], *,
+                                   audit_reason: str = "repair_owner_fallback") -> None:
+    try:
+        import json as _json
+        from src.domains.mgmt.user.db import set_meta_value as _set_meta
+        _set_meta(f"path_b_blocked_repos_{provider}",
+                  _json.dumps(blocked, ensure_ascii=False))
+    except Exception as e:
+        log.warning(f"persist path_b blocked meta failed provider={provider}: {e}")
+    if not blocked:
+        return
+    try:
+        from src.domains.mgmt.auth.audit import log_audit as _log_audit
+        for item in blocked:
+            _log_audit("path_b_blocked", detail={
+                "repo_key": str(item.get("repo_key") or ""),
+                "provider": provider, "reason": str(item.get("reason") or ""),
+                "mode": "enforce", "credential_level": "none",
+                "agent_identity": "blocked", "source": audit_reason,
+            })
+    except Exception as e:
+        log.warning(f"audit path_b blocked failed provider={provider}: {e}")
+
+
 def inventory_owner_fallback_repos(provider: str = "gitcode") -> list[dict]:
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    from src.kernel.agent_identity_metrics import observe
+    _start = time.monotonic()
+    _outcome = "error"
+    try:
+        with feature_span("repo.agent_identity.inventory",
+                          {"provider": provider}), \
+                feature_profile({"feature": "repo_agent_identity",
+                                 "operation": "inventory",
+                                 "provider": provider}):
+            rows = _inventory_owner_fallback_repos_impl(provider)
+            _outcome = "ok"
+            return rows
+    finally:
+        observe("inventory", outcome=_outcome, provider=provider,
+                elapsed=time.monotonic() - _start)
+
+
+def _inventory_owner_fallback_repos_impl(provider: str = "gitcode") -> list[dict]:
     """盘点 host_user_id>0 且无仓库级 bot 凭据的存量托管仓。"""
     from src.domains.mgmt.user.db import _query_path_b_repos, get_path_b_blocked_repos
     rows = _query_path_b_repos(provider)
@@ -3891,9 +3997,34 @@ def inventory_owner_fallback_repos(provider: str = "gitcode") -> list[dict]:
 
 def repair_owner_fallback_repos(provider: str = "gitcode", *, dry_run: bool = True,
                                 host_token_getter=None) -> dict:
+    from src.kernel.otel import feature_span
+    from src.kernel.profiling import feature_profile
+    from src.kernel.agent_identity_metrics import observe
+    _start = time.monotonic()
+    _outcome = "error"
+    try:
+        with feature_span("repo.agent_identity.repair",
+                          {"provider": provider, "dry_run": bool(dry_run)}), \
+                feature_profile({"feature": "repo_agent_identity",
+                                 "operation": "repair",
+                                 "provider": provider}):
+            result = _repair_owner_fallback_repos_impl(
+                provider, dry_run=dry_run, host_token_getter=host_token_getter)
+            if result.get("repaired"):
+                _outcome = "repaired"
+            elif result.get("fallback"):
+                _outcome = "blocked"
+            else:
+                _outcome = "ok"
+            return result
+    finally:
+        observe("repair", outcome=_outcome, provider=provider,
+                elapsed=time.monotonic() - _start)
+
+
+def _repair_owner_fallback_repos_impl(provider: str = "gitcode", *, dry_run: bool = True,
+                                      host_token_getter=None) -> dict:
     """存量个人托管仓批量补齐 bot 维护者；补不齐的落入 fallback 清单。"""
-    from src.api.deps import get_user_token_for
-    from src.domains.mgmt.auth.grape_account_db import get_grape_account_by_id
     rows = inventory_owner_fallback_repos(provider)
     result = {"mode": "dry-run" if dry_run else "execute", "provider": provider,
               "scanned": len(rows), "repaired": [], "fallback": []}
@@ -3906,54 +4037,35 @@ def repair_owner_fallback_repos(provider: str = "gitcode", *, dry_run: bool = Tr
         if dry_run:
             result["fallback"].append({"repo_key": rk, "reason": "pending"})
             continue
-        _time.sleep(0.2)
+        _time.sleep(REPAIR_THROTTLE_SECONDS)
         try:
             bot_token = cfg.get("bot_token") or ""
             bot_username = cfg.get("bot_username") or ""
-            host_token = ""
-            if callable(host_token_getter):
-                host_token = host_token_getter(row["host_user_id"]) or ""
-            else:
-                acc = get_grape_account_by_id(row["host_user_id"])
-                if acc and acc.get("username"):
-                    host_token = get_user_token_for(
-                        acc["username"], row["host_user_id"], provider=provider) or ""
-            out = ensure_bot_maintainer(provider, owner, repo, bot_token,
-                                        bot_username, host_token)
-            if out.get("ok"):
+
+            def _persist(_provider, _row, _host_token, _rk=rk, _owner=owner,
+                         _repo=repo, _bot_token=bot_token,
+                         _bot_username=bot_username, _cfg=cfg):
                 from src.domains.mgmt.user.db import add_managed_repo
                 add_managed_repo(
-                    rk, owner, repo,
-                    **{cfg.get("db_bot_token_field") or "bot": bot_token},
-                    bot_username=bot_username)
+                    _rk, _owner, _repo,
+                    **{_cfg.get("db_bot_token_field") or "bot": _bot_token},
+                    bot_username=_bot_username)
+                return True
+
+            out = repair_path_b_repo_identity(
+                provider, row, bot_token, bot_username,
+                host_token_getter=host_token_getter, persist_cb=_persist)
+            if out.get("ok"):
                 result["repaired"].append({"repo_key": rk, "bot_status": "ok"})
             else:
                 result["fallback"].append({
-                    "repo_key": rk,
-                    "reason": str(out.get("reason") or out.get("bot_status") or "")})
+                    "repo_key": rk, "reason": str(out.get("reason") or "")})
         except Exception as e:
             result["fallback"].append({"repo_key": rk, "reason": type(e).__name__})
     if not dry_run:
-        try:
-            import json as _json
-            from src.domains.mgmt.user.db import set_meta_value as _set_meta
-            _set_meta(f"path_b_blocked_repos_{provider}",
-                      _json.dumps(result["fallback"], ensure_ascii=False))
-        except Exception as e:
-            log.warning(f"repair_owner_fallback_repos: persist blocked meta failed "
-                        f"provider={provider}: {e}")
-        if result["fallback"]:
-            try:
-                from src.domains.mgmt.auth.audit import log_audit as _log_audit
-                _log_audit("path_b_blocked", detail={
-                    "provider": provider, "blocked": len(result["fallback"]),
-                    "reason": "repair_owner_fallback",
-                })
-            except Exception as e:
-                log.warning(f"repair_owner_fallback_repos: audit failed "
-                            f"provider={provider}: {e}")
+        persist_path_b_blocked_reports(
+            provider, result["fallback"], audit_reason="repair_owner_fallback")
     return result
-
 
 def accept_bot_invite(provider: str, bot_token: str, owner: str, repo: str) -> bool:
     """接受机器人协作邀请（方言分派；未登记方言回退适配器端口）。"""

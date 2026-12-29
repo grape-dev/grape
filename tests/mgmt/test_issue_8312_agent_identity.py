@@ -575,3 +575,51 @@ def test_get_github_token_blocks_owner_fallback_under_enforcement(monkeypatch):
                         lambda u: hit.append(u) or None)
     assert udb.get_github_token("github:acme/demo") == ""
     assert hit == []
+
+
+def test_agent_identity_management_surfaces_wire_spans_profile_and_metrics(monkeypatch):
+    import contextlib
+    from prometheus_client import CollectorRegistry
+    from src.kernel import agent_identity_metrics as aim
+    from src.kernel import otel, profiling
+    from src.domains.mgmt.routes import repos as R
+    from src.domains.mgmt.user import repo_manager as rm
+    import src.domains.mgmt.user.db as udb
+
+    spans, profiles = [], []
+    monkeypatch.setattr(
+        R, "feature_span",
+        lambda name, attrs=None: spans.append(name) or contextlib.nullcontext())
+    monkeypatch.setattr(
+        R, "feature_profile",
+        lambda labels=None: profiles.append(labels or {}) or contextlib.nullcontext())
+    monkeypatch.setattr(
+        otel, "feature_span",
+        lambda name, attrs=None: spans.append(name) or contextlib.nullcontext())
+    monkeypatch.setattr(
+        profiling, "feature_profile",
+        lambda labels=None: profiles.append(labels or {}) or contextlib.nullcontext())
+    monkeypatch.setattr(rm, "inventory_owner_fallback_repos", lambda p: [])
+    monkeypatch.setattr(rm, "repair_owner_fallback_repos",
+                        lambda p, dry_run=True: {"repaired": [], "fallback": []})
+    monkeypatch.setattr(udb, "get_path_b_blocked_repos", lambda *a, **k: [])
+    registry = CollectorRegistry()
+    assert aim.install(registry) is True
+
+    R.list_agent_identity_inventory("gitcode", user={"id": "u1"})
+    R.run_agent_identity_repair(
+        {"provider": "github", "dry_run": True}, user={"id": "u1"})
+    R.list_blocked_agent_identity_repos(
+        provider="gitlab", offset=0, limit=10, user={"id": "u1", "org_id": ""})
+    for name in ("repo.agent_identity.inventory",
+                 "repo.agent_identity.repair",
+                 "repo.agent_identity.blocked"):
+        assert name in spans
+    assert any(p.get("feature") == "repo_agent_identity"
+               and p.get("operation") == "inventory" for p in profiles)
+    for provider, operation in (("gitcode", "inventory"),
+                                ("github", "repair"),
+                                ("gitlab", "blocked")):
+        assert registry.get_sample_value(
+            aim.OPERATIONS_METRIC,
+            {"operation": operation, "outcome": "ok", "provider": provider}) == 1.0

@@ -12384,14 +12384,17 @@ def _global_bot_identity_required(repo_key: str) -> bool:
         return True
 
 
+COMMENT_AUDIT_LOOKBACK_SECONDS = 86400  # 来源=业务口径：同仓 24 小时 owner fallback 审计观察窗
+
+
 def _audit_comment_identity_block(repo_key: str, ident, agent_type: str = "",
                                   reason: str = "bot_identity_missing") -> None:
     _lookback = 0
     if reason == "owner_allowed":
         try:
-            from src.domains.mgmt.auth.audit import count_recent_events
+            from src.domains.mgmt.public import count_recent_events
             _lookback = count_recent_events(
-                "repo_comment_owner_fallback", since_seconds=86400, repo_key=repo_key)
+                "repo_comment_owner_fallback", since_seconds=COMMENT_AUDIT_LOOKBACK_SECONDS, repo_key=repo_key)
         except Exception:
             _lookback = 0
         log.warning(
@@ -12399,7 +12402,7 @@ def _audit_comment_identity_block(repo_key: str, ident, agent_type: str = "",
             f"repo={repo_key} number={ident} agent={agent_type or '-'} "
             f"lookback_24h={_lookback}")
     try:
-        from src.domains.mgmt.auth.audit import log_audit
+        from src.domains.mgmt.public import log_audit
         log_audit("repo_comment_owner_fallback", detail={
             "repo_key": repo_key, "number": str(ident or ""),
             "agent_type": agent_type or "", "reason": reason,
