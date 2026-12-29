@@ -273,10 +273,8 @@ def _require_scene_repo_write(user: dict, repo_key: str, capability: str = "repo
 
 
 def _is_platform_admin_scene_user(user: dict) -> bool:
-    u = user or {}
-    return (str(u.get("token_type") or "") == "admin"
-            or str(u.get("role") or "") == "admin"
-            or bool(u.get("is_platform_admin")))
+    from src.domains.mgmt.auth.platform_admin import is_platform_admin_user
+    return is_platform_admin_user(user)
 
 
 def _can_write_scene_repo(user: dict, repo_key: str) -> bool:

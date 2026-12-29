@@ -398,3 +398,37 @@ def test_market_scene_update_and_delete_require_owner_repo_write_or_admin():
     member = _user(OWNER_ID)
     res = delete_market_scene(mid, user=member)
     assert res["message"] == "场景已删除"
+
+
+def test_market_scene_admin_check_uses_shared_platform_admin_account():
+    """CS5-05 反例：仅 role=admin 不再视为平台管理员；admin_accounts.is_super 应被认可。"""
+    from src.domains.mgmt.routes.scenes import (
+        UpdateMarketSceneRequest, update_market_scene,
+    )
+    username = "8148superadmin"
+    with db_lock:
+        c = db.cursor()
+        c.execute("DELETE FROM admin_accounts WHERE username=?", (username,))
+        c.execute(
+            "INSERT INTO admin_accounts (username, password_hash, is_super) VALUES (?,?,1)",
+            (username, "x"))
+        db.commit()
+    try:
+        _seed_repo()
+        mid = _seed_market(owner_id=OWNER_ID, repo_key=RK)
+
+        role_only = _user(OTHER_ID, role="admin")
+        with pytest.raises(HTTPException) as ei:
+            update_market_scene(mid, UpdateMarketSceneRequest(display_name="role-only"),
+                                user=role_only)
+        assert ei.value.status_code == 403
+
+        acct_admin = {"id": OTHER_ID, "username": username, "auth_type": "jwt"}
+        res = update_market_scene(mid, UpdateMarketSceneRequest(display_name="super-ok"),
+                                  user=acct_admin)
+        assert res["message"] == "场景更新成功"
+    finally:
+        with db_lock:
+            c = db.cursor()
+            c.execute("DELETE FROM admin_accounts WHERE username=?", (username,))
+            db.commit()
