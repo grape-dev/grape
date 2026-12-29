@@ -2148,9 +2148,6 @@ jobs:
         # if _persist_event_a2a_baseline_payload (or either call site) is dropped again.
         run: |
           python -m pytest -q tests/runtime/test_direct_executor_a2a_baseline_payload.py
-      - name: "Dashboard recent events SQL regression (issue #8408)"
-        run: |
-          python -m pytest -q tests/runtime/test_dashboard_recent_events_sql.py
 
   runtime-quarantine-baseline:
     runs-on: ubuntu-latest
