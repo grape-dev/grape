@@ -3879,6 +3879,16 @@ def _now_iso() -> str:
     return _time_mod.strftime("%Y-%m-%d %H:%M:%S", _time_mod.localtime())
 
 
+def _self_heal_system_llm_credentials_table(conn=None) -> None:
+    try:
+        from src.domains.mgmt.migrations.system_llm_credentials_table import (
+            ensure_table as _ensure_system_llm_credentials_table,
+        )
+        _ensure_system_llm_credentials_table(conn=conn)
+    except Exception as e:
+        log.warning(f"schema self-heal (system llm credentials) failed: {e}")
+
+
 def run_pending_migrations() -> None:
     _warn_missing_migration_owner_if_multi_db("pending")
     _ensure_migration_session_lock_timeout()
@@ -3887,6 +3897,7 @@ def run_pending_migrations() -> None:
     except Exception as e:
         log.warning(f"run_pending_migrations 执行器异常，退回全量 _run_all_migrations: {e}")
         _run_all_migrations()
+    _self_heal_system_llm_credentials_table()
     verify_migration_targets()
     try:
         _backfill_missing_migration_reports()
@@ -12893,3 +12904,8 @@ register_migration(
     fn=_fn_track_event_contract_version_column,
     post_check=_postcheck_track_event_contract_version_column,
 )
+
+from src.domains.mgmt.migrations.system_llm_credentials_table import (
+    MIGRATION as _M_SYSTEM_LLM_CREDENTIALS,
+)
+register_migration(**_M_SYSTEM_LLM_CREDENTIALS)
