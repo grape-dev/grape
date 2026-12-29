@@ -39,6 +39,7 @@ def test_agent_identity_inventory_blocked_and_repair_endpoints(monkeypatch):
     try:
         r = client.get("/api/repos/agent-identity/inventory?provider=gitee")
         assert r.status_code == 200 and r.json()["count"] == 1
+        assert r.json()["repair"] == {}
         r = client.get("/api/repos/agent-identity/blocked?provider=gitee&offset=0&limit=10")
         assert r.status_code == 200 and r.json()["blocked_repos"] == blocked
         r = client.post("/api/repos/agent-identity/repair",

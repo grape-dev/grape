@@ -4498,9 +4498,11 @@ def _schedule_managed_repo_metadata_refresh(user: dict, repos: list[dict]) -> No
             description="Inventory existing path B repos for batch bot-identity repair.")
 def list_agent_identity_inventory(provider: str = "gitcode",
                                   user: dict = Depends(require_admin)):
-    from src.domains.mgmt.user.repo_manager import inventory_owner_fallback_repos
+    from src.domains.mgmt.user.repo_manager import (
+        inventory_owner_fallback_repos, get_repair_batch_state)
     rows = inventory_owner_fallback_repos(provider)
-    return {"provider": provider, "repos": rows, "count": len(rows)}
+    return {"provider": provider, "repos": rows, "count": len(rows),
+            "repair": get_repair_batch_state(provider)}
 
 
 @router.post("/agent-identity/repair", operation_id="repos_identity_repair",
