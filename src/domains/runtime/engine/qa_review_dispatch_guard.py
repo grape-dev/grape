@@ -152,10 +152,38 @@ def _candidate_dedupe(candidate: dict, cur_key: str, live_sha: str,
     return False, seq, head, cand_round, cand_key
 
 
+def _attach_inter_round_review_delta(
+    out: dict,
+    repo_dir: str,
+    anchor: str,
+    target_base_sha: str,
+    delta_candidate: tuple[dict, str, str] | None,
+) -> None:
+    cur_base = (target_base_sha or "").strip().lower()
+    if not (repo_dir and cur_base and delta_candidate is not None):
+        return
+    from src.domains.runtime.engine.pr_patch_equivalence import (
+        evaluate_patch_equivalence,
+    )
+    evt, head, prev_base = delta_candidate
+    eq = evaluate_patch_equivalence(
+        repo_dir, prev_head=head, prev_base=prev_base,
+        cur_head=anchor, cur_base=cur_base,
+    )
+    if eq.get("review_delta"):
+        out["review_delta"] = eq["review_delta"]
+        out["reviewed_head_sha"] = head
+        out["covered_by_seq"] = int(evt.get("seq") or 0)
+        out["exact_tree_match"] = bool(eq.get("exact_tree_match"))
+        if eq.get("equivalence_kind"):
+            out["equivalence_kind"] = str(eq["equivalence_kind"])
+
+
 def evaluate_reviewed_head_dedupe(repo_key: str, pr_number, anchor_sha: str,
                                   exclude_seq: int = 0,
                                   repo_dir: str = "",
-                                  round_number: int = 0) -> dict:
+                                  round_number: int = 0,
+                                  target_base_sha: str = "") -> dict:
     out = {"fold": False, "reason": "", "anchor_sha": "",
            "reviewed_head_sha": "", "covered_by_seq": 0, "anchor_source": ""}
     _pr = _normalize_pr(pr_number)
@@ -177,6 +205,11 @@ def evaluate_reviewed_head_dedupe(repo_key: str, pr_number, anchor_sha: str,
                     f"(repo={repo_key} pr=#{_pr}): {e}")
         return out
     from src.domains.runtime.engine.branch_guard import _ancestor_relation
+    from src.kernel.sha_snapshot import (
+        SNAPSHOT_FIELD, SNAPSHOT_SOURCE_FIELD, SOURCE_API,
+    )
+    delta_candidate: tuple[dict, str, str] | None = None
+    newest_head_seen = False
     _repo_dir_exists = bool(repo_dir and os.path.isdir(repo_dir))
     _rel_memo: dict[tuple[str, str], bool | None] = {}
     _scope_token = _active_memo_token()
@@ -206,16 +239,23 @@ def evaluate_reviewed_head_dedupe(repo_key: str, pr_number, anchor_sha: str,
                 f"anchor={_anchor[:12]} reviewed_head={_head[:12]}")
             _bump_ancestor_undetermined()
         return _rel
-
     for evt in events or []:
+        evt_payload = evt.get("payload") or {}
         head = derive_reviewed_head_sha(
-            evt.get("payload") or {}, evt.get("result") or "",
+            evt_payload, evt.get("result") or "",
             evt.get("summary") or "")
         if not head:
             continue
         _evt_round = normalize_round(evt.get("round")) or event_round(
-            evt.get("payload") or {}, str(evt.get("idempotency_key") or ""),
+            evt_payload, str(evt.get("idempotency_key") or ""),
             evt.get("result") or "", evt.get("summary") or "")
+        if not newest_head_seen:
+            newest_head_seen = True
+            _src = str(evt_payload.get(SNAPSHOT_SOURCE_FIELD) or "").strip().lower()
+            if not evt_payload.get("target_base_sha_unresolved") and _src == SOURCE_API:
+                prev_base = str(evt_payload.get(SNAPSHOT_FIELD) or "").strip().lower()
+                if prev_base:
+                    delta_candidate = (evt, head, prev_base)
         if _cur_round and _evt_round and _cur_round > _evt_round:
             continue
         if _sha_aligned(_anchor, head):
@@ -260,6 +300,9 @@ def evaluate_reviewed_head_dedupe(repo_key: str, pr_number, anchor_sha: str,
                            anchor_source=str(
                                _pa.get("anchor_source") or SOURCE_PLATFORM))
                 return out
+    _attach_inter_round_review_delta(
+        out, repo_dir, _anchor, target_base_sha, delta_candidate
+    )
     return out
 
 

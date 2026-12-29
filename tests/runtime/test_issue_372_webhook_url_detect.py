@@ -8,118 +8,135 @@ import pytest
 
 class TestDetectWebhookFromHost:
 
-    def test_t9_01_excludes_localhost(self):
-        from src.domains.mgmt.user.db import detect_webhook_from_host
-        assert detect_webhook_from_host("localhost") == ""
-        assert detect_webhook_from_host("127.0.0.1") == ""
-        assert detect_webhook_from_host("0.0.0.0") == ""
-        assert detect_webhook_from_host("localhost:3000") == ""
-        assert detect_webhook_from_host("127.0.0.1:8080") == ""
-        assert detect_webhook_from_host("::1") == ""
+    def _detect(self, host, forwarded_host="", forwarded_proto="", trusted="", **kw):
+        env = {"TRUSTED_HOSTS": trusted} if trusted else {}
+        with patch.dict(os.environ, env, clear=False):
+            if not trusted:
+                os.environ.pop("TRUSTED_HOSTS", None)
+            from src.domains.mgmt.user.db import detect_webhook_from_host
+            return detect_webhook_from_host(host, forwarded_host, forwarded_proto, **kw)
 
-    def test_t9_02_public_ip_derives_webhook_url(self):
-        from src.domains.mgmt.user.db import detect_webhook_from_host
-        result = detect_webhook_from_host("1.2.3.4")
+    def test_t9_01_excludes_localhost(self):
+        for host in ("localhost", "127.0.0.1", "0.0.0.0", "localhost:3000",
+                     "127.0.0.1:8080", "::1"):
+            assert self._detect(host, trusted="localhost,127.0.0.1,0.0.0.0,::1") == ""
+
+    def test_no_trusted_hosts_rejects_host(self):
+        assert self._detect("1.2.3.4") == ""
+        assert self._detect("evil.com") == ""
+        assert self._detect("1.2.3.4:3000", "evil.com", "https") == ""
+
+    def test_trusted_host_derives_webhook_url(self):
+        result = self._detect("1.2.3.4", trusted="1.2.3.4")
         assert result == "http://1.2.3.4/webhook/gitcode"
 
-    def test_t9_03_anonymous_not_handled_by_function(self):
-        from src.domains.mgmt.user.db import detect_webhook_from_host
-        assert detect_webhook_from_host("evil.com") == "http://evil.com/webhook/gitcode"
+    def test_t9_03_unlisted_host_rejected(self):
+        assert self._detect("evil.com", trusted="grape.example.com") == ""
 
     def test_t9_07_non_standard_port(self):
-        from src.domains.mgmt.user.db import detect_webhook_from_host
-        result = detect_webhook_from_host("1.2.3.4:3000")
+        result = self._detect("1.2.3.4:3000", trusted="1.2.3.4")
         assert result == "http://1.2.3.4:3000/webhook/gitcode"
 
     def test_empty_host_returns_empty(self):
-        from src.domains.mgmt.user.db import detect_webhook_from_host
-        assert detect_webhook_from_host("") == ""
-        assert detect_webhook_from_host(None) == ""
+        assert self._detect("") == ""
+        assert self._detect(None) == ""
 
     def test_domain_name_works(self):
-        from src.domains.mgmt.user.db import detect_webhook_from_host
-        result = detect_webhook_from_host("grape.example.com")
+        result = self._detect("grape.example.com", trusted="grape.example.com")
         assert result == "http://grape.example.com/webhook/gitcode"
 
     def test_t9_09_nginx_forwarded_host_with_port(self):
-        with patch.dict(os.environ, {"TRUSTED_HOSTS": "grape.example.com"}):
-            from src.domains.mgmt.user.db import detect_webhook_from_host
-            result = detect_webhook_from_host(
-                host="127.0.0.1:3000",
-                forwarded_host="grape.example.com:8080",
-            )
-            assert result == "http://grape.example.com:8080/webhook/gitcode"
+        result = self._detect(
+            host="127.0.0.1:3000",
+            forwarded_host="grape.example.com:8080",
+            trusted="grape.example.com",
+        )
+        assert result == "http://grape.example.com:8080/webhook/gitcode"
 
     def test_t9_10_nginx_forwarded_proto_https(self):
-        with patch.dict(os.environ, {"TRUSTED_HOSTS": "grape.example.com"}):
-            from src.domains.mgmt.user.db import detect_webhook_from_host
-            result = detect_webhook_from_host(
-                host="127.0.0.1:3000",
-                forwarded_host="grape.example.com",
-                forwarded_proto="https",
-            )
-            assert result == "https://grape.example.com/webhook/gitcode"
+        result = self._detect(
+            host="127.0.0.1:3000",
+            forwarded_host="grape.example.com",
+            forwarded_proto="https",
+            trusted="grape.example.com",
+        )
+        assert result == "https://grape.example.com/webhook/gitcode"
 
     def test_t9_11_public_ip_direct_access(self):
-        from src.domains.mgmt.user.db import detect_webhook_from_host
-        result = detect_webhook_from_host("100.200.300.400:3000")
+        result = self._detect("100.200.300.400:3000", trusted="100.200.300.400")
         assert result == "http://100.200.300.400:3000/webhook/gitcode"
 
     def test_t9_13_nginx_standard_port_80(self):
-        from src.domains.mgmt.user.db import detect_webhook_from_host
-        result = detect_webhook_from_host("grape.example.com")
+        result = self._detect("grape.example.com", trusted="grape.example.com")
         assert result == "http://grape.example.com/webhook/gitcode"
 
     def test_forwarded_host_takes_priority_over_host(self):
-        with patch.dict(os.environ, {"TRUSTED_HOSTS": "public.example.com"}):
-            from src.domains.mgmt.user.db import detect_webhook_from_host
-            result = detect_webhook_from_host(
-                host="10.0.0.1:3000",
-                forwarded_host="public.example.com",
-            )
-            assert result == "http://public.example.com/webhook/gitcode"
+        result = self._detect(
+            host="198.51.100.7:3000",
+            forwarded_host="public.example.com",
+            trusted="public.example.com",
+        )
+        assert result == "http://public.example.com/webhook/gitcode"
 
     def test_falls_back_to_host_when_no_forwarded(self):
-        from src.domains.mgmt.user.db import detect_webhook_from_host
-        result = detect_webhook_from_host("1.2.3.4:3000", forwarded_host="", forwarded_proto="")
+        result = self._detect("1.2.3.4:3000", trusted="1.2.3.4")
         assert result == "http://1.2.3.4:3000/webhook/gitcode"
 
     def test_localhost_in_forwarded_host_excluded(self):
-        from src.domains.mgmt.user.db import detect_webhook_from_host
-        result = detect_webhook_from_host(
+        result = self._detect(
             host="1.2.3.4",
             forwarded_host="localhost",
+            trusted="1.2.3.4",
         )
-        assert result == "http://1.2.3.4/webhook/gitcode"
+        assert result == ""
 
-    def test_invalid_proto_defaults_to_http(self):
-        from src.domains.mgmt.user.db import detect_webhook_from_host
-        result = detect_webhook_from_host("1.2.3.4", forwarded_proto="ftp")
-        assert result == "http://1.2.3.4/webhook/gitcode"
+    def test_invalid_proto_rejected(self):
+        result = self._detect(
+            "1.2.3.4", forwarded_proto="ftp", trusted="1.2.3.4"
+        )
+        assert result == ""
 
     def test_t9_14_domain_direct_access_with_port(self):
-        from src.domains.mgmt.user.db import detect_webhook_from_host
-        result = detect_webhook_from_host("grape.example.com:3000")
+        result = self._detect("grape.example.com:3000", trusted="grape.example.com")
         assert result == "http://grape.example.com:3000/webhook/gitcode"
 
     def test_t9_15_domain_https_via_nginx(self):
-        with patch.dict(os.environ, {"TRUSTED_HOSTS": "grape.example.com"}):
-            from src.domains.mgmt.user.db import detect_webhook_from_host
-            result = detect_webhook_from_host(
-                host="127.0.0.1:3000",
-                forwarded_host="grape.example.com",
-                forwarded_proto="https",
-            )
-            assert result == "https://grape.example.com/webhook/gitcode"
+        result = self._detect(
+            host="127.0.0.1:3000",
+            forwarded_host="grape.example.com",
+            forwarded_proto="https",
+            trusted="grape.example.com",
+        )
+        assert result == "https://grape.example.com/webhook/gitcode"
 
     def test_t9_16_domain_non_standard_port_via_nginx(self):
-        with patch.dict(os.environ, {"TRUSTED_HOSTS": "grape.example.com"}):
-            from src.domains.mgmt.user.db import detect_webhook_from_host
-            result = detect_webhook_from_host(
-                host="127.0.0.1:3000",
-                forwarded_host="grape.example.com:8080",
-            )
-            assert result == "http://grape.example.com:8080/webhook/gitcode"
+        result = self._detect(
+            host="127.0.0.1:3000",
+            forwarded_host="grape.example.com:8080",
+            trusted="grape.example.com",
+        )
+        assert result == "http://grape.example.com:8080/webhook/gitcode"
+
+    def test_subdomain_not_matched_by_exact_whitelist(self):
+        assert self._detect("sub.grape.example.com", trusted="grape.example.com") == ""
+
+    def test_whitelisted_entry_with_port_is_exact(self):
+        assert self._detect("grape.example.com:8080", trusted="grape.example.com:8080") == \
+            "http://grape.example.com:8080/webhook/gitcode"
+        assert self._detect("grape.example.com:9090", trusted="grape.example.com:8080") == ""
+        assert self._detect("grape.example.com", trusted="grape.example.com:8080") == ""
+
+    @pytest.mark.parametrize("host", [
+        "grape.example.com@evil.com",
+        "grape.example.com/path",
+        "grape.example.com evil",
+        "grape.example.com:99999",
+        "grape.example.com:notaport",
+        "grape.example.com:",
+        "grape.example.com:80:90",
+    ])
+    def test_malformed_host_rejected(self, host):
+        assert self._detect(host, trusted="grape.example.com") == ""
 
 
 
@@ -186,12 +203,14 @@ class TestMiddlewareHostDetection:
 
     def test_t9_06_skips_when_meta_has_webhook_url(self):
         from src.domains.mgmt.user.db import detect_webhook_from_host
-        assert detect_webhook_from_host("1.2.3.4") != ""
+        with patch.dict(os.environ, {"TRUSTED_HOSTS": "1.2.3.4"}):
+            assert detect_webhook_from_host("1.2.3.4") != ""
 
     def test_t9_08_clears_detect_failed_flag(self):
         from src.domains.mgmt.user.db import detect_webhook_from_host
-        candidate = detect_webhook_from_host("5.6.7.8")
-        assert candidate == "http://5.6.7.8/webhook/gitcode"
+        with patch.dict(os.environ, {"TRUSTED_HOSTS": "5.6.7.8"}):
+            candidate = detect_webhook_from_host("5.6.7.8")
+            assert candidate == "http://5.6.7.8/webhook/gitcode"
 
 
 

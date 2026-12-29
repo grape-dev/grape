@@ -2788,7 +2788,16 @@ def _issue_status_payload(*, issue_pk, status_text, repo_key, issue_number,
                           review_point=None, review_status="",
                           task_status=None, task_issue_id="", status_source="",
                           status_updated_at="", status_conflict=False,
-                          source="", fallback_reason="") -> dict:
+                          source="", fallback_reason="",
+                          as_of="", inflight_event=None, last_failed_event=None,
+                          current_event=None, current_event_seq=None) -> dict:
+    """`issues status get` 唯一出口形状（Issue #7048）：主出口与缺台账回退共用一份构造。
+
+    规范键只能由显式形参写入，不接受 `**extra`——调用方散布的额外键曾能覆盖
+    ``status``/``title``/``repo_key`` 等字段，破坏唯一出参形状。回退分支独有字段
+    （``source``/``fallback_reason``/``task_status``/``task_issue_id`` 等）同样走
+    显式形参，主出口取默认值。
+    """
     return {
         "id": issue_pk, "status": status_text, "repo_key": repo_key,
         "issue_number": issue_number, "title": title,
@@ -2800,6 +2809,9 @@ def _issue_status_payload(*, issue_pk, status_text, repo_key, issue_number,
         "task_status": task_status, "task_issue_id": task_issue_id,
         "status_source": status_source,
         "status_updated_at": status_updated_at, "status_conflict": status_conflict,
+        "as_of": as_of, "inflight_event": inflight_event,
+        "last_failed_event": last_failed_event,
+        "current_event": current_event, "current_event_seq": current_event_seq,
     }
 
 
@@ -2822,6 +2834,22 @@ def get_issue_status(issue_id: str,
                          description=("Issue #5990: include a read-only platform/VCS "
                                       "state consistency check (platform status/stage "
                                       "vs VCS issue state; no write side effects)."))):
+    """返回 Issue 当前状态（含 repo/issue 上下文），供 CLI `grape issues wait` 轮询至终态。
+
+    Issue #4024：`status` 保持任务态枚举（active/processing/…/pending_review），
+    另增审核点态字段 `review_status` —— 与 `issues pending-review` 置位落库、
+    `issues detail.pipeline.review_status` 聚合读回共用 `derive_review_status`
+    同一判定（事实源 = 同一行 `issue.status` + `issue.stage`），保证置位响应与
+    立即读回同口径、双 runtime 对账读数一致。
+
+    Issue #5990：`include_consistency=true` 时附带只读 `state_consistency`
+    （平台 status/stage 与 VCS state 对照 + drift/recoverable/guidance），
+    供 a2a handoff 前预检与状态漂移排障；不产生任何写副作用。
+
+    Issue #5246：`issue_id` 既接受数字内部主键，也接受 PR 订阅伪 id
+    （`#pr_<pr_num>_<scene_id>`）——按会话仓库作用域下的载体卡片行读回。
+    """
+    from datetime import datetime, timezone
     from src.kernel.session_manager import db, db_lock
     if str(user.get("auth_type") or "") == "api_key":
         from src.domains.runtime.issues_center import _get_task_issue_info as _task_info
@@ -2893,6 +2921,7 @@ def get_issue_status(issue_id: str,
                     status_conflict=False,
                     source="fallback",
                     fallback_reason="issue_ledger_missing",
+                    as_of=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 )
                 if include_consistency:
                     from src.api.a2a_dispatch_idempotency import check_issue_state_consistency
@@ -2907,12 +2936,23 @@ def get_issue_status(issue_id: str,
     # Issue #4063：status 是权威源；review_point.status 为同一行的派生只读投影，
     # detail.task_status/review_point.status 与本接口在读位上恒等。
     # 与 _review_point_readonly 同口径：归一空白后再判 pending_review（避免尾随空白误判）。
+    from src.domains.runtime.issues_center import issue_status_event_readout
+    _ev_readout = issue_status_event_readout(row[2], row[3])
+    _main_status = issue_status_text(row[1])
+    _inflight = _ev_readout.get("inflight_event")
+    if _inflight and _main_status not in ("completed", "cancelled"):
+        _main_status = issue_status_text(_inflight.get("status"))
     _out = _issue_status_payload(
-        issue_pk=row[0], status_text=issue_status_text(row[1]), repo_key=row[2],
+        issue_pk=row[0], status_text=_main_status, repo_key=row[2],
         issue_number=_native_issue_number(row[3]), title=row[4],
         completed_reason=row[5] or "", completed_at=row[6], stage=_stage,
         review_point=_review_point_from_row(row[1], row[7], row[9]),
-        review_status=derive_review_status(_stage, _status),
+        review_status=derive_review_status(_stage, _main_status),
+        as_of=_ev_readout.get("as_of", ""),
+        inflight_event=_inflight,
+        last_failed_event=_ev_readout.get("last_failed_event"),
+        current_event=_ev_readout.get("current_event"),
+        current_event_seq=_ev_readout.get("current_event_seq"),
     )
     from src.kernel.data_scope import data_scope
     _out["data_scope"] = data_scope()

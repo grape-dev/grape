@@ -91,7 +91,7 @@ def test_distributed_locks_present_tri_state(tmp_path, monkeypatch):
 
 
 
-_LOOPBACK = {"X-Forwarded-For": "127.0.0.1"}
+_LOOPBACK_CLIENT = ("127.0.0.1", 50000)
 
 
 def _readiness_client(monkeypatch, probe):
@@ -122,18 +122,18 @@ def _readiness_client(monkeypatch, probe):
 
     app = FastAPI()
     sc.attach_health(app, service_name="test", readiness=True)
-    return TestClient(app)
+    return TestClient(app, client=_LOOPBACK_CLIENT)
 
 
 def test_readiness_reports_ok_when_probe_true(monkeypatch):
     client = _readiness_client(monkeypatch, lambda: True)
-    body = client.get("/readyz", headers=_LOOPBACK).json()
+    body = client.get("/readyz").json()
     assert body["checks"]["distributed_locks"] == "ok"
 
 
 def test_readiness_reports_missing_and_degrades_when_probe_false(monkeypatch):
     client = _readiness_client(monkeypatch, lambda: False)
-    resp = client.get("/readyz", headers=_LOOPBACK)
+    resp = client.get("/readyz")
     body = resp.json()
     assert body["checks"]["distributed_locks"] == "missing: distributed_locks"
     assert body["status"] == "degraded", "缺表不得 503，只降级暴露漂移"
@@ -142,12 +142,12 @@ def test_readiness_reports_missing_and_degrades_when_probe_false(monkeypatch):
 
 def test_readiness_reports_unknown_when_probe_none_or_raises(monkeypatch):
     client = _readiness_client(monkeypatch, lambda: None)
-    assert client.get("/readyz", headers=_LOOPBACK).json()[
+    assert client.get("/readyz").json()[
         "checks"]["distributed_locks"] == "unknown"
 
     def _boom():
         raise RuntimeError("probe blew up")
 
     client = _readiness_client(monkeypatch, _boom)
-    body = client.get("/readyz", headers=_LOOPBACK).json()
+    body = client.get("/readyz").json()
     assert body["checks"]["distributed_locks"].startswith("unknown: ")

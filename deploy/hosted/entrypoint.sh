@@ -10,6 +10,18 @@
 # 然后交回原始 CMD。
 set -eu
 
+_HAS_PROXY_HEADERS=0
+_HAS_FORWARDED_ALLOW_IPS=0
+for _arg in "$@"; do
+  case "$_arg" in
+    --proxy-headers) _HAS_PROXY_HEADERS=1 ;;
+    --forwarded-allow-ips|--forwarded-allow-ips=*) _HAS_FORWARDED_ALLOW_IPS=1 ;;
+  esac
+done
+if [ "$_HAS_PROXY_HEADERS" = "1" ] && [ "$_HAS_FORWARDED_ALLOW_IPS" = "0" ]; then
+  set -- "$@" --forwarded-allow-ips "${GRAPE_FORWARDED_ALLOW_IPS:-127.0.0.1}"
+fi
+
 DEFAULT_ROLE="single"
 ROLE="$(printf '%s' "${GRAPE_PROCESS_ROLE:-}" | tr '[:upper:]' '[:lower:]')"
 if [ -z "$ROLE" ]; then ROLE="$DEFAULT_ROLE"; fi

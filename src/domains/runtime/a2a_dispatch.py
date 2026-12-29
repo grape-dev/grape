@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 
 from src.kernel.agent_roles import DEPLOY_TARGET, ENTRY_ROLE, role_to_legacy, to_role
 from src.kernel.config import log
 from src.kernel.runtime_swallow_metrics import record_swallowed as _record_swallowed
 from src.kernel.db_registry import db_lock_held
+from src.kernel.qa_delta_metrics import observe_dispatch as _observe_qa_delta_dispatch
 from src.kernel.issue_ident import native_issue_number
 from src.domains.runtime.a2a_repo_scope import (
     InvalidRepositoryError,
@@ -995,6 +997,14 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
                 from src.kernel.sha_snapshot import inject_article_target_branch_env
                 inject_article_target_branch_env(ext, base_ref=fields["target_base_ref"])
             evt["_env_extra"] = ext
+        # Issue #7722: always propagate empty_repo state to _env_extra so
+        # downstream gates and env injection can read it even when there is
+        # no delivery_sha or target_base_sha (empty-repo first dispatch).
+        ext = evt.get("_env_extra")
+        if not isinstance(ext, dict):
+            ext = {}
+        ext["GRAPE_TARGET_BASE_EMPTY_REPO"] = "1" if fields.get("empty_repo") else "0"
+        evt["_env_extra"] = ext
     if int(seq or 0) > 0:
         try:
             from src.domains.runtime.event_store import merge_event_payload
@@ -1022,6 +1032,163 @@ def apply_a2a_sha_authority(repo_key: str, seq: int, agent_name: str,
              f"base_sha_mismatch={bool(fields.get('base_sha_mismatch'))} "
              f"context_preserved=True")
     return fields
+
+
+def _sync_qa_review_delta(seq: int, evt: dict, evt_payload: dict,
+                          delta_meta: dict | None) -> None:
+    if delta_meta is None:
+        evt_payload.pop("_qa_review_delta", None)
+    else:
+        evt_payload["_qa_review_delta"] = delta_meta
+    if isinstance(evt, dict):
+        raw_payload = evt.get("payload")
+        if isinstance(raw_payload, dict):
+            if delta_meta is None:
+                raw_payload.pop("_qa_review_delta", None)
+            else:
+                raw_payload["_qa_review_delta"] = delta_meta
+        else:
+            evt["payload"] = evt_payload
+    try:
+        from src.domains.runtime.event_store import merge_event_payload
+        if not merge_event_payload(int(seq), {"_qa_review_delta": delta_meta}):
+            log.warning(f"A2A patch delta: merge_event_payload returned False seq={seq}")
+            _observe_qa_delta_dispatch("persist_failed")
+    except (ImportError, OSError, RuntimeError, ValueError, TypeError, sqlite3.Error):
+        log.exception(f"A2A patch delta: persist review delta failed seq={seq}")
+        _observe_qa_delta_dispatch("persist_failed")
+
+
+def _fold_reviewed_head_event(seq: int, agent_name: str, pr_number: str,
+                              anchor: str, rd: dict, reason: str) -> dict:
+    rd_head = str(rd.get("reviewed_head_sha") or "")
+    rd_covered = int(rd.get("covered_by_seq") or 0)
+    rd_source = str(rd.get("anchor_source") or "reviewed_event")
+    try:
+        from src.domains.runtime.event_store import update_event_complete
+        update_event_complete(
+            int(seq), "cancelled", exit_code=0,
+            result=(f"{reason}: anchor={anchor[:12]} "
+                    f"covered_by_seq={rd_covered} "
+                    f"reviewed_head={rd_head[:12]} "
+                    f"anchor_source={rd_source}"))
+    except (ImportError, OSError, RuntimeError, ValueError, TypeError, sqlite3.Error):
+        log.exception(f"A2A #6675: mark folded event cancelled failed seq={seq}")
+    log.info(f"A2A #6675: reviewed-head dedupe folded seq={seq} pr=#{pr_number} "
+             f"anchor={anchor[:12]} reviewed_head={rd_head[:12] or '-'} "
+             f"covered_by_seq={rd_covered} source={rd_source}")
+    rd_anchor_only = rd_covered <= 0
+    rd_result = {
+        "status": "skipped", "seq": int(seq or 0), "agent": agent_name,
+        "skipped": reason,
+        "reason": f"{reason}:{rd_covered}",
+        "dedup_by_reviewed_head": True,
+        "reviewed_head_sha": rd_head,
+        "anchor_source": rd_source,
+        "covered_by_seq": rd_covered,
+        "reuse_event_seq": rd_covered,
+        "reuse_conclusion": not rd_anchor_only,
+        "handoff_result": "rejected",
+    }
+    if rd_anchor_only:
+        rd_result.update(
+            dedupe_kind="platform_anchor",
+            action="dedupe_by_platform_anchor",
+            message=("the PR head is already recorded in the review "
+                     f"anchor (source={rd_source}); dispatch folded "
+                     "without a second review. No completed QA event "
+                     "conclusion is reused."))
+    else:
+        rd_result.update(
+            dedupe_kind="reviewed_event",
+            action="reuse_existing_qa_conclusion",
+            message=("the PR head was already reviewed by a completed "
+                     "qa event (reviewed_head_sha covers this anchor); "
+                     "dispatch folded without a second review"))
+    return rd_result
+
+
+def _finalize_qa_delta_absent(seq: int, evt: dict, evt_payload: dict,
+                              should_clear: bool, *,
+                              record_metric: bool = True) -> None:
+    if should_clear:
+        _sync_qa_review_delta(seq, evt, evt_payload, None)
+        if record_metric:
+            _observe_qa_delta_dispatch("cleared")
+    elif record_metric:
+        _observe_qa_delta_dispatch("skipped")
+
+
+def _handle_qa_reviewed_head_and_delta(repo_key: str, seq: int, agent_name: str,
+                                       evt: dict, evt_payload: dict, sha_auth, *,
+                                       force: bool, manual_replay: bool,
+                                       from_queue_drain: bool) -> dict | None:
+    if int(seq or 0) <= 0 or str(agent_name or "").strip().lower() != "qa":
+        return None
+    should_clear = "_qa_review_delta" in evt_payload or from_queue_drain or force or manual_replay
+    if manual_replay or force:
+        _finalize_qa_delta_absent(int(seq), evt, evt_payload, should_clear)
+        return None
+    rd_pr = str(evt_payload.get("pr_number") or "").strip().lstrip("#")
+    rd_auth = sha_auth if isinstance(sha_auth, dict) else {}
+    rd_anchor = str(rd_auth.get("delivery_sha") or "").strip()
+    if not rd_anchor and str(evt_payload.get("delivery_sha") or "").strip():
+        log.warning(
+            f"A2A #6675: apply_a2a_sha_authority returned no delivery_sha; "
+            f"skipping reviewed-head dedupe (fail-open) seq={seq} pr=#{rd_pr or '-'}"
+        )
+    if not (rd_pr and rd_anchor):
+        _finalize_qa_delta_absent(int(seq), evt, evt_payload, should_clear)
+        return None
+    guard_failed = False
+    try:
+        from src.domains.runtime.engine.qa_review_dispatch_guard import (
+            REASON_DEDUP_BY_REVIEWED_HEAD, evaluate_reviewed_head_dedupe,
+        )
+        from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
+            event_round as _qa_event_round,
+        )
+        from src.domains.runtime.engine.repogit import repo_base_dir
+        from src.kernel.sha_snapshot import SNAPSHOT_SOURCE_FIELD, SOURCE_API
+        rd_idem = str(evt_payload.get("idempotency_key") or (evt or {}).get("idempotency_key") or "")
+        rd_round = _qa_event_round(evt_payload, rd_idem)
+        rd_src = str(rd_auth.get(SNAPSHOT_SOURCE_FIELD) or "").strip().lower()
+        rd_base = (
+            ""
+            if (rd_auth.get("target_base_sha_unresolved") or rd_src != SOURCE_API)
+            else str(rd_auth.get("target_base_sha") or "").strip()
+        )
+        rd = evaluate_reviewed_head_dedupe(
+            repo_key, rd_pr, rd_anchor, exclude_seq=int(seq),
+            repo_dir=repo_base_dir(repo_key) or "", round_number=rd_round,
+            target_base_sha=rd_base)
+    except Exception:  # noqa: BLE001 - 去重失败 fail-open 派发，但保留堆栈
+        log.exception(f"A2A #6675: reviewed-head dedupe failed (fail-open) seq={seq} pr=#{rd_pr}")
+        guard_failed = True
+        _observe_qa_delta_dispatch("guard_error")
+        rd = {}
+    if isinstance(rd, dict) and rd.get("fold"):
+        _observe_qa_delta_dispatch("folded")
+        return _fold_reviewed_head_event(
+            int(seq), agent_name, rd_pr, rd_anchor, rd, REASON_DEDUP_BY_REVIEWED_HEAD
+        )
+    if isinstance(rd, dict) and rd.get("review_delta"):
+        from src.domains.runtime.engine.pr_patch_equivalence import compact_review_delta
+        delta_meta = {
+            "covered_by_seq": int(rd.get("covered_by_seq") or 0),
+            "reviewed_head_sha": str(rd.get("reviewed_head_sha") or ""),
+            "exact_tree_match": bool(rd.get("exact_tree_match")),
+            "review_delta": compact_review_delta(rd["review_delta"]),
+        }
+        if rd.get("equivalence_kind"):
+            delta_meta["equivalence_kind"] = str(rd["equivalence_kind"])
+        _sync_qa_review_delta(int(seq), evt, evt_payload, delta_meta)
+        _observe_qa_delta_dispatch("attached")
+        return None
+    _finalize_qa_delta_absent(
+        int(seq), evt, evt_payload, should_clear, record_metric=not guard_failed
+    )
+    return None
 
 
 def _read_event_status(seq: int) -> str:
@@ -1367,77 +1534,13 @@ def run_a2a_dispatch(repo_key: str, seq: int, agent_name: str, evt: dict,
         force=bool(force), manual_replay=bool(_manual_replay), ref_seq=ref_seq)
     if _gate_block is not None:
         return _gate_block
-    if (int(seq or 0) > 0 and not _manual_replay and not force
-            and str(agent_name or "").strip().lower() == "qa"):
-        _rd_pr = str(_evt_payload.get("pr_number") or "").strip().lstrip("#")
-        _rd_anchor = str(_evt_payload.get("delivery_sha") or "").strip()
-        if _rd_pr and _rd_anchor:
-            try:
-                from src.domains.runtime.engine.qa_review_dispatch_guard import (
-                    REASON_DEDUP_BY_REVIEWED_HEAD, evaluate_reviewed_head_dedupe,
-                )
-                from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
-                    event_round as _qa_event_round,
-                )
-                _rd_round = _qa_event_round(
-                    _evt_payload, str(_evt_payload.get("idempotency_key") or ""))
-                from src.domains.runtime.engine.repogit import repo_base_dir
-                _rd_repo_dir = repo_base_dir(repo_key) or ""
-                _rd = evaluate_reviewed_head_dedupe(
-                    repo_key, _rd_pr, _rd_anchor, exclude_seq=int(seq),
-                    repo_dir=_rd_repo_dir, round_number=_rd_round)
-            except Exception:
-                log.exception(f"A2A #6675: reviewed-head dedupe failed (fail-open) "
-                              f"seq={seq} pr=#{_rd_pr}")
-                _rd = {}
-            if isinstance(_rd, dict) and _rd.get("fold"):
-                _rd_head = str(_rd.get("reviewed_head_sha") or "")
-                _rd_covered = int(_rd.get("covered_by_seq") or 0)
-                _rd_source = str(_rd.get("anchor_source") or "reviewed_event")
-                try:
-                    from src.domains.runtime.event_store import update_event_complete
-                    update_event_complete(
-                        int(seq), "cancelled", exit_code=0,
-                        result=(f"{REASON_DEDUP_BY_REVIEWED_HEAD}: anchor={_rd_anchor[:12]} "
-                                f"covered_by_seq={_rd_covered} "
-                                f"reviewed_head={_rd_head[:12]} "
-                                f"anchor_source={_rd_source}"))
-                except Exception as _rd_ue:
-                    log.warning(f"A2A #6675: mark folded event cancelled failed "
-                                f"seq={seq}: {_rd_ue}")
-                log.info(f"A2A #6675: reviewed-head dedupe folded seq={seq} "
-                         f"pr=#{_rd_pr} anchor={_rd_anchor[:12]} "
-                         f"reviewed_head={_rd_head[:12] or '-'} "
-                         f"covered_by_seq={_rd_covered} source={_rd_source}")
-                _rd_anchor_only = _rd_covered <= 0
-                _rd_result = {
-                    "status": "skipped", "seq": int(seq or 0), "agent": agent_name,
-                    "skipped": REASON_DEDUP_BY_REVIEWED_HEAD,
-                    "reason": f"{REASON_DEDUP_BY_REVIEWED_HEAD}:{_rd_covered}",
-                    "dedup_by_reviewed_head": True,
-                    "reviewed_head_sha": _rd_head,
-                    "anchor_source": _rd_source,
-                    "covered_by_seq": _rd_covered,
-                    "reuse_event_seq": _rd_covered,
-                    "reuse_conclusion": not _rd_anchor_only,
-                    "handoff_result": "rejected",
-                }
-                if _rd_anchor_only:
-                    _rd_result.update(
-                        dedupe_kind="platform_anchor",
-                        action="dedupe_by_platform_anchor",
-                        message=("the PR head is already recorded in the review "
-                                 f"anchor (source={_rd_source}); dispatch folded "
-                                 "without a second review. No completed QA event "
-                                 "conclusion is reused."))
-                else:
-                    _rd_result.update(
-                        dedupe_kind="reviewed_event",
-                        action="reuse_existing_qa_conclusion",
-                        message=("the PR head was already reviewed by a completed "
-                                 "qa event (reviewed_head_sha covers this anchor); "
-                                 "dispatch folded without a second review"))
-                return _rd_result
+    _qa_fold = _handle_qa_reviewed_head_and_delta(
+        repo_key, seq, agent_name, evt, _evt_payload, _sha_fields,
+        force=bool(force), manual_replay=bool(_manual_replay),
+        from_queue_drain=bool(from_queue_drain),
+    )
+    if _qa_fold is not None:
+        return _qa_fold
     if admit and not force and not _manual_replay:
         from src.api.a2a_dispatch_rate_limit import admit as _admit_dispatch
         _admission = _admit_dispatch(repo_key, _issue_ref, agent_name)
@@ -3347,6 +3450,7 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                 queue_explicit=_queue_explicit,
                 issue_sync_anchor=_issue_sync_anchor,
                 force=bool(_force),
+                idempotency_key=_idem_key,
             )
             if _redirect.get("ok"):
                 log.info(f"A2A #329: cross-pipeline handoff redirected to scene={target_scene_id} node={target_node or _DEFAULT_TARGET_NODE}")
@@ -3399,6 +3503,13 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                             "issue_number", ""),
                         "target_node": target_node or "vod",
                     }
+                if _skip_code == "duplicate_handoff":
+                    _skip_detail = {
+                        "existing_seq": int(_redirect.get("existing_seq") or 0),
+                        "existing_agent": str(_redirect.get("existing_agent") or ""),
+                        "checked_dimensions": list(
+                            _redirect.get("checked_dimensions") or []),
+                    }
                 # Full repo-scoped list, no text-side truncation: a shortened
                 # message would read as "these are all the scenes you have".
                 _avail_txt = "、".join(
@@ -3416,6 +3527,14 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                 if _skip_code == "issue_sync_already_handed_off":
                     _hint = ("同一 PR→Issue 的生命周期交棒已完成，默认不重派；"
                              "确需重派请带 force=true，绑定时会刷新为最新事件")
+                if _skip_code == "duplicate_handoff":
+                    _hint = ("同一 Issue 的目标节点已有真实历史事件判定为重复；"
+                             "可等待前序交接完成，或带 force=true 重派。")
+                _skip_extra = {k: v for k, v in _build_handoff_endpoint_hint(
+                    available_endpoint=_PIPELINE_HANDOFF_PATH).items()
+                    if k != "reason"}
+                if _skip_code == "duplicate_handoff":
+                    _skip_extra.update(_skip_detail)
                 return _a2a_stamp_degraded(_a2a_skip_response(
                     _skip_code, agent=target_node or _DEFAULT_TARGET_NODE, source_seq=_source_seq,
                     status="error" if _skip_code == "target_scene_not_in_repo" else "ok",
@@ -3432,9 +3551,9 @@ async def a2a_endpoint(request, body, user, A2A_AGENT_NOT_IN_SCENE=None, A2A_ALR
                     repo_key=repo_key,
                     resolution_source=_a2a_resolution_source,
                     idempotency_key=_idem_key,
-                    extra={**_skip_extra, **{k: v for k, v in _build_handoff_endpoint_hint(
-                        available_endpoint=_PIPELINE_HANDOFF_PATH).items()
-                        if k != "reason"}},
+                    # Issue #6986：跨流水线条带与 mgmt 代理失败同一份端点提示
+                    # （reason 已由顶层 skip 原因占用，这里只补端点与改道样例）。
+                    extra=_skip_extra,
                 ), _a2a_degraded)
 
         _issue_vcs_verdict_cache = ""

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from datetime import datetime, timezone
 
 from src.kernel.config import log
@@ -16,6 +17,8 @@ SNAPSHOT_AT_FIELD = "target_base_sha_at"
 SNAPSHOT_ERROR_FIELD = "target_base_sha_error"
 SNAPSHOT_UNRESOLVED_FIELD = "target_base_sha_unresolved"
 SNAPSHOT_NOT_APPLICABLE_FIELD = "target_base_sha_not_applicable"
+EMPTY_REPO_FIELD = "empty_repo"
+EMPTY_REPO_ENV = "GRAPE_TARGET_BASE_EMPTY_REPO"
 
 MISMATCH_FIELD = "base_sha_mismatch"
 MISMATCH_SNAPSHOT_FIELD = "base_sha_snapshot"
@@ -29,6 +32,7 @@ SOURCE_PAYLOAD = "payload:base.sha"
 SOURCE_OPEN_PR = "open_pr:base.sha"
 SOURCE_BRANCH_TIP = "api:branch_tip"
 SOURCE_EXISTING_SNAPSHOT = "existing_snapshot"
+SOURCE_EMPTY_REPO = "empty_repo"
 SOURCE_UNRESOLVED = "unresolved"
 SOURCE_NOT_APPLICABLE = "not_applicable"
 MISMATCH_REASON_BASELINE_ADVANCED = "baseline_advanced"
@@ -38,6 +42,7 @@ ERROR_TARGET_BRANCH_UNRESOLVED = "target_branch_unresolved"
 ERROR_TARGET_BRANCH_NOT_FOUND = "target_branch_not_found"
 ERROR_VCS_UNREACHABLE = "vcs_unreachable"
 ERROR_REPO_NOT_FOUND = "repo_not_found"
+ERROR_EMPTY_REPO = "empty_repo"
 
 ERROR_NO_ASSOCIATED_PR = "no_associated_pr"
 ERROR_PR_BASE_MISSING = "pr_base_missing"
@@ -88,16 +93,59 @@ def snapshot_fields(base_sha: str, base_ref: str = "",
     if not sha:
         out[SNAPSHOT_ERROR_FIELD] = ERROR_NO_BASE_SHA
         out[SNAPSHOT_UNRESOLVED_FIELD] = True
+    out[EMPTY_REPO_FIELD] = False
     return out
 
 
 def resolved_snapshot_fields(base_sha: str, base_ref: str = "",
                              source: str = SOURCE_API, resolved_at: str = "") -> dict:
+    """构造「已解析」快照字段，并显式清除历史 unresolved/error/empty_repo 标记。
+
+    Issue #6609：unresolved 卡片重新解析命中后必须可闭环——只写 ``target_base_sha``
+    而保留旧的 ``target_base_sha_unresolved=true`` / ``target_base_sha_error`` 会让事件
+    详情与提示词继续误报。因此命中路径统一产出可覆盖旧值的 False/空串。
+    Issue #7722：空仓首次 push 建立远端引用后，解析命中必须清除 ``empty_repo``，
+    增量门禁据此自动恢复默认分支基线口径。
+    """
     out = snapshot_fields(base_sha, base_ref, source, resolved_at)
     if str(base_sha or "").strip():
         out[SNAPSHOT_ERROR_FIELD] = ""
         out[SNAPSHOT_UNRESOLVED_FIELD] = False
+        out[EMPTY_REPO_FIELD] = False
     return out
+
+
+def empty_repo_snapshot_fields(base_ref: str = "",
+                               resolved_at: str = "") -> dict:
+    """构造空仓库基线状态字段（Issue #7722）。
+
+    远端无任何引用时默认分支尚不存在，没有任何 commit 可作为 base sha；这是
+    合法初始态而非解析失败。显式标记 ``empty_repo=True`` 并关闭 unresolved
+    （``target_base_sha_unresolved=False``），错误码固定 ``empty_repo``，让派发
+    闸门放行、预检/增量门禁跳过 ``origin/<default>...HEAD`` 比较。
+    """
+    ref = str(base_ref or "").strip()
+    at = str(resolved_at or "").strip() or datetime.now(timezone.utc).isoformat()
+    out = {
+        SNAPSHOT_FIELD: "",
+        SNAPSHOT_SOURCE_FIELD: SOURCE_EMPTY_REPO,
+        SNAPSHOT_AT_FIELD: at,
+        SNAPSHOT_ERROR_FIELD: ERROR_EMPTY_REPO,
+        SNAPSHOT_UNRESOLVED_FIELD: False,
+        EMPTY_REPO_FIELD: True,
+    }
+    if ref:
+        out[SNAPSHOT_REF_FIELD] = ref
+    return out
+
+
+def empty_repo_env_enabled(env=None) -> bool:
+    """Whether the task env currently carries the empty-repo baseline flag."""
+    source = os.environ if env is None else env
+    try:
+        return str(source.get(EMPTY_REPO_ENV) or "").strip() == "1"
+    except Exception:  # noqa: BLE001 - malformed env mapping is not enabled
+        return False
 
 
 def not_applicable_snapshot_fields(base_ref: str = "",
@@ -111,6 +159,7 @@ def not_applicable_snapshot_fields(base_ref: str = "",
         SNAPSHOT_ERROR_FIELD: "",
         SNAPSHOT_UNRESOLVED_FIELD: False,
         SNAPSHOT_NOT_APPLICABLE_FIELD: True,
+        EMPTY_REPO_FIELD: False,
     }
 
 

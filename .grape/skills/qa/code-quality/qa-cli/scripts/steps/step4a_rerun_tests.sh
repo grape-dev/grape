@@ -26,12 +26,15 @@ else
       FILES_UNPARSABLE=1
     fi
     [ -n "${FILES:-}" ] || FILES_UNPARSABLE=1
-    for f in $FILES; do
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
       d="$(dirname "$f")"
       mkdir -p "$REPRO_DIR/$d" 2>/dev/null || { FAILS="$FAILS materialize:$f"; continue; }
       grape git-repo contents --owner "$REPO_OWNER" --repo "$REPO_NAME" --path "$f" --ref "$HEAD_SHA" --raw \
         > "$REPRO_DIR/$f" 2>/dev/null || FAILS="$FAILS materialize:$f"
-    done
+    done <<EOF
+$FILES
+EOF
     if [ -n "$FILES_UNPARSABLE" ]; then
       echo "变更验证 unobserved（原因：pulls-files-unparsable）"
     elif [ -n "$FAILS" ]; then

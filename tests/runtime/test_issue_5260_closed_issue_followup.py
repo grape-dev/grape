@@ -74,7 +74,7 @@ class TestClosedIssueFollowupDispatch(A2AGuardTestBase):
         _clean_followup()
 
     def _patch_closed(self, monkeypatch):
-        import src.api.a2a_dispatch_idempotency as idi
+        import src.domains.runtime.a2a_dispatch_idempotency as idi
         monkeypatch.setattr(idi, "check_issue_closed", lambda rk, n: (True, "closed", "vcs"))
 
     def test_followup_context_dispatches_on_closed_issue(self, monkeypatch):

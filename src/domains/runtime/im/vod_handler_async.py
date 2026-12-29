@@ -1,5 +1,5 @@
 import json, os, re, asyncio, time
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from src.kernel.config import log, WORKSPACE_DIR, SKILLS_DIR, resolve_official_skill_path
@@ -420,7 +420,7 @@ async def _execute_vod_agent(repo_key: str, agent_session: dict, conv: dict, evt
         )
         if event_seq:
             update_event_complete(event_seq, "completed", exit_code=exit_code,
-                                  duration=duration, completed_at=datetime.utcnow().isoformat(),
+                                  duration=duration, completed_at=datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
                                   result=result_text)
 
     if _mu is not None:

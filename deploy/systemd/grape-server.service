@@ -13,12 +13,11 @@ Environment=PYTHONUNBUFFERED=1
 Environment=GRAPE_PROCESS_ROLE=server
 Environment=TRUSTED_PROXY_IPS=127.0.0.0/8,::1
 Environment=TRUSTED_PROXY_MARK=
-Environment=GRAPE_FE_PAGE_SIZES=12,24,48
-Environment=GRAPE_FE_PAGE_SIZE_DEFAULT=12
-Environment=GRAPE_FE_TEMPLATE_PAGE_SIZES=10,20,50,100
-Environment=GRAPE_FE_TEMPLATE_PAGE_SIZE_DEFAULT=10
+# 前端分页默认档位以 src/api/frontend_flags.py 为唯一默认源；
+# 如需覆盖，在 /etc/grape/grape.env 中显式设置 GRAPE_FE_*_PAGE_SIZE*。
 Environment=GRAPE_PORT=38081
 EnvironmentFile=/etc/grape/grape.env
+# /etc/grape/grape.env 需配置 GRAPE_AUTHZ_TOKEN（/v1/* 默认 fail-closed，未配置返回 503）
 # 跨库视图体检（只检查）：迁移发生在进程 import 期，启动前无法修复本次发布的漂移。
 # 修复请用 scripts/deploy-after-migrate.sh（迁移 → 修复 → 复核 → 重启）；
 # 该脚本非 0 时不得重启进程。前缀 - 表示体检失败不阻断启动。

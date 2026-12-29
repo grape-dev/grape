@@ -300,21 +300,22 @@ class TestEnqueueFailure:
 
 
 class TestTaskConversationClarify:
-    def test_awaiting_input_reply_routes_to_clarify(self, _client):
+    def test_awaiting_input_reply_uses_chat_flow(self, _client):
+        rid = _seed_local_engine()
         _seed_issue("awaiting_input")
         cid = _new_conv(_client, repo_key=RK)
         _task_conv(cid)
-        core = AsyncMock(return_value={"status": "dispatched", "event_seq": 9,
-                                       "dispatch": {"status": "dispatched", "event_seq": 9}})
+        core = AsyncMock()
+        cfg = {"backend": "opencode", "runtime_id": rid, "skill": "chat"}
         with patch("src.domains.runtime.routes.issues.clarify_reply_core", new=core), \
-             patch("src.domains.runtime.routes.chat._get_chat_config",
-                   return_value={"backend": "", "bound": False, "reason": "unbound"}):
-            r = _client.post("/api/chat/submit", json={"message": "我的答复", "conversation_id": cid})
-        body = r.json()
-        assert body["status"] == "clarified", body
-        core.assert_awaited_once()
-        args = core.await_args.args
-        assert args[0] == RK and args[1] == 6840 and args[3] == "我的答复"
+             patch("src.domains.runtime.routes.chat._get_chat_config", return_value=cfg), \
+             patch("src.domains.runtime.routes.chat._resolve_gitcode_token", return_value="tok"), \
+             patch("src.domains.runtime.engine.executor.stream_chat_agent",
+                   side_effect=_fake_stream_agent):
+            r = _client.post("/api/chat/send", json={"message": "hi", "conversation_id": cid})
+        assert r.status_code == 200
+        assert r.json()["reply"] == "联通成功"
+        core.assert_not_awaited()
 
     def test_processing_issue_keeps_chat_flow(self, _client):
         rid = _seed_local_engine()
@@ -333,82 +334,7 @@ class TestTaskConversationClarify:
         assert r.json()["reply"] == "联通成功"
         core.assert_not_awaited()
 
-class TestClarifySideEffects:
-    def test_send_async_awaiting_input_routes_to_clarify(self, _client):
-        _seed_issue("awaiting_input")
-        cid = _new_conv(_client, repo_key=RK)
-        _task_conv(cid)
-        core = AsyncMock(return_value={"status": "dispatched", "event_seq": 9,
-                                       "resumed": True,
-                                       "dispatch": {"status": "dispatched", "event_seq": 9}})
-        with patch("src.domains.runtime.routes.issues.clarify_reply_core", new=core):
-            r = _client.post("/api/chat/send/async", json={"message": "我的答复", "conversation_id": cid})
-        body = r.json()
-        assert body["status"] == "clarified", body
-        core.assert_awaited_once()
-        args = core.await_args.args
-        assert args[0] == RK and args[1] == 6840 and args[2] == cid and args[3] == "我的答复"
-
-    def test_submit_awaiting_input_executes_clarify_side_effects(self, _client):
-        _seed_issue("awaiting_input")
-        cid = _new_conv(_client, repo_key=RK)
-        _task_conv(cid)
-        from src.domains.runtime.vcs.api_client import VcsApiClient
-        with patch("src.domains.runtime.vcs.human_token.write_tokens",
-                   return_value=[("tok", "user")]), \
-             patch.object(VcsApiClient, "post_issue_comment",
-                          return_value={"id": 1}) as m_post, \
-             patch("src.domains.runtime.a2a_dispatch.dispatch_issue_continuation",
-                   return_value={"status": "dispatched", "dispatched": True,
-                                 "queued": False, "failed": False,
-                                 "event_seq": 77, "task_id": "t_new",
-                                 "reason": "", "error": ""}) as m_dispatch:
-            r = _client.post("/api/chat/submit",
-                             json={"message": "选择方案 A", "conversation_id": cid})
-        body = r.json()
-        assert body["status"] == "clarified", body
-        assert body["dispatch"]["event_seq"] == 77
-        m_post.assert_called_once()
-        assert "选择方案 A" in m_post.call_args[0][1]
-        assert _issue_status() == "processing"
-        m_dispatch.assert_called_once()
-        assert m_dispatch.call_args.args[0] == RK
-        assert m_dispatch.call_args.args[1] == 6840
-        assert m_dispatch.call_args.kwargs["context"] == "选择方案 A"
-        rows = _messages(cid)
-        assert any(role == "user" for role, _gs in rows), rows
-        assert not any(gs == 1 for _role, gs in rows), rows
-
-    def test_clarify_skipped_returns_error(self, _client):
-        _seed_issue("awaiting_input")
-        cid = _new_conv(_client, repo_key=RK)
-        _task_conv(cid)
-        core = AsyncMock(return_value={"status": "skipped", "resumed": False,
-                                       "dispatch": {"status": "skipped",
-                                                    "reason": "not resumable"}})
-        with patch("src.domains.runtime.routes.issues.clarify_reply_core", new=core):
-            r = _client.post("/api/chat/submit",
-                             json={"message": "答复", "conversation_id": cid})
-        body = r.json()
-        assert body["status"] == "error"
-        assert body["error_code"] == "CLARIFY_NOT_RESUMED"
-        assert body["dispatch"]["status"] == "skipped"
-
-    def test_clarify_http_exception_preserves_error_code(self, _client):
-        from fastapi import HTTPException
-        _seed_issue("awaiting_input")
-        cid = _new_conv(_client, repo_key=RK)
-        _task_conv(cid)
-        core = AsyncMock(side_effect=HTTPException(
-            status_code=409,
-            detail={"code": 409, "message": "busy", "error_code": "CLARIFY_DISPATCH_BUSY"}))
-        with patch("src.domains.runtime.routes.issues.clarify_reply_core", new=core):
-            r = _client.post("/api/chat/submit",
-                             json={"message": "答复", "conversation_id": cid})
-        body = r.json()
-        assert body["status"] == "error"
-        assert body["error_code"] == "CLARIFY_DISPATCH_BUSY"
-
+class TestClarifyCore:
     def test_clarify_core_busy_and_failed_expose_error_code(self, _client):
         import asyncio
         import pytest

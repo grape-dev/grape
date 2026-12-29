@@ -2388,16 +2388,32 @@ def _request_base_url(request) -> str:
         return ""
     try:
         host = (request.headers.get("host") or "").strip()
-        if not host:
-            return ""
-        proto = (request.headers.get("x-forwarded-proto") or "").strip()
-        if not proto:
+    except Exception:
+        return ""
+    if not host:
+        return ""
+    try:
+        from src.domains.mgmt.public import (
+            get_configured_server_base_url,
+            resolve_trusted_base_url,
+        )
+        try:
+            fwd_host = (request.headers.get("x-forwarded-host") or "").strip()
+        except Exception:
+            fwd_host = ""
+        try:
+            fwd_proto = (request.headers.get("x-forwarded-proto") or "").strip()
+        except Exception:
+            fwd_proto = ""
+        if not fwd_proto:
             try:
-                proto = request.url.scheme or "http"
+                fwd_proto = request.url.scheme or "http"
             except Exception:
-                proto = "http"
-        proto = proto.split(",")[0].strip() or "http"
-        return f"{proto}://{host}"
+                fwd_proto = "http"
+        base = resolve_trusted_base_url(host, fwd_host, fwd_proto)
+        if base:
+            return base
+        return (get_configured_server_base_url() or "").rstrip("/")
     except Exception:
         return ""
 
@@ -3880,7 +3896,12 @@ def _runtime_scope_visible(runtime_row, vis: dict) -> bool:
     return engine_visible(runtime_row[0], runtime_row[1], vis)
 
 
-@router.get("/runtimes/{runtime_id}/tasks", operation_id="runtime_tasks_list", summary="List runtime tasks", description="Tasks of a device (front-end device view). Issue #6770: a worker session (tk_) may read the whole-device view of the runtime its own task runs on; other devices stay denied. Issue #6831: the response carries `total`/`has_more` alongside `limit`/`offset`, so callers can page the full task set instead of guessing from a silently truncated view; `total` counts the matching rows before the per-row visibility filter and `filtered_out` reports how many rows the current page dropped, so page the raw set by advancing `offset` by `limit` (not by `len(tasks)`).")
+def _task_skill_metadata(skill, event_type) -> dict:
+    return {"skill_bound": bool((skill or "").strip()),
+            "event_type": (event_type or "").strip()}
+
+
+@router.get("/runtimes/{runtime_id}/tasks", operation_id="runtime_tasks_list", summary="List runtime tasks", description="Tasks of a device (front-end device view). Issue #6770: a worker session (tk_) may read the whole-device view of the runtime its own task runs on; other devices stay denied. Issue #6831: the response carries `total`/`has_more` alongside `limit`/`offset`, so callers can page the full task set instead of guessing from a silently truncated view; `total` counts the matching rows before the per-row visibility filter and `filtered_out` reports how many rows the current page dropped, so page the raw set by advancing `offset` by `limit` (not by `len(tasks)`). Issue #8137: every row also carries `skill_bound` (bool) and `event_type` (the task type / domain that produced the task, e.g. `autopilot_event`, `a2a_event`). The stored `skill` column is `\"\"` when a task runs without a skill: `skill_bound=false` together with a non-empty `event_type` is a skill-less automation task, while an empty `event_type` means the task record carries no task-type metadata, so callers can tell the two apart instead of reading every empty `skill` as missing evidence.")
 def list_runtime_tasks(runtime_id: int, user: dict = Depends(require_runtime_read),
                              status: str = "",
                              limit: int = Query(50, ge=1, le=500, description="最多返回条数，1-500"),
@@ -3921,7 +3942,8 @@ def list_runtime_tasks(runtime_id: int, user: dict = Depends(require_runtime_rea
         c.execute(
             "SELECT t.id, t.repo_key, t.agent_type, t.skill, t.status, t.exit_code, "
             "t.result_text, t.created_at, t.started_at, t.completed_at, t.issue_id, "
-            "t.event_seq, t.user_id, t.account, r.credential_id, r.host_name, r.id "
+            "t.event_seq, t.user_id, t.account, r.credential_id, r.host_name, r.id, "
+            "t.event_type "
             "FROM agent_tasks t LEFT JOIN agent_runtimes r ON r.id = t.runtime_id "
             f"WHERE {_where_sql} ORDER BY t.created_at DESC LIMIT ? OFFSET ?",
             params + [limit, offset])
@@ -3940,6 +3962,7 @@ def list_runtime_tasks(runtime_id: int, user: dict = Depends(require_runtime_rea
                 continue
             tasks.append(
                 {"id": r[0], "repo_key": r[1], "agent_type": r[2], "skill": r[3],
+                 **_task_skill_metadata(r[3], r[17]),
                  "status": r[4], "exit_code": r[5], "result_text": (r[6] or "")[:200],
                  "created_at": normalize_event_time(r[7]), "started_at": normalize_event_time(r[8]),
                  "completed_at": normalize_event_time(r[9]),
@@ -4021,7 +4044,7 @@ def list_runtime_sessions(runtime_id: int, user: dict = Depends(require_no_sessi
         return {"sessions": sessions, "total": len(sessions)}
 
 
-@router.get("/credentials/{cid}/tasks", operation_id="runtime_credential_tasks", summary="Tasks aggregated by credential", description="Tasks aggregated by credential across all its engine instances.")
+@router.get("/credentials/{cid}/tasks", operation_id="runtime_credential_tasks", summary="Tasks aggregated by credential", description="Tasks aggregated by credential across all its engine instances. Issue #8137: rows carry the same `skill_bound`/`event_type` fields as the runtime task list — an empty `skill` with `skill_bound=false` and a non-empty `event_type` is a skill-less automation task, an empty `event_type` means the task record carries no task-type metadata.")
 def list_credential_tasks(cid: int, user: dict = Depends(require_no_session_token),
                                 status: str = "", limit: int = 50):
     from src.kernel.session_manager import db, db_lock
@@ -4059,7 +4082,7 @@ def list_credential_tasks(cid: int, user: dict = Depends(require_no_session_toke
         c.execute(
             "SELECT t.id, t.repo_key, t.agent_type, t.skill, t.status, t.exit_code, "
             "t.result_text, t.created_at, t.started_at, t.completed_at, "
-            "t.user_id, t.account, r.credential_id, r.host_name, r.id "
+            "t.user_id, t.account, r.credential_id, r.host_name, r.id, t.event_type "
             "FROM agent_tasks t LEFT JOIN agent_runtimes r ON r.id = t.runtime_id "
             f"WHERE {' AND '.join(clauses)} ORDER BY t.created_at DESC LIMIT ?",
             params)
@@ -4073,6 +4096,7 @@ def list_credential_tasks(cid: int, user: dict = Depends(require_no_session_toke
                 continue
             tasks.append(
                 {"id": r[0], "repo_key": r[1], "agent_type": r[2], "skill": r[3],
+                 **_task_skill_metadata(r[3], r[15]),
                  "status": r[4], "exit_code": r[5], "result_text": (r[6] or "")[:200],
                  "created_at": normalize_event_time(r[7]), "started_at": normalize_event_time(r[8]),
                  "completed_at": normalize_event_time(r[9])})

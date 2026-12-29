@@ -2007,7 +2007,10 @@ def _enqueue_task_verified(seq: int, **enqueue_kwargs) -> str:
     from src.domains.runtime.engine.service import enqueue_task, is_task_claimable
     from src.domains.runtime.event_store import update_event_status
 
-    def _fail(reason: str, code: int):
+    def _fail(reason: str, code: int, error_code: str = ""):
+        # 重派入队失败走统一 fail-closed 收口：非结构化失败记
+        # failure_info.error_code=CREATE_TASK_FAILED 并计入失败指标；结构化参数/路由
+        # 错误（Issue #7747）保留自身 error_code 并跳过创建任务失败指标。
         log.error(f"[redispatch] seq={seq} enqueue not effective: {reason}")
         try:
             from src.domains.runtime.pipeline.event_pipeline import (
@@ -2018,9 +2021,10 @@ def _enqueue_task_verified(seq: int, **enqueue_kwargs) -> str:
                 _repo_key = str(enqueue_kwargs.get("repo_key") or "")
             except Exception:
                 pass
-            record_create_task_failure("enqueue_failed", _repo_key, seq, reason)
+            if not error_code:
+                record_create_task_failure("enqueue_failed", _repo_key, seq, reason)
             fail_event(seq, reason, diag={
-                "code": CREATE_TASK_FAILED_CODE, "phase": "dispatch",
+                "code": error_code or CREATE_TASK_FAILED_CODE, "phase": "dispatch",
                 "module": "routes.events._enqueue_task_verified",
                 "first_frame": "_enqueue_task_verified:_fail"})
         except Exception as ue:
@@ -2041,9 +2045,9 @@ def _enqueue_task_verified(seq: int, **enqueue_kwargs) -> str:
     except HTTPException:
         raise
     except ValueError as e:
-        _fail(f"重派入队失败: {e}", 409)
+        _fail(f"重派入队失败: {e}", 409, error_code=str(getattr(e, "error_code", "") or ""))
     except Exception as e:
-        _fail(f"重派入队异常: {e}", 500)
+        _fail(f"重派入队异常: {e}", 500, error_code=str(getattr(e, "error_code", "") or ""))
     if not _new_task_id:
         _fail("重派入队失败: enqueue_task 未返回任务 id（入队未生效）", 500)
     from src.kernel.session_manager import db_lock
@@ -2741,7 +2745,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                             account=old.get("account") or "",
                             issue_number=old.get("issue_id") or "",
                             scene_id_override=_redispatch_scene_override(evt),
-                            event_type=_evt_type)
+                            event_type=_evt_type, evt=evt)
         # [Issue #1208 补漏 2026-11-18] 本分支是 local_only「本机重试」，语义就是钉住原引擎、
         # 不换机器，因此池列仍取旧任务快照（按场景改写圈池会与钉住的 runtime_id 打架：
         # 场景切 selector 后原引擎不在标签命中集，bound claim 会被 selector 守卫 fail-closed）。
@@ -3333,7 +3337,7 @@ def _redispatch_event(*, seq: int, local_only: bool = False, user: dict,
                                     account=old.get("account") or "",
                                     issue_number=old.get("issue_id") or "",
                                     scene_id_override=_redispatch_scene_override(evt),
-                                    event_type=_evt_type)
+                                    event_type=_evt_type, evt=evt)
                 # Issue #5934：把 prompt 来源/兜底失败原因随任务下发，依赖校验在
                 # BLOCKED_CONFIG 时据此输出 prompt_source / fallback_missed_reason
                 # 诊断（env_extra 值必须是字符串，故用 JSON 文本）。

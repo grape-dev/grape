@@ -355,6 +355,7 @@ def get_efficiency_flow_board(repo: str = "", weeks: int = 12,
                               group_by: str = "all",
                               user: dict = Depends(require_org_member)):
     from src.kernel.repo_key import to_repo_key
+    from src.kernel.session_manager import db, db_lock
     from src.domains.insight.observability.efficiency import build_board
 
     repo_keys = []
@@ -1744,18 +1745,41 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
                 _actual_repo_key = _hit_key
     except Exception:
         pass
+    dev_scene_source = "none"
     try:
         from src.domains.mgmt.pipeline_config import get_scenes, get_pipeline_config
         scenes = get_scenes(repo_key=_actual_repo_key)
         scene_ids = {s["id"] for s in scenes}
-        if scenes:
-            if not dev_scene or dev_scene not in scene_ids:
-                dev_scene = scenes[0]["id"]
+        # Read the repo's configured default scene (raw, validate against scene_ids below).
+        try:
+            from src.domains.mgmt.public import resolve_repo_default_scene
+            _repo_default_scene = str(
+                resolve_repo_default_scene(_actual_repo_key).get("configured") or "").strip()
+        except Exception as e:
+            log.warning(f"Dashboard: repo default scene read failed ({_actual_repo_key}): {e}")
+            _repo_default_scene = ""
+        if _repo_default_scene and _repo_default_scene in scene_ids:
+            dev_scene = _repo_default_scene
+            dev_scene_source = "repo_default"
+        else:
+            dev_scene = ""
+        # Recommend fallback when no valid repo default.
+        if not dev_scene:
+            try:
+                _recommend_fallback = str(
+                    (_mgmt_dash.scene_recommend_config(_actual_repo_key) or {})
+                    .get("fallback_scene") or "").strip()
+            except Exception as e:
+                log.warning(f"Dashboard: recommend fallback read failed "
+                            f"({_actual_repo_key}): {e}")
+                _recommend_fallback = ""
+            if _recommend_fallback and _recommend_fallback in scene_ids:
+                dev_scene = _recommend_fallback
+                dev_scene_source = "recommend_fallback"
+        if dev_scene:
             cfg = get_pipeline_config(dev_scene, repo_key=_actual_repo_key)
             if cfg:
                 scene_nodes = cfg.get("nodes", [])
-        else:
-            dev_scene = ""
     except Exception as e:
         log.warning(f"Dashboard: scene load failed: {e}")
 
@@ -1923,6 +1947,7 @@ def get_dashboard(owner: str, repo: str, user: dict = Depends(require_org_member
         "web_issue_segment": _issue_path_segment(_actual_repo_key),
         "role": role,
         "dev_scene": dev_scene,
+        "dev_scene_source": dev_scene_source,
         "advanced_options": advanced_options,
         "_scenes": scenes,
         "metrics": metrics,

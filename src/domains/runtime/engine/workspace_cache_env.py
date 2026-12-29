@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import shutil
 
 from src.domains.runtime.engine import native_arch
 from src.kernel.config import log
+from src.kernel.otel import feature_span
+from src.kernel.profiling import feature_profile
 
 ENV_MAVEN_OPTS = "MAVEN_OPTS"
 ENV_MAVEN_USER_HOME = "MAVEN_USER_HOME"
@@ -274,6 +278,333 @@ def maybe_inject_maven_env(env: dict, workdir: str, *,
     return out
 
 
+# Issue #7735：npm/pnpm/yarn 依赖源与按锁文件离线缓存。registry 覆盖走进程级
+# npm_config_* / yarn / pnpm 环境变量，不修改仓库内 .npmrc。
+ENV_NPM_REGISTRY = "GRAPE_NPM_REGISTRY"
+ENV_NPM_REGISTRY_MAP = "GRAPE_NPM_REGISTRY_MAP"
+ENV_NPM_REGISTRY_FALLBACK = "GRAPE_NPM_REGISTRY_FALLBACK"
+ENV_NPM_CACHE_DIR = "GRAPE_NPM_CACHE_DIR"
+ENV_NPM_SEED_HOME = "GRAPE_NPM_SEED_HOME"
+ENV_NPM_REGISTRY_EFFECTIVE = "GRAPE_NPM_REGISTRY_EFFECTIVE"
+ENV_NPM_REGISTRY_SOURCE = "GRAPE_NPM_REGISTRY_SOURCE"
+ENV_NPM_CACHE_READONLY = "GRAPE_NPM_CACHE_READONLY"
+ENV_NPM_CACHE_READONLY_REASON = "GRAPE_NPM_CACHE_READONLY_REASON"
+NPM_DIRNAME = ".npm-cache"
+NPM_SEED_HOME_DEFAULT = os.path.join("~", ".grape-npm-seed")
+NPM_LOCKFILES = ("package-lock.json", "pnpm-lock.yaml", "yarn.lock")
+_NPM_PROJECT_FILES = ("package.json", ".npmrc") + NPM_LOCKFILES
+_NPM_SCAN_SKIP_DIRS = frozenset({
+    ".git", "node_modules", ".venv", "__pycache__", ".next", "dist", "build",
+    ".cache", NPM_DIRNAME,
+})
+# B2: npm scan depth — env-driven, None=disabled (no five-source for default).
+# Set GRAPE_NPM_SCAN_MAX_DEPTH env var to enable (e.g. "4" for typical monorepo).
+# CS3-08: bare int() wrapped in try/except for env validation.
+_NPM_SCAN_MAX_DEPTH: int | None = None
+try:
+    _raw_depth = int(os.environ.get("GRAPE_NPM_SCAN_MAX_DEPTH") or 0)
+    if _raw_depth > 0:
+        _NPM_SCAN_MAX_DEPTH = _raw_depth
+except (TypeError, ValueError):
+    pass
+
+
+def workspace_npm_cache(workdir: str) -> str:
+    return os.path.join(workdir, NPM_DIRNAME) if workdir else ""
+
+
+def _walk_npm_dirs(workdir: str):
+    base = os.path.abspath(workdir)
+    for root, dirs, files in os.walk(base):
+        rel = os.path.relpath(root, base)
+        depth = 0 if rel == "." else rel.count(os.sep) + 1
+        dirs[:] = [d for d in dirs if d not in _NPM_SCAN_SKIP_DIRS]
+        # B2: None = no depth limit (feature disabled → scan everything);
+        # when env sets a positive int, prune at that depth.
+        if _NPM_SCAN_MAX_DEPTH is not None and depth >= _NPM_SCAN_MAX_DEPTH:
+            dirs[:] = []
+        yield base, root, files
+
+
+def parse_npmrc_registry(text: str) -> str:
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        if key.strip().lower() != "registry":
+            continue
+        value = value.strip().strip('"').strip("'")
+        if value:
+            return value
+    return ""
+
+
+def discover_npm_config(workdir: str) -> dict:
+    out = {"projects": [], "lockfiles": [], "registries": []}
+    if not workdir or not os.path.isdir(workdir):
+        return out
+    base = os.path.abspath(workdir)
+    # A13: trace + profile for npm config discovery
+    with feature_span("workspace_cache.discover_npm", {"workdir": str(workdir)[:60]}), \
+         feature_profile({"feature": "workspace_cache", "operation": "discover_npm"}):
+        for _base, root, files in _walk_npm_dirs(workdir):
+            rel_dir = os.path.relpath(root, base)
+            rel_dir = "" if rel_dir == "." else rel_dir.replace(os.sep, "/")
+            file_set = set(files)
+            if any(name in file_set for name in _NPM_PROJECT_FILES):
+                out["projects"].append(rel_dir or ".")
+            for name in NPM_LOCKFILES:
+                if name in files:
+                    out["lockfiles"].append(
+                        f"{rel_dir}/{name}" if rel_dir else name)
+            if ".npmrc" in files:
+                path = os.path.join(root, ".npmrc")
+                try:
+                    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                        registry = parse_npmrc_registry(fh.read())
+                except OSError as exc:
+                    log.warning("npm config: read %s failed: %s", path, exc)
+                    registry = ""
+                if registry:
+                    out["registries"].append({
+                        "npmrc": f"{rel_dir}/.npmrc" if rel_dir else ".npmrc",
+                        "registry": registry,
+                    })
+    out["projects"].sort()
+    out["lockfiles"].sort()
+    out["registries"].sort(key=lambda item: (item["npmrc"], item["registry"]))
+    return out
+
+
+def is_npm_project(workdir: str) -> bool:
+    return bool(discover_npm_config(workdir)["projects"])
+
+
+def _normalize_registry_url(url: str) -> str:
+    return str(url or "").strip().rstrip("/")
+
+
+def parse_npm_registry_map(raw: str) -> dict:
+    text = str(raw or "").strip()
+    if not text:
+        return {}
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+        except (TypeError, ValueError):
+            return {}
+        if isinstance(data, dict):
+            return {_normalize_registry_url(k): _normalize_registry_url(v)
+                    for k, v in data.items() if str(k).strip() and str(v).strip()}
+        return {}
+    mapping = {}
+    for item in text.replace(";", ",").split(","):
+        if "=" not in item:
+            continue
+        src, dst = item.split("=", 1)
+        src = _normalize_registry_url(src)
+        dst = _normalize_registry_url(dst)
+        if src and dst:
+            mapping[src] = dst
+    return mapping
+
+
+def _explicit_registry(env: dict) -> str:
+    declared = str(env.get(ENV_NPM_REGISTRY) or "").strip()
+    if declared:
+        return declared
+    if not str(env.get(ENV_NPM_REGISTRY_SOURCE) or "").strip():
+        for key in ("npm_config_registry", "NPM_CONFIG_REGISTRY"):
+            value = str(env.get(key) or "").strip()
+            if value:
+                return value
+    return ""
+
+
+def resolve_npm_registry(repo_registry: str, env: dict | None = None) -> tuple:
+    env = env if isinstance(env, dict) else {}
+    repo_registry = str(repo_registry or "").strip()
+    explicit = _explicit_registry(env)
+    if explicit:
+        return explicit, "explicit"
+    mapped = parse_npm_registry_map(env.get(ENV_NPM_REGISTRY_MAP)).get(
+        _normalize_registry_url(repo_registry))
+    if mapped:
+        return mapped, "mapped"
+    fallback = str(env.get(ENV_NPM_REGISTRY_FALLBACK) or "").strip()
+    if fallback:
+        return fallback, "fallback"
+    if repo_registry:
+        return repo_registry, "repo"
+    return "", ""
+
+
+def _resolve_npm_cache_dir(env: dict, workdir: str, cache_dir: str | None) -> str:
+    if cache_dir:
+        return cache_dir
+    declared = str(env.get(ENV_NPM_CACHE_DIR) or "").strip()
+    if declared and _probe_path_writable(declared)[0]:
+        return declared
+    return workspace_npm_cache(workdir)
+
+
+def inject_npm_workspace_env(env: dict, workdir: str, *,
+                             registry: str | None = None,
+                             cache_dir: str | None = None) -> dict:
+    env = env if isinstance(env, dict) else {}
+    if not workdir:
+        return env
+    cache = _resolve_npm_cache_dir(env, workdir, cache_dir)
+    cfg = discover_npm_config(workdir)
+    if registry is None:
+        repo_registry = (cfg["registries"][0]["registry"]
+                         if cfg.get("registries") else "")
+    else:
+        repo_registry = registry
+    effective, source = resolve_npm_registry(repo_registry, env)
+    env[ENV_NPM_CACHE_DIR] = cache
+    env["npm_config_cache"] = cache
+    env["NPM_CONFIG_CACHE"] = cache
+    env["YARN_CACHE_FOLDER"] = os.path.join(cache, "yarn")
+    env["pnpm_config_store_dir"] = os.path.join(cache, "pnpm-store")
+    env["PNPM_CONFIG_STORE_DIR"] = os.path.join(cache, "pnpm-store")
+    if effective:
+        for key in ("npm_config_registry", "NPM_CONFIG_REGISTRY",
+                    "YARN_REGISTRY", "YARN_NPM_REGISTRY_SERVER",
+                    "pnpm_config_registry", "PNPM_CONFIG_REGISTRY"):
+            env[key] = effective
+        env[ENV_NPM_REGISTRY_EFFECTIVE] = effective
+        env[ENV_NPM_REGISTRY_SOURCE] = source
+    ok, why = _probe_path_writable(cache)
+    if not ok:
+        env[ENV_NPM_CACHE_READONLY] = "true"
+        env[ENV_NPM_CACHE_READONLY_REASON] = why
+    else:
+        env.pop(ENV_NPM_CACHE_READONLY, None)
+        env.pop(ENV_NPM_CACHE_READONLY_REASON, None)
+    return env
+
+
+def _lockfile_cache_key(lock_path: str) -> str:
+    name = os.path.basename(lock_path)
+    try:
+        with open(lock_path, "rb") as fh:
+            digest = hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        digest = ""
+    # B2: cache key truncation — sha256[:16] gives 64 bits of collision resistance.
+    # Probability of collision among 10^6 lockfiles ≈ 2.7e-6 (birthday bound).
+    # Configurable via GRAPE_NPM_CACHE_KEY_LEN for environments with higher cardinality.
+    # CS3-08: bare int() wrapped in try/except for env validation.
+    _key_len = 16
+    try:
+        _kl = int(os.environ.get("GRAPE_NPM_CACHE_KEY_LEN") or 0)
+        if _kl > 0:
+            _key_len = _kl
+    except (TypeError, ValueError):
+        pass
+    return f"{name}-{digest[:_key_len]}" if digest else name
+
+
+def _resolve_npm_seed_home(seed_home: str | None, env: dict) -> str:
+    if seed_home:
+        return seed_home
+    declared = str(env.get(ENV_NPM_SEED_HOME) or "").strip()
+    if declared:
+        return declared
+    return os.path.expanduser(NPM_SEED_HOME_DEFAULT)
+
+
+def preseed_npm_cache(env: dict, workdir: str, *,
+                      seed_home: str | None = None,
+                      lockfiles=None) -> dict:
+    env = env if isinstance(env, dict) else {}
+    out = {"seeded": False, "target": "", "seed": "", "copied": [],
+           "missing": [], "locks": []}
+    if not workdir:
+        return out
+    cache = (str(env.get(ENV_NPM_CACHE_DIR) or "").strip()
+             or workspace_npm_cache(workdir))
+    out["target"] = cache
+    seed_root = _resolve_npm_seed_home(seed_home, env)
+    out["seed"] = seed_root
+    cfg = discover_npm_config(workdir)
+    lock_items = list(lockfiles) if lockfiles is not None else list(cfg["lockfiles"])
+    try:
+        os.makedirs(cache, exist_ok=True)
+    except OSError as exc:
+        log.warning("npm preseed: cannot create target cache %s: %s", cache, exc)
+        return out
+    for item in lock_items:
+        rel = str(item)
+        path = rel if os.path.isabs(rel) else os.path.join(workdir, rel)
+        key = _lockfile_cache_key(path)
+        seed_dir = os.path.join(seed_root, key)
+        entry = {"lockfile": rel, "key": key, "seed": seed_dir,
+                 "copied": [], "missing": False}
+        out["locks"].append(entry)
+        if not os.path.isdir(seed_dir):
+            entry["missing"] = True
+            out["missing"].append(rel)
+            continue
+        copied = []
+        try:
+            for name in sorted(os.listdir(seed_dir)):
+                src = os.path.join(seed_dir, name)
+                dst = os.path.join(cache, name)
+                if os.path.exists(dst):
+                    continue
+                if os.path.isdir(src):
+                    shutil.copytree(src, dst, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(src, dst)
+                copied.append(name)
+        except Exception as exc:  # noqa: BLE001 - 缓存预热失败不阻断构建
+            log.warning("npm preseed: copy %s -> %s failed: %s", seed_dir, cache, exc)
+        entry["copied"] = copied
+        if copied:
+            out["seeded"] = True
+            out["copied"].append(key)
+    if out["seeded"]:
+        log.info("npm preseed: copied %s -> %s", out["copied"], cache)
+    return out
+
+
+def maybe_inject_npm_env(env: dict, workdir: str, *,
+                         seed_home: str | None = None,
+                         registry: str | None = None,
+                         cache_dir: str | None = None) -> dict:
+    out = {"applicable": False, "cache_dir": "", "readonly": False,
+           "registries": [], "effective_registry": "", "registry_source": "",
+           "lockfiles": [], "preseed": {}}
+    if not workdir or not is_npm_project(workdir):
+        return out
+    # A13: trace + profile for npm env injection
+    with feature_span("workspace_cache.inject_npm", {"workdir": str(workdir)[:60]}), \
+         feature_profile({"feature": "workspace_cache", "operation": "inject_npm"}):
+        inject_npm_workspace_env(env, workdir, registry=registry, cache_dir=cache_dir)
+    cfg = discover_npm_config(workdir)
+    out.update({
+        "applicable": True,
+        "cache_dir": str((env or {}).get(ENV_NPM_CACHE_DIR) or ""),
+        "readonly": str((env or {}).get(ENV_NPM_CACHE_READONLY) or "") == "true",
+        "registries": cfg["registries"],
+        "lockfiles": cfg["lockfiles"],
+        "effective_registry": str((env or {}).get(ENV_NPM_REGISTRY_EFFECTIVE) or ""),
+        "registry_source": str((env or {}).get(ENV_NPM_REGISTRY_SOURCE) or ""),
+    })
+    if not out["readonly"]:
+        out["preseed"] = preseed_npm_cache(
+            env, workdir, seed_home=seed_home)
+    return out
+
+
+# Issue #7358：原生二进制缓存/分发按架构分目录——架构进入缓存身份，异架构存量
+# 缓存不会被复用。puppeteer / playwright 只认各自的缓存根变量，故直接把这些变量
+# 指向 `.native-cache/<arch>/`。目录布局与清理口径统一由 native_arch 定义。
 ENV_PUPPETEER_CACHE_DIR = "PUPPETEER_CACHE_DIR"
 ENV_PLAYWRIGHT_BROWSERS_PATH = "PLAYWRIGHT_BROWSERS_PATH"
 NATIVE_CACHE_DIRNAME = native_arch.NATIVE_CACHE_DIRNAME

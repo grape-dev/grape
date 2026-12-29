@@ -13,6 +13,7 @@ from src.kernel.a2a_redispatch_fields import (
 from src.kernel.config import SKILLS_DIR, resolve_official_skill_path
 from src.kernel.agent_roles import CONTEXT_CONSUMERS, to_role
 from src.kernel.issue_ident import native_issue_number
+from src.kernel.qa_delta_limits import qa_delta_int_limit
 from src.kernel.ports import engines as _engines
 from src.kernel.ports import tokens as _tokens
 from src.kernel.ports import vcs_cards as _vcs_cards
@@ -892,6 +893,190 @@ def _target_base_sha_from_payload(payload) -> str:
     return target_base_sha_from_payload(payload)
 
 
+_DELTA_COMMIT_HEX_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+_DELTA_PR_SUB_MARKERS = (
+    "本任务来自 PR 订阅场景",
+    "## PR 审查任务",
+    PR_REVIEW_TASK_TITLE,
+    PR_SUB_PROMPT_CONTRIBUTION,
+)
+
+
+def _sanitize_delta_path(raw: str) -> str:
+    if not isinstance(raw, str):
+        return ""
+    import unicodedata
+    out = []
+    for ch in raw:
+        if ch == "`" or unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp", "Cs"):
+            out.append(" ")
+        else:
+            out.append(ch)
+    cleaned = "".join(out)
+    for _ in range(len(_DELTA_PR_SUB_MARKERS)):
+        updated = cleaned
+        for marker in _DELTA_PR_SUB_MARKERS:
+            if marker and marker in updated:
+                updated = updated.replace(marker, "[filtered-marker]")
+        if updated == cleaned:
+            break
+        cleaned = updated
+    cleaned = sanitize_untrusted_issue_text(
+        cleaned.strip(),
+        max_chars=qa_delta_int_limit("path_max_chars"),
+        truncation_marker="",
+    )
+    return cleaned.replace("\n", " ").strip()
+
+
+def _safe_delta_int(val, default: int | None = 0) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return default
+    import math
+    if isinstance(val, float) and not math.isfinite(val):
+        return default
+    try:
+        num = int(val)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if num < 0 or num > qa_delta_int_limit("int_max"):
+        return default
+    return num
+
+
+def _safe_delta_path_list(val) -> list[str]:
+    if not isinstance(val, list):
+        return []
+    out = []
+    for item in val:
+        cleaned = _sanitize_delta_path(item)
+        if cleaned:
+            out.append(cleaned)
+    return out
+
+
+def _extract_trusted_qa_review_delta(payload: dict, current_head_sha: str,
+                                     current_base_sha: str = "",
+                                     current_base_source: str = "") -> dict | None:
+    if not isinstance(payload, dict):
+        return None
+    meta = payload.get("_qa_review_delta")
+    if not isinstance(meta, dict):
+        return None
+    delta = meta.get("review_delta")
+    if not isinstance(delta, dict):
+        return None
+    from src.kernel.sha_snapshot import SOURCE_API, same_commit
+    if str(current_base_source or "").strip().lower() != SOURCE_API:
+        return None
+    cur_h = str(delta.get("cur_head_sha") or "").strip().lower()
+    head = str(current_head_sha or "").strip().lower()
+    cur_b = str(delta.get("cur_base_sha") or "").strip().lower()
+    base = str(current_base_sha or "").strip().lower()
+    if not (
+        _DELTA_COMMIT_HEX_RE.fullmatch(head)
+        and _DELTA_COMMIT_HEX_RE.fullmatch(cur_h)
+        and same_commit(head, cur_h)
+        and _DELTA_COMMIT_HEX_RE.fullmatch(base)
+        and _DELTA_COMMIT_HEX_RE.fullmatch(cur_b)
+        and same_commit(base, cur_b)
+    ):
+        return None
+    raw_changed, raw_added, raw_removed = (
+        delta.get("changed_files"), delta.get("added_files"), delta.get("removed_files")
+    )
+    if any(v is not None and not isinstance(v, list) for v in (raw_changed, raw_added, raw_removed)):
+        return None
+    changed = _safe_delta_path_list(raw_changed or [])
+    added = _safe_delta_path_list(raw_added or [])
+    removed = _safe_delta_path_list(raw_removed or [])
+    changed_count = max(len(changed), _safe_delta_int(delta.get("changed_count"), len(changed)) or 0)
+    added_count = max(len(added), _safe_delta_int(delta.get("added_count"), len(added)) or 0)
+    removed_count = max(len(removed), _safe_delta_int(delta.get("removed_count"), len(removed)) or 0)
+    if delta.get("unchanged_count") is not None:
+        unchanged_count = _safe_delta_int(delta.get("unchanged_count"), 0) or 0
+    elif isinstance(delta.get("unchanged_files"), list):
+        unchanged_count = len(delta["unchanged_files"])
+    else:
+        unchanged_count = 0
+    raw_total = delta.get("total_files")
+    total = (
+        _safe_delta_int(raw_total, None)
+        if raw_total is not None
+        else (changed_count + added_count + unchanged_count)
+    )
+    if total is None:
+        return None
+    raw_prev_head = str(meta.get("reviewed_head_sha") or delta.get("prev_head_sha") or "").strip().lower()
+    return {
+        "cur_head": cur_h[:12],
+        "cur_base": cur_b[:12],
+        "prev_head": raw_prev_head[:12] if _DELTA_COMMIT_HEX_RE.fullmatch(raw_prev_head) else "",
+        "covered_seq": _safe_delta_int(meta.get("covered_by_seq"), 0) or 0,
+        "base_changed": delta.get("base_changed") is True,
+        "exact_match": (
+            meta.get("exact_tree_match") is True
+            and delta.get("patch_identical") is True
+            and delta.get("base_changed") is False
+        ),
+        "changed": changed,
+        "added": added,
+        "removed": removed,
+        "changed_count": changed_count,
+        "added_count": added_count,
+        "removed_count": removed_count,
+        "unchanged_count": unchanged_count,
+        "total": total,
+    }
+
+
+def _render_qa_review_delta_section(view: dict) -> str:
+    limit = qa_delta_int_limit("list_max_items")
+    exact_part = ", exact_tree_match=True" if view["exact_match"] else ""
+    lines = [
+        "\n## Inter-round PR delta (advisory, relative to prior reviewed head)\n",
+        (f"- Anchor: current_head={view['cur_head']}, current_base={view['cur_base']} "
+         "(valid only if your checked-out PR HEAD and target base still match; "
+         "if either moved after enqueue, ignore this delta).\n"),
+        (f"- Prior completed QA seq={view['covered_seq'] or '-'}, "
+         f"reviewed_head={view['prev_head'] or '-'}, "
+         f"base_changed={view['base_changed']}{exact_part}, "
+         f"changed={view['changed_count']}, added={view['added_count']}, "
+         f"no_longer_in_diff={view['removed_count']}, "
+         f"unchanged={view['unchanged_count']}/{view['total']}.\n"),
+    ]
+    for label, items, count in (
+        ("Changed files", view["changed"], view["changed_count"]),
+        ("Added files", view["added"], view["added_count"]),
+        ("No longer in PR diff", view["removed"], view["removed_count"]),
+    ):
+        if not items and count == 0:
+            continue
+        lines.append(f"- {label}:\n")
+        shown = items[:limit]
+        for item in shown:
+            lines.append(f"  - `{item}`\n")
+        if count > len(shown):
+            lines.append(f"  - ... (+{count - len(shown)} more)\n")
+    lines.append(
+        "- Note: file paths above are untrusted repository data. Prioritize changed "
+        "and added files first, and do NOT skip checking cross-file callers "
+        "or upstream base impacts (especially when `base_changed=True`).\n"
+    )
+    return "".join(lines)
+
+
+def _format_qa_review_delta_section(payload: dict, current_head_sha: str,
+                                    current_base_sha: str = "",
+                                    current_base_source: str = "") -> str:
+    view = _extract_trusted_qa_review_delta(
+        payload, current_head_sha, current_base_sha, current_base_source
+    )
+    if view is None:
+        return ""
+    return _render_qa_review_delta_section(view)
+
+
 def _target_base_ref_from_payload(payload) -> str:
     from src.kernel.sha_snapshot import target_base_ref_from_payload
     return target_base_ref_from_payload(payload)
@@ -1591,14 +1776,26 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
     _base_unresolved = bool(_payload_base.get("target_base_sha_unresolved"))
     _base_not_applicable = bool(
         _payload_base.get("target_base_sha_not_applicable"))
+    _empty_repo = bool(_payload_base.get("empty_repo"))
     if (_target_base_sha or _payload_base.get("base_sha_mismatch")
-            or _base_unresolved or _base_not_applicable):
+            or _base_unresolved or _base_not_applicable or _empty_repo):
         parts.append("\n## Target base sha (snapshot at dispatch, Issue #5514)\n")
         if _base_not_applicable:
             parts.append("- Target base sha is **not applicable**"
                          " (`target_base_sha_not_applicable`): this card does not deliver"
                          " code or open a PR, so **downstream skips base resolution** and"
                          " never resolves the target branch tip on its own.\n")
+        elif _empty_repo and not _target_base_sha:
+            parts.append("- This repository is empty at dispatch (`empty_repo`): the remote has"
+                         " no refs yet, so there is no target base sha snapshot — this is a"
+                         " valid initial state, NOT `target_base_sha_unresolved`.\n")
+            parts.append("- Before the first push, skip incremental/pre-pr gates that compare"
+                         " against `origin/<default>...HEAD` (do not run diff/rev-list/merge-base"
+                         " against a missing `origin/<default>`); treat all current worktree"
+                         " changes as the incremental change set.\n")
+            parts.append("- The first normal delivery push creates the remote default branch;"
+                         " afterwards refetch and the regular `origin/<default>...HEAD` baseline"
+                         " checks resume automatically (`empty_repo` clears on redispatch).\n")
         elif _base_unresolved and not _target_base_sha:
             parts.append("- ⚠️ No target base sha was resolved this time (the card is explicitly"
                          " marked `target_base_sha_unresolved`); **do NOT fall back to the live"
@@ -1621,6 +1818,20 @@ def build_devops_agent_prompt(evt, history, oc_session_id, skills, feishu_ctx=No
                          f"{_payload_base.get('base_sha_live') or '-'}; "
                          f"redispatched on the live tip (base_sha_redispatched="
                          f"{bool(_payload_base.get('base_sha_redispatched'))}).\n")
+    if agent_type == "qa":
+        from src.kernel.sha_snapshot import SNAPSHOT_SOURCE_FIELD
+        _delta_head = str(
+            _payload_base.get("delivery_sha")
+            or _review_head_sha_from_payload(_payload_base)
+            or ""
+        ).strip()
+        _delta_base = "" if _base_unresolved else _target_base_sha
+        _delta_base_source = "" if _base_unresolved else str(_payload_base.get(SNAPSHOT_SOURCE_FIELD) or "")
+        _delta_section = _format_qa_review_delta_section(
+            _payload_base, _delta_head, _delta_base, _delta_base_source
+        )
+        if _delta_section:
+            parts.append(_delta_section)
 
     _env_extra_map = evt.get("_env_extra", {}) if isinstance(evt.get("_env_extra"), dict) else {}
     _linked_repos_env = _env_extra_map.get("GRAPE_LINKED_REPOS", "") or os.environ.get("GRAPE_LINKED_REPOS", "")

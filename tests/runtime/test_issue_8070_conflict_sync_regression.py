@@ -166,7 +166,7 @@ class TestA2AFingerprintDuplicateRestored(A2AGuardTestBase):
         }
 
     def test_completed_fingerprint_duplicate_returns_degraded_duplicate_key(self, monkeypatch):
-        import src.api.a2a_dispatch_idempotency as idem
+        import src.domains.runtime.a2a_dispatch_idempotency as idem
         client = self._setup()
         monkeypatch.setattr(
             idem, "find_fingerprint_duplicate",
@@ -180,7 +180,7 @@ class TestA2AFingerprintDuplicateRestored(A2AGuardTestBase):
         assert data.get("existing_seq") == 80710, data
 
     def test_force_skips_fingerprint_duplicate_lookup(self, monkeypatch):
-        import src.api.a2a_dispatch_idempotency as idem
+        import src.domains.runtime.a2a_dispatch_idempotency as idem
         called = {"n": 0}
 
         def _spy(*a, **k):

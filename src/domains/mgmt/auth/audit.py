@@ -298,6 +298,12 @@ EVENT_TYPES = frozenset({
     "runtime_credential_max_concurrent_set",
     "issue_created",
     "notify_pref_update",
+    # — feature branch additions (semantic union rebase) —
+    "pr_base_work_branch_rejected",  # Issue #7714: coding PR base != work_branch rejected
+    "upstream_repo_unavailable",    # upstream repo unavailable observed (Issue #7713)
+    "issue_intake_merged",          # duplicate intake merge audit (C3)
+    "issue_intake_autoclosed",      # process issue auto-close on PR terminal state (C3)
+    "issue_intake_process_attached",  # process followup parent-chain attach (C3)
 }) | ADMIN_ACTION_EVENT_TYPES
 
 def _now_str() -> str:
