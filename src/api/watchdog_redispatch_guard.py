@@ -6,6 +6,7 @@ import re
 from datetime import datetime, timedelta, timezone
 
 from src.kernel.config import log
+from src.kernel.db_errors import DB_ERRORS
 from src.kernel.issue_ident import is_native_issue_ident, normalize_issue_ident
 from src.api.pipeline_constants import (
     PAUSED_ISSUE_STATUSES,
@@ -292,7 +293,9 @@ def _task_sandbox_evidence(task) -> bool:
     if isinstance(raw, str):
         try:
             raw = json.loads(raw or "{}")
-        except Exception:
+        except (json.JSONDecodeError, TypeError, ValueError) as e:
+            log.debug(f"[watchdog-redispatch] runtime_info parse failed task={t.get('id')}: "
+                      f"{type(e).__name__}: {e}")
             raw = {}
     return isinstance(raw, dict) and any(
         raw.get(k) for k in ("provider_id", "platform", "template_id"))
@@ -307,7 +310,10 @@ def _has_sandbox_evidence(failure_info, task=None, sandbox_record=None) -> bool:
     if callable(sandbox_record):
         try:
             return bool(sandbox_record())
-        except Exception:
+        except DB_ERRORS as e:
+            _tid = (task or {}).get("id") if isinstance(task, dict) else ""
+            log.warning(f"[watchdog-redispatch] sandbox record evidence lookup failed "
+                        f"task={_tid}: {type(e).__name__}: {e}")
             return False
     return bool(sandbox_record)
 

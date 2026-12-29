@@ -7,6 +7,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from src.api import watchdog_redispatch_guard as guard
+from src.kernel.db_errors import DB_ERRORS
 from src.kernel.session_manager import db, db_lock
 
 
@@ -47,7 +48,7 @@ def _clean():
         ):
             try:
                 c.execute(sql, params)
-            except Exception:
+            except DB_ERRORS:
                 pass
         db.commit()
 

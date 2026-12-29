@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from src.kernel.config import log
+from src.kernel.db_errors import DB_ERRORS
 
 STATS_CODE = "SANDBOX_RESOURCE_STATS"
 CORRECTED_CODE = "SANDBOX_RESOURCE_CORRECTED"
@@ -75,7 +76,9 @@ def _has_cloud_sandbox_record(task_id: Any) -> bool:
                 "SELECT 1 FROM grape_t_cloud_sandboxes WHERE task_id=? LIMIT 1",
                 (tid,)).fetchone()
         return bool(row)
-    except Exception:
+    except DB_ERRORS as e:
+        log.warning(f"sandbox_resource: cloud sandbox record lookup failed "
+                    f"task={tid}: {type(e).__name__}: {e}")
         return False
 
 
@@ -353,11 +356,21 @@ def correct_failed_tasks(runtime_ids: Optional[List[int]] = None, dry_run: bool 
                     log.debug(f"sandbox_resource: parse failure_info failed "
                               f"seq={_seq}: {_pe}")
 
+    cloud_ids: set = set()
+    _tids = [str(tid) for tid, _s, _e, _r in rows if str(tid or "").strip()]
+    for _i in range(0, len(_tids), 500):
+        _chunk = _tids[_i:_i + 500]
+        with cursor_for("runtime") as c:
+            _q = ("SELECT DISTINCT task_id FROM grape_t_cloud_sandboxes "
+                  "WHERE task_id IN (" + ",".join("?" for _ in _chunk) + ")")
+            for (_tid,) in (c.execute(_q, tuple(_chunk)).fetchall() or []):
+                cloud_ids.add(str(_tid or "").strip())
+
     pending: List[tuple] = []
     for tid, event_seq, errors_raw, row_rid in rows:
         info = infos.get(event_seq) or {}
         cls = classify_failure(info, error="", exit_code=info.get("exit_code"),
-                               sandbox_record=lambda: _has_cloud_sandbox_record(tid))
+                               sandbox_record=lambda _tid=tid: str(_tid or "").strip() in cloud_ids)
         if not cls.get("infra"):
             continue
         ids.append(tid)
