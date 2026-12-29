@@ -24,7 +24,7 @@
 (function(){var p=new URLSearchParams(location.search);if(localStorage.getItem('token')||p.get('token')||p.get('exchange_code'))document.documentElement.setAttribute('data-logged-in','1');})();
 // Early i18n loading — hide [data-i18n] elements until i18n.js applies translations.
 // Only for non-zh users (zh fallback text in HTML is already correct).
-(function(){var lang=localStorage.getItem('grapeLang')||((location.pathname.indexOf('/en')===0)?'en':'zh');if(lang!='zh')document.documentElement.classList.add('i18n-loading');window.__I18N_CACHE_VER__='314';})();
+(function(){var lang=localStorage.getItem('grapeLang')||((location.pathname.indexOf('/en')===0)?'en':'zh');if(lang!='zh')document.documentElement.classList.add('i18n-loading');window.__I18N_CACHE_VER__='315';})();
 // i18n 加载超时兜底：5 秒后强制移除隐藏状态
 setTimeout(function(){document.documentElement.classList.remove('i18n-loading');},5000);
 </script>
@@ -654,8 +654,8 @@ function _toggleAppLang(){
 <script type="module" src="/static-vue/viewjs/event-view.js?v=ed91ea44"></script><script type="module" src="/static-vue/viewjs/chat-view.js?v=2c07a34f"></script><script type="module" src="/static-vue/viewjs/im-channel.js?v=a80d8ef4"></script>
 <script type="module" src="/static-vue/viewjs/repos-view.js?v=5ee7a389"></script>
 <script type="module" src="/static-vue/viewjs/issues-view.js?v=30be1a42"></script>
-<script type="module" src="/static-vue/viewjs/account-view.js?v=d26c120f"></script>
-<script type="module" src="/static-vue/viewjs/permissions-view.js?v=889775f2"></script>
+<script type="module" src="/static-vue/viewjs/account-view.js?v=adb229fc"></script>
+<script type="module" src="/static-vue/viewjs/permissions-view.js?v=3b412909"></script>
 <script type="module" src="/static-vue/viewjs/scene-market.js?v=df2a1544"></script>
 <script type="module" src="/static-vue/viewjs/skills-view.js?v=0b0a733a"></script>
 <script type="module" src="/static-vue/viewjs/plugins.js?v=5fb323ab"></script>

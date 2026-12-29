@@ -168,6 +168,9 @@ jobs:
           # Issue #8021: Loop skill picker scope filter, bounded preview cache, stale-response guard & 503 fallback.
           node tests/js/test_issue_8021_skill_picker_preview.js
           node tests/js/test_issue_8062_status_i18n.js
+          # Issue #8461: permission catalog covers backend seed capabilities; confirm/builder contracts run as behavior.
+          node tests/js/test_permission_catalog.js
+          node tests/js/test_permission_center_contracts.js
       - name: "Issue #8062 runtime governance and device credential primitive (pytest)"
         # 逐文件白名单、无目录级兜底：去重仅展示层、归档过滤与恢复、凭据合并
         # owner 语义与审计 uid、模板绑定摘要、沙箱清理任一回归都会静默，因此

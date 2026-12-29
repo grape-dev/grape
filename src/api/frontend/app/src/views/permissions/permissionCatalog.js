@@ -27,12 +27,17 @@ export const PERMISSION_CATALOGS = [
   {
     id: 'repoConfig', labelKey: 'catalog_repoConfig_label', descKey: 'catalog_repoConfig_desc', domain: 'repo', defaultLevel: 'rw',
     read: ['repo.settings.read'],
-    write: ['repo.settings.write'],
+    write: ['repo.settings.write', 'repo.label.write', 'repo.milestone.write'],
   },
   {
     id: 'knowledgeScene', labelKey: 'catalog_knowledgeScene_label', descKey: 'catalog_knowledgeScene_desc', domain: 'repo', defaultLevel: 'rw',
     read: ['repo.knowledge.read', 'repo.scene.read'],
     write: ['repo.knowledge.create', 'repo.knowledge.update', 'repo.scene.create', 'repo.scene.update', 'repo.scene.copy', 'repo.scene.apply'],
+  },
+  {
+    id: 'repoContext', labelKey: 'catalog_repoContext_label', descKey: 'catalog_repoContext_desc', domain: 'repo', defaultLevel: 'rw',
+    read: ['repo.context.read'],
+    write: ['repo.context.write', 'repo.context.review'],
   },
   {
     id: 'danger', labelKey: 'catalog_danger_label', descKey: 'catalog_danger_desc', domain: 'repo', defaultLevel: 'none',
