@@ -140,6 +140,63 @@ def test_admin_refresh_issues_username_from_db_state(monkeypatch):
 
 
 
+def _admin_auth_request(path: str = "/api/runtime/admin/event-bus"):
+    from starlette.requests import Request
+    return Request({
+        "type": "http", "http_version": "1.1", "method": "GET",
+        "scheme": "http", "path": path, "raw_path": path.encode(),
+        "root_path": "", "query_string": b"",
+        "headers": [], "client": ("127.0.0.1", 12345),
+        "server": ("testserver", 80),
+    })
+
+
+def test_require_admin_reads_admin_state_from_mgmt_domain_db(monkeypatch):
+    import sqlite3
+
+    from fastapi import HTTPException
+
+    from src.api.deps import require_admin
+    from src.domains.mgmt.admin import db as admin_db
+    from src.kernel import db_registry
+    from src.kernel import session_manager as sm
+
+    mgmt_conn = sqlite3.connect(":memory:", check_same_thread=False)
+    mgmt_conn.execute(
+        "CREATE TABLE admin_accounts (id INTEGER PRIMARY KEY, username TEXT, "
+        "token_version INTEGER, is_super INTEGER)")
+    mgmt_conn.execute("INSERT INTO admin_accounts VALUES (77, 'admin', 4, 1)")
+    runtime_conn = sqlite3.connect(":memory:", check_same_thread=False)
+    monkeypatch.setattr(sm, "db", runtime_conn)
+    monkeypatch.setattr(db_registry, "domain_db",
+                        lambda domain: mgmt_conn if domain == "mgmt" else runtime_conn)
+
+    assert getattr(admin_db.db, "domain", "") == "mgmt"
+    token = ju.create_access_token("77", "admin", 4, role="admin")
+    user = require_admin(request=_admin_auth_request(), authorization=f"Bearer {token}")
+    assert user["id"] == 77 and user["token_type"] == "admin"
+
+    revoked = ju.create_access_token("77", "admin", 3, role="admin")
+    with pytest.raises(HTTPException) as ei:
+        require_admin(request=_admin_auth_request(), authorization=f"Bearer {revoked}")
+    assert ei.value.status_code == 401
+    assert ei.value.detail["error_code"] == "SESSION_REVOKED"
+
+
+def test_require_platform_admin_rejects_regular_user_and_allows_admin():
+    from fastapi import HTTPException
+
+    from src.api.deps import require_platform_admin
+
+    with pytest.raises(HTTPException) as ei:
+        require_platform_admin({"id": "u-regular", "username": "regular-user",
+                                "token_type": "user"})
+    assert ei.value.status_code == 403
+    assert ei.value.detail == {"code": 403, "message": "Admin only"}
+    admin = {"id": 77, "username": "admin", "token_type": "admin"}
+    assert require_platform_admin(admin)["token_type"] == "admin"
+
+
 def test_admin_token_signed_with_config_pool_carries_kid(monkeypatch):
     monkeypatch.delenv("ADMIN_JWT_SECRET", raising=False)
     _set_admin_config(monkeypatch, f"k1:{_POOL_SECRET_A}", "k1")

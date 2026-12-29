@@ -413,6 +413,30 @@ def test_t19_dynamic_switch_and_blocklist():
         assert patrol_mod.compensate_repo_blocked("gitcode:c/r3") is False
 
 
+def test_t19b_scan_enabled_switch_gates_auto_scan_only():
+    _meta = {}
+
+    def _fake_meta(key):
+        return _meta.get(key, "")
+
+    with patch.object(patrol_mod, "_meta_value", _fake_meta):
+        assert patrol_mod.scan_enabled() is True
+        _meta["patrol:scan_enabled"] = "false"
+        assert patrol_mod.scan_enabled() is False
+        _meta["patrol:scan_enabled"] = "banana"
+        assert patrol_mod.scan_enabled() is False
+        _meta["patrol:scan_enabled"] = "true"
+        assert patrol_mod.scan_enabled() is True
+    src = open(os.path.join(ROOT, "src", "api", "patrol.py"), encoding="utf-8").read()
+    body = src[src.find("async def patrol_loop"):src.find("def _hostname")]
+    assert 'if rc["scan_enabled"]:' in body
+    j_scan_gate = body.find('if rc["scan_enabled"]:')
+    assert body.find('if rc["compensate_enabled"]') < j_scan_gate
+    assert body.find("reclaim_stale_claimings") < j_scan_gate
+    assert body.find("reconcile_queued_a2a") < j_scan_gate
+    assert body.find("run_patrol_once", j_scan_gate) > j_scan_gate
+
+
 def test_s14_3_confirm_window_runtime_change():
     tid = "u-cw"
     with patch.object(patrol_mod, "db",

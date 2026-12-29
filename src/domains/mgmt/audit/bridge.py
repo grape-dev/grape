@@ -24,9 +24,10 @@ _SPOOL_DIR = ""
 _SECRET_WARNED = False
 
 
-def _dialect() -> str:
-    backend = (os.environ.get("DEVOPS_DB_BACKEND") or os.environ.get("GRAPE_DB_BACKEND") or "").lower()
-    return "mysql" if backend.startswith("mysql") else "sqlite"
+def _dialect(conn=None) -> str:
+    from src.domains.mgmt.audit.serial import audit_dialect
+
+    return audit_dialect(conn)
 
 
 def _data_dir() -> str:
@@ -205,7 +206,8 @@ def _build_store(*, store: Any | None = None, hmac_secret: bytes | None = None,
 
         conn: Any = mgmt_audit.db
         lock: Any = getattr(mgmt_audit, "db_lock", None)
-        if _dialect() == "mysql":
+        actual_dialect = _dialect(mgmt_audit.db)
+        if actual_dialect == "mysql":
             try:
                 from src.domains.mgmt.audit.conn import DedicatedAuditConn
 
@@ -218,13 +220,13 @@ def _build_store(*, store: Any | None = None, hmac_secret: bytes | None = None,
         store = AuditStore(
             conn,
             lock=lock,
-            dialect=_dialect(),
+            dialect=actual_dialect,
             hmac_secret=secret,
             spool_dir=spool,
             on_error=_on_audit_error,
         )
         if ensure:
-            missing = missing_v2_columns(mgmt_audit.db, _dialect())
+            missing = missing_v2_columns(mgmt_audit.db, _dialect(mgmt_audit.db))
             if missing:
                 log.warning(
                     f"audit_logs v2 columns missing ({len(missing)}): {','.join(missing)}; "
@@ -290,8 +292,47 @@ def legacy_log_audit(event_type: str, user_id: Any = 0, operator_id: Any = 0,
         mgmt_audit.log.warning(f"Unknown audit event type: {event_type}")
         return
     failed = "fail" in event_type.lower() or event_type.endswith("_denied")
-    outcome = "failed" if failed else "success"
     outcome_status = 401 if failed else 200
+    if isinstance(detail, dict):
+        try:
+            for _k in ("status_code", "http_status"):
+                _c = int(detail.get(_k) or 0)
+                if 400 <= _c < 600:
+                    outcome_status, failed = _c, True
+                    break
+        except (TypeError, ValueError):
+            pass
+        if not failed:
+            try:
+                _c = int(detail.get("code") or 0)
+                if 400 <= _c < 600:
+                    outcome_status, failed = _c, True
+            except (TypeError, ValueError):
+                pass
+        if not failed:
+            _st = str(detail.get("status") or detail.get("result") or "").lower()
+            _ec = str(detail.get("error_code") or "")
+            if _st in ("error", "failed", "failure") or _ec:
+                _c = 0
+                try:
+                    _c = int(detail.get("code") or 0)
+                except (TypeError, ValueError):
+                    pass
+                outcome_status = _c if 400 <= _c < 600 else 502
+                failed = True
+        if not failed:
+            _nested = detail.get("detail") or detail.get("resp")
+            if isinstance(_nested, dict):
+                try:
+                    _c = int(_nested.get("code") or _nested.get("status_code") or 0)
+                except (TypeError, ValueError):
+                    _c = 0
+                if 400 <= _c < 600:
+                    outcome_status, failed = _c, True
+                elif str(_nested.get("status") or "").lower() == "error" \
+                        or _nested.get("error_code"):
+                    outcome_status, failed = 502, True
+    outcome = "failed" if failed else "success"
     ctx = current()
     actor_id = str(operator_id or user_id or "")
     actor_type = str(operator_type or "").strip()
@@ -313,7 +354,7 @@ def legacy_log_audit(event_type: str, user_id: Any = 0, operator_id: Any = 0,
         event = build_event(
             scope, method=str(scope.get("method") or ""),
             path=str(scope.get("path") or ""),
-            status=outcome_status, error=False, duration_ms=0, event_type=event_type,
+            status=outcome_status, error=bool(failed), duration_ms=0, event_type=event_type,
             actor=actor,
             subject_id=str(user_id or ""), detail=detail_obj,
             source="explicit", result=outcome, ip=ip, domain=_domain_from_scope(scope),
@@ -347,7 +388,8 @@ def legacy_log_audit(event_type: str, user_id: Any = 0, operator_id: Any = 0,
     except Exception as exc:
         mgmt_audit.log.warning(f"audit forward failed: {exc}")
         return
-    mark_explicit(event.request_id or None)
+    if not failed:
+        mark_explicit(event.request_id or None)
 
 
 def _default_store() -> Any:

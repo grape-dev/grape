@@ -23,15 +23,30 @@ const CATEGORY_EN = {
 }
 const ROLE_EN = {
   'repo-viewer': 'Repository viewer', 'repo-admin': 'Repository admin',
-  'org-member': 'Organization member', 'org-admin': 'Organization admin',
-  'org-owner': 'Organization owner', 'platform-admin': 'Platform admin',
+  'org-member': 'Space member', 'org-admin': 'Space admin',
+  'org-owner': 'Space owner', 'platform-admin': 'Platform admin',
   'platform-operator': 'Platform operator', 'platform-auditor': 'Platform auditor',
 }
 
 export function createPermissionLabels(isEn, t) {
   const categoryLabel = (name) => (isEn() ? (CATEGORY_EN[name] || name) : name)
-  const capName = (c) => (isEn() ? (c.name_en || c.code) : (c.name_zh || c.code))
-  const roleLabel = (r) => (isEn() ? (r.name_en || ROLE_EN[r.code] || r.code) : (r.name_zh || r.code))
+  const capName = (c) => {
+    if (!isEn()) return c.name_zh || c.code
+    const code = c && c.code
+    const key = 'cap_label_' + String(code || '').replace(/\./g, '_')
+    const localized = t(key)
+    if (localized && localized !== key && localized !== 'permissions.' + key && localized !== 'app.account.' + key) return localized
+    return c.name_en || code
+  }
+  const spaceRoleKey = { 'org-member': 'role_space_member', 'org-admin': 'role_space_admin', 'org-owner': 'role_space_owner' }
+  const roleLabel = (r) => {
+    const key = r && spaceRoleKey[r.code]
+    if (key) {
+      const value = t(key)
+      if (value && value !== key && value !== 'permissions.' + key && value !== 'app.account.' + key) return value
+    }
+    return isEn() ? (r.name_en || ROLE_EN[r.code] || r.code) : (r.name_zh || r.code)
+  }
   const reasonText = (r) => (isEn() ? (r.reason || r.reason_zh || '') : (r.reason_zh || r.reason || ''))
   const roleDomainLabel = (domain) => (domain === 'org' ? t('role_domain_org')
     : domain === 'repo' ? t('role_domain_repo') : t('role_domain_mixed'))
@@ -187,4 +202,37 @@ export function createPermissionHelpers({ t, bindings, orgId, categoryLabel, isP
     memberOrgConflicts: (m) => memberOrgConflicts(m, bindings.value, personal()),
     memberRepoGrants: (m) => memberRepoGrants(m, bindings.value, personal()),
   }
+}
+
+const SUPPORTED_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DEL']
+
+function lower(method) { return String(method || '').toLowerCase() }
+
+export function createTranslator(G, opts) {
+  const prefixes = opts && opts.accountFirst ? ['app.account.', 'permissions.'] : ['permissions.', 'app.account.']
+  return function t(key, params) {
+    if (String(key).indexOf('.') >= 0) {
+      const direct = G.I18N.t(key, params)
+      if (direct && direct !== key) return direct
+    }
+    for (let i = 0; i < prefixes.length; i += 1) {
+      const full = prefixes[i] + key
+      const v = G.I18N.t(full, params)
+      if (v && v !== full) return v
+    }
+    return key
+  }
+}
+
+export function langIsEn(G) {
+  return !!(G.I18N && G.I18N.getLang && G.I18N.getLang() === 'en')
+}
+
+export function apiCall(G, method, url, body, onError) {
+  if (SUPPORTED_METHODS.indexOf(method) < 0) return Promise.reject(new Error('unsupported method: ' + method))
+  const run = method === 'GET' ? G.API.get(url)
+    : method === 'DEL' ? G.API.del(url)
+      : G.API[lower(method)](url, body)
+  if (!onError) return run
+  return run.catch(function (e) { onError(e); throw e })
 }

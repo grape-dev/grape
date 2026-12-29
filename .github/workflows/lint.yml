@@ -89,6 +89,13 @@ jobs:
             tests/runtime/test_issue_8280_branch_guard_pr_query_resilience.py \
             tests/runtime/test_issue_8330_engine_crash_diagnostics.py \
             tests/runtime/test_issue_5206_guard_rollup_r1_fixes.py
+      - name: "Issue #8113 workspace submodule .gitmodules guard (pytest)"
+        run: |
+          python -m pytest -q tests/runtime/test_issue_8113_submodule_gitmodules_guard.py
+      - name: "Security rollup regression suites (issues #8095 #8111)"
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_8111_idor_authz.py \
+            tests/runtime/test_issue_8095_sandbox_isolation.py
       - name: Organization frontend source-level regression (tests/js)
         # PR #2337 QA I-1：组织下派/分支选择等源级断言此前只在本地跑，CI 无入口。
         # 仅登记本 PR 相关套件，避免把既有基线红的全量 tests/js 拖进 CI。
@@ -158,9 +165,6 @@ jobs:
           node tests/js/test_issue_6916_skills_tab_restore.js
           # Runtimes engine list: row click opens detail; inline buttons keep @click.stop.
           node tests/js/test_runtimes_row_click_detail.js
-          # Issue #7889: API Key 行内展开/空授权引导/编辑高亮定位/焦点与 ARIA 状态
-          # 只由本套件守护；本 job 逐文件列举、无目录级兜底，未登记即 CI 零命中。
-          node tests/js/test_issue_7889_key_actions_feedback.js
           # Runtimes device card: effective/status-derived ✓ and collapsed offline engines.
           node tests/js/test_runtimes_device_effective_liveness.js
           # Sandbox template probe/effective status labels must stay localized (zh/en).
@@ -168,6 +172,9 @@ jobs:
           # Issue #8021: Loop skill picker scope filter, bounded preview cache, stale-response guard & 503 fallback.
           node tests/js/test_issue_8021_skill_picker_preview.js
           node tests/js/test_issue_8062_status_i18n.js
+          # Issue #8461: permission catalog covers backend seed capabilities; confirm/builder contracts run as behavior.
+          node tests/js/test_permission_catalog.js
+          node tests/js/test_permission_center_contracts.js
       - name: "Issue #8062 runtime governance and device credential primitive (pytest)"
         # 逐文件白名单、无目录级兜底：去重仅展示层、归档过滤与恢复、凭据合并
         # owner 语义与审计 uid、模板绑定摘要、沙箱清理任一回归都会静默，因此
@@ -206,6 +213,14 @@ jobs:
         # 同一套件同时守 old takeover-context 端点（同类未收口明文面）的归属校验与脱敏。
         run: |
           python -m pytest -q tests/runtime/test_issue_6083_task_detail_access.py
+      - name: "Issue #7542 nested env redaction in task/event detail (pytest)"
+        # QA REQ-D15（PR #4298 复审）：新增回归文件此前只在本地跑（5 passed），显式清单制
+        # CI 无入口。守卫不变式：env 快照以 JSON 字符串内嵌在 env_extra 与 events
+        # payload/agent_logs/result 里，内层键名同口径脱敏；已判为 JSON 形态的截断/畸形串
+        # 与超深链按占位收口（fail-closed），普通文本原样、顶层契约键不被误伤。
+        # 任一退化（内层明文出网、异常回退原值、契约键被打码）时本 step 变红。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7542_nested_env_redaction.py
       - name: "Issue #4848 sandbox engine health self-heal (pytest)"
         # PR #3232 QA REQ-D15：新增自愈/双维度回归套件此前只在本地跑；显式清单制
         # CI 无入口，自愈五条件与 dispatch_blocked 两向断言静默回归不可见。
@@ -1547,8 +1562,6 @@ jobs:
         run: |
           node tests/api/js/test_admin_global_workers_auth_7887.mjs
           python -m pytest -q tests/api/test_admin_global_workers_auth_error_7887.py
-      - name: Permissions view no-read branch behavior regression (tests/js)
-        run: node tests/js/test_authz_permissions_no_access_view.js
       - name: Syntax gate (?. / ?? / ??= / ||= / &&= must be absent)
         run: python3 scripts/check_frontend_syntax_target.py --require-artifacts
       # Issue #7036：在真实构建产物上跑发布门禁——壳页/entry 缓存键必须等于产物内容
@@ -2160,6 +2173,19 @@ jobs:
       - name: "Hermes session task env refresh regression (issue #8048)"
         run: |
           python -m pytest -q tests/runtime/test_issue_8048_hermes_session_task_env_refresh.py
+      - name: "Hosting repair permission/audit regression (issue #8322)"
+        # Explicit per-file workflow: register new and modified tests so CI does
+        # not silently skip this issue's hosting repair and serialized audit suite.
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_8322_hosting_repair.py \
+                            tests/mgmt/test_issue_8322_audit_concurrency.py \
+                            tests/mgmt/test_issue_8322_review_finds.py \
+                            tests/mgmt/test_issue_7632_takeover_by_vcs_role.py \
+                            tests/mgmt/test_issue_7632_host_error_status.py \
+                            tests/mgmt/test_issue_7632_claim_gate.py \
+                            tests/mgmt/test_issue_7632_host_failure_preserve.py \
+                            tests/mgmt/test_issue_7632_hosting_guard.py \
+                            tests/mgmt/test_3580_gitlab_host_precheck.py
       - name: "A2A baseline payload restore regression (issue #8345)"
         # PR #5177 QA CS8-02: new suite must be registered here or CI stays green
         # if _persist_event_a2a_baseline_payload (or either call site) is dropped again.

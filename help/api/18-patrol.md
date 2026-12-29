@@ -3,8 +3,10 @@
 > 巡检异常清单的只读查询与人工收敛。数据源为 `grape_t_patrol_findings` 表
 > （docs/weekly-09/a2a-chain-patrol-design.md）。巡检参数运行真源=DB meta
 > （patrol:interval_seconds / patrol:confirm_minutes / patrol:lookback_mode /
-> patrol:compensate_enabled / patrol:compensate_blocklist / patrol:findings_retention_days（终态行 TTL 天数，默认 90，0=永不清理）， 每周期重读改即生效，
+> patrol:scan_enabled / patrol:compensate_enabled / patrol:compensate_blocklist / patrol:findings_retention_days（终态行 TTL 天数，默认 90，0=永不清理）， 每周期重读改即生效，
 > 集群共享）；Phase 2 自动补偿默认开（决策变更 2026-11-02）。
+> `patrol:scan_enabled=false` 时自动循环跳过扫描（findings 落库与停滞/交接通知一并停），
+> 选主、孤儿回收、补偿、queued A2A 补派照旧；手动 `POST /api/patrol/scan` 不受该开关门控。
 
 ## GET /api/patrol/findings — 巡检异常清单（operation_id=grape_t_patrol_findings_list）
 
