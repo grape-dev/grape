@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from src.domains.mgmt.user import hosting_repair as HR
+
 import pytest
 
 
@@ -23,6 +25,7 @@ def _patch_repair(monkeypatch, *, find=None, setup=None, reuse=None, reconcile=N
     monkeypatch.setattr(
         "src.domains.mgmt.user.db.resolve_managed_repo_key", lambda o, r: None)
     monkeypatch.setattr("src.api.deps.check_repo_access", lambda *a, **k: None)
+    monkeypatch.setattr("src.api.deps.check_repo_write_access", lambda *a, **k: None)
     monkeypatch.setattr(R, "get_user_token_for",
                         lambda username, user_id=0, provider="": "tok-pat")
     monkeypatch.setattr(R, "_host_status_marker",
@@ -32,6 +35,9 @@ def _patch_repair(monkeypatch, *, find=None, setup=None, reuse=None, reconcile=N
     monkeypatch.setattr(
         "src.domains.mgmt.user.repo_manager.bot_is_maintainer",
         lambda *a, **k: True)
+    monkeypatch.setattr(
+        "src.domains.mgmt.user.repo_manager.ensure_bot_maintainer",
+        lambda *a, **k: {"ok": True})
     monkeypatch.setattr("src.domains.mgmt.user.repo_manager.invite_bot_collaborator",
                         lambda *a, **k: True)
     monkeypatch.setattr("src.domains.mgmt.user.db.get_webhook_url",
@@ -39,9 +45,17 @@ def _patch_repair(monkeypatch, *, find=None, setup=None, reuse=None, reconcile=N
     monkeypatch.setattr("src.domains.mgmt.user.org_db.get_org_ids_by_repo_key",
                         lambda rk: [])
     monkeypatch.setattr(R, "_claim_allowed", lambda user, rk: True)
+    monkeypatch.setattr(HR, "can_repair_hosting", lambda *a, **k: {
+        "allowed": True, "allowed_actions": ["repair", "rehost"],
+        "reason_code": "HOST_SELF", "retryable": False,
+        "required_action": ""})
+
+    created = {"hid": None}
 
     def _find(*a, **k):
         seen["find"].append(a)
+        if created["hid"] is not None:
+            return created["hid"]
         if isinstance(find, BaseException):
             raise find
         if callable(find) and not isinstance(find, int):
@@ -50,6 +64,10 @@ def _patch_repair(monkeypatch, *, find=None, setup=None, reuse=None, reconcile=N
 
     def _setup(*a, **k):
         seen["setup"].append(a)
+        if isinstance(setup, BaseException):
+            raise setup
+        if isinstance(setup, int):
+            created["hid"] = setup
         return setup
 
     cfg = {

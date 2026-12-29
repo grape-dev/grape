@@ -3859,6 +3859,13 @@ _ANY_QUERIES: dict[str, str] = {
         "skill_scan_result, worker_version, scene_tags, alias, detached_from_scenes_at, "
         "runtime_info FROM agent_runtimes WHERE credential_id=?"),
     "runtime_exists_any": "SELECT 1 FROM agent_runtimes WHERE id=?",
+    "runtime_visibility_any": (
+        "SELECT COALESCE(ar.credential_id,0), COALESCE(ar.scope,''), "
+        "COALESCE(ar.owner_id,''), COALESCE(ar.repo_key,''), "
+        "COALESCE(rc.scope,''), COALESCE(rc.owner_id,''), "
+        "COALESCE(rc.owner_name,''), COALESCE(rc.repo_key,'') "
+        "FROM agent_runtimes ar LEFT JOIN runtime_credentials rc "
+        "ON rc.id = ar.credential_id WHERE ar.id=?"),
     "runtime_credential_ref_any": "SELECT credential_id FROM agent_runtimes WHERE id=?",
     "runtime_credential_owner_org_any": (
         "SELECT COALESCE(owner_name,''), COALESCE(org_id,'') FROM runtime_credentials WHERE id=?"),

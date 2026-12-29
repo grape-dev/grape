@@ -33,6 +33,12 @@ task_id_var: contextvars.ContextVar = contextvars.ContextVar("task_id", default=
 runtime_id_var: contextvars.ContextVar = contextvars.ContextVar("runtime_id", default=0)
 trace_id_var: contextvars.ContextVar = contextvars.ContextVar("trace_id", default="")
 span_id_var: contextvars.ContextVar = contextvars.ContextVar("span_id", default="")
+grape_contract_version_var: contextvars.ContextVar = contextvars.ContextVar(
+    "grape_contract_version", default="")
+grape_app_id_var: contextvars.ContextVar = contextvars.ContextVar(
+    "grape_app_id", default="")
+grape_app_version_var: contextvars.ContextVar = contextvars.ContextVar(
+    "grape_app_version", default="")
 
 
 def _current_span_ids() -> tuple[str, str]:
@@ -60,6 +66,9 @@ class _RequestIdFilter(logging.Filter):
         _tid, _sid = _current_span_ids()
         record.trace_id = _tid or trace_id_var.get()
         record.span_id = _sid or span_id_var.get()
+        record.grape_contract_version = grape_contract_version_var.get()
+        record.grape_app_id = grape_app_id_var.get()
+        record.grape_app_version = grape_app_version_var.get()
         return True
 
 
@@ -69,6 +78,7 @@ class _JsonFormatter(logging.Formatter):
         "method", "path", "status", "duration_ms",
         "user_id", "repo_key", "issue_id", "seq",
         "trace_id", "span_id", "task_id", "runtime_id",
+        "grape_contract_version", "grape_app_id", "grape_app_version",
         "alias", "role", "hit_count",
         "event", "cache", "error_type", "error",
     )

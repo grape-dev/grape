@@ -8196,3 +8196,42 @@ body .ac__modal .ac__err {
 :root[data-theme-mode="dark"] #pageContent .ac .ac__keyperm-warn { color: #ffbd66; }
 :root[data-theme-mode="dark"] #gotoReposOverlay { background: rgba(20,20,22,.55) !important; color: var(--wb-ink) !important; }
 :root[data-theme-mode="dark"] .auth-page #oauthSection div > span { color: #98989d !important; }
+
+#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  box-sizing: border-box;
+  height: 32px !important;
+  min-height: 32px !important;
+  padding: 0 14px !important;
+  border: 1px solid transparent !important;
+  border-radius: 10px !important;
+  background: transparent !important;
+  color: var(--t) !important;
+  box-shadow: none !important;
+  filter: none !important;
+  font-family: var(--font) !important;
+  font-size: 13px !important;
+  font-weight: 400 !important;
+  line-height: 1 !important;
+  white-space: nowrap;
+  text-decoration: none;
+  transition: background .14s, border-color .14s, color .14s, opacity .14s !important;
+}
+#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn svg { width: 14px; height: 14px; flex: none; }
+#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-primary { background: var(--t) !important; color: var(--c) !important; }
+#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-primary:not(:disabled):hover { background: color-mix(in srgb, var(--t), #000 14%) !important; color: var(--c) !important; }
+#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-secondary { background: var(--c) !important; border-color: var(--b-strong) !important; color: var(--t) !important; }
+#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-secondary:not(:disabled):hover { background: var(--hover-row) !important; border-color: var(--b-strong) !important; color: var(--t) !important; }
+#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-ghost-danger { color: var(--r) !important; padding: 0 9px !important; background: transparent !important; border-color: transparent !important; }
+#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-ghost-danger:not(:disabled):hover { background: color-mix(in srgb, var(--r) 12%, transparent) !important; color: var(--r) !important; border-color: transparent !important; }
+#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-xs { height: 28px !important; min-height: 28px !important; padding: 0 10px !important; border-radius: 8px !important; font-size: 12px !important; gap: 4px; }
+#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-xs svg { width: 12px; height: 12px; }
+#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn:not(:disabled):active { transform: none; }
+#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-primary:not(:disabled):active { transform: translateY(.5px); }
+#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn:disabled { opacity: .42 !important; cursor: not-allowed !important; transform: none; }
+#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-primary:disabled:hover { background: var(--t) !important; color: var(--c) !important; border-color: transparent !important; }
+#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-secondary:disabled:hover { background: var(--c) !important; border-color: var(--b-strong) !important; color: var(--t) !important; }
+#mainView #pageContent :is(.keys-redesign, .perm-v2) .btn.btn-ghost-danger:disabled:hover { background: transparent !important; color: var(--r) !important; border-color: transparent !important; }

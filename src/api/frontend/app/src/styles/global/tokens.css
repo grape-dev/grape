@@ -11,6 +11,8 @@
   --r:#dc2828;--pu:#7b3cf2;--or:#ea5a0c;--pk:#d83076;--sk:#0c92d4;
   --rd:8px;--r2:12px;
   --sh:0 1px 3px rgba(0,0,0,.04);
+  --font:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans SC",sans-serif;
+  --mono:ui-monospace,"SFMono-Regular",Menlo,Consolas,"Liberation Mono",monospace;
   /* ── 主题语义 token（2026-11-11 暗色收敛）─────────────────────
      组件只用这些名字，不写 [data-theme-mode="dark"] 分支。
      light 值在此，dark 值在 apple-theme.css 的两个暗色块里同源镜像。 */

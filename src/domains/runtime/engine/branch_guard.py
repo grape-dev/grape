@@ -2474,13 +2474,16 @@ def _fetch_pr_state_via_api(repo_key: str, head_branch: str,
 
 def _hooks_dir(wt_dir: str) -> str:
     from src.domains.runtime.engine.repogit import _run_git
-    r = _run_git(["-C", wt_dir, "rev-parse", "--git-path", "hooks"], timeout=15)
+    # Resolve from the git common dir: repogit's hardening pins
+    # `-c core.hooksPath=/dev/null`, so `--git-path hooks` would return /dev/null.
+    r = _run_git(["-C", wt_dir, "rev-parse", "--git-common-dir"], timeout=15)
     if r is None or r.returncode != 0:
         return ""
     path = (r.stdout or "").strip()
     if not path:
         return ""
-    return path if os.path.isabs(path) else os.path.join(wt_dir, path)
+    common_dir = path if os.path.isabs(path) else os.path.join(wt_dir, path)
+    return os.path.join(common_dir, "hooks")
 
 
 def _hook_module_path() -> str:

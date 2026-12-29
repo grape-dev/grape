@@ -15,9 +15,12 @@ PREFIX = "plug5490-"
 
 
 
-def _mk_runtime(name, cid=0, scope="global", owner_id="", tags=None):
+def _mk_runtime(name, cid=0, scope="user", owner_id="plug5490-user", tags=None):
     with db_lock:
         c = db.cursor()
+        if cid == 0 and owner_id:
+            c.execute("INSERT OR IGNORE INTO grape_accounts (id, username) VALUES (?,?)",
+                      (PREFIX + "acct-" + owner_id, owner_id))
         c.execute(
             "INSERT INTO agent_runtimes "
             "(name, display_name, credential_id, status, healthy, installed, scope, owner_id, "
@@ -30,12 +33,29 @@ def _mk_runtime(name, cid=0, scope="global", owner_id="", tags=None):
         return rid
 
 
+def _mk_cred(name, scope="user", owner_name="plug5490-user", repo_key=""):
+    token = "rta_" + secrets.token_urlsafe(24)
+    with db_lock:
+        c = db.cursor()
+        c.execute(
+            "INSERT INTO runtime_credentials "
+            "(token_hash, name, scope, owner_id, owner_name, repo_key, status) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (hashlib.sha256(token.encode()).hexdigest(), PREFIX + name, scope, "",
+             owner_name, repo_key, "active"))
+        cid = c.lastrowid
+        db.commit()
+        return cid
+
+
 def _clean():
     from src.domains.runtime.engine import plugin_state
     plugin_state.invalidate_plugin_cache()
     with db_lock:
         c = db.cursor()
         c.execute("DELETE FROM agent_runtimes WHERE name LIKE ?", (PREFIX + "%",))
+        c.execute("DELETE FROM runtime_credentials WHERE name LIKE ?", (PREFIX + "%",))
+        c.execute("DELETE FROM grape_accounts WHERE username LIKE ?", (PREFIX + "%",))
         c.execute("DELETE FROM grape_t_plugin_skill WHERE plugin_id IN "
                   "(SELECT id FROM grape_t_plugin_registry WHERE name LIKE ?)", (PREFIX + "%",))
         c.execute("DELETE FROM grape_t_plugin_registry WHERE name LIKE ?", (PREFIX + "%",))
@@ -169,6 +189,122 @@ class TestDesiredPluginsWrite:
                           json={"plugins": []}).status_code == 200
         assert name not in client.get(base).json()["desired_plugins"]
 
+
+
+class TestDesiredPluginsWriteAuthorization:
+    @staticmethod
+    def _client(user):
+        return _client({require_org_member_or_platform_admin: lambda: user})
+
+    @staticmethod
+    def _desired(rid):
+        with db_lock:
+            row = db.cursor().execute(
+                "SELECT desired_plugins FROM agent_runtimes WHERE id=?", (rid,)).fetchone()
+        return json.loads(row[0]) if row and row[0] else []
+
+    @staticmethod
+    def _seed_desired(rid, names):
+        with db_lock:
+            c = db.cursor()
+            c.execute("UPDATE agent_runtimes SET desired_plugins=? WHERE id=?",
+                      (json.dumps(names), rid))
+            db.commit()
+
+    def test_global_scope_requires_platform_admin(self):
+        rid = _mk_runtime("authz-global", scope="global", owner_id="")
+        self._seed_desired(rid, ["keep"])
+        user = {"id": 5490, "username": "plug5490-user", "auth_type": "jwt"}
+        r = self._client(user).put(
+            f"/api/settings/agent-runtimes/{rid}/desired-plugins",
+            json={"plugins": ["changed"]})
+        assert r.status_code == 403, r.text
+        assert self._desired(rid) == ["keep"]
+
+        admin = {"id": 1, "username": "plug5490-admin", "auth_type": "jwt",
+                 "is_platform_admin": True}
+        r2 = self._client(admin).put(
+            f"/api/settings/agent-runtimes/{rid}/desired-plugins",
+            json={"plugins": ["changed"]})
+        assert r2.status_code == 200, r2.text
+        assert self._desired(rid) == ["changed"]
+
+    def test_user_scope_requires_owner(self):
+        rid = _mk_runtime("authz-user", scope="user", owner_id="plug5490-owner")
+        self._seed_desired(rid, ["keep"])
+        other = {"id": 5490, "username": "plug5490-user", "auth_type": "jwt"}
+        r = self._client(other).put(
+            f"/api/settings/agent-runtimes/{rid}/desired-plugins",
+            json={"plugins": ["changed"]})
+        assert r.status_code == 403, r.text
+        assert self._desired(rid) == ["keep"]
+
+        owner = {"id": 5491, "username": "plug5490-owner", "auth_type": "jwt"}
+        r2 = self._client(owner).put(
+            f"/api/settings/agent-runtimes/{rid}/desired-plugins",
+            json={"plugins": ["changed"]})
+        assert r2.status_code == 200, r2.text
+        assert self._desired(rid) == ["changed"]
+
+    def test_user_scope_credential_owner_can_write(self):
+        cid = _mk_cred("authz-cred-user", scope="user",
+                       owner_name="plug5490-cred-owner")
+        rid = _mk_runtime("authz-cred-user-rt", cid=cid, scope="user", owner_id="")
+        owner = {"id": 5492, "username": "plug5490-cred-owner", "auth_type": "jwt"}
+        r = self._client(owner).put(
+            f"/api/settings/agent-runtimes/{rid}/desired-plugins",
+            json={"plugins": ["console-a"]})
+        assert r.status_code == 200, r.text
+        assert self._desired(rid) == ["console-a"]
+
+    def test_repo_scope_uses_repo_write_access(self, monkeypatch):
+        from fastapi import HTTPException
+        calls = []
+
+        def _check(user, repo_key, capability):
+            calls.append((user.get("username"), repo_key, capability))
+            if user.get("username") == "plug5490-repo-reader":
+                raise HTTPException(status_code=403, detail={
+                    "code": 403, "message": "readonly repo member cannot write"})
+
+        monkeypatch.setattr("src.api.deps.check_repo_write_access", _check)
+
+        reader_cid = _mk_cred(
+            "authz-repo-reader-cred", scope="repo",
+            owner_name="plug5490-repo-reader",
+            repo_key="gitcode:plug5490/repo")
+        reader_rid = _mk_runtime(
+            "authz-repo-reader-rt", cid=reader_cid, scope="repo", owner_id="")
+        self._seed_desired(reader_rid, ["keep"])
+        reader = {"id": 5493, "username": "plug5490-repo-reader", "auth_type": "jwt"}
+        r = self._client(reader).put(
+            f"/api/settings/agent-runtimes/{reader_rid}/desired-plugins",
+            json={"plugins": ["changed"]})
+        assert r.status_code == 403, r.text
+        assert self._desired(reader_rid) == ["keep"]
+        assert calls[-1] == (
+            "plug5490-repo-reader", "gitcode:plug5490/repo", "repo.settings.write")
+
+        writer_cid = _mk_cred(
+            "authz-repo-writer-cred", scope="repo",
+            owner_name="plug5490-repo-writer",
+            repo_key="gitcode:plug5490/repo")
+        writer_rid = _mk_runtime(
+            "authz-repo-writer-rt", cid=writer_cid, scope="repo", owner_id="")
+        writer = {"id": 5494, "username": "plug5490-repo-writer", "auth_type": "jwt"}
+        r2 = self._client(writer).put(
+            f"/api/settings/agent-runtimes/{writer_rid}/desired-plugins",
+            json={"plugins": ["changed"]})
+        assert r2.status_code == 200, r2.text
+        assert self._desired(writer_rid) == ["changed"]
+        assert calls[-1] == (
+            "plug5490-repo-writer", "gitcode:plug5490/repo", "repo.settings.write")
+
+        outsider = {"id": 5495, "username": "plug5490-outsider", "auth_type": "jwt"}
+        r3 = self._client(outsider).put(
+            f"/api/settings/agent-runtimes/{writer_rid}/desired-plugins",
+            json={"plugins": ["changed"]})
+        assert r3.status_code == 404, r3.text
 
 
 class TestRegistryStatus:

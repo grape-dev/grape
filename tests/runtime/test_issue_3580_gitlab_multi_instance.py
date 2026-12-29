@@ -133,7 +133,12 @@ def test_run_git_token_not_in_argv_and_env_injected():
     assert r.returncode == 0
     cmd = grabbed["cmd"]
     assert "fake-token-3580" not in " ".join(cmd)
-    assert "-c" not in cmd
+    prefix = ["git", *repogit._GIT_HARDENING_ARGS]
+    assert cmd[:len(prefix)] == prefix
+    assert "--version" in cmd
+    assert cmd.count("-c") == len(repogit._GIT_HARDENING_ARGS) // 2
+    assert all(not k.lower().startswith(("http.", "credential."))
+               for k in cmd[1::2] if k != "--version")
     env = grabbed["env"]
     assert int(env["GIT_CONFIG_COUNT"]) == 3
     vals = {env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"]

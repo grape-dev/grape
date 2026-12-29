@@ -9,10 +9,12 @@ from src.kernel.db_errors import DB_ERRORS
 from starlette.requests import ClientDisconnect
 from pydantic import BaseModel, create_model, field_validator, model_validator
 from src.kernel.policy_metrics import POLICY_METRIC_KEYS
-from src.api.deps import (require_admin, require_jwt_only, require_no_session_token,
+from src.api.deps import (require_no_session_token,
                            require_no_session_token_or_admin,
-                           require_org_member, require_runtime_owner_or_admin,
-                           require_runtime_read, get_current_user_or_api_key)
+                           require_org_member, require_platform_admin,
+                           require_runtime_owner_or_admin,
+                           require_runtime_read, require_runtime_visible,
+                           get_current_user_or_api_key)
 from src.api.auth_caps import is_worker_or_api_key
 from src.domains.runtime.engine.health import apply_runtime_state
 from src.kernel.background import spawn_background
@@ -2037,7 +2039,7 @@ def _heartbeat_impl(body: HeartbeatBody, request: Request, credential_id: int):
 
 
 @router.get("/admin/event-bus", operation_id="runtime_event_bus", summary="Event bus debug")
-def event_bus_debug(user: dict = Depends(require_jwt_only)):
+def event_bus_debug(user: dict = Depends(require_platform_admin)):
     from src.api.event_bus import get_event_bus
     bus = get_event_bus()
     return {
@@ -2049,7 +2051,7 @@ def event_bus_debug(user: dict = Depends(require_jwt_only)):
 
 
 @router.get("/admin/machine-health", operation_id="runtime_machine_health", summary="Machine health overview", description="Machine health overview for all engines: {runtime_id, name, health_score, total_tasks, failed_tasks, consecutive_failures, failure_rate, health_abnormal, health_reason, last_failure_at, ...}. Issue #498: health_abnormal/health_reason expose the unified abnormality verdict (heartbeat_lost > consecutive_failures > low_score) with small-sample exemption and failure decay self-heal.")
-def machine_health_overview(user: dict = Depends(require_jwt_only)):
+def machine_health_overview(user: dict = Depends(require_platform_admin)):
     from src.domains.runtime.engine.health_scorer import get_all_health_scores
     from src.domains.runtime.engine.instances import runtime_instance_name
     scores = get_all_health_scores()
@@ -2209,7 +2211,7 @@ def machine_health_detail(runtime_id: int, user: dict = Depends(require_runtime_
 
 @router.post("/admin/batch-recover", operation_id="runtime_batch_recover", summary="Batch recover stale tasks")
 @audited
-def batch_recover_stale_tasks_api(user: dict = Depends(require_jwt_only)):
+def batch_recover_stale_tasks_api(user: dict = Depends(require_platform_admin)):
     from src.domains.runtime.engine.service import batch_recover_stale_tasks
     result = batch_recover_stale_tasks()
     return result
@@ -2273,6 +2275,8 @@ def _require_runtime_admin(runtime_id: int, user: dict) -> None:
         row = c.fetchone()
     if not row:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "runtime not found"})
+    if _is_platform_admin_user(user):
+        return
     scope, owner_id, repo_key = row[0] or "global", row[1] or "", row[2] or ""
     if scope == "user":
         if owner_id and owner_id == str(user.get("id") or ""):
@@ -2468,6 +2472,7 @@ async def runtime_get_tags(runtime_id: int, credential_id: int = Depends(_requir
 
 
 def _get_tags_impl(runtime_id: int, credential_id: int):
+    _require_runtime_owned(runtime_id, credential_id)
     from src.kernel import db_registry as _dbreg
     tags = []
     try:
@@ -3799,12 +3804,38 @@ def runtime_task_state(task_id: str, credential_id: int = Depends(_require_crede
     return {"status": task.get("status") or ""}
 
 
+def _authorize_task_write(task: dict, user: dict, capability: str = "repo.task.cancel") -> None:
+    if _is_platform_admin_user(user):
+        return
+    task = task or {}
+    repo_key = str(task.get("repo_key") or "").strip()
+    if repo_key:
+        from src.domains.mgmt import public as _mgmt_pub
+        _mgmt_pub.check_repo_write_access(user, repo_key, capability)
+        if (str(user.get("auth_type") or "") != "session_token"
+                and _mgmt_pub.authz_mode() != "enforce"):
+            uid = str(user.get("id") or "")
+            if not _mgmt_pub.has_user_repo_relation(uid, repo_key):
+                raise HTTPException(status_code=403, detail={
+                    "code": 403, "error_code": "PERMISSION_DENIED",
+                    "message": "无权操作该仓库的任务"})
+        return
+    from src.domains.runtime import task_access as _task_access
+    task_id = str(task.get("id") or task.get("task_id") or "").strip()
+    if not task_id:
+        raise HTTPException(status_code=403, detail={"code": 403,
+                                                     "error_code": "PERMISSION_DENIED",
+                                                     "message": "无权操作该任务"})
+    _task_access.ensure_task_user_access(task_id, user)
+
+
 @router.post("/tasks/{task_id}/cancel", operation_id="runtime_task_cancel", summary="Cancel task", description="Cancels a task (status=cancelled); the worker exits on the next heartbeat.")
 @audited
 def cancel_task(task_id: str, user: dict = Depends(require_no_session_token)):
     task = service.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "任务不存在"})
+    _authorize_task_write(task, user, "repo.task.cancel")
     service.cancel_task(task_id)
     if (task.get("event_type") or "") == "autopilot_event" and task.get("event_seq"):
         try:
@@ -3825,6 +3856,7 @@ def converge_event(task_id: str, user: dict = Depends(require_no_session_token))
     task = service.get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "任务不存在"})
+    _authorize_task_write(task, user, "repo.task.cancel")
     _res = service.converge_event_to_task(task_id)
     log.info(f"converge-event: task={task_id} by={user.get('username', '')} result={_res.get('status')}")
     if task.get("event_seq"):
@@ -3973,9 +4005,10 @@ def list_runtime_tasks(runtime_id: int, user: dict = Depends(require_runtime_rea
 
 
 @router.get("/runtimes/{runtime_id}/sessions", operation_id="runtime_sessions_list", summary="List runtime sessions", description="Engine sessions filtered by agent_tasks.runtime_id; only sessions with matching tasks are returned.")
-def list_runtime_sessions(runtime_id: int, user: dict = Depends(require_no_session_token),
+def list_runtime_sessions(runtime_id: int, user: dict = Depends(require_runtime_visible),
                                 repo: str = ""):
     from src.kernel.session_manager import db, db_lock
+    from src.domains.mgmt import public as _mgmt_pub
 
     repo_clause = ""
     params: list = []
@@ -3985,6 +4018,10 @@ def list_runtime_sessions(runtime_id: int, user: dict = Depends(require_no_sessi
         repo_clause = f" AND repo_key IN ({','.join('?' * len(_rk_list))})"
         params.extend(_rk_list)
 
+    vis = load_user_visibility(user)
+    _is_admin = bool(vis.get("admin"))
+    _uid = str((user or {}).get("id") or "")
+
     with _domain_cursor("runtime") as c:
         c.execute(
             f"SELECT id, agent_type, repo_key, status, skill, created_at, last_active_at, "
@@ -3993,10 +4030,20 @@ def list_runtime_sessions(runtime_id: int, user: dict = Depends(require_no_sessi
             params
         )
         sessions = []
-        for r in c.fetchall():
+        session_rows = c.fetchall()
+        _visible_repos: set[str] = set()
+        if not _is_admin and _uid:
+            _session_repo_keys = {str(r[2] or "") for r in session_rows if r[2]}
+            if _session_repo_keys:
+                _visible_repos = _mgmt_pub.readable_repo_key_subset(
+                    _uid, _session_repo_keys)
+        for r in session_rows:
             sid = r[0]
             agent_type = r[1] or ""
             repo_key_raw = r[2] or ""
+            if not _is_admin and repo_key_raw and _uid:
+                if repo_key_raw not in _visible_repos:
+                    continue
             c.execute(
                 "SELECT id, issue_id, event_seq, agent_type, status, exit_code, created_at, started_at "
                 "FROM agent_tasks WHERE agent_session_id=? AND runtime_id=? "
@@ -4497,7 +4544,10 @@ def _scan_engine_skills_detail(engine_name: str) -> list[dict]:
 
 @router.post("/runtimes/{runtime_id}/refresh-skills", operation_id="runtime_refresh_skills", summary="Rescan runtime skills", description="Rescans an engine's local skills and returns the detail list. Local engines scan directly; remote workers set pending_skill_scan and report on the next claim.")
 @audited
-def runtime_refresh_skills(runtime_id: int, force: bool = False, user: dict = Depends(require_no_session_token)):
+def runtime_refresh_skills(runtime_id: int, force: bool = False,
+                           user: dict = Depends(require_no_session_token)):
+    from src.domains.mgmt import public as _mgmt_pub
+    _mgmt_pub.check_runtime_owner_or_admin(runtime_id, user)
     with _runtime_cursor() as c:
         c.execute("SELECT name, credential_id, pending_skill_scan, skill_scan_result FROM agent_runtimes WHERE id=?", (runtime_id,))
         row = c.fetchone()
@@ -4570,7 +4620,7 @@ def _apply_tag_rules(tags: list[str]) -> list[str]:
 
 
 @router.get("/runtimes/{runtime_id}/role-tags", operation_id="runtime_role_tags", summary="Runtime role tags", description="Role tags of an engine (web admin view).")
-def get_runtime_tags(runtime_id: int, user: dict = Depends(require_no_session_token)):
+def get_runtime_tags(runtime_id: int, user: dict = Depends(require_runtime_visible)):
     from src.kernel.session_manager import db, db_lock
     with _domain_cursor("runtime") as c:
         c.execute("SELECT agent_tags FROM agent_runtimes WHERE id=?", (runtime_id,))
@@ -4733,7 +4783,7 @@ def list_scene_tags(user: dict = Depends(require_no_session_token)):
 
 
 @router.get("/runtimes/{runtime_id}/scene-tags", operation_id="runtime_scene_tags_get", summary="Runtime scene tags", description="Scene tags of an engine.")
-def get_runtime_scene_tags(runtime_id: int, user: dict = Depends(require_no_session_token)):
+def get_runtime_scene_tags(runtime_id: int, user: dict = Depends(require_runtime_visible)):
     with _domain_cursor("runtime") as c:
         c.execute("SELECT scene_tags FROM agent_runtimes WHERE id=?", (runtime_id,))
         row = c.fetchone()

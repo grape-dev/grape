@@ -25,6 +25,7 @@ from pydantic import BaseModel
 
 from src.kernel.host_identity import engine_host
 from src.domains.mgmt.user import db as user_db
+from src.domains.mgmt.ownership import user_owns_identity
 
 from src.api.deps import (get_user_or_none, require_admin as _deps_require_admin,
                           require_no_session_token, require_org_member,
@@ -831,9 +832,16 @@ detail={"code": 400, "error_code": "TOKEN_INVALID", "message": "GitCode token �
 DEFAULT_API_KEY_TTL_DAYS = 90
 
 
+class CreateApiKeyGrant(BaseModel):
+    org_id: str
+    scope: str
+    capabilities: list[str] = []
+
+
 class CreateApiKeyBody(BaseModel):
     name: str = ""
     valid_until: str = ""
+    grants: list[CreateApiKeyGrant] = []
 
 def _normalize_api_key_expiry(raw: str) -> str | None:
     from datetime import datetime, timedelta, timezone
@@ -853,11 +861,57 @@ def _normalize_api_key_expiry(raw: str) -> str | None:
     return dt.astimezone(timezone.utc).isoformat()
 
 
+def _normalize_create_grants(user: dict, grants: list[CreateApiKeyGrant]) -> list[dict]:
+    from src.api import authz_local
+
+    uid = str(user.get("id") or "")
+    requested: dict[tuple[str, str], list[str]] = {}
+    for grant in grants or []:
+        org_id = str(grant.org_id or "").strip()
+        scope = str(grant.scope or "").strip()
+        if not org_id or not scope.startswith(f"org:{org_id}"):
+            raise HTTPException(status_code=400, detail={
+                "code": 400, "error_code": "API_KEY_GRANT_SCOPE_INVALID",
+                "message": "scope 与 org_id 不匹配",
+            })
+        bucket = requested.setdefault((org_id, scope), [])
+        for raw in grant.capabilities or []:
+            cap = str(raw or "").strip()
+            if cap and cap not in bucket:
+                bucket.append(cap)
+    result: list[dict] = []
+    subject = f"grape:{uid}"
+    for (org_id, scope), caps in requested.items():
+        allowed = authz_local.effective_capabilities(subject=subject, scope=scope)
+        permitted = [cap for cap in caps if cap in allowed]
+        if permitted:
+            result.append({"org_id": org_id, "scope": scope, "capabilities": permitted})
+    return result
+
+
+def _apply_create_grants(token_id: str, uid: str, grants: list[dict]) -> None:
+    import hashlib
+    from src.api import authz_local
+
+    ref = f"key:{token_id}"
+    for grant in grants:
+        suffix = hashlib.sha1(grant["scope"].encode("utf-8")).hexdigest()[:10]
+        code = f"key-{token_id}-{suffix}"
+        authz_local.upsert_role(code, grant["org_id"], {"capabilities": grant["capabilities"]})
+        authz_local.grant(subject=ref, bundle=code, scope=grant["scope"],
+                          org_id=grant["org_id"], granted_by=uid)
+
+
 @router.post("/api-keys", operation_id="settings_key_create", summary="Create API key", description="Generates a grape_-prefixed API key. Plaintext is returned exactly once; the DB stores the SHA-256 hash.")
 @audited
 def create_api_key(body: CreateApiKeyBody, user: dict = Depends(require_no_session_token)):
     from src.kernel.auth_sdk.auth_token import generate_api_token
 
+    if body.grants and str(user.get("auth_type") or "") != "jwt":
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "error_code": "API_KEY_MANAGEMENT_REQUIRES_JWT",
+            "message": "API Key 权限只能由已登录用户本人配置",
+        })
     name = (body.name or "").strip()
     if not name:
         raise HTTPException(status_code=400, detail={"code": 400, "message": "Key 名称不能为空"})
@@ -871,6 +925,7 @@ def create_api_key(body: CreateApiKeyBody, user: dict = Depends(require_no_sessi
             "code": 400, "error_code": "VALID_UNTIL_INVALID",
             "message": "valid_until 必须晚于当前时间",
         })
+    normalized_grants = _normalize_create_grants(user, body.grants)
     result = generate_api_token(user["id"], name, valid_until=valid_until)
     if not result:
         raise HTTPException(status_code=500, detail={"code": 500, "message": "生成 API Key 失败（同名 key 可能已存在）"})
@@ -879,18 +934,31 @@ def create_api_key(body: CreateApiKeyBody, user: dict = Depends(require_no_sessi
         from src.domains.authz.service import upsert_subject
         upsert_subject(f"key:{result['id']}", kind="service",
                        accountable=str(user.get("id") or ""), origin="user")
+        _apply_create_grants(result["id"], str(user.get("id") or ""), normalized_grants)
     except Exception as exc:
-        log.warning(f"API key subject upsert failed: id={result.get('id')} err={exc}")
+        log.exception(f"API key initial grants failed: id={result.get('id')} err={exc}")
+        try:
+            from src.kernel.auth_sdk.auth_token import revoke_api_token
+            revoke_api_token(user["id"], result["id"])
+        except Exception:
+            log.warning(f"API key rollback revoke failed: id={result.get('id')}")
+        raise HTTPException(status_code=500, detail={
+            "code": 500, "error_code": "API_KEY_CREATE_GRANTS_FAILED",
+            "message": "API Key 初始化授权失败，请重试",
+        }) from exc
 
     log.info(f"API key created: user={user['username']} id={result['id']} name={name}")
+    granted_scopes = [g["scope"] for g in normalized_grants]
     return {
         "id": result["id"],
         "key": result["token"],
         "name": name,
         "valid_until": valid_until,
         "subject_ref": f"key:{result['id']}",
-        "permission_status": "ungranted",
-        "message": "API Key 已生成，明文仅展示此次，请立即保存并配置权限",
+        "permission_status": "granted" if normalized_grants else "ungranted",
+        "grant_count": len(normalized_grants),
+        "granted_scopes": granted_scopes,
+        "message": "API Key 已生成，明文仅展示此次，请立即保存",
     }
 
 @router.get("/api-keys", operation_id="settings_keys", summary="List API keys", description="Lists the current user's API keys without plaintext (name + status + timestamps only).")
@@ -2176,13 +2244,9 @@ def _device_engine_types(d: dict) -> list:
     return found
 
 @router.get("/backend-agents", operation_id="settings_backend_agents", summary="List backend agents (legacy alias)", description="Legacy alias for listing agent runtimes.")
-def get_backend_agents(user: dict = Depends(require_no_session_token)):
-    cached = user_db_get_backend_agents_alias()
-    return {"backends": cached}
-
-def user_db_get_backend_agents_alias():
-    from src.domains.mgmt.user import db as user_db
-    return user_db.get_backend_agents()
+def get_backend_agents(user: dict = Depends(require_org_member_or_platform_admin)):
+    result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", include_archived=0)
+    return {"backends": result.get("runtimes", [])}
 
 def _runtime_seed_desired_plugins(rt: dict) -> list[str]:
     from src.domains.mgmt.plugins.resolver import desired_plugins_for_tags
@@ -2215,17 +2279,21 @@ def _runtime_desired_plugins(rt: dict) -> list[str]:
     return sorted(out)
 
 
-@router.get("/agent-runtimes/{rid}", operation_id="settings_agent_runtime_detail", summary="Get agent runtime detail", description="Returns a single agent runtime by id with full engine-modal fields (health/health_score/tags/local_skills/alias/worker_name/worker_ip/scope/owner/desired_plugins). Visibility check reuses the agent-runtimes list logic (credential scope + org isolation + repo filter); invisible or missing ids return 404. Issue #364: frontend fallback for engines visible in the Workers device view but not in the Engines list page.")
-def get_agent_runtime_detail(rid: int, user: dict = Depends(require_org_member_or_platform_admin), repo: str = ""):
+def _visible_runtime(rid: int, user: dict, repo: str = ""):
     result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo,
                                 include_archived=1)
-    for rt in result.get("runtimes", []):
-        if rt.get("id") == rid:
-            rt["desired_plugins_seed"] = _runtime_seed_desired_plugins(rt)
-            rt["desired_plugins_console"] = _runtime_console_desired_plugins(rt)
-            rt["desired_plugins"] = _runtime_desired_plugins(rt)
-            return rt
-    raise HTTPException(status_code=404, detail={"code": 404, "message": "引擎不存在或不可见"})
+    return next((rt for rt in result.get("runtimes", []) if rt.get("id") == rid), None)
+
+
+@router.get("/agent-runtimes/{rid}", operation_id="settings_agent_runtime_detail", summary="Get agent runtime detail", description="Returns a single agent runtime by id with full engine-modal fields (health/health_score/tags/local_skills/alias/worker_name/worker_ip/scope/owner/desired_plugins). Visibility check reuses the agent-runtimes list logic (credential scope + org isolation + repo filter); invisible or missing ids return 404. Issue #364: frontend fallback for engines visible in the Workers device view but not in the Engines list page.")
+def get_agent_runtime_detail(rid: int, user: dict = Depends(require_org_member_or_platform_admin), repo: str = ""):
+    rt = _visible_runtime(rid, user, repo=repo)
+    if rt is None:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "引擎不存在或不可见"})
+    rt["desired_plugins_seed"] = _runtime_seed_desired_plugins(rt)
+    rt["desired_plugins_console"] = _runtime_console_desired_plugins(rt)
+    rt["desired_plugins"] = _runtime_desired_plugins(rt)
+    return rt
 
 
 _DESIRED_PLUGIN_NAME_RE = re.compile(
@@ -2252,6 +2320,58 @@ def _normalize_desired_plugin_names(names) -> list[str]:
     return norm
 
 
+def _caller_owns_runtime(user: dict, rt: dict) -> bool:
+    uname = str(user.get("username") or "").strip()
+    uid = str(user.get("id") or "").strip()
+    owner = str(rt.get("owner") or "").strip()
+    if owner:
+        return user_owns_identity(uname, "", owner_name=owner)
+    local_owner = str(rt.get("owner_id") or "").strip()
+    if not local_owner:
+        return False
+    return user_owns_identity(uname, uid, owner_name=local_owner, owner_id=local_owner)
+
+
+def _runtime_repo_key_for_authz(rt: dict) -> str:
+    bare = str(rt.get("repo_key") or "").strip()
+    try:
+        cid = int(rt.get("credential_id") or 0)
+    except (TypeError, ValueError):
+        cid = 0
+    keys = []
+    if cid > 0:
+        try:
+            keys = _rt.credential_repo_keys(cid) or []
+        except Exception as _e:
+            log.warning(f"desired-plugins repo key lookup failed runtime={rt.get('id')}: {_e}")
+    for key in keys:
+        if bare and from_repo_key(key).strip().lower() == bare.lower():
+            return key
+    if keys and not bare:
+        return keys[0]
+    return bare
+
+
+def _check_runtime_desired_plugins_write(user: dict, rt: dict) -> None:
+    scope = str(rt.get("scope") or "global").strip().lower() or "global"
+    if scope == "global":
+        if _is_platform_admin(user):
+            return
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "message": "仅平台管理员可修改全局引擎的期望插件"})
+    if scope == "user":
+        if _caller_owns_runtime(user, rt):
+            return
+        raise HTTPException(status_code=403, detail={
+            "code": 403, "message": "仅引擎所有者本人可修改期望插件"})
+    if scope == "repo":
+        from src.api.deps import check_repo_write_access as _check_repo_write
+        _check_repo_write(user, _runtime_repo_key_for_authz(rt), "repo.settings.write")
+        return
+    raise HTTPException(status_code=403, detail={
+        "code": 403, "message": "该引擎不支持修改期望插件"})
+
+
 @router.put("/agent-runtimes/{rid}/desired-plugins",
             operation_id="settings_agent_runtime_desired_plugins_put",
             summary="Overwrite agent runtime desired plugins",
@@ -2267,8 +2387,14 @@ def put_agent_runtime_desired_plugins(rid: int, body: AgentRuntimeDesiredPlugins
     names = _normalize_desired_plugin_names(body.plugins)
     result = get_agent_runtimes(user=user, page=1, page_size=0, scope="", repo=repo,
                                 include_archived=1)
-    if not any(rt.get("id") == rid for rt in result.get("runtimes", [])):
+    rt = None
+    for item in result.get("runtimes", []):
+        if item.get("id") == rid:
+            rt = item
+            break
+    if rt is None:
         raise HTTPException(status_code=404, detail={"code": 404, "message": "引擎不存在或不可见"})
+    _check_runtime_desired_plugins_write(user, rt)
     try:
         _rt.set_desired_plugins(int(rid), names)
     except Exception as _we:
@@ -2756,9 +2882,23 @@ def create_runtime_credential(body: RuntimeCredBody,
         resp["warnings"] = _sb_warnings
     return resp
 
+def _require_credential_owner_or_admin(
+        cid: str, user: dict = Depends(require_no_session_token)) -> dict:
+    st = _rt.read_one_any("runtime_credential_owner_status", (cid,))
+    if not st:
+        raise HTTPException(status_code=404, detail={"code": 404, "message": "凭据不存在"})
+    owner = str(st[0] or "").strip()
+    uname = str(user.get("username") or "").strip()
+    if _is_platform_admin(user):
+        return user
+    if owner and uname and owner.lower() == uname.lower():
+        return user
+    raise HTTPException(status_code=403, detail={"code": 403, "message": "仅凭据 owner 或平台管理员可修改凭据"})
+
+
 @router.put("/runtime-credentials/{cid}", operation_id="settings_runtime_credential_rename", summary="Rename runtime credential", description="Renames a credential (worker name); globally unique, duplicates rejected. owner/scope unchanged.")
 @audited
-def rename_runtime_credential(cid: str, body: RuntimeCredBody, user: dict = Depends(require_no_session_token)):
+def rename_runtime_credential(cid: str, body: RuntimeCredBody, user: dict = Depends(_require_credential_owner_or_admin)):
     from src.kernel.session_manager import db, db_lock
     name = (body.name or "").strip()
     if not name:
@@ -3390,6 +3530,8 @@ def _audit_engine_tag_change(action: str, rid: int, tag: str, user: dict,
 
 @router.get("/agent-runtimes/{rid}/tags", operation_id="settings_engine_tags", summary="List engine tags", description="Lists an engine's tags.")
 def get_engine_tags(rid: int, user: dict = Depends(require_no_session_token)):
+    from src.api.deps import assert_runtime_visible
+    assert_runtime_visible(rid, user)
     from src.kernel.session_manager import db, db_lock
     with db_lock:
         c = db.cursor()

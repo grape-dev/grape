@@ -1,5 +1,5 @@
 
-import base64, contextlib, errno, glob, hashlib, inspect, json, os, re, shutil, subprocess, sys, tempfile, threading, time
+import base64, contextlib, errno, glob, hashlib, inspect, json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time
 from functools import partial
 from datetime import datetime, timezone
 
@@ -18,6 +18,10 @@ from src.kernel.baseline_naming import (
 )
 
 from src.kernel.config import log
+from src.domains.runtime.engine.submodule_guard import (
+    _SUBMODULE_REJECTED,
+    init_workspace_submodules,
+)
 from src.kernel.runtime_swallow_metrics import record_swallowed as _record_swallowed
 
 _HOSTS = {"gitcode": "gitcode.com", "github": "github.com"}
@@ -48,6 +52,14 @@ _DIRT_IGNORE_PREFIXES = (_platform_dirt_prefixes()
 _PLATFORM_ASSET_NAMES = (WORKSPACE_MARKER, ".skills", ".project-info", ".knowledge",
                          "_grape_stage2.py", ".git-askpass.sh", ".git-askpass-wrapper.sh")
 _PLATFORM_ASSET_PREFIXES = (".git-askpass", ".grape-")
+
+_GIT_HARDENING_ARGS = ("-c", "core.hooksPath=/dev/null",
+                       "-c", "core.fsmonitor=false",
+                       "-c", "core.sshCommand=false")
+
+
+def _git_command(args: list) -> list:
+    return ["git", *_GIT_HARDENING_ARGS, *args]
 
 
 _NON_WORKSPACE_DIRS = ("codebase", "artifacts")
@@ -531,12 +543,15 @@ def apply_workspace_submodule_strategy(work_dir: str, strategy: str = "",
         return out
     out["applied"] = True
     if strat == SUBMODULE_STRATEGY_INIT:
-        r = _run_git(["-C", work_dir, "submodule", "update", "--init", "--recursive"],
-                     token=token, repo_key=repo_key, timeout=600)
-        out["ok"] = r is not None and r.returncode == 0
-        if not out["ok"]:
-            out["reason"] = (((r.stderr if r is not None else "") or "")
-                             or "git exec failed")[:300]
+        _gm_val = init_workspace_submodules(
+            work_dir, token=token, repo_key=repo_key,
+            run_git=_run_git, probe_timeout=_ORIGIN_PROBE_TIMEOUT,
+            update_timeout=600)
+        if not _gm_val.get("ok"):
+            out["ok"] = False
+            out["reason"] = _gm_val.get("reason") or _SUBMODULE_REJECTED
+            out["status"] = workspace_submodule_status(work_dir)
+            return out
     else:
         r = _run_git(["-C", work_dir, "submodule", "deinit", "-f", "--all"],
                      token=token, repo_key=repo_key, timeout=_GIT_TIMEOUT_SECONDS)
@@ -2649,7 +2664,7 @@ def ensure_feature_branch(wt_dir: str, target_branch: str, base_branch: str,
     _log = logger or log
     try:
         _r_br = subprocess.run(
-            ["git", "-C", wt_dir, "rev-parse", "--abbrev-ref", "HEAD"],
+            _git_command(["-C", wt_dir, "rev-parse", "--abbrev-ref", "HEAD"]),
             capture_output=True, text=True, timeout=10)
         _current = (_r_br.stdout or "").strip()
         if _current and _current == target_branch:
@@ -2657,16 +2672,16 @@ def ensure_feature_branch(wt_dir: str, target_branch: str, base_branch: str,
         if _current:
             _log.warning(f"branch guard: on '{_current}', switching to {target_branch}")
         _r_co = subprocess.run(
-            ["git", "-C", wt_dir, "checkout", target_branch],
+            _git_command(["-C", wt_dir, "checkout", target_branch]),
             capture_output=True, text=True, timeout=30)
         if _r_co.returncode == 0:
             return True
         _r_co2 = subprocess.run(
-            ["git", "-C", wt_dir, "checkout", "-b", target_branch, f"origin/{base_branch}"],
+            _git_command(["-C", wt_dir, "checkout", "-b", target_branch, f"origin/{base_branch}"]),
             capture_output=True, text=True, timeout=30)
         if _r_co2.returncode != 0:
             _r_co3 = subprocess.run(
-                ["git", "-C", wt_dir, "checkout", "-b", target_branch],
+                _git_command(["-C", wt_dir, "checkout", "-b", target_branch]),
                 capture_output=True, text=True, timeout=30)
             if _r_co3.returncode != 0:
                 _log.warning(f"branch guard checkout failed {target_branch}: {(_r_co3.stderr or '')[:200]}")
@@ -2713,9 +2728,44 @@ def _transport_config_for(repo_key: str) -> "tuple[str, str]":
 _GIT_TIMEOUT_RETURN_CODE = 124
 
 
+def _credential_scope_url(repo_key: str) -> str:
+    from src.domains.runtime.vcs.platform_card import PlatformCardMissingError
+
+    if not repo_key:
+        return ""
+    try:
+        raw = clone_url_for(repo_key)
+    except (PlatformCardMissingError, ValueError) as e:
+        log.warning(f"repogit: credential scope resolve failed "
+                    f"repo_key={repo_key} code={getattr(e, 'code', '') or '-'}: {e}")
+        return ""
+    from urllib.parse import urlsplit
+    try:
+        parsed = urlsplit(str(raw or ""))
+    except ValueError as e:
+        log.debug(f"repogit: credential scope url malformed "
+                  f"repo_key={repo_key}: {e}")
+        return ""
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip().lower()
+    if scheme not in ("http", "https") or not host:
+        return ""
+    try:
+        port = parsed.port
+    except ValueError as e:
+        log.debug(f"repogit: credential scope port invalid "
+                  f"repo_key={repo_key}: {e}")
+        return ""
+    origin = f"{scheme}://{host}"
+    if port:
+        origin += f":{port}"
+    return origin + "/"
+
+
 def _run_git(args: list, token: str = "", timeout: int = 900, scheme: str = "",
              provider: str = "", username: str = "", repo_key: str = "",
-             ca_bundle: str = "", binary: bool = False, input_text: str = ""):
+             ca_bundle: str = "", binary: bool = False, harden: bool = False,
+             input_text: str = ""):
     """执行 git；凭据/TLS 经环境（GIT_CONFIG_COUNT）注入，不进 argv、不进日志。
 
     ``input_text`` 作为 stdin 送入（`update-ref --stdin` 这类批量写入用），默认空串
@@ -2757,9 +2807,13 @@ def _run_git(args: list, token: str = "", timeout: int = 900, scheme: str = "",
         _card_scheme, _card_ca = _transport_config_for(repo_key)
         scheme = scheme or _card_scheme
         ca_bundle = ca_bundle or _card_ca
-    cmd = ["git"] + list(args)
+    cmd = _git_command(args)
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
+    if harden:
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_SSH_COMMAND"] = "/bin/false"
     _pairs: list[tuple[str, str]] = []
     if token:
         try:
@@ -2769,11 +2823,28 @@ def _run_git(args: list, token: str = "", timeout: int = 900, scheme: str = "",
                       f"repo_key={repo_key} provider={provider} "
                       f"code={getattr(e, 'code', '') or '-'}: {e}")
             return None
-        _pairs.append(("http.extraHeader",
-                       f"Authorization: Basic {_auth_header}"))
+        _header_val = f"Authorization: Basic {_auth_header}"
+        if harden:
+            _scope = _credential_scope_url(repo_key)
+            if not _scope:
+                log.warning(f"repogit hardened git refused unscoped credential "
+                            f"repo_key={repo_key or '-'} args={args[:3]}")
+                return None
+            _pairs.append((f"http.{_scope}.extraHeader", _header_val))
+        else:
+            _pairs.append(("http.extraHeader", _header_val))
     if ca_bundle:
         _pairs.append(("http.sslCAInfo", str(ca_bundle)))
     _pairs.append(("http.followRedirects", "false"))
+    if harden:
+        _pairs.extend([
+            ("protocol.allow", "never"),
+            ("protocol.https.allow", "always"),
+            ("protocol.file.allow", "never"),
+            ("protocol.ext.allow", "never"),
+            ("core.hooksPath", os.devnull),
+            ("core.fsmonitor", "false"),
+        ])
     _offset = int(env.get("GIT_CONFIG_COUNT", "0") or 0)
     for _i, (_k, _v) in enumerate(_pairs, _offset):
         env[f"GIT_CONFIG_KEY_{_i}"] = _k
@@ -4153,7 +4224,7 @@ _EMPTY_SEED_DATE = "2000-01-01T00:00:00 +0000"
 def _seed_git(base: str, args: list, env: dict):
     try:
         return subprocess.run(
-            ["git", "-C", base] + args,
+            _git_command(["-C", base] + args),
             input="" if args and args[0] == "mktree" else None,
             capture_output=True, text=True, env=env,
             timeout=_BRANCH_MIRROR_FETCH_TIMEOUT)
@@ -6494,7 +6565,7 @@ def stage_linked_worktree_changes(wt_dir: str, session_token: str = "") -> dict:
     _specs = [f":(exclude){p}*" for p in _PLATFORM_ASSET_PREFIXES]
     _wtg.ensure_workspace_git_excludes(wt_dir)
     _r_add = subprocess.run(
-        ["git", "-C", wt_dir, "add", "-A", *_specs],
+        _git_command(["-C", wt_dir, "add", "-A", *_specs]),
         capture_output=True, text=True, timeout=60)
     if _r_add.returncode != 0:
         log.warning(f"stage_linked_worktree_changes: git add failed rc="
@@ -6504,7 +6575,7 @@ def stage_linked_worktree_changes(wt_dir: str, session_token: str = "") -> dict:
                 "reason": "git_add_failed",
                 "error": (_r_add.stderr or "").strip()[:300], "hits": []}
     _r = subprocess.run(
-        ["git", "-C", wt_dir, "diff", "--cached", "--name-only"],
+        _git_command(["-C", wt_dir, "diff", "--cached", "--name-only"]),
         capture_output=True, text=True, timeout=30)
     if _r.returncode != 0:
         log.warning(f"stage_linked_worktree_changes: git diff --cached failed rc="
@@ -6521,7 +6592,7 @@ def stage_linked_worktree_changes(wt_dir: str, session_token: str = "") -> dict:
     _remove = list(dict.fromkeys(_assets + _sensitive))
     if _remove:
         _r_reset = subprocess.run(
-            ["git", "-C", wt_dir, "reset", "-q", "--", *_remove],
+            _git_command(["-C", wt_dir, "reset", "-q", "--", *_remove]),
             capture_output=True, text=True, timeout=30)
         if _r_reset.returncode != 0:
             raise RuntimeError(
@@ -6538,7 +6609,7 @@ def stage_linked_worktree_changes(wt_dir: str, session_token: str = "") -> dict:
         return {"ok": False, "has_staged": False, "staged": [], "assets": _assets,
                 "reason": "credential_detected", "hits": _cred["hits"], "error": ""}
     _r2 = subprocess.run(
-        ["git", "-C", wt_dir, "diff", "--cached", "--name-only"],
+        _git_command(["-C", wt_dir, "diff", "--cached", "--name-only"]),
         capture_output=True, text=True, timeout=30)
     if _r2.returncode != 0:
         return {"ok": False, "has_staged": False, "staged": [], "assets": _assets,
