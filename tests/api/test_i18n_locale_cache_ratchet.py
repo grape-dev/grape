@@ -264,7 +264,7 @@ def test_page_cache_ver_is_current_and_monotonic():
 
 # shell/js/i18n.js 自身的脚本缓存键：日期型版本，同样「只升不降」
 # （复审 R-1：棘轮只认纯数字，这类版本此前没有任何下界检查）
-I18N_JS_VER = ('20261229-1', '20261114-23')  # (当前, base 下界)
+I18N_JS_VER = ('20261230-1', '20261114-23')  # (当前, base 下界)
 
 
 def test_i18n_js_script_version_monotonic():
