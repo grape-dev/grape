@@ -612,6 +612,37 @@ def admin_obs_alert_rules(admin: dict = Depends(require_admin)):
             "global": True}
 
 
+class ObsLogsBackfillBody(BaseModel):
+    since: str
+    until: str = ""
+
+
+@router.post("/obs/logs/backfill", operation_id="admin_obs_logs_backfill",
+             summary="Backfill obs logs from worker heartbeat files")
+@audited
+def admin_obs_logs_backfill(body: ObsLogsBackfillBody, admin: dict = Depends(require_admin)):
+    from src.domains.insight import public as _obs_public
+    from src.domains.insight.observability.time_window import InvalidTimeRange
+    try:
+        res = _obs_public.obs_logs_backfill(body.since, body.until)
+    except InvalidTimeRange as e:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": str(e)})
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail={"code": 400, "message": str(e)})
+    except Exception as e:
+        log.warning(f"admin obs logs backfill failed: {e}")
+        raise HTTPException(status_code=500, detail={"code": 500, "message": "backfill failed"})
+    if not res.get("ok"):
+        raise HTTPException(status_code=500, detail={"code": 500,
+                                                     "message": "backfill ingest failed"})
+    from src.domains.mgmt.auth.audit import log_audit
+    log_audit("admin_obs_logs_backfilled", operator_id=admin.get("id") or 0,
+              detail={"since": res.get("since"), "until": res.get("until"),
+                      "files": res.get("files"), "matched": res.get("matched"),
+                      "ingested": res.get("ingested")})
+    return res
+
+
 @router.put("/obs/alerts/rules/{rule_id}/policy", operation_id="admin_obs_alert_policy_put",
             summary="Update alert rule policy (level/repeat/aggregate/notify window/escalation)")
 @audited
@@ -643,7 +674,8 @@ def admin_obs_loops(_: dict = Depends(require_admin)):
     rows = _obs_public.obs_loop_snapshot()
     return {"loops": rows,
             "unhealthy": [r["loop"] for r in rows if not r.get("healthy")],
-            "count": len(rows)}
+            "count": len(rows),
+            "log_ingest": _obs_public.obs_logs_ingest_stats()}
 
 
 @router.get("/obs/gaps", operation_id="admin_obs_gaps",

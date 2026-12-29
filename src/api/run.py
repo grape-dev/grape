@@ -16,11 +16,11 @@ if os.path.isfile(_env_path):
 
 
 def _start_main():
-    uvicorn.run("src.api.main:app", host="0.0.0.0", port=3000, log_level="info")
+    uvicorn.run("src.api.main:app", host="0.0.0.0", port=3000, log_level="info", proxy_headers=False)
 
 
 def _start_webhook():
-    uvicorn.run("src.api.run_webhook:app", host="0.0.0.0", port=8080, log_level="info")
+    uvicorn.run("src.api.run_webhook:app", host="0.0.0.0", port=8080, log_level="info", proxy_headers=False)
 
 
 _STOP_TIMEOUT = float(os.environ.get("GRAPE_STOP_TIMEOUT", "20"))
@@ -53,7 +53,7 @@ def _shutdown(p1, p2):
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--dev":
-        uvicorn.run("src.api.main:app", host="0.0.0.0", port=3000, reload=True)
+        uvicorn.run("src.api.main:app", host="0.0.0.0", port=3000, reload=True, proxy_headers=False)
         sys.exit(0)
 
     p1 = multiprocessing.Process(target=_start_main, name="main-api")

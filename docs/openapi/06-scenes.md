@@ -457,12 +457,15 @@
 
 从场景节点绑定的技能识别「用户必填的自定义配置项」。只读，结果按技能内容哈希缓存。
 
-- Query：`repo`（`owner/name` 或 `gitcode:owner/name`，可省略，按会话上下文解析）；`lang`（`zh` | `en`，填写提示语言，默认 `zh`）
-- 响应（两段式）：`POST` → `202 {job_id, status:"running"}`；`GET /api/scenes/{scene_id}/custom-env/detect/jobs/{job_id}` → `{status: running|done|error, items?, skipped?, count?, trace?, error?}`
+- Query：`repo`（`owner/name` 或 `gitcode:owner/name`，可省略，按会话上下文或场景归属解析）；`lang`（`zh` | `en`，填写提示语言，默认 `zh`）
+- 响应（两段式）：`POST` → `202 {job_id, status:"running", ttl_seconds, route:{method, path, query}}`；`GET /api/scenes/{scene_id}/custom-env/detect/jobs/{job_id}` → `{status: running|done|error|expired, items?, skipped?, count?, trace?, error?}`
+  - `route`：可直接轮询的 `GET` 路径与必要 query（含 `repo`），客户端无需自行拼接
   - `items[]`：`{name, fill, example, placeholder, scope[], skill_id, skill, source}`；`source=declared` 表示来自技能声明，`fill`/`placeholder` 已按 `lang` 本地化，前端负责拼「请填入：」前缀
   - `skipped[]`：平台注入或脚本内部变量，附 `kind`
   - `trace`：`{skills, contract_hits, llm_calls, llm_ms, cache_hits, declared_hits, llm_errors, partial_failures, model}`
 - 该端点仅服务前端交互，不纳入 grape CLI 开放能力。
-- 鉴权：`repo` 经 `_resolve_scene_repo_key` 解析后按仓库归属校验（会话 token 不允许跨仓）。
+- 鉴权：`repo` 经 `_resolve_scene_repo_key` 解析（用户凭据未显式传 `repo` 时按场景归属解析）后按仓库归属校验（会话 token 不允许跨仓）。
 - 失败语义：任务状态 `error`（模型不可用/无 key/网关不通），前端回退到本地正则；部分技能失败时 `trace.llm_errors>0`，不会静默当作「无需填写」。
-- 任务状态存 `grape_t_scene_custom_env_jobs`，多 worker 共享；TTL 10 分钟；轮询需通过仓库归属校验，且 job 绑定创建时的 `scene_id` 与用户，跨场景/跨用户按 404 处理。
+- 任务状态存 `grape_t_scene_custom_env_jobs`，多 worker 共享；TTL env 驱动（未设=禁用）；轮询需通过仓库归属校验，且 job 绑定创建时的 `scene_id` 与凭据主体（会话凭据按 session、用户凭据按用户 id）。
+  - 同一主体创建后轮询可稳定命中；跨主体查询返回 `403`（`error_code=job_forbidden`），不再报「场景不存在」或笼统 404。
+  - 过期任务返回 `200 {status:"expired", expired_at, ttl_seconds}`（清空结果、保留墓碑态），与不存在的 `404`（`error_code=job_not_found`）可区分。

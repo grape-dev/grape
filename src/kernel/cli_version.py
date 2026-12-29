@@ -2,7 +2,9 @@ import os
 import re
 import shutil
 
-GRAPE_CLI_MIN_VERSION = (0, 3, 3)
+GRAPE_CLI_MIN_VERSION = (0, 3, 4)
+
+MIN_PYTHON = (3, 12)
 
 GRAPE_CLI_ISSUE_ID_INTERCEPT_VERSION = (0, 3, 4)
 

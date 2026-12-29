@@ -38,3 +38,63 @@ class TestBuildPromptContract:
         prompt = build_devops_agent_prompt(evt, [], "", ["issue"])
         assert "## Task Completion" in prompt
         assert "issue_summary" in prompt
+
+
+def test_get_issue_visible_skipped_filters_reasons_and_limits(monkeypatch):
+    import contextlib
+    import sqlite3
+
+    from src.domains.runtime import event_store
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE event_skipped ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, repo_key TEXT DEFAULT '', "
+        "issue_id TEXT DEFAULT '', event_type TEXT DEFAULT '', reason TEXT DEFAULT '', "
+        "detail TEXT DEFAULT '', created_at TEXT DEFAULT '')"
+    )
+    conn.executemany(
+        "INSERT INTO event_skipped (repo_key, issue_id, event_type, reason, detail, created_at) "
+        "VALUES (?,?,?,?,?,?)",
+        [
+            ("r1", "#42", "a2a_event", "user_cancel", "d1", "2026-01-01"),
+            ("r1", "42", "a2a_event", "user_resume", "d2", "2026-01-02"),
+            ("r1", "#42", "a2a_event", "other_reason", "d3", "2026-01-03"),
+            ("r2", "#42", "a2a_event", "user_cancel", "d4", "2026-01-04"),
+            ("r1", "#42", "a2a_event", "user_confirm_done", "d5", "2026-01-05"),
+        ],
+    )
+    conn.commit()
+    monkeypatch.setattr(event_store, "db", conn)
+    monkeypatch.setattr(event_store, "db_lock", contextlib.nullcontext())
+    try:
+        rows = event_store.get_issue_visible_skipped("r1", "#42", limit=10)
+        assert [row["detail"] for row in rows] == ["d5", "d2", "d1"]
+        assert {row["reason"] for row in rows} <= set(
+            event_store.ISSUE_DETAIL_VISIBLE_SKIP_REASONS)
+        assert rows[0] == {
+            "reason": "user_confirm_done",
+            "event_type": "a2a_event",
+            "detail": "d5",
+            "created_at": "2026-01-05",
+        }
+        assert [row["detail"] for row in
+                event_store.get_issue_visible_skipped("r1", "#42", limit=1)] == ["d5"]
+        assert event_store.get_issue_visible_skipped("", "#42") == []
+    finally:
+        conn.close()
+
+
+def test_get_issue_visible_skipped_propagates_db_errors(monkeypatch):
+    import contextlib
+
+    from src.domains.runtime import event_store
+
+    class BrokenConnection:
+        def cursor(self):
+            raise RuntimeError("db down")
+
+    monkeypatch.setattr(event_store, "db", BrokenConnection())
+    monkeypatch.setattr(event_store, "db_lock", contextlib.nullcontext())
+    with pytest.raises(RuntimeError, match="db down"):
+        event_store.get_issue_visible_skipped("r1", "#42")

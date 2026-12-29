@@ -829,46 +829,60 @@ def _has_business_data(grape_user_id, cursor=None) -> bool:
     return BusinessDataProbe(cursor=cursor).has_business_data(grape_user_id)
 
 
-def transfer_business_data(from_user_id: str, to_user_id: str) -> bool:
-    c = _mg_db.cursor()
+_TRANSFER_CONFLICT_KEYS = {
+    "user_repos": ("repo_key",),
+    "user_credentials": ("provider", "kind"),
+    "scene_likes": ("scene_id",),
+    "skill_likes": ("skill_id",),
+}
+
+
+def _transfer_error_code(exc: BaseException) -> str:
+    args = getattr(exc, "args", ()) or ()
+    if args and isinstance(args[0], int):
+        return str(args[0])
+    return ""
+
+
+def transfer_business_data(from_user_id: str, to_user_id: str, cursor=None) -> bool:
+    c = cursor or _mg_db.cursor()
     for table, col, _ in _BUSINESS_TABLES:
+        sql = ""
         try:
-            
-            
             if table == "user_repos":
-                
-                
-                
-                
-                c.execute(
+                sql = (
                     f"UPDATE {table} SET {col}=? "
                     f"WHERE {col}=? AND repo_key NOT IN "
-                    f"(SELECT repo_key FROM (SELECT repo_key FROM {table} WHERE {col}=?) t)",
-                    (to_user_id, from_user_id, to_user_id),
+                    f"(SELECT repo_key FROM (SELECT repo_key FROM {table} WHERE {col}=?) t)"
                 )
-                
-                
-                c.execute(
+                c.execute(sql, (to_user_id, from_user_id, to_user_id))
+                sql = (
                     f"DELETE FROM {table} WHERE {col}=? AND repo_key IN "
-                    f"(SELECT repo_key FROM (SELECT repo_key FROM {table} WHERE {col}=?) t)",
-                    (from_user_id, to_user_id),
+                    f"(SELECT repo_key FROM (SELECT repo_key FROM {table} WHERE {col}=?) t)"
                 )
-            else:
-                c.execute(
-                    f"UPDATE {table} SET {col}=? WHERE {col}=?",
-                    (to_user_id, from_user_id),
-                )
+                c.execute(sql, (from_user_id, to_user_id))
+                continue
+            keys = _TRANSFER_CONFLICT_KEYS.get(table)
+            if keys:
+                cols = ", ".join(keys)
+                sub = f"SELECT {cols} FROM (SELECT {cols} FROM {table} WHERE {col}=?) t"
+                sql = f"DELETE FROM {table} WHERE {col}=? AND ({cols}) IN ({sub})"
+                c.execute(sql, (from_user_id, to_user_id))
+            sql = f"UPDATE {table} SET {col}=? WHERE {col}=?"
+            c.execute(sql, (to_user_id, from_user_id))
         except Exception as e:
-            log.warning(f"transfer_business_data: table {table} failed: {e}")
-            
+            log.warning(
+                f"transfer_business_data: table {table} failed "
+                f"code={_transfer_error_code(e)} sql={sql}: {e}")
             return False
-    
-    
+
     try:
         from src.kernel.provider import get_runtime_service
         get_runtime_service().transfer_user_business_data(from_user_id, to_user_id)
     except Exception as e:
-        log.warning(f"transfer_business_data: runtime business rows transfer failed: {e}")
+        log.warning(
+            f"transfer_business_data: runtime business rows transfer failed "
+            f"code={_transfer_error_code(e)}: {e}")
         return False
     return True
 
@@ -1525,6 +1539,55 @@ def resolve_user_id_by_platform_login(provider: str, platform_login: str) -> int
     except Exception as e:
         log.warning(f"resolve_user_id_by_platform_login failed ({provider}/{platform_login}): {e}")
         return 0
+
+
+def resolve_user_id_by_pat_login(provider: str, platform_login: str) -> int | str:
+    prov = str(provider or "").strip().lower()
+    login = str(platform_login or "").strip().lower()
+    if not prov or not login:
+        return 0
+    try:
+        with db_lock:
+            c = _mg_db.cursor()
+            c.execute(
+                "SELECT uc.user_id, COALESCE(uc.config_json,'') FROM user_credentials uc "
+                "JOIN grape_accounts ga ON ga.id=uc.user_id AND ga.status=1 "
+                "WHERE (LOWER(uc.provider)=? AND COALESCE(uc.kind,'')='pat') "
+                "OR (LOWER(uc.provider)=? AND COALESCE(uc.kind,'')='')",
+                (prov, f"{prov}_pat"))
+            rows = c.fetchall() or []
+    except Exception as e:
+        log.warning(f"resolve_user_id_by_pat_login failed ({provider}/{platform_login}): {e}")
+        return 0
+    import json as _json
+    from src.domains.mgmt.auth.credential_crypto import decrypt
+    matched: set[str] = set()
+    for row in rows:
+        if not row:
+            continue
+        uid = str(row[0] if row[0] is not None else "").strip()
+        if not uid or uid == "0":
+            continue
+        raw = str(row[1] or "")
+        if not raw:
+            continue
+        try:
+            cfg = _json.loads(decrypt(raw))
+        except Exception:
+            continue
+        if not isinstance(cfg, dict):
+            continue
+        if not str(cfg.get("token") or "").strip():
+            continue
+        cfg_login = str(cfg.get("login") or "").strip().lower()
+        if cfg_login and cfg_login == login:
+            matched.add(uid)
+    if len(matched) == 1:
+        return next(iter(matched))
+    if len(matched) > 1:
+        log.warning(f"resolve_user_id_by_pat_login ambiguous ({provider}/{platform_login}): "
+                    f"matched_users={len(matched)}")
+    return 0
 
 def _identity_meta(meta_json: str) -> dict:
     import json as _json

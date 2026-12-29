@@ -44,3 +44,14 @@ class TestNormalizeEventTime:
         once = normalize_event_time("2026-08-17 20:46:19")
         twice = normalize_event_time(once)
         assert once == twice == "2026-08-17T20:46:19+00:00"
+
+    def test_epoch_seconds_to_utc_iso(self):
+        assert normalize_event_time("1798169949") == "2026-12-25T03:39:09+00:00"
+
+    def test_epoch_milliseconds_to_utc_iso(self):
+        assert normalize_event_time("1798169949000") == "2026-12-25T03:39:09+00:00"
+
+    def test_epoch_zero_or_negative_passthrough(self):
+        assert normalize_event_time("0") == "0"
+        assert normalize_event_time("-1") == "-1"
+        assert normalize_event_time(0) == 0

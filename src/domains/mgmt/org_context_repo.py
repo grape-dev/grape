@@ -10,13 +10,14 @@ import time
 
 from src.kernel.config import log
 from src.kernel.issue_ident import native_issue_number
+from src.kernel.keyed_lock import KeyedLockRegistry
 from src.domains.runtime import public as runtime_public
 
 _SYNC_DEBOUNCE_SECONDS = 1.5
 _RENDER_MAX_FILES = int(os.environ.get("ORG_CONTEXT_REPO_MAX_FILES", "400") or 400)
 _RENDER_MAX_BYTES = int(os.environ.get("ORG_CONTEXT_REPO_MAX_BYTES", str(2 * 1024 * 1024)) or (2 * 1024 * 1024))
 _SYNC_TIMERS: dict[str, threading.Timer] = {}
-_SYNC_LOCKS: dict[str, threading.Lock] = {}
+_SYNC_LOCKS = KeyedLockRegistry()
 _GUARD = threading.Lock()
 
 ORG_REPO_DEFAULT_BRANCH = (os.environ.get("ORG_REPO_DEFAULT_BRANCH") or "main").strip()
@@ -25,13 +26,8 @@ ORG_REPO_CONTENT_BRANCH = ORG_REPO_COMBINED_BRANCH
 _LEGACY_CONTENT_BRANCHES = ("grape-repo-knowledge", "grape-repo-analysis")
 
 
-def _org_lock(org_id: str) -> threading.Lock:
-    with _GUARD:
-        lock = _SYNC_LOCKS.get(org_id)
-        if lock is None:
-            lock = threading.Lock()
-            _SYNC_LOCKS[org_id] = lock
-        return lock
+def _org_lock(org_id: str):
+    return _SYNC_LOCKS.handle(str(org_id))
 
 
 def schedule_sync(org_id: str, delay: float = _SYNC_DEBOUNCE_SECONDS) -> None:
@@ -596,16 +592,11 @@ def _clear_dir_except_git(work: str) -> None:
         log.warning(f"org-analysis sync clean failed work={work}: {exc}")
 
 
-_CONTENT_LOCKS: dict[str, threading.Lock] = {}
+_CONTENT_LOCKS = KeyedLockRegistry()
 
 
-def _content_lock(org_id: str) -> threading.Lock:
-    with _GUARD:
-        lock = _CONTENT_LOCKS.get(str(org_id))
-        if lock is None:
-            lock = threading.Lock()
-            _CONTENT_LOCKS[str(org_id)] = lock
-        return lock
+def _content_lock(org_id: str):
+    return _CONTENT_LOCKS.handle(str(org_id))
 
 
 def _align_org_scene_work_branch(org: dict, repo_key: str, branch: str) -> None:

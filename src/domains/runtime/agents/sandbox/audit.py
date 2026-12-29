@@ -3,12 +3,15 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import locale
 import logging
 import os
 import queue
+import stat
+import tempfile
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from src.domains.runtime.agents.common.audit import AuditListener, AuditEvent, AuditKind
 
@@ -16,6 +19,100 @@ log = logging.getLogger("devops-bot")
 
 _MAX_BYTES = 100 * 1024 * 1024
 _MAX_ROTATED = 5
+
+
+def _audit_encoding_candidates() -> list[str]:
+    candidates = ["utf-8"]
+    seen = {"utf-8"}
+    preferred = locale.getpreferredencoding(False)
+    for encoding in (preferred, "gbk"):
+        if not encoding:
+            continue
+        normalized = encoding.lower().replace("_", "-")
+        if normalized in seen:
+            continue
+        seen.add(normalized)
+        candidates.append(encoding)
+    return candidates
+
+
+def _is_utf8(encoding: str) -> bool:
+    return encoding.lower().replace("_", "-") in ("utf-8", "utf8")
+
+
+def _decode_audit_log(data: bytes) -> tuple[str, str]:
+    encodings = _audit_encoding_candidates()
+    for encoding in encodings[:-1]:
+        try:
+            return encoding, data.decode(encoding)
+        except UnicodeDecodeError as e:
+            log.debug(f"audit log not decodable as {encoding}: {e}")
+            continue
+    return encodings[-1], data.decode(encodings[-1])
+
+
+def _read_audit_log(path: str) -> tuple[str, str]:
+    with open(path, "rb") as f:
+        return _decode_audit_log(f.read())
+
+
+def _with_audit_text(path: str, read: Callable[[Any], Any]) -> Any:
+    encodings = _audit_encoding_candidates()
+    for encoding in encodings[:-1]:
+        try:
+            with open(path, encoding=encoding) as f:
+                return read(f)
+        except UnicodeDecodeError as e:
+            log.debug(f"audit log not decodable as {encoding}: {e}")
+            continue
+    with open(path, encoding=encodings[-1]) as f:
+        return read(f)
+
+
+def _last_record_hash(text: str) -> str:
+    lines = text.splitlines()
+    if not lines:
+        return ""
+    try:
+        last = json.loads(lines[-1].strip())
+        return last.get("record_hash", "")
+    except Exception:
+        return ""
+
+
+def _migrate_legacy_audit_log(path: str) -> str:
+    with _write_lock:
+        if not os.path.exists(path):
+            return ""
+        encoding, text = _read_audit_log(path)
+        if _is_utf8(encoding):
+            return text
+        source_mode = stat.S_IMODE(os.stat(path).st_mode)
+        directory = os.path.dirname(path) or "."
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                newline="",
+                dir=directory,
+                prefix=os.path.basename(path) + ".",
+                suffix=".utf8.tmp",
+                delete=False,
+            ) as dst:
+                tmp_path = dst.name
+                dst.write(text)
+            os.chmod(tmp_path, source_mode)
+            os.replace(tmp_path, path)
+            tmp_path = None
+            log.info(f"audit log migrated from {encoding} to utf-8: {path}")
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError as e:
+                    log.warning(f"audit migration temp cleanup failed: {e}")
+        return text
 
 
 class _AsyncWriter:
@@ -34,7 +131,7 @@ class _AsyncWriter:
             self._q.put_nowait((path, line))
         except queue.Full:
             with _write_lock:
-                with open(path, "a") as f:
+                with open(path, "a", encoding="utf-8") as f:
                     f.write(line)
 
     def flush(self) -> None:
@@ -94,7 +191,7 @@ def _write_with_rotate(path: str, data: str):
         current = os.path.getsize(path) if os.path.exists(path) else 0
         if current > _MAX_BYTES:
             _rotate(path)
-        with open(path, "a") as f:
+        with open(path, "a", encoding="utf-8") as f:
             f.write(data)
 
 
@@ -129,32 +226,37 @@ def _scan_audit_events(path: str, task_id: str) -> list[dict]:
             raise AuditLogUnreadable(f"audit log directory missing: {parent}")
         return []
 
-    result: list[dict] = []
-    count = 0
+    def scan(handle: Any) -> list[dict]:
+        result: list[dict] = []
+        count = 0
+        for line in handle:
+            count += 1
+            if count > _AlertConstants.MAX_EVENTS_SCAN:
+                log.warning(
+                    f"audit scan truncated at {_AlertConstants.MAX_EVENTS_SCAN} "
+                    f"lines for task={task_id}")
+                break
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            # 合法 JSON 但不是对象（null / 123 / [] / "x"，来自文件损坏或异源写入）：
+            # 会让 record.get 抛 AttributeError，越出本层变成管理端 500、
+            # 绕过 path_unpublished / log_unreadable 的 503 原因码契约。
+            if not isinstance(record, dict):
+                continue
+            if record.get("task_id") == task_id:
+                result.append(record)
+        result.sort(key=lambda r: r.get("ts", ""))
+        return result
+
     try:
-        with open(path) as f:
-            for line in f:
-                count += 1
-                if count > _AlertConstants.MAX_EVENTS_SCAN:
-                    log.warning(
-                        f"audit scan truncated at {_AlertConstants.MAX_EVENTS_SCAN} "
-                        f"lines for task={task_id}")
-                    break
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(record, dict):
-                    continue
-                if record.get("task_id") == task_id:
-                    result.append(record)
+        return _with_audit_text(path, scan)
     except (OSError, UnicodeDecodeError) as e:
         raise AuditLogUnreadable(f"audit log unreadable ({type(e).__name__}): {path}") from e
-    result.sort(key=lambda r: r.get("ts", ""))
-    return result
 
 
 class ReadOnlyAuditLog:
@@ -205,8 +307,7 @@ class FileAuditLogger:
 
     def verify(self) -> bool:
         try:
-            with open(self._path) as f:
-                lines = f.readlines()
+            lines = _with_audit_text(self._path, lambda f: f.readlines())
             prev_hash = ""
             for line in lines:
                 record = json.loads(line.strip())
@@ -257,11 +358,10 @@ class FileAuditLogger:
         if not os.path.exists(self._path):
             return ""
         try:
-            with open(self._path) as f:
-                lines = f.readlines()
-            if lines:
-                last = json.loads(lines[-1].strip())
-                return last.get("record_hash", "")
-        except Exception:
-            pass
-        return ""
+            encoding, text = _read_audit_log(self._path)
+        except Exception as e:
+            log.warning(f"audit log read failed ({type(e).__name__}): {self._path}")
+            return ""
+        if not _is_utf8(encoding):
+            text = _migrate_legacy_audit_log(self._path)
+        return _last_record_hash(text)

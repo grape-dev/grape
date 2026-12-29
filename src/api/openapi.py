@@ -88,24 +88,60 @@ _SESSION_ONLY_OPERATIONS = frozenset({
     "repos_git_credential", "repos_workspace",
     "tasks_current", "tasks_notify",
     "issues_awaiting-input", "issues_pending-review", "issues_review-pass", "issues_review-reject",
+    # Issue #7539：失败任务会话恢复入口（tk_ 会话作用域校验），session_only。
     "issues_reactivate",
+    "issues_recover_failed",
+    # awaiting-input / pending-review 归属 issues（等用户双态），session_only 显式登记
+    # review-pass / review-reject（Issue #4359）：session 族 = tk_ ∪ 接管 tko_（仅本仓+本 issue、
+    # 仅 pass/reject），与 git-repo 传输端点同口径（#3620 先例）；用户级 grape_/JWT 仍 403。
+    "issues_awaiting-input", "issues_pending-review", "issues_review-points",
+    "issues_review-pass", "issues_review-reject",
+    "issues_awaiting-input", "issues_pending-review", "issues_review-pass", "issues_review-reject",
+    # Issue #6905：中转/失败态回迁（awaiting_input/pending_review/failed → processing），
+    # 体内仅放行仓库作用域 worker 会话（tk_，AGENT_SELF），tko_/grape_/JWT 403。
+    "issues_reactivate",
+    # QA 结论重登记/解除（Issue #6530）：体内 _session_devops_issue 强制 session（qa/sre），
+    # 用户级 grape_/JWT 403——与 review-pass/reject 同口径，未登记会被 token_scope 误标 dual。
     "issues_qa-conclusion",
 })
 
 _SESSION_ONLY_PATH_PREFIXES = ("/api/git-repo/",)
 
+_CONTRACT_ADMIN_DUAL_PREFIXES = ("/api/obs/", "/api/dashboard/ops/")
+_CONTRACT_ADMIN_USER_ONLY_PREFIXES = (
+    "/api/patrol/scan", "/api/patrol/pipeline-advance",
+    "/api/settings/event-action-filters",
+)
+
+
+def _route_dependency_names(route) -> set:
+    if getattr(route, "dependant", None) is None:
+        return set()
+    return {getattr(d.call, "__name__", "") for d in _iter_deps(route.dependant)}
+
+
+def _contract_admin_scope(route) -> str | None:
+    if "require_admin" not in _route_dependency_names(route):
+        return None
+    path = getattr(route, "path", "") or ""
+    if any(path.startswith(prefix) for prefix in _CONTRACT_ADMIN_DUAL_PREFIXES):
+        return "dual"
+    if any(path.startswith(prefix) for prefix in _CONTRACT_ADMIN_USER_ONLY_PREFIXES):
+        return "user_only"
+    return None
+
 
 def route_is_public(route) -> bool:
     if getattr(route, "dependant", None) is None:
         return False
-    names = {getattr(d.call, "__name__", "") for d in _iter_deps(route.dependant)}
-    return bool(names & _PUBLIC_AUTH_DEPS)
+    names = _route_dependency_names(route)
+    return bool(names & _PUBLIC_AUTH_DEPS) or bool(_contract_admin_scope(route))
 
 
 def token_scope(route) -> str | None:
     if getattr(route, "dependant", None) is None:
         return None
-    names = {getattr(d.call, "__name__", "") for d in _iter_deps(route.dependant)}
+    names = _route_dependency_names(route)
     op_id = getattr(route, "operation_id", "") or ""
     path = getattr(route, "path", "") or ""
     if op_id in _SESSION_ONLY_OPERATIONS or path.startswith(_SESSION_ONLY_PATH_PREFIXES):
@@ -116,6 +152,9 @@ def token_scope(route) -> str | None:
         return "user_only"
     if "_resolve_user_or_platform_admin" in names:
         return "user_only"
+    contract_scope = _contract_admin_scope(route)
+    if contract_scope:
+        return contract_scope
     if names & _PUBLIC_AUTH_DEPS:
         return "dual"
     return None
@@ -644,6 +683,28 @@ def _collapse_token_scopes(ops) -> dict:
     return scopes
 
 
+def _restore_upload_binary_format(node) -> None:
+    """UploadFile 的 OpenAPI schema 在 FastAPI 0.16x 起只输出 contentMediaType，
+    丢掉了旧渲染里同时给出的 `format: binary`；契约基线按 dev 口径保留两者，
+    渲染层统一补回，避免三件套随 fastapi/pydantic 版本漂移（QA CS8-05）。"""
+    if isinstance(node, dict):
+        if (node.get("type") == "string"
+                and node.get("contentMediaType") == "application/octet-stream"
+                and "format" not in node):
+            rebuilt = {}
+            for key, value in node.items():
+                rebuilt[key] = value
+                if key == "type":
+                    rebuilt["format"] = "binary"
+            node.clear()
+            node.update(rebuilt)
+        for value in node.values():
+            _restore_upload_binary_format(value)
+    elif isinstance(node, list):
+        for value in node:
+            _restore_upload_binary_format(value)
+
+
 def custom_openapi(app, check_baseline: bool = True):
     if app.openapi_schema:
         if check_baseline and not getattr(app, "_contract_baseline_ok", False):
@@ -732,6 +793,7 @@ def custom_openapi(app, check_baseline: bool = True):
         schema.setdefault("x-degraded", "deprecation-registry-missing")
         log.warning(
             "openapi deprecation markup degraded (registry missing/unreadable): %s", _de)
+    _restore_upload_binary_format(schema)
     attach_contract_meta(schema)
     if not check_baseline:
         app.openapi_schema = schema

@@ -86,14 +86,14 @@ def test_detect_webhook_rejects_non_trusted_host():
             os.environ.pop("TRUSTED_HOSTS", None)
 
 
-def test_detect_webhook_allows_all_when_no_trusted_hosts():
+def test_detect_webhook_rejects_host_when_no_trusted_hosts():
     from src.domains.mgmt.user.db import detect_webhook_from_host
 
     _orig = os.environ.get("TRUSTED_HOSTS")
     try:
         os.environ.pop("TRUSTED_HOSTS", None)
-        result = detect_webhook_from_host("any.host.com", "", "")
-        assert result == "http://any.host.com/webhook/gitcode"
+        assert detect_webhook_from_host("any.host.com", "", "") == ""
+        assert detect_webhook_from_host("1.2.3.4:3000", "", "") == ""
     finally:
         if _orig is not None:
             os.environ["TRUSTED_HOSTS"] = _orig

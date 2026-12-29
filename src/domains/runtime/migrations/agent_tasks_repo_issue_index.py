@@ -31,8 +31,8 @@ def ensure_agent_tasks_repo_issue_index() -> None:
 
     try:
         from src.kernel import table_ownership as _own
-        if _own.should_skip(TABLE):
-            log.info(f"[DDL_SKIP] `{TABLE}`: 归属 runtime，非本域跳过建索引")
+        if _own.should_skip("agent_tasks"):
+            log.info(f"[DDL_SKIP] `{'agent_tasks'}`: 归属 runtime，非本域跳过建索引")
             return
     except Exception as _e:
         log.warning(f"table_ownership 不可用，按本域处理建索引: {_e}")
@@ -40,12 +40,17 @@ def ensure_agent_tasks_repo_issue_index() -> None:
     from src.api.db_setup import _mysql_backend
     with db_lock:
         c = db.cursor()
-        if _index_present(c, TABLE, INDEX_NAME):
+        if _index_present(c, "agent_tasks", INDEX_NAME):
             log.info(f"{INDEX_NAME} 已在位，跳过（幂等）")
         else:
             try:
-                c.execute(INDEX_MYSQL if _mysql_backend() else INDEX_SQLITE)
-            except Exception as e:
+                if _mysql_backend():
+                    c.execute("CREATE INDEX idx_agent_tasks_repo_issue "
+                              "ON agent_tasks(repo_key(191), issue_id(191))")
+                else:
+                    c.execute("CREATE INDEX IF NOT EXISTS idx_agent_tasks_repo_issue "
+                              "ON agent_tasks(repo_key, issue_id)")
+            except Exception as e:  # noqa: BLE001
                 if "1061" in str(e) or "already exists" in str(e).lower():
                     log.info(f"{INDEX_NAME} 已存在（1061），视为建成")
                 else:

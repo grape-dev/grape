@@ -101,6 +101,7 @@ function loadApp(dom, sessionStorage) {
   const sandbox = {
     document: dom, window,
     fmtLocalTime: (v) => (v ? String(v).replace('T', ' ').slice(0, 16) : '-'),
+    fmtTimestamp8: (v) => (v ? String(v).replace('T', ' ').slice(0, 16) : '-'),
     localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {}, clear: () => {} },
     sessionStorage,
     API, I18N, console: console_,

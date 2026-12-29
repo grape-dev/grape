@@ -106,6 +106,7 @@ def get_task_runtime_info(task_id: str, user: dict = Depends(require_no_session_
     cpu_pct, mem_pct, disk_pct, load_avg, spec = row[13:18] if len(row) > 17 else (0, 0, 0, "", "")
     runtime_id = row[18] if len(row) > 18 else 0
     _cred_uid8 = ((row[19] or "") if len(row) > 19 else "")[:8]
+    # Issue #6890：派发期声明注入审计（仅变量名/状态）供任务日志信息条展示缺失变量。
     _dispatch_audit = {"items": [], "missing": []}
     try:
         from src.domains.runtime.engine.env_extra_security import decrypt_env_extra
@@ -118,6 +119,7 @@ def get_task_runtime_info(task_id: str, user: dict = Depends(require_no_session_
             _dispatch_audit = parse_dispatch_env_audit(_dec if isinstance(_dec, dict) else {})
     except Exception as _da_e:
         log.warning("task_logs: dispatch env audit read failed task=%s: %s", task_id, _da_e)
+    # 云引擎四段名派生 provider（与 dashboard.py:1789 同口径，[沙箱迁移 i7]）；普通引擎为空
     _sandbox_provider = (agent_name or "").split(":")[2] if (agent_name or "").count(":") >= 3 else ""
     try:
         from src.domains.insight.public import task_model_summary

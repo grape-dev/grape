@@ -83,6 +83,7 @@ from src.kernel.comment_metrics import install as _install_comment_metrics
 from src.kernel.release_guard_metrics import install as _install_release_guard_metrics
 from src.kernel.task_conversation_metrics import install as _install_task_conversation_metrics
 from src.kernel.gsb.issue_card_metrics import install as _install_issue_card_metrics
+from src.kernel.issue_id_resolve_metrics import install as _install_issue_id_resolve_metrics
 from src.kernel.cascade_converge_metrics import install as _install_cascade_converge_metrics
 from src.kernel.runtime_swallow_metrics import install as _install_runtime_swallow_metrics
 from src.kernel.create_task_metrics import install as _install_create_task_metrics
@@ -98,6 +99,7 @@ from src.kernel.db_lock_metrics import install as _install_db_lock_metrics
 from src.kernel.obs_metrics import install as _install_obs_metrics
 from src.kernel.claim_metrics import install as _install_claim_metrics
 from src.kernel.chat_queue_metrics import install as _install_chat_queue_metrics
+from src.kernel.chat_conv_index_metrics import install as _install_chat_conv_index_metrics
 from src.kernel.beta_apply_metrics import install as _install_beta_apply_metrics
 from src.kernel.runs_dedupe_metrics import install as _install_runs_dedupe_metrics
 from src.kernel.im_seen_metrics import install as _install_im_seen_metrics
@@ -106,6 +108,7 @@ from src.kernel.im_notify_pref_metrics import install as _install_im_notify_pref
 from src.kernel.codearts_metrics import install as _install_codearts_metrics
 from src.kernel.audit.metrics import install as _install_audit_metrics
 from src.kernel.scene_skill_scope_metrics import install as _install_scene_skill_scope_metrics
+from src.kernel.runtime_obs_metrics import install as _install_runtime_obs_metrics
 
 _install_gsb_metrics(registry)
 _install_org_metrics(registry)
@@ -127,6 +130,7 @@ _install_startup_metrics(registry)
 _install_comment_metrics(registry)
 _install_release_guard_metrics(registry)
 _install_task_conversation_metrics(registry)
+_install_chat_conv_index_metrics(registry)
 _install_cascade_converge_metrics(registry)
 _install_runtime_swallow_metrics(registry)
 _install_create_task_metrics(registry)
@@ -139,6 +143,7 @@ _install_business_api_probe_metrics(registry)
 _install_sandbox_status_metrics(registry)
 _install_sandbox_orphan_metrics(registry)
 _install_issue_card_metrics(registry)
+_install_issue_id_resolve_metrics(registry)
 from src.kernel.handoff_metrics import install as _install_handoff_metrics
 
 _install_handoff_metrics(registry)
@@ -186,10 +191,9 @@ from src.kernel.vcs_token_metrics import install as _install_vcs_token_metrics
 
 _install_vcs_token_metrics(registry)
 
-from src.kernel.grape_context_metrics import install as _install_grape_context_metrics
+from src.kernel.qa_delta_metrics import install as _install_qa_delta_metrics
 
-_install_grape_context_metrics(registry)
-
+_install_qa_delta_metrics(registry)
 from src.domains.insight.observability.process_memory import (
     install as _install_process_memory,
     collect_process_memory,
@@ -198,9 +202,27 @@ from src.domains.insight.observability.process_memory import (
 
 _install_process_memory(registry)
 
+from src.domains.insight.observability.process_fd import (
+    install as _install_process_fd,
+    collect_process_fd,
+)
+from src.domains.insight.observability.accept_guard import (
+    install as _install_accept_guard_metrics,
+)
+
+_install_process_fd(registry)
+_install_accept_guard_metrics(registry)
+
 from src.domains.insight.observability.obs_trace_metrics import install as _install_trace_metrics
 
 _install_trace_metrics(registry)
+
+from src.domains.insight.observability.engine_exit_metrics import (
+    install as _install_engine_exit_metrics,
+    record_engine_exit_metric,
+)
+
+_install_engine_exit_metrics(registry)
 
 from src.domains.insight.observability.tmp_usage import (
     install as _install_tmp_usage,
@@ -244,6 +266,13 @@ from src.domains.insight.observability.node_disk import (
 
 _install_node_disk(registry)
 
+from src.domains.insight.observability.orphan_processes import (
+    install as _install_orphan_processes,
+    collect_orphan_processes,
+)
+
+_install_orphan_processes(registry)
+
 from src.domains.insight.observability.worker_jobs import (
     install as _install_worker_jobs,
     collect_sandbox_worker_job_metrics,
@@ -257,6 +286,14 @@ _install_claim_disk_metrics(registry)
 
 _install_codearts_metrics(registry)
 _install_scene_skill_scope_metrics(registry)
+_install_runtime_obs_metrics(registry)
+
+from src.domains.insight.observability.context_engine import (
+    install as _install_context_metrics,
+    collect_context_metrics,
+)
+
+_install_context_metrics(registry)
 
 HTTP_IN_FLIGHT = Gauge(
     "grape_http_in_flight_requests",
@@ -496,6 +533,12 @@ WEBHOOK_TOKEN_MISMATCH_TOTAL = Counter(
     "grape_webhook_token_mismatch_total",
     "Webhook requests rejected because the provided token did not match the managed repo secret.",
     ["repo"],
+    registry=registry,
+)
+
+API_LATENCY_INSERT_FAILED_TOTAL = Counter(
+    "grape_api_latency_insert_failed_total",
+    "Frontend API latency report entries dropped during insert.",
     registry=registry,
 )
 
@@ -1145,6 +1188,21 @@ DB_ABORTED_CONNECTS = Counter(
     registry=registry,
 )
 
+DB_MDL_WAITING_SESSIONS = Gauge(
+    "grape_db_mdl_waiting_sessions",
+    "MySQL sessions currently in state 'Waiting for table metadata lock' "
+    "(information_schema.processlist). >0 means a DDL (or lock holder) is blocking "
+    "MDL acquisition for all new sessions on that table (Issue #4501).",
+    registry=registry,
+)
+
+DB_MDL_MAX_WAIT_SECONDS = Gauge(
+    "grape_db_mdl_max_wait_seconds",
+    "Longest time (s) among sessions waiting for table metadata lock "
+    "(MAX(processlist.time) of MDL waiters, Issue #4501).",
+    registry=registry,
+)
+
 _COUNTER_LAST: dict = {}
 
 
@@ -1157,7 +1215,30 @@ def _inc_by_delta(counter, name: str, value: int) -> None:
     _COUNTER_LAST[name] = value
 
 
+def _collect_mdl_queue_metrics():
+    """采集 processlist 中 MDL 等待会话数与最长等待时长（锁外只读连接，失败静默）。"""
+    from src.kernel import db_registry
+    try:
+        with db_registry.cursor_for("insight", hold_process_lock=False) as c:
+            c.execute(
+                "SELECT COUNT(*), COALESCE(MAX(time), 0) "
+                "FROM information_schema.processlist "
+                "WHERE state LIKE '%metadata lock%'")
+            _row = c.fetchone()
+            if _row:
+                DB_MDL_WAITING_SESSIONS.set(int(_row[0] or 0))
+                DB_MDL_MAX_WAIT_SECONDS.set(float(_row[1] or 0))
+    except Exception as _e:
+        from src.kernel.config import log as _mdl_log
+        _mdl_log.debug(f"mysql mdl queue probe skipped: {_e}")
+
+
 def collect_mysql_metrics():
+    """采集 MySQL SHOW STATUS 指标，同时采集 processlist 中 MDL 排队判据。
+
+    仅 MySQL 后端时有效；SQLite 后端跳过。MDL 判据走锁外只读连接，失败静默，
+    不影响其余 MySQL 指标。
+    """
     try:
         from src.kernel.session_manager import _is_mysql_backend
         from src.kernel.owner_db import db_pair
@@ -1190,6 +1271,7 @@ def collect_mysql_metrics():
                     DB_MAX_CONNECTIONS.set(int(_r[1]))
             except Exception:
                 pass
+        _collect_mdl_queue_metrics()
     except Exception:
         pass
 
@@ -1205,6 +1287,11 @@ _SAMPLER_CACHE_TTL = 8
 def _stuck_minutes() -> int:
     from src.kernel.config import get_stuck_threshold_minutes
     return get_stuck_threshold_minutes()
+
+
+def _no_progress_minutes() -> int:
+    from src.kernel.config import get_task_no_progress_threshold_minutes
+    return get_task_no_progress_threshold_minutes()
 
 
 _Gauge = Gauge
@@ -1225,7 +1312,7 @@ SAMPLER_TASK_RUNNING = _Gauge(
 
 SAMPLER_TASK_STUCK = _Gauge(
     "grape_task_stuck",
-    "Current running agent_tasks with started_at older than 30 minutes. Sampled from DB.",
+    "Current running agent_tasks beyond the derived stuck threshold with no recent progress. Sampled from DB.",
     ["source"],
     registry=registry,
 )
@@ -1272,8 +1359,10 @@ def collect_business_sampler():
 
         now_ts = _time.time()
         stuck_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=_stuck_minutes())).isoformat()
+        progress_cutoff = (datetime.now(timezone.utc) - timedelta(
+            minutes=_no_progress_minutes())).isoformat()
 
-        snap = runtime_public.task_sampler_snapshot_any(stuck_cutoff)
+        snap = runtime_public.task_sampler_snapshot_any(stuck_cutoff, progress_cutoff)
         queued_by_source = snap["queued"]
         running_by_source = snap["running"]
         stuck_by_source = snap["stuck"]
@@ -1322,6 +1411,20 @@ OBS_ROLLUP_AVAILABLE = Gauge(
     registry=registry,
 )
 
+OBS_ROLLUP_USAGE_FETCH_SECONDS = Histogram(
+    "obs_rollup_usage_fetch_duration_seconds",
+    "Time spent reading obs_llm_usage rows for one rollup fetch, by resolution.",
+    ["resolution"],
+    registry=registry,
+)
+
+OBS_ROLLUP_USAGE_FETCH_ROWS = Counter(
+    "obs_rollup_usage_fetch_rows",
+    "Rows returned by rollup fetches of obs_llm_usage, by resolution.",
+    ["resolution"],
+    registry=registry,
+)
+
 
 def collect_rollup_metrics():
     try:
@@ -1367,15 +1470,53 @@ def on_metrics_scrape():
     collect_acp_state_db_metrics()
     collect_rollup_metrics()
     collect_process_memory()
+    collect_process_fd()
     collect_tmp_usage()
     collect_codearts_tasks_metrics()
     collect_proc_orphan_metrics()
     collect_vcs_legacy_auth_metrics()
     collect_node_policy_metrics()
     collect_node_disk()
+    collect_orphan_processes()
     collect_sandbox_worker_job_metrics()
+    collect_context_metrics()
     _refresh_security_rotation_pending()
 
 from src.kernel.security_rotation_metrics import install as _install_security_rotation_metrics
+from src.kernel.endpoint_guard_metrics import install as _install_endpoint_guard_metrics
+from src.kernel.account_mirror_metrics import install as _install_account_mirror_metrics
+from src.kernel.ttl_cache_metrics import install as _install_ttl_cache_metrics
 
 _install_security_rotation_metrics(registry)
+_install_endpoint_guard_metrics(registry)
+_install_account_mirror_metrics(registry)
+_install_ttl_cache_metrics(registry)
+
+# Issue #7692: issue backfill batch/item metrics.
+ISSUE_BACKFILL_BATCH = Counter(
+    "grape_issue_backfill_batch_total",
+    "Issue backfill batch lifecycle events.",
+    ["status"],
+    registry=registry,
+)
+
+ISSUE_BACKFILL_ITEM = Counter(
+    "grape_issue_backfill_item_total",
+    "Issue backfill per-item outcomes.",
+    ["status"],
+    registry=registry,
+)
+
+ISSUE_BACKFILL_STALE_RECLAIMED = Counter(
+    "grape_issue_backfill_stale_reclaimed_total",
+    "Issue backfill stale batches reclaimed (zombie heartbeat timeout).",
+    registry=registry,
+)
+
+# Issue #7705: engine session lifecycle metrics.
+ENGINE_SESSION = Counter(
+    "grape_engine_session_total",
+    "Engine session lifecycle events.",
+    ["status"],
+    registry=registry,
+)
