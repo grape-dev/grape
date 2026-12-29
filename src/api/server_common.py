@@ -1,8 +1,5 @@
 from src.kernel.audit.decorators import audited
 import os
-import time as _time
-import uuid as _uuid
-import re as _re
 from datetime import datetime as _dt, timezone as _tz
 
 import asyncio as _asyncio
@@ -16,14 +13,18 @@ from fastapi.routing import APIRoute
 from src.api.version_check import ensure_python_version
 from src.api.exception_handlers import install_exception_handlers
 from src.api.startup_selfcheck import (
+    git_proxy_readiness_check,
     readiness_install_fields as _observability_readiness_fields,
-    mark_request_log_installed as _mark_request_log_installed,
+)
+from src.api.middleware import (
+    _issue_seq_from_request,
+    _normalize_issue,
+    _trace_ids_from_traceparent,
 )
 from src.api.frontend_flags import apply_feature_flags, apply_faro_toggle, faro_enabled
+from src.api.frontend_rum import app_version, apply_rum_env
 from src.api.contract_versioning import CONTRACT_VERSION
 from src.kernel.config import log
-from src.kernel.config import (issue_var, path_var, request_id_var, repo_var, seq_var,
-                               span_id_var, trace_id_var, user_var)
 
 def _grape_version_script() -> str:
     from src.api.openapi import _source_commit
@@ -40,6 +41,7 @@ __all__ = [
     "is_direct_loopback",
     "include_selected",
     "check_and_sync_templates",
+    "templates_integrity",
     "attach_internal_routes",
     "has_route",
     "assert_route_registry_unique",
@@ -126,8 +128,6 @@ def build_app(
     if metrics_enabled():
         start_metrics_server()
 
-    _attach_request_log(app)
-
     try:
         from src.kernel.config import log as _guard_log
         from src.kernel.db_pool_guard import install_guard
@@ -159,251 +159,10 @@ def build_app(
 
 
 _WEBHOOK_PREFIX = "/webhook/"
-
-
-def _redact_path(path: str) -> str:
-    if not path.startswith(_WEBHOOK_PREFIX):
-        return path
-    rest = path[len(_WEBHOOK_PREFIX):]
-    if "/" in rest:
-        return _WEBHOOK_PREFIX + "[redacted]" + rest[rest.index("/"):]
-    return _WEBHOOK_PREFIX + "[redacted]"
-
-
-_LOG_SKIP_PATHS = frozenset({"/health", "/healthz", "/readyz", "/metrics"})
-_LOG_SKIP_PREFIXES = ("/api/runtime/runtimes/", "/api/runtime/heartbeat", "/api/runtime/tasks/", "/api/ping")
-
-_RELAY_DISABLED_HEADER = "x-grape-trace-relay"
-
-
-def _is_relay_disabled_503(status: int, headers) -> bool:
-    return status == 503 and (headers.get(_RELAY_DISABLED_HEADER) or "") == "disabled"
-
-
-_ISSUE_PATH_RE = _re.compile(r"^/api/issues/([^/]+)")
-_EVENT_PATH_RE = _re.compile(r"^/api/events/(\d+)")
-
-
-def _normalize_issue(value: str) -> str:
-    v = (value or "").strip()
-    if not v:
-        return ""
-    if v.startswith("#"):
-        return v
-    if v.isdigit():
-        return f"#{v}"
-    return v
-
-
-def _issue_seq_from_request(path: str, params) -> tuple:
-    issue = ""
-    seq = ""
-    m = _ISSUE_PATH_RE.match(path or "")
-    if m:
-        issue = _normalize_issue(m.group(1))
-    if not issue and params is not None:
-        for key in ("issue", "issue_number", "issue_id"):
-            value = params.get(key) if hasattr(params, "get") else ""
-            if value:
-                issue = _normalize_issue(value)
-                break
-    m = _EVENT_PATH_RE.match(path or "")
-    if m:
-        seq = m.group(1)
-    if not seq and params is not None:
-        seq = (params.get("seq") if hasattr(params, "get") else "") or ""
-    return issue, str(seq)
-
-
-def _trace_ids_from_traceparent(value: str) -> tuple[str, str]:
-    parts = (value or "").strip().split("-")
-    if len(parts) != 4 or parts[0] != "00":
-        return "", ""
-    tid, sid = parts[1].strip(), parts[2].strip()
-    if len(tid) != 32 or len(sid) != 16:
-        return "", ""
-    try:
-        int(tid, 16)
-        int(sid, 16)
-    except ValueError:
-        return "", ""
-    return tid.lower(), sid.lower()
-
-
 def _attach_request_log(app: FastAPI) -> None:
-    from src.kernel.config import log as _log
+    from src.api.middleware import install_request_middleware
 
-    @app.middleware("http")
-    async def request_id_and_log_middleware(request: Request, call_next):
-        rid = request.headers.get("X-Request-ID") or _uuid.uuid4().hex[:12]
-        request.scope["request_id"] = rid
-
-        try:
-            from src.api.middleware import _git_repo_identity_guard as _repo_guard
-            _bad_identity = _repo_guard(path=request.url.path)
-        except Exception:
-            _bad_identity = None
-        if _bad_identity is not None:
-            _log.warning(f"{request.method} {request.url.path} status=400 "
-                         f"[invalid repo identity] request_id={rid}")
-            return JSONResponse(status_code=400, content={"detail": _bad_identity},
-                                headers={"X-Request-ID": rid})
-
-        token_rid = request_id_var.set(rid)
-
-        _tid, _sid = _trace_ids_from_traceparent(request.headers.get("traceparent", ""))
-        token_tid = trace_id_var.set(_tid)
-        token_sid = span_id_var.set(_sid)
-
-        path = request.url.path
-        token_path = path_var.set(path)
-        _repo = ""
-        _path_parts = path.strip("/").split("/")
-        if len(_path_parts) >= 4 and _path_parts[0] == "api":
-            _module = _path_parts[1]
-            if _module == "agents" and len(_path_parts) >= 5:
-                _owner = _path_parts[3]
-                _repo_name = _path_parts[4]
-                if "/" not in _owner and "." not in _owner:
-                    _repo = f"gitcode:{_owner}/{_repo_name}"
-            elif _module in {"dashboard", "pipeline"} and len(_path_parts) >= 4:
-                _owner = _path_parts[2]
-                _repo_name = _path_parts[3]
-                if "/" not in _owner and "." not in _owner:
-                    _repo = f"gitcode:{_owner}/{_repo_name}"
-        if not _repo:
-            _qp = request.query_params.get("repo", "")
-            if _qp:
-                from src.kernel.repo_key import to_repo_key
-                _repo = _qp if ":" in _qp else to_repo_key(_qp)
-        token_repo = repo_var.set(_repo)
-
-        from src.kernel.repo_key import set_request_repo_key, reset_request_repo_key
-        token_req_rk = set_request_repo_key(request.headers.get("X-Repo-Key") or "")
-
-        _uid = ""
-        _auth = request.headers.get("Authorization", "")
-        if _auth.startswith("Bearer "):
-            try:
-                from src.kernel.auth_sdk.jwt_utils import verify_access_token
-                _payload = verify_access_token(_auth[7:])
-                if _payload and _payload.get("sub"):
-                    _uid = str(_payload["sub"])
-                else:
-                    from src.domains.mgmt.user.db import validate_token
-                    _uid_val = validate_token(_auth[7:])
-                    if _uid_val:
-                        _uid = str(_uid_val)
-            except Exception:
-                pass
-        token_uid = user_var.set(_uid)
-
-        _issue, _seq = _issue_seq_from_request(path, request.query_params)
-        token_issue = issue_var.set(_issue)
-        token_seq = seq_var.set(_seq)
-
-        if _uid:
-            try:
-                from src.domains.mgmt.user.db import get_meta_value, set_meta_value, detect_webhook_from_host
-                _host = request.headers.get("host", "")
-                _fwd_host = request.headers.get("x-forwarded-host", "")
-                _fwd_proto = request.headers.get("x-forwarded-proto", "")
-
-                def _is_local_base(base: str) -> bool:
-                    b = (base or "").lower().rstrip("/")
-                    return (not b) or b.startswith(("http://localhost", "https://localhost",
-                                                    "http://127.", "https://127.",
-                                                    "http://0.0.0.0", "https://0.0.0.0",
-                                                    "http://[::1]", "https://[::1]"))
-
-                if not get_meta_value("webhook_url"):
-                    _candidate = detect_webhook_from_host(_host, _fwd_host, _fwd_proto)
-                    if _candidate:
-                        set_meta_value("webhook_url", _candidate)
-                        if get_meta_value("webhook_url_detect_failed"):
-                            set_meta_value("webhook_url_detect_failed", "")
-                        _log.info(f"webhook_url auto-detected from Host header: {_candidate}")
-
-                if _is_local_base(get_meta_value("server_base_url")):
-                    _base_candidate = detect_webhook_from_host(_host, _fwd_host, _fwd_proto)
-                    if _base_candidate:
-                        _base = _base_candidate[: -len("/webhook/gitcode")]
-                        set_meta_value("server_base_url", _base)
-                        _log.info(f"server_base_url auto-detected from Host header: {_base}")
-            except Exception:
-                pass
-
-        skip_log = path in _LOG_SKIP_PATHS or path.startswith(_LOG_SKIP_PREFIXES)
-        start = _time.time()
-        status = 500
-        relay_disabled = False
-        try:
-            response = await call_next(request)
-            status = response.status_code
-            relay_disabled = _is_relay_disabled_503(status, response.headers)
-            response.headers["X-Request-ID"] = rid
-            return response
-        except Exception:
-            raise
-        finally:
-            try:
-                from src.kernel.service_lifecycle import record_request
-                record_request(request.method, _redact_path(path), status)
-            except Exception:
-                pass
-            if not skip_log:
-                duration = (_time.time() - start) * 1000
-                redacted_path = _redact_path(path)
-                extra = {
-                    "method": request.method,
-                    "path": redacted_path,
-                    "status": status,
-                    "duration_ms": round(duration),
-                }
-                msg = f"{request.method} {redacted_path} status={status} duration={duration:.0f}ms"
-                if redacted_path in ("/faro/collect", "/api/faro/collect") and status == 503:
-                    _log.debug(msg, extra=extra)
-                elif status >= 500:
-                    if relay_disabled:
-                        _log.debug(msg, extra=extra)
-                    else:
-                        _log.error(msg, extra=extra)
-                elif status == 401:
-                    if path.startswith("/api/runtime/"):
-                        _log.warning(msg, extra=extra)
-                    else:
-                        _log.debug(msg, extra=extra)
-                elif status in (403, 404):
-                    _log.debug(msg, extra=extra)
-                elif status < 400 and path.startswith("/api/llm-proxy/"):
-                    _log.debug(msg, extra=extra)
-                elif status >= 400:
-                    _log.warning(msg, extra=extra)
-                else:
-                    _log.info(msg, extra=extra)
-                from src.kernel.config import SLOW_REQUEST_THRESHOLD_MS
-                if duration >= SLOW_REQUEST_THRESHOLD_MS:
-                    try:
-                        from src.domains.insight import public as _insight_metrics
-                        _insight_metrics.record_api_latency_any(
-                            rid, request.method, redacted_path, status,
-                            round(duration), _repo, _uid)
-                    except Exception as _exc:
-                        log.debug(f"api_latency_log insert skipped: {_exc}")
-            request_id_var.reset(token_rid)
-            path_var.reset(token_path)
-            repo_var.reset(token_repo)
-            reset_request_repo_key(token_req_rk)
-            user_var.reset(token_uid)
-            issue_var.reset(token_issue)
-            seq_var.reset(token_seq)
-            trace_id_var.reset(token_tid)
-            span_id_var.reset(token_sid)
-
-    _mark_request_log_installed(app)
-    from src.api.audit_boot import maybe_install_audit
-
-    maybe_install_audit(app)
+    install_request_middleware(app)
 
 
 def _run_assembly_selfcheck() -> None:
@@ -498,7 +257,7 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
             _pools = pool_stats_all()
         except Exception as _e:
             _pools = [{"error": str(_e)}]
-        return {
+        _resp = {
             "status": "ok",
             "service": service_name,
             "version": CONTRACT_VERSION,
@@ -508,6 +267,13 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
             "db_pool": _pools,
             "gsb_selftest": _gsb_selftest_snapshot(),
         }
+        # Issue #7649：启动预检发现守卫依赖缺失时把不可用状态透到健康面，避免
+        # 「依赖缺失只表现为一次 fail-open」无从观测。未预检的进程不注入该字段。
+        _guard = getattr(getattr(request.app, "state", None),
+                         "branch_guard_dependency", None)
+        if _guard is not None:
+            _resp["branch_guard"] = _guard
+        return _resp
 
     if not readiness:
         return
@@ -535,17 +301,20 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
             _readiness_cache["expires_at"] = now + _READINESS_CACHE_TTL
             return resp
 
-        from src.kernel.session_manager import db, db_lock
+        from src.kernel.bulk_read import reader
         checks = {"db": "ok", "tables": "ok"}
         if drain_file:
             checks["draining"] = "false"
         status = "ok"
         http_status = 200
-        try:
-            with db_lock:
-                c = db.cursor()
+
+        def _probe_db():
+            with reader() as c:
                 c.execute("SELECT 1")
                 c.fetchone()
+
+        try:
+            await _asyncio.to_thread(_probe_db)
         except Exception as e:
             checks["db"] = f"error: {e}"
             checks["tables"] = "unknown"
@@ -559,6 +328,10 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
                 checks["tables"] = "error: agent_tasks missing"
                 status = "not_ready"
                 http_status = 503
+        from src.domains.runtime.routes.chat_files import chat_file_enc_status
+        checks["chat_file_enc"] = chat_file_enc_status()
+        if checks["chat_file_enc"] in ("missing", "invalid") and status == "ok":
+            status = "degraded"
         try:
             from src.domains.runtime.schema_probe import distributed_locks_present
             _dl = await _asyncio.to_thread(distributed_locks_present)
@@ -572,14 +345,10 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
                     status = "degraded"
         except Exception as _dle:
             checks["distributed_locks"] = f"unknown: {_dle}"
-        import os as _os_mod2
-        _json_path = _os_mod2.path.join(
-            _os_mod2.path.dirname(_os_mod2.path.dirname(_os_mod2.path.dirname(_os_mod2.path.abspath(__file__)))),
-            "configs", "project-templates.json")
-        if _os_mod2.path.isfile(_json_path) and _os_mod2.path.getsize(_json_path) > 100:
-            checks["templates"] = "ok"
-        else:
-            checks["templates"] = "missing: project-templates.json"
+        _templates_ok, _templates_status, _templates_recovery = templates_integrity()
+        checks["templates"] = _templates_status
+        if not _templates_ok:
+            checks["templates_recovery"] = _templates_recovery
             if status == "ok":
                 status = "degraded"
         _d32_failed = getattr(app, "state", None)
@@ -589,6 +358,17 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
             http_status = 503
         else:
             checks["migration"] = "ok"
+        try:
+            from src.domains.runtime.im import engine_wiring as _im_wiring
+            _im_engine = _im_wiring.get_current_engine()
+            _mig_014_error = getattr(_im_engine, "migration_014_error", None) if _im_engine else None
+            if _mig_014_error:
+                checks["migration_014"] = f"error: {_mig_014_error}"
+                if status == "ok":
+                    status = "degraded"
+        except Exception as _im_err:
+            checks["migration_014"] = f"unknown: {_im_err}"
+        status = git_proxy_readiness_check(checks, status)
         status, _observability_fields = _observability_readiness_fields(
             app, checks, status)
         if _gsb_selftest_strict_ready():
@@ -653,6 +433,16 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
             result["knowledge_cache"] = knowledge_cache_stats()
         except Exception as e:
             result["knowledge_cache"] = {"error": str(e)}
+        try:
+            from src.kernel.ttl_cache import all_stats as _ttl_cache_stats
+            result["ttl_caches"] = _ttl_cache_stats()
+        except Exception as e:
+            result["ttl_caches"] = {"error": str(e)}
+        # Issue #7649：守卫依赖预检结果的诊断视图（未预检的进程不注入）。
+        _guard = getattr(getattr(request.app, "state", None),
+                         "branch_guard_dependency", None)
+        if _guard is not None:
+            result["branch_guard"] = _guard
         return result
 
     @app.get("/metrics")
@@ -660,30 +450,53 @@ def attach_health(app: FastAPI, service_name: str = "server", readiness: bool = 
         return JSONResponse({"error": "metrics endpoint disabled"}, status_code=404)
 
 
+TEMPLATES_RECOVERY_COMMAND = "python scripts/sync_templates.py"
+
+
+def templates_integrity(repo_root: str | None = None) -> tuple[bool, str, str]:
+    import json as _json_mod
+
+    root = repo_root or os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    json_path = os.path.join(root, "configs", "project-templates.json")
+    examples_dir = os.path.join(root, "examples")
+    missing = []
+    data = None
+    if not os.path.isfile(json_path):
+        missing.append("configs/project-templates.json")
+        local_ids = []
+    else:
+        try:
+            with open(json_path, "r", encoding="utf-8-sig") as f:
+                data = _json_mod.load(f)
+        except Exception as e:
+            return False, f"invalid: {e}", TEMPLATES_RECOVERY_COMMAND
+        try:
+            from src.kernel.template_registry import extract_local_template_ids as _extract_local_ids
+            local_ids = _extract_local_ids(data)
+        except ValueError as e:
+            return False, f"invalid: {e}", TEMPLATES_RECOVERY_COMMAND
+
+    for template_id in local_ids:
+        if not os.path.isdir(os.path.join(examples_dir, template_id)):
+            missing.append(f"examples/{template_id}")
+    if missing:
+        return False, "missing: " + ", ".join(missing), TEMPLATES_RECOVERY_COMMAND
+    return True, "ok", ""
+
+
 def check_and_sync_templates() -> bool:
     from src.kernel.config import log as _log
 
     _repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    _json_path = os.path.join(_repo_root, "configs", "project-templates.json")
-    _examples_dir = os.path.join(_repo_root, "examples")
-
-    json_ok = os.path.isfile(_json_path) and os.path.getsize(_json_path) > 100
-    examples_ok = os.path.isdir(_examples_dir) and \
-        any(os.path.isdir(os.path.join(_examples_dir, d)) for d in os.listdir(_examples_dir) if not d.startswith('.'))
-
-    if json_ok and examples_ok:
+    _ok, _status, _recovery = templates_integrity(_repo_root)
+    if _ok:
         return True
-
-    missing = []
-    if not json_ok:
-        missing.append("configs/project-templates.json")
-    if not examples_ok:
-        missing.append("examples/")
-    _log.warning(f"Templates: missing {missing}, auto-syncing from grape-template repo...")
+    _log.warning(f"Templates: {_status}; recovery: {_recovery}")
 
     _sync_script = os.path.join(_repo_root, "scripts", "sync_templates.py")
     if not os.path.isfile(_sync_script):
-        _log.error(f"Templates: sync script not found at {_sync_script}")
+        _log.error(f"Templates: sync script not found at {_sync_script}; recovery: {_recovery}")
         return False
 
     import subprocess as _sp
@@ -699,16 +512,22 @@ def check_and_sync_templates() -> bool:
         if _result.returncode == 0:
             _log.info(f"Templates: auto-sync OK\n{_result.stdout}")
         else:
-            _log.error(f"Templates: auto-sync failed (exit={_result.returncode})\n{_result.stderr}")
+            _detail = (_result.stderr or _result.stdout or "").strip()
+            _log.error(
+                f"Templates: auto-sync failed (exit={_result.returncode}): {_detail}; "
+                f"recovery: {_recovery}")
+            _ok, _status, _recovery = templates_integrity(_repo_root)
+            if not _ok:
+                _log.error(f"Templates: still incomplete: {_status}; recovery: {_recovery}")
             return False
     except Exception as e:
-        _log.error(f"Templates: auto-sync exception: {e}")
+        _log.error(f"Templates: auto-sync exception: {e}; recovery: {_recovery}")
         return False
 
-    json_ok = os.path.isfile(_json_path) and os.path.getsize(_json_path) > 100
-    examples_ok = os.path.isdir(_examples_dir) and \
-        any(os.path.isdir(os.path.join(_examples_dir, d)) for d in os.listdir(_examples_dir) if not d.startswith('.'))
-    return json_ok and examples_ok
+    _ok, _status, _recovery = templates_integrity(_repo_root)
+    if not _ok:
+        _log.error(f"Templates: incomplete after auto-sync: {_status}; recovery: {_recovery}")
+    return _ok
 
 
 def attach_internal_guard(app: FastAPI) -> None:
@@ -886,7 +705,7 @@ document.documentElement.classList.remove('i18n-loading');})();
 })();
 </script>'''
 
-        def _inject_email_configured(html: str) -> str:
+        def _inject_email_configured(html: str, request_host: str = "") -> str:
             from src.domains.mgmt.auth.providers import get_provider, list_providers
             from src.domains.mgmt.user.db import get_meta_value
             configured = _is_email_configured()
@@ -921,12 +740,13 @@ document.documentElement.classList.remove('i18n-loading');})();
             html = html.replace('</head>', _EARLY_EXCHANGE_SCRIPT + '</head>', 1)
             html = apply_feature_flags(html)
             html = apply_faro_toggle(html)
+            html = apply_rum_env(html, request_host)
             return html
 
-        def _serve_auth_page(filename: str) -> HTMLResponse:
+        def _serve_auth_page(filename: str, request_host: str = "") -> HTMLResponse:
             with open(os.path.join(STATIC_DIR, filename), 'r', encoding='utf-8') as f:
                 html = f.read()
-            html = _inject_email_configured(html)
+            html = _inject_email_configured(html, request_host)
             return HTMLResponse(html, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
 
         _LANDING_DIR = os.environ.get("GRAPE_LANDING_DIR", "")
@@ -954,31 +774,31 @@ document.documentElement.classList.remove('i18n-loading');})();
                 full = os.path.join(full, "index.html")
             return full if os.path.isfile(full) else None
 
-        def _spa_response():
+        def _spa_response(request_host: str = ""):
             with open(os.path.join(STATIC_DIR, "index.html"), 'r', encoding='utf-8') as f:
                 html = f.read()
-            html = _inject_email_configured(html)
+            html = _inject_email_configured(html, request_host)
             return HTMLResponse(html, headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache", "Expires": "0"})
 
         @app.get("/")
-        async def serve_spa():
+        async def serve_spa(request: Request):
             _lf = _landing_file("index.html")
             if _lf:
                 from fastapi.responses import FileResponse as _LFR
                 return _LFR(_lf)
-            return _spa_response()
+            return _spa_response(request.url.hostname or "")
 
         @app.get("/register")
-        async def serve_register():
-            return _serve_auth_page("register.html")
+        async def serve_register(request: Request):
+            return _serve_auth_page("register.html", request.url.hostname or "")
 
         @app.get("/forgot")
-        async def serve_forgot():
-            return _serve_auth_page("forgot.html")
+        async def serve_forgot(request: Request):
+            return _serve_auth_page("forgot.html", request.url.hostname or "")
 
         @app.get("/en")
         @app.get("/en/{path:path}")
-        async def serve_spa_en(path: str = ""):
+        async def serve_spa_en(request: Request, path: str = ""):
             from fastapi import HTTPException
             if path.startswith("api/") or path.startswith("static/"):
                 raise HTTPException(status_code=404)
@@ -987,15 +807,15 @@ document.documentElement.classList.remove('i18n-loading');})();
                 from fastapi.responses import FileResponse as _LFR
                 return _LFR(_lf)
             if path == "register":
-                return _serve_auth_page("register.html")
+                return _serve_auth_page("register.html", request.url.hostname or "")
             if path == "forgot":
-                return _serve_auth_page("forgot.html")
+                return _serve_auth_page("forgot.html", request.url.hostname or "")
             if path == "admin" or path.startswith("admin/"):
                 _admin_html = os.path.join(STATIC_DIR, "admin.html")
                 if os.path.isfile(_admin_html):
                     return FileResponse(_admin_html,
                                         headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
-            return _spa_response()
+            return _spa_response(request.url.hostname or "")
 
     from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
     from fastapi import HTTPException
@@ -1051,7 +871,7 @@ document.documentElement.classList.remove('i18n-loading');})();
         return full if os.path.isfile(full) else None
 
     @app.get("/{path:path}")
-    async def spa_catch_all(path: str):
+    async def spa_catch_all(request: Request, path: str):
         if path.startswith("api/") or path.startswith("static/"):
             raise HTTPException(status_code=404)
         _lf = _landing_candidate(path)
@@ -1062,7 +882,7 @@ document.documentElement.classList.remove('i18n-loading');})();
             raise HTTPException(status_code=404)
         with open(os.path.join(STATIC_DIR, "index.html"), 'r', encoding='utf-8') as f:
             html = f.read()
-        html = _inject_email_configured(html)
+        html = _inject_email_configured(html, request.url.hostname or "")
         return HTMLResponse(html, headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache", "Expires": "0"})
 
 

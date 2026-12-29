@@ -1,6 +1,6 @@
 # QA-CLI 命令发现降级与错误排查速查
 
-> 本文件承载 **命令发现降级**、**错误排查速查（含 429/读抖动重试口径）**、**明确禁止**与**版本记录**；分析阶段见 `qa-runbook-analysis.md`，执行阶段见 `qa-runbook.md`。
+> 本文件承载 **命令发现降级**、**错误排查速查（含 429 归因报文与读抖动重试口径）**、**明确禁止**与**版本记录**；分析阶段见 `qa-runbook-analysis.md`，执行阶段见 `qa-runbook.md`。
 >
 > **版本来源（version_source）**：以 `$GRAPE_WORK_BRANCH` 为开发基线；注入副本若与本基线不一致，以基线为准重读（`grape git-repo contents --owner "$REPO_OWNER" --repo "$REPO_NAME" --path "skills/qa/code-quality/qa-cli/references/qa-troubleshooting.md" --ref "$GRAPE_WORK_BRANCH" --json-out`）。
 
@@ -80,7 +80,7 @@ timeout 20 grape <group> <verb> --help; echo "rc=$?"   # rc=124 或空输出 = �
 | `pulls comments create` 405 | **GitCode v5 API 端点方法级拒绝（open/merged PR 均可触发，非 PR 状态问题）** → 降级 `grape git-repo issues comments create` 发关联 Issue 评论（body 注明 PR 编号 + 降级原因）；无关联 Issue → 结论写入 tasks complete result_text（见 Step 6 降级块） |
 | `grape git-repo pulls checks` 报 `No such command` | `pulls` 组无 `checks` 子命令（0.3.4 实测）；commit check-runs 查询用 `grape git-repo checks list --owner … --repo … --ref {sha} --json-out`（空壳 `{total_count:0,check_runs:[]}` → 按 Step 4 三档进入 ②/③），不重复试错 |
 | `request timeout (>30s)` / `base_url unreachable`（含/不含代理） | ① 环境含 `*_proxy`/`NO_PROXY`：先根级 `--no-proxy` 重试一次（根级选项须在子命令之前），同命令 1-2s 返回即代理故障，后续统一带 `--no-proxy`；② 仍超时或无代理：按 `references/env-and-params.md`「服务端基址可达性」用**同域** per-domain 基址（issues 类 `$GRAPE_ISSUE_BASE_URL` / git-repo 类 `$GRAPE_VCS_BASE_URL` / A2A 类 `$GRAPE_A2A_BASE_URL`）作根级 `--base-url` 一次性覆盖重试一次；不硬编码、不盲传 `--base-url "$GRAPE_SERVER_URL"`、不反复换地址试错；`$GRAPE_BASE_URL` 公共网关对 `tk_` 返回 401/403 时直接跳过（凭据域不符） |
-| `HTTP 429` / 读抖动（含 404↔200） | 先判命令幂等：**只读**可同值重试（退避 `1s→2s→4s`、最多 3 次、`Retry-After` 优先）；404↔200 抖动以**结果指纹比对**确认稳定，3 次未稳定标 `unobserved(404↔200-jitter)`；**写命令禁止盲重试**，先只读回读确认是否落地再补发。详见下节「429 / 读抖动重试口径」 |
+| `HTTP 429` / 读抖动（含 404↔200） | F1：**归因**：报错体含 `Threshold: 1W times per user per hour`（含 `unregisteredUser` 变体）即判 GitCode 上游配额限流，**不是** 401（凭据失效）/403（权限不足）/404（对象不存在）；先判命令幂等：**只读**可同值重试（退避 `1s→2s→4s`、最多 3 次、`Retry-After` 优先）；404↔200 抖动以**结果指纹比对**确认稳定，3 次未稳定标 `unobserved(404↔200-jitter)`；**写命令禁止盲重试**，先只读回读确认是否落地再补发。F2：**影响面**：`git-repo` 读（`pulls get`/`pulls files`/`contents`/`commits`）与写（`comments create`/`issues update`）受影响；`issues`/`skills` 原生端点（`grape issues detail`、`grape skills list`）不受影响、可继续取证；详见下节「429 / 读抖动重试口径」 |
 
 ## 429 / 读抖动重试口径
 
@@ -120,6 +120,7 @@ timeout 20 grape <group> <verb> --help; echo "rc=$?"   # rc=124 或空输出 = �
 
 ## 版本记录
 
+- 2.4.6（2026-12-25）：`qa_verdict_inconclusive` 门禁前置条件与 `tasks complete` 轻量交棒路径（`verdict=fail` / `next_hop=coding`）细化下沉至 `qa-verdict-handoff.md`（Issue #14015）；按 PR head 复跑仓库自带测试下沉至 `qa-pr-head-repro.md`（Issue #13796）；429 行就地补上游配额归因报文与影响面边界（Issue #13802）；`qa-runbook.md` 压缩回 474 行并回退基线豁免上限。
 - 2.4.5（2026-12-13）：前置凭据门禁改三态（Issue #6562）——原门禁只认 `$GRAPE_SESSION_TOKEN`，而 dsh / aishell 系引擎 spawn 子进程时按 `/KEY|PASSWORD|SECRET|TOKEN/i` 清洗 env，凭据只以 0600 文件（`GRAPE_AUTH_FILE`）到达任务，导致任务在「前置检查」中止；现判据为 `GRAPE_AUTH_READY=1` / 非空 `GRAPE_SESSION_TOKEN` / 可读且非空 `GRAPE_AUTH_FILE` 任一成立，`scripts/post_pr_report.sh` 同口径（不再单认 env token）；门禁守卫脚本改语义锚点，不再绑旧文案。
 - 2.4.4（2026-12-10）：`issue_comment` 触发轮回执通道固定（Issue #13453）——Step A0 判据 A 审查报告主通道固定为触发 Issue 评论（`grape git-repo issues comments create`，body 标注所审 PR 编号并引用触发评论），PR 行内评论降为旁路；Step 6 新增该触发轮发布模板与「`create --json-out` 返回非空 `id`」成功判据，405/不可写时反向降级发 PR 行内；Step 7 记回执落点；消除「`issue_comment` 入口分派」悬空引用并就地补判据 A/B。
 - 2.4.3（2026-12-10）：服务端基址可达性（Issue #13435）——Prerequisites 新增第 8 项探测门（`timeout 12 grape --timeout 8 tasks current --json-out`），`references/env-and-params.md` 新增 `GRAPE_BASE_URL`/`GRAPE_ISSUE_BASE_URL`/`GRAPE_VCS_BASE_URL`/`GRAPE_A2A_BASE_URL`/`GRAPE_BASE_URL_SOURCES` 语义与「服务端基址可达性」段（同域 per-domain 基址作根级 `--base-url` 一次性覆盖重试一次、不盲传 `--base-url "$GRAPE_SERVER_URL"`、不硬编码、不落盘、不反复换地址）；本文件「错误排查速查」超时行扩为「代理 → 同域基址」两级回退，并明确 `GRAPE_BASE_URL` 公共网关对 `tk_` 返 401/403 时跳过（凭据域不符）。

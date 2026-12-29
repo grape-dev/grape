@@ -51,6 +51,17 @@ CREATE TABLE IF NOT EXISTS event_skipped (
 )
 """
 
+_SERIAL_PR_RELEASES_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_serial_pr_releases (
+    id          VARCHAR(32) NOT NULL PRIMARY KEY,
+    repo_key    TEXT NOT NULL DEFAULT '',
+    pr_number   INTEGER NOT NULL DEFAULT 0,
+    released_by TEXT NOT NULL DEFAULT '',
+    reason      TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL DEFAULT ''
+)
+"""
+
 _AGENT_SESSIONS_TABLE_DDL = """
 CREATE TABLE IF NOT EXISTS devops_agent_session (
     id TEXT PRIMARY KEY,
@@ -370,6 +381,7 @@ CREATE TABLE IF NOT EXISTS agent_tasks (
     engine_priorities  TEXT DEFAULT '',           -- Issue #3564：实例绑定优先级映射（JSON {"<engine_id>":1..9}，1 最高；空=未配置=旧行为）
     status            TEXT DEFAULT 'queued', -- queued/dispatched/running/pending_self_report/completed/failed/timeout_failed/cancelled（Issue #537 新增 pending_self_report 中间态 + timeout_failed 终态）
     session_retry_count INTEGER DEFAULT 0,   -- Issue #4346：session/new 超时「换引擎重试」专用计数（与 #403 瞬时重试共用的 attempts 解耦，历史 attempts 不再吞掉重试）
+    session_conflict_retry_count INTEGER DEFAULT 0,
     exit_code         INTEGER DEFAULT NULL,
     result_text       MEDIUMTEXT DEFAULT '',
     errors            MEDIUMTEXT DEFAULT '',
@@ -385,8 +397,9 @@ CREATE TABLE IF NOT EXISTS agent_tasks (
     queue_throttle_streak INTEGER DEFAULT 0,  -- Issue #5400：连续容量预检 throttle 次数（≥3 进入停放退避）
     queue_parked_until  TEXT DEFAULT NULL,    -- Issue #5400：停放至（容量预检回池退避截止时刻；到期或槽位释放唤醒后清空）
     queue_long_alerted_at TEXT DEFAULT NULL,  -- Issue #5400：长排队（>900s）告警幂等键（每排队轮次最多 1 条）
-    sandbox_local_seq INTEGER DEFAULT NULL,  -- Issue #6617：沙箱侧回写的非 live 原始序号（event_seq 不可解析时留审计）
-    seq_domain_mismatch TEXT DEFAULT ''      -- Issue #6617：event_seq 域校验拒绝原因（空=通过）
+    sandbox_local_seq INTEGER DEFAULT NULL,
+    seq_domain_mismatch TEXT DEFAULT '',
+    context_version   INTEGER DEFAULT NULL
 )
 """
 
@@ -440,6 +453,9 @@ CREATE TABLE IF NOT EXISTS runtime_credentials (
     -- running/dispatched 合计达到本值即拒绝新认领（worker_saturated）。0=不限额，
     -- 存量未配置行为不变。老库由迁移 202612240011 补列，新库建表即带。
     max_concurrent INTEGER DEFAULT 0,
+    worker_max_concurrent INTEGER DEFAULT 0,
+    device_state VARCHAR(24) DEFAULT 'active',
+    device_state_at VARCHAR(64) DEFAULT '',
     status       TEXT DEFAULT 'active',     -- active / revoked
     last_seen_at TEXT DEFAULT NULL,
     last_ip      TEXT DEFAULT '',           -- 最近注册/心跳来源 IP(展示用,不入唯一键)
@@ -676,6 +692,25 @@ CREATE TABLE IF NOT EXISTS grape_t_channel_health (
     last_recover_action VARCHAR(32) NOT NULL DEFAULT '',
     last_recover_at     DOUBLE NOT NULL DEFAULT 0,
     updated_at          DOUBLE NOT NULL DEFAULT 0
+)
+"""
+
+# Issue #7705：任务引擎会话表。一个 task_id 可以有多次执行，每次执行一个会话；
+# 同一任务任意时刻至多一条 active 记录，cancelled/superseded 会话留作审计。
+_TASK_ENGINE_SESSIONS_DDL = """
+CREATE TABLE IF NOT EXISTS grape_t_task_engine_sessions (
+    id                 VARCHAR(64) NOT NULL PRIMARY KEY,
+    task_id            VARCHAR(64) NOT NULL DEFAULT '',
+    runtime_id         INTEGER NOT NULL DEFAULT 0,
+    runtime_session_id VARCHAR(255) NOT NULL DEFAULT '',
+    generation         VARCHAR(64) NOT NULL DEFAULT '',
+    cwd                VARCHAR(512) NOT NULL DEFAULT '',
+    status             VARCHAR(16) NOT NULL DEFAULT 'active',
+    error              VARCHAR(512) NOT NULL DEFAULT '',
+    started_at         VARCHAR(32) NOT NULL DEFAULT '',
+    ended_at           VARCHAR(32) NOT NULL DEFAULT '',
+    created_at         VARCHAR(32) NOT NULL DEFAULT '',
+    updated_at         VARCHAR(32) NOT NULL DEFAULT ''
 )
 """
 
@@ -926,6 +961,10 @@ CREATE TABLE IF NOT EXISTS grape_t_pr_read_ledger (
 )
 """
 
+# Issue #6859：逐 (repo_key, pr_number) 的审查锚点表。
+# 持久化「最近一次被审 head sha」，独立于任务工作区、跨会话可读；复评据此做增量
+# diff，任务重建工作区后无需退回首审。唯一键 (repo_key, pr_number) 保证每 PR 一行，
+# 重复 upsert 覆盖同一行；anchor_source/updated_by/updated_at 供来源与写入方追溯。
 _PR_REVIEW_ANCHOR_DDL = """
 CREATE TABLE IF NOT EXISTS grape_t_pr_review_anchor (
     repo_key          VARCHAR(255) NOT NULL DEFAULT '',

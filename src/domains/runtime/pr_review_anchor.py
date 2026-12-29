@@ -1,3 +1,10 @@
+"""Issue #6859：逐 (repo_key, pr_number) 的审查锚点持久化。
+
+锚点记录「最近一次被审 head sha」，独立于任务工作区、跨会话可读。
+
+复评读锚点的优先序由 :func:`resolve_reviewed_head` 统一：平台表 → PR ``[QA Agent]``
+评论解析。前者缺失时后者补位，来源如实落进 ``anchor_source``，不静默退回首审。
+"""
 from __future__ import annotations
 
 import re
@@ -8,6 +15,7 @@ from src.kernel.config import log
 
 TABLE = "grape_t_pr_review_anchor"
 
+# 锚点只接受完整提交 sha：短 sha 无法跨仓库可靠比对，写入侧直接拒绝。
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 ERROR_NOT_FOUND = "PR_REVIEW_ANCHOR_NOT_FOUND"
@@ -15,6 +23,7 @@ ERROR_INVALID = "PR_REVIEW_ANCHOR_INVALID"
 ERROR_READ = "PR_REVIEW_ANCHOR_READ_ERROR"
 ERROR_WRITE = "PR_REVIEW_ANCHOR_WRITE_ERROR"
 
+# 来源口径：platform 表命中 / PR 评论回退 / 派发时实时解析。
 SOURCE_PLATFORM = "platform_anchor"
 SOURCE_PR_COMMENT = "pr_comment"
 
@@ -57,6 +66,7 @@ def valid_sha(value) -> bool:
 
 
 def normalize_pr(pr_number) -> int:
+    """PR 号归一到非负整数；缺省/非法/0 视为无 PR。"""
     try:
         num = int(str(pr_number or "").strip().lstrip("#"))
     except (TypeError, ValueError):
@@ -87,6 +97,7 @@ def _row_to_anchor(row, cols) -> dict | None:
 
 
 def read_anchor(repo_key: str, pr_number) -> dict | None:
+    """读取锚点；无行返回 ``None``，DB 故障抛 :class:`AnchorReadError`。"""
     _pr = normalize_pr(pr_number)
     if not repo_key or not _pr:
         return None
@@ -99,7 +110,7 @@ def read_anchor(repo_key: str, pr_number) -> dict | None:
             row = c.fetchone()
             cols = [d[0] for d in (c.description or [])]
         return _row_to_anchor(row, cols)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - 转成可区分异常，调用方据此 fail-open
         log.warning(f"pr_review_anchor: read failed repo={repo_key} pr=#{_pr}: {e}")
         raise AnchorReadError(repo_key, _pr, str(e)) from e
 
@@ -107,6 +118,11 @@ def read_anchor(repo_key: str, pr_number) -> dict | None:
 def upsert_anchor(repo_key: str, pr_number, reviewed_head_sha: str, *,
                   anchor_source: str = SOURCE_PLATFORM,
                   updated_by: str = "") -> dict:
+    """幂等写入锚点（唯一键 repo_key+pr_number）。
+
+    同 `(sha, source, updated_by)` 重复写入直接返回现有行、不刷新时间戳，保证重试
+    与重复派发不产生可见漂移；任一字段变化时覆盖并刷新 ``updated_at``。
+    """
     _pr = normalize_pr(pr_number)
     if not repo_key:
         raise AnchorInvalid("repo_key 必填")
@@ -118,6 +134,8 @@ def upsert_anchor(repo_key: str, pr_number, reviewed_head_sha: str, *,
     source = str(anchor_source or "").strip() or SOURCE_PLATFORM
     actor = str(updated_by or "").strip()
     now = _utc_now()
+    # ON CONFLICT/DO UPDATE 由 mysql_compat 翻译为 ON DUPLICATE KEY UPDATE（双后端单一
+    # DDL）；updated_at 置于 SET 首位——MySQL 自左向右求值，才能读到旧行判定幂等。
     try:
         with db_registry.transaction_for("runtime") as c:
             c.execute(
@@ -136,7 +154,7 @@ def upsert_anchor(repo_key: str, pr_number, reviewed_head_sha: str, *,
                 (repo_key, _pr, sha, source, actor, now))
     except AnchorInvalid:
         raise
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - 写失败向上抛，调用方可决定是否降级
         log.warning(f"pr_review_anchor: upsert failed repo={repo_key} pr=#{_pr}: {e}")
         raise AnchorWriteError(repo_key, _pr, str(e)) from e
     return read_anchor(repo_key, _pr) or {
@@ -146,6 +164,12 @@ def upsert_anchor(repo_key: str, pr_number, reviewed_head_sha: str, *,
 
 
 def _comment_sort_key(comment: dict) -> tuple:
+    """PR 评论「最新」排序键：创建时间优先，同刻/缺字段回落数字 id。
+
+    上游（gitcode/gitee/github）PR 评论列表不提供通用排序参数，各平台返回顺序
+    不一致；依赖上游顺序取「最新」会在倒序平台静默取到最旧评论的 head。本地按
+    显式键排序后才可判定最新。
+    """
     ts = (comment.get("created_at") or comment.get("created_on")
           or comment.get("updated_at") or "")
     cid = comment.get("id")
@@ -172,23 +196,22 @@ def _comment_author_login(comment: dict) -> str:
 
 
 def _parse_pr_comment_anchor(repo_key: str, pr_number: int) -> str:
+    """从 PR ``[QA Agent]`` 评论解析「被审 head」，取最新一条有效记录。"""
     if not repo_key or not pr_number:
-        return ""
-    _trusted = _trusted_bot_login(repo_key)
-    if not _trusted:
-        log.warning("pr_review_anchor: trusted bot login unresolved "
-                    f"repo={repo_key} pr=#{pr_number}, ignore PR comment fallback")
         return ""
     try:
         from src.domains.runtime.vcs.api_client import create_client
         comments = create_client(repo_key).list_pr_comments(int(pr_number))
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - 读取失败按锚点缺失处理，不阻断派发
         log.warning(f"pr_review_anchor: list PR comments failed repo={repo_key} "
                     f"pr=#{pr_number}: {e}")
         return ""
     from src.domains.runtime.engine.qa_verdict_dispatch_guard import (
         extract_sha_from_text,
     )
+    _trusted = _trusted_bot_login(repo_key)
+    if not _trusted:
+        return ""
     _ordered = sorted(
         (c for c in (comments or []) if isinstance(c, dict)),
         key=_comment_sort_key, reverse=True)
@@ -205,6 +228,12 @@ def _parse_pr_comment_anchor(repo_key: str, pr_number: int) -> str:
 
 
 def resolve_reviewed_head(repo_key: str, pr_number) -> dict:
+    """复评锚点解析：平台表优先，缺失回退 PR ``[QA Agent]`` 评论解析。
+
+    返回 ``{reviewed_head_sha, anchor_source, from_platform}``；平台表与评论
+    回退都未给出 head 时 ``reviewed_head_sha``/``anchor_source`` 为空串，调用方
+    据此判首审。
+    """
     _pr = normalize_pr(pr_number)
     out = {"reviewed_head_sha": "", "anchor_source": "", "from_platform": False}
     if not repo_key or not _pr:

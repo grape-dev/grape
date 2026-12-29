@@ -40,17 +40,21 @@ def _run(engine, env, script):
                           timeout=30, env=env)
 
 
-def _event_from_stderr(stderr):
-    for line in (stderr or "").splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            payload = json.loads(line)
-        except ValueError:
-            continue
-        if str(payload.get("event", "")).startswith("session tmpdir"):
-            return payload
+def _event_from_sink(env):
+    path = st.session_tmpdir_events_path(env)
+    if not path or not os.path.isfile(path):
+        return {}
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                payload = json.loads(line)
+            except ValueError:
+                continue
+            if str(payload.get("event", "")).startswith("session tmpdir"):
+                return payload
     return {}
 
 
@@ -90,7 +94,7 @@ def test_block_between_deletes_declared_switches_to_workspace(tmp_path, engine):
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.splitlines()[-1] == expected
 
-    event = _event_from_stderr(proc.stderr)
+    event = _event_from_sink(env)
     assert event.get("event") == "session tmpdir switched"
     assert event.get("class") == st.FAILURE_DECLARED_RECLAIMED
     assert event.get("task_id") == task_id
@@ -123,7 +127,7 @@ def test_non_bash_shell_shims_reverify_before_call(tmp_path, shell):
                           capture_output=True, text=True, timeout=30, env=env)
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == expected
-    event = _event_from_stderr(proc.stderr)
+    event = _event_from_sink(env)
     assert event.get("event") == "session tmpdir switched"
     assert event.get("task_id") == task_id
     assert event.get("original") == declared

@@ -28,6 +28,7 @@ def _wire(monkeypatch, *, task_row=("123", REPO_KEY), scene_id="scene-1",
     monkeypatch.setattr(session_store, "resolve_scene_id", _resolve)
     monkeypatch.setattr(mgmt.public, "scene_linked_repos_any",
                         lambda sid, rk: scene_row)
+    # 目标仓解析不应真的打网络读正文/读场景选项：本组只锁「会话→任务→场景」链路。
     monkeypatch.setattr(session_store, "get_scene_advanced_options",
                         lambda repo_key, scene_id: {})
     monkeypatch.setattr(trd, "fetch_issue_body", lambda *a, **k: "")

@@ -12,8 +12,11 @@ EXIT_OK = 0
 EXIT_DEFECT = 1
 EXIT_ERROR = 2
 
+
 SNIPPET_MAX = 60
+
 LINE_TEXT_MAX = 100
+
 
 RE_COLON = re.compile(
     r"(?<![\w/.\-])"
@@ -22,6 +25,7 @@ RE_COLON = re.compile(
     r":L(?P<start>\d+)(?:-L?(?P<end>\d+))?"
     r"(?![\w])"
 )
+
 RE_SPACE = re.compile(
     r"(?<![\w/.\-])"
     r"(?:(?P<qual>[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+):)?"
@@ -29,12 +33,24 @@ RE_SPACE = re.compile(
     r" L(?P<start>\d+)(?:-L?(?P<end>\d+))?"
     r"(?![\w])"
 )
+
 RE_LINK = re.compile(
     r"\]\(\s*(?P<path>[^)\s]+?)"
     r"#L(?P<start>\d+)(?:-L?(?P<end>\d+))?"
     r"\s*\)"
 )
+
+RE_AT_REF = re.compile(
+    r"(?<![\w/.\-])"
+    r"(?:(?P<qual>[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+):)?"
+    r"(?P<path>(?:[A-Za-z0-9_.\-]+/)*[A-Za-z0-9_.\-]+)"
+    r"@(?P<ref>[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)*)"
+    r"#L(?P<start>\d+)(?:-L?(?P<end>\d+))?"
+    r"(?![\w])"
+)
+
 RE_BARE = re.compile(r"(?<![\w.:/\-])L(?P<num>\d+)(?![\w])")
+
 
 RE_IGNORE_FENCE = re.compile(
     r"^[ \t]*(?P<fence>`{3,}|~{3,})[^\n]*line-refs-ignore[^\n]*\n[\s\S]*?^[ \t]*(?P=fence)[ \t]*$",
@@ -105,7 +121,8 @@ class SourceResolver:
             raise EnvError("--repo 需形如 owner/repo，实际为: %s" % self.repo)
         return owner, name
 
-    def _read_remote(self, rel_path):
+    def _read_remote(self, rel_path, ref=None):
+        target_ref = ref or self.ref
         owner, name = self._owner_repo()
         cmd = [
             self.grape_bin,
@@ -118,7 +135,7 @@ class SourceResolver:
             "--path",
             rel_path,
             "--ref",
-            self.ref,
+            target_ref,
             "--json-out",
         ]
         try:
@@ -126,7 +143,7 @@ class SourceResolver:
         except FileNotFoundError:
             raise EnvError("未找到 grape CLI（$PATH 中不可用），无法按 --ref 读取被引文件")
         except subprocess.TimeoutExpired:
-            raise EnvError("读取 %s@%s 超时（grape git-repo contents）" % (rel_path, self.ref))
+            raise EnvError("读取 %s@%s 超时（grape git-repo contents）" % (rel_path, target_ref))
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or "").strip()
             low = err.lower()
@@ -134,7 +151,7 @@ class SourceResolver:
                 return None
             raise EnvError(
                 "读取 %s@%s 失败（grape git-repo contents 退出码 %d）：%s"
-                % (rel_path, self.ref, proc.returncode, err.splitlines()[0] if err else "无输出")
+                % (rel_path, target_ref, proc.returncode, err.splitlines()[0] if err else "无输出")
             )
         try:
             payload = json.loads(proc.stdout)
@@ -159,11 +176,15 @@ class SourceResolver:
         with open(target, "r", encoding="utf-8", errors="replace") as fh:
             return fh.read()
 
-    def read(self, rel_path):
-        if rel_path in self._cache:
-            return self._cache[rel_path]
-        text = self._read_remote(rel_path) if self.remote else self._read_local(rel_path)
-        self._cache[rel_path] = text
+    def read(self, rel_path, ref=None):
+        key = ((ref or self.ref) if self.remote else None, rel_path)
+        if key in self._cache:
+            return self._cache[key]
+        if self.remote:
+            text = self._read_remote(rel_path, ref)
+        else:
+            text = self._read_local(rel_path)
+        self._cache[key] = text
         return text
 
     def resolve_path(self, path, md_dir):
@@ -206,6 +227,7 @@ def extract_refs(markdown_text, md_path=""):
                     "raw": match.group(0),
                     "path": path,
                     "qual": groups.get("qual"),
+                    "ref": groups.get("ref"),
                     "start": int(groups["start"]),
                     "end": int(end_raw) if end_raw else None,
                     "md_dir": md_dir,
@@ -215,10 +237,12 @@ def extract_refs(markdown_text, md_path=""):
 
     collect(RE_COLON, "colon")
     collect(RE_SPACE, "space")
+    collect(RE_AT_REF, "at-ref")
 
     for match in RE_LINK.finditer(markdown_text):
         raw_path = match.group("path").strip()
         end_raw = match.group("end")
+
         if not is_path_like(raw_path) and not is_external_url(raw_path):
             continue
         found.append(
@@ -227,12 +251,14 @@ def extract_refs(markdown_text, md_path=""):
                 "raw": match.group(0),
                 "path": raw_path,
                 "qual": None,
+                "ref": None,
                 "start": int(match.group("start")),
                 "end": int(end_raw) if end_raw else None,
                 "md_dir": md_dir,
                 "span": match.span(),
             }
         )
+
 
     found.sort(key=lambda item: (item["span"][0], item["span"][1]))
     refs = []
@@ -264,7 +290,7 @@ def extract_refs(markdown_text, md_path=""):
     return refs, bare
 
 
-def evaluate(refs, resolver, our_repo):
+def evaluate(refs, resolver, our_repo, require_ref=False):
     rows = []
     counters = {"Critical": 0, "Required": 0, "Downgrade": 0, "Info": 0, "Unbound": 0}
 
@@ -274,6 +300,8 @@ def evaluate(refs, resolver, our_repo):
 
     for ref in refs:
         qual = ref.get("qual")
+        ref_name = ref.get("ref") or ""
+
         if qual and qual != our_repo:
             add(
                 {
@@ -284,6 +312,7 @@ def evaluate(refs, resolver, our_repo):
                 "Downgrade",
             )
             continue
+
         if is_external_url(ref["path"]) or "://" in ref["path"]:
             add(
                 {
@@ -319,6 +348,8 @@ def evaluate(refs, resolver, our_repo):
             )
             continue
 
+
+
         candidates = [path]
         if (
             ref.get("kind") == "link"
@@ -331,7 +362,7 @@ def evaluate(refs, resolver, our_repo):
 
         content = None
         for candidate in candidates:
-            content = resolver.read(candidate)
+            content = resolver.read(candidate, ref_name or None)
             if content is not None:
                 path = candidate
                 break
@@ -345,12 +376,27 @@ def evaluate(refs, resolver, our_repo):
                 "Downgrade",
             )
             continue
+        display_path = "%s@%s" % (path, ref_name) if ref_name else path
+        approx_note = ""
+        if ref_name and not resolver.remote:
+            approx_note = "（@%s：本地模式按工作区内容近似校验）" % ref_name
         if content is None:
             add(
                 {
-                    "raw": ref["raw"], "path": path, "line": ref["start"],
+                    "raw": ref["raw"], "path": display_path, "line": ref["start"],
                     "total": "-", "level": "Required",
-                    "note": "悬空引用：目标文件在 %s 不存在" % (resolver.ref or resolver.repo_root),
+                    "note": "悬空引用：目标文件在 %s 不存在%s"
+                    % (ref_name or resolver.ref or resolver.repo_root, approx_note),
+                },
+                "Required",
+            )
+            continue
+        if require_ref and not ref_name:
+            add(
+                {
+                    "raw": ref["raw"], "path": display_path, "line": ref["start"],
+                    "total": "-", "level": "Required",
+                    "note": "缺 @ref：行号引用必须写作 path@ref#L{n}（硬规）",
                 },
                 "Required",
             )
@@ -366,10 +412,10 @@ def evaluate(refs, resolver, our_repo):
         if bad and max(bad) > total:
             add(
                 {
-                    "raw": ref["raw"], "path": path,
+                    "raw": ref["raw"], "path": display_path,
                     "line": "/".join(str(n) for n in check_numbers),
                     "total": total, "level": "Critical",
-                    "note": "越界：%d > 文件实际 %d 行" % (max(bad), total),
+                    "note": "越界：%d > 文件实际 %d 行%s" % (max(bad), total, approx_note),
                 },
                 "Critical",
             )
@@ -377,10 +423,10 @@ def evaluate(refs, resolver, our_repo):
         if bad:
             add(
                 {
-                    "raw": ref["raw"], "path": path,
+                    "raw": ref["raw"], "path": display_path,
                     "line": "/".join(str(n) for n in check_numbers),
                     "total": total, "level": "Critical",
-                    "note": "行号 <= 0（引用非法）",
+                    "note": "行号 <= 0（引用非法）%s" % approx_note,
                 },
                 "Critical",
             )
@@ -391,9 +437,9 @@ def evaluate(refs, resolver, our_repo):
         shown = text if len(text) <= LINE_TEXT_MAX else text[: LINE_TEXT_MAX - 1] + "…"
         add(
             {
-                "raw": ref["raw"], "path": path, "line": str(ref["start"]),
+                "raw": ref["raw"], "path": display_path, "line": str(ref["start"]),
                 "total": total, "level": "Info",
-                "note": "待核语义 → %s" % (shown or "(空行)"),
+                "note": "待核语义 → %s%s" % (shown or "(空行)", approx_note),
             },
             "Info",
         )
@@ -468,6 +514,11 @@ def parse_args(argv):
     parser.add_argument("--repo", default=None, help="owner/repo（远程模式，与 --ref 同用）")
     parser.add_argument("--ref", default=None, help="目标 ref（PR head.sha / 分支；远程模式）")
     parser.add_argument("--grape-bin", default="grape", help="grape CLI 可执行文件（默认 grape）")
+    parser.add_argument(
+        "--require-ref",
+        action="store_true",
+        help="强制行号引用带 @ref（缺 ref 的带路径引用判 Required；用于行号引用硬规）",
+    )
     return parser.parse_args(argv)
 
 
@@ -505,7 +556,7 @@ def main(argv):
             refs, bare = extract_refs(mask_ignored_blocks(markdown), md_path)
             ref_count += len(refs)
             bare_count += len(bare)
-            rows, sub = evaluate(refs, resolver, args.repo or "")
+            rows, sub = evaluate(refs, resolver, args.repo or "", args.require_ref)
             for key in counters:
                 counters[key] += sub[key]
             all_rows.extend(rows)

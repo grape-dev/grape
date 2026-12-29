@@ -601,12 +601,13 @@ def get_user_info(provider: str, access_token: str) -> "dict | None":
         _proxies = {"https": _proxy, "http": _proxy} if _proxy else None
 
         resp = _req.get(user_url, headers=headers, timeout=15, proxies=_proxies)
-        
-        
-        
-        if resp.status_code >= 400:
+        # 2026-11-21 华为现场：user_url 指错端点时上游回 500 HTML 页，raise_for_status
+        # 抛的异常里只有 URL，定位不到「端点错」还是「token 失效」。这里显式带上状态码、
+        # 打码后的端点与响应片段，才看得出是哪一类问题（token 不进日志）。
+        _sc = getattr(resp, "status_code", 200)
+        if _sc is not None and int(_sc) >= 400:
             log.warning(
-                f"Get user info for {provider} failed: HTTP {resp.status_code} "
+                f"Get user info for {provider} failed: HTTP {_sc} "
                 f"url={_mask_token_in_url(user_url)} body={_resp_body_snippet(resp)}")
             return None
         user_info = resp.json()

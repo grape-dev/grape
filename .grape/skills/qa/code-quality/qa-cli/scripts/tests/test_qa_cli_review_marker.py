@@ -33,10 +33,12 @@ class ReviewMarkerContract(unittest.TestCase):
         self.assertIn("review_decision=first", text)
         self.assertIn("review_decision=recheck", text)
         self.assertIn("review_decision=unchanged", text)
+
         self.assertIn('print("first")', text)
         self.assertIn('print("recheck")', text)
 
     def test_cache_variable_is_not_shell_special(self):
+
         text = read(ANALYSIS)
         self.assertNotIn("$_QADIR=", text)
         self.assertIn('_QADIR="', text)
@@ -55,6 +57,7 @@ class ReportTemplateContract(unittest.TestCase):
         self.assertIn("只列", text)
 
     def test_template_has_node_execution_section(self):
+
         block = self._template_block()
         self.assertIn("### 节点执行表", block)
         self.assertIn("| 节点 | 状态 | 说明 |", block)
@@ -118,6 +121,7 @@ class ReportReadChannelContract(unittest.TestCase):
         self.assertEqual(r.stdout.strip(), "2f397ce6")
 
     def test_newest_report_wins_on_desc_order(self):
+
         payload = (
             '[{"body":"review_head_sha=bbbbbbb","created_at":"2026-12-10T02:00:00+08:00"},'
             '{"body":"review_head_sha=aaaaaaa","created_at":"2026-12-09T02:00:00+08:00"}]'
@@ -127,6 +131,7 @@ class ReportReadChannelContract(unittest.TestCase):
         self.assertEqual(r.stdout.strip(), "bbbbbbb", "列表末位是最旧报告，不得当基准")
 
     def test_newest_report_wins_on_asc_order(self):
+
         payload = (
             '[{"body":"review_head_sha=aaaaaaa","created_at":"2026-12-09T02:00:00+08:00"},'
             '{"body":"review_head_sha=bbbbbbb","created_at":"2026-12-10T02:00:00+08:00"}]'
@@ -157,11 +162,13 @@ class ReportReadChannelContract(unittest.TestCase):
         self.assertIn("_fetch_comments", text)
 
     def test_retry_backoff_gradient(self):
+
         text = read(ANALYSIS)
         self.assertIn("for d in 1 2 4; do", text)
         self.assertNotIn("for i in 1 2 3; do", text)
 
     def test_executable_blocks_are_jq_free(self):
+
         self.assertNotIn("| jq", read(ANALYSIS))
 
 
@@ -173,12 +180,14 @@ class PurePrEventContract(unittest.TestCase):
         self.assertIn("issue_channel=skipped", text)
 
     def test_issue_fallback_guard_before_command(self):
+
         text = read(ANALYSIS)
         guard = text.index('[ -n "${ISSUE_NUMBER:-}" ]')
         call = text.index('_fetch_comments issues "$ISSUE_NUMBER"')
         self.assertLess(guard, call)
 
     def test_issue_fallback_not_fatal(self):
+
         text = read(ANALYSIS)
         seg = text[text.index('[ -n "${ISSUE_NUMBER:-}" ]'):]
         seg = seg[: seg.index('[ "$_REPORT_UNREADABLE" -eq 0 ] ||')]

@@ -95,6 +95,13 @@ systemctl restart grape-systemd@mgmt.service grape-systemd@event.service \
    —— 缺列 / 视图多余列 / 缺视图（仅清单内表）/ 类型漂移；孤儿视图只报告
 3. 复核（仍有漂移则非 0）
 
+Issue #6605 契约表点名：`grape_t_plugin_registry`（scope/owner_id，迁移
+202612040006，owner=mgmt）与 `grape_t_repo_credentials`（owner=insight）已登记
+`scripts/view_create_missing_allowlist.txt`；迁移 → `--repair` → 重启的顺序不可颠倒
+（进程 import 期跑迁移，先重启只能修到上一版 schema）。rc 回填（SRE 受控：
+dry-run → 备份 → apply → verify → stamp）用 `scripts/backfill_repo_bot_credentials.py`，
+不在本部署顺序内自动执行。
+
 失败语义：
 
 | 退出码 | 含义 | 处置 |
@@ -244,6 +251,23 @@ mgmt 进程的 `/admin/sandbox/audit/{task_id}` 与 `/alerts`。
 审计目录漏挂时，写入方在自己的容器里 `makedirs` 成功并写进容器本地盘，读取方父目录
 不存在，查询恒 503 `log_unreadable`（与 `path_unpublished` 是两个独立原因码）。裸容器
 部署需要自行把同一宿主目录挂到两类进程的 `/var/log/grape`。
+
+## chat 附件加密（GRAPE_CHAT_FILE_ENC_KEY，Issue #7039）
+
+OBS 对象存储模式下必须配置 `GRAPE_CHAT_FILE_ENC_KEY`，否则 chat 通用附件（`.xlsx/.xlsm/.csv/.txt/.md/.json`）
+写入会被拒绝，且启动期告警 / `/readyz` / 错误响应均会指向该变量。
+
+- 生产落点：`/etc/grape/grape.env`（被 `deploy/systemd/*.service` 的 `EnvironmentFile` 引用），文件权限 `0600`；
+  docker compose 部署写入仓库根 `.env`（四个服务均通过 `env_file: ../.env` 注入，勿依赖 shell 导出变量）。
+- 取值格式：64 位 hex，或 32 字节标准 base64；**禁止**含 `-` / `_` 的 urlsafe base64。
+  生成命令：`python3 -c "import os,base64;print(base64.b64encode(os.urandom(32)).decode())"`
+- 共享要求：承载 chat 写路由的进程（mgmt / worker / legacy）以及共享同一 OBS 的**全部实例**必须配置同一把 key；
+  修改后需重启相关进程生效（进程内缓存 key 状态，运行期不热加载）。
+- 可观测：启动日志输出一次告警或 key 指纹（`sha256[:8]`，不输出 key 本体）；`/readyz` 暴露非阻断项
+  `checks.chat_file_enc=ok|missing|invalid`（缺失/非法时仅降级为 `degraded`，不改变 503 判定）；
+  拒绝写入的错误码为 `file_encryption_unavailable` 或 `file_encryption_key_invalid`，日志与响应均含
+  `MissingEnv=GRAPE_CHAT_FILE_ENC_KEY`。
+- 轮换/KMS 方案仍待定（`docs/issue-5214/pending-values.md`），当前只要求共享同一 key 且部署清单可发现。
 
 ## 滚动重启 SOP（Issue #3969）
 
@@ -424,6 +448,90 @@ LOKI_URL=http://<loki-host>:3100 bash deploy/grafana/import-dashboards.sh --chec
 `GrapeDbLockBackgroundSlowHoldLogs`（`deploy/loki-rules.yml`，grape-lifecycle 组）是本现象
 **唯一真源**，阈值/窗口只改这一处；aliyun 侧 loki-rules 的同名规则与它保持一致。不要为本现象
 另加第二条规则：同现象同阈值的两条规则只会产生重复告警。
+## 日志采集链路与 Loki 自检（Issue #6680）
+
+背景：beta（compose 拓扑）四个应用容器日志曾在 Loki 静默 30 天——栈内无任何采集路径，
+而外围 alloy 只读宿主机文件，看板/告警呈「无数据」而非「不健康」。每种拓扑的
+应用日志链路必须有主，验收必须用 curl 打到 Loki 确认，不能只看采集器进程在跑。
+
+### 各拓扑链路
+
+| 拓扑 | 配置 | 应用日志来源 | Loki 标签口径 |
+|---|---|---|---|
+| compose（beta，<compose-host>） | `alloy-config.compose.alloy`（栈内 alloy 容器） | `discovery.docker` + `loki.source.docker` 经 docker socket 直读五容器 json-file | `env`/`job` 由 `GRAPE_ENV`/`GRAPE_JOB` 注入（默认 beta/grape-beta，未设时配置内 coalesce 回落），`service_name` 按容器名映射 |
+| 四进程（宿主机 systemd） | `alloy-config.alloy` | `/tmp/grape-{mgmt,event,worker,insight}.log` + `/var/log/nginx/*.log`（`local.file_match` + `loki.source.file`） | `job`/`host`；断流告警依赖部署侧注入的 `env`/`service_name` |
+| cluster | 同四进程（端口整体 +1） | 同上 | 同上 |
+
+- compose 拓扑的 alloy 服务在 `docker-compose.yml` 内（挂 docker socket 与
+  `/var/lib/docker/containers` 均 `:ro`）。`GRAPE_ENV`/`GRAPE_JOB`/`GRAPE_LOKI_URL`
+  经栈级 `../.env` 注入（与四个应用服务同一 `env_file` 口径；beta 网段默认
+  `http://127.0.0.1:3100/loki/api/v1/push`，在 alloy 配置内 coalesce 回落）——
+  prod 网段等覆盖值写在栈级 `../.env`，不要写 compose 文件旁的 `deploy/.env`：
+  后者只参与 compose 插值，alloy 的覆盖路径是前者。
+- 两份 alloy 配置互不通用：compose 版不要挂到宿主机、宿主机版不要挂进容器栈。
+- json-file 轮转（`max-size 50m × 3`）对 socket 直读无影响（Docker API 跟随容器生命周期），
+  采集延迟为秒级。
+
+### curl 自检（部署后必须逐条跑，非 0 流才算过）
+
+```bash
+LOKI=http://127.0.0.1:3100   # 按环境替换
+
+# 1) 应用日志最近 1h 每服务新增行数——四个 service_name 均应为正数
+curl -sG "$LOKI/loki/api/v1/query" --data-urlencode \
+  'query=sum by (env, service_name)(count_over_time({env="beta", service_name=~"grape-(mgmt|event|worker|insight)"}[1h]))' \
+  | python3 -m json.tool
+
+# 2) 逐服务确认流存在（应看到 stream 非空）
+curl -sG "$LOKI/loki/api/v1/query_range" --data-urlencode \
+  'query={env="beta", service_name="grape-mgmt"}' \
+  --data-urlencode "since=1h" | python3 -m json.tool
+
+# 3) 网关流（对照组，beta 一直有流）
+curl -sG "$LOKI/loki/api/v1/query" --data-urlencode \
+  'query=sum(count_over_time({env="beta", service_name="nginx-gateway"}[1h]))' \
+  | python3 -m json.tool
+```
+
+判读：第 1 条结果 `result` 为空数组或某 `service_name` 缺行 = 该组合断流，先查
+`docker logs grape-alloy` 与 compose 环境变量，再按下方告警口径处置。
+
+### 断流告警（触发/恢复验证）
+
+`deploy/grafana/alerts/alerts-grape-logstream.json`：Grafana 统一告警（Loki 数据源，
+经 `import-dashboards.sh` 幂等导入），表达式为 beta/prod × 四服务的
+`absent_over_time({env=…, service_name=…}[10m])` 并集：
+
+- 连续 10 分钟无新增行 → 触发 `P2`，告警实例自带 `(env, service_name)`；
+- 全部正常流动 → 查询无序列 → `noDataState=OK`（无数据 ≠ 断流，两者显式区分）；
+- 查询失败（Loki 不可达等）→ `execErrState=Alerting`，不允许静默成 OK；
+- `for: 2m` 抑抖动，实际检测时延约 12 分钟。
+
+前置条件与覆盖范围：
+
+- **prod 标签注入是前置条件**：beta/prod 组合中的 `env`/`service_name` 标签由采集侧
+  （compose：alloy 容器；四进程：部署侧）注入，本仓只钉死 beta。prod 上线前必须先确认
+  prod 标签已在流上——注入缺失时 `absent_over_time({env="prod", …})` 恒为 1，四条 prod
+  组合会**永久误报**（把「没有 prod 流」当成断流）。自检命令把 `env="beta"` 换成
+  `env="prod"` 逐条跑过再开告警。
+- **网关不纳入断流告警**（有意取舍）：`nginx-gateway` 已有独立的入口 5xx /
+  `nginx_upstream_502_total` 等指标告警覆盖健康面，日志断流只盯四个应用服务。
+
+验证步骤：
+
+```bash
+# 1) 导入/核对规则（--check 只查不写）
+bash deploy/grafana/import-dashboards.sh --check
+
+# 2) 触发：停采某服务（compose 拓扑：docker stop grape-alloy 或改错 GRAPE_LOKI_URL；
+#    四进程：mv /tmp/grape-mgmt.log && touch /tmp/grape-mgmt.log）
+#    预期 ~12 分钟后「应用日志断流」对 (env, service_name) 触发
+
+# 3) 恢复：恢复采集路径，规则自动转 OK（无需手工 ack）
+```
+
+新增环境/服务名时须同步扩展 absent_over_time 组合，否则断流检测不覆盖新组合。
+
 
 ## 网关发布窗口优雅摘流（Issue #3847）
 
@@ -452,7 +560,7 @@ LOKI_URL=http://<loki-host>:3100 bash deploy/grafana/import-dashboards.sh --chec
    - **原生部署用脚本下发**（幂等，含 `nginx -t` 守卫，失败自动回滚）：
      ```bash
      sudo bash deploy/install-nginx-grape-gateway.sh --dry-run   # 预演
-     sudo bash deploy/install-nginx-grape-gateway.sh             # 拷贝 3 个片段 + 补 main include + nginx -t + reload
+     sudo bash deploy/install-nginx-grape-gateway.sh             # 拷贝 4 个片段 + 补 main include + nginx -t + reload
      ```
      重复执行不会改动内容；`nginx -t` 失败会恢复原主配置并删除本次新拷入的片段。
    - **Compose 部署**：容器内是 nginx 官方镜像，`worker_shutdown_timeout` 属 main 上下文、
@@ -571,15 +679,19 @@ promtool check rules deploy/alerts.yml
 ## 鉴权失败预算与 XFF 覆盖式部署次序（Issue #4347）
 
 runtime 鉴权失败预算/封禁以**来源 IP** 为键，默认取 TCP 对端
-（`request.client.host`），仅 `TRUSTED_PROXY_IPS` 内的代理才采信
-`X-Forwarded-For`。这要求网关把 XFF 写成**覆盖式**：
+（`request.client.host`）。`X-Forwarded-For` 仅在「对端落在
+`TRUSTED_PROXY_IPS` 内 **且** 请求携带与 `TRUSTED_PROXY_MARK` 匹配的
+`X-Grape-Proxy-Mark` 头」时才被采信；未显式配置 `TRUSTED_PROXY_IPS` 或标记头
+为空/不匹配时一律只认 TCP 对端（fail-closed）。这要求网关把 XFF 写成**覆盖式**：
 
 ```nginx
 proxy_set_header X-Forwarded-For $remote_addr;   # 覆盖，不要用 $proxy_add_x_forwarded_for
+include conf.d/nginx-grape-proxy-mark.inc;        # proxy_set_header X-Grape-Proxy-Mark "<secret>";
 ```
 
 四份模板（`nginx-grape.conf` / `nginx-grape-cluster.conf` /
-`nginx-grape-four-process.conf` / `nginx-grape-compose.conf`）已统一为覆盖式。
+`nginx-grape-four-process.conf` / `nginx-grape-compose.conf`）与
+`docker/nginx-site.conf` 已统一为覆盖式并为每个 `proxy_pass` location 接入标记头片段。
 
 **部署次序（不可颠倒）**：先刷新上述 nginx 配置并 `nginx -t && nginx -s reload`，
 **再**发布应用。反序发布期间，旧配置的 `$proxy_add_x_forwarded_for` 配合
@@ -589,9 +701,61 @@ XFF 首段，C1 的伪造面在短窗口内回归。
 **SRE 发布检查项**：
 - `grep -n 'X-Forwarded-For' /etc/nginx/conf.d/grape*.conf` 结果均为 `$remote_addr`
   （无 `$proxy_add_x_forwarded_for`）；
-- 同机 nginx + worker 为默认安全形态；分容器/跨机部署须在 `.env` 显式设置
-  `TRUSTED_PROXY_IPS=<代理地址,...>`，否则应用只信 TCP 对端（容器网关地址），
-  预算键退化为网关 IP（限流仍生效但会按出口聚合）。
+- 同机 nginx + worker 形态由 systemd 单元下发 `TRUSTED_PROXY_IPS=127.0.0.0/8,::1`；
+  `TRUSTED_PROXY_MARK` 须由 `deploy/install-nginx-grape-gateway.sh` 写入
+  `/etc/grape/grape.env`（systemd `EnvironmentFile` 读取），未写入/为空时不采信 XFF，
+  预算键退化为代理对端 IP（限流仍生效但按代理出口聚合，单个坏客户端可影响全量）；
+- `deploy/docker-compose.yml` 按固定 `grape-net` 网段（`172.31.240.0/24`）下发默认可信
+  网段，并要求 `TRUSTED_PROXY_MARK` 非空；跨机/外部反代须在 `.env` 显式设置
+  `TRUSTED_PROXY_IPS=<代理地址,...>` 与 `TRUSTED_PROXY_MARK=<同一密钥>`，否则只信 TCP 对端。
+
+## 封禁键默认 fail-closed 与反代身份标记头（Issue #6992）
+
+`TRUSTED_PROXY_IPS` **未显式配置时应用不再隐式信任回环网段**：回环可被同机任意进程与
+测试 harness 使用，隐式信任会把封禁键交给请求方（伪造 `X-Forwarded-For` 即可把任意受害
+IP 拖入封禁）。systemd 同机形态由 `deploy/systemd/grape-*.service` 显式下发
+`TRUSTED_PROXY_IPS=127.0.0.0/8,::1`，并从 `EnvironmentFile=/etc/grape/grape.env`
+读取 `TRUSTED_PROXY_MARK`；**compose 拓扑不同**——应用看到的对端是网关容器地址而非回环，
+回环网段永远匹配不上，返回的封禁键会回落为网关容器地址（全站共享）。
+`deploy/docker-compose.yml` 因此为全部服务固定 `grape-net`（`172.31.240.0/24`）并把
+`TRUSTED_PROXY_IPS` 默认值取该网段；宿主既有网段冲突时改 subnet 并同步
+`TRUSTED_PROXY_IPS`。跨机/外部反代仍以 `.env` 显式覆盖为准。
+
+网段无法区分「同机 nginx 反代」与「同机直连」，故网关额外下发**覆写式**标记头
+`X-Grape-Proxy-Mark`（片段 `/etc/nginx/conf.d/nginx-grape-proxy-mark.inc`），应用配置同名 env
+`TRUSTED_PROXY_MARK` 后仅在对端在可信网段**且**标记头匹配时才解析 XFF；**标记头为空或
+不匹配时一律不采信 XFF，封禁键回落为对端 IP**：
+
+```nginx
+include conf.d/nginx-grape-proxy-mark.inc;   # proxy_set_header X-Grape-Proxy-Mark "<secret>";
+```
+
+密钥由 `deploy/install-nginx-grape-gateway.sh` 生成并写入片段与 `/etc/grape/grape.env`；
+**env 是两处唯一权威**：env 已有值即按现值重建片段（重装不轮换），片段被清理或残留旧值时
+也不会另生成一份。compose 路径把 `deploy/nginx-grape-proxy-mark.inc.template` 挂进
+`/etc/nginx/templates/`，由 nginx 官方 envsubst 入口按 `TRUSTED_PROXY_MARK` 渲染成片段，
+因此 nginx 与 app 两侧同源、不会残留 `CHANGE_ME`；两套 compose 均对
+`TRUSTED_PROXY_MARK` 用 `:?` 显式必填（`.env.docker.example` 留空，复制为 `.env` 后须用
+`openssl rand -base64 32` 生成填入，未填即拒绝启动）。systemd 单元未写死密钥，由安装
+脚本写入 `grape.env` 供 `EnvironmentFile` 读取；未跑安装脚本时 mark 为空，所有经 nginx
+请求按代理对端 IP 计数，须补跑脚本后重启。
+
+**对账**：429 响应 `detail.ban_key` / `detail.peer` 与封禁摘要
+`ip=<ban_key> ban_key=<ban_key> peer=<真实对端>` 并列输出，可区分实际封禁键与真实 peer。
+
+### 存量主机迁移清单（升级到 fail-closed 后必做）
+
+升级包本身**不会**替存量部署生成标记头或补 env，两项都要人工落位：
+
+1. **重跑网关安装脚本**（生成 `TRUSTED_PROXY_MARK` 并同步写片段与 `/etc/grape/grape.env`）：
+   `bash deploy/install-nginx-grape-gateway.sh`。跳过这步的存量主机 `TRUSTED_PROXY_MARK`
+   为空，应用不采信 XFF，所有经 nginx 客户端折叠为代理对端单一封禁键（单个坏客户端可
+   封禁全量），须补跑后重启进程。
+2. **自查 env 两键**：`TRUSTED_PROXY_IPS`（非本仓 systemd/compose 管理的部署，升级后
+   env 为空即不采信 XFF，全站客户端折叠为单一封禁键）与 `TRUSTED_PROXY_MARK`（为空时
+   同不采信 XFF，见上）。
+3. **部署次序**：先刷新网关模板并 `nginx -t && nginx -s reload`（每个 `proxy_pass`
+   location 均覆写 XFF 并带标记头片段），再发布应用；升级安装脚本写入 mark 后重启应用。
 
 ## 网关通用防护：per-IP 限流 + 扫描特征直拦 + 4xx 降噪（Issue #4181）
 
@@ -678,3 +842,38 @@ sum by (path) (count_over_time({job="nginx-access", status="429"}[5m]))
 20 次/60s 封 1h）与 `grape-gateway-ratelimit`（读 `access.log`，200 次/60s 封 10min），
 `ignoreip` 放行回环与内网段（worker/主控经内网访问网关，误封会断派发链路）。
 完整步骤见 `deploy/fail2ban/README.md`。
+
+## 前端 RUM（Faro）上报链路：启用 / 禁用（Issue #6619）
+
+前端 SDK 上报同源 `/faro/collect`（旧产物 `/api/faro/collect`），由页面进程反代到
+Grafana Alloy 的 `faro.receiver`。唯一开关是环境变量 `GRAPE_FARO_UPSTREAM`，
+**默认留空 = 未启用**，前端不初始化 SDK、服务端也不回 5xx。
+
+| 期望状态 | 操作 | 页面/网关表现 |
+|---|---|---|
+| 未启用（默认） | `GRAPE_FARO_UPSTREAM` 留空，重启页面进程 | shell HTML 不含 faro 脚本，`__FEATURES__.rum=false` / `__FARO_ENABLED__=false`；`POST /faro/collect` → 204 + `X-Grape-Faro: disabled` + `Retry-After`（缓存旧页面的客户端同样不会打出 5xx） |
+| 启用 | `GRAPE_FARO_UPSTREAM=http://127.0.0.1:12347/collect`（Alloy faro.receiver 地址），重启页面进程 | 脚本回注、上报生效；上游 5xx / 不可达 → 204 + `X-Grape-Faro: degraded` + `X-Grape-Faro-Reason: upstream_unavailable` + `Retry-After` |
+
+可选：`GRAPE_FARO_MAX_BODY`（单次上报体上限，默认 262144）、
+`GRAPE_FARO_STRICT_ORIGIN`（同源校验，默认开；本地调试可置 0）。
+详见 `.env.example` 的同名段落。
+
+### beta 启用步骤
+
+1. 确认 Alloy 侧已有 `faro.receiver`（未配置时先补，端口与 `GRAPE_FARO_UPSTREAM` 对齐）。
+2. 在 beta 的 env 文件写入 `GRAPE_FARO_UPSTREAM`，重启页面进程（A 进程 / 单进程）。
+3. 验证启用：`curl -i -X POST https://<beta-host>/faro/collect -H 'content-type: application/json' -d '{"events":[]}'`
+   → `204`，无 `X-Grape-Faro` 或值为 `degraded`；浏览器 devtools 里 `/faro/collect` 有数据入站。
+4. 验证禁用：注释掉该变量并重启 → 同上请求回 `204` + `X-Grape-Faro: disabled`，
+   shell HTML 中 `grep -c 'faro-web-sdk.iife.js'` 为 0。
+
+### 降噪与观测
+
+- 未启用是配置状态而非事故：请求全程 204，网关 access log 不会出现 5xx，错误率与告警不受影响。
+- 启用后的失败仍可定位，日志按 reason 检索（`upstream_unavailable` 为 warning 级）：
+  ```logql
+  {job="grape"} |= "faro collect" |~ "reason=upstream_unavailable"
+  ```
+  `faro_disabled` 仅在未启用时以 debug 级输出，不纳入上面的失败检索。
+- 启用后上游持续 5xx 属真故障，但按 best-effort 降级为 204，不会污染业务 5xx 率——
+  排查请走上面的日志，而不是网关状态码分布。

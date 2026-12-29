@@ -61,7 +61,7 @@ def _issue_row():
 
 
 def _mk_event_completed():
-    from src.api.event_store import append_event
+    from src.domains.runtime.event_store import append_event
     return append_event(
         repo_key=_REPO, event_type="a2a_event", title="i6900-test",
         issue_id=f"#{_NUM}", source="a2a", agent_type="coding", actor="tester",

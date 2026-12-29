@@ -196,6 +196,7 @@ def test_list_credential_rows_columns_and_passthrough(monkeypatch):
                 "cred_type", "platform", "max_concurrent"):
         assert col in sql
     assert "FROM runtime_credentials" in sql
+    # 列序契约：mgmt._build_cred_map 按这些列解包，列数少了整页 500
     assert len(row) == len(rt._CRED_COLS)
 
 

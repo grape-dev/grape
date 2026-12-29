@@ -35,7 +35,8 @@ TERMINAL_EVENT_REPLAY_REASON = "terminal_event_replay"
 REISSUE_EVENT_PAYLOAD_KEY = "_reissue"
 
 PIPELINE_SEGMENT_EVENT_TYPES = ("a2a_event",)
-NON_PIPELINE_EVENT_TYPES = ("admin_action", "assignee_changed")
+# 明确不参与「是否有新段」判定的审计/元数据事件（防 admin 操作永久抑制停滞）。
+NON_PIPELINE_EVENT_TYPES = ("admin_action", "assignee_changed", "review_point")
 
 TARGET_SOURCE_TEXT = "text"
 TARGET_SOURCE_LEGACY_TEXT = "legacy_text"

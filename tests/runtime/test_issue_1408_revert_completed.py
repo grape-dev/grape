@@ -254,6 +254,8 @@ class TestStateMachine:
 
     def test_pending_review_flows_intact(self):
         from src.domains.runtime.issues_center import _TASK_STATUS_FLOWS
+        from src.domains.runtime.issues_center import _TASK_STATUS_FLOWS
+        # Issue #6905：pending_review 可回落到 awaiting_input（澄清属用户决策）。
         assert set(_TASK_STATUS_FLOWS["pending_review"]) == {
             "processing", "awaiting_input", "completed", "cancelled"}
 
@@ -373,7 +375,7 @@ class TestAdminRevert:
 
     def test_repo_admin_can_revert_others_issue(self):
         issue_id = _mk_issue(14101, user_id=OWNER_ID)
-        with mock.patch("src.api.deps.check_repo_access") as _cra, \
+        with mock.patch("src.domains.runtime.routes.issues.check_repo_write_access") as _cra, \
                 mock.patch("src.domains.mgmt.auth.repo_roles.get_repo_admin_identity",
                            return_value={"username": "repo_admin_1408", "source": "permission"}):
             out = _call(issue_id, "pending_review", _OTHER)
@@ -390,7 +392,7 @@ class TestAdminRevert:
 
     def test_non_admin_other_user_403(self):
         issue_id = _mk_issue(14102)
-        with mock.patch("src.api.deps.check_repo_access"), \
+        with mock.patch("src.domains.runtime.routes.issues.check_repo_write_access"), \
                 mock.patch("src.domains.mgmt.auth.repo_roles.get_repo_admin_identity",
                            return_value=None):
             with pytest.raises(HTTPException) as ei:
@@ -404,7 +406,7 @@ class TestAdminRevert:
         _denied = HTTPException(
             status_code=403,
             detail={"code": 403, "message": "No permission to access this repository"})
-        with mock.patch("src.api.deps.check_repo_access", side_effect=_denied), \
+        with mock.patch("src.domains.runtime.routes.issues.check_repo_write_access", side_effect=_denied), \
                 mock.patch("src.domains.mgmt.auth.repo_roles.get_repo_admin_identity",
                            return_value={"username": "repo_admin_1408", "source": "owner"}) as _ident:
             with pytest.raises(HTTPException) as ei:

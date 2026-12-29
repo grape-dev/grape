@@ -11,6 +11,10 @@ User=grape
 WorkingDirectory=/opt/grape
 Environment=PYTHONUNBUFFERED=1
 Environment=GRAPE_PROCESS_ROLE=server
+Environment=TRUSTED_PROXY_IPS=127.0.0.0/8,::1
+Environment=TRUSTED_PROXY_MARK=
+# 前端分页默认档位以 src/api/frontend_flags.py 为唯一默认源；
+# 如需覆盖，在 /etc/grape/grape.env 中显式设置 GRAPE_FE_*_PAGE_SIZE*。
 Environment=GRAPE_PORT=38081
 EnvironmentFile=/etc/grape/grape.env
 # 跨库视图体检（只检查）：迁移发生在进程 import 期，启动前无法修复本次发布的漂移。
@@ -22,7 +26,7 @@ ExecStartPre=-/opt/grape/.venv/bin/python scripts/domain_view_freshness.py \
     --create-missing-tables scripts/view_create_missing_allowlist.txt \
     --narrowed-tables scripts/view_narrowed_allowlist.txt
 ExecStart=/opt/grape/.venv/bin/uvicorn src.api.grape_server:app \
-    --host 0.0.0.0 --port 38081 --workers 2
+    --host 0.0.0.0 --port 38081 --workers 2 --no-proxy-headers
 Restart=always
 RestartSec=5
 # Issue #3847：优雅退出——SIGTERM 先让 uvicorn 排空在途请求，45s 后仍未退出才强杀。

@@ -130,6 +130,7 @@ def test_cross_pipeline_skip_exposes_structured_error_body():
 
 
 def test_mgmt_pipeline_handoff_fallback_exposes_reachable_endpoint():
+    """Issue #6986：mgmt 不再回裸 405，代理失败时给出 event 可直达端点。"""
     from src.kernel.a2a_handoff_hint import build_mgmt_pipeline_handoff_unavailable
 
     body = build_mgmt_pipeline_handoff_unavailable(
@@ -161,14 +162,17 @@ def _call_pipeline(body):
 
 
 def test_pipeline_handoff_missing_target_node_defaults_to_vod():
+    """oracle: 原「缺 target_node → 400」断言依据架构守护 A14 裁决（2026-11-28
+    平台审查报告，MR !2523）重写为兼容口径：缺省 vod 不再 400。"""
     body = _body()
     body["payload"]["target_scene_id"] = "custom-abc"
+    # 缺 target_node 不再 400：入口放行并交给 a2a_endpoint（其恢复缺省 vod）。
     with patch("src.domains.runtime.routes.webhook._cross_pipeline_handoff",
                return_value={"ok": False, "reason": "scene_not_found"}), \
             patch("src.domains.runtime.routes.webhook._authorize_a2a",
                   return_value={"session_key": "s", "user_id": 0, "username": ""}):
         resp = _client().post("/api/pipeline/handoff", json=body)
-    assert resp.status_code != 400, resp.text
+    assert resp.status_code != 400, resp.text  # 入口放行，缺省由 a2a 侧处理
 
 
 def test_pipeline_handoff_missing_both_fields_lists_both():

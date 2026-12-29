@@ -1,4 +1,5 @@
 {
+  "_comment": "llm.timeout 应 ≤ 上游网关超时上限（部署网关实测约 60 秒；120 秒会超过上限并由网关先返回 504）。",
   "min_regeneration_interval": 60,
   "aggregate_interval_seconds": 86400,
   "governance_interval_seconds": 3600,
@@ -13,6 +14,8 @@
   "per_target_scan_limit": 50,
   "list_ready_limit": 50,
   "webhook_max_attempts": 5,
+  "max_generation_attempts": 5,
+  "overview_target_chars": 2000,
   "webhook_retention_seconds": 604800,
   "asset_timeout_seconds": 20,
   "asset_max_images": 8,

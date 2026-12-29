@@ -2,6 +2,9 @@ from datetime import datetime, timedelta, timezone
 
 _CST = timezone(timedelta(hours=8), "CST")
 
+# epoch 秒/毫秒分界：>= 1e11 视为毫秒时间戳（约 1973-03 之后的毫秒值；秒级远低于此界限）。
+_EPOCH_MILLISECOND_THRESHOLD = 10**11
+
 
 def _db_backend() -> str:
     try:
@@ -13,6 +16,12 @@ def _db_backend() -> str:
 
 def _parse_to_utc(raw) -> datetime:
     s = str(raw).strip()
+    if s.isdigit() or (s.startswith("-") and s[1:].isdigit()):
+        n = int(s)
+        if n <= 0:
+            raise ValueError(f"non-positive epoch: {s}")
+        ts = n / 1000.0 if n >= _EPOCH_MILLISECOND_THRESHOLD else float(n)
+        return datetime.fromtimestamp(ts, timezone.utc)
     if s.endswith("Z"):
         dt = datetime.fromisoformat(s[:-1] + "+00:00")
     elif len(s) > 10 and ("+" in s[10:] or "-" in s[10:]):

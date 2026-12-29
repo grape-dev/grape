@@ -8,6 +8,46 @@ from src.kernel.issue_ident import native_issue_number
 from src.kernel.db import t_runtime
 from src.domains.contracts.runtime_service import RuntimeService
 
+_RUNTIME_TRANSFER_TABLES = ("agent_tasks", "chat_agent_session", "chat_conversations", "issue")
+
+# MySQL 协议/驱动唯一的冲突错误码：1062/1022/1169/1557/1586。
+_MYSQL_UNIQUE_VIOLATION_CODES = (1062, 1022, 1169, 1557, 1586)
+
+_RUNTIME_CONFLICT_RULES = {
+    "chat_conversations": (
+        (("repo_key", "issue_number", "conv_type"),
+         "issue_number > 0 AND repo_key != '' AND conv_type = 'task'"),
+        (("repo_key", "issue_number", "conv_type"), ""),
+    ),
+    "issue": (
+        (("repo_key", "issue_number"), ""),
+        (("repo_key", "parent_issue_number", "release_candidate_sha", "release_target_env"),
+         "release_target_env != ''"),
+    ),
+}
+
+
+def _is_unique_violation(exc: BaseException) -> bool:
+    args = getattr(exc, "args", ()) or ()
+    code = args[0] if args and isinstance(args[0], int) else 0
+    if code in _MYSQL_UNIQUE_VIOLATION_CODES:
+        return True
+    text = str(exc).lower()
+    return ("unique constraint failed" in text
+            or "duplicate entry" in text
+            or "duplicate key" in text)
+
+
+def _apply_runtime_conflict_rule(cursor, table_name: str, rule, from_user_id, to_user_id) -> None:
+    keys, where = rule
+    cols = ", ".join(keys)
+    cond = f" AND {where}" if where else ""
+    sub = f"SELECT {cols} FROM (SELECT {cols} FROM {table_name} WHERE user_id=?{cond}) t"
+    cursor.execute(
+        f"DELETE FROM {table_name} WHERE user_id=?{cond} AND ({cols}) IN ({sub})",
+        (from_user_id, to_user_id),
+    )
+
 
 def derive_install_reason_code(reason: Any) -> str:
     text = str(reason or "").strip().lower()
@@ -437,10 +477,21 @@ class RuntimeServiceLocal(RuntimeService):
 
     def transfer_user_business_data(self, from_user_id, to_user_id) -> dict:
         done: dict[str, int] = {}
-        with self._lock:
-            c = self._db.cursor()
-            for table in ("agent_tasks", "chat_agent_session", "chat_conversations", "issue"):
-                c.execute(f"UPDATE {self._t(table)} SET user_id=? WHERE user_id=?",
-                          (to_user_id, from_user_id))
-                done[table] = int(c.rowcount or 0)
+        with db_registry.transaction_for("runtime") as c:
+            for table in _RUNTIME_TRANSFER_TABLES:
+                table_name = self._t(table)
+                sql = f"UPDATE {table_name} SET user_id=? WHERE user_id=?"
+                rules = _RUNTIME_CONFLICT_RULES.get(table, ())
+                rule_index = 0
+                while True:
+                    try:
+                        cur = c.execute(sql, (to_user_id, from_user_id))
+                        done[table] = int(getattr(cur, "rowcount", 0) or 0)
+                        break
+                    except Exception as e:
+                        if not _is_unique_violation(e) or rule_index >= len(rules):
+                            raise
+                        _apply_runtime_conflict_rule(
+                            c, table_name, rules[rule_index], from_user_id, to_user_id)
+                        rule_index += 1
         return done

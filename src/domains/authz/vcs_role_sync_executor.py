@@ -7,7 +7,7 @@ import threading
 
 from src.domains.authz.vcs_role_sync_common import _env_float
 
-# <undecided: pending-values> 并发 worker 默认值缺五源来源，登记见 docs/issue-8031/pending-values.md
+# 待定（pending-values）：并发 worker 默认值缺权威来源，登记见 docs/issue-8031/pending-values.md
 _ASYNC_WORKERS_DEFAULT = 4
 
 

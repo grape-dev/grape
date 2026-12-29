@@ -118,6 +118,7 @@
                 <th v-if="selectedProvider.scope !== 'global'" class="sbx-td">Disk MB</th>
                 <th class="sbx-td">{{ t('sbx.status_enabled') }}</th>
                 <th v-if="selectedProvider.scope !== 'global'" class="sbx-td">Last Check</th>
+                <th v-if="selectedProvider.scope !== 'global'" class="sbx-td">{{ t('sbx.probe_status') }}</th>
                 <th v-if="selectedProvider.scope !== 'global'" class="sbx-td">{{ t('sbx.actions') }}</th>
               </tr>
             </thead>
@@ -141,17 +142,28 @@
                   >{{ parseEngines(tpl) }}</span
                 >
                   <span v-else style="color: var(--t3); font-size: 10px">—</span>
+                  <span
+                    v-if="tpl.effective_status === 'published' && tpl.engine_count === 0"
+                    style="margin-left: 4px; color: var(--sbx-bad-fg); font-size: 10px"
+                    >{{ t('sbx.no_engine_bound') }}</span
+                  >
                 </td>
                 <td v-if="selectedProvider.scope !== 'global'" style="padding: 8px; font-size: 10px; max-width: 100px; overflow: hidden; text-overflow: ellipsis" :title="tpl.preinstalled">{{ truncate(tpl.preinstalled, 15) }}</td>
                 <td v-if="selectedProvider.scope !== 'global'" class="sbx-td">{{ tpl.disk_size_mb || 0 }}</td>
                 <td class="sbx-td"><span :style="{ color: tpl.enabled ? 'var(--sbx-ok-strong)' : 'var(--sbx-bad-fg)' }">{{ tpl.enabled ? '✅' : '❌' }}</span></td>
                 <td v-if="selectedProvider.scope !== 'global'" style="padding: 8px; font-size: 10px; color: var(--t3)">{{ tpl.last_check_status || '—' }}</td>
+                <td v-if="selectedProvider.scope !== 'global'" style="padding: 8px; font-size: 10px" :title="tpl.probe_error || ''">
+                  {{ probeStateLabel(tpl.probe_status) }}
+                  <span style="color: var(--t3)">· {{ effectiveStateLabel(tpl.effective_status) }}</span>
+                  <span v-if="tpl.available_for_task" style="color: var(--sbx-ok-strong)">✓</span>
+                </td>
                 <td v-if="selectedProvider.scope !== 'global'" style="padding: 8px; display: flex; gap: 3px; flex-wrap: wrap">
                   <template v-if="selectedProvider.scope !== 'global'">
                     <button class="bt bt-o bt-xs" :title="t('sbx.tpl_edit_tip')" @click="openEditTemplate(tpl)">✏ {{ t('sbx.edit') }}</button>
                     <button class="bt bt-o bt-xs" :title="tpl.enabled ? (t('sbx.tpl_disable_tip')) : (t('sbx.tpl_enable_tip'))" @click="toggleTemplate(tpl)">{{ tpl.enabled ? '⏸ ' + (t('sbx.disable')) : '▶ ' + (t('sbx.enable')) }}</button>
                   </template>
                   <button class="bt bt-o bt-xs" :title="t('sbx.tpl_check_tip')" :disabled="checkingTemplateId === tpl.id" @click="checkTemplate(tpl)">{{ checkingTemplateId === tpl.id ? (t('sbx.checking')) : '🏥 ' + (t('sbx.check')) }}</button>
+                  <button v-if="selectedProvider.scope !== 'global'" class="bt bt-o bt-xs" :title="t('sbx.probe_tip')" :disabled="probingTemplateId === tpl.id" @click="probeTemplate(tpl)">{{ probingTemplateId === tpl.id ? (t('sbx.probing')) : '🔬 ' + t('sbx.probe') }}</button>
                   <button v-if="selectedProvider.scope !== 'global'" class="bt bt-o bt-xs" style="color: var(--r) !important" :title="t('sbx.tpl_delete_tip')" @click="deleteTemplate(tpl)">🗑 {{ t('sbx.delete') }}</button>
                 </td>
               </tr>
@@ -360,6 +372,7 @@ export default {
       providerTotal: 0,
       selectedProvider: null,
       templates: [],
+      probingTemplateId: 0,
       templateLoading: false,
       showProviderDialog: false,
       editingProvider: null,
@@ -895,6 +908,17 @@ export default {
       }
       this.checkingTemplateId = 0
     },
+    async probeTemplate(t) {
+      if (this.probingTemplateId) return
+      this.probingTemplateId = t.id
+      try {
+        await G.API.post('/settings/sandbox-templates/' + t.id + '/probe')
+        await this.loadTemplates(this.selectedProvider.id)
+      } catch (e) {
+        this._handleError(e)
+      }
+      this.probingTemplateId = 0
+    },
     // ===== 工具 =====
     _handleError(e) {
       let msg = e.message || 'error'
@@ -934,6 +958,14 @@ export default {
       const val = extra[field.name]
       if (field.type === 'bool') return val ? '✅' : '❌'
       return val || '—'
+    },
+    probeStateLabel(s) {
+      const k = String(s || 'pending').toLowerCase()
+      return this.t(['pending', 'queued', 'running', 'ok', 'failed'].includes(k) ? 'sbx.probe_state.' + k : 'sbx.probe_state.unknown')
+    },
+    effectiveStateLabel(s) {
+      const k = String(s || 'draft').toLowerCase()
+      return this.t(['published', 'draft', 'disabled'].includes(k) ? 'sbx.effective_state.' + k : 'sbx.effective_state.unknown')
     },
     parseEngines(t) {
       // 空数组不能返回空串——模板行会渲染出一颗「有底无边距无字」的空药丸（2026-11-18 实测），

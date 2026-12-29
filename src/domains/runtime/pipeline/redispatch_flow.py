@@ -544,6 +544,13 @@ def _first_claimable_engine(cursor, rows):
     from src.domains.runtime.engine.claim_gate import engine_claim_block, runtime_probe_states
     from src.kernel.config import log
     _rows = list(rows or [])
+    _capacity_snapshot = {}
+    try:
+        from src.domains.runtime.public import (
+            capacity_device_key, device_capacity_snapshot, log_device_capacity_skip)
+        _capacity_snapshot = device_capacity_snapshot(cursor=cursor) or {}
+    except Exception as e:
+        log.debug(f"[redispatch] device capacity snapshot skipped: {e}")
     _ids = []
     for row in _rows:
         try:
@@ -563,6 +570,19 @@ def _first_claimable_engine(cursor, rows):
         except (TypeError, ValueError):
             log.debug(f"[redispatch] skip non-numeric engine candidate id {row[0]!r}")
             continue
+        if _capacity_snapshot:
+            try:
+                _drow = cursor.execute(
+                    "SELECT COALESCE(rc.device_name, ''), COALESCE(ar.credential_id, 0) "
+                    "FROM agent_runtimes ar LEFT JOIN runtime_credentials rc "
+                    "ON rc.id=ar.credential_id WHERE ar.id=?", (_rid,)).fetchone()
+                _dkey = capacity_device_key(_drow[0], _drow[1]) if _drow else ""
+                _dinfo = _capacity_snapshot.get(_dkey)
+                if _dinfo is not None and not _dinfo.get("capacity_ok", True):
+                    log_device_capacity_skip(_dkey, _dinfo, "redispatch")
+                    continue
+            except Exception as e:
+                log.debug(f"[redispatch] device capacity check failed for {_rid}: {e}")
         try:
             block = engine_claim_block(
                 cursor, _rid, include_worker=False, state=_states.get(_rid),
@@ -642,7 +662,7 @@ def _redispatch_running_plugin_switch(state):
                         "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
                         "WHERE ar.status='online' AND ar.healthy=1 AND ar.credential_id > 0"
                         + _scope_extra +
-                        " ORDER BY ar.busy_slots ASC LIMIT 12",
+                        " ORDER BY ar.busy_slots ASC",
                         (_ptag, *_scope_params)
                     )
                     _new_rid_row = _first_claimable_engine(c2, c2.fetchall() or [])
@@ -654,7 +674,7 @@ def _redispatch_running_plugin_switch(state):
                             "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
                             "WHERE ar.status='online' AND ar.healthy=1"
                             + _scope_extra +
-                            " ORDER BY ar.busy_slots ASC LIMIT 12",
+                            " ORDER BY ar.busy_slots ASC",
                             (_ptag, *_scope_params)
                         )
                         _new_rid_row = _first_claimable_engine(c2, c2.fetchall() or [])
@@ -799,7 +819,7 @@ def _redispatch_queued_task_reuse_rebind(state):
                     "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
                     "WHERE ar.status='online' AND ar.healthy=1 AND ar.credential_id > 0"
                     + _q_scope_extra +
-                    " ORDER BY ar.busy_slots ASC LIMIT 12",
+                    " ORDER BY ar.busy_slots ASC",
                     (state.old.get("pool_tag"), *_q_scope_params)
                 )
                 _q_row = _first_claimable_engine(cq, cq.fetchall() or [])
@@ -811,7 +831,7 @@ def _redispatch_queued_task_reuse_rebind(state):
                         "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
                         "WHERE ar.status='online' AND ar.healthy=1"
                         + _q_scope_extra +
-                        " ORDER BY ar.busy_slots ASC LIMIT 12",
+                        " ORDER BY ar.busy_slots ASC",
                         (state.old.get("pool_tag"), *_q_scope_params)
                     )
                     _q_row = _first_claimable_engine(cq, cq.fetchall() or [])
@@ -1067,7 +1087,7 @@ def _redispatch_reuse_task_plugin_select(state):
                     "LEFT JOIN runtime_credentials rc ON rc.id = ar.credential_id "
                     "WHERE ar.status='online' AND ar.healthy=1"
                     + _cid_guard2 + _scope_extra2 +
-                    " ORDER BY ar.busy_slots ASC LIMIT 1",
+                    " ORDER BY ar.busy_slots ASC",
                     (state.old.get("pool_tag"), *_scope_params2)
                 )
                 _tagged_rid = state.c3.fetchone()

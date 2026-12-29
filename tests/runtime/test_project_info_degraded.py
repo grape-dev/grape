@@ -56,15 +56,15 @@ class TestUnindexedDetection:
         assert meta.get("degraded") is False
         assert meta.get("note") == ""
 
-    def test_single_empty_section_not_degraded(self, _tmp_workspace, monkeypatch):
+    def test_single_empty_section_marks_degraded(self, _tmp_workspace, monkeypatch):
         def _explore(work, q, max_files=10):
             return "" if q == ARCH_QUERY else "real content"
 
         _patch_codegraph(monkeypatch, _explore, lambda work: "file-tree")
         from src.domains.runtime.project_info.builder import build_project_info
         r = build_project_info("gitcode:org/test")
-        assert r["degraded"] is False
-        assert r["reason"] == "codegraph"
+        assert r["degraded"] is True
+        assert r["reason"] == "codegraph index missing"
 
     def test_empty_files_marks_degraded(self, _tmp_workspace, monkeypatch):
         _patch_codegraph(monkeypatch, lambda work, q, max_files=10: "real content", lambda work: "")
@@ -73,11 +73,33 @@ class TestUnindexedDetection:
         assert r["degraded"] is True
         assert r["reason"] == "codegraph index missing"
 
-    def test_helper_empty_list_and_mixed_case_marker(self):
+    def test_helper_empty_list_and_placeholder_markers(self):
         from src.domains.runtime.project_info.builder import _codegraph_unindexed
         assert _codegraph_unindexed([]) is False
         assert _codegraph_unindexed(["NO FILES Indexed，无法分析"]) is True
         assert _codegraph_unindexed(["Run CodeGraph Index first"]) is True
+        assert _codegraph_unindexed(["CodeGraph isn't available here"]) is True
+        assert _codegraph_unindexed(["No .codegraph/ index exists"]) is True
+        assert _codegraph_unindexed(["CodeGraph is not initialized"]) is True
+        assert _codegraph_unindexed(["src/\n  api/\n  runtime/", "", "modules", "chains"]) is True
+        assert _codegraph_unindexed(["real content", "real content"]) is False
+
+    def test_codegraph_unavailable_here_marks_degraded(self, _tmp_workspace, monkeypatch):
+        _patch_codegraph(monkeypatch, lambda work, q, max_files=10: "CodeGraph isn't available here",
+                         lambda work: "src/\n  api/\n")
+        from src.domains.runtime.project_info.builder import build_project_info
+        r = build_project_info("gitcode:org/test")
+        assert r == {"ok": True, "degraded": True, "reason": "codegraph index missing"}
+        meta = json.load(open(os.path.join(_pi_dir(), ".metadata.json"), encoding="utf-8"))
+        assert meta["degraded"] is True
+        assert "建议安装" in meta["note"]
+
+    def test_no_codegraph_index_marker_marks_degraded(self, _tmp_workspace, monkeypatch):
+        _patch_codegraph(monkeypatch, lambda work, q, max_files=10: "No .codegraph index exists; run init",
+                         lambda work: "src/\n  api/\n")
+        from src.domains.runtime.project_info.builder import build_project_info
+        r = build_project_info("gitcode:org/test")
+        assert r == {"ok": True, "degraded": True, "reason": "codegraph index missing"}
 
 
 class TestStructuredDegradedContract:

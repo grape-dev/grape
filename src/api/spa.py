@@ -11,6 +11,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import ClientDisconnect
 
 from src.api.frontend_flags import apply_feature_flags, apply_faro_toggle, faro_enabled
+from src.api.frontend_rum import app_version, apply_rum_env
 
 
 def _grape_version_script() -> str:
@@ -23,6 +24,8 @@ log = logging.getLogger(__name__)
 
 _FARO_UPSTREAM = os.environ.get("GRAPE_FARO_UPSTREAM", "").strip()
 _FARO_MAX_BODY = int(os.environ.get("GRAPE_FARO_MAX_BODY", str(256 * 1024)))
+_FARO_RETRY_AFTER_DISABLED = "3600"
+_FARO_RETRY_AFTER_DEGRADED = "60"
 
 
 
@@ -225,7 +228,7 @@ document.documentElement.classList.remove('i18n-loading');})();
 })();
 </script>'''
 
-    def _inject_email_configured(html: str) -> str:
+    def _inject_email_configured(html: str, request_host: str = "") -> str:
         from src.domains.mgmt.auth.providers import get_provider, list_providers
         from src.domains.mgmt.user.db import get_meta_value
         configured = _is_email_configured()
@@ -261,12 +264,13 @@ document.documentElement.classList.remove('i18n-loading');})();
         html = html.replace('</head>', _EARLY_EXCHANGE_SCRIPT + '</head>', 1)
         html = apply_feature_flags(html)
         html = apply_faro_toggle(html)
+        html = apply_rum_env(html, request_host)
         return html
 
-    def _serve_auth_page(filename: str) -> HTMLResponse:
+    def _serve_auth_page(filename: str, request_host: str = "") -> HTMLResponse:
         with open(os.path.join(STATIC_DIR, filename), 'r', encoding='utf-8') as f:
             html = f.read()
-        html = _inject_email_configured(html)
+        html = _inject_email_configured(html, request_host)
         return HTMLResponse(html, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
 
     _LANDING_DIR = os.environ.get("GRAPE_LANDING_DIR", "")
@@ -294,10 +298,10 @@ document.documentElement.classList.remove('i18n-loading');})();
             full = os.path.join(full, "index.html")
         return full if os.path.isfile(full) else None
 
-    def _spa_response():
+    def _spa_response(request_host: str = ""):
         with open(os.path.join(STATIC_DIR, "index.html"), 'r', encoding='utf-8') as f:
             html = f.read()
-        html = _inject_email_configured(html)
+        html = _inject_email_configured(html, request_host)
         return HTMLResponse(html, headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache", "Expires": "0"})
 
     @_spa_post(app, "/faro/collect")
@@ -340,33 +344,41 @@ document.documentElement.classList.remove('i18n-loading');})();
                 log.warning(
                     "faro collect upstream unavailable: status=%s reason=upstream_unavailable",
                     upstream.status_code)
-                return Response(status_code=204)
+                return Response(status_code=204, headers={
+                    "X-Grape-Faro": "degraded",
+                    "X-Grape-Faro-Reason": "upstream_unavailable",
+                    "Retry-After": _FARO_RETRY_AFTER_DEGRADED,
+                })
             return Response(content=upstream.content, status_code=upstream.status_code,
                             media_type="application/json")
         except Exception as e:
             log.warning(
                 f"faro collect proxy error: {type(e).__name__}: {e} reason=upstream_unavailable")
-            return Response(status_code=204)
+            return Response(status_code=204, headers={
+                "X-Grape-Faro": "degraded",
+                "X-Grape-Faro-Reason": "upstream_unavailable",
+                "Retry-After": _FARO_RETRY_AFTER_DEGRADED,
+            })
 
     @_spa_get(app, "/")
-    async def serve_spa():
+    async def serve_spa(request: Request):
         _lf = _landing_file("index.html")
         if _lf:
             from fastapi.responses import FileResponse as _LFR
             return _LFR(_lf)
-        return _spa_response()
+        return _spa_response(request.url.hostname or "")
 
     @_spa_get(app, "/register")
-    async def serve_register():
-        return _serve_auth_page("register.html")
+    async def serve_register(request: Request):
+        return _serve_auth_page("register.html", request.url.hostname or "")
 
     @_spa_get(app, "/forgot")
-    async def serve_forgot():
-        return _serve_auth_page("forgot.html")
+    async def serve_forgot(request: Request):
+        return _serve_auth_page("forgot.html", request.url.hostname or "")
 
     @_spa_get(app, "/en")
     @_spa_get(app, "/en/{path:path}")
-    async def serve_spa_en(path: str = ""):
+    async def serve_spa_en(request: Request, path: str = ""):
         from fastapi import HTTPException
         if path.startswith("api/") or path.startswith("static/"):
             raise HTTPException(status_code=404)
@@ -375,15 +387,15 @@ document.documentElement.classList.remove('i18n-loading');})();
             from fastapi.responses import FileResponse as _LFR
             return _LFR(_lf)
         if path == "register":
-            return _serve_auth_page("register.html")
+            return _serve_auth_page("register.html", request.url.hostname or "")
         if path == "forgot":
-            return _serve_auth_page("forgot.html")
+            return _serve_auth_page("forgot.html", request.url.hostname or "")
         if path == "admin" or path.startswith("admin/"):
             _admin_html = os.path.join(STATIC_DIR, "admin.html")
             if os.path.isfile(_admin_html):
                 return FileResponse(_admin_html,
                                     headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
-        return _spa_response()
+        return _spa_response(request.url.hostname or "")
 
     @_spa_get(app, "/admin", include_in_schema=False)
     @_spa_get(app, "/admin/{path:path}", include_in_schema=False)
@@ -419,7 +431,7 @@ document.documentElement.classList.remove('i18n-loading');})();
         return resp
 
     @_spa_get(app, "/{path:path}")
-    async def spa_catch_all(path: str):
+    async def spa_catch_all(request: Request, path: str):
         if path.startswith("api/") or path.startswith("static/"):
             raise HTTPException(status_code=404)
-        return _spa_response()
+        return _spa_response(request.url.hostname or "")

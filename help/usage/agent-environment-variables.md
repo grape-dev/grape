@@ -127,6 +127,11 @@ printf '%s' "$BODY" > "$TMP/body.md"
 - 平台只下发路径，worker/direct **在建树与 cwd rebind 之后**创建并做可写探针；目录名由 task_id 派生。
 - **`/tmp` 不是持久目录**：沙箱把 `/tmp` 挂成私有 tmpfs，容器/沙箱重置即清空。`TASK_TMPDIR`
   的存在与可写不能证明跨 bash 块持久（Issue #6285）。
+- **长时命令日志落 `$GRAPE_TASK_LOG_DIR`**（Issue #7580）：全量门禁等长时命令的后台日志
+  写会话工作区 `<workspace>/.tmp/<task-key>/logs`，不用 `/tmp`；该目录随任务生命周期持久，
+  每次 bash 调用读到同一路径，任务结束（含失败/取消）随工作区暂存目录统一回收，不残留。
+  sweeper 对仍在写入（`ttl` 内有子项更新）的任务 /tmp 不做执行期回收，待任务结束后按 TTL
+  统一清理（`SWEEPER_TASK_TMPDIR_TTL_SECONDS`，`SWEEPER_TMP_TTL_SECONDS`）。
 - 持久性探针：声明的 `/tmp` 路径首次准备时写入标记，**期望令牌持久化到工作区**
   `<workspace>/.tmp/<task-key>/.grape-session-persist-expect`；下次准备（含跨进程重启/单次
   prepare）比对标记，标记丢失（两次 bash 块之间被清空）判为非持久。`GRAPE_AGENT_SANDBOX`

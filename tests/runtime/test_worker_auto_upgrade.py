@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import os
+import re
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -583,3 +584,70 @@ log() {{ :; }}
         assert unit_lines == ["GRAPE_WORKER_SERVICE_UNIT_NAME=runtime-agent-custom"], lines
         assert "CUSTOM_KEEP=1" in lines, lines
         assert "GRAPE_WORKER_SERVICE_UNIT_NAME=runtime-agent-stale" not in lines, lines
+
+
+class TestUpgradeInstallTimeout:
+    def test_default_without_env(self, monkeypatch):
+        monkeypatch.delenv(ra._UPGRADE_INSTALL_TIMEOUT_ENV, raising=False)
+        assert ra._upgrade_install_timeout() == 600.0
+
+    def test_env_override(self, monkeypatch):
+        monkeypatch.setenv(ra._UPGRADE_INSTALL_TIMEOUT_ENV, "1800")
+        assert ra._upgrade_install_timeout() == 1800.0
+
+    @pytest.mark.parametrize("raw", ["abc", "0", "-5", "59", "7201", ""])
+    def test_invalid_or_out_of_range_falls_back(self, monkeypatch, raw):
+        monkeypatch.setenv(ra._UPGRADE_INSTALL_TIMEOUT_ENV, raw)
+        assert ra._upgrade_install_timeout() == 600.0
+
+    def test_install_subprocess_receives_env_timeout(self, monkeypatch):
+        seen = []
+
+        async def _to_thread(fn, *a, **k):
+            seen.append(k.get("timeout"))
+            return MagicMock(returncode=0, stderr="")
+
+        monkeypatch.setenv(ra._UPGRADE_INSTALL_TIMEOUT_ENV, "1800")
+
+        async def _run():
+            with patch("asyncio.to_thread", new=_to_thread), \
+                 patch("tempfile.mkstemp", return_value=(999, "/tmp/fake_upgrade_test.sh")), \
+                 patch("os.close"), patch("os.unlink"), \
+                 patch("os.path.exists", return_value=False), \
+                 patch("os.path.isfile", return_value=False):
+                return await ra._perform_upgrade("http://server", "rta_test")
+
+        assert asyncio.run(_run()) is True
+        assert 1800.0 in seen, f"install subprocess must use the env timeout, saw {seen}"
+        assert 600.0 not in seen, seen
+
+    def test_windows_installer_preserved_keys_keep_timeout_tuning_key(self):
+        """Execute the installer's preserved-keys filter against sample env lines.
+
+        The filter expression is read from install-worker.ps1 (PowerShell `-match`
+        regexes in the `$preservedKeys` loop) and replayed in Python, so removing
+        or weakening the condition makes this test red; comments containing the
+        key name can no longer satisfy it.
+        """
+        from pathlib import Path
+        ps1 = Path(__file__).resolve().parents[2] / "scripts" / "install-worker.ps1"
+        text = ps1.read_text(encoding="utf-8-sig")
+        start = text.find("$preservedKeys = @()")
+        assert start != -1, "install-worker.ps1 should build $preservedKeys"
+        append = text.find("$preservedKeys += $line", start)
+        assert append != -1, "$preservedKeys loop should collect matched lines"
+        block = text[start:append]
+        patterns = re.findall(r"-match\s+'([^']+)'", block)
+        assert patterns, "$preservedKeys filter should use -match patterns"
+        compiled = [re.compile(p, re.IGNORECASE) for p in patterns]
+
+        def preserved(line):
+            return any(p.search(line) for p in compiled)
+
+        assert preserved("RUNTIME_UPGRADE_INSTALL_TIMEOUT=1800")
+        assert preserved("RUNTIME_UPGRADE_INSTALL_TIMEOUT=60")
+        assert preserved("HERMES_CUSTOM_API_TOKEN=abc")
+        # managed / unrelated keys must still be rewritten by the installer
+        assert not preserved("RUNTIME_UPGRADE_BACKOFF_BASE=60")
+        assert not preserved("RUNTIME_UPGRADE_INSTALL_TIMEOUT_EXTRA=1")
+        assert not preserved("GRAPE_WORKER_CONFIG_DIR=/opt/worker")

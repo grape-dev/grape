@@ -101,6 +101,7 @@ function loadApp(dom, localStorage, sessionStore, clock) {
   var sandbox = {
     document: dom,
     fmtLocalTime: function (v) { return v ? String(v) : '-'; },
+    fmtTimestamp8: function (v) { return v ? String(v) : '-'; },
     window: win,
     localStorage,
     sessionStorage: sessionStore,

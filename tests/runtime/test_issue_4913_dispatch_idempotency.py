@@ -121,7 +121,7 @@ class TestClosedIssueGuard4913(A2AGuardTestBase):
 
     def test_closed_issue_rejected_without_task_and_audited(self, monkeypatch):
         client = self._setup()
-        import src.api.a2a_dispatch_idempotency as idem
+        import src.domains.runtime.a2a_dispatch_idempotency as idem
         monkeypatch.setattr(idem, "check_issue_closed",
                             lambda *a, **k: (True, "closed", "test"))
 

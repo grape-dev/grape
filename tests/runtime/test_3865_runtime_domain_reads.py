@@ -381,7 +381,7 @@ class TestA2AGateDegradeEndpoint:
         app.include_router(webhook_mod.router)
         monkeypatch.setenv("DEVOPS_EXECUTION_MODE", "queue_remote")
         monkeypatch.setattr(db_registry, "cursor_for", _selective_runtime_cursor(
-            ("event_type='a2a_event' AND status IN ('running','dispatched')",
+            ("event_type='a2a_event' AND status IN ('running','dispatched'",
              "AND status='cancelled' LIMIT 1")))
         try:
             import src.api.session_store as session_store
@@ -423,7 +423,7 @@ class TestA2AGateDegradeEndpoint:
         app.include_router(webhook_mod.router)
         monkeypatch.setenv("DEVOPS_EXECUTION_MODE", "queue_remote")
         monkeypatch.setattr(db_registry, "cursor_for", _selective_runtime_cursor(
-            ("event_type='a2a_event' AND status IN ('running','dispatched')",
+            ("event_type='a2a_event' AND status IN ('running','dispatched'",
              "AND status='cancelled' LIMIT 1")))
         import src.api.session_store as session_store
         monkeypatch.setattr(webhook_mod, "_authorize_a2a", lambda *a, **k: {

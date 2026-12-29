@@ -2,10 +2,13 @@ import contextlib
 import json
 import logging
 import os
+import re
 import shutil
 import socket
 import subprocess
 import sys
+import time
+from pathlib import Path
 from typing import Optional
 
 log = logging.getLogger("devops-bot")
@@ -24,6 +27,8 @@ _WORKSPACE_DELIVERY_AGENTS = ("coding", "sre")
 from src.domains.runtime.engine.skill_materialize import (
     CLI_REFERENCE_ROLES as _CLI_AGENTS,
 )
+from src.kernel.otel import feature_span
+from src.kernel.profiling import feature_profile
 
 _GIT_READONLY_DEGRADE_HINT = (
     "workspace git metadata is read-only and could not be relocated to a session-writable "
@@ -45,6 +50,154 @@ _WORKSPACE_MISSING_DEGRADE_HINT = (
 
 ENV_NATIVE_BINARY_TARGETS = "GRAPE_NATIVE_BINARY_TARGETS"
 ENV_NATIVE_ARCH_CHECK_HOME = "GRAPE_NATIVE_ARCH_CHECK_HOME"
+LOCK_STORE_READONLY_CODE = "lock_store_readonly"
+LOCK_STORE_PROBE_FAILED_CODE = "lock_store_probe_failed"
+LOCK_STORE_RECOVERY_HINT = (
+    "锁库恢复指引：确认运行用户对锁库路径及其父目录可写（chown/chmod u+rw）、"
+    "锁库所在文件系统非只读挂载，或通过 DEVOPS_DB_PATH 指向可写卷；依赖/装配异常或"
+    "仍不可写时重装/升级 worker 包并重新执行自检")
+
+
+def _lock_store_diagnostic(probe: dict) -> dict:
+    repair = str(probe.get("repair_action") or "")
+    cause = str(probe.get("readonly_reason") or "")
+    default_code = (LOCK_STORE_READONLY_CODE if probe.get("readonly")
+                    else LOCK_STORE_PROBE_FAILED_CODE)
+    return {
+        "code": probe.get("code") or default_code,
+        "lock_store_path": str(probe.get("lock_store_path") or ""),
+        "lock_store_backend": str(probe.get("backend") or ""),
+        "readonly_reason": cause,
+        "exception_type": str(probe.get("exception_type") or ""),
+        "repair_action": repair,
+        "fallback_path": str(probe.get("fallback_path") or ""),
+        "error": str(probe.get("error") or "")[:500],
+    }
+
+
+def format_lock_store_diagnostic(diag: dict) -> str:
+    text = (
+        f"{diag.get('code') or LOCK_STORE_READONLY_CODE}: "
+        f"lock_store_path={diag.get('lock_store_path') or '-'} "
+        f"backend={diag.get('lock_store_backend') or '-'} "
+        f"readonly_reason={diag.get('readonly_reason') or '-'} "
+        f"exception_type={diag.get('exception_type') or '-'} "
+        f"repair={diag.get('repair_action') or '-'}")
+    if diag.get("error"):
+        text += f" error={diag.get('error')}"
+    return text
+
+
+def _probe_failure_health(detail: str, exception_type: str = "") -> dict:
+    diag = {
+        "code": LOCK_STORE_PROBE_FAILED_CODE,
+        "lock_store_path": "",
+        "lock_store_backend": "",
+        "readonly_reason": "",
+        "exception_type": exception_type,
+        "repair_action": LOCK_STORE_RECOVERY_HINT,
+        "fallback_path": "",
+        "error": detail[:500],
+    }
+    return {"ok": False, "status": "unknown", "lock_store_path": "",
+            "backend": "", "diagnostic": diag,
+            "detail": format_lock_store_diagnostic(diag)}
+
+
+def probe_lock_store_health(probe_fn=None) -> dict:
+    if probe_fn is None:
+        from src.domains.runtime import lock_store as _ls
+        probe_fn = _ls.probe_writable
+    try:
+        probe = probe_fn()
+    except Exception as e:
+        log.warning(f"lock store health probe failed: "
+                    f"{e.__class__.__name__}: {e}")
+        return _probe_failure_health(f"{e.__class__.__name__}: {e}",
+                                     e.__class__.__name__)
+    if not isinstance(probe, dict):
+        return _probe_failure_health("invalid_probe_result")
+    if probe.get("readonly"):
+        diag = _lock_store_diagnostic(probe)
+        msg = format_lock_store_diagnostic(diag)
+        try:
+            log.error(f"Dependency lock store unreadable: {msg}")
+        except Exception:
+            pass
+        return {"ok": False, "status": "readonly",
+                "lock_store_path": diag["lock_store_path"],
+                "backend": diag["lock_store_backend"],
+                "diagnostic": diag, "detail": msg}
+    if probe.get("writable"):
+        return {"ok": True, "status": "writable",
+                "lock_store_path": str(probe.get("lock_store_path") or ""),
+                "backend": str(probe.get("backend") or ""),
+                "diagnostic": None, "detail": ""}
+    diag = _lock_store_diagnostic(probe)
+    if not diag.get("repair_action"):
+        diag["repair_action"] = LOCK_STORE_RECOVERY_HINT
+    msg = format_lock_store_diagnostic(diag)
+    try:
+        log.warning(f"lock store health probe did not report writable: {msg}")
+    except Exception:
+        pass
+    return {"ok": False, "status": "unknown",
+            "lock_store_path": diag["lock_store_path"],
+            "backend": diag["lock_store_backend"],
+            "diagnostic": diag, "detail": msg}
+
+
+def ensure_lock_store_health(log_sink=None, attempt_repair: bool = True,
+                             probe_fn=None) -> dict:
+    if attempt_repair:
+        try:
+            from src.domains.runtime import lock_store as _ls
+            repair = _ls.ensure_main_tables()
+        except Exception as e:
+            log.warning(f"lock store table initialization failed (skipped): "
+                        f"{e.__class__.__name__}: {e}")
+            repair = {}
+        if isinstance(repair, dict) and repair.get("readonly"):
+            diag = _lock_store_diagnostic(repair)
+            msg = ("lock-store readonly: " + format_lock_store_diagnostic(diag))
+            if log_sink is not None:
+                log_sink(msg)
+            else:
+                log.error(msg)
+            return {"ok": False, "status": "readonly",
+                    "lock_store_path": diag["lock_store_path"],
+                    "backend": diag["lock_store_backend"],
+                    "diagnostic": diag, "detail": format_lock_store_diagnostic(diag)}
+        if isinstance(repair, dict) and repair.get("ok") is False and repair.get("error"):
+            log.warning(f"lock store table initialization failed: "
+                        f"{repair.get('exception_type') or 'Error'}: {repair.get('error')}")
+    result = probe_lock_store_health(probe_fn=probe_fn)
+    if not result.get("ok"):
+        label = result.get("status") or "unknown"
+        msg = (f"lock-store {label}: "
+               + format_lock_store_diagnostic(result.get("diagnostic") or {}))
+        if log_sink is not None:
+            log_sink(msg)
+        else:
+            log.error(msg)
+    return result
+
+ANDROID_TOOLCHAIN_CHECKER = "scripts/check_gradle_android_env.py"
+ANDROID_GRADLE_BUILD_FILES = (
+    "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts")
+ANDROID_GRADLE_PLUGINS = (
+    "com.android.application", "com.android.library", "com.android.test",
+    "com.android.dynamic-feature")
+ANDROID_PROJECT_SCAN_DEPTH = 2
+ANDROID_PROJECT_SKIP_DIRS = ("build", "node_modules")
+ANDROID_BUILD_FILE_READ_LIMIT = 256 * 1024
+ANDROID_TOOLCHAIN_CHECK_TIMEOUT = 30.0
+ANDROID_VERSION_CATALOG = "gradle/libs.versions.toml"
+ANDROID_VERSION_CATALOG_ALIAS_REF = re.compile(
+    r"alias\s*\(\s*libs\s*\.\s*plugins\s*\.([A-Za-z0-9_.]+)\s*\)")
+_TOML_SECTION = re.compile(r"^\[([^\]]+)\]$")
+_TOML_PLUGIN_ID = re.compile(r"\bid\s*=\s*[\"']([^\"']+)[\"']")
+_TOML_QUOTED = re.compile(r"[\"']([^\"']+)[\"']")
 
 
 class LLMCredentialInjectionError(Exception):
@@ -209,6 +362,20 @@ def validate_task_dependencies(task: dict, engine_name: str = "") -> None:
                 f"(task={tid}, agent={agent_type}, binary='{_cli.get('binary') or '?'}'): "
                 f"{_cli.get('detail') or 'no --version output'}")
 
+    # Issue #7713：派发/执行前置上游仓库可达性预检。确定不可达（403 Project not found /
+    # 权限撤销）时 fail-fast 给出明确原因码；探测不确定或无凭据时 fail-open。
+    if agent_type in _GIT_AGENTS:
+        _up_rk = task.get("repo_key") or ""
+        if _up_rk:
+            try:
+                from src.domains.runtime.vcs.upstream_repo_runtime import precheck_dispatch_repo
+                _up_block = precheck_dispatch_repo(_up_rk, agent_type)
+                if _up_block:
+                    missing.append(_up_block.get("_error") or (
+                        f"[upstream_repo_unavailable] repo={_up_rk} 上游仓库不可达"))
+            except Exception as _upe:  # noqa: BLE001 - 预检自身故障不阻断任务
+                log.warning(f"upstream repo precheck skipped (task={tid}, repo={_up_rk}): {_upe}")
+
     if missing:
         log.error(f"Dependency check FAILED for task={tid} agent={agent_type}: {'; '.join(missing)}")
         raise DependencyError(missing)
@@ -271,7 +438,172 @@ def _native_arch_missing(task: dict, env: dict) -> list:
     return missing
 
 
-def validate_workspace_execution_env(task: dict, env: dict | None = None) -> None:
+def _android_checker_path() -> str:
+    """定位镜像/源码树里的预检脚本；找不到返回空串（调用方跳过，不据此判缺失）。"""
+    marker = Path(ANDROID_TOOLCHAIN_CHECKER)
+    candidates: list[Path] = []
+    app_root = str(os.environ.get("GRAPE_APP_ROOT") or "").strip()
+    if app_root:
+        candidates.append(Path(app_root) / marker)
+    candidates.extend(parent / marker for parent in Path(__file__).resolve().parents)
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return ""
+
+
+def _version_catalog_path(base: Path) -> Path | None:
+    """版本目录文件的落点：工作区根，或工作区所在仓库根的 ``gradle/libs.versions.toml``。
+
+    工作区可能是仓库里的模块目录（别名指向的目录在仓库根），因此按仓库根再找一次。
+    """
+    direct = base / ANDROID_VERSION_CATALOG
+    if direct.is_file():
+        return direct
+    for parent in base.parents:
+        if (parent / ".git").exists():
+            candidate = parent / ANDROID_VERSION_CATALOG
+            return candidate if candidate.is_file() else None
+    return None
+
+
+def _accessor_path(key: str) -> str:
+    """目录键 → Gradle 访问器路径：``-``/``_``/``.`` 在 ``libs.plugins.<path>`` 里都成点。"""
+    return re.sub(r"[-_.]+", ".", key.strip().strip("'\""))
+
+
+def _catalog_android_aliases(catalog: Path) -> set[str]:
+    """版本目录 ``[plugins]`` 里插件 id 属于 Android 的条目，按访问器路径返回。
+
+    条目有 ``key = "id"`` 与 ``key = { id = "…" }`` 两种写法，内联表允许跨行。
+    """
+    try:
+        with open(catalog, "r", encoding="utf-8", errors="replace") as fh:
+            lines = fh.read(ANDROID_BUILD_FILE_READ_LIMIT).splitlines()
+    except OSError:
+        return set()
+    aliases: set[str] = set()
+    section = ""
+    entry = ""
+    for raw in lines:
+        line = raw.strip()
+        if entry:
+            entry = f"{entry} {line}"
+        else:
+            if not line or line.startswith("#"):
+                continue
+            header = _TOML_SECTION.match(line)
+            if header:
+                section = header.group(1).strip()
+                continue
+            entry = line
+        if entry.count("{") > entry.count("}"):
+            continue
+        key, sep, value = entry.partition("=")
+        entry = ""
+        if section != "plugins" or not sep:
+            continue
+        ids = _TOML_PLUGIN_ID.findall(value) or _TOML_QUOTED.findall(value)[:1]
+        if any(plugin in plugin_id for plugin_id in ids for plugin in ANDROID_GRADLE_PLUGINS):
+            aliases.add(_accessor_path(key))
+    return aliases
+
+
+def is_android_gradle_project(cwd: str, depth: int = ANDROID_PROJECT_SCAN_DEPTH) -> bool:
+    """工作区是否是 Android 构建：Gradle 构建脚本里声明了 Android 插件。
+
+    插件既可能写成字面量 ``id "com.android.application"``，也可能经版本目录别名
+    ``alias(libs.plugins.android.application)`` 声明——后者的判据是目录里登记的 id。
+    只看插件声明，不看目录名与仓库名——判定对象是「这次构建需不需要 Android SDK」，
+    项目叫什么与它无关。
+    """
+    try:
+        base = Path(cwd)
+    except TypeError:
+        return False
+    if not base.is_dir():
+        return False
+    catalog = _version_catalog_path(base)
+    aliases = _catalog_android_aliases(catalog) if catalog else set()
+    level = [base]
+    remaining = max(depth, 1)
+    while level:
+        next_level: list[Path] = []
+        for cur in level:
+            for name in ANDROID_GRADLE_BUILD_FILES:
+                build_file = cur / name
+                if not build_file.is_file():
+                    continue
+                try:
+                    with open(build_file, "r", encoding="utf-8", errors="replace") as fh:
+                        text = fh.read(ANDROID_BUILD_FILE_READ_LIMIT)
+                except OSError:
+                    log.debug("suppressed exception")
+                    continue
+                if any(plugin in text for plugin in ANDROID_GRADLE_PLUGINS):
+                    return True
+                if aliases:
+                    for alias in ANDROID_VERSION_CATALOG_ALIAS_REF.findall(text):
+                        if _accessor_path(alias) in aliases:
+                            return True
+            if remaining:
+                try:
+                    for entry in cur.iterdir():
+                        if (entry.is_dir() and not entry.name.startswith(".")
+                                and entry.name not in ANDROID_PROJECT_SKIP_DIRS):
+                            next_level.append(entry)
+                except OSError:
+                    log.debug("suppressed exception")
+                    continue
+        level = next_level
+        remaining -= 1
+    return False
+
+
+def android_toolchain_missing(task: dict, env: dict | None = None, cwd: str = "",
+                              run=None) -> str:
+    """Android 构建任务缺工具链时返回一条诊断，否则返回空串。
+
+    诊断带上预检脚本给出的 component/expected/hint 与 ``code=env_missing``，让任务失败原因
+    与容器入口那条告警同源；其余工程（含普通 JVM Gradle）零副作用，不做任何判定。
+    """
+    env = env if isinstance(env, dict) else {}
+    cwd = cwd or str(task.get("cwd") or "")
+    if not cwd or not is_android_gradle_project(cwd):
+        return ""
+    checker = _android_checker_path()
+    if not checker:
+        log.warning(f"android toolchain preflight skipped: {ANDROID_TOOLCHAIN_CHECKER} "
+                    f"not found (task={task.get('id', '')})")
+        return ""
+    if run is None:
+        def run(argv, timeout):
+            return subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                                  check=False, env={**os.environ, **env})
+    try:
+        proc = run([sys.executable, checker, "--json"], ANDROID_TOOLCHAIN_CHECK_TIMEOUT)
+    except Exception as exc:
+        log.warning(f"android toolchain preflight failed to run (skipped, "
+                    f"task={task.get('id', '')}): {exc}")
+        return ""
+    if int(getattr(proc, "returncode", 1) or 0) == 0:
+        return ""
+    detail = {}
+    try:
+        detail = json.loads(getattr(proc, "stdout", "") or "{}")
+    except Exception:
+        detail = {}
+    component = str(detail.get("component") or "toolchain")
+    expected = str(detail.get("expected") or "")
+    hint = str(detail.get("hint") or (getattr(proc, "stdout", "") or "").strip()[:200])
+    return (
+        f"Android build toolchain unavailable (code=env_missing, component={component}, "
+        f"expected={expected}, exit={getattr(proc, 'returncode', '?')}, task={task.get('id', '')}, "
+        f"agent={task.get('agent_type', '')}): {hint}")
+
+
+def validate_workspace_execution_env(task: dict, env: dict | None = None,
+                                     cwd: str = "") -> None:
     env = env if isinstance(env, dict) else {}
     tid = task.get("id", "")
     agent_type = task.get("agent_type") or ""
@@ -311,6 +643,10 @@ def validate_workspace_execution_env(task: dict, env: dict | None = None) -> Non
     except Exception as _nae:
         log.warning(f"native arch preflight skipped (task={tid}): {_nae}")
 
+    _android_missing = android_toolchain_missing(task, env, cwd=cwd)
+    if _android_missing:
+        missing.append(_android_missing)
+
     if missing:
         log.error(f"Workspace preflight FAILED for task={tid} agent={agent_type}: "
                   f"{'; '.join(missing)}")
@@ -349,7 +685,9 @@ PRE_PUSH_EVIDENCE_TOKENS = {
 }
 PRE_PUSH_EVIDENCE_RC = (126, 127)
 PRE_PUSH_OUTPUT_TAIL_MAX = 2000
+# env_degrade 事实的子项标识（任务诊断槽按 error_code + sub_item 幂等覆盖）。
 PRE_PUSH_SUB_ITEM = "pre-push:local-hook"
+NPM_REGISTRY_SUB_ITEM = "npm:registry"
 ENV_DEGRADE_ERROR_CODE = "env_degrade"
 ENV_DEGRADE_WRITE_FAILED_MARKER = "env_degrade_write_failed"
 ENV_DEGRADE_KEEP = 5
@@ -502,7 +840,7 @@ def pre_push_degrade_corroborated(missing: list, local_rc, output_tail: str) -> 
         if int(local_rc) in PRE_PUSH_EVIDENCE_RC:
             return True
     except (TypeError, ValueError):
-        pass
+        log.debug("suppressed: %s", sys.exc_info()[1])
     tail = (output_tail or "").lower()
     if not tail:
         return False
@@ -589,10 +927,21 @@ def _redact_env_values(text: str, env: dict) -> str:
 
 def record_env_degrade(missing: list, repo_key: str = "", task_id: str = "",
                        hook_exit_code=None, hook_output_tail: str = "",
-                       env: dict | None = None) -> dict:
+                       env: dict | None = None,
+                       sub_item: str = PRE_PUSH_SUB_ITEM) -> dict:
+    """回写 env_degrade 降级事实（stderr 诊断行 + 任务诊断槽，best-effort）。
+
+    降级事实必须可回溯：日志行 ``env_degrade: reasons=... sub_item=...`` 进 stderr/日志
+    便于后台按 reason 枚举聚合；任务诊断槽写 ``error_code=env_degrade`` 的一条（同
+    error_code + sub_item 幂等覆盖），让任务上下文带着「这次推送是靠降级过的」跑下去。
+    记录里保留 ``hook_exit_code`` 与钩子输出尾部，事后可复核归因是否成立。两条通道都
+    失败时不影响主流程——推送已放行，观测不得反过来阻断交付；诊断槽写失败会升级为
+    固定 marker ``env_degrade_write_failed``（不再 debug 静默）。
+    """
     env = os.environ if env is None else env
     if not hasattr(env, "get"):
         env = {}
+    sub_item = str(sub_item or PRE_PUSH_SUB_ITEM)
     reasons = [str((m or {}).get("code") or "") for m in (missing or [])]
     reasons = [r for r in reasons if r]
     try:
@@ -603,7 +952,7 @@ def record_env_degrade(missing: list, repo_key: str = "", task_id: str = "",
     entry = {
         "error_code": ENV_DEGRADE_ERROR_CODE,
         "reasons": reasons,
-        "sub_item": PRE_PUSH_SUB_ITEM,
+        "sub_item": sub_item,
         "repo_key": repo_key or "",
         "hook_exit_code": hook_exit_code,
         "hook_output_tail": _redact_env_values(
@@ -620,7 +969,7 @@ def record_env_degrade(missing: list, repo_key: str = "", task_id: str = "",
     entry["persist_error"] = persist_error
     with contextlib.suppress(Exception):
         log.warning(f"{ENV_DEGRADE_ERROR_CODE}: reasons={','.join(reasons)} "
-                    f"sub_item={PRE_PUSH_SUB_ITEM} repo={repo_key or '-'} "
+                    f"sub_item={sub_item} repo={repo_key or '-'} "
                     f"task={task_id or '-'} hook_exit={hook_exit_code}")
     if persist_error:
         _emit_env_degrade_write_failed(task_id, persist_error)
@@ -660,7 +1009,9 @@ def _persist_env_degrade(task_id: str, entry: dict) -> str:
                     existing = [row[0]]
             existing = [e for e in existing
                         if not (isinstance(e, dict)
-                                and e.get("error_code") == ENV_DEGRADE_ERROR_CODE)]
+                                and e.get("error_code") == ENV_DEGRADE_ERROR_CODE
+                                and str(e.get("sub_item") or PRE_PUSH_SUB_ITEM) == str(
+                                    entry.get("sub_item") or PRE_PUSH_SUB_ITEM))]
             existing = (existing + [entry])[-ENV_DEGRADE_KEEP:]
             cur.execute("UPDATE agent_tasks SET errors=? WHERE id=?",
                         (json.dumps(existing, ensure_ascii=False), task_id))
@@ -668,3 +1019,304 @@ def _persist_env_degrade(task_id: str, entry: dict) -> str:
         return ""
     except Exception as e:
         return f"{type(e).__name__}: {e}"
+
+
+# ===================== Issue #7735: npm registry 探测与结果归类 =====================
+NPM_REGISTRY_PROBE_TIMEOUT_ENV = "GRAPE_NPM_REGISTRY_PROBE_TIMEOUT_S"
+# B2 five-source: 行业标准 — npm registry CDN p99 < 500ms; 3s = 6× safety margin,
+# consistent with npm fetch-timeout(30s) ÷ 10 for HEAD probe.
+# See docs/issue-7714/default-values-rationale.md for full registration.
+NPM_REGISTRY_PROBE_TIMEOUT_DEFAULT = 3.0
+NPM_REGISTRY_REASON_UNREACHABLE = "npm_registry_unreachable"
+NPM_ENV_DEGRADE_TASK_KEY = "_npm_env_degrade"
+NPM_ENV_DEGRADE_ENV = "GRAPE_NPM_ENV_DEGRADE"
+NPM_ENV_DEGRADE_REASON_ENV = "GRAPE_NPM_ENV_DEGRADE_REASON"
+NPM_ENV_DEGRADE_DETAIL_ENV = "GRAPE_NPM_ENV_DEGRADE_DETAIL"
+NPM_ENV_DEGRADE_REPAIR_ENV = "GRAPE_NPM_ENV_DEGRADE_REPAIR"
+NPM_BUILD_ENV_UNAVAILABLE = "env_unavailable"
+NPM_BUILD_CODE_FAILURE = "code_failure"
+_NPM_NETWORK_EVIDENCE_TOKENS = (
+    "econnrefused", "enotfound", "etimedout", "econnreset", "eai_again",
+    "getaddrinfo", "could not resolve host", "network request to",
+    "failed, reason: connect", "npm err! network", "socket hang up",
+)
+_NPM_CODE_EVIDENCE_TOKENS = (
+    "error ts", "ts2", "typeerror", "syntaxerror", "compilation failed",
+    "transform failed", "rollup failed", "esbuild", "failed to compile",
+)
+
+
+def _probe_npm_registry_http(url: str, timeout: float) -> tuple:
+    """HTTP HEAD 连通性探测；任何 HTTP 响应都只证明网络可达。"""
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(
+        str(url), method="HEAD", headers={"User-Agent": "grape-npm-preflight"})
+    _t0 = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            _status = getattr(resp, 'status', 200)
+            log.info(f"npm probe: url={url} status=HTTP {_status} elapsed={time.time()-_t0:.2f}s")
+            return True, f"HTTP {_status}"
+    except urllib.error.HTTPError as exc:
+        log.info(f"npm probe: url={url} status=HTTP {exc.code} elapsed={time.time()-_t0:.2f}s")
+        return True, f"HTTP {exc.code}"
+    except Exception as exc:  # noqa: BLE001 - 探测异常一律按不可达
+        log.warning(f"npm probe: url={url} failed={type(exc).__name__}: {exc} elapsed={time.time()-_t0:.2f}s")
+        return False, f"{type(exc).__name__}: {exc}"
+
+
+def _run_npm_probe(probe, url: str, timeout: float) -> tuple:
+    try:
+        result = probe(url, timeout)
+    except Exception as exc:  # noqa: BLE001 - 探针自身异常不得上抛
+        return False, f"{type(exc).__name__}: {exc}"
+    if isinstance(result, dict):
+        return bool(result.get("ok")), str(
+            result.get("detail") or result.get("reason") or "")
+    if isinstance(result, (tuple, list)) and len(result) >= 2:
+        return bool(result[0]), str(result[1])
+    return bool(result), ("" if result else "unreachable")
+
+
+def _npm_registry_repair_hint() -> str:
+    return (
+        "设置 GRAPE_NPM_REGISTRY=<可达 registry> 覆盖，或 "
+        "GRAPE_NPM_REGISTRY_MAP=<原 registry>=<代理地址> 映射，或 "
+        "GRAPE_NPM_REGISTRY_FALLBACK=<回退镜像> 回退（均不改动仓库 .npmrc）；"
+        "临时也可 export npm_config_registry=<可达 registry>")
+
+
+def probe_npm_registry_health(workdir: str, env: dict | None = None,
+                              probe=None, timeout: float | None = None,
+                              registry: str | None = None) -> dict:
+    """解析仓库 .npmrc（含子目录工程）registry 并按优先级探测可达性。
+
+    返回 ``{"applicable", "ok", "missing", "probed", "timeout_s"}``。探测异常一律
+    折成不可达，不向上抛；未配置任何 registry 的工程视为无需探测。
+    """
+    from src.domains.runtime.engine import workspace_cache_env as _wce
+
+    env = env if isinstance(env, dict) else {}
+    probe = probe or _probe_npm_registry_http
+    if timeout is None:
+        timeout = _float_env(
+            env, NPM_REGISTRY_PROBE_TIMEOUT_ENV, NPM_REGISTRY_PROBE_TIMEOUT_DEFAULT)
+    cfg = _wce.discover_npm_config(workdir) if workdir else {
+        "projects": [], "lockfiles": [], "registries": []}
+    entries = list(cfg.get("registries") or [])
+    if registry:
+        entries = [{"npmrc": "", "registry": registry}]
+    out = {
+        "applicable": bool(cfg.get("projects") or entries),
+        "ok": True,
+        "missing": [],
+        "probed": [],
+        "timeout_s": timeout,
+    }
+    cache = {}
+    for item in entries:
+        repo_registry = str((item or {}).get("registry") or "").strip()
+        if not repo_registry:
+            continue
+        effective, source = _wce.resolve_npm_registry(repo_registry, env)
+        if not effective:
+            continue
+        if effective not in cache:
+            # A13: trace + profile for npm registry probe
+            with feature_span("dependency_check.npm_registry_probe",
+                              {"registry": str(effective)[:60]}), \
+                 feature_profile({"feature": "dependency_check", "operation": "npm_registry_probe"}):
+                cache[effective] = _run_npm_probe(probe, effective, timeout)
+        ok, detail = cache[effective]
+        try:
+            from src.kernel.runtime_obs_metrics import record_npm_registry_probe
+            record_npm_registry_probe("ok" if ok else "unreachable")
+        except Exception:
+            pass
+        npmrc = str((item or {}).get("npmrc") or "")
+        probed = {
+            "npmrc": npmrc,
+            "registry": repo_registry,
+            "effective_registry": effective,
+            "source": source,
+            "ok": ok,
+            "detail": detail,
+            "timeout_s": timeout,
+        }
+        out["probed"].append(probed)
+        if not ok:
+            where = f"{npmrc}: " if npmrc else ""
+            out["missing"].append(_missing(
+                NPM_REGISTRY_REASON_UNREACHABLE, "npm registry",
+                f"{where}registry={effective}（原值={repo_registry}, "
+                f"来源={source or 'repo'}, 探测={detail}, timeout={timeout}s）",
+                _npm_registry_repair_hint()))
+    out["ok"] = not out["missing"]
+    return out
+
+
+def npm_registry_degrade_report(probe_result: dict,
+                                record: dict | None = None) -> str:
+    missing = list((probe_result or {}).get("missing") or [])
+    reasons = ",".join(
+        str((m or {}).get("code") or NPM_REGISTRY_REASON_UNREACHABLE)
+        for m in missing)
+    items = "；".join(
+        f"{(m or {}).get('item') or 'npm registry'}（{(m or {}).get('detail') or '?'}）"
+        for m in missing)
+    lines = [
+        ("[npm-env] npm registry 不可达：依赖拉取会失败（环境不可达，"
+         "不等同于代码构建失败）"),
+        f"  缺什么：{items}",
+        f"  怎么改：{_npm_registry_repair_hint()}",
+        f"  {ENV_DEGRADE_ERROR_CODE}：reasons={reasons} sub_item={NPM_REGISTRY_SUB_ITEM}",
+    ]
+    if (record or {}).get("persisted"):
+        lines.append("  记录：已写入任务诊断槽（error_code=env_degrade）")
+    elif (record or {}).get("persist_error"):
+        lines.append(
+            f"  记录：{ENV_DEGRADE_WRITE_FAILED_MARKER} "
+            f"reason={record.get('persist_error')}")
+    else:
+        lines.append("  记录：未写入任务诊断槽（任务日志已保留告警）")
+    return "\n".join(lines) + "\n"
+
+
+def _store_npm_degrade(task, env: dict, *, detail: str = "",
+                       repair: str = "", reasons: str = "") -> dict:
+    marker = {
+        NPM_ENV_DEGRADE_ENV: "true",
+        NPM_ENV_DEGRADE_REASON_ENV: NPM_REGISTRY_REASON_UNREACHABLE,
+        NPM_ENV_DEGRADE_DETAIL_ENV: (detail or "")[-400:],
+        NPM_ENV_DEGRADE_REPAIR_ENV: (repair or _npm_registry_repair_hint())[-400:],
+        "reasons": reasons or NPM_REGISTRY_REASON_UNREACHABLE,
+    }
+    if isinstance(env, dict):
+        env[NPM_ENV_DEGRADE_ENV] = "true"
+        env[NPM_ENV_DEGRADE_REASON_ENV] = marker[NPM_ENV_DEGRADE_REASON_ENV]
+        env[NPM_ENV_DEGRADE_DETAIL_ENV] = marker[NPM_ENV_DEGRADE_DETAIL_ENV]
+        env[NPM_ENV_DEGRADE_REPAIR_ENV] = marker[NPM_ENV_DEGRADE_REPAIR_ENV]
+    if isinstance(task, dict):
+        task[NPM_ENV_DEGRADE_TASK_KEY] = marker
+    return marker
+
+
+def preflight_npm_registry(task: dict | None, env: dict | None = None, *,
+                           workdir: str | None = None, probe=None,
+                           timeout: float | None = None) -> dict:
+    """任务启动/构建前的 npm registry 预检；不可达时告警并写 env_degrade，不阻断任务。"""
+    task = task if isinstance(task, dict) else {}
+    env = env if isinstance(env, dict) else {}
+    workdir = workdir or _workspace_dir(task, env)
+    out = {"applicable": False, "ok": True, "missing": [], "probed": []}
+    if not workdir:
+        return out
+    # A13: trace + profile for npm registry preflight
+    with feature_span("dependency_check.npm_preflight",
+                      {"workdir": str(workdir)[:60]}), \
+         feature_profile({"feature": "dependency_check", "operation": "npm_preflight"}):
+        try:
+            from src.domains.runtime.engine import workspace_cache_env as _wce
+            if not _wce.is_npm_project(workdir):
+                return out
+            probe_result = probe_npm_registry_health(
+                workdir, env, probe=probe, timeout=timeout)
+            out.update(probe_result)
+            out["applicable"] = True
+            if probe_result.get("ok"):
+                return out
+            missing = probe_result.get("missing") or []
+            reasons = ",".join(
+                str((m or {}).get("code") or NPM_REGISTRY_REASON_UNREACHABLE)
+                for m in missing)
+            detail = "；".join(
+                str((m or {}).get("detail") or "") for m in missing)
+            record = record_env_degrade(
+                missing,
+                repo_key=str(task.get("repo_key") or env.get("REPO_KEY") or ""),
+                task_id=str(task.get("id") or env.get("GRAPE_TASK_ID") or ""),
+                env=env, sub_item=NPM_REGISTRY_SUB_ITEM)
+            report = npm_registry_degrade_report(probe_result, record)
+            out["record"] = record
+            out["report"] = report
+            _store_npm_degrade(
+                task, env, detail=detail, repair=_npm_registry_repair_hint(),
+                reasons=reasons)
+            with contextlib.suppress(Exception):
+                log.warning(report.rstrip())
+        except Exception as exc:  # noqa: BLE001 - 预检故障不得阻断任务
+            log.warning(f"npm registry preflight skipped: {exc}")
+    return out
+
+
+def npm_degrade_marker(env_or_task) -> str:
+    source = env_or_task if isinstance(env_or_task, dict) else {}
+    nested = source.get(NPM_ENV_DEGRADE_TASK_KEY)
+    if isinstance(nested, dict):
+        values = nested
+    else:
+        values = source
+    if str(values.get(NPM_ENV_DEGRADE_ENV) or "") != "true":
+        return ""
+    reason = str(values.get(NPM_ENV_DEGRADE_REASON_ENV)
+                 or NPM_REGISTRY_REASON_UNREACHABLE)
+    detail = str(values.get(NPM_ENV_DEGRADE_DETAIL_ENV) or "")
+    repair = str(values.get(NPM_ENV_DEGRADE_REPAIR_ENV) or "")
+    parts = [f"[env_degrade] {reason}"]
+    if detail:
+        parts.append(detail)
+    if repair:
+        parts.append(f"覆盖方式：{repair}")
+    return "；".join(parts)
+
+
+def annotate_npm_degrade_text(env_or_task, text: str) -> str:
+    marker = npm_degrade_marker(env_or_task)
+    if not marker:
+        return text or ""
+    body = text or ""
+    if marker in body:
+        return body
+    return f"{marker}\n\n{body}" if body else marker
+
+
+def classify_npm_build_failure(probe_result: dict | None = None,
+                               output_tail: str = "", returncode=None,
+                               registry_url: str = "") -> dict:
+    """区分 npm 构建失败归因：仅 registry/网络不可达证据成立时归环境不可用。"""
+    tail = str(output_tail or "")
+    lower = tail.lower()
+    evidence = "none"
+    network_hit = any(tok in lower for tok in _NPM_NETWORK_EVIDENCE_TOKENS)
+    if registry_url:
+        host = str(registry_url).split("://", 1)[-1].split("/", 1)[0].lower()
+        if host and host in lower and any(
+                word in lower for word in ("timeout", "timed out", "refused",
+                                           "unreachable", "failed", "error")):
+            network_hit = True
+    code_hit = any(tok in lower for tok in _NPM_CODE_EVIDENCE_TOKENS)
+    probe_unreachable = bool(
+        isinstance(probe_result, dict) and probe_result.get("missing"))
+    if network_hit:
+        evidence = "output"
+    elif probe_unreachable and not code_hit:
+        evidence = "probe"
+    if probe_unreachable and evidence == "output":
+        evidence = "probe+output"
+    if evidence != "none":
+        return {
+            "classification": NPM_BUILD_ENV_UNAVAILABLE,
+            "reason": NPM_REGISTRY_REASON_UNREACHABLE,
+            "env_degrade": True,
+            "evidence": evidence,
+            "returncode": returncode,
+        }
+    return {
+        "classification": NPM_BUILD_CODE_FAILURE,
+        "reason": "code_build_failure",
+        "env_degrade": False,
+        "evidence": "insufficient",
+        "returncode": returncode,
+    }

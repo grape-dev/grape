@@ -47,6 +47,7 @@ from src.domains.runtime import public as _rt
 
 from src.kernel.session_manager import (
     create_conversation, get_user_conversations, get_conversation,
+    ConversationDuplicateUnresolved,
     get_conversation_by_repo_issue_type,
     add_message, get_messages, touch_conversation, update_conversation,
     soft_delete_conversation, has_deleted_task_conversation,
@@ -272,47 +273,6 @@ def _resolve_chat_dispatch_target(cfg: dict, user: dict, repo_key: str) -> ChatD
     return ChatDispatchTarget(backend=backend_name, runtime_id=rid, kind=kind)
 
 
-async def _task_conversation_clarify(conv: dict | None, message: str, user: dict) -> dict | None:
-    if not conv or conv.get("conv_type") != "task" or not conv.get("issue_number"):
-        return None
-    repo_key = conv.get("repo_key") or ""
-    if not repo_key:
-        return None
-    try:
-        from src.domains.runtime.issues_center import get_issue_lifecycle_status
-        status = get_issue_lifecycle_status(repo_key, conv["issue_number"]) or ""
-    except Exception as e:
-        log.warning(f"Chat task clarify: status lookup failed {repo_key}/"
-                    f"#{conv.get('issue_number')}: {e}")
-        return None
-    if status != "awaiting_input":
-        return None
-    from src.domains.runtime.routes.issues import clarify_reply_core
-    try:
-        result = await clarify_reply_core(
-            repo_key, int(conv["issue_number"]), conv.get("id") or "", message, user)
-    except HTTPException as e:
-        detail = e.detail if isinstance(e.detail, dict) else {}
-        return {"status": "error",
-                "reply": str(detail.get("message") or "澄清续跑失败，请重试"),
-                "dispatch": detail.get("dispatch"),
-                "error_code": str(detail.get("error_code") or f"CLARIFY_HTTP_{e.status_code}")}
-    except Exception as e:
-        log.warning(f"Chat task clarify: continuation failed {repo_key}/"
-                    f"#{conv.get('issue_number')}: {e}")
-        return {"status": "error", "reply": f"澄清续跑失败：{str(e)[:200]}",
-                "dispatch": None, "error_code": "CLARIFY_CONTINUATION_FAILED"}
-    dispatch = result.get("dispatch") or result
-    if result.get("status") in ("dispatched", "queued"):
-        reply = ("✅ 已作为澄清答复发送，续跑任务已排队，稍后自动执行。"
-                 if result.get("status") == "queued"
-                 else "✅ 已作为澄清答复发送，Issue 已恢复处理。")
-        return {"status": "clarified", "reply": reply, "dispatch": dispatch}
-    return {"status": "error",
-            "reply": "澄清已写入 Issue 与会话，但续跑任务未创建（Issue 当前不处于可续跑状态），请稍后重试。",
-            "dispatch": dispatch, "error_code": "CLARIFY_NOT_RESUMED"}
-
-
 class ChatMessage(BaseModel):
     message: str
     repo_key: str = ""
@@ -461,12 +421,26 @@ def list_conversations(repo_key: str = Query(default=""), user: dict = Depends(r
 class NewConversationBody(BaseModel):
     repo_key: str = ""
 
+def _create_conversation_or_http_error(user_id, repo_key: str = "", **kwargs) -> str:
+    """新建会话；库上索引形态不对时给出结构化可恢复错误而不是裸 500。
+
+    Issue #6660：生产库残留全列唯一索引（迁移 010 未执行）时 general 会话必然撞键，
+    裸 500 只留一条 traceback、前端也无法提示可重试。索引形态本身由启动/巡检健康检查
+    主动告警（见 `src/domains/runtime/migrations/chat_conv_index_health.py`）。
+    """
+    try:
+        return create_conversation(user_id, repo_key=repo_key, **kwargs)
+    except ConversationDuplicateUnresolved as e:
+        raise HTTPException(status_code=503, detail={
+            "code": 503, "error": e.code, "message": "新建对话失败，请稍后重试",
+            "retryable": bool(getattr(e, "retryable", True))})
+
 @router.post("/conversations", operation_id="chat_conversations_create", summary="Create conversation", description="Creates a new chat conversation for a repo_key.")
 @audited
 def new_conversation(body: NewConversationBody, user: dict = Depends(require_no_session_token)):
     if body.repo_key:
         check_repo_access(user, body.repo_key)
-    cid = create_conversation(user["id"], repo_key=body.repo_key)
+    cid = _create_conversation_or_http_error(user["id"], repo_key=body.repo_key)
     return {"conversation_id": cid}
 
 def _require_live_conversation(conv_id: str, user: dict, not_found: str = "对话不存在") -> dict:
@@ -957,7 +931,7 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
     if conv_id:
         conv = _require_live_conversation(conv_id, user)
     else:
-        conv_id = create_conversation(user["id"], body.repo_key)
+        conv_id = _create_conversation_or_http_error(user["id"], body.repo_key)
         conv = get_conversation(conv_id)
 
     _dev_action = ""
@@ -970,14 +944,6 @@ async def send_message(body: ChatMessage, user: dict = Depends(require_no_sessio
         _chat_log = _log_mod.getLogger("devops-bot")
         from src.domains.runtime.developer_commands import command_action, parse_developer_command
         _dev_action = command_action(parse_developer_command(body.message))
-
-    if not _dev_action:
-        _clarified = await _task_conversation_clarify(conv, body.message, user)
-        if _clarified is not None:
-            return {"reply": _clarified["reply"], "conversation_id": conv_id,
-                    "status": _clarified["status"],
-                    "error_code": _clarified.get("error_code") or "",
-                    "dispatch": _clarified.get("dispatch")}
 
     cfg = _get_chat_config(user["id"])
     backend_name = cfg.get("backend", "")
@@ -1191,21 +1157,12 @@ async def send_message_stream(body: ChatMessage, user: dict = Depends(require_no
     if conv_id:
         conv = _require_live_conversation(conv_id, user)
     else:
-        conv_id = create_conversation(user["id"], body.repo_key)
+        conv_id = _create_conversation_or_http_error(user["id"], body.repo_key)
     conv = get_conversation(conv_id)
     _auto_title(conv, body.message)
 
     import uuid as _uuid
     chat_task_id = "chat_" + _uuid.uuid4().hex[:12]
-
-    _clarified = await _task_conversation_clarify(conv, body.message, user)
-    if _clarified is not None:
-        _evt = {"type": "error" if _clarified["status"] == "error" else "done",
-                "text": _clarified["reply"], "conversation_id": conv_id,
-                "error_code": _clarified.get("error_code") or ""}
-        if _clarified.get("dispatch") is not None:
-            _evt["dispatch"] = _clarified["dispatch"]
-        return _sse_response(_evt)
 
     cfg = _get_chat_config(user["id"])
     backend_name = cfg.get("backend", "")
@@ -2190,20 +2147,12 @@ async def chat_submit(body: ChatMessage, user: dict = Depends(require_no_session
     if conv_id:
         conv = _require_live_conversation(conv_id, user)
     else:
-        conv_id = create_conversation(user["id"], body.repo_key)
+        conv_id = _create_conversation_or_http_error(user["id"], body.repo_key)
     conv = get_conversation(conv_id)
     _auto_title(conv, body.message)
 
     import uuid as _uuid
     chat_task_id = "chat_" + _uuid.uuid4().hex[:12]
-
-    _clarified = await _task_conversation_clarify(conv, body.message, user)
-    if _clarified is not None:
-        return {"task_id": "", "conversation_id": conv_id,
-                "status": _clarified["status"], "reply": _clarified["reply"],
-                "error": _clarified["reply"] if _clarified["status"] == "error" else "",
-                "error_code": _clarified.get("error_code") or "",
-                "dispatch": _clarified.get("dispatch")}
 
     cfg = _get_chat_config(user["id"])
     backend_name = cfg.get("backend", "")
@@ -2624,17 +2573,6 @@ _CHAT_TASK_TTL = 30 * 60
 @router.post("/send/async", operation_id="chat_send_async", summary="Send message (async)", description="Async message send: DB/engine work runs in executors. Local engines return a fallback stream; remote engines return task_id.")
 @audited
 async def send_message_async(body: ChatMessage, user: dict = Depends(require_no_session_token)):
-    if body.conversation_id:
-        conv = get_conversation(body.conversation_id)
-        if conv and str(conv["user_id"]) == str(user["id"]):
-            _clarified = await _task_conversation_clarify(conv, body.message, user)
-            if _clarified is not None:
-                return {"task_id": "", "conversation_id": body.conversation_id,
-                        "status": _clarified["status"], "reply": _clarified["reply"],
-                        "error": _clarified["reply"] if _clarified["status"] == "error" else "",
-                        "error_code": _clarified.get("error_code") or "",
-                        "dispatch": _clarified.get("dispatch")}
-
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(None, _sync_send_async, body, user)
     if result.get("_enqueue_task_id"):
@@ -2649,7 +2587,7 @@ def _sync_send_async(body: ChatMessage, user: dict) -> dict:
     if conv_id:
         conv = _require_live_conversation(conv_id, user)
     else:
-        conv_id = create_conversation(user["id"], body.repo_key)
+        conv_id = _create_conversation_or_http_error(user["id"], body.repo_key)
     conv = get_conversation(conv_id)
     _auto_title(conv, body.message)
 

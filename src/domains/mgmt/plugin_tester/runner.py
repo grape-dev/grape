@@ -123,7 +123,7 @@ class BenchmarkReport:
             "l0_degraded": self.l0_degraded,
         }
         if self.l0_degraded:
-            from src.api.plugin_l0 import l0_degraded_hint
+            from src.domains.mgmt.plugin_market.l0_adapter import l0_degraded_hint
             report["l0_degraded_hint"] = l0_degraded_hint()
         return report
 
