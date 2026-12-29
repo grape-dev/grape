@@ -1,18 +1,19 @@
 /*
- * Issue #4468 —— 登录页 signup_closed 提示的回归测试
+ * Issue #8503 —— 登录页 signup_closed 提示收敛为轻量 toast 的回归测试
  *
  * 运行：node tests/js/test_issue4468_signup_closed_prompt.js
  *
- * 背景：白名单命中即放行自动建号后，signup_closed 只会在「平台未开放自助注册」的配置态
- * 出现；原实现把它当普通错误码走 6s toast，文案还写着「或域名不在白名单」，用户既没有
- * 解释也没有出路。现在走一个带内测申请入口的说明弹窗，其它错误码保持 toast。
+ * 背景：关闭自助注册时登录页原先把 ?oauth_error=signup_closed 渲染成整屏遮罩弹窗
+ * （#signupClosedModal），遮住登录入口。现在该分支只走 6s toast，登录表单与其他登录方式
+ * 保持可用；白名单引导、通用错误码、回调参数无效分支保持不变。
  *
  * 验证点（每条都能红能绿）：
- *   T1 signup_closed → 建 #signupClosedModal，不再只弹 toast
- *   T2 弹窗只解释成因 + 关闭（不给「申请内测」入口：此码只在登录白名单开关关闭时出现，
- *      白名单都没启用，批准也不生效；内测入口在白名单弹窗那条路径上）
- *   T3 其它错误码（auth_failed）仍走 toast，且不建弹窗
- *   T4 zh/en 语言包：新 key 存在，且 signup_closed 文案不再把责任推给「域名/allowlist」
+ *   T1 signup_closed → 只弹 toast（I18N key），不建任何 DOM 节点、不出现遮罩
+ *   T2 WHITELIST:<provider> 仍走白名单引导，不弹 toast
+ *   T3 auth_failed 等通用错误码仍走 toast，不建 DOM
+ *   T4 回调参数解码失败仍走 invalid_param toast
+ *   T5 整屏遮罩死代码已删除（无 _showSignupClosedGuidance、无 signupClosedModal）
+ *   T6 zh/en 语言包：signup_closed 收敛为短文案，废弃 key 已删除，中英文案语义一致
  */
 const assert = require('assert');
 const fs = require('fs');
@@ -43,45 +44,45 @@ function extractFn(src, name) {
   throw new Error('无法配对 ' + name);
 }
 
-function sandbox() {
+function sandbox(opts) {
+  opts = opts || {};
   const toasts = [];
-  const dom = { created: [], appended: [], innerHTML: '' };
+  const whitelist = [];
+  const dom = { created: [], appended: [] };
   const doc = {
     createElement: function (tag) {
       dom.created.push(tag);
-      const el = {
+      return {
         tagName: tag, id: '', style: { cssText: '' }, innerHTML: '',
         appendChild: function () {}, remove: function () {},
         addEventListener: function () {}
       };
-      Object.defineProperty(el, 'innerHTML', {
-        get: function () { return dom.innerHTML; },
-        set: function (v) { dom.innerHTML = v; }
-      });
-      return el;
     },
     body: { appendChild: function (el) { dom.appended.push(el); } },
     getElementById: function () { return null; }
   };
-  const I18N = { t: function (k) { return '[' + k + ']'; }, getLang: function () { return 'zh'; } };
+  const I18N = opts.i18n === null ? undefined : { t: function (k) { return '[' + k + ']'; } };
   const runner = new Function(
     '__env',
     'var window = __env.window, document = __env.document, I18N = __env.I18N,'
     + ' showToast = __env.showToast, _safeDecodeParam = __env.safeDecode,'
-    + ' _showWhitelistGuidance = __env.whitelistGuidance;\n'
-    + extractFn(APP, '_showSignupClosedGuidance') + '\n'
+    + ' _showWhitelistGuidance = __env.whitelistGuidance, _langSafe = __env.langSafe;\n'
     + extractFn(APP, '_handleOAuthErrorParam') + '\n'
     + 'return {handleErr: _handleOAuthErrorParam};'
   );
   const api = runner({
-    window: { location: { href: 'https://grape.test/', pathname: '/' } },
+    window: { location: { href: 'https://grape.test/', pathname: opts.lang === 'en' ? '/en/' : '/' } },
     document: doc,
     I18N: I18N,
     showToast: function (msg) { toasts.push(msg); },
-    safeDecode: function (v) { return v; },
-    whitelistGuidance: function () {}
+    safeDecode: function (v) {
+      if (opts.badDecode) return null;
+      return v;
+    },
+    whitelistGuidance: function (platform, ticket) { whitelist.push([platform, ticket]); },
+    langSafe: function () { return opts.lang === 'en' ? 'en' : 'zh'; }
   });
-  return { api: api, toasts: toasts, dom: dom };
+  return { api: api, toasts: toasts, whitelist: whitelist, dom: dom };
 }
 
 function params(obj) {
@@ -92,48 +93,75 @@ function params(obj) {
 {
   const env = sandbox();
   env.api.handleErr(params({ oauth_error: 'signup_closed' }));
-  ok(env.dom.appended.length === 1, 'T1 未创建弹窗 DOM');
-  ok(env.dom.appended[0].id === 'signupClosedModal', 'T1 弹窗 id 不对: ' + env.dom.appended[0].id);
-  ok(env.toasts.length === 0, 'T1 不应再走 toast: ' + JSON.stringify(env.toasts));
+  ok(env.dom.appended.length === 0, 'T1 signup_closed 不应再创建整屏遮罩节点');
+  ok(env.dom.created.length === 0, 'T1 signup_closed 不应创建任何 DOM 节点');
+  ok(env.toasts.length === 1, 'T1 signup_closed 应只弹一次 toast: ' + JSON.stringify(env.toasts));
+  ok(env.toasts[0] === '[app.login.oauth_error_signup_closed]',
+     'T1 toast 文案未走 i18n key: ' + env.toasts[0]);
 }
 
 // ---------------------------------------------------------------- T2
 {
   const env = sandbox();
-  env.api.handleErr(params({ oauth_error: 'signup_closed' }));
-  const html = env.dom.innerHTML;
-  ok(html.indexOf('/static/beta-apply.html') < 0,
-     'T2 此码只在白名单开关关闭时出现，不应给内测申请入口');
-  ok(html.indexOf("document.getElementById('signupClosedModal').remove()") >= 0,
-     'T2 弹窗缺少按 id 移除自身的关闭按钮');
-  ok(html.indexOf('contact the administrator') < 0 && html.indexOf('联系管理员') < 0,
-     'T2 文案是 i18n key，不应写死中文/英文提示');
-  ok(html.indexOf('[app.login.signup_closed_title]') >= 0, 'T2 标题未走 I18N key');
-  ok(html.indexOf('[app.login.oauth_error_signup_closed]') >= 0, 'T2 说明未走服务端错误码的 I18N key');
-  ok(html.indexOf('[app.login.signup_closed_hint]') >= 0, 'T2 缺少行动指引文案');
+  env.api.handleErr(params({ oauth_error: 'WHITELIST:gitcode:alice' }));
+  ok(env.whitelist.length === 1, 'T2 白名单分支应仍走引导弹窗');
+  ok(env.whitelist[0][0] === 'gitcode' && env.whitelist[0][1] === 'alice',
+     'T2 白名单引导参数丢失: ' + JSON.stringify(env.whitelist[0]));
+  ok(env.toasts.length === 0, 'T2 白名单分支不应弹 toast');
+  ok(env.dom.appended.length === 0, 'T2 白名单分支由引导函数自己建节点');
 }
 
 // ---------------------------------------------------------------- T3
 {
   const env = sandbox();
   env.api.handleErr(params({ oauth_error: 'auth_failed' }));
-  ok(env.dom.appended.length === 0, 'T3 其它错误码不应建弹窗');
-  ok(env.toasts.length === 1, 'T3 其它错误码应保持 toast');
+  ok(env.dom.appended.length === 0, 'T3 通用错误码不应建遮罩节点');
+  ok(env.toasts.length === 1, 'T3 通用错误码应保持 toast');
   ok(env.toasts[0] === '[app.login.oauth_error_auth_failed]', 'T3 toast 文案不对: ' + env.toasts[0]);
 }
 
 // ---------------------------------------------------------------- T4
 {
+  const env = sandbox({ badDecode: true });
+  env.api.handleErr(params({ oauth_error: '100%' }));
+  ok(env.toasts.length === 1, 'T4 回调参数无效应弹 toast');
+  ok(env.toasts[0] === '[app.login.oauth_error_invalid_param]', 'T4 参数无效 toast 文案不对: ' + env.toasts[0]);
+  ok(env.dom.appended.length === 0, 'T4 参数无效不应建遮罩节点');
+}
+
+// ---------------------------------------------------------------- T5
+{
+  ok(APP.indexOf('_showSignupClosedGuidance') < 0, 'T5 整屏遮罩函数 _showSignupClosedGuidance 仍有残留');
+  ok(APP.indexOf('signupClosedModal') < 0, 'T5 整屏遮罩节点 #signupClosedModal 仍有残留');
+  ok(APP.indexOf('signup_closed_title') < 0, 'T5 废弃 key signup_closed_title 仍被引用');
+  ok(APP.indexOf('signup_closed_hint') < 0, 'T5 废弃 key signup_closed_hint 仍被引用');
+}
+
+// ---------------------------------------------------------------- T6
+{
+  const packs = {};
   for (const lang of ['zh', 'en']) {
     const raw = fs.readFileSync(path.join(SHELL, 'locales', lang, 'app.json'), 'utf8');
     const data = JSON.parse(raw)['login'];
-    ok(!!data['signup_closed_title'], 'T4 ' + lang + ' 缺少 signup_closed_title');
-    ok(!!data['signup_closed_hint'], 'T4 ' + lang + ' 缺少 signup_closed_hint');
+    packs[lang] = data;
+    ok(!!data['oauth_error_signup_closed'], 'T6 ' + lang + ' 缺少 oauth_error_signup_closed');
+    ok(!data['signup_closed_title'], 'T6 ' + lang + ' 废弃 key signup_closed_title 未删除');
+    ok(!data['signup_closed_hint'], 'T6 ' + lang + ' 废弃 key signup_closed_hint 未删除');
     const copy = String(data['oauth_error_signup_closed'] || '');
-    ok(copy.length > 0, 'T4 ' + lang + ' 缺少 oauth_error_signup_closed');
-    ok(copy.indexOf('域名不在白名单') < 0 && copy.toLowerCase().indexOf('allowlist') < 0,
-       'T4 ' + lang + ' 文案仍在把责任推给域名/allowlist: ' + copy);
+    ok(copy.length > 0 && copy.length <= 80, 'T6 ' + lang + ' 文案应收敛为短句: ' + copy);
+    ok(copy.indexOf('暂未开放自助注册') < 0 && copy.indexOf('Self-service sign-up') < 0,
+       'T6 ' + lang + ' 仍保留整屏弹窗文案: ' + copy);
+    ok(copy.indexOf('白名单') < 0 && copy.toLowerCase().indexOf('allowlist') < 0,
+       'T6 ' + lang + ' 文案仍在把责任推给域名/allowlist: ' + copy);
   }
+  ok(packs.zh['oauth_error_signup_closed'].indexOf('请联系管理员') >= 0,
+     'T6 zh 文案缺少联系管理员指引: ' + packs.zh['oauth_error_signup_closed']);
+  ok(packs.en['oauth_error_signup_closed'].toLowerCase().indexOf('contact the administrator') >= 0,
+     'T6 en 文案缺少联系管理员指引: ' + packs.en['oauth_error_signup_closed']);
+  ok(packs.zh['oauth_error_signup_closed'].indexOf('尚未开通') >= 0,
+     'T6 zh 文案未收敛为「尚未开通」: ' + packs.zh['oauth_error_signup_closed']);
+  ok(packs.en['oauth_error_signup_closed'].toLowerCase().indexOf('not been activated') >= 0,
+     'T6 en 文案语义未对齐 zh: ' + packs.en['oauth_error_signup_closed']);
 }
 
 console.log('PASS ' + pass + ' assertions (tests/js/test_issue4468_signup_closed_prompt.js)');
