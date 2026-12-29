@@ -201,7 +201,19 @@ Closes #37
 | 代码风格 | 与相邻代码一致；不引入未用依赖；不提交敏感信息（token/凭据一律走 `.env`/配置文件，已 gitignore） |
 | 安全性 | 不弱化鉴权、不新增外部输入直接拼接 SQL/命令（留意 .env.example 与 configs 权限） |
 
-CI 会在每次 MR push 自动执行：lint + 单测 + 覆盖率门槛 + 构建。
+### CI 实际覆盖范围
+
+CI 在每次 push 与 PR 上触发 `.github/workflows/` 中的 5 个工作流（8 个 job），当前覆盖如下：
+
+| 工作流 | 覆盖内容 |
+|--------|----------|
+| `lint.yml` | `make lint`（导入自检 / F821 / 顶层同名定义 / F811 / 异步阻塞等静态门禁）+ 指定回归用例与前端 `tests/js` 源断言 |
+| `lock-regression.yml` | 锁、并发与租约相关固定用例集 |
+| `windows-smoke.yml` | Windows 冒烟 / worker onboard / 安装注册窗口 + `linux-backend` 后端回归 |
+| `worktree-archive-regression.yml` | worktree 重置归档、工作区守卫与凭据通道回归 |
+| `inbox-mysql.yml` | 隔离 MySQL 8.0 服务下的收件箱与索引迁移契约用例 |
+
+**说明**：全量单测（`python -m pytest tests/ -v`）、覆盖率门槛（`python -m pytest tests/ --cov`，`.coveragerc` `fail_under=70`）与构建产物校验目前由贡献者在本地执行，尚未接入 CI；分阶段接入方案与资源评估见 [CI 质量门禁接入计划](docs/ci-quality-gate-plan.md)。请勿将「CI 已跑全量覆盖率」作为合入前提表述。
 
 ## 8. 测试环境（基于 daily 分支）
 
