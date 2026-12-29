@@ -15,9 +15,9 @@ from src.domains.runtime.agents.acp_tool_names import (
 )
 from src.domains.runtime.agents.file_bytes import (
     FileByteMismatch,
-    read_text_exact,
     write_text_exact,
 )
+from src.domains.runtime.agents.workspace_read import read_workspace_file
 from src.domains.runtime.agents.sandbox.backends.api import (
     TransportTimeout, TransportClosed, ACPTransport,
 )
@@ -111,8 +111,9 @@ def _command_from_raw_input(raw) -> str:
 class _ACPSimpleClient:
 
     def __init__(self, stdin=None, stdout=None, label="", on_message=None, on_prompt_done=None, on_prompt_error=None,
-                 transport=None):
+                 transport=None, workspace_root=""):
         self.transport = transport
+        self.workspace_root = workspace_root or ""
         self.stdin = stdin
         self.stdout = stdout
         self.label = label
@@ -409,14 +410,40 @@ class _ACPSimpleClient:
                               "error": {"code": -32601, "message": "method not found: fs/write_text_file"}})
 
     def _serve_fs_read_text_file(self, params: dict, req_id):
-        path = (params or {}).get("path") or ""
+        params = params or {}
+        path = params.get("path") or ""
         try:
-            content = read_text_exact(path)
+            info = read_workspace_file(
+                path, workspace_root=getattr(self, "workspace_root", ""))
         except Exception as e:
             self._write_response({"jsonrpc": "2.0", "id": req_id,
                                   "error": {"code": -32000, "message": f"read {path}: {e}"}})
             return
-        self._write_response({"jsonrpc": "2.0", "id": req_id, "result": {"content": content}})
+        content = info["content"]
+        line = params.get("line")
+        limit = params.get("limit")
+        if line is not None or limit is not None:
+            lines = content.splitlines(keepends=True)
+            try:
+                start = max(int(line) - 1, 0) if line is not None else 0
+            except (TypeError, ValueError):
+                start = 0
+            try:
+                end = start + max(int(limit), 0) if limit is not None else len(lines)
+            except (TypeError, ValueError):
+                end = len(lines)
+            content = "".join(lines[start:end])
+        self._write_response({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "content": content,
+                "_meta": {
+                    "total_lines": info["total_lines"],
+                    "file_size": info["file_size"],
+                },
+            },
+        })
 
     def _serve_fs_write_text_file(self, params: dict, req_id):
         params = params or {}

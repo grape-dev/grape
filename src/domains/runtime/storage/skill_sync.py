@@ -16,46 +16,17 @@ _UNRESOLVED_SAMPLE_LIMIT = 3
 
 SKILL_SYNC_LOCK_TTL = int(os.environ.get("SKILL_SYNC_LOCK_TTL", "600"))
 
-_UTF8_BOM = b"\xef\xbb\xbf"
-_BOM_TEXT_EXTS = {".md", ".markdown", ".txt", ".yaml", ".yml", ".json"}
-
-
-def _strip_utf8_bom(data: bytes) -> bytes:
-    while data.startswith(_UTF8_BOM):
-        data = data[len(_UTF8_BOM):]
-    return data
-
-
-def _is_bom_text_file(name: str) -> bool:
-    base = os.path.basename(name).lower()
-    return base == "skill.md" or os.path.splitext(base)[1] in _BOM_TEXT_EXTS
-
 
 def _normalize_skill_dir_bom(skill_dir: str) -> int:
-    if not os.path.isdir(skill_dir):
-        return 0
-    changed = 0
-    for root, dirs, files in os.walk(skill_dir):
-        dirs[:] = sorted(d for d in dirs if d not in ("__pycache__", "__MACOSX", ".git"))
-        for name in sorted(files):
-            if not _is_bom_text_file(name):
-                continue
-            path = os.path.join(root, name)
-            try:
-                with open(path, "rb") as fp:
-                    data = fp.read()
-                stripped = _strip_utf8_bom(data)
-                if stripped == data:
-                    continue
-                with open(path, "wb") as fp:
-                    fp.write(stripped)
-                changed += 1
-            except OSError as exc:
-                logger.warning(f"skill sync: strip BOM failed for {path}: {exc}")
-    return changed
+    from src.domains.runtime.engine.skill_materialize import normalize_skill_dir_text
+    return normalize_skill_dir_text(skill_dir)
 
 
 def _compute_skill_hash(skill_dir: str, skip_refs=()) -> str:
+    from src.domains.runtime.engine.skill_materialize import (
+        is_skill_text_file,
+        normalize_skill_text_bytes,
+    )
     if not os.path.isdir(skill_dir):
         return ""
     _skip = {_norm_rel(r) for r in (skip_refs or ())}
@@ -70,8 +41,8 @@ def _compute_skill_hash(skill_dir: str, skip_refs=()) -> str:
             try:
                 with open(os.path.join(root, f), "rb") as fp:
                     data = fp.read()
-                if _is_bom_text_file(f):
-                    data = _strip_utf8_bom(data)
+                if is_skill_text_file(f):
+                    data = normalize_skill_text_bytes(data)
                 h.update(data)
             except Exception:
                 pass
@@ -113,6 +84,16 @@ def _cited_refs(skill_dir: str) -> list:
 
 
 def _backfilled_refs(skill_dir: str, repo_root: str, baseline_dir: str = "") -> frozenset:
+    """本轮回填产物：本地存在、基线目录没有、且与仓库根同路径文件内容一致（文本按统一规则归一后比较）。
+
+    三个条件缺一不可——`baseline_dir`（目录同步的远端源）也有该文件，说明它是技能自带的
+    合法副本，必须继续参与哈希；否则两侧哈希口径不对称（远端计入、本地剔除），该技能每轮
+    都被判内容有变而整目录重拷。仓库根片段更新后本地副本不再一致，也自动退出该集合。
+    """
+    from src.domains.runtime.engine.skill_materialize import (
+        is_skill_text_file,
+        normalize_skill_text_bytes,
+    )
     if not (repo_root and os.path.isdir(skill_dir)):
         return frozenset()
     out = set()
@@ -124,12 +105,18 @@ def _backfilled_refs(skill_dir: str, repo_root: str, baseline_dir: str = "") -> 
         if not (os.path.isfile(local) and os.path.isfile(canon)):
             continue
         try:
-            if os.path.getsize(local) != os.path.getsize(canon):
+            is_text = is_skill_text_file(ref)
+            if not is_text and os.path.getsize(local) != os.path.getsize(canon):
                 continue
             with open(local, "rb") as a, open(canon, "rb") as b:
-                if a.read() == b.read():
-                    out.add(ref)
-        except OSError as exc:
+                local_bytes = a.read()
+                canon_bytes = b.read()
+            if is_text:
+                local_bytes = normalize_skill_text_bytes(local_bytes)
+                canon_bytes = normalize_skill_text_bytes(canon_bytes)
+            if local_bytes == canon_bytes:
+                out.add(ref)
+        except OSError as exc:  # 读失败按“非回填产物”处理，继续比对其它引用
             logger.debug(f"skill sync: compare repo ref {ref} for {skill_dir} failed: {exc}")
     return frozenset(out)
 

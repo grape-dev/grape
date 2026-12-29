@@ -257,6 +257,17 @@ jobs:
         run: |
           python -m pytest -q tests/runtime/test_issue_6989_skill_scope_materialize.py \
             tests/api/test_issue_6989_skills_search_scope.py
+      - name: "Issue #7874 skill empty entry materialize, re-pull and fallback regression (pytest)"
+        # 守卫不变式：0 字节/纯空白 SKILL.md 在云沙箱/direct/worker 三路均不得静默成功；
+        # 读回不可用 fail-closed；空入口按注册源重拉、失败落 FALLBACK 并带绑定 skill_id。
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7874_skill_empty_entry.py
+      - name: "Issue #7883 skill materialize references + structured failure (pytest)"
+        # Guard: nested references/ archives materialize intact, missing payload
+        # yields structured failure with skill_id/version/missing, and degrade
+        # keeps readable SKILL.md with recovery guidance aligned to skills detail.
+        run: |
+          python -m pytest -q tests/mgmt/test_issue_7883_skill_materialize_references.py
       - name: "Issue #7041 runtime name canonicalization regression (pytest)"
         # QA REQ-D15：runtimes.name 归一（写侧/读侧/本机直连出口）套件此前只在本地跑，
         # 显式清单制 CI 无入口；本机行 canonical name 被设备视图还原为展示名、alias
@@ -1471,6 +1482,10 @@ jobs:
                             tests/runtime/test_issue_7642_file_bytes_readonly_atomic.py \
                             tests/runtime/test_hwcloud_acp.py \
                             --deselect tests/runtime/test_hwcloud_acp.py::TestAIShellDisplayRename::test_resolve_accepts_old_and_new_names
+
+      - name: "Issue #7932 skill read_file workspace boundary regression (pytest)"
+        run: |
+          python -m pytest -q tests/runtime/test_issue_7932_skill_read_file.py
 
       - name: "Skill package materialize / dispatch robustness regression (issue #7052)"
         # 这些断言面（缺引用 references fail-closed 不留残留、__init__.py 不被当元数据

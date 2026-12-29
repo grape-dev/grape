@@ -11215,6 +11215,7 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
     # 自带 references、老场景无 Soul，均不进入本分支，保持既有行为逐字节不变。
     from src.domains.runtime.engine.skill_materialize import (
         SKILL_CONSISTENCY_KEY,
+        SKILL_MD_FILENAME,
         emit_cli_card_pointer,
         is_soul_only_task,
         verify_skill_execution_consistency,
@@ -11297,6 +11298,7 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
 
         if skill_name:
             from src.domains.runtime.engine.skill_materialize import (
+                SKILL_RECOVERY_HINT,
                 materialize_skill_with_fallback, write_skill_fallback)
 
             def _agent_type_checker_resolver(at):
@@ -11322,7 +11324,8 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                 skill_dir, skill_name, _skill_primary,
                 agent_type=agent_type, agent_type_fallback=_agent_type_checker_resolver,
                 scope=lambda: _primary_meta.get("scope") or "",
-                skill_type=agent_type, skill_id=lambda: _primary_meta.get("skill_id") or 0)
+                skill_type=agent_type,
+                skill_id=lambda: _primary_meta.get("skill_id") or int(evt.get("_skill_id") or 0))
             # 降级标注写入 evt（_execute_agent_inner 落事件 agent_logs）
             evt["_skill_materialize"] = _mat
             # Issue #6695：官方包回退也失败 → 按注册源再拉一次（限速）。拉到即重新
@@ -11342,12 +11345,25 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                     evt["_skill_materialize"] = _mat
             if _mat.get("status") in ("fallback", "degraded"):
                 _id_hint = ""
-                if _mat.get("skill_id"):
-                    _id_hint = (f" (fallback checker: "
-                                f"`grape skills detail --skill_id {_mat.get('skill_id')}`)")
-                _note = (f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir} "
-                         f"({_mat.get('status')}): {_mat.get('detail')}.{_id_hint} "
-                         f"If skill files under this path are missing, fetch the skill via "
+                _bound_id = int(_mat.get("skill_id")
+                                or _primary_meta.get("skill_id")
+                                or evt.get("_skill_id") or 0)
+                _ver = str((_mat.get("source") or {}).get("version") or _mat.get("version") or "")
+                if _ver == "unknown":
+                    _ver = ""
+                _id_parts = []
+                if _bound_id:
+                    _id_parts.append(f"skill_id={_bound_id}")
+                if _ver and _ver != "unknown":
+                    _id_parts.append(f"version={_ver}")
+                _id_note = (" " + " ".join(_id_parts)) if _id_parts else ""
+                if _bound_id:
+                    _id_hint = (f" Bound skill_id={_bound_id}; read it directly with "
+                                f"`grape skills detail --skill_id {_bound_id} --json-out`.")
+                _note = (f"\n\n[Skill Materialization Notice] DEVOPS_SKILLS_DIR={skill_dir}"
+                         f"{_id_note} ({_mat.get('status')}): {_mat.get('detail')}."
+                         f"{_id_hint} If skill files under this path are missing or the "
+                         f"{SKILL_MD_FILENAME} is empty, fetch the skill via "
                          f"`grape skills detail` or the platform skills API before proceeding.")
                 prompt += _note
                 log.warning(f"direct skill materialize {skill_name}: {_mat.get('status')} "
@@ -11356,7 +11372,9 @@ def _materialize_direct_workdir(ws: str, repo_key: str, agent_type: str, skill_n
                 # 与 worker 端兜底口径一致（grape skills detail 权威取回）。
                 if _mat.get("status") == "degraded":
                     write_skill_fallback(skill_dir, skill_name,
-                                         _mat.get("detail", ""), stage="direct")
+                                         _mat.get("detail", ""), stage="direct",
+                                         skill_id=_bound_id, version=_ver,
+                                         missing=_mat.get("missing") or [])
             else:
                 log.info(f"direct skill materialize {skill_name}: ok")
             # Issue #6722：技能物化成功的外部 skill（未自带 CLI 指导文件）补发职责

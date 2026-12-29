@@ -315,6 +315,11 @@ class _FakeSink:
     def write_file(self, dest_dir, rel, content):
         self.written[f"{dest_dir}/{rel}"] = content
 
+    def read_file(self, path):
+        if path in self.written:
+            return self.written[path]
+        raise FileNotFoundError(path)
+
 
 def _cloud_materialize(files):
     import asyncio
