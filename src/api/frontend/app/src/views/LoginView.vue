@@ -271,19 +271,4 @@ defineExpose({ providers, signupMode })
 .oauth-btn.icon-only[data-provider='github'] svg {
   color: #fff !important;
 }
-.auth-signup-mode-notice {
-  margin: 0 0 14px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  background: rgba(120, 120, 128, 0.1);
-  color: var(--t2, #6e6e73);
-  font-size: 12px;
-  line-height: 1.5;
-}
-.auth-signup-mode-notice b {
-  display: block;
-  margin-bottom: 2px;
-  color: var(--t, #1d1d1f);
-  font-size: 13px;
-}
 </style>

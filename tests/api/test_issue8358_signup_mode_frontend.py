@@ -38,19 +38,52 @@ def test_signup_mode_locale_keys_and_split_copy():
 
 
 def test_views_use_shared_signup_mode_and_map_error_codes():
-    for name in ("LoginView.vue", "RegisterView.vue"):
+    for name in ("LoginView.vue", "RegisterView.vue", "ForgotView.vue"):
         src = (APP / name).read_text(encoding="utf-8")
         assert "useSignupMode" in src, f"{name} must consume shared signup mode"
+        assert "reconcileSignupMode" in src, f"{name} must reconcile signup mode"
     register = (APP / "RegisterView.vue").read_text(encoding="utf-8")
     assert "SIGNUP_CLOSED" in register
     assert "SIGNUP_POLICY_UNAVAILABLE" in register
-    assert "signup_closed" in register or "signupClosed" in register
+    assert "signupClosed" in register
     login = (APP / "LoginView.vue").read_text(encoding="utf-8")
     assert "signupClosed" in login
     assert "signup_whitelist_hint" in login
     forgot = (APP / "ForgotView.vue").read_text(encoding="utf-8")
-    assert "__SIGNUP_MODE__" not in forgot
-    assert "/auth/providers" not in forgot
+    assert "forgotSignupModeNotice" in forgot
+    assert "signup_closed_title" in forgot
+    assert "signup_whitelist_title" in forgot
+
+
+def test_inline_i18n_pack_carries_signup_notice_copy():
+    js = (ROOT / "src/api/frontend/shell/js/i18n.js").read_text(encoding="utf-8")
+    for key in ("signup_closed_title", "signup_closed_hint", "signup_whitelist_title", "signup_whitelist_hint"):
+        assert key in js, f"inline i18n pack missing {key}"
+    for lang in ("zh", "en"):
+        app = _load(lang, "app.json")
+        hint = app["login"]["toast_code_sent_hint"]
+        assert hint in js, f"inline toast_code_sent_hint out of sync for {lang}"
+        assert app["login"]["signup_closed_title"] in js
+        assert app["login"]["signup_whitelist_title"] in js
+
+
+def test_admin_exposes_and_renders_effective_signup_mode():
+    routes = (ROOT / "src/domains/mgmt/admin/routes.py").read_text(encoding="utf-8")
+    assert routes.count('"signup_mode": get_signup_mode()') >= 2
+    admin = (APP / "AdminView.vue").read_text(encoding="utf-8")
+    assert "signupEffectiveMode" in admin
+    assert "whitelist.mode_" in admin
+    for lang in ("zh", "en"):
+        r = _load(lang, "admin.json")["whitelist"]
+        for key in ("current_mode", "mode_open", "mode_whitelist", "mode_closed", "mode_unknown"):
+            assert r.get(key), f"{lang} admin whitelist.{key} missing"
+
+
+def test_register_notice_style_lives_in_shared_auth_css():
+    auth_css = (ROOT / "src/api/frontend/app/src/styles/global/auth.css").read_text(encoding="utf-8")
+    assert ".auth-signup-mode-notice" in auth_css
+    login = (APP / "LoginView.vue").read_text(encoding="utf-8")
+    assert ".auth-signup-mode-notice {" not in login
 
 
 def test_spa_injects_signup_mode_and_old_shell_split():

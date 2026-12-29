@@ -9,7 +9,7 @@
   ;['viewcss/login-view.css'].forEach(function (f) {
     var link = document.createElement('link')
     link.rel = 'stylesheet'
-    link.href = '/static-vue/assets/' + f + '?v=6255c7eb'
+    link.href = '/static-vue/assets/' + f + '?v=e2a8da87'
     document.head.appendChild(link)
   })
 })()

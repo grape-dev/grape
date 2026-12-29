@@ -4,6 +4,11 @@
     <h1 data-i18n="app.login.forgot_title">{{ t('app.login.forgot_title', '重置密码') }}</h1>
     <p class="subtitle" data-i18n="app.login.forgot_sub">{{ t('app.login.forgot_sub', '输入注册邮箱获取验证码') }}</p>
 
+    <div id="forgotSignupModeNotice" class="auth-signup-mode-notice" v-if="signupNoticeKey" role="status">
+      <b v-if="signupNoticeTitleKey" :data-i18n="signupNoticeTitleKey">{{ t(signupNoticeTitleKey) }}</b>
+      <span :data-i18n="signupNoticeKey">{{ t(signupNoticeKey) }}</span>
+    </div>
+
     <div class="step-items" id="stepIndicator" v-show="stepsVisible">
       <div :class="stepClass(1)" id="dot1">
         <div class="step-item-circle">1</div>
@@ -163,6 +168,7 @@
 
 <script setup>
 import { ref, computed, onMounted } from 'vue'
+import { useSignupMode } from '../composables/useSignupMode.js'
 
 const G = window
 const Auth = G.Auth
@@ -170,6 +176,7 @@ const API = G.API
 const logoUrl = '/static/img/grape-logo.jpg?v=1'
 
 const emailConfigured = ref(typeof G.__EMAIL_CONFIGURED__ !== 'undefined' ? !!G.__EMAIL_CONFIGURED__ : false)
+const { signupMode, signupClosed, reconcileSignupMode } = useSignupMode()
 const step = ref(emailConfigured.value ? 1 : 0)
 const lang = ref((G.I18N && G.I18N.getLang && G.I18N.getLang()) || 'zh')
 
@@ -180,6 +187,14 @@ function t(key, fallback) {
 }
 
 const stepsVisible = computed(() => emailConfigured.value && step.value !== 3)
+const signupNoticeTitleKey = computed(() => {
+  if (!emailConfigured.value) return ''
+  return signupClosed.value ? 'app.login.signup_closed_title' : signupMode.value === 'whitelist' ? 'app.login.signup_whitelist_title' : ''
+})
+const signupNoticeKey = computed(() => {
+  if (!emailConfigured.value) return ''
+  return signupClosed.value ? 'app.login.signup_closed_hint' : signupMode.value === 'whitelist' ? 'app.login.signup_whitelist_hint' : ''
+})
 function stepClass(n) {
   if (step.value > n) return 'step-item done'
   if (step.value === n) return 'step-item active'
@@ -291,11 +306,12 @@ function resetPassword() {
 
 onMounted(() => {
   if (G.I18N && G.I18N.applyI18nToDOM) G.I18N.applyI18nToDOM()
+  reconcileSignupMode(API)
   if (emailConfigured.value) {
     const el = $('forgotEmail')
     if (el) setTimeout(() => el.focus(), 50)
   }
 })
 
-defineExpose({ step })
+defineExpose({ step, signupMode })
 </script>

@@ -848,6 +848,9 @@
                 {{ t('whitelist.save') }}
               </button>
             </div>
+            <div class="hint" id="signupEffectiveMode" :data-mode="signupEffectiveMode">
+              <b>{{ t('whitelist.current_mode') }}</b> {{ t('whitelist.mode_' + signupEffectiveMode) }}
+            </div>
             <div class="hint">{{ t('whitelist.signup_hint') }}</div>
           </div>
           <div class="card">
@@ -1222,6 +1225,7 @@ const pagerInfo = computed(() => {
 const wl = reactive({ type: 'email', value: '', remark: '' })
 const allowSignup = ref('0')
 const signupWl = ref([])
+const signupEffectiveMode = ref('unknown')
 const loginWlEnabled = ref('0')
 const lw = reactive({ provider: '', username: '', remark: '' })
 const loginWl = ref([])
@@ -2209,6 +2213,7 @@ function loadWhitelist() {
   api('/signup-whitelist')
     .then((d) => {
       signupWl.value = d.whitelist || []
+      if (d.signup_mode) signupEffectiveMode.value = d.signup_mode
     })
     .catch((e) => {
       toast(t('whitelist.load_failed') + ': ' + errMsg(e), false)
@@ -2247,6 +2252,7 @@ function loadAllowSignup() {
   api('/config')
     .then((d) => {
       allowSignup.value = ((d.config || {}).allow_signup || '0') === '1' ? '1' : '0'
+      if (d.signup_mode) signupEffectiveMode.value = d.signup_mode
     })
     .catch(() => {})
 }
@@ -2254,6 +2260,7 @@ function saveAllowSignup() {
   api('/allow-signup', { method: 'PUT', body: { enabled: allowSignup.value === '1' } })
     .then(() => {
       toast(t('whitelist.updated'), true)
+      loadAllowSignup()
     })
     .catch((e) => {
       toast(t('whitelist.update_failed') + ': ' + errMsg(e), false)
