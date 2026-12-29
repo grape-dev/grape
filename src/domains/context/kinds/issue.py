@@ -18,19 +18,67 @@ from src.domains.context.aci import (
 )
 
 
+def _clean_value(value) -> str:
+    if value is None or isinstance(value, bool):
+        return ""
+    text = str(value).strip()
+    return text if text and text.lower() != "none" else ""
+
+
+def _noteable_type(payload: dict) -> str:
+    attrs = payload.get("object_attributes")
+    if isinstance(attrs, dict):
+        value = _clean_value(attrs.get("noteable_type"))
+        if value:
+            return value.lower()
+    return _clean_value(payload.get("noteable_type")).lower()
+
+
+def _is_note_payload(payload: dict, event_header: str = "") -> bool:
+    kind = _clean_value(payload.get("object_kind")).lower()
+    if kind == "note":
+        return True
+    if _noteable_type(payload):
+        return True
+    return "note" in str(event_header or "").lower()
+
+
+def _is_pr_payload(payload: dict, action: str, event_header: str) -> bool:
+    for key in ("pull_request", "merge_request"):
+        if isinstance(payload.get(key), dict):
+            return True
+    issue = payload.get("issue")
+    if isinstance(issue, dict) and issue.get("pull_request"):
+        return True
+    if _noteable_type(payload) in ("mergerequest", "merge_request", "pullrequest", "pull_request"):
+        return True
+    haystack = f"{action} {event_header}".lower()
+    return "merge_request" in haystack or "pull_request" in haystack
+
+
 def _issue_number_from_payload(payload: dict) -> str:
     issue = payload.get("issue")
     if isinstance(issue, dict):
-        number = issue.get("number") or issue.get("iid") or issue.get("id")
-        if number:
-            return str(number)
+        for key in ("number", "iid", "id"):
+            value = _clean_value(issue.get(key))
+            if value:
+                return value
     attrs = payload.get("object_attributes")
     if isinstance(attrs, dict):
-        number = attrs.get("iid") or attrs.get("number") or attrs.get("id")
-        if number:
-            return str(number)
-    number = payload.get("number") or payload.get("issue_number")
-    return str(number) if number else ""
+        for key in ("noteable_iid", "noteable_id"):
+            value = _clean_value(attrs.get(key))
+            if value:
+                return value
+        if not _is_note_payload(payload):
+            for key in ("iid", "number", "id"):
+                value = _clean_value(attrs.get(key))
+                if value:
+                    return value
+    for key in ("noteable_iid", "number", "issue_number"):
+        value = _clean_value(payload.get(key))
+        if value:
+            return value
+    return ""
 
 
 def _is_issue_event(event_header: str, payload: dict) -> bool:
@@ -38,11 +86,16 @@ def _is_issue_event(event_header: str, payload: dict) -> bool:
         return False
     action = str(payload.get("action") or payload.get("object_kind") or "").lower()
     header = str(event_header or "").lower()
-    if isinstance(payload.get("pull_request"), dict) or "merge_request" in action or "pull_request" in action:
+    if _is_pr_payload(payload, action, header):
         return False
-    if isinstance(payload.get("issue"), dict):
-        return bool(_issue_number_from_payload(payload))
-    if "issue" in header or "issue" in action or payload.get("issue_number"):
+    if _is_note_payload(payload, header):
+        noteable = _noteable_type(payload)
+        if noteable and noteable != "issue":
+            return False
+        if noteable == "issue" or isinstance(payload.get("issue"), dict) or "issue" in header:
+            return bool(_issue_number_from_payload(payload))
+        return False
+    if isinstance(payload.get("issue"), dict) or "issue" in header or "issue" in action or payload.get("issue_number"):
         return bool(_issue_number_from_payload(payload))
     return False
 
@@ -56,8 +109,12 @@ class IssueKind:
     def unit_key(self, number: str) -> str:
         return f"issue:{number}"
 
+    @property
+    def unit_prefix(self) -> str:
+        return "issue:"
+
     def owns(self, unit_key: str) -> bool:
-        return str(unit_key or "").startswith("issue:")
+        return str(unit_key or "").startswith(self.unit_prefix)
 
     def _claim_id(self, unit: str, raw) -> str:
         raw_id = str(raw or "").strip()
@@ -86,17 +143,40 @@ class IssueKind:
         source_text = snapshot.get("markdown") or ""
         summary_text = ""
         overview_text = ""
-        claims = [{"id": "claim:1"}]
+        claims: list[dict] = []
         if extracted:
             summary_text = str(extracted.get("summary") or "").strip()
             overview_text = str(extracted.get("overview") or "").strip() or summary_text
-            claims = list(extracted.get("claims") or claims)
-        contents = (
+            claims = [item for item in (extracted.get("claims") or ())
+                      if isinstance(item, dict) and str(item.get("id") or "").strip()]
+        citation_id = f"cite:{unit}:{snapshot_hash[:12]}"
+        claim_entities: list[Claim] = []
+        evidence_claims: list[dict] = []
+        for claim in claims:
+            raw_id = str(claim.get("id") or "").strip()
+            if not raw_id:
+                continue
+            claim_id = self._claim_id(unit, raw_id)
+            claim_entities.append(Claim(
+                id=claim_id,
+                state=ClaimState.ACTIVE,
+                evidence=(citation_id,),
+                unit_key=unit,
+            ))
+            statement = str(claim.get("statement") or "").strip()
+            if statement:
+                evidence_claims.append({"id": claim_id, "statement": statement})
+        evidence_text = (
+            json.dumps({"claims": evidence_claims}, ensure_ascii=False, indent=2)
+            if evidence_claims else ""
+        )
+        contents = [
             ContentDraft(view=View.SOURCE, content=source_text),
             ContentDraft(view=View.SUMMARY, content=summary_text),
             ContentDraft(view=View.OVERVIEW, content=overview_text),
-        )
-        citation_id = f"cite:{unit}:{snapshot_hash[:12]}"
+        ]
+        if evidence_text:
+            contents.append(ContentDraft(view=View.EVIDENCE, content=evidence_text))
         return ArtifactRecord(
             unit_key=unit,
             visibility=Visibility.TEAM,
@@ -108,15 +188,7 @@ class IssueKind:
                     verified=True,
                 ),
             ),
-            claims=tuple(
-                Claim(
-                    id=self._claim_id(unit, claim.get("id")),
-                    state=ClaimState.ACTIVE,
-                    evidence=(citation_id,),
-                    unit_key=unit,
-                )
-                for claim in claims
-            ),
+            claims=tuple(claim_entities),
             contents=contents,
         )
 

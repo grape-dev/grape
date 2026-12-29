@@ -4,7 +4,7 @@ import os
 import threading
 
 from .adapters.extractor import LLMExtractor
-from .adapters.policy import RepoPolicy, scope_for_repo
+from .adapters.policy import ContextPolicy, scope_for_repo
 from .adapters.source import IssueSourceAdapter
 from .kinds.issue import IssueKind
 from .service import ContextService
@@ -56,7 +56,7 @@ def build_service(*, store=None, policy=None, source=None, extractor=None, blobs
         blobs = build_blob_store(store)
     return ContextService(
         store,
-        policy=policy or RepoPolicy(),
+        policy=policy or ContextPolicy(),
         blobs=blobs,
         source=source or IssueSourceAdapter(),
         extractor=extractor or LLMExtractor(),

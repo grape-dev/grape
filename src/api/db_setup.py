@@ -12909,3 +12909,8 @@ from src.domains.mgmt.migrations.system_llm_credentials_table import (
     MIGRATION as _M_SYSTEM_LLM_CREDENTIALS,
 )
 register_migration(**_M_SYSTEM_LLM_CREDENTIALS)
+
+from src.domains.mgmt.migrations.context_scope_indexes import (
+    MIGRATION as _M_CONTEXT_SCOPE_INDEXES,
+)
+register_migration(**_M_CONTEXT_SCOPE_INDEXES)
